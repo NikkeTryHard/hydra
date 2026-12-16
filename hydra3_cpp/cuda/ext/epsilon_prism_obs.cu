@@ -379,8 +379,11 @@ __global__ void __launch_bounds__(64, 4) eps_parse_state_tokens_kernel(EpsParseA
             ps.scores[r] = cm.score[abs_p] * 100;
             ps.abs_seat[r] = static_cast<u8>(cm.init_wind[abs_p] & 3);
             const bool r_acc = ((f0 >> static_cast<u32>(abs_p)) & 1U) != 0U;
+            // During claim windows on a riichi declaration discard (`target >= 0`), accept_riichi
+            // has not fired yet, so `riichi_declared` (bits 4..7) carries the live riichi flag!
+            const bool r_decl = (target >= 0) && (((f0 >> static_cast<u32>(4 + abs_p)) & 1U) != 0U);
             const bool r_dbl = ((f0 >> static_cast<u32>(8 + abs_p)) & 1U) != 0U;
-            sm.riichi_lvl[r] = r_acc ? (r_dbl ? 2U : 1U) : 0U;
+            sm.riichi_lvl[r] = (r_acc || r_decl) ? (r_dbl ? 2U : 1U) : 0U;
         }
         ps.self_riichi = sm.riichi_lvl[0];
         ps.self_ippatsu = (((f0 >> static_cast<u32>(12 + self)) & 1U) != 0U) ? 1U : 0U;
@@ -448,6 +451,9 @@ __global__ void __launch_bounds__(64, 4) eps_parse_state_tokens_kernel(EpsParseA
                 re.link_raw = -1;
                 if (rii_d) {
                     sm.riichi_raw[rel] = static_cast<i16>(n_raw);
+                    if (sm.riichi_lvl[rel] == 1U && re.disc_idx == 0U && ps.call_made == 0U) {
+                        sm.riichi_lvl[rel] = 2U;
+                    }
                 }
                 if (!eps_is_term_or_hon(f)) {
                     sm.nagashi_ok[rel] = 0U;

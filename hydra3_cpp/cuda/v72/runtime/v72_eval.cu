@@ -12,6 +12,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "fast_state.hpp"
@@ -20,6 +21,7 @@
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v72/v72_eval.hpp"
+#include "hydra3/v72/v72_gpu_target.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "hydra3/v72/v72_rl.hpp"
 #include "hydra3/v72/v72_rng.hpp"
@@ -46,9 +48,96 @@ void ck(cudaError_t err, const char* msg) {
     }
 }
 
+struct EvalCompactActiveArgs {
+    const std::uint8_t* cand_lane_mask = nullptr;
+    const std::uint8_t* opp_lane_mask = nullptr;
+    int* cand_active_lanes = nullptr;
+    U32* d_cand_active_cnt = nullptr;
+    int* opp_active_lanes = nullptr;
+    U32* d_opp_active_cnt = nullptr;
+    int games = 0;
+    int fuse_mirror = 0;  // 1 => merge cand+opp active lanes into cand_active_lanes (opp_cnt=0)
+};
+
+// Deterministic 1-CTA ascending-order lane compaction (Fix 0.1, <1.5 us for B<=4096, STACK: 0).
+__global__ void __launch_bounds__(256, 1) v72_eval_compact_active_lanes_kernel(
+    EvalCompactActiveArgs a
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const U32 lt_mask = (1U << static_cast<unsigned int>(lane)) - 1U;
+    __shared__ U32 s_cw[8];
+    __shared__ U32 s_ow[8];
+    __shared__ U32 s_cbase;
+    __shared__ U32 s_obase;
+    if (tid == 0) {
+        s_cbase = 0U;
+        s_obase = 0U;
+    }
+    __syncthreads();
+
+    for (int base = 0; base < a.games; base += 256) {
+        const int g = base + tid;
+        bool c_ok = false;
+        bool o_ok = false;
+        if (g < a.games) {
+            const bool cm = (a.cand_lane_mask[g] != 0U);
+            const bool om = (a.opp_lane_mask[g] != 0U);
+            if (a.fuse_mirror != 0) {
+                c_ok = cm || om;
+            } else {
+                c_ok = cm;
+                o_ok = om;
+            }
+        }
+        const U32 mc = __ballot_sync(kFullMask, c_ok);
+        const U32 mo = __ballot_sync(kFullMask, o_ok);
+        if (lane == 0) {
+            s_cw[warp] = static_cast<U32>(__popc(mc));
+            s_ow[warp] = static_cast<U32>(__popc(mo));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            U32 rc = s_cbase;
+            U32 ro = s_obase;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const U32 cc = s_cw[w];
+                const U32 oo = s_ow[w];
+                s_cw[w] = rc;
+                s_ow[w] = ro;
+                rc += cc;
+                ro += oo;
+            }
+            s_cbase = rc;
+            s_obase = ro;
+        }
+        __syncthreads();
+        if (c_ok && a.cand_active_lanes != nullptr) {
+            const U32 slot = s_cw[warp] + static_cast<U32>(__popc(mc & lt_mask));
+            a.cand_active_lanes[slot] = g;
+        }
+        if (o_ok && a.opp_active_lanes != nullptr) {
+            const U32 slot = s_ow[warp] + static_cast<U32>(__popc(mo & lt_mask));
+            a.opp_active_lanes[slot] = g;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        if (a.d_cand_active_cnt != nullptr) {
+            *a.d_cand_active_cnt = s_cbase;
+        }
+        if (a.d_opp_active_cnt != nullptr) {
+            *a.d_opp_active_cnt = s_obase;
+        }
+    }
+}
+
 struct EvalCompactArgs {
     const std::int8_t* dense_desc = nullptr;
     std::int8_t* compact_desc = nullptr;
+    uint4* slot_masks = nullptr;
     U32* offsets_out = nullptr;
     std::uint8_t* lc_out = nullptr;
     std::uint8_t* lc_full_out = nullptr;
@@ -56,10 +145,12 @@ struct EvalCompactArgs {
     const U32* d_active_count = nullptr;
     U32* d_total_cands = nullptr;
     int games = 0;
+    int pad_slots = 0;
     U32 cap_cands = 0U;
 };
 
-__global__ void __launch_bounds__(128, 6) v72_eval_compact_desc_kernel(EvalCompactArgs a) {
+// Stage 1: per-slot legal-action bitmask & count (zero atomics, deterministic!).
+__global__ void __launch_bounds__(128, 6) v72_eval_count_desc_kernel(EvalCompactArgs a) {
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -69,11 +160,6 @@ __global__ void __launch_bounds__(128, 6) v72_eval_compact_desc_kernel(EvalCompa
         return;
     }
     const int g = (a.active_lanes != nullptr) ? a.active_lanes[slot] : slot;
-
-    const auto* src_u4 = reinterpret_cast<const uint4*>(
-        a.dense_desc + static_cast<Sz>(g) * static_cast<Sz>(kMaxActV71) * 16U
-    );
-    const U32 lt_mask = (1U << static_cast<unsigned int>(lane)) - 1U;
 
     U32 m[4] = {0U, 0U, 0U, 0U};
     U32 c[4] = {0U, 0U, 0U, 0U};
@@ -85,31 +171,103 @@ __global__ void __launch_bounds__(128, 6) v72_eval_compact_desc_kernel(EvalCompa
         m[p] = __ballot_sync(kFullMask, ok);
         c[p] = static_cast<U32>(__popc(m[p]));
     }
-    const U32 lc = c[0] + c[1] + c[2] + c[3];
-
-    U32 base = 0U;
     if (lane == 0) {
-        base = (lc > 0U) ? atomicAdd(a.d_total_cands, lc) : 0U;
-        if (base + lc > a.cap_cands) {
-            a.lc_out[slot] = 0U;
-            a.offsets_out[slot] = 0U;
-            if (a.lc_full_out != nullptr) {
-                a.lc_full_out[g] = 0U;
-            }
-        } else {
-            a.offsets_out[slot] = base;
-            a.lc_out[slot] = static_cast<std::uint8_t>(lc);
-            if (a.lc_full_out != nullptr) {
-                a.lc_full_out[g] = static_cast<std::uint8_t>(lc);
-            }
+        const U32 lc = c[0] + c[1] + c[2] + c[3];
+        a.slot_masks[slot] = make_uint4(m[0], m[1], m[2], m[3]);
+        a.lc_out[slot] = static_cast<std::uint8_t>(lc);
+        if (a.lc_full_out != nullptr) {
+            a.lc_full_out[g] = static_cast<std::uint8_t>(lc);
         }
     }
-    base = __shfl_sync(kFullMask, base, 0);
-    if (lc == 0U || base + lc > a.cap_cands) {
+}
+
+// Stage 2: deterministic 1-CTA ascending exclusive prefix scan of lc_out -> offsets_out,
+// and zeroes padded tail slots [n_lim .. pad_slots) for bucketed Hopper forward!
+__global__ void __launch_bounds__(256, 1) v72_eval_scan_offsets_kernel(EvalCompactArgs a) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_lim = (a.d_active_count != nullptr) ? static_cast<int>(*a.d_active_count) : a.games;
+    __shared__ U32 s_wsum[8];
+    __shared__ U32 s_base;
+    if (tid == 0) {
+        s_base = 0U;
+    }
+    __syncthreads();
+
+    for (int base = 0; base < n_lim; base += 256) {
+        const int slot = base + tid;
+        const U32 lc = (slot < n_lim) ? static_cast<U32>(a.lc_out[slot]) : 0U;
+        U32 incl = lc;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const U32 up = __shfl_up_sync(kFullMask, incl, off);
+            if (lane >= off) {
+                incl += up;
+            }
+        }
+        if (lane == 31) {
+            s_wsum[warp] = incl;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            U32 run = s_base;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const U32 s = s_wsum[w];
+                s_wsum[w] = run;
+                run += s;
+            }
+            s_base = run;
+        }
+        __syncthreads();
+        if (slot < n_lim) {
+            const U32 off = s_wsum[warp] + (incl - lc);
+            if (off + lc > a.cap_cands) {
+                a.lc_out[slot] = 0U;
+                a.offsets_out[slot] = 0U;
+                if (a.lc_full_out != nullptr) {
+                    const int g = (a.active_lanes != nullptr) ? a.active_lanes[slot] : slot;
+                    a.lc_full_out[g] = 0U;
+                }
+            } else {
+                a.offsets_out[slot] = off;
+            }
+        }
+        __syncthreads();
+    }
+    for (int slot = n_lim + tid; slot < a.pad_slots; slot += 256) {
+        a.lc_out[slot] = 0U;
+        a.offsets_out[slot] = 0U;
+    }
+    if (tid == 0 && a.d_total_cands != nullptr) {
+        *a.d_total_cands = (s_base <= a.cap_cands) ? s_base : a.cap_cands;
+    }
+}
+
+// Stage 3: compact legal descriptors in exact ascending (slot, act) order!
+__global__ void __launch_bounds__(128, 6) v72_eval_compact_desc_kernel(EvalCompactArgs a) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int n_lim = (a.d_active_count != nullptr) ? static_cast<int>(*a.d_active_count) : a.games;
+    if (slot >= n_lim) {
         return;
     }
-
+    const U32 lc = static_cast<U32>(a.lc_out[slot]);
+    if (lc == 0U) {
+        return;
+    }
+    const U32 base = a.offsets_out[slot];
+    const uint4 mv = a.slot_masks[slot];
+    const U32 m[4] = {mv.x, mv.y, mv.z, mv.w};
+    const int g = (a.active_lanes != nullptr) ? a.active_lanes[slot] : slot;
+    const auto* src_u4 = reinterpret_cast<const uint4*>(
+        a.dense_desc + static_cast<Sz>(g) * static_cast<Sz>(kMaxActV71) * 16U
+    );
     auto* dst_u4 = reinterpret_cast<uint4*>(a.compact_desc);
+    const U32 lt_mask = (1U << static_cast<unsigned int>(lane)) - 1U;
     U32 prefix = 0U;
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
@@ -118,13 +276,14 @@ __global__ void __launch_bounds__(128, 6) v72_eval_compact_desc_kernel(EvalCompa
             const U32 idx = base + prefix + static_cast<U32>(__popc(m[p] & lt_mask));
             dst_u4[idx] = src_u4[act];
         }
-        prefix += c[p];
+        prefix += static_cast<U32>(__popc(m[p]));
     }
 }
 
 struct EvalGatherTokArgs {
     const int* active_lanes = nullptr;
     int active_n = 0;
+    int padded_n = 0;
     const std::uint16_t* tok71_bf16 = nullptr;
     float* tok71_f32_compact = nullptr;
     const std::uint16_t* tok72_bf16 = nullptr;
@@ -137,11 +296,26 @@ struct EvalGatherTokArgs {
 
 __global__ void __launch_bounds__(256, 4) v72_eval_gather_hydra_tok_kernel(EvalGatherTokArgs a) {
     const int slot = static_cast<int>(blockIdx.x);
+    if (slot >= a.padded_n) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
     if (slot >= a.active_n) {
+        if (a.tok72_compact != nullptr) {
+            constexpr Sz kTok72U4 = (39U * 96U) / 8U;
+            auto* dst =
+                reinterpret_cast<uint4*>(a.tok72_compact) + static_cast<Sz>(slot) * kTok72U4;
+            const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
+            for (Sz i = static_cast<Sz>(tid); i < kTok72U4; i += 256U) {
+                dst[i] = z4;
+            }
+        }
+        if (a.event_lens_compact != nullptr && tid == 0) {
+            a.event_lens_compact[slot] = 0;
+        }
         return;
     }
     const int g = a.active_lanes[slot];
-    const int tid = static_cast<int>(threadIdx.x);
     if (a.tok71_f32_compact != nullptr) {
         constexpr Sz kTok71Elems = 39U * 64U;
         const std::uint16_t* src = a.tok71_bf16 + static_cast<Sz>(g) * kTok71Elems;
@@ -183,17 +357,75 @@ __global__ void __launch_bounds__(256, 4) v72_eval_scatter_actions_kernel(
     const int* active_lanes,
     const std::int32_t* compact_act,
     std::int32_t* full_act,
+    std::int32_t* full_act_mirror,
     int active_n
 ) {
     const int slot = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (slot < active_n) {
-        full_act[active_lanes[slot]] = compact_act[slot];
+        const int g = active_lanes[slot];
+        const std::int32_t act = compact_act[slot];
+        full_act[g] = act;
+        if (full_act_mirror != nullptr) {
+            full_act_mirror[g] = act;
+        }
+    }
+}
+
+struct alignas(16) EvalCompletedRecord {
+    int lane = 0;
+    std::int32_t final_score = 0;
+    std::uint8_t final_rank = 0U;
+    std::uint8_t pad[3] = {0U, 0U, 0U};
+    float aivat_accum[mahcu::kAivatChannels] = {};
+};
+
+struct EvalRefillArgs {
+    const int* refill_lanes = nullptr;
+    const U64* refill_seeds = nullptr;
+    const std::uint8_t* refill_swap = nullptr;
+    int n_refill = 0;
+    U64* lane_seeds = nullptr;
+    std::uint8_t* lane_swap = nullptr;
+    std::uint8_t* latched_done = nullptr;
+    int* cold_queue = nullptr;
+    U32* cold_count = nullptr;
+    mahcu::AivatLaneState* aivat_states = nullptr;
+};
+
+__global__ void __launch_bounds__(256, 4) v72_eval_prepare_refill_kernel(EvalRefillArgs a) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i == 0 && a.cold_count != nullptr) {
+        *a.cold_count = static_cast<U32>(a.n_refill);
+    }
+    if (i >= a.n_refill) {
+        return;
+    }
+    const int g = a.refill_lanes[i];
+    a.lane_seeds[g] = a.refill_seeds[i];
+    if (a.lane_swap != nullptr && a.refill_swap != nullptr) {
+        a.lane_swap[g] = a.refill_swap[i];
+    }
+    a.latched_done[g] = 0U;
+    a.cold_queue[i] = g;
+    if (a.aivat_states != nullptr) {
+        mahcu::AivatLaneState& st = a.aivat_states[g];
+        for (int c = 0; c < mahcu::kAivatChannels; ++c) {
+            st.accum[c] = 0.0F;
+        }
+        st.last_deal_key = 0xFFFFFFFFU;
+        st.last_draw_key = 0xFFFFFFFFU;
+        st.last_ura_deal_key = 0xFFFFFFFFU;
+        st.last_n_kan_doras = 0U;
+        st.hero_seat = static_cast<std::uint8_t>(g & 3);
+        st.pad0 = 0U;
+        st.pad1 = 0U;
     }
 }
 
 struct EvalMergeLatchArgs {
     const mahcu::LaneRolloutMeta* meta = nullptr;
     const mahcu::u32* hot = nullptr;
+    const std::uint8_t* lane_swap = nullptr;
     std::int32_t* cand_act = nullptr;
     std::int32_t* opp_act = nullptr;
     std::int32_t* merged_act = nullptr;
@@ -205,11 +437,10 @@ struct EvalMergeLatchArgs {
     U32* d_max_evlen = nullptr;
     std::uint8_t* cand_lane_mask = nullptr;
     std::uint8_t* opp_lane_mask = nullptr;
-    int* cand_active_lanes = nullptr;
-    U32* d_cand_active_cnt = nullptr;
-    int* opp_active_lanes = nullptr;
-    U32* d_opp_active_cnt = nullptr;
     std::uint8_t* lc_full_out = nullptr;
+    const mahcu::AivatLaneState* aivat_states = nullptr;
+    EvalCompletedRecord* done_records = nullptr;
+    U32* d_pending_done_cnt = nullptr;
     int games = 0;
     int swap_seats = 0;  // 0 => 1v3 (cand at g&3); 1 => 3v1 (opp at g&3, cand at other 3)
 };
@@ -221,7 +452,8 @@ __global__ void __launch_bounds__(256, 4) v72_eval_merge_actions_kernel(EvalMerg
     }
     const int hero_seat = g & 3;
     const int cur = static_cast<int>(a.meta[g].current_player) & 3;
-    const bool is_cand_turn = ((cur == hero_seat) != (a.swap_seats != 0));
+    const bool sw = (a.lane_swap != nullptr) ? (a.lane_swap[g] != 0U) : (a.swap_seats != 0);
+    const bool is_cand_turn = ((cur == hero_seat) != sw);
     a.merged_act[g] = is_cand_turn ? a.cand_act[g] : a.opp_act[g];
 }
 
@@ -255,6 +487,22 @@ __global__ void __launch_bounds__(256, 4) v72_eval_latch_outcomes_kernel(EvalMer
         // MahCu scores are stored in hundreds of points (kStartingScore = 250 -> 25,000 pts).
         a.final_score[g] = hs * 100;
         a.latched_done[g] = 1U;
+        if (a.done_records != nullptr && a.d_pending_done_cnt != nullptr) {
+            const U32 pos = atomicAdd(a.d_pending_done_cnt, 1U);
+            EvalCompletedRecord& rec = a.done_records[pos];
+            rec.lane = g;
+            rec.final_score = hs * 100;
+            rec.final_rank = static_cast<std::uint8_t>(rk);
+            rec.pad[0] = 0U;
+            rec.pad[1] = 0U;
+            rec.pad[2] = 0U;
+            if (a.aivat_states != nullptr) {
+                const float* src_cv = a.aivat_states[g].accum;
+                for (int c = 0; c < mahcu::kAivatChannels; ++c) {
+                    rec.aivat_accum[c] = src_cv[c];
+                }
+            }
+        }
         is_done = true;
     }
     if (is_done) {
@@ -303,19 +551,13 @@ __global__ void __launch_bounds__(256, 4) v72_eval_latch_outcomes_kernel(EvalMer
     }
     const int hero_seat = g & 3;
     const int cur = static_cast<int>(m.current_player) & 3;
-    const bool is_cand_turn = ((cur == hero_seat) != (a.swap_seats != 0));
+    const bool sw = (a.lane_swap != nullptr) ? (a.lane_swap[g] != 0U) : (a.swap_seats != 0);
+    const bool is_cand_turn = ((cur == hero_seat) != sw);
     if (a.cand_lane_mask != nullptr) {
         a.cand_lane_mask[g] = is_cand_turn ? 1U : 0U;
     }
     if (a.opp_lane_mask != nullptr) {
         a.opp_lane_mask[g] = is_cand_turn ? 0U : 1U;
-    }
-    if (is_cand_turn && a.cand_active_lanes != nullptr && a.d_cand_active_cnt != nullptr) {
-        const U32 slot = atomicAdd(a.d_cand_active_cnt, 1U);
-        a.cand_active_lanes[slot] = g;
-    } else if (!is_cand_turn && a.opp_active_lanes != nullptr && a.d_opp_active_cnt != nullptr) {
-        const U32 slot = atomicAdd(a.d_opp_active_cnt, 1U);
-        a.opp_active_lanes[slot] = g;
     }
 }
 
@@ -326,9 +568,11 @@ struct EvalBuffers {
     std::uint16_t* tok72_compact_bf16 = nullptr;
     std::int8_t* desc_dense = nullptr;
     std::int8_t* cand_desc_compact = nullptr;
+    uint4* cand_slot_masks = nullptr;
     U32* cand_offsets = nullptr;
     std::uint8_t* cand_lc = nullptr;
     std::int8_t* opp_desc_compact = nullptr;
+    uint4* opp_slot_masks = nullptr;
     U32* opp_offsets = nullptr;
     std::uint8_t* opp_lc = nullptr;
     std::uint8_t* lc = nullptr;  // full-indexed [B] for Rung 1..4 search
@@ -347,18 +591,31 @@ struct EvalBuffers {
     std::uint8_t* latched_done = nullptr;
     std::uint8_t* final_rank = nullptr;
     std::int32_t* final_score = nullptr;
-    // Consolidated 6 counters: [0]=done, [1]=max_ev, [2]=cand_act_n, [3]=opp_act_n, [4]=cand_tc, [5]=opp_tc
+    // Consolidated 7 counters: [0]=done, [1]=max_ev, [2]=cand_act_n, [3]=opp_act_n, [4]=cand_tc,
+    // [5]=opp_tc, [6]=pending_done_cnt (persists across ticks until continuous refill drains it!)
     U32* d_counters = nullptr;
     std::uint8_t* cand_lane_mask = nullptr;
     std::uint8_t* opp_lane_mask = nullptr;
     int* cand_active_lanes = nullptr;
     int* opp_active_lanes = nullptr;
     U64* lane_seeds = nullptr;
+    std::uint8_t* lane_swap = nullptr;
+    EvalCompletedRecord* done_records = nullptr;
+    int* refill_lanes = nullptr;
+    U64* refill_seeds = nullptr;
+    std::uint8_t* refill_swap = nullptr;
     U32* h_u32_pinned = nullptr;
+    EvalCompletedRecord* h_done_records = nullptr;
+    int* h_refill_lanes = nullptr;
+    U64* h_refill_seeds = nullptr;
+    std::uint8_t* h_refill_swap = nullptr;
     U32 cap_cands = 0U;
+    int compact_cap = 0;
 
     void allocate(
         int B,
+        int compact_b_cap,
+        int cap_cands_in,
         bool need_v71,
         bool need_v72,
         bool cand_is_hydra,
@@ -366,8 +623,10 @@ struct EvalBuffers {
         bool need_aivat
     ) {
         const Sz b = static_cast<Sz>(B);
+        compact_cap = std::max(B, compact_b_cap);
+        const Sz cb = static_cast<Sz>(compact_cap);
         const bool need_hydra_obs = need_v71 || need_v72;
-        cap_cands = static_cast<U32>(B) * 64U;
+        cap_cands = static_cast<U32>(cap_cands_in);
         auto mal = [](auto*& p, Sz n) {
             ck(cudaMalloc(&p, n * sizeof(*p)), "eval malloc");
             ck(cudaMemset(p, 0, n * sizeof(*p)), "eval memset");
@@ -376,17 +635,19 @@ struct EvalBuffers {
             mal(tok71_bf16, b * 39U * 64U);
             mal(desc_dense, b * static_cast<Sz>(kMaxActV71) * 16U);
             mal(lc, b);
-            mal(act_compact, b);
+            mal(act_compact, cb);
         }
         if (cand_is_hydra) {
             mal(cand_desc_compact, static_cast<Sz>(cap_cands) * 16U);
-            mal(cand_offsets, b);
-            mal(cand_lc, b);
+            mal(cand_slot_masks, b);
+            mal(cand_offsets, cb);
+            mal(cand_lc, cb);
         }
         if (opp_is_hydra) {
             mal(opp_desc_compact, static_cast<Sz>(cap_cands) * 16U);
-            mal(opp_offsets, b);
-            mal(opp_lc, b);
+            mal(opp_slot_masks, b);
+            mal(opp_offsets, cb);
+            mal(opp_lc, cb);
         }
         if (need_v71) {
             mal(tok71_f32, b * 39U * 64U);
@@ -395,11 +656,11 @@ struct EvalBuffers {
         }
         if (need_v72) {
             mal(tok72_pub_bf16, b * 39U * 96U);
-            mal(tok72_compact_bf16, b * 39U * 96U);
+            mal(tok72_compact_bf16, cb * 39U * 96U);
             mal(events_u32, b * 72U);
-            mal(events_compact_u32, b * 72U);
+            mal(events_compact_u32, cb * 72U);
             mal(event_lens, b);
-            mal(event_lens_compact, b);
+            mal(event_lens_compact, cb);
         }
         if (need_aivat) {
             mal(aivat_states, b);
@@ -411,13 +672,22 @@ struct EvalBuffers {
         mal(latched_done, b);
         mal(final_rank, b);
         mal(final_score, b);
-        mal(d_counters, 6U);
+        mal(d_counters, 7U);
         mal(cand_lane_mask, b);
         mal(opp_lane_mask, b);
         mal(cand_active_lanes, b);
         mal(opp_active_lanes, b);
         mal(lane_seeds, b);
-        ck(cudaMallocHost(&h_u32_pinned, 6U * sizeof(U32)), "eval host u32");
+        mal(lane_swap, b);
+        mal(done_records, b);
+        mal(refill_lanes, b);
+        mal(refill_seeds, b);
+        mal(refill_swap, b);
+        ck(cudaMallocHost(&h_u32_pinned, 7U * sizeof(U32)), "eval host u32");
+        ck(cudaMallocHost(&h_done_records, b * sizeof(EvalCompletedRecord)), "eval host done recs");
+        ck(cudaMallocHost(&h_refill_lanes, b * sizeof(int)), "eval host refill lanes");
+        ck(cudaMallocHost(&h_refill_seeds, b * sizeof(U64)), "eval host refill seeds");
+        ck(cudaMallocHost(&h_refill_swap, b * sizeof(std::uint8_t)), "eval host refill swap");
     }
 
     ~EvalBuffers() {
@@ -433,9 +703,11 @@ struct EvalBuffers {
         fr(tok72_compact_bf16);
         fr(desc_dense);
         fr(cand_desc_compact);
+        fr(cand_slot_masks);
         fr(cand_offsets);
         fr(cand_lc);
         fr(opp_desc_compact);
+        fr(opp_slot_masks);
         fr(opp_offsets);
         fr(opp_lc);
         fr(lc);
@@ -460,11 +732,105 @@ struct EvalBuffers {
         fr(cand_active_lanes);
         fr(opp_active_lanes);
         fr(lane_seeds);
-        if (h_u32_pinned != nullptr) {
-            (void)cudaFreeHost(h_u32_pinned);
-            h_u32_pinned = nullptr;
+        fr(lane_swap);
+        fr(done_records);
+        fr(refill_lanes);
+        fr(refill_seeds);
+        fr(refill_swap);
+        auto fr_host = [](auto*& p) {
+            if (p != nullptr) {
+                (void)cudaFreeHost(p);
+                p = nullptr;
+            }
+        };
+        fr_host(h_u32_pinned);
+        fr_host(h_done_records);
+        fr_host(h_refill_lanes);
+        fr_host(h_refill_seeds);
+        fr_host(h_refill_swap);
+    }
+};
+
+int bucket_hydra_batch_hopper(int n) noexcept {
+    static constexpr int kB[] = {32, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096};
+    for (const int v : kB) {
+        if (n <= v) {
+            return v;
         }
     }
+    return ((n + 31) / 32) * 32;
+}
+
+int bucket_hydra_evlen_hopper(int ev) noexcept {
+    static constexpr int kE[] = {8, 16, 32, 48, 72};
+    for (const int v : kE) {
+        if (ev <= v) {
+            return v;
+        }
+    }
+    return kV72MaxEvents;
+}
+
+int bucket_hydra_tc_hopper(int tc, int max_cands) noexcept {
+    static constexpr int kTc[] = {
+        256,
+        512,
+        768,
+        1024,
+        1536,
+        2048,
+        3072,
+        4096,
+        6144,
+        8192,
+        12288,
+        16384,
+        24576,
+        32768,
+        49152,
+        65536,
+        98304,
+        131072
+    };
+    for (const int v : kTc) {
+        if (tc <= v) {
+            return std::min(v, max_cands);
+        }
+    }
+    return std::min(((tc + 63) / 64) * 64, max_cands);
+}
+
+struct HydraEvalGraphKey {
+    const std::int8_t* desc = nullptr;
+    const U32* offsets = nullptr;
+    const std::uint8_t* lc = nullptr;
+    int b_pad = 0;
+    int evlen_pad = 0;
+    int tc_pad = 0;
+
+    bool operator==(const HydraEvalGraphKey& o) const noexcept {
+        return desc == o.desc && offsets == o.offsets && lc == o.lc && b_pad == o.b_pad &&
+            evlen_pad == o.evlen_pad && tc_pad == o.tc_pad;
+    }
+};
+
+struct HydraEvalGraphKeyHash {
+    Sz operator()(const HydraEvalGraphKey& x) const noexcept {
+        constexpr Sz kMix = static_cast<Sz>(0x9E3779B97F4A7C15ULL);
+        Sz h = reinterpret_cast<Sz>(x.desc) * kMix;
+        h ^= reinterpret_cast<Sz>(x.offsets) + kMix + (h << 6U) + (h >> 2U);
+        h ^= reinterpret_cast<Sz>(x.lc) + kMix + (h << 6U) + (h >> 2U);
+        h ^= static_cast<Sz>(x.b_pad) + kMix + (h << 6U) + (h >> 2U);
+        h ^= static_cast<Sz>(x.evlen_pad) + kMix + (h << 6U) + (h >> 2U);
+        h ^= static_cast<Sz>(x.tc_pad) + kMix + (h << 6U) + (h >> 2U);
+        return h;
+    }
+};
+
+struct HydraEvalGraphEntry {
+    int seen = 0;
+    cudaGraphExec_t exec = nullptr;
+    bool failed = false;
 };
 
 struct EvalInferSide {
@@ -482,10 +848,12 @@ struct EvalInferSide {
     U32 rng_stream_id = 0U;
     float* v71_logits_buf = nullptr;
     std::int32_t* out_actions = nullptr;
+    std::int32_t* out_actions_mirror = nullptr;
 };
 
 struct EvalSlotModel {
     std::string family;
+    bool is_hopper = false;
     V72ModelConfig v72_cfg{};
     std::unique_ptr<V72ModelParams> v72;
     std::unique_ptr<V72ModelWorkspace> ws_v72;
@@ -494,6 +862,17 @@ struct EvalSlotModel {
     std::unique_ptr<hydra3::v71::V71PolicyRunner> run_v71;
     std::unique_ptr<hydra3::ext::MortalV4GpuEngine> mortal;
     std::unique_ptr<hydra3::ext::EpsilonPrismGpuEngine> epsilon;
+    std::unordered_map<HydraEvalGraphKey, HydraEvalGraphEntry, HydraEvalGraphKeyHash> v72_graphs;
+
+    ~EvalSlotModel() {
+        for (auto& kv : v72_graphs) {
+            if (kv.second.exec != nullptr) {
+                (void)cudaGraphExecDestroy(kv.second.exec);
+                kv.second.exec = nullptr;
+            }
+        }
+        v72_graphs.clear();
+    }
 
     void init(
         const std::string& type,
@@ -502,10 +881,13 @@ struct EvalSlotModel {
         bool fp32,
         const std::string& prec_str,
         int B,
+        int compact_b_cap,
         int cap_cands,
+        bool hopper,
         U64 seed
     ) {
         family = type;
+        is_hopper = hopper;
         if (type == "v72") {
             v72_cfg = v72_actor_config_from_name(arch);
             v72 = std::make_unique<V72ModelParams>();
@@ -514,7 +896,7 @@ struct EvalSlotModel {
                 v72->load_safetensors(ckpt, false);
             }
             ws_v72 = std::make_unique<V72ModelWorkspace>();
-            ws_v72->allocate(v72_cfg, B, cap_cands, true);
+            ws_v72->allocate(v72_cfg, std::max(B, compact_b_cap), cap_cands, true);
         } else if (type == "v71") {
             hydra3::v71::PrecisionMode prec = hydra3::v71::PrecisionMode::Bf16Sr;
             if (fp32 || prec_str == "fp32") {
@@ -626,13 +1008,21 @@ struct EvalSlotModel {
         }
         const bool is_v72 = (family == "v72");
         const bool use_ev = is_v72 && v72_cfg.enable_event_gru;
-        v72_eval_gather_hydra_tok_kernel<<<
-            static_cast<unsigned int>(s.active_n),
-            256U,
-            0U,
-            stream>>>(
+        // Rank 5 (Hopper-isolated): canonical batch/evlen/tc buckets kill 452-nvjet explosion,
+        // hit lt_cache_gh200.bin WGMMA plans, avoid Event-GRU cudaMallocAsync (b*ev >= 256), and
+        // unlock cached CUDA Graphs for hot recurring bucket triples!
+        const int b_pad = (is_v72 && is_hopper)
+            ? std::min(ws_v72->max_batch, bucket_hydra_batch_hopper(s.active_n))
+            : s.active_n;
+        const int evlen_pad =
+            use_ev ? (is_hopper ? bucket_hydra_evlen_hopper(s.active_evlen) : s.active_evlen) : 0;
+        const int tc_pad =
+            (is_v72 && is_hopper) ? bucket_hydra_tc_hopper(s.tc, ws_v72->max_cands) : s.tc;
+
+        v72_eval_gather_hydra_tok_kernel<<<static_cast<unsigned int>(b_pad), 256U, 0U, stream>>>(
             {s.active_lanes,
              s.active_n,
+             b_pad,
              is_v72 ? nullptr : buf.tok71_bf16,
              is_v72 ? nullptr : buf.tok71_f32,
              is_v72 ? buf.tok72_pub_bf16 : nullptr,
@@ -646,21 +1036,75 @@ struct EvalSlotModel {
         const float* logits = s.v71_logits_buf;
         if (is_v72) {
             V72ForwardInput fin{};
-            fin.batch = s.active_n;
-            fin.total_cands = s.tc;
+            fin.batch = b_pad;
+            fin.total_cands = tc_pad;
             fin.tokens_bf16 = reinterpret_cast<const Bf16*>(buf.tok72_compact_bf16);
             fin.desc_i8 = s.desc_compact;
             fin.offsets = s.offsets;
             fin.legal_count = s.lc;
             fin.events_u32 = use_ev ? buf.events_compact_u32 : nullptr;
             fin.event_lens = use_ev ? buf.event_lens_compact : nullptr;
-            fin.event_seq_len = use_ev ? s.active_evlen : 0;
+            fin.event_seq_len = evlen_pad;
             fin.event_stride = use_ev ? kV72MaxEvents : 0;
             fin.skip_value_head = true;
             fin.skip_belief_heads = true;
             V72ForwardOutput fout{};
-            v72_model_forward(*v72, *ws_v72, fin, fout, false, stream);
-            logits = fout.action_logits;
+            bool launched_graph = false;
+            if (is_hopper && stream != nullptr) {
+                const HydraEvalGraphKey
+                    gkey{s.desc_compact, s.offsets, s.lc, b_pad, evlen_pad, tc_pad};
+                auto it = v72_graphs.find(gkey);
+                if (it == v72_graphs.end() && v72_graphs.size() < 64U) {
+                    it = v72_graphs.emplace(gkey, HydraEvalGraphEntry{}).first;
+                }
+                if (it != v72_graphs.end()) {
+                    auto& ent = it->second;
+                    ++ent.seen;
+                    if (ent.exec != nullptr) {
+                        ck(cudaGraphLaunch(ent.exec, stream), "eval v72 graph launch");
+                        logits = ws_v72->logits_out;
+                        launched_graph = true;
+                    } else if (!ent.failed && ent.seen == 16) {
+                        // All cuBLASLt plans (calls>=12) & EVT/Event-GRU attrs are already warm!
+                        cudaGraph_t graph = nullptr;
+                        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) ==
+                            cudaSuccess) {
+                            bool cap_ok = true;
+                            try {
+                                v72_model_forward(*v72, *ws_v72, fin, fout, false, stream);
+                            } catch (...) {
+                                cap_ok = false;
+                            }
+                            const cudaError_t end_err = cudaStreamEndCapture(stream, &graph);
+                            if (cap_ok && end_err == cudaSuccess && graph != nullptr) {
+                                cudaGraphExec_t exec = nullptr;
+                                if (cudaGraphInstantiate(&exec, graph, 0ULL) == cudaSuccess) {
+                                    ent.exec = exec;
+                                    ck(cudaGraphLaunch(ent.exec, stream), "eval v72 graph launch");
+                                    logits = ws_v72->logits_out;
+                                    launched_graph = true;
+                                } else {
+                                    (void)cudaGetLastError();
+                                    ent.failed = true;
+                                }
+                            } else {
+                                (void)cudaGetLastError();
+                                ent.failed = true;
+                            }
+                            if (graph != nullptr) {
+                                (void)cudaGraphDestroy(graph);
+                            }
+                        } else {
+                            (void)cudaGetLastError();
+                            ent.failed = true;
+                        }
+                    }
+                }
+            }
+            if (!launched_graph) {
+                v72_model_forward(*v72, *ws_v72, fin, fout, false, stream);
+                logits = fout.action_logits;
+            }
         } else {
             hydra3::v71::V71ForwardInputs tin{};
             tin.tokens_f32 = buf.tok71_f32;
@@ -689,6 +1133,7 @@ struct EvalSlotModel {
             s.active_lanes,
             buf.act_compact,
             s.out_actions,
+            s.out_actions_mirror,
             s.active_n
         );
     }
@@ -754,7 +1199,13 @@ void copy_block_to_summary(const EvalMetricsBlock& b, V72EvalSummary& s) {
     s.raw_arena_pl_raw_se = b.raw_arena_pl_raw_se;
 }
 
-void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V72EvalSummary& s) {
+void write_eval_json(
+    const std::string& path,
+    const V72EvalConfig& cfg,
+    const V72EvalSummary& s,
+    int eff_batch_games,
+    bool fused_v72_mirror
+) {
     std::ofstream f(path);
     if (!f) {
         throw std::runtime_error("run_v72_paired_eval: failed to open json_out: " + path);
@@ -817,10 +1268,16 @@ void write_eval_json(const std::string& path, const V72EvalConfig& cfg, const V7
     f << "{\n"
       << "  \"cand_type\": \"" << json_escape(cfg.cand_type) << "\",\n"
       << "  \"cand_arch\": \"" << json_escape(cfg.cand_arch) << "\",\n"
+      << "  \"cand_prec\": \"" << json_escape(cfg.cand_prec) << "\",\n"
+      << "  \"cand_temp\": " << cfg.cand_temp << ",\n"
       << "  \"cand_ckpt\": \"" << json_escape(cfg.cand_ckpt) << "\",\n"
       << "  \"opp_type\": \"" << json_escape(cfg.opp_type) << "\",\n"
       << "  \"opp_prec\": \"" << json_escape(cfg.opp_prec) << "\",\n"
+      << "  \"opp_temp\": " << cfg.opp_temp << ",\n"
       << "  \"opp_ckpt\": \"" << json_escape(cfg.opp_ckpt) << "\",\n"
+      << "  \"continuous_refill\": " << (cfg.continuous_refill ? "true" : "false") << ",\n"
+      << "  \"eff_batch_games\": " << eff_batch_games << ",\n"
+      << "  \"fused_v72_mirror\": " << (fused_v72_mirror ? "true" : "false") << ",\n"
       << "  \"utility_mode\": \"" << v72_utility_mode_name(cfg.utility_mode) << "\",\n"
       << "  \"seed\": " << cfg.seed << ",\n"
       << "  \"search_rung\": " << cfg.search_rung << ",\n"
@@ -938,14 +1395,42 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     if (cfg.games <= 0 || cfg.batch_games <= 0) {
         throw std::invalid_argument("run_v72_paired_eval: games and batch_games must be > 0");
     }
-    const int dir_games = cfg.bidirectional ? std::max(4, (cfg.games + 1) / 2) : cfg.games;
-    const int dir_quads = std::max(1, (dir_games + 3) / 4);
-    const int wave_quads = std::max(1, std::min(dir_quads, (cfg.batch_games + 3) / 4));
-    const int B = wave_quads * 4;
+    const V72GpuTarget gpu_tgt = v72_require_gpu_target();
+    const bool is_hopper = (gpu_tgt == V72GpuTarget::Gh200 || gpu_tgt == V72GpuTarget::H100);
+    int eff_batch_games = cfg.batch_games;
+    if (cfg.auto_batch_games && cfg.search_rung == 0) {
+        if (gpu_tgt == V72GpuTarget::Gh200) {
+            eff_batch_games = 2048;
+        }
+    }
     const bool need_v71 = (cfg.cand_type == "v71" || cfg.opp_type == "v71");
     const bool need_v72 = (cfg.cand_type == "v72" || cfg.opp_type == "v72");
     const bool cand_is_hydra = (cfg.cand_type == "v71" || cfg.cand_type == "v72");
     const bool opp_is_hydra = (cfg.opp_type == "v71" || cfg.opp_type == "v72");
+    const float inv_t_c = (cfg.cand_temp > 1.0e-4F) ? (1.0F / cfg.cand_temp) : 0.0F;
+    const float inv_t_o = (cfg.opp_temp > 1.0e-4F) ? (1.0F / cfg.opp_temp) : 0.0F;
+    if ((!cand_is_hydra && inv_t_c > 0.0F) || (!opp_is_hydra && inv_t_o > 0.0F)) {
+        throw std::invalid_argument(
+            "run_v72_paired_eval: non-zero temperature is only supported for Hydra v71/v72 models"
+        );
+    }
+    const int dir_games = cfg.bidirectional ? std::max(4, (cfg.games + 1) / 2) : cfg.games;
+    const int dir_quads = std::max(1, (dir_games + 3) / 4);
+    // Rank 3 + ES-02: unify 1v3 + 3v1 into ONE continuous-refill batch when --bidirectional,
+    // continuous refill, and greedy temp (0.0) are active -> preserves distinct (0,1)/(2,3) RNG
+    // streams for stochastic temp>0 while giving full B=2048 & 50/50 overlap on greedy evals!
+    const bool use_unified_bidir = cfg.bidirectional && cfg.continuous_refill &&
+        (cfg.search_rung == 0) && (dir_quads >= 1) && (inv_t_c == 0.0F) && (inv_t_o == 0.0F);
+    const int total_quads_pool = use_unified_bidir ? (dir_quads * 2) : dir_quads;
+    const int wave_quads = std::max(1, std::min(total_quads_pool, (eff_batch_games + 3) / 4));
+    const int B = wave_quads * 4;
+    // Rank 5.2: fuse identical greedy v7.2 self-play mirrors (e.g. S1 vs S1) into 1 forward/tick!
+    const bool fused_v72_mirror =
+        (cfg.cand_type == "v72" && cfg.opp_type == "v72" && cfg.cand_arch == cfg.opp_arch &&
+         !cfg.cand_ckpt.empty() && cfg.cand_ckpt != "__synthetic__" &&
+         cfg.cand_ckpt == cfg.opp_ckpt && inv_t_c == 0.0F && inv_t_o == 0.0F &&
+         cfg.search_rung == 0);
+    const bool opp_is_hydra_exec = opp_is_hydra && !fused_v72_mirror;
 
     mahcu::TableSet tables_owner{};
     std::string tbl_err;
@@ -957,7 +1442,8 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     ecfg.crn_round_wall_key = true;
     mahcu::CudaBatch batch(tables_owner.view, ecfg, B, cfg.seed, false);
 
-    const int cap_cands = B * 64;
+    const int compact_b_cap = (is_hopper && need_v72) ? bucket_hydra_batch_hopper(B) : B;
+    const int cap_cands = (is_hopper && need_v72) ? std::max(B * 64, 256) : (B * 64);
     EvalSlotModel cand_m, opp_m;
     cand_m.init(
         cfg.cand_type,
@@ -966,26 +1452,72 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         cfg.cand_fp32,
         cfg.cand_prec,
         B,
+        compact_b_cap,
         cap_cands,
+        is_hopper,
         cfg.seed + 7ULL
     );
-    opp_m.init(
-        cfg.opp_type,
-        cfg.opp_arch,
-        cfg.opp_ckpt,
-        cfg.opp_fp32,
-        cfg.opp_prec,
-        B,
-        cap_cands,
-        cfg.seed + 31ULL
-    );
+    if (!fused_v72_mirror) {
+        opp_m.init(
+            cfg.opp_type,
+            cfg.opp_arch,
+            cfg.opp_ckpt,
+            cfg.opp_fp32,
+            cfg.opp_prec,
+            B,
+            compact_b_cap,
+            cap_cands,
+            is_hopper,
+            cfg.seed + 31ULL
+        );
+    }
     const bool need_events = (cand_m.family == "v72" && cand_m.v72_cfg.enable_event_gru) ||
-        (opp_m.family == "v72" && opp_m.v72_cfg.enable_event_gru);
+        (!fused_v72_mirror && opp_m.family == "v72" && opp_m.v72_cfg.enable_event_gru);
 
     EvalBuffers buf;
-    buf.allocate(B, need_v71, need_v72, cand_is_hydra, opp_is_hydra, cfg.use_aivat);
-    cudaStream_t stream = nullptr;
-    ck(cudaStreamCreate(&stream), "eval stream");
+    buf.allocate(
+        B,
+        compact_b_cap,
+        cap_cands,
+        need_v71,
+        need_v72,
+        cand_is_hydra,
+        opp_is_hydra_exec,
+        cfg.use_aivat
+    );
+
+    struct EvalStreams {
+        cudaStream_t stream = nullptr;
+        cudaStream_t stream_opp = nullptr;
+        cudaEvent_t ev_infer_start = nullptr;
+        cudaEvent_t ev_opp_done = nullptr;
+
+        ~EvalStreams() {
+            if (ev_infer_start != nullptr) {
+                (void)cudaEventDestroy(ev_infer_start);
+            }
+            if (ev_opp_done != nullptr) {
+                (void)cudaEventDestroy(ev_opp_done);
+            }
+            if (stream_opp != nullptr) {
+                (void)cudaStreamDestroy(stream_opp);
+            }
+            if (stream != nullptr) {
+                (void)cudaStreamDestroy(stream);
+            }
+        }
+    } es{};
+
+    ck(cudaStreamCreate(&es.stream), "eval stream");
+    if (cand_is_hydra != opp_is_hydra) {
+        ck(cudaStreamCreateWithFlags(&es.stream_opp, cudaStreamNonBlocking), "eval opp stream");
+        ck(cudaEventCreateWithFlags(&es.ev_infer_start, cudaEventDisableTiming), "eval ev start");
+        ck(cudaEventCreateWithFlags(&es.ev_opp_done, cudaEventDisableTiming), "eval ev done");
+    }
+    cudaStream_t const stream = es.stream;
+    cudaStream_t const stream_opp = es.stream_opp;
+    cudaEvent_t const ev_infer_start = es.ev_infer_start;
+    cudaEvent_t const ev_opp_done = es.ev_opp_done;
 
     // Optional Rung 1..4 candidate search engine (only allocated when cfg.search_rung > 0)
     std::unique_ptr<V72ModelParams> s_privq;
@@ -1049,7 +1581,8 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                 s_fast->load_safetensors(cfg.cand_fast_ckpt, false);
             }
         }
-        const int kw = std::max({1, cfg.search_worlds, cfg.search_screen_worlds});
+        const int kw_base = cfg.search_bayes_reweight ? (2 * cfg.search_worlds) : cfg.search_worlds;
+        const int kw = std::max({1, kw_base, cfg.search_screen_worlds});
         const int rl = std::max({kw, 256, 2 * cfg.search_confirm_worlds});
         s_eng = std::make_unique<V72SearchR34Engine>();
         s_eng->init(cand_m.v72_cfg, q_cfg, b_cfg, f_cfg, tables_owner, kw, rl);
@@ -1061,11 +1594,10 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     }
 
     std::vector<U64> h_seeds(static_cast<Sz>(B));
+    std::vector<std::uint8_t> h_lane_swap(static_cast<Sz>(B), 0U);
     std::vector<std::uint8_t> h_ranks(static_cast<Sz>(B));
     std::vector<std::int32_t> h_scores(static_cast<Sz>(B));
     std::vector<mahcu::AivatLaneState> h_aivat(cfg.use_aivat ? static_cast<Sz>(B) : 0U);
-    const float inv_t_c = (cfg.cand_temp > 1.0e-4F) ? (1.0F / cfg.cand_temp) : 0.0F;
-    const float inv_t_o = (cfg.opp_temp > 1.0e-4F) ? (1.0F / cfg.opp_temp) : 0.0F;
     U64 rng_tick = 0ULL;
 
     struct SearchStatsAccum {
@@ -1082,9 +1614,485 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         std::vector<double> ms_samples;
     } search_acc{};
 
-    auto run_direction = [&](bool swap_seats) -> std::vector<QuadEvalRecord> {
+    const unsigned int blk_b = static_cast<unsigned int>((B + 255) / 256);
+    const unsigned int cmp_blks = static_cast<unsigned int>((B + 3) / 4);
+
+    auto compact_side_desc = [&](bool is_cand, std::uint8_t* lc_full_opt) {
+        const EvalCompactArgs ca{
+            buf.desc_dense,
+            is_cand ? buf.cand_desc_compact : buf.opp_desc_compact,
+            is_cand ? buf.cand_slot_masks : buf.opp_slot_masks,
+            is_cand ? buf.cand_offsets : buf.opp_offsets,
+            is_cand ? buf.cand_lc : buf.opp_lc,
+            lc_full_opt,
+            is_cand ? buf.cand_active_lanes : buf.opp_active_lanes,
+            is_cand ? (buf.d_counters + 2) : (buf.d_counters + 3),
+            is_cand ? (buf.d_counters + 4) : (buf.d_counters + 5),
+            B,
+            buf.compact_cap,
+            buf.cap_cands
+        };
+        v72_eval_count_desc_kernel<<<cmp_blks, 128U, 0U, stream>>>(ca);
+        v72_eval_scan_offsets_kernel<<<1U, 256U, 0U, stream>>>(ca);
+        v72_eval_compact_desc_kernel<<<cmp_blks, 128U, 0U, stream>>>(ca);
+    };
+
+    auto run_infer_both = [&](const EvalInferSide& cs, const EvalInferSide& os) {
+        if (fused_v72_mirror) {
+            cand_m.infer_actions(batch, buf, cs, stream);
+            return;
+        }
+        if (cand_is_hydra != opp_is_hydra && stream_opp != nullptr) {
+            const bool ext_active = cand_is_hydra ? (os.active_n > 0) : (cs.active_n > 0);
+            if (ext_active) {
+                ck(cudaEventRecord(ev_infer_start, stream), "eval rec infer start");
+                ck(cudaStreamWaitEvent(stream_opp, ev_infer_start, 0U), "eval wait infer start");
+            }
+            // Launch Hydra (zero host sync) first on `stream`, then external (Mortal/Epsilon,
+            // which syncs for Pass-2/meta) on `stream_opp` so both execute concurrently on GPU!
+            if (cand_is_hydra) {
+                cand_m.infer_actions(batch, buf, cs, stream);
+                if (os.active_n > 0) {
+                    opp_m.infer_actions(batch, buf, os, stream_opp);
+                }
+            } else {
+                opp_m.infer_actions(batch, buf, os, stream);
+                if (cs.active_n > 0) {
+                    cand_m.infer_actions(batch, buf, cs, stream_opp);
+                }
+            }
+            if (ext_active) {
+                ck(cudaEventRecord(ev_opp_done, stream_opp), "eval rec opp done");
+                ck(cudaStreamWaitEvent(stream, ev_opp_done, 0U), "eval wait opp done");
+            }
+        } else {
+            cand_m.infer_actions(batch, buf, cs, stream);
+            opp_m.infer_actions(batch, buf, os, stream);
+        }
+    };
+
+    constexpr int kMaxEvalTicks = 4096;
+
+    // Unified continuous-refill runner: handles BOTH unified 1v3+3v1 bidirectional (bidir_unified)
+    // AND single-direction continuous refill, with deterministic ascending lane/desc compaction
+    // and deterministic sorted-lane refill assignment!
+    auto run_continuous = [&](bool bidir_unified,
+                              bool single_swap,
+                              std::vector<QuadEvalRecord>& out_1v3,
+                              std::vector<QuadEvalRecord>& out_3v1) {
+        struct QuadSeatAccum {
+            std::uint8_t rank[4] = {0U, 0U, 0U, 0U};
+            std::int32_t score[4] = {25000, 25000, 25000, 25000};
+            float cv[4][mahcu::kAivatChannels] = {};
+            std::uint8_t seen_mask = 0U;
+        };
+        const int n_dirs = bidir_unified ? 2 : 1;
+        const int total_quads = dir_quads * n_dirs;
+        const int total_games = total_quads * 4;
+        std::vector<QuadSeatAccum> qseats[2];
+        qseats[0].resize(static_cast<Sz>(dir_quads));
+        if (bidir_unified) {
+            qseats[1].resize(static_cast<Sz>(dir_quads));
+        }
+        std::vector<int> lane_quad(static_cast<Sz>(B), -1);
+        std::vector<int> lane_dir(static_cast<Sz>(B), 0);
+        int next_idx_for_seat[4] = {wave_quads, wave_quads, wave_quads, wave_quads};
+        int games_finished = 0;
+        const int base_refill_thresh = std::clamp(B / 32, 4, 64);
+
+        auto decode_queue_idx = [&](int k, int& d_out, int& q_out) {
+            if (bidir_unified) {
+                d_out = k & 1;
+                q_out = k >> 1;
+            } else {
+                d_out = 0;
+                q_out = k;
+            }
+        };
+
+        for (int k = 0; k < wave_quads; ++k) {
+            int d = 0;
+            int q = 0;
+            decode_queue_idx(k, d, q);
+            const bool sw = bidir_unified ? (d != 0) : single_swap;
+            const U64 qseed = eval_quad_seed(cfg.seed, q + 1, sw, cfg.indep_dir_seeds);
+            for (int s = 0; s < 4; ++s) {
+                const int g = k * 4 + s;
+                h_seeds[static_cast<Sz>(g)] = qseed;
+                h_lane_swap[static_cast<Sz>(g)] = sw ? 1U : 0U;
+                lane_dir[static_cast<Sz>(g)] = d;
+                lane_quad[static_cast<Sz>(g)] = q;
+            }
+        }
+        ck(cudaMemcpyAsync(
+               buf.lane_seeds,
+               h_seeds.data(),
+               static_cast<Sz>(B) * sizeof(U64),
+               cudaMemcpyHostToDevice,
+               stream
+           ),
+           "eval h2d seeds");
+        if (bidir_unified) {
+            ck(cudaMemcpyAsync(
+                   buf.lane_swap,
+                   h_lane_swap.data(),
+                   static_cast<Sz>(B) * sizeof(std::uint8_t),
+                   cudaMemcpyHostToDevice,
+                   stream
+               ),
+               "eval h2d lane_swap");
+        }
+        batch.reset_with_seeds_async(buf.lane_seeds, stream);
+        mahcu::fast::DeviceBatch fast_fb{};
+        mahcu::Tables fast_tbl{};
+        batch.get_fast_device_handles(&fast_fb, &fast_tbl);
+        ck(cudaMemsetAsync(buf.latched_done, 0, static_cast<Sz>(B), stream), "eval zero latch");
+        ck(cudaMemsetAsync(buf.d_counters + 6, 0, sizeof(U32), stream), "eval zero pend");
+        if (cfg.use_aivat) {
+            batch.aivat_reset_async(buf.aivat_states, nullptr, stream);
+            batch.aivat_observe_post_step_async(buf.aivat_states, stream);
+        }
+
+        const U32 cand_stream =
+            make_v72_rng_stream(V72RngDomain::Eval, 0, (!bidir_unified && single_swap) ? 2 : 0);
+        const U32 opp_stream =
+            make_v72_rng_stream(V72RngDomain::Eval, 0, (!bidir_unified && single_swap) ? 3 : 1);
+
+        auto harvest_and_stage_refill = [&](U32 pend_cnt) -> int {
+            if (pend_cnt == 0U) {
+                return 0;
+            }
+            const U32 n_copy = std::min<U32>(pend_cnt, static_cast<U32>(B));
+            ck(cudaMemcpyAsync(
+                   buf.h_done_records,
+                   buf.done_records,
+                   static_cast<Sz>(n_copy) * sizeof(EvalCompletedRecord),
+                   cudaMemcpyDeviceToHost,
+                   stream
+               ),
+               "eval d2h done recs");
+            ck(cudaMemsetAsync(buf.d_counters + 6, 0, sizeof(U32), stream), "eval zero pend");
+            ck(cudaStreamSynchronize(stream), "eval sync done recs");
+
+            // Deterministic ascending lane order guarantees 100% repeatable lane->quad assignment!
+            std::sort(
+                buf.h_done_records,
+                buf.h_done_records + n_copy,
+                [](const EvalCompletedRecord& a, const EvalCompletedRecord& b) {
+                    return a.lane < b.lane;
+                }
+            );
+
+            int n_refill = 0;
+            for (U32 i = 0U; i < n_copy; ++i) {
+                const EvalCompletedRecord& rec = buf.h_done_records[i];
+                const int g = rec.lane;
+                if (g < 0 || g >= B) {
+                    continue;
+                }
+                const int q = lane_quad[static_cast<Sz>(g)];
+                if (q < 0) {
+                    continue;
+                }
+                const int d = lane_dir[static_cast<Sz>(g)];
+                const int s = g & 3;
+                auto& qs = qseats[d][static_cast<Sz>(q)];
+                qs.rank[s] =
+                    static_cast<std::uint8_t>(std::min(3, static_cast<int>(rec.final_rank)));
+                qs.score[s] = rec.final_score;
+                if (cfg.use_aivat) {
+                    for (int c = 0; c < mahcu::kAivatChannels; ++c) {
+                        qs.cv[s][c] = rec.aivat_accum[c];
+                    }
+                }
+                qs.seen_mask = static_cast<std::uint8_t>(
+                    qs.seen_mask | static_cast<std::uint8_t>(1U << static_cast<unsigned int>(s))
+                );
+                ++games_finished;
+                if (next_idx_for_seat[s] < total_quads) {
+                    const int nk = next_idx_for_seat[s]++;
+                    int nd = 0;
+                    int nq = 0;
+                    decode_queue_idx(nk, nd, nq);
+                    const bool nsw = bidir_unified ? (nd != 0) : single_swap;
+                    lane_dir[static_cast<Sz>(g)] = nd;
+                    lane_quad[static_cast<Sz>(g)] = nq;
+                    buf.h_refill_lanes[n_refill] = g;
+                    buf.h_refill_seeds[n_refill] =
+                        eval_quad_seed(cfg.seed, nq + 1, nsw, cfg.indep_dir_seeds);
+                    buf.h_refill_swap[n_refill] = nsw ? 1U : 0U;
+                    ++n_refill;
+                } else {
+                    lane_quad[static_cast<Sz>(g)] = -1;
+                }
+            }
+            if (n_refill > 0) {
+                ck(cudaMemcpyAsync(
+                       buf.refill_lanes,
+                       buf.h_refill_lanes,
+                       static_cast<Sz>(n_refill) * sizeof(int),
+                       cudaMemcpyHostToDevice,
+                       stream
+                   ),
+                   "eval h2d refill lanes");
+                ck(cudaMemcpyAsync(
+                       buf.refill_seeds,
+                       buf.h_refill_seeds,
+                       static_cast<Sz>(n_refill) * sizeof(U64),
+                       cudaMemcpyHostToDevice,
+                       stream
+                   ),
+                   "eval h2d refill seeds");
+                if (bidir_unified) {
+                    ck(cudaMemcpyAsync(
+                           buf.refill_swap,
+                           buf.h_refill_swap,
+                           static_cast<Sz>(n_refill) * sizeof(std::uint8_t),
+                           cudaMemcpyHostToDevice,
+                           stream
+                       ),
+                       "eval h2d refill swap");
+                }
+            }
+            return n_refill;
+        };
+
+        auto enqueue_staged_refill = [&](int n_refill) {
+            if (n_refill <= 0) {
+                return;
+            }
+            const unsigned int r_blks = static_cast<unsigned int>((n_refill + 255) / 256);
+            v72_eval_prepare_refill_kernel<<<r_blks, 256U, 0U, stream>>>(
+                {buf.refill_lanes,
+                 buf.refill_seeds,
+                 bidir_unified ? buf.refill_swap : nullptr,
+                 n_refill,
+                 buf.lane_seeds,
+                 bidir_unified ? buf.lane_swap : nullptr,
+                 buf.latched_done,
+                 fast_fb.cold_queue,
+                 fast_fb.cold_count,
+                 cfg.use_aivat ? buf.aivat_states : nullptr}
+            );
+            mahcu::fast::launch_fast_reset_fallback(fast_fb, cfg.seed, fast_tbl, ecfg, stream);
+            if (cfg.use_aivat) {
+                batch.aivat_observe_post_step_async(buf.aivat_states, stream);
+            }
+        };
+
+        const int n_waves_equiv = (total_quads + wave_quads - 1) / wave_quads;
+        const int max_dir_ticks = std::max(kMaxEvalTicks, n_waves_equiv * kMaxEvalTicks);
+        for (int tick = 0; tick < max_dir_ticks; ++tick) {
+            batch.extract_lane_rollout_meta_async(buf.meta, B, stream);
+            if (need_v72) {
+                mahcu::PacketV72DenseViews pv{};
+                pv.tok_v71_bf16 = buf.tok71_bf16;
+                pv.desc_i8 = buf.desc_dense;
+                pv.tok_v72_pub_bf16 = buf.tok72_pub_bf16;
+                pv.events_u32 = need_events ? buf.events_u32 : nullptr;
+                pv.event_lens = need_events ? buf.event_lens : nullptr;
+                batch.encode_packet_v72_dense_async(pv, stream);
+            } else if (need_v71) {
+                mahcu::PacketV71DenseViews pv{};
+                pv.tokens_bf16 = buf.tok71_bf16;
+                pv.desc_i8 = buf.desc_dense;
+                batch.encode_packet_v71_dense_async(pv, stream);
+            }
+
+            // Zero counters [0..5] only; [6] accumulates newly-finished lanes until drained!
+            ck(cudaMemsetAsync(buf.d_counters, 0, 6U * sizeof(U32), stream), "eval zero ctrs");
+            v72_eval_latch_outcomes_kernel<<<blk_b, 256U, 0U, stream>>>(
+                {buf.meta,
+                 fast_fb.hot,
+                 bidir_unified ? buf.lane_swap : nullptr,
+                 buf.cand_act,
+                 buf.opp_act,
+                 nullptr,
+                 buf.latched_done,
+                 buf.final_rank,
+                 buf.final_score,
+                 buf.d_counters + 0,
+                 need_events ? buf.event_lens : nullptr,
+                 buf.d_counters + 1,
+                 buf.cand_lane_mask,
+                 buf.opp_lane_mask,
+                 nullptr,
+                 cfg.use_aivat ? buf.aivat_states : nullptr,
+                 buf.done_records,
+                 buf.d_counters + 6,
+                 B,
+                 (!bidir_unified && single_swap) ? 1 : 0}
+            );
+            v72_eval_compact_active_lanes_kernel<<<1U, 256U, 0U, stream>>>(
+                {buf.cand_lane_mask,
+                 buf.opp_lane_mask,
+                 buf.cand_active_lanes,
+                 buf.d_counters + 2,
+                 buf.opp_active_lanes,
+                 buf.d_counters + 3,
+                 B,
+                 fused_v72_mirror ? 1 : 0}
+            );
+            if (cand_is_hydra) {
+                compact_side_desc(true, nullptr);
+            }
+            if (opp_is_hydra_exec) {
+                compact_side_desc(false, nullptr);
+            }
+
+            ck(cudaMemcpyAsync(
+                   buf.h_u32_pinned,
+                   buf.d_counters,
+                   7U * sizeof(U32),
+                   cudaMemcpyDeviceToHost,
+                   stream
+               ),
+               "eval d2h ctrs");
+            ck(cudaStreamSynchronize(stream), "eval sync tick");
+
+            const U32 done_cnt = buf.h_u32_pinned[0];
+            const U32 pend_cnt = buf.h_u32_pinned[6];
+            const int rem_queued = (total_quads - next_idx_for_seat[0]) +
+                (total_quads - next_idx_for_seat[1]) + (total_quads - next_idx_for_seat[2]) +
+                (total_quads - next_idx_for_seat[3]);
+            if (done_cnt >= static_cast<U32>(B)) {
+                const int nr = harvest_and_stage_refill(pend_cnt);
+                if (nr > 0) {
+                    enqueue_staged_refill(nr);
+                    continue;
+                }
+                break;
+            }
+
+            int staged_refill = 0;
+            if (rem_queued > 0 && pend_cnt > 0U) {
+                const int eff_thresh = std::min(base_refill_thresh, rem_queued);
+                if (static_cast<int>(pend_cnt) >= eff_thresh) {
+                    staged_refill = harvest_and_stage_refill(pend_cnt);
+                }
+            }
+
+            const int active_evlen =
+                std::max(1, std::min<int>(kV72MaxEvents, static_cast<int>(buf.h_u32_pinned[1])));
+            const int cand_act_n = static_cast<int>(buf.h_u32_pinned[2]);
+            const int opp_act_n = static_cast<int>(buf.h_u32_pinned[3]);
+            const int cand_tc = static_cast<int>(std::min<U32>(buf.h_u32_pinned[4], buf.cap_cands));
+            const int opp_tc = static_cast<int>(std::min<U32>(buf.h_u32_pinned[5], buf.cap_cands));
+
+            ++rng_tick;
+            run_infer_both(
+                {buf.cand_lane_mask,
+                 buf.cand_active_lanes,
+                 buf.cand_desc_compact,
+                 buf.cand_offsets,
+                 buf.cand_lc,
+                 cand_act_n,
+                 cand_tc,
+                 active_evlen,
+                 inv_t_c,
+                 rng_tick,
+                 cfg.seed,
+                 cand_stream,
+                 buf.cand_logits,
+                 buf.cand_act,
+                 fused_v72_mirror ? buf.opp_act : nullptr},
+                {buf.opp_lane_mask,
+                 buf.opp_active_lanes,
+                 buf.opp_desc_compact,
+                 buf.opp_offsets,
+                 buf.opp_lc,
+                 opp_act_n,
+                 opp_tc,
+                 active_evlen,
+                 inv_t_o,
+                 rng_tick,
+                 cfg.seed,
+                 opp_stream,
+                 buf.opp_logits,
+                 buf.opp_act,
+                 nullptr}
+            );
+            v72_eval_merge_actions_kernel<<<blk_b, 256U, 0U, stream>>>(
+                {buf.meta,
+                 nullptr,
+                 bidir_unified ? buf.lane_swap : nullptr,
+                 buf.cand_act,
+                 buf.opp_act,
+                 buf.merged_act,
+                 nullptr,
+                 nullptr,
+                 nullptr,
+                 nullptr,
+                 nullptr,
+                 nullptr,
+                 nullptr,
+                 nullptr,
+                 nullptr,
+                 nullptr,
+                 nullptr,
+                 nullptr,
+                 B,
+                 (!bidir_unified && single_swap) ? 1 : 0}
+            );
+            if (cfg.use_aivat) {
+                batch.aivat_pre_action_ura_async(buf.merged_act, buf.aivat_states, stream);
+            }
+            batch.step_cohort_async(buf.merged_act, stream, true);
+            if (cfg.use_aivat) {
+                batch.aivat_observe_post_step_async(buf.aivat_states, stream);
+            }
+            if (staged_refill > 0) {
+                enqueue_staged_refill(staged_refill);
+            }
+        }
+
+        if (games_finished != total_games) {
+            throw std::runtime_error(
+                "run_v72_paired_eval: continuous refill finished " +
+                std::to_string(games_finished) + " of " + std::to_string(total_games) + " games"
+            );
+        }
+        auto emit_dir = [&](int d, std::vector<QuadEvalRecord>& dst) {
+            dst.clear();
+            dst.reserve(static_cast<Sz>(dir_quads));
+            for (int q = 0; q < dir_quads; ++q) {
+                const auto& qs = qseats[d][static_cast<Sz>(q)];
+                if (qs.seen_mask != 0xFU) {
+                    throw std::runtime_error(
+                        "run_v72_paired_eval: incomplete seat mask for quad " + std::to_string(q)
+                    );
+                }
+                QuadEvalRecord rec{};
+                for (int r = 0; r < 4; ++r) {
+                    rec.p[r] = 0.0;
+                }
+                double sc = 0.0;
+                for (int s = 0; s < 4; ++s) {
+                    const int rk = std::min(3, static_cast<int>(qs.rank[s]));
+                    rec.p[rk] += 0.25;
+                    sc += static_cast<double>(qs.score[s]);
+                    if (cfg.use_aivat) {
+                        for (int c = 0; c < mahcu::kAivatChannels; ++c) {
+                            rec.cv[c] += 0.25 * static_cast<double>(qs.cv[s][c]);
+                        }
+                    }
+                }
+                rec.mean_score = sc * 0.25;
+                dst.push_back(rec);
+            }
+        };
+        emit_dir(0, out_1v3);
+        if (bidir_unified) {
+            emit_dir(1, out_3v1);
+        }
+    };
+
+    auto run_wave_direction = [&](bool swap_seats) -> std::vector<QuadEvalRecord> {
         std::vector<QuadEvalRecord> out;
         out.reserve(static_cast<Sz>(dir_quads));
+        const U32 cand_stream = make_v72_rng_stream(V72RngDomain::Eval, 0, swap_seats ? 2 : 0);
+        const U32 opp_stream = make_v72_rng_stream(V72RngDomain::Eval, 0, swap_seats ? 3 : 1);
+
         int quads_done = 0;
         while (quads_done < dir_quads) {
             const int active_quads = std::min(wave_quads, dir_quads - quads_done);
@@ -1108,12 +2116,20 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
             mahcu::Tables fast_tbl{};
             batch.get_fast_device_handles(&fast_fb, &fast_tbl);
             ck(cudaMemsetAsync(buf.latched_done, 0, static_cast<Sz>(B), stream), "eval zero latch");
+            ck(cudaMemsetAsync(buf.final_rank, 0, static_cast<Sz>(B), stream), "eval zero rank");
+            ck(cudaMemsetAsync(
+                   buf.final_score,
+                   0,
+                   static_cast<Sz>(B) * sizeof(std::int32_t),
+                   stream
+               ),
+               "eval zero score");
             if (cfg.use_aivat) {
                 batch.aivat_reset_async(buf.aivat_states, nullptr, stream);
                 batch.aivat_observe_post_step_async(buf.aivat_states, stream);
             }
 
-            constexpr int kMaxEvalTicks = 4096;
+            bool wave_done = false;
             for (int tick = 0; tick < kMaxEvalTicks; ++tick) {
                 batch.extract_lane_rollout_meta_async(buf.meta, B, stream);
                 if (need_v72) {
@@ -1132,10 +2148,10 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                 }
 
                 ck(cudaMemsetAsync(buf.d_counters, 0, 6U * sizeof(U32), stream), "eval zero ctrs");
-                const unsigned int blk_b = static_cast<unsigned int>((B + 255) / 256);
                 v72_eval_latch_outcomes_kernel<<<blk_b, 256U, 0U, stream>>>(
                     {buf.meta,
                      fast_fb.hot,
+                     nullptr,
                      buf.cand_act,
                      buf.opp_act,
                      nullptr,
@@ -1147,43 +2163,29 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                      buf.d_counters + 1,
                      buf.cand_lane_mask,
                      buf.opp_lane_mask,
+                     (s_eng != nullptr) ? buf.lc : nullptr,
+                     nullptr,
+                     nullptr,
+                     nullptr,
+                     B,
+                     swap_seats ? 1 : 0}
+                );
+                v72_eval_compact_active_lanes_kernel<<<1U, 256U, 0U, stream>>>(
+                    {buf.cand_lane_mask,
+                     buf.opp_lane_mask,
                      buf.cand_active_lanes,
                      buf.d_counters + 2,
                      buf.opp_active_lanes,
                      buf.d_counters + 3,
-                     (s_eng != nullptr) ? buf.lc : nullptr,
                      B,
-                     swap_seats ? 1 : 0}
+                     fused_v72_mirror ? 1 : 0}
                 );
 
-                const unsigned int cmp_blks = static_cast<unsigned int>((B + 3) / 4);
                 if (cand_is_hydra) {
-                    v72_eval_compact_desc_kernel<<<cmp_blks, 128U, 0U, stream>>>(
-                        {buf.desc_dense,
-                         buf.cand_desc_compact,
-                         buf.cand_offsets,
-                         buf.cand_lc,
-                         (s_eng != nullptr) ? buf.lc : nullptr,
-                         buf.cand_active_lanes,
-                         buf.d_counters + 2,
-                         buf.d_counters + 4,
-                         B,
-                         buf.cap_cands}
-                    );
+                    compact_side_desc(true, (s_eng != nullptr) ? buf.lc : nullptr);
                 }
-                if (opp_is_hydra) {
-                    v72_eval_compact_desc_kernel<<<cmp_blks, 128U, 0U, stream>>>(
-                        {buf.desc_dense,
-                         buf.opp_desc_compact,
-                         buf.opp_offsets,
-                         buf.opp_lc,
-                         nullptr,
-                         buf.opp_active_lanes,
-                         buf.d_counters + 3,
-                         buf.d_counters + 5,
-                         B,
-                         buf.cap_cands}
-                    );
+                if (opp_is_hydra_exec) {
+                    compact_side_desc(false, nullptr);
                 }
 
                 ck(cudaMemcpyAsync(
@@ -1196,6 +2198,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                    "eval d2h ctrs");
                 ck(cudaStreamSynchronize(stream), "eval sync tick");
                 if (buf.h_u32_pinned[0] >= static_cast<U32>(B)) {
+                    wave_done = true;
                     break;
                 }
                 const int active_evlen = std::max(
@@ -1210,13 +2213,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                     static_cast<int>(std::min<U32>(buf.h_u32_pinned[5], buf.cap_cands));
 
                 ++rng_tick;
-                const U32 cand_stream =
-                    make_v72_rng_stream(V72RngDomain::Eval, 0, swap_seats ? 2 : 0);
-                const U32 opp_stream =
-                    make_v72_rng_stream(V72RngDomain::Eval, 0, swap_seats ? 3 : 1);
-                cand_m.infer_actions(
-                    batch,
-                    buf,
+                run_infer_both(
                     {buf.cand_lane_mask,
                      buf.cand_active_lanes,
                      buf.cand_desc_compact,
@@ -1230,12 +2227,8 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                      cfg.seed,
                      cand_stream,
                      buf.cand_logits,
-                     buf.cand_act},
-                    stream
-                );
-                opp_m.infer_actions(
-                    batch,
-                    buf,
+                     buf.cand_act,
+                     fused_v72_mirror ? buf.opp_act : nullptr},
                     {buf.opp_lane_mask,
                      buf.opp_active_lanes,
                      buf.opp_desc_compact,
@@ -1249,14 +2242,15 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                      cfg.seed,
                      opp_stream,
                      buf.opp_logits,
-                     buf.opp_act},
-                    stream
+                     buf.opp_act,
+                     nullptr}
                 );
                 v72_eval_merge_actions_kernel<<<blk_b, 256U, 0U, stream>>>(
-                    {buf.meta, nullptr, buf.cand_act, buf.opp_act, buf.merged_act,
-                     nullptr,  nullptr, nullptr,      nullptr,     nullptr,
-                     nullptr,  nullptr, nullptr,      nullptr,     nullptr,
-                     nullptr,  nullptr, nullptr,      B,           swap_seats ? 1 : 0}
+                    {buf.meta,    nullptr,        nullptr, buf.cand_act,
+                     buf.opp_act, buf.merged_act, nullptr, nullptr,
+                     nullptr,     nullptr,        nullptr, nullptr,
+                     nullptr,     nullptr,        nullptr, nullptr,
+                     nullptr,     nullptr,        B,       swap_seats ? 1 : 0}
                 );
 
                 if (s_eng != nullptr) {
@@ -1315,6 +2309,11 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                                 h_lc[static_cast<Sz>(g)] > 1U && is_cand_lane(g)) {
                                 V72SearchR34Config scfg{};
                                 scfg.rung = static_cast<V72Rung>(std::clamp(cfg.search_rung, 0, 4));
+                                if (cfg.search_ataraxos_core) {
+                                    v72_apply_ataraxos_core_defaults(scfg);
+                                    scfg.rung =
+                                        static_cast<V72Rung>(std::clamp(cfg.search_rung, 0, 4));
+                                }
                                 scfg.num_worlds = cfg.search_worlds;
                                 scfg.rollout_depth = cfg.search_depth;
                                 scfg.tau = cfg.search_tau;
@@ -1328,7 +2327,17 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                                 scfg.screen_worlds = cfg.search_screen_worlds;
                                 scfg.confirm_worlds = cfg.search_confirm_worlds;
                                 scfg.enable_policy_portfolio = cfg.search_policy_portfolio;
-                                scfg.rng_seed = rng_tick ^
+                                if (cfg.search_rollout_to_kyoku_end) {
+                                    scfg.rollout_to_kyoku_end = true;
+                                }
+                                scfg.enable_bayes_reweight = cfg.search_bayes_reweight;
+                                scfg.bayes_ess_floor = cfg.search_bayes_ess_floor;
+                                scfg.privq_factorization_a = cfg.privq_factorization_a;
+                                scfg.enable_agari_certified = cfg.enable_agari_certified;
+                                scfg.rng_seed = cfg.seed ^
+                                    (static_cast<U64>(quads_done + (swap_seats ? 0x100000 : 0)) *
+                                     static_cast<U64>(0xBF58476D1CE4E5B9ULL)) ^
+                                    (rng_tick * static_cast<U64>(0x94D049BB133111EBULL)) ^
                                     (static_cast<U64>(g) * static_cast<U64>(0x9E3779B97F4A7C15ULL));
                                 const auto t_s0 = std::chrono::steady_clock::now();
                                 const auto sr = s_eng->search_state(
@@ -1390,6 +2399,12 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                     batch.aivat_observe_post_step_async(buf.aivat_states, stream);
                 }
             }
+            if (!wave_done) {
+                throw std::runtime_error(
+                    "run_v72_paired_eval: wave exceeded kMaxEvalTicks=" +
+                    std::to_string(kMaxEvalTicks)
+                );
+            }
 
             ck(cudaMemcpyAsync(
                    h_ranks.data(),
@@ -1445,12 +2460,22 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     };
 
     const auto t_start = std::chrono::steady_clock::now();
-    const auto quads_1v3 = run_direction(false);
+    std::vector<QuadEvalRecord> quads_1v3;
     std::vector<QuadEvalRecord> quads_3v1_opp;
-    if (cfg.bidirectional) {
-        quads_3v1_opp = run_direction(true);
+    if (use_unified_bidir) {
+        run_continuous(true, false, quads_1v3, quads_3v1_opp);
+    } else if (cfg.continuous_refill && s_eng == nullptr && dir_quads > wave_quads) {
+        std::vector<QuadEvalRecord> unused_3v1;
+        run_continuous(false, false, quads_1v3, unused_3v1);
+        if (cfg.bidirectional) {
+            run_continuous(false, true, quads_3v1_opp, unused_3v1);
+        }
+    } else {
+        quads_1v3 = run_wave_direction(false);
+        if (cfg.bidirectional) {
+            quads_3v1_opp = run_wave_direction(true);
+        }
     }
-    (void)cudaStreamDestroy(stream);
     const double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 
@@ -1537,7 +2562,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         }
     }
     if (!cfg.json_out.empty()) {
-        write_eval_json(cfg.json_out, cfg, sum);
+        write_eval_json(cfg.json_out, cfg, sum, eff_batch_games, fused_v72_mirror);
     }
     return sum;
 }

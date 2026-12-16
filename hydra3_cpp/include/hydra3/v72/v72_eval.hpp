@@ -53,6 +53,16 @@ struct V72EvalConfig {
     int search_screen_worlds = 0;
     int search_confirm_worlds = 0;
     bool search_policy_portfolio = false;
+    bool search_ataraxos_core = false;
+    bool search_rollout_to_kyoku_end = false;
+    bool search_bayes_reweight = false;
+    float search_bayes_ess_floor = 0.45F;
+    bool privq_factorization_a = false;
+    bool enable_agari_certified = true;
+    bool continuous_refill =
+        true;  // refill finished game slots with queued quads (kills wave-tail straggler drain)
+    bool auto_batch_games =
+        false;  // when true (CLI default without --batch-games), pick GPU-optimal batch (2048 GH200)
     std::uint64_t seed = 72500ULL;
 };
 
@@ -72,7 +82,7 @@ struct V72EvalSummary {
     double stable_dan_houou_se = 0.0;
     double stable_dan_tokujou = 5.0;
     double stable_dan_tokujou_se = 0.0;
-    double arena_pl_norm = 0.0;  // mean of {+1.0, +0.6, 0.0, -1.2} (RiichiDev Plackett-Luce)
+    double arena_pl_norm = 0.1;  // mean of {+1.0, +0.6, 0.0, -1.2} (RiichiDev Plackett-Luce)
     double arena_pl_norm_se = 0.0;
     double arena_pl_raw = 0.0;  // mean of {3/4, 5/12, -1/12, -13/12}
     double arena_pl_raw_se = 0.0;

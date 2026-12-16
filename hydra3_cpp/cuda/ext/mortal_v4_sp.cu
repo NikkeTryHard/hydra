@@ -3,6 +3,7 @@
 // calc_shanten_down=false) and emitting observation channels 889..1011.
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -18,13 +19,16 @@ namespace {
 using namespace mahcu;
 
 constexpr u32 kFullMask = 0xFFFFFFFFU;
-constexpr std::size_t kGlobalSpCacheSlots = 1ULL << 20U;  // 1,048,576 shared slots (~247 MB fixed)
-constexpr u32 kGlobalSpCacheMask = static_cast<u32>(kGlobalSpCacheSlots - 1ULL);
+// Compact 128K-slot L2-resident cache (~30.9 MB < 48 MB RTX 5070 L2 & < 50 MB GH200 L2):
+// bumped by launch_gen per micro-wave -> ZERO cudaMemset, ZERO overflow, ZERO HBM thrashing!
+constexpr std::size_t kL2SpCacheSlots = 1ULL << 17U;
 constexpr int kMaxCandsPerSlot = 14;
 constexpr int kMaxHiTasksPerSlot =
     kMaxCandsPerSlot * 37;  // exact upper bound for depth-1 DRAW(3) split
-constexpr unsigned int kSpPersistentWorkers =
-    576U;  // exact 1.00 full wave (48 SMs x 12) on RTX 5070
+constexpr int kHiMicroWaveSlots = 12;  // <=12 cur_sh==3 slots/wave (~35-45% L2 load factor)
+constexpr int kLoMicroWaveSlots = 96;  // <=96 cur_sh<=2 slots/wave (~25-35% L2 load factor)
+constexpr unsigned int kHiWorkersPerSm = 6U;  // caps concurrent warps/slot (kills thundering herd)
+constexpr unsigned int kLoWorkersPerSm = 12U;  // full SM saturation on independent cur_sh<=2 tasks
 
 __device__ __constant__ float kUradoraProb[5][13] = {
     {0.639485F, 0.327801F, 0.0327134F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F},
@@ -145,6 +149,8 @@ struct SpSlotState {
     u8 sp_can_disc;
     u8 cur_sh;
     u8 n_cands;
+    u16 n_hi_tasks;
+    u16 cand_task_off[kMaxCandsPerSlot + 1];
     u32 cur_hm, cur_hp, cur_hs, cur_hz;
     SpCandSummary cands[kMaxCandsPerSlot];
 };
@@ -161,9 +167,10 @@ struct alignas(16) SpTask {
     u32 drawn_key;
 };
 
-// Lean worker SMEM (~2.6 KB/block -> 100% theoretical occupancy on sm_120!)
+// Lean worker SMEM (~3.1 KB/block -> high occupancy on both sm_90a and sm_120!)
 struct SpWorkerSmem {
     SpFrame stack[7];
+    MortalShantenBase sh_base;
     i8 h37[37];
     i8 dora34[34];
     u8 init_wall[34];
@@ -176,8 +183,7 @@ struct SpWorkerSmem {
     u8 calc_w_riichi;
     u8 is_oya;
     u8 pad0;
-    float leaf_scores[4];
-    int leaf_valid;
+    float leaf_sc[32][4];
     float child_tp[kMaxSpTurns];
     float child_wp[kMaxSpTurns];
     float child_ev[kMaxSpTurns];
@@ -274,15 +280,17 @@ __device__ __forceinline__ void rebuild_wall_from_drawn_warp(
     __syncwarp();
 }
 
-__device__ __forceinline__ void compute_leaf_scores_lane0(
+// Warp-safe, read-only leaf yaku + uradora scorer (no sm.cur_wall mutation -> 32-lane parallel!).
+__device__ __forceinline__ bool compute_leaf_scores_lane(
     const MortalExtractedState& e,
     const Tables& tables,
-    SpWorkerSmem& sm,
+    const SpWorkerSmem& sm,
     u32 hm,
     u32 hp,
     u32 hs,
     u32 hz,
-    int win_t37
+    int win_t37,
+    float* out_sc4
 ) noexcept {
     const int mc = static_cast<int>((hz >> 24U) & 7U);
     const bool assume_r = (sm.assume_riichi != 0U);
@@ -303,32 +311,35 @@ __device__ __forceinline__ void compute_leaf_scores_lane0(
         false
     );
     if (!yv.has_yaku) {
-        sm.leaf_valid = 0;
-        return;
+        return false;
     }
-    sm.leaf_valid = 1;
     if (yv.fu == 0) {
         const float ypts = static_cast<float>(
             mortal_point_from_base(is_oya, 8000 * ((yv.fan > 0) ? yv.fan : 1)).tsumo_total
         );
-        sm.leaf_scores[0] = ypts;
-        sm.leaf_scores[1] = ypts;
-        sm.leaf_scores[2] = ypts;
-        sm.leaf_scores[3] = ypts;
-        return;
+        out_sc4[0] = ypts;
+        out_sc4[1] = ypts;
+        out_sc4[2] = ypts;
+        out_sc4[3] = ypts;
+        return true;
     }
     const int fu = yv.fu;
     const int han = yv.fan;
     if (assume_r && e.n_dora_ind == 1U) {
+        const int wf = to_tile_type(win_t37);
         u32 wm = hm, wp = hp, ws = hs, wz = hz;
         mortal_swar_add_t37(wm, wp, ws, wz, win_t37);
         int n1 = 0, n2 = 0, n3 = 0, n4 = 0;
         int tot_w = 0;
         for (int f = 0; f < 34; ++f) {
-            tot_w += static_cast<int>(sm.cur_wall[f]);
+            const int w_cur =
+                static_cast<int>(sm.cur_wall[f]) - ((f == wf && sm.cur_wall[f] > 0U) ? 1 : 0);
+            tot_w += w_cur;
             const int c = mortal_swar_cnt(wm, wp, ws, wz, f);
             if (c > 0 && c <= 4) {
-                const int wc = static_cast<int>(sm.cur_wall[mortal_dora_prev(f)]);
+                const int pf = mortal_dora_prev(f);
+                const int wc = static_cast<int>(sm.cur_wall[pf]) -
+                    ((pf == wf && sm.cur_wall[pf] > 0U) ? 1 : 0);
                 if (c == 1)
                     n1 += wc;
                 else if (c == 2)
@@ -359,7 +370,7 @@ __device__ __forceinline__ void compute_leaf_scores_lane0(
             if (n4 > 0)
                 ev += (static_cast<float>(n4) * inv_w) *
                     static_cast<float>(mortal_point_calc(is_oya, fu, han + i + 4).tsumo_total);
-            sm.leaf_scores[i] = ev;
+            out_sc4[i] = ev;
         }
     } else if (assume_r && e.n_dora_ind > 1U) {
         const int row = (e.n_dora_ind <= 5U) ? (static_cast<int>(e.n_dora_ind) - 1) : 4;
@@ -372,14 +383,14 @@ __device__ __forceinline__ void compute_leaf_scores_lane0(
                         static_cast<float>(mortal_point_calc(is_oya, fu, han + i + j).tsumo_total);
                 }
             }
-            sm.leaf_scores[i] = ev;
+            out_sc4[i] = ev;
         }
     } else {
         for (int i = 0; i < 4; ++i) {
-            sm.leaf_scores[i] =
-                static_cast<float>(mortal_point_calc(is_oya, fu, han + i).tsumo_total);
+            out_sc4[i] = static_cast<float>(mortal_point_calc(is_oya, fu, han + i).tsumo_total);
         }
     }
+    return true;
 }
 
 // 2-tier L1-line (4-way first -> 12-way fallback) lock-free lookup into 1M-slot SoA cache!
@@ -388,6 +399,7 @@ __device__ __forceinline__ void compute_leaf_scores_lane0(
 __device__ __forceinline__ bool sp_cache_lookup(
     const SpCacheKey* keys,
     const SpCacheVal* vals,
+    u32 cache_mask,
     u32 hm,
     u32 hp,
     u32 hs,
@@ -406,7 +418,7 @@ __device__ __forceinline__ bool sp_cache_lookup(
     bool empty = false;
     int probe_idx = 0;
     if (lane < 4) {
-        probe_idx = static_cast<int>((h0 + static_cast<u32>(lane)) & kGlobalSpCacheMask);
+        probe_idx = static_cast<int>((h0 + static_cast<u32>(lane)) & cache_mask);
         const u32 pg = ld_relaxed_u32(&keys[probe_idx].pub_gen);
         if (pg == ready_gen) {
             (void)ld_acquire_u32(&keys[probe_idx].pub_gen);
@@ -424,7 +436,7 @@ __device__ __forceinline__ bool sp_cache_lookup(
             return false;
         }
         if (lane < 12) {
-            probe_idx = static_cast<int>((h0 + static_cast<u32>(lane + 4)) & kGlobalSpCacheMask);
+            probe_idx = static_cast<int>((h0 + static_cast<u32>(lane + 4)) & cache_mask);
             const u32 pg = ld_relaxed_u32(&keys[probe_idx].pub_gen);
             if (pg == ready_gen) {
                 (void)ld_acquire_u32(&keys[probe_idx].pub_gen);
@@ -451,26 +463,26 @@ __device__ __forceinline__ bool sp_cache_lookup(
     return true;
 }
 
-// Lock-free write-once-per-launch publication into the unified 1M-slot SoA cache!
-// Lane 0 claims slot via CAS (probing with ld.relaxed.gpu -> zero CCTL.IVALL on misses),
-// all T lanes write vals in parallel (coalesced 1-transaction store!), __threadfence(),
-// then lane 0 publishes ready_gen via st.release.gpu!
+// Lock-free write-once-per-wave publication into the L2-resident 128K-slot SoA cache!
+// ZERO __threadfence(): lane 0 alone writes keys + vals[0..T-1] and publishes ready_gen via
+// st.release.gpu, which formally orders all prior stores by lane 0 under the PTX memory model!
 __device__ __forceinline__ void sp_cache_store(
     SpCacheKey* keys,
     SpCacheVal* vals,
+    u32 cache_mask,
     const SpFrame& fr,
     u32 slot_kind_sh,
     u32 launch_gen,
     int T,
     int lane
 ) noexcept {
-    int claimed_idx = -1;
-    const u32 busy_gen = launch_gen << 1U;
-    const u32 ready_gen = busy_gen | 1U;
+    __syncwarp();
     if (lane == 0) {
+        const u32 busy_gen = launch_gen << 1U;
+        const u32 ready_gen = busy_gen | 1U;
         const u32 h0 = hash_sp_key(fr.hm, fr.hp, fr.hs, fr.hz, fr.drawn_key, slot_kind_sh);
         for (int p = 0; p < 16; ++p) {
-            const int idx = static_cast<int>((h0 + static_cast<u32>(p)) & kGlobalSpCacheMask);
+            const int idx = static_cast<int>((h0 + static_cast<u32>(p)) & cache_mask);
             const u32 pg = ld_relaxed_u32(&keys[idx].pub_gen);
             if (pg == ready_gen) {
                 (void)ld_acquire_u32(&keys[idx].pub_gen);
@@ -488,25 +500,17 @@ __device__ __forceinline__ void sp_cache_store(
                     keys[idx].hz = fr.hz;
                     keys[idx].drawn_key = fr.drawn_key;
                     keys[idx].slot_kind_sh = slot_kind_sh;
-                    claimed_idx = idx;
+                    SpCacheVal& dst = vals[idx];
+                    for (int t = 0; t < T; ++t) {
+                        dst.tp[t] = fr.tp[t];
+                        dst.wp[t] = fr.wp[t];
+                        dst.ev[t] = fr.ev[t];
+                    }
+                    st_release_u32(&keys[idx].pub_gen, ready_gen);
                     break;
                 }
             }
         }
-    }
-    claimed_idx = __shfl_sync(kFullMask, claimed_idx, 0);
-    if (claimed_idx < 0) {
-        return;
-    }
-    if (lane < T) {
-        vals[claimed_idx].tp[lane] = fr.tp[lane];
-        vals[claimed_idx].wp[lane] = fr.wp[lane];
-        vals[claimed_idx].ev[lane] = fr.ev[lane];
-    }
-    __threadfence();
-    __syncwarp();
-    if (lane == 0) {
-        st_release_u32(&keys[claimed_idx].pub_gen, ready_gen);
     }
     __syncwarp();
 }
@@ -519,22 +523,26 @@ __device__ __forceinline__ void populate_draw_frame(
     int lane
 ) noexcept {
     rebuild_wall_from_drawn_warp(sm, fr.drawn_key, lane);
+    const int len_div3 = static_cast<int>(e.len_div3);
+    const int target_sh = static_cast<int>(fr.sh) - 1;
+    mortal_shanten_base_init_warp(tables, fr.hm, fr.hp, fr.hs, fr.hz, len_div3, lane, sm.sh_base);
     bool imp0 = false;
     if (sm.cur_wall[lane] > 0U) {
-        u32 tm = fr.hm, tp = fr.hp, ts = fr.hs, tz = fr.hz;
-        mortal_swar_add(tm, tp, ts, tz, lane, 1);
-        imp0 =
-            (mortal_shanten_swar(tables, tm, tp, ts, tz, static_cast<int>(e.len_div3)) ==
-             static_cast<int>(fr.sh) - 1);
+        const int c0 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, lane);
+        if (c0 < 4) {
+            imp0 =
+                (mortal_shanten_inc_1tile(tables, sm.sh_base, lane, c0, 1, len_div3) == target_sh);
+        }
     }
     const u32 mask_lo = __ballot_sync(kFullMask, imp0);
     bool imp1 = false;
     if (lane < 2 && sm.cur_wall[32 + lane] > 0U) {
-        u32 tm = fr.hm, tp = fr.hp, ts = fr.hs, tz = fr.hz;
-        mortal_swar_add(tm, tp, ts, tz, 32 + lane, 1);
-        imp1 =
-            (mortal_shanten_swar(tables, tm, tp, ts, tz, static_cast<int>(e.len_div3)) ==
-             static_cast<int>(fr.sh) - 1);
+        const int c1 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, 32 + lane);
+        if (c1 < 4) {
+            imp1 =
+                (mortal_shanten_inc_1tile(tables, sm.sh_base, 32 + lane, c1, 1, len_div3) ==
+                 target_sh);
+        }
     }
     const u32 mask_hi = __ballot_sync(kFullMask, imp1) & 3U;
 
@@ -598,26 +606,27 @@ __device__ __forceinline__ void populate_draw_frame(
 __device__ __forceinline__ void populate_discard_frame(
     const MortalExtractedState& e,
     const Tables& tables,
-    SpWorkerSmem& /*sm*/,
+    SpWorkerSmem& sm,
     SpFrame& fr,
     int lane
 ) noexcept {
+    const int len_div3 = static_cast<int>(e.len_div3);
+    const int cur_sh = static_cast<int>(fr.sh);
+    mortal_shanten_base_init_warp(tables, fr.hm, fr.hp, fr.hs, fr.hz, len_div3, lane, sm.sh_base);
     bool keep0 = false;
-    if (mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, lane) > 0) {
-        u32 tm = fr.hm, tp = fr.hp, ts = fr.hs, tz = fr.hz;
-        mortal_swar_add(tm, tp, ts, tz, lane, -1);
-        keep0 =
-            (mortal_shanten_swar(tables, tm, tp, ts, tz, static_cast<int>(e.len_div3)) ==
-             static_cast<int>(fr.sh));
+    const int c0 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, lane);
+    if (c0 > 0) {
+        keep0 = (mortal_shanten_inc_1tile(tables, sm.sh_base, lane, c0, -1, len_div3) == cur_sh);
     }
     const u32 mask_lo = __ballot_sync(kFullMask, keep0);
     bool keep1 = false;
-    if (lane < 2 && mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, 32 + lane) > 0) {
-        u32 tm = fr.hm, tp = fr.hp, ts = fr.hs, tz = fr.hz;
-        mortal_swar_add(tm, tp, ts, tz, 32 + lane, -1);
-        keep1 =
-            (mortal_shanten_swar(tables, tm, tp, ts, tz, static_cast<int>(e.len_div3)) ==
-             static_cast<int>(fr.sh));
+    if (lane < 2) {
+        const int c1 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, 32 + lane);
+        if (c1 > 0) {
+            keep1 =
+                (mortal_shanten_inc_1tile(tables, sm.sh_base, 32 + lane, c1, -1, len_div3) ==
+                 cur_sh);
+        }
     }
     const u32 mask_hi = __ballot_sync(kFullMask, keep1) & 3U;
 
@@ -695,6 +704,7 @@ __device__ __forceinline__ void eval_draw_iterative(
     SpWorkerSmem& sm,
     SpCacheKey* keys,
     SpCacheVal* vals,
+    u32 cache_mask,
     u32 slot_u32,
     u32 launch_gen,
     u32 init_hm,
@@ -732,7 +742,7 @@ __device__ __forceinline__ void eval_draw_iterative(
             // Cache ALL sub-frames (including sh == 0 DRAW(0)/DISCARD(0) and depth-1 DISCARD(2)!)
             if (use_cache && (sp > 0 || start_kind != 0U)) {
                 const u32 tag = (slot_u32 << 8U) | (static_cast<u32>(fr.kind) << 4U) | fr.sh;
-                sp_cache_store(keys, vals, fr, tag, launch_gen, T, lane);
+                sp_cache_store(keys, vals, cache_mask, fr, tag, launch_gen, T, lane);
             }
             if (lane < kMaxSpTurns) {
                 sm.child_tp[lane] = fr.tp[lane];
@@ -771,6 +781,76 @@ __device__ __forceinline__ void eval_draw_iterative(
             continue;
         }
 
+        if (fr.kind == 0U && fr.sh == 0U) {
+            // Warp-parallel DRAW(0) winning-tile yaku_evaluate across lanes 0..n_items-1,
+            // accumulated in exact ascending item order (bit-exact parity with serial CPU)!
+            const int n_items = static_cast<int>(fr.n_items);
+            const bool ar = (sm.assume_riichi != 0U);
+            const bool wr = (sm.calc_w_riichi != 0U);
+            const bool ht = (sm.calc_haitei != 0U);
+            const int ht_l = (ht && lane == T - 1) ? 1 : 0;
+            float m = 0.0F;
+            if (lane < T) {
+                m = ss.not_tsumo_p[fr.sum_req][lane];
+            }
+            const float inv_m = (lane < T && m > 0.0F) ? (1.0F / m) : 0.0F;
+            for (int base_i = 0; base_i < n_items; base_i += 32) {
+                const int idx_i = base_i + lane;
+                bool valid = false;
+                if (idx_i < n_items) {
+                    const int wt37 = static_cast<int>(fr.item_t37[idx_i]);
+                    valid = compute_leaf_scores_lane(
+                        e,
+                        tables,
+                        sm,
+                        fr.hm,
+                        fr.hp,
+                        fr.hs,
+                        fr.hz,
+                        wt37,
+                        sm.leaf_sc[lane]
+                    );
+                }
+                u32 vmask = __ballot_sync(kFullMask, valid);
+                __syncwarp();
+                while (vmask != 0U) {
+                    const int k = __ffs(static_cast<int>(vmask)) - 1;
+                    vmask &= (vmask - 1U);
+                    const int cnt = static_cast<int>(fr.item_cnt[base_i + k]);
+                    const float* sc = sm.leaf_sc[k];
+                    float w = 0.0F;
+                    float g_ev = 0.0F;
+                    if (lane < T && m > 0.0F) {
+                        w = ss.tsumo_p[cnt - 1][lane] * m;
+                        g_ev = w * sc[ht_l];
+                    }
+                    const float s_wp = warp_suffix_sum(w, lane, T);
+                    float s_ev = warp_suffix_sum(g_ev, lane, T);
+                    if (ar && wr) {
+                        const float g_ev_wr = (lane < T && m > 0.0F) ? (w * sc[1 + ht_l]) : 0.0F;
+                        const float s_ev_wr = warp_suffix_sum(g_ev_wr, lane, T);
+                        if (lane == 0) {
+                            s_ev = s_ev_wr + w * (sc[2 + ht_l] - sc[1 + ht_l]);
+                        } else if (lane < T && m > 0.0F) {
+                            s_ev += w * (sc[1 + ht_l] - sc[ht_l]);
+                        }
+                    } else if (ar && lane < T && m > 0.0F) {
+                        s_ev += w * (sc[1 + ht_l] - sc[ht_l]);
+                    }
+                    if (lane < T && m > 0.0F) {
+                        fr.wp[lane] += s_wp * inv_m;
+                        fr.ev[lane] += s_ev * inv_m;
+                    }
+                }
+                __syncwarp();
+            }
+            if (lane == 0) {
+                fr.idx = fr.n_items;
+            }
+            __syncwarp();
+            continue;
+        }
+
         const int cur_i = static_cast<int>(fr.idx);
         const int t37 = static_cast<int>(fr.item_t37[cur_i]);
         if (lane == 0) {
@@ -778,55 +858,7 @@ __device__ __forceinline__ void eval_draw_iterative(
         }
         __syncwarp();
 
-        if (fr.kind == 0U && fr.sh == 0U) {
-            if (lane == 0) {
-                // sm.cur_wall and sm.h37 are ALREADY populated by populate_draw_frame (leaf frame!)
-                const int wf = to_tile_type(t37);
-                const u8 prev_wc = sm.cur_wall[wf];
-                if (prev_wc > 0U)
-                    sm.cur_wall[wf] = static_cast<u8>(prev_wc - 1U);
-                compute_leaf_scores_lane0(e, tables, sm, fr.hm, fr.hp, fr.hs, fr.hz, t37);
-                sm.cur_wall[wf] = prev_wc;
-            }
-            __syncwarp();
-            if (sm.leaf_valid != 0) {
-                const int cnt = static_cast<int>(fr.item_cnt[cur_i]);
-                const bool ar = (sm.assume_riichi != 0U);
-                const bool wr = (sm.calc_w_riichi != 0U);
-                const bool ht = (sm.calc_haitei != 0U);
-                const int ht_l = (ht && lane == T - 1) ? 1 : 0;
-                float m = 0.0F;
-                float w = 0.0F;
-                float g_ev = 0.0F;
-                if (lane < T) {
-                    m = ss.not_tsumo_p[fr.sum_req][lane];
-                    if (m > 0.0F) {
-                        w = ss.tsumo_p[cnt - 1][lane] * m;
-                        g_ev = w * sm.leaf_scores[ht_l];
-                    }
-                }
-                const float s_wp = warp_suffix_sum(w, lane, T);
-                float s_ev = warp_suffix_sum(g_ev, lane, T);
-                if (ar && wr) {
-                    const float g_ev_wr =
-                        (lane < T && m > 0.0F) ? (w * sm.leaf_scores[1 + ht_l]) : 0.0F;
-                    const float s_ev_wr = warp_suffix_sum(g_ev_wr, lane, T);
-                    if (lane == 0) {
-                        s_ev = s_ev_wr + w * (sm.leaf_scores[2 + ht_l] - sm.leaf_scores[1 + ht_l]);
-                    } else if (lane < T && m > 0.0F) {
-                        s_ev += w * (sm.leaf_scores[1 + ht_l] - sm.leaf_scores[ht_l]);
-                    }
-                } else if (ar && lane < T && m > 0.0F) {
-                    s_ev += w * (sm.leaf_scores[1 + ht_l] - sm.leaf_scores[ht_l]);
-                }
-                if (lane < T && m > 0.0F) {
-                    const float inv_m = 1.0F / m;
-                    fr.wp[lane] += s_wp * inv_m;
-                    fr.ev[lane] += s_ev * inv_m;
-                }
-            }
-            __syncwarp();
-        } else if (fr.kind == 0U) {
+        if (fr.kind == 0U) {
             // Non-leaf DRAW(sh > 0): lookup DISCARD(sh - 1), INCLUDING sh - 1 == 0!
             u32 nhm = fr.hm, nhp = fr.hp, nhs = fr.hs, nhz = fr.hz;
             mortal_swar_add_t37(nhm, nhp, nhs, nhz, t37);
@@ -837,6 +869,7 @@ __device__ __forceinline__ void eval_draw_iterative(
                 sp_cache_lookup(
                     keys,
                     vals,
+                    cache_mask,
                     nhm,
                     nhp,
                     nhs,
@@ -873,6 +906,7 @@ __device__ __forceinline__ void eval_draw_iterative(
                 sp_cache_lookup(
                     keys,
                     vals,
+                    cache_mask,
                     nhm,
                     nhp,
                     nhs,
@@ -955,11 +989,24 @@ struct SpPrepArgs {
     Tables tables;
     SpSlotState* slots;
     SpTask* tasks_hi;
-    u32* d_cnt_hi;
+    u16* hi_slots;
+    u32* d_cnt_hi_slots;
     SpTask* tasks_lo;
-    u32* d_cnt_lo;
+    u16* lo_slots;
+    u32* d_cnt_lo_slots;
     float* obs_nchw;
     int active_count;
+};
+
+struct SpBuildWaveArgs {
+    const SpSlotState* slots;
+    const u16* wave_slots;
+    u32* wave_task_idx;
+    u32* d_wave_total;
+    u32* d_work_cursor;
+    int wave_begin;
+    int wave_count;
+    int is_hi_wave;
 };
 
 struct SpWorkerArgs {
@@ -967,13 +1014,26 @@ struct SpWorkerArgs {
     Tables tables;
     SpSlotState* slots;
     const SpTask* tasks_hi;
-    const u32* d_cnt_hi;
     const SpTask* tasks_lo;
-    const u32* d_cnt_lo;
+    const u16* wave_slots;
+    const u32* wave_task_idx;
+    const u32* d_wave_total;
     u32* d_work_cursor;
+    SpCacheVal* wave_res;
     SpCacheKey* cache_keys;
     SpCacheVal* cache_vals;
+    u32 cache_mask;
     u32 launch_gen;
+    int wave_begin;
+    int is_hi_wave;
+};
+
+struct SpHiReduceArgs {
+    SpSlotState* slots;
+    const u16* hi_slots;
+    const SpCacheVal* wave_res;
+    int wave_begin;
+    int wave_count;
 };
 
 struct SpWriteObsArgs {
@@ -983,7 +1043,8 @@ struct SpWriteObsArgs {
     int active_count;
 };
 
-// Stage 1 (1 warp/lane): fallback, probability tables, root candidates, ukeire, & task emission!
+// Stage 1 (1 warp/lane): fallback, probability tables, root candidates, ukeire, & per-slot task
+// emission (zero FP32 atomics, 1-suit incremental shanten)!
 __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
     const int slot = static_cast<int>(blockIdx.x);
     if (slot >= a.active_count)
@@ -994,6 +1055,8 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
     if (lane == 0) {
         ss.active_sp = 0U;
         ss.n_cands = 0U;
+        ss.n_hi_tasks = 0U;
+        ss.cand_task_off[0] = 0U;
     }
     if ((e.flags3 & (kMf3QuickBypass | kMf3NonDecision)) != 0U)
         return;
@@ -1101,9 +1164,27 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
     const bool rii_disc_rewrite = can_disc_orig && ((e.flags2 & kMf2RiichiAcc) != 0U);
     const bool sp_can_disc = can_disc_orig && !rii_disc_rewrite;
     const int cur_sh = static_cast<int>(e.real_time_shanten);
+    const int len_div3 = static_cast<int>(e.len_div3);
 
     __shared__ u8 s_init_wall[34];
-    int n_left = 0;
+    __shared__ MortalShantenBase s_shbase;
+    const int w0 = (e.tiles_seen[lane] < 4U) ? (4 - static_cast<int>(e.tiles_seen[lane])) : 0;
+    s_init_wall[lane] = static_cast<u8>(w0);
+    ss.init_wall[lane] = static_cast<u8>(w0);
+    ss.dora34[lane] = static_cast<i8>(e.dora_factor[lane]);
+    int w1 = 0;
+    if (lane < 2) {
+        const int f2 = 32 + lane;
+        w1 = (e.tiles_seen[f2] < 4U) ? (4 - static_cast<int>(e.tiles_seen[f2])) : 0;
+        s_init_wall[f2] = static_cast<u8>(w1);
+        ss.init_wall[f2] = static_cast<u8>(w1);
+        ss.dora34[f2] = static_cast<i8>(e.dora_factor[f2]);
+    }
+    int n_left = w0 + w1;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        n_left += __shfl_xor_sync(kFullMask, n_left, off);
+    }
     if (lane == 0) {
         u32 hm = e.hm, hp = e.hp, hs = e.hs, hz = e.hz;
         if (rii_disc_rewrite && e.last_self_tsumo >= 0) {
@@ -1113,13 +1194,6 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
         ss.cur_hp = hp;
         ss.cur_hs = hs;
         ss.cur_hz = hz;
-        for (int f = 0; f < 34; ++f) {
-            const int w = (e.tiles_seen[f] < 4U) ? (4 - static_cast<int>(e.tiles_seen[f])) : 0;
-            s_init_wall[f] = static_cast<u8>(w);
-            ss.init_wall[f] = static_cast<u8>(w);
-            n_left += w;
-            ss.dora34[f] = static_cast<i8>(e.dora_factor[f]);
-        }
         ss.init_aka_wall = static_cast<u8>((~e.akas_seen_mask) & 7U);
         ss.n_left = static_cast<u8>(n_left);
         ss.T = static_cast<u8>(tsumos_left);
@@ -1132,7 +1206,6 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
         ss.sp_can_disc = sp_can_disc ? 1U : 0U;
         ss.cur_sh = static_cast<u8>(cur_sh);
     }
-    n_left = __shfl_sync(kFullMask, n_left, 0);
     __syncwarp();
     if (n_left <= 0)
         return;
@@ -1163,13 +1236,14 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
 
     auto compute_req =
         [&](u32 hm, u32 hp, u32 hs, u32 hz, int sh_base, u64& mask_out, int& cnt_out) {
+            mortal_shanten_base_init_warp(a.tables, hm, hp, hs, hz, len_div3, lane, s_shbase);
             bool ok0 = false;
             int c0 = 0;
             if (s_init_wall[lane] > 0U) {
-                u32 tm = hm, tp = hp, ts = hs, tz = hz;
-                mortal_swar_add(tm, tp, ts, tz, lane, 1);
-                if (mortal_shanten_swar(a.tables, tm, tp, ts, tz, static_cast<int>(e.len_div3)) <
-                    sh_base) {
+                const int hc0 = mortal_swar_cnt(hm, hp, hs, hz, lane);
+                if (hc0 < 4 &&
+                    mortal_shanten_inc_1tile(a.tables, s_shbase, lane, hc0, 1, len_div3) <
+                        sh_base) {
                     ok0 = true;
                     c0 = static_cast<int>(s_init_wall[lane]);
                 }
@@ -1178,10 +1252,10 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
             bool ok1 = false;
             int c1 = 0;
             if (lane < 2 && s_init_wall[32 + lane] > 0U) {
-                u32 tm = hm, tp = hp, ts = hs, tz = hz;
-                mortal_swar_add(tm, tp, ts, tz, 32 + lane, 1);
-                if (mortal_shanten_swar(a.tables, tm, tp, ts, tz, static_cast<int>(e.len_div3)) <
-                    sh_base) {
+                const int hc1 = mortal_swar_cnt(hm, hp, hs, hz, 32 + lane);
+                if (hc1 < 4 &&
+                    mortal_shanten_inc_1tile(a.tables, s_shbase, 32 + lane, hc1, 1, len_div3) <
+                        sh_base) {
                     ok1 = true;
                     c1 = static_cast<int>(s_init_wall[32 + lane]);
                 }
@@ -1200,13 +1274,15 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
     const u32 cur_hp = ss.cur_hp;
     const u32 cur_hs = ss.cur_hs;
     const u32 cur_hz = ss.cur_hz;
+    SpTask* const slot_tasks_hi = a.tasks_hi + static_cast<std::size_t>(slot) * kMaxHiTasksPerSlot;
+    SpTask* const slot_tasks_lo = a.tasks_lo + static_cast<std::size_t>(slot) * kMaxCandsPerSlot;
+    int local_hi_t = 0;
 
     auto emit_cand_tasks_lane0 = [&](int ci, u32 dm, u32 dp, u32 ds, u32 dz, u64 rmask, int rcnt) {
         if (cur_sh > 3)
             return;
         if (cur_sh < 3) {
-            const u32 tidx = atomicAdd(a.d_cnt_lo, 1U);
-            SpTask& tk = a.tasks_lo[tidx];
+            SpTask& tk = slot_tasks_lo[ci];
             tk.slot = static_cast<u16>(slot);
             tk.cand_idx = static_cast<u8>(ci);
             tk.sh = static_cast<u8>(cur_sh);
@@ -1221,14 +1297,16 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
             tk.drawn_key = 0xFFFFFFFFU;
             return;
         }
-        // Depth-1 split for cur_sh == 3: emit each improving draw of DRAW(3) as an independent
-        // DISCARD(2) task naturally interleaved across all SMs, folded into cands[ci] via atomicAdd!
+        // Depth-1 split for cur_sh == 3 into per-slot ascending-f array (zero FP32 atomicAdd!).
+        ss.cand_task_off[ci] = static_cast<u16>(local_hi_t);
         const u8 init_aka = ss.init_aka_wall;
         auto push_d2 = [&](int t37, int cnt) {
+            if (local_hi_t >= kMaxHiTasksPerSlot) {
+                return;
+            }
             u32 nhm = dm, nhp = dp, nhs = ds, nhz = dz;
             mortal_swar_add_t37(nhm, nhp, nhs, nhz, t37);
-            const u32 tidx = atomicAdd(a.d_cnt_hi, 1U);
-            SpTask& tk = a.tasks_hi[tidx];
+            SpTask& tk = slot_tasks_hi[local_hi_t++];
             tk.slot = static_cast<u16>(slot);
             tk.cand_idx = static_cast<u8>(ci);
             tk.sh = 2U;
@@ -1258,30 +1336,64 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
                 push_d2(f, cnt);
             }
         }
+        ss.cand_task_off[ci + 1] = static_cast<u16>(local_hi_t);
     };
 
     int nc = 0;
     if (sp_can_disc) {
+        mortal_shanten_base_init_warp(
+            a.tables,
+            cur_hm,
+            cur_hp,
+            cur_hs,
+            cur_hz,
+            len_div3,
+            lane,
+            s_shbase
+        );
+        auto eval_cand_face = [&](int f, bool& ok_out, bool& sd_out) {
+            ok_out = false;
+            sd_out = false;
+            const int cnt = mortal_swar_cnt(cur_hm, cur_hp, cur_hs, cur_hz, f);
+            if (cnt <= 0) {
+                return;
+            }
+            const int sh_a = mortal_shanten_inc_1tile(a.tables, s_shbase, f, cnt, -1, len_div3);
+            const bool sdown = (sh_a > cur_sh);
+            if (cur_sh <= 3 && sdown) {
+                return;
+            }
+            ok_out = true;
+            sd_out = sdown;
+        };
+        bool ok0 = false;
+        bool sd0 = false;
+        eval_cand_face(lane, ok0, sd0);
+        const u32 ok_lo = __ballot_sync(kFullMask, ok0);
+        const u32 sd_lo = __ballot_sync(kFullMask, sd0);
+        bool ok1 = false;
+        bool sd1 = false;
+        if (lane < 2) {
+            eval_cand_face(32 + lane, ok1, sd1);
+        }
+        const u32 ok_hi = __ballot_sync(kFullMask, ok1) & 3U;
+        const u32 sd_hi = __ballot_sync(kFullMask, sd1) & 3U;
         if (lane == 0) {
-            for (int f = 0; f < 34 && nc < kMaxCandsPerSlot; ++f) {
+            u64 ok_mask = static_cast<u64>(ok_lo) | (static_cast<u64>(ok_hi) << 32U);
+            const u64 sd_mask = static_cast<u64>(sd_lo) | (static_cast<u64>(sd_hi) << 32U);
+            while (ok_mask != 0ULL && nc < kMaxCandsPerSlot) {
+                const int f = __ffsll(static_cast<long long>(ok_mask)) - 1;
+                ok_mask &= (ok_mask - 1ULL);
                 const int cnt = mortal_swar_cnt(cur_hm, cur_hp, cur_hs, cur_hz, f);
-                if (cnt <= 0)
-                    continue;
-                u32 dm = cur_hm, dp = cur_hp, ds = cur_hs, dz = cur_hz;
                 const int suit5 = (f == 4) ? 0 : ((f == 13) ? 1 : ((f == 22) ? 2 : -1));
                 int t37 = f;
-                if (suit5 >= 0 && cnt == 1 && (((dz >> static_cast<u32>(21 + suit5)) & 1U) != 0U)) {
+                if (suit5 >= 0 && cnt == 1 &&
+                    (((cur_hz >> static_cast<u32>(21 + suit5)) & 1U) != 0U)) {
                     t37 = 34 + suit5;
                 }
-                mortal_swar_sub_t37(dm, dp, ds, dz, t37);
-                const int sh_a =
-                    mortal_shanten_swar(a.tables, dm, dp, ds, dz, static_cast<int>(e.len_div3));
-                const bool sdown = (sh_a > cur_sh);
-                if (cur_sh <= 3 && sdown)
-                    continue;
                 SpCandSummary& cs = ss.cands[nc];
                 cs.t37 = static_cast<u8>(t37);
-                cs.shanten_down = sdown ? 1U : 0U;
+                cs.shanten_down = (((sd_mask >> static_cast<u32>(f)) & 1ULL) != 0ULL) ? 1U : 0U;
                 cs.n_req_tiles = 0U;
                 cs.req_face_mask = 0ULL;
                 ++nc;
@@ -1337,15 +1449,56 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
     }
     if (lane == 0 && nc > 0) {
         ss.active_sp = 1U;
+        if (cur_sh < 3) {
+            const u32 pos = atomicAdd(a.d_cnt_lo_slots, 1U);
+            a.lo_slots[pos] = static_cast<u16>(slot);
+        } else if (cur_sh == 3 && local_hi_t > 0) {
+            ss.n_hi_tasks = static_cast<u16>(local_hi_t);
+            const u32 pos = atomicAdd(a.d_cnt_hi_slots, 1U);
+            a.hi_slots[pos] = static_cast<u16>(slot);
+        }
     }
 }
 
-// Stage 2: Persistent global work-stealing warps across ALL SMs (depth-1 DISCARD(2) tasks FIRST!)
+// Stage 2A (1 warp): builds cand-major round-robin work list for a micro-wave of slots so cand 0
+// warms the L2-resident 128K cache for cand 1..13 (eliminates multi-candidate thundering herd!).
+__global__ void __launch_bounds__(32, 1) mortal_sp_build_wave_kernel(SpBuildWaveArgs a) {
+    const int lane = static_cast<int>(threadIdx.x);
+    u32 tot = 0U;
+    for (int ci = 0; ci < kMaxCandsPerSlot; ++ci) {
+        for (int w = 0; w < a.wave_count; ++w) {
+            const int slot = static_cast<int>(a.wave_slots[a.wave_begin + w]);
+            const SpSlotState& ss = a.slots[slot];
+            if (ci >= static_cast<int>(ss.n_cands)) {
+                continue;
+            }
+            if (a.is_hi_wave != 0) {
+                const int beg = static_cast<int>(ss.cand_task_off[ci]);
+                const int end = static_cast<int>(ss.cand_task_off[ci + 1]);
+                const int cnt = end - beg;
+                for (int k = lane; k < cnt; k += 32) {
+                    a.wave_task_idx[tot + static_cast<u32>(k)] =
+                        (static_cast<u32>(w) << 12U) | static_cast<u32>(beg + k);
+                }
+                tot += static_cast<u32>(cnt);
+            } else {
+                if (lane == 0) {
+                    a.wave_task_idx[tot] = (static_cast<u32>(w) << 12U) | static_cast<u32>(ci);
+                }
+                ++tot;
+            }
+        }
+    }
+    if (lane == 0) {
+        *a.d_wave_total = tot;
+        *a.d_work_cursor = 0U;
+    }
+}
+
+// Stage 2B: L2-resident micro-wave persistent warps (ZERO __threadfence(), ZERO FP32 atomicAdd!)
 __global__ void __launch_bounds__(32, 12) mortal_sp_worker_kernel(SpWorkerArgs a) {
     const int lane = static_cast<int>(threadIdx.x);
-    const u32 nhi = *a.d_cnt_hi;
-    const u32 nlo = *a.d_cnt_lo;
-    const u32 ntot = nhi + nlo;
+    const u32 ntot = *a.d_wave_total;
     if (ntot == 0U)
         return;
 
@@ -1361,8 +1514,13 @@ __global__ void __launch_bounds__(32, 12) mortal_sp_worker_kernel(SpWorkerArgs a
         if (bid >= ntot)
             break;
 
-        const SpTask tk = (bid < nhi) ? a.tasks_hi[bid] : a.tasks_lo[bid - nhi];
-        const int slot = static_cast<int>(tk.slot);
+        const u32 packed = a.wave_task_idx[bid];
+        const int w_local = static_cast<int>(packed >> 12U);
+        const int t_idx = static_cast<int>(packed & 0xFFFU);
+        const int slot = static_cast<int>(a.wave_slots[a.wave_begin + w_local]);
+        const SpTask tk = (a.is_hi_wave != 0)
+            ? a.tasks_hi[static_cast<std::size_t>(slot) * kMaxHiTasksPerSlot + t_idx]
+            : a.tasks_lo[static_cast<std::size_t>(slot) * kMaxCandsPerSlot + t_idx];
         const int ci = static_cast<int>(tk.cand_idx);
         const MortalExtractedState& e = a.ext[slot];
         SpSlotState& ss = a.slots[slot];
@@ -1387,13 +1545,14 @@ __global__ void __launch_bounds__(32, 12) mortal_sp_worker_kernel(SpWorkerArgs a
         }
 
         const int T = static_cast<int>(sm.T);
-        const bool is_d2 = (tk.task_kind != 0U);
+        const bool is_d2 = (a.is_hi_wave != 0);
         bool need_solve = true;
         if (is_d2) {
             const u32 d2_tag = (static_cast<u32>(slot) << 8U) | (1U << 4U) | 2U;
             need_solve = !sp_cache_lookup(
                 a.cache_keys,
                 a.cache_vals,
+                a.cache_mask,
                 tk.dm,
                 tk.dp,
                 tk.ds,
@@ -1414,6 +1573,7 @@ __global__ void __launch_bounds__(32, 12) mortal_sp_worker_kernel(SpWorkerArgs a
                 sm,
                 a.cache_keys,
                 a.cache_vals,
+                a.cache_mask,
                 static_cast<u32>(slot),
                 a.launch_gen,
                 tk.dm,
@@ -1452,15 +1612,51 @@ __global__ void __launch_bounds__(32, 12) mortal_sp_worker_kernel(SpWorkerArgs a
             g_tp = warp_suffix_sum(g_tp, lane, T);
             g_wp = warp_suffix_sum(g_wp, lane, T);
             g_ev = warp_suffix_sum(g_ev, lane, T);
-            if (lane < T && m > 0.0F) {
-                const float inv_m = 1.0F / m;
-                atomicAdd(&ss.cands[ci].tp[lane], g_tp * inv_m);
-                atomicAdd(&ss.cands[ci].wp[lane], g_wp * inv_m);
-                atomicAdd(&ss.cands[ci].ev[lane], g_ev * inv_m);
+            SpCacheVal& dst =
+                a.wave_res[static_cast<std::size_t>(w_local) * kMaxHiTasksPerSlot + t_idx];
+            if (lane < T) {
+                const float inv_m = (m > 0.0F) ? (1.0F / m) : 0.0F;
+                dst.tp[lane] = g_tp * inv_m;
+                dst.wp[lane] = g_wp * inv_m;
+                dst.ev[lane] = g_ev * inv_m;
             }
         }
         __syncwarp();
     }
+}
+
+// Stage 2C (cur_sh == 3): 100% deterministic ascending-f reduction into ss.cands[ci] (Fix 0.3!).
+__global__ void __launch_bounds__(32, 8) mortal_sp_hi_reduce_kernel(SpHiReduceArgs a) {
+    const int blk = static_cast<int>(blockIdx.x);
+    const int w_local = blk / kMaxCandsPerSlot;
+    const int ci = blk - w_local * kMaxCandsPerSlot;
+    if (w_local >= a.wave_count) {
+        return;
+    }
+    const int slot = static_cast<int>(a.hi_slots[a.wave_begin + w_local]);
+    SpSlotState& ss = a.slots[slot];
+    if (ci >= static_cast<int>(ss.n_cands)) {
+        return;
+    }
+    const int lane = static_cast<int>(threadIdx.x);
+    const int T = static_cast<int>(ss.T);
+    if (lane >= T) {
+        return;
+    }
+    const int beg = static_cast<int>(ss.cand_task_off[ci]);
+    const int end = static_cast<int>(ss.cand_task_off[ci + 1]);
+    const SpCacheVal* base = a.wave_res + static_cast<std::size_t>(w_local) * kMaxHiTasksPerSlot;
+    float s_tp = 0.0F;
+    float s_wp = 0.0F;
+    float s_ev = 0.0F;
+    for (int k = beg; k < end; ++k) {
+        s_tp += base[k].tp[lane];
+        s_wp += base[k].wp[lane];
+        s_ev += base[k].ev[lane];
+    }
+    ss.cands[ci].tp[lane] = s_tp;
+    ss.cands[ci].wp[lane] = s_wp;
+    ss.cands[ci].ev[lane] = s_ev;
 }
 
 // Stage 3 (1 warp/lane): sort root candidates and write channels 889..1011 into obs_nchw!
@@ -1571,13 +1767,48 @@ struct MortalSpWorkspace {
     SpSlotState* d_slots = nullptr;
     SpTask* d_tasks_hi = nullptr;
     SpTask* d_tasks_lo = nullptr;
-    u32* d_cnts = nullptr;  // [3]: cnt_hi, cnt_lo, work_cursor
+    u16* d_hi_slots = nullptr;
+    u16* d_lo_slots = nullptr;
+    SpCacheVal* d_wave_res = nullptr;
+    u32* d_wave_task_idx = nullptr;
+    u32* d_cnts = nullptr;  // [4]: n_hi_slots, n_lo_slots, wave_total, work_cursor
+    u32* h_cnts = nullptr;  // pinned [2]
     u32 host_launch_gen = 0U;
+    std::size_t cache_slots = kL2SpCacheSlots;
+    u32 cache_mask = static_cast<u32>(kL2SpCacheSlots - 1ULL);
+    unsigned int hi_workers = 48U * kHiWorkersPerSm;
+    unsigned int lo_workers = 48U * kLoWorkersPerSm;
     int max_b = 0;
 
     void allocate(int max_batch) {
+        if (max_batch <= 0 || max_batch > 65535) {
+            throw std::invalid_argument(
+                "MortalSpWorkspace: max_batch must be in [1, 65535], got " +
+                std::to_string(max_batch)
+            );
+        }
         max_b = max_batch;
+        int dev = 0;
+        int sm_count = 48;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) !=
+                cudaSuccess) {
+                (void)cudaGetLastError();
+                sm_count = 48;
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+        const unsigned int smu = static_cast<unsigned int>(sm_count > 0 ? sm_count : 48);
+        hi_workers = smu * kHiWorkersPerSm;
+        lo_workers = smu * kLoWorkersPerSm;
+        cache_slots = kL2SpCacheSlots;
+        cache_mask = static_cast<u32>(cache_slots - 1ULL);
+
         const std::size_t b = static_cast<std::size_t>(max_b);
+        const std::size_t max_wave_tasks = static_cast<std::size_t>(
+            std::max(kHiMicroWaveSlots * kMaxHiTasksPerSlot, kLoMicroWaveSlots * kMaxCandsPerSlot)
+        );
         auto mal = [](auto*& p, std::size_t n, bool zero) {
             const std::size_t bytes = n * sizeof(*p);
             if (cudaMalloc(&p, bytes) != cudaSuccess) {
@@ -1587,12 +1818,21 @@ struct MortalSpWorkspace {
                 throw std::runtime_error("MortalSpWorkspace: cudaMemset failed");
             }
         };
-        mal(d_cache_keys, kGlobalSpCacheSlots, true);
-        mal(d_cache_vals, kGlobalSpCacheSlots, false);
+        mal(d_cache_keys, cache_slots, true);
+        mal(d_cache_vals, cache_slots, false);
         mal(d_slots, b, false);
         mal(d_tasks_hi, b * kMaxHiTasksPerSlot, false);
         mal(d_tasks_lo, b * kMaxCandsPerSlot, false);
-        mal(d_cnts, 3U, true);
+        mal(d_hi_slots, b, false);
+        mal(d_lo_slots, b, false);
+        mal(d_wave_res, static_cast<std::size_t>(kHiMicroWaveSlots) * kMaxHiTasksPerSlot, false);
+        mal(d_wave_task_idx, max_wave_tasks, false);
+        mal(d_cnts, 4U, true);
+        if (cudaMallocHost(&h_cnts, 2U * sizeof(u32)) != cudaSuccess) {
+            throw std::runtime_error("MortalSpWorkspace: cudaMallocHost failed");
+        }
+        h_cnts[0] = 0U;
+        h_cnts[1] = 0U;
         host_launch_gen = 0U;
     }
 
@@ -1608,7 +1848,15 @@ struct MortalSpWorkspace {
         fr(d_slots);
         fr(d_tasks_hi);
         fr(d_tasks_lo);
+        fr(d_hi_slots);
+        fr(d_lo_slots);
+        fr(d_wave_res);
+        fr(d_wave_task_idx);
         fr(d_cnts);
+        if (h_cnts != nullptr) {
+            (void)cudaFreeHost(h_cnts);
+            h_cnts = nullptr;
+        }
     }
 };
 
@@ -1637,44 +1885,146 @@ void launch_mortal_sp_tables(
 ) {
     if (active_count <= 0)
         return;
-    ++sp_ws.host_launch_gen;
-    if (sp_ws.host_launch_gen >= 0x7FFFFFF0U) {
-        (void)cudaMemsetAsync(
-            sp_ws.d_cache_keys,
-            0,
-            kGlobalSpCacheSlots * sizeof(SpCacheKey),
-            stream
-        );
-        sp_ws.host_launch_gen = 1U;
+    if (active_count > sp_ws.max_b) {
+        throw std::invalid_argument("launch_mortal_sp_tables: active_count > max_batch");
     }
-    (void)cudaMemsetAsync(sp_ws.d_cnts, 0, 3U * sizeof(u32), stream);
+    auto ck_sp = [](cudaError_t err, const char* msg) {
+        if (err != cudaSuccess) {
+            throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
+        }
+    };
+    auto bump_gen = [&]() {
+        ++sp_ws.host_launch_gen;
+        if (sp_ws.host_launch_gen >= 0x7FFFFFF0U) {
+            ck_sp(
+                cudaMemsetAsync(
+                    sp_ws.d_cache_keys,
+                    0,
+                    sp_ws.cache_slots * sizeof(SpCacheKey),
+                    stream
+                ),
+                "mortal sp zero cache keys"
+            );
+            sp_ws.host_launch_gen = 1U;
+        }
+    };
+    ck_sp(cudaMemsetAsync(sp_ws.d_cnts, 0, 2U * sizeof(u32), stream), "mortal sp zero cnts");
     mortal_sp_prep_kernel<<<static_cast<unsigned int>(active_count), 32U, 0U, stream>>>(
         {d_ext,
          tables,
          sp_ws.d_slots,
          sp_ws.d_tasks_hi,
+         sp_ws.d_hi_slots,
          sp_ws.d_cnts,
          sp_ws.d_tasks_lo,
+         sp_ws.d_lo_slots,
          sp_ws.d_cnts + 1,
          d_obs_nchw,
          active_count}
     );
-    mortal_sp_worker_kernel<<<kSpPersistentWorkers, 32U, 0U, stream>>>(
-        {d_ext,
-         tables,
-         sp_ws.d_slots,
-         sp_ws.d_tasks_hi,
-         sp_ws.d_cnts,
-         sp_ws.d_tasks_lo,
-         sp_ws.d_cnts + 1,
-         sp_ws.d_cnts + 2,
-         sp_ws.d_cache_keys,
-         sp_ws.d_cache_vals,
-         sp_ws.host_launch_gen}
+    ck_sp(cudaGetLastError(), "mortal sp prep launch");
+    ck_sp(
+        cudaMemcpyAsync(
+            sp_ws.h_cnts,
+            sp_ws.d_cnts,
+            2U * sizeof(u32),
+            cudaMemcpyDeviceToHost,
+            stream
+        ),
+        "mortal sp d2h cnts"
     );
+    ck_sp(cudaStreamSynchronize(stream), "mortal sp sync cnts");
+    const int n_hi = static_cast<int>(sp_ws.h_cnts[0]);
+    const int n_lo = static_cast<int>(sp_ws.h_cnts[1]);
+    if (n_hi < 0 || n_hi > active_count || n_lo < 0 || n_lo > active_count) {
+        throw std::runtime_error(
+            "launch_mortal_sp_tables: invalid slot counts n_hi=" + std::to_string(n_hi) +
+            " n_lo=" + std::to_string(n_lo) + " active_count=" + std::to_string(active_count)
+        );
+    }
+
+    // Micro-wave cur_sh == 3 slots (<=12 slots/wave, L2-resident 128K cache, zero overflow!).
+    for (int w0 = 0; w0 < n_hi; w0 += kHiMicroWaveSlots) {
+        const int nw = std::min(kHiMicroWaveSlots, n_hi - w0);
+        bump_gen();
+        mortal_sp_build_wave_kernel<<<1U, 32U, 0U, stream>>>(
+            {sp_ws.d_slots,
+             sp_ws.d_hi_slots,
+             sp_ws.d_wave_task_idx,
+             sp_ws.d_cnts + 2,
+             sp_ws.d_cnts + 3,
+             w0,
+             nw,
+             1}
+        );
+        ck_sp(cudaGetLastError(), "mortal sp build hi wave");
+        mortal_sp_worker_kernel<<<sp_ws.hi_workers, 32U, 0U, stream>>>(
+            {d_ext,
+             tables,
+             sp_ws.d_slots,
+             sp_ws.d_tasks_hi,
+             sp_ws.d_tasks_lo,
+             sp_ws.d_hi_slots,
+             sp_ws.d_wave_task_idx,
+             sp_ws.d_cnts + 2,
+             sp_ws.d_cnts + 3,
+             sp_ws.d_wave_res,
+             sp_ws.d_cache_keys,
+             sp_ws.d_cache_vals,
+             sp_ws.cache_mask,
+             sp_ws.host_launch_gen,
+             w0,
+             1}
+        );
+        ck_sp(cudaGetLastError(), "mortal sp worker hi wave");
+        mortal_sp_hi_reduce_kernel<<<
+            static_cast<unsigned int>(nw * kMaxCandsPerSlot),
+            32U,
+            0U,
+            stream>>>({sp_ws.d_slots, sp_ws.d_hi_slots, sp_ws.d_wave_res, w0, nw});
+        ck_sp(cudaGetLastError(), "mortal sp hi reduce");
+    }
+
+    // Micro-wave cur_sh <= 2 slots (<=96 slots/wave, L2-resident 128K cache, zero overflow!).
+    for (int w0 = 0; w0 < n_lo; w0 += kLoMicroWaveSlots) {
+        const int nw = std::min(kLoMicroWaveSlots, n_lo - w0);
+        bump_gen();
+        mortal_sp_build_wave_kernel<<<1U, 32U, 0U, stream>>>(
+            {sp_ws.d_slots,
+             sp_ws.d_lo_slots,
+             sp_ws.d_wave_task_idx,
+             sp_ws.d_cnts + 2,
+             sp_ws.d_cnts + 3,
+             w0,
+             nw,
+             0}
+        );
+        ck_sp(cudaGetLastError(), "mortal sp build lo wave");
+        mortal_sp_worker_kernel<<<sp_ws.lo_workers, 32U, 0U, stream>>>(
+            {d_ext,
+             tables,
+             sp_ws.d_slots,
+             sp_ws.d_tasks_hi,
+             sp_ws.d_tasks_lo,
+             sp_ws.d_lo_slots,
+             sp_ws.d_wave_task_idx,
+             sp_ws.d_cnts + 2,
+             sp_ws.d_cnts + 3,
+             nullptr,
+             sp_ws.d_cache_keys,
+             sp_ws.d_cache_vals,
+             sp_ws.cache_mask,
+             sp_ws.host_launch_gen,
+             w0,
+             0}
+        );
+        ck_sp(cudaGetLastError(), "mortal sp worker lo wave");
+    }
+
     mortal_sp_write_obs_kernel<<<static_cast<unsigned int>(active_count), 32U, 0U, stream>>>(
         {d_ext, sp_ws.d_slots, d_obs_nchw, active_count}
     );
+    ck_sp(cudaGetLastError(), "mortal sp write obs");
 }
 
 }  // namespace hydra3::ext::mortal_detail

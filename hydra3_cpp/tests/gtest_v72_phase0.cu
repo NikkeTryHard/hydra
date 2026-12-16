@@ -12,7 +12,9 @@
 #include "hydra3/v72/event_gru.hpp"
 #include "hydra3/v72/v72_config.hpp"
 #include "hydra3/v72/v72_gpu_target.hpp"
+#include "mahcu/cuda_batch.hpp"
 #include "mahcu/engine.hpp"
+#include "mahcu/packet_v72.hpp"
 #include "mahcu/tables_io.hpp"
 #include "mahcu/token_wire_v72.hpp"
 
@@ -250,7 +252,7 @@ TEST(V72Phase0, EventGruIncrementalStepParityAndCentralFdGradcheck) {
             const std::uint32_t pr = static_cast<std::uint32_t>(t >= 6U ? 1U : 0U);
             const std::uint32_t tb = static_cast<std::uint32_t>((t / 3U) & 7U);
             std::uint32_t meld_lo = 0U;
-            if (kd == 4U && t37 < 27U) {
+            if (kd == mahcu::kPubEvChi && t37 < 27U) {
                 const std::uint32_t suit_base = (t37 / 9U) * 9U;
                 const std::uint32_t r = t37 % 9U;
                 const std::uint32_t off = static_cast<std::uint32_t>((b + t) % 3U);
@@ -407,7 +409,7 @@ TEST(V72Phase0, EventGruIncrementalStepParityAndCentralFdGradcheck) {
                 const int tb = static_cast<int>((ev >> 13U) & 7U);
                 const int meld_lo = static_cast<int>((ev >> 16U) & 63U);
                 int cg = 0;
-                if (kd == 4) {
+                if (kd == static_cast<int>(mahcu::kPubEvChi)) {
                     const int f_chi = t37_face(static_cast<std::uint32_t>(t37));
                     const int diff = f_chi - meld_lo;
                     if (f_chi >= 0 && f_chi < 27 && meld_lo >= 0 && meld_lo < 27 && diff >= 0 &&
@@ -870,7 +872,7 @@ TEST(V72Phase0, DrControlVariateExactZeroBiasAndGradcheck) {
 
 TEST(V72Phase0, FrontierChiGeometryDisambiguation) {
     using namespace hydra3::v72;
-    // Same called tile 5m (face=4, kind=4=kPubEvChi) in three distinct sequences:
+    // Same called tile 5m (face=4, kind=3=kPubEvChi) in three distinct sequences:
     //   batch 0: 345m (meld_lo=2 -> chi_geom=3)
     //   batch 1: 456m (meld_lo=3 -> chi_geom=2)
     //   batch 2: 567m (meld_lo=4 -> chi_geom=1)
@@ -901,8 +903,9 @@ TEST(V72Phase0, FrontierChiGeometryDisambiguation) {
     std::vector<std::uint32_t> h_ev(B * T, 0U);
     const std::uint32_t meld_los[3] = {2U, 3U, 4U};
     for (std::size_t b = 0U; b < B; ++b) {
-        // rel_seat=1, kind=4 (Chi), tile37=4 (5m), post_rii=0, turn_b=1, meld_lo in {2,3,4}
-        h_ev[b * T + 0U] = 1U | (4U << 2U) | (4U << 6U) | (1U << 13U) | (meld_los[b] << 16U);
+        // rel_seat=1, kind=3 (kPubEvChi), tile37=4 (5m), post_rii=0, turn_b=1, meld_lo in {2,3,4}
+        h_ev[b * T + 0U] =
+            1U | (mahcu::kPubEvChi << 2U) | (4U << 6U) | (1U << 13U) | (meld_los[b] << 16U);
     }
     const std::vector<std::int32_t> h_len = {1, 1, 1};
 
@@ -956,19 +959,19 @@ TEST(V72Phase0, FrontierChiGeometryDisambiguation) {
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     const auto out = d_out.copy_to();
 
-    auto diff_l1 = [&](std::size_t b0, std::size_t b1) {
+    auto diff_l1 = [&](const std::vector<float>& vec, std::size_t b0, std::size_t b1) {
         double s = 0.0;
         const std::size_t stride = 39U * 2U * D;
         for (std::size_t i = 0U; i < stride; ++i) {
-            s += std::fabs(static_cast<double>(out[b0 * stride + i] - out[b1 * stride + i]));
+            s += std::fabs(static_cast<double>(vec[b0 * stride + i] - vec[b1 * stride + i]));
         }
         return s;
     };
-    EXPECT_GT(diff_l1(0U, 1U), 0.1);
-    EXPECT_GT(diff_l1(1U, 2U), 0.1);
-    EXPECT_GT(diff_l1(0U, 2U), 0.1);
+    EXPECT_GT(diff_l1(out, 0U, 1U), 0.1);
+    EXPECT_GT(diff_l1(out, 1U, 2U), 0.1);
+    EXPECT_GT(diff_l1(out, 0U, 2U), 0.1);
 
-    // Backward: verify chi_geom rows 63, 64, 65 all receive non-zero gradients!
+    // Backward: verify chi_geom rows 63, 64, 65 all receive non-zero gradients on kPubEvChi!
     std::vector<float> h_dout(out_n, 0.1F);
     DevBuf<float> d_dout(out_n);
     d_dout.copy_from(h_dout);
@@ -996,7 +999,6 @@ TEST(V72Phase0, FrontierChiGeometryDisambiguation) {
     };
     launch_v72_event_gru_bwd(cublas, cfg, w, gv, ws, nullptr);
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    cublasDestroy(cublas);
 
     const auto ge = g_emb.copy_to();
     for (std::size_t row : {63U, 64U, 65U}) {
@@ -1006,6 +1008,188 @@ TEST(V72Phase0, FrontierChiGeometryDisambiguation) {
         }
         EXPECT_GT(gn, 1.0e-3) << "chi_geom row " << row;
     }
+
+    // Negative check: kPubEvPon (4U) MUST NOT activate chi_geom rows 63..65 regardless of meld_lo!
+    std::vector<std::uint32_t> h_ev_pon(B * T, 0U);
+    for (std::size_t b = 0U; b < B; ++b) {
+        h_ev_pon[b * T + 0U] =
+            1U | (mahcu::kPubEvPon << 2U) | (4U << 6U) | (1U << 13U) | (meld_los[b] << 16U);
+    }
+    d_ev.copy_from(h_ev_pon);
+    g_emb.zero();
+    launch_v72_event_gru_fwd(cublas, cfg, w, fv, ws, nullptr);
+    launch_v72_event_gru_bwd(cublas, cfg, w, gv, ws, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    cublasDestroy(cublas);
+
+    const auto out_pon = d_out.copy_to();
+    EXPECT_EQ(diff_l1(out_pon, 0U, 1U), 0.0);
+    EXPECT_EQ(diff_l1(out_pon, 1U, 2U), 0.0);
+    const auto ge_pon = g_emb.copy_to();
+    for (std::size_t row : {63U, 64U, 65U}) {
+        double gn = 0.0;
+        for (std::size_t d = 0U; d < D; ++d) {
+            gn += std::fabs(static_cast<double>(ge_pon[row * D + d]));
+        }
+        EXPECT_EQ(gn, 0.0) << "Pon must not write chi_geom row " << row;
+    }
+}
+
+TEST(V72Phase0, P0WireHasAka5MeldAndGpuKokushiPrivQParity) {
+    mahcu::TableSet ts{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, ts, err)) << err;
+
+    DevBuf<mahcu::u32> d_shanten(ts.shanten.size());
+    DevBuf<mahcu::u32> d_hand(ts.hand.size());
+    DevBuf<mahcu::u8> d_suit_flags(ts.suit_flags.size());
+    DevBuf<mahcu::u32> d_yaku(ts.yaku.size());
+    d_shanten.copy_from(ts.shanten);
+    d_hand.copy_from(ts.hand);
+    d_suit_flags.copy_from(ts.suit_flags);
+    d_yaku.copy_from(ts.yaku);
+    mahcu::Tables dev_tables = ts.view;
+    dev_tables.shanten = d_shanten.ptr;
+    dev_tables.hand_bits = d_hand.ptr;
+    dev_tables.suit_flags = d_suit_flags.ptr;
+    dev_tables.yaku = d_yaku.ptr;
+
+    mahcu::State st{};
+    mahcu::reset_state(st);
+    st.current_player = 0;
+    st.round.dealer = 0;
+    st.round.next_deck_ix = 50;
+    st.round.last_deck_ix = 14;
+    st.round.dora_indicators[0] = 31;
+    st.round.deck[mahcu::kFirstDoraIndicatorIndex] = 31;
+    for (int i = 0; i <= 50; ++i) {
+        if (i != mahcu::kFirstDoraIndicatorIndex) {
+            st.round.deck[i] = static_cast<mahcu::i8>(i % 34);
+        }
+    }
+    for (int p = 0; p < 4; ++p) {
+        st.round.score[p] = 250;
+        st.round.seat_wind[p] = static_cast<mahcu::i8>(p);
+        st.players.is_hand_concealed[p] = (p != 3);
+    }
+
+    // Hero (seat 0): holds 1m (face 0) and 9m (face 8) so hero_deal_in reflects Kokushi waits.
+    for (int f : {0, 8, 1, 2, 3, 10, 11, 12, 19, 20, 21, 23, 24, 25}) {
+        st.players.hand[0][f] += 1;
+        st.players.hand_with_red[0][f] += 1;
+    }
+    // Seat 1 (rel 0): 13-wait Kokushi Musou (all 13 orphans, closed hand).
+    for (int f : {0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33}) {
+        st.players.hand[1][f] += 1;
+        st.players.hand_with_red[1][f] += 1;
+        st.players.can_win[1][f] = true;
+    }
+    // Seat 2 (rel 1): 1-wait Kokushi Musou (pair of 1m, missing 9m = face 8, closed hand).
+    for (int f : {0, 0, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33}) {
+        st.players.hand[2][f] += 1;
+        st.players.hand_with_red[2][f] += 1;
+    }
+    st.players.can_win[2][8] = true;
+    // Seat 3 (rel 2): 4 melds testing has_aka5 where the called target tile is BLACK:
+    //   m0: PonRed on black 5m (4) -> has_aka5 = 1
+    //   m1: ChiLRed on black 3m (2) -> has_aka5 = 1
+    //   m2: OpenKan on black 5p (13) -> has_aka5 = 1
+    //   m3: plain Pon on black 5s (22) -> has_aka5 = 0
+    st.players.melds[3][0] = mahcu::meld_make(mahcu::kActionPonRed, 4, 1);
+    st.players.melds[3][1] = mahcu::meld_make(mahcu::kActionChiLRed, 2, 3);
+    st.players.melds[3][2] = mahcu::meld_make(mahcu::kActionOpenKan, 13, 2);
+    st.players.melds[3][3] = mahcu::meld_make(mahcu::kActionPon, 22, 1);
+    st.players.meld_counts[3] = 4;
+    st.players.n_kan[3] = 1;
+    st.players.hand[3][30] = 1;
+    st.players.hand_with_red[3][30] = 1;
+    st.players.can_win[3][30] = true;
+
+    const mahcu::RuleConfig rules{};
+    mahcu::V72EncodeMeta meta{};
+    std::vector<mahcu::u16> h_tok71(mahcu::kTokenFloatsV71);
+    std::vector<mahcu::u16> ref_tok72(mahcu::kTokenFloatsV72);
+    std::vector<mahcu::u16> ref_priv72(mahcu::kPrivTokenFloatsV72);
+    mahcu::encode_actor_tokens_v71(ts.view, st, rules, false, h_tok71.data(), nullptr);
+    mahcu::encode_actor_tokens_v72(ts.view, st, rules, meta, false, ref_tok72.data(), nullptr);
+    mahcu::encode_priv_tokens_v72(ts.view, st, rules, meta, ref_priv72.data());
+
+    // Seat 3 is rel=3 -> row 34 + 3 = 37; meld m has_aka5 is col 65 + m*6 + 3.
+    const mahcu::u16 bf1 = mahcu::token_wire_detail::float_to_bfloat16_bits(1.0F);
+    const mahcu::u16 bf0 = mahcu::token_wire_detail::float_to_bfloat16_bits(0.0F);
+    EXPECT_EQ(ref_tok72[37U * 96U + (65U + 0U * 6U + 3U)], bf1);
+    EXPECT_EQ(ref_tok72[37U * 96U + (65U + 1U * 6U + 3U)], bf1);
+    EXPECT_EQ(ref_tok72[37U * 96U + (65U + 2U * 6U + 3U)], bf1);
+    EXPECT_EQ(ref_tok72[37U * 96U + (65U + 3U * 6U + 3U)], bf0);
+
+    // Verify GPU State path AND GPU Fast path match CPU ref bit-for-bit (has_aka5 + Kokushi PrivQ)!
+    DevBuf<mahcu::State> d_st(1);
+    DevBuf<mahcu::u16> d_t71(h_tok71.size()), d_t72(ref_tok72.size()), d_p72(ref_priv72.size());
+    d_st.copy_from({st});
+    d_t71.copy_from(h_tok71);
+    const mahcu::cuda_detail::PacketV72Config pcfg{1, rules, meta};
+    mahcu::cuda_detail::launch_packet_v72_public_state(
+        d_st.ptr,
+        pcfg,
+        {d_t71.ptr, d_t72.ptr, nullptr, nullptr},
+        nullptr
+    );
+    mahcu::cuda_detail::launch_packet_v72_priv_state(
+        d_st.ptr,
+        dev_tables,
+        pcfg,
+        {d_t72.ptr, d_p72.ptr, nullptr, nullptr, nullptr},
+        nullptr
+    );
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(d_t72.copy_to(), ref_tok72);
+    EXPECT_EQ(d_p72.copy_to(), ref_priv72);
+
+    // Check Kokushi waits & tenpai flags directly on priv72:
+    EXPECT_EQ(ref_priv72[35U * 104U + 98U], bf1);  // seat 1 (13-wait Kokushi) tenpai == 1
+    EXPECT_EQ(ref_priv72[36U * 104U + 98U], bf1);  // seat 2 (1-wait Kokushi) tenpai == 1
+    EXPECT_EQ(ref_priv72[0U * 104U + 100U], bf1);  // seat 1 waits on 1m
+    EXPECT_EQ(ref_priv72[33U * 104U + 100U], bf1);  // seat 1 waits on Chun
+    EXPECT_EQ(ref_priv72[8U * 104U + 101U], bf1);  // seat 2 waits on 9m
+    EXPECT_EQ(ref_priv72[0U * 104U + 101U], bf0);  // seat 2 does NOT wait on 1m
+
+    // Also verify GPU Fast path (`CudaBatch::encode_packet_v72_dense_async`) matches bit-exact!
+    mahcu::EngineConfig ecfg{};
+    mahcu::CudaBatch batch(ts.view, ecfg, 1, 72655ULL, false);
+    batch.upload_states_async(&st, 1, nullptr);
+    DevBuf<mahcu::u16> df_t71(h_tok71.size()), df_t72(ref_tok72.size()), df_p72(ref_priv72.size());
+    DevBuf<mahcu::i8> df_desc(125U * 16U);
+    mahcu::PacketV72DenseViews dv{};
+    dv.tok_v71_bf16 = df_t71.ptr;
+    dv.desc_i8 = df_desc.ptr;
+    dv.tok_v72_pub_bf16 = df_t72.ptr;
+    dv.tok_v72_priv_bf16 = df_p72.ptr;
+    batch.encode_packet_v72_dense_async(dv, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(df_t72.copy_to(), ref_tok72);
+    EXPECT_EQ(df_p72.copy_to(), ref_priv72);
+
+    // W-01 Chankan 3-byte OOB regression check: p=3 (last player) with kan_declared=1 and red 5m
+    // in hand_with_red[3] -> CPU extract_belief_targets_v71 must read hand_with_red[3] (37 bytes),
+    // never OOB past hand[3] (34 bytes)!
+    // Exact 13-tile hand with red 5m (slot 34): {0m, 6m, 234p, 234s, 678s, EE} -> waits on 4m & 7m!
+    mahcu::State chk = st;
+    chk.round.kan_declared = 1;
+    chk.round.last_player = 3;
+    chk.players.meld_counts[3] = 0;
+    std::fill(std::begin(chk.players.hand[3]), std::end(chk.players.hand[3]), 0);
+    std::fill(std::begin(chk.players.hand_with_red[3]), std::end(chk.players.hand_with_red[3]), 0);
+    for (int f : {5, 10, 11, 12, 19, 20, 21, 23, 24, 25, 27, 27}) {
+        chk.players.hand[3][f] += 1;
+        chk.players.hand_with_red[3][f] += 1;
+    }
+    chk.players.hand[3][4] = 1;
+    chk.players.hand_with_red[3][34] = 1;
+    mahcu::BeliefTargetsV71 bel_chk{};
+    mahcu::extract_belief_targets_v71(chk, bel_chk, &ts.view);
+    EXPECT_EQ(bel_chk.b2a_tenpai[2], 1U);
+    EXPECT_NE(bel_chk.b2b_waits[2] & (1ULL << 3U), 0ULL);  // 4m
+    EXPECT_NE(bel_chk.b2b_waits[2] & (1ULL << 6U), 0ULL);  // 7m
 }
 
 }  // namespace

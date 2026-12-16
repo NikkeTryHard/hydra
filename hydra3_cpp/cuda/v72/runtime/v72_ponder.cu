@@ -37,7 +37,8 @@ mahcu::State make_speculative_draw_state(
     const mahcu::State& base,
     int hero,
     int tile37,
-    const mahcu::Tables& tables
+    const mahcu::Tables& tables,
+    const mahcu::RuleConfig& rules
 ) noexcept {
     mahcu::State st = base;
     st.current_player = static_cast<mahcu::i8>(hero);
@@ -46,7 +47,6 @@ mahcu::State make_speculative_draw_state(
     if (live_left <= 0) {
         return st;
     }
-    const mahcu::RuleConfig rcfg{};
     mahcu::i8 hand37[mahcu::kTileTypesWithRed];
     mahcu::copy_hand37(st.players.hand_with_red[hero], hand37);
     mahcu::hand_add37(hand37, tile37);
@@ -63,7 +63,7 @@ mahcu::State make_speculative_draw_state(
     if (st.players.riichi[hero]) {
         mahcu::mask_after_draw_in_riichi(tables, st, hand37, hero, tile37, mask);
     } else {
-        mahcu::mask_after_draw(tables, st, hand37, hero, tile37, rcfg, -1, mask);
+        mahcu::mask_after_draw(tables, st, hand37, hero, tile37, rules, -1, mask);
     }
     st.players.furiten_by_pass[hero] = false;
     st.round.target = -1;
@@ -83,21 +83,23 @@ mahcu::State make_speculative_call_state(
     int hero,
     int opp_seat,
     int tile37,
+    bool is_tsumogiri,
     const mahcu::Tables& tables,
+    const mahcu::RuleConfig& rules,
     bool& has_non_pass_out
 ) noexcept {
     has_non_pass_out = false;
     mahcu::State st = base;
     const int r_idx = static_cast<int>(st.players.discard_counts[opp_seat]);
     if (r_idx < mahcu::kMaxRiverTiles) {
-        st.players.river[opp_seat][r_idx] = mahcu::river_pack_discard(tile37, false, false);
+        st.players.river[opp_seat][r_idx] = mahcu::river_pack_discard(tile37, is_tsumogiri, false);
         st.players.discard_counts[opp_seat] = static_cast<mahcu::i8>(r_idx + 1);
     }
     if (st.round.round_step < mahcu::kActionHistoryLength) {
         const int rs = st.round.round_step++;
         st.round.action_history[0][rs] = static_cast<mahcu::i8>(opp_seat);
         st.round.action_history[1][rs] = static_cast<mahcu::i8>(tile37);
-        st.round.action_history[2][rs] = 0;  // tedashi
+        st.round.action_history[2][rs] = is_tsumogiri ? 1 : 0;
     }
     st.current_player = static_cast<mahcu::i8>(hero);
     st.round.last_player = static_cast<mahcu::i8>(opp_seat);
@@ -114,15 +116,7 @@ mahcu::State make_speculative_call_state(
     mahcu::hand_can_win_all(tables, st.players.hand_with_red[hero], can_win);
     if (can_win[face] && !mahcu::is_furiten(st.players, hero)) {
         mahcu::i8 dora_z[mahcu::kTileTypes]{};
-        const auto yv = mahcu::judge_hand(
-            tables,
-            st,
-            mahcu::RuleConfig::tenhou_houou(),
-            hero,
-            true,
-            tile37,
-            dora_z
-        );
+        const auto yv = mahcu::judge_hand(tables, st, rules, hero, true, tile37, dora_z);
         if (yv.has_yaku || live_left <= 0) {
             mask[mahcu::kActionRon] = 1U;
             has_non_pass_out = true;
@@ -135,8 +129,8 @@ mahcu::State make_speculative_call_state(
     // Check Pon / OpenKan / Chi legality (only when hero is not in Riichi and wall > 0)
     if (!st.players.riichi[hero] && live_left > 0) {
         const int hcnt = static_cast<int>(st.players.hand[hero][face]);
-        const bool red_avail =
-            mahcu::is_five_type(face) && (st.players.hand_with_red[hero][mahcu::to_red(face)] > 0);
+        const bool red_avail = rules.use_red_fives && mahcu::is_five_type(face) &&
+            (st.players.hand_with_red[hero][mahcu::to_red(face)] > 0);
         if (hcnt >= 2) {
             if (red_avail && !mahcu::is_red_tile(tile37)) {
                 mask[mahcu::kActionPonRed] = 1U;
@@ -157,6 +151,9 @@ mahcu::State make_speculative_call_state(
             mahcu::mask_for_chi(st.players.hand_with_red[hero], tile37, cmask);
             for (int a = mahcu::kActionChiL; a <= mahcu::kActionChiRRed; ++a) {
                 if (cmask[a] != 0U) {
+                    if (!rules.use_red_fives && mahcu::is_red_chi_action(a)) {
+                        continue;
+                    }
                     mask[a] = 1U;
                     has_non_pass_out = true;
                 }
@@ -195,6 +192,10 @@ std::uint64_t v72_public_state_hash(const mahcu::State& st, int hero_seat) noexc
     hash_mix(h, static_cast<U64>(static_cast<int>(st.round.last_draw) + 8));
     hash_mix(h, static_cast<U64>(st.round.n_kan_doras));
     hash_mix(h, static_cast<U64>(st.round.round_step));
+    hash_mix(h, static_cast<U64>(st.players.furiten_by_pass[hero] ? 1U : 0U));
+    hash_mix(h, static_cast<U64>(st.round.is_haitei ? 1U : 0U));
+    hash_mix(h, static_cast<U64>(st.round.can_after_kan ? 1U : 0U));
+    hash_mix(h, static_cast<U64>(st.round.kan_declared ? 1U : 0U));
 
     // Hero's own hand (strictly hero-only — NEVER touches opponent hands or hidden deck!)
     for (int f = 0; f < mahcu::kTileTypesWithRed; ++f) {
@@ -235,7 +236,8 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
     int hero_seat,
     const mahcu::Tables& host_tables,
     int max_callable,
-    int max_draws
+    int max_draws,
+    const mahcu::RuleConfig& rules
 ) {
     std::vector<V72PonderCandidate> out;
     const int hero = hero_seat & 3;
@@ -261,11 +263,14 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
 
     const int base_sh =
         (host_tables.shanten != nullptr) ? mahcu::shanten_number(host_tables, h34) : 3;
+    const int cur_player = static_cast<int>(base_state.current_player) & 3;
+    const int kamicha = (hero + 3) & 3;
 
-    // Priority 0: Callable opponent discards (Shimocha/Toimen Ron/Pon/Kan -> Kamicha Chi/Pon/Ron)
+    // Priority 0: Callable opponent discards (both tsumogiri and tedashi variants,
+    // prioritizing tsumogiri=true first whenever the acting opponent is in Riichi!).
     if (max_callable > 0) {
-        const int cur_opp = static_cast<int>(base_state.current_player) & 3;
-        const int opp_src = (cur_opp != hero) ? cur_opp : ((hero + 3) & 3);
+        const int opp_src = (cur_player != hero) ? cur_player : kamicha;
+        const bool opp_in_riichi = (base_state.players.riichi[opp_src] != 0);
 
         struct ScoredCall {
             int score = 0;
@@ -274,31 +279,52 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
 
         std::vector<ScoredCall> calls;
         for (int t = 0; t < 37; ++t) {
+            if (!rules.use_red_fives && t >= 34) {
+                continue;
+            }
             const int rem = static_cast<int>(cols37[t] + 0.5F);
             if (rem <= 0) {
                 continue;
             }
-            bool has_call = false;
-            mahcu::State cs =
-                make_speculative_call_state(base_state, hero, opp_src, t, host_tables, has_call);
-            if (!has_call) {
-                continue;
+            for (int tsu_i = 0; tsu_i < 2; ++tsu_i) {
+                const bool is_tsu = (tsu_i == 1);
+                bool has_call = false;
+                mahcu::State cs = make_speculative_call_state(
+                    base_state,
+                    hero,
+                    opp_src,
+                    t,
+                    is_tsu,
+                    host_tables,
+                    rules,
+                    has_call
+                );
+                if (!has_call) {
+                    break;  // Legality does not depend on tsumogiri flag
+                }
+                int sc = rem * 10;
+                if (cs.legal_action_mask[mahcu::kActionRon] != 0U) {
+                    sc += 1000;
+                }
+                if (cs.legal_action_mask[mahcu::kActionPon] != 0U ||
+                    cs.legal_action_mask[mahcu::kActionPonRed] != 0U) {
+                    sc += 100;
+                }
+                if (opp_in_riichi) {
+                    // Post-Riichi non-kan discards are 100% tsumogiri: strongly prioritize!
+                    sc += is_tsu ? 5000 : 0;
+                } else {
+                    sc += is_tsu ? 0 : 5;
+                }
+                V72PonderCandidate pc{};
+                pc.priority = 0;
+                pc.tile_37 = t;
+                pc.source_seat = opp_src;
+                pc.is_tsumogiri = is_tsu;
+                pc.state = cs;
+                pc.public_hash = v72_public_state_hash(cs, hero);
+                calls.push_back({sc, std::move(pc)});
             }
-            int sc = rem * 10;
-            if (cs.legal_action_mask[mahcu::kActionRon] != 0U) {
-                sc += 1000;
-            }
-            if (cs.legal_action_mask[mahcu::kActionPon] != 0U ||
-                cs.legal_action_mask[mahcu::kActionPonRed] != 0U) {
-                sc += 100;
-            }
-            V72PonderCandidate pc{};
-            pc.priority = 0;
-            pc.tile_37 = t;
-            pc.source_seat = opp_src;
-            pc.state = cs;
-            pc.public_hash = v72_public_state_hash(cs, hero);
-            calls.push_back({sc, std::move(pc)});
         }
         std::sort(calls.begin(), calls.end(), [](const ScoredCall& a, const ScoredCall& b) {
             return a.score > b.score;
@@ -309,8 +335,13 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
         }
     }
 
-    // Priority 1: Top-P highest-value unseen live hero draws (shanten-improving + live copies)
-    if (max_draws > 0 && oo.live_wall > 0U) {
+    // Priority 1: Top-P highest-value unseen live hero draws.
+    // Guard: NEVER generate 0%-hit speculative draw states while an opponent's discard is still
+    // pending (because `v72_public_state_hash` hashes `round_step` and `river[opp]`).
+    const bool opp_discard_pending = (cur_player != hero) ||
+        (base_state.round.target >= 0 &&
+         ((static_cast<int>(base_state.round.last_player) & 3) != kamicha));
+    if (!opp_discard_pending && max_draws > 0 && oo.live_wall > 0U) {
         struct ScoredDraw {
             int score = 0;
             int tile37 = 0;
@@ -318,6 +349,9 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
 
         std::vector<ScoredDraw> draws;
         for (int t = 0; t < 37; ++t) {
+            if (!rules.use_red_fives && t >= 34) {
+                continue;
+            }
             const int rem = static_cast<int>(cols37[t] + 0.5F);
             if (rem <= 0) {
                 continue;
@@ -341,7 +375,7 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
         const Sz take_d = std::min<Sz>(draws.size(), static_cast<Sz>(max_draws));
         for (Sz i = 0U; i < take_d; ++i) {
             const int t = draws[i].tile37;
-            mahcu::State ds = make_speculative_draw_state(base_state, hero, t, host_tables);
+            mahcu::State ds = make_speculative_draw_state(base_state, hero, t, host_tables, rules);
             // Skip trivial 1-action forced draws (e.g. Riichi non-winning tsumogiri)
             int n_legal = 0;
             for (int a = 0; a < mahcu::kMaxActions; ++a) {
@@ -354,6 +388,7 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
             pc.priority = 1;
             pc.tile_37 = t;
             pc.source_seat = hero;
+            pc.is_tsumogiri = false;
             pc.state = ds;
             pc.public_hash = v72_public_state_hash(ds, hero);
             out.push_back(std::move(pc));
@@ -382,7 +417,7 @@ void V72PonderEngine::init(
     ck(cudaStreamCreateWithFlags(&live_stream_, cudaStreamNonBlocking), "ponder live stream");
     ck(cudaStreamCreateWithFlags(&ponder_stream_, cudaStreamNonBlocking), "ponder bg stream");
     stop_worker_.store(false, std::memory_order_release);
-    cancel_ponder_.store(false, std::memory_order_release);
+    job_gen_.store(0ULL, std::memory_order_release);
     initialized_ = true;
     worker_ = std::thread(&V72PonderEngine::worker_loop, this);
 }
@@ -391,7 +426,7 @@ void V72PonderEngine::shutdown() noexcept {
     if (!initialized_) {
         return;
     }
-    cancel_ponder_.store(true, std::memory_order_release);
+    job_gen_.fetch_add(1ULL, std::memory_order_acq_rel);
     stop_worker_.store(true, std::memory_order_release);
     work_cv_.notify_all();
     if (worker_.joinable()) {
@@ -443,9 +478,10 @@ void V72PonderEngine::worker_loop() {
         if (job.actor == nullptr) {
             continue;
         }
+        const U64 my_gen = job.gen;
         for (const auto& cand : job.cands) {
             if (stop_worker_.load(std::memory_order_acquire) ||
-                cancel_ponder_.load(std::memory_order_acquire)) {
+                job_gen_.load(std::memory_order_acquire) != my_gen) {
                 ponder_preemptions_.fetch_add(1ULL, std::memory_order_relaxed);
                 break;
             }
@@ -460,7 +496,7 @@ void V72PonderEngine::worker_loop() {
             {
                 std::lock_guard<std::mutex> glk(gpu_mu_);
                 if (stop_worker_.load(std::memory_order_acquire) ||
-                    cancel_ponder_.load(std::memory_order_acquire)) {
+                    job_gen_.load(std::memory_order_acquire) != my_gen) {
                     ponder_preemptions_.fetch_add(1ULL, std::memory_order_relaxed);
                     break;
                 }
@@ -476,6 +512,10 @@ void V72PonderEngine::worker_loop() {
             }
             store_cache(cand.public_hash, res, job.cfg.max_cache_entries);
             ponder_evals_.fetch_add(1ULL, std::memory_order_relaxed);
+            if (job_gen_.load(std::memory_order_acquire) != my_gen) {
+                ponder_preemptions_.fetch_add(1ULL, std::memory_order_relaxed);
+                break;
+            }
         }
     }
 }
@@ -497,14 +537,16 @@ void V72PonderEngine::start_ponder_async(
         hero_seat,
         host_tables_view_,
         cfg.max_callable_candidates,
-        cfg.max_draw_candidates
+        cfg.max_draw_candidates,
+        cfg.rules
     );
     if (cands.empty()) {
         return;
     }
-    cancel_ponder_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(work_mu_);
+        const U64 next_gen = job_gen_.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+        pending_.gen = next_gen;
         pending_.cands = std::move(cands);
         pending_.actor = actor;
         pending_.privq = privq_opt;
@@ -512,7 +554,6 @@ void V72PonderEngine::start_ponder_async(
         pending_.fast = fast_opt;
         pending_.cfg = cfg;
         has_pending_ = true;
-        cancel_ponder_.store(false, std::memory_order_release);
     }
     work_cv_.notify_one();
 }
@@ -530,13 +571,14 @@ int V72PonderEngine::ponder_sync_budget(
     if (!initialized_ || max_candidates <= 0) {
         return 0;
     }
-    cancel_ponder_.store(true, std::memory_order_release);
+    job_gen_.fetch_add(1ULL, std::memory_order_acq_rel);
     auto cands = v72_build_ponder_candidates(
         base_state,
         hero_seat,
         host_tables_view_,
         cfg.max_callable_candidates,
-        cfg.max_draw_candidates
+        cfg.max_draw_candidates,
+        cfg.rules
     );
     int done = 0;
     for (const auto& cand : cands) {
@@ -579,8 +621,8 @@ V72SearchR34Result V72PonderEngine::search_or_hit(
     bool* cache_hit_out
 ) {
     const auto t0 = std::chrono::steady_clock::now();
-    // Preempt any speculative background candidate immediately
-    cancel_ponder_.store(true, std::memory_order_release);
+    // Preempt any speculative background candidate immediately via monotonic job_gen_ bump
+    job_gen_.fetch_add(1ULL, std::memory_order_acq_rel);
 
     const U64 key = v72_public_state_hash(live_state, live_state.current_player & 3);
     {

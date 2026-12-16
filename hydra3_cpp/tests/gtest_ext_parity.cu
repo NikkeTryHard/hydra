@@ -56,6 +56,51 @@ bool action_is_legal_fused(const State& s, int act) {
     return false;
 }
 
+TEST(ExtAdaptersGpu, MortalV4SyntheticSanitizerSmoke) {
+    // Always runs (never GTEST_SKIPs) so compute-sanitizer ALWAYS instruments Mortal encode, SP,
+    // net, post-Pass1, and Pass-2 kernels even when external checkpoint files are absent!
+    TableSet ts{};
+    std::string err;
+    ASSERT_TRUE(load_tables(HYDRA3_TEST_ASSETS_DIR, ts, err)) << err;
+    EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    constexpr int kB = 8;
+    CudaBatch batch(ts.view, ecfg, kB, 54321ULL, false);
+    batch.reset();
+
+    MortalV4Config cfg{};
+    cfg.weights_safetensors = "__synthetic__";
+    cfg.precision = MortalPrecision::Bf16;
+    MortalV4GpuEngine eng(cfg, kB);
+
+    std::int32_t* d_act = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_act, kB * sizeof(std::int32_t)), cudaSuccess);
+    std::vector<std::int32_t> h_act(kB);
+    std::vector<State> states(kB);
+
+    for (int step = 0; step < 32; ++step) {
+        batch.download_states(states.data());
+        eng.infer_batch_actions_async(batch, nullptr, d_act, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_EQ(
+            cudaMemcpy(h_act.data(), d_act, kB * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        for (int i = 0; i < kB; ++i) {
+            if (!states[static_cast<std::size_t>(i)].terminated) {
+                EXPECT_TRUE(action_is_legal_fused(
+                    states[static_cast<std::size_t>(i)],
+                    h_act[static_cast<std::size_t>(i)]
+                )) << "step="
+                   << step << " lane=" << i << " act=" << h_act[static_cast<std::size_t>(i)];
+            }
+        }
+        batch.step_cohort_async(d_act, nullptr, true);
+    }
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    (void)cudaFree(d_act);
+}
+
 TEST(ExtAdaptersGpu, MortalV4MahcuRolloutLegalitySmoke) {
     const std::string w = find_mortal_weights();
     if (w.empty()) {

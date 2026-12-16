@@ -318,17 +318,52 @@ struct CompactActiveArgs {
     u32* active_count;
 };
 
-__global__ void __launch_bounds__(256, 4) mortal_compact_active_kernel(CompactActiveArgs a) {
-    const int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (g >= a.batch.games)
-        return;
-    const u32 rp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
-    if (((rp >> 28U) & 1U) != 0U)
-        return;
-    if (a.lane_mask != nullptr && a.lane_mask[g] == 0U)
-        return;
-    const u32 slot = atomicAdd(a.active_count, 1U);
-    a.active_lanes[slot] = g;
+// Deterministic 1-CTA ascending-order lane compaction (STACK: 0, <1.5 us for <=4096 lanes).
+__global__ void __launch_bounds__(256, 1) mortal_compact_active_kernel(CompactActiveArgs a) {
+    constexpr u32 kFull = 0xFFFFFFFFU;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const u32 lt_mask = (1U << static_cast<u32>(lane)) - 1U;
+    __shared__ u32 s_wcnt[8];
+    __shared__ u32 s_base;
+    if (tid == 0) {
+        s_base = 0U;
+    }
+    __syncthreads();
+
+    for (int base = 0; base < a.batch.games; base += 256) {
+        const int g = base + tid;
+        bool ok = false;
+        if (g < a.batch.games) {
+            const u32 rp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+            ok = (((rp >> 28U) & 1U) == 0U) && (a.lane_mask == nullptr || a.lane_mask[g] != 0U);
+        }
+        const u32 m = __ballot_sync(kFull, ok);
+        if (lane == 0) {
+            s_wcnt[warp] = static_cast<u32>(__popc(m));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            u32 run = s_base;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const u32 c = s_wcnt[w];
+                s_wcnt[w] = run;
+                run += c;
+            }
+            s_base = run;
+        }
+        __syncthreads();
+        if (ok) {
+            const u32 slot = s_wcnt[warp] + static_cast<u32>(__popc(m & lt_mask));
+            a.active_lanes[slot] = g;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        *a.active_count = s_base;
+    }
 }
 
 // 1 block (64 threads) per active lane -> encodes channels 0..888 + mask46 + MortalExtractedState!
@@ -344,10 +379,8 @@ __global__ void __launch_bounds__(64, 4) mortal_encode_base_kernel(MortalEncodeB
         a.obs_nchw + static_cast<std::size_t>(slot) * static_cast<std::size_t>(kInCh * kLen);
     u8* mask = a.mask46 + static_cast<std::size_t>(slot) * static_cast<std::size_t>(kActSpace);
 
-    // 1. Cooperative zeroing of obs[1012*34] and mask[46]
-    for (int i = tid; i < kInCh * kLen; i += 64) {
-        obs[i] = 0.0F;
-    }
+    // 1. Cooperative zeroing of mask[46] and SMEM (obs[1012*34] is zeroed via float4 AFTER
+    //    skip_obs early-exit so quick-bypass lanes avoid 137.6 KB of wasted DRAM writes!)
     if (tid < kActSpace) {
         mask[tid] = 0U;
     }
@@ -503,6 +536,7 @@ __global__ void __launch_bounds__(64, 4) mortal_encode_base_kernel(MortalEncodeB
         int last_disc_abs = -1;
         int last_disc_t37 = -1;
         int self_last_disc_step = -1;
+        u8 self_real_disc = 0U;
         for (int f = 0; f < 34; ++f) {
             sm.seen_at_3n1[f] = sm.tiles_seen[f];
         }
@@ -567,6 +601,7 @@ __global__ void __launch_bounds__(64, 4) mortal_encode_base_kernel(MortalEncodeB
                 last_disc_abs = p;
                 last_disc_t37 = act;
                 if (p == self) {
+                    ++self_real_disc;
                     e.discarded_mask |= (1ULL << static_cast<u32>(f));
                     self_last_disc_step = stp;
                     for (int t = 0; t < 34; ++t) {
@@ -845,11 +880,12 @@ __global__ void __launch_bounds__(64, 4) mortal_encode_base_kernel(MortalEncodeB
             (can_dmk ? kMfCanDaiminkan : 0U) | (has_ankan ? kMfCanAnkan : 0U) |
             (has_kakan ? kMfCanKakan : 0U) | (can_ryu ? kMfCanRyukyoku : 0U)
         );
-        const bool is_first_unint =
-            (sm.kawa_len[0] == 0U && sm.kawa_len[1] == 0U && sm.kawa_len[2] == 0U &&
-             sm.kawa_len[3] == 0U && sm.fuuro_cnt[0] == 0U && sm.fuuro_cnt[1] == 0U &&
-             sm.fuuro_cnt[2] == 0U && sm.fuuro_cnt[3] == 0U && sm.ankan_mask[0] == 0ULL &&
-             sm.ankan_mask[1] == 0ULL && sm.ankan_mask[2] == 0ULL && sm.ankan_mask[3] == 0ULL);
+        // ES-06: track real self discards (ignoring start-of-round None kawa padding for S/W/N!)
+        const bool no_calls_or_kans =
+            (sm.fuuro_cnt[0] == 0U && sm.fuuro_cnt[1] == 0U && sm.fuuro_cnt[2] == 0U &&
+             sm.fuuro_cnt[3] == 0U && sm.ankan_mask[0] == 0ULL && sm.ankan_mask[1] == 0ULL &&
+             sm.ankan_mask[2] == 0ULL && sm.ankan_mask[3] == 0ULL);
+        const bool is_first_unint = (self_real_disc == 0U && no_calls_or_kans);
         e.flags2 = static_cast<u8>(
             (is_menzen ? kMf2IsMenzen : 0U) | (rii_acc ? kMf2RiichiAcc : 0U) |
             (rii_decl ? kMf2RiichiDecl : 0U) | (at_fur ? kMf2AtFuriten : 0U) |
@@ -963,7 +999,8 @@ __global__ void __launch_bounds__(64, 4) mortal_encode_base_kernel(MortalEncodeB
     }
     __syncthreads();
 
-    // Thread 0 computes real_time_shanten, riichi_discard_aka_mask, and ch 877 unconditional_tenpai
+    // Thread 0 computes real_time_shanten & riichi_discard_aka_mask, then warp 0 computes
+    // ch 877 unconditional_tenpai in 32-way parallel (replaces 476 serial shanten calls on tid 0!).
     if (tid == 0) {
         MortalExtractedState& em = sm.ext;
         int rt_sh = static_cast<int>(em.shanten);
@@ -1008,71 +1045,109 @@ __global__ void __launch_bounds__(64, 4) mortal_encode_base_kernel(MortalEncodeB
         }
         em.riichi_discard_aka_mask = rii_d;
 
-        // ch 877: discard_candidates_with_unconditional_tenpai (agent_helper.rs:100-197)
-        if (can_disc && em.shanten <= 1 && em.tiles_left > 0U && rt_sh >= 0) {
-            if ((em.flags2 & kMf2RiichiAcc) != 0U) {
-                if ((em.flags2 & kMf2AtFuriten) == 0U && em.last_self_tsumo >= 0) {
-                    sm.uncond_tp_mask[to_tile_type(static_cast<int>(em.last_self_tsumo))] = 1U;
-                }
-            } else if (rt_sh >= 0) {
-                const int mc = static_cast<int>((em.hz >> 24U) & 7U);
-                for (int d = 0; d < 34; ++d) {
-                    if (sm.sh_after_disc[d] != 0U)
-                        continue;
-                    if (sm.keep_sh_mask[d] == 0U && sm.next_sh_mask[d] == 0U)
-                        continue;
-                    u32 tm = em.hm, tp = em.hp, ts = em.hs, tz = em.hz;
-                    mortal_swar_add(tm, tp, ts, tz, d, -1);
-                    swar_to_h37(tm, tp, ts, tz, sm.h37_tmp);
-                    bool fur = false;
-                    bool has_live_yaku = false;
-                    for (int w = 0; w < 34; ++w) {
-                        if (mortal_swar_cnt(tm, tp, ts, tz, w) >= 4)
-                            continue;
-                        u32 wm = tm, wp = tp, ws = ts, wz = tz;
-                        mortal_swar_add(wm, wp, ws, wz, w, 1);
-                        if (mortal_shanten_swar(
-                                a.tables,
-                                wm,
-                                wp,
-                                ws,
-                                wz,
-                                static_cast<int>(em.len_div3)
-                            ) == -1) {
-                            if (w == d ||
-                                (((em.discarded_mask >> static_cast<u32>(w)) & 1ULL) != 0ULL)) {
-                                fur = true;
-                                break;
-                            }
-                            if (!has_live_yaku && sm.tiles_seen[w] < 4U) {
-                                const YakuValue yv = yaku_evaluate(
-                                    a.tables,
-                                    sm.h37_tmp,
-                                    em.melds,
-                                    mc,
-                                    w,
-                                    false,
-                                    true,
-                                    static_cast<int>(em.bakaze) - 27,
-                                    static_cast<int>(em.jikaze) - 27,
-                                    sm.zero_dora,
-                                    false,
-                                    nullptr,
-                                    false
-                                );
-                                if (yv.has_yaku) {
-                                    has_live_yaku = true;
-                                }
-                            }
-                        }
-                    }
-                    if (!fur && has_live_yaku) {
-                        sm.uncond_tp_mask[d] = 1U;
-                    }
-                }
+        if (can_disc && em.shanten <= 1 && em.tiles_left > 0U && rt_sh >= 0 &&
+            ((em.flags2 & kMf2RiichiAcc) != 0U)) {
+            if ((em.flags2 & kMf2AtFuriten) == 0U && em.last_self_tsumo >= 0) {
+                sm.uncond_tp_mask[to_tile_type(static_cast<int>(em.last_self_tsumo))] = 1U;
             }
         }
         a.ext[slot] = sm.ext;
+    }
+    if (tid < 32) {
+        __syncwarp();
+        const MortalExtractedState& em = sm.ext;
+        const int rt_sh = static_cast<int>(em.real_time_shanten);
+        if (can_disc && em.shanten <= 1 && em.tiles_left > 0U && rt_sh >= 0 &&
+            ((em.flags2 & kMf2RiichiAcc) == 0U)) {
+            constexpr u32 kFullMask = 0xFFFFFFFFU;
+            const bool live0 = (sm.tiles_seen[tid] < 4U);
+            const bool live1 = (tid < 2) && (sm.tiles_seen[32 + tid] < 4U);
+            const u64 live_mask = static_cast<u64>(__ballot_sync(kFullMask, live0)) |
+                (static_cast<u64>(__ballot_sync(kFullMask, live1) & 3U) << 32U);
+            const bool cd0 = (sm.sh_after_disc[tid] == 0U) &&
+                (sm.keep_sh_mask[tid] != 0U || sm.next_sh_mask[tid] != 0U);
+            const bool cd1 = (tid < 2) && (sm.sh_after_disc[32 + tid] == 0U) &&
+                (sm.keep_sh_mask[32 + tid] != 0U || sm.next_sh_mask[32 + tid] != 0U);
+            u64 cd_mask = static_cast<u64>(__ballot_sync(kFullMask, cd0)) |
+                (static_cast<u64>(__ballot_sync(kFullMask, cd1) & 3U) << 32U);
+            const int mc = static_cast<int>((em.hz >> 24U) & 7U);
+            while (cd_mask != 0ULL) {
+                const int d = __ffsll(static_cast<long long>(cd_mask)) - 1;
+                cd_mask &= (cd_mask - 1ULL);
+                u32 tm = em.hm, tp = em.hp, ts = em.hs, tz = em.hz;
+                mortal_swar_add(tm, tp, ts, tz, d, -1);
+                bool w0 = false;
+                if (mortal_swar_cnt(tm, tp, ts, tz, tid) < 4) {
+                    u32 wm = tm, wp = tp, ws = ts, wz = tz;
+                    mortal_swar_add(wm, wp, ws, wz, tid, 1);
+                    w0 =
+                        (mortal_shanten_swar(
+                             a.tables,
+                             wm,
+                             wp,
+                             ws,
+                             wz,
+                             static_cast<int>(em.len_div3)
+                         ) == -1);
+                }
+                bool w1 = false;
+                if (tid < 2 && mortal_swar_cnt(tm, tp, ts, tz, 32 + tid) < 4) {
+                    u32 wm = tm, wp = tp, ws = ts, wz = tz;
+                    mortal_swar_add(wm, wp, ws, wz, 32 + tid, 1);
+                    w1 =
+                        (mortal_shanten_swar(
+                             a.tables,
+                             wm,
+                             wp,
+                             ws,
+                             wz,
+                             static_cast<int>(em.len_div3)
+                         ) == -1);
+                }
+                const u64 win_mask = static_cast<u64>(__ballot_sync(kFullMask, w0)) |
+                    (static_cast<u64>(__ballot_sync(kFullMask, w1) & 3U) << 32U);
+                const bool fur =
+                    ((win_mask & (em.discarded_mask | (1ULL << static_cast<u32>(d)))) != 0ULL);
+                u64 live_waits = fur ? 0ULL : (win_mask & live_mask);
+                if (live_waits != 0ULL && tid == 0) {
+                    swar_to_h37(tm, tp, ts, tz, sm.h37_tmp);
+                    while (live_waits != 0ULL) {
+                        const int w = __ffsll(static_cast<long long>(live_waits)) - 1;
+                        live_waits &= (live_waits - 1ULL);
+                        const YakuValue yv = yaku_evaluate(
+                            a.tables,
+                            sm.h37_tmp,
+                            em.melds,
+                            mc,
+                            w,
+                            false,
+                            true,
+                            static_cast<int>(em.bakaze) - 27,
+                            static_cast<int>(em.jikaze) - 27,
+                            sm.zero_dora,
+                            false,
+                            nullptr,
+                            false
+                        );
+                        if (yv.has_yaku) {
+                            sm.uncond_tp_mask[d] = 1U;
+                            break;
+                        }
+                    }
+                }
+                __syncwarp();
+            }
+        }
+    }
+    // Vectorized 16-byte float4 zeroing of obs[1012*34] (4x fewer store instructions than scalar).
+    static_assert((kInCh * kLen) % 4 == 0, "Mortal obs size must be a multiple of 4 floats");
+    {
+        auto* const obs4 = reinterpret_cast<float4*>(obs);
+        constexpr int kObsF4 = (kInCh * kLen) / 4;
+        const float4 z4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        for (int i = tid; i < kObsF4; i += 64) {
+            obs4[i] = z4;
+        }
     }
     __syncthreads();
 
@@ -1214,15 +1289,6 @@ __global__ void __launch_bounds__(64, 4) mortal_encode_base_kernel(MortalEncodeB
     for (int i = 0; i < 18 && i < kl0; ++i) {
         emit_self_kawa_slot(59 + i * 4, sm.kawa[0][kl0 - 1 - i]);
     }
-    if (tid == 0) {
-        for (int turn = 0; turn < kl0; ++turn) {
-            const KawaEntry& ke = sm.kawa[0][turn];
-            if ((ke.flags & 1U) != 0U) {
-                const float v = expf(-0.2F * static_cast<float>(max_kl - 1 - turn));
-                obs_assign(obs, 131, to_tile_type(static_cast<int>(ke.t37)), v);
-            }
-        }
-    }
     // Opponents kawa (rel=1..3): base = 132 + (rel-1)*195
     auto emit_opp_kawa_slot = [&](int ch_base, const KawaEntry& ke) {
         if ((ke.flags & 1U) == 0U)
@@ -1255,7 +1321,22 @@ __global__ void __launch_bounds__(64, 4) mortal_encode_base_kernel(MortalEncodeB
         for (int i = 0; i < 18 && i < kl; ++i) {
             emit_opp_kawa_slot(base_r + 48 + i * 8, sm.kawa[rel][kl - 1 - i]);
         }
-        if (tid == 0) {
+    }
+    // 4-way parallel exponential river-decay emission (one thread per player rel=0..3,
+    // preserving exact chronological turn overwrite order for duplicate discarded faces).
+    if (tid < 4) {
+        const int rel = tid;
+        const int kl = static_cast<int>(sm.kawa_len[rel]);
+        if (rel == 0) {
+            for (int turn = 0; turn < kl; ++turn) {
+                const KawaEntry& ke = sm.kawa[0][turn];
+                if ((ke.flags & 1U) != 0U) {
+                    const float v = expf(-0.2F * static_cast<float>(max_kl - 1 - turn));
+                    obs_assign(obs, 131, to_tile_type(static_cast<int>(ke.t37)), v);
+                }
+            }
+        } else {
+            const int base_r = 132 + (rel - 1) * 195;
             for (int turn = 0; turn < kl; ++turn) {
                 const KawaEntry& ke = sm.kawa[rel][turn];
                 if ((ke.flags & 1U) != 0U) {
@@ -1373,6 +1454,9 @@ __global__ void __launch_bounds__(64, 4) mortal_post_pass1_kernel(MortalPostPass
     const int g = a.active_lanes[slot];
     const MortalExtractedState& e = a.ext[slot];
 
+    if (a.pass2_slot_flags != nullptr) {
+        a.pass2_slot_flags[slot] = 0U;
+    }
     if ((e.flags3 & (kMf3QuickBypass | kMf3NonDecision)) != 0U) {
         a.mahcu_actions_out[g] = e.quick_mahcu_action;
         return;
@@ -1417,18 +1501,26 @@ __global__ void __launch_bounds__(64, 4) mortal_post_pass1_kernel(MortalPostPass
                 ? kActionRiichiTsumogiri
                 : (kActionRiichiDiscardFirst + d);
         } else {
-            const u32 p2 = atomicAdd(a.pass2_count, 1U);
-            a.pass2_slots[p2] = slot;
-            a.pass2_kind[p2] = 1U;
+            if (a.pass2_slot_flags != nullptr) {
+                a.pass2_slot_flags[slot] = 1U;
+            } else {
+                const u32 p2 = atomicAdd(a.pass2_count, 1U);
+                a.pass2_slots[p2] = slot;
+                a.pass2_kind[p2] = 1U;
+            }
         }
         return;
     }
 
     // Multi-candidate self-kan -> Pass-2 kan_select
     if (m_act == 42 && ((e.flags & kMfCanDaiminkan) == 0U) && (__popcll(e.kan_cand_mask) > 1)) {
-        const u32 p2 = atomicAdd(a.pass2_count, 1U);
-        a.pass2_slots[p2] = slot;
-        a.pass2_kind[p2] = 2U;
+        if (a.pass2_slot_flags != nullptr) {
+            a.pass2_slot_flags[slot] = 2U;
+        } else {
+            const u32 p2 = atomicAdd(a.pass2_count, 1U);
+            a.pass2_slots[p2] = slot;
+            a.pass2_kind[p2] = 2U;
+        }
         return;
     }
 
@@ -1448,8 +1540,11 @@ __global__ void __launch_bounds__(256, 4) mortal_prep_pass2_kernel(MortalPrepPas
     const float* src =
         a.obs_src + static_cast<std::size_t>(slot) * static_cast<std::size_t>(kInCh * kLen);
     float* dst = a.obs_p2 + static_cast<std::size_t>(p2) * static_cast<std::size_t>(kInCh * kLen);
-    for (int i = tid; i < kInCh * kLen; i += 256) {
-        dst[i] = src[i];
+    const auto* src4 = reinterpret_cast<const float4*>(src);
+    auto* dst4 = reinterpret_cast<float4*>(dst);
+    constexpr int kObsF4 = (kInCh * kLen) / 4;
+    for (int i = tid; i < kObsF4; i += 256) {
+        dst4[i] = src4[i];
     }
     u8* m = a.mask_p2 + static_cast<std::size_t>(p2) * static_cast<std::size_t>(kActSpace);
     if (tid < kActSpace) {
@@ -1503,6 +1598,60 @@ __global__ void __launch_bounds__(64, 4) mortal_finish_pass2_kernel(MortalFinish
     }
 }
 
+struct CompactPass2Args {
+    const u8* pass2_slot_flags;
+    int active_count;
+    int* pass2_slots;
+    u8* pass2_kind;
+    u32* pass2_count;
+};
+
+// Deterministic 1-CTA ascending-order Pass-2 compaction (zero atomic scatter non-determinism!).
+__global__ void __launch_bounds__(256, 1) mortal_compact_pass2_kernel(CompactPass2Args a) {
+    constexpr u32 kFull = 0xFFFFFFFFU;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const u32 lt_mask = (1U << static_cast<u32>(lane)) - 1U;
+    __shared__ u32 s_wcnt[8];
+    __shared__ u32 s_base;
+    if (tid == 0) {
+        s_base = 0U;
+    }
+    __syncthreads();
+
+    for (int base = 0; base < a.active_count; base += 256) {
+        const int slot = base + tid;
+        const u8 fl = (slot < a.active_count) ? a.pass2_slot_flags[slot] : 0U;
+        const bool ok = (fl != 0U);
+        const u32 m = __ballot_sync(kFull, ok);
+        if (lane == 0) {
+            s_wcnt[warp] = static_cast<u32>(__popc(m));
+        }
+        __syncthreads();
+        if (tid == 0) {
+            u32 run = s_base;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const u32 c = s_wcnt[w];
+                s_wcnt[w] = run;
+                run += c;
+            }
+            s_base = run;
+        }
+        __syncthreads();
+        if (ok) {
+            const u32 pos = s_wcnt[warp] + static_cast<u32>(__popc(m & lt_mask));
+            a.pass2_slots[pos] = slot;
+            a.pass2_kind[pos] = fl;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        *a.pass2_count = s_base;
+    }
+}
+
 }  // namespace
 
 void launch_mortal_compact_active(
@@ -1512,10 +1661,13 @@ void launch_mortal_compact_active(
     mahcu::u32* d_active_count,
     cudaStream_t stream
 ) {
-    const unsigned int blks = (static_cast<unsigned int>(batch.games) + 255U) / 256U;
-    if (blks == 0U)
+    if (batch.games <= 0) {
+        if (d_active_count != nullptr) {
+            (void)cudaMemsetAsync(d_active_count, 0, sizeof(mahcu::u32), stream);
+        }
         return;
-    mortal_compact_active_kernel<<<blks, 256U, 0U, stream>>>(
+    }
+    mortal_compact_active_kernel<<<1U, 256U, 0U, stream>>>(
         {batch, d_lane_mask, d_active_lanes, d_active_count}
     );
 }
@@ -1527,10 +1679,19 @@ void launch_mortal_encode_base(const MortalEncodeBaseArgs& a, cudaStream_t strea
 }
 
 void launch_mortal_post_pass1(const MortalPostPass1Args& a, cudaStream_t stream) {
-    if (a.active_count <= 0)
+    if (a.active_count <= 0) {
+        if (a.pass2_count != nullptr) {
+            (void)cudaMemsetAsync(a.pass2_count, 0, sizeof(mahcu::u32), stream);
+        }
         return;
+    }
     const unsigned int blks = (static_cast<unsigned int>(a.active_count) + 63U) / 64U;
     mortal_post_pass1_kernel<<<blks, 64U, 0U, stream>>>(a);
+    if (a.pass2_slot_flags != nullptr) {
+        mortal_compact_pass2_kernel<<<1U, 256U, 0U, stream>>>(
+            {a.pass2_slot_flags, a.active_count, a.pass2_slots, a.pass2_kind, a.pass2_count}
+        );
+    }
 }
 
 void launch_mortal_prep_pass2(const MortalPrepPass2Args& a, cudaStream_t stream) {

@@ -90,6 +90,8 @@ add_library(hydra3_v72_distill STATIC
     cuda/v72/runtime/v72_eval.cu
     src/v72_eval_stats.cpp
 )
+# Keep v72_eval_stats.cpp as native ELF so mold + ThinLTO resolves symbols referenced from nvcc ELF v72_eval.cu.o inside the same archive.
+set_source_files_properties(src/v72_eval_stats.cpp PROPERTIES COMPILE_OPTIONS "-fno-lto")
 target_include_directories(hydra3_v72_distill PUBLIC include PRIVATE cuda "${CMAKE_SOURCE_DIR}/mahcu/cuda")
 target_compile_features(hydra3_v72_distill PUBLIC cxx_std_20)
 target_link_libraries(hydra3_v72_distill PUBLIC

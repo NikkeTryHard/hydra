@@ -144,6 +144,48 @@ __global__ void __launch_bounds__(256, 4) v72_stem_pos_bwd_kernel(
     d_pos_emb_f32[static_cast<Sz>(t) * w + c] += acc;
 }
 
+__global__ void __launch_bounds__(256, 4) v72_b1_kl_loss_kernel(
+    const float* __restrict__ probs,
+    const float* __restrict__ targets,
+    const float* __restrict__ row_sums_4,
+    float* __restrict__ d_loss_out,
+    float loss_scale,
+    Sz total_elems
+) {
+    const Sz idx = static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x);
+    float val = 0.0F;
+    if (idx < total_elems) {
+        const float t = targets[idx];
+        if (t > 0.0F) {
+            const Sz b = idx / 148U;
+            const float n_unseen = fmaxf(
+                row_sums_4[b * 4U + 0U] + row_sums_4[b * 4U + 1U] + row_sums_4[b * 4U + 2U] +
+                    row_sums_4[b * 4U + 3U],
+                1.0F
+            );
+            const float p = fmaxf(probs[idx], 1.0e-7F);
+            val = t * (logf(t) - logf(p)) * (loss_scale / n_unseen);
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_xor_sync(0xFFFFFFFFU, val, off);
+    }
+    __shared__ float s_red[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((tid & 31) == 0) {
+        s_red[tid >> 5] = val;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float tot =
+            s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+        if (tot != 0.0F) {
+            atomicAdd(d_loss_out, tot);
+        }
+    }
+}
+
 __global__ void __launch_bounds__(128, 6) v72_b1_bilinear_bwd_kernel(
     const float* d_logits,  // [B, 4, 37]
     const float* seat_p,  // [B, 4, 128]
@@ -359,6 +401,17 @@ EventGruGradViews make_eg_grad_views(
     return gv;
 }
 
+__device__ __forceinline__ V72PayoffVec
+dev_payoff_vec_bwd(V72UtilityMode mode, float uma_lambda) noexcept {
+    if (mode == V72UtilityMode::ArenaPlackettLuce) {
+        return V72PayoffVec{{1.0F, 0.6F, 0.0F, -1.2F}};
+    }
+    if (mode == V72UtilityMode::MeanRank) {
+        return V72PayoffVec{{1.0F, 1.0F / 3.0F, -1.0F / 3.0F, -1.0F}};
+    }
+    return V72PayoffVec{{1.0F, 0.5F, 0.0F, -(uma_lambda / 6.0F)}};
+}
+
 struct DistQRank4BwdArgs {
     const float* q_rk4_logits = nullptr;  // [TC, 4]
     const float* q_rk4_soft_tgt = nullptr;  // optional [TC, 4]
@@ -370,18 +423,23 @@ struct DistQRank4BwdArgs {
     float* loss_out = nullptr;  // optional combined scalar accumulator (slot 1)
     float* ce_loss_out = nullptr;  // optional pure weighted q_rank4 CE accumulator (slot 4)
     float* mse_loss_out = nullptr;  // optional pure weighted scalar q_mse accumulator (slot 5)
+    const std::uint32_t* offsets = nullptr;  // [B] for per-lane lambda
+    const std::uint8_t* legal_count = nullptr;  // [B] for per-lane lambda
+    const float* lane_lambda_opt = nullptr;  // optional [B] per-lane lambda (R-01)
     V72PayoffVec payoff{};
+    V72UtilityMode u_mode = V72UtilityMode::TenhouUma;
+    int batch = 0;
     int total_cands = 0;
     float ce_scale = 0.0F;
     float mse_scale = 0.0F;
     bool fix_qmse_jacobian = false;
 };
 
-__global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQRank4BwdArgs a) {
-    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (c >= a.total_cands) {
-        return;
-    }
+__device__ __forceinline__ void dist_q_rank4_eval_cand(
+    const DistQRank4BwdArgs& a,
+    int c,
+    const V72PayoffVec& pv
+) noexcept {
     const float* z = a.q_rk4_logits + static_cast<Sz>(c) * 4U;
     const float z0 = z[0];
     const float z1 = z[1];
@@ -421,13 +479,20 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQ
         }
     }
 
+    const float u0 = pv.u[0];
+    const float u1 = pv.u[1];
+    const float u2 = pv.u[2];
+    const float u3 = pv.u[3];
+    const float u_min = fminf(fminf(u0, u1), fminf(u2, u3));
+    const float u_max = fmaxf(fmaxf(u0, u1), fmaxf(u2, u3));
+
     float dq_u = 0.0F;
-    const float q_u =
-        p0 * a.payoff.u[0] + p1 * a.payoff.u[1] + p2 * a.payoff.u[2] + p3 * a.payoff.u[3];
+    const float q_u = p0 * u0 + p1 * u1 + p2 * u2 + p3 * u3;
     if (a.q_scalar_tgt != nullptr && a.mse_scale > 0.0F) {
         const float m = (a.q_scalar_mask != nullptr) ? a.q_scalar_mask[c] : 1.0F;
         if (m > 0.0F) {
-            const float diff = q_u - a.q_scalar_tgt[c];
+            const float tgt_c = fminf(fmaxf(a.q_scalar_tgt[c], u_min), u_max);
+            const float diff = q_u - tgt_c;
             mse_loss = 0.5F * a.mse_scale * m * diff * diff;
             dq_u += a.mse_scale * m * diff;
         }
@@ -437,27 +502,22 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQ
     }
     if (dq_u != 0.0F) {
         if (a.fix_qmse_jacobian) {
-            // VR-1D: convex mixture of exact softmax Jacobian p_r*(u_r - q_u) and uniform
-            // straight-through Jacobian 0.25*(u_r - u_bar). Strictly zero-sum, scale-matched at
-            // uniform p, strictly positive inner product with exact Jacobian everywhere (guaranteed
-            // descent), and non-vanishing gradient floor when p sharpens on endgame/fork states!
-            constexpr float kEta = 0.25F;
-            constexpr float kKeep = 1.0F - kEta;
-            const float u_bar =
-                0.25F * (a.payoff.u[0] + a.payoff.u[1] + a.payoff.u[2] + a.payoff.u[3]);
-            g0 += dq_u *
-                (kKeep * p0 * (a.payoff.u[0] - q_u) + (0.25F * kEta) * (a.payoff.u[0] - u_bar));
-            g1 += dq_u *
-                (kKeep * p1 * (a.payoff.u[1] - q_u) + (0.25F * kEta) * (a.payoff.u[1] - u_bar));
-            g2 += dq_u *
-                (kKeep * p2 * (a.payoff.u[2] - q_u) + (0.25F * kEta) * (a.payoff.u[2] - u_bar));
-            g3 += dq_u *
-                (kKeep * p3 * (a.payoff.u[3] - q_u) + (0.25F * kEta) * (a.payoff.u[3] - u_bar));
+            // 2C safe_clamped_st: gate kEta = 0 when pushing past a saturated extreme vertex
+            // so logits stay bounded while retaining 100% saddle escape.
+            const bool sat_out =
+                (dq_u < 0.0F && q_u >= u_max - 1.0e-4F) || (dq_u > 0.0F && q_u <= u_min + 1.0e-4F);
+            const float kEta = sat_out ? 0.0F : 0.25F;
+            const float kKeep = 1.0F - kEta;
+            const float u_bar = 0.25F * (u0 + u1 + u2 + u3);
+            g0 += dq_u * (kKeep * p0 * (u0 - q_u) + (0.25F * kEta) * (u0 - u_bar));
+            g1 += dq_u * (kKeep * p1 * (u1 - q_u) + (0.25F * kEta) * (u1 - u_bar));
+            g2 += dq_u * (kKeep * p2 * (u2 - q_u) + (0.25F * kEta) * (u2 - u_bar));
+            g3 += dq_u * (kKeep * p3 * (u3 - q_u) + (0.25F * kEta) * (u3 - u_bar));
         } else {
-            g0 += dq_u * p0 * (a.payoff.u[0] - q_u);
-            g1 += dq_u * p1 * (a.payoff.u[1] - q_u);
-            g2 += dq_u * p2 * (a.payoff.u[2] - q_u);
-            g3 += dq_u * p3 * (a.payoff.u[3] - q_u);
+            g0 += dq_u * p0 * (u0 - q_u);
+            g1 += dq_u * p1 * (u1 - q_u);
+            g2 += dq_u * p2 * (u2 - q_u);
+            g3 += dq_u * p3 * (u3 - q_u);
         }
     }
 
@@ -476,6 +536,32 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQ
     if (mse_loss != 0.0F && a.mse_loss_out != nullptr) {
         atomicAdd(a.mse_loss_out, mse_loss);
     }
+}
+
+__global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQRank4BwdArgs a) {
+    if (a.lane_lambda_opt != nullptr) {
+        const int warp = static_cast<int>(threadIdx.x) >> 5;
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int b = static_cast<int>(blockIdx.x) * 8 + warp;
+        if (b >= a.batch) {
+            return;
+        }
+        const int lc = static_cast<int>(a.legal_count[b]);
+        if (lc <= 0) {
+            return;
+        }
+        const int off = static_cast<int>(a.offsets[b]);
+        const V72PayoffVec pv = dev_payoff_vec_bwd(a.u_mode, a.lane_lambda_opt[b]);
+        for (int k = lane; k < lc; k += 32) {
+            dist_q_rank4_eval_cand(a, off + k, pv);
+        }
+        return;
+    }
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c >= a.total_cands) {
+        return;
+    }
+    dist_q_rank4_eval_cand(a, c, a.payoff);
 }
 
 struct DistQRank4OppBwdArgs {
@@ -651,6 +737,11 @@ void v72_model_backward_and_loss(
             bool wrote_d_sc_mid = false;
             if (has_dist_q) {
                 const float inv_b = 1.0F / static_cast<float>(B);
+                const float* eff_lane_lam = (tgt.q_lane_lambda_opt != nullptr)
+                    ? tgt.q_lane_lambda_opt
+                    : in.q_lane_lambda_opt;
+                const V72UtilityMode eff_u_mode =
+                    (tgt.q_lane_lambda_opt != nullptr) ? tgt.q_utility_mode : in.q_utility_mode;
                 DistQRank4BwdArgs da{};
                 da.q_rk4_logits = ws.q_rank4_logits;
                 da.q_rk4_soft_tgt = tgt.q_rank4_soft_targets;
@@ -662,16 +753,31 @@ void v72_model_backward_and_loss(
                 da.loss_out = d_loss_slots7 ? (d_loss_slots7 + 1) : nullptr;
                 da.ce_loss_out = d_loss_slots7 ? (d_loss_slots7 + 4) : nullptr;
                 da.mse_loss_out = d_loss_slots7 ? (d_loss_slots7 + 5) : nullptr;
+                da.offsets = in.offsets;
+                da.legal_count = in.legal_count;
+                da.lane_lambda_opt = eff_lane_lam;
                 da.payoff = in.q_payoff;
+                da.u_mode = eff_u_mode;
+                da.batch = B;
                 da.total_cands = TC;
                 da.ce_scale = has_q_rk4 ? (tgt.q_rank4_weight * inv_b) : 0.0F;
                 da.mse_scale = has_q_loss ? (tgt.q_weight * inv_b) : 0.0F;
                 da.fix_qmse_jacobian = tgt.fix_qmse_jacobian;
-                v72_dist_q_rank4_loss_bwd_kernel<<<
-                    static_cast<unsigned int>((TC + 255) / 256),
-                    256U,
-                    0U,
-                    stream>>>(da);
+                if (eff_lane_lam != nullptr) {
+                    detail::ck_cuda(
+                        cudaMemsetAsync(
+                            ws.d_q_rank4_f32,
+                            0,
+                            static_cast<Sz>(TC) * 4U * sizeof(float),
+                            stream
+                        ),
+                        "v72 zero d_q_rk4 per-lane"
+                    );
+                }
+                const unsigned int dq_blocks = (eff_lane_lam != nullptr)
+                    ? static_cast<unsigned int>((B + 7) / 8)
+                    : static_cast<unsigned int>((TC + 255) / 256);
+                v72_dist_q_rank4_loss_bwd_kernel<<<dq_blocks, 256U, 0U, stream>>>(da);
                 v72_reduce_bias_f32_kernel<<<4U, 256U, 0U, stream>>>(
                     ws.d_q_rank4_f32,
                     params.grad.b_q_rank4,
@@ -1328,6 +1434,19 @@ void v72_model_backward_and_loss(
             cd1_bwd_cfg.box_eps = 1.0e-6F;
             cd1_bwd_cfg.loss_scale = tgt.b1_weight / static_cast<float>(B);
             cd1_bwd_cfg.fused_kl_mode = true;
+            cd1_bwd_cfg.normalize_by_unseen = true;
+            if (d_loss_slots7 != nullptr) {
+                const Sz b1_elems = static_cast<Sz>(B) * 148U;
+                const unsigned int blk_l = static_cast<unsigned int>((b1_elems + 255U) / 256U);
+                v72_b1_kl_loss_kernel<<<blk_l, 256U, 0U, stream>>>(
+                    ws.b1_probs,
+                    tgt.b1_target_counts,
+                    in.cd1_row_sums_4,
+                    d_loss_slots7 + 4,
+                    cd1_bwd_cfg.loss_scale,
+                    b1_elems
+                );
+            }
             hydra3::kernels::v8::launch_v8_cd1_schur_4x4_vjp_bwd(
                 cd1_bwd_cfg,
                 {ws.b1_probs,
@@ -1924,8 +2043,9 @@ void v72_model_backward_and_loss(
                 );
             }
             if (!fused_attn_bwd) {
-                const Bf16* attn_in =
-                    (cfg.enable_attn_res ? ws.ar_out[sub_a] : ws.res_hist[sub_a]) + r0 * wu;
+                const Bf16* attn_in = ((cfg.enable_attn_res || has_loop_emb) ? ws.ar_out[sub_a]
+                                                                             : ws.res_hist[sub_a]) +
+                    r0 * wu;
                 run_rmsnorm_bwd(
                     {rc, W, cfg.rms_eps},
                     {ws.d_tmp_w0,

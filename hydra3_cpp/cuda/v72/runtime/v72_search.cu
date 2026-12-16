@@ -9,6 +9,7 @@
 #include <string>
 
 #include "hydra3/v72/v72_search.hpp"
+#include "mahcu/packet_v72.hpp"
 #include "mahcu/swar_hand.hpp"
 
 namespace hydra3::v72 {
@@ -22,6 +23,16 @@ using U64 = std::uint64_t;
 constexpr int kMaxAct = 125;
 constexpr int kTokPubW = 96;
 constexpr int kTokPrivW = 104;
+
+template <typename T>
+bool model_cfg_has_fact_a(const T* p) noexcept {
+    if constexpr (requires { p->cfg.privq_factorization_a; }) {
+        return p != nullptr && p->cfg.privq_factorization_a;
+    } else {
+        (void)p;
+        return false;
+    }
+}
 
 void ck(cudaError_t err, const char* msg) {
     if (err != cudaSuccess) {
@@ -266,6 +277,9 @@ __global__ void __launch_bounds__(32, 4) v72_search_b1_sample_worlds_kernel(B1Sa
     if (kw >= a.num_worlds) {
         return;
     }
+    __shared__ std::uint8_t s_ord[32][40];
+    std::uint8_t* ord = s_ord[threadIdx.x];
+
     float r0 = a.row_sums_4[0];
     float r1 = a.row_sums_4[1];
     float r2 = a.row_sums_4[2];
@@ -281,7 +295,21 @@ __global__ void __launch_bounds__(32, 4) v72_search_b1_sample_worlds_kernel(B1Sa
         search_sm64(a.rng_seed) ^ search_sm64(static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL)
     );
 
-    for (int f = 0; f < 37; ++f) {
+    // World-keyed Fisher-Yates permutation over all 37 faces (eliminates order bias onto
+    // Honors 27..33 and Red-5s 34..36; kept in shared memory for guaranteed STACK: 0).
+    for (int i = 0; i < 37; ++i) {
+        ord[i] = static_cast<std::uint8_t>(i);
+    }
+    for (int i = 36; i > 0; --i) {
+        st = search_sm64(st);
+        const int j = static_cast<int>(st % static_cast<U64>(i + 1));
+        const std::uint8_t tmp = ord[i];
+        ord[i] = ord[j];
+        ord[j] = tmp;
+    }
+
+    for (int pos = 0; pos < 37; ++pos) {
+        const int f = static_cast<int>(ord[pos]);
         const int copies = static_cast<int>(a.col_sums_37[f] + 0.5F);
         int c0 = 0;
         int c1 = 0;
@@ -304,31 +332,52 @@ __global__ void __launch_bounds__(32, 4) v72_search_b1_sample_worlds_kernel(B1Sa
         const bool ok2 = (a.forbid_4x37_opt == nullptr || a.forbid_4x37_opt[2 * 37 + f] == 0U);
         const bool ok3 = (a.forbid_4x37_opt == nullptr || a.forbid_4x37_opt[3 * 37 + f] == 0U);
 
-        int fut0 = 0;
-        int fut1 = 0;
-        int fut2 = 0;
-        int fut3 = 0;
+        // Exact 14-subset Hall marriage supply over remaining shuffled faces ord[pos+1..36].
+        int fut1 = 0, fut2 = 0, fut3 = 0, fut4 = 0, fut5 = 0, fut6 = 0, fut7 = 0;
+        int fut8 = 0, fut9 = 0, fut10 = 0, fut11 = 0, fut12 = 0, fut13 = 0, fut14 = 0;
         if (a.forbid_4x37_opt != nullptr && copies > 0) {
-            for (int ff = f + 1; ff < 37; ++ff) {
+            for (int p2i = pos + 1; p2i < 37; ++p2i) {
+                const int ff = static_cast<int>(ord[p2i]);
                 const int cf = static_cast<int>(a.col_sums_37[ff] + 0.5F);
                 if (cf <= 0) {
                     continue;
                 }
-                if (a.forbid_4x37_opt[0 * 37 + ff] == 0U) {
-                    fut0 += cf;
-                }
-                if (a.forbid_4x37_opt[1 * 37 + ff] == 0U) {
+                const int am = ((a.forbid_4x37_opt[0 * 37 + ff] == 0U) ? 1 : 0) |
+                    ((a.forbid_4x37_opt[1 * 37 + ff] == 0U) ? 2 : 0) |
+                    ((a.forbid_4x37_opt[2 * 37 + ff] == 0U) ? 4 : 0) |
+                    ((a.forbid_4x37_opt[3 * 37 + ff] == 0U) ? 8 : 0);
+                if ((am & 1) != 0)
                     fut1 += cf;
-                }
-                if (a.forbid_4x37_opt[2 * 37 + ff] == 0U) {
+                if ((am & 2) != 0)
                     fut2 += cf;
-                }
-                if (a.forbid_4x37_opt[3 * 37 + ff] == 0U) {
+                if ((am & 3) != 0)
                     fut3 += cf;
-                }
+                if ((am & 4) != 0)
+                    fut4 += cf;
+                if ((am & 5) != 0)
+                    fut5 += cf;
+                if ((am & 6) != 0)
+                    fut6 += cf;
+                if ((am & 7) != 0)
+                    fut7 += cf;
+                if ((am & 8) != 0)
+                    fut8 += cf;
+                if ((am & 9) != 0)
+                    fut9 += cf;
+                if ((am & 10) != 0)
+                    fut10 += cf;
+                if ((am & 11) != 0)
+                    fut11 += cf;
+                if ((am & 12) != 0)
+                    fut12 += cf;
+                if ((am & 13) != 0)
+                    fut13 += cf;
+                if ((am & 14) != 0)
+                    fut14 += cf;
             }
         }
 
+        const int cur_am = (ok0 ? 1 : 0) | (ok1 ? 2 : 0) | (ok2 ? 4 : 0) | (ok3 ? 8 : 0);
         for (int cp = 0; cp < copies; ++cp) {
             const int rem_cp = copies - 1 - cp;
             float w0 = (r0 > 0.5F && ok0) ? (r0 * p0) : 0.0F;
@@ -336,21 +385,43 @@ __global__ void __launch_bounds__(32, 4) v72_search_b1_sample_worlds_kernel(B1Sa
             float w2 = (r2 > 0.5F && ok2) ? (r2 * p2) : 0.0F;
             float w3 = (r3 > 0.5F && ok3) ? (r3 * p3) : 0.0F;
             if (a.forbid_4x37_opt != nullptr) {
-                const bool must0 = ok0 && (static_cast<int>(r0 + 0.5F) > fut0 + rem_cp);
-                const bool must1 = ok1 && (static_cast<int>(r1 + 0.5F) > fut1 + rem_cp);
-                const bool must2 = ok2 && (static_cast<int>(r2 + 0.5F) > fut2 + rem_cp);
-                const bool must3 = ok3 && (static_cast<int>(r3 + 0.5F) > fut3 + rem_cp);
-                if (must0 || must1 || must2 || must3) {
-                    if (!must0) {
+                const int rc0 = static_cast<int>(r0 + 0.5F);
+                const int rc1 = static_cast<int>(r1 + 0.5F);
+                const int rc2 = static_cast<int>(r2 + 0.5F);
+                const int rc3 = static_cast<int>(r3 + 0.5F);
+                int hall_m = cur_am &
+                    ((rc0 > 0 ? 1 : 0) | (rc1 > 0 ? 2 : 0) | (rc2 > 0 ? 4 : 0) | (rc3 > 0 ? 8 : 0));
+                auto tight = [&](int sm, int cap_s, int fut_s) {
+                    const int sup_s = fut_s + (((cur_am & sm) != 0) ? rem_cp : 0);
+                    if (cap_s > sup_s) {
+                        hall_m &= sm;
+                    }
+                };
+                tight(1, rc0, fut1);
+                tight(2, rc1, fut2);
+                tight(3, rc0 + rc1, fut3);
+                tight(4, rc2, fut4);
+                tight(5, rc0 + rc2, fut5);
+                tight(6, rc1 + rc2, fut6);
+                tight(7, rc0 + rc1 + rc2, fut7);
+                tight(8, rc3, fut8);
+                tight(9, rc0 + rc3, fut9);
+                tight(10, rc1 + rc3, fut10);
+                tight(11, rc0 + rc1 + rc3, fut11);
+                tight(12, rc2 + rc3, fut12);
+                tight(13, rc0 + rc2 + rc3, fut13);
+                tight(14, rc1 + rc2 + rc3, fut14);
+                if (hall_m != 0) {
+                    if ((hall_m & 1) == 0) {
                         w0 = 0.0F;
                     }
-                    if (!must1) {
+                    if ((hall_m & 2) == 0) {
                         w1 = 0.0F;
                     }
-                    if (!must2) {
+                    if ((hall_m & 4) == 0) {
                         w2 = 0.0F;
                     }
-                    if (!must3) {
+                    if ((hall_m & 8) == 0) {
                         w3 = 0.0F;
                     }
                 }
@@ -838,7 +909,52 @@ struct InjectWorldsArgs {
     Bf16* tok_priv_104_out = nullptr;  // [K, 39, 104]
     int num_worlds = 0;
     U64 rng_seed = 0ULL;
+    bool privq_factorization_a = false;
 };
+
+__device__ __forceinline__ U64 s_kokushi_wait_mask(U32 hm, U32 hp, U32 hs, U32 hz) noexcept {
+    // Check that non-terminal simples (ranks 1..7 in each suit) are all zero.
+    constexpr U32 kSimplesMask = 0x00FFFFF8U;
+    if (((hm | hp | hs) & kSimplesMask) != 0U) {
+        return 0ULL;
+    }
+    int tot = 0;
+    int pres = 0;
+    int pairs = 0;
+    U64 missing_mask = 0ULL;
+    auto acc_t = [&](U32 c, int face) {
+        tot += static_cast<int>(c);
+        if (c > 0U) {
+            ++pres;
+            if (c == 2U) {
+                ++pairs;
+            }
+        } else {
+            missing_mask |= (1ULL << static_cast<U32>(face));
+        }
+    };
+    acc_t(hm & 7U, 0);
+    acc_t((hm >> 24U) & 7U, 8);
+    acc_t(hp & 7U, 9);
+    acc_t((hp >> 24U) & 7U, 17);
+    acc_t(hs & 7U, 18);
+    acc_t((hs >> 24U) & 7U, 26);
+    for (int h = 0; h < 7; ++h) {
+        acc_t((hz >> static_cast<U32>(h * 3)) & 7U, 27 + h);
+    }
+    if (tot != 13) {
+        return 0ULL;
+    }
+    constexpr U64 kYaochuMask = (1ULL << 0U) | (1ULL << 8U) | (1ULL << 9U) | (1ULL << 17U) |
+        (1ULL << 18U) | (1ULL << 26U) | (0x7FULL << 27U);
+    if (pres == 13) {
+        return kYaochuMask;
+    }
+    if (pres == 12 && pairs == 1) {
+        return missing_mask;
+    }
+    return 0ULL;
+}
 
 struct alignas(16) WorldWarpSmem {
     std::uint8_t opp_hand[3][34];
@@ -937,36 +1053,38 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
         }
         int wred = static_cast<int>(ws.wall_rem37[34] > 0U) +
             static_cast<int>(ws.wall_rem37[35] > 0U) + static_cast<int>(ws.wall_rem37[36] > 0U);
-        int pool_rem = wrem_tot;
-        U64 st = search_sm64(a.rng_seed ^ (static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL));
-        for (int k = 0; k < dead_rem && pool_rem > 0; ++k) {
-            st = search_sm64(st);
-            int pick = static_cast<int>(st % static_cast<U64>(pool_rem));
-            int chosen_t37 = 0;
-            for (int t = 0; t < 37; ++t) {
-                const int cnt = static_cast<int>(ws.wall_rem37[t]);
-                if (pick < cnt) {
-                    chosen_t37 = t;
-                    break;
+        if (!a.privq_factorization_a) {
+            int pool_rem = wrem_tot;
+            U64 st = search_sm64(a.rng_seed ^ (static_cast<U64>(kw) * 0x9E3779B97F4A7C15ULL));
+            for (int k = 0; k < dead_rem && pool_rem > 0; ++k) {
+                st = search_sm64(st);
+                int pick = static_cast<int>(st % static_cast<U64>(pool_rem));
+                int chosen_t37 = 0;
+                for (int t = 0; t < 37; ++t) {
+                    const int cnt = static_cast<int>(ws.wall_rem37[t]);
+                    if (pick < cnt) {
+                        chosen_t37 = t;
+                        break;
+                    }
+                    pick -= cnt;
                 }
-                pick -= cnt;
-            }
-            if (ws.wall_rem37[chosen_t37] > 0U) {
-                ws.wall_rem37[chosen_t37] =
-                    static_cast<std::uint8_t>(ws.wall_rem37[chosen_t37] - 1U);
-                --pool_rem;
-                const int face = (chosen_t37 == 34)
-                    ? 4
-                    : ((chosen_t37 == 35) ? 13 : ((chosen_t37 == 36) ? 22 : chosen_t37));
-                if (ws.wall_bag[face] > 0U) {
-                    ws.wall_bag[face] = static_cast<std::uint8_t>(ws.wall_bag[face] - 1U);
-                }
-                if (chosen_t37 >= 34 && wred > 0) {
-                    --wred;
-                }
-                if (k < n_dora) {
-                    const int dora_f = s_dora_next_face(face);
-                    ws.ura_mult[dora_f] = static_cast<std::uint8_t>(ws.ura_mult[dora_f] + 1U);
+                if (ws.wall_rem37[chosen_t37] > 0U) {
+                    ws.wall_rem37[chosen_t37] =
+                        static_cast<std::uint8_t>(ws.wall_rem37[chosen_t37] - 1U);
+                    --pool_rem;
+                    const int face = (chosen_t37 == 34)
+                        ? 4
+                        : ((chosen_t37 == 35) ? 13 : ((chosen_t37 == 36) ? 22 : chosen_t37));
+                    if (ws.wall_bag[face] > 0U) {
+                        ws.wall_bag[face] = static_cast<std::uint8_t>(ws.wall_bag[face] - 1U);
+                    }
+                    if (chosen_t37 >= 34 && wred > 0) {
+                        --wred;
+                    }
+                    if (k < n_dora) {
+                        const int dora_f = s_dora_next_face(face);
+                        ws.ura_mult[dora_f] = static_cast<std::uint8_t>(ws.ura_mult[dora_f] + 1U);
+                    }
                 }
             }
         }
@@ -1005,7 +1123,7 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
         tot += static_cast<int>(sm + sp + ss);
         int mc = (13 - tot + 1) / 3;
         ws.opp_mc[z] = static_cast<std::uint8_t>((mc < 0) ? 0 : ((mc > 4) ? 4 : mc));
-        ws.cw[z] = (a.tables.hand_bits != nullptr && a.tables.suit_flags != nullptr)
+        U64 cw = (a.tables.hand_bits != nullptr && a.tables.suit_flags != nullptr)
             ? mahcu::swar::fast_can_win_mask(
                   a.tables,
                   hm | (sm << 27U),
@@ -1014,6 +1132,10 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
                   hz
               )
             : 0ULL;
+        if (ws.opp_mc[z] == 0U) {
+            cw |= s_kokushi_wait_mask(hm, hp, hs, hz);
+        }
+        ws.cw[z] = cw;
     }
     __syncwarp();
 
@@ -1040,7 +1162,9 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
         const std::uint16_t w0 = f2bf_u16(((ws.cw[0] >> static_cast<U32>(f)) & 1ULL) ? 1.0F : 0.0F);
         const std::uint16_t w1 = f2bf_u16(((ws.cw[1] >> static_cast<U32>(f)) & 1ULL) ? 1.0F : 0.0F);
         const std::uint16_t w2 = f2bf_u16(((ws.cw[2] >> static_cast<U32>(f)) & 1ULL) ? 1.0F : 0.0F);
-        const std::uint16_t ur = f2bf_u16(static_cast<float>(ws.ura_mult[f]) * 0.25F);
+        const std::uint16_t ur = a.privq_factorization_a
+            ? static_cast<std::uint16_t>(0U)
+            : f2bf_u16(static_cast<float>(ws.ura_mult[f]) * 0.25F);
         *reinterpret_cast<uint4*>(dst104 + f * kTokPrivW + 96) =
             make_uint4(pack2_u16(h0, h1), pack2_u16(h2, wb), pack2_u16(w0, w1), pack2_u16(w2, ur));
     }
@@ -1062,7 +1186,9 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
                 fmaxf(0.0F, __bfloat162float(a.tok_pub_96[f * kTokPubW + 7]) * 4.0F + 0.5F)
             );
             opp_dora += static_cast<int>(ws.opp_hand[z][f]) * dm;
-            ura_cnt += static_cast<int>(ws.opp_hand[z][f]) * static_cast<int>(ws.ura_mult[f]);
+            if (!a.privq_factorization_a) {
+                ura_cnt += static_cast<int>(ws.opp_hand[z][f]) * static_cast<int>(ws.ura_mult[f]);
+            }
             if (((wm >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
                 wait_live += static_cast<int>(ws.wall_bag[f]);
                 if (__bfloat162float(a.tok_pub_96[f * kTokPubW + 64 + z]) > 0.1F) {
@@ -1077,7 +1203,8 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
         r[99] = f2bf_u16(river_furiten ? 1.0F : 0.0F);
         r[100] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(red_cnt), 3.0F)));
         r[101] = f2bf_u16(clamp01(static_cast<float>(opp_dora) * 0.125F));
-        r[102] = f2bf_u16(clamp01(static_cast<float>(ura_cnt) * 0.125F));
+        r[102] = a.privq_factorization_a ? static_cast<std::uint16_t>(0U)
+                                         : f2bf_u16(clamp01(static_cast<float>(ura_cnt) * 0.125F));
         r[103] = f2bf_u16(clamp01(__fdiv_rn(static_cast<float>(ws.hero_deal_in), 14.0F)));
     }
 
@@ -1198,7 +1325,9 @@ __global__ void __launch_bounds__(128, 2) v72_search_god_equation_reduce_kernel(
     }
     __syncthreads();
 
-    // 2. Average Q_priv(w_k, a) across all valid K worlds BEFORE taking softmax (Theorem G4!)
+    // 2. Average Q_priv(w_k, a) across all valid K worlds BEFORE taking softmax (Theorem G4!).
+    //    If all K worlds failed hard Riichi legality validation (valid_cnt == 0), fall back
+    //    gracefully to exact Rung-0 Actor prior instead of averaging 100% invalid worlds or NaN.
     int valid_cnt = a.num_worlds;
     if (a.world_valid_opt != nullptr && a.num_worlds > 0) {
         valid_cnt = 0;
@@ -1208,8 +1337,9 @@ __global__ void __launch_bounds__(128, 2) v72_search_god_equation_reduce_kernel(
             }
         }
     }
+    const bool all_invalid = (a.world_valid_opt != nullptr && a.num_worlds > 0 && valid_cnt == 0);
     const bool filter_valid = (a.world_valid_opt != nullptr && valid_cnt > 0);
-    const int eff_k = filter_valid ? valid_cnt : a.num_worlds;
+    const int eff_k = all_invalid ? 0 : (filter_valid ? valid_cnt : a.num_worlds);
     if (tid < A) {
         float acc = 0.0F;
         if (a.q_kxa != nullptr && eff_k > 0) {
@@ -1221,7 +1351,8 @@ __global__ void __launch_bounds__(128, 2) v72_search_god_equation_reduce_kernel(
             acc /= static_cast<float>(eff_k);
         }
         a.packed_out[125 + tid] = acc;
-        s_score[tid] = w_pi * s_logpi[tid] + w_eq * s_logeq[tid] + acc * inv_tb;
+        s_score[tid] =
+            all_invalid ? s_logpi[tid] : (w_pi * s_logpi[tid] + w_eq * s_logeq[tid] + acc * inv_tb);
     }
 
     // 3. Parallel compute clairvoyant E_w[V_{tau,beta}^*(Q_w)] for exact Jensen gap telemetry
@@ -1492,12 +1623,16 @@ V72SearchResult V72SearchEngine::search_decision(
     V72ForwardOutput fout_a{};
     v72_model_forward(actor, ws_actor_, fin_a, fout_a, false, stream);
 
+    const float* eff_eq_logits = (state.eq_logits_opt != nullptr)
+        ? state.eq_logits_opt
+        : ((cfg.beta > 0.0F) ? fout_a.action_logits : nullptr);
+
     if (cfg.mode == V72SearchMode::Rung0 || privq_opt == nullptr || cfg.num_worlds <= 0) {
         last_q_kxa_ = nullptr;
         return eval_god_equation_from_q(
             nullptr,
             fout_a.action_logits,
-            state.eq_logits_opt,
+            eff_eq_logits,
             state.desc_i8,
             0,
             A,
@@ -1556,6 +1691,9 @@ V72SearchResult V72SearchEngine::search_decision(
          cfg.rng_seed ^ 0xA24BAED4963EE407ULL}
     );
 
+    const bool fact_a = mahcu::cuda_detail::get_packet_v72_priv_factorization_a_tls() ||
+        model_cfg_has_fact_a(privq_opt);
+
     // 3. Inject all K worlds into [K, 39, 104] (exact SWAR can_win_mask, opp_shanten, ura, furiten!)
     v72_search_inject_worlds_kernel<<<static_cast<unsigned int>((K + 3) / 4), 128U, 0U, stream>>>(
         {d_tables_,
@@ -1563,7 +1701,8 @@ V72SearchResult V72SearchEngine::search_decision(
          d_worlds_4x37_,
          d_tok_priv_k_,
          K,
-         cfg.rng_seed ^ 0x517CC1B727220A95ULL}
+         cfg.rng_seed ^ 0x517CC1B727220A95ULL,
+         fact_a}
     );
 
     // 4. Tile descriptors [A, 16] and public events [evlen] across K worlds
@@ -1607,7 +1746,7 @@ V72SearchResult V72SearchEngine::search_decision(
     v72_search_god_equation_reduce_kernel<<<1U, 128U, 0U, stream>>>(
         {fout_q.action_logits,
          fout_a.action_logits,
-         state.eq_logits_opt,
+         eff_eq_logits,
          state.desc_i8,
          d_world_valid_,
          d_out_buf_,

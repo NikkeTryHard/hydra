@@ -479,4 +479,125 @@ TEST(V72Eval, Tier1EvalVrStatsSeedSaltHotellingAndAsympCs) {
     EXPECT_NEAR(b_res.arena_pl_raw_se, b_res.raw_arena_pl_raw_se, 1.0e-12);
 }
 
+TEST(V72Eval, ContinuousRefillBitExactParityWithWaveMode) {
+    // Proves continuous quad-slot refill + active-lane compaction produces bit-for-bit identical
+    // outcomes, quad PL120 vectors, and all 20 AIVAT channel z-scores vs locked wave mode!
+    hydra3::v72::V72EvalConfig base{};
+    base.cand_type = "v71";
+    base.cand_ckpt = "__synthetic__";
+    base.opp_type = "v71";
+    base.opp_ckpt = "__synthetic__";
+    base.cand_fp32 = true;
+    base.opp_fp32 = true;
+    base.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    base.games = 64;  // 32 games (8 quads) per direction -> 2 waves at batch_games=16
+    base.batch_games = 16;
+    base.use_aivat = true;
+    base.bidirectional = true;
+    base.seed = 72901ULL;
+
+    hydra3::v72::V72EvalConfig wave_cfg = base;
+    wave_cfg.continuous_refill = false;
+    const auto s_wave = hydra3::v72::run_v72_paired_eval(wave_cfg);
+
+    hydra3::v72::V72EvalConfig cont_cfg = base;
+    cont_cfg.continuous_refill = true;
+    const auto s_cont = hydra3::v72::run_v72_paired_eval(cont_cfg);
+
+    EXPECT_EQ(s_cont.games_completed, 64);
+    EXPECT_EQ(s_cont.quads_completed, 16);
+    EXPECT_EQ(s_cont.games_completed, s_wave.games_completed);
+    EXPECT_EQ(s_cont.quads_completed, s_wave.quads_completed);
+    EXPECT_DOUBLE_EQ(s_cont.arena_pl_raw, s_wave.arena_pl_raw);
+    EXPECT_DOUBLE_EQ(s_cont.arena_pl_norm, s_wave.arena_pl_norm);
+    EXPECT_DOUBLE_EQ(s_cont.mean_rank, s_wave.mean_rank);
+    EXPECT_DOUBLE_EQ(s_cont.mean_score, s_wave.mean_score);
+    EXPECT_DOUBLE_EQ(s_cont.pt_7d, s_wave.pt_7d);
+    EXPECT_DOUBLE_EQ(s_cont.dir_1v3.arena_pl_raw, s_wave.dir_1v3.arena_pl_raw);
+    EXPECT_DOUBLE_EQ(s_cont.dir_3v1_opp.arena_pl_raw, s_wave.dir_3v1_opp.arena_pl_raw);
+    for (int r = 0; r < 4; ++r) {
+        EXPECT_DOUBLE_EQ(s_cont.rank_rates[r], s_wave.rank_rates[r]);
+    }
+    ASSERT_EQ(s_cont.quad_pl120_net.size(), s_wave.quad_pl120_net.size());
+    for (std::size_t q = 0U; q < s_wave.quad_pl120_net.size(); ++q) {
+        EXPECT_DOUBLE_EQ(s_cont.quad_pl120_net[q], s_wave.quad_pl120_net[q]) << "quad=" << q;
+        EXPECT_DOUBLE_EQ(s_cont.quad_raw_pl120_net[q], s_wave.quad_raw_pl120_net[q])
+            << "raw quad=" << q;
+    }
+    for (int c = 0; c < mahcu::kAivatChannels; ++c) {
+        EXPECT_DOUBLE_EQ(s_cont.aivat_channel_z[c], s_wave.aivat_channel_z[c])
+            << "aivat channel=" << c;
+    }
+
+    // Also verify v7.2 fast12m (BF16+TF32) multi-wave continuous refill + AIVAT:
+    // 1. 100% bit-exact continuous-mode self-repeatability (run 1 == run 2 after Fix 0.1!)
+    // 2. Valid completion, simplex conservation, and finite AIVAT across wave vs continuous
+    // 3. Bit-exact wave-vs-cont parity when shapes match (and on sm_90a where BF16 buckets match!)
+    hydra3::v72::V72EvalConfig v72_base{};
+    v72_base.cand_type = "v72";
+    v72_base.cand_ckpt = "__synthetic__";
+    v72_base.cand_arch = "fast12m";
+    v72_base.opp_type = "v72";
+    v72_base.opp_ckpt = "__synthetic__";
+    v72_base.opp_arch = "fast12m";
+    v72_base.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    v72_base.games = 32;  // 8 quads across batch_games=16 (4 quads/wave -> continuous refills!)
+    v72_base.batch_games = 16;
+    v72_base.use_aivat = true;
+    v72_base.bidirectional = false;
+    v72_base.seed = 72907ULL;
+
+    v72_base.continuous_refill = false;
+    const auto v72_wave = hydra3::v72::run_v72_paired_eval(v72_base);
+    v72_base.continuous_refill = true;
+    const auto v72_cont1 = hydra3::v72::run_v72_paired_eval(v72_base);
+    const auto v72_cont2 = hydra3::v72::run_v72_paired_eval(v72_base);
+
+    EXPECT_EQ(v72_wave.games_completed, 32);
+    EXPECT_EQ(v72_wave.quads_completed, 8);
+    EXPECT_EQ(v72_cont1.games_completed, 32);
+    EXPECT_EQ(v72_cont1.quads_completed, 8);
+    EXPECT_NEAR(
+        v72_cont1.rank_rates[0] + v72_cont1.rank_rates[1] + v72_cont1.rank_rates[2] +
+            v72_cont1.rank_rates[3],
+        1.0,
+        1.0e-12
+    );
+    EXPECT_GT(v72_cont1.mean_score, 10000.0);
+    EXPECT_LT(v72_cont1.mean_score, 40000.0);
+    // Strict bit-exact self-repeatability across identical continuous-refill runs on ALL GPUs!
+    EXPECT_DOUBLE_EQ(v72_cont1.arena_pl_raw, v72_cont2.arena_pl_raw);
+    EXPECT_DOUBLE_EQ(v72_cont1.mean_rank, v72_cont2.mean_rank);
+    EXPECT_DOUBLE_EQ(v72_cont1.mean_score, v72_cont2.mean_score);
+    ASSERT_EQ(v72_cont1.quad_pl120_net.size(), v72_cont2.quad_pl120_net.size());
+    for (std::size_t q = 0U; q < v72_cont1.quad_pl120_net.size(); ++q) {
+        EXPECT_DOUBLE_EQ(v72_cont1.quad_pl120_net[q], v72_cont2.quad_pl120_net[q])
+            << "v72 quad=" << q;
+    }
+    for (int c = 0; c < mahcu::kAivatChannels; ++c) {
+        EXPECT_TRUE(std::isfinite(v72_cont1.aivat_channel_z[c]));
+        EXPECT_DOUBLE_EQ(v72_cont1.aivat_channel_z[c], v72_cont2.aivat_channel_z[c])
+            << "v72 cont repeat aivat channel=" << c;
+    }
+    if (hydra3::v72::v72_require_gpu_target() == hydra3::v72::V72GpuTarget::Gh200) {
+        EXPECT_DOUBLE_EQ(v72_cont1.arena_pl_raw, v72_wave.arena_pl_raw);
+        EXPECT_DOUBLE_EQ(v72_cont1.mean_rank, v72_wave.mean_rank);
+        EXPECT_DOUBLE_EQ(v72_cont1.mean_score, v72_wave.mean_score);
+        for (int c = 0; c < mahcu::kAivatChannels; ++c) {
+            EXPECT_DOUBLE_EQ(v72_cont1.aivat_channel_z[c], v72_wave.aivat_channel_z[c])
+                << "v72 gh200 wave-vs-cont aivat channel=" << c;
+        }
+    }
+    // Same-shape wave-vs-continuous bit-exactness on ALL GPUs (games == batch_games == 16)
+    hydra3::v72::V72EvalConfig v72_same = v72_base;
+    v72_same.games = 16;
+    v72_same.batch_games = 16;
+    v72_same.continuous_refill = false;
+    const auto v72_same_w = hydra3::v72::run_v72_paired_eval(v72_same);
+    v72_same.continuous_refill = true;
+    const auto v72_same_c = hydra3::v72::run_v72_paired_eval(v72_same);
+    EXPECT_DOUBLE_EQ(v72_same_c.arena_pl_raw, v72_same_w.arena_pl_raw);
+    EXPECT_DOUBLE_EQ(v72_same_c.mean_score, v72_same_w.mean_score);
+}
+
 }  // namespace

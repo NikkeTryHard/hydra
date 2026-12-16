@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,11 @@ struct V72MuonMatrixSpec {
     int rows = 0;
     int cols = 0;
     int num_slices = 1;
+    bool col_slices = false;  // true for column-sliced per-head w_o [W, H * d_head]
+    bool is_attn_head = false;  // true for w_qgkv & w_o (per-head Pion23 when Pion enabled)
+    bool is_row_sphere = false;  // true for critic.w_sb1 & critic.w_sb2 (SimBaV2 unit-sphere rows)
+    std::size_t radius_off_whole = 0U;  // offset in hyperball_radii_f32 for whole-matrix slices
+    std::size_t radius_off_perhead = 0U;  // offset in hyperball_radii_f32 for per-head slices
 };
 
 template <typename T>
@@ -131,6 +137,10 @@ struct V72ModelParams {
     __nv_bfloat16* weight_bf16 = nullptr;
     float* grad_f32 = nullptr;
     float* ema_f32 = nullptr;  // optional, allocated when init_ema=true
+    std::uint8_t* adam_live_lane_mask4 = nullptr;  // [adamw_numel / 4] bits 0..3 = live param lanes
+    std::uint8_t* adam_wd_lane_mask4 = nullptr;  // [adamw_numel / 4] bits 0..3 = WD-eligible lanes
+    float* hyperball_radii_f32 = nullptr;  // [hyperball_radii_count] initial per-slice ||W_0||_F
+    std::size_t hyperball_radii_count = 0U;
 
     V72ParamPtrs<float> f32{};
     V72ParamPtrs<__nv_bfloat16> bf16{};
@@ -158,8 +168,13 @@ struct V72ModelParams {
     void sync_bf16_from_f32(cudaStream_t stream) const;
     void sync_bf16_from_ema(cudaStream_t stream) const;
     void update_ema(float beta, cudaStream_t stream) const;
+    void refresh_hyperball_radii(cudaStream_t stream = nullptr) const;
 
-    void save_safetensors(const std::string& path, bool use_ema = false) const;
+    void save_safetensors(
+        const std::string& path,
+        bool use_ema = false,
+        const std::map<std::string, std::string>* metadata = nullptr
+    ) const;
     void load_safetensors(const std::string& path, bool load_into_ema = false) const;
     // Warm-starts a PrivQCritic from a pretrained Actor with identical backbone geometry:
     // copies all matching trunk/Event-GRU/scorer/critic tensors, copies actor.stem.w[:, 0..95]
@@ -206,7 +221,10 @@ struct V72OptConfig {
     float adam_beta2 = 0.95F;
     float adam_wd = 0.01F;
     float max_grad_norm = 1.0F;
-    bool bf16_ns = true;
+    bool bf16_ns = false;
+    V72NsMode ns_mode = V72NsMode::PolarExpress5;
+    bool per_head_pion = false;  // true => w_qgkv/w_o per-head Pion23, FFN/scorer Pion32
+    bool enable_hyperball = false;  // Frobenius-sphere Hyperball (wd=0) + Muown on w_sb1/2
     int step_idx = 1;
 };
 
@@ -398,6 +416,9 @@ struct V72ForwardInput {
     bool emit_regret_head = false;
     // Payoff vector for distributional PrivQCritic repricing (P(rank | w, a) . q_payoff.u)
     V72PayoffVec q_payoff = v72_payoff_vec(V72UtilityMode::TenhouUma, 8.5F);
+    // R-01: optional per-lane lambda [B] for --multi-lambda + --dist-q-rank4 repricing
+    const float* q_lane_lambda_opt = nullptr;
+    V72UtilityMode q_utility_mode = V72UtilityMode::TenhouUma;
 };
 
 struct V72ForwardOutput {
@@ -452,6 +473,9 @@ struct V72LossTargets {
     float b2_danger_weight = 0.1F;
     // VR-1D: fix softmax Jacobian vanishing on scalar q_mse / q_pair_grad_in
     bool fix_qmse_jacobian = false;
+    // R-01: optional per-lane lambda [B] override for --multi-lambda + --dist-q-rank4
+    const float* q_lane_lambda_opt = nullptr;
+    V72UtilityMode q_utility_mode = V72UtilityMode::TenhouUma;
 };
 
 struct V72StepMetrics {

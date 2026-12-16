@@ -125,17 +125,122 @@ __global__ void __launch_bounds__(
     y[idx] += bias[idx % static_cast<Sz>(cols)];
 }
 
-__global__ void __launch_bounds__(
-    256,
-    4
-) v72_add_loop_emb_bf16_kernel(Bf16* dst_io, const Bf16* loop_emb, int rows, int width) {
+__global__ void __launch_bounds__(256, 4) v72_add_loop_emb_bf16_kernel(
+    const Bf16* src,
+    const Bf16* loop_emb,
+    Bf16* dst,
+    int rows,
+    int width
+) {
     const Sz idx = static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x);
     const Sz total = static_cast<Sz>(rows) * static_cast<Sz>(width);
     if (idx >= total) {
         return;
     }
     const int c = static_cast<int>(idx % static_cast<Sz>(width));
-    dst_io[idx] = __float2bfloat16(__bfloat162float(dst_io[idx]) + __bfloat162float(loop_emb[c]));
+    dst[idx] = __float2bfloat16(__bfloat162float(src[idx]) + __bfloat162float(loop_emb[c]));
+}
+
+__device__ __forceinline__ V72PayoffVec
+dev_payoff_vec(V72UtilityMode mode, float uma_lambda) noexcept {
+    if (mode == V72UtilityMode::ArenaPlackettLuce) {
+        return V72PayoffVec{{1.0F, 0.6F, 0.0F, -1.2F}};
+    }
+    if (mode == V72UtilityMode::MeanRank) {
+        return V72PayoffVec{{1.0F, 1.0F / 3.0F, -1.0F / 3.0F, -1.0F}};
+    }
+    return V72PayoffVec{{1.0F, 0.5F, 0.0F, -(uma_lambda / 6.0F)}};
+}
+
+struct DistQRepricePerLaneArgs {
+    const float* q_rk4_logits = nullptr;
+    float* q_out = nullptr;
+    const std::uint32_t* offsets = nullptr;
+    const std::uint8_t* legal_count = nullptr;
+    const float* lane_lambda = nullptr;
+    int batch = 0;
+    V72UtilityMode u_mode = V72UtilityMode::TenhouUma;
+};
+
+__global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_reprice_per_lane_kernel(
+    DistQRepricePerLaneArgs a
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int b = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (b >= a.batch) {
+        return;
+    }
+    const int lc = static_cast<int>(a.legal_count[b]);
+    if (lc <= 0) {
+        return;
+    }
+    const int off = static_cast<int>(a.offsets[b]);
+    const V72PayoffVec pv = dev_payoff_vec(a.u_mode, a.lane_lambda[b]);
+    for (int k = lane; k < lc; k += 32) {
+        const int c = off + k;
+        const float* z = a.q_rk4_logits + static_cast<Sz>(c) * 4U;
+        const float z0 = z[0];
+        const float z1 = z[1];
+        const float z2 = z[2];
+        const float z3 = z[3];
+        const float mx = fmaxf(fmaxf(z0, z1), fmaxf(z2, z3));
+        const float e0 = expf(z0 - mx);
+        const float e1 = expf(z1 - mx);
+        const float e2 = expf(z2 - mx);
+        const float e3 = expf(z3 - mx);
+        const float inv = 1.0F / fmaxf(e0 + e1 + e2 + e3, 1.0e-30F);
+        a.q_out[c] = (e0 * pv.u[0] + e1 * pv.u[1] + e2 * pv.u[2] + e3 * pv.u[3]) * inv;
+    }
+}
+
+struct DistQRepriceAll4PerLaneArgs {
+    const float* q_act = nullptr;
+    const float* q_opp_rk4_logits = nullptr;
+    float* q4_rel_out = nullptr;
+    const std::uint32_t* offsets = nullptr;
+    const std::uint8_t* legal_count = nullptr;
+    const float* lane_lambda = nullptr;
+    int batch = 0;
+    V72UtilityMode u_mode = V72UtilityMode::TenhouUma;
+};
+
+__global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_reprice_all4_per_lane_kernel(
+    DistQRepriceAll4PerLaneArgs a
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int b = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (b >= a.batch) {
+        return;
+    }
+    const int lc = static_cast<int>(a.legal_count[b]);
+    if (lc <= 0) {
+        return;
+    }
+    const int off = static_cast<int>(a.offsets[b]);
+    const V72PayoffVec pv = dev_payoff_vec(a.u_mode, a.lane_lambda[b]);
+    for (int k = lane; k < lc; k += 32) {
+        const int c = off + k;
+        float* dst = a.q4_rel_out + static_cast<Sz>(c) * 4U;
+        dst[0] = a.q_act[c];
+        const float* zbase = a.q_opp_rk4_logits + static_cast<Sz>(c) * 12U;
+#pragma unroll
+        for (int opp = 0; opp < 3; ++opp) {
+            const float* z = zbase + opp * 4;
+            const float z0 = z[0];
+            const float z1 = z[1];
+            const float z2 = z[2];
+            const float z3 = z[3];
+            const float mx = fmaxf(fmaxf(z0, z1), fmaxf(z2, z3));
+            const float e0 = expf(z0 - mx);
+            const float e1 = expf(z1 - mx);
+            const float e2 = expf(z2 - mx);
+            const float e3 = expf(z3 - mx);
+            const float inv = 1.0F / fmaxf(e0 + e1 + e2 + e3, 1.0e-30F);
+            dst[1 + opp] = (e0 * pv.u[0] + e1 * pv.u[1] + e2 * pv.u[2] + e3 * pv.u[3]) * inv;
+        }
+    }
 }
 
 // Reprices per-action 4-rank logits [TC, 4] via softmax(z) . payoff.u -> Q_u [TC] (STACK: 0).
@@ -544,7 +649,7 @@ void v72_model_forward(
                 );
             }
             if (!fused_attn_ar) {
-                Bf16* attn_in_mut = ws.res_hist[sub_a] + ar0 * wu;
+                const Bf16* attn_in = ws.res_hist[sub_a] + ar0 * wu;
                 if (cfg.enable_attn_res) {
                     int slots[kV72MaxAttnResSources]{};
                     const int ns = detail::attnres_source_slots(sub_a, eff_d, slots);
@@ -558,20 +663,26 @@ void v72_model_forward(
                     fv.alpha_out = save_bwd ? (ws.ar_alpha[sub_a] + r0 * nsu) : nullptr;
                     fv.rstd_out = save_bwd ? (ws.ar_rstd[sub_a] + r0 * nsu) : nullptr;
                     launch_v72_block_attnres_fwd({rc, W, ns, cfg.rms_eps}, fv, stream);
-                    attn_in_mut = fv.out_bf16;
+                    attn_in = fv.out_bf16;
                 }
                 if (loop_emb_ptr != nullptr) {
+                    // Always write x_sub + loop_emb into ar_out (never mutating res_hist[sub_a]
+                    // in-place when !enable_attn_res) so loop_emb feeds only RMSNorm -> Attention
+                    // and backward d_tmp_w1 matches exact FD gradient!
+                    Bf16* loop_dst = (save_bwd ? ws.ar_out[sub_a] : ws.ar_out[0]) + ar0 * wu;
                     const unsigned int blk_le = static_cast<unsigned int>((rw_elems + 255U) / 256U);
                     v72_add_loop_emb_bf16_kernel<<<blk_le, 256U, 0U, stream>>>(
-                        attn_in_mut,
+                        attn_in,
                         loop_emb_ptr,
+                        loop_dst,
                         rc,
                         W
                     );
+                    attn_in = loop_dst;
                 }
                 launch_v72_rmsnorm_fwd(
                     {rc, W, cfg.rms_eps},
-                    {attn_in_mut, lp.gamma_pre_attn, ln_attn_c, ln_attn_rstd_c},
+                    {attn_in, lp.gamma_pre_attn, ln_attn_c, ln_attn_rstd_c},
                     stream
                 );
             }
@@ -994,11 +1105,24 @@ void v72_model_forward(
                 256U,
                 0U,
                 stream>>>(ws.q_rank4_logits, params.f32.b_q_rank4, TC, 4);
-            v72_dist_q_rank4_reprice_kernel<<<
-                static_cast<unsigned int>((TC + 255) / 256),
-                256U,
-                0U,
-                stream>>>(ws.q_rank4_logits, ws.logits_out, TC, in.q_payoff);
+            if (in.q_lane_lambda_opt != nullptr) {
+                const unsigned int blk_pl = static_cast<unsigned int>((B + 7) / 8);
+                v72_dist_q_rank4_reprice_per_lane_kernel<<<blk_pl, 256U, 0U, stream>>>(
+                    {ws.q_rank4_logits,
+                     ws.logits_out,
+                     in.offsets,
+                     in.legal_count,
+                     in.q_lane_lambda_opt,
+                     B,
+                     in.q_utility_mode}
+                );
+            } else {
+                v72_dist_q_rank4_reprice_kernel<<<
+                    static_cast<unsigned int>((TC + 255) / 256),
+                    256U,
+                    0U,
+                    stream>>>(ws.q_rank4_logits, ws.logits_out, TC, in.q_payoff);
+            }
             out.action_logits = ws.logits_out;
             out.q_rank4_logits = ws.q_rank4_logits;
             if (params.enable_qboost_4seat && params.bf16.w_q_rank4_opp != nullptr &&
@@ -1017,17 +1141,31 @@ void v72_model_forward(
                     256U,
                     0U,
                     stream>>>(ws.q_rank4_opp_logits, params.f32.b_q_rank4_opp, TC, 12);
-                v72_dist_q_rank4_reprice_all4_kernel<<<
-                    static_cast<unsigned int>((TC + 255) / 256),
-                    256U,
-                    0U,
-                    stream>>>(
-                    ws.logits_out,
-                    ws.q_rank4_opp_logits,
-                    ws.action_q4_rel,
-                    TC,
-                    in.q_payoff
-                );
+                if (in.q_lane_lambda_opt != nullptr) {
+                    const unsigned int blk_pl = static_cast<unsigned int>((B + 7) / 8);
+                    v72_dist_q_rank4_reprice_all4_per_lane_kernel<<<blk_pl, 256U, 0U, stream>>>(
+                        {ws.logits_out,
+                         ws.q_rank4_opp_logits,
+                         ws.action_q4_rel,
+                         in.offsets,
+                         in.legal_count,
+                         in.q_lane_lambda_opt,
+                         B,
+                         in.q_utility_mode}
+                    );
+                } else {
+                    v72_dist_q_rank4_reprice_all4_kernel<<<
+                        static_cast<unsigned int>((TC + 255) / 256),
+                        256U,
+                        0U,
+                        stream>>>(
+                        ws.logits_out,
+                        ws.q_rank4_opp_logits,
+                        ws.action_q4_rel,
+                        TC,
+                        in.q_payoff
+                    );
+                }
                 out.q_rank4_opp_logits = ws.q_rank4_opp_logits;
                 out.action_q4_rel = ws.action_q4_rel;
             } else {

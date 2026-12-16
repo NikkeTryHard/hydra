@@ -39,9 +39,12 @@ struct RlSampleV72Views {
     std::uint8_t* cat_win_out = nullptr;  // [B] bits[0..1]=cat(0..3), bit[7]=win_legal (nullable)
     std::uint32_t* style_stats_out =
         nullptr;  // optional [6] {dec, win_ch, riichi_ch, meld_ch, meld_opp, riichi_opp}
+    float* score_wt_out = nullptr;  // optional [B] VR2-2 actor score variance (1 - sum p^2)
+    const std::uint64_t* slot_rng_keys_opt = nullptr;  // optional [B] ES-02 per-slot RNG keys
+    const std::uint32_t* slot_rng_steps_opt = nullptr;  // optional [B] ES-02 per-slot RNG steps
 };
 
-// Dual-Anchor Reverse KL (EMA + BC) + ADR-026 Win-Masked 4-Category Fixed Entropy
+// Dual-Anchor KL (EMA Forward/Reverse + BC Reverse) + ADR-026 Win-Masked 4-Category Fixed Entropy
 // + exact ep0_init_kl telemetry. Adds directly into `d_logits_io`!
 struct RlRegV72Config {
     int batch = 0;
@@ -54,6 +57,7 @@ struct RlRegV72Config {
     float ent_alpha2 = 6.0e-4F;  // meld call
     float ent_alpha3 = 2.0e-4F;  // other / forced
     float loss_scale = 1.0F;  // 1 / total_decisions
+    bool kl_ema_forward = false;  // true => EMAgnet Forward-KL KL(pi_ema || pi_theta)
 };
 
 struct RlRegV72Views {
@@ -70,6 +74,10 @@ struct RlRegV72Views {
 };
 
 // Stage-2 RL Cautious-AdamW with Anchor Weight Decay (NO Muon in RL per §2.4 Caution #4)
+inline constexpr std::uint8_t kRlAdamWdExempt = 0U;  // valid param, WD exempt (norms/biases/1D)
+inline constexpr std::uint8_t kRlAdamWdApply = 1U;  // valid param, WD eligible (2D weights)
+inline constexpr std::uint8_t kRlAdamPadMask = 2U;  // alignment pad hole (excluded from phi & WD)
+
 struct RlAdamWAnchorConfig {
     std::size_t numel = 0U;
     float lr = 3.0e-5F;
@@ -81,6 +89,7 @@ struct RlAdamWAnchorConfig {
     float bc1_inv = 1.0F;
     float bc2_inv = 1.0F;
     bool cautious_mask = true;
+    bool cautious_wd = false;  // Cautious WD (arXiv:2510.12402): decay iff u_step * (w - w_anc) > 0
 };
 
 struct RlAdamWAnchorViews {
@@ -92,6 +101,9 @@ struct RlAdamWAnchorViews {
     const float* grad_f32 = nullptr;
     const float* d_grad_norm_sq = nullptr;  // [4] from v8_component_gradnorm3 (nullable)
     const std::uint32_t* d_nonfinite = nullptr;  // [1] skip step if != 0 (nullable)
+    const std::uint8_t* wd_mask = nullptr;  // optional [numel] kRlAdamWd{Exempt,Apply}/PadMask
+    const std::uint8_t* live_mask4_opt = nullptr;  // optional [numel/4] packed 4-lane live mask
+    const std::uint8_t* wd_mask4_opt = nullptr;  // optional [numel/4] packed 4-lane WD mask
 };
 
 // Semi-MDP GAE + Expected-SARSA(lambda) across [T, B] rollout buffer
@@ -153,6 +165,9 @@ struct RlScatterChosenQViews {
     float* q_rank4_mask_out = nullptr;  // optional [TC] 1.0 on chosen, 0.0 elsewhere
     float* q_rank4_opp_tgt_out = nullptr;  // optional [TC, 12] VR-1C opp seats (rel=1..3) x 4
     float* q_rank4_opp_mask_out = nullptr;  // optional [TC] 1.0 on chosen only (never fork alts)
+    int games_stride = 0;  // >0 when batch == 2*B (pair2): lane index is g % games_stride
+    bool mask_tv_heldout =
+        false;  // when true, leave held-out TV lanes (g_lane & 7) == 0 masked out
 };
 
 // Exact 4-Seat Semi-MDP GAE + Post-Horizon Truncation Bootstrap + Terminal/Bootstrapped
@@ -190,6 +205,8 @@ struct RlSeatGaeV72Views {
     const float* boot_v_exp_abs_b = nullptr;  // optional [B, 4] VR-1C unified Q_scorer bootstrap
     const float* v_exp4_rel_tb = nullptr;  // optional [T, B, 4] VR-1C 4-seat expected Q
     const float* q_chosen4_rel_tb = nullptr;  // optional [T, B, 4] VR-1C 4-seat chosen Q
+    const float* chance_cv4_tb = nullptr;  // optional [T, B, 4] VR-2 actor-only zero-mean chance CV
+    float* adv_raw_out_tb = nullptr;  // optional [T, B] un-CV'd actor advantage
 };
 
 // Doubly-Robust 1-Alternative Sparse Counterfactual Contrast Correction (Frontier Theorem F2).
@@ -346,7 +363,7 @@ struct RlForkSelectWaveArgs {
     std::uint64_t rng_seed = 0ULL;
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
-    float* out_q_rk4_opp_soft = nullptr;  // optional [B_tv, 12] VR-1C one-hot opp final ranks
+    const std::uint8_t* hero_mask = nullptr;  // optional [B] restrict forks strictly to hero turns
 };
 
 struct RlForkSampleAltArgs {
@@ -378,7 +395,7 @@ struct RlForkSampleAltArgs {
     std::uint64_t rng_seed = 0ULL;
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
-    float* out_q_rk4_opp_soft = nullptr;  // optional [B_tv, 12] VR-1C one-hot opp final ranks
+    const std::uint8_t* hero_mask = nullptr;  // optional [B] restrict forks strictly to hero turns
 };
 
 struct RlForkStepAccumArgs {
@@ -394,6 +411,8 @@ struct RlForkStepAccumArgs {
     float uma_lambda = 8.5F;
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
     float score_shaping_weight = 1.0F;
+    const float* lane_lambda_b = nullptr;  // optional [B] R-01 per-lane uma_lambda
+    const int* fork_src_lane = nullptr;  // optional [F] source lane in [0..B-1]
 };
 
 struct RlForkFinalizeArgs {
@@ -411,6 +430,8 @@ struct RlForkFinalizeArgs {
     float gamma = 1.0F;
     float uma_lambda = 8.5F;
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
+    const float* lane_lambda_b = nullptr;  // optional [B] R-01 per-lane uma_lambda
+    const int* fork_src_lane = nullptr;  // optional [F] source lane in [0..B-1]
 };
 
 struct RlForkScatterCriticArgs {
@@ -436,6 +457,8 @@ struct RlForkScatterCriticArgs {
     int cur_t1 = -1;
     int games = 0;
     float pair_weight = 0.0F;
+    int num_mb_critic = 1;  // scales pair grad by num_mb_critic / num_forks (fixes 16x dilution)
+    bool mask_tv_heldout = false;  // when true, skip held-out TV lanes (g_lane & 7) == 0
 };
 
 void launch_v72_fork_select_wave(const RlForkSelectWaveArgs& a, cudaStream_t stream);
@@ -456,6 +479,8 @@ struct RlRegretGaugeArgs {
     float* regret_grad_out = nullptr;  // [TC] overwritten with gauge gradient (or 0)
     int batch = 0;
     float gauge_weight = 0.05F;
+    int games_stride = 0;  // >0 when batch == 2*B (pair2): lane index is b % games_stride
+    bool mask_tv_heldout = false;  // when true, zero gauge grad on held-out TV lanes
 };
 
 struct RlForkRegretPairArgs {
@@ -477,6 +502,8 @@ struct RlForkRegretPairArgs {
     int games = 0;
     float regret_weight = 1.0F;
     float huber_delta = 1.0F;
+    int num_mb_critic = 1;  // scales pair grad by num_mb_critic / num_forks (matches regret_gauge)
+    bool mask_tv_heldout = false;  // when true, skip held-out TV lanes (g_lane & 7) == 0
 };
 
 struct RlForkExtractRegretArgs {
@@ -508,9 +535,8 @@ void launch_v72_fork_scatter_regret_pair(const RlForkRegretPairArgs& a, cudaStre
 void launch_v72_fork_extract_regret(const RlForkExtractRegretArgs& a, cudaStream_t stream);
 void launch_v72_blend_f32(const RlBlendF32Args& a, cudaStream_t stream);
 
-// -----------------------------------------------------------------------------
-// Frontier G1-TV: Delayed Terminal-Verified Critic Ring (`--tv-critic-slots`)
-// -----------------------------------------------------------------------------
+// Frontier G1-TV: Lock-Free Flat-Pool Horizon-Independent Bernoulli TV Critic Ring
+// (`--tv-critic-slots`): zero per-lane truncation bias, physically split train/calib rings.
 
 struct RlTvCaptureArgs {
     const std::uint16_t* tok_priv_b = nullptr;  // [B, 39, 104]
@@ -524,49 +550,65 @@ struct RlTvCaptureArgs {
     const float* beh_logp_c = nullptr;  // [cap_cands]
     const float* q_priv_c = nullptr;  // optional [cap_cands] for actor-critic disagreement bonus
     const mahcu::LaneRolloutMeta* meta_pre_b = nullptr;  // [B]
-    std::uint16_t* pend_tok_priv = nullptr;  // [B, S, 39, 104]
-    std::uint32_t* pend_events = nullptr;  // optional [B, S, 72]
-    std::int32_t* pend_event_lens = nullptr;  // optional [B, S]
-    std::int8_t* pend_desc16 = nullptr;  // [B, S, 16]
-    std::uint8_t* pend_seat = nullptr;  // [B, S]
-    std::uint8_t* pend_unif_flag = nullptr;  // [B, S]
-    std::uint8_t* pend_valid = nullptr;  // [B, S]
-    float* pend_prio_key = nullptr;  // [B, S]
-    std::uint32_t* lane_unif_seen = nullptr;  // [B]
+    const float* lane_lambda_b = nullptr;  // optional [B] R-01 per-lane uma_lambda
+    std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39, 104]
+    std::uint32_t* pend_events = nullptr;  // optional [pend_cap, 72]
+    std::int32_t* pend_event_lens = nullptr;  // optional [pend_cap]
+    std::int8_t* pend_desc16 = nullptr;  // [pend_cap, 16]
+    std::uint8_t* pend_seat = nullptr;  // [pend_cap]
+    float* pend_lambda = nullptr;  // optional [pend_cap]
+    int* pend_head = nullptr;  // [B] per-lane linked-list head (-1 = empty)
+    int* pend_next = nullptr;  // [pend_cap] linked-list next (-1 = tail)
+    int* free_stack = nullptr;  // [pend_cap] lock-free pool stack
+    int* d_free_top = nullptr;  // [1] stack top in [0..pend_cap]
+    std::uint32_t* d_pend_overflow = nullptr;  // [1] atomicAdd overflow counter
     int games = 0;
-    int slots_per_game = 0;
+    int pend_cap = 0;
+    float c_tv = 0.004F;  // training lane Bernoulli base rate (p_t = min(1, c_tv * w_t))
+    float p_calib = 0.0075F;  // constant held-out ((g&7)==0) Bernoulli capture rate
+    float default_lambda = 8.5F;
     std::uint64_t rng_seed = 0ULL;
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
-    float* out_q_rk4_opp_soft = nullptr;  // optional [B_tv, 12] VR-1C one-hot opp final ranks
 };
 
 struct RlTvCommitArgs {
     const std::uint8_t* term_done_b = nullptr;  // [B] 1 iff hanchan completed on this step
     const std::uint8_t* term_rank4_abs_b = nullptr;  // [B, 4] exact abs-seat final ranks 0..3
-    const std::uint16_t* pend_tok_priv = nullptr;  // [B, S, 39, 104]
-    const std::uint32_t* pend_events = nullptr;  // optional [B, S, 72]
-    const std::int32_t* pend_event_lens = nullptr;  // optional [B, S]
-    const std::int8_t* pend_desc16 = nullptr;  // [B, S, 16]
-    const std::uint8_t* pend_seat = nullptr;  // [B, S]
-    const std::uint8_t* pend_unif_flag = nullptr;  // [B, S]
-    std::uint8_t* pend_valid = nullptr;  // [B, S] cleared on commit
-    float* pend_prio_key = nullptr;  // [B, S] reset on commit
-    std::uint32_t* lane_unif_seen = nullptr;  // [B] cleared on commit
-    std::uint16_t* ring_tok_priv = nullptr;  // [cap, 39, 104]
-    std::uint32_t* ring_events = nullptr;  // optional [cap, 72]
-    std::int32_t* ring_event_lens = nullptr;  // optional [cap]
-    std::int8_t* ring_desc16 = nullptr;  // [cap, 16]
-    std::uint8_t* ring_rank4_rel = nullptr;  // [cap, 4] exact actor-relative final ranks
-    float* ring_hero_u = nullptr;  // [cap] exact payoff[final_rank[actor_seat]]
-    std::uint8_t* ring_unif_flag = nullptr;  // [cap]
+    const std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39, 104]
+    const std::uint32_t* pend_events = nullptr;  // optional [pend_cap, 72]
+    const std::int32_t* pend_event_lens = nullptr;  // optional [pend_cap]
+    const std::int8_t* pend_desc16 = nullptr;  // [pend_cap, 16]
+    const std::uint8_t* pend_seat = nullptr;  // [pend_cap]
+    const float* pend_lambda = nullptr;  // optional [pend_cap]
+    int* pend_head = nullptr;  // [B] reset to -1 on commit
+    int* pend_next = nullptr;  // [pend_cap]
+    int* free_stack = nullptr;  // [pend_cap] freed slots pushed back
+    int* d_free_top = nullptr;  // [1] atomicAdd
+    std::uint16_t* ring_tok_priv = nullptr;  // [ring_cap, 39, 104] training ring ((g&7)!=0)
+    std::uint32_t* ring_events = nullptr;  // optional [ring_cap, 72]
+    std::int32_t* ring_event_lens = nullptr;  // optional [ring_cap]
+    std::int8_t* ring_desc16 = nullptr;  // [ring_cap, 16]
+    std::uint8_t* ring_rank4_rel = nullptr;  // [ring_cap, 4] exact actor-relative final ranks
+    float* ring_hero_u = nullptr;  // [ring_cap] exact payoff[final_rank[actor_seat]]
+    float* ring_lambda = nullptr;  // optional [ring_cap]
     std::uint32_t* ring_write_cursor = nullptr;  // [1] atomicAdd
+    std::uint16_t* calib_tok_priv = nullptr;  // [calib_cap, 39, 104] held-out ring ((g&7)==0)
+    std::uint32_t* calib_events = nullptr;  // optional [calib_cap, 72]
+    std::int32_t* calib_event_lens = nullptr;  // optional [calib_cap]
+    std::int8_t* calib_desc16 = nullptr;  // [calib_cap, 16]
+    std::uint8_t* calib_rank4_rel = nullptr;  // [calib_cap, 4]
+    float* calib_hero_u = nullptr;  // [calib_cap]
+    float* calib_lambda = nullptr;  // optional [calib_cap]
+    std::uint32_t* calib_write_cursor = nullptr;  // [1] atomicAdd
     std::uint32_t* gen_verified_cnt = nullptr;  // [1] atomicAdd
     int games = 0;
-    int slots_per_game = 0;
+    int pend_cap = 0;
     int ring_cap = 0;
+    int calib_cap = 0;
     float uma_lambda = 8.5F;
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
+    bool has_multi_lambda = false;
 };
 
 struct RlTvGatherArgs {
@@ -576,6 +618,7 @@ struct RlTvGatherArgs {
     const std::int8_t* ring_desc16 = nullptr;  // [cap, 16]
     const std::uint8_t* ring_rank4_rel = nullptr;  // [cap, 4]
     const float* ring_hero_u = nullptr;  // [cap]
+    const float* ring_lambda = nullptr;  // optional [cap]
     std::uint16_t* out_tok_priv = nullptr;  // [B_tv, 39, 104]
     std::uint32_t* out_events = nullptr;  // optional [B_tv, 72]
     std::int32_t* out_event_lens = nullptr;  // optional [B_tv]
@@ -586,16 +629,15 @@ struct RlTvGatherArgs {
     float* out_q_tgt = nullptr;  // [B_tv]
     float* out_q_mask = nullptr;  // [B_tv] = 1.0F
     float* out_q_rk4_soft = nullptr;  // optional [B_tv, 4] one-hot hero final rank
-    const std::uint8_t* ring_unif_flag = nullptr;  // optional [cap] 1 = strictly uniform slot
-    std::uint8_t* out_unif_flag = nullptr;  // optional [B_tv]
-    bool uniform_only = false;  // true => probe strictly uniform slots for unbiased held-out eval
+    float* out_q_rk4_opp_soft = nullptr;  // optional [B_tv, 12] VR-1C one-hot opp final ranks
+    float* out_lambda = nullptr;  // optional [B_tv]
     int batch_tv = 0;
     int filled_verified = 0;
     int ring_cap = 0;
+    float default_lambda = 8.5F;
     std::uint64_t rng_seed = 0ULL;
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
-    float* out_q_rk4_opp_soft = nullptr;  // optional [B_tv, 12] VR-1C one-hot opp final ranks
 };
 
 void launch_v72_tv_capture_step(const RlTvCaptureArgs& a, cudaStream_t stream);
@@ -638,6 +680,186 @@ void launch_v72_extract_cur_player(
     cudaStream_t stream
 );
 
+// ADR-V72-038 VR-2: GPU Tier-0++ AIVAT-in-RL + Zero-Bias Imaginary-Deal CV (Unified 21x21 Ridge)
+
+inline constexpr int kV72AivatChannels = 20;
+inline constexpr int kV72AivatGramDoubles = 421;  // 20x20 XtX + 20 Xty + 1 count
+inline constexpr int kV72Vr2RidgeDim = 21;  // 20 AIVAT + Ch 20 imag_deal raw CV
+inline constexpr int kV72Vr2GramDoubles = 463;  // 21x21 XtX + 21 Xty + 1 count
+
+struct RlAivatGramArgs {
+    const std::uint8_t* actor_seat_tb = nullptr;  // [T, B] acting seat in 0..3
+    const std::uint8_t* valid_tb = nullptr;  // [T, B] 1 if mp.done == 0
+    const std::uint8_t* term_done_tb = nullptr;  // [T, B] 1 if hanchan terminated on step t
+    const std::uint8_t* hero_mask_tb = nullptr;  // optional [T, B] 1 if live actor (league mode)
+    const float* delta_ch_tb4x20 = nullptr;  // [T, B, 4, num_channels] scaled step chance deltas
+    const float* adv_out_tb = nullptr;  // [T, B] GAE actor adv (includes deal_cv + w_lag^T X)
+    const float* w_lag20_cur =
+        nullptr;  // optional [num_channels] current lagged w (subtracted to fit target)
+    double* out_gram421 = nullptr;  // [K*K + K + 1] atomicAdd {XtX, Xt(-y), sum_omega}
+    int horizon = 0;
+    int games = 0;
+    float gamma = 1.0F;
+    float gae_lambda = 0.95F;
+    // Optional DR residual adjustment (fits w_lag to adv_td - w_q * a_q_ch when dr_control_variate)
+    const float* q_chosen_tb = nullptr;  // optional [T, B] Q_priv(w_t, A_t)
+    const float* v_exp_tb = nullptr;  // optional [T, B] V_exp(w_t)
+    const std::uint8_t* cat_win_tb = nullptr;  // optional [T, B] for adaptive cstar category
+    float dr_alpha_q = 0.0F;  // >0 when dr_control_variate active
+    float dr_adv_clip = 5.0F;
+    bool dr_use_cstar = false;
+    float dr_cstar_cat[4] = {1.0F, 1.0F, 1.0F, 1.0F};
+    int num_channels = kV72AivatChannels;  // 20 (legacy) or 21 (unified VR-2 with imag_deal ch20)
+    const float* score_wt_tb = nullptr;  // optional [T, B] VR2-2 actor score variance omega_t
+};
+
+void launch_v72_aivat_rl_accum_gram(const RlAivatGramArgs& a, cudaStream_t stream);
+
+// Scale-invariant FP64 Correlation-Cholesky Ridge solver for arbitrary dim <= 21:
+// normalizes active cols (A_ff > 1e-12) by d_f = sqrt(A_ff), solves (R + corr_ridge*I) y = b_norm
+// via Cholesky, unscales w_f = clamp(y_f / d_f, -max_abs_w, +max_abs_w). Returns ||w||_2.
+float v72_solve_vr2_ridge_corr(
+    const double* gram,
+    int dim,
+    float* w_out,
+    float max_abs_w = 4.0F,
+    double corr_ridge = 0.002
+);
+
+// 20-channel Correlation-Cholesky Ridge wrapper (calls v72_solve_vr2_ridge_corr).
+float v72_solve_aivat_ridge_20(
+    const double gram421[kV72AivatGramDoubles],
+    float w_out[kV72AivatChannels],
+    float max_abs_w = 4.0F
+);
+
+struct RlImagDealStampLambdaArgs {
+    std::uint16_t* tok_priv_bf16 = nullptr;  // [count, 39, 104]
+    const int* kd_g = nullptr;  // [count] source game lane in [0..B-1]
+    const std::uint8_t* lane_lid_b = nullptr;  // [B]
+    const float* lane_lambda_b = nullptr;  // [B]
+    int count = 0;
+};
+
+struct RlImagDealAccumValArgs {
+    const float* rank4_logits = nullptr;  // [chunk, 4, 4] relative to kd_dealer
+    const std::uint8_t* kd_dealer = nullptr;  // [N_kd]
+    const int* kd_g = nullptr;  // [N_kd]
+    const float* lane_lambda_b = nullptr;  // optional [B]
+    float* v_real_out = nullptr;  // [N_kd, 4] abs-seat V(s_real) when is_real
+    float* v_imag_sum_io = nullptr;  // [N_kd, 4] additive abs-seat sum V(s_imag)
+    int offset = 0;
+    int chunk = 0;
+    float uma_lambda = 8.5F;
+    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
+    bool is_real = true;
+};
+
+struct RlImagDealScatterCvArgs {
+    const int* kd_t = nullptr;  // [N_kd]
+    const int* kd_g = nullptr;  // [N_kd]
+    const float* v_real = nullptr;  // [N_kd, 4]
+    const float* v_imag_sum = nullptr;  // [N_kd, 4]
+    float* chance_cv4_tb_io = nullptr;  // [T, B, 4] additive actor-only CV
+    int count = 0;
+    int games = 0;
+    int imag_m = 0;
+    float gamma = 1.0F;  // VR2-5 discount alignment: raw_cv = gamma * (mean(V_imag) - V_real)
+    float* delta_ch_tb4x21_io = nullptr;  // optional [T, B, 4, 21] writes unscaled raw_cv into ch20
+    const float* w_lag21_opt = nullptr;  // optional [21] applies w_lag[20] * raw_cv when non-null
+};
+
+void launch_v72_imag_deal_stamp_lambda(const RlImagDealStampLambdaArgs& a, cudaStream_t stream);
+void launch_v72_imag_deal_accum_val(const RlImagDealAccumValArgs& a, cudaStream_t stream);
+void launch_v72_imag_deal_scatter_cv(const RlImagDealScatterCvArgs& a, cudaStream_t stream);
+
+// Vectorized FP32 EMA update: ema = beta * ema + (1 - beta) * src (for decoupled eval EMA).
+void launch_v72_ema_update_f32(
+    std::size_t numel,
+    const float* src_f32,
+    float* ema_f32,
+    float beta,
+    cudaStream_t stream
+);
+
+struct V72ModelParams;
+
+// Zeroes state-level PrivQCritic targets (rank4_soft_tb16 & hlgauss_mask_tb) on held-out TV
+// calibration lanes ((g & 7) == 0 for B >= 8, or g == 0 for 2 <= B < 8) so held-out games never
+// leak into Online TD or Critic Replay Ring gradients.
+void launch_v72_mask_tv_heldout_critic_targets(
+    int horizon,
+    int games,
+    float* rank4_soft_tb16,
+    float* hlgauss_mask_tb,
+    cudaStream_t stream
+);
+
+// Accumulates exact hero-only playstyle counters {dec, win_ch, riichi_ch, meld_ch, meld_opp,
+// riichi_opp, win_opp} over [T, B] so win_chosen and win_legal share the exact same hero_mask
+// denominator (fixes win_take_ratio mismatch in league mode & critic_only gens).
+struct RlHeroStyleArgs {
+    const std::int8_t* desc_compact = nullptr;  // [T, cap_cands, 16]
+    const std::uint32_t* offsets = nullptr;  // [T, B]
+    const std::uint8_t* lc = nullptr;  // [T, B]
+    const std::uint8_t* chosen_idx = nullptr;  // [T, B]
+    const std::uint8_t* cat_win = nullptr;  // [T, B]
+    const std::uint8_t* valid_step = nullptr;  // optional [T, B]
+    const std::uint8_t* hero_mask = nullptr;  // optional [T, B]
+    std::uint32_t* style_stats7_out = nullptr;  // [7] atomicAdd
+    int horizon = 0;
+    int games = 0;
+    std::uint32_t cap_cands = 0U;
+};
+
+void launch_v72_accum_hero_style_stats(const RlHeroStyleArgs& a, cudaStream_t stream);
+
+// Accumulates normalized per-unseen-tile B1_CD1 KL divergence sum(KL(T || P)) / (B * 90.0F) * scale.
+void launch_v72_b1_kl_loss_metric(
+    int batch,
+    const float* b1_probs_4x37,
+    const float* b1_targets_4x37,
+    float weight_scale,
+    float* loss_accum1,
+    cudaStream_t stream
+);
+
+// Accumulates FP64 {sum_y, sum_y2, sum_p, sum_e, sum_e2, count} (e = p - y) for critic_ev/bias.
+void launch_v72_critic_ev_stats(
+    int n,
+    const float* pred_v,
+    const float* target_ret,
+    const std::uint8_t* valid_opt,
+    double* stats6_out,
+    cudaStream_t stream
+);
+
+// Accumulates FP64 {sum((w - ema)^2), sum(w^2)} for actor_ema_rel_diff = ||w - ema|| / ||w||.
+void launch_v72_param_rel_diff2(
+    std::size_t numel,
+    const float* param_f32,
+    const float* ema_f32,
+    double* diff_norm2_out,
+    cudaStream_t stream
+);
+
+// Builds per-element WD eligibility mask [total_numel] for Cautious-AdamW:
+// kRlAdamWdApply (1) for 2D weights & scorer.w_out, kRlAdamWdExempt (0) for *.gamma*, biases,
+// attnres.q.*, rec.loop_emb.*, 1D vectors, and kRlAdamPadMask (2) for alignment gaps.
+std::vector<std::uint8_t> v72_build_adam_wd_mask(const V72ModelParams& model);
+
+// Builds [games, 4] league seat assignment table (255 = __self__, 0..n_opp-1 = frozen opp).
+// When balanced_tables == true, assigns exact balanced 4x-self / 3v1 / 2v2 / 1v3 table counts
+// with fraction `frac_1v3` of 1v3 tables (default 0.25 -> 25% each).
+std::vector<std::uint8_t> v72_build_league_seat_table(
+    int games,
+    int n_opp_models,
+    const std::vector<std::uint8_t>& slot_model,
+    bool balanced_tables,
+    float frac_1v3,
+    std::uint64_t seed
+);
+
 // -----------------------------------------------------------------------------
 // Stage-2A Full GPU RL Trainer Config & Entrypoints (`hydra3 ppo-v72`)
 // -----------------------------------------------------------------------------
@@ -654,6 +876,7 @@ struct V72RlConfig {
         "auto";  // "auto" (14m compact for compact actors, 54m for 54m) or explicit preset
 
     int gens = 100;
+    int start_gen = 1;  // starting generation index (1-based) for seamless preemption resume
     int games = 128;  // parallel GPU games per rollout
     int horizon = 16;  // rollout turns per gen
     int ppo_epochs = 2;
@@ -676,16 +899,22 @@ struct V72RlConfig {
 
     float actor_lr = 3.0e-5F;
     float critic_lr = 4.0e-5F;  // ADR-027 guarded
+    float critic_lr_exp = 1.0F;  // VRPO v2 two-timescale exponent (0.5 => slower critic decay)
     int lr_warmup_gens = 0;  // linear RL warmup gens (0 => immediate constant/cosine)
     float lr_min_ratio = 1.0F;  // cosine decay floor ratio (1.0 => constant LR; e.g. 0.10 Zero-RL)
     float actor_anchor_wd = 0.01F;
+    float adam_wd =
+        0.01F;  // Decoupled Actor Region-B / Cautious-AdamW WD (never zeroed by anchor_wd=0)
     float critic_wd = 0.03F;  // ADR-027 guarded
     float max_grad_norm = 0.5F;
     float clip_lo = 0.20F;
     float clip_hi = 0.28F;
+    bool decay_clip = false;  // VRPO v2 decaying clip (scales clip_lo/hi with lr_ratio, min 0.015)
     float dual_clip = 2.0F;
     float adv_clip = 5.0F;
+    float adv_fixed_scale = 0.0F;  // 0.0 => unscaled/dynamic; >0 => divide adv by physical scale
     float kl_ema_beta = 0.04F;
+    bool kl_ema_forward = true;  // EMAgnet Forward-KL KL(pi_ema || pi_theta) default ON
     float kl_bc_beta = 0.015F;
     float kl_old_beta = 0.0F;  // explicit KL(pi_theta || pi_old) penalty (VRPO / MMD-PPO)
     float kl_unif_beta = 0.0F;  // explicit KL(pi_theta || Uniform) penalty (VRPO alpha_base)
@@ -694,14 +923,18 @@ struct V72RlConfig {
     float ent_scale_end = -1.0F;  // <0 => constant ent_scale; >=0 => cosine anneal to ent_scale_end
     float rollout_temp = 1.0F;
     float ema_beta = 0.995F;
+    float eval_ema_beta = 0.0F;  // >0 => decoupled slower Eval EMA saved to actor.ema*.safetensors
     float gamma = -1.0F;  // <0 => auto (1.0F for undiscounted dist_q_rank4, else 0.995F)
     float gae_lambda = 0.95F;  // Semi-MDP GAE / Q-Boosted Expected-SARSA(lambda) trace decay
     float q_rk4_weight = 0.25F;  // dist-q-rank4 CE weight (rebalanced so Q-Boosting MSE dominates)
     float q_mse_weight = 1.50F;  // dist-q-rank4 Expected-SARSA scalar utility MSE weight
     bool use_muon =
-        false;  // Polar-Express BF16 MuonV72 on 2D matrices + Cautious-AdamW on 1D/heads
+        false;  // Polar-Express / Pion MuonV72 on 2D matrices + Cautious-AdamW on 1D/heads
     float muon_lr_ratio = 3.0F;  // lr_muon = lr * muon_lr_ratio when use_muon is active
     float muon_wd = 0.01F;  // cautious weight decay for Muon 2D matrices
+    bool bf16_ns = false;  // FP32 NS default (false); true => BF16 TensorCore NS
+    std::string ns_mode = "pion";  // "polar5" | "pion" | "pion32" | "pion23"
+    bool enable_hyperball = false;  // Frobenius-sphere Hyperball projection + Muown on w_sb1/2
     int ref_reset_every =
         0;  // NashPG periodic hard ref snapshot cadence in RL gens (0 => cont EMA)
     float b1_weight = 0.10F;
@@ -732,11 +965,13 @@ struct V72RlConfig {
     bool regret_use_for_dr = false;  // feed D_regret into zero-bias DR PG control variate
     float regret_dr_blend = 0.0F;  // 0=Q_abs only, 1=D_regret only, (0,1)=linear blend for DR CV
 
-    // Frontier G1-TV: Delayed Terminal-Verified Critic Ring (zero extra simulation rollouts)
-    int tv_critic_slots = 0;  // >0 => per-lane pending snapshot slots (slot 0 unif, 1..S-1 prio)
-    int tv_critic_cap = 16384;  // ring capacity of verified terminal-stamped decisions
+    // Frontier G1-TV: Lock-Free Flat-Pool Horizon-Independent Bernoulli TV Critic Ring
+    int tv_critic_slots = 0;  // >0 enables G1-TV lock-free flat-pool Bernoulli capture
+    int tv_critic_cap = 16384;  // ring capacity of verified terminal-stamped training decisions
     int tv_critic_passes = 1;  // extra zero-bootstrap terminal-verified critic passes per gen
     float tv_critic_weight = 1.0F;  // loss weight multiplier for terminal-verified updates
+    float tv_c_scale = 0.004F;  // horizon-independent Bernoulli base capture rate on train lanes
+    float tv_p_calib = 0.0075F;  // constant Bernoulli capture rate on held-out (g&7)==0 lanes
 
     bool bc_transfer_to_ema =
         false;  // smooth BC->EMA weight transfer keeping beta_ema+beta_bc const
@@ -755,6 +990,8 @@ struct V72RlConfig {
     // Phase-4 Heterogeneous Per-Seat Opponent League (3 independent opponents per table seat)
     // Pass 1..4 v7.2 actor ckpts (or "__synthetic_league__" for 3 distinct seeded opponents).
     std::vector<std::string> league_ckpts;
+    bool league_balanced_tables = false;  // opt-in balanced 4x-self/3v1/2v2/1v3 table mix
+    float league_1v3_frac = 0.25F;  // fraction of 1v3 tables when league_balanced_tables=true
 
     // ADR-V72-038 Tier-1 Training Variance Reduction (all default OFF for 100% backwards compat!)
     bool privq_factorization_a = false;  // VR-1B: strip ura_dora & unify live+dead wall U
@@ -764,7 +1001,10 @@ struct V72RlConfig {
     bool adaptive_dr_cstar = false;  // VR-1D: lagged-EMA 4-category c*_kappa in DR PG
     bool kuba_baseline = false;  // VR-1D: Kuba optimal discrete baseline in actor DR
     bool fix_qmse_jacobian = false;  // VR-1D: non-vanishing straight-through softmax Jacobian
+    // ADR-V72-038 Tier-2 Chance-Luck Variance Reduction (all default OFF for 100% backwards compat!)
+    bool aivat_in_rl = false;  // VR-2A: lagged-ridge GPU Tier-0++ chance CV inside actor GAE
     int bench_grad_snr = 0;  // VR-1E: >0 => frozen split-batch Gradient SNR bench for K waves
+    int imag_deal_m = 0;  // VR-2B: >0 => M i.i.d. imaginary opening deals at kyoku boundaries
 
     int log_every = 1;
     int save_every = 25;
@@ -801,6 +1041,7 @@ struct V72RlSummary {
     float last_regret_pool_corr = 0.0F;
     float last_regret_pool_sign_acc = 0.0F;
     std::uint64_t tv_verified_total = 0ULL;
+    std::uint64_t tv_pend_overflow = 0ULL;
     float last_tv_q_mse = 0.0F;
     float last_tv_rk4_ce = 0.0F;
     float last_tv_unif_q_mse = 0.0F;
@@ -820,6 +1061,21 @@ struct V72RlSummary {
     float bench_snr_rho = 0.0F;
     float bench_snr_b = 0.0F;
     float bench_snr_per_sec = 0.0F;
+    float last_aivat_w_l2 = 0.0F;
+    int last_imag_deal_n = 0;
+    float last_actor_loss_b1 = 0.0F;
+    float last_actor_loss_b2a = 0.0F;
+    float last_actor_loss_b2b = 0.0F;
+    float last_actor_loss_rk4 = 0.0F;
+    float last_actor_loss_hlg = 0.0F;
+    float last_actor_grad_norm_a = 0.0F;
+    float last_actor_grad_norm_b = 0.0F;
+    float last_critic_grad_norm_a = 0.0F;
+    float last_critic_grad_norm_b = 0.0F;
+    float last_critic_ev = 0.0F;
+    float last_critic_bias = 0.0F;
+    float last_actor_ema_rel_diff = 0.0F;
+    float last_win_take_ratio = 1.0F;
 };
 
 V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg);

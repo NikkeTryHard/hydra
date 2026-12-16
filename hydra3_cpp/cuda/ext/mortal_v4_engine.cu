@@ -46,6 +46,7 @@ struct MortalV4GpuEngine::Impl {
     std::int32_t* d_act_p1 = nullptr;  // [max_b]
     MortalExtractedState* d_ext = nullptr;  // [max_b]
 
+    mahcu::u8* d_p2_slot_flags = nullptr;
     int* d_p2_slots = nullptr;
     mahcu::u8* d_p2_kind = nullptr;
     mahcu::u32* d_p2_count = nullptr;
@@ -74,6 +75,7 @@ struct MortalV4GpuEngine::Impl {
         mal(d_q46_p1, b * kActSpace);
         mal(d_act_p1, b);
         mal(d_ext, b);
+        mal(d_p2_slot_flags, b);
         mal(d_p2_slots, b);
         mal(d_p2_kind, b);
         mal(d_p2_count, 1U);
@@ -97,6 +99,7 @@ struct MortalV4GpuEngine::Impl {
         fr(d_q46_p1);
         fr(d_act_p1);
         fr(d_ext);
+        fr(d_p2_slot_flags);
         fr(d_p2_slots);
         fr(d_p2_kind);
         fr(d_p2_count);
@@ -216,7 +219,6 @@ void MortalV4GpuEngine::infer_active_lanes_async(
         s
     );
 
-    ck(cudaMemsetAsync(impl_->d_p2_count, 0, sizeof(mahcu::u32), s), "mortal zero p2");
     launch_mortal_post_pass1(
         {impl_->d_ext,
          d_active_lanes,
@@ -226,6 +228,7 @@ void MortalV4GpuEngine::infer_active_lanes_async(
          tbl,
          impl_->cfg.enable_agari_guard,
          d_mahcu_actions_out,
+         impl_->d_p2_slot_flags,
          impl_->d_p2_slots,
          impl_->d_p2_kind,
          impl_->d_p2_count},
@@ -292,7 +295,6 @@ void MortalV4GpuEngine::infer_batch_actions_async(
     mahcu::Tables tbl{};
     batch.get_fast_device_handles(&fb, &tbl);
 
-    ck(cudaMemsetAsync(impl_->d_active_count, 0, sizeof(mahcu::u32), s), "mortal zero active");
     launch_mortal_compact_active(fb, d_lane_mask, impl_->d_active_lanes, impl_->d_active_count, s);
     ck(cudaMemcpyAsync(
            impl_->h_counts + 0,

@@ -344,6 +344,165 @@ __device__ __forceinline__ int mortal_shanten_swar(
     return mortal_shanten_all4_swar(tables, hm, hp, hs, hz, len_div3).x;
 }
 
+// Precomputed 3-other-suits DP + chiitoi/kokushi counts for O(1) 1-suit incremental shanten.
+// Lives in 64 B of SMEM; cuts tables.shanten loads 4x with STACK: 0 and bit-exact integer parity!
+struct alignas(4) MortalShantenBase {
+    int code[4];
+    mahcu::u8 excl0[4][5];
+    mahcu::u8 excl1[4][5];
+    mahcu::u8 base_pairs;
+    mahcu::u8 base_kinds;
+    mahcu::u8 base_opairs;
+    mahcu::u8 base_okinds;
+};
+
+__device__ __forceinline__ bool mortal_is_orphan_face(int f) noexcept {
+    if (f >= 27) {
+        return true;
+    }
+    const int r = f % 9;
+    return (r == 0 || r == 8);
+}
+
+__device__ __forceinline__ void mortal_shanten_base_init_warp(
+    const mahcu::Tables& tables,
+    mahcu::u32 hm,
+    mahcu::u32 hp,
+    mahcu::u32 hs,
+    mahcu::u32 hz,
+    int len_div3,
+    int lane,
+    MortalShantenBase& sb
+) noexcept {
+    constexpr mahcu::u32 kFull = 0xFFFFFFFFU;
+    int my_code = 0;
+    mahcu::u32 my_w = 0U;
+    if (lane < 4) {
+        if (lane == 0) {
+            my_code = mortal_suit_code9(hm);
+        } else if (lane == 1) {
+            my_code = mortal_suit_code9(hp);
+        } else if (lane == 2) {
+            my_code = mortal_suit_code9(hs);
+        } else {
+            my_code = mortal_honor_code7(hz);
+        }
+        sb.code[lane] = my_code;
+        my_w = mahcu::swar::table_ldg(tables.shanten + my_code);
+    }
+    const mahcu::u32 w0 = __shfl_sync(kFull, my_w, 0);
+    const mahcu::u32 w1 = __shfl_sync(kFull, my_w, 1);
+    const mahcu::u32 w2 = __shfl_sync(kFull, my_w, 2);
+    const mahcu::u32 w3 = __shfl_sync(kFull, my_w, 3);
+
+    if (lane < 4) {
+        mahcu::u32 wa = 0U;
+        mahcu::u32 wb = 0U;
+        mahcu::u32 wc = 0U;
+        if (lane == 0) {
+            wa = w1;
+            wb = w2;
+            wc = w3;
+        } else if (lane == 1) {
+            wa = w0;
+            wb = w2;
+            wc = w3;
+        } else if (lane == 2) {
+            wa = w0;
+            wb = w1;
+            wc = w3;
+        } else {
+            wa = w0;
+            wb = w1;
+            wc = w2;
+        }
+        mahcu::u8 a0[5], a1[5], b0[5], b1[5], ab0[5], ab1[5], c0[5], c1[5];
+        mahcu::v71_detail::unpack_sh_row_u8(wa, a0, a1);
+        mahcu::v71_detail::unpack_sh_row_u8(wb, b0, b1);
+        mahcu::v71_detail::merge_sh_dp_u8(a0, a1, b0, b1, ab0, ab1);
+        mahcu::v71_detail::unpack_sh_row_u8(wc, c0, c1);
+        mahcu::v71_detail::merge_sh_dp_u8(ab0, ab1, c0, c1, sb.excl0[lane], sb.excl1[lane]);
+    }
+
+    if (len_div3 == 4) {
+        const int c0 = mortal_swar_cnt(hm, hp, hs, hz, lane);
+        const bool is_o0 = mortal_is_orphan_face(lane);
+        int pairs = __popc(__ballot_sync(kFull, c0 >= 2));
+        int kinds = __popc(__ballot_sync(kFull, c0 > 0));
+        int opairs = __popc(__ballot_sync(kFull, is_o0 && c0 >= 2));
+        int okinds = __popc(__ballot_sync(kFull, is_o0 && c0 > 0));
+        if (lane == 0) {
+            const int c32 = mortal_swar_cnt(hm, hp, hs, hz, 32);
+            const int c33 = mortal_swar_cnt(hm, hp, hs, hz, 33);
+            pairs += (c32 >= 2 ? 1 : 0) + (c33 >= 2 ? 1 : 0);
+            kinds += (c32 > 0 ? 1 : 0) + (c33 > 0 ? 1 : 0);
+            opairs += (c32 >= 2 ? 1 : 0) + (c33 >= 2 ? 1 : 0);
+            okinds += (c32 > 0 ? 1 : 0) + (c33 > 0 ? 1 : 0);
+            sb.base_pairs = static_cast<mahcu::u8>(pairs);
+            sb.base_kinds = static_cast<mahcu::u8>(kinds);
+            sb.base_opairs = static_cast<mahcu::u8>(opairs);
+            sb.base_okinds = static_cast<mahcu::u8>(okinds);
+        }
+    }
+    __syncwarp();
+}
+
+__device__ __forceinline__ int mortal_shanten_inc_1tile(
+    const mahcu::Tables& tables,
+    const MortalShantenBase& sb,
+    int f,
+    int old_c,
+    int delta,
+    int len_div3
+) noexcept {
+    const int s = (f < 27) ? (f / 9) : 3;
+    const int new_code = sb.code[s] + delta * mahcu::v71_detail::shanten_group_delta(f);
+    const mahcu::u32 wn = mahcu::swar::table_ldg(tables.shanten + new_code);
+    mahcu::u8 n0[5], n1[5];
+    mahcu::v71_detail::unpack_sh_row_u8(wn, n0, n1);
+    const mahcu::u8* e0 = sb.excl0[s];
+    const mahcu::u8* e1 = sb.excl1[s];
+    int std_raw = 9;
+    switch (len_div3) {
+        case 0:
+            std_raw = mortal_combine_sh_dp_static<0>(n0, n1, e0, e1);
+            break;
+        case 1:
+            std_raw = mortal_combine_sh_dp_static<1>(n0, n1, e0, e1);
+            break;
+        case 2:
+            std_raw = mortal_combine_sh_dp_static<2>(n0, n1, e0, e1);
+            break;
+        case 3:
+            std_raw = mortal_combine_sh_dp_static<3>(n0, n1, e0, e1);
+            break;
+        default:
+            std_raw = mortal_combine_sh_dp_static<4>(n0, n1, e0, e1);
+            break;
+    }
+    int best = std_raw - 1;
+    if (len_div3 == 4) {
+        const int new_c = old_c + delta;
+        const int d_p = ((new_c >= 2) ? 1 : 0) - ((old_c >= 2) ? 1 : 0);
+        const int d_k = ((new_c > 0) ? 1 : 0) - ((old_c > 0) ? 1 : 0);
+        const int pairs = static_cast<int>(sb.base_pairs) + d_p;
+        const int kinds = static_cast<int>(sb.base_kinds) + d_k;
+        const int mk = (kinds < 7) ? (7 - kinds) : 0;
+        const int dp = 6 - pairs + mk;
+        if (dp < best) {
+            best = dp;
+        }
+        const bool is_o = mortal_is_orphan_face(f);
+        const int opairs = static_cast<int>(sb.base_opairs) + (is_o ? d_p : 0);
+        const int okinds = static_cast<int>(sb.base_okinds) + (is_o ? d_k : 0);
+        const int dor = 13 - okinds - ((opairs > 0) ? 1 : 0);
+        if (dor < best) {
+            best = dor;
+        }
+    }
+    return best;
+}
+
 struct MortalPoint {
     int ron;
     int tsumo_oya;
@@ -431,6 +590,7 @@ struct MortalPostPass1Args {
     mahcu::Tables tables;
     bool enable_agari_guard;
     std::int32_t* mahcu_actions_out;
+    mahcu::u8* pass2_slot_flags;
     int* pass2_slots;
     mahcu::u8* pass2_kind;  // 1=riichi step2, 2=kan_select step2
     mahcu::u32* pass2_count;

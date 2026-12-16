@@ -1064,7 +1064,8 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_gh20
                 s_qdot[hw][s] = qd;
             }
         }
-        __syncwarp();
+        const U32 hw_mask = ((threadIdx.x & 16U) == 0U) ? 0x0000FFFFU : 0xFFFF0000U;
+        __syncwarp(hw_mask);
 
         float m = 0.0F;
 #pragma unroll
@@ -1867,7 +1868,8 @@ __global__ void __launch_bounds__(
                     s_dalpha[warp][s] = da;
                 }
             }
-            __syncwarp();
+            const U32 hw_mask = ((threadIdx.x & 16U) == 0U) ? 0x0000FFFFU : 0xFFFF0000U;
+            __syncwarp(hw_mask);
 
             float m = 0.0F;
 #pragma unroll
@@ -2281,8 +2283,19 @@ bool try_launch_v72_block_attnres_bwd_bf16_gh200(
         return false;
     }
     const unsigned int sm = static_cast<unsigned int>(ptx::query_cur_sm_count());
-    if (cfg.width == 384 && ptx::al16(v.query_bf16) && ptx::al16(v.d_out_bf16) &&
-        ptx::al16(v.d_query_f32_io)) {
+    bool all_src_al16 = true;
+    for (int s = 0; s < cfg.num_sources; ++s) {
+        if (v.sources_bf16[s] == nullptr || v.d_sources_bf16_io[s] == nullptr ||
+            !ptx::al16(v.sources_bf16[s]) || !ptx::al16(v.d_sources_bf16_io[s])) {
+            all_src_al16 = false;
+            break;
+        }
+    }
+    if (opts.last_skip_src_opt != nullptr && !ptx::al16(opts.last_skip_src_opt)) {
+        all_src_al16 = false;
+    }
+    if (cfg.width == 384 && all_src_al16 && ptx::al16(v.query_bf16) && ptx::al16(v.d_out_bf16) &&
+        (v.d_query_f32_io == nullptr || ptx::al16(v.d_query_f32_io))) {
         const unsigned int need =
             static_cast<unsigned int>((cfg.rows + kArHalfWarps - 1) / kArHalfWarps);
         const unsigned int max_b = sm * 5U;

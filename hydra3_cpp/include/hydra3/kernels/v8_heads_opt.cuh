@@ -159,6 +159,9 @@ struct CautiousAdamWViews {
     const float* grad_norm_dev_opt = nullptr;
     float bc1_inv = 1.0f;
     float bc2_inv = 1.0f;
+    const std::uint32_t* nonfinite_dev_opt = nullptr;
+    const std::uint8_t* live_mask4_opt = nullptr;
+    const std::uint8_t* wd_mask4_opt = nullptr;
 };
 
 struct JackknifeRlConfig {
@@ -234,7 +237,8 @@ void launch_v8_simbav2_weight_l2_proj(
     float* w_f32,
     __nv_bfloat16* w_bf16_opt,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const std::uint32_t* nonfinite_dev_opt = nullptr
 );
 void launch_v8_hl_gauss_loss_bwd(
     const HlGaussConfig& cfg,

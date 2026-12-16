@@ -18,11 +18,17 @@ namespace hydra3::v72 {
 //   - Vectorized float4 apply + Cautious Weight Decay (u * w > 0) + optional Fair-Cast SR BF16.
 //   - Strict nonfinite/overflow skip guard on both momentum and weight updates.
 
+enum class V72NsMode : int {
+    PolarExpress5 = 0,
+    Pion32 = 1,  // 3 Promotion + 2 Suppression (whole-matrix FFN / scorer safe default)
+    Pion23 = 2,  // 2 Promotion + 3 Suppression (per-head [64, 384] / [384, 64] attention)
+};
+
 struct MuonV72Config {
-    int rows = 0;  // per-slice rows (e.g. 640 for Q, K, V each)
-    int cols = 0;  // per-slice cols
-    int num_slices = 1;  // >1 for fused QKV [3*W, W] -> orthogonalizes each slice independently!
-    int ns_iters = 5;  // 5 = Remez Polar Express schedule
+    int rows = 0;  // per-slice rows (e.g. 640 for Q, K, V each; 64 for per-head w_qgkv)
+    int cols = 0;  // per-slice cols (e.g. 64 for col-sliced per-head w_o)
+    int num_slices = 1;  // >1 for fused QKV [3*W, W] or per-head w_qgkv (4*H) / w_o (H)
+    int ns_iters = 5;  // 5 = Remez Polar Express / Pion fixed 5-step schedule
     float lr = 1.0e-3F;
     float beta1 = 0.95F;
     float weight_decay = 0.01F;
@@ -32,8 +38,11 @@ struct MuonV72Config {
     bool cautious_wd = true;
     bool fair_cast_sr = true;
     bool allow_tf32 = true;
-    bool bf16_ns =
-        true;  // Run Polar Express NS-5 matmuls in BF16 TensorCore (FP32 accum; 2x faster!)
+    bool bf16_ns = false;  // FP32 NS default (0.0005% vs 9.5%-12.6% BF16 spiked-RL error)
+    bool col_slices = false;  // true for column-sliced per-head w_o [W, H * d_head]
+    V72NsMode ns_mode = V72NsMode::PolarExpress5;
+    bool enable_hyperball = false;  // Frobenius-sphere Hyperball projection (wd=0)
+    bool row_tangent_proj = false;  // Muown row-wise tangent proj for SimBaV2 unit-sphere w_sb1/2
     std::uint32_t step = 1U;
     std::uint64_t sr_seed = 0x517CC1B727220A95ULL;
 };
@@ -43,9 +52,10 @@ struct MuonV72Views {
     __nv_bfloat16* weight_bf16 = nullptr;  // optional BF16 mirror
     const float* grad_f32 = nullptr;  // [num_slices * rows * cols]
     float* mom_f32 = nullptr;  // [num_slices * rows * cols]
-    float* scratch_f32 = nullptr;  // >= v72_muon_scratch_floats(rows, cols)
+    float* scratch_f32 = nullptr;  // >= v72_muon_scratch_floats(rows, cols, num_slices)
     const float* grad_norm_sq = nullptr;  // optional global squared grad norm on device
     const std::uint32_t* nonfinite_flag = nullptr;  // optional nonfinite flag on device
+    const float* hyperball_radii_f32 = nullptr;  // optional [num_slices] initial Frobenius radii R
 };
 
 inline std::size_t v72_muon_scratch_floats(int rows, int cols, int num_slices = 1) noexcept {

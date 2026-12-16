@@ -77,7 +77,7 @@ __device__ __forceinline__ void unpack_event(
         tile37 = 37;
     }
     chi_geom = 0;
-    if (kind == 4) {  // kPubEvChi: disambiguate 345 vs 456 vs 567 around called tile!
+    if (kind == 3) {  // kPubEvChi == 3U: disambiguate 345 vs 456 vs 567 around called tile
         const int face = tile37_to_face(static_cast<std::uint32_t>(tile37));
         const int diff = face - meld_lo;
         if (face >= 0 && face < 27 && meld_lo >= 0 && meld_lo < 27 && diff >= 0 && diff <= 2) {

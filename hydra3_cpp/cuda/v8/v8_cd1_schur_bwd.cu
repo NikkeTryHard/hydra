@@ -121,6 +121,19 @@ __global__ void __launch_bounds__(detail::kCd1BlockThreads, 8) v8_cd1_schur_4x4_
     const float g1_2 = has_c1 ? d_in[2 * kCd1Faces37 + c1] : 0.0f;
     const float g1_3 = has_c1 ? d_in[3 * kCd1Faces37 + c1] : 0.0f;
 
+    float eff_scale = cfg.loss_scale;
+    if (cfg.normalize_by_unseen) {
+        const float n_unseen = (r_ptr != nullptr)
+            ? fmaxf(r_ptr[0] + r_ptr[1] + r_ptr[2] + r_ptr[3], 1.0f)
+            : fmaxf(
+                  detail::cd1_warp_reduce_sum(
+                      (p0_0 + p0_1 + p0_2 + p0_3) + (p1_0 + p1_1 + p1_2 + p1_3)
+                  ),
+                  1.0f
+              );
+        eff_scale = cfg.loss_scale / n_unseen;
+    }
+
     float h0_0 = 0.0f;
     float h0_1 = 0.0f;
     float h0_2 = 0.0f;
@@ -130,7 +143,7 @@ __global__ void __launch_bounds__(detail::kCd1BlockThreads, 8) v8_cd1_schur_4x4_
     float h1_2 = 0.0f;
     float h1_3 = 0.0f;
     if (cfg.fused_kl_mode) {
-        const float neg_scale = -cfg.loss_scale;
+        const float neg_scale = -eff_scale;
         if (u0_free > 0.0f) {
             h0_0 = f0_0 ? (neg_scale * g0_0) : 0.0f;
             h0_1 = f0_1 ? (neg_scale * g0_1) : 0.0f;
@@ -144,7 +157,7 @@ __global__ void __launch_bounds__(detail::kCd1BlockThreads, 8) v8_cd1_schur_4x4_
             h1_3 = f1_3 ? (neg_scale * g1_3) : 0.0f;
         }
     } else {
-        const float scale = cfg.loss_scale;
+        const float scale = eff_scale;
         h0_0 = scale * w0_0 * g0_0;
         h0_1 = scale * w0_1 * g0_1;
         h0_2 = scale * w0_2 * g0_2;

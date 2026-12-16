@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <random>
 #include <thread>
 #include <vector>
@@ -16,6 +17,7 @@
 #include "hydra3/v72/v72_model.hpp"
 #include "hydra3/v72/v72_rl.hpp"
 #include "hydra3/v72/v72_rng.hpp"
+#include "mahcu/aivat.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/packet_v72.hpp"
 #include "mahcu/tables_io.hpp"
@@ -2331,12 +2333,15 @@ TEST(V72Rl, FrontierRegretHeadAndTerminalVerifiedCriticExactMathAndSmoke) {
 
 TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
     using namespace hydra3::v72;
-    // Direct deterministic proof of G1-TV capture -> terminal stamp -> gather invariants!
+    // Direct deterministic proof of Lock-Free Flat-Pool + Split-Ring Bernoulli G1-TV:
+    //   - Held-out lane 0 ((g&7)==0 / g==0 for B=4) routes STRICTLY to calib_ring (0% leak to train!)
+    //   - Training lanes 1 & 2 route to train_ring with exact actor-relative rank4, Arena PL u,
+    //     and per-lane lambda; freed pending pool slots return to free_stack (d_pend_overflow==0)!
     const int B = 4;
-    const int S = 3;
+    const int pend_cap = 16;
     const int cap = 16;
+    const int calib_cap = 8;
     const int batch_tv = 4;
-    const std::size_t bs = static_cast<std::size_t>(B * S);
 
     std::vector<std::uint16_t> h_tok(static_cast<std::size_t>(B) * 4056U, 0U);
     for (int g = 0; g < B; ++g) {
@@ -2352,29 +2357,33 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
     std::vector<std::uint8_t> h_cw = {1U, 1U, 1U, 1U};
     std::vector<float> h_lp = {-0.1F, -2.0F, -0.1F, -2.0F, -0.1F, -2.0F, -0.1F, -2.0F};
     std::vector<float> h_qp = {-0.5F, +0.5F, -0.5F, +0.5F, -0.5F, +0.5F, -0.5F, +0.5F};
+    std::vector<float> h_lam = {7.4F, 8.5F, 10.0F, 12.0F};
     std::vector<mahcu::LaneRolloutMeta> h_meta(B);
     for (int g = 0; g < B; ++g) {
         h_meta[static_cast<std::size_t>(g)].current_player = static_cast<std::int8_t>(g & 3);
         h_meta[static_cast<std::size_t>(g)].done = 0U;
     }
-    // Only lanes 1 & 2 finish their hanchan; lanes 0 & 3 stay pending!
-    std::vector<std::uint8_t> h_done = {0U, 1U, 1U, 0U};
+    // Lanes 0 (held-out calib), 1 (train), 2 (train) finish; lane 3 stays pending!
+    std::vector<std::uint8_t> h_done = {1U, 1U, 1U, 0U};
     // Exact abs-seat final ranks:
-    //   Lane 1 (actor_seat=1): abs ranks {3, 0, 2, 1} -> hero seat 1 is 1st (rank 0 -> u=+1.0),
-    //                          actor-relative ranks {0, 2, 1, 3}!
-    //   Lane 2 (actor_seat=2): abs ranks {0, 1, 3, 2} -> hero seat 2 is 4th (rank 3 -> u=-1.2),
-    //                          actor-relative ranks {3, 2, 0, 1}!
-    std::vector<std::uint8_t> h_rk_abs = {0, 1, 2, 3, 3, 0, 2, 1, 0, 1, 3, 2, 0, 1, 2, 3};
+    //   Lane 0 (actor_seat=0): abs ranks {1, 0, 2, 3} -> hero 0 is 2nd (rank 1 -> Arena PL u=+0.6)
+    //   Lane 1 (actor_seat=1): abs ranks {3, 0, 2, 1} -> hero 1 is 1st (rank 0 -> u=+1.0), rel {0,2,1,3}
+    //   Lane 2 (actor_seat=2): abs ranks {0, 1, 3, 2} -> hero 2 is 4th (rank 3 -> u=-1.2), rel {3,2,0,1}
+    std::vector<std::uint8_t> h_rk_abs = {1, 0, 2, 3, 3, 0, 2, 1, 0, 1, 3, 2, 0, 1, 2, 3};
 
-    std::uint16_t *d_tok = nullptr, *d_ptok = nullptr, *d_rtok = nullptr, *d_otok = nullptr;
-    std::int8_t *d_desc = nullptr, *d_pdesc = nullptr, *d_rdesc = nullptr, *d_odesc = nullptr;
-    std::uint32_t *d_off = nullptr, *d_seen = nullptr, *d_cur = nullptr, *d_gv = nullptr,
-                  *d_ooff = nullptr;
+    std::uint16_t *d_tok = nullptr, *d_ptok = nullptr, *d_rtok = nullptr, *d_ctok = nullptr,
+                  *d_otok = nullptr;
+    std::int8_t *d_desc = nullptr, *d_pdesc = nullptr, *d_rdesc = nullptr, *d_cdesc = nullptr,
+                *d_odesc = nullptr;
+    std::uint32_t *d_off = nullptr, *d_cur = nullptr, *d_ccur = nullptr, *d_gv = nullptr,
+                  *d_ovf = nullptr, *d_ooff = nullptr;
     std::uint8_t *d_lc = nullptr, *d_ch = nullptr, *d_cw = nullptr, *d_pseat = nullptr,
-                 *d_punif = nullptr, *d_pval = nullptr, *d_done = nullptr, *d_rkabs = nullptr,
-                 *d_rrk = nullptr, *d_runif = nullptr, *d_olc = nullptr, *d_ork = nullptr;
-    float *d_lp = nullptr, *d_qp = nullptr, *d_pkey = nullptr, *d_ru = nullptr, *d_oqt = nullptr,
+                 *d_done = nullptr, *d_rkabs = nullptr, *d_rrk = nullptr, *d_crk = nullptr,
+                 *d_olc = nullptr, *d_ork = nullptr;
+    float *d_lp = nullptr, *d_qp = nullptr, *d_lam = nullptr, *d_plam = nullptr, *d_rlam = nullptr,
+          *d_clam = nullptr, *d_olam = nullptr, *d_ru = nullptr, *d_cu = nullptr, *d_oqt = nullptr,
           *d_oqm = nullptr, *d_oqrk4 = nullptr;
+    int *d_phead = nullptr, *d_pnext = nullptr, *d_fstack = nullptr, *d_ftop = nullptr;
     mahcu::LaneRolloutMeta* d_meta = nullptr;
 
     auto mal = [](auto*& p, std::size_t n) {
@@ -2382,40 +2391,53 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
         ASSERT_EQ(cudaMemset(p, 0, n * sizeof(*p)), cudaSuccess);
     };
     mal(d_tok, h_tok.size());
-    mal(d_ptok, bs * 4056U);
+    mal(d_ptok, static_cast<std::size_t>(pend_cap) * 4056U);
     mal(d_rtok, static_cast<std::size_t>(cap) * 4056U);
+    mal(d_ctok, static_cast<std::size_t>(calib_cap) * 4056U);
     mal(d_otok, static_cast<std::size_t>(batch_tv) * 4056U);
     mal(d_desc, h_desc.size());
-    mal(d_pdesc, bs * 16U);
+    mal(d_pdesc, static_cast<std::size_t>(pend_cap) * 16U);
     mal(d_rdesc, static_cast<std::size_t>(cap) * 16U);
+    mal(d_cdesc, static_cast<std::size_t>(calib_cap) * 16U);
     mal(d_odesc, static_cast<std::size_t>(batch_tv) * 16U);
     mal(d_off, B);
-    mal(d_seen, B);
     mal(d_cur, 1U);
+    mal(d_ccur, 1U);
     mal(d_gv, 1U);
+    mal(d_ovf, 1U);
     mal(d_ooff, batch_tv);
     mal(d_lc, B);
     mal(d_ch, B);
     mal(d_cw, B);
-    mal(d_pseat, bs);
-    mal(d_punif, bs);
-    mal(d_pval, bs);
+    mal(d_pseat, pend_cap);
     mal(d_done, B);
     mal(d_rkabs, B * 4U);
     mal(d_rrk, static_cast<std::size_t>(cap) * 4U);
-    mal(d_runif, cap);
+    mal(d_crk, static_cast<std::size_t>(calib_cap) * 4U);
     mal(d_olc, batch_tv);
     mal(d_ork, batch_tv * 4U);
     mal(d_lp, h_lp.size());
     mal(d_qp, h_qp.size());
-    mal(d_pkey, bs);
+    mal(d_lam, B);
+    mal(d_plam, pend_cap);
+    mal(d_rlam, cap);
+    mal(d_clam, calib_cap);
+    mal(d_olam, batch_tv);
     mal(d_ru, cap);
+    mal(d_cu, calib_cap);
     mal(d_oqt, batch_tv);
     mal(d_oqm, batch_tv);
     mal(d_oqrk4, batch_tv * 4U);
+    mal(d_phead, B);
+    mal(d_pnext, pend_cap);
+    mal(d_fstack, pend_cap);
+    mal(d_ftop, 1U);
     mal(d_meta, B);
 
-    std::vector<float> init_k(bs, 1.0e30F);
+    std::vector<int> init_head(B, -1);
+    std::vector<int> init_next(pend_cap, -1);
+    std::vector<int> init_stack(pend_cap, 0);
+    std::iota(init_stack.begin(), init_stack.end(), 0);
     ASSERT_EQ(
         cudaMemcpy(d_tok, h_tok.data(), h_tok.size() * 2U, cudaMemcpyHostToDevice),
         cudaSuccess
@@ -2430,6 +2452,7 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
     ASSERT_EQ(cudaMemcpy(d_cw, h_cw.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(d_lp, h_lp.data(), h_lp.size() * 4U, cudaMemcpyHostToDevice), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(d_qp, h_qp.data(), h_qp.size() * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_lam, h_lam.data(), B * 4U, cudaMemcpyHostToDevice), cudaSuccess);
     ASSERT_EQ(
         cudaMemcpy(
             d_meta,
@@ -2439,70 +2462,136 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
         ),
         cudaSuccess
     );
-    ASSERT_EQ(cudaMemcpy(d_pkey, init_k.data(), bs * 4U, cudaMemcpyHostToDevice), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(d_done, h_done.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(d_rkabs, h_rk_abs.data(), B * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_phead, init_head.data(), B * sizeof(int), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_pnext, init_next.data(), pend_cap * sizeof(int), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_fstack, init_stack.data(), pend_cap * sizeof(int), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_ftop, &pend_cap, sizeof(int), cudaMemcpyHostToDevice), cudaSuccess);
 
-    // Step 1: Capture step into slot 0 (uniform) + 1 priority slot -> 2 valid slots per lane!
-    launch_v72_tv_capture_step(
-        {d_tok,   nullptr, nullptr,  d_desc,  d_off,
-         d_lc,    d_ch,    d_cw,     d_lp,    d_qp,
-         d_meta,  d_ptok,  nullptr,  nullptr, d_pdesc,
-         d_pseat, d_punif, d_pval,   d_pkey,  d_seen,
-         B,       S,       72941ULL, 1ULL,    make_v72_rng_stream(V72RngDomain::TvCapture, 0, 0)},
-        nullptr
-    );
-    // Step 2: Commit completed lanes 1 & 2 (2 slots each => exact 4 verified ring entries!)
-    launch_v72_tv_commit_completed(
-        {d_done,  d_rkabs, d_ptok,  nullptr, nullptr,
-         d_pdesc, d_pseat, d_punif, d_pval,  d_pkey,
-         d_seen,  d_rtok,  nullptr, nullptr, d_rdesc,
-         d_rrk,   d_ru,    d_runif, d_cur,   d_gv,
-         B,       S,       cap,     8.5F,    V72UtilityMode::ArenaPlackettLuce},
-        nullptr
-    );
-    std::uint32_t h_cur = 0U, h_gv = 0U;
-    std::vector<std::uint8_t> h_pval_post(bs, 0U);
+    // Step 1: Deterministic p=1.0 Bernoulli capture twice per lane -> 2 slots per lane (8 total)!
+    for (std::uint64_t step = 1ULL; step <= 2ULL; ++step) {
+        RlTvCaptureArgs ca{};
+        ca.tok_priv_b = d_tok;
+        ca.desc_compact_c = d_desc;
+        ca.offsets_b = d_off;
+        ca.lc_b = d_lc;
+        ca.chosen_idx_b = d_ch;
+        ca.cat_win_b = d_cw;
+        ca.beh_logp_c = d_lp;
+        ca.q_priv_c = d_qp;
+        ca.meta_pre_b = d_meta;
+        ca.lane_lambda_b = d_lam;
+        ca.pend_tok_priv = d_ptok;
+        ca.pend_desc16 = d_pdesc;
+        ca.pend_seat = d_pseat;
+        ca.pend_lambda = d_plam;
+        ca.pend_head = d_phead;
+        ca.pend_next = d_pnext;
+        ca.free_stack = d_fstack;
+        ca.d_free_top = d_ftop;
+        ca.d_pend_overflow = d_ovf;
+        ca.games = B;
+        ca.pend_cap = pend_cap;
+        ca.c_tv = 1.0F;
+        ca.p_calib = 1.0F;
+        ca.default_lambda = 8.5F;
+        ca.rng_seed = 72941ULL;
+        ca.rng_step = step;
+        ca.rng_stream_id = make_v72_rng_stream(V72RngDomain::TvCapture, 0, 0);
+        launch_v72_tv_capture_step(ca, nullptr);
+    }
+
+    // Step 2: Commit completed lanes 0 (calib: 2 entries) and 1,2 (train: 4 entries)!
+    RlTvCommitArgs com{};
+    com.term_done_b = d_done;
+    com.term_rank4_abs_b = d_rkabs;
+    com.pend_tok_priv = d_ptok;
+    com.pend_desc16 = d_pdesc;
+    com.pend_seat = d_pseat;
+    com.pend_lambda = d_plam;
+    com.pend_head = d_phead;
+    com.pend_next = d_pnext;
+    com.free_stack = d_fstack;
+    com.d_free_top = d_ftop;
+    com.ring_tok_priv = d_rtok;
+    com.ring_desc16 = d_rdesc;
+    com.ring_rank4_rel = d_rrk;
+    com.ring_hero_u = d_ru;
+    com.ring_lambda = d_rlam;
+    com.ring_write_cursor = d_cur;
+    com.calib_tok_priv = d_ctok;
+    com.calib_desc16 = d_cdesc;
+    com.calib_rank4_rel = d_crk;
+    com.calib_hero_u = d_cu;
+    com.calib_lambda = d_clam;
+    com.calib_write_cursor = d_ccur;
+    com.gen_verified_cnt = d_gv;
+    com.games = B;
+    com.pend_cap = pend_cap;
+    com.ring_cap = cap;
+    com.calib_cap = calib_cap;
+    com.uma_lambda = 8.5F;
+    com.utility_mode = V72UtilityMode::ArenaPlackettLuce;
+    com.has_multi_lambda = false;
+    launch_v72_tv_commit_completed(com, nullptr);
+
+    std::uint32_t h_cur = 0U, h_ccur = 0U, h_gv = 0U, h_ovf = 0U;
+    int h_ftop = 0;
+    std::vector<int> h_phead_post(B, -1);
     ASSERT_EQ(cudaMemcpy(&h_cur, d_cur, 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(&h_ccur, d_ccur, 4U, cudaMemcpyDeviceToHost), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(&h_gv, d_gv, 4U, cudaMemcpyDeviceToHost), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(h_pval_post.data(), d_pval, bs, cudaMemcpyDeviceToHost), cudaSuccess);
-    EXPECT_EQ(h_cur, 4U);
-    EXPECT_EQ(h_gv, 4U);
-    // Lanes 0 & 3 NOT done -> pending slots still valid; lanes 1 & 2 done -> pending slots cleared!
-    EXPECT_EQ(h_pval_post[0 * S + 0], 1U);
-    EXPECT_EQ(h_pval_post[1 * S + 0], 0U);
-    EXPECT_EQ(h_pval_post[2 * S + 0], 0U);
-    EXPECT_EQ(h_pval_post[3 * S + 0], 1U);
-
-    // Step 3: Gather minibatch and verify exact ground-truth one-hot rank4 & Arena PL utility!
-    launch_v72_tv_gather_minibatch(
-        {d_rtok,
-         nullptr,
-         nullptr,
-         d_rdesc,
-         d_rrk,
-         d_ru,
-         d_otok,
-         nullptr,
-         nullptr,
-         d_odesc,
-         d_ooff,
-         d_olc,
-         d_ork,
-         d_oqt,
-         d_oqm,
-         d_oqrk4,
-         d_runif,
-         nullptr,
-         false,
-         batch_tv,
-         static_cast<int>(h_cur),
-         cap,
-         72941ULL,
-         2ULL,
-         make_v72_rng_stream(V72RngDomain::TvGather, 0, 0)},
-        nullptr
+    ASSERT_EQ(cudaMemcpy(&h_ovf, d_ovf, 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(&h_ftop, d_ftop, sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(h_phead_post.data(), d_phead, B * sizeof(int), cudaMemcpyDeviceToHost),
+        cudaSuccess
     );
+    EXPECT_EQ(h_cur, 4U);  // lanes 1 & 2 (2 each) ONLY
+    EXPECT_EQ(h_ccur, 2U);  // held-out lane 0 (2 entries) ONLY -> 0.00% leakage!
+    EXPECT_EQ(h_gv, 6U);
+    EXPECT_EQ(h_ovf, 0U);
+    EXPECT_EQ(h_ftop, pend_cap - 2);  // 6 freed back, 2 still pending on lane 3!
+    EXPECT_EQ(h_phead_post[0], -1);
+    EXPECT_EQ(h_phead_post[1], -1);
+    EXPECT_EQ(h_phead_post[2], -1);
+    EXPECT_GE(h_phead_post[3], 0);
+
+    // Step 3: Direct O(1) gather from train_ring and verify exact ground-truth one-hot rank4 & PL u!
+    RlTvGatherArgs ga{};
+    ga.ring_tok_priv = d_rtok;
+    ga.ring_desc16 = d_rdesc;
+    ga.ring_rank4_rel = d_rrk;
+    ga.ring_hero_u = d_ru;
+    ga.ring_lambda = d_rlam;
+    ga.out_tok_priv = d_otok;
+    ga.out_desc16 = d_odesc;
+    ga.out_offsets = d_ooff;
+    ga.out_lc = d_olc;
+    ga.out_rank4_hard = d_ork;
+    ga.out_q_tgt = d_oqt;
+    ga.out_q_mask = d_oqm;
+    ga.out_q_rk4_soft = d_oqrk4;
+    ga.out_lambda = d_olam;
+    ga.batch_tv = batch_tv;
+    ga.filled_verified = static_cast<int>(h_cur);
+    ga.ring_cap = cap;
+    ga.default_lambda = 8.5F;
+    ga.rng_seed = 72941ULL;
+    ga.rng_step = 3ULL;
+    ga.rng_stream_id = make_v72_rng_stream(V72RngDomain::TvGather, 0, 0);
+    launch_v72_tv_gather_minibatch(ga, nullptr);
+
     std::vector<std::uint16_t> h_otok(static_cast<std::size_t>(batch_tv) * 4056U);
     std::vector<std::int8_t> h_odesc(static_cast<std::size_t>(batch_tv) * 16U);
     std::vector<std::uint32_t> h_ooff(batch_tv);
@@ -2535,7 +2624,7 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
         EXPECT_EQ(h_olc[iu], 1U);
         EXPECT_FLOAT_EQ(h_oqm[iu], 1.0F);
         const std::uint16_t tag = h_otok[iu * 4056U];
-        ASSERT_TRUE(tag == 101U || tag == 102U);
+        ASSERT_TRUE(tag == 101U || tag == 102U);  // NEVER held-out lane 0 (100)!
         if (tag == 101U) {
             EXPECT_EQ(h_odesc[iu * 16U], 21);
             EXPECT_NEAR(h_oqt[iu], 1.0F, 1.0e-6F);
@@ -2557,38 +2646,66 @@ TEST(V72Rl, TerminalVerifiedRingExactCaptureCommitAndGather) {
         }
     }
 
+    // Step 4: Verify calib_ring holds ONLY held-out lane 0 (tag 100, Arena PL 2nd = +0.6)!
+    ga.ring_tok_priv = d_ctok;
+    ga.ring_desc16 = d_cdesc;
+    ga.ring_rank4_rel = d_crk;
+    ga.ring_hero_u = d_cu;
+    ga.ring_lambda = d_clam;
+    ga.batch_tv = 2;
+    ga.filled_verified = static_cast<int>(h_ccur);
+    ga.ring_cap = calib_cap;
+    launch_v72_tv_gather_minibatch(ga, nullptr);
+    ASSERT_EQ(
+        cudaMemcpy(h_otok.data(), d_otok, 2U * 4056U * 2U, cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(h_oqt.data(), d_oqt, 2U * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(h_otok[0], 100U);
+    EXPECT_NEAR(h_oqt[0], 0.6F, 1.0e-6F);
+
     (void)cudaFree(d_tok);
     (void)cudaFree(d_ptok);
     (void)cudaFree(d_rtok);
+    (void)cudaFree(d_ctok);
     (void)cudaFree(d_otok);
     (void)cudaFree(d_desc);
     (void)cudaFree(d_pdesc);
     (void)cudaFree(d_rdesc);
+    (void)cudaFree(d_cdesc);
     (void)cudaFree(d_odesc);
     (void)cudaFree(d_off);
-    (void)cudaFree(d_seen);
     (void)cudaFree(d_cur);
+    (void)cudaFree(d_ccur);
     (void)cudaFree(d_gv);
+    (void)cudaFree(d_ovf);
     (void)cudaFree(d_ooff);
     (void)cudaFree(d_lc);
     (void)cudaFree(d_ch);
     (void)cudaFree(d_cw);
     (void)cudaFree(d_pseat);
-    (void)cudaFree(d_punif);
-    (void)cudaFree(d_pval);
     (void)cudaFree(d_done);
     (void)cudaFree(d_rkabs);
     (void)cudaFree(d_rrk);
-    (void)cudaFree(d_runif);
+    (void)cudaFree(d_crk);
     (void)cudaFree(d_olc);
     (void)cudaFree(d_ork);
     (void)cudaFree(d_lp);
     (void)cudaFree(d_qp);
-    (void)cudaFree(d_pkey);
+    (void)cudaFree(d_lam);
+    (void)cudaFree(d_plam);
+    (void)cudaFree(d_rlam);
+    (void)cudaFree(d_clam);
+    (void)cudaFree(d_olam);
     (void)cudaFree(d_ru);
+    (void)cudaFree(d_cu);
     (void)cudaFree(d_oqt);
     (void)cudaFree(d_oqm);
     (void)cudaFree(d_oqrk4);
+    (void)cudaFree(d_phead);
+    (void)cudaFree(d_pnext);
+    (void)cudaFree(d_fstack);
+    (void)cudaFree(d_ftop);
     (void)cudaFree(d_meta);
 }
 
@@ -3135,7 +3252,8 @@ TEST(V72Rl, AllActionsLiveVpiKubaBaselineAndAdaptiveCstarMath) {
         AllActionsQPrivConfig c0{};
         c0.batch = 1;
         c0.alpha_q = 0.0F;
-        c0.dr_control_variate = true;
+        c0.dr_control_variate = false;
+        c0.is_on_policy_ep0 = true;
         launch_v72_all_actions_qpriv_loss(
             c0,
             {d_off,
@@ -3506,6 +3624,1676 @@ TEST(V72Rl, UnifiedTruncationHeadAndGradSnrBenchSmoke) {
     EXPECT_TRUE(std::isfinite(s.bench_snr_b));
     EXPECT_TRUE(std::isfinite(s.bench_snr_per_sec));
     EXPECT_LT(s.max_ep0_init_kl, 1.0e-4F);
+}
+
+TEST(V72Rl, AivatInRlZeroMeanAndActorOnlyTargets) {
+    using namespace hydra3::v72;
+    using Sz = std::size_t;
+
+    // Part A: Actor-only GAE isolation (PrivQ targets bit-identical) + lagged ridge recovery.
+    constexpr int T = 16;
+    constexpr int B = 64;
+    constexpr Sz tb = static_cast<Sz>(T) * static_cast<Sz>(B);
+    std::mt19937 rng(72038U);
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+
+    std::vector<std::uint8_t> h_act(tb, 0U);
+    std::vector<std::uint8_t> h_valid(tb, 1U);
+    std::vector<std::uint8_t> h_term(tb, 0U);
+    std::vector<std::uint8_t> h_kyoku(tb, 0U);
+    std::vector<std::uint8_t> h_trk4(tb * 4U, 0U);
+    std::vector<float> h_rew4(tb * 4U, 0.0F);
+    std::vector<float> h_ds4(tb * 4U, 0.0F);
+    std::vector<float> h_vexp(tb, 0.0F);
+    std::vector<float> h_qch(tb, 0.0F);
+    std::vector<float> h_boot_rk4(static_cast<Sz>(B) * 16U, 0.25F);
+    std::vector<float> h_dch(tb * 4U * static_cast<Sz>(kV72AivatChannels), 0.0F);
+    std::vector<float> h_cv4(tb * 4U, 0.0F);
+
+    constexpr float w_true = 0.5F;
+    for (int t = 0; t < T; ++t) {
+        for (int g = 0; g < B; ++g) {
+            const Sz idx = static_cast<Sz>(t) * static_cast<Sz>(B) + static_cast<Sz>(g);
+            h_act[idx] = static_cast<std::uint8_t>((t + g) & 3);
+            h_term[idx] = (t == 7 && (g & 1) == 0) ? 1U : 0U;
+            h_kyoku[idx] = (t == 7 || t == 15) ? 1U : 0U;
+            h_vexp[idx] = 0.1F * nd(rng);
+            h_qch[idx] = h_vexp[idx] + 0.05F * nd(rng);
+            for (int p = 0; p < 4; ++p) {
+                h_trk4[idx * 4U + static_cast<Sz>(p)] = static_cast<std::uint8_t>((p + g) & 3);
+                h_ds4[idx * 4U + static_cast<Sz>(p)] = 100.0F * nd(rng);
+                const float x7 = nd(rng);
+                const float x18 = nd(rng);
+                const float x19 = nd(rng);
+                const Sz base =
+                    (idx * 4U + static_cast<Sz>(p)) * static_cast<Sz>(kV72AivatChannels);
+                h_dch[base + 7U] = x7;
+                h_dch[base + 18U] = x18;
+                h_dch[base + 19U] = x19;
+                // Reward contains luck = -w_true * (x7 + x18 + x19) + tiny independent noise
+                // so adding cv = +w_true * (x7 + x18 + x19) cancels chance variance cleanly!
+                h_rew4[idx * 4U + static_cast<Sz>(p)] =
+                    -w_true * (x7 + x18 + x19) + 0.05F * nd(rng);
+                h_cv4[idx * 4U + static_cast<Sz>(p)] = w_true * (x7 + x18 + x19);
+            }
+        }
+    }
+
+    auto dev_alloc_copy = [](const auto& hv) {
+        using Elem = typename std::decay_t<decltype(hv)>::value_type;
+        Elem* p = nullptr;
+        EXPECT_EQ(cudaMalloc(&p, hv.size() * sizeof(Elem)), cudaSuccess);
+        EXPECT_EQ(
+            cudaMemcpy(p, hv.data(), hv.size() * sizeof(Elem), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        return p;
+    };
+    auto* d_act = dev_alloc_copy(h_act);
+    auto* d_valid = dev_alloc_copy(h_valid);
+    auto* d_term = dev_alloc_copy(h_term);
+    auto* d_kyoku = dev_alloc_copy(h_kyoku);
+    auto* d_trk4 = dev_alloc_copy(h_trk4);
+    auto* d_rew4 = dev_alloc_copy(h_rew4);
+    auto* d_ds4 = dev_alloc_copy(h_ds4);
+    auto* d_vexp = dev_alloc_copy(h_vexp);
+    auto* d_qch = dev_alloc_copy(h_qch);
+    auto* d_boot_rk4 = dev_alloc_copy(h_boot_rk4);
+    auto* d_dch = dev_alloc_copy(h_dch);
+    auto* d_cv4 = dev_alloc_copy(h_cv4);
+
+    float *d_adv_base = nullptr, *d_ret_base = nullptr, *d_rk4_base = nullptr;
+    float *d_hlg_base = nullptr, *d_hlgm_base = nullptr;
+    float *d_adv_cv = nullptr, *d_ret_cv = nullptr, *d_rk4_cv = nullptr;
+    float *d_hlg_cv = nullptr, *d_hlgm_cv = nullptr;
+    float* d_w_cur = nullptr;
+    double* d_gram = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_adv_base, tb * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ret_base, tb * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_rk4_base, tb * 16U * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hlg_base, tb * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hlgm_base, tb * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_adv_cv, tb * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ret_cv, tb * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_rk4_cv, tb * 16U * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hlg_cv, tb * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hlgm_cv, tb * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(
+        cudaMalloc(&d_w_cur, static_cast<Sz>(kV72AivatChannels) * sizeof(float)),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMalloc(&d_gram, static_cast<Sz>(kV72AivatGramDoubles) * sizeof(double)),
+        cudaSuccess
+    );
+    float h_w_cur[kV72AivatChannels]{};
+    h_w_cur[7] = w_true;
+    h_w_cur[18] = w_true;
+    h_w_cur[19] = w_true;
+    ASSERT_EQ(cudaMemcpy(d_w_cur, h_w_cur, sizeof(h_w_cur), cudaMemcpyHostToDevice), cudaSuccess);
+
+    const RlSeatGaeV72Config gcfg{T, B, 1.0F, 0.95F, 8.5F, V72UtilityMode::TenhouUma, true, false};
+    launch_v72_gae_4seat_semimdp(
+        gcfg,
+        {d_act,      d_valid, d_rew4,     d_ds4,      d_term,     d_kyoku,    d_trk4,      d_vexp,
+         d_boot_rk4, nullptr, d_adv_base, d_ret_base, d_rk4_base, d_hlg_base, d_hlgm_base, d_qch,
+         nullptr,    nullptr, nullptr,    nullptr,    nullptr,    nullptr},
+        nullptr
+    );
+    launch_v72_gae_4seat_semimdp(
+        gcfg,
+        {d_act,      d_valid, d_rew4,   d_ds4,    d_term,   d_kyoku,  d_trk4,    d_vexp,
+         d_boot_rk4, nullptr, d_adv_cv, d_ret_cv, d_rk4_cv, d_hlg_cv, d_hlgm_cv, d_qch,
+         nullptr,    nullptr, nullptr,  nullptr,  d_cv4,    nullptr},
+        nullptr
+    );
+    ASSERT_EQ(
+        cudaMemset(d_gram, 0, static_cast<Sz>(kV72AivatGramDoubles) * sizeof(double)),
+        cudaSuccess
+    );
+    launch_v72_aivat_rl_accum_gram(
+        {d_act, d_valid, d_term, nullptr, d_dch, d_adv_cv, d_w_cur, d_gram, T, B, 1.0F, 0.95F},
+        nullptr
+    );
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<float> adv_b(tb), ret_b(tb), rk4_b(tb * 16U), hlg_b(tb), hlgm_b(tb);
+    std::vector<float> adv_c(tb), ret_c(tb), rk4_c(tb * 16U), hlg_c(tb), hlgm_c(tb);
+    double h_gram[kV72AivatGramDoubles]{};
+    ASSERT_EQ(
+        cudaMemcpy(adv_b.data(), d_adv_base, tb * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(ret_b.data(), d_ret_base, tb * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(rk4_b.data(), d_rk4_base, tb * 16U * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(hlg_b.data(), d_hlg_base, tb * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(hlgm_b.data(), d_hlgm_base, tb * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(adv_c.data(), d_adv_cv, tb * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(ret_c.data(), d_ret_cv, tb * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(rk4_c.data(), d_rk4_cv, tb * 16U * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(hlg_c.data(), d_hlg_cv, tb * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(hlgm_c.data(), d_hlgm_cv, tb * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(h_gram, d_gram, sizeof(h_gram), cudaMemcpyDeviceToHost), cudaSuccess);
+
+    // Verify PrivQ targets are 100% BIT-IDENTICAL while actor advantage variance shrinks sharply!
+    double var_b = 0.0;
+    double var_c = 0.0;
+    for (Sz i = 0; i < tb; ++i) {
+        EXPECT_EQ(ret_c[i], ret_b[i]);
+        EXPECT_EQ(hlg_c[i], hlg_b[i]);
+        EXPECT_EQ(hlgm_c[i], hlgm_b[i]);
+        var_b += static_cast<double>(adv_b[i]) * static_cast<double>(adv_b[i]);
+        var_c += static_cast<double>(adv_c[i]) * static_cast<double>(adv_c[i]);
+    }
+    for (Sz i = 0; i < tb * 16U; ++i) {
+        EXPECT_EQ(rk4_c[i], rk4_b[i]);
+    }
+    EXPECT_LT(var_c, 0.25 * var_b);
+
+    float w_fit[kV72AivatChannels]{};
+    const float w_l2 = v72_solve_aivat_ridge_20(h_gram, w_fit, 1.0F);
+    EXPECT_GT(w_l2, 0.5F);
+    EXPECT_NEAR(w_fit[7], w_true, 0.06F);
+    EXPECT_NEAR(w_fit[18], w_true, 0.06F);
+    EXPECT_NEAR(w_fit[19], w_true, 0.06F);
+    EXPECT_FLOAT_EQ(w_fit[0], 0.0F);
+
+    (void)cudaFree(d_act);
+    (void)cudaFree(d_valid);
+    (void)cudaFree(d_term);
+    (void)cudaFree(d_kyoku);
+    (void)cudaFree(d_trk4);
+    (void)cudaFree(d_rew4);
+    (void)cudaFree(d_ds4);
+    (void)cudaFree(d_vexp);
+    (void)cudaFree(d_qch);
+    (void)cudaFree(d_boot_rk4);
+    (void)cudaFree(d_dch);
+    (void)cudaFree(d_cv4);
+    (void)cudaFree(d_adv_base);
+    (void)cudaFree(d_ret_base);
+    (void)cudaFree(d_rk4_base);
+    (void)cudaFree(d_hlg_base);
+    (void)cudaFree(d_hlgm_base);
+    (void)cudaFree(d_adv_cv);
+    (void)cudaFree(d_ret_cv);
+    (void)cudaFree(d_rk4_cv);
+    (void)cudaFree(d_hlg_cv);
+    (void)cudaFree(d_hlgm_cv);
+    (void)cudaFree(d_w_cur);
+    (void)cudaFree(d_gram);
+
+    // Part B: Live 4-seat MahCu Tier-0++ AIVAT reset-sync & zero-mean check across simulated turns.
+    {
+        mahcu::TableSet tbl{};
+        std::string err;
+        ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, tbl, err)) << err;
+        mahcu::EngineConfig ecfg{};
+        ecfg.fused_riichi = true;
+        constexpr int MB = 256;
+        constexpr int kSteps = 96;
+        mahcu::CudaBatch batch(tbl.view, ecfg, MB, 720381ULL, false);
+        batch.reset_with_epoch_async(720381ULL, nullptr);
+
+        mahcu::AivatLaneState* d_av = nullptr;
+        float* d_step_ch = nullptr;
+        std::int32_t* d_actions = nullptr;
+        ASSERT_EQ(
+            cudaMalloc(&d_av, static_cast<Sz>(4 * MB) * sizeof(mahcu::AivatLaneState)),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMalloc(&d_step_ch, static_cast<Sz>(4 * MB * kV72AivatChannels) * sizeof(float)),
+            cudaSuccess
+        );
+        ASSERT_EQ(cudaMalloc(&d_actions, static_cast<Sz>(MB) * sizeof(std::int32_t)), cudaSuccess);
+
+        // Sync immediately after reset: post-step observe BEFORE any action MUST emit exact 0.0!
+        mahcu::aivat_rl_sync_reset_lanes_async(batch, d_av, nullptr, nullptr);
+        for (int s = 0; s < 4; ++s) {
+            batch.aivat_observe_post_step_async(d_av + static_cast<Sz>(s * MB), nullptr);
+        }
+        mahcu::aivat_rl_extract_step_delta_async(
+            {d_av, nullptr, d_step_ch, nullptr, nullptr, MB},
+            nullptr
+        );
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        std::vector<float> h_step_ch(static_cast<Sz>(4 * MB * kV72AivatChannels), 0.0F);
+        ASSERT_EQ(
+            cudaMemcpy(
+                h_step_ch.data(),
+                d_step_ch,
+                h_step_ch.size() * sizeof(float),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        for (float v : h_step_ch) {
+            EXPECT_FLOAT_EQ(v, 0.0F);
+        }
+
+        // Roll 96 ticks across 256 independent games with a deterministic varied legal policy
+        // (exercising draws, discards, melds, kans, riichi, and real inter-kyoku deals). Evaluate
+        // exact independent-game cluster standard errors (both all-4-seats combined and seat-0
+        // individually), because opponent-draw channels replicate each draw across all 3
+        // non-acting seats (+1.0 within-tick seat correlation, which naive IID SE underestimates
+        // by sqrt(3) and collapses to sqrt(k_draws) when a rare shanten tier fires in only 1 game).
+        std::vector<mahcu::u8> h_masks(static_cast<Sz>(MB * mahcu::kMaxActions), 0U);
+        std::vector<std::int32_t> h_acts(static_cast<Sz>(MB), 0);
+        std::vector<mahcu::u8> h_term_b(static_cast<Sz>(MB), 0U);
+        std::uint8_t* d_term_b = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_term_b, static_cast<Sz>(MB)), cudaSuccess);
+        std::vector<std::vector<double>> game_sum_all(
+            static_cast<Sz>(kV72AivatChannels),
+            std::vector<double>(static_cast<Sz>(MB), 0.0)
+        );
+        std::vector<std::vector<double>> game_sum_s0(
+            static_cast<Sz>(kV72AivatChannels),
+            std::vector<double>(static_cast<Sz>(MB), 0.0)
+        );
+        std::vector<double> ch_abs_sum(static_cast<Sz>(kV72AivatChannels), 0.0);
+        std::mt19937_64 pol_rng(720381ULL ^ 0x5A5A5A5AULL);
+        int deal_events = 0;
+        for (int step = 0; step < kSteps; ++step) {
+            batch.download_legal_masks(h_masks.data());
+            for (int g = 0; g < MB; ++g) {
+                const mahcu::u8* mk = h_masks.data() + static_cast<Sz>(g * mahcu::kMaxActions);
+                int chosen = mahcu::kActionDummy;
+                if (mk[mahcu::kActionTsumo] != 0U) {
+                    chosen = mahcu::kActionTsumo;
+                } else if (mk[mahcu::kActionRon] != 0U) {
+                    chosen = mahcu::kActionRon;
+                } else if (mk[mahcu::kActionRiichi] != 0U) {
+                    chosen = mahcu::kActionRiichi;
+                } else {
+                    int legal[mahcu::kMaxActions];
+                    int n_leg = 0;
+                    for (int a = 0; a < mahcu::kMaxActions; ++a) {
+                        if (mk[a] != 0U && a != mahcu::kActionKyuushu) {
+                            legal[n_leg++] = a;
+                        }
+                    }
+                    if (n_leg == 0) {
+                        for (int a = 0; a < mahcu::kMaxActions; ++a) {
+                            if (mk[a] != 0U) {
+                                legal[n_leg++] = a;
+                            }
+                        }
+                    }
+                    chosen = (n_leg > 0)
+                        ? legal[static_cast<int>(pol_rng() % static_cast<std::uint64_t>(n_leg))]
+                        : mahcu::kActionDummy;
+                }
+                h_acts[static_cast<Sz>(g)] = chosen;
+            }
+            ASSERT_EQ(
+                cudaMemcpy(
+                    d_actions,
+                    h_acts.data(),
+                    h_acts.size() * sizeof(std::int32_t),
+                    cudaMemcpyHostToDevice
+                ),
+                cudaSuccess
+            );
+            for (int s = 0; s < 4; ++s) {
+                auto* av_s = d_av + static_cast<Sz>(s * MB);
+                batch.aivat_pre_action_ura_async(d_actions, av_s, nullptr);
+            }
+            batch.step_cohort_async(d_actions, nullptr, false);
+            for (int s = 0; s < 4; ++s) {
+                batch.aivat_observe_post_step_async(d_av + static_cast<Sz>(s * MB), nullptr);
+            }
+            mahcu::aivat_rl_extract_step_delta_async(
+                {d_av, nullptr, d_step_ch, nullptr, nullptr, MB},
+                nullptr
+            );
+            batch.download_terminated(h_term_b.data());
+            ASSERT_EQ(
+                cudaMemcpy(d_term_b, h_term_b.data(), static_cast<Sz>(MB), cudaMemcpyHostToDevice),
+                cudaSuccess
+            );
+            batch.reset_done_lanes_async(
+                static_cast<std::uint64_t>(720381ULL) + static_cast<std::uint64_t>(step + 1),
+                nullptr
+            );
+            mahcu::aivat_rl_sync_reset_lanes_async(batch, d_av, d_term_b, nullptr);
+            ASSERT_EQ(
+                cudaMemcpy(
+                    h_step_ch.data(),
+                    d_step_ch,
+                    h_step_ch.size() * sizeof(float),
+                    cudaMemcpyDeviceToHost
+                ),
+                cudaSuccess
+            );
+            for (int g = 0; g < MB; ++g) {
+                bool any_deal = false;
+                for (int s = 0; s < 4; ++s) {
+                    const Sz base = static_cast<Sz>((g * 4 + s) * kV72AivatChannels);
+                    if (h_step_ch[base + 18U] != 0.0F || h_step_ch[base + 19U] != 0.0F) {
+                        any_deal = true;
+                    }
+                    for (int c = 0; c < kV72AivatChannels; ++c) {
+                        const double v = static_cast<double>(h_step_ch[base + static_cast<Sz>(c)]);
+                        ASSERT_TRUE(std::isfinite(v));
+                        game_sum_all[static_cast<Sz>(c)][static_cast<Sz>(g)] += v;
+                        if (s == 0) {
+                            game_sum_s0[static_cast<Sz>(c)][static_cast<Sz>(g)] += v;
+                        }
+                        ch_abs_sum[static_cast<Sz>(c)] += std::fabs(v);
+                    }
+                }
+                if (any_deal) {
+                    ++deal_events;
+                }
+            }
+        }
+        EXPECT_GT(deal_events, 0);
+        int active_channels = 0;
+        double active_var_sum = 0.0;
+        const double n_games_d = static_cast<double>(MB);
+        auto check_cluster_zero_mean =
+            [&](const std::vector<double>& g_vals, int c, const char* tag) {
+                double sum = 0.0;
+                for (double x : g_vals) {
+                    sum += x;
+                }
+                const double mu = sum / n_games_d;
+                double ss = 0.0;
+                for (double x : g_vals) {
+                    const double d = x - mu;
+                    ss += d * d;
+                }
+                const double var = ss / static_cast<double>(MB - 1);
+                if (var > 1.0e-12) {
+                    const double se = std::sqrt(var / n_games_d);
+                    EXPECT_LT(std::fabs(mu), 4.5 * se + 1.0e-5)
+                        << "channel " << c << " (" << tag << ")";
+                }
+                return var;
+            };
+        for (int c = 0; c < kV72AivatChannels; ++c) {
+            if (ch_abs_sum[static_cast<Sz>(c)] > 0.0) {
+                ++active_channels;
+            }
+            active_var_sum += check_cluster_zero_mean(game_sum_all[static_cast<Sz>(c)], c, "all4");
+            (void)check_cluster_zero_mean(game_sum_s0[static_cast<Sz>(c)], c, "seat0");
+        }
+        EXPECT_GE(active_channels, 8);
+        EXPECT_GT(active_var_sum, 1.0e-3);
+
+        (void)cudaFree(d_av);
+        (void)cudaFree(d_step_ch);
+        (void)cudaFree(d_actions);
+        (void)cudaFree(d_term_b);
+    }
+
+    // Part C: End-to-end ppo-v72 smoke with aivat_in_rl=true.
+    V72RlConfig cfg{};
+    cfg.from_scratch = true;
+    cfg.init_actor_ckpt = "__scratch__";
+    cfg.arch = "fast12m";
+    cfg.critic_arch = "fast12m";
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.out_dir = test_util::tmp_path("v72_vr2_aivat_smoke");
+    cfg.gens = 2;
+    cfg.games = 8;
+    cfg.horizon = 8;
+    cfg.ppo_epochs = 1;
+    cfg.critic_epochs = 1;
+    cfg.minibatch_steps = 4;
+    cfg.dist_q_rank4 = true;
+    cfg.dr_control_variate = true;
+    cfg.aivat_in_rl = true;
+    cfg.seed = 72991ULL;
+    const V72RlSummary s = run_v72_stage2a_ppo(cfg);
+    EXPECT_EQ(s.gens_done, 2);
+    EXPECT_TRUE(std::isfinite(s.last_aivat_w_l2));
+    EXPECT_LT(s.max_ep0_init_kl, 1.0e-4F);
+}
+
+TEST(V72Rl, ImagDealInterKyokuCvExactDistributionAndZeroBias) {
+    using namespace hydra3::v72;
+    using Sz = std::size_t;
+
+    mahcu::TableSet tbl{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, tbl, err)) << err;
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+
+    // Part A: Capture real non-terminal kyoku boundaries & verify bit-exact metadata preservation
+    // and exact opening-deal invariants after imag_deal_reshuffle_async!
+    {
+        constexpr int SB = 128;
+        constexpr int kCap = 512;
+        mahcu::CudaBatch src_batch(tbl.view, ecfg, SB, 720401ULL, false);
+        mahcu::CudaBatch imag_batch(tbl.view, ecfg, kCap, 720402ULL, false);
+        src_batch.reset_with_epoch_async(720401ULL, nullptr);
+        imag_batch.reset_with_epoch_async(720402ULL, nullptr);
+
+        std::int32_t* d_acts = nullptr;
+        std::uint8_t *d_valid = nullptr, *d_kd = nullptr, *d_td = nullptr, *d_dealer = nullptr;
+        int *d_kd_t = nullptr, *d_kd_g = nullptr;
+        U32* d_kd_cnt = nullptr;
+        mahcu::LaneRolloutMeta *d_mpre = nullptr, *d_mpost = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_acts, static_cast<Sz>(SB) * sizeof(std::int32_t)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_valid, static_cast<Sz>(SB)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_kd, static_cast<Sz>(SB)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_td, static_cast<Sz>(SB)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_dealer, static_cast<Sz>(kCap)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_kd_t, static_cast<Sz>(kCap) * sizeof(int)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_kd_g, static_cast<Sz>(kCap) * sizeof(int)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_kd_cnt, sizeof(U32)), cudaSuccess);
+        ASSERT_EQ(
+            cudaMalloc(&d_mpre, static_cast<Sz>(SB) * sizeof(mahcu::LaneRolloutMeta)),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMalloc(&d_mpost, static_cast<Sz>(SB) * sizeof(mahcu::LaneRolloutMeta)),
+            cudaSuccess
+        );
+        ASSERT_EQ(cudaMemset(d_kd_cnt, 0, sizeof(U32)), cudaSuccess);
+
+        std::vector<mahcu::u8> h_masks(static_cast<Sz>(SB * mahcu::kMaxActions), 0U);
+        std::vector<std::int32_t> h_acts(static_cast<Sz>(SB), 0);
+        std::vector<mahcu::LaneRolloutMeta> h_pre(static_cast<Sz>(SB));
+        std::vector<mahcu::LaneRolloutMeta> h_post(static_cast<Sz>(SB));
+        std::vector<std::uint8_t> h_v(static_cast<Sz>(SB), 0U);
+        std::vector<std::uint8_t> h_k(static_cast<Sz>(SB), 0U);
+        std::vector<std::uint8_t> h_t(static_cast<Sz>(SB), 0U);
+        U32 h_cnt = 0U;
+
+        for (int step = 0; step < 160 && h_cnt < 96U; ++step) {
+            src_batch.extract_lane_rollout_meta_async(d_mpre, SB, nullptr);
+            src_batch.download_legal_masks(h_masks.data());
+            for (int g = 0; g < SB; ++g) {
+                const mahcu::u8* mk = h_masks.data() + static_cast<Sz>(g * mahcu::kMaxActions);
+                int chosen = mahcu::kActionDummy;
+                if (mk[mahcu::kActionTsumo] != 0U) {
+                    chosen = mahcu::kActionTsumo;
+                } else if (mk[mahcu::kActionRon] != 0U) {
+                    chosen = mahcu::kActionRon;
+                } else if (mk[mahcu::kActionTsumogiri] != 0U) {
+                    chosen = mahcu::kActionTsumogiri;
+                } else if (mk[mahcu::kActionPass] != 0U) {
+                    chosen = mahcu::kActionPass;
+                } else {
+                    for (int a = 0; a < mahcu::kMaxActions; ++a) {
+                        if (mk[a] != 0U) {
+                            chosen = a;
+                            break;
+                        }
+                    }
+                }
+                h_acts[static_cast<Sz>(g)] = chosen;
+            }
+            ASSERT_EQ(
+                cudaMemcpy(
+                    d_acts,
+                    h_acts.data(),
+                    h_acts.size() * sizeof(std::int32_t),
+                    cudaMemcpyHostToDevice
+                ),
+                cudaSuccess
+            );
+            src_batch.step_cohort_async(d_acts, nullptr, false);
+            src_batch.extract_lane_rollout_meta_async(d_mpost, SB, nullptr);
+            ASSERT_EQ(
+                cudaMemcpy(
+                    h_pre.data(),
+                    d_mpre,
+                    h_pre.size() * sizeof(mahcu::LaneRolloutMeta),
+                    cudaMemcpyDeviceToHost
+                ),
+                cudaSuccess
+            );
+            ASSERT_EQ(
+                cudaMemcpy(
+                    h_post.data(),
+                    d_mpost,
+                    h_post.size() * sizeof(mahcu::LaneRolloutMeta),
+                    cudaMemcpyDeviceToHost
+                ),
+                cudaSuccess
+            );
+            for (int g = 0; g < SB; ++g) {
+                const auto& mp = h_pre[static_cast<Sz>(g)];
+                const auto& mn = h_post[static_cast<Sz>(g)];
+                const bool valid = (mp.done == 0U);
+                const bool term = valid && (mn.done != 0U);
+                const bool kyoku = valid &&
+                    (term || mn.round != mp.round || mn.honba != mp.honba ||
+                     mn.live_wall > mp.live_wall);
+                h_v[static_cast<Sz>(g)] = valid ? 1U : 0U;
+                h_k[static_cast<Sz>(g)] = kyoku ? 1U : 0U;
+                h_t[static_cast<Sz>(g)] = term ? 1U : 0U;
+            }
+            ASSERT_EQ(
+                cudaMemcpy(d_valid, h_v.data(), static_cast<Sz>(SB), cudaMemcpyHostToDevice),
+                cudaSuccess
+            );
+            ASSERT_EQ(
+                cudaMemcpy(d_kd, h_k.data(), static_cast<Sz>(SB), cudaMemcpyHostToDevice),
+                cudaSuccess
+            );
+            ASSERT_EQ(
+                cudaMemcpy(d_td, h_t.data(), static_cast<Sz>(SB), cudaMemcpyHostToDevice),
+                cudaSuccess
+            );
+            mahcu::imag_deal_capture_step_async(
+                src_batch,
+                imag_batch,
+                {d_valid, d_kd, d_td, d_kd_t, d_kd_g, d_dealer, d_kd_cnt, step, kCap},
+                nullptr
+            );
+            src_batch.reset_done_lanes_async(
+                static_cast<std::uint64_t>(720401ULL) + static_cast<std::uint64_t>(step + 1),
+                nullptr
+            );
+            ASSERT_EQ(
+                cudaMemcpy(&h_cnt, d_kd_cnt, sizeof(U32), cudaMemcpyDeviceToHost),
+                cudaSuccess
+            );
+        }
+        const int n_kd = std::min<int>(static_cast<int>(h_cnt), kCap);
+        ASSERT_GE(n_kd, 32);
+
+        std::vector<mahcu::State> st_real(static_cast<Sz>(n_kd));
+        std::vector<mahcu::State> st_imag(static_cast<Sz>(n_kd));
+        mahcu::imag_deal_download_states(imag_batch, ecfg, st_real.data(), n_kd, nullptr);
+        mahcu::imag_deal_reshuffle_async(
+            imag_batch,
+            {n_kd,
+             987654321ULL,
+             1ULL,
+             1U,
+             ecfg.rules.enable_ura_dora,
+             ecfg.rules.enable_special_abortive_draw},
+            nullptr
+        );
+        mahcu::imag_deal_download_states(imag_batch, ecfg, st_imag.data(), n_kd, nullptr);
+
+        int decks_changed = 0;
+        for (int k = 0; k < n_kd; ++k) {
+            const mahcu::State& sr = st_real[static_cast<Sz>(k)];
+            const mahcu::State& si = st_imag[static_cast<Sz>(k)];
+            // Bit-identical pre-deal match metadata preservation!
+            EXPECT_EQ(si.current_player, sr.current_player);
+            EXPECT_EQ(si.round.dealer, sr.round.dealer);
+            EXPECT_EQ(si.round.round, sr.round.round);
+            EXPECT_EQ(si.round.round_limit, sr.round.round_limit);
+            EXPECT_EQ(si.round.honba, sr.round.honba);
+            EXPECT_EQ(si.round.kyotaku, sr.round.kyotaku);
+            EXPECT_EQ(si.round.dummy_count, sr.round.dummy_count);
+            for (int p = 0; p < mahcu::kPlayers; ++p) {
+                EXPECT_EQ(si.round.score[p], sr.round.score[p]);
+                EXPECT_EQ(si.round.order_points[p], sr.round.order_points[p]);
+                EXPECT_EQ(si.round.init_wind[p], sr.round.init_wind[p]);
+                EXPECT_EQ(si.round.seat_wind[p], sr.round.seat_wind[p]);
+            }
+            // Exact MahCu opening-deal invariants!
+            EXPECT_FALSE(si.terminated);
+            EXPECT_EQ(si.round.round_step, 0);
+            EXPECT_EQ(si.round.next_deck_ix, mahcu::kFirstDrawIndex - 1);
+            EXPECT_EQ(si.round.last_deck_ix, mahcu::kDeadWallTiles);
+            EXPECT_EQ(si.round.n_kan_doras, 0);
+            EXPECT_EQ(si.round.target, -1);
+            EXPECT_EQ(si.round.last_player, -1);
+            EXPECT_EQ(si.round.dora_indicators[0], si.round.deck[mahcu::kFirstDoraIndicatorIndex]);
+            EXPECT_EQ(
+                si.round.ura_dora_indicators[0],
+                si.round.deck[mahcu::kFirstDoraIndicatorIndex - 1]
+            );
+            for (int d = 1; d < mahcu::kMaxDoraIndicators; ++d) {
+                EXPECT_EQ(si.round.dora_indicators[d], -1);
+                EXPECT_EQ(si.round.ura_dora_indicators[d], -1);
+            }
+            for (int p = 0; p < mahcu::kPlayers; ++p) {
+                EXPECT_EQ(si.players.discard_counts[p], 0);
+                EXPECT_EQ(si.players.meld_counts[p], 0);
+                int tiles = 0;
+                for (int f = 0; f < mahcu::kTileTypes; ++f) {
+                    tiles += static_cast<int>(si.players.hand[p][f]);
+                }
+                EXPECT_EQ(tiles, (p == si.round.dealer) ? 14 : 13);
+            }
+            int type_cnt[mahcu::kTileTypes]{};
+            int red_cnt[3]{};
+            bool deck_diff = false;
+            for (int i = 0; i < mahcu::kPhysicalTiles; ++i) {
+                const int face = static_cast<int>(si.round.deck[i]);
+                ASSERT_GE(face, 0);
+                ASSERT_LT(face, mahcu::kTileTypesWithRed);
+                if (face >= mahcu::kTileTypes) {
+                    ++red_cnt[face - mahcu::kTileTypes];
+                }
+                ++type_cnt[mahcu::to_tile_type(face)];
+                if (si.round.deck[i] != sr.round.deck[i]) {
+                    deck_diff = true;
+                }
+            }
+            for (int f = 0; f < mahcu::kTileTypes; ++f) {
+                EXPECT_EQ(type_cnt[f], 4);
+            }
+            EXPECT_EQ(red_cnt[0], 1);
+            EXPECT_EQ(red_cnt[1], 1);
+            EXPECT_EQ(red_cnt[2], 1);
+            if (deck_diff) {
+                ++decks_changed;
+            }
+        }
+        EXPECT_EQ(decks_changed, n_kd);
+
+        (void)cudaFree(d_acts);
+        (void)cudaFree(d_valid);
+        (void)cudaFree(d_kd);
+        (void)cudaFree(d_td);
+        (void)cudaFree(d_dealer);
+        (void)cudaFree(d_kd_t);
+        (void)cudaFree(d_kd_g);
+        (void)cudaFree(d_kd_cnt);
+        (void)cudaFree(d_mpre);
+        (void)cudaFree(d_mpost);
+    }
+
+    // Part B: Exact Zero-Bias Proof on Random Untrained PrivQ ValueHead (|mean(deal_cv)| < 3.5 SE
+    // across N=512 independent opening deals -> 2,048 seat-deals, even with random weights!).
+    {
+        constexpr int NZ = 512;
+        constexpr int kImagM = 4;
+        mahcu::CudaBatch z_batch(tbl.view, ecfg, NZ, 720501ULL, false);
+        z_batch.reset_with_epoch_async(720501ULL, nullptr);
+
+        V72ModelConfig qcfg = v72_privq_config_from_names("fast12m", "fast12m");
+        qcfg.enable_dist_q_rank4 = true;
+        V72ModelParams privq;
+        privq.allocate_and_init(qcfg, 720509ULL, false);
+        V72ModelWorkspace ws_q;
+        ws_q.allocate(qcfg, NZ, 64, true, false);
+
+        std::uint16_t *d_tok71 = nullptr, *d_tok_pub = nullptr, *d_tok_priv = nullptr;
+        std::int8_t* d_desc = nullptr;
+        float *d_vr = nullptr, *d_vs = nullptr, *d_cv4 = nullptr;
+        int *d_zt = nullptr, *d_zg = nullptr;
+        std::uint8_t* d_zd = nullptr;
+        mahcu::LaneRolloutMeta* d_zm = nullptr;
+        ASSERT_EQ(
+            cudaMalloc(&d_tok71, static_cast<Sz>(NZ) * 39U * 64U * sizeof(std::uint16_t)),
+            cudaSuccess
+        );
+        ASSERT_EQ(cudaMalloc(&d_desc, static_cast<Sz>(NZ) * 125U * 16U), cudaSuccess);
+        ASSERT_EQ(
+            cudaMalloc(&d_tok_pub, static_cast<Sz>(NZ) * 39U * 96U * sizeof(std::uint16_t)),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMalloc(&d_tok_priv, static_cast<Sz>(NZ) * 39U * 104U * sizeof(std::uint16_t)),
+            cudaSuccess
+        );
+        ASSERT_EQ(cudaMalloc(&d_vr, static_cast<Sz>(NZ) * 4U * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_vs, static_cast<Sz>(NZ) * 4U * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_cv4, static_cast<Sz>(NZ) * 4U * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_zt, static_cast<Sz>(NZ) * sizeof(int)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_zg, static_cast<Sz>(NZ) * sizeof(int)), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_zd, static_cast<Sz>(NZ)), cudaSuccess);
+        ASSERT_EQ(
+            cudaMalloc(&d_zm, static_cast<Sz>(NZ) * sizeof(mahcu::LaneRolloutMeta)),
+            cudaSuccess
+        );
+        ASSERT_EQ(cudaMemset(d_vs, 0, static_cast<Sz>(NZ) * 4U * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMemset(d_cv4, 0, static_cast<Sz>(NZ) * 4U * sizeof(float)), cudaSuccess);
+
+        std::vector<int> h_zt(static_cast<Sz>(NZ), 0);
+        std::vector<int> h_zg(static_cast<Sz>(NZ), 0);
+        for (int i = 0; i < NZ; ++i) {
+            h_zg[static_cast<Sz>(i)] = i;
+        }
+        ASSERT_EQ(
+            cudaMemcpy(
+                d_zt,
+                h_zt.data(),
+                static_cast<Sz>(NZ) * sizeof(int),
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(
+                d_zg,
+                h_zg.data(),
+                static_cast<Sz>(NZ) * sizeof(int),
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+        z_batch.extract_lane_rollout_meta_async(d_zm, NZ, nullptr);
+        launch_v72_extract_cur_player(d_zm, d_zd, NZ, nullptr);
+
+        mahcu::PacketV72DenseViews zpv{};
+        zpv.tok_v71_bf16 = d_tok71;
+        zpv.desc_i8 = d_desc;
+        zpv.tok_v72_pub_bf16 = d_tok_pub;
+        zpv.tok_v72_priv_bf16 = d_tok_priv;
+        const V72PayoffVec pvec = v72_payoff_vec(V72UtilityMode::TenhouUma, 8.5F);
+
+        auto eval_z = [&](bool is_real) {
+            z_batch.encode_packet_v72_dense_async(zpv, nullptr);
+            V72ForwardInput fin{};
+            fin.batch = NZ;
+            fin.total_cands = 0;
+            fin.tokens_bf16 = reinterpret_cast<const __nv_bfloat16*>(d_tok_priv);
+            fin.skip_value_head = false;
+            fin.skip_belief_heads = true;
+            fin.q_payoff = pvec;
+            V72ForwardOutput fout{};
+            v72_model_forward(privq, ws_q, fin, fout, false, nullptr);
+            launch_v72_imag_deal_accum_val(
+                {fout.rank4_logits,
+                 d_zd,
+                 d_zg,
+                 nullptr,
+                 d_vr,
+                 d_vs,
+                 0,
+                 NZ,
+                 8.5F,
+                 V72UtilityMode::TenhouUma,
+                 is_real},
+                nullptr
+            );
+        };
+        eval_z(true);
+        for (int m = 1; m <= kImagM; ++m) {
+            mahcu::imag_deal_reshuffle_async(
+                z_batch,
+                {NZ,
+                 720599ULL,
+                 7ULL,
+                 static_cast<U32>(m),
+                 ecfg.rules.enable_ura_dora,
+                 ecfg.rules.enable_special_abortive_draw},
+                nullptr
+            );
+            eval_z(false);
+        }
+        launch_v72_imag_deal_scatter_cv({d_zt, d_zg, d_vr, d_vs, d_cv4, NZ, NZ, kImagM}, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<float> h_zcv(static_cast<Sz>(NZ * 4), 0.0F);
+        ASSERT_EQ(
+            cudaMemcpy(h_zcv.data(), d_cv4, h_zcv.size() * sizeof(float), cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        double sum_cv = 0.0;
+        double sq_cv = 0.0;
+        for (float v : h_zcv) {
+            ASSERT_TRUE(std::isfinite(v));
+            sum_cv += static_cast<double>(v);
+            sq_cv += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const double n_tot = static_cast<double>(h_zcv.size());
+        const double mean_cv = sum_cv / n_tot;
+        const double var_cv = std::max(0.0, sq_cv / n_tot - mean_cv * mean_cv);
+        const double se_cv = std::sqrt(var_cv / n_tot);
+        EXPECT_GT(std::sqrt(var_cv), 1.0e-5);
+        EXPECT_LT(std::fabs(mean_cv), 3.5 * se_cv + 1.0e-5);
+
+        (void)cudaFree(d_tok71);
+        (void)cudaFree(d_desc);
+        (void)cudaFree(d_tok_pub);
+        (void)cudaFree(d_tok_priv);
+        (void)cudaFree(d_vr);
+        (void)cudaFree(d_vs);
+        (void)cudaFree(d_cv4);
+        (void)cudaFree(d_zt);
+        (void)cudaFree(d_zg);
+        (void)cudaFree(d_zd);
+        (void)cudaFree(d_zm);
+    }
+
+    // Part C: Combined VR-2 (aivat_in_rl + imag_deal_m=4) Grad-SNR bench smoke!
+    // Use horizon=48 (2 warmup + 2 eval waves => 192 total ticks/game across 16 games) so
+    // multiple real inter-kyoku transitions reliably occur on every GPU architecture and exercise
+    // run_imag_deal_cv_pass end-to-end.
+    V72RlConfig cfg{};
+    cfg.from_scratch = true;
+    cfg.init_actor_ckpt = "__scratch__";
+    cfg.arch = "fast12m";
+    cfg.critic_arch = "fast12m";
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.games = 16;
+    cfg.horizon = 48;
+    cfg.dist_q_rank4 = true;
+    cfg.dr_control_variate = true;
+    cfg.alpha_q_end = 1.0F;
+    cfg.aivat_in_rl = true;
+    cfg.imag_deal_m = 4;
+    cfg.bench_grad_snr = 2;
+    cfg.seed = 72995ULL;
+    const V72RlSummary s = run_v72_stage2a_ppo(cfg);
+    EXPECT_EQ(s.gens_done, 2);
+    EXPECT_EQ(s.total_decisions, 2ULL * 16ULL * 48ULL);
+    EXPECT_TRUE(std::isfinite(s.bench_snr_rho));
+    EXPECT_TRUE(std::isfinite(s.bench_snr_b));
+    EXPECT_TRUE(std::isfinite(s.last_aivat_w_l2));
+    EXPECT_GT(s.last_imag_deal_n, 0);
+    EXPECT_LT(s.max_ep0_init_kl, 1.0e-4F);
+}
+
+TEST(V72Rl, G1CCautiousAdamWPhiMaskWdExclusionAndNonfiniteSkip) {
+    using namespace hydra3::v72;
+    // 1. Verify 128-element warp phi = 1 / max(mean(mask), 0.25), pad exclusion, WD mask
+    //    (both byte wd_mask and packed 4-bit live_mask4_opt/wd_mask4_opt), and d_nonfinite skip.
+    constexpr int kN = 128;
+    std::vector<float> h_w(kN, 2.0F);
+    std::vector<float> h_m(kN, 0.0F);
+    std::vector<float> h_v(kN, 0.0F);
+    std::vector<float> h_g(kN, 0.0F);
+    std::vector<std::uint8_t> h_wd(kN, kRlAdamWdApply);
+    // 32 lanes active (m*g > 0), 32 lanes opposite sign (m*g < 0), 32 lanes exempt WD, 32 lanes pad.
+    // Valid lanes = 96; active = 32 -> mean_mask = 32/96 = 1/3 -> phi = 3.0!
+    for (std::size_t i = 0U; i < 32U; ++i) {
+        h_m[i] = 1.0F;
+        h_v[i] = 1.0F;
+        h_g[i] = 1.0F;
+        h_wd[i] = kRlAdamWdApply;
+    }
+    for (std::size_t i = 32U; i < 64U; ++i) {
+        h_m[i] = -10.0F;
+        h_v[i] = 1.0F;
+        h_g[i] = 1.0F;  // m_after < 0 while g > 0 => masked out!
+        h_wd[i] = kRlAdamWdApply;
+    }
+    for (std::size_t i = 64U; i < 96U; ++i) {
+        h_m[i] = 0.0F;
+        h_v[i] = 0.0F;
+        h_g[i] = 0.0F;  // dead / exempt row -> zero WD!
+        h_wd[i] = kRlAdamWdExempt;
+    }
+    for (std::size_t i = 96U; i < 128U; ++i) {
+        h_m[i] = 1.0F;
+        h_v[i] = 1.0F;
+        h_g[i] = 1.0F;
+        h_wd[i] = kRlAdamPadMask;  // pad hole: untouched & excluded from phi denominator!
+    }
+
+    float *d_w = nullptr, *d_m = nullptr, *d_v = nullptr, *d_g = nullptr;
+    std::uint8_t *d_wd = nullptr, *d_lm4 = nullptr, *d_wm4 = nullptr;
+    std::uint32_t* d_nf = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_w, kN * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_m, kN * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_v, kN * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_g, kN * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_wd, kN), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lm4, kN / 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_wm4, kN / 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_nf, sizeof(std::uint32_t)), cudaSuccess);
+
+    ASSERT_EQ(cudaMemcpy(d_w, h_w.data(), kN * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_m, h_m.data(), kN * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_v, h_v.data(), kN * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_g, h_g.data(), kN * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_wd, h_wd.data(), kN, cudaMemcpyHostToDevice), cudaSuccess);
+    std::uint32_t nf = 0U;
+    ASSERT_EQ(cudaMemcpy(d_nf, &nf, 4U, cudaMemcpyHostToDevice), cudaSuccess);
+
+    RlAdamWAnchorConfig cfg{};
+    cfg.numel = kN;
+    cfg.lr = 0.01F;
+    cfg.beta1 = 0.9F;
+    cfg.beta2 = 0.95F;
+    cfg.eps = 1.0e-8F;
+    cfg.anchor_wd = 0.1F;
+    cfg.max_grad_norm = 0.0F;
+    cfg.bc1_inv = 1.0F;
+    cfg.bc2_inv = 1.0F;
+    cfg.cautious_mask = true;
+    cfg.cautious_wd = true;
+
+    RlAdamWAnchorViews vw{};
+    vw.param_f32 = d_w;
+    vw.m_f32 = d_m;
+    vw.v_f32 = d_v;
+    vw.grad_f32 = d_g;
+    vw.d_nonfinite = d_nf;
+    vw.wd_mask = d_wd;
+    launch_v72_rl_cautious_adamw_anchor(cfg, vw, nullptr);
+
+    std::vector<float> out_w(kN, 0.0F);
+    ASSERT_EQ(cudaMemcpy(out_w.data(), d_w, kN * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    // Active lane 0: u = 1.0 / (1.0 + 1e-8) ~ 1.0, phi = 96/32 = 3.0, cautious_wd = 0.1 * 2.0 = 0.2
+    // => w_new = 2.0 - 0.01 * (3.0 + 0.2) = 1.968!
+    EXPECT_NEAR(out_w[0], 1.968F, 1.0e-4F);
+    // Masked lane 32: u_eff = 0, cautious_wd (u_eff*w > 0 is false) => w unchanged!
+    EXPECT_FLOAT_EQ(out_w[32], 2.0F);
+    // Exempt/dead lane 64: zero grad + WD exempt => w unchanged!
+    EXPECT_FLOAT_EQ(out_w[64], 2.0F);
+    // Pad lane 96: untouched!
+    EXPECT_FLOAT_EQ(out_w[96], 2.0F);
+
+    // 2. Verify packed 4-bit live_mask4_opt / wd_mask4_opt matches byte wd_mask bit-for-bit!
+    std::vector<std::uint8_t> h_lm4(kN / 4, 0U), h_wm4(kN / 4, 0U);
+    for (std::size_t i = 0U; i < static_cast<std::size_t>(kN); ++i) {
+        const auto bit = static_cast<std::uint8_t>(1U << (i & 3U));
+        if ((h_wd[i] & kRlAdamPadMask) == 0U) {
+            h_lm4[i >> 2U] |= bit;
+            if ((h_wd[i] & kRlAdamWdApply) != 0U) {
+                h_wm4[i >> 2U] |= bit;
+            }
+        }
+    }
+    ASSERT_EQ(cudaMemcpy(d_w, h_w.data(), kN * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_m, h_m.data(), kN * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_v, h_v.data(), kN * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_lm4, h_lm4.data(), kN / 4, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_wm4, h_wm4.data(), kN / 4, cudaMemcpyHostToDevice), cudaSuccess);
+    vw.wd_mask = nullptr;
+    vw.live_mask4_opt = d_lm4;
+    vw.wd_mask4_opt = d_wm4;
+    launch_v72_rl_cautious_adamw_anchor(cfg, vw, nullptr);
+    std::vector<float> out_w4(kN, 0.0F);
+    ASSERT_EQ(cudaMemcpy(out_w4.data(), d_w, kN * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    for (int i = 0; i < kN; ++i) {
+        EXPECT_FLOAT_EQ(out_w4[i], out_w[i]) << "i=" << i;
+    }
+
+    // 3. Verify d_nonfinite != 0 skips BOTH weights AND moments!
+    nf = 1U;
+    ASSERT_EQ(cudaMemcpy(d_nf, &nf, 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_w, h_w.data(), kN * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_m, h_m.data(), kN * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    launch_v72_rl_cautious_adamw_anchor(cfg, vw, nullptr);
+    std::vector<float> out_nf_w(kN, 0.0F), out_nf_m(kN, 0.0F);
+    ASSERT_EQ(cudaMemcpy(out_nf_w.data(), d_w, kN * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(out_nf_m.data(), d_m, kN * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_FLOAT_EQ(out_nf_w[0], h_w[0]);
+    EXPECT_FLOAT_EQ(out_nf_m[0], h_m[0]);
+
+    // 4. Verify v72_build_adam_wd_mask exempts norms/biases/attnres.q/loop_emb on real V72ModelParams!
+    V72ModelParams mdl;
+    mdl.allocate_and_init(v72_actor_config_from_name("fast12m"), 72111ULL, false);
+    const std::vector<std::uint8_t> mask = v72_build_adam_wd_mask(mdl);
+    ASSERT_EQ(mask.size(), mdl.total_numel);
+    bool saw_apply = false, saw_exempt = false;
+    for (const auto& sl : mdl.slices) {
+        if (sl.numel == 0U) {
+            continue;
+        }
+        if (sl.name.find("gamma") != std::string::npos || sl.name.rfind("attnres.q.", 0U) == 0U ||
+            sl.name == "critic.pma_seeds") {
+            EXPECT_EQ(mask[sl.offset], kRlAdamWdExempt) << sl.name;
+            saw_exempt = true;
+        }
+        if (sl.name.find("w_qgkv") != std::string::npos || sl.name == "scorer.w_out") {
+            EXPECT_EQ(mask[sl.offset], kRlAdamWdApply) << sl.name;
+            saw_apply = true;
+        }
+    }
+    EXPECT_TRUE(saw_apply);
+    EXPECT_TRUE(saw_exempt);
+
+    (void)cudaFree(d_w);
+    (void)cudaFree(d_m);
+    (void)cudaFree(d_v);
+    (void)cudaFree(d_g);
+    (void)cudaFree(d_wd);
+    (void)cudaFree(d_lm4);
+    (void)cudaFree(d_wm4);
+    (void)cudaFree(d_nf);
+}
+
+TEST(V72Rl, HeldOutTvIsolationAndForkRegretScaling) {
+    using namespace hydra3::v72;
+    // 1. Verify 1/8 held-out lanes ((g&7)==0) get zero Online TD & Replay targets
+    constexpr int T = 2;
+    constexpr int B = 16;
+    std::vector<float> h_rk4(T * B * 16, 0.25F);
+    std::vector<float> h_hlg(T * B, 1.0F);
+    float *d_rk4 = nullptr, *d_hlg = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_rk4, h_rk4.size() * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hlg, h_hlg.size() * 4U), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_rk4, h_rk4.data(), h_rk4.size() * 4U, cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_hlg, h_hlg.data(), h_hlg.size() * 4U, cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    launch_v72_mask_tv_heldout_critic_targets(T, B, d_rk4, d_hlg, nullptr);
+    ASSERT_EQ(
+        cudaMemcpy(h_rk4.data(), d_rk4, h_rk4.size() * 4U, cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(h_hlg.data(), d_hlg, h_hlg.size() * 4U, cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    for (int t = 0; t < T; ++t) {
+        for (int g = 0; g < B; ++g) {
+            const bool ho = ((g & 7) == 0);
+            EXPECT_FLOAT_EQ(h_hlg[t * B + g], ho ? 0.0F : 1.0F);
+            EXPECT_FLOAT_EQ(h_rk4[(t * B + g) * 16], ho ? 0.0F : 0.25F);
+        }
+    }
+
+    // 2. Verify hero_mask in fork_select_wave restricts forks strictly to hero turns
+    std::vector<mahcu::LaneRolloutMeta> h_meta(B);
+    std::vector<std::uint8_t> h_lc(B, 3U), h_cw(B, 0U), h_hm(B, 0U);
+    h_hm[3] = 1U;
+    h_hm[11] = 1U;
+    mahcu::LaneRolloutMeta* d_meta = nullptr;
+    std::uint8_t *d_lc = nullptr, *d_cw = nullptr, *d_hm = nullptr, *d_fu = nullptr;
+    float* d_keys = nullptr;
+    int *d_sl = nullptr, *d_st = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_meta, B * sizeof(mahcu::LaneRolloutMeta)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_cw, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hm, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_keys, B * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_sl, 4 * sizeof(int)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_st, 4 * sizeof(int)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_fu, 4), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_meta,
+            h_meta.data(),
+            B * sizeof(mahcu::LaneRolloutMeta),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_lc, h_lc.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_cw, h_cw.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_hm, h_hm.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    RlForkSelectWaveArgs fwa{};
+    fwa.meta_pre = d_meta;
+    fwa.lc = d_lc;
+    fwa.cat_win = d_cw;
+    fwa.scratch_keys_b = d_keys;
+    fwa.fork_src_lane = d_sl;
+    fwa.fork_src_t = d_st;
+    fwa.fork_is_unif = d_fu;
+    fwa.games = B;
+    fwa.cur_t = 0;
+    fwa.n_unif = 2;
+    fwa.n_strat = 2;
+    fwa.rng_seed = 777ULL;
+    fwa.rng_step = 1ULL;
+    fwa.hero_mask = d_hm;
+    launch_v72_fork_select_wave(fwa, nullptr);
+    int h_sl[4]{};
+    ASSERT_EQ(cudaMemcpy(h_sl, d_sl, sizeof(h_sl), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_TRUE(h_sl[0] == 3 || h_sl[0] == 11);
+    EXPECT_TRUE(h_sl[1] == 3 || h_sl[1] == 11);
+    EXPECT_NE(h_sl[0], h_sl[1]);
+    EXPECT_EQ(h_sl[2], -1);
+    EXPECT_EQ(h_sl[3], -1);
+
+    // 3. Verify 16x fork & regret pair gradient scaling with num_mb_critic AND held-out masking!
+    std::vector<std::uint32_t> h_off(B);
+    for (std::size_t g = 0U; g < static_cast<std::size_t>(B); ++g) {
+        h_off[g] = static_cast<std::uint32_t>(g * 2U);
+    }
+    std::vector<std::uint8_t> h_lc2(B, 2U), h_ch(B, 0U), h_fv = {1U, 1U}, h_fa = {1U, 1U};
+    std::vector<int> h_fsl = {0, 1}, h_fst = {0, 0};  // lane 0 = held-out, lane 1 = train!
+    std::vector<float> h_ga = {0.0F, 0.0F}, h_gb = {1.0F, 1.0F}, h_pred(B * 2, 0.0F);
+    std::uint32_t* d_off = nullptr;
+    std::uint8_t *d_lc2 = nullptr, *d_ch = nullptr, *d_fv = nullptr, *d_fa = nullptr;
+    int *d_fsl = nullptr, *d_fst = nullptr;
+    float *d_ga = nullptr, *d_gb = nullptr, *d_pred = nullptr, *d_rgrad = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_off, B * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc2, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ch, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_fv, 2), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_fa, 2), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_fsl, 8), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_fst, 8), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ga, 8), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_gb, 8), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_pred, B * 2 * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_rgrad, B * 2 * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_off, h_off.data(), B * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_lc2, h_lc2.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_ch, h_ch.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_fv, h_fv.data(), 2, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_fa, h_fa.data(), 2, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_fsl, h_fsl.data(), 8, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_fst, h_fst.data(), 8, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_ga, h_ga.data(), 8, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_gb, h_gb.data(), 8, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_pred, 0, B * 2 * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_rgrad, 0, B * 2 * 4U), cudaSuccess);
+
+    RlForkRegretPairArgs rpa{};
+    rpa.offsets = d_off;
+    rpa.lc = d_lc2;
+    rpa.chosen_idx = d_ch;
+    rpa.fork_valid = d_fv;
+    rpa.fork_alt_idx = d_fa;
+    rpa.fork_g_a = d_ga;
+    rpa.fork_g_b = d_gb;
+    rpa.regret_pred = d_pred;
+    rpa.regret_grad_io = d_rgrad;
+    rpa.fork_src_lane = d_fsl;
+    rpa.fork_src_t = d_fst;
+    rpa.num_forks = 2;
+    rpa.cur_t0 = 0;
+    rpa.games = B;
+    rpa.regret_weight = 1.0F;
+    rpa.huber_delta = 2.0F;
+    rpa.num_mb_critic = 16;
+    rpa.mask_tv_heldout = true;
+    launch_v72_fork_scatter_regret_pair(rpa, nullptr);
+    std::vector<float> h_rg(B * 2, 0.0F);
+    ASSERT_EQ(cudaMemcpy(h_rg.data(), d_rgrad, B * 2 * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    // Held-out lane 0 skipped (0.0); train lane 1 scaled by num_mb_critic/num_forks = 16/2 = 8.0!
+    EXPECT_FLOAT_EQ(h_rg[0], 0.0F);
+    EXPECT_FLOAT_EQ(h_rg[1], 0.0F);
+    EXPECT_NEAR(h_rg[2], +8.0F, 1.0e-5F);
+    EXPECT_NEAR(h_rg[3], -8.0F, 1.0e-5F);
+
+    (void)cudaFree(d_rk4);
+    (void)cudaFree(d_hlg);
+    (void)cudaFree(d_meta);
+    (void)cudaFree(d_lc);
+    (void)cudaFree(d_cw);
+    (void)cudaFree(d_hm);
+    (void)cudaFree(d_keys);
+    (void)cudaFree(d_sl);
+    (void)cudaFree(d_st);
+    (void)cudaFree(d_fu);
+    (void)cudaFree(d_off);
+    (void)cudaFree(d_lc2);
+    (void)cudaFree(d_ch);
+    (void)cudaFree(d_fv);
+    (void)cudaFree(d_fa);
+    (void)cudaFree(d_fsl);
+    (void)cudaFree(d_fst);
+    (void)cudaFree(d_ga);
+    (void)cudaFree(d_gb);
+    (void)cudaFree(d_pred);
+    (void)cudaFree(d_rgrad);
+}
+
+TEST(V72Rl, ForwardKlEmagnetAndDualClipMatchedDrExactMath) {
+    using namespace hydra3::v72;
+    // 1. Exact finite-difference gradcheck for Forward-KL EMAgnet: L = beta * KL(p_ema || p)
+    constexpr int K = 5;
+    const double z_cur[K] = {0.4, -0.7, 1.1, -0.2, 0.05};
+    const double z_ema[K] = {-0.3, 0.8, 0.2, -0.5, 0.9};
+    auto logsoftmax_host = [](const double z[K], double lp[K], double p[K]) {
+        double mx = z[0];
+        for (int a = 1; a < K; ++a)
+            mx = std::max(mx, z[a]);
+        double se = 0.0;
+        for (int a = 0; a < K; ++a)
+            se += std::exp(z[a] - mx);
+        const double lz = mx + std::log(se);
+        for (int a = 0; a < K; ++a) {
+            lp[a] = z[a] - lz;
+            p[a] = std::exp(lp[a]);
+        }
+    };
+    double lp_ema[K]{}, p_ema[K]{};
+    logsoftmax_host(z_ema, lp_ema, p_ema);
+    auto eval_fwd_kl = [&](const double z[K], double beta) {
+        double lp[K]{}, p[K]{};
+        logsoftmax_host(z, lp, p);
+        double kl = 0.0;
+        for (int a = 0; a < K; ++a)
+            kl += p_ema[a] * (lp_ema[a] - lp[a]);
+        return beta * kl;
+    };
+
+    float h_z[K]{}, h_ema_lp[K]{}, h_dl[K]{}, h_m6[6]{};
+    for (int a = 0; a < K; ++a) {
+        h_z[a] = static_cast<float>(z_cur[a]);
+        h_ema_lp[a] = static_cast<float>(lp_ema[a]);
+    }
+    std::uint32_t h_off = 0U;
+    std::uint8_t h_lc = K, h_cw = 0x80U;  // win_legal=1 so entropy=0 -> isolates Forward-KL!
+    std::uint32_t* d_off = nullptr;
+    std::uint8_t *d_lc = nullptr, *d_cw = nullptr, *d_ch = nullptr;
+    float *d_z = nullptr, *d_olp = nullptr, *d_elp = nullptr, *d_q = nullptr, *d_adv = nullptr,
+          *d_dl = nullptr, *d_m6 = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_off, 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc, 1U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_cw, 1U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ch, 1U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_z, K * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_olp, K * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_elp, K * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_q, K * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_adv, 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_dl, K * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_m6, 6U * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_off, &h_off, 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_lc, &h_lc, 1U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_cw, &h_cw, 1U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_z, h_z, K * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_elp, h_ema_lp, K * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_dl, 0, K * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMemset(d_m6, 0, 6U * 4U), cudaSuccess);
+
+    RlRegV72Config rcfg{};
+    rcfg.batch = 1;
+    rcfg.kl_ema_beta = 0.25F;
+    rcfg.kl_bc_beta = 0.0F;
+    rcfg.kl_ema_forward = true;
+    rcfg.loss_scale = 1.0F;
+    launch_v72_rl_reg_loss_bwd(
+        rcfg,
+        {d_off, d_lc, d_cw, d_z, nullptr, d_elp, nullptr, d_dl, d_m6, nullptr},
+        nullptr
+    );
+    ASSERT_EQ(cudaMemcpy(h_dl, d_dl, K * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(h_m6, d_m6, 6U * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_NEAR(h_m6[0], eval_fwd_kl(z_cur, 1.0), 1.0e-5);
+    for (int a = 0; a < K; ++a) {
+        double zp[K], zm[K];
+        for (int j = 0; j < K; ++j) {
+            zp[j] = z_cur[j];
+            zm[j] = z_cur[j];
+        }
+        const double eps = 1.0e-4;
+        zp[a] += eps;
+        zm[a] -= eps;
+        const double fd = (eval_fwd_kl(zp, 0.25) - eval_fwd_kl(zm, 0.25)) / (2.0 * eps);
+        EXPECT_NEAR(h_dl[a], fd, 2.0e-4) << "a=" << a;
+    }
+
+    // 2. Exact zero-bias check of dual_clip-matched DR at extreme ratio (~4.5 > dual_clip=2.0!)
+    //    AND kuba_baseline unconditionally disabled when dr_control_variate == true!
+    const double z_old[K] = {-1.8, 0.4, 0.2, -0.3, 0.1};
+    const double z_pol[K] =
+        {+0.2, 0.1, -0.2, 0.0, -0.1};  // action 0 has ratio ~ 4.5 > dual_clip=2.0!
+    double lp_old[K]{}, p_old[K]{};
+    logsoftmax_host(z_old, lp_old, p_old);
+    float h_olp[K]{}, h_zpol[K]{}, h_q[K] = {-0.9F, +0.4F, -0.2F, +0.8F, -0.3F};
+    for (int a = 0; a < K; ++a) {
+        h_olp[a] = static_cast<float>(lp_old[a]);
+        h_zpol[a] = static_cast<float>(z_pol[a]);
+    }
+    ASSERT_EQ(cudaMemcpy(d_z, h_zpol, K * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_olp, h_olp, K * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_q, h_q, K * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+
+    double exp_diff[K]{};
+    for (int ch = 0; ch < K; ++ch) {
+        const std::uint8_t ch_u8 = static_cast<std::uint8_t>(ch);
+        const float adv_c = (ch == 0) ? -1.5F : 0.6F;  // triggers dual_clip when ch==0 & ratio>2!
+        ASSERT_EQ(cudaMemcpy(d_ch, &ch_u8, 1U, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_adv, &adv_c, 4U, cudaMemcpyHostToDevice), cudaSuccess);
+
+        AllActionsQPrivConfig c_dr{};
+        c_dr.batch = 1;
+        c_dr.alpha_q = 0.8F;
+        c_dr.dual_clip = 2.0F;
+        c_dr.dr_control_variate = true;
+        c_dr.kuba_baseline = true;  // must be ignored under DR (R-02)!
+        c_dr.adv_scale = 2.0F;
+        launch_v72_all_actions_qpriv_loss(
+            c_dr,
+            {d_off,
+             d_lc,
+             d_ch,
+             d_z,
+             d_olp,
+             d_q,
+             d_adv,
+             d_dl,
+             nullptr,
+             nullptr,
+             nullptr,
+             d_cw,
+             nullptr},
+            nullptr
+        );
+        float g_dr[K]{};
+        ASSERT_EQ(cudaMemcpy(g_dr, d_dl, K * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+
+        // Verify kuba_baseline=false produces BIT-IDENTICAL gradient under DR (R-02 proof!)
+        c_dr.kuba_baseline = false;
+        launch_v72_all_actions_qpriv_loss(
+            c_dr,
+            {d_off,
+             d_lc,
+             d_ch,
+             d_z,
+             d_olp,
+             d_q,
+             d_adv,
+             d_dl,
+             nullptr,
+             nullptr,
+             nullptr,
+             d_cw,
+             nullptr},
+            nullptr
+        );
+        float g_dr_nokuba[K]{};
+        ASSERT_EQ(cudaMemcpy(g_dr_nokuba, d_dl, K * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+        for (int a = 0; a < K; ++a) {
+            EXPECT_FLOAT_EQ(g_dr[a], g_dr_nokuba[a]);
+        }
+
+        // Compare against alpha_q=0 baseline (pure PPO with dual_clip & same adv_scale)
+        c_dr.alpha_q = 0.0F;
+        launch_v72_all_actions_qpriv_loss(
+            c_dr,
+            {d_off,
+             d_lc,
+             d_ch,
+             d_z,
+             d_olp,
+             d_q,
+             d_adv,
+             d_dl,
+             nullptr,
+             nullptr,
+             nullptr,
+             d_cw,
+             nullptr},
+            nullptr
+        );
+        float g_base[K]{};
+        ASSERT_EQ(cudaMemcpy(g_base, d_dl, K * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+        for (int a = 0; a < K; ++a) {
+            exp_diff[a] += p_old[ch] * static_cast<double>(g_dr[a] - g_base[a]);
+        }
+    }
+    for (int a = 0; a < K; ++a) {
+        EXPECT_NEAR(exp_diff[a], 0.0, 1.0e-5) << "dual_clip DR bias on a=" << a;
+    }
+
+    (void)cudaFree(d_off);
+    (void)cudaFree(d_lc);
+    (void)cudaFree(d_cw);
+    (void)cudaFree(d_ch);
+    (void)cudaFree(d_z);
+    (void)cudaFree(d_olp);
+    (void)cudaFree(d_elp);
+    (void)cudaFree(d_q);
+    (void)cudaFree(d_adv);
+    (void)cudaFree(d_dl);
+    (void)cudaFree(d_m6);
+}
+
+TEST(V72Rl, Vr2CorrelationCholeskyScoreWeightAndPartialEncode) {
+    using namespace hydra3::v72;
+    // 1. Scale-invariant 21x21 Correlation-Cholesky ridge recovers 40,000x variance-ratio channels
+    //    AND |w| > 1.0 (e.g., TenhouUma 1.35) accurately without isotropic shrinkage collapse!
+    constexpr int D = kV72Vr2RidgeDim;
+    double gram[kV72Vr2GramDoubles]{};
+    const double n_samples = 4000.0;
+    // Channel 0: std = 1.0, w_true = +0.80
+    // Channel 1: std = 0.005 (variance 40,000x smaller!), w_true = +1.35
+    // Channel 20 (imag_deal): std = 0.4, w_true = -1.25 (corr 0.3 with ch 0)
+    const double v0 = n_samples * 1.0;
+    const double v1 = n_samples * (0.005 * 0.005);
+    const double v20 = n_samples * (0.4 * 0.4);
+    const double c0_20 = 0.3 * std::sqrt(v0 * v20);
+    gram[0 * D + 0] = v0;
+    gram[1 * D + 1] = v1;
+    gram[20 * D + 20] = v20;
+    gram[0 * D + 20] = c0_20;
+    gram[20 * D + 0] = c0_20;
+    const double wt0 = 0.80, wt1 = 1.35, wt20 = -1.25;
+    gram[D * D + 0] = v0 * wt0 + c0_20 * wt20;
+    gram[D * D + 1] = v1 * wt1;
+    gram[D * D + 20] = c0_20 * wt0 + v20 * wt20;
+    gram[D * D + D] = n_samples;
+
+    float w_out[D]{};
+    const float w_l2 = v72_solve_vr2_ridge_corr(gram, D, w_out, 4.0F, 0.002);
+    EXPECT_GT(w_l2, 1.5F);
+    EXPECT_NEAR(w_out[0], wt0, 0.01F);
+    EXPECT_NEAR(w_out[1], wt1, 0.01F);  // old isotropic ridge gave ~0.006 instead of 1.35!
+    EXPECT_NEAR(w_out[20], wt20, 0.01F);
+    EXPECT_FLOAT_EQ(w_out[5], 0.0F);  // inactive channel stays exact 0.0!
+
+    // 2. Verify VR2-2 score_wt_out (1 - sum p^2) + ES-02 slot_rng_keys_opt invariance!
+    const int B = 3;
+    std::vector<float> h_logits = {0.0F, 0.0F, 0.0F, 20.0F, -20.0F};
+    std::vector<std::uint32_t> h_off = {0U, 1U, 3U};
+    std::vector<std::uint8_t> h_lc = {1U, 2U, 2U};  // g=0 forced(0.0), g=1 unif(0.5), g=2 peak(~0)
+    std::vector<std::uint64_t> h_keys_a = {111ULL, 222ULL, 333ULL};
+    std::vector<std::uint32_t> h_steps_a = {7U, 8U, 9U};
+    float *d_lg = nullptr, *d_sw = nullptr;
+    std::uint32_t *d_off = nullptr, *d_st = nullptr;
+    std::uint8_t *d_lc = nullptr, *d_ch = nullptr;
+    std::uint64_t* d_keys = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_lg, h_logits.size() * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_sw, B * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_off, B * 4U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ch, B), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_keys, B * 8U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_st, B * 4U), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_lg, h_logits.data(), h_logits.size() * 4U, cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_off, h_off.data(), B * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_lc, h_lc.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_keys, h_keys_a.data(), B * 8U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_st, h_steps_a.data(), B * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+
+    RlSampleV72Views sv{};
+    sv.logits = d_lg;
+    sv.offsets = d_off;
+    sv.legal_count = d_lc;
+    sv.chosen_idx_out = d_ch;
+    sv.score_wt_out = d_sw;
+    sv.slot_rng_keys_opt = d_keys;
+    sv.slot_rng_steps_opt = d_st;
+    launch_v72_logsoftmax_sample({B, 1.0F, 0ULL, 0ULL, 1U}, sv, nullptr);
+    float h_sw[B]{};
+    std::uint8_t h_ch_a[B]{};
+    ASSERT_EQ(cudaMemcpy(h_sw, d_sw, B * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(h_ch_a, d_ch, B, cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_FLOAT_EQ(h_sw[0], 0.0F);
+    EXPECT_NEAR(h_sw[1], 0.5F, 1.0e-5F);
+    EXPECT_LT(h_sw[2], 1.0e-5F);
+
+    // Move lane 1's key/step to lane 0 (same logits/lc=2) -> must pick identical action!
+    std::vector<float> h_logits_p = {0.0F, 0.0F, 0.0F, 20.0F, -20.0F};
+    std::vector<std::uint32_t> h_off_p = {0U, 2U, 3U};
+    std::vector<std::uint8_t> h_lc_p = {2U, 1U, 2U};
+    std::vector<std::uint64_t> h_keys_p = {222ULL, 111ULL, 333ULL};
+    std::vector<std::uint32_t> h_steps_p = {8U, 7U, 9U};
+    ASSERT_EQ(
+        cudaMemcpy(d_lg, h_logits_p.data(), h_logits_p.size() * 4U, cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_off, h_off_p.data(), B * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_lc, h_lc_p.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_keys, h_keys_p.data(), B * 8U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_st, h_steps_p.data(), B * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    launch_v72_logsoftmax_sample({B, 1.0F, 0ULL, 0ULL, 1U}, sv, nullptr);
+    std::uint8_t h_ch_p[B]{};
+    ASSERT_EQ(cudaMemcpy(h_ch_p, d_ch, B, cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(h_ch_p[0], h_ch_a[1]);
+
+    // 3. Verify partial-lane encode_packet_v72_dense_async(..., active_games_opt) bit-exact!
+    mahcu::TableSet tbl{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, tbl, err)) << err;
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    constexpr int kFullB = 16;
+    constexpr int kActB = 5;
+    mahcu::CudaBatch batch(tbl.view, ecfg, kFullB, 72555ULL, false);
+    batch.reset_with_epoch_async(72555ULL, nullptr);
+    std::uint16_t *d_t71 = nullptr, *d_pub_f = nullptr, *d_priv_f = nullptr, *d_pub_p = nullptr,
+                  *d_priv_p = nullptr;
+    std::int8_t* d_dd = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_t71, kFullB * 39U * 64U * 2U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_dd, kFullB * 125U * 16U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_pub_f, kFullB * 39U * 96U * 2U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_priv_f, kFullB * 39U * 104U * 2U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_pub_p, kFullB * 39U * 96U * 2U), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_priv_p, kFullB * 39U * 104U * 2U), cudaSuccess);
+    mahcu::PacketV72DenseViews vf{d_t71, d_dd, d_pub_f, nullptr, nullptr, d_priv_f};
+    mahcu::PacketV72DenseViews vp{d_t71, d_dd, d_pub_p, nullptr, nullptr, d_priv_p};
+    batch.encode_packet_v72_dense_async(vf, nullptr);
+    batch.encode_packet_v72_dense_async(vp, nullptr, kActB);
+    std::vector<std::uint16_t> hp_f(kActB * 39U * 104U), hp_p(kActB * 39U * 104U);
+    ASSERT_EQ(
+        cudaMemcpy(hp_f.data(), d_priv_f, hp_f.size() * 2U, cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(hp_p.data(), d_priv_p, hp_p.size() * 2U, cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    EXPECT_EQ(hp_f, hp_p);
+
+    (void)cudaFree(d_lg);
+    (void)cudaFree(d_sw);
+    (void)cudaFree(d_off);
+    (void)cudaFree(d_lc);
+    (void)cudaFree(d_ch);
+    (void)cudaFree(d_keys);
+    (void)cudaFree(d_st);
+    (void)cudaFree(d_t71);
+    (void)cudaFree(d_dd);
+    (void)cudaFree(d_pub_f);
+    (void)cudaFree(d_priv_f);
+    (void)cudaFree(d_pub_p);
+    (void)cudaFree(d_priv_p);
+}
+
+TEST(V72Rl, DecoupledAdamWdLoss7TelemetryStartGenResumeAndBalancedLeague) {
+    using namespace hydra3::v72;
+    // 1. Verify balanced league table exact 25%/25%/25%/25% distribution!
+    const std::vector<std::uint8_t> h_osm =
+        v72_build_league_seat_table(64, 3, {0U, 1U, 2U}, true, 0.25F, 72001ULL);
+    int table_hist[4]{};
+    for (int g = 0; g < 64; ++g) {
+        int n_opp = 0;
+        for (int s = 0; s < 4; ++s) {
+            if (h_osm[static_cast<std::size_t>(g) * 4U + static_cast<std::size_t>(s)] != 255U) {
+                ++n_opp;
+            }
+        }
+        ASSERT_GE(n_opp, 0);
+        ASSERT_LE(n_opp, 3);
+        ++table_hist[n_opp];
+    }
+    EXPECT_EQ(table_hist[0], 16);
+    EXPECT_EQ(table_hist[1], 16);
+    EXPECT_EQ(table_hist[2], 16);
+    EXPECT_EQ(table_hist[3], 16);
+
+    // 2. End-to-end 2-gen run + --start-gen 3 resume verifying live loss7, decoupled adam_wd,
+    //    eval_ema_beta, critic_lr_exp, decay_clip, kl_ema_forward, TV overflow==0, & privq.ema save!
+    const std::string out_dir = hydra3::v72::test_util::tmp_path("test_v72_rl_p0_e2e");
+    std::filesystem::remove_all(out_dir);
+    V72RlConfig cfg{};
+    cfg.from_scratch = true;
+    cfg.init_actor_ckpt = "__scratch__";
+    cfg.out_dir = out_dir;
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.arch = "fast12m";
+    cfg.critic_arch = "fast12m";
+    cfg.gens = 2;
+    cfg.start_gen = 1;
+    cfg.games = 16;
+    cfg.horizon = 8;
+    cfg.ppo_epochs = 1;
+    cfg.critic_epochs = 1;
+    cfg.minibatch_steps = 4;
+    cfg.actor_anchor_wd = 0.0F;
+    cfg.adam_wd = 0.02F;
+    cfg.critic_lr_exp = 0.5F;
+    cfg.lr_min_ratio = 0.2F;
+    cfg.decay_clip = true;
+    cfg.kl_ema_forward = true;
+    cfg.eval_ema_beta = 0.99F;
+    cfg.ema_beta = 0.90F;
+    cfg.dist_q_rank4 = true;
+    cfg.dr_control_variate = true;
+    cfg.adaptive_dr_cstar = true;
+    cfg.tv_critic_slots = 2;
+    cfg.tv_critic_cap = 256;
+    cfg.aivat_in_rl = true;
+    cfg.imag_deal_m = 2;
+    cfg.save_every = 1;
+    cfg.seed = 72881ULL;
+
+    const V72RlSummary s1 = run_v72_stage2a_ppo(cfg);
+    EXPECT_EQ(s1.gens_done, 2);
+    EXPECT_EQ(s1.nonfinite_steps, 0ULL);
+    EXPECT_EQ(s1.tv_pend_overflow, 0ULL);
+    EXPECT_GT(s1.last_actor_loss_b1, 0.0F);
+    EXPECT_GT(s1.last_actor_loss_rk4, 0.0F);
+    EXPECT_GT(s1.last_actor_grad_norm_a, 0.0F);
+    EXPECT_GT(s1.last_actor_grad_norm_b, 0.0F);
+    EXPECT_GT(s1.last_critic_grad_norm_a, 0.0F);
+    EXPECT_GT(s1.last_critic_grad_norm_b, 0.0F);
+    EXPECT_TRUE(std::isfinite(s1.last_critic_ev));
+    EXPECT_TRUE(std::isfinite(s1.last_critic_bias));
+    EXPECT_GT(s1.last_actor_ema_rel_diff, 0.0F);
+    EXPECT_TRUE(std::filesystem::exists(out_dir + "/actor.ema.safetensors"));
+    EXPECT_TRUE(std::filesystem::exists(out_dir + "/privq.ema.safetensors"));
+
+    // Seamless resume at --start-gen 3 --gens 3 loading actor.ema + privq.ema!
+    V72RlConfig cfg2 = cfg;
+    cfg2.from_scratch = false;
+    cfg2.init_actor_ckpt = out_dir + "/actor.ema.safetensors";
+    cfg2.init_privq_ckpt = out_dir + "/privq.ema.safetensors";
+    cfg2.start_gen = 3;
+    cfg2.gens = 3;
+    const V72RlSummary s2 = run_v72_stage2a_ppo(cfg2);
+    EXPECT_EQ(s2.gens_done, 3);
+    EXPECT_EQ(s2.nonfinite_steps, 0ULL);
+    EXPECT_LT(s2.max_ep0_init_kl, 1.0e-4F);
+
+    std::ifstream mf(out_dir + "/metrics.jsonl");
+    ASSERT_TRUE(mf.is_open());
+    std::string line, last_line;
+    int n_lines = 0;
+    while (std::getline(mf, line)) {
+        if (!line.empty()) {
+            last_line = line;
+            ++n_lines;
+        }
+    }
+    EXPECT_EQ(n_lines, 3);
+    EXPECT_NE(last_line.find("\"gen\":3"), std::string::npos);
+    EXPECT_NE(last_line.find("\"actor/loss_b1\":"), std::string::npos);
+    EXPECT_NE(last_line.find("\"tv_pend_overflow\":0"), std::string::npos);
+    std::filesystem::remove_all(out_dir);
 }
 
 }  // namespace

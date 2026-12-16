@@ -43,6 +43,7 @@ struct Cd1SchurBwdConfig {
     float box_eps = 1.0e-6f;
     float loss_scale = 1.0f;
     bool fused_kl_mode = false;
+    bool normalize_by_unseen = true;
 };
 
 // Supports both General VJP (`fused_kl_mode=false`, `d_probs_or_targets_4x37`

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "hydra3/v72/agari_order_certified.hpp"
 #include "hydra3/v72/v72_bnet.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "hydra3/v72/v72_search.hpp"
@@ -55,6 +56,10 @@ struct V72OorasuState {
     float ura_hit_probs[9]{};  // P(H = k) for k=0..7 and tail k>=8 (ura_hit_probs[0]=1 if !riichi)
     std::int32_t ron_pts_by_ura[9]{};  // exact Ron total points (excl. honba) for +k ura-dora
     std::int32_t tsumo_bp_by_ura[9]{};  // exact Tsumo basic points for +k ura-dora
+    // Exact 32-bit reachable-ura bitmask DP & AgariOrder.CERTIFIED flags (zero FP rounding)
+    std::uint32_t reachable_ura_mask = 1U;
+    std::uint8_t ron_cert = 0U;  // AgariCert
+    std::uint8_t tsumo_cert = 0U;  // AgariCert
 };
 
 inline constexpr float kV72DefaultSearchTau = 0.25F;
@@ -88,6 +93,13 @@ struct V72SearchR34Config {
     float world_temp = 1.0F;
     float fast_rollout_temp = 0.0F;  // 0.0 => greedy v7.2-Fast continuation
     std::uint64_t rng_seed = 72700ULL;
+    bool privq_factorization_a = false;  // VR-1B: strip ura-dora & unify live+dead wall U
+    bool enable_agari_certified = true;  // Exact reachable-ura DP CERT_TOP & Tsumo-only CERT_BOTTOM
+    bool enable_bayes_reweight = false;  // ESS-tempered Bayesian opponent-action reweighting
+    float bayes_ess_floor = 0.45F;  // Auto-tempering ESS floor ratio in (0, 1]
+    float bayes_eps_opp = 0.05F;  // OOD uniform mixture smoothing epsilon in [0, 1)
+    int bayes_max_events = 3;  // Max critical causal opponent events (1..3)
+    const float* eq_logits_host_opt = nullptr;  // Optional host [A] equilibrium anchor for beta > 0
 };
 
 inline void v72_apply_ataraxos_core_defaults(V72SearchR34Config& cfg) noexcept {
@@ -143,6 +155,11 @@ struct V72OverrideGateRecord {
     bool hero_riichi = false;
     float dealin_prob_prior = 0.0F;
     float dealin_prob_challenger = 0.0F;
+    std::uint8_t agari_cert_applied = 0U;  // 0=none, 1=CERT_TOP, 2=CERT_BOTTOM
+    float bayes_beta_star = 0.0F;
+    float bayes_ess_ratio = 1.0F;
+    int bayes_n_events = 0;
+    float bayes_ms = 0.0F;
 };
 
 struct V72SearchR34Result {
@@ -159,6 +176,11 @@ struct V72SearchR34Result {
     float sparta_z_top2 = 0.0F;
     float sparta_z_vs_prior = 0.0F;  // signed challenger z vs prior (0 when prior_best wins)
     float confirm_eb_lower = 0.0F;  // paired one-sided Student-t confirmation LCB on (best - prior)
+    std::uint8_t agari_cert_applied = 0U;  // 0=none, 1=CERT_TOP, 2=CERT_BOTTOM
+    float bayes_beta_star = 0.0F;
+    float bayes_ess_ratio = 1.0F;
+    int bayes_n_events = 0;
+    float bayes_ms = 0.0F;
     float q_r3[125]{};
     float q_r4[125]{};
 };
@@ -222,6 +244,32 @@ void v72_extract_public_search_state(
     float row_sums_4_out[4],
     float col_sums_37_out[37]
 );
+
+// 1-warp 6-step bisection GPU ESS auto-tempering kernel entry point (STACK: 0):
+// finds beta* in [0, 1] maximizing beta subject to ESS(beta*) >= ess_floor_ratio * k_pool.
+void v72_bayes_auto_temper_gpu(
+    const float* d_log_lik,
+    int k_pool,
+    float ess_floor_ratio,
+    float* d_weights_out,
+    float* d_meta2_out,
+    cudaStream_t stream = nullptr
+);
+
+struct V72R4CompactDescParams {
+    const std::int8_t* dense_desc = nullptr;
+    const std::int32_t* ev_lens = nullptr;
+    const std::uint8_t* latch_done = nullptr;
+    const std::uint8_t* roll_done = nullptr;
+    std::int8_t* compact_desc = nullptr;
+    std::uint32_t* offsets_out = nullptr;
+    std::uint8_t* lc_out = nullptr;
+    std::uint32_t* d_tc2 = nullptr;
+    int lanes = 0;
+    std::uint32_t cap_cands = 0U;
+};
+
+void v72_r4_compact_desc_run(const V72R4CompactDescParams& params, cudaStream_t stream = nullptr);
 
 class V72SearchR34Engine {
 public:
@@ -298,6 +346,8 @@ private:
     std::int32_t* d_root_evl_ = nullptr;
     float* d_root_rows4_ = nullptr;
     float* d_root_cols37_ = nullptr;
+    std::uint8_t* d_root_forbid_ = nullptr;  // [4 * 37]
+    float* d_root_eq_logits_ = nullptr;  // [125]
 
     // Rung-3 Deal-In + Oorasu buffers
     std::uint8_t* d_opp_hands_ = nullptr;  // [max_K, 3, 34]
@@ -335,13 +385,24 @@ private:
     std::uint32_t* d_latched_ev_ = nullptr;  // [max_roll_lanes, 72]
     std::int32_t* d_latched_evl_ = nullptr;  // [max_roll_lanes]
     std::uint8_t* d_lane_latched_ = nullptr;  // [max_roll_lanes]
+    std::uint8_t* d_roll_done_ = nullptr;  // [max_roll_lanes]
+    int* d_roll_world_orig_ = nullptr;  // [max_worlds] canonical original world indices for CRN RNG
     std::uint32_t* d_latch_cnt_ = nullptr;  // [2]: {latched_cnt, max_latched_evlen}
     float* d_leaf_util_ = nullptr;  // [max_roll_lanes]
+    // ESS-tempered Bayesian opponent-action reweighting buffers
+    float* d_bayes_ll_ = nullptr;  // [max_worlds]
+    float* d_bayes_w_ = nullptr;  // [max_worlds]
+    float* d_bayes_meta2_ = nullptr;  // [2]: {beta_star, ess_ratio}
+    std::int32_t* d_bayes_tgt_act_ = nullptr;  // [max_roll_lanes]
+    int* d_bayes_world_idx_ = nullptr;  // [max_roll_lanes]
     std::uint32_t* h_tc2_pin_ = nullptr;
     std::uint32_t* h_latch_cnt_pin_ = nullptr;
     float* h_leaf_util_pin_ = nullptr;
     float* h_q_kxa_pin_ =
         nullptr;  // [max_worlds_ * 125] pinned host slab for Sec 10 control variate
+    float* h_bayes_w_pin_ = nullptr;  // [max_worlds_]
+    float* h_bayes_meta2_pin_ = nullptr;  // [2]
+    std::uint8_t* h_worlds_pin_ = nullptr;  // [max_worlds_ * 148]
     void* h_stage_pin_ = nullptr;  // Pinned host staging for zero-stall async H2D/D2H
 };
 

@@ -1,12 +1,18 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -35,6 +41,441 @@ constexpr Sz align_up(Sz n, Sz a) noexcept {
 void ck(cudaError_t err, const char* msg) {
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
+    }
+}
+
+bool is_no_wd_region_b_param(const std::string& name) noexcept {
+    if (name.find("gamma") != std::string::npos || name.find("alpha_sb") != std::string::npos ||
+        name.find("b_graph") != std::string::npos || name.find("attnres.q.") != std::string::npos ||
+        name == "critic.pma_seeds" || name == "belief.b1_bias" || name == "belief.b_b2_wait" ||
+        name == "belief.b_b2_danger" || name == "event_gru.dw1_b" || name == "event_gru.dw2_b" ||
+        name == "event_gru.gru_bx" || name == "event_gru.gru_bh") {
+        return true;
+    }
+    const Sz dot = name.rfind('.');
+    if (dot != std::string::npos && dot + 1U < name.size()) {
+        const std::string leaf = name.substr(dot + 1U);
+        return (leaf == "b" || leaf.rfind("b_", 0U) == 0U);
+    }
+    return false;
+}
+
+struct SliceRadiusArgs {
+    const float* weight_f32 = nullptr;
+    float* radii_out = nullptr;
+    int rows = 0;
+    int slice_cols = 0;
+    int full_cols = 0;
+    int num_slices = 0;
+    bool col_slices = false;
+};
+
+__global__ void __launch_bounds__(256, 4) v72_compute_slice_frob_radii_kernel(SliceRadiusArgs a) {
+    const int sl = static_cast<int>(blockIdx.x);
+    if (sl >= a.num_slices) {
+        return;
+    }
+    __shared__ double s_red[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    const Sz sc = static_cast<Sz>(a.slice_cols);
+    const Sz fc = static_cast<Sz>(a.full_cols);
+    const Sz mn = static_cast<Sz>(a.rows) * sc;
+    const Sz sl_u = static_cast<Sz>(sl);
+
+    double loc = 0.0;
+    for (Sz i = static_cast<Sz>(tid); i < mn; i += 256U) {
+        Sz phys = 0U;
+        if (a.col_slices) {
+            const Sz r = i / sc;
+            const Sz c = i - r * sc;
+            phys = r * fc + sl_u * sc + c;
+        } else {
+            phys = sl_u * mn + i;
+        }
+        const float w = a.weight_f32[phys];
+        loc += static_cast<double>(w) * static_cast<double>(w);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        loc += __shfl_xor_sync(0xFFFFFFFFU, loc, off);
+    }
+    if ((tid & 31) == 0) {
+        s_red[tid >> 5] = loc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double tot = 0.0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            tot += s_red[w];
+        }
+        a.radii_out[sl] = static_cast<float>(sqrt(tot));
+    }
+}
+
+std::string json_escape_str(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8U);
+    for (char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        switch (c) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\b':
+                out += "\\b";
+                break;
+            case '\f':
+                out += "\\f";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default:
+                if (c < 0x20U) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string format_shape(const std::vector<Sz>& shape) {
+    std::ostringstream os;
+    os << "[";
+    for (Sz i = 0U; i < shape.size(); ++i) {
+        if (i > 0U) {
+            os << ",";
+        }
+        os << shape[i];
+    }
+    os << "]";
+    return os.str();
+}
+
+struct SafetensorsEntry {
+    std::string dtype;
+    std::vector<Sz> shape;
+    Sz b0 = 0U;
+    Sz b1 = 0U;
+    bool has_dtype = false;
+    bool has_shape = false;
+    bool has_offsets = false;
+};
+
+void skip_json_ws(const std::string& s, Sz& pos) noexcept {
+    while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos])) != 0) {
+        ++pos;
+    }
+}
+
+std::string parse_json_str(const std::string& s, Sz& pos) {
+    skip_json_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '"') {
+        throw std::runtime_error("v72 load_safetensors: expected JSON string");
+    }
+    ++pos;
+    std::string out;
+    while (pos < s.size()) {
+        const char ch = s[pos++];
+        if (ch == '"') {
+            return out;
+        }
+        if (ch == '\\') {
+            if (pos >= s.size()) {
+                throw std::runtime_error("v72 load_safetensors: unterminated JSON escape");
+            }
+            const char esc = s[pos++];
+            switch (esc) {
+                case '"':
+                case '\\':
+                case '/':
+                    out.push_back(esc);
+                    break;
+                case 'b':
+                    out.push_back('\b');
+                    break;
+                case 'f':
+                    out.push_back('\f');
+                    break;
+                case 'n':
+                    out.push_back('\n');
+                    break;
+                case 'r':
+                    out.push_back('\r');
+                    break;
+                case 't':
+                    out.push_back('\t');
+                    break;
+                case 'u': {
+                    if (pos + 4U > s.size()) {
+                        throw std::runtime_error("v72 load_safetensors: invalid \\u escape");
+                    }
+                    const unsigned long cp = std::stoul(s.substr(pos, 4U), nullptr, 16);
+                    pos += 4U;
+                    out.push_back(static_cast<char>(cp & 0x7FU));
+                    break;
+                }
+                default:
+                    out.push_back(esc);
+                    break;
+            }
+        } else {
+            out.push_back(ch);
+        }
+    }
+    throw std::runtime_error("v72 load_safetensors: unterminated JSON string");
+}
+
+Sz parse_json_uint(const std::string& s, Sz& pos) {
+    skip_json_ws(s, pos);
+    const Sz start = pos;
+    while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos])) != 0) {
+        ++pos;
+    }
+    if (pos == start) {
+        throw std::runtime_error("v72 load_safetensors: expected unsigned integer in header");
+    }
+    return static_cast<Sz>(std::stoull(s.substr(start, pos - start)));
+}
+
+std::vector<Sz> parse_json_uint_array(const std::string& s, Sz& pos) {
+    skip_json_ws(s, pos);
+    if (pos >= s.size() || s[pos] != '[') {
+        throw std::runtime_error("v72 load_safetensors: expected '[' in header");
+    }
+    ++pos;
+    std::vector<Sz> vals;
+    skip_json_ws(s, pos);
+    if (pos < s.size() && s[pos] == ']') {
+        ++pos;
+        return vals;
+    }
+    while (true) {
+        vals.push_back(parse_json_uint(s, pos));
+        skip_json_ws(s, pos);
+        if (pos >= s.size()) {
+            throw std::runtime_error("v72 load_safetensors: unterminated array in header");
+        }
+        if (s[pos] == ']') {
+            ++pos;
+            return vals;
+        }
+        if (s[pos] != ',') {
+            throw std::runtime_error("v72 load_safetensors: expected ',' or ']' in array");
+        }
+        ++pos;
+    }
+}
+
+void skip_json_value(const std::string& s, Sz& pos) {
+    skip_json_ws(s, pos);
+    if (pos >= s.size()) {
+        throw std::runtime_error("v72 load_safetensors: unexpected end of JSON header");
+    }
+    const char ch = s[pos];
+    if (ch == '"') {
+        (void)parse_json_str(s, pos);
+        return;
+    }
+    if (ch == '{') {
+        ++pos;
+        skip_json_ws(s, pos);
+        if (pos < s.size() && s[pos] == '}') {
+            ++pos;
+            return;
+        }
+        while (true) {
+            (void)parse_json_str(s, pos);
+            skip_json_ws(s, pos);
+            if (pos >= s.size() || s[pos] != ':') {
+                throw std::runtime_error("v72 load_safetensors: expected ':' in JSON object");
+            }
+            ++pos;
+            skip_json_value(s, pos);
+            skip_json_ws(s, pos);
+            if (pos >= s.size()) {
+                throw std::runtime_error("v72 load_safetensors: unterminated JSON object");
+            }
+            if (s[pos] == '}') {
+                ++pos;
+                return;
+            }
+            if (s[pos] != ',') {
+                throw std::runtime_error("v72 load_safetensors: expected ',' or '}'");
+            }
+            ++pos;
+        }
+    }
+    if (ch == '[') {
+        ++pos;
+        skip_json_ws(s, pos);
+        if (pos < s.size() && s[pos] == ']') {
+            ++pos;
+            return;
+        }
+        while (true) {
+            skip_json_value(s, pos);
+            skip_json_ws(s, pos);
+            if (pos >= s.size()) {
+                throw std::runtime_error("v72 load_safetensors: unterminated JSON array");
+            }
+            if (s[pos] == ']') {
+                ++pos;
+                return;
+            }
+            if (s[pos] != ',') {
+                throw std::runtime_error("v72 load_safetensors: expected ',' or ']'");
+            }
+            ++pos;
+        }
+    }
+    while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
+           std::isspace(static_cast<unsigned char>(s[pos])) == 0) {
+        ++pos;
+    }
+}
+
+std::unordered_map<std::string, SafetensorsEntry> parse_safetensors_header(
+    const std::string& hstr
+) {
+    std::unordered_map<std::string, SafetensorsEntry> entries;
+    Sz pos = 0U;
+    skip_json_ws(hstr, pos);
+    if (pos >= hstr.size() || hstr[pos] != '{') {
+        throw std::runtime_error("v72 load_safetensors: header must be a JSON object");
+    }
+    ++pos;
+    skip_json_ws(hstr, pos);
+    if (pos < hstr.size() && hstr[pos] == '}') {
+        return entries;
+    }
+    while (true) {
+        const std::string key = parse_json_str(hstr, pos);
+        skip_json_ws(hstr, pos);
+        if (pos >= hstr.size() || hstr[pos] != ':') {
+            throw std::runtime_error("v72 load_safetensors: expected ':' after key " + key);
+        }
+        ++pos;
+        if (key == "__metadata__") {
+            skip_json_value(hstr, pos);
+        } else {
+            skip_json_ws(hstr, pos);
+            if (pos >= hstr.size() || hstr[pos] != '{') {
+                throw std::runtime_error("v72 load_safetensors: malformed entry " + key);
+            }
+            ++pos;
+            SafetensorsEntry ent{};
+            skip_json_ws(hstr, pos);
+            if (pos < hstr.size() && hstr[pos] != '}') {
+                while (true) {
+                    const std::string field = parse_json_str(hstr, pos);
+                    skip_json_ws(hstr, pos);
+                    if (pos >= hstr.size() || hstr[pos] != ':') {
+                        throw std::runtime_error("v72 load_safetensors: malformed field in " + key);
+                    }
+                    ++pos;
+                    if (field == "dtype") {
+                        ent.dtype = parse_json_str(hstr, pos);
+                        ent.has_dtype = true;
+                    } else if (field == "shape") {
+                        ent.shape = parse_json_uint_array(hstr, pos);
+                        ent.has_shape = true;
+                    } else if (field == "data_offsets") {
+                        const auto offs = parse_json_uint_array(hstr, pos);
+                        if (offs.size() != 2U) {
+                            throw std::runtime_error(
+                                "v72 load_safetensors: invalid data_offsets on " + key
+                            );
+                        }
+                        ent.b0 = offs[0];
+                        ent.b1 = offs[1];
+                        ent.has_offsets = true;
+                    } else {
+                        skip_json_value(hstr, pos);
+                    }
+                    skip_json_ws(hstr, pos);
+                    if (pos >= hstr.size()) {
+                        throw std::runtime_error("v72 load_safetensors: unterminated entry " + key);
+                    }
+                    if (hstr[pos] == '}') {
+                        ++pos;
+                        break;
+                    }
+                    if (hstr[pos] != ',') {
+                        throw std::runtime_error("v72 load_safetensors: expected ',' in " + key);
+                    }
+                    ++pos;
+                }
+            } else if (pos < hstr.size()) {
+                ++pos;
+            }
+            entries.emplace(key, std::move(ent));
+        }
+        skip_json_ws(hstr, pos);
+        if (pos >= hstr.size()) {
+            throw std::runtime_error("v72 load_safetensors: unterminated top-level header");
+        }
+        if (hstr[pos] == '}') {
+            break;
+        }
+        if (hstr[pos] != ',') {
+            throw std::runtime_error("v72 load_safetensors: expected ',' or '}' in header");
+        }
+        ++pos;
+    }
+    return entries;
+}
+
+struct PosixFdGuard {
+    int fd = -1;
+
+    ~PosixFdGuard() {
+        if (fd >= 0) {
+            (void)::close(fd);
+        }
+    }
+
+    PosixFdGuard() = default;
+
+    explicit PosixFdGuard(int f) noexcept : fd(f) {}
+
+    PosixFdGuard(const PosixFdGuard&) = delete;
+    PosixFdGuard& operator=(const PosixFdGuard&) = delete;
+};
+
+void posix_write_all(int fd, const void* buf, Sz nbytes, const std::string& path) {
+    const auto* ptr = static_cast<const std::uint8_t*>(buf);
+    Sz rem = nbytes;
+    while (rem > 0U) {
+        const ssize_t w = ::write(fd, ptr, rem);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::runtime_error(
+                "v72 save_safetensors: write error on " + path + ": " + std::strerror(errno)
+            );
+        }
+        if (w == 0) {
+            throw std::runtime_error("v72 save_safetensors: short write on " + path);
+        }
+        ptr += static_cast<Sz>(w);
+        rem -= static_cast<Sz>(w);
     }
 }
 
@@ -117,13 +558,40 @@ struct LayoutBuilder {
     std::vector<V72TensorSlice> slices;
     std::vector<V72MuonMatrixSpec> muon_specs;
     Sz cur = 0U;
+    Sz radii_cur = 0U;
 
-    Sz add_muon(const std::string& name, int rows, int cols, int num_slices) {
+    Sz add_muon(
+        const std::string& name,
+        int rows,
+        int cols,
+        int num_slices,
+        bool col_slices = false,
+        bool is_attn_head = false,
+        bool is_row_sphere = false,
+        int per_head_slices = 0
+    ) {
         cur = align_up(cur, kAlignElems);
         const Sz off = cur;
         const Sz n = static_cast<Sz>(rows) * static_cast<Sz>(cols);
         slices.push_back({name, off, n, {static_cast<Sz>(rows), static_cast<Sz>(cols)}});
-        muon_specs.push_back({off, rows, cols, num_slices});
+        const Sz rad_whole = radii_cur;
+        radii_cur += static_cast<Sz>(std::max(1, num_slices));
+        Sz rad_ph = rad_whole;
+        if (is_attn_head && per_head_slices > 0) {
+            rad_ph = radii_cur;
+            radii_cur += static_cast<Sz>(per_head_slices);
+        }
+        muon_specs.push_back(
+            {off,
+             rows,
+             cols,
+             num_slices,
+             col_slices,
+             is_attn_head,
+             is_row_sphere,
+             rad_whole,
+             rad_ph}
+        );
         cur += n;
         return off;
     }
@@ -206,8 +674,8 @@ LayoutOffsets build_layout(const V72ModelConfig& c, bool enable_qboost_4seat, La
     // Region A: Muon 2D matrices
     for (int l = 0; l < c.depth; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
-        o.w_qgkv[l] = lb.add_muon(p + "w_qgkv", 4 * W, W, 4);
-        o.w_o[l] = lb.add_muon(p + "w_o", W, W, 1);
+        o.w_qgkv[l] = lb.add_muon(p + "w_qgkv", 4 * W, W, 4, false, true, false, 4 * H);
+        o.w_o[l] = lb.add_muon(p + "w_o", W, W, 1, true, true, false, H);
         o.w_gate_up[l] = lb.add_muon(p + "w_gate_up", 2 * F, W, 2);
         o.w_down[l] = lb.add_muon(p + "w_down", W, F, 1);
     }
@@ -217,8 +685,8 @@ LayoutOffsets build_layout(const V72ModelConfig& c, bool enable_qboost_4seat, La
     o.w_glob = lb.add_muon("scorer.w_glob", W, W, 1);
     o.w_scorer_mid = lb.add_muon("scorer.w_mid", W, W, 1);
     o.w_critic_in = lb.add_muon("critic.w_in", W, 4 * W, 1);
-    o.w_sb1 = lb.add_muon("critic.w_sb1", W, W, 1);
-    o.w_sb2 = lb.add_muon("critic.w_sb2", W, W, 1);
+    o.w_sb1 = lb.add_muon("critic.w_sb1", W, W, 1, false, false, true, 0);
+    o.w_sb2 = lb.add_muon("critic.w_sb2", W, W, 1, false, false, true, 0);
     o.muon_numel = align_up(lb.cur, kAlignElems);
     lb.cur = o.muon_numel;
 
@@ -429,6 +897,10 @@ V72ModelParams& V72ModelParams::operator=(V72ModelParams&& o) noexcept {
     weight_bf16 = std::exchange(o.weight_bf16, nullptr);
     grad_f32 = std::exchange(o.grad_f32, nullptr);
     ema_f32 = std::exchange(o.ema_f32, nullptr);
+    adam_live_lane_mask4 = std::exchange(o.adam_live_lane_mask4, nullptr);
+    adam_wd_lane_mask4 = std::exchange(o.adam_wd_lane_mask4, nullptr);
+    hyperball_radii_f32 = std::exchange(o.hyperball_radii_f32, nullptr);
+    hyperball_radii_count = std::exchange(o.hyperball_radii_count, 0U);
     f32 = o.f32;
     bf16 = o.bf16;
     grad = o.grad;
@@ -447,10 +919,20 @@ void V72ModelParams::free_all() noexcept {
         (void)cudaFree(grad_f32);
     if (ema_f32 != nullptr)
         (void)cudaFree(ema_f32);
+    if (adam_live_lane_mask4 != nullptr)
+        (void)cudaFree(adam_live_lane_mask4);
+    if (adam_wd_lane_mask4 != nullptr)
+        (void)cudaFree(adam_wd_lane_mask4);
+    if (hyperball_radii_f32 != nullptr)
+        (void)cudaFree(hyperball_radii_f32);
     master_f32 = nullptr;
     weight_bf16 = nullptr;
     grad_f32 = nullptr;
     ema_f32 = nullptr;
+    adam_live_lane_mask4 = nullptr;
+    adam_wd_lane_mask4 = nullptr;
+    hyperball_radii_f32 = nullptr;
+    hyperball_radii_count = 0U;
     enable_qboost_4seat = false;
     total_numel = muon_numel = adamw_numel = 0U;
 }
@@ -471,6 +953,7 @@ void V72ModelParams::allocate_and_init(
     total_numel = o.total_numel;
     slices = std::move(lb.slices);
     muon_specs = std::move(lb.muon_specs);
+    hyperball_radii_count = lb.radii_cur;
 
     ck(cudaMalloc(&master_f32, total_numel * sizeof(float)), "v72 malloc master_f32");
     ck(cudaMalloc(&weight_bf16, total_numel * sizeof(Bf16)), "v72 malloc weight_bf16");
@@ -478,6 +961,40 @@ void V72ModelParams::allocate_and_init(
     ck(cudaMemset(grad_f32, 0, total_numel * sizeof(float)), "v72 zero grad");
     if (init_ema) {
         ck(cudaMalloc(&ema_f32, total_numel * sizeof(float)), "v72 malloc ema_f32");
+    }
+    if (adamw_numel > 0U) {
+        const Sz adam_n4 = adamw_numel / 4U;
+        std::vector<std::uint8_t> h_live(adam_n4, 0U);
+        std::vector<std::uint8_t> h_wd(adam_n4, 0U);
+        for (const auto& sl : slices) {
+            if (sl.offset < muon_numel) {
+                continue;
+            }
+            const bool allow_wd = !is_no_wd_region_b_param(sl.name);
+            const Sz rel0 = sl.offset - muon_numel;
+            for (Sz k = 0U; k < sl.numel; ++k) {
+                const Sz idx = rel0 + k;
+                const Sz q = idx >> 2U;
+                const unsigned int lane = static_cast<unsigned int>(idx & 3U);
+                if (q < adam_n4) {
+                    const auto bit = static_cast<std::uint8_t>(1U << lane);
+                    h_live[q] |= bit;
+                    if (allow_wd) {
+                        h_wd[q] |= bit;
+                    }
+                }
+            }
+        }
+        ck(cudaMalloc(&adam_live_lane_mask4, adam_n4), "v72 malloc adam_live_lane_mask4");
+        ck(cudaMalloc(&adam_wd_lane_mask4, adam_n4), "v72 malloc adam_wd_lane_mask4");
+        ck(cudaMemcpy(adam_live_lane_mask4, h_live.data(), adam_n4, cudaMemcpyHostToDevice),
+           "v72 upload adam_live_lane_mask4");
+        ck(cudaMemcpy(adam_wd_lane_mask4, h_wd.data(), adam_n4, cudaMemcpyHostToDevice),
+           "v72 upload adam_wd_lane_mask4");
+    }
+    if (hyperball_radii_count > 0U) {
+        ck(cudaMalloc(&hyperball_radii_f32, hyperball_radii_count * sizeof(float)),
+           "v72 malloc hyperball_radii_f32");
     }
 
     std::vector<float> h(total_numel, 0.0F);
@@ -516,7 +1033,7 @@ void V72ModelParams::allocate_and_init(
         return false;
     };
 
-    const float res_scale = 1.0F / std::sqrt(2.0F * static_cast<float>(cfg.depth));
+    const float res_scale = 1.0F / std::sqrt(2.0F * static_cast<float>(cfg.effective_depth()));
     for (const auto& s : slices) {
         if (s.name.find("gamma") != std::string::npos) {
             fill_const(s.offset, s.numel, 1.0F);
@@ -530,6 +1047,14 @@ void V72ModelParams::allocate_and_init(
              s.name == "scorer.w_q_rank4_opp")
         ) {
             // Zero-init privileged Q-head output vector / distributional 4-rank head per v7.2 spec
+        } else if (s.name == "event_gru.dw1_w" || s.name == "event_gru.dw2_w") {
+            // Depthwise 1D causal conv fan-in is kernel size K=5 (shape[0]), not channels D_e=128.
+            const float fan_k = static_cast<float>(std::max<Sz>(1U, s.shape[0]));
+            fill_norm(s.offset, s.numel, std::sqrt(2.0F / fan_k));
+        } else if (s.name == "event_gru.gru_wx" || s.name == "event_gru.gru_wh") {
+            // GRU weights are stored [D_e, 3*D_e] (row-major fan_in x fan_out): use fan_in=D_e.
+            const float fan_in = static_cast<float>(std::max<Sz>(1U, s.shape[0]));
+            fill_norm(s.offset, s.numel, 1.0F / std::sqrt(fan_in));
         } else if (s.shape.size() == 2U) {
             const float fan_in = static_cast<float>(s.shape[1]);
             float sd = 1.0F / std::sqrt(fan_in);
@@ -557,8 +1082,52 @@ void V72ModelParams::allocate_and_init(
     bf16 = bind_ptrs(weight_bf16, cfg, enable_qboost_4seat, o);
     grad = bind_ptrs(grad_f32, cfg, enable_qboost_4seat, o);
     ema = bind_ptrs(ema_f32, cfg, enable_qboost_4seat, o);
+    refresh_hyperball_radii(nullptr);
     sync_bf16_from_f32(nullptr);
     ck(cudaDeviceSynchronize(), "v72 sync init");
+}
+
+void V72ModelParams::refresh_hyperball_radii(cudaStream_t stream) const {
+    if (hyperball_radii_f32 == nullptr || master_f32 == nullptr || hyperball_radii_count == 0U) {
+        return;
+    }
+    const int H = cfg.heads;
+    for (const auto& sp : muon_specs) {
+        const int sr_w = sp.rows / sp.num_slices;
+        const SliceRadiusArgs ra_whole{
+            master_f32 + sp.offset,
+            hyperball_radii_f32 + sp.radius_off_whole,
+            sr_w,
+            sp.cols,
+            sp.cols,
+            sp.num_slices,
+            false
+        };
+        v72_compute_slice_frob_radii_kernel<<<
+            static_cast<unsigned int>(sp.num_slices),
+            256U,
+            0U,
+            stream>>>(ra_whole);
+        if (sp.is_attn_head && sp.radius_off_perhead != sp.radius_off_whole && H > 0) {
+            const int ph_slices = sp.col_slices ? H : (4 * H);
+            const int ph_rows = sp.col_slices ? sp.rows : (sp.rows / ph_slices);
+            const int ph_cols = sp.col_slices ? (sp.cols / ph_slices) : sp.cols;
+            const SliceRadiusArgs ra_ph{
+                master_f32 + sp.offset,
+                hyperball_radii_f32 + sp.radius_off_perhead,
+                ph_rows,
+                ph_cols,
+                sp.cols,
+                ph_slices,
+                sp.col_slices
+            };
+            v72_compute_slice_frob_radii_kernel<<<
+                static_cast<unsigned int>(ph_slices),
+                256U,
+                0U,
+                stream>>>(ra_ph);
+        }
+    }
 }
 
 void V72ModelParams::zero_grad(cudaStream_t stream) const {
@@ -588,7 +1157,11 @@ void V72ModelParams::update_ema(float beta, cudaStream_t stream) const {
     v72_ema_update_kernel<<<blocks, 256U, 0U, stream>>>(ema_f32, master_f32, beta, total_numel);
 }
 
-void V72ModelParams::save_safetensors(const std::string& path, bool use_ema) const {
+void V72ModelParams::save_safetensors(
+    const std::string& path,
+    bool use_ema,
+    const std::map<std::string, std::string>* metadata
+) const {
     const float* src_dev = (use_ema && ema_f32 != nullptr) ? ema_f32 : master_f32;
     std::vector<float> h(total_numel);
     ck(cudaMemcpy(h.data(), src_dev, total_numel * sizeof(float), cudaMemcpyDeviceToHost),
@@ -596,12 +1169,28 @@ void V72ModelParams::save_safetensors(const std::string& path, bool use_ema) con
 
     std::ostringstream hdr;
     hdr << "{";
+    bool first_entry = true;
+    if (metadata != nullptr && !metadata->empty()) {
+        hdr << "\"__metadata__\":{";
+        bool first_meta = true;
+        for (const auto& [k, v] : *metadata) {
+            if (!first_meta) {
+                hdr << ",";
+            }
+            first_meta = false;
+            hdr << "\"" << json_escape_str(k) << "\":\"" << json_escape_str(v) << "\"";
+        }
+        hdr << "}";
+        first_entry = false;
+    }
     Sz byte_off = 0U;
     for (Sz i = 0U; i < slices.size(); ++i) {
         const auto& s = slices[i];
         const Sz nbytes = s.numel * sizeof(float);
-        if (i > 0U)
+        if (!first_entry) {
             hdr << ",";
+        }
+        first_entry = false;
         hdr << "\"" << s.name << "\":{\"dtype\":\"F32\",\"shape\":[";
         for (Sz j = 0U; j < s.shape.size(); ++j) {
             if (j > 0U)
@@ -618,20 +1207,44 @@ void V72ModelParams::save_safetensors(const std::string& path, bool use_ema) con
     }
     const std::uint64_t hlen = static_cast<std::uint64_t>(hstr.size());
 
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        throw std::runtime_error("v72 save_safetensors: failed to open " + path);
-    }
-    out.write(reinterpret_cast<const char*>(&hlen), 8);
-    out.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
-    for (const auto& s : slices) {
-        out.write(
-            reinterpret_cast<const char*>(h.data() + s.offset),
-            static_cast<std::streamsize>(s.numel * sizeof(float))
+    const std::string tmp_path = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    PosixFdGuard guard(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
+    if (guard.fd < 0) {
+        throw std::runtime_error(
+            "v72 save_safetensors: failed to open " + tmp_path + ": " + std::strerror(errno)
         );
     }
-    if (!out.good()) {
-        throw std::runtime_error("v72 save_safetensors: write error on " + path);
+    try {
+        posix_write_all(guard.fd, &hlen, 8U, tmp_path);
+        posix_write_all(guard.fd, hstr.data(), hstr.size(), tmp_path);
+        for (const auto& s : slices) {
+            posix_write_all(guard.fd, h.data() + s.offset, s.numel * sizeof(float), tmp_path);
+        }
+        if (::fsync(guard.fd) != 0) {
+            throw std::runtime_error(
+                "v72 save_safetensors: fsync failed on " + tmp_path + ": " + std::strerror(errno)
+            );
+        }
+        const int close_rc = ::close(guard.fd);
+        guard.fd = -1;
+        if (close_rc != 0) {
+            throw std::runtime_error(
+                "v72 save_safetensors: close failed on " + tmp_path + ": " + std::strerror(errno)
+            );
+        }
+        if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+            throw std::runtime_error(
+                "v72 save_safetensors: atomic rename failed " + tmp_path + " -> " + path + ": " +
+                std::strerror(errno)
+            );
+        }
+    } catch (...) {
+        if (guard.fd >= 0) {
+            (void)::close(guard.fd);
+            guard.fd = -1;
+        }
+        (void)::unlink(tmp_path.c_str());
+        throw;
     }
 }
 
@@ -647,6 +1260,10 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
     }
     std::string hstr(static_cast<Sz>(hlen), '\0');
     in.read(hstr.data(), static_cast<std::streamsize>(hlen));
+    if (!in.good()) {
+        throw std::runtime_error("v72 load_safetensors: truncated header in " + path);
+    }
+    const auto entries = parse_safetensors_header(hstr);
     const std::streamoff data_base = static_cast<std::streamoff>(8ULL + hlen);
 
     std::vector<float> h(total_numel, 0.0F);
@@ -655,9 +1272,8 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
        "v72 load_safetensors pre-read");
 
     for (const auto& s : slices) {
-        const std::string key = "\"" + s.name + "\":";
-        const Sz pos = hstr.find(key);
-        if (pos == std::string::npos) {
+        const auto it = entries.find(s.name);
+        if (it == entries.end()) {
             if (s.name == "scorer.w_q_rank4_opp" || s.name == "scorer.b_q_rank4_opp") {
                 // Backwards-compatible zero-init when loading older [4, W] PrivQ checkpoints!
                 std::fill(
@@ -669,23 +1285,33 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
             }
             throw std::runtime_error("v72 load_safetensors: missing tensor " + s.name);
         }
-        const Sz off_pos = hstr.find("\"data_offsets\":[", pos);
-        if (off_pos == std::string::npos) {
+        const auto& ent = it->second;
+        if (!ent.has_dtype || !ent.has_shape || !ent.has_offsets) {
             throw std::runtime_error("v72 load_safetensors: malformed entry " + s.name);
         }
-        const Sz lb = off_pos + 16U;
-        const Sz comma = hstr.find(',', lb);
-        const Sz rb = hstr.find(']', comma);
-        const Sz b0 = std::stoull(hstr.substr(lb, comma - lb));
-        const Sz b1 = std::stoull(hstr.substr(comma + 1U, rb - comma - 1U));
-        if ((b1 - b0) != s.numel * sizeof(float)) {
+        if (ent.dtype != "F32") {
+            throw std::runtime_error(
+                "v72 load_safetensors: dtype mismatch on " + s.name + " (expected F32, got " +
+                ent.dtype + ")"
+            );
+        }
+        if (ent.shape != s.shape) {
+            throw std::runtime_error(
+                "v72 load_safetensors: shape mismatch on " + s.name + " (expected " +
+                format_shape(s.shape) + ", got " + format_shape(ent.shape) + ")"
+            );
+        }
+        if (ent.b1 < ent.b0 || (ent.b1 - ent.b0) != s.numel * sizeof(float)) {
             throw std::runtime_error("v72 load_safetensors: size mismatch on " + s.name);
         }
-        in.seekg(data_base + static_cast<std::streamoff>(b0), std::ios::beg);
+        in.seekg(data_base + static_cast<std::streamoff>(ent.b0), std::ios::beg);
         in.read(
             reinterpret_cast<char*>(h.data() + s.offset),
             static_cast<std::streamsize>(s.numel * sizeof(float))
         );
+        if (!in.good()) {
+            throw std::runtime_error("v72 load_safetensors: truncated tensor data on " + s.name);
+        }
     }
     ck(cudaMemcpy(dst_dev, h.data(), total_numel * sizeof(float), cudaMemcpyHostToDevice),
        "v72 load_safetensors upload");
@@ -701,6 +1327,7 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
                ),
                "v72 load_safetensors sync ema");
         }
+        refresh_hyperball_radii(nullptr);
         sync_bf16_from_f32(nullptr);
     }
     ck(cudaDeviceSynchronize(), "v72 load_safetensors sync");
@@ -771,6 +1398,7 @@ void V72ModelParams::init_privq_from_actor(const V72ModelParams& actor, cudaStre
            ),
            "v72 init_privq sync ema");
     }
+    refresh_hyperball_radii(stream);
     sync_bf16_from_f32(stream);
 }
 
@@ -815,10 +1443,18 @@ void V72OptState::allocate(const V72ModelParams& params) {
     ck(cudaMalloc(&nonfinite_dev, 2U * sizeof(std::uint32_t)), "v72 opt nonfinite");
     ck(cudaMemset(nonfinite_dev, 0, 2U * sizeof(std::uint32_t)), "v72 opt zero nonfinite");
     muon_scratch_floats = 0U;
+    const int H = params.cfg.heads;
     for (const auto& sp : params.muon_specs) {
         const int sr = sp.rows / sp.num_slices;
         muon_scratch_floats =
             std::max(muon_scratch_floats, v72_muon_scratch_floats(sr, sp.cols, sp.num_slices));
+        if (sp.is_attn_head && H > 0) {
+            const int ph_sl = sp.col_slices ? H : (4 * H);
+            const int ph_r = sp.col_slices ? sp.rows : (sp.rows / ph_sl);
+            const int ph_c = sp.col_slices ? (sp.cols / ph_sl) : sp.cols;
+            muon_scratch_floats =
+                std::max(muon_scratch_floats, v72_muon_scratch_floats(ph_r, ph_c, ph_sl));
+        }
     }
     if (muon_scratch_floats > 0U) {
         ck(cudaMalloc(&muon_scratch_f32, muon_scratch_floats * sizeof(float)), "v72 muon scratch");
@@ -935,6 +1571,7 @@ void V72ModelWorkspace::allocate(
     const int eff_d = cfg.effective_depth();
     Sz o_resh[2 * kV72MaxDepth + 1]{}, o_arout[2 * kV72MaxDepth + 1]{};
     Sz o_aral[2 * kV72MaxDepth + 1]{}, o_arrs[2 * kV72MaxDepth + 1]{};
+    const bool need_ar_out = cfg.enable_attn_res || (cfg.rec_core_len > 0 && cfg.rec_loops > 1);
     if (!inference_only) {
         for (int s = 0; s < 2 * eff_d + 1; ++s) {
             o_resh[s] = reserve(R * W, 2U);
@@ -946,7 +1583,7 @@ void V72ModelWorkspace::allocate(
         // Inference-only aliasing: non-boundary residual slots ping-pong across 2 buffers;
         // Block-AttnRes boundary checkpoints (s % 4 == 0) keep dedicated slots (<= 9 total).
         const Sz o_pp[2] = {reserve(R * W, 2U), reserve(R * W, 2U)};
-        const Sz o_ar_shared = cfg.enable_attn_res ? reserve(R * W, 2U) : 0U;
+        const Sz o_ar_shared = need_ar_out ? reserve(R * W, 2U) : 0U;
         const Sz o_al_shared = cfg.enable_attn_res ? reserve(R * 8U, 4U) : 0U;
         const Sz o_rs_shared = cfg.enable_attn_res ? reserve(R * 8U, 4U) : 0U;
         constexpr int kSubsPerBlk = 2 * kV72LayersPerAttnResBlock;
@@ -1121,7 +1758,7 @@ void V72ModelWorkspace::allocate(
     d_res_hist_base = tr ? ptr_b(o_dresh_base) : nullptr;
     for (int s = 0; s < 2 * eff_d + 1; ++s) {
         res_hist[s] = ptr_b(o_resh[s]);
-        ar_out[s] = cfg.enable_attn_res ? ptr_b(o_arout[s]) : nullptr;
+        ar_out[s] = need_ar_out ? ptr_b(o_arout[s]) : nullptr;
         ar_alpha[s] = cfg.enable_attn_res ? ptr_f(o_aral[s]) : nullptr;
         ar_rstd[s] = cfg.enable_attn_res ? ptr_f(o_arrs[s]) : nullptr;
         d_res_hist[s] = tr ? (d_res_hist_base + static_cast<Sz>(s) * R * W) : nullptr;
@@ -1251,19 +1888,38 @@ void v72_model_optimizer_step(
         );
     }
 
-    // 2. Region A: Polar-Express BF16 MuonV72 across all 2D hidden matrices.
+    // 2. Region A: Polar-Express / Pion MuonV72 (+ optional Hyperball & Muown on w_sb1/2).
+    const bool use_pion_recipe = ocfg.per_head_pion || (ocfg.ns_mode != V72NsMode::PolarExpress5);
+    const int H = params.cfg.heads;
     for (Sz i = 0U; i < params.muon_specs.size(); ++i) {
         const auto& sp = params.muon_specs[i];
+        const bool use_per_head = use_pion_recipe && sp.is_attn_head && H > 0;
         MuonV72Config mcfg{};
-        mcfg.rows = sp.rows / sp.num_slices;
-        mcfg.cols = sp.cols;
-        mcfg.num_slices = sp.num_slices;
+        if (use_per_head) {
+            const int ph_slices = sp.col_slices ? H : (4 * H);
+            mcfg.rows = sp.col_slices ? sp.rows : (sp.rows / ph_slices);
+            mcfg.cols = sp.col_slices ? (sp.cols / ph_slices) : sp.cols;
+            mcfg.num_slices = ph_slices;
+            mcfg.col_slices = sp.col_slices;
+            mcfg.ns_mode = V72NsMode::Pion23;
+        } else {
+            mcfg.rows = sp.rows / sp.num_slices;
+            mcfg.cols = sp.cols;
+            mcfg.num_slices = sp.num_slices;
+            mcfg.col_slices = false;
+            mcfg.ns_mode = use_pion_recipe
+                ? ((ocfg.ns_mode == V72NsMode::Pion23 && !ocfg.per_head_pion) ? V72NsMode::Pion23
+                                                                              : V72NsMode::Pion32)
+                : V72NsMode::PolarExpress5;
+        }
         mcfg.lr = ocfg.lr_muon;
         mcfg.beta1 = ocfg.muon_momentum;
-        mcfg.weight_decay = ocfg.muon_wd;
+        mcfg.weight_decay = (ocfg.enable_hyperball || sp.is_row_sphere) ? 0.0F : ocfg.muon_wd;
         mcfg.max_grad_norm = 0.0F;
         mcfg.cautious_wd = true;
         mcfg.bf16_ns = ocfg.bf16_ns;
+        mcfg.enable_hyperball = ocfg.enable_hyperball && !sp.is_row_sphere;
+        mcfg.row_tangent_proj = ocfg.enable_hyperball && sp.is_row_sphere;
         mcfg.step = static_cast<std::uint32_t>(std::max(1, ocfg.step_idx));
         mcfg.sr_seed =
             (static_cast<std::uint64_t>(ocfg.step_idx) << 16U) ^ static_cast<std::uint64_t>(i);
@@ -1274,10 +1930,14 @@ void v72_model_optimizer_step(
         mv.mom_f32 = opt.muon_m_f32 + sp.offset;
         mv.scratch_f32 = opt.muon_scratch_f32;
         mv.nonfinite_flag = opt.nonfinite_dev;
+        if (mcfg.enable_hyperball && params.hyperball_radii_f32 != nullptr) {
+            mv.hyperball_radii_f32 = params.hyperball_radii_f32 +
+                (use_per_head ? sp.radius_off_perhead : sp.radius_off_whole);
+        }
         launch_v72_muon_step(ws.cublas, mcfg, mv, stream);
     }
 
-    // 3. SimBaV2 unit-sphere L2 weight projection on w_sb1, w_sb2.
+    // 3. SimBaV2 unit-sphere L2 weight projection on w_sb1, w_sb2 (nonfinite-guarded).
     const int W = params.cfg.width;
     hydra3::kernels::v8::launch_v8_simbav2_weight_l2_proj(
         W,
@@ -1285,7 +1945,8 @@ void v72_model_optimizer_step(
         params.f32.w_sb1,
         params.bf16.w_sb1,
         1.0e-6F,
-        stream
+        stream,
+        opt.nonfinite_dev
     );
     hydra3::kernels::v8::launch_v8_simbav2_weight_l2_proj(
         W,
@@ -1293,7 +1954,8 @@ void v72_model_optimizer_step(
         params.f32.w_sb2,
         params.bf16.w_sb2,
         1.0e-6F,
-        stream
+        stream,
+        opt.nonfinite_dev
     );
 
     // 4. Region B: Single fused Cautious-AdamW pass across all 1D/emb/stem/GRU/head params.
@@ -1319,10 +1981,9 @@ void v72_model_optimizer_step(
         av.grad_f32 = params.grad_f32 + params.muon_numel;
         av.bc1_inv = bc1_inv;
         av.bc2_inv = bc2_inv;
-        // Skip AdamW update cleanly if nonfinite_dev != 0 (handled inside grad scaling -> zero?
-        // Guard by reading nonfinite inside a tiny gate? No: pass nonfinite via zeroing grad_f32?
-        // Actually if nonfinite != 0, we skip AdamW via a tiny device-side guard kernel in bwd/opt,
-        // or let's check: launch_v8_cautious_adamw_vec4 already checks isfinite per element!).
+        av.nonfinite_dev_opt = opt.nonfinite_dev;
+        av.live_mask4_opt = params.adam_live_lane_mask4;
+        av.wd_mask4_opt = params.adam_wd_lane_mask4;
         hydra3::kernels::v8::launch_v8_cautious_adamw_vec4(acfg, av, stream);
     }
 }

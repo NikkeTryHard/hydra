@@ -1001,52 +1001,97 @@ __global__ void __launch_bounds__(32, 4) v72_bnet_sample_block_kernel(BNetSample
         const bool ok2 = (fb == nullptr || fb[2 * 37 + f] == 0U);
         const bool ok3 = (fb == nullptr || fb[3 * 37 + f] == 0U);
 
-        // When hard forbid mask is active, precompute remaining non-forbidden supply for each
-        // zone across strictly later faces (f+1..36) so we never starve a zone into violating
-        // a hard constraint when a feasible conservation-exact assignment exists.
-        int fut0 = 0;
-        int fut1 = 0;
-        int fut2 = 0;
-        int fut3 = 0;
+        // When hard forbid mask is active, precompute remaining non-forbidden supply across
+        // strictly later faces (f+1..36) for all 14 non-empty proper subsets S of {0,1,2,3}.
+        // By Hall's Marriage / Gale-Ryser theorem, a feasible conservation-exact assignment of
+        // remaining tiles exists iff sum_{z in S} rem_cap[z] <= supply(S) for all 14 subsets S.
+        // Stored as 14 scalar registers (zero local arrays -> STACK: 0 guaranteed).
+        int fut1 = 0, fut2 = 0, fut3 = 0, fut4 = 0, fut5 = 0, fut6 = 0, fut7 = 0;
+        int fut8 = 0, fut9 = 0, fut10 = 0, fut11 = 0, fut12 = 0, fut13 = 0, fut14 = 0;
         if (fb != nullptr && copies > 0) {
             for (int ff = f + 1; ff < 37; ++ff) {
                 const int cf = static_cast<int>(cs[ff] + 0.5F);
                 if (cf <= 0) {
                     continue;
                 }
-                if (fb[0 * 37 + ff] == 0U)
-                    fut0 += cf;
-                if (fb[1 * 37 + ff] == 0U)
+                const int am = ((fb[0 * 37 + ff] == 0U) ? 1 : 0) |
+                    ((fb[1 * 37 + ff] == 0U) ? 2 : 0) | ((fb[2 * 37 + ff] == 0U) ? 4 : 0) |
+                    ((fb[3 * 37 + ff] == 0U) ? 8 : 0);
+                if ((am & 1) != 0)
                     fut1 += cf;
-                if (fb[2 * 37 + ff] == 0U)
+                if ((am & 2) != 0)
                     fut2 += cf;
-                if (fb[3 * 37 + ff] == 0U)
+                if ((am & 3) != 0)
                     fut3 += cf;
+                if ((am & 4) != 0)
+                    fut4 += cf;
+                if ((am & 5) != 0)
+                    fut5 += cf;
+                if ((am & 6) != 0)
+                    fut6 += cf;
+                if ((am & 7) != 0)
+                    fut7 += cf;
+                if ((am & 8) != 0)
+                    fut8 += cf;
+                if ((am & 9) != 0)
+                    fut9 += cf;
+                if ((am & 10) != 0)
+                    fut10 += cf;
+                if ((am & 11) != 0)
+                    fut11 += cf;
+                if ((am & 12) != 0)
+                    fut12 += cf;
+                if ((am & 13) != 0)
+                    fut13 += cf;
+                if ((am & 14) != 0)
+                    fut14 += cf;
             }
         }
 
+        const int cur_am = (ok0 ? 1 : 0) | (ok1 ? 2 : 0) | (ok2 ? 4 : 0) | (ok3 ? 8 : 0);
         for (int cp = 0; cp < copies; ++cp) {
             const int rem_cp = copies - 1 - cp;
             float w0 = (r0 > 0.5F && ok0) ? (r0 * e0) : 0.0F;
             float w1 = (r1 > 0.5F && ok1) ? (r1 * e1) : 0.0F;
             float w2 = (r2 > 0.5F && ok2) ? (r2 * e2) : 0.0F;
             float w3 = (r3 > 0.5F && ok3) ? (r3 * e3) : 0.0F;
-            // Feasibility lookahead: if any non-forbidden zone has remaining required slots
-            // strictly exceeding its future non-forbidden supply (+ remaining copies of face f),
-            // restrict this draw to those must-fill zones so hard forbids stay satisfiable.
+            // Exact 14-subset Hall marriage lookahead (necessary and sufficient for 4 zones):
+            // any tight subset S with cap(S) > sup(S) forces this copy into S.
             if (fb != nullptr) {
-                const bool must0 = ok0 && (static_cast<int>(r0 + 0.5F) > fut0 + rem_cp);
-                const bool must1 = ok1 && (static_cast<int>(r1 + 0.5F) > fut1 + rem_cp);
-                const bool must2 = ok2 && (static_cast<int>(r2 + 0.5F) > fut2 + rem_cp);
-                const bool must3 = ok3 && (static_cast<int>(r3 + 0.5F) > fut3 + rem_cp);
-                if (must0 || must1 || must2 || must3) {
-                    if (!must0)
+                const int rc0 = static_cast<int>(r0 + 0.5F);
+                const int rc1 = static_cast<int>(r1 + 0.5F);
+                const int rc2 = static_cast<int>(r2 + 0.5F);
+                const int rc3 = static_cast<int>(r3 + 0.5F);
+                int hall_m = cur_am &
+                    ((rc0 > 0 ? 1 : 0) | (rc1 > 0 ? 2 : 0) | (rc2 > 0 ? 4 : 0) | (rc3 > 0 ? 8 : 0));
+                auto tight = [&](int sm, int cap_s, int fut_s) {
+                    const int sup_s = fut_s + (((cur_am & sm) != 0) ? rem_cp : 0);
+                    if (cap_s > sup_s) {
+                        hall_m &= sm;
+                    }
+                };
+                tight(1, rc0, fut1);
+                tight(2, rc1, fut2);
+                tight(3, rc0 + rc1, fut3);
+                tight(4, rc2, fut4);
+                tight(5, rc0 + rc2, fut5);
+                tight(6, rc1 + rc2, fut6);
+                tight(7, rc0 + rc1 + rc2, fut7);
+                tight(8, rc3, fut8);
+                tight(9, rc0 + rc3, fut9);
+                tight(10, rc1 + rc3, fut10);
+                tight(11, rc0 + rc1 + rc3, fut11);
+                tight(12, rc2 + rc3, fut12);
+                tight(13, rc0 + rc2 + rc3, fut13);
+                tight(14, rc1 + rc2 + rc3, fut14);
+                if (hall_m != 0) {
+                    if ((hall_m & 1) == 0)
                         w0 = 0.0F;
-                    if (!must1)
+                    if ((hall_m & 2) == 0)
                         w1 = 0.0F;
-                    if (!must2)
+                    if ((hall_m & 4) == 0)
                         w2 = 0.0F;
-                    if (!must3)
+                    if ((hall_m & 8) == 0)
                         w3 = 0.0F;
                 }
             }

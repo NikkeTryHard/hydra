@@ -27,6 +27,8 @@ struct AllActionsQPrivConfig {
     bool kuba_baseline = false;  // VR-1D: Kuba et al. optimal discrete baseline in actor DR
     bool adaptive_cstar = false;  // VR-1D: lagged-EMA category-stratified c*_kappa in [0, 1]
     float cstar_cat[4] = {1.0F, 1.0F, 1.0F, 1.0F};
+    bool is_on_policy_ep0 = true;  // R-02: gate kuba_baseline strictly to on-policy ep==0 (!DR)
+    float adv_scale = 1.0F;  // optional fixed physical scaling (1 / adv_fixed_scale) on adv & A_q
 };
 
 struct AllActionsQPrivViews {

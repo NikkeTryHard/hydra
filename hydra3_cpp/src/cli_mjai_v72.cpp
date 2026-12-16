@@ -65,6 +65,13 @@ struct ServeV72Options {
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
     bool dist_q_rank4 = false;
     bool bank_aware = false;
+    bool agari_certified = true;
+    bool privq_factorization_a = false;
+    bool privq_fact_a_explicit = false;
+    bool search_bayes_reweight = false;
+    float search_bayes_ess_floor = 0.45F;
+    float search_bayes_eps_opp = 0.05F;
+    int search_bayes_max_events = 3;
     int screen_worlds = 0;
     int confirm_worlds = 0;
     bool policy_portfolio = false;
@@ -123,6 +130,16 @@ void print_serve_v72_usage() {
         "  --uma-lambda <L>          Placement Uma lambda (default: 8.5)\n"
         "  --utility-mode <tenhou|arena|mean_rank> Search utility mode (default: tenhou)\n"
         "  --dist-q-rank4            Load distributional 4-rank PrivQCritic\n"
+        "  --privq-fact-a            Enable VR-1B Factorization-A PrivQCritic wire in search\n"
+        "  --no-privq-fact-a         Disable VR-1B Factorization-A auto-detection\n"
+        "  --agari-certified         Enable exact reachable-ura AgariOrder.CERTIFIED (default: "
+        "on)\n"
+        "  --no-agari-certified      Disable AgariOrder.CERTIFIED terminal certification\n"
+        "  --search-bayes-reweight   Enable ESS-tempered Bayesian opponent-action reweighting\n"
+        "  --search-bayes-ess-floor <F> Bayesian auto-tempering ESS floor ratio (default: 0.45)\n"
+        "  --search-bayes-eps-opp <F> Bayesian OOD uniform smoothing epsilon (default: 0.05)\n"
+        "  --search-bayes-max-events <N> Max causal opponent events for Bayes reweight (default: "
+        "3)\n"
         "  --bank-aware              Enable RiichiDev 3s-grace + 15s-bank clock allocator\n"
         "  --screen-worlds <N>       Two-phase stratified screening worlds (0=off)\n"
         "  --confirm-worlds <N>      Independent Maurer-Pontil confirmation worlds (0=off)\n"
@@ -195,6 +212,24 @@ ServeV72Options parse_serve_v72_options(const std::vector<std::string>& args) {
             opt.utility_mode = v72_utility_mode_from_name(need());
         } else if (a == "--dist-q-rank4") {
             opt.dist_q_rank4 = true;
+        } else if (a == "--privq-fact-a" || a == "--privq-factorization-a") {
+            opt.privq_factorization_a = true;
+            opt.privq_fact_a_explicit = true;
+        } else if (a == "--no-privq-fact-a" || a == "--no-privq-factorization-a") {
+            opt.privq_factorization_a = false;
+            opt.privq_fact_a_explicit = true;
+        } else if (a == "--agari-certified") {
+            opt.agari_certified = true;
+        } else if (a == "--no-agari-certified") {
+            opt.agari_certified = false;
+        } else if (a == "--search-bayes-reweight") {
+            opt.search_bayes_reweight = true;
+        } else if (a == "--search-bayes-ess-floor") {
+            opt.search_bayes_ess_floor = std::stof(need());
+        } else if (a == "--search-bayes-eps-opp") {
+            opt.search_bayes_eps_opp = std::stof(need());
+        } else if (a == "--search-bayes-max-events") {
+            opt.search_bayes_max_events = std::stoi(need());
         } else if (a == "--bank-aware") {
             opt.bank_aware = true;
         } else if (a == "--screen-worlds") {
@@ -265,7 +300,9 @@ std::string format_override_log_jsonl(
         R"("sparta_z_vs_prior":{:.6f},"jensen_gap":{:.6f},"worlds_valid":{},"worlds_total":{},)"
         R"("rollout_depth":{},"rollout_plies":{},"tau_used":{:.6f},"round_num":{},"honba":{},)"
         R"("kyotaku":{},"live_wall":{},"hero_rank":{},"is_oorasu":{},"opp_riichi_count":{},)"
-        R"("hero_riichi":{},"dealin_prob_prior":{:.6f},"dealin_prob_challenger":{:.6f}}})",
+        R"("hero_riichi":{},"dealin_prob_prior":{:.6f},"dealin_prob_challenger":{:.6f},)"
+        R"("agari_cert_applied":{},"bayes_beta_star":{:.6f},"bayes_ess_ratio":{:.6f},)"
+        R"("bayes_n_events":{},"bayes_ms":{:.4f}}})",
         slot,
         turn_seq,
         sr.voi_skipped ? "true" : "false",
@@ -304,7 +341,12 @@ std::string format_override_log_jsonl(
         r.opp_riichi_count,
         r.hero_riichi ? "true" : "false",
         fin(r.dealin_prob_prior),
-        fin(r.dealin_prob_challenger)
+        fin(r.dealin_prob_challenger),
+        static_cast<int>(r.agari_cert_applied),
+        fin(r.bayes_beta_star),
+        fin(r.bayes_ess_ratio),
+        r.bayes_n_events,
+        fin(r.bayes_ms)
     );
 }
 
@@ -348,10 +390,11 @@ std::uint16_t find_kakan_pon_pos(
     if (pon_hist_opt != nullptr && pon_hist_opt->pon_pos[p][kf] != 0xFFFFU) {
         return pon_hist_opt->pon_pos[p][kf];
     }
-    // Fallback when Pon and Kakan arrived in the same batch: locate called gray tile in source river.
+    // Fallback when Pon and Kakan arrived in the same batch: scan backwards to locate the most
+    // recent called gray copy of face kf (avoiding collision with an earlier Chi'd copy!).
     const int src_p = static_cast<int>(pub.meld_source_abs[p][m]) & 3;
     const int srl = std::clamp<int>(pub.river_len[src_p], 0, mahcu::kMaxRiverTiles);
-    for (int r = 0; r < srl; ++r) {
+    for (int r = srl - 1; r >= 0; --r) {
         const bool is_gray = (pub.river_flags[src_p][r] & 4U) != 0U;
         const int tf = mahcu::to_tile_type(std::clamp<int>(pub.river_tile37[src_p][r], 0, 36));
         if (is_gray && tf == kf && pub.river_pos[src_p][r] <= pub.meld_call_pos[p][m]) {
@@ -359,6 +402,50 @@ std::uint16_t find_kakan_pon_pos(
         }
     }
     return pub.meld_call_pos[p][m];
+}
+
+template <typename T>
+bool model_cfg_has_fact_a_cli(const T* p) noexcept {
+    if constexpr (requires { p->cfg.privq_factorization_a; }) {
+        return p != nullptr && p->cfg.privq_factorization_a;
+    } else {
+        (void)p;
+        return false;
+    }
+}
+
+bool detect_safetensors_privq_fact_a(const std::string& path) noexcept {
+    try {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs.is_open()) {
+            return false;
+        }
+        std::uint64_t hdr_len = 0ULL;
+        ifs.read(reinterpret_cast<char*>(&hdr_len), sizeof(hdr_len));
+        if (!ifs.good() || hdr_len == 0ULL || hdr_len > (16ULL << 20U)) {
+            return false;
+        }
+        std::string hdr(static_cast<std::size_t>(hdr_len), '\0');
+        ifs.read(hdr.data(), static_cast<std::streamsize>(hdr_len));
+        if (!ifs.good()) {
+            return false;
+        }
+        const std::size_t kpos = hdr.find("\"privq_factorization_a\"");
+        if (kpos == std::string::npos) {
+            return false;
+        }
+        const std::size_t colon = hdr.find(':', kpos + 23U);
+        if (colon == std::string::npos) {
+            return false;
+        }
+        const std::size_t vbeg = hdr.find_first_not_of(" \t\r\n\"", colon + 1U);
+        if (vbeg == std::string::npos) {
+            return false;
+        }
+        return (hdr.compare(vbeg, 4U, "true") == 0) || (hdr.compare(vbeg, 1U, "1") == 0);
+    } catch (...) {
+        return false;
+    }
 }
 
 // v7.2-isolated live MJAI -> MahCu public-state bridge preserving exact chronological melds
@@ -709,6 +796,13 @@ public:
             privq_->allocate_and_init(qcfg_, opt_.seed + 2ULL, false);
             if (opt_.privq_ckpt != "__synthetic__") {
                 privq_->load_safetensors(opt_.privq_ckpt, false);
+                if (!opt_.privq_fact_a_explicit &&
+                    detect_safetensors_privq_fact_a(opt_.privq_ckpt)) {
+                    opt_.privq_factorization_a = true;
+                }
+            }
+            if (!opt_.privq_fact_a_explicit && model_cfg_has_fact_a_cli(privq_.get())) {
+                opt_.privq_factorization_a = true;
             }
         }
         if (opt_.search_rung >= 2 && !opt_.bnet_ckpt.empty()) {
@@ -739,13 +833,18 @@ public:
             }
         }
 
+        const int init_max_worlds = std::max(
+            {1,
+             opt_.search_bayes_reweight ? (2 * opt_.search_worlds) : opt_.search_worlds,
+             opt_.screen_worlds}
+        );
         ponder_.init(
             acfg_,
             qcfg_,
             bcfg_,
             fcfg_,
             tables_,
-            std::max({1, opt_.search_worlds, opt_.screen_worlds}),
+            init_max_worlds,
             std::max({1, opt_.rollout_lanes, 2 * opt_.confirm_worlds})
         );
         session_ = h3_mjai_session_new_v71(opt_.assets_dir.c_str());
@@ -1118,6 +1217,12 @@ private:
         pcfg.search.screen_worlds = eff_screen;
         pcfg.search.confirm_worlds = eff_confirm;
         pcfg.search.enable_policy_portfolio = eff_portfolio;
+        pcfg.search.privq_factorization_a = opt_.privq_factorization_a;
+        pcfg.search.enable_agari_certified = opt_.agari_certified;
+        pcfg.search.enable_bayes_reweight = opt_.search_bayes_reweight;
+        pcfg.search.bayes_ess_floor = opt_.search_bayes_ess_floor;
+        pcfg.search.bayes_eps_opp = opt_.search_bayes_eps_opp;
+        pcfg.search.bayes_max_events = opt_.search_bayes_max_events;
         pcfg.search.rng_seed =
             opt_.seed ^ ((++turn_seq_) * static_cast<std::uint64_t>(0x9E3779B97F4A7C15ULL));
         pcfg.max_callable_candidates = opt_.ponder_max_calls;

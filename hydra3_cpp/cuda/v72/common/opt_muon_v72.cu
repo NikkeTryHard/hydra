@@ -31,6 +31,28 @@ constexpr float kStaticNsA = 3.4445F;
 constexpr float kStaticNsB = -4.7750F;
 constexpr float kStaticNsC = 2.0315F;
 
+// Pion High-Pass NS (arXiv:2605.19282 Eqs. 7-8, strictly Promotion-then-Suppression order):
+//   Promotion:   f_p(s) = 1.875*s - 1.25*s^3 + 0.375*s^5
+//   Suppression: f_s(s) = 0.0*s   + 2.5*s^3  - 1.5*s^5  (cubic noise rejection, a=0 skips copy!)
+constexpr float kPionPromo[3] = {1.875F, -1.25F, 0.375F};
+constexpr float kPionSupp[3] = {0.0F, 2.5F, -1.5F};
+
+__device__ __forceinline__ std::size_t muon_phys_idx(
+    std::size_t i,
+    int slice_cols,
+    int full_cols,
+    int slice_col_offset,
+    bool col_slices
+) noexcept {
+    if (!col_slices) {
+        return i;
+    }
+    const std::size_t sc = static_cast<std::size_t>(slice_cols);
+    const std::size_t r = i / sc;
+    const std::size_t c = i - r * sc;
+    return r * static_cast<std::size_t>(full_cols) + static_cast<std::size_t>(slice_col_offset) + c;
+}
+
 __device__ __forceinline__ double warp_sum_f64(double v) noexcept {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -90,6 +112,10 @@ struct MuonPrepArgs {
     const float* grad_norm_sq;
     const std::uint32_t* nonfinite_flag;
     std::size_t numel;
+    int slice_cols;
+    int full_cols;
+    int slice_col_offset;
+    bool col_slices;
     float beta1;
     float max_grad_norm;
     float frob_cushion;
@@ -106,6 +132,10 @@ struct MuonApplyArgs {
     const std::uint32_t* nonfinite_flag;
     std::size_t numel;
     std::size_t elem_offset;
+    int slice_cols;
+    int full_cols;
+    int slice_col_offset;
+    bool col_slices;
     float lr;
     float eff_rms_scale;
     float weight_decay;
@@ -113,6 +143,44 @@ struct MuonApplyArgs {
     bool fair_cast_sr;
     std::uint32_t step;
     std::uint64_t sr_seed;
+};
+
+struct MuonHyperballArgs {
+    float* weight_f32;
+    __nv_bfloat16* weight_bf16;
+    const float* orth_f32;
+    const __nv_bfloat16* orth_bf16;
+    const float* d_radius_opt;
+    float* d_w_frob_sq;
+    const float* d_grad_sq;
+    float* d_u_frob_sq;
+    float* d_wt_frob_sq;
+    const float* grad_norm_sq;
+    const std::uint32_t* nonfinite_flag;
+    std::size_t numel;
+    std::size_t elem_offset;
+    int slice_cols;
+    int full_cols;
+    int slice_col_offset;
+    bool col_slices;
+    float lr;
+    bool fair_cast_sr;
+    std::uint32_t step;
+    std::uint64_t sr_seed;
+};
+
+struct MuonRowTangentArgs {
+    const float* weight_f32;
+    float* orth_f32;
+    __nv_bfloat16* orth_bf16;
+    const float* d_grad_sq;
+    const float* grad_norm_sq;
+    const std::uint32_t* nonfinite_flag;
+    int rows;
+    int cols;
+    int full_cols;
+    int slice_col_offset;
+    bool col_slices;
 };
 
 __global__ void __launch_bounds__(kThreads, 4) v72_muon_prep_kernel(MuonPrepArgs a) {
@@ -139,10 +207,12 @@ __global__ void __launch_bounds__(kThreads, 4) v72_muon_prep_kernel(MuonPrepArgs
     double loc_sq = 0.0;
     double loc_gsq = 0.0;
     for (std::size_t i = tid; i < a.numel; i += stride) {
-        const float g = a.grad_f32[i] * eff_scale;
+        const std::size_t phys =
+            muon_phys_idx(i, a.slice_cols, a.full_cols, a.slice_col_offset, a.col_slices);
+        const float g = a.grad_f32[phys] * eff_scale;
         loc_gsq += static_cast<double>(g) * static_cast<double>(g);
-        const float m_new = a.beta1 * a.mom_f32[i] + one_m_b1 * g;
-        a.mom_f32[i] = m_new;
+        const float m_new = a.beta1 * a.mom_f32[phys] + one_m_b1 * g;
+        a.mom_f32[phys] = m_new;
         const float x0 = a.beta1 * m_new + one_m_b1 * g;
         a.x_cur_f32[i] = x0;
         loc_sq += static_cast<double>(x0) * static_cast<double>(x0);
@@ -208,10 +278,12 @@ __global__ void __launch_bounds__(kThreads, 4) v72_muon_apply_kernel(MuonApplyAr
     const std::uint32_t eff_step = (a.step > 0U) ? a.step : 1U;
 
     for (std::size_t i = tid; i < a.numel; i += stride) {
+        const std::size_t phys =
+            muon_phys_idx(i, a.slice_cols, a.full_cols, a.slice_col_offset, a.col_slices);
         const float raw_u =
             (a.orth_bf16 != nullptr) ? __bfloat162float(a.orth_bf16[i]) : a.orth_f32[i];
         const float u = has_grad ? (raw_u * a.eff_rms_scale) : 0.0F;
-        const float w_old = a.weight_f32[i];
+        const float w_old = a.weight_f32[phys];
         float wd_term = 0.0F;
         if (a.weight_decay > 0.0F) {
             const bool active_wd = a.cautious_wd ? (u * w_old > 0.0F) : has_grad;
@@ -221,16 +293,209 @@ __global__ void __launch_bounds__(kThreads, 4) v72_muon_apply_kernel(MuonApplyAr
         }
         const float w_new = w_old - a.lr * u - wd_term;
         if (w_new != w_old) {
-            a.weight_f32[i] = w_new;
+            a.weight_f32[phys] = w_new;
             if (a.weight_bf16 != nullptr) {
                 if (a.fair_cast_sr) {
-                    a.weight_bf16[i] = sr_cast_f32_to_bf16(
+                    a.weight_bf16[phys] = sr_cast_f32_to_bf16(
                         w_new,
-                        splitmix64_rand16(a.sr_seed, eff_step, a.elem_offset + i)
+                        splitmix64_rand16(a.sr_seed, eff_step, a.elem_offset + phys)
                     );
                 } else {
-                    a.weight_bf16[i] = __float2bfloat16(w_new);
+                    a.weight_bf16[phys] = __float2bfloat16(w_new);
                 }
+            }
+        }
+    }
+}
+
+// Muown row-wise tangent projection: O[r] <- O[r] - (<O[r], W[r]> / ||W[r]||^2) * W[r].
+__global__ void __launch_bounds__(kThreads, 4) v72_muon_row_tangent_proj_kernel(
+    MuonRowTangentArgs a
+) {
+    if (should_skip(a.nonfinite_flag, a.grad_norm_sq) || !(*a.d_grad_sq > 0.0F)) {
+        return;
+    }
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= a.rows) {
+        return;
+    }
+    __shared__ double s_dot[kWarps];
+    __shared__ double s_wsq[kWarps];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const std::size_t row_o = static_cast<std::size_t>(r) * static_cast<std::size_t>(a.cols);
+    const std::size_t row_w = a.col_slices
+        ? (static_cast<std::size_t>(r) * static_cast<std::size_t>(a.full_cols) +
+           static_cast<std::size_t>(a.slice_col_offset))
+        : row_o;
+
+    double loc_dot = 0.0;
+    double loc_wsq = 0.0;
+    for (int c = tid; c < a.cols; c += kThreads) {
+        const float w = a.weight_f32[row_w + static_cast<std::size_t>(c)];
+        const float o = (a.orth_bf16 != nullptr)
+            ? __bfloat162float(a.orth_bf16[row_o + static_cast<std::size_t>(c)])
+            : a.orth_f32[row_o + static_cast<std::size_t>(c)];
+        loc_dot += static_cast<double>(o) * static_cast<double>(w);
+        loc_wsq += static_cast<double>(w) * static_cast<double>(w);
+    }
+    loc_dot = warp_sum_f64(loc_dot);
+    loc_wsq = warp_sum_f64(loc_wsq);
+    if (lane == 0) {
+        s_dot[warp] = loc_dot;
+        s_wsq[warp] = loc_wsq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double td = 0.0;
+        double tw = 0.0;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            td += s_dot[w];
+            tw += s_wsq[w];
+        }
+        s_dot[0] = (tw > 1.0e-12) ? (td / tw) : 0.0;
+    }
+    __syncthreads();
+    const float proj = static_cast<float>(s_dot[0]);
+    for (int c = tid; c < a.cols; c += kThreads) {
+        const std::size_t oi = row_o + static_cast<std::size_t>(c);
+        const float w = a.weight_f32[row_w + static_cast<std::size_t>(c)];
+        const float o =
+            (a.orth_bf16 != nullptr) ? __bfloat162float(a.orth_bf16[oi]) : a.orth_f32[oi];
+        const float ot = o - proj * w;
+        if (a.orth_bf16 != nullptr) {
+            a.orth_bf16[oi] = __float2bfloat16_rn(ot);
+        } else {
+            a.orth_f32[oi] = ot;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kThreads, 4) v72_muon_hb_stats_kernel(MuonHyperballArgs a) {
+    if (should_skip(a.nonfinite_flag, a.grad_norm_sq) || !(*a.d_grad_sq > 0.0F)) {
+        return;
+    }
+    __shared__ double s_usq[kWarps];
+    __shared__ double s_wsq[kWarps];
+    const std::size_t tid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + static_cast<std::size_t>(threadIdx.x);
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    const bool need_w = (a.d_radius_opt == nullptr);
+
+    double loc_u = 0.0;
+    double loc_w = 0.0;
+    for (std::size_t i = tid; i < a.numel; i += stride) {
+        const float u = (a.orth_bf16 != nullptr) ? __bfloat162float(a.orth_bf16[i]) : a.orth_f32[i];
+        loc_u += static_cast<double>(u) * static_cast<double>(u);
+        if (need_w) {
+            const std::size_t phys =
+                muon_phys_idx(i, a.slice_cols, a.full_cols, a.slice_col_offset, a.col_slices);
+            const float w = a.weight_f32[phys];
+            loc_w += static_cast<double>(w) * static_cast<double>(w);
+        }
+    }
+    loc_u = warp_sum_f64(loc_u);
+    loc_w = warp_sum_f64(loc_w);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    if (lane == 0) {
+        s_usq[warp] = loc_u;
+        s_wsq[warp] = loc_w;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+        double tu = 0.0;
+        double tw = 0.0;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            tu += s_usq[w];
+            tw += s_wsq[w];
+        }
+        if (tu > 0.0) {
+            atomicAdd(a.d_u_frob_sq, static_cast<float>(tu));
+        }
+        if (need_w && tw > 0.0) {
+            atomicAdd(a.d_w_frob_sq, static_cast<float>(tw));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kThreads, 4) v72_muon_hb_step_kernel(MuonHyperballArgs a) {
+    if (should_skip(a.nonfinite_flag, a.grad_norm_sq) || !(*a.d_grad_sq > 0.0F)) {
+        return;
+    }
+    const float u_frob = sqrtf(fmaxf(*a.d_u_frob_sq, 0.0F));
+    const float rad =
+        (a.d_radius_opt != nullptr) ? (*a.d_radius_opt) : sqrtf(fmaxf(*a.d_w_frob_sq, 0.0F));
+    if (u_frob <= 1.0e-12F || rad <= 1.0e-12F) {
+        return;
+    }
+    __shared__ double s_wtsq[kWarps];
+    const float step_scale = a.lr * rad / (u_frob + 1.0e-12F);
+    const std::size_t tid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + static_cast<std::size_t>(threadIdx.x);
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+
+    double loc_wt = 0.0;
+    for (std::size_t i = tid; i < a.numel; i += stride) {
+        const std::size_t phys =
+            muon_phys_idx(i, a.slice_cols, a.full_cols, a.slice_col_offset, a.col_slices);
+        const float u = (a.orth_bf16 != nullptr) ? __bfloat162float(a.orth_bf16[i]) : a.orth_f32[i];
+        const float wt = a.weight_f32[phys] - step_scale * u;
+        a.weight_f32[phys] = wt;
+        loc_wt += static_cast<double>(wt) * static_cast<double>(wt);
+    }
+    loc_wt = warp_sum_f64(loc_wt);
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    if (lane == 0) {
+        s_wtsq[warp] = loc_wt;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+        double tw = 0.0;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            tw += s_wtsq[w];
+        }
+        if (tw > 0.0) {
+            atomicAdd(a.d_wt_frob_sq, static_cast<float>(tw));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kThreads, 4) v72_muon_hb_proj_kernel(MuonHyperballArgs a) {
+    if (should_skip(a.nonfinite_flag, a.grad_norm_sq) || !(*a.d_grad_sq > 0.0F)) {
+        return;
+    }
+    const float wt_frob = sqrtf(fmaxf(*a.d_wt_frob_sq, 0.0F));
+    const float rad =
+        (a.d_radius_opt != nullptr) ? (*a.d_radius_opt) : sqrtf(fmaxf(*a.d_w_frob_sq, 0.0F));
+    if (wt_frob <= 1.0e-12F || rad <= 1.0e-12F) {
+        return;
+    }
+    const float proj_scale = rad / (wt_frob + 1.0e-12F);
+    const std::size_t tid =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + static_cast<std::size_t>(threadIdx.x);
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    const std::uint32_t eff_step = (a.step > 0U) ? a.step : 1U;
+
+    for (std::size_t i = tid; i < a.numel; i += stride) {
+        const std::size_t phys =
+            muon_phys_idx(i, a.slice_cols, a.full_cols, a.slice_col_offset, a.col_slices);
+        const float w_new = a.weight_f32[phys] * proj_scale;
+        a.weight_f32[phys] = w_new;
+        if (a.weight_bf16 != nullptr) {
+            if (a.fair_cast_sr) {
+                a.weight_bf16[phys] = sr_cast_f32_to_bf16(
+                    w_new,
+                    splitmix64_rand16(a.sr_seed, eff_step, a.elem_offset + phys)
+                );
+            } else {
+                a.weight_bf16[phys] = __float2bfloat16(w_new);
             }
         }
     }
@@ -271,8 +536,11 @@ void launch_v72_muon_step(
     const int s_dim = wide ? m : n;
     const int max_dim = wide ? n : m;
     const std::size_t ss = static_cast<std::size_t>(s_dim) * static_cast<std::size_t>(s_dim);
-    const bool use_pe = (cfg.ns_iters >= 5);
+    const bool is_pion = (cfg.ns_mode != V72NsMode::PolarExpress5);
+    const bool use_pe = (!is_pion && cfg.ns_iters >= 5);
+    const int pion_kp = (cfg.ns_mode == V72NsMode::Pion23) ? 2 : 3;
     const bool use_bf16 = cfg.bf16_ns;
+    const int full_cols = cfg.col_slices ? (sl_n * n) : n;
     const cudaDataType_t dtype = use_bf16 ? CUDA_R_16BF : CUDA_R_32F;
     const std::size_t elem_bytes = use_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
     const cublasComputeType_t ct =
@@ -311,8 +579,8 @@ void launch_v72_muon_step(
         const std::size_t off = static_cast<std::size_t>(sl) * mn;
         float* sc = scalars_all + static_cast<std::size_t>(sl) * 4U;
         const MuonPrepArgs prep{
-            v.grad_f32 + off,
-            v.mom_f32 + off,
+            cfg.col_slices ? v.grad_f32 : (v.grad_f32 + off),
+            cfg.col_slices ? v.mom_f32 : (v.mom_f32 + off),
             x_f32_all + off,
             use_bf16 ? (reinterpret_cast<__nv_bfloat16*>(x_cur) + off) : nullptr,
             sc,
@@ -320,9 +588,13 @@ void launch_v72_muon_step(
             v.grad_norm_sq,
             v.nonfinite_flag,
             mn,
+            n,
+            full_cols,
+            cfg.col_slices ? (sl * n) : 0,
+            cfg.col_slices,
             cfg.beta1,
             cfg.max_grad_norm,
-            use_pe ? 1.01F : 1.0F,
+            (use_pe || is_pion) ? 1.01F : 1.0F,
             cfg.grad_scale
         };
         v72_muon_prep_kernel<<<grid_1d, kThreads, 0U, stream>>>(prep);
@@ -335,10 +607,20 @@ void launch_v72_muon_step(
     const long long stride_ss = static_cast<long long>(ss);
 
     for (int it = 0; it < cfg.ns_iters; ++it) {
-        const int pe_idx = (it < 5) ? it : 4;
-        const float ca = use_pe ? kPolarExpress5[pe_idx][0] : kStaticNsA;
-        const float cb = use_pe ? kPolarExpress5[pe_idx][1] : kStaticNsB;
-        const float cc = use_pe ? kPolarExpress5[pe_idx][2] : kStaticNsC;
+        float ca = kStaticNsA;
+        float cb = kStaticNsB;
+        float cc = kStaticNsC;
+        if (is_pion) {
+            const float* coeff = (it < pion_kp) ? kPionPromo : kPionSupp;
+            ca = coeff[0];
+            cb = coeff[1];
+            cc = coeff[2];
+        } else if (use_pe) {
+            const int pe_idx = (it < 5) ? it : 4;
+            ca = kPolarExpress5[pe_idx][0];
+            cb = kPolarExpress5[pe_idx][1];
+            cc = kPolarExpress5[pe_idx][2];
+        }
 
         if (wide) {
             check_cublas(
@@ -439,16 +721,18 @@ void launch_v72_muon_step(
             "v72_muon_b_poly"
         );
 
-        check_cuda(
-            cudaMemcpyAsync(
-                x_nxt,
-                x_cur,
-                static_cast<std::size_t>(sl_n) * mn * elem_bytes,
-                cudaMemcpyDeviceToDevice,
-                stream
-            ),
-            "v72_muon_copy_x"
-        );
+        if (ca != 0.0F) {
+            check_cuda(
+                cudaMemcpyAsync(
+                    x_nxt,
+                    x_cur,
+                    static_cast<std::size_t>(sl_n) * mn * elem_bytes,
+                    cudaMemcpyDeviceToDevice,
+                    stream
+                ),
+                "v72_muon_copy_x"
+            );
+        }
         if (wide) {
             check_cublas(
                 cublasGemmStridedBatchedEx(
@@ -515,26 +799,87 @@ void launch_v72_muon_step(
 
     for (int sl = 0; sl < sl_n; ++sl) {
         const std::size_t off = static_cast<std::size_t>(sl) * mn;
-        const float* sc = scalars_all + static_cast<std::size_t>(sl) * 4U;
-        const MuonApplyArgs apply{
-            v.weight_f32 + off,
-            (v.weight_bf16 != nullptr) ? (v.weight_bf16 + off) : nullptr,
-            use_bf16 ? nullptr : (static_cast<const float*>(x_cur) + off),
-            use_bf16 ? (static_cast<const __nv_bfloat16*>(x_cur) + off) : nullptr,
-            sc + 1,
-            v.grad_norm_sq,
-            v.nonfinite_flag,
-            mn,
-            off,
-            cfg.lr,
-            eff_rms_scale,
-            cfg.weight_decay,
-            cfg.cautious_wd,
-            cfg.fair_cast_sr,
-            cfg.step,
-            cfg.sr_seed
-        };
-        v72_muon_apply_kernel<<<grid_1d, kThreads, 0U, stream>>>(apply);
+        float* sc = scalars_all + static_cast<std::size_t>(sl) * 4U;
+        if (cfg.row_tangent_proj) {
+            const MuonRowTangentArgs rta{
+                cfg.col_slices ? v.weight_f32 : (v.weight_f32 + off),
+                use_bf16 ? nullptr : (static_cast<float*>(x_cur) + off),
+                use_bf16 ? (static_cast<__nv_bfloat16*>(x_cur) + off) : nullptr,
+                sc + 1,
+                v.grad_norm_sq,
+                v.nonfinite_flag,
+                m,
+                n,
+                full_cols,
+                cfg.col_slices ? (sl * n) : 0,
+                cfg.col_slices
+            };
+            v72_muon_row_tangent_proj_kernel<<<
+                static_cast<unsigned int>(m),
+                kThreads,
+                0U,
+                stream>>>(rta);
+        }
+        if (cfg.enable_hyperball && !cfg.row_tangent_proj) {
+            // Reuse sc[0] as optional fallback ||W||_F^2 (sc[2]=||u||_F^2, sc[3]=||W_tilde||_F^2).
+            if (v.hyperball_radii_f32 == nullptr) {
+                check_cuda(cudaMemsetAsync(sc, 0, sizeof(float), stream), "v72_muon_zero_wsq");
+            }
+            const MuonHyperballArgs hb{
+                cfg.col_slices ? v.weight_f32 : (v.weight_f32 + off),
+                (v.weight_bf16 != nullptr)
+                    ? (cfg.col_slices ? v.weight_bf16 : (v.weight_bf16 + off))
+                    : nullptr,
+                use_bf16 ? nullptr : (static_cast<const float*>(x_cur) + off),
+                use_bf16 ? (static_cast<const __nv_bfloat16*>(x_cur) + off) : nullptr,
+                (v.hyperball_radii_f32 != nullptr) ? (v.hyperball_radii_f32 + sl) : nullptr,
+                sc,
+                sc + 1,
+                sc + 2,
+                sc + 3,
+                v.grad_norm_sq,
+                v.nonfinite_flag,
+                mn,
+                cfg.col_slices ? 0U : off,
+                n,
+                full_cols,
+                cfg.col_slices ? (sl * n) : 0,
+                cfg.col_slices,
+                cfg.lr,
+                cfg.fair_cast_sr,
+                cfg.step,
+                cfg.sr_seed
+            };
+            v72_muon_hb_stats_kernel<<<grid_1d, kThreads, 0U, stream>>>(hb);
+            v72_muon_hb_step_kernel<<<grid_1d, kThreads, 0U, stream>>>(hb);
+            v72_muon_hb_proj_kernel<<<grid_1d, kThreads, 0U, stream>>>(hb);
+        } else {
+            const MuonApplyArgs apply{
+                cfg.col_slices ? v.weight_f32 : (v.weight_f32 + off),
+                (v.weight_bf16 != nullptr)
+                    ? (cfg.col_slices ? v.weight_bf16 : (v.weight_bf16 + off))
+                    : nullptr,
+                use_bf16 ? nullptr : (static_cast<const float*>(x_cur) + off),
+                use_bf16 ? (static_cast<const __nv_bfloat16*>(x_cur) + off) : nullptr,
+                sc + 1,
+                v.grad_norm_sq,
+                v.nonfinite_flag,
+                mn,
+                cfg.col_slices ? 0U : off,
+                n,
+                full_cols,
+                cfg.col_slices ? (sl * n) : 0,
+                cfg.col_slices,
+                cfg.lr,
+                eff_rms_scale,
+                cfg.row_tangent_proj ? 0.0F : cfg.weight_decay,
+                cfg.cautious_wd,
+                cfg.fair_cast_sr,
+                cfg.step,
+                cfg.sr_seed
+            };
+            v72_muon_apply_kernel<<<grid_1d, kThreads, 0U, stream>>>(apply);
+        }
     }
     check_cuda(cudaGetLastError(), "v72_muon_step");
 }

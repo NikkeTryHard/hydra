@@ -199,8 +199,12 @@ __global__ void __launch_bounds__(kBlockThreads, 4) v8_simbav2_weight_l2_proj_ke
     __nv_bfloat16* __restrict__ w_bf16_opt,
     int rows,
     int cols,
-    float eps
+    float eps,
+    const std::uint32_t* __restrict__ nonfinite_dev_opt
 ) {
+    if (nonfinite_dev_opt != nullptr && *nonfinite_dev_opt != 0U) {
+        return;
+    }
     const int r = static_cast<int>(blockIdx.x);
     if (r >= rows) {
         return;
@@ -367,7 +371,8 @@ void launch_v8_simbav2_weight_l2_proj(
     float* w_f32,
     __nv_bfloat16* w_bf16_opt,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const std::uint32_t* nonfinite_dev_opt
 ) {
     if (rows <= 0 || cols <= 0 || w_f32 == nullptr) {
         return;
@@ -377,7 +382,8 @@ void launch_v8_simbav2_weight_l2_proj(
         w_bf16_opt,
         rows,
         cols,
-        eps
+        eps,
+        nonfinite_dev_opt
     );
 }
 

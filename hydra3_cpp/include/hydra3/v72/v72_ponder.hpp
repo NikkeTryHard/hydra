@@ -18,8 +18,9 @@ namespace hydra3::v72 {
 
 struct V72PonderConfig {
     V72SearchR34Config search{};
-    int max_callable_candidates = 6;  // Priority 1: Shimocha/Toimen/Kamicha callable discards
-    int max_draw_candidates = 10;  // Priority 2: Top-10 non-trivial unseen hero draws
+    mahcu::RuleConfig rules = mahcu::RuleConfig::tenhou_houou();
+    int max_callable_candidates = 6;  // Priority 0: Shimocha/Toimen/Kamicha callable discards
+    int max_draw_candidates = 10;  // Priority 1: Top-10 non-trivial unseen hero draws
     int max_cache_entries = 256;
     bool enable_background_thread = true;
 };
@@ -36,6 +37,7 @@ struct V72PonderCandidate {
     int priority = 0;  // 0 = callable opp discard, 1 = hero draw
     int tile_37 = -1;
     int source_seat = -1;
+    bool is_tsumogiri = false;
     std::uint64_t public_hash = 0ULL;
     mahcu::State state{};
 };
@@ -48,14 +50,17 @@ struct V72PonderCandidate {
 ) noexcept;
 
 // Generates priority-ordered speculative candidates for Rung-5 opponent-turn pondering:
-//   Priority 0: Unseen tiles hero can immediately Ron / Pon / OpenKan / Chi if opp discards them.
-//   Priority 1: Top-P unseen live tiles hero may draw next (ranked by copy count + shanten gain).
+//   Priority 0: Unseen tiles hero can immediately Ron / Pon / OpenKan / Chi if opp discards them
+//               (both tsumogiri and tedashi variants, prioritizing tsumogiri=true for Riichi opps).
+//   Priority 1: Top-P unseen live tiles hero may draw next (only when no opponent discard is
+//               still pending so 0%-hit speculative draw states are never generated).
 [[nodiscard]] std::vector<V72PonderCandidate> v72_build_ponder_candidates(
     const mahcu::State& base_state,
     int hero_seat,
     const mahcu::Tables& host_tables,
     int max_callable = 6,
-    int max_draws = 10
+    int max_draws = 10,
+    const mahcu::RuleConfig& rules = mahcu::RuleConfig::tenhou_houou()
 );
 
 // Thread-safe Rung-5 Opponent-Turn Pondering Engine wrapping V72SearchR34Engine.
@@ -121,8 +126,13 @@ public:
     void clear_cache();
     [[nodiscard]] V72PonderStats stats() const noexcept;
 
+    [[nodiscard]] std::uint64_t current_job_gen() const noexcept {
+        return job_gen_.load(std::memory_order_acquire);
+    }
+
 private:
     struct PendingJob {
+        std::uint64_t gen = 0ULL;
         std::vector<V72PonderCandidate> cands;
         const V72ModelParams* actor = nullptr;
         const V72ModelParams* privq = nullptr;
@@ -148,7 +158,7 @@ private:
     std::condition_variable work_cv_;
     PendingJob pending_;
     bool has_pending_ = false;
-    std::atomic<bool> cancel_ponder_{false};
+    std::atomic<std::uint64_t> job_gen_{0ULL};
     std::atomic<bool> stop_worker_{false};
     std::thread worker_;
 

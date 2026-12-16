@@ -1,6 +1,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -8,11 +9,15 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <limits>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "hydra3/kernels/v8_attn.cuh"
+#include "hydra3/kernels/v8_heads_opt.cuh"
 #include "hydra3/v72/arch/gh200_opt.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "v72_test_tmp.hpp"
@@ -903,6 +908,11 @@ TEST(V72Model, EventStrideParityAndInitPrivQFromActor) {
     actor.zero_grad(nullptr);
     V72ForwardOutput fout15{};
     v72_model_forward(actor, ws_a, fin15, fout15, true, nullptr);
+    std::vector<float> eg15(static_cast<Sz>(B) * 39U * 2U * static_cast<Sz>(acfg.event_dim));
+    ASSERT_EQ(
+        cudaMemcpy(eg15.data(), ws_a.eg_tokens_2d_f32, eg15.size() * 4U, cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
     std::vector<float> log15(static_cast<Sz>(sb.TC)), rk15(static_cast<Sz>(B) * 16U);
     ASSERT_EQ(
         cudaMemcpy(log15.data(), fout15.action_logits, log15.size() * 4U, cudaMemcpyDeviceToHost),
@@ -923,6 +933,15 @@ TEST(V72Model, EventStrideParityAndInitPrivQFromActor) {
     actor.zero_grad(nullptr);
     V72ForwardOutput fout72{};
     v72_model_forward(actor, ws_a, fin72, fout72, true, nullptr);
+    std::vector<float> eg72(static_cast<Sz>(B) * 39U * 2U * static_cast<Sz>(acfg.event_dim));
+    ASSERT_EQ(
+        cudaMemcpy(eg72.data(), ws_a.eg_tokens_2d_f32, eg72.size() * 4U, cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    float max_eg_out_diff = 0.0F;
+    for (Sz i = 0U; i < eg15.size(); ++i) {
+        max_eg_out_diff = std::max(max_eg_out_diff, std::fabs(eg15[i] - eg72[i]));
+    }
     std::vector<float> log72(static_cast<Sz>(sb.TC)), rk72(static_cast<Sz>(B) * 16U);
     ASSERT_EQ(
         cudaMemcpy(log72.data(), fout72.action_logits, log72.size() * 4U, cudaMemcpyDeviceToHost),
@@ -957,9 +976,12 @@ TEST(V72Model, EventStrideParityAndInitPrivQFromActor) {
             }
         }
     }
-    EXPECT_LT(max_ldiff, 1.0e-4F);
-    EXPECT_LT(max_rkdiff, 1.0e-4F);
-    EXPECT_LT(max_eg_gdiff, 2.0e-4F);
+    // Event-GRU FP32 output parity across T=15 vs T=72 (TF32 GEMM tile rounding <= 5e-4F),
+    // plus downstream BF16 6-layer logit/rank4/grad parity with Kaiming-init Event-GRU scale.
+    EXPECT_LT(max_eg_out_diff, 5.0e-4F);
+    EXPECT_LT(max_ldiff, 2.0e-2F);
+    EXPECT_LT(max_rkdiff, 2.0e-3F);
+    EXPECT_LT(max_eg_gdiff, 1.0e-3F);
 
     // 2. init_privq_from_actor: exact public rank4 match with non-zero privileged cols 96..103
     privq.init_privq_from_actor(actor, nullptr);
@@ -1552,6 +1574,796 @@ TEST(V72Model, Gh200IsolatedKernelParityWithCommon) {
     EXPECT_LT(max_abs_f32(ref_dgwx.download(), gh_dgwx.download()), 8.0e-2F);
     EXPECT_LT(max_abs_f32(ref_dgbx.download(), gh_dgbx.download()), 8.0e-2F);
     EXPECT_LT(max_abs_f32(ref_dgbh.download(), gh_dgbh.download()), 8.0e-2F);
+}
+
+TEST(V72Model, P0B1Norm90FdGradcheckEventGruInitAdamWMaskNonfiniteAndAtomicCkpt) {
+    const auto cfg = v72_actor_config_from_name("14m");
+    V72ModelParams m;
+    m.allocate_and_init(cfg, 72910ULL, true);
+
+    auto download_slice = [&](const std::string& name, const float* base) -> std::vector<float> {
+        for (const auto& sl : m.slices) {
+            if (sl.name == name) {
+                std::vector<float> h(sl.numel);
+                EXPECT_EQ(
+                    cudaMemcpy(
+                        h.data(),
+                        base + sl.offset,
+                        sl.numel * sizeof(float),
+                        cudaMemcpyDeviceToHost
+                    ),
+                    cudaSuccess
+                );
+                return h;
+            }
+        }
+        ADD_FAILURE() << "missing slice " << name;
+        return {};
+    };
+    auto vec_std = [](const std::vector<float>& v) -> double {
+        double mean = 0.0;
+        for (float x : v) {
+            mean += static_cast<double>(x);
+        }
+        mean /= static_cast<double>(v.size());
+        double var = 0.0;
+        for (float x : v) {
+            const double d = static_cast<double>(x) - mean;
+            var += d * d;
+        }
+        return std::sqrt(var / static_cast<double>(v.size()));
+    };
+
+    // 1. Event-GRU scratch init: dw1/dw2 ~ sqrt(2/5) ≈ 0.632, gru_wx/wh ~ 1/sqrt(128) ≈ 0.0884.
+    const double dw1_std = vec_std(download_slice("event_gru.dw1_w", m.master_f32));
+    const double dw2_std = vec_std(download_slice("event_gru.dw2_w", m.master_f32));
+    const double wx_std = vec_std(download_slice("event_gru.gru_wx", m.master_f32));
+    const double wh_std = vec_std(download_slice("event_gru.gru_wh", m.master_f32));
+    EXPECT_GT(dw1_std, 0.50);
+    EXPECT_LT(dw1_std, 0.78);
+    EXPECT_GT(dw2_std, 0.50);
+    EXPECT_LT(dw2_std, 0.78);
+    EXPECT_GT(wx_std, 0.080);
+    EXPECT_LT(wx_std, 0.097);
+    EXPECT_GT(wh_std, 0.080);
+    EXPECT_LT(wh_std, 0.097);
+
+    // 2. B1_CD1 / 90.0F normalization + exact central-FD gradcheck on belief.b1_bias + healthy EG std.
+    const auto sb = SyntheticBatch::make(4, cfg.wire_width, 72911U);
+    V72ModelWorkspace ws;
+    ws.allocate(cfg, sb.B, sb.TC);
+    V72OptState opt;
+    opt.allocate(m);
+
+    DevArr<Bf16> d_tok(sb.tokens.size());
+    DevArr<std::int8_t> d_desc(sb.desc.size());
+    DevArr<std::uint32_t> d_off(sb.offsets.size()), d_ev(sb.events.size());
+    DevArr<std::uint8_t> d_lc(sb.lcs.size());
+    DevArr<std::int32_t> d_evl(sb.ev_lens.size());
+    DevArr<float> d_rs(sb.row_sums.size()), d_cs(sb.col_sums.size()), d_b1(sb.b1_counts.size());
+    DevArr<float> d_loss(7U);
+    d_tok.upload(sb.tokens);
+    d_desc.upload(sb.desc);
+    d_off.upload(sb.offsets);
+    d_lc.upload(sb.lcs);
+    d_ev.upload(sb.events);
+    d_evl.upload(sb.ev_lens);
+    d_rs.upload(sb.row_sums);
+    d_cs.upload(sb.col_sums);
+    d_b1.upload(sb.b1_counts);
+
+    V72ForwardInput fin{};
+    fin.batch = sb.B;
+    fin.total_cands = sb.TC;
+    fin.tokens_bf16 = d_tok.get();
+    fin.desc_i8 = d_desc.get();
+    fin.offsets = d_off.get();
+    fin.legal_count = d_lc.get();
+    fin.events_u32 = d_ev.get();
+    fin.event_lens = d_evl.get();
+    fin.event_seq_len = sb.T_ev;
+    fin.cd1_row_sums_4 = d_rs.get();
+    fin.cd1_col_sums_37 = d_cs.get();
+
+    V72LossTargets tgt{};
+    tgt.distill_weight = 0.0F;
+    tgt.rank4_weight = 0.0F;
+    tgt.hlgauss_weight = 0.0F;
+    tgt.b1_target_counts = d_b1.get();
+    tgt.b1_weight = 1.0F;
+    tgt.b2_wait_weight = 0.0F;
+    tgt.b2_danger_weight = 0.0F;
+
+    m.zero_grad(nullptr);
+    ASSERT_EQ(cudaMemset(d_loss.get(), 0, 7U * sizeof(float)), cudaSuccess);
+    V72ForwardOutput fout{};
+    v72_model_forward(m, ws, fin, fout, true, nullptr);
+    v72_model_backward_and_loss(m, ws, fin, tgt, d_loss.get(), nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    // Verify healthy Event-GRU activation std at scratch init (was ~0.002 before fix!)
+    std::vector<float> h_eg_out(static_cast<Sz>(sb.B) * 39U * 2U * static_cast<Sz>(cfg.event_dim));
+    ASSERT_EQ(
+        cudaMemcpy(
+            h_eg_out.data(),
+            ws.eg_tokens_2d_f32,
+            h_eg_out.size() * sizeof(float),
+            cudaMemcpyDeviceToHost
+        ),
+        cudaSuccess
+    );
+    const double eg_out_std = vec_std(h_eg_out);
+    EXPECT_GT(eg_out_std, 0.02);
+    EXPECT_LT(eg_out_std, 2.0);
+
+    // Verify B1 loss slot 4 is normalized (/ 90.0F -> O(0.5-1.5), NOT ~47-100!) and matches exact FD.
+    const auto ls0 = d_loss.download();
+    EXPECT_GT(ls0[4], 0.05F);
+    EXPECT_LT(ls0[4], 3.0F);
+    const auto g_b1_bias = download_slice("belief.b1_bias", m.grad_f32);
+    auto eval_b1_loss = [&]() -> double {
+        EXPECT_EQ(cudaMemset(d_loss.get(), 0, 7U * sizeof(float)), cudaSuccess);
+        V72ForwardOutput fo{};
+        v72_model_forward(m, ws, fin, fo, true, nullptr);
+        v72_model_backward_and_loss(m, ws, fin, tgt, d_loss.get(), nullptr);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        return static_cast<double>(d_loss.download()[4]);
+    };
+    const float fd_eps = 5.0e-2F;
+    for (Sz idx : {0U, 5U, 38U, 75U, 112U, 146U}) {
+        float orig = 0.0F;
+        ASSERT_EQ(
+            cudaMemcpy(&orig, m.f32.b1_bias + idx, sizeof(float), cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        const float plus = orig + fd_eps;
+        const float minus = orig - fd_eps;
+        ASSERT_EQ(
+            cudaMemcpy(m.f32.b1_bias + idx, &plus, sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        m.sync_bf16_from_f32(nullptr);
+        const double lp = eval_b1_loss();
+        ASSERT_EQ(
+            cudaMemcpy(m.f32.b1_bias + idx, &minus, sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        m.sync_bf16_from_f32(nullptr);
+        const double lm = eval_b1_loss();
+        ASSERT_EQ(
+            cudaMemcpy(m.f32.b1_bias + idx, &orig, sizeof(float), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        m.sync_bf16_from_f32(nullptr);
+        const double fd = (lp - lm) / (2.0 * static_cast<double>(fd_eps));
+        const double an = static_cast<double>(g_b1_bias[idx]);
+        const double denom = std::max(1.0e-4, std::max(std::fabs(fd), std::fabs(an)));
+        EXPECT_LT(std::fabs(fd - an) / denom, 2.0e-2)
+            << "b1_bias[" << idx << "] fd=" << fd << " an=" << an;
+    }
+
+    // 3. Region-B AdamW: nonfinite MUST skip m/v/w/bf16 completely, and elem_flags excludes pad & norm/bias WD.
+    V72OptConfig ocfg{};
+    ocfg.lr_muon = 1.0e-3F;
+    ocfg.lr_adamw = 1.0e-3F;
+    ocfg.adam_wd = 0.05F;
+    ocfg.step_idx = 1;
+    // Run one finite step so adam_m / adam_v are non-zero.
+    m.zero_grad(nullptr);
+    v72_model_forward(m, ws, fin, fout, true, nullptr);
+    v72_model_backward_and_loss(m, ws, fin, tgt, nullptr, nullptr);
+    v72_model_optimizer_step(m, opt, ws, ocfg, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<float> pre_w(m.adamw_numel), pre_m(m.adamw_numel), pre_v(m.adamw_numel);
+    ASSERT_EQ(
+        cudaMemcpy(
+            pre_w.data(),
+            m.master_f32 + m.muon_numel,
+            m.adamw_numel * sizeof(float),
+            cudaMemcpyDeviceToHost
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(
+            pre_m.data(),
+            opt.adam_m_f32,
+            m.adamw_numel * sizeof(float),
+            cudaMemcpyDeviceToHost
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(
+            pre_v.data(),
+            opt.adam_v_f32,
+            m.adamw_numel * sizeof(float),
+            cudaMemcpyDeviceToHost
+        ),
+        cudaSuccess
+    );
+
+    // Inject NaN into a gradient element and step -> Region-B w, m, v MUST stay bit-exact!
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    ASSERT_EQ(
+        cudaMemcpy(m.grad_f32 + m.muon_numel, &qnan, sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ocfg.step_idx = 2;
+    v72_model_optimizer_step(m, opt, ws, ocfg, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<float> post_w(m.adamw_numel), post_m(m.adamw_numel), post_v(m.adamw_numel);
+    ASSERT_EQ(
+        cudaMemcpy(
+            post_w.data(),
+            m.master_f32 + m.muon_numel,
+            m.adamw_numel * sizeof(float),
+            cudaMemcpyDeviceToHost
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(
+            post_m.data(),
+            opt.adam_m_f32,
+            m.adamw_numel * sizeof(float),
+            cudaMemcpyDeviceToHost
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(
+            post_v.data(),
+            opt.adam_v_f32,
+            m.adamw_numel * sizeof(float),
+            cudaMemcpyDeviceToHost
+        ),
+        cudaSuccess
+    );
+    EXPECT_EQ(pre_w, post_w);
+    EXPECT_EQ(pre_m, post_m);
+    EXPECT_EQ(pre_v, post_v);
+
+    // Direct masked Cautious-AdamW phi + zero-WD unit check: 1 warp (128 floats = 32 float4s),
+    // only 8 real elements (4 with allow_wd=1, 4 with allow_wd=0) + 120 padding elements!
+    {
+        constexpr Sz kN = 128U;
+        std::vector<float> hw(kN, 0.0F), hm(kN, 0.0F), hv(kN, 0.0F), hg(kN, 0.0F);
+        std::vector<std::uint8_t> h_live(kN / 4U, 0U), h_wd(kN / 4U, 0U);
+        for (Sz i = 0U; i < 8U; ++i) {
+            hw[i] = 2.0F;
+            hg[i] = 1.0F;
+        }
+        h_live[0] = 0x0FU;  // lanes 0..3: live=1, wd=1
+        h_wd[0] = 0x0FU;
+        h_live[1] = 0x0FU;  // lanes 4..7: live=1, wd=0 (RMSNorm gamma / bias)
+        h_wd[1] = 0x00U;
+        DevArr<float> dw(kN), dm(kN), dv(kN), dg(kN);
+        DevArr<std::uint8_t> d_live(kN / 4U), d_wd(kN / 4U);
+        DevArr<std::uint32_t> dnf(1U);
+        dw.upload(hw);
+        dm.upload(hm);
+        dv.upload(hv);
+        dg.upload(hg);
+        d_live.upload(h_live);
+        d_wd.upload(h_wd);
+
+        hydra3::kernels::v8::CautiousAdamWConfig ac{};
+        ac.padded_numel = kN;
+        ac.lr = 0.1F;
+        ac.beta1 = 0.9F;
+        ac.beta2 = 0.95F;
+        ac.eps = 0.0F;
+        ac.weight_decay = 0.5F;
+        ac.max_grad_norm = 0.0F;
+        ac.cautious_wd = true;
+        ac.cautious_mask = true;
+        hydra3::kernels::v8::CautiousAdamWViews av{};
+        av.param_f32 = dw.get();
+        av.m_f32 = dm.get();
+        av.v_f32 = dv.get();
+        av.grad_f32 = dg.get();
+        av.bc1_inv = 1.0F / (1.0F - ac.beta1);
+        av.bc2_inv = 1.0F / (1.0F - ac.beta2);
+        av.nonfinite_dev_opt = dnf.get();
+        av.live_mask4_opt = d_live.get();
+        av.wd_mask4_opt = d_wd.get();
+        hydra3::kernels::v8::launch_v8_cautious_adamw_vec4(ac, av, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got_w = dw.download();
+        // All 8 valid elements agree -> phi MUST be 1.0 (NOT 4.0 from 120 pad floats!):
+        //   allow_wd=1: 2.0 - 0.1*1.0 - 0.1*0.5*2.0 = 1.8
+        //   allow_wd=0: 2.0 - 0.1*1.0 - 0.0         = 1.9
+        for (Sz i = 0U; i < 4U; ++i) {
+            EXPECT_NEAR(got_w[i], 1.8F, 1.0e-5F);
+        }
+        for (Sz i = 4U; i < 8U; ++i) {
+            EXPECT_NEAR(got_w[i], 1.9F, 1.0e-5F);
+        }
+        for (Sz i = 8U; i < kN; ++i) {
+            EXPECT_EQ(got_w[i], 0.0F);
+        }
+
+        // Verify V72ModelParams exposes exact Region-B live/wd masks (1D norms/biases/attnres.q/pma_seeds -> wd=0).
+        ASSERT_NE(m.adam_live_lane_mask4, nullptr);
+        ASSERT_NE(m.adam_wd_lane_mask4, nullptr);
+        const Sz an4 = m.adamw_numel / 4U;
+        std::vector<std::uint8_t> mlive(an4), mwd(an4);
+        ASSERT_EQ(
+            cudaMemcpy(mlive.data(), m.adam_live_lane_mask4, an4, cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(mwd.data(), m.adam_wd_lane_mask4, an4, cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        auto check_mask = [&](const std::string& name, bool exp_wd) {
+            for (const auto& sl : m.slices) {
+                if (sl.name == name) {
+                    const Sz rel = sl.offset - m.muon_numel;
+                    const unsigned int bit = 1U << static_cast<unsigned int>(rel & 3U);
+                    EXPECT_NE(mlive[rel >> 2U] & bit, 0U) << name;
+                    EXPECT_EQ((mwd[rel >> 2U] & bit) != 0U, exp_wd) << name;
+                    return;
+                }
+            }
+            ADD_FAILURE() << "missing slice " << name;
+        };
+        check_mask("stem.w", true);
+        check_mask("stem.gamma", false);
+        check_mask("final_norm.gamma", false);
+        check_mask("attnres.q.0", false);
+        check_mask("critic.pma_seeds", false);
+        check_mask("critic.alpha_sb1", false);
+        check_mask("scorer.b_out", false);
+        check_mask("belief.b1_bias", false);
+        check_mask("belief.w_b1_seat", true);
+    }
+
+    // 4. Atomic checkpointing + __metadata__ + exact shape & dtype validation!
+    const std::string ckpt = hydra3::v72::test_util::tmp_path("test_v72_p0_meta.safetensors");
+    const std::string tmp_ckpt = ckpt + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    const std::map<std::string, std::string> meta = {
+        {"git_sha", "deadbeef"},
+        {"arch", "14m"},
+        {"note", "quoted \"meta\"\nline2"},
+    };
+    m.save_safetensors(ckpt, false, &meta);
+    EXPECT_FALSE(std::filesystem::exists(tmp_ckpt));
+    EXPECT_TRUE(std::filesystem::exists(ckpt));
+
+    // Verify header contains __metadata__ and reloads cleanly into fresh model.
+    std::ifstream ifs(ckpt, std::ios::binary);
+    ASSERT_TRUE(ifs.good());
+    std::uint64_t hlen = 0ULL;
+    ifs.read(reinterpret_cast<char*>(&hlen), 8);
+    std::string hstr(static_cast<Sz>(hlen), '\0');
+    ifs.read(hstr.data(), static_cast<std::streamsize>(hlen));
+    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+    EXPECT_NE(hstr.find("\"__metadata__\":"), std::string::npos);
+    EXPECT_NE(hstr.find("\"git_sha\":\"deadbeef\""), std::string::npos);
+
+    V72ModelParams m_re;
+    m_re.allocate_and_init(cfg, 12345ULL, false);
+    EXPECT_NO_THROW(m_re.load_safetensors(ckpt, false));
+
+    // Helper to rewrite header with modified JSON string (same tensor payload bytes).
+    auto write_tampered = [&](const std::string& dst, std::string mod_hdr) {
+        while ((mod_hdr.size() % 8U) != 0U) {
+            mod_hdr.push_back(' ');
+        }
+        const std::uint64_t nh = static_cast<std::uint64_t>(mod_hdr.size());
+        std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(ofs.good());
+        ofs.write(reinterpret_cast<const char*>(&nh), 8);
+        ofs.write(mod_hdr.data(), static_cast<std::streamsize>(mod_hdr.size()));
+        ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
+    };
+
+    // Transposed shape [96, 384] instead of [384, 96] on stem.w (IDENTICAL byte size!) -> MUST throw!
+    const std::string bad_shape_ckpt =
+        hydra3::v72::test_util::tmp_path("test_v72_p0_bad_shape.safetensors");
+    {
+        std::string sh_hdr = hstr;
+        const Sz p = sh_hdr.find("\"stem.w\":{\"dtype\":\"F32\",\"shape\":[384,96]");
+        ASSERT_NE(p, std::string::npos);
+        sh_hdr.replace(p, 41U, "\"stem.w\":{\"dtype\":\"F32\",\"shape\":[96,384]");
+        write_tampered(bad_shape_ckpt, sh_hdr);
+        EXPECT_THROW(m_re.load_safetensors(bad_shape_ckpt, false), std::runtime_error);
+    }
+
+    // Wrong dtype "BF16" instead of "F32" on stem.w -> MUST throw!
+    const std::string bad_dtype_ckpt =
+        hydra3::v72::test_util::tmp_path("test_v72_p0_bad_dtype.safetensors");
+    {
+        std::string dt_hdr = hstr;
+        const Sz p = dt_hdr.find("\"stem.w\":{\"dtype\":\"F32\"");
+        ASSERT_NE(p, std::string::npos);
+        dt_hdr.replace(p, 23U, "\"stem.w\":{\"dtype\":\"BF16\"");
+        write_tampered(bad_dtype_ckpt, dt_hdr);
+        EXPECT_THROW(m_re.load_safetensors(bad_dtype_ckpt, false), std::runtime_error);
+    }
+
+    std::filesystem::remove(ckpt);
+    std::filesystem::remove(bad_shape_ckpt);
+    std::filesystem::remove(bad_dtype_ckpt);
+}
+
+TEST(V72Model, Audit2RecLoopEmbNoAttnResPerLaneLambdaSafeClampedStPionAndHyperball) {
+    // 0. Verify FP32 NS default (bf16_ns == false) on both MuonV72Config and V72OptConfig.
+    EXPECT_FALSE(MuonV72Config{}.bf16_ns);
+    EXPECT_FALSE(V72OptConfig{}.bf16_ns);
+
+    // 1. A-02: Recurrent loop_emb FD gradcheck with enable_attn_res == false & rec_loops == 2!
+    {
+        V72ModelConfig rcfg = v72_fast_12m_config();
+        rcfg.depth = 4;
+        rcfg.rec_core_start = 1;
+        rcfg.rec_core_len = 2;
+        rcfg.rec_loops = 2;  // effective_depth = 6, enable_attn_res = false!
+        V72ModelParams rm;
+        rm.allocate_and_init(rcfg, 72950ULL, false);
+        const auto sb = SyntheticBatch::make(2, rcfg.wire_width, 72951U);
+        V72ModelWorkspace ws;
+        ws.allocate(rcfg, sb.B, sb.TC, false);
+        V72ModelWorkspace ws_inf;
+        ws_inf.allocate(rcfg, sb.B, sb.TC, true);  // also verify infer_only ar_out non-null!
+
+        DevArr<Bf16> d_tok(sb.tokens.size());
+        DevArr<std::int8_t> d_desc(sb.desc.size());
+        DevArr<std::uint32_t> d_off(sb.offsets.size());
+        DevArr<std::uint8_t> d_lc(sb.lcs.size()), d_rk(sb.rank4.size());
+        DevArr<float> d_tlog(sb.teacher_logits.size()), d_loss(7U);
+        d_tok.upload(sb.tokens);
+        d_desc.upload(sb.desc);
+        d_off.upload(sb.offsets);
+        d_lc.upload(sb.lcs);
+        d_rk.upload(sb.rank4);
+        d_tlog.upload(sb.teacher_logits);
+
+        V72ForwardInput fin{};
+        fin.batch = sb.B;
+        fin.total_cands = sb.TC;
+        fin.tokens_bf16 = d_tok.get();
+        fin.desc_i8 = d_desc.get();
+        fin.offsets = d_off.get();
+        fin.legal_count = d_lc.get();
+        V72LossTargets tgt{};
+        tgt.teacher_logits = d_tlog.get();
+        tgt.distill_weight = 1.0F;
+        tgt.rank4_targets = d_rk.get();
+        tgt.rank4_weight = 0.5F;
+        tgt.hlgauss_weight = 0.0F;
+
+        // Verify inference_only forward matches training forward cleanly (zero null deref!).
+        V72ForwardOutput fout_inf{};
+        v72_model_forward(rm, ws_inf, fin, fout_inf, false, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        // Give loop_emb[1] non-zero initial values for non-degenerate FD check.
+        std::vector<float> le1(static_cast<Sz>(rcfg.width), 0.1F);
+        ASSERT_EQ(
+            cudaMemcpy(rm.f32.loop_emb[1], le1.data(), le1.size() * 4U, cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        rm.sync_bf16_from_f32(nullptr);
+        rm.zero_grad(nullptr);
+        ASSERT_EQ(cudaMemset(d_loss.get(), 0, 7U * 4U), cudaSuccess);
+        V72ForwardOutput fout{};
+        v72_model_forward(rm, ws, fin, fout, true, nullptr);
+        v72_model_backward_and_loss(rm, ws, fin, tgt, d_loss.get(), nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<float> an_g(static_cast<Sz>(rcfg.width));
+        ASSERT_EQ(
+            cudaMemcpy(an_g.data(), rm.grad.loop_emb[1], an_g.size() * 4U, cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        // Directional central FD along the normalized analytical gradient direction (maximizes
+        // signal-to-BF16-quantization-noise across all 384 channels cleanly above BF16 ULP floor).
+        double gnorm = 0.0;
+        for (float x : an_g) {
+            gnorm += static_cast<double>(x) * static_cast<double>(x);
+        }
+        gnorm = std::sqrt(gnorm);
+        ASSERT_GT(gnorm, 1.0e-3);
+        std::vector<float> dir(static_cast<Sz>(rcfg.width), 0.0F);
+        for (Sz j = 0U; j < dir.size(); ++j) {
+            dir[j] = static_cast<float>(static_cast<double>(an_g[j]) / gnorm);
+        }
+        const double an_dot = gnorm;
+        auto eval_dir = [&](float delta) -> double {
+            std::vector<float> pert(dir.size());
+            for (Sz j = 0U; j < dir.size(); ++j) {
+                pert[j] = le1[j] + delta * dir[j];
+            }
+            EXPECT_EQ(
+                cudaMemcpy(
+                    rm.f32.loop_emb[1],
+                    pert.data(),
+                    pert.size() * 4U,
+                    cudaMemcpyHostToDevice
+                ),
+                cudaSuccess
+            );
+            rm.sync_bf16_from_f32(nullptr);
+            EXPECT_EQ(cudaMemset(d_loss.get(), 0, 7U * 4U), cudaSuccess);
+            V72ForwardOutput fo{};
+            v72_model_forward(rm, ws, fin, fo, true, nullptr);
+            v72_model_backward_and_loss(rm, ws, fin, tgt, d_loss.get(), nullptr);
+            EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+            const auto ls = d_loss.download();
+            return static_cast<double>(ls[0]) + static_cast<double>(ls[2]);
+        };
+        const float eps_d = 0.15F;
+        const double l_p = eval_dir(eps_d);
+        const double l_m = eval_dir(-eps_d);
+        const double fd_dot = (l_p - l_m) / (2.0 * eps_d);
+        const double denom = std::max(1.0e-3, std::max(std::fabs(fd_dot), std::fabs(an_dot)));
+        // BF16 3-layer backward quantization noise is ~10-15% (vs >85% / 10x error if residual skip
+        // branch is dropped when !enable_attn_res).
+        EXPECT_GT(fd_dot, 0.0);
+        EXPECT_LT(std::fabs(fd_dot - an_dot) / denom, 0.20)
+            << "loop_emb directional FD=" << fd_dot << " an=" << an_dot;
+    }
+
+    // 2. R-01 Per-lane q_lane_lambda_opt repricing + 2C safe_clamped_st boundary guard!
+    {
+        V72ModelConfig qcfg = v72_privq_config_from_names("fast12m", "fast12m");
+        qcfg.enable_dist_q_rank4 = true;
+        V72ModelParams qm;
+        qm.allocate_and_init(qcfg, 72960ULL, false, true);
+        const auto sb = SyntheticBatch::make(3, qcfg.wire_width, 72961U);
+        V72ModelWorkspace ws;
+        ws.allocate(qcfg, sb.B, sb.TC, false, true);
+
+        // Make w_q_rank4 non-zero so q_rank4_logits vary across ranks.
+        std::vector<float> h_wqr(4U * static_cast<Sz>(qcfg.width), 0.15F);
+        for (Sz i = 0U; i < h_wqr.size(); ++i) {
+            h_wqr[i] = ((i % 7U) == 0U ? 0.25F : -0.10F) *
+                static_cast<float>((i / static_cast<Sz>(qcfg.width)) + 1U);
+        }
+        ASSERT_EQ(
+            cudaMemcpy(qm.f32.w_q_rank4, h_wqr.data(), h_wqr.size() * 4U, cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        qm.sync_bf16_from_f32(nullptr);
+
+        DevArr<Bf16> d_tok(sb.tokens.size());
+        DevArr<std::int8_t> d_desc(sb.desc.size());
+        DevArr<std::uint32_t> d_off(sb.offsets.size());
+        DevArr<std::uint8_t> d_lc(sb.lcs.size());
+        const std::vector<float> h_lam = {2.5F, 8.5F, 12.0F};
+        DevArr<float> d_lam(3U);
+        d_tok.upload(sb.tokens);
+        d_desc.upload(sb.desc);
+        d_off.upload(sb.offsets);
+        d_lc.upload(sb.lcs);
+        d_lam.upload(h_lam);
+
+        V72ForwardInput fin{};
+        fin.batch = sb.B;
+        fin.total_cands = sb.TC;
+        fin.tokens_bf16 = d_tok.get();
+        fin.desc_i8 = d_desc.get();
+        fin.offsets = d_off.get();
+        fin.legal_count = d_lc.get();
+        fin.q_lane_lambda_opt = d_lam.get();
+        fin.q_utility_mode = V72UtilityMode::TenhouUma;
+        V72ForwardOutput fout{};
+        v72_model_forward(qm, ws, fin, fout, true, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<float> q_out(static_cast<Sz>(sb.TC)), z_out(static_cast<Sz>(sb.TC) * 4U);
+        ASSERT_EQ(
+            cudaMemcpy(q_out.data(), fout.action_logits, q_out.size() * 4U, cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(
+                z_out.data(),
+                fout.q_rank4_logits,
+                z_out.size() * 4U,
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        for (int b = 0; b < sb.B; ++b) {
+            const auto pv = v72_payoff_vec(V72UtilityMode::TenhouUma, h_lam[static_cast<Sz>(b)]);
+            const int off = static_cast<int>(sb.offsets[static_cast<Sz>(b)]);
+            const int lc = static_cast<int>(sb.lcs[static_cast<Sz>(b)]);
+            for (int k = 0; k < lc; ++k) {
+                const int c = off + k;
+                const float* z = z_out.data() + static_cast<Sz>(c) * 4U;
+                const float mx = std::max({z[0], z[1], z[2], z[3]});
+                float p[4];
+                float se = 0.0F;
+                for (int r = 0; r < 4; ++r) {
+                    p[r] = std::exp(z[r] - mx);
+                    se += p[r];
+                }
+                double ref = 0.0;
+                for (int r = 0; r < 4; ++r) {
+                    ref += (p[r] / se) * pv.u[r];
+                }
+                EXPECT_NEAR(q_out[static_cast<Sz>(c)], ref, 1.0e-5);
+            }
+        }
+
+        // 2C safe_clamped_st: overwrite ws.q_rank4_logits with extreme vertices:
+        //   cand 0: z = [10, 0, 0, 0] (q_u ≈ +1.0 = u_max), target = +2.0 (overshoot high!) -> |g| < 1e-3!
+        //   cand 1: z = [0, 0, 0, 12] (q_u ≈ u_min), target = +0.5 (saddle escape!) -> |g| > 1e-2!
+        std::vector<float> z_test(static_cast<Sz>(sb.TC) * 4U, 0.0F);
+        z_test[0] = 10.0F;
+        z_test[4 + 3] = 12.0F;
+        ASSERT_EQ(
+            cudaMemcpy(
+                ws.q_rank4_logits,
+                z_test.data(),
+                z_test.size() * 4U,
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+        std::vector<float> qt(static_cast<Sz>(sb.TC), 0.0F), qm_mask(static_cast<Sz>(sb.TC), 0.0F);
+        qt[0] = 2.0F;
+        qm_mask[0] = 1.0F;
+        qt[1] = 0.5F;
+        qm_mask[1] = 1.0F;
+        DevArr<float> d_qt(qt.size()), d_qm(qm_mask.size());
+        d_qt.upload(qt);
+        d_qm.upload(qm_mask);
+
+        V72LossTargets lt{};
+        lt.q_targets = d_qt.get();
+        lt.q_mask = d_qm.get();
+        lt.q_weight = 1.0F;
+        lt.rank4_weight = 0.0F;
+        lt.hlgauss_weight = 0.0F;
+        lt.fix_qmse_jacobian = true;
+        lt.q_lane_lambda_opt = d_lam.get();
+        lt.q_utility_mode = V72UtilityMode::TenhouUma;
+        qm.zero_grad(nullptr);
+        v72_model_backward_and_loss(qm, ws, fin, lt, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<float> dq(static_cast<Sz>(sb.TC) * 4U);
+        ASSERT_EQ(
+            cudaMemcpy(dq.data(), ws.d_q_rank4_f32, dq.size() * 4U, cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        float max_g0 = 0.0F;
+        float max_g1 = 0.0F;
+        for (int r = 0; r < 4; ++r) {
+            max_g0 = std::max(max_g0, std::fabs(dq[static_cast<Sz>(r)]));
+            max_g1 = std::max(max_g1, std::fabs(dq[4U + static_cast<Sz>(r)]));
+        }
+        EXPECT_LT(max_g0, 1.0e-3F);  // clamped target + sat_out gate stops runaway!
+        EXPECT_GT(max_g1, 1.0e-2F);  // saddle escape remains fully active!
+    }
+
+    // 3. Per-Head Pion(2,3) + Whole-Matrix Pion(3,2) + col_slices w_o + Hyperball + Muown!
+    {
+        const auto cfg = v72_actor_config_from_name("14m");
+        V72ModelParams m;
+        m.allocate_and_init(cfg, 72970ULL, false);
+        V72ModelWorkspace ws;
+        const auto sb = SyntheticBatch::make(4, cfg.wire_width, 72971U);
+        ws.allocate(cfg, sb.B, sb.TC);
+        V72OptState opt;
+        opt.allocate(m);
+
+        // Snapshot initial per-head radii for layers.0.w_qgkv (row-sliced 4*H) and layers.0.w_o (col-sliced H)
+        // plus whole-matrix layers.0.w_down!
+        std::vector<float> h_radii(m.hyperball_radii_count);
+        ASSERT_EQ(
+            cudaMemcpy(
+                h_radii.data(),
+                m.hyperball_radii_f32,
+                h_radii.size() * 4U,
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+
+        DevArr<Bf16> d_tok(sb.tokens.size());
+        DevArr<std::int8_t> d_desc(sb.desc.size());
+        DevArr<std::uint32_t> d_off(sb.offsets.size());
+        DevArr<std::uint8_t> d_lc(sb.lcs.size()), d_rk(sb.rank4.size());
+        DevArr<float> d_tlog(sb.teacher_logits.size());
+        d_tok.upload(sb.tokens);
+        d_desc.upload(sb.desc);
+        d_off.upload(sb.offsets);
+        d_lc.upload(sb.lcs);
+        d_rk.upload(sb.rank4);
+        d_tlog.upload(sb.teacher_logits);
+
+        V72ForwardInput fin{};
+        fin.batch = sb.B;
+        fin.total_cands = sb.TC;
+        fin.tokens_bf16 = d_tok.get();
+        fin.desc_i8 = d_desc.get();
+        fin.offsets = d_off.get();
+        fin.legal_count = d_lc.get();
+        V72LossTargets tgt{};
+        tgt.teacher_logits = d_tlog.get();
+        tgt.distill_weight = 1.0F;
+        tgt.rank4_targets = d_rk.get();
+        tgt.rank4_weight = 0.5F;
+        tgt.hlgauss_weight = 0.0F;
+
+        for (int step = 1; step <= 3; ++step) {
+            m.zero_grad(nullptr);
+            V72ForwardOutput fout{};
+            v72_model_forward(m, ws, fin, fout, true, nullptr);
+            v72_model_backward_and_loss(m, ws, fin, tgt, nullptr, nullptr);
+            V72OptConfig oc{};
+            oc.lr_muon = 0.02F;
+            oc.lr_adamw = 1.0e-3F;
+            oc.bf16_ns = false;
+            oc.per_head_pion = true;
+            oc.enable_hyperball = true;
+            oc.step_idx = step;
+            v72_model_optimizer_step(m, opt, ws, oc, nullptr);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<float> h_w(m.total_numel);
+        ASSERT_EQ(
+            cudaMemcpy(h_w.data(), m.master_f32, m.total_numel * 4U, cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        for (float v : h_w) {
+            ASSERT_TRUE(std::isfinite(v));
+        }
+
+        // Verify Hyperball preserved EXACT per-head Frobenius radii on w_qgkv (row) and w_o (col)!
+        const int H = cfg.heads;
+        const int W = cfg.width;
+        const int hd = W / H;
+        const Sz wu = static_cast<Sz>(W);
+        const Sz hdu = static_cast<Sz>(hd);
+        // sp 0 = layers.0.w_qgkv (row-sliced 4*H x [hd, W])
+        const auto& sp_qgkv = m.muon_specs[0];
+        for (int sl = 0; sl < 4 * H; ++sl) {
+            double ss = 0.0;
+            const Sz base = sp_qgkv.offset + static_cast<Sz>(sl) * hdu * wu;
+            for (Sz k = 0U; k < hdu * wu; ++k) {
+                ss += static_cast<double>(h_w[base + k]) * static_cast<double>(h_w[base + k]);
+            }
+            const double exp_r =
+                static_cast<double>(h_radii[sp_qgkv.radius_off_perhead + static_cast<Sz>(sl)]);
+            EXPECT_NEAR(std::sqrt(ss), exp_r, exp_r * 1.0e-4) << "w_qgkv head slice " << sl;
+        }
+        // sp 1 = layers.0.w_o (col-sliced H x [W, hd])
+        const auto& sp_wo = m.muon_specs[1];
+        for (int h = 0; h < H; ++h) {
+            double ss = 0.0;
+            for (int r = 0; r < W; ++r) {
+                for (int c = 0; c < hd; ++c) {
+                    const float v =
+                        h_w[sp_wo.offset + static_cast<Sz>(r) * wu + static_cast<Sz>(h * hd + c)];
+                    ss += static_cast<double>(v) * static_cast<double>(v);
+                }
+            }
+            const double exp_r =
+                static_cast<double>(h_radii[sp_wo.radius_off_perhead + static_cast<Sz>(h)]);
+            EXPECT_NEAR(std::sqrt(ss), exp_r, exp_r * 1.0e-4) << "w_o col head slice " << h;
+        }
+        // critic.w_sb1 stays on per-row unit sphere (Muown + L2 proj)
+        const Sz sb1_off = static_cast<Sz>(m.f32.w_sb1 - m.master_f32);
+        for (int r = 0; r < W; ++r) {
+            double ss = 0.0;
+            for (int c = 0; c < W; ++c) {
+                const float v = h_w[sb1_off + static_cast<Sz>(r) * wu + static_cast<Sz>(c)];
+                ss += static_cast<double>(v) * static_cast<double>(v);
+            }
+            EXPECT_NEAR(std::sqrt(ss), 1.0, 1.0e-3) << "w_sb1 row " << r;
+        }
+    }
 }
 
 }  // namespace

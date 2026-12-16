@@ -27,7 +27,8 @@ void print_eval_v72_usage() {
         "  --opp-prec <auto|fp32|tf32|bf16> External opponent precision (default: auto)\n"
         "  --assets-dir <dir>        MahCu lookup tables dir (default: mahcu/assets)\n"
         "  --games <N>               Total paired CRN hanchan games (default: 256)\n"
-        "  --batch-games <B>         Parallel GPU games per wave (default: 256)\n"
+        "  --batch-games <B>         Parallel GPU games (default: 2048 on gh200, 256 elsewhere)\n"
+        "  --no-continuous-refill    Disable continuous quad-slot refill (use locked waves)\n"
         "  --uma-lambda <F>          Tenhou lambda for pt (default: 8.5)\n"
         "  --cand-temp <T>           Candidate sampling temp (default: 0.0 greedy)\n"
         "  --opp-temp <T>            Opponent sampling temp (default: 0.0 greedy)\n"
@@ -54,6 +55,12 @@ void print_eval_v72_usage() {
         "  --search-screen-worlds <N> Two-phase stratified screening worlds (0=off)\n"
         "  --search-confirm-worlds <N> Independent Maurer-Pontil confirmation worlds (0=off)\n"
         "  --search-policy-portfolio Enable {neutral,safety,value} continuation portfolio\n"
+        "  --search-ataraxos-core    Apply Stage-5 Ataraxos-Core Rung-4 defaults\n"
+        "  --search-rollout-to-kyoku-end Roll out Rung-4 until kyoku end\n"
+        "  --search-bayes-reweight   Enable ESS-tempered Bayesian opponent likelihood reweight\n"
+        "  --search-bayes-ess-floor <F> Min ESS ratio for Bayesian auto-tempering (default: 0.45)\n"
+        "  --privq-fact-a            Enable VR-1B Factorization-A PrivQCritic encoding in search\n"
+        "  --no-agari-certified      Disable Oorasu AgariOrder.CERTIFIED 32-bit ura-DP\n"
         "  --seed <U64>              RNG seed (default: 72500)"
     );
 }
@@ -62,6 +69,7 @@ void print_eval_v72_usage() {
 
 int cmd_eval_v72(const std::vector<std::string>& args) {
     V72EvalConfig cfg{};
+    cfg.auto_batch_games = true;
     std::string gpu_target;
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -101,6 +109,9 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             cfg.games = std::stoi(need());
         } else if (a == "--batch-games") {
             cfg.batch_games = std::stoi(need());
+            cfg.auto_batch_games = false;
+        } else if (a == "--no-continuous-refill") {
+            cfg.continuous_refill = false;
         } else if (a == "--uma-lambda") {
             cfg.uma_lambda = std::stof(need());
         } else if (a == "--cand-temp") {
@@ -151,6 +162,18 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             cfg.search_confirm_worlds = std::stoi(need());
         } else if (a == "--search-policy-portfolio") {
             cfg.search_policy_portfolio = true;
+        } else if (a == "--search-ataraxos-core") {
+            cfg.search_ataraxos_core = true;
+        } else if (a == "--search-rollout-to-kyoku-end") {
+            cfg.search_rollout_to_kyoku_end = true;
+        } else if (a == "--search-bayes-reweight") {
+            cfg.search_bayes_reweight = true;
+        } else if (a == "--search-bayes-ess-floor") {
+            cfg.search_bayes_ess_floor = std::stof(need());
+        } else if (a == "--privq-fact-a") {
+            cfg.privq_factorization_a = true;
+        } else if (a == "--no-agari-certified") {
+            cfg.enable_agari_certified = false;
         } else if (a == "--seed") {
             cfg.seed = std::stoull(need());
         } else {

@@ -34,6 +34,32 @@ __device__ __forceinline__ float clampf(float x, float lo, float hi) noexcept {
     return fminf(fmaxf(x, lo), hi);
 }
 
+// Shared exact PPO + Dual-Clip surrogate evaluator used identically for BOTH chosen-action
+// advantage `adv_eff` AND all-actions DR control variate `a_q` (exact zero bias under dual_clip!).
+__device__ __forceinline__ void eval_ppo_surr(
+    float ratio,
+    float ratio_clip,
+    float x,
+    float dual_clip,
+    float& eff_out,
+    bool& active_grad_out,
+    bool& hit_dual_out
+) noexcept {
+    const float surr_u = ratio * x;
+    const float surr_c = ratio_clip * x;
+    const float min_uc = fminf(surr_u, surr_c);
+    hit_dual_out = false;
+    if (x < 0.0F && dual_clip > 1.0F) {
+        const float floor_v = dual_clip * x;
+        eff_out = fmaxf(min_uc, floor_v);
+        hit_dual_out = (min_uc < floor_v);
+        active_grad_out = (min_uc >= floor_v && surr_u <= surr_c);
+    } else {
+        eff_out = min_uc;
+        active_grad_out = (surr_u <= surr_c);
+    }
+}
+
 // 1 warp per decision: zero SMEM, zero local spills (STACK: 0), exact analytical VJP.
 __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel(
     AllActionsQPrivConfig cfg,
@@ -75,6 +101,8 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
     }
     max_l = warp_max(max_l);
 
+    const bool use_kuba = cfg.kuba_baseline && !cfg.dr_control_variate && cfg.is_on_policy_ep0;
+
     float sum_exp = 0.0F;
     float v_exp_old = 0.0F;
     float old_p_sum = 0.0F;
@@ -91,12 +119,12 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
         v_exp_old += p_old * qv;
         if (cfg.live_vpi) {
             v_exp_live_num += ex * qv;
-            if (cfg.kuba_baseline) {
+            if (use_kuba) {
                 const float ex2 = ex * ex;
                 s2_num += ex2;
                 e2_num += ex2 * qv;
             }
-        } else if (cfg.kuba_baseline) {
+        } else if (use_kuba) {
             const float po2 = p_old * p_old;
             s2_num += po2;
             e2_num += po2 * qv;
@@ -105,47 +133,51 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
     sum_exp = warp_sum(sum_exp);
     v_exp_old = warp_sum(v_exp_old);
     old_p_sum = warp_sum(old_p_sum);
+    const float inv_old_p_sum = (old_p_sum > 1.0e-7F) ? (1.0F / old_p_sum) : 1.0F;
     if (old_p_sum > 1.0e-7F) {
-        v_exp_old /= old_p_sum;
+        v_exp_old *= inv_old_p_sum;
     }
     const float log_z = max_l + logf(fmaxf(sum_exp, 1.0e-30F));
 
     float b_base = v_exp_old;
-    if (cfg.live_vpi || cfg.kuba_baseline) {
+    if (cfg.live_vpi || use_kuba) {
         float e1 = v_exp_old;
         float s2 = 0.0F;
         float e2 = 0.0F;
         if (cfg.live_vpi) {
             const float inv_se = 1.0F / fmaxf(sum_exp, 1.0e-30F);
             e1 = warp_sum(v_exp_live_num) * inv_se;
-            if (cfg.kuba_baseline) {
+            if (use_kuba) {
                 const float inv_se2 = inv_se * inv_se;
                 s2 = warp_sum(s2_num) * inv_se2;
                 e2 = warp_sum(e2_num) * inv_se2;
             }
-        } else if (cfg.kuba_baseline) {
-            const float inv_op = (old_p_sum > 1.0e-7F) ? (1.0F / old_p_sum) : 1.0F;
-            const float inv_op2 = inv_op * inv_op;
+        } else if (use_kuba) {
+            const float inv_op2 = inv_old_p_sum * inv_old_p_sum;
             s2 = warp_sum(s2_num) * inv_op2;
             e2 = warp_sum(e2_num) * inv_op2;
         }
         b_base = e1;
-        if (cfg.kuba_baseline && (1.0F - s2) > 1.0e-4F) {
+        if (use_kuba && (1.0F - s2) > 1.0e-4F) {
             b_base = ((1.0F + s2) * e1 - 2.0F * e2) / (1.0F - s2);
         }
     }
     // Shift chosen advantage by state-only (v_exp_old - b_base) so adv_eff and a_q share the
     // exact same zero-bias baseline b_base (preserving adv_eff - a_q[A] == trace at c=1!).
+    const float a_scale = (cfg.adv_scale > 0.0F) ? cfg.adv_scale : 1.0F;
     const float adv_eff =
-        (cfg.live_vpi || cfg.kuba_baseline) ? (adv_td + (v_exp_old - b_base)) : adv_td;
+        ((cfg.live_vpi || use_kuba) ? (adv_td + (v_exp_old - b_base)) : adv_td) * a_scale;
 
     // 2. Per-action surrogate loss & gradient wrt logp[a] (sum_g needed for softmax VJP).
     const int cat = (v.cat_win != nullptr) ? static_cast<int>(v.cat_win[warp_id] & 3U) : 0;
     const float r_lo = 1.0F - cfg.clip_lo;
     const float r_hi = 1.0F + cfg.clip_hi;
-    const float w_q = (cfg.adaptive_cstar && cfg.dr_control_variate)
-        ? (cfg.alpha_q * cfg.cstar_cat[cat])
-        : cfg.alpha_q;
+    // Remove alpha_q * double-shrinkage when adaptive_cstar is active under DR!
+    // Explicit branch selection avoids spilling AllActionsQPrivConfig onto local stack.
+    const float cstar_sel = (cat == 0)
+        ? cfg.cstar_cat[0]
+        : ((cat == 1) ? cfg.cstar_cat[1] : ((cat == 2) ? cfg.cstar_cat[2] : cfg.cstar_cat[3]));
+    const float w_q = (cfg.adaptive_cstar && cfg.dr_control_variate) ? cstar_sel : cfg.alpha_q;
     const float w_dapo = cfg.dr_control_variate ? 1.0F : (1.0F - cfg.alpha_q);
     const bool want_cstar_stats = (v.cstar_stats_out != nullptr && cfg.dr_control_variate);
     const bool need_aq = (w_q > 0.0F) || want_cstar_stats;
@@ -162,36 +194,31 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
         const std::uint32_t idx = off + static_cast<std::uint32_t>(a);
         const float logp = v.logits[idx] - log_z;
         const float old_lp = v.old_logp[idx];
-        const float p_old = expf(old_lp);
+        const float p_old = expf(old_lp) * inv_old_p_sum;
         const float ratio = expf(clampf(logp - old_lp, -20.0F, 20.0F));
         const float ratio_clip = clampf(ratio, r_lo, r_hi);
-        const float a_q =
-            need_aq ? clampf(v.q_priv[idx] - b_base, -cfg.adv_clip, cfg.adv_clip) : 0.0F;
+        const float a_q = need_aq
+            ? clampf((v.q_priv[idx] - b_base) * a_scale, -cfg.adv_clip, cfg.adv_clip)
+            : 0.0F;
 
         float g_cv_lp = 0.0F;
         float g_dapo_lp = 0.0F;
 
-        // Theorem G6 Unbiased All-Actions Q_priv Surrogate (or §4.2 Exact-Clipped DR Control
-        // Variate):
-        // When dr_control_variate is enabled, define h(a) = min(ratio(a) * a_q(a), ratio_clip(a) *
-        // a_q(a)) and form L_CV = w_q * (1{a == chosen} * h(chosen) - sum_b p_old(b) * h(b)).
-        // Because both the sampled and all-action terms share the exact same clipped surrogate
-        // h(a), E_{chosen ~ pi_old}[grad L_CV] == 0 identically even when off-policy clipping,
-        // dual-clip, or opposite-sign (adv_eff, a_q) are active, while collapsing identically to
-        // -(adv_eff - w_q * a_q) when unclipped on-policy.
+        // Theorem G6 Unbiased All-Actions Q_priv Surrogate (or §4.2 Exact Dual-Clip-Matched DR CV):
+        // Uses the exact same eval_ppo_surr(..., cfg.dual_clip) for both sampled and all-action
+        // terms so E_{chosen ~ pi_old}[grad L_CV] == 0 identically even under extreme dual-clip!
         if (need_aq) {
-            const float surr_u = ratio * a_q;
-            const float surr_c = ratio_clip * a_q;
-            const bool use_u = (surr_u <= surr_c);
-            const float eff_surr = use_u ? surr_u : surr_c;
+            float eff_surr = 0.0F;
+            bool grad_on = false;
+            bool dummy_dual = false;
+            eval_ppo_surr(ratio, ratio_clip, a_q, cfg.dual_clip, eff_surr, grad_on, dummy_dual);
             if (w_q > 0.0F) {
                 loss_all_act += -p_old * eff_surr;
                 if (cfg.dr_control_variate && a == chosen) {
                     loss_all_act += eff_surr;
                 }
             }
-            if (use_u) {
-                // Unit CV grad wrt logp: d(-p_old * ratio * a_q)/d(logp) = -p_old * ratio * a_q.
+            if (grad_on) {
                 g_cv_lp += -p_old * ratio * a_q;
                 if (cfg.dr_control_variate && a == chosen) {
                     g_cv_lp += ratio * a_q;
@@ -199,32 +226,31 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
             }
         }
 
-        // Standard DAPO Clip-Higher + Dual-Clip on chosen action (pure adv_eff so DR cancellation
-        // is never broken by asymmetric clipping between adv_eff and a_q).
+        // Standard DAPO Clip-Higher + Dual-Clip on chosen action via shared eval_ppo_surr
         if (a == chosen) {
             ch_rdev = fabsf(ratio - 1.0F);
             if (ratio < r_lo || ratio > r_hi) {
                 ch_clip = 1.0F;
             }
             if (w_dapo > 0.0F) {
-                const float surr_u = ratio * adv_eff;
-                const float surr_c = ratio_clip * adv_eff;
-                const float min_uc = fminf(surr_u, surr_c);
-                if (adv_eff < 0.0F && cfg.dual_clip > 1.0F) {
-                    const float floor_v = cfg.dual_clip * adv_eff;
-                    const float eff = fmaxf(min_uc, floor_v);
-                    loss_dapo += -eff;
-                    if (min_uc < floor_v) {
-                        ch_dual = 1.0F;
-                    }
-                    if (min_uc >= floor_v && surr_u <= surr_c) {
-                        g_dapo_lp += -w_dapo * ratio * adv_eff;
-                    }
-                } else {
-                    loss_dapo += -min_uc;
-                    if (surr_u <= surr_c) {
-                        g_dapo_lp += -w_dapo * ratio * adv_eff;
-                    }
+                float eff_dapo = 0.0F;
+                bool grad_dapo = false;
+                bool hit_dual = false;
+                eval_ppo_surr(
+                    ratio,
+                    ratio_clip,
+                    adv_eff,
+                    cfg.dual_clip,
+                    eff_dapo,
+                    grad_dapo,
+                    hit_dual
+                );
+                loss_dapo += -eff_dapo;
+                if (hit_dual) {
+                    ch_dual = 1.0F;
+                }
+                if (grad_dapo) {
+                    g_dapo_lp += -w_dapo * ratio * adv_eff;
                 }
             }
         }
@@ -244,8 +270,6 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
     }
 
     // 3. Exact softmax VJP: dL/dlogits[a] = (g_logp[a] - pi_theta[a] * sum_g_logp) * loss_scale.
-    //    When cstar_stats_out != nullptr (on-policy ep==0), also accumulate logit-space
-    //    Cov(g_MC, g_CV) = <-u, v> and Var(g_CV) = <v, v> per category for lagged-EMA c*_kappa!
     float dot_neg_uv = 0.0F;
     float dot_vv = 0.0F;
     for (int a = lane; a < lc; a += kWarpSize) {
@@ -253,30 +277,33 @@ __global__ void __launch_bounds__(kThreads, 4) v72_all_actions_qpriv_loss_kernel
         const float logp = v.logits[idx] - log_z;
         const float pi_cur = expf(logp);
         const float old_lp = v.old_logp[idx];
-        const float p_old = expf(old_lp);
+        const float p_old = expf(old_lp) * inv_old_p_sum;
         const float ratio = expf(clampf(logp - old_lp, -20.0F, 20.0F));
         const float ratio_clip = clampf(ratio, r_lo, r_hi);
-        const float a_q =
-            need_aq ? clampf(v.q_priv[idx] - b_base, -cfg.adv_clip, cfg.adv_clip) : 0.0F;
+        const float a_q = need_aq
+            ? clampf((v.q_priv[idx] - b_base) * a_scale, -cfg.adv_clip, cfg.adv_clip)
+            : 0.0F;
 
         float g_cv_lp = 0.0F;
-        if (need_aq && ratio * a_q <= ratio_clip * a_q) {
-            g_cv_lp += -p_old * ratio * a_q;
-            if (cfg.dr_control_variate && a == chosen) {
-                g_cv_lp += ratio * a_q;
+        if (need_aq) {
+            float eff_surr = 0.0F;
+            bool grad_on = false;
+            bool dummy_dual = false;
+            eval_ppo_surr(ratio, ratio_clip, a_q, cfg.dual_clip, eff_surr, grad_on, dummy_dual);
+            if (grad_on) {
+                g_cv_lp += -p_old * ratio * a_q;
+                if (cfg.dr_control_variate && a == chosen) {
+                    g_cv_lp += ratio * a_q;
+                }
             }
         }
         float g_dapo_lp = 0.0F;
         if (w_dapo > 0.0F && a == chosen) {
-            const float surr_u = ratio * adv_eff;
-            const float surr_c = ratio_clip * adv_eff;
-            const float min_uc = fminf(surr_u, surr_c);
-            if (adv_eff < 0.0F && cfg.dual_clip > 1.0F) {
-                const float floor_v = cfg.dual_clip * adv_eff;
-                if (min_uc >= floor_v && surr_u <= surr_c) {
-                    g_dapo_lp += -w_dapo * ratio * adv_eff;
-                }
-            } else if (surr_u <= surr_c) {
+            float eff_dapo = 0.0F;
+            bool grad_dapo = false;
+            bool hit_dual = false;
+            eval_ppo_surr(ratio, ratio_clip, adv_eff, cfg.dual_clip, eff_dapo, grad_dapo, hit_dual);
+            if (grad_dapo) {
                 g_dapo_lp += -w_dapo * ratio * adv_eff;
             }
         }

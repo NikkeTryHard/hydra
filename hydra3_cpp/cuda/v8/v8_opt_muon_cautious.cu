@@ -192,58 +192,69 @@ __global__ void __launch_bounds__(kOptBlockThreads, 4) v8_muonclip_apply_vec4_ke
     }
 }
 
+struct CautiousAdamWLaunchArgs {
+    CautiousAdamWConfig cfg{};
+    CautiousAdamWViews v{};
+    std::size_t n4 = 0U;
+};
+
 // Stage-3/4 RL default optimizer: Cautious-AdamW (beta2=0.95, arXiv:2411.16085)
 // + Cautious Weight Decay (arXiv:2510.12402), zero host sync, float4 vectorized.
+// Optional `live_mask4_opt` (bits 0..3 = live lanes) prevents kAlignElems padding
+// from inflating `phi`, and `wd_mask4_opt` (bits 0..3 = WD-eligible lanes) keeps
+// 1D RMSNorm gammas, biases, b_graph, attnres.q, alpha_sb, and pma_seeds decay-free.
 __global__ void __launch_bounds__(kOptBlockThreads, 4) v8_cautious_adamw_vec4_kernel(
-    float* __restrict__ param_f32,
-    __nv_bfloat16* __restrict__ param_bf16_opt,
-    float* __restrict__ m_f32,
-    float* __restrict__ v_f32,
-    const float* __restrict__ grad_f32,
-    const float* __restrict__ grad_norm_dev_opt,
-    std::size_t n4,
-    float lr,
-    float beta1,
-    float beta2,
-    float eps,
-    float weight_decay,
-    float max_grad_norm,
-    float grad_scale,
-    float bc1_inv,
-    float bc2_inv,
-    bool cautious_wd,
-    bool cautious_mask
+    CautiousAdamWLaunchArgs a
 ) {
+    if (a.v.nonfinite_dev_opt != nullptr && *a.v.nonfinite_dev_opt != 0U) {
+        return;
+    }
     const std::size_t tid =
         static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
         static_cast<std::size_t>(threadIdx.x);
     const std::size_t stride =
         static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
 
-    float g_mult = grad_scale;
-    if (grad_norm_dev_opt != nullptr && max_grad_norm > 0.0f) {
-        const float gn = *grad_norm_dev_opt;
+    float g_mult = a.cfg.grad_scale;
+    if (a.v.grad_norm_dev_opt != nullptr && a.cfg.max_grad_norm > 0.0f) {
+        const float gn = *a.v.grad_norm_dev_opt;
         if (!isfinite(gn)) {
             return;
         }
-        if (gn > max_grad_norm) {
-            g_mult *= (max_grad_norm / gn);
+        if (gn > a.cfg.max_grad_norm) {
+            g_mult *= (a.cfg.max_grad_norm / gn);
         }
     }
 
-    auto* p4 = reinterpret_cast<float4*>(param_f32);
-    auto* m4 = reinterpret_cast<float4*>(m_f32);
-    auto* v4 = reinterpret_cast<float4*>(v_f32);
-    const auto* g4 = reinterpret_cast<const float4*>(grad_f32);
-    auto* bf2 =
-        (param_bf16_opt != nullptr) ? reinterpret_cast<__nv_bfloat162*>(param_bf16_opt) : nullptr;
+    auto* p4 = reinterpret_cast<float4*>(a.v.param_f32);
+    auto* m4 = reinterpret_cast<float4*>(a.v.m_f32);
+    auto* v4 = reinterpret_cast<float4*>(a.v.v_f32);
+    const auto* g4 = reinterpret_cast<const float4*>(a.v.grad_f32);
+    auto* bf2 = (a.v.param_bf16_opt != nullptr)
+        ? reinterpret_cast<__nv_bfloat162*>(a.v.param_bf16_opt)
+        : nullptr;
+    const float lr = a.cfg.lr;
+    const float beta1 = a.cfg.beta1;
+    const float beta2 = a.cfg.beta2;
+    const float eps = a.cfg.eps;
+    const float weight_decay = a.cfg.weight_decay;
+    const float bc1_inv = a.v.bc1_inv;
+    const float bc2_inv = a.v.bc2_inv;
+    const bool cautious_wd = a.cfg.cautious_wd;
+    const bool cautious_mask = a.cfg.cautious_mask;
     const float one_m_b1 = 1.0f - beta1;
     const float one_m_b2 = 1.0f - beta2;
 
-    const std::size_t n4_ceil = ((n4 + 31U) / 32U) * 32U;
+    const std::size_t n4_ceil = ((a.n4 + 31U) / 32U) * 32U;
 
     for (std::size_t i = tid; i < n4_ceil; i += stride) {
-        const bool valid = (i < n4);
+        const bool valid = (i < a.n4);
+        const unsigned int lmask = (valid && a.v.live_mask4_opt != nullptr)
+            ? (static_cast<unsigned int>(a.v.live_mask4_opt[i]) & 0xFU)
+            : (valid ? 0xFU : 0U);
+        const unsigned int wdmask = (valid && a.v.wd_mask4_opt != nullptr)
+            ? (static_cast<unsigned int>(a.v.wd_mask4_opt[i]) & 0xFU)
+            : (valid ? 0xFU : 0U);
         float4 w{};
         float u0 = 0.0f;
         float u1 = 0.0f;
@@ -251,26 +262,26 @@ __global__ void __launch_bounds__(kOptBlockThreads, 4) v8_cautious_adamw_vec4_ke
         float u3 = 0.0f;
         unsigned int a_mask = 0U;
 
-        if (valid) {
+        if (valid && lmask != 0U) {
             w = p4[i];
             const float4 m = m4[i];
             const float4 v = v4[i];
             const float4 gr = g4[i];
 
-            const float g0 = gr.x * g_mult;
-            const float g1 = gr.y * g_mult;
-            const float g2 = gr.z * g_mult;
-            const float g3 = gr.w * g_mult;
+            const float g0 = ((lmask & 1U) != 0U) ? (gr.x * g_mult) : 0.0f;
+            const float g1 = ((lmask & 2U) != 0U) ? (gr.y * g_mult) : 0.0f;
+            const float g2 = ((lmask & 4U) != 0U) ? (gr.z * g_mult) : 0.0f;
+            const float g3 = ((lmask & 8U) != 0U) ? (gr.w * g_mult) : 0.0f;
 
-            const float nm0 = beta1 * m.x + one_m_b1 * g0;
-            const float nm1 = beta1 * m.y + one_m_b1 * g1;
-            const float nm2 = beta1 * m.z + one_m_b1 * g2;
-            const float nm3 = beta1 * m.w + one_m_b1 * g3;
+            const float nm0 = ((lmask & 1U) != 0U) ? (beta1 * m.x + one_m_b1 * g0) : m.x;
+            const float nm1 = ((lmask & 2U) != 0U) ? (beta1 * m.y + one_m_b1 * g1) : m.y;
+            const float nm2 = ((lmask & 4U) != 0U) ? (beta1 * m.z + one_m_b1 * g2) : m.z;
+            const float nm3 = ((lmask & 8U) != 0U) ? (beta1 * m.w + one_m_b1 * g3) : m.w;
 
-            const float nv0 = beta2 * v.x + one_m_b2 * g0 * g0;
-            const float nv1 = beta2 * v.y + one_m_b2 * g1 * g1;
-            const float nv2 = beta2 * v.z + one_m_b2 * g2 * g2;
-            const float nv3 = beta2 * v.w + one_m_b2 * g3 * g3;
+            const float nv0 = ((lmask & 1U) != 0U) ? (beta2 * v.x + one_m_b2 * g0 * g0) : v.x;
+            const float nv1 = ((lmask & 2U) != 0U) ? (beta2 * v.y + one_m_b2 * g1 * g1) : v.y;
+            const float nv2 = ((lmask & 4U) != 0U) ? (beta2 * v.z + one_m_b2 * g2 * g2) : v.z;
+            const float nv3 = ((lmask & 8U) != 0U) ? (beta2 * v.w + one_m_b2 * g3 * g3) : v.w;
 
             m4[i] = make_float4(nm0, nm1, nm2, nm3);
             v4[i] = make_float4(nv0, nv1, nv2, nv3);
@@ -280,38 +291,50 @@ __global__ void __launch_bounds__(kOptBlockThreads, 4) v8_cautious_adamw_vec4_ke
             const float mh2 = nm2 * bc1_inv;
             const float mh3 = nm3 * bc1_inv;
 
-            u0 = mh0 / (sqrtf(nv0 * bc2_inv) + eps);
-            u1 = mh1 / (sqrtf(nv1 * bc2_inv) + eps);
-            u2 = mh2 / (sqrtf(nv2 * bc2_inv) + eps);
-            u3 = mh3 / (sqrtf(nv3 * bc2_inv) + eps);
+            u0 = ((lmask & 1U) != 0U) ? (mh0 / (sqrtf(nv0 * bc2_inv) + eps)) : 0.0f;
+            u1 = ((lmask & 2U) != 0U) ? (mh1 / (sqrtf(nv1 * bc2_inv) + eps)) : 0.0f;
+            u2 = ((lmask & 4U) != 0U) ? (mh2 / (sqrtf(nv2 * bc2_inv) + eps)) : 0.0f;
+            u3 = ((lmask & 8U) != 0U) ? (mh3 / (sqrtf(nv3 * bc2_inv) + eps)) : 0.0f;
 
             if (cautious_mask) {
-                a_mask = ((mh0 * g0 > 0.0f) ? 1U : 0U) | ((mh1 * g1 > 0.0f) ? 2U : 0U) |
-                    ((mh2 * g2 > 0.0f) ? 4U : 0U) | ((mh3 * g3 > 0.0f) ? 8U : 0U);
+                a_mask = ((((lmask & 1U) != 0U) && (mh0 * g0 > 0.0f)) ? 1U : 0U) |
+                    ((((lmask & 2U) != 0U) && (mh1 * g1 > 0.0f)) ? 2U : 0U) |
+                    ((((lmask & 4U) != 0U) && (mh2 * g2 > 0.0f)) ? 4U : 0U) |
+                    ((((lmask & 8U) != 0U) && (mh3 * g3 > 0.0f)) ? 8U : 0U);
             }
         }
 
         if (cautious_mask) {
+            a_mask &= lmask;
             const float lane_act = static_cast<float>(__popc(a_mask));
+            const float lane_live = static_cast<float>(__popc(lmask));
             const float warp_act = warp_sum_f32(lane_act);
-            const float warp_valid =
-                static_cast<float>(__popc(__ballot_sync(kFullMask, valid)) * 4);
-            const float phi = fminf(4.0f, warp_valid / fmaxf(warp_act, 1.0f));
+            const float warp_live = warp_sum_f32(lane_live);
+            const float phi =
+                (warp_live > 0.0f) ? fminf(4.0f, warp_live / fmaxf(warp_act, 1.0f)) : 1.0f;
             u0 = ((a_mask & 1U) != 0U) ? (phi * u0) : 0.0f;
             u1 = ((a_mask & 2U) != 0U) ? (phi * u1) : 0.0f;
             u2 = ((a_mask & 4U) != 0U) ? (phi * u2) : 0.0f;
             u3 = ((a_mask & 8U) != 0U) ? (phi * u3) : 0.0f;
         }
 
-        if (valid) {
-            const float nw0 =
-                w.x - lr * u0 - detail::cautious_wd_term(w.x, u0, lr, weight_decay, cautious_wd);
-            const float nw1 =
-                w.y - lr * u1 - detail::cautious_wd_term(w.y, u1, lr, weight_decay, cautious_wd);
-            const float nw2 =
-                w.z - lr * u2 - detail::cautious_wd_term(w.z, u2, lr, weight_decay, cautious_wd);
-            const float nw3 =
-                w.w - lr * u3 - detail::cautious_wd_term(w.w, u3, lr, weight_decay, cautious_wd);
+        if (valid && lmask != 0U) {
+            const float wd0 = ((wdmask & 1U) != 0U) ? weight_decay : 0.0f;
+            const float wd1 = ((wdmask & 2U) != 0U) ? weight_decay : 0.0f;
+            const float wd2 = ((wdmask & 4U) != 0U) ? weight_decay : 0.0f;
+            const float wd3 = ((wdmask & 8U) != 0U) ? weight_decay : 0.0f;
+            const float nw0 = ((lmask & 1U) != 0U)
+                ? (w.x - lr * u0 - detail::cautious_wd_term(w.x, u0, lr, wd0, cautious_wd))
+                : w.x;
+            const float nw1 = ((lmask & 2U) != 0U)
+                ? (w.y - lr * u1 - detail::cautious_wd_term(w.y, u1, lr, wd1, cautious_wd))
+                : w.y;
+            const float nw2 = ((lmask & 4U) != 0U)
+                ? (w.z - lr * u2 - detail::cautious_wd_term(w.z, u2, lr, wd2, cautious_wd))
+                : w.z;
+            const float nw3 = ((lmask & 8U) != 0U)
+                ? (w.w - lr * u3 - detail::cautious_wd_term(w.w, u3, lr, wd3, cautious_wd))
+                : w.w;
 
             p4[i] = make_float4(nw0, nw1, nw2, nw3);
             if (bf2 != nullptr) {
@@ -563,26 +586,8 @@ void launch_v8_cautious_adamw_vec4(
         static_cast<std::size_t>(kOptBlockThreads)
     );
     const unsigned int grid = (blocks < kMaxGridBlocks) ? blocks : kMaxGridBlocks;
-    v8_cautious_adamw_vec4_kernel<<<grid, kOptBlockThreads, 0, stream>>>(
-        v.param_f32,
-        v.param_bf16_opt,
-        v.m_f32,
-        v.v_f32,
-        v.grad_f32,
-        v.grad_norm_dev_opt,
-        n4,
-        cfg.lr,
-        cfg.beta1,
-        cfg.beta2,
-        cfg.eps,
-        cfg.weight_decay,
-        cfg.max_grad_norm,
-        cfg.grad_scale,
-        v.bc1_inv,
-        v.bc2_inv,
-        cfg.cautious_wd,
-        cfg.cautious_mask
-    );
+    const CautiousAdamWLaunchArgs args{cfg, v, n4};
+    v8_cautious_adamw_vec4_kernel<<<grid, kOptBlockThreads, 0, stream>>>(args);
 }
 
 void launch_v8_pcgrad_precond_dot(
