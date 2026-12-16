@@ -93,14 +93,14 @@ def test_real_cuda_checkpoint_load_and_forward() -> None:
     n_q = count_params(qp)
     # Exact unpadded logical element counts of real zero_rl_s1_14m safetensors
     # (CUDA flat buffer adds 32-elem alignment padding between small tensors).
-    assert n_a == 13_676_930, f"Actor param count mismatch: {n_a}"
-    assert n_q == 13_433_324, f"PrivQ param count mismatch: {n_q}"
+    assert n_a == 13_683_074, f"Actor param count mismatch: {n_a}"
+    assert n_q == 13_442_540, f"PrivQ param count mismatch: {n_q}"
 
     # Verify forward pass shapes & finiteness on synthetic batch B=4, max_TC=64
     rng = np.random.default_rng(7)
     B, M = 4, 64
-    tok_pub = jnp.asarray(rng.normal(0, 0.5, (B, 39, 96)).astype(np.float32), dtype=jnp.bfloat16)
-    tok_priv = jnp.asarray(rng.normal(0, 0.5, (B, 39, 104)).astype(np.float32), dtype=jnp.bfloat16)
+    tok_pub = jnp.asarray(rng.normal(0, 0.5, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
+    tok_priv = jnp.asarray(rng.normal(0, 0.5, (B, 39, 128)).astype(np.float32), dtype=jnp.bfloat16)
     ev = jnp.asarray(rng.integers(0, 1 << 20, size=(B, 72), dtype=np.uint32))
     el = jnp.asarray([10, 25, 0, 72], dtype=jnp.int32)
     desc = np.full((M, 16), -1, dtype=np.int8)
@@ -460,7 +460,7 @@ def test_edit_scorer_dense_and_chosen_parity() -> None:
 
     # 3. End-to-end actor_minibatch_loss zero-segment_sum [B, 32] vs ragged fallback
     rl_cfg = V72RlConfig()
-    tok = jnp.asarray(rng.normal(0, 0.3, (B, 39, 96)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(rng.normal(0, 0.3, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
     ev = jnp.zeros((B, 72), dtype=jnp.uint32)
     el = jnp.zeros((B,), dtype=jnp.int32)
     old_lp, _ = segment_log_softmax(jnp.asarray(rng.normal(0, 0.5, (TC,)).astype(np.float32)), gid_j, B)

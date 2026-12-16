@@ -395,7 +395,7 @@ def test_rollout_mega_6l_wave8_parity_and_mlir() -> None:
         print(f"[PASS] rollout_mega_6l Wave-8 B={B:4d} (detect_races=True): fwd_abs={f_abs:.2e}, fwd_rel={f_rel:.2e}, prestacked=BIT-EXACT")
 
     # End-to-end model.backbone_forward integration check with `_stacked_rollout_w`
-    tok = jnp.asarray(rng.normal(0.0, 0.4, (12, 39, 96)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(rng.normal(0.0, 0.4, (12, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
     ev = _make_rich_events(rng, 12)
     el = jnp.asarray(rng.integers(0, 73, size=(12,), dtype=np.int32))
     y_e2e_ref = backbone_forward(params, cfg, tok, ev, el)

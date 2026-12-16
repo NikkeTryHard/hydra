@@ -46,6 +46,8 @@ import jax.numpy as jnp
 import numpy as np
 
 from .config import (
+    PRIV_EXTRA_COLS,
+    PUBLIC_WIRE_WIDTH,
     SCORE_UNIT_PTS,
     V72ModelConfig,
     V72RlConfig,
@@ -223,21 +225,21 @@ def _unpack_flat_raw_k_batch(
     v_tok = slices[tok_key]
     tok_span = (int(v_tok[1]) - int(v_tok[0])) if isinstance(v_tok, (tuple, list)) else (M * 39 * 64)
     n_tok_128 = (M * 39 * 128) // 2
-    n_tok_96 = (M * 39 * 96) // 2
+    n_tok_pub = (M * 39 * PUBLIC_WIRE_WIDTH) // 2
     if tok_key == "tok_pub_pad128_u16" or tok_span >= n_tok_128:
         tok_u16 = lax.bitcast_convert_type(
             flat_all[:, s_tok : s_tok + n_tok_128], jnp.uint16
         ).reshape(G, M, 39, 128)
-        tok_bf = lax.bitcast_convert_type(tok_u16[:, :, :, :96], jnp.bfloat16)
+        tok_bf = lax.bitcast_convert_type(tok_u16[:, :, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
     else:
         tok_bf = lax.bitcast_convert_type(
-            flat_all[:, s_tok : s_tok + n_tok_96], jnp.bfloat16
-        ).reshape(G, M, 39, 96)
+            flat_all[:, s_tok : s_tok + n_tok_pub], jnp.bfloat16
+        ).reshape(G, M, 39, PUBLIC_WIRE_WIDTH)
 
     s_priv = _flat_slice_start(slices, "priv_extra_u16")
     priv_bf = lax.bitcast_convert_type(
-        flat_all[:, s_priv : s_priv + (M * 39 * 8) // 2], jnp.bfloat16
-    ).reshape(G, M, 39, 8)
+        flat_all[:, s_priv : s_priv + (M * 39 * PRIV_EXTRA_COLS) // 2], jnp.bfloat16
+    ).reshape(G, M, 39, PRIV_EXTRA_COLS)
 
     s_ev = _flat_slice_start(slices, "events_u32")
     events_u32 = flat_all[:, s_ev : s_ev + M * 72].reshape(G, M, 72)
@@ -286,7 +288,7 @@ class CohortPacket(NamedTuple):
     """Single-tick cohort inputs transferred to TPU HBM (Wave-8 128-aligned zero-bitcast wire)."""
 
     tok_pub_pad128_u16: jax.Array  # [Bc, 39, 128] u16 (zero PJRT CPU transpose!)
-    priv_extra_u16: jax.Array      # [Bc, 39, 8] u16
+    priv_extra_u16: jax.Array      # [Bc, 39, 16] u16
     events_u32: jax.Array          # [Bc, 72] u32
     event_lens: jax.Array          # [Bc] i32
     desc_bk: jax.Array             # [Bc, 32, 16] i8 (host-preformatted dense descriptors)
@@ -301,7 +303,7 @@ class CohortPacket(NamedTuple):
 
     @property
     def tok_pub_bf16(self) -> jax.Array:
-        return lax.bitcast_convert_type(self.tok_pub_pad128_u16[..., :96], jnp.bfloat16)
+        return lax.bitcast_convert_type(self.tok_pub_pad128_u16[..., :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
 
     @property
     def priv_extra_bf16(self) -> jax.Array:
@@ -312,7 +314,7 @@ class RolloutRawStep(NamedTuple):
     """Lean 10-field 128-aligned single-tick rollout packet (no desc_compact/cand_game_id)."""
 
     tok_pub_pad128_u16: jax.Array  # [Bc, 39, 128] u16
-    priv_extra_u16: jax.Array      # [Bc, 39, 8] u16
+    priv_extra_u16: jax.Array      # [Bc, 39, 16] u16
     events_u32: jax.Array          # [Bc, 72] u32
     event_lens: jax.Array          # [Bc] i32
     desc_bk: jax.Array             # [Bc, 32, 16] i8
@@ -338,7 +340,7 @@ class PartitionedLeagueStep(NamedTuple):
     min_legal_counts: jax.Array    # [B_opp] i32
     inv_slot: jax.Array            # [Bc] i32
     use_minor_u8: jax.Array        # [Bc] u8
-    priv_extra_u16: jax.Array      # [Bc, 39, 8] u16
+    priv_extra_u16: jax.Array      # [Bc, 39, 16] u16
     b1_cd1_u8: jax.Array           # [Bc, 4, 37] u8
     b2_wait_u32: jax.Array         # [Bc, 3, 2] u32
     b2_danger_u32: jax.Array       # [Bc, 3, 2] u32
@@ -348,8 +350,8 @@ class PartitionedLeagueStep(NamedTuple):
 class PackedRolloutGroup(NamedTuple):
     """Compact `[B_micro, ...]` packed rollout group resident on TPU HBM."""
 
-    tok_pub_bf16: jax.Array        # [B_micro, 39, 96] bf16
-    priv_extra_bf16: jax.Array     # [B_micro, 39, 8] bf16
+    tok_pub_bf16: jax.Array        # [B_micro, 39, 112] bf16
+    priv_extra_bf16: jax.Array     # [B_micro, 39, 16] bf16
     events_u32: jax.Array          # [B_micro, 72] u32
     event_lens: jax.Array          # [B_micro] i32
     desc_bk: jax.Array             # [B_micro, 32, 16] i8
@@ -364,7 +366,7 @@ class BootRawPacket(NamedTuple):
     """Post-horizon cohort state for ValueHead bootstrap (stacked & bitcast inside JIT)."""
 
     tok_pub_pad128_u16: jax.Array          # [Bc, 39, 128] u16
-    priv_extra_u16: jax.Array              # [Bc, 39, 8] u16
+    priv_extra_u16: jax.Array              # [Bc, 39, 16] u16
     events_u32: jax.Array                  # [Bc, 72] u32
     event_lens: jax.Array                  # [Bc] i32
     actor_seat: jax.Array                  # [Bc] i32
@@ -752,7 +754,7 @@ def _pack_k_packets(
 
     packed = CohortPacket(
         tok_pub_pad128_u16=pkt_k.tok_pub_pad128_u16.reshape(K * Bc, 39, 128),
-        priv_extra_u16=pkt_k.priv_extra_u16.reshape(K * Bc, 39, 8),
+        priv_extra_u16=pkt_k.priv_extra_u16.reshape(K * Bc, 39, PRIV_EXTRA_COLS),
         events_u32=pkt_k.events_u32.reshape(K * Bc, 72),
         event_lens=pkt_k.event_lens.reshape(K * Bc),
         desc_bk=pkt_k.desc_bk.reshape(K * Bc, 32, 16),
@@ -1208,7 +1210,7 @@ class Hydra3TpuTrainer:
             Bc = self.rl_cfg.batch_per_cohort
             self._part_unused_tail_dev = jax.device_put(
                 (
-                    np.zeros((Bc, 39, 8), dtype=np.uint16),
+                    np.zeros((Bc, 39, PRIV_EXTRA_COLS), dtype=np.uint16),
                     np.zeros((Bc, 4, 37), dtype=np.uint8),
                     np.zeros((Bc, 3, 2), dtype=np.uint32),
                     np.zeros((Bc, 3, 2), dtype=np.uint32),
@@ -1228,7 +1230,7 @@ class Hydra3TpuTrainer:
             def _mk_one() -> tuple[np.ndarray, ...]:
                 return (
                     np.empty((K, Bc, 39, 128), dtype=np.uint16),
-                    np.empty((K, Bc, 39, 8), dtype=np.uint16),
+                    np.empty((K, Bc, 39, PRIV_EXTRA_COLS), dtype=np.uint16),
                     np.empty((K, Bc, 72), dtype=np.uint32),
                     np.empty((K, Bc), dtype=np.int32),
                     np.empty((K, Bc, 32, 16), dtype=np.int8),
@@ -1350,10 +1352,10 @@ class Hydra3TpuTrainer:
             Eliminates Wave-8's `stack_and_pack_part_rollout_fn` `11.2x` regression
             (`44.53 ms/gen`, `82.99 ms` SparseCore `OFFLOAD_GATHER`, `15.60 ms` `stack.1289`)
             by stacking 32 contiguous 128-aligned `[B_micro, ...]` groups with a single fused
-            `128 -> 96` slice + `u16 -> bf16` bitcast (~1-2 ms/gen, 0 gathers, 0 SC ops).
+            `128 -> 112` slice + `u16 -> bf16` bitcast (~1-2 ms/gen, 0 gathers, 0 SC ops).
             """
             grp_ns = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *flat_groups)
-            tok_bf = lax.bitcast_convert_type(grp_ns.tok_pub_pad128_u16[:, :, :, :96], jnp.bfloat16)
+            tok_bf = lax.bitcast_convert_type(grp_ns.tok_pub_pad128_u16[:, :, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
             priv_bf = lax.bitcast_convert_type(grp_ns.priv_extra_u16, jnp.bfloat16)
             pkts_all = PackedRolloutGroup(
                 tok_pub_bf16=tok_bf,
@@ -1382,7 +1384,7 @@ class Hydra3TpuTrainer:
         ) -> tuple[PackedRolloutGroup, jax.Array, jax.Array, jax.Array]:
             """Hybrid zero-gather packer (Python raw-K slabs + flat-u32 partitioned behavior logp)."""
             grp_ns = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *flat_groups)
-            tok_bf = lax.bitcast_convert_type(grp_ns.tok_pub_pad128_u16[:, :, :, :96], jnp.bfloat16)
+            tok_bf = lax.bitcast_convert_type(grp_ns.tok_pub_pad128_u16[:, :, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
             priv_bf = lax.bitcast_convert_type(grp_ns.priv_extra_u16, jnp.bfloat16)
             pkts_all = PackedRolloutGroup(
                 tok_pub_bf16=tok_bf,
@@ -1409,13 +1411,13 @@ class Hydra3TpuTrainer:
             flat_old: tuple[jax.Array, ...],
             flat_hero: tuple[jax.Array, ...],
         ) -> tuple[PackedRolloutGroup, jax.Array, jax.Array, jax.Array]:
-            """Stack all N_steps lean raw packets and bitcast/slice 128->96 ONCE in ONE fused JIT."""
+            """Stack all N_steps lean raw packets and bitcast/slice 128->112 ONCE in ONE fused JIT."""
             pkt_ns = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *flat_pkts)
-            tok_bf = lax.bitcast_convert_type(pkt_ns.tok_pub_pad128_u16[:, :, :, :96], jnp.bfloat16)
+            tok_bf = lax.bitcast_convert_type(pkt_ns.tok_pub_pad128_u16[:, :, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
             priv_bf = lax.bitcast_convert_type(pkt_ns.priv_extra_u16, jnp.bfloat16)
             pkts_all = PackedRolloutGroup(
-                tok_pub_bf16=tok_bf.reshape(n_grp_total, B_micro, 39, 96),
-                priv_extra_bf16=priv_bf.reshape(n_grp_total, B_micro, 39, 8),
+                tok_pub_bf16=tok_bf.reshape(n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH),
+                priv_extra_bf16=priv_bf.reshape(n_grp_total, B_micro, 39, PRIV_EXTRA_COLS),
                 events_u32=pkt_ns.events_u32.reshape(n_grp_total, B_micro, 72),
                 event_lens=pkt_ns.event_lens.reshape(n_grp_total, B_micro),
                 desc_bk=pkt_ns.desc_bk.reshape(n_grp_total, B_micro, 32, 16),
@@ -1440,7 +1442,7 @@ class Hydra3TpuTrainer:
         ) -> tuple[PackedRolloutGroup, jax.Array, jax.Array, jax.Array]:
             """Hybrid zero-gather packer (Python raw-K slabs + flat-u32 partitioned behavior logp)."""
             grp_ns = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *flat_groups)
-            tok_bf = lax.bitcast_convert_type(grp_ns.tok_pub_pad128_u16[:, :, :, :96], jnp.bfloat16)
+            tok_bf = lax.bitcast_convert_type(grp_ns.tok_pub_pad128_u16[:, :, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
             priv_bf = lax.bitcast_convert_type(grp_ns.priv_extra_u16, jnp.bfloat16)
             pkts_all = PackedRolloutGroup(
                 tok_pub_bf16=tok_bf,
@@ -1493,7 +1495,7 @@ class Hydra3TpuTrainer:
             flat_old: tuple[jax.Array, ...],
             flat_hero: tuple[jax.Array, ...],
         ) -> tuple[PackedRolloutGroup, jax.Array, jax.Array, jax.Array]:
-            """Fused unpartition + 128->96 slice + bitcast + pack across all N_steps in ONE JIT!"""
+            """Fused unpartition + 128->112 slice + bitcast + pack across all N_steps in ONE JIT!"""
             pkt_ns = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *flat_pkts)
 
             def _unpart_one(p: PartitionedLeagueStep):
@@ -1503,7 +1505,7 @@ class Hydra3TpuTrainer:
                     p.inv_slot.astype(jnp.int32),
                 )
                 tok_both = jnp.concatenate(
-                    [p.maj_tok_pad128_u16[:, :, :96], p.min_tok_pad128_u16[:, :, :96]], axis=0
+                    [p.maj_tok_pad128_u16[:, :, :PUBLIC_WIRE_WIDTH], p.min_tok_pad128_u16[:, :, :PUBLIC_WIRE_WIDTH]], axis=0
                 )
                 ev_both = jnp.concatenate([p.maj_events_u32, p.min_events_u32], axis=0)
                 el_both = jnp.concatenate([p.maj_event_lens, p.min_event_lens], axis=0)
@@ -1524,8 +1526,8 @@ class Hydra3TpuTrainer:
 
             unp = jax.vmap(_unpart_one)(pkt_ns)
             pkts_all = PackedRolloutGroup(
-                tok_pub_bf16=unp[0].reshape(n_grp_total, B_micro, 39, 96),
-                priv_extra_bf16=unp[1].reshape(n_grp_total, B_micro, 39, 8),
+                tok_pub_bf16=unp[0].reshape(n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH),
+                priv_extra_bf16=unp[1].reshape(n_grp_total, B_micro, 39, PRIV_EXTRA_COLS),
                 events_u32=unp[2].reshape(n_grp_total, B_micro, 72),
                 event_lens=unp[3].reshape(n_grp_total, B_micro),
                 desc_bk=unp[4].reshape(n_grp_total, B_micro, 32, 16),
@@ -1550,7 +1552,7 @@ class Hydra3TpuTrainer:
         ) -> tuple[PackedRolloutGroup, jax.Array, jax.Array, jax.Array]:
             """Hybrid zero-gather packer (Python raw-K slabs + flat-u32 partitioned behavior logp)."""
             grp_ns = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *flat_groups)
-            tok_bf = lax.bitcast_convert_type(grp_ns.tok_pub_pad128_u16[:, :, :, :96], jnp.bfloat16)
+            tok_bf = lax.bitcast_convert_type(grp_ns.tok_pub_pad128_u16[:, :, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
             priv_bf = lax.bitcast_convert_type(grp_ns.priv_extra_u16, jnp.bfloat16)
             pkts_all = PackedRolloutGroup(
                 tok_pub_bf16=tok_bf,
@@ -1899,10 +1901,10 @@ class Hydra3TpuTrainer:
                 st_flat = jnp.concatenate([b.actor_seat for b in boot_pkts], axis=0)
 
                 # Wave-8.5C Fast-Compile: concat + pad boot_val (B_tot=1024) directly to B_micro
-                # (2048) with identical [B_micro, 39, 96] bf16 input shape so sweep_and_gae compiles
+                # (2048) with identical [B_micro, 39, 112] bf16 input shape so sweep_and_gae compiles
                 # ONLY ONE B_micro backbone/GRU/stem shape (zero B=1024 2x3L compile on cold start!).
                 boot_tok_parts = [
-                    lax.bitcast_convert_type(b.tok_pub_pad128_u16[:, :, :96], jnp.bfloat16)
+                    lax.bitcast_convert_type(b.tok_pub_pad128_u16[:, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
                     for b in boot_pkts
                 ]
                 boot_priv_parts = [
@@ -1913,8 +1915,8 @@ class Hydra3TpuTrainer:
                 boot_el_parts = [b.event_lens for b in boot_pkts]
                 if B_tot < B_micro:
                     pad_b = B_micro - B_tot
-                    boot_tok_parts.append(jnp.zeros((pad_b, 39, 96), dtype=jnp.bfloat16))
-                    boot_priv_parts.append(jnp.zeros((pad_b, 39, 8), dtype=jnp.bfloat16))
+                    boot_tok_parts.append(jnp.zeros((pad_b, 39, PUBLIC_WIRE_WIDTH), dtype=jnp.bfloat16))
+                    boot_priv_parts.append(jnp.zeros((pad_b, 39, PRIV_EXTRA_COLS), dtype=jnp.bfloat16))
                     boot_ev_parts.append(jnp.zeros((pad_b, 72), dtype=jnp.uint32))
                     boot_el_parts.append(jnp.zeros((pad_b,), dtype=jnp.int32))
                 boot_tok_in = jnp.concatenate(boot_tok_parts, axis=0)
@@ -2481,8 +2483,8 @@ class Hydra3TpuTrainer:
                 def _zero_tv_batch(_):
                     zeros_b = jnp.zeros((B_micro,), dtype=jnp.float32)
                     return (
-                        jnp.zeros((B_micro, 39, 96), dtype=tv_ring[0].dtype),
-                        jnp.zeros((B_micro, 39, 8), dtype=tv_ring[1].dtype),
+                        jnp.zeros((B_micro, 39, PUBLIC_WIRE_WIDTH), dtype=tv_ring[0].dtype),
+                        jnp.zeros((B_micro, 39, PRIV_EXTRA_COLS), dtype=tv_ring[1].dtype),
                         jnp.zeros((B_micro, 72), dtype=tv_ring[2].dtype),
                         jnp.zeros((B_micro,), dtype=tv_ring[3].dtype),
                         jnp.zeros((B_micro, 16), dtype=tv_ring[4].dtype),
@@ -3133,7 +3135,7 @@ class Hydra3TpuTrainer:
             min_legal_counts=_sds((self._b_opp,), jnp.int32),
             inv_slot=_sds((Bc,), jnp.int32),
             use_minor_u8=_sds((Bc,), jnp.uint8),
-            priv_extra_u16=_sds((Bc, 39, 8), jnp.uint16),
+            priv_extra_u16=_sds((Bc, 39, PRIV_EXTRA_COLS), jnp.uint16),
             b1_cd1_u8=_sds((Bc, 4, 37), jnp.uint8),
             b2_wait_u32=_sds((Bc, 3, 2), jnp.uint32),
             b2_danger_u32=_sds((Bc, 3, 2), jnp.uint32),
@@ -3141,7 +3143,7 @@ class Hydra3TpuTrainer:
         )
         raw_pkt_sds = RolloutRawStep(
             tok_pub_pad128_u16=_sds((Bc, 39, 128), jnp.uint16),
-            priv_extra_u16=_sds((Bc, 39, 8), jnp.uint16),
+            priv_extra_u16=_sds((Bc, 39, PRIV_EXTRA_COLS), jnp.uint16),
             events_u32=_sds((Bc, 72), jnp.uint32),
             event_lens=_sds((Bc,), jnp.int32),
             desc_bk=_sds((Bc, 32, 16), jnp.int8),
@@ -3152,8 +3154,8 @@ class Hydra3TpuTrainer:
             actor_seat=_sds((Bc,), jnp.int32),
         )
         pkts_all_sds = PackedRolloutGroup(
-            tok_pub_bf16=_sds((n_grp_total, B_micro, 39, 96), jnp.bfloat16),
-            priv_extra_bf16=_sds((n_grp_total, B_micro, 39, 8), jnp.bfloat16),
+            tok_pub_bf16=_sds((n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
+            priv_extra_bf16=_sds((n_grp_total, B_micro, 39, PRIV_EXTRA_COLS), jnp.bfloat16),
             events_u32=_sds((n_grp_total, B_micro, 72), jnp.uint32),
             event_lens=_sds((n_grp_total, B_micro), jnp.int32),
             desc_bk=_sds((n_grp_total, B_micro, 32, 16), jnp.int8),
@@ -3177,7 +3179,7 @@ class Hydra3TpuTrainer:
         if rl_cfg.unify_trunc_head:
             boot_pkt_sds = BootRawPacket(
                 tok_pub_pad128_u16=_sds((Bc, 39, 128), jnp.uint16),
-                priv_extra_u16=_sds((Bc, 39, 8), jnp.uint16),
+                priv_extra_u16=_sds((Bc, 39, PRIV_EXTRA_COLS), jnp.uint16),
                 events_u32=_sds((Bc, 72), jnp.uint32),
                 event_lens=_sds((Bc,), jnp.int32),
                 actor_seat=_sds((Bc,), jnp.int32),
@@ -3188,7 +3190,7 @@ class Hydra3TpuTrainer:
         else:
             boot_pkt_sds = BootRawPacket(
                 tok_pub_pad128_u16=_sds((Bc, 39, 128), jnp.uint16),
-                priv_extra_u16=_sds((Bc, 39, 8), jnp.uint16),
+                priv_extra_u16=_sds((Bc, 39, PRIV_EXTRA_COLS), jnp.uint16),
                 events_u32=_sds((Bc, 72), jnp.uint32),
                 event_lens=_sds((Bc,), jnp.int32),
                 actor_seat=_sds((Bc,), jnp.int32),
@@ -3197,8 +3199,8 @@ class Hydra3TpuTrainer:
 
         s_crit = (rl_cfg.critic_replay_gens * n_grp_total) if rl_cfg.critic_replay_gens > 0 else n_grp_total
         crit_slab_sds = CriticReplayGroup(
-            tok_pub_bf16=_sds((s_crit, B_micro, 39, 96), jnp.bfloat16),
-            priv_extra_bf16=_sds((s_crit, B_micro, 39, 8), jnp.bfloat16),
+            tok_pub_bf16=_sds((s_crit, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
+            priv_extra_bf16=_sds((s_crit, B_micro, 39, PRIV_EXTRA_COLS), jnp.bfloat16),
             events_u32=_sds((s_crit, B_micro, 72), jnp.uint32),
             event_lens=_sds((s_crit, B_micro), jnp.int32),
             chosen_desc_i8=_sds((s_crit, B_micro, 16), jnp.int8),
@@ -3209,8 +3211,8 @@ class Hydra3TpuTrainer:
         )
         tv_ring_sds = (
             (
-                _sds((self._tv_ring.cap, 39, 96), jnp.bfloat16),
-                _sds((self._tv_ring.cap, 39, 8), jnp.bfloat16),
+                _sds((self._tv_ring.cap, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
+                _sds((self._tv_ring.cap, 39, PRIV_EXTRA_COLS), jnp.bfloat16),
                 _sds((self._tv_ring.cap, 72), jnp.uint32),
                 _sds((self._tv_ring.cap,), jnp.int32),
                 _sds((self._tv_ring.cap, 16), jnp.int8),
@@ -3223,7 +3225,7 @@ class Hydra3TpuTrainer:
 
         raw_grp_sds = RolloutRawStep(
             tok_pub_pad128_u16=_sds((B_micro, 39, 128), jnp.uint16),
-            priv_extra_u16=_sds((B_micro, 39, 8), jnp.uint16),
+            priv_extra_u16=_sds((B_micro, 39, PRIV_EXTRA_COLS), jnp.uint16),
             events_u32=_sds((B_micro, 72), jnp.uint32),
             event_lens=_sds((B_micro,), jnp.int32),
             desc_bk=_sds((B_micro, 32, 16), jnp.int8),
@@ -3242,8 +3244,8 @@ class Hydra3TpuTrainer:
         comb_slot_all_sds = _sds((n_steps, Bc), jnp.int32)
 
         gen_crit_slab_sds = CriticReplayGroup(
-            tok_pub_bf16=_sds((n_grp_total, B_micro, 39, 96), jnp.bfloat16),
-            priv_extra_bf16=_sds((n_grp_total, B_micro, 39, 8), jnp.bfloat16),
+            tok_pub_bf16=_sds((n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
+            priv_extra_bf16=_sds((n_grp_total, B_micro, 39, PRIV_EXTRA_COLS), jnp.bfloat16),
             events_u32=_sds((n_grp_total, B_micro, 72), jnp.uint32),
             event_lens=_sds((n_grp_total, B_micro), jnp.int32),
             chosen_desc_i8=_sds((n_grp_total, B_micro, 16), jnp.int8),
@@ -3475,7 +3477,7 @@ class Hydra3TpuTrainer:
             P, B_f, _ = self._fork_shapes(use_2c=use_2cohort_forks)
             fork_batch_sds: tuple[Any, ...] = (
                 _sds((P, 39, 128), jnp.uint16),
-                _sds((P, 39, 8), jnp.uint16),
+                _sds((P, 39, PRIV_EXTRA_COLS), jnp.uint16),
                 _sds((P, 72), jnp.uint32),
                 _sds((P,), jnp.int32),
                 _sds((P, 16), jnp.int8),
@@ -3536,7 +3538,7 @@ class Hydra3TpuTrainer:
                 self._fork_privq_root.lower(
                     q_inf_sds,
                     _sds((P, 39, 128), jnp.uint16),
-                    _sds((P, 39, 8), jnp.uint16),
+                    _sds((P, 39, PRIV_EXTRA_COLS), jnp.uint16),
                     _sds((P, 72), jnp.uint32),
                     _sds((P,), jnp.int32),
                     _sds((P, 32, 16), jnp.int8),
@@ -3548,7 +3550,7 @@ class Hydra3TpuTrainer:
                 self._fork_boot_val.lower(
                     q_boot_sds,
                     _sds((B_f, 39, 128), jnp.uint16),
-                    _sds((B_f, 39, 8), jnp.uint16),
+                    _sds((B_f, 39, PRIV_EXTRA_COLS), jnp.uint16),
                     _sds((B_f, 72), jnp.uint32),
                     _sds((B_f,), jnp.int32),
                     _sds((B_f,), jnp.int32),
@@ -3568,8 +3570,8 @@ class Hydra3TpuTrainer:
                 "tv_unif_eval",
                 self._tv_unif_eval.lower(
                     q_ro_sds,
-                    _sds((B_u, 39, 96), jnp.bfloat16),
-                    _sds((B_u, 39, 8), jnp.bfloat16),
+                    _sds((B_u, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
+                    _sds((B_u, 39, PRIV_EXTRA_COLS), jnp.bfloat16),
                     _sds((B_u, 72), jnp.uint32),
                     _sds((B_u,), jnp.int32),
                     _sds((B_u, 16), jnp.int8),
@@ -4174,7 +4176,7 @@ class Hydra3TpuTrainer:
                         boot_v[k_idx] = p_hero if use_delta_p else (p_hero @ self.u4_np)
             dg_p, dp_01, dp_02, dp_12, dg_02, dg_12 = _extract_targets(term_done_512, term_val_512, boot_v, P)
 
-        # Single zero-bitcast transfer (u16 -> bf16 & 128 -> 96 handled inside _fork_grad_fn!)
+        # Single zero-bitcast transfer (u16 -> bf16 & 128 -> 112 handled inside _fork_grad_fn!)
         base_np: tuple[Any, ...] = (
             root_tok_p128,
             root_priv_ex,

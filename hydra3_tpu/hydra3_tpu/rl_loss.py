@@ -595,7 +595,7 @@ def actor_minibatch_loss(
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_bf16: jax.Array,        # [B, 39, 96] or [B, 39, 128] bf16/u16
+    tokens_bf16: jax.Array,        # [B, 39, 112] or [B, 39, 128] bf16/u16
     events_u32: jax.Array,         # [B, 72] u32
     event_lens: jax.Array,         # [B] i32
     desc_i8: jax.Array | None = None,      # [max_TC, 16] i8 (legacy compact path)
@@ -1052,8 +1052,8 @@ def privq_minibatch_loss(
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_priv_bf16: jax.Array,   # [B, 39, 104] bf16 OR [B, 39, 96] when tokens_priv_extra_bf16 is given
-    tokens_priv_extra_bf16: jax.Array | None = None,  # optional [B, 39, 8] bf16 split-stem fast path
+    tokens_priv_bf16: jax.Array,   # [B, 39, 128] bf16 OR [B, 39, 112] when tokens_priv_extra_bf16 is given
+    tokens_priv_extra_bf16: jax.Array | None = None,  # optional [B, 39, 16] bf16 split-stem fast path
     events_u32: jax.Array,         # [B, 72] u32
     event_lens: jax.Array,         # [B] i32
     desc_i8: jax.Array | None = None,      # [max_TC, 16] i8
@@ -1148,8 +1148,8 @@ def privq_tv_loss(
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_priv_bf16: jax.Array,   # [B, 39, 104] bf16 OR [B, 39, 96] when tokens_priv_extra_bf16 is given
-    tokens_priv_extra_bf16: jax.Array | None = None,  # optional [B, 39, 8] bf16 split-stem fast path
+    tokens_priv_bf16: jax.Array,   # [B, 39, 128] bf16 OR [B, 39, 112] when tokens_priv_extra_bf16 is given
+    tokens_priv_extra_bf16: jax.Array | None = None,  # optional [B, 39, 16] bf16 split-stem fast path
     events_u32: jax.Array,         # [B, 72] u32
     event_lens: jax.Array,         # [B] i32
     chosen_desc_i8: jax.Array,     # [B, 16] i8
@@ -1206,8 +1206,8 @@ def privq_fork_pair_loss(
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_priv_bf16: jax.Array,   # [P, 39, 104] bf16 OR [P, 39, 96/128] when tokens_priv_extra_bf16 is given
-    tokens_priv_extra_bf16: jax.Array | None = None,  # optional [P, 39, 8] bf16 split-stem fast path
+    tokens_priv_bf16: jax.Array,   # [P, 39, 128] bf16 OR [P, 39, 112/128] when tokens_priv_extra_bf16 is given
+    tokens_priv_extra_bf16: jax.Array | None = None,  # optional [P, 39, 16] bf16 split-stem fast path
     events_u32: jax.Array,         # [P, 72] u32
     event_lens: jax.Array,         # [P] i32
     desc_ch_i8: jax.Array,         # [P, 16] i8 (action 0)

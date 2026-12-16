@@ -20,6 +20,8 @@ import jax.lax as lax
 import jax.numpy as jnp
 import numpy as np
 
+from .config import PRIV_EXTRA_COLS, PUBLIC_WIRE_WIDTH, SEQ_LEN
+
 
 _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
 
@@ -61,10 +63,10 @@ def _tv_ring_update_chunk_jit(
 
 
 class CriticReplayGroup(NamedTuple):
-    """Compact critic-only microbatch group kept resident in TPU HBM (~17 MB per B=2048 group)."""
+    """Compact critic-only microbatch group kept resident in TPU HBM."""
 
-    tok_pub_bf16: jax.Array      # [B_micro, 39, 96] bf16
-    priv_extra_bf16: jax.Array   # [B_micro, 39, 8] bf16
+    tok_pub_bf16: jax.Array      # [B_micro, 39, 112] bf16
+    priv_extra_bf16: jax.Array   # [B_micro, 39, 16] bf16
     events_u32: jax.Array        # [B_micro, 72] u32
     event_lens: jax.Array        # [B_micro] i32
     chosen_desc_i8: jax.Array    # [B_micro, 16] i8
@@ -251,8 +253,8 @@ class TerminalVerifiedRing:
         # Dynamic growable flat pending slab pool (zero per-lane cap truncation, zero overflow!)
         init_pool = max(8 * self.L, 512)
         self._pool_cap = init_pool
-        self._pool_tok_pub = np.zeros((init_pool, 39, 96), dtype=np.uint16)
-        self._pool_priv_ex = np.zeros((init_pool, 39, 8), dtype=np.uint16)
+        self._pool_tok_pub = np.zeros((init_pool, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+        self._pool_priv_ex = np.zeros((init_pool, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
         self._pool_events = np.zeros((init_pool, 72), dtype=np.uint32)
         self._pool_ev_lens = np.zeros((init_pool,), dtype=np.int32)
         self._pool_ch_desc = np.zeros((init_pool, 16), dtype=np.int8)
@@ -262,8 +264,8 @@ class TerminalVerifiedRing:
         self.pend_overflow_count: int = 0
 
         # Verified training ring (`train_ring`, v_* ONLY; strictly non-heldout lanes!)
-        self.v_tok_pub = np.zeros((self.cap, 39, 96), dtype=np.uint16)
-        self.v_priv_ex = np.zeros((self.cap, 39, 8), dtype=np.uint16)
+        self.v_tok_pub = np.zeros((self.cap, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+        self.v_priv_ex = np.zeros((self.cap, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
         self.v_events = np.zeros((self.cap, 72), dtype=np.uint32)
         self.v_ev_lens = np.zeros((self.cap,), dtype=np.int32)
         self.v_ch_desc = np.zeros((self.cap, 16), dtype=np.int8)
@@ -276,8 +278,8 @@ class TerminalVerifiedRing:
         self.verified_total = 0
 
         # Dedicated strictly held-out uniform calibration ring (`calib_ring`, u_* ONLY; 0.00% leakage!)
-        self.u_tok_pub = np.zeros((self.unif_cap, 39, 96), dtype=np.uint16)
-        self.u_priv_ex = np.zeros((self.unif_cap, 39, 8), dtype=np.uint16)
+        self.u_tok_pub = np.zeros((self.unif_cap, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+        self.u_priv_ex = np.zeros((self.unif_cap, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
         self.u_events = np.zeros((self.unif_cap, 72), dtype=np.uint32)
         self.u_ev_lens = np.zeros((self.unif_cap,), dtype=np.int32)
         self.u_ch_desc = np.zeros((self.unif_cap, 16), dtype=np.int8)
@@ -369,8 +371,8 @@ class TerminalVerifiedRing:
     def capture_step(
         self,
         cohort: int,
-        tok_pub_u16: np.ndarray,      # [Bc, 39, 96]
-        priv_extra_u16: np.ndarray,   # [Bc, 39, 8]
+        tok_pub_u16: np.ndarray,      # [Bc, 39, 112]
+        priv_extra_u16: np.ndarray,   # [Bc, 39, 16]
         events_u32: np.ndarray,       # [Bc, 72]
         event_lens: np.ndarray,       # [Bc]
         chosen_desc_i8: np.ndarray,   # [Bc, 16]

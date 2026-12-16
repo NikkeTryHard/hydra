@@ -449,8 +449,8 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
     _s = sh["_s"]
     n_grp_total, n_grp_mb, B_micro = 32, 16, 2048
     crit_slab_s = CriticReplayGroup(
-        tok_pub_bf16=_s((4 * n_grp_total, B_micro, 39, 96), jnp.bfloat16),
-        priv_extra_bf16=_s((4 * n_grp_total, B_micro, 39, 8), jnp.bfloat16),
+        tok_pub_bf16=_s((4 * n_grp_total, B_micro, 39, 112), jnp.bfloat16),
+        priv_extra_bf16=_s((4 * n_grp_total, B_micro, 39, 16), jnp.bfloat16),
         events_u32=_s((4 * n_grp_total, B_micro, 72), jnp.uint32),
         event_lens=_s((4 * n_grp_total, B_micro), jnp.int32),
         chosen_desc_i8=_s((4 * n_grp_total, B_micro, 16), jnp.int8),
@@ -460,8 +460,8 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
         hlgauss_mask=_s((4 * n_grp_total, B_micro), jnp.float32),
     )
     tv_ring_s = (
-        _s((16384, 39, 96), jnp.bfloat16),
-        _s((16384, 39, 8), jnp.bfloat16),
+        _s((16384, 39, 112), jnp.bfloat16),
+        _s((16384, 39, 16), jnp.bfloat16),
         _s((16384, 72), jnp.uint32),
         _s((16384,), jnp.int32),
         _s((16384, 16), jnp.int8),
@@ -680,8 +680,8 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
     _s = sh["_s"]
     ng, Bm, Bc_p = 32, 2048, 512
     pkts_all_s = PackedRolloutGroup(
-        tok_pub_bf16=_s((ng, Bm, 39, 96), jnp.bfloat16),
-        priv_extra_bf16=_s((ng, Bm, 39, 8), jnp.bfloat16),
+        tok_pub_bf16=_s((ng, Bm, 39, 112), jnp.bfloat16),
+        priv_extra_bf16=_s((ng, Bm, 39, 16), jnp.bfloat16),
         events_u32=_s((ng, Bm, 72), jnp.uint32),
         event_lens=_s((ng, Bm), jnp.int32),
         desc_bk=_s((ng, Bm, 32, 16), jnp.int8),
@@ -700,7 +700,7 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
     boot_s = tuple(
         BootRawPacket(
             tok_pub_pad128_u16=_s((Bc_p, 39, 128), jnp.uint16),
-            priv_extra_u16=_s((Bc_p, 39, 8), jnp.uint16),
+            priv_extra_u16=_s((Bc_p, 39, 16), jnp.uint16),
             events_u32=_s((Bc_p, 72), jnp.uint32),
             event_lens=_s((Bc_p,), jnp.int32),
             actor_seat=_s((Bc_p,), jnp.int32),
@@ -845,7 +845,7 @@ def test_3_zero_gather_rollout_pack_parity_and_hlo() -> None:
     ng_p, Bm_p, Bc_p, ns_p = 32, 2048, 512, 128
     grp_s = RolloutRawStep(
         tok_pub_pad128_u16=_s((Bm_p, 39, 128), jnp.uint16),
-        priv_extra_u16=_s((Bm_p, 39, 8), jnp.uint16),
+        priv_extra_u16=_s((Bm_p, 39, 16), jnp.uint16),
         events_u32=_s((Bm_p, 72), jnp.uint32),
         event_lens=_s((Bm_p,), jnp.int32),
         desc_bk=_s((Bm_p, 32, 16), jnp.int8),

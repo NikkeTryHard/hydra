@@ -84,9 +84,15 @@ nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
     const std::size_t B = static_cast<std::size_t>(bf.batch);
     const std::size_t M = static_cast<std::size_t>(bf.max_tc);
     nb::dict d;
-    d["tok_pub_u16"] = view_nd(bf.tok_pub.ptr, {B, 39U, 96U}, self_obj);
+    d["tok_pub_u16"] = view_nd(
+        bf.tok_pub.ptr, {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}, self_obj
+    );
     d["tok_pub_pad128_u16"] = view_nd(bf.tok_pub_pad128.ptr, {B, 39U, 128U}, self_obj);
-    d["priv_extra_u16"] = view_nd(bf.priv_extra.ptr, {B, 39U, 8U}, self_obj);
+    d["priv_extra_u16"] = view_nd(
+        bf.priv_extra.ptr,
+        {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)},
+        self_obj
+    );
     d["events_u32"] = view_nd(bf.events_u32.ptr, {B, 72U}, self_obj);
     d["event_lens"] = view_nd(bf.event_lens.ptr, {B}, self_obj);
     d["desc_compact"] = view_nd(bf.desc_compact.ptr, {M, 16U}, self_obj);
@@ -138,7 +144,11 @@ nb::dict get_partition_views(nb::object self_obj, MahCuTpuPool& pool, int cohort
     const std::size_t BM = static_cast<std::size_t>(pt.b_maj);
     const std::size_t BN = static_cast<std::size_t>(pt.b_min);
     nb::dict d;
-    d["maj_tok_u16"] = view_nd(pt.maj_tok_u16.ptr, {BM, 39U, 96U}, self_obj);
+    d["maj_tok_u16"] = view_nd(
+        pt.maj_tok_u16.ptr,
+        {BM, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)},
+        self_obj
+    );
     d["maj_tok_pad128_u16"] = view_nd(pt.maj_tok_pad128_u16.ptr, {BM, 39U, 128U}, self_obj);
     d["maj_events_u32"] = view_nd(pt.maj_events_u32.ptr, {BM, 72U}, self_obj);
     d["maj_event_lens"] = view_nd(pt.maj_event_lens.ptr, {BM}, self_obj);
@@ -147,7 +157,11 @@ nb::dict get_partition_views(nb::object self_obj, MahCuTpuPool& pool, int cohort
     d["maj_cand_offsets"] = view_nd(pt.maj_cand_offsets.ptr, {BM}, self_obj);
     d["maj_idx"] = view_nd(pt.maj_idx.ptr, {BM}, self_obj);
 
-    d["min_tok_u16"] = view_nd(pt.min_tok_u16.ptr, {BN, 39U, 96U}, self_obj);
+    d["min_tok_u16"] = view_nd(
+        pt.min_tok_u16.ptr,
+        {BN, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)},
+        self_obj
+    );
     d["min_tok_pad128_u16"] = view_nd(pt.min_tok_pad128_u16.ptr, {BN, 39U, 128U}, self_obj);
     d["min_events_u32"] = view_nd(pt.min_events_u32.ptr, {BN, 72U}, self_obj);
     d["min_event_lens"] = view_nd(pt.min_event_lens.ptr, {BN}, self_obj);

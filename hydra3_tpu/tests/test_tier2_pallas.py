@@ -302,7 +302,7 @@ def test_event_gru_and_rollout_mega() -> None:
     edge_np = build_edge_type_39x39()
     rng = np.random.default_rng(19)
     B = 8
-    tok = jnp.asarray(rng.normal(0, 0.5, (B, 39, 96)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(rng.normal(0, 0.5, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
     ev = jnp.asarray(rng.integers(0, 1 << 20, size=(B, 72), dtype=np.uint32))
     el = jnp.asarray([0, 1, 7, 8, 9, 35, 71, 72], dtype=jnp.int32)
     dy = jnp.asarray(rng.normal(0, 0.2, (B, 39, 384)).astype(np.float32), dtype=jnp.bfloat16)
@@ -355,7 +355,7 @@ def test_full_6l_wave56_backbone_and_split_stem() -> None:
     # 1. Full 6-layer Actor backbone Fwd + Bwd with Wave-5/6 fused train_ops vs XLA reference
     a_cfg = V72ModelConfig.from_preset("14m", is_priv_qcritic=False)
     ap = init_model_params(a_cfg, seed=17)
-    tok = jnp.asarray(rng.normal(0, 0.4, (B, 39, 96)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(rng.normal(0, 0.4, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
     ev = jnp.asarray(rng.integers(0, 1 << 20, size=(B, 72), dtype=np.uint32))
     el = jnp.asarray([0, 3, 8, 17, 45, 72], dtype=jnp.int32)
     dy = jnp.asarray(rng.normal(0, 0.2, (B, 39, 384)).astype(np.float32), dtype=jnp.bfloat16)
@@ -376,10 +376,10 @@ def test_full_6l_wave56_backbone_and_split_stem() -> None:
     bb_grad_rel = max(_rel(gr[k], gw[k]) for k in bb_keys)
     assert bb_grad_rel < 3.5e-2, f"Full 6L Wave-5/6 backbone grad rel={bb_grad_rel}"
 
-    # 2. Split-stem PrivQ parity vs concatenated [B, 39, 104] (Fwd + Bwd)
+    # 2. Split-stem PrivQ parity vs concatenated [B, 39, 128] (Fwd + Bwd)
     q_cfg = V72ModelConfig.from_preset("14m", is_priv_qcritic=True)
     qp = init_model_params(q_cfg, seed=29)
-    priv_ex = jnp.asarray(rng.normal(0, 0.4, (B, 39, 8)).astype(np.float32), dtype=jnp.bfloat16)
+    priv_ex = jnp.asarray(rng.normal(0, 0.4, (B, 39, 16)).astype(np.float32), dtype=jnp.bfloat16)
     tok_cat = jnp.concatenate([tok, priv_ex], axis=-1)
 
     y_cat = backbone_forward(qp, q_cfg, tok_cat, ev, el)

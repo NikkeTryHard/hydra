@@ -28,8 +28,8 @@ def test_tv_ring_and_replay_ring() -> None:
         2, 4, u4, slots_per_lane=4, capacity=64, unif_eval_cap=32, seed=42, p_calib=1.0, c_tv=1.0
     )
     Bc = 4
-    tok_p = np.zeros((Bc, 39, 96), dtype=np.uint16)
-    priv_e = np.zeros((Bc, 39, 8), dtype=np.uint16)
+    tok_p = np.zeros((Bc, 39, 112), dtype=np.uint16)
+    priv_e = np.zeros((Bc, 39, 16), dtype=np.uint16)
     ev = np.zeros((Bc, 72), dtype=np.uint32)
     el = np.ones((Bc,), dtype=np.int32)
     ch_d = np.zeros((Bc, 16), dtype=np.int8)
@@ -83,7 +83,7 @@ def test_tv_and_fork_losses() -> None:
     u4 = jnp.asarray(payoff_vector("arena"), dtype=jnp.float32)
     rng = np.random.default_rng(19)
     B = 4
-    tok_priv = jnp.asarray(rng.normal(0, 0.2, (B, 39, 104)).astype(np.float32), dtype=jnp.bfloat16)
+    tok_priv = jnp.asarray(rng.normal(0, 0.2, (B, 39, 128)).astype(np.float32), dtype=jnp.bfloat16)
     ev = jnp.zeros((B, 72), dtype=jnp.uint32)
     el = jnp.zeros((B,), dtype=jnp.int32)
     d_ch = np.full((B, 16), -1, dtype=np.int8)
@@ -155,8 +155,8 @@ class _MockMahCuPool:
             term[:] = 1
         rk4 = np.tile(np.array([0, 1, 2, 3], dtype=np.int8), (B, 1))
         return {
-            "tok_pub_u16": rng.integers(0x3C00, 0x3E00, size=(B, 39, 96), dtype=np.uint16),
-            "priv_extra_u16": rng.integers(0x3C00, 0x3E00, size=(B, 39, 8), dtype=np.uint16),
+            "tok_pub_u16": rng.integers(0x3C00, 0x3E00, size=(B, 39, 112), dtype=np.uint16),
+            "priv_extra_u16": rng.integers(0x3C00, 0x3E00, size=(B, 39, 16), dtype=np.uint16),
             "events_u32": np.zeros((B, 72), dtype=np.uint32),
             "event_lens": np.ones((B,), dtype=np.int32),
             "desc_compact": desc,

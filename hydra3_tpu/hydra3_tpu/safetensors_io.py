@@ -27,7 +27,11 @@ from .config import (
     EVENT_EMB_ROWS,
     GRAPH_EDGE_TYPES,
     HL_GAUSS_BINS,
+    LEGACY_PRIV_WIRE_WIDTH,
+    LEGACY_PUBLIC_WIRE_WIDTH,
     PMA_SEEDS,
+    PRIV_WIRE_WIDTH,
+    PUBLIC_WIRE_WIDTH,
     SCALAR_FLAG_COUNT,
     SEQ_LEN,
     V72ModelConfig,
@@ -228,7 +232,73 @@ def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
 _OPTIONAL_QBOOST_4SEAT_KEYS: frozenset[str] = frozenset(
     ("scorer.w_q_rank4_opp", "scorer.b_q_rank4_opp")
 )
+_PRIVQ_SKIP_FROM_ACTOR_KEYS: frozenset[str] = frozenset(
+    (
+        "scorer.w_out",
+        "scorer.b_out",
+        "scorer.w_q_rank4",
+        "scorer.b_q_rank4",
+        "scorer.w_q_rank4_opp",
+        "scorer.b_q_rank4_opp",
+    )
+)
 _GIT_SHA_CACHE: str | None = None
+
+
+def _expand_legacy_stem_w(
+    arr: np.ndarray,
+    expected_shape: tuple[int, ...],
+    *,
+    is_priv_qcritic: bool,
+) -> np.ndarray | None:
+    """Zero-init expand legacy stem.w ([W, 96] -> [W, 112], [W, 104] -> [W, 128]) bit-exact."""
+    if arr.ndim != 2 or len(expected_shape) != 2 or arr.shape[0] != expected_shape[0]:
+        return None
+    d_ckpt = int(arr.shape[1])
+    d_tgt = int(expected_shape[1])
+    if (not is_priv_qcritic) and d_ckpt == LEGACY_PUBLIC_WIRE_WIDTH and d_tgt == PUBLIC_WIRE_WIDTH:
+        out = np.zeros(expected_shape, dtype=np.float32)
+        out[:, :LEGACY_PUBLIC_WIRE_WIDTH] = arr
+        return out
+    if is_priv_qcritic and d_ckpt == LEGACY_PRIV_WIRE_WIDTH and d_tgt == PRIV_WIRE_WIDTH:
+        out = np.zeros(expected_shape, dtype=np.float32)
+        out[:, :LEGACY_PUBLIC_WIRE_WIDTH] = arr[:, :LEGACY_PUBLIC_WIRE_WIDTH]
+        out[:, PUBLIC_WIRE_WIDTH : PUBLIC_WIRE_WIDTH + (LEGACY_PRIV_WIRE_WIDTH - LEGACY_PUBLIC_WIRE_WIDTH)] = arr[
+            :, LEGACY_PUBLIC_WIRE_WIDTH:LEGACY_PRIV_WIRE_WIDTH
+        ]
+        return out
+    return None
+
+
+def init_privq_from_actor(
+    actor_params: ParamsDict,
+    privq_cfg: V72ModelConfig,
+    *,
+    seed: int = 42,
+) -> ParamsDict:
+    """Warm-start PrivQCritic from Actor params with zero-init priv stem cols (112..127) and Q heads."""
+    if not privq_cfg.is_priv_qcritic:
+        raise ValueError("init_privq_from_actor requires privq_cfg.is_priv_qcritic=True")
+    dst = init_model_params(privq_cfg, seed=seed)
+    for key, dst_arr in list(dst.items()):
+        if key in _PRIVQ_SKIP_FROM_ACTOR_KEYS or key not in actor_params:
+            continue
+        src_arr = actor_params[key]
+        if key == "stem.w":
+            if (
+                src_arr.ndim != 2
+                or src_arr.shape[0] != dst_arr.shape[0]
+                or src_arr.shape[1] > dst_arr.shape[1]
+            ):
+                raise ValueError(
+                    f"init_privq_from_actor stem.w shape mismatch: actor={src_arr.shape}, privq={dst_arr.shape}"
+                )
+            w_new = jnp.zeros(dst_arr.shape, dtype=jnp.float32)
+            w_new = w_new.at[:, : src_arr.shape[1]].set(src_arr.astype(jnp.float32))
+            dst[key] = w_new
+        elif tuple(src_arr.shape) == tuple(dst_arr.shape):
+            dst[key] = jnp.array(src_arr, dtype=jnp.float32, copy=True)
+    return dst
 
 
 def get_git_sha() -> str:
@@ -284,7 +354,14 @@ def load_safetensors_params(
         if arr.dtype != np.float32:
             raise ValueError(f"Dtype mismatch for {key}: got {arr.dtype}, expected float32")
         if tuple(arr.shape) != expected_shape:
-            raise ValueError(f"Shape mismatch for {key}: got {arr.shape}, expected {expected_shape}")
+            expanded = (
+                _expand_legacy_stem_w(arr, expected_shape, is_priv_qcritic=cfg.is_priv_qcritic)
+                if key == "stem.w"
+                else None
+            )
+            if expanded is None:
+                raise ValueError(f"Shape mismatch for {key}: got {arr.shape}, expected {expected_shape}")
+            arr = expanded
         if not bool(np.all(np.isfinite(arr))):
             raise ValueError(f"Non-finite weights detected in {path} tensor {key!r}")
         params[key] = jnp.asarray(np.ascontiguousarray(arr, dtype=np.float32), dtype=jnp.float32)
@@ -508,7 +585,18 @@ def load_opt_state_safetensors(
                 continue
             arr = raw[rk]
             if tuple(arr.shape) != tuple(v_tmpl.shape):
-                raise ValueError(f"Shape mismatch for {rk!r}: got {arr.shape}, expected {v_tmpl.shape}")
+                expanded = (
+                    _expand_legacy_stem_w(
+                        arr,
+                        tuple(int(d) for d in v_tmpl.shape),
+                        is_priv_qcritic=cfg.is_priv_qcritic,
+                    )
+                    if k == "stem.w"
+                    else None
+                )
+                if expanded is None:
+                    raise ValueError(f"Shape mismatch for {rk!r}: got {arr.shape}, expected {v_tmpl.shape}")
+                arr = expanded
             if not bool(np.all(np.isfinite(arr))):
                 raise ValueError(f"Non-finite optimizer tensor {rk!r} in {path}")
             res[k] = jnp.asarray(np.ascontiguousarray(arr, dtype=np.float32), dtype=jnp.float32)

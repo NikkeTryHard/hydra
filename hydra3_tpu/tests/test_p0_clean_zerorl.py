@@ -74,7 +74,7 @@ sys.path.insert(0, str(_REPO_ROOT / "hydra3_tpu" / "scripts"))
 
 def _make_dummy_actor_batch(B: int = 8, seed: int = 7) -> dict[str, jax.Array]:
     rng = np.random.default_rng(seed)
-    tok = jnp.asarray(rng.normal(0, 0.3, (B, 39, 96)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(rng.normal(0, 0.3, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
     ev = np.zeros((B, 72), dtype=np.uint32)
     el = np.ones((B,), dtype=np.int32)
     desc_bk = np.full((B, 32, 16), -1, dtype=np.int8)
@@ -192,7 +192,7 @@ def test_2_event_gru_chi_init_qboost_graph_bias() -> None:
     ev_chi[:, 0] = np.uint32(1 | (3 << 2) | (5 << 6) | (3 << 16))  # kPubEvChi=3 => idx 65
     ev_pon = np.zeros((2, 72), dtype=np.uint32)
     ev_pon[:, 0] = np.uint32(1 | (4 << 2) | (5 << 6) | (3 << 16))  # kPubEvPon=4 => NOT idx 65!
-    tok = jnp.zeros((2, 39, 96), dtype=jnp.bfloat16)
+    tok = jnp.zeros((2, 39, 112), dtype=jnp.bfloat16)
     el = jnp.ones((2,), dtype=jnp.int32)
 
     for tm in (False, True):
@@ -505,9 +505,9 @@ class _MockZeroRlPool:
         if self._timeout_lane0:
             rk4[:4, :] = -1
         return {
-            "tok_pub_u16": rng.integers(0x3C00, 0x3E00, size=(B, 39, 96), dtype=np.uint16),
-            "tok_pub_pad128_u16": np.pad(rng.integers(0x3C00, 0x3E00, size=(B, 39, 96), dtype=np.uint16), ((0, 0), (0, 0), (0, 32))),
-            "priv_extra_u16": rng.integers(0x3C00, 0x3E00, size=(B, 39, 8), dtype=np.uint16),
+            "tok_pub_u16": rng.integers(0x3C00, 0x3E00, size=(B, 39, 112), dtype=np.uint16),
+            "tok_pub_pad128_u16": np.pad(rng.integers(0x3C00, 0x3E00, size=(B, 39, 112), dtype=np.uint16), ((0, 0), (0, 0), (0, 16))),
+            "priv_extra_u16": rng.integers(0x3C00, 0x3E00, size=(B, 39, 16), dtype=np.uint16),
             "events_u32": np.zeros((B, 72), dtype=np.uint32),
             "event_lens": np.ones((B,), dtype=np.int32),
             "desc_compact": desc,
@@ -579,8 +579,8 @@ def test_6_tv_leak_bernoulli_league_forks_accum_vrpo() -> None:
     u4 = jnp.asarray(payoff_vector("arena"), dtype=jnp.float32)
     rng = np.random.default_rng(52)
     B = 8
-    tok_p = jnp.asarray(rng.normal(0, 0.2, (B, 39, 96)).astype(np.float32), dtype=jnp.bfloat16)
-    priv_e = jnp.asarray(rng.normal(0, 0.2, (B, 39, 8)).astype(np.float32), dtype=jnp.bfloat16)
+    tok_p = jnp.asarray(rng.normal(0, 0.2, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
+    priv_e = jnp.asarray(rng.normal(0, 0.2, (B, 39, 16)).astype(np.float32), dtype=jnp.bfloat16)
     ev = jnp.zeros((B, 72), dtype=jnp.uint32)
     el = jnp.ones((B,), dtype=jnp.int32)
     ch_d = jnp.zeros((B, 16), dtype=jnp.int8).at[:, 1].set(1)
@@ -614,8 +614,8 @@ def test_6_tv_leak_bernoulli_league_forks_accum_vrpo() -> None:
     # 6b. Flat-Pool Horizon-Independent Stratified Bernoulli G1-TV: 0% leakage & linear length scaling!
     u4_np = np.asarray(payoff_vector("arena"), dtype=np.float32)
     ring = TerminalVerifiedRing(1, 16, u4_np, capacity=4096, unif_eval_cap=4096, seed=61, p_calib=0.10, c_tv=0.05)
-    z_tok = np.zeros((16, 39, 96), dtype=np.uint16)
-    z_pe = np.zeros((16, 39, 8), dtype=np.uint16)
+    z_tok = np.zeros((16, 39, 112), dtype=np.uint16)
+    z_pe = np.zeros((16, 39, 16), dtype=np.uint16)
     z_ev = np.zeros((16, 72), dtype=np.uint32)
     z_el = np.ones((16,), dtype=np.int32)
     z_cd = np.zeros((16, 16), dtype=np.int8)
@@ -762,7 +762,7 @@ def test_8_atomic_safetensors_opt_state_tv_roundtrip() -> None:
         # Round-trip TV ring state
         u4 = np.asarray(payoff_vector("arena"), dtype=np.float32)
         r0 = TerminalVerifiedRing(1, 8, u4, capacity=32, unif_eval_cap=32, seed=92, p_calib=1.0, c_tv=1.0)
-        r0.capture_step(0, np.zeros((8, 39, 96), np.uint16), np.zeros((8, 39, 8), np.uint16), np.zeros((8, 72), np.uint32), np.ones((8,), np.int32), np.zeros((8, 16), np.int8), np.zeros((8,), np.int32), np.full((8,), 4, np.int32), np.zeros((8,), np.uint8), np.zeros((8,), np.uint8))
+        r0.capture_step(0, np.zeros((8, 39, 112), np.uint16), np.zeros((8, 39, 16), np.uint16), np.zeros((8, 72), np.uint32), np.ones((8,), np.int32), np.zeros((8, 16), np.int8), np.zeros((8,), np.int32), np.full((8,), 4, np.int32), np.zeros((8,), np.uint8), np.zeros((8,), np.uint8))
         r0.commit_terminals(0, np.ones((8,), dtype=np.bool_), np.tile(np.array([0, 1, 2, 3], np.int32), (8, 1)))
         tv_npz = td_p / "tv_ring_state.npz"
         r0.save_state_npz(tv_npz)
@@ -798,8 +798,8 @@ def test_9_offline_tpu_v6e_14m_tier2_hlo_hygiene() -> None:
     n_grp = 32  # 2 cohorts * 64 horizon / 4 pack_steps
 
     pkts_sds = PackedRolloutGroup(
-        tok_pub_bf16=_s((n_grp, B_m, 39, 96), jnp.bfloat16),
-        priv_extra_bf16=_s((n_grp, B_m, 39, 8), jnp.bfloat16),
+        tok_pub_bf16=_s((n_grp, B_m, 39, 112), jnp.bfloat16),
+        priv_extra_bf16=_s((n_grp, B_m, 39, 16), jnp.bfloat16),
         events_u32=_s((n_grp, B_m, 72), jnp.uint32),
         event_lens=_s((n_grp, B_m), jnp.int32),
         desc_bk=_s((n_grp, B_m, 32, 16), jnp.int8),
@@ -844,7 +844,7 @@ def test_9_offline_tpu_v6e_14m_tier2_hlo_hygiene() -> None:
         if opt_mode == "pion":
             boot_s = BootRawPacket(
                 tok_pub_pad128_u16=_s((512, 39, 128), jnp.uint16),
-                priv_extra_u16=_s((512, 39, 8), jnp.uint16),
+                priv_extra_u16=_s((512, 39, 16), jnp.uint16),
                 events_u32=_s((512, 72), jnp.uint32),
                 event_lens=_s((512,), jnp.int32),
                 actor_seat=_s((512,), jnp.int32),
@@ -867,7 +867,179 @@ def test_9_offline_tpu_v6e_14m_tier2_hlo_hygiene() -> None:
             assert '"stablehlo.scatter"' not in sw_hlo, "sweep_and_gae emitted stablehlo.scatter!"
             assert "stablehlo.case" not in sw_hlo, "sweep_and_gae emitted stablehlo.case!"
 
-    print(f"[PASS] 9. Offline TPU v6e 14m tier2 StableHLO hygiene (pion + adamw + crn_group=4): 0 [2048,39,384], 0 scatter [{time.perf_counter()-t0:.2f}s]")
+            # Also verify PrivQ critic_mb_step at [39, 112] + [39, 16] = [39, 128] lowers with 0 scatter & 0 [2048,39,384]
+            from hydra3_tpu.tpu_buffers import CriticReplayGroup
+
+            opt_q = init_opt_state(qp, q_cfg, use_muon=True)
+            c_slab_s = CriticReplayGroup(
+                tok_pub_bf16=_s((n_grp, B_m, 39, 112), jnp.bfloat16),
+                priv_extra_bf16=_s((n_grp, B_m, 39, 16), jnp.bfloat16),
+                events_u32=_s((n_grp, B_m, 72), jnp.uint32),
+                event_lens=_s((n_grp, B_m), jnp.int32),
+                chosen_desc_i8=_s((n_grp, B_m, 16), jnp.int8),
+                returns=_s((n_grp, B_m), jnp.float32),
+                rank4_soft_tgt=_s((n_grp, B_m, 4, 4), jnp.float32),
+                hlgauss_tgt=_s((n_grp, B_m), jnp.float32),
+                hlgauss_mask=_s((n_grp, B_m), jnp.float32),
+            )
+            rk_s = jax.eval_shape(jax.random.key, 0)
+            with jax.sharding.use_abstract_mesh(mesh):
+                exp_c = jax_export.export(tr._critic_mb_step, platforms=("tpu",))(
+                    _ts(qp), _ts(opt_q), c_slab_s, _s((n_grp,), jnp.int32),
+                    s_f32, None, s_i32, s_bool, rk_s, s_i32, s_f32, None, s_bool,
+                )
+                c_hlo = exp_c.mlir_module()
+            assert "2048x39x384" not in c_hlo, "critic_mb_step materialized [2048,39,384]!"
+            assert '"stablehlo.scatter"' not in c_hlo, "critic_mb_step emitted stablehlo.scatter!"
+            assert "stablehlo.case" not in c_hlo, "critic_mb_step emitted stablehlo.case!"
+
+    print(f"[PASS] 9. Offline TPU v6e 14m tier2 StableHLO hygiene ([39,112]/[39,128], pion + adamw + critic + crn_group=4): 0 [2048,39,384], 0 scatter [{time.perf_counter()-t0:.2f}s]")
+
+
+def test_10_wire112_zero_init_compat_and_init_privq_from_actor() -> None:
+    t0 = time.perf_counter()
+    from hydra3_tpu.safetensors_io import init_privq_from_actor, params_to_numpy_f32, save_safetensors_numpy
+
+    a_cfg = V72ModelConfig.from_preset("14m", is_priv_qcritic=False)
+    q_cfg = V72ModelConfig.from_preset("14m", is_priv_qcritic=True)
+    W = a_cfg.width
+    ap_new = init_model_params(a_cfg, seed=1120)
+    qp_new = init_model_params(q_cfg, seed=1280)
+
+    # Construct genuine legacy [W, 96] Actor and [W, 104] PrivQ safetensors on disk
+    rng = np.random.default_rng(112128)
+    ap_leg_np = params_to_numpy_f32(ap_new)
+    ap_leg_np["stem.w"] = np.ascontiguousarray(ap_leg_np["stem.w"][:, :96], dtype=np.float32)
+    qp_leg_np = params_to_numpy_f32(qp_new)
+    qp_leg_np["stem.w"] = np.ascontiguousarray(
+        np.concatenate([qp_leg_np["stem.w"][:, :96], qp_leg_np["stem.w"][:, 112:120]], axis=1),
+        dtype=np.float32,
+    )
+
+    ap_leg_jax = {k: jnp.asarray(v) for k, v in ap_leg_np.items()}
+    qp_leg_jax = {k: jnp.asarray(v) for k, v in qp_leg_np.items()}
+
+    B = 4
+    tok96 = jnp.asarray(rng.normal(0.0, 0.4, (B, 39, 96)).astype(np.float32), dtype=jnp.bfloat16)
+    priv8 = jnp.asarray(rng.normal(0.0, 0.4, (B, 39, 8)).astype(np.float32), dtype=jnp.bfloat16)
+    tok104 = jnp.concatenate([tok96, priv8], axis=-1)
+
+    # Wild non-zero values in newly added cols 96..111 and priv_extra 8..15 (cols 120..127)
+    extra_pub16 = jnp.asarray(rng.normal(0.0, 25.0, (B, 39, 16)).astype(np.float32), dtype=jnp.bfloat16)
+    extra_priv8 = jnp.asarray(rng.normal(0.0, 25.0, (B, 39, 8)).astype(np.float32), dtype=jnp.bfloat16)
+    tok112 = jnp.concatenate([tok96, extra_pub16], axis=-1)
+    priv16 = jnp.concatenate([priv8, extra_priv8], axis=-1)
+    tok128_cat = jnp.concatenate([tok112, priv16], axis=-1)
+    tok128_pad = jnp.concatenate([tok112, jnp.zeros((B, 39, 16), dtype=jnp.bfloat16)], axis=-1)
+
+    ev = jnp.asarray(rng.integers(0, 1 << 20, size=(B, 72), dtype=np.uint32))
+    el = jnp.asarray([0, 4, 15, 32], dtype=jnp.int32)
+    desc_bk = np.full((B, 32, 16), -1, dtype=np.int8)
+    for b in range(B):
+        for k in range(5):
+            desc_bk[b, k, 0] = k
+            desc_bk[b, k, 1] = 1
+            desc_bk[b, k, 3] = (b * 3 + k) % 34
+    desc_bk_j = jnp.asarray(desc_bk)
+    lcs_j = jnp.full((B,), 5, dtype=jnp.int32)
+
+    with tempfile.TemporaryDirectory() as td:
+        p_a = Path(td) / "actor_leg96.safetensors"
+        p_q = Path(td) / "privq_leg104.safetensors"
+        save_safetensors_numpy(p_a, ap_leg_np)
+        save_safetensors_numpy(p_q, qp_leg_np)
+
+        ap_loaded = load_safetensors_params(p_a, a_cfg, strict=True)
+        qp_loaded = load_safetensors_params(p_q, q_cfg, strict=True)
+
+        assert ap_loaded["stem.w"].shape == (W, 112)
+        assert qp_loaded["stem.w"].shape == (W, 128)
+        assert np.array_equal(np.asarray(ap_loaded["stem.w"][:, :96]), ap_leg_np["stem.w"])
+        assert float(jnp.max(jnp.abs(ap_loaded["stem.w"][:, 96:]))) == 0.0
+        assert np.array_equal(np.asarray(qp_loaded["stem.w"][:, :96]), qp_leg_np["stem.w"][:, :96])
+        assert float(jnp.max(jnp.abs(qp_loaded["stem.w"][:, 96:112]))) == 0.0
+        assert np.array_equal(np.asarray(qp_loaded["stem.w"][:, 112:120]), qp_leg_np["stem.w"][:, 96:104])
+        assert float(jnp.max(jnp.abs(qp_loaded["stem.w"][:, 120:128]))) == 0.0
+
+        # Step-0 Actor output parity: bit-exact 0.0 delta!
+        out_a_leg = forward_model(
+            ap_leg_jax, a_cfg, tok96, events_u32=ev, event_lens=el,
+            desc_bk=desc_bk_j, legal_counts=lcs_j, return_dense_bk=True,
+        )
+        out_a_112 = forward_model(
+            ap_loaded, a_cfg, tok112, events_u32=ev, event_lens=el,
+            desc_bk=desc_bk_j, legal_counts=lcs_j, return_dense_bk=True,
+        )
+        out_a_p128 = forward_model(
+            ap_loaded, a_cfg, tok128_pad, events_u32=ev, event_lens=el,
+            desc_bk=desc_bk_j, legal_counts=lcs_j, return_dense_bk=True,
+        )
+        for field in ("encoded", "action_logits", "rank4_logits", "hlgauss_logits", "b1_logits", "b2_wait_logits", "b2_danger_logits"):
+            v_ref = getattr(out_a_leg, field)
+            v_112 = getattr(out_a_112, field)
+            v_p128 = getattr(out_a_p128, field)
+            assert v_ref is not None and v_112 is not None and v_p128 is not None
+            d1 = float(jnp.max(jnp.abs(v_ref.astype(jnp.float32) - v_112.astype(jnp.float32))))
+            d2 = float(jnp.max(jnp.abs(v_ref.astype(jnp.float32) - v_p128.astype(jnp.float32))))
+            assert d1 == 0.0 and d2 == 0.0, f"Actor legacy-96->112 step-0 mismatch on {field}: d1={d1}, d2={d2}"
+
+        # Step-0 PrivQ output parity (concat 128 AND split 112+16): bit-exact 0.0 delta!
+        out_q_leg_cat = forward_model(
+            qp_leg_jax, q_cfg, tok104, events_u32=ev, event_lens=el,
+            desc_bk=desc_bk_j, legal_counts=lcs_j, return_dense_bk=True,
+        )
+        out_q_128_cat = forward_model(
+            qp_loaded, q_cfg, tok128_cat, events_u32=ev, event_lens=el,
+            desc_bk=desc_bk_j, legal_counts=lcs_j, return_dense_bk=True,
+        )
+        out_q_leg_spl = forward_model(
+            qp_leg_jax, q_cfg, tok96, tokens_priv_extra_bf16=priv8, events_u32=ev, event_lens=el,
+            desc_bk=desc_bk_j, legal_counts=lcs_j, return_dense_bk=True,
+        )
+        out_q_128_spl = forward_model(
+            qp_loaded, q_cfg, tok112, tokens_priv_extra_bf16=priv16, events_u32=ev, event_lens=el,
+            desc_bk=desc_bk_j, legal_counts=lcs_j, return_dense_bk=True,
+        )
+        for field in ("encoded", "action_logits", "q_rank4_logits", "rank4_logits", "hlgauss_logits"):
+            dc = float(jnp.max(jnp.abs(getattr(out_q_leg_cat, field).astype(jnp.float32) - getattr(out_q_128_cat, field).astype(jnp.float32))))
+            ds = float(jnp.max(jnp.abs(getattr(out_q_leg_spl, field).astype(jnp.float32) - getattr(out_q_128_spl, field).astype(jnp.float32))))
+            assert dc == 0.0 and ds == 0.0, f"PrivQ legacy-104->128 step-0 mismatch on {field}: dc={dc}, ds={ds}"
+
+        # Legacy opt_state zero-init expansion ([W, 96] -> [W, 112] and [W, 104] -> [W, 128])
+        from hydra3_tpu.safetensors_io import opt_state_to_numpy, save_opt_state_numpy
+
+        opt_a_new = init_opt_state(ap_new, a_cfg, use_muon=True)
+        opt_a_np = opt_state_to_numpy(opt_a_new)
+        opt_a_np["adam_m.stem.w"] = np.ones((W, 96), dtype=np.float32)
+        opt_a_np["adam_v.stem.w"] = np.full((W, 96), 2.0, dtype=np.float32)
+        p_oa = Path(td) / "actor_opt_leg96.safetensors"
+        save_opt_state_numpy(p_oa, opt_a_np)
+        opt_a_rt = load_opt_state_safetensors(p_oa, ap_loaded, a_cfg, use_muon=True)
+        assert opt_a_rt.adam_m["stem.w"].shape == (W, 112)
+        assert float(jnp.max(jnp.abs(opt_a_rt.adam_m["stem.w"][:, 96:]))) == 0.0
+        assert float(jnp.min(opt_a_rt.adam_m["stem.w"][:, :96])) == 1.0
+
+    # init_privq_from_actor: Actor 0..111 -> PrivQ 0..111, 112..127 zeroed, exact 0.0 public value parity!
+    qp_from_a = init_privq_from_actor(ap_new, q_cfg, seed=77)
+    assert qp_from_a["stem.w"].shape == (W, 128)
+    assert float(jnp.max(jnp.abs(qp_from_a["stem.w"][:, :112] - ap_new["stem.w"]))) == 0.0
+    assert float(jnp.max(jnp.abs(qp_from_a["stem.w"][:, 112:]))) == 0.0
+    assert float(jnp.max(jnp.abs(qp_from_a["scorer.w_q_rank4"]))) == 0.0
+    assert float(jnp.max(jnp.abs(qp_from_a["scorer.w_out"]))) == 0.0
+
+    out_a_ref = forward_model(
+        ap_new, a_cfg, tok112, events_u32=ev, event_lens=el,
+        desc_bk=desc_bk_j, legal_counts=lcs_j, return_dense_bk=True, skip_belief_heads=True,
+    )
+    out_q_fa = forward_model(
+        qp_from_a, q_cfg, tok112, tokens_priv_extra_bf16=priv16, events_u32=ev, event_lens=el,
+        desc_bk=desc_bk_j, legal_counts=lcs_j, return_dense_bk=True,
+    )
+    for field in ("encoded", "rank4_logits", "hlgauss_logits"):
+        diff = float(jnp.max(jnp.abs(getattr(out_a_ref, field).astype(jnp.float32) - getattr(out_q_fa, field).astype(jnp.float32))))
+        assert diff == 0.0, f"init_privq_from_actor mismatch on {field}: {diff}"
+
+    print(f"[PASS] 10. Legacy [W,96]->[W,112] & [W,104]->[W,128] zero-init bit-exact 0.0 delta + init_privq_from_actor [{time.perf_counter()-t0:.2f}s]")
 
 
 if __name__ == "__main__":
@@ -880,4 +1052,5 @@ if __name__ == "__main__":
     test_7_eval_tpu_timeout_rank_rates_indep_seeds()
     test_8_atomic_safetensors_opt_state_tv_roundtrip()
     test_9_offline_tpu_v6e_14m_tier2_hlo_hygiene()
+    test_10_wire112_zero_init_compat_and_init_privq_from_actor()
     print("ALL P0 CLEAN PURE ZERO-RL V7.2-CLEAN TPU TESTS PASSED!")

@@ -763,9 +763,9 @@ def test_cpp_host_desc_bk_and_partition_parity() -> None:
         assert v["desc_bk"].ctypes.data % 4096 == 0
         assert v["tok_pub_pad128_u16"].ctypes.data % 4096 == 0
 
-        # 1. Bit-for-bit tok_pub_pad128_u16 parity + exact zero cols 96..127
-        assert np.array_equal(v["tok_pub_pad128_u16"][:, :, :96], v["tok_pub_u16"])
-        assert np.all(v["tok_pub_pad128_u16"][:, :, 96:] == 0)
+        # 1. Bit-for-bit tok_pub_pad128_u16 parity + exact zero cols 112..127
+        assert np.array_equal(v["tok_pub_pad128_u16"][:, :, :112], v["tok_pub_u16"])
+        assert np.all(v["tok_pub_pad128_u16"][:, :, 112:] == 0)
 
         # 2. Bit-for-bit desc_bk vs desc_compact[cand_offsets + k] + exact zero invalid slots!
         desc_c = v["desc_compact"]

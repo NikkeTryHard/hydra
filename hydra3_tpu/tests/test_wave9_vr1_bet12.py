@@ -269,8 +269,8 @@ def test_2_tiny_end_to_end_wave9_and_cli() -> None:
 
     ng_t, Bm_t, Bc_t = 8, 64, 32
     pkts_t = PackedRolloutGroup(
-        tok_pub_bf16=_s((ng_t, Bm_t, 39, 96), jnp.bfloat16),
-        priv_extra_bf16=_s((ng_t, Bm_t, 39, 8), jnp.bfloat16),
+        tok_pub_bf16=_s((ng_t, Bm_t, 39, 112), jnp.bfloat16),
+        priv_extra_bf16=_s((ng_t, Bm_t, 39, 16), jnp.bfloat16),
         events_u32=_s((ng_t, Bm_t, 72), jnp.uint32),
         event_lens=_s((ng_t, Bm_t), jnp.int32),
         desc_bk=_s((ng_t, Bm_t, 32, 16), jnp.int8),
@@ -289,7 +289,7 @@ def test_2_tiny_end_to_end_wave9_and_cli() -> None:
     boot_t = tuple(
         BootRawPacket(
             tok_pub_pad128_u16=_s((Bc_t, 39, 128), jnp.uint16),
-            priv_extra_u16=_s((Bc_t, 39, 8), jnp.uint16),
+            priv_extra_u16=_s((Bc_t, 39, 16), jnp.uint16),
             events_u32=_s((Bc_t, 72), jnp.uint32),
             event_lens=_s((Bc_t,), jnp.int32),
             actor_seat=_s((Bc_t,), jnp.int32),
@@ -394,7 +394,7 @@ def test_3_offline_tpu_v6e_hlo_hygiene(*, full_export: bool = False) -> None:
 
     fork_b_s = (
         _s((P, 39, 128), jnp.uint16),
-        _s((P, 39, 8), jnp.uint16),
+        _s((P, 39, 16), jnp.uint16),
         _s((P, 72), jnp.uint32),
         _s((P,), jnp.int32),
         _s((P, 16), jnp.int8),
@@ -444,8 +444,8 @@ def test_3_offline_tpu_v6e_hlo_hygiene(*, full_export: bool = False) -> None:
         si32, sbool = _s((), jnp.int32), _s((), jnp.bool_)
         ng, Bm, Bc = 32, 2048, 512
         pkts_all_s = PackedRolloutGroup(
-            tok_pub_bf16=_s((ng, Bm, 39, 96), jnp.bfloat16),
-            priv_extra_bf16=_s((ng, Bm, 39, 8), jnp.bfloat16),
+            tok_pub_bf16=_s((ng, Bm, 39, 112), jnp.bfloat16),
+            priv_extra_bf16=_s((ng, Bm, 39, 16), jnp.bfloat16),
             events_u32=_s((ng, Bm, 72), jnp.uint32),
             event_lens=_s((ng, Bm), jnp.int32),
             desc_bk=_s((ng, Bm, 32, 16), jnp.int8),
@@ -464,7 +464,7 @@ def test_3_offline_tpu_v6e_hlo_hygiene(*, full_export: bool = False) -> None:
         boot_s = tuple(
             BootRawPacket(
                 tok_pub_pad128_u16=_s((Bc, 39, 128), jnp.uint16),
-                priv_extra_u16=_s((Bc, 39, 8), jnp.uint16),
+                priv_extra_u16=_s((Bc, 39, 16), jnp.uint16),
                 events_u32=_s((Bc, 72), jnp.uint32),
                 event_lens=_s((Bc,), jnp.int32),
                 actor_seat=_s((Bc,), jnp.int32),

@@ -865,8 +865,8 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
     B_hero, B_opp, P = 432, 180, 256
 
     pkts_all_s = PackedRolloutGroup(
-        tok_pub_bf16=_s((n_grp_total, B_micro, 39, 96), jnp.bfloat16),
-        priv_extra_bf16=_s((n_grp_total, B_micro, 39, 8), jnp.bfloat16),
+        tok_pub_bf16=_s((n_grp_total, B_micro, 39, 112), jnp.bfloat16),
+        priv_extra_bf16=_s((n_grp_total, B_micro, 39, 16), jnp.bfloat16),
         events_u32=_s((n_grp_total, B_micro, 72), jnp.uint32),
         event_lens=_s((n_grp_total, B_micro), jnp.int32),
         desc_bk=_s((n_grp_total, B_micro, 32, 16), jnp.int8),
@@ -877,8 +877,8 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         actor_seat=_s((n_grp_total, B_micro), jnp.int32),
     )
     crit_slab_s = CriticReplayGroup(
-        tok_pub_bf16=_s((4 * n_grp_total, B_micro, 39, 96), jnp.bfloat16),
-        priv_extra_bf16=_s((4 * n_grp_total, B_micro, 39, 8), jnp.bfloat16),
+        tok_pub_bf16=_s((4 * n_grp_total, B_micro, 39, 112), jnp.bfloat16),
+        priv_extra_bf16=_s((4 * n_grp_total, B_micro, 39, 16), jnp.bfloat16),
         events_u32=_s((4 * n_grp_total, B_micro, 72), jnp.uint32),
         event_lens=_s((4 * n_grp_total, B_micro), jnp.int32),
         chosen_desc_i8=_s((4 * n_grp_total, B_micro, 16), jnp.int8),
@@ -888,8 +888,8 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         hlgauss_mask=_s((4 * n_grp_total, B_micro), jnp.float32),
     )
     tv_ring_s = (
-        _s((16384, 39, 96), jnp.bfloat16),
-        _s((16384, 39, 8), jnp.bfloat16),
+        _s((16384, 39, 112), jnp.bfloat16),
+        _s((16384, 39, 16), jnp.bfloat16),
         _s((16384, 72), jnp.uint32),
         _s((16384,), jnp.int32),
         _s((16384, 16), jnp.int8),
@@ -909,7 +909,7 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         min_legal_counts=_s((B_opp,), jnp.int32),
         inv_slot=_s((Bc,), jnp.int32),
         use_minor_u8=_s((Bc,), jnp.uint8),
-        priv_extra_u16=_s((Bc, 39, 8), jnp.uint16),
+        priv_extra_u16=_s((Bc, 39, 16), jnp.uint16),
         b1_cd1_u8=_s((Bc, 4, 37), jnp.uint8),
         b2_wait_u32=_s((Bc, 3, 2), jnp.uint32),
         b2_danger_u32=_s((Bc, 3, 2), jnp.uint32),
@@ -918,7 +918,7 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
     boot_s = tuple(
         BootRawPacket(
             tok_pub_pad128_u16=_s((Bc, 39, 128), jnp.uint16),
-            priv_extra_u16=_s((Bc, 39, 8), jnp.uint16),
+            priv_extra_u16=_s((Bc, 39, 16), jnp.uint16),
             events_u32=_s((Bc, 72), jnp.uint32),
             event_lens=_s((Bc,), jnp.int32),
             actor_seat=_s((Bc,), jnp.int32),
@@ -1046,7 +1046,7 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
 
         # Export fork_grad_fn + fork_actor_step
         fork_b_s = (
-            _s((P, 39, 128), jnp.uint16), _s((P, 39, 8), jnp.uint16),
+            _s((P, 39, 128), jnp.uint16), _s((P, 39, 16), jnp.uint16),
             _s((P, 72), jnp.uint32), _s((P,), jnp.int32),
             _s((P, 16), jnp.int8), _s((P, 16), jnp.int8),
             _s((P,), jnp.float32), _s((P,), jnp.bool_), _s((P,), jnp.bool_),
