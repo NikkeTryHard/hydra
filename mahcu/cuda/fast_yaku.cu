@@ -234,6 +234,7 @@ __device__ __forceinline__ u32 open_claims_with_ron(u32 claim_lo, u32 claim_hi, 
     return out;
 }
 
+template <bool kPerSeat>
 __global__ __launch_bounds__(
     kYakuBlockThreads
 ) void fast_yaku_discard_kernel(DeviceBatch batch, Tables tables, EngineConfig config) {
@@ -246,7 +247,6 @@ __global__ __launch_bounds__(
     const bool use_red = config.rules.use_red_fives;
     const bool allow_special = config.rules.enable_special_abortive_draw;
     const bool single_double_ym = config.rules.enable_single_double_yakuman;
-    const bool per_seat = config.per_seat_draw_queues;
 
     for (u32 idx = start + static_cast<u32>(tid); idx < end;
          idx += static_cast<u32>(kYakuBlockThreads)) {
@@ -331,11 +331,16 @@ __global__ __launch_bounds__(
         const int tgroup = fast_tile_group(ttype);
         const int trank = ttype - tgroup * 9;
         const u32 ttype_bit = 1U << static_cast<u32>(ttype & 31);
-        u8* const dk = batch.deck + deck_idx(lane, 0);
-        const int dealer = static_cast<int>((flags1 >> 10U) & 3U);
-        const int next_ix =
-            per_seat ? peek_seat_draw_ix(dk, dk + kDeckSeatCntOff, dealer, left) : N;
-        const int next_tile = static_cast<int>(dk[next_ix]);
+        int next_tile = 0;
+        if constexpr (kPerSeat) {
+            const u8* const dk_peek = batch.deck + deck_idx(lane, 0);
+            const int dealer_peek = static_cast<int>((flags1 >> 10U) & 3U);
+            const int next_ix =
+                peek_seat_draw_ix(dk_peek, dk_peek + kDeckSeatCntOff, dealer_peek, left);
+            next_tile = static_cast<int>(dk_peek[next_ix]);
+        } else {
+            next_tile = static_cast<int>(__ldg(batch.deck + deck_idx(lane, N)));
+        }
         const int ntype = fast_tile_type(next_tile);
 
         // Wait masks read from the entry image, before any field is rewritten:
@@ -741,9 +746,14 @@ __global__ __launch_bounds__(
         if (!has_claim) {
             // Only `draw()` moves the wall pointer; a claim window keeps it.
             rpack = (rpack & ~0xFFU) | static_cast<u32>(static_cast<u8>(static_cast<i8>(N - 1)));
-            if (per_seat) {
-                dk[next_ix] = kDrawnDeckSentinel;
-                dk[kDeckSeatCntOff + left] = static_cast<u8>(dk[kDeckSeatCntOff + left] + 1U);
+            if constexpr (kPerSeat) {
+                u8* const dk_draw = batch.deck + deck_idx(lane, 0);
+                const int dealer_draw = static_cast<int>((flags1 >> 10U) & 3U);
+                const int draw_ix =
+                    peek_seat_draw_ix(dk_draw, dk_draw + kDeckSeatCntOff, dealer_draw, left);
+                dk_draw[draw_ix] = kDrawnDeckSentinel;
+                dk_draw[kDeckSeatCntOff + left] =
+                    static_cast<u8>(dk_draw[kDeckSeatCntOff + left] + 1U);
             }
         }
         rpack = (rpack & ~(0xFFU << 16U)) | (((round_step + 1U) & 0xFFU) << 16U);
@@ -801,7 +811,15 @@ void launch_fast_yaku_discard(
     if (blocks == 0U) {
         return;
     }
-    fast_yaku_discard_kernel<<<blocks, kYakuBlockThreads, 0, stream>>>(batch, tables, config);
+    if (config.per_seat_draw_queues) {
+        fast_yaku_discard_kernel<true><<<blocks, kYakuBlockThreads, 0, stream>>>(
+            batch, tables, config
+        );
+    } else {
+        fast_yaku_discard_kernel<false><<<blocks, kYakuBlockThreads, 0, stream>>>(
+            batch, tables, config
+        );
+    }
 }
 
 }  // namespace mahcu::fast
