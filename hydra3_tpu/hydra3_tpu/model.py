@@ -1283,33 +1283,139 @@ def value_head_forward(
     return _value_head_mlp_tail(params, cfg, pooled)
 
 
+def _is_tpu_lowering_target() -> bool:
+    """Return True on TPU hardware or inside a TPU abstract-mesh export."""
+    if jax.default_backend() == "tpu":
+        return True
+    get_mesh = getattr(jax.sharding, "get_abstract_mesh", None)
+    if get_mesh is None:
+        return False
+    mesh = get_mesh()
+    dev = getattr(mesh, "abstract_device", None)
+    return getattr(dev, "platform", None) == "tpu"
+
+
+def _build_pma4_mask_12x128_list() -> list[list[float]]:
+    rows: list[list[float]] = []
+    for g in range(3):
+        o = g * SEQ_LEN
+        row = [1.0 if (o <= t < o + SEQ_LEN) else 0.0 for t in range(128)]
+        for _ in range(4):
+            rows.append(row)
+    return rows
+
+
+_PMA4_VALID_12X128_LIST = _build_pma4_mask_12x128_list()
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _pma4_pool_sb_xla(enc_sb: jax.Array, seeds: jax.Array, orig_B: int) -> jax.Array:
+    """Pure-JAX 3-game packed PMA-4 pooling with single-dot K=16 VJP (zero standalone d_enc_z write)."""
+    n_sb, s_sb, W = enc_sb.shape
+    assert s_sb == 128, f"Expected enc_sb [n_sb, 128, W], got {enc_sb.shape}"
+    inv_sqrt_w = 1.0 / math.sqrt(float(W))
+    enc_bf = _bf16(enc_sb)
+    seeds_bf = _bf16(seeds)
+    z_sb = (
+        lax.dot_general(enc_bf, seeds_bf, (((2,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+        * inv_sqrt_w
+    )  # [n_sb, 128, 4]
+    valid_12 = jnp.asarray(_PMA4_VALID_12X128_LIST, dtype=jnp.float32)  # [12, 128]
+    z_4 = jnp.swapaxes(z_sb, 1, 2)  # [n_sb, 4, 128]
+    z_12 = jnp.concatenate([z_4, z_4, z_4], axis=1)  # [n_sb, 12, 128]
+    z_m = jnp.where(valid_12[None, :, :] > 0.0, z_12, jnp.float32(-1.0e9))
+    alpha_f = jax.nn.softmax(z_m, axis=-1) * valid_12[None, :, :]
+    pooled_sb = _bf16(
+        lax.dot_general(_bf16(alpha_f), enc_bf, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
+    )
+    return pooled_sb.reshape(n_sb * 3, 4 * W)[:orig_B, :]
+
+
+def _pma4_pool_sb_xla_fwd(enc_sb: jax.Array, seeds: jax.Array, orig_B: int):
+    n_sb, s_sb, W = enc_sb.shape
+    assert s_sb == 128, f"Expected enc_sb [n_sb, 128, W], got {enc_sb.shape}"
+    inv_sqrt_w = 1.0 / math.sqrt(float(W))
+    enc_bf = _bf16(enc_sb)
+    seeds_bf = _bf16(seeds)
+    z_sb = (
+        lax.dot_general(enc_bf, seeds_bf, (((2,), (1,)), ((), ())), preferred_element_type=jnp.float32)
+        * inv_sqrt_w
+    )
+    valid_12 = jnp.asarray(_PMA4_VALID_12X128_LIST, dtype=jnp.float32)
+    z_4 = jnp.swapaxes(z_sb, 1, 2)
+    z_12 = jnp.concatenate([z_4, z_4, z_4], axis=1)
+    z_m = jnp.where(valid_12[None, :, :] > 0.0, z_12, jnp.float32(-1.0e9))
+    alpha_f = jax.nn.softmax(z_m, axis=-1) * valid_12[None, :, :]
+    pooled_sb = _bf16(
+        lax.dot_general(_bf16(alpha_f), enc_bf, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32)
+    )
+    out = pooled_sb.reshape(n_sb * 3, 4 * W)[:orig_B, :]
+    res = (
+        enc_bf,
+        seeds_bf,
+        alpha_f,
+        jnp.empty((0,), dtype=enc_sb.dtype),
+        jnp.empty((0,), dtype=seeds.dtype),
+    )
+    return out, res
+
+
+def _pma4_pool_sb_xla_bwd(orig_B: int, res, g_pooled: jax.Array):
+    enc_bf, seeds_bf, alpha_f, enc_dt, seeds_dt = res
+    n_sb, _, W = enc_bf.shape
+    inv_sqrt_w = 1.0 / math.sqrt(float(W))
+
+    pad_b = n_sb * 3 - orig_B
+    gp_3 = jnp.pad(g_pooled, ((0, pad_b), (0, 0))) if pad_b > 0 else g_pooled
+    dp_12 = _bf16(gp_3.reshape(n_sb, 12, W))
+
+    d_alpha = lax.dot_general(
+        dp_12, enc_bf, (((2,), (2,)), ((0,), (0,))), preferred_element_type=jnp.float32
+    )  # [n_sb, 12, 128]
+    dot_sm = jnp.sum(alpha_f * d_alpha, axis=-1, keepdims=True)
+    dz_12 = alpha_f * (d_alpha - dot_sm) * inv_sqrt_w
+    dz_4 = _bf16(dz_12[:, 0:4, :] + dz_12[:, 4:8, :] + dz_12[:, 8:12, :])  # [n_sb, 4, 128]
+
+    d_seeds = lax.dot_general(
+        dz_4, enc_bf, (((0, 2), (0, 1)), ((), ())), preferred_element_type=jnp.float32
+    ).astype(seeds_dt.dtype)
+
+    a_16 = jnp.concatenate([_bf16(alpha_f), dz_4], axis=1)  # [n_sb, 16, 128]
+    b_16 = jnp.concatenate(
+        [dp_12, jnp.broadcast_to(seeds_bf[None, :, :], (n_sb, 4, W))], axis=1
+    )  # [n_sb, 16, W]
+    d_enc_sb = lax.dot_general(
+        a_16, b_16, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32
+    ).astype(enc_dt.dtype)
+    return d_enc_sb, d_seeds
+
+
+_pma4_pool_sb_xla.defvjp(_pma4_pool_sb_xla_fwd, _pma4_pool_sb_xla_bwd)
+
+
 def value_head_forward_sb(
     params: ParamsDict,
     cfg: V72ModelConfig,
     enc_sb: jax.Array,  # [n_sb, 128, W] bf16 (3-game packed backbone output!)
     orig_B: int,
+    *,
+    use_pallas: bool | None = None,
+    interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Zero-copy 3-game `enc_sb [n_sb, 128, W]` ValueHead (ZERO `[B, 39, W]` unpack & ZERO 122MB transpose!)."""
-    n_sb, s_sb, W = enc_sb.shape
+    """Zero-copy 3-game `enc_sb [n_sb, 128, W]` ValueHead with single-read PMA-4 + fused K=16 VJP."""
+    _, s_sb, W = enc_sb.shape
     assert s_sb == 128, f"Expected enc_sb [n_sb, 128, W], got {enc_sb.shape}"
+    want_pallas = (
+        bool(use_pallas)
+        if use_pallas is not None
+        else (_is_tpu_lowering_target() or bool(interpret))
+    )
+    if want_pallas and (W % 128 == 0):
+        from .kernels.attn_s39_packed import pma4_sb_pool_pallas
 
-    # 1. Score all 128 tokens per SB directly against pma_seeds [4, W] (pure BF16 MXU Fwd & Bwd!)
-    seeds_bf = _bf16(params["critic.pma_seeds"])  # [4, W] bf16
-    enc_bf = _bf16(enc_sb)                        # [n_sb, 128, W] bf16
-    z_sb = _gemm_bf16_to_f32(enc_bf, seeds_bf) / math.sqrt(float(W))  # [n_sb, 128, 4] f32
-
-    # 2. Exact per-game masked softmax over the 39 tokens of each game (0:39, 39:78, 78:117)
-    t_idx = jnp.arange(128, dtype=jnp.int32)[None, :]              # [1, 128]
-    g_lo = (jnp.arange(3, dtype=jnp.int32) * SEQ_LEN)[:, None]     # [3, 1] -> 0, 39, 78
-    m_g = (t_idx >= g_lo) & (t_idx < g_lo + SEQ_LEN)               # [3, 128] bool
-    z_4 = jnp.swapaxes(z_sb, 1, 2)                                 # [n_sb, 4, 128] f32
-    z_masked = jnp.where(m_g[None, :, None, :], z_4[:, None, :, :], jnp.float32(-1.0e9))  # [n_sb, 3, 4, 128]
-    alpha_g = jax.nn.softmax(z_masked, axis=-1) * m_g[None, :, None, :].astype(jnp.float32)
-
-    # 3. Pool all 3 games x 4 seeds directly from enc_sb -> [orig_B, 4*W] bf16 (ZERO [B, 39, W] copy!)
-    alpha_12 = alpha_g.reshape(n_sb, 12, 128)                      # [n_sb, 12, 128] f32
-    pooled_sb = _bmm_nn_bf16(alpha_12, enc_bf)                     # [n_sb, 12, W] bf16
-    pooled = pooled_sb.reshape(n_sb * 3, 4 * W)[:orig_B, :]        # [orig_B, 4*W] bf16
+        pooled = pma4_sb_pool_pallas(enc_sb, params["critic.pma_seeds"], orig_B, interpret=interpret)
+    else:
+        pooled = _pma4_pool_sb_xla(enc_sb, params["critic.pma_seeds"], orig_B)
     return _value_head_mlp_tail(params, cfg, pooled)
 
 
@@ -1597,6 +1703,151 @@ def belief_heads_forward(
     return b1_logits, b1_probs, b2_wait, b2_danger
 
 
+def _build_belief_g_zr_21_list() -> list[list[float]]:
+    """Static [21, 128] binary selector for 12 zone (35..38) + 9 red5 (4,13,22) tokens per 3-game SB."""
+    rows: list[list[float]] = []
+    for g in range(3):
+        o = g * SEQ_LEN
+        for z in range(4):
+            row = [0.0] * 128
+            row[o + 35 + z] = 1.0
+            rows.append(row)
+    for face in RED5_FACES:
+        for g in range(3):
+            row = [0.0] * 128
+            row[g * SEQ_LEN + face] = 1.0
+            rows.append(row)
+    return rows
+
+
+_BELIEF_G_ZR_21_LIST = _build_belief_g_zr_21_list()
+
+
+@jax.custom_vjp
+def _extract_belief_zr_sb(enc_sb: jax.Array) -> jax.Array:
+    """Extract `[n_sb, 21, W]` BF16 (12 zones + 9 red5) from `enc_sb [n_sb, 128, W]` with BF16 MXU VJP."""
+    g_21 = jnp.asarray(_BELIEF_G_ZR_21_LIST, dtype=jnp.bfloat16)
+    y = lax.dot_general(
+        g_21,
+        _bf16(enc_sb),
+        dimension_numbers=(((1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    return _bf16(jnp.swapaxes(y, 0, 1))
+
+
+def _extract_belief_zr_sb_fwd(enc_sb: jax.Array):
+    return _extract_belief_zr_sb(enc_sb), jnp.empty((0,), dtype=enc_sb.dtype)
+
+
+def _extract_belief_zr_sb_bwd(dt_carrier: jax.Array, g_zr: jax.Array):
+    g_21 = jnp.asarray(_BELIEF_G_ZR_21_LIST, dtype=jnp.bfloat16)
+    d_enc = lax.dot_general(
+        _bf16(g_zr),
+        g_21,
+        dimension_numbers=(((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    return (jnp.swapaxes(d_enc, 1, 2).astype(dt_carrier.dtype),)
+
+
+_extract_belief_zr_sb.defvjp(_extract_belief_zr_sb_fwd, _extract_belief_zr_sb_bwd)
+
+
+def _belief_heads_proj_sb_xla(
+    params: ParamsDict,
+    enc_sb: jax.Array,
+    orig_B: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Zero-unpack pure-JAX BeliefHeads projection directly on `enc_sb [n_sb, 128, W]`."""
+    n_sb, s_sb, W = enc_sb.shape
+    assert s_sb == 128, f"Expected enc_sb [n_sb, 128, W], got {enc_sb.shape}"
+
+    # Project all 128 tokens down from W -> 134 first, then slice compact [orig_B, 34, 134]
+    w_tiles_all = jnp.concatenate(
+        [
+            params["belief.w_b1_tile"],
+            params["belief.w_b2_wait"],
+            params["belief.w_b2_danger"],
+        ],
+        axis=0,
+    )  # [134, W] (keeps FP32 weight gradients via _gemm_bf16_to_f32)
+    tiles_sb = _gemm_bf16_to_f32(enc_sb, w_tiles_all)  # [n_sb, 128, 134] f32
+    tiles_out = jnp.stack(
+        [tiles_sb[:, 0:34, :], tiles_sb[:, 39:73, :], tiles_sb[:, 78:112, :]], axis=1
+    ).reshape(n_sb * 3, 34, BELIEF_RANK + 6)[:orig_B]
+
+    # Extract only the 12 zone + 9 red5 tokens per SB (ZERO [orig_B, 39, W] tensor!)
+    zr_21 = _extract_belief_zr_sb(enc_sb)  # [n_sb, 21, W] bf16 (preserves enc_sb.dtype in BWD)
+    zones = zr_21[:, 0:12, :].reshape(n_sb * 3, 4, W)[:orig_B]
+    r5_0 = zr_21[:, 12:15, :].reshape(n_sb * 3, W)[:orig_B]
+    r5_1 = zr_21[:, 15:18, :].reshape(n_sb * 3, W)[:orig_B]
+    r5_2 = zr_21[:, 18:21, :].reshape(n_sb * 3, W)[:orig_B]
+    red5_toks = jnp.stack([r5_0, r5_1, r5_2], axis=1)  # [orig_B, 3, W] bf16
+
+    b1_seat_bf = _gemm_bf16(zones, params["belief.w_b1_seat"])
+    b1_t34_bf = _bf16(tiles_out[:, :, :BELIEF_RANK])
+    w_red5 = params["belief.w_b1_red5"].reshape(3, BELIEF_RANK, W)
+    b1_t3_bf = _red5_proj_bf16(red5_toks, w_red5)
+    b1_tile_bf = jnp.concatenate([b1_t34_bf, b1_t3_bf], axis=1)
+
+    b1_raw = _bmm_nt_bf16_to_f32(b1_seat_bf, b1_tile_bf) / math.sqrt(float(BELIEF_RANK))
+    b2_wait_raw = jnp.swapaxes(tiles_out[:, :, BELIEF_RANK : BELIEF_RANK + 3], 1, 2)
+    b2_danger_raw = jnp.swapaxes(tiles_out[:, :, BELIEF_RANK + 3 : BELIEF_RANK + 6], 1, 2)
+    return b1_raw, b2_wait_raw, b2_danger_raw
+
+
+def belief_heads_forward_sb(
+    params: ParamsDict,
+    enc_sb: jax.Array,
+    orig_B: int,
+    cfg: V72ModelConfig | None = None,
+    *,
+    cd1_row_sums: jax.Array | None = None,
+    cd1_col_sums: jax.Array | None = None,
+    use_pallas: bool | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array]:
+    """Zero-unpack 3-game `enc_sb [n_sb, 128, W]` BeliefHeads (B1_CD1 rank-128 + B2a wait + B2b danger).
+
+    Eliminates all `[orig_B, 39, W]` unpack/repack copies (`slice`/`reshape`/`pad`/`copy`) in Actor
+    training. On TPU v6e (`use_pallas=True` or auto-detected TPU target), fuses all belief projections
+    and bilinear B1 logits into single-HBM-read Pallas VMEM kernels (`hydra_belief_sb_fwd`/`bwd`).
+    """
+    del cfg
+    _, s_sb, W = enc_sb.shape
+    assert s_sb == 128, f"Expected enc_sb [n_sb, 128, W], got {enc_sb.shape}"
+    want_pallas = (
+        bool(use_pallas)
+        if use_pallas is not None
+        else (_is_tpu_lowering_target() or bool(interpret))
+    )
+    if want_pallas and (W % 128 == 0) and (BELIEF_RANK == 128):
+        from .kernels.attn_s39_packed import belief_heads_sb_proj_pallas
+
+        b1_raw, b2_wait_raw, b2_danger_raw = belief_heads_sb_proj_pallas(
+            enc_sb,
+            params["belief.w_b1_tile"],
+            params["belief.w_b2_wait"],
+            params["belief.w_b2_danger"],
+            params["belief.w_b1_seat"],
+            params["belief.w_b1_red5"],
+            orig_B,
+            interpret=interpret,
+        )
+    else:
+        b1_raw, b2_wait_raw, b2_danger_raw = _belief_heads_proj_sb_xla(params, enc_sb, orig_B)
+
+    b1_logits = b1_raw + _f32(params["belief.b1_bias"])[None, :, :]
+    b1_probs = None
+    if cd1_row_sums is not None and cd1_col_sums is not None:
+        b1_probs = b1_sinkhorn(b1_logits, _f32(cd1_row_sums), _f32(cd1_col_sums))
+
+    b2_wait = b2_wait_raw + _f32(params["belief.b_b2_wait"])[None, :, None]
+    b2_danger = b2_danger_raw + _f32(params["belief.b_b2_danger"])[None, :, None]
+    return b1_logits, b1_probs, b2_wait, b2_danger
+
+
 def _fn_accepts_kwarg(fn: Any, name: str) -> bool:
     fn_target = getattr(fn, "func", fn)
     code_obj = getattr(fn_target, "__code__", None)
@@ -1825,24 +2076,29 @@ def forward_model(
                     custom_gather_fn=ops.get("edit_scorer_gather"),
                 )
 
-        # 5. Zero-copy enc_sb ValueHead (ZERO [B, 39, W] materialization!)
+        # 5. Zero-copy enc_sb ValueHead (single-HBM-read PMA-4 + fused K=16 VJP!)
         rank4_logits = None
         hlgauss_logits = None
         if not skip_value_head:
-            rank4_logits, hlgauss_logits = value_head_forward_sb(params, cfg, enc_sb, orig_B)
+            rank4_logits, hlgauss_logits = value_head_forward_sb(
+                params, cfg, enc_sb, orig_B, use_pallas=True
+            )
 
-        # 6. BeliefHeads (Actor training ONLY — Critic, Sweep, Rollout, Forks, Eval NEVER unpack [B, 39, W]!)
+        # 6. Zero-copy enc_sb BeliefHeads (ZERO [B, 39, W] unpack in Actor training!)
         b1_logits = None
         b1_probs = None
         b2_wait_logits = None
         b2_danger_logits = None
         run_belief_heads = (not cfg.is_priv_qcritic) and (not skip_belief_heads)
         if run_belief_heads:
-            b1_logits, b1_probs, b2_wait_logits, b2_danger_logits = belief_heads_forward(
+            b1_logits, b1_probs, b2_wait_logits, b2_danger_logits = belief_heads_forward_sb(
                 params,
-                _get_enc_b39(),
+                enc_sb,
+                orig_B,
+                cfg,
                 cd1_row_sums=cd1_row_sums,
                 cd1_col_sums=cd1_col_sums,
+                use_pallas=True,
             )
 
         return ModelOutputs(

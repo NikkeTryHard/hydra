@@ -544,9 +544,10 @@ def main() -> None:
             resumed_trainer_state = ts_d.get("trainer_state")
             resumed_league_paths = list(ts_d.get("league_ckpt_paths", []))
             if "jax_rng_key_u32" in ts_d and len(ts_d["jax_rng_key_u32"]) == 2:
-                resumed_rng_key = jax.device_put(
-                    jnp.asarray(ts_d["jax_rng_key_u32"], dtype=jnp.uint32), dev
-                )
+                raw_k = jnp.asarray(ts_d["jax_rng_key_u32"], dtype=jnp.uint32)
+                if hasattr(jax.random, "wrap_key_data"):
+                    raw_k = jax.random.wrap_key_data(raw_k)
+                resumed_rng_key = jax.device_put(raw_k, dev)
         for cand_attr, fname in (
             ("actor_latest", "actor.latest.safetensors"),
             ("privq_latest", "privq.latest.safetensors"),
@@ -791,7 +792,15 @@ def main() -> None:
             (bundle_dir / "actor_opt.safetensors", a_opt_np, opt_meta),
             (bundle_dir / "privq_opt.safetensors", q_opt_np, opt_meta),
         ]
-        rng_u32 = [int(x) for x in np.asarray(jax.device_get(state.rng_key), dtype=np.uint32).reshape(-1).tolist()]
+        rng_raw = (
+            jax.random.key_data(state.rng_key)
+            if hasattr(jax.random, "key_data")
+            and jax.dtypes.issubdtype(state.rng_key.dtype, jax.dtypes.prng_key)
+            else state.rng_key
+        )
+        rng_u32 = [
+            int(x) for x in np.asarray(jax.device_get(rng_raw), dtype=np.uint32).reshape(-1).tolist()
+        ]
         ts_dict = {
             "gen": int(cur_gen),
             "total_decisions": int(total_decs),

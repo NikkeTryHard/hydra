@@ -28,6 +28,7 @@ Wave-7 TPU v6e hardware upgrades over Wave-5/6:
 
 from __future__ import annotations
 
+import math
 from functools import partial
 
 import jax
@@ -35,6 +36,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from ..config import BELIEF_RANK, RED5_FACES, SEQ_LEN
 from . import make_tpu_compiler_params, pl, pltpu
 
 _LOG2E = 1.4426950408889634
@@ -1017,3 +1019,1108 @@ def make_attn_s39_packed_op(edge_type_39: np.ndarray, *, interpret: bool = False
         return unpack_games_3_3d(y_sb, n_sb, B)
 
     return _op
+
+
+def _choose_head_sb_tile(n_sb: int) -> int:
+    """Pick largest superblock tile in (8, 6, 4, 2, 1) cleanly dividing `n_sb` (zero HBM pad)."""
+    for cand in (8, 6, 4, 2, 1):
+        if n_sb % cand == 0:
+            return cand
+    return 1
+
+
+def _build_pma4_valid_16x128() -> np.ndarray:
+    """Static [16, 128] FP32 mask: 3 games x 4 PMA seeds on [0:39, 39:78, 78:117], 4 zero rows."""
+    valid = np.zeros((16, 128), dtype=np.float32)
+    for g in range(3):
+        o = g * SEQ_LEN
+        valid[g * 4 : (g + 1) * 4, o : o + SEQ_LEN] = 1.0
+    return valid
+
+
+_PMA4_VALID_16X128_NP = _build_pma4_valid_16x128()
+
+
+def _pma4_sb_fwd_pallas(
+    enc_2d: jax.Array,       # [n_sb * 128, W] bf16
+    seeds_16w: jax.Array,    # [16, W] bf16 (3x tiled [4, W] + 4 zero rows)
+    valid_16x128: jax.Array, # [16, 128] f32
+    *,
+    n_sb: int,
+    sb_tile: int,
+    inv_sqrt_w: float,
+    interpret: bool = False,
+) -> jax.Array:
+    """Single-pass HBM-read PMA-4 forward directly on 3-game packed `enc_sb [n_sb, 128, W]`."""
+    W = enc_2d.shape[1]
+    n_tiles = n_sb // sb_tile
+    m_tile = sb_tile * 128
+
+    def _fwd_kernel(enc_ref, seeds_ref, valid_ref, out_ref):
+        seeds_16 = seeds_ref[...]
+        valid_16 = valid_ref[...]
+        is_val = valid_16 > 0.0
+        neg_inf = jnp.full((16, 128), -1.0e9, dtype=jnp.float32)
+        if sb_tile % 2 == 0:
+            for p in range(sb_tile // 2):
+                s0 = 2 * p
+                r0 = s0 * 128
+                enc_2 = enc_ref[r0 : r0 + 256, :]
+                z_2 = (
+                    lax.dot_general(
+                        seeds_16, enc_2, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                    )
+                    * inv_sqrt_w
+                )
+                for sub_i in range(2):
+                    enc_s = enc_2[sub_i * 128 : (sub_i + 1) * 128, :]
+                    z_s = z_2[:, sub_i * 128 : (sub_i + 1) * 128]
+                    z_m = jnp.where(is_val, z_s, neg_inf)
+                    mx = jnp.max(z_m, axis=1, keepdims=True)
+                    e = jnp.exp(z_m - mx) * valid_16
+                    inv_s = lax.reciprocal(jnp.maximum(jnp.sum(e, axis=1, keepdims=True), 1.0e-30))
+                    alpha_bf = (e * inv_s).astype(jnp.bfloat16)
+                    out_ref[s0 + sub_i, :, :] = lax.dot_general(
+                        alpha_bf, enc_s, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+                    ).astype(jnp.bfloat16)
+        else:
+            for s in range(sb_tile):
+                r0 = s * 128
+                enc_s = enc_ref[r0 : r0 + 128, :]
+                z_s = (
+                    lax.dot_general(
+                        seeds_16, enc_s, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                    )
+                    * inv_sqrt_w
+                )
+                z_m = jnp.where(is_val, z_s, neg_inf)
+                mx = jnp.max(z_m, axis=1, keepdims=True)
+                e = jnp.exp(z_m - mx) * valid_16
+                inv_s = lax.reciprocal(jnp.maximum(jnp.sum(e, axis=1, keepdims=True), 1.0e-30))
+                alpha_bf = (e * inv_s).astype(jnp.bfloat16)
+                out_ref[s, :, :] = lax.dot_general(
+                    alpha_bf, enc_s, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+                ).astype(jnp.bfloat16)
+
+    interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
+    return pl.pallas_call(
+        _fwd_kernel,
+        name="hydra_pma4_sb_fwd",
+        out_shape=jax.ShapeDtypeStruct((n_sb, 16, W), jnp.bfloat16),
+        grid=(n_tiles,),
+        in_specs=[
+            pl.BlockSpec((m_tile, W), lambda i: (i, 0)),
+            pl.BlockSpec((16, W), lambda i: (0, 0)),
+            pl.BlockSpec((16, 128), lambda i: (0, 0)),
+        ],
+        out_specs=pl.BlockSpec((sb_tile, 16, W), lambda i: (i, 0, 0)),
+        compiler_params=make_tpu_compiler_params(
+            ("parallel",), vmem_limit_mib=64, fuse_transposed_lhs=False, interpret=interpret
+        ),
+        interpret=interpret_arg,
+    )(enc_2d, seeds_16w, valid_16x128)
+
+
+def _pma4_sb_bwd_pallas(
+    enc_2d: jax.Array,       # [n_sb * 128, W] bf16
+    b16_in: jax.Array,       # [n_sb, 16, W] bf16 (rows 0..11 = d_pooled_sb, 12..15 = seeds)
+    seeds_16w: jax.Array,    # [16, W] bf16
+    valid_16x128: jax.Array, # [16, 128] f32
+    *,
+    n_sb: int,
+    sb_tile: int,
+    inv_sqrt_w: float,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Single-pass HBM-read PMA-4 backward producing `(alpha_16, dz_8, d_seeds_16)` with zero `[n_sb,128,W]` write."""
+    W = enc_2d.shape[1]
+    n_tiles = n_sb // sb_tile
+    m_tile = sb_tile * 128
+
+    def _bwd_kernel(
+        enc_ref,
+        dp_ref,
+        seeds_ref,
+        valid_ref,
+        alpha_out_ref,
+        dz8_out_ref,
+        dseeds_out_ref,
+        dseeds_acc,
+        dma_sem,
+    ):
+        pid = pl.program_id(0)
+
+        @pl.when(pid == 0)
+        def _init():
+            dseeds_acc[...] = jnp.zeros((16, W), dtype=jnp.float32)
+
+        seeds_16 = seeds_ref[...]
+        valid_16 = valid_ref[...]
+        is_val = valid_16 > 0.0
+        neg_inf = jnp.full((16, 128), -1.0e9, dtype=jnp.float32)
+
+        if sb_tile % 2 == 0:
+            for p in range(sb_tile // 2):
+                s0 = 2 * p
+                r0 = s0 * 128
+                enc_2 = enc_ref[r0 : r0 + 256, :]
+                z_2 = (
+                    lax.dot_general(
+                        seeds_16, enc_2, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                    )
+                    * inv_sqrt_w
+                )
+                dz_pair = []
+                for sub_i in range(2):
+                    s = s0 + sub_i
+                    enc_s = enc_2[sub_i * 128 : (sub_i + 1) * 128, :]
+                    z_s = z_2[:, sub_i * 128 : (sub_i + 1) * 128]
+                    z_m = jnp.where(is_val, z_s, neg_inf)
+                    mx = jnp.max(z_m, axis=1, keepdims=True)
+                    e = jnp.exp(z_m - mx) * valid_16
+                    inv_s = lax.reciprocal(jnp.maximum(jnp.sum(e, axis=1, keepdims=True), 1.0e-30))
+                    alpha_f = e * inv_s
+                    alpha_out_ref[s, :, :] = alpha_f.astype(jnp.bfloat16)
+
+                    dp_s = dp_ref[s, :, :]
+                    d_alpha = lax.dot_general(
+                        dp_s, enc_s, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                    )
+                    dot_sm = jnp.sum(alpha_f * d_alpha, axis=1, keepdims=True)
+                    dz_16 = alpha_f * (d_alpha - dot_sm) * inv_sqrt_w
+                    dz8_out_ref[s, :, :] = (dz_16[0:8, :] + dz_16[8:16, :]).astype(jnp.bfloat16)
+                    dz_pair.append(dz_16.astype(jnp.bfloat16))
+
+                dz_2 = jnp.concatenate(dz_pair, axis=1)
+                dseeds_acc[...] = dseeds_acc[...] + lax.dot_general(
+                    dz_2, enc_2, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+                )
+        else:
+            for s in range(sb_tile):
+                r0 = s * 128
+                enc_s = enc_ref[r0 : r0 + 128, :]
+                z_s = (
+                    lax.dot_general(
+                        seeds_16, enc_s, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                    )
+                    * inv_sqrt_w
+                )
+                z_m = jnp.where(is_val, z_s, neg_inf)
+                mx = jnp.max(z_m, axis=1, keepdims=True)
+                e = jnp.exp(z_m - mx) * valid_16
+                inv_s = lax.reciprocal(jnp.maximum(jnp.sum(e, axis=1, keepdims=True), 1.0e-30))
+                alpha_f = e * inv_s
+                alpha_out_ref[s, :, :] = alpha_f.astype(jnp.bfloat16)
+
+                dp_s = dp_ref[s, :, :]
+                d_alpha = lax.dot_general(
+                    dp_s, enc_s, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                )
+                dot_sm = jnp.sum(alpha_f * d_alpha, axis=1, keepdims=True)
+                dz_16 = alpha_f * (d_alpha - dot_sm) * inv_sqrt_w
+                dz8_out_ref[s, :, :] = (dz_16[0:8, :] + dz_16[8:16, :]).astype(jnp.bfloat16)
+                dseeds_acc[...] = dseeds_acc[...] + lax.dot_general(
+                    dz_16.astype(jnp.bfloat16),
+                    enc_s,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+
+        @pl.when(pid == n_tiles - 1)
+        def _flush():
+            cp = pltpu.make_async_copy(dseeds_acc, dseeds_out_ref, dma_sem)
+            cp.start()
+            cp.wait()
+
+    interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
+    return pl.pallas_call(
+        _bwd_kernel,
+        name="hydra_pma4_sb_bwd",
+        out_shape=(
+            jax.ShapeDtypeStruct((n_sb, 16, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((n_sb, 8, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((16, W), jnp.float32),
+        ),
+        grid=(n_tiles,),
+        in_specs=[
+            pl.BlockSpec((m_tile, W), lambda i: (i, 0)),
+            pl.BlockSpec((sb_tile, 16, W), lambda i: (i, 0, 0)),
+            pl.BlockSpec((16, W), lambda i: (0, 0)),
+            pl.BlockSpec((16, 128), lambda i: (0, 0)),
+        ],
+        out_specs=(
+            pl.BlockSpec((sb_tile, 16, 128), lambda i: (i, 0, 0)),
+            pl.BlockSpec((sb_tile, 8, 128), lambda i: (i, 0, 0)),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ),
+        scratch_shapes=(
+            pltpu.VMEM((16, W), jnp.float32),
+            pltpu.SemaphoreType.DMA,
+        ),
+        compiler_params=make_tpu_compiler_params(
+            ("arbitrary",), vmem_limit_mib=64, fuse_transposed_lhs=False, interpret=interpret
+        ),
+        interpret=interpret_arg,
+    )(enc_2d, b16_in, seeds_16w, valid_16x128)
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2, 3))
+def _pma4_sb_pool_pallas_impl(
+    enc_sb: jax.Array,
+    seeds: jax.Array,
+    orig_B: int,
+    interpret: bool,
+) -> jax.Array:
+    n_sb, s_sb, W = enc_sb.shape
+    assert s_sb == 128 and W % 128 == 0
+    sb_tile = _choose_head_sb_tile(n_sb)
+    inv_sqrt_w = 1.0 / math.sqrt(float(W))
+    enc_2d = enc_sb.astype(jnp.bfloat16).reshape(n_sb * 128, W)
+    seeds_bf = seeds.astype(jnp.bfloat16)
+    seeds_16w = jnp.concatenate(
+        [seeds_bf, seeds_bf, seeds_bf, jnp.zeros((4, W), dtype=jnp.bfloat16)], axis=0
+    )
+    valid_16 = jnp.asarray(_PMA4_VALID_16X128_NP, dtype=jnp.float32)
+    pooled_16 = _pma4_sb_fwd_pallas(
+        enc_2d,
+        seeds_16w,
+        valid_16,
+        n_sb=n_sb,
+        sb_tile=sb_tile,
+        inv_sqrt_w=inv_sqrt_w,
+        interpret=interpret,
+    )
+    return pooled_16[:, :12, :].reshape(n_sb * 3, 4 * W)[:orig_B, :]
+
+
+def _pma4_sb_pool_pallas_fwd(enc_sb: jax.Array, seeds: jax.Array, orig_B: int, interpret: bool):
+    n_sb, s_sb, W = enc_sb.shape
+    assert s_sb == 128 and W % 128 == 0
+    sb_tile = _choose_head_sb_tile(n_sb)
+    inv_sqrt_w = 1.0 / math.sqrt(float(W))
+    enc_2d = enc_sb.astype(jnp.bfloat16).reshape(n_sb * 128, W)
+    seeds_bf = seeds.astype(jnp.bfloat16)
+    seeds_16w = jnp.concatenate(
+        [seeds_bf, seeds_bf, seeds_bf, jnp.zeros((4, W), dtype=jnp.bfloat16)], axis=0
+    )
+    valid_16 = jnp.asarray(_PMA4_VALID_16X128_NP, dtype=jnp.float32)
+    pooled_16 = _pma4_sb_fwd_pallas(
+        enc_2d,
+        seeds_16w,
+        valid_16,
+        n_sb=n_sb,
+        sb_tile=sb_tile,
+        inv_sqrt_w=inv_sqrt_w,
+        interpret=interpret,
+    )
+    out = pooled_16[:, :12, :].reshape(n_sb * 3, 4 * W)[:orig_B, :]
+    res = (
+        enc_2d,
+        seeds_bf,
+        seeds_16w,
+        jnp.empty((0,), dtype=enc_sb.dtype),
+        jnp.empty((0,), dtype=seeds.dtype),
+    )
+    return out, res
+
+
+def _pma4_sb_pool_pallas_bwd(orig_B: int, interpret: bool, res, g_pooled: jax.Array):
+    enc_2d, seeds_bf, seeds_16w, enc_dt, seeds_dt = res
+    W = enc_2d.shape[1]
+    n_sb = enc_2d.shape[0] // 128
+    sb_tile = _choose_head_sb_tile(n_sb)
+    inv_sqrt_w = 1.0 / math.sqrt(float(W))
+
+    pad_b = n_sb * 3 - orig_B
+    gp_3 = jnp.pad(g_pooled, ((0, pad_b), (0, 0))) if pad_b > 0 else g_pooled
+    dp_12 = gp_3.reshape(n_sb, 12, W).astype(jnp.bfloat16)
+    # Pack [dp_12; seeds_bf] ONCE into B_16 [n_sb, 16, W] bf16 and reuse across both
+    # `_pma4_sb_bwd_pallas` (rows 12..15 masked to 0 by valid_16) and the single K=16 d_enc dot!
+    b_16 = jnp.concatenate(
+        [dp_12, jnp.broadcast_to(seeds_bf[None, :, :], (n_sb, 4, W))], axis=1
+    )
+    valid_16 = jnp.asarray(_PMA4_VALID_16X128_NP, dtype=jnp.float32)
+    alpha_16, dz_8, d_seeds_16 = _pma4_sb_bwd_pallas(
+        enc_2d,
+        b_16,
+        seeds_16w,
+        valid_16,
+        n_sb=n_sb,
+        sb_tile=sb_tile,
+        inv_sqrt_w=inv_sqrt_w,
+        interpret=interpret,
+    )
+    d_seeds = (d_seeds_16[0:4, :] + d_seeds_16[4:8, :] + d_seeds_16[8:12, :]).astype(seeds_dt.dtype)
+    # Single batched K=16 dot combines alpha^T @ dp_12 + dz^T @ seeds so XLA fuses it directly
+    # into `add(d_enc_edit, d_enc_pma)` with ZERO standalone d_enc_z HBM write/read!
+    dz_4 = dz_8[:, 0:4, :] + dz_8[:, 4:8, :]
+    a_16 = jnp.concatenate([alpha_16[:, 0:12, :], dz_4], axis=1)
+    d_enc_sb = lax.dot_general(
+        a_16, b_16, (((1,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32
+    ).astype(enc_dt.dtype)
+    return d_enc_sb, d_seeds
+
+
+_pma4_sb_pool_pallas_impl.defvjp(_pma4_sb_pool_pallas_fwd, _pma4_sb_pool_pallas_bwd)
+
+
+def pma4_sb_pool_pallas(
+    enc_sb: jax.Array,
+    seeds: jax.Array,
+    orig_B: int,
+    *,
+    interpret: bool = False,
+) -> jax.Array:
+    """Single-HBM-read PMA-4 pooling `[n_sb, 128, W] -> [orig_B, 4*W]` BF16 with fused K=16 VJP."""
+    return _pma4_sb_pool_pallas_impl(enc_sb, seeds, int(orig_B), bool(interpret))
+
+
+def _build_belief_sb_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build static 8x128-aligned binary selection tables for packed 3-game BeliefHeads."""
+    g_zr = np.zeros((40, 128), dtype=np.float32)
+    s_r5_t = np.zeros((24, 128), dtype=np.float32)
+    tile_mask = np.zeros((128, 128), dtype=np.float32)
+    for g in range(3):
+        o = g * SEQ_LEN
+        tile_mask[o : o + 34, :] = 1.0
+        for z in range(4):
+            g_zr[g * 4 + z, o + 35 + z] = 1.0
+        for r_idx, face in enumerate(RED5_FACES):
+            g_zr[16 + r_idx * 8 + g, o + face] = 1.0
+            s_r5_t[r_idx * 8 + g, o + 34 + r_idx] = 1.0
+    return g_zr, s_r5_t, tile_mask
+
+
+_BELIEF_G_ZR_NP, _BELIEF_S_R5_T_NP, _BELIEF_TILE_MASK_NP = _build_belief_sb_tables()
+
+
+def _belief_sb_fwd_pallas(
+    enc_2d: jax.Array,        # [n_sb * 128, W] bf16
+    w_b1_tile: jax.Array,     # [128, W] bf16
+    w_b2_8w: jax.Array,       # [8, W] bf16
+    w_b1_seat: jax.Array,     # [128, W] bf16
+    w_r5_0: jax.Array,        # [128, W] bf16
+    w_r5_1: jax.Array,        # [128, W] bf16
+    w_r5_2: jax.Array,        # [128, W] bf16
+    g_zr: jax.Array,          # [40, 128] bf16
+    s_r5_t: jax.Array,        # [24, 128] bf16
+    tile_mask: jax.Array,     # [128, 128] f32
+    *,
+    n_sb: int,
+    sb_tile: int,
+    inv_sqrt_r: float,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Single-HBM-read fused BeliefHeads forward directly on packed `enc_sb [n_sb, 128, W]`."""
+    W = enc_2d.shape[1]
+    n_tiles = n_sb // sb_tile
+    m_tile = sb_tile * 128
+
+    def _fwd_kernel(
+        enc_ref,
+        wt_ref,
+        wb2_ref,
+        ws_ref,
+        wr0_ref,
+        wr1_ref,
+        wr2_ref,
+        gzr_ref,
+        sr5t_ref,
+        tmask_ref,
+        b1_out_ref,
+        b2_out_ref,
+        b1_t_buf,
+        zones_buf,
+        r5_0_buf,
+        r5_1_buf,
+        r5_2_buf,
+        b1_seat_buf,
+        b1_r5_0_buf,
+        b1_r5_1_buf,
+        b1_r5_2_buf,
+    ):
+        wt = wt_ref[...]
+        wb2 = wb2_ref[...]
+        ws = ws_ref[...]
+        wr0 = wr0_ref[...]
+        wr1 = wr1_ref[...]
+        wr2 = wr2_ref[...]
+        gzr = gzr_ref[...]
+        sr5t = sr5t_ref[...]
+        tmask_b = tmask_ref[...] > 0.0
+
+        # 1. Tile B1 + B2 projections in full 256-row MXU tiles (reads enc_ref ONCE from VMEM!)
+        if sb_tile % 2 == 0:
+            for p in range(sb_tile // 2):
+                r0 = p * 256
+                enc_2 = enc_ref[r0 : r0 + 256, :]
+                b1_t_buf[r0 : r0 + 256, :] = lax.dot_general(
+                    enc_2, wt, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                ).astype(jnp.bfloat16)
+                b2_2 = lax.dot_general(
+                    wb2, enc_2, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                )
+                b2_out_ref[2 * p, :, :] = b2_2[:, 0:128]
+                b2_out_ref[2 * p + 1, :, :] = b2_2[:, 128:256]
+        else:
+            for s in range(sb_tile):
+                r0 = s * 128
+                enc_s = enc_ref[r0 : r0 + 128, :]
+                b1_t_buf[r0 : r0 + 128, :] = lax.dot_general(
+                    enc_s, wt, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                ).astype(jnp.bfloat16)
+                b2_out_ref[s, :, :] = lax.dot_general(
+                    wb2, enc_s, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                )
+
+        # 2. Extract 12 zone + 9 red5 tokens per superblock via static binary G_zr [40, 128]
+        for s in range(sb_tile):
+            r0 = s * 128
+            zr_40 = lax.dot_general(
+                gzr, enc_ref[r0 : r0 + 128, :], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+            zones_buf[s * 16 : (s + 1) * 16, :] = zr_40[0:16, :]
+            r5_0_buf[s * 8 : (s + 1) * 8, :] = zr_40[16:24, :]
+            r5_1_buf[s * 8 : (s + 1) * 8, :] = zr_40[24:32, :]
+            r5_2_buf[s * 8 : (s + 1) * 8, :] = zr_40[32:40, :]
+
+        # 3. Batched zone + red5 rank-128 projections across entire tile
+        b1_seat_buf[...] = lax.dot_general(
+            zones_buf[...], ws, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+        b1_r5_0_buf[...] = lax.dot_general(
+            r5_0_buf[...], wr0, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+        b1_r5_1_buf[...] = lax.dot_general(
+            r5_1_buf[...], wr1, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+        b1_r5_2_buf[...] = lax.dot_general(
+            r5_2_buf[...], wr2, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+
+        # 4. Place red5 into contiguous slots (34..36, 73..75, 112..114) and run bilinear B1 dot
+        for s in range(sb_tile):
+            r0 = s * 128
+            r5_24 = jnp.concatenate(
+                [
+                    b1_r5_0_buf[s * 8 : (s + 1) * 8, :],
+                    b1_r5_1_buf[s * 8 : (s + 1) * 8, :],
+                    b1_r5_2_buf[s * 8 : (s + 1) * 8, :],
+                ],
+                axis=0,
+            )
+            r5_placed = lax.dot_general(
+                sr5t, r5_24, (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+            b1_tile_128 = jnp.where(tmask_b, b1_t_buf[r0 : r0 + 128, :], r5_placed)
+            b1_seat_s = b1_seat_buf[s * 16 : (s + 1) * 16, :]
+            b1_out_ref[s, :, :] = (
+                lax.dot_general(
+                    b1_seat_s, b1_tile_128, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                )
+                * inv_sqrt_r
+            )
+
+    scratch = (
+        pltpu.VMEM((m_tile, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 16, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 16, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, 128), jnp.bfloat16),
+    )
+    interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
+    return pl.pallas_call(
+        _fwd_kernel,
+        name="hydra_belief_sb_fwd",
+        out_shape=(
+            jax.ShapeDtypeStruct((n_sb, 16, 128), jnp.float32),
+            jax.ShapeDtypeStruct((n_sb, 8, 128), jnp.float32),
+        ),
+        grid=(n_tiles,),
+        in_specs=[
+            pl.BlockSpec((m_tile, W), lambda i: (i, 0)),
+            pl.BlockSpec((128, W), lambda i: (0, 0)),
+            pl.BlockSpec((8, W), lambda i: (0, 0)),
+            pl.BlockSpec((128, W), lambda i: (0, 0)),
+            pl.BlockSpec((128, W), lambda i: (0, 0)),
+            pl.BlockSpec((128, W), lambda i: (0, 0)),
+            pl.BlockSpec((128, W), lambda i: (0, 0)),
+            pl.BlockSpec((40, 128), lambda i: (0, 0)),
+            pl.BlockSpec((24, 128), lambda i: (0, 0)),
+            pl.BlockSpec((128, 128), lambda i: (0, 0)),
+        ],
+        out_specs=(
+            pl.BlockSpec((sb_tile, 16, 128), lambda i: (i, 0, 0)),
+            pl.BlockSpec((sb_tile, 8, 128), lambda i: (i, 0, 0)),
+        ),
+        scratch_shapes=scratch,
+        compiler_params=make_tpu_compiler_params(
+            ("parallel",), vmem_limit_mib=64, fuse_transposed_lhs=False, interpret=interpret
+        ),
+        interpret=interpret_arg,
+    )(enc_2d, w_b1_tile, w_b2_8w, w_b1_seat, w_r5_0, w_r5_1, w_r5_2, g_zr, s_r5_t, tile_mask)
+
+
+def _belief_sb_bwd_pallas(
+    enc_2d: jax.Array,        # [n_sb * 128, W] bf16
+    db1_16x128: jax.Array,    # [n_sb, 16, 128] bf16 (pre-scaled by 1/sqrt(128))
+    db2_8x128: jax.Array,     # [n_sb, 8, 128] bf16
+    w_b1_tile: jax.Array,     # [128, W] bf16
+    w_b2_8w: jax.Array,       # [8, W] bf16
+    w_b1_seat: jax.Array,     # [128, W] bf16
+    w_r5_0: jax.Array,        # [128, W] bf16
+    w_r5_1: jax.Array,        # [128, W] bf16
+    w_r5_2: jax.Array,        # [128, W] bf16
+    g_zr: jax.Array,          # [40, 128] bf16
+    s_r5_t: jax.Array,        # [24, 128] bf16
+    tile_mask: jax.Array,     # [128, 128] f32
+    *,
+    n_sb: int,
+    sb_tile: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Single-HBM-read/write fused BeliefHeads backward directly on packed `enc_sb [n_sb, 128, W]`."""
+    W = enc_2d.shape[1]
+    n_tiles = n_sb // sb_tile
+    m_tile = sb_tile * 128
+
+    def _bwd_kernel(
+        enc_ref,
+        db1_ref,
+        db2_ref,
+        wt_ref,
+        wb2_ref,
+        ws_ref,
+        wr0_ref,
+        wr1_ref,
+        wr2_ref,
+        gzr_ref,
+        sr5t_ref,
+        tmask_ref,
+        denc_out_ref,
+        dwt_out,
+        dwb2_out,
+        dws_out,
+        dwr0_out,
+        dwr1_out,
+        dwr2_out,
+        dwt_acc,
+        dwb2_acc,
+        dws_acc,
+        dwr0_acc,
+        dwr1_acc,
+        dwr2_acc,
+        b1_t_buf,
+        zones_buf,
+        r5_0_buf,
+        r5_1_buf,
+        r5_2_buf,
+        b1_seat_buf,
+        b1_r5_0_buf,
+        b1_r5_1_buf,
+        b1_r5_2_buf,
+        db1_t34_buf,
+        db1_seat_buf,
+        dr5_0_buf,
+        dr5_1_buf,
+        dr5_2_buf,
+        d_zones_buf,
+        d_r5_0_buf,
+        d_r5_1_buf,
+        d_r5_2_buf,
+        d_chunk_buf,
+        tmp_buf,
+        dma_sem,
+    ):
+        pid = pl.program_id(0)
+
+        @pl.when(pid == 0)
+        def _init():
+            dwt_acc[...] = jnp.zeros((128, W), dtype=jnp.float32)
+            dwb2_acc[...] = jnp.zeros((8, W), dtype=jnp.float32)
+            dws_acc[...] = jnp.zeros((128, W), dtype=jnp.float32)
+            dwr0_acc[...] = jnp.zeros((128, W), dtype=jnp.float32)
+            dwr1_acc[...] = jnp.zeros((128, W), dtype=jnp.float32)
+            dwr2_acc[...] = jnp.zeros((128, W), dtype=jnp.float32)
+
+        wt = wt_ref[...]
+        wb2 = wb2_ref[...]
+        ws = ws_ref[...]
+        wr0 = wr0_ref[...]
+        wr1 = wr1_ref[...]
+        wr2 = wr2_ref[...]
+        gzr = gzr_ref[...]
+        sr5t = sr5t_ref[...]
+        tmask_b = tmask_ref[...] > 0.0
+
+        # 1. Recompute tile/zone/red5 rank-128 activations in VMEM (zero saved HBM activations!)
+        if sb_tile % 2 == 0:
+            for p in range(sb_tile // 2):
+                r0 = p * 256
+                enc_2 = enc_ref[r0 : r0 + 256, :]
+                b1_t_buf[r0 : r0 + 256, :] = lax.dot_general(
+                    enc_2, wt, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                ).astype(jnp.bfloat16)
+        else:
+            for s in range(sb_tile):
+                r0 = s * 128
+                b1_t_buf[r0 : r0 + 128, :] = lax.dot_general(
+                    enc_ref[r0 : r0 + 128, :], wt, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+                ).astype(jnp.bfloat16)
+
+        for s in range(sb_tile):
+            r0 = s * 128
+            enc_s = enc_ref[r0 : r0 + 128, :]
+            zr_40 = lax.dot_general(
+                gzr, enc_s, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+            zones_buf[s * 16 : (s + 1) * 16, :] = zr_40[0:16, :]
+            r5_0_buf[s * 8 : (s + 1) * 8, :] = zr_40[16:24, :]
+            r5_1_buf[s * 8 : (s + 1) * 8, :] = zr_40[24:32, :]
+            r5_2_buf[s * 8 : (s + 1) * 8, :] = zr_40[32:40, :]
+
+            # Accumulate dw_b2_8w while enc_s is live (peak 6 VREGs)
+            dwb2_acc[...] = dwb2_acc[...] + lax.dot_general(
+                db2_ref[s, :, :], enc_s, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            )
+
+        b1_seat_buf[...] = lax.dot_general(
+            zones_buf[...], ws, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+        b1_r5_0_buf[...] = lax.dot_general(
+            r5_0_buf[...], wr0, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+        b1_r5_1_buf[...] = lax.dot_general(
+            r5_1_buf[...], wr1, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+        b1_r5_2_buf[...] = lax.dot_general(
+            r5_2_buf[...], wr2, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+
+        # 2. Bilinear B1 backward per superblock -> split into d_b1_t34, d_b1_seat, d_r5_0/1/2
+        z128_bf = jnp.zeros((128, 128), dtype=jnp.bfloat16)
+        for s in range(sb_tile):
+            r0 = s * 128
+            r5_24 = jnp.concatenate(
+                [
+                    b1_r5_0_buf[s * 8 : (s + 1) * 8, :],
+                    b1_r5_1_buf[s * 8 : (s + 1) * 8, :],
+                    b1_r5_2_buf[s * 8 : (s + 1) * 8, :],
+                ],
+                axis=0,
+            )
+            r5_placed = lax.dot_general(
+                sr5t, r5_24, (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+            b1_tile_128 = jnp.where(tmask_b, b1_t_buf[r0 : r0 + 128, :], r5_placed)
+            b1_seat_s = b1_seat_buf[s * 16 : (s + 1) * 16, :]
+            db1_s = db1_ref[s, :, :]
+
+            db1_seat_buf[s * 16 : (s + 1) * 16, :] = lax.dot_general(
+                db1_s, b1_tile_128, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+            db1_tile_bf = lax.dot_general(
+                db1_s, b1_seat_s, (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+            dr5_24 = lax.dot_general(
+                sr5t, db1_tile_bf, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            ).astype(jnp.bfloat16)
+            dr5_0_buf[s * 8 : (s + 1) * 8, :] = dr5_24[0:8, :]
+            dr5_1_buf[s * 8 : (s + 1) * 8, :] = dr5_24[8:16, :]
+            dr5_2_buf[s * 8 : (s + 1) * 8, :] = dr5_24[16:24, :]
+            db1_t34_buf[r0 : r0 + 128, :] = jnp.where(tmask_b, db1_tile_bf, z128_bf)
+
+        # 3. Zero-spill 128-col chunked weight gradient accumulations (peak <= 16 VREGs!)
+        for c in range(0, W, 128):
+            tmp_buf[...] = lax.dot_general(
+                db1_t34_buf[...], enc_ref[:, c : c + 128], (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            )
+            dwt_acc[0:64, c : c + 128] = dwt_acc[0:64, c : c + 128] + tmp_buf[0:64, :]
+            dwt_acc[64:128, c : c + 128] = dwt_acc[64:128, c : c + 128] + tmp_buf[64:128, :]
+
+            tmp_buf[...] = lax.dot_general(
+                db1_seat_buf[...], zones_buf[:, c : c + 128], (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            )
+            dws_acc[0:64, c : c + 128] = dws_acc[0:64, c : c + 128] + tmp_buf[0:64, :]
+            dws_acc[64:128, c : c + 128] = dws_acc[64:128, c : c + 128] + tmp_buf[64:128, :]
+
+            tmp_buf[...] = lax.dot_general(
+                dr5_0_buf[...], r5_0_buf[:, c : c + 128], (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            )
+            dwr0_acc[0:64, c : c + 128] = dwr0_acc[0:64, c : c + 128] + tmp_buf[0:64, :]
+            dwr0_acc[64:128, c : c + 128] = dwr0_acc[64:128, c : c + 128] + tmp_buf[64:128, :]
+
+            tmp_buf[...] = lax.dot_general(
+                dr5_1_buf[...], r5_1_buf[:, c : c + 128], (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            )
+            dwr1_acc[0:64, c : c + 128] = dwr1_acc[0:64, c : c + 128] + tmp_buf[0:64, :]
+            dwr1_acc[64:128, c : c + 128] = dwr1_acc[64:128, c : c + 128] + tmp_buf[64:128, :]
+
+            tmp_buf[...] = lax.dot_general(
+                dr5_2_buf[...], r5_2_buf[:, c : c + 128], (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            )
+            dwr2_acc[0:64, c : c + 128] = dwr2_acc[0:64, c : c + 128] + tmp_buf[0:64, :]
+            dwr2_acc[64:128, c : c + 128] = dwr2_acc[64:128, c : c + 128] + tmp_buf[64:128, :]
+
+        # 4. Batched zone + red5 backprop -> [sb_tile * 16/8, W] bf16
+        d_zones_buf[...] = lax.dot_general(
+            db1_seat_buf[...], ws, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+        d_r5_0_buf[...] = lax.dot_general(
+            dr5_0_buf[...], wr0, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+        d_r5_1_buf[...] = lax.dot_general(
+            dr5_1_buf[...], wr1, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+        d_r5_2_buf[...] = lax.dot_general(
+            dr5_2_buf[...], wr2, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        ).astype(jnp.bfloat16)
+
+        # 5. Assemble d_enc_sb [m_tile, W] bf16 in 128-col zero-spill chunks (SINGLE HBM write!)
+        for s in range(sb_tile):
+            r0 = s * 128
+            db1_t34_s = db1_t34_buf[r0 : r0 + 128, :]
+            db2_s = db2_ref[s, :, :]
+            d_zr_40 = jnp.concatenate(
+                [
+                    d_zones_buf[s * 16 : (s + 1) * 16, :],
+                    d_r5_0_buf[s * 8 : (s + 1) * 8, :],
+                    d_r5_1_buf[s * 8 : (s + 1) * 8, :],
+                    d_r5_2_buf[s * 8 : (s + 1) * 8, :],
+                ],
+                axis=0,
+            )
+            for c in range(0, W, 128):
+                d_chunk_buf[...] = lax.dot_general(
+                    db1_t34_s, wt[:, c : c + 128], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+                )
+                tmp_buf[...] = lax.dot_general(
+                    db2_s, wb2[:, c : c + 128], (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+                )
+                d_chunk_buf[0:64, :] = d_chunk_buf[0:64, :] + tmp_buf[0:64, :]
+                d_chunk_buf[64:128, :] = d_chunk_buf[64:128, :] + tmp_buf[64:128, :]
+                tmp_buf[...] = lax.dot_general(
+                    gzr, d_zr_40[:, c : c + 128], (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+                )
+                denc_out_ref[r0 : r0 + 64, c : c + 128] = (d_chunk_buf[0:64, :] + tmp_buf[0:64, :]).astype(
+                    jnp.bfloat16
+                )
+                denc_out_ref[r0 + 64 : r0 + 128, c : c + 128] = (
+                    d_chunk_buf[64:128, :] + tmp_buf[64:128, :]
+                ).astype(jnp.bfloat16)
+
+        @pl.when(pid == n_tiles - 1)
+        def _flush():
+            pairs = (
+                (dwt_acc, dwt_out),
+                (dwb2_acc, dwb2_out),
+                (dws_acc, dws_out),
+                (dwr0_acc, dwr0_out),
+                (dwr1_acc, dwr1_out),
+                (dwr2_acc, dwr2_out),
+            )
+            cps = [pltpu.make_async_copy(src_r, dst_r, dma_sem.at[idx]) for idx, (src_r, dst_r) in enumerate(pairs)]
+            for cp in cps:
+                cp.start()
+            for cp in cps:
+                cp.wait()
+
+    scratch = (
+        pltpu.VMEM((128, W), jnp.float32),
+        pltpu.VMEM((8, W), jnp.float32),
+        pltpu.VMEM((128, W), jnp.float32),
+        pltpu.VMEM((128, W), jnp.float32),
+        pltpu.VMEM((128, W), jnp.float32),
+        pltpu.VMEM((128, W), jnp.float32),
+        pltpu.VMEM((m_tile, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 16, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 16, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, 128), jnp.bfloat16),
+        pltpu.VMEM((m_tile, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 16, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, 128), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 16, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, W), jnp.bfloat16),
+        pltpu.VMEM((sb_tile * 8, W), jnp.bfloat16),
+        pltpu.VMEM((128, 128), jnp.float32),
+        pltpu.VMEM((128, 128), jnp.float32),
+        pltpu.SemaphoreType.DMA((6,)),
+    )
+    interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
+    return pl.pallas_call(
+        _bwd_kernel,
+        name="hydra_belief_sb_bwd",
+        out_shape=(
+            jax.ShapeDtypeStruct((n_sb * 128, W), jnp.bfloat16),
+            jax.ShapeDtypeStruct((128, W), jnp.float32),
+            jax.ShapeDtypeStruct((8, W), jnp.float32),
+            jax.ShapeDtypeStruct((128, W), jnp.float32),
+            jax.ShapeDtypeStruct((128, W), jnp.float32),
+            jax.ShapeDtypeStruct((128, W), jnp.float32),
+            jax.ShapeDtypeStruct((128, W), jnp.float32),
+        ),
+        grid=(n_tiles,),
+        in_specs=[
+            pl.BlockSpec((m_tile, W), lambda i: (i, 0)),
+            pl.BlockSpec((sb_tile, 16, 128), lambda i: (i, 0, 0)),
+            pl.BlockSpec((sb_tile, 8, 128), lambda i: (i, 0, 0)),
+            pl.BlockSpec((128, W), lambda i: (0, 0)),
+            pl.BlockSpec((8, W), lambda i: (0, 0)),
+            pl.BlockSpec((128, W), lambda i: (0, 0)),
+            pl.BlockSpec((128, W), lambda i: (0, 0)),
+            pl.BlockSpec((128, W), lambda i: (0, 0)),
+            pl.BlockSpec((128, W), lambda i: (0, 0)),
+            pl.BlockSpec((40, 128), lambda i: (0, 0)),
+            pl.BlockSpec((24, 128), lambda i: (0, 0)),
+            pl.BlockSpec((128, 128), lambda i: (0, 0)),
+        ],
+        out_specs=(
+            pl.BlockSpec((m_tile, W), lambda i: (i, 0)),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.HBM),
+        ),
+        scratch_shapes=scratch,
+        compiler_params=make_tpu_compiler_params(
+            ("arbitrary",), vmem_limit_mib=64, fuse_transposed_lhs=False, interpret=interpret
+        ),
+        interpret=interpret_arg,
+    )(
+        enc_2d,
+        db1_16x128,
+        db2_8x128,
+        w_b1_tile,
+        w_b2_8w,
+        w_b1_seat,
+        w_r5_0,
+        w_r5_1,
+        w_r5_2,
+        g_zr,
+        s_r5_t,
+        tile_mask,
+    )
+
+
+def _unpack_belief_sb_outputs(
+    b1_16x128: jax.Array, b2_8x128: jax.Array, n_sb: int, orig_B: int
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    b1_g0 = b1_16x128[:, 0:4, 0:37]
+    b1_g1 = b1_16x128[:, 4:8, 39:76]
+    b1_g2 = b1_16x128[:, 8:12, 78:115]
+    b1_raw = jnp.stack([b1_g0, b1_g1, b1_g2], axis=1).reshape(n_sb * 3, 4, 37)[:orig_B]
+
+    b2_6 = jnp.swapaxes(
+        b2_8x128[:, 0:6, : 3 * SEQ_LEN].reshape(n_sb, 6, 3, SEQ_LEN)[:, :, :, :34], 1, 2
+    ).reshape(n_sb * 3, 6, 34)[:orig_B]
+    return b1_raw, b2_6[:, 0:3, :], b2_6[:, 3:6, :]
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8))
+def _belief_sb_proj_pallas_impl(
+    enc_sb: jax.Array,
+    w_b1_tile: jax.Array,
+    w_b2_wait: jax.Array,
+    w_b2_danger: jax.Array,
+    w_b1_seat: jax.Array,
+    w_b1_red5: jax.Array,
+    orig_B: int,
+    interpret: bool,
+    wr5_is_3d: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    del wr5_is_3d
+    n_sb, s_sb, W = enc_sb.shape
+    assert s_sb == 128 and W % 128 == 0 and BELIEF_RANK == 128
+    sb_tile = _choose_head_sb_tile(n_sb)
+    inv_sqrt_r = 1.0 / math.sqrt(float(BELIEF_RANK))
+
+    enc_2d = enc_sb.astype(jnp.bfloat16).reshape(n_sb * 128, W)
+    wt = w_b1_tile.astype(jnp.bfloat16)
+    wb2 = jnp.concatenate(
+        [w_b2_wait.astype(jnp.bfloat16), w_b2_danger.astype(jnp.bfloat16), jnp.zeros((2, W), dtype=jnp.bfloat16)],
+        axis=0,
+    )
+    ws = w_b1_seat.astype(jnp.bfloat16)
+    wr5 = w_b1_red5.astype(jnp.bfloat16).reshape(3, BELIEF_RANK, W)
+    g_zr = jnp.asarray(_BELIEF_G_ZR_NP, dtype=jnp.bfloat16)
+    s_r5_t = jnp.asarray(_BELIEF_S_R5_T_NP, dtype=jnp.bfloat16)
+    tile_mask = jnp.asarray(_BELIEF_TILE_MASK_NP, dtype=jnp.float32)
+
+    b1_16, b2_8 = _belief_sb_fwd_pallas(
+        enc_2d,
+        wt,
+        wb2,
+        ws,
+        wr5[0],
+        wr5[1],
+        wr5[2],
+        g_zr,
+        s_r5_t,
+        tile_mask,
+        n_sb=n_sb,
+        sb_tile=sb_tile,
+        inv_sqrt_r=inv_sqrt_r,
+        interpret=interpret,
+    )
+    return _unpack_belief_sb_outputs(b1_16, b2_8, n_sb, orig_B)
+
+
+def _belief_sb_proj_pallas_fwd(
+    enc_sb: jax.Array,
+    w_b1_tile: jax.Array,
+    w_b2_wait: jax.Array,
+    w_b2_danger: jax.Array,
+    w_b1_seat: jax.Array,
+    w_b1_red5: jax.Array,
+    orig_B: int,
+    interpret: bool,
+    wr5_is_3d: bool,
+):
+    del wr5_is_3d
+    n_sb, s_sb, W = enc_sb.shape
+    assert s_sb == 128 and W % 128 == 0 and BELIEF_RANK == 128
+    sb_tile = _choose_head_sb_tile(n_sb)
+    inv_sqrt_r = 1.0 / math.sqrt(float(BELIEF_RANK))
+
+    enc_2d = enc_sb.astype(jnp.bfloat16).reshape(n_sb * 128, W)
+    wt = w_b1_tile.astype(jnp.bfloat16)
+    wb2 = jnp.concatenate(
+        [w_b2_wait.astype(jnp.bfloat16), w_b2_danger.astype(jnp.bfloat16), jnp.zeros((2, W), dtype=jnp.bfloat16)],
+        axis=0,
+    )
+    ws = w_b1_seat.astype(jnp.bfloat16)
+    wr5 = w_b1_red5.astype(jnp.bfloat16).reshape(3, BELIEF_RANK, W)
+    g_zr = jnp.asarray(_BELIEF_G_ZR_NP, dtype=jnp.bfloat16)
+    s_r5_t = jnp.asarray(_BELIEF_S_R5_T_NP, dtype=jnp.bfloat16)
+    tile_mask = jnp.asarray(_BELIEF_TILE_MASK_NP, dtype=jnp.float32)
+
+    b1_16, b2_8 = _belief_sb_fwd_pallas(
+        enc_2d,
+        wt,
+        wb2,
+        ws,
+        wr5[0],
+        wr5[1],
+        wr5[2],
+        g_zr,
+        s_r5_t,
+        tile_mask,
+        n_sb=n_sb,
+        sb_tile=sb_tile,
+        inv_sqrt_r=inv_sqrt_r,
+        interpret=interpret,
+    )
+    outs = _unpack_belief_sb_outputs(b1_16, b2_8, n_sb, orig_B)
+    dt_carriers = (
+        jnp.empty((0,), dtype=enc_sb.dtype),
+        jnp.empty((0,), dtype=w_b1_tile.dtype),
+        jnp.empty((0,), dtype=w_b2_wait.dtype),
+        jnp.empty((0,), dtype=w_b2_danger.dtype),
+        jnp.empty((0,), dtype=w_b1_seat.dtype),
+        jnp.empty((0,), dtype=w_b1_red5.dtype),
+    )
+    return outs, (enc_2d, wt, wb2, ws, wr5, dt_carriers)
+
+
+def _belief_sb_proj_pallas_bwd(orig_B: int, interpret: bool, wr5_is_3d: bool, res, g_outs):
+    enc_2d, wt, wb2, ws, wr5, dt_carriers = res
+    dt_enc, dt_wt, dt_w2w, dt_w2d, dt_ws, dt_wr5 = dt_carriers
+    g_b1, g_b2w, g_b2d = g_outs
+    W = enc_2d.shape[1]
+    n_sb = enc_2d.shape[0] // 128
+    sb_tile = _choose_head_sb_tile(n_sb)
+    inv_sqrt_r = 1.0 / math.sqrt(float(BELIEF_RANK))
+
+    pad_b = n_sb * 3 - orig_B
+    gb1_s = g_b1.astype(jnp.float32) * inv_sqrt_r
+    gb1_3 = (jnp.pad(gb1_s, ((0, pad_b), (0, 0), (0, 0))) if pad_b > 0 else gb1_s).reshape(n_sb, 3, 4, 37)
+    db1_16 = jnp.concatenate(
+        [
+            jnp.pad(gb1_3[:, 0, :, :], ((0, 0), (0, 0), (0, 91))),
+            jnp.pad(gb1_3[:, 1, :, :], ((0, 0), (0, 0), (39, 52))),
+            jnp.pad(gb1_3[:, 2, :, :], ((0, 0), (0, 0), (78, 13))),
+            jnp.zeros((n_sb, 4, 128), dtype=jnp.float32),
+        ],
+        axis=1,
+    ).astype(jnp.bfloat16)
+
+    gb2w_3 = (jnp.pad(g_b2w, ((0, pad_b), (0, 0), (0, 0))) if pad_b > 0 else g_b2w).reshape(n_sb, 3, 3, 34)
+    gb2d_3 = (jnp.pad(g_b2d, ((0, pad_b), (0, 0), (0, 0))) if pad_b > 0 else g_b2d).reshape(n_sb, 3, 3, 34)
+    gb2_6 = jnp.swapaxes(jnp.concatenate([gb2w_3, gb2d_3], axis=2), 1, 2)
+    gb2_117 = jnp.pad(gb2_6, ((0, 0), (0, 0), (0, 0), (0, 5))).reshape(n_sb, 6, 3 * SEQ_LEN)
+    db2_8 = jnp.pad(gb2_117, ((0, 0), (0, 2), (0, 11))).astype(jnp.bfloat16)
+
+    g_zr = jnp.asarray(_BELIEF_G_ZR_NP, dtype=jnp.bfloat16)
+    s_r5_t = jnp.asarray(_BELIEF_S_R5_T_NP, dtype=jnp.bfloat16)
+    tile_mask = jnp.asarray(_BELIEF_TILE_MASK_NP, dtype=jnp.float32)
+
+    denc_2d, dwt, dwb2, dws, dwr0, dwr1, dwr2 = _belief_sb_bwd_pallas(
+        enc_2d,
+        db1_16,
+        db2_8,
+        wt,
+        wb2,
+        ws,
+        wr5[0],
+        wr5[1],
+        wr5[2],
+        g_zr,
+        s_r5_t,
+        tile_mask,
+        n_sb=n_sb,
+        sb_tile=sb_tile,
+        interpret=interpret,
+    )
+    d_enc_sb = denc_2d.reshape(n_sb, 128, W).astype(dt_enc.dtype)
+    d_wr5_3d = jnp.stack([dwr0, dwr1, dwr2], axis=0)
+    d_wr5 = (d_wr5_3d if wr5_is_3d else d_wr5_3d.reshape(3 * BELIEF_RANK, W)).astype(dt_wr5.dtype)
+    return (
+        d_enc_sb,
+        dwt.astype(dt_wt.dtype),
+        dwb2[0:3, :].astype(dt_w2w.dtype),
+        dwb2[3:6, :].astype(dt_w2d.dtype),
+        dws.astype(dt_ws.dtype),
+        d_wr5,
+    )
+
+
+_belief_sb_proj_pallas_impl.defvjp(_belief_sb_proj_pallas_fwd, _belief_sb_proj_pallas_bwd)
+
+
+def belief_heads_sb_proj_pallas(
+    enc_sb: jax.Array,
+    w_b1_tile: jax.Array,
+    w_b2_wait: jax.Array,
+    w_b2_danger: jax.Array,
+    w_b1_seat: jax.Array,
+    w_b1_red5: jax.Array,
+    orig_B: int,
+    *,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Single-HBM-read fused BeliefHeads projections `[n_sb, 128, W] -> (b1_raw, b2w_raw, b2d_raw)`."""
+    return _belief_sb_proj_pallas_impl(
+        enc_sb,
+        w_b1_tile,
+        w_b2_wait,
+        w_b2_danger,
+        w_b1_seat,
+        w_b1_red5,
+        int(orig_B),
+        bool(interpret),
+        bool(w_b1_red5.ndim == 3),
+    )

@@ -16,7 +16,8 @@ from __future__ import annotations
 from typing import Any, NamedTuple
 
 import jax
-import jax.lax as lax
+from jax import lax
+from jax.experimental.layout import Format, Layout
 import jax.numpy as jnp
 import numpy as np
 
@@ -24,6 +25,57 @@ from .config import PRIV_EXTRA_COLS, PUBLIC_WIRE_WIDTH, SEQ_LEN
 
 
 _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
+_SLAB_UPDATE_JIT_CACHE: dict[Any, Any] = {}
+
+
+def tpu_tok_bf16_format(device: jax.Device | jax.sharding.Sharding) -> Format:
+    """Row-major `{3,2,1,0:T(8,128)(2,1)}` Format matching `stem_pack_3g_vmem` on TPU v6e."""
+    sh = (
+        device
+        if isinstance(device, jax.sharding.Sharding)
+        else jax.sharding.SingleDeviceSharding(device)
+    )
+    return Format(Layout(major_to_minor=(0, 1, 2, 3), tiling=((8, 128), (2, 1))), sh)
+
+
+def crit_slab_out_shardings(device: jax.Device | jax.sharding.Sharding) -> CriticReplayGroup:
+    """Output layout spec pinning 4D BF16 token slabs to `{3,2,1,0:T(8,128)(2,1)}`."""
+    tok_fmt = tpu_tok_bf16_format(device)
+    return CriticReplayGroup(
+        tok_pub_bf16=tok_fmt,  # type: ignore[arg-type]
+        priv_extra_bf16=tok_fmt,  # type: ignore[arg-type]
+        events_u32=None,  # type: ignore[arg-type]
+        event_lens=None,  # type: ignore[arg-type]
+        chosen_desc_i8=None,  # type: ignore[arg-type]
+        returns=None,  # type: ignore[arg-type]
+        rank4_soft_tgt=None,  # type: ignore[arg-type]
+        hlgauss_tgt=None,  # type: ignore[arg-type]
+        hlgauss_mask=None,  # type: ignore[arg-type]
+    )
+
+
+def get_slab_update_slot_jit(device: jax.Device) -> Any:
+    """Return layout-preserving donated `_slab_update_slot_jit` cached per device."""
+    fn = _SLAB_UPDATE_JIT_CACHE.get(device)
+    if fn is not None:
+        return fn
+    out_s = crit_slab_out_shardings(device)
+
+    @jax.jit(donate_argnums=(0,), out_shardings=out_s)
+    def _slab_update_slot_jit(
+        slab: CriticReplayGroup,
+        gen_slab: CriticReplayGroup,
+        start_group: jax.Array,
+    ) -> CriticReplayGroup:
+        """In-place donated HBM slice write of one generation [G, B_micro, ...] into [R*G, B_micro, ...]."""
+        return jax.tree.map(
+            lambda dst, src: lax.dynamic_update_slice_in_dim(dst, src, start_group, axis=0),
+            slab,
+            gen_slab,
+        )
+
+    _SLAB_UPDATE_JIT_CACHE[device] = _slab_update_slot_jit
+    return _slab_update_slot_jit
 
 
 @jax.jit(donate_argnums=(0,))
@@ -176,11 +228,18 @@ class ContiguousCriticReplayRing:
                     f"(max_gens={self.max_gens}, G={G}), exceeding guard "
                     f"{self.max_hbm_bytes / (1024**3):.2f} GiB"
                 )
-            alloc = jax.tree.map(
-                lambda x: jnp.zeros((total,) + x.shape[1:], dtype=x.dtype),
-                gen_slab,
-            )
-            self._slab = jax.device_put(alloc, device)
+            leaf_specs = jax.tree.map(lambda x: ((total,) + x.shape[1:], x.dtype), gen_slab)
+            out_s = crit_slab_out_shardings(device)
+
+            @jax.jit(out_shardings=out_s)
+            def _alloc_slab_jit() -> CriticReplayGroup:
+                return jax.tree.map(
+                    lambda sd: jnp.zeros(sd[0], dtype=sd[1]),
+                    leaf_specs,
+                    is_leaf=lambda v: isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], tuple),
+                )
+
+            self._slab = _alloc_slab_jit()
             self._device = device
             self._num_gens = 0
             self._write_idx = 0
@@ -188,7 +247,8 @@ class ContiguousCriticReplayRing:
 
         slot = self._write_idx
         start_g = jax.device_put(np.int32(slot * G), device)
-        self._slab = _slab_update_slot_jit(self._slab, gen_slab, start_g)
+        upd_fn = get_slab_update_slot_jit(device)
+        self._slab = upd_fn(self._slab, gen_slab, start_g)
         self._last_written_slot = slot
         self._write_idx = (slot + 1) % self.max_gens
         self._num_gens = min(self._num_gens + 1, self.max_gens)
@@ -322,6 +382,7 @@ class TerminalVerifiedRing:
         self._sync_chunk: int = min(512, self.cap)
         self._sync_full_count: int = 0
         self._sync_delta_chunks: int = 0
+        self._heldout_masks: list[np.ndarray] = [self._build_heldout_mask_cohort(c) for c in range(self.C)]
 
     @property
     def p_valid(self) -> np.ndarray:
@@ -359,7 +420,7 @@ class TerminalVerifiedRing:
             return int(global_lane) == 0
         return False
 
-    def _heldout_mask_cohort(self, cohort: int) -> np.ndarray:
+    def _build_heldout_mask_cohort(self, cohort: int) -> np.ndarray:
         base = cohort * self.Bc
         lanes = np.arange(base, base + self.Bc, dtype=np.int32)
         if self.L >= 8:
@@ -367,6 +428,64 @@ class TerminalVerifiedRing:
         if self.L >= 2:
             return lanes == 0
         return np.zeros((self.Bc,), dtype=np.bool_)
+
+    def _heldout_mask_cohort(self, cohort: int) -> np.ndarray:
+        if 0 <= cohort < len(self._heldout_masks):
+            return self._heldout_masks[cohort]
+        return self._build_heldout_mask_cohort(cohort)
+
+    def select_capture_indices(
+        self,
+        cohort: int,
+        legal_counts: np.ndarray,     # [Bc]
+        call_opp: np.ndarray,         # [Bc] u8
+        riichi_opp: np.ndarray,       # [Bc] u8
+    ) -> np.ndarray:
+        """Fast O(Bc) horizon-independent stratified Bernoulli draw returning taken lane indices."""
+        active = legal_counts >= 2
+        if not np.any(active):
+            return np.empty((0,), dtype=np.int32)
+        ho_mask = self._heldout_mask_cohort(cohort)
+        w_t = 1.0 + 3.0 * riichi_opp.astype(np.float32) + 2.0 * call_opp.astype(np.float32)
+        p_train = np.minimum(1.0, self.c_tv * w_t)
+        p_t = np.where(ho_mask, np.float32(self.p_calib), p_train)
+        u_draw = self.rng.random(self.Bc)
+        take = active & (u_draw < p_t)
+        if not np.any(take):
+            return np.empty((0,), dtype=np.int32)
+        return np.flatnonzero(take).astype(np.int32)
+
+    def store_captured_rows(
+        self,
+        cohort: int,
+        idx: np.ndarray,              # [n_take] i32
+        tok_sub: np.ndarray,          # [n_take, 39, 112] u16
+        priv_sub: np.ndarray,         # [n_take, 39, 16] u16
+        ev_sub: np.ndarray,           # [n_take, 72] u32
+        el_sub: np.ndarray,           # [n_take] i32
+        ch_desc_sub: np.ndarray,      # [n_take, 16] i8
+        seat_sub: np.ndarray,         # [n_take] i8/i32
+    ) -> None:
+        """Insert pre-sliced rows into flat pending pool (safe to run on dedicated FIFO worker thread)."""
+        n_take = int(idx.size)
+        if n_take == 0:
+            return
+        if len(self._free_slots) < n_take:
+            self._grow_pool(n_take - len(self._free_slots))
+
+        slots = np.empty((n_take,), dtype=np.int32)
+        base = cohort * self.Bc
+        for j in range(n_take):
+            sl = self._free_slots.pop()
+            slots[j] = sl
+            self._pend_by_lane[base + int(idx[j])].append(sl)
+
+        self._pool_tok_pub[slots] = tok_sub
+        self._pool_priv_ex[slots] = priv_sub
+        self._pool_events[slots] = ev_sub
+        self._pool_ev_lens[slots] = el_sub
+        self._pool_ch_desc[slots] = ch_desc_sub
+        self._pool_seat[slots] = seat_sub.astype(np.int8, copy=False)
 
     def capture_step(
         self,
@@ -382,36 +501,19 @@ class TerminalVerifiedRing:
         riichi_opp: np.ndarray,       # [Bc] u8
     ) -> None:
         """Horizon-independent stratified Bernoulli capture into zero-cap flat pending pool."""
-        active = legal_counts >= 2
-        if not np.any(active):
+        idx = self.select_capture_indices(cohort, legal_counts, call_opp, riichi_opp)
+        if idx.size == 0:
             return
-        ho_mask = self._heldout_mask_cohort(cohort)
-        w_t = 1.0 + 3.0 * riichi_opp.astype(np.float32) + 2.0 * call_opp.astype(np.float32)
-        p_train = np.minimum(1.0, self.c_tv * w_t)
-        p_t = np.where(ho_mask, np.float32(self.p_calib), p_train)
-        u_draw = self.rng.random(self.Bc)
-        take = active & (u_draw < p_t)
-        if not np.any(take):
-            return
-
-        idx = np.flatnonzero(take)
-        n_take = int(idx.size)
-        if len(self._free_slots) < n_take:
-            self._grow_pool(n_take - len(self._free_slots))
-
-        slots = np.empty((n_take,), dtype=np.int32)
-        base = cohort * self.Bc
-        for j in range(n_take):
-            sl = self._free_slots.pop()
-            slots[j] = sl
-            self._pend_by_lane[base + int(idx[j])].append(sl)
-
-        self._pool_tok_pub[slots] = tok_pub_u16[idx]
-        self._pool_priv_ex[slots] = priv_extra_u16[idx]
-        self._pool_events[slots] = events_u32[idx]
-        self._pool_ev_lens[slots] = event_lens[idx]
-        self._pool_ch_desc[slots] = chosen_desc_i8[idx]
-        self._pool_seat[slots] = actor_seat[idx].astype(np.int8)
+        self.store_captured_rows(
+            cohort,
+            idx,
+            tok_pub_u16[idx],
+            priv_extra_u16[idx],
+            events_u32[idx],
+            event_lens[idx],
+            chosen_desc_i8[idx],
+            actor_seat[idx],
+        )
 
     def _write_ring_batch(
         self,
