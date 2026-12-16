@@ -58,7 +58,8 @@ void launch_copy_indexed_pairs(
     int dst_stride,
     cudaStream_t stream,
     u64* dst_lane_seeds = nullptr,
-    u64 pair_seed_base = 0ULL
+    u64 pair_seed_base = 0ULL,
+    bool enable_per_seat_queues = false
 );
 void launch_extract_v72_b2_wait_danger(
     const fast::DeviceBatch& batch,
@@ -400,7 +401,14 @@ __global__ void lookahead_kernel(State* states, int games, Tables tables, Engine
             sh.prevalent_wind = static_cast<i8>(source.round.round / kPlayers);
             sh.target = source.round.target;
             sh.ron_tile = source.round.target >= 0 ? source.round.target : source.round.last_draw;
-            sh.tsumo_tile = source.round.deck[source.round.next_deck_ix];
+            sh.tsumo_tile = (source.round.per_seat_queues != 0U)
+                ? source.round.deck[peek_seat_draw_ix(
+                      source.round.deck,
+                      source.round.seat_draw_cnt,
+                      source.round.dealer,
+                      next_seat(source.current_player)
+                  )]
+                : source.round.deck[source.round.next_deck_ix];
             sh.haitei = (source.round.is_haitei || live_wall_is_empty(source)) ? 1 : 0;
             int total_kan = 0;
             for (int player = 0; player < kPlayers; ++player) {
@@ -1028,7 +1036,8 @@ struct CudaBatch::Impl {
                 base_seed,
                 first,
                 config.rules,
-                stream
+                stream,
+                config.per_seat_draw_queues
             );
             check(cudaGetLastError(), "self_play_hot_kernel");
             launch_kan_and_reset_concurrent();
@@ -1073,7 +1082,8 @@ struct CudaBatch::Impl {
                 base_seed,
                 false,
                 config.rules,
-                stream
+                stream,
+                config.per_seat_draw_queues
             );
             check(cudaGetLastError(), "self_play_hot_kernel");
             launch_kan_and_reset_concurrent();
@@ -1109,7 +1119,8 @@ struct CudaBatch::Impl {
             base_seed,
             true,
             config.rules,
-            stream
+            stream,
+            config.per_seat_draw_queues
         );
         check(cudaGetLastError(), "self_play_hot_kernel");
         launch_kan_and_reset_concurrent();
@@ -1134,7 +1145,8 @@ struct CudaBatch::Impl {
                     base_seed,
                     false,
                     config.rules,
-                    stream
+                    stream,
+                    config.per_seat_draw_queues
                 );
                 check(cudaGetLastError(), "self_play_hot_kernel");
                 launch_kan_and_reset_concurrent();
@@ -1536,7 +1548,8 @@ void CudaBatch::step(const i32* actions) {
             impl.tables,
             impl.device_actions,
             impl.config.rules,
-            impl.stream
+            impl.stream,
+            impl.config.per_seat_draw_queues
         );
         check(cudaGetLastError(), "fast_hot_external_step_kernel");
         impl.launch_kan_and_reset_concurrent();
@@ -2248,7 +2261,8 @@ void CudaBatch::step_cohort_async(const i32* d_actions, void* cuda_stream, bool 
         impl.tables,
         act_ptr,
         impl.config.rules,
-        s
+        s,
+        impl.config.per_seat_draw_queues
     );
     check(cudaGetLastError(), "fast_hot_cohort_step_kernel");
     impl.launch_kan_and_reset_concurrent(s);
@@ -2383,19 +2397,72 @@ void CudaBatch::encode_packet_v71_dense_async(const PacketV71DenseViews& views, 
     }
 }
 
-void CudaBatch::encode_packet_v72_dense_async(const PacketV72DenseViews& views, void* cuda_stream) {
+void CudaBatch::encode_packet_v72_dense_async(
+    const PacketV72DenseViews& views,
+    void* cuda_stream,
+    int active_games_opt
+) {
     Impl& impl = *impl_;
+    const int n_act =
+        (active_games_opt >= 0 && active_games_opt < impl.games) ? active_games_opt : impl.games;
+    if (n_act <= 0) {
+        return;
+    }
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
-    // 1. Produce v7.1 [39, 64] BF16 tokens + [125, 16] i8 descriptors
+    // 1. Produce v7.1 [39, 64] BF16 tokens + [125, 16] i8 descriptors for lanes [0..n_act-1]
     PacketV71DenseViews v71v{};
     v71v.tokens_bf16 = views.tok_v71_bf16;
     v71v.desc_i8 = views.desc_i8;
-    encode_packet_v71_dense_async(v71v, s);
+    if (n_act == impl.games) {
+        encode_packet_v71_dense_async(v71v, s);
+    } else {
+        impl.ensure_shanten_v71();
+        if (impl.fast_valid) {
+            fast::DeviceBatch fb = impl.fast_batch;
+            fb.games = n_act;
+            cuda_detail::launch_packet_v71_shanten_fast(
+                fb,
+                impl.tables,
+                impl.device_shanten_v71,
+                v71v.public_view_mask,
+                s
+            );
+            check(cudaGetLastError(), "packet_v71_shanten_fast_kernel");
+            cuda_detail::launch_packet_v71_core_dense_fast(
+                fb,
+                impl.device_shanten_v71,
+                v71v,
+                impl.config.rules,
+                s
+            );
+            check(cudaGetLastError(), "packet_v71_core_dense_fast_kernel");
+        } else {
+            impl.ensure_states_synced();
+            cuda_detail::launch_packet_v71_shanten_state(
+                impl.states,
+                n_act,
+                impl.tables,
+                impl.device_shanten_v71,
+                v71v.public_view_mask,
+                s
+            );
+            check(cudaGetLastError(), "packet_v71_shanten_state_kernel");
+            cuda_detail::launch_packet_v71_core_dense_state(
+                impl.states,
+                n_act,
+                impl.device_shanten_v71,
+                v71v,
+                impl.config.rules,
+                s
+            );
+            check(cudaGetLastError(), "packet_v71_core_dense_state_kernel");
+        }
+    }
 
     // 2. Extend to lossless v7.2 [39, 96] public wire + strictly public PublicEventV72[<=72]
     cuda_detail::PacketV72Config pcfg{};
-    pcfg.games = impl.games;
+    pcfg.games = n_act;
     pcfg.rules = impl.config.rules;
     cuda_detail::PacketV72PublicViews pubv{};
     pubv.tok_v71_bf16 = views.tok_v71_bf16;
@@ -2412,15 +2479,17 @@ void CudaBatch::encode_packet_v72_dense_async(const PacketV72DenseViews& views, 
     privv.out_b1_col_sums_37 = views.b1_col_sums_37;
 
     if (impl.fast_valid) {
-        cuda_detail::launch_packet_v72_public_fast(impl.fast_batch, pcfg, pubv, s);
+        fast::DeviceBatch fb = impl.fast_batch;
+        fb.games = n_act;
+        cuda_detail::launch_packet_v72_public_fast(fb, pcfg, pubv, s);
         check(cudaGetLastError(), "packet_v72_public_fast");
         if (want_priv) {
-            cuda_detail::launch_packet_v72_priv_fast(impl.fast_batch, impl.tables, pcfg, privv, s);
+            cuda_detail::launch_packet_v72_priv_fast(fb, impl.tables, pcfg, privv, s);
             check(cudaGetLastError(), "packet_v72_priv_fast");
         }
         if (views.b2_wait_u64 != nullptr || views.b2_danger_u64 != nullptr) {
             cuda_detail::launch_extract_v72_b2_wait_danger(
-                impl.fast_batch,
+                fb,
                 impl.tables,
                 impl.config.rules,
                 views.b2_wait_u64,
@@ -2698,7 +2767,8 @@ void CudaBatch::copy_indexed_pairs_from_async(
         dst_stride,
         s,
         dst_seeds,
-        pair_seed_base
+        pair_seed_base,
+        dst_impl.config.per_seat_draw_queues
     );
     check(cudaGetLastError(), "copy_indexed_pairs_kernel");
     dst_impl.fast_valid = true;
@@ -2836,6 +2906,12 @@ void CudaBatch::get_fast_device_handles(void* out_fast_batch, Tables* out_tables
     }
     if (out_tables != nullptr) {
         *out_tables = impl.tables;
+    }
+}
+
+void CudaBatch::mark_fast_dirty() noexcept {
+    if (impl_ != nullptr) {
+        impl_->fast_dirty = true;
     }
 }
 

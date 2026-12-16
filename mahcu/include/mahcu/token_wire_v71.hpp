@@ -1239,7 +1239,7 @@ inline void extract_priv_and_belief_v71(
     for (int p = 0; p < kPlayers; ++p) {
         if (tables_opt != nullptr && state.round.kan_declared != 0 &&
             p == static_cast<int>(state.round.last_player)) {
-            hand_can_win_all(*tables_opt, state.players.hand[p], opp_cw[p]);
+            hand_can_win_all(*tables_opt, state.players.hand_with_red[p], opp_cw[p]);
         } else {
             for (int f = 0; f < kTileTypes; ++f) {
                 opp_cw[p][f] = state.players.can_win[p][f];

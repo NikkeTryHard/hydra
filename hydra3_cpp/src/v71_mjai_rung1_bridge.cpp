@@ -331,6 +331,47 @@ mahcu::State mahcu_state_from_mjai_public(
         }
     }
 
+    // Back-annotate claimed (gray) river entries with caller distance and meld type
+    // so token_wire_v71.hpp matches claimed discards for Tile col 55 (meld_called_tsumo).
+    for (int caller = 0; caller < mahcu::kPlayers; ++caller) {
+        const int ml = std::clamp<int>(pub.meld_len[caller], 0, mahcu::kMaxMelds);
+        for (int s = 0; s < ml; ++s) {
+            const std::uint8_t kind = pub.meld_kind[caller][s];
+            const std::uint8_t src_abs = pub.meld_source_abs[caller][s];
+            if (src_abs >= 4U || (kind != 4U && kind != 5U && kind != 6U && kind != 8U)) {
+                continue;
+            }
+            int act = 0;
+            int tgt_face = 0;
+            if (kind == 4U) {
+                const int cs = std::clamp<int>(pub.meld_called_slot[caller][s], 0, 2);
+                tgt_face = std::clamp<int>(pub.meld_faces[caller][s][cs], 0, 33);
+                act = (cs == 0) ? mahcu::kActionChiL
+                                : ((cs == 1) ? mahcu::kActionChiM : mahcu::kActionChiR);
+            } else if (kind == 5U || kind == 8U) {
+                tgt_face = std::clamp<int>(pub.meld_faces[caller][s][0], 0, 33);
+                act = mahcu::kActionPon;
+            } else {
+                tgt_face = std::clamp<int>(pub.meld_faces[caller][s][0], 0, 33);
+                act = mahcu::kActionOpenKan;
+            }
+            const int src_rel = (static_cast<int>(src_abs) + 4 - caller) & 3;
+            const int rl = std::clamp<int>(pub.river_len[src_abs], 0, mahcu::kMaxRiverTiles);
+            for (int r = rl - 1; r >= 0; --r) {
+                const mahcu::u16 e = st.players.river[src_abs][r];
+                if ((e & mahcu::kRiverGrayBit) == 0U ||
+                    ((e >> mahcu::kRiverMeldTypeShift) & 7U) != 0U) {
+                    continue;
+                }
+                const int rt = static_cast<int>(e & mahcu::kRiverTileMask);
+                if (mahcu::to_tile_type(rt) == tgt_face) {
+                    st.players.river[src_abs][r] = mahcu::river_mark_claimed(e, act, src_rel);
+                    break;
+                }
+            }
+        }
+    }
+
     // Hero private hand + exact can_win mask.
     for (int t = 0; t < mahcu::kTileTypesWithRed; ++t) {
         st.players.hand_with_red[hero][t] = static_cast<mahcu::i8>(pub.hero_hand_with_red[t]);

@@ -43,11 +43,19 @@ __device__ __forceinline__ void flush_deck_lane(
     const u8 deck_sh[kPhysicalTiles][kResetBlockThreads],
     u8* MAHCU_RESTRICT deck,
     int lane,
-    int tid
+    int tid,
+    bool per_seat_queues,
+    int dealer
 ) {
     static_assert(kDeckStride == 144, "flush plan assumes a 144-byte wall run");
     u32* const dst = reinterpret_cast<u32*>(deck + deck_idx(lane, 0));
     auto pack4 = [&](int i) -> u32 {
+        if (i == kDeckSeatCntOff) {
+            return per_seat_queues ? (1U << static_cast<u32>((dealer & 3) * 8)) : 0U;
+        }
+        if (i == kDeckPerSeatFlagOff) {
+            return per_seat_queues ? 1U : 0U;
+        }
         u32 v = 0U;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -239,7 +247,8 @@ __device__ __forceinline__ bool commit_fresh_round(
     u32 deal,
     bool preserve_dec,
     bool enable_ura,
-    bool allow_special
+    bool allow_special,
+    bool per_seat_queues
 ) {
     auto hidx = [lane](int f) -> u32 {
         return aosoa_idx(lane, kHotWords, f);
@@ -377,7 +386,10 @@ __device__ __forceinline__ bool commit_fresh_round(
     }
     batch.hot[hidx(kColdAction)] = tenpai_new << 16U;
 
-    flush_deck_lane(sh.deck, batch.deck, lane, tid);
+    if (per_seat_queues) {
+        sh.deck[kFirstDrawIndex][tid] = kDrawnDeckSentinel;
+    }
+    flush_deck_lane(sh.deck, batch.deck, lane, tid, per_seat_queues, dealer);
     const i8 dora_face = static_cast<i8>(sh.deck[kFirstDoraIndicatorIndex][tid]);
     const i8 ura_face = enable_ura ? static_cast<i8>(sh.deck[kFirstDoraIndicatorIndex - 1][tid])
                                    : static_cast<i8>(-1);
@@ -399,7 +411,8 @@ __device__ __forceinline__ void commit_abortive_game_end(
     int s0,
     int s1,
     int s2,
-    int s3
+    int s3,
+    bool per_seat_queues
 ) {
     auto hidx = [lane](int f) -> u32 {
         return aosoa_idx(lane, kHotWords, f);
@@ -508,7 +521,11 @@ __device__ __forceinline__ void commit_abortive_game_end(
 
     // (discard, next draw) lets an unpacking caller rebuild the reference's
     // non-lazy yaku columns for every seat.
-    const u8 next_face = batch.deck[deck_idx(lane, next_deck_ix)];
+    const u8* const dk = batch.deck + deck_idx(lane, 0);
+    const int next_ix = per_seat_queues
+        ? peek_seat_draw_ix(dk, dk + kDeckSeatCntOff, static_cast<int>((flags1 >> 10U) & 3U), left)
+        : next_deck_ix;
+    const u8 next_face = dk[next_ix];
     hi_yaku = (hi_yaku & 0xFFFFU) | (static_cast<u32>(tile & 0xFF) << 16U) |
         (static_cast<u32>(next_face) << 24U);
     hot[hidx(kHiMasksAndYaku)] = hi_yaku;
@@ -564,7 +581,8 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
     u64 base_seed,
     i8 round_limit,
     RuleConfig rules,
-    bool crn_round_wall_key
+    bool crn_round_wall_key,
+    bool per_seat_queues
 ) {
     // The wall and the four hands are the only live shared arrays.
     __shared__ ResetShared sh;
@@ -602,7 +620,8 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
                     old_deal + 1U,
                     true,
                     rules.enable_ura_dora,
-                    rules.enable_special_abortive_draw
+                    rules.enable_special_abortive_draw,
+                    per_seat_queues
                 )) {
                 continue;
             }
@@ -668,7 +687,18 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
         if (game_end) {
             // The state is not wiped here, so the final discard and the
             // terminal scoring have to be committed for real.
-            commit_abortive_game_end(batch, tables, lane, tenpai_bits, best_player, s0, s1, s2, s3);
+            commit_abortive_game_end(
+                batch,
+                tables,
+                lane,
+                tenpai_bits,
+                best_player,
+                s0,
+                s1,
+                s2,
+                s3,
+                per_seat_queues
+            );
             continue;
         }
 
@@ -807,7 +837,17 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_round_reset_kernel
         for (int f = 0; f < 16; ++f) {
             mel[static_cast<u32>(f) << 5U] = kEmptyMeld;
         }
-        flush_deck_lane(sh.deck, batch.deck, lane, tid);
+        if (per_seat_queues) {
+            sh.deck[kFirstDrawIndex][tid] = kDrawnDeckSentinel;
+        }
+        flush_deck_lane(
+            sh.deck,
+            batch.deck,
+            lane,
+            tid,
+            per_seat_queues,
+            static_cast<int>(next_dealer)
+        );
 
         batch.hot[hidx(kEnvMask0)] = m0;
         batch.hot[hidx(kEnvMask1)] = m1;
@@ -910,7 +950,8 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_init_reset_kernel(
     Tables tables,
     u64 base_seed,
     i8 round_limit,
-    RuleConfig rules
+    RuleConfig rules,
+    bool per_seat_queues
 ) {
     __shared__ ResetShared sh;
 
@@ -940,7 +981,8 @@ __global__ __launch_bounds__(kResetBlockThreads, 7) void fast_init_reset_kernel(
                 1U,
                 false,
                 rules.enable_ura_dora,
-                rules.enable_special_abortive_draw
+                rules.enable_special_abortive_draw,
+                per_seat_queues
             )) {
             continue;
         }
@@ -962,7 +1004,8 @@ __global__ void __launch_bounds__(kResetBlockThreads, 4) fast_epoch_reset_kernel
     bool init_active_seeds,
     u64* lane_seeds_io,
     i8 round_limit,
-    RuleConfig rules
+    RuleConfig rules,
+    bool per_seat_queues
 ) {
     __shared__ ResetShared sh;
 
@@ -1004,7 +1047,8 @@ __global__ void __launch_bounds__(kResetBlockThreads, 4) fast_epoch_reset_kernel
                 1U,
                 false,
                 rules.enable_ura_dora,
-                rules.enable_special_abortive_draw
+                rules.enable_special_abortive_draw,
+                per_seat_queues
             )) {
             continue;
         }
@@ -1047,7 +1091,8 @@ void launch_fast_round_reset(
         base_seed,
         config.round_limit,
         config.rules,
-        config.crn_round_wall_key
+        config.crn_round_wall_key,
+        config.per_seat_draw_queues
     );
 }
 
@@ -1079,7 +1124,8 @@ void launch_fast_init_reset_with_rules(
         tables,
         base_seed,
         config.round_limit,
-        config.rules
+        config.rules,
+        config.per_seat_draw_queues
     );
 }
 
@@ -1122,7 +1168,8 @@ void launch_fast_epoch_reset_with_rules(
             init_active_seeds,
             lane_seeds_io,
             config.round_limit,
-            config.rules
+            config.rules,
+            config.per_seat_draw_queues
         );
     } else {
         fast_epoch_reset_kernel<false><<<needed, kResetBlockThreads, 0, stream>>>(
@@ -1133,7 +1180,8 @@ void launch_fast_epoch_reset_with_rules(
             init_active_seeds,
             lane_seeds_io,
             config.round_limit,
-            config.rules
+            config.rules,
+            config.per_seat_draw_queues
         );
     }
 }

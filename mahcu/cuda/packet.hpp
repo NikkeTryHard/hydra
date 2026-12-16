@@ -145,7 +145,8 @@ void launch_fast_hot_burst_with_rules(
     u64 base_seed,
     bool init_rng,
     const RuleConfig& rules,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool per_seat_draw_queues = false
 );
 
 void launch_fast_hot_external_step_with_rules(
@@ -153,7 +154,8 @@ void launch_fast_hot_external_step_with_rules(
     Tables tables,
     const i32* actions,
     const RuleConfig& rules,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool per_seat_draw_queues = false
 );
 
 void launch_fast_hot_cohort_step_with_rules(
@@ -161,7 +163,8 @@ void launch_fast_hot_cohort_step_with_rules(
     Tables tables,
     const i32* actions,
     const RuleConfig& rules,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool per_seat_draw_queues = false
 );
 
 }  // namespace mahcu::fast

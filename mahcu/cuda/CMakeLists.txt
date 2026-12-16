@@ -77,6 +77,10 @@ add_executable(mahcu_cuda_parity parity.cpp)
 target_link_libraries(mahcu_cuda_parity PRIVATE mahcu_cuda)
 target_compile_options(mahcu_cuda_parity PRIVATE -Wall -Wextra -Wshadow -Wconversion)
 
+add_executable(mahcu_per_seat_parity ../tests/cuda_parity.cu)
+target_link_libraries(mahcu_per_seat_parity PRIVATE mahcu_cuda)
+set_target_properties(mahcu_per_seat_parity PROPERTIES CUDA_ARCHITECTURES "${MAHCU_CUDA_ARCHS}")
+
 if(MAHCU_BUILD_PYTHON)
     find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
     find_package(pybind11 CONFIG REQUIRED)

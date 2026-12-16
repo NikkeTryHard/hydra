@@ -20,6 +20,8 @@ struct EngineConfig {
     // v7.1 extensions (default false preserves 100% MahJax red_4p parity):
     bool fused_riichi = false;
     bool crn_round_wall_key = false;
+    // v7.2 call-resilient per-seat draw queues (default false preserves red_4p parity):
+    bool per_seat_draw_queues = false;
 };
 
 // Deterministic CRN wall key from (round, honba) so same-kyoku siblings see
@@ -65,6 +67,7 @@ MAHCU_HD inline void reset_with_dealer(
     calc_wind(dealer, state.round.init_wind);
     calc_wind(dealer, state.round.seat_wind);
     state.round.round_limit = config.round_limit;
+    state.round.per_seat_queues = config.per_seat_draw_queues ? 1U : 0U;
     init_round_from_prepared<kLazyYaku>(tables, state, first, config.rules);
 }
 

@@ -219,7 +219,8 @@ public:
     );
     void encode_packet_v72_dense_async(
         const PacketV72DenseViews& views,
-        void* cuda_stream = nullptr
+        void* cuda_stream = nullptr,
+        int active_games_opt = -1
     );
     void extract_v71_priv_and_belief_async(
         const PrivBeliefV71Views& views,
@@ -300,6 +301,8 @@ public:
     );
     // Opaque read-only access to fast::DeviceBatch + Tables for native GPU adapters.
     void get_fast_device_handles(void* out_fast_batch, Tables* out_tables) const;
+    // Mark AoSoA fast state modified directly by external kernels so host State unpack refreshes.
+    void mark_fast_dirty() noexcept;
     void download_outcomes(i32* h_scores4, u8* h_ranks4);
     void synchronize();
 

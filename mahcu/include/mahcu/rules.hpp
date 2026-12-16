@@ -16,6 +16,7 @@
 #include "mahcu/round.hpp"
 #include "mahcu/state.hpp"
 #include "mahcu/tables.hpp"
+#include "mahcu/wall.hpp"
 
 namespace mahcu {
 
@@ -212,7 +213,15 @@ MAHCU_HD inline void draw(State& state, const Tables& tables, const RuleConfig& 
     }
 
     const bool is_haitei = state.round.next_deck_ix == state.round.last_deck_ix;
-    const int new_tile = state.round.deck[state.round.next_deck_ix];
+    const bool per_seat = state.round.per_seat_queues != 0U;
+    const int draw_ix = per_seat ? peek_seat_draw_ix(
+                                       state.round.deck,
+                                       state.round.seat_draw_cnt,
+                                       state.round.dealer,
+                                       current
+                                   )
+                                 : state.round.next_deck_ix;
+    const int new_tile = state.round.deck[draw_ix];
     i8 hand_with_red[kTileTypesWithRed];
     copy_hand37(state.players.hand_with_red[current], hand_with_red);
     hand_add37(hand_with_red, new_tile);
@@ -230,6 +239,11 @@ MAHCU_HD inline void draw(State& state, const Tables& tables, const RuleConfig& 
     promote_next_draw_yaku(state, current);
     state.round.target = -1;
     state.round.next_deck_ix = previous_next_deck_ix - 1;
+    if (per_seat) {
+        state.round.deck[draw_ix] = static_cast<i8>(kDrawnDeckSentinel);
+        state.round.seat_draw_cnt[current] =
+            static_cast<u8>(state.round.seat_draw_cnt[current] + 1U);
+    }
     state.round.last_draw = static_cast<i8>(new_tile);
     state.round.draw_next = 0;
     for (int action = 0; action < kMaxActions; ++action) {
@@ -339,7 +353,14 @@ MAHCU_HD inline void discard(
         state.players.has_nagashi_mangan[current] && is_terminal_or_honor(to_tile_type(tile));
     set_player_hand(state.players, current, hand_with_red);
 
-    const int next_tile = state.round.deck[state.round.next_deck_ix];
+    const int next_ix = (state.round.per_seat_queues != 0U) ? peek_seat_draw_ix(
+                                                                  state.round.deck,
+                                                                  state.round.seat_draw_cnt,
+                                                                  state.round.dealer,
+                                                                  next_seat(current)
+                                                              )
+                                                            : state.round.next_deck_ix;
+    const int next_tile = state.round.deck[next_ix];
     u8 has_yaku[kPlayers][2] = {};
     i32 fan[kPlayers][2] = {};
     i32 fu[kPlayers][2] = {};

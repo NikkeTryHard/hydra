@@ -246,6 +246,7 @@ __global__ __launch_bounds__(
     const bool use_red = config.rules.use_red_fives;
     const bool allow_special = config.rules.enable_special_abortive_draw;
     const bool single_double_ym = config.rules.enable_single_double_yakuman;
+    const bool per_seat = config.per_seat_draw_queues;
 
     for (u32 idx = start + static_cast<u32>(tid); idx < end;
          idx += static_cast<u32>(kYakuBlockThreads)) {
@@ -330,7 +331,11 @@ __global__ __launch_bounds__(
         const int tgroup = fast_tile_group(ttype);
         const int trank = ttype - tgroup * 9;
         const u32 ttype_bit = 1U << static_cast<u32>(ttype & 31);
-        const int next_tile = static_cast<int>(__ldg(batch.deck + deck_idx(lane, N)));
+        u8* const dk = batch.deck + deck_idx(lane, 0);
+        const int dealer = static_cast<int>((flags1 >> 10U) & 3U);
+        const int next_ix =
+            per_seat ? peek_seat_draw_ix(dk, dk + kDeckSeatCntOff, dealer, left) : N;
+        const int next_tile = static_cast<int>(dk[next_ix]);
         const int ntype = fast_tile_type(next_tile);
 
         // Wait masks read from the entry image, before any field is rewritten:
@@ -736,6 +741,10 @@ __global__ __launch_bounds__(
         if (!has_claim) {
             // Only `draw()` moves the wall pointer; a claim window keeps it.
             rpack = (rpack & ~0xFFU) | static_cast<u32>(static_cast<u8>(static_cast<i8>(N - 1)));
+            if (per_seat) {
+                dk[next_ix] = kDrawnDeckSentinel;
+                dk[kDeckSeatCntOff + left] = static_cast<u8>(dk[kDeckSeatCntOff + left] + 1U);
+            }
         }
         rpack = (rpack & ~(0xFFU << 16U)) | (((round_step + 1U) & 0xFFU) << 16U);
         hot[hidx(kRoundPack)] = rpack;

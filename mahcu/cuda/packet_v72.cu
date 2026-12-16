@@ -31,6 +31,51 @@ __device__ __forceinline__ u32 pack2(u16 lo, u16 hi) noexcept {
     return static_cast<u32>(lo) | (static_cast<u32>(hi) << 16U);
 }
 
+__device__ __forceinline__ u64 kokushi_wait_mask_v72(u32 hm, u32 hp, u32 hs, u32 hz) noexcept {
+    if (!swar::fast_kokushi_candidate(hm, hp, hs)) {
+        return 0ULL;
+    }
+    int present = 0;
+    int pairs = 0;
+    int total = 0;
+    int missing_face = -1;
+    auto acc = [&](u32 c, int face) {
+        total += static_cast<int>(c);
+        if (c > 0U) {
+            ++present;
+            if (c == 2U) {
+                ++pairs;
+            }
+        } else {
+            missing_face = face;
+        }
+    };
+    acc(hm & 7U, 0);
+    acc((hm >> 24U) & 7U, 8);
+    acc(hp & 7U, 9);
+    acc((hp >> 24U) & 7U, 17);
+    acc(hs & 7U, 18);
+    acc((hs >> 24U) & 7U, 26);
+    acc(hz & 7U, 27);
+    acc((hz >> 3U) & 7U, 28);
+    acc((hz >> 6U) & 7U, 29);
+    acc((hz >> 9U) & 7U, 30);
+    acc((hz >> 12U) & 7U, 31);
+    acc((hz >> 15U) & 7U, 32);
+    acc((hz >> 18U) & 7U, 33);
+    if (total != 13) {
+        return 0ULL;
+    }
+    if (present == 13) {
+        return (1ULL << 0U) | (1ULL << 8U) | (1ULL << 9U) | (1ULL << 17U) | (1ULL << 18U) |
+            (1ULL << 26U) | (0x7FULL << 27U);
+    }
+    if (present == 12 && pairs == 1 && missing_face >= 0) {
+        return 1ULL << static_cast<u32>(missing_face);
+    }
+    return 0ULL;
+}
+
 struct ShDp32 {
     u32 w0;
     u32 w1;
@@ -429,7 +474,7 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
             r[c0 + 0] = f2bf(kv);
             r[c0 + 1] = f2bf(__fdiv_rn(static_cast<float>(suit), 3.0F));
             r[c0 + 2] = f2bf(static_cast<float>(rank) * 0.125F);
-            r[c0 + 3] = f2bf(meld_target_is_red(mw) ? 1.0F : 0.0F);
+            r[c0 + 3] = f2bf(meld_contains_red(mw) ? 1.0F : 0.0F);
             r[c0 + 4] = f2bf(__fdiv_rn(static_cast<float>(meld_src(mw)), 3.0F));
             r[c0 + 5] = f2bf(out_m ? 1.0F : 0.0F);
             if (out_m) {
@@ -865,7 +910,11 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             }
             ws.hand_red_mask[p] = static_cast<u8>((hz >> 21U) & 7U);
             ws.mc[p] = static_cast<u8>((hz >> 24U) & 7U);
-            ws.cw[p] = fast::fast_can_win_mask(tables, hm, hp, hs, hz);
+            u64 cw = fast::fast_can_win_mask(tables, hm, hp, hs, hz);
+            if (ws.mc[p] == 0U) {
+                cw |= kokushi_wait_mask_v72(hm, hp, hs, hz);
+            }
+            ws.cw[p] = cw;
         }
         if (lane == 0) {
             const u32 f0 = batch.hot[fast::aosoa_idx(game, fast::kHotWords, fast::kFlags0)];
@@ -897,7 +946,8 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             u8 urm = 0U;
             int urem = 0;
             const u8* dk = batch.deck + fast::deck_idx(game, 0);
-            for (int ix = 0; ix <= nd && ix < kPhysicalTiles; ++ix) {
+            const int hi_ix = (dk[kDeckPerSeatFlagOff] != 0U) ? kFirstDrawIndex : nd;
+            for (int ix = 0; ix <= hi_ix && ix < kPhysicalTiles; ++ix) {
                 const bool is_rev_dora = (ix & 1) == 1 && ix <= kFirstDoraIndicatorIndex &&
                     ix >= kFirstDoraIndicatorIndex - 2 * (n_dora - 1);
                 const bool is_drawn_rinshan =
@@ -976,13 +1026,14 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             );
             ws.mc[p] = static_cast<u8>(st.players.meld_counts[p]);
             ws.furiten[p] = is_furiten(st.players, p) ? 1U : 0U;
-            ws.cw[p] = fast::fast_can_win_mask(
-                tables,
-                hm | (sm << 27U),
-                hp | (sp << 27U),
-                hs | (ss << 27U),
-                hz
-            );
+            const u32 hm_p = hm | (sm << 27U);
+            const u32 hp_p = hp | (sp << 27U);
+            const u32 hs_p = hs | (ss << 27U);
+            u64 cw = fast::fast_can_win_mask(tables, hm_p, hp_p, hs_p, hz);
+            if (ws.mc[p] == 0U) {
+                cw |= kokushi_wait_mask_v72(hm_p, hp_p, hs_p, hz);
+            }
+            ws.cw[p] = cw;
         }
         if (lane == 0) {
             ws.actor = static_cast<int>(st.current_player);
@@ -1002,7 +1053,8 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             u8 wrm = 0U;
             u8 urm = 0U;
             int urem = 0;
-            for (int ix = 0; ix <= nd && ix < kPhysicalTiles; ++ix) {
+            const int hi_ix = (st.round.per_seat_queues != 0U) ? kFirstDrawIndex : nd;
+            for (int ix = 0; ix <= hi_ix && ix < kPhysicalTiles; ++ix) {
                 const bool is_rev_dora = (ix & 1) == 1 && ix <= kFirstDoraIndicatorIndex &&
                     ix >= kFirstDoraIndicatorIndex - 2 * (n_dora - 1);
                 const bool is_drawn_rinshan =

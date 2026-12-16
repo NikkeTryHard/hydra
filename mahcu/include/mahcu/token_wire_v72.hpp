@@ -402,7 +402,7 @@ inline void encode_actor_tokens_v72(
                 : (meld_is_pon(mw) ? 0.50F : (meld_is_closed_kan(mw) ? 0.75F : 1.0F));
             const int suit = (tf < 27) ? (tf / 9) : 3;
             const int rank = (tf < 27) ? (tf % 9) : (tf - 27);
-            const bool has_red = meld_target_is_red(mw);
+            const bool has_red = meld_contains_red(mw);
             const int src = meld_src(mw);
             const bool out_m = meld_has_outside(mw);
             put(row, c0 + 0, kind_v);
@@ -768,7 +768,8 @@ inline void encode_priv_tokens_v72(
             total_kans = kMaxKansPerRound;
         }
         u32 unseen_red_mask = 0U;
-        for (int ix = 0; ix <= nd && ix < kPhysicalTiles; ++ix) {
+        const int hi_ix = (state.round.per_seat_queues != 0U) ? kFirstDrawIndex : nd;
+        for (int ix = 0; ix <= hi_ix && ix < kPhysicalTiles; ++ix) {
             const bool is_rev_dora = (ix & 1) == 1 && ix <= kFirstDoraIndicatorIndex &&
                 ix >= kFirstDoraIndicatorIndex - 2 * (n_dora - 1);
             const bool is_drawn_rinshan =
@@ -787,7 +788,8 @@ inline void encode_priv_tokens_v72(
         wall_red5 = ((unseen_red_mask & 1U) ? 1 : 0) + ((unseen_red_mask & 2U) ? 1 : 0) +
             ((unseen_red_mask & 4U) ? 1 : 0);
     } else {
-        for (int ix = ld; ix <= nd && ix < kPhysicalTiles; ++ix) {
+        const int hi_ix = (state.round.per_seat_queues != 0U) ? kFirstDrawIndex : nd;
+        for (int ix = ld; ix <= hi_ix && ix < kPhysicalTiles; ++ix) {
             if (ix < 0) {
                 continue;
             }

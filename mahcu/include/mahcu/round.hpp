@@ -7,6 +7,7 @@
 #include "mahcu/mask.hpp"
 #include "mahcu/state.hpp"
 #include "mahcu/tables.hpp"
+#include "mahcu/wall.hpp"
 
 namespace mahcu {
 
@@ -194,6 +195,7 @@ MAHCU_HD inline void carry_over_in_place(State& state, bool dealer_continues) {
     const i8 round_limit = state.round.round_limit;
     const i32 honba = state.round.honba;
     const i8 kyotaku = state.round.kyotaku;
+    const u8 per_seat_queues = state.round.per_seat_queues;
 
     reset_state(state);
     state.current_player = static_cast<i8>(next_dealer);
@@ -209,6 +211,7 @@ MAHCU_HD inline void carry_over_in_place(State& state, bool dealer_continues) {
     state.round.round_limit = round_limit;
     state.round.honba = (!any_won || dealer_continues) ? honba + 1 : 0;
     state.round.kyotaku = kyotaku;
+    state.round.per_seat_queues = per_seat_queues;
 }
 
 // Port of _init_for_next_round_from_prepared. The dealer has already been put
@@ -223,6 +226,9 @@ MAHCU_HD inline void init_round_from_prepared(
     state.round.last_player = -1;
     for (int index = 0; index < kPhysicalTiles; ++index) {
         state.round.deck[index] = prepared.deck[index];
+    }
+    for (int player = 0; player < kPlayers; ++player) {
+        state.round.seat_draw_cnt[player] = 0U;
     }
     for (int index = 0; index < kMaxDoraIndicators; ++index) {
         state.round.dora_indicators[index] = prepared.dora_indicators[index];
@@ -268,6 +274,10 @@ MAHCU_HD inline void init_round_from_prepared(
     state.players.fan[current][kWinCurrentTile] = judged.fu == 0 ? judged.fan : 0;
     state.players.fu[current][kWinCurrentTile] = 0;
     state.round.next_deck_ix = next_index;
+    if (state.round.per_seat_queues != 0U) {
+        state.round.deck[kFirstDrawIndex] = static_cast<i8>(kDrawnDeckSentinel);
+        state.round.seat_draw_cnt[current] = 1U;
+    }
     state.round.last_draw = static_cast<i8>(new_tile);
     state.round.target = -1;
     state.round.draw_next = 0;

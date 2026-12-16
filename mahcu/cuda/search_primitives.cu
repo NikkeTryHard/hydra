@@ -36,6 +36,7 @@ struct CopyIndexedPairsArgs {
     int dst_stride = 0;
     u64* dst_lane_seeds = nullptr;
     u64 pair_seed_base = 0ULL;
+    bool enable_per_seat_queues = false;
 };
 
 struct InjectArgs {
@@ -43,6 +44,8 @@ struct InjectArgs {
     bool use_red_fives = true;
     bool enable_ura_dora = true;
     bool enable_single_double_yakuman = false;
+    bool enable_kokushi_ankan_chankan = true;
+    bool allow_double_ron = true;
 };
 
 struct alignas(16) InjectHeroWinSmem {
@@ -428,6 +431,23 @@ __global__ void __launch_bounds__(128, 4) copy_indexed_pairs_kernel(
     for (int j = 0; j < fast::kDeckStride; ++j) {
         dd[j] = sd[j];
     }
+    if (args.enable_per_seat_queues && dd[kDeckPerSeatFlagOff] == 0U) {
+        const u32 rp = dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kRoundPack)];
+        const int next_ix = static_cast<int>(static_cast<i8>(rp & 0xFFU));
+        if (next_ix >= kDeadWallTiles - 1 && next_ix <= kFirstDrawIndex) {
+            for (int ix = next_ix + 1; ix <= kFirstDrawIndex; ++ix) {
+                dd[ix] = kDrawnDeckSentinel;
+            }
+            const int d = kFirstDrawIndex - next_ix;
+            const u32 f1 = dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kFlags1)];
+            const int dealer = static_cast<int>((f1 >> 10U) & 3U);
+            for (int p = 0; p < kPlayers; ++p) {
+                const int rel = (p - dealer) & 3;
+                dd[kDeckSeatCntOff + p] = static_cast<u8>((d - rel + 3) >> 2);
+            }
+            dd[kDeckPerSeatFlagOff] = 1U;
+        }
+    }
     dst.cold[dst_lane] = src.cold[src_lane];
     if (args.dst_lane_seeds != nullptr) {
         // Assign both branches of fork pair `pair_id = dst_offset + i` the exact same fresh
@@ -448,7 +468,13 @@ __global__ void __launch_bounds__(
     const int hero = args.v.hero_seat & 3;
     u32 hi_word = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHiMasksAndYaku)];
     u32 flags0 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags0)];
+    const u32 flags1 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags1)];
     u32 cold_act = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kColdAction)];
+    const int tgt = static_cast<int>((flags1 >> 21U) & 0x3FU) - 1;
+    const bool has_tgt = (tgt >= 0 && tgt < kTileTypesWithRed);
+    const bool kan_decl = ((flags1 >> 28U) & 1U) != 0U;
+    const int ttype = has_tgt ? to_tile_type(tgt) : -1;
+    u32 opp_kokushi_tgt_mask = 0U;
 
     // 1. Overwrite each opponent's 4 SWAR hand words (preserving meld_count & n_kan in bits 24..29),
     //    recompute exact 34-bit wait mask, sync kColdAction tenpai_bits[opp], sync river-based
@@ -498,7 +524,11 @@ __global__ void __launch_bounds__(
         u64 cw = swar::fast_can_win_mask(tables, hm, hp, hs, hz);
         const u32 n_meld = (keep_melds >> 24U) & 7U;
         if (n_meld == 0U) {
-            cw |= kokushi_wait_mask_swar(hm, hp, hs, hz);
+            const u64 kok_cw = kokushi_wait_mask_swar(hm, hp, hs, hz);
+            cw |= kok_cw;
+            if (has_tgt && ((kok_cw >> static_cast<u32>(ttype)) & 1ULL) != 0ULL) {
+                opp_kokushi_tgt_mask |= 1U << static_cast<u32>(rel - 1);
+            }
         }
         batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kCanWinLo0 + opp)] =
             static_cast<u32>(cw & 0xFFFFFFFFULL);
@@ -531,7 +561,13 @@ __global__ void __launch_bounds__(
         if (opp_riichi_accepted && cw != 0ULL) {
             const u32 rp_h = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRoundPack)];
             const int rstep = static_cast<int>((rp_h >> 16U) & 0xFFU);
-            const int h_lim = (rstep < kActionHistoryLength) ? rstep : kActionHistoryLength;
+            int h_lim = (rstep < kActionHistoryLength) ? rstep : kActionHistoryLength;
+            // On a live discard claim window (`has_tgt && !kan_decl`), `history[rstep - 1]`
+            // ALREADY holds the current unclaimed discard `tgt` (`rules.hpp:1340`). Exclude it
+            // so riichi opponents waiting on `tgt` are not permanently self-furitened!
+            if (has_tgt && !kan_decl && h_lim > 0) {
+                --h_lim;
+            }
             bool seen_rii = false;
             u64 post_rii_disc = 0ULL;
             for (int hi = 0; hi < h_lim; ++hi) {
@@ -663,6 +699,22 @@ __global__ void __launch_bounds__(
                 cm.ura_dora_indicators[i] = -1;
             }
         }
+        // Wave C Per-Seat Draw Queues: when enabled on this rollout lane, mark already-drawn
+        // upper slots [next_ix+1..83] with kDrawnDeckSentinel and initialize exact bijective
+        // per-seat draw cursors matching [14..next_ix].
+        if (deck[kDeckPerSeatFlagOff] != 0U && next_ix >= kDeadWallTiles - 1 &&
+            next_ix <= kFirstDrawIndex) {
+            for (int ix = next_ix + 1; ix <= kFirstDrawIndex; ++ix) {
+                deck[ix] = kDrawnDeckSentinel;
+            }
+            const int d = kFirstDrawIndex - next_ix;
+            const u32 f1_w = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags1)];
+            const int dealer = static_cast<int>((f1_w >> 10U) & 3U);
+            for (int p = 0; p < kPlayers; ++p) {
+                const int rel = (p - dealer) & 3;
+                deck[kDeckSeatCntOff + p] = static_cast<u8>((d - rel + 3) >> 2);
+            }
+        }
     }
 
     // 3. Rebuild Hero's immediate Ron/Tsumo win-scoring cache AND (Bug 1B) on Hero claim/chankan
@@ -680,12 +732,10 @@ __global__ void __launch_bounds__(
     cm_h.fu[hero][0] = 0;
     cm_h.fu[hero][1] = 0;
 
-    const u32 flags1 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags1)];
-    const int tgt = static_cast<int>((flags1 >> 21U) & 0x3FU) - 1;
-    const bool has_tgt = (tgt >= 0 && tgt < kTileTypesWithRed);
     u32 clo = 0U;
     u32 chi = 0U;
     u32 hero_claim = 0U;
+    const u32 pending_win_mask = (flags1 >> 4U) & 0xFU;
     if (has_tgt) {
         clo = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimLo)];
         chi = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kClaimHi)];
@@ -693,6 +743,9 @@ __global__ void __launch_bounds__(
 #pragma unroll
         for (int rel = 1; rel <= 3; ++rel) {
             const int opp = (hero + rel) & 3;
+            if (((pending_win_mask >> static_cast<u32>(opp)) & 1U) != 0U) {
+                continue;
+            }
             fast::set_claim(clo, chi, opp, 0U);
             batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 0)] = 0U;
             batch.pmask[fast::aosoa_idx(k, 12, opp * 3 + 1)] = 0U;
@@ -709,20 +762,37 @@ __global__ void __launch_bounds__(
     const u32 em2 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kEnvMask2)];
     const bool hero_can_tsumo = ((em2 >> static_cast<u32>(kActionTsumo - 64)) & 1U) != 0U;
     const bool hero_can_ron = ((em2 >> static_cast<u32>(kActionRon - 64)) & 1U) != 0U;
+    const u32 hero_open_claims = (em2 >> 10U) & 0x7FFU;
+    const bool hero_open_pon_kan = (hero_open_claims & fast::kClaimPonKanBits) != 0U;
     const int last_draw = static_cast<int>((flags1 >> 15U) & 0x3FU) - 1;
-    const bool kan_decl = ((flags1 >> 28U) & 1U) != 0U;
-    const bool post_ron = ((flags1 >> 4U) & 0xFU) != 0U;
+    const bool post_ron = pending_win_mask != 0U;
     const int last_p = static_cast<int>((flags1 >> 12U) & 7U) - 1;
     const u32 rp_c = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRoundPack)];
     const int next_ix_c = static_cast<int>(static_cast<i8>(rp_c & 0xFFU));
     const int last_ix_c = static_cast<int>(static_cast<i8>((rp_c >> 8U) & 0xFFU));
     const bool is_haitei_c = (((flags1 >> 30U) & 1U) != 0U) || (next_ix_c < last_ix_c);
     const int left_p = (last_p >= 0 && last_p < kPlayers) ? ((last_p + 1) & 3) : -1;
-    const int ttype = has_tgt ? to_tile_type(tgt) : -1;
+    const int dist_hero = (last_p >= 0 && last_p < kPlayers) ? ((hero - last_p + 4) & 3) : 0;
     const int tgroup = (ttype >= 0 && ttype < 27) ? (ttype / 9) : 3;
     const int tidx = (tgroup < 3) ? (ttype - tgroup * 9) : (ttype - 27);
-    const bool can_opp_claim = has_tgt && !post_ron && last_p >= 0 && last_p < kPlayers;
+    const bool can_opp_claim = has_tgt && last_p >= 0 && last_p < kPlayers;
     const int prev_wind = static_cast<int>(cm_h.round) / kPlayers;
+
+    // Distinguish closed-kan (Ankan) vs added-kan (Kakan) during Chankan windows:
+    // ONLY Kokushi Musou may Chankan an Ankan (`rules.hpp:703-710`).
+    bool is_ankan_chankan = false;
+    if (kan_decl && can_opp_claim) {
+        const int l_mc = static_cast<int>(
+            (batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + last_p)] >> 24U) & 7U
+        );
+        for (int m = 0; m < l_mc && m < kMaxMelds; ++m) {
+            const u16 mw = batch.melds[fast::aosoa_idx(k, 16, last_p * kMaxMelds + m)];
+            if (!meld_is_empty(mw) && meld_target_type(mw) == ttype && meld_is_closed_kan(mw)) {
+                is_ankan_chankan = true;
+                break;
+            }
+        }
+    }
 
 #pragma unroll 1
     for (int rel = 0; rel < kPlayers; ++rel) {
@@ -739,7 +809,11 @@ __global__ void __launch_bounds__(
                 win_tile = is_ron ? tgt : last_draw;
                 do_eval = (win_tile >= 0 && win_tile < kTileTypesWithRed);
             }
-        } else if (can_opp_claim && seat != last_p) {
+        } else if (
+            can_opp_claim && seat != last_p &&
+            (((pending_win_mask >> static_cast<u32>(seat)) & 1U) == 0U)
+        ) {
+            const int dist_seat = (seat - last_p + 4) & 3;
             const u32 cw_lo =
                 batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kCanWinLo0 + seat)];
             const u32 cw_hi = (hi_word >> static_cast<u32>(seat * 2)) & 3U;
@@ -749,12 +823,27 @@ __global__ void __launch_bounds__(
             const bool opp_fur = (((flags0 >> static_cast<u32>(16 + seat)) |
                                    (flags0 >> static_cast<u32>(20 + seat))) &
                                   1U) != 0U;
-            if (opp_cw && !opp_fur) {
-                do_eval = true;
-                is_ron = true;
-                win_tile = tgt;
+            const bool opp_kokushi_tgt =
+                ((opp_kokushi_tgt_mask >> static_cast<u32>(rel - 1)) & 1U) != 0U;
+            const bool ankan_blocks_ron =
+                is_ankan_chankan && (!args.enable_kokushi_ankan_chankan || !opp_kokushi_tgt);
+            // Respect claim priority (`mask.hpp:204-295`): an opponent can only still hold an
+            // unanswered Ron when Hero is currently at Priority 3 (Ron) AND `seat` follows Hero
+            // in counterclockwise order from `last_p`. Earlier seats or lower Hero claim tiers
+            // (Pon/OpenKan/Chi) mean `seat`'s Ron opportunity already elapsed.
+            const bool opp_ron_still_open =
+                hero_can_ron && (dist_seat > dist_hero) && (!post_ron || args.allow_double_ron);
+            if (opp_cw && !opp_fur && !ankan_blocks_ron) {
+                if (opp_ron_still_open) {
+                    do_eval = true;
+                    is_ron = true;
+                    win_tile = tgt;
+                } else {
+                    // Seat's Ron window already elapsed without Ronning -> pass-furiten!
+                    flags0 |= 1U << static_cast<u32>(20 + seat);
+                }
             }
-            if (!kan_decl && !is_haitei_c && !seat_rii) {
+            if (!post_ron && !kan_decl && !is_haitei_c && !seat_rii) {
                 const u32 ohm =
                     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandM0 + seat)];
                 const u32 ohp =
@@ -763,7 +852,10 @@ __global__ void __launch_bounds__(
                     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandS0 + seat)];
                 const u32 ohz =
                     batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandZ0 + seat)];
-                if ((hero_claim & fast::kClaimPonKanBits) == 0U) {
+                // Pon/OpenKan (Priority 2/1) is only still open to an opponent while Hero is at
+                // Priority 3 (Ron); once Hero is offered Pon/OpenKan or Chi, opponent Pon/Kan has
+                // already elapsed (or is impossible by tile conservation).
+                if (hero_can_ron && (hero_claim & fast::kClaimPonKanBits) == 0U) {
                     const u32 grp_w =
                         (tgroup == 0) ? ohm : ((tgroup == 1) ? ohp : ((tgroup == 2) ? ohs : ohz));
                     const u32 folded = (grp_w >> static_cast<u32>(tidx * 3)) & 7U;
@@ -785,7 +877,8 @@ __global__ void __launch_bounds__(
                         }
                     }
                 }
-                if (seat == left_p && tgroup < 3) {
+                // Shimocha Chi (Priority 0) is only still open when Hero is at Ron or Pon/OpenKan.
+                if ((hero_can_ron || hero_open_pon_kan) && seat == left_p && tgroup < 3) {
                     opp_c |= compute_chi_claims_word(ohm, ohp, ohs, ohz, tgroup, tidx);
                 }
             }
@@ -1402,7 +1495,8 @@ void launch_copy_indexed_pairs(
     int dst_stride,
     cudaStream_t stream,
     u64* dst_lane_seeds,
-    u64 pair_seed_base
+    u64 pair_seed_base,
+    bool enable_per_seat_queues
 ) {
     if (count <= 0 || d_src_lanes == nullptr || dst.games <= 0) {
         return;
@@ -1411,7 +1505,13 @@ void launch_copy_indexed_pairs(
     copy_indexed_pairs_kernel<<<blocks, 128U, 0U, stream>>>(
         src,
         dst,
-        {d_src_lanes, count, dst_offset, dst_stride, dst_lane_seeds, pair_seed_base}
+        {d_src_lanes,
+         count,
+         dst_offset,
+         dst_stride,
+         dst_lane_seeds,
+         pair_seed_base,
+         enable_per_seat_queues}
     );
 }
 
@@ -1429,7 +1529,12 @@ void launch_inject_belief_worlds(
     inject_belief_worlds_kernel<<<blocks, 64U, 0U, stream>>>(
         batch,
         tables,
-        {views, rules.use_red_fives, rules.enable_ura_dora, rules.enable_single_double_yakuman}
+        {views,
+         rules.use_red_fives,
+         rules.enable_ura_dora,
+         rules.enable_single_double_yakuman,
+         rules.enable_kokushi_ankan_chankan,
+         rules.allow_double_ron}
     );
 }
 

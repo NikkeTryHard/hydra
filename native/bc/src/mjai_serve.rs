@@ -345,6 +345,7 @@ pub(crate) struct LiveGame {
     pending_resp: Option<PendingResp>,
     pending_kakan_commit: Option<usize>,
     pending_double_riichi: [bool; 4],
+    has_drawn_since_call: [bool; 4],
     pending_riichi_discard: Option<(u8, bool)>,
     last_legal: [bool; ACTION_COUNT],
     last_legal_v71: [bool; ACTION_COUNT_V71],
@@ -361,6 +362,7 @@ impl LiveGame {
             pending_resp: None,
             pending_kakan_commit: None,
             pending_double_riichi: [false; 4],
+            has_drawn_since_call: [false; 4],
             pending_riichi_discard: None,
             last_legal: [false; ACTION_COUNT],
             last_legal_v71: [false; ACTION_COUNT_V71],
@@ -445,6 +447,8 @@ impl LiveGame {
                 }
                 if oya14 { if let Some(d) = draw14 { st.add_tile(self.player_id, d); st.last_draw = d as i8; } st.current_player = oya; st.live_wall = st.live_wall.saturating_sub(1); }
                 self.pending_double_riichi = [false; 4];
+                self.has_drawn_since_call = [false; 4];
+                if oya14 { self.has_drawn_since_call[usize::from(oya)] = true; }
                 self.pending_riichi_discard = None;
                 self.pending_kakan_commit = None;
                 self.state = Some(st);
@@ -454,6 +458,7 @@ impl LiveGame {
                 if actor >= 4 { return Err("bad tsumo actor".to_owned()); }
                 if actor == self.player_id { let t = parse_tile37(&pai).ok_or("bad focal tsumo")?; st.add_tile(actor, t); st.last_draw = t as i8; } else { st.last_draw = -1; }
                 st.current_player = actor as u8; st.forbidden_discards[actor] = 0; st.kan_declared = false; st.live_wall = st.live_wall.saturating_sub(1);
+                self.has_drawn_since_call[actor] = true;
                 if st.river_len[actor] > 0 { st.is_first_turn = false; }
                 if !st.riichi_accepted[actor] { st.furiten_by_pass[actor] = false; }
             }
@@ -474,7 +479,8 @@ impl LiveGame {
                     let tg = (tsumogiri && lg[ACTION_TSUMOGIRI]) || (st.last_draw == t as i8 && !lg[usize::from(t)] && lg[ACTION_TSUMOGIRI]);
                     if !st.remove_tile(actor, t) { return Err("focal dahai tile not in hand".to_owned()); }
                     tg
-                } else { tsumogiri };
+                } else { tsumogiri && self.has_drawn_since_call[actor] };
+                self.has_drawn_since_call[actor] = false;
                 let (pos, rlen) = (st.next_history_pos(), st.river_len[actor]);
                 if rlen >= 32 { return Err("river overflow".to_owned()); }
                 st.rivers[actor][rlen] = RiverTile { tile37: t, history_pos: pos, tsumogiri: actual_tg, riichi: was_rd, gray: false };
@@ -506,6 +512,7 @@ impl LiveGame {
                 if lo == cf + 1 && hi == cf + 2 && cf % 9 <= 5 { forb |= 1u64 << (cf + 3); }
                 else if cf >= 3 && hi + 1 == cf && lo + 2 == cf && cf % 9 >= 3 { forb |= 1u64 << (cf - 3); }
                 st.forbidden_discards[actor] = forb;
+                self.has_drawn_since_call[actor] = false;
             }
             LiveEvent::Pon { actor, target, pai, consumed } => {
                 let st = self.state.as_mut().ok_or("pon before start_kyoku")?;
@@ -514,6 +521,7 @@ impl LiveGame {
                 if tile37_is_red(ci.called) { red[0] = true; } else if tile37_is_red(ci.cs[0]) || tile37_is_red(ci.cs[1]) { red[1] = true; }
                 push_meld(st, actor, WireMeld { kind: KIND_PON as u8, faces: [face, face, face, 0], red, count: 3, called_slot: 0, source_abs: ci.src as u8, call_pos: ci.pos, called_exposure: ci.exp, called_drawn: ci.drawn }, false)?;
                 st.pon_count[actor][usize::from(face)] += 1; st.forbidden_discards[actor] = 1u64 << face;
+                self.has_drawn_since_call[actor] = false;
             }
             LiveEvent::Daiminkan { actor, target, pai, consumed } => {
                 let st = self.state.as_mut().ok_or("daiminkan before start_kyoku")?;
@@ -522,6 +530,7 @@ impl LiveGame {
                 if tile37_is_red(ci.called) || ci.cs.iter().any(|&c| tile37_is_red(c)) { red[usize::from(!tile37_is_red(ci.called))] = true; }
                 push_meld(st, actor, WireMeld { kind: KIND_DAIMINKAN as u8, faces: [face; 4], red, count: 4, called_slot: 0, source_abs: ci.src as u8, call_pos: ci.pos, called_exposure: ci.exp, called_drawn: ci.drawn }, true)?;
                 st.flush_pending_dora(); st.defer_kan_dora = st.defer_kan_dora.saturating_add(1);
+                self.has_drawn_since_call[actor] = false;
             }
             LiveEvent::Ankan { actor, consumed } => {
                 if actor >= 4 || consumed.len() != 4 { return Err("bad ankan".to_owned()); }
@@ -537,10 +546,32 @@ impl LiveGame {
                 for s in &consumed { let t = parse_tile37(s).ok_or("bad ankan tile")?; any_red |= tile37_is_red(if actor == self.player_id { rem_flex5(st, actor, t).ok_or("ankan missing")? } else { t }); }
                 let pos = st.next_history_pos();
                 push_meld(st, actor, WireMeld { kind: KIND_ANKAN as u8, faces: [face; 4], red: [any_red, false, false, false], count: 4, called_slot: -1, source_abs: 4, call_pos: pos, called_exposure: 0, called_drawn: false }, true)?;
+                // M-02: Kokushi-Musou Chankan Ron window on opponent Ankan (Tenhou/MahJax/RiichiEnv rule).
+                if actor != self.player_id && st.meld_len[self.player_id] == 0 {
+                    const YAOCHUU: [usize; 13] = [0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33];
+                    let f_idx = usize::from(face);
+                    if YAOCHUU.contains(&f_idx) {
+                        let mut h = st.hand34[self.player_id];
+                        h[f_idx] = h[f_idx].saturating_add(1);
+                        let mut yao_kinds = 0usize;
+                        let mut total_yao = 0u8;
+                        for &y in &YAOCHUU {
+                            if h[y] > 0 { yao_kinds += 1; total_yao = total_yao.saturating_add(h[y]); }
+                        }
+                        let is_kokushi = yao_kinds == 13 && total_yao == 14;
+                        let furiten = st.furiten_by_discard[self.player_id] || st.furiten_by_pass[self.player_id];
+                        if is_kokushi && !furiten {
+                            st.last_player = actor as i8;
+                            st.target_tile = face as i8;
+                            st.kan_declared = true;
+                            self.pending_resp = Some(PendingResp { discarder: actor, tile37: face, is_chankan: true, can_ron: true, had_after_kan: false });
+                        }
+                    }
+                }
             }
             LiveEvent::Kakan { actor, pai } => { if actor >= 4 { return Err("bad kakan actor".to_owned()); } self.apply_kakan(actor, parse_tile37(&pai).ok_or("bad kakan pai")?)?; }
-            LiveEvent::Ryukyoku | LiveEvent::EndKyoku => { self.state = None; self.pending_riichi_discard = None; self.pending_kakan_commit = None; self.pending_double_riichi = [false; 4]; }
-            LiveEvent::EndGame => { self.state = None; self.game_init_wind = None; self.pending_riichi_discard = None; self.pending_kakan_commit = None; self.pending_double_riichi = [false; 4]; }
+            LiveEvent::Ryukyoku | LiveEvent::EndKyoku => { self.state = None; self.pending_riichi_discard = None; self.pending_kakan_commit = None; self.pending_double_riichi = [false; 4]; self.has_drawn_since_call = [false; 4]; }
+            LiveEvent::EndGame => { self.state = None; self.game_init_wind = None; self.pending_riichi_discard = None; self.pending_kakan_commit = None; self.pending_double_riichi = [false; 4]; self.has_drawn_since_call = [false; 4]; }
             LiveEvent::Dora { .. } | LiveEvent::ReachAccepted { .. } | LiveEvent::Hora { .. } | LiveEvent::Other => {}
         }
         Ok(())

@@ -78,6 +78,8 @@ struct RoundState {
     bool kan_declared = false;
     bool can_after_kan = false;
     bool can_robbing_kan = false;
+    u8 seat_draw_cnt[kPlayers] = {};
+    u8 per_seat_queues = 0;
 };
 
 struct State {

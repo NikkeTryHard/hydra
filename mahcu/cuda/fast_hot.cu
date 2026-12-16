@@ -25,15 +25,18 @@ namespace {
 
 constexpr unsigned int kHotBlockThreads = kShHandThreads;
 // Packed into the existing `init_flags` kernel argument (zero extra params):
-// bit 0 = init_rng, bit 1 = enable_special_abortive_draw, bit 2 = enable_nagashi_mangan.
+// bit 0 = init_rng, bit 1 = enable_special_abortive_draw, bit 2 = enable_nagashi_mangan,
+// bit 3 = per_seat_draw_queues.
 constexpr int kHotFlagInitRng = 1 << 0;
 constexpr int kHotFlagSpecialAbort = 1 << 1;
 constexpr int kHotFlagNagashi = 1 << 2;
+inline constexpr u32 kHotFlagPerSeatQueues = 1U << 3U;
 
-int pack_hot_init_flags(bool init_rng, const RuleConfig& rules) {
+int pack_hot_init_flags(bool init_rng, const RuleConfig& rules, bool per_seat_draw_queues = false) {
     return (init_rng ? kHotFlagInitRng : 0) |
         (rules.enable_special_abortive_draw ? kHotFlagSpecialAbort : 0) |
-        (rules.enable_nagashi_mangan ? kHotFlagNagashi : 0);
+        (rules.enable_nagashi_mangan ? kHotFlagNagashi : 0) |
+        (per_seat_draw_queues ? static_cast<int>(kHotFlagPerSeatQueues) : 0);
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
@@ -50,6 +53,40 @@ constexpr int kHotMinBlocksPerSm = 20;
 // strictly before Chi, so the active claimant's open row is its full claim row.
 __device__ __forceinline__ u32 open_claims_no_ron(u32 claim_lo, u32 claim_hi, int player) {
     return get_claim(claim_lo, claim_hi, player);
+}
+
+template <bool kPerSeat>
+__device__ __forceinline__ int hot_peek_draw_tile(
+    const DeviceBatch& batch,
+    int lane,
+    int next_deck_ix,
+    u32 flags1,
+    int draw_p
+) {
+    const u8* const dk = batch.deck + deck_idx(lane, 0);
+    if constexpr (!kPerSeat) {
+        return static_cast<int>(__ldg(dk + next_deck_ix));
+    } else {
+        const int dealer = static_cast<int>((flags1 >> 10U) & 3U);
+        const int ix = peek_seat_draw_ix(dk, dk + kDeckSeatCntOff, dealer, draw_p);
+        return static_cast<int>(dk[ix]);
+    }
+}
+
+template <bool kPerSeat>
+__device__ __forceinline__ void hot_commit_seat_draw(
+    const DeviceBatch& batch,
+    int lane,
+    u32 flags1,
+    int draw_p
+) {
+    if constexpr (kPerSeat) {
+        u8* const dk = batch.deck + deck_idx(lane, 0);
+        const int dealer = static_cast<int>((flags1 >> 10U) & 3U);
+        const int ix = peek_seat_draw_ix(dk, dk + kDeckSeatCntOff, dealer, draw_p);
+        dk[ix] = kDrawnDeckSentinel;
+        dk[kDeckSeatCntOff + draw_p] = static_cast<u8>(dk[kDeckSeatCntOff + draw_p] + 1U);
+    }
 }
 
 __device__ __forceinline__ void write_pmask_row(
@@ -69,10 +106,12 @@ __device__ __forceinline__ void write_pmask_row(
 // `kExternalAction` selects the externally driven one-step variant used by
 // `CudaBatch::step`: one supplied action per lane, no policy RNG, and every
 // rare transition forwarded to the cold kernel with the same action so the
-// reference rules decide it. The `<false>` instantiation is the self-play
-// kernel and keeps its 48-register, zero-spill code generation.
-template <bool kExternalAction, bool kCohort = false>
-__global__ __launch_bounds__(kHotBlockThreads, kHotMinBlocksPerSm) void self_play_hot_kernel(
+// reference rules decide it. The `<false, false, false>` instantiation is the
+// default self-play kernel and keeps its 48-register, zero-spill code generation;
+// `kPerSeat == true` uses 16 blocks/SM (64 regs/thr, STACK: 0) for CRN forks/search.
+template <bool kExternalAction, bool kCohort = false, bool kPerSeat = false>
+__global__
+__launch_bounds__(kHotBlockThreads, kPerSeat ? 16 : kHotMinBlocksPerSm) void self_play_hot_kernel(
     DeviceBatch batch,
     Tables tables,
     int target_decisions,
@@ -357,8 +396,9 @@ __global__ __launch_bounds__(kHotBlockThreads, kHotMinBlocksPerSm) void self_pla
                 const int ttype = fast_tile_type(tile);
 
                 // Issue global loads early so L2 latency hides behind SWAR hand/win ALU.
+                const int left = (cur + 1) & 3;
                 const int next_tile =
-                    static_cast<int>(__ldg(batch.deck + deck_idx(lane, next_deck_ix)));
+                    hot_peek_draw_tile<kPerSeat>(batch, lane, next_deck_ix, flags1, left);
                 u32 rm_lo = hot_at(kRiverMaskLo0 + cur);
 
                 // Tentatively subtract from shared hand and compute win mask + kokushi guard.
@@ -372,7 +412,6 @@ __global__ __launch_bounds__(kHotBlockThreads, kHotMinBlocksPerSm) void self_pla
                 const u64 cw_cur =
                     kok_cand ? 0ULL : fast_can_win_mask(tables, hm_a, hp_a, hs_a, hz_a);
 
-                const int left = (cur + 1) & 3;
                 u32 fur_pass_mask = 0U;
                 bool yaku_hit = false;
                 if ((ctrl & 0x000F0000U) != 0U) {
@@ -693,7 +732,7 @@ __global__ __launch_bounds__(kHotBlockThreads, kHotMinBlocksPerSm) void self_pla
                 const bool drawing_haitei = (next_deck_ix == last_deck_ix);
                 const int new_tile = (drawn_tile >= 0)
                     ? drawn_tile
-                    : static_cast<int>(__ldg(batch.deck + deck_idx(lane, next_deck_ix)));
+                    : hot_peek_draw_tile<kPerSeat>(batch, lane, next_deck_ix, flags1, draw_p);
                 const int new_type = fast_tile_type(new_tile);
                 const bool can_tsumo = cw_has_bit(draw_p, new_type);
 
@@ -737,6 +776,7 @@ __global__ __launch_bounds__(kHotBlockThreads, kHotMinBlocksPerSm) void self_pla
                     m1 = 0U;
                     m2 = 1U << (kActionTsumogiri - 64);
                     write_pmask_row(batch, lane, draw_p, 0U, 0U, m2);
+                    hot_commit_seat_draw<kPerSeat>(batch, lane, flags1, draw_p);
                     ++ctrl;
                     continue;
                 }
@@ -814,6 +854,7 @@ __global__ __launch_bounds__(kHotBlockThreads, kHotMinBlocksPerSm) void self_pla
                 m1 = nm1;
                 m2 = nm2;
                 write_pmask_row(batch, lane, draw_p, m0, m1, m2);
+                hot_commit_seat_draw<kPerSeat>(batch, lane, flags1, draw_p);
                 ++ctrl;
             }
         }
@@ -944,12 +985,18 @@ void launch_fast_hot_burst_with_rules(
     u64 base_seed,
     bool init_rng,
     const RuleConfig& rules,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool per_seat_draw_queues
 ) {
     static bool configured = false;
     if (!configured) {
         (void)cudaFuncSetAttribute(
-            self_play_hot_kernel<false>,
+            self_play_hot_kernel<false, false, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            self_play_hot_kernel<false, false, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
@@ -957,15 +1004,28 @@ void launch_fast_hot_burst_with_rules(
     }
     const unsigned int blocks =
         (static_cast<unsigned int>(batch.games) + kHotBlockThreads - 1U) / kHotBlockThreads;
-    self_play_hot_kernel<false><<<blocks, kHotBlockThreads, 0, stream>>>(
-        batch,
-        tables,
-        target_decisions,
-        burst_limit,
-        base_seed,
-        pack_hot_init_flags(init_rng, rules),
-        nullptr
-    );
+    const int flags = pack_hot_init_flags(init_rng, rules, per_seat_draw_queues);
+    if (per_seat_draw_queues) {
+        self_play_hot_kernel<false, false, true><<<blocks, kHotBlockThreads, 0, stream>>>(
+            batch,
+            tables,
+            target_decisions,
+            burst_limit,
+            base_seed,
+            flags,
+            nullptr
+        );
+    } else {
+        self_play_hot_kernel<false, false, false><<<blocks, kHotBlockThreads, 0, stream>>>(
+            batch,
+            tables,
+            target_decisions,
+            burst_limit,
+            base_seed,
+            flags,
+            nullptr
+        );
+    }
 }
 
 void launch_fast_hot_burst(
@@ -985,7 +1045,8 @@ void launch_fast_hot_burst(
         base_seed,
         init_rng,
         RuleConfig{},
-        stream
+        stream,
+        false
     );
 }
 
@@ -994,12 +1055,18 @@ void launch_fast_hot_external_step_with_rules(
     Tables tables,
     const i32* actions,
     const RuleConfig& rules,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool per_seat_draw_queues
 ) {
     static bool configured = false;
     if (!configured) {
         (void)cudaFuncSetAttribute(
-            self_play_hot_kernel<true>,
+            self_play_hot_kernel<true, false, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            self_play_hot_kernel<true, false, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
@@ -1011,15 +1078,14 @@ void launch_fast_hot_external_step_with_rules(
         return;
     }
     // Relative target (-1) with a burst of one: exactly one supplied action.
-    self_play_hot_kernel<true, false><<<blocks, kHotBlockThreads, 0, stream>>>(
-        batch,
-        tables,
-        -1,
-        1,
-        0ULL,
-        pack_hot_init_flags(false, rules),
-        actions
-    );
+    const int flags = pack_hot_init_flags(false, rules, per_seat_draw_queues);
+    if (per_seat_draw_queues) {
+        self_play_hot_kernel<true, false, true>
+            <<<blocks, kHotBlockThreads, 0, stream>>>(batch, tables, -1, 1, 0ULL, flags, actions);
+    } else {
+        self_play_hot_kernel<true, false, false>
+            <<<blocks, kHotBlockThreads, 0, stream>>>(batch, tables, -1, 1, 0ULL, flags, actions);
+    }
 }
 
 void launch_fast_hot_external_step(
@@ -1028,7 +1094,7 @@ void launch_fast_hot_external_step(
     const i32* actions,
     cudaStream_t stream
 ) {
-    launch_fast_hot_external_step_with_rules(batch, tables, actions, RuleConfig{}, stream);
+    launch_fast_hot_external_step_with_rules(batch, tables, actions, RuleConfig{}, stream, false);
 }
 
 void launch_fast_hot_cohort_step_with_rules(
@@ -1036,12 +1102,18 @@ void launch_fast_hot_cohort_step_with_rules(
     Tables tables,
     const i32* actions,
     const RuleConfig& rules,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool per_seat_draw_queues
 ) {
     static bool configured = false;
     if (!configured) {
         (void)cudaFuncSetAttribute(
-            self_play_hot_kernel<true, true>,
+            self_play_hot_kernel<true, true, false>,
+            cudaFuncAttributePreferredSharedMemoryCarveout,
+            100
+        );
+        (void)cudaFuncSetAttribute(
+            self_play_hot_kernel<true, true, true>,
             cudaFuncAttributePreferredSharedMemoryCarveout,
             100
         );
@@ -1052,15 +1124,14 @@ void launch_fast_hot_cohort_step_with_rules(
     if (blocks == 0U) {
         return;
     }
-    self_play_hot_kernel<true, true><<<blocks, kHotBlockThreads, 0, stream>>>(
-        batch,
-        tables,
-        -1,
-        1,
-        0ULL,
-        pack_hot_init_flags(false, rules),
-        actions
-    );
+    const int flags = pack_hot_init_flags(false, rules, per_seat_draw_queues);
+    if (per_seat_draw_queues) {
+        self_play_hot_kernel<true, true, true>
+            <<<blocks, kHotBlockThreads, 0, stream>>>(batch, tables, -1, 1, 0ULL, flags, actions);
+    } else {
+        self_play_hot_kernel<true, true, false>
+            <<<blocks, kHotBlockThreads, 0, stream>>>(batch, tables, -1, 1, 0ULL, flags, actions);
+    }
 }
 
 void launch_fast_hot_cohort_step(

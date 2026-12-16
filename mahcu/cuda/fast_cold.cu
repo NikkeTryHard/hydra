@@ -339,7 +339,8 @@ __device__ void pack_state_to_fast(
     if (write_deck) {
         // The wall is game-major, so one lane owns a contiguous 144-byte run:
         // 36 assembled u32 words cost five cache sectors instead of 136
-        // scattered byte stores.
+        // scattered byte stores. Bytes 136..139 hold seat_draw_cnt[0..3] and
+        // byte 140 mirrors per_seat_queues.
         u32* const deck32 = reinterpret_cast<u32*>(batch.deck + deck_idx(lane, 0));
         for (int w = 0; w < kDeckStride / 4; ++w) {
             u32 v = 0U;
@@ -347,10 +348,26 @@ __device__ void pack_state_to_fast(
                 const int i = 4 * w + k;
                 if (i < kPhysicalTiles) {
                     v |= static_cast<u32>(static_cast<u8>(state.round.deck[i])) << (8 * k);
+                } else if (i >= kDeckSeatCntOff && i < kDeckSeatCntOff + kPlayers) {
+                    v |= static_cast<u32>(state.round.seat_draw_cnt[i - kDeckSeatCntOff])
+                        << (8 * k);
+                } else if (i == kDeckPerSeatFlagOff) {
+                    v |= static_cast<u32>(state.round.per_seat_queues != 0U ? 1U : 0U) << (8 * k);
                 }
             }
             deck32[w] = v;
         }
+    } else if (state.round.per_seat_queues != 0U) {
+        // Same-round cold steps may consume live-wall draws, updating sentinels
+        // in [14..83] and seat_draw_cnt[0..3]. Keep [84..135] untouched because
+        // partial unpack only loaded [0..83].
+        for (int i = kDeadWallTiles; i <= kFirstDrawIndex; ++i) {
+            batch.deck[deck_idx(lane, i)] = static_cast<u8>(state.round.deck[i]);
+        }
+        for (int p = 0; p < kPlayers; ++p) {
+            batch.deck[deck_idx(lane, kDeckSeatCntOff + p)] = state.round.seat_draw_cnt[p];
+        }
+        batch.deck[deck_idx(lane, kDeckPerSeatFlagOff)] = 1U;
     }
     const int rstep = state.round.round_step;
     for (int i = history_start; i < rstep && i < kActionHistoryLength; ++i) {
@@ -568,8 +585,21 @@ __device__ void unpack_fast_to_state(
     state.round.history_overflow = ((rpack >> 30U) & 1U) != 0U;
     state.round.can_robbing_kan = ((rpack >> 31U) & 1U) != 0U;
 
+    const bool per_seat =
+        config.per_seat_draw_queues || (batch.deck[deck_idx(lane, kDeckPerSeatFlagOff)] != 0U);
+    state.round.per_seat_queues = per_seat ? 1U : 0U;
+    for (int p = 0; p < kPlayers; ++p) {
+        state.round.seat_draw_cnt[p] =
+            per_seat ? batch.deck[deck_idx(lane, kDeckSeatCntOff + p)] : 0U;
+    }
+
     if (load_full_deck || state.round.round_step >= kActionHistoryLength - 16) {
         for (int i = 0; i < kPhysicalTiles; ++i) {
+            state.round.deck[i] = static_cast<i8>(batch.deck[deck_idx(lane, i)]);
+        }
+    } else if (per_seat) {
+        // Per-seat draw queues can index any slot in [14..83] plus dead wall [0..13].
+        for (int i = 0; i <= kFirstDrawIndex; ++i) {
             state.round.deck[i] = static_cast<i8>(batch.deck[deck_idx(lane, i)]);
         }
     } else {
@@ -639,7 +669,8 @@ __device__ __forceinline__ void unpack_fast_to_state_warp(
     int lane,
     ColdShared& sh,
     int tid,
-    u32 mode
+    u32 mode,
+    bool cfg_per_seat
 ) {
     if (mode == kColdResetOnly) {
         if (tid == 0) {
@@ -830,11 +861,25 @@ __device__ __forceinline__ void unpack_fast_to_state_warp(
     }
     __syncwarp();
 
+    const bool per_seat = cfg_per_seat || (batch.deck[deck_idx(lane, kDeckPerSeatFlagOff)] != 0U);
+    if (tid == 0) {
+        sh.state.round.per_seat_queues = per_seat ? 1U : 0U;
+    }
+    if (tid < kPlayers) {
+        sh.state.round.seat_draw_cnt[tid] =
+            per_seat ? batch.deck[deck_idx(lane, kDeckSeatCntOff + tid)] : 0U;
+    }
+
     // Only the dead wall (0..13: rinshan + kan dora indicators) and the short
     // live draw window below next_deck_ix can be read before a round reset
-    // replaces the whole deck.
+    // replaces the whole deck (unless per-seat draw queues are active, which
+    // need the full 0..83 live+dead range).
     if (sh.state.round.round_step >= kActionHistoryLength - 16) {
         for (int i = tid; i < kPhysicalTiles; i += 32) {
+            sh.state.round.deck[i] = static_cast<i8>(batch.deck[deck_idx(lane, i)]);
+        }
+    } else if (per_seat) {
+        for (int i = tid; i <= kFirstDrawIndex; i += 32) {
             sh.state.round.deck[i] = static_cast<i8>(batch.deck[deck_idx(lane, i)]);
         }
     } else {
@@ -1132,6 +1177,21 @@ __device__ __forceinline__ void pack_state_to_fast_warp(
     if (write_deck) {
         for (int i = tid; i < kPhysicalTiles; i += 32) {
             batch.deck[deck_idx(lane, i)] = static_cast<u8>(sh.state.round.deck[i]);
+        }
+        if (tid < kPlayers) {
+            batch.deck[deck_idx(lane, kDeckSeatCntOff + tid)] = sh.state.round.seat_draw_cnt[tid];
+        } else if (tid == kPlayers) {
+            batch.deck[deck_idx(lane, kDeckPerSeatFlagOff)] =
+                sh.state.round.per_seat_queues != 0U ? 1U : 0U;
+        }
+    } else if (sh.state.round.per_seat_queues != 0U) {
+        for (int i = kDeadWallTiles + tid; i <= kFirstDrawIndex; i += 32) {
+            batch.deck[deck_idx(lane, i)] = static_cast<u8>(sh.state.round.deck[i]);
+        }
+        if (tid < kPlayers) {
+            batch.deck[deck_idx(lane, kDeckSeatCntOff + tid)] = sh.state.round.seat_draw_cnt[tid];
+        } else if (tid == kPlayers) {
+            batch.deck[deck_idx(lane, kDeckPerSeatFlagOff)] = 1U;
         }
     }
     const int rstep = sh.state.round.round_step;
@@ -1525,7 +1585,7 @@ __global__ void fast_cold_warp_kernel(
             }
             __syncwarp();
         }
-        unpack_fast_to_state_warp(batch, lane, sh, tid, mode);
+        unpack_fast_to_state_warp(batch, lane, sh, tid, mode, config.per_seat_draw_queues);
 
         if (tid == 0) {
             const u64 seed = resolve_lane_seed(batch, base_seed, lane);

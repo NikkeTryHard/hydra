@@ -14,16 +14,21 @@
 
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
+#include "fast_hand.hpp"
 #include "fast_state.hpp"
 #include "mahcu/action.hpp"
 #include "mahcu/aivat.hpp"
 #include "mahcu/common.hpp"
+#include "mahcu/cuda_batch.hpp"
 #include "mahcu/meld.hpp"
 #include "mahcu/river.hpp"
 #include "mahcu/tables.hpp"
 #include "mahcu/token_wire_v71.hpp"
+#include "mahcu/wall.hpp"
 #include "mahcu/yaku.hpp"
 
 namespace mahcu::aivat_detail {
@@ -925,17 +930,10 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
         }
     }
 
-    // 2) Kan-dora flip exact zero-mean control variate
-    const bool new_kan_dora = (!new_kyoku) && (n_kan_doras > static_cast<int>(av.last_n_kan_doras));
+    // 2) Kan-dora flip exact zero-mean control variate (loop handles +2 simultaneous flips!)
+    const int prev_n_kan = static_cast<int>(av.last_n_kan_doras);
+    const bool new_kan_dora = (!new_kyoku) && (n_kan_doras > prev_n_kan);
     if (new_kan_dora) {
-        const int obs_di = static_cast<int>(cm.dora_indicators[n_dora - 1]);
-        const int obs_f = (obs_di >= 0) ? to_tile_type(obs_di) : -1;
-        auto pre_unseen = [&](int f) -> int {
-            int u = 4 - compute_visible_face_cnt(a.batch, cm, g, dm, n_dora, f);
-            if (f == obs_f)
-                ++u;
-            return (u > 0) ? u : 0;
-        };
         auto net_dora_diff = [&](int ind_f) -> float {
             const int df = dora_next_face(ind_f);
             const int hc = player_full_face_cnt(a.batch, g, hero, df);
@@ -947,20 +945,35 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
             }
             return static_cast<float>(hc) - static_cast<float>(oc) * (1.0F / 3.0F);
         };
-        int u_loc = pre_unseen(lane);
-        float num_loc = static_cast<float>(u_loc) * net_dora_diff(lane);
-        if (lane < 2) {
-            const int f2 = 32 + lane;
-            const int u2 = pre_unseen(f2);
-            u_loc += u2;
-            num_loc += static_cast<float>(u2) * net_dora_diff(f2);
+        const int end_d =
+            (1 + n_kan_doras <= kMaxDoraIndicators) ? (1 + n_kan_doras) : kMaxDoraIndicators;
+        for (int kd = prev_n_kan + 1; kd < end_d; ++kd) {
+            const int cur_nd = kd + 1;
+            const int obs_di = static_cast<int>(cm.dora_indicators[kd]);
+            const int obs_f = (obs_di >= 0) ? to_tile_type(obs_di) : -1;
+            auto pre_unseen = [&](int f) -> int {
+                int u = 4 - compute_visible_face_cnt(a.batch, cm, g, dm, cur_nd, f);
+                if (f == obs_f)
+                    ++u;
+                return (u > 0) ? u : 0;
+            };
+            int u_loc = pre_unseen(lane);
+            float num_loc = static_cast<float>(u_loc) * net_dora_diff(lane);
+            if (lane < 2) {
+                const int f2 = 32 + lane;
+                const int u2 = pre_unseen(f2);
+                u_loc += u2;
+                num_loc += static_cast<float>(u2) * net_dora_diff(f2);
+            }
+            const int tot_u = warp_sum_i32(u_loc);
+            const float exp_num = warp_sum_f32(num_loc);
+            if (lane == 0 && tot_u > 0 && obs_f >= 0) {
+                const float exp_v = exp_num / static_cast<float>(tot_u);
+                const float obs_v = net_dora_diff(obs_f);
+                av.accum[kAivatKanDora] += (exp_v - obs_v) * lev;
+            }
         }
-        const int tot_u = warp_sum_i32(u_loc);
-        const float exp_num = warp_sum_f32(num_loc);
-        if (lane == 0 && tot_u > 0 && obs_f >= 0) {
-            const float exp_v = exp_num / static_cast<float>(tot_u);
-            const float obs_v = net_dora_diff(obs_f);
-            av.accum[kAivatKanDora] += (exp_v - obs_v) * lev;
+        if (lane == 0) {
             av.last_n_kan_doras = static_cast<u8>(n_kan_doras);
         }
     }
@@ -1381,28 +1394,33 @@ __global__ void __launch_bounds__(kBlockThreads, 4) aivat_pre_action_ura_kernel(
     const int actor = static_cast<int>((f1 >> 8U) & 3U);
     if (((f0 >> static_cast<u32>(actor)) & 1U) == 0U)
         return;  // not in riichi
-    if (((f1 >> 4U) & 0xFU) != 0U)
-        return;  // already handled first winner in multi-ron
+    const bool is_first_ron = (((f1 >> 4U) & 0xFU) == 0U);
 
     const fast::ColdMeta& cm = a.batch.cold[g];
     AivatLaneState& av = a.states[g];
     const u32 deal_key = (cm.deal << 8U) | (static_cast<u32>(cm.round) & 0xFFU);
-    if (av.last_ura_deal_key == deal_key)
-        return;
+    const u8 actor_bit = static_cast<u8>(1U << static_cast<u32>(actor));
+    const u8 ura_mask = (av.last_ura_deal_key == deal_key) ? av.pad0 : 0U;
+    if ((ura_mask & actor_bit) != 0U)
+        return;  // already scored this winner in this kyoku
 
     // Skip ultra-rare Chankan (robbing added kan) where pre-kan dora count can differ (G^- safe).
     const bool robbing = ((f1 >> 28U) & 1U) != 0U;
     if (robbing) {
-        if (lane == 0)
+        if (lane == 0) {
+            av.pad0 = static_cast<u8>(ura_mask | actor_bit);
             av.last_ura_deal_key = deal_key;
+        }
         return;
     }
 
     // Exact MahJax fu: 0 indicates Yakuman (ura dora adds 0 points -> exp - obs == 0 identically).
     const i32 exact_fu = cm.fu[actor][0];
     if (exact_fu <= 0) {
-        if (lane == 0)
+        if (lane == 0) {
+            av.pad0 = static_cast<u8>(ura_mask | actor_bit);
             av.last_ura_deal_key = deal_key;
+        }
         return;
     }
 
@@ -1528,15 +1546,9 @@ __global__ void __launch_bounds__(kBlockThreads, 4) aivat_pre_action_ura_kernel(
         if (pk <= 0.0F && k != obs_k)
             continue;
         const int bp = yaku_score(han0 + k, exact_fu, false);
-        const Sc4 sc_k = apply_win_sc100(
-            sc100,
-            actor,
-            tgt_seat,
-            oya,
-            cm.honba,
-            static_cast<int>(cm.kyotaku),
-            bp
-        );
+        const int eff_honba = (is_tsumo || is_first_ron) ? cm.honba : 0;
+        const int eff_kyotaku = (is_tsumo || is_first_ron) ? static_cast<int>(cm.kyotaku) : 0;
+        const Sc4 sc_k = apply_win_sc100(sc100, actor, tgt_seat, oya, eff_honba, eff_kyotaku, bp);
         const Util3 uk =
             eval_score_util_gpu(sc_k, iw4, static_cast<int>(cm.round), oya, actor == oya, hero);
         exp7 += pk * uk.u7d;
@@ -1551,7 +1563,631 @@ __global__ void __launch_bounds__(kBlockThreads, 4) aivat_pre_action_ura_kernel(
     av.accum[kAivatUra7d] += (exp7 - obs7);
     av.accum[kAivatUraMr] += (expm - obsm);
     av.accum[kAivatUraPl] += (expp - obsp);
+    av.pad0 = static_cast<u8>(ura_mask | actor_bit);
     av.last_ura_deal_key = deal_key;
+}
+
+// ADR-V72-038 VR-2: 4-Seat Self-Play RL AIVAT Helpers + Zero-Bias Imaginary-Deal
+// Inter-Kyoku Reshuffle Kernels (ALL STACK: 0!)
+
+__device__ __forceinline__ float aivat_rl_chan_scale_dev(int c) noexcept {
+    if (c == kAivatUra7d || c == kAivatOwnTsumo7d || c == kAivatOppTsumo7d ||
+        c == kAivatOwnForcedDi || c == kAivatOppForcedToSelf || c == kAivatOppForcedToOther ||
+        c == kAivatOwnDrawnDanger || c == kAivatOppDrawnChance) {
+        return 1.0F / 120.0F;
+    }
+    return 1.0F;
+}
+
+struct AivatRlSyncResetArgs {
+    fast::DeviceBatch batch;
+    AivatLaneState* states_4b;
+    const u8* mask_b_opt;
+};
+
+__global__ void __launch_bounds__(256, 4) aivat_rl_sync_reset_lanes_kernel(AivatRlSyncResetArgs a) {
+    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (g >= a.batch.games) {
+        return;
+    }
+    if (a.mask_b_opt != nullptr && a.mask_b_opt[g] == 0U) {
+        return;
+    }
+    const u32 rp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+    const fast::ColdMeta& cm = a.batch.cold[g];
+    const u32 deal_key = (cm.deal << 8U) | (static_cast<u32>(cm.round) & 0xFFU);
+    const u32 draw_key = ((cm.deal & 0xFFFFU) << 16U) | (rp & 0xFFFFU);
+    const u8 n_kan_doras = static_cast<u8>((rp >> 24U) & 7U);
+    const std::size_t games_u = static_cast<std::size_t>(a.batch.games);
+    const std::size_t g_u = static_cast<std::size_t>(g);
+#pragma unroll
+    for (int s = 0; s < kPlayers; ++s) {
+        AivatLaneState& av = a.states_4b[static_cast<std::size_t>(s) * games_u + g_u];
+#pragma unroll
+        for (int c = 0; c < kAivatChannels; ++c) {
+            av.accum[c] = 0.0F;
+        }
+        av.last_deal_key = deal_key;
+        av.last_draw_key = draw_key;
+        av.last_ura_deal_key = 0xFFFFFFFFU;
+        av.last_n_kan_doras = n_kan_doras;
+        av.hero_seat = static_cast<u8>(s);
+        av.pad0 = 0U;
+        av.pad1 = 0U;
+    }
+}
+
+struct AivatRlExtractStepArgs {
+    AivatLaneState* states_4b;
+    const float* w_lag20_opt;
+    float* delta_ch_b4x20_out;
+    float* cv4_b4_io;
+    const u8* valid_b_opt;
+    int games;
+    int delta_stride;
+};
+
+__global__ void __launch_bounds__(256, 4) aivat_rl_extract_step_delta_kernel(
+    AivatRlExtractStepArgs a
+) {
+    const int tid = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (tid >= a.games * kPlayers) {
+        return;
+    }
+    const int g = tid >> 2;
+    const int s = tid & 3;
+    const std::size_t games_u = static_cast<std::size_t>(a.games);
+    const std::size_t gs_idx = static_cast<std::size_t>(g) * static_cast<std::size_t>(kPlayers) +
+        static_cast<std::size_t>(s);
+    AivatLaneState& av =
+        a.states_4b[static_cast<std::size_t>(s) * games_u + static_cast<std::size_t>(g)];
+    const bool valid = (a.valid_b_opt == nullptr) || (a.valid_b_opt[g] != 0U);
+    const int stride = (a.delta_stride >= kAivatChannels) ? a.delta_stride : kAivatChannels;
+    float* const dst_ch = (a.delta_ch_b4x20_out != nullptr)
+        ? (a.delta_ch_b4x20_out + gs_idx * static_cast<std::size_t>(stride))
+        : nullptr;
+    float cv = 0.0F;
+#pragma unroll
+    for (int c = 0; c < kAivatChannels; ++c) {
+        const float raw = av.accum[c];
+        av.accum[c] = 0.0F;
+        const float scaled = valid ? (raw * aivat_rl_chan_scale_dev(c)) : 0.0F;
+        if (dst_ch != nullptr) {
+            dst_ch[c] = scaled;
+        }
+        if (valid && a.w_lag20_opt != nullptr) {
+            cv += a.w_lag20_opt[c] * scaled;
+        }
+    }
+    if (dst_ch != nullptr) {
+        for (int c = kAivatChannels; c < stride; ++c) {
+            dst_ch[c] = 0.0F;
+        }
+    }
+    if (valid && a.w_lag20_opt != nullptr && a.cv4_b4_io != nullptr) {
+        a.cv4_b4_io[gs_idx] += cv;
+    }
+}
+
+struct ImagDealCaptureArgs {
+    fast::DeviceBatch src;
+    fast::DeviceBatch dst;
+    const u8* valid_b;
+    const u8* kyoku_done_b;
+    const u8* term_done_b;
+    int* kd_t_out;
+    int* kd_g_out;
+    u8* kd_dealer_out;
+    u32* kd_cnt_io;
+    int cur_t;
+    int imag_cap;
+};
+
+__global__ void __launch_bounds__(256, 4) imag_deal_capture_step_kernel(ImagDealCaptureArgs a) {
+    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (g >= a.src.games) {
+        return;
+    }
+    if (a.valid_b[g] == 0U || a.kyoku_done_b[g] == 0U || a.term_done_b[g] != 0U) {
+        return;
+    }
+    const u32 rp = a.src.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+    const u32 dm = a.src.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kDiscAndMeta)];
+    const u32 f1 = a.src.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags1)];
+    // Strictly G_pre-deal opening-state guard (never reads hands or deck):
+    // not terminated, round_step == 0, all 4 discard counts == 0, target == -1.
+    if (((rp >> 28U) & 1U) != 0U || ((rp >> 16U) & 0xFFU) != 0U || (dm & 0xFFFFFU) != 0U ||
+        ((f1 >> 21U) & 63U) != 0U) {
+        return;
+    }
+    const u32 slot_u = atomicAdd(a.kd_cnt_io, 1U);
+    if (slot_u >= static_cast<u32>(a.imag_cap)) {
+        return;
+    }
+    const int dst_lane = static_cast<int>(slot_u);
+    a.kd_t_out[dst_lane] = a.cur_t;
+    a.kd_g_out[dst_lane] = g;
+    a.kd_dealer_out[dst_lane] = static_cast<u8>((f1 >> 8U) & 3U);
+
+#pragma unroll 1
+    for (int f = 0; f < fast::kHotWords; ++f) {
+        a.dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, f)] =
+            a.src.hot[fast::aosoa_idx(g, fast::kHotWords, f)];
+    }
+#pragma unroll 1
+    for (int f = 0; f < 12; ++f) {
+        a.dst.pmask[fast::aosoa_idx(dst_lane, 12, f)] = a.src.pmask[fast::aosoa_idx(g, 12, f)];
+    }
+#pragma unroll 1
+    for (int f = 0; f < 16; ++f) {
+        a.dst.melds[fast::aosoa_idx(dst_lane, 16, f)] = kEmptyMeld;
+    }
+    const uint4* const src_deck = reinterpret_cast<const uint4*>(a.src.deck + fast::deck_idx(g, 0));
+    uint4* const dst_deck = reinterpret_cast<uint4*>(a.dst.deck + fast::deck_idx(dst_lane, 0));
+#pragma unroll
+    for (int q = 0; q < fast::kDeckStride / 16; ++q) {
+        dst_deck[q] = src_deck[q];
+    }
+    a.dst.cold[dst_lane] = a.src.cold[g];
+}
+
+constexpr unsigned int kImagBlockThreads = 64U;
+
+struct ImagResetShared {
+    u8 deck[kPhysicalTiles][kImagBlockThreads];
+    u32 h[16][kImagBlockThreads];
+};
+
+__device__ __forceinline__ void philox4x32_round_dev(
+    u32& c0,
+    u32& c1,
+    u32& c2,
+    u32& c3,
+    u32 k0,
+    u32 k1
+) noexcept {
+    constexpr u64 kMul0 = 0xD2511F53ULL;
+    constexpr u64 kMul1 = 0xCD9E8D57ULL;
+    const u64 p0 = kMul0 * static_cast<u64>(c0);
+    const u64 p1 = kMul1 * static_cast<u64>(c2);
+    const u32 hi0 = static_cast<u32>(p0 >> 32U);
+    const u32 lo0 = static_cast<u32>(p0);
+    const u32 hi1 = static_cast<u32>(p1 >> 32U);
+    const u32 lo1 = static_cast<u32>(p1);
+    c0 = hi1 ^ c1 ^ k0;
+    c1 = lo1;
+    c2 = hi0 ^ c3 ^ k1;
+    c3 = lo0;
+}
+
+__device__ __forceinline__ void philox4x32_10_dev(
+    u32 c0,
+    u32 c1,
+    u32 c2,
+    u32 c3,
+    u32 k0,
+    u32 k1,
+    u32& o0,
+    u32& o1,
+    u32& o2,
+    u32& o3
+) noexcept {
+    constexpr u32 kWeyl0 = 0x9E3779B9U;
+    constexpr u32 kWeyl1 = 0xBB67AE85U;
+#pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        philox4x32_round_dev(c0, c1, c2, c3, k0, k1);
+        k0 += kWeyl0;
+        k1 += kWeyl1;
+    }
+    o0 = c0;
+    o1 = c1;
+    o2 = c2;
+    o3 = c3;
+}
+
+__device__ __forceinline__ void imag_add_face_regs(
+    u32& hm,
+    u32& hp,
+    u32& hs,
+    u32& hz,
+    int face
+) noexcept {
+    const int type = fast::fast_tile_type(face);
+    const int grp = fast::fast_tile_group(type);
+    const int idx = type - grp * 9;
+    const u32 add = (1U << static_cast<u32>(idx * 3)) + ((grp < 3) ? (1U << 27U) : 0U);
+    if (grp == 0) {
+        hm += add;
+    } else if (grp == 1) {
+        hp += add;
+    } else if (grp == 2) {
+        hs += add;
+    } else {
+        hz += add;
+    }
+    if (face >= kTileTypes) {
+        hz |= 1U << static_cast<u32>(21 + (face - kTileTypes));
+    }
+}
+
+__device__ __forceinline__ void imag_sub_type34_regs(
+    u32& hm,
+    u32& hp,
+    u32& hs,
+    u32& hz,
+    int type
+) noexcept {
+    const int grp = fast::fast_tile_group(type);
+    const int idx = type - grp * 9;
+    const u32 sub = (1U << static_cast<u32>(idx * 3)) + ((grp < 3) ? (1U << 27U) : 0U);
+    if (grp == 0) {
+        hm -= sub;
+    } else if (grp == 1) {
+        hp -= sub;
+    } else if (grp == 2) {
+        hs -= sub;
+    } else {
+        hz -= sub;
+    }
+}
+
+__device__ __forceinline__ u32
+imag_face_count_after_draw(int type, u32 hm, u32 hp, u32 hs, u32 hz) noexcept {
+    const int grp = fast::fast_tile_group(type);
+    const int idx = type - grp * 9;
+    const u32 w = (grp == 0) ? hm : ((grp == 1) ? hp : ((grp == 2) ? hs : hz));
+    u32 count = (w >> static_cast<u32>(idx * 3)) & 7U;
+    if (is_five_type(type)) {
+        count -= (hz >> static_cast<u32>(21 + grp)) & 1U;
+    }
+    return count;
+}
+
+// Register-only Kokushi-Musou 13-tile wait mask (ZERO stack arrays, STACK: 0!).
+__device__ __forceinline__ u64 kokushi_wait_mask_reg(u32 hm, u32 hp, u32 hs, u32 hz) noexcept {
+    if (!swar::fast_kokushi_candidate(hm, hp, hs)) {
+        return 0ULL;
+    }
+    int present = 0;
+    int pairs = 0;
+    int total = 0;
+    int missing = -1;
+    auto acc = [&](u32 cnt_u, int face_id) {
+        const int cnt = static_cast<int>(cnt_u);
+        total += cnt;
+        if (cnt > 0) {
+            ++present;
+            if (cnt == 2) {
+                ++pairs;
+            }
+        } else {
+            missing = face_id;
+        }
+    };
+    acc(hm & 7U, 0);
+    acc((hm >> 24U) & 7U, 8);
+    acc(hp & 7U, 9);
+    acc((hp >> 24U) & 7U, 17);
+    acc(hs & 7U, 18);
+    acc((hs >> 24U) & 7U, 26);
+    acc(hz & 7U, 27);
+    acc((hz >> 3U) & 7U, 28);
+    acc((hz >> 6U) & 7U, 29);
+    acc((hz >> 9U) & 7U, 30);
+    acc((hz >> 12U) & 7U, 31);
+    acc((hz >> 15U) & 7U, 32);
+    acc((hz >> 18U) & 7U, 33);
+    if (total != kInitialHandTiles) {
+        return 0ULL;
+    }
+    if (present == 13) {
+        return fast::kOrphanBitMask;
+    }
+    if (present == 12 && pairs == 1 && missing >= 0) {
+        return 1ULL << static_cast<u32>(missing);
+    }
+    return 0ULL;
+}
+
+__device__ __forceinline__ u64
+imag_win_mask_13(const Tables& tables, u32 hm, u32 hp, u32 hs, u32 hz) noexcept {
+    if (swar::fast_kokushi_candidate(hm, hp, hs)) {
+        return kokushi_wait_mask_reg(hm, hp, hs, hz);
+    }
+    return swar::fast_can_win_mask<true>(tables, hm, hp, hs, hz);
+}
+
+__device__ __forceinline__ void imag_flush_deck_lane(
+    const u8 deck_sh[kPhysicalTiles][kImagBlockThreads],
+    u8* MAHCU_RESTRICT deck,
+    int lane,
+    int tid
+) noexcept {
+    u32* const dst = reinterpret_cast<u32*>(deck + fast::deck_idx(lane, 0));
+    auto pack4 = [&](int base) -> u32 {
+        u32 v = 0U;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int j = base + k;
+            if (j < kPhysicalTiles) {
+                v |= static_cast<u32>(deck_sh[j][tid]) << static_cast<u32>(8 * k);
+            }
+        }
+        return v;
+    };
+#pragma unroll
+    for (int q = 0; q < fast::kDeckStride / 16; ++q) {
+        const int base = q * 16;
+        const uint4 val =
+            make_uint4(pack4(base), pack4(base + 4), pack4(base + 8), pack4(base + 12));
+        *reinterpret_cast<uint4*>(dst + q * 4) = val;
+    }
+}
+
+struct ImagDealReshuffleArgs {
+    fast::DeviceBatch batch;
+    Tables tables;
+    int count;
+    u64 rng_seed;
+    u64 rng_step;
+    u32 draw_idx_m;
+    u8 enable_ura_dora;
+    u8 enable_special_abortive;
+};
+
+__global__ void __launch_bounds__(kImagBlockThreads, 4) imag_deal_reshuffle_kernel(
+    ImagDealReshuffleArgs a
+) {
+    __shared__ ImagResetShared sh;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = static_cast<int>(blockIdx.x) * static_cast<int>(kImagBlockThreads) + tid;
+    if (lane >= a.count) {
+        return;
+    }
+
+    // 1) Independent Philox-4x32-10 Fisher-Yates shuffle over the canonical 136-tile wall.
+#pragma unroll 1
+    for (int id = 0; id < kPhysicalTiles; ++id) {
+        sh.deck[id][tid] = static_cast<u8>(tile_from_id(id));
+    }
+    const u64 mixed_key = mix_u64(a.rng_seed ^ mix_u64(a.rng_step ^ 0xA0761D6478BD642FULL));
+    const u32 k0 = static_cast<u32>(mixed_key);
+    const u32 k1 = static_cast<u32>(mixed_key >> 32U);
+    const u32 c3_step = static_cast<u32>(a.rng_step);
+    u32 rbuf0 = 0U;
+    u32 rbuf1 = 0U;
+    u32 rbuf2 = 0U;
+    u32 rbuf3 = 0U;
+    u32 blk_idx = 0U;
+    int rpos = 4;
+#pragma unroll 1
+    for (int i = kPhysicalTiles - 1; i > 0; --i) {
+        if (rpos == 4) {
+            philox4x32_10_dev(
+                static_cast<u32>(lane),
+                a.draw_idx_m,
+                blk_idx,
+                c3_step,
+                k0,
+                k1,
+                rbuf0,
+                rbuf1,
+                rbuf2,
+                rbuf3
+            );
+            ++blk_idx;
+            rpos = 0;
+        }
+        const u32 r = (rpos == 0) ? rbuf0 : ((rpos == 1) ? rbuf1 : ((rpos == 2) ? rbuf2 : rbuf3));
+        ++rpos;
+        const u32 other = static_cast<u32>((static_cast<u64>(r) * static_cast<u64>(i + 1)) >> 32U);
+        const u8 tmp = sh.deck[i][tid];
+        sh.deck[i][tid] = sh.deck[other][tid];
+        sh.deck[other][tid] = tmp;
+    }
+
+    // 2) Preserve pre-deal kyoku metadata (dealer, scores, winds, round, honba, kyotaku).
+    auto hidx = [lane](int f) -> u32 {
+        return fast::aosoa_idx(lane, fast::kHotWords, f);
+    };
+    const u32 old_f1 = a.batch.hot[hidx(fast::kFlags1)];
+    const u32 dealer_u = (old_f1 >> 10U) & 3U;
+    fast::ColdMeta& cm = a.batch.cold[lane];
+    u32 score_ge_10 = 0U;
+#pragma unroll
+    for (int p = 0; p < kPlayers; ++p) {
+        if (cm.score[p] >= kRiichiBetScore) {
+            score_ge_10 |= (1U << static_cast<u32>(p));
+        }
+    }
+
+    // 3) Deal exact 13-tile opening hands and exact wait masks (including Kokushi).
+    u64 cw0 = 0ULL;
+    u64 cw1 = 0ULL;
+    u64 cw2 = 0ULL;
+    u64 cw3 = 0ULL;
+#pragma unroll 1
+    for (int p = 0; p < kPlayers; ++p) {
+        u32 hm = 0U;
+        u32 hp = 0U;
+        u32 hs = 0U;
+        u32 hz = 0U;
+#pragma unroll 1
+        for (int t = 0; t < kInitialHandTiles; ++t) {
+            const int face = static_cast<int>(
+                sh.deck[kPhysicalTiles - kInitialHandTiles * kPlayers + p * kInitialHandTiles + t]
+                       [tid]
+            );
+            imag_add_face_regs(hm, hp, hs, hz, face);
+        }
+        sh.h[4 * p + 0][tid] = hm;
+        sh.h[4 * p + 1][tid] = hp;
+        sh.h[4 * p + 2][tid] = hs;
+        sh.h[4 * p + 3][tid] = hz;
+        const u64 cw = imag_win_mask_13(a.tables, hm, hp, hs, hz);
+        if (p == 0) {
+            cw0 = cw;
+        } else if (p == 1) {
+            cw1 = cw;
+        } else if (p == 2) {
+            cw2 = cw;
+        } else {
+            cw3 = cw;
+        }
+    }
+
+    // 4) Dealer's 14th drawn tile + exact opening legal action mask (incl. Tenhou & Double Riichi).
+    const u32 dealer_base = 4U * dealer_u;
+    u32 hmd = sh.h[dealer_base + 0U][tid];
+    u32 hpd = sh.h[dealer_base + 1U][tid];
+    u32 hsd = sh.h[dealer_base + 2U][tid];
+    u32 hzd = sh.h[dealer_base + 3U][tid];
+
+    const u32 tenpai_new = ((cw0 != 0ULL) ? 1U : 0U) | ((cw1 != 0ULL) ? 2U : 0U) |
+        ((cw2 != 0ULL) ? 4U : 0U) | ((cw3 != 0ULL) ? 8U : 0U);
+    const int new_tile = static_cast<int>(sh.deck[kFirstDrawIndex][tid]);
+    const int new_type = fast::fast_tile_type(new_tile);
+    const u64 dealer_cw =
+        (dealer_u == 0U) ? cw0 : ((dealer_u == 1U) ? cw1 : ((dealer_u == 2U) ? cw2 : cw3));
+    const bool can_tenhou = ((dealer_cw >> static_cast<u32>(new_type)) & 1ULL) != 0ULL;
+
+    imag_add_face_regs(hmd, hpd, hsd, hzd, new_tile);
+
+    u32 m0 = 0U;
+    u32 m1 = 0U;
+    fast::build_discard_mask37(hmd, hpd, hsd, hzd, m0, m1);
+    if (new_tile >= kTileTypes || imag_face_count_after_draw(new_tile, hmd, hpd, hsd, hzd) < 2U) {
+        fast::clear_face_from_mask37(new_tile, m0, m1);
+    }
+    u32 m2 = 1U << static_cast<u32>(kActionTsumogiri - 64);
+    const u64 kan34 = static_cast<u64>(swar::pack9_step3((hmd >> 2U) & 0x01249249U)) |
+        (static_cast<u64>(swar::pack9_step3((hpd >> 2U) & 0x01249249U)) << 9U) |
+        (static_cast<u64>(swar::pack9_step3((hsd >> 2U) & 0x01249249U)) << 18U) |
+        (static_cast<u64>(swar::pack7_step3((hzd >> 2U) & 0x00049249U)) << 27U);
+    m1 |= static_cast<u32>(kan34 << 5U);
+    m2 |= static_cast<u32>(kan34 >> 27U);
+
+    const int okinds = ((hmd & 7U) != 0U ? 1 : 0) + (((hmd >> 24U) & 7U) != 0U ? 1 : 0) +
+        ((hpd & 7U) != 0U ? 1 : 0) + (((hpd >> 24U) & 7U) != 0U ? 1 : 0) +
+        ((hsd & 7U) != 0U ? 1 : 0) + (((hsd >> 24U) & 7U) != 0U ? 1 : 0) +
+        swar::popcnt32(swar::pack7_step3((hzd | (hzd >> 1U) | (hzd >> 2U)) & 0x00049249U));
+    if (a.enable_special_abortive != 0U && okinds >= 9) {
+        m2 |= 1U << static_cast<u32>(kActionKyuushu - 64);
+    }
+    if (can_tenhou) {
+        m2 |= 1U << static_cast<u32>(kActionTsumo - 64);
+    }
+    if (cm.score[dealer_u] >= kRiichiBetScore &&
+        !swar::fast_prove_not_riichi(a.tables, hmd, hpd, hsd, hzd)) {
+        bool can_riichi = false;
+#pragma unroll 1
+        for (int f = 0; f < kTileTypes; ++f) {
+            if (swar_face_cnt(hmd, hpd, hsd, hzd, f) > 0) {
+                u32 tm = hmd;
+                u32 tp = hpd;
+                u32 ts = hsd;
+                u32 tz = hzd;
+                imag_sub_type34_regs(tm, tp, ts, tz, f);
+                if (imag_win_mask_13(a.tables, tm, tp, ts, tz) != 0ULL) {
+                    can_riichi = true;
+                    break;
+                }
+            }
+        }
+        if (can_riichi) {
+            m2 |= 1U << static_cast<u32>(kActionRiichi - 64);
+        }
+    }
+
+    // 5) Commit opening state into fast::DeviceBatch (mirrors fast_reset::commit_fresh_round).
+#pragma unroll
+    for (int p = 0; p < kPlayers; ++p) {
+        const bool is_dealer = static_cast<u32>(p) == dealer_u;
+        a.batch.hot[hidx(fast::kHandM0 + p)] = is_dealer ? hmd : sh.h[4 * p + 0][tid];
+        a.batch.hot[hidx(fast::kHandP0 + p)] = is_dealer ? hpd : sh.h[4 * p + 1][tid];
+        a.batch.hot[hidx(fast::kHandS0 + p)] = is_dealer ? hsd : sh.h[4 * p + 2][tid];
+        a.batch.hot[hidx(fast::kHandZ0 + p)] = is_dealer ? hzd : sh.h[4 * p + 3][tid];
+    }
+    u32* const pm = a.batch.pmask + fast::aosoa_idx(lane, 12, 0);
+#pragma unroll 1
+    for (int f = 0; f < 12; ++f) {
+        pm[static_cast<u32>(f) << 5U] = 0U;
+    }
+    u32* const pm_dealer =
+        a.batch.pmask + fast::aosoa_idx(lane, 12, static_cast<int>(dealer_u) * 3);
+    pm_dealer[0] = m0;
+    pm_dealer[32] = m1;
+    pm_dealer[64] = m2;
+    u16* const mel = a.batch.melds + fast::aosoa_idx(lane, 16, 0);
+#pragma unroll 1
+    for (int f = 0; f < 16; ++f) {
+        mel[static_cast<u32>(f) << 5U] = kEmptyMeld;
+    }
+
+    a.batch.hot[hidx(fast::kEnvMask0)] = m0;
+    a.batch.hot[hidx(fast::kEnvMask1)] = m1;
+    a.batch.hot[hidx(fast::kEnvMask2)] = m2;
+    a.batch.hot[hidx(fast::kFlags0)] = 0x0F000000U;
+    a.batch.hot[hidx(fast::kFlags1)] =
+        0xFU | (dealer_u << 8U) | (dealer_u << 10U) | (static_cast<u32>(new_tile + 1) << 15U);
+    a.batch.hot[hidx(fast::kRoundPack)] =
+        static_cast<u32>(kFirstDrawIndex - 1) | (static_cast<u32>(kDeadWallTiles) << 8U);
+    a.batch.hot[hidx(fast::kDiscAndMeta)] = score_ge_10 << 20U;
+    const u32 hi_cw = (static_cast<u32>(cw0 >> 32U) & 3U) |
+        ((static_cast<u32>(cw1 >> 32U) & 3U) << 2U) | ((static_cast<u32>(cw2 >> 32U) & 3U) << 4U) |
+        ((static_cast<u32>(cw3 >> 32U) & 3U) << 6U);
+    a.batch.hot[hidx(fast::kHiMasksAndYaku)] = hi_cw | 0xFFFF0000U;
+    a.batch.hot[hidx(fast::kClaimLo)] = 0U;
+    a.batch.hot[hidx(fast::kClaimHi)] = 0U;
+    a.batch.hot[hidx(fast::kFirstRiver)] = 0xFFFFFFFFU;
+#pragma unroll
+    for (int p = 0; p < kPlayers; ++p) {
+        a.batch.hot[hidx(fast::kRiverMaskLo0 + p)] = 0U;
+        const u64 cw = (p == 0) ? cw0 : ((p == 1) ? cw1 : ((p == 2) ? cw2 : cw3));
+        a.batch.hot[hidx(fast::kCanWinLo0 + p)] = static_cast<u32>(cw);
+    }
+    a.batch.hot[hidx(fast::kColdAction)] = tenpai_new << 16U;
+
+    u8* const lane_deck = a.batch.deck + static_cast<std::size_t>(lane) * fast::kDeckStride;
+    const u8 ps_flag = lane_deck[kDeckPerSeatFlagOff];
+    if (ps_flag != 0U) {
+        sh.deck[kFirstDrawIndex][tid] = kDrawnDeckSentinel;
+    }
+    imag_flush_deck_lane(sh.deck, a.batch.deck, lane, tid);
+    if (ps_flag != 0U) {
+        lane_deck[kDeckSeatCntOff + 0] = 0U;
+        lane_deck[kDeckSeatCntOff + 1] = 0U;
+        lane_deck[kDeckSeatCntOff + 2] = 0U;
+        lane_deck[kDeckSeatCntOff + 3] = 0U;
+        lane_deck[kDeckSeatCntOff + static_cast<int>(dealer_u)] = 1U;
+        lane_deck[kDeckPerSeatFlagOff] = 1U;
+    }
+
+    // 6) Update ONLY wall-derived ColdMeta fields (dora/ura/yaku); keep match state untouched!
+#pragma unroll
+    for (int i = 0; i < kMaxDoraIndicators; ++i) {
+        cm.dora_indicators[i] = static_cast<i8>(-1);
+        cm.ura_dora_indicators[i] = static_cast<i8>(-1);
+    }
+    cm.dora_indicators[0] = static_cast<i8>(sh.deck[kFirstDoraIndicatorIndex][tid]);
+    cm.ura_dora_indicators[0] = (a.enable_ura_dora != 0U)
+        ? static_cast<i8>(sh.deck[kFirstDoraIndicatorIndex - 1][tid])
+        : static_cast<i8>(-1);
+#pragma unroll
+    for (int p = 0; p < kPlayers; ++p) {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            cm.has_yaku[p][c] = 0U;
+            cm.fan[p][c] = 0;
+            cm.fu[p][c] = 0;
+        }
+    }
+    if (can_tenhou) {
+        cm.has_yaku[dealer_u][0] = 1U;
+        cm.fan[dealer_u][0] = 13;
+        cm.fu[dealer_u][0] = 0;
+    }
 }
 
 }  // namespace
@@ -1601,3 +2237,165 @@ void launch_aivat_pre_action_ura(
 }
 
 }  // namespace mahcu::aivat_detail
+
+namespace mahcu {
+
+void aivat_rl_sync_reset_lanes_async(
+    const CudaBatch& batch,
+    AivatLaneState* d_states_4b,
+    const std::uint8_t* d_mask_b_opt,
+    void* cuda_stream
+) {
+    fast::DeviceBatch fb{};
+    Tables tables{};
+    batch.get_fast_device_handles(&fb, &tables);
+    const unsigned int blocks = (static_cast<unsigned int>(fb.games) + 255U) / 256U;
+    if (blocks == 0U || d_states_4b == nullptr) {
+        return;
+    }
+    auto stream = static_cast<cudaStream_t>(cuda_stream);
+    aivat_detail::aivat_rl_sync_reset_lanes_kernel<<<blocks, 256U, 0U, stream>>>(
+        {fb, d_states_4b, d_mask_b_opt}
+    );
+}
+
+void aivat_rl_extract_step_delta_async(const AivatRlExtractStepDesc& desc, void* cuda_stream) {
+    if (desc.games <= 0 || desc.d_states_4b == nullptr) {
+        return;
+    }
+    const unsigned int total =
+        static_cast<unsigned int>(desc.games) * static_cast<unsigned int>(kPlayers);
+    const unsigned int blocks = (total + 255U) / 256U;
+    auto stream = static_cast<cudaStream_t>(cuda_stream);
+    aivat_detail::aivat_rl_extract_step_delta_kernel<<<blocks, 256U, 0U, stream>>>({
+        desc.d_states_4b,
+        desc.d_w_lag20_opt,
+        desc.d_delta_ch_b4x20_out,
+        desc.d_cv4_b4_io,
+        desc.d_valid_b_opt,
+        desc.games,
+        desc.delta_stride,
+    });
+}
+
+void imag_deal_capture_step_async(
+    const CudaBatch& src_batch,
+    CudaBatch& dst_imag_batch,
+    const ImagDealCaptureDesc& desc,
+    void* cuda_stream
+) {
+    if (desc.imag_cap <= 0 || desc.d_kd_cnt_io == nullptr) {
+        return;
+    }
+    fast::DeviceBatch src_fb{};
+    fast::DeviceBatch dst_fb{};
+    Tables tables{};
+    src_batch.get_fast_device_handles(&src_fb, &tables);
+    dst_imag_batch.get_fast_device_handles(&dst_fb, &tables);
+    const int capped = (desc.imag_cap < dst_fb.games) ? desc.imag_cap : dst_fb.games;
+    const unsigned int blocks = (static_cast<unsigned int>(src_fb.games) + 255U) / 256U;
+    if (blocks == 0U || capped <= 0) {
+        return;
+    }
+    auto stream = static_cast<cudaStream_t>(cuda_stream);
+    aivat_detail::imag_deal_capture_step_kernel<<<blocks, 256U, 0U, stream>>>({
+        src_fb,
+        dst_fb,
+        desc.d_valid_b,
+        desc.d_kyoku_done_b,
+        desc.d_term_done_b,
+        desc.d_kd_t_out,
+        desc.d_kd_g_out,
+        desc.d_kd_dealer_out,
+        desc.d_kd_cnt_io,
+        desc.cur_t,
+        capped,
+    });
+    dst_imag_batch.mark_fast_dirty();
+}
+
+void imag_deal_reshuffle_async(
+    CudaBatch& imag_batch,
+    const ImagDealReshuffleDesc& desc,
+    void* cuda_stream
+) {
+    if (desc.count <= 0) {
+        return;
+    }
+    fast::DeviceBatch fb{};
+    Tables tables{};
+    imag_batch.get_fast_device_handles(&fb, &tables);
+    const int n = (desc.count < fb.games) ? desc.count : fb.games;
+    const unsigned int blocks =
+        (static_cast<unsigned int>(n) + aivat_detail::kImagBlockThreads - 1U) /
+        aivat_detail::kImagBlockThreads;
+    if (blocks == 0U) {
+        return;
+    }
+    auto stream = static_cast<cudaStream_t>(cuda_stream);
+    aivat_detail::
+        imag_deal_reshuffle_kernel<<<blocks, aivat_detail::kImagBlockThreads, 0U, stream>>>({
+            fb,
+            tables,
+            n,
+            desc.rng_seed,
+            desc.rng_step,
+            desc.draw_idx_m,
+            desc.enable_ura_dora ? static_cast<u8>(1U) : static_cast<u8>(0U),
+            desc.enable_special_abortive ? static_cast<u8>(1U) : static_cast<u8>(0U),
+        });
+    imag_batch.mark_fast_dirty();
+}
+
+void imag_deal_download_states(
+    const CudaBatch& imag_batch,
+    const EngineConfig& config,
+    State* out,
+    int count,
+    void* cuda_stream
+) {
+    if (count <= 0 || out == nullptr) {
+        return;
+    }
+    fast::DeviceBatch fb{};
+    Tables tables{};
+    imag_batch.get_fast_device_handles(&fb, &tables);
+    const int n = (count < fb.games) ? count : fb.games;
+    if (n <= 0) {
+        return;
+    }
+    fb.games = n;
+    auto stream = static_cast<cudaStream_t>(cuda_stream);
+
+    struct DevUnpackGuard {
+        State* states = nullptr;
+        u32* deals = nullptr;
+
+        ~DevUnpackGuard() {
+            if (states != nullptr) {
+                (void)cudaFree(states);
+            }
+            if (deals != nullptr) {
+                (void)cudaFree(deals);
+            }
+        }
+    } guard{};
+
+    auto ck = [](cudaError_t err, const char* what) {
+        if (err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("imag_deal_download_states ") + what + ": " + cudaGetErrorString(err)
+            );
+        }
+    };
+    const std::size_t n_u = static_cast<std::size_t>(n);
+    ck(cudaMalloc(&guard.states, n_u * sizeof(State)), "cudaMalloc states");
+    ck(cudaMalloc(&guard.deals, n_u * sizeof(u32)), "cudaMalloc deals");
+    fast::launch_unpack_states(fb, guard.states, guard.deals, tables, config, stream);
+    ck(cudaGetLastError(), "launch_unpack_states");
+    ck(cudaMemcpyAsync(out, guard.states, n_u * sizeof(State), cudaMemcpyDeviceToHost, stream),
+       "cudaMemcpyAsync states");
+    ck(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+}
+
+}  // namespace mahcu
