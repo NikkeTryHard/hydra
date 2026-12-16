@@ -265,7 +265,7 @@ def test_end_to_end_mahcu_parity(args: argparse.Namespace) -> None:
     for rec in records:
         by_game.setdefault(rec["game_id"], {}).setdefault(rec["event_idx"], []).append(rec)
 
-    # ---- A. Verify Mortal 0308 end-to-end against libriichi + PyTorch ----
+    # A. Verify Mortal 0308 end-to-end against libriichi + PyTorch
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     device = torch.device("cuda")
@@ -306,6 +306,7 @@ def test_end_to_end_mahcu_parity(args: argparse.Namespace) -> None:
                         rq = dqn(brain(x), m)[0].cpu().numpy()
                     # Compare Q on common legal mask
                     common = (rec["mask"] > 0) & (ref_mask > 0)
+                    qd = -1.0
                     if common.any():
                         qd = float(np.abs(rec["q46"][common] - rq[common]).max())
                         m_q_max_diff = max(m_q_max_diff, qd)
@@ -379,7 +380,7 @@ def test_end_to_end_mahcu_parity(args: argparse.Namespace) -> None:
         for c in bad_ch[:15]:
             print(f"    ch {c:4d}: max_abs_diff={m_obs_max_ch[c]:.5f}")
 
-    # ---- B. Verify Epsilon-Prism v760 end-to-end against Java EpsilonMjaiServe ----
+    # B. Verify Epsilon-Prism v760 end-to-end against Java EpsilonMjaiServe
     eps_dev = "gpu:0" if args.prec == "bf16" else "cpu"
     eps_ref = EpsilonPrismMjaiLogEngine(
         snapshot_dir="/home/cachybtw/tmp/epsilon-prism/epsilon-prism-v760",

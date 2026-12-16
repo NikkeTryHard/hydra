@@ -22,6 +22,7 @@
 #include "hydra3/v71/config.hpp"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
+#include "v71_host_common.hpp"
 
 #ifdef HYDRA3_HAS_BC_RUST
 #include "hydra3/hydra3_bc.h"
@@ -78,26 +79,7 @@ struct CudaStreamGuard {
     CudaStreamGuard& operator=(CudaStreamGuard&&) = delete;
 };
 
-struct StreamSyncGuard {
-    cudaStream_t primary = nullptr;
-    cudaStream_t secondary = nullptr;
-
-    StreamSyncGuard(cudaStream_t a, cudaStream_t b) noexcept : primary(a), secondary(b) {}
-
-    ~StreamSyncGuard() {
-        if (primary != nullptr) {
-            (void)cudaStreamSynchronize(primary);
-        }
-        if (secondary != nullptr && secondary != primary) {
-            (void)cudaStreamSynchronize(secondary);
-        }
-    }
-
-    StreamSyncGuard(const StreamSyncGuard&) = delete;
-    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
-    StreamSyncGuard(StreamSyncGuard&&) = delete;
-    StreamSyncGuard& operator=(StreamSyncGuard&&) = delete;
-};
+using hydra3::v71::StreamSyncGuard;
 
 struct CudaEventGuard {
     cudaEvent_t ev = nullptr;

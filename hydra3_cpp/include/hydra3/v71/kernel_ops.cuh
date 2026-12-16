@@ -11,12 +11,10 @@
 
 namespace hydra3::v71::kernels {
 
-// ============================================================================
 // Pure Architecture-Neutral Common Kernel Implementations (cuda/v71/common/)
 // These NEVER include or dispatch to arch/g4/ or arch/h100/.
 // Public launch_v71_* wrappers in cuda/v71/runtime/kernel_dispatch.cu route
 // across Generic, BlackwellG4, and HopperH100 cleanly via GpuArchTier.
-// ============================================================================
 namespace common_impl {
 
 void launch_v71_bc_gather_offsets_common(
@@ -84,9 +82,7 @@ void launch_v71_scorer_dot_softcap_bwd_common(
 
 }  // namespace common_impl
 
-// ============================================================================
 // Explicit Per-GPU Dispatch Table (implemented in cuda/v71/runtime/kernel_dispatch.cu)
-// ============================================================================
 struct V71KernelOps {
     void (*bc_gather_minibatch)(const BcV71GatherConfig&, const BcV71GatherViews&, cudaStream_t) =
         nullptr;

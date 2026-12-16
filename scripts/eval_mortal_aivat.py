@@ -39,6 +39,29 @@ from eval_mortal_v4 import (  # noqa: E402
 )
 
 
+def _detect_v72_gpu_target() -> str:
+    env_gpu = os.environ.get("HYDRA3_V72_GPU", "").strip()
+    if env_gpu:
+        return env_gpu
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            text=True,
+            timeout=5.0,
+        ).lower()
+        if "gh200" in out:
+            return "gh200"
+        if "h100" in out:
+            return "h100"
+        if "pro 6000" in out or "rtx pro" in out:
+            return "rtxpro6000"
+        if "5070" in out:
+            return "rtx5070"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "rtx5070"
+
+
 class ChunkedHydra3Engine(Hydra3MjaiLogEngine):
     """Hydra3 engine supporting v7.1 (`mjai-serve`) & v7.2 (`mjai-serve-v72`) with bounded-VRAM chunking."""
 
@@ -49,6 +72,7 @@ class ChunkedHydra3Engine(Hydra3MjaiLogEngine):
         assets_dir: str,
         hydra_mode: str = "v71",
         v72_arch: str = "14m",
+        gpu_target: str = "",
         precision: str = "fp32",
         max_batch: int = 128,
         temperature: float = 0.0,
@@ -71,13 +95,15 @@ class ChunkedHydra3Engine(Hydra3MjaiLogEngine):
             )
             return
 
-        # v7.2 mjai-serve-v72 mode
+        # v7.2 mjai-serve-v72 mode (cli_mjai_v72.cpp requires --gpu and does not accept --max-batch/--temp)
         self.engine_type = "mjai-log"
         self.name = name
         self.player_ids = []
         self.seen_len = []
         self.total_decisions = 0
         self.total_batches = 0
+        extra = list(extra_args) if extra_args else []
+        has_gpu_arg = any(a == "--gpu" or a.startswith("--gpu=") for a in extra)
         cmd = [
             hydra3_bin,
             "mjai-serve-v72",
@@ -87,15 +113,14 @@ class ChunkedHydra3Engine(Hydra3MjaiLogEngine):
             v72_arch,
             "--assets",
             assets_dir,
-            "--max-batch",
-            str(max_batch),
             "--seed",
             str(seed),
-            "--temp",
-            str(temperature),
         ]
-        if extra_args:
-            cmd.extend(extra_args)
+        if not has_gpu_arg:
+            eff_gpu = gpu_target or _detect_v72_gpu_target()
+            cmd.extend(["--gpu", eff_gpu])
+        if extra:
+            cmd.extend(extra)
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -160,6 +185,11 @@ def ensure_aivat_binary(build_dir: Path) -> Path:
         str(hcpp / "libhydra3_v71_rl_host.a"),
         str(hcpp / "libhydra3_nn.a"),
         str(hcpp / "libhydra3_v72_kernels.a"),
+        *(
+            [str(hcpp / "libhydra3_v72_cutlass_sm90a.a")]
+            if (hcpp / "libhydra3_v72_cutlass_sm90a.a").is_file()
+            else []
+        ),
         str(hcpp / "libhydra3_v8_kernels.a"),
         str(hcpp / "libhydra3_device_profile.a"),
         str(build_dir / "mahcu" / "cuda" / "libmahcu_cuda.a"),
@@ -216,6 +246,7 @@ def _run_shard(args: argparse.Namespace) -> dict[str, Any]:
         assets_dir=args.assets,
         hydra_mode=args.hydra_mode,
         v72_arch=args.v72_arch,
+        gpu_target=args.gpu,
         precision=args.hydra_precision,
         max_batch=args.max_batch,
         temperature=0.0,
@@ -331,6 +362,8 @@ def _run_direction(direction: str, args: argparse.Namespace, out_log_dir: Path) 
                     "--shard-out",
                     str(shard_json),
                 ]
+                if args.gpu:
+                    cmd.extend(["--gpu", args.gpu])
                 if args.mortal_amp:
                     cmd.append("--mortal-amp")
                 if args.oorasu_pmcpa:
@@ -383,6 +416,12 @@ def main() -> int:
     )
     ap.add_argument("--hydra-mode", default="v71", choices=("v71", "v72"))
     ap.add_argument("--v72-arch", default="14m")
+    ap.add_argument(
+        "--gpu",
+        default="",
+        choices=("", "rtx5070", "rtxpro6000", "gh200", "h100"),
+        help="Optional explicit v7.2 GPU target (auto-detected when omitted)",
+    )
     ap.add_argument("--hydra-name", default="hydra3")
     ap.add_argument("--hydra-ckpt", required=True)
     ap.add_argument(
@@ -484,13 +523,18 @@ def main() -> int:
     ana_cmd = [
         sys.executable,
         str(SCRIPTS_DIR / "analyze_aivat.py"),
-        "--csv-1v3",
-        str(out_dir / "aivat_1v3.csv"),
-        "--style-1v3",
-        str(out_dir / "style_1v3.json"),
         "--out-json",
         str(out_dir / "aivat_report.json"),
     ]
+    if "1v3" in dirs:
+        ana_cmd.extend(
+            [
+                "--csv-1v3",
+                str(out_dir / "aivat_1v3.csv"),
+                "--style-1v3",
+                str(out_dir / "style_1v3.json"),
+            ]
+        )
     if "3v1" in dirs:
         ana_cmd.extend(
             [

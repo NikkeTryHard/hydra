@@ -33,8 +33,12 @@ MAHCU_HD inline void hand_sub37(i8* hand, int tile, int amount = 1) {
     // reference penalties are computed on the stepped state), and a negative
     // count would later fold into a three-bit SWAR field and index the lookup
     // tables far out of range.
-    const int next = static_cast<int>(hand[tile]) - amount;
-    hand[tile] = static_cast<i8>(next < 0 ? 0 : next);
+    const int idx = jax_idx_write(tile, kTileTypesWithRed);
+    if (idx < 0) {
+        return;
+    }
+    const int next = static_cast<int>(hand[idx]) - amount;
+    hand[idx] = static_cast<i8>(next < 0 ? 0 : next);
 }
 
 MAHCU_HD inline bool hand_has_red_of(const i8* hand, int tile_type) {
@@ -43,7 +47,7 @@ MAHCU_HD inline bool hand_has_red_of(const i8* hand, int tile_type) {
 
 MAHCU_HD inline bool hand_can_no_red_chi(const i8* hand, int tile, int action) {
     const int type = to_tile_type(tile);
-    if (type >= 27) {
+    if (type < 0 || type >= 27) {
         return false;
     }
     const int idx = chi_index(action);
@@ -93,7 +97,7 @@ MAHCU_HD inline bool hand_can_chi(const i8* hand, int tile, int action) {
 
 // Only ordinary copies count: a red five cannot be ponned as the black pair.
 MAHCU_HD inline bool hand_can_no_red_pon(const i8* hand, int tile) {
-    return hand[to_tile_type(tile)] >= 2;
+    return hand[jax_idx_read(to_tile_type(tile), kTileTypesWithRed)] >= 2;
 }
 
 MAHCU_HD inline bool hand_can_red_pon(const i8* hand, int tile) {
@@ -106,7 +110,7 @@ MAHCU_HD inline bool hand_can_pon(const i8* hand, int tile) {
 }
 
 MAHCU_HD inline bool hand_can_open_kan(const i8* hand, int tile) {
-    const int type = to_tile_type(tile);
+    const int type = jax_idx_read(to_tile_type(tile), kTileTypesWithRed);
     if (is_five_type(type)) {
         return hand[type] == 3 || (hand[to_red(type)] == 1 && hand[type] == 2);
     }

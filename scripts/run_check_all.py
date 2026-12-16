@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Parallel full-verification runner: (static analysis || test-fast), then GPU sanitizers."""
+"""Parallel full-verification runner: build once, then (static analysis || test-fast), then GPU sanitizers."""
+
+from __future__ import annotations
 
 import argparse
 import os
@@ -8,6 +10,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from _affected_tests import find_repo_root, resolve_affected_ctests
 from _mem_guard import ensure_mem_guarded_scope
 
 
@@ -24,15 +27,81 @@ def report(name: str, rc: int, dt: float) -> None:
     print(f"[check-all] {msg}", file=sys.stderr if rc else sys.stdout, flush=True)
 
 
+def _prebuild(bdir: str, affected_ref: str | None, cpus: int) -> int:
+    """Build required binaries once upfront so Phase-1 static analysis and tests never race Ninja."""
+    if not os.path.isfile(os.path.join(bdir, "build.ninja")):
+        print(
+            f"ERROR: {bdir}/build.ninja not found (run `pixi run configure` first)",
+            file=sys.stderr,
+        )
+        return 2
+    if affected_ref is None:
+        return subprocess.run(["cmake", "--build", bdir, "-j", str(cpus)], check=False).returncode
+
+    repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
+    ref = None if affected_ref == "auto" else affected_ref
+    plan = resolve_affected_ctests(repo, bdir, ref)
+    print(
+        f"[check-all] affected ({plan.diff_label}, {len(plan.changed_files)} changed): "
+        f"{plan.reason}",
+        flush=True,
+    )
+    if plan.run_all:
+        return subprocess.run(["cmake", "--build", bdir, "-j", str(cpus)], check=False).returncode
+    targets = sorted(plan.affected_bins)
+    if not targets:
+        return 0
+    rc = subprocess.run(["ninja", "-C", bdir, "-j", str(cpus), *targets], check=False).returncode
+    if rc != 0:
+        return rc
+    plan2 = resolve_affected_ctests(repo, bdir, ref)
+    if plan2.run_all:
+        return subprocess.run(["cmake", "--build", bdir, "-j", str(cpus)], check=False).returncode
+    extra_bins = sorted(plan2.affected_bins - plan.affected_bins)
+    if extra_bins:
+        return subprocess.run(
+            ["ninja", "-C", bdir, "-j", str(cpus), *extra_bins], check=False
+        ).returncode
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Run static analysis, test-fast, and GPU sanitizers.")
     ap.add_argument("build_dir")
     ap.add_argument("assets_dir")
     ap.add_argument("--full", action="store_true")
-    a = ap.parse_args()
-    ensure_mem_guarded_scope(label="hydra3-check-all")
+    ap.add_argument("--build", action="store_true")
+    ap.add_argument(
+        "--affected",
+        nargs="?",
+        const="auto",
+        default=None,
+        metavar="GIT_REF",
+        help="Run only tests & GPU sanitizers affected by current git diff (or diff vs GIT_REF)",
+    )
+    raw_argv = [arg for arg in sys.argv[1:] if arg != "--"]
+    a = ap.parse_args(raw_argv)
+    ensure_mem_guarded_scope(sys.argv, label="check-all")
 
     here, bdir = os.path.dirname(os.path.abspath(__file__)), os.path.abspath(a.build_dir)
+    cpus = max(1, os.cpu_count() or 8)
+    affected_ref = a.affected
+    if affected_ref is None:
+        env_aff = os.environ.get("HYDRA3_AFFECTED", "").strip()
+        if env_aff and env_aff.lower() not in ("0", "false", "no", "off"):
+            affected_ref = env_aff
+
+    t0 = time.monotonic()
+    if a.build:
+        print("[check-all] Phase 0: build targets", flush=True)
+        rc_build = _prebuild(bdir, affected_ref, cpus)
+        report("build", rc_build, time.monotonic() - t0)
+        if rc_build != 0:
+            return rc_build
+
+    aff_flags: list[str] = []
+    if affected_ref is not None:
+        aff_flags = ["--affected"] if affected_ref == "auto" else ["--affected", affected_ref]
     static_cmd = [
         "cmake",
         "--build",
@@ -42,16 +111,22 @@ def main() -> int:
         "cppcheck",
         "hydra3_clang_tidy",
     ]
-    fast_cmd = [sys.executable, f"{here}/run_test_fast.py", bdir, f"{bdir}/ctest_resources.json"]
+    fast_cmd = [
+        sys.executable,
+        f"{here}/run_test_fast.py",
+        bdir,
+        f"{bdir}/ctest_resources.json",
+        *aff_flags,
+    ]
     san_cmd = [
         sys.executable,
         f"{here}/run_gpu_sanitizers.py",
         bdir,
         a.assets_dir,
         *(["--full"] if a.full else []),
+        *aff_flags,
     ]
 
-    t0 = time.monotonic()
     print("[check-all] Phase 1: static analysis || test-fast", flush=True)
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_static = pool.submit(run_captured, static_cmd)

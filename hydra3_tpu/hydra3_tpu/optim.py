@@ -10,9 +10,9 @@ import math
 from typing import NamedTuple
 
 import jax
-import jax.lax as lax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 
 from .config import PION_PROMO, PION_SUPP, POLAR_EXPRESS_5, V72ModelConfig, V72RlConfig
 from .safetensors_io import ParamsDict, muon_slice_map
@@ -21,10 +21,10 @@ from .safetensors_io import ParamsDict, muon_slice_map
 class OptState(NamedTuple):
     """Combined optimizer state for Region-A MuonV72 and Region-B Cautious-AdamW."""
 
-    step: jax.Array            # scalar int32
-    muon_m: ParamsDict         # FP32 momentum buffers for Region-A keys
-    adam_m: ParamsDict         # FP32 first moment buffers for Region-B keys
-    adam_v: ParamsDict         # FP32 second moment buffers for Region-B keys
+    step: jax.Array  # scalar int32
+    muon_m: ParamsDict  # FP32 momentum buffers for Region-A keys
+    adam_m: ParamsDict  # FP32 first moment buffers for Region-B keys
+    adam_v: ParamsDict  # FP32 second moment buffers for Region-B keys
 
 
 class OptMetrics(NamedTuple):
@@ -33,7 +33,7 @@ class OptMetrics(NamedTuple):
     grad_norm_total: jax.Array
     grad_norm_region_a: jax.Array
     grad_norm_region_b: jax.Array
-    nonfinite: jax.Array       # bool scalar
+    nonfinite: jax.Array  # bool scalar
 
 
 def param_allows_wd(key: str) -> bool:
@@ -78,7 +78,9 @@ def _ns_wide(
     """5-step Newton-Schulz orthogonalization / Pion High-Pass NS for wide/square X [m, n], m <= n."""
     if ns_mode == "pion":
         # Strictly Promotion-then-Suppression (P-then-S, arXiv:2605.19282 Eqs. 7-8)
-        coeffs: tuple[tuple[float, float, float], ...] = (PION_PROMO,) * int(pion_kp) + (PION_SUPP,) * int(pion_ks)
+        coeffs: tuple[tuple[float, float, float], ...] = (PION_PROMO,) * int(pion_kp) + (
+            PION_SUPP,
+        ) * int(pion_ks)
         total_iters = len(coeffs)
     else:
         coeffs = POLAR_EXPRESS_5 if ns_iters >= 5 else ((3.4445, -4.7750, 2.0315),) * ns_iters
@@ -110,9 +112,9 @@ def _polar_express_5_wide(X: jax.Array, *, ns_iters: int = 5, bf16_ns: bool = Fa
 
 
 def _muon_step_slices_batch(
-    W_batch: jax.Array,      # [S, m, n] f32
-    G_batch: jax.Array,      # [S, m, n] f32
-    M_batch: jax.Array,      # [S, m, n] f32
+    W_batch: jax.Array,  # [S, m, n] f32
+    G_batch: jax.Array,  # [S, m, n] f32
+    M_batch: jax.Array,  # [S, m, n] f32
     *,
     lr_muon: jax.Array,
     muon_wd: float,
@@ -413,14 +415,16 @@ def optimizer_step(
     step_cand = opt_state.step + jnp.int32(1)
     step_new = jnp.where(has_nf, opt_state.step, step_cand)
     t_f = jnp.maximum(step_cand, jnp.int32(1)).astype(jnp.float32)
-    bc1_inv = 1.0 / (1.0 - (rl_cfg.adam_beta1 ** t_f))
-    bc2_inv = 1.0 / (1.0 - (rl_cfg.adam_beta2 ** t_f))
+    bc1_inv = 1.0 / (1.0 - (rl_cfg.adam_beta1**t_f))
+    bc2_inv = 1.0 / (1.0 - (rl_cfg.adam_beta2**t_f))
 
     eff_mode = resolve_opt_mode(rl_cfg)
     if eff_mode == "adamw":
         # Full-network Cautious-AdamW across BOTH Region A and Region B (zero norm/bias WD, NaN-safe)
         all_keys = list(params.keys())
-        missing_adam = [k for k in all_keys if (k not in opt_state.adam_m) or (k not in opt_state.adam_v)]
+        missing_adam = [
+            k for k in all_keys if (k not in opt_state.adam_m) or (k not in opt_state.adam_v)
+        ]
         if missing_adam:
             raise ValueError(
                 "optimizer_step with opt_mode='adamw' / use_muon=False requires OptState initialized with "
@@ -578,9 +582,8 @@ def update_ema(ema_params: ParamsDict, master_params: ParamsDict, beta: float) -
     return jax.tree.map(lambda e, m: b * e + one_m * m, ema_params, master_params)
 
 
-# ---------------------------------------------------------------------------
 # Exact Commit-E Schedules (v72_rl_trainer.cu:933-965, 1450-1486)
-# ---------------------------------------------------------------------------
+
 
 def scheduled_lr(
     base_lr: float,
@@ -602,7 +605,9 @@ def scheduled_lr(
         ratio = (float(g0) / float(max(int(step), g0))) ** float(power)
         return max(base_lr * mr, base_lr * ratio)
     if schedule_mode != "cosine":
-        raise ValueError(f"Unknown schedule_mode {schedule_mode!r}; expected 'cosine' or 'powerlaw'")
+        raise ValueError(
+            f"Unknown schedule_mode {schedule_mode!r}; expected 'cosine' or 'powerlaw'"
+        )
     tau = min(1.0, float(max(0, step - warmup)) / float(max(1, total - warmup)))
     return base_lr * (mr + (1.0 - mr) * 0.5 * (1.0 + math.cos(math.pi * tau)))
 
@@ -626,7 +631,9 @@ def scheduled_kl_unif(
         ratio = (float(g0) / float(max(int(step), g0))) ** float(power)
         return max(ke, ks * ratio)
     if schedule_mode != "cosine":
-        raise ValueError(f"Unknown schedule_mode {schedule_mode!r}; expected 'cosine' or 'powerlaw'")
+        raise ValueError(
+            f"Unknown schedule_mode {schedule_mode!r}; expected 'cosine' or 'powerlaw'"
+        )
     tau_e = min(1.0, float(max(0, step - 1)) / float(max(1, total - 1)))
     cos_e = 0.5 * (1.0 + math.cos(math.pi * tau_e))
     return kl_end + (kl_start - kl_end) * cos_e
@@ -701,7 +708,11 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
     if critic_only:
         alpha_q = 0.0
     else:
-        f_a = min(1.0, float(rl_gen - 1) / float(rl_cfg.alpha_q_warmup_gens)) if rl_cfg.alpha_q_warmup_gens > 0 else 1.0
+        f_a = (
+            min(1.0, float(rl_gen - 1) / float(rl_cfg.alpha_q_warmup_gens))
+            if rl_cfg.alpha_q_warmup_gens > 0
+            else 1.0
+        )
         alpha_q = rl_cfg.alpha_q_start + f_a * (rl_cfg.alpha_q_end - rl_cfg.alpha_q_start)
 
     eff_privq_ema = min(rl_cfg.privq_ema_beta, 0.90) if critic_only else rl_cfg.privq_ema_beta

@@ -21,50 +21,11 @@
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
+#include "v71_host_common.hpp"
 
 namespace hydra3::v71 {
 
 namespace {
-
-[[nodiscard]] bool float_close(float a, float b) noexcept {
-    if (!std::isfinite(a) || !std::isfinite(b)) {
-        return false;
-    }
-    const float tol = std::min(1.0e-6F, 1.0e-5F * std::max(std::fabs(a), std::fabs(b)));
-    return std::fabs(a - b) <= tol;
-}
-
-[[nodiscard]] bool configs_match(const V71ModelConfig& a, const V71ModelConfig& b) noexcept {
-    return a.width == b.width && a.depth == b.depth && a.heads == b.heads && a.ff == b.ff &&
-        a.token_width == b.token_width && a.num_actions == b.num_actions &&
-        a.critic_classes == b.critic_classes && a.pma_seeds == b.pma_seeds &&
-        a.hl_gauss_bins == b.hl_gauss_bins && a.belief_rank == b.belief_rank &&
-        a.b3_outcome_classes == b.b3_outcome_classes && a.priv_feat_dim == b.priv_feat_dim &&
-        float_close(a.logit_softcap, b.logit_softcap) && float_close(a.rms_eps, b.rms_eps) &&
-        a.enable_belief_heads == b.enable_belief_heads && a.is_priv_critic == b.is_priv_critic;
-}
-
-struct StreamSyncGuard {
-    cudaStream_t stream = nullptr;
-    bool armed = true;
-
-    explicit StreamSyncGuard(cudaStream_t s) noexcept : stream(s) {}
-
-    ~StreamSyncGuard() noexcept {
-        if (armed) {
-            (void)cudaStreamSynchronize(stream);
-        }
-    }
-
-    void disarm() noexcept {
-        armed = false;
-    }
-
-    StreamSyncGuard(const StreamSyncGuard&) = delete;
-    StreamSyncGuard& operator=(const StreamSyncGuard&) = delete;
-    StreamSyncGuard(StreamSyncGuard&&) = delete;
-    StreamSyncGuard& operator=(StreamSyncGuard&&) = delete;
-};
 
 void copy_d2h(void* dst, const void* src, std::size_t bytes, cudaStream_t s, const char* what) {
     if (bytes > 0U) {
@@ -190,7 +151,7 @@ void load_v71_checkpoint(
 ) {
     const SafeTensorsFile st(path);
     const V71CheckpointMeta meta = parse_v71_checkpoint_metadata_map(st.metadata(), path);
-    if (!configs_match(meta.config, params.config())) {
+    if (!v71_model_configs_match(meta.config, params.config())) {
         throw std::runtime_error(
             "v7.1 checkpoint V71ModelConfig does not match destination V71PolicyParams"
         );

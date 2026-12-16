@@ -63,7 +63,11 @@ def _reg_inc_beta(a: float, b: float, x: float) -> float:
     if x >= 1.0:
         return 1.0
     bt = math.exp(
-        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
     )
     if x < (a + 1.0) / (a + b + 2.0):
         return bt * _betacf(a, b, x) / a
@@ -94,7 +98,9 @@ def _student_t_crit_95(df: int) -> float:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Paired deal-group PL120 difference between eval JSONs")
+    ap = argparse.ArgumentParser(
+        description="Paired deal-group PL120 difference between eval JSONs"
+    )
     ap.add_argument("eval_a", type=Path, help="Treatment / candidate eval JSON (A)")
     ap.add_argument("eval_b", type=Path, help="Control / baseline eval JSON (B)")
     ap.add_argument(
@@ -170,10 +176,9 @@ def main() -> int:
     var_a = sum((float(x) - mean_a) ** 2 for x in va) / max(1, n - 1)
     var_b = sum((float(x) - mean_b) ** 2 for x in vb) / max(1, n - 1)
     unpaired_se = math.sqrt((var_a + var_b) / n)
-    corr = (
-        sum((float(a) - mean_a) * (float(b) - mean_b) for a, b in zip(va, vb, strict=True))
-        / max(1.0e-12, math.sqrt(max(1.0e-12, var_a * var_b)) * max(1, n - 1))
-    )
+    corr = sum(
+        (float(a) - mean_a) * (float(b) - mean_b) for a, b in zip(va, vb, strict=True)
+    ) / max(1.0e-12, math.sqrt(max(1.0e-12, var_a * var_b)) * max(1, n - 1))
 
     out = {
         "field": field,

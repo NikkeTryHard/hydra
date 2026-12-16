@@ -1,10 +1,10 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 
 #include "detail/v8_mxfp8_sm120a_common.cuh"
@@ -18,11 +18,28 @@ namespace {
 constexpr std::size_t kMaxCachedDevices = 32U;
 
 struct CachedDeviceCaps {
-    std::atomic<bool> ready{false};
+    std::once_flag once;
     V8DeviceCaps caps{};
 };
 
 CachedDeviceCaps g_device_caps_cache[kMaxCachedDevices];
+
+[[nodiscard]] V8DeviceCaps query_v8_caps_uncached(int dev) noexcept {
+    int cc_major = 0;
+    int cc_minor = 0;
+    int sm_count = 0;
+    int l2_bytes = 0;
+    int max_optin = 0;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return V8DeviceCaps{};
+    }
+    (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
+    (void)cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev);
+    (void)cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    return make_v8_device_caps(cc_major, cc_minor, sm_count, l2_bytes, max_optin);
+}
 
 __device__ __forceinline__ void smem_reduce_add_vec8(
     float s_red[4][32],
@@ -683,31 +700,22 @@ void dispatch_attnres_bwd_w(
 V8DeviceCaps query_v8_device_caps() noexcept {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void)cudaGetLastError();
         return V8DeviceCaps{};
     }
     const auto idx = static_cast<std::size_t>(dev);
-    if (idx < kMaxCachedDevices && g_device_caps_cache[idx].ready.load(std::memory_order_acquire)) {
-        return g_device_caps_cache[idx].caps;
+    if (idx >= kMaxCachedDevices) {
+        return query_v8_caps_uncached(dev);
     }
-    int cc_major = 0;
-    int cc_minor = 0;
-    int sm_count = 0;
-    int l2_bytes = 0;
-    int max_optin = 0;
-    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+    CachedDeviceCaps& slot = g_device_caps_cache[idx];
+    try {
+        std::call_once(slot.once, [&slot, dev]() noexcept {
+            slot.caps = query_v8_caps_uncached(dev);
+        });
+    } catch (...) {
         return V8DeviceCaps{};
     }
-    (void)cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev);
-    (void)cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev);
-    (void)cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-    const V8DeviceCaps caps =
-        make_v8_device_caps(cc_major, cc_minor, sm_count, l2_bytes, max_optin);
-    if (idx < kMaxCachedDevices) {
-        g_device_caps_cache[idx].caps = caps;
-        g_device_caps_cache[idx].ready.store(true, std::memory_order_release);
-    }
-    return caps;
+    return slot.caps;
 }
 
 void launch_v8_block_attnres_rmsnorm_fwd(

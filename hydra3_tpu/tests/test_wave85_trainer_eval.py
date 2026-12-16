@@ -55,12 +55,8 @@ if str(_TPU_PKG_ROOT) not in sys.path:
 
 import _mahcu_tpu_ext as mext  # type: ignore[import-not-found]
 import jax
-import jax.lax as lax
 import jax.numpy as jnp
 import numpy as np
-from jax import export
-from jax._src import mesh as jax_mesh
-
 from hydra3_tpu.config import V72ModelConfig, V72RlConfig
 from hydra3_tpu.eval_tpu import (
     _EVAL_WARMED_KEYS,
@@ -74,7 +70,6 @@ from hydra3_tpu.kernels.dispatch import make_kernel_ops
 from hydra3_tpu.model import _f32, forward_model
 from hydra3_tpu.optim import init_opt_state, optimizer_step
 from hydra3_tpu.rl_loss import (
-    compute_semimdp_gae,
     privq_fork_pair_loss,
     privq_minibatch_loss,
     privq_tv_loss,
@@ -91,6 +86,8 @@ from hydra3_tpu.trainer import (
     _put_part_league_step,
     make_initial_train_state,
 )
+from jax import export, lax
+from jax._src import mesh as jax_mesh
 
 
 def _max_abs(a: jax.Array, b: jax.Array) -> float:
@@ -143,7 +140,7 @@ def _extract_func_body(mlir: str, func_name: str) -> str:
     assert idx >= 0, f"Function @{func_name} not found in MLIR"
     b0 = mlir.find("{", idx)
     block, _ = _extract_balanced_block(mlir, b0)
-    return mlir[idx : b0] + block
+    return mlir[idx:b0] + block
 
 
 def _make_tpu_v6e_mesh():
@@ -223,15 +220,17 @@ def _make_prod_14m_trainer_and_shapes():
     return trainer, shapes
 
 
-# ---------------------------------------------------------------------------
 # Test 1: critic_mb_step_fn Zero-Copy TV Parity + TPU v6e HLO/StableHLO Proof
-# ---------------------------------------------------------------------------
 
 
 def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
     # Part A: Exact numerical parity across all (tv_active, fork) combos (XLA fast model)
-    a_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False)
-    q_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=True)
+    a_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False
+    )
+    q_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=True
+    )
     rl_cfg = V72RlConfig(
         gens=4,
         batch_per_cohort=6,
@@ -255,7 +254,9 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
         tv_critic_weight=0.25,
         tv_critic_passes=1,
     )
-    trainer = Hydra3TpuTrainer(a_cfg, q_cfg, rl_cfg, pack_steps=2, seed=404, auto_warmup_compile=False)
+    trainer = Hydra3TpuTrainer(
+        a_cfg, q_cfg, rl_cfg, pack_steps=2, seed=404, auto_warmup_compile=False
+    )
     assert trainer._use_unified_tv and not trainer._use_separate_tv
 
     # Multi-pass TV (tv_critic_passes > 1) must route to separate TV so 1x/gen unified path stays minimal
@@ -271,7 +272,9 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
         tv_critic_weight=0.25,
         tv_critic_passes=2,
     )
-    tr_tv2 = Hydra3TpuTrainer(a_cfg, q_cfg, rl_tv2, pack_steps=2, seed=405, auto_warmup_compile=False)
+    tr_tv2 = Hydra3TpuTrainer(
+        a_cfg, q_cfg, rl_tv2, pack_steps=2, seed=405, auto_warmup_compile=False
+    )
     assert (not tr_tv2._use_unified_tv) and tr_tv2._use_separate_tv
 
     qp = init_model_params(q_cfg, seed=21)
@@ -283,12 +286,14 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
     v0, v1 = pool.views(0), pool.views(1)
 
     rng = np.random.default_rng(808)
-    n_slots, n_g, B_m = 4, 2, 12
+    B_m = 12
 
     def _mk_cg(v: dict[str, Any]) -> CriticReplayGroup:
         return CriticReplayGroup(
             tok_pub_bf16=lax.bitcast_convert_type(jnp.asarray(v["tok_pub_u16"]), jnp.bfloat16),
-            priv_extra_bf16=lax.bitcast_convert_type(jnp.asarray(v["priv_extra_u16"]), jnp.bfloat16),
+            priv_extra_bf16=lax.bitcast_convert_type(
+                jnp.asarray(v["priv_extra_u16"]), jnp.bfloat16
+            ),
             events_u32=jnp.asarray(v["events_u32"]),
             event_lens=jnp.asarray(v["event_lens"], dtype=jnp.int32),
             chosen_desc_i8=jnp.asarray(v["desc_bk"][:, 0, :]),
@@ -337,11 +342,19 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
     def _one_crit_grad(p_in, cg):
         return jax.value_and_grad(
             lambda p: privq_minibatch_loss(
-                p, q_cfg, rl_cfg,
-                tokens_priv_bf16=cg.tok_pub_bf16, tokens_priv_extra_bf16=cg.priv_extra_bf16,
-                events_u32=cg.events_u32, event_lens=cg.event_lens, chosen_desc_i8=cg.chosen_desc_i8,
-                returns=cg.returns, rank4_soft_tgt=cg.rank4_soft_tgt,
-                hlgauss_tgt=cg.hlgauss_tgt, hlgauss_mask=cg.hlgauss_mask, u4=u4,
+                p,
+                q_cfg,
+                rl_cfg,
+                tokens_priv_bf16=cg.tok_pub_bf16,
+                tokens_priv_extra_bf16=cg.priv_extra_bf16,
+                events_u32=cg.events_u32,
+                event_lens=cg.event_lens,
+                chosen_desc_i8=cg.chosen_desc_i8,
+                returns=cg.returns,
+                rank4_soft_tgt=cg.rank4_soft_tgt,
+                hlgauss_tgt=cg.hlgauss_tgt,
+                hlgauss_mask=cg.hlgauss_mask,
+                u4=u4,
             ),
             has_aux=True,
         )(p_in)
@@ -350,11 +363,17 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
     def _one_tv_grad(p_in, tv_idx_in):
         return jax.value_and_grad(
             lambda p: privq_tv_loss(
-                p, q_cfg, rl_cfg,
-                tokens_priv_bf16=tv_ring[0][tv_idx_in], tokens_priv_extra_bf16=tv_ring[1][tv_idx_in],
-                events_u32=tv_ring[2][tv_idx_in], event_lens=tv_ring[3][tv_idx_in],
-                chosen_desc_i8=tv_ring[4][tv_idx_in], term_returns=tv_ring[5][tv_idx_in],
-                term_rank4_onehot=tv_ring[6][tv_idx_in], u4=u4,
+                p,
+                q_cfg,
+                rl_cfg,
+                tokens_priv_bf16=tv_ring[0][tv_idx_in],
+                tokens_priv_extra_bf16=tv_ring[1][tv_idx_in],
+                events_u32=tv_ring[2][tv_idx_in],
+                event_lens=tv_ring[3][tv_idx_in],
+                chosen_desc_i8=tv_ring[4][tv_idx_in],
+                term_returns=tv_ring[5][tv_idx_in],
+                term_rank4_onehot=tv_ring[6][tv_idx_in],
+                u4=u4,
             ),
             has_aux=True,
         )(p_in)
@@ -363,26 +382,38 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
     def _one_fork_grad(p_in, fb):
         return jax.value_and_grad(
             lambda p: privq_fork_pair_loss(
-                p, q_cfg, rl_cfg,
-                tokens_priv_bf16=fb[0], tokens_priv_extra_bf16=fb[1],
-                events_u32=fb[2], event_lens=fb[3],
-                desc_ch_i8=fb[4], desc_alt_i8=fb[5],
-                dg_target=fb[6], valid_pair=fb[7], unif_mask=fb[8], u4=u4,
+                p,
+                q_cfg,
+                rl_cfg,
+                tokens_priv_bf16=fb[0],
+                tokens_priv_extra_bf16=fb[1],
+                events_u32=fb[2],
+                event_lens=fb[3],
+                desc_ch_i8=fb[4],
+                desc_alt_i8=fb[5],
+                dg_target=fb[6],
+                valid_pair=fb[7],
+                unif_mask=fb[8],
+                u4=u4,
             ),
             has_aux=True,
         )(p_in)
 
     @jax.jit
     def _opt_ref(p_in, g_in, o_in):
-        return optimizer_step(p_in, g_in, o_in, q_cfg, lr=lr_c, region_b_wd=rl_cfg.critic_wd, rl_cfg=rl_cfg)
+        return optimizer_step(
+            p_in, g_in, o_in, q_cfg, lr=lr_c, region_b_wd=rl_cfg.critic_wd, rl_cfg=rl_cfg
+        )
 
     g_rep_ref = jax.tree.map(jnp.zeros_like, qp)
     aux_rep_sum = None
     for gi in [2, 1]:
-        cg = jax.tree.map(lambda x: x[gi], crit_slab)
+        cg = jax.tree.map(lambda x, _gi=gi: x[_gi], crit_slab)
         (_, ax), gr = _one_crit_grad(qp, cg)
         g_rep_ref = jax.tree.map(lambda a, g: a + g * jnp.float32(0.5), g_rep_ref, gr)
-        aux_rep_sum = ax if aux_rep_sum is None else jax.tree.map(lambda s, x: s + x, aux_rep_sum, ax)
+        aux_rep_sum = (
+            ax if aux_rep_sum is None else jax.tree.map(lambda s, x: s + x, aux_rep_sum, ax)
+        )
     aux_rep_ref = jax.tree.map(lambda s: s * jnp.float32(0.5), aux_rep_sum)
 
     tv_idx = jax.random.randint(tv_key, shape=(B_m,), minval=0, maxval=tv_fill, dtype=jnp.int32)
@@ -471,8 +502,19 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
     mesh = _make_tpu_v6e_mesh()
     with jax.sharding.use_abstract_mesh(mesh):
         e_crit = export.export(prod_tr._critic_mb_step, platforms=("tpu",))(
-            sh["qp_s"], sh["qopt_s"], crit_slab_s, _s((n_grp_mb,), jnp.int32), sh["sf32"],
-            tv_ring_s, sh["si32"], sh["sbool"], sh["rk_s"], sh["si32"], sh["sf32"], sh["qp_s"], sh["sbool"],
+            sh["qp_s"],
+            sh["qopt_s"],
+            crit_slab_s,
+            _s((n_grp_mb,), jnp.int32),
+            sh["sf32"],
+            tv_ring_s,
+            sh["si32"],
+            sh["sbool"],
+            sh["rk_s"],
+            sh["si32"],
+            sh["sf32"],
+            sh["qp_s"],
+            sh["sbool"],
         )
         mlir = e_crit.mlir_module()
 
@@ -483,15 +525,21 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
         "Expected critic while do{} body to contain dynamic_index_in_dim + hydra_bvt_s0_fwd!"
     )
     for wr in while_regions:
-        assert "stablehlo.case" not in wr, "FOUND stablehlo.case INSIDE critic_mb_step_fn while loop!"
+        assert "stablehlo.case" not in wr, (
+            "FOUND stablehlo.case INSIDE critic_mb_step_fn while loop!"
+        )
 
     case_regions = _extract_balanced_regions(mlir, "stablehlo.case")
-    assert len(case_regions) == 1, f"Expected exactly 1 top-level tv_active case, got {len(case_regions)}"
+    assert len(case_regions) == 1, (
+        f"Expected exactly 1 top-level tv_active case, got {len(case_regions)}"
+    )
     for cr in case_regions:
         assert "128x2048x39x96xbf16" not in cr, "crit_slab leaked into stablehlo.case!"
         assert "128x2048x72xui32" not in cr, "crit_slab events leaked into stablehlo.case!"
 
-    cc_blob = "\n".join(ln for ln in mlir.splitlines() if "stablehlo.custom_call @tpu_custom_call" in ln)
+    cc_blob = "\n".join(
+        ln for ln in mlir.splitlines() if "stablehlo.custom_call @tpu_custom_call" in ln
+    )
     assert cc_blob.count("hydra_bvt_s0_fwd") == 1
     assert cc_blob.count("hydra_bvt_s1_fwd") == 1
     assert cc_blob.count("hydra_bvt_s1_bwd") == 1
@@ -502,12 +550,25 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
 
     # Also verify XLA HLO dialect on local CPU lowering has NO conditional inside while body
     lo_cpu = trainer._critic_mb_step.lower(
-        qp, q_opt, crit_slab, grp_idx, lr_c,
-        tv_ring, tv_fill, jnp.bool_(True), tv_key, jnp.int32(1), tv_w, fk_g, jnp.bool_(True),
+        qp,
+        q_opt,
+        crit_slab,
+        grp_idx,
+        lr_c,
+        tv_ring,
+        tv_fill,
+        jnp.bool_(True),
+        tv_key,
+        jnp.int32(1),
+        tv_w,
+        fk_g,
+        jnp.bool_(True),
     )
     hlo_txt = lo_cpu.as_text("hlo")
     for m_fn in re.finditer(r"%\w*body\w*\s*\([^)]*\)\s*\{[^}]*\}", hlo_txt):
-        assert "conditional(" not in m_fn.group(0), f"HLO conditional found in while body: {m_fn.group(0)[:200]}"
+        assert "conditional(" not in m_fn.group(0), (
+            f"HLO conditional found in while body: {m_fn.group(0)[:200]}"
+        )
 
     print(
         "[PASS] 1. critic_mb_step_fn zero-copy TV parity (all 4 tv/fork combos + n_passes=0 + tv_passes=2 fallback) "
@@ -515,17 +576,19 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Test 2: _sweep_and_gae_impl Static EMA Parity + Zero-SC-Gather TPU v6e Audit
-# ---------------------------------------------------------------------------
 
 
 def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
-    a_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False)
-    q_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=True)
+    a_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False
+    )
+    q_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=True
+    )
     Bc, C, T, K = 8, 2, 2, 2
     B_micro = K * Bc  # 16
-    n_steps = C * T   # 4
+    n_steps = C * T  # 4
     n_grp_total = n_steps // K  # 2
     rl_cfg = V72RlConfig(
         batch_per_cohort=Bc,
@@ -536,7 +599,9 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
         frozen_league_frac=0.25,
         kl_ema_beta=0.04,
     )
-    trainer = Hydra3TpuTrainer(a_cfg, q_cfg, rl_cfg, pack_steps=K, seed=505, auto_warmup_compile=False)
+    trainer = Hydra3TpuTrainer(
+        a_cfg, q_cfg, rl_cfg, pack_steps=K, seed=505, auto_warmup_compile=False
+    )
     ap = init_model_params(a_cfg, seed=31)
     qp = init_model_params(q_cfg, seed=32)
 
@@ -549,7 +614,7 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
     outs_list = []
     boot_pkts = []
     for c in range(C):
-        for t in range(T):
+        for _t in range(T):
             v = pool.views(c)
             raw_steps.append(
                 RolloutRawStep(
@@ -560,8 +625,12 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
                     desc_bk=jnp.asarray(v["desc_bk"].copy()),
                     legal_counts=jnp.asarray(v["legal_counts"].copy(), dtype=jnp.int32),
                     b1_cd1_u8=jnp.asarray(v["b1_cd1_u8"].copy()),
-                    b2_wait_u32=jnp.asarray(v["b2_wait_u64"].view(np.uint32).reshape(Bc, 3, 2).copy()),
-                    b2_danger_u32=jnp.asarray(v["b2_danger_u64"].view(np.uint32).reshape(Bc, 3, 2).copy()),
+                    b2_wait_u32=jnp.asarray(
+                        v["b2_wait_u64"].view(np.uint32).reshape(Bc, 3, 2).copy()
+                    ),
+                    b2_danger_u32=jnp.asarray(
+                        v["b2_danger_u64"].view(np.uint32).reshape(Bc, 3, 2).copy()
+                    ),
                     actor_seat=jnp.asarray(v["actor_seat"].copy(), dtype=jnp.int32),
                 )
             )
@@ -570,12 +639,14 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
             acts = aids[offs].astype(np.int32)
             pool.step_and_encode(c, acts, True, True)
             vn = pool.views(c)
-            outs_list.append((
-                vn["term_done"].astype(np.bool_, copy=True),
-                vn["kyoku_done"].astype(np.bool_, copy=True),
-                vn["term_rank4"].astype(np.int32, copy=True),
-                vn["ds4_pts"].astype(np.float32, copy=True) * 100.0,
-            ))
+            outs_list.append(
+                (
+                    vn["term_done"].astype(np.bool_, copy=True),
+                    vn["kyoku_done"].astype(np.bool_, copy=True),
+                    vn["term_rank4"].astype(np.int32, copy=True),
+                    vn["ds4_pts"].astype(np.float32, copy=True) * 100.0,
+                )
+            )
         vb = pool.views(c)
         boot_pkts.append(
             BootRawPacket(
@@ -587,7 +658,9 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
             )
         )
 
-    ch_raw = tuple(jnp.asarray(rng.integers(0, 2, size=(Bc,), dtype=np.int32)) for _ in range(n_steps))
+    ch_raw = tuple(
+        jnp.asarray(rng.integers(0, 2, size=(Bc,), dtype=np.int32)) for _ in range(n_steps)
+    )
     old_raw = tuple(jnp.full((Bc, 32), -2.0, dtype=jnp.float32) for _ in range(n_steps))
     # Mix hero=True and hero=False so non-hero zeroing is verified explicitly
     hero_raw = tuple(jnp.asarray((np.arange(Bc) % 4) != 0, dtype=jnp.bool_) for _ in range(n_steps))
@@ -617,18 +690,33 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
         vbk = slot_k < lc[:, None]
         act_b = (lc >= 2) & hero_g
         ao = forward_model(
-            ap, a_cfg, pm.tok_pub_bf16, events_u32=pm.events_u32, event_lens=pm.event_lens,
-            desc_bk=pm.desc_bk, legal_counts=pm.legal_counts, return_dense_bk=True,
-            skip_value_head=True, skip_belief_heads=True,
+            ap,
+            a_cfg,
+            pm.tok_pub_bf16,
+            events_u32=pm.events_u32,
+            event_lens=pm.event_lens,
+            desc_bk=pm.desc_bk,
+            legal_counts=pm.legal_counts,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
         ).action_logits
         lp = jnp.where(vbk, jax.nn.log_softmax(jnp.where(vbk, ao, -1.0e30), axis=-1), -1.0e30)
         ema_g = jnp.where(act_b[:, None], lp, 0.0)
 
         qo = forward_model(
-            qp, q_cfg, pm.tok_pub_bf16, tokens_priv_extra_bf16=pm.priv_extra_bf16,
-            events_u32=pm.events_u32, event_lens=pm.event_lens,
-            desc_bk=pm.desc_bk, legal_counts=pm.legal_counts, return_dense_bk=True, u4=trainer.u4,
-            skip_value_head=True, skip_belief_heads=True,
+            qp,
+            q_cfg,
+            pm.tok_pub_bf16,
+            tokens_priv_extra_bf16=pm.priv_extra_bf16,
+            events_u32=pm.events_u32,
+            event_lens=pm.event_lens,
+            desc_bk=pm.desc_bk,
+            legal_counts=pm.legal_counts,
+            return_dense_bk=True,
+            u4=trainer.u4,
+            skip_value_head=True,
+            skip_belief_heads=True,
         ).action_logits
         cl = jnp.clip(ch_g, 0, 31)
         ba = jnp.arange(B_micro, dtype=jnp.int32)
@@ -636,7 +724,7 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
 
     ref_ema_list, ref_q_list, ref_desc_list = [], [], []
     for g in range(n_grp_total):
-        pm = jax.tree.map(lambda x: x[g], pkts_all)
+        pm = jax.tree.map(lambda x, _g=g: x[_g], pkts_all)
         ema_g, qo, ch_d = _ref_one_group(pm, ch_all[g], old_all[g], hero_all[g])
         ref_ema_list.append(ema_g)
         ref_q_list.append(qo)
@@ -656,7 +744,9 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
     # no_ema MUST return exact 0.0 ema_all and bit-identical q_all/adv_all/crit_slab
     assert float(jnp.max(jnp.abs(out_no[0]))) == 0.0
     for idx in (1, 2, 3, 4, 5, 7, 8):
-        assert _max_abs(out_ema[idx], out_no[idx]) == 0.0, f"no_ema diverged from full at output {idx}"
+        assert _max_abs(out_ema[idx], out_no[idx]) == 0.0, (
+            f"no_ema diverged from full at output {idx}"
+        )
 
     # Verify boot_rp_tot rotation parity explicitly via GAE returns check
     b_tok = jnp.concatenate([b.tok_pub_pad128_u16 for b in boot_pkts], axis=0)
@@ -665,8 +755,14 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
     b_el = jnp.concatenate([b.event_lens for b in boot_pkts], axis=0)
     b_st = jnp.concatenate([b.actor_seat for b in boot_pkts], axis=0)
     ob = forward_model(
-        qp, q_cfg, b_tok, tokens_priv_extra_bf16=b_priv, events_u32=b_ev, event_lens=b_el,
-        skip_value_head=False, skip_belief_heads=True,
+        qp,
+        q_cfg,
+        b_tok,
+        tokens_priv_extra_bf16=b_priv,
+        events_u32=b_ev,
+        event_lens=b_el,
+        skip_value_head=False,
+        skip_belief_heads=True,
     )
     rp_rel = jax.nn.softmax(ob.rank4_logits, axis=-1)
     rel_for_abs = (jnp.arange(4)[None, :] - b_st[:, None]) & 3
@@ -710,14 +806,26 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
     mesh = _make_tpu_v6e_mesh()
     with jax.sharding.use_abstract_mesh(mesh):
         e_sw_full = export.export(prod_tr._sweep_and_gae_full, platforms=("tpu",))(
-            sh["aro_s"], sh["qro_s"], pkts_all_s,
-            _s((ng, Bm), jnp.int32), _s((ng, Bm, 32), jnp.float32), _s((ng, Bm), jnp.bool_),
-            outcomes_s, boot_s, sh["sbool"],
+            sh["aro_s"],
+            sh["qro_s"],
+            pkts_all_s,
+            _s((ng, Bm), jnp.int32),
+            _s((ng, Bm, 32), jnp.float32),
+            _s((ng, Bm), jnp.bool_),
+            outcomes_s,
+            boot_s,
+            sh["sbool"],
         )
         e_sw_no = export.export(prod_tr._sweep_and_gae_no_ema, platforms=("tpu",))(
-            sh["aro_s"], sh["qro_s"], pkts_all_s,
-            _s((ng, Bm), jnp.int32), _s((ng, Bm, 32), jnp.float32), _s((ng, Bm), jnp.bool_),
-            outcomes_s, boot_s, sh["sbool"],
+            sh["aro_s"],
+            sh["qro_s"],
+            pkts_all_s,
+            _s((ng, Bm), jnp.int32),
+            _s((ng, Bm, 32), jnp.float32),
+            _s((ng, Bm), jnp.bool_),
+            outcomes_s,
+            boot_s,
+            sh["sbool"],
         )
         mlir_full = e_sw_full.mlir_module()
         mlir_no = e_sw_no.mlir_module()
@@ -732,7 +840,9 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
         assert "1536x39x" not in mlir and "1536x72x" not in mlir and "1536x32x" not in mlir, (
             f"{label} still compiles B=1536 batch shapes!"
         )
-        cc_blob = "\n".join(ln for ln in mlir.splitlines() if "stablehlo.custom_call @tpu_custom_call" in ln)
+        cc_blob = "\n".join(
+            ln for ln in mlir.splitlines() if "stablehlo.custom_call @tpu_custom_call" in ln
+        )
         assert cc_blob.count("hydra_rollout_mega_6l") == exp_mega
         assert cc_blob.count("edit_scorer_all_k_vmem_fwd") == exp_es
         # First while loop is the 32-group lax.scan sweep body; resolve its called helper function
@@ -744,8 +854,12 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
         called_fns = re.findall(r"func\.call @(eval_jaxpr\w*)\(", sweep_while)
         assert called_fns, f"{label} sweep while did not call expected scan body helper"
         sweep_fn_body = _extract_func_body(mlir, called_fns[0])
-        assert "hydra_rollout_mega_6l" in sweep_fn_body, f"{label} scan helper missing rollout_mega_6l"
-        assert '"stablehlo.gather"' not in sweep_fn_body, f"{label} sweep scan body still has gather!"
+        assert "hydra_rollout_mega_6l" in sweep_fn_body, (
+            f"{label} scan helper missing rollout_mega_6l"
+        )
+        assert '"stablehlo.gather"' not in sweep_fn_body, (
+            f"{label} sweep scan body still has gather!"
+        )
 
     print(
         "[PASS] 2. _sweep_and_gae_impl static EMA parity (full + no_ema) "
@@ -753,18 +867,18 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Test 3: Zero-Gather Rollout Pack Bit-Exact Parity + TPU v6e StableHLO Audit
-# ---------------------------------------------------------------------------
 
 
 def test_3_zero_gather_rollout_pack_parity_and_hlo() -> None:
-    a_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False)
-    q_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=True)
+    a_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False
+    )
+    q_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=True
+    )
     Bc, C, T, K = 64, 2, 4, 2
     B_micro = K * Bc
-    n_steps = C * T
-    n_grp_total = n_steps // K
     rl_cfg = V72RlConfig(
         batch_per_cohort=Bc,
         num_cohorts=C,
@@ -772,13 +886,14 @@ def test_3_zero_gather_rollout_pack_parity_and_hlo() -> None:
         num_minibatches=2,
         frozen_league_frac=0.25,
     )
-    trainer = Hydra3TpuTrainer(a_cfg, q_cfg, rl_cfg, pack_steps=K, seed=606, auto_warmup_compile=False)
+    trainer = Hydra3TpuTrainer(
+        a_cfg, q_cfg, rl_cfg, pack_steps=K, seed=606, auto_warmup_compile=False
+    )
     pool = mext.MahCuTpuPool(_TABLES_DIR, Bc, C, 4, 3030, 0, 16)
     pool.reset_cohort(0, True)
     pool.reset_cohort(1, True)
 
     rng = np.random.default_rng(7070)
-    bc_ar = np.arange(Bc, dtype=np.int32)
     part_pkts_c: list[list[PartitionedLeagueStep]] = [[] for _ in range(C)]
     raw_groups_c: list[list[RolloutRawStep]] = [[] for _ in range(C)]
     ch_c: list[list[jax.Array]] = [[] for _ in range(C)]
@@ -809,7 +924,9 @@ def test_3_zero_gather_rollout_pack_parity_and_hlo() -> None:
             np.copyto(buf[8][k_slot], v["b2_danger_u64"].view(np.uint32).reshape(Bc, 3, 2))
             buf[9][k_slot] = v["actor_seat"]
             if k_slot == K - 1:
-                grp_views = tuple(np.array(arr.reshape((B_micro,) + arr.shape[2:]), copy=True) for arr in buf)
+                grp_views = tuple(
+                    np.array(arr.reshape((B_micro,) + arr.shape[2:]), copy=True) for arr in buf
+                )
                 raw_groups_c[c].append(RolloutRawStep(*jax.device_put(grp_views, trainer.device)))
 
             ch_c[c].append(jnp.zeros((Bc,), dtype=jnp.int32))
@@ -874,14 +991,16 @@ def test_3_zero_gather_rollout_pack_parity_and_hlo() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Test 4: warmup_compile 0-Recompile Proof (Gen 1 Critic-Only + Gens 2-3 RL!)
-# ---------------------------------------------------------------------------
 
 
 def test_4_warmup_compile_zero_gen1_recompile() -> None:
-    a_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False)
-    q_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=True)
+    a_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False
+    )
+    q_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=True
+    )
     # critic_warmup_gens=1 -> Gen 1 runs sweep_and_gae_no_ema; Gen 2 & 3 run sweep_and_gae_full!
     rl_cfg = V72RlConfig(
         gens=3,
@@ -917,8 +1036,13 @@ def test_4_warmup_compile_zero_gen1_recompile() -> None:
     tr = Hydra3TpuTrainer(a_cfg, q_cfg, rl_cfg, pack_steps=2, seed=115, auto_warmup_compile=False)
 
     wt = tr.warmup_compile(
-        st, league_opp=opp, use_host_partition=True, use_2cohort_forks=True,
-        include_tv_unif_eval=False, max_workers=2, force_on_cpu=True,
+        st,
+        league_opp=opp,
+        use_host_partition=True,
+        use_2cohort_forks=True,
+        include_tv_unif_eval=False,
+        max_workers=2,
+        force_on_cpu=True,
     )
     assert "compile_stack_and_pack_raw_groups_s" in wt
     assert "compile_sweep_and_gae_full_s" in wt
@@ -960,7 +1084,9 @@ def test_4_warmup_compile_zero_gen1_recompile() -> None:
         "fork_privq_root_fn",
         "fork_boot_val_fn",
     )
-    recompiled = [nm for nm in must_zero_recompile if any(f"Compiling jit({nm})" in ln for ln in compile_logs)]
+    recompiled = [
+        nm for nm in must_zero_recompile if any(f"Compiling jit({nm})" in ln for ln in compile_logs)
+    ]
     assert not recompiled, f"Warmed JITs recompiled during Gens 1-3: {recompiled}"
     print(
         f"[PASS] 4. warmup_compile 0/{len(must_zero_recompile)} recompiles across Gen 1 (no_ema) + Gens 2-3 (full) "
@@ -968,9 +1094,7 @@ def test_4_warmup_compile_zero_gen1_recompile() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Test 5: eval_tpu.py Dead-Game Tail Compaction Bit-Exact Parity + Warmup + HLO
-# ---------------------------------------------------------------------------
 
 
 def test_5_eval_tpu_tail_compaction_bit_exact_and_warmup() -> None:
@@ -981,8 +1105,13 @@ def test_5_eval_tpu_tail_compaction_bit_exact_and_warmup() -> None:
     # Use 1L-64W without Event-GRU so 512 full real MahCu hanchans run in ~24s on CPU with 0 BF16 ties
     # (Part B below also verifies Event-GRU + depth=2 boundary cases, and Part C audits full 14m tier2!).
     f_cfg = V72ModelConfig(
-        preset="tiny_cpu", width=64, depth=1, heads=1, ff_dim=128,
-        is_priv_qcritic=False, enable_event_gru=False,
+        preset="tiny_cpu",
+        width=64,
+        depth=1,
+        heads=1,
+        ff_dim=128,
+        is_priv_qcritic=False,
+        enable_event_gru=False,
     )
     fh = init_model_params(f_cfg, seed=201)
     fo = init_model_params(f_cfg, seed=202)
@@ -1006,8 +1135,14 @@ def test_5_eval_tpu_tail_compaction_bit_exact_and_warmup() -> None:
     jax.config.update("jax_log_compiles", True)
     try:
         ev_tail = evaluate_h2h_tpu(
-            fh, fo, f_cfg, pool256,
-            cohort=2, cohort2=3, eval_seed=81000, num_quads_per_dir=64,
+            fh,
+            fo,
+            f_cfg,
+            pool256,
+            cohort=2,
+            cohort2=3,
+            eval_seed=81000,
+            num_quads_per_dir=64,
             enable_tail_compact=True,
         )
     finally:
@@ -1023,13 +1158,21 @@ def test_5_eval_tpu_tail_compaction_bit_exact_and_warmup() -> None:
     assert ev_tail["tail_compact_steps"] > 0, f"Expected tail compaction to trigger, got {ev_tail}"
 
     ev_notail = evaluate_h2h_tpu(
-        fh, fo, f_cfg, pool256,
-        cohort=2, cohort2=3, eval_seed=81000, num_quads_per_dir=64,
+        fh,
+        fo,
+        f_cfg,
+        pool256,
+        cohort=2,
+        cohort2=3,
+        eval_seed=81000,
+        num_quads_per_dir=64,
         enable_tail_compact=False,
     )
     assert ev_notail["tail_compact_steps"] == 0
     assert ev_tail["games"] == 512 and ev_notail["games"] == 512
-    assert ev_tail["quad_pl120_net"] == ev_notail["quad_pl120_net"], "Per-quad PL120 diverged with tail compaction!"
+    assert ev_tail["quad_pl120_net"] == ev_notail["quad_pl120_net"], (
+        "Per-quad PL120 diverged with tail compaction!"
+    )
     assert abs(ev_tail["arena_pl120"] - ev_notail["arena_pl120"]) < 1e-9
     assert abs(ev_tail["arena_pl120_1v3"] - ev_notail["arena_pl120_1v3"]) < 1e-9
     assert abs(ev_tail["arena_pl120_3v1"] - ev_notail["arena_pl120_3v1"]) < 1e-9
@@ -1046,26 +1189,50 @@ def test_5_eval_tpu_tail_compaction_bit_exact_and_warmup() -> None:
 
     # Also test tight tail_batch_size=32 (triggers natural skewed-survivor overflow fallback!)
     ev_tight = evaluate_h2h_tpu(
-        fh, fo, f_cfg, pool256,
-        cohort=2, cohort2=3, eval_seed=81000, num_quads_per_dir=64,
-        enable_tail_compact=True, tail_batch_size=32,
+        fh,
+        fo,
+        f_cfg,
+        pool256,
+        cohort=2,
+        cohort2=3,
+        eval_seed=81000,
+        num_quads_per_dir=64,
+        enable_tail_compact=True,
+        tail_batch_size=32,
     )
-    assert ev_tight["quad_pl120_net"] == ev_notail["quad_pl120_net"], "Tight tail fallback diverged!"
+    assert ev_tight["quad_pl120_net"] == ev_notail["quad_pl120_net"], (
+        "Tight tail fallback diverged!"
+    )
 
     # Part A2: 100% BIT-EXACT (0.0 diff on every quad, rank, combat stat & total step count) at B=64 -> B_tail=32
     pool64 = mext.MahCuTpuPool(_TABLES_DIR, 64, 4, 4, 81000, 0, 16)
     ev64_t = evaluate_h2h_tpu(
-        fh, fo, f_cfg, pool64,
-        cohort=2, cohort2=3, eval_seed=81000, num_quads_per_dir=16,
-        enable_tail_compact=True, tail_batch_size=32,
+        fh,
+        fo,
+        f_cfg,
+        pool64,
+        cohort=2,
+        cohort2=3,
+        eval_seed=81000,
+        num_quads_per_dir=16,
+        enable_tail_compact=True,
+        tail_batch_size=32,
     )
     ev64_n = evaluate_h2h_tpu(
-        fh, fo, f_cfg, pool64,
-        cohort=2, cohort2=3, eval_seed=81000, num_quads_per_dir=16,
+        fh,
+        fo,
+        f_cfg,
+        pool64,
+        cohort=2,
+        cohort2=3,
+        eval_seed=81000,
+        num_quads_per_dir=16,
         enable_tail_compact=False,
     )
     assert ev64_t["tail_compact_steps"] > 0 and ev64_n["tail_compact_steps"] == 0
-    assert (ev64_t["full_partition_steps"] + ev64_t["tail_compact_steps"]) == ev64_n["full_partition_steps"]
+    assert (ev64_t["full_partition_steps"] + ev64_t["tail_compact_steps"]) == ev64_n[
+        "full_partition_steps"
+    ]
     assert ev64_t["quad_pl120_net"] == ev64_n["quad_pl120_net"]
     assert ev64_t["rank_rates"] == ev64_n["rank_rates"]
     assert abs(ev64_t["arena_pl120"] - ev64_n["arena_pl120"]) < 1e-9
@@ -1074,31 +1241,51 @@ def test_5_eval_tpu_tail_compaction_bit_exact_and_warmup() -> None:
     assert abs(ev64_t["win_chosen_rate"] - ev64_n["win_chosen_rate"]) < 1e-9
 
     # Part B: Skewed-survivor & 0-maj / 0-min boundary stress test on packed tail JIT (with Event-GRU!)
-    f_cfg_eg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False)
+    f_cfg_eg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False
+    )
     fh_eg = init_model_params(f_cfg_eg, seed=211)
     fo_eg = init_model_params(f_cfg_eg, seed=212)
     pool256.reset_eval_quads(2, 81000, 0, False)
     v = pool256.views(2)
-    fn_tail = _get_dual_greedy_step_part_packed_fn(f_cfg_eg, 128, 108, 48, {}, "cpu", concat_pair=True)
+    fn_tail = _get_dual_greedy_step_part_packed_fn(
+        f_cfg_eg, 128, 108, 48, {}, "cpu", concat_pair=True
+    )
 
     @jax.jit
     def _fwd_eg(p, tok, ev, el, dbk, lc):
         return forward_model(
-            p, f_cfg_eg, tok, events_u32=ev, event_lens=el, desc_bk=dbk, legal_counts=lc,
-            return_dense_bk=True, skip_value_head=True, skip_belief_heads=True,
+            p,
+            f_cfg_eg,
+            tok,
+            events_u32=ev,
+            event_lens=el,
+            desc_bk=dbk,
+            legal_counts=lc,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
         ).action_logits
 
     # Full B=256 reference logits
     ma_256 = np.asarray(
         _fwd_eg(
-            fo_eg, jnp.asarray(v["tok_pub_pad128_u16"]), jnp.asarray(v["events_u32"]),
-            jnp.asarray(v["event_lens"]), jnp.asarray(v["desc_bk"]), jnp.asarray(v["legal_counts"]),
+            fo_eg,
+            jnp.asarray(v["tok_pub_pad128_u16"]),
+            jnp.asarray(v["events_u32"]),
+            jnp.asarray(v["event_lens"]),
+            jnp.asarray(v["desc_bk"]),
+            jnp.asarray(v["legal_counts"]),
         )
     )
     mi_256 = np.asarray(
         _fwd_eg(
-            fh_eg, jnp.asarray(v["tok_pub_pad128_u16"]), jnp.asarray(v["events_u32"]),
-            jnp.asarray(v["event_lens"]), jnp.asarray(v["desc_bk"]), jnp.asarray(v["legal_counts"]),
+            fh_eg,
+            jnp.asarray(v["tok_pub_pad128_u16"]),
+            jnp.asarray(v["events_u32"]),
+            jnp.asarray(v["event_lens"]),
+            jnp.asarray(v["desc_bk"]),
+            jnp.asarray(v["legal_counts"]),
         )
     )
     slot_k = np.arange(32, dtype=np.int32)[None, :]
@@ -1138,19 +1325,34 @@ def test_5_eval_tpu_tail_compaction_bit_exact_and_warmup() -> None:
             t_meta[312 + min_pos] = np.arange(n_min_s, dtype=np.int32)
         t_meta[440 : 440 + n_al] = use_min_a
         ch_out = np.asarray(
-            fn_tail(fo_eg, fh_eg, jnp.asarray(t_tok), jnp.asarray(t_ev), jnp.asarray(t_desc), jnp.asarray(t_meta))
+            fn_tail(
+                fo_eg,
+                fh_eg,
+                jnp.asarray(t_tok),
+                jnp.asarray(t_ev),
+                jnp.asarray(t_desc),
+                jnp.asarray(t_meta),
+            )
         )
         # 1. Exact 100% match against direct separate (108, 48) forwards (verifies meta_i32 + comb_slot bit-for-bit!)
         ma_t = np.asarray(
             _fwd_eg(
-                fo_eg, jnp.asarray(t_tok[:108]), jnp.asarray(t_ev[:108]),
-                jnp.asarray(t_meta[:108]), jnp.asarray(t_desc[:108]), jnp.asarray(t_meta[108:216]),
+                fo_eg,
+                jnp.asarray(t_tok[:108]),
+                jnp.asarray(t_ev[:108]),
+                jnp.asarray(t_meta[:108]),
+                jnp.asarray(t_desc[:108]),
+                jnp.asarray(t_meta[108:216]),
             )
         )
         mi_t = np.asarray(
             _fwd_eg(
-                fh_eg, jnp.asarray(t_tok[108:]), jnp.asarray(t_ev[108:]),
-                jnp.asarray(t_meta[216:264]), jnp.asarray(t_desc[108:]), jnp.asarray(t_meta[264:312]),
+                fh_eg,
+                jnp.asarray(t_tok[108:]),
+                jnp.asarray(t_ev[108:]),
+                jnp.asarray(t_meta[216:264]),
+                jnp.asarray(t_desc[108:]),
+                jnp.asarray(t_meta[264:312]),
             )
         )
         l_tail = np.empty((n_al, 32), dtype=np.float32)
@@ -1160,7 +1362,9 @@ def test_5_eval_tpu_tail_compaction_bit_exact_and_warmup() -> None:
             l_tail[min_pos] = mi_t[:n_min_s]
         val_a = valid_256[alive_idx]
         ch_tail_ref = np.argmax(np.where(val_a, l_tail, -1.0e30), axis=-1).astype(np.int32)
-        assert np.array_equal(ch_out[:n_al], ch_tail_ref), f"Packed tail indexing mismatch for {label}!"
+        assert np.array_equal(ch_out[:n_al], ch_tail_ref), (
+            f"Packed tail indexing mismatch for {label}!"
+        )
 
         # 2. Logit parity & 100% non-tied action match vs B=256 full batch
         l_256 = np.where(use_min_a[:, None], mi_256[alive_idx], ma_256[alive_idx])
@@ -1169,7 +1373,9 @@ def test_5_eval_tpu_tail_compaction_bit_exact_and_warmup() -> None:
         sorted_256 = np.sort(np.where(val_a, l_256, -1.0e30), axis=-1)
         clear = (sorted_256[:, -1] - sorted_256[:, -2]) > (2.0 * max_ldiff + 1e-4)
         ch_256 = np.argmax(np.where(val_a, l_256, -1.0e30), axis=-1).astype(np.int32)
-        assert np.array_equal(ch_out[:n_al][clear], ch_256[clear]), f"Clear-margin mismatch for {label}!"
+        assert np.array_equal(ch_out[:n_al][clear], ch_256[clear]), (
+            f"Clear-margin mismatch for {label}!"
+        )
 
     # Part C: Offline TPU v6e StableHLO Audit of production 14m full + tail packed eval JITs
     _, sh = _make_prod_14m_trainer_and_shapes()
@@ -1183,22 +1389,38 @@ def test_5_eval_tpu_tail_compaction_bit_exact_and_warmup() -> None:
     mesh = _make_tpu_v6e_mesh()
     with jax.sharding.use_abstract_mesh(mesh):
         e_full = export.export(fn_full_tpu, platforms=("tpu",))(
-            sh["aro_s"], sh["aro_s"],
-            _s((432, 39, 128), jnp.uint16), _s((432, 72), jnp.uint32), _s((432, 32, 16), jnp.int8),
-            _s((180, 39, 128), jnp.uint16), _s((180, 72), jnp.uint32), _s((180, 32, 16), jnp.int8),
+            sh["aro_s"],
+            sh["aro_s"],
+            _s((432, 39, 128), jnp.uint16),
+            _s((432, 72), jnp.uint32),
+            _s((432, 32, 16), jnp.int8),
+            _s((180, 39, 128), jnp.uint16),
+            _s((180, 72), jnp.uint32),
+            _s((180, 32, 16), jnp.int8),
             _s((2 * 432 + 2 * 180 + 2 * 512,), jnp.int32),
         )
         e_tail = export.export(fn_tail_tpu, platforms=("tpu",))(
-            sh["aro_s"], sh["aro_s"],
-            _s((156, 39, 128), jnp.uint16), _s((156, 72), jnp.uint32), _s((156, 32, 16), jnp.int8),
+            sh["aro_s"],
+            sh["aro_s"],
+            _s((156, 39, 128), jnp.uint16),
+            _s((156, 72), jnp.uint32),
+            _s((156, 32, 16), jnp.int8),
             _s((2 * 108 + 2 * 48 + 2 * 128,), jnp.int32),
         )
-        for nm, mod in (("eval_full_packed", e_full.mlir_module()), ("eval_tail_packed", e_tail.mlir_module())):
+        for nm, mod in (
+            ("eval_full_packed", e_full.mlir_module()),
+            ("eval_tail_packed", e_tail.mlir_module()),
+        ):
             assert mod.count("stablehlo.while") == 0, f"{nm} has while!"
             assert mod.count('"stablehlo.scatter"') == 0, f"{nm} has scatter!"
             assert mod.count("stablehlo.case") == 0, f"{nm} has case!"
-            cc = "\n".join(ln for ln in mod.splitlines() if "stablehlo.custom_call @tpu_custom_call" in ln)
-            assert cc.count("hydra_rollout_mega_6l") == 2 and cc.count("edit_scorer_all_k_vmem_fwd") == 2
+            cc = "\n".join(
+                ln for ln in mod.splitlines() if "stablehlo.custom_call @tpu_custom_call" in ln
+            )
+            assert (
+                cc.count("hydra_rollout_mega_6l") == 2
+                and cc.count("edit_scorer_all_k_vmem_fwd") == 2
+            )
 
     print(
         f"[PASS] 5. eval_tpu tail compaction (B=256 -> B_tail=128 (108,48)) 100% BIT-EXACT on 512g H2H | "

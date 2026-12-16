@@ -2,6 +2,11 @@ include_guard(GLOBAL)
 
 option(HYDRA3_WERROR "Treat C++ and CUDA host warnings as errors" ON)
 option(HYDRA3_CUDA_LINEINFO "Emit CUDA line info for profiling" OFF)
+option(
+    HYDRA3_DEVICE_SANITIZE_MEMCHECK
+    "Compile CUDA device code with -fdevice-sanitize=memcheck (CUDA 13.1+ cuCatch, use in separate build dir)"
+    OFF
+)
 set(HYDRA3_CUDA_ARCHS "120" CACHE STRING "CUDA architectures (e.g. 120, 80, 90a, 90a;120a)")
 
 set(HYDRA3_EFFECTIVE_CUDA_ARCHS "")
@@ -63,4 +68,7 @@ if(HYDRA3_WERROR)
 endif()
 if(HYDRA3_CUDA_LINEINFO)
     list(APPEND HYDRA3_CUDA_FLAGS --generate-line-info)
+endif()
+if(HYDRA3_DEVICE_SANITIZE_MEMCHECK)
+    list(APPEND HYDRA3_CUDA_FLAGS -fdevice-sanitize=memcheck)
 endif()

@@ -23,6 +23,10 @@
 #   - include-cleaner, const-correctness, public aggregate members: the shared
 #     host/device headers are intentionally include-light aggregates and the
 #     loop variables follow the rule tables
+#   - readability-function-size: intentionally omitted here (unlike root
+#     .clang-tidy) because zero-stack MAHCU_HD device/host routines such as
+#     yaku_evaluate, hand_discard_tenpai_all, and prepare_context stay
+#     single-function to guarantee STACK: 0 under nvcc/ptxas.
 # The compiler gate stays strict (-Wall -Wextra -Wconversion -Wsign-conversion,
 # with -Werror available via MAHCU_WERROR); cppcheck runs separately.
 Checks: >
@@ -40,7 +44,6 @@ Checks: >
   -cppcoreguidelines-avoid-magic-numbers,
   -readability-identifier-length,
   -readability-function-cognitive-complexity,
-  -readability-else-after-return,
   -bugprone-easily-swappable-parameters,
   -cppcoreguidelines-avoid-c-arrays,
   -modernize-avoid-c-arrays,
@@ -78,6 +81,12 @@ Checks: >
   -readability-avoid-nested-conditional-operator,
   -cppcoreguidelines-pro-type-member-init,
   -cppcoreguidelines-pro-type-union-access,
+  -readability-redundant-casting,
+  -cppcoreguidelines-avoid-do-while,
+  -cppcoreguidelines-owning-memory,
+  -cppcoreguidelines-no-malloc,
+  -readability-uppercase-literal-suffix
 HeaderFilterRegex: 'mahcu/include/mahcu/.*'
+HeaderFileExtensions: ['h', 'hh', 'hpp', 'hxx', 'cuh']
 FormatStyle: file
 WarningsAsErrors: '*'

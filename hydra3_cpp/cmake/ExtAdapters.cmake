@@ -5,6 +5,7 @@ add_library(hydra3_ext_kernels STATIC
     cuda/ext/mortal_v4_obs.cu
     cuda/ext/mortal_v4_sp.cu
     cuda/ext/mortal_v4_engine.cu
+    cuda/ext/epsilon_prism_net_kernels.cu
     cuda/ext/epsilon_prism_net.cu
     cuda/ext/epsilon_prism_obs.cu
     cuda/ext/epsilon_prism_trans.cu

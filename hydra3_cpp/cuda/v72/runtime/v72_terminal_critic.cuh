@@ -22,7 +22,6 @@
 #include "mahcu/search_primitives.hpp"
 
 namespace hydra3::v72::detail {
-namespace {
 
 struct V72TerminalCriticRing {
     using U32 = std::uint32_t;
@@ -549,5 +548,4 @@ inline V72TvUniformEval v72_eval_tv_uniform_ema(
     return ev;
 }
 
-}  // namespace
 }  // namespace hydra3::v72::detail

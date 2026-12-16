@@ -3,13 +3,18 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
+use crate::rng::{SplitMix64, splitmix64_finalize};
+
 const MANIFEST_HEADER_V1: &str = "#hydra3.mjai.manifest.v1";
 const MANIFEST_HEADER_V2: &str = "#hydra3.mjai.manifest.v2";
 const FILTER_SIG_PREFIX: &str = "# filter_sig=";
+
+static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn fnv1a64_mix(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -17,12 +22,6 @@ fn fnv1a64_mix(mut h: u64, bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01B3);
     }
     h
-}
-
-fn splitmix64_finalize(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
 }
 
 fn normalize_dir_list(dirs: Option<&[String]>) -> Vec<String> {
@@ -162,32 +161,8 @@ fn dir_priority(dir_name: &str) -> (u8, &str) {
     }
 }
 
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn gen_range(&mut self, upper: usize) -> usize {
-        debug_assert!(upper > 0);
-        let u = upper as u64;
-        let zone = u64::MAX - (u64::MAX % u);
-        loop {
-            let v = self.next_u64();
-            if v < zone {
-                return (v % u) as usize;
-            }
-        }
-    }
-}
-
 pub(crate) fn shuffle_strings(items: &mut [String], seed: u64) {
-    let mut rng = SplitMix64(seed ^ 0xA076_1D64_78BD_642F);
+    let mut rng = SplitMix64::new(seed);
     for i in (1..items.len()).rev() {
         let j = rng.gen_range(i + 1);
         items.swap(i, j);
@@ -198,8 +173,8 @@ fn collect_leaf_dirs(root: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Resul
     if depth >= 16 {
         return Ok(());
     }
-    let entries = fs::read_dir(root)
-        .map_err(|e| format!("read_dir {} failed: {e}", root.display()))?;
+    let entries =
+        fs::read_dir(root).map_err(|e| format!("read_dir {} failed: {e}", root.display()))?;
     let mut has_files = false;
     let mut subdirs = Vec::new();
     for entry in entries {
@@ -222,8 +197,14 @@ fn collect_leaf_dirs(root: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Resul
         out.push(root.to_path_buf());
     }
     subdirs.sort_by(|a, b| {
-        let an = a.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
-        let bn = b.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+        let an = a
+            .file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        let bn = b
+            .file_name()
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
         dir_priority(&an).cmp(&dir_priority(&bn))
     });
     for sub in subdirs {
@@ -272,8 +253,8 @@ fn scan_dirs_unique(
             let mut accepted = Vec::new();
             let mut total = 0usize;
             let mut skipped = 0usize;
-            let entries = fs::read_dir(dir)
-                .map_err(|e| format!("read_dir {} failed: {e}", dir.display()))?;
+            let entries =
+                fs::read_dir(dir).map_err(|e| format!("read_dir {} failed: {e}", dir.display()))?;
             for entry in entries {
                 let entry = entry.map_err(|e| format!("entry error in {}: {e}", dir.display()))?;
                 let fname = entry.file_name();
@@ -284,7 +265,9 @@ fn scan_dirs_unique(
                 };
                 total += 1;
                 if !is_supported_mjai_name(name_str)
-                    || (tenhou_00a9_only && name_str.contains("gm-") && !name_str.contains("gm-00a9-"))
+                    || (tenhou_00a9_only
+                        && name_str.contains("gm-")
+                        && !name_str.contains("gm-00a9-"))
                 {
                     skipped += 1;
                     continue;
@@ -332,12 +315,18 @@ pub(crate) fn build_manifest_filtered(
     tenhou_00a9_only: bool,
 ) -> Result<CorpusManifest, String> {
     if !root_dir.is_dir() {
-        return Err(format!("corpus root is not a directory: {}", root_dir.display()));
+        return Err(format!(
+            "corpus root is not a directory: {}",
+            root_dir.display()
+        ));
     }
     let mut dirs = Vec::new();
     collect_leaf_dirs(root_dir, 0, &mut dirs)?;
     if dirs.is_empty() {
-        return Err(format!("no directories with files found under {}", root_dir.display()));
+        return Err(format!(
+            "no directories with files found under {}",
+            root_dir.display()
+        ));
     }
 
     let has_val_dirs = val_dirs.is_some_and(|v| !v.is_empty());
@@ -362,14 +351,21 @@ pub(crate) fn build_manifest_filtered(
             .cloned()
             .collect();
         if train_leaf_dirs.is_empty() {
-            return Err(format!("no training directories matched filters under {}", root_dir.display()));
+            return Err(format!(
+                "no training directories matched filters under {}",
+                root_dir.display()
+            ));
         }
         // Scan temporal validation first so zero holdout games can ever leak into train.
-        let (mut val_paths, vt, vs, vd) = scan_dirs_unique(&val_leaf_dirs, tenhou_00a9_only, &mut seen)?;
+        let (mut val_paths, vt, vs, vd) =
+            scan_dirs_unique(&val_leaf_dirs, tenhou_00a9_only, &mut seen)?;
         let (mut train_paths, tt, ts, td) =
             scan_dirs_unique(&train_leaf_dirs, tenhou_00a9_only, &mut seen)?;
         if train_paths.is_empty() {
-            return Err(format!("no supported MJAI training files found under {}", root_dir.display()));
+            return Err(format!(
+                "no supported MJAI training files found under {}",
+                root_dir.display()
+            ));
         }
         shuffle_strings(&mut val_paths, seed ^ 0x517C_C1B7_2722_0A95);
         if val_games > 0 && val_paths.len() > val_games {
@@ -396,13 +392,19 @@ pub(crate) fn build_manifest_filtered(
         dirs
     };
     if selected_dirs.is_empty() {
-        return Err(format!("no directories matched allowlist under {}", root_dir.display()));
+        return Err(format!(
+            "no directories matched allowlist under {}",
+            root_dir.display()
+        ));
     }
 
     let (mut unique_paths, total_files, skipped_non_mjai, dupes_dropped) =
         scan_dirs_unique(&selected_dirs, tenhou_00a9_only, &mut seen)?;
     if unique_paths.is_empty() {
-        return Err(format!("no supported MJAI files found under {}", root_dir.display()));
+        return Err(format!(
+            "no supported MJAI files found under {}",
+            root_dir.display()
+        ));
     }
 
     shuffle_strings(&mut unique_paths, seed);
@@ -428,10 +430,12 @@ pub(crate) fn save_manifest(path: &Path, manifest: &CorpusManifest) -> Result<()
         fs::create_dir_all(parent)
             .map_err(|e| format!("create_dir_all {} failed: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension("manifest.tmp");
-    {
-        let file = File::create(&tmp)
-            .map_err(|e| format!("create {} failed: {e}", tmp.display()))?;
+    let pid = std::process::id();
+    let seq = MANIFEST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("manifest.{pid}.{seq}.tmp"));
+    let write_res = (|| -> Result<(), String> {
+        let file =
+            File::create(&tmp).map_err(|e| format!("create {} failed: {e}", tmp.display()))?;
         let mut w = BufWriter::with_capacity(1 << 20, file);
         writeln!(
             w,
@@ -443,11 +447,14 @@ pub(crate) fn save_manifest(path: &Path, manifest: &CorpusManifest) -> Result<()
             manifest.train_paths.len()
         )
         .map_err(|e| format!("write header failed: {e}"))?;
-        let sig = manifest.filter_sig.as_deref().unwrap_or(if manifest.explicit_val_dirs {
-            "evd1-legacy"
-        } else {
-            "evd0-legacy"
-        });
+        let sig = manifest
+            .filter_sig
+            .as_deref()
+            .unwrap_or(if manifest.explicit_val_dirs {
+                "evd1-legacy"
+            } else {
+                "evd0-legacy"
+            });
         writeln!(w, "{FILTER_SIG_PREFIX}{sig}")
             .map_err(|e| format!("write filter_sig header failed: {e}"))?;
         for p in &manifest.val_paths {
@@ -456,9 +463,18 @@ pub(crate) fn save_manifest(path: &Path, manifest: &CorpusManifest) -> Result<()
         for p in &manifest.train_paths {
             writeln!(w, "{p}").map_err(|e| format!("write train path failed: {e}"))?;
         }
-        w.flush().map_err(|e| format!("flush manifest failed: {e}"))?;
+        w.flush()
+            .map_err(|e| format!("flush manifest failed: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path).map_err(|e| format!("rename manifest failed: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename manifest failed: {e}"));
+    }
     Ok(())
 }
 
@@ -530,7 +546,9 @@ pub(crate) fn load_manifest_checked(
         }
     }
 
-    let explicit_val_dirs = filter_sig.as_deref().is_some_and(|s| s.starts_with("evd1-"));
+    let explicit_val_dirs = filter_sig
+        .as_deref()
+        .is_some_and(|s| s.starts_with("evd1-"));
     let mut val_paths = Vec::with_capacity(val_len);
     let mut train_paths = Vec::with_capacity(train_len);
     for idx in 0..(val_len + train_len) {
@@ -586,10 +604,18 @@ mod tests {
         fs::create_dir_all(base.join("tenhou-houou-2024")).unwrap();
         fs::create_dir_all(base.join("tenhou-houou-2025")).unwrap();
         fs::create_dir_all(base.join("majsoul-jade-2024")).unwrap();
-        File::create(base.join("tenhou-houou-2024/2024010100gm-00a9-0000-aaaaaaaa.mjai.json.zst")).unwrap();
-        File::create(base.join("tenhou-houou-2024/2024010100gm-00e9-0000-bbbbbbbb.mjai.json.zst")).unwrap();
-        File::create(base.join("tenhou-houou-2025/2025010100gm-00a9-0000-cccccccc.mjai.json.zst")).unwrap();
-        File::create(base.join("majsoul-jade-2024/240101_00000000-0000-0000-0000-000000000001.mjai.json.zst")).unwrap();
+        File::create(base.join("tenhou-houou-2024/2024010100gm-00a9-0000-aaaaaaaa.mjai.json.zst"))
+            .unwrap();
+        File::create(base.join("tenhou-houou-2024/2024010100gm-00e9-0000-bbbbbbbb.mjai.json.zst"))
+            .unwrap();
+        File::create(base.join("tenhou-houou-2025/2025010100gm-00a9-0000-cccccccc.mjai.json.zst"))
+            .unwrap();
+        File::create(
+            base.join(
+                "majsoul-jade-2024/240101_00000000-0000-0000-0000-000000000001.mjai.json.zst",
+            ),
+        )
+        .unwrap();
 
         let allow = vec!["tenhou-houou-2024".to_owned()];
         let val = vec!["tenhou-houou-2025".to_owned()];
@@ -601,7 +627,10 @@ mod tests {
         assert_eq!(m.skipped_non_mjai, 1);
 
         let all_unfiltered = build_manifest_filtered(&base, 7, 1, None, None, false).unwrap();
-        assert_eq!(all_unfiltered.train_paths.len() + all_unfiltered.val_paths.len(), 4);
+        assert_eq!(
+            all_unfiltered.train_paths.len() + all_unfiltered.val_paths.len(),
+            4
+        );
 
         #[cfg(unix)]
         {
@@ -614,8 +643,7 @@ mod tests {
             let link = base.join("tenhou-houou-2023/2023010100gm-00a9-0000-dddddddd.mjai.json.zst");
             std::os::unix::fs::symlink(&target, &link).unwrap();
             let sym_allow = vec!["tenhou-houou-2023".to_owned()];
-            let sym_m =
-                build_manifest_filtered(&base, 7, 0, Some(&sym_allow), None, true).unwrap();
+            let sym_m = build_manifest_filtered(&base, 7, 0, Some(&sym_allow), None, true).unwrap();
             assert_eq!(sym_m.train_paths.len(), 1);
             assert!(sym_m.train_paths[0].contains("gm-00a9-0000-dddddddd"));
             let _ = fs::remove_dir_all(&sym_src);
@@ -659,8 +687,18 @@ mod tests {
         loaded.resplit(0);
         assert_eq!(loaded.val_paths.len(), 1);
         assert_eq!(loaded.train_paths.len(), 1);
-        assert!(loaded.train_paths.iter().all(|p| !p.contains("tenhou-houou-2026")));
-        assert!(loaded.val_paths.iter().all(|p| p.contains("tenhou-houou-2026")));
+        assert!(
+            loaded
+                .train_paths
+                .iter()
+                .all(|p| !p.contains("tenhou-houou-2026"))
+        );
+        assert!(
+            loaded
+                .val_paths
+                .iter()
+                .all(|p| p.contains("tenhou-houou-2026"))
+        );
 
         // Mismatched filter args MUST fail explicitly.
         let wrong_seed_sig = compute_filter_sig(Some(&allow), Some(&val), true, 99, 0);
@@ -688,6 +726,51 @@ mod tests {
         assert_eq!(v1.train_paths.len(), 1);
         assert!(v1.train_paths.iter().all(|p| !p.contains("2026")));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_manifest_concurrent_writers_use_unique_tmp_paths() {
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("tmp")
+            .join("hydra3_bc_manifest_concurrent_unit");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let man_path = base.join("shared.manifest");
+        let sig = compute_filter_sig(None, None, false, 7, 1);
+
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                let mp = man_path.clone();
+                let s = sig.clone();
+                scope.spawn(move || {
+                    let m = CorpusManifest {
+                        train_paths: vec![format!("/data/train_{t}.mjai.json")],
+                        val_paths: vec![format!("/data/val_{t}.mjai.json")],
+                        total_files: 2,
+                        skipped_non_mjai: 0,
+                        dupes_dropped: 0,
+                        explicit_val_dirs: false,
+                        filter_sig: Some(s),
+                    };
+                    for _ in 0..16 {
+                        save_manifest(&mp, &m).expect("concurrent save_manifest must succeed");
+                    }
+                });
+            }
+        });
+
+        let loaded = load_manifest_checked(&man_path, Some(&sig)).unwrap();
+        assert_eq!(loaded.train_paths.len(), 1);
+        assert_eq!(loaded.val_paths.len(), 1);
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
         let _ = fs::remove_dir_all(&base);
     }
 }

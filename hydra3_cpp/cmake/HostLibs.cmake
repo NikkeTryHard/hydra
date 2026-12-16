@@ -49,6 +49,11 @@ add_library(hydra3_build_info STATIC
 )
 target_compile_features(hydra3_build_info PUBLIC cxx_std_20)
 target_compile_options(hydra3_build_info PRIVATE ${HYDRA3_CXX_WARNINGS})
+# Keep build_info_gen.cpp as native ELF so ThinLTO cannot inline kGitDirty into .text
+# across commits, preserving bit-identical semantic ELF hashes for sanitizer_cache.
+if(MAHCU_THIN_LTO)
+    target_compile_options(hydra3_build_info PRIVATE -fno-lto)
+endif()
 
 add_library(hydra3_host STATIC
     src/seed.cpp

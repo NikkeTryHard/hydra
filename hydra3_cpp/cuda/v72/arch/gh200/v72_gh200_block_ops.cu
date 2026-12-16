@@ -640,11 +640,9 @@ __device__ __forceinline__ uint4 rms_bwd_out_u4_smem(
     return make_uint4(u0, u1, u2, u3);
 }
 
-// -----------------------------------------------------------------------------
 // 1A. Full-Warp Zero-Barrier W=384 Online-Softmax BlockAttnRes + RMSNorm Fwd (GH200)
 //     32 lanes x (uint4 + uint2 = 12 BF16) = 384 exact -> 0 dead lanes, 0 barriers,
 //     <=48 regs on Hopper -> 10 CTAs/SM = 40 warps/SM (62.5% OCC), STACK: 0!
-// -----------------------------------------------------------------------------
 template <int kNumSrc, bool kHasExtras>
 __global__ void
 __launch_bounds__(kArThreads, kFwdW384BoundsOcc) v72_block_attnres_rmsnorm_fwd_gh200_w384_kernel(
@@ -829,9 +827,7 @@ __launch_bounds__(kArThreads, kFwdW384BoundsOcc) v72_block_attnres_rmsnorm_fwd_g
     }
 }
 
-// -----------------------------------------------------------------------------
 // 1B. Generic W<=512 Fused BlockAttnRes + RMSNorm Fwd Fallback (18m/21m)
-// -----------------------------------------------------------------------------
 template <int kNumSrc, int kSmemCols>
 __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_gh200_kernel(
     BlockAttnResV72Config cfg,
@@ -990,11 +986,9 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_g
     }
 }
 
-// -----------------------------------------------------------------------------
 // 2A. Exact Half-Warp W=384 BlockAttnRes BF16 Backward (GH200)
 //     16 lanes x 3 uint4s = 384 exact -> 0 dead lanes, SMEM-cached s_q[48],
 //     8 rows/CTA, fire-and-forget red.global.v4.f32 epilogue, STACK: 0!
-// -----------------------------------------------------------------------------
 template <int kNumSrc>
 __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_gh200_w384_kernel(
     BlockAttnResV72Config cfg,
@@ -1172,9 +1166,7 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_gh20
     }
 }
 
-// -----------------------------------------------------------------------------
 // 2B. Generic W<=512 BlockAttnRes BF16 Backward Fallback (18m/21m)
-// -----------------------------------------------------------------------------
 template <int kNumSrc, int kSmemCols>
 __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_bwd_bf16_gh200_kernel(
     BlockAttnResV72Config cfg,
@@ -1344,10 +1336,8 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_bwd_bf16_gh20
     }
 }
 
-// -----------------------------------------------------------------------------
 // 3A. Exact Half-Warp W=384 Persistent RMSNorm Backward (GH200)
 //     16 lanes x 3 uint4s = 384 exact -> 0 dead lanes, SMEM s_g[48], red.v4 epilogue!
-// -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(kArThreads, 5) v72_rmsnorm_bwd_gh200_w384_kernel(
     RmsNormV72Config cfg,
     RmsNormV72BwdViews v
@@ -1452,9 +1442,7 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_rmsnorm_bwd_gh200_w384_kern
     }
 }
 
-// -----------------------------------------------------------------------------
 // 3B. Generic W<=512 Persistent RMSNorm Backward Fallback (18m/21m)
-// -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(kArThreads, 7) v72_rmsnorm_bwd_gh200_kernel(
     RmsNormV72Config cfg,
     RmsNormV72BwdViews v
@@ -1566,12 +1554,10 @@ __global__ void __launch_bounds__(kArThreads, 7) v72_rmsnorm_bwd_gh200_kernel(
     }
 }
 
-// -----------------------------------------------------------------------------
 // 4. Full-Warp Zero-ar_out BlockAttnRes + RMSNorm (+ optional loop_emb) Backward (W=384, GH200)
 //    32 lanes x (uint4 + uint2 = 12 BF16) = 384 exact -> 64 regs, 25.1 KiB SMEM (ns=4, !le)
 //    -> 8 CTAs/SM = 32 warps/SM (50.0% OCC, exact 1-wave launch, parallel c4/c2 loads,
 //    full L1 prefetch pipeline, 1 epilogue barrier, STACK: 0)!
-// -----------------------------------------------------------------------------
 template <int kNumSrc, bool kHasLoopEmb, bool kOverwriteAll>
 __global__ void __launch_bounds__(
     kArThreads,
@@ -1965,10 +1951,8 @@ __global__ void __launch_bounds__(
     }
 }
 
-// -----------------------------------------------------------------------------
 // 5. Fused 1-Pass Stem Fuse-Add + RMSNorm Forward (W=384, GH200)
 //    Eliminates stem_pre HBM round-trip (and skips writing stem_pre completely in inference!).
-// -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(kArThreads, 6) v72_stem_fuse_rmsnorm_fwd_gh200_w384_kernel(
     StemFuseRmsNormFwdGh200Config cfg,
     StemFuseRmsNormFwdGh200Views v
@@ -2054,9 +2038,7 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_stem_fuse_rmsnorm_fwd_gh200
     f8_store_rms(p2, s_g[hl + 32], rstd, dst_y + (hl + 32) * 8);
 }
 
-// -----------------------------------------------------------------------------
 // 6. Vectorized 128-bit Hopper FP32 -> BF16 Cast (16 floats -> 2x st.global.v4.u32)
-// -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(
     256,
     4
@@ -2155,6 +2137,7 @@ void launch_ar_fwd_w384(
         v72_block_attnres_rmsnorm_fwd_gh200_w384_kernel<kNumSrc, false>
             <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
     }
+    ptx::check_cuda(cudaGetLastError(), "v72_block_attnres_rmsnorm_fwd_gh200_w384");
 }
 
 template <int kNumSrc>
@@ -2183,6 +2166,7 @@ void launch_ar_bwd_w384(
                 <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
         }
     }
+    ptx::check_cuda(cudaGetLastError(), "v72_block_attnres_rmsnorm_bwd_gh200_w384");
 }
 
 }  // namespace
@@ -2194,21 +2178,18 @@ bool try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
 ) {
     if (cfg.rows <= 0 || cfg.width <= 0 || (cfg.width % 8) != 0 || cfg.width > 512 ||
         cfg.num_sources <= 0 || cfg.num_sources > kGh200MaxSources || v.query_bf16 == nullptr ||
-        v.rms_gamma_bf16 == nullptr || v.ln_out_bf16 == nullptr) {
+        v.rms_gamma_bf16 == nullptr || v.ln_out_bf16 == nullptr || !ptx::al16(v.query_bf16) ||
+        !ptx::al16(v.rms_gamma_bf16) || !ptx::al16(v.ln_out_bf16) || !ptx::al16(v.ar_out_opt) ||
+        !ptx::al16(v.loop_emb_opt)) {
         return false;
     }
-    bool srcs_al16 = true;
     for (int s = 0; s < cfg.num_sources; ++s) {
-        if (v.sources_bf16[s] == nullptr) {
+        if (v.sources_bf16[s] == nullptr || !ptx::al16(v.sources_bf16[s])) {
             return false;
         }
-        if (!ptx::al16(v.sources_bf16[s])) {
-            srcs_al16 = false;
-        }
     }
-    if (cfg.width == 384 && srcs_al16 && ptx::al16(v.query_bf16) && ptx::al16(v.rms_gamma_bf16) &&
-        ptx::al16(v.ln_out_bf16) && ptx::al16(v.ar_out_opt) && ptx::al16(v.loop_emb_opt)) {
-        const unsigned int blocks = static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
+    const unsigned int blocks = static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
+    if (cfg.width == 384) {
         const bool has_extras = (v.ar_out_opt != nullptr || v.loop_emb_opt != nullptr);
         switch (cfg.num_sources) {
             case 1:
@@ -2224,10 +2205,9 @@ bool try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
                 launch_ar_fwd_w384<4>(blocks, has_extras, cfg, v, stream);
                 return true;
             default:
-                break;
+                return false;
         }
     }
-    const unsigned int blocks = static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
     const bool w384 = (cfg.width <= 384);
     switch (cfg.num_sources) {
         case 1:
@@ -2238,7 +2218,7 @@ bool try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
                 v72_block_attnres_rmsnorm_fwd_gh200_kernel<1, 64>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
             }
-            return true;
+            break;
         case 2:
             if (w384) {
                 v72_block_attnres_rmsnorm_fwd_gh200_kernel<2, 48>
@@ -2247,7 +2227,7 @@ bool try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
                 v72_block_attnres_rmsnorm_fwd_gh200_kernel<2, 64>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
             }
-            return true;
+            break;
         case 3:
             if (w384) {
                 v72_block_attnres_rmsnorm_fwd_gh200_kernel<3, 48>
@@ -2256,7 +2236,7 @@ bool try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
                 v72_block_attnres_rmsnorm_fwd_gh200_kernel<3, 64>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
             }
-            return true;
+            break;
         case 4:
             if (w384) {
                 v72_block_attnres_rmsnorm_fwd_gh200_kernel<4, 48>
@@ -2265,10 +2245,12 @@ bool try_launch_v72_block_attnres_rmsnorm_fwd_gh200(
                 v72_block_attnres_rmsnorm_fwd_gh200_kernel<4, 64>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v);
             }
-            return true;
+            break;
         default:
             return false;
     }
+    ptx::check_cuda(cudaGetLastError(), "v72_block_attnres_rmsnorm_fwd_gh200");
+    return true;
 }
 
 bool try_launch_v72_block_attnres_bwd_bf16_gh200(
@@ -2279,23 +2261,19 @@ bool try_launch_v72_block_attnres_bwd_bf16_gh200(
 ) {
     if (cfg.rows <= 0 || cfg.width <= 0 || (cfg.width % 8) != 0 || cfg.width > 512 ||
         cfg.num_sources <= 0 || cfg.num_sources > kGh200MaxSources || v.query_bf16 == nullptr ||
-        v.d_out_bf16 == nullptr || v.alpha == nullptr || v.rstd == nullptr) {
+        v.d_out_bf16 == nullptr || v.alpha == nullptr || v.rstd == nullptr ||
+        !ptx::al16(v.query_bf16) || !ptx::al16(v.d_out_bf16) || !ptx::al16(v.d_query_f32_io) ||
+        !ptx::al16(opts.last_skip_src_opt)) {
         return false;
     }
-    const unsigned int sm = static_cast<unsigned int>(ptx::query_cur_sm_count());
-    bool all_src_al16 = true;
     for (int s = 0; s < cfg.num_sources; ++s) {
         if (v.sources_bf16[s] == nullptr || v.d_sources_bf16_io[s] == nullptr ||
             !ptx::al16(v.sources_bf16[s]) || !ptx::al16(v.d_sources_bf16_io[s])) {
-            all_src_al16 = false;
-            break;
+            return false;
         }
     }
-    if (opts.last_skip_src_opt != nullptr && !ptx::al16(opts.last_skip_src_opt)) {
-        all_src_al16 = false;
-    }
-    if (cfg.width == 384 && all_src_al16 && ptx::al16(v.query_bf16) && ptx::al16(v.d_out_bf16) &&
-        (v.d_query_f32_io == nullptr || ptx::al16(v.d_query_f32_io))) {
+    const unsigned int sm = static_cast<unsigned int>(ptx::query_cur_sm_count());
+    if (cfg.width == 384) {
         const unsigned int need =
             static_cast<unsigned int>((cfg.rows + kArHalfWarps - 1) / kArHalfWarps);
         const unsigned int max_b = sm * 5U;
@@ -2304,22 +2282,24 @@ bool try_launch_v72_block_attnres_bwd_bf16_gh200(
             case 1:
                 v72_block_attnres_bwd_bf16_gh200_w384_kernel<1>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
-                return true;
+                break;
             case 2:
                 v72_block_attnres_bwd_bf16_gh200_w384_kernel<2>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
-                return true;
+                break;
             case 3:
                 v72_block_attnres_bwd_bf16_gh200_w384_kernel<3>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
-                return true;
+                break;
             case 4:
                 v72_block_attnres_bwd_bf16_gh200_w384_kernel<4>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
-                return true;
-            default:
                 break;
+            default:
+                return false;
         }
+        ptx::check_cuda(cudaGetLastError(), "v72_block_attnres_bwd_bf16_gh200_w384");
+        return true;
     }
     const unsigned int need_blocks =
         static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
@@ -2335,7 +2315,7 @@ bool try_launch_v72_block_attnres_bwd_bf16_gh200(
                 v72_block_attnres_bwd_bf16_gh200_kernel<1, 64>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
             }
-            return true;
+            break;
         case 2:
             if (w384) {
                 v72_block_attnres_bwd_bf16_gh200_kernel<2, 48>
@@ -2344,7 +2324,7 @@ bool try_launch_v72_block_attnres_bwd_bf16_gh200(
                 v72_block_attnres_bwd_bf16_gh200_kernel<2, 64>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
             }
-            return true;
+            break;
         case 3:
             if (w384) {
                 v72_block_attnres_bwd_bf16_gh200_kernel<3, 48>
@@ -2353,7 +2333,7 @@ bool try_launch_v72_block_attnres_bwd_bf16_gh200(
                 v72_block_attnres_bwd_bf16_gh200_kernel<3, 64>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
             }
-            return true;
+            break;
         case 4:
             if (w384) {
                 v72_block_attnres_bwd_bf16_gh200_kernel<4, 48>
@@ -2362,10 +2342,12 @@ bool try_launch_v72_block_attnres_bwd_bf16_gh200(
                 v72_block_attnres_bwd_bf16_gh200_kernel<4, 64>
                     <<<blocks, kArThreads, 0U, stream>>>(cfg, v, opts);
             }
-            return true;
+            break;
         default:
             return false;
     }
+    ptx::check_cuda(cudaGetLastError(), "v72_block_attnres_bwd_bf16_gh200");
+    return true;
 }
 
 bool try_launch_v72_rmsnorm_bwd_gh200(
@@ -2375,17 +2357,18 @@ bool try_launch_v72_rmsnorm_bwd_gh200(
 ) {
     if (cfg.rows <= 0 || cfg.width <= 0 || (cfg.width % 8) != 0 || cfg.width > 512 ||
         v.d_y == nullptr || v.x_in == nullptr || v.gamma == nullptr || v.rstd == nullptr ||
-        v.d_x_out == nullptr) {
+        v.d_x_out == nullptr || !ptx::al16(v.d_y) || !ptx::al16(v.x_in) || !ptx::al16(v.gamma) ||
+        !ptx::al16(v.d_x_out) || !ptx::al16(v.d_gamma_f32_acc)) {
         return false;
     }
     const unsigned int sm = static_cast<unsigned int>(ptx::query_cur_sm_count());
-    if (cfg.width == 384 && ptx::al16(v.d_y) && ptx::al16(v.x_in) && ptx::al16(v.gamma) &&
-        ptx::al16(v.d_x_out) && ptx::al16(v.d_gamma_f32_acc)) {
+    if (cfg.width == 384) {
         const unsigned int need =
             static_cast<unsigned int>((cfg.rows + kArHalfWarps - 1) / kArHalfWarps);
         const unsigned int max_b = sm * 5U;
         const unsigned int blocks = (need < max_b) ? need : max_b;
         v72_rmsnorm_bwd_gh200_w384_kernel<<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+        ptx::check_cuda(cudaGetLastError(), "v72_rmsnorm_bwd_gh200_w384");
         return true;
     }
     const unsigned int need_blocks =
@@ -2393,6 +2376,7 @@ bool try_launch_v72_rmsnorm_bwd_gh200(
     const unsigned int max_blocks = sm * 7U;
     const unsigned int blocks = (need_blocks < max_blocks) ? need_blocks : max_blocks;
     v72_rmsnorm_bwd_gh200_kernel<<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+    ptx::check_cuda(cudaGetLastError(), "v72_rmsnorm_bwd_gh200");
     return true;
 }
 
@@ -2457,6 +2441,7 @@ bool try_launch_v72_stem_fuse_rmsnorm_fwd_gh200(
     const unsigned int blocks =
         static_cast<unsigned int>((total_rows + kArHalfWarps - 1) / kArHalfWarps);
     v72_stem_fuse_rmsnorm_fwd_gh200_w384_kernel<<<blocks, kArThreads, 0U, stream>>>(cfg, v);
+    ptx::check_cuda(cudaGetLastError(), "v72_stem_fuse_rmsnorm_fwd_gh200_w384");
     return true;
 }
 
@@ -2477,6 +2462,7 @@ bool try_launch_v72_f32_to_bf16_gh200(
     const unsigned int max_b = static_cast<unsigned int>(ptx::query_cur_sm_count()) * 16U;
     const unsigned int blocks = (need < max_b) ? need : max_b;
     v72_f32_to_bf16_gh200_kernel<<<blocks, 256U, 0U, stream>>>(src_f32, dst_bf16, numel);
+    ptx::check_cuda(cudaGetLastError(), "v72_f32_to_bf16_gh200");
     return true;
 }
 

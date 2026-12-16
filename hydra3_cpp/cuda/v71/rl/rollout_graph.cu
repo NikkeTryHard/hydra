@@ -14,6 +14,7 @@
 #include "hydra3/arena.hpp"
 #include "hydra3/device_profile.hpp"
 #include "hydra3/v71/shared_fwd_ws.hpp"
+#include "v71/rl/h100_tiers.hpp"
 
 namespace hydra3::v71 {
 
@@ -332,65 +333,7 @@ struct StagingLayout {
     return (env != nullptr) && (std::string_view(env) == "1");
 }
 
-// Hopper-only finer batch & candidate tiers eliminate padding waste on Stage-2 RL
-// self-play (164 -> 168), PFSP sub-cohorts (23 -> 24), and B=512 ref scoring (3800 -> 4096).
-[[nodiscard]] constexpr int h100_rollout_tier_for_batch(int batch) noexcept {
-    constexpr std::array<int, 17> kTiers = {
-        1,
-        2,
-        4,
-        8,
-        16,
-        24,
-        32,
-        48,
-        64,
-        96,
-        128,
-        168,
-        192,
-        256,
-        512,
-        768,
-        1024,
-    };
-    if (batch <= 0) {
-        return -1;
-    }
-    for (std::size_t i = 0U; i < kTiers.size(); ++i) {
-        if (batch <= kTiers[i]) {
-            return static_cast<int>(i);
-        }
-    }
-    return -1;
-}
-
-[[nodiscard]] constexpr int h100_rollout_bucket_batch(int tier) noexcept {
-    constexpr std::array<int, 17> kTiers = {
-        1,
-        2,
-        4,
-        8,
-        16,
-        24,
-        32,
-        48,
-        64,
-        96,
-        128,
-        168,
-        192,
-        256,
-        512,
-        768,
-        1024,
-    };
-    if (tier < 0 || tier >= static_cast<int>(kTiers.size())) {
-        return 0;
-    }
-    return kTiers[static_cast<std::size_t>(tier)];
-}
-
+// Hopper-only finer candidate tiers eliminate padding waste on B=512 ref scoring (3800 -> 4096).
 [[nodiscard]] constexpr int h100_rollout_bucket_cands(int total_cands, int max_cands) noexcept {
     constexpr std::array<int, 12> kCands = {
         128,
@@ -831,10 +774,10 @@ void V71RolloutGraphRunner::forward(
     const V71ModelConfig& cfg = params.config();
     const bool is_priv = cfg.is_priv_critic;
     const bool h100_fine = query_device_profile().is_h100 && (shared_ws.max_batch() >= 32);
-    const int tier =
-        h100_fine ? h100_rollout_tier_for_batch(in.batch) : rollout_graph_tier_for_batch(in.batch);
+    const int tier = h100_fine ? detail::h100_rollout_tier_for_batch(in.batch)
+                               : rollout_graph_tier_for_batch(in.batch);
     const int bucket_b =
-        h100_fine ? h100_rollout_bucket_batch(tier) : rollout_graph_bucket_batch(tier);
+        h100_fine ? detail::h100_rollout_bucket_batch(tier) : rollout_graph_bucket_batch(tier);
     const int bucket_cands = is_priv
         ? 0
         : (h100_fine ? h100_rollout_bucket_cands(in.total_cands, shared_ws.max_cands())
@@ -849,9 +792,11 @@ void V71RolloutGraphRunner::forward(
          (alias_cand_bufs && in.cand_cap > shared_ws.max_cands()) || in.offsets == nullptr ||
          in.legal_count == nullptr || (in.total_cands > 0 && in.desc_i8 == nullptr));
 
+    const bool want_belief = (out.b1_logits_out != nullptr) || (out.b2a_logits_out != nullptr) ||
+        (out.b2b_logits_out != nullptr);
     const bool fallback = !enable_graphs_ || stream == nullptr || stream == cudaStreamLegacy ||
         tier < 0 || bucket_b > shared_ws.max_batch() || in.tokens_f32 == nullptr ||
-        actor_cand_exceeded || out.enc_final_out != nullptr ||
+        actor_cand_exceeded || out.enc_final_out != nullptr || want_belief ||
         (is_priv && in.priv_feats_f32 == nullptr);
 
     if (fallback) {

@@ -15,7 +15,6 @@
 #include "hydra3/v72/v72_config.hpp"
 
 namespace hydra3::v72::detail {
-namespace {
 
 struct V72CriticReplayRing {
     using U32 = std::uint32_t;
@@ -201,5 +200,4 @@ struct V72CriticReplayRing {
     }
 };
 
-}  // namespace
 }  // namespace hydra3::v72::detail

@@ -528,8 +528,11 @@ TEST(V72Eval, ContinuousRefillBitExactParityWithWaveMode) {
         EXPECT_DOUBLE_EQ(s_cont.aivat_channel_z[c], s_wave.aivat_channel_z[c])
             << "aivat channel=" << c;
     }
+}
 
-    // Also verify v7.2 fast12m (BF16+TF32) multi-wave continuous refill + AIVAT:
+TEST(V72Eval, ContinuousRefillV72Bf16ParityWithWaveMode) {
+    // Also verify v7.2 fast12m (BF16+TF32) multi-wave continuous refill + AIVAT in a parallel
+    // test case so CTest + CUDA MPS executes both v7.1 and v7.2 continuous-refill suites at t=0:
     // 1. 100% bit-exact continuous-mode self-repeatability (run 1 == run 2 after Fix 0.1!)
     // 2. Valid completion, simplex conservation, and finite AIVAT across wave vs continuous
     // 3. Bit-exact wave-vs-cont parity when shapes match (and on sm_90a where BF16 buckets match!)
@@ -599,5 +602,63 @@ TEST(V72Eval, ContinuousRefillBitExactParityWithWaveMode) {
     EXPECT_DOUBLE_EQ(v72_same_c.arena_pl_raw, v72_same_w.arena_pl_raw);
     EXPECT_DOUBLE_EQ(v72_same_c.mean_score, v72_same_w.mean_score);
 }
+
+#ifdef HYDRA3_HAS_BC_RUST
+TEST(V72Eval, MjaiRequestIdLeadingZeroQuotedValidJson) {
+    const std::string gpu_name =
+        hydra3::v72::v72_gpu_target_name(hydra3::v72::v72_require_gpu_target());
+    const std::string init_events =
+        "[{\"type\":\"start_game\",\"id\":0},"
+        "{\"type\":\"start_kyoku\",\"bakaze\":\"E\",\"dora_marker\":\"5p\",\"kyoku\":1,"
+        "\"honba\":0,\"kyotaku\":0,\"oya\":0,\"scores\":[25000,25000,25000,25000],"
+        "\"tehais\":["
+        "[\"1m\",\"2m\",\"3m\",\"4m\",\"5m\",\"6m\",\"7m\",\"8m\",\"9m\",\"1p\",\"2p\",\"3p\","
+        "\"E\"],"
+        "[\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\"],"
+        "[\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\"],"
+        "[\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\",\"?\"]]},"
+        "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"E\"}]";
+    const std::string script =
+        "{\"op\":\"set_player_ids\",\"player_ids\":[0,0,0]}\n"
+        "{\"op\":\"react_batch\",\"request_id\":\"00\",\"states\":["
+        "{\"index\":0,\"player_id\":0,\"request_id\":\"0123\",\"events\":" +
+        init_events +
+        "},"
+        "{\"index\":1,\"player_id\":0,\"request_id\":\"0\",\"events\":" +
+        init_events +
+        "},"
+        "{\"index\":2,\"player_id\":0,\"request_id\":\"42\",\"events\":" +
+        init_events +
+        "}"
+        "]}\n"
+        "{\"op\":\"quit\"}\n";
+    std::istringstream in(script);
+    std::ostringstream out;
+    const int rc = hydra3::v72::run_mjai_serve_v72_io(
+        {"mjai-serve-v72",
+         "--gpu",
+         gpu_name,
+         "--cand",
+         "__synthetic__",
+         "--arch",
+         "fast12m",
+         "--assets",
+         HYDRA3_TEST_ASSETS_DIR,
+         "--search-rung",
+         "0"},
+        in,
+        out
+    );
+    EXPECT_EQ(rc, 0) << out.str();
+    const std::string resp = out.str();
+    EXPECT_EQ(resp.find("\"error\""), std::string::npos) << resp;
+    // RFC-8259: leading-zero digit strings ("00", "0123") MUST remain quoted JSON strings,
+    // while "0" and non-zero-led integers ("42") emit as valid JSON numbers.
+    EXPECT_NE(resp.find("\"request_id\":\"00\""), std::string::npos) << resp;
+    EXPECT_EQ(resp.find("\"request_id\":00"), std::string::npos) << resp;
+    EXPECT_NE(resp.find("\"request_ids\":[\"0123\",0,42]"), std::string::npos) << resp;
+    EXPECT_EQ(resp.find("\"request_ids\":[0123"), std::string::npos) << resp;
+}
+#endif
 
 }  // namespace

@@ -182,8 +182,22 @@ def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
         elif (
             key.endswith(
                 (
-                    ".b", ".b_mid", ".b_out", ".b_in", ".b_rank4", ".b_hlgauss", ".b_q_rank4", ".b_q_rank4_opp",
-                    ".dw1_b", ".dw2_b", ".gru_bx", ".gru_bh", ".b_graph", ".b1_bias", ".b_b2_wait", ".b_b2_danger",
+                    ".b",
+                    ".b_mid",
+                    ".b_out",
+                    ".b_in",
+                    ".b_rank4",
+                    ".b_hlgauss",
+                    ".b_q_rank4",
+                    ".b_q_rank4_opp",
+                    ".dw1_b",
+                    ".dw2_b",
+                    ".gru_bx",
+                    ".gru_bh",
+                    ".b_graph",
+                    ".b1_bias",
+                    ".b_b2_wait",
+                    ".b_b2_danger",
                 )
             )
             or key.startswith(("attnres.q.", "rec.loop_emb."))
@@ -263,9 +277,11 @@ def _expand_legacy_stem_w(
     if is_priv_qcritic and d_ckpt == LEGACY_PRIV_WIRE_WIDTH and d_tgt == PRIV_WIRE_WIDTH:
         out = np.zeros(expected_shape, dtype=np.float32)
         out[:, :LEGACY_PUBLIC_WIRE_WIDTH] = arr[:, :LEGACY_PUBLIC_WIRE_WIDTH]
-        out[:, PUBLIC_WIRE_WIDTH : PUBLIC_WIRE_WIDTH + (LEGACY_PRIV_WIRE_WIDTH - LEGACY_PUBLIC_WIRE_WIDTH)] = arr[
-            :, LEGACY_PUBLIC_WIRE_WIDTH:LEGACY_PRIV_WIRE_WIDTH
-        ]
+        out[
+            :,
+            PUBLIC_WIRE_WIDTH : PUBLIC_WIRE_WIDTH
+            + (LEGACY_PRIV_WIRE_WIDTH - LEGACY_PUBLIC_WIRE_WIDTH),
+        ] = arr[:, LEGACY_PUBLIC_WIRE_WIDTH:LEGACY_PRIV_WIRE_WIDTH]
         return out
     return None
 
@@ -364,7 +380,9 @@ def load_safetensors_params(
                 else None
             )
             if expanded is None:
-                raise ValueError(f"Shape mismatch for {key}: got {arr.shape}, expected {expected_shape}")
+                raise ValueError(
+                    f"Shape mismatch for {key}: got {arr.shape}, expected {expected_shape}"
+                )
             arr = expanded
         if not bool(np.all(np.isfinite(arr))):
             raise ValueError(f"Non-finite weights detected in {path} tensor {key!r}")
@@ -462,7 +480,9 @@ def compute_canary_logit_hash(
     from .model import forward_model
 
     rng = np.random.default_rng(20260720)
-    tok = jnp.asarray(rng.normal(0.0, 0.25, (1, SEQ_LEN, cfg.wire_width)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(
+        rng.normal(0.0, 0.25, (1, SEQ_LEN, cfg.wire_width)).astype(np.float32), dtype=jnp.bfloat16
+    )
     ev = np.zeros((1, 72), dtype=np.uint32)
     # Include a discard (kind=1) and a kPubEvChi (kind=3, tile=4, meld_lo=3) so Event-GRU Chi is exercised!
     ev[0, 0] = np.uint32((0 & 3) | (1 << 2) | (4 << 6) | (0 << 12) | (1 << 13) | (0 << 16))
@@ -476,7 +496,11 @@ def compute_canary_logit_hash(
         desc_bk[0, k, 7] = k * 4
     lcs = jnp.asarray([4], dtype=jnp.int32)
     p_jax = {
-        k: (v if isinstance(v, jax.Array) else jnp.asarray(np.ascontiguousarray(v, dtype=np.float32)))
+        k: (
+            v
+            if isinstance(v, jax.Array)
+            else jnp.asarray(np.ascontiguousarray(v, dtype=np.float32))
+        )
         for k, v in params.items()
         if not k.startswith("_")
     }
@@ -599,7 +623,9 @@ def load_opt_state_safetensors(
                     else None
                 )
                 if expanded is None:
-                    raise ValueError(f"Shape mismatch for {rk!r}: got {arr.shape}, expected {v_tmpl.shape}")
+                    raise ValueError(
+                        f"Shape mismatch for {rk!r}: got {arr.shape}, expected {v_tmpl.shape}"
+                    )
                 arr = expanded
             if not bool(np.all(np.isfinite(arr))):
                 raise ValueError(f"Non-finite optimizer tensor {rk!r} in {path}")

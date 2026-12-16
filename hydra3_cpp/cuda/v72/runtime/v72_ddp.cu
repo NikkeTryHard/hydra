@@ -62,6 +62,9 @@ struct EvalEmaSaveGuardDdp {
         }
     }
 
+    EvalEmaSaveGuardDdp(const EvalEmaSaveGuardDdp&) = delete;
+    EvalEmaSaveGuardDdp& operator=(const EvalEmaSaveGuardDdp&) = delete;
+
     ~EvalEmaSaveGuardDdp() noexcept {
         if (saved_ema != nullptr) {
             actor.ema_f32 = saved_ema;
@@ -531,6 +534,10 @@ V72ModelConfig make_distill_cfg_ddp(const V72DistillConfig& d) {
 }
 
 struct DistillRankCtx {
+    DistillRankCtx() = default;
+    DistillRankCtx(const DistillRankCtx&) = delete;
+    DistillRankCtx& operator=(const DistillRankCtx&) = delete;
+
     int rank = 0;
     int dev = 0;
     cudaStream_t stream = nullptr;
@@ -654,6 +661,9 @@ struct DistillRankCtx {
 
     ~DistillRankCtx() {
         (void)cudaSetDevice(dev);
+        if (stream != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+        }
         auto fr = [](auto*& p) {
             if (p != nullptr) {
                 (void)cudaFree(p);
@@ -850,18 +860,21 @@ V72DistillSummary run_v72_stage1_distill_ddp(const V72DistillConfig& cfg, bool t
         v72_ddp_compact_desc_kernel<<<static_cast<unsigned int>((B + 3) / 4), 128U, 0U, c.stream>>>(
             {c.desc_dense, nullptr, c.desc_compact, c.offsets, c.lc, c.d_tc, B, c.cap_cands}
         );
+        ck(cudaGetLastError(), "ddp dist compact desc");
         const Sz n71 = static_cast<Sz>(B) * 39U * 64U;
         v72_ddp_bf16_to_f32_kernel<<<
             static_cast<unsigned int>(((n71 + 7U) / 8U + 255U) / 256U),
             256U,
             0U,
             c.stream>>>(c.tok71_bf16, c.tok71_f32, n71);
+        ck(cudaGetLastError(), "ddp dist bf16_to_f32");
         if (full_v72) {
             v72_ddp_unpack_b2_wait_danger_kernel<<<
                 static_cast<unsigned int>((B * 102 + 255) / 256),
                 256U,
                 0U,
                 c.stream>>>(c.b2_wait_u64, c.b2_danger_u64, c.b2_wait, c.b2_danger, B);
+            ck(cudaGetLastError(), "ddp dist unpack b2");
         }
         ck(cudaMemcpyAsync(c.h_tc_pin, c.d_tc, sizeof(U32), cudaMemcpyDeviceToHost, c.stream),
            "ddp d2h tc");
@@ -894,6 +907,7 @@ V72DistillSummary run_v72_stage1_distill_ddp(const V72DistillConfig& cfg, bool t
                 256U,
                 0U,
                 c.stream>>>(c.t_v4c, c.rank4_soft_tgt, B);
+            ck(cudaGetLastError(), "ddp dist teacher soft rank4");
         }
     };
 
@@ -1169,6 +1183,10 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
     }
 
     struct RlRank {
+        RlRank() = default;
+        RlRank(const RlRank&) = delete;
+        RlRank& operator=(const RlRank&) = delete;
+
         int dev = 0;
         cudaStream_t stream = nullptr;
         std::unique_ptr<mahcu::CudaBatch> batch;
@@ -1305,6 +1323,11 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
 
         ~RlRank() {
             (void)cudaSetDevice(dev);
+            if (stream != nullptr) {
+                (void)cudaStreamSynchronize(stream);
+            }
+            tv_ring.release();
+            replay_ring.release();
             auto fr = [](auto*& p) {
                 if (p != nullptr) {
                     (void)cudaFree(p);
@@ -1917,9 +1940,16 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         }
     });
 
+    // Reduce hardware/packing capabilities across ALL ranks so every rank executes identical
+    // packed-batch and replay microbatch counts (fixes V72-13 ranks[0]-only pack2 check).
     bool all_gh200 = true;
+    bool all_pack2 = true;
     for (int r = 0; r < W; ++r) {
         all_gh200 = all_gh200 && ranks[static_cast<Sz>(r)]->use_gh200;
+        all_pack2 = all_pack2 && ranks[static_cast<Sz>(r)]->pack2_enabled;
+    }
+    for (int r = 0; r < W; ++r) {
+        ranks[static_cast<Sz>(r)]->pack2_enabled = all_pack2;
     }
     const bool gh200_skip_q_tgt_memset =
         (all_gh200 && cfg.dist_q_rank4 && qcfg.enable_dist_q_rank4 &&
@@ -2174,16 +2204,27 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
 
     for (int gen = start_gen; gen <= cfg.gens; ++gen) {
         const auto t_gen0 = std::chrono::steady_clock::now();
+        // Reset per-gen max grad norm every gen; keep nonfinite accumulators running until
+        // want_log reads and resets them (fixes V72-10 undercounting when log_every > 1).
         run_ranks(devs, test_same_gpu, [&](int r) {
             auto& rk = *ranks[static_cast<Sz>(r)];
-            if (cfg.use_muon) {
-                rk.opt_a_muon.reset_gen_stats(rk.stream);
-                rk.opt_q_muon.reset_gen_stats(rk.stream);
-            } else {
-                ck(cudaMemsetAsync(rk.agn + 4, 0, sizeof(float), rk.stream), "ddp rst agn");
-                ck(cudaMemsetAsync(rk.anf + 1, 0, sizeof(U32), rk.stream), "ddp rst anf");
-                ck(cudaMemsetAsync(rk.qgn + 4, 0, sizeof(float), rk.stream), "ddp rst qgn");
-                ck(cudaMemsetAsync(rk.qnf + 1, 0, sizeof(U32), rk.stream), "ddp rst qnf");
+            float* agn_p = cfg.use_muon ? rk.opt_a_muon.grad_norm_sq_dev : rk.agn;
+            float* qgn_p = cfg.use_muon ? rk.opt_q_muon.grad_norm_sq_dev : rk.qgn;
+            if (agn_p != nullptr) {
+                ck(cudaMemsetAsync(agn_p + 4, 0, sizeof(float), rk.stream), "ddp rst agn");
+            }
+            if (qgn_p != nullptr) {
+                ck(cudaMemsetAsync(qgn_p + 4, 0, sizeof(float), rk.stream), "ddp rst qgn");
+            }
+            if (gen == start_gen) {
+                U32* anf_p = cfg.use_muon ? rk.opt_a_muon.nonfinite_dev : rk.anf;
+                U32* qnf_p = cfg.use_muon ? rk.opt_q_muon.nonfinite_dev : rk.qnf;
+                if (anf_p != nullptr) {
+                    ck(cudaMemsetAsync(anf_p + 1, 0, sizeof(U32), rk.stream), "ddp rst anf");
+                }
+                if (qnf_p != nullptr) {
+                    ck(cudaMemsetAsync(qnf_p + 1, 0, sizeof(U32), rk.stream), "ddp rst qnf");
+                }
             }
         });
         const bool critic_only = (gen <= cfg.critic_warmup_gens);
@@ -2366,6 +2407,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                      B,
                      cap_cands}
                 );
+                ck(cudaGetLastError(), "ddp rl compact desc");
                 if (rk.use_gh200) {
                     ck(cudaMemcpyAsync(
                            rk.h_tc,
@@ -2387,6 +2429,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         rk.b2d + tu * b * 102U,
                         B
                     );
+                    ck(cudaGetLastError(), "ddp rl unpack b2");
                     ck(cudaEventSynchronize(rk.gh_tc_ev), "ddp gh sync tc2");
                 } else {
                     v72_ddp_unpack_b2_wait_danger_kernel<<<
@@ -2400,6 +2443,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         rk.b2d + tu * b * 102U,
                         B
                     );
+                    ck(cudaGetLastError(), "ddp rl unpack b2");
                     ck(cudaMemcpyAsync(
                            rk.h_tc,
                            rk.d_tc,
@@ -2520,6 +2564,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                              m,
                              m}
                         );
+                        ck(cudaGetLastError(), "ddp league merge");
                     }
                 }
                 // Zero-sync wave snapshot across rollout (batched 2*F fork rollout runs after
@@ -2611,6 +2656,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                      cfg.utility_mode,
                      cfg.score_shaping_weight}
                 );
+                ck(cudaGetLastError(), "ddp rl reward delta4");
                 if (cfg.aivat_in_rl) {
                     for (int s = 0; s < 4; ++s) {
                         rk.batch->aivat_observe_post_step_async(
@@ -3035,6 +3081,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                                  f2,
                                  static_cast<U32>(f2) * 64U}
                             );
+                            ck(cudaGetLastError(), "ddp fk compact");
                         } else {
                             ck(cudaMemsetAsync(rk.d_tc, 0, 2U * sizeof(U32), rk.stream),
                                "ddp fk ztc");
@@ -3052,6 +3099,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                                  f2,
                                  static_cast<U32>(f2) * 64U}
                             );
+                            ck(cudaGetLastError(), "ddp fk compact");
                             ck(cudaMemcpyAsync(
                                    rk.h_tc,
                                    rk.d_tc,
@@ -3524,16 +3572,17 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             rk.batch->extract_lane_rollout_meta_async(rk.m_post, B, rk.stream);
             bool used_unif_boot = false;
             {
+                const bool boot_any_eg = acfg.enable_event_gru || qcfg.enable_event_gru;
                 mahcu::PacketV72DenseViews bpv{};
                 bpv.tok_v71_bf16 = rk.tok71;
                 bpv.desc_i8 = rk.desc_d;
                 bpv.tok_v72_pub_bf16 = rk.boot_pub;
                 bpv.tok_v72_priv_bf16 = rk.boot_priv;
-                bpv.events_u32 = qcfg.enable_event_gru ? rk.boot_ev : nullptr;
-                bpv.event_lens = qcfg.enable_event_gru ? rk.boot_evl : nullptr;
+                bpv.events_u32 = boot_any_eg ? rk.boot_ev : nullptr;
+                bpv.event_lens = boot_any_eg ? rk.boot_evl : nullptr;
                 rk.batch->encode_packet_v72_dense_async(bpv, rk.stream);
                 int boot_tc = 0;
-                int boot_ev = qcfg.enable_event_gru ? kV72MaxEvents : 0;
+                int boot_ev = boot_any_eg ? kV72MaxEvents : 0;
                 if (cfg.unify_trunc_head) {
                     ck(cudaMemsetAsync(rk.d_tc, 0, 2U * sizeof(U32), rk.stream), "ddp boot ztc");
                     v72_ddp_compact_desc_kernel<<<
@@ -3542,7 +3591,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         0U,
                         rk.stream>>>(
                         {rk.desc_d,
-                         acfg.enable_event_gru ? rk.boot_evl : nullptr,
+                         boot_any_eg ? rk.boot_evl : nullptr,
                          rk.boot_desc_c,
                          rk.boot_offs,
                          rk.boot_lc,
@@ -3550,6 +3599,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                          B,
                          cap_cands}
                     );
+                    ck(cudaGetLastError(), "ddp boot compact");
                     ck(cudaMemcpyAsync(
                            rk.h_tc,
                            rk.d_tc,
@@ -3664,6 +3714,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     256U,
                     0U,
                     rk.stream>>>(rk.m_post, rk.boot_cur_p, B);
+                ck(cudaGetLastError(), "ddp extract cur player");
                 launch_v72_extract_boot_rank4_probs(
                     B,
                     fout_b.rank4_logits,
@@ -4259,6 +4310,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                                  rk.dl_ext,
                                  b_eff}
                             );
+                            ck(cudaGetLastError(), "ddp mask nonhero");
                         }
                         V72LossTargets tgt{};
                         tgt.external_d_logits_f32 = rk.dl_ext;
@@ -4975,7 +5027,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         if (ranks[0]->replay_ring.filled_waves >= 2 && cfg.critic_replay_passes > 0) {
             const int ft = ranks[0]->replay_ring.filled_ticks();
             const int r_mb = std::max(1, std::min(ft, base_mb_t));
-            const bool rr_pack2 = ranks[0]->pack2_enabled && ((ft & 1) == 0) && ((r_mb & 1) == 0);
+            const bool rr_pack2 = all_pack2 && ((ft & 1) == 0) && ((r_mb & 1) == 0);
             const int n_units = rr_pack2 ? (ft >> 1) : ft;
             const int u_mb = rr_pack2 ? (r_mb >> 1) : r_mb;
             std::vector<std::vector<int>> perms(static_cast<Sz>(W));
@@ -5574,6 +5626,14 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 ck(cudaMemsetAsync(rkl.game4, 0, 4U * sizeof(U32), rkl.stream), "ddp zero gm4");
                 ck(cudaMemcpyAsync(rkl.h_u16 + 13, qnf_p, 4U, cudaMemcpyDeviceToHost, rkl.stream),
                    "ddp qnf");
+                U32* anf_rst = cfg.use_muon ? rkl.opt_a_muon.nonfinite_dev : rkl.anf;
+                U32* qnf_rst = cfg.use_muon ? rkl.opt_q_muon.nonfinite_dev : rkl.qnf;
+                if (anf_rst != nullptr) {
+                    ck(cudaMemsetAsync(anf_rst + 1, 0, sizeof(U32), rkl.stream), "ddp zero anf");
+                }
+                if (qnf_rst != nullptr) {
+                    ck(cudaMemsetAsync(qnf_rst + 1, 0, sizeof(U32), rkl.stream), "ddp zero qnf");
+                }
             };
             auto accum_rank_log = [&](const RlRank& rkl) {
                 for (int k = 0; k < 6; ++k) {

@@ -298,7 +298,7 @@ def actor_tokens(state) -> jax.Array:
     active = ~terminated
     legal = state.legal_action_mask
 
-    # ---- own hand, red flags, and the guarded own draw -------------------
+    # Own hand, red flags, and the guarded own draw.
     hand = players.hand[actor].astype(jnp.int32)
     red_counts = players.hand_with_red[actor, TILE_FACES : TILE_FACES + 3].astype(jnp.int32)
     own_red = (
@@ -334,7 +334,7 @@ def actor_tokens(state) -> jax.Array:
         | (has_concealed_red[:, None] & (slot_ids == concealed_red_slot[:, None]))
     )
 
-    # ---- public rivers ---------------------------------------------------
+    # Public rivers.
     river = players.river.astype(jnp.int32)
     river_empty = river == _EMPTY_RIVER
     river_tile = jnp.where(river_empty, -1, river & _TILE_MASK)
@@ -351,7 +351,7 @@ def actor_tokens(state) -> jax.Array:
     ).any(axis=(0, 1))
     riichi_called = (river_riichi & river_gray).any(axis=1)
 
-    # ---- public action history ------------------------------------------
+    # Public action history.
     history = round_state.action_history.astype(jnp.int32)
     hist_player = history[0]
     hist_action = history[1]
@@ -370,7 +370,7 @@ def actor_tokens(state) -> jax.Array:
     player_ids = jnp.arange(4, dtype=jnp.int32)
     discard_position = _event_positions(hist_player, hist_is_discard, _MAX_RIVER)
 
-    # ---- public melds ----------------------------------------------------
+    # Public melds.
     melds = players.melds.astype(jnp.int32)
     meld_empty = melds == _EMPTY_MELD
     meld_action = jnp.where(meld_empty, -1, melds & 0x7F)
@@ -526,7 +526,7 @@ def actor_tokens(state) -> jax.Array:
     )
     meld_red = meld_present & meld_contains_red[..., None] & red_slot
 
-    # ---- revealed indicators --------------------------------------------
+    # Revealed indicators.
     dora = round_state.dora_indicators.astype(jnp.int32)
     indicator_present = dora >= 0
     indicator_face = _to_tile_type(dora)
@@ -537,7 +537,7 @@ def actor_tokens(state) -> jax.Array:
         indicator_present[None, :] & (tiles[:, None] == indicator_face[None, :])
     ).astype(jnp.float32)
 
-    # ---- public candidate copy records ----------------------------------
+    # Public candidate copy records.
     discard_face = river_face.reshape(-1)
     discard_present = river_open.reshape(-1)
     discard_owner = jnp.repeat(jnp.arange(4, dtype=jnp.int32), _MAX_RIVER)
@@ -652,7 +652,7 @@ def actor_tokens(state) -> jax.Array:
         axis=-1,
     )
 
-    # ---- tile rows -------------------------------------------------------
+    # Tile rows.
     tile_head = jnp.stack(
         (
             hand.astype(jnp.float32),
@@ -674,7 +674,7 @@ def actor_tokens(state) -> jax.Array:
         axis=1,
     )
 
-    # ---- seat rows -------------------------------------------------------
+    # Seat rows.
     relative_seats = jnp.arange(4, dtype=jnp.int32)
     absolute_seats = jnp.mod(actor + relative_seats, 4)
     seat_wind = round_state.seat_wind.astype(jnp.int32)
@@ -741,7 +741,7 @@ def actor_tokens(state) -> jax.Array:
         (seat_cols, jnp.zeros((4, TOKEN_WIDTH - 21), dtype=jnp.float32)), axis=1
     )
 
-    # ---- match row -------------------------------------------------------
+    # Match row.
     phase = jnp.where(
         active,
         jnp.where(

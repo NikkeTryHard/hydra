@@ -31,8 +31,8 @@ from functools import partial
 from typing import Any
 
 import jax
-import jax.lax as lax
 import jax.numpy as jnp
+from jax import lax
 
 from ..config import V72ModelConfig
 from ..model import (
@@ -61,9 +61,7 @@ _K_MAX = 32
 _SC_CHUNK_ROWS = 16
 
 
-# ---------------------------------------------------------------------------
 # Runtime SparseCore availability detection (safe on CPU and all JAX versions)
-# ---------------------------------------------------------------------------
 
 
 def get_sparsecore_mesh_dims() -> tuple[int, int]:
@@ -85,7 +83,7 @@ def get_sparsecore_mesh_dims() -> tuple[int, int]:
         ns = int(getattr(info, "num_subcores", 0))
         if nc > 0 and ns > 0:
             return nc, ns
-    except Exception:
+    except (AttributeError, IndexError, NotImplementedError, RuntimeError, ValueError):
         return 0, 0
     return 0, 0
 
@@ -103,9 +101,7 @@ has_sparsecore: bool = is_sparsecore_available()
 _DEFAULT_USE_SC: bool = os.environ.get("HYDRA3_TPU_SC_EDIT", "0") == "1"
 
 
-# ---------------------------------------------------------------------------
 # Precision helpers (default BF16 matches model.py/CUDA bit-for-bit; optional FP32)
-# ---------------------------------------------------------------------------
 
 
 def _align_up(n: int, align: int) -> int:
@@ -184,9 +180,9 @@ def _mlp_tail(
         sc_mid_act = _bf16(jax.nn.silu(v_c))
 
     if cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params):
-        q_rk4 = _gemm_to_f32(sc_mid_act, params["scorer.w_q_rank4"], fp32_matmul=fp32_matmul) + _f32(
-            params["scorer.b_q_rank4"]
-        )
+        q_rk4 = _gemm_to_f32(
+            sc_mid_act, params["scorer.w_q_rank4"], fp32_matmul=fp32_matmul
+        ) + _f32(params["scorer.b_q_rank4"])
         q_probs = jax.nn.softmax(q_rk4, axis=-1)
         u4_vec = jnp.array([1.0, 0.6, 0.0, -1.2], dtype=jnp.float32) if u4 is None else _f32(u4)
         action_logits = jnp.sum(q_probs * u4_vec, axis=-1)
@@ -209,15 +205,13 @@ def _mlp_tail(
     return action_logits, None, None
 
 
-# ---------------------------------------------------------------------------
 # Zero-Concat Row Gather / Atomic Scatter-Add (SparseCore + Vectorized Fallback)
-# ---------------------------------------------------------------------------
 
 
 def _sc_gather_rows_impl(
-    table_2d: jax.Array,      # [N, W] bf16/f32
-    idx_1d: jax.Array,        # [M] i32
-    valid_mask: jax.Array,    # [M] bool
+    table_2d: jax.Array,  # [N, W] bf16/f32
+    idx_1d: jax.Array,  # [M] i32
+    valid_mask: jax.Array,  # [M] bool
     *,
     num_cores: int,
     num_subcores: int,
@@ -281,7 +275,6 @@ def _sc_gather_rows_impl(
                 dma_sem,
             ).wait()
             _pltpu.async_copy(row_vmem, out_hbm.at[_pl.ds(r0, _SC_CHUNK_ROWS), :], dma_sem).wait()
-            return None
 
         lax.fori_loop(0, chunks_per_sc, _body, None)
 
@@ -296,9 +289,9 @@ def _sc_gather_rows_impl(
 
 
 def _sc_scatter_add_rows_impl(
-    d_out: jax.Array,         # [M, W] f32/bf16
-    idx_1d: jax.Array,        # [M] i32
-    valid_mask: jax.Array,    # [M] bool
+    d_out: jax.Array,  # [M, W] f32/bf16
+    idx_1d: jax.Array,  # [M] i32
+    valid_mask: jax.Array,  # [M] bool
     N: int,
     *,
     num_cores: int,
@@ -353,7 +346,6 @@ def _sc_scatter_add_rows_impl(
                 dma_sem,
                 add=True,
             ).wait()
-            return None
 
         lax.fori_loop(0, chunks_per_sc, _body, None)
 
@@ -366,8 +358,8 @@ def _sc_scatter_add_rows_impl(
 
 @partial(jax.custom_vjp, nondiff_argnums=(3, 4))
 def _zero_concat_gather_rows(
-    table_2d: jax.Array,    # [N, W] bf16/f32
-    idx_1d: jax.Array,      # [M] i32
+    table_2d: jax.Array,  # [N, W] bf16/f32
+    idx_1d: jax.Array,  # [M] i32
     valid_mask: jax.Array,  # [M] bool
     n_rows: int,
     use_sc: bool,
@@ -410,18 +402,16 @@ def _zero_concat_gather_rows_bwd(n_rows: int, use_sc: bool, res, d_out: jax.Arra
 _zero_concat_gather_rows.defvjp(_zero_concat_gather_rows_fwd, _zero_concat_gather_rows_bwd)
 
 
-# ---------------------------------------------------------------------------
 # Zero-Scatter Bijective Unpack: Compact [M_cap, ...] <-> Dense [B, 32, ...]
-# ---------------------------------------------------------------------------
 
 
 @jax.custom_vjp
 def _unpack_comp_to_bk(
-    vals_comp: jax.Array,   # [M_cap, ...] f32
-    idx_bk: jax.Array,      # [B, 32] i32 (in [0, M_cap-1], valid slots unique)
-    valid_bk: jax.Array,    # [B, 32] bool
-    comp_g: jax.Array,      # [M_cap] i32 (exact inverse game id)
-    comp_k: jax.Array,      # [M_cap] i32 (exact inverse slot k in 0..31)
+    vals_comp: jax.Array,  # [M_cap, ...] f32
+    idx_bk: jax.Array,  # [B, 32] i32 (in [0, M_cap-1], valid slots unique)
+    valid_bk: jax.Array,  # [B, 32] bool
+    comp_g: jax.Array,  # [M_cap] i32 (exact inverse game id)
+    comp_k: jax.Array,  # [M_cap] i32 (exact inverse slot k in 0..31)
     comp_valid: jax.Array,  # [M_cap] bool
 ) -> jax.Array:
     """Bijective zero-scatter unpack `[M_cap, ...] -> [B, 32, ...]`: pure gather in BOTH fwd & bwd!"""
@@ -449,24 +439,22 @@ def _unpack_comp_to_bk_bwd(res, d_out_bk: jax.Array):
 _unpack_comp_to_bk.defvjp(_unpack_comp_to_bk_fwd, _unpack_comp_to_bk_bwd)
 
 
-# ---------------------------------------------------------------------------
 # Public Entrypoint 1: Compact [16*B, W] All-K EditScorer (Actor / Sweep / Rollout)
-# ---------------------------------------------------------------------------
 
 
 def _score_compact_candidates(
     params: ParamsDict,
     cfg: V72ModelConfig,
-    tiles_flat: jax.Array,    # [B*34, W]
-    seats_flat: jax.Array,    # [B*4, W]
-    glob_proj: jax.Array,     # [B, W]
-    shared_tbl: jax.Array,    # [35, W]
-    desc_i8: jax.Array,       # [TC, 16] i8
+    tiles_flat: jax.Array,  # [B*34, W]
+    seats_flat: jax.Array,  # [B*4, W]
+    glob_proj: jax.Array,  # [B, W]
+    shared_tbl: jax.Array,  # [35, W]
+    desc_i8: jax.Array,  # [TC, 16] i8
     cand_offsets: jax.Array,  # [B] i32
-    ends: jax.Array,          # [B] i32
-    starts: jax.Array,        # [B] i32
-    total_legal: jax.Array,   # scalar i32
-    valid_bk: jax.Array,      # [B, 32] bool
+    ends: jax.Array,  # [B] i32
+    starts: jax.Array,  # [B] i32
+    total_legal: jax.Array,  # scalar i32
+    valid_bk: jax.Array,  # [B, 32] bool
     u4: jax.Array | None,
     *,
     B: int,
@@ -482,10 +470,14 @@ def _score_compact_candidates(
     comp_valid = c_idx < total_legal
     comp_g = jnp.minimum(jnp.searchsorted(ends, c_idx, side="right"), jnp.int32(B - 1))
     comp_k = jnp.where(comp_valid, c_idx - starts[comp_g], jnp.int32(0))
-    comp_src = jnp.where(comp_valid, jnp.minimum(cand_offsets[comp_g] + comp_k, jnp.int32(TC - 1)), jnp.int32(0))
+    comp_src = jnp.where(
+        comp_valid, jnp.minimum(cand_offsets[comp_g] + comp_k, jnp.int32(TC - 1)), jnp.int32(0)
+    )
 
     r_comp = desc_i8[comp_src].astype(jnp.int32)  # [capacity, 16]
-    w_shared, pri_safe, pri_ok, src_safe, src_ok, rem_f_safe, is_first, _ = _decode_edit_desc(r_comp)
+    w_shared, pri_safe, pri_ok, src_safe, src_ok, rem_f_safe, is_first, _ = _decode_edit_desc(
+        r_comp
+    )
 
     m_pri = comp_valid & pri_ok
     m_ed0 = comp_valid & is_first[:, 0]
@@ -493,21 +485,30 @@ def _score_compact_candidates(
     m_src = comp_valid & src_ok
 
     # Zero-concat 5-term gather directly from tiles [B*34, W], seat_proj [B*4, W], glob_proj [B, W]
-    t_pri = _zero_concat_gather_rows(tiles_flat, comp_g * jnp.int32(34) + pri_safe, m_pri, B * 34, use_sc)
-    t_ed0 = _zero_concat_gather_rows(tiles_flat, comp_g * jnp.int32(34) + rem_f_safe[:, 0], m_ed0, B * 34, use_sc)
-    t_ed1 = _zero_concat_gather_rows(tiles_flat, comp_g * jnp.int32(34) + rem_f_safe[:, 1], m_ed1, B * 34, use_sc)
-    p_src = _f32(_zero_concat_gather_rows(seats_flat, comp_g * jnp.int32(4) + src_safe, m_src, B * 4, use_sc))
+    t_pri = _zero_concat_gather_rows(
+        tiles_flat, comp_g * jnp.int32(34) + pri_safe, m_pri, B * 34, use_sc
+    )
+    t_ed0 = _zero_concat_gather_rows(
+        tiles_flat, comp_g * jnp.int32(34) + rem_f_safe[:, 0], m_ed0, B * 34, use_sc
+    )
+    t_ed1 = _zero_concat_gather_rows(
+        tiles_flat, comp_g * jnp.int32(34) + rem_f_safe[:, 1], m_ed1, B * 34, use_sc
+    )
+    p_src = _f32(
+        _zero_concat_gather_rows(seats_flat, comp_g * jnp.int32(4) + src_safe, m_src, B * 4, use_sc)
+    )
     p_glob = _f32(_zero_concat_gather_rows(glob_proj, comp_g, comp_valid, B, use_sc))
 
     # Compact dense projections at full 256x256 MXU fill (NO [B, 34, 2W] or [B, 73, W] HBM tensors!)
-    p_pri = _f32(_gemm(t_pri, params["scorer.w_tile_prim"], fp32_matmul=fp32_matmul)) * m_pri[:, None].astype(jnp.float32)
+    p_pri = _f32(_gemm(t_pri, params["scorer.w_tile_prim"], fp32_matmul=fp32_matmul)) * m_pri[
+        :, None
+    ].astype(jnp.float32)
     t_ed01 = jnp.concatenate([t_ed0, t_ed1], axis=0)  # [2 * capacity, W]
     p_ed01 = _f32(_gemm(t_ed01, params["scorer.w_tile_edit"], fp32_matmul=fp32_matmul))
-    p_ed = (
-        p_ed01[:capacity] * m_ed0[:, None].astype(jnp.float32)
-        + p_ed01[capacity:] * m_ed1[:, None].astype(jnp.float32)
-    )
-    w_sh_in = (w_shared * comp_valid[:, None].astype(jnp.float32))
+    p_ed = p_ed01[:capacity] * m_ed0[:, None].astype(jnp.float32) + p_ed01[capacity:] * m_ed1[
+        :, None
+    ].astype(jnp.float32)
+    w_sh_in = w_shared * comp_valid[:, None].astype(jnp.float32)
     if fp32_matmul:
         p_shared = lax.dot_general(
             w_sh_in, shared_tbl, (((1,), (0,)), ((), ())), precision=lax.Precision.HIGHEST
@@ -531,7 +532,9 @@ def _score_compact_candidates(
 
     if return_dense_bk:
         slot_k = jnp.arange(_K_MAX, dtype=jnp.int32)[None, :]
-        idx_bk = jnp.where(valid_bk, jnp.minimum(starts[:, None] + slot_k, jnp.int32(capacity - 1)), jnp.int32(0))
+        idx_bk = jnp.where(
+            valid_bk, jnp.minimum(starts[:, None] + slot_k, jnp.int32(capacity - 1)), jnp.int32(0)
+        )
         logits_bk = _unpack_comp_to_bk(logits_c, idx_bk, valid_bk, comp_g, comp_k, comp_valid)
         q_rk4_bk = (
             _unpack_comp_to_bk(q_rk4_c, idx_bk, valid_bk, comp_g, comp_k, comp_valid)
@@ -546,7 +549,9 @@ def _score_compact_candidates(
         return logits_bk, q_rk4_bk, regret_bk
 
     # Injective scalar scatter [capacity] -> [TC] (VJP is pure gather!)
-    flat_dst = jnp.where(comp_valid, jnp.minimum(cand_offsets[comp_g] + comp_k, jnp.int32(TC)), jnp.int32(TC))
+    flat_dst = jnp.where(
+        comp_valid, jnp.minimum(cand_offsets[comp_g] + comp_k, jnp.int32(TC)), jnp.int32(TC)
+    )
     action_logits = jnp.zeros((TC + 1,), dtype=jnp.float32).at[flat_dst].add(logits_c)[:TC]
     q_rk4 = None
     if q_rk4_c is not None:
@@ -560,9 +565,9 @@ def _score_compact_candidates(
 def edit_scorer_all_k(
     params: ParamsDict,
     cfg: V72ModelConfig,
-    encoded: jax.Array,               # [B, 39, W] bf16/f32
-    desc_i8: jax.Array,               # [TC, 16] i8
-    cand_game_id: jax.Array,          # [TC] i32
+    encoded: jax.Array,  # [B, 39, W] bf16/f32
+    desc_i8: jax.Array,  # [TC, 16] i8
+    cand_game_id: jax.Array,  # [TC] i32
     *,
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
@@ -585,16 +590,20 @@ def edit_scorer_all_k(
     """
     B, _, W_dim = encoded.shape
     TC = desc_i8.shape[0]
-    use_sc = (has_sparsecore and _DEFAULT_USE_SC) if use_sparsecore is None else (bool(use_sparsecore) and is_sparsecore_available())
+    use_sc = (
+        (has_sparsecore and _DEFAULT_USE_SC)
+        if use_sparsecore is None
+        else (bool(use_sparsecore) and is_sparsecore_available())
+    )
 
-    tiles = encoded[:, 0:34, :]   # [B, 34, W]
+    tiles = encoded[:, 0:34, :]  # [B, 34, W]
     seats = encoded[:, 34:38, :]  # [B, 4, W]
-    glob = encoded[:, 38, :]      # [B, W]
+    glob = encoded[:, 38, :]  # [B, W]
 
     # Only project tiny per-game seat (4*B) and global (1*B) tokens upfront; NEVER materialize state_73!
     seat_proj = _gemm(seats, params["scorer.w_seat"], fp32_matmul=fp32_matmul)  # [B, 4, W]
-    glob_proj = _gemm(glob, params["scorer.w_glob"], fp32_matmul=fp32_matmul)   # [B, W]
-    shared_tbl = _pack_shared_table_prec(params, fp32_matmul=fp32_matmul)       # [35, W]
+    glob_proj = _gemm(glob, params["scorer.w_glob"], fp32_matmul=fp32_matmul)  # [B, W]
+    shared_tbl = _pack_shared_table_prec(params, fp32_matmul=fp32_matmul)  # [35, W]
     tiles_flat = tiles.reshape(B * 34, W_dim)
     seats_flat = seat_proj.reshape(B * 4, W_dim)
 
@@ -612,9 +621,22 @@ def edit_scorer_all_k(
 
         if M_cap >= M_full:
             return _score_compact_candidates(
-                params, cfg, tiles_flat, seats_flat, glob_proj, shared_tbl,
-                desc_i8, offs_i32, ends, starts, total_legal, valid_bk, u4,
-                B=B, TC=TC, capacity=M_full,
+                params,
+                cfg,
+                tiles_flat,
+                seats_flat,
+                glob_proj,
+                shared_tbl,
+                desc_i8,
+                offs_i32,
+                ends,
+                starts,
+                total_legal,
+                valid_bk,
+                u4,
+                B=B,
+                TC=TC,
+                capacity=M_full,
                 return_dense_bk=return_dense_bk,
                 emit_regret_head=emit_regret_head,
                 use_sc=use_sc,
@@ -627,9 +649,22 @@ def edit_scorer_all_k(
         def _branch_compact(op):
             p_, tf_, sf_, gp_, st_, u4_ = op
             return _score_compact_candidates(
-                p_, cfg, tf_, sf_, gp_, st_,
-                desc_i8, offs_i32, ends, starts, total_legal, valid_bk, u4_,
-                B=B, TC=TC, capacity=M_cap,
+                p_,
+                cfg,
+                tf_,
+                sf_,
+                gp_,
+                st_,
+                desc_i8,
+                offs_i32,
+                ends,
+                starts,
+                total_legal,
+                valid_bk,
+                u4_,
+                B=B,
+                TC=TC,
+                capacity=M_cap,
                 return_dense_bk=return_dense_bk,
                 emit_regret_head=emit_regret_head,
                 use_sc=use_sc,
@@ -639,9 +674,22 @@ def edit_scorer_all_k(
         def _branch_full(op):
             p_, tf_, sf_, gp_, st_, u4_ = op
             return _score_compact_candidates(
-                p_, cfg, tf_, sf_, gp_, st_,
-                desc_i8, offs_i32, ends, starts, total_legal, valid_bk, u4_,
-                B=B, TC=TC, capacity=M_full,
+                p_,
+                cfg,
+                tf_,
+                sf_,
+                gp_,
+                st_,
+                desc_i8,
+                offs_i32,
+                ends,
+                starts,
+                total_legal,
+                valid_bk,
+                u4_,
+                B=B,
+                TC=TC,
+                capacity=M_full,
                 return_dense_bk=return_dense_bk,
                 emit_regret_head=emit_regret_head,
                 use_sc=use_sc,
@@ -662,18 +710,27 @@ def edit_scorer_all_k(
     m_ed1 = valid_g & is_first[:, 1]
     m_src = valid_g & src_ok
 
-    t_pri = _zero_concat_gather_rows(tiles_flat, g * jnp.int32(34) + pri_safe, m_pri, B * 34, use_sc)
-    t_ed0 = _zero_concat_gather_rows(tiles_flat, g * jnp.int32(34) + rem_f_safe[:, 0], m_ed0, B * 34, use_sc)
-    t_ed1 = _zero_concat_gather_rows(tiles_flat, g * jnp.int32(34) + rem_f_safe[:, 1], m_ed1, B * 34, use_sc)
-    p_src = _f32(_zero_concat_gather_rows(seats_flat, g * jnp.int32(4) + src_safe, m_src, B * 4, use_sc))
+    t_pri = _zero_concat_gather_rows(
+        tiles_flat, g * jnp.int32(34) + pri_safe, m_pri, B * 34, use_sc
+    )
+    t_ed0 = _zero_concat_gather_rows(
+        tiles_flat, g * jnp.int32(34) + rem_f_safe[:, 0], m_ed0, B * 34, use_sc
+    )
+    t_ed1 = _zero_concat_gather_rows(
+        tiles_flat, g * jnp.int32(34) + rem_f_safe[:, 1], m_ed1, B * 34, use_sc
+    )
+    p_src = _f32(
+        _zero_concat_gather_rows(seats_flat, g * jnp.int32(4) + src_safe, m_src, B * 4, use_sc)
+    )
     p_glob = _f32(_zero_concat_gather_rows(glob_proj, g, valid_g, B, use_sc))
 
-    p_pri = _f32(_gemm(t_pri, params["scorer.w_tile_prim"], fp32_matmul=fp32_matmul)) * m_pri[:, None].astype(jnp.float32)
+    p_pri = _f32(_gemm(t_pri, params["scorer.w_tile_prim"], fp32_matmul=fp32_matmul)) * m_pri[
+        :, None
+    ].astype(jnp.float32)
     t_ed01 = jnp.concatenate([t_ed0, t_ed1], axis=0)
     p_ed01 = _f32(_gemm(t_ed01, params["scorer.w_tile_edit"], fp32_matmul=fp32_matmul))
-    p_ed = (
-        p_ed01[:TC] * m_ed0[:, None].astype(jnp.float32)
-        + p_ed01[TC:] * m_ed1[:, None].astype(jnp.float32)
+    p_ed = p_ed01[:TC] * m_ed0[:, None].astype(jnp.float32) + p_ed01[TC:] * m_ed1[:, None].astype(
+        jnp.float32
     )
     if fp32_matmul:
         p_shared = lax.dot_general(
@@ -681,27 +738,30 @@ def edit_scorer_all_k(
         )
     else:
         p_shared = lax.dot_general(
-            _bf16(w_shared), shared_tbl, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            _bf16(w_shared),
+            shared_tbl,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         )
 
     a_c = p_glob + p_pri + p_ed + p_src + p_shared
-    return _mlp_tail(params, cfg, a_c, u4=u4, emit_regret_head=emit_regret_head, fp32_matmul=fp32_matmul)
+    return _mlp_tail(
+        params, cfg, a_c, u4=u4, emit_regret_head=emit_regret_head, fp32_matmul=fp32_matmul
+    )
 
 
 # Clean alias matching the Wave-7 architecture naming
 edit_scorer_compact = edit_scorer_all_k
 
 
-# ---------------------------------------------------------------------------
 # Public Entrypoint 2: Zero-Concat Chosen-Action EditScorer (PrivQCritic)
-# ---------------------------------------------------------------------------
 
 
 def edit_scorer_chosen(
     params: ParamsDict,
     cfg: V72ModelConfig,
-    encoded: jax.Array,             # [B, 39, W] bf16/f32
-    chosen_desc_i8: jax.Array,      # [B, 16] or [B, 1, 16] i8
+    encoded: jax.Array,  # [B, 39, W] bf16/f32
+    chosen_desc_i8: jax.Array,  # [B, 16] or [B, 1, 16] i8
     *,
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
@@ -723,7 +783,11 @@ def edit_scorer_chosen(
         desc_2d = chosen_desc_i8
 
     B, _, W_dim = encoded.shape
-    use_sc = (has_sparsecore and _DEFAULT_USE_SC) if use_sparsecore is None else (bool(use_sparsecore) and is_sparsecore_available())
+    use_sc = (
+        (has_sparsecore and _DEFAULT_USE_SC)
+        if use_sparsecore is None
+        else (bool(use_sparsecore) and is_sparsecore_available())
+    )
 
     tiles_flat = encoded[:, 0:34, :].reshape(B * 34, W_dim)
     seats_flat = encoded[:, 34:38, :].reshape(B * 4, W_dim)
@@ -734,19 +798,30 @@ def edit_scorer_chosen(
     shared_tbl = _pack_shared_table_prec(params, fp32_matmul=fp32_matmul)
 
     g_idx = jnp.arange(B, dtype=jnp.int32)
-    t_pri = _zero_concat_gather_rows(tiles_flat, g_idx * jnp.int32(34) + pri_safe, pri_ok, B * 34, use_sc)
-    t_ed0 = _zero_concat_gather_rows(tiles_flat, g_idx * jnp.int32(34) + rem_f_safe[:, 0], is_first[:, 0], B * 34, use_sc)
-    t_ed1 = _zero_concat_gather_rows(tiles_flat, g_idx * jnp.int32(34) + rem_f_safe[:, 1], is_first[:, 1], B * 34, use_sc)
-    s_src = _zero_concat_gather_rows(seats_flat, g_idx * jnp.int32(4) + src_safe, src_ok, B * 4, use_sc)
+    t_pri = _zero_concat_gather_rows(
+        tiles_flat, g_idx * jnp.int32(34) + pri_safe, pri_ok, B * 34, use_sc
+    )
+    t_ed0 = _zero_concat_gather_rows(
+        tiles_flat, g_idx * jnp.int32(34) + rem_f_safe[:, 0], is_first[:, 0], B * 34, use_sc
+    )
+    t_ed1 = _zero_concat_gather_rows(
+        tiles_flat, g_idx * jnp.int32(34) + rem_f_safe[:, 1], is_first[:, 1], B * 34, use_sc
+    )
+    s_src = _zero_concat_gather_rows(
+        seats_flat, g_idx * jnp.int32(4) + src_safe, src_ok, B * 4, use_sc
+    )
 
-    p_pri = _f32(_gemm(t_pri, params["scorer.w_tile_prim"], fp32_matmul=fp32_matmul)) * pri_ok[:, None].astype(jnp.float32)
+    p_pri = _f32(_gemm(t_pri, params["scorer.w_tile_prim"], fp32_matmul=fp32_matmul)) * pri_ok[
+        :, None
+    ].astype(jnp.float32)
     t_ed01 = jnp.concatenate([t_ed0, t_ed1], axis=0)  # [2B, W] single GEMM
     p_ed01 = _f32(_gemm(t_ed01, params["scorer.w_tile_edit"], fp32_matmul=fp32_matmul))
-    p_ed = (
-        p_ed01[:B] * is_first[:, 0:1].astype(jnp.float32)
-        + p_ed01[B:] * is_first[:, 1:2].astype(jnp.float32)
+    p_ed = p_ed01[:B] * is_first[:, 0:1].astype(jnp.float32) + p_ed01[B:] * is_first[:, 1:2].astype(
+        jnp.float32
     )
-    p_src = _f32(_gemm(s_src, params["scorer.w_seat"], fp32_matmul=fp32_matmul)) * src_ok[:, None].astype(jnp.float32)
+    p_src = _f32(_gemm(s_src, params["scorer.w_seat"], fp32_matmul=fp32_matmul)) * src_ok[
+        :, None
+    ].astype(jnp.float32)
     p_glob = _f32(_gemm(glob, params["scorer.w_glob"], fp32_matmul=fp32_matmul))
     if fp32_matmul:
         p_shared = lax.dot_general(
@@ -754,7 +829,10 @@ def edit_scorer_chosen(
         )
     else:
         p_shared = lax.dot_general(
-            _bf16(w_shared), shared_tbl, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            _bf16(w_shared),
+            shared_tbl,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         )
 
     a_c = p_glob + p_pri + p_ed + p_src + p_shared  # [B, W] f32
@@ -785,11 +863,11 @@ def make_edit_scorer_ops(
 
 
 __all__ = [
+    "edit_scorer_all_k",
+    "edit_scorer_chosen",
+    "edit_scorer_compact",
+    "get_sparsecore_mesh_dims",
     "has_sparsecore",
     "is_sparsecore_available",
-    "get_sparsecore_mesh_dims",
-    "edit_scorer_all_k",
-    "edit_scorer_compact",
-    "edit_scorer_chosen",
     "make_edit_scorer_ops",
 ]

@@ -16,9 +16,7 @@ struct LaneRolloutMeta;
 
 namespace hydra3::v72 {
 
-// -----------------------------------------------------------------------------
 // Stage-2A GPU RL Kernel Configs & Views (Zero-Spill, <= 10 Params via Structs)
-// -----------------------------------------------------------------------------
 
 struct RlSampleV72Config {
     int batch = 0;
@@ -467,9 +465,7 @@ void launch_v72_fork_step_accum(const RlForkStepAccumArgs& a, cudaStream_t strea
 void launch_v72_fork_finalize_returns(const RlForkFinalizeArgs& a, cudaStream_t stream);
 void launch_v72_fork_scatter_critic_pair(const RlForkScatterCriticArgs& a, cudaStream_t stream);
 
-// -----------------------------------------------------------------------------
 // Frontier G1-DR: Dedicated Decision-Regret Critic Head (`--regret-head`)
-// -----------------------------------------------------------------------------
 
 struct RlRegretGaugeArgs {
     const std::uint32_t* offsets = nullptr;  // [B]
@@ -860,20 +856,22 @@ std::vector<std::uint8_t> v72_build_league_seat_table(
     std::uint64_t seed
 );
 
-// -----------------------------------------------------------------------------
 // Stage-2A Full GPU RL Trainer Config & Entrypoints (`hydra3 ppo-v72`)
-// -----------------------------------------------------------------------------
 
 struct V72RlConfig {
     std::string
         init_actor_ckpt;  // Optional actor safetensors (empty/"__scratch__" => Pure Zero-RL)
     std::string init_privq_ckpt;  // Optional PrivQCritic ckpt (empty => fresh zero-init Q-head)
-    bool from_scratch = false;  // Pure Zero-RL tabula-rasa mode (no BC/distill, skip actor_bc!)
     std::string assets_dir = "mahcu/assets";
     std::string out_dir = "v7/v7.2/runs/stage2a_rl_dev";
     std::string arch = "54m";  // "14m"|"mvp"|"18m"|"21m"|"27m"|"54m"|"fast12m"
     std::string critic_arch =
         "auto";  // "auto" (14m compact for compact actors, 54m for 54m) or explicit preset
+    std::string ns_mode = "pion";  // "polar5" | "pion" | "pion32" | "pion23"
+    // Phase-4 Heterogeneous Per-Seat Opponent League (3 independent opponents per table seat)
+    // Pass 1..4 v7.2 actor ckpts (or "__synthetic_league__" for 3 distinct seeded opponents).
+    std::vector<std::string> league_ckpts;
+    std::uint64_t seed = 72201ULL;
 
     int gens = 100;
     int start_gen = 1;  // starting generation index (1-based) for seamless preemption resume
@@ -894,7 +892,6 @@ struct V72RlConfig {
     int critic_warmup_gens = 0;  // freeze actor for first N gens to calibrate PrivQCritic first
     float critic_warmup_lr = 0.0F;  // optional faster PrivQCritic LR during warmup (0 => critic_lr)
     float privq_ema_beta = 0.95F;  // faster bootstrap EMA than actor (10x faster TD propagation)
-    bool gate_alpha_q_on_calib = false;  // gate alpha_q on fork calibration (never feed random Q)
     float calib_min_sign = 0.505F;  // min fork sign accuracy alongside slope >= 0.25 for calib gate
 
     float actor_lr = 3.0e-5F;
@@ -909,12 +906,10 @@ struct V72RlConfig {
     float max_grad_norm = 0.5F;
     float clip_lo = 0.20F;
     float clip_hi = 0.28F;
-    bool decay_clip = false;  // VRPO v2 decaying clip (scales clip_lo/hi with lr_ratio, min 0.015)
     float dual_clip = 2.0F;
     float adv_clip = 5.0F;
     float adv_fixed_scale = 0.0F;  // 0.0 => unscaled/dynamic; >0 => divide adv by physical scale
     float kl_ema_beta = 0.04F;
-    bool kl_ema_forward = true;  // EMAgnet Forward-KL KL(pi_ema || pi_theta) default ON
     float kl_bc_beta = 0.015F;
     float kl_old_beta = 0.0F;  // explicit KL(pi_theta || pi_old) penalty (VRPO / MMD-PPO)
     float kl_unif_beta = 0.0F;  // explicit KL(pi_theta || Uniform) penalty (VRPO alpha_base)
@@ -928,13 +923,8 @@ struct V72RlConfig {
     float gae_lambda = 0.95F;  // Semi-MDP GAE / Q-Boosted Expected-SARSA(lambda) trace decay
     float q_rk4_weight = 0.25F;  // dist-q-rank4 CE weight (rebalanced so Q-Boosting MSE dominates)
     float q_mse_weight = 1.50F;  // dist-q-rank4 Expected-SARSA scalar utility MSE weight
-    bool use_muon =
-        false;  // Polar-Express / Pion MuonV72 on 2D matrices + Cautious-AdamW on 1D/heads
     float muon_lr_ratio = 3.0F;  // lr_muon = lr * muon_lr_ratio when use_muon is active
     float muon_wd = 0.01F;  // cautious weight decay for Muon 2D matrices
-    bool bf16_ns = false;  // FP32 NS default (false); true => BF16 TensorCore NS
-    std::string ns_mode = "pion";  // "polar5" | "pion" | "pion32" | "pion23"
-    bool enable_hyperball = false;  // Frobenius-sphere Hyperball projection + Muown on w_sb1/2
     int ref_reset_every =
         0;  // NashPG periodic hard ref snapshot cadence in RL gens (0 => cont EMA)
     float b1_weight = 0.10F;
@@ -942,27 +932,17 @@ struct V72RlConfig {
     float rank4_weight = 0.25F;
     float hlgauss_weight = 0.15F;  // ADR-027 guarded
     float uma_lambda = 8.5F;  // 90/45/0/-127.5 (7d=9.0->-135, 9d=11.0->-165, 10d=12.0->-180)
-    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;  // tenhou | arena | mean_rank
-    bool dist_q_rank4 =
-        false;  // distributional per-action 4-rank PrivQCritic (zero-retrain reprice)
-    bool use_q_boost = true;  // Fan & Farina (arXiv:2605.19235) Q-boosted Semi-MDP advantage trace
-    bool dr_control_variate =
-        false;  // Frontier §4.2 exact zero-bias DR PG (replaces biased alpha_q blend)
     float score_shaping_weight =
         1.0F;  // 0.0 => pure terminal placement + bootstrap (Frontier §3.3)
     float fork_audit_prob = 0.0F;  // randomized 1-alt counterfactual fork rate (e.g. 0.004 = 1/256)
     int fork_max_count = 256;  // max counterfactual forks per GPU per gen (capped at <= games / 2)
     int fork_horizon = 8;  // paired CRN rollout plies for counterfactual branch
     float fork_pair_weight = 0.25F;  // direct counterfactual pair-contrast loss weight on PrivQ
-    bool fork_apply_dr_contrast = false;  // apply Theorem F2 doubly-robust contrast to actor PG
 
     // Frontier G1-DR: Dedicated Decision-Regret Critic Head (scorer.w_out under dist-q-rank4)
-    bool regret_head =
-        false;  // train dedicated zero-mean D(w, a) on paired CRN counterfactual forks
     float regret_weight = 1.0F;  // Huber/MSE pair-regret loss weight on D(alt) - D(ch)
     float regret_gauge_weight = 0.05F;  // policy-weighted zero-mean gauge anchor (E_pi[D] = 0)
     float regret_huber_delta = 1.0F;  // Huber delta for pair regret residual
-    bool regret_use_for_dr = false;  // feed D_regret into zero-bias DR PG control variate
     float regret_dr_blend = 0.0F;  // 0=Q_abs only, 1=D_regret only, (0,1)=linear blend for DR CV
 
     // Frontier G1-TV: Lock-Free Flat-Pool Horizon-Independent Bernoulli TV Critic Ring
@@ -973,8 +953,6 @@ struct V72RlConfig {
     float tv_c_scale = 0.004F;  // horizon-independent Bernoulli base capture rate on train lanes
     float tv_p_calib = 0.0075F;  // constant Bernoulli capture rate on held-out (g&7)==0 lanes
 
-    bool bc_transfer_to_ema =
-        false;  // smooth BC->EMA weight transfer keeping beta_ema+beta_bc const
     float bc_transfer_max = 1.0F;  // max fraction of kl_bc transferred to kl_ema (1.0 => full 0)
     int kl_bc_decay_gens = 0;  // linear BC->EMA release gens (0 => legacy 0.02/gen when calib)
 
@@ -984,15 +962,39 @@ struct V72RlConfig {
     float search_distill_weight = 0.25F;  // soft-KL pull toward God-Equation sigma*
     float search_distill_tau = 0.15F;  // God-Equation temperature tau_s
 
+    float league_1v3_frac = 0.25F;  // fraction of 1v3 tables when league_balanced_tables=true
+    int bench_grad_snr = 0;  // VR-1E: >0 => frozen split-batch Gradient SNR bench for K waves
+    int imag_deal_m = 0;  // VR-2B: >0 => M i.i.d. imaginary opening deals at kyoku boundaries
+
+    int log_every = 1;
+    int save_every = 25;
+    int eval_every = 0;  // pause after save every N gens for external AIVAT handshake (0 => off)
+    int gpus = 1;  // > 1 => multi-GPU NCCL DDP via V71DdpCollective
+
+    // Byte-sized flags grouped together to keep struct padding minimal.
+    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;  // tenhou | arena | mean_rank
+    bool from_scratch = false;  // Pure Zero-RL tabula-rasa mode (no BC/distill, skip actor_bc!)
+    bool gate_alpha_q_on_calib = false;  // gate alpha_q on fork calibration (never feed random Q)
+    bool decay_clip = false;  // VRPO v2 decaying clip (scales clip_lo/hi with lr_ratio, min 0.015)
+    bool kl_ema_forward = true;  // EMAgnet Forward-KL KL(pi_ema || pi_theta) default ON
+    bool use_muon =
+        false;  // Polar-Express / Pion MuonV72 on 2D matrices + Cautious-AdamW on 1D/heads
+    bool bf16_ns = false;  // FP32 NS default (false); true => BF16 TensorCore NS
+    bool enable_hyperball = false;  // Frobenius-sphere Hyperball projection + Muown on w_sb1/2
+    bool dist_q_rank4 =
+        false;  // distributional per-action 4-rank PrivQCritic (zero-retrain reprice)
+    bool use_q_boost = true;  // Fan & Farina (arXiv:2605.19235) Q-boosted Semi-MDP advantage trace
+    bool dr_control_variate =
+        false;  // Frontier §4.2 exact zero-bias DR PG (replaces biased alpha_q blend)
+    bool fork_apply_dr_contrast = false;  // apply Theorem F2 doubly-robust contrast to actor PG
+    bool regret_head =
+        false;  // train dedicated zero-mean D(w, a) on paired CRN counterfactual forks
+    bool regret_use_for_dr = false;  // feed D_regret into zero-bias DR PG control variate
+    bool bc_transfer_to_ema =
+        false;  // smooth BC->EMA weight transfer keeping beta_ema+beta_bc const
     // Stage-2C Discrete Multi-Lambda Conditioning ({2.5, 7.4, 8.5, 10.0, 12.0}, 50% on 8.5)
     bool multi_lambda = false;
-
-    // Phase-4 Heterogeneous Per-Seat Opponent League (3 independent opponents per table seat)
-    // Pass 1..4 v7.2 actor ckpts (or "__synthetic_league__" for 3 distinct seeded opponents).
-    std::vector<std::string> league_ckpts;
     bool league_balanced_tables = false;  // opt-in balanced 4x-self/3v1/2v2/1v3 table mix
-    float league_1v3_frac = 0.25F;  // fraction of 1v3 tables when league_balanced_tables=true
-
     // ADR-V72-038 Tier-1 Training Variance Reduction (all default OFF for 100% backwards compat!)
     bool privq_factorization_a = false;  // VR-1B: strip ura_dora & unify live+dead wall U
     bool live_vpi = false;  // VR-1C: live stop-grad V^{pi_theta} baseline in All-Actions DR
@@ -1003,14 +1005,6 @@ struct V72RlConfig {
     bool fix_qmse_jacobian = false;  // VR-1D: non-vanishing straight-through softmax Jacobian
     // ADR-V72-038 Tier-2 Chance-Luck Variance Reduction (all default OFF for 100% backwards compat!)
     bool aivat_in_rl = false;  // VR-2A: lagged-ridge GPU Tier-0++ chance CV inside actor GAE
-    int bench_grad_snr = 0;  // VR-1E: >0 => frozen split-batch Gradient SNR bench for K waves
-    int imag_deal_m = 0;  // VR-2B: >0 => M i.i.d. imaginary opening deals at kyoku boundaries
-
-    int log_every = 1;
-    int save_every = 25;
-    int eval_every = 0;  // pause after save every N gens for external AIVAT handshake (0 => off)
-    int gpus = 1;  // > 1 => multi-GPU NCCL DDP via V71DdpCollective
-    std::uint64_t seed = 72201ULL;
 };
 
 struct V72RlSummary {

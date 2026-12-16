@@ -10,10 +10,12 @@
 
 #include <cstdint>
 
+#include "detail/swar_helpers.cuh"
 #include "fast_state.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/search_primitives.hpp"
 #include "mahcu/yaku.hpp"
+#include "search_primitives_launch.hpp"
 
 namespace mahcu::cuda_detail {
 namespace {
@@ -79,6 +81,14 @@ struct DealInShared {
     u16 melds[kSearchBlock][kMaxMelds];
     u16 opp_pts100[kSearchBlock][3][kTileTypes];
     u16 opp_pts100_red5[kSearchBlock][3][3];
+};
+
+// Dedicated 5,248 B SMEM record for extract_v72_b2_wait_danger_kernel
+// (4.1x smaller than DealInShared; avoids allocating unused deal-in point tables).
+struct alignas(16) B2WaitDangerShared {
+    i8 dora0[kSearchBlock][kTileTypes];
+    i8 hand37[kSearchBlock][kHand37Stride];
+    u16 melds[kSearchBlock][kMaxMelds];
 };
 
 struct DealInScores4 {
@@ -173,85 +183,6 @@ __device__ __forceinline__ float di_rank_payoff(int rk, const DealInArgs& a) noe
 
 __device__ __forceinline__ int suit_of_red5_face(int f) {
     return (f == 4) ? 0 : ((f == 13) ? 1 : ((f == 22) ? 2 : -1));
-}
-
-__device__ __forceinline__ u64 kokushi_wait_mask_swar(u32 hm, u32 hp, u32 hs, u32 hz) {
-    if (!swar::fast_kokushi_candidate(hm, hp, hs)) {
-        return 0ULL;
-    }
-    const u32 c0 = hm & 7U;
-    const u32 c8 = (hm >> 24U) & 7U;
-    const u32 c9 = hp & 7U;
-    const u32 c17 = (hp >> 24U) & 7U;
-    const u32 c18 = hs & 7U;
-    const u32 c26 = (hs >> 24U) & 7U;
-    u32 counts[13] = {
-        c0,
-        c8,
-        c9,
-        c17,
-        c18,
-        c26,
-        hz & 7U,
-        (hz >> 3U) & 7U,
-        (hz >> 6U) & 7U,
-        (hz >> 9U) & 7U,
-        (hz >> 12U) & 7U,
-        (hz >> 15U) & 7U,
-        (hz >> 18U) & 7U,
-    };
-    const int faces[13] = {0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33};
-    int present = 0;
-    int pairs = 0;
-    int total = 0;
-    int missing_face = -1;
-#pragma unroll
-    for (int i = 0; i < 13; ++i) {
-        const int c = static_cast<int>(counts[i]);
-        total += c;
-        if (c > 0) {
-            ++present;
-            if (c == 2) {
-                ++pairs;
-            }
-        } else {
-            missing_face = faces[i];
-        }
-    }
-    if (total != 13) {
-        return 0ULL;
-    }
-    if (present == 13) {
-        return (1ULL << 0U) | (1ULL << 8U) | (1ULL << 9U) | (1ULL << 17U) | (1ULL << 18U) |
-            (1ULL << 26U) | (0x7FULL << 27U);
-    }
-    if (present == 12 && pairs == 1 && missing_face >= 0) {
-        return 1ULL << static_cast<u32>(missing_face);
-    }
-    return 0ULL;
-}
-
-__device__ __forceinline__ void expand_hand37_local(i8* out, u32 hm, u32 hp, u32 hs, u32 hz) {
-#pragma unroll
-    for (int r = 0; r < 9; ++r) {
-        const u32 shift = static_cast<u32>(r * 3);
-        out[r] = static_cast<i8>((hm >> shift) & 7U);
-        out[9 + r] = static_cast<i8>((hp >> shift) & 7U);
-        out[18 + r] = static_cast<i8>((hs >> shift) & 7U);
-    }
-#pragma unroll
-    for (int h = 0; h < 7; ++h) {
-        out[27 + h] = static_cast<i8>((hz >> static_cast<u32>(h * 3)) & 7U);
-    }
-    const i8 rm = static_cast<i8>((hz >> 21U) & 1U);
-    const i8 rp = static_cast<i8>((hz >> 22U) & 1U);
-    const i8 rs = static_cast<i8>((hz >> 23U) & 1U);
-    out[34] = rm;
-    out[35] = rp;
-    out[36] = rs;
-    out[4] = static_cast<i8>(out[4] - rm);
-    out[13] = static_cast<i8>(out[13] - rp);
-    out[22] = static_cast<i8>(out[22] - rs);
 }
 
 __device__ __forceinline__ u32 pack9_step3_sp(u32 x) {
@@ -396,7 +327,10 @@ __global__ void __launch_bounds__(128, 4) copy_indexed_pairs_kernel(
         return;
     }
     const int src_lane = args.d_src_lanes[i];
-    if (src_lane < 0 || src_lane >= src.games || (src.hot == dst.hot && src_lane == dst_lane)) {
+    if (src.hot == dst.hot && src_lane == dst_lane) {
+        return;
+    }
+    if (src_lane < 0 || src_lane >= src.games) {
         dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kRoundPack)] = (1U << 28U);
         dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kClaimLo)] = 0U;
         dst.hot[fast::aosoa_idx(dst_lane, fast::kHotWords, fast::kClaimHi)] = 0U;
@@ -1316,7 +1250,7 @@ __global__ void __launch_bounds__(
         return;
     }
 
-    __shared__ DealInShared sh;
+    __shared__ B2WaitDangerShared sh;
 
     const u32 f0 = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags0)];
     const u32 f1 = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags1)];
@@ -1329,12 +1263,10 @@ __global__ void __launch_bounds__(
     const int ld = static_cast<int>(static_cast<i8>((rp >> 8U) & 0xFFU));
     const bool is_haitei = (nd < ld);
 
-    i8* const dora0 = sh.dora[tid][0];
-    i8* const dora1 = sh.dora[tid][1];
+    i8* const dora0 = sh.dora0[tid];
 #pragma unroll
     for (int t = 0; t < kTileTypes; ++t) {
         dora0[t] = 0;
-        dora1[t] = 0;
     }
 #pragma unroll
     for (int i = 0; i < kMaxDoraIndicators; ++i) {
@@ -1342,14 +1274,6 @@ __global__ void __launch_bounds__(
         if (ind >= 0) {
             dora0[dora_of_indicator(to_tile_type(ind))] += 1;
         }
-        const int ura = static_cast<int>(cm.ura_dora_indicators[i]);
-        if (ura >= 0 && args.enable_ura_dora) {
-            dora1[dora_of_indicator(to_tile_type(ura))] += 1;
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < kTileTypes; ++t) {
-        dora1[t] = static_cast<i8>(dora1[t] + dora0[t]);
     }
 
 #pragma unroll 1

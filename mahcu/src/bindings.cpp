@@ -315,10 +315,44 @@ int shanten_of(
     return shanten_number(context.tables().view, counts);
 }
 
+template <typename Array>
+void require_1d(const Array& arr, py::ssize_t expected, const char* message) {
+    if (arr.ndim() != 1 || arr.shape(0) != expected) {
+        throw std::invalid_argument(message);
+    }
+}
+
+void validate_judge_args(
+    const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand,
+    const py::array_t<std::uint16_t, py::array::c_style | py::array::forcecast>& melds,
+    const py::array_t<std::int32_t, py::array::c_style | py::array::forcecast>& dora,
+    int n_meld,
+    int last_tile,
+    int prevalent_wind,
+    int seat_wind
+) {
+    require_1d(hand, kTileTypesWithRed, "hand must have 37 faces");
+    require_1d(melds, kMaxMelds, "melds must have 4 slots");
+    require_1d(dora, kTileTypes, "dora must have 34 faces");
+    if (n_meld < 0 || n_meld > kMaxMelds) {
+        throw std::invalid_argument("n_meld must be in [0, 4]");
+    }
+    if (last_tile < 0 || last_tile >= kTileTypesWithRed) {
+        throw std::invalid_argument("last_tile must be in [0, 36]");
+    }
+    if (prevalent_wind < 0 || prevalent_wind >= kPlayers) {
+        throw std::invalid_argument("prevalent_wind must be in [0, 3]");
+    }
+    if (seat_wind < 0 || seat_wind >= kPlayers) {
+        throw std::invalid_argument("seat_wind must be in [0, 3]");
+    }
+}
+
 bool is_tenpai(
     Context& context,
     const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand
 ) {
+    require_1d(hand, kTileTypesWithRed, "hand must have 37 faces");
     return hand_is_tenpai(context.tables().view, hand.data());
 }
 
@@ -326,6 +360,7 @@ bool can_tsumo(
     Context& context,
     const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand
 ) {
+    require_1d(hand, kTileTypesWithRed, "hand must have 37 faces");
     return hand_can_tsumo(context.tables().view, hand.data());
 }
 
@@ -334,6 +369,10 @@ bool can_ron(
     const py::array_t<std::int8_t, py::array::c_style | py::array::forcecast>& hand,
     int tile
 ) {
+    require_1d(hand, kTileTypesWithRed, "hand must have 37 faces");
+    if (tile < 0 || tile >= kTileTypesWithRed) {
+        throw std::invalid_argument("tile must be in [0, 36]");
+    }
     return hand_can_ron(context.tables().view, hand.data(), tile);
 }
 
@@ -351,15 +390,7 @@ py::dict judge_debug(
     bool use_red_fives,
     bool enable_single_double_yakuman = false
 ) {
-    if (hand.ndim() != 1 || hand.shape(0) != kTileTypesWithRed) {
-        throw std::invalid_argument("hand must have 37 faces");
-    }
-    if (melds.ndim() != 1 || melds.shape(0) != kMaxMelds) {
-        throw std::invalid_argument("melds must have 4 slots");
-    }
-    if (dora.ndim() != 1 || dora.shape(0) != kTileTypes) {
-        throw std::invalid_argument("dora must have 34 faces");
-    }
+    validate_judge_args(hand, melds, dora, n_meld, last_tile, prevalent_wind, seat_wind);
     u16 meld_array[kMaxMelds];
     for (int slot = 0; slot < kMaxMelds; ++slot) {
         meld_array[slot] = melds.data()[slot];
@@ -415,9 +446,7 @@ py::tuple judge(
     bool use_red_fives,
     bool enable_single_double_yakuman = false
 ) {
-    if (hand.ndim() != 1 || hand.shape(0) != kTileTypesWithRed) {
-        throw std::invalid_argument("hand must have 37 faces");
-    }
+    validate_judge_args(hand, melds, dora, n_meld, last_tile, prevalent_wind, seat_wind);
     u16 meld_array[kMaxMelds];
     for (int slot = 0; slot < kMaxMelds; ++slot) {
         meld_array[slot] = melds.data()[slot];

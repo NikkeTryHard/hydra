@@ -450,7 +450,9 @@ __global__ void __launch_bounds__(kThreads, 6) v72_attn_g1_direct_graph_bwd_sm12
                 dg_bf2(du.y, ru.y, gu.y, dr_u.y, dg_u.y, acc);
                 dg_bf2(du.z, ru.z, gu.z, dr_u.z, dg_u.z, acc);
                 dg_bf2(du.w, ru.w, gu.w, dr_u.w, dg_u.w, acc);
-                *reinterpret_cast<uint4*>(v.dqgkv_gv_bf16_out + g_off) = dg_u;
+                if (v.dqgkv_gv_bf16_out != nullptr) {
+                    *reinterpret_cast<uint4*>(v.dqgkv_gv_bf16_out + g_off) = dg_u;
+                }
                 sdo_v[r * kOTiles + swiz_d(r, rc)] = dr_u;
             } else if (r < kSmemRows) {
                 sdo_v[r * kOTiles + swiz_d(r, rc)] = uint4{};

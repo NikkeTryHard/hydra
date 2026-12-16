@@ -2,10 +2,6 @@
 
 #include <cuda_runtime.h>
 
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-#endif
-
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -24,6 +20,7 @@
 #include "hydra3/v71/kernels.cuh"
 #include "hydra3/v71/rl.hpp"
 #include "hydra3/v71/rl_state.hpp"
+#include "v71_host_common.hpp"
 #include "v71_ppo_graph_h100.hpp"
 #include "v71_ppo_internal.hpp"
 
@@ -31,120 +28,8 @@ namespace hydra3::v71::ppo_detail {
 
 inline constexpr std::size_t kPpoDdpMetStride = static_cast<std::size_t>(kRlLossMetricCount) + 3U;
 
-inline void ppo_barrier_relax() noexcept {
-#if defined(__x86_64__) || defined(_M_X64)
-    _mm_pause();
-#elif defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
-#else
-    std::this_thread::yield();
-#endif
-}
-
-// Reusable hybrid spin-then-futex phase barrier with deadlock-free arrive_and_drop().
-class PpoSpinBarrier {
-public:
-    explicit PpoSpinBarrier(std::uint32_t expected) noexcept
-        : count_state_(
-              (static_cast<std::uint64_t>(expected) << 32U) | static_cast<std::uint64_t>(expected)
-          ) {}
-
-    ~PpoSpinBarrier() = default;
-    PpoSpinBarrier(const PpoSpinBarrier&) = delete;
-    PpoSpinBarrier& operator=(const PpoSpinBarrier&) = delete;
-    PpoSpinBarrier(PpoSpinBarrier&&) = delete;
-    PpoSpinBarrier& operator=(PpoSpinBarrier&&) = delete;
-
-    void arrive_and_wait() noexcept {
-        const std::uint32_t my_phase = phase_.load(std::memory_order_relaxed);
-        bool last = false;
-        std::uint64_t cur = count_state_.load(std::memory_order_acquire);
-        for (;;) {
-            const auto exp = static_cast<std::uint32_t>(cur >> 32U);
-            const auto rem = static_cast<std::uint32_t>(cur & 0xFFFFFFFFULL);
-            const std::uint32_t next_rem = (rem > 1U) ? (rem - 1U) : exp;
-            const std::uint64_t next =
-                (static_cast<std::uint64_t>(exp) << 32U) | static_cast<std::uint64_t>(next_rem);
-            if (count_state_.compare_exchange_weak(
-                    cur,
-                    next,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire
-                )) {
-                last = (rem <= 1U);
-                break;
-            }
-        }
-        if (last) {
-            phase_.store(my_phase + 1U, std::memory_order_release);
-            phase_.notify_all();
-            return;
-        }
-        constexpr int kSpinIters = 64000;
-        for (int i = 0; i < kSpinIters; ++i) {
-            if (phase_.load(std::memory_order_acquire) != my_phase) {
-                return;
-            }
-            ppo_barrier_relax();
-        }
-        while (phase_.load(std::memory_order_acquire) == my_phase) {
-            phase_.wait(my_phase, std::memory_order_acquire);
-        }
-    }
-
-    void arrive_and_drop() noexcept {
-        const std::uint32_t my_phase = phase_.load(std::memory_order_relaxed);
-        bool last = false;
-        std::uint64_t cur = count_state_.load(std::memory_order_acquire);
-        for (;;) {
-            const auto exp = static_cast<std::uint32_t>(cur >> 32U);
-            const auto rem = static_cast<std::uint32_t>(cur & 0xFFFFFFFFULL);
-            const std::uint32_t next_exp = (exp > 0U) ? (exp - 1U) : 0U;
-            const std::uint32_t next_rem = (rem > 1U) ? (rem - 1U) : next_exp;
-            const std::uint64_t next = (static_cast<std::uint64_t>(next_exp) << 32U) |
-                static_cast<std::uint64_t>(next_rem);
-            if (count_state_.compare_exchange_weak(
-                    cur,
-                    next,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire
-                )) {
-                last = (rem == 1U);
-                break;
-            }
-        }
-        if (last) {
-            phase_.store(my_phase + 1U, std::memory_order_release);
-            phase_.notify_all();
-        }
-    }
-
-private:
-    alignas(64) std::atomic<std::uint64_t> count_state_{0ULL};
-    alignas(64) std::atomic<std::uint32_t> phase_{0U};
-};
-
-struct PpoBarrierDropGuard {
-    PpoSpinBarrier* bar = nullptr;
-    bool armed = true;
-
-    explicit PpoBarrierDropGuard(PpoSpinBarrier& b) noexcept : bar(&b) {}
-
-    ~PpoBarrierDropGuard() noexcept {
-        if (armed && bar != nullptr) {
-            bar->arrive_and_drop();
-        }
-    }
-
-    void disarm() noexcept {
-        armed = false;
-    }
-
-    PpoBarrierDropGuard(const PpoBarrierDropGuard&) = delete;
-    PpoBarrierDropGuard& operator=(const PpoBarrierDropGuard&) = delete;
-    PpoBarrierDropGuard(PpoBarrierDropGuard&&) = delete;
-    PpoBarrierDropGuard& operator=(PpoBarrierDropGuard&&) = delete;
-};
+using PpoSpinBarrier = hydra3::v71::SpinBarrier;
+using PpoBarrierDropGuard = hydra3::v71::SpinBarrierDropGuard;
 
 struct PpoDdpGraphKey {
     int stage = -1;  // -1 = unified full microbatch, 0..6 = split stage k

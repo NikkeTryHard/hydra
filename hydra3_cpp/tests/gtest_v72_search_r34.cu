@@ -2176,4 +2176,69 @@ TEST(V72SearchR34, P0SearchSelfFuritenClaimPriorityAndAnkanChankan) {
     }
 }
 
+TEST(V72SearchR34, ConfirmationBatchSmallWorldsAndLanesNoUbOrOob) {
+    // Regression test for V72-2: confirmation batch must never trigger std::clamp(lo > hi) UB
+    // or GPU buffer OOB when max_worlds < 4 or max_rollout_lanes < 8.
+    mahcu::TableSet tbl{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, tbl, err)) << err;
+
+    const auto acfg = hydra3::v72::v72_fast_12m_config();
+    auto qcfg = hydra3::v72::v72_privq_config_from_names("fast12m", "fast12m");
+    qcfg.enable_dist_q_rank4 = true;
+    hydra3::v72::BNetV72Config bcfg{};
+    bcfg.enc_width = acfg.width;
+
+    hydra3::v72::V72ModelParams actor, privq, fast;
+    hydra3::v72::BNetV72Params bnet;
+    actor.allocate_and_init(acfg, 72910ULL, false);
+    privq.allocate_and_init(qcfg, 72911ULL, false);
+    bnet.allocate_and_init(bcfg, 72912ULL);
+    fast.allocate_and_init(acfg, 72913ULL, false);
+
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    mahcu::CudaBatch batch(tbl.view, ecfg, 1, 72914ULL, false);
+    batch.reset();
+    mahcu::State st{};
+    batch.download_states(&st);
+
+    struct SmallCase {
+        int max_w;
+        int max_lanes;
+        int max_expected_kc;
+    };
+
+    const SmallCase cases[3] = {
+        {2, 4, 2},
+        {3, 6, 3},
+        {1, 2, 0},
+    };
+    for (const auto& tc : cases) {
+        hydra3::v72::V72SearchR34Engine eng;
+        eng.init(acfg, qcfg, bcfg, acfg, tbl, tc.max_w, tc.max_lanes);
+
+        hydra3::v72::V72SearchR34Config scfg{};
+        scfg.rung = hydra3::v72::V72Rung::Rung4FastHalving;
+        scfg.num_worlds = tc.max_w;
+        scfg.screen_worlds = tc.max_w;
+        scfg.confirm_worlds = 8;
+        scfg.rollout_depth = 1;
+        scfg.init_shortlist = 4;
+        scfg.voi_skip_prob = 1.01F;  // force full Rung-4 execution
+        scfg.use_sparta_guard = true;
+        scfg.sparta_z = 0.0F;
+
+        const auto r = eng.search_state(actor, &privq, &bnet, &fast, st, scfg);
+        EXPECT_GT(r.base.num_actions, 0);
+        EXPECT_GE(r.base.best_idx, 0);
+        EXPECT_LT(r.base.best_idx, r.base.num_actions);
+        EXPECT_GE(r.base.best_mahcu_action, 0);
+        EXPECT_TRUE(std::isfinite(r.base.v_god));
+        EXPECT_TRUE(std::isfinite(r.confirm_eb_lower));
+        EXPECT_LE(r.confirm_worlds_run, tc.max_expected_kc)
+            << "max_w=" << tc.max_w << " max_lanes=" << tc.max_lanes;
+    }
+}
+
 }  // namespace

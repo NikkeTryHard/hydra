@@ -268,9 +268,30 @@ for key, fp in targets.items():
                     fh.seek(off)
                     data = fh.read(max_b)
                 if data:
-                    entry["b64"] = base64.b64encode(data).decode("ascii")
-                    entry["new_offset"] = off + len(data)
-                    entry["has_more"] = entry["new_offset"] < st.st_size
+                    is_jsonl = key.endswith(".jsonl")
+                    if is_jsonl and not data.endswith(b"\\n"):
+                        last_nl = data.rfind(b"\\n")
+                        if last_nl >= 0:
+                            data = data[: last_nl + 1]
+                        elif off + len(data) < st.st_size and len(data) >= max_b:
+                            # Single JSONL record exceeds MAX_READ_BYTES; read through its newline.
+                            with fp.open("rb") as fh:
+                                fh.seek(off + len(data))
+                                rest = fh.readline()
+                            data = (data + rest) if rest.endswith(b"\\n") else b""
+                        else:
+                            # Hold partial trailing line until writer terminates it with newline.
+                            data = b""
+                    elif not is_jsonl and len(data) >= max_b and not data.endswith(b"\\n"):
+                        last_nl = data.rfind(b"\\n")
+                        if last_nl >= 0:
+                            data = data[: last_nl + 1]
+                    if data:
+                        entry["b64"] = base64.b64encode(data).decode("ascii")
+                        entry["new_offset"] = off + len(data)
+                        entry["has_more"] = entry["new_offset"] < st.st_size
+                    else:
+                        entry["new_offset"] = off
             else:
                 entry["new_offset"] = off
         except OSError:

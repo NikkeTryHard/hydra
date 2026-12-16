@@ -67,7 +67,6 @@ hydra3_cpp/src/io_safetensors.cpp
 hydra3_cpp/src/ppo_league.cpp
 hydra3_cpp/tests/gtest_attn.cu
 hydra3_cpp/tests/gtest_bc_upgrade.cu
-hydra3_cpp/tests/gtest_host_unit.cpp
 hydra3_cpp/tests/gtest_layernorm_ew.cu
 hydra3_cpp/tests/gtest_mxfp8_gemm.cu
 hydra3_cpp/tests/gtest_scorer_loss_opt.cu

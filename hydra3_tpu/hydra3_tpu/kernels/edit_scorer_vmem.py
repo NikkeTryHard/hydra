@@ -38,9 +38,11 @@ from ..model import (
 from . import make_tpu_compiler_params, pl, pltpu
 
 _K_MAX = 32
-_G_SUB = 7                # 7 * 34 = 238 <= 256 tiles; 7 * 32 = 224 <= 256 candidates
-_G_SUB_SB = 6             # 2 backbone SBs ([2, 128, W] = [256, W]) = 6 games (234 <= 256 tokens; 192 <= 256 cands)
-_SB_PER_TILE_K = 4        # small-batch default: bg = 4 * 7 = 28 games -> 1024 cands = 8 * 128
+_G_SUB = 7  # 7 * 34 = 238 <= 256 tiles; 7 * 32 = 224 <= 256 candidates
+_G_SUB_SB = (
+    6  # 2 backbone SBs ([2, 128, W] = [256, W]) = 6 games (234 <= 256 tokens; 192 <= 256 cands)
+)
+_SB_PER_TILE_K = 4  # small-batch default: bg = 4 * 7 = 28 games -> 1024 cands = 8 * 128
 _SB_PER_TILE_K_LARGE = 8  # large-batch SOL: bg = 8 * 7 = 56 games -> 2048 cands = 16 * 128
 _BG_ALL_K = _SB_PER_TILE_K * _G_SUB  # 28 (legacy alias)
 _BG_LARGE_THRESHOLD = 256  # bg=56 for B >= 256 (432/512/1536/2048), bg=28 for B < 256 (180/192)
@@ -81,15 +83,15 @@ _SB_PER_TILE_CH = 16  # bg = 16 * 7 = 112 games -> 16 * 8 = 128 chosen rows = 12
 _BG_CHOSEN = _SB_PER_TILE_CH * _G_SUB  # 112
 
 _SHARED_ROWS = 35
-_SHARED_PAD = 40     # 40 % 8 == 0; 40 + 32 (seats) + 8 (glob) + 48 (pad) = 128
-_HEAD_CH_PAD = 8     # row 0 = w_out, rows 1..4 = w_q_rank4, rows 5..7 = zero pad
+_SHARED_PAD = 40  # 40 % 8 == 0; 40 + 32 (seats) + 8 (glob) + 48 (pad) = 128
+_HEAD_CH_PAD = 8  # row 0 = w_out, rows 1..4 = w_q_rank4, rows 5..7 = zero pad
 
 
 # Public Helper: Compact -> Dense [B, 32, 16] Descriptor Fallback
 
 
 def gather_desc_bk(
-    desc_i8: jax.Array,       # [TC, 16] i8
+    desc_i8: jax.Array,  # [TC, 16] i8
     cand_offsets: jax.Array,  # [B] i32
     legal_counts: jax.Array,  # [B] i32
 ) -> jax.Array:
@@ -99,7 +101,9 @@ def gather_desc_bk(
     lc = jnp.clip(legal_counts.astype(jnp.int32), 0, _K_MAX)[:, None]
     offs = cand_offsets.astype(jnp.int32)[:, None]
     valid_bk = slot_k < lc
-    flat_src = jnp.where(valid_bk, jnp.minimum(offs + slot_k, jnp.int32(max(TC - 1, 0))), jnp.int32(0))
+    flat_src = jnp.where(
+        valid_bk, jnp.minimum(offs + slot_k, jnp.int32(max(TC - 1, 0))), jnp.int32(0)
+    )
     return desc_i8[flat_src]
 
 
@@ -121,9 +125,13 @@ def _pack_shared_table_40(params: ParamsDict, *, fp32_matmul: bool) -> jax.Array
             ],
             axis=0,
         )
-        return jnp.pad(tbl35, ((0, _SHARED_PAD - _SHARED_ROWS), (0, 0)), constant_values=jnp.float32(0.0))
+        return jnp.pad(
+            tbl35, ((0, _SHARED_PAD - _SHARED_ROWS), (0, 0)), constant_values=jnp.float32(0.0)
+        )
     tbl35 = _pack_shared_scorer_table(params)
-    return jnp.pad(tbl35, ((0, _SHARED_PAD - _SHARED_ROWS), (0, 0)), constant_values=jnp.bfloat16(0.0))
+    return jnp.pad(
+        tbl35, ((0, _SHARED_PAD - _SHARED_ROWS), (0, 0)), constant_values=jnp.bfloat16(0.0)
+    )
 
 
 def _pack_w_head_8(
@@ -137,25 +145,40 @@ def _pack_w_head_8(
     W = params["scorer.w_out"].shape[0]
     w_out = params["scorer.w_out"].astype(mat_dtype)[None, :]  # [1, W]
     if use_q_rank4 and ("scorer.w_q_rank4" in params):
-        w_q4 = params["scorer.w_q_rank4"].astype(mat_dtype)    # [4, W]
+        w_q4 = params["scorer.w_q_rank4"].astype(mat_dtype)  # [4, W]
     else:
         w_q4 = jnp.zeros((4, W), dtype=mat_dtype)
     z3 = jnp.zeros((3, W), dtype=mat_dtype)
-    return jnp.concatenate([w_out, w_q4, z3], axis=0)          # [8, W]
+    return jnp.concatenate([w_out, w_q4, z3], axis=0)  # [8, W]
 
 
 def _pack_desc_4words_u32(
-    desc_i8: jax.Array,    # [..., 16] i8
-    valid_mask: jax.Array, # [...] bool
+    desc_i8: jax.Array,  # [..., 16] i8
+    valid_mask: jax.Array,  # [...] bool
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Endian-safe bit-pack of 16 signed int8 bytes + valid_bit (in unused byte 0) into 4 uint32 words."""
     d_u32 = lax.bitcast_convert_type(desc_i8.astype(jnp.int8), jnp.uint8).astype(jnp.uint32)
     v_u32 = valid_mask.astype(jnp.uint32)
     u32 = jnp.uint32
     w0 = v_u32 | (d_u32[..., 1] << u32(8)) | (d_u32[..., 2] << u32(16)) | (d_u32[..., 3] << u32(24))
-    w1 = d_u32[..., 4] | (d_u32[..., 5] << u32(8)) | (d_u32[..., 6] << u32(16)) | (d_u32[..., 7] << u32(24))
-    w2 = d_u32[..., 8] | (d_u32[..., 9] << u32(8)) | (d_u32[..., 10] << u32(16)) | (d_u32[..., 11] << u32(24))
-    w3 = d_u32[..., 12] | (d_u32[..., 13] << u32(8)) | (d_u32[..., 14] << u32(16)) | (d_u32[..., 15] << u32(24))
+    w1 = (
+        d_u32[..., 4]
+        | (d_u32[..., 5] << u32(8))
+        | (d_u32[..., 6] << u32(16))
+        | (d_u32[..., 7] << u32(24))
+    )
+    w2 = (
+        d_u32[..., 8]
+        | (d_u32[..., 9] << u32(8))
+        | (d_u32[..., 10] << u32(16))
+        | (d_u32[..., 11] << u32(24))
+    )
+    w3 = (
+        d_u32[..., 12]
+        | (d_u32[..., 13] << u32(8))
+        | (d_u32[..., 14] << u32(16))
+        | (d_u32[..., 15] << u32(24))
+    )
     return w0, w1, w2, w3
 
 
@@ -189,7 +212,7 @@ def _pack_encoded_all_k(
 def _unpack_d_encoded_all_k(
     d_tiles: jax.Array,  # [n_tiles, n_sb*256, W]
     d_seats: jax.Array,  # [n_tiles, n_sb*32, W]
-    d_glob: jax.Array,   # [n_tiles, n_sb*8, W]
+    d_glob: jax.Array,  # [n_tiles, n_sb*8, W]
     B: int,
     *,
     n_sb: int = _SB_PER_TILE_K,
@@ -210,12 +233,14 @@ def _pack_desc_all_k(
     B = desc_bk.shape[0]
     b_pad = n_tiles * n_sb * _G_SUB
     w0, w1, w2, w3 = _pack_desc_4words_u32(desc_bk, valid_bk)  # each [B, 32] u32
-    w_all = jnp.stack([w0, w1, w2, w3], axis=0)                # [4, B, 32] u32
+    w_all = jnp.stack([w0, w1, w2, w3], axis=0)  # [4, B, 32] u32
     if b_pad > B:
         w_all = jnp.pad(w_all, ((0, 0), (0, b_pad - B), (0, 0)), constant_values=jnp.uint32(0))
     # [4, n_tiles, n_sb, 224] -> pad 224 -> 256 -> [n_tiles, 4, 2*n_sb, 128]
     w_all = w_all.reshape(4, n_tiles, n_sb, _G_SUB * _K_MAX)
-    w_all = jnp.pad(w_all, ((0, 0), (0, 0), (0, 0), (0, 256 - _G_SUB * _K_MAX)), constant_values=jnp.uint32(0))
+    w_all = jnp.pad(
+        w_all, ((0, 0), (0, 0), (0, 0), (0, 256 - _G_SUB * _K_MAX)), constant_values=jnp.uint32(0)
+    )
     w_all = jnp.swapaxes(w_all, 0, 1).reshape(n_tiles, 4, 2 * n_sb, 128)
     return w_all
 
@@ -230,14 +255,16 @@ def _unpack_head_out_all_k(
     # [n_tiles, 8, n_sb, 256] -> slice :224 -> [n_tiles, 8, n_sb, 7, 32]
     trimmed = out_8xn.reshape(n_tiles, _HEAD_CH_PAD, n_sb, 256)[:, :, :, : _G_SUB * _K_MAX]
     raw_out = trimmed[:, 0, :, :].reshape(b_pad, _K_MAX)[:B, :]
-    q_rk4 = jnp.moveaxis(trimmed[:, 1:5, :, :].reshape(n_tiles, 4, bg, _K_MAX), 1, -1).reshape(b_pad, _K_MAX, 4)[:B, :, :]
+    q_rk4 = jnp.moveaxis(trimmed[:, 1:5, :, :].reshape(n_tiles, 4, bg, _K_MAX), 1, -1).reshape(
+        b_pad, _K_MAX, 4
+    )[:B, :, :]
     return raw_out, q_rk4
 
 
 def _pack_dy_all_k(
-    d_raw_out: jax.Array,   # [B, 32] f32
-    d_q_rk4: jax.Array,     # [B, 32, 4] f32
-    valid_bk: jax.Array,    # [B, 32] bool
+    d_raw_out: jax.Array,  # [B, 32] f32
+    d_q_rk4: jax.Array,  # [B, 32, 4] f32
+    valid_bk: jax.Array,  # [B, 32] bool
     n_tiles: int,
     *,
     n_sb: int = _SB_PER_TILE_K,
@@ -246,16 +273,18 @@ def _pack_dy_all_k(
     B = d_raw_out.shape[0]
     b_pad = n_tiles * n_sb * _G_SUB
     vf = valid_bk.astype(jnp.float32)
-    ch0 = (d_raw_out.astype(jnp.float32) * vf)[:, None, :]                 # [B, 1, 32]
+    ch0 = (d_raw_out.astype(jnp.float32) * vf)[:, None, :]  # [B, 1, 32]
     ch14 = jnp.moveaxis(d_q_rk4.astype(jnp.float32) * vf[..., None], -1, 1)  # [B, 4, 32]
     ch57 = jnp.zeros((B, 3, _K_MAX), dtype=jnp.float32)
-    dy8 = jnp.concatenate([ch0, ch14, ch57], axis=1)                        # [B, 8, 32]
+    dy8 = jnp.concatenate([ch0, ch14, ch57], axis=1)  # [B, 8, 32]
     if b_pad > B:
         dy8 = jnp.pad(dy8, ((0, b_pad - B), (0, 0), (0, 0)), constant_values=jnp.float32(0.0))
     # [n_tiles, n_sb, 7, 8, 32] -> [n_tiles, 8, n_sb, 224] -> pad 256 -> [n_tiles, 8, n_sb*256]
     dy8 = dy8.reshape(n_tiles, n_sb, _G_SUB, _HEAD_CH_PAD, _K_MAX)
     dy8 = jnp.transpose(dy8, (0, 3, 1, 2, 4)).reshape(n_tiles, _HEAD_CH_PAD, n_sb, _G_SUB * _K_MAX)
-    dy8 = jnp.pad(dy8, ((0, 0), (0, 0), (0, 0), (0, 256 - _G_SUB * _K_MAX)), constant_values=jnp.float32(0.0))
+    dy8 = jnp.pad(
+        dy8, ((0, 0), (0, 0), (0, 0), (0, 256 - _G_SUB * _K_MAX)), constant_values=jnp.float32(0.0)
+    )
     return dy8.reshape(n_tiles, _HEAD_CH_PAD, n_sb * 256)
 
 
@@ -263,11 +292,11 @@ def _pack_dy_all_k(
 
 
 def _decode_chunk_2d(
-    w0: jax.Array,           # [R, 128] u32 (replicated across 128 lanes)
-    w1: jax.Array,           # [R, 128] u32
-    w2: jax.Array,           # [R, 128] u32
-    w3: jax.Array,           # [R, 128] u32
-    g_local: jax.Array,      # [R, 128] i32 (game index in 0..6 for tile/seat/glob offset)
+    w0: jax.Array,  # [R, 128] u32 (replicated across 128 lanes)
+    w1: jax.Array,  # [R, 128] u32
+    w2: jax.Array,  # [R, 128] u32
+    w3: jax.Array,  # [R, 128] u32
+    g_local: jax.Array,  # [R, 128] i32 (game index in 0..6 for tile/seat/glob offset)
     *,
     include_seat_glob_in_msh: bool,
     mat_dtype: Any,
@@ -308,10 +337,10 @@ def _decode_chunk_2d(
 
     # Start bitmask for cols {0, 1, 2, 16..29}
     fb = u32(1)  # col 0: scorer.b
-    fb = fb | ((~pri_ok).astype(u32) << u32(1))    # col 1: null_prim
-    fb = fb | ((~src_ok).astype(u32) << u32(2))    # col 2: null_seat
-    fb = fb | (src_ok.astype(u32) << u32(20))      # scal[4]: src_ok
-    fb = fb | (pri_ok.astype(u32) << u32(21))      # scal[5]: pri_ok
+    fb = fb | ((~pri_ok).astype(u32) << u32(1))  # col 1: null_prim
+    fb = fb | ((~src_ok).astype(u32) << u32(2))  # col 2: null_seat
+    fb = fb | (src_ok.astype(u32) << u32(20))  # scal[4]: src_ok
+    fb = fb | (pri_ok.astype(u32) << u32(21))  # scal[5]: pri_ok
 
     # Unpack w1: [flag4 | flag5 | flag6 | rem_f0]
     b4 = (w1 & u32(0xFF)).astype(jnp.int32)
@@ -320,9 +349,9 @@ def _decode_chunk_2d(
     rf0 = ((w1 >> u32(24)) & u32(0xFF)).astype(jnp.int32)
     ro0 = rf0 < 34
     fb = fb | ((pri_ok & (b4 > 0) & (b4 < 128)).astype(u32) << u32(16))  # scal[0]
-    fb = fb | (((b5 > 0) & (b5 < 128)).astype(u32) << u32(17))           # scal[1]
-    fb = fb | (((b6 > 0) & (b6 < 128)).astype(u32) << u32(18))           # scal[2]
-    fb = fb | (ro0.astype(u32) << u32(22))                               # scal[6]: rem_ok[0]
+    fb = fb | (((b5 > 0) & (b5 < 128)).astype(u32) << u32(17))  # scal[1]
+    fb = fb | (((b6 > 0) & (b6 < 128)).astype(u32) << u32(18))  # scal[2]
+    fb = fb | (ro0.astype(u32) << u32(22))  # scal[6]: rem_ok[0]
 
     # Unpack w2: [rem_f1 | rem_f2 | rem_f3 | rem_r0]
     rf1 = (w2 & u32(0xFF)).astype(jnp.int32)
@@ -347,9 +376,9 @@ def _decode_chunk_2d(
     rr2 = ro2 & (b13 > 0) & (b13 < 128)
     rr3 = ro3 & (b14 > 0) & (b14 < 128)
     fb = fb | (((b15 > 0) & (b15 < 128)).astype(u32) << u32(19))  # scal[3]: flag15
-    fb = fb | (rr1.astype(u32) << u32(27))                        # scal[11]: rem_r[1]
-    fb = fb | (rr2.astype(u32) << u32(28))                        # scal[12]: rem_r[2]
-    fb = fb | (rr3.astype(u32) << u32(29))                        # scal[13]: rem_r[3]
+    fb = fb | (rr1.astype(u32) << u32(27))  # scal[11]: rem_r[1]
+    fb = fb | (rr2.astype(u32) << u32(28))  # scal[12]: rem_r[2]
+    fb = fb | (rr3.astype(u32) << u32(29))  # scal[13]: rem_r[3]
     fb = jnp.where(valid, fb, u32(0))
 
     # Exact 4-slot deduplication (matches model.py:648-659 verbatim!)
@@ -418,8 +447,8 @@ def _decode_chunk_2d(
 
 
 def _decode_all_k_compact(
-    desc_ref,     # VMEM [4, 2*n_sb, 128] u32
-    meta_buf,     # VMEM [3, 2*n_sb, 128] u32 (0=fb, 1=cnt_pack, 2=idx_pack)
+    desc_ref,  # VMEM [4, 2*n_sb, 128] u32
+    meta_buf,  # VMEM [3, 2*n_sb, 128] u32 (0=fb, 1=cnt_pack, 2=idx_pack)
     *,
     n_sb: int,
 ) -> None:
@@ -466,12 +495,12 @@ def _decode_all_k_compact(
     pri_ok = raw_pri < 34
 
     # Pack all 30 binary cols {0..29} into a single u32 bitmask `fb`
-    fb = u32(1)                                                # col 0: scorer.b (== valid bit!)
-    fb = fb | ((~pri_ok).astype(u32) << u32(1))                # col 1: null_prim
-    fb = fb | ((~src_ok).astype(u32) << u32(2))                # col 2: null_seat
-    fb = fb | (u32(1) << (u32(3) + kind.astype(u32)))          # cols 3..15: kind_emb[0..12]
-    fb = fb | (src_ok.astype(u32) << u32(20))                  # col 20: scal[4] = src_ok
-    fb = fb | (pri_ok.astype(u32) << u32(21))                  # col 21: scal[5] = pri_ok
+    fb = u32(1)  # col 0: scorer.b (== valid bit!)
+    fb = fb | ((~pri_ok).astype(u32) << u32(1))  # col 1: null_prim
+    fb = fb | ((~src_ok).astype(u32) << u32(2))  # col 2: null_seat
+    fb = fb | (u32(1) << (u32(3) + kind.astype(u32)))  # cols 3..15: kind_emb[0..12]
+    fb = fb | (src_ok.astype(u32) << u32(20))  # col 20: scal[4] = src_ok
+    fb = fb | (pri_ok.astype(u32) << u32(21))  # col 21: scal[5] = pri_ok
 
     # Unpack w1: [flag4 | flag5 | flag6 | rem_f0]
     b4 = (w1 & u32(0xFF)).astype(jnp.int32)
@@ -577,16 +606,16 @@ def _decode_all_k_compact(
 
 
 def _expand_all_k_subblock(
-    meta_fb_8: jax.Array,    # [8, 128] u32 (1 VREG, covers 4 sub-blocks)
-    meta_cnt_8: jax.Array,   # [8, 128] u32
-    meta_idx_8: jax.Array,   # [8, 128] u32
-    local_sb: int,           # 0..3 (compile-time Python int)
-    tr_buf,                  # VMEM [2, 3, 128, 128] u32
-    tr_slot: int,            # 0 or 1 (ping-pong slot)
-    mpri_buf,                # VMEM [slots, 256, 256] mat_dtype
-    med_buf,                 # VMEM [slots, 256, 256] mat_dtype
-    msh_buf,                 # VMEM [slots, 256, 128] mat_dtype
-    dst_slot: int,           # destination sub-block slot
+    meta_fb_8: jax.Array,  # [8, 128] u32 (1 VREG, covers 4 sub-blocks)
+    meta_cnt_8: jax.Array,  # [8, 128] u32
+    meta_idx_8: jax.Array,  # [8, 128] u32
+    local_sb: int,  # 0..3 (compile-time Python int)
+    tr_buf,  # VMEM [2, 3, 128, 128] u32
+    tr_slot: int,  # 0 or 1 (ping-pong slot)
+    mpri_buf,  # VMEM [slots, 256, 256] mat_dtype
+    med_buf,  # VMEM [slots, 256, 256] mat_dtype
+    msh_buf,  # VMEM [slots, 256, 128] mat_dtype
+    dst_slot: int,  # destination sub-block slot
     *,
     mat_dtype: Any,
 ) -> None:
@@ -637,15 +666,23 @@ def _expand_all_k_subblock(
             # 2. Assemble M_pri & M_ed [64, 256] in two (64, 128) halves (<= 16 VREGs; ed0/ed1 disjoint!)
             idx_64 = tr_buf[tr_slot, 2, tr_off : tr_off + 64, :]
             pri_p1 = (idx_64 & u32(0xFF)).astype(jnp.int32)
-            mpri_buf[dst_slot, row_off : row_off + 64, 0:128] = (cols128_p1 == pri_p1).astype(mat_dtype)
-            mpri_buf[dst_slot, row_off : row_off + 64, 128:256] = (cols128_p129 == pri_p1).astype(mat_dtype)
+            mpri_buf[dst_slot, row_off : row_off + 64, 0:128] = (cols128_p1 == pri_p1).astype(
+                mat_dtype
+            )
+            mpri_buf[dst_slot, row_off : row_off + 64, 128:256] = (cols128_p129 == pri_p1).astype(
+                mat_dtype
+            )
 
             ed0_p1 = ((idx_64 >> u32(8)) & u32(0xFF)).astype(jnp.int32)
             e0_lo = cols128_p1 == ed0_p1
             e0_hi = cols128_p129 == ed0_p1
             ed1_p1 = ((idx_64 >> u32(16)) & u32(0xFF)).astype(jnp.int32)
-            med_buf[dst_slot, row_off : row_off + 64, 0:128] = (e0_lo | (cols128_p1 == ed1_p1)).astype(mat_dtype)
-            med_buf[dst_slot, row_off : row_off + 64, 128:256] = (e0_hi | (cols128_p129 == ed1_p1)).astype(mat_dtype)
+            med_buf[dst_slot, row_off : row_off + 64, 0:128] = (
+                e0_lo | (cols128_p1 == ed1_p1)
+            ).astype(mat_dtype)
+            med_buf[dst_slot, row_off : row_off + 64, 128:256] = (
+                e0_hi | (cols128_p129 == ed1_p1)
+            ).astype(mat_dtype)
 
 
 def _silu_l1_fwd_sb_64(
@@ -666,7 +703,11 @@ def _silu_l1_fwd_sb_64(
     for q in range(0, 256, 64):
         r_dst = r0 + q
         for c in range(0, W, 128):
-            a_qc = a_ref[a_slot, q : q + 64, c : c + 128] if a_slot is not None else a_ref[r_dst : r_dst + 64, c : c + 128]
+            a_qc = (
+                a_ref[a_slot, q : q + 64, c : c + 128]
+                if a_slot is not None
+                else a_ref[r_dst : r_dst + 64, c : c + 128]
+            )
             if overwrite_a_with_dsilu:
                 sig_a = jax.nn.sigmoid(a_qc)
                 h1_ref[r_dst : r_dst + 64, c : c + 128] = (a_qc * sig_a).astype(mat_dtype)
@@ -748,7 +789,10 @@ def _silu_l1_bwd_cached_sb_64(
     for q in range(0, 256, 64):
         r_abs = r0 + q
         for c in range(0, W, 128):
-            dh1_c = dh1_mm_ref[r_abs : r_abs + 64, c : c + 128] + dv_f_ref[r_abs : r_abs + 64, c : c + 128]
+            dh1_c = (
+                dh1_mm_ref[r_abs : r_abs + 64, c : c + 128]
+                + dv_f_ref[r_abs : r_abs + 64, c : c + 128]
+            )
             da_c = dh1_c * dsilu_a_ref[r_abs : r_abs + 64, c : c + 128]
             da_ref[r_abs : r_abs + 64, c : c + 128] = da_c.astype(mat_dtype)
 
@@ -757,17 +801,17 @@ def _silu_l1_bwd_cached_sb_64(
 
 
 def _edit_scorer_all_k_fwd_pallas(
-    tiles_pad: jax.Array,     # [n_tiles, n_sb*256, W] mat_dtype
-    seats_pad: jax.Array,     # [n_tiles, n_sb*32, W] mat_dtype
-    glob_pad: jax.Array,      # [n_tiles, n_sb*8, W] mat_dtype
-    desc_w4: jax.Array,       # [n_tiles, 4, 2*n_sb, 128] u32
-    w_tpe: jax.Array,         # [2*W, W] mat_dtype (stacked [w_tp; w_te])
-    w_seat: jax.Array,        # [W, W] mat_dtype
-    w_glob: jax.Array,        # [W, W] mat_dtype
-    w_mid: jax.Array,         # [W, W] mat_dtype
-    b_mid_8: jax.Array,       # [8, W] f32
-    shared_40: jax.Array,     # [40, W] mat_dtype
-    w_head_8: jax.Array,      # [8, W] mat_dtype
+    tiles_pad: jax.Array,  # [n_tiles, n_sb*256, W] mat_dtype
+    seats_pad: jax.Array,  # [n_tiles, n_sb*32, W] mat_dtype
+    glob_pad: jax.Array,  # [n_tiles, n_sb*8, W] mat_dtype
+    desc_w4: jax.Array,  # [n_tiles, 4, 2*n_sb, 128] u32
+    w_tpe: jax.Array,  # [2*W, W] mat_dtype (stacked [w_tp; w_te])
+    w_seat: jax.Array,  # [W, W] mat_dtype
+    w_glob: jax.Array,  # [W, W] mat_dtype
+    w_mid: jax.Array,  # [W, W] mat_dtype
+    b_mid_8: jax.Array,  # [8, W] f32
+    shared_40: jax.Array,  # [40, W] mat_dtype
+    w_head_8: jax.Array,  # [8, W] mat_dtype
     *,
     n_sb: int = _SB_PER_TILE_K,
     fp32_matmul: bool = False,
@@ -780,7 +824,9 @@ def _edit_scorer_all_k_fwd_pallas(
     n_glob = n_sb * 8
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
-        {"precision": lax.Precision.HIGHEST} if fp32_matmul else {"preferred_element_type": jnp.float32}
+        {"precision": lax.Precision.HIGHEST}
+        if fp32_matmul
+        else {"preferred_element_type": jnp.float32}
     )
 
     # Defensive mat_dtype enforcement: guarantees ZERO mixed F32 x BF16 tpu.matmul even on direct calls!
@@ -792,11 +838,29 @@ def _edit_scorer_all_k_fwd_pallas(
     w_head_8 = w_head_8.astype(mat_dtype)
 
     def _fwd_kernel(
-        tiles_ref, seats_ref, glob_ref, desc_ref,
-        wtpe_ref, wseat_ref, wglob_ref, wmid_ref, bmid_ref, sh_ref, whead_ref,
+        tiles_ref,
+        seats_ref,
+        glob_ref,
+        desc_ref,
+        wtpe_ref,
+        wseat_ref,
+        wglob_ref,
+        wmid_ref,
+        bmid_ref,
+        sh_ref,
+        whead_ref,
         out_ref,
-        meta_buf, tr_buf, mpri_sub, med_sub, msh_sub, s128_buf,
-        tpe_buf, sp_buf, gp_buf, a_sub_buf, h1_buf,
+        meta_buf,
+        tr_buf,
+        mpri_sub,
+        med_sub,
+        msh_sub,
+        s128_buf,
+        tpe_buf,
+        sp_buf,
+        gp_buf,
+        a_sub_buf,
+        h1_buf,
     ):
         # 1. Fused [N, W] @ [2*W, W]^T tile projection (100% MXU width fill!) || 1-shot compact decode
         tpe_buf[...] = lax.dot_general(
@@ -822,8 +886,17 @@ def _edit_scorer_all_k_fwd_pallas(
         meta_cnt_8 = meta_buf[1, 0:8, :]
         meta_idx_8 = meta_buf[2, 0:8, :]
         _expand_all_k_subblock(
-            meta_fb_8, meta_cnt_8, meta_idx_8, 0,
-            tr_buf, 0, mpri_sub, med_sub, msh_sub, 0, mat_dtype=mat_dtype,
+            meta_fb_8,
+            meta_cnt_8,
+            meta_idx_8,
+            0,
+            tr_buf,
+            0,
+            mpri_sub,
+            med_sub,
+            msh_sub,
+            0,
+            mat_dtype=mat_dtype,
         )
 
         for s in range(n_sb):
@@ -833,10 +906,16 @@ def _edit_scorer_all_k_fwd_pallas(
             s128_buf[slot, _SHARED_PAD + 32 : _SHARED_PAD + 40, :] = gp_buf[s * 8 : s * 8 + 8, :]
 
             a_s = lax.dot_general(
-                mpri_sub[slot, :, :], tpe_buf[r0 : r0 + 256, 0:W], (((1,), (0,)), ((), ())), **dot_kw
+                mpri_sub[slot, :, :],
+                tpe_buf[r0 : r0 + 256, 0:W],
+                (((1,), (0,)), ((), ())),
+                **dot_kw,
             )
             a_s = a_s + lax.dot_general(
-                med_sub[slot, :, :], tpe_buf[r0 : r0 + 256, W : 2 * W], (((1,), (0,)), ((), ())), **dot_kw
+                med_sub[slot, :, :],
+                tpe_buf[r0 : r0 + 256, W : 2 * W],
+                (((1,), (0,)), ((), ())),
+                **dot_kw,
             )
             a_s = a_s + lax.dot_general(
                 msh_sub[slot, :, :], s128_buf[slot, :, :], (((1,), (0,)), ((), ())), **dot_kw
@@ -852,8 +931,17 @@ def _edit_scorer_all_k_fwd_pallas(
                     meta_idx_8 = meta_buf[2, 8:16, :]
                 ns_slot = ns & 1
                 _expand_all_k_subblock(
-                    meta_fb_8, meta_cnt_8, meta_idx_8, ns & 3,
-                    tr_buf, ns_slot, mpri_sub, med_sub, msh_sub, ns_slot, mat_dtype=mat_dtype,
+                    meta_fb_8,
+                    meta_cnt_8,
+                    meta_idx_8,
+                    ns & 3,
+                    tr_buf,
+                    ns_slot,
+                    mpri_sub,
+                    med_sub,
+                    msh_sub,
+                    ns_slot,
+                    mat_dtype=mat_dtype,
                 )
 
             _silu_l1_fwd_sb_64(a_sub_buf, slot, h1_buf, r0, W=W, mat_dtype=mat_dtype)
@@ -873,17 +961,17 @@ def _edit_scorer_all_k_fwd_pallas(
         )
 
     scratch = (
-        pltpu.VMEM((3, r_desc, 128), jnp.uint32),    # meta_buf (12-24 KiB)
-        pltpu.VMEM((2, 3, 128, 128), jnp.uint32),    # tr_buf (0.375 MiB ping-pong)
-        pltpu.VMEM((2, 256, 256), mat_dtype),        # mpri_sub (0.25 MiB ping-pong)
-        pltpu.VMEM((2, 256, 256), mat_dtype),        # med_sub (0.25 MiB ping-pong)
-        pltpu.VMEM((2, 256, 128), mat_dtype),        # msh_sub (0.125 MiB ping-pong)
-        pltpu.VMEM((2, 128, W), mat_dtype),          # s128_buf (0.19 MiB ping-pong)
-        pltpu.VMEM((N, 2 * W), mat_dtype),           # tpe_buf -> reused for [mid | h2]!
-        pltpu.VMEM((n_seats, W), mat_dtype),         # sp_buf
-        pltpu.VMEM((n_glob, W), mat_dtype),          # gp_buf
-        pltpu.VMEM((2, 256, W), jnp.float32),        # a_sub_buf (0.75 MiB ping-pong)
-        pltpu.VMEM((N, W), mat_dtype),               # h1_buf
+        pltpu.VMEM((3, r_desc, 128), jnp.uint32),  # meta_buf (12-24 KiB)
+        pltpu.VMEM((2, 3, 128, 128), jnp.uint32),  # tr_buf (0.375 MiB ping-pong)
+        pltpu.VMEM((2, 256, 256), mat_dtype),  # mpri_sub (0.25 MiB ping-pong)
+        pltpu.VMEM((2, 256, 256), mat_dtype),  # med_sub (0.25 MiB ping-pong)
+        pltpu.VMEM((2, 256, 128), mat_dtype),  # msh_sub (0.125 MiB ping-pong)
+        pltpu.VMEM((2, 128, W), mat_dtype),  # s128_buf (0.19 MiB ping-pong)
+        pltpu.VMEM((N, 2 * W), mat_dtype),  # tpe_buf -> reused for [mid | h2]!
+        pltpu.VMEM((n_seats, W), mat_dtype),  # sp_buf
+        pltpu.VMEM((n_glob, W), mat_dtype),  # gp_buf
+        pltpu.VMEM((2, 256, W), jnp.float32),  # a_sub_buf (0.75 MiB ping-pong)
+        pltpu.VMEM((N, W), mat_dtype),  # h1_buf
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
@@ -911,24 +999,33 @@ def _edit_scorer_all_k_fwd_pallas(
         interpret=interpret_arg,
         name="edit_scorer_all_k_vmem_fwd",
     )(
-        tiles_pad, seats_pad, glob_pad, desc_w4,
-        w_tpe, w_seat, w_glob, w_mid, b_mid_8, shared_40, w_head_8,
+        tiles_pad,
+        seats_pad,
+        glob_pad,
+        desc_w4,
+        w_tpe,
+        w_seat,
+        w_glob,
+        w_mid,
+        b_mid_8,
+        shared_40,
+        w_head_8,
     )
 
 
 def _edit_scorer_all_k_bwd_pallas(
-    tiles_pad: jax.Array,     # [n_tiles, n_sb*256, W] mat_dtype
-    seats_pad: jax.Array,     # [n_tiles, n_sb*32, W] mat_dtype
-    glob_pad: jax.Array,      # [n_tiles, n_sb*8, W] mat_dtype
-    desc_w4: jax.Array,       # [n_tiles, 4, 2*n_sb, 128] u32
-    dy_8xn: jax.Array,        # [n_tiles, 8, n_sb*256] f32 (zeroed on invalid/padded slots!)
-    w_tpe: jax.Array,         # [2*W, W] mat_dtype (stacked [w_tp; w_te])
-    w_seat: jax.Array,        # [W, W] mat_dtype
-    w_glob: jax.Array,        # [W, W] mat_dtype
-    w_mid: jax.Array,         # [W, W] mat_dtype
-    b_mid_8: jax.Array,       # [8, W] f32
-    shared_40: jax.Array,     # [40, W] mat_dtype
-    w_head_8: jax.Array,      # [8, W] mat_dtype
+    tiles_pad: jax.Array,  # [n_tiles, n_sb*256, W] mat_dtype
+    seats_pad: jax.Array,  # [n_tiles, n_sb*32, W] mat_dtype
+    glob_pad: jax.Array,  # [n_tiles, n_sb*8, W] mat_dtype
+    desc_w4: jax.Array,  # [n_tiles, 4, 2*n_sb, 128] u32
+    dy_8xn: jax.Array,  # [n_tiles, 8, n_sb*256] f32 (zeroed on invalid/padded slots!)
+    w_tpe: jax.Array,  # [2*W, W] mat_dtype (stacked [w_tp; w_te])
+    w_seat: jax.Array,  # [W, W] mat_dtype
+    w_glob: jax.Array,  # [W, W] mat_dtype
+    w_mid: jax.Array,  # [W, W] mat_dtype
+    b_mid_8: jax.Array,  # [8, W] f32
+    shared_40: jax.Array,  # [40, W] mat_dtype
+    w_head_8: jax.Array,  # [8, W] mat_dtype
     *,
     n_sb: int = _SB_PER_TILE_K,
     fp32_matmul: bool = False,
@@ -941,7 +1038,9 @@ def _edit_scorer_all_k_bwd_pallas(
     n_glob = n_sb * 8
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
-        {"precision": lax.Precision.HIGHEST} if fp32_matmul else {"preferred_element_type": jnp.float32}
+        {"precision": lax.Precision.HIGHEST}
+        if fp32_matmul
+        else {"preferred_element_type": jnp.float32}
     )
 
     # Defensive mat_dtype enforcement: guarantees ZERO mixed F32 x BF16 tpu.matmul even on direct calls!
@@ -953,16 +1052,53 @@ def _edit_scorer_all_k_bwd_pallas(
     w_head_8 = w_head_8.astype(mat_dtype)
 
     def _bwd_kernel(
-        tiles_ref, seats_ref, glob_ref, desc_ref, dy_ref,
-        wtpe_ref, wseat_ref, wglob_ref, wmid_ref, bmid_ref, sh_ref, whead_ref,
-        dtiles_out, dseats_out, dglob_out,
-        dwtpe_out, dwseat_out, dwglob_out, dwmid_out, dbmid_out, dsh_out, dwhead_out,
+        tiles_ref,
+        seats_ref,
+        glob_ref,
+        desc_ref,
+        dy_ref,
+        wtpe_ref,
+        wseat_ref,
+        wglob_ref,
+        wmid_ref,
+        bmid_ref,
+        sh_ref,
+        whead_ref,
+        dtiles_out,
+        dseats_out,
+        dglob_out,
+        dwtpe_out,
+        dwseat_out,
+        dwglob_out,
+        dwmid_out,
+        dbmid_out,
+        dsh_out,
+        dwhead_out,
         # Global FP32 dW accumulators (~2.89 MiB)
-        dwtpe_acc, dwseat_acc, dwglob_acc, dwmid_acc, dbmid_acc, dsh_acc, dwhead_acc,
+        dwtpe_acc,
+        dwseat_acc,
+        dwglob_acc,
+        dwmid_acc,
+        dbmid_acc,
+        dsh_acc,
+        dwhead_acc,
         # Per-tile VMEM working buffers
-        meta_buf, tr_buf, mpri_buf, med_buf, msh_buf, s128_buf, s128_f_buf,
-        tpe_buf, sp_buf, gp_buf,
-        a_all_buf, h1_buf, mid_buf, h2_buf, dv_f_buf, dh1_mm_buf,
+        meta_buf,
+        tr_buf,
+        mpri_buf,
+        med_buf,
+        msh_buf,
+        s128_buf,
+        s128_f_buf,
+        tpe_buf,
+        sp_buf,
+        gp_buf,
+        a_all_buf,
+        h1_buf,
+        mid_buf,
+        h2_buf,
+        dv_f_buf,
+        dh1_mm_buf,
     ):
         bi = pl.program_id(0)
 
@@ -999,8 +1135,17 @@ def _edit_scorer_all_k_bwd_pallas(
         meta_cnt_8 = meta_buf[1, 0:8, :]
         meta_idx_8 = meta_buf[2, 0:8, :]
         _expand_all_k_subblock(
-            meta_fb_8, meta_cnt_8, meta_idx_8, 0,
-            tr_buf, 0, mpri_buf, med_buf, msh_buf, 0, mat_dtype=mat_dtype,
+            meta_fb_8,
+            meta_cnt_8,
+            meta_idx_8,
+            0,
+            tr_buf,
+            0,
+            mpri_buf,
+            med_buf,
+            msh_buf,
+            0,
+            mat_dtype=mat_dtype,
         )
 
         for s in range(n_sb):
@@ -1013,7 +1158,10 @@ def _edit_scorer_all_k_bwd_pallas(
                 mpri_buf[s, :, :], tpe_buf[r0 : r0 + 256, 0:W], (((1,), (0,)), ((), ())), **dot_kw
             )
             a_s = a_s + lax.dot_general(
-                med_buf[s, :, :], tpe_buf[r0 : r0 + 256, W : 2 * W], (((1,), (0,)), ((), ())), **dot_kw
+                med_buf[s, :, :],
+                tpe_buf[r0 : r0 + 256, W : 2 * W],
+                (((1,), (0,)), ((), ())),
+                **dot_kw,
             )
             a_s = a_s + lax.dot_general(
                 msh_buf[s, :, :], s128_buf[slot, :, :], (((1,), (0,)), ((), ())), **dot_kw
@@ -1027,8 +1175,17 @@ def _edit_scorer_all_k_bwd_pallas(
                     meta_cnt_8 = meta_buf[1, 8:16, :]
                     meta_idx_8 = meta_buf[2, 8:16, :]
                 _expand_all_k_subblock(
-                    meta_fb_8, meta_cnt_8, meta_idx_8, ns & 3,
-                    tr_buf, ns & 1, mpri_buf, med_buf, msh_buf, ns, mat_dtype=mat_dtype,
+                    meta_fb_8,
+                    meta_cnt_8,
+                    meta_idx_8,
+                    ns & 3,
+                    tr_buf,
+                    ns & 1,
+                    mpri_buf,
+                    med_buf,
+                    msh_buf,
+                    ns,
+                    mat_dtype=mat_dtype,
                 )
 
             _silu_l1_fwd_sb_64(
@@ -1040,7 +1197,14 @@ def _edit_scorer_all_k_bwd_pallas(
         ).astype(mat_dtype)
         # Cache dsilu(v) into unused dh1_mm_buf -> eliminates 100% of L2 Bwd exp/div & v-recompute!
         _silu_l2_fwd_all_64(
-            mid_buf, h1_buf, bmid_ref, h2_buf, N=N, W=W, mat_dtype=mat_dtype, dsilu_out_ref=dh1_mm_buf
+            mid_buf,
+            h1_buf,
+            bmid_ref,
+            h2_buf,
+            N=N,
+            W=W,
+            mat_dtype=mat_dtype,
+            dsilu_out_ref=dh1_mm_buf,
         )
 
         # 2. Backprop Head (pure mat_dtype whead_v!) -> dwhead_acc + ONE [8, N] @ [8, W] dh2 GEMM
@@ -1067,7 +1231,9 @@ def _edit_scorer_all_k_bwd_pallas(
         )
 
         # 4. Software-pipelined zero-SFU L1 SiLU Bwd (VPU) || 7-Game MXU Scatter-Add!
-        _silu_l1_bwd_cached_sb_64(dh1_mm_buf, dv_f_buf, a_all_buf, mid_buf, 0, W=W, mat_dtype=mat_dtype)
+        _silu_l1_bwd_cached_sb_64(
+            dh1_mm_buf, dv_f_buf, a_all_buf, mid_buf, 0, W=W, mat_dtype=mat_dtype
+        )
         for s in range(n_sb):
             r0 = s * 256
             da_s = mid_buf[r0 : r0 + 256, :]
@@ -1081,14 +1247,26 @@ def _edit_scorer_all_k_bwd_pallas(
                 msh_buf[s, :, :], da_s, (((0,), (0,)), ((), ())), **dot_kw
             )
             for c in range(0, W, 128):
-                dsh_acc[:, c : c + 128] = dsh_acc[:, c : c + 128] + s128_f_buf[0:_SHARED_PAD, c : c + 128]
-            sp_buf[s * 32 : s * 32 + 32, :] = s128_f_buf[_SHARED_PAD : _SHARED_PAD + 32, :].astype(mat_dtype)
-            gp_buf[s * 8 : s * 8 + 8, :] = s128_f_buf[_SHARED_PAD + 32 : _SHARED_PAD + 40, :].astype(mat_dtype)
+                dsh_acc[:, c : c + 128] = (
+                    dsh_acc[:, c : c + 128] + s128_f_buf[0:_SHARED_PAD, c : c + 128]
+                )
+            sp_buf[s * 32 : s * 32 + 32, :] = s128_f_buf[_SHARED_PAD : _SHARED_PAD + 32, :].astype(
+                mat_dtype
+            )
+            gp_buf[s * 8 : s * 8 + 8, :] = s128_f_buf[
+                _SHARED_PAD + 32 : _SHARED_PAD + 40, :
+            ].astype(mat_dtype)
 
             # Overlap sub-block s+1 L1 SiLU Bwd (VPU) with sub-block s Scatter-Add (MXU)!
             if s + 1 < n_sb:
                 _silu_l1_bwd_cached_sb_64(
-                    dh1_mm_buf, dv_f_buf, a_all_buf, mid_buf, (s + 1) * 256, W=W, mat_dtype=mat_dtype
+                    dh1_mm_buf,
+                    dv_f_buf,
+                    a_all_buf,
+                    mid_buf,
+                    (s + 1) * 256,
+                    W=W,
+                    mat_dtype=mat_dtype,
                 )
 
         # 5. Backprop Token Projections: FUSED [2*W, N] @ [N, W] dwtpe + ONE-GEMM [N, 2*W] @ [2*W, W] dtiles!
@@ -1170,22 +1348,22 @@ def _edit_scorer_all_k_bwd_pallas(
         pltpu.VMEM((_SHARED_PAD, W), jnp.float32),
         pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),
         # Per-tile VMEM working buffers
-        pltpu.VMEM((3, r_desc, 128), jnp.uint32),    # meta_buf (12-24 KiB)
-        pltpu.VMEM((2, 3, 128, 128), jnp.uint32),    # tr_buf (0.375 MiB ping-pong)
-        pltpu.VMEM((n_sb, 256, 256), mat_dtype),     # mpri_buf
-        pltpu.VMEM((n_sb, 256, 256), mat_dtype),     # med_buf
-        pltpu.VMEM((n_sb, 256, 128), mat_dtype),     # msh_buf
-        pltpu.VMEM((2, 128, W), mat_dtype),          # s128_buf (0.19 MiB ping-pong)
-        pltpu.VMEM((128, W), jnp.float32),           # s128_f_buf (0.19 MiB)
-        pltpu.VMEM((N, 2 * W), mat_dtype),           # tpe_buf ([tp|te] -> [dtp|dte])
-        pltpu.VMEM((n_seats, W), mat_dtype),         # sp_buf
-        pltpu.VMEM((n_glob, W), mat_dtype),          # gp_buf
-        pltpu.VMEM((N, W), jnp.float32),             # a_all_buf
-        pltpu.VMEM((N, W), mat_dtype),               # h1_buf
-        pltpu.VMEM((N, W), mat_dtype),               # mid_buf (-> da)
-        pltpu.VMEM((N, W), mat_dtype),               # h2_buf (-> dv_m)
-        pltpu.VMEM((N, W), jnp.float32),             # dv_f_buf (dh2 -> dv_f)
-        pltpu.VMEM((N, W), jnp.float32),             # dh1_mm_buf
+        pltpu.VMEM((3, r_desc, 128), jnp.uint32),  # meta_buf (12-24 KiB)
+        pltpu.VMEM((2, 3, 128, 128), jnp.uint32),  # tr_buf (0.375 MiB ping-pong)
+        pltpu.VMEM((n_sb, 256, 256), mat_dtype),  # mpri_buf
+        pltpu.VMEM((n_sb, 256, 256), mat_dtype),  # med_buf
+        pltpu.VMEM((n_sb, 256, 128), mat_dtype),  # msh_buf
+        pltpu.VMEM((2, 128, W), mat_dtype),  # s128_buf (0.19 MiB ping-pong)
+        pltpu.VMEM((128, W), jnp.float32),  # s128_f_buf (0.19 MiB)
+        pltpu.VMEM((N, 2 * W), mat_dtype),  # tpe_buf ([tp|te] -> [dtp|dte])
+        pltpu.VMEM((n_seats, W), mat_dtype),  # sp_buf
+        pltpu.VMEM((n_glob, W), mat_dtype),  # gp_buf
+        pltpu.VMEM((N, W), jnp.float32),  # a_all_buf
+        pltpu.VMEM((N, W), mat_dtype),  # h1_buf
+        pltpu.VMEM((N, W), mat_dtype),  # mid_buf (-> da)
+        pltpu.VMEM((N, W), mat_dtype),  # h2_buf (-> dv_m)
+        pltpu.VMEM((N, W), jnp.float32),  # dv_f_buf (dh2 -> dv_f)
+        pltpu.VMEM((N, W), jnp.float32),  # dh1_mm_buf
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
@@ -1201,28 +1379,40 @@ def _edit_scorer_all_k_bwd_pallas(
         interpret=interpret_arg,
         name="edit_scorer_all_k_vmem_bwd",
     )(
-        tiles_pad, seats_pad, glob_pad, desc_w4, dy_8xn,
-        w_tpe, w_seat, w_glob, w_mid, b_mid_8, shared_40, w_head_8,
+        tiles_pad,
+        seats_pad,
+        glob_pad,
+        desc_w4,
+        dy_8xn,
+        w_tpe,
+        w_seat,
+        w_glob,
+        w_mid,
+        b_mid_8,
+        shared_40,
+        w_head_8,
     )
 
 
-def _make_all_k_core_op(*, fp32_matmul: bool = False, interpret: bool = False, n_sb: int = _SB_PER_TILE_K):
+def _make_all_k_core_op(
+    *, fp32_matmul: bool = False, interpret: bool = False, n_sb: int = _SB_PER_TILE_K
+):
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     bg = n_sb * _G_SUB
 
     @jax.custom_vjp
     def _core_op(
-        encoded: jax.Array,      # [B, 39, W]
-        desc_bk: jax.Array,      # [B, 32, 16] i8
-        valid_bk: jax.Array,     # [B, 32] bool
-        w_tp: jax.Array,         # [W, W]
-        w_te: jax.Array,         # [W, W]
-        w_seat: jax.Array,       # [W, W]
-        w_glob: jax.Array,       # [W, W]
-        w_mid: jax.Array,        # [W, W]
-        b_mid: jax.Array,        # [W]
-        shared_40: jax.Array,    # [40, W]
-        w_head_8: jax.Array,     # [8, W]
+        encoded: jax.Array,  # [B, 39, W]
+        desc_bk: jax.Array,  # [B, 32, 16] i8
+        valid_bk: jax.Array,  # [B, 32] bool
+        w_tp: jax.Array,  # [W, W]
+        w_te: jax.Array,  # [W, W]
+        w_seat: jax.Array,  # [W, W]
+        w_glob: jax.Array,  # [W, W]
+        w_mid: jax.Array,  # [W, W]
+        b_mid: jax.Array,  # [W]
+        shared_40: jax.Array,  # [40, W]
+        w_head_8: jax.Array,  # [8, W]
     ) -> tuple[jax.Array, jax.Array]:
         B = encoded.shape[0]
         W = encoded.shape[2]
@@ -1233,15 +1423,26 @@ def _make_all_k_core_op(*, fp32_matmul: bool = False, interpret: bool = False, n
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
         w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
         out_8 = _edit_scorer_all_k_fwd_pallas(
-            tiles_p, seats_p, glob_p, desc_w4,
-            w_tpe_m, w_seat.astype(mat_dtype), w_glob.astype(mat_dtype),
-            w_mid.astype(mat_dtype), b_mid_8,
-            shared_40.astype(mat_dtype), w_head_8.astype(mat_dtype),
-            n_sb=n_sb, fp32_matmul=fp32_matmul, interpret=interpret,
+            tiles_p,
+            seats_p,
+            glob_p,
+            desc_w4,
+            w_tpe_m,
+            w_seat.astype(mat_dtype),
+            w_glob.astype(mat_dtype),
+            w_mid.astype(mat_dtype),
+            b_mid_8,
+            shared_40.astype(mat_dtype),
+            w_head_8.astype(mat_dtype),
+            n_sb=n_sb,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         return _unpack_head_out_all_k(out_8, B, n_sb=n_sb)
 
-    def _fwd(encoded, desc_bk, valid_bk, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8):
+    def _fwd(
+        encoded, desc_bk, valid_bk, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8
+    ):
         B = encoded.shape[0]
         W = encoded.shape[2]
         n_tiles = (B + bg - 1) // bg
@@ -1256,25 +1457,56 @@ def _make_all_k_core_op(*, fp32_matmul: bool = False, interpret: bool = False, n
         sh_m = shared_40.astype(mat_dtype)
         wh_m = w_head_8.astype(mat_dtype)
         out_8 = _edit_scorer_all_k_fwd_pallas(
-            tiles_p, seats_p, glob_p, desc_w4,
-            w_tpe_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_m, wh_m,
-            n_sb=n_sb, fp32_matmul=fp32_matmul, interpret=interpret,
+            tiles_p,
+            seats_p,
+            glob_p,
+            desc_w4,
+            w_tpe_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_m,
+            wh_m,
+            n_sb=n_sb,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         dt_carriers = tuple(
             jnp.empty((0,), dtype=a.dtype)
             for a in (encoded, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
         )
         res = (
-            tiles_p, seats_p, glob_p, desc_w4, valid_bk,
-            w_tpe_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_m, wh_m,
+            tiles_p,
+            seats_p,
+            glob_p,
+            desc_w4,
+            valid_bk,
+            w_tpe_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_m,
+            wh_m,
             dt_carriers,
         )
         return _unpack_head_out_all_k(out_8, B, n_sb=n_sb), res
 
     def _bwd(res, g_outs):
         (
-            tiles_p, seats_p, glob_p, desc_w4, valid_bk,
-            w_tpe_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_m, wh_m,
+            tiles_p,
+            seats_p,
+            glob_p,
+            desc_w4,
+            valid_bk,
+            w_tpe_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_m,
+            wh_m,
             dt_carriers,
         ) = res
         d_raw_out, d_q_rk4 = g_outs
@@ -1282,12 +1514,32 @@ def _make_all_k_core_op(*, fp32_matmul: bool = False, interpret: bool = False, n
         n_tiles, _, W = tiles_p.shape
         dy_8 = _pack_dy_all_k(d_raw_out, d_q_rk4, valid_bk, n_tiles, n_sb=n_sb)
         (
-            d_tiles_p, d_seats_p, d_glob_p,
-            dw_tpe, dw_seat, dw_glob, dw_mid, db_mid_8, d_sh40, dw_head8,
+            d_tiles_p,
+            d_seats_p,
+            d_glob_p,
+            dw_tpe,
+            dw_seat,
+            dw_glob,
+            dw_mid,
+            db_mid_8,
+            d_sh40,
+            dw_head8,
         ) = _edit_scorer_all_k_bwd_pallas(
-            tiles_p, seats_p, glob_p, desc_w4, dy_8,
-            w_tpe_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_m, wh_m,
-            n_sb=n_sb, fp32_matmul=fp32_matmul, interpret=interpret,
+            tiles_p,
+            seats_p,
+            glob_p,
+            desc_w4,
+            dy_8,
+            w_tpe_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_m,
+            wh_m,
+            n_sb=n_sb,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         d_enc = _unpack_d_encoded_all_k(d_tiles_p, d_seats_p, d_glob_p, B, n_sb=n_sb)
         dw_tp = dw_tpe[0:W, :]
@@ -1336,9 +1588,9 @@ def _unpack_head_out_all_k_sb(
 
 
 def _pack_dy_all_k_sb(
-    d_raw_out: jax.Array,   # [orig_B, 32] f32
-    d_q_rk4: jax.Array,     # [orig_B, 32, 4] f32
-    valid_bk: jax.Array,    # [orig_B, 32] bool
+    d_raw_out: jax.Array,  # [orig_B, 32] f32
+    d_q_rk4: jax.Array,  # [orig_B, 32, 4] f32
+    valid_bk: jax.Array,  # [orig_B, 32] bool
     n_tiles: int,
     *,
     n_sub: int,
@@ -1435,7 +1687,9 @@ def _silu_l2_bwd_sb_64(
     for c in range(0, W, 128):
         db_c = jnp.zeros((8, 128), dtype=jnp.float32)
         for r in range(0, N, 64):
-            dv_c = dh2_f_ref[r : r + 64, c : c + 128] * dsilu_v_ref[r : r + 64, c : c + 128].astype(jnp.float32)
+            dv_c = dh2_f_ref[r : r + 64, c : c + 128] * dsilu_v_ref[r : r + 64, c : c + 128].astype(
+                jnp.float32
+            )
             dv_m_ref[r : r + 64, c : c + 128] = dv_c.astype(mat_dtype)
             db_c = db_c + jnp.sum(dv_c.reshape(8, 8, 128), axis=0)
         dbmid_acc[:, c : c + 128] = dbmid_acc[:, c : c + 128] + db_c
@@ -1455,17 +1709,16 @@ def _silu_l1_bwd_sb_192(
     for q in (0, 64, 128):
         r_abs = r0 + q
         for c in range(0, W, 128):
-            dh1_c = (
-                dh1_mm_ref[r_abs : r_abs + 64, c : c + 128]
-                + dv_m_ref[r_abs : r_abs + 64, c : c + 128].astype(jnp.float32)
-            )
+            dh1_c = dh1_mm_ref[r_abs : r_abs + 64, c : c + 128] + dv_m_ref[
+                r_abs : r_abs + 64, c : c + 128
+            ].astype(jnp.float32)
             da_c = dh1_c * dsilu_a_ref[r_abs : r_abs + 64, c : c + 128].astype(jnp.float32)
             da_ref[r_abs : r_abs + 64, c : c + 128] = da_c.astype(mat_dtype)
 
 
 def _decode_all_k_compact_sb(
-    desc_ref,     # VMEM [4, r_desc_pad, 128] u32
-    meta_buf,     # VMEM [2, r_desc_pad, 128] u32 (0=sh_pack, 1=idx_pack)
+    desc_ref,  # VMEM [4, r_desc_pad, 128] u32
+    meta_buf,  # VMEM [2, r_desc_pad, 128] u32 (0=sh_pack, 1=idx_pack)
     *,
     n_cand: int,
     r_desc_pad: int,
@@ -1623,7 +1876,9 @@ def _decode_all_k_compact_sb(
     )
 
 
-def _make_sb_expand_consts() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+def _make_sb_expand_consts() -> tuple[
+    jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, jax.Array, jax.Array]
+]:
     """Build `(64, 128)` integer lookup tables via `broadcasted_iota` (hoisted outside `for s`, zero captured consts)."""
     u32 = jnp.uint32
     cols = lax.broadcasted_iota(jnp.int32, (64, 128), 1)
@@ -1637,7 +1892,9 @@ def _make_sb_expand_consts() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array
             jnp.where(cols == 32, 17, jnp.where(cols == 33, 18, 31)),
         ),
     ).astype(u32)
-    cnt_shift = jnp.where(cols == 30, 23, jnp.where(cols == 31, 26, jnp.where(cols == 34, 28, 31))).astype(u32)
+    cnt_shift = jnp.where(
+        cols == 30, 23, jnp.where(cols == 31, 26, jnp.where(cols == 34, 28, 31))
+    ).astype(u32)
     cnt_mask = jnp.where((cols == 30) | (cols == 34), 7, jnp.where(cols == 31, 3, 0)).astype(u32)
     cols128_m2 = jnp.where((cols >= 3) & (cols <= 15), cols - 2, -1)
     glob_qs = (
@@ -1649,14 +1906,16 @@ def _make_sb_expand_consts() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array
 
 
 def _expand_all_k_sb_192(
-    meta_buf,           # VMEM [2, r_desc_pad, 128] u32
-    tr_buf,             # VMEM [2, 128, 128] u32
-    mboth_dst,          # VMEM [2, 192, 256] (FWD) or [N_cand, 256] (BWD) mat_dtype
-    msh_dst,            # VMEM [2, 192, 128] (FWD) or [N_cand, 128] (BWD) mat_dtype
-    s: int,             # 0..n_sub-1
+    meta_buf,  # VMEM [2, r_desc_pad, 128] u32
+    tr_buf,  # VMEM [2, 128, 128] u32
+    mboth_dst,  # VMEM [2, 192, 256] (FWD) or [N_cand, 256] (BWD) mat_dtype
+    msh_dst,  # VMEM [2, 192, 128] (FWD) or [N_cand, 128] (BWD) mat_dtype
+    s: int,  # 0..n_sub-1
     dst_slot: int | None,
     meta_cache: list[Any],  # [blk_loaded, m_sh_8, m_idx_8]
-    consts: tuple[jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, jax.Array, jax.Array]],
+    consts: tuple[
+        jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, jax.Array, jax.Array]
+    ],
     *,
     mat_dtype: Any,
 ) -> None:
@@ -1700,7 +1959,9 @@ def _expand_all_k_sb_192(
         src_p1 = ((idx_64 >> u32(21)) & u32(0x7F)).astype(jnp.int32)
         is_val = ((idx_64 >> u32(28)) & u32(1)) != u32(0)
         glob_p1 = jnp.where(is_val, glob_qs[q], -1)
-        m_left = ((cols128_p1 == pri_p1) | (cols128_p1 == src_p1) | (cols128_p1 == glob_p1)).astype(mat_dtype)
+        m_left = ((cols128_p1 == pri_p1) | (cols128_p1 == src_p1) | (cols128_p1 == glob_p1)).astype(
+            mat_dtype
+        )
 
         ed0_p1 = ((idx_64 >> u32(7)) & u32(0x7F)).astype(jnp.int32)
         ed1_p1 = ((idx_64 >> u32(14)) & u32(0x7F)).astype(jnp.int32)
@@ -1714,7 +1975,9 @@ def _expand_all_k_sb_192(
             mboth_dst[r_dst : r_dst + 64, 128:256] = m_right
 
 
-def _make_sg_block_masks_8() -> tuple[tuple[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]]:
+def _make_sg_block_masks_8() -> tuple[
+    tuple[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]
+]:
     """Build native `(8, 128)` seat/glob predicates for the 3 aligned 8-row blocks `[32:40], [72:80], [112:120]`."""
     r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
     m_seat = (
@@ -1731,14 +1994,14 @@ def _make_sg_block_masks_8() -> tuple[tuple[jax.Array, jax.Array, jax.Array], tu
 
 
 def _edit_scorer_all_k_sb_fwd_pallas(
-    enc_sb: jax.Array,        # [n_sb, 128, W] mat_dtype (ZERO outer reshape/pad/slice/concat!)
-    desc_w4: jax.Array,       # [n_tiles, 4, r_desc_pad, 128] u32
-    w_tpe: jax.Array,         # [2*W, W] mat_dtype ([w_tp; w_te])
-    w_sg: jax.Array,          # [2*W, W] mat_dtype ([w_seat; w_glob])
-    w_mid: jax.Array,         # [W, W] mat_dtype
-    b_mid_8: jax.Array,       # [8, W] f32
-    shared_128: jax.Array,    # [128, W] mat_dtype
-    w_head_8: jax.Array,      # [8, W] mat_dtype
+    enc_sb: jax.Array,  # [n_sb, 128, W] mat_dtype (ZERO outer reshape/pad/slice/concat!)
+    desc_w4: jax.Array,  # [n_tiles, 4, r_desc_pad, 128] u32
+    w_tpe: jax.Array,  # [2*W, W] mat_dtype ([w_tp; w_te])
+    w_sg: jax.Array,  # [2*W, W] mat_dtype ([w_seat; w_glob])
+    w_mid: jax.Array,  # [W, W] mat_dtype
+    b_mid_8: jax.Array,  # [8, W] f32
+    shared_128: jax.Array,  # [128, W] mat_dtype
+    w_head_8: jax.Array,  # [8, W] mat_dtype
     *,
     n_sub: int,
     fp32_matmul: bool = False,
@@ -1746,7 +2009,9 @@ def _edit_scorer_all_k_sb_fwd_pallas(
 ) -> jax.Array:
     n_sb, s_sb, W = enc_sb.shape
     sb_tile = 2 * n_sub
-    assert s_sb == 128 and (n_sb % sb_tile == 0), f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
+    assert s_sb == 128 and (n_sb % sb_tile == 0), (
+        f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
+    )
     n_tiles = n_sb // sb_tile
     n_tok = sb_tile * 128
     n_cand = sb_tile * 96
@@ -1756,7 +2021,9 @@ def _edit_scorer_all_k_sb_fwd_pallas(
     r_desc_pad = ((r_desc_raw + 7) // 8) * 8
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
-        {"precision": lax.Precision.HIGHEST} if fp32_matmul else {"preferred_element_type": jnp.float32}
+        {"precision": lax.Precision.HIGHEST}
+        if fp32_matmul
+        else {"preferred_element_type": jnp.float32}
     )
 
     w_tpe = w_tpe.astype(mat_dtype)
@@ -1766,11 +2033,23 @@ def _edit_scorer_all_k_sb_fwd_pallas(
     w_head_8 = w_head_8.astype(mat_dtype)
 
     def _fwd_kernel(
-        enc_ref, desc_ref,
-        wtpe_ref, wsg_ref, wmid_ref, bmid_ref, sh_ref, whead_ref,
+        enc_ref,
+        desc_ref,
+        wtpe_ref,
+        wsg_ref,
+        wmid_ref,
+        bmid_ref,
+        sh_ref,
+        whead_ref,
         out_ref,
-        meta_buf, tr_buf, mboth_sub, msh_sub,
-        tpe_buf, sg_raw_buf, a_sub_buf, h1_buf,
+        meta_buf,
+        tr_buf,
+        mboth_sub,
+        msh_sub,
+        tpe_buf,
+        sg_raw_buf,
+        a_sub_buf,
+        h1_buf,
     ):
         # 1. Fused [N_tok, W] @ [2*W, W]^T || 2-word compact decode || zero-gsg 8-row-block seat+glob projection!
         tpe_buf[...] = lax.dot_general(
@@ -1820,10 +2099,18 @@ def _edit_scorer_all_k_sb_fwd_pallas(
             b0 = 2 * s
             b1 = b0 + 1
             t0 = jnp.concatenate(
-                [tpe_buf[b0 * 128 : b0 * 128 + 128, 0:W], tpe_buf[b0 * 128 : b0 * 128 + 128, W : 2 * W]], axis=0
+                [
+                    tpe_buf[b0 * 128 : b0 * 128 + 128, 0:W],
+                    tpe_buf[b0 * 128 : b0 * 128 + 128, W : 2 * W],
+                ],
+                axis=0,
             )
             t1 = jnp.concatenate(
-                [tpe_buf[b1 * 128 : b1 * 128 + 128, 0:W], tpe_buf[b1 * 128 : b1 * 128 + 128, W : 2 * W]], axis=0
+                [
+                    tpe_buf[b1 * 128 : b1 * 128 + 128, 0:W],
+                    tpe_buf[b1 * 128 : b1 * 128 + 128, W : 2 * W],
+                ],
+                axis=0,
             )
             a0 = lax.dot_general(mboth_sub[slot, 0:96, :], t0, (((1,), (0,)), ((), ())), **dot_kw)
             a1 = lax.dot_general(mboth_sub[slot, 96:192, :], t1, (((1,), (0,)), ((), ())), **dot_kw)
@@ -1834,7 +2121,15 @@ def _edit_scorer_all_k_sb_fwd_pallas(
             if s + 1 < n_sub:
                 ns = s + 1
                 _expand_all_k_sb_192(
-                    meta_buf, tr_buf, mboth_sub, msh_sub, ns, ns & 1, meta_cache, exp_consts, mat_dtype=mat_dtype
+                    meta_buf,
+                    tr_buf,
+                    mboth_sub,
+                    msh_sub,
+                    ns,
+                    ns & 1,
+                    meta_cache,
+                    exp_consts,
+                    mat_dtype=mat_dtype,
                 )
 
             _silu_l1_fwd_sb_192(a_sub_buf, slot, h1_buf, r0_c, W=W, mat_dtype=mat_dtype)
@@ -1855,13 +2150,13 @@ def _edit_scorer_all_k_sb_fwd_pallas(
 
     scratch = (
         pltpu.VMEM((2, r_desc_pad, 128), jnp.uint32),  # meta_buf (2 words!)
-        pltpu.VMEM((2, 128, 128), jnp.uint32),         # tr_buf (0.125 MiB!)
-        pltpu.VMEM((2, 192, 256), mat_dtype),          # mboth_sub (0.188 MiB ping-pong)
-        pltpu.VMEM((2, 192, 128), mat_dtype),          # msh_sub (0.094 MiB ping-pong)
-        pltpu.VMEM((n_tok, 2 * W), mat_dtype),         # tpe_buf (-> reused for [mid | h2]!)
-        pltpu.VMEM((n_sg, W), mat_dtype),              # sg_raw_buf
-        pltpu.VMEM((2, 192, W), jnp.float32),          # a_sub_buf (0.56 MiB ping-pong)
-        pltpu.VMEM((n_cand, W), mat_dtype),            # h1_buf (also staging sg_proj!)
+        pltpu.VMEM((2, 128, 128), jnp.uint32),  # tr_buf (0.125 MiB!)
+        pltpu.VMEM((2, 192, 256), mat_dtype),  # mboth_sub (0.188 MiB ping-pong)
+        pltpu.VMEM((2, 192, 128), mat_dtype),  # msh_sub (0.094 MiB ping-pong)
+        pltpu.VMEM((n_tok, 2 * W), mat_dtype),  # tpe_buf (-> reused for [mid | h2]!)
+        pltpu.VMEM((n_sg, W), mat_dtype),  # sg_raw_buf
+        pltpu.VMEM((2, 192, W), jnp.float32),  # a_sub_buf (0.56 MiB ping-pong)
+        pltpu.VMEM((n_cand, W), mat_dtype),  # h1_buf (also staging sg_proj!)
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
@@ -1886,21 +2181,27 @@ def _edit_scorer_all_k_sb_fwd_pallas(
         interpret=interpret_arg,
         name="edit_scorer_all_k_sb_vmem_fwd",
     )(
-        enc_sb, desc_w4,
-        w_tpe, w_sg, w_mid, b_mid_8, shared_128, w_head_8,
+        enc_sb,
+        desc_w4,
+        w_tpe,
+        w_sg,
+        w_mid,
+        b_mid_8,
+        shared_128,
+        w_head_8,
     )
 
 
 def _edit_scorer_all_k_sb_bwd_pallas(
-    enc_sb: jax.Array,        # [n_sb, 128, W] mat_dtype (ZERO outer HBM copy!)
-    desc_w4: jax.Array,       # [n_tiles, 4, r_desc_pad, 128] u32
-    dy_8xn: jax.Array,        # [n_tiles, 8, N_out] f32
-    w_tpe: jax.Array,         # [2*W, W] mat_dtype ([w_tp; w_te])
-    w_sg: jax.Array,          # [2*W, W] mat_dtype ([w_seat; w_glob])
-    w_mid: jax.Array,         # [W, W] mat_dtype
-    b_mid_8: jax.Array,       # [8, W] f32
-    shared_128: jax.Array,    # [128, W] mat_dtype
-    w_head_8: jax.Array,      # [8, W] mat_dtype
+    enc_sb: jax.Array,  # [n_sb, 128, W] mat_dtype (ZERO outer HBM copy!)
+    desc_w4: jax.Array,  # [n_tiles, 4, r_desc_pad, 128] u32
+    dy_8xn: jax.Array,  # [n_tiles, 8, N_out] f32
+    w_tpe: jax.Array,  # [2*W, W] mat_dtype ([w_tp; w_te])
+    w_sg: jax.Array,  # [2*W, W] mat_dtype ([w_seat; w_glob])
+    w_mid: jax.Array,  # [W, W] mat_dtype
+    b_mid_8: jax.Array,  # [8, W] f32
+    shared_128: jax.Array,  # [128, W] mat_dtype
+    w_head_8: jax.Array,  # [8, W] mat_dtype
     *,
     n_sub: int,
     fp32_matmul: bool = False,
@@ -1908,7 +2209,9 @@ def _edit_scorer_all_k_sb_bwd_pallas(
 ):
     n_sb, s_sb, W = enc_sb.shape
     sb_tile = 2 * n_sub
-    assert s_sb == 128 and (n_sb % sb_tile == 0), f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
+    assert s_sb == 128 and (n_sb % sb_tile == 0), (
+        f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
+    )
     n_tiles = n_sb // sb_tile
     n_tok = sb_tile * 128
     n_cand = sb_tile * 96
@@ -1918,7 +2221,9 @@ def _edit_scorer_all_k_sb_bwd_pallas(
     r_desc_pad = ((r_desc_raw + 7) // 8) * 8
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
-        {"precision": lax.Precision.HIGHEST} if fp32_matmul else {"preferred_element_type": jnp.float32}
+        {"precision": lax.Precision.HIGHEST}
+        if fp32_matmul
+        else {"preferred_element_type": jnp.float32}
     )
 
     w_tpe = w_tpe.astype(mat_dtype)
@@ -1928,16 +2233,42 @@ def _edit_scorer_all_k_sb_bwd_pallas(
     w_head_8 = w_head_8.astype(mat_dtype)
 
     def _bwd_kernel(
-        enc_ref, desc_ref, dy_ref,
-        wtpe_ref, wsg_ref, wmid_ref, bmid_ref, sh_ref, whead_ref,
+        enc_ref,
+        desc_ref,
+        dy_ref,
+        wtpe_ref,
+        wsg_ref,
+        wmid_ref,
+        bmid_ref,
+        sh_ref,
+        whead_ref,
         denc_out,
-        dwtpe_out, dwsg_out, dwmid_out, dbmid_out, dsh_out, dwhead_out,
+        dwtpe_out,
+        dwsg_out,
+        dwmid_out,
+        dbmid_out,
+        dsh_out,
+        dwhead_out,
         # Global FP32 dW accumulators (fused dwsg -> 1 GEMM + 1 RMW per tile!)
-        dwtpe_acc, dwsg_acc, dwmid_acc, dbmid_acc, dsh_acc, dwhead_acc,
+        dwtpe_acc,
+        dwsg_acc,
+        dwmid_acc,
+        dbmid_acc,
+        dsh_acc,
+        dwhead_acc,
         # Per-tile VMEM working buffers (< 28 MiB double-buffered even at n_sub=9!)
-        meta_buf, tr_buf, mboth_buf, msh_buf,
-        tpe_buf, sg_raw_buf, a_sub_buf,
-        h1_buf, h2_buf, dsilu_a_buf, dsilu_v_buf, f32_tmp_buf,
+        meta_buf,
+        tr_buf,
+        mboth_buf,
+        msh_buf,
+        tpe_buf,
+        sg_raw_buf,
+        a_sub_buf,
+        h1_buf,
+        h2_buf,
+        dsilu_a_buf,
+        dsilu_v_buf,
+        f32_tmp_buf,
     ):
         bi = pl.program_id(0)
 
@@ -1988,7 +2319,15 @@ def _edit_scorer_all_k_sb_bwd_pallas(
         meta_cache: list[Any] = [-1, None, None]
         sh128 = sh_ref[...]
         _expand_all_k_sb_192(
-            meta_buf, tr_buf, mboth_buf, msh_buf, 0, None, meta_cache, exp_consts, mat_dtype=mat_dtype
+            meta_buf,
+            tr_buf,
+            mboth_buf,
+            msh_buf,
+            0,
+            None,
+            meta_cache,
+            exp_consts,
+            mat_dtype=mat_dtype,
         )
 
         for s in range(n_sub):
@@ -1997,20 +2336,42 @@ def _edit_scorer_all_k_sb_bwd_pallas(
             b0 = 2 * s
             b1 = b0 + 1
             t0 = jnp.concatenate(
-                [tpe_buf[b0 * 128 : b0 * 128 + 128, 0:W], tpe_buf[b0 * 128 : b0 * 128 + 128, W : 2 * W]], axis=0
+                [
+                    tpe_buf[b0 * 128 : b0 * 128 + 128, 0:W],
+                    tpe_buf[b0 * 128 : b0 * 128 + 128, W : 2 * W],
+                ],
+                axis=0,
             )
             t1 = jnp.concatenate(
-                [tpe_buf[b1 * 128 : b1 * 128 + 128, 0:W], tpe_buf[b1 * 128 : b1 * 128 + 128, W : 2 * W]], axis=0
+                [
+                    tpe_buf[b1 * 128 : b1 * 128 + 128, 0:W],
+                    tpe_buf[b1 * 128 : b1 * 128 + 128, W : 2 * W],
+                ],
+                axis=0,
             )
-            a0 = lax.dot_general(mboth_buf[r0_c : r0_c + 96, :], t0, (((1,), (0,)), ((), ())), **dot_kw)
-            a1 = lax.dot_general(mboth_buf[r0_c + 96 : r0_c + 192, :], t1, (((1,), (0,)), ((), ())), **dot_kw)
-            a_sh = lax.dot_general(msh_buf[r0_c : r0_c + 192, :], sh128, (((1,), (0,)), ((), ())), **dot_kw)
+            a0 = lax.dot_general(
+                mboth_buf[r0_c : r0_c + 96, :], t0, (((1,), (0,)), ((), ())), **dot_kw
+            )
+            a1 = lax.dot_general(
+                mboth_buf[r0_c + 96 : r0_c + 192, :], t1, (((1,), (0,)), ((), ())), **dot_kw
+            )
+            a_sh = lax.dot_general(
+                msh_buf[r0_c : r0_c + 192, :], sh128, (((1,), (0,)), ((), ())), **dot_kw
+            )
             a_sub_buf[slot, 0:96, :] = a0 + a_sh[0:96, :]
             a_sub_buf[slot, 96:192, :] = a1 + a_sh[96:192, :]
 
             if s + 1 < n_sub:
                 _expand_all_k_sb_192(
-                    meta_buf, tr_buf, mboth_buf, msh_buf, s + 1, None, meta_cache, exp_consts, mat_dtype=mat_dtype
+                    meta_buf,
+                    tr_buf,
+                    mboth_buf,
+                    msh_buf,
+                    s + 1,
+                    None,
+                    meta_cache,
+                    exp_consts,
+                    mat_dtype=mat_dtype,
                 )
 
             _silu_l1_fwd_sb_192(
@@ -2022,7 +2383,14 @@ def _edit_scorer_all_k_sb_bwd_pallas(
             h1_buf[0:n_cand, :], wmid_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
         _silu_l2_fwd_sb_64(
-            tpe_buf, h1_buf, bmid_ref, h2_buf, N=n_cand, W=W, mat_dtype=mat_dtype, dsilu_out_ref=dsilu_v_buf
+            tpe_buf,
+            h1_buf,
+            bmid_ref,
+            h2_buf,
+            N=n_cand,
+            W=W,
+            mat_dtype=mat_dtype,
+            dsilu_out_ref=dsilu_v_buf,
         )
         if n_out > n_cand:
             h2_buf[n_cand:n_out, :] = jnp.zeros((n_out - n_cand, W), dtype=mat_dtype)
@@ -2053,20 +2421,32 @@ def _edit_scorer_all_k_sb_bwd_pallas(
             b0 = 2 * s
             b1 = b0 + 1
             dt0 = lax.dot_general(
-                mboth_buf[r0_c : r0_c + 96, :], h1_buf[r0_c : r0_c + 96, :], (((0,), (0,)), ((), ())), **dot_kw
+                mboth_buf[r0_c : r0_c + 96, :],
+                h1_buf[r0_c : r0_c + 96, :],
+                (((0,), (0,)), ((), ())),
+                **dot_kw,
             ).astype(mat_dtype)
             tpe_buf[b0 * 128 : b0 * 128 + 128, 0:W] = dt0[0:128, :]
             tpe_buf[b0 * 128 : b0 * 128 + 128, W : 2 * W] = dt0[128:256, :]
 
             dt1 = lax.dot_general(
-                mboth_buf[r0_c + 96 : r0_c + 192, :], h1_buf[r0_c + 96 : r0_c + 192, :], (((0,), (0,)), ((), ())), **dot_kw
+                mboth_buf[r0_c + 96 : r0_c + 192, :],
+                h1_buf[r0_c + 96 : r0_c + 192, :],
+                (((0,), (0,)), ((), ())),
+                **dot_kw,
             ).astype(mat_dtype)
             tpe_buf[b1 * 128 : b1 * 128 + 128, 0:W] = dt1[0:128, :]
             tpe_buf[b1 * 128 : b1 * 128 + 128, W : 2 * W] = dt1[128:256, :]
 
             if s + 1 < n_sub:
                 _silu_l1_bwd_sb_192(
-                    f32_tmp_buf, h2_buf, dsilu_a_buf, h1_buf, (s + 1) * 192, W=W, mat_dtype=mat_dtype
+                    f32_tmp_buf,
+                    h2_buf,
+                    dsilu_a_buf,
+                    h1_buf,
+                    (s + 1) * 192,
+                    W=W,
+                    mat_dtype=mat_dtype,
                 )
 
         # Single batched shared-table gradient GEMM + ONE dsh_acc VMEM RMW per tile (zero inner-loop VMEM_RAW_WAIT!)
@@ -2089,7 +2469,9 @@ def _edit_scorer_all_k_sb_bwd_pallas(
                     v = tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, c : c + 128]
                     h1_buf[o + blk * 8 : o + blk * 8 + 8, c : c + 128] = jnp.where(ms, v, z8_128)
                     h2_buf[o + blk * 8 : o + blk * 8 + 8, c : c + 128] = jnp.where(mg, v, z8_128)
-                    tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, c : c + 128] = jnp.where(msg, z8_128, v)
+                    tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, c : c + 128] = jnp.where(
+                        msg, z8_128, v
+                    )
 
         # Backprop token projections (ONE fused dwtpe + ONE fused dwsg) + direct write to denc_out!
         dwtpe_acc[...] = dwtpe_acc[...] + lax.dot_general(
@@ -2100,9 +2482,11 @@ def _edit_scorer_all_k_sb_bwd_pallas(
             dsg_all, sg_raw_buf[...], (((0,), (0,)), ((), ())), **dot_kw
         )
 
-        denc_out[...] = lax.dot_general(
-            tpe_buf[...], wtpe_ref[...], (((1,), (0,)), ((), ())), **dot_kw
-        ).astype(mat_dtype).reshape(sb_tile, 128, W)
+        denc_out[...] = (
+            lax.dot_general(tpe_buf[...], wtpe_ref[...], (((1,), (0,)), ((), ())), **dot_kw)
+            .astype(mat_dtype)
+            .reshape(sb_tile, 128, W)
+        )
         h1_buf[0:n_sg, :] = lax.dot_general(
             dsg_all, wsg_ref[...], (((1,), (0,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
@@ -2156,24 +2540,24 @@ def _edit_scorer_all_k_sb_bwd_pallas(
         pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
     )
     scratch = (
-        pltpu.VMEM((2 * W, W), jnp.float32),            # dwtpe_acc
-        pltpu.VMEM((2 * W, W), jnp.float32),            # dwsg_acc
-        pltpu.VMEM((W, W), jnp.float32),                # dwmid_acc
-        pltpu.VMEM((8, W), jnp.float32),                # dbmid_acc
-        pltpu.VMEM((_SHARED_PAD, W), jnp.float32),      # dsh_acc
-        pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),     # dwhead_acc
-        pltpu.VMEM((2, r_desc_pad, 128), jnp.uint32),   # meta_buf
-        pltpu.VMEM((2, 128, 128), jnp.uint32),          # tr_buf
-        pltpu.VMEM((n_cand, 256), mat_dtype),           # mboth_buf
-        pltpu.VMEM((n_cand, 128), mat_dtype),           # msh_buf
-        pltpu.VMEM((n_tok, 2 * W), mat_dtype),          # tpe_buf (-> mid -> dtpe)
-        pltpu.VMEM((n_sg, W), mat_dtype),               # sg_raw_buf
-        pltpu.VMEM((2, 192, W), jnp.float32),           # a_sub_buf
-        pltpu.VMEM((n_cand, W), mat_dtype),             # h1_buf (-> da -> dsp -> d_sg_raw)
-        pltpu.VMEM((n_out, W), mat_dtype),              # h2_buf (-> dv_m -> dgp)
-        pltpu.VMEM((n_cand, W), mat_dtype),             # dsilu_a_buf
-        pltpu.VMEM((n_cand, W), mat_dtype),             # dsilu_v_buf
-        pltpu.VMEM((n_out, W), jnp.float32),            # f32_tmp_buf (dh2_f -> dh1_mm)
+        pltpu.VMEM((2 * W, W), jnp.float32),  # dwtpe_acc
+        pltpu.VMEM((2 * W, W), jnp.float32),  # dwsg_acc
+        pltpu.VMEM((W, W), jnp.float32),  # dwmid_acc
+        pltpu.VMEM((8, W), jnp.float32),  # dbmid_acc
+        pltpu.VMEM((_SHARED_PAD, W), jnp.float32),  # dsh_acc
+        pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),  # dwhead_acc
+        pltpu.VMEM((2, r_desc_pad, 128), jnp.uint32),  # meta_buf
+        pltpu.VMEM((2, 128, 128), jnp.uint32),  # tr_buf
+        pltpu.VMEM((n_cand, 256), mat_dtype),  # mboth_buf
+        pltpu.VMEM((n_cand, 128), mat_dtype),  # msh_buf
+        pltpu.VMEM((n_tok, 2 * W), mat_dtype),  # tpe_buf (-> mid -> dtpe)
+        pltpu.VMEM((n_sg, W), mat_dtype),  # sg_raw_buf
+        pltpu.VMEM((2, 192, W), jnp.float32),  # a_sub_buf
+        pltpu.VMEM((n_cand, W), mat_dtype),  # h1_buf (-> da -> dsp -> d_sg_raw)
+        pltpu.VMEM((n_out, W), mat_dtype),  # h2_buf (-> dv_m -> dgp)
+        pltpu.VMEM((n_cand, W), mat_dtype),  # dsilu_a_buf
+        pltpu.VMEM((n_cand, W), mat_dtype),  # dsilu_v_buf
+        pltpu.VMEM((n_out, W), jnp.float32),  # f32_tmp_buf (dh2_f -> dh1_mm)
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
@@ -2189,8 +2573,15 @@ def _edit_scorer_all_k_sb_bwd_pallas(
         interpret=interpret_arg,
         name="edit_scorer_all_k_sb_vmem_bwd",
     )(
-        enc_sb, desc_w4, dy_8xn,
-        w_tpe, w_sg, w_mid, b_mid_8, shared_128, w_head_8,
+        enc_sb,
+        desc_w4,
+        dy_8xn,
+        w_tpe,
+        w_sg,
+        w_mid,
+        b_mid_8,
+        shared_128,
+        w_head_8,
     )
 
 
@@ -2200,9 +2591,9 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
 
     @jax.custom_vjp
     def _core_op(
-        enc_sb: jax.Array,       # [n_sb, 128, W] (ZERO outer reshape/pad/slice/concat!)
-        desc_bk: jax.Array,      # [orig_B, 32, 16] i8
-        valid_bk: jax.Array,     # [orig_B, 32] bool
+        enc_sb: jax.Array,  # [n_sb, 128, W] (ZERO outer reshape/pad/slice/concat!)
+        desc_bk: jax.Array,  # [orig_B, 32, 16] i8
+        valid_bk: jax.Array,  # [orig_B, 32] bool
         w_tp: jax.Array,
         w_te: jax.Array,
         w_seat: jax.Array,
@@ -2227,13 +2618,23 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
             constant_values=jnp.asarray(0.0, dtype=mat_dtype),
         )
         out_8 = _edit_scorer_all_k_sb_fwd_pallas(
-            enc_m, desc_w4,
-            w_tpe_m, w_sg_m, w_mid.astype(mat_dtype), b_mid_8, sh_128, w_head_8.astype(mat_dtype),
-            n_sub=n_sub, fp32_matmul=fp32_matmul, interpret=interpret,
+            enc_m,
+            desc_w4,
+            w_tpe_m,
+            w_sg_m,
+            w_mid.astype(mat_dtype),
+            b_mid_8,
+            sh_128,
+            w_head_8.astype(mat_dtype),
+            n_sub=n_sub,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         return _unpack_head_out_all_k_sb(out_8, orig_B, n_sub=n_sub)
 
-    def _fwd(enc_sb, desc_bk, valid_bk, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8):
+    def _fwd(
+        enc_sb, desc_bk, valid_bk, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8
+    ):
         n_sb, _, W = enc_sb.shape
         orig_B = valid_bk.shape[0]
         n_tiles = n_sb // sb_tile
@@ -2251,25 +2652,47 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
         )
         wh_m = w_head_8.astype(mat_dtype)
         out_8 = _edit_scorer_all_k_sb_fwd_pallas(
-            enc_m, desc_w4,
-            w_tpe_m, w_sg_m, w_mid_m, b_mid_8, sh_128, wh_m,
-            n_sub=n_sub, fp32_matmul=fp32_matmul, interpret=interpret,
+            enc_m,
+            desc_w4,
+            w_tpe_m,
+            w_sg_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
+            n_sub=n_sub,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         dt_carriers = tuple(
             jnp.empty((0,), dtype=a.dtype)
             for a in (enc_sb, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
         )
         res = (
-            enc_m, desc_w4, valid_bk,
-            w_tpe_m, w_sg_m, w_mid_m, b_mid_8, sh_128, wh_m,
+            enc_m,
+            desc_w4,
+            valid_bk,
+            w_tpe_m,
+            w_sg_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
             dt_carriers,
         )
         return _unpack_head_out_all_k_sb(out_8, orig_B, n_sub=n_sub), res
 
     def _bwd(res, g_outs):
         (
-            enc_m, desc_w4, valid_bk,
-            w_tpe_m, w_sg_m, w_mid_m, b_mid_8, sh_128, wh_m,
+            enc_m,
+            desc_w4,
+            valid_bk,
+            w_tpe_m,
+            w_sg_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
             dt_carriers,
         ) = res
         d_raw_out, d_q_rk4 = g_outs
@@ -2278,18 +2701,36 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
         dy_8 = _pack_dy_all_k_sb(d_raw_out, d_q_rk4, valid_bk, n_tiles, n_sub=n_sub)
         (
             d_enc_sb,
-            dw_tpe, dw_sg, dw_mid, db_mid_8, d_sh40, dw_head8,
+            dw_tpe,
+            dw_sg,
+            dw_mid,
+            db_mid_8,
+            d_sh40,
+            dw_head8,
         ) = _edit_scorer_all_k_sb_bwd_pallas(
-            enc_m, desc_w4, dy_8,
-            w_tpe_m, w_sg_m, w_mid_m, b_mid_8, sh_128, wh_m,
-            n_sub=n_sub, fp32_matmul=fp32_matmul, interpret=interpret,
+            enc_m,
+            desc_w4,
+            dy_8,
+            w_tpe_m,
+            w_sg_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
+            n_sub=n_sub,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         dw_tp = dw_tpe[0:W, :]
         dw_te = dw_tpe[W : 2 * W, :]
         dw_seat = dw_sg[0:W, :]
         dw_glob = dw_sg[W : 2 * W, :]
         db_mid = jnp.sum(db_mid_8, axis=0)
-        d_enc_out = d_enc_sb if d_enc_sb.dtype == dt_carriers[0].dtype else d_enc_sb.astype(dt_carriers[0].dtype)
+        d_enc_out = (
+            d_enc_sb
+            if d_enc_sb.dtype == dt_carriers[0].dtype
+            else d_enc_sb.astype(dt_carriers[0].dtype)
+        )
         raw_w_grads = (dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid, d_sh40, dw_head8)
         typed_w = tuple(g.astype(c.dtype) for g, c in zip(raw_w_grads, dt_carriers[1:]))
         return (d_enc_out, None, None, *typed_w)
@@ -2323,14 +2764,15 @@ def _get_all_k_sb_core_op(*, fp32_matmul: bool, interpret: bool, n_sub: int):
 def edit_scorer_all_k_vmem(
     params: ParamsDict,
     cfg: V72ModelConfig,
-    encoded: jax.Array | None = None,         # [B, 39, W] bf16/f32 (optional when enc_sb given)
-    desc_i8: jax.Array | None = None,         # [TC, 16] i8 (legacy compact buffer; optional if desc_bk given)
-    cand_game_id: jax.Array | None = None,    # [TC] i32 (only used if falling back to ragged)
+    encoded: jax.Array | None = None,  # [B, 39, W] bf16/f32 (optional when enc_sb given)
+    desc_i8: jax.Array
+    | None = None,  # [TC, 16] i8 (legacy compact buffer; optional if desc_bk given)
+    cand_game_id: jax.Array | None = None,  # [TC] i32 (only used if falling back to ragged)
     *,
-    desc_bk: jax.Array | None = None,         # [B, 32, 16] i8 (Wave-8 host-preformatted fast path!)
-    cand_offsets: jax.Array | None = None,    # [B] i32
-    legal_counts: jax.Array | None = None,    # [B] i32
-    legal_mask: jax.Array | None = None,      # [B, 32] bool (optional alternative to legal_counts)
+    desc_bk: jax.Array | None = None,  # [B, 32, 16] i8 (Wave-8 host-preformatted fast path!)
+    cand_offsets: jax.Array | None = None,  # [B] i32
+    legal_counts: jax.Array | None = None,  # [B] i32
+    legal_mask: jax.Array | None = None,  # [B, 32] bool (optional alternative to legal_counts)
     return_dense_bk: bool = False,
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
@@ -2339,8 +2781,9 @@ def edit_scorer_all_k_vmem(
     fp32_matmul: bool = False,
     interpret: bool = False,
     sb_per_tile: int | None = None,
-    enc_sb: jax.Array | None = None,          # [n_sb, 128, W] 3-game packed backbone output (ZERO HBM copy!)
-    orig_B: int | None = None,                # Original unpadded batch size B <= n_sb * 3
+    enc_sb: jax.Array
+    | None = None,  # [n_sb, 128, W] 3-game packed backbone output (ZERO HBM copy!)
+    orig_B: int | None = None,  # Original unpadded batch size B <= n_sb * 3
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Wave-8.5C SOL VMEM Pallas All-K EditScorer (drop-in for `edit_scorer_forward`).
 
@@ -2375,8 +2818,14 @@ def edit_scorer_all_k_vmem(
             )
             assert enc_fallback is not None
             return edit_scorer_forward(
-                params, cfg, enc_fallback, desc_i8, cand_game_id,
-                return_dense_bk=return_dense_bk, u4=u4, emit_regret_head=emit_regret_head,
+                params,
+                cfg,
+                enc_fallback,
+                desc_i8,
+                cand_game_id,
+                return_dense_bk=return_dense_bk,
+                u4=u4,
+                emit_regret_head=emit_regret_head,
                 fix_qmse_jacobian=fix_qmse_jacobian,
             )
         desc_bk_use = gather_desc_bk(desc_i8, cand_offsets, legal_counts)
@@ -2410,7 +2859,9 @@ def edit_scorer_all_k_vmem(
         assert n_sub in (1, 2, 3, 4, 6, 8, 9) and (n_sb_in % (2 * n_sub) == 0), (
             f"sb_per_tile={n_sub} invalid for n_sb={n_sb_in}"
         )
-        core_sb_op = _get_all_k_sb_core_op(fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub)
+        core_sb_op = _get_all_k_sb_core_op(
+            fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub
+        )
         raw_out_bk, q_rk4_raw_bk = core_sb_op(
             enc_sb,
             desc_bk_use,
@@ -2427,7 +2878,9 @@ def edit_scorer_all_k_vmem(
     else:
         assert encoded is not None
         n_sb = _choose_sb_per_tile_all_k(B) if sb_per_tile is None else int(sb_per_tile)
-        assert n_sb in (_SB_PER_TILE_K, _SB_PER_TILE_K_LARGE), f"sb_per_tile must be 4 or 8, got {n_sb}"
+        assert n_sb in (_SB_PER_TILE_K, _SB_PER_TILE_K_LARGE), (
+            f"sb_per_tile must be 4 or 8, got {n_sb}"
+        )
         core_op = _get_all_k_core_op(fp32_matmul=fp32_matmul, interpret=interpret, n_sb=n_sb)
         raw_out_bk, q_rk4_raw_bk = core_op(
             encoded,
@@ -2485,9 +2938,9 @@ def _pack_encoded_chosen(
     encoded: jax.Array, n_tiles: int, mat_dtype: Any
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Pack `[B, 39, W]` into 16x7-game tiles:
-      - `tiles`: `[n_tiles, 16, 256, W]` (16 sub-blocks x 238->256 tiles)
-      - `seats`: `[n_tiles, 2, 256, W]` (2 halves x 56 games x 4 seats = 224->256 seats!)
-      - `glob`:  `[n_tiles, 128, W]` (16 sub-blocks x 7->8 globals = 128 rows!)
+    - `tiles`: `[n_tiles, 16, 256, W]` (16 sub-blocks x 238->256 tiles)
+    - `seats`: `[n_tiles, 2, 256, W]` (2 halves x 56 games x 4 seats = 224->256 seats!)
+    - `glob`:  `[n_tiles, 128, W]` (16 sub-blocks x 7->8 globals = 128 rows!)
     """
     B, S, W = encoded.shape
     assert S == 39 and W % 128 == 0
@@ -2502,7 +2955,9 @@ def _pack_encoded_chosen(
 
     # 2 halves of 8*7=56 games -> 56*4=224 seats <= 256!
     seats = enc_m[:, 34:38, :].reshape(n_tiles, 2, 8 * _G_SUB * 4, W)
-    seats = jnp.pad(seats, ((0, 0), (0, 0), (0, 256 - 8 * _G_SUB * 4), (0, 0)), constant_values=zero_m)
+    seats = jnp.pad(
+        seats, ((0, 0), (0, 0), (0, 256 - 8 * _G_SUB * 4), (0, 0)), constant_values=zero_m
+    )
 
     glob = enc_m[:, 38:39, :].reshape(n_tiles, _SB_PER_TILE_CH, _G_SUB, W)
     glob = jnp.pad(glob, ((0, 0), (0, 0), (0, 8 - _G_SUB), (0, 0)), constant_values=zero_m)
@@ -2513,7 +2968,7 @@ def _pack_encoded_chosen(
 def _unpack_d_encoded_chosen(
     d_tiles: jax.Array,  # [n_tiles, 16, 256, W]
     d_seats: jax.Array,  # [n_tiles, 2, 256, W]
-    d_glob: jax.Array,   # [n_tiles, 128, W]
+    d_glob: jax.Array,  # [n_tiles, 128, W]
     B: int,
 ) -> jax.Array:
     n_tiles, _, _, W = d_tiles.shape
@@ -2534,7 +2989,7 @@ def _pack_desc_chosen(chosen_desc_2d: jax.Array, n_tiles: int) -> jax.Array:
     b_pad = n_tiles * _BG_CHOSEN
     valid = jnp.ones((B,), dtype=jnp.bool_)
     w0, w1, w2, w3 = _pack_desc_4words_u32(chosen_desc_2d, valid)  # each [B] u32
-    w_all = jnp.stack([w0, w1, w2, w3], axis=0)                    # [4, B] u32
+    w_all = jnp.stack([w0, w1, w2, w3], axis=0)  # [4, B] u32
     if b_pad > B:
         w_all = jnp.pad(w_all, ((0, 0), (0, b_pad - B)), constant_values=jnp.uint32(0))
     # [4, n_tiles, 16, 7] -> pad 7 -> 8 -> [n_tiles, 4, 128] -> broadcast [n_tiles, 4, 128, 128]
@@ -2550,7 +3005,9 @@ def _unpack_head_out_chosen(out_8x128: jax.Array, B: int) -> tuple[jax.Array, ja
     b_pad = n_tiles * _BG_CHOSEN
     trimmed = out_8x128.reshape(n_tiles, _HEAD_CH_PAD, _SB_PER_TILE_CH, 8)[:, :, :, :_G_SUB]
     raw_out = trimmed[:, 0, :, :].reshape(b_pad)[:B]
-    q_rk4 = jnp.moveaxis(trimmed[:, 1:5, :, :].reshape(n_tiles, 4, _BG_CHOSEN), 1, -1).reshape(b_pad, 4)[:B, :]
+    q_rk4 = jnp.moveaxis(trimmed[:, 1:5, :, :].reshape(n_tiles, 4, _BG_CHOSEN), 1, -1).reshape(
+        b_pad, 4
+    )[:B, :]
     return raw_out, q_rk4
 
 
@@ -2558,24 +3015,24 @@ def _pack_dy_chosen(d_raw_out: jax.Array, d_q_rk4: jax.Array, n_tiles: int) -> j
     """Pack `(d_raw_out [B], d_q_rk4 [B, 4])` -> `[n_tiles, 8, 128]` f32 (padded slots exact 0)."""
     B = d_raw_out.shape[0]
     b_pad = n_tiles * _BG_CHOSEN
-    ch0 = d_raw_out.astype(jnp.float32)[:, None]       # [B, 1]
-    ch14 = d_q_rk4.astype(jnp.float32)                 # [B, 4]
-    ch57 = jnp.zeros((B, 3), dtype=jnp.float32)        # [B, 3]
-    dy8 = jnp.concatenate([ch0, ch14, ch57], axis=1)   # [B, 8]
+    ch0 = d_raw_out.astype(jnp.float32)[:, None]  # [B, 1]
+    ch14 = d_q_rk4.astype(jnp.float32)  # [B, 4]
+    ch57 = jnp.zeros((B, 3), dtype=jnp.float32)  # [B, 3]
+    dy8 = jnp.concatenate([ch0, ch14, ch57], axis=1)  # [B, 8]
     if b_pad > B:
         dy8 = jnp.pad(dy8, ((0, b_pad - B), (0, 0)), constant_values=jnp.float32(0.0))
     dy8 = dy8.reshape(n_tiles, _SB_PER_TILE_CH, _G_SUB, _HEAD_CH_PAD)
-    dy8 = jnp.transpose(dy8, (0, 3, 1, 2))             # [n_tiles, 8, 16, 7]
+    dy8 = jnp.transpose(dy8, (0, 3, 1, 2))  # [n_tiles, 8, 16, 7]
     dy8 = jnp.pad(dy8, ((0, 0), (0, 0), (0, 0), (0, 8 - _G_SUB)), constant_values=jnp.float32(0.0))
     return dy8.reshape(n_tiles, _HEAD_CH_PAD, _SB_PER_TILE_CH * 8)
 
 
 def _build_chosen_selectors(
-    desc_ref,     # VMEM [4, 128, 128] u32
-    m3_buf,       # VMEM [16, 32, 256] mat_dtype (stacked [M_pri_8; M_ed0_8; M_ed1_8; zeros_8])
-    msrc_buf,     # VMEM [2, 64, 256] mat_dtype (2 halves x 56 games -> 224<=256 seats)
-    wsh_buf,      # VMEM [128, 128] mat_dtype
-    mask4_buf,    # VMEM [4, 128, 128] f32 (valid masks: 0=pri, 1=ed0, 2=ed1, 3=src)
+    desc_ref,  # VMEM [4, 128, 128] u32
+    m3_buf,  # VMEM [16, 32, 256] mat_dtype (stacked [M_pri_8; M_ed0_8; M_ed1_8; zeros_8])
+    msrc_buf,  # VMEM [2, 64, 256] mat_dtype (2 halves x 56 games -> 224<=256 seats)
+    wsh_buf,  # VMEM [128, 128] mat_dtype
+    mask4_buf,  # VMEM [4, 128, 128] f32 (valid masks: 0=pri, 1=ed0, 2=ed1, 3=src)
     *,
     mat_dtype: Any,
 ) -> None:
@@ -2615,18 +3072,18 @@ def _build_chosen_selectors(
 
 
 def _edit_scorer_chosen_fwd_pallas(
-    tiles_pad: jax.Array,     # [n_tiles, 16, 256, W] mat_dtype
-    seats_pad: jax.Array,     # [n_tiles, 2, 256, W] mat_dtype
-    glob_pad: jax.Array,      # [n_tiles, 128, W] mat_dtype
-    desc_w4: jax.Array,       # [n_tiles, 4, 128, 128] u32
-    w_tp: jax.Array,          # [W, W] mat_dtype
-    w_te: jax.Array,          # [W, W] mat_dtype
-    w_seat: jax.Array,        # [W, W] mat_dtype
-    w_glob: jax.Array,        # [W, W] mat_dtype
-    w_mid: jax.Array,         # [W, W] mat_dtype
-    b_mid_8: jax.Array,       # [8, W] f32
-    shared_128: jax.Array,    # [128, W] mat_dtype
-    w_head_8: jax.Array,      # [8, W] mat_dtype
+    tiles_pad: jax.Array,  # [n_tiles, 16, 256, W] mat_dtype
+    seats_pad: jax.Array,  # [n_tiles, 2, 256, W] mat_dtype
+    glob_pad: jax.Array,  # [n_tiles, 128, W] mat_dtype
+    desc_w4: jax.Array,  # [n_tiles, 4, 128, 128] u32
+    w_tp: jax.Array,  # [W, W] mat_dtype
+    w_te: jax.Array,  # [W, W] mat_dtype
+    w_seat: jax.Array,  # [W, W] mat_dtype
+    w_glob: jax.Array,  # [W, W] mat_dtype
+    w_mid: jax.Array,  # [W, W] mat_dtype
+    b_mid_8: jax.Array,  # [8, W] f32
+    shared_128: jax.Array,  # [128, W] mat_dtype
+    w_head_8: jax.Array,  # [8, W] mat_dtype
     *,
     fp32_matmul: bool = False,
     interpret: bool = False,
@@ -2634,7 +3091,9 @@ def _edit_scorer_chosen_fwd_pallas(
     n_tiles, _, _, W = tiles_pad.shape
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
-        {"precision": lax.Precision.HIGHEST} if fp32_matmul else {"preferred_element_type": jnp.float32}
+        {"precision": lax.Precision.HIGHEST}
+        if fp32_matmul
+        else {"preferred_element_type": jnp.float32}
     )
 
     # Defensive mat_dtype enforcement: zero mixed F32 x BF16 tpu.matmul!
@@ -2647,11 +3106,28 @@ def _edit_scorer_chosen_fwd_pallas(
     w_head_8 = w_head_8.astype(mat_dtype)
 
     def _fwd_kernel(
-        tiles_ref, seats_ref, glob_ref, desc_ref,
-        wtp_ref, wte_ref, wseat_ref, wglob_ref, wmid_ref, bmid_ref, sh_ref, whead_ref,
+        tiles_ref,
+        seats_ref,
+        glob_ref,
+        desc_ref,
+        wtp_ref,
+        wte_ref,
+        wseat_ref,
+        wglob_ref,
+        wmid_ref,
+        bmid_ref,
+        sh_ref,
+        whead_ref,
         out_ref,
-        m3_buf, msrc_buf, wsh_buf, mask4_buf,
-        tpri_buf, ted01_buf, ssrc_buf, h1_buf, psh_buf,
+        m3_buf,
+        msrc_buf,
+        wsh_buf,
+        mask4_buf,
+        tpri_buf,
+        ted01_buf,
+        ssrc_buf,
+        h1_buf,
+        psh_buf,
     ):
         _build_chosen_selectors(desc_ref, m3_buf, msrc_buf, wsh_buf, mask4_buf, mat_dtype=mat_dtype)
 
@@ -2676,27 +3152,43 @@ def _edit_scorer_chosen_fwd_pallas(
         ).astype(mat_dtype)
 
         # 3. Compact [128, W] / [256, W] projections (exact BF16 rounding match to model.py:764-785!)
-        tpri_buf[...] = lax.dot_general(tpri_buf[...], wtp_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        ted01_buf[...] = lax.dot_general(ted01_buf[...], wte_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        ssrc_buf[...] = lax.dot_general(ssrc_buf[...], wseat_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        h1_buf[...] = lax.dot_general(glob_ref[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        psh_buf[...] = lax.dot_general(wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw)  # [128, W] f32
+        tpri_buf[...] = lax.dot_general(
+            tpri_buf[...], wtp_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        ted01_buf[...] = lax.dot_general(
+            ted01_buf[...], wte_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        ssrc_buf[...] = lax.dot_general(
+            ssrc_buf[...], wseat_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        h1_buf[...] = lax.dot_general(
+            glob_ref[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        psh_buf[...] = lax.dot_general(
+            wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        )  # [128, W] f32
 
         # 4. Zero-spill (64, 128) Sum 5 terms + Layer-1 SiLU (<= 20 VREGs!)
         for r in range(0, 128, 64):
             for c in range(0, W, 128):
                 a_c = (
                     h1_buf[r : r + 64, c : c + 128].astype(jnp.float32)
-                    + tpri_buf[r : r + 64, c : c + 128].astype(jnp.float32) * mask4_buf[0, r : r + 64, :]
-                    + ted01_buf[r : r + 64, c : c + 128].astype(jnp.float32) * mask4_buf[1, r : r + 64, :]
-                    + ted01_buf[128 + r : 192 + r, c : c + 128].astype(jnp.float32) * mask4_buf[2, r : r + 64, :]
-                    + ssrc_buf[r : r + 64, c : c + 128].astype(jnp.float32) * mask4_buf[3, r : r + 64, :]
+                    + tpri_buf[r : r + 64, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[0, r : r + 64, :]
+                    + ted01_buf[r : r + 64, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[1, r : r + 64, :]
+                    + ted01_buf[128 + r : 192 + r, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[2, r : r + 64, :]
+                    + ssrc_buf[r : r + 64, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[3, r : r + 64, :]
                     + psh_buf[r : r + 64, c : c + 128]
                 )
                 h1_buf[r : r + 64, c : c + 128] = jax.nn.silu(a_c).astype(mat_dtype)
 
         # 5. Layer-2 pre-act residual INSIDE SiLU (zero-spill (64, 128)!) + pure mat_dtype Head Projection
-        tpri_buf[...] = lax.dot_general(h1_buf[...], wmid_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
+        tpri_buf[...] = lax.dot_general(
+            h1_buf[...], wmid_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
         _silu_l2_fwd_all_64(tpri_buf, h1_buf, bmid_ref, ssrc_buf, N=128, W=W, mat_dtype=mat_dtype)
 
         whead_v = whead_ref[...].astype(mat_dtype)
@@ -2704,14 +3196,14 @@ def _edit_scorer_chosen_fwd_pallas(
 
     scratch = (
         pltpu.VMEM((_SB_PER_TILE_CH, 32, 256), mat_dtype),  # m3_buf (0.25 MiB)
-        pltpu.VMEM((2, 64, 256), mat_dtype),                # msrc_buf (0.06 MiB)
-        pltpu.VMEM((128, 128), mat_dtype),                  # wsh_buf (0.03 MiB)
-        pltpu.VMEM((4, 128, 128), jnp.float32),             # mask4_buf (0.25 MiB)
-        pltpu.VMEM((128, W), mat_dtype),                    # tpri_buf (0.09 MiB, reused for mid)
-        pltpu.VMEM((256, W), mat_dtype),                    # ted01_buf (0.19 MiB)
-        pltpu.VMEM((128, W), mat_dtype),                    # ssrc_buf (0.09 MiB, reused for h2)
-        pltpu.VMEM((128, W), mat_dtype),                    # h1_buf (0.09 MiB)
-        pltpu.VMEM((128, W), jnp.float32),                  # psh_buf (0.19 MiB)
+        pltpu.VMEM((2, 64, 256), mat_dtype),  # msrc_buf (0.06 MiB)
+        pltpu.VMEM((128, 128), mat_dtype),  # wsh_buf (0.03 MiB)
+        pltpu.VMEM((4, 128, 128), jnp.float32),  # mask4_buf (0.25 MiB)
+        pltpu.VMEM((128, W), mat_dtype),  # tpri_buf (0.09 MiB, reused for mid)
+        pltpu.VMEM((256, W), mat_dtype),  # ted01_buf (0.19 MiB)
+        pltpu.VMEM((128, W), mat_dtype),  # ssrc_buf (0.09 MiB, reused for h2)
+        pltpu.VMEM((128, W), mat_dtype),  # h1_buf (0.09 MiB)
+        pltpu.VMEM((128, W), jnp.float32),  # psh_buf (0.19 MiB)
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
@@ -2740,25 +3232,35 @@ def _edit_scorer_chosen_fwd_pallas(
         interpret=interpret_arg,
         name="edit_scorer_chosen_vmem_fwd",
     )(
-        tiles_pad, seats_pad, glob_pad, desc_w4,
-        w_tp, w_te, w_seat, w_glob, w_mid, b_mid_8, shared_128, w_head_8,
+        tiles_pad,
+        seats_pad,
+        glob_pad,
+        desc_w4,
+        w_tp,
+        w_te,
+        w_seat,
+        w_glob,
+        w_mid,
+        b_mid_8,
+        shared_128,
+        w_head_8,
     )
 
 
 def _edit_scorer_chosen_bwd_pallas(
-    tiles_pad: jax.Array,     # [n_tiles, 16, 256, W] mat_dtype
-    seats_pad: jax.Array,     # [n_tiles, 2, 256, W] mat_dtype
-    glob_pad: jax.Array,      # [n_tiles, 128, W] mat_dtype
-    desc_w4: jax.Array,       # [n_tiles, 4, 128, 128] u32
-    dy_8x128: jax.Array,      # [n_tiles, 8, 128] f32
-    w_tp: jax.Array,          # [W, W] mat_dtype
-    w_te: jax.Array,          # [W, W] mat_dtype
-    w_seat: jax.Array,        # [W, W] mat_dtype
-    w_glob: jax.Array,        # [W, W] mat_dtype
-    w_mid: jax.Array,         # [W, W] mat_dtype
-    b_mid_8: jax.Array,       # [8, W] f32
-    shared_128: jax.Array,    # [128, W] mat_dtype
-    w_head_8: jax.Array,      # [8, W] mat_dtype
+    tiles_pad: jax.Array,  # [n_tiles, 16, 256, W] mat_dtype
+    seats_pad: jax.Array,  # [n_tiles, 2, 256, W] mat_dtype
+    glob_pad: jax.Array,  # [n_tiles, 128, W] mat_dtype
+    desc_w4: jax.Array,  # [n_tiles, 4, 128, 128] u32
+    dy_8x128: jax.Array,  # [n_tiles, 8, 128] f32
+    w_tp: jax.Array,  # [W, W] mat_dtype
+    w_te: jax.Array,  # [W, W] mat_dtype
+    w_seat: jax.Array,  # [W, W] mat_dtype
+    w_glob: jax.Array,  # [W, W] mat_dtype
+    w_mid: jax.Array,  # [W, W] mat_dtype
+    b_mid_8: jax.Array,  # [8, W] f32
+    shared_128: jax.Array,  # [128, W] mat_dtype
+    w_head_8: jax.Array,  # [8, W] mat_dtype
     *,
     fp32_matmul: bool = False,
     interpret: bool = False,
@@ -2766,7 +3268,9 @@ def _edit_scorer_chosen_bwd_pallas(
     n_tiles, _, _, W = tiles_pad.shape
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
-        {"precision": lax.Precision.HIGHEST} if fp32_matmul else {"preferred_element_type": jnp.float32}
+        {"precision": lax.Precision.HIGHEST}
+        if fp32_matmul
+        else {"preferred_element_type": jnp.float32}
     )
 
     # Defensive mat_dtype enforcement: zero mixed F32 x BF16 tpu.matmul!
@@ -2779,14 +3283,53 @@ def _edit_scorer_chosen_bwd_pallas(
     w_head_8 = w_head_8.astype(mat_dtype)
 
     def _bwd_kernel(
-        tiles_ref, seats_ref, glob_ref, desc_ref, dy_ref,
-        wtp_ref, wte_ref, wseat_ref, wglob_ref, wmid_ref, bmid_ref, sh_ref, whead_ref,
-        dtiles_out, dseats_out, dglob_out,
-        dwtp_out, dwte_out, dwseat_out, dwglob_out, dwmid_out, dbmid_out, dsh_out, dwhead_out,
-        dwtp_acc, dwte_acc, dwseat_acc, dwglob_acc, dwmid_acc, dbmid_acc, dsh_acc, dwhead_acc,
-        m3_buf, msrc_buf, wsh_buf, mask4_buf,
-        tpri_buf, ted01_buf, ssrc_buf, a_buf, h1_buf, mid_buf, h2_buf,
-        dv_f_buf, dh1_f_buf, dtpri_buf, dted01_buf,
+        tiles_ref,
+        seats_ref,
+        glob_ref,
+        desc_ref,
+        dy_ref,
+        wtp_ref,
+        wte_ref,
+        wseat_ref,
+        wglob_ref,
+        wmid_ref,
+        bmid_ref,
+        sh_ref,
+        whead_ref,
+        dtiles_out,
+        dseats_out,
+        dglob_out,
+        dwtp_out,
+        dwte_out,
+        dwseat_out,
+        dwglob_out,
+        dwmid_out,
+        dbmid_out,
+        dsh_out,
+        dwhead_out,
+        dwtp_acc,
+        dwte_acc,
+        dwseat_acc,
+        dwglob_acc,
+        dwmid_acc,
+        dbmid_acc,
+        dsh_acc,
+        dwhead_acc,
+        m3_buf,
+        msrc_buf,
+        wsh_buf,
+        mask4_buf,
+        tpri_buf,
+        ted01_buf,
+        ssrc_buf,
+        a_buf,
+        h1_buf,
+        mid_buf,
+        h2_buf,
+        dv_f_buf,
+        dh1_f_buf,
+        dtpri_buf,
+        dted01_buf,
     ):
         bi = pl.program_id(0)
 
@@ -2824,20 +3367,34 @@ def _edit_scorer_chosen_bwd_pallas(
         ).astype(mat_dtype)
 
         # Store projections in temporary dead buffers so Layer-1 (64, 128) SiLU stays <= 20 VREGs!
-        mid_buf[...] = lax.dot_general(tpri_buf[...], wtp_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dted01_buf[...] = lax.dot_general(ted01_buf[...], wte_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dtpri_buf[...] = lax.dot_general(ssrc_buf[...], wseat_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        h2_buf[...] = lax.dot_general(glob_ref[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dv_f_buf[...] = lax.dot_general(wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw)
+        mid_buf[...] = lax.dot_general(
+            tpri_buf[...], wtp_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dted01_buf[...] = lax.dot_general(
+            ted01_buf[...], wte_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dtpri_buf[...] = lax.dot_general(
+            ssrc_buf[...], wseat_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        h2_buf[...] = lax.dot_general(
+            glob_ref[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dv_f_buf[...] = lax.dot_general(
+            wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        )
 
         for r in range(0, 128, 64):
             for c in range(0, W, 128):
                 a_c = (
                     h2_buf[r : r + 64, c : c + 128].astype(jnp.float32)
-                    + mid_buf[r : r + 64, c : c + 128].astype(jnp.float32) * mask4_buf[0, r : r + 64, :]
-                    + dted01_buf[r : r + 64, c : c + 128].astype(jnp.float32) * mask4_buf[1, r : r + 64, :]
-                    + dted01_buf[128 + r : 192 + r, c : c + 128].astype(jnp.float32) * mask4_buf[2, r : r + 64, :]
-                    + dtpri_buf[r : r + 64, c : c + 128].astype(jnp.float32) * mask4_buf[3, r : r + 64, :]
+                    + mid_buf[r : r + 64, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[0, r : r + 64, :]
+                    + dted01_buf[r : r + 64, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[1, r : r + 64, :]
+                    + dted01_buf[128 + r : 192 + r, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[2, r : r + 64, :]
+                    + dtpri_buf[r : r + 64, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[3, r : r + 64, :]
                     + dv_f_buf[r : r + 64, c : c + 128]
                 )
                 sig_a = jax.nn.sigmoid(a_c)
@@ -2849,7 +3406,14 @@ def _edit_scorer_chosen_bwd_pallas(
             h1_buf[...], wmid_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
         _silu_l2_fwd_all_64(
-            mid_buf, h1_buf, bmid_ref, h2_buf, N=128, W=W, mat_dtype=mat_dtype, dsilu_out_ref=dh1_f_buf
+            mid_buf,
+            h1_buf,
+            bmid_ref,
+            h2_buf,
+            N=128,
+            W=W,
+            mat_dtype=mat_dtype,
+            dsilu_out_ref=dh1_f_buf,
         )
 
         # 2. Backprop Head (pure mat_dtype whead_v!) & zero-SFU (64, 128) Layer-2 SiLU Bwd
@@ -2858,7 +3422,9 @@ def _edit_scorer_chosen_bwd_pallas(
             dy_m, h2_buf[...], (((1,), (0,)), ((), ())), **dot_kw
         )
         whead_v = whead_ref[...].astype(mat_dtype)
-        dv_f_buf[...] = lax.dot_general(dy_m, whead_v, (((0,), (0,)), ((), ())), **dot_kw)  # [128, W] f32
+        dv_f_buf[...] = lax.dot_general(
+            dy_m, whead_v, (((0,), (0,)), ((), ())), **dot_kw
+        )  # [128, W] f32
         _silu_l2_bwd_cached_64(
             dv_f_buf, dh1_f_buf, h2_buf, dbmid_acc, N=128, W=W, mat_dtype=mat_dtype
         )
@@ -2877,10 +3443,18 @@ def _edit_scorer_chosen_bwd_pallas(
                 dh1_c = dh1_f_buf[r : r + 64, c : c + 128] + dv_f_buf[r : r + 64, c : c + 128]
                 da_c = dh1_c * a_buf[r : r + 64, c : c + 128]
                 mid_buf[r : r + 64, c : c + 128] = da_c.astype(mat_dtype)
-                h2_buf[r : r + 64, c : c + 128] = (da_c * mask4_buf[0, r : r + 64, :]).astype(mat_dtype)
-                dted01_buf[r : r + 64, c : c + 128] = (da_c * mask4_buf[1, r : r + 64, :]).astype(mat_dtype)
-                dted01_buf[128 + r : 192 + r, c : c + 128] = (da_c * mask4_buf[2, r : r + 64, :]).astype(mat_dtype)
-                dtpri_buf[r : r + 64, c : c + 128] = (da_c * mask4_buf[3, r : r + 64, :]).astype(mat_dtype)
+                h2_buf[r : r + 64, c : c + 128] = (da_c * mask4_buf[0, r : r + 64, :]).astype(
+                    mat_dtype
+                )
+                dted01_buf[r : r + 64, c : c + 128] = (da_c * mask4_buf[1, r : r + 64, :]).astype(
+                    mat_dtype
+                )
+                dted01_buf[128 + r : 192 + r, c : c + 128] = (
+                    da_c * mask4_buf[2, r : r + 64, :]
+                ).astype(mat_dtype)
+                dtpri_buf[r : r + 64, c : c + 128] = (da_c * mask4_buf[3, r : r + 64, :]).astype(
+                    mat_dtype
+                )
 
         # 4. Backprop Projections + Shared Table
         dsh_acc[...] = dsh_acc[...] + lax.dot_general(
@@ -2900,10 +3474,18 @@ def _edit_scorer_chosen_bwd_pallas(
         )
 
         # Compute d_ssrc BEFORE overwriting dtpri_buf (which currently holds dp_src!)
-        d_ssrc = lax.dot_general(dtpri_buf[...], wseat_ref[...], (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dtpri_buf[...] = lax.dot_general(h2_buf[...], wtp_ref[...], (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dted01_buf[...] = lax.dot_general(dted01_buf[...], wte_ref[...], (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dglob_out[...] = lax.dot_general(mid_buf[...], wglob_ref[...], (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
+        d_ssrc = lax.dot_general(
+            dtpri_buf[...], wseat_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dtpri_buf[...] = lax.dot_general(
+            h2_buf[...], wtp_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dted01_buf[...] = lax.dot_general(
+            dted01_buf[...], wte_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dglob_out[...] = lax.dot_general(
+            mid_buf[...], wglob_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
 
         # 5. Zero-HBM-Scatter MXU Scatter-Add back into d_tiles & d_seats!
         z8_w = jnp.zeros((8, W), dtype=mat_dtype)
@@ -2996,20 +3578,20 @@ def _edit_scorer_chosen_bwd_pallas(
         pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),
         # Per-tile VMEM working buffers (~2.2 MiB)
         pltpu.VMEM((_SB_PER_TILE_CH, 32, 256), mat_dtype),  # m3_buf
-        pltpu.VMEM((2, 64, 256), mat_dtype),                # msrc_buf
-        pltpu.VMEM((128, 128), mat_dtype),                  # wsh_buf
-        pltpu.VMEM((4, 128, 128), jnp.float32),             # mask4_buf
-        pltpu.VMEM((128, W), mat_dtype),                    # tpri_buf
-        pltpu.VMEM((256, W), mat_dtype),                    # ted01_buf
-        pltpu.VMEM((128, W), mat_dtype),                    # ssrc_buf
-        pltpu.VMEM((128, W), jnp.float32),                  # a_buf
-        pltpu.VMEM((128, W), mat_dtype),                    # h1_buf
-        pltpu.VMEM((128, W), mat_dtype),                    # mid_buf (-> da_m)
-        pltpu.VMEM((128, W), mat_dtype),                    # h2_buf (-> dv_m -> dp_pri)
-        pltpu.VMEM((128, W), jnp.float32),                  # dv_f_buf (p_sh -> dh2 -> dv_f)
-        pltpu.VMEM((128, W), jnp.float32),                  # dh1_f_buf
-        pltpu.VMEM((128, W), mat_dtype),                    # dtpri_buf (p_src -> dp_src -> dtpri)
-        pltpu.VMEM((256, W), mat_dtype),                    # dted01_buf (p_ed01 -> dp_ed01 -> dted01)
+        pltpu.VMEM((2, 64, 256), mat_dtype),  # msrc_buf
+        pltpu.VMEM((128, 128), mat_dtype),  # wsh_buf
+        pltpu.VMEM((4, 128, 128), jnp.float32),  # mask4_buf
+        pltpu.VMEM((128, W), mat_dtype),  # tpri_buf
+        pltpu.VMEM((256, W), mat_dtype),  # ted01_buf
+        pltpu.VMEM((128, W), mat_dtype),  # ssrc_buf
+        pltpu.VMEM((128, W), jnp.float32),  # a_buf
+        pltpu.VMEM((128, W), mat_dtype),  # h1_buf
+        pltpu.VMEM((128, W), mat_dtype),  # mid_buf (-> da_m)
+        pltpu.VMEM((128, W), mat_dtype),  # h2_buf (-> dv_m -> dp_pri)
+        pltpu.VMEM((128, W), jnp.float32),  # dv_f_buf (p_sh -> dh2 -> dv_f)
+        pltpu.VMEM((128, W), jnp.float32),  # dh1_f_buf
+        pltpu.VMEM((128, W), mat_dtype),  # dtpri_buf (p_src -> dp_src -> dtpri)
+        pltpu.VMEM((256, W), mat_dtype),  # dted01_buf (p_ed01 -> dp_ed01 -> dted01)
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
@@ -3025,8 +3607,19 @@ def _edit_scorer_chosen_bwd_pallas(
         interpret=interpret_arg,
         name="edit_scorer_chosen_vmem_bwd",
     )(
-        tiles_pad, seats_pad, glob_pad, desc_w4, dy_8x128,
-        w_tp, w_te, w_seat, w_glob, w_mid, b_mid_8, shared_128, w_head_8,
+        tiles_pad,
+        seats_pad,
+        glob_pad,
+        desc_w4,
+        dy_8x128,
+        w_tp,
+        w_te,
+        w_seat,
+        w_glob,
+        w_mid,
+        b_mid_8,
+        shared_128,
+        w_head_8,
     )
 
 
@@ -3035,7 +3628,7 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
 
     @jax.custom_vjp
     def _core_op(
-        encoded: jax.Array,         # [B, 39, W]
+        encoded: jax.Array,  # [B, 39, W]
         chosen_desc_2d: jax.Array,  # [B, 16] i8
         w_tp: jax.Array,
         w_te: jax.Array,
@@ -3043,8 +3636,8 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
         w_glob: jax.Array,
         w_mid: jax.Array,
         b_mid: jax.Array,
-        shared_40: jax.Array,       # [40, W]
-        w_head_8: jax.Array,        # [8, W]
+        shared_40: jax.Array,  # [40, W]
+        w_head_8: jax.Array,  # [8, W]
     ) -> tuple[jax.Array, jax.Array]:
         B = encoded.shape[0]
         W = encoded.shape[2]
@@ -3053,17 +3646,30 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
         desc_w4 = _pack_desc_chosen(chosen_desc_2d, n_tiles)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
-        sh_128 = jnp.pad(shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0)
+        sh_128 = jnp.pad(
+            shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
+        )
         out_8 = _edit_scorer_chosen_fwd_pallas(
-            tiles_p, seats_p, glob_p, desc_w4,
-            w_tp.astype(mat_dtype), w_te.astype(mat_dtype),
-            w_seat.astype(mat_dtype), w_glob.astype(mat_dtype),
-            w_mid.astype(mat_dtype), b_mid_8, sh_128, w_head_8.astype(mat_dtype),
-            fp32_matmul=fp32_matmul, interpret=interpret,
+            tiles_p,
+            seats_p,
+            glob_p,
+            desc_w4,
+            w_tp.astype(mat_dtype),
+            w_te.astype(mat_dtype),
+            w_seat.astype(mat_dtype),
+            w_glob.astype(mat_dtype),
+            w_mid.astype(mat_dtype),
+            b_mid_8,
+            sh_128,
+            w_head_8.astype(mat_dtype),
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         return _unpack_head_out_chosen(out_8, B)
 
-    def _fwd(encoded, chosen_desc_2d, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8):
+    def _fwd(
+        encoded, chosen_desc_2d, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8
+    ):
         B = encoded.shape[0]
         W = encoded.shape[2]
         n_tiles = (B + _BG_CHOSEN - 1) // _BG_CHOSEN
@@ -3076,28 +3682,61 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
         w_seat_m = w_seat.astype(mat_dtype)
         w_glob_m = w_glob.astype(mat_dtype)
         w_mid_m = w_mid.astype(mat_dtype)
-        sh_128 = jnp.pad(shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0)
+        sh_128 = jnp.pad(
+            shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
+        )
         wh_m = w_head_8.astype(mat_dtype)
         out_8 = _edit_scorer_chosen_fwd_pallas(
-            tiles_p, seats_p, glob_p, desc_w4,
-            w_tp_m, w_te_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_128, wh_m,
-            fp32_matmul=fp32_matmul, interpret=interpret,
+            tiles_p,
+            seats_p,
+            glob_p,
+            desc_w4,
+            w_tp_m,
+            w_te_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         dt_carriers = tuple(
             jnp.empty((0,), dtype=a.dtype)
             for a in (encoded, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
         )
         res = (
-            tiles_p, seats_p, glob_p, desc_w4,
-            w_tp_m, w_te_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_128, wh_m,
+            tiles_p,
+            seats_p,
+            glob_p,
+            desc_w4,
+            w_tp_m,
+            w_te_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
             dt_carriers,
         )
         return _unpack_head_out_chosen(out_8, B), res
 
     def _bwd(res, g_outs):
         (
-            tiles_p, seats_p, glob_p, desc_w4,
-            w_tp_m, w_te_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_128, wh_m,
+            tiles_p,
+            seats_p,
+            glob_p,
+            desc_w4,
+            w_tp_m,
+            w_te_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
             dt_carriers,
         ) = res
         d_raw_out, d_q_rk4 = g_outs
@@ -3105,12 +3744,33 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
         n_tiles = tiles_p.shape[0]
         dy_8 = _pack_dy_chosen(d_raw_out, d_q_rk4, n_tiles)
         (
-            d_tiles_p, d_seats_p, d_glob_p,
-            dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid_8, d_sh128, dw_head8,
+            d_tiles_p,
+            d_seats_p,
+            d_glob_p,
+            dw_tp,
+            dw_te,
+            dw_seat,
+            dw_glob,
+            dw_mid,
+            db_mid_8,
+            d_sh128,
+            dw_head8,
         ) = _edit_scorer_chosen_bwd_pallas(
-            tiles_p, seats_p, glob_p, desc_w4, dy_8,
-            w_tp_m, w_te_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_128, wh_m,
-            fp32_matmul=fp32_matmul, interpret=interpret,
+            tiles_p,
+            seats_p,
+            glob_p,
+            desc_w4,
+            dy_8,
+            w_tp_m,
+            w_te_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         d_enc = _unpack_d_encoded_chosen(d_tiles_p, d_seats_p, d_glob_p, B)
         db_mid = jnp.sum(db_mid_8, axis=0)
@@ -3123,9 +3783,7 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
     return _core_op
 
 
-def _pack_desc_chosen_sb(
-    chosen_desc_2d: jax.Array, n_tiles: int, *, n_sub: int
-) -> jax.Array:
+def _pack_desc_chosen_sb(chosen_desc_2d: jax.Array, n_tiles: int, *, n_sub: int) -> jax.Array:
     """Compact pack `chosen_desc_2d [orig_B, 16]` i8 -> `[n_tiles, 4, 8, 128]` u32 (18x smaller HBM!)."""
     orig_B = chosen_desc_2d.shape[0]
     b_pad = n_tiles * n_sub * _G_SUB_SB
@@ -3137,7 +3795,9 @@ def _pack_desc_chosen_sb(
         w_all = jnp.pad(w_all, ((0, 0), (0, b_pad - orig_B)), constant_values=jnp.uint32(0))
     # [4, n_tiles, n_sub, 6] -> pad 6 -> 8 -> [4, n_tiles, m_ch] -> pad m_ch -> 1024 -> [n_tiles, 4, 8, 128]
     w_all = w_all.reshape(4, n_tiles, n_sub, _G_SUB_SB)
-    w_all = jnp.pad(w_all, ((0, 0), (0, 0), (0, 0), (0, 8 - _G_SUB_SB)), constant_values=jnp.uint32(0))
+    w_all = jnp.pad(
+        w_all, ((0, 0), (0, 0), (0, 0), (0, 8 - _G_SUB_SB)), constant_values=jnp.uint32(0)
+    )
     w_all = w_all.reshape(4, n_tiles, m_ch)
     w_all = jnp.pad(w_all, ((0, 0), (0, 0), (0, 8 * 128 - m_ch)), constant_values=jnp.uint32(0))
     return jnp.swapaxes(w_all, 0, 1).reshape(n_tiles, 4, 8, 128)
@@ -3153,7 +3813,9 @@ def _unpack_head_out_chosen_sb(
     b_pad = n_tiles * bg
     trimmed = out_8xm[:, :, :m_ch].reshape(n_tiles, _HEAD_CH_PAD, n_sub, 8)[:, :, :, :_G_SUB_SB]
     raw_out = trimmed[:, 0, :, :].reshape(b_pad)[:orig_B]
-    q_rk4 = jnp.moveaxis(trimmed[:, 1:5, :, :].reshape(n_tiles, 4, bg), 1, -1).reshape(b_pad, 4)[:orig_B, :]
+    q_rk4 = jnp.moveaxis(trimmed[:, 1:5, :, :].reshape(n_tiles, 4, bg), 1, -1).reshape(b_pad, 4)[
+        :orig_B, :
+    ]
     return raw_out, q_rk4
 
 
@@ -3173,7 +3835,9 @@ def _pack_dy_chosen_sb(
         dy8 = jnp.pad(dy8, ((0, b_pad - orig_B), (0, 0)), constant_values=jnp.float32(0.0))
     dy8 = dy8.reshape(n_tiles, n_sub, _G_SUB_SB, _HEAD_CH_PAD)
     dy8 = jnp.transpose(dy8, (0, 3, 1, 2))  # [n_tiles, 8, n_sub, 6]
-    dy8 = jnp.pad(dy8, ((0, 0), (0, 0), (0, 0), (0, 8 - _G_SUB_SB)), constant_values=jnp.float32(0.0))
+    dy8 = jnp.pad(
+        dy8, ((0, 0), (0, 0), (0, 0), (0, 8 - _G_SUB_SB)), constant_values=jnp.float32(0.0)
+    )
     dy8 = dy8.reshape(n_tiles, _HEAD_CH_PAD, m_ch)
     if m_pad128 > m_ch:
         dy8 = jnp.pad(dy8, ((0, 0), (0, 0), (0, m_pad128 - m_ch)), constant_values=jnp.float32(0.0))
@@ -3181,8 +3845,8 @@ def _pack_dy_chosen_sb(
 
 
 def _decode_chosen_compact_sb(
-    desc_ref,     # VMEM [4, 8, 128] u32
-    meta_buf,     # VMEM [4, 8, 128] u32 (0=fb, 1=cnt_mask, 2=idx_tile, 3=idx_sg)
+    desc_ref,  # VMEM [4, 8, 128] u32
+    meta_buf,  # VMEM [4, 8, 128] u32 (0=fb, 1=cnt_mask, 2=idx_tile, 3=idx_sg)
 ) -> None:
     """Decode ALL `<= 144` chosen actions ONCE on `(8, 128)` (128x less VPU work, ZERO scf.for!)."""
     u32 = jnp.uint32
@@ -3326,11 +3990,11 @@ def _transpose_chosen_meta_row(meta_buf, tr_buf, row_i: int) -> None:
 
 
 def _expand_chosen_subblock_sb(
-    tr_buf,       # VMEM [4, 128, 128] u32
+    tr_buf,  # VMEM [4, 128, 128] u32
     tr_off: int,  # (s & 15) * 8 in 0..120
-    wsh_buf,      # VMEM [M_ch, 128] mat_dtype
-    mask4_buf,    # VMEM [4, M_ch, 128] f32
-    r0: int,      # s * 8
+    wsh_buf,  # VMEM [M_ch, 128] mat_dtype
+    mask4_buf,  # VMEM [4, M_ch, 128] f32
+    r0: int,  # s * 8
     *,
     mat_dtype: Any,
 ) -> jax.Array:
@@ -3347,7 +4011,9 @@ def _expand_chosen_subblock_sb(
     idx_t_8 = tr_buf[2, tr_off : tr_off + 8, :]
     idx_sg_8 = tr_buf[3, tr_off : tr_off + 8, :]
 
-    m_i = ((fb_8 >> sh_amt8) & u32(1)).astype(jnp.int32) + ((cnt_8 >> cnt_shift8) & u32(0xF)).astype(jnp.int32)
+    m_i = ((fb_8 >> sh_amt8) & u32(1)).astype(jnp.int32) + (
+        (cnt_8 >> cnt_shift8) & u32(0xF)
+    ).astype(jnp.int32)
     wsh_buf[r0 : r0 + 8, :] = m_i.astype(mat_dtype)
 
     mask4_buf[0, r0 : r0 + 8, :] = ((cnt_8 >> u32(20)) & u32(1)).astype(jnp.float32)
@@ -3371,16 +4037,16 @@ def _expand_chosen_subblock_sb(
 
 
 def _edit_scorer_chosen_sb_fwd_pallas(
-    enc_sb: jax.Array,        # [n_sb, 128, W] mat_dtype (ZERO outer reshape/pad/slice/concat!)
-    desc_w4: jax.Array,       # [n_tiles, 4, 8, 128] u32
+    enc_sb: jax.Array,  # [n_sb, 128, W] mat_dtype (ZERO outer reshape/pad/slice/concat!)
+    desc_w4: jax.Array,  # [n_tiles, 4, 8, 128] u32
     w_tp: jax.Array,
     w_te: jax.Array,
     w_seat: jax.Array,
     w_glob: jax.Array,
     w_mid: jax.Array,
-    b_mid_8: jax.Array,       # [8, W] f32
-    shared_128: jax.Array,    # [128, W] mat_dtype
-    w_head_8: jax.Array,      # [8, W] mat_dtype
+    b_mid_8: jax.Array,  # [8, W] f32
+    shared_128: jax.Array,  # [128, W] mat_dtype
+    w_head_8: jax.Array,  # [8, W] mat_dtype
     *,
     n_sub: int,
     fp32_matmul: bool = False,
@@ -3388,14 +4054,18 @@ def _edit_scorer_chosen_sb_fwd_pallas(
 ) -> jax.Array:
     n_sb, s_sb, W = enc_sb.shape
     sb_tile = 2 * n_sub
-    assert s_sb == 128 and (n_sb % sb_tile == 0), f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
+    assert s_sb == 128 and (n_sb % sb_tile == 0), (
+        f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
+    )
     n_tiles = n_sb // sb_tile
     m_ch = n_sub * 8
     m_pad128 = ((m_ch + 127) // 128) * 128
     r_step = _choose_r_step_64(m_ch)
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
-        {"precision": lax.Precision.HIGHEST} if fp32_matmul else {"preferred_element_type": jnp.float32}
+        {"precision": lax.Precision.HIGHEST}
+        if fp32_matmul
+        else {"preferred_element_type": jnp.float32}
     )
 
     w_tp = w_tp.astype(mat_dtype)
@@ -3407,11 +4077,28 @@ def _edit_scorer_chosen_sb_fwd_pallas(
     w_head_8 = w_head_8.astype(mat_dtype)
 
     def _fwd_kernel(
-        enc_ref, desc_ref,
-        wtp_ref, wte_ref, wseat_ref, wglob_ref, wmid_ref, bmid_ref, sh_ref, whead_ref,
+        enc_ref,
+        desc_ref,
+        wtp_ref,
+        wte_ref,
+        wseat_ref,
+        wglob_ref,
+        wmid_ref,
+        bmid_ref,
+        sh_ref,
+        whead_ref,
         out_ref,
-        meta_buf, tr_buf, wsh_buf, mask4_buf,
-        tpri_buf, ted01_buf, ssrc_buf, glob_buf, h1_buf, h2_buf, psh_buf,
+        meta_buf,
+        tr_buf,
+        wsh_buf,
+        mask4_buf,
+        tpri_buf,
+        ted01_buf,
+        ssrc_buf,
+        glob_buf,
+        h1_buf,
+        h2_buf,
+        psh_buf,
     ):
         _decode_chosen_compact_sb(desc_ref, meta_buf)
         _transpose_chosen_meta_row(meta_buf, tr_buf, 0)
@@ -3425,7 +4112,9 @@ def _edit_scorer_chosen_sb_fwd_pallas(
                 tr_buf, (s & 15) * 8, wsh_buf, mask4_buf, r0, mat_dtype=mat_dtype
             )
             enc_s = enc_ref[2 * s : 2 * s + 2, :, :].reshape(256, W)
-            t40 = lax.dot_general(m5_40, enc_s, (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
+            t40 = lax.dot_general(m5_40, enc_s, (((1,), (0,)), ((), ())), **dot_kw).astype(
+                mat_dtype
+            )
             tpri_buf[r0 : r0 + 8, :] = t40[0:8, :]
             ted01_buf[r0 : r0 + 8, :] = t40[8:16, :]
             ted01_buf[m_ch + r0 : m_ch + r0 + 8, :] = t40[16:24, :]
@@ -3433,30 +4122,48 @@ def _edit_scorer_chosen_sb_fwd_pallas(
             glob_buf[r0 : r0 + 8, :] = t40[32:40, :]
 
         # 2. Compact [M_ch, W] / [2*M_ch, W] projections (exact BF16 rounding parity with model.py!)
-        tpri_buf[...] = lax.dot_general(tpri_buf[...], wtp_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        ted01_buf[...] = lax.dot_general(ted01_buf[...], wte_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        ssrc_buf[...] = lax.dot_general(ssrc_buf[...], wseat_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        h1_buf[...] = lax.dot_general(glob_buf[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        psh_buf[...] = lax.dot_general(wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw)
+        tpri_buf[...] = lax.dot_general(
+            tpri_buf[...], wtp_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        ted01_buf[...] = lax.dot_general(
+            ted01_buf[...], wte_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        ssrc_buf[...] = lax.dot_general(
+            ssrc_buf[...], wseat_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        h1_buf[...] = lax.dot_general(
+            glob_buf[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        psh_buf[...] = lax.dot_general(
+            wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        )
 
         # 3. Zero-spill (r_step <= 64, 128) Sum 5 terms + Layer-1 SiLU
         for r in range(0, m_ch, r_step):
             for c in range(0, W, 128):
                 a_c = (
                     h1_buf[r : r + r_step, c : c + 128].astype(jnp.float32)
-                    + tpri_buf[r : r + r_step, c : c + 128].astype(jnp.float32) * mask4_buf[0, r : r + r_step, :]
-                    + ted01_buf[r : r + r_step, c : c + 128].astype(jnp.float32) * mask4_buf[1, r : r + r_step, :]
-                    + ted01_buf[m_ch + r : m_ch + r + r_step, c : c + 128].astype(jnp.float32) * mask4_buf[2, r : r + r_step, :]
-                    + ssrc_buf[r : r + r_step, c : c + 128].astype(jnp.float32) * mask4_buf[3, r : r + r_step, :]
+                    + tpri_buf[r : r + r_step, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[0, r : r + r_step, :]
+                    + ted01_buf[r : r + r_step, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[1, r : r + r_step, :]
+                    + ted01_buf[m_ch + r : m_ch + r + r_step, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[2, r : r + r_step, :]
+                    + ssrc_buf[r : r + r_step, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[3, r : r + r_step, :]
                     + psh_buf[r : r + r_step, c : c + 128]
                 )
                 h1_buf[r : r + r_step, c : c + 128] = jax.nn.silu(a_c).astype(mat_dtype)
 
         # 4. Layer-2 pre-act residual INSIDE SiLU + pure mat_dtype Head Projection
-        tpri_buf[...] = lax.dot_general(h1_buf[...], wmid_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
+        tpri_buf[...] = lax.dot_general(
+            h1_buf[...], wmid_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
         if m_pad128 > m_ch:
             h2_buf[m_ch:m_pad128, :] = jnp.zeros((m_pad128 - m_ch, W), dtype=mat_dtype)
-        _silu_l2_fwd_all_64(tpri_buf, h1_buf, bmid_ref, h2_buf, N=m_ch, W=W, mat_dtype=mat_dtype, r_step=r_step)
+        _silu_l2_fwd_all_64(
+            tpri_buf, h1_buf, bmid_ref, h2_buf, N=m_ch, W=W, mat_dtype=mat_dtype, r_step=r_step
+        )
 
         whead_v = whead_ref[...].astype(mat_dtype)
         out_ref[...] = lax.dot_general(whead_v, h2_buf[...], (((1,), (1,)), ((), ())), **dot_kw)
@@ -3499,23 +4206,31 @@ def _edit_scorer_chosen_sb_fwd_pallas(
         interpret=interpret_arg,
         name="edit_scorer_chosen_sb_vmem_fwd",
     )(
-        enc_sb, desc_w4,
-        w_tp, w_te, w_seat, w_glob, w_mid, b_mid_8, shared_128, w_head_8,
+        enc_sb,
+        desc_w4,
+        w_tp,
+        w_te,
+        w_seat,
+        w_glob,
+        w_mid,
+        b_mid_8,
+        shared_128,
+        w_head_8,
     )
 
 
 def _edit_scorer_chosen_sb_bwd_pallas(
-    enc_sb: jax.Array,        # [n_sb, 128, W] mat_dtype (ZERO outer HBM copy!)
-    desc_w4: jax.Array,       # [n_tiles, 4, 8, 128] u32
-    dy_8xm: jax.Array,        # [n_tiles, 8, M_pad128] f32
+    enc_sb: jax.Array,  # [n_sb, 128, W] mat_dtype (ZERO outer HBM copy!)
+    desc_w4: jax.Array,  # [n_tiles, 4, 8, 128] u32
+    dy_8xm: jax.Array,  # [n_tiles, 8, M_pad128] f32
     w_tp: jax.Array,
     w_te: jax.Array,
     w_seat: jax.Array,
     w_glob: jax.Array,
     w_mid: jax.Array,
-    b_mid_8: jax.Array,       # [8, W] f32
-    shared_128: jax.Array,    # [128, W] mat_dtype
-    w_head_8: jax.Array,      # [8, W] mat_dtype
+    b_mid_8: jax.Array,  # [8, W] f32
+    shared_128: jax.Array,  # [128, W] mat_dtype
+    w_head_8: jax.Array,  # [8, W] mat_dtype
     *,
     n_sub: int,
     fp32_matmul: bool = False,
@@ -3523,14 +4238,18 @@ def _edit_scorer_chosen_sb_bwd_pallas(
 ):
     n_sb, s_sb, W = enc_sb.shape
     sb_tile = 2 * n_sub
-    assert s_sb == 128 and (n_sb % sb_tile == 0), f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
+    assert s_sb == 128 and (n_sb % sb_tile == 0), (
+        f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
+    )
     n_tiles = n_sb // sb_tile
     m_ch = n_sub * 8
     m_pad128 = ((m_ch + 127) // 128) * 128
     r_step = _choose_r_step_64(m_ch)
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
-        {"precision": lax.Precision.HIGHEST} if fp32_matmul else {"preferred_element_type": jnp.float32}
+        {"precision": lax.Precision.HIGHEST}
+        if fp32_matmul
+        else {"preferred_element_type": jnp.float32}
     )
 
     w_tp = w_tp.astype(mat_dtype)
@@ -3542,14 +4261,51 @@ def _edit_scorer_chosen_sb_bwd_pallas(
     w_head_8 = w_head_8.astype(mat_dtype)
 
     def _bwd_kernel(
-        enc_ref, desc_ref, dy_ref,
-        wtp_ref, wte_ref, wseat_ref, wglob_ref, wmid_ref, bmid_ref, sh_ref, whead_ref,
+        enc_ref,
+        desc_ref,
+        dy_ref,
+        wtp_ref,
+        wte_ref,
+        wseat_ref,
+        wglob_ref,
+        wmid_ref,
+        bmid_ref,
+        sh_ref,
+        whead_ref,
         denc_out,
-        dwtp_out, dwte_out, dwseat_out, dwglob_out, dwmid_out, dbmid_out, dsh_out, dwhead_out,
-        dwtp_acc, dwte_acc, dwseat_acc, dwglob_acc, dwmid_acc, dbmid_acc, dsh_acc, dwhead_acc,
-        meta_buf, tr_buf, m5_buf, wsh_buf, mask4_buf,
-        tpri_buf, ted01_buf, ssrc_buf, glob_buf,
-        a_buf, h1_buf, mid_buf, h2_buf, dv_f_buf, dh1_f_buf, dtpri_buf, dted01_buf,
+        dwtp_out,
+        dwte_out,
+        dwseat_out,
+        dwglob_out,
+        dwmid_out,
+        dbmid_out,
+        dsh_out,
+        dwhead_out,
+        dwtp_acc,
+        dwte_acc,
+        dwseat_acc,
+        dwglob_acc,
+        dwmid_acc,
+        dbmid_acc,
+        dsh_acc,
+        dwhead_acc,
+        meta_buf,
+        tr_buf,
+        m5_buf,
+        wsh_buf,
+        mask4_buf,
+        tpri_buf,
+        ted01_buf,
+        ssrc_buf,
+        glob_buf,
+        a_buf,
+        h1_buf,
+        mid_buf,
+        h2_buf,
+        dv_f_buf,
+        dh1_f_buf,
+        dtpri_buf,
+        dted01_buf,
     ):
         bi = pl.program_id(0)
 
@@ -3578,7 +4334,9 @@ def _edit_scorer_chosen_sb_bwd_pallas(
             )
             m5_buf[s, :, :] = m5_40
             enc_s = enc_ref[2 * s : 2 * s + 2, :, :].reshape(256, W)
-            t40 = lax.dot_general(m5_40, enc_s, (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
+            t40 = lax.dot_general(m5_40, enc_s, (((1,), (0,)), ((), ())), **dot_kw).astype(
+                mat_dtype
+            )
             tpri_buf[r0 : r0 + 8, :] = t40[0:8, :]
             ted01_buf[r0 : r0 + 8, :] = t40[8:16, :]
             ted01_buf[m_ch + r0 : m_ch + r0 + 8, :] = t40[16:24, :]
@@ -3586,20 +4344,34 @@ def _edit_scorer_chosen_sb_bwd_pallas(
             glob_buf[r0 : r0 + 8, :] = t40[32:40, :]
 
         # Store projections in temporary scratch (tpri/ted01/ssrc/glob preserved for Step 4 dW!)
-        mid_buf[...] = lax.dot_general(tpri_buf[...], wtp_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dted01_buf[...] = lax.dot_general(ted01_buf[...], wte_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dtpri_buf[...] = lax.dot_general(ssrc_buf[...], wseat_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        h1_buf[...] = lax.dot_general(glob_buf[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dh1_f_buf[...] = lax.dot_general(wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw)
+        mid_buf[...] = lax.dot_general(
+            tpri_buf[...], wtp_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dted01_buf[...] = lax.dot_general(
+            ted01_buf[...], wte_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dtpri_buf[...] = lax.dot_general(
+            ssrc_buf[...], wseat_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        h1_buf[...] = lax.dot_general(
+            glob_buf[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dh1_f_buf[...] = lax.dot_general(
+            wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        )
 
         for r in range(0, m_ch, r_step):
             for c in range(0, W, 128):
                 a_c = (
                     h1_buf[r : r + r_step, c : c + 128].astype(jnp.float32)
-                    + mid_buf[r : r + r_step, c : c + 128].astype(jnp.float32) * mask4_buf[0, r : r + r_step, :]
-                    + dted01_buf[r : r + r_step, c : c + 128].astype(jnp.float32) * mask4_buf[1, r : r + r_step, :]
-                    + dted01_buf[m_ch + r : m_ch + r + r_step, c : c + 128].astype(jnp.float32) * mask4_buf[2, r : r + r_step, :]
-                    + dtpri_buf[r : r + r_step, c : c + 128].astype(jnp.float32) * mask4_buf[3, r : r + r_step, :]
+                    + mid_buf[r : r + r_step, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[0, r : r + r_step, :]
+                    + dted01_buf[r : r + r_step, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[1, r : r + r_step, :]
+                    + dted01_buf[m_ch + r : m_ch + r + r_step, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[2, r : r + r_step, :]
+                    + dtpri_buf[r : r + r_step, c : c + 128].astype(jnp.float32)
+                    * mask4_buf[3, r : r + r_step, :]
                     + dh1_f_buf[r : r + r_step, c : c + 128]
                 )
                 sig_a = jax.nn.sigmoid(a_c)
@@ -3612,7 +4384,15 @@ def _edit_scorer_chosen_sb_bwd_pallas(
         if m_pad128 > m_ch:
             h2_buf[m_ch:m_pad128, :] = jnp.zeros((m_pad128 - m_ch, W), dtype=mat_dtype)
         _silu_l2_fwd_all_64(
-            mid_buf, h1_buf, bmid_ref, h2_buf, N=m_ch, W=W, mat_dtype=mat_dtype, dsilu_out_ref=dh1_f_buf, r_step=r_step
+            mid_buf,
+            h1_buf,
+            bmid_ref,
+            h2_buf,
+            N=m_ch,
+            W=W,
+            mat_dtype=mat_dtype,
+            dsilu_out_ref=dh1_f_buf,
+            r_step=r_step,
         )
 
         # 2. Backprop Head & Layer-2 SiLU
@@ -3637,13 +4417,23 @@ def _edit_scorer_chosen_sb_bwd_pallas(
         # Buffer mapping: mid_buf=da_m, h1_buf=dp_pri, dted01_buf=dp_ed01, dtpri_buf=dp_src
         for r in range(0, m_ch, r_step):
             for c in range(0, W, 128):
-                dh1_c = dh1_f_buf[r : r + r_step, c : c + 128] + dv_f_buf[r : r + r_step, c : c + 128]
+                dh1_c = (
+                    dh1_f_buf[r : r + r_step, c : c + 128] + dv_f_buf[r : r + r_step, c : c + 128]
+                )
                 da_c = dh1_c * a_buf[r : r + r_step, c : c + 128]
                 mid_buf[r : r + r_step, c : c + 128] = da_c.astype(mat_dtype)
-                h1_buf[r : r + r_step, c : c + 128] = (da_c * mask4_buf[0, r : r + r_step, :]).astype(mat_dtype)
-                dted01_buf[r : r + r_step, c : c + 128] = (da_c * mask4_buf[1, r : r + r_step, :]).astype(mat_dtype)
-                dted01_buf[m_ch + r : m_ch + r + r_step, c : c + 128] = (da_c * mask4_buf[2, r : r + r_step, :]).astype(mat_dtype)
-                dtpri_buf[r : r + r_step, c : c + 128] = (da_c * mask4_buf[3, r : r + r_step, :]).astype(mat_dtype)
+                h1_buf[r : r + r_step, c : c + 128] = (
+                    da_c * mask4_buf[0, r : r + r_step, :]
+                ).astype(mat_dtype)
+                dted01_buf[r : r + r_step, c : c + 128] = (
+                    da_c * mask4_buf[1, r : r + r_step, :]
+                ).astype(mat_dtype)
+                dted01_buf[m_ch + r : m_ch + r + r_step, c : c + 128] = (
+                    da_c * mask4_buf[2, r : r + r_step, :]
+                ).astype(mat_dtype)
+                dtpri_buf[r : r + r_step, c : c + 128] = (
+                    da_c * mask4_buf[3, r : r + r_step, :]
+                ).astype(mat_dtype)
 
         # 4. Backprop Projections + Shared Table
         dsh_acc[...] = dsh_acc[...] + lax.dot_general(
@@ -3663,10 +4453,18 @@ def _edit_scorer_chosen_sb_bwd_pallas(
         )
 
         # Compute d_ssrc BEFORE overwriting dtpri_buf (which currently holds dp_src!)
-        ssrc_buf[...] = lax.dot_general(dtpri_buf[...], wseat_ref[...], (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dtpri_buf[...] = lax.dot_general(h1_buf[...], wtp_ref[...], (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
-        dted01_buf[...] = lax.dot_general(dted01_buf[...], wte_ref[...], (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
-        glob_buf[...] = lax.dot_general(mid_buf[...], wglob_ref[...], (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
+        ssrc_buf[...] = lax.dot_general(
+            dtpri_buf[...], wseat_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dtpri_buf[...] = lax.dot_general(
+            h1_buf[...], wtp_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        dted01_buf[...] = lax.dot_general(
+            dted01_buf[...], wte_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
+        glob_buf[...] = lax.dot_general(
+            mid_buf[...], wglob_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+        ).astype(mat_dtype)
 
         # 5. Python-unrolled unified [256, 40] @ [40, W] MXU Scatter-Add directly into denc_out!
         for s in range(n_sub):
@@ -3773,8 +4571,17 @@ def _edit_scorer_chosen_sb_bwd_pallas(
         interpret=interpret_arg,
         name="edit_scorer_chosen_sb_vmem_bwd",
     )(
-        enc_sb, desc_w4, dy_8xm,
-        w_tp, w_te, w_seat, w_glob, w_mid, b_mid_8, shared_128, w_head_8,
+        enc_sb,
+        desc_w4,
+        dy_8xm,
+        w_tp,
+        w_te,
+        w_seat,
+        w_glob,
+        w_mid,
+        b_mid_8,
+        shared_128,
+        w_head_8,
     )
 
 
@@ -3784,7 +4591,7 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
 
     @jax.custom_vjp
     def _core_op(
-        enc_sb: jax.Array,          # [n_sb, 128, W] (ZERO outer reshape/pad/slice/concat!)
+        enc_sb: jax.Array,  # [n_sb, 128, W] (ZERO outer reshape/pad/slice/concat!)
         chosen_desc_2d: jax.Array,  # [orig_B, 16] i8
         w_tp: jax.Array,
         w_te: jax.Array,
@@ -3802,13 +4609,23 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
         desc_w4 = _pack_desc_chosen_sb(chosen_desc_2d, n_tiles, n_sub=n_sub)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
-        sh_128 = jnp.pad(shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0)
+        sh_128 = jnp.pad(
+            shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
+        )
         out_8 = _edit_scorer_chosen_sb_fwd_pallas(
-            enc_m, desc_w4,
-            w_tp.astype(mat_dtype), w_te.astype(mat_dtype),
-            w_seat.astype(mat_dtype), w_glob.astype(mat_dtype),
-            w_mid.astype(mat_dtype), b_mid_8, sh_128, w_head_8.astype(mat_dtype),
-            n_sub=n_sub, fp32_matmul=fp32_matmul, interpret=interpret,
+            enc_m,
+            desc_w4,
+            w_tp.astype(mat_dtype),
+            w_te.astype(mat_dtype),
+            w_seat.astype(mat_dtype),
+            w_glob.astype(mat_dtype),
+            w_mid.astype(mat_dtype),
+            b_mid_8,
+            sh_128,
+            w_head_8.astype(mat_dtype),
+            n_sub=n_sub,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         return _unpack_head_out_chosen_sb(out_8, orig_B, n_sub=n_sub)
 
@@ -3825,28 +4642,56 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
         w_seat_m = w_seat.astype(mat_dtype)
         w_glob_m = w_glob.astype(mat_dtype)
         w_mid_m = w_mid.astype(mat_dtype)
-        sh_128 = jnp.pad(shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0)
+        sh_128 = jnp.pad(
+            shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
+        )
         wh_m = w_head_8.astype(mat_dtype)
         out_8 = _edit_scorer_chosen_sb_fwd_pallas(
-            enc_m, desc_w4,
-            w_tp_m, w_te_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_128, wh_m,
-            n_sub=n_sub, fp32_matmul=fp32_matmul, interpret=interpret,
+            enc_m,
+            desc_w4,
+            w_tp_m,
+            w_te_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
+            n_sub=n_sub,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         dt_carriers = tuple(
             jnp.empty((0,), dtype=a.dtype)
             for a in (enc_sb, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
         )
         res = (
-            enc_m, desc_w4,
-            w_tp_m, w_te_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_128, wh_m,
+            enc_m,
+            desc_w4,
+            w_tp_m,
+            w_te_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
             dt_carriers,
         )
         return _unpack_head_out_chosen_sb(out_8, orig_B, n_sub=n_sub), res
 
     def _bwd(res, g_outs):
         (
-            enc_m, desc_w4,
-            w_tp_m, w_te_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_128, wh_m,
+            enc_m,
+            desc_w4,
+            w_tp_m,
+            w_te_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
             dt_carriers,
         ) = res
         d_raw_out, d_q_rk4 = g_outs
@@ -3855,15 +4700,37 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
         dy_8 = _pack_dy_chosen_sb(d_raw_out, d_q_rk4, n_tiles, n_sub=n_sub)
         (
             d_enc_sb,
-            dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid_8, d_sh128, dw_head8,
+            dw_tp,
+            dw_te,
+            dw_seat,
+            dw_glob,
+            dw_mid,
+            db_mid_8,
+            d_sh128,
+            dw_head8,
         ) = _edit_scorer_chosen_sb_bwd_pallas(
-            enc_m, desc_w4, dy_8,
-            w_tp_m, w_te_m, w_seat_m, w_glob_m, w_mid_m, b_mid_8, sh_128, wh_m,
-            n_sub=n_sub, fp32_matmul=fp32_matmul, interpret=interpret,
+            enc_m,
+            desc_w4,
+            dy_8,
+            w_tp_m,
+            w_te_m,
+            w_seat_m,
+            w_glob_m,
+            w_mid_m,
+            b_mid_8,
+            sh_128,
+            wh_m,
+            n_sub=n_sub,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
         )
         db_mid = jnp.sum(db_mid_8, axis=0)
         d_sh40 = d_sh128[:_SHARED_PAD, :]
-        d_enc_out = d_enc_sb if d_enc_sb.dtype == dt_carriers[0].dtype else d_enc_sb.astype(dt_carriers[0].dtype)
+        d_enc_out = (
+            d_enc_sb
+            if d_enc_sb.dtype == dt_carriers[0].dtype
+            else d_enc_sb.astype(dt_carriers[0].dtype)
+        )
         raw_w_grads = (dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid, d_sh40, dw_head8)
         typed_w = tuple(g.astype(c.dtype) for g, c in zip(raw_w_grads, dt_carriers[1:]))
         return (d_enc_out, None, *typed_w)
@@ -3897,7 +4764,7 @@ def _get_chosen_sb_core_op(*, fp32_matmul: bool, interpret: bool, n_sub: int):
 def edit_scorer_chosen_vmem(
     params: ParamsDict,
     cfg: V72ModelConfig,
-    encoded: jax.Array | None = None, # [B, 39, W] bf16/f32 (optional when enc_sb given)
+    encoded: jax.Array | None = None,  # [B, 39, W] bf16/f32 (optional when enc_sb given)
     chosen_desc_i8: jax.Array | None = None,  # [B, 16] or [B, 1, 16] i8
     *,
     u4: jax.Array | None = None,
@@ -3907,8 +4774,9 @@ def edit_scorer_chosen_vmem(
     keepdims: bool = False,
     fp32_matmul: bool = False,
     interpret: bool = False,
-    enc_sb: jax.Array | None = None,  # [n_sb, 128, W] 3-game packed backbone output (ZERO HBM copy!)
-    orig_B: int | None = None,        # Original unpadded batch size B <= n_sb * 3
+    enc_sb: jax.Array
+    | None = None,  # [n_sb, 128, W] 3-game packed backbone output (ZERO HBM copy!)
+    orig_B: int | None = None,  # Original unpadded batch size B <= n_sb * 3
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Wave-8.5C SOL VMEM Chosen-Action EditScorer (drop-in for `edit_scorer_chosen_forward`).
 
@@ -3941,7 +4809,9 @@ def edit_scorer_chosen_vmem(
         n_sb_in = int(enc_sb.shape[0])
         assert n_sb_in % 2 == 0, f"enc_sb requires even n_sb, got {enc_sb.shape}"
         n_sub = _choose_n_sub_6g_chosen(n_sb_in)
-        core_sb_op = _get_chosen_sb_core_op(fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub)
+        core_sb_op = _get_chosen_sb_core_op(
+            fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub
+        )
         raw_out, q_rk4_raw = core_sb_op(
             enc_sb,
             desc_2d,
@@ -4004,8 +4874,12 @@ def make_edit_scorer_vmem_ops(
 ) -> dict[str, Any]:
     """Factory returning `dispatch.py`-ready Wave-8 Option-A VMEM EditScorer operators."""
     return {
-        "edit_scorer_all_k": partial(edit_scorer_all_k_vmem, interpret=interpret, fp32_matmul=fp32_matmul),
-        "edit_scorer_chosen": partial(edit_scorer_chosen_vmem, interpret=interpret, fp32_matmul=fp32_matmul),
+        "edit_scorer_all_k": partial(
+            edit_scorer_all_k_vmem, interpret=interpret, fp32_matmul=fp32_matmul
+        ),
+        "edit_scorer_chosen": partial(
+            edit_scorer_chosen_vmem, interpret=interpret, fp32_matmul=fp32_matmul
+        ),
     }
 
 

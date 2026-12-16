@@ -8,9 +8,7 @@
 
 namespace hydra3::v71::kernels {
 
-// ---------------------------------------------------------------------------
 // 1. RMSNorm (weighted or parameter-free) & Exact erff GELU & QK-RMSNorm
-// ---------------------------------------------------------------------------
 struct RmsNormConfig {
     int rows = 0;
     int width = 0;
@@ -98,9 +96,7 @@ void launch_v71_qk_rmsnorm_bwd(
     cudaStream_t s
 );
 
-// ---------------------------------------------------------------------------
 // 2. FP32 Flash SDPA (T=39) + Post-SDPA Elementwise G1 + Health Diagnostics
-// ---------------------------------------------------------------------------
 struct AttnG1Config {
     int batch = 0;
     int seq_len = 39;
@@ -134,9 +130,7 @@ struct AttnG1BwdViews {
 void launch_v71_attn_g1_fwd(const AttnG1Config& cfg, const AttnG1FwdViews& v, cudaStream_t s);
 void launch_v71_attn_g1_bwd(const AttnG1Config& cfg, const AttnG1BwdViews& v, cudaStream_t s);
 
-// ---------------------------------------------------------------------------
 // 3. 1-Pass Online-Softmax FlashAttnRes Fwd + Atomic-Free Exact-Pull Bwd
-// ---------------------------------------------------------------------------
 struct SublayerAttnResConfig {
     int rows = 0;  // B * T
     int width = 0;
@@ -198,9 +192,7 @@ void launch_v71_sublayer_attnres_pull_bwd(
     cudaStream_t s
 );
 
-// ---------------------------------------------------------------------------
 // 4. Cleaned v7.1 Edit Scorer + Gemma-2 Logit Soft-Cap (C=18)
-// ---------------------------------------------------------------------------
 struct ScorerEditV71Config {
     int batch = 0;
     int total_cands = 0;
@@ -287,9 +279,7 @@ void launch_v71_scorer_dot_softcap_bwd(
     cudaStream_t s
 );
 
-// ---------------------------------------------------------------------------
 // 5. PMA-4 + FP32 SimBaV2 + Weighted HL-Gauss Critic + C1 Privileged Residual
-// ---------------------------------------------------------------------------
 struct Pma4Config {
     int batch = 0;
     int seq_len = 39;
@@ -399,9 +389,7 @@ void launch_v71_hl_gauss_loss_bwd(
     cudaStream_t s
 );
 
-// ---------------------------------------------------------------------------
 // 6. Separate-Bilinear MEAN-Reduced Belief Heads (B1, B2a, B2b, B3)
-// ---------------------------------------------------------------------------
 struct BeliefV71Config {
     int batch = 0;
     int rank = 128;
@@ -471,9 +459,7 @@ void launch_v71_belief_loss_bwd(
     cudaStream_t s
 );
 
-// ---------------------------------------------------------------------------
 // 7. Pure-FP32 Cautious-AdamW + Fair Cast SR & MuonClip/Pion
-// ---------------------------------------------------------------------------
 struct CautiousAdamWConfig {
     std::size_t total_numel = 0U;
     std::uint32_t step = 1U;

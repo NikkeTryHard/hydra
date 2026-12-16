@@ -144,14 +144,25 @@ class V72ModelConfig:
             "14m": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
             "mvp": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
             "14m_rec": {
-                "width": 384, "depth": 6, "heads": 6, "ff_dim": 1024,
-                "rec_core_start": 2, "rec_core_len": 3, "rec_loops": 2,
+                "width": 384,
+                "depth": 6,
+                "heads": 6,
+                "ff_dim": 1024,
+                "rec_core_start": 2,
+                "rec_core_len": 3,
+                "rec_loops": 2,
             },
             "18m": {"width": 384, "depth": 8, "heads": 6, "ff_dim": 1024},
             "21m": {"width": 512, "depth": 6, "heads": 8, "ff_dim": 1024},
             "27m": {"width": 512, "depth": 8, "heads": 8, "ff_dim": 1024},
             "54m": {"width": 640, "depth": 10, "heads": 10, "ff_dim": 1280},
-            "fast12m": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024, "enable_attn_res": False},
+            "fast12m": {
+                "width": 384,
+                "depth": 6,
+                "heads": 6,
+                "ff_dim": 1024,
+                "enable_attn_res": False,
+            },
         }
         if name not in presets:
             raise ValueError(f"Unknown v7.2 preset {name!r}; valid={sorted(presets)}")
@@ -204,7 +215,9 @@ def detect_tpu_kernel_config(backend: KernelBackend = "xla") -> TpuKernelConfig:
     info = pltpu.get_tpu_info()
     gen = int(getattr(info, "generation", 5))
     mxu_dim = 256 if gen >= 6 else 128
-    vmem_bytes = int(getattr(info, "vmem_capacity_bytes", 128 * 1024 * 1024 if gen >= 6 else 32 * 1024 * 1024))
+    vmem_bytes = int(
+        getattr(info, "vmem_capacity_bytes", 128 * 1024 * 1024 if gen >= 6 else 32 * 1024 * 1024)
+    )
     sc = getattr(info, "sparse_core", None)
     has_sc = sc is not None
     return TpuKernelConfig(
@@ -240,7 +253,9 @@ class V72RlConfig:
     hyperball_lr_scale: float = 0.2
     actor_lr: float = 1.0e-4
     critic_lr: float = 1.0e-4
-    critic_lr_exp: float = 0.0  # 0.0 => legacy schedule; 0.5 => VRPO v2 two-timescale (actor_ratio^0.5)
+    critic_lr_exp: float = (
+        0.0  # 0.0 => legacy schedule; 0.5 => VRPO v2 two-timescale (actor_ratio^0.5)
+    )
     lr_min_ratio: float = 0.25
     lr_warmup_gens: int = 40
     critic_warmup_gens: int = 15
@@ -255,19 +270,21 @@ class V72RlConfig:
     adam_beta2: float = 0.95
     adam_eps: float = 1.0e-8
     actor_anchor_wd: float = 0.0  # Pure Zero-RL anchor decay (--from-scratch => 0.0)
-    region_b_wd: float = 0.01     # Decoupled Actor Region-B / full-AdamW WD (--adam-wd)
+    region_b_wd: float = 0.01  # Decoupled Actor Region-B / full-AdamW WD (--adam-wd)
     critic_wd: float = 0.03
     max_grad_norm: float = 0.5
 
     # PPO / Coupled-Clipping DR / VRPO
     ppo_epochs: int = 2
-    critic_epochs: int = 0           # 0 => match ppo_epochs; >0 => independent critic epoch count (CUDA parity)
+    critic_epochs: int = (
+        0  # 0 => match ppo_epochs; >0 => independent critic epoch count (CUDA parity)
+    )
     num_minibatches: int = 2
     rollout_accum_gens: int = 1
-    actor_accum_gens: int = 1        # >1 => accumulate exact 1-step on-policy actor grads across K gens
+    actor_accum_gens: int = 1  # >1 => accumulate exact 1-step on-policy actor grads across K gens
     clip_lo: float = 0.20
     clip_hi: float = 0.28
-    decay_clip: bool = False     # VRPO v2 decaying clip proportional to actor_lr / base_actor_lr
+    decay_clip: bool = False  # VRPO v2 decaying clip proportional to actor_lr / base_actor_lr
     dual_clip: float = 2.0
     adv_clip: float = 5.0
     adv_fixed_scale: float = 0.0  # >0.0 (e.g. 0.24) => divide adv_td & a_q by fixed physical scale
@@ -290,11 +307,15 @@ class V72RlConfig:
     gae_lambda: float = 0.95
     use_q_boost: bool = True
     score_shaping_weight: float = 0.0
-    crn_group: int = 1               # 1 = independent games; 4 = 4-lane CRN quads with exact LOO subtraction
-    crn_loo_shrink: bool = True      # True = optimal clipped cov/var shrinkage in [0, 1]; False = exact 1.0 LOO
-    use_vgrp: bool = False           # Stationary kyoku-end V_GRP bootstrap for GAE & leak-free kyoku forks
-    vgrp_ckpt: str = ""              # Optional path to H3GRP1 binary (e.g. v7/v7.1/assets/grp_v71.bin)
-    vgrp_blend: float = 1.0          # Blend weight for kyoku-end V_GRP (1.0 = full stationary kyoku truncation)
+    crn_group: int = 1  # 1 = independent games; 4 = 4-lane CRN quads with exact LOO subtraction
+    crn_loo_shrink: bool = (
+        True  # True = optimal clipped cov/var shrinkage in [0, 1]; False = exact 1.0 LOO
+    )
+    use_vgrp: bool = False  # Stationary kyoku-end V_GRP bootstrap for GAE & leak-free kyoku forks
+    vgrp_ckpt: str = ""  # Optional path to H3GRP1 binary (e.g. v7/v7.1/assets/grp_v71.bin)
+    vgrp_blend: float = (
+        1.0  # Blend weight for kyoku-end V_GRP (1.0 = full stationary kyoku truncation)
+    )
 
     # Auxiliary & PrivQCritic loss weights
     b1_weight: float = 0.10
@@ -311,27 +332,33 @@ class V72RlConfig:
 
     # EMA
     ema_beta: float = 0.995
-    eval_ema_beta: float = 0.0   # >0.0 (e.g. 0.996) => decoupled slow eval/checkpoint EMA
+    eval_ema_beta: float = 0.0  # >0.0 (e.g. 0.996) => decoupled slow eval/checkpoint EMA
     privq_ema_beta: float = 0.95
     ref_reset_every: int = 0
 
     # Post-Round-2.5 Production Features (Replay, Frozen League, CRN Forks, G1-TV)
-    critic_replay_gens: int = 0      # 0 = off; 4..8 = on-HBM shuffled critic replay ring
-    critic_replay_passes: int = 0    # 0 = off; 3 = replay passes per gen
-    frozen_league_frac: float = 0.0  # 0.0 = pure self-play; 0.25 = 1/4 frozen opponent seat (Commit-A)
-    league_table_mix: tuple[float, float, float, float] | None = None  # (4x-self, 3v1, 2v2, 1v3) hanchan mix
-    league_rotate_gens: int = 16     # Gens between PFSP cohort opponent slot draws (drains at term_done)
-    fork_max_count: int = 0          # 0 = off; 256 = rollout-wide cross-kyoku CRN paired forks (Commit-B+E)
-    fork_horizon: int = 16           # Continuation steps per fork branch
-    fork_waves: int = 8              # Number of rollout waves across horizon to sample fork roots
-    tv_critic_slots: int = 0         # 0 = off; 4 = G1-TV pending snapshots/lane (1 unif + 3 priority)
-    tv_critic_cap: int = 16384       # Verified terminal ring capacity in host RAM
-    tv_batch_size: int = 2048        # Fixed TV microbatch size, strictly decoupled from pack_steps!
-    tv_min_fill: int = 2048          # Fixed TV activation threshold, strictly decoupled from pack_steps!
-    tv_critic_weight: float = 0.25   # Co-accumulated gradient weight before optimizer
-    tv_critic_passes: int = 1        # Co-accumulated microbatches per critic minibatch
-    tv_p_calib: float = 0.0075       # Held-out (g&7)==0 constant-p horizon-independent Bernoulli rate
-    tv_c_train: float = 0.004        # Training stratified Bernoulli base rate p_t = min(1, c_tv * w_t)
+    critic_replay_gens: int = 0  # 0 = off; 4..8 = on-HBM shuffled critic replay ring
+    critic_replay_passes: int = 0  # 0 = off; 3 = replay passes per gen
+    frozen_league_frac: float = (
+        0.0  # 0.0 = pure self-play; 0.25 = 1/4 frozen opponent seat (Commit-A)
+    )
+    league_table_mix: tuple[float, float, float, float] | None = (
+        None  # (4x-self, 3v1, 2v2, 1v3) hanchan mix
+    )
+    league_rotate_gens: int = (
+        16  # Gens between PFSP cohort opponent slot draws (drains at term_done)
+    )
+    fork_max_count: int = 0  # 0 = off; 256 = rollout-wide cross-kyoku CRN paired forks (Commit-B+E)
+    fork_horizon: int = 16  # Continuation steps per fork branch
+    fork_waves: int = 8  # Number of rollout waves across horizon to sample fork roots
+    tv_critic_slots: int = 0  # 0 = off; 4 = G1-TV pending snapshots/lane (1 unif + 3 priority)
+    tv_critic_cap: int = 16384  # Verified terminal ring capacity in host RAM
+    tv_batch_size: int = 2048  # Fixed TV microbatch size, strictly decoupled from pack_steps!
+    tv_min_fill: int = 2048  # Fixed TV activation threshold, strictly decoupled from pack_steps!
+    tv_critic_weight: float = 0.25  # Co-accumulated gradient weight before optimizer
+    tv_critic_passes: int = 1  # Co-accumulated microbatches per critic minibatch
+    tv_p_calib: float = 0.0075  # Held-out (g&7)==0 constant-p horizon-independent Bernoulli rate
+    tv_c_train: float = 0.004  # Training stratified Bernoulli base rate p_t = min(1, c_tv * w_t)
 
     # Wave-9 Algorithmic Breakthrough Pack (VR-1 Core + Bet #1 4D Δp Fork + Ataraxos §2.3/§2.4)
     privq_factorization_a: bool = False
@@ -351,7 +378,9 @@ class V72RlConfig:
     schedule_mode: str = "cosine"  # "cosine" or "powerlaw"
     lr_power: float = 0.5
     kl_unif_power: float = 0.3
-    adv_spread_filter_q: float = 0.0  # 0.0 => disabled; e.g. 0.50 => mask bottom 50% S_spread in l_pg ONLY
+    adv_spread_filter_q: float = (
+        0.0  # 0.0 => disabled; e.g. 0.50 => mask bottom 50% S_spread in l_pg ONLY
+    )
     adv_spread_filter_floor: float = 0.0  # weight floor for masked states (0.0 or 0.1)
     adv_spread_min: float = 0.0
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import signal
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from pathlib import Path
 
 def _ssh_read(host: str, remote_path: str) -> str:
     res = subprocess.run(
-        ["ssh", host, f"cat {remote_path} 2>/dev/null || true"],
+        ["ssh", host, f"cat {shlex.quote(remote_path)} 2>/dev/null || true"],
         capture_output=True,
         text=True,
         check=False,
@@ -34,7 +35,7 @@ def _ssh_ls_dirs(host: str, remote_session_dir: str) -> list[str]:
         [
             "ssh",
             host,
-            f"find {remote_session_dir} -mindepth 1 -maxdepth 1 -type d -printf '%f\\n' 2>/dev/null | sort",
+            f"find {shlex.quote(remote_session_dir)} -mindepth 1 -maxdepth 1 -type d -printf '%f\\n' 2>/dev/null | sort",
         ],
         capture_output=True,
         text=True,
@@ -118,12 +119,34 @@ def main() -> int:
     def _job_alive() -> bool:
         if not args.slurm_job_id:
             return True
-        res = subprocess.run(
-            ["ssh", args.remote_host, f"squeue -h -j {args.slurm_job_id} 2>/dev/null | wc -l"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            res = subprocess.run(
+                [
+                    "ssh",
+                    args.remote_host,
+                    f"squeue -h -j {shlex.quote(args.slurm_job_id)} 2>/dev/null | wc -l",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(
+                f"[mirror-session] warning: transient SSH error checking job {args.slurm_job_id}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return True
+        if res.returncode != 0:
+            err = (res.stderr or "").strip()[:200]
+            print(
+                f"[mirror-session] warning: SSH squeue failed (rc={res.returncode}: {err}); "
+                "treating job as alive and retrying next poll.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return True
         try:
             return int(res.stdout.strip() or "0") > 0
         except ValueError:
@@ -220,7 +243,7 @@ def main() -> int:
                 break
             time.sleep(max(10.0, args.sync_interval))
     finally:
-        for rid, proc in children.items():
+        for proc in children.values():
             if proc.poll() is None:
                 proc.terminate()
                 try:

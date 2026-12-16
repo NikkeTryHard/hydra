@@ -526,6 +526,42 @@ TEST(V71Phase6Rtx5070, TwelveTierRolloutGraphMatchesEagerExactAndFallbacks) {
             EXPECT_LT(max_abs_diff(actor_v4_3a, big_v4_h), 1.0e-4F) << tag;
         }
 
+        // Requesting belief outputs must fall back to eager so b1/b2a/b2b are never dropped.
+        {
+            const std::size_t n_b1 = sz(actor_hb3a.batch) * 34U * 4U;
+            const std::size_t n_b2a = sz(actor_hb3a.batch) * 3U;
+            const std::size_t n_b2b = sz(actor_hb3a.batch) * 3U * 34U;
+            Df ref_log(sz(actor_hb3a.cand_cap)), ref_b1(n_b1), ref_b2a(n_b2a), ref_b2b(n_b2b);
+            Df gr_log(sz(actor_hb3a.cand_cap)), gr_b1(n_b1), gr_b2a(n_b2a), gr_b2b(n_b2b);
+            runner.forward(
+                actor_params,
+                actor_ref_ws,
+                actor_gb3a.in,
+                {ref_log, nullptr, nullptr, nullptr, ref_b1, ref_b2a, ref_b2b},
+                nullptr
+            );
+            sync_gpu();
+            graph_runner.forward(
+                runner,
+                actor_params,
+                shared_ws,
+                actor_gb3a.in,
+                {gr_log, nullptr, nullptr, nullptr, gr_b1, gr_b2a, gr_b2b},
+                stream.get()
+            );
+            stream.sync();
+            EXPECT_EQ(graph_runner.stats().eager_fallbacks, 3ULL) << tag;
+            const Vf rb1 = d2h<float>(ref_b1, n_b1);
+            const Vf rb2a = d2h<float>(ref_b2a, n_b2a);
+            const Vf rb2b = d2h<float>(ref_b2b, n_b2b);
+            EXPECT_GT(max_abs_value(rb1), 1.0e-5F) << tag;
+            EXPECT_GT(max_abs_value(rb2a), 1.0e-5F) << tag;
+            EXPECT_GT(max_abs_value(rb2b), 1.0e-5F) << tag;
+            EXPECT_LT(max_abs_diff(rb1, d2h<float>(gr_b1, n_b1)), 1.0e-5F) << tag;
+            EXPECT_LT(max_abs_diff(rb2a, d2h<float>(gr_b2a, n_b2a)), 1.0e-5F) << tag;
+            EXPECT_LT(max_abs_diff(rb2b, d2h<float>(gr_b2b, n_b2b)), 1.0e-5F) << tag;
+        }
+
         stream.sync();
     }
 }

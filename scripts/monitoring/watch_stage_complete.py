@@ -2,7 +2,7 @@
 """Event-driven local-mirror stage completion watcher for ACES training runs.
 
 Watches the locally mirrored `metrics.jsonl` and `cluster_telemetry.jsonl` (populated
-by `aces_clearml_bridge.py`) and exits cleanly with JSON status as soon as either:
+by `remote_clearml_bridge.py`) and exits cleanly with JSON status as soon as either:
   - A `bc_done` / `ppo_done` event is observed at or past `--target-step` / `--target-gen`,
   - `opt_step >= --target-step` (BC) or `generation >= --target-gen` (PPO) is reached AND
     the remote `train.pid` exits (`pid_alive == 0`) or a `bc_done`/`ppo_done` record appears, OR
@@ -163,7 +163,7 @@ def main() -> int:
                         flush=True,
                     )
                     return 0
-            if args.target_gen > 0 and cur_gen >= args.target_gen:
+            if args.target_gen > 0 and cur_gen >= args.target_gen and dead_streak >= 2:
                 print(
                     json.dumps(
                         {

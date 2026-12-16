@@ -25,7 +25,7 @@ bool should_use_qkv_fp8(const ModelConfig& cfg, bool run_fp8) noexcept {
         return false;
     }
     if (!cfg.gated_attn && cfg.heads == 4 && cfg.head_dim() == 32) {
-        return true;
+        return kernels::sm120a_ffn_fused_available();
     }
     return cfg.heads == 8 && cfg.head_dim() == 64 && (!cfg.gated_attn || cfg.attn_res) &&
         kernels::sm120a_ffn_fused_available();

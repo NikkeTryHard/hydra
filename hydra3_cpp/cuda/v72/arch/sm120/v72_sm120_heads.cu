@@ -63,10 +63,8 @@ __device__ __forceinline__ float dot_u4_bf16(uint4 a, uint4 b) noexcept {
     );
 }
 
-// -----------------------------------------------------------------------------
 // 1. Warp-Per-State Barrier-Free PMA-4 Pool Forward (W<=512, seeds==4, seq<=64)
 //    Replaces 78 __syncthreads() & 62.5% idle threads with 0 barriers & 100% active warps!
-// -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(kPmaThreads, 4) v72_pma4_pool_fwd_sm120_kernel(
     Pma4V72Config cfg,
     Pma4V72FwdViews v
@@ -197,10 +195,8 @@ __global__ void __launch_bounds__(kPmaThreads, 4) v72_pma4_pool_fwd_sm120_kernel
     }
 }
 
-// -----------------------------------------------------------------------------
 // 2. Warp-Per-State Barrier-Free PMA-4 Pool Backward (W<=512, seeds==4, seq<=64)
 //    Zero __syncthreads() inside state loop; 1 final reduction barrier across 4 warps!
-// -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(kPmaThreads, 2) v72_pma4_pool_bwd_sm120_kernel(
     Pma4V72Config cfg,
     Pma4V72BwdViews v
@@ -384,6 +380,10 @@ __global__ void __launch_bounds__(kPmaThreads, 2) v72_pma4_pool_bwd_sm120_kernel
     }
 }
 
+bool al16(const void* ptr) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(ptr) & std::uintptr_t{15U}) == 0U;
+}
+
 }  // namespace
 
 bool try_launch_v72_pma4_pool_fwd_sm120(
@@ -395,7 +395,9 @@ bool try_launch_v72_pma4_pool_fwd_sm120(
         return true;
     }
     if (cfg.width <= 0 || cfg.width > 512 || (cfg.width & 7) != 0 || cfg.seeds != kV72PmaSeeds ||
-        cfg.seq_len <= 0 || cfg.seq_len > kPmaMaxSeq) {
+        cfg.seq_len <= 0 || cfg.seq_len > kPmaMaxSeq || v.encoded == nullptr ||
+        v.seeds == nullptr || v.pooled_out == nullptr || !al16(v.encoded) || !al16(v.seeds) ||
+        !al16(v.pooled_out)) {
         return false;
     }
     const unsigned int blocks = static_cast<unsigned int>((cfg.batch + kPmaWarps - 1) / kPmaWarps);
@@ -412,7 +414,10 @@ bool try_launch_v72_pma4_pool_bwd_sm120(
         return true;
     }
     if (cfg.width <= 0 || cfg.width > 512 || (cfg.width & 7) != 0 || cfg.seeds != kV72PmaSeeds ||
-        cfg.seq_len <= 0 || cfg.seq_len > kPmaMaxSeq) {
+        cfg.seq_len <= 0 || cfg.seq_len > kPmaMaxSeq || v.encoded == nullptr ||
+        v.seeds == nullptr || v.attn_w == nullptr || v.d_pooled == nullptr ||
+        v.d_encoded_f32_io == nullptr || !al16(v.encoded) || !al16(v.seeds) || !al16(v.d_pooled) ||
+        !al16(v.d_encoded_f32_io)) {
         return false;
     }
     const int need = (cfg.batch + kPmaWarps - 1) / kPmaWarps;

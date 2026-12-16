@@ -178,6 +178,15 @@ __global__ void __launch_bounds__(256, 4) v72_bnet_tr_ood_sample_kernel(BNetOodS
     );
 }
 
+__global__ void __launch_bounds__(32, 1) v72_bnet_tr_accum_nf_kernel(
+    const U32* d_nf_flag,
+    U32* d_nf_accum
+) {
+    if (threadIdx.x == 0U && blockIdx.x == 0U && d_nf_flag[0] != 0U) {
+        d_nf_accum[0] += 1U;
+    }
+}
+
 float cosine_lr_bnet(float base_lr, float min_ratio, int step, int warmup, int total) noexcept {
     if (step <= warmup && warmup > 0) {
         return base_lr * (static_cast<float>(step) / static_cast<float>(warmup));
@@ -224,60 +233,34 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
     BNetV72Workspace bws;
     bws.allocate(bcfg, B);
 
-    cudaStream_t stream = nullptr;
-    ck(cudaStreamCreate(&stream), "bnet_tr stream");
-
-    mahcu::EngineConfig ecfg{};
-    ecfg.fused_riichi = true;
-    mahcu::CudaBatch batch(tables_owner.view, ecfg, B, cfg.seed, false);
-    U64 reset_epoch = 1ULL;
-    auto make_epoch_seed = [&]() -> U64 {
-        const U64 e = reset_epoch++;
-        return mahcu::mix_u64(
-            mahcu::mix_u64(cfg.seed) ^
-            mahcu::mix_u64(e * static_cast<U64>(0x9E3779B97F4A7C15ULL) + 0xB4E77201ULL)
-        );
-    };
-    batch.reset_with_epoch_async(make_epoch_seed(), stream);
-
-    std::uint16_t *d_tok71 = nullptr, *d_tok72 = nullptr;
-    std::int8_t *d_desc_d = nullptr, *d_desc_c = nullptr;
-    U32 *d_offs = nullptr, *d_tc2 = nullptr, *d_ev = nullptr;
-    std::uint8_t* d_lc = nullptr;
-    std::int32_t *d_evl = nullptr, *d_acts = nullptr;
-    float *d_b1c = nullptr, *d_b1r = nullptr, *d_b1k = nullptr;
-    U32* h_tc2 = nullptr;
-
-    auto mal = [](auto*& p, Sz n) {
-        ck(cudaMalloc(&p, n * sizeof(*p)), "bnet_tr malloc");
-        ck(cudaMemset(p, 0, n * sizeof(*p)), "bnet_tr memset");
-    };
-    mal(d_tok71, b * 39U * 64U);
-    mal(d_tok72, b * static_cast<Sz>(kV72PublicWireFloats));
-    mal(d_desc_d, b * static_cast<Sz>(kMaxActV71) * 16U);
-    mal(d_desc_c, static_cast<Sz>(cap_cands) * 16U);
-    mal(d_offs, b);
-    mal(d_lc, b);
-    mal(d_tc2, 2U);
-    mal(d_ev, b * 72U);
-    mal(d_evl, b);
-    mal(d_acts, b);
-    mal(d_b1c, b * 148U);
-    mal(d_b1r, b * 4U);
-    mal(d_b1k, b * 37U);
-    ck(cudaMallocHost(&h_tc2, 2U * sizeof(U32)), "bnet_tr pin tc");
-
+    // Construct RAII guard before creating the stream or allocating device/pinned buffers
+    // so mid-init throws never leak and stream sync runs before cudaFreeHost on unwind.
     struct Guard {
-        std::uint16_t *t71, *t72;
-        std::int8_t *dd, *dc;
-        U32 *of, *tc2, *ev;
-        std::uint8_t* lc;
-        std::int32_t *el, *ac;
-        float *b1c, *b1r, *b1k;
-        U32* htc;
-        cudaStream_t st;
+        std::uint16_t* t71 = nullptr;
+        std::uint16_t* t72 = nullptr;
+        std::int8_t* dd = nullptr;
+        std::int8_t* dc = nullptr;
+        U32* of = nullptr;
+        U32* tc2 = nullptr;
+        U32* ev = nullptr;
+        U32* nf_acc = nullptr;
+        std::uint8_t* lc = nullptr;
+        std::int32_t* el = nullptr;
+        std::int32_t* ac = nullptr;
+        float* b1c = nullptr;
+        float* b1r = nullptr;
+        float* b1k = nullptr;
+        U32* htc = nullptr;
+        cudaStream_t st = nullptr;
+
+        Guard() = default;
+        Guard(const Guard&) = delete;
+        Guard& operator=(const Guard&) = delete;
 
         ~Guard() {
+            if (st != nullptr) {
+                (void)cudaStreamSynchronize(st);
+            }
             auto f = [](void* p) {
                 if (p != nullptr) {
                     (void)cudaFree(p);
@@ -290,6 +273,7 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
             f(of);
             f(tc2);
             f(ev);
+            f(nf_acc);
             f(lc);
             f(el);
             f(ac);
@@ -303,23 +287,76 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
                 (void)cudaStreamDestroy(st);
             }
         }
-    } guard{
-        d_tok71,
-        d_tok72,
-        d_desc_d,
-        d_desc_c,
-        d_offs,
-        d_tc2,
-        d_ev,
-        d_lc,
-        d_evl,
-        d_acts,
-        d_b1c,
-        d_b1r,
-        d_b1k,
-        h_tc2,
-        stream
+    } guard{};
+
+    ck(cudaStreamCreate(&guard.st), "bnet_tr stream");
+    const cudaStream_t stream = guard.st;
+
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    mahcu::CudaBatch batch(tables_owner.view, ecfg, B, cfg.seed, false);
+
+    // Destroyed BEFORE `batch`, ensuring all async ops submitted on `stream` complete
+    // before `batch.~CudaBatch()` frees device buffers on exception unwind.
+    struct BatchStreamSyncGuard {
+        cudaStream_t s = nullptr;
+
+        explicit BatchStreamSyncGuard(cudaStream_t st) noexcept : s(st) {}
+
+        ~BatchStreamSyncGuard() {
+            if (s != nullptr) {
+                (void)cudaStreamSynchronize(s);
+            }
+        }
+
+        BatchStreamSyncGuard(const BatchStreamSyncGuard&) = delete;
+        BatchStreamSyncGuard& operator=(const BatchStreamSyncGuard&) = delete;
+    } batch_sync(stream);
+
+    U64 reset_epoch = 1ULL;
+    auto make_epoch_seed = [&]() -> U64 {
+        const U64 e = reset_epoch++;
+        return mahcu::mix_u64(
+            mahcu::mix_u64(cfg.seed) ^
+            mahcu::mix_u64(e * static_cast<U64>(0x9E3779B97F4A7C15ULL) + 0xB4E77201ULL)
+        );
     };
+    batch.reset_with_epoch_async(make_epoch_seed(), stream);
+
+    auto mal = [](auto*& p, Sz n) {
+        ck(cudaMalloc(&p, n * sizeof(*p)), "bnet_tr malloc");
+        ck(cudaMemset(p, 0, n * sizeof(*p)), "bnet_tr memset");
+    };
+    mal(guard.t71, b * 39U * 64U);
+    mal(guard.t72, b * static_cast<Sz>(kV72PublicWireFloats));
+    mal(guard.dd, b * static_cast<Sz>(kMaxActV71) * 16U);
+    mal(guard.dc, static_cast<Sz>(cap_cands) * 16U);
+    mal(guard.of, b);
+    mal(guard.lc, b);
+    mal(guard.tc2, 2U);
+    mal(guard.ev, b * 72U);
+    mal(guard.nf_acc, 1U);
+    mal(guard.el, b);
+    mal(guard.ac, b);
+    mal(guard.b1c, b * 148U);
+    mal(guard.b1r, b * 4U);
+    mal(guard.b1k, b * 37U);
+    ck(cudaMallocHost(&guard.htc, 2U * sizeof(U32)), "bnet_tr pin tc");
+
+    std::uint16_t* const d_tok71 = guard.t71;
+    std::uint16_t* const d_tok72 = guard.t72;
+    std::int8_t* const d_desc_d = guard.dd;
+    std::int8_t* const d_desc_c = guard.dc;
+    U32* const d_offs = guard.of;
+    U32* const d_tc2 = guard.tc2;
+    U32* const d_ev = guard.ev;
+    std::uint8_t* const d_lc = guard.lc;
+    std::int32_t* const d_evl = guard.el;
+    std::int32_t* const d_acts = guard.ac;
+    float* const d_b1c = guard.b1c;
+    float* const d_b1r = guard.b1r;
+    float* const d_b1k = guard.b1k;
+    U32* const h_tc2 = guard.htc;
 
     const float inv_tau = (cfg.rollout_temp > 1.0e-4F) ? (1.0F / cfg.rollout_temp) : 0.0F;
     U64 rng_tick = cfg.seed ^ static_cast<U64>(0xBEEF72ULL);
@@ -463,6 +500,11 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
         tb.weight_decay = cfg.weight_decay;
         tb.step_idx = step;
         const float nll = v72_bnet_train_step(bnet, bws, tb, want_log, stream);
+        // Accumulate per-step nonfinite steps on device so log_every > 1 never undercounts (V72-10).
+        if (bnet.d_nonfinite != nullptr) {
+            v72_bnet_tr_accum_nf_kernel<<<1U, 1U, 0U, stream>>>(bnet.d_nonfinite, guard.nf_acc);
+            ck(cudaGetLastError(), "bnet_tr nf accum");
+        }
 
         // Advance games by `rollout_stride` with OOD perturbation
         step_games(fout);
@@ -497,12 +539,13 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
             if (bnet.d_nonfinite != nullptr) {
                 ck(cudaMemcpyAsync(
                        &nf_flag,
-                       bnet.d_nonfinite,
+                       guard.nf_acc,
                        sizeof(U32),
                        cudaMemcpyDeviceToHost,
                        stream
                    ),
                    "bnet d2h nf");
+                ck(cudaMemsetAsync(guard.nf_acc, 0, sizeof(U32), stream), "bnet zero nf");
             }
             ck(cudaStreamSynchronize(stream), "bnet log sync");
             const float grad_norm = std::sqrt(std::max(0.0F, gn_sq));
@@ -529,7 +572,7 @@ V72BNetTrainSummary run_v72_bnet_train(const V72BNetTrainConfig& cfg) {
             if (std::isfinite(nll) && nll < best_nll) {
                 best_nll = nll;
             }
-            total_nonfinite += static_cast<std::uint64_t>(nf_flag != 0U ? 1U : 0U);
+            total_nonfinite += static_cast<std::uint64_t>(nf_flag);
             summary.last_nll = nll;
             const double sec =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();

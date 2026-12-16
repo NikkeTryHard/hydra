@@ -392,21 +392,26 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description="Zero-bias AIVAT analyzer for bidirectional 1v3+3v1 evals."
     )
-    ap.add_argument("--csv-1v3", required=True)
+    ap.add_argument("--csv-1v3", default="")
     ap.add_argument("--csv-3v1", default="")
     ap.add_argument("--style-1v3", default="")
     ap.add_argument("--style-3v1", default="")
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args()
 
-    d1 = analyze_direction(Path(args.csv_1v3), "1v3_hydra_vs_3x0308")
-    out: dict[str, Any] = {
-        "1v3": {
+    if not args.csv_1v3 and not args.csv_3v1:
+        ap.error("at least one of --csv-1v3 or --csv-3v1 is required")
+
+    out: dict[str, Any] = {}
+    d1: dict[str, Any] | None = None
+    d2: dict[str, Any] | None = None
+    if args.csv_1v3:
+        d1 = analyze_direction(Path(args.csv_1v3), "1v3_hydra_vs_3x0308")
+        out["1v3"] = {
             k: v for k, v in d1.items() if k not in ("seeds", "rates_raw", "rates_aivat", "cvs")
-        },
-    }
-    if args.style_1v3 and Path(args.style_1v3).exists():
-        out["style_1v3"] = json.loads(Path(args.style_1v3).read_text(encoding="utf-8"))
+        }
+        if args.style_1v3 and Path(args.style_1v3).exists():
+            out["style_1v3"] = json.loads(Path(args.style_1v3).read_text(encoding="utf-8"))
 
     if args.csv_3v1 and Path(args.csv_3v1).exists():
         d2 = analyze_direction(Path(args.csv_3v1), "3v1_0308_vs_3xhydra")
@@ -416,6 +421,7 @@ def main() -> int:
         if args.style_3v1 and Path(args.style_3v1).exists():
             out["style_3v1"] = json.loads(Path(args.style_3v1).read_text(encoding="utf-8"))
 
+    if d1 is not None and d2 is not None:
         # Paired seed-level Bidirectional Symmetric Net Edge (exact riichi.miai.moe/vs/mortal formula)
         assert np.array_equal(d1["seeds"], d2["seeds"]), (
             "1v3 and 3v1 seeds must match for paired net edge"

@@ -37,9 +37,7 @@ struct V71H100Ff0GeluEvtOp<cutlass::Array<T, N>> {
     }
 };
 
-// ============================================================================
 // Kernel B: FF0 Forward = pre = bf16_rn(x @ W1^T + b1), act = bf16_rn(GELU(pre))
-// ============================================================================
 template <class TileShape, class ClusterShape, class KernelSchedule, class EpilogueSchedule>
 struct Ff0GeluEvtKernel {
     using ElementA = cutlass::bfloat16_t;

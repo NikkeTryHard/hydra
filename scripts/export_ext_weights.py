@@ -4,37 +4,21 @@
 from __future__ import annotations
 
 import argparse
-import json
-import struct
+import sys
 from pathlib import Path
 
 import numpy as np
 import torch
 
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from _common.safetensors_io import write_safetensors_atomic  # noqa: E402
+
 
 def write_safetensors(path: Path, tensors: dict[str, np.ndarray], metadata: dict[str, str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    header: dict[str, object] = {"__metadata__": metadata}
-    blobs: list[bytes] = []
-    offset = 0
-    for name in sorted(tensors.keys()):
-        arr = np.ascontiguousarray(tensors[name], dtype=np.float32)
-        raw = arr.tobytes()
-        header[name] = {
-            "dtype": "F32",
-            "shape": list(arr.shape),
-            "data_offsets": [offset, offset + len(raw)],
-        }
-        blobs.append(raw)
-        offset += len(raw)
-    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    pad = (8 - (len(hdr_bytes) % 8)) % 8
-    hdr_bytes += b" " * pad
-    with path.open("wb") as f:
-        f.write(struct.pack("<Q", len(hdr_bytes)))
-        f.write(hdr_bytes)
-        for b in blobs:
-            f.write(b)
+    write_safetensors_atomic(path, tensors, metadata)
 
 
 def fold_bn1d(

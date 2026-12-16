@@ -195,7 +195,7 @@ __global__ void __launch_bounds__(256, 4) v72_event_bias_reduce_bwd_kernel(
     }
 }
 
-// Stage 3 (Bwd): Time-major DWConv2 + DWConv1 + SMEM-buffered hot embeddings (24 rows -> 6 CTAs/SM).
+// Stage 3 (Bwd): Time-major DWConv2 + DWConv1 + SMEM-buffered hot embeddings (28 rows -> 6 CTAs/SM).
 __global__ void __launch_bounds__(kDim, 4) v72_event_conv_bwd_kernel(
     EventGruConfig cfg,
     EventGruWeights w,
@@ -371,6 +371,7 @@ void launch_v72_event_gru_bwd(
     // 0. Pre-scan scatter counts/last_t + zero dh_next & bias_acc.
     const unsigned int prescan_blocks = static_cast<unsigned int>((cfg.batch + 127) / 128);
     v72_event_prescan_bwd_kernel<<<prescan_blocks, 128U, 0U, stream>>>(cfg, v, ws);
+    check_cuda(cudaGetLastError(), "v72_event_prescan_bwd");
     check_cuda(
         cudaMemsetAsync(ws.h_cur, 0, bd * sizeof(float), stream),
         "v72_event_gru_bwd_dh0_zero"
@@ -451,6 +452,7 @@ void launch_v72_event_gru_bwd(
         v.d_gru_bx,
         v.d_gru_bh
     );
+    check_cuda(cudaGetLastError(), "v72_event_bias_reduce_bwd");
 
     // 3a. d_gru_wx[128, 384] += C2_act^T[128, M] @ d_pre_x[M, 384]
     check_cublas(

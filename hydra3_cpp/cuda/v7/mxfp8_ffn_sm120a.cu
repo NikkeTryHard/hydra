@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -751,11 +752,14 @@ bool encode_tma_u8(
 }
 
 void ensure_sm120a_ffn_attrs(cudaStream_t stream) noexcept {
-    static std::once_flag once;
-    if (detail::stream_is_capturing(stream)) {
+    static std::atomic<bool> done{false};
+    if (done.load(std::memory_order_acquire)) {
         return;
     }
-    std::call_once(once, []() {
+    static std::once_flag once;
+    std::call_once(once, [stream]() {
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
         (void)cuInit(0U);
         auto cfg = [](const void* fn, int b) {
             detail::set_dyn_smem_and_carveout(fn, b);
@@ -763,6 +767,11 @@ void ensure_sm120a_ffn_attrs(cudaStream_t stream) noexcept {
         cfg(reinterpret_cast<const void*>(mxfp8_ffn_ws288_fwd_kernel<true>), kWsFwdSmemBytes);
         cfg(reinterpret_cast<const void*>(mxfp8_ffn_ws288_fwd_kernel<false>), kWsFwdSmemBytes);
         cfg(reinterpret_cast<const void*>(mxfp8_ffn_ws288_ff2_dx_kernel), kWsDxSmemBytes);
+        if (swapped) {
+            (void)cudaThreadExchangeStreamCaptureMode(&mode);
+        }
+        (void)stream;
+        done.store(true, std::memory_order_release);
     });
 }
 
@@ -788,21 +797,11 @@ unsigned int compute_ws_grid(int m, int n) noexcept {
 }  // namespace
 
 bool sm120a_ffn_fused_available() noexcept {
-    static int cached = -1;
-    if (cached >= 0) {
-        return cached != 0;
+    const bool avail = detail::query_is_sm120_device();
+    if (avail) {
+        ensure_sm120a_ffn_attrs(nullptr);
     }
-    int dev = 0, major = 0, minor = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-        cached = (major == 12 && minor == 0) ? 1 : 0;
-        if (cached != 0) {
-            ensure_sm120a_ffn_attrs(nullptr);
-        }
-        return cached != 0;
-    }
-    return false;
+    return avail;
 }
 
 bool sm120a_ffn_fused_supported(int rows, int width, int ff) noexcept {

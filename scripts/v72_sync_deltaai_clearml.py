@@ -21,9 +21,7 @@ import time
 from pathlib import Path
 
 
-def _rsync_once(
-    remote_host: str, remote_dir: str, local_dir: Path, include_weights: bool
-) -> bool:
+def _rsync_once(remote_host: str, remote_dir: str, local_dir: Path, include_weights: bool) -> bool:
     rsync_cmd = [
         "rsync",
         "-az",
@@ -71,8 +69,19 @@ def main() -> int:
     local_dir.mkdir(parents=True, exist_ok=True)
     (local_dir / "evals").mkdir(parents=True, exist_ok=True)
 
-    print(f"[sync-deltaai] initial rsync {args.remote_host}:{args.remote_dir} -> {local_dir}", flush=True)
-    _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights)
+    print(
+        f"[sync-deltaai] initial rsync {args.remote_host}:{args.remote_dir} -> {local_dir}",
+        flush=True,
+    )
+    init_ok = _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights)
+    if not init_ok:
+        print(
+            f"[sync-deltaai] ERROR: initial rsync failed for {args.remote_host}:{args.remote_dir}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if not args.follow:
+            return 1
 
     manifest_path = local_dir / "run_manifest.json"
     cfg_dict: dict[str, object] = {
@@ -92,7 +101,9 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     tailer = repo_root / "v7" / "v7.2" / "infra" / "clearml_v72_tailer.py"
     env = dict(os.environ)
-    env.setdefault("CLEARML_CONFIG_FILE", str(Path.home() / "tmp" / "clearml-server" / "client.conf"))
+    env.setdefault(
+        "CLEARML_CONFIG_FILE", str(Path.home() / "tmp" / "clearml-server" / "client.conf")
+    )
 
     cmd = [
         args.clearml_python,
@@ -146,11 +157,25 @@ def main() -> int:
     try:
         while not stop:
             time.sleep(max(5.0, args.sync_interval))
-            _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights)
+            if not _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights):
+                print(
+                    f"[sync-deltaai] warning: periodic rsync failed for "
+                    f"{args.remote_host}:{args.remote_dir}; will retry",
+                    file=sys.stderr,
+                    flush=True,
+                )
             if (local_dir / "run_exit.json").exists():
                 print("[sync-deltaai] detected run_exit.json; performing final sync...", flush=True)
                 time.sleep(3.0)
-                _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights)
+                if not _rsync_once(
+                    args.remote_host, args.remote_dir, local_dir, args.include_weights
+                ):
+                    print(
+                        f"[sync-deltaai] warning: final rsync failed for "
+                        f"{args.remote_host}:{args.remote_dir}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 break
     finally:
         time.sleep(4.0)

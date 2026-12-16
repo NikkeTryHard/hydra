@@ -118,6 +118,14 @@ __global__ void __launch_bounds__(kDim, 4) v72_event_gru_tstep_fwd_kernel(
     const std::size_t bd = static_cast<std::size_t>(b) * kDim + d;
     if (t >= len) {
         ws.h_cur[bd] = 0.0F;
+        if (v.cache_h != nullptr) {
+            const std::size_t tbd =
+                (static_cast<std::size_t>(t) * static_cast<std::size_t>(cfg.batch) +
+                 static_cast<std::size_t>(b)) *
+                    kDim +
+                d;
+            v.cache_h[tbd] = 0.0F;
+        }
         return;
     }
 

@@ -53,6 +53,11 @@ struct V71CheckpointMeta {
 };
 
 // Pure-host helpers (zero CUDA API calls; safe for hydra3_host & ASan CPU tests).
+[[nodiscard]] bool v71_model_configs_match(
+    const V71ModelConfig& a,
+    const V71ModelConfig& b
+) noexcept;
+
 [[nodiscard]] V71BcStateJson parse_v71_bc_state_json(std::string_view json);
 [[nodiscard]] std::string format_v71_bc_state_json(const V71BcStateJson& state);
 

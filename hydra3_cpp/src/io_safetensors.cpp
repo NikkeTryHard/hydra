@@ -8,7 +8,11 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <limits>
+#include <mutex>
 #include <stdexcept>
+
+#include "host_util.hpp"
 
 namespace hydra3 {
 
@@ -241,44 +245,11 @@ private:
     std::size_t pos_ = 0;
 };
 
-void append_json_escaped(std::string& out, std::string_view s) {
-    out.push_back('"');
-    for (const char raw_c : s) {
-        const auto c = static_cast<unsigned char>(raw_c);
-        switch (c) {
-            case '"':
-                out += "\\\"";
-                break;
-            case '\\':
-                out += "\\\\";
-                break;
-            case '\b':
-                out += "\\b";
-                break;
-            case '\f':
-                out += "\\f";
-                break;
-            case '\n':
-                out += "\\n";
-                break;
-            case '\r':
-                out += "\\r";
-                break;
-            case '\t':
-                out += "\\t";
-                break;
-            default:
-                if (c < 0x20U) {
-                    static constexpr char kHex[] = "0123456789abcdef";
-                    out += "\\u00";
-                    out.push_back(kHex[(c >> 4U) & 0xFU]);
-                    out.push_back(kHex[c & 0xFU]);
-                } else {
-                    out.push_back(static_cast<char>(c));
-                }
-        }
+[[nodiscard]] std::size_t checked_mul_size(std::size_t a, std::size_t b, const char* what) {
+    if (b != 0U && a > (std::numeric_limits<std::size_t>::max() / b)) {
+        throw std::overflow_error(what);
     }
-    out.push_back('"');
+    return a * b;
 }
 
 void write_all(int fd, const std::byte* buf, std::size_t len) {
@@ -356,7 +327,8 @@ StTensorInfo parse_tensor_entry(JsonCursor& cur, const std::string& key, std::si
     if (ti.data_begin > ti.data_end || ti.data_end > payload_len) {
         throw std::runtime_error("out-of-bounds data_offsets for: " + key);
     }
-    const std::size_t expected_bytes = ti.numel() * st_dtype_bytes(ti.dtype);
+    const std::size_t expected_bytes =
+        checked_mul_size(ti.numel(), st_dtype_bytes(ti.dtype), "safetensors byte size overflow");
     if (ti.nbytes() != expected_bytes) {
         throw std::runtime_error("byte size mismatch for tensor: " + key);
     }
@@ -365,25 +337,28 @@ StTensorInfo parse_tensor_entry(JsonCursor& cur, const std::string& key, std::si
 
 }  // namespace
 
-SafeTensorsFile::SafeTensorsFile(const std::filesystem::path& path) {
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
+struct SafeTensorsFile::AlignedCache {
+    std::mutex mu;
+    std::map<std::string, std::vector<std::uint64_t>> buffers;
+};
+
+SafeTensorsFile::SafeTensorsFile(const std::filesystem::path& path)
+    : aligned_cache_(std::make_unique<AlignedCache>()) {
+    host_util::FdGuard fd(::open(path.c_str(), O_RDONLY));
+    if (fd.get() < 0) {
         throw std::runtime_error("open failed for " + path.string() + ": " + std::strerror(errno));
     }
     struct stat st{};
-    if (::fstat(fd, &st) != 0) {
-        const int err = errno;
-        ::close(fd);
-        throw std::runtime_error("fstat failed for " + path.string() + ": " + std::strerror(err));
+    if (::fstat(fd.get(), &st) != 0) {
+        throw std::runtime_error("fstat failed for " + path.string() + ": " + std::strerror(errno));
     }
     if (st.st_size < 8) {
-        ::close(fd);
         throw std::runtime_error("safetensors file too small: " + path.string());
     }
     mapped_size_ = static_cast<std::size_t>(st.st_size);
-    void* ptr = ::mmap(nullptr, mapped_size_, PROT_READ, MAP_PRIVATE, fd, 0);
+    void* ptr = ::mmap(nullptr, mapped_size_, PROT_READ, MAP_PRIVATE, fd.get(), 0);
     const int map_err = errno;
-    ::close(fd);
+    fd.reset();
     if (ptr == MAP_FAILED) {
         throw std::runtime_error(
             "mmap failed for " + path.string() + ": " + std::strerror(map_err)
@@ -443,7 +418,8 @@ SafeTensorsFile::SafeTensorsFile(SafeTensorsFile&& other) noexcept
       mapped_size_(other.mapped_size_),
       data_base_(other.data_base_),
       metadata_(std::move(other.metadata_)),
-      tensors_(std::move(other.tensors_)) {
+      tensors_(std::move(other.tensors_)),
+      aligned_cache_(std::move(other.aligned_cache_)) {
     other.mapped_ = nullptr;
     other.mapped_size_ = 0;
     other.data_base_ = 0;
@@ -457,6 +433,7 @@ SafeTensorsFile& SafeTensorsFile::operator=(SafeTensorsFile&& other) noexcept {
         data_base_ = other.data_base_;
         metadata_ = std::move(other.metadata_);
         tensors_ = std::move(other.tensors_);
+        aligned_cache_ = std::move(other.aligned_cache_);
         other.mapped_ = nullptr;
         other.mapped_size_ = 0;
         other.data_base_ = 0;
@@ -491,6 +468,30 @@ std::span<const std::byte> SafeTensorsFile::bytes(std::string_view name) const {
     return {mapped_ + data_base_ + ti.data_begin, ti.nbytes()};
 }
 
+std::span<const std::byte> SafeTensorsFile::aligned_bytes(
+    std::string_view name,
+    std::size_t align
+) const {
+    const std::span<const std::byte> raw = bytes(name);
+    if (raw.empty() || align <= 1U ||
+        (reinterpret_cast<std::uintptr_t>(raw.data()) % align) == 0U) {
+        return raw;
+    }
+    if (align > alignof(std::uint64_t) || aligned_cache_ == nullptr) {
+        throw std::runtime_error("safetensors unaligned tensor view for " + std::string(name));
+    }
+    const std::scoped_lock lk(aligned_cache_->mu);
+    const std::string key(name);
+    auto it = aligned_cache_->buffers.find(key);
+    if (it == aligned_cache_->buffers.end()) {
+        const std::size_t words = (raw.size() + sizeof(std::uint64_t) - 1U) / sizeof(std::uint64_t);
+        std::vector<std::uint64_t> buf(words, 0ULL);
+        std::memcpy(buf.data(), raw.data(), raw.size());
+        it = aligned_cache_->buffers.emplace(key, std::move(buf)).first;
+    }
+    return {reinterpret_cast<const std::byte*>(it->second.data()), raw.size()};
+}
+
 void write_safetensors_atomic(
     const std::filesystem::path& path,
     std::span<const StWriteTensor> tensors,
@@ -501,7 +502,14 @@ void write_safetensors_atomic(
     for (const auto& t : tensors) {
         ordered.push_back(&t);
     }
+    // Order wider dtypes first (matching HuggingFace safetensors), so every tensor written by
+    // Hydra3 lands at its natural dtype alignment for zero-copy mmap views without padding bytes.
     std::ranges::sort(ordered, [](const StWriteTensor* a, const StWriteTensor* b) {
+        const std::size_t ab = st_dtype_bytes(a->dtype);
+        const std::size_t bb = st_dtype_bytes(b->dtype);
+        if (ab != bb) {
+            return ab > bb;
+        }
         return a->name < b->name;
     });
 
@@ -515,9 +523,9 @@ void write_safetensors_atomic(
                 header.push_back(',');
             }
             mfirst = false;
-            append_json_escaped(header, k);
+            host_util::append_json_escaped(header, k);
             header.push_back(':');
-            append_json_escaped(header, v);
+            host_util::append_json_escaped(header, v);
         }
         header.push_back('}');
         first = false;
@@ -525,21 +533,28 @@ void write_safetensors_atomic(
 
     std::size_t offset = 0;
     for (const StWriteTensor* t : ordered) {
-        std::size_t numel = 1;
+        std::size_t numel = 1U;
         for (const std::size_t d : t->shape) {
-            numel *= d;
+            numel = checked_mul_size(numel, d, "write_safetensors_atomic shape overflow");
         }
-        const std::size_t expected = numel * st_dtype_bytes(t->dtype);
+        const std::size_t expected = checked_mul_size(
+            numel,
+            st_dtype_bytes(t->dtype),
+            "write_safetensors_atomic byte size overflow"
+        );
         if (t->data.size() != expected) {
             throw std::invalid_argument("write_safetensors_atomic byte mismatch for " + t->name);
+        }
+        if (t->data.size() > (std::numeric_limits<std::size_t>::max() - offset)) {
+            throw std::overflow_error("write_safetensors_atomic offset overflow");
         }
         if (!first) {
             header.push_back(',');
         }
         first = false;
-        append_json_escaped(header, t->name);
+        host_util::append_json_escaped(header, t->name);
         header += ":{\"dtype\":";
-        append_json_escaped(header, st_dtype_name(t->dtype));
+        host_util::append_json_escaped(header, st_dtype_name(t->dtype));
         header += ",\"shape\":[";
         for (std::size_t i = 0; i < t->shape.size(); ++i) {
             if (i > 0) {
@@ -567,39 +582,41 @@ void write_safetensors_atomic(
     std::string tmp_tmpl = (parent / ("." + path.filename().string() + ".XXXXXX")).string();
     std::vector<char> tmpl_buf(tmp_tmpl.begin(), tmp_tmpl.end());
     tmpl_buf.push_back('\0');
-    const int fd = ::mkstemp(tmpl_buf.data());
-    if (fd < 0) {
+    host_util::FdGuard fd(::mkstemp(tmpl_buf.data()));
+    if (fd.get() < 0) {
         throw std::runtime_error("mkstemp failed: " + std::string(std::strerror(errno)));
     }
     const std::filesystem::path tmp_path(tmpl_buf.data());
 
     try {
         const auto header_len = static_cast<std::uint64_t>(header.size());
-        write_all(fd, reinterpret_cast<const std::byte*>(&header_len), sizeof(header_len));
-        write_all(fd, reinterpret_cast<const std::byte*>(header.data()), header.size());
+        write_all(fd.get(), reinterpret_cast<const std::byte*>(&header_len), sizeof(header_len));
+        write_all(fd.get(), reinterpret_cast<const std::byte*>(header.data()), header.size());
         for (const StWriteTensor* t : ordered) {
             if (!t->data.empty()) {
-                write_all(fd, t->data.data(), t->data.size());
+                write_all(fd.get(), t->data.data(), t->data.size());
             }
         }
-        if (::fsync(fd) != 0) {
+        if (::fsync(fd.get()) != 0) {
             throw std::runtime_error(std::string("fsync failed: ") + std::strerror(errno));
         }
-        if (::close(fd) != 0) {
+        if (fd.close_checked() != 0) {
             throw std::runtime_error(std::string("close failed: ") + std::strerror(errno));
         }
         if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
             throw std::runtime_error(std::string("rename failed: ") + std::strerror(errno));
         }
-        const int dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY);
-        if (dir_fd >= 0) {
-            const int drc = ::fsync(dir_fd);
-            ::close(dir_fd);
+        host_util::FdGuard dir_fd(::open(parent.c_str(), O_RDONLY | O_DIRECTORY));
+        if (dir_fd.get() >= 0) {
+            const int drc = ::fsync(dir_fd.get());
+            const int err = errno;
+            dir_fd.reset();
             if (drc != 0) {
-                throw std::runtime_error(std::string("dir fsync failed: ") + std::strerror(errno));
+                throw std::runtime_error(std::string("dir fsync failed: ") + std::strerror(err));
             }
         }
     } catch (...) {
+        fd.reset();
         ::unlink(tmp_path.c_str());
         throw;
     }

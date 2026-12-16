@@ -199,11 +199,14 @@ void HardwareSampler::run_loop() {
             json.push_back('"');
             json += cur[i].name;
             json += "\":";
-            const std::uint64_t dt = cur[i].total - prev[i].total;
-            const std::uint64_t di = cur[i].idle - prev[i].idle;
+            const std::uint64_t dt =
+                (cur[i].total > prev[i].total) ? (cur[i].total - prev[i].total) : 0U;
+            const std::uint64_t di =
+                (cur[i].idle > prev[i].idle) ? (cur[i].idle - prev[i].idle) : 0U;
             if (dt > 0U) {
+                const std::uint64_t di_clamped = std::min(di, dt);
                 const double pct =
-                    100.0 * (1.0 - static_cast<double>(di) / static_cast<double>(dt));
+                    100.0 * (1.0 - static_cast<double>(di_clamped) / static_cast<double>(dt));
                 json += std::format("{:.1f}", pct);
             } else {
                 json += "null";

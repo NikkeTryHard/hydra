@@ -77,9 +77,7 @@ __global__ void __launch_bounds__(128, 8) v71_ff2_dbias_finalize_h100_kernel(
     }
 }
 
-// ============================================================================
 // Kernel A: FF2 Backward = d_pre = ExactDGelu(d_out @ W2, pre_bf16) + FP32 row partials
-// ============================================================================
 template <class TileShape, class ClusterShape, class KernelSchedule, class EpilogueSchedule>
 struct Ff2DgeluEvtKernel {
     using ElementA = cutlass::bfloat16_t;

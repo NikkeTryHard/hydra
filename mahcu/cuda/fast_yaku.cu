@@ -27,11 +27,11 @@
 #include <cuda_runtime.h>
 
 #include "fast_hand.hpp"
+#include "fast_launch.hpp"
 #include "fast_sh_hand.hpp"
 #include "fast_state.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/evaluate.hpp"
-#include "packet.hpp"
 
 namespace mahcu::fast {
 
@@ -812,13 +812,11 @@ void launch_fast_yaku_discard(
         return;
     }
     if (config.per_seat_draw_queues) {
-        fast_yaku_discard_kernel<true><<<blocks, kYakuBlockThreads, 0, stream>>>(
-            batch, tables, config
-        );
+        fast_yaku_discard_kernel<true>
+            <<<blocks, kYakuBlockThreads, 0, stream>>>(batch, tables, config);
     } else {
-        fast_yaku_discard_kernel<false><<<blocks, kYakuBlockThreads, 0, stream>>>(
-            batch, tables, config
-        );
+        fast_yaku_discard_kernel<false>
+            <<<blocks, kYakuBlockThreads, 0, stream>>>(batch, tables, config);
     }
 }
 

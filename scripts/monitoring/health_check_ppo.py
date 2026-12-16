@@ -3,7 +3,7 @@
 
 Inspects locally mirrored ACES files under v7.1/runs/stage2_rl_v711_aces/
 (metrics.jsonl, cluster_telemetry.jsonl, aces_sync_state.json, ckpts/) in <1s
-with zero SSH calls and zero contention with aces_clearml_bridge.py.
+with zero SSH calls and zero contention with remote_clearml_bridge.py.
 
 Checks hardware, sync, Slurm, SSH cert TTL, PPO numerics (`ep0_init_kl`,
 `nonfinite_skips`, `critic_skips`, `archive_overflow`, `cand_cap_overflow_dec`),

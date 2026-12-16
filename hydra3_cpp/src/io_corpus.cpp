@@ -8,9 +8,12 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
+
+#include "host_util.hpp"
 
 #if defined(__SSE4_2__)
 #include <nmmintrin.h>
@@ -20,58 +23,24 @@ namespace hydra3 {
 
 namespace {
 
-class FdGuard {
-public:
-    FdGuard() noexcept = default;
+using host_util::FdGuard;
 
-    explicit FdGuard(int fd) noexcept : fd_(fd) {}
-
-    ~FdGuard() {
-        reset();
+[[nodiscard]] std::uint64_t checked_mul_u64(std::uint64_t a, std::uint64_t b) {
+    if (b != 0U && a > (std::numeric_limits<std::uint64_t>::max() / b)) {
+        throw std::overflow_error("h3corp header byte size overflow");
     }
+    return a * b;
+}
 
-    FdGuard(const FdGuard&) = delete;
-    FdGuard& operator=(const FdGuard&) = delete;
-
-    FdGuard(FdGuard&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-
-    FdGuard& operator=(FdGuard&& other) noexcept {
-        if (this != &other) {
-            reset();
-            fd_ = std::exchange(other.fd_, -1);
-        }
-        return *this;
+[[nodiscard]] std::uint64_t checked_add_u64(std::uint64_t a, std::uint64_t b) {
+    if (b > (std::numeric_limits<std::uint64_t>::max() - a)) {
+        throw std::overflow_error("h3corp header offset overflow");
     }
+    return a + b;
+}
 
-    [[nodiscard]] int get() const noexcept {
-        return fd_;
-    }
-
-    [[nodiscard]] int release() noexcept {
-        return std::exchange(fd_, -1);
-    }
-
-    void reset(int new_fd = -1) noexcept {
-        if (fd_ >= 0) {
-            (void)::close(fd_);
-        }
-        fd_ = new_fd;
-    }
-
-    [[nodiscard]] int close_checked() noexcept {
-        if (fd_ < 0) {
-            return 0;
-        }
-        const int fd = std::exchange(fd_, -1);
-        return ::close(fd);
-    }
-
-private:
-    int fd_ = -1;
-};
-
-constexpr std::uint64_t align_up_u64(std::uint64_t value, std::uint64_t align) noexcept {
-    return (value + (align - 1U)) & ~(align - 1U);
+[[nodiscard]] std::uint64_t checked_align_up_u64(std::uint64_t value, std::uint64_t align) {
+    return checked_add_u64(value, align - 1U) & ~(align - 1U);
 }
 
 #if !(defined(__SSE4_2__) && defined(__x86_64__))
@@ -170,7 +139,7 @@ std::uint64_t layout_h3corp_header(
     std::uint64_t num_decisions,
     std::uint64_t num_candidates,
     std::uint64_t num_games
-) noexcept {
+) {
     std::memcpy(hdr.magic, kH3CorpMagic.data(), kH3CorpMagic.size());
     hdr.version = kH3CorpVersion;
     hdr.wire = static_cast<std::uint32_t>(kWireVersion);
@@ -179,36 +148,38 @@ std::uint64_t layout_h3corp_header(
     hdr.num_games = num_games;
 
     const std::uint64_t tok_bytes =
-        num_decisions * static_cast<std::uint64_t>(kTokenCount * kTokenWidth) * 2U;
-    const std::uint64_t desc_bytes = num_candidates * static_cast<std::uint64_t>(kActionWidth);
-    const std::uint64_t off_bytes = num_decisions * sizeof(std::uint32_t);
+        checked_mul_u64(num_decisions, static_cast<std::uint64_t>(kTokenCount * kTokenWidth) * 2U);
+    const std::uint64_t desc_bytes =
+        checked_mul_u64(num_candidates, static_cast<std::uint64_t>(kActionWidth));
+    const std::uint64_t off_bytes = checked_mul_u64(num_decisions, sizeof(std::uint32_t));
     const std::uint64_t u8_bytes = num_decisions;
-    const std::uint64_t u16_bytes = num_decisions * sizeof(std::uint16_t);
-    const std::uint64_t f32_bytes = num_decisions * sizeof(float);
-    const std::uint64_t forced_bytes = (num_decisions + 7U) / 8U;
-    const std::uint64_t games_bytes = num_games * sizeof(H3CorpGameRecord);
+    const std::uint64_t u16_bytes = checked_mul_u64(num_decisions, sizeof(std::uint16_t));
+    const std::uint64_t f32_bytes = checked_mul_u64(num_decisions, sizeof(float));
+    const std::uint64_t forced_bytes =
+        (num_decisions / 8U) + (((num_decisions % 8U) != 0U) ? 1U : 0U);
+    const std::uint64_t games_bytes = checked_mul_u64(num_games, sizeof(H3CorpGameRecord));
 
-    std::uint64_t cur = align_up_u64(sizeof(H3CorpHeader), kH3CorpAlign);
+    std::uint64_t cur = checked_align_up_u64(sizeof(H3CorpHeader), kH3CorpAlign);
     hdr.off_tokens = cur;
-    cur = align_up_u64(cur + tok_bytes, kH3CorpAlign);
+    cur = checked_align_up_u64(checked_add_u64(cur, tok_bytes), kH3CorpAlign);
     hdr.off_desc = cur;
-    cur = align_up_u64(cur + desc_bytes, kH3CorpAlign);
+    cur = checked_align_up_u64(checked_add_u64(cur, desc_bytes), kH3CorpAlign);
     hdr.off_offsets = cur;
-    cur = align_up_u64(cur + off_bytes, kH3CorpAlign);
+    cur = checked_align_up_u64(checked_add_u64(cur, off_bytes), kH3CorpAlign);
     hdr.off_legal = cur;
-    cur = align_up_u64(cur + u8_bytes, kH3CorpAlign);
+    cur = checked_align_up_u64(checked_add_u64(cur, u8_bytes), kH3CorpAlign);
     hdr.off_chosen = cur;
-    cur = align_up_u64(cur + u8_bytes, kH3CorpAlign);
+    cur = checked_align_up_u64(checked_add_u64(cur, u8_bytes), kH3CorpAlign);
     hdr.off_seat = cur;
-    cur = align_up_u64(cur + u8_bytes, kH3CorpAlign);
+    cur = checked_align_up_u64(checked_add_u64(cur, u8_bytes), kH3CorpAlign);
     hdr.off_slot = cur;
-    cur = align_up_u64(cur + u16_bytes, kH3CorpAlign);
+    cur = checked_align_up_u64(checked_add_u64(cur, u16_bytes), kH3CorpAlign);
     hdr.off_target = cur;
-    cur = align_up_u64(cur + f32_bytes, kH3CorpAlign);
+    cur = checked_align_up_u64(checked_add_u64(cur, f32_bytes), kH3CorpAlign);
     hdr.off_forced = cur;
-    cur = align_up_u64(cur + forced_bytes, kH3CorpAlign);
+    cur = checked_align_up_u64(checked_add_u64(cur, forced_bytes), kH3CorpAlign);
     hdr.off_games = cur;
-    cur = align_up_u64(cur + games_bytes, kH3CorpAlign);
+    cur = checked_align_up_u64(checked_add_u64(cur, games_bytes), kH3CorpAlign);
     return cur;
 }
 

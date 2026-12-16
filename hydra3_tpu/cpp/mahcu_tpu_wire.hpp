@@ -324,8 +324,7 @@ inline void compute_shanten_v71_fast_cpu(
                 }
                 if (meld_count == 0) {
                     const int mk_da = 7 - (kd + (ca_after == 0 ? 1 : 0));
-                    const int np =
-                        7 - (pd + (ca_after == 1 ? 1 : 0)) + (mk_da > 0 ? mk_da : 0) - 1;
+                    const int np = 7 - (pd + (ca_after == 1 ? 1 : 0)) + (mk_da > 0 ? mk_da : 0) - 1;
                     const bool ao = is_orphan_tile(a);
                     const int no = 14 - (okd + ((ao && ca_after == 0) ? 1 : 0)) -
                         ((opd + ((ao && ca_after == 1) ? 1 : 0)) > 0 ? 1 : 0) - 1;
@@ -425,9 +424,12 @@ inline void encode_actor_tokens_v72_fast(
             yakuhai = 0.5F;
         } else if (f >= 27) {
             const int w = f - 27;
-            yakuhai = (w == round_wind && w == actor_sw)
-                ? 1.0F
-                : ((w == round_wind || w == actor_sw) ? 0.5F : 0.0F);
+            if (w == round_wind) {
+                yakuhai += 0.5F;
+            }
+            if (w == actor_sw) {
+                yakuhai += 0.5F;
+            }
         }
         const bool disc_legal = !public_view && ctx.active &&
             (state.legal_action_mask[f] != 0U ||
@@ -651,9 +653,11 @@ inline void encode_actor_tokens_v72_fast(
             );
         }
         for (int g = 0; g < 4; ++g) {
-            put(row,
+            put(
+                row,
                 45 + g,
-                fdiv_exact(static_cast<float>(ctx.suit_disc_cnt[seat][g]), static_cast<float>(dden)));
+                fdiv_exact(static_cast<float>(ctx.suit_disc_cnt[seat][g]), static_cast<float>(dden))
+            );
         }
         put(row, 49, ctx.melds_all_tanyao[seat] ? 1.0F : 0.0F);
         put(row, 50, ctx.melds_has_yakuhai[seat] ? 1.0F : 0.0F);
@@ -1614,8 +1618,7 @@ inline void encode_priv_extra_v72(
         for (int ix = 0; ix <= hi_ix && ix < kPhysicalTiles; ++ix) {
             const bool is_rev_dora = (ix & 1) == 1 && ix <= kFirstDoraIndicatorIndex &&
                 ix >= kFirstDoraIndicatorIndex - 2 * (n_dora - 1);
-            const bool is_drawn_rinshan =
-                ix >= kRinshanIndex && ix < kRinshanIndex + total_kans;
+            const bool is_drawn_rinshan = ix >= kRinshanIndex && ix < kRinshanIndex + total_kans;
             if (is_rev_dora || is_drawn_rinshan) {
                 continue;
             }
@@ -1720,7 +1723,12 @@ inline void encode_priv_extra_v72(
         int sp = 8;
         int so = 8;
         const int opp_sh = shanten_shapes_v71(
-            tables, cnt34, static_cast<int>(state.players.meld_counts[op]), &sn, &sp, &so
+            tables,
+            cnt34,
+            static_cast<int>(state.players.meld_counts[op]),
+            &sn,
+            &sp,
+            &so
         );
         const bool tenpai = bel.b2a_tenpai[o] != 0U;
         const bool fur = is_furiten(state.players, op);
@@ -1847,9 +1855,7 @@ inline void encode_priv_extra_v72(
     put(34, 8, hero_nonfuriten_deal_in_cnt > 0 ? 1.0F : 0.0F);
     put(34, 9, fdiv_exact(static_cast<float>(n_opps_iishanten), 3.0F));
     put(34, 10, clampf(static_cast<float>(sum_opp_dora_plus_red) * 0.125F, 0.0F, 1.0F));
-    put(34,
-        11,
-        clampf(fdiv_exact(static_cast<float>(max_opp_dora_plus_red), 6.0F), 0.0F, 1.0F));
+    put(34, 11, clampf(fdiv_exact(static_cast<float>(max_opp_dora_plus_red), 6.0F), 0.0F, 1.0F));
     put(34, 12, fdiv_exact(static_cast<float>(n_opps_dama_tenpai), 3.0F));
     put(34, 13, any_opp_furiten_tenpai ? 1.0F : 0.0F);
 
@@ -1931,7 +1937,8 @@ inline void encode_priv_extra_v72(
             }
         }
         const u8 unseen_red_mask = static_cast<u8>(
-            7U & ~(hero_red_mask | pub_red_mask | opp_red_mask[0] | opp_red_mask[1] | opp_red_mask[2])
+            7U &
+            ~(hero_red_mask | pub_red_mask | opp_red_mask[0] | opp_red_mask[1] | opp_red_mask[2])
         );
         for (int f = 0; f < kTileTypes; ++f) {
             const int sum_h = static_cast<int>(state.players.hand[0][f]) +

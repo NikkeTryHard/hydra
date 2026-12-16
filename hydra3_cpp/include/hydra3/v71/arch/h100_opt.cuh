@@ -17,9 +17,7 @@ namespace hydra3::v71::kernels {
 // the launch, or false to fall through to the untouched G4 / RTX 5070 kernel.
 // Never overwrite tuned RTX 5070 or RTX PRO 6000 G4 kernels for Hopper changes.
 
-// ============================================================================
 // Deep Kernel 1: Fused QK-RMSNorm + FlashAttn-G1 (T=39, H=8, HD=64)
-// ============================================================================
 struct AttnG1FusedQkConfig {
     int batch = 0;
     int seq_len = 39;
@@ -69,9 +67,7 @@ struct AttnG1FusedQkBwdViews {
     cudaStream_t stream
 );
 
-// ============================================================================
 // Core Hopper Norm / GELU / QK-Norm / PMA4 / AttnRes / Attn-G1 / Optimizer
-// ============================================================================
 [[nodiscard]] bool try_launch_v71_rmsnorm_fwd_bf16_h100(
     const RmsNormConfig& cfg,
     const RmsNormBf16G4FwdViews& v,
@@ -170,9 +166,7 @@ struct AttnG1FusedQkBwdViews {
     cudaStream_t stream
 );
 
-// ============================================================================
 // Deep Kernel 4: Dual-Matrix SimBaV2 Projection (PDL) & Vectorized Tail Kernels
-// ============================================================================
 struct SimBaV2DualProjConfig {
     int rows = 512;
     int cols = 512;
@@ -240,9 +234,7 @@ struct SimBaV2DualProjViews {
     cudaStream_t stream
 );
 
-// ============================================================================
 // Wave H5 Hopper Vectorized Slice / Roles & Active-Row Critic Compaction Kernels
-// ============================================================================
 [[nodiscard]] bool try_launch_v71_gather_token_slice_h100(
     const float* enc_h,
     float* out,
@@ -320,9 +312,7 @@ struct CriticCompactScatterViews {
     cudaStream_t stream
 );
 
-// ============================================================================
 // Wave H6 Hopper Head/Tail Fast-Path Kernels (Belief, SoftCap, Stem/Scorer Fusion)
-// ============================================================================
 struct StemRolesNormH100Views {
     float* stem_pre = nullptr;  // [B*T, W] updated in-place: stem_pre += roles[t]
     const float* roles = nullptr;  // [T, W]
@@ -379,9 +369,7 @@ struct ScorerAddNormH100Views {
 
 namespace hydra3::v71 {
 
-// ============================================================================
 // Hopper Split-Stage CUDA Graph Runner (Tail-Weighted 8-Bucket Overlapped DDP)
-// ============================================================================
 inline constexpr std::size_t kMaxDdpSplitStages = 8U;
 
 struct V71DdpBucketSpan {

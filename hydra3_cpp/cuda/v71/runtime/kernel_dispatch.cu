@@ -42,9 +42,7 @@ constexpr int kL2PinH100 = 16;
     );
 }
 
-// ---------------------------------------------------------------------------
 // Hopper H100 (sm_90a) tier dispatch wrappers with clean fallbacks
-// ---------------------------------------------------------------------------
 
 void h100_bc_gather_minibatch(
     const BcV71GatherConfig& cfg,
@@ -339,9 +337,7 @@ void h100_attnres_dq_bf16(
 
 }  // namespace
 
-// ============================================================================
 // Explicit Per-GPU Dispatch Tables
-// ============================================================================
 
 const V71KernelOps& get_v71_kernel_ops(hydra3::GpuArchTier tier) noexcept {
     static constexpr V71KernelOps kGenericOps{
@@ -405,9 +401,7 @@ const V71KernelOps& active_v71_kernel_ops() noexcept {
     return get_v71_kernel_ops(hydra3::query_device_profile().arch_tier);
 }
 
-// ============================================================================
 // Public Common-Level Dispatch Wrappers (declared in bc.hpp & kernels.cuh)
-// ============================================================================
 
 void launch_v71_bc_gather_minibatch(
     const BcV71GatherConfig& cfg,
@@ -499,9 +493,7 @@ void launch_v71_scorer_dot_softcap_bwd(
     active_v71_kernel_ops().scorer_dot_softcap_bwd(cfg, v, s);
 }
 
-// ============================================================================
 // Public BF16 / G4 Dispatch Wrappers (declared in arch/g4_opt.cuh)
-// ============================================================================
 
 void launch_v71_attn_g1_fwd_tc_g4(
     const AttnG1Config& cfg,

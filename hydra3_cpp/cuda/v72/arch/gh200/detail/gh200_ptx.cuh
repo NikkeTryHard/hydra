@@ -6,13 +6,25 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "detail/v8_attn_common.cuh"
 
 namespace hydra3::v72::gh200::detail {
 
+inline void check_cuda(cudaError_t err, const char* tag) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(tag) + ": " + cudaGetErrorString(err));
+    }
+}
+
 [[nodiscard]] inline bool al16(const void* p) noexcept {
     return (p == nullptr) || ((reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U);
+}
+
+[[nodiscard]] inline bool al8(const void* p) noexcept {
+    return (p == nullptr) || ((reinterpret_cast<std::uintptr_t>(p) & 7U) == 0U);
 }
 
 [[nodiscard]] inline int query_cur_sm_count() noexcept {

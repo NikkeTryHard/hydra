@@ -59,33 +59,41 @@ struct MortalV4GpuEngine::Impl {
         if (max_b <= 0) {
             throw std::invalid_argument("MortalV4GpuEngine: max_batch must be > 0");
         }
-        w = create_mortal_weights(cfg.weights_safetensors, cfg.precision == MortalPrecision::Bf16);
-        net_ws = create_mortal_workspace(max_b, cfg.precision);
-        sp_ws = create_mortal_sp_workspace(max_b);
-        const Sz b = static_cast<Sz>(max_b);
-        auto mal = [](auto*& p, Sz n) {
-            ck(cudaMalloc(&p, n * sizeof(*p)), "mortal eng malloc");
-        };
-        mal(d_active_lanes, b);
-        mal(d_active_count, 1U);
-        mal(d_obs_p1, b * kInCh * kLen);
-        mal(d_mask_p1, b * kActSpace);
-        ck(cudaMemset(d_obs_p1, 0, b * kInCh * kLen * sizeof(float)), "mortal zero obs_p1");
-        ck(cudaMemset(d_mask_p1, 0, b * kActSpace), "mortal zero mask_p1");
-        mal(d_q46_p1, b * kActSpace);
-        mal(d_act_p1, b);
-        mal(d_ext, b);
-        mal(d_p2_slot_flags, b);
-        mal(d_p2_slots, b);
-        mal(d_p2_kind, b);
-        mal(d_p2_count, 1U);
-        mal(d_obs_p2, b * kInCh * kLen);
-        mal(d_mask_p2, b * kActSpace);
-        mal(d_act_p2, b);
-        ck(cudaMallocHost(&h_counts, 2U * sizeof(mahcu::u32)), "mortal eng pinned");
+        try {
+            w = create_mortal_weights(
+                cfg.weights_safetensors,
+                cfg.precision == MortalPrecision::Bf16
+            );
+            net_ws = create_mortal_workspace(max_b, cfg.precision);
+            sp_ws = create_mortal_sp_workspace(max_b);
+            const Sz b = static_cast<Sz>(max_b);
+            auto mal = [](auto*& p, Sz n) {
+                ck(cudaMalloc(&p, n * sizeof(*p)), "mortal eng malloc");
+            };
+            mal(d_active_lanes, b);
+            mal(d_active_count, 1U);
+            mal(d_obs_p1, b * kInCh * kLen);
+            mal(d_mask_p1, b * kActSpace);
+            ck(cudaMemset(d_obs_p1, 0, b * kInCh * kLen * sizeof(float)), "mortal zero obs_p1");
+            ck(cudaMemset(d_mask_p1, 0, b * kActSpace), "mortal zero mask_p1");
+            mal(d_q46_p1, b * kActSpace);
+            mal(d_act_p1, b);
+            mal(d_ext, b);
+            mal(d_p2_slot_flags, b);
+            mal(d_p2_slots, b);
+            mal(d_p2_kind, b);
+            mal(d_p2_count, 1U);
+            mal(d_obs_p2, b * kInCh * kLen);
+            mal(d_mask_p2, b * kActSpace);
+            mal(d_act_p2, b);
+            ck(cudaMallocHost(&h_counts, 2U * sizeof(mahcu::u32)), "mortal eng pinned");
+        } catch (...) {
+            cleanup();
+            throw;
+        }
     }
 
-    ~Impl() {
+    void cleanup() noexcept {
         auto fr = [](auto*& p) {
             if (p != nullptr) {
                 (void)cudaFree(p);
@@ -111,8 +119,15 @@ struct MortalV4GpuEngine::Impl {
             h_counts = nullptr;
         }
         destroy_mortal_sp_workspace(sp_ws);
+        sp_ws = nullptr;
         destroy_mortal_workspace(net_ws);
+        net_ws = nullptr;
         destroy_mortal_weights(w);
+        w = nullptr;
+    }
+
+    ~Impl() {
+        cleanup();
     }
 };
 
@@ -162,6 +177,7 @@ void MortalV4GpuEngine::encode_obs_from_batch_async(
 
     const unsigned int blks = static_cast<unsigned int>((n + 255) / 256);
     mortal_iota_kernel<<<blks, 256U, 0U, s>>>(impl_->d_active_lanes, n);
+    ck(cudaGetLastError(), "mortal iota launch");
     launch_mortal_encode_base(
         {fb,
          tbl,

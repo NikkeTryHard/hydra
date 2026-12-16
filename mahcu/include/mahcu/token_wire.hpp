@@ -55,7 +55,7 @@ inline constexpr float kInvHundredThousand = 1.0F / 100000.0F;
 
 // XLA (JAX 0.12+) evaluates ``(score * 100.0f) * (1.0f / 100000.0f)``
 // without reassociating 100 into kInvHundredThousand.
-MAHCU_HD inline constexpr float scale_score(int score_units) noexcept {
+MAHCU_HD constexpr float scale_score(int score_units) noexcept {
     return static_cast<float>(score_units * 100) * kInvHundredThousand;
 }
 

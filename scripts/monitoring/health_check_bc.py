@@ -3,7 +3,7 @@
 
 Inspects locally mirrored ACES files under v7.1/runs/stage1_bc_v711_aces/
 (metrics.jsonl, cluster_telemetry.jsonl, aces_sync_state.json, ckpts/) so it runs
-in <1s without blocking or racing with aces_clearml_bridge.py.
+in <1s without blocking or racing with remote_clearml_bridge.py.
 
 Detects hardware, sync, numerics, optimization, critic/belief drift, entropy
 collapse, weight swell, dead G1 heads, and train-vs-val divergence, and logs

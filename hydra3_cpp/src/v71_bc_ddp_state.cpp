@@ -2,10 +2,6 @@
 
 #include <cuda_runtime.h>
 
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-#endif
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -28,16 +24,6 @@
 namespace hydra3::v71::bc_detail {
 
 namespace {
-
-void spin_barrier_relax() noexcept {
-#if defined(__x86_64__) || defined(_M_X64)
-    _mm_pause();
-#elif defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
-#else
-    std::this_thread::yield();
-#endif
-}
 
 void store_crit_compact_slice(
     const std::array<std::uint16_t, static_cast<std::size_t>(kMaxCritBucketH100)>& tmp_idx,
@@ -74,70 +60,6 @@ void store_crit_compact_slice(
 }
 
 }  // namespace
-
-void SpinBarrier::arrive_and_wait() noexcept {
-    const std::uint32_t my_phase = phase_.load(std::memory_order_relaxed);
-    bool last = false;
-    std::uint64_t cur = count_state_.load(std::memory_order_acquire);
-    for (;;) {
-        const auto exp = static_cast<std::uint32_t>(cur >> 32U);
-        const auto rem = static_cast<std::uint32_t>(cur & 0xFFFFFFFFULL);
-        const std::uint32_t next_rem = (rem > 1U) ? (rem - 1U) : exp;
-        const std::uint64_t next =
-            (static_cast<std::uint64_t>(exp) << 32U) | static_cast<std::uint64_t>(next_rem);
-        if (count_state_.compare_exchange_weak(
-                cur,
-                next,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire
-            )) {
-            last = (rem <= 1U);
-            break;
-        }
-    }
-    if (last) {
-        phase_.store(my_phase + 1U, std::memory_order_release);
-        phase_.notify_all();
-        return;
-    }
-    constexpr int kSpinIters = 64000;
-    for (int i = 0; i < kSpinIters; ++i) {
-        if (phase_.load(std::memory_order_acquire) != my_phase) {
-            return;
-        }
-        spin_barrier_relax();
-    }
-    while (phase_.load(std::memory_order_acquire) == my_phase) {
-        phase_.wait(my_phase, std::memory_order_acquire);
-    }
-}
-
-void SpinBarrier::arrive_and_drop() noexcept {
-    const std::uint32_t my_phase = phase_.load(std::memory_order_relaxed);
-    bool last = false;
-    std::uint64_t cur = count_state_.load(std::memory_order_acquire);
-    for (;;) {
-        const auto exp = static_cast<std::uint32_t>(cur >> 32U);
-        const auto rem = static_cast<std::uint32_t>(cur & 0xFFFFFFFFULL);
-        const std::uint32_t next_exp = (exp > 0U) ? (exp - 1U) : 0U;
-        const std::uint32_t next_rem = (rem > 1U) ? (rem - 1U) : next_exp;
-        const std::uint64_t next =
-            (static_cast<std::uint64_t>(next_exp) << 32U) | static_cast<std::uint64_t>(next_rem);
-        if (count_state_.compare_exchange_weak(
-                cur,
-                next,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire
-            )) {
-            last = (rem == 1U);
-            break;
-        }
-    }
-    if (last) {
-        phase_.store(my_phase + 1U, std::memory_order_release);
-        phase_.notify_all();
-    }
-}
 
 void RankState::init(
     const DdpShared& sh,

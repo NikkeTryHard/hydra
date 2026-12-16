@@ -422,7 +422,7 @@ def main() -> int:
 
     tot_r = 0
     tot_y = 0
-    for idx, (p, rec) in enumerate(loaded):
+    for _idx, (p, rec) in enumerate(loaded):
         opp_tag = (
             p.stem
             if len(loaded) > 1

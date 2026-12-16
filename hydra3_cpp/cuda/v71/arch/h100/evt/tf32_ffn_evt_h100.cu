@@ -141,9 +141,7 @@ using TileTf32EvtPingpong = cute::Shape<cute::_128, cute::_128, cute::_32>;
 using TileTf32EvtCoop = cute::Shape<cute::_256, cute::_128, cute::_32>;
 using EpiTileTf32Pingpong = cute::Shape<cute::_64, cute::_32>;
 
-// ============================================================================
 // FF0 Forward TF32 EVT: pre = X @ W1^T + b1 (opt), act = exact_erff_GELU(pre)
-// ============================================================================
 template <class TileShape, class ClusterShape, class KernelSchedule, class EpilogueSchedule>
 struct Tf32Ff0GeluEvtKernel {
     using ElementA = float;
@@ -273,10 +271,8 @@ struct Tf32Ff0GeluEvtKernel {
     }
 };
 
-// ============================================================================
 // FF2 Backward TF32 EVT: d_pre = dGELU(d_out @ W2, pre) + deterministic dbias
 // Reads transposed W2_T[N, K] (ColumnMajor [K, N]) staged in workspace[0..wt_bytes).
-// ============================================================================
 template <
     class TileShape,
     class EpilogueTile,

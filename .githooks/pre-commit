@@ -1,7 +1,123 @@
 #!/usr/bin/env python3
-import os
+"""Fast zero-GPU pre-commit gate: C++/CUDA hygiene + banners, staged Python/shell/TOML/Rust."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
-script = Path(__file__).resolve().parents[1] / "scripts/check_code_hygiene.py"
-os.execv(sys.executable, [sys.executable, str(script)])
+PY_PREFIXES = ("scripts/", "mahcu/tests/", "mahcu/bench/", "mahcu/tools/", "hydra3_tpu/")
+PY_EXACT = frozenset({"tests/engine_parity.py", ".githooks/pre-commit"})
+TOML_EXACT = frozenset({"pyproject.toml", "native/bc/Cargo.toml", ".cargo/config.toml"})
+
+
+def _resolve_repo_root() -> Path:
+    res = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        return Path(res.stdout.strip()).resolve()
+    return Path(__file__).resolve().parents[1]
+
+
+def _find_tool(root: Path, name: str) -> str | None:
+    pixi_bin = root / ".pixi" / "envs" / "default" / "bin" / name
+    if pixi_bin.is_file():
+        return str(pixi_bin)
+    return shutil.which(name)
+
+
+def _staged_files(root: Path) -> list[str]:
+    res = subprocess.run(
+        ["git", "-C", str(root), "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0 or not res.stdout:
+        return []
+    return [
+        entry.decode("utf-8", errors="surrogateescape")
+        for entry in res.stdout.split(b"\0")
+        if entry
+    ]
+
+
+def _run(cmd: list[str], cwd: Path) -> int:
+    return subprocess.run(cmd, cwd=str(cwd), check=False).returncode
+
+
+def main() -> int:
+    root = _resolve_repo_root()
+    rc = _run([sys.executable, str(root / "scripts" / "check_code_hygiene.py"), str(root)], root)
+    if rc != 0:
+        return rc
+
+    staged = _staged_files(root)
+    if not staged:
+        return 0
+
+    staged_py = [
+        f for f in staged if f in PY_EXACT or (f.endswith(".py") and f.startswith(PY_PREFIXES))
+    ]
+    if staged_py:
+        ruff = _find_tool(root, "ruff")
+        if ruff is None:
+            print("WARN: pre-commit skipping ruff (not found in .pixi or PATH)", file=sys.stderr)
+        else:
+            for args in (["check", *staged_py], ["format", "--check", *staged_py]):
+                rc = _run([ruff, *args], root)
+                if rc != 0:
+                    return rc
+        pyrefly = _find_tool(root, "pyrefly")
+        if pyrefly is None:
+            print("WARN: pre-commit skipping pyrefly (not found in .pixi or PATH)", file=sys.stderr)
+        else:
+            rc = _run([pyrefly, "check", *staged_py], root)
+            if rc != 0:
+                return rc
+
+    staged_sh = [f for f in staged if f.endswith((".sh", ".slurm"))]
+    if staged_sh:
+        shellcheck = _find_tool(root, "shellcheck")
+        if shellcheck is None:
+            print(
+                "WARN: pre-commit skipping shellcheck (not found in .pixi or PATH)",
+                file=sys.stderr,
+            )
+        else:
+            rc = _run([shellcheck, "-S", "warning", *staged_sh], root)
+            if rc != 0:
+                return rc
+
+    staged_toml = [f for f in staged if f in TOML_EXACT]
+    if staged_toml:
+        taplo = _find_tool(root, "taplo")
+        if taplo is None:
+            print("WARN: pre-commit skipping taplo (not found in .pixi or PATH)", file=sys.stderr)
+        else:
+            rc = _run([taplo, "check", *staged_toml], root)
+            if rc != 0:
+                return rc
+
+    if any(f.startswith("native/bc/") and f.endswith(".rs") for f in staged):
+        cargo = shutil.which("cargo")
+        if cargo is None:
+            print("WARN: pre-commit skipping cargo fmt (not found in PATH)", file=sys.stderr)
+        else:
+            rc = _run(
+                [cargo, "fmt", "--manifest-path", "native/bc/Cargo.toml", "--", "--check"],
+                root,
+            )
+            if rc != 0:
+                return rc
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

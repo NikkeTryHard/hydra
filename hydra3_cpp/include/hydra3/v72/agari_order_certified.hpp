@@ -169,7 +169,7 @@ MAHCU_HD inline std::uint32_t agari_reachable_ura_mask(
         const int cf = (raw_cf > 4) ? 4 : raw_cf;
         const int df = agari_dora_next_face(f);
         const int raw_wf = hero_hand_plus_melds_face34[df];
-        const unsigned int shift =
+        const auto shift =
             static_cast<unsigned int>((raw_wf < 0) ? 0 : ((raw_wf > 20) ? 20 : raw_wf));
         for (int copy = 0; copy < cf; ++copy) {
             if (u_slots >= 5) {
@@ -204,10 +204,9 @@ MAHCU_HD inline AgariCert agari_certify_win(
     }
     const int hero = in.hero_seat & 3;
     const int dlr = in.dealer & 3;
-    if (!in.is_tsumo) {
-        if (in.ron_target_seat < 0 || in.ron_target_seat >= 4 || in.ron_target_seat == hero) {
-            return AgariCert::None;
-        }
+    if (!in.is_tsumo &&
+        (in.ron_target_seat < 0 || in.ron_target_seat >= 4 || in.ron_target_seat == hero)) {
+        return AgariCert::None;
     }
 
     const std::uint32_t iw_pack = agari_pack_init_wind(in.init_wind);

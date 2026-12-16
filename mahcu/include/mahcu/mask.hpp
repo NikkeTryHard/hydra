@@ -192,7 +192,7 @@ MAHCU_HD inline void mask_after_discard_no_chi(
         out87[kActionPonRed] = 0;
         out87[kActionOpenKan] = 0;
     }
-    const int type = to_tile_type(tile);
+    const int type = jax_idx_read(to_tile_type(tile), kTileTypes);
     const bool can_ron = state.players.can_win[player][type] != 0;
     const bool has_yaku = state.players.has_yaku[player][kWinCurrentTile] != 0;
     out87[kActionRon] =

@@ -330,18 +330,37 @@ struct AsyncCheckpointWriter::Impl {
 
     void ensure_resources(std::size_t padded, bool need_opt) {
         if (copy_stream == nullptr) {
-            cuda_check(
-                cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking),
-                "async ckpt stream"
-            );
-            cuda_check(
-                cudaEventCreateWithFlags(&ready_ev, cudaEventDisableTiming),
-                "async ckpt ready ev"
-            );
-            cuda_check(
-                cudaEventCreateWithFlags(&copy_done_ev, cudaEventDisableTiming),
-                "async ckpt done ev"
-            );
+            cudaStream_t st = nullptr;
+            cudaEvent_t ev_r = nullptr;
+            cudaEvent_t ev_d = nullptr;
+            try {
+                cuda_check(
+                    cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking),
+                    "async ckpt stream"
+                );
+                cuda_check(
+                    cudaEventCreateWithFlags(&ev_r, cudaEventDisableTiming),
+                    "async ckpt ready ev"
+                );
+                cuda_check(
+                    cudaEventCreateWithFlags(&ev_d, cudaEventDisableTiming),
+                    "async ckpt done ev"
+                );
+            } catch (...) {
+                if (ev_d != nullptr) {
+                    (void)cudaEventDestroy(ev_d);
+                }
+                if (ev_r != nullptr) {
+                    (void)cudaEventDestroy(ev_r);
+                }
+                if (st != nullptr) {
+                    (void)cudaStreamDestroy(st);
+                }
+                throw;
+            }
+            copy_stream = st;
+            ready_ev = ev_r;
+            copy_done_ev = ev_d;
         }
         if (padded > cap_w) {
             cap_w = 0U;

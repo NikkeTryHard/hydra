@@ -12,10 +12,30 @@ pub(crate) const GRP_OUT_DIM: usize = 24;
 
 /// Lexicographic `itertools.permutations(range(4))`, where `PERMS_24[p][rank0] = seat_abs`.
 pub(crate) const PERMS_24: [[u8; 4]; GRP_OUT_DIM] = [
-    [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1], [0, 3, 1, 2], [0, 3, 2, 1],
-    [1, 0, 2, 3], [1, 0, 3, 2], [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
-    [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0], [2, 3, 0, 1], [2, 3, 1, 0],
-    [3, 0, 1, 2], [3, 0, 2, 1], [3, 1, 0, 2], [3, 1, 2, 0], [3, 2, 0, 1], [3, 2, 1, 0],
+    [0, 1, 2, 3],
+    [0, 1, 3, 2],
+    [0, 2, 1, 3],
+    [0, 2, 3, 1],
+    [0, 3, 1, 2],
+    [0, 3, 2, 1],
+    [1, 0, 2, 3],
+    [1, 0, 3, 2],
+    [1, 2, 0, 3],
+    [1, 2, 3, 0],
+    [1, 3, 0, 2],
+    [1, 3, 2, 0],
+    [2, 0, 1, 3],
+    [2, 0, 3, 1],
+    [2, 1, 0, 3],
+    [2, 1, 3, 0],
+    [2, 3, 0, 1],
+    [2, 3, 1, 0],
+    [3, 0, 1, 2],
+    [3, 0, 2, 1],
+    [3, 1, 0, 2],
+    [3, 1, 2, 0],
+    [3, 2, 0, 1],
+    [3, 2, 1, 0],
 ];
 
 /// Table state at the start of a kyoku (`start_kyoku` event).
@@ -179,11 +199,7 @@ impl GrpModel {
     pub(crate) fn forward_logits(&self, kyokus: &[KyokuStartState]) -> Vec<[f64; GRP_OUT_DIM]> {
         let h_dim = self.hidden;
         let gates = 3 * h_dim;
-        let mut h_states: Vec<Vec<f64>> = self
-            .layers
-            .iter()
-            .map(|_| vec![0.0f64; h_dim])
-            .collect();
+        let mut h_states: Vec<Vec<f64>> = self.layers.iter().map(|_| vec![0.0f64; h_dim]).collect();
         let mut gi = vec![0.0f64; gates];
         let mut gh = vec![0.0f64; gates];
         let mut next_h = vec![0.0f64; h_dim];
@@ -404,13 +420,9 @@ mod tests {
         buf.extend_from_slice(&(layers as u32).to_le_bytes());
         buf.extend_from_slice(&(GRP_OUT_DIM as u32).to_le_bytes());
 
-        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut rng = crate::rng::SplitMix64::from_raw_state(0x1234_5678_9ABC_DEF0);
         let mut next_f32 = || -> f32 {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
+            let z = rng.next_u64();
             let u = ((z >> 40) as f32) / ((1u32 << 24) as f32);
             (u - 0.5) * 0.4
         };
@@ -467,14 +479,20 @@ mod tests {
         for (k, mat) in seq.iter().enumerate() {
             for (s, row) in mat.iter().enumerate() {
                 let row_sum: f32 = row.iter().sum();
-                assert!((row_sum - 1.0).abs() < 1e-5, "step {k} seat {s} row_sum={row_sum}");
+                assert!(
+                    (row_sum - 1.0).abs() < 1e-5,
+                    "step {k} seat {s} row_sum={row_sum}"
+                );
                 for &v in row {
                     assert!((0.0..=1.0).contains(&v), "prob out of [0,1]: {v}");
                 }
             }
             for r in 0..4usize {
                 let col_sum: f32 = mat.iter().map(|row| row[r]).sum();
-                assert!((col_sum - 1.0).abs() < 1e-5, "step {k} rank {r} col_sum={col_sum}");
+                assert!(
+                    (col_sum - 1.0).abs() < 1e-5,
+                    "step {k} rank {r} col_sum={col_sum}"
+                );
             }
         }
 
@@ -537,15 +555,23 @@ mod tests {
                 let r = 1.0 / (1.0 + (-(gi_r + gh_r)).exp());
 
                 let gi_z = l0.b_ih[2 + i]
-                    + (0..7).map(|j| l0.w_ih[(2 + i) * 7 + j] * x0[j]).sum::<f64>();
+                    + (0..7)
+                        .map(|j| l0.w_ih[(2 + i) * 7 + j] * x0[j])
+                        .sum::<f64>();
                 let gh_z = l0.b_hh[2 + i]
-                    + (0..2).map(|j| l0.w_hh[(2 + i) * 2 + j] * h0[j]).sum::<f64>();
+                    + (0..2)
+                        .map(|j| l0.w_hh[(2 + i) * 2 + j] * h0[j])
+                        .sum::<f64>();
                 let z = 1.0 / (1.0 + (-(gi_z + gh_z)).exp());
 
                 let gi_n = l0.b_ih[4 + i]
-                    + (0..7).map(|j| l0.w_ih[(4 + i) * 7 + j] * x0[j]).sum::<f64>();
+                    + (0..7)
+                        .map(|j| l0.w_ih[(4 + i) * 7 + j] * x0[j])
+                        .sum::<f64>();
                 let gh_n = l0.b_hh[4 + i]
-                    + (0..2).map(|j| l0.w_hh[(4 + i) * 2 + j] * h0[j]).sum::<f64>();
+                    + (0..2)
+                        .map(|j| l0.w_hh[(4 + i) * 2 + j] * h0[j])
+                        .sum::<f64>();
                 let n = (gi_n + r * gh_n).tanh();
                 next0[i] = (1.0 - z) * n + z * h0[i];
             }
@@ -559,22 +585,31 @@ mod tests {
                 let r = 1.0 / (1.0 + (-(gi_r + gh_r)).exp());
 
                 let gi_z = l1.b_ih[2 + i]
-                    + (0..2).map(|j| l1.w_ih[(2 + i) * 2 + j] * h0[j]).sum::<f64>();
+                    + (0..2)
+                        .map(|j| l1.w_ih[(2 + i) * 2 + j] * h0[j])
+                        .sum::<f64>();
                 let gh_z = l1.b_hh[2 + i]
-                    + (0..2).map(|j| l1.w_hh[(2 + i) * 2 + j] * h1[j]).sum::<f64>();
+                    + (0..2)
+                        .map(|j| l1.w_hh[(2 + i) * 2 + j] * h1[j])
+                        .sum::<f64>();
                 let z = 1.0 / (1.0 + (-(gi_z + gh_z)).exp());
 
                 let gi_n = l1.b_ih[4 + i]
-                    + (0..2).map(|j| l1.w_ih[(4 + i) * 2 + j] * h0[j]).sum::<f64>();
+                    + (0..2)
+                        .map(|j| l1.w_ih[(4 + i) * 2 + j] * h0[j])
+                        .sum::<f64>();
                 let gh_n = l1.b_hh[4 + i]
-                    + (0..2).map(|j| l1.w_hh[(4 + i) * 2 + j] * h1[j]).sum::<f64>();
+                    + (0..2)
+                        .map(|j| l1.w_hh[(4 + i) * 2 + j] * h1[j])
+                        .sum::<f64>();
                 let n = (gi_n + r * gh_n).tanh();
                 next1[i] = (1.0 - z) * n + z * h1[i];
             }
             h1 = next1;
 
             for p in 0..GRP_OUT_DIM {
-                let exp = model.head_b[p] + model.head_w[p * 2] * h1[0] + model.head_w[p * 2 + 1] * h1[1];
+                let exp =
+                    model.head_b[p] + model.head_w[p * 2] * h1[0] + model.head_w[p * 2 + 1] * h1[1];
                 assert!((got[step][p] - exp).abs() < 1e-12);
             }
         }
@@ -635,13 +670,25 @@ mod tests {
             0.5592225, 0.3820283, 0.0979328,
         ];
         for (i, &exp) in exp_t0_prefix.iter().enumerate() {
-            assert!((got[0][i] - exp).abs() < 1e-6, "t=0[{i}] got={} exp={exp}", got[0][i]);
+            assert!(
+                (got[0][i] - exp).abs() < 1e-6,
+                "t=0[{i}] got={} exp={exp}",
+                got[0][i]
+            );
         }
         for (i, &exp) in exp_t1_prefix.iter().enumerate() {
-            assert!((got[1][i] - exp).abs() < 1e-6, "t=1[{i}] got={} exp={exp}", got[1][i]);
+            assert!(
+                (got[1][i] - exp).abs() < 1e-6,
+                "t=1[{i}] got={} exp={exp}",
+                got[1][i]
+            );
         }
         for (i, &exp) in exp_t2_full.iter().enumerate() {
-            assert!((got[2][i] - exp).abs() < 1e-6, "t=2[{i}] got={} exp={exp}", got[2][i]);
+            assert!(
+                (got[2][i] - exp).abs() < 1e-6,
+                "t=2[{i}] got={} exp={exp}",
+                got[2][i]
+            );
         }
     }
 

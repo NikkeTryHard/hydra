@@ -56,8 +56,13 @@ BenchOptions parse_bench_options(const std::vector<std::string>& args) {
             bopt.tables_dir = std::string(require_arg(args, i, "--tables"));
         } else if (a == "--scorer") {
             const auto sc = require_arg(args, i, "--scorer");
-            bopt.cfg.scorer =
-                (sc == "plain") ? hydra3::ScorerKind::Plain : hydra3::ScorerKind::Edit;
+            if (sc == "edit") {
+                bopt.cfg.scorer = hydra3::ScorerKind::Edit;
+            } else if (sc == "plain") {
+                bopt.cfg.scorer = hydra3::ScorerKind::Plain;
+            } else {
+                throw std::invalid_argument("invalid --scorer: must be edit or plain");
+            }
         } else if (a == "--width") {
             bopt.cfg.width = parse_pos_int(require_arg(args, i, "--width"), "--width");
         } else if (a == "--depth") {

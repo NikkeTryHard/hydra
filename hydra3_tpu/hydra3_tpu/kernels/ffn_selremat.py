@@ -52,10 +52,10 @@ def _choose_tiles(m_raw: int) -> tuple[int, int, int]:
 
 def _ffn_fused_ar_fwd_pallas(
     srcs_pad: tuple[jax.Array, ...],  # M x [M_pad, W] bf16
-    q_8w: jax.Array,                  # [8, W] bf16 (ignored if M==1)
-    gamma_8w: jax.Array,              # [8, W] bf16
-    w_gu: jax.Array,                  # [2F, W] bf16
-    w_down: jax.Array,                # [W, F] bf16
+    q_8w: jax.Array,  # [8, W] bf16 (ignored if M==1)
+    gamma_8w: jax.Array,  # [8, W] bf16
+    w_gu: jax.Array,  # [2F, W] bf16
+    w_down: jax.Array,  # [W, F] bf16
     *,
     eps: float,
     m_tile: int,
@@ -80,7 +80,7 @@ def _ffn_fused_ar_fwd_pallas(
         ln_buf, gu_buf, act_buf, xin_buf = refs[M + 5 : M + 9]
 
         g_8w = gamma_ref[...].astype(jnp.float32)  # [8, W]
-        q_8w_f = q_ref[...].astype(jnp.float32)    # [8, W]
+        q_8w_f = q_ref[...].astype(jnp.float32)  # [8, W]
         w_gu_v = w_gu_ref[...]
         w_dn_v = w_down_ref[...]
 
@@ -107,7 +107,9 @@ def _ffn_fused_ar_fwd_pallas(
                             xc = s_refs[k][r_abs : r_abs + v_ar, c : c + 128].astype(jnp.float32)
                             qc = q_8w_f[:, c : c + 128][None, :, :]
                             sq_128 = sq_128 + xc * xc
-                            dot_128 = dot_128 + (xc.reshape(v_ar // 8, 8, 128) * qc).reshape(v_ar, 128)
+                            dot_128 = dot_128 + (xc.reshape(v_ar // 8, 8, 128) * qc).reshape(
+                                v_ar, 128
+                            )
                         rk = lax.rsqrt(jnp.sum(sq_128, axis=-1, keepdims=True) * inv_w + eps)
                         dk = jnp.sum(dot_128, axis=-1, keepdims=True)
                         logits.append(dk * rk)
@@ -120,9 +122,13 @@ def _ffn_fused_ar_fwd_pallas(
 
                     sq_pa = jnp.zeros((v_ar, 128), dtype=jnp.float32)
                     for c in range(0, W, 128):
-                        xin_c = alphas[0] * s_refs[0][r_abs : r_abs + v_ar, c : c + 128].astype(jnp.float32)
+                        xin_c = alphas[0] * s_refs[0][r_abs : r_abs + v_ar, c : c + 128].astype(
+                            jnp.float32
+                        )
                         for k in range(1, M):
-                            xin_c = xin_c + alphas[k] * s_refs[k][r_abs : r_abs + v_ar, c : c + 128].astype(jnp.float32)
+                            xin_c = xin_c + alphas[k] * s_refs[k][
+                                r_abs : r_abs + v_ar, c : c + 128
+                            ].astype(jnp.float32)
                         xin_buf[r_off : r_off + v_ar, c : c + 128] = xin_c
                         sq_pa = sq_pa + xin_c * xin_c
                     rstd_pa = lax.rsqrt(jnp.sum(sq_pa, axis=-1, keepdims=True) * inv_w + eps)
@@ -131,8 +137,10 @@ def _ffn_fused_ar_fwd_pallas(
                     xc = xin_buf[r_off : r_off + v_ar, c : c + 128]
                     gc = g_8w[:, c : c + 128][None, :, :]
                     ln_buf[r_off : r_off + v_ar, c : c + 128] = (
-                        (xc * rstd_pa).reshape(v_ar // 8, 8, 128) * gc
-                    ).reshape(v_ar, 128).astype(jnp.bfloat16)
+                        ((xc * rstd_pa).reshape(v_ar // 8, 8, 128) * gc)
+                        .reshape(v_ar, 128)
+                        .astype(jnp.bfloat16)
+                    )
 
             # 2. MXU w_gate_up [m_sub=256, W=384] @ [2F=2048, W=384]^T -> gu_buf [256, 2048] bf16
             gu_buf[...] = lax.dot_general(
@@ -153,22 +161,26 @@ def _ffn_fused_ar_fwd_pallas(
             )
             if add_skip:
                 skip_bf = s_refs[-1][s0 : s0 + m_sub, :]
-                y_ref[s0 : s0 + m_sub, :] = (skip_bf.astype(jnp.float32) + delta_f).astype(jnp.bfloat16)
+                y_ref[s0 : s0 + m_sub, :] = (skip_bf.astype(jnp.float32) + delta_f).astype(
+                    jnp.bfloat16
+                )
             else:
                 y_ref[s0 : s0 + m_sub, :] = delta_f.astype(jnp.bfloat16)
 
     in_specs = [pl.BlockSpec((m_tile, W), lambda i: (i, 0)) for _ in range(M)]
-    in_specs.extend([
-        pl.BlockSpec((8, W), lambda i: (0, 0)),
-        pl.BlockSpec((8, W), lambda i: (0, 0)),
-        pl.BlockSpec((2 * F, W), lambda i: (0, 0)),
-        pl.BlockSpec((W, F), lambda i: (0, 0)),
-    ])
+    in_specs.extend(
+        [
+            pl.BlockSpec((8, W), lambda i: (0, 0)),
+            pl.BlockSpec((8, W), lambda i: (0, 0)),
+            pl.BlockSpec((2 * F, W), lambda i: (0, 0)),
+            pl.BlockSpec((W, F), lambda i: (0, 0)),
+        ]
+    )
     scratch = (
-        pltpu.VMEM((m_sub, W), jnp.bfloat16),      # ln_buf
+        pltpu.VMEM((m_sub, W), jnp.bfloat16),  # ln_buf
         pltpu.VMEM((m_sub, 2 * F), jnp.bfloat16),  # gu_buf
-        pltpu.VMEM((m_sub, F), jnp.bfloat16),      # act_buf
-        pltpu.VMEM((m_sub, W), jnp.float32),       # xin_buf
+        pltpu.VMEM((m_sub, F), jnp.bfloat16),  # act_buf
+        pltpu.VMEM((m_sub, W), jnp.float32),  # xin_buf
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
@@ -187,11 +199,11 @@ def _ffn_fused_ar_fwd_pallas(
 
 def _ffn_fused_ar_bwd_pallas(
     srcs_pad: tuple[jax.Array, ...],  # M x [M_pad, W] bf16
-    dy_pad: jax.Array,                # [M_pad, W] bf16 (117/128 masked INSIDE kernel if mask_sb128_pad!)
-    q_8w: jax.Array,                  # [8, W] bf16
-    gamma_8w: jax.Array,              # [8, W] bf16
-    w_gu: jax.Array,                  # [2F, W] bf16
-    w_down: jax.Array,                # [W, F] bf16
+    dy_pad: jax.Array,  # [M_pad, W] bf16 (117/128 masked INSIDE kernel if mask_sb128_pad!)
+    q_8w: jax.Array,  # [8, W] bf16
+    gamma_8w: jax.Array,  # [8, W] bf16
+    w_gu: jax.Array,  # [2F, W] bf16
+    w_down: jax.Array,  # [W, F] bf16
     *,
     eps: float,
     m_tile: int,
@@ -219,9 +231,21 @@ def _ffn_fused_ar_bwd_pallas(
         ds_refs = refs[M + 5 : 2 * M + 5]
         dq_out, dgamma_out, dw_gu_t_out, dw_down_out = refs[2 * M + 5 : 2 * M + 9]
         (
-            dq_acc, dgamma_acc, dw_gu_t_acc, dw_down_acc,
-            xin_buf, ln_buf, dy_sub_buf, gu_buf, act_buf, dact_buf, dgu_buf, dln_buf, dxin_buf,
-            meta_buf, dma_sem,
+            dq_acc,
+            dgamma_acc,
+            dw_gu_t_acc,
+            dw_down_acc,
+            xin_buf,
+            ln_buf,
+            dy_sub_buf,
+            gu_buf,
+            act_buf,
+            dact_buf,
+            dgu_buf,
+            dln_buf,
+            dxin_buf,
+            meta_buf,
+            dma_sem,
         ) = refs[2 * M + 9 : 2 * M + 24]
 
         pid = pl.program_id(0)
@@ -238,7 +262,9 @@ def _ffn_fused_ar_bwd_pallas(
         q_8w_f = q_ref[...].astype(jnp.float32)
         w_gu_v = w_gu_ref[...]
         w_dn_v = w_down_ref[...]
-        tok_ok_96 = jnp.broadcast_to(jnp.arange(v_ar, dtype=jnp.int32)[:, None], (v_ar, 128)) < 21  # rows 96..116 valid, 117..127 pad!
+        tok_ok_96 = (
+            jnp.broadcast_to(jnp.arange(v_ar, dtype=jnp.int32)[:, None], (v_ar, 128)) < 21
+        )  # rows 96..116 valid, 117..127 pad!
 
         for s_idx in range(n_sub):
             s0 = s_idx * m_sub
@@ -251,7 +277,9 @@ def _ffn_fused_ar_bwd_pallas(
                 for c in range(0, W, 128):
                     dy_c = dy_ref[r_abs : r_abs + v_ar, c : c + 128]
                     if need_pad_mask:
-                        dy_c = jnp.where(tok_ok_96, dy_c.astype(jnp.float32), 0.0).astype(jnp.bfloat16)
+                        dy_c = jnp.where(tok_ok_96, dy_c.astype(jnp.float32), 0.0).astype(
+                            jnp.bfloat16
+                        )
                     dy_sub_buf[r_off : r_off + v_ar, c : c + 128] = dy_c
 
                 if M == 1:
@@ -271,12 +299,16 @@ def _ffn_fused_ar_bwd_pallas(
                             xc = s_refs[k][r_abs : r_abs + v_ar, c : c + 128].astype(jnp.float32)
                             qc = q_8w_f[:, c : c + 128][None, :, :]
                             sq_128 = sq_128 + xc * xc
-                            dot_128 = dot_128 + (xc.reshape(v_ar // 8, 8, 128) * qc).reshape(v_ar, 128)
+                            dot_128 = dot_128 + (xc.reshape(v_ar // 8, 8, 128) * qc).reshape(
+                                v_ar, 128
+                            )
                         rk = lax.rsqrt(jnp.sum(sq_128, axis=-1, keepdims=True) * inv_w + eps)
                         dk = jnp.sum(dot_128, axis=-1, keepdims=True)
                         lk = dk * rk
                         meta_buf[1 + k, r_off : r_off + v_ar, :] = jnp.broadcast_to(rk, (v_ar, 128))
-                        meta_buf[1 + M + k, r_off : r_off + v_ar, :] = jnp.broadcast_to(lk, (v_ar, 128))
+                        meta_buf[1 + M + k, r_off : r_off + v_ar, :] = jnp.broadcast_to(
+                            lk, (v_ar, 128)
+                        )
                         logits.append(lk)
                     mx = logits[0]
                     for k in range(1, M):
@@ -286,14 +318,20 @@ def _ffn_fused_ar_bwd_pallas(
                     alphas = []
                     for k in range(M):
                         ak = exps[k] * inv_s
-                        meta_buf[1 + 2 * M + k, r_off : r_off + v_ar, :] = jnp.broadcast_to(ak, (v_ar, 128))
+                        meta_buf[1 + 2 * M + k, r_off : r_off + v_ar, :] = jnp.broadcast_to(
+                            ak, (v_ar, 128)
+                        )
                         alphas.append(ak)
 
                     sq_pa = jnp.zeros((v_ar, 128), dtype=jnp.float32)
                     for c in range(0, W, 128):
-                        xin_c = alphas[0] * s_refs[0][r_abs : r_abs + v_ar, c : c + 128].astype(jnp.float32)
+                        xin_c = alphas[0] * s_refs[0][r_abs : r_abs + v_ar, c : c + 128].astype(
+                            jnp.float32
+                        )
                         for k in range(1, M):
-                            xin_c = xin_c + alphas[k] * s_refs[k][r_abs : r_abs + v_ar, c : c + 128].astype(jnp.float32)
+                            xin_c = xin_c + alphas[k] * s_refs[k][
+                                r_abs : r_abs + v_ar, c : c + 128
+                            ].astype(jnp.float32)
                         xin_buf[r_off : r_off + v_ar, c : c + 128] = xin_c
                         sq_pa = sq_pa + xin_c * xin_c
                     rstd_pa = lax.rsqrt(jnp.sum(sq_pa, axis=-1, keepdims=True) * inv_w + eps)
@@ -303,8 +341,10 @@ def _ffn_fused_ar_bwd_pallas(
                     xc = xin_buf[r_off : r_off + v_ar, c : c + 128]
                     gc = g_8w[:, c : c + 128][None, :, :]
                     ln_buf[r_off : r_off + v_ar, c : c + 128] = (
-                        (xc * rstd_pa).reshape(v_ar // 8, 8, 128) * gc
-                    ).reshape(v_ar, 128).astype(jnp.bfloat16)
+                        ((xc * rstd_pa).reshape(v_ar // 8, 8, 128) * gc)
+                        .reshape(v_ar, 128)
+                        .astype(jnp.bfloat16)
+                    )
 
             # 2. Selective VMEM Remat of w_gate_up + MXU d_act = dy_sub @ w_down
             ln_sub = ln_buf[...]
@@ -328,7 +368,9 @@ def _ffn_fused_ar_bwd_pallas(
                     u_dsilu = u * dsilu_g
                     da = dact_buf[r_off : r_off + v_sw, c : c + 128]
                     dgu_buf[r_off : r_off + v_sw, c : c + 128] = (da * u_dsilu).astype(jnp.bfloat16)
-                    dgu_buf[r_off : r_off + v_sw, F + c : F + c + 128] = (da * silu_g).astype(jnp.bfloat16)
+                    dgu_buf[r_off : r_off + v_sw, F + c : F + c + 128] = (da * silu_g).astype(
+                        jnp.bfloat16
+                    )
 
             # 4. MXU w_down & w_gate_up backward (100% MXU fill on F=1024 & 2F=2048!)
             dw_down_acc[...] = dw_down_acc[...] + lax.dot_general(
@@ -366,7 +408,9 @@ def _ffn_fused_ar_bwd_pallas(
                         dxu_c = (dln_c.reshape(v_ar // 8, 8, 128) * gc).reshape(v_ar, 128)
                         dx_c = (dxu_c - xu_c * dot_pa) * rstd_pa
                         if add_skip:
-                            dx_c = dx_c + dy_sub_buf[r_off : r_off + v_ar, c : c + 128].astype(jnp.float32)
+                            dx_c = dx_c + dy_sub_buf[r_off : r_off + v_ar, c : c + 128].astype(
+                                jnp.float32
+                            )
                         ds_refs[0][r_abs : r_abs + v_ar, c : c + 128] = dx_c.astype(jnp.bfloat16)
                 else:
                     for c in range(0, W, 128):
@@ -374,7 +418,9 @@ def _ffn_fused_ar_bwd_pallas(
                         dln_c = dln_buf[r_off : r_off + v_ar, c : c + 128]
                         gc = g_8w[:, c : c + 128][None, :, :]
                         dxu_c = (dln_c.reshape(v_ar // 8, 8, 128) * gc).reshape(v_ar, 128)
-                        dxin_buf[r_off : r_off + v_ar, c : c + 128] = (dxu_c - xu_c * dot_pa) * rstd_pa
+                        dxin_buf[r_off : r_off + v_ar, c : c + 128] = (
+                            dxu_c - xu_c * dot_pa
+                        ) * rstd_pa
 
                     d_alphas = []
                     for k in range(M):
@@ -394,20 +440,26 @@ def _ffn_fused_ar_bwd_pallas(
                         ak = meta_buf[1 + 2 * M + k, r_off : r_off + v_ar, :]
                         rk = meta_buf[1 + k, r_off : r_off + v_ar, :]
                         lk = meta_buf[1 + M + k, r_off : r_off + v_ar, :]
-                        dl_k = ak * (d_alphas[k] - s_da)        # [v_ar, 128]
-                        dl_rk = dl_k * rk                        # [v_ar, 128]
-                        c_k = dl_k * lk * (rk * rk) * inv_w      # dl_k * dot_k * rk^3 * inv_w
+                        dl_k = ak * (d_alphas[k] - s_da)  # [v_ar, 128]
+                        dl_rk = dl_k * rk  # [v_ar, 128]
+                        c_k = dl_k * lk * (rk * rk) * inv_w  # dl_k * dot_k * rk^3 * inv_w
                         for c in range(0, W, 128):
                             xk_c = s_refs[k][r_abs : r_abs + v_ar, c : c + 128].astype(jnp.float32)
                             dx_c = dxin_buf[r_off : r_off + v_ar, c : c + 128]
-                            qc = jnp.broadcast_to(q_8w_f[:, c : c + 128][None, :, :], (v_ar // 8, 8, 128)).reshape(v_ar, 128)
+                            qc = jnp.broadcast_to(
+                                q_8w_f[:, c : c + 128][None, :, :], (v_ar // 8, 8, 128)
+                            ).reshape(v_ar, 128)
                             dq_acc[:, c : c + 128] = dq_acc[:, c : c + 128] + jnp.sum(
                                 (dl_rk * xk_c).reshape(v_ar // 8, 8, 128), axis=0
                             )
                             d_sk = ak * dx_c + dl_rk * qc - c_k * xk_c
                             if add_skip and k == M - 1:
-                                d_sk = d_sk + dy_sub_buf[r_off : r_off + v_ar, c : c + 128].astype(jnp.float32)
-                            ds_refs[k][r_abs : r_abs + v_ar, c : c + 128] = d_sk.astype(jnp.bfloat16)
+                                d_sk = d_sk + dy_sub_buf[r_off : r_off + v_ar, c : c + 128].astype(
+                                    jnp.float32
+                                )
+                            ds_refs[k][r_abs : r_abs + v_ar, c : c + 128] = d_sk.astype(
+                                jnp.bfloat16
+                            )
 
         @pl.when(pid == n_tiles - 1)
         def _flush_acc():
@@ -422,13 +474,15 @@ def _ffn_fused_ar_bwd_pallas(
                 cp.wait()
 
     in_specs = [pl.BlockSpec((m_tile, W), lambda i: (i, 0)) for _ in range(M)]
-    in_specs.extend([
-        pl.BlockSpec((m_tile, W), lambda i: (i, 0)),
-        pl.BlockSpec((8, W), lambda i: (0, 0)),
-        pl.BlockSpec((8, W), lambda i: (0, 0)),
-        pl.BlockSpec((2 * F, W), lambda i: (0, 0)),
-        pl.BlockSpec((W, F), lambda i: (0, 0)),
-    ])
+    in_specs.extend(
+        [
+            pl.BlockSpec((m_tile, W), lambda i: (i, 0)),
+            pl.BlockSpec((8, W), lambda i: (0, 0)),
+            pl.BlockSpec((8, W), lambda i: (0, 0)),
+            pl.BlockSpec((2 * F, W), lambda i: (0, 0)),
+            pl.BlockSpec((W, F), lambda i: (0, 0)),
+        ]
+    )
     out_shapes = tuple(jax.ShapeDtypeStruct((M_pad, W), jnp.bfloat16) for _ in range(M)) + (
         jax.ShapeDtypeStruct((8, W), jnp.float32),
         jax.ShapeDtypeStruct((8, W), jnp.float32),
@@ -442,19 +496,19 @@ def _ffn_fused_ar_bwd_pallas(
         pl.BlockSpec(memory_space=pltpu.HBM),
     )
     scratch = (
-        pltpu.VMEM((8, W), jnp.float32),              # dq_acc
-        pltpu.VMEM((8, W), jnp.float32),              # dgamma_acc
-        pltpu.VMEM((W, 2 * F), jnp.float32),          # dw_gu_t_acc
-        pltpu.VMEM((W, F), jnp.float32),              # dw_down_acc
-        pltpu.VMEM((m_sub, W), jnp.float32),          # xin_buf
-        pltpu.VMEM((m_sub, W), jnp.bfloat16),         # ln_buf
-        pltpu.VMEM((m_sub, W), jnp.bfloat16),         # dy_sub_buf
-        pltpu.VMEM((m_sub, 2 * F), jnp.bfloat16),     # gu_buf
-        pltpu.VMEM((m_sub, F), jnp.bfloat16),         # act_buf
-        pltpu.VMEM((m_sub, F), jnp.float32),          # dact_buf
-        pltpu.VMEM((m_sub, 2 * F), jnp.bfloat16),     # dgu_buf
-        pltpu.VMEM((m_sub, W), jnp.float32),          # dln_buf
-        pltpu.VMEM((m_sub, W), jnp.float32),          # dxin_buf
+        pltpu.VMEM((8, W), jnp.float32),  # dq_acc
+        pltpu.VMEM((8, W), jnp.float32),  # dgamma_acc
+        pltpu.VMEM((W, 2 * F), jnp.float32),  # dw_gu_t_acc
+        pltpu.VMEM((W, F), jnp.float32),  # dw_down_acc
+        pltpu.VMEM((m_sub, W), jnp.float32),  # xin_buf
+        pltpu.VMEM((m_sub, W), jnp.bfloat16),  # ln_buf
+        pltpu.VMEM((m_sub, W), jnp.bfloat16),  # dy_sub_buf
+        pltpu.VMEM((m_sub, 2 * F), jnp.bfloat16),  # gu_buf
+        pltpu.VMEM((m_sub, F), jnp.bfloat16),  # act_buf
+        pltpu.VMEM((m_sub, F), jnp.float32),  # dact_buf
+        pltpu.VMEM((m_sub, 2 * F), jnp.bfloat16),  # dgu_buf
+        pltpu.VMEM((m_sub, W), jnp.float32),  # dln_buf
+        pltpu.VMEM((m_sub, W), jnp.float32),  # dxin_buf
         pltpu.VMEM((n_meta, m_sub, 128), jnp.float32),  # meta_buf
         pltpu.SemaphoreType.DMA,
     )
@@ -480,10 +534,10 @@ def make_ffn_fused_ar_op(*, interpret: bool = False):
     @partial(jax.custom_vjp, nondiff_argnums=(5, 6))
     def _op(
         srcs: tuple[jax.Array, ...],  # M x [n_sb, sb_len, W] bf16
-        q_ar: jax.Array,              # [W] bf16
-        gamma_ffn: jax.Array,         # [W] bf16
-        w_gate_up: jax.Array,         # [2F, W] bf16
-        w_down: jax.Array,            # [W, F] bf16
+        q_ar: jax.Array,  # [W] bf16
+        gamma_ffn: jax.Array,  # [W] bf16
+        w_gate_up: jax.Array,  # [2F, W] bf16
+        w_down: jax.Array,  # [W, F] bf16
         eps: float,
         add_skip: bool,
     ) -> jax.Array:
@@ -500,8 +554,16 @@ def make_ffn_fused_ar_op(*, interpret: bool = False):
         q_8w = jnp.broadcast_to(q_ar.astype(jnp.bfloat16)[None, :], (8, W))
         g_8w = jnp.broadcast_to(gamma_ffn.astype(jnp.bfloat16)[None, :], (8, W))
         y_pad = _ffn_fused_ar_fwd_pallas(
-            srcs_flat, q_8w, g_8w, w_gate_up.astype(jnp.bfloat16), w_down.astype(jnp.bfloat16),
-            eps=eps, m_tile=m_tile, m_sub=m_sub, add_skip=add_skip, interpret=interpret,
+            srcs_flat,
+            q_8w,
+            g_8w,
+            w_gate_up.astype(jnp.bfloat16),
+            w_down.astype(jnp.bfloat16),
+            eps=eps,
+            m_tile=m_tile,
+            m_sub=m_sub,
+            add_skip=add_skip,
+            interpret=interpret,
         )
         return y_pad[:m_raw].reshape(shape0)
 
@@ -521,8 +583,16 @@ def make_ffn_fused_ar_op(*, interpret: bool = False):
         w_gu_bf = w_gate_up.astype(jnp.bfloat16)
         w_dn_bf = w_down.astype(jnp.bfloat16)
         y_pad = _ffn_fused_ar_fwd_pallas(
-            srcs_flat, q_8w, g_8w, w_gu_bf, w_dn_bf,
-            eps=eps, m_tile=m_tile, m_sub=m_sub, add_skip=add_skip, interpret=interpret,
+            srcs_flat,
+            q_8w,
+            g_8w,
+            w_gu_bf,
+            w_dn_bf,
+            eps=eps,
+            m_tile=m_tile,
+            m_sub=m_sub,
+            add_skip=add_skip,
+            interpret=interpret,
         )
         dt_carriers = (
             tuple(jnp.empty((0,), dtype=s.dtype) for s in srcs),
@@ -531,9 +601,7 @@ def make_ffn_fused_ar_op(*, interpret: bool = False):
             jnp.empty((0,), dtype=w_gate_up.dtype),
             jnp.empty((0,), dtype=w_down.dtype),
         )
-        return y_pad[:m_raw].reshape(shape0), (
-            srcs_flat, q_8w, g_8w, w_gu_bf, w_dn_bf, dt_carriers
-        )
+        return y_pad[:m_raw].reshape(shape0), (srcs_flat, q_8w, g_8w, w_gu_bf, w_dn_bf, dt_carriers)
 
     def _bwd(eps, add_skip, res, dy):
         srcs_flat, q_8w, g_8w, w_gu_bf, w_dn_bf, dt_carriers = res
@@ -544,16 +612,27 @@ def make_ffn_fused_ar_op(*, interpret: bool = False):
         m_tile, m_sub, m_pad = _choose_tiles(m_raw)
         # Fold 11-token 117/128 superblock pad-mask directly INSIDE _ffn_fused_ar_bwd_pallas
         # (ZERO standalone XLA HBM copy on dy!)
-        mask_sb128_pad = (len(shape0) == 3 and shape0[1] == 128)
+        mask_sb128_pad = len(shape0) == 3 and shape0[1] == 128
         dy_flat = dy.reshape(m_raw, W).astype(jnp.bfloat16)
         if m_pad > m_raw:
             dy_flat = jnp.pad(dy_flat, ((0, m_pad - m_raw), (0, 0)))
         dsrcs_pad, dq_8w, dg_8w, dw_gu_t, dw_dn = _ffn_fused_ar_bwd_pallas(
-            srcs_flat, dy_flat, q_8w, g_8w, w_gu_bf, w_dn_bf,
-            eps=eps, m_tile=m_tile, m_sub=m_sub, add_skip=add_skip,
-            mask_sb128_pad=mask_sb128_pad, interpret=interpret,
+            srcs_flat,
+            dy_flat,
+            q_8w,
+            g_8w,
+            w_gu_bf,
+            w_dn_bf,
+            eps=eps,
+            m_tile=m_tile,
+            m_sub=m_sub,
+            add_skip=add_skip,
+            mask_sb128_pad=mask_sb128_pad,
+            interpret=interpret,
         )
-        dsrcs = tuple(d[:m_raw].reshape(shape0).astype(dt.dtype) for d, dt in zip(dsrcs_pad, dt_srcs))
+        dsrcs = tuple(
+            d[:m_raw].reshape(shape0).astype(dt.dtype) for d, dt in zip(dsrcs_pad, dt_srcs)
+        )
         dq = jnp.sum(dq_8w, axis=0).astype(dt_q.dtype)
         dg = jnp.sum(dg_8w, axis=0).astype(dt_g.dtype)
         dw_gu = jnp.swapaxes(dw_gu_t, 0, 1).astype(dt_wgu.dtype)

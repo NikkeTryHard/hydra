@@ -1,3 +1,5 @@
+#include <cuda_runtime_api.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -7,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -19,10 +22,12 @@
 
 #include "hydra3/v71/mjai_rung1_bridge.hpp"
 #include "hydra3/v72/v72_bnet.hpp"
+#include "hydra3/v72/v72_config.hpp"
 #include "hydra3/v72/v72_gpu_target.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "hydra3/v72/v72_ponder.hpp"
 #include "mahcu/action.hpp"
+#include "mahcu/cuda_batch.hpp"
 #include "mahcu/meld.hpp"
 #include "mahcu/tables_io.hpp"
 
@@ -743,6 +748,203 @@ StateReqV72 parse_state_req(JsonCursor& c) {
     return r;
 }
 
+inline constexpr int kR0MaxAct = 125;
+
+void ck_cuda(cudaError_t err, const char* msg) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
+    }
+}
+
+template <typename T>
+void alloc_dev_zero(T*& ptr, std::size_t count) {
+    void* raw = nullptr;
+    ck_cuda(cudaMalloc(&raw, count * sizeof(T)), "mjai r0 malloc");
+    ptr = static_cast<T*>(raw);
+    ck_cuda(cudaMemset(ptr, 0, count * sizeof(T)), "mjai r0 memset");
+}
+
+template <typename T>
+void free_dev(T*& ptr) noexcept {
+    if (ptr != nullptr) {
+        (void)cudaFree(ptr);
+        ptr = nullptr;
+    }
+}
+
+// Lightweight B=1 policy-only runner used when search_rung <= 0 (and no override log), avoiding
+// full Rung-1..5 multi-world search workspaces, rollout batches, and ponder thread allocation.
+class Rung0Runner {
+public:
+    Rung0Runner() = default;
+
+    ~Rung0Runner() {
+        free_all();
+    }
+
+    Rung0Runner(const Rung0Runner&) = delete;
+    Rung0Runner& operator=(const Rung0Runner&) = delete;
+    Rung0Runner(Rung0Runner&&) = delete;
+    Rung0Runner& operator=(Rung0Runner&&) = delete;
+
+    void init(const V72ModelConfig& acfg, const mahcu::TableSet& tables) {
+        free_all();
+        try {
+            mahcu::EngineConfig ecfg{};
+            ecfg.fused_riichi = true;
+            batch_ = std::make_unique<mahcu::CudaBatch>(tables.view, ecfg, 1, 72701ULL, false);
+            ws_.allocate(acfg, 1, kR0MaxAct, true);
+            ck_cuda(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "mjai r0 stream");
+            alloc_dev_zero(d_tok71_, 39U * 64U);
+            alloc_dev_zero(d_tok72_, static_cast<std::size_t>(kV72PublicWireFloats));
+            alloc_dev_zero(d_desc_d_, static_cast<std::size_t>(kR0MaxAct) * 16U);
+            alloc_dev_zero(d_desc_c_, static_cast<std::size_t>(kR0MaxAct) * 16U);
+            alloc_dev_zero(d_ev_, 72U);
+            alloc_dev_zero(d_evl_, 1U);
+            alloc_dev_zero(d_off1_, 1U);
+            alloc_dev_zero(d_lc1_, 1U);
+        } catch (...) {
+            free_all();
+            throw;
+        }
+    }
+
+    void free_all() noexcept {
+        ws_.free_all();
+        batch_.reset();
+        free_dev(d_tok71_);
+        free_dev(d_tok72_);
+        free_dev(d_desc_d_);
+        free_dev(d_desc_c_);
+        free_dev(d_ev_);
+        free_dev(d_evl_);
+        free_dev(d_off1_);
+        free_dev(d_lc1_);
+        if (stream_ != nullptr) {
+            (void)cudaStreamDestroy(stream_);
+            stream_ = nullptr;
+        }
+    }
+
+    int infer_action(const mahcu::State& root_state, const V72ModelParams& actor) {
+        batch_->upload_state_broadcast_async(root_state, 1, stream_);
+        mahcu::PacketV72DenseViews pv{};
+        pv.tok_v71_bf16 = d_tok71_;
+        pv.desc_i8 = d_desc_d_;
+        pv.tok_v72_pub_bf16 = d_tok72_;
+        pv.events_u32 = actor.cfg.enable_event_gru ? d_ev_ : nullptr;
+        pv.event_lens = actor.cfg.enable_event_gru ? d_evl_ : nullptr;
+        batch_->encode_packet_v72_dense_async(pv, stream_);
+
+        std::array<std::int8_t, static_cast<std::size_t>(kR0MaxAct) * 16U> h_desc_d{};
+        std::int32_t h_evl = 0;
+        ck_cuda(
+            cudaMemcpyAsync(
+                h_desc_d.data(),
+                d_desc_d_,
+                h_desc_d.size(),
+                cudaMemcpyDeviceToHost,
+                stream_
+            ),
+            "mjai r0 desc d2h"
+        );
+        if (actor.cfg.enable_event_gru) {
+            ck_cuda(
+                cudaMemcpyAsync(&h_evl, d_evl_, sizeof(h_evl), cudaMemcpyDeviceToHost, stream_),
+                "mjai r0 evl d2h"
+            );
+        }
+        ck_cuda(cudaStreamSynchronize(stream_), "mjai r0 enc sync");
+
+        std::array<std::int8_t, static_cast<std::size_t>(kR0MaxAct) * 16U> h_desc_c{};
+        int num_act = 0;
+        for (int a = 0; a < kR0MaxAct; ++a) {
+            const std::size_t src = static_cast<std::size_t>(a) * 16U;
+            if (h_desc_d[src] >= 0) {
+                const std::size_t dst = static_cast<std::size_t>(num_act) * 16U;
+                std::memcpy(h_desc_c.data() + dst, h_desc_d.data() + src, 16U);
+                ++num_act;
+            }
+        }
+        num_act = std::max(1, num_act);
+        const auto lc_u8 = static_cast<std::uint8_t>(num_act);
+        const std::int32_t evlen = std::clamp(h_evl, 0, kV72MaxEvents);
+        ck_cuda(
+            cudaMemcpyAsync(
+                d_desc_c_,
+                h_desc_c.data(),
+                static_cast<std::size_t>(num_act) * 16U,
+                cudaMemcpyHostToDevice,
+                stream_
+            ),
+            "mjai r0 desc_c h2d"
+        );
+        ck_cuda(
+            cudaMemcpyAsync(d_lc1_, &lc_u8, sizeof(lc_u8), cudaMemcpyHostToDevice, stream_),
+            "mjai r0 lc h2d"
+        );
+        if (actor.cfg.enable_event_gru && evlen > 0) {
+            ck_cuda(
+                cudaMemcpyAsync(d_evl_, &evlen, sizeof(evlen), cudaMemcpyHostToDevice, stream_),
+                "mjai r0 evl h2d"
+            );
+        }
+
+        V72ForwardInput fin{};
+        fin.batch = 1;
+        fin.total_cands = num_act;
+        fin.tokens_bf16 = reinterpret_cast<const __nv_bfloat16*>(d_tok72_);
+        fin.desc_i8 = d_desc_c_;
+        fin.offsets = d_off1_;
+        fin.legal_count = d_lc1_;
+        fin.events_u32 = (actor.cfg.enable_event_gru && evlen > 0) ? d_ev_ : nullptr;
+        fin.event_lens = (actor.cfg.enable_event_gru && evlen > 0) ? d_evl_ : nullptr;
+        fin.event_seq_len = (actor.cfg.enable_event_gru && evlen > 0) ? evlen : 0;
+        fin.skip_value_head = true;
+        fin.skip_belief_heads = true;
+        V72ForwardOutput fout{};
+        v72_model_forward(actor, ws_, fin, fout, false, stream_);
+        if (fout.action_logits == nullptr) {
+            throw std::runtime_error("mjai-serve-v72: null Rung-0 action logits");
+        }
+
+        std::array<float, static_cast<std::size_t>(kR0MaxAct)> h_logits{};
+        ck_cuda(
+            cudaMemcpyAsync(
+                h_logits.data(),
+                fout.action_logits,
+                static_cast<std::size_t>(num_act) * sizeof(float),
+                cudaMemcpyDeviceToHost,
+                stream_
+            ),
+            "mjai r0 logits d2h"
+        );
+        ck_cuda(cudaStreamSynchronize(stream_), "mjai r0 fwd sync");
+        int best_i = 0;
+        float best_v = h_logits[0];
+        for (int idx = 1; idx < num_act; ++idx) {
+            if (h_logits[static_cast<std::size_t>(idx)] > best_v) {
+                best_v = h_logits[static_cast<std::size_t>(idx)];
+                best_i = idx;
+            }
+        }
+        return static_cast<int>(h_desc_c[static_cast<std::size_t>(best_i) * 16U]);
+    }
+
+private:
+    std::unique_ptr<mahcu::CudaBatch> batch_;
+    V72ModelWorkspace ws_;
+    cudaStream_t stream_ = nullptr;
+    std::uint16_t* d_tok71_ = nullptr;
+    std::uint16_t* d_tok72_ = nullptr;
+    std::int8_t* d_desc_d_ = nullptr;
+    std::int8_t* d_desc_c_ = nullptr;
+    std::uint32_t* d_ev_ = nullptr;
+    std::int32_t* d_evl_ = nullptr;
+    std::uint32_t* d_off1_ = nullptr;
+    std::uint8_t* d_lc1_ = nullptr;
+};
+
 class MjaiV72Server {
 public:
     explicit MjaiV72Server(ServeV72Options o, std::ostream& out_stream)
@@ -833,20 +1035,25 @@ public:
             }
         }
 
-        const int init_max_worlds = std::max(
-            {1,
-             opt_.search_bayes_reweight ? (2 * opt_.search_worlds) : opt_.search_worlds,
-             opt_.screen_worlds}
-        );
-        ponder_.init(
-            acfg_,
-            qcfg_,
-            bcfg_,
-            fcfg_,
-            tables_,
-            init_max_worlds,
-            std::max({1, opt_.rollout_lanes, 2 * opt_.confirm_worlds})
-        );
+        use_r0_fast_ = (opt_.search_rung <= 0) && opt_.override_log_path.empty();
+        if (use_r0_fast_) {
+            r0_.init(acfg_, tables_);
+        } else {
+            const int init_max_worlds = std::max(
+                {1,
+                 opt_.search_bayes_reweight ? (2 * opt_.search_worlds) : opt_.search_worlds,
+                 opt_.screen_worlds}
+            );
+            ponder_.init(
+                acfg_,
+                qcfg_,
+                bcfg_,
+                fcfg_,
+                tables_,
+                init_max_worlds,
+                std::max({1, opt_.rollout_lanes, 2 * opt_.confirm_worlds})
+            );
+        }
         session_ = h3_mjai_session_new_v71(opt_.assets_dir.c_str());
         if (session_ == nullptr) {
             throw std::runtime_error(h3_bc_last_error());
@@ -854,7 +1061,11 @@ public:
     }
 
     ~MjaiV72Server() {
-        ponder_.shutdown();
+        if (use_r0_fast_) {
+            r0_.free_all();
+        } else {
+            ponder_.shutdown();
+        }
         if (session_ != nullptr) {
             h3_mjai_session_free(session_);
             session_ = nullptr;
@@ -1013,7 +1224,9 @@ public:
                 reset_slot(slot, pid);
             }
             last_bank_ms_ = 15000;
-            ponder_.clear_cache();
+            if (!use_r0_fast_) {
+                ponder_.clear_cache();
+            }
         } else if (op == "end_kyoku") {
             if (slot != kUnsetSlot && static_cast<std::size_t>(slot) < slot_pon_hist_.size()) {
                 slot_pon_hist_[static_cast<std::size_t>(slot)].reset();
@@ -1023,7 +1236,9 @@ public:
                 }
             }
             last_bank_ms_ = 15000;
-            ponder_.clear_cache();
+            if (!use_r0_fast_) {
+                ponder_.clear_cache();
+            }
         } else {
             throw std::runtime_error("mjai-serve-v72 unknown op: " + op);
         }
@@ -1049,7 +1264,9 @@ private:
                     break;
                 }
             }
-            return all_digits ? rid : json_escape(rid);
+            // RFC-8259: bare JSON integers cannot have leading zeroes (except "0").
+            const bool unquoted_num = (rid == "0") || (!rid.empty() && rid[0] != '0' && all_digits);
+            return unquoted_num ? rid : json_escape(rid);
         };
         for (std::size_t i = 0U; i < states.size(); ++i) {
             const auto& st = states[i];
@@ -1092,22 +1309,28 @@ private:
                 slot_pon_hist_[st.slot].observe_pub(pub);
                 const mahcu::State mst =
                     mahcu_state_from_mjai_public_v72(pub, tables_.view, &slot_pon_hist_[st.slot]);
-                const auto pcfg = make_ponder_cfg(&st.clock, mst.round.round >= 7);
-                const auto sr = ponder_.search_or_hit(
-                    mst,
-                    actor_,
-                    privq_.get(),
-                    bnet_.get(),
-                    fast_ptr_,
-                    pcfg,
-                    nullptr
-                );
-                if (override_log_.is_open()) {
-                    override_log_ << format_override_log_jsonl(sr, st.slot, turn_seq_) << '\n';
-                    override_log_.flush();
+                int best_mahcu_action = 0;
+                if (use_r0_fast_) {
+                    best_mahcu_action = r0_.infer_action(mst, actor_);
+                } else {
+                    const auto pcfg = make_ponder_cfg(&st.clock, mst.round.round >= 7);
+                    const auto sr = ponder_.search_or_hit(
+                        mst,
+                        actor_,
+                        privq_.get(),
+                        bnet_.get(),
+                        fast_ptr_,
+                        pcfg,
+                        nullptr
+                    );
+                    if (override_log_.is_open()) {
+                        override_log_ << format_override_log_jsonl(sr, st.slot, turn_seq_) << '\n';
+                        override_log_.flush();
+                    }
+                    best_mahcu_action = sr.base.best_mahcu_action;
                 }
                 const auto cand_aid =
-                    static_cast<std::uint8_t>(std::clamp(sr.base.best_mahcu_action, 0, 124));
+                    static_cast<std::uint8_t>(std::clamp(best_mahcu_action, 0, 124));
                 bool found = false;
                 for (std::uint8_t k = 0U; k < lc; ++k) {
                     if (aid_buf_[k] == cand_aid) {
@@ -1244,7 +1467,9 @@ private:
     std::unique_ptr<V72ModelParams> fast_;
     const V72ModelParams* fast_ptr_ = nullptr;
     std::ofstream override_log_;
+    bool use_r0_fast_ = false;
     V72PonderEngine ponder_;
+    Rung0Runner r0_;
     H3MjaiSession* session_ = nullptr;
     std::vector<std::uint8_t> slots_;
     std::vector<SlotPonHist> slot_pon_hist_;

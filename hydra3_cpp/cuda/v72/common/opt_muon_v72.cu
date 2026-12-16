@@ -600,6 +600,7 @@ void launch_v72_muon_step(
         v72_muon_prep_kernel<<<grid_1d, kThreads, 0U, stream>>>(prep);
         v72_muon_frob_norm_kernel<<<grid_1d, kThreads, 0U, stream>>>(prep);
     }
+    check_cuda(cudaGetLastError(), "v72_muon_prep");
 
     const float one = 1.0F;
     const float zero = 0.0F;

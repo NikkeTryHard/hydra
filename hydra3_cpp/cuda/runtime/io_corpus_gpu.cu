@@ -63,36 +63,37 @@ constexpr std::size_t kPinnedRingChunkBytes = 64U * 1024U * 1024U;  // 2 x 64 Mi
 
 class PinnedRing {
 public:
-    explicit PinnedRing(std::size_t chunk_bytes) : chunk_bytes_(chunk_bytes) {
-        for (int i = 0; i < 2; ++i) {
-            cuda_check(
-                cudaHostAlloc(
-                    reinterpret_cast<void**>(&buf_[i]),
-                    chunk_bytes_,
-                    cudaHostAllocDefault
-                ),
-                "PinnedRing cudaHostAlloc"
-            );
-            cuda_check(
-                cudaEventCreateWithFlags(&ev_[i], cudaEventDisableTiming),
-                "PinnedRing cudaEventCreate"
-            );
+    explicit PinnedRing(std::size_t chunk_bytes, cudaStream_t stream = nullptr)
+        : chunk_bytes_(chunk_bytes), stream_(stream) {
+        try {
+            for (int i = 0; i < 2; ++i) {
+                cuda_check(
+                    cudaHostAlloc(
+                        reinterpret_cast<void**>(&buf_[i]),
+                        chunk_bytes_,
+                        cudaHostAllocDefault
+                    ),
+                    "PinnedRing cudaHostAlloc"
+                );
+                cuda_check(
+                    cudaEventCreateWithFlags(&ev_[i], cudaEventDisableTiming),
+                    "PinnedRing cudaEventCreate"
+                );
+            }
+        } catch (...) {
+            cleanup();
+            throw;
         }
     }
 
     ~PinnedRing() {
-        for (int i = 0; i < 2; ++i) {
-            if (ev_[i] != nullptr) {
-                (void)cudaEventDestroy(ev_[i]);
-            }
-            if (buf_[i] != nullptr) {
-                (void)cudaFreeHost(buf_[i]);
-            }
-        }
+        cleanup();
     }
 
     PinnedRing(const PinnedRing&) = delete;
     PinnedRing& operator=(const PinnedRing&) = delete;
+    PinnedRing(PinnedRing&&) = delete;
+    PinnedRing& operator=(PinnedRing&&) = delete;
 
     [[nodiscard]] std::byte* slot(int i) const noexcept {
         return buf_[i];
@@ -102,14 +103,43 @@ public:
         return ev_[i];
     }
 
+    void mark_dma_pending(int i) noexcept {
+        pending_[i] = true;
+    }
+
+    void mark_dma_recorded(int i) noexcept {
+        pending_[i] = false;
+    }
+
     [[nodiscard]] std::size_t chunk_bytes() const noexcept {
         return chunk_bytes_;
     }
 
 private:
+    void cleanup() noexcept {
+        if (pending_[0] || pending_[1]) {
+            (void)cudaStreamSynchronize(stream_);
+            pending_[0] = false;
+            pending_[1] = false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (ev_[i] != nullptr) {
+                (void)cudaEventSynchronize(ev_[i]);
+                (void)cudaEventDestroy(ev_[i]);
+                ev_[i] = nullptr;
+            }
+            if (buf_[i] != nullptr) {
+                (void)cudaFreeHost(buf_[i]);
+                buf_[i] = nullptr;
+            }
+        }
+    }
+
     std::size_t chunk_bytes_ = 0U;
+    cudaStream_t stream_ = nullptr;
     std::byte* buf_[2]{nullptr, nullptr};
     cudaEvent_t ev_[2]{nullptr, nullptr};
+    bool pending_[2]{false, false};
 };
 
 void pwrite_all(int fd, const void* buf, std::size_t len, std::uint64_t off) {
@@ -178,7 +208,7 @@ void write_h3corp_from_gpu(
             );
         }
 
-        PinnedRing ring(kPinnedRingChunkBytes);
+        PinnedRing ring(kPinnedRingChunkBytes, stream);
         std::uint32_t payload_crc = 0U;
 
         auto stream_d2h_section = [&](const void* d_src,
@@ -203,7 +233,9 @@ void write_h3corp_from_gpu(
                 cudaMemcpyAsync(ring.slot(0), src_bytes, first_len, cudaMemcpyDeviceToHost, stream),
                 "h3corp D2H prime"
             );
+            ring.mark_dma_pending(0);
             cuda_check(cudaEventRecord(ring.ev(0), stream), "h3corp D2H event");
+            ring.mark_dma_recorded(0);
             issued = first_len;
 
             std::size_t cur_len = first_len;
@@ -222,7 +254,9 @@ void write_h3corp_from_gpu(
                         ),
                         "h3corp D2H next"
                     );
+                    ring.mark_dma_pending(next_slot);
                     cuda_check(cudaEventRecord(ring.ev(next_slot), stream), "h3corp D2H next ev");
+                    ring.mark_dma_recorded(next_slot);
                     issued += next_len;
                 }
 
@@ -362,7 +396,7 @@ void read_h3corp_to_gpu(
     out_views.slot = skip_aux_gpu ? nullptr : dst_arena.at<std::uint16_t>(o_slot);
     out_views.target = skip_aux_gpu ? nullptr : dst_arena.at<float>(o_tgt);
 
-    PinnedRing ring(kPinnedRingChunkBytes);
+    PinnedRing ring(kPinnedRingChunkBytes, stream);
     std::uint32_t payload_crc = 0U;
 
     auto stream_h2d_section = [&](void* d_dst,
@@ -404,7 +438,9 @@ void read_h3corp_to_gpu(
                 ),
                 "h3corp H2D copy"
             );
+            ring.mark_dma_pending(slot);
             cuda_check(cudaEventRecord(ring.ev(slot), stream), "h3corp H2D ev");
+            ring.mark_dma_recorded(slot);
             slot_busy[slot] = true;
             done += len;
             slot ^= 1;

@@ -364,6 +364,7 @@ def run(
 
             expected_tokens = np.asarray(tokens_fn(mahjax_state))
             expected_descriptors = np.asarray(descriptors_fn(mahjax_state))
+            state = None
             if isinstance(encoder, DirectEncoder):
                 state = state_dict(mahjax_state)
                 actual_tokens = encoder.tokens(state)

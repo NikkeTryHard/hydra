@@ -12,6 +12,7 @@
 #include "hydra3/v72/event_gru.hpp"
 #include "hydra3/v72/v72_config.hpp"
 #include "hydra3/v72/v72_gpu_target.hpp"
+#include "hydra3/v72/v72_model.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/packet_v72.hpp"
@@ -101,6 +102,30 @@ TEST(V72Phase0, ConfigParamBudgetsAndWireContracts) {
     EXPECT_EQ(q54.width, 640);
     EXPECT_EQ(sizeof(mahcu::PublicEventV72), 4U);
     EXPECT_EQ(mahcu::kWireVersionV72, 5);
+}
+
+TEST(V72Phase0, EstimateParamCountMatchesAllocatedSlices) {
+    // Regression test for V72-11: v72_estimate_param_count must match exact unpadded slice sum
+    // from build_layout() across actor, recurrent, fast, and distributional PrivQCritic presets.
+    auto q14 = hydra3::v72::v72_privq_config_from_names("auto", "14m");
+    auto q14_dist = q14;
+    q14_dist.enable_dist_q_rank4 = true;
+    const std::array<hydra3::v72::V72ModelConfig, 5> cfgs = {
+        hydra3::v72::v72_actor_config_from_name("14m"),
+        hydra3::v72::v72_actor_config_from_name("14m_rec"),
+        hydra3::v72::v72_fast_12m_config(),
+        q14,
+        q14_dist,
+    };
+    for (std::size_t i = 0U; i < cfgs.size(); ++i) {
+        hydra3::v72::V72ModelParams params;
+        params.allocate_and_init(cfgs[i], 72110ULL + i, false);
+        std::size_t actual_numel = 0U;
+        for (const auto& s : params.slices) {
+            actual_numel += s.numel;
+        }
+        EXPECT_EQ(hydra3::v72::v72_estimate_param_count(cfgs[i]), actual_numel) << "cfg_idx=" << i;
+    }
 }
 
 TEST(V72Phase0, ExplicitGpuTargetRequiredAndVerified) {

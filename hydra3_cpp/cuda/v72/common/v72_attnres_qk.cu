@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 #include "hydra3/v72/v72_attnres_qk.hpp"
 
@@ -88,9 +89,7 @@ __device__ __forceinline__ uint4 scale_mul_u4(uint4 x, uint4 g, float s) noexcep
     );
 }
 
-// -----------------------------------------------------------------------------
 // 1. QK-RMSNorm Forward & Backward (HD=64, arbitrary H such as 10 or 6)
-// -----------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(128, 8) v72_qk_rmsnorm_fwd_kernel(
     QkRmsNormV72Config cfg,
@@ -218,9 +217,7 @@ __global__ void __launch_bounds__(128, 8) v72_qk_rmsnorm_bwd_kernel(
     }
 }
 
-// -----------------------------------------------------------------------------
 // 2. Block AttnRes Forward & Backward (arbitrary W multiple of 8, <= 1024)
-// -----------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_fwd_kernel(
     BlockAttnResV72Config cfg,
@@ -498,173 +495,6 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_kernel(
     }
 }
 
-// -----------------------------------------------------------------------------
-// 3. Vectorized BF16/FP32 Elementwise Utilities
-// -----------------------------------------------------------------------------
-
-__global__ void __launch_bounds__(
-    256,
-    4
-) v72_bf16_add_kernel(const Bf16* a, const Bf16* b, Bf16* dst, Sz numel) {
-    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 8U;
-    if (idx + 8U <= numel) {
-        const uint4 av = *reinterpret_cast<const uint4*>(a + idx);
-        const uint4 bv = *reinterpret_cast<const uint4*>(b + idx);
-        const float2 a0 = u32_to_f2(av.x);
-        const float2 a1 = u32_to_f2(av.y);
-        const float2 a2 = u32_to_f2(av.z);
-        const float2 a3 = u32_to_f2(av.w);
-        const float2 b0 = u32_to_f2(bv.x);
-        const float2 b1 = u32_to_f2(bv.y);
-        const float2 b2 = u32_to_f2(bv.z);
-        const float2 b3 = u32_to_f2(bv.w);
-        *reinterpret_cast<uint4*>(dst + idx) = make_uint4(
-            f2_to_u32(a0.x + b0.x, a0.y + b0.y),
-            f2_to_u32(a1.x + b1.x, a1.y + b1.y),
-            f2_to_u32(a2.x + b2.x, a2.y + b2.y),
-            f2_to_u32(a3.x + b3.x, a3.y + b3.y)
-        );
-    } else {
-        for (Sz i = idx; i < numel; ++i) {
-            dst[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
-        }
-    }
-}
-
-__global__ void __launch_bounds__(
-    256,
-    4
-) v72_f32_to_bf16_kernel(const float* src, Bf16* dst, Sz numel) {
-    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 8U;
-    if (idx + 8U <= numel) {
-        const float4 lo = *reinterpret_cast<const float4*>(src + idx);
-        const float4 hi = *reinterpret_cast<const float4*>(src + idx + 4U);
-        *reinterpret_cast<uint4*>(dst + idx) = make_uint4(
-            f2_to_u32(lo.x, lo.y),
-            f2_to_u32(lo.z, lo.w),
-            f2_to_u32(hi.x, hi.y),
-            f2_to_u32(hi.z, hi.w)
-        );
-    } else {
-        for (Sz i = idx; i < numel; ++i) {
-            dst[i] = __float2bfloat16(src[i]);
-        }
-    }
-}
-
-__global__ void __launch_bounds__(
-    256,
-    4
-) v72_bf16_add_into_f32_kernel(const Bf16* src, float* dst, Sz numel) {
-    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 8U;
-    if (idx + 8U <= numel) {
-        const uint4 sv = *reinterpret_cast<const uint4*>(src + idx);
-        const float2 s0 = u32_to_f2(sv.x);
-        const float2 s1 = u32_to_f2(sv.y);
-        const float2 s2 = u32_to_f2(sv.z);
-        const float2 s3 = u32_to_f2(sv.w);
-        float4 lo = *reinterpret_cast<const float4*>(dst + idx);
-        float4 hi = *reinterpret_cast<const float4*>(dst + idx + 4U);
-        lo.x += s0.x;
-        lo.y += s0.y;
-        lo.z += s1.x;
-        lo.w += s1.y;
-        hi.x += s2.x;
-        hi.y += s2.y;
-        hi.z += s3.x;
-        hi.w += s3.y;
-        *reinterpret_cast<float4*>(dst + idx) = lo;
-        *reinterpret_cast<float4*>(dst + idx + 4U) = hi;
-    } else {
-        for (Sz i = idx; i < numel; ++i) {
-            dst[i] += __bfloat162float(src[i]);
-        }
-    }
-}
-
-}  // namespace
-
-void launch_v72_qk_rmsnorm_fwd(
-    const QkRmsNormV72Config& cfg,
-    const QkRmsNormV72FwdViews& v,
-    cudaStream_t stream
-) {
-    if (cfg.rows <= 0 || cfg.heads <= 0 || cfg.head_dim != kHeadDim || v.qgkv_bf16 == nullptr ||
-        v.gamma_q_bf16 == nullptr || v.gamma_k_bf16 == nullptr || v.q_norm_bf16_out == nullptr ||
-        v.k_norm_bf16_out == nullptr) {
-        throw std::invalid_argument("launch_v72_qk_rmsnorm_fwd: invalid args");
-    }
-    const Sz total = static_cast<Sz>(cfg.rows) * static_cast<Sz>(2 * cfg.heads);
-    const unsigned int blocks = static_cast<unsigned int>((total + 15U) / 16U);
-    v72_qk_rmsnorm_fwd_kernel<<<blocks, 128U, 0U, stream>>>(cfg, v);
-}
-
-void launch_v72_qk_rmsnorm_bwd(
-    const QkRmsNormV72Config& cfg,
-    const QkRmsNormV72BwdViews& v,
-    cudaStream_t stream
-) {
-    if (cfg.rows <= 0 || cfg.heads <= 0 || cfg.head_dim != kHeadDim || v.dq_norm_bf16 == nullptr ||
-        v.dk_norm_bf16 == nullptr || v.qgkv_bf16 == nullptr || v.gamma_q_bf16 == nullptr ||
-        v.gamma_k_bf16 == nullptr || v.rstd_q == nullptr || v.rstd_k == nullptr ||
-        v.dqgkv_bf16_io == nullptr) {
-        throw std::invalid_argument("launch_v72_qk_rmsnorm_bwd: invalid args");
-    }
-    const dim3 grid(
-        static_cast<unsigned int>(2 * cfg.heads),
-        static_cast<unsigned int>(kQkBwdRowSplits)
-    );
-    v72_qk_rmsnorm_bwd_kernel<<<grid, 128U, 0U, stream>>>(cfg, v);
-}
-
-void launch_v72_block_attnres_fwd(
-    const BlockAttnResV72Config& cfg,
-    const BlockAttnResV72FwdViews& v,
-    cudaStream_t stream
-) {
-    if (cfg.rows <= 0 || cfg.width <= 0 || (cfg.width % 8) != 0 || cfg.width > 1024 ||
-        cfg.num_sources <= 0 || cfg.num_sources > kV72MaxAttnResSources ||
-        v.query_bf16 == nullptr || v.out_bf16 == nullptr) {
-        throw std::invalid_argument("launch_v72_block_attnres_fwd: invalid args");
-    }
-    for (int s = 0; s < cfg.num_sources; ++s) {
-        if (v.sources_bf16[s] == nullptr) {
-            throw std::invalid_argument("launch_v72_block_attnres_fwd: null source");
-        }
-    }
-    const unsigned int blocks = static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
-    v72_block_attnres_fwd_kernel<<<blocks, static_cast<unsigned int>(kArThreads), 0U, stream>>>(
-        cfg,
-        v
-    );
-}
-
-void launch_v72_block_attnres_bwd(
-    const BlockAttnResV72Config& cfg,
-    const BlockAttnResV72BwdViews& v,
-    cudaStream_t stream
-) {
-    if (cfg.rows <= 0 || cfg.width <= 0 || (cfg.width % 8) != 0 || cfg.width > 1024 ||
-        cfg.num_sources <= 0 || cfg.num_sources > kV72MaxAttnResSources ||
-        v.query_bf16 == nullptr || v.d_out_bf16 == nullptr || v.alpha == nullptr ||
-        v.rstd == nullptr) {
-        throw std::invalid_argument("launch_v72_block_attnres_bwd: invalid args");
-    }
-    for (int s = 0; s < cfg.num_sources; ++s) {
-        if (v.sources_bf16[s] == nullptr || v.d_sources_f32_io[s] == nullptr) {
-            throw std::invalid_argument("launch_v72_block_attnres_bwd: null source/grad");
-        }
-    }
-    const unsigned int max_blocks = 512U;
-    const unsigned int need_blocks =
-        static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
-    const unsigned int blocks = (need_blocks < max_blocks) ? need_blocks : max_blocks;
-    v72_block_attnres_bwd_kernel<<<blocks, static_cast<unsigned int>(kArThreads), 0U, stream>>>(
-        cfg,
-        v
-    );
-}
-
 __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_kernel(
     BlockAttnResV72Config cfg,
     BlockAttnResV72BwdBf16Views v
@@ -830,6 +660,181 @@ __global__ void __launch_bounds__(kArThreads, 5) v72_block_attnres_bwd_bf16_kern
     }
 }
 
+// 3. Vectorized BF16/FP32 Elementwise Utilities
+
+__global__ void __launch_bounds__(
+    256,
+    4
+) v72_bf16_add_kernel(const Bf16* a, const Bf16* b, Bf16* dst, Sz numel) {
+    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 8U;
+    if (idx + 8U <= numel) {
+        const uint4 av = *reinterpret_cast<const uint4*>(a + idx);
+        const uint4 bv = *reinterpret_cast<const uint4*>(b + idx);
+        const float2 a0 = u32_to_f2(av.x);
+        const float2 a1 = u32_to_f2(av.y);
+        const float2 a2 = u32_to_f2(av.z);
+        const float2 a3 = u32_to_f2(av.w);
+        const float2 b0 = u32_to_f2(bv.x);
+        const float2 b1 = u32_to_f2(bv.y);
+        const float2 b2 = u32_to_f2(bv.z);
+        const float2 b3 = u32_to_f2(bv.w);
+        *reinterpret_cast<uint4*>(dst + idx) = make_uint4(
+            f2_to_u32(a0.x + b0.x, a0.y + b0.y),
+            f2_to_u32(a1.x + b1.x, a1.y + b1.y),
+            f2_to_u32(a2.x + b2.x, a2.y + b2.y),
+            f2_to_u32(a3.x + b3.x, a3.y + b3.y)
+        );
+    } else {
+        for (Sz i = idx; i < numel; ++i) {
+            dst[i] = __float2bfloat16(__bfloat162float(a[i]) + __bfloat162float(b[i]));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(
+    256,
+    4
+) v72_f32_to_bf16_kernel(const float* src, Bf16* dst, Sz numel) {
+    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 8U;
+    if (idx + 8U <= numel) {
+        const float4 lo = *reinterpret_cast<const float4*>(src + idx);
+        const float4 hi = *reinterpret_cast<const float4*>(src + idx + 4U);
+        *reinterpret_cast<uint4*>(dst + idx) = make_uint4(
+            f2_to_u32(lo.x, lo.y),
+            f2_to_u32(lo.z, lo.w),
+            f2_to_u32(hi.x, hi.y),
+            f2_to_u32(hi.z, hi.w)
+        );
+    } else {
+        for (Sz i = idx; i < numel; ++i) {
+            dst[i] = __float2bfloat16(src[i]);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(
+    256,
+    4
+) v72_bf16_add_into_f32_kernel(const Bf16* src, float* dst, Sz numel) {
+    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 8U;
+    if (idx + 8U <= numel) {
+        const uint4 sv = *reinterpret_cast<const uint4*>(src + idx);
+        const float2 s0 = u32_to_f2(sv.x);
+        const float2 s1 = u32_to_f2(sv.y);
+        const float2 s2 = u32_to_f2(sv.z);
+        const float2 s3 = u32_to_f2(sv.w);
+        float4 lo = *reinterpret_cast<const float4*>(dst + idx);
+        float4 hi = *reinterpret_cast<const float4*>(dst + idx + 4U);
+        lo.x += s0.x;
+        lo.y += s0.y;
+        lo.z += s1.x;
+        lo.w += s1.y;
+        hi.x += s2.x;
+        hi.y += s2.y;
+        hi.z += s3.x;
+        hi.w += s3.y;
+        *reinterpret_cast<float4*>(dst + idx) = lo;
+        *reinterpret_cast<float4*>(dst + idx + 4U) = hi;
+    } else {
+        for (Sz i = idx; i < numel; ++i) {
+            dst[i] += __bfloat162float(src[i]);
+        }
+    }
+}
+
+void check_cuda(cudaError_t err, const char* tag) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(tag) + ": " + cudaGetErrorString(err));
+    }
+}
+
+}  // namespace
+
+void launch_v72_qk_rmsnorm_fwd(
+    const QkRmsNormV72Config& cfg,
+    const QkRmsNormV72FwdViews& v,
+    cudaStream_t stream
+) {
+    if (cfg.rows <= 0 || cfg.heads <= 0 || cfg.head_dim != kHeadDim || v.qgkv_bf16 == nullptr ||
+        v.gamma_q_bf16 == nullptr || v.gamma_k_bf16 == nullptr || v.q_norm_bf16_out == nullptr ||
+        v.k_norm_bf16_out == nullptr) {
+        throw std::invalid_argument("launch_v72_qk_rmsnorm_fwd: invalid args");
+    }
+    const Sz total = static_cast<Sz>(cfg.rows) * static_cast<Sz>(2 * cfg.heads);
+    const unsigned int blocks = static_cast<unsigned int>((total + 15U) / 16U);
+    v72_qk_rmsnorm_fwd_kernel<<<blocks, 128U, 0U, stream>>>(cfg, v);
+    check_cuda(cudaGetLastError(), "v72_qk_rmsnorm_fwd");
+}
+
+void launch_v72_qk_rmsnorm_bwd(
+    const QkRmsNormV72Config& cfg,
+    const QkRmsNormV72BwdViews& v,
+    cudaStream_t stream
+) {
+    if (cfg.rows <= 0 || cfg.heads <= 0 || cfg.head_dim != kHeadDim || v.dq_norm_bf16 == nullptr ||
+        v.dk_norm_bf16 == nullptr || v.qgkv_bf16 == nullptr || v.gamma_q_bf16 == nullptr ||
+        v.gamma_k_bf16 == nullptr || v.rstd_q == nullptr || v.rstd_k == nullptr ||
+        v.dqgkv_bf16_io == nullptr) {
+        throw std::invalid_argument("launch_v72_qk_rmsnorm_bwd: invalid args");
+    }
+    const dim3 grid(
+        static_cast<unsigned int>(2 * cfg.heads),
+        static_cast<unsigned int>(kQkBwdRowSplits)
+    );
+    v72_qk_rmsnorm_bwd_kernel<<<grid, 128U, 0U, stream>>>(cfg, v);
+    check_cuda(cudaGetLastError(), "v72_qk_rmsnorm_bwd");
+}
+
+void launch_v72_block_attnres_fwd(
+    const BlockAttnResV72Config& cfg,
+    const BlockAttnResV72FwdViews& v,
+    cudaStream_t stream
+) {
+    if (cfg.rows <= 0 || cfg.width <= 0 || (cfg.width % 8) != 0 || cfg.width > 1024 ||
+        cfg.num_sources <= 0 || cfg.num_sources > kV72MaxAttnResSources ||
+        v.query_bf16 == nullptr || v.out_bf16 == nullptr) {
+        throw std::invalid_argument("launch_v72_block_attnres_fwd: invalid args");
+    }
+    for (int s = 0; s < cfg.num_sources; ++s) {
+        if (v.sources_bf16[s] == nullptr) {
+            throw std::invalid_argument("launch_v72_block_attnres_fwd: null source");
+        }
+    }
+    const unsigned int blocks = static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
+    v72_block_attnres_fwd_kernel<<<blocks, static_cast<unsigned int>(kArThreads), 0U, stream>>>(
+        cfg,
+        v
+    );
+    check_cuda(cudaGetLastError(), "v72_block_attnres_fwd");
+}
+
+void launch_v72_block_attnres_bwd(
+    const BlockAttnResV72Config& cfg,
+    const BlockAttnResV72BwdViews& v,
+    cudaStream_t stream
+) {
+    if (cfg.rows <= 0 || cfg.width <= 0 || (cfg.width % 8) != 0 || cfg.width > 1024 ||
+        cfg.num_sources <= 0 || cfg.num_sources > kV72MaxAttnResSources ||
+        v.query_bf16 == nullptr || v.d_out_bf16 == nullptr || v.alpha == nullptr ||
+        v.rstd == nullptr) {
+        throw std::invalid_argument("launch_v72_block_attnres_bwd: invalid args");
+    }
+    for (int s = 0; s < cfg.num_sources; ++s) {
+        if (v.sources_bf16[s] == nullptr || v.d_sources_f32_io[s] == nullptr) {
+            throw std::invalid_argument("launch_v72_block_attnres_bwd: null source/grad");
+        }
+    }
+    const unsigned int max_blocks = 512U;
+    const unsigned int need_blocks =
+        static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
+    const unsigned int blocks = (need_blocks < max_blocks) ? need_blocks : max_blocks;
+    v72_block_attnres_bwd_kernel<<<blocks, static_cast<unsigned int>(kArThreads), 0U, stream>>>(
+        cfg,
+        v
+    );
+    check_cuda(cudaGetLastError(), "v72_block_attnres_bwd");
+}
+
 void launch_v72_block_attnres_bwd_bf16(
     const BlockAttnResV72Config& cfg,
     const BlockAttnResV72BwdBf16Views& v,
@@ -855,6 +860,7 @@ void launch_v72_block_attnres_bwd_bf16(
         static_cast<unsigned int>(kArThreads),
         0U,
         stream>>>(cfg, v);
+    check_cuda(cudaGetLastError(), "v72_block_attnres_bwd_bf16");
 }
 
 void launch_v72_bf16_add(
@@ -870,6 +876,7 @@ void launch_v72_bf16_add(
     const Sz vecs = (numel + 7U) / 8U;
     const unsigned int blocks = static_cast<unsigned int>((vecs + 255U) / 256U);
     v72_bf16_add_kernel<<<blocks, 256U, 0U, stream>>>(a_bf16, b_bf16, dst_bf16, numel);
+    check_cuda(cudaGetLastError(), "v72_bf16_add");
 }
 
 void launch_v72_f32_to_bf16(const float* src_f32, Bf16* dst_bf16, Sz numel, cudaStream_t stream) {
@@ -879,6 +886,7 @@ void launch_v72_f32_to_bf16(const float* src_f32, Bf16* dst_bf16, Sz numel, cuda
     const Sz vecs = (numel + 7U) / 8U;
     const unsigned int blocks = static_cast<unsigned int>((vecs + 255U) / 256U);
     v72_f32_to_bf16_kernel<<<blocks, 256U, 0U, stream>>>(src_f32, dst_bf16, numel);
+    check_cuda(cudaGetLastError(), "v72_f32_to_bf16");
 }
 
 void launch_v72_bf16_add_into_f32(
@@ -893,6 +901,7 @@ void launch_v72_bf16_add_into_f32(
     const Sz vecs = (numel + 7U) / 8U;
     const unsigned int blocks = static_cast<unsigned int>((vecs + 255U) / 256U);
     v72_bf16_add_into_f32_kernel<<<blocks, 256U, 0U, stream>>>(src_bf16, dst_f32, numel);
+    check_cuda(cudaGetLastError(), "v72_bf16_add_into_f32");
 }
 
 }  // namespace hydra3::v72

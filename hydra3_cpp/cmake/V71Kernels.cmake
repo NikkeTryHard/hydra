@@ -1,25 +1,6 @@
-set(HYDRA3_CUTLASS_INCLUDE_DIR "" CACHE PATH "Optional path to CUTLASS include/ directory for sm_90a FFN EVT")
-if("${HYDRA3_CUTLASS_INCLUDE_DIR}" STREQUAL "" AND ("sm_90a" IN_LIST HYDRA3_SPILL_REQUIRED_ARCHS))
-    set(_hydra3_cutlass_tar "${CMAKE_SOURCE_DIR}/vendor/cutlass-v4.9.0-headers.tar.xz")
-    set(_hydra3_cutlass_deps "${CMAKE_BINARY_DIR}/_deps")
-    set(_hydra3_cutlass_inc "${_hydra3_cutlass_deps}/cutlass-v4.9.0/include")
-    if(EXISTS "${_hydra3_cutlass_tar}")
-        if(NOT EXISTS "${_hydra3_cutlass_inc}/cutlass/cutlass.h")
-            file(MAKE_DIRECTORY "${_hydra3_cutlass_deps}")
-            execute_process(
-                COMMAND ${CMAKE_COMMAND} -E tar xf "${_hydra3_cutlass_tar}"
-                WORKING_DIRECTORY "${_hydra3_cutlass_deps}"
-                RESULT_VARIABLE _hydra3_cutlass_tar_rc
-            )
-            if(NOT _hydra3_cutlass_tar_rc EQUAL 0)
-                message(FATAL_ERROR "Failed to extract ${_hydra3_cutlass_tar} (exit ${_hydra3_cutlass_tar_rc})")
-            endif()
-        endif()
-        set(HYDRA3_CUTLASS_INCLUDE_DIR "${_hydra3_cutlass_inc}")
-    endif()
-endif()
+include(${CMAKE_CURRENT_LIST_DIR}/CutlassCommon.cmake)
 
-# CUTLASS sm_90a FFN EVT is the ONLY 90a-real-exclusive CUDA target.
+# CUTLASS sm_90a v7.1 H100 FFN EVT (90a-real-exclusive CUDA target).
 add_library(hydra3_v71_cutlass_sm90a STATIC
     cuda/v71/arch/h100/evt/ff0_gelu_evt.cu
     cuda/v71/arch/h100/evt/ff2_dgelu_evt.cu
@@ -36,19 +17,7 @@ target_link_libraries(hydra3_v71_cutlass_sm90a PRIVATE
     CUDA::cudart
     CUDA::cuda_driver
 )
-if(("sm_90a" IN_LIST HYDRA3_SPILL_REQUIRED_ARCHS) AND EXISTS "${HYDRA3_CUTLASS_INCLUDE_DIR}/cutlass/cutlass.h")
-    set(HYDRA3_CUTLASS_SM90A_CUDA_FLAGS ${HYDRA3_CUDA_FLAGS})
-    list(FIND HYDRA3_CUTLASS_SM90A_CUDA_FLAGS "arch=compute_120a,code=sm_120a" _hydra3_120a_idx)
-    if(NOT _hydra3_120a_idx EQUAL -1)
-        list(REMOVE_AT HYDRA3_CUTLASS_SM90A_CUDA_FLAGS ${_hydra3_120a_idx})
-        if(_hydra3_120a_idx GREATER 0)
-            math(EXPR _hydra3_120a_prev "${_hydra3_120a_idx} - 1")
-            list(GET HYDRA3_CUTLASS_SM90A_CUDA_FLAGS ${_hydra3_120a_prev} _hydra3_prev_tok)
-            if("${_hydra3_prev_tok}" STREQUAL "-gencode")
-                list(REMOVE_AT HYDRA3_CUTLASS_SM90A_CUDA_FLAGS ${_hydra3_120a_prev})
-            endif()
-        endif()
-    endif()
+if(HYDRA3_CUTLASS_SM90A_AVAILABLE)
     set_target_properties(hydra3_v71_cutlass_sm90a PROPERTIES
         CUDA_ARCHITECTURES "90a-real"
         CUDA_SEPARABLE_COMPILATION OFF
@@ -153,6 +122,7 @@ add_library(hydra3_v71_h100_kernels STATIC
     cuda/v71/arch/h100/norm_gelu_f32_h100.cu
     cuda/v71/arch/h100/attnres_f32_h100.cu
     cuda/v71/arch/h100/phase5_h100.cu
+    cuda/v71/arch/h100/phase5_h100_oorasu.cu
 )
 target_include_directories(hydra3_v71_h100_kernels PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_v71_h100_kernels PUBLIC cxx_std_20)
@@ -230,23 +200,38 @@ function(hydra3_define_v71_rl_targets)
         src/cli_common.cpp
         src/bc_eval_v71.cpp
         src/bc_eval_v71_h100.cpp
+        src/bc_eval_v71_h100_runner.cpp
         src/ppo_v71_critic.cpp
+        src/ppo_v71_critic_vrpo.cpp
         src/ppo_league_pfsp.cpp
+        src/ppo_league_pfsp_io.cpp
         src/v71_ppo_parse.cpp
         src/v71_ppo_grp.cpp
+        src/v71_ppo_eval_helpers.cpp
         src/ppo_v71_step.cpp
         src/ppo_v71_ddp_worker.cpp
+        src/ppo_v71_ddp_worker_actor.cpp
+        src/ppo_v71_ddp_worker_phases.cpp
         src/ppo_v71_ddp.cpp
         src/cli_ppo_v71.cpp
         src/ppo_exploiters.cpp
         src/ppo_exploiters_psro.cpp
         src/v71_vrpo_trainer.cpp
         src/v71_oorasu_pmcpa.cpp
+        src/v71_rung1_cli_parse.cpp
         src/v71_rung1_sampler.cpp
+        src/v71_rung1_sampler_heuristics.cpp
         src/v71_rung1_search.cpp
+        src/v71_rung1_search_ws.cpp
+        src/v71_rung1_search_belief.cpp
+        src/v71_rung1_search_vrpo.cpp
+        src/v71_rung1_search_rollout.cpp
+        src/v71_rung1_search_policy.cpp
         src/v71_mjai_rung1_bridge.cpp
         src/v71_rung1_eval.cpp
         src/evaluator_v71.cpp
+        src/evaluator_v71_core.cpp
+        src/evaluator_v71_cli.cpp
     )
     target_include_directories(hydra3_v71_rl_host PUBLIC include PRIVATE src)
     target_compile_features(hydra3_v71_rl_host PUBLIC cxx_std_20)

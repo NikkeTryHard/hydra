@@ -14,6 +14,7 @@
 
 #include "hydra3/arena.hpp"
 #include "v71/runtime/ddp_dma_kernels.cuh"
+#include "v71_host_common.hpp"
 
 namespace hydra3::v71::ddp_detail {
 
@@ -21,29 +22,7 @@ namespace {
 
 constexpr std::size_t kInlineRanks = 16U;
 
-struct ScopedDevRestore {
-    int prev = 0;
-    bool active = false;
-
-    ScopedDevRestore() noexcept {
-        if (cudaGetDevice(&prev) == cudaSuccess) {
-            active = true;
-        } else {
-            (void)cudaGetLastError();
-        }
-    }
-
-    ~ScopedDevRestore() noexcept {
-        if (active) {
-            (void)cudaSetDevice(prev);
-        }
-    }
-
-    ScopedDevRestore(const ScopedDevRestore&) = delete;
-    ScopedDevRestore& operator=(const ScopedDevRestore&) = delete;
-    ScopedDevRestore(ScopedDevRestore&&) = delete;
-    ScopedDevRestore& operator=(ScopedDevRestore&&) = delete;
-};
+using ScopedDevRestore = hydra3::v71::ScopedCudaDevice;
 
 void compute_ring_slices(
     std::size_t numel,

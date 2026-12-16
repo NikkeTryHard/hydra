@@ -111,14 +111,23 @@ struct KyokuTracker {
 impl KyokuTracker {
     fn new(dec_start: usize, start_scores: [i32; 4]) -> Self {
         Self {
-            dec_start, start_scores, riichi_accepted: [false; 4], winners: [false; 4],
-            losers: [false; 4], any_won: false, end_scores: None, acc_deltas: None,
-            hora_scores: None, finalized: false,
+            dec_start,
+            start_scores,
+            riichi_accepted: [false; 4],
+            winners: [false; 4],
+            losers: [false; 4],
+            any_won: false,
+            end_scores: None,
+            acc_deltas: None,
+            hora_scores: None,
+            finalized: false,
         }
     }
 
     fn finalize(&mut self, bufs: &mut ReplayV71Buffers, fallback_scores: Option<[i32; 4]>) {
-        if self.finalized { return; }
+        if self.finalized {
+            return;
+        }
         self.finalized = true;
         let deltas = if let Some(end_sc) = self.end_scores {
             std::array::from_fn(|s| end_sc[s] - self.start_scores[s])
@@ -170,7 +179,14 @@ fn emit_decision_v71(
     };
     let tok_start = bufs.tokens_bf16.len();
     bufs.tokens_bf16.resize(tok_start + TOKEN_ELEMS_V71, 0);
-    encode_tokens_v71(state, actor, &legal_v71, &prep, rules, &mut bufs.tokens_bf16[tok_start..]);
+    encode_tokens_v71(
+        state,
+        actor,
+        &legal_v71,
+        &prep,
+        rules,
+        &mut bufs.tokens_bf16[tok_start..],
+    );
     let (b1, b2a, b2b) = compute_b1_b2_targets(table, state, actor, &prep.tiles_seen);
     bufs.offsets_u32.push(row_off);
     bufs.legal_u8.push(lcnt as u8);
@@ -185,7 +201,10 @@ fn emit_decision_v71(
     true
 }
 
-#[allow(clippy::too_many_arguments, reason = "internal v7.1 kakan + chankan transition")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal v7.1 kakan + chankan transition"
+)]
 fn apply_kakan_v71(
     table: &ShantenTable,
     rules: RuleFlagsV71,
@@ -198,28 +217,51 @@ fn apply_kakan_v71(
 ) -> Result<(), String> {
     let face = tile37_face(t);
     let legal = draw_legal_mask(st, actor);
-    if !emit_decision_v71(table, st, actor as u8, &legal, TILE_WITH_RED + usize::from(face), rules, bufs) {
+    if !emit_decision_v71(
+        table,
+        st,
+        actor as u8,
+        &legal,
+        TILE_WITH_RED + usize::from(face),
+        rules,
+        bufs,
+    ) {
         return Err("kakan not legal".to_owned());
     }
     apply_kakan_pre_chankan_state(st, actor, t)?;
     let mut chankan_ron = [false; 4];
     let mut h = idx + 1;
-    while let Some(RawEvent::Hora { actor: ha, target: ht, .. }) = events.get(h) {
-        if *ha < 4 && *ha != *ht { chankan_ron[*ha] = true; }
+    while let Some(RawEvent::Hora {
+        actor: ha,
+        target: ht,
+        ..
+    }) = events.get(h)
+    {
+        if *ha < 4 && *ha != *ht {
+            chankan_ron[*ha] = true;
+        }
         h += 1;
     }
     let mut any_ron = false;
     for rel in 1..4usize {
         let s = (actor + rel) % 4;
         let rmask = response_legal_mask(st, s, actor, t, true);
-        if !rmask[ACTION_PASS] { continue; }
-        let chosen_resp = if chankan_ron[s] { ACTION_RON } else { ACTION_PASS };
+        if !rmask[ACTION_PASS] {
+            continue;
+        }
+        let chosen_resp = if chankan_ron[s] {
+            ACTION_RON
+        } else {
+            ACTION_PASS
+        };
         any_ron |= chosen_resp == ACTION_RON;
         st.current_player = s as u8;
         if !emit_decision_v71(table, st, s as u8, &rmask, chosen_resp, rules, bufs) {
             return Err("chankan response not legal".to_owned());
         }
-        if chosen_resp == ACTION_PASS && rmask[ACTION_RON] { st.furiten_by_pass[s] = true; }
+        if chosen_resp == ACTION_PASS && rmask[ACTION_RON] {
+            st.furiten_by_pass[s] = true;
+        }
     }
     // Bug 1 fix: mutate n_kan / is_after_kan / ippatsu ONLY after Chankan resolves with no Ron.
     if !any_ron {
@@ -230,7 +272,10 @@ fn apply_kakan_v71(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "shared dahai post-emit transition for normal and fused riichi")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared dahai post-emit transition for normal and fused riichi"
+)]
 fn apply_dahai_after_emit_v71(
     table: &ShantenTable,
     rules: RuleFlagsV71,
@@ -243,13 +288,23 @@ fn apply_dahai_after_emit_v71(
     idx: &mut usize,
     bufs: &mut ReplayV71Buffers,
 ) -> Result<(), String> {
-    let had_after_kan = apply_dahai_pre_response_state(st, actor, t, actual_tsumogiri, was_riichi_decl, events, idx)?;
+    let had_after_kan = apply_dahai_pre_response_state(
+        st,
+        actor,
+        t,
+        actual_tsumogiri,
+        was_riichi_decl,
+        events,
+        idx,
+    )?;
     let mut claim_action_by_seat = peek_claim_actions(events, *idx + 1, t);
     let mut masks = build_response_masks(st, actor, t, had_after_kan);
     let mut any_ron_chosen = false;
     loop {
         let next_seat = if any_ron_chosen {
-            (1..4usize).map(|rel| (actor + rel) % 4).find(|&s| masks[s][ACTION_RON])
+            (1..4usize)
+                .map(|rel| (actor + rel) % 4)
+                .find(|&s| masks[s][ACTION_RON])
         } else {
             next_meld_player_rs(&masks, actor)
         };
@@ -263,7 +318,10 @@ fn apply_dahai_after_emit_v71(
         };
         open_mask[ACTION_PASS] = true;
         let chosen_resp = match claim_action_by_seat[s] {
-            Some(act) if open_mask[act] => { claim_action_by_seat[s] = None; act }
+            Some(act) if open_mask[act] => {
+                claim_action_by_seat[s] = None;
+                act
+            }
             _ => ACTION_PASS,
         };
         st.current_player = s as u8;
@@ -271,13 +329,23 @@ fn apply_dahai_after_emit_v71(
             return Err("response action not legal".to_owned());
         }
         if chosen_resp == ACTION_PASS {
-            if open_mask[ACTION_RON] { st.furiten_by_pass[s] = true; }
-            for (a, &shown) in open_mask.iter().enumerate() { if shown { masks[s][a] = false; } }
+            if open_mask[ACTION_RON] {
+                st.furiten_by_pass[s] = true;
+            }
+            for (a, &shown) in open_mask.iter().enumerate() {
+                if shown {
+                    masks[s][a] = false;
+                }
+            }
         } else if chosen_resp == ACTION_RON {
             any_ron_chosen = true;
             masks[s] = [false; ACTION_COUNT];
             for row in &mut masks {
-                for (a, slot) in row.iter_mut().enumerate() { if a != ACTION_RON { *slot = false; } }
+                for (a, slot) in row.iter_mut().enumerate() {
+                    if a != ACTION_RON {
+                        *slot = false;
+                    }
+                }
             }
         } else {
             break;
@@ -308,7 +376,9 @@ pub(crate) fn replay_mjai_jsonl_v71(
                 if let Some(ns) = meta.names
                     && ns.len() == 4
                 {
-                    player_names = ns.try_into().unwrap_or_else(|_| std::array::from_fn(|_| String::new()));
+                    player_names = ns
+                        .try_into()
+                        .unwrap_or_else(|_| std::array::from_fn(|_| String::new()));
                 } else if let Some(ps) = meta.players
                     && ps.len() == 4
                 {
@@ -322,7 +392,9 @@ pub(crate) fn replay_mjai_jsonl_v71(
             events.push(ev);
         }
     }
-    if events.is_empty() { return Err("empty mjai stream".to_owned()); }
+    if events.is_empty() {
+        return Err("empty mjai stream".to_owned());
+    }
 
     let mut meta_final_scores: Option<[i32; 4]> = None;
     if let RawEvent::StartGame { players: Some(ps) } = &events[0]
@@ -342,11 +414,30 @@ pub(crate) fn replay_mjai_jsonl_v71(
     let mut idx = 0usize;
     while idx < events.len() {
         match &events[idx] {
-            RawEvent::StartKyoku { bakaze, kyoku: k_num, honba, kyoutaku, oya, scores, dora_marker, tehais } => {
+            RawEvent::StartKyoku {
+                bakaze,
+                kyoku: k_num,
+                honba,
+                kyoutaku,
+                oya,
+                scores,
+                dora_marker,
+                tehais,
+            } => {
                 let (st, sc) = build_start_kyoku_state(
-                    bakaze, *k_num, *honba, *kyoutaku, *oya, scores, dora_marker, tehais, &mut game_init_wind,
+                    bakaze,
+                    *k_num,
+                    *honba,
+                    *kyoutaku,
+                    *oya,
+                    scores,
+                    dora_marker,
+                    tehais,
+                    &mut game_init_wind,
                 )?;
-                if let Some(kt) = kyoku.as_mut() { kt.finalize(&mut bufs, Some(sc)); }
+                if let Some(kt) = kyoku.as_mut() {
+                    kt.finalize(&mut bufs, Some(sc));
+                }
                 let k_idx = kyokus.len() as u16;
                 kyokus.push(KyokuStartState {
                     grand_kyoku: st.round_index,
@@ -362,7 +453,9 @@ pub(crate) fn replay_mjai_jsonl_v71(
             }
             RawEvent::Tsumo { actor, pai } => {
                 let st = state_opt.as_mut().ok_or("tsumo before start_kyoku")?;
-                if *actor >= 4 { return Err("bad tsumo actor".to_owned()); }
+                if *actor >= 4 {
+                    return Err("bad tsumo actor".to_owned());
+                }
                 let t = parse_tile37(pai).ok_or("bad tsumo pai")?;
                 st.add_tile(*actor, t);
                 st.current_player = *actor as u8;
@@ -370,37 +463,82 @@ pub(crate) fn replay_mjai_jsonl_v71(
                 st.forbidden_discards[*actor] = 0;
                 st.kan_declared = false;
                 st.live_wall = st.live_wall.saturating_sub(1);
-                if st.river_len[*actor] > 0 { st.is_first_turn = false; }
-                if !st.riichi_accepted[*actor] { st.furiten_by_pass[*actor] = false; }
+                if st.river_len[*actor] > 0 {
+                    st.is_first_turn = false;
+                }
+                if !st.riichi_accepted[*actor] {
+                    st.furiten_by_pass[*actor] = false;
+                }
                 idx += 1;
             }
             RawEvent::Reach { actor } => {
                 let st = state_opt.as_mut().ok_or("reach before start_kyoku")?;
-                if *actor >= 4 { return Err("bad reach actor".to_owned()); }
-                let Some(RawEvent::Dahai { actor: d_actor, pai, tsumogiri }) = events.get(idx + 1) else {
+                if *actor >= 4 {
+                    return Err("bad reach actor".to_owned());
+                }
+                let Some(RawEvent::Dahai {
+                    actor: d_actor,
+                    pai,
+                    tsumogiri,
+                }) = events.get(idx + 1)
+                else {
                     return Err("reach not followed by dahai".to_owned());
                 };
-                if *d_actor != *actor { return Err("reach followed by different actor dahai".to_owned()); }
+                if *d_actor != *actor {
+                    return Err("reach followed by different actor dahai".to_owned());
+                }
                 let t = parse_tile37(pai).ok_or("bad fused reach dahai pai")?;
                 let legacy_legal = draw_legal_mask(st, *actor);
-                if !legacy_legal[ACTION_RIICHI] { return Err("fused reach not legal".to_owned()); }
+                if !legacy_legal[ACTION_RIICHI] {
+                    return Err("fused reach not legal".to_owned());
+                }
                 let chosen_v71 = if (*tsumogiri && legacy_legal[ACTION_TSUMOGIRI])
-                    || (st.last_draw == t as i8 && !legacy_legal[usize::from(t)] && legacy_legal[ACTION_TSUMOGIRI])
-                { ACTION_RIICHI_TSUMOGIRI } else { ACTION_RIICHI_DISCARD_FIRST + usize::from(t) };
-                if !emit_decision_v71(table, st, *actor as u8, &legacy_legal, chosen_v71, rules, &mut bufs) {
+                    || (st.last_draw == t as i8
+                        && !legacy_legal[usize::from(t)]
+                        && legacy_legal[ACTION_TSUMOGIRI])
+                {
+                    ACTION_RIICHI_TSUMOGIRI
+                } else {
+                    ACTION_RIICHI_DISCARD_FIRST + usize::from(t)
+                };
+                if !emit_decision_v71(
+                    table,
+                    st,
+                    *actor as u8,
+                    &legacy_legal,
+                    chosen_v71,
+                    rules,
+                    &mut bufs,
+                ) {
                     return Err("fused riichi discard not legal".to_owned());
                 }
                 let rpos = st.next_history_pos();
                 st.riichi_declared[*actor] = true;
                 st.riichi_declared_pos[*actor] = rpos;
                 st.last_public_pos[*actor] = rpos;
-                pending_double_riichi[*actor] = st.is_first_turn && !st.any_calls && st.river_len[*actor] == 0;
+                pending_double_riichi[*actor] =
+                    st.is_first_turn && !st.any_calls && st.river_len[*actor] == 0;
                 idx += 1;
-                apply_dahai_after_emit_v71(table, rules, st, *actor, t, chosen_v71 == ACTION_RIICHI_TSUMOGIRI, true, &events, &mut idx, &mut bufs)?;
+                apply_dahai_after_emit_v71(
+                    table,
+                    rules,
+                    st,
+                    *actor,
+                    t,
+                    chosen_v71 == ACTION_RIICHI_TSUMOGIRI,
+                    true,
+                    &events,
+                    &mut idx,
+                    &mut bufs,
+                )?;
             }
             RawEvent::ReachAccepted { actor } => {
-                let st = state_opt.as_mut().ok_or("reach_accepted before start_kyoku")?;
-                if *actor >= 4 { return Err("bad reach_accepted actor".to_owned()); }
+                let st = state_opt
+                    .as_mut()
+                    .ok_or("reach_accepted before start_kyoku")?;
+                if *actor >= 4 {
+                    return Err("bad reach_accepted actor".to_owned());
+                }
                 st.riichi_declared[*actor] = false;
                 st.riichi_accepted[*actor] = true;
                 if pending_double_riichi[*actor] {
@@ -410,38 +548,98 @@ pub(crate) fn replay_mjai_jsonl_v71(
                 st.ippatsu[*actor] = true;
                 st.scores[*actor] -= 1000;
                 st.kyotaku = st.kyotaku.saturating_add(1);
-                if let Some(kt) = kyoku.as_mut() { kt.riichi_accepted[*actor] = true; }
+                if let Some(kt) = kyoku.as_mut() {
+                    kt.riichi_accepted[*actor] = true;
+                }
                 idx += 1;
             }
-            RawEvent::Dahai { actor, pai, tsumogiri } => {
+            RawEvent::Dahai {
+                actor,
+                pai,
+                tsumogiri,
+            } => {
                 let st = state_opt.as_mut().ok_or("dahai before start_kyoku")?;
-                if *actor >= 4 { return Err("bad dahai actor".to_owned()); }
+                if *actor >= 4 {
+                    return Err("bad dahai actor".to_owned());
+                }
                 let t = parse_tile37(pai).ok_or("bad dahai pai")?;
                 let legal = draw_legal_mask(st, *actor);
                 let chosen = if (*tsumogiri && legal[ACTION_TSUMOGIRI])
-                    || (st.last_draw == t as i8 && !legal[usize::from(t)] && legal[ACTION_TSUMOGIRI])
-                { ACTION_TSUMOGIRI } else { usize::from(t) };
+                    || (st.last_draw == t as i8
+                        && !legal[usize::from(t)]
+                        && legal[ACTION_TSUMOGIRI])
+                {
+                    ACTION_TSUMOGIRI
+                } else {
+                    usize::from(t)
+                };
                 if !emit_decision_v71(table, st, *actor as u8, &legal, chosen, rules, &mut bufs) {
                     return Err("dahai not legal".to_owned());
                 }
                 let was_rd = st.riichi_declared[*actor];
-                apply_dahai_after_emit_v71(table, rules, st, *actor, t, chosen == ACTION_TSUMOGIRI, was_rd, &events, &mut idx, &mut bufs)?;
+                apply_dahai_after_emit_v71(
+                    table,
+                    rules,
+                    st,
+                    *actor,
+                    t,
+                    chosen == ACTION_TSUMOGIRI,
+                    was_rd,
+                    &events,
+                    &mut idx,
+                    &mut bufs,
+                )?;
             }
-            RawEvent::Chi { actor, target, pai, consumed } => {
-                apply_chi_state(state_opt.as_mut().ok_or("chi before start_kyoku")?, *actor, *target, pai, consumed)?;
+            RawEvent::Chi {
+                actor,
+                target,
+                pai,
+                consumed,
+            } => {
+                apply_chi_state(
+                    state_opt.as_mut().ok_or("chi before start_kyoku")?,
+                    *actor,
+                    *target,
+                    pai,
+                    consumed,
+                )?;
                 idx += 1;
             }
-            RawEvent::Pon { actor, target, pai, consumed } => {
-                apply_pon_state(state_opt.as_mut().ok_or("pon before start_kyoku")?, *actor, *target, pai, consumed)?;
+            RawEvent::Pon {
+                actor,
+                target,
+                pai,
+                consumed,
+            } => {
+                apply_pon_state(
+                    state_opt.as_mut().ok_or("pon before start_kyoku")?,
+                    *actor,
+                    *target,
+                    pai,
+                    consumed,
+                )?;
                 idx += 1;
             }
-            RawEvent::Daiminkan { actor, target, pai, consumed } => {
-                apply_daiminkan_state(state_opt.as_mut().ok_or("daiminkan before start_kyoku")?, *actor, *target, pai, consumed)?;
+            RawEvent::Daiminkan {
+                actor,
+                target,
+                pai,
+                consumed,
+            } => {
+                apply_daiminkan_state(
+                    state_opt.as_mut().ok_or("daiminkan before start_kyoku")?,
+                    *actor,
+                    *target,
+                    pai,
+                    consumed,
+                )?;
                 idx += 1;
             }
             RawEvent::Ankan { actor, consumed } => {
                 let st = state_opt.as_mut().ok_or("ankan before start_kyoku")?;
-                if *actor >= 4 || consumed.len() != 4 { return Err("bad ankan".to_owned()); }
+                if *actor >= 4 || consumed.len() != 4 {
+                    return Err("bad ankan".to_owned());
+                }
                 let face = tile37_face(parse_tile37(&consumed[0]).ok_or("bad ankan tile")?);
                 let f_us = usize::from(face);
                 if st.pon_count[*actor][f_us] > 0 && st.hand34[*actor][f_us] == 1 {
@@ -452,7 +650,15 @@ pub(crate) fn replay_mjai_jsonl_v71(
                     apply_kakan_v71(table, rules, st, *actor, kt, &events, idx, &mut bufs)?;
                 } else {
                     let legal = draw_legal_mask(st, *actor);
-                    if !emit_decision_v71(table, st, *actor as u8, &legal, TILE_WITH_RED + f_us, rules, &mut bufs) {
+                    if !emit_decision_v71(
+                        table,
+                        st,
+                        *actor as u8,
+                        &legal,
+                        TILE_WITH_RED + f_us,
+                        rules,
+                        &mut bufs,
+                    ) {
                         return Err("ankan not legal".to_owned());
                     }
                     apply_ankan_state(st, *actor, face, consumed)?;
@@ -461,77 +667,158 @@ pub(crate) fn replay_mjai_jsonl_v71(
             }
             RawEvent::Kakan { actor, pai } => {
                 let st = state_opt.as_mut().ok_or("kakan before start_kyoku")?;
-                if *actor >= 4 { return Err("bad kakan actor".to_owned()); }
-                apply_kakan_v71(table, rules, st, *actor, parse_tile37(pai).ok_or("bad kakan pai")?, &events, idx, &mut bufs)?;
+                if *actor >= 4 {
+                    return Err("bad kakan actor".to_owned());
+                }
+                apply_kakan_v71(
+                    table,
+                    rules,
+                    st,
+                    *actor,
+                    parse_tile37(pai).ok_or("bad kakan pai")?,
+                    &events,
+                    idx,
+                    &mut bufs,
+                )?;
                 idx += 1;
             }
             RawEvent::Dora { dora_marker } => {
-                if let Some(st) = state_opt.as_mut() { apply_dora_event(st, dora_marker); }
+                if let Some(st) = state_opt.as_mut() {
+                    apply_dora_event(st, dora_marker);
+                }
                 idx += 1;
             }
-            RawEvent::Hora { actor, target, pai, uradora_markers, scores, delta } => {
-                if let Some(st) = state_opt.as_mut() && *actor < 4 && *target < 4 {
+            RawEvent::Hora {
+                actor,
+                target,
+                pai,
+                uradora_markers,
+                scores,
+                delta,
+            } => {
+                if let Some(st) = state_opt.as_mut()
+                    && *actor < 4
+                    && *target < 4
+                {
                     if *actor == *target {
                         let legal = draw_legal_mask(st, *actor);
-                        if !emit_decision_v71(table, st, *actor as u8, &legal, ACTION_TSUMO, rules, &mut bufs) {
+                        if !emit_decision_v71(
+                            table,
+                            st,
+                            *actor as u8,
+                            &legal,
+                            ACTION_TSUMO,
+                            rules,
+                            &mut bufs,
+                        ) {
                             return Err("tsumo not legal".to_owned());
                         }
                     }
                     if let Some(kt) = kyoku.as_mut() {
                         kt.any_won = true;
                         kt.winners[*actor] = true;
-                        if *actor != *target { kt.losers[*target] = true; }
-                        if let Some(sc) = scores && sc.len() == 4 {
+                        if *actor != *target {
+                            kt.losers[*target] = true;
+                        }
+                        if let Some(sc) = scores
+                            && sc.len() == 4
+                        {
                             kt.end_scores = Some([sc[0], sc[1], sc[2], sc[3]]);
                             st.kyotaku = 0;
-                        } else if let Some(dl) = delta && dl.len() == 4 {
+                        } else if let Some(dl) = delta
+                            && dl.len() == 4
+                        {
                             let acc = kt.acc_deltas.get_or_insert([0; 4]);
-                            for i in 0..4 { acc[i] += dl[i]; }
+                            for i in 0..4 {
+                                acc[i] += dl[i];
+                            }
                             st.kyotaku = 0;
                         } else {
                             let sc = kt.hora_scores.get_or_insert(st.scores);
-                            apply_hora_fallback_score(st, *actor, *target, pai.as_deref(), uradora_markers.as_deref(), sc);
+                            apply_hora_fallback_score(
+                                st,
+                                *actor,
+                                *target,
+                                pai.as_deref(),
+                                uradora_markers.as_deref(),
+                                sc,
+                            );
                         }
                     }
                 }
                 idx += 1;
             }
-            RawEvent::Ryukyoku { reason, scores, delta } => {
-                if let Some(st) = state_opt.as_ref() && st.last_draw >= 0 {
+            RawEvent::Ryukyoku {
+                reason,
+                scores,
+                delta,
+            } => {
+                if let Some(st) = state_opt.as_ref()
+                    && st.last_draw >= 0
+                {
                     let cur = usize::from(st.current_player);
                     if cur < 4 {
                         let legal = draw_legal_mask(st, cur);
                         if legal[ACTION_KYUUSHU] {
-                            let _ = emit_decision_v71(table, st, st.current_player, &legal, ACTION_KYUUSHU, rules, &mut bufs);
+                            let _ = emit_decision_v71(
+                                table,
+                                st,
+                                st.current_player,
+                                &legal,
+                                ACTION_KYUUSHU,
+                                rules,
+                                &mut bufs,
+                            );
                         }
                     }
                 }
                 if let Some(kt) = kyoku.as_mut() {
-                    if let Some(sc) = scores && sc.len() == 4 {
+                    if let Some(sc) = scores
+                        && sc.len() == 4
+                    {
                         kt.end_scores = Some([sc[0], sc[1], sc[2], sc[3]]);
-                    } else if let Some(dl) = delta && dl.len() == 4 {
+                    } else if let Some(dl) = delta
+                        && dl.len() == 4
+                    {
                         let acc = kt.acc_deltas.get_or_insert([0; 4]);
-                        for i in 0..4 { acc[i] += dl[i]; }
+                        for i in 0..4 {
+                            acc[i] += dl[i];
+                        }
                     } else if let Some(st) = state_opt.as_ref() {
-                        kt.hora_scores = Some(compute_ryukyoku_fallback_scores(st, reason.as_deref()));
+                        kt.hora_scores =
+                            Some(compute_ryukyoku_fallback_scores(st, reason.as_deref()));
                     }
                 }
                 idx += 1;
             }
             RawEvent::EndKyoku => {
-                if let Some(kt) = kyoku.as_mut() { kt.finalize(&mut bufs, state_opt.as_ref().map(|s| s.scores)); }
+                if let Some(kt) = kyoku.as_mut() {
+                    kt.finalize(&mut bufs, state_opt.as_ref().map(|s| s.scores));
+                }
                 idx += 1;
             }
-            RawEvent::StartGame { .. } | RawEvent::EndGame | RawEvent::Other => { idx += 1; }
+            RawEvent::StartGame { .. } | RawEvent::EndGame | RawEvent::Other => {
+                idx += 1;
+            }
         }
     }
 
-    if let Some(kt) = kyoku.as_mut() { kt.finalize(&mut bufs, state_opt.as_ref().map(|s| s.scores)); }
-    if bufs.legal_u8.is_empty() { return Err("game produced zero decisions".to_owned()); }
-    let init_w = game_init_wind.or_else(|| state_opt.as_ref().map(|s| s.init_wind)).unwrap_or([0, 1, 2, 3]);
-    let leftover = state_opt.as_ref().map_or(0, |s| i32::from(s.kyotaku) * 1000);
+    if let Some(kt) = kyoku.as_mut() {
+        kt.finalize(&mut bufs, state_opt.as_ref().map(|s| s.scores));
+    }
+    if bufs.legal_u8.is_empty() {
+        return Err("game produced zero decisions".to_owned());
+    }
+    let init_w = game_init_wind
+        .or_else(|| state_opt.as_ref().map(|s| s.init_wind))
+        .unwrap_or([0, 1, 2, 3]);
+    let leftover = state_opt
+        .as_ref()
+        .map_or(0, |s| i32::from(s.kyotaku) * 1000);
     let award = |mut sc: [i32; 4]| {
-        if leftover > 0 && let Some(top) = ranks_from_scores(sc, init_w).iter().position(|&r| r == 1) {
+        if leftover > 0
+            && let Some(top) = ranks_from_scores(sc, init_w).iter().position(|&r| r == 1)
+        {
             sc[top] += leftover;
         }
         sc
@@ -539,21 +826,45 @@ pub(crate) fn replay_mjai_jsonl_v71(
     let final_scores = if let Some(sc) = meta_final_scores {
         sc
     } else if let Some(kt) = kyoku.as_ref() {
-        if let Some(sc) = kt.end_scores { sc }
-        else if let Some(dl) = kt.acc_deltas {
-            award(std::array::from_fn(|i| kt.start_scores[i] + dl[i] - if kt.riichi_accepted[i] { 1000 } else { 0 }))
-        } else if let Some(sc) = kt.hora_scores { award(sc) }
-        else if let Some(st) = state_opt.as_ref() { award(st.scores) }
-        else { return Err("no final scores".to_owned()); }
-    } else { return Err("no kyoku".to_owned()); };
+        if let Some(sc) = kt.end_scores {
+            sc
+        } else if let Some(dl) = kt.acc_deltas {
+            award(std::array::from_fn(|i| {
+                kt.start_scores[i] + dl[i] - if kt.riichi_accepted[i] { 1000 } else { 0 }
+            }))
+        } else if let Some(sc) = kt.hora_scores {
+            award(sc)
+        } else if let Some(st) = state_opt.as_ref() {
+            award(st.scores)
+        } else {
+            return Err("no final scores".to_owned());
+        }
+    } else {
+        return Err("no kyoku".to_owned());
+    };
     let ranks = ranks_from_scores(final_scores, init_w);
-    let targets_f32 = bufs.seats_u8.iter().map(|&s| 2.5 - f32::from(ranks[usize::from(s)])).collect();
+    let targets_f32 = bufs
+        .seats_u8
+        .iter()
+        .map(|&s| 2.5 - f32::from(ranks[usize::from(s)]))
+        .collect();
     Ok(EncodedGameV71 {
-        tokens_bf16: bufs.tokens_bf16, actions_i8: bufs.actions_i8, offsets_u32: bufs.offsets_u32,
-        legal_u8: bufs.legal_u8, chosen_u8: bufs.chosen_u8, seats_u8: bufs.seats_u8, targets_f32,
-        b1_owner_u8: bufs.b1_owner_u8, b2a_tenpai_u8: bufs.b2a_tenpai_u8,
-        b2b_waits_u64: bufs.b2b_waits_u64, b3_delta_f32: bufs.b3_delta_f32,
-        b3_outcome_u8: bufs.b3_outcome_u8, scores: final_scores, ranks,
-        names: player_names, kyokus, kyoku_idx: bufs.kyoku_idx,
+        tokens_bf16: bufs.tokens_bf16,
+        actions_i8: bufs.actions_i8,
+        offsets_u32: bufs.offsets_u32,
+        legal_u8: bufs.legal_u8,
+        chosen_u8: bufs.chosen_u8,
+        seats_u8: bufs.seats_u8,
+        targets_f32,
+        b1_owner_u8: bufs.b1_owner_u8,
+        b2a_tenpai_u8: bufs.b2a_tenpai_u8,
+        b2b_waits_u64: bufs.b2b_waits_u64,
+        b3_delta_f32: bufs.b3_delta_f32,
+        b3_outcome_u8: bufs.b3_outcome_u8,
+        scores: final_scores,
+        ranks,
+        names: player_names,
+        kyokus,
+        kyoku_idx: bufs.kyoku_idx,
     })
 }

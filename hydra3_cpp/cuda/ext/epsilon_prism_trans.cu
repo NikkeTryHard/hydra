@@ -8,6 +8,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "ext/epsilon_prism_common.cuh"
 #include "ext/mortal_v4_common.cuh"
@@ -20,6 +22,12 @@ namespace {
 
 using namespace mahcu;
 using Sz = std::size_t;
+
+void ck(cudaError_t e, const char* msg) {
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(e));
+    }
+}
 
 __device__ __forceinline__ float bf16_pre(float x) noexcept {
     return __bfloat162float(__float2bfloat16(x));
@@ -183,7 +191,7 @@ struct CandSmem {
     float riichi_delta[kMaxActPerGame][6];
     float win_exact[10];
     i32 win_cat[4];
-    i8 dora_i8[34];
+    i8 dora_i8[36];  // 4-byte padded so 32-bit loads of [32..33] never overlap th_h37[0][0..1]
     i8 th_h37[64][37];
     u16 th_melds[64][4];
     u8 ch_tmp[34];
@@ -599,9 +607,11 @@ __global__ void __launch_bounds__(64, 4) eps_build_candidates_kernel(EpsCandBuil
     const int tid = static_cast<int>(threadIdx.x);
     __shared__ CandSmem sm;
 
-    if (tid < 34) {
-        sm.dora_i8[tid] = static_cast<i8>(a.parsed[b].dora_mult[tid]);
+    if (tid < 36) {
+        sm.dora_i8[tid] =
+            (tid < 34) ? static_cast<i8>(a.parsed[b].dora_mult[tid]) : static_cast<i8>(0);
     }
+    __syncthreads();  // Ensure all warps finish writing sm.dora_i8 before tid 0 reads it in eps_eval_win_facts.
     if (tid == 0) {
         sm.ps = a.parsed[b];
         sm.n_act = 0;
@@ -1607,6 +1617,7 @@ void launch_epsilon_build_candidates(const EpsCandBuildArgs& a, cudaStream_t str
     if (a.active_b <= 0)
         return;
     eps_build_candidates_kernel<<<static_cast<unsigned int>(a.active_b), 64U, 0U, stream>>>(a);
+    ck(cudaGetLastError(), "eps build_candidates launch");
 }
 
 }  // namespace hydra3::ext::epsilon_detail

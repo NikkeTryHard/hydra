@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "detail/swar_helpers.cuh"
 #include "fast_hand.hpp"
 #include "fast_state.hpp"
 #include "mahcu/common.hpp"
@@ -317,45 +318,6 @@ static_assert(kPlayers * kTileTypesWithRed == kLookaheadHandWords * 4, "hand cop
 static_assert(kPlayers * kMaxMelds * 2 == kLookaheadMeldWords * 4, "meld copy is 32 B");
 static_assert(2 * kTileTypes == kLookaheadDoraWords * 4, "dora rows are 68 B");
 
-// Exact `hand_can_win_all` result for a thirteen-orphans candidate hand: with
-// no rank 2..8 tile dealt every complete set is a 111/999 or honor triplet, so
-// a win on `wait` is a counting test over the thirteen orphan faces. Middle
-// waits can never complete such a hand.
-MAHCU_HD MAHCU_INLINE bool orphan_hand_can_ron(const i8* hand, int wait) {
-    if (hand[wait] >= 4) {
-        return false;
-    }
-    bool wait_is_orphan = false;
-    for (int index = 0; index < 13; ++index) {
-        wait_is_orphan = wait_is_orphan || orphan_tile_of(index) == wait;
-    }
-    if (!wait_is_orphan) {
-        return false;
-    }
-    i32 total = 0;
-    i32 pairs = 0;
-    i32 present = 0;
-    i32 honor_pairs = 0;
-    bool suits_ok = true;
-    bool honors_ok = true;
-    for (int index = 0; index < 13; ++index) {
-        const int tile = orphan_tile_of(index);
-        const i32 count = static_cast<i32>(hand[tile]) + (tile == wait ? 1 : 0);
-        total += count;
-        pairs += count == 2 ? 1 : 0;
-        present += count > 0 ? 1 : 0;
-        if (tile < 27) {
-            suits_ok = suits_ok && (count == 0 || count == 3);
-        } else {
-            honors_ok = honors_ok && count != 1 && count != 4;
-            honor_pairs += count == 2 ? 1 : 0;
-        }
-    }
-    const bool standard = total == 14 && suits_ok && honors_ok && honor_pairs == 1;
-    const bool kokushi = present == 13 && total == 14;
-    return standard || kokushi || pairs == 7;
-}
-
 __global__ void lookahead_kernel(State* states, int games, Tables tables, EngineConfig config) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -449,7 +411,8 @@ __global__ void lookahead_kernel(State* states, int games, Tables tables, Engine
         // and the assembled group words reach every lane with three more.
         const int grp = sl >> 1;
         const int par = sl & 1;
-        const i8* hand = &sh.hand_with_red[static_cast<int>(sh.current)][0];
+        const int cur = static_cast<int>(sh.current);
+        const i8* hand = &sh.hand_with_red[cur][0];
         const int base = (grp < 3) ? grp * 9 : 27;
         const int span = (grp < 3) ? 9 : 7;
         const int half = (span + 1) >> 1;
@@ -477,12 +440,14 @@ __global__ void lookahead_kernel(State* states, int games, Tables tables, Engine
         const u32 hp = __shfl_sync(0xFFFFFFFFU, gword, lane_base + 2);
         const u32 hs = __shfl_sync(0xFFFFFFFFU, gword, lane_base + 4);
         const u32 hz = __shfl_sync(0xFFFFFFFFU, gword, lane_base + 6);
-        kokushi = fast::fast_kokushi_candidate(hm, hp, hs) ? 1U : 0U;
-        if (kokushi == 0U) {
-            const u64 win_mask = fast::fast_can_win_mask(tables, hm, hp, hs, hz);
-            win_lo = static_cast<u32>(win_mask);
-            win_hi = static_cast<u32>(win_mask >> 32U);
+        u64 win_mask = fast::fast_can_win_mask(tables, hm, hp, hs, hz);
+        const bool is_closed = sh.meld_counts[cur] == 0;
+        kokushi = (is_closed && fast::fast_kokushi_candidate(hm, hp, hs)) ? 1U : 0U;
+        if (is_closed) {
+            win_mask |= cuda_detail::kokushi_wait_mask_swar(hm, hp, hs, hz);
         }
+        win_lo = static_cast<u32>(win_mask);
+        win_hi = static_cast<u32>(win_mask >> 32U);
     }
     if (active && sl < kPlayers && sh.target >= 0) {
         const int type = to_tile_type(static_cast<int>(sh.target));
@@ -500,17 +465,10 @@ __global__ void lookahead_kernel(State* states, int games, Tables tables, Engine
     // Phase 3: refresh the current seat's 34 waits, eight lanes at a time.
     if (active) {
         const int player = static_cast<int>(sh.current);
-        if (kokushi != 0U) {
-            for (int wait = sl; wait < kTileTypes; wait += kLookaheadLanesPerGame) {
-                states[game].players.can_win[player][wait] =
-                    orphan_hand_can_ron(&sh.hand_with_red[player][0], wait);
-            }
-        } else {
-            const u64 win_mask = static_cast<u64>(win_lo) | (static_cast<u64>(win_hi) << 32U);
-            for (int wait = sl; wait < kTileTypes; wait += kLookaheadLanesPerGame) {
-                states[game].players.can_win[player][wait] =
-                    ((win_mask >> static_cast<u32>(wait)) & 1ULL) != 0ULL;
-            }
+        const u64 win_mask = static_cast<u64>(win_lo) | (static_cast<u64>(win_hi) << 32U);
+        for (int wait = sl; wait < kTileTypes; wait += kLookaheadLanesPerGame) {
+            states[game].players.can_win[player][wait] =
+                ((win_mask >> static_cast<u32>(wait)) & 1ULL) != 0ULL;
         }
     }
 
@@ -581,9 +539,7 @@ __global__ void lookahead_kernel(State* states, int games, Tables tables, Engine
         const int type = to_tile_type(tile);
         bool can_ron = false;
         if (player == static_cast<int>(sh.current)) {
-            can_ron = sh.kokushi != 0
-                ? orphan_hand_can_ron(hand, type)
-                : ((sh.cur_win_mask >> static_cast<u32>(type)) & 1ULL) != 0ULL;
+            can_ron = ((sh.cur_win_mask >> static_cast<u32>(type)) & 1ULL) != 0ULL;
         } else {
             can_ron = sh.can_win[player] != 0;
         }
@@ -750,13 +706,30 @@ __global__ void extract_v71_oorasu_meta_kernel(fast::DeviceBatch batch, ExtractO
         m.scores4[p] = cm.score[p] * 100;
     }
     if (is_al && (can_ron || can_tsumo)) {
-        const bool is_yak = (cm.fu[seat][kWinCurrentTile] == 0);
+        bool pure_first_turn = false;
+        if (can_tsumo && !can_ron) {
+            int total_melds = 0;
+            for (int p = 0; p < kPlayers; ++p) {
+                const u32 hz_p = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + p)];
+                total_melds += static_cast<int>((hz_p >> 24U) & 7U);
+            }
+            pure_first_turn = ((kFirstDrawIndex - next_ix) <= kPlayers) && (total_melds == 0);
+        }
+        const bool hand_yak = (cm.fu[seat][kWinCurrentTile] == 0);
+        const bool is_yak = hand_yak || pure_first_turn;
         const bool ippatsu = (((f0 >> static_cast<u32>(12 + seat)) & 1U) != 0U) && rii;
         const bool dbl_rii = ((f0 >> static_cast<u32>(8 + seat)) & 1U) != 0U;
         const bool robbing = ((f1 >> 28U) & 1U) != 0U;
         const bool after_kan = ((f1 >> 29U) & 1U) != 0U;
         const bool haitei = ((f1 >> 30U) & 1U) != 0U;
         i32 fan = cm.fan[seat][kWinCurrentTile];
+        if (can_tsumo && !can_ron) {
+            if (hand_yak) {
+                fan += pure_first_turn ? 1 : 0;
+            } else if (pure_first_turn) {
+                fan = 1;
+            }
+        }
         const i32 fu = is_yak ? 0 : cm.fu[seat][kWinCurrentTile];
         if (!is_yak) {
             if (can_ron) {
@@ -836,13 +809,14 @@ struct CudaBatch::Impl {
             !config.one_round;
     }
 
-    void ensure_states() {
+    void ensure_states(cudaStream_t init_stream = nullptr) {
         if (states != nullptr) {
             return;
         }
+        cudaStream_t s = (init_stream != nullptr) ? init_stream : stream;
         const std::size_t state_bytes = static_cast<std::size_t>(games) * sizeof(State);
         check(cudaMalloc(&states, state_bytes), "cudaMalloc states");
-        check(cudaMemsetAsync(states, 0, state_bytes, stream), "cudaMemset states");
+        check(cudaMemsetAsync(states, 0, state_bytes, s), "cudaMemset states");
         check(
             cudaMalloc(&deals, static_cast<std::size_t>(games) * sizeof(u32)),
             "cudaMalloc deals"
@@ -965,12 +939,13 @@ struct CudaBatch::Impl {
         );
     }
 
-    void ensure_states_synced() {
-        ensure_states();
+    void ensure_states_synced(cudaStream_t target_stream = nullptr) {
+        cudaStream_t s = (target_stream != nullptr) ? target_stream : stream;
+        ensure_states(s);
         if (!fast_dirty) {
             return;
         }
-        fast::launch_unpack_states(fast_batch, states, deals, tables, config, stream);
+        fast::launch_unpack_states(fast_batch, states, deals, tables, config, s);
         check(cudaGetLastError(), "unpack_states");
         fast_dirty = false;
     }
@@ -1297,6 +1272,9 @@ struct CudaBatch::Impl {
             "cudaMalloc device_shanten_v71"
         );
     }
+
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
 
     ~Impl() {
         if (stream != nullptr) {
@@ -1847,7 +1825,7 @@ void CudaBatch::download_states_on_stream(State* out, void* cuda_stream) {
     Impl& impl = *impl_;
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
-    impl.ensure_states();
+    impl.ensure_states(s);
     if (impl.fast_valid && impl.fast_dirty) {
         fast::launch_unpack_states(
             impl.fast_batch,
@@ -2375,7 +2353,7 @@ void CudaBatch::encode_packet_v71_dense_async(const PacketV71DenseViews& views, 
         );
         check(cudaGetLastError(), "packet_v71_core_dense_fast_kernel");
     } else {
-        impl.ensure_states_synced();
+        impl.ensure_states_synced(s);
         cuda_detail::launch_packet_v71_shanten_state(
             impl.states,
             impl.games,
@@ -2403,6 +2381,11 @@ void CudaBatch::encode_packet_v72_dense_async(
     int active_games_opt
 ) {
     Impl& impl = *impl_;
+    if (!impl.fast_valid && (views.b2_wait_u64 != nullptr || views.b2_danger_u64 != nullptr)) {
+        throw std::runtime_error(
+            "encode_packet_v72_dense_async b2_wait_u64/b2_danger_u64 requires fast-valid CudaBatch"
+        );
+    }
     const int n_act =
         (active_games_opt >= 0 && active_games_opt < impl.games) ? active_games_opt : impl.games;
     if (n_act <= 0) {
@@ -2438,7 +2421,7 @@ void CudaBatch::encode_packet_v72_dense_async(
             );
             check(cudaGetLastError(), "packet_v71_core_dense_fast_kernel");
         } else {
-            impl.ensure_states_synced();
+            impl.ensure_states_synced(s);
             cuda_detail::launch_packet_v71_shanten_state(
                 impl.states,
                 n_act,
@@ -2499,7 +2482,7 @@ void CudaBatch::encode_packet_v72_dense_async(
             check(cudaGetLastError(), "extract_v72_b2_wait_danger");
         }
     } else {
-        impl.ensure_states_synced();
+        impl.ensure_states_synced(s);
         cuda_detail::launch_packet_v72_public_state(impl.states, pcfg, pubv, s);
         check(cudaGetLastError(), "packet_v72_public_state");
         if (want_priv) {
@@ -2525,7 +2508,7 @@ void CudaBatch::extract_v71_priv_and_belief_async(
         );
         check(cudaGetLastError(), "extract_v71_priv_and_belief_fast_kernel");
     } else {
-        impl.ensure_states_synced();
+        impl.ensure_states_synced(s);
         cuda_detail::launch_extract_v71_priv_and_belief_state(
             impl.states,
             impl.games,
@@ -2605,17 +2588,13 @@ void CudaBatch::upload_state_broadcast_async(
     }
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
-    impl.ensure_states();
+    impl.ensure_states(s);
     impl.ensure_fast(s);
-    const u32 zero_deal = 0U;
     check(
         cudaMemcpyAsync(impl.states, &host_state, sizeof(State), cudaMemcpyHostToDevice, s),
         "upload_state_broadcast h2d state"
     );
-    check(
-        cudaMemcpyAsync(impl.deals, &zero_deal, sizeof(u32), cudaMemcpyHostToDevice, s),
-        "upload_state_broadcast h2d deal"
-    );
+    check(cudaMemsetAsync(impl.deals, 0, sizeof(u32), s), "upload_state_broadcast zero deal");
     fast::DeviceBatch one_lane = impl.fast_batch;
     one_lane.games = 1;
     fast::launch_pack_states(impl.states, impl.deals, impl.base_seed, one_lane, s);
@@ -2644,7 +2623,7 @@ void CudaBatch::upload_states_async(const State* host_states, int num_lanes, voi
     }
     cudaStream_t s =
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
-    impl.ensure_states();
+    impl.ensure_states(s);
     impl.ensure_fast(s);
     const std::size_t n_sz = static_cast<std::size_t>(num_lanes);
     check(
@@ -2917,38 +2896,61 @@ void CudaBatch::mark_fast_dirty() noexcept {
 
 void CudaBatch::download_outcomes(i32* h_scores4, u8* h_ranks4) {
     Impl& impl = *impl_;
-    i32* d_scores = nullptr;
-    u8* d_ranks = nullptr;
+
+    struct OutcomesGuard {
+        i32* d_scores = nullptr;
+        u8* d_ranks = nullptr;
+
+        OutcomesGuard() = default;
+        OutcomesGuard(const OutcomesGuard&) = delete;
+        OutcomesGuard& operator=(const OutcomesGuard&) = delete;
+
+        ~OutcomesGuard() {
+            if (d_scores != nullptr) {
+                (void)cudaFree(d_scores);
+            }
+            if (d_ranks != nullptr) {
+                (void)cudaFree(d_ranks);
+            }
+        }
+    } guard{};
+
     const std::size_t score_bytes =
         static_cast<std::size_t>(impl.games) * static_cast<std::size_t>(kPlayers) * sizeof(i32);
     const std::size_t rank_bytes =
         static_cast<std::size_t>(impl.games) * static_cast<std::size_t>(kPlayers) * sizeof(u8);
     if (h_scores4 != nullptr) {
-        check(cudaMalloc(&d_scores, score_bytes), "cudaMalloc outcome scores");
+        check(cudaMalloc(&guard.d_scores, score_bytes), "cudaMalloc outcome scores");
     }
     if (h_ranks4 != nullptr) {
-        check(cudaMalloc(&d_ranks, rank_bytes), "cudaMalloc outcome ranks");
+        check(cudaMalloc(&guard.d_ranks, rank_bytes), "cudaMalloc outcome ranks");
     }
-    extract_outcomes_async(d_scores, d_ranks, impl.stream);
+    extract_outcomes_async(guard.d_scores, guard.d_ranks, impl.stream);
     if (h_scores4 != nullptr) {
         check(
-            cudaMemcpyAsync(h_scores4, d_scores, score_bytes, cudaMemcpyDeviceToHost, impl.stream),
+            cudaMemcpyAsync(
+                h_scores4,
+                guard.d_scores,
+                score_bytes,
+                cudaMemcpyDeviceToHost,
+                impl.stream
+            ),
             "copy outcome scores"
         );
     }
     if (h_ranks4 != nullptr) {
         check(
-            cudaMemcpyAsync(h_ranks4, d_ranks, rank_bytes, cudaMemcpyDeviceToHost, impl.stream),
+            cudaMemcpyAsync(
+                h_ranks4,
+                guard.d_ranks,
+                rank_bytes,
+                cudaMemcpyDeviceToHost,
+                impl.stream
+            ),
             "copy outcome ranks"
         );
     }
     check(cudaStreamSynchronize(impl.stream), "outcomes sync");
-    if (d_scores != nullptr) {
-        cudaFree(d_scores);
-    }
-    if (d_ranks != nullptr) {
-        cudaFree(d_ranks);
-    }
 }
 
 void CudaBatch::synchronize() {

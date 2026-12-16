@@ -15,9 +15,9 @@
 #include <cuda_runtime.h>
 
 #include "fast_hand.hpp"
+#include "fast_launch.hpp"
 #include "fast_sh_hand.hpp"
 #include "fast_state.hpp"
-#include "packet.hpp"
 
 namespace mahcu::fast {
 

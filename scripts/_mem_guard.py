@@ -1,255 +1,449 @@
 #!/usr/bin/env python3
-"""Dynamic RAM-aware systemd user-scope OOM guard for heavy local workstation workloads.
+"""Dynamic live-RAM cgroup v2 user-scope OOM guard for heavy builds, tests, and sanitizers.
 
-Prevents heavy local builds, tests, compute-sanitizer shards, evals, or JAX/Python jobs
-from exhausting workstation RAM + swap and triggering a global OOM kill of the desktop
-session, browser, PipeWire, ClearML, or `hydra3-riichi-dev.service`.
-
-How it works:
-1. Reads live `MemAvailable`, `MemTotal`, and `SwapFree` from `/proc/meminfo`.
-2. Always reserves a desktop breathing-room floor (default `8.0 GiB`, configurable via
-   `--reserve-gib` or `HYDRA3_MEM_RESERVE_GIB`, within the 5–10 GiB workstation guideline)
-   without artificially over-constraining when abundant RAM is free.
-3. Re-execs (or launches) the command inside a `systemd-run --user --scope` cgroup v2 unit
-   with `MemoryAccounting=yes`, `MemoryHigh`, `MemoryMax`, `MemorySwapMax`, and
-   `choom -n 900` (`oom_score_adj = +900`) so any memory blowup kills ONLY this job scope.
+Reads live `/proc/meminfo` (`MemTotal`, `MemAvailable`), reserves desktop/session headroom
+(default ~8 GiB on 62 GiB hosts, clamped to 5-10 GiB, overrideable via `--reserve-gib` /
+`HYDRA3_MEM_RESERVE_GIB` / `HYDRA3_MEM_HEADROOM_MIB`), raises `/proc/self/oom_score_adj` to 900
+(inherited by all children so any OOM kills the job before desktop/session processes at
+oom_score_adj=200), and wraps commands inside a transient `systemd-run --user --scope` with
+`MemoryAccounting=yes`, `MemoryMax`, `MemoryHigh`, `MemorySwapMax=0`, `OOMPolicy=kill`, and
+`--expand-environment=no`.
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import shutil
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
-ENV_ACTIVE = "HYDRA3_IN_MEM_GUARD"
-ENV_RESERVE_GIB = "HYDRA3_MEM_RESERVE_GIB"
-ENV_SWAP_MAX_GIB = "HYDRA3_MEM_SWAP_MAX_GIB"
-ENV_DISABLE = "HYDRA3_NO_MEM_GUARD"
-DEFAULT_RESERVE_GIB = 8.0
-DEFAULT_SWAP_MAX_GIB = 4.0
+GUARD_ACTIVE_ENV = "HYDRA3_MEM_GUARD_ACTIVE"
+ALT_GUARD_ACTIVE_ENV = "HYDRA3_IN_MEM_GUARD"
+NO_GUARD_ENV = "HYDRA3_NO_MEM_GUARD"
+HEADROOM_ENV = "HYDRA3_MEM_HEADROOM_MIB"
+RESERVE_GIB_ENV = "HYDRA3_MEM_RESERVE_GIB"
+SWAP_MAX_GIB_ENV = "HYDRA3_MEM_SWAP_MAX_GIB"
+OOM_SCORE_ADJ_DEFAULT = 900
 MIN_BUDGET_MIB = 4096
 
+# Compatibility aliases for callers expecting the main-branch constant names.
+ENV_ACTIVE = ALT_GUARD_ACTIVE_ENV
+ENV_RESERVE_GIB = RESERVE_GIB_ENV
+ENV_SWAP_MAX_GIB = SWAP_MAX_GIB_ENV
+ENV_DISABLE = NO_GUARD_ENV
+DEFAULT_RESERVE_GIB = 8.0
+DEFAULT_SWAP_MAX_GIB = 0.0
 
-def read_meminfo_mib() -> tuple[int, int, int]:
-    """Return `(mem_total_mib, mem_avail_mib, swap_free_mib)` from `/proc/meminfo`."""
-    vals: dict[str, int] = {}
+
+def is_mem_guard_active() -> bool:
+    """Return True if already running inside a memory-guarded scope."""
+    return os.environ.get(GUARD_ACTIVE_ENV) == "1" or os.environ.get(ALT_GUARD_ACTIVE_ENV) == "1"
+
+
+def read_meminfo_mib() -> tuple[int, int]:
+    """Return (MemTotal_MiB, MemAvailable_MiB) from /proc/meminfo."""
+    total_kib = 0
+    avail_kib = 0
     try:
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[0].endswith(":"):
-                vals[parts[0][:-1]] = int(parts[1]) // 1024
-    except OSError:
-        return (0, 0, 0)
-    return (
-        vals.get("MemTotal", 0),
-        vals.get("MemAvailable", 0),
-        vals.get("SwapFree", 0),
-    )
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    total_kib = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kib = int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    total_mib = total_kib // 1024 if total_kib > 0 else 16384
+    avail_mib = avail_kib // 1024 if avail_kib > 0 else max(4096, total_mib // 2)
+    return total_mib, avail_mib
 
 
 def current_cgroup_mem_max_mib() -> int | None:
-    """Return active cgroup v2 `memory.max` in MiB if capped, else `None`."""
+    """Return tightest active cgroup v2 `memory.max` in MiB across ancestors, or None."""
     try:
-        cg_lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
-        rel = ""
-        for ln in cg_lines:
-            if ln.startswith("0::"):
-                rel = ln[3:].strip()
+        cg_text = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+        cg_rel = ""
+        for line in cg_text.splitlines():
+            if line.startswith("0::"):
+                cg_rel = line[3:].strip().lstrip("/")
                 break
-        if not rel:
+        if not cg_rel:
             return None
-        cur = Path("/sys/fs/cgroup") / rel.lstrip("/")
+        cg_root = Path("/sys/fs/cgroup")
+        cur_dir = cg_root / cg_rel
         best: int | None = None
-        for _ in range(16):
-            mf = cur / "memory.max"
-            if mf.is_file():
-                txt = mf.read_text(encoding="utf-8").strip()
-                if txt and txt != "max":
-                    mib = int(txt) // (1024 * 1024)
+        while True:
+            max_p = cur_dir / "memory.max"
+            if max_p.is_file():
+                max_raw = max_p.read_text(encoding="utf-8").strip()
+                if max_raw and max_raw != "max":
+                    mib = int(max_raw) // (1024 * 1024)
                     best = mib if best is None else min(best, mib)
-            if cur == Path("/sys/fs/cgroup"):
+            if cur_dir == cg_root or cur_dir.parent == cur_dir:
                 break
-            cur = cur.parent
+            cur_dir = cur_dir.parent
         return best
-    except OSError:
-        return None
-    except ValueError:
+    except (OSError, ValueError):
         return None
 
 
-def compute_scope_limits(
-    reserve_gib: float = DEFAULT_RESERVE_GIB,
-    swap_max_gib: float = DEFAULT_SWAP_MAX_GIB,
-    min_budget_mib: int = MIN_BUDGET_MIB,
+def read_cgroup_headroom_mib() -> int | None:
+    """Return tightest cgroup v2 memory headroom (memory.max - memory.current) in MiB across ancestors."""
+    try:
+        cg_text = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+        cg_rel = ""
+        for line in cg_text.splitlines():
+            if line.startswith("0::"):
+                cg_rel = line[3:].strip().lstrip("/")
+                break
+        if not cg_rel:
+            return None
+        cg_root = Path("/sys/fs/cgroup")
+        cur_dir = cg_root / cg_rel
+        min_headroom: int | None = None
+        while True:
+            max_p = cur_dir / "memory.max"
+            cur_p = cur_dir / "memory.current"
+            if max_p.is_file() and cur_p.is_file():
+                max_raw = max_p.read_text(encoding="utf-8").strip()
+                if max_raw and max_raw != "max":
+                    cur_raw = cur_p.read_text(encoding="utf-8").strip()
+                    hr = max(0, (int(max_raw) - int(cur_raw)) // (1024 * 1024))
+                    min_headroom = hr if min_headroom is None else min(min_headroom, hr)
+            if cur_dir == cg_root or cur_dir.parent == cur_dir:
+                break
+            cur_dir = cur_dir.parent
+        return min_headroom
+    except (OSError, ValueError):
+        return None
+
+
+def read_effective_headroom_mib(reserve_mib: int | None = None) -> int:
+    """Return effective usable RAM headroom (MiB) bounded by both host reserve and cgroup v2 cap."""
+    total_mib, avail_mib = read_meminfo_mib()
+    res_mib = default_reserve_mib(total_mib) if reserve_mib is None else max(2048, reserve_mib)
+    host_headroom = max(0, avail_mib - res_mib)
+    cg_headroom = read_cgroup_headroom_mib()
+    if cg_headroom is not None:
+        return min(host_headroom, cg_headroom)
+    return host_headroom
+
+
+def default_reserve_mib(total_mib: int | None = None) -> int:
+    """Compute desktop breathing-room reserve in MiB (default 5-10 GiB scaled by host RAM)."""
+    gib_val = os.environ.get(RESERVE_GIB_ENV, "").strip()
+    if gib_val:
+        with suppress(ValueError, OverflowError):
+            parsed = float(gib_val)
+            if math.isfinite(parsed) and parsed > 0.0:
+                return max(2048, int(parsed * 1024.0))
+    env_val = os.environ.get(HEADROOM_ENV, "").strip()
+    if env_val:
+        with suppress(ValueError, OverflowError):
+            return max(2048, int(env_val))
+    if total_mib is None:
+        total_mib, _ = read_meminfo_mib()
+    # ~13% of host RAM clamped to [5 GiB, 10 GiB] (~8 GiB on a 62 GiB workstation).
+    return max(5120, min(10240, total_mib // 8))
+
+
+def compute_scope_limits_mib(
+    reserve_mib: int | None = None,
+    min_limit_mib: int = MIN_BUDGET_MIB,
 ) -> tuple[int, int, int, int]:
-    """Compute `(mem_high_mib, mem_max_mib, swap_max_mib, mem_avail_mib)` dynamically.
+    """Return (avail_mib, reserve_mib, mem_high_mib, mem_max_mib) from live RAM."""
+    total_mib, avail_mib = read_meminfo_mib()
+    res_mib = default_reserve_mib(total_mib) if reserve_mib is None else max(2048, reserve_mib)
+    # Never constrain below min_limit_mib unless host truly has less available RAM.
+    mem_max_mib = max(min(min_limit_mib, max(1024, avail_mib - 1024)), avail_mib - res_mib)
+    mem_high_mib = max(1024, mem_max_mib - min(2048, max(512, mem_max_mib // 10)))
+    return avail_mib, res_mib, mem_high_mib, mem_max_mib
 
-    Raises `RuntimeError` if live available RAM is too low to preserve the desktop reserve.
-    """
-    _tot_mib, avail_mib, swap_free_mib = read_meminfo_mib()
-    if avail_mib <= 0:
-        raise RuntimeError("Cannot read MemAvailable from /proc/meminfo")
-    reserve_mib = max(2048, round(reserve_gib * 1024.0))
-    budget_mib = avail_mib - reserve_mib
-    if budget_mib < min_budget_mib:
-        raise RuntimeError(
-            f"Refusing to start heavy job: MemAvailable={avail_mib / 1024.0:.1f} GiB is too low "
-            f"to keep reserve={reserve_gib:.1f} GiB + min_budget={min_budget_mib / 1024.0:.1f} GiB."
+
+def raise_oom_score_adj(score: int = OOM_SCORE_ADJ_DEFAULT) -> int | None:
+    """Raise current process oom_score_adj (never lowers); inherited by child processes."""
+    path = Path("/proc/self/oom_score_adj")
+    try:
+        cur = int(path.read_text(encoding="utf-8").strip())
+        if cur >= score:
+            return cur
+        path.write_text(str(score), encoding="utf-8")
+        return score
+    except (OSError, ValueError):
+        return None
+
+
+def _resolve_reserve_mib(reserve_mib: int | None, reserve_gib: float | None) -> int | None:
+    if reserve_mib is not None:
+        return reserve_mib
+    if reserve_gib is None:
+        return None
+    if not (math.isfinite(reserve_gib) and reserve_gib > 0.0):
+        raise ValueError("reserve_gib must be a finite positive number")
+    return max(2048, round(reserve_gib * 1024.0))
+
+
+def _resolve_swap_max(swap_max: str | None, swap_max_gib: float | None) -> str:
+    if swap_max is not None:
+        return swap_max
+    if swap_max_gib is not None:
+        if not (math.isfinite(swap_max_gib) and swap_max_gib >= 0.0):
+            raise ValueError("swap_max_gib must be a finite non-negative number")
+        mib = round(swap_max_gib * 1024.0)
+        return f"{mib}M" if mib > 0 else "0"
+    env_swap = os.environ.get(SWAP_MAX_GIB_ENV, "").strip()
+    if env_swap:
+        with suppress(ValueError, OverflowError):
+            parsed = float(env_swap)
+            if math.isfinite(parsed) and parsed > 0.0:
+                return f"{round(parsed * 1024.0)}M"
+    return "0"
+
+
+def _probe_systemd_user_scope() -> tuple[str | None, bool]:
+    """Return (systemd_run_path, supports_expand_environment_no)."""
+    srun = shutil.which("systemd-run")
+    if not srun:
+        return None, False
+    if not os.environ.get("XDG_RUNTIME_DIR") and not Path(f"/run/user/{os.getuid()}/bus").exists():
+        return None, False
+    base_props = [
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        "MemoryAccounting=yes",
+        "-p",
+        "MemoryMax=1024M",
+        "-p",
+        "MemoryHigh=512M",
+        "-p",
+        "MemorySwapMax=0",
+        "-p",
+        "OOMPolicy=kill",
+    ]
+    for with_no_expand in (True, False):
+        cmd = [
+            srun,
+            *base_props,
+            *(["--expand-environment=no"] if with_no_expand else []),
+            "--",
+            "/bin/true",
+        ]
+        try:
+            probe = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None, False
+        if probe.returncode == 0:
+            return srun, with_no_expand
+    return None, False
+
+
+def _build_guarded_cmd_with_max(
+    cmd: list[str],
+    *,
+    label: str = "hydra3-job",
+    reserve_mib: int | None = None,
+    reserve_gib: float | None = None,
+    swap_max: str | None = None,
+    swap_max_gib: float | None = None,
+    oom_score_adj: int = OOM_SCORE_ADJ_DEFAULT,
+    min_budget_mib: int = MIN_BUDGET_MIB,
+) -> tuple[list[str], str, int]:
+    res_override = _resolve_reserve_mib(reserve_mib, reserve_gib)
+    swap_spec = _resolve_swap_max(swap_max, swap_max_gib)
+    avail_mib, res_mib, mem_high_mib, mem_max_mib = compute_scope_limits_mib(
+        res_override, min_limit_mib=min_budget_mib
+    )
+    srun, no_expand = _probe_systemd_user_scope()
+    if srun is None:
+        note = (
+            "[mem-guard] systemd --user scope unavailable "
+            f"(avail={avail_mib / 1024:.1f}GiB, oom_score_adj={oom_score_adj} only)"
         )
-    mem_max_mib = budget_mib
-    mem_high_mib = max(min_budget_mib - 1024, mem_max_mib - 2048)
-    req_swap_mib = max(0, round(swap_max_gib * 1024.0))
-    swap_cap_mib = min(req_swap_mib, max(1024, swap_free_mib // 4)) if req_swap_mib > 0 else 0
-    return (mem_high_mib, mem_max_mib, swap_cap_mib, avail_mib)
+        return cmd, note, mem_max_mib
 
-
-def _systemd_user_available() -> bool:
-    if not shutil.which("systemd-run"):
-        return False
-    return bool(os.environ.get("XDG_RUNTIME_DIR") or Path(f"/run/user/{os.getuid()}/bus").exists())
+    unit_desc = f"Hydra3 memory-guarded {label}"
+    wrapped = [
+        srun,
+        "--user",
+        "--scope",
+        "--quiet",
+        f"--description={unit_desc}",
+        *(["--expand-environment=no"] if no_expand else []),
+        "-p",
+        "MemoryAccounting=yes",
+        "-p",
+        f"MemoryMax={mem_max_mib}M",
+        "-p",
+        f"MemoryHigh={mem_high_mib}M",
+        "-p",
+        f"MemorySwapMax={swap_spec}",
+        "-p",
+        "OOMPolicy=kill",
+        "--",
+        *cmd,
+    ]
+    note = (
+        f"[mem-guard] {label}: avail={avail_mib / 1024:.1f}GiB reserve={res_mib / 1024:.1f}GiB -> "
+        f"MemoryMax={mem_max_mib / 1024:.1f}GiB MemoryHigh={mem_high_mib / 1024:.1f}GiB "
+        f"MemorySwapMax={swap_spec} oom_score_adj={oom_score_adj}"
+    )
+    return wrapped, note, mem_max_mib
 
 
 def build_guarded_cmd(
     cmd: list[str],
     *,
-    reserve_gib: float = DEFAULT_RESERVE_GIB,
-    swap_max_gib: float = DEFAULT_SWAP_MAX_GIB,
-    oom_score_adj: int = 900,
-    label: str = "hydra3-work",
+    label: str = "hydra3-job",
+    reserve_mib: int | None = None,
+    reserve_gib: float | None = None,
+    swap_max: str | None = None,
+    swap_max_gib: float | None = None,
+    oom_score_adj: int = OOM_SCORE_ADJ_DEFAULT,
     min_budget_mib: int = MIN_BUDGET_MIB,
 ) -> tuple[list[str], str]:
-    """Wrap `cmd` inside a dynamically-sized systemd user scope + `choom` OOM score."""
-    mem_high_mib, mem_max_mib, swap_max_mib, avail_mib = compute_scope_limits(
+    """Wrap `cmd` in `systemd-run --user --scope` calibrated to live MemAvailable."""
+    wrapped, note, _mem_max_mib = _build_guarded_cmd_with_max(
+        cmd,
+        label=label,
+        reserve_mib=reserve_mib,
         reserve_gib=reserve_gib,
+        swap_max=swap_max,
         swap_max_gib=swap_max_gib,
+        oom_score_adj=oom_score_adj,
         min_budget_mib=min_budget_mib,
     )
-    inner = list(cmd)
-    choom = shutil.which("choom")
-    if choom:
-        inner = [choom, "-n", str(oom_score_adj), "--", *inner]
-
-    if _systemd_user_available():
-        wrapped = [
-            "systemd-run",
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            f"--description=Hydra3 OOM-guarded {label}",
-            "-p",
-            "MemoryAccounting=yes",
-            "-p",
-            f"MemoryHigh={mem_high_mib}M",
-            "-p",
-            f"MemoryMax={mem_max_mib}M",
-            "-p",
-            f"MemorySwapMax={swap_max_mib}M",
-            "--",
-            *inner,
-        ]
-        desc = (
-            f"[mem-guard:{label}] scope MemoryHigh={mem_high_mib / 1024.0:.1f}GiB "
-            f"MemoryMax={mem_max_mib / 1024.0:.1f}GiB MemorySwapMax={swap_max_mib / 1024.0:.1f}GiB "
-            f"OOMScoreAdjust={oom_score_adj} (avail={avail_mib / 1024.0:.1f}GiB, "
-            f"reserve={reserve_gib:.1f}GiB)"
-        )
-        return wrapped, desc
-
-    desc = (
-        f"[mem-guard:{label}] no systemd user bus; applying choom={oom_score_adj} only "
-        f"(avail={avail_mib / 1024.0:.1f}GiB)"
-    )
-    return inner, desc
+    return wrapped, note
 
 
 def ensure_mem_guarded_scope(
+    argv: list[str] | None = None,
     *,
+    label: str = "hydra3-job",
+    reserve_mib: int | None = None,
     reserve_gib: float | None = None,
+    swap_max: str | None = None,
     swap_max_gib: float | None = None,
-    oom_score_adj: int = 900,
-    label: str = "hydra3-work",
+    oom_score_adj: int = OOM_SCORE_ADJ_DEFAULT,
     min_budget_mib: int = MIN_BUDGET_MIB,
 ) -> None:
-    """Re-exec the current Python process inside a bounded systemd user scope if not already capped."""
-    if os.environ.get(ENV_DISABLE, "").lower() in ("1", "true", "yes"):
+    """Re-exec the current Python script inside a memory-guarded user scope (idempotent)."""
+    raise_oom_score_adj(oom_score_adj)
+    if os.environ.get(NO_GUARD_ENV, "").lower() in ("1", "true", "yes"):
         return
-    if os.environ.get(ENV_ACTIVE) == "1" or current_cgroup_mem_max_mib() is not None:
-        return
-    if not _systemd_user_available():
+    if is_mem_guard_active():
         return
 
-    res_g = (
-        reserve_gib
-        if reserve_gib is not None
-        else float(os.environ.get(ENV_RESERVE_GIB, str(DEFAULT_RESERVE_GIB)))
-    )
-    swp_g = (
-        swap_max_gib
-        if swap_max_gib is not None
-        else float(os.environ.get(ENV_SWAP_MAX_GIB, str(DEFAULT_SWAP_MAX_GIB)))
-    )
-    wrapped, desc = build_guarded_cmd(
-        [sys.executable, *sys.argv],
-        reserve_gib=res_g,
-        swap_max_gib=swp_g,
-        oom_score_adj=oom_score_adj,
+    res_override = _resolve_reserve_mib(reserve_mib, reserve_gib)
+    cmd = [sys.executable, *(sys.argv if argv is None else argv)]
+    wrapped, note, mem_max_mib = _build_guarded_cmd_with_max(
+        cmd,
         label=label,
+        reserve_mib=res_override,
+        swap_max=swap_max,
+        swap_max_gib=swap_max_gib,
+        oom_score_adj=oom_score_adj,
         min_budget_mib=min_budget_mib,
     )
-    print(desc, flush=True)
-    env = dict(os.environ)
-    env[ENV_ACTIVE] = "1"
-    env["HYDRA3_MEM_GUARD_MAX_MIB"] = str(compute_scope_limits(res_g, swp_g, min_budget_mib)[1])
-    rc = subprocess.run(wrapped, env=env, check=False).returncode
-    raise SystemExit(rc)
+    os.environ[GUARD_ACTIVE_ENV] = "1"
+    os.environ[ALT_GUARD_ACTIVE_ENV] = "1"
+    os.environ["HYDRA3_MEM_GUARD_MAX_MIB"] = str(mem_max_mib)
+    if res_override is not None:
+        os.environ[RESERVE_GIB_ENV] = f"{res_override / 1024.0:.3f}"
+    print(note, flush=True)
+    if wrapped is cmd:
+        return
+    os.execv(wrapped[0], wrapped)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Run any heavy command inside a dynamic RAM-aware systemd user scope."
+        description="Run a command inside a live-RAM-calibrated systemd user scope (OOM-safe)."
     )
     ap.add_argument(
         "--reserve-gib",
         type=float,
-        default=float(os.environ.get(ENV_RESERVE_GIB, str(DEFAULT_RESERVE_GIB))),
-        help="GiB of RAM to keep free for desktop/OS/services (default: 8.0)",
+        default=None,
+        help="Desktop RAM headroom to keep free in GiB (default: ~13%% of RAM, clamped 5-10 GiB).",
+    )
+    ap.add_argument(
+        "--swap-max",
+        default=None,
+        help="Cgroup MemorySwapMax value (default: 0 to prevent swap thrashing).",
     )
     ap.add_argument(
         "--swap-max-gib",
         type=float,
-        default=float(os.environ.get(ENV_SWAP_MAX_GIB, str(DEFAULT_SWAP_MAX_GIB))),
-        help="Max swap GiB allowed for this scope (default: 4.0)",
+        default=None,
+        help="Max swap GiB allowed for this scope (compatibility alias for --swap-max).",
     )
-    ap.add_argument("--oom-adj", type=int, default=900, help="oom_score_adj (default: 900)")
-    ap.add_argument("--label", default="hydra3-cmd", help="Scope description label")
-    ap.add_argument("--min-budget-mib", type=int, default=MIN_BUDGET_MIB)
-    ap.add_argument("cmd", nargs=argparse.REMAINDER)
-    args = ap.parse_args()
-
+    ap.add_argument(
+        "--oom-adj",
+        type=int,
+        default=OOM_SCORE_ADJ_DEFAULT,
+        help=f"Process oom_score_adj (default: {OOM_SCORE_ADJ_DEFAULT}).",
+    )
+    ap.add_argument(
+        "--min-budget-mib",
+        type=int,
+        default=MIN_BUDGET_MIB,
+        help=f"Minimum MemoryMax floor in MiB when host RAM allows (default: {MIN_BUDGET_MIB}).",
+    )
+    ap.add_argument("--label", default="cli", help="Short label for systemd scope description.")
+    ap.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run (prefix with --).")
+    args = ap.parse_args(argv)
     cmd = list(args.cmd)
-    if cmd and cmd[0] == "--":
+    while cmd and cmd[0] == "--":
         cmd = cmd[1:]
     if not cmd:
-        ap.error("Missing command after --")
+        ap.error("missing command after --")
 
-    if os.environ.get(ENV_ACTIVE) == "1" or current_cgroup_mem_max_mib() is not None:
-        return subprocess.run(cmd, check=False).returncode
+    if args.swap_max is not None and args.swap_max_gib is not None:
+        ap.error("--swap-max and --swap-max-gib are mutually exclusive")
+    if args.reserve_gib is not None and not (
+        math.isfinite(args.reserve_gib) and args.reserve_gib > 0.0
+    ):
+        ap.error("--reserve-gib must be a finite positive number")
+    if args.swap_max_gib is not None and not (
+        math.isfinite(args.swap_max_gib) and args.swap_max_gib >= 0.0
+    ):
+        ap.error("--swap-max-gib must be a finite non-negative number")
+    if not (-1000 <= args.oom_adj <= 1000):
+        ap.error("--oom-adj must be between -1000 and 1000")
+    if args.min_budget_mib < 1024:
+        ap.error("--min-budget-mib must be at least 1024")
 
-    wrapped, desc = build_guarded_cmd(
+    raise_oom_score_adj(args.oom_adj)
+    reserve_mib = int(args.reserve_gib * 1024.0) if args.reserve_gib is not None else None
+    env = {**os.environ}
+    if args.reserve_gib is not None:
+        env[RESERVE_GIB_ENV] = f"{args.reserve_gib:.3f}"
+    if os.environ.get(NO_GUARD_ENV, "").lower() in ("1", "true", "yes") or is_mem_guard_active():
+        return subprocess.run(cmd, env=env, check=False).returncode
+    wrapped, note, mem_max_mib = _build_guarded_cmd_with_max(
         cmd,
-        reserve_gib=args.reserve_gib,
+        label=args.label,
+        reserve_mib=reserve_mib,
+        swap_max=args.swap_max,
         swap_max_gib=args.swap_max_gib,
         oom_score_adj=args.oom_adj,
-        label=args.label,
         min_budget_mib=args.min_budget_mib,
     )
-    print(desc, flush=True)
-    env = dict(os.environ)
-    env[ENV_ACTIVE] = "1"
+    env[GUARD_ACTIVE_ENV] = "1"
+    env[ALT_GUARD_ACTIVE_ENV] = "1"
+    env["HYDRA3_MEM_GUARD_MAX_MIB"] = str(mem_max_mib)
+    print(note, flush=True)
     return subprocess.run(wrapped, env=env, check=False).returncode
 
 

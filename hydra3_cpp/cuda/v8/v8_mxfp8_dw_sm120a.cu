@@ -571,14 +571,18 @@ void register_dw_pair_sm120a() noexcept {
 
 void ensure_sm120_dw_attrs(cudaStream_t stream) noexcept {
     static std::once_flag once;
-    if (detail::sm120a_stream_is_capturing(stream)) {
-        return;
-    }
-    std::call_once(once, [] {
+    std::call_once(once, [stream]() {
+        const bool capturing = detail::sm120a_stream_is_capturing(stream);
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped =
+            capturing && (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
         register_dw_pair_sm120a<V8Fp8ElemType::E4M3, 32>();
         register_dw_pair_sm120a<V8Fp8ElemType::E5M2, 32>();
         register_dw_pair_sm120a<V8Fp8ElemType::E4M3, 128>();
         register_dw_pair_sm120a<V8Fp8ElemType::E5M2, 128>();
+        if (swapped) {
+            (void)cudaThreadExchangeStreamCaptureMode(&mode);
+        }
     });
 }
 

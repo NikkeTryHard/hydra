@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run or resume canonical Hydra3 v7.1.1 Stage-2 Frontier RL PPO (TF32 + 4x H100 Zero-SM DMA DDP)
 # inside an active 4x H100 SSH session.
-# Mirrors logs, telemetry, and SHA-256-verified checkpoints live via aces_clearml_bridge.py.
+# Mirrors logs, telemetry, and SHA-256-verified checkpoints live via remote_clearml_bridge.py.
 
 set -euo pipefail
 

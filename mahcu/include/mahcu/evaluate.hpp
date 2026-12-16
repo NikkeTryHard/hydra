@@ -92,8 +92,8 @@ MAHCU_HD inline void yaku_lookahead(
     i32 fan[kPlayers][2],
     i32 fu[kPlayers][2]
 ) {
-    const int tile_type = to_tile_type(tile);
-    const int next_type = to_tile_type(next_tile);
+    const int tile_type = jax_idx_read(to_tile_type(tile), kTileTypes);
+    const int next_type = jax_idx_read(to_tile_type(next_tile), kTileTypes);
     const int current = state.current_player;
     const int next_drawer = next_seat(current);
     if constexpr (kLazyYaku) {

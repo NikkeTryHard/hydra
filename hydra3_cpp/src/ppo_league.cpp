@@ -492,8 +492,19 @@ void prepare_ppo_adv_stage(
 
 #ifdef HYDRA3_HAS_BC_RUST
 struct ChordBcRunner::Impl {
-    H3BcManifest* manifest = nullptr;
-    H3BcStream* bc_stream = nullptr;
+    struct StreamDeleter {
+        void operator()(H3BcStream* s) const noexcept {
+            if (s != nullptr) {
+                h3_bc_stream_cancel(s);
+                h3_bc_stream_close(s);
+            }
+        }
+    };
+
+    using StreamPtr = std::unique_ptr<H3BcStream, StreamDeleter>;
+
+    PpoValManifestPtr manifest;
+    StreamPtr bc_stream;
     std::size_t step_decisions = 0U;
     std::size_t max_act_rows = 0U;
     std::size_t tok_elems = 0U;
@@ -562,7 +573,7 @@ struct ChordBcRunner::Impl {
         H3BcManifestSummary msum{};
         const std::string root_str = source_dir.string();
         const std::string man_str = manifest_path.string();
-        manifest = h3_bc_index_corpus_filtered(
+        manifest.reset(h3_bc_index_corpus_filtered(
             root_str.c_str(),
             seed,
             0U,
@@ -571,8 +582,8 @@ struct ChordBcRunner::Impl {
             nullptr,
             tenhou_00a9_only ? 1 : 0,
             &msum
-        );
-        if (manifest == nullptr) {
+        ));
+        if (!manifest) {
             throw std::runtime_error(
                 std::string("CHORD h3_bc_index_corpus_filtered failed: ") + h3_bc_last_error()
             );
@@ -594,7 +605,7 @@ struct ChordBcRunner::Impl {
         gather.legal_count = gpu.at<std::uint8_t>(o_lc);
         gather.chosen_idx = gpu.at<std::uint8_t>(o_ch);
         gather.target = (value_coef > 0.0F) ? gpu.at<float>(o_tgt) : nullptr;
-        open_stream();
+        bc_stream = make_stream();
         pf_req = true;
         pf_thread = std::thread([this] {
             prefetch_loop();
@@ -605,16 +616,16 @@ struct ChordBcRunner::Impl {
         {
             std::scoped_lock lk(pf_mu);
             pf_stop = true;
+            if (bc_stream != nullptr) {
+                h3_bc_stream_cancel(bc_stream.get());
+            }
         }
         pf_cv.notify_all();
         if (pf_thread.joinable()) {
             pf_thread.join();
         }
-        close_stream();
-        if (manifest != nullptr) {
-            h3_bc_manifest_free(manifest);
-            manifest = nullptr;
-        }
+        bc_stream.reset();
+        manifest.reset();
     }
 
     Impl(const Impl&) = delete;
@@ -684,11 +695,10 @@ struct ChordBcRunner::Impl {
         }
     }
 
-    void open_stream() {
-        close_stream();
+    [[nodiscard]] StreamPtr make_stream() {
         const std::uint64_t shuf_seed = hydra3::derive_seed(seed, "chord/epoch", stream_epoch++);
-        bc_stream = h3_bc_stream_open(
-            manifest,
+        StreamPtr s(h3_bc_stream_open(
+            manifest.get(),
             0,
             step_decisions,
             max_act_rows,
@@ -697,20 +707,18 @@ struct ChordBcRunner::Impl {
             0U,
             1,
             shuf_seed
-        );
-        if (bc_stream == nullptr) {
+        ));
+        if (!s) {
             throw std::runtime_error(
                 std::string("CHORD h3_bc_stream_open failed: ") + h3_bc_last_error()
             );
         }
+        return s;
     }
 
-    void close_stream() noexcept {
-        if (bc_stream != nullptr) {
-            h3_bc_stream_cancel(bc_stream);
-            h3_bc_stream_close(bc_stream);
-            bc_stream = nullptr;
-        }
+    [[nodiscard]] H3BcStream* active_stream_or_null() {
+        std::scoped_lock lk(pf_mu);
+        return pf_stop ? nullptr : bc_stream.get();
     }
 
     bool next_chunk(H3BcChunkMeta& cm_out) {
@@ -730,10 +738,26 @@ struct ChordBcRunner::Impl {
             h_frc.data(),
             h_frc.size(),
         };
-        int rc = h3_bc_stream_next(bc_stream, &dst, &cm_out);
+        H3BcStream* cur_stream = active_stream_or_null();
+        if (cur_stream == nullptr) {
+            return false;
+        }
+        int rc = h3_bc_stream_next(cur_stream, &dst, &cm_out);
         if (rc == 0) {
-            open_stream();
-            rc = h3_bc_stream_next(bc_stream, &dst, &cm_out);
+            if (active_stream_or_null() == nullptr) {
+                return false;
+            }
+            StreamPtr next_s = make_stream();
+            {
+                std::scoped_lock lk(pf_mu);
+                if (pf_stop) {
+                    return false;
+                }
+                std::swap(bc_stream, next_s);
+                cur_stream = bc_stream.get();
+            }
+            next_s.reset();
+            rc = h3_bc_stream_next(cur_stream, &dst, &cm_out);
         }
         if (rc < 0) {
             throw std::runtime_error(

@@ -63,6 +63,8 @@ void print_ppo_v72_usage() {
         "  --kl-ema-forward          Use EMAgnet Forward-KL KL(pi_ema||pi_theta) (default ON)\n"
         "  --no-kl-ema-forward       Use legacy Reverse-KL KL(pi_theta||pi_ema)\n"
         "  --kl-bc <F>               Reverse-KL BC anchor weight (default: 0.015)\n"
+        "  --kl-old <F>              Explicit KL(pi_theta || pi_old) trust-region weight (default: "
+        "0.0)\n"
         "  --kl-unif-start <F>       Alias for --kl-unif initial Uniform KL weight\n"
         "  --kl-unif-end <F>         Cosine anneal target for Uniform KL (<0 = constant)\n"
         "  --ent-scale <F>           Multiplier on ADR-026 entropy bonus (default: 1.0)\n"
@@ -72,15 +74,23 @@ void print_ppo_v72_usage() {
         "  --eval-ema-beta <F>       Decoupled slower Eval EMA saved to actor.ema*.safetensors "
         "(0=off)\n"
         "  --use-muon / --no-muon    Enable/disable MuonV72 2D optimizer (default: off)\n"
+        "  --muon-lr-ratio <F>       Muon 2D LR multiplier when --use-muon is active (default: "
+        "3.0)\n"
+        "  --muon-wd <F>             Cautious weight decay for Muon 2D matrices (default: 0.01)\n"
         "  --bf16-ns / --no-bf16-ns  Run Muon NS in BF16 or FP32 (default: FP32 --no-bf16-ns)\n"
         "  --ns-mode <polar5|pion|pion32|pion23> Muon NS schedule (default: pion)\n"
         "  --enable-hyperball        Enable Frobenius-sphere Hyperball + Muown on w_sb1/2\n"
         "  --gamma <F>               Semi-MDP/fork discount (<0 = auto: 1.0 w/ dist-q-rank4, else "
         "0.995)\n"
+        "  --gae-lambda <F>          Semi-MDP GAE / Q-Boosted Expected-SARSA(lambda) decay "
+        "(default: 0.95)\n"
         "  --ref-reset-every <N>     NashPG periodic hard ref snapshot cadence in RL gens (0=EMA)\n"
         "  --uma-lambda <F>          Terminal placement Uma lambda (default: 8.5)\n"
         "  --utility-mode <tenhou|arena|mean_rank> Placement utility mode (default: tenhou)\n"
         "  --dist-q-rank4            Enable 4-rank distributional per-action PrivQCritic\n"
+        "  --q-rk4-weight <F>        dist-q-rank4 CE loss weight (default: 0.25)\n"
+        "  --q-mse-weight <F>        dist-q-rank4 Expected-SARSA utility MSE weight (default: "
+        "1.50)\n"
         "  --no-q-boost              Disable Fan & Farina Q-boosting in Semi-MDP trace\n"
         "  --dr-control-variate      Enable Frontier §4.2 exact zero-bias DR PG (g = c*sum "
         "d(pi)*A_q + s_A*(adv - c*A_q[A]))\n"
@@ -371,7 +381,25 @@ bool parse_ppo_frontier_opt(
         cfg.search_distill_weight = std::stof(need());
     } else if (a == "--search-distill-tau") {
         cfg.search_distill_tau = std::stof(need());
-    } else if (a == "--multi-lambda") {
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool parse_ppo_vr_opt(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    std::size_t& i,
+    V72RlConfig& cfg
+) {
+    auto need = [&] -> const std::string& {
+        if (i + 1U >= args.size()) {
+            throw std::invalid_argument("ppo-v72: missing value for " + a);
+        }
+        return args[++i];
+    };
+    if (a == "--multi-lambda") {
         cfg.multi_lambda = true;
     } else if (a == "--league-ckpts") {
         const std::string& csv = need();
@@ -402,25 +430,7 @@ bool parse_ppo_frontier_opt(
         cfg.gpus = std::stoi(need());
     } else if (a == "--seed") {
         cfg.seed = std::stoull(need());
-    } else {
-        return false;
-    }
-    return true;
-}
-
-bool parse_ppo_vr_opt(
-    const std::string& a,
-    const std::vector<std::string>& args,
-    std::size_t& i,
-    V72RlConfig& cfg
-) {
-    auto need = [&] -> const std::string& {
-        if (i + 1U >= args.size()) {
-            throw std::invalid_argument("ppo-v72: missing value for " + a);
-        }
-        return args[++i];
-    };
-    if (a == "--privq-factorization-a") {
+    } else if (a == "--privq-factorization-a") {
         cfg.privq_factorization_a = true;
     } else if (a == "--live-vpi") {
         cfg.live_vpi = true;

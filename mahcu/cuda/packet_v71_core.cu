@@ -1526,9 +1526,7 @@ __global__ __launch_bounds__(kCoreBlockThreads, 4) void packet_v71_core_kernel(
     }
 }
 
-// ---------------------------------------------------------------------------
 // Zero-spill warp-cooperative 160-float privileged + B1/B2a/B2b extractor.
-// ---------------------------------------------------------------------------
 struct alignas(16) PrivWarpScratch {
     u32 hw[fast::kHotWords];
     u32 pub_cnt[kTileTypes];

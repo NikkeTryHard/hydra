@@ -93,26 +93,40 @@ inline int parse_mjai_tile(std::string_view s) noexcept {
     if (s.empty() || s == "?") {
         return -1;
     }
-    if (s == "5mr") return 34;
-    if (s == "5pr") return 35;
-    if (s == "5sr") return 36;
+    if (s == "5mr")
+        return 34;
+    if (s == "5pr")
+        return 35;
+    if (s == "5sr")
+        return 36;
     if (s.size() == 1U) {
         switch (s[0]) {
-            case 'E': return 27;
-            case 'S': return 28;
-            case 'W': return 29;
-            case 'N': return 30;
-            case 'P': return 31;
-            case 'F': return 32;
-            case 'C': return 33;
-            default: return -1;
+            case 'E':
+                return 27;
+            case 'S':
+                return 28;
+            case 'W':
+                return 29;
+            case 'N':
+                return 30;
+            case 'P':
+                return 31;
+            case 'F':
+                return 32;
+            case 'C':
+                return 33;
+            default:
+                return -1;
         }
     }
     if (s.size() == 2U && s[0] >= '1' && s[0] <= '9') {
         const int r = s[0] - '1';
-        if (s[1] == 'm') return r;
-        if (s[1] == 'p') return 9 + r;
-        if (s[1] == 's') return 18 + r;
+        if (s[1] == 'm')
+            return r;
+        if (s[1] == 'p')
+            return 9 + r;
+        if (s[1] == 's')
+            return 18 + r;
     }
     return -1;
 }
@@ -122,7 +136,8 @@ inline int tile_to_face(int t37) noexcept {
 }
 
 inline int dora_next_face(int f34) noexcept {
-    if (f34 < 0 || f34 >= 34) return 0;
+    if (f34 < 0 || f34 >= 34)
+        return 0;
     if (f34 < 27) {
         const int suit = f34 / 9;
         const int rank = f34 % 9;
@@ -198,8 +213,10 @@ inline bool json_get_bool(std::string_view line, std::string_view key, bool def 
     if (!json_find_key(line, key, p)) {
         return def;
     }
-    if (line.substr(p, 4) == "true") return true;
-    if (line.substr(p, 5) == "false") return false;
+    if (line.substr(p, 4) == "true")
+        return true;
+    if (line.substr(p, 5) == "false")
+        return false;
     return def;
 }
 
@@ -211,8 +228,10 @@ inline std::vector<int> json_get_int_array(std::string_view line, std::string_vi
     }
     ++p;
     while (p < line.size() && line[p] != ']') {
-        while (p < line.size() && (line[p] == ' ' || line[p] == ',')) ++p;
-        if (p >= line.size() || line[p] == ']') break;
+        while (p < line.size() && (line[p] == ' ' || line[p] == ','))
+            ++p;
+        if (p >= line.size() || line[p] == ']')
+            break;
         bool neg = false;
         if (line[p] == '-') {
             neg = true;
@@ -239,7 +258,8 @@ inline std::vector<int> json_get_tile_array(std::string_view line, std::string_v
         if (line[p] == '"') {
             ++p;
             const Sz e = line.find('"', p);
-            if (e == std::string_view::npos) break;
+            if (e == std::string_view::npos)
+                break;
             out.push_back(parse_mjai_tile(line.substr(p, e - p)));
             p = e + 1;
         } else {
@@ -257,21 +277,25 @@ inline std::array<std::vector<int>, 4> json_get_tehais(std::string_view line) {
     }
     ++p;
     for (int s = 0; s < 4; ++s) {
-        while (p < line.size() && line[p] != '[') ++p;
-        if (p >= line.size()) break;
+        while (p < line.size() && line[p] != '[')
+            ++p;
+        if (p >= line.size())
+            break;
         ++p;
         while (p < line.size() && line[p] != ']') {
             if (line[p] == '"') {
                 ++p;
                 const Sz e = line.find('"', p);
-                if (e == std::string_view::npos) break;
+                if (e == std::string_view::npos)
+                    break;
                 out[s].push_back(parse_mjai_tile(line.substr(p, e - p)));
                 p = e + 1;
             } else {
                 ++p;
             }
         }
-        if (p < line.size() && line[p] == ']') ++p;
+        if (p < line.size() && line[p] == ']')
+            ++p;
     }
     return out;
 }
@@ -335,6 +359,7 @@ struct Util4 {
         upl += o.upl;
         return *this;
     }
+
     Util4& operator-=(const Util4& o) noexcept {
         u7d -= o.u7d;
         u9d -= o.u9d;
@@ -342,9 +367,11 @@ struct Util4 {
         upl -= o.upl;
         return *this;
     }
+
     Util4 operator-(const Util4& o) const noexcept {
         return {u7d - o.u7d, u9d - o.u9d, umr - o.umr, upl - o.upl};
     }
+
     Util4 operator*(double s) const noexcept {
         return {u7d * s, u9d * s, umr * s, upl * s};
     }
@@ -420,7 +447,8 @@ inline void exact_uradora_hit_dist(
     int num_ura_slots,
     double out_probs[21]
 ) noexcept {
-    for (int i = 0; i < 21; ++i) out_probs[i] = 0.0;
+    for (int i = 0; i < 21; ++i)
+        out_probs[i] = 0.0;
     if (num_ura_slots <= 0) {
         out_probs[0] = 1.0;
         return;
@@ -429,7 +457,8 @@ inline void exact_uradora_hit_dist(
     int bucket[5] = {};  // bucket[w] = # unseen indicator tiles giving w hits (w in 0..4)
     for (int ind = 0; ind < 34; ++ind) {
         const int u = unseen34[ind];
-        if (u <= 0) continue;
+        if (u <= 0)
+            continue;
         tot += u;
         const int df = dora_next_face(ind);
         const int w = std::clamp(winner_full34[df], 0, 4);
@@ -444,7 +473,8 @@ inline void exact_uradora_hit_dist(
     // Actually simpler & exact: multinomial hypergeometric DP over bucket index w=0..4!
     // dp[d][k] = sum of C(b_0, c_0)*...*C(b_w, c_w) with sum c_i = d and sum i*c_i = k.
     auto binom = [](int n, int r) -> double {
-        if (r < 0 || r > n) return 0.0;
+        if (r < 0 || r > n)
+            return 0.0;
         double v = 1.0;
         for (int i = 1; i <= r; ++i) {
             v = v * static_cast<double>(n - r + i) / static_cast<double>(i);
@@ -458,7 +488,8 @@ inline void exact_uradora_hit_dist(
         const int bw = bucket[w];
         for (int d = 0; d <= D; ++d) {
             for (int k = 0; k < 21; ++k) {
-                if (dp[d][k] == 0.0) continue;
+                if (dp[d][k] == 0.0)
+                    continue;
                 const int max_c = std::min(bw, D - d);
                 for (int c = 0; c <= max_c; ++c) {
                     const int nk = std::min(20, k + c * w);
@@ -494,7 +525,8 @@ inline std::array<int, 4> apply_single_win_scores(
         if (winner == oya) {
             const int each = ceil100(basic_pts * 2) + 100 * honba;
             for (int p = 0; p < 4; ++p) {
-                if (p == winner) continue;
+                if (p == winner)
+                    continue;
                 sc[p] -= each;
                 tot += each;
             }
@@ -502,7 +534,8 @@ inline std::array<int, 4> apply_single_win_scores(
             const int dpay = ceil100(basic_pts * 2) + 100 * honba;
             const int npay = ceil100(basic_pts) + 100 * honba;
             for (int p = 0; p < 4; ++p) {
-                if (p == winner) continue;
+                if (p == winner)
+                    continue;
                 const int pay = (p == oya) ? dpay : npay;
                 sc[p] -= pay;
                 tot += pay;
@@ -526,12 +559,14 @@ inline void get_full_hand34(const mahcu::State& st, int p, int out34[34]) noexce
     const int mc = static_cast<int>(st.players.meld_counts[p]);
     for (int m = 0; m < mc && m < mahcu::kMaxMelds; ++m) {
         const U16 mw = st.players.melds[p][m];
-        if (mahcu::meld_is_empty(mw)) continue;
+        if (mahcu::meld_is_empty(mw))
+            continue;
         const int target = mahcu::meld_target_type(mw);
         if (mahcu::meld_is_chi(mw)) {
             const int low = std::clamp(target - mahcu::chi_index(mahcu::meld_action(mw)), 0, 31);
             for (int k = 0; k < 3; ++k) {
-                if (low + k < 34) ++out34[low + k];
+                if (low + k < 34)
+                    ++out34[low + k];
             }
         } else if (target >= 0 && target < 34) {
             out34[target] += mahcu::meld_is_kan(mw) ? 4 : 3;
@@ -553,8 +588,10 @@ inline void encode_priv_tokens_factorA(
 ) noexcept {
     mahcu::State st = st_in;
     // Hard enforce zero deck / zero ura indicators!
-    for (int i = 0; i < mahcu::kPhysicalTiles; ++i) st.round.deck[i] = -1;
-    for (int d = 0; d < mahcu::kMaxDoraIndicators; ++d) st.round.ura_dora_indicators[d] = -1;
+    for (int i = 0; i < mahcu::kPhysicalTiles; ++i)
+        st.round.deck[i] = -1;
+    for (int d = 0; d < mahcu::kMaxDoraIndicators; ++d)
+        st.round.ura_dora_indicators[d] = -1;
     st.round.last_deck_ix = 14;
     st.round.next_deck_ix = static_cast<mahcu::i32>(14 + std::max(0, wall_rem) - 1);
 
@@ -566,9 +603,12 @@ inline void encode_priv_tokens_factorA(
     mahcu::encode_priv_tokens_v72(tables, st, rules, meta, out_priv_bf16);
 
     // Overwrite wall-derived cols strictly from unified unseen37 * (wall_rem / n_unseen)
-    const float scale = (n_unseen > 0) ? (static_cast<float>(std::max(0, wall_rem)) / static_cast<float>(n_unseen)) : 0.0F;
+    const float scale = (n_unseen > 0)
+        ? (static_cast<float>(std::max(0, wall_rem)) / static_cast<float>(n_unseen))
+        : 0.0F;
     int u34[34] = {};
-    for (int f = 0; f < 34; ++f) u34[f] = unseen37[f];
+    for (int f = 0; f < 34; ++f)
+        u34[f] = unseen37[f];
     u34[4] += unseen37[34];
     u34[13] += unseen37[35];
     u34[22] += unseen37[36];
@@ -731,16 +771,20 @@ inline std::vector<std::string> read_gz_lines(const std::string& path) {
     char buf[16384];
     while (true) {
         const char* r = gzgets(f, buf, sizeof(buf));
-        if (!r) break;
+        if (!r)
+            break;
         cur.append(r);
         if (!cur.empty() && cur.back() == '\n') {
             cur.pop_back();
-            if (!cur.empty() && cur.back() == '\r') cur.pop_back();
-            if (!cur.empty()) lines.push_back(std::move(cur));
+            if (!cur.empty() && cur.back() == '\r')
+                cur.pop_back();
+            if (!cur.empty())
+                lines.push_back(std::move(cur));
             cur.clear();
         }
     }
-    if (!cur.empty()) lines.push_back(std::move(cur));
+    if (!cur.empty())
+        lines.push_back(std::move(cur));
     gzclose(f);
     return lines;
 }
@@ -808,14 +852,16 @@ void process_single_game(
         bool is_tenhou = false;
         bool is_chiihou = false;
     };
+
     std::vector<HoraEvent> pending_horas;
     bool kyoku_had_ryukyoku = false;
     std::array<int, 4> ryukyoku_deltas{};
 
     auto push_ev = [&](int abs_seat, U32 kind, int t37, int meld_lo) {
-        if (ev_len >= mahcu::kMaxEventsV72) return;
-        const bool any_rii =
-            st.players.riichi[0] || st.players.riichi[1] || st.players.riichi[2] || st.players.riichi[3];
+        if (ev_len >= mahcu::kMaxEventsV72)
+            return;
+        const bool any_rii = st.players.riichi[0] || st.players.riichi[1] || st.players.riichi[2] ||
+            st.players.riichi[3];
         const U32 tb = static_cast<U32>(std::clamp(turn_count / 12, 0, 7));
         // Store absolute seat in rel_seat temporarily; remap per-actor when encoding!
         ev_buf[static_cast<Sz>(ev_len++)] = std::bit_cast<U32>(mahcu::v72_detail::make_pub_event(
@@ -839,16 +885,20 @@ void process_single_game(
     };
 
     auto add_hand = [&](int p, int t37) {
-        if (t37 < 0 || t37 >= 37) return;
-        st.players.hand_with_red[p][t37] = static_cast<mahcu::i8>(st.players.hand_with_red[p][t37] + 1);
+        if (t37 < 0 || t37 >= 37)
+            return;
+        st.players.hand_with_red[p][t37] =
+            static_cast<mahcu::i8>(st.players.hand_with_red[p][t37] + 1);
         const int f = tile_to_face(t37);
         st.players.hand[p][f] = static_cast<mahcu::i8>(st.players.hand[p][f] + 1);
     };
 
     auto sub_hand = [&](int p, int t37) {
-        if (t37 < 0 || t37 >= 37) return;
+        if (t37 < 0 || t37 >= 37)
+            return;
         if (st.players.hand_with_red[p][t37] > 0) {
-            st.players.hand_with_red[p][t37] = static_cast<mahcu::i8>(st.players.hand_with_red[p][t37] - 1);
+            st.players.hand_with_red[p][t37] =
+                static_cast<mahcu::i8>(st.players.hand_with_red[p][t37] - 1);
         }
         const int f = tile_to_face(t37);
         if (st.players.hand[p][f] > 0) {
@@ -857,7 +907,8 @@ void process_single_game(
     };
 
     auto get_omote_dora34 = [&](mahcu::i8 out_dora[34]) {
-        for (int f = 0; f < 34; ++f) out_dora[f] = 0;
+        for (int f = 0; f < 34; ++f)
+            out_dora[f] = 0;
         for (int d = 0; d < n_dora_ind && d < mahcu::kMaxDoraIndicators; ++d) {
             const int ind = static_cast<int>(st.round.dora_indicators[d]);
             if (ind >= 0 && ind < 37) {
@@ -887,11 +938,11 @@ void process_single_game(
         auto sc_hi = cur_scores;
         sc_hi[hero] += 8000;
         for (int p = 0; p < 4; ++p) {
-            if (p != hero) sc_hi[p] -= (p == oya ? 4000 : 2000);
+            if (p != hero)
+                sc_hi[p] -= (p == oya ? 4000 : 2000);
         }
-        const Util4 hi_u = eval_post_kyoku_util(
-            grp, grand_kyoku, oya, honba, (hero == oya), 0, sc_hi, hero
-        );
+        const Util4 hi_u =
+            eval_post_kyoku_util(grp, grand_kyoku, oya, honba, (hero == oya), 0, sc_hi, hero);
         return std::clamp((hi_u.u7d - base_u.u7d) / 25.0, 0.25, 6.0);
     };
     double kyoku_grp_lev = 1.0;
@@ -914,10 +965,12 @@ void process_single_game(
                                 int& out_fu,
                                 bool& out_ym) -> bool {
         mahcu::i8 h37[37];
-        for (int i = 0; i < 37; ++i) h37[i] = st.players.hand_with_red[p][i];
+        for (int i = 0; i < 37; ++i)
+            h37[i] = st.players.hand_with_red[p][i];
         // yaku_evaluate expects the 13-tile (3k+1) hand WITHOUT win_tile37!
         int tot = 0;
-        for (int i = 0; i < 37; ++i) tot += h37[i];
+        for (int i = 0; i < 37; ++i)
+            tot += h37[i];
         const int need_pre = 13 - 3 * static_cast<int>(st.players.meld_counts[p]);
         if (tot > need_pre && win_tile37 >= 0 && win_tile37 < 37 && h37[win_tile37] > 0) {
             --h37[win_tile37];
@@ -948,12 +1001,18 @@ void process_single_game(
             return true;
         }
         int sit = 0;
-        if (is_dbl_riichi) sit += 1;  // yaku_evaluate already counts 1 for is_riichi
-        if (is_ippatsu) sit += 1;
-        if (is_rinshan) sit += 1;
-        if (is_chankan) sit += 1;
-        if (is_haitei) sit += 1;
-        if (is_houtei) sit += 1;
+        if (is_dbl_riichi)
+            sit += 1;  // yaku_evaluate already counts 1 for is_riichi
+        if (is_ippatsu)
+            sit += 1;
+        if (is_rinshan)
+            sit += 1;
+        if (is_chankan)
+            sit += 1;
+        if (is_haitei)
+            sit += 1;
+        if (is_houtei)
+            sit += 1;
         if (!yv.has_yaku && sit == 0) {
             out_ym = false;
             out_han = 0;
@@ -968,7 +1027,8 @@ void process_single_game(
 
     // Finalize pending kyoku (flush Ura AIVAT + Style Telemetry)
     auto flush_kyoku = [&]() {
-        if (!in_kyoku) return;
+        if (!in_kyoku)
+            return;
         // 1. Style Telemetry for hero (challenger) and 3 champions
         auto add_style = [&](int p) -> StyleCounts& {
             return (p == hero) ? rec.chal_style : rec.champ_style;
@@ -976,8 +1036,10 @@ void process_single_game(
         for (int p = 0; p < 4; ++p) {
             auto& sc = add_style(p);
             ++sc.rounds;
-            if (riichi_in_kyoku[p]) ++sc.riichi;
-            if (called_in_kyoku[p]) ++sc.calls;
+            if (riichi_in_kyoku[p])
+                ++sc.riichi;
+            if (called_in_kyoku[p])
+                ++sc.calls;
         }
         if (kyoku_had_ryukyoku) {
             update_can_win_all();
@@ -993,7 +1055,8 @@ void process_single_game(
                             break;
                         }
                     }
-                    if (tp) ++sc.tenpai_at_draw;
+                    if (tp)
+                        ++sc.tenpai_at_draw;
                 }
             }
             for (int p = 0; p < 4; ++p) {
@@ -1003,16 +1066,33 @@ void process_single_game(
             }
         }
         if (!pending_horas.empty()) {
+            // Identify the head-bump (atamahane) winner who receives kyotaku riichi sticks.
+            // For tsumo or single ron that is the sole winner; for double/triple ron it is the
+            // winner closest clockwise from target (discarder), matching eval_multi below.
+            int kyotaku_winner = pending_horas[0].actor;
+            if (pending_horas.size() > 1U) {
+                const int tgt = pending_horas[0].target;
+                int best_off = 4;
+                for (const auto& h : pending_horas) {
+                    const int off = (h.actor - tgt + 4) & 3;
+                    if (off >= 1 && off < best_off) {
+                        best_off = off;
+                        kyotaku_winner = h.actor;
+                    }
+                }
+            }
             // Style stats per hora
             for (const auto& h : pending_horas) {
                 const int w = h.actor;
                 const int t = h.target;
                 auto& sw = add_style(w);
                 ++sw.wins;
-                const int raw_gain = h.deltas[w] - 1000 * kyotaku;
+                const int ky_sub = (w == kyotaku_winner) ? (1000 * kyotaku) : 0;
+                const int raw_gain = h.deltas[w] - ky_sub;
                 const int win_pts = std::max(0, raw_gain);
                 sw.win_pts_sum += win_pts;
-                if (win_pts >= (w == oya ? 12000 : 8000)) ++sw.mangan_plus;
+                if (win_pts >= (w == oya ? 12000 : 8000))
+                    ++sw.mangan_plus;
                 if (called_in_kyoku[w]) {
                     ++sw.open_wins;
                     ++sw.post_call_wins;
@@ -1028,14 +1108,17 @@ void process_single_game(
                     auto& stg = add_style(t);
                     ++stg.deal_ins;
                     stg.dealin_pts_sum += std::max(0, -h.deltas[t]);
-                    if (called_in_kyoku[t]) ++stg.post_call_dealins;
-                    if (riichi_in_kyoku[t]) ++stg.post_riichi_dealins;
+                    if (called_in_kyoku[t])
+                        ++stg.post_call_dealins;
+                    if (riichi_in_kyoku[t])
+                        ++stg.post_riichi_dealins;
                 }
             }
             // Net score delta for riichi seats across all simultaneous horas
             std::array<int, 4> tot_d = {0, 0, 0, 0};
             for (const auto& h : pending_horas) {
-                for (int p = 0; p < 4; ++p) tot_d[p] += h.deltas[p];
+                for (int p = 0; p < 4; ++p)
+                    tot_d[p] += h.deltas[p];
             }
             for (int p = 0; p < 4; ++p) {
                 if (riichi_in_kyoku[p]) {
@@ -1098,7 +1181,8 @@ void process_single_game(
 
             if (any_riichi_non_ym && !pending_horas[0].ura_markers.empty() && n_unseen >= D) {
                 int unseen34[34] = {};
-                for (int f = 0; f < 34; ++f) unseen34[f] = unseen37[f];
+                for (int f = 0; f < 34; ++f)
+                    unseen34[f] = unseen37[f];
                 unseen34[4] += unseen37[34];
                 unseen34[13] += unseen37[35];
                 unseen34[22] += unseen37[36];
@@ -1106,7 +1190,8 @@ void process_single_game(
                 const auto& obs_uras = pending_horas[0].ura_markers;
                 bool dealer_cont = false;
                 for (const auto& wi : winfos) {
-                    if (wi.w == oya) dealer_cont = true;
+                    if (wi.w == oya)
+                        dealer_cont = true;
                 }
 
                 if (winfos.size() == 1U) {
@@ -1122,7 +1207,13 @@ void process_single_game(
                     // Cross-check our pre-ura score calculation against actual log deltas!
                     const int obs_bp = mahcu::yaku_score(wi.han0 + obs_k, wi.fu0, false);
                     const auto pred_sc = apply_single_win_scores(
-                        cur_scores, wi.w, wi.t, oya, honba, kyotaku, obs_bp
+                        cur_scores,
+                        wi.w,
+                        wi.t,
+                        oya,
+                        honba,
+                        kyotaku,
+                        obs_bp
                     );
                     ++rec.ura_events;
                     if (pred_sc[wi.w] - cur_scores[wi.w] == pending_horas[0].deltas[wi.w]) {
@@ -1130,17 +1221,36 @@ void process_single_game(
                     }
 
                     double probs[21] = {};
-                    exact_uradora_hit_dist(unseen34, wi.full34, static_cast<int>(obs_uras.size()), probs);
+                    exact_uradora_hit_dist(
+                        unseen34,
+                        wi.full34,
+                        static_cast<int>(obs_uras.size()),
+                        probs
+                    );
                     Util4 exp_u{};
                     Util4 obs_u{};
                     for (int k = 0; k < 21; ++k) {
-                        if (probs[k] <= 0.0 && k != obs_k) continue;
+                        if (probs[k] <= 0.0 && k != obs_k)
+                            continue;
                         const int bp = mahcu::yaku_score(wi.han0 + k, wi.fu0, false);
                         const auto sc_k = apply_single_win_scores(
-                            cur_scores, wi.w, wi.t, oya, honba, kyotaku, bp
+                            cur_scores,
+                            wi.w,
+                            wi.t,
+                            oya,
+                            honba,
+                            kyotaku,
+                            bp
                         );
                         const Util4 uk = eval_post_kyoku_util(
-                            grp, grand_kyoku, oya, honba, dealer_cont, 0, sc_k, hero
+                            grp,
+                            grand_kyoku,
+                            oya,
+                            honba,
+                            dealer_cont,
+                            0,
+                            sc_k,
+                            hero
                         );
                         if (probs[k] > 0.0) {
                             exp_u += uk * probs[k];
@@ -1160,7 +1270,8 @@ void process_single_game(
                         for (int off = 1; off <= 3; ++off) {
                             const int seat = (tgt + off) & 3;
                             for (const auto& wi : winfos) {
-                                if (wi.w != seat) continue;
+                                if (wi.w != seat)
+                                    continue;
                                 int k = 0;
                                 if (wi.in_riichi && !wi.is_ym) {
                                     for (int u : uras) {
@@ -1182,7 +1293,14 @@ void process_single_game(
                             }
                         }
                         return eval_post_kyoku_util(
-                            grp, grand_kyoku, oya, honba, dealer_cont, 0, sc, hero
+                            grp,
+                            grand_kyoku,
+                            oya,
+                            honba,
+                            dealer_cont,
+                            0,
+                            sc,
+                            hero
                         );
                     };
 
@@ -1190,7 +1308,8 @@ void process_single_game(
                     std::vector<int> pool;
                     pool.reserve(static_cast<Sz>(n_unseen));
                     for (int f = 0; f < 34; ++f) {
-                        for (int c = 0; c < unseen34[f]; ++c) pool.push_back(f);
+                        for (int c = 0; c < unseen34[f]; ++c)
+                            pool.push_back(f);
                     }
                     constexpr int kMcUra = 64;
                     Util4 exp_u{};
@@ -1248,7 +1367,8 @@ void process_single_game(
                 riichi_in_kyoku[p] = false;
                 temp_furiten[p] = false;
                 riichi_furiten[p] = false;
-                for (int f = 0; f < 34; ++f) discarded_face[p][f] = false;
+                for (int f = 0; f < 34; ++f)
+                    discarded_face[p][f] = false;
             }
             any_call_this_kyoku = false;
             after_kan_draw = false;
@@ -1261,9 +1381,14 @@ void process_single_game(
             ryukyoku_deltas = {0, 0, 0, 0};
 
             // Initialize exact 136-tile unseen pool
-            for (int f = 0; f < 34; ++f) unseen37[f] = 4;
-            unseen37[4] = 3; unseen37[13] = 3; unseen37[22] = 3;
-            unseen37[34] = 1; unseen37[35] = 1; unseen37[36] = 1;
+            for (int f = 0; f < 34; ++f)
+                unseen37[f] = 4;
+            unseen37[4] = 3;
+            unseen37[13] = 3;
+            unseen37[22] = 3;
+            unseen37[34] = 1;
+            unseen37[35] = 1;
+            unseen37[36] = 1;
             n_unseen = 136;
             wall_rem = 70;
 
@@ -1305,16 +1430,23 @@ void process_single_game(
             double dora_seat[4] = {};
             for (int p = 0; p < 4; ++p) {
                 int c34[34];
-                for (int f = 0; f < 34; ++f) c34[f] = static_cast<int>(st.players.hand[p][f]);
-                sh_seat[p] = static_cast<double>(mahcu::v71_detail::shanten_shapes_v71(tables, c34, 0, nullptr, nullptr, nullptr));
+                for (int f = 0; f < 34; ++f)
+                    c34[f] = static_cast<int>(st.players.hand[p][f]);
+                sh_seat[p] = static_cast<double>(
+                    mahcu::v71_detail::shanten_shapes_v71(tables, c34, 0, nullptr, nullptr, nullptr)
+                );
                 int dc = static_cast<int>(st.players.hand_with_red[p][34]) +
                     static_cast<int>(st.players.hand_with_red[p][35]) +
                     static_cast<int>(st.players.hand_with_red[p][36]);
-                if (d0_next >= 0) dc += c34[d0_next];
+                if (d0_next >= 0)
+                    dc += c34[d0_next];
                 dora_seat[p] = static_cast<double>(dc);
             }
-            const double opp_sh_avg = (sh_seat[(hero + 1) & 3] + sh_seat[(hero + 2) & 3] + sh_seat[(hero + 3) & 3]) / 3.0;
-            const double opp_dora_avg = (dora_seat[(hero + 1) & 3] + dora_seat[(hero + 2) & 3] + dora_seat[(hero + 3) & 3]) / 3.0;
+            const double opp_sh_avg =
+                (sh_seat[(hero + 1) & 3] + sh_seat[(hero + 2) & 3] + sh_seat[(hero + 3) & 3]) / 3.0;
+            const double opp_dora_avg = (dora_seat[(hero + 1) & 3] + dora_seat[(hero + 2) & 3] +
+                                         dora_seat[(hero + 3) & 3]) /
+                3.0;
             // Sign convention: E - obs (higher hero shanten = unlucky -> positive credit; higher hero dora = lucky -> negative)
             rec.l_deal_sh_diff += (sh_seat[hero] - opp_sh_avg);
             rec.l_deal_dora_diff += (opp_dora_avg - dora_seat[hero]);
@@ -1343,7 +1475,8 @@ void process_single_game(
                     int idx = 0;
                     for (int f = 0; f < 34; ++f) {
                         const int cnt = (f == 4 || f == 13 || f == 22) ? 3 : 4;
-                        for (int c = 0; c < cnt; ++c) full_deck[static_cast<Sz>(idx++)] = f;
+                        for (int c = 0; c < cnt; ++c)
+                            full_deck[static_cast<Sz>(idx++)] = f;
                     }
                     full_deck[static_cast<Sz>(idx++)] = 34;
                     full_deck[static_cast<Sz>(idx++)] = 35;
@@ -1353,16 +1486,22 @@ void process_single_game(
                 for (int k = 0; k < k_deal; ++k) {
                     // Partial Fisher-Yates for first 53 tiles (4*13 hands + 1 dora0)
                     for (int i = 0; i < 53; ++i) {
-                        const Sz j = static_cast<Sz>(i) + (splitmix64(rng) % (136U - static_cast<Sz>(i)));
+                        const Sz j =
+                            static_cast<Sz>(i) + (splitmix64(rng) % (136U - static_cast<Sz>(i)));
                         std::swap(full_deck[static_cast<Sz>(i)], full_deck[j]);
                     }
                     mahcu::State pst = st;
                     std::memset(pst.players.hand, 0, sizeof(pst.players.hand));
                     std::memset(pst.players.hand_with_red, 0, sizeof(pst.players.hand_with_red));
                     int pu37[37] = {};
-                    for (int f = 0; f < 34; ++f) pu37[f] = 4;
-                    pu37[4] = 3; pu37[13] = 3; pu37[22] = 3;
-                    pu37[34] = 1; pu37[35] = 1; pu37[36] = 1;
+                    for (int f = 0; f < 34; ++f)
+                        pu37[f] = 4;
+                    pu37[4] = 3;
+                    pu37[13] = 3;
+                    pu37[22] = 3;
+                    pu37[34] = 1;
+                    pu37[35] = 1;
+                    pu37[36] = 1;
                     int pos = 0;
                     for (int p = 0; p < 4; ++p) {
                         for (int c = 0; c < 13; ++c) {
@@ -1398,24 +1537,36 @@ void process_single_game(
         } else if (typ == "tsumo" && in_kyoku) {
             const int actor = json_get_int(ln, "actor", 0);
             const int pai = parse_mjai_tile(json_get_str(ln, "pai"));
-            if (actor < 0 || actor >= 4 || pai < 0 || pai >= 37 || n_unseen <= 0) continue;
+            if (actor < 0 || actor >= 4 || pai < 0 || pai >= 37 || n_unseen <= 0)
+                continue;
 
             // Pre-draw exact state (100% G^- measurable BEFORE seeing `pai`!)
             update_can_win_all();
             int u34[34] = {};
-            for (int f = 0; f < 34; ++f) u34[f] = unseen37[f];
+            for (int f = 0; f < 34; ++f)
+                u34[f] = unseen37[f];
             u34[4] += unseen37[34];
             u34[13] += unseen37[35];
             u34[22] += unseen37[36];
             const double inv_n = 1.0 / static_cast<double>(n_unseen);
 
             int h34_pre[34];
-            for (int f = 0; f < 34; ++f) h34_pre[f] = static_cast<int>(st.players.hand[actor][f]);
+            for (int f = 0; f < 34; ++f)
+                h34_pre[f] = static_cast<int>(st.players.hand[actor][f]);
             const int mc = static_cast<int>(st.players.meld_counts[actor]);
-            const int sh0 = mahcu::v71_detail::shanten_shapes_v71(tables, h34_pre, mc, nullptr, nullptr, nullptr);
+            const int sh0 = mahcu::v71_detail::shanten_shapes_v71(
+                tables,
+                h34_pre,
+                mc,
+                nullptr,
+                nullptr,
+                nullptr
+            );
             const bool is_haitei_draw = (!after_kan_draw && wall_rem == 1);
-            const bool is_tenhou_draw = (pure_first_turn[actor] && !any_call_this_kyoku && actor == oya && !after_kan_draw);
-            const bool is_chiihou_draw = (pure_first_turn[actor] && !any_call_this_kyoku && actor != oya && !after_kan_draw);
+            const bool is_tenhou_draw =
+                (pure_first_turn[actor] && !any_call_this_kyoku && actor == oya && !after_kan_draw);
+            const bool is_chiihou_draw =
+                (pure_first_turn[actor] && !any_call_this_kyoku && actor != oya && !after_kan_draw);
             const int pai_f = tile_to_face(pai);
 
             // Pre-draw check: is any opponent tenpai (and non-furiten)?
@@ -1423,14 +1574,17 @@ void process_single_game(
             bool opp_nonfur_wait[34] = {};
             bool hero_nonfur_wait[34] = {};
             for (int q = 0; q < 4; ++q) {
-                if (q == actor) continue;
-                const bool q_fur = st.players.furiten_by_discard[q] || st.players.furiten_by_pass[q];
+                if (q == actor)
+                    continue;
+                const bool q_fur =
+                    st.players.furiten_by_discard[q] || st.players.furiten_by_pass[q];
                 for (int f = 0; f < 34; ++f) {
                     if (st.players.can_win[q][f]) {
                         any_opp_tenpai = true;
                         if (!q_fur) {
                             opp_nonfur_wait[f] = true;
-                            if (q == hero) hero_nonfur_wait[f] = true;
+                            if (q == hero)
+                                hero_nonfur_wait[f] = true;
                         }
                     }
                 }
@@ -1443,9 +1597,11 @@ void process_single_game(
                 double exp_ts_mr = 0.0, obs_ts_mr = 0.0;
                 for (int t = 0; t < 37; ++t) {
                     const int cnt = unseen37[t];
-                    if (cnt <= 0 && t != pai) continue;
+                    if (cnt <= 0 && t != pai)
+                        continue;
                     const int f = tile_to_face(t);
-                    if (!st.players.can_win[actor][f]) continue;
+                    if (!st.players.can_win[actor][f])
+                        continue;
                     int han = 0, fu = 0;
                     bool is_ym = false;
                     if (!eval_hand_no_ura(
@@ -1468,12 +1624,19 @@ void process_single_game(
                         continue;
                     }
                     const int bp = mahcu::yaku_score(han, is_ym ? 0 : fu, false);
-                    const auto sc_w = apply_single_win_scores(
-                        cur_scores, actor, actor, oya, honba, kyotaku, bp
-                    );
+                    const auto sc_w =
+                        apply_single_win_scores(cur_scores, actor, actor, oya, honba, kyotaku, bp);
                     const Util4 du = eval_post_kyoku_util(
-                        grp, grand_kyoku, oya, honba, (actor == oya), 0, sc_w, hero
-                    ) - kyoku_base_u;
+                                         grp,
+                                         grand_kyoku,
+                                         oya,
+                                         honba,
+                                         (actor == oya),
+                                         0,
+                                         sc_w,
+                                         hero
+                                     ) -
+                        kyoku_base_u;
                     if (cnt > 0) {
                         const double p_t = static_cast<double>(cnt) * inv_n;
                         exp_ts_7d += p_t * du.u7d;
@@ -1499,22 +1662,37 @@ void process_single_game(
                 double obs_imp = 0.0;
                 for (int f = 0; f < 34; ++f) {
                     const int cnt = u34[f];
-                    if (cnt <= 0 && f != pai_f) continue;
+                    if (cnt <= 0 && f != pai_f)
+                        continue;
                     ++h34_pre[f];
-                    const int sh1 = mahcu::v71_detail::shanten_shapes_v71(tables, h34_pre, mc, nullptr, nullptr, nullptr);
+                    const int sh1 = mahcu::v71_detail::shanten_shapes_v71(
+                        tables,
+                        h34_pre,
+                        mc,
+                        nullptr,
+                        nullptr,
+                        nullptr
+                    );
                     --h34_pre[f];
                     const double imp = (sh1 < sh0) ? 1.0 : 0.0;
-                    if (cnt > 0) exp_imp += (static_cast<double>(cnt) * inv_n) * imp;
-                    if (f == pai_f) obs_imp = imp;
+                    if (cnt > 0)
+                        exp_imp += (static_cast<double>(cnt) * inv_n) * imp;
+                    if (f == pai_f)
+                        obs_imp = imp;
                 }
                 const double delta_imp = (exp_imp - obs_imp) * kyoku_grp_lev;
                 if (actor == hero) {
-                    if (sh0 == 1) rec.l_own_imp1 += delta_imp;
-                    else if (sh0 == 2) rec.l_own_imp2 += delta_imp;
-                    else rec.l_own_imp3 += delta_imp;
+                    if (sh0 == 1)
+                        rec.l_own_imp1 += delta_imp;
+                    else if (sh0 == 2)
+                        rec.l_own_imp2 += delta_imp;
+                    else
+                        rec.l_own_imp3 += delta_imp;
                 } else {
-                    if (sh0 == 1) rec.l_opp_imp1 += delta_imp;
-                    else if (sh0 == 2) rec.l_opp_imp2 += delta_imp;
+                    if (sh0 == 1)
+                        rec.l_opp_imp1 += delta_imp;
+                    else if (sh0 == 2)
+                        rec.l_opp_imp2 += delta_imp;
                 }
             }
 
@@ -1526,10 +1704,13 @@ void process_single_game(
                 double exp_fdi_toother = 0.0, obs_fdi_toother = 0.0;
                 for (int t = 0; t < 37; ++t) {
                     const int cnt = unseen37[t];
-                    if (cnt <= 0 && t != pai) continue;
+                    if (cnt <= 0 && t != pai)
+                        continue;
                     const int f = tile_to_face(t);
-                    if (st.players.can_win[actor][f]) continue;  // actor tsumos instead of discarding
-                    if (!opp_nonfur_wait[f]) continue;
+                    if (st.players.can_win[actor][f])
+                        continue;  // actor tsumos instead of discarding
+                    if (!opp_nonfur_wait[f])
+                        continue;
 
                     // Compute exact deal-in delta (head-bump order from actor)
                     std::array<int, 4> sc_r = cur_scores;
@@ -1539,8 +1720,10 @@ void process_single_game(
                     bool gave_sticks = false;
                     for (int off = 1; off <= 3; ++off) {
                         const int q = (actor + off) & 3;
-                        const bool q_fur = st.players.furiten_by_discard[q] || st.players.furiten_by_pass[q];
-                        if (q_fur || !st.players.can_win[q][f]) continue;
+                        const bool q_fur =
+                            st.players.furiten_by_discard[q] || st.players.furiten_by_pass[q];
+                        if (q_fur || !st.players.can_win[q][f])
+                            continue;
                         int han = 0, fu = 0;
                         bool is_ym = false;
                         if (!eval_hand_no_ura(
@@ -1571,23 +1754,40 @@ void process_single_game(
                         sc_r[q] += pay + ky_pay;
                         gave_sticks = true;
                         any_ron = true;
-                        if (q == hero) hero_won_ron = true;
-                        if (q == oya) dealer_cont = true;
+                        if (q == hero)
+                            hero_won_ron = true;
+                        if (q == oya)
+                            dealer_cont = true;
                     }
-                    if (!any_ron) continue;
+                    if (!any_ron)
+                        continue;
                     const Util4 du = eval_post_kyoku_util(
-                        grp, grand_kyoku, oya, honba, dealer_cont, 0, sc_r, hero
-                    ) - kyoku_base_u;
+                                         grp,
+                                         grand_kyoku,
+                                         oya,
+                                         honba,
+                                         dealer_cont,
+                                         0,
+                                         sc_r,
+                                         hero
+                                     ) -
+                        kyoku_base_u;
                     const double p_t = static_cast<double>(cnt) * inv_n;
                     if (actor == hero) {
-                        if (cnt > 0) exp_fdi_self += p_t * du.u7d;
-                        if (t == pai) obs_fdi_self = du.u7d;
+                        if (cnt > 0)
+                            exp_fdi_self += p_t * du.u7d;
+                        if (t == pai)
+                            obs_fdi_self = du.u7d;
                     } else if (hero_won_ron) {
-                        if (cnt > 0) exp_fdi_toself += p_t * du.u7d;
-                        if (t == pai) obs_fdi_toself = du.u7d;
+                        if (cnt > 0)
+                            exp_fdi_toself += p_t * du.u7d;
+                        if (t == pai)
+                            obs_fdi_toself = du.u7d;
                     } else {
-                        if (cnt > 0) exp_fdi_toother += p_t * du.u7d;
-                        if (t == pai) obs_fdi_toother = du.u7d;
+                        if (cnt > 0)
+                            exp_fdi_toother += p_t * du.u7d;
+                        if (t == pai)
+                            obs_fdi_toother = du.u7d;
                     }
                 }
                 rec.l_own_forced_di_7d += (exp_fdi_self - obs_fdi_self);
@@ -1618,7 +1818,8 @@ void process_single_game(
 
             // Tier-1B: Pre-Draw-Gated Stratified GPU PrivQCritic Draw AIVAT!
             // Gate S = (drawer is tenpai || (drawer is in riichi && any opp is tenpai)) (100% G^- measurable!)
-            const bool draw_gate = collect_privq && (sh0 == 0 || (st.players.riichi[actor] && any_opp_tenpai));
+            const bool draw_gate =
+                collect_privq && (sh0 == 0 || (st.players.riichi[actor] && any_opp_tenpai));
             if (draw_gate) {
                 ++rec.privq_draw_events;
                 // Partition exact 37-tile unseen pool into Critical Stratum C_h vs Brick Stratum B_h
@@ -1628,7 +1829,8 @@ void process_single_game(
                 int n_brick_types = 0;
                 int brick_total = 0;
                 for (int t = 0; t < 37; ++t) {
-                    if (unseen37[t] <= 0) continue;
+                    if (unseen37[t] <= 0)
+                        continue;
                     const int f = tile_to_face(t);
                     const bool crit = (sh0 == 0 && st.players.can_win[actor][f]) ||
                         (st.players.riichi[actor] && opp_nonfur_wait[f]);
@@ -1654,7 +1856,8 @@ void process_single_game(
                     ++pst.players.hand[actor][tile_to_face(cand_t37)];
                     int pu37[37];
                     std::memcpy(pu37, unseen37, sizeof(pu37));
-                    if (pu37[cand_t37] > 0) --pu37[cand_t37];
+                    if (pu37[cand_t37] > 0)
+                        --pu37[cand_t37];
                     PrivQJobItem it{};
                     it.game_idx = chunk_game_idx;
                     it.kind = 1;
@@ -1662,7 +1865,14 @@ void process_single_game(
                     it.weight = w;
                     it.ev_len = ev_len;
                     it.evs = ev_actor;
-                    encode_priv_tokens_factorA(tables, pst, pu37, std::max(0, n_unseen - 1), post_wall_rem, it.tok.data());
+                    encode_priv_tokens_factorA(
+                        tables,
+                        pst,
+                        pu37,
+                        std::max(0, n_unseen - 1),
+                        post_wall_rem,
+                        it.tok.data()
+                    );
                     jobs.push_back(std::move(it));
                 };
 
@@ -1679,7 +1889,8 @@ void process_single_game(
                     const double p_brick = static_cast<double>(brick_total) * inv_n;
                     const double w_b = p_brick / static_cast<double>(k_brick);
                     for (int kb = 0; kb < k_brick; ++kb) {
-                        int pick = static_cast<int>(splitmix64(rng) % static_cast<U64>(brick_total));
+                        int pick =
+                            static_cast<int>(splitmix64(rng) % static_cast<U64>(brick_total));
                         int chosen_t = brick_tiles[0];
                         for (int bi = 0; bi < n_brick_types; ++bi) {
                             if (pick < brick_cnts[bi]) {
@@ -1711,11 +1922,14 @@ void process_single_game(
                 int yao_kinds = 0;
                 constexpr int kOrph[13] = {0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33};
                 for (int f : kOrph) {
-                    if (st.players.hand[actor][f] > 0) ++yao_kinds;
+                    if (st.players.hand[actor][f] > 0)
+                        ++yao_kinds;
                 }
                 if (yao_kinds >= 9) {
-                    if (actor == hero) ++rec.chal_style.kyuushu_avail;
-                    else ++rec.champ_style.kyuushu_avail;
+                    if (actor == hero)
+                        ++rec.chal_style.kyuushu_avail;
+                    else
+                        ++rec.champ_style.kyuushu_avail;
                 }
             }
         } else if (typ == "reach" && in_kyoku) {
@@ -1758,10 +1972,12 @@ void process_single_game(
                 // Update pass-furiten for other seats waiting on `f` (cleared on their own discard unless riichi)
                 update_can_win_all();
                 for (int q = 0; q < 4; ++q) {
-                    if (q == actor) continue;
+                    if (q == actor)
+                        continue;
                     if (st.players.can_win[q][f]) {
                         temp_furiten[q] = true;
-                        if (st.players.riichi[q]) riichi_furiten[q] = true;
+                        if (st.players.riichi[q])
+                            riichi_furiten[q] = true;
                     }
                 }
             }
@@ -1787,16 +2003,19 @@ void process_single_game(
             const int pai = parse_mjai_tile(json_get_str(ln, "pai"));
             const auto consumed = json_get_tile_array(ln, "consumed");
             if (actor >= 0 && actor < 4 && pai >= 0 && pai < 37) {
-                for (int ct : consumed) sub_hand(actor, ct);
+                for (int ct : consumed)
+                    sub_hand(actor, ct);
                 st.players.is_hand_concealed[actor] = false;
                 called_in_kyoku[actor] = true;
                 any_call_this_kyoku = true;
-                for (int p = 0; p < 4; ++p) st.players.ippatsu[p] = false;
+                for (int p = 0; p < 4; ++p)
+                    st.players.ippatsu[p] = false;
 
                 bool has_red = mahcu::is_red_tile(pai);
                 int lo = tile_to_face(pai);
                 for (int ct : consumed) {
-                    if (mahcu::is_red_tile(ct)) has_red = true;
+                    if (mahcu::is_red_tile(ct))
+                        has_red = true;
                     lo = std::min(lo, tile_to_face(ct));
                 }
                 const int src = (target - actor + 4) & 3;
@@ -1804,9 +2023,10 @@ void process_single_game(
                 U32 ev_kind = mahcu::kPubEvPon;
                 if (typ == "chi") {
                     const int idx = std::clamp(tile_to_face(pai) - lo, 0, 2);
-                    act_id = (idx == 0) ? (has_red ? mahcu::kActionChiLRed : mahcu::kActionChiL)
-                                        : (idx == 1 ? (has_red ? mahcu::kActionChiMRed : mahcu::kActionChiM)
-                                                    : (has_red ? mahcu::kActionChiRRed : mahcu::kActionChiR));
+                    act_id = (idx == 0)
+                        ? (has_red ? mahcu::kActionChiLRed : mahcu::kActionChiL)
+                        : (idx == 1 ? (has_red ? mahcu::kActionChiMRed : mahcu::kActionChiM)
+                                    : (has_red ? mahcu::kActionChiRRed : mahcu::kActionChiR));
                     ev_kind = mahcu::kPubEvChi;
                 } else if (typ == "pon") {
                     act_id = has_red ? mahcu::kActionPonRed : mahcu::kActionPon;
@@ -1822,9 +2042,8 @@ void process_single_game(
                 }
                 if (target >= 0 && target < 4 && st.players.discard_counts[target] > 0) {
                     const int d_ix = st.players.discard_counts[target] - 1;
-                    st.players.river[target][d_ix] = static_cast<U16>(
-                        st.players.river[target][d_ix] | mahcu::kRiverGrayBit
-                    );
+                    st.players.river[target][d_ix] =
+                        static_cast<U16>(st.players.river[target][d_ix] | mahcu::kRiverGrayBit);
                 }
                 push_ev(actor, ev_kind, pai, lo);
             }
@@ -1832,10 +2051,12 @@ void process_single_game(
             const int actor = json_get_int(ln, "actor", 0);
             const auto consumed = json_get_tile_array(ln, "consumed");
             if (actor >= 0 && actor < 4 && !consumed.empty()) {
-                for (int ct : consumed) sub_hand(actor, ct);
+                for (int ct : consumed)
+                    sub_hand(actor, ct);
                 const int f = tile_to_face(consumed[0]);
                 any_call_this_kyoku = true;
-                for (int p = 0; p < 4; ++p) st.players.ippatsu[p] = false;
+                for (int p = 0; p < 4; ++p)
+                    st.players.ippatsu[p] = false;
                 if (st.players.meld_counts[actor] < mahcu::kMaxMelds) {
                     st.players.melds[actor][st.players.meld_counts[actor]++] =
                         mahcu::meld_make(37 + f, consumed[0], 0);
@@ -1850,13 +2071,13 @@ void process_single_game(
                 sub_hand(actor, pai);
                 const int f = tile_to_face(pai);
                 any_call_this_kyoku = true;
-                for (int p = 0; p < 4; ++p) st.players.ippatsu[p] = false;
+                for (int p = 0; p < 4; ++p)
+                    st.players.ippatsu[p] = false;
                 for (int m = 0; m < st.players.meld_counts[actor]; ++m) {
                     const U16 mw = st.players.melds[actor][m];
                     if (mahcu::meld_is_pon(mw) && mahcu::meld_target_type(mw) == f) {
                         const int src = mahcu::meld_src(mw);
-                        st.players.melds[actor][m] =
-                            mahcu::meld_make(37 + f, pai, src);
+                        st.players.melds[actor][m] = mahcu::meld_make(37 + f, pai, src);
                         break;
                     }
                 }
@@ -1870,28 +2091,34 @@ void process_single_game(
             if (dm >= 0 && dm < 37 && n_unseen > 0) {
                 // Tier-0B Exact Kan-Dora Flip Luck (E - obs over exact pre-reveal unseen34!)
                 int u34[34] = {};
-                for (int f = 0; f < 34; ++f) u34[f] = unseen37[f];
+                for (int f = 0; f < 34; ++f)
+                    u34[f] = unseen37[f];
                 u34[4] += unseen37[34];
                 u34[13] += unseen37[35];
                 u34[22] += unseen37[36];
                 const double inv_n = 1.0 / static_cast<double>(n_unseen);
 
                 int full34[4][34];
-                for (int p = 0; p < 4; ++p) get_full_hand34(st, p, full34[p]);
+                for (int p = 0; p < 4; ++p)
+                    get_full_hand34(st, p, full34[p]);
                 double exp_self = 0.0, exp_opp = 0.0;
                 for (int ind = 0; ind < 34; ++ind) {
-                    if (u34[ind] <= 0) continue;
+                    if (u34[ind] <= 0)
+                        continue;
                     const double pr = static_cast<double>(u34[ind]) * inv_n;
                     const int df = dora_next_face(ind);
                     exp_self += pr * static_cast<double>(full34[hero][df]);
-                    exp_opp += pr * static_cast<double>(
-                        full34[(hero + 1) & 3][df] + full34[(hero + 2) & 3][df] + full34[(hero + 3) & 3][df]
-                    );
+                    exp_opp += pr *
+                        static_cast<double>(
+                                   full34[(hero + 1) & 3][df] + full34[(hero + 2) & 3][df] +
+                                   full34[(hero + 3) & 3][df]
+                        );
                 }
                 const int obs_df = dora_next_face(tile_to_face(dm));
                 const double obs_self = static_cast<double>(full34[hero][obs_df]);
                 const double obs_opp = static_cast<double>(
-                    full34[(hero + 1) & 3][obs_df] + full34[(hero + 2) & 3][obs_df] + full34[(hero + 3) & 3][obs_df]
+                    full34[(hero + 1) & 3][obs_df] + full34[(hero + 2) & 3][obs_df] +
+                    full34[(hero + 3) & 3][obs_df]
                 );
                 rec.l_dora_self += (exp_self - obs_self) * kyoku_grp_lev;
                 rec.l_dora_opp += (exp_opp - obs_opp) * kyoku_grp_lev;
@@ -1912,7 +2139,8 @@ void process_single_game(
             he.target = json_get_int(ln, "target", he.actor);
             const auto dvec = json_get_int_array(ln, "deltas");
             if (dvec.size() == 4U) {
-                for (int p = 0; p < 4; ++p) he.deltas[p] = dvec[static_cast<Sz>(p)];
+                for (int p = 0; p < 4; ++p)
+                    he.deltas[p] = dvec[static_cast<Sz>(p)];
             }
             he.ura_markers = json_get_tile_array(ln, "ura_markers");
             const bool is_ts = (he.actor == he.target);
@@ -1921,37 +2149,45 @@ void process_single_game(
             he.is_rinshan = (is_ts && after_kan_draw);
             he.is_haitei = (is_ts && !after_kan_draw && wall_rem == 0);
             he.is_houtei = (!is_ts && !prev_was_kakan && wall_rem == 0);
-            he.is_tenhou = (is_ts && pure_first_turn[he.actor] && !any_call_this_kyoku && he.actor == oya && !after_kan_draw);
-            he.is_chiihou = (is_ts && pure_first_turn[he.actor] && !any_call_this_kyoku && he.actor != oya && !after_kan_draw);
+            he.is_tenhou =
+                (is_ts && pure_first_turn[he.actor] && !any_call_this_kyoku && he.actor == oya &&
+                 !after_kan_draw);
+            he.is_chiihou =
+                (is_ts && pure_first_turn[he.actor] && !any_call_this_kyoku && he.actor != oya &&
+                 !after_kan_draw);
             pending_horas.push_back(std::move(he));
         } else if (typ == "ryukyoku" && in_kyoku) {
             kyoku_had_ryukyoku = true;
             const auto dvec = json_get_int_array(ln, "deltas");
             if (dvec.size() == 4U) {
-                for (int p = 0; p < 4; ++p) ryukyoku_deltas[p] = dvec[static_cast<Sz>(p)];
+                for (int p = 0; p < 4; ++p)
+                    ryukyoku_deltas[p] = dvec[static_cast<Sz>(p)];
             }
             // Detect kyuushu kyuuhai (never miscount suufon_renda!)
             const auto reason = json_get_str(ln, "reason");
             const bool is_kyuushu_reason =
                 (reason == "kyuushu_kyuuhai" || reason == "kyushu_kyuhai");
-            const bool is_other_known_abort =
-                (!reason.empty() && !is_kyuushu_reason);
+            const bool is_other_known_abort = (!reason.empty() && !is_kyuushu_reason);
             if (is_kyuushu_reason ||
                 (!is_other_known_abort && wall_rem >= 66 && !any_call_this_kyoku &&
-                 ryukyoku_deltas[0] == 0 && ryukyoku_deltas[1] == 0 &&
-                 ryukyoku_deltas[2] == 0 && ryukyoku_deltas[3] == 0)) {
+                 ryukyoku_deltas[0] == 0 && ryukyoku_deltas[1] == 0 && ryukyoku_deltas[2] == 0 &&
+                 ryukyoku_deltas[3] == 0)) {
                 const int act = static_cast<int>(st.current_player);
-                if (act == hero) ++rec.chal_style.kyuushu_taken;
-                else ++rec.champ_style.kyuushu_taken;
+                if (act == hero)
+                    ++rec.chal_style.kyuushu_taken;
+                else
+                    ++rec.champ_style.kyuushu_taken;
             }
         } else if (typ == "end_kyoku") {
             // Update cur_scores after flushing kyoku
             std::array<int, 4> d_tot = ryukyoku_deltas;
             for (const auto& h : pending_horas) {
-                for (int p = 0; p < 4; ++p) d_tot[p] += h.deltas[p];
+                for (int p = 0; p < 4; ++p)
+                    d_tot[p] += h.deltas[p];
             }
             flush_kyoku();
-            for (int p = 0; p < 4; ++p) cur_scores[p] += d_tot[p];
+            for (int p = 0; p < 4; ++p)
+                cur_scores[p] += d_tot[p];
         } else if (typ == "end_game") {
             flush_kyoku();
         }
@@ -1979,8 +2215,10 @@ void process_single_game(
     rec.champ_style.total_games += 3;
     for (int p = 0; p < 4; ++p) {
         if (cur_scores[p] < 0) {
-            if (p == hero) ++rec.chal_style.busted_games;
-            else ++rec.champ_style.busted_games;
+            if (p == hero)
+                ++rec.chal_style.busted_games;
+            else
+                ++rec.champ_style.busted_games;
         }
     }
 }
@@ -1994,7 +2232,8 @@ void evaluate_privq_jobs_gpu(
     std::vector<GameRecord>& recs,
     cudaStream_t stream
 ) {
-    if (jobs.empty()) return;
+    if (jobs.empty())
+        return;
     const int n_jobs = static_cast<int>(jobs.size());
     constexpr int kTokFloats = mahcu::kPrivTokenFloatsV72;
     constexpr int kMaxEv = mahcu::kMaxEventsV72;
@@ -2002,7 +2241,10 @@ void evaluate_privq_jobs_gpu(
     U16* d_tok = nullptr;
     U32* d_ev = nullptr;
     std::int32_t* d_evl = nullptr;
-    ck_cuda(cudaMalloc(&d_tok, static_cast<Sz>(max_batch) * kTokFloats * sizeof(U16)), "aivat d_tok");
+    ck_cuda(
+        cudaMalloc(&d_tok, static_cast<Sz>(max_batch) * kTokFloats * sizeof(U16)),
+        "aivat d_tok"
+    );
     ck_cuda(cudaMalloc(&d_ev, static_cast<Sz>(max_batch) * kMaxEv * sizeof(U32)), "aivat d_ev");
     ck_cuda(cudaMalloc(&d_evl, static_cast<Sz>(max_batch) * sizeof(std::int32_t)), "aivat d_evl");
 
@@ -2152,7 +2394,8 @@ void run_self_test() {
 
     std::vector<int> pool;
     for (int f = 0; f < 34; ++f) {
-        for (int c = 0; c < unseen34[f]; ++c) pool.push_back(f);
+        for (int c = 0; c < unseen34[f]; ++c)
+            pool.push_back(f);
     }
     double bf_p[21] = {};
     int total_sub = 0;
@@ -2182,7 +2425,12 @@ void run_self_test() {
               << max_err << ", sum_p=" << sum_p << ")\n";
 }
 
-void write_style_json(const std::string& path, const StyleCounts& ch, const StyleCounts& cp, const std::string& dir) {
+void write_style_json(
+    const std::string& path,
+    const StyleCounts& ch,
+    const StyleCounts& cp,
+    const std::string& dir
+) {
     auto emit_obj = [](std::ostream& os, const StyleCounts& s) {
         const double r = static_cast<double>(std::max(1LL, s.rounds));
         const double w = static_cast<double>(std::max(1LL, s.wins));
@@ -2194,26 +2442,33 @@ void write_style_json(const std::string& path, const StyleCounts& ch, const Styl
         const double ri = static_cast<double>(std::max(1LL, s.riichi));
         const double ca = static_cast<double>(std::max(1LL, s.calls));
         const double tg = static_cast<double>(std::max(1LL, s.total_games));
-        os << std::fixed << std::setprecision(6)
-           << "{\n"
+        os << std::fixed << std::setprecision(6) << "{\n"
            << "    \"rounds\": " << s.rounds << ",\n"
            << "    \"win_rate\": " << (static_cast<double>(s.wins) / r) << ",\n"
            << "    \"dealin_rate\": " << (static_cast<double>(s.deal_ins) / r) << ",\n"
            << "    \"riichi_rate\": " << (static_cast<double>(s.riichi) / r) << ",\n"
            << "    \"call_rate\": " << (static_cast<double>(s.calls) / r) << ",\n"
-           << "    \"tenpai_at_draw_rate\": " << (static_cast<double>(s.tenpai_at_draw) / ed) << ",\n"
+           << "    \"tenpai_at_draw_rate\": " << (static_cast<double>(s.tenpai_at_draw) / ed)
+           << ",\n"
            << "    \"kyuushu_taken_rate\": " << (static_cast<double>(s.kyuushu_taken) / ka) << ",\n"
            << "    \"kyuushu_avail\": " << s.kyuushu_avail << ",\n"
            << "    \"avg_win_pts\": " << (static_cast<double>(s.win_pts_sum) / w) << ",\n"
-           << "    \"avg_open_win_pts\": " << (static_cast<double>(s.open_win_pts_sum) / ow) << ",\n"
-           << "    \"avg_dama_win_pts\": " << (static_cast<double>(s.dama_win_pts_sum) / dw) << ",\n"
+           << "    \"avg_open_win_pts\": " << (static_cast<double>(s.open_win_pts_sum) / ow)
+           << ",\n"
+           << "    \"avg_dama_win_pts\": " << (static_cast<double>(s.dama_win_pts_sum) / dw)
+           << ",\n"
            << "    \"avg_dealin_pts\": " << (static_cast<double>(s.dealin_pts_sum) / di) << ",\n"
            << "    \"mangan_plus_share\": " << (static_cast<double>(s.mangan_plus) / w) << ",\n"
-           << "    \"post_riichi_win_rate\": " << (static_cast<double>(s.post_riichi_wins) / ri) << ",\n"
-           << "    \"post_riichi_dealin_rate\": " << (static_cast<double>(s.post_riichi_dealins) / ri) << ",\n"
-           << "    \"post_riichi_avg_delta\": " << (static_cast<double>(s.post_riichi_score_delta) / ri) << ",\n"
-           << "    \"post_call_win_rate\": " << (static_cast<double>(s.post_call_wins) / ca) << ",\n"
-           << "    \"post_call_dealin_rate\": " << (static_cast<double>(s.post_call_dealins) / ca) << ",\n"
+           << "    \"post_riichi_win_rate\": " << (static_cast<double>(s.post_riichi_wins) / ri)
+           << ",\n"
+           << "    \"post_riichi_dealin_rate\": "
+           << (static_cast<double>(s.post_riichi_dealins) / ri) << ",\n"
+           << "    \"post_riichi_avg_delta\": "
+           << (static_cast<double>(s.post_riichi_score_delta) / ri) << ",\n"
+           << "    \"post_call_win_rate\": " << (static_cast<double>(s.post_call_wins) / ca)
+           << ",\n"
+           << "    \"post_call_dealin_rate\": " << (static_cast<double>(s.post_call_dealins) / ca)
+           << ",\n"
            << "    \"busted_rate\": " << (static_cast<double>(s.busted_games) / tg) << "\n"
            << "  }";
     };
@@ -2248,31 +2503,48 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             auto need = [&]() -> std::string {
-                if (i + 1 >= argc) throw std::invalid_argument("missing arg for " + a);
+                if (i + 1 >= argc)
+                    throw std::invalid_argument("missing arg for " + a);
                 return argv[++i];
             };
-            if (a == "--logs-dir") logs_dir = need();
-            else if (a == "--direction") direction = need();
-            else if (a == "--assets") assets_dir = need();
-            else if (a == "--grp") grp_path = need();
-            else if (a == "--privq") privq_ckpt = need();
-            else if (a == "--privq-arch") privq_arch = need();
-            else if (a == "--out-csv") out_csv = need();
-            else if (a == "--out-style-json") out_style_json = need();
-            else if (a == "--k-deal") k_deal = std::stoi(need());
-            else if (a == "--k-brick") k_brick = std::stoi(need());
-            else if (a == "--chunk-games") chunk_games = std::stoi(need());
-            else if (a == "--gpu-batch") gpu_batch = std::stoi(need());
-            else if (a == "--self-test") self_test = true;
-            else throw std::invalid_argument("unknown arg: " + a);
+            if (a == "--logs-dir")
+                logs_dir = need();
+            else if (a == "--direction")
+                direction = need();
+            else if (a == "--assets")
+                assets_dir = need();
+            else if (a == "--grp")
+                grp_path = need();
+            else if (a == "--privq")
+                privq_ckpt = need();
+            else if (a == "--privq-arch")
+                privq_arch = need();
+            else if (a == "--out-csv")
+                out_csv = need();
+            else if (a == "--out-style-json")
+                out_style_json = need();
+            else if (a == "--k-deal")
+                k_deal = std::stoi(need());
+            else if (a == "--k-brick")
+                k_brick = std::stoi(need());
+            else if (a == "--chunk-games")
+                chunk_games = std::stoi(need());
+            else if (a == "--gpu-batch")
+                gpu_batch = std::stoi(need());
+            else if (a == "--self-test")
+                self_test = true;
+            else
+                throw std::invalid_argument("unknown arg: " + a);
         }
 
         if (self_test) {
             run_self_test();
-            if (logs_dir.empty()) return 0;
+            if (logs_dir.empty())
+                return 0;
         }
         if (logs_dir.empty() || out_csv.empty()) {
-            std::cerr << "Usage: aivat_mjai_scorer --logs-dir <dir> --out-csv <csv> [--privq <ckpt>] [--self-test]\n";
+            std::cerr << "Usage: aivat_mjai_scorer --logs-dir <dir> --out-csv <csv> [--privq "
+                         "<ckpt>] [--self-test]\n";
             return 1;
         }
 
@@ -2287,17 +2559,22 @@ int main(int argc, char** argv) {
         // Scan .json.gz files and parse {seed}_{key}_{a|b|c|d}.json.gz
         std::vector<LogFileInfo> files;
         for (const auto& ent : std::filesystem::directory_iterator(logs_dir)) {
-            if (!ent.is_regular_file()) continue;
+            if (!ent.is_regular_file())
+                continue;
             const std::string fn = ent.path().filename().string();
-            if (fn.size() < 10U || fn.substr(fn.size() - 8U) != ".json.gz") continue;
+            if (fn.size() < 10U || fn.substr(fn.size() - 8U) != ".json.gz")
+                continue;
             const std::string stem = fn.substr(0, fn.size() - 8U);  // {seed}_{key}_{split}
             const Sz u1 = stem.find('_');
             const Sz u2 = stem.rfind('_');
-            if (u1 == std::string::npos || u2 == std::string::npos || u2 + 1U >= stem.size()) continue;
+            if (u1 == std::string::npos || u2 == std::string::npos || u2 + 1U >= stem.size())
+                continue;
             const int seed = std::stoi(stem.substr(0, u1));
             const char spc = stem[u2 + 1U];
-            const int split = (spc == 'a') ? 0 : (spc == 'b' ? 1 : (spc == 'c' ? 2 : (spc == 'd' ? 3 : -1)));
-            if (split < 0) continue;
+            const int split =
+                (spc == 'a') ? 0 : (spc == 'b' ? 1 : (spc == 'c' ? 2 : (spc == 'd' ? 3 : -1)));
+            if (split < 0)
+                continue;
             files.push_back({ent.path().string(), seed, split});
         }
         std::sort(files.begin(), files.end(), [](const LogFileInfo& a, const LogFileInfo& b) {
@@ -2360,7 +2637,8 @@ int main(int argc, char** argv) {
 
             if (use_privq) {
                 Sz tot_j = 0;
-                for (int i = 0; i < cnt; ++i) tot_j += tls_jobs[static_cast<Sz>(i)].size();
+                for (int i = 0; i < cnt; ++i)
+                    tot_j += tls_jobs[static_cast<Sz>(i)].size();
                 std::vector<PrivQJobItem> flat_jobs;
                 flat_jobs.reserve(tot_j);
                 for (int i = 0; i < cnt; ++i) {
@@ -2409,18 +2687,16 @@ int main(int argc, char** argv) {
         csv << std::setprecision(9);
         for (const auto& r : all_recs) {
             csv << r.seed << ',' << r.split << ',' << r.final_rank << ',' << r.final_score << ','
-                << r.kyokus << ','
-                << r.c_ura.u7d << ',' << r.c_ura.u9d << ',' << r.c_ura.umr << ',' << r.c_ura.upl << ','
-                << r.l_own_tsumo_7d << ',' << r.l_opp_tsumo_7d << ',' << r.l_own_tsumo_mr << ','
-                << r.l_opp_tsumo_mr << ',' << r.l_own_imp1 << ',' << r.l_own_imp2 << ','
-                << r.l_own_imp3 << ',' << r.l_opp_imp1 << ',' << r.l_opp_imp2 << ','
-                << r.l_own_forced_di_7d << ',' << r.l_opp_forced_to_self_7d << ','
+                << r.kyokus << ',' << r.c_ura.u7d << ',' << r.c_ura.u9d << ',' << r.c_ura.umr << ','
+                << r.c_ura.upl << ',' << r.l_own_tsumo_7d << ',' << r.l_opp_tsumo_7d << ','
+                << r.l_own_tsumo_mr << ',' << r.l_opp_tsumo_mr << ',' << r.l_own_imp1 << ','
+                << r.l_own_imp2 << ',' << r.l_own_imp3 << ',' << r.l_opp_imp1 << ',' << r.l_opp_imp2
+                << ',' << r.l_own_forced_di_7d << ',' << r.l_opp_forced_to_self_7d << ','
                 << r.l_opp_forced_to_other_7d << ',' << r.l_own_drawn_danger << ','
                 << r.l_opp_drawn_chance << ',' << r.l_dora_self << ',' << r.l_dora_opp << ','
                 << r.l_deal_sh_diff << ',' << r.l_deal_dora_diff << ',' << r.l_deal_sh_grp << ','
-                << r.l_deal_dora_grp << ','
-                << r.c_privq_deal.u7d << ',' << r.c_privq_deal.u9d << ',' << r.c_privq_deal.umr
-                << ',' << r.c_privq_deal.upl << ','
+                << r.l_deal_dora_grp << ',' << r.c_privq_deal.u7d << ',' << r.c_privq_deal.u9d
+                << ',' << r.c_privq_deal.umr << ',' << r.c_privq_deal.upl << ','
                 << r.c_privq_draw.u7d << ',' << r.c_privq_draw.u9d << ',' << r.c_privq_draw.umr
                 << ',' << r.c_privq_draw.upl << '\n';
         }
@@ -2433,9 +2709,11 @@ int main(int argc, char** argv) {
         const double dt_all = omp_get_wtime() - t0;
         std::cout << "[aivat DONE] direction=" << direction << " games=" << n_files
                   << " wall=" << std::fixed << std::setprecision(2) << dt_all << "s"
-                  << " ura_events=" << tot_ura_ev
-                  << " (exact_delta_match=" << tot_ura_ok << "/" << tot_ura_ev << " = "
-                  << (tot_ura_ev > 0 ? 100.0 * static_cast<double>(tot_ura_ok) / static_cast<double>(tot_ura_ev) : 100.0)
+                  << " ura_events=" << tot_ura_ev << " (exact_delta_match=" << tot_ura_ok << "/"
+                  << tot_ura_ev << " = "
+                  << (tot_ura_ev > 0 ? 100.0 * static_cast<double>(tot_ura_ok) /
+                              static_cast<double>(tot_ura_ev)
+                                     : 100.0)
                   << "%)"
                   << " deal_ev=" << tot_deal_ev << " draw_ev=" << tot_draw_ev << "\n";
         return 0;

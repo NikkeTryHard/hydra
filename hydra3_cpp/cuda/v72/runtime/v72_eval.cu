@@ -612,6 +612,10 @@ struct EvalBuffers {
     U32 cap_cands = 0U;
     int compact_cap = 0;
 
+    EvalBuffers() = default;
+    EvalBuffers(const EvalBuffers&) = delete;
+    EvalBuffers& operator=(const EvalBuffers&) = delete;
+
     void allocate(
         int B,
         int compact_b_cap,
@@ -1389,12 +1393,107 @@ void write_eval_json(
     f << "\n}\n";
 }
 
-}  // namespace
+void validate_eval_slot_config(
+    const std::string& type,
+    const std::string& arch,
+    const std::string& ckpt,
+    bool fp32,
+    const std::string& prec_str
+) {
+    if (type == "v72") {
+        (void)v72_actor_config_from_name(arch);
+    } else if (type == "v71") {
+        if (!fp32 && prec_str != "fp32" && prec_str != "tf32" && prec_str != "bf16" &&
+            prec_str != "auto") {
+            throw std::invalid_argument(
+                "run_v72_paired_eval: unsupported v71 precision: " + prec_str
+            );
+        }
+    } else if (type == "mortal0308") {
+        if (ckpt.empty()) {
+            throw std::invalid_argument(
+                "run_v72_paired_eval: mortal0308 requires exported safetensors path"
+            );
+        }
+        if (prec_str != "fp32" && prec_str != "tf32" && prec_str != "bf16" && prec_str != "auto") {
+            throw std::invalid_argument(
+                "run_v72_paired_eval: unsupported mortal0308 precision: " + prec_str
+            );
+        }
+    } else if (type == "epsilon760") {
+        if (ckpt.empty()) {
+            throw std::invalid_argument(
+                "run_v72_paired_eval: epsilon760 requires DJL weights.bin path"
+            );
+        }
+        if (!fp32 && prec_str != "bf16" && prec_str != "fp32" && prec_str != "tf32" &&
+            prec_str != "auto") {
+            throw std::invalid_argument(
+                "run_v72_paired_eval: unsupported epsilon760 precision: " + prec_str
+            );
+        }
+    } else {
+        throw std::invalid_argument("run_v72_paired_eval: unsupported model type: " + type);
+    }
+}
 
-V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
+void validate_eval_config(const V72EvalConfig& cfg) {
     if (cfg.games <= 0 || cfg.batch_games <= 0) {
         throw std::invalid_argument("run_v72_paired_eval: games and batch_games must be > 0");
     }
+    validate_eval_slot_config(
+        cfg.cand_type,
+        cfg.cand_arch,
+        cfg.cand_ckpt,
+        cfg.cand_fp32,
+        cfg.cand_prec
+    );
+    validate_eval_slot_config(cfg.opp_type, cfg.opp_arch, cfg.opp_ckpt, cfg.opp_fp32, cfg.opp_prec);
+    const bool cand_is_hydra = (cfg.cand_type == "v71" || cfg.cand_type == "v72");
+    const bool opp_is_hydra = (cfg.opp_type == "v71" || cfg.opp_type == "v72");
+    if ((!cand_is_hydra && cfg.cand_temp > 1.0e-4F) || (!opp_is_hydra && cfg.opp_temp > 1.0e-4F)) {
+        throw std::invalid_argument(
+            "run_v72_paired_eval: non-zero temperature is only supported for Hydra v71/v72 models"
+        );
+    }
+    if (cfg.search_rung > 0) {
+        if (cfg.cand_type != "v72") {
+            throw std::invalid_argument(
+                "run_v72_paired_eval: --search-rung >= 1 requires --cand-type v72"
+            );
+        }
+        if (cfg.cand_privq_ckpt.empty()) {
+            throw std::invalid_argument(
+                "run_v72_paired_eval: --search-rung >= 1 requires --cand-privq <ckpt> (or "
+                "__synthetic__)"
+            );
+        }
+        if (cfg.search_rung >= 2 && cfg.cand_bnet_ckpt.empty()) {
+            throw std::invalid_argument(
+                "run_v72_paired_eval: --search-rung >= 2 requires --cand-bnet <ckpt> (or "
+                "__synthetic__)"
+            );
+        }
+        if (cfg.search_rung >= 4 && cfg.cand_fast_ckpt.empty()) {
+            throw std::invalid_argument(
+                "run_v72_paired_eval: --search-rung >= 4 requires --cand-fast <ckpt> (or "
+                "__synthetic__)"
+            );
+        }
+        (void)v72_privq_config_from_names(cfg.cand_privq_arch, cfg.cand_arch);
+        const V72ModelConfig cand_v72_cfg = v72_actor_config_from_name(cfg.cand_arch);
+        (void)v72_fast_config_from_names(
+            cfg.cand_fast_arch,
+            cand_v72_cfg,
+            !cfg.cand_fast_ckpt.empty() && cfg.cand_fast_ckpt == cfg.cand_ckpt
+        );
+    }
+}
+
+}  // namespace
+
+V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
+    validate_eval_config(cfg);
     const V72GpuTarget gpu_tgt = v72_require_gpu_target();
     const bool is_hopper = (gpu_tgt == V72GpuTarget::Gh200 || gpu_tgt == V72GpuTarget::H100);
     int eff_batch_games = cfg.batch_games;
@@ -1492,7 +1591,17 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         cudaEvent_t ev_infer_start = nullptr;
         cudaEvent_t ev_opp_done = nullptr;
 
+        EvalStreams() = default;
+        EvalStreams(const EvalStreams&) = delete;
+        EvalStreams& operator=(const EvalStreams&) = delete;
+
         ~EvalStreams() {
+            if (stream_opp != nullptr) {
+                (void)cudaStreamSynchronize(stream_opp);
+            }
+            if (stream != nullptr) {
+                (void)cudaStreamSynchronize(stream);
+            }
             if (ev_infer_start != nullptr) {
                 (void)cudaEventDestroy(ev_infer_start);
             }
@@ -1874,7 +1983,10 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                  fast_fb.cold_count,
                  cfg.use_aivat ? buf.aivat_states : nullptr}
             );
+            ck(cudaGetLastError(), "eval prepare refill");
             mahcu::fast::launch_fast_reset_fallback(fast_fb, cfg.seed, fast_tbl, ecfg, stream);
+            ck(cudaGetLastError(), "eval refill reset");
+            batch.mark_fast_dirty();
             if (cfg.use_aivat) {
                 batch.aivat_observe_post_step_async(buf.aivat_states, stream);
             }

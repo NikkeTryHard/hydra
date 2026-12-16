@@ -5,13 +5,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import struct
-import tempfile
+import sys
 from pathlib import Path
 from typing import Any
 
 import torch
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from _common.safetensors_io import (  # noqa: E402
+    read_safetensors_header,
+    write_safetensors_raw_atomic,
+)
 
 FORMAT_V1 = "hydra3.policy.v1"
 FORMAT_V2 = "hydra3.policy.v2"
@@ -64,46 +71,15 @@ def write_safetensors_atomic(
         chunks.append(raw)
         offset = end
 
-    header_bytes = json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    pad = (8 - (len(header_bytes) % 8)) % 8
-    if pad:
-        header_bytes += b" " * pad
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(struct.pack("<Q", len(header_bytes)))
-            f.write(header_bytes)
-            for chunk in chunks:
-                f.write(chunk)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_name, path)
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except BaseException:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
-        raise
+    write_safetensors_raw_atomic(path, header, chunks)
 
 
 def read_safetensors(path: Path) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
     """Read a safetensors file back into CPU PyTorch tensors + metadata."""
+    tensors_info, metadata, base = read_safetensors_header(path)
     data = path.read_bytes()
-    if len(data) < 8:
-        raise ValueError(f"truncated safetensors header: {path}")
-    header_len = struct.unpack("<Q", data[:8])[0]
-    if 8 + header_len > len(data):
-        raise ValueError(f"invalid header length {header_len} in {path}")
-    header = json.loads(data[8 : 8 + header_len].decode("utf-8"))
-    metadata: dict[str, str] = {str(k): str(v) for k, v in header.pop("__metadata__", {}).items()}
-    base = 8 + header_len
     tensors: dict[str, torch.Tensor] = {}
-    for name, info in header.items():
+    for name, info in tensors_info.items():
         dtype = _ST_TO_DTYPE[info["dtype"]]
         shape = tuple(int(d) for d in info["shape"])
         start, end = int(info["data_offsets"][0]), int(info["data_offsets"][1])
@@ -219,7 +195,7 @@ def main() -> None:
         if args.verify:
             src_t, _ = read_safetensors(args.src)
             reloaded = torch.load(args.dst, map_location="cpu", weights_only=True)["weights"]
-            for k, v in payload["weights"].items():
+            for k in payload["weights"]:
                 diff = float((reloaded[k] - src_t[k]).abs().max().item())
                 assert diff == 0.0, f"round-trip mismatch on {k}: {diff}"
         n_params = sum(int(t.numel()) for t in payload["weights"].values())

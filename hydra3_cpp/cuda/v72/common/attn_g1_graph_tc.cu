@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 #include "detail/attn_common.cuh"
 #include "hydra3/v72/attn_g1_graph_tc.hpp"
@@ -396,7 +397,9 @@ __global__ void __launch_bounds__(kThreads, 5) v72_attn_g1_graph_bwd_kernel(
                 dg_bf2(du.y, ru.y, gu.y, dr_u.y, dg_u.y, acc);
                 dg_bf2(du.z, ru.z, gu.z, dr_u.z, dg_u.z, acc);
                 dg_bf2(du.w, ru.w, gu.w, dr_u.w, dg_u.w, acc);
-                *reinterpret_cast<uint4*>(v.dqgkv_gv_bf16_out + g_off) = dg_u;
+                if (v.dqgkv_gv_bf16_out != nullptr) {
+                    *reinterpret_cast<uint4*>(v.dqgkv_gv_bf16_out + g_off) = dg_u;
+                }
                 sdo_v[r * kOTiles + swiz_d(r, rc)] = dr_u;
             } else if (r < kSmemRows) {
                 sdo_v[r * kOTiles + swiz_d(r, rc)] = uint4{};
@@ -532,6 +535,12 @@ void ensure_smem_carveout(cudaStream_t s) noexcept {
     }
 }
 
+void check_cuda(cudaError_t err, const char* tag) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(tag) + ": " + cudaGetErrorString(err));
+    }
+}
+
 }  // namespace
 
 void launch_v72_attn_g1_graph_fwd(
@@ -548,6 +557,7 @@ void launch_v72_attn_g1_graph_fwd(
     ensure_smem_carveout(stream);
     const unsigned int blocks = static_cast<unsigned int>(cfg.batch * cfg.heads);
     v72_attn_g1_graph_fwd_kernel<<<blocks, kThreads, 0U, stream>>>(cfg, v);
+    check_cuda(cudaGetLastError(), "v72_attn_g1_graph_fwd");
 }
 
 void launch_v72_attn_g1_graph_bwd(
@@ -564,6 +574,7 @@ void launch_v72_attn_g1_graph_bwd(
     ensure_smem_carveout(stream);
     const unsigned int blocks = static_cast<unsigned int>(cfg.batch * cfg.heads);
     v72_attn_g1_graph_bwd_kernel<<<blocks, kThreads, 0U, stream>>>(cfg, v);
+    check_cuda(cudaGetLastError(), "v72_attn_g1_graph_bwd");
 }
 
 }  // namespace hydra3::v72

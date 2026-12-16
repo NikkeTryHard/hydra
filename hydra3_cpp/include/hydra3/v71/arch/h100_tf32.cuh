@@ -13,9 +13,7 @@ namespace hydra3::v71::kernels {
 // Never changes math, workspace layout, dispatch, or performance for Fp32, Bf16Sr, Generic,
 // or BlackwellG4.
 
-// ============================================================================
 // TF32 Tensor Core G1 FlashAttention (T=39, HD=64, pure FP32 I/O)
-// ============================================================================
 struct AttnG1FusedQkTf32Config {
     int batch = 0;
     int seq_len = 0;
@@ -112,9 +110,7 @@ struct H100Fp32GemmArgs {
     cudaStream_t stream
 );
 
-// ============================================================================
 // Vectorized Hopper FP32 RMSNorm / GELU / QK-RMSNorm
-// ============================================================================
 [[nodiscard]] bool try_launch_v71_rmsnorm_fwd_f32_h100(
     const RmsNormConfig& cfg,
     const RmsNormFwdViews& v,
@@ -139,9 +135,7 @@ struct H100Fp32GemmArgs {
     cudaStream_t stream
 );
 
-// ============================================================================
 // Fused Hopper FP32 AttnRes + Pre/Post-Norm RMSNorm + Zero-Atomic dQ Flush
-// ============================================================================
 struct AttnResRmsNormF32H100Views {
     const float* v_bank = nullptr;  // [num_sources, rows, width]
     const float* query = nullptr;  // [width]

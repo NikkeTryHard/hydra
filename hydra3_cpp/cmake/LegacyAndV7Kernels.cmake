@@ -87,8 +87,10 @@ add_library(hydra3_nn STATIC
     cuda/v71/arch/sm120a_mxfp8/mxfp8_fwd.cu
     cuda/v71/runtime/trainer_ws.cu
     cuda/v71/runtime/trainer_fwd.cu
+    cuda/v71/runtime/trainer_fwd_enc.cu
     cuda/v71/runtime/trainer_bwd.cu
     cuda/v71/runtime/trainer_loop.cu
+    cuda/v71/runtime/trainer_loop_bwd.cu
     cuda/v71/runtime/ddp_stage_plan.cu
     cuda/v71/runtime/ddp_dma_kernels.cu
     cuda/v71/arch/g4/bc_graph_g4.cu
@@ -101,6 +103,22 @@ add_library(hydra3_nn STATIC
     src/v71_grp_markov.cpp
     src/evaluator.cpp
 )
+# Keep nvcc-called .cpp members of hydra3_nn as native ELF when ThinLTO is enabled:
+# nvcc ELF TUs in hydra3_v72_ddp/hydra3_v72_distill call directly into v71_ddp_collective,
+# v71_ddp_dma, and v71_checkpoint_io, and mold 3.0.0 drops ThinLTO archive members pulled
+# transitively through two nvcc ELF archive members. Keep src/checkpoint.cpp (legacy v7.0,
+# never called by nvcc archive members) on ThinLTO so mold does not extract it post-LTO for
+# weak std::map<string,string> COMDAT symbols and miss ThinLTO hydra3_host(checkpoint_meta.cpp.o).
+if(MAHCU_THIN_LTO)
+    set_source_files_properties(
+        src/v71_checkpoint_io.cpp
+        src/v71_ddp_collective.cpp
+        src/v71_ddp_dma.cpp
+        src/v71_grp_markov.cpp
+        src/evaluator.cpp
+        PROPERTIES COMPILE_OPTIONS "-fno-lto"
+    )
+endif()
 target_include_directories(hydra3_nn PUBLIC include PRIVATE cuda)
 target_compile_features(hydra3_nn PUBLIC cxx_std_20)
 target_link_libraries(hydra3_nn PUBLIC

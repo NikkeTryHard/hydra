@@ -394,20 +394,7 @@ int choose_dw_g4_split_k(int mn_tiles, int k_tiles, int sm_count, int max_waves)
 }  // namespace
 
 bool mxfp8_dw_g4_available() noexcept {
-    static int cached = -1;
-    if (cached >= 0) {
-        return cached != 0;
-    }
-    int dev = 0;
-    int major = 0;
-    int minor = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
-        cached = (major == 12 && minor == 0) ? 1 : 0;
-        return cached != 0;
-    }
-    return false;
+    return detail::query_is_sm120_device();
 }
 
 bool mxfp8_dw_g4_supported(

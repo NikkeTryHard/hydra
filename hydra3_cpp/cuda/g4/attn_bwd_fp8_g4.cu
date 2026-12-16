@@ -8,6 +8,7 @@
 #include "detail/attn_common.cuh"
 #include "detail/pdl.cuh"
 #include "hydra3/kernels/g4/attn_bwd_g4.cuh"
+#include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 
 namespace hydra3::kernels {
 
@@ -537,6 +538,9 @@ __global__ void __launch_bounds__(96, 8) attn_bwd_qkv_fp8_g1_g4_kernel(AttnBwdFp
 bool launch_attn_bwd_qkv_fp8_g1_g4(const AttnBwdFp8G4Params& p, cudaStream_t stream) {
     if (p.batch <= 0) {
         return true;
+    }
+    if (!sm120a_ffn_fused_available()) {
+        return false;
     }
     auto aligned16 = [](const void* ptr) noexcept {
         return (reinterpret_cast<std::uintptr_t>(ptr) & 15U) == 0U;

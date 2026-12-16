@@ -889,10 +889,10 @@ V72ModelParams& V72ModelParams::operator=(V72ModelParams&& o) noexcept {
     }
     free_all();
     cfg = o.cfg;
-    enable_qboost_4seat = o.enable_qboost_4seat;
-    muon_numel = o.muon_numel;
-    adamw_numel = o.adamw_numel;
-    total_numel = o.total_numel;
+    enable_qboost_4seat = std::exchange(o.enable_qboost_4seat, false);
+    muon_numel = std::exchange(o.muon_numel, 0U);
+    adamw_numel = std::exchange(o.adamw_numel, 0U);
+    total_numel = std::exchange(o.total_numel, 0U);
     master_f32 = std::exchange(o.master_f32, nullptr);
     weight_bf16 = std::exchange(o.weight_bf16, nullptr);
     grad_f32 = std::exchange(o.grad_f32, nullptr);
@@ -901,10 +901,10 @@ V72ModelParams& V72ModelParams::operator=(V72ModelParams&& o) noexcept {
     adam_wd_lane_mask4 = std::exchange(o.adam_wd_lane_mask4, nullptr);
     hyperball_radii_f32 = std::exchange(o.hyperball_radii_f32, nullptr);
     hyperball_radii_count = std::exchange(o.hyperball_radii_count, 0U);
-    f32 = o.f32;
-    bf16 = o.bf16;
-    grad = o.grad;
-    ema = o.ema;
+    f32 = std::exchange(o.f32, {});
+    bf16 = std::exchange(o.bf16, {});
+    grad = std::exchange(o.grad, {});
+    ema = std::exchange(o.ema, {});
     slices = std::move(o.slices);
     muon_specs = std::move(o.muon_specs);
     return *this;
@@ -933,6 +933,12 @@ void V72ModelParams::free_all() noexcept {
     adam_wd_lane_mask4 = nullptr;
     hyperball_radii_f32 = nullptr;
     hyperball_radii_count = 0U;
+    f32 = {};
+    bf16 = {};
+    grad = {};
+    ema = {};
+    slices.clear();
+    muon_specs.clear();
     enable_qboost_4seat = false;
     total_numel = muon_numel = adamw_numel = 0U;
 }
@@ -1742,7 +1748,10 @@ void V72ModelWorkspace::allocate(
     const Sz o_dsma = tr ? reserve(C * W, 2U) : 0U;
     const Sz o_dsmp = reserve(C * W, 2U);  // also forward scorer mid pre-act scratch
     const Sz o_dsha = tr ? reserve(C * W, 2U) : 0U;
-    const Sz o_dtpf = need_b_scratch ? reserve(B * 34U * W, 4U) : 0U;  // also forward B1/B2 scratch
+    // Also forward/backward B1/B2 scratch: must hold at least B*37*kV72BeliefRank floats for W < 192.
+    const Sz o_dtpf = need_b_scratch
+        ? reserve(std::max<Sz>(B * 34U * W, B * 37U * static_cast<Sz>(kV72BeliefRank)), 4U)
+        : 0U;
     const Sz o_dtef = tr ? reserve(B * 34U * W, 4U) : 0U;
     const Sz o_dspf = tr ? reserve(B * 4U * W, 4U) : 0U;
     const Sz o_dgpf = tr ? reserve(B * W, 4U) : 0U;

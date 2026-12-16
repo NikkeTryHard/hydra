@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 import shutil
@@ -31,6 +30,11 @@ from typing import Any
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from _common.safetensors_io import read_safetensors_meta, sha256_file  # noqa: E402
+
 EVAL_SCRIPT = SCRIPTS_DIR / "eval_mortal_v4.py"
 _STOP = False
 _READ_ERRS = (OSError, ValueError, KeyError, struct.error, json.JSONDecodeError)
@@ -46,19 +50,11 @@ def _log(msg: str) -> None:
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(4 << 20):
-            h.update(chunk)
-    return h.hexdigest()
+    return sha256_file(path, chunk_size=4 << 20)
 
 
 def _read_ckpt_meta(path: Path) -> dict[str, Any]:
-    with path.open("rb") as fh:
-        n = struct.unpack("<Q", fh.read(8))[0]
-        hdr = json.loads(fh.read(n))
-    meta = hdr.get("__metadata__")
-    return meta if isinstance(meta, dict) else {}
+    return read_safetensors_meta(path)
 
 
 def _expected_sha(ckpt_path: Path) -> str | None:
@@ -164,6 +160,8 @@ def _snapshot_verified_ckpt(latest_ckpt: Path, dst_dir: Path) -> tuple[Path, int
 
 
 def _should_eval(gen: int, done_gens: set[int], every_gens: int, eval_first: bool) -> bool:
+    if every_gens < 1:
+        raise ValueError(f"every_gens must be >= 1, got {every_gens}")
     if gen <= 0 or gen in done_gens:
         return False
     if gen % every_gens == 0:
@@ -215,6 +213,8 @@ def main() -> int:
     )
     args = ap.parse_args()
 
+    if args.every_gens < 1:
+        ap.error("--every-gens must be >= 1")
     if not args.mortal_ckpt:
         ap.error("--mortal-ckpt (or MORTAL_CKPT env var) is required")
 

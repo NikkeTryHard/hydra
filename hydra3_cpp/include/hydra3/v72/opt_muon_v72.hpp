@@ -18,7 +18,7 @@ namespace hydra3::v72 {
 //   - Vectorized float4 apply + Cautious Weight Decay (u * w > 0) + optional Fair-Cast SR BF16.
 //   - Strict nonfinite/overflow skip guard on both momentum and weight updates.
 
-enum class V72NsMode : int {
+enum class V72NsMode : std::uint8_t {
     PolarExpress5 = 0,
     Pion32 = 1,  // 3 Promotion + 2 Suppression (whole-matrix FFN / scorer safe default)
     Pion23 = 2,  // 2 Promotion + 3 Suppression (per-head [64, 384] / [384, 64] attention)

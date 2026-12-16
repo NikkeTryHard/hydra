@@ -10,6 +10,14 @@ endif()
 
 add_test(NAME mahcu_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_test_phase1>
+        self_play_hot_kernel
+        observe_warp_kernel
+        packet_warp_kernel
+        lookahead_kernel
+        fast_yaku_discard_kernel
+        fast_init_reset_kernel
+        fast_round_reset_kernel
+        fast_kan_kernel
 )
 set_tests_properties(mahcu_zero_spill PROPERTIES LABELS "cpu;spill")
 
@@ -27,6 +35,7 @@ add_test(NAME mahcu_search_primitives_zero_spill
         inject_belief_worlds_kernel
         compute_analytical_dealin_table_kernel
         finalize_dealin_table_kernel
+        extract_v72_b2_wait_danger_kernel
 )
 set_tests_properties(mahcu_search_primitives_zero_spill PROPERTIES LABELS "cpu;spill;v71")
 
@@ -214,6 +223,10 @@ add_test(NAME hydra3_v72_rl_zero_spill
         v72_gh200_pack_pair_offsets_kernel
         v72_gh200_pack_pair_cands_kernel
         v72_gh200_unpack_pair_f32_kernel
+        v72_aivat_rl_accum_gram_kernel
+        v72_imag_deal_stamp_lambda_kernel
+        v72_imag_deal_accum_val_kernel
+        v72_imag_deal_scatter_cv_kernel
 )
 set_tests_properties(hydra3_v72_rl_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 
@@ -228,6 +241,7 @@ add_test(NAME hydra3_v72_eval_zero_spill
         v72_eval_compact_desc_kernel
         v72_eval_gather_hydra_tok_kernel
         v72_eval_scatter_actions_kernel
+        v72_eval_prepare_refill_kernel
         v72_eval_merge_actions_kernel
         v72_eval_latch_outcomes_kernel
 )
@@ -241,10 +255,21 @@ add_test(NAME mahcu_aivat_zero_spill
 )
 set_tests_properties(mahcu_aivat_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 
+add_test(NAME mahcu_aivat_rl_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_rl>
+        aivat_rl_sync_reset_lanes_kernel
+        aivat_rl_extract_step_delta_kernel
+        imag_deal_capture_step_kernel
+        imag_deal_reshuffle_kernel
+)
+set_tests_properties(mahcu_aivat_rl_zero_spill PROPERTIES LABELS "cpu;spill;v72")
+
 add_test(NAME hydra3_ext_adapters_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_ext_parity>
         mortal_iota_kernel
+        mortal_set_real_b_kernel
         mortal_stem_im2col_kernel
+        mortal_stem_im2col_tiled_kernel
         mortal_bn_mish_im2col_kernel
         mortal_ca_resadd_kernel
         mortal_bias_mish_kernel
@@ -313,6 +338,7 @@ add_test(NAME hydra3_v72_search_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_search>
         v72_bnet_tr_compact_desc_kernel
         v72_bnet_tr_ood_sample_kernel
+        v72_bnet_tr_accum_nf_kernel
         v72_search_b1_sample_worlds_kernel
         v72_search_enforce_riichi_tenpai_kernel
         v72_search_inject_worlds_kernel

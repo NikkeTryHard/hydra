@@ -896,6 +896,10 @@ struct MortalNetWeights {
 
     std::vector<void*> allocs;
 
+    MortalNetWeights() = default;
+    MortalNetWeights(const MortalNetWeights&) = delete;
+    MortalNetWeights& operator=(const MortalNetWeights&) = delete;
+
     ~MortalNetWeights() {
         for (void* p : allocs) {
             if (p != nullptr) {
@@ -1299,6 +1303,7 @@ void mortal_lt_persist_disk_locked(
 }
 
 struct HopperGraphKey {
+    const void* w_id = nullptr;
     const float* obs = nullptr;
     const std::uint8_t* mask = nullptr;
     float* q46 = nullptr;
@@ -1306,14 +1311,16 @@ struct HopperGraphKey {
     int b_pad = 0;
 
     bool operator==(const HopperGraphKey& o) const noexcept {
-        return obs == o.obs && mask == o.mask && q46 == o.q46 && act == o.act && b_pad == o.b_pad;
+        return w_id == o.w_id && obs == o.obs && mask == o.mask && q46 == o.q46 && act == o.act &&
+            b_pad == o.b_pad;
     }
 };
 
 struct HopperGraphKeyHash {
     Sz operator()(const HopperGraphKey& x) const noexcept {
         constexpr Sz kMix = static_cast<Sz>(0x9E3779B97F4A7C15ULL);
-        Sz h = reinterpret_cast<Sz>(x.obs) * kMix;
+        Sz h = reinterpret_cast<Sz>(x.w_id) * kMix;
+        h ^= reinterpret_cast<Sz>(x.obs) + kMix + (h << 6U) + (h >> 2U);
         h ^= reinterpret_cast<Sz>(x.mask) + kMix + (h << 6U) + (h >> 2U);
         h ^= reinterpret_cast<Sz>(x.q46) + kMix + (h << 6U) + (h >> 2U);
         h ^= reinterpret_cast<Sz>(x.act) + kMix + (h << 6U) + (h >> 2U);
@@ -1321,6 +1328,118 @@ struct HopperGraphKeyHash {
         return h;
     }
 };
+
+namespace {
+
+struct LtPlanGuard {
+    LtPlanEntry plan{};
+    bool armed = true;
+
+    LtPlanGuard() = default;
+    LtPlanGuard(const LtPlanGuard&) = delete;
+    LtPlanGuard& operator=(const LtPlanGuard&) = delete;
+
+    ~LtPlanGuard() {
+        if (!armed) {
+            return;
+        }
+        if (plan.c_desc != nullptr) {
+            (void)cublasLtMatrixLayoutDestroy(plan.c_desc);
+        }
+        if (plan.b_desc != nullptr) {
+            (void)cublasLtMatrixLayoutDestroy(plan.b_desc);
+        }
+        if (plan.a_desc != nullptr) {
+            (void)cublasLtMatrixLayoutDestroy(plan.a_desc);
+        }
+        if (plan.op_desc != nullptr) {
+            (void)cublasLtMatmulDescDestroy(plan.op_desc);
+        }
+    }
+
+    void release() noexcept {
+        armed = false;
+    }
+};
+
+struct LtPrefGuard {
+    cublasLtMatmulPreference_t pref = nullptr;
+
+    LtPrefGuard() = default;
+    LtPrefGuard(const LtPrefGuard&) = delete;
+    LtPrefGuard& operator=(const LtPrefGuard&) = delete;
+
+    ~LtPrefGuard() {
+        if (pref != nullptr) {
+            (void)cublasLtMatmulPreferenceDestroy(pref);
+        }
+    }
+};
+
+struct CudaGraphGuard {
+    cudaGraph_t graph = nullptr;
+
+    CudaGraphGuard() = default;
+    CudaGraphGuard(const CudaGraphGuard&) = delete;
+    CudaGraphGuard& operator=(const CudaGraphGuard&) = delete;
+
+    ~CudaGraphGuard() {
+        if (graph != nullptr) {
+            (void)cudaGraphDestroy(graph);
+        }
+    }
+};
+
+struct CudaGraphExecGuard {
+    cudaGraphExec_t exec = nullptr;
+
+    CudaGraphExecGuard() = default;
+    CudaGraphExecGuard(const CudaGraphExecGuard&) = delete;
+    CudaGraphExecGuard& operator=(const CudaGraphExecGuard&) = delete;
+
+    ~CudaGraphExecGuard() {
+        if (exec != nullptr) {
+            (void)cudaGraphExecDestroy(exec);
+        }
+    }
+
+    cudaGraphExec_t release() noexcept {
+        cudaGraphExec_t out = exec;
+        exec = nullptr;
+        return out;
+    }
+};
+
+struct CudaStreamCaptureGuard {
+    cudaStream_t stream = nullptr;
+    bool active = false;
+
+    CudaStreamCaptureGuard(cudaStream_t s, const char* msg) : stream(s) {
+        ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), msg);
+        active = true;
+    }
+
+    CudaStreamCaptureGuard(const CudaStreamCaptureGuard&) = delete;
+    CudaStreamCaptureGuard& operator=(const CudaStreamCaptureGuard&) = delete;
+
+    cudaGraph_t end(const char* msg) {
+        cudaGraph_t g = nullptr;
+        active = false;
+        ck(cudaStreamEndCapture(stream, &g), msg);
+        return g;
+    }
+
+    ~CudaStreamCaptureGuard() {
+        if (active) {
+            cudaGraph_t abandoned = nullptr;
+            if (cudaStreamEndCapture(stream, &abandoned) == cudaSuccess && abandoned != nullptr) {
+                (void)cudaGraphDestroy(abandoned);
+            }
+        }
+    }
+};
+
+}  // namespace
 
 struct MortalNetWorkspace {
     static constexpr int kNumBuckets = 14;
@@ -1355,7 +1474,8 @@ struct MortalNetWorkspace {
     float* raw47 = nullptr;  // [chunk_cap, 47]
     int* d_real_b = nullptr;  // [1] real batch count for padded Hopper CUDA Graphs
 
-    // Non-Hopper (RTX 5070 etc.) bucketed CUDA Graph cache (unchanged path!)
+    // Non-Hopper (RTX 5070 etc.) bucketed CUDA Graph cache
+    const void* g_w_id = nullptr;
     const float* g_obs = nullptr;
     const std::uint8_t* g_mask = nullptr;
     float* g_q46 = nullptr;
@@ -1365,6 +1485,10 @@ struct MortalNetWorkspace {
     // Hopper-isolated caches: autotuned cublasLt WGMMA plans + multi-chunk/Pass-2 CUDA Graphs
     std::unordered_map<LtShapeKey, LtPlanEntry, LtShapeKeyHash> lt_plans;
     std::unordered_map<HopperGraphKey, cudaGraphExec_t, HopperGraphKeyHash> hopper_graphs;
+
+    MortalNetWorkspace() = default;
+    MortalNetWorkspace(const MortalNetWorkspace&) = delete;
+    MortalNetWorkspace& operator=(const MortalNetWorkspace&) = delete;
 
     void allocate(int max_batch, MortalPrecision p) {
         max_b = max_batch;
@@ -1380,9 +1504,11 @@ struct MortalNetWorkspace {
         ck_bl(cublasSetWorkspace(cublas, cublas_ws, cublas_ws_bytes), "mortal setWorkspace");
         if (is_hopper) {
             ck_bl(cublasLtCreate(&cublas_lt), "mortal cublasLtCreate");
-            ck(cudaMalloc(&d_real_b, sizeof(int)), "mortal d_real_b");
-            ck(cudaMemset(d_real_b, 0, sizeof(int)), "mortal zero d_real_b");
         }
+        // Allocate d_real_b unconditionally so padded CUDA Graph buckets never read/write OOB
+        // on either Hopper or non-Hopper GPUs when B < b_pad.
+        ck(cudaMalloc(&d_real_b, sizeof(int)), "mortal d_real_b");
+        ck(cudaMemset(d_real_b, 0, sizeof(int)), "mortal zero d_real_b");
         const Sz b = static_cast<Sz>(chunk_cap);
         auto mal = [](auto*& ptr, Sz n) {
             ck(cudaMalloc(&ptr, n * sizeof(*ptr)), "mortal ws");
@@ -1480,7 +1606,8 @@ struct MortalNetWorkspace {
             if (cap_st != cudaStreamCaptureStatusNone) {
                 return false;
             }
-            LtPlanEntry p{};
+            LtPlanGuard plan_guard{};
+            LtPlanEntry& p = plan_guard.plan;
             const cudaDataType_t c_dt = out_bf16 ? CUDA_R_16BF : CUDA_R_32F;
             const cublasOperation_t op_a = CUBLAS_OP_T;
             const cublasOperation_t op_b = CUBLAS_OP_N;
@@ -1577,11 +1704,11 @@ struct MortalNetWorkspace {
                 }
             }
             if (!p.has_algo) {
-                cublasLtMatmulPreference_t pref = nullptr;
-                ck_bl(cublasLtMatmulPreferenceCreate(&pref), "m lt pref");
+                LtPrefGuard pref_guard{};
+                ck_bl(cublasLtMatmulPreferenceCreate(&pref_guard.pref), "m lt pref");
                 ck_bl(
                     cublasLtMatmulPreferenceSetAttribute(
-                        pref,
+                        pref_guard.pref,
                         CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                         &cublas_ws_bytes,
                         sizeof(cublas_ws_bytes)
@@ -1591,7 +1718,7 @@ struct MortalNetWorkspace {
                 const std::uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
                 ck_bl(
                     cublasLtMatmulPreferenceSetAttribute(
-                        pref,
+                        pref_guard.pref,
                         CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
                         &red_mask,
                         sizeof(red_mask)
@@ -1608,12 +1735,11 @@ struct MortalNetWorkspace {
                     p.b_desc,
                     p.c_desc,
                     p.c_desc,
-                    pref,
+                    pref_guard.pref,
                     kMaxCand,
                     heur,
                     &n_found
                 );
-                (void)cublasLtMatmulPreferenceDestroy(pref);
                 if (hst == CUBLAS_STATUS_SUCCESS && n_found > 0) {
                     const float alpha = 1.0F;
                     const float beta = 0.0F;
@@ -1708,6 +1834,7 @@ struct MortalNetWorkspace {
                 }
             }
             it = lt_plans.emplace(key, p).first;
+            plan_guard.release();
         }
         const LtPlanEntry& pl = it->second;
         if (!pl.has_algo) {
@@ -1882,6 +2009,7 @@ void run_mortal_net_forward_eager(
             {d_obs_nchw, ws.col_f32, ws.col_bf16, d_real_b, B}
         );
     }
+    ck(cudaGetLastError(), "mortal stem im2col launch");
     ws.gemm_tn(
         kC,
         n_tok,
@@ -1914,6 +2042,7 @@ void run_mortal_net_forward_eager(
                 {xf, xb, sc, sh, ws.col_f32, ws.col_bf16, B}
             );
         }
+        ck(cudaGetLastError(), "mortal bn_mish im2col launch");
     };
 
     // Prime block 0's BN0 + Mish + im2col once; blocks 0..53 fuse CA+ResAdd with NEXT BN0+Mish+im2col!
@@ -1957,6 +2086,7 @@ void run_mortal_net_forward_eager(
             mortal_bn_mish_im2col_kernel<<<static_cast<unsigned int>(B * 2), 256U, 0U, stream>>>(
                 {ws.h_nlc, nullptr, bw.bn1_s, bw.bn1_b, ws.col_f32, nullptr, B}
             );
+            ck(cudaGetLastError(), "mortal bn1_mish im2col launch");
             ws.gemm_tn(
                 kC,
                 n_tok,
@@ -2006,6 +2136,7 @@ void run_mortal_net_forward_eager(
             };
             mortal_ca_resadd_kernel<<<static_cast<unsigned int>(B), 256U, 0U, stream>>>(ca_args);
         }
+        ck(cudaGetLastError(), "mortal ca_resadd launch");
     }
 
     // 3. ResNet Head (head_bn + Mish + im2col already produced by block 53's fused CA kernel!)
@@ -2026,6 +2157,7 @@ void run_mortal_net_forward_eager(
         mortal_bias_mish_kernel<<<blks, 256U, 0U, stream>>>(
             {ws.head_conv_out, ws.head_conv_bf16, w.head_conv_b, n_tok, kHeadCh}
         );
+        ck(cudaGetLastError(), "mortal head_conv bias_mish launch");
     }
     ws.gemm_tn(
         kFcDim,
@@ -2044,6 +2176,7 @@ void run_mortal_net_forward_eager(
         mortal_bias_mish_kernel<<<blks, 256U, 0U, stream>>>(
             {ws.phi, nullptr, w.head_fc_b, B, kFcDim}
         );
+        ck(cudaGetLastError(), "mortal head_fc bias_mish launch");
     }
 
     // 4. Dueling DQN Head (always FP32 for exact Q-value precision!)
@@ -2051,6 +2184,7 @@ void run_mortal_net_forward_eager(
     mortal_dueling_dqn_kernel<<<static_cast<unsigned int>(B), 64U, 0U, stream>>>(
         {ws.raw47, w.dqn_b, d_mask46, d_q46_out, d_act_out, d_real_b, B}
     );
+    ck(cudaGetLastError(), "mortal dueling_dqn launch");
 }
 
 void run_mortal_hopper_chunk(
@@ -2074,10 +2208,12 @@ void run_mortal_hopper_chunk(
             }
         }
         if (b_pad > 0) {
-            const HopperGraphKey key{d_obs_nchw, d_mask46, d_q46_out, d_act_out, b_pad};
+            const HopperGraphKey
+                key{w.stem_w_f32, d_obs_nchw, d_mask46, d_q46_out, d_act_out, b_pad};
             auto it = ws.hopper_graphs.find(key);
             if (it != ws.hopper_graphs.end() || ws.hopper_graphs.size() < 256U) {
                 mortal_set_real_b_kernel<<<1U, 32U, 0U, stream>>>(ws.d_real_b, cur_b);
+                ck(cudaGetLastError(), "mortal hopper set_real_b launch");
                 if (it == ws.hopper_graphs.end()) {
                     // Warm up eagerly once to autotune cublasLt plans for b_pad before capture!
                     run_mortal_net_forward_eager(
@@ -2091,9 +2227,7 @@ void run_mortal_hopper_chunk(
                         ws.d_real_b,
                         stream
                     );
-                    cudaGraph_t graph = nullptr;
-                    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-                       "mortal hopper graph begin");
+                    CudaStreamCaptureGuard cap(stream, "mortal hopper graph begin");
                     run_mortal_net_forward_eager(
                         w,
                         ws,
@@ -2105,11 +2239,13 @@ void run_mortal_hopper_chunk(
                         ws.d_real_b,
                         stream
                     );
-                    ck(cudaStreamEndCapture(stream, &graph), "mortal hopper graph end");
-                    cudaGraphExec_t exec = nullptr;
-                    ck(cudaGraphInstantiate(&exec, graph, 0ULL), "mortal hopper graph instantiate");
-                    (void)cudaGraphDestroy(graph);
-                    ws.hopper_graphs.emplace(key, exec);
+                    CudaGraphGuard graph_guard{};
+                    graph_guard.graph = cap.end("mortal hopper graph end");
+                    CudaGraphExecGuard exec_guard{};
+                    ck(cudaGraphInstantiate(&exec_guard.exec, graph_guard.graph, 0ULL),
+                       "mortal hopper graph instantiate");
+                    ws.hopper_graphs.emplace(key, exec_guard.exec);
+                    (void)exec_guard.release();
                     // Eager warm-up already wrote outputs for this call; skip redundant launch!
                     return;
                 }
@@ -2174,13 +2310,16 @@ void run_mortal_net_forward(
         }
         if (b_idx >= 0) {
             if (ws.g_obs == nullptr) {
+                ws.g_w_id = w.stem_w_f32;
                 ws.g_obs = d_obs_nchw;
                 ws.g_mask = d_mask46;
                 ws.g_q46 = d_q46_out;
                 ws.g_act = d_act_out;
             }
-            if (d_obs_nchw == ws.g_obs && d_mask46 == ws.g_mask && d_q46_out == ws.g_q46 &&
-                d_act_out == ws.g_act) {
+            if (ws.g_w_id == w.stem_w_f32 && d_obs_nchw == ws.g_obs && d_mask46 == ws.g_mask &&
+                d_q46_out == ws.g_q46 && d_act_out == ws.g_act) {
+                mortal_set_real_b_kernel<<<1U, 32U, 0U, stream>>>(ws.d_real_b, B);
+                ck(cudaGetLastError(), "mortal set_real_b launch");
                 if (ws.graph_exec[b_idx] == nullptr) {
                     const int b_pad = MortalNetWorkspace::kBuckets[b_idx];
                     // One eager warm-up ensures cuBLAS kernels/heuristics are initialized before capture.
@@ -2192,12 +2331,10 @@ void run_mortal_net_forward(
                         b_pad,
                         d_q46_out,
                         d_act_out,
-                        nullptr,
+                        ws.d_real_b,
                         stream
                     );
-                    cudaGraph_t graph = nullptr;
-                    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-                       "mortal graph begin");
+                    CudaStreamCaptureGuard cap(stream, "mortal graph begin");
                     run_mortal_net_forward_eager(
                         w,
                         ws,
@@ -2206,13 +2343,15 @@ void run_mortal_net_forward(
                         b_pad,
                         d_q46_out,
                         d_act_out,
-                        nullptr,
+                        ws.d_real_b,
                         stream
                     );
-                    ck(cudaStreamEndCapture(stream, &graph), "mortal graph end");
-                    ck(cudaGraphInstantiate(&ws.graph_exec[b_idx], graph, 0ULL),
+                    CudaGraphGuard graph_guard{};
+                    graph_guard.graph = cap.end("mortal graph end");
+                    CudaGraphExecGuard exec_guard{};
+                    ck(cudaGraphInstantiate(&exec_guard.exec, graph_guard.graph, 0ULL),
                        "mortal graph instantiate");
-                    (void)cudaGraphDestroy(graph);
+                    ws.graph_exec[b_idx] = exec_guard.release();
                     // Eager warm-up already wrote outputs for this call; skip redundant launch!
                     return;
                 }

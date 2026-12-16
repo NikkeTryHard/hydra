@@ -62,7 +62,7 @@ struct V72ParamPtrs {
     T* gamma_stem = nullptr;  // [W]
 
     // Event-GRU (FP32 master & BF16 mirror; Event-GRU kernels read FP32 params directly)
-    T* eg_emb_table = nullptr;  // [62, D_e]
+    T* eg_emb_table = nullptr;  // [66, D_e]
     T* eg_dw1_w = nullptr;  // [5, D_e]
     T* eg_dw1_b = nullptr;  // [D_e]
     T* eg_dw2_w = nullptr;  // [5, D_e]

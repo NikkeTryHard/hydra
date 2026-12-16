@@ -4205,11 +4205,11 @@ V72SearchR34Result V72SearchR34Engine::search_state(
     for (int idx : surv) {
         res.base.sigma_star[idx] /= std::max(sm_s, 1.0e-30F);
     }
-    // 7b. Optional Independent Confirmation Batch + Maurer-Pontil Empirical Bernstein LCB
+    // 7b. Optional Independent Confirmation Batch + Paired Student-t LCB
     //     Eliminates post-selection bias whenever best_i != prior_best (Frontier §1.3)!
-    if (cfg.confirm_worlds > 0 && best_i != prior_best) {
-        const int Kc =
-            std::clamp(cfg.confirm_worlds, 4, std::min(max_worlds_, max_roll_lanes_ / 2));
+    const int hi_kc = std::min(max_worlds_, max_roll_lanes_ / 2);
+    if (cfg.confirm_worlds > 0 && best_i != prior_best && hi_kc >= 2) {
+        const int Kc = std::clamp(cfg.confirm_worlds, std::min(4, hi_kc), hi_kc);
         V72SearchConfig cbc{
             base_mode,
             Kc,

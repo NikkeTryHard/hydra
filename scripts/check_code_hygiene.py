@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Hygiene gate for hydra3_cpp/: line caps, format, pragmas, tcgen05, params, FP8, GPU isolation."""
+"""Hygiene gate for Hydra3: format, line caps, pragmas, tcgen05, params, FP8, isolation, banners."""
+
+from __future__ import annotations
 
 import os
 import re
@@ -10,8 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
 
+from check_no_banners import scan_repo as scan_banners
+
 PRAGMA_RE = re.compile(
-    r"#pragma[ \t]+(?:(?:GCC|clang)[ \t]+diagnostic[ \t]+ignored|nv_diag_suppress)"
+    r"#[ \t]*pragma[ \t]+(?:(?:GCC|clang)[ \t]+diagnostic[ \t]+ignored|nv_diag_suppress)"
 )
 TCGEN05_RE = re.compile(r"\btcgen05\b", re.ASCII)
 COMMENT_STR_RE = re.compile(
@@ -23,6 +27,7 @@ COMMENT_STR_RE = re.compile(
     re.DOTALL,
 )
 INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^">]+)[">]', re.MULTILINE)
+CPP_SUFFIXES = frozenset({".cu", ".cuh", ".cpp", ".hpp", ".h"})
 
 
 class IsolationRule(NamedTuple):
@@ -40,9 +45,11 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
         exact=frozenset(),
         inc_pat=re.compile(
             r"v71/arch/|g4_opt|h100_opt|h100_ffn_evt|h100_tf32_gemm|h100_ptx|h100_env"
+            r"|sm120a_mxfp8|mxfp8_sm120a"
         ),
         code_pat=re.compile(
             r"\b(?:is_h100|query_cur_is_hopper|HopperH100|BlackwellG4"
+            r"|sm120a_mxfp8|mxfp8_sm120a"
             r"|try_launch_v71_[A-Za-z0-9_]*_h100(?:_[A-Za-z0-9_]*)?)\b"
             r"|\bg4_impl\s*::",
             re.ASCII,
@@ -52,9 +59,9 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
         name="v71/arch/g4",
         prefixes=("hydra3_cpp/cuda/v71/arch/g4/",),
         exact=frozenset(),
-        inc_pat=re.compile(r"arch/h100|h100"),
+        inc_pat=re.compile(r"arch/h100|h100|sm120a_mxfp8|mxfp8_sm120a"),
         code_pat=re.compile(
-            r"\b(?:is_h100|query_cur_is_hopper|HopperH100"
+            r"\b(?:is_h100|query_cur_is_hopper|HopperH100|sm120a_mxfp8|mxfp8_sm120a"
             r"|try_launch_v71_[A-Za-z0-9_]*_h100(?:_[A-Za-z0-9_]*)?"
             r"|query_cur_bwd_sm_count)\b",
             re.ASCII,
@@ -64,10 +71,23 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
         name="v71/arch/h100",
         prefixes=("hydra3_cpp/cuda/v71/arch/h100/",),
         exact=frozenset(),
-        inc_pat=re.compile(r"arch/g4|g4_opt"),
+        inc_pat=re.compile(r"arch/g4|g4_opt|sm120a_mxfp8|mxfp8_sm120a"),
         code_pat=re.compile(
             r"\bg4_impl\s*::"
-            r"|\b(?:launch_v71_[A-Za-z0-9_]*_g4(?:_[A-Za-z0-9_]*)?|BlackwellG4)\b",
+            r"|\b(?:launch_v71_[A-Za-z0-9_]*_g4(?:_[A-Za-z0-9_]*)?|BlackwellG4"
+            r"|sm120a_mxfp8|mxfp8_sm120a)\b",
+            re.ASCII,
+        ),
+    ),
+    IsolationRule(
+        name="v71/arch/sm120a_mxfp8",
+        prefixes=("hydra3_cpp/cuda/v71/arch/sm120a_mxfp8/",),
+        exact=frozenset({"hydra3_cpp/include/hydra3/v71/arch/sm120a_mxfp8.cuh"}),
+        inc_pat=re.compile(
+            r"arch/g4|g4_opt|arch/h100|h100_opt|h100_tf32|h100_ffn_evt|h100_phase5|v72/arch/"
+        ),
+        code_pat=re.compile(
+            r"\b(?:is_h100|query_cur_is_hopper|HopperH100|BlackwellG4)\b|\bg4_impl\s*::",
             re.ASCII,
         ),
     ),
@@ -83,27 +103,42 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
                 "hydra3_cpp/include/hydra3/v71/arch/h100_phase5.cuh",
             }
         ),
-        inc_pat=re.compile(r"arch/g4|g4_opt"),
+        inc_pat=re.compile(r"arch/g4|g4_opt|sm120a_mxfp8|mxfp8_sm120a"),
     ),
     IsolationRule(
         name="v71/arch/g4 header",
         prefixes=(),
         exact=frozenset({"hydra3_cpp/include/hydra3/v71/arch/g4_opt.cuh"}),
-        inc_pat=re.compile(r"arch/h100|h100"),
+        inc_pat=re.compile(r"arch/h100|h100|sm120a_mxfp8|mxfp8_sm120a"),
     ),
     IsolationRule(
         name="v72/common",
         prefixes=("hydra3_cpp/cuda/v72/common/",),
         exact=frozenset(),
-        inc_pat=re.compile(r"v72/arch/|sm120_opt|gh200_opt"),
-        code_pat=re.compile(r"\b(?:sm120|v72_use_sm120_opt|gh200|v72_use_gh200_opt)\b", re.ASCII),
+        inc_pat=re.compile(r"v71/arch/|v72/arch/|sm120_opt|gh200_opt|gh200_evt|h100|g4_opt"),
+        code_pat=re.compile(
+            r"\b(?:sm120|v72_use_sm120_opt|gh200|v72_use_gh200_opt"
+            r"|HopperH100|BlackwellG4|Rtx5070|is_h100)\b",
+            re.ASCII,
+        ),
     ),
     IsolationRule(
         name="v72/arch/sm120",
         prefixes=("hydra3_cpp/cuda/v72/arch/sm120/",),
         exact=frozenset(),
-        inc_pat=re.compile(r"v71/arch/|v72/arch/gh200|gh200_opt|h100|g4_opt"),
-        code_pat=re.compile(r"\b(?:HopperH100|is_h100|BlackwellG4|gh200|v72_use_gh200_opt)\b", re.ASCII),
+        inc_pat=re.compile(r"v71/arch/|v72/arch/gh200|gh200_opt|gh200_evt|h100|g4_opt"),
+        code_pat=re.compile(
+            r"\b(?:HopperH100|is_h100|BlackwellG4|gh200|v72_use_gh200_opt)\b", re.ASCII
+        ),
+    ),
+    IsolationRule(
+        name="v72/arch/sm120 header",
+        prefixes=(),
+        exact=frozenset({"hydra3_cpp/include/hydra3/v72/arch/sm120_opt.hpp"}),
+        inc_pat=re.compile(r"v71/arch/|v72/arch/gh200|gh200_opt|gh200_evt|h100|g4_opt"),
+        code_pat=re.compile(
+            r"\b(?:HopperH100|is_h100|BlackwellG4|gh200|v72_use_gh200_opt)\b", re.ASCII
+        ),
     ),
     IsolationRule(
         name="v72/arch/gh200",
@@ -112,9 +147,24 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
         inc_pat=re.compile(r"v71/arch/|v72/arch/sm120|sm120_opt|g4_opt"),
         code_pat=re.compile(r"\b(?:BlackwellG4|Rtx5070|sm120|v72_use_sm120_opt)\b", re.ASCII),
     ),
+    IsolationRule(
+        name="v72/arch/gh200 header",
+        prefixes=(),
+        exact=frozenset(
+            {
+                "hydra3_cpp/include/hydra3/v72/arch/gh200_opt.hpp",
+                "hydra3_cpp/include/hydra3/v72/arch/gh200_evt.hpp",
+            }
+        ),
+        inc_pat=re.compile(r"v71/arch/|v72/arch/sm120|sm120_opt|g4_opt"),
+        code_pat=re.compile(r"\b(?:BlackwellG4|Rtx5070|sm120|v72_use_sm120_opt)\b", re.ASCII),
+    ),
 )
-GLOBAL_RE, LAUNCH_RE = re.compile(r"__global__"), re.compile(r"launch_[A-Za-z0-9_]+")
-IDENT_RE, WS_RE = re.compile(r"[A-Za-z_]\w*", re.ASCII), re.compile(r"\s*")
+
+GLOBAL_RE = re.compile(r"__global__")
+LAUNCH_RE = re.compile(r"(?:try_)?launch_[A-Za-z0-9_]+")
+IDENT_RE = re.compile(r"[A-Za-z_]\w*", re.ASCII)
+WS_RE = re.compile(r"\s*")
 PREFIX_RE = re.compile(
     r"(?:->|::|([A-Za-z0-9_]+)(?=\s)|([*&>]))\s*((?:[A-Za-z_]\w*::)*)$", re.ASCII
 )
@@ -162,6 +212,11 @@ NON_TYPE_WORDS = {
 }
 
 
+def _skip_ws(s: str, pos: int) -> int:
+    m = WS_RE.match(s, pos)
+    return m.end() if m is not None else pos
+
+
 def match_delim(s: str, i: int, op: str, cl: str, step: int = 1) -> int:
     d = 0
     for j in range(i, len(s) if step > 0 else -1, step):
@@ -180,9 +235,14 @@ def count_params(raw: str) -> int:
             nest = max(0, nest + (c in "({[") - (c in ")}]"))
         elif not nest and c in "<>,":
             p, q = s[i - 1] if i else "", s[i + 1] if i + 1 < n else ""
-            angle += c == "<" and q not in ("<", "=") and p != "<"
-            angle = max(0, angle - (c == ">" and q not in (">", "=") and p not in ("-", ">")))
-            count += c == "," and not angle
+            if c == "<":
+                if q not in ("<", "=") and p != "<":
+                    angle += 1
+            elif c == ">":
+                if angle > 0 and p != "-":
+                    angle -= 1
+            elif c == "," and not angle:
+                count += 1
     return count
 
 
@@ -196,13 +256,14 @@ def find_signatures(clean: str) -> list[tuple[str, str, int, int]]:
         if clean[clean.rfind("\n", 0, ms) + 1 : ms].lstrip().startswith("#"):
             continue
         i, name = me, ""
-        while (i := WS_RE.match(clean, i).end()) < n and clean[i] not in ";{}":
+        while (i := _skip_ws(clean, i)) < n and clean[i] not in ";{}":
             c = clean[i]
             if c == "[" and clean[i : i + 2] != "[[":
                 break
             if c in "<([":
                 if c == "(" and name not in ATTR_MACROS:
-                    if (rp := match_delim(clean, i, "(", ")")) > 0:
+                    rp = match_delim(clean, i, "(", ")")
+                    if rp > 0:
                         out.append(
                             (
                                 "__global__",
@@ -233,25 +294,22 @@ def find_signatures(clean: str) -> list[tuple[str, str, int, int]]:
         qs = ms - len(pm.group(3))
         if clean[clean.rfind("\n", 0, qs) + 1 : qs].lstrip().startswith("#"):
             continue
-        i = WS_RE.match(clean, me).end()
+        i = _skip_ws(clean, me)
         if i < n and clean[i] == "<":
             if (i := match_delim(clean, i, "<", ">")) < 0:
                 continue
-            i = WS_RE.match(clean, i).end()
-        if (
-            i < n
-            and clean[i] == "("
-            and (rp := match_delim(clean, i, "(", ")")) > 0
-            and DECL_AFTER_RE.match(clean, rp)
-        ):
-            out.append(
-                (
-                    "launch",
-                    m.group(0),
-                    clean.count("\n", 0, qs) + 1,
-                    count_params(clean[i + 1 : rp - 1]),
+            i = _skip_ws(clean, i)
+        if i < n and clean[i] == "(":
+            rp = match_delim(clean, i, "(", ")")
+            if rp > 0 and DECL_AFTER_RE.match(clean, rp):
+                out.append(
+                    (
+                        "launch",
+                        m.group(0),
+                        clean.count("\n", 0, qs) + 1,
+                        count_params(clean[i + 1 : rp - 1]),
+                    )
                 )
-            )
     return out
 
 
@@ -263,14 +321,11 @@ def strip_comments(raw: str) -> str:
     return COMMENT_STR_RE.sub(_repl, raw)
 
 
-def check_gpu_isolation(rel: str, raw: str, clean: str) -> list[str]:
+def check_gpu_isolation(rel: str, no_comments: str, clean: str) -> list[str]:
     out: list[str] = []
-    no_comments: str | None = None
     for rule in GPU_ISOLATION_RULES:
         if rel not in rule.exact and not any(rel.startswith(p) for p in rule.prefixes):
             continue
-        if no_comments is None:
-            no_comments = strip_comments(raw)
         for m in INCLUDE_RE.finditer(no_comments):
             hdr = m.group(1)
             if rule.inc_pat.search(hdr):
@@ -298,39 +353,66 @@ def bad_lines(path: Path, raw: str, pat: re.Pattern[str], msg: str) -> list[str]
     return [*hits, f"FAIL: {msg}"] if hits else []
 
 
-def main() -> int:
+def _collect_cpp_files(root_dir: Path) -> list[Path]:
+    if not root_dir.exists():
+        return []
+    out: list[Path] = []
+    for p in root_dir.rglob("*"):
+        rel_parts = p.relative_to(root_dir).parts
+        if any(part.startswith("build") or part == "__pycache__" for part in rel_parts):
+            continue
+        if not p.is_symlink() and p.is_file() and p.suffix in CPP_SUFFIXES:
+            out.append(p)
+    return sorted(out)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    skip_banners = False
+    pos_args: list[str] = []
+    for arg in args:
+        if arg == "--skip-banners":
+            skip_banners = True
+        else:
+            pos_args.append(arg)
+
     sdir = Path(__file__).resolve().parent
-    root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else sdir.parent
-    target_dir, legacy_p, exempt_p = (
-        root / "hydra3_cpp",
-        sdir / "hygiene_legacy_files.txt",
-        sdir / "hygiene_legacy_arg_exempt.txt",
-    )
+    root = Path(pos_args[0]).resolve() if pos_args else sdir.parent
+    target_dir = root / "hydra3_cpp"
+    legacy_p = sdir / "hygiene_legacy_files.txt"
+    exempt_p = sdir / "hygiene_legacy_arg_exempt.txt"
     for p in (target_dir, legacy_p, exempt_p):
         if not p.exists():
             sys.exit(f"ERROR: not found: {p}")
+
     env = os.environ.get
-    max_lines, new_max = (
-        int(env("HYDRA3_MAX_FILE_LINES") or 900),
-        int(env("HYDRA3_NEW_FILE_MAX_LINES") or 600),
-    )
+    max_lines = int(env("HYDRA3_MAX_FILE_LINES") or 900)
+    new_max = int(env("HYDRA3_NEW_FILE_MAX_LINES") or 600)
     max_params = int(env("HYDRA3_MAX_KERNEL_PARAMS") or 10)
-    cf = shutil.which(env("CLANG_FORMAT") or "clang-format") or sys.exit(
-        "ERROR: clang-format missing"
-    )
-    files = sorted(
-        p
-        for p in target_dir.rglob("*")
-        if not p.is_symlink() and p.is_file() and p.suffix in {".cu", ".cuh", ".cpp", ".hpp"}
-    )
+    cf = shutil.which(env("CLANG_FORMAT") or "clang-format")
+    if cf is None:
+        sys.exit("ERROR: clang-format missing")
+
+    files = _collect_cpp_files(target_dir)
     if not files:
         sys.exit(f"ERROR: no source files found under {target_dir}")
-    n_workers = min(len(files), os.cpu_count() or 8)
-    chunks, loads = [[] for _ in range(n_workers)], [0] * n_workers
-    for sz, pstr in sorted(((p.stat().st_size, str(p)) for p in files), reverse=True):
+
+    format_files = sorted(
+        {
+            *files,
+            *_collect_cpp_files(root / "mahcu"),
+            *_collect_cpp_files(root / "hydra3_tpu" / "cpp"),
+        }
+    )
+
+    n_workers = min(len(format_files), os.cpu_count() or 8)
+    chunks: list[list[str]] = [[] for _ in range(n_workers)]
+    loads = [0] * n_workers
+    for sz, pstr in sorted(((p.stat().st_size, str(p)) for p in format_files), reverse=True):
         idx = loads.index(min(loads))
         chunks[idx].append(pstr)
         loads[idx] += sz
+
     legacy, exempt = (
         {s for ln in p.read_text("utf-8").splitlines() if (s := ln.split("#", 1)[0].strip())}
         for p in (legacy_p, exempt_p)
@@ -361,10 +443,14 @@ def main() -> int:
                     f"NOTE: non-legacy >{new_max} lines (recommended cap): {rel} ({lines} lines)"
                 )
             raw = raw_bytes.decode("utf-8", errors="replace")
-            if "#pragma" in raw:
-                fails += bad_lines(path, raw, PRAGMA_RE, f"unapproved pragma in {rel}")
-            if rel.startswith("hydra3_cpp/cuda/") and "tcgen05" in raw:
-                fails += bad_lines(path, raw, TCGEN05_RE, f"forbidden tcgen05 in {rel}")
+            no_comments = strip_comments(raw)
+            if "pragma" in no_comments:
+                fails += bad_lines(path, no_comments, PRAGMA_RE, f"unapproved pragma in {rel}")
+            if (
+                rel.startswith(("hydra3_cpp/cuda/", "hydra3_cpp/include/"))
+                and "tcgen05" in no_comments
+            ):
+                fails += bad_lines(path, no_comments, TCGEN05_RE, f"forbidden tcgen05 in {rel}")
             clean = COMMENT_STR_RE.sub(lambda m: " " + "\n" * m.group(0).count("\n") + " ", raw)
             if path.suffix in {".cu", ".cuh"} and rel not in exempt:
                 fails += [
@@ -379,19 +465,29 @@ def main() -> int:
                     for m in pat.finditer(clean)
                     if not (wb and m.start() and clean[m.start() - 1] in WORD_CH)
                 ]
-            fails += check_gpu_isolation(rel, raw, clean)
+            fails += check_gpu_isolation(rel, no_comments, clean)
         cf_res = [f.result() for f in cf_futs]
+
     for r in cf_res:
         sys.stdout.buffer.write(r.stdout)
         sys.stderr.buffer.write(r.stderr)
     if any(r.returncode for r in cf_res):
-        fails.append("FAIL: clang-format drift detected in hydra3_cpp/")
+        fails.append("FAIL: clang-format drift detected in hydra3_cpp/mahcu/hydra3_tpu/cpp")
+
+    banner_count = 0
+    if not skip_banners:
+        banner_count, banner_fails = scan_banners(root)
+        fails.extend(banner_fails)
+
     if warns:
         print("\n".join(warns))
     if fails:
         print("\n".join(fails), file=sys.stderr)
         return 1
-    print(f"OK: {len(files)} files passed hygiene")
+    banner_note = f", {banner_count} banner-checked" if not skip_banners else ""
+    print(
+        f"OK: {len(files)} hydra3_cpp + {len(format_files)} formatted C++/CUDA{banner_note} passed"
+    )
     return 0
 
 

@@ -394,7 +394,8 @@ MAHCU_HD inline void discard(
     bool furiten_by_river = false;
     for (int slot = 0; slot < kMaxRiverTiles; ++slot) {
         const int river_tile_face = river_tile(state.players.river[current][slot]);
-        if (river_tile_face >= 0 && can_win[to_tile_type(river_tile_face)]) {
+        if (river_tile_face >= 0 &&
+            can_win[jax_idx_read(to_tile_type(river_tile_face), kTileTypes)]) {
             furiten_by_river = true;
         }
     }
@@ -429,7 +430,8 @@ MAHCU_HD inline void discard(
         if (player == current) {
             continue;
         }
-        const bool completed = state.players.can_win[player][to_tile_type(tile)] != 0;
+        const bool completed =
+            state.players.can_win[player][jax_idx_read(to_tile_type(tile), kTileTypes)] != 0;
         const bool ron_offered = legal4p[player * kMaxActions + kActionRon] != 0;
         if (completed && !ron_offered) {
             state.players.furiten_by_pass[player] = 1;
@@ -500,7 +502,7 @@ MAHCU_HD inline void discard(
 MAHCU_HD inline void open_kan(State& state, const Tables& tables, const RuleConfig& config) {
     (void)tables;
     const int current = state.current_player;
-    const int last = state.round.last_player;
+    const int last = jax_idx_read(state.round.last_player, kPlayers);
     accept_riichi(state, config);
     clear_furiten_by_pass(state, current);
     const int src = seats_after(last, current);
@@ -511,8 +513,10 @@ MAHCU_HD inline void open_kan(State& state, const Tables& tables, const RuleConf
     state.players.is_hand_concealed[current] = 0;
     if (state.players.discard_counts[last] > 0) {
         const int river_index = state.players.discard_counts[last] - 1;
-        state.players.river[last][river_index] =
-            river_mark_claimed(state.players.river[last][river_index], kActionOpenKan, src);
+        if (river_index < kMaxRiverTiles) {
+            state.players.river[last][river_index] =
+                river_mark_claimed(state.players.river[last][river_index], kActionOpenKan, src);
+        }
     }
     state.round.target = -1;
     state.players.has_nagashi_mangan[last] = 0;
@@ -522,7 +526,7 @@ MAHCU_HD inline void open_kan(State& state, const Tables& tables, const RuleConf
 MAHCU_HD inline void pon(State& state, int action, const Tables& tables, const RuleConfig& config) {
     (void)tables;
     const int current = state.current_player;
-    const int last = state.round.last_player;
+    const int last = jax_idx_read(state.round.last_player, kPlayers);
     const int target = state.round.target;
     accept_riichi(state, config);
     clear_furiten_by_pass(state, current);
@@ -533,12 +537,17 @@ MAHCU_HD inline void pon(State& state, int action, const Tables& tables, const R
     copy_hand37(state.players.hand_with_red[current], hand);
     hand_pon(hand, target, action);
     state.players.is_hand_concealed[current] = 0;
-    state.players.pon[current][to_tile_type(target)] =
-        static_cast<u8>((src << 2) | (state.players.meld_counts[current] - 1));
+    const int t_idx = jax_idx_write(to_tile_type(target), kTileTypes);
+    if (t_idx >= 0) {
+        state.players.pon[current][t_idx] =
+            static_cast<u8>((src << 2) | (state.players.meld_counts[current] - 1));
+    }
     if (state.players.discard_counts[last] > 0) {
         const int river_index = state.players.discard_counts[last] - 1;
-        state.players.river[last][river_index] =
-            river_mark_claimed(state.players.river[last][river_index], action, src);
+        if (river_index < kMaxRiverTiles) {
+            state.players.river[last][river_index] =
+                river_mark_claimed(state.players.river[last][river_index], action, src);
+        }
     }
 
     clear_all_action_rows(state.players);
@@ -563,7 +572,7 @@ MAHCU_HD inline void pon(State& state, int action, const Tables& tables, const R
 MAHCU_HD inline void chi(State& state, int action, const Tables& tables, const RuleConfig& config) {
     (void)tables;
     const int current = state.current_player;
-    const int last = state.round.last_player;
+    const int last = jax_idx_read(state.round.last_player, kPlayers);
     const int target = state.round.target;
     accept_riichi(state, config);
     clear_furiten_by_pass(state, current);
@@ -584,8 +593,10 @@ MAHCU_HD inline void chi(State& state, int action, const Tables& tables, const R
     }
     if (state.players.discard_counts[last] > 0) {
         const int river_index = state.players.discard_counts[last] - 1;
-        state.players.river[last][river_index] =
-            river_mark_claimed(state.players.river[last][river_index], action, kPlayers - 1);
+        if (river_index < kMaxRiverTiles) {
+            state.players.river[last][river_index] =
+                river_mark_claimed(state.players.river[last][river_index], action, kPlayers - 1);
+        }
     }
     for (int player = 0; player < kPlayers; ++player) {
         state.players.ippatsu[player] = 0;
@@ -677,7 +688,8 @@ MAHCU_HD inline void kan(State& state, int action, const Tables& tables, const R
         n_kan += state.players.n_kan[player];
     }
     const int rinshan_tile = state.round.deck[kRinshanIndex + n_kan];
-    const bool is_added_kan = state.players.pon[current][to_tile_type(tile)] != 0;
+    const int tile_type = jax_idx_read(to_tile_type(tile), kTileTypes);
+    const bool is_added_kan = state.players.pon[current][tile_type] != 0;
 
     if (is_open_kan) {
         open_kan(state, tables, config);
@@ -715,7 +727,7 @@ MAHCU_HD inline void kan(State& state, int action, const Tables& tables, const R
         state.players.fu[player][kWinNextDraw] = fu[player][kWinNextDraw];
     }
 
-    const int type = to_tile_type(tile);
+    const int type = tile_type;
     u8 legal4p[kPlayers * kMaxActions] = {};
     for (int player = 0; player < kPlayers; ++player) {
         if (player == current) {
@@ -803,9 +815,13 @@ MAHCU_HD inline void riichi(State& state, const Tables& tables) {
             (candidates[face] && state.players.hand_with_red[current][face] > 0) ? 1 : 0;
     }
     const int last_draw = state.round.last_draw;
-    state.players.legal_action_mask[current][last_draw] =
-        (state.players.hand_with_red[current][last_draw] >= 2 && candidates[last_draw]) ? 1 : 0;
-    state.players.legal_action_mask[current][kActionTsumogiri] = candidates[last_draw] ? 1 : 0;
+    const int draw_idx = jax_idx_read(last_draw, kTileTypesWithRed);
+    const int mask_idx = jax_idx_write(last_draw, kMaxActions);
+    if (mask_idx >= 0) {
+        state.players.legal_action_mask[current][mask_idx] =
+            (state.players.hand_with_red[current][draw_idx] >= 2 && candidates[draw_idx]) ? 1 : 0;
+    }
+    state.players.legal_action_mask[current][kActionTsumogiri] = candidates[draw_idx] ? 1 : 0;
     state.players.riichi_declared[current] = 1;
     state.round.draw_next = 0;
     sync_env_mask(state);
@@ -918,7 +934,7 @@ MAHCU_HD inline bool pao_active(const State& state, int winner, int& liable) {
 
 MAHCU_HD inline void record_rons(State& state, const bool* winners) {
     for (int distance = 0; distance < kPlayers; ++distance) {
-        const int seat = (state.round.last_player + distance) % kPlayers;
+        const int seat = ((state.round.last_player + distance) % kPlayers + kPlayers) % kPlayers;
         if (!winners[seat]) {
             continue;
         }
@@ -996,9 +1012,10 @@ MAHCU_HD inline void ron(State& state, const RuleConfig& config) {
     const bool honba_paid = first_ron || config.multi_ron_all_honba;
     const i32 honba = honba_paid ? state.round.honba * kHonbaScore : 0;
 
+    const int last = jax_idx_read(state.round.last_player, kPlayers);
     float normal_reward[kPlayers] = {};
     normal_reward[current] = static_cast<float>(score + honba);
-    normal_reward[state.round.last_player] = static_cast<float>(-score - honba);
+    normal_reward[last] = static_cast<float>(-score - honba);
 
     const PaoInfo pao = config.enable_pao ? pao_info(state, current, config) : PaoInfo{};
     const bool is_pao = pao.active;
@@ -1017,11 +1034,11 @@ MAHCU_HD inline void ron(State& state, const RuleConfig& config) {
                 : 0;
             pao_reward[pao.liable] -=
                 static_cast<float>(pao_score) / 2.0F + static_cast<float>(honba);
-            pao_reward[state.round.last_player] -=
+            pao_reward[last] -=
                 static_cast<float>(pao_score) / 2.0F + static_cast<float>(non_pao_score);
         } else {
             pao_reward[pao.liable] = static_cast<float>(-score) / 2.0F - static_cast<float>(honba);
-            pao_reward[state.round.last_player] += static_cast<float>(-score) / 2.0F;
+            pao_reward[last] += static_cast<float>(-score) / 2.0F;
         }
     }
 

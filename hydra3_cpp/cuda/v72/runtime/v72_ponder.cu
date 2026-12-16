@@ -411,23 +411,38 @@ void V72PonderEngine::init(
     int max_rollout_lanes
 ) {
     shutdown();
-    host_tables_view_ = host_tables.view;
-    engine_
-        .init(actor_cfg, privq_cfg, bnet_cfg, fast_cfg, host_tables, max_worlds, max_rollout_lanes);
-    ck(cudaStreamCreateWithFlags(&live_stream_, cudaStreamNonBlocking), "ponder live stream");
-    ck(cudaStreamCreateWithFlags(&ponder_stream_, cudaStreamNonBlocking), "ponder bg stream");
-    stop_worker_.store(false, std::memory_order_release);
-    job_gen_.store(0ULL, std::memory_order_release);
-    initialized_ = true;
-    worker_ = std::thread(&V72PonderEngine::worker_loop, this);
+    try {
+        host_tables_view_ = host_tables.view;
+        engine_.init(
+            actor_cfg,
+            privq_cfg,
+            bnet_cfg,
+            fast_cfg,
+            host_tables,
+            max_worlds,
+            max_rollout_lanes
+        );
+        ck(cudaStreamCreateWithFlags(&live_stream_, cudaStreamNonBlocking), "ponder live stream");
+        ck(cudaStreamCreateWithFlags(&ponder_stream_, cudaStreamNonBlocking), "ponder bg stream");
+        stop_worker_.store(false, std::memory_order_release);
+        job_gen_.store(0ULL, std::memory_order_release);
+        initialized_ = true;
+        worker_ = std::thread(&V72PonderEngine::worker_loop, this);
+    } catch (...) {
+        shutdown();
+        throw;
+    }
 }
 
 void V72PonderEngine::shutdown() noexcept {
-    if (!initialized_) {
-        return;
-    }
+    // Unconditionally clean up even partially initialized resources when init() threw mid-way.
     job_gen_.fetch_add(1ULL, std::memory_order_acq_rel);
     stop_worker_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(work_mu_);
+        has_pending_ = false;
+        pending_ = {};
+    }
     work_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
@@ -493,6 +508,7 @@ void V72PonderEngine::worker_loop() {
                 }
             }
             V72SearchR34Result res{};
+            bool ok = false;
             {
                 std::lock_guard<std::mutex> glk(gpu_mu_);
                 if (stop_worker_.load(std::memory_order_acquire) ||
@@ -500,15 +516,26 @@ void V72PonderEngine::worker_loop() {
                     ponder_preemptions_.fetch_add(1ULL, std::memory_order_relaxed);
                     break;
                 }
-                res = engine_.search_state(
-                    *job.actor,
-                    job.privq,
-                    job.bnet,
-                    job.fast,
-                    cand.state,
-                    job.cfg.search,
-                    ponder_stream_
-                );
+                try {
+                    res = engine_.search_state(
+                        *job.actor,
+                        job.privq,
+                        job.bnet,
+                        job.fast,
+                        cand.state,
+                        job.cfg.search,
+                        ponder_stream_
+                    );
+                    ok = true;
+                } catch (...) {
+                    // Speculative pondering is best-effort: discard failed candidates cleanly
+                    // instead of allowing a transient CUDA/runtime exception to terminate the
+                    // process.
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                continue;
             }
             store_cache(cand.public_hash, res, job.cfg.max_cache_entries);
             ponder_evals_.fetch_add(1ULL, std::memory_order_relaxed);

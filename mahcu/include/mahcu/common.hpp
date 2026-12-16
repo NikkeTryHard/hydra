@@ -168,6 +168,23 @@ MAHCU_HD constexpr int clamp_int(int value, int low, int high) {
     return value;
 }
 
+// JAX-compatible negative index wrapping for parity on applied illegal actions:
+// reads wrap once from the end and clamp to [0, n - 1]; writes wrap once and
+// return -1 if still out of range (matching JAX `.at[i].set(...)` no-op drop).
+MAHCU_HD constexpr int jax_idx_read(int idx, int n) noexcept {
+    if (idx < 0) {
+        idx += n;
+    }
+    return clamp_int(idx, 0, n - 1);
+}
+
+MAHCU_HD constexpr int jax_idx_write(int idx, int n) noexcept {
+    if (idx < 0) {
+        idx += n;
+    }
+    return (idx >= 0 && idx < n) ? idx : -1;
+}
+
 MAHCU_HD inline bool is_five_type(int tile_type) {
     return tile_type == 4 || tile_type == 13 || tile_type == 22;
 }
@@ -213,7 +230,7 @@ MAHCU_HD inline int tile_from_id(int tile_id) {
 }
 
 MAHCU_HD inline bool is_terminal_or_honor(int tile_type) {
-    const int rank = tile_type % 9;
+    const int rank = ((tile_type % 9) + 9) % 9;
     return tile_type >= 27 || rank == 0 || rank == 8;
 }
 

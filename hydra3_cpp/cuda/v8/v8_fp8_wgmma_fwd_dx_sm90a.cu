@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <stdexcept>
 
 #include "detail/v8_wgmma_sm90a_common.cuh"
 #include "hydra3/kernels/v8_ffn_moe.cuh"
@@ -524,13 +525,17 @@ void register_1d2d_pair_sm90a() noexcept {
 
 void ensure_1d2d_sm90a_attrs(cudaStream_t stream) noexcept {
     static std::once_flag once;
-    if (sm90a_stream_is_capturing(stream)) {
-        return;
-    }
-    std::call_once(once, []() {
+    std::call_once(once, [stream]() {
+        const bool capturing = sm90a_stream_is_capturing(stream);
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped =
+            capturing && (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
         (void)cuInit(0U);
         register_1d2d_pair_sm90a<128, 128, kSm90aStages128>();
         register_1d2d_pair_sm90a<64, 64, kSm90aStages64>();
+        if (swapped) {
+            (void)cudaThreadExchangeStreamCaptureMode(&mode);
+        }
     });
 }
 
@@ -540,12 +545,12 @@ void dispatch_1d2d_dense_sm90a(
     const Fp8GemmViews& v,
     const V8DeviceCaps& caps,
     cudaStream_t stream
-) noexcept {
+) {
     CUtensorMap tma_a{};
     CUtensorMap tma_b{};
     if (!encode_tma_2d_fp8_swizzle128_sm90a(tma_a, v.a_fp8, cfg.k, cfg.m, kBM) ||
         !encode_tma_2d_fp8_swizzle128_sm90a(tma_b, v.b_fp8, cfg.k, cfg.n, kBN)) {
-        return;
+        throw std::invalid_argument("v8 sm_90a FP8 TMA descriptor encode failed");
     }
     const int m_tiles = (cfg.m + kBM - 1) / kBM;
     const int n_tiles = cfg.n / kBN;
@@ -586,12 +591,12 @@ void dispatch_1d2d_m_grouped_sm90a(
     int num_experts,
     const V8DeviceCaps& caps,
     cudaStream_t stream
-) noexcept {
+) {
     CUtensorMap tma_a{};
     CUtensorMap tma_b{};
     if (!encode_tma_2d_fp8_swizzle128_sm90a(tma_a, v.a_fp8, cfg.k, cfg.m, kBM) ||
         !encode_tma_2d_fp8_swizzle128_sm90a(tma_b, v.b_fp8, cfg.k, num_experts * cfg.n, kBN)) {
-        return;
+        throw std::invalid_argument("v8 sm_90a FP8 M-grouped TMA descriptor encode failed");
     }
     const int m_tiles = (cfg.m + kBM - 1) / kBM;
     const int n_tiles = cfg.n / kBN;

@@ -57,9 +57,7 @@ __device__ __forceinline__ bool rl_tv_is_heldout_lane(int g, int games) noexcept
     return (games >= 8) ? ((g & 7) == 0) : (games >= 2 && g == 0);
 }
 
-// -----------------------------------------------------------------------------
 // 1. Exact Log-Softmax + Gumbel-Max Rollout Sampler + 4-Category / Win Classifier
-// -----------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kThreads, 6) v72_logsoftmax_sample_kernel(
     RlSampleV72Config cfg,
@@ -222,9 +220,7 @@ __global__ void __launch_bounds__(kThreads, 6) v72_logsoftmax_sample_kernel(
     }
 }
 
-// -----------------------------------------------------------------------------
 // 2. Dual-Anchor Reverse KL (EMA + BC) + Win-Masked 4-Category Fixed Entropy
-// -----------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kThreads, 6) v72_rl_reg_loss_bwd_kernel(
     RlRegV72Config cfg,
@@ -616,9 +612,7 @@ __global__ void __launch_bounds__(256, 4) v72_rl_cautious_adamw_anchor_kernel(
     }
 }
 
-// -----------------------------------------------------------------------------
 // 4. Expected-SARSA Value V_exp(w_t), Semi-MDP GAE, & Chosen-Action Q Scatter
-// -----------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kThreads, 6) v72_compute_v_exp_kernel(
     int batch,

@@ -118,7 +118,9 @@ def _gru_tb_fwd_vpu_step(
             (xg_ref[k, s_b, 256:384].astype(jnp.float32) + bx_n1)
             + r * (u_ref[s_b, 256:384] + bh_n1)
         )
-        z = jax.nn.sigmoid((xg_ref[k, s_b, 128:256].astype(jnp.float32) + b_z1) + u_ref[s_b, 128:256])
+        z = jax.nn.sigmoid(
+            (xg_ref[k, s_b, 128:256].astype(jnp.float32) + b_z1) + u_ref[s_b, 128:256]
+        )
         h_prev = h_carry_ref[s_b, :]
         h_new = n + z * (h_prev - n)
         h_cur = jnp.where(t_abs < lens_ref[s_b, :], h_new, 0.0)
@@ -129,11 +131,11 @@ def _gru_tb_fwd_vpu_step(
 
 
 def _gru_fwd_pallas(
-    xg_tb: jax.Array,       # [72, B_pad, 384] bf16
-    wh_bf: jax.Array,       # [128, 384] bf16
-    bx_8: jax.Array,        # [8, 384] f32
-    bh_8: jax.Array,        # [8, 384] f32
-    lens_128: jax.Array,    # [B_pad, 128] i32
+    xg_tb: jax.Array,  # [72, B_pad, 384] bf16
+    wh_bf: jax.Array,  # [128, 384] bf16
+    bx_8: jax.Array,  # [8, 384] f32
+    bh_8: jax.Array,  # [8, 384] f32
+    lens_128: jax.Array,  # [B_pad, 128] i32
     *,
     bt: int,
     interpret: bool = False,
@@ -144,9 +146,16 @@ def _gru_fwd_pallas(
     v_tile = min(32, bt)
 
     def _kernel(
-        xg_ref, wh_ref, bx_ref, bh_ref, lens_ref,
-        h_out_ref, h_bnd_ref,
-        h_carry, h_cur_m, u_buf,
+        xg_ref,
+        wh_ref,
+        bx_ref,
+        bh_ref,
+        lens_ref,
+        h_out_ref,
+        h_bnd_ref,
+        h_carry,
+        h_cur_m,
+        u_buf,
     ):
         ci = pl.program_id(1)
 
@@ -178,9 +187,20 @@ def _gru_fwd_pallas(
                 h_cur_m[...], wh, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
             )
             _gru_tb_fwd_vpu_step(
-                xg_ref, u_buf, h_carry, h_cur_m, h_out_ref, lens_ref,
-                b_r1, b_z1, bh_n1, bx_n1,
-                k=k, t_abs=t_abs, bt=bt, v_tile=v_tile,
+                xg_ref,
+                u_buf,
+                h_carry,
+                h_cur_m,
+                h_out_ref,
+                lens_ref,
+                b_r1,
+                b_z1,
+                bh_n1,
+                bx_n1,
+                k=k,
+                t_abs=t_abs,
+                bt=bt,
+                v_tile=v_tile,
             )
 
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
@@ -251,7 +271,9 @@ def _gru_tb_bwd_vpu_step(
         dh_sum = dh_ref[k, s_b, :].astype(jnp.float32) + dh_z_ref[s_b, :] + dh_u_ref[s_b, :]
         dh_tot = jnp.where(t_abs < lens_ref[s_b, :], dh_sum, 0.0)
 
-        z = jax.nn.sigmoid((xg_ref[k, s_b, 128:256].astype(jnp.float32) + b_z1) + u_buf[s_sk, 128:256])
+        z = jax.nn.sigmoid(
+            (xg_ref[k, s_b, 128:256].astype(jnp.float32) + b_z1) + u_buf[s_sk, 128:256]
+        )
         dh_z = dh_tot * z
         dh_z_ref[s_b, :] = dh_z
         dh_1mz = dh_tot - dh_z
@@ -285,14 +307,14 @@ def _gru_tb_bwd_vpu_step(
 
 
 def _gru_bwd_pallas(
-    xg_tb: jax.Array,       # [72, B_pad, 384] bf16
-    h_all_tb: jax.Array,    # [72, B_pad, 128] bf16
-    h_bnd_tb: jax.Array,    # [9, B_pad, 128] bf16 (exact chunk-entry h_{t_base-1})
-    dh_all_tb: jax.Array,   # [72, B_pad, 128] bf16
-    wh_bf: jax.Array,       # [128, 384] bf16
-    bx_8: jax.Array,        # [8, 384] f32
-    bh_8: jax.Array,        # [8, 384] f32
-    lens_128: jax.Array,    # [B_pad, 128] i32
+    xg_tb: jax.Array,  # [72, B_pad, 384] bf16
+    h_all_tb: jax.Array,  # [72, B_pad, 128] bf16
+    h_bnd_tb: jax.Array,  # [9, B_pad, 128] bf16 (exact chunk-entry h_{t_base-1})
+    dh_all_tb: jax.Array,  # [72, B_pad, 128] bf16
+    wh_bf: jax.Array,  # [128, 384] bf16
+    bx_8: jax.Array,  # [8, 384] f32
+    bh_8: jax.Array,  # [8, 384] f32
+    lens_128: jax.Array,  # [B_pad, 128] i32
     *,
     bt: int,
     interpret: bool = False,
@@ -303,10 +325,26 @@ def _gru_bwd_pallas(
     v_tile = min(32, bt)
 
     def _bwd_kernel(
-        xg_ref, h_ref, hbnd_ref, dh_ref, wh_ref, bx_ref, bh_ref, lens_ref,
-        dxg_out, dwh_out, dbx_out, dbh_out,
-        dh_z_buf, dh_u_buf,
-        dwh_acc, db4_acc, hprev_buf, dpreh_buf, u_buf, wh_t_buf,
+        xg_ref,
+        h_ref,
+        hbnd_ref,
+        dh_ref,
+        wh_ref,
+        bx_ref,
+        bh_ref,
+        lens_ref,
+        dxg_out,
+        dwh_out,
+        dbx_out,
+        dbh_out,
+        dh_z_buf,
+        dh_u_buf,
+        dwh_acc,
+        db4_acc,
+        hprev_buf,
+        dpreh_buf,
+        u_buf,
+        wh_t_buf,
     ):
         bi = pl.program_id(0)
         rc = pl.program_id(1)
@@ -358,10 +396,25 @@ def _gru_bwd_pallas(
                 k = sub_off + sk
                 t_abs = t_base + k
                 db_regs = _gru_tb_bwd_vpu_step(
-                    xg_ref, u_buf, dh_ref, hprev_buf, dxg_out, dpreh_buf,
-                    dh_z_buf, dh_u_buf, db_regs, lens_ref,
-                    b_r1, b_z1, bh_n1, bx_n1,
-                    k=k, sk=sk, t_abs=t_abs, bt=bt, v_tile=v_tile,
+                    xg_ref,
+                    u_buf,
+                    dh_ref,
+                    hprev_buf,
+                    dxg_out,
+                    dpreh_buf,
+                    dh_z_buf,
+                    dh_u_buf,
+                    db_regs,
+                    lens_ref,
+                    b_r1,
+                    b_z1,
+                    bh_n1,
+                    bx_n1,
+                    k=k,
+                    sk=sk,
+                    t_abs=t_abs,
+                    bt=bt,
+                    v_tile=v_tile,
                 )
                 dh_u_buf[...] = lax.dot_general(
                     dpreh_buf[pl.ds(k * bt, bt), :],
@@ -378,7 +431,10 @@ def _gru_bwd_pallas(
         db4_acc[3, :, :] = db4_acc[3, :, :] + dbhn
 
         dwh_acc[...] = dwh_acc[...] + lax.dot_general(
-            hprev_buf[...], dpreh_buf[...], (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            hprev_buf[...],
+            dpreh_buf[...],
+            (((0,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         )
 
         @pl.when((bi == n_b - 1) & (rc == _N_CHUNKS - 1))
@@ -445,10 +501,10 @@ def make_event_gru_vmem_tb_op(*, interpret: bool = False, lp_scheduler: bool | N
     @jax.custom_vjp
     def _gru_tb_op(
         xg_tb_in: jax.Array,  # [72, B, 384] bf16
-        wh: jax.Array,        # [128, 384] f32/bf16
-        bx: jax.Array,        # [384] f32
-        bh: jax.Array,        # [384] f32
-        lens: jax.Array,      # [B] i32
+        wh: jax.Array,  # [128, 384] f32/bf16
+        bx: jax.Array,  # [384] f32
+        bh: jax.Array,  # [384] f32
+        lens: jax.Array,  # [B] i32
     ) -> jax.Array:
         T, B, _ = xg_tb_in.shape
         assert T == _T_TOTAL
@@ -456,14 +512,23 @@ def make_event_gru_vmem_tb_op(*, interpret: bool = False, lp_scheduler: bool | N
         xg_tb = xg_tb_in.astype(jnp.bfloat16)
         l_pad = jnp.clip(lens.astype(jnp.int32), 0, _T_TOTAL)
         if b_pad > B:
-            xg_tb = jnp.pad(xg_tb, ((0, 0), (0, b_pad - B), (0, 0)), constant_values=jnp.bfloat16(0.0))
+            xg_tb = jnp.pad(
+                xg_tb, ((0, 0), (0, b_pad - B), (0, 0)), constant_values=jnp.bfloat16(0.0)
+            )
             l_pad = jnp.pad(l_pad, (0, b_pad - B))
         lens_128 = jnp.broadcast_to(l_pad[:, None], (b_pad, 128))
         wh_bf = wh.astype(jnp.bfloat16)
         bx_8 = jnp.broadcast_to(bx.astype(jnp.float32)[None, :], (8, 384))
         bh_8 = jnp.broadcast_to(bh.astype(jnp.float32)[None, :], (8, 384))
         h_tb, _ = _gru_fwd_pallas(
-            xg_tb, wh_bf, bx_8, bh_8, lens_128, bt=bt, interpret=interpret, lp_scheduler=lp_scheduler
+            xg_tb,
+            wh_bf,
+            bx_8,
+            bh_8,
+            lens_128,
+            bt=bt,
+            interpret=interpret,
+            lp_scheduler=lp_scheduler,
         )
         return h_tb[:, :B, :]
 
@@ -474,14 +539,23 @@ def make_event_gru_vmem_tb_op(*, interpret: bool = False, lp_scheduler: bool | N
         xg_tb = xg_tb_in.astype(jnp.bfloat16)
         l_pad = jnp.clip(lens.astype(jnp.int32), 0, _T_TOTAL)
         if b_pad > B:
-            xg_tb = jnp.pad(xg_tb, ((0, 0), (0, b_pad - B), (0, 0)), constant_values=jnp.bfloat16(0.0))
+            xg_tb = jnp.pad(
+                xg_tb, ((0, 0), (0, b_pad - B), (0, 0)), constant_values=jnp.bfloat16(0.0)
+            )
             l_pad = jnp.pad(l_pad, (0, b_pad - B))
         lens_128 = jnp.broadcast_to(l_pad[:, None], (b_pad, 128))
         wh_bf = wh.astype(jnp.bfloat16)
         bx_8 = jnp.broadcast_to(bx.astype(jnp.float32)[None, :], (8, 384))
         bh_8 = jnp.broadcast_to(bh.astype(jnp.float32)[None, :], (8, 384))
         h_tb, h_bnd = _gru_fwd_pallas(
-            xg_tb, wh_bf, bx_8, bh_8, lens_128, bt=bt, interpret=interpret, lp_scheduler=lp_scheduler
+            xg_tb,
+            wh_bf,
+            bx_8,
+            bh_8,
+            lens_128,
+            bt=bt,
+            interpret=interpret,
+            lp_scheduler=lp_scheduler,
         )
         dt_carriers = (
             jnp.empty((0,), dtype=xg_tb_in.dtype),
@@ -498,10 +572,21 @@ def make_event_gru_vmem_tb_op(*, interpret: bool = False, lp_scheduler: bool | N
         bt, b_pad = _choose_bt(B)
         dh_tb = dh_tb_in.astype(jnp.bfloat16)
         if b_pad > B:
-            dh_tb = jnp.pad(dh_tb, ((0, 0), (0, b_pad - B), (0, 0)), constant_values=jnp.bfloat16(0.0))
+            dh_tb = jnp.pad(
+                dh_tb, ((0, 0), (0, b_pad - B), (0, 0)), constant_values=jnp.bfloat16(0.0)
+            )
         dxg_tb, dwh, dbx_8, dbh_8 = _gru_bwd_pallas(
-            xg_tb, h_tb, h_bnd, dh_tb, wh_bf, bx_8, bh_8, lens_128,
-            bt=bt, interpret=interpret, lp_scheduler=lp_scheduler,
+            xg_tb,
+            h_tb,
+            h_bnd,
+            dh_tb,
+            wh_bf,
+            bx_8,
+            bh_8,
+            lens_128,
+            bt=bt,
+            interpret=interpret,
+            lp_scheduler=lp_scheduler,
         )
         return (
             dxg_tb[:, :B, :].astype(dt_xg.dtype),
@@ -660,10 +745,14 @@ def _unpack_oh128_chunk_into(
         face = jnp.where(
             tile37 < 34,
             tile37,
-            jnp.where(tile37 == 34, 4, jnp.where(tile37 == 35, 13, jnp.where(tile37 == 36, 22, -1))),
+            jnp.where(
+                tile37 == 34, 4, jnp.where(tile37 == 35, 13, jnp.where(tile37 == 36, 22, -1))
+            ),
         )
         diff = face - meld_lo
-        chi_ok = (kind == 3) & (face >= 0) & (face < 27) & (meld_lo < 27) & (diff >= 0) & (diff <= 2)
+        chi_ok = (
+            (kind == 3) & (face >= 0) & (face < 27) & (meld_lo < 27) & (diff >= 0) & (diff <= 2)
+        )
         chi_geom = jnp.where(chi_ok, diff + 1, 0)
 
         packed6_raw = (
@@ -677,9 +766,7 @@ def _unpack_oh128_chunk_into(
         packed6 = jnp.where(kind != 0, packed6_raw, u32(0))
 
         for k in range(_T_CHUNK):
-            pk_tr = jnp.swapaxes(
-                jnp.broadcast_to(packed6[k : k + 1, :], (128, 128)), 0, 1
-            )
+            pk_tr = jnp.swapaxes(jnp.broadcast_to(packed6[k : k + 1, :], (128, 128)), 0, 1)
             row_k = dst_row_base + k * bt + c0
             for q in (0, 64):
                 p = pk_tr[q : q + 64, :]
@@ -688,8 +775,8 @@ def _unpack_oh128_chunk_into(
 
 
 def _pack_scatter_meta_n(
-    ev_n: jax.Array,   # [N, 128] u32 (N % 8 == 0)
-    ln_n: jax.Array,   # [N, 128] i32 (N % 8 == 0)
+    ev_n: jax.Array,  # [N, 128] u32 (N % 8 == 0)
+    ln_n: jax.Array,  # [N, 128] i32 (N % 8 == 0)
 ) -> jax.Array:
     """Bit-pack `(face+1) | (seat_code<<6) | (1<<9)` into u32 (`0` iff invalid)."""
     u32 = jnp.uint32
@@ -758,10 +845,10 @@ def _build_3g_scatter_tables() -> tuple[
 
 
 def _build_a_both_3g_T_into(
-    p_n: jax.Array,        # [N, 128] u32 bit-packed scatter metadata
+    p_n: jax.Array,  # [N, 128] u32 bit-packed scatter metadata
     i0: int,
     i1: int,
-    i2: int | None,        # None for 2-game tail (slot 2 masked to exact 0)
+    i2: int | None,  # None for 2-game tail (slot 2 masked to exact 0)
     sc_shift: jax.Array,
     sc_mask: jax.Array,
     sc_target: jax.Array,
@@ -772,8 +859,8 @@ def _build_a_both_3g_T_into(
     z8_u32: jax.Array,
     h_stage,
     z72_h: jax.Array,
-    ab_buf,                # [2, 256, 256] mat_dtype (rows 216:256 pre-zeroed)
-    hp_buf,                # [2, 256, 128] mat_dtype (rows 216:256 pre-zeroed)
+    ab_buf,  # [2, 256, 256] mat_dtype (rows 216:256 pre-zeroed)
+    hp_buf,  # [2, 256, 128] mat_dtype (rows 216:256 pre-zeroed)
     slot: int,
     *,
     mat_dtype: Any = jnp.bfloat16,
@@ -789,14 +876,14 @@ def _build_a_both_3g_T_into(
     p1_40 = jnp.broadcast_to(p_n[i1 : i1 + 1, :], (40, 128))
     p2_40 = jnp.broadcast_to(p_n[i2 : i2 + 1, :], (40, 128)) if i2 is not None else z40_u32
     p_3g = jnp.concatenate([p0_40, p1_40, p2_40, z8_u32], axis=0)  # [128, 128] u32
-    p_tr = jnp.swapaxes(p_3g, 0, 1)[:_T_TOTAL, :]                  # [72, 128] u32
+    p_tr = jnp.swapaxes(p_3g, 0, 1)[:_T_TOTAL, :]  # [72, 128] u32
 
-    a72 = ((p_tr >> sc_shift) & sc_mask) == sc_target              # [72, 128] bool
+    a72 = ((p_tr >> sc_shift) & sc_mask) == sc_target  # [72, 128] bool
 
     # Mean weights with baked inv_cnt (pure axis=0 sublane reduction, ZERO XLU!)
     cnt = jnp.sum(a72.astype(jnp.float32), axis=0, keepdims=True)  # [1, 128] f32
-    inv = lax.reciprocal(jnp.maximum(cnt, 1.0))                    # [1, 128] f32
-    a_sum_f = jnp.where(a72, inv, 0.0)                             # [72, 128] f32
+    inv = lax.reciprocal(jnp.maximum(cnt, 1.0))  # [1, 128] f32
+    a_sum_f = jnp.where(a72, inv, 0.0)  # [72, 128] f32
     ab_buf[slot, 0:_T_TOTAL, 0:128] = (a_sum_f * gm0_f).astype(mat_dtype)
     ab_buf[slot, _T_TOTAL : 2 * _T_TOTAL, 0:128] = (a_sum_f * gm1_f).astype(mat_dtype)
     ab_buf[slot, 2 * _T_TOTAL : 3 * _T_TOTAL, 0:128] = (a_sum_f * gm2_f).astype(mat_dtype)
@@ -849,18 +936,18 @@ def _gru_fused_fwd_vpu_step(
 
 
 def _fused_event_gru_fwd_pallas(
-    ev_bt_128: jax.Array,    # [B_pad, 128] u32
-    lens_128: jax.Array,     # [B_pad, 128] i32
-    emb_128: jax.Array,      # [128, 128] mat_dtype
-    dw1_w_5x8: jax.Array,    # [5, 8, 128] f32
-    dw1_b_8: jax.Array,      # [8, 128] f32
-    dw2_w_5x8: jax.Array,    # [5, 8, 128] f32
-    dw2_b_8: jax.Array,      # [8, 128] f32
-    wx_m: jax.Array,         # [128, 384] mat_dtype
-    wh_m: jax.Array,         # [128, 384] mat_dtype
-    bx_8: jax.Array,         # [8, 384] f32
-    bh_8: jax.Array,         # [8, 384] f32
-    wout_m: jax.Array,       # [W, 256] mat_dtype
+    ev_bt_128: jax.Array,  # [B_pad, 128] u32
+    lens_128: jax.Array,  # [B_pad, 128] i32
+    emb_128: jax.Array,  # [128, 128] mat_dtype
+    dw1_w_5x8: jax.Array,  # [5, 8, 128] f32
+    dw1_b_8: jax.Array,  # [8, 128] f32
+    dw2_w_5x8: jax.Array,  # [5, 8, 128] f32
+    dw2_b_8: jax.Array,  # [8, 128] f32
+    wx_m: jax.Array,  # [128, 384] mat_dtype
+    wh_m: jax.Array,  # [128, 384] mat_dtype
+    bx_8: jax.Array,  # [8, 384] f32
+    bh_8: jax.Array,  # [8, 384] f32
+    wout_m: jax.Array,  # [W, 256] mat_dtype
     *,
     bt: int,
     emit_h_all: bool,
@@ -873,30 +960,76 @@ def _fused_event_gru_fwd_pallas(
     n_b = B_pad // bt
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
-        {"precision": lax.Precision.HIGHEST} if fp32_matmul else {"preferred_element_type": jnp.float32}
+        {"precision": lax.Precision.HIGHEST}
+        if fp32_matmul
+        else {"preferred_element_type": jnp.float32}
     )
 
     def _fwd_kernel(*refs):
         if emit_h_all:
             (
-                ev_ref, lens_ref, emb_ref, dw1w_ref, dw1b_ref, dw2w_ref, dw2b_ref,
-                wx_ref, wh_ref, bx_ref, bh_ref, wout_ref,
-                out_ref, h_all_out_ref,
-                ev_tb_buf, oh128_chunk_buf, x0_chunk_buf, c1_stripe_buf,
-                x0_hist, c1_hist, h_carry, h_cur_m,
-                c2_chunk_buf, xg_buf, u_buf,
-                h_stage, ab_buf, hp_buf, eg24_buf,
+                ev_ref,
+                lens_ref,
+                emb_ref,
+                dw1w_ref,
+                dw1b_ref,
+                dw2w_ref,
+                dw2b_ref,
+                wx_ref,
+                wh_ref,
+                bx_ref,
+                bh_ref,
+                wout_ref,
+                out_ref,
+                h_all_out_ref,
+                ev_tb_buf,
+                oh128_chunk_buf,
+                x0_chunk_buf,
+                c1_stripe_buf,
+                x0_hist,
+                c1_hist,
+                h_carry,
+                h_cur_m,
+                c2_chunk_buf,
+                xg_buf,
+                u_buf,
+                h_stage,
+                ab_buf,
+                hp_buf,
+                eg24_buf,
             ) = refs
             h_target = h_all_out_ref
         else:
             (
-                ev_ref, lens_ref, emb_ref, dw1w_ref, dw1b_ref, dw2w_ref, dw2b_ref,
-                wx_ref, wh_ref, bx_ref, bh_ref, wout_ref,
+                ev_ref,
+                lens_ref,
+                emb_ref,
+                dw1w_ref,
+                dw1b_ref,
+                dw2w_ref,
+                dw2b_ref,
+                wx_ref,
+                wh_ref,
+                bx_ref,
+                bh_ref,
+                wout_ref,
                 out_ref,
-                ev_tb_buf, oh128_chunk_buf, x0_chunk_buf, c1_stripe_buf,
-                x0_hist, c1_hist, h_carry, h_cur_m,
-                c2_chunk_buf, xg_buf, u_buf,
-                h_stage, ab_buf, hp_buf, eg24_buf, h_buf,
+                ev_tb_buf,
+                oh128_chunk_buf,
+                x0_chunk_buf,
+                c1_stripe_buf,
+                x0_hist,
+                c1_hist,
+                h_carry,
+                h_cur_m,
+                c2_chunk_buf,
+                xg_buf,
+                u_buf,
+                h_stage,
+                ab_buf,
+                hp_buf,
+                eg24_buf,
+                h_buf,
             ) = refs
             h_target = h_buf
 
@@ -931,8 +1064,15 @@ def _fused_event_gru_fwd_pallas(
         def _chunk_fwd_body(ci, _):
             t_base = ci * _T_CHUNK
             _unpack_oh128_chunk_into(
-                ev_tb_buf, oh128_chunk_buf, t_base, 0,
-                oh_shift, oh_mask, oh_target, bt=bt, mat_dtype=mat_dtype,
+                ev_tb_buf,
+                oh128_chunk_buf,
+                t_base,
+                0,
+                oh_shift,
+                oh_mask,
+                oh_target,
+                bt=bt,
+                mat_dtype=mat_dtype,
             )
             for h4 in (0, 4):
                 x0_chunk_buf[pl.ds(h4 * bt, 4 * bt), :] = lax.dot_general(
@@ -999,13 +1139,22 @@ def _fused_event_gru_fwd_pallas(
             # Single-cohort full-MXU recurrence across k = 0..7 (100% 256-row MXU fill!)
             for k in range(_T_CHUNK):
                 t_abs = t_base + k
-                u_buf[...] = lax.dot_general(
-                    h_cur_m[...], wh, (((1,), (0,)), ((), ())), **dot_kw
-                )
+                u_buf[...] = lax.dot_general(h_cur_m[...], wh, (((1,), (0,)), ((), ())), **dot_kw)
                 _gru_fused_fwd_vpu_step(
-                    xg_buf, u_buf, h_carry, h_cur_m, h_target, lens_ref,
-                    b_r1, b_z1, bh_n1, bx_n1,
-                    k=k, t_abs=t_abs, bt=bt, mat_dtype=mat_dtype,
+                    xg_buf,
+                    u_buf,
+                    h_carry,
+                    h_cur_m,
+                    h_target,
+                    lens_ref,
+                    b_r1,
+                    b_z1,
+                    bh_n1,
+                    bx_n1,
+                    k=k,
+                    t_abs=t_abs,
+                    bt=bt,
+                    mat_dtype=mat_dtype,
                 )
 
         # Phase 1: 9 chunks x 8 unrolled full-MXU steps = 72 timesteps
@@ -1025,16 +1174,52 @@ def _fused_event_gru_fwd_pallas(
         def _run_dual_3g_pair_eg(
             p_n: jax.Array,
             dst_tok: int,
-            a0: int, a1: int, a2: int,
-            b0_i: int, b1_i: int, b2_i: int,
+            a0: int,
+            a1: int,
+            a2: int,
+            b0_i: int,
+            b1_i: int,
+            b2_i: int,
         ) -> None:
             _build_a_both_3g_T_into(
-                p_n, a0, a1, a2, sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f,
-                z40_u32, z8_u32, h_stage, z72_h, ab_buf, hp_buf, 0, mat_dtype=mat_dtype,
+                p_n,
+                a0,
+                a1,
+                a2,
+                sc_shift,
+                sc_mask,
+                sc_target,
+                gm0_f,
+                gm1_f,
+                gm2_f,
+                z40_u32,
+                z8_u32,
+                h_stage,
+                z72_h,
+                ab_buf,
+                hp_buf,
+                0,
+                mat_dtype=mat_dtype,
             )
             _build_a_both_3g_T_into(
-                p_n, b0_i, b1_i, b2_i, sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f,
-                z40_u32, z8_u32, h_stage, z72_h, ab_buf, hp_buf, 1, mat_dtype=mat_dtype,
+                p_n,
+                b0_i,
+                b1_i,
+                b2_i,
+                sc_shift,
+                sc_mask,
+                sc_target,
+                gm0_f,
+                gm1_f,
+                gm2_f,
+                z40_u32,
+                z8_u32,
+                h_stage,
+                z72_h,
+                ab_buf,
+                hp_buf,
+                1,
+                mat_dtype=mat_dtype,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -1083,12 +1268,44 @@ def _fused_event_gru_fwd_pallas(
             _run_dual_3g_pair_eg(p_tail, 0, 0, 1, 2, 3, 4, 5)
             _run_dual_3g_pair_eg(p_tail, 240, 6, 7, 8, 9, 10, 11)
             _build_a_both_3g_T_into(
-                p_tail, 12, 13, None, sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f,
-                z40_u32, z8_u32, h_stage, z72_h, ab_buf, hp_buf, 0, mat_dtype=mat_dtype,
+                p_tail,
+                12,
+                13,
+                None,
+                sc_shift,
+                sc_mask,
+                sc_target,
+                gm0_f,
+                gm1_f,
+                gm2_f,
+                z40_u32,
+                z8_u32,
+                h_stage,
+                z72_h,
+                ab_buf,
+                hp_buf,
+                0,
+                mat_dtype=mat_dtype,
             )
             _build_a_both_3g_T_into(
-                p_tail, 14, 15, None, sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f,
-                z40_u32, z8_u32, h_stage, z72_h, ab_buf, hp_buf, 1, mat_dtype=mat_dtype,
+                p_tail,
+                14,
+                15,
+                None,
+                sc_shift,
+                sc_mask,
+                sc_target,
+                gm0_f,
+                gm1_f,
+                gm2_f,
+                z40_u32,
+                z8_u32,
+                h_stage,
+                z72_h,
+                ab_buf,
+                hp_buf,
+                1,
+                mat_dtype=mat_dtype,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -1107,8 +1324,24 @@ def _fused_event_gru_fwd_pallas(
         elif rem == 8:
             _run_dual_3g_pair_eg(p_tail, 0, 0, 1, 2, 3, 4, 5)
             _build_a_both_3g_T_into(
-                p_tail, 6, 7, None, sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f,
-                z40_u32, z8_u32, h_stage, z72_h, ab_buf, hp_buf, 0, mat_dtype=mat_dtype,
+                p_tail,
+                6,
+                7,
+                None,
+                sc_shift,
+                sc_mask,
+                sc_target,
+                gm0_f,
+                gm1_f,
+                gm2_f,
+                z40_u32,
+                z8_u32,
+                h_stage,
+                z72_h,
+                ab_buf,
+                hp_buf,
+                0,
+                mat_dtype=mat_dtype,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -1150,21 +1383,21 @@ def _fused_event_gru_fwd_pallas(
         out_specs = pl.BlockSpec((bt, _SEQ_PAD, W), lambda bi: (bi, 0, 0))
 
     scratch_list: list[Any] = [
-        pltpu.VMEM((128, bt), jnp.uint32),                    # ev_tb_buf
-        pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),          # oh128_chunk_buf
-        pltpu.VMEM((_T_CHUNK * bt, 128), jnp.float32),        # x0_chunk_buf
-        pltpu.VMEM((_T_CHUNK, 32, 128), jnp.float32),         # c1_stripe_buf (128 KiB)
-        pltpu.VMEM((4, bt, 128), jnp.float32),                # x0_hist
-        pltpu.VMEM((4, bt, 128), jnp.float32),                # c1_hist
-        pltpu.VMEM((bt, 128), jnp.float32),                   # h_carry
-        pltpu.VMEM((bt, 128), mat_dtype),                     # h_cur_m
-        pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),          # c2_chunk_buf
-        pltpu.VMEM((_T_CHUNK * bt, 384), jnp.float32),        # xg_buf
-        pltpu.VMEM((bt, 384), jnp.float32),                   # u_buf
-        pltpu.VMEM((24, _T_TOTAL, 128), mat_dtype),           # h_stage (0.42 MiB)
-        pltpu.VMEM((2, 256, 256), mat_dtype),                 # ab_buf (0.25 MiB)
-        pltpu.VMEM((2, 256, 128), mat_dtype),                 # hp_buf (0.125 MiB)
-        pltpu.VMEM((24 * _SEQ_PAD, 256), mat_dtype),          # eg24_buf (0.47 MiB)
+        pltpu.VMEM((128, bt), jnp.uint32),  # ev_tb_buf
+        pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),  # oh128_chunk_buf
+        pltpu.VMEM((_T_CHUNK * bt, 128), jnp.float32),  # x0_chunk_buf
+        pltpu.VMEM((_T_CHUNK, 32, 128), jnp.float32),  # c1_stripe_buf (128 KiB)
+        pltpu.VMEM((4, bt, 128), jnp.float32),  # x0_hist
+        pltpu.VMEM((4, bt, 128), jnp.float32),  # c1_hist
+        pltpu.VMEM((bt, 128), jnp.float32),  # h_carry
+        pltpu.VMEM((bt, 128), mat_dtype),  # h_cur_m
+        pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),  # c2_chunk_buf
+        pltpu.VMEM((_T_CHUNK * bt, 384), jnp.float32),  # xg_buf
+        pltpu.VMEM((bt, 384), jnp.float32),  # u_buf
+        pltpu.VMEM((24, _T_TOTAL, 128), mat_dtype),  # h_stage (0.42 MiB)
+        pltpu.VMEM((2, 256, 256), mat_dtype),  # ab_buf (0.25 MiB)
+        pltpu.VMEM((2, 256, 128), mat_dtype),  # hp_buf (0.125 MiB)
+        pltpu.VMEM((24 * _SEQ_PAD, 256), mat_dtype),  # eg24_buf (0.47 MiB)
     ]
     if not emit_h_all:
         scratch_list.append(pltpu.VMEM((_T_TOTAL, bt, 128), mat_dtype))  # h_buf
@@ -1186,7 +1419,20 @@ def _fused_event_gru_fwd_pallas(
             **_lp_kw(lp_scheduler),
         ),
         interpret=interpret_arg,
-    )(ev_bt_128, lens_128, emb_128, dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8, wx_m, wh_m, bx_8, bh_8, wout_m)
+    )(
+        ev_bt_128,
+        lens_128,
+        emb_128,
+        dw1_w_5x8,
+        dw1_b_8,
+        dw2_w_5x8,
+        dw2_b_8,
+        wx_m,
+        wh_m,
+        bx_8,
+        bh_8,
+        wout_m,
+    )
     if emit_h_all:
         return res[0], res[1]
     return res, None
@@ -1258,20 +1504,20 @@ def _gru_fused_bwd_vpu_step(
 
 
 def _fused_event_gru_bwd_pallas(
-    ev_bt_128: jax.Array,    # [B_pad, 128] u32
-    lens_128: jax.Array,     # [B_pad, 128] i32
-    h_all_tb: jax.Array,     # [72, B_pad, 128] mat_dtype
-    d_out_pad: jax.Array,    # [B_pad, 40, W] mat_dtype (token 39 and b >= B zeroed)
-    emb_128: jax.Array,      # [128, 128] mat_dtype
-    dw1_w_5x8: jax.Array,    # [5, 8, 128] f32
-    dw1_b_8: jax.Array,      # [8, 128] f32
-    dw2_w_5x8: jax.Array,    # [5, 8, 128] f32
-    dw2_b_8: jax.Array,      # [8, 128] f32
-    wx_m: jax.Array,         # [128, 384] mat_dtype
-    wh_m: jax.Array,         # [128, 384] mat_dtype
-    bx_8: jax.Array,         # [8, 384] f32
-    bh_8: jax.Array,         # [8, 384] f32
-    wout_m: jax.Array,       # [W, 256] mat_dtype
+    ev_bt_128: jax.Array,  # [B_pad, 128] u32
+    lens_128: jax.Array,  # [B_pad, 128] i32
+    h_all_tb: jax.Array,  # [72, B_pad, 128] mat_dtype
+    d_out_pad: jax.Array,  # [B_pad, 40, W] mat_dtype (token 39 and b >= B zeroed)
+    emb_128: jax.Array,  # [128, 128] mat_dtype
+    dw1_w_5x8: jax.Array,  # [5, 8, 128] f32
+    dw1_b_8: jax.Array,  # [8, 128] f32
+    dw2_w_5x8: jax.Array,  # [5, 8, 128] f32
+    dw2_b_8: jax.Array,  # [8, 128] f32
+    wx_m: jax.Array,  # [128, 384] mat_dtype
+    wh_m: jax.Array,  # [128, 384] mat_dtype
+    bx_8: jax.Array,  # [8, 384] f32
+    bh_8: jax.Array,  # [8, 384] f32
+    wout_m: jax.Array,  # [W, 256] mat_dtype
     *,
     bt: int,
     fp32_matmul: bool = False,
@@ -1283,25 +1529,79 @@ def _fused_event_gru_bwd_pallas(
     n_b = B_pad // bt
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
-        {"precision": lax.Precision.HIGHEST} if fp32_matmul else {"preferred_element_type": jnp.float32}
+        {"precision": lax.Precision.HIGHEST}
+        if fp32_matmul
+        else {"preferred_element_type": jnp.float32}
     )
 
     def _bwd_kernel(
-        ev_ref, lens_ref, h_all_ref, dout_ref,
-        emb_ref, dw1w_ref, dw1b_ref, dw2w_ref, dw2b_ref,
-        wx_ref, wh_ref, bx_ref, bh_ref, wout_ref,
-        demb_out, ddw1w_out, ddw1b_out, ddw2w_out, ddw2b_out,
-        dwx_out, dwh_out, dbx_out, dbh_out, dwout_out,
+        ev_ref,
+        lens_ref,
+        h_all_ref,
+        dout_ref,
+        emb_ref,
+        dw1w_ref,
+        dw1b_ref,
+        dw2w_ref,
+        dw2b_ref,
+        wx_ref,
+        wh_ref,
+        bx_ref,
+        bh_ref,
+        wout_ref,
+        demb_out,
+        ddw1w_out,
+        ddw1b_out,
+        ddw2w_out,
+        ddw2b_out,
+        dwx_out,
+        dwh_out,
+        dbx_out,
+        dbh_out,
+        dwout_out,
         # Global param gradient accumulators in VMEM (flushed via overlapped HBM async_copy at bi == n_b - 1)
-        demb_acc, ddw1w_acc, ddw1b_acc, ddw2w_acc, ddw2b_acc,
-        dwx_acc, dwh_acc, dbx_acc, dbh_acc, dwout_acc, db4_acc,
+        demb_acc,
+        ddw1w_acc,
+        ddw1b_acc,
+        ddw2w_acc,
+        ddw2b_acc,
+        dwx_acc,
+        dwh_acc,
+        dbx_acc,
+        dbh_acc,
+        dwout_acc,
+        db4_acc,
         # Per-tile VMEM working buffers
-        ev_tb_buf, dh_buf, p1_buf, p2_buf, x0_buf, oh128_buf,
-        hist_a, hist_b, dh_z_buf, dh_u_buf,
-        hprev_buf, dpreh_buf, c2_buf, dprex_buf, dx0_buf,
-        xg_buf, u_buf, dc2_buf, stripe_a, stripe_b,
-        wh_t_buf, wx_t_buf,
-        h_stage, dh_stage, ab_buf, hp_buf, dtok_buf, eg24_buf, deg24_buf, dma_sems,
+        ev_tb_buf,
+        dh_buf,
+        p1_buf,
+        p2_buf,
+        x0_buf,
+        oh128_buf,
+        hist_a,
+        hist_b,
+        dh_z_buf,
+        dh_u_buf,
+        hprev_buf,
+        dpreh_buf,
+        c2_buf,
+        dprex_buf,
+        dx0_buf,
+        xg_buf,
+        u_buf,
+        dc2_buf,
+        stripe_a,
+        stripe_b,
+        wh_t_buf,
+        wx_t_buf,
+        h_stage,
+        dh_stage,
+        ab_buf,
+        hp_buf,
+        dtok_buf,
+        eg24_buf,
+        deg24_buf,
+        dma_sems,
     ):
         bi = pl.program_id(0)
 
@@ -1361,16 +1661,52 @@ def _fused_event_gru_bwd_pallas(
         def _run_dual_3g_bwd_pair_eg(
             p_n: jax.Array,
             dst_tok: int,
-            a0: int, a1: int, a2: int,
-            b0_i: int, b1_i: int, b2_i: int,
+            a0: int,
+            a1: int,
+            a2: int,
+            b0_i: int,
+            b1_i: int,
+            b2_i: int,
         ) -> None:
             _build_a_both_3g_T_into(
-                p_n, a0, a1, a2, sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f,
-                z40_u32, z8_u32, h_stage, z72_h, ab_buf, hp_buf, 0, mat_dtype=mat_dtype,
+                p_n,
+                a0,
+                a1,
+                a2,
+                sc_shift,
+                sc_mask,
+                sc_target,
+                gm0_f,
+                gm1_f,
+                gm2_f,
+                z40_u32,
+                z8_u32,
+                h_stage,
+                z72_h,
+                ab_buf,
+                hp_buf,
+                0,
+                mat_dtype=mat_dtype,
             )
             _build_a_both_3g_T_into(
-                p_n, b0_i, b1_i, b2_i, sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f,
-                z40_u32, z8_u32, h_stage, z72_h, ab_buf, hp_buf, 1, mat_dtype=mat_dtype,
+                p_n,
+                b0_i,
+                b1_i,
+                b2_i,
+                sc_shift,
+                sc_mask,
+                sc_target,
+                gm0_f,
+                gm1_f,
+                gm2_f,
+                z40_u32,
+                z8_u32,
+                h_stage,
+                z72_h,
+                ab_buf,
+                hp_buf,
+                1,
+                mat_dtype=mat_dtype,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -1457,12 +1793,44 @@ def _fused_event_gru_bwd_pallas(
             _run_dual_3g_bwd_pair_eg(p_tail, 0, 0, 1, 2, 3, 4, 5)
             _run_dual_3g_bwd_pair_eg(p_tail, 240, 6, 7, 8, 9, 10, 11)
             _build_a_both_3g_T_into(
-                p_tail, 12, 13, None, sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f,
-                z40_u32, z8_u32, h_stage, z72_h, ab_buf, hp_buf, 0, mat_dtype=mat_dtype,
+                p_tail,
+                12,
+                13,
+                None,
+                sc_shift,
+                sc_mask,
+                sc_target,
+                gm0_f,
+                gm1_f,
+                gm2_f,
+                z40_u32,
+                z8_u32,
+                h_stage,
+                z72_h,
+                ab_buf,
+                hp_buf,
+                0,
+                mat_dtype=mat_dtype,
             )
             _build_a_both_3g_T_into(
-                p_tail, 14, 15, None, sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f,
-                z40_u32, z8_u32, h_stage, z72_h, ab_buf, hp_buf, 1, mat_dtype=mat_dtype,
+                p_tail,
+                14,
+                15,
+                None,
+                sc_shift,
+                sc_mask,
+                sc_target,
+                gm0_f,
+                gm1_f,
+                gm2_f,
+                z40_u32,
+                z8_u32,
+                h_stage,
+                z72_h,
+                ab_buf,
+                hp_buf,
+                1,
+                mat_dtype=mat_dtype,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -1501,8 +1869,24 @@ def _fused_event_gru_bwd_pallas(
         elif rem == 8:
             _run_dual_3g_bwd_pair_eg(p_tail, 0, 0, 1, 2, 3, 4, 5)
             _build_a_both_3g_T_into(
-                p_tail, 6, 7, None, sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f,
-                z40_u32, z8_u32, h_stage, z72_h, ab_buf, hp_buf, 0, mat_dtype=mat_dtype,
+                p_tail,
+                6,
+                7,
+                None,
+                sc_shift,
+                sc_mask,
+                sc_target,
+                gm0_f,
+                gm1_f,
+                gm2_f,
+                z40_u32,
+                z8_u32,
+                h_stage,
+                z72_h,
+                ab_buf,
+                hp_buf,
+                0,
+                mat_dtype=mat_dtype,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -1542,8 +1926,15 @@ def _fused_event_gru_bwd_pallas(
             t_base = ci * _T_CHUNK
             row_base = t_base * bt
             _unpack_oh128_chunk_into(
-                ev_tb_buf, oh128_buf, t_base, row_base,
-                oh_shift, oh_mask, oh_target, bt=bt, mat_dtype=mat_dtype,
+                ev_tb_buf,
+                oh128_buf,
+                t_base,
+                row_base,
+                oh_shift,
+                oh_mask,
+                oh_target,
+                bt=bt,
+                mat_dtype=mat_dtype,
             )
             # Reuse dc2_buf [8*bt, 128] f32 as transient x0_chunk_buf during Phase 2
             for h4 in (0, 4):
@@ -1639,17 +2030,35 @@ def _fused_event_gru_bwd_pallas(
                     c2_buf[pl.ds(sub_off * bt, 4 * bt), :], wx, (((1,), (0,)), ((), ())), **dot_kw
                 )
                 u_buf[...] = lax.dot_general(
-                    hprev_buf[pl.ds(sub_off * bt, 4 * bt), :], wh, (((1,), (0,)), ((), ())), **dot_kw
+                    hprev_buf[pl.ds(sub_off * bt, 4 * bt), :],
+                    wh,
+                    (((1,), (0,)), ((), ())),
+                    **dot_kw,
                 )
                 for rev_s in range(4):
                     sk = 3 - rev_s
                     k = sub_off + sk
                     t_abs = t_base + k
                     db_regs = _gru_fused_bwd_vpu_step(
-                        xg_buf, u_buf, dh_buf, hprev_buf, dprex_buf, dpreh_buf,
-                        dh_z_buf, dh_u_buf, db_regs, lens_ref,
-                        b_r1, b_z1, bh_n1, bx_n1,
-                        k=k, sk=sk, t_abs=t_abs, bt=bt, mat_dtype=mat_dtype,
+                        xg_buf,
+                        u_buf,
+                        dh_buf,
+                        hprev_buf,
+                        dprex_buf,
+                        dpreh_buf,
+                        dh_z_buf,
+                        dh_u_buf,
+                        db_regs,
+                        lens_ref,
+                        b_r1,
+                        b_z1,
+                        bh_n1,
+                        bx_n1,
+                        k=k,
+                        sk=sk,
+                        t_abs=t_abs,
+                        bt=bt,
+                        mat_dtype=mat_dtype,
                     )
                     dh_u_buf[...] = lax.dot_general(
                         dpreh_buf[pl.ds(k * bt, bt), :],
@@ -1830,38 +2239,38 @@ def _fused_event_gru_bwd_pallas(
         pltpu.VMEM((8, 384), jnp.float32),
         pltpu.VMEM((8, 384), jnp.float32),
         pltpu.VMEM((W, 256), jnp.float32),
-        pltpu.VMEM((4, 8, 128), jnp.float32),                 # db4_acc (16 KiB)
+        pltpu.VMEM((4, 8, 128), jnp.float32),  # db4_acc (16 KiB)
         # Per-tile VMEM working buffers (~36.1 MiB -> ~61.1 MiB total < 66 MiB!)
-        pltpu.VMEM((128, bt), jnp.uint32),                    # ev_tb_buf
-        pltpu.VMEM((_T_TOTAL, bt, 128), mat_dtype),           # dh_buf (4.5 MiB bf16)
-        pltpu.VMEM((_T_TOTAL, bt, 128), mat_dtype),           # p1_buf (4.5 MiB bf16)
-        pltpu.VMEM((_T_TOTAL, bt, 128), mat_dtype),           # p2_buf (4.5 MiB bf16)
-        pltpu.VMEM((_T_TOTAL, bt, 128), mat_dtype),           # x0_buf (4.5 MiB bf16)
-        pltpu.VMEM((_T_TOTAL * bt, 128), mat_dtype),          # oh128_buf (4.5 MiB bf16, pure 2D)
-        pltpu.VMEM((4, bt, 128), jnp.float32),                # hist_a
-        pltpu.VMEM((4, bt, 128), jnp.float32),                # hist_b
-        pltpu.VMEM((bt, 128), jnp.float32),                   # dh_z_buf
-        pltpu.VMEM((bt, 128), jnp.float32),                   # dh_u_buf
-        pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),          # hprev_buf
-        pltpu.VMEM((_T_CHUNK * bt, 384), mat_dtype),          # dpreh_buf
-        pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),          # c2_buf
-        pltpu.VMEM((_T_CHUNK * bt, 384), mat_dtype),          # dprex_buf
-        pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),          # dx0_buf
-        pltpu.VMEM((4 * bt, 384), jnp.float32),               # xg_buf (1.5 MiB)
-        pltpu.VMEM((4 * bt, 384), jnp.float32),               # u_buf (1.5 MiB)
-        pltpu.VMEM((_T_CHUNK * bt, 128), jnp.float32),        # dc2_buf (1.0 MiB, reused in Ph2)
-        pltpu.VMEM((_T_CHUNK + 4, 32, 128), jnp.float32),     # stripe_a (192 KiB)
-        pltpu.VMEM((_T_CHUNK + 4, 32, 128), jnp.float32),     # stripe_b (192 KiB)
-        pltpu.VMEM((384, 128), mat_dtype),                    # wh_t_buf (96 KiB)
-        pltpu.VMEM((384, 128), mat_dtype),                    # wx_t_buf (96 KiB)
-        pltpu.VMEM((24, _T_TOTAL, 128), mat_dtype),           # h_stage (0.42 MiB)
-        pltpu.VMEM((24, _T_TOTAL, 128), mat_dtype),           # dh_stage (0.42 MiB)
-        pltpu.VMEM((2, 256, 256), mat_dtype),                 # ab_buf (0.25 MiB)
-        pltpu.VMEM((2, 256, 128), mat_dtype),                 # hp_buf (0.125 MiB)
-        pltpu.VMEM((2, 256, 128), mat_dtype),                 # dtok_buf (0.125 MiB)
-        pltpu.VMEM((24 * _SEQ_PAD, 256), mat_dtype),          # eg24_buf (0.47 MiB)
-        pltpu.VMEM((24 * _SEQ_PAD, 256), mat_dtype),          # deg24_buf (0.47 MiB)
-        pltpu.SemaphoreType.DMA((10,)),                       # dma_sems
+        pltpu.VMEM((128, bt), jnp.uint32),  # ev_tb_buf
+        pltpu.VMEM((_T_TOTAL, bt, 128), mat_dtype),  # dh_buf (4.5 MiB bf16)
+        pltpu.VMEM((_T_TOTAL, bt, 128), mat_dtype),  # p1_buf (4.5 MiB bf16)
+        pltpu.VMEM((_T_TOTAL, bt, 128), mat_dtype),  # p2_buf (4.5 MiB bf16)
+        pltpu.VMEM((_T_TOTAL, bt, 128), mat_dtype),  # x0_buf (4.5 MiB bf16)
+        pltpu.VMEM((_T_TOTAL * bt, 128), mat_dtype),  # oh128_buf (4.5 MiB bf16, pure 2D)
+        pltpu.VMEM((4, bt, 128), jnp.float32),  # hist_a
+        pltpu.VMEM((4, bt, 128), jnp.float32),  # hist_b
+        pltpu.VMEM((bt, 128), jnp.float32),  # dh_z_buf
+        pltpu.VMEM((bt, 128), jnp.float32),  # dh_u_buf
+        pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),  # hprev_buf
+        pltpu.VMEM((_T_CHUNK * bt, 384), mat_dtype),  # dpreh_buf
+        pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),  # c2_buf
+        pltpu.VMEM((_T_CHUNK * bt, 384), mat_dtype),  # dprex_buf
+        pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),  # dx0_buf
+        pltpu.VMEM((4 * bt, 384), jnp.float32),  # xg_buf (1.5 MiB)
+        pltpu.VMEM((4 * bt, 384), jnp.float32),  # u_buf (1.5 MiB)
+        pltpu.VMEM((_T_CHUNK * bt, 128), jnp.float32),  # dc2_buf (1.0 MiB, reused in Ph2)
+        pltpu.VMEM((_T_CHUNK + 4, 32, 128), jnp.float32),  # stripe_a (192 KiB)
+        pltpu.VMEM((_T_CHUNK + 4, 32, 128), jnp.float32),  # stripe_b (192 KiB)
+        pltpu.VMEM((384, 128), mat_dtype),  # wh_t_buf (96 KiB)
+        pltpu.VMEM((384, 128), mat_dtype),  # wx_t_buf (96 KiB)
+        pltpu.VMEM((24, _T_TOTAL, 128), mat_dtype),  # h_stage (0.42 MiB)
+        pltpu.VMEM((24, _T_TOTAL, 128), mat_dtype),  # dh_stage (0.42 MiB)
+        pltpu.VMEM((2, 256, 256), mat_dtype),  # ab_buf (0.25 MiB)
+        pltpu.VMEM((2, 256, 128), mat_dtype),  # hp_buf (0.125 MiB)
+        pltpu.VMEM((2, 256, 128), mat_dtype),  # dtok_buf (0.125 MiB)
+        pltpu.VMEM((24 * _SEQ_PAD, 256), mat_dtype),  # eg24_buf (0.47 MiB)
+        pltpu.VMEM((24 * _SEQ_PAD, 256), mat_dtype),  # deg24_buf (0.47 MiB)
+        pltpu.SemaphoreType.DMA((10,)),  # dma_sems
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
@@ -1881,9 +2290,20 @@ def _fused_event_gru_bwd_pallas(
         ),
         interpret=interpret_arg,
     )(
-        ev_bt_128, lens_128, h_all_tb, d_out_pad,
-        emb_128, dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8,
-        wx_m, wh_m, bx_8, bh_8, wout_m,
+        ev_bt_128,
+        lens_128,
+        h_all_tb,
+        d_out_pad,
+        emb_128,
+        dw1_w_5x8,
+        dw1_b_8,
+        dw2_w_5x8,
+        dw2_b_8,
+        wx_m,
+        wh_m,
+        bx_8,
+        bh_8,
+        wout_m,
     )
 
 
@@ -1916,7 +2336,9 @@ def _prep_fused_inputs(
         l_pad = jnp.pad(l_pad, (0, b_pad - B))
     lens_128 = jnp.broadcast_to(l_pad[:, None], (b_pad, 128))
 
-    emb_128 = jnp.pad(emb_table.astype(mat_dtype), ((0, 128 - _EMB_ROWS), (0, 0)), constant_values=zero_m)
+    emb_128 = jnp.pad(
+        emb_table.astype(mat_dtype), ((0, 128 - _EMB_ROWS), (0, 0)), constant_values=zero_m
+    )
     dw1_w_5x8 = jnp.broadcast_to(dw1_w.astype(jnp.float32)[:, None, :], (5, 8, 128))
     dw1_b_8 = jnp.broadcast_to(dw1_b.astype(jnp.float32)[None, :], (8, 128))
     dw2_w_5x8 = jnp.broadcast_to(dw2_w.astype(jnp.float32)[:, None, :], (5, 8, 128))
@@ -1982,57 +2404,168 @@ def make_event_gru_fused_vmem_op(
     ) -> jax.Array:
         B = events_u32.shape[0]
         (
-            bt, _, ev_bt_128, lens_128, emb_128,
-            dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8,
-            wx_m, wh_m, bx_8, bh_8, wout_m,
+            bt,
+            _,
+            ev_bt_128,
+            lens_128,
+            emb_128,
+            dw1_w_5x8,
+            dw1_b_8,
+            dw2_w_5x8,
+            dw2_b_8,
+            wx_m,
+            wh_m,
+            bx_8,
+            bh_8,
+            wout_m,
         ) = _prep_fused_inputs(
-            events_u32, event_lens, emb_table, dw1_w, dw1_b, dw2_w, dw2_b,
-            gru_wx, gru_wh, gru_bx, gru_bh, w_out_proj, fp32_matmul=fp32_matmul,
+            events_u32,
+            event_lens,
+            emb_table,
+            dw1_w,
+            dw1_b,
+            dw2_w,
+            dw2_b,
+            gru_wx,
+            gru_wh,
+            gru_bx,
+            gru_bh,
+            w_out_proj,
+            fp32_matmul=fp32_matmul,
         )
         out_pad, _ = _fused_event_gru_fwd_pallas(
-            ev_bt_128, lens_128, emb_128, dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8,
-            wx_m, wh_m, bx_8, bh_8, wout_m,
-            bt=bt, emit_h_all=False, fp32_matmul=fp32_matmul, interpret=interpret,
+            ev_bt_128,
+            lens_128,
+            emb_128,
+            dw1_w_5x8,
+            dw1_b_8,
+            dw2_w_5x8,
+            dw2_b_8,
+            wx_m,
+            wh_m,
+            bx_8,
+            bh_8,
+            wout_m,
+            bt=bt,
+            emit_h_all=False,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
             lp_scheduler=lp_scheduler,
         )
         return out_pad if return_padded_40 else out_pad[:B, :_SEQ_LEN, :]
 
     def _fwd(
-        events_u32, event_lens, emb_table, dw1_w, dw1_b, dw2_w, dw2_b,
-        gru_wx, gru_wh, gru_bx, gru_bh, w_out_proj,
+        events_u32,
+        event_lens,
+        emb_table,
+        dw1_w,
+        dw1_b,
+        dw2_w,
+        dw2_b,
+        gru_wx,
+        gru_wh,
+        gru_bx,
+        gru_bh,
+        w_out_proj,
     ):
         B = events_u32.shape[0]
         (
-            bt, _, ev_bt_128, lens_128, emb_128,
-            dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8,
-            wx_m, wh_m, bx_8, bh_8, wout_m,
+            bt,
+            _,
+            ev_bt_128,
+            lens_128,
+            emb_128,
+            dw1_w_5x8,
+            dw1_b_8,
+            dw2_w_5x8,
+            dw2_b_8,
+            wx_m,
+            wh_m,
+            bx_8,
+            bh_8,
+            wout_m,
         ) = _prep_fused_inputs(
-            events_u32, event_lens, emb_table, dw1_w, dw1_b, dw2_w, dw2_b,
-            gru_wx, gru_wh, gru_bx, gru_bh, w_out_proj, fp32_matmul=fp32_matmul,
+            events_u32,
+            event_lens,
+            emb_table,
+            dw1_w,
+            dw1_b,
+            dw2_w,
+            dw2_b,
+            gru_wx,
+            gru_wh,
+            gru_bx,
+            gru_bh,
+            w_out_proj,
+            fp32_matmul=fp32_matmul,
         )
         out_pad, h_all_tb = _fused_event_gru_fwd_pallas(
-            ev_bt_128, lens_128, emb_128, dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8,
-            wx_m, wh_m, bx_8, bh_8, wout_m,
-            bt=bt, emit_h_all=True, fp32_matmul=fp32_matmul, interpret=interpret,
+            ev_bt_128,
+            lens_128,
+            emb_128,
+            dw1_w_5x8,
+            dw1_b_8,
+            dw2_w_5x8,
+            dw2_b_8,
+            wx_m,
+            wh_m,
+            bx_8,
+            bh_8,
+            wout_m,
+            bt=bt,
+            emit_h_all=True,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
             lp_scheduler=lp_scheduler,
         )
         dt_carriers = tuple(
             jnp.empty((0,), dtype=a.dtype)
-            for a in (emb_table, dw1_w, dw1_b, dw2_w, dw2_b, gru_wx, gru_wh, gru_bx, gru_bh, w_out_proj)
+            for a in (
+                emb_table,
+                dw1_w,
+                dw1_b,
+                dw2_w,
+                dw2_b,
+                gru_wx,
+                gru_wh,
+                gru_bx,
+                gru_bh,
+                w_out_proj,
+            )
         )
         res = (
-            ev_bt_128, lens_128, h_all_tb, emb_128,
-            dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8,
-            wx_m, wh_m, bx_8, bh_8, wout_m,
+            ev_bt_128,
+            lens_128,
+            h_all_tb,
+            emb_128,
+            dw1_w_5x8,
+            dw1_b_8,
+            dw2_w_5x8,
+            dw2_b_8,
+            wx_m,
+            wh_m,
+            bx_8,
+            bh_8,
+            wout_m,
             dt_carriers,
         )
         return (out_pad if return_padded_40 else out_pad[:B, :_SEQ_LEN, :]), res
 
     def _bwd(res, d_out: jax.Array):
         (
-            ev_bt_128, lens_128, h_all_tb, emb_128,
-            dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8,
-            wx_m, wh_m, bx_8, bh_8, wout_m,
+            ev_bt_128,
+            lens_128,
+            h_all_tb,
+            emb_128,
+            dw1_w_5x8,
+            dw1_b_8,
+            dw2_w_5x8,
+            dw2_b_8,
+            wx_m,
+            wh_m,
+            bx_8,
+            bh_8,
+            wout_m,
             dt_carriers,
         ) = res
         if return_padded_40:
@@ -2051,13 +2584,34 @@ def make_event_gru_fused_vmem_op(
                 constant_values=zero_m,
             )
         (
-            demb_128, ddw1w_5x8, ddw1b_8, ddw2w_5x8, ddw2b_8,
-            dwx, dwh, dbx_8, dbh_8, dwout,
+            demb_128,
+            ddw1w_5x8,
+            ddw1b_8,
+            ddw2w_5x8,
+            ddw2b_8,
+            dwx,
+            dwh,
+            dbx_8,
+            dbh_8,
+            dwout,
         ) = _fused_event_gru_bwd_pallas(
-            ev_bt_128, lens_128, h_all_tb, d_out_pad,
-            emb_128, dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8,
-            wx_m, wh_m, bx_8, bh_8, wout_m,
-            bt=bt, fp32_matmul=fp32_matmul, interpret=interpret,
+            ev_bt_128,
+            lens_128,
+            h_all_tb,
+            d_out_pad,
+            emb_128,
+            dw1_w_5x8,
+            dw1_b_8,
+            dw2_w_5x8,
+            dw2_b_8,
+            wx_m,
+            wh_m,
+            bx_8,
+            bh_8,
+            wout_m,
+            bt=bt,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
             lp_scheduler=lp_scheduler,
         )
         grads = (
@@ -2122,9 +2676,20 @@ def event_gru_fused_vmem(
     if save_cache:
         B = events_u32.shape[0]
         (
-            bt, _, ev_bt_128, lens_128, emb_128,
-            dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8,
-            wx_m, wh_m, bx_8, bh_8, wout_m,
+            bt,
+            _,
+            ev_bt_128,
+            lens_128,
+            emb_128,
+            dw1_w_5x8,
+            dw1_b_8,
+            dw2_w_5x8,
+            dw2_b_8,
+            wx_m,
+            wh_m,
+            bx_8,
+            bh_8,
+            wout_m,
         ) = _prep_fused_inputs(
             events_u32,
             event_lens,
@@ -2141,9 +2706,22 @@ def event_gru_fused_vmem(
             fp32_matmul=fp32_matmul,
         )
         out_pad, h_all_tb = _fused_event_gru_fwd_pallas(
-            ev_bt_128, lens_128, emb_128, dw1_w_5x8, dw1_b_8, dw2_w_5x8, dw2_b_8,
-            wx_m, wh_m, bx_8, bh_8, wout_m,
-            bt=bt, emit_h_all=True, fp32_matmul=fp32_matmul, interpret=interpret,
+            ev_bt_128,
+            lens_128,
+            emb_128,
+            dw1_w_5x8,
+            dw1_b_8,
+            dw2_w_5x8,
+            dw2_b_8,
+            wx_m,
+            wh_m,
+            bx_8,
+            bh_8,
+            wout_m,
+            bt=bt,
+            emit_h_all=True,
+            fp32_matmul=fp32_matmul,
+            interpret=interpret,
             lp_scheduler=lp_scheduler,
         )
         assert h_all_tb is not None

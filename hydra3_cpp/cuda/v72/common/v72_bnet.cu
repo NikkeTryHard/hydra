@@ -1362,9 +1362,96 @@ void gemm_dw_accum(
     );
 }
 
+constexpr int kBNetMaxDepth = 6;
+
+struct BNetCublasStreamGuard {
+    cublasHandle_t handle = nullptr;
+    cudaStream_t restore_stream = nullptr;
+    bool armed = false;
+
+    BNetCublasStreamGuard(
+        cublasHandle_t h,
+        cudaStream_t cap_stream,
+        cudaStream_t orig_stream,
+        const char* msg
+    )
+        : handle(h), restore_stream(orig_stream) {
+        ck_b(cublasSetStream(handle, cap_stream), msg);
+        armed = true;
+    }
+
+    BNetCublasStreamGuard(const BNetCublasStreamGuard&) = delete;
+    BNetCublasStreamGuard& operator=(const BNetCublasStreamGuard&) = delete;
+
+    void restore(const char* msg) {
+        if (armed) {
+            armed = false;
+            ck_b(cublasSetStream(handle, restore_stream), msg);
+        }
+    }
+
+    ~BNetCublasStreamGuard() {
+        if (armed) {
+            (void)cublasSetStream(handle, restore_stream);
+        }
+    }
+};
+
+struct BNetGraphGuard {
+    cudaGraph_t graph = nullptr;
+
+    BNetGraphGuard() = default;
+    BNetGraphGuard(const BNetGraphGuard&) = delete;
+    BNetGraphGuard& operator=(const BNetGraphGuard&) = delete;
+
+    ~BNetGraphGuard() {
+        if (graph != nullptr) {
+            (void)cudaGraphDestroy(graph);
+        }
+    }
+};
+
+struct BNetCaptureGuard {
+    cudaStream_t stream = nullptr;
+    bool active = false;
+
+    BNetCaptureGuard(cudaStream_t s, const char* msg) : stream(s) {
+        ck_c(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), msg);
+        active = true;
+    }
+
+    BNetCaptureGuard(const BNetCaptureGuard&) = delete;
+    BNetCaptureGuard& operator=(const BNetCaptureGuard&) = delete;
+
+    cudaGraph_t end(const char* msg) {
+        cudaGraph_t g = nullptr;
+        active = false;
+        ck_c(cudaStreamEndCapture(stream, &g), msg);
+        return g;
+    }
+
+    ~BNetCaptureGuard() {
+        if (active) {
+            cudaGraph_t abandoned = nullptr;
+            if (cudaStreamEndCapture(stream, &abandoned) == cudaSuccess && abandoned != nullptr) {
+                (void)cudaGraphDestroy(abandoned);
+            }
+        }
+    }
+};
+
+void validate_bnet_config(const BNetV72Config& c) {
+    if (c.depth < 1 || c.depth > kBNetMaxDepth) {
+        throw std::invalid_argument(
+            "BNetV72Config depth must be in [1, 6], got " + std::to_string(c.depth)
+        );
+    }
+}
+
 }  // namespace
 
 void BNetV72Params::allocate_and_init(const BNetV72Config& c, U64 seed) {
+    validate_bnet_config(c);
     free_all();
     cfg = c;
     const Sz D = static_cast<Sz>(c.width);
@@ -1607,6 +1694,7 @@ void BNetV72Params::load_safetensors(const std::string& path) {
 }
 
 void BNetV72Workspace::allocate(const BNetV72Config& c, int max_b) {
+    validate_bnet_config(c);
     free_all();
     cfg = c;
     max_batch = max_b;
@@ -1667,7 +1755,10 @@ void BNetV72Workspace::allocate(const BNetV72Config& c, int max_b) {
     const Sz o_sl = res(B * 16U, 4U);
     const Sz o_dbl = res(R * 16U, 4U);
     const Sz o_dxc = res(R * D, 2U);
-    const Sz o_dtd = res(R * D, 2U);
+    // d_tmp_d is aliased for [B, 34, kBNetSfRank] BF16 during seat-face backward (V72-9).
+    const Sz o_dtd =
+        res(B * std::max<Sz>(static_cast<Sz>(kBNetBlocks) * D, 34U * static_cast<Sz>(kBNetSfRank)),
+            2U);
     const Sz o_dqkv = res(R * 3U * D, 2U);
     const Sz o_dgu = res(R * 2U * F, 2U);
     const Sz o_dfa = res(R * F, 2U);
@@ -2108,179 +2199,198 @@ void v72_bnet_sample_worlds(
         const unsigned int blk_kh = static_cast<unsigned int>((K * H + 3) / 4);
 
         cudaStream_t cs = ws.capture_stream;
-        ck_b(cublasSetStream(ws.cublas, cs), "bnet cap cublas stream");
-        ck_c(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), "bnet begin cap");
+        BNetCublasStreamGuard cublas_guard(ws.cublas, cs, stream, "bnet cap cublas stream");
+        BNetGraphGuard graph_guard;
+        {
+            BNetCaptureGuard cap_guard(cs, "bnet begin cap");
 
-        // 1. Project detached enc_final ONCE (B_cond = 1 if broadcast, else K) & init step_ctx
-        v72_bnet_pool_enc_kernel<<<static_cast<unsigned int>((ne + 255U) / 256U), 256U, 0U, cs>>>(
-            {in.enc_final_bf16, ws.enc_mean_bf16, b_cond, p.cfg.enc_width, 0.0F, 0ULL}
-        );
-        gemm_fwd(
-            ws.cublas,
-            b_cond,
-            D,
-            p.cfg.enc_width,
-            ws.enc_mean_bf16,
-            p.weight_bf16 + p.o_enc_proj,
-            ws.cond_bf16
-        );
-        v72_bnet_init_sample_ctx_kernel<<<blk_ctx, 256U, 0U, cs>>>(
-            in.row_sums_4,
-            ws.sample_rem_row,
-            ws.step_ctx_bf16,
-            K,
-            in.broadcast_single_state
-        );
-        const float* sf_res_sample = nullptr;
-        if (p.cfg.enable_seat_face_res) {
-            const Sz n_sf = static_cast<Sz>(b_cond) * 38U * static_cast<Sz>(p.cfg.enc_width);
-            v72_bnet_sf_gather_kernel<<<
-                static_cast<unsigned int>((n_sf + 255U) / 256U),
+            // 1. Project detached enc_final ONCE (B_cond = 1 if broadcast, else K) & init step_ctx
+            v72_bnet_pool_enc_kernel<<<
+                static_cast<unsigned int>((ne + 255U) / 256U),
                 256U,
                 0U,
-                cs>>>(
-                {in.enc_final_bf16,
-                 ws.sf_zones_bf16,
-                 ws.sf_tiles_bf16,
-                 b_cond,
-                 p.cfg.enc_width,
-                 0.0F,
-                 0ULL}
-            );
-            gemm_fwd_f32(
-                ws.cublas,
-                b_cond * 4,
-                kBNetSfRank,
-                p.cfg.enc_width,
-                ws.sf_zones_bf16,
-                p.weight_bf16 + p.o_sf_ws,
-                ws.sf_seat_p
-            );
-            gemm_fwd_f32(
-                ws.cublas,
-                b_cond * 34,
-                kBNetSfRank,
-                p.cfg.enc_width,
-                ws.sf_tiles_bf16,
-                p.weight_bf16 + p.o_sf_wt,
-                ws.sf_tile_p
-            );
-            const unsigned int blk_sff = static_cast<unsigned int>((b_cond * 148 + 255) / 256);
-            v72_bnet_sf_bilinear_fwd_kernel<<<blk_sff, 256U, 0U, cs>>>(
-                {ws.sf_seat_p, ws.sf_tile_p, p.master_f32 + p.o_sf_bred, ws.sf_res_4x37, b_cond}
-            );
-            sf_res_sample = ws.sf_res_4x37;
-        }
-
-        // 2. 12 KV-cached Autoregressive Suit-Block Steps with fused Add+RMSNorm epilogues
-        for (int s = 0; s < kBNetBlocks; ++s) {
+                cs>>>({in.enc_final_bf16, ws.enc_mean_bf16, b_cond, p.cfg.enc_width, 0.0F, 0ULL});
             gemm_fwd(
                 ws.cublas,
-                K,
+                b_cond,
                 D,
-                152,
+                p.cfg.enc_width,
+                ws.enc_mean_bf16,
+                p.weight_bf16 + p.o_enc_proj,
+                ws.cond_bf16
+            );
+            v72_bnet_init_sample_ctx_kernel<<<blk_ctx, 256U, 0U, cs>>>(
+                in.row_sums_4,
+                ws.sample_rem_row,
                 ws.step_ctx_bf16,
-                p.weight_bf16 + p.o_ctx_proj,
-                ws.d_tmp_d
+                K,
+                in.broadcast_single_state
             );
-            // Fused combine_tok + layer-0 pre-attn RMSNorm (4 warps/CTA -> full 48-SM occupancy)
-            v72_bnet_combine_rmsnorm_fwd_kernel<<<blk_rms, 128U, 0U, cs>>>(
-                {ws.cond_bf16,
-                 ws.d_tmp_d,
-                 p.weight_bf16 + p.o_blk_pos + static_cast<Sz>(s) * static_cast<Sz>(D),
-                 p.weight_bf16 + p.o_ln1_g[0],
-                 ws.step_tok_bf16,
-                 ws.ln1_out[0],
-                 K,
-                 D,
-                 p.cfg.rms_eps,
-                 in.broadcast_single_state}
-            );
+            const float* sf_res_sample = nullptr;
+            if (p.cfg.enable_seat_face_res) {
+                const Sz n_sf = static_cast<Sz>(b_cond) * 38U * static_cast<Sz>(p.cfg.enc_width);
+                v72_bnet_sf_gather_kernel<<<
+                    static_cast<unsigned int>((n_sf + 255U) / 256U),
+                    256U,
+                    0U,
+                    cs>>>(
+                    {in.enc_final_bf16,
+                     ws.sf_zones_bf16,
+                     ws.sf_tiles_bf16,
+                     b_cond,
+                     p.cfg.enc_width,
+                     0.0F,
+                     0ULL}
+                );
+                gemm_fwd_f32(
+                    ws.cublas,
+                    b_cond * 4,
+                    kBNetSfRank,
+                    p.cfg.enc_width,
+                    ws.sf_zones_bf16,
+                    p.weight_bf16 + p.o_sf_ws,
+                    ws.sf_seat_p
+                );
+                gemm_fwd_f32(
+                    ws.cublas,
+                    b_cond * 34,
+                    kBNetSfRank,
+                    p.cfg.enc_width,
+                    ws.sf_tiles_bf16,
+                    p.weight_bf16 + p.o_sf_wt,
+                    ws.sf_tile_p
+                );
+                const unsigned int blk_sff = static_cast<unsigned int>((b_cond * 148 + 255) / 256);
+                v72_bnet_sf_bilinear_fwd_kernel<<<blk_sff, 256U, 0U, cs>>>(
+                    {ws.sf_seat_p, ws.sf_tile_p, p.master_f32 + p.o_sf_bred, ws.sf_res_4x37, b_cond}
+                );
+                sf_res_sample = ws.sf_res_4x37;
+            }
 
-            for (int l = 0; l < p.cfg.depth; ++l) {
-                gemm_fwd(
-                    ws.cublas,
-                    K,
-                    3 * D,
-                    D,
-                    ws.ln1_out[l],
-                    p.weight_bf16 + p.o_wqkv[l],
-                    ws.qkv[l]
-                );
-                v72_bnet_step_attn_kernel<<<blk_kh, 128U, 0U, cs>>>(
-                    {ws.qkv[l], ws.kv_cache_k[l], ws.kv_cache_v[l], ws.attn_out[l], K, D, H, s}
-                );
-                gemm_fwd(ws.cublas, K, D, D, ws.attn_out[l], p.weight_bf16 + p.o_wo[l], ws.d_tmp_d);
-                // Fused residual-add + pre-FFN RMSNorm
-                v72_bnet_add_rmsnorm_fwd_kernel<<<blk_rms, 128U, 0U, cs>>>(
-                    {ws.step_tok_bf16,
-                     ws.d_tmp_d,
-                     p.weight_bf16 + p.o_ln2_g[l],
-                     ws.ln2_out[l],
-                     K,
-                     D,
-                     p.cfg.rms_eps}
-                );
-
-                gemm_fwd(
-                    ws.cublas,
-                    K,
-                    2 * F,
-                    D,
-                    ws.ln2_out[l],
-                    p.weight_bf16 + p.o_wup[l],
-                    ws.ffn_gu[l]
-                );
-                launch_v72_swiglu_fwd({K, F}, {ws.ffn_gu[l], ws.ffn_act[l], nullptr, nullptr}, cs);
+            // 2. 12 KV-cached Autoregressive Suit-Block Steps with fused Add+RMSNorm epilogues
+            for (int s = 0; s < kBNetBlocks; ++s) {
                 gemm_fwd(
                     ws.cublas,
                     K,
                     D,
-                    F,
-                    ws.ffn_act[l],
-                    p.weight_bf16 + p.o_wdown[l],
+                    152,
+                    ws.step_ctx_bf16,
+                    p.weight_bf16 + p.o_ctx_proj,
                     ws.d_tmp_d
                 );
-                // Fused residual-add + next-layer pre-attn RMSNorm (or final RMSNorm on last layer!)
-                const Bf16* next_gamma = (l + 1 < p.cfg.depth) ? (p.weight_bf16 + p.o_ln1_g[l + 1])
-                                                               : (p.weight_bf16 + p.o_lnf_g);
-                Bf16* next_norm = (l + 1 < p.cfg.depth) ? ws.ln1_out[l + 1] : ws.x_final;
-                v72_bnet_add_rmsnorm_fwd_kernel<<<blk_rms, 128U, 0U, cs>>>(
-                    {ws.step_tok_bf16, ws.d_tmp_d, next_gamma, next_norm, K, D, p.cfg.rms_eps}
+                // Fused combine_tok + layer-0 pre-attn RMSNorm (4 warps/CTA -> full 48-SM occupancy)
+                v72_bnet_combine_rmsnorm_fwd_kernel<<<blk_rms, 128U, 0U, cs>>>(
+                    {ws.cond_bf16,
+                     ws.d_tmp_d,
+                     p.weight_bf16 + p.o_blk_pos + static_cast<Sz>(s) * static_cast<Sz>(D),
+                     p.weight_bf16 + p.o_ln1_g[0],
+                     ws.step_tok_bf16,
+                     ws.ln1_out[0],
+                     K,
+                     D,
+                     p.cfg.rms_eps,
+                     in.broadcast_single_state}
+                );
+
+                for (int l = 0; l < p.cfg.depth; ++l) {
+                    gemm_fwd(
+                        ws.cublas,
+                        K,
+                        3 * D,
+                        D,
+                        ws.ln1_out[l],
+                        p.weight_bf16 + p.o_wqkv[l],
+                        ws.qkv[l]
+                    );
+                    v72_bnet_step_attn_kernel<<<blk_kh, 128U, 0U, cs>>>(
+                        {ws.qkv[l], ws.kv_cache_k[l], ws.kv_cache_v[l], ws.attn_out[l], K, D, H, s}
+                    );
+                    gemm_fwd(
+                        ws.cublas,
+                        K,
+                        D,
+                        D,
+                        ws.attn_out[l],
+                        p.weight_bf16 + p.o_wo[l],
+                        ws.d_tmp_d
+                    );
+                    // Fused residual-add + pre-FFN RMSNorm
+                    v72_bnet_add_rmsnorm_fwd_kernel<<<blk_rms, 128U, 0U, cs>>>(
+                        {ws.step_tok_bf16,
+                         ws.d_tmp_d,
+                         p.weight_bf16 + p.o_ln2_g[l],
+                         ws.ln2_out[l],
+                         K,
+                         D,
+                         p.cfg.rms_eps}
+                    );
+
+                    gemm_fwd(
+                        ws.cublas,
+                        K,
+                        2 * F,
+                        D,
+                        ws.ln2_out[l],
+                        p.weight_bf16 + p.o_wup[l],
+                        ws.ffn_gu[l]
+                    );
+                    launch_v72_swiglu_fwd(
+                        {K, F},
+                        {ws.ffn_gu[l], ws.ffn_act[l], nullptr, nullptr},
+                        cs
+                    );
+                    gemm_fwd(
+                        ws.cublas,
+                        K,
+                        D,
+                        F,
+                        ws.ffn_act[l],
+                        p.weight_bf16 + p.o_wdown[l],
+                        ws.d_tmp_d
+                    );
+                    // Fused residual-add + next-layer pre-attn RMSNorm (or final RMSNorm on last layer!)
+                    const Bf16* next_gamma = (l + 1 < p.cfg.depth)
+                        ? (p.weight_bf16 + p.o_ln1_g[l + 1])
+                        : (p.weight_bf16 + p.o_lnf_g);
+                    Bf16* next_norm = (l + 1 < p.cfg.depth) ? ws.ln1_out[l + 1] : ws.x_final;
+                    v72_bnet_add_rmsnorm_fwd_kernel<<<blk_rms, 128U, 0U, cs>>>(
+                        {ws.step_tok_bf16, ws.d_tmp_d, next_gamma, next_norm, K, D, p.cfg.rms_eps}
+                    );
+                }
+
+                gemm_fwd_f32(
+                    ws.cublas,
+                    K,
+                    16,
+                    D,
+                    ws.x_final,
+                    p.weight_bf16 + p.o_wout,
+                    ws.step_logits16
+                );
+                v72_bnet_sample_block_kernel<<<blk_k32, 32U, 0U, cs>>>(
+                    {ws.step_logits16,
+                     p.master_f32 + p.o_bout,
+                     sf_res_sample,
+                     in.col_sums_37,
+                     in.forbid_4x37_opt,
+                     ws.step_ctx_bf16,
+                     ws.sample_rem_row,
+                     in.worlds_out_4x37,
+                     ws.d_sample_inv_temp,
+                     ws.d_sample_seed,
+                     K,
+                     s,
+                     in.broadcast_single_state}
                 );
             }
 
-            gemm_fwd_f32(
-                ws.cublas,
-                K,
-                16,
-                D,
-                ws.x_final,
-                p.weight_bf16 + p.o_wout,
-                ws.step_logits16
-            );
-            v72_bnet_sample_block_kernel<<<blk_k32, 32U, 0U, cs>>>(
-                {ws.step_logits16,
-                 p.master_f32 + p.o_bout,
-                 sf_res_sample,
-                 in.col_sums_37,
-                 in.forbid_4x37_opt,
-                 ws.step_ctx_bf16,
-                 ws.sample_rem_row,
-                 in.worlds_out_4x37,
-                 ws.d_sample_inv_temp,
-                 ws.d_sample_seed,
-                 K,
-                 s,
-                 in.broadcast_single_state}
-            );
+            graph_guard.graph = cap_guard.end("bnet end cap");
         }
-
-        cudaGraph_t graph = nullptr;
-        ck_c(cudaStreamEndCapture(cs, &graph), "bnet end cap");
-        ck_c(cudaGraphInstantiate(&ws.sample_graph_exec, graph, 0ULL), "bnet graph inst");
-        (void)cudaGraphDestroy(graph);
-        ck_b(cublasSetStream(ws.cublas, stream), "bnet restore cublas stream");
+        ck_c(
+            cudaGraphInstantiate(&ws.sample_graph_exec, graph_guard.graph, 0ULL),
+            "bnet graph inst"
+        );
+        cublas_guard.restore("bnet restore cublas stream");
 
         ws.cg_params_ptr = p.weight_bf16;
         ws.cg_enc_ptr = in.enc_final_bf16;

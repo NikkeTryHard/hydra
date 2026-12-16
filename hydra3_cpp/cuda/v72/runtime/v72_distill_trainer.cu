@@ -23,23 +23,20 @@
 #include "mahcu/tables_io.hpp"
 #include "mahcu/token_wire_v71.hpp"
 #include "mahcu/wall.hpp"
+#include "v72_distill_detail.cuh"
+#include "v72_rl_common.cuh"
 
 namespace hydra3::v72 {
 namespace {
 
 using Bf16 = __nv_bfloat16;
+using detail::ck;
 using Sz = std::size_t;
 using U32 = std::uint32_t;
 using U64 = std::uint64_t;
 
 constexpr U32 kFullMask = 0xFFFFFFFFU;
 constexpr int kMaxActV71 = 125;
-
-void ck(cudaError_t err, const char* msg) {
-    if (err != cudaSuccess) {
-        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
-    }
-}
 
 // 1 warp per game: scans [B, 125, 16] dense i8 descriptors (illegal rows have row[0] == -1),
 // reserves contiguous slice via atomicAdd(d_tc2[0], lc), tracks max_evlen in d_tc2[1].
@@ -296,27 +293,6 @@ __global__ void __launch_bounds__(256, 4) v72_sample_teacher_action_kernel(Disti
         static_cast<std::int32_t>(static_cast<std::uint8_t>(a.compact_desc[row_off]));
 }
 
-V72ModelConfig make_model_cfg(const V72DistillConfig& d) {
-    V72ModelConfig c = v72_distill_config_from_name(d.arch);
-    c.enable_event_gru = c.enable_event_gru && d.enable_event_gru;
-    c.enable_graph_bias = c.enable_graph_bias && d.enable_graph_bias;
-    c.enable_attn_res = c.enable_attn_res && d.enable_attn_res;
-    return c;
-}
-
-float cosine_lr(float base_lr, float min_ratio, int step, int warmup, int total) noexcept {
-    if (step <= warmup && warmup > 0) {
-        return base_lr * (static_cast<float>(step) / static_cast<float>(warmup));
-    }
-    const int decay_steps = std::max(1, total - warmup);
-    const float t = std::min(
-        1.0F,
-        static_cast<float>(std::max(0, step - warmup)) / static_cast<float>(decay_steps)
-    );
-    const float c = 0.5F * (1.0F + std::cos(3.1415926535F * t));
-    return base_lr * (min_ratio + (1.0F - min_ratio) * c);
-}
-
 struct DistillBuffers {
     std::uint16_t* tok71_bf16 = nullptr;
     float* tok71_f32 = nullptr;
@@ -348,6 +324,10 @@ struct DistillBuffers {
     float* h_gnorm_pinned = nullptr;
     U32* h_nf_pinned = nullptr;
     U32 cap_cands = 0U;
+
+    DistillBuffers() = default;
+    DistillBuffers(const DistillBuffers&) = delete;
+    DistillBuffers& operator=(const DistillBuffers&) = delete;
 
     void allocate(int B, bool want_priv) {
         const Sz b = static_cast<Sz>(B);
@@ -505,7 +485,7 @@ V72DistillSummary run_v72_stage1_distill(const V72DistillConfig& cfg) {
     }
 
     // 3. Allocate v7.2 student model, workspace, optimizer
-    const V72ModelConfig mcfg = make_model_cfg(cfg);
+    const V72ModelConfig mcfg = detail::make_v72_distill_model_cfg(cfg);
     V72ModelParams student;
     student.allocate_and_init(mcfg, cfg.seed + 101ULL, true);
     if (!cfg.resume_ckpt.empty()) {
@@ -518,8 +498,11 @@ V72DistillSummary run_v72_stage1_distill(const V72DistillConfig& cfg) {
 
     DistillBuffers buf;
     buf.allocate(B, mcfg.is_priv_qcritic);
-    cudaStream_t stream = nullptr;
-    ck(cudaStreamCreate(&stream), "distill stream");
+    detail::ScopedCudaStream stream_guard;
+    stream_guard.create("distill stream");
+    const cudaStream_t stream = stream_guard.get();
+    // Synchronize the active stream before destroying stream_guard and freeing pinned host buffers.
+    detail::ScopedStreamSyncGuard stream_sync_guard(stream);
 
     U64 reset_epoch = 1ULL;
     auto next_epoch_seed = [&]() noexcept -> U64 {
@@ -796,9 +779,20 @@ V72DistillSummary run_v72_stage1_distill(const V72DistillConfig& cfg) {
         }
 
         V72OptConfig ocfg{};
-        ocfg.lr_muon = cosine_lr(cfg.lr_muon, cfg.min_lr_ratio, step, cfg.warmup_steps, cfg.steps);
-        ocfg.lr_adamw =
-            cosine_lr(cfg.lr_adamw, cfg.min_lr_ratio, step, cfg.warmup_steps, cfg.steps);
+        ocfg.lr_muon = detail::rl_scheduled_lr(
+            cfg.lr_muon,
+            cfg.min_lr_ratio,
+            step,
+            cfg.warmup_steps,
+            cfg.steps
+        );
+        ocfg.lr_adamw = detail::rl_scheduled_lr(
+            cfg.lr_adamw,
+            cfg.min_lr_ratio,
+            step,
+            cfg.warmup_steps,
+            cfg.steps
+        );
         ocfg.max_grad_norm = cfg.max_grad_norm;
         ocfg.bf16_ns = cfg.bf16_ns;
         ocfg.step_idx = step;
@@ -895,8 +889,53 @@ V72DistillSummary run_v72_stage1_distill(const V72DistillConfig& cfg) {
     ck(cudaStreamSynchronize(stream), "sync end");
     student.save_safetensors(cfg.out_dir + "/latest.safetensors", false);
     student.save_safetensors(cfg.out_dir + "/latest.ema.safetensors", true);
-    (void)cudaStreamDestroy(stream);
     return summary;
 }
+
+namespace detail {
+
+V72ModelConfig make_v72_distill_model_cfg(const V72DistillConfig& d) {
+    V72ModelConfig c = v72_distill_config_from_name(d.arch);
+    c.enable_event_gru = c.enable_event_gru && d.enable_event_gru;
+    c.enable_graph_bias = c.enable_graph_bias && d.enable_graph_bias;
+    c.enable_attn_res = c.enable_attn_res && d.enable_attn_res;
+    return c;
+}
+
+void launch_v72_distill_bf16_u16_to_f32(
+    const std::uint16_t* src_u16,
+    float* dst_f32,
+    std::size_t numel,
+    cudaStream_t stream
+) {
+    if (numel == 0U) {
+        return;
+    }
+    v72_bf16_u16_to_f32_kernel<<<
+        static_cast<unsigned int>(((numel + 7U) / 8U + 255U) / 256U),
+        256U,
+        0U,
+        stream>>>(src_u16, dst_f32, numel);
+    ck(cudaGetLastError(), "v72_bf16_u16_to_f32");
+}
+
+void launch_v72_distill_teacher_v71_soft_rank4(
+    const float* teacher_val4c,
+    float* rank4_soft_out,
+    int games,
+    cudaStream_t stream
+) {
+    if (games <= 0) {
+        return;
+    }
+    v72_teacher_v71_soft_rank4_kernel<<<
+        static_cast<unsigned int>((games + 255) / 256),
+        256U,
+        0U,
+        stream>>>(teacher_val4c, rank4_soft_out, games);
+    ck(cudaGetLastError(), "v72_teacher_v71_soft_rank4");
+}
+
+}  // namespace detail
 
 }  // namespace hydra3::v72

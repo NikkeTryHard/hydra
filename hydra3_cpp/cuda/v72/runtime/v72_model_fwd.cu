@@ -356,10 +356,9 @@ __global__ void __launch_bounds__(256, 4) v72_b1_gather_tokens_kernel(
         zones_out[(b * 4U + static_cast<Sz>(slot)) * w + col] =
             encoded[(b * 39U + static_cast<Sz>(tok)) * w + col];
     } else {
-        constexpr int kRedFace[3] = {4, 13, 22};
         const Sz rslot = static_cast<Sz>(slot - 4);
-        red5_out[(rslot * bu + b) * w + col] =
-            encoded[(b * 39U + static_cast<Sz>(kRedFace[rslot])) * w + col];
+        const Sz red_face = 4U + 9U * rslot;
+        red5_out[(rslot * bu + b) * w + col] = encoded[(b * 39U + red_face) * w + col];
     }
 }
 
@@ -596,7 +595,7 @@ void v72_model_forward(
             Bf16* ffn_gu_c = ws.ffn_gu[ls] + ar0 * 2U * fu;
             Bf16* ffn_act_c = ws.ffn_act[ls] + ar0 * fu;
 
-            // --- Attention Sub-layer ---
+            // Attention Sub-layer
             const int lp_pass = cfg.loop_pass_for_exec(l);
             const Bf16* loop_emb_ptr =
                 (lp_pass >= 1 && ((l - cfg.rec_core_start) % cfg.rec_core_len) == 0)
@@ -799,7 +798,7 @@ void v72_model_forward(
                 );
             }
 
-            // --- FFN Sub-layer (SwiGLU) ---
+            // FFN Sub-layer (SwiGLU)
             bool fused_ffn_ar = false;
             if (use_sm120 && cfg.enable_attn_res) {
                 int slots[kV72MaxAttnResSources]{};
@@ -1323,7 +1322,7 @@ void v72_model_forward(
             params.bf16.w_b1_seat,
             ws.b1_seat_p
         );
-        // Temporary [B*34, 128] and [B*3, 128] in d_tile_prim_f32 (plenty of space: B*34*W >= B*37*128)
+        // Temporary [B*34, 128] and [B*3, 128] in d_tile_prim_f32 (sized >= max(B*34*W, B*37*128))
         float* b1_t34 = ws.d_tile_prim_f32;
         float* b1_t3 = ws.d_tile_prim_f32 + static_cast<Sz>(B) * 34U * kV72BeliefRank;
         detail::gemm_fwd_bf16_to_f32(

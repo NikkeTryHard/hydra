@@ -29,9 +29,7 @@ inline constexpr std::uint8_t kAllLastWinRon = 1U;  // Ron: self += W+300b+1000K
 inline constexpr std::uint8_t kAllLastWinTsumo = 2U;  // Tsumo split using win_delta_pts=basic_pts
 inline constexpr std::uint8_t kAllLastNoSeat = 255U;  // sentinel: no opponent seat / fallback
 
-// ============================================================================
 // 1. VRPO / Q-Boosting (arXiv:2605.19235, Expected SARSA(lambda) + 4-Rank Q)
-// ============================================================================
 namespace kernels {
 
 struct V71VrpoAdvConfig {
@@ -168,9 +166,7 @@ void launch_v71_vrpo_blend_adv(
     cudaStream_t stream = nullptr
 );
 
-// ============================================================================
 // 3. Eval-Only GPU-Batched 1-Ply piKL Reranker & Exact MahCu All-Last pMCPA
-// ============================================================================
 struct V71PiklRerankConfig {
     int batch = 0;
     int cand_cap = 0;
@@ -260,9 +256,7 @@ void launch_v71_belief_bregman_project(
 
 }  // namespace kernels
 
-// ============================================================================
 // 2. Style Specialists, Main Exploiters & HBR-PSRO(k)-deltaT (`ppo_exploiters.cpp`)
-// ============================================================================
 enum class ExploiterRole : std::uint8_t {
     MainExploiter = 0,
     StyleMenzen = 1,

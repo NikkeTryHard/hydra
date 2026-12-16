@@ -374,7 +374,7 @@ Gh200LtPlan build_heuristic_plan(
     return p;
 }
 
-void autotune_plan_algo(
+bool autotune_plan_algo(
     const V72ModelWorkspace& ws,
     const Gh200LtKey& key,
     cublasOperation_t op_a,
@@ -384,20 +384,20 @@ void autotune_plan_algo(
     cudaStream_t stream,
     Gh200LtPlan& p
 ) {
-    p.autotuned = true;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
-        return;
+        return false;
     }
+    p.autotuned = true;
 
     const Gh200DeviceSig sig = query_dev_sig(key.dev);
     if (try_load_cached_algo(ws, sig, key, p)) {
-        return;
+        return true;
     }
 
     cublasLtMatmulPreference_t pref = nullptr;
     if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
-        return;
+        return true;
     }
     (void)cublasLtMatmulPreferenceSetAttribute(
         pref,
@@ -423,7 +423,7 @@ void autotune_plan_algo(
     );
     (void)cublasLtMatmulPreferenceDestroy(pref);
     if (hst != CUBLAS_STATUS_SUCCESS || returned <= 1) {
-        return;
+        return true;
     }
 
     const std::uint64_t a_cols = static_cast<std::uint64_t>(op_a == CUBLAS_OP_N ? key.k : key.m);
@@ -438,7 +438,7 @@ void autotune_plan_algo(
     void* d_buf = nullptr;
     if (cudaMalloc(&d_buf, total_bytes) != cudaSuccess || d_buf == nullptr) {
         (void)cudaGetLastError();
-        return;
+        return true;
     }
     // 64 MiB L2-eviction scrub buffer (>50 MB GH200 L2) so candidates are scored on true cold L2.
     constexpr std::size_t kScrubBytes = std::size_t{64U} << 20U;
@@ -511,6 +511,10 @@ void autotune_plan_algo(
                     kScrubU4,
                     static_cast<std::uint32_t>(i * 31 + it + 1)
                 );
+                if (cudaGetLastError() != cudaSuccess) {
+                    ok = false;
+                    break;
+                }
             }
             (void)cudaEventRecord(e0, stream);
             if (cublasLtMatmul(
@@ -563,6 +567,7 @@ void autotune_plan_algo(
         (void)cudaFree(d_scrub);
     }
     (void)cudaFree(d_buf);
+    return true;
 }
 
 }  // namespace
@@ -634,27 +639,33 @@ void lt_gemm_bf16_gh200(
         tl_it = tl_cache.emplace(key, plan).first;
     }
     Gh200LtPlan& plan = tl_it->second;
-    if (plan.eligible && !plan.autotuned && ++plan.calls >= 12) {
-        auto& reg = registry();
-        bool already = false;
-        {
-            std::lock_guard<std::mutex> lk(reg.mu);
-            const auto it = reg.plans.find(key);
-            if (it != reg.plans.end() && it->second.autotuned) {
-                plan.algo = it->second.algo;
-                plan.has_algo = it->second.has_algo;
-                plan.autotuned = true;
-                already = true;
-            }
+    if (plan.eligible && !plan.autotuned) {
+        if (plan.calls < 12) {
+            ++plan.calls;
         }
-        if (!already) {
-            autotune_plan_algo(ws, key, op_a, op_b, type_c, beta, stream, plan);
-            std::lock_guard<std::mutex> lk(reg.mu);
-            auto it = reg.plans.find(key);
-            if (it != reg.plans.end()) {
-                it->second.algo = plan.algo;
-                it->second.has_algo = plan.has_algo;
-                it->second.autotuned = true;
+        if (plan.calls >= 12) {
+            auto& reg = registry();
+            bool already = false;
+            {
+                std::lock_guard<std::mutex> lk(reg.mu);
+                const auto it = reg.plans.find(key);
+                if (it != reg.plans.end() && it->second.autotuned) {
+                    plan.algo = it->second.algo;
+                    plan.has_algo = it->second.has_algo;
+                    plan.autotuned = true;
+                    already = true;
+                }
+            }
+            if (!already) {
+                if (autotune_plan_algo(ws, key, op_a, op_b, type_c, beta, stream, plan)) {
+                    std::lock_guard<std::mutex> lk(reg.mu);
+                    auto it = reg.plans.find(key);
+                    if (it != reg.plans.end()) {
+                        it->second.algo = plan.algo;
+                        it->second.has_algo = plan.has_algo;
+                        it->second.autotuned = true;
+                    }
+                }
             }
         }
     }

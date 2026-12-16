@@ -17,6 +17,7 @@ DEFAULT_PATTERNS = [
     "fast_round_reset_kernel",
 ]
 ARCH_RE = re.compile(r"arch\s*=\s*([^,\s]+)")
+ARCH_PAT_RE = re.compile(r"^(sm_\d+[a-z]?):(.+)$")
 FUNC_RE = re.compile(r"Function\s+(.+):\s*$")
 RES_RE = re.compile(r"\b(REG|STACK|SHARED):(\d+)")
 
@@ -67,8 +68,8 @@ def main(argv: list[str]) -> int:
     check_archs = req or list(code_arches)
     matched = False
     for raw_pat in patterns:
-        if ":" in raw_pat:
-            a, pat = raw_pat.split(":", 1)
+        if arch_match := ARCH_PAT_RE.match(raw_pat):
+            a, pat = arch_match.group(1), arch_match.group(2)
             if a not in code_arches:
                 print(f"SKIP [{a}]: arch not built in {target} for '{pat}'")
                 continue

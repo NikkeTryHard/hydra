@@ -13,15 +13,14 @@ Verifies:
 from __future__ import annotations
 
 import os
+
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
-import math
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-
 from hydra3_tpu.config import (
     V72ModelConfig,
     V72RlConfig,
@@ -32,7 +31,6 @@ from hydra3_tpu.config import (
 from hydra3_tpu.model import (
     _b1_sinkhorn_fwd_impl,
     b1_cd1_fused_kl_loss,
-    b1_sinkhorn,
     edit_scorer_chosen_forward,
     edit_scorer_forward,
     forward_model,
@@ -47,7 +45,6 @@ from hydra3_tpu.optim import (
 from hydra3_tpu.rl_loss import (
     actor_minibatch_loss,
     compute_semimdp_gae,
-    privq_minibatch_loss,
     sample_gumbel_actions_dense_bk,
     segment_log_softmax,
 )
@@ -123,10 +120,15 @@ def test_real_cuda_checkpoint_load_and_forward() -> None:
     col_s = col_s * (109.0 / jnp.sum(col_s, axis=-1, keepdims=True))
 
     a_out = forward_model(
-        ap, actor_cfg, tok_pub,
-        events_u32=ev, event_lens=el,
-        desc_i8=jnp.asarray(desc), cand_game_id=jnp.asarray(gid),
-        cd1_row_sums=row_s, cd1_col_sums=col_s,
+        ap,
+        actor_cfg,
+        tok_pub,
+        events_u32=ev,
+        event_lens=el,
+        desc_i8=jnp.asarray(desc),
+        cand_game_id=jnp.asarray(gid),
+        cd1_row_sums=row_s,
+        cd1_col_sums=col_s,
     )
     assert a_out.encoded.shape == (B, 39, 384)
     assert a_out.action_logits.shape == (M,)
@@ -138,10 +140,16 @@ def test_real_cuda_checkpoint_load_and_forward() -> None:
 
     u4 = jnp.asarray(payoff_vector("arena"), dtype=jnp.float32)
     q_out = forward_model(
-        qp, privq_cfg, tok_priv,
-        events_u32=ev, event_lens=el,
-        desc_i8=jnp.asarray(desc), cand_game_id=jnp.asarray(gid),
-        u4=u4, skip_belief_heads=True, emit_regret_head=True,
+        qp,
+        privq_cfg,
+        tok_priv,
+        events_u32=ev,
+        event_lens=el,
+        desc_i8=jnp.asarray(desc),
+        cand_game_id=jnp.asarray(gid),
+        u4=u4,
+        skip_belief_heads=True,
+        emit_regret_head=True,
     )
     assert q_out.q_rank4_logits.shape == (M, 4)
     assert q_out.regret_logits.shape == (M,)
@@ -179,8 +187,12 @@ def test_b1_schur_vjp_finite_diff() -> None:
     g_unr = jax.grad(_unrolled_kl)(logits)
     max_abs = float(jnp.max(jnp.abs(g_unr - g_schur)))
     rel = float(jnp.linalg.norm(g_unr - g_schur) / jnp.linalg.norm(g_unr))
-    assert rel < 1e-6 and max_abs < 1e-5, f"B1 Schur VJP vs unrolled AD mismatch: rel={rel}, max_abs={max_abs}"
-    print(f"[PASS] B1_CD1 4x4 Schur VJP vs 60-iter unrolled AD: max_abs={max_abs:.2e}, rel={rel:.2e}")
+    assert rel < 1e-6 and max_abs < 1e-5, (
+        f"B1 Schur VJP vs unrolled AD mismatch: rel={rel}, max_abs={max_abs}"
+    )
+    print(
+        f"[PASS] B1_CD1 4x4 Schur VJP vs 60-iter unrolled AD: max_abs={max_abs:.2e}, rel={rel:.2e}"
+    )
 
 
 def test_coupled_dr_vrpo_gradient_exactness() -> None:
@@ -207,12 +219,16 @@ def test_coupled_dr_vrpo_gradient_exactness() -> None:
     def _pg_obj(z):
         logp, _ = segment_log_softmax(z, gid_j, B)
         valid = gid_j < B
-        v_exp = jax.ops.segment_sum(jnp.where(valid, p_old * q_priv, 0.0), gid_j, num_segments=B + 1)[:B]
+        v_exp = jax.ops.segment_sum(
+            jnp.where(valid, p_old * q_priv, 0.0), gid_j, num_segments=B + 1
+        )[:B]
         ratio = jnp.exp(jnp.clip(logp - old_lp, -20.0, 20.0))
         ratio_clip = jnp.clip(ratio, r_lo, r_hi)
         a_q = jnp.clip(q_priv - v_exp[jnp.minimum(gid_j, B - 1)], -adv_clip, adv_clip)
         h_q = jnp.minimum(ratio * a_q, ratio_clip * a_q)
-        sum_pold_hq = jax.ops.segment_sum(jnp.where(valid, p_old * h_q, 0.0), gid_j, num_segments=B + 1)[:B]
+        sum_pold_hq = jax.ops.segment_sum(
+            jnp.where(valid, p_old * h_q, 0.0), gid_j, num_segments=B + 1
+        )[:B]
         m_uc = jnp.minimum(ratio[ch_flat] * adv_td, ratio_clip[ch_flat] * adv_td)
         h_dapo = jnp.where(adv_td < 0.0, jnp.maximum(m_uc, dual_clip * adv_td), m_uc)
         return jnp.sum(-h_dapo + alpha_q * (h_q[ch_flat] - sum_pold_hq)) / float(B)
@@ -235,7 +251,9 @@ def test_coupled_dr_vrpo_gradient_exactness() -> None:
         k = int(ch_np[b] - b * L)
         m_uc_k = min(rho[k] * adv_np[b], rho_c[k] * adv_np[b])
         if adv_np[b] < 0.0:
-            i_dapo = float((m_uc_k >= dual_clip * adv_np[b]) and (rho[k] * adv_np[b] <= rho_c[k] * adv_np[b]))
+            i_dapo = float(
+                (m_uc_k >= dual_clip * adv_np[b]) and (rho[k] * adv_np[b] <= rho_c[k] * adv_np[b])
+            )
         else:
             i_dapo = float(rho[k] * adv_np[b] <= rho_c[k] * adv_np[b])
         g_lp[k] += alpha_q * i_q[k] * rho[k] * a_q_b[k] - i_dapo * rho[k] * adv_np[b]
@@ -248,16 +266,22 @@ def test_coupled_dr_vrpo_gradient_exactness() -> None:
     grad_cv_exp = np.zeros(M, dtype=np.float64)
     for k_idx in range(L):
         ch_k = jnp.asarray(offs + k_idx, dtype=jnp.int32)
-        def _cv_only(z):
+
+        def _cv_only(z, ch_k=ch_k):
             logp, _ = segment_log_softmax(z, gid_j, B)
             valid = gid_j < B
-            v_exp = jax.ops.segment_sum(jnp.where(valid, p_old * q_priv, 0.0), gid_j, num_segments=B + 1)[:B]
+            v_exp = jax.ops.segment_sum(
+                jnp.where(valid, p_old * q_priv, 0.0), gid_j, num_segments=B + 1
+            )[:B]
             ratio = jnp.exp(jnp.clip(logp - old_lp, -20.0, 20.0))
             ratio_clip = jnp.clip(ratio, r_lo, r_hi)
             a_q = jnp.clip(q_priv - v_exp[jnp.minimum(gid_j, B - 1)], -adv_clip, adv_clip)
             h_q = jnp.minimum(ratio * a_q, ratio_clip * a_q)
-            sum_pold_hq = jax.ops.segment_sum(jnp.where(valid, p_old * h_q, 0.0), gid_j, num_segments=B + 1)[:B]
+            sum_pold_hq = jax.ops.segment_sum(
+                jnp.where(valid, p_old * h_q, 0.0), gid_j, num_segments=B + 1
+            )[:B]
             return jnp.sum(alpha_q * (h_q[ch_k] - sum_pold_hq)) / float(B)
+
         gk = np.asarray(jax.grad(_cv_only)(logits))
         for b in range(B):
             grad_cv_exp[b * L : (b + 1) * L] += p_old_np[b * L + k_idx] * gk[b * L : (b + 1) * L]
@@ -273,35 +297,50 @@ def test_muon_simbav2_and_schedules() -> None:
     opt = init_opt_state(params, cfg)
     grads = jax.tree.map(lambda x: jnp.ones_like(x) * 0.01, params)
 
-    new_p, new_opt, om = optimizer_step(
+    new_p, _new_opt, om = optimizer_step(
         params, grads, opt, cfg, lr=jnp.float32(1e-4), region_b_wd=0.02, rl_cfg=rl_cfg
     )
     assert not bool(om.nonfinite)
     # Verify packed Region-B Cautious-AdamW is 100% BIT-EXACT (max_abs == 0.0) to per-tensor loop!
     slices_map = muon_slice_map(cfg)
     rng = np.random.default_rng(707)
-    r_grads = {k: jnp.asarray(rng.normal(0, 0.05, v.shape).astype(np.float32)) for k, v in params.items()}
+    r_grads = {
+        k: jnp.asarray(rng.normal(0, 0.05, v.shape).astype(np.float32)) for k, v in params.items()
+    }
     r_opt = opt._replace(
         step=jnp.int32(3),
-        adam_m={k: jnp.asarray(rng.normal(0, 0.02, v.shape).astype(np.float32)) for k, v in opt.adam_m.items()},
-        adam_v={k: jnp.asarray(rng.uniform(0.0, 0.01, v.shape).astype(np.float32)) for k, v in opt.adam_v.items()},
+        adam_m={
+            k: jnp.asarray(rng.normal(0, 0.02, v.shape).astype(np.float32))
+            for k, v in opt.adam_m.items()
+        },
+        adam_v={
+            k: jnp.asarray(rng.uniform(0.0, 0.01, v.shape).astype(np.float32))
+            for k, v in opt.adam_v.items()
+        },
     )
     np_p, np_opt, np_om = optimizer_step(
         params, r_grads, r_opt, cfg, lr=jnp.float32(1e-4), region_b_wd=0.03, rl_cfg=rl_cfg
     )
     clip_s = float(min(1.0, rl_cfg.max_grad_norm / max(float(np_om.grad_norm_total), 1e-12)))
     t_f = jnp.float32(4.0)
-    bc1_inv = 1.0 / (1.0 - (rl_cfg.adam_beta1 ** t_f))
-    bc2_inv = 1.0 / (1.0 - (rl_cfg.adam_beta2 ** t_f))
+    bc1_inv = 1.0 / (1.0 - (rl_cfg.adam_beta1**t_f))
+    bc2_inv = 1.0 / (1.0 - (rl_cfg.adam_beta2**t_f))
     rb_max_diff = 0.0
     for k, w in params.items():
         if k in slices_map:
             continue
         w_ref, m_ref, v_ref = _cautious_adamw_tensor(
-            w, r_grads[k] * clip_s, r_opt.adam_m[k], r_opt.adam_v[k],
-            lr=jnp.float32(1e-4), wd=0.03 if param_allows_wd(k) else 0.0,
-            beta1=rl_cfg.adam_beta1, beta2=rl_cfg.adam_beta2,
-            eps=rl_cfg.adam_eps, bc1_inv=bc1_inv, bc2_inv=bc2_inv,
+            w,
+            r_grads[k] * clip_s,
+            r_opt.adam_m[k],
+            r_opt.adam_v[k],
+            lr=jnp.float32(1e-4),
+            wd=0.03 if param_allows_wd(k) else 0.0,
+            beta1=rl_cfg.adam_beta1,
+            beta2=rl_cfg.adam_beta2,
+            eps=rl_cfg.adam_eps,
+            bc1_inv=bc1_inv,
+            bc2_inv=bc2_inv,
         )
         rb_max_diff = max(
             rb_max_diff,
@@ -410,7 +449,9 @@ def test_edit_scorer_dense_and_chosen_parity() -> None:
 
     z_rag = np.asarray(edit_scorer_forward(ap_sc, a_cfg, enc, desc_j, gid_j)[0])
     z_dns = np.asarray(
-        edit_scorer_forward(ap_sc, a_cfg, enc, desc_j, gid_j, cand_offsets=offs_j, legal_counts=lcs_j)[0]
+        edit_scorer_forward(
+            ap_sc, a_cfg, enc, desc_j, gid_j, cand_offsets=offs_j, legal_counts=lcs_j
+        )[0]
     )
     fwd_err = float(np.max(np.abs(z_rag[gid < B] - z_dns[gid < B])))
     assert fwd_err < 1e-4, f"Actor Dense EditScorer fwd mismatch: {fwd_err}"
@@ -434,14 +475,18 @@ def test_edit_scorer_dense_and_chosen_parity() -> None:
     ch_desc = desc_j[ch_flat]
 
     def _qloss_full(p, x):
-        qu, qrk4, _ = edit_scorer_forward(p, q_cfg, x, desc_j, gid_j, cand_offsets=offs_j, legal_counts=lcs_j)
+        qu, qrk4, _ = edit_scorer_forward(
+            p, q_cfg, x, desc_j, gid_j, cand_offsets=offs_j, legal_counts=lcs_j
+        )
         return jnp.sum(qu[ch_flat]) + jnp.sum(qrk4[ch_flat])
 
     def _qloss_ch(p, x):
         qu, qrk4, _ = edit_scorer_chosen_forward(p, q_cfg, x, ch_desc)
         return jnp.sum(qu) + jnp.sum(qrk4)
 
-    qu_f, qr_f, _ = edit_scorer_forward(qp_sc, q_cfg, enc, desc_j, gid_j, cand_offsets=offs_j, legal_counts=lcs_j)
+    qu_f, qr_f, _ = edit_scorer_forward(
+        qp_sc, q_cfg, enc, desc_j, gid_j, cand_offsets=offs_j, legal_counts=lcs_j
+    )
     qu_c, qr_c, _ = edit_scorer_chosen_forward(qp_sc, q_cfg, enc, ch_desc)
     qf_err = max(
         float(np.max(np.abs(np.asarray(qu_f[ch_flat]) - np.asarray(qu_c)))),
@@ -463,29 +508,48 @@ def test_edit_scorer_dense_and_chosen_parity() -> None:
     tok = jnp.asarray(rng.normal(0, 0.3, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
     ev = jnp.zeros((B, 72), dtype=jnp.uint32)
     el = jnp.zeros((B,), dtype=jnp.int32)
-    old_lp, _ = segment_log_softmax(jnp.asarray(rng.normal(0, 0.5, (TC,)).astype(np.float32)), gid_j, B)
-    ema_lp, _ = segment_log_softmax(jnp.asarray(rng.normal(0, 0.5, (TC,)).astype(np.float32)), gid_j, B)
+    old_lp, _ = segment_log_softmax(
+        jnp.asarray(rng.normal(0, 0.5, (TC,)).astype(np.float32)), gid_j, B
+    )
+    ema_lp, _ = segment_log_softmax(
+        jnp.asarray(rng.normal(0, 0.5, (TC,)).astype(np.float32)), gid_j, B
+    )
     q_priv = jnp.asarray(rng.normal(0, 0.4, (TC,)).astype(np.float32))
     adv_td = jnp.asarray(rng.normal(0, 1.0, (B,)).astype(np.float32))
-    kw = dict(
-        tokens_bf16=tok, events_u32=ev, event_lens=el, desc_i8=desc_j, cand_game_id=gid_j,
-        legal_counts=lcs_j, chosen_flat=ch_flat, old_logp=old_lp, ema_logp=ema_lp, q_priv=q_priv,
-        adv_td=adv_td, hero_mask=jnp.ones((B,), dtype=jnp.bool_),
-        rank4_soft_tgt=jnp.full((B, 4, 4), 0.25, dtype=jnp.float32),
-        hlgauss_tgt=jnp.zeros((B,), dtype=jnp.float32), hlgauss_mask=jnp.ones((B,), dtype=jnp.float32),
-        b1_target_u8=jnp.ones((B, 4, 37), dtype=jnp.uint8),
-        b2_wait_u64=jnp.zeros((B, 3, 2), dtype=jnp.uint32),
-        b2_danger_u64=jnp.zeros((B, 3, 2), dtype=jnp.uint32),
-        alpha_q=jnp.float32(0.75), ent_scale=jnp.float32(1.0),
-    )
-    (l_r, a_r), g_r = jax.value_and_grad(lambda p: actor_minibatch_loss(p, a_cfg, rl_cfg, **kw), has_aux=True)(ap)
+    kw = {
+        "tokens_bf16": tok,
+        "events_u32": ev,
+        "event_lens": el,
+        "desc_i8": desc_j,
+        "cand_game_id": gid_j,
+        "legal_counts": lcs_j,
+        "chosen_flat": ch_flat,
+        "old_logp": old_lp,
+        "ema_logp": ema_lp,
+        "q_priv": q_priv,
+        "adv_td": adv_td,
+        "hero_mask": jnp.ones((B,), dtype=jnp.bool_),
+        "rank4_soft_tgt": jnp.full((B, 4, 4), 0.25, dtype=jnp.float32),
+        "hlgauss_tgt": jnp.zeros((B,), dtype=jnp.float32),
+        "hlgauss_mask": jnp.ones((B,), dtype=jnp.float32),
+        "b1_target_u8": jnp.ones((B, 4, 37), dtype=jnp.uint8),
+        "b2_wait_u64": jnp.zeros((B, 3, 2), dtype=jnp.uint32),
+        "b2_danger_u64": jnp.zeros((B, 3, 2), dtype=jnp.uint32),
+        "alpha_q": jnp.float32(0.75),
+        "ent_scale": jnp.float32(1.0),
+    }
+    (l_r, a_r), g_r = jax.value_and_grad(
+        lambda p: actor_minibatch_loss(p, a_cfg, rl_cfg, **kw), has_aux=True
+    )(ap)
     (l_d, a_d), g_d = jax.value_and_grad(
         lambda p: actor_minibatch_loss(p, a_cfg, rl_cfg, cand_offsets=offs_j, **kw), has_aux=True
     )(ap)
     l_diff = abs(float(l_r) - float(l_d))
     a_diff = max(abs(float(a_r[k]) - float(a_d[k])) for k in a_r)
     g_rel = max(_rel_l2(g_r[k], g_d[k]) for k in ap)
-    assert l_diff < 1e-5 and a_diff < 1e-5 and g_rel < 1e-3, f"Dense actor loss diff: {l_diff}/{a_diff}/{g_rel}"
+    assert l_diff < 1e-5 and a_diff < 1e-5 and g_rel < 1e-3, (
+        f"Dense actor loss diff: {l_diff}/{a_diff}/{g_rel}"
+    )
     assert "dual_clip_frac" in a_d and "ratio_dev_mean" in a_d
 
     # 4. Also verify dense [B, 32] old_logp/ema_logp/q_priv + sample_gumbel_actions_dense_bk parity!
@@ -498,16 +562,25 @@ def test_edit_scorer_dense_and_chosen_parity() -> None:
         "ema_logp": jnp.where(valid_bk, ema_lp[flat_src], -1.0e30),
         "q_priv": jnp.where(valid_bk, q_priv[flat_src], 0.0),
     }
-    (l_bk, a_bk), _ = jax.value_and_grad(
+    (l_bk, _a_bk), _ = jax.value_and_grad(
         lambda p: actor_minibatch_loss(p, a_cfg, rl_cfg, cand_offsets=offs_j, **kw_bk), has_aux=True
     )(ap)
-    assert abs(float(l_d) - float(l_bk)) == 0.0, f"Dense [B,32] vs [TC] loss mismatch: {abs(float(l_d) - float(l_bk))}"
+    assert abs(float(l_d) - float(l_bk)) == 0.0, (
+        f"Dense [B,32] vs [TC] loss mismatch: {abs(float(l_d) - float(l_bk))}"
+    )
     ch_loc, ch_flt, lp_bk, ch_lp = sample_gumbel_actions_dense_bk(
         jax.random.key(55), jnp.where(valid_bk, old_lp[flat_src], 0.0), offs_j, lcs_j
     )
-    assert ch_loc.shape == (B,) and ch_flt.shape == (B,) and lp_bk.shape == (B, 32) and ch_lp.shape == (B,)
+    assert (
+        ch_loc.shape == (B,)
+        and ch_flt.shape == (B,)
+        and lp_bk.shape == (B, 32)
+        and ch_lp.shape == (B,)
+    )
     assert bool(jnp.all((ch_loc >= 0) & (ch_loc < lcs_j)))
-    print(f"[PASS] Zero-segment_sum [B,32] actor_minibatch_loss + dense Gumbel parity (loss={l_diff:.2e}, aux={a_diff:.2e}, grad_rel={g_rel:.2e})")
+    print(
+        f"[PASS] Zero-segment_sum [B,32] actor_minibatch_loss + dense Gumbel parity (loss={l_diff:.2e}, aux={a_diff:.2e}, grad_rel={g_rel:.2e})"
+    )
 
 
 if __name__ == "__main__":

@@ -175,7 +175,7 @@ void CublasLtContext::gemm(
         const std::size_t total = static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.n);
         constexpr unsigned int kThreads = 256U;
         const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1U) / kThreads);
-        if (key.dtype == GemmDtype::FP32) {
+        if (detail::output_dtype(key.dtype) == CUDA_R_32F) {
             split_gelu_fp32_kernel<<<blocks, kThreads, 0, stream>>>(
                 static_cast<float*>(d),
                 static_cast<float*>(aux),
@@ -384,11 +384,19 @@ void CublasLtContext::gemm_fp8(
         const std::size_t total = static_cast<std::size_t>(key.m) * static_cast<std::size_t>(key.n);
         constexpr unsigned int kThreads = 256U;
         const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1U) / kThreads);
-        split_gelu_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
-            static_cast<__nv_bfloat16*>(d),
-            static_cast<__nv_bfloat16*>(aux),
-            total
-        );
+        if (detail::output_dtype(key.dtype) == CUDA_R_32F) {
+            split_gelu_fp32_kernel<<<blocks, kThreads, 0, stream>>>(
+                static_cast<float*>(d),
+                static_cast<float*>(aux),
+                total
+            );
+        } else {
+            split_gelu_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
+                static_cast<__nv_bfloat16*>(d),
+                static_cast<__nv_bfloat16*>(aux),
+                total
+            );
+        }
     }
 }
 

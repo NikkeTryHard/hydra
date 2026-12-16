@@ -174,8 +174,8 @@ __global__ void __launch_bounds__(
             act_mask |= 1U << static_cast<unsigned>(i);
         }
         const int off1 = i * kCd1Faces37 + c1;
-        const bool ok1 =
-            !kHasBoxCap || (v.box_cap_4x37_opt[mat_off + static_cast<std::size_t>(off1)] > 0.0f);
+        const bool ok1 = !kHasBoxCap ||
+            (has_c1 && (v.box_cap_4x37_opt[mat_off + static_cast<std::size_t>(off1)] > 0.0f));
         if (has_c1 && (ri > 0.0f) && (u1 > 0.0f) && ok1) {
             act_mask |= 1U << static_cast<unsigned>(i + 4);
         }

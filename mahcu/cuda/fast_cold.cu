@@ -5,12 +5,12 @@
 // exact shared reference headers so rule semantics can never drift.
 #include <cuda_runtime.h>
 
+#include "fast_launch.hpp"
 #include "fast_state.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/evaluate.hpp"
 #include "mahcu/round.hpp"
 #include "mahcu/rules.hpp"
-#include "packet.hpp"
 
 namespace mahcu::fast {
 

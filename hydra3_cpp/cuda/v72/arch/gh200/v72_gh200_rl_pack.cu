@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "hydra3/v72/arch/gh200_opt.hpp"
 
@@ -9,6 +11,12 @@ namespace hydra3::v72::gh200 {
 namespace {
 
 using U32 = std::uint32_t;
+
+inline void check_cuda(cudaError_t err, const char* tag) {
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(tag) + ": " + cudaGetErrorString(err));
+    }
+}
 
 __global__ void __launch_bounds__(256, 4) v72_gh200_pack_pair_offsets_kernel(
     RlPairPackOffsetsGh200Config cfg,
@@ -86,6 +94,7 @@ void launch_v72_gh200_pack_pair_offsets(
     }
     const unsigned int blocks = static_cast<unsigned int>((2 * cfg.batch + 255) / 256);
     v72_gh200_pack_pair_offsets_kernel<<<blocks, 256U, 0U, stream>>>(cfg, v);
+    check_cuda(cudaGetLastError(), "v72_gh200_pack_pair_offsets");
 }
 
 void launch_v72_gh200_pack_pair_cands(
@@ -99,6 +108,7 @@ void launch_v72_gh200_pack_pair_cands(
     }
     const unsigned int blocks = static_cast<unsigned int>((total + 255U) / 256U);
     v72_gh200_pack_pair_cands_kernel<<<blocks, 256U, 0U, stream>>>(cfg, v);
+    check_cuda(cudaGetLastError(), "v72_gh200_pack_pair_cands");
 }
 
 void launch_v72_gh200_unpack_pair_f32(
@@ -114,6 +124,7 @@ void launch_v72_gh200_unpack_pair_f32(
     }
     const unsigned int blocks = static_cast<unsigned int>((total + 255U) / 256U);
     v72_gh200_unpack_pair_f32_kernel<<<blocks, 256U, 0U, stream>>>(cfg, src, dst0, dst1);
+    check_cuda(cudaGetLastError(), "v72_gh200_unpack_pair_f32");
 }
 
 }  // namespace hydra3::v72::gh200

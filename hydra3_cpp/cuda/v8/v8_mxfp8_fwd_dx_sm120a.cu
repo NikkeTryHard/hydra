@@ -446,7 +446,7 @@ __device__ __forceinline__ void run_mxfp8_tile_sm120a(
 
 #endif  // HYDRA3_V8_SM120A
 
-template <int kStages, int kScaleBlkK>
+template <int kStages, V8Fp8ElemType kAType, int kScaleBlkK>
 __global__ __launch_bounds__(256, 1) void v8_mxfp8_gemm_1x32_sm120a_kernel(
     const __grid_constant__ CUtensorMap tma_a,
     const __grid_constant__ CUtensorMap tma_b,
@@ -464,7 +464,7 @@ __global__ __launch_bounds__(256, 1) void v8_mxfp8_gemm_1x32_sm120a_kernel(
         int mt = 0;
         int nt = 0;
         detail::compute_persistent_swizzled_tile(t, m_tiles, n_tiles, 8, mt, nt);
-        run_mxfp8_tile_sm120a<128, kStages, V8Fp8ElemType::E4M3, kScaleBlkK>(
+        run_mxfp8_tile_sm120a<128, kStages, kAType, kScaleBlkK>(
             &tma_a,
             &tma_b,
             p,
@@ -632,43 +632,62 @@ void set_sm120_optin_smem(Fn fn, int smem_bytes) noexcept {
     }
 }
 
-template <int kScaleBlkK>
-void register_fwd_dx_sm120a_attrs() noexcept {
+template <V8Fp8ElemType kAType, int kScaleBlkK>
+void register_fwd_dx_sm120a_pair() noexcept {
     set_sm120_optin_smem(
-        v8_mxfp8_gemm_1x32_sm120a_kernel<4, kScaleBlkK>,
+        v8_mxfp8_gemm_1x32_sm120a_kernel<4, kAType, kScaleBlkK>,
         detail::kSm120SmemBytes4s
     );
     set_sm120_optin_smem(
-        v8_mxfp8_gemm_1x32_sm120a_kernel<5, kScaleBlkK>,
+        v8_mxfp8_gemm_1x32_sm120a_kernel<5, kAType, kScaleBlkK>,
         detail::kSm120SmemBytes5s
     );
     set_sm120_optin_smem(
-        v8_mxfp8_gemm_dx_sm120a_kernel<V8Fp8ElemType::E4M3, kScaleBlkK>,
+        v8_mxfp8_gemm_dx_sm120a_kernel<kAType, kScaleBlkK>,
         detail::kSm120SmemBytes4s
     );
     set_sm120_optin_smem(
-        v8_mxfp8_gemm_dx_sm120a_kernel<V8Fp8ElemType::E5M2, kScaleBlkK>,
-        detail::kSm120SmemBytes4s
-    );
-    set_sm120_optin_smem(
-        v8_mxfp8_m_grouped_gemm_1x32_sm120a_kernel<V8Fp8ElemType::E4M3, kScaleBlkK>,
-        detail::kSm120SmemBytes4s
-    );
-    set_sm120_optin_smem(
-        v8_mxfp8_m_grouped_gemm_1x32_sm120a_kernel<V8Fp8ElemType::E5M2, kScaleBlkK>,
+        v8_mxfp8_m_grouped_gemm_1x32_sm120a_kernel<kAType, kScaleBlkK>,
         detail::kSm120SmemBytes4s
     );
 }
 
 void ensure_sm120_fwd_attrs(cudaStream_t stream) noexcept {
     static std::once_flag once;
-    if (detail::sm120a_stream_is_capturing(stream)) {
-        return;
-    }
-    std::call_once(once, [] {
-        register_fwd_dx_sm120a_attrs<32>();
-        register_fwd_dx_sm120a_attrs<128>();
+    std::call_once(once, [stream]() {
+        const bool capturing = detail::sm120a_stream_is_capturing(stream);
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped =
+            capturing && (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
+        register_fwd_dx_sm120a_pair<V8Fp8ElemType::E4M3, 32>();
+        register_fwd_dx_sm120a_pair<V8Fp8ElemType::E5M2, 32>();
+        register_fwd_dx_sm120a_pair<V8Fp8ElemType::E4M3, 128>();
+        register_fwd_dx_sm120a_pair<V8Fp8ElemType::E5M2, 128>();
+        if (swapped) {
+            (void)cudaThreadExchangeStreamCaptureMode(&mode);
+        }
     });
+}
+
+template <int kStages, int kScaleBlkK>
+void dispatch_1x32_sm120a(
+    V8Fp8ElemType a_type,
+    const CUtensorMap& tma_a,
+    const CUtensorMap& tma_b,
+    const Sm120FwdParams& p,
+    unsigned int gx,
+    cudaStream_t stream
+) noexcept {
+    constexpr auto kSmem = static_cast<std::size_t>(
+        (kStages == 5) ? detail::kSm120SmemBytes5s : detail::kSm120SmemBytes4s
+    );
+    if (a_type == V8Fp8ElemType::E5M2) {
+        v8_mxfp8_gemm_1x32_sm120a_kernel<kStages, V8Fp8ElemType::E5M2, kScaleBlkK>
+            <<<gx, 256U, kSmem, stream>>>(tma_a, tma_b, p);
+    } else {
+        v8_mxfp8_gemm_1x32_sm120a_kernel<kStages, V8Fp8ElemType::E4M3, kScaleBlkK>
+            <<<gx, 256U, kSmem, stream>>>(tma_a, tma_b, p);
+    }
 }
 
 template <int kScaleBlkK>
@@ -751,15 +770,11 @@ void launch_fwd_dx_sm120a_impl(
         return;
     }
     const int tiles = ((cfg.m + 127) / 128) * ((cfg.n + 127) / 128);
-    const int gx = (tiles < num_sms) ? tiles : num_sms;
+    const auto gx = static_cast<unsigned int>((tiles < num_sms) ? tiles : num_sms);
     if (cfg.k >= 1024) {
-        constexpr auto kSmem = static_cast<std::size_t>(detail::kSm120SmemBytes5s);
-        v8_mxfp8_gemm_1x32_sm120a_kernel<5, kScaleBlkK>
-            <<<static_cast<unsigned int>(gx), 256U, kSmem, stream>>>(tma_a, tma_b, p);
+        dispatch_1x32_sm120a<5, kScaleBlkK>(cfg.a_type, tma_a, tma_b, p, gx, stream);
     } else {
-        constexpr auto kSmem = static_cast<std::size_t>(detail::kSm120SmemBytes4s);
-        v8_mxfp8_gemm_1x32_sm120a_kernel<4, kScaleBlkK>
-            <<<static_cast<unsigned int>(gx), 256U, kSmem, stream>>>(tma_a, tma_b, p);
+        dispatch_1x32_sm120a<4, kScaleBlkK>(cfg.a_type, tma_a, tma_b, p, gx, stream);
     }
 }
 

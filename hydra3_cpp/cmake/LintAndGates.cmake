@@ -10,6 +10,7 @@ add_custom_target(test-fast
         "${CMAKE_BINARY_DIR}"
         "${HYDRA3_CTEST_RESOURCES}"
         -j ${HYDRA3_NPROC}
+    DEPENDS ${HYDRA3_ALL_TEST_TARGETS}
     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
     COMMENT "Running all tests in parallel (${HYDRA3_NPROC} CPU workers, ${HYDRA3_CTEST_GPU_SLOTS} GPU slots, CUDA MPS)"
     USES_TERMINAL
@@ -22,34 +23,7 @@ add_custom_target(test-sanitizer
         "${CMAKE_SOURCE_DIR}/mahcu/assets"
     DEPENDS
         mahcu_cuda_parity
-        hydra3_gtest_v7
-        hydra3_gtest_v7_rl
-        hydra3_gtest_v7_rl_run5
-        hydra3_gtest_scorer_opt
-        hydra3_gtest_scorer_mlp
-        hydra3_gtest_ln
-        hydra3_gtest_attn
-        hydra3_gtest_mxfp8
-        hydra3_gtest_v8_kernels
-        hydra3_gtest_v71_kernels
-        hydra3_gtest_v71_bc_loss
-        hydra3_gtest_v71_fp32
-        hydra3_gtest_v71_wire
-        hydra3_gtest_v71_rl
-        hydra3_gtest_v71_phase5
-        hydra3_gtest_v71_phase6_rtx5070
-        hydra3_gtest_v71_g4_wave2
-        hydra3_gtest_v71_g4_wave3
-        hydra3_gtest_v71_g4_wave4
-        hydra3_gtest_v71_g4_wave5
-        hydra3_gtest_v71_g4_wave6
-        hydra3_gtest_v71_h100
-        hydra3_gtest_v71_ddp
-        hydra3_gtest_g4
-        hydra3_gtest_g4_wave3
-        hydra3_gtest_g4_wave4
-        hydra3_gtest_g4_wave5
-        hydra3_gtest_g4_wave6
+        ${HYDRA3_GPU_GTEST_TARGETS}
     COMMENT "Running GPU compute-sanitizer memcheck and racecheck on MahCu and NN suites"
     USES_TERMINAL
     VERBATIM
@@ -59,45 +33,7 @@ add_custom_target(check-all
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/run_check_all.py
         "${CMAKE_BINARY_DIR}"
         "${CMAKE_SOURCE_DIR}/mahcu/assets"
-    DEPENDS
-        mahcu_selftest
-        mahcu_cuda_parity
-        hydra3_selftest
-        hydra3_gtest_host
-        hydra3_gtest_v8_host
-        hydra3_gtest_v71_host
-        hydra3_gtest_v7
-        hydra3_gtest_v7_rl
-        hydra3_gtest_v7_rl_run5
-        hydra3_gtest_scorer_opt
-        hydra3_gtest_scorer_mlp
-        hydra3_gtest_ln
-        hydra3_gtest_attn
-        hydra3_gtest_mxfp8
-        hydra3_gtest_v8_kernels
-        hydra3_gtest_v71_kernels
-        hydra3_gtest_v71_bc_loss
-        hydra3_gtest_v71_fp32
-        hydra3_gtest_v71_wire
-        hydra3_gtest_v71_rl
-        hydra3_gtest_v71_phase5
-        hydra3_gtest_v71_phase6_rtx5070
-        hydra3_gtest_v71_g4_wave2
-        hydra3_gtest_v71_g4_wave3
-        hydra3_gtest_v71_g4_wave4
-        hydra3_gtest_v71_g4_wave5
-        hydra3_gtest_v71_g4_wave6
-        hydra3_gtest_v71_h100
-        hydra3_gtest_v71_ddp
-        hydra3_gtest_g4
-        hydra3_gtest_g4_wave3
-        hydra3_gtest_g4_wave4
-        hydra3_gtest_g4_wave5
-        hydra3_gtest_g4_wave6
-        hydra3_test_phase1
-        hydra3_parity_test
-        hydra3_gradcheck
-        hydra3_gradcheck_v71
+    DEPENDS ${HYDRA3_ALL_TEST_TARGETS}
     COMMENT "Running full parallel verification (static analysis || test-fast, then GPU sanitizers)"
     USES_TERMINAL
     VERBATIM

@@ -23,6 +23,7 @@
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v71/trainer.hpp"
 #include "v71_bc_buffers.hpp"
+#include "v71_host_common.hpp"
 
 #ifdef HYDRA3_HAS_BC_RUST
 
@@ -33,49 +34,8 @@ inline constexpr std::uint32_t kMomentSyncEverySteps = 4096U;
 
 struct DdpShared;
 
-// Hybrid spin-then-futex reusable phase barrier with deadlock-free arrive_and_drop().
-class SpinBarrier {
-public:
-    explicit SpinBarrier(std::uint32_t expected) noexcept
-        : count_state_(
-              (static_cast<std::uint64_t>(expected) << 32U) | static_cast<std::uint64_t>(expected)
-          ) {}
-
-    ~SpinBarrier() = default;
-    SpinBarrier(const SpinBarrier&) = delete;
-    SpinBarrier& operator=(const SpinBarrier&) = delete;
-    SpinBarrier(SpinBarrier&&) = delete;
-    SpinBarrier& operator=(SpinBarrier&&) = delete;
-
-    void arrive_and_wait() noexcept;
-    void arrive_and_drop() noexcept;
-
-private:
-    alignas(64) std::atomic<std::uint64_t> count_state_{0ULL};
-    alignas(64) std::atomic<std::uint32_t> phase_{0U};
-};
-
-struct SpinBarrierDropGuard {
-    SpinBarrier* bar = nullptr;
-    bool armed = true;
-
-    explicit SpinBarrierDropGuard(SpinBarrier& b) noexcept : bar(&b) {}
-
-    ~SpinBarrierDropGuard() noexcept {
-        if (armed && bar != nullptr) {
-            bar->arrive_and_drop();
-        }
-    }
-
-    void disarm() noexcept {
-        armed = false;
-    }
-
-    SpinBarrierDropGuard(const SpinBarrierDropGuard&) = delete;
-    SpinBarrierDropGuard& operator=(const SpinBarrierDropGuard&) = delete;
-    SpinBarrierDropGuard(SpinBarrierDropGuard&&) = delete;
-    SpinBarrierDropGuard& operator=(SpinBarrierDropGuard&&) = delete;
-};
+using hydra3::v71::SpinBarrier;
+using hydra3::v71::SpinBarrierDropGuard;
 
 struct MicroSlice {
     std::size_t pos = 0U;

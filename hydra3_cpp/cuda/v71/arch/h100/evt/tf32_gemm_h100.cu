@@ -89,9 +89,7 @@ using TileTf32Pingpong = cute::Shape<cute::_128, cute::_128, cute::_32>;
 using TileTf32Coop = cute::Shape<cute::_256, cute::_128, cute::_32>;
 using TileTf32Dw = cute::Shape<cute::_64, cute::_128, cute::_32>;
 
-// ============================================================================
 // TN Hopper WGMMA TF32: D[M, N] = A[M, K] @ B[N, K]^T (+ optional RowBias[N])
-// ============================================================================
 template <class TileShape, class ClusterShape, class KernelSchedule, class EpilogueSchedule>
 struct Tf32TnBiasKernel {
     using ElementA = float;
@@ -193,9 +191,7 @@ struct Tf32TnBiasKernel {
     }
 };
 
-// ============================================================================
 // NT Hopper WGMMA TF32 (dW): D[M, N] = A[K, M]^T @ B[K, N] + beta * D[M, N]
-// ============================================================================
 template <class TileShape, class ClusterShape, class KernelSchedule, class EpilogueSchedule>
 struct Tf32NtDwKernel {
     using ElementA = float;

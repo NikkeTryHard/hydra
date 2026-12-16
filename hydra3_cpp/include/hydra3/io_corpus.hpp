@@ -66,7 +66,7 @@ static_assert(sizeof(H3CorpHeader) == 128U);
     std::uint64_t num_decisions,
     std::uint64_t num_candidates,
     std::uint64_t num_games
-) noexcept;
+);
 
 // Validate header magic, version, wire, offsets, and header CRC against `file_size`.
 void validate_h3corp_header(const H3CorpHeader& hdr, std::uint64_t file_size);

@@ -35,8 +35,6 @@ if _REPO_TPU_ROOT not in sys.path:
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import export
-
 from hydra3_tpu.config import V72ModelConfig, build_edge_type_39x39
 from hydra3_tpu.kernels.backbone_vert_train import (
     StackedBackboneStage01Weights,
@@ -56,6 +54,7 @@ from hydra3_tpu.kernels.rollout_mega_6l import (
 )
 from hydra3_tpu.model import _f32, backbone_forward, event_gru_forward
 from hydra3_tpu.safetensors_io import init_model_params
+from jax import export
 
 # Recorded Wave-7 baselines (HEAD ed4c87a2, JAX 0.11.1 TPU export, B=2048, 14m)
 _WAVE7_BVT_EQNS = 101_622
@@ -90,8 +89,12 @@ def _max_abs(a: jax.Array, b: jax.Array) -> float:
 def _make_rich_events(rng: np.random.Generator, B: int) -> jax.Array:
     """Generate diverse packed uint32 PublicEventV72 streams covering all kinds, akadora, chi, dora."""
     rel_seat = rng.integers(0, 4, size=(B, 72), dtype=np.uint32)
-    kind = rng.integers(0, 11, size=(B, 72), dtype=np.uint32)  # includes 0 (pad), 4 (chi), 9 (dora), 10 (clamped)
-    tile37 = rng.integers(0, 40, size=(B, 72), dtype=np.uint32)  # includes 34..37 (red 5s/unknown) + clamp > 37
+    kind = rng.integers(
+        0, 11, size=(B, 72), dtype=np.uint32
+    )  # includes 0 (pad), 4 (chi), 9 (dora), 10 (clamped)
+    tile37 = rng.integers(
+        0, 40, size=(B, 72), dtype=np.uint32
+    )  # includes 34..37 (red 5s/unknown) + clamp > 37
     post_rii = rng.integers(0, 2, size=(B, 72), dtype=np.uint32)
     turn_b = rng.integers(0, 8, size=(B, 72), dtype=np.uint32)
     meld_lo = rng.integers(0, 34, size=(B, 72), dtype=np.uint32)
@@ -185,7 +188,9 @@ def _compute_pallas_vmem_budget(eqn: Any) -> dict[str, Any]:
     n_pref = getattr(gm, "num_index_operands", 0)
     in_avals = [v.aval for v in inner_invars[n_pref : n_pref + n_in]]
     out_avals = [v.aval for v in inner_invars[n_pref + n_in : n_pref + n_in + n_out]]
-    scratch_avals = [v.aval for v in inner_invars[n_pref + n_in + n_out : n_pref + n_in + n_out + n_scratch]]
+    scratch_avals = [
+        v.aval for v in inner_invars[n_pref + n_in + n_out : n_pref + n_in + n_out + n_scratch]
+    ]
 
     for idx, aval in enumerate(in_avals):
         if _is_hbm(aval):
@@ -250,10 +255,14 @@ def _backbone_from_res0_ref(
         x_a = _block_attnres(src_a, params[f"attnres.q.{sub_a}"], eps)
         ln_a = _rmsnorm_bf16(x_a, params[f"layers.{l}.gamma_pre_attn"], eps)
         qgkv = _gemm_bf16(ln_a, params[f"layers.{l}.w_qgkv"])
-        q = _rmsnorm_bf16(qgkv[:, :, 0:W].reshape(B, S, H, 64), params[f"layers.{l}.gamma_q"].reshape(H, 64), eps)
+        q = _rmsnorm_bf16(
+            qgkv[:, :, 0:W].reshape(B, S, H, 64), params[f"layers.{l}.gamma_q"].reshape(H, 64), eps
+        )
         g = qgkv[:, :, W : 2 * W].reshape(B, S, H, 64)
         k = _rmsnorm_bf16(
-            qgkv[:, :, 2 * W : 3 * W].reshape(B, S, H, 64), params[f"layers.{l}.gamma_k"].reshape(H, 64), eps
+            qgkv[:, :, 2 * W : 3 * W].reshape(B, S, H, 64),
+            params[f"layers.{l}.gamma_k"].reshape(H, 64),
+            eps,
         )
         v = qgkv[:, :, 3 * W : 4 * W].reshape(B, S, H, 64)
         sc = (
@@ -285,9 +294,8 @@ def _backbone_from_res0_ref(
     return _rmsnorm_bf16(x_fin, params["final_norm.gamma"], eps)
 
 
-# ---------------------------------------------------------------------------
 # Test 1: Event-GRU Wave-8 (Paired 3-Game Dual-MXU Scatter + Zero 3rd Remat)
-# ---------------------------------------------------------------------------
+
 
 def test_event_gru_wave8_parity_all_batch_sizes() -> None:
     """Verify Fwd & Bwd (all 10 param grads) under detect_races=True at B=192, 444, 512, 2048 + TPU MLIR."""
@@ -321,11 +329,23 @@ def test_event_gru_wave8_parity_all_batch_sizes() -> None:
         y_fus = event_gru_fused_vmem(eg_params, ev, el, op=op_cpu)
         f_abs = _max_abs(y_ref, y_fus)
         f_rel = _rel(y_ref, y_fus)
-        assert f_abs < 1.5e-3 and f_rel < 1.5e-3, f"Event-GRU B={B} fwd mismatch: abs={f_abs}, rel={f_rel}"
-        assert float(jnp.max(jnp.abs(_f32(y_fus[0])))) == 0.0, f"Event-GRU B={B} ev_len==0 non-zero!"
+        assert f_abs < 1.5e-3 and f_rel < 1.5e-3, (
+            f"Event-GRU B={B} fwd mismatch: abs={f_abs}, rel={f_rel}"
+        )
+        assert float(jnp.max(jnp.abs(_f32(y_fus[0])))) == 0.0, (
+            f"Event-GRU B={B} ev_len==0 non-zero!"
+        )
 
-        gr = jax.grad(lambda p: jnp.mean(_f32(event_gru_forward(p, ev, el)) * _f32(dy)))(eg_params)
-        gf = jax.grad(lambda p: jnp.mean(_f32(event_gru_fused_vmem(p, ev, el, op=op_cpu)) * _f32(dy)))(eg_params)
+        gr = jax.grad(
+            lambda p, _ev=ev, _el=el, _dy=dy: jnp.mean(
+                _f32(event_gru_forward(p, _ev, _el)) * _f32(_dy)
+            )
+        )(eg_params)
+        gf = jax.grad(
+            lambda p, _ev=ev, _el=el, _dy=dy: jnp.mean(
+                _f32(event_gru_fused_vmem(p, _ev, _el, op=op_cpu)) * _f32(_dy)
+            )
+        )(eg_params)
         worst_k, worst_rel, worst_abs = "", 0.0, 0.0
         for k in _EG_KEYS:
             rl = _rel(gr[k], gf[k])
@@ -349,19 +369,22 @@ def test_event_gru_wave8_parity_all_batch_sizes() -> None:
         el_s = jax.ShapeDtypeStruct((B,), jnp.int32)
         dy_s = jax.ShapeDtypeStruct((B, 39, 384), jnp.bfloat16)
         fn = jax.jit(
-            lambda p, e, l, d: jax.grad(lambda pp: jnp.sum(_f32(event_gru_fused_vmem(pp, e, l, op=op_tpu)) * _f32(d)))(p)
+            lambda p, e, l, d: jax.grad(
+                lambda pp: jnp.sum(_f32(event_gru_fused_vmem(pp, e, l, op=op_tpu)) * _f32(d))
+            )(p)
         )
         j = jax.make_jaxpr(fn)(p_specs, ev_s, el_s, dy_s)
         names = [e.params.get("name") for e in _walk_pallas_calls(j)]
         assert names == ["hydra_event_gru_fwd", "hydra_event_gru_bwd"], f"Unexpected names: {names}"
         mlir = export.export(fn, platforms=("tpu",))(p_specs, ev_s, el_s, dy_s).mlir_module()
         assert len(mlir) > 1000
-    print("[PASS] event_gru_vmem Wave-8 TPU Mosaic MLIR lowering (B=192, 444, 512, 2048; named hydra_event_gru_*)")
+    print(
+        "[PASS] event_gru_vmem Wave-8 TPU Mosaic MLIR lowering (B=192, 444, 512, 2048; named hydra_event_gru_*)"
+    )
 
 
-# ---------------------------------------------------------------------------
 # Test 2: rollout_mega_6l Wave-8 Parity, Pre-Stacked Entrypoint & TPU MLIR
-# ---------------------------------------------------------------------------
+
 
 def test_rollout_mega_6l_wave8_parity_and_mlir() -> None:
     """Verify rollout_mega_6l Fwd parity (detect_races=True), pre-stacked bit-exactness, and TPU MLIR."""
@@ -392,14 +415,23 @@ def test_rollout_mega_6l_wave8_parity_and_mlir() -> None:
         f_abs = _max_abs(y_ref, y_pre)
         f_rel = _rel(y_ref, y_pre)
         assert f_rel < 1.2e-2, f"rollout_mega_6l B={B} parity failed: abs={f_abs}, rel={f_rel}"
-        print(f"[PASS] rollout_mega_6l Wave-8 B={B:4d} (detect_races=True): fwd_abs={f_abs:.2e}, fwd_rel={f_rel:.2e}, prestacked=BIT-EXACT")
+        print(
+            f"[PASS] rollout_mega_6l Wave-8 B={B:4d} (detect_races=True): fwd_abs={f_abs:.2e}, fwd_rel={f_rel:.2e}, prestacked=BIT-EXACT"
+        )
 
     # End-to-end model.backbone_forward integration check with `_stacked_rollout_w`
     tok = jnp.asarray(rng.normal(0.0, 0.4, (12, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
     ev = _make_rich_events(rng, 12)
     el = jnp.asarray(rng.integers(0, 73, size=(12,), dtype=np.int32))
     y_e2e_ref = backbone_forward(params, cfg, tok, ev, el)
-    y_e2e_m = backbone_forward({**params, "_stacked_rollout_w": sw}, cfg, tok, ev, el, kernel_ops={"rollout_mega_6l": op_cpu})
+    y_e2e_m = backbone_forward(
+        {**params, "_stacked_rollout_w": sw},
+        cfg,
+        tok,
+        ev,
+        el,
+        kernel_ops={"rollout_mega_6l": op_cpu},
+    )
     assert _rel(y_e2e_ref, y_e2e_m) < 1.2e-2
 
     # TPU Mosaic MLIR lowering at ALL 4 production batch sizes: B=192, 444, 512, 2048!
@@ -413,12 +445,13 @@ def test_rollout_mega_6l_wave8_parity_and_mlir() -> None:
         assert names == ["hydra_rollout_mega_6l"], f"Unexpected rollout kernel names: {names}"
         mlir = export.export(fn, platforms=("tpu",))(sw_spec, r0_s).mlir_module()
         assert len(mlir) > 1000
-    print("[PASS] rollout_mega_6l Wave-8 TPU Mosaic MLIR lowering (B=192, 444, 512, 2048; named hydra_rollout_mega_6l)")
+    print(
+        "[PASS] rollout_mega_6l Wave-8 TPU Mosaic MLIR lowering (B=192, 444, 512, 2048; named hydra_rollout_mega_6l)"
+    )
 
 
-# ---------------------------------------------------------------------------
 # Test 3: backbone_vert_train Wave-8 Parity (All dW + d_res0) & Pre-Stacked
-# ---------------------------------------------------------------------------
+
 
 def test_backbone_vert_train_wave8_parity_prestacked_and_mlir() -> None:
     """Verify Fwd & Bwd (outputs, d_res0, EVERY param dW) under detect_races=True + pre-stacked + TPU MLIR."""
@@ -456,11 +489,15 @@ def test_backbone_vert_train_wave8_parity_prestacked_and_mlir() -> None:
 
         # Backward parity (d_res0 + ALL 68 parameter gradients!) vs pure-JAX reference
         gp_ref, dr0_ref = jax.grad(
-            lambda p, rr: jnp.sum(_f32(_backbone_from_res0_ref(p, cfg, rr, edge_np)) * _f32(dy)),
+            lambda p, rr, _dy=dy: jnp.sum(
+                _f32(_backbone_from_res0_ref(p, cfg, rr, edge_np)) * _f32(_dy)
+            ),
             argnums=(0, 1),
         )(params, r0)
         gsw_pre, dr0_pre = jax.grad(
-            lambda s, rr: jnp.sum(_f32(backbone_vert_train_prestacked(s, cfg, rr, op=bvt_cpu)) * _f32(dy)),
+            lambda s, rr, _dy=dy: jnp.sum(
+                _f32(backbone_vert_train_prestacked(s, cfg, rr, op=bvt_cpu)) * _f32(_dy)
+            ),
             argnums=(0, 1),
         )(sw, r0)
         gp_un = unstack_backbone_dweights_stage01(gsw_pre)
@@ -485,7 +522,7 @@ def test_backbone_vert_train_wave8_parity_prestacked_and_mlir() -> None:
         # Verify flat wrapper grad == unstack(prestacked grad) bit-for-bit on B=24
         if B == 24:
             gp_flat, dr0_flat = jax.grad(
-                lambda p, rr: jnp.sum(_f32(bvt_cpu(p, cfg, rr)) * _f32(dy)), argnums=(0, 1)
+                lambda p, rr, _dy=dy: jnp.sum(_f32(bvt_cpu(p, cfg, rr)) * _f32(_dy)), argnums=(0, 1)
             )(params, r0)
             assert _max_abs(dr0_flat, dr0_pre) == 0.0
             for k in bb_keys:
@@ -505,21 +542,29 @@ def test_backbone_vert_train_wave8_parity_prestacked_and_mlir() -> None:
         dy_s = jax.ShapeDtypeStruct((B, 39, 384), jnp.bfloat16)
         fn = jax.jit(
             lambda s, rr, dd: jax.grad(
-                lambda ss, r_: jnp.sum(_f32(backbone_vert_train_prestacked(ss, cfg, r_, op=bvt_tpu)) * _f32(dd)),
+                lambda ss, r_: jnp.sum(
+                    _f32(backbone_vert_train_prestacked(ss, cfg, r_, op=bvt_tpu)) * _f32(dd)
+                ),
                 argnums=(0, 1),
             )(s, rr)
         )
         j = jax.make_jaxpr(fn)(sw_spec, r0_s, dy_s)
         names = [e.params.get("name") for e in _walk_pallas_calls(j)]
-        assert names == ["hydra_bvt_s0_fwd", "hydra_bvt_s1_fwd", "hydra_bvt_s1_bwd", "hydra_bvt_s0_bwd"], names
+        assert names == [
+            "hydra_bvt_s0_fwd",
+            "hydra_bvt_s1_fwd",
+            "hydra_bvt_s1_bwd",
+            "hydra_bvt_s0_bwd",
+        ], names
         mlir = export.export(fn, platforms=("tpu",))(sw_spec, r0_s, dy_s).mlir_module()
         assert len(mlir) > 1000
-    print("[PASS] backbone_vert_train Wave-8 TPU Mosaic MLIR lowering (B=24, 2048; all 4 named hydra_bvt_*)")
+    print(
+        "[PASS] backbone_vert_train Wave-8 TPU Mosaic MLIR lowering (B=24, 2048; all 4 named hydra_bvt_*)"
+    )
 
 
-# ---------------------------------------------------------------------------
 # Test 4: Fast-Compile Eqn Count & MLIR Size Reduction Proof
-# ---------------------------------------------------------------------------
+
 
 def test_wave8_fast_compile_eqn_reduction() -> None:
     """Prove >= 3x inner Pallas eqn drop on backbone_vert_train and >= 5x on rollout_mega_6l."""
@@ -535,7 +580,9 @@ def test_wave8_fast_compile_eqn_reduction() -> None:
     sw_spec = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), sw)
     fn_bvt = jax.jit(
         lambda s, rr, dd: jax.grad(
-            lambda ss, r_: jnp.sum(_f32(backbone_vert_train_prestacked(ss, cfg, r_, op=bvt)) * _f32(dd)),
+            lambda ss, r_: jnp.sum(
+                _f32(backbone_vert_train_prestacked(ss, cfg, r_, op=bvt)) * _f32(dd)
+            ),
             argnums=(0, 1),
         )(s, rr)
     )
@@ -546,7 +593,9 @@ def test_wave8_fast_compile_eqn_reduction() -> None:
     bvt_const_b = sum(len(m.group(0)) for m in re.finditer(r'dense<"0x[0-9A-Fa-f]+">', bvt_mlir))
     bvt_kernel_b = sum(len(m.group(0)) for m in re.finditer(r'backend_config = "[^"]+"', bvt_mlir))
     bvt_drop = _WAVE7_BVT_EQNS / float(bvt_eqns)
-    assert bvt_drop >= 3.0, f"Expected >= 3x eqn drop on backbone_vert_train, got {bvt_drop:.2f}x ({bvt_eqns})"
+    assert bvt_drop >= 3.0, (
+        f"Expected >= 3x eqn drop on backbone_vert_train, got {bvt_drop:.2f}x ({bvt_eqns})"
+    )
 
     # 2. rollout_mega_6l B=2048
     rm = make_rollout_mega_6l_op(edge_np, interpret=False)
@@ -558,8 +607,12 @@ def test_wave8_fast_compile_eqn_reduction() -> None:
     rm_mlir = export.export(fn_rm, platforms=("tpu",))(rsw_spec, r0_s).mlir_module()
     rm_drop = _WAVE7_ROLLOUT_EQNS / float(rm_eqns)
     rm_mlir_drop = _WAVE7_ROLLOUT_MLIR_BYTES / float(len(rm_mlir))
-    assert rm_drop >= 5.0, f"Expected >= 5x eqn drop on rollout_mega_6l, got {rm_drop:.2f}x ({rm_eqns})"
-    assert rm_mlir_drop >= 4.5, f"Expected >= 4.5x MLIR drop on rollout_mega_6l, got {rm_mlir_drop:.2f}x"
+    assert rm_drop >= 5.0, (
+        f"Expected >= 5x eqn drop on rollout_mega_6l, got {rm_drop:.2f}x ({rm_eqns})"
+    )
+    assert rm_mlir_drop >= 4.5, (
+        f"Expected >= 4.5x MLIR drop on rollout_mega_6l, got {rm_mlir_drop:.2f}x"
+    )
 
     print(
         f"[PASS] Fast-Compile Eqn & MLIR Reduction (B=2048, 14m):\n"
@@ -570,9 +623,8 @@ def test_wave8_fast_compile_eqn_reduction() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Test 5: Exact Programmatic Explicit VMEM Byte Budget Audit (< 84 MiB / 92 MiB)
-# ---------------------------------------------------------------------------
+
 
 def test_wave8_explicit_vmem_budgets_under_84_mib() -> None:
     """Programmatically verify explicit VMEM < 84 MiB inside vmem_limit_mib=92 for ALL 7 Wave-8 kernels."""
@@ -589,7 +641,9 @@ def test_wave8_explicit_vmem_budgets_under_84_mib() -> None:
     j_bvt = jax.make_jaxpr(
         jax.jit(
             lambda s, rr, dd: jax.grad(
-                lambda ss, r_: jnp.sum(_f32(backbone_vert_train_prestacked(ss, cfg, r_, op=bvt)) * _f32(dd)),
+                lambda ss, r_: jnp.sum(
+                    _f32(backbone_vert_train_prestacked(ss, cfg, r_, op=bvt)) * _f32(dd)
+                ),
                 argnums=(0, 1),
             )(s, rr)
         )
@@ -599,7 +653,9 @@ def test_wave8_explicit_vmem_budgets_under_84_mib() -> None:
     rm = make_rollout_mega_6l_op(edge_np, interpret=False)
     rsw = rm.pack_weights(params, cfg)
     rsw_spec = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), rsw)
-    j_rm = jax.make_jaxpr(jax.jit(lambda s, r: rollout_mega_6l_prestacked(s, r, cfg, op=rm)))(rsw_spec, r0_s)
+    j_rm = jax.make_jaxpr(jax.jit(lambda s, r: rollout_mega_6l_prestacked(s, r, cfg, op=rm)))(
+        rsw_spec, r0_s
+    )
 
     # 3. event_gru_vmem (2 kernels: fwd + bwd)
     eg_op = make_event_gru_fused_vmem_op(interpret=False)
@@ -608,7 +664,9 @@ def test_wave8_explicit_vmem_budgets_under_84_mib() -> None:
     el_s = jax.ShapeDtypeStruct((2048,), jnp.int32)
     j_eg = jax.make_jaxpr(
         jax.jit(
-            lambda p, e, l, d: jax.grad(lambda pp: jnp.sum(_f32(event_gru_fused_vmem(pp, e, l, op=eg_op)) * _f32(d)))(p)
+            lambda p, e, l, d: jax.grad(
+                lambda pp: jnp.sum(_f32(event_gru_fused_vmem(pp, e, l, op=eg_op)) * _f32(d))
+            )(p)
         )
     )(eg_specs, ev_s, el_s, dy_s)
 
@@ -616,17 +674,27 @@ def test_wave8_explicit_vmem_budgets_under_84_mib() -> None:
     assert len(all_eqns) == 7
 
     print("\n=== Wave-8 Explicit VMEM Budget Table (14m, B=2048, vmem_limit_mib=92) ===")
-    print(f"{'Kernel Name':<26} {'Grid':<10} {'In(MiB)':>8} {'Out(MiB)':>9} {'Scr(MiB)':>9} {'Total':>8} {'Limit':>7} {'LLO Free':>9}")
+    print(
+        f"{'Kernel Name':<26} {'Grid':<10} {'In(MiB)':>8} {'Out(MiB)':>9} {'Scr(MiB)':>9} {'Total':>8} {'Limit':>7} {'LLO Free':>9}"
+    )
     for eqn in all_eqns:
         b = _compute_pallas_vmem_budget(eqn)
-        assert b["limit_mib"] == 92.0, f"{b['name']} expected vmem_limit_mib=92, got {b['limit_mib']}"
-        assert b["total_mib"] < 84.0, f"{b['name']} exceeded 84 MiB explicit VMEM: {b['total_mib']:.2f} MiB"
-        assert b["headroom_mib"] >= 8.0, f"{b['name']} LLO scratch headroom < 8 MiB: {b['headroom_mib']:.2f} MiB"
+        assert b["limit_mib"] == 92.0, (
+            f"{b['name']} expected vmem_limit_mib=92, got {b['limit_mib']}"
+        )
+        assert b["total_mib"] < 84.0, (
+            f"{b['name']} exceeded 84 MiB explicit VMEM: {b['total_mib']:.2f} MiB"
+        )
+        assert b["headroom_mib"] >= 8.0, (
+            f"{b['name']} LLO scratch headroom < 8 MiB: {b['headroom_mib']:.2f} MiB"
+        )
         print(
-            f"{b['name']:<26} {str(b['grid']):<10} {b['in_mib']:8.2f} {b['out_mib']:9.2f} "
+            f"{b['name']:<26} {b['grid']!s:<10} {b['in_mib']:8.2f} {b['out_mib']:9.2f} "
             f"{b['scratch_mib']:9.2f} {b['total_mib']:8.2f} {b['limit_mib']:7.1f} {b['headroom_mib']:9.2f}"
         )
-    print("[PASS] All 7 Wave-8 Pallas Mosaic kernels verified < 84 MiB explicit VMEM inside vmem_limit_mib=92!")
+    print(
+        "[PASS] All 7 Wave-8 Pallas Mosaic kernels verified < 84 MiB explicit VMEM inside vmem_limit_mib=92!"
+    )
 
 
 if __name__ == "__main__":

@@ -273,9 +273,9 @@ __global__ void __launch_bounds__(256, 4) v72_b1_scatter_tokens_kernel(
         d_encoded_f32[(b * 39U + static_cast<Sz>(tok)) * w + col] +=
             __bfloat162float(d_zones[(b * 4U + static_cast<Sz>(slot)) * w + col]);
     } else {
-        constexpr int kRedFace[3] = {4, 13, 22};
         const Sz rslot = static_cast<Sz>(slot - 4);
-        d_encoded_f32[(b * 39U + static_cast<Sz>(kRedFace[rslot])) * w + col] +=
+        const Sz red_face = 4U + 9U * rslot;
+        d_encoded_f32[(b * 39U + red_face) * w + col] +=
             __bfloat162float(d_red5[(rslot * bu + b) * w + col]);
     }
 }
@@ -354,10 +354,9 @@ __global__ void __launch_bounds__(256, 4) v72_b1_regather_tokens_kernel(
         zones_out[(b * 4U + static_cast<Sz>(slot)) * w + col] =
             encoded[(b * 39U + static_cast<Sz>(35 + slot)) * w + col];
     } else {
-        constexpr int kRedFace[3] = {4, 13, 22};
         const Sz rslot = static_cast<Sz>(slot - 4);
-        red5_out[(rslot * bu + b) * w + col] =
-            encoded[(b * 39U + static_cast<Sz>(kRedFace[rslot])) * w + col];
+        const Sz red_face = 4U + 9U * rslot;
+        red5_out[(rslot * bu + b) * w + col] = encoded[(b * 39U + red_face) * w + col];
     }
 }
 
@@ -704,9 +703,7 @@ void v72_model_backward_and_loss(
         "v72 zero d_enc"
     );
 
-    // -------------------------------------------------------------------------
     // 1. Action Head Loss & Backward (Actor Soft-KL Distill OR PrivQCritic MSE)
-    // -------------------------------------------------------------------------
     const bool has_ext_dl = (TC > 0 && tgt.external_d_logits_f32 != nullptr);
     const bool has_pol_loss =
         (!has_ext_dl && !cfg.is_priv_qcritic && TC > 0 && tgt.teacher_logits != nullptr &&
@@ -1235,9 +1232,7 @@ void v72_model_backward_and_loss(
         );
     }
 
-    // -------------------------------------------------------------------------
     // 2. PMA-4 + SimBaV2 4-Seat Critic (+ HL-Gauss) Loss & Backward
-    // -------------------------------------------------------------------------
     const bool has_rk4 =
         ((tgt.rank4_targets != nullptr || tgt.rank4_soft_targets != nullptr) &&
          tgt.rank4_weight > 0.0F);
@@ -1420,9 +1415,7 @@ void v72_model_backward_and_loss(
         }
     }
 
-    // -------------------------------------------------------------------------
     // 3. Belief Heads Loss & Backward (Actor only: B1_CD1 + B2a + B2b)
-    // -------------------------------------------------------------------------
     if (!cfg.is_priv_qcritic) {
         if (tgt.b1_target_counts != nullptr && in.cd1_row_sums_4 != nullptr &&
             in.cd1_col_sums_37 != nullptr && tgt.b1_weight > 0.0F) {
@@ -1636,11 +1629,9 @@ void v72_model_backward_and_loss(
         );
     }
 
-    // -------------------------------------------------------------------------
     // 4-6a. Final Norm + Backbone Reverse Pass + Stem/EgProj Backward
     //       On sm_120, process contiguous L2-resident chunks so d_res_hist, d_tmp_*,
     //       ffn_gu, and qgkv stay inside RTX 5070's 48 MB L2 cache; on other GPUs chunk_b == B.
-    // -------------------------------------------------------------------------
     auto run_rmsnorm_bwd = [&](const RmsNormV72Config& rcfg, const RmsNormV72BwdViews& rv) {
         if (use_sm120 && sm120::try_launch_v72_rmsnorm_bwd_sm120(rcfg, rv, stream)) {
             return;
@@ -1792,7 +1783,7 @@ void v72_model_backward_and_loss(
             const int sub_a = 2 * l;
             const int sub_f = 2 * l + 1;
 
-            // --- FFN Sub-layer Backward ---
+            // FFN Sub-layer Backward
             const Bf16* d_delta_ffn = ws.d_res_hist[sub_f + 1];
             if (!fast_ar_bwd) {
                 launch_v72_bf16_add(
@@ -1903,7 +1894,7 @@ void v72_model_backward_and_loss(
                 }
             }
 
-            // --- Attention Sub-layer Backward ---
+            // Attention Sub-layer Backward
             const Bf16* d_delta_attn = ws.d_res_hist[sub_a + 1];
             const bool attn_has_skip =
                 !(cfg.enable_attn_res && detail::is_attnres_block_start(sub_a));
@@ -2056,11 +2047,14 @@ void v72_model_backward_and_loss(
                      lg.gamma_pre_attn}
                 );
                 if (has_loop_emb && params.grad.loop_emb[lp_pass] != nullptr) {
-                    v72_reduce_loop_emb_bwd_kernel<<<
-                        static_cast<unsigned int>((W + 255) / 256),
-                        256U,
-                        0U,
-                        stream>>>(ws.d_tmp_w1, params.grad.loop_emb[lp_pass], rc, W);
+                    const unsigned int blk_le = static_cast<unsigned int>((W + 255) / 256);
+                    v72_reduce_loop_emb_bwd_kernel<<<blk_le, 256U, 0U, stream>>>(
+                        ws.d_tmp_w1,
+                        params.grad.loop_emb[lp_pass],
+                        rc,
+                        W
+                    );
+                    detail::ck_cuda(cudaGetLastError(), "v72_reduce_loop_emb_bwd");
                 }
                 if (cfg.enable_attn_res) {
                     int slots[kV72MaxAttnResSources]{};

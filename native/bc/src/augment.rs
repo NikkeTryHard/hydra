@@ -7,6 +7,7 @@
 
 use super::mahjax_wire::{ACTION_WIDTH, TILE_FACES};
 use super::mahjax_wire_v71::{TOKEN_ELEMS_V71, TOKEN_WIDTH_V71};
+use crate::rng::{SPLITMIX_GAMMA, SPLITMIX_MUL1, SPLITMIX_SEED_XOR, splitmix64_finalize};
 
 const SEAT_ROW_FIRST: usize = TILE_FACES; // rows 34..37
 const SEAT_COL_RIVER_MAN_RATIO: usize = 45;
@@ -75,7 +76,10 @@ pub(crate) fn augment_decision_mp_swap(
     // All other seat columns and all match token columns (row 38) are invariant under m <-> p.
     for rel in 0..4usize {
         let base = (SEAT_ROW_FIRST + rel) * TOKEN_WIDTH_V71;
-        tokens_bf16.swap(base + SEAT_COL_RIVER_MAN_RATIO, base + SEAT_COL_RIVER_PIN_RATIO);
+        tokens_bf16.swap(
+            base + SEAT_COL_RIVER_MAN_RATIO,
+            base + SEAT_COL_RIVER_PIN_RATIO,
+        );
     }
 
     // 3. Candidate action descriptors [legal_count, 16].
@@ -105,16 +109,14 @@ pub(crate) fn augment_decision_mp_swap(
 /// Deterministic SplitMix64-based 50/50 coin flip for seeded `augment_mode == 2`.
 #[inline]
 pub(crate) const fn should_swap_seeded(seed: u64, game_idx: usize, dec_idx: usize) -> bool {
-    let mut z = seed
-        .wrapping_add((game_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        .wrapping_add((dec_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+    let z = seed
+        .wrapping_add((game_idx as u64).wrapping_mul(SPLITMIX_GAMMA))
+        .wrapping_add((dec_idx as u64).wrapping_mul(SPLITMIX_MUL1))
         ^ 0xD1B5_4A32_D192_ED03;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    ((z ^ (z >> 31)) & 1) != 0
+    (splitmix64_finalize(z) & 1) != 0
 }
 
-// === Hydra3 v7.2: Ryuuiisou-Guarded 6x S_3 Suit Permutation (strictly additive) ===
+// Hydra3 v7.2: Ryuuiisou-Guarded 6x S_3 Suit Permutation (strictly additive)
 
 pub const S3_SUIT_PERMS: [[usize; 3]; 6] = [
     [0, 1, 2], // 0: identity
@@ -181,13 +183,11 @@ pub const fn pick_s3_perm_seeded(
     dec_idx: usize,
     mode: S3GuardMode,
 ) -> usize {
-    let mut z = seed
-        .wrapping_add((game_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-        .wrapping_add((dec_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-        ^ 0xA076_1D64_78BD_642F;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    let h = z ^ (z >> 31);
+    let z = seed
+        .wrapping_add((game_idx as u64).wrapping_mul(SPLITMIX_GAMMA))
+        .wrapping_add((dec_idx as u64).wrapping_mul(SPLITMIX_MUL1))
+        ^ SPLITMIX_SEED_XOR;
+    let h = splitmix64_finalize(z);
     match mode {
         S3GuardMode::FullS3 => (h % 6) as usize,
         S3GuardMode::MpOnly => (h & 1) as usize,
@@ -295,7 +295,11 @@ pub fn augment_decision_s3_v72(
                 t37 as u32
             };
             let lo = ((*ev >> 16) & 0x3F) as i8;
-            let nlo = if lo < 27 { permute_face_s3(lo, perm_id) as u32 } else { lo as u32 };
+            let nlo = if lo < 27 {
+                permute_face_s3(lo, perm_id) as u32
+            } else {
+                lo as u32
+            };
             *ev = (*ev & !(0x3F << 6) & !(0x3F << 16)) | (nt37 << 6) | (nlo << 16);
         }
     }
@@ -393,14 +397,39 @@ mod tests {
             .unwrap_or_else(|e| panic!("{label}: raw-swapped replay failed: {e}"));
 
         let n_dec = g_orig.legal_u8.len();
-        assert_eq!(n_dec, g_raw_swap.legal_u8.len(), "{label}: decision count mismatch");
-        assert_eq!(g_orig.scores, g_raw_swap.scores, "{label}: final scores mismatch");
-        assert_eq!(g_orig.ranks, g_raw_swap.ranks, "{label}: final ranks mismatch");
-        assert_eq!(g_orig.seats_u8, g_raw_swap.seats_u8, "{label}: seats mismatch");
-        assert_eq!(g_orig.legal_u8, g_raw_swap.legal_u8, "{label}: legal counts mismatch");
-        assert_eq!(g_orig.b2a_tenpai_u8, g_raw_swap.b2a_tenpai_u8, "{label}: b2a mismatch");
-        assert_eq!(g_orig.b3_delta_f32, g_raw_swap.b3_delta_f32, "{label}: b3_delta mismatch");
-        assert_eq!(g_orig.b3_outcome_u8, g_raw_swap.b3_outcome_u8, "{label}: b3_outcome mismatch");
+        assert_eq!(
+            n_dec,
+            g_raw_swap.legal_u8.len(),
+            "{label}: decision count mismatch"
+        );
+        assert_eq!(
+            g_orig.scores, g_raw_swap.scores,
+            "{label}: final scores mismatch"
+        );
+        assert_eq!(
+            g_orig.ranks, g_raw_swap.ranks,
+            "{label}: final ranks mismatch"
+        );
+        assert_eq!(
+            g_orig.seats_u8, g_raw_swap.seats_u8,
+            "{label}: seats mismatch"
+        );
+        assert_eq!(
+            g_orig.legal_u8, g_raw_swap.legal_u8,
+            "{label}: legal counts mismatch"
+        );
+        assert_eq!(
+            g_orig.b2a_tenpai_u8, g_raw_swap.b2a_tenpai_u8,
+            "{label}: b2a mismatch"
+        );
+        assert_eq!(
+            g_orig.b3_delta_f32, g_raw_swap.b3_delta_f32,
+            "{label}: b3_delta mismatch"
+        );
+        assert_eq!(
+            g_orig.b3_outcome_u8, g_raw_swap.b3_outcome_u8,
+            "{label}: b3_outcome mismatch"
+        );
 
         for d in 0..n_dec {
             let lc = usize::from(g_orig.legal_u8[d]);
@@ -417,8 +446,7 @@ mod tests {
                 [d * TILE_FACES..(d + 1) * TILE_FACES]
                 .try_into()
                 .unwrap();
-            let orig_b2b: [u64; 3] =
-                g_orig.b2b_waits_u64[d * 3..(d + 1) * 3].try_into().unwrap();
+            let orig_b2b: [u64; 3] = g_orig.b2b_waits_u64[d * 3..(d + 1) * 3].try_into().unwrap();
 
             // 1. Apply swap once -> must match raw-swapped replay bit-for-bit.
             let mut tok = orig_tok;
@@ -456,7 +484,10 @@ mod tests {
             let chosen_got = &acts[c_orig * ACTION_WIDTH..(c_orig + 1) * ACTION_WIDTH];
             let chosen_ref = &g_raw_swap.actions_i8
                 [(off_b + c_ref) * ACTION_WIDTH..(off_b + c_ref + 1) * ACTION_WIDTH];
-            assert_eq!(chosen_got, chosen_ref, "{label} dec {d}: chosen descriptor mismatch");
+            assert_eq!(
+                chosen_got, chosen_ref,
+                "{label} dec {d}: chosen descriptor mismatch"
+            );
 
             // Full multiset of candidate rows (sorted by action_id) must match bit-for-bit.
             let (rows_got_arr, rem_got) = acts.as_chunks::<ACTION_WIDTH>();
@@ -469,12 +500,18 @@ mod tests {
             let mut rows_ref: Vec<[i8; ACTION_WIDTH]> = rows_ref_arr.to_vec();
             rows_got.sort_unstable();
             rows_ref.sort_unstable();
-            assert_eq!(rows_got, rows_ref, "{label} dec {d}: candidate descriptor set mismatch");
+            assert_eq!(
+                rows_got, rows_ref,
+                "{label} dec {d}: candidate descriptor set mismatch"
+            );
 
             // 2. Apply swap a second time -> exact bit-for-bit involution including row order.
             augment_decision_mp_swap(&mut tok, &mut acts, lc, Some(&mut b1), Some(&mut b2b));
             assert_eq!(tok, orig_tok, "{label} dec {d}: token involution failed");
-            assert_eq!(acts, orig_acts, "{label} dec {d}: actions involution failed");
+            assert_eq!(
+                acts, orig_acts,
+                "{label} dec {d}: actions involution failed"
+            );
             assert_eq!(b1, orig_b1, "{label} dec {d}: b1 involution failed");
             assert_eq!(b2b, orig_b2b, "{label} dec {d}: b2b involution failed");
         }
@@ -484,25 +521,44 @@ mod tests {
     fn mp_swap_exact_involution_and_raw_mjai_equivalence_synthetic_and_houou() {
         // Synthetic game covering fused Riichi (tedashi + tsumogiri), red 5m/5p, Chi, Pon, Ankan, Kakan, Ron.
         let synth = concat!(
-            r#"{"type":"start_game","names":["p0","p1","p2","p3"]}"#, "\n",
-            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"scores":[25000,25000,25000,25000],"dora_marker":"4m","tehais":[["2m","3m","4m","5mr","6m","7m","2p","3p","4p","5s","6s","7s","E"],["1m","1m","5p","5p","5pr","P","1s","2s","3s","7s","8s","9s","S"],["1m","1m","1p","2p","3p","4p","6p","7p","8p","9p","P","W","N"],["2m","3m","4m","7m","8m","9m","1s","2s","3s","7p","8p","9p","C"]]}"#, "\n",
-            r#"{"type":"tsumo","actor":0,"pai":"1m"}"#, "\n",
-            r#"{"type":"reach","actor":0}"#, "\n",
-            r#"{"type":"dahai","actor":0,"pai":"1m","tsumogiri":true}"#, "\n",
-            r#"{"type":"reach_accepted","actor":0}"#, "\n",
-            r#"{"type":"pon","actor":1,"target":0,"pai":"1m","consumed":["1m","1m"]}"#, "\n",
-            r#"{"type":"dahai","actor":1,"pai":"S","tsumogiri":false}"#, "\n",
-            r#"{"type":"tsumo","actor":2,"pai":"5p"}"#, "\n",
-            r#"{"type":"dahai","actor":2,"pai":"5p","tsumogiri":true}"#, "\n",
-            r#"{"type":"tsumo","actor":3,"pai":"C"}"#, "\n",
-            r#"{"type":"dahai","actor":3,"pai":"C","tsumogiri":true}"#, "\n",
-            r#"{"type":"tsumo","actor":0,"pai":"9p"}"#, "\n",
-            r#"{"type":"dahai","actor":0,"pai":"9p","tsumogiri":true}"#, "\n",
-            r#"{"type":"tsumo","actor":1,"pai":"E"}"#, "\n",
-            r#"{"type":"dahai","actor":1,"pai":"E","tsumogiri":true}"#, "\n",
-            r#"{"type":"hora","actor":0,"target":1,"pai":"E","deltas":[12000,-12000,0,0]}"#, "\n",
-            r#"{"type":"end_kyoku"}"#, "\n",
-            r#"{"type":"end_game"}"#, "\n"
+            r#"{"type":"start_game","names":["p0","p1","p2","p3"]}"#,
+            "\n",
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyotaku":0,"oya":0,"scores":[25000,25000,25000,25000],"dora_marker":"4m","tehais":[["2m","3m","4m","5mr","6m","7m","2p","3p","4p","5s","6s","7s","E"],["1m","1m","5p","5p","5pr","P","1s","2s","3s","7s","8s","9s","S"],["1m","1m","1p","2p","3p","4p","6p","7p","8p","9p","P","W","N"],["2m","3m","4m","7m","8m","9m","1s","2s","3s","7p","8p","9p","C"]]}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":0,"pai":"1m"}"#,
+            "\n",
+            r#"{"type":"reach","actor":0}"#,
+            "\n",
+            r#"{"type":"dahai","actor":0,"pai":"1m","tsumogiri":true}"#,
+            "\n",
+            r#"{"type":"reach_accepted","actor":0}"#,
+            "\n",
+            r#"{"type":"pon","actor":1,"target":0,"pai":"1m","consumed":["1m","1m"]}"#,
+            "\n",
+            r#"{"type":"dahai","actor":1,"pai":"S","tsumogiri":false}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":2,"pai":"5p"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":2,"pai":"5p","tsumogiri":true}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":3,"pai":"C"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":3,"pai":"C","tsumogiri":true}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":0,"pai":"9p"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":0,"pai":"9p","tsumogiri":true}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":1,"pai":"E"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":1,"pai":"E","tsumogiri":true}"#,
+            "\n",
+            r#"{"type":"hora","actor":0,"target":1,"pai":"E","deltas":[12000,-12000,0,0]}"#,
+            "\n",
+            r#"{"type":"end_kyoku"}"#,
+            "\n",
+            r#"{"type":"end_game"}"#,
+            "\n"
         );
         assert_game_mp_involution_and_replay_equivalence(synth.as_bytes(), "synthetic");
 
@@ -530,7 +586,10 @@ mod tests {
                     break;
                 }
             }
-            assert!(verified >= 3, "expected >= 3 real Houou 2025 games verified");
+            assert!(
+                verified >= 3,
+                "expected >= 3 real Houou 2025 games verified"
+            );
         }
     }
 
@@ -546,7 +605,10 @@ mod tests {
         assert_eq!(swap_action_id_mp(121), 122);
         assert_eq!(swap_action_id_mp(124), 124);
         assert_eq!(swap_action_id_mp(71), 71);
-        assert_eq!(swap_waits_mask_mp(swap_waits_mask_mp(0x3_55AA_1234)), 0x3_55AA_1234);
+        assert_eq!(
+            swap_waits_mask_mp(swap_waits_mask_mp(0x3_55AA_1234)),
+            0x3_55AA_1234
+        );
     }
 
     #[test]

@@ -18,6 +18,7 @@
 #include <string>
 #include <type_traits>
 
+#include "aivat_launch.hpp"
 #include "fast_hand.hpp"
 #include "fast_state.hpp"
 #include "mahcu/action.hpp"
@@ -1892,10 +1893,11 @@ __device__ __forceinline__ u64 kokushi_wait_mask_reg(u32 hm, u32 hp, u32 hs, u32
 
 __device__ __forceinline__ u64
 imag_win_mask_13(const Tables& tables, u32 hm, u32 hp, u32 hs, u32 hz) noexcept {
+    u64 mask = swar::fast_can_win_mask<true>(tables, hm, hp, hs, hz);
     if (swar::fast_kokushi_candidate(hm, hp, hs)) {
-        return kokushi_wait_mask_reg(hm, hp, hs, hz);
+        mask |= kokushi_wait_mask_reg(hm, hp, hs, hz);
     }
-    return swar::fast_can_win_mask<true>(tables, hm, hp, hs, hz);
+    return mask;
 }
 
 __device__ __forceinline__ void imag_flush_deck_lane(
@@ -2239,6 +2241,16 @@ void launch_aivat_pre_action_ura(
 }  // namespace mahcu::aivat_detail
 
 namespace mahcu {
+namespace {
+
+void check_aivat_launch(const char* kernel_name) {
+    const cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        throw std::runtime_error(std::string(kernel_name) + ": " + cudaGetErrorString(err));
+    }
+}
+
+}  // namespace
 
 void aivat_rl_sync_reset_lanes_async(
     const CudaBatch& batch,
@@ -2257,6 +2269,7 @@ void aivat_rl_sync_reset_lanes_async(
     aivat_detail::aivat_rl_sync_reset_lanes_kernel<<<blocks, 256U, 0U, stream>>>(
         {fb, d_states_4b, d_mask_b_opt}
     );
+    check_aivat_launch("aivat_rl_sync_reset_lanes_kernel");
 }
 
 void aivat_rl_extract_step_delta_async(const AivatRlExtractStepDesc& desc, void* cuda_stream) {
@@ -2276,6 +2289,7 @@ void aivat_rl_extract_step_delta_async(const AivatRlExtractStepDesc& desc, void*
         desc.games,
         desc.delta_stride,
     });
+    check_aivat_launch("aivat_rl_extract_step_delta_kernel");
 }
 
 void imag_deal_capture_step_async(
@@ -2311,6 +2325,7 @@ void imag_deal_capture_step_async(
         desc.cur_t,
         capped,
     });
+    check_aivat_launch("imag_deal_capture_step_kernel");
     dst_imag_batch.mark_fast_dirty();
 }
 
@@ -2344,6 +2359,7 @@ void imag_deal_reshuffle_async(
             desc.enable_ura_dora ? static_cast<u8>(1U) : static_cast<u8>(0U),
             desc.enable_special_abortive ? static_cast<u8>(1U) : static_cast<u8>(0U),
         });
+    check_aivat_launch("imag_deal_reshuffle_kernel");
     imag_batch.mark_fast_dirty();
 }
 
@@ -2370,6 +2386,10 @@ void imag_deal_download_states(
     struct DevUnpackGuard {
         State* states = nullptr;
         u32* deals = nullptr;
+
+        DevUnpackGuard() = default;
+        DevUnpackGuard(const DevUnpackGuard&) = delete;
+        DevUnpackGuard& operator=(const DevUnpackGuard&) = delete;
 
         ~DevUnpackGuard() {
             if (states != nullptr) {

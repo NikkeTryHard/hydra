@@ -312,7 +312,7 @@ constexpr std::size_t v72_estimate_param_count(const V72ModelConfig& c) noexcept
 
     // Causal Depthwise-Conv1d(k=5, d=128) + GRU(d=128) + scatter proj [W, 2*128]
     if (c.enable_event_gru) {
-        const std::size_t emb_p = (4U + 10U + 37U + 2U + 8U + 34U) * ed;
+        const std::size_t emb_p = (4U + 10U + 38U + 8U + 2U + 4U) * ed;  // kEventEmbTotalRows = 66
         const std::size_t conv_p = 2U * (static_cast<std::size_t>(c.event_conv_k) * ed + ed);
         const std::size_t gru_p = 3U * ed * ed + 3U * ed * ed + 6U * ed;
         const std::size_t proj_p = w * (2U * ed);
@@ -339,9 +339,9 @@ constexpr std::size_t v72_estimate_param_count(const V72ModelConfig& c) noexcept
         total += 4U * w + 4U;
     }
 
-    // Public Actor B1_CD1 + B2a + B2b belief heads (rank = 64)
+    // Public Actor B1_CD1 + B2a + B2b belief heads (rank = kV72BeliefRank = 128)
     if (!c.is_priv_qcritic) {
-        total += (64U + 64U + 192U + 3U + 3U) * w + (4U * 37U) + 6U;
+        total += (128U + 128U + 384U + 3U + 3U) * w + (4U * 37U) + 6U;
     }
     return total;
 }

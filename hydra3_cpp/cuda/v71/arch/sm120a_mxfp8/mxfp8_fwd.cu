@@ -275,8 +275,10 @@ void v71_forward_mxfp8_sm120a(
     cudaStream_t stream
 ) {
     const V71ModelConfig& cfg = params.config();
+    const bool want_belief = (out.b1_logits_out != nullptr) || (out.b2a_logits_out != nullptr) ||
+        (out.b2b_logits_out != nullptr);
     if (in.batch <= 0 || !v71_mxfp8_sm120a_supported() || (cfg.width % 128) != 0 ||
-        (cfg.ff % 128) != 0 || in.batch > mx_ws.max_batch) {
+        (cfg.ff % 128) != 0 || in.batch > mx_ws.max_batch || want_belief) {
         runner.forward(params, base_ws, in, out, stream);
         return;
     }

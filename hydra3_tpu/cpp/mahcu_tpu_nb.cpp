@@ -10,14 +10,14 @@
 
 namespace nb = nanobind;
 using hydra3::tpu_host::CohortBuffers;
+using hydra3::tpu_host::compute_flat_part_layout;
+using hydra3::tpu_host::compute_flat_raw_k_layout;
 using hydra3::tpu_host::FlatPartBuffer;
 using hydra3::tpu_host::FlatPartLayout;
 using hydra3::tpu_host::FlatRawKLayout;
 using hydra3::tpu_host::MahCuTpuPool;
 using hydra3::tpu_host::RawKFlatBuffer;
 using hydra3::tpu_host::SliceU32;
-using hydra3::tpu_host::compute_flat_part_layout;
-using hydra3::tpu_host::compute_flat_raw_k_layout;
 
 namespace {
 
@@ -39,7 +39,9 @@ inline const std::uint8_t* require_u8_mask(
         (dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool) &&
          dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) &&
          dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int))) {
-        throw std::invalid_argument(std::string(name) + " must be 1-byte contiguous bool/uint8/int8 array");
+        throw std::invalid_argument(
+            std::string(name) + " must be 1-byte contiguous bool/uint8/int8 array"
+        );
     }
     return static_cast<const std::uint8_t*>(arr.data());
 }
@@ -85,7 +87,9 @@ nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
     const std::size_t M = static_cast<std::size_t>(bf.max_tc);
     nb::dict d;
     d["tok_pub_u16"] = view_nd(
-        bf.tok_pub.ptr, {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}, self_obj
+        bf.tok_pub.ptr,
+        {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)},
+        self_obj
     );
     d["tok_pub_pad128_u16"] = view_nd(bf.tok_pub_pad128.ptr, {B, 39U, 128U}, self_obj);
     d["priv_extra_u16"] = view_nd(
@@ -195,7 +199,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         &flat_raw_k_slices_py,
         nb::arg("K"),
         nb::arg("Bc"),
-        "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 K-step RolloutRawStep H2D."
+        "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 K-step "
+        "RolloutRawStep H2D."
     );
 
     nb::class_<MahCuTpuPool>(m, "MahCuTpuPool")
@@ -233,7 +238,13 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                bool indep_dir_seeds) {
                 nb::gil_scoped_release release;
                 self.reset_eval_quads(
-                    cohort, eval_seed, quad_offset, encode_priv, skip_compact, swap_seats, indep_dir_seeds
+                    cohort,
+                    eval_seed,
+                    quad_offset,
+                    encode_priv,
+                    skip_compact,
+                    swap_seats,
+                    indep_dir_seeds
                 );
             },
             nb::arg("cohort"),
@@ -248,7 +259,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             "step_and_encode",
             [](MahCuTpuPool& self,
                int cohort,
-               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> actions,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   actions,
                bool encode_priv,
                bool auto_reset,
                bool skip_compact,
@@ -259,7 +271,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 const auto* ptr = actions.data();
                 nb::gil_scoped_release release;
                 return self.step_and_encode(
-                    cohort, ptr, encode_priv, auto_reset, skip_compact, stop_at_kyoku
+                    cohort,
+                    ptr,
+                    encode_priv,
+                    auto_reset,
+                    skip_compact,
+                    stop_at_kyoku
                 );
             },
             nb::arg("cohort"),
@@ -282,13 +299,21 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             [](MahCuTpuPool& self,
                int src_cohort,
                int dst_cohort,
-               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> src_indices,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   src_indices,
                std::uint64_t pair_seed_base,
                bool skip_compact) {
                 const int n_pairs = static_cast<int>(src_indices.shape(0));
                 const auto* ptr = src_indices.data();
                 nb::gil_scoped_release release;
-                self.clone_crn_pairs(src_cohort, dst_cohort, ptr, n_pairs, pair_seed_base, skip_compact);
+                self.clone_crn_pairs(
+                    src_cohort,
+                    dst_cohort,
+                    ptr,
+                    n_pairs,
+                    pair_seed_base,
+                    skip_compact
+                );
             },
             nb::arg("src_cohort"),
             nb::arg("dst_cohort"),
@@ -298,13 +323,16 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "clear_fork_snaps",
-            [](MahCuTpuPool& self) { self.clear_fork_snaps(); }
+            [](MahCuTpuPool& self) {
+                self.clear_fork_snaps();
+            }
         )
         .def(
             "save_fork_snaps",
             [](MahCuTpuPool& self,
                int src_cohort,
-               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> src_indices,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   src_indices,
                int dst_offset,
                int tick_meta) {
                 const int cnt = static_cast<int>(src_indices.shape(0));
@@ -324,13 +352,17 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 const std::size_t total = src.size();
                 const std::size_t n = (count < 0) ? total : static_cast<std::size_t>(count);
                 if (n > total) {
-                    throw std::out_of_range("get_fork_snap_live_walls: count exceeds buffered snapshot count");
+                    throw std::out_of_range(
+                        "get_fork_snap_live_walls: count exceeds buffered snapshot count"
+                    );
                 }
                 auto* data = new std::int32_t[std::max<std::size_t>(1U, n)];
                 if (n > 0U) {
                     std::memcpy(data, src.data(), n * sizeof(std::int32_t));
                 }
-                nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<std::int32_t*>(p); });
+                nb::capsule owner(data, [](void* p) noexcept {
+                    delete[] static_cast<std::int32_t*>(p);
+                });
                 const std::size_t shape[1] = {n};
                 return nb::ndarray<nb::numpy, std::int32_t>(data, 1U, shape, owner);
             },
@@ -343,14 +375,18 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 const std::size_t total = src.size() / 4U;
                 const std::size_t n = (count < 0) ? total : static_cast<std::size_t>(count);
                 if (n > total) {
-                    throw std::out_of_range("get_fork_snap_meta: count exceeds buffered snapshot count");
+                    throw std::out_of_range(
+                        "get_fork_snap_meta: count exceeds buffered snapshot count"
+                    );
                 }
                 const std::size_t elems = n * 4U;
                 auto* data = new std::int32_t[std::max<std::size_t>(1U, elems)];
                 if (elems > 0U) {
                     std::memcpy(data, src.data(), elems * sizeof(std::int32_t));
                 }
-                nb::capsule owner(data, [](void* p) noexcept { delete[] static_cast<std::int32_t*>(p); });
+                nb::capsule owner(data, [](void* p) noexcept {
+                    delete[] static_cast<std::int32_t*>(p);
+                });
                 const std::size_t shape[2] = {n, 4U};
                 return nb::ndarray<nb::numpy, std::int32_t>(data, 2U, shape, owner);
             },
@@ -367,7 +403,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                bool skip_compact) {
                 nb::gil_scoped_release release;
                 self.materialize_crn_forks(
-                    dst_cohort, num_pairs, pair_seed_base, encode_priv, src_pair_offset, skip_compact
+                    dst_cohort,
+                    num_pairs,
+                    pair_seed_base,
+                    encode_priv,
+                    src_pair_offset,
+                    skip_compact
                 );
             },
             nb::arg("dst_cohort"),
@@ -381,7 +422,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             "materialize_crn_forks_indexed",
             [](MahCuTpuPool& self,
                int dst_cohort,
-               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> snap_indices,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   snap_indices,
                int k_branches,
                std::uint64_t pair_seed_base,
                bool encode_priv,
@@ -390,7 +432,13 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 const auto* ptr = snap_indices.data();
                 nb::gil_scoped_release release;
                 self.materialize_crn_forks_indexed(
-                    dst_cohort, ptr, num_roots, k_branches, pair_seed_base, encode_priv, skip_compact
+                    dst_cohort,
+                    ptr,
+                    num_roots,
+                    k_branches,
+                    pair_seed_base,
+                    encode_priv,
+                    skip_compact
                 );
             },
             nb::arg("dst_cohort"),
@@ -471,8 +519,10 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int b_maj,
                int b_min) {
                 auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
-                const auto* um_ptr = require_u8_mask(use_minor, pool.batch_per_cohort(), "use_minor");
-                const auto* dm_ptr = require_u8_mask(done_mask, pool.batch_per_cohort(), "done_mask");
+                const auto* um_ptr =
+                    require_u8_mask(use_minor, pool.batch_per_cohort(), "use_minor");
+                const auto* dm_ptr =
+                    require_u8_mask(done_mask, pool.batch_per_cohort(), "done_mask");
                 FlatPartBuffer* fb_ptr = nullptr;
                 {
                     nb::gil_scoped_release release;

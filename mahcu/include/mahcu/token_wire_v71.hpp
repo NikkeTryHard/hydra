@@ -767,9 +767,12 @@ inline void encode_actor_tokens_v71(
             yakuhai = 0.5F;
         } else if (f >= 27) {
             const int w = f - 27;
-            yakuhai = (w == round_wind && w == actor_sw)
-                ? 1.0F
-                : ((w == round_wind || w == actor_sw) ? 0.5F : 0.0F);
+            if (w == round_wind) {
+                yakuhai += 0.5F;
+            }
+            if (w == actor_sw) {
+                yakuhai += 0.5F;
+            }
         }
         const bool disc_legal = !public_view && ctx.active &&
             (state.legal_action_mask[f] != 0U ||

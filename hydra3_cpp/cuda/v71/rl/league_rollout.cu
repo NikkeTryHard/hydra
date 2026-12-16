@@ -12,6 +12,7 @@
 #include "hydra3/seed.hpp"
 #include "hydra3/v71/rl.hpp"
 #include "hydra3/v71/shared_fwd_ws.hpp"
+#include "v71/rl/h100_tiers.hpp"
 
 namespace hydra3::v71 {
 
@@ -608,35 +609,6 @@ struct V71LeagueRolloutCollector::Impl {
     int unified_mode = -1;
     u32* h_pin = nullptr;
 
-    static int h100_round_batch(int b) noexcept {
-        constexpr std::array<int, 18> kT = {
-            1,
-            2,
-            4,
-            8,
-            16,
-            24,
-            32,
-            48,
-            64,
-            96,
-            128,
-            168,
-            192,
-            256,
-            384,
-            512,
-            768,
-            1024,
-        };
-        for (const int t : kT) {
-            if (b <= t) {
-                return t;
-            }
-        }
-        return b;
-    }
-
     Impl(V71ModelConfig ac, int max_g, PrecisionMode pr, const V71ModelConfig* pc)
         : mg(max_g),
           cap(compute_safe_cand_cap(max_g)),
@@ -651,7 +623,7 @@ struct V71LeagueRolloutCollector::Impl {
                 if (pc != nullptr) {
                     scfg.priv_feat_dim = pc->priv_feat_dim;
                 }
-                const int sh_b = std::max(mg, h100_round_batch(mg));
+                const int sh_b = std::max(mg, detail::h100_round_batch(mg));
                 const int sh_c = std::max(cap, compute_safe_cand_cap(sh_b));
                 sh_ws = std::make_unique<V71SharedForwardWorkspace>(
                     scfg,

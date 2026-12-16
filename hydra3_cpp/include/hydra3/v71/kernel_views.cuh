@@ -14,11 +14,9 @@
 
 namespace hydra3::v71::kernels {
 
-// ============================================================================
 // Architecture-Neutral BF16 / Tensor-Core Kernel View Structs
 // Shared by cuda/v71/arch/g4/, cuda/v71/arch/h100/, and cuda/v71/runtime/
 // without cross-architecture header coupling.
-// ============================================================================
 
 struct AttnG1TcG4FwdViews {
     const float* q_norm = nullptr;  // [B, 39, W]
@@ -176,9 +174,7 @@ using AttnResDqBf16Views = AttnResDqBf16G4Views;
 
 namespace hydra3::v71 {
 
-// ============================================================================
 // Architecture-Neutral Fixed-Shape BC Microbatch Graph Arguments
-// ============================================================================
 struct V71BcGraphMicroArgs {
     const V71PolicyParams* params = nullptr;
     V71PolicyTrainer* trainer = nullptr;

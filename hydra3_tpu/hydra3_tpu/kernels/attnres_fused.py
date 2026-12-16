@@ -13,11 +13,10 @@ from __future__ import annotations
 from functools import partial
 
 import jax
-import jax.lax as lax
 import jax.numpy as jnp
+from jax import lax
 
 from . import make_tpu_compiler_params, pl, pltpu
-
 
 _LOG2E = 1.4426950408889634
 
@@ -34,8 +33,8 @@ def _choose_tile(m_raw: int) -> tuple[int, int]:
 
 
 def _attnres_fwd_pallas(
-    srcs_pad: tuple[jax.Array, ...],   # M x [M_pad, W] bf16
-    q_8w: jax.Array,                   # [8, W] bf16
+    srcs_pad: tuple[jax.Array, ...],  # M x [M_pad, W] bf16
+    q_8w: jax.Array,  # [8, W] bf16
     *,
     eps: float,
     m_tile: int,
@@ -88,9 +87,9 @@ def _attnres_fwd_pallas(
 
 
 def _attnres_bwd_pallas(
-    srcs_pad: tuple[jax.Array, ...],   # M x [M_pad, W] bf16
-    dy_pad: jax.Array,                 # [M_pad, W] bf16 (zeroed on padded tail!)
-    q_8w: jax.Array,                   # [8, W] bf16
+    srcs_pad: tuple[jax.Array, ...],  # M x [M_pad, W] bf16
+    dy_pad: jax.Array,  # [M_pad, W] bf16 (zeroed on padded tail!)
+    q_8w: jax.Array,  # [8, W] bf16
     *,
     eps: float,
     m_tile: int,
@@ -116,9 +115,9 @@ def _attnres_bwd_pallas(
         def _init():
             dq_acc[...] = jnp.zeros((8, W), dtype=jnp.float32)
 
-        q_8 = q_ref[...].astype(jnp.float32)       # [8, W]
-        qv = q_8[None, :, :]                       # [1, 8, W]
-        dy = dy_ref[...].astype(jnp.float32)       # [m_tile, W]
+        q_8 = q_ref[...].astype(jnp.float32)  # [8, W]
+        qv = q_8[None, :, :]  # [1, 8, W]
+        dy = dy_ref[...].astype(jnp.float32)  # [m_tile, W]
 
         xs, rstds, xunits, logits = [], [], [], []
         for k in range(M):
@@ -163,7 +162,7 @@ def _attnres_bwd_pallas(
 
     in_specs = [pl.BlockSpec((m_tile, W), lambda i: (i, 0)) for _ in range(M)]
     in_specs.append(pl.BlockSpec((m_tile, W), lambda i: (i, 0)))  # dy
-    in_specs.append(pl.BlockSpec((8, W), lambda i: (0, 0)))       # q_8w
+    in_specs.append(pl.BlockSpec((8, W), lambda i: (0, 0)))  # q_8w
     out_shapes = tuple(jax.ShapeDtypeStruct((M_pad, W), jnp.bfloat16) for _ in range(M)) + (
         jax.ShapeDtypeStruct((8, W), jnp.float32),
     )
@@ -204,7 +203,8 @@ def make_attnres_fused_op(*, interpret: bool = False):
             pad_len = m_pad - m_raw
             srcs_pad = tuple(
                 jnp.pad(s.reshape(m_raw, W).astype(jnp.bfloat16), ((0, pad_len), (0, 0)))
-                if pad_len > 0 else s.reshape(m_raw, W).astype(jnp.bfloat16)
+                if pad_len > 0
+                else s.reshape(m_raw, W).astype(jnp.bfloat16)
                 for s in srcs
             )
             q_8w = jnp.broadcast_to(q_param.astype(jnp.bfloat16)[None, :], (8, W))
@@ -221,7 +221,8 @@ def make_attnres_fused_op(*, interpret: bool = False):
             pad_len = m_pad - m_raw
             srcs_pad = tuple(
                 jnp.pad(s.reshape(m_raw, W).astype(jnp.bfloat16), ((0, pad_len), (0, 0)))
-                if pad_len > 0 else s.reshape(m_raw, W).astype(jnp.bfloat16)
+                if pad_len > 0
+                else s.reshape(m_raw, W).astype(jnp.bfloat16)
                 for s in srcs
             )
             q_8w = jnp.broadcast_to(q_param.astype(jnp.bfloat16)[None, :], (8, W))
@@ -241,8 +242,12 @@ def make_attnres_fused_op(*, interpret: bool = False):
             dy_flat = dy.reshape(m_raw, W).astype(jnp.bfloat16)
             if m_pad > m_raw:
                 dy_flat = jnp.pad(dy_flat, ((0, m_pad - m_raw), (0, 0)))
-            outs = _attnres_bwd_pallas(srcs_pad, dy_flat, q_8w, eps=eps, m_tile=m_tile, interpret=interpret)
-            d_srcs = tuple(outs[k][:m_raw].reshape(B, S, W).astype(dt_srcs[k].dtype) for k in range(M))
+            outs = _attnres_bwd_pallas(
+                srcs_pad, dy_flat, q_8w, eps=eps, m_tile=m_tile, interpret=interpret
+            )
+            d_srcs = tuple(
+                outs[k][:m_raw].reshape(B, S, W).astype(dt_srcs[k].dtype) for k in range(M)
+            )
             d_q = jnp.sum(outs[M], axis=0).astype(dt_q.dtype)
             return d_srcs + (d_q,)
 

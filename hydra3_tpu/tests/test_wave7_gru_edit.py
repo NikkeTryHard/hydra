@@ -12,11 +12,8 @@ import os
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 import jax
-import jax.lax as lax
 import jax.numpy as jnp
 import numpy as np
-from jax import export
-
 from hydra3_tpu.config import V72ModelConfig
 from hydra3_tpu.kernels.edit_scorer_sc import (
     _sc_gather_rows_impl,
@@ -44,6 +41,7 @@ from hydra3_tpu.model import (
     event_gru_forward,
 )
 from hydra3_tpu.safetensors_io import init_model_params
+from jax import export, lax
 
 _EG_KEYS = (
     "event_gru.emb_table",
@@ -75,7 +73,9 @@ def _make_eg_params(seed: int = 7, *, nonzero_biases: bool = True) -> dict[str, 
     if nonzero_biases:
         rng = np.random.default_rng(seed + 100)
         for bk in ("event_gru.dw1_b", "event_gru.dw2_b", "event_gru.gru_bx", "event_gru.gru_bh"):
-            eg_params[bk] = jnp.asarray(rng.normal(0.0, 0.15, eg_params[bk].shape).astype(np.float32))
+            eg_params[bk] = jnp.asarray(
+                rng.normal(0.0, 0.15, eg_params[bk].shape).astype(np.float32)
+            )
     return eg_params
 
 
@@ -103,15 +103,15 @@ def _make_rich_events(rng: np.random.Generator, B: int) -> jax.Array:
     ev = rng.integers(0, 1 << 22, size=(B, 72), dtype=np.uint32)
     if B >= 4:
         # Game 1: red fives (34, 35, 36), null tile (37), kind==0 mid-stream, kind==9 DoraReveal
-        ev[1, 0] = _pack_event(0, 1, 34, 0, 1, 0)   # red 5m -> face 4
-        ev[1, 1] = _pack_event(1, 2, 35, 1, 2, 0)   # red 5p -> face 13
-        ev[1, 2] = _pack_event(2, 3, 36, 0, 3, 0)   # red 5s -> face 22
-        ev[1, 3] = _pack_event(3, 9, 10, 0, 4, 0)   # DoraReveal (skips seat 34..37!)
-        ev[1, 4] = _pack_event(1, 0, 5, 0, 1, 0)    # kind==0 invalid event mid-sequence
-        ev[1, 5] = _pack_event(2, 12, 5, 0, 1, 0)   # raw_kind > 9 -> clamped to 0
-        ev[1, 6] = _pack_event(0, 4, 34, 0, 2, 3)   # Chi on red 5m (face=4, meld_lo=3 -> chi_geom=2)
+        ev[1, 0] = _pack_event(0, 1, 34, 0, 1, 0)  # red 5m -> face 4
+        ev[1, 1] = _pack_event(1, 2, 35, 1, 2, 0)  # red 5p -> face 13
+        ev[1, 2] = _pack_event(2, 3, 36, 0, 3, 0)  # red 5s -> face 22
+        ev[1, 3] = _pack_event(3, 9, 10, 0, 4, 0)  # DoraReveal (skips seat 34..37!)
+        ev[1, 4] = _pack_event(1, 0, 5, 0, 1, 0)  # kind==0 invalid event mid-sequence
+        ev[1, 5] = _pack_event(2, 12, 5, 0, 1, 0)  # raw_kind > 9 -> clamped to 0
+        ev[1, 6] = _pack_event(0, 4, 34, 0, 2, 3)  # Chi on red 5m (face=4, meld_lo=3 -> chi_geom=2)
         ev[1, 7] = _pack_event(1, 4, 28, 0, 2, 27)  # Honor tile Chi -> chi_geom=0
-        ev[1, 8] = _pack_event(2, 5, 37, 0, 2, 0)   # tile37==37 -> face=-1 (no tile token hit)
+        ev[1, 8] = _pack_event(2, 5, 37, 0, 2, 0)  # tile37==37 -> face=-1 (no tile token hit)
     return jnp.asarray(ev)
 
 
@@ -152,7 +152,10 @@ def _ref_event_gru_pure_fp32(
         * ev_valid[..., None]
     )
     x0 = lax.dot_general(
-        oh66, _f32(params["event_gru.emb_table"]), (((2,), (0,)), ((), ())), precision=lax.Precision.HIGHEST
+        oh66,
+        _f32(params["event_gru.emb_table"]),
+        (((2,), (0,)), ((), ())),
+        precision=lax.Precision.HIGHEST,
     )
     x0_pad = jnp.pad(x0, ((0, 0), (4, 0), (0, 0)))
     p1 = _f32(params["event_gru.dw1_b"])[None, None, :]
@@ -168,7 +171,10 @@ def _ref_event_gru_pure_fp32(
     c2 = jnp.where(t_act[..., None], jax.nn.silu(p2), 0.0)
 
     xg = lax.dot_general(
-        c2, _f32(params["event_gru.gru_wx"]), (((2,), (0,)), ((), ())), precision=lax.Precision.HIGHEST
+        c2,
+        _f32(params["event_gru.gru_wx"]),
+        (((2,), (0,)), ((), ())),
+        precision=lax.Precision.HIGHEST,
     )
     wh = _f32(params["event_gru.gru_wh"])
     bx = _f32(params["event_gru.gru_bx"])
@@ -193,7 +199,8 @@ def _ref_event_gru_pure_fp32(
     A = jnp.concatenate(
         [
             sc_v[:, None, :] & (face[:, None, :] == jnp.arange(34)[None, :, None]),
-            (sc_v & (kind <= 8))[:, None, :] & (rel_seat[:, None, :] == jnp.arange(4)[None, :, None]),
+            (sc_v & (kind <= 8))[:, None, :]
+            & (rel_seat[:, None, :] == jnp.arange(4)[None, :, None]),
             sc_v[:, None, :],
         ],
         axis=1,
@@ -206,7 +213,10 @@ def _ref_event_gru_pure_fp32(
     tl = jnp.einsum("bkt,btd->bkd", Ml, H, precision=lax.Precision.HIGHEST)
     eg = jnp.concatenate([tm, tl], axis=-1)
     return lax.dot_general(
-        eg, _f32(params["event_gru.w_out_proj"]), (((2,), (1,)), ((), ())), precision=lax.Precision.HIGHEST
+        eg,
+        _f32(params["event_gru.w_out_proj"]),
+        (((2,), (1,)), ((), ())),
+        precision=lax.Precision.HIGHEST,
     )
 
 
@@ -223,15 +233,35 @@ def _ref_edit_scorer_pure_fp32(
     emit_regret_head: bool = False,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Pure-FP32 reference of `model.edit_scorer_forward` matching exact CUDA equations."""
-    B, _, W_dim = encoded.shape
+    _B, _, _W_dim = encoded.shape
     TC = desc_i8.shape[0]
     tiles = _f32(encoded[:, 0:34, :])
     seats = _f32(encoded[:, 34:38, :])
     glob = _f32(encoded[:, 38, :])
-    tile_prim = lax.dot_general(tiles, _f32(params["scorer.w_tile_prim"]), (((2,), (1,)), ((), ())), precision=lax.Precision.HIGHEST)
-    tile_edit = lax.dot_general(tiles, _f32(params["scorer.w_tile_edit"]), (((2,), (1,)), ((), ())), precision=lax.Precision.HIGHEST)
-    seat_proj = lax.dot_general(seats, _f32(params["scorer.w_seat"]), (((2,), (1,)), ((), ())), precision=lax.Precision.HIGHEST)
-    glob_proj = lax.dot_general(glob, _f32(params["scorer.w_glob"]), (((1,), (1,)), ((), ())), precision=lax.Precision.HIGHEST)
+    tile_prim = lax.dot_general(
+        tiles,
+        _f32(params["scorer.w_tile_prim"]),
+        (((2,), (1,)), ((), ())),
+        precision=lax.Precision.HIGHEST,
+    )
+    tile_edit = lax.dot_general(
+        tiles,
+        _f32(params["scorer.w_tile_edit"]),
+        (((2,), (1,)), ((), ())),
+        precision=lax.Precision.HIGHEST,
+    )
+    seat_proj = lax.dot_general(
+        seats,
+        _f32(params["scorer.w_seat"]),
+        (((2,), (1,)), ((), ())),
+        precision=lax.Precision.HIGHEST,
+    )
+    glob_proj = lax.dot_general(
+        glob,
+        _f32(params["scorer.w_glob"]),
+        (((1,), (1,)), ((), ())),
+        precision=lax.Precision.HIGHEST,
+    )
 
     slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
     lc = legal_counts.astype(jnp.int32)[:, None]
@@ -254,30 +284,68 @@ def _ref_edit_scorer_pure_fp32(
         axis=0,
     )
     vf = valid_bk[..., None].astype(jnp.float32)
-    m_pri = jax.nn.one_hot(pri_safe, 34, dtype=jnp.float32) * (valid_bk & pri_ok)[..., None].astype(jnp.float32)
+    m_pri = jax.nn.one_hot(pri_safe, 34, dtype=jnp.float32) * (valid_bk & pri_ok)[..., None].astype(
+        jnp.float32
+    )
     m_ed = jnp.sum(
         jax.nn.one_hot(rem_f_safe[:, :, :2], 34, dtype=jnp.float32)
         * (valid_bk[:, :, None] & is_first[:, :, :2])[..., None].astype(jnp.float32),
         axis=2,
     )
-    m_src = jax.nn.one_hot(src_safe, 4, dtype=jnp.float32) * (valid_bk & src_ok)[..., None].astype(jnp.float32)
+    m_src = jax.nn.one_hot(src_safe, 4, dtype=jnp.float32) * (valid_bk & src_ok)[..., None].astype(
+        jnp.float32
+    )
     state_73 = jnp.concatenate([tile_prim, tile_edit, seat_proj, glob_proj[:, None, :]], axis=1)
     M_all = jnp.concatenate([m_pri, m_ed, m_src, vf], axis=-1)
-    s_state = lax.dot_general(M_all, state_73, (((2,), (1,)), ((0,), (0,))), precision=lax.Precision.HIGHEST)
-    s_shared = lax.dot_general(w_shared * vf, shared_tbl, (((2,), (0,)), ((), ())), precision=lax.Precision.HIGHEST)
+    s_state = lax.dot_general(
+        M_all, state_73, (((2,), (1,)), ((0,), (0,))), precision=lax.Precision.HIGHEST
+    )
+    s_shared = lax.dot_general(
+        w_shared * vf, shared_tbl, (((2,), (0,)), ((), ())), precision=lax.Precision.HIGHEST
+    )
     a_bk = s_state + s_shared
     h1 = jax.nn.silu(a_bk)
-    v = lax.dot_general(h1, _f32(params["scorer.w_mid"]), (((2,), (1,)), ((), ())), precision=lax.Precision.HIGHEST) + _f32(params["scorer.b_mid"]) + h1
+    v = (
+        lax.dot_general(
+            h1,
+            _f32(params["scorer.w_mid"]),
+            (((2,), (1,)), ((), ())),
+            precision=lax.Precision.HIGHEST,
+        )
+        + _f32(params["scorer.b_mid"])
+        + h1
+    )
     h2 = jax.nn.silu(v)
     if cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params):
-        q_rk4 = lax.dot_general(h2, _f32(params["scorer.w_q_rank4"]), (((2,), (1,)), ((), ())), precision=lax.Precision.HIGHEST) + _f32(params["scorer.b_q_rank4"])
+        q_rk4 = lax.dot_general(
+            h2,
+            _f32(params["scorer.w_q_rank4"]),
+            (((2,), (1,)), ((), ())),
+            precision=lax.Precision.HIGHEST,
+        ) + _f32(params["scorer.b_q_rank4"])
         u4_vec = jnp.array([1.0, 0.6, 0.0, -1.2], dtype=jnp.float32) if u4 is None else _f32(u4)
         logits = jnp.sum(jax.nn.softmax(q_rk4, axis=-1) * u4_vec, axis=-1)
         reg = None
         if emit_regret_head:
-            reg = lax.dot_general(h2, _f32(params["scorer.w_out"])[None, :], (((2,), (1,)), ((), ())), precision=lax.Precision.HIGHEST)[..., 0] + _f32(params["scorer.b_out"])[0]
+            reg = (
+                lax.dot_general(
+                    h2,
+                    _f32(params["scorer.w_out"])[None, :],
+                    (((2,), (1,)), ((), ())),
+                    precision=lax.Precision.HIGHEST,
+                )[..., 0]
+                + _f32(params["scorer.b_out"])[0]
+            )
     else:
-        raw = lax.dot_general(h2, _f32(params["scorer.w_out"])[None, :], (((2,), (1,)), ((), ())), precision=lax.Precision.HIGHEST)[..., 0] + _f32(params["scorer.b_out"])[0]
+        raw = (
+            lax.dot_general(
+                h2,
+                _f32(params["scorer.w_out"])[None, :],
+                (((2,), (1,)), ((), ())),
+                precision=lax.Precision.HIGHEST,
+            )[..., 0]
+            + _f32(params["scorer.b_out"])[0]
+        )
         cap = 0.0 if cfg.is_priv_qcritic else cfg.logit_softcap
         logits = cap * jnp.tanh(raw / cap) if cap > 0.0 else raw
         q_rk4, reg = None, None
@@ -289,8 +357,16 @@ def _ref_edit_scorer_pure_fp32(
             (reg * vf2) if reg is not None else None,
         )
     a_tc = jnp.zeros((TC + 1,), dtype=jnp.float32).at[flat_dst].add(logits * vf2)[:TC]
-    q_tc = jnp.zeros((TC + 1, 4), dtype=jnp.float32).at[flat_dst].add(q_rk4 * vf2[..., None])[:TC] if q_rk4 is not None else None
-    r_tc = jnp.zeros((TC + 1,), dtype=jnp.float32).at[flat_dst].add(reg * vf2)[:TC] if reg is not None else None
+    q_tc = (
+        jnp.zeros((TC + 1, 4), dtype=jnp.float32).at[flat_dst].add(q_rk4 * vf2[..., None])[:TC]
+        if q_rk4 is not None
+        else None
+    )
+    r_tc = (
+        jnp.zeros((TC + 1,), dtype=jnp.float32).at[flat_dst].add(reg * vf2)[:TC]
+        if reg is not None
+        else None
+    )
     return a_tc, q_tc, r_tc
 
 
@@ -326,10 +402,17 @@ def _make_edit_batch(
                 desc[idx, 7 + r] = int(rng.integers(0, 34)) if r < 2 else desc[idx, 7]
                 desc[idx, 11 + r] = int(rng.integers(0, 2))
             desc[idx, 15] = int(rng.integers(0, 2))
-    return jnp.asarray(desc), jnp.asarray(gid), jnp.asarray(offs), jnp.asarray(lcs_arr, dtype=jnp.int32)
+    return (
+        jnp.asarray(desc),
+        jnp.asarray(gid),
+        jnp.asarray(offs),
+        jnp.asarray(lcs_arr, dtype=jnp.int32),
+    )
 
 
-def _make_scorer_params(is_priv: bool, seed: int) -> tuple[V72ModelConfig, dict[str, jax.Array], list[str]]:
+def _make_scorer_params(
+    is_priv: bool, seed: int
+) -> tuple[V72ModelConfig, dict[str, jax.Array], list[str]]:
     cfg = V72ModelConfig.from_preset("14m", is_priv_qcritic=is_priv)
     params = init_model_params(cfg, seed=seed)
     sc_keys = [k for k in params if k.startswith("scorer.")]
@@ -343,9 +426,7 @@ def _make_scorer_params(is_priv: bool, seed: int) -> tuple[V72ModelConfig, dict[
     return cfg, sc_params, sc_keys
 
 
-# ---------------------------------------------------------------------------
 # Test 1: Upgraded K2_v3 Recurrence (bt <= 256, chunked dwh, BF16 dH, MLIR)
-# ---------------------------------------------------------------------------
 
 
 def test_k2_v3_recurrence_bt256_chunked_dwh_and_mlir() -> None:
@@ -359,7 +440,10 @@ def test_k2_v3_recurrence_bt256_chunked_dwh_and_mlir() -> None:
 
     for B in (1, 16):
         ev = _make_rich_events(rng, B)
-        el = jnp.asarray(([72] if B == 1 else [0, 1, 7, 8, 9, 15, 31, 32, 48, 63, 64, 71, 72, 0, 5, 19]), dtype=jnp.int32)
+        el = jnp.asarray(
+            ([72] if B == 1 else [0, 1, 7, 8, 9, 15, 31, 32, 48, 63, 64, 71, 72, 0, 5, 19]),
+            dtype=jnp.int32,
+        )
         dy = jnp.asarray(rng.normal(0.0, 0.2, (B, 39, 384)).astype(np.float32), dtype=jnp.bfloat16)
 
         y_ref = event_gru_forward(eg_params, ev, el)
@@ -368,9 +452,19 @@ def test_k2_v3_recurrence_bt256_chunked_dwh_and_mlir() -> None:
         if B == 16:
             assert float(jnp.max(jnp.abs(_f32(y_k2[0])))) == 0.0
 
-        gr = jax.grad(lambda p: jnp.sum(_f32(event_gru_forward(p, ev, el)) * _f32(dy)))(eg_params)
-        gk = jax.grad(lambda p: jnp.sum(_f32(event_gru_forward(p, ev, el, custom_gru_tb_fn=gru_tb)) * _f32(dy)))(eg_params)
-        g_rel = max(_rel(gr[k], gk[k]) for k in _EG_KEYS if float(jnp.linalg.norm(_f32(gr[k]))) > 1e-6)
+        gr = jax.grad(
+            lambda p, _ev=ev, _el=el, _dy=dy: jnp.sum(
+                _f32(event_gru_forward(p, _ev, _el)) * _f32(_dy)
+            )
+        )(eg_params)
+        gk = jax.grad(
+            lambda p, _ev=ev, _el=el, _dy=dy: jnp.sum(
+                _f32(event_gru_forward(p, _ev, _el, custom_gru_tb_fn=gru_tb)) * _f32(_dy)
+            )
+        )(eg_params)
+        g_rel = max(
+            _rel(gr[k], gk[k]) for k in _EG_KEYS if float(jnp.linalg.norm(_f32(gr[k]))) > 1e-6
+        )
         assert g_rel < 2e-2, f"K2_v3 B={B} grad rel={g_rel}"
 
     # Verify offline TPU Mosaic MLIR lowering (bt=256, chunked dwh, BF16 dH)
@@ -392,12 +486,12 @@ def test_k2_v3_recurrence_bt256_chunked_dwh_and_mlir() -> None:
         jax.ShapeDtypeStruct((72, B_tpu, 128), jnp.bfloat16),
     )
     assert len(exp.mlir_module()) > 1000
-    print("[PASS] K2_v3 Recurrence (bt<=256, chunked dwh, BF16 dH, B=1/16, detect_races + TPU MLIR)")
+    print(
+        "[PASS] K2_v3 Recurrence (bt<=256, chunked dwh, BF16 dH, B=1/16, detect_races + TPU MLIR)"
+    )
 
 
-# ---------------------------------------------------------------------------
 # Test 2: event_gru_fused_vmem Exact FP32 VJP Parity (All 10 Param Grads)
-# ---------------------------------------------------------------------------
 
 
 def test_event_gru_fused_vmem_exact_fp32_all_grads() -> None:
@@ -416,7 +510,9 @@ def test_event_gru_fused_vmem_exact_fp32_all_grads() -> None:
     assert float(jnp.max(jnp.abs(y_fus[0]))) == 0.0, "ev_len==0 must output exact 0"
 
     gr = jax.grad(lambda p: jnp.sum(_ref_event_gru_pure_fp32(p, ev, el) * dy))(eg_params)
-    gf = jax.grad(lambda p: jnp.sum(event_gru_fused_vmem(p, ev, el, fp32_matmul=True, interpret=True) * dy))(eg_params)
+    gf = jax.grad(
+        lambda p: jnp.sum(event_gru_fused_vmem(p, ev, el, fp32_matmul=True, interpret=True) * dy)
+    )(eg_params)
     worst_abs = 0.0
     worst_rel = 0.0
     for k in _EG_KEYS:
@@ -431,9 +527,7 @@ def test_event_gru_fused_vmem_exact_fp32_all_grads() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Test 3: event_gru_fused_vmem Production BF16 (B=16 & B=256, save_cache, MLIR)
-# ---------------------------------------------------------------------------
 
 
 def test_event_gru_fused_vmem_bf16_b16_b256_and_mlir() -> None:
@@ -443,7 +537,9 @@ def test_event_gru_fused_vmem_bf16_b16_b256_and_mlir() -> None:
     for B in (16, 256):
         ev = _make_rich_events(rng, B)
         if B == 16:
-            el = jnp.asarray([0, 12, 1, 2, 4, 5, 7, 8, 9, 15, 16, 31, 32, 47, 71, 72], dtype=jnp.int32)
+            el = jnp.asarray(
+                [0, 12, 1, 2, 4, 5, 7, 8, 9, 15, 16, 31, 32, 47, 71, 72], dtype=jnp.int32
+            )
         else:
             el_np = rng.integers(0, 73, size=(B,), dtype=np.int32)
             el_np[0] = 0
@@ -456,22 +552,38 @@ def test_event_gru_fused_vmem_bf16_b16_b256_and_mlir() -> None:
         y_fus = event_gru_fused_vmem(eg_params, ev, el, interpret=True)
         f_abs = _max_abs(y_ref, y_fus)
         f_rel = _rel(y_ref, y_fus)
-        assert f_abs < 1e-3 and f_rel < 1e-3, f"BF16 fused B={B} fwd mismatch: abs={f_abs}, rel={f_rel}"
-        assert float(jnp.max(jnp.abs(_f32(y_fus[0])))) == 0.0, f"B={B} ev_len==0 must output exact 0"
+        assert f_abs < 1e-3 and f_rel < 1e-3, (
+            f"BF16 fused B={B} fwd mismatch: abs={f_abs}, rel={f_rel}"
+        )
+        assert float(jnp.max(jnp.abs(_f32(y_fus[0])))) == 0.0, (
+            f"B={B} ev_len==0 must output exact 0"
+        )
 
         # Verify save_cache=True returns identical output + [72, B, 128] bf16 h_all_tb
         if B == 16:
             y_sc, cache = event_gru_fused_vmem(eg_params, ev, el, save_cache=True, interpret=True)
             assert _max_abs(y_fus, y_sc) == 0.0
-            assert cache["h_all_tb"].shape == (72, B, 128) and cache["h_all_tb"].dtype == jnp.bfloat16
+            assert (
+                cache["h_all_tb"].shape == (72, B, 128) and cache["h_all_tb"].dtype == jnp.bfloat16
+            )
             assert float(jnp.max(jnp.abs(_f32(cache["h_all_tb"][:, 0, :])))) == 0.0
 
         # Verify all 10 parameter gradients + d_out on mean loss
-        gr_bf = jax.grad(lambda p: jnp.mean(_f32(event_gru_forward(p, ev, el)) * _f32(dy)))(eg_params)
-        gr_f32 = jax.grad(lambda p: jnp.mean(_f32(event_gru_forward(p, ev, el, gru_fp32_matmul=True)) * _f32(dy)))(
-            eg_params
-        )
-        gf = jax.grad(lambda p: jnp.mean(_f32(event_gru_fused_vmem(p, ev, el, interpret=True)) * _f32(dy)))(eg_params)
+        gr_bf = jax.grad(
+            lambda p, _ev=ev, _el=el, _dy=dy: jnp.mean(
+                _f32(event_gru_forward(p, _ev, _el)) * _f32(_dy)
+            )
+        )(eg_params)
+        gr_f32 = jax.grad(
+            lambda p, _ev=ev, _el=el, _dy=dy: jnp.mean(
+                _f32(event_gru_forward(p, _ev, _el, gru_fp32_matmul=True)) * _f32(_dy)
+            )
+        )(eg_params)
+        gf = jax.grad(
+            lambda p, _ev=ev, _el=el, _dy=dy: jnp.mean(
+                _f32(event_gru_fused_vmem(p, _ev, _el, interpret=True)) * _f32(_dy)
+            )
+        )(eg_params)
 
         worst_abs_bf = max(_max_abs(gr_bf[k], gf[k]) for k in _EG_KEYS)
         worst_rel_f32 = max(_rel(gr_f32[k], gf[k]) for k in _EG_KEYS)
@@ -509,9 +621,7 @@ def test_event_gru_fused_vmem_bf16_b16_b256_and_mlir() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Test 4: edit_scorer_compact (FP32 & BF16, Actor & PrivQ, Overflow Fallback)
-# ---------------------------------------------------------------------------
 
 
 def test_edit_scorer_compact_fp32_bf16_and_overflow() -> None:
@@ -548,18 +658,32 @@ def test_edit_scorer_compact_fp32_bf16_and_overflow() -> None:
             for ret_bk in (True, False):
                 # 1. Pure FP32 Fwd + Bwd (all scorer param grads + d_h_tokens): max_abs < 1e-5
                 r32 = _ref_edit_scorer_pure_fp32(
-                    sc_params, cfg, enc_f32, desc, offs, lcs, return_dense_bk=ret_bk, emit_regret_head=emit_reg
+                    sc_params,
+                    cfg,
+                    enc_f32,
+                    desc,
+                    offs,
+                    lcs,
+                    return_dense_bk=ret_bk,
+                    emit_regret_head=emit_reg,
                 )
                 c32 = edit_scorer_compact(
-                    sc_params, cfg, enc_f32, desc, gid,
-                    cand_offsets=offs, legal_counts=lcs, return_dense_bk=ret_bk,
-                    emit_regret_head=emit_reg, fp32_matmul=True,
+                    sc_params,
+                    cfg,
+                    enc_f32,
+                    desc,
+                    gid,
+                    cand_offsets=offs,
+                    legal_counts=lcs,
+                    return_dense_bk=ret_bk,
+                    emit_regret_head=emit_reg,
+                    fp32_matmul=True,
                 )
                 f32_abs = max(_max_abs(a, b) for a, b in zip(r32, c32) if a is not None)
                 assert f32_abs < 1e-5, f"FP32 {tag} priv={is_priv} bk={ret_bk} fwd_abs={f32_abs}"
 
-                def _loss32(fn, p, e):
-                    a, q, rg = fn(p, e)
+                def _loss32(out):
+                    a, q, rg = out
                     w_a = jnp.sin(jnp.arange(a.size, dtype=jnp.float32).reshape(a.shape))
                     s = jnp.mean(a * w_a)
                     if q is not None:
@@ -570,103 +694,161 @@ def test_edit_scorer_compact_fp32_bf16_and_overflow() -> None:
                     return s
 
                 gr32 = jax.grad(
-                    lambda p, e: _loss32(
-                        lambda pp, ee: _ref_edit_scorer_pure_fp32(
-                            pp, cfg, ee, desc, offs, lcs, return_dense_bk=ret_bk, emit_regret_head=emit_reg
-                        ),
-                        p, e,
+                    lambda p, e, _cfg=cfg, _desc=desc, _offs=offs, _lcs=lcs, _ret_bk=ret_bk, _emit_reg=emit_reg: (
+                        _loss32(
+                            _ref_edit_scorer_pure_fp32(
+                                p,
+                                _cfg,
+                                e,
+                                _desc,
+                                _offs,
+                                _lcs,
+                                return_dense_bk=_ret_bk,
+                                emit_regret_head=_emit_reg,
+                            )
+                        )
                     ),
                     argnums=(0, 1),
                 )(sc_params, enc_f32)
                 gc32 = jax.grad(
-                    lambda p, e: _loss32(
-                        lambda pp, ee: edit_scorer_compact(
-                            pp, cfg, ee, desc, gid,
-                            cand_offsets=offs, legal_counts=lcs, return_dense_bk=ret_bk,
-                            emit_regret_head=emit_reg, fp32_matmul=True,
-                        ),
-                        p, e,
+                    lambda p, e, _cfg=cfg, _desc=desc, _gid=gid, _offs=offs, _lcs=lcs, _ret_bk=ret_bk, _emit_reg=emit_reg: (
+                        _loss32(
+                            edit_scorer_compact(
+                                p,
+                                _cfg,
+                                e,
+                                _desc,
+                                _gid,
+                                cand_offsets=_offs,
+                                legal_counts=_lcs,
+                                return_dense_bk=_ret_bk,
+                                emit_regret_head=_emit_reg,
+                                fp32_matmul=True,
+                            )
+                        )
                     ),
                     argnums=(0, 1),
                 )(sc_params, enc_f32)
                 gp32 = max(_max_abs(gr32[0][k], gc32[0][k]) for k in sc_keys)
                 ge32 = _max_abs(gr32[1], gc32[1])
-                assert gp32 < 1e-5 and ge32 < 1e-5, f"FP32 {tag} priv={is_priv} bk={ret_bk} gp={gp32}, ge={ge32}"
+                assert gp32 < 1e-5 and ge32 < 1e-5, (
+                    f"FP32 {tag} priv={is_priv} bk={ret_bk} gp={gp32}, ge={ge32}"
+                )
 
                 # 2. Production BF16 Fwd + Bwd vs model.edit_scorer_forward: max_abs < 1e-3
                 rbf = edit_scorer_forward(
-                    sc_params, cfg, enc_bf16, desc, gid,
-                    cand_offsets=offs, legal_counts=lcs, return_dense_bk=ret_bk, emit_regret_head=emit_reg,
+                    sc_params,
+                    cfg,
+                    enc_bf16,
+                    desc,
+                    gid,
+                    cand_offsets=offs,
+                    legal_counts=lcs,
+                    return_dense_bk=ret_bk,
+                    emit_regret_head=emit_reg,
                 )
                 cbf = edit_scorer_all_k(
-                    sc_params, cfg, enc_bf16, desc, gid,
-                    cand_offsets=offs, legal_counts=lcs, return_dense_bk=ret_bk, emit_regret_head=emit_reg,
+                    sc_params,
+                    cfg,
+                    enc_bf16,
+                    desc,
+                    gid,
+                    cand_offsets=offs,
+                    legal_counts=lcs,
+                    return_dense_bk=ret_bk,
+                    emit_regret_head=emit_reg,
                 )
                 fbf_abs = max(_max_abs(a, b) for a, b in zip(rbf, cbf) if a is not None)
                 assert fbf_abs < 1e-5, f"BF16 {tag} priv={is_priv} bk={ret_bk} fwd_abs={fbf_abs}"
 
                 grbf = jax.grad(
-                    lambda p, e: _loss32(
-                        lambda pp, ee: edit_scorer_forward(
-                            pp, cfg, ee, desc, gid,
-                            cand_offsets=offs, legal_counts=lcs, return_dense_bk=ret_bk, emit_regret_head=emit_reg,
-                        ),
-                        p, e,
+                    lambda p, e, _cfg=cfg, _desc=desc, _gid=gid, _offs=offs, _lcs=lcs, _ret_bk=ret_bk, _emit_reg=emit_reg: (
+                        _loss32(
+                            edit_scorer_forward(
+                                p,
+                                _cfg,
+                                e,
+                                _desc,
+                                _gid,
+                                cand_offsets=_offs,
+                                legal_counts=_lcs,
+                                return_dense_bk=_ret_bk,
+                                emit_regret_head=_emit_reg,
+                            )
+                        )
                     ),
                     argnums=(0, 1),
                 )(sc_params, enc_bf16)
                 gcbf = jax.grad(
-                    lambda p, e: _loss32(
-                        lambda pp, ee: edit_scorer_all_k(
-                            pp, cfg, ee, desc, gid,
-                            cand_offsets=offs, legal_counts=lcs, return_dense_bk=ret_bk, emit_regret_head=emit_reg,
-                        ),
-                        p, e,
+                    lambda p, e, _cfg=cfg, _desc=desc, _gid=gid, _offs=offs, _lcs=lcs, _ret_bk=ret_bk, _emit_reg=emit_reg: (
+                        _loss32(
+                            edit_scorer_all_k(
+                                p,
+                                _cfg,
+                                e,
+                                _desc,
+                                _gid,
+                                cand_offsets=_offs,
+                                legal_counts=_lcs,
+                                return_dense_bk=_ret_bk,
+                                emit_regret_head=_emit_reg,
+                            )
+                        )
                     ),
                     argnums=(0, 1),
                 )(sc_params, enc_bf16)
                 gpbf = max(_max_abs(grbf[0][k], gcbf[0][k]) for k in sc_keys)
                 gebf = _max_abs(grbf[1], gcbf[1])
-                assert gpbf < 1e-3 and gebf < 1e-3, f"BF16 {tag} priv={is_priv} bk={ret_bk} gp={gpbf}, ge={gebf}"
+                assert gpbf < 1e-3 and gebf < 1e-3, (
+                    f"BF16 {tag} priv={is_priv} bk={ret_bk} gp={gpbf}, ge={gebf}"
+                )
 
         # 3. Ragged fallback (cand_offsets=None, legal_counts=None)
-        r_rag = edit_scorer_forward(sc_params, cfg, enc_bf16, desc_c, gid_c, emit_regret_head=emit_reg)
-        c_rag = edit_scorer_all_k(sc_params, cfg, enc_bf16, desc_c, gid_c, emit_regret_head=emit_reg)
+        r_rag = edit_scorer_forward(
+            sc_params, cfg, enc_bf16, desc_c, gid_c, emit_regret_head=emit_reg
+        )
+        c_rag = edit_scorer_all_k(
+            sc_params, cfg, enc_bf16, desc_c, gid_c, emit_regret_head=emit_reg
+        )
         rag_abs = max(_max_abs(a, b) for a, b in zip(r_rag, c_rag) if a is not None)
         assert rag_abs < 1e-5, f"Ragged fallback priv={is_priv} fwd_abs={rag_abs}"
 
         print(
-            f"[PASS] edit_scorer_compact priv={is_priv} (compact + overflow>{16*B} + ragged: "
+            f"[PASS] edit_scorer_compact priv={is_priv} (compact + overflow>{16 * B} + ragged: "
             f"FP32 fwd={f32_abs:.2e} gp={gp32:.2e} ge={ge32:.2e}; "
             f"BF16 fwd={fbf_abs:.2e} gp={gpbf:.2e} ge={gebf:.2e})"
         )
 
 
-# ---------------------------------------------------------------------------
 # Test 5: edit_scorer_chosen (Actor & PrivQ) + TPU v6e SparseCore MLIR Lowering
-# ---------------------------------------------------------------------------
 
 
 def test_edit_scorer_chosen_and_sparsecore_mlir() -> None:
     rng = np.random.default_rng(901)
     B = 24
-    enc_bf16 = jnp.asarray(rng.normal(0.0, 0.5, (B, 39, 384)).astype(np.float32), dtype=jnp.bfloat16)
+    enc_bf16 = jnp.asarray(
+        rng.normal(0.0, 0.5, (B, 39, 384)).astype(np.float32), dtype=jnp.bfloat16
+    )
     lcs = np.ones(B, dtype=np.int32)
     desc_tc, _, _, _ = _make_edit_batch(rng, B, lcs)
     ch_desc = desc_tc[:B]  # [B, 16]
 
     for is_priv, emit_reg in ((False, False), (True, True)):
         cfg, sc_params, sc_keys = _make_scorer_params(is_priv=is_priv, seed=41 if is_priv else 29)
-        r_ch = edit_scorer_chosen_forward(sc_params, cfg, enc_bf16, ch_desc, emit_regret_head=emit_reg)
+        r_ch = edit_scorer_chosen_forward(
+            sc_params, cfg, enc_bf16, ch_desc, emit_regret_head=emit_reg
+        )
         c_ch = edit_scorer_chosen(sc_params, cfg, enc_bf16, ch_desc, emit_regret_head=emit_reg)
-        c_ch_3d = edit_scorer_chosen(sc_params, cfg, enc_bf16, ch_desc[:, None, :], emit_regret_head=emit_reg)
+        c_ch_3d = edit_scorer_chosen(
+            sc_params, cfg, enc_bf16, ch_desc[:, None, :], emit_regret_head=emit_reg
+        )
 
         f_abs = max(_max_abs(a, b) for a, b in zip(r_ch, c_ch) if a is not None)
         assert f_abs < 1e-5, f"edit_scorer_chosen priv={is_priv} fwd_abs={f_abs}"
         assert c_ch_3d[0].shape == (B, 1) and _max_abs(c_ch[0], c_ch_3d[0][:, 0]) == 0.0
 
-        def _loss_ch(fn, p, e):
-            a, q, rg = fn(p, cfg, e, ch_desc, emit_regret_head=emit_reg)
+        def _loss_ch(fn, p, e, _cfg=cfg, _emit_reg=emit_reg):
+            a, q, rg = fn(p, _cfg, e, ch_desc, emit_regret_head=_emit_reg)
             s = jnp.mean(a * jnp.sin(jnp.arange(B, dtype=jnp.float32)))
             if q is not None:
                 s = s + jnp.mean(q * jnp.cos(jnp.arange(B * 4, dtype=jnp.float32).reshape(B, 4)))
@@ -674,18 +856,26 @@ def test_edit_scorer_chosen_and_sparsecore_mlir() -> None:
                 s = s + 0.3 * jnp.mean(rg)
             return s
 
-        gr = jax.grad(lambda p, e: _loss_ch(edit_scorer_chosen_forward, p, e), argnums=(0, 1))(sc_params, enc_bf16)
-        gc = jax.grad(lambda p, e: _loss_ch(edit_scorer_chosen, p, e), argnums=(0, 1))(sc_params, enc_bf16)
+        gr = jax.grad(
+            lambda p, e, _loss=_loss_ch: _loss(edit_scorer_chosen_forward, p, e), argnums=(0, 1)
+        )(sc_params, enc_bf16)
+        gc = jax.grad(lambda p, e, _loss=_loss_ch: _loss(edit_scorer_chosen, p, e), argnums=(0, 1))(
+            sc_params, enc_bf16
+        )
         gp = max(_max_abs(gr[0][k], gc[0][k]) for k in sc_keys)
         ge = _max_abs(gr[1], gc[1])
         assert gp < 1e-4 and ge < 1e-4, f"edit_scorer_chosen priv={is_priv} gp={gp}, ge={ge}"
-        print(f"[PASS] edit_scorer_chosen priv={is_priv} (fwd_abs={f_abs:.2e}, gp={gp:.2e}, ge={ge:.2e})")
+        print(
+            f"[PASS] edit_scorer_chosen priv={is_priv} (fwd_abs={f_abs:.2e}, gp={gp:.2e}, ge={ge:.2e})"
+        )
 
     # Verify offline TPU v6e SparseCore MLIR lowering for both gather and atomic scatter-add!
     from jax._src import mesh as jax_mesh
 
     dev = jax_mesh.AbstractDevice(device_kind="TPU v6 lite", num_cores=1, platform="tpu")
-    mesh = jax.sharding.AbstractMesh((1,), ("x",), axis_types=(jax.sharding.AxisType.Auto,), abstract_device=dev)
+    mesh = jax.sharding.AbstractMesh(
+        (1,), ("x",), axis_types=(jax.sharding.AxisType.Auto,), abstract_device=dev
+    )
     with jax.sharding.use_abstract_mesh(mesh):
         eg = export.export(
             jax.jit(lambda t, i, m: _sc_gather_rows_impl(t, i, m, num_cores=2, num_subcores=16)),
@@ -696,7 +886,11 @@ def test_edit_scorer_chosen_and_sparsecore_mlir() -> None:
             jax.ShapeDtypeStruct((32768,), jnp.bool_),
         )
         es = export.export(
-            jax.jit(lambda d, i, m: _sc_scatter_add_rows_impl(d, i, m, 2048 * 34, num_cores=2, num_subcores=16)),
+            jax.jit(
+                lambda d, i, m: _sc_scatter_add_rows_impl(
+                    d, i, m, 2048 * 34, num_cores=2, num_subcores=16
+                )
+            ),
             platforms=("tpu",),
         )(
             jax.ShapeDtypeStruct((32768, 384), jnp.float32),

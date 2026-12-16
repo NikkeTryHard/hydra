@@ -48,6 +48,43 @@ void ck(cudaError_t err, const char* msg) {
     }
 }
 
+struct ScopedCudaStream {
+    cudaStream_t s = nullptr;
+
+    ScopedCudaStream() {
+        ck(cudaStreamCreate(&s), "rl stream");
+    }
+
+    ScopedCudaStream(const ScopedCudaStream&) = delete;
+    ScopedCudaStream& operator=(const ScopedCudaStream&) = delete;
+
+    ~ScopedCudaStream() {
+        if (s != nullptr) {
+            (void)cudaStreamDestroy(s);
+            s = nullptr;
+        }
+    }
+
+    [[nodiscard]] cudaStream_t get() const noexcept {
+        return s;
+    }
+};
+
+struct ScopedStreamSyncGuard {
+    cudaStream_t s = nullptr;
+
+    explicit ScopedStreamSyncGuard(cudaStream_t stream) noexcept : s(stream) {}
+
+    ScopedStreamSyncGuard(const ScopedStreamSyncGuard&) = delete;
+    ScopedStreamSyncGuard& operator=(const ScopedStreamSyncGuard&) = delete;
+
+    ~ScopedStreamSyncGuard() {
+        if (s != nullptr) {
+            (void)cudaStreamSynchronize(s);
+        }
+    }
+};
+
 struct EvalEmaSaveGuard {
     V72ModelParams& actor;
     float* saved_ema = nullptr;
@@ -59,6 +96,9 @@ struct EvalEmaSaveGuard {
         }
     }
 
+    EvalEmaSaveGuard(const EvalEmaSaveGuard&) = delete;
+    EvalEmaSaveGuard& operator=(const EvalEmaSaveGuard&) = delete;
+
     ~EvalEmaSaveGuard() noexcept {
         if (saved_ema != nullptr) {
             actor.ema_f32 = saved_ema;
@@ -68,6 +108,10 @@ struct EvalEmaSaveGuard {
 
 struct DevF32Buf {
     float* ptr = nullptr;
+
+    DevF32Buf() = default;
+    DevF32Buf(const DevF32Buf&) = delete;
+    DevF32Buf& operator=(const DevF32Buf&) = delete;
 
     void allocate_copy(const float* src, Sz numel, cudaStream_t stream) {
         release();
@@ -519,6 +563,10 @@ struct RlAdamState {
     std::uint8_t* wd_mask = nullptr;
     Sz numel = 0U;
 
+    RlAdamState() = default;
+    RlAdamState(const RlAdamState&) = delete;
+    RlAdamState& operator=(const RlAdamState&) = delete;
+
     void allocate(const V72ModelParams& model) {
         const Sz n = model.total_numel;
         numel = n;
@@ -533,15 +581,6 @@ struct RlAdamState {
         ck(cudaMemset(nonfinite, 0, 2U * sizeof(U32)), "zero rl nf");
         const std::vector<std::uint8_t> h_mask = v72_build_adam_wd_mask(model);
         ck(cudaMemcpy(wd_mask, h_mask.data(), n, cudaMemcpyHostToDevice), "rl adam h2d wd_mask");
-    }
-
-    void reset_gen_stats(cudaStream_t stream) const {
-        if (grad_norm_sq4 != nullptr) {
-            ck(cudaMemsetAsync(grad_norm_sq4 + 4, 0, sizeof(float), stream), "rl adam reset gn");
-        }
-        if (nonfinite != nullptr) {
-            ck(cudaMemsetAsync(nonfinite + 1, 0, sizeof(U32), stream), "rl adam reset nf");
-        }
     }
 
     ~RlAdamState() {
@@ -560,6 +599,10 @@ struct RlAdamState {
 };
 
 struct RlRolloutArena {
+    RlRolloutArena() = default;
+    RlRolloutArena(const RlRolloutArena&) = delete;
+    RlRolloutArena& operator=(const RlRolloutArena&) = delete;
+
     int T = 0;
     int B = 0;
     U32 cap_cands = 0U;
@@ -1299,6 +1342,10 @@ int run_imag_deal_cv_pass(const ImagDealEvalCtx& ctx, cudaStream_t stream) {
 }
 
 struct Gh200RlSyncState {
+    Gh200RlSyncState() = default;
+    Gh200RlSyncState(const Gh200RlSyncState&) = delete;
+    Gh200RlSyncState& operator=(const Gh200RlSyncState&) = delete;
+
     cudaEvent_t tc_ev = nullptr;
     cudaEvent_t fork_d2h_ev = nullptr;
     cudaEvent_t tv_ready_ev = nullptr;
@@ -1475,12 +1522,10 @@ float rolling_p95(std::vector<float>& ring, float sample, std::size_t max_window
     return tmp[idx];
 }
 
-// -----------------------------------------------------------------------------
 // VR-1E: Standalone Frozen Split-Batch Gradient SNR Bench (`--bench-grad-snr K`)
 // Measures unbiased pooled ratio-of-means SNR_B = 2*rho / (1 - rho) and
 // SNR_per_sec = SNR_B / wave_sec across K independent half-batch pairs (A_k, B_k)
 // with frozen weights (zero optimizer mutation!).
-// -----------------------------------------------------------------------------
 V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
     if (cfg.bench_grad_snr <= 0 || cfg.games <= 0 || cfg.horizon <= 0) {
         throw std::invalid_argument(
@@ -1540,8 +1585,8 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
     }
     privq_ema.allocate_and_init(qcfg, cfg.seed + 29ULL, false, qboost4_active);
 
-    cudaStream_t stream = nullptr;
-    ck(cudaStreamCreate(&stream), "snr stream");
+    ScopedCudaStream stream_guard;
+    const cudaStream_t stream = stream_guard.get();
     if (cfg.init_privq_ckpt.empty() && has_actor_ckpt) {
         privq.init_privq_from_actor(actor, stream);
     }
@@ -1657,9 +1702,12 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
     ck(cudaMalloc(&d_dot4, 4U * sizeof(double)), "snr d_dot4");
 
     struct SnrBufGuard {
-        float* ga;
-        double* d4;
-        cudaStream_t st;
+        float* ga = nullptr;
+        double* d4 = nullptr;
+
+        SnrBufGuard() = default;
+        SnrBufGuard(const SnrBufGuard&) = delete;
+        SnrBufGuard& operator=(const SnrBufGuard&) = delete;
 
         ~SnrBufGuard() {
             if (ga != nullptr) {
@@ -1668,11 +1716,13 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
             if (d4 != nullptr) {
                 (void)cudaFree(d4);
             }
-            if (st != nullptr) {
-                (void)cudaStreamDestroy(st);
-            }
         }
-    } snr_guard{d_grad_a, d_dot4, stream};
+    } snr_guard;
+
+    snr_guard.ga = d_grad_a;
+    snr_guard.d4 = d_dot4;
+    // Synchronize the active stream before unwinding snr_guard and rb pinned host allocations.
+    ScopedStreamSyncGuard stream_sync_guard(stream);
 
     auto next_seed = [](U64 base, U64& ep_ctr) -> U64 {
         const U64 e = ep_ctr++;
@@ -1785,6 +1835,7 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
                  B_half,
                  rb.cap_cands}
             );
+            ck(cudaGetLastError(), "snr compact desc");
             ck(cudaMemcpyAsync(
                    rb.h_tc_pinned,
                    rb.d_tc_tmp,
@@ -1922,6 +1973,7 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
                  cfg.utility_mode,
                  cfg.score_shaping_weight}
             );
+            ck(cudaGetLastError(), "snr reward delta4");
             if (cfg.aivat_in_rl) {
                 for (int s = 0; s < 4; ++s) {
                     cur_batch.aivat_observe_post_step_async(
@@ -2073,16 +2125,17 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
         cur_batch.extract_lane_rollout_meta_async(rb.meta_post, B_half, stream);
         bool used_unif_boot = false;
         {
+            const bool boot_any_eg = acfg.enable_event_gru || qcfg.enable_event_gru;
             mahcu::PacketV72DenseViews bpv{};
             bpv.tok_v71_bf16 = rb.tok71_tmp;
             bpv.desc_i8 = rb.desc_dense_tmp;
             bpv.tok_v72_pub_bf16 = rb.boot_pub_tmp;
             bpv.tok_v72_priv_bf16 = rb.boot_priv_tmp;
-            bpv.events_u32 = qcfg.enable_event_gru ? rb.boot_ev_tmp : nullptr;
-            bpv.event_lens = qcfg.enable_event_gru ? rb.boot_evl_tmp : nullptr;
+            bpv.events_u32 = boot_any_eg ? rb.boot_ev_tmp : nullptr;
+            bpv.event_lens = boot_any_eg ? rb.boot_evl_tmp : nullptr;
             cur_batch.encode_packet_v72_dense_async(bpv, stream);
             int boot_tc = 0;
-            int boot_ev = qcfg.enable_event_gru ? kV72MaxEvents : 0;
+            int boot_ev = boot_any_eg ? kV72MaxEvents : 0;
             if (cfg.unify_trunc_head) {
                 ck(cudaMemsetAsync(rb.d_tc_tmp, 0, 2U * sizeof(U32), stream), "snr boot ztc");
                 v72_rl_compact_desc_kernel<<<
@@ -2091,7 +2144,7 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
                     0U,
                     stream>>>(
                     {rb.desc_dense_tmp,
-                     acfg.enable_event_gru ? rb.boot_evl_tmp : nullptr,
+                     boot_any_eg ? rb.boot_evl_tmp : nullptr,
                      rb.boot_desc_c,
                      rb.boot_offs,
                      rb.boot_lc,
@@ -2099,6 +2152,7 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
                      B_half,
                      rb.cap_cands}
                 );
+                ck(cudaGetLastError(), "snr boot compact");
                 ck(cudaMemcpyAsync(
                        rb.h_tc_pinned,
                        rb.d_tc_tmp,
@@ -2420,6 +2474,7 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
                      rb.d_logits_ext,
                      B_half}
                 );
+                ck(cudaGetLastError(), "snr mask nonhero");
             }
             V72LossTargets tgt{};
             tgt.external_d_logits_f32 = rb.d_logits_ext;
@@ -2773,8 +2828,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     }
     privq_ema.allocate_and_init(qcfg, cfg.seed + 29ULL, false, qboost4_active);
 
-    cudaStream_t stream = nullptr;
-    ck(cudaStreamCreate(&stream), "rl stream");
+    ScopedCudaStream stream_guard;
+    const cudaStream_t stream = stream_guard.get();
     if (cfg.init_privq_ckpt.empty() && has_actor_ckpt) {
         privq.init_privq_from_actor(actor, stream);
     }
@@ -3040,6 +3095,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         );
         imag_batch->reset_with_epoch_async(cfg.seed ^ 0x1A6DEA1ULL, stream);
     }
+    // Synchronize the active stream before unwinding imag_batch/tv_ring/gh_sync/replay_ring/rb.
+    ScopedStreamSyncGuard stream_sync_guard(stream);
 
     // Stage-2C Discrete Multi-Lambda Grid: {2.5, 7.4, 8.5, 10.0, 12.0} with 50% mass on 8.5
     static constexpr float kLamGrid[5] = {2.5F, 7.4F, 8.5F, 10.0F, 12.0F};
@@ -3259,14 +3316,28 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         ? std::min(cfg.critic_warmup_gens, std::max(1, cfg.lr_warmup_gens))
         : cfg.lr_warmup_gens;
 
+    auto reset_gen_gn_max = [&](V72OptState& opt_m, RlAdamState& opt_a) {
+        float* gn = cfg.use_muon ? opt_m.grad_norm_sq_dev : opt_a.grad_norm_sq4;
+        if (gn != nullptr) {
+            ck(cudaMemsetAsync(gn + 4, 0, sizeof(float), stream), "rl reset gn max");
+        }
+    };
+    auto reset_nonfinite_accum = [&](V72OptState& opt_m, RlAdamState& opt_a) {
+        U32* nf = cfg.use_muon ? opt_m.nonfinite_dev : opt_a.nonfinite;
+        if (nf != nullptr) {
+            ck(cudaMemsetAsync(nf + 1, 0, sizeof(U32), stream), "rl reset nf accum");
+        }
+    };
+
     for (int gen = start_gen; gen <= cfg.gens; ++gen) {
         const auto t_gen0 = std::chrono::steady_clock::now();
-        if (cfg.use_muon) {
-            opt_actor_muon.reset_gen_stats(stream);
-            opt_privq_muon.reset_gen_stats(stream);
-        } else {
-            opt_actor.reset_gen_stats(stream);
-            opt_privq.reset_gen_stats(stream);
+        // Reset per-gen max grad norm every gen; keep nonfinite accumulators running until
+        // want_log reads and resets them (fixes V72-10 undercounting when log_every > 1).
+        reset_gen_gn_max(opt_actor_muon, opt_actor);
+        reset_gen_gn_max(opt_privq_muon, opt_privq);
+        if (gen == start_gen) {
+            reset_nonfinite_accum(opt_actor_muon, opt_actor);
+            reset_nonfinite_accum(opt_privq_muon, opt_privq);
         }
         const bool critic_only = (gen <= cfg.critic_warmup_gens);
         const int rl_gen = std::max(1, gen - cfg.critic_warmup_gens);
@@ -3427,6 +3498,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     256U,
                     0U,
                     stream>>>({pub_t, priv_t, rb.lane_lid, rb.lane_lambda, B});
+                ck(cudaGetLastError(), "rl stamp lambda");
             }
 
             ck(cudaMemsetAsync(rb.d_tc_tmp, 0, 2U * sizeof(U32), stream), "rl zero tc2");
@@ -3444,6 +3516,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                  B,
                  rb.cap_cands}
             );
+            ck(cudaGetLastError(), "rl compact desc");
             if (use_gh200) {
                 ck(cudaMemcpyAsync(
                        rb.h_tc_pinned,
@@ -3459,6 +3532,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     256U,
                     0U,
                     stream>>>(rb.b2_wait_u64_tmp, rb.b2_danger_u64_tmp, b2w_t, b2d_t, B);
+                ck(cudaGetLastError(), "rl unpack b2");
                 ck(cudaEventSynchronize(gh_sync.tc_ev), "gh200 sync tc2");
             } else {
                 v72_rl_unpack_b2_kernel<<<
@@ -3466,6 +3540,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     256U,
                     0U,
                     stream>>>(rb.b2_wait_u64_tmp, rb.b2_danger_u64_tmp, b2w_t, b2d_t, B);
+                ck(cudaGetLastError(), "rl unpack b2");
 
                 ck(cudaMemcpyAsync(
                        rb.h_tc_pinned,
@@ -3678,6 +3753,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                  cfg.utility_mode,
                  cfg.score_shaping_weight}
             );
+            ck(cudaGetLastError(), "rl reward delta4");
             if (cfg.aivat_in_rl) {
                 for (int s = 0; s < 4; ++s) {
                     batch.aivat_observe_post_step_async(
@@ -4265,6 +4341,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                                  f2,
                                  static_cast<U32>(f2) * 64U}
                             );
+                            ck(cudaGetLastError(), "rl fork compact");
                         } else {
                             ck(cudaMemsetAsync(rb.d_tc_tmp, 0, 2U * sizeof(U32), stream),
                                "fork ztc");
@@ -4282,6 +4359,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                                  f2,
                                  static_cast<U32>(f2) * 64U}
                             );
+                            ck(cudaGetLastError(), "rl fork compact");
                             ck(cudaMemcpyAsync(
                                    rb.h_tc_pinned,
                                    rb.d_tc_tmp,
@@ -4733,13 +4811,14 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         batch.extract_lane_rollout_meta_async(rb.meta_post, B, stream);
         bool used_unif_boot = false;
         {
+            const bool boot_any_eg = acfg.enable_event_gru || qcfg.enable_event_gru;
             mahcu::PacketV72DenseViews bpv{};
             bpv.tok_v71_bf16 = rb.tok71_tmp;
             bpv.desc_i8 = rb.desc_dense_tmp;
             bpv.tok_v72_pub_bf16 = rb.boot_pub_tmp;
             bpv.tok_v72_priv_bf16 = rb.boot_priv_tmp;
-            bpv.events_u32 = qcfg.enable_event_gru ? rb.boot_ev_tmp : nullptr;
-            bpv.event_lens = qcfg.enable_event_gru ? rb.boot_evl_tmp : nullptr;
+            bpv.events_u32 = boot_any_eg ? rb.boot_ev_tmp : nullptr;
+            bpv.event_lens = boot_any_eg ? rb.boot_evl_tmp : nullptr;
             batch.encode_packet_v72_dense_async(bpv, stream);
             if (cfg.multi_lambda) {
                 v72_rl_stamp_lambda_kernel<<<
@@ -4747,9 +4826,10 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     256U,
                     0U,
                     stream>>>({rb.boot_pub_tmp, rb.boot_priv_tmp, rb.lane_lid, rb.lane_lambda, B});
+                ck(cudaGetLastError(), "rl boot stamp lambda");
             }
             int boot_tc = 0;
-            int boot_ev = qcfg.enable_event_gru ? kV72MaxEvents : 0;
+            int boot_ev = boot_any_eg ? kV72MaxEvents : 0;
             if (cfg.unify_trunc_head) {
                 ck(cudaMemsetAsync(rb.d_tc_tmp, 0, 2U * sizeof(U32), stream), "rl boot ztc");
                 v72_rl_compact_desc_kernel<<<
@@ -4758,7 +4838,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     0U,
                     stream>>>(
                     {rb.desc_dense_tmp,
-                     acfg.enable_event_gru ? rb.boot_evl_tmp : nullptr,
+                     boot_any_eg ? rb.boot_evl_tmp : nullptr,
                      rb.boot_desc_c,
                      rb.boot_offs,
                      rb.boot_lc,
@@ -4766,6 +4846,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                      B,
                      rb.cap_cands}
                 );
+                ck(cudaGetLastError(), "rl boot compact");
                 ck(cudaMemcpyAsync(
                        rb.h_tc_pinned,
                        rb.d_tc_tmp,
@@ -5018,9 +5099,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_gen0)
                 .count();
 
-        // ---------------------------------------------------------------------
         // 2. Actor PPO Update (All-Actions QPriv + DAPO + Dual-Anchor RevKL + CautiousAdamW)
-        // ---------------------------------------------------------------------
         const auto t_ppo0 = std::chrono::steady_clock::now();
         const int r_accum_eff = critic_only ? 1 : r_accum;
         const bool start_accum = (r_accum_eff == 1) || (((rl_gen - 1) % r_accum_eff) == 0);
@@ -5314,6 +5393,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                              rb.d_logits_ext,
                              b_eff}
                         );
+                        ck(cudaGetLastError(), "rl mask nonhero");
                     }
 
                     V72LossTargets tgt{};
@@ -6465,6 +6545,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                    stream
                ),
                "d2h cnf");
+            reset_nonfinite_accum(opt_actor_muon, opt_actor);
+            reset_nonfinite_accum(opt_privq_muon, opt_privq);
             ck(cudaStreamSynchronize(stream), "sync rl log");
             if (use_gh200 && gh200_tv_loss_queued) {
                 const float tv_norm = std::max(cfg.tv_critic_weight, 1.0e-4F);
@@ -6783,7 +6865,6 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     }
     privq.save_safetensors(cfg.out_dir + "/privq.latest.safetensors", false);
     privq.save_safetensors(cfg.out_dir + "/privq.ema.safetensors", true);
-    (void)cudaStreamDestroy(stream);
     return summary;
 }
 

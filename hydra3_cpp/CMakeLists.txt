@@ -36,9 +36,22 @@ include(cmake/V72Kernels.cmake)
 include(cmake/LegacyAndV7Kernels.cmake)
 hydra3_define_v71_rl_targets()
 
+add_library(hydra3_v72_mjai_cli OBJECT
+    src/cli_mjai_v72.cpp
+)
+target_link_libraries(hydra3_v72_mjai_cli PRIVATE
+    hydra3_v72_distill
+    hydra3_v71_rl_host
+)
+target_compile_options(hydra3_v72_mjai_cli PRIVATE ${HYDRA3_CXX_WARNINGS})
+if(HYDRA3_HAS_BC_RUST_LIB)
+    target_compile_definitions(hydra3_v72_mjai_cli PRIVATE HYDRA3_HAS_BC_RUST=1)
+endif()
+
 add_executable(hydra3
     src/cli_init_bench.cpp
     src/cli_mjai.cpp
+    src/cli_mjai_encode.cpp
     src/bc_eval.cpp
     src/ppo_league.cpp
     src/ppo_diag.cpp
@@ -55,7 +68,7 @@ add_executable(hydra3
     src/cli_ppo_v72.cpp
     src/cli_eval_v72.cpp
     src/cli_bnet_v72.cpp
-    src/cli_mjai_v72.cpp
+    $<TARGET_OBJECTS:hydra3_v72_mjai_cli>
     src/cli_main.cpp
 )
 target_link_libraries(hydra3 PRIVATE

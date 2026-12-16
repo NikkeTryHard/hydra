@@ -19,8 +19,6 @@ namespace hydra3 {
 
 namespace detail {
 
-void set_defer_scorer_unpack_for_capture(bool defer_unpack, bool acc_shared) noexcept;
-
 void finalize_scorer_shared_grads(
     const PolicyParams& params,
     PolicyOptimState& optim,
@@ -316,23 +314,43 @@ GraphedMinibatchTrainer::GraphedMinibatchTrainer(
     mb_dst_.critic_weight = mb_arena_.at<float>(o_cw);
     mb_dst_.anchor_cand_logp = mb_arena_.at<__half>(o_ancc);
 
-    void* pinned_raw = nullptr;
-    cuda_check(cudaMallocHost(&pinned_raw, sizeof(EpochPinnedHost)), "epoch pinned cudaMallocHost");
-    h_pinned_ = static_cast<EpochPinnedHost*>(pinned_raw);
-    *h_pinned_ = EpochPinnedHost{};
+    try {
+        void* pinned_raw = nullptr;
+        cuda_check(
+            cudaMallocHost(&pinned_raw, sizeof(EpochPinnedHost)),
+            "epoch pinned cudaMallocHost"
+        );
+        h_pinned_ = static_cast<EpochPinnedHost*>(pinned_raw);
+        *h_pinned_ = EpochPinnedHost{};
 
-    ensure_perm_capacity(query_device_profile().init_perm_cap);
-    int least_pri = 0;
-    int greatest_pri = 0;
-    cuda_check(
-        cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
-        "GraphedMinibatchTrainer stream priority range"
-    );
-    const int train_pri = main_train_stream_priority(least_pri, greatest_pri);
-    cuda_check(
-        cudaStreamCreateWithPriority(&own_stream_, cudaStreamNonBlocking, train_pri),
-        "GraphedMinibatchTrainer stream create"
-    );
+        ensure_perm_capacity(query_device_profile().init_perm_cap);
+        int least_pri = 0;
+        int greatest_pri = 0;
+        cuda_check(
+            cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
+            "GraphedMinibatchTrainer stream priority range"
+        );
+        const int train_pri = main_train_stream_priority(least_pri, greatest_pri);
+        cuda_check(
+            cudaStreamCreateWithPriority(&own_stream_, cudaStreamNonBlocking, train_pri),
+            "GraphedMinibatchTrainer stream create"
+        );
+    } catch (...) {
+        if (own_stream_ != nullptr) {
+            (void)cudaStreamDestroy(own_stream_);
+            own_stream_ = nullptr;
+        }
+        if (d_perm_ != nullptr) {
+            (void)cudaFree(d_perm_);
+            d_perm_ = nullptr;
+            d_perm_cap_ = 0U;
+        }
+        if (h_pinned_ != nullptr) {
+            (void)cudaFreeHost(h_pinned_);
+            h_pinned_ = nullptr;
+        }
+        throw;
+    }
 }
 
 GraphedMinibatchTrainer::~GraphedMinibatchTrainer() {
@@ -461,34 +479,7 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
         );
     };
     auto capture_tier = [&](int tier_cands, bool zero_grads, bool with_opt) -> cudaGraphExec_t {
-        struct WsCaptureGuard {
-            PolicyTrainWorkspace& ws;
-
-            WsCaptureGuard(
-                PolicyTrainWorkspace& w,
-                CublasLtContext* aux,
-                bool overwrite_c0,
-                bool defer_unpack,
-                bool acc_shared,
-                const float* anchor_kl_ptr
-            )
-                : ws(w) {
-                ws.cublas_aux_ptr = aux;
-                ws.overwrite_enc_dw_on_c0 = overwrite_c0;
-                ws.d_anchor_kl_coef_ptr = anchor_kl_ptr;
-                detail::set_defer_scorer_unpack_for_capture(defer_unpack, acc_shared);
-            }
-
-            ~WsCaptureGuard() {
-                ws.cublas_aux_ptr = nullptr;
-                ws.overwrite_enc_dw_on_c0 = false;
-                ws.d_anchor_kl_coef_ptr = nullptr;
-                detail::set_defer_scorer_unpack_for_capture(false, false);
-            }
-
-            WsCaptureGuard(const WsCaptureGuard&) = delete;
-            WsCaptureGuard& operator=(const WsCaptureGuard&) = delete;
-        } ws_guard(
+        detail::WsCaptureGuard ws_guard(
             ws_,
             &trainer.cublas_aux(),
             zero_grads && overwrite_enc_dw,
@@ -497,12 +488,7 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
             d_anchor_kl_coef_
         );
 
-        cudaGraph_t graph = nullptr;
-        cudaGraphExec_t exec = nullptr;
-        cuda_check(
-            cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-            "train_graph begin capture"
-        );
+        detail::StreamCaptureGuard cap_guard(stream, "train_graph begin capture");
         kernels::launch_gather_minibatch_bf16(
             archive,
             d_perm_,
@@ -558,26 +544,21 @@ GraphedMinibatchTrainer::EpochStats GraphedMinibatchTrainer::run_epoch_bf16(
         if (with_opt) {
             run_opt_step();
         }
-        cuda_check(cudaStreamEndCapture(stream, &graph), "train_graph end capture");
+        cudaGraph_t graph = cap_guard.end("train_graph end capture");
         detail::apply_l2_persist_window(graph, ws_.l2_persist_base, ws_.l2_persist_bytes);
+        cudaGraphExec_t exec = nullptr;
         cuda_check(cudaGraphInstantiate(&exec, graph, 0), "train_graph instantiate");
-        (void)cudaGraphDestroy(graph);
         return exec;
     };
     auto capture_opt = [&]() -> cudaGraphExec_t {
-        cudaGraph_t graph = nullptr;
-        cudaGraphExec_t exec = nullptr;
-        cuda_check(
-            cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
-            "opt_graph begin capture"
-        );
+        detail::StreamCaptureGuard cap_guard(stream, "opt_graph begin capture");
         if (defer_scorer_unpack) {
             detail::finalize_scorer_shared_grads(params, optim, ws_, stream);
         }
         run_opt_step();
-        cuda_check(cudaStreamEndCapture(stream, &graph), "opt_graph end capture");
+        cudaGraph_t graph = cap_guard.end("opt_graph end capture");
+        cudaGraphExec_t exec = nullptr;
         cuda_check(cudaGraphInstantiate(&exec, graph, 0), "opt_graph instantiate");
-        (void)cudaGraphDestroy(graph);
         return exec;
     };
 

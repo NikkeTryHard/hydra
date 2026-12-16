@@ -16,10 +16,8 @@
 
 namespace hydra3::v71::kernels {
 
-// ============================================================================
 // Pure Blackwell G4 (sm_120a) Implementations (cuda/v71/arch/g4/)
 // NEVER include or dispatch to arch/h100/!
-// ============================================================================
 namespace g4_impl {
 
 void launch_v71_attn_g1_fwd_tc_g4_impl(
@@ -90,10 +88,8 @@ void launch_v71_qk_rmsnorm_bwd_bf16_g4_impl(
 
 }  // namespace g4_impl
 
-// ============================================================================
 // Public BF16 Tensor-Core / Fused Dispatch Entrypoints
 // Implemented in cuda/v71/runtime/kernel_dispatch.cu (routes by GpuArchTier).
-// ============================================================================
 void launch_v71_attn_g1_fwd_tc_g4(
     const AttnG1Config& cfg,
     const AttnG1TcG4FwdViews& v,
@@ -164,9 +160,7 @@ void launch_v71_qk_rmsnorm_bwd_bf16_g4(
 
 namespace hydra3::v71 {
 
-// ============================================================================
 // Bucketed CUDA Graph Runner for Fixed-Shape v7.1 BC Microbatches (Blackwell G4)
-// ============================================================================
 class V71BcGraphRunnerG4 {
 public:
     V71BcGraphRunnerG4();

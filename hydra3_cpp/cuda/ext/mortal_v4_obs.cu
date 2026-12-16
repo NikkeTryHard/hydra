@@ -4,6 +4,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "ext/mortal_v4_common.cuh"
 #include "mahcu/action.hpp"
@@ -13,6 +15,12 @@ namespace hydra3::ext::mortal_detail {
 namespace {
 
 using namespace mahcu;
+
+void ck(cudaError_t e, const char* msg) {
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(e));
+    }
+}
 
 struct KawaEntry {
     u8 t37;
@@ -1663,34 +1671,40 @@ void launch_mortal_compact_active(
 ) {
     if (batch.games <= 0) {
         if (d_active_count != nullptr) {
-            (void)cudaMemsetAsync(d_active_count, 0, sizeof(mahcu::u32), stream);
+            ck(cudaMemsetAsync(d_active_count, 0, sizeof(mahcu::u32), stream),
+               "mortal compact_active zero count");
         }
         return;
     }
     mortal_compact_active_kernel<<<1U, 256U, 0U, stream>>>(
         {batch, d_lane_mask, d_active_lanes, d_active_count}
     );
+    ck(cudaGetLastError(), "mortal compact_active launch");
 }
 
 void launch_mortal_encode_base(const MortalEncodeBaseArgs& a, cudaStream_t stream) {
     if (a.active_count <= 0)
         return;
     mortal_encode_base_kernel<<<static_cast<unsigned int>(a.active_count), 64U, 0U, stream>>>(a);
+    ck(cudaGetLastError(), "mortal encode_base launch");
 }
 
 void launch_mortal_post_pass1(const MortalPostPass1Args& a, cudaStream_t stream) {
     if (a.active_count <= 0) {
         if (a.pass2_count != nullptr) {
-            (void)cudaMemsetAsync(a.pass2_count, 0, sizeof(mahcu::u32), stream);
+            ck(cudaMemsetAsync(a.pass2_count, 0, sizeof(mahcu::u32), stream),
+               "mortal post_pass1 zero count");
         }
         return;
     }
     const unsigned int blks = (static_cast<unsigned int>(a.active_count) + 63U) / 64U;
     mortal_post_pass1_kernel<<<blks, 64U, 0U, stream>>>(a);
+    ck(cudaGetLastError(), "mortal post_pass1 launch");
     if (a.pass2_slot_flags != nullptr) {
         mortal_compact_pass2_kernel<<<1U, 256U, 0U, stream>>>(
             {a.pass2_slot_flags, a.active_count, a.pass2_slots, a.pass2_kind, a.pass2_count}
         );
+        ck(cudaGetLastError(), "mortal compact_pass2 launch");
     }
 }
 
@@ -1698,6 +1712,7 @@ void launch_mortal_prep_pass2(const MortalPrepPass2Args& a, cudaStream_t stream)
     if (a.pass2_count <= 0)
         return;
     mortal_prep_pass2_kernel<<<static_cast<unsigned int>(a.pass2_count), 256U, 0U, stream>>>(a);
+    ck(cudaGetLastError(), "mortal prep_pass2 launch");
 }
 
 void launch_mortal_finish_pass2(const MortalFinishPass2Args& a, cudaStream_t stream) {
@@ -1705,6 +1720,7 @@ void launch_mortal_finish_pass2(const MortalFinishPass2Args& a, cudaStream_t str
         return;
     const unsigned int blks = (static_cast<unsigned int>(a.pass2_count) + 63U) / 64U;
     mortal_finish_pass2_kernel<<<blks, 64U, 0U, stream>>>(a);
+    ck(cudaGetLastError(), "mortal finish_pass2 launch");
 }
 
 }  // namespace hydra3::ext::mortal_detail

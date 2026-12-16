@@ -644,7 +644,7 @@ MAHCU_HD inline YakuValue yaku_evaluate(
     if (use_red_fives) {
         red_fan += static_cast<i32>(hand37[34]) + static_cast<i32>(hand37[35]) +
             static_cast<i32>(hand37[36]) + (last_tile >= kTileTypes ? 1 : 0);
-        for (int slot = 0; slot < n_meld; ++slot) {
+        for (int slot = 0; slot < n_meld && slot < kMaxMelds; ++slot) {
             red_fan += meld_contains_red(melds[slot]) ? 1 : 0;
         }
     }

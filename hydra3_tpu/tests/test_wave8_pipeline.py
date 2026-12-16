@@ -24,7 +24,6 @@ Run strictly with:
 from __future__ import annotations
 
 import os
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -40,12 +39,8 @@ if str(_TPU_PKG_ROOT) not in sys.path:
 
 import _mahcu_tpu_ext as mext  # type: ignore[import-not-found]
 import jax
-import jax.lax as lax
 import jax.numpy as jnp
 import numpy as np
-from jax import export
-from jax._src import mesh as jax_mesh
-
 from hydra3_tpu.config import V72ModelConfig, V72RlConfig, payoff_vector
 from hydra3_tpu.eval_tpu import (
     _get_dual_greedy_step_full_fn,
@@ -72,6 +67,8 @@ from hydra3_tpu.trainer import (
     StepOutcome,
     make_initial_train_state,
 )
+from jax import export, lax
+from jax._src import mesh as jax_mesh
 
 
 def _max_abs(a: jax.Array, b: jax.Array) -> float:
@@ -83,9 +80,7 @@ def _rel(a: jax.Array, b: jax.Array) -> float:
     return float(jnp.linalg.norm(af - bf) / jnp.maximum(jnp.linalg.norm(af), 1.0e-8))
 
 
-# ---------------------------------------------------------------------------
 # Test 1: dispatch.py Wave-8 VMEM EditScorer Default + Legacy Fallback
-# ---------------------------------------------------------------------------
 
 
 def test_dispatch_vmem_default_and_legacy_fallback() -> None:
@@ -112,12 +107,12 @@ def test_dispatch_vmem_default_and_legacy_fallback() -> None:
             os.environ.pop("HYDRA3_TPU_LEGACY_EDIT_SC", None)
         else:
             os.environ["HYDRA3_TPU_LEGACY_EDIT_SC"] = prev
-    print("[PASS] 1. dispatch.py wires edit_scorer_vmem by default (+ HYDRA3_TPU_LEGACY_EDIT_SC=1 fallback)")
+    print(
+        "[PASS] 1. dispatch.py wires edit_scorer_vmem by default (+ HYDRA3_TPU_LEGACY_EDIT_SC=1 fallback)"
+    )
 
 
-# ---------------------------------------------------------------------------
 # Test 2: model.py 128-aligned u16 + desc_bk Bit-Exact Parity (XLA & Tier-2)
-# ---------------------------------------------------------------------------
 
 
 def test_model_pad128_u16_and_desc_bk_parity() -> None:
@@ -145,46 +140,95 @@ def test_model_pad128_u16_and_desc_bk_parity() -> None:
 
     # Pure XLA bit-exact match
     a_ref = forward_model(
-        ap, a_cfg, tok96_bf, events_u32=ev, event_lens=el,
-        desc_i8=desc_c, cand_game_id=gid, cand_offsets=offs, legal_counts=lcs, return_dense_bk=True,
+        ap,
+        a_cfg,
+        tok96_bf,
+        events_u32=ev,
+        event_lens=el,
+        desc_i8=desc_c,
+        cand_game_id=gid,
+        cand_offsets=offs,
+        legal_counts=lcs,
+        return_dense_bk=True,
     )
     a_w8 = forward_model(
-        ap, a_cfg, tok128_u16, events_u32=ev, event_lens=el,
-        desc_bk=dbk, legal_counts=lcs, return_dense_bk=True,
+        ap,
+        a_cfg,
+        tok128_u16,
+        events_u32=ev,
+        event_lens=el,
+        desc_bk=dbk,
+        legal_counts=lcs,
+        return_dense_bk=True,
     )
     assert _max_abs(a_ref.action_logits, a_w8.action_logits) == 0.0
     assert _max_abs(a_ref.encoded, a_w8.encoded) == 0.0
 
     q_ref = forward_model(
-        qp, q_cfg, tok96_bf, tokens_priv_extra_bf16=priv_bf, events_u32=ev, event_lens=el,
-        desc_i8=desc_c, cand_game_id=gid, cand_offsets=offs, legal_counts=lcs, return_dense_bk=True, u4=u4,
+        qp,
+        q_cfg,
+        tok96_bf,
+        tokens_priv_extra_bf16=priv_bf,
+        events_u32=ev,
+        event_lens=el,
+        desc_i8=desc_c,
+        cand_game_id=gid,
+        cand_offsets=offs,
+        legal_counts=lcs,
+        return_dense_bk=True,
+        u4=u4,
     )
     q_w8 = forward_model(
-        qp, q_cfg, tok128_u16, tokens_priv_extra_bf16=priv_u16, events_u32=ev, event_lens=el,
-        desc_bk=dbk, legal_counts=lcs, return_dense_bk=True, u4=u4,
+        qp,
+        q_cfg,
+        tok128_u16,
+        tokens_priv_extra_bf16=priv_u16,
+        events_u32=ev,
+        event_lens=el,
+        desc_bk=dbk,
+        legal_counts=lcs,
+        return_dense_bk=True,
+        u4=u4,
     )
     assert _max_abs(q_ref.action_logits, q_w8.action_logits) == 0.0
 
     # Tier-2 Wave-8 Pallas (interpret=True, detect_races=True) parity vs XLA
     tr_ops, ro_ops = make_kernel_ops("tier2", interpret=True)
     a_t2_ro = forward_model(
-        ap, a_cfg, tok128_u16, events_u32=ev, event_lens=el,
-        desc_bk=dbk, legal_counts=lcs, return_dense_bk=True,
-        skip_value_head=True, skip_belief_heads=True, kernel_ops=ro_ops,
+        ap,
+        a_cfg,
+        tok128_u16,
+        events_u32=ev,
+        event_lens=el,
+        desc_bk=dbk,
+        legal_counts=lcs,
+        return_dense_bk=True,
+        skip_value_head=True,
+        skip_belief_heads=True,
+        kernel_ops=ro_ops,
     )
     a_t2_tr = forward_model(
-        ap, a_cfg, tok128_u16, events_u32=ev, event_lens=el,
-        desc_bk=dbk, legal_counts=lcs, return_dense_bk=True, kernel_ops=tr_ops,
+        ap,
+        a_cfg,
+        tok128_u16,
+        events_u32=ev,
+        event_lens=el,
+        desc_bk=dbk,
+        legal_counts=lcs,
+        return_dense_bk=True,
+        kernel_ops=tr_ops,
     )
     ro_diff = _max_abs(a_ref.action_logits, a_t2_ro.action_logits)
     tr_diff = _max_abs(a_ref.action_logits, a_t2_tr.action_logits)
-    assert ro_diff < 5e-2 and tr_diff < 5e-2, f"tier2 forward diff too high: ro={ro_diff}, tr={tr_diff}"
-    print(f"[PASS] 2. model.py 128-aligned u16 + desc_bk bit-exact XLA (0.0) & tier2 parity (ro={ro_diff:.2e}, tr={tr_diff:.2e})")
+    assert ro_diff < 5e-2 and tr_diff < 5e-2, (
+        f"tier2 forward diff too high: ro={ro_diff}, tr={tr_diff}"
+    )
+    print(
+        f"[PASS] 2. model.py 128-aligned u16 + desc_bk bit-exact XLA (0.0) & tier2 parity (ro={ro_diff:.2e}, tr={tr_diff:.2e})"
+    )
 
 
-# ---------------------------------------------------------------------------
 # Test 3: Hoisted Backbone Stack/Unstack + Unified fori_loop TV + Fork Co-Accum Parity
-# ---------------------------------------------------------------------------
 
 
 def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
@@ -218,8 +262,14 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     )
     tr_ops, ro_ops = make_kernel_ops("tier2", interpret=True)
     trainer = Hydra3TpuTrainer(
-        a_cfg, q_cfg, rl_cfg,
-        pack_steps=2, kernel_ops=tr_ops, rollout_kernel_ops=ro_ops, seed=314, auto_warmup_compile=False,
+        a_cfg,
+        q_cfg,
+        rl_cfg,
+        pack_steps=2,
+        kernel_ops=tr_ops,
+        rollout_kernel_ops=ro_ops,
+        seed=314,
+        auto_warmup_compile=False,
     )
     assert trainer._can_hoist_actor_bb and trainer._can_hoist_privq_bb
     assert trainer._use_unified_tv
@@ -238,7 +288,9 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     def _mk_grp(v: dict[str, Any]) -> PackedRolloutGroup:
         return PackedRolloutGroup(
             tok_pub_bf16=lax.bitcast_convert_type(jnp.asarray(v["tok_pub_u16"]), jnp.bfloat16),
-            priv_extra_bf16=lax.bitcast_convert_type(jnp.asarray(v["priv_extra_u16"]), jnp.bfloat16),
+            priv_extra_bf16=lax.bitcast_convert_type(
+                jnp.asarray(v["priv_extra_u16"]), jnp.bfloat16
+            ),
             events_u32=jnp.asarray(v["events_u32"]),
             event_lens=jnp.asarray(v["event_lens"], dtype=jnp.int32),
             desc_bk=jnp.asarray(v["desc_bk"]),
@@ -262,17 +314,30 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     hlg_all = jnp.asarray(rng.normal(0.0, 3000.0, (n_g, B_m)).astype(np.float32))
     hlgm_all = jnp.ones((n_g, B_m), dtype=jnp.float32)
 
-    # --- A. Actor hoisted vs unhoisted reference ---
+    # A. Actor hoisted vs unhoisted reference
     lr_a = jnp.float32(8.0e-5)
     aq = jnp.float32(0.5)
     es = jnp.float32(0.01)
     ku = jnp.float32(0.0003)
 
-    ap_new, _, a_aux, a_gn, _, _, a_nf = trainer._actor_mb_step(
+    ap_new, _, a_aux, _a_gn, _, _, a_nf = trainer._actor_mb_step(
         jax.tree.map(jnp.copy, ap),
         jax.tree.map(jnp.copy, a_opt),
-        pkts_all, ch_local, old_lp, ema_lp, q_all, hero_all, adv_all, rk4_all, hlg_all, hlgm_all,
-        jnp.int32(0), aq, es, ku, lr_a,
+        pkts_all,
+        ch_local,
+        old_lp,
+        ema_lp,
+        q_all,
+        hero_all,
+        adv_all,
+        rk4_all,
+        hlg_all,
+        hlgm_all,
+        jnp.int32(0),
+        aq,
+        es,
+        ku,
+        lr_a,
     )
     assert not bool(a_nf)
 
@@ -281,14 +346,30 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     def _one_actor_grad(ap_in, pkt_g, ch_g, old_g, ema_g, q_g, hero_g, adv_g, rk4_g, hlg_g, hlgm_g):
         return jax.value_and_grad(
             lambda p: actor_minibatch_loss(
-                p, a_cfg, rl_cfg,
-                tokens_bf16=pkt_g.tok_pub_bf16, events_u32=pkt_g.events_u32, event_lens=pkt_g.event_lens,
-                desc_bk=pkt_g.desc_bk, legal_counts=pkt_g.legal_counts, chosen_local=ch_g,
-                old_logp=old_g, ema_logp=ema_g, q_priv=q_g, adv_td=adv_g,
-                hero_mask=hero_g, rank4_soft_tgt=rk4_g, hlgauss_tgt=hlg_g,
-                hlgauss_mask=hlgm_g, b1_target_u8=pkt_g.b1_cd1_u8,
-                b2_wait_u64=pkt_g.b2_wait_u32, b2_danger_u64=pkt_g.b2_danger_u32,
-                alpha_q=aq, ent_scale=es, kl_unif_beta=ku, kernel_ops=tr_ops,
+                p,
+                a_cfg,
+                rl_cfg,
+                tokens_bf16=pkt_g.tok_pub_bf16,
+                events_u32=pkt_g.events_u32,
+                event_lens=pkt_g.event_lens,
+                desc_bk=pkt_g.desc_bk,
+                legal_counts=pkt_g.legal_counts,
+                chosen_local=ch_g,
+                old_logp=old_g,
+                ema_logp=ema_g,
+                q_priv=q_g,
+                adv_td=adv_g,
+                hero_mask=hero_g,
+                rank4_soft_tgt=rk4_g,
+                hlgauss_tgt=hlg_g,
+                hlgauss_mask=hlgm_g,
+                b1_target_u8=pkt_g.b1_cd1_u8,
+                b2_wait_u64=pkt_g.b2_wait_u32,
+                b2_danger_u64=pkt_g.b2_danger_u32,
+                alpha_q=aq,
+                ent_scale=es,
+                kl_unif_beta=ku,
+                kernel_ops=tr_ops,
             ),
             has_aux=True,
         )(ap_in)
@@ -302,10 +383,19 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     g_a_ref = jax.tree.map(jnp.zeros_like, ap)
     aux_a_sum = None
     for gi in range(n_g):
-        pkt_g = jax.tree.map(lambda x: x[gi], pkts_all)
+        pkt_g = jax.tree.map(lambda x, _gi=gi: x[_gi], pkts_all)
         (_, ax), gr = _one_actor_grad(
-            ap, pkt_g, ch_local[gi], old_lp[gi], ema_lp[gi], q_all[gi],
-            hero_all[gi], adv_all[gi], rk4_all[gi], hlg_all[gi], hlgm_all[gi],
+            ap,
+            pkt_g,
+            ch_local[gi],
+            old_lp[gi],
+            ema_lp[gi],
+            q_all[gi],
+            hero_all[gi],
+            adv_all[gi],
+            rk4_all[gi],
+            hlg_all[gi],
+            hlgm_all[gi],
         )
         g_a_ref = jax.tree.map(lambda a, g: a + g * jnp.float32(0.5), g_a_ref, gr)
         aux_a_sum = ax if aux_a_sum is None else jax.tree.map(lambda s, x: s + x, aux_a_sum, ax)
@@ -313,9 +403,11 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     a_aux_ref = jax.tree.map(lambda s: s * jnp.float32(0.5), aux_a_sum)
     a_param_diff = max(_max_abs(ap_new[k], ap_ref[k]) for k in ap)
     a_loss_diff = abs(float(a_aux["loss_total"]) - float(a_aux_ref["loss_total"]))
-    assert a_param_diff < 1e-6 and a_loss_diff < 1e-6, f"Hoisted actor mismatch: p={a_param_diff}, l={a_loss_diff}"
+    assert a_param_diff < 1e-6 and a_loss_diff < 1e-6, (
+        f"Hoisted actor mismatch: p={a_param_diff}, l={a_loss_diff}"
+    )
 
-    # --- B. Critic hoisted + unified fori_loop G1-TV + co-accumulated CRN Fork vs reference ---
+    # B. Critic hoisted + unified fori_loop G1-TV + co-accumulated CRN Fork vs reference
     ch_desc_all = pkts_all.desc_bk[:, :, 0, :]
     ret_all = jnp.asarray(rng.normal(0.0, 0.6, (n_g, B_m)).astype(np.float32))
     crit_slab = CriticReplayGroup(
@@ -361,7 +453,7 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     )
 
     fk_g, fk_aux = trainer._fork_grad_fn(qp, fork_batch, fk_w)
-    qp_new, _, c_aux, tv_aux, c_gn, _, _, c_nf = trainer._critic_mb_step(
+    qp_new, _, _c_aux, tv_aux, _c_gn, _, _, c_nf = trainer._critic_mb_step(
         jax.tree.map(jnp.copy, qp),
         jax.tree.map(jnp.copy, q_opt),
         crit_slab,
@@ -383,11 +475,20 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     def _one_crit_grad(qp_in, cg):
         return jax.value_and_grad(
             lambda p: privq_minibatch_loss(
-                p, q_cfg, rl_cfg,
-                tokens_priv_bf16=cg.tok_pub_bf16, tokens_priv_extra_bf16=cg.priv_extra_bf16,
-                events_u32=cg.events_u32, event_lens=cg.event_lens, chosen_desc_i8=cg.chosen_desc_i8,
-                returns=cg.returns, rank4_soft_tgt=cg.rank4_soft_tgt,
-                hlgauss_tgt=cg.hlgauss_tgt, hlgauss_mask=cg.hlgauss_mask, u4=u4, kernel_ops=tr_ops,
+                p,
+                q_cfg,
+                rl_cfg,
+                tokens_priv_bf16=cg.tok_pub_bf16,
+                tokens_priv_extra_bf16=cg.priv_extra_bf16,
+                events_u32=cg.events_u32,
+                event_lens=cg.event_lens,
+                chosen_desc_i8=cg.chosen_desc_i8,
+                returns=cg.returns,
+                rank4_soft_tgt=cg.rank4_soft_tgt,
+                hlgauss_tgt=cg.hlgauss_tgt,
+                hlgauss_mask=cg.hlgauss_mask,
+                u4=u4,
+                kernel_ops=tr_ops,
             ),
             has_aux=True,
         )(qp_in)
@@ -396,11 +497,18 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     def _one_tv_grad(qp_in, tv_idx_in):
         return jax.value_and_grad(
             lambda p: privq_tv_loss(
-                p, q_cfg, rl_cfg,
-                tokens_priv_bf16=tv_ring[0][tv_idx_in], tokens_priv_extra_bf16=tv_ring[1][tv_idx_in],
-                events_u32=tv_ring[2][tv_idx_in], event_lens=tv_ring[3][tv_idx_in],
-                chosen_desc_i8=tv_ring[4][tv_idx_in], term_returns=tv_ring[5][tv_idx_in],
-                term_rank4_onehot=tv_ring[6][tv_idx_in], u4=u4, kernel_ops=tr_ops,
+                p,
+                q_cfg,
+                rl_cfg,
+                tokens_priv_bf16=tv_ring[0][tv_idx_in],
+                tokens_priv_extra_bf16=tv_ring[1][tv_idx_in],
+                events_u32=tv_ring[2][tv_idx_in],
+                event_lens=tv_ring[3][tv_idx_in],
+                chosen_desc_i8=tv_ring[4][tv_idx_in],
+                term_returns=tv_ring[5][tv_idx_in],
+                term_rank4_onehot=tv_ring[6][tv_idx_in],
+                u4=u4,
+                kernel_ops=tr_ops,
             ),
             has_aux=True,
         )(qp_in)
@@ -409,12 +517,20 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     def _one_fork_grad(qp_in, fb):
         return jax.value_and_grad(
             lambda p: privq_fork_pair_loss(
-                p, q_cfg, rl_cfg,
-                tokens_priv_bf16=fb[0], tokens_priv_extra_bf16=fb[1],
-                events_u32=fb[2], event_lens=fb[3],
-                desc_ch_i8=fb[4], desc_alt_i8=fb[5],
-                dg_target=fb[6], valid_pair=fb[7], unif_mask=fb[8],
-                u4=u4, kernel_ops=tr_ops,
+                p,
+                q_cfg,
+                rl_cfg,
+                tokens_priv_bf16=fb[0],
+                tokens_priv_extra_bf16=fb[1],
+                events_u32=fb[2],
+                event_lens=fb[3],
+                desc_ch_i8=fb[4],
+                desc_alt_i8=fb[5],
+                dg_target=fb[6],
+                valid_pair=fb[7],
+                unif_mask=fb[8],
+                u4=u4,
+                kernel_ops=tr_ops,
             ),
             has_aux=True,
         )(qp_in)
@@ -427,7 +543,7 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
 
     g_c_ref = jax.tree.map(jnp.zeros_like, qp)
     for gi in range(n_g):
-        cg = jax.tree.map(lambda x: x[gi], crit_slab)
+        cg = jax.tree.map(lambda x, _gi=gi: x[_gi], crit_slab)
         (_, _), gr = _one_crit_grad(qp, cg)
         g_c_ref = jax.tree.map(lambda a, g: a + g * jnp.float32(0.5), g_c_ref, gr)
 
@@ -471,9 +587,7 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Test 4: eval_tpu.py Host-Partitioned + 2-Cohort Ping-Pong + EditScorer VMEM Parity
-# ---------------------------------------------------------------------------
 
 
 def test_eval_h2h_host_partition_and_2cohort_parity() -> None:
@@ -498,20 +612,30 @@ def test_eval_h2h_host_partition_and_2cohort_parity() -> None:
     fn_part_xla = _get_dual_greedy_step_part_fn(a_cfg, B, B_maj, B_min, {}, "cpu")
     fn_full_xla = _get_dual_greedy_step_full_fn(a_cfg, B, {}, "cpu", use_desc_bk=True)
     ch_part_xla = fn_part_xla(
-        opp_p, hero_p,
-        jnp.asarray(part["maj_tok_pad128_u16"]), jnp.asarray(part["maj_events_u32"]),
-        jnp.asarray(part["maj_event_lens"]), jnp.asarray(part["maj_desc_bk"]),
+        opp_p,
+        hero_p,
+        jnp.asarray(part["maj_tok_pad128_u16"]),
+        jnp.asarray(part["maj_events_u32"]),
+        jnp.asarray(part["maj_event_lens"]),
+        jnp.asarray(part["maj_desc_bk"]),
         jnp.asarray(part["maj_legal_counts"]),
-        jnp.asarray(part["min_tok_pad128_u16"]), jnp.asarray(part["min_events_u32"]),
-        jnp.asarray(part["min_event_lens"]), jnp.asarray(part["min_desc_bk"]),
+        jnp.asarray(part["min_tok_pad128_u16"]),
+        jnp.asarray(part["min_events_u32"]),
+        jnp.asarray(part["min_event_lens"]),
+        jnp.asarray(part["min_desc_bk"]),
         jnp.asarray(part["min_legal_counts"]),
-        jnp.asarray(part["inv_slot"]), jnp.asarray(part["use_minor_u8"]),
+        jnp.asarray(part["inv_slot"]),
+        jnp.asarray(part["use_minor_u8"]),
     )
     ch_full_xla = fn_full_xla(
-        opp_p, hero_p,
-        jnp.asarray(v["tok_pub_pad128_u16"]), jnp.asarray(v["events_u32"]),
-        jnp.asarray(v["event_lens"]), jnp.asarray(v["desc_bk"]),
-        jnp.asarray(v["legal_counts"]), jnp.asarray(use_minor),
+        opp_p,
+        hero_p,
+        jnp.asarray(v["tok_pub_pad128_u16"]),
+        jnp.asarray(v["events_u32"]),
+        jnp.asarray(v["event_lens"]),
+        jnp.asarray(v["desc_bk"]),
+        jnp.asarray(v["legal_counts"]),
+        jnp.asarray(use_minor),
     )
     assert bool(jnp.all(ch_part_xla == ch_full_xla)), (
         f"XLA single-step eval action mismatch: {int(jnp.sum(ch_part_xla != ch_full_xla))}/64"
@@ -520,16 +644,30 @@ def test_eval_h2h_host_partition_and_2cohort_parity() -> None:
     # A2. Tier-2 Wave-8 Pallas (interpret=True, detect_races=True) logit & non-tied action parity
     # (3-game packed BF16 softmax reduction order across slot%3 can nudge random-init ties by ~4e-3)
     ma_p = forward_model(
-        opp_p, a_cfg, jnp.asarray(part["maj_tok_pad128_u16"]),
-        events_u32=jnp.asarray(part["maj_events_u32"]), event_lens=jnp.asarray(part["maj_event_lens"]),
-        desc_bk=jnp.asarray(part["maj_desc_bk"]), legal_counts=jnp.asarray(part["maj_legal_counts"]),
-        return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=ro_ops,
+        opp_p,
+        a_cfg,
+        jnp.asarray(part["maj_tok_pad128_u16"]),
+        events_u32=jnp.asarray(part["maj_events_u32"]),
+        event_lens=jnp.asarray(part["maj_event_lens"]),
+        desc_bk=jnp.asarray(part["maj_desc_bk"]),
+        legal_counts=jnp.asarray(part["maj_legal_counts"]),
+        return_dense_bk=True,
+        skip_value_head=True,
+        skip_belief_heads=True,
+        kernel_ops=ro_ops,
     ).action_logits
     mi_p = forward_model(
-        hero_p, a_cfg, jnp.asarray(part["min_tok_pad128_u16"]),
-        events_u32=jnp.asarray(part["min_events_u32"]), event_lens=jnp.asarray(part["min_event_lens"]),
-        desc_bk=jnp.asarray(part["min_desc_bk"]), legal_counts=jnp.asarray(part["min_legal_counts"]),
-        return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=ro_ops,
+        hero_p,
+        a_cfg,
+        jnp.asarray(part["min_tok_pad128_u16"]),
+        events_u32=jnp.asarray(part["min_events_u32"]),
+        event_lens=jnp.asarray(part["min_event_lens"]),
+        desc_bk=jnp.asarray(part["min_desc_bk"]),
+        legal_counts=jnp.asarray(part["min_legal_counts"]),
+        return_dense_bk=True,
+        skip_value_head=True,
+        skip_belief_heads=True,
+        kernel_ops=ro_ops,
     ).action_logits
     comb = jnp.where(
         jnp.asarray(part["use_minor_u8"]) != 0,
@@ -538,16 +676,30 @@ def test_eval_h2h_host_partition_and_2cohort_parity() -> None:
     )
     l_part_t2 = jnp.concatenate([ma_p, mi_p], axis=0)[comb]
     ma_f = forward_model(
-        opp_p, a_cfg, jnp.asarray(v["tok_pub_pad128_u16"]),
-        events_u32=jnp.asarray(v["events_u32"]), event_lens=jnp.asarray(v["event_lens"]),
-        desc_bk=jnp.asarray(v["desc_bk"]), legal_counts=jnp.asarray(v["legal_counts"]),
-        return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=ro_ops,
+        opp_p,
+        a_cfg,
+        jnp.asarray(v["tok_pub_pad128_u16"]),
+        events_u32=jnp.asarray(v["events_u32"]),
+        event_lens=jnp.asarray(v["event_lens"]),
+        desc_bk=jnp.asarray(v["desc_bk"]),
+        legal_counts=jnp.asarray(v["legal_counts"]),
+        return_dense_bk=True,
+        skip_value_head=True,
+        skip_belief_heads=True,
+        kernel_ops=ro_ops,
     ).action_logits
     mi_f = forward_model(
-        hero_p, a_cfg, jnp.asarray(v["tok_pub_pad128_u16"]),
-        events_u32=jnp.asarray(v["events_u32"]), event_lens=jnp.asarray(v["event_lens"]),
-        desc_bk=jnp.asarray(v["desc_bk"]), legal_counts=jnp.asarray(v["legal_counts"]),
-        return_dense_bk=True, skip_value_head=True, skip_belief_heads=True, kernel_ops=ro_ops,
+        hero_p,
+        a_cfg,
+        jnp.asarray(v["tok_pub_pad128_u16"]),
+        events_u32=jnp.asarray(v["events_u32"]),
+        event_lens=jnp.asarray(v["event_lens"]),
+        desc_bk=jnp.asarray(v["desc_bk"]),
+        legal_counts=jnp.asarray(v["legal_counts"]),
+        return_dense_bk=True,
+        skip_value_head=True,
+        skip_belief_heads=True,
+        kernel_ops=ro_ops,
     ).action_logits
     l_full_t2 = jnp.where(jnp.asarray(use_minor)[:, None], mi_f, ma_f)
     t2_logit_diff = _max_abs(l_part_t2, l_full_t2)
@@ -555,14 +707,20 @@ def test_eval_h2h_host_partition_and_2cohort_parity() -> None:
 
     fn_part = _get_dual_greedy_step_part_fn(a_cfg, B, B_maj, B_min, ro_ops, "cpu")
     ch_part = fn_part(
-        opp_p, hero_p,
-        jnp.asarray(part["maj_tok_pad128_u16"]), jnp.asarray(part["maj_events_u32"]),
-        jnp.asarray(part["maj_event_lens"]), jnp.asarray(part["maj_desc_bk"]),
+        opp_p,
+        hero_p,
+        jnp.asarray(part["maj_tok_pad128_u16"]),
+        jnp.asarray(part["maj_events_u32"]),
+        jnp.asarray(part["maj_event_lens"]),
+        jnp.asarray(part["maj_desc_bk"]),
         jnp.asarray(part["maj_legal_counts"]),
-        jnp.asarray(part["min_tok_pad128_u16"]), jnp.asarray(part["min_events_u32"]),
-        jnp.asarray(part["min_event_lens"]), jnp.asarray(part["min_desc_bk"]),
+        jnp.asarray(part["min_tok_pad128_u16"]),
+        jnp.asarray(part["min_events_u32"]),
+        jnp.asarray(part["min_event_lens"]),
+        jnp.asarray(part["min_desc_bk"]),
         jnp.asarray(part["min_legal_counts"]),
-        jnp.asarray(part["inv_slot"]), jnp.asarray(part["use_minor_u8"]),
+        jnp.asarray(part["inv_slot"]),
+        jnp.asarray(part["use_minor_u8"]),
     )
     slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
     valid_bk = slot_k < jnp.asarray(v["legal_counts"], dtype=jnp.int32)[:, None]
@@ -578,7 +736,9 @@ def test_eval_h2h_host_partition_and_2cohort_parity() -> None:
     # Part B: Full bidirectional evaluate_h2h_tpu parity (host-partitioned 2-cohort vs unpartitioned 1-cohort!)
     # Use a compact 2L-64W config under XLA so all 128 full real MahCu hanchans finish in ~5s on CPU
     # (Part A already verified full 14m tier2 detect_races=True!).
-    f_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False)
+    f_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False
+    )
     fh = init_model_params(f_cfg, seed=81)
     fo = init_model_params(f_cfg, seed=82)
 
@@ -604,7 +764,14 @@ def test_eval_h2h_host_partition_and_2cohort_parity() -> None:
             return self._inner.views(c)
 
     ev_ref = evaluate_h2h_tpu(
-        fh, fo, f_cfg, _NoPartPoolProxy(pool), cohort=2, cohort2=None, eval_seed=81000, num_quads_per_dir=16
+        fh,
+        fo,
+        f_cfg,
+        _NoPartPoolProxy(pool),
+        cohort=2,
+        cohort2=None,
+        eval_seed=81000,
+        num_quads_per_dir=16,
     )
     assert ev_w8["games"] == 128 and ev_ref["games"] == 128
     assert abs(ev_w8["arena_pl120"] - ev_ref["arena_pl120"]) < 1e-6, (
@@ -621,17 +788,20 @@ def test_eval_h2h_host_partition_and_2cohort_parity() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Test 5: 2-Cohort Ping-Pong CRN Forks vs 1-Cohort Exact Parity
-# ---------------------------------------------------------------------------
 
 
 def test_2cohort_vs_1cohort_crn_fork_parity() -> None:
     f_cfg = V72ModelConfig.from_preset("fast12m", is_priv_qcritic=False)
     q_cfg = V72ModelConfig.from_preset("fast12m", is_priv_qcritic=True)
     rl_cfg = V72RlConfig(
-        batch_per_cohort=12, num_cohorts=2, horizon=2, num_minibatches=2,
-        fork_max_count=6, fork_horizon=4, fork_waves=2,
+        batch_per_cohort=12,
+        num_cohorts=2,
+        horizon=2,
+        num_minibatches=2,
+        fork_max_count=6,
+        fork_horizon=4,
+        fork_waves=2,
     )
     ap = init_model_params(f_cfg, seed=91)
     qp = init_model_params(q_cfg, seed=92)
@@ -643,7 +813,9 @@ def test_2cohort_vs_1cohort_crn_fork_parity() -> None:
     unif = np.array([True, True, False, False, False, False], dtype=np.bool_)
     ref_aids = np.full((6,), -1, dtype=np.int32)
 
-    fb_2c = tr._run_crn_forks(ap, qp, pool, gen=3, num_pairs=6, unif_mask_np=unif, ref_action_ids_np=ref_aids)
+    fb_2c = tr._run_crn_forks(
+        ap, qp, pool, gen=3, num_pairs=6, unif_mask_np=unif, ref_action_ids_np=ref_aids
+    )
 
     class _3CohortProxy:
         def __init__(self, inner: Any) -> None:
@@ -651,7 +823,9 @@ def test_2cohort_vs_1cohort_crn_fork_parity() -> None:
             self.batch_per_cohort = inner.batch_per_cohort
             self.num_cohorts = 3
 
-        def materialize_crn_forks(self, dst_c: int, num_pairs: int, seed: int, enc_priv: bool = True):
+        def materialize_crn_forks(
+            self, dst_c: int, num_pairs: int, seed: int, enc_priv: bool = True
+        ):
             return self._inner.materialize_crn_forks(dst_c, num_pairs, seed, enc_priv, 0)
 
         def step_and_encode(self, *a, **kw):
@@ -664,17 +838,25 @@ def test_2cohort_vs_1cohort_crn_fork_parity() -> None:
             return self._inner.views(c)
 
     fb_1c = tr._run_crn_forks(
-        ap, qp, _3CohortProxy(pool), gen=3, num_pairs=6, unif_mask_np=unif, ref_action_ids_np=ref_aids
+        ap,
+        qp,
+        _3CohortProxy(pool),
+        gen=3,
+        num_pairs=6,
+        unif_mask_np=unif,
+        ref_action_ids_np=ref_aids,
     )
-    for idx, name in enumerate(("tok", "priv", "ev", "el", "desc_ch", "desc_alt", "dg_p", "valid_p", "unif")):
+    for idx, name in enumerate(
+        ("tok", "priv", "ev", "el", "desc_ch", "desc_alt", "dg_p", "valid_p", "unif")
+    ):
         diff = float(jnp.max(jnp.abs(_f32(fb_2c[idx]) - _f32(fb_1c[idx]))))
         assert diff < 1e-6, f"2-cohort vs 1-cohort CRN fork mismatch on {name}: diff={diff}"
-    print("[PASS] 5. 2-Cohort Ping-Pong CRN Forks + vectorized root selection == 1-Cohort (max diff < 1e-6)")
+    print(
+        "[PASS] 5. 2-Cohort Ping-Pong CRN Forks + vectorized root selection == 1-Cohort (max diff < 1e-6)"
+    )
 
 
-# ---------------------------------------------------------------------------
 # Test 6: End-to-End Wave-8 Trainer (Tier-2 detect_races=True + Warmup 0-Recompile!)
-# ---------------------------------------------------------------------------
 
 
 def test_end_to_end_trainer_tier2_and_warmup_zero_recompile() -> None:
@@ -683,8 +865,12 @@ def test_end_to_end_trainer_tier2_and_warmup_zero_recompile() -> None:
     # CRN forks, CriticReplayRing, exact 1x/gen unified fori_loop G1-TV, AND warmup_compile 0-recompile!
     # (Full 14m tier2 detect_races=True forward+backward+eval kernels are already verified in Tests 2, 3, 4
     # and full 14m production TPU v6e StableHLO IR is audited in Test 7.)
-    f_a_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False)
-    f_q_cfg = V72ModelConfig(preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=True)
+    f_a_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=False
+    )
+    f_q_cfg = V72ModelConfig(
+        preset="tiny_cpu", width=64, depth=2, heads=1, ff_dim=128, is_priv_qcritic=True
+    )
     rl_64 = V72RlConfig(
         gens=3,
         batch_per_cohort=64,
@@ -703,7 +889,7 @@ def test_end_to_end_trainer_tier2_and_warmup_zero_recompile() -> None:
         fork_pair_weight=0.5,
         tv_critic_slots=4,
         tv_critic_cap=256,
-        tv_batch_size=64,   # == B_micro (pack_steps=1 * Bc=64) -> unified fori_loop TV!
+        tv_batch_size=64,  # == B_micro (pack_steps=1 * Bc=64) -> unified fori_loop TV!
         tv_min_fill=16,
         tv_critic_weight=0.25,
         tv_critic_passes=1,
@@ -715,12 +901,19 @@ def test_end_to_end_trainer_tier2_and_warmup_zero_recompile() -> None:
     qp_f = init_model_params(f_q_cfg, seed=102)
     opp_f = init_model_params(f_a_cfg, seed=103)
     st64 = make_initial_train_state(ap_f, qp_f, f_a_cfg, f_q_cfg, seed=104)
-    tr64 = Hydra3TpuTrainer(f_a_cfg, f_q_cfg, rl_64, pack_steps=1, seed=105, auto_warmup_compile=False)
+    tr64 = Hydra3TpuTrainer(
+        f_a_cfg, f_q_cfg, rl_64, pack_steps=1, seed=105, auto_warmup_compile=False
+    )
     assert tr64._use_unified_tv
 
     wt = tr64.warmup_compile(
-        st64, league_opp=opp_f, use_host_partition=True, use_2cohort_forks=True,
-        include_tv_unif_eval=False, max_workers=2, force_on_cpu=True,
+        st64,
+        league_opp=opp_f,
+        use_host_partition=True,
+        use_2cohort_forks=True,
+        include_tv_unif_eval=False,
+        max_workers=2,
+        force_on_cpu=True,
     )
     assert wt["num_kernels"] >= 8.0 and wt["total_s"] > 0.0
 
@@ -780,8 +973,12 @@ def test_end_to_end_trainer_tier2_and_warmup_zero_recompile() -> None:
         "fork_privq_root_fn",
         "fork_boot_val_fn",
     )
-    recompiled = [nm for nm in warmed_names if any(f"Compiling jit({nm})" in ln for ln in compile_logs)]
-    assert not recompiled, f"Warmed JITs unexpectedly recompiled during run_generation: {recompiled}"
+    recompiled = [
+        nm for nm in warmed_names if any(f"Compiling jit({nm})" in ln for ln in compile_logs)
+    ]
+    assert not recompiled, (
+        f"Warmed JITs unexpectedly recompiled during run_generation: {recompiled}"
+    )
     print(
         f"[PASS] 6. End-to-End Wave-8 Trainer (3 gens, Bc=64, 4 cohorts, League+Replay+1x/gen TV+2C Forks) | "
         f"warmup_compile 0/{len(warmed_names)} recompiles | "
@@ -790,9 +987,7 @@ def test_end_to_end_trainer_tier2_and_warmup_zero_recompile() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
 # Test 7: Offline TPU v6e StableHLO Audit (Exact Production 14m Shapes!)
-# ---------------------------------------------------------------------------
 
 
 def test_offline_tpu_v6e_stablehlo_audit() -> None:
@@ -828,8 +1023,14 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
     )
     tr_ops, ro_ops = make_kernel_ops("tier2", interpret=False)
     trainer = Hydra3TpuTrainer(
-        a_cfg, q_cfg, rl_cfg,
-        pack_steps=4, kernel_ops=tr_ops, rollout_kernel_ops=ro_ops, seed=91000, auto_warmup_compile=False,
+        a_cfg,
+        q_cfg,
+        rl_cfg,
+        pack_steps=4,
+        kernel_ops=tr_ops,
+        rollout_kernel_ops=ro_ops,
+        seed=91000,
+        auto_warmup_compile=False,
     )
     assert (trainer._b_hero, trainer._b_opp) == (432, 180)
     assert trainer._sweep_b_act == 1536
@@ -939,7 +1140,9 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         n_scatter = mlir.count('"stablehlo.scatter"')
         n_gather = mlir.count('"stablehlo.gather"')
         n_case = mlir.count("stablehlo.case")
-        cc_lines = [ln for ln in mlir.splitlines() if "stablehlo.custom_call @tpu_custom_call" in ln]
+        cc_lines = [
+            ln for ln in mlir.splitlines() if "stablehlo.custom_call @tpu_custom_call" in ln
+        ]
         n_tpu_cc = len(cc_lines)
         cc_blob = "\n".join(cc_lines)
         counts = {
@@ -974,8 +1177,19 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
     with jax.sharding.use_abstract_mesh(mesh):
         # Export critic_mb_step_fn
         e_crit = export.export(trainer._critic_mb_step, platforms=("tpu",))(
-            qp_s, qopt_s, crit_slab_s, _s((n_grp_mb,), jnp.int32), sf32,
-            tv_ring_s, si32, sbool, rk_s, si32, sf32, qp_s, sbool,
+            qp_s,
+            qopt_s,
+            crit_slab_s,
+            _s((n_grp_mb,), jnp.int32),
+            sf32,
+            tv_ring_s,
+            si32,
+            sbool,
+            rk_s,
+            si32,
+            sf32,
+            qp_s,
+            sbool,
         )
         r_crit = _audit_mlir("critic_mb_step_fn", e_crit.mlir_module())
         # CRITICAL: EXACTLY 1 backbone_vert_train F+B call site (NOT 2, NOT 3!)
@@ -984,12 +1198,16 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         assert r_crit["counts"]["bvt_s1_bwd"] == 1, f"critic bvt_s1_bwd={r_crit['counts']}"
         assert r_crit["counts"]["bvt_s0_bwd"] == 1, f"critic bvt_s0_bwd={r_crit['counts']}"
         assert r_crit["counts"]["edit_chosen_fwd"] == 1 and r_crit["counts"]["edit_chosen_bwd"] == 1
-        assert r_crit["scatter"] == 0, f"Unexpected scatter in critic_mb_step_fn: {r_crit['scatter']}"
+        assert r_crit["scatter"] == 0, (
+            f"Unexpected scatter in critic_mb_step_fn: {r_crit['scatter']}"
+        )
         results.append(r_crit)
 
         # Export actor_mb_step_fn
         e_act = export.export(trainer._actor_mb_step, platforms=("tpu",))(
-            ap_s, aopt_s, pkts_all_s,
+            ap_s,
+            aopt_s,
+            pkts_all_s,
             _s((n_grp_total, B_micro), jnp.int32),
             _s((n_grp_total, B_micro, 32), jnp.float32),
             _s((n_grp_total, B_micro, 32), jnp.float32),
@@ -999,7 +1217,11 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
             _s((n_grp_total, B_micro, 4, 4), jnp.float32),
             _s((n_grp_total, B_micro), jnp.float32),
             _s((n_grp_total, B_micro), jnp.float32),
-            si32, sf32, sf32, sf32, sf32,
+            si32,
+            sf32,
+            sf32,
+            sf32,
+            sf32,
         )
         r_act = _audit_mlir("actor_mb_step_fn", e_act.mlir_module())
         assert r_act["counts"]["bvt_s0_fwd"] == 1 and r_act["counts"]["bvt_s1_bwd"] == 1
@@ -1009,15 +1231,21 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
 
         # Export sweep_and_gae_compact
         e_sw = export.export(trainer._sweep_and_gae_compact, platforms=("tpu",))(
-            aro_s, qro_s, pkts_all_s,
+            aro_s,
+            qro_s,
+            pkts_all_s,
             _s((n_grp_total, B_micro), jnp.int32),
             _s((n_grp_total, B_micro, 32), jnp.float32),
             _s((n_grp_total, B_micro), jnp.bool_),
-            outcomes_s, boot_s, sbool,
+            outcomes_s,
+            boot_s,
+            sbool,
         )
         r_sw = _audit_mlir("sweep_and_gae_compact", e_sw.mlir_module())
         # Exactly 3 rollout_mega_6l (actor_ema B=1536, privq_ema B=2048, boot B=1024 — NOT 4!)
-        assert r_sw["counts"]["rollout_mega"] == 3, f"Expected 3 rollout_mega in sweep, got {r_sw['counts']}"
+        assert r_sw["counts"]["rollout_mega"] == 3, (
+            f"Expected 3 rollout_mega in sweep, got {r_sw['counts']}"
+        )
         assert r_sw["counts"]["edit_all_k_fwd"] == 2
         results.append(r_sw)
 
@@ -1026,30 +1254,47 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
             aro_s, aro_s, part_s, rk_s
         )
         r_ro = _audit_mlir("rollout_step_league_part", e_ro.mlir_module())
-        assert r_ro["while"] == 0 and r_ro["scatter"] == 0 and r_ro["case"] == 0, f"Bad rollout IR: {r_ro}"
+        assert r_ro["while"] == 0 and r_ro["scatter"] == 0 and r_ro["case"] == 0, (
+            f"Bad rollout IR: {r_ro}"
+        )
         assert r_ro["counts"]["rollout_mega"] == 2 and r_ro["counts"]["edit_all_k_fwd"] == 2
         results.append(r_ro)
 
         # Export eval_tpu _dual_greedy_step_part
         e_ev = export.export(eval_part_fn, platforms=("tpu",))(
-            aro_s, aro_s,
-            part_s.maj_tok_pad128_u16, part_s.maj_events_u32, part_s.maj_event_lens,
-            part_s.maj_desc_bk, part_s.maj_legal_counts,
-            part_s.min_tok_pad128_u16, part_s.min_events_u32, part_s.min_event_lens,
-            part_s.min_desc_bk, part_s.min_legal_counts,
-            part_s.inv_slot, part_s.use_minor_u8,
+            aro_s,
+            aro_s,
+            part_s.maj_tok_pad128_u16,
+            part_s.maj_events_u32,
+            part_s.maj_event_lens,
+            part_s.maj_desc_bk,
+            part_s.maj_legal_counts,
+            part_s.min_tok_pad128_u16,
+            part_s.min_events_u32,
+            part_s.min_event_lens,
+            part_s.min_desc_bk,
+            part_s.min_legal_counts,
+            part_s.inv_slot,
+            part_s.use_minor_u8,
         )
         r_ev = _audit_mlir("_dual_greedy_step_part", e_ev.mlir_module())
-        assert r_ev["while"] == 0 and r_ev["scatter"] == 0 and r_ev["case"] == 0, f"Bad eval IR: {r_ev}"
+        assert r_ev["while"] == 0 and r_ev["scatter"] == 0 and r_ev["case"] == 0, (
+            f"Bad eval IR: {r_ev}"
+        )
         assert r_ev["counts"]["rollout_mega"] == 2 and r_ev["counts"]["edit_all_k_fwd"] == 2
         results.append(r_ev)
 
         # Export fork_grad_fn + fork_actor_step
         fork_b_s = (
-            _s((P, 39, 128), jnp.uint16), _s((P, 39, 16), jnp.uint16),
-            _s((P, 72), jnp.uint32), _s((P,), jnp.int32),
-            _s((P, 16), jnp.int8), _s((P, 16), jnp.int8),
-            _s((P,), jnp.float32), _s((P,), jnp.bool_), _s((P,), jnp.bool_),
+            _s((P, 39, 128), jnp.uint16),
+            _s((P, 39, 16), jnp.uint16),
+            _s((P, 72), jnp.uint32),
+            _s((P,), jnp.int32),
+            _s((P, 16), jnp.int8),
+            _s((P, 16), jnp.int8),
+            _s((P,), jnp.float32),
+            _s((P,), jnp.bool_),
+            _s((P,), jnp.bool_),
         )
         e_fg = export.export(trainer._fork_grad_fn, platforms=("tpu",))(qp_s, fork_b_s, sf32)
         r_fg = _audit_mlir("fork_grad_fn", e_fg.mlir_module())
@@ -1058,8 +1303,12 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         results.append(r_fg)
 
         e_fa = export.export(trainer._fork_actor_step, platforms=("tpu",))(
-            aro_s, _s((P, 39, 128), jnp.uint16), _s((P, 72), jnp.uint32),
-            _s((P,), jnp.int32), _s((P, 32, 16), jnp.int8), _s((P,), jnp.int32),
+            aro_s,
+            _s((P, 39, 128), jnp.uint16),
+            _s((P, 72), jnp.uint32),
+            _s((P,), jnp.int32),
+            _s((P, 32, 16), jnp.int8),
+            _s((P,), jnp.int32),
         )
         r_fa = _audit_mlir("fork_actor_step", e_fa.mlir_module())
         assert r_fa["while"] == 0 and r_fa["scatter"] == 0 and r_fa["case"] == 0
@@ -1071,12 +1320,14 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
     for r in results:
         c = r["counts"]
         print(
-            f"  - {r['name']:26s} | {r['bytes']/1024.0:7.1f} KiB | tpu_cc={r['tpu_cc']:2d} | "
+            f"  - {r['name']:26s} | {r['bytes'] / 1024.0:7.1f} KiB | tpu_cc={r['tpu_cc']:2d} | "
             f"while={r['while']} scatter={r['scatter']} gather={r['gather']:2d} case={r['case']} | "
             f"bvt={c['bvt_s0_fwd']}/{c['bvt_s1_bwd']} mega={c['rollout_mega']} "
             f"es_k={c['edit_all_k_fwd']}/{c['edit_all_k_bwd']} es_ch={c['edit_chosen_fwd']}/{c['edit_chosen_bwd']}"
         )
-    print(f"  TOTAL StableHLO MLIR across all 7 production JITs: {total_kb / 1024.0:.2f} MiB (vs Wave-7 27.1 MiB!)")
+    print(
+        f"  TOTAL StableHLO MLIR across all 7 production JITs: {total_kb / 1024.0:.2f} MiB (vs Wave-7 27.1 MiB!)"
+    )
 
 
 if __name__ == "__main__":

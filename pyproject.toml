@@ -14,6 +14,10 @@ requires-pixi = ">=0.84.2"
 [tool.pixi.dependencies]
 python = "==3.15.2"
 libpython = "==3.15.2"
+pyrefly = ">=1.5.3,<2"
+shellcheck = ">=0.11.0,<0.12"
+pytest = ">=9.2.0,<10"
+taplo = ">=0.10.0,<0.11"
 
 [tool.pixi.pypi-dependencies]
 numpy = "==2.5.5"
@@ -33,23 +37,120 @@ jax-cuda = { features = ["jax-cuda"], solve-group = "jax-cuda" }
 
 [tool.pixi.tasks]
 configure = "cmake --preset default"
-build = "python scripts/_mem_guard.py --label hydra3-build -- cmake --build build/hydra3 -j"
-build-bc = "python scripts/_mem_guard.py --label hydra3-build-bc -- cargo build --release --manifest-path native/bc/Cargo.toml"
-test-rust = "python scripts/_mem_guard.py --label hydra3-test-rust -- bash -lc 'CARGO_TEST_FORCE=1 cargo test --manifest-path native/bc/Cargo.toml && cargo clippy --manifest-path native/bc/Cargo.toml --all-targets -- -D warnings'"
-test = "cmake --build build/hydra3 --target test-fast"
+build = "python scripts/_mem_guard.py --label build -- cmake --build build/hydra3 -j"
+build-bc = "python scripts/_mem_guard.py --label build-bc -- cargo build --release --manifest-path native/bc/Cargo.toml"
+test-rust = "python scripts/_mem_guard.py --label test-rust -- bash -lc 'cargo fmt --manifest-path native/bc/Cargo.toml -- --check && CARGO_TEST_FORCE=1 cargo test --manifest-path native/bc/Cargo.toml && cargo clippy --manifest-path native/bc/Cargo.toml --all-targets -- -D warnings'"
+test = "python scripts/run_test_fast.py build/hydra3 build/hydra3/ctest_resources.json --build"
 hygiene = "python scripts/check_code_hygiene.py"
-lint-cpp = "python scripts/_mem_guard.py --label hydra3-lint-cpp -- cmake --build build/hydra3 -j --target hydra3_cppcheck hydra3_clang_tidy cppcheck"
-sanitizer = "cmake --build build/hydra3 --target test-sanitizer"
-sanitizer-full = "python scripts/run_gpu_sanitizers.py build/hydra3 mahcu/assets --full"
-asan = "python scripts/_mem_guard.py --label hydra3-asan -- bash -lc 'test -f build/hydra3-asan/build.ninja || cmake --preset asan && cmake --build build/hydra3-asan --target mahcu_selftest hydra3_selftest hydra3_gtest_host hydra3_gtest_v8_host hydra3_gtest_v71_host -j && ctest --preset asan-cpu'"
-check-all = "cmake --build build/hydra3 --target check-all"
+check-banners = "python scripts/check_no_banners.py"
+lint-cpp = "python scripts/_mem_guard.py --label lint-cpp -- cmake --build build/hydra3 -j --target hydra3_cppcheck hydra3_clang_tidy cppcheck"
+lint-tpu-cpp = "cppcheck --enable=warning,performance,portability --check-level=normal --std=c++23 --error-exitcode=1 --inline-suppr --quiet -I hydra3_tpu/cpp -I mahcu/include hydra3_tpu/cpp"
+sanitizer = "python scripts/run_gpu_sanitizers.py build/hydra3 mahcu/assets --build"
+sanitizer-full = "python scripts/run_gpu_sanitizers.py build/hydra3 mahcu/assets --build --full"
+asan = "python scripts/_mem_guard.py --label asan -- bash -lc 'test -f build/hydra3-asan/build.ninja || cmake --preset asan && cmake --build build/hydra3-asan --target mahcu_selftest hydra3_selftest hydra3_gtest_host hydra3_gtest_v8_host hydra3_gtest_v71_host -j && ctest --preset asan-cpu'"
+check-all = "python scripts/run_check_all.py build/hydra3 mahcu/assets --build"
 engine-parity = { cmd = "python tests/engine_parity.py", env = { JAX_PLATFORMS = "cpu", JAX_COMPILATION_CACHE_DIR = ".pixi/jax-cache-v2", JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS = "0", JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES = "0" } }
-lint = "ruff check scripts tests/engine_parity.py mahcu/tests"
-format-check = "ruff format --check scripts tests/engine_parity.py mahcu/tests"
+lint = "ruff check scripts tests/engine_parity.py mahcu/tests mahcu/bench mahcu/tools hydra3_tpu .githooks/pre-commit"
+format-check = "ruff format --check scripts tests/engine_parity.py mahcu/tests mahcu/bench mahcu/tools hydra3_tpu .githooks/pre-commit"
+format-py = "ruff format scripts tests/engine_parity.py mahcu/tests mahcu/bench mahcu/tools hydra3_tpu .githooks/pre-commit"
+typecheck = "pyrefly check"
+lint-shell = "bash -lc 'find scripts hydra3_tpu -maxdepth 3 \\( -name \"*.sh\" -o -name \"*.slurm\" \\) -print0 | xargs -0 -r shellcheck -S warning'"
+lint-toml = "taplo check pyproject.toml native/bc/Cargo.toml .cargo/config.toml"
+test-scripts = "pytest -q scripts/cluster"
+lint-all = { depends-on = ["hygiene", "lint", "format-check", "typecheck", "lint-shell", "lint-toml", "lint-cpp", "lint-tpu-cpp", "test-rust"] }
+eval-v72 = "python scripts/eval_mahcu_aivat.py"
+eval-v72-diff = "python scripts/v72_paired_eval_diff.py"
+eval-v72-clearml = "python scripts/v72_clearml_eval_log.py"
+audit-v71 = "python scripts/monitoring/audit_v71.py"
+mirror-deltaai = "python scripts/v72_mirror_deltaai_session.py"
 
 [tool.ruff]
 target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
-extend-select = ["E402", "I"]
+extend-select = [
+    "E402",
+    "I",
+    "B",
+    "UP",
+    "BLE",
+    "S110",
+    "S112",
+    "SIM",
+    "PIE",
+    "C4",
+    "RET501",
+    "PLR0402",
+    "PLR1711",
+    "PLR1716",
+    "RUF",
+    "EXE",
+]
+ignore = [
+    "B905",   # zip(..., strict=...) on equal-length tensor/config iterables
+    "RUF001", # Intentional Unicode math symbols in CLI output strings
+    "RUF002", # Intentional Unicode math symbols in docstrings
+    "RUF003", # Intentional Unicode math symbols in comments
+    "RUF005", # Tuple/list concatenation for JAX/Pallas shape/spec lists
+    "SIM105", # Explicit try/except/pass is clearer than contextlib.suppress for subprocess fallbacks
+    "SIM108", # Multi-line if/else is clearer than long ternary expressions
+    "SIM300", # Tensor dimension names (N, B, P) trigger false Yoda-condition positives
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Must set LIBTPU_INIT_ARGS (72 MiB scoped VMEM) and sys.path before `import jax`.
+"hydra3_tpu/scripts/train_tpu_v72.py" = ["E402"]
+# Must pin JAX_PLATFORMS=cpu and CUDA_VISIBLE_DEVICES="" before `import jax` so CPU tests never grab the RTX 5070.
+"hydra3_tpu/tests/test_p0_clean_zerorl.py" = ["E402"]
+"hydra3_tpu/tests/test_wave8_backbone_gru.py" = ["E402"]
+"hydra3_tpu/tests/test_wave8_pipeline.py" = ["E402"]
+"hydra3_tpu/tests/test_wave85_backbone.py" = ["E402"]
+"hydra3_tpu/tests/test_wave85_edit_scorer.py" = ["E402"]
+"hydra3_tpu/tests/test_wave85_trainer_eval.py" = ["E402"]
+"hydra3_tpu/tests/test_wave9_vr1_bet12.py" = ["E402"]
+
+[tool.pyrefly]
+preset = "basic"
+python-version = "3.12"
+project-includes = [
+    "scripts",
+    "tests/engine_parity.py",
+    "mahcu/tests",
+    "mahcu/bench",
+    "mahcu/tools",
+    "hydra3_tpu",
+    ".githooks/pre-commit",
+]
+search-path = [
+    "hydra3_tpu",
+    "scripts",
+    "scripts/monitoring",
+    "scripts/cluster",
+    "mahcu/tests",
+]
+ignore-missing-imports = [
+    "torch",
+    "torch.*",
+    "clearml",
+    "clearml.*",
+    "libriichi",
+    "libriichi.*",
+    "safetensors",
+    "safetensors.*",
+    "zstandard",
+    "mahcu_core",
+    "mahcu_cuda",
+    "_mahcu_tpu_ext",
+    "model",
+    "eval_hydra_vs_epsilon",
+]
+
+[tool.pyrefly.errors]
+unbound-name = true
+unreachable-except-clause = true
+unknown-name = true
+missing-import = true
+bad-return = true
+missing-argument = true
+unexpected-keyword = true

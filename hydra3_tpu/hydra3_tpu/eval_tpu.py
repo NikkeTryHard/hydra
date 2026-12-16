@@ -7,16 +7,16 @@ with Student-t 95% CIs on Arena PL120, Tenhou pt7d, pt9d_rel, Mean Rank, and com
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import inspect
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, NamedTuple
 
 import jax
-import jax.lax as lax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 
 from .config import V72ModelConfig
 from .model import ParamsDict, forward_model
@@ -81,12 +81,12 @@ class EvalInferParams(NamedTuple):
     layer/attnres/final_norm weights transparently.
     """
 
-    stacked_w: Any                            # StackedRolloutWeights (12 leaves) or None
-    raw_backbone: ParamsDict | None           # None when stacked_w is active; else backbone-only dict
+    stacked_w: Any  # StackedRolloutWeights (12 leaves) or None
+    raw_backbone: ParamsDict | None  # None when stacked_w is active; else backbone-only dict
     stem_w: jax.Array
     stem_pos_emb: jax.Array
     stem_gamma: jax.Array
-    event_gru: tuple[jax.Array, ...] | None   # 10 leaves when enable_event_gru else None
+    event_gru: tuple[jax.Array, ...] | None  # 10 leaves when enable_event_gru else None
     scorer_w_tile_prim: jax.Array
     scorer_w_tile_edit: jax.Array
     scorer_w_seat: jax.Array
@@ -95,7 +95,7 @@ class EvalInferParams(NamedTuple):
     scorer_b_mid: jax.Array
     scorer_w_out: jax.Array
     scorer_b_out: jax.Array
-    scorer_shared_35: jax.Array               # [35, W] f32 packing 7 shared EditScorer embeddings
+    scorer_shared_35: jax.Array  # [35, W] f32 packing 7 shared EditScorer embeddings
     scorer_w_q_rank4: jax.Array | None = None
     scorer_b_q_rank4: jax.Array | None = None
 
@@ -189,6 +189,7 @@ def eval_infer_params_to_dict(inf: EvalInferParams) -> ParamsDict:
 def _try_import_mext() -> Any | None:
     try:
         import _mahcu_tpu_ext as mext  # type: ignore[import-not-found]
+
         return mext
     except ImportError:
         return None
@@ -229,8 +230,16 @@ def unpack_flat_part_u32(
     b_min: int,
     slices: dict[str, Any],
 ) -> tuple[
-    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
-    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
 ]:
     """Unpack ONE flat 1D `uint32` buffer into partitioned `(maj_*, min_*)` tensors inside JIT.
 
@@ -242,11 +251,15 @@ def unpack_flat_part_u32(
 
     s_mt = _flat_slice_start(slices, "maj_tok_u16")
     n_mt = (BM * 39 * 128) // 2
-    maj_tok = lax.bitcast_convert_type(flat_u32[s_mt : s_mt + n_mt], jnp.uint16).reshape(BM, 39, 128)
+    maj_tok = lax.bitcast_convert_type(flat_u32[s_mt : s_mt + n_mt], jnp.uint16).reshape(
+        BM, 39, 128
+    )
 
     s_nt = _flat_slice_start(slices, "min_tok_u16")
     n_nt = (BN * 39 * 128) // 2
-    min_tok = lax.bitcast_convert_type(flat_u32[s_nt : s_nt + n_nt], jnp.uint16).reshape(BN, 39, 128)
+    min_tok = lax.bitcast_convert_type(flat_u32[s_nt : s_nt + n_nt], jnp.uint16).reshape(
+        BN, 39, 128
+    )
 
     s_me = _flat_slice_start(slices, "maj_ev_u32")
     maj_ev = flat_u32[s_me : s_me + BM * 72].reshape(BM, 72)
@@ -270,8 +283,16 @@ def unpack_flat_part_u32(
     min_el = meta[2 * BM : 2 * BM + BN]
     min_lc = meta[2 * BM + BN : n_meta]
     return (
-        maj_tok, maj_ev, maj_el, maj_desc, maj_lc,
-        min_tok, min_ev, min_el, min_desc, min_lc,
+        maj_tok,
+        maj_ev,
+        maj_el,
+        maj_desc,
+        maj_lc,
+        min_tok,
+        min_ev,
+        min_el,
+        min_desc,
+        min_lc,
     )
 
 
@@ -300,8 +321,8 @@ def compact_partition_sizes(batch_size: int, p_min: float = 0.25) -> tuple[int, 
     std = math.sqrt(B * p * (1.0 - p))
     k_maj = 4.85 if B >= 128 else 3.4
     k_min = 5.2 if B >= 128 else 3.4
-    raw_maj = int(math.ceil(B * (1.0 - p) + k_maj * std))
-    raw_min = int(math.ceil(B * p + k_min * std))
+    raw_maj = math.ceil(B * (1.0 - p) + k_maj * std)
+    raw_min = math.ceil(B * p + k_min * std)
     b_maj = min(B, ((raw_maj + 11) // 12) * 12)
     b_min = min(B, ((raw_min + 11) // 12) * 12)
     return b_maj, b_min
@@ -320,8 +341,8 @@ def compact_tail_partition_sizes(tail_batch_size: int = 128) -> tuple[int, int]:
         return 108, 48
     if bt < 24:
         return bt, bt
-    b_maj = min(bt, ((int(math.ceil(bt * 0.84)) + 11) // 12) * 12)
-    b_min = min(bt, ((int(math.ceil(bt * 0.375)) + 11) // 12) * 12)
+    b_maj = min(bt, ((math.ceil(bt * 0.84) + 11) // 12) * 12)
+    b_min = min(bt, ((math.ceil(bt * 0.375) + 11) // 12) * 12)
     return b_maj, b_min
 
 
@@ -351,7 +372,9 @@ def _get_pack_eval_infer_fn(actor_cfg: V72ModelConfig, mega: Any | None, platfor
     fn = _PACK_EVAL_INFER_CACHE.get(key)
     if fn is None:
         if use_mega:
-            fn = jax.jit(lambda p: pack_eval_infer_params(p, actor_cfg, mega.pack_weights(p, actor_cfg)))
+            fn = jax.jit(
+                lambda p: pack_eval_infer_params(p, actor_cfg, mega.pack_weights(p, actor_cfg))
+            )
         else:
             fn = jax.jit(lambda p: pack_eval_infer_params(p, actor_cfg, None))
         _PACK_EVAL_INFER_CACHE[key] = fn
@@ -523,13 +546,18 @@ def _get_dual_greedy_step_part_packed_fn(
         assert ma_logits is not None and mi_logits is not None
 
         slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
-        ch_maj = jnp.argmax(jnp.where(slot_k < maj_lcs[:, None], ma_logits, -1.0e30), axis=-1).astype(jnp.int32)
-        ch_min = jnp.argmax(jnp.where(slot_k < min_lcs[:, None], mi_logits, -1.0e30), axis=-1).astype(jnp.int32)
+        ch_maj = jnp.argmax(
+            jnp.where(slot_k < maj_lcs[:, None], ma_logits, -1.0e30), axis=-1
+        ).astype(jnp.int32)
+        ch_min = jnp.argmax(
+            jnp.where(slot_k < min_lcs[:, None], mi_logits, -1.0e30), axis=-1
+        ).astype(jnp.int32)
         both_ch = jnp.concatenate([ch_maj, ch_min], axis=0)
         comb_slot = jnp.where(use_minor != 0, inv_slot + jnp.int32(BM), inv_slot)
         return both_ch[comb_slot]
 
     if concat_pair:
+
         @jax.jit
         def _dual_greedy_step_tail_packed(
             major_p: ParamsDict,
@@ -622,8 +650,16 @@ def _get_dual_greedy_step_flat_u32_fn(
         flat_u32: jax.Array,
     ) -> jax.Array:
         (
-            maj_tok, maj_ev, maj_el, maj_desc, maj_lc,
-            min_tok, min_ev, min_el, min_desc, min_lc,
+            maj_tok,
+            maj_ev,
+            maj_el,
+            maj_desc,
+            maj_lc,
+            min_tok,
+            min_ev,
+            min_el,
+            min_desc,
+            min_lc,
         ) = unpack_flat_part_u32(flat_u32, BM, BN, slices_frozen)
         major_p = eval_infer_params_to_dict(major_inf)
         minor_p = eval_infer_params_to_dict(minor_inf)
@@ -657,8 +693,12 @@ def _get_dual_greedy_step_flat_u32_fn(
         assert ma_logits is not None and mi_logits is not None
 
         slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
-        ch_maj = jnp.argmax(jnp.where(slot_k < maj_lc[:, None], ma_logits, -1.0e30), axis=-1).astype(jnp.int32)
-        ch_min = jnp.argmax(jnp.where(slot_k < min_lc[:, None], mi_logits, -1.0e30), axis=-1).astype(jnp.int32)
+        ch_maj = jnp.argmax(
+            jnp.where(slot_k < maj_lc[:, None], ma_logits, -1.0e30), axis=-1
+        ).astype(jnp.int32)
+        ch_min = jnp.argmax(
+            jnp.where(slot_k < min_lc[:, None], mi_logits, -1.0e30), axis=-1
+        ).astype(jnp.int32)
         return jnp.concatenate([ch_maj, ch_min], axis=0)
 
     _EVAL_JIT_CACHE[key] = _dual_greedy_step_flat_u32
@@ -705,7 +745,9 @@ def warmup_eval_jits(
     B_tail_maj, B_tail_min = compact_tail_partition_sizes(B_tail) if B_tail > 0 else (0, 0)
 
     fps_fn = flat_part_slices_fn if flat_part_slices_fn is not None else _get_flat_part_slices_fn()
-    flat_mode = bool((fps_fn is not None) if use_flat_u32 is None else (use_flat_u32 and fps_fn is not None))
+    flat_mode = bool(
+        (fps_fn is not None) if use_flat_u32 is None else (use_flat_u32 and fps_fn is not None)
+    )
 
     warm_key = (
         "flat_u32" if flat_mode else "part_packed",
@@ -754,63 +796,73 @@ def warmup_eval_jits(
         fn_full_f = _get_dual_greedy_step_flat_u32_fn(
             actor_cfg, B_maj, B_min, full_slices, rkops, dev.platform
         )
-        jobs.append((
-            "eval_full_part",
-            fn_full_f.lower(
-                inf_sds,
-                inf_sds,
-                _sds((_flat_total_words(full_slices),), jnp.uint32),
-            ),
-        ))
+        jobs.append(
+            (
+                "eval_full_part",
+                fn_full_f.lower(
+                    inf_sds,
+                    inf_sds,
+                    _sds((_flat_total_words(full_slices),), jnp.uint32),
+                ),
+            )
+        )
         if B_tail > 0:
             tail_slices = fps_fn(B_tail_maj, B_tail_min)
             fn_tail_f = _get_dual_greedy_step_flat_u32_fn(
                 actor_cfg, B_tail_maj, B_tail_min, tail_slices, rkops, dev.platform
             )
-            jobs.append((
-                "eval_tail_part",
-                fn_tail_f.lower(
-                    inf_sds,
-                    inf_sds,
-                    _sds((_flat_total_words(tail_slices),), jnp.uint32),
-                ),
-            ))
+            jobs.append(
+                (
+                    "eval_tail_part",
+                    fn_tail_f.lower(
+                        inf_sds,
+                        inf_sds,
+                        _sds((_flat_total_words(tail_slices),), jnp.uint32),
+                    ),
+                )
+            )
     else:
         assert not isinstance(sample_ro_params, EvalInferParams)
-        p_sds = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh), sample_ro_params)
+        p_sds = jax.tree.map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh), sample_ro_params
+        )
         fn_full = _get_dual_greedy_step_part_packed_fn(
             actor_cfg, B, B_maj, B_min, rkops, dev.platform, concat_pair=False
         )
-        jobs.append((
-            "eval_full_part",
-            fn_full.lower(
-                p_sds,
-                p_sds,
-                _sds((B_maj, 39, 128), jnp.uint16),
-                _sds((B_maj, 72), jnp.uint32),
-                _sds((B_maj, 32, 16), jnp.int8),
-                _sds((B_min, 39, 128), jnp.uint16),
-                _sds((B_min, 72), jnp.uint32),
-                _sds((B_min, 32, 16), jnp.int8),
-                _sds((2 * B_maj + 2 * B_min + 2 * B,), jnp.int32),
-            ),
-        ))
+        jobs.append(
+            (
+                "eval_full_part",
+                fn_full.lower(
+                    p_sds,
+                    p_sds,
+                    _sds((B_maj, 39, 128), jnp.uint16),
+                    _sds((B_maj, 72), jnp.uint32),
+                    _sds((B_maj, 32, 16), jnp.int8),
+                    _sds((B_min, 39, 128), jnp.uint16),
+                    _sds((B_min, 72), jnp.uint32),
+                    _sds((B_min, 32, 16), jnp.int8),
+                    _sds((2 * B_maj + 2 * B_min + 2 * B,), jnp.int32),
+                ),
+            )
+        )
         if B_tail > 0:
             fn_tail = _get_dual_greedy_step_part_packed_fn(
                 actor_cfg, B_tail, B_tail_maj, B_tail_min, rkops, dev.platform, concat_pair=True
             )
             bt_tot = B_tail_maj + B_tail_min
-            jobs.append((
-                "eval_tail_part",
-                fn_tail.lower(
-                    p_sds,
-                    p_sds,
-                    _sds((bt_tot, 39, 128), jnp.uint16),
-                    _sds((bt_tot, 72), jnp.uint32),
-                    _sds((bt_tot, 32, 16), jnp.int8),
-                    _sds((2 * B_tail_maj + 2 * B_tail_min + 2 * B_tail,), jnp.int32),
-                ),
-            ))
+            jobs.append(
+                (
+                    "eval_tail_part",
+                    fn_tail.lower(
+                        p_sds,
+                        p_sds,
+                        _sds((bt_tot, 39, 128), jnp.uint16),
+                        _sds((bt_tot, 72), jnp.uint32),
+                        _sds((bt_tot, 32, 16), jnp.int8),
+                        _sds((2 * B_tail_maj + 2 * B_tail_min + 2 * B_tail,), jnp.int32),
+                    ),
+                )
+            )
 
     timings: dict[str, float] = {"num_kernels": float(len(jobs))}
 
@@ -847,6 +899,7 @@ def _get_dual_greedy_step_full_fn(
     rkops_frozen = dict(rkops)
 
     if use_desc_bk:
+
         @jax.jit
         def _dual_greedy_step_full_bk(
             major_p: ParamsDict,
@@ -1084,7 +1137,9 @@ def evaluate_h2h_tpu(
     # Native C++ MahCuTpuPool slabs are fixed-address for the pool lifetime; caching views
     # avoids ~4,000 nanobind 30-ndarray dict reconstructions per eval!
     is_native_pool = type(pool).__module__ == "_mahcu_tpu_ext"
-    cached_views: dict[int, dict[str, Any]] = {c: pool.views(c) for c in cohorts} if is_native_pool else {}
+    cached_views: dict[int, dict[str, Any]] = (
+        {c: pool.views(c) for c in cohorts} if is_native_pool else {}
+    )
 
     def _get_views(c: int) -> dict[str, Any]:
         return cached_views[c] if is_native_pool else pool.views(c)
@@ -1158,11 +1213,11 @@ def evaluate_h2h_tpu(
             v = _get_views(c)
         actor_seat = v["actor_seat"]
         if direction == 0:
-            is_hero = (actor_seat == seat_rot)
+            is_hero = actor_seat == seat_rot
             major_p, minor_p, use_minor = opp_ro, hero_ro, is_hero
             major_inf, minor_inf = opp_inf, hero_inf
         else:
-            is_hero = (actor_seat != seat_rot)
+            is_hero = actor_seat != seat_rot
             major_p, minor_p, use_minor = hero_ro, opp_ro, ~is_hero
             major_inf, minor_inf = hero_inf, opp_inf
 
@@ -1207,7 +1262,12 @@ def evaluate_h2h_tpu(
                 )
 
         # Legacy Wave-8.5 dead-game tail compaction (mock / pre-8.5C C++ pool fallback)
-        if (not has_flat_eval) and use_tail_compact and ("tok_pub_pad128_u16" in v) and ("desc_bk" in v):
+        if (
+            (not has_flat_eval)
+            and use_tail_compact
+            and ("tok_pub_pad128_u16" in v)
+            and ("desc_bk" in v)
+        ):
             lcs_v = v["legal_counts"]
             alive_idx = np.flatnonzero((~done_mask) & (lcs_v > 0))
             n_alive = int(alive_idx.size)
@@ -1321,7 +1381,9 @@ def evaluate_h2h_tpu(
     slot_ranks: list[np.ndarray] = [np.full((B, 4), -1, dtype=np.int32) for _ in range(n_slots)]
     slot_done: list[np.ndarray] = [np.zeros((B,), dtype=np.bool_) for _ in range(n_slots)]
     slot_steps: list[int] = [0] * n_slots
-    slot_ready_in: list[tuple[str, Any, Any, tuple[jax.Array, ...], np.ndarray, Any] | None] = [None] * n_slots
+    slot_ready_in: list[tuple[str, Any, Any, tuple[jax.Array, ...], np.ndarray, Any] | None] = [
+        None
+    ] * n_slots
     slot_pending: list[tuple[str, jax.Array, np.ndarray, Any] | None] = [None] * n_slots
     completed_ranks: dict[tuple[int, int], np.ndarray] = {}
 
@@ -1334,7 +1396,9 @@ def evaluate_h2h_tpu(
             _has_native_indep_seed = True
         else:
             try:
-                _has_native_indep_seed = "indep_dir_seeds" in inspect.signature(_reset_eval_fn).parameters
+                _has_native_indep_seed = (
+                    "indep_dir_seeds" in inspect.signature(_reset_eval_fn).parameters
+                )
             except (TypeError, ValueError):
                 _has_native_indep_seed = False
 
@@ -1459,7 +1523,9 @@ def evaluate_h2h_tpu(
                 dbk = v["desc_bk"]
                 if extra_meta is not None:
                     if extra_meta.size:
-                        acts[extra_meta] = dbk[extra_meta, ch_local[: extra_meta.size], 0].view(np.uint8)
+                        acts[extra_meta] = dbk[extra_meta, ch_local[: extra_meta.size], 0].view(
+                            np.uint8
+                        )
                 elif np.any(alive):
                     aidx = np.flatnonzero(alive)
                     acts[aidx] = dbk[aidx, ch_local[aidx], 0].view(np.uint8)
@@ -1574,7 +1640,7 @@ def evaluate_h2h_tpu(
                         pl_q += _PL120_U[rk]
                         pt7_q += _PT7D_U[rk]
                         pt9_q += _PT9D_REL_U[rk]
-                        mr_q += (rk + 1.0)
+                        mr_q += rk + 1.0
                         r_cnt[rk] += 1.0
                 quad_complete_mask[direction].append(q_ok)
                 if not q_ok:
@@ -1668,7 +1734,7 @@ def evaluate_h2h_tpu(
             df1 = max(1, int(a1.size) - 1)
             df3 = max(1, int(a3.size) - 1)
             denom = (v1 * v1) / float(df1) + (v3 * v3) / float(df3)
-            w_df = int(round(((v1 + v3) ** 2) / denom)) if denom > 1.0e-18 else max(1, n_pair - 1)
+            w_df = round(((v1 + v3) ** 2) / denom) if denom > 1.0e-18 else max(1, n_pair - 1)
             tc = _t_crit_95(max(1, w_df))
             p05 = float(np.percentile(q_net, 5)) if q_net.size > 0 else m
             p95 = float(np.percentile(q_net, 95)) if q_net.size > 0 else m

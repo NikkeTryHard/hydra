@@ -600,68 +600,62 @@ PolicyTrainWorkspace::PolicyTrainWorkspace(
 
 PolicyTrainer::PolicyTrainer(std::size_t cublas_ws_bytes, bool use_fp8)
     : cublas_(cublas_ws_bytes, true), cublas_aux_(cublas_ws_bytes, true), use_fp8_(use_fp8) {
-    int least_pri = 0;
-    int greatest_pri = 0;
-    cuda_check(
-        cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
-        "PolicyTrainer stream priority range"
-    );
-    const int aux_pri = query_device_profile().is_g4 ? greatest_pri : least_pri;
-    cuda_check(
-        cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, aux_pri),
-        "PolicyTrainer aux_stream create"
-    );
-    cuda_check(
-        cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming),
-        "PolicyTrainer ev_fork create"
-    );
-    cuda_check(
-        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming),
-        "PolicyTrainer ev_join create"
-    );
-    for (int i = 0; i < 2; ++i) {
+    try {
+        int least_pri = 0;
+        int greatest_pri = 0;
         cuda_check(
-            cudaEventCreateWithFlags(&ev_res_done_g4_[i], cudaEventDisableTiming),
-            "PolicyTrainer ev_res_done_g4 create"
+            cudaDeviceGetStreamPriorityRange(&least_pri, &greatest_pri),
+            "PolicyTrainer stream priority range"
+        );
+        const int aux_pri = query_device_profile().is_g4 ? greatest_pri : least_pri;
+        cuda_check(
+            cudaStreamCreateWithPriority(&aux_stream_, cudaStreamNonBlocking, aux_pri),
+            "PolicyTrainer aux_stream create"
         );
         cuda_check(
-            cudaEventCreateWithFlags(&ev_a_done_g4_[i], cudaEventDisableTiming),
-            "PolicyTrainer ev_a_done_g4 create"
+            cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming),
+            "PolicyTrainer ev_fork create"
         );
+        cuda_check(
+            cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming),
+            "PolicyTrainer ev_join create"
+        );
+        for (int i = 0; i < 2; ++i) {
+            cuda_check(
+                cudaEventCreateWithFlags(&ev_res_done_g4_[i], cudaEventDisableTiming),
+                "PolicyTrainer ev_res_done_g4 create"
+            );
+            cuda_check(
+                cudaEventCreateWithFlags(&ev_a_done_g4_[i], cudaEventDisableTiming),
+                "PolicyTrainer ev_a_done_g4 create"
+            );
+        }
+        cuda_check(
+            cudaEventCreateWithFlags(&ev_dz_done_g4_, cudaEventDisableTiming),
+            "PolicyTrainer ev_dz_done_g4 create"
+        );
+    } catch (...) {
+        detail::destroy_policy_trainer_handles(
+            aux_stream_,
+            ev_fork_,
+            ev_join_,
+            ev_res_done_g4_,
+            ev_a_done_g4_,
+            ev_dz_done_g4_
+        );
+        throw;
     }
-    cuda_check(
-        cudaEventCreateWithFlags(&ev_dz_done_g4_, cudaEventDisableTiming),
-        "PolicyTrainer ev_dz_done_g4 create"
-    );
 }
 
 PolicyTrainer::~PolicyTrainer() {
-    if (ev_dz_done_g4_ != nullptr) {
-        (void)cudaEventDestroy(ev_dz_done_g4_);
-        ev_dz_done_g4_ = nullptr;
-    }
-    for (int i = 0; i < 2; ++i) {
-        if (ev_a_done_g4_[i] != nullptr) {
-            (void)cudaEventDestroy(ev_a_done_g4_[i]);
-            ev_a_done_g4_[i] = nullptr;
-        }
-        if (ev_res_done_g4_[i] != nullptr) {
-            (void)cudaEventDestroy(ev_res_done_g4_[i]);
-            ev_res_done_g4_[i] = nullptr;
-        }
-    }
-    if (ev_join_ != nullptr) {
-        (void)cudaEventDestroy(ev_join_);
-        ev_join_ = nullptr;
-    }
-    if (ev_fork_ != nullptr) {
-        (void)cudaEventDestroy(ev_fork_);
-        ev_fork_ = nullptr;
-    }
-    if (aux_stream_ != nullptr) {
-        (void)cudaStreamDestroy(aux_stream_);
-        aux_stream_ = nullptr;
-    }
+    detail::destroy_policy_trainer_handles(
+        aux_stream_,
+        ev_fork_,
+        ev_join_,
+        ev_res_done_g4_,
+        ev_a_done_g4_,
+        ev_dz_done_g4_
+    );
 }
 
 void PolicyTrainer::prepare_bf16(

@@ -15,6 +15,7 @@
 #include "mahcu/tables.hpp"
 #include "mahcu/tables_io.hpp"
 #include "mahcu/token_wire.hpp"
+#include "mahcu/token_wire_v71.hpp"
 #include "mahcu/yaku.hpp"
 
 namespace {
@@ -903,6 +904,168 @@ int main(int argc, char** argv) {
             check(fa[34 * mahcu::kTokenWidth + 16] == 0.0F, "B2_pub zeros seat34 col16 can_tsumo");
             check(fa[34 * mahcu::kTokenWidth + 17] == 0.0F, "B2_pub zeros seat34 col17 can_riichi");
             check(fa[38 * mahcu::kTokenWidth + 36] == 1.0F, "B2_pub sets match col36 == 1.0");
+        }
+
+        // 9) S1-B1 regression: extract_priv_and_belief_v71 uses 37-face hand_with_red[p]
+        // during kan_declared, not 34-face hand[p] (which previously read into hand[p+1][0..2]
+        // or past hand[3][33] into hand_with_red[0][0..2]).
+        {
+            // Case A: p == 3 holds red-5s (34, 35, 36) and waits solely on 27 (East), while
+            // seat 0 holds 1m/2m/3m at hand_with_red[0][0..2] directly after hand[3][33].
+            mahcu::State ks3{};
+            mahcu::reset_state(ks3);
+            ks3.current_player = 0;
+            ks3.round.dealer = 0;
+            ks3.round.kan_declared = 1;
+            ks3.round.last_player = 3;
+            mahcu::i8 h0[mahcu::kTileTypesWithRed];
+            hand_from_tiles({0, 0, 1, 1, 2, 2, 6, 7, 8, 9, 10, 11, 12}, h0);
+            mahcu::set_player_hand(ks3.players, 0, h0);
+            mahcu::i8 h3[mahcu::kTileTypesWithRed];
+            // 1m2m3m, 4m-0m(34)-6m, 4p-0p(35)-6p, 4s-0s(36)-6s, East -> tanki wait on East (27).
+            hand_from_tiles({0, 1, 2, 3, 34, 5, 12, 35, 14, 21, 36, 23, 27}, h3);
+            mahcu::set_player_hand(ks3.players, 3, h3);
+
+            float priv[mahcu::kPrivFeatDimV71] = {};
+            mahcu::BeliefTargetsV71 belief{};
+            mahcu::extract_priv_and_belief_v71(ks3, priv, &belief, &tables);
+            // Relative seat for p=3 when actor=0 is rel = (3 - 0) % 4 = 3 -> index 2.
+            check(belief.b2a_tenpai[2] == 1U, "S1-B1 p=3 red5 kan_declared tenpai");
+            check(
+                belief.b2b_waits[2] == (1ULL << 27U),
+                "S1-B1 p=3 red5 kan_declared exact East wait"
+            );
+
+            // Case B: p == 1 holds red-5m (34) waiting on 3m (2) and 6m (5), while p+1 (seat 2)
+            // holds 1m/2m/3m at hand[2][0..2] (which previously corrupted hand[1][34..36]).
+            mahcu::State ks1{};
+            mahcu::reset_state(ks1);
+            ks1.current_player = 0;
+            ks1.round.dealer = 0;
+            ks1.round.kan_declared = 1;
+            ks1.round.last_player = 1;
+            mahcu::i8 h1[mahcu::kTileTypesWithRed];
+            // 4m-0m(34), 1p2p3p, 4p5p6p, 7s8s9s, East-East -> ryanmen wait on 3m(2) and 6m(5).
+            hand_from_tiles({3, 34, 9, 10, 11, 12, 13, 14, 24, 25, 26, 27, 27}, h1);
+            mahcu::set_player_hand(ks1.players, 1, h1);
+            mahcu::i8 h2[mahcu::kTileTypesWithRed];
+            hand_from_tiles({0, 0, 0, 1, 1, 1, 2, 2, 2, 18, 19, 20, 28}, h2);
+            mahcu::set_player_hand(ks1.players, 2, h2);
+
+            mahcu::BeliefTargetsV71 belief1{};
+            mahcu::extract_priv_and_belief_v71(ks1, priv, &belief1, &tables);
+            // Relative seat for p=1 when actor=0 is rel = 1 -> index 0.
+            check(belief1.b2a_tenpai[0] == 1U, "S1-B1 p=1 red5 kan_declared tenpai");
+            check(
+                belief1.b2b_waits[0] == ((1ULL << 2U) | (1ULL << 5U)),
+                "S1-B1 p=1 red5 kan_declared exact 3m/6m waits"
+            );
+        }
+
+        // 10) S1-B3 regression: illegal actions at Step 0 (target=-1, last_player=-1),
+        // claim turns (last_draw=-1), and 5th-kan (meld_counts==4) must stay UB/ASan-clean,
+        // keep non-negative hand counts, and match MahJax Euclidean modulo rules.
+        {
+            check(mahcu::is_terminal_or_honor(-1), "S1-B3 is_terminal_or_honor(-1) matches MahJax");
+
+            auto verify_non_negative_hands = [&](const mahcu::State& st, const char* label) {
+                bool ok = true;
+                for (int p = 0; p < mahcu::kPlayers; ++p) {
+                    for (int f = 0; f < mahcu::kTileTypes; ++f) {
+                        if (st.players.hand[p][f] < 0) {
+                            ok = false;
+                        }
+                    }
+                    for (int f = 0; f < mahcu::kTileTypesWithRed; ++f) {
+                        if (st.players.hand_with_red[p][f] < 0) {
+                            ok = false;
+                        }
+                    }
+                }
+                check(ok, label);
+            };
+
+            const int illegal_actions[] = {
+                71,
+                72,
+                73,
+                74,
+                75,
+                76,
+                77,
+                79,
+                80,
+                81,
+                82,
+                83,
+                84,
+            };
+
+            // Regime A: Step 0 (target == -1, last_player == -1).
+            mahcu::State step0_base{};
+            mahcu::u32 step0_deal = 0U;
+            mahcu::EngineConfig cfg{};
+            mahcu::reset_with_seed(tables, step0_base, 0x12345678ULL, step0_deal, cfg);
+            check(
+                step0_base.round.target == -1 && step0_base.round.last_player == -1,
+                "S1-B3 step0 has target==-1 and last_player==-1"
+            );
+            for (const int act : illegal_actions) {
+                if (step0_base.legal_action_mask[act] != 0) {
+                    continue;
+                }
+                mahcu::State st = step0_base;
+                mahcu::u32 deal = step0_deal;
+                const int loser = st.current_player;
+                mahcu::step_with_seed(tables, st, act, 0x12345678ULL, deal, cfg);
+                check(st.terminated, "S1-B3 step0 illegal terminates");
+                check(st.rewards[loser] == -1.0F, "S1-B3 step0 illegal loser penalty");
+                verify_non_negative_hands(st, "S1-B3 step0 illegal non-negative hand");
+            }
+
+            // Regime B: Claim turn (last_draw == -1, target >= 0, last_player >= 0).
+            mahcu::State claim_base = step0_base;
+            claim_base.round.last_draw = -1;
+            claim_base.round.last_player =
+                static_cast<mahcu::i8>((claim_base.current_player + 3) % mahcu::kPlayers);
+            claim_base.round.target = 0;
+            for (int a = 0; a < mahcu::kMaxActions; ++a) {
+                claim_base.legal_action_mask[a] = 0;
+                claim_base.players.legal_action_mask[claim_base.current_player][a] = 0;
+            }
+            claim_base.legal_action_mask[mahcu::kActionPass] = 1;
+            claim_base.players.legal_action_mask[claim_base.current_player][mahcu::kActionPass] = 1;
+            for (const int act : illegal_actions) {
+                if (act == mahcu::kActionPass) {
+                    continue;
+                }
+                mahcu::State st = claim_base;
+                mahcu::u32 deal = step0_deal;
+                const int loser = st.current_player;
+                mahcu::step_with_seed(tables, st, act, 0x12345678ULL, deal, cfg);
+                check(st.terminated, "S1-B3 claim illegal terminates");
+                check(st.rewards[loser] == -1.0F, "S1-B3 claim illegal loser penalty");
+                verify_non_negative_hands(st, "S1-B3 claim illegal non-negative hand");
+            }
+
+            // Regime C: 5th kan when meld_counts[cur] == 4 (exercises yaku.hpp:647 loop bound).
+            mahcu::State kan5_base = step0_base;
+            const int cur5 = kan5_base.current_player;
+            kan5_base.players.meld_counts[cur5] = mahcu::kMaxMelds;
+            for (int slot = 0; slot < mahcu::kMaxMelds; ++slot) {
+                kan5_base.players.melds[cur5][slot] = mahcu::meld_make(mahcu::kActionPonRed, 34, 1);
+            }
+            kan5_base.players.is_hand_concealed[cur5] = 0;
+            for (const int act : {37, static_cast<int>(mahcu::kActionOpenKan)}) {
+                mahcu::State st = kan5_base;
+                mahcu::u32 deal = step0_deal;
+                st.legal_action_mask[act] = 0;
+                st.players.legal_action_mask[cur5][act] = 0;
+                mahcu::step_with_seed(tables, st, act, 0x12345678ULL, deal, cfg);
+                check(st.terminated, "S1-B3 5th-kan illegal terminates");
+                check(st.rewards[cur5] == -1.0F, "S1-B3 5th-kan illegal loser penalty");
+                verify_non_negative_hands(st, "S1-B3 5th-kan illegal non-negative hand");
+            }
         }
     }
 

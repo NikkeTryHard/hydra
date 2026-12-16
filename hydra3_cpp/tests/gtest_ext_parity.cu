@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -24,7 +25,34 @@ using hydra3::ext::MortalPrecision;
 using hydra3::ext::MortalV4Config;
 using hydra3::ext::MortalV4GpuEngine;
 
+template <typename T>
+struct CudaDevPtr {
+    T* ptr = nullptr;
+
+    CudaDevPtr() = default;
+    CudaDevPtr(const CudaDevPtr&) = delete;
+    CudaDevPtr& operator=(const CudaDevPtr&) = delete;
+
+    ~CudaDevPtr() {
+        if (ptr != nullptr) {
+            (void)cudaFree(ptr);
+        }
+    }
+};
+
 std::string find_mortal_weights() {
+    if (const char* env_p = std::getenv("MORTAL_V4_WEIGHTS");
+        env_p != nullptr && *env_p != '\0' && std::filesystem::exists(env_p)) {
+        return std::string(env_p);
+    }
+    if (const char* env_dir = std::getenv("HYDRA3_EXT_WEIGHTS_DIR");
+        env_dir != nullptr && *env_dir != '\0') {
+        const std::filesystem::path cand =
+            std::filesystem::path(env_dir) / "mortal_0308.safetensors";
+        if (std::filesystem::exists(cand)) {
+            return cand.string();
+        }
+    }
     const std::string p = std::string(HYDRA3_TEST_ASSETS_DIR) +
         "/../../v7/v7.2/eval/ext_weights/mortal_0308.safetensors";
     if (std::filesystem::exists(p))
@@ -33,13 +61,29 @@ std::string find_mortal_weights() {
 }
 
 std::string find_epsilon_weights() {
+    if (const char* env_p = std::getenv("EPSILON_PRISM_WEIGHTS");
+        env_p != nullptr && *env_p != '\0' && std::filesystem::exists(env_p)) {
+        return std::string(env_p);
+    }
+    if (const char* env_dir = std::getenv("HYDRA3_EXT_WEIGHTS_DIR");
+        env_dir != nullptr && *env_dir != '\0') {
+        const std::filesystem::path cand =
+            std::filesystem::path(env_dir) / "epsilon_v760.weights.bin";
+        if (std::filesystem::exists(cand)) {
+            return cand.string();
+        }
+    }
     const std::string p1 = std::string(HYDRA3_TEST_ASSETS_DIR) +
         "/../../v7/v7.2/eval/ext_weights/epsilon_v760.weights.bin";
     if (std::filesystem::exists(p1))
         return p1;
-    const std::string p2 = "/home/cachybtw/tmp/epsilon-prism/epsilon-prism-v760/m0/weights.bin";
-    if (std::filesystem::exists(p2))
-        return p2;
+    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+        const std::filesystem::path p2 = std::filesystem::path(home) / "tmp" / "epsilon-prism" /
+            "epsilon-prism-v760" / "m0" / "weights.bin";
+        if (std::filesystem::exists(p2)) {
+            return p2.string();
+        }
+    }
     return "";
 }
 
@@ -120,17 +164,17 @@ TEST(ExtAdaptersGpu, MortalV4MahcuRolloutLegalitySmoke) {
     cfg.precision = MortalPrecision::Bf16;
     MortalV4GpuEngine eng(cfg, kB);
 
-    std::int32_t* d_act = nullptr;
-    ASSERT_EQ(cudaMalloc(&d_act, kB * sizeof(std::int32_t)), cudaSuccess);
+    CudaDevPtr<std::int32_t> d_act;
+    ASSERT_EQ(cudaMalloc(&d_act.ptr, kB * sizeof(std::int32_t)), cudaSuccess);
     std::vector<std::int32_t> h_act(kB);
     std::vector<State> states(kB);
 
     for (int step = 0; step < 80; ++step) {
         batch.download_states(states.data());
-        eng.infer_batch_actions_async(batch, nullptr, d_act, nullptr);
+        eng.infer_batch_actions_async(batch, nullptr, d_act.ptr, nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         ASSERT_EQ(
-            cudaMemcpy(h_act.data(), d_act, kB * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+            cudaMemcpy(h_act.data(), d_act.ptr, kB * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
             cudaSuccess
         );
         for (int i = 0; i < kB; ++i) {
@@ -142,10 +186,9 @@ TEST(ExtAdaptersGpu, MortalV4MahcuRolloutLegalitySmoke) {
                    << step << " lane=" << i << " act=" << h_act[static_cast<std::size_t>(i)];
             }
         }
-        batch.step_cohort_async(d_act, nullptr, true);
+        batch.step_cohort_async(d_act.ptr, nullptr, true);
     }
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    (void)cudaFree(d_act);
 }
 
 TEST(ExtAdaptersGpu, EpsilonPrismMahcuRolloutLegalitySmoke) {
@@ -167,17 +210,17 @@ TEST(ExtAdaptersGpu, EpsilonPrismMahcuRolloutLegalitySmoke) {
     cfg.precision = EpsilonPrecision::Bf16;
     EpsilonPrismGpuEngine eng(cfg, kB);
 
-    std::int32_t* d_act = nullptr;
-    ASSERT_EQ(cudaMalloc(&d_act, kB * sizeof(std::int32_t)), cudaSuccess);
+    CudaDevPtr<std::int32_t> d_act;
+    ASSERT_EQ(cudaMalloc(&d_act.ptr, kB * sizeof(std::int32_t)), cudaSuccess);
     std::vector<std::int32_t> h_act(kB);
     std::vector<State> states(kB);
 
     for (int step = 0; step < 80; ++step) {
         batch.download_states(states.data());
-        eng.infer_batch_actions_async(batch, nullptr, d_act, nullptr);
+        eng.infer_batch_actions_async(batch, nullptr, d_act.ptr, nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         ASSERT_EQ(
-            cudaMemcpy(h_act.data(), d_act, kB * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+            cudaMemcpy(h_act.data(), d_act.ptr, kB * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
             cudaSuccess
         );
         for (int i = 0; i < kB; ++i) {
@@ -189,10 +232,9 @@ TEST(ExtAdaptersGpu, EpsilonPrismMahcuRolloutLegalitySmoke) {
                    << step << " lane=" << i << " act=" << h_act[static_cast<std::size_t>(i)];
             }
         }
-        batch.step_cohort_async(d_act, nullptr, true);
+        batch.step_cohort_async(d_act.ptr, nullptr, true);
     }
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-    (void)cudaFree(d_act);
 }
 
 }  // namespace

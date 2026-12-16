@@ -433,6 +433,29 @@ bool is_v71_checkpoint(const std::filesystem::path& path) {
     }
 }
 
+namespace {
+
+[[nodiscard]] bool v71_float_close(float a, float b) noexcept {
+    if (!std::isfinite(a) || !std::isfinite(b)) {
+        return false;
+    }
+    const float tol = std::max(1.0e-6F, 1.0e-5F * std::max(std::fabs(a), std::fabs(b)));
+    return std::fabs(a - b) <= tol;
+}
+
+}  // namespace
+
+bool v71_model_configs_match(const V71ModelConfig& a, const V71ModelConfig& b) noexcept {
+    return a.width == b.width && a.depth == b.depth && a.heads == b.heads && a.ff == b.ff &&
+        a.token_width == b.token_width && a.num_actions == b.num_actions &&
+        a.critic_classes == b.critic_classes && a.pma_seeds == b.pma_seeds &&
+        a.hl_gauss_bins == b.hl_gauss_bins && a.belief_rank == b.belief_rank &&
+        a.b3_outcome_classes == b.b3_outcome_classes && a.priv_feat_dim == b.priv_feat_dim &&
+        v71_float_close(a.logit_softcap, b.logit_softcap) &&
+        v71_float_close(a.rms_eps, b.rms_eps) && a.enable_belief_heads == b.enable_belief_heads &&
+        a.is_priv_critic == b.is_priv_critic;
+}
+
 V71CheckpointMeta read_v71_checkpoint_meta(const std::filesystem::path& path) {
     const SafeTensorsFile st(path);
     return parse_v71_checkpoint_metadata_map(st.metadata(), path);

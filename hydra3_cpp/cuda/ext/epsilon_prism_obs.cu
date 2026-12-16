@@ -5,6 +5,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "ext/epsilon_prism_common.cuh"
 #include "ext/mortal_v4_common.cuh"
@@ -17,6 +19,12 @@ namespace hydra3::ext::epsilon_detail {
 using namespace mahcu;
 
 namespace {
+
+void ck(cudaError_t e, const char* msg) {
+    if (e != cudaSuccess) {
+        throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(e));
+    }
+}
 
 __device__ __forceinline__ float bf16_pre(float x) noexcept {
     return __bfloat162float(__float2bfloat16(x));
@@ -1159,6 +1167,7 @@ void launch_epsilon_compact_active(
     eps_compact_active_kernel<<<blks, 256U, 0U, stream>>>(
         {batch, d_lane_mask, d_active_lanes, d_active_count}
     );
+    ck(cudaGetLastError(), "eps compact_active launch");
 }
 
 void launch_epsilon_build_relations(
@@ -1173,6 +1182,7 @@ void launch_epsilon_build_relations(
     eps_build_relations_kernel<<<static_cast<unsigned int>(active_b * S), 160U, 0U, stream>>>(
         {buf.relation_attr, buf.event_count, buf.rel_codes, active_b, S}
     );
+    ck(cudaGetLastError(), "eps build_relations launch");
 }
 
 // Helper pointer allocated lazily inside EpsilonPrismGpuEngine::Impl
@@ -1180,6 +1190,7 @@ void launch_epsilon_parse_state(const EpsParseAndStateArgs& a, cudaStream_t stre
     if (a.active_b <= 0)
         return;
     eps_parse_state_tokens_kernel<<<static_cast<unsigned int>(a.active_b), 64U, 0U, stream>>>(a);
+    ck(cudaGetLastError(), "eps parse_state launch");
 }
 
 }  // namespace hydra3::ext::epsilon_detail

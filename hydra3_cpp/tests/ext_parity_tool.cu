@@ -46,6 +46,40 @@ void ck(cudaError_t e, const char* msg) {
     }
 }
 
+template <typename T>
+struct CudaDevBuf {
+    T* ptr = nullptr;
+
+    CudaDevBuf() = default;
+    CudaDevBuf(const CudaDevBuf&) = delete;
+    CudaDevBuf& operator=(const CudaDevBuf&) = delete;
+
+    void alloc(std::size_t count, const char* msg) {
+        reset();
+        ck(cudaMalloc(&ptr, count * sizeof(T)), msg);
+    }
+
+    void reset() noexcept {
+        if (ptr != nullptr) {
+            (void)cudaFree(ptr);
+            ptr = nullptr;
+        }
+    }
+
+    ~CudaDevBuf() {
+        reset();
+    }
+};
+
+void read_exact(std::ifstream& f, void* dst, std::size_t bytes, const char* what) {
+    if (bytes == 0U) {
+        return;
+    }
+    if (!f.read(static_cast<char*>(dst), static_cast<std::streamsize>(bytes))) {
+        throw std::runtime_error(std::string("unexpected EOF reading ") + what);
+    }
+}
+
 std::string tile37_mjai(int t) {
     static constexpr const char* kNames[37] = {"1m", "2m", "3m",  "4m",  "5m", "6m", "7m", "8m",
                                                "9m", "1p", "2p",  "3p",  "4p", "5p", "6p", "7p",
@@ -69,8 +103,7 @@ int run_mortal_net(
         return 1;
     }
     std::int32_t n = 0;
-    f.read(reinterpret_cast<char*>(&n), sizeof(n));
-    if (n <= 0) {
+    if (!f.read(reinterpret_cast<char*>(&n), sizeof(n)) || n <= 0) {
         std::cerr << "Invalid N=" << n << "\n";
         return 1;
     }
@@ -79,19 +112,10 @@ int run_mortal_net(
     std::vector<std::uint8_t> mask(static_cast<std::size_t>(n) * 46U);
     std::vector<float> ref_q(static_cast<std::size_t>(n) * 46U);
     std::vector<std::int32_t> ref_act(static_cast<std::size_t>(n));
-    f.read(
-        reinterpret_cast<char*>(obs.data()),
-        static_cast<std::streamsize>(obs.size() * sizeof(float))
-    );
-    f.read(reinterpret_cast<char*>(mask.data()), static_cast<std::streamsize>(mask.size()));
-    f.read(
-        reinterpret_cast<char*>(ref_q.data()),
-        static_cast<std::streamsize>(ref_q.size() * sizeof(float))
-    );
-    f.read(
-        reinterpret_cast<char*>(ref_act.data()),
-        static_cast<std::streamsize>(ref_act.size() * sizeof(std::int32_t))
-    );
+    read_exact(f, obs.data(), obs.size() * sizeof(float), "mortal obs");
+    read_exact(f, mask.data(), mask.size(), "mortal mask");
+    read_exact(f, ref_q.data(), ref_q.size() * sizeof(float), "mortal ref_q");
+    read_exact(f, ref_act.data(), ref_act.size() * sizeof(std::int32_t), "mortal ref_act");
 
     MortalV4Config cfg{};
     cfg.weights_safetensors = weights;
@@ -101,14 +125,14 @@ int run_mortal_net(
     const int chunk = std::min(n, 128);
     MortalV4GpuEngine eng(cfg, chunk);
 
-    float* d_obs = nullptr;
-    std::uint8_t* d_mask = nullptr;
-    float* d_q = nullptr;
-    std::int32_t* d_act = nullptr;
-    ck(cudaMalloc(&d_obs, static_cast<std::size_t>(chunk) * obs_stride * sizeof(float)), "m d_obs");
-    ck(cudaMalloc(&d_mask, static_cast<std::size_t>(chunk) * 46U), "m d_mask");
-    ck(cudaMalloc(&d_q, static_cast<std::size_t>(chunk) * 46U * sizeof(float)), "m d_q");
-    ck(cudaMalloc(&d_act, static_cast<std::size_t>(chunk) * sizeof(std::int32_t)), "m d_act");
+    CudaDevBuf<float> d_obs;
+    CudaDevBuf<std::uint8_t> d_mask;
+    CudaDevBuf<float> d_q;
+    CudaDevBuf<std::int32_t> d_act;
+    d_obs.alloc(static_cast<std::size_t>(chunk) * obs_stride, "m d_obs");
+    d_mask.alloc(static_cast<std::size_t>(chunk) * 46U, "m d_mask");
+    d_q.alloc(static_cast<std::size_t>(chunk) * 46U, "m d_q");
+    d_act.alloc(static_cast<std::size_t>(chunk), "m d_act");
 
     std::vector<float> got_q(static_cast<std::size_t>(chunk) * 46U);
     std::vector<std::int32_t> got_act(static_cast<std::size_t>(chunk));
@@ -121,31 +145,31 @@ int run_mortal_net(
     for (int off = 0; off < n; off += chunk) {
         const int b = std::min(chunk, n - off);
         ck(cudaMemcpy(
-               d_obs,
+               d_obs.ptr,
                obs.data() + static_cast<std::size_t>(off) * obs_stride,
                static_cast<std::size_t>(b) * obs_stride * sizeof(float),
                cudaMemcpyHostToDevice
            ),
            "h2d obs");
         ck(cudaMemcpy(
-               d_mask,
+               d_mask.ptr,
                mask.data() + static_cast<std::size_t>(off) * 46U,
                static_cast<std::size_t>(b) * 46U,
                cudaMemcpyHostToDevice
            ),
            "h2d mask");
-        eng.forward_net_async(d_obs, d_mask, b, d_q, d_act, nullptr);
+        eng.forward_net_async(d_obs.ptr, d_mask.ptr, b, d_q.ptr, d_act.ptr, nullptr);
         ck(cudaDeviceSynchronize(), "sync");
         ck(cudaMemcpy(
                got_q.data(),
-               d_q,
+               d_q.ptr,
                static_cast<std::size_t>(b) * 46U * sizeof(float),
                cudaMemcpyDeviceToHost
            ),
            "d2h q");
         ck(cudaMemcpy(
                got_act.data(),
-               d_act,
+               d_act.ptr,
                static_cast<std::size_t>(b) * sizeof(std::int32_t),
                cudaMemcpyDeviceToHost
            ),
@@ -181,10 +205,6 @@ int run_mortal_net(
             }
         }
     }
-    (void)cudaFree(d_obs);
-    (void)cudaFree(d_mask);
-    (void)cudaFree(d_q);
-    (void)cudaFree(d_act);
     const double pct = 100.0 * static_cast<double>(agree) / static_cast<double>(n);
     std::cout << "MORTAL_NET_PARITY prec=" << prec_s << " n=" << n << " agree=" << agree << "/" << n
               << " (" << pct << "%) max_q_diff=" << max_diff << " mean_q_diff="
@@ -204,7 +224,10 @@ int run_epsilon_net(
         return 1;
     }
     std::int32_t n = 0;
-    f.read(reinterpret_cast<char*>(&n), sizeof(n));
+    if (!f.read(reinterpret_cast<char*>(&n), sizeof(n)) || n <= 0) {
+        std::cerr << "Invalid N=" << n << "\n";
+        return 1;
+    }
     EpsilonPrismConfig cfg{};
     cfg.weights_bin = weights;
     cfg.precision = (prec_s == "bf16") ? EpsilonPrecision::Bf16 : EpsilonPrecision::Fp32;
@@ -215,8 +238,20 @@ int run_epsilon_net(
     int mismatches = 0;
     for (int i = 0; i < n; ++i) {
         std::int32_t hdr[4] = {};  // n_events, n_trans, n_actions, ref_chosen
-        f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        read_exact(f, hdr, sizeof(hdr), "epsilon row header");
         const int ne = hdr[0], nt = hdr[1], na = hdr[2], ref_ch = hdr[3];
+        if (ne < 0 || ne > 112 || nt <= 0 || na <= 0) {
+            throw std::runtime_error(
+                "invalid epsilon row header at i=" + std::to_string(i) + " ne=" +
+                std::to_string(ne) + " nt=" + std::to_string(nt) + " na=" + std::to_string(na)
+            );
+        }
+        if (ref_ch < 0 || ref_ch >= na) {
+            throw std::runtime_error(
+                "epsilon ref_ch out of range at i=" + std::to_string(i) +
+                " ref_ch=" + std::to_string(ref_ch) + " na=" + std::to_string(na)
+            );
+        }
         const int S = 39 + ne;
         std::vector<std::int32_t> rc(21), sc(4 * 21), tc(34 * 18),
             ec(static_cast<std::size_t>(ne) * 12U);
@@ -233,12 +268,7 @@ int run_epsilon_net(
         std::vector<float> prior(static_cast<std::size_t>(na));
         std::vector<float> ref_sc(static_cast<std::size_t>(na));
         auto rd = [&](auto& v) {
-            if (!v.empty()) {
-                f.read(
-                    reinterpret_cast<char*>(v.data()),
-                    static_cast<std::streamsize>(v.size() * sizeof(v[0]))
-                );
-            }
+            read_exact(f, v.data(), v.size() * sizeof(v[0]), "epsilon row payload");
         };
         rd(rc);
         rd(rs);
@@ -283,8 +313,11 @@ int run_epsilon_net(
             ++agree;
         } else {
             if (mismatches < 5) {
+                const float got_s = (got_ch >= 0 && got_ch < na)
+                    ? got_sc[static_cast<std::size_t>(got_ch)]
+                    : -1.0e30F;
                 std::cout << "  eps mismatch[" << i << "] got=" << got_ch << " ref=" << ref_ch
-                          << " got_s=" << got_sc[static_cast<std::size_t>(got_ch)]
+                          << " got_s=" << got_s
                           << " ref_s=" << ref_sc[static_cast<std::size_t>(ref_ch)] << "\n";
             }
             ++mismatches;
@@ -404,24 +437,27 @@ int run_dump_mahcu_trace(
 
     CudaBatch batch(ts.view, ecfg, 1, 777001ULL, false);
 
-    float* d_obs = nullptr;
-    std::uint8_t* d_mask = nullptr;
-    float* d_q = nullptr;
-    std::int32_t* d_m_act = nullptr;
-    std::int32_t* d_e_act = nullptr;
-    std::int32_t* d_step_act = nullptr;
-    ck(cudaMalloc(&d_obs, 1012U * 34U * sizeof(float)), "t d_obs");
-    ck(cudaMalloc(&d_mask, 46U), "t d_mask");
-    ck(cudaMalloc(&d_q, 46U * sizeof(float)), "t d_q");
-    ck(cudaMalloc(&d_m_act, sizeof(std::int32_t)), "t d_m_act");
-    ck(cudaMalloc(&d_e_act, sizeof(std::int32_t)), "t d_e_act");
-    ck(cudaMalloc(&d_step_act, sizeof(std::int32_t)), "t d_step_act");
+    CudaDevBuf<float> d_obs;
+    CudaDevBuf<std::uint8_t> d_mask;
+    CudaDevBuf<float> d_q;
+    CudaDevBuf<std::int32_t> d_m_act;
+    CudaDevBuf<std::int32_t> d_e_act;
+    CudaDevBuf<std::int32_t> d_step_act;
+    d_obs.alloc(1012U * 34U, "t d_obs");
+    d_mask.alloc(46U, "t d_mask");
+    d_q.alloc(46U, "t d_q");
+    d_m_act.alloc(1U, "t d_m_act");
+    d_e_act.alloc(1U, "t d_e_act");
+    d_step_act.alloc(1U, "t d_step_act");
 
     std::vector<float> h_obs(1012U * 34U);
     std::vector<std::uint8_t> h_mask(46U);
     std::vector<float> h_q(46U);
 
     std::ofstream dec_out(out_prefix + "_decisions.bin", std::ios::binary);
+    if (!dec_out) {
+        throw std::runtime_error("failed to open " + out_prefix + "_decisions.bin for writing");
+    }
     std::int32_t placeholder_n = 0;
     dec_out.write(reinterpret_cast<const char*>(&placeholder_n), sizeof(placeholder_n));
 
@@ -439,6 +475,11 @@ int run_dump_mahcu_trace(
         }
 
         std::ofstream mjai_out(out_prefix + "_g" + std::to_string(gid) + ".jsonl");
+        if (!mjai_out) {
+            throw std::runtime_error(
+                "failed to open " + out_prefix + "_g" + std::to_string(gid) + ".jsonl for writing"
+            );
+        }
         int ev_idx = 0;
         auto emit_line = [&](const std::string& line) {
             mjai_out << line << "\n";
@@ -478,23 +519,24 @@ int run_dump_mahcu_trace(
             const bool is_dummy = (cur.legal_action_mask[kActionDummy] != 0U);
             int chosen_act = kActionDummy;
             if (!is_dummy) {
-                mortal_eng.encode_obs_from_batch_async(batch, d_obs, d_mask, false, nullptr);
-                mortal_eng.forward_net_async(d_obs, d_mask, 1, d_q, nullptr, nullptr);
-                mortal_eng.infer_batch_actions_async(batch, nullptr, d_m_act, nullptr);
-                eps_eng.infer_batch_actions_async(batch, nullptr, d_e_act, nullptr);
+                mortal_eng
+                    .encode_obs_from_batch_async(batch, d_obs.ptr, d_mask.ptr, false, nullptr);
+                mortal_eng.forward_net_async(d_obs.ptr, d_mask.ptr, 1, d_q.ptr, nullptr, nullptr);
+                mortal_eng.infer_batch_actions_async(batch, nullptr, d_m_act.ptr, nullptr);
+                eps_eng.infer_batch_actions_async(batch, nullptr, d_e_act.ptr, nullptr);
                 ck(cudaDeviceSynchronize(), "t sync");
                 std::int32_t m_act = 0, e_act = 0;
-                ck(cudaMemcpy(&m_act, d_m_act, sizeof(m_act), cudaMemcpyDeviceToHost), "d2h m");
-                ck(cudaMemcpy(&e_act, d_e_act, sizeof(e_act), cudaMemcpyDeviceToHost), "d2h e");
+                ck(cudaMemcpy(&m_act, d_m_act.ptr, sizeof(m_act), cudaMemcpyDeviceToHost), "d2h m");
+                ck(cudaMemcpy(&e_act, d_e_act.ptr, sizeof(e_act), cudaMemcpyDeviceToHost), "d2h e");
                 ck(cudaMemcpy(
                        h_obs.data(),
-                       d_obs,
+                       d_obs.ptr,
                        h_obs.size() * sizeof(float),
                        cudaMemcpyDeviceToHost
                    ),
                    "d2h obs");
-                ck(cudaMemcpy(h_mask.data(), d_mask, 46U, cudaMemcpyDeviceToHost), "d2h mask");
-                ck(cudaMemcpy(h_q.data(), d_q, 46U * sizeof(float), cudaMemcpyDeviceToHost),
+                ck(cudaMemcpy(h_mask.data(), d_mask.ptr, 46U, cudaMemcpyDeviceToHost), "d2h mask");
+                ck(cudaMemcpy(h_q.data(), d_q.ptr, 46U * sizeof(float), cudaMemcpyDeviceToHost),
                    "d2h q");
 
                 // Record every genuine decision (legal_cnt >= 2, or riichi turn with choices)
@@ -528,9 +570,9 @@ int run_dump_mahcu_trace(
 
             // Step mahcu
             const std::int32_t act_i32 = chosen_act;
-            ck(cudaMemcpy(d_step_act, &act_i32, sizeof(act_i32), cudaMemcpyHostToDevice),
+            ck(cudaMemcpy(d_step_act.ptr, &act_i32, sizeof(act_i32), cudaMemcpyHostToDevice),
                "h2d act");
-            batch.step_cohort_async(d_step_act, nullptr, true);
+            batch.step_cohort_async(d_step_act.ptr, nullptr, true);
             ck(cudaDeviceSynchronize(), "t step sync");
             State nxt{};
             batch.download_states(&nxt);
@@ -705,12 +747,6 @@ int run_dump_mahcu_trace(
     dec_out.write(reinterpret_cast<const char*>(&final_n), sizeof(final_n));
     dec_out.close();
 
-    (void)cudaFree(d_obs);
-    (void)cudaFree(d_mask);
-    (void)cudaFree(d_q);
-    (void)cudaFree(d_m_act);
-    (void)cudaFree(d_e_act);
-    (void)cudaFree(d_step_act);
     std::cout << "DUMP_TRACE_OK decisions=" << total_dec << " prefix=" << out_prefix << "\n";
     return 0;
 }

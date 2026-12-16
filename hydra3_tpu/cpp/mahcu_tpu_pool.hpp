@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -35,11 +36,15 @@ inline u64 splitmix64(u64 x) noexcept {
     return x ^ (x >> 31U);
 }
 
-inline u64 derive_game_seed(u64 base_seed, int rank, int cohort, int game_idx, u64 gen_idx) noexcept {
-    const u64 k = (static_cast<u64>(rank) << 48U) ^
-        (static_cast<u64>(cohort) << 40U) ^
-        (static_cast<u64>(game_idx) << 16U) ^
-        gen_idx;
+inline u64 derive_game_seed(
+    u64 base_seed,
+    int rank,
+    int cohort,
+    int game_idx,
+    u64 gen_idx
+) noexcept {
+    const u64 k = (static_cast<u64>(rank) << 48U) ^ (static_cast<u64>(cohort) << 40U) ^
+        (static_cast<u64>(game_idx) << 16U) ^ gen_idx;
     return splitmix64(base_seed ^ splitmix64(k));
 }
 
@@ -49,14 +54,23 @@ struct AlignedSlab {
     std::size_t count = 0;
 
     AlignedSlab() = default;
-    explicit AlignedSlab(std::size_t n) { allocate(n); }
-    ~AlignedSlab() { reset(); }
+
+    explicit AlignedSlab(std::size_t n) {
+        allocate(n);
+    }
+
+    ~AlignedSlab() {
+        reset();
+    }
+
     AlignedSlab(const AlignedSlab&) = delete;
     AlignedSlab& operator=(const AlignedSlab&) = delete;
+
     AlignedSlab(AlignedSlab&& o) noexcept : ptr(o.ptr), count(o.count) {
         o.ptr = nullptr;
         o.count = 0;
     }
+
     AlignedSlab& operator=(AlignedSlab&& o) noexcept {
         if (this != &o) {
             reset();
@@ -232,58 +246,65 @@ struct CohortBuffers {
     int overflow_count = 0;
 
     // 4 KiB-aligned slabs for zero-copy nanobind ndarray views & fast PCIe DMA
-    AlignedSlab<u16> tok_pub;         // [B, 39, 112] BF16 raw uint16 bits
-    AlignedSlab<u16> tok_pub_pad128;  // [B, 39, 128] BF16 raw uint16 bits (cols 112..127 = 0, zero PJRT transpose!)
-    AlignedSlab<u16> priv_extra;      // [B, 39, 16]  BF16 raw uint16 bits
-    AlignedSlab<u32> events_u32;      // [B, 72]
-    AlignedSlab<i32> event_lens;      // [B]
-    AlignedSlab<i8> desc_compact;     // [max_tc, 16]
-    AlignedSlab<i8> desc_bk;          // [B, 32, 16] dense per-game descriptors (zero TPU gather_fusion.9!)
-    AlignedSlab<i32> cand_action_id_bk;  // [B, 32] dense per-game external action IDs (-1 for padded slots)
-    AlignedSlab<i32> cand_game_id;    // [max_tc] (padded slots = B sentinel)
-    AlignedSlab<u8> cand_action_id;   // [max_tc] (0..124 external action id)
-    AlignedSlab<i32> cand_offsets;    // [B]
-    AlignedSlab<i32> legal_counts;    // [B]
-    AlignedSlab<u8> b1_cd1_u8;        // [B, 4, 37]
-    AlignedSlab<u64> b2_wait_u64;     // [B, 3]
-    AlignedSlab<u64> b2_danger_u64;   // [B, 3]
+    AlignedSlab<u16> tok_pub;  // [B, 39, 112] BF16 raw uint16 bits
+    AlignedSlab<u16>
+        tok_pub_pad128;  // [B, 39, 128] BF16 raw uint16 bits (cols 112..127 = 0, zero PJRT transpose!)
+    AlignedSlab<u16> priv_extra;  // [B, 39, 16]  BF16 raw uint16 bits
+    AlignedSlab<u32> events_u32;  // [B, 72]
+    AlignedSlab<i32> event_lens;  // [B]
+    AlignedSlab<i8> desc_compact;  // [max_tc, 16]
+    AlignedSlab<i8> desc_bk;  // [B, 32, 16] dense per-game descriptors (zero TPU gather_fusion.9!)
+    AlignedSlab<i32>
+        cand_action_id_bk;  // [B, 32] dense per-game external action IDs (-1 for padded slots)
+    AlignedSlab<i32> cand_game_id;  // [max_tc] (padded slots = B sentinel)
+    AlignedSlab<u8> cand_action_id;  // [max_tc] (0..124 external action id)
+    AlignedSlab<i32> cand_offsets;  // [B]
+    AlignedSlab<i32> legal_counts;  // [B]
+    AlignedSlab<u8> b1_cd1_u8;  // [B, 4, 37]
+    AlignedSlab<u64> b2_wait_u64;  // [B, 3]
+    AlignedSlab<u64> b2_danger_u64;  // [B, 3]
 
     // Per-step metadata & rewards (computed before auto-reset!)
-    AlignedSlab<i32> actor_seat;      // [B] seat taking the NEW observation's action
-    AlignedSlab<i32> prev_actor_seat; // [B] seat that took the action just stepped
-    AlignedSlab<u8> term_done;        // [B] 1 if hanchan ended on step
-    AlignedSlab<u8> kyoku_done;       // [B] 1 if kyoku ended on step
-    AlignedSlab<i8> term_rank4;       // [B, 4] final placement 0..3 per abs seat when term_done=1
-    AlignedSlab<float> rewards4;      // [B, 4] terminal placement utility (arena PL) per abs seat
-    AlignedSlab<float> ds4_pts;       // [B, 4] round score delta in raw 100-pt MahCu units per abs seat (* SCORE_UNIT_PTS=100.0 in Python)
-    AlignedSlab<i32> scores4;         // [B, 4] raw score (in 100-pt units) of current state
-    AlignedSlab<u64> game_wall_seed;  // [B] active hanchan wall seed (shared across CRN quad when crn_group==4)
-    AlignedSlab<i32> quad_gen;        // [B] low 31-bit per-lane hanchan counter (matches across CRN quad)
-    AlignedSlab<i32> round_key;       // [B] (round << 8) | min(honba, 255)
-    AlignedSlab<i32> round_dealer;    // [B] current kyoku dealer seat (0..3)
-    AlignedSlab<i32> init_dealer;     // [B] initial East-1 dealer seat (0..3, init_wind[d]==0)
-    AlignedSlab<i32> kyotaku;         // [B] current riichi sticks on table
+    AlignedSlab<i32> actor_seat;  // [B] seat taking the NEW observation's action
+    AlignedSlab<i32> prev_actor_seat;  // [B] seat that took the action just stepped
+    AlignedSlab<u8> term_done;  // [B] 1 if hanchan ended on step
+    AlignedSlab<u8> kyoku_done;  // [B] 1 if kyoku ended on step
+    AlignedSlab<i8> term_rank4;  // [B, 4] final placement 0..3 per abs seat when term_done=1
+    AlignedSlab<float> rewards4;  // [B, 4] terminal placement utility (arena PL) per abs seat
+    AlignedSlab<float>
+        ds4_pts;  // [B, 4] round score delta in raw 100-pt MahCu units per abs seat (* SCORE_UNIT_PTS=100.0 in Python)
+    AlignedSlab<i32> scores4;  // [B, 4] raw score (in 100-pt units) of current state
+    AlignedSlab<u64>
+        game_wall_seed;  // [B] active hanchan wall seed (shared across CRN quad when crn_group==4)
+    AlignedSlab<i32> quad_gen;  // [B] low 31-bit per-lane hanchan counter (matches across CRN quad)
+    AlignedSlab<i32> round_key;  // [B] (round << 8) | min(honba, 255)
+    AlignedSlab<i32> round_dealer;  // [B] current kyoku dealer seat (0..3)
+    AlignedSlab<i32> init_dealer;  // [B] initial East-1 dealer seat (0..3, init_wind[d]==0)
+    AlignedSlab<i32> kyotaku;  // [B] current riichi sticks on table
 
     // Per-step combat & style telemetry (exact parity with clearml_v72_tailer.py!)
-    AlignedSlab<u8> step_call_opp;    // [B] 1 if any meld call (chi/pon/open-kan) was legal before step
-    AlignedSlab<u8> step_call_chosen; // [B] 1 if actor chose chi/pon/open-kan
+    AlignedSlab<u8>
+        step_call_opp;  // [B] 1 if any meld call (chi/pon/open-kan) was legal before step
+    AlignedSlab<u8> step_call_chosen;  // [B] 1 if actor chose chi/pon/open-kan
     AlignedSlab<u8> step_riichi_opp;  // [B] 1 if riichi was legal before step
-    AlignedSlab<u8> step_riichi_ch;   // [B] 1 if actor chose riichi
-    AlignedSlab<u8> step_win_legal;   // [B] 1 if ron or tsumo was legal before step
+    AlignedSlab<u8> step_riichi_ch;  // [B] 1 if actor chose riichi
+    AlignedSlab<u8> step_win_legal;  // [B] 1 if ron or tsumo was legal before step
     AlignedSlab<u8> step_win_chosen;  // [B] 1 if actor chose ron or tsumo
-    AlignedSlab<u8> step_ron;         // [B] 1 if actor chose ron (deal-in by discarder)
-    AlignedSlab<u8> step_tsumo;       // [B] 1 if actor chose tsumo
-    AlignedSlab<u8> is_terminated;    // [B] 1 if lane is currently terminated (when auto_reset=false)
-    AlignedSlab<u8> dead_cleared;     // [B] 1 once post-termination one-shot step flags are zeroed
-    AlignedSlab<u8> fork_frozen;      // [B] 1 if lane froze on kyoku_done/term_done when stop_at_kyoku=true
-    AlignedSlab<u8> call_opp_u8;      // [B] 1 if current state has legal chi/pon/open-kan (zero Python scan!)
-    AlignedSlab<u8> riichi_opp_u8;    // [B] 1 if current state has legal riichi
-    AlignedSlab<u8> win_opp_u8;       // [B] 1 if current state has legal ron/tsumo
+    AlignedSlab<u8> step_ron;  // [B] 1 if actor chose ron (deal-in by discarder)
+    AlignedSlab<u8> step_tsumo;  // [B] 1 if actor chose tsumo
+    AlignedSlab<u8> is_terminated;  // [B] 1 if lane is currently terminated (when auto_reset=false)
+    AlignedSlab<u8> dead_cleared;  // [B] 1 once post-termination one-shot step flags are zeroed
+    AlignedSlab<u8>
+        fork_frozen;  // [B] 1 if lane froze on kyoku_done/term_done when stop_at_kyoku=true
+    AlignedSlab<u8>
+        call_opp_u8;  // [B] 1 if current state has legal chi/pon/open-kan (zero Python scan!)
+    AlignedSlab<u8> riichi_opp_u8;  // [B] 1 if current state has legal riichi
+    AlignedSlab<u8> win_opp_u8;  // [B] 1 if current state has legal ron/tsumo
     // Per-step cohort scalar sums: [call_opp, call_ch, riichi_opp, riichi_ch, win_leg, win_ch, ron, tsumo, kyoku, term]
     AlignedSlab<u32> step_stats_u32;  // [10]
 
     // Per-game scratch for parallel encode -> prefix-sum compact scatter
-    std::vector<i8> scratch_desc;     // [B * 125 * 16]
+    std::vector<i8> scratch_desc;  // [B * 125 * 16]
 
     // Wave-8.5C reusable flat 1D u32 partition buffers keyed by (b_maj, b_min) (zero realloc on eval tail switch!)
     std::vector<std::unique_ptr<FlatPartBuffer>> flat_part_cache;
@@ -309,37 +330,41 @@ struct CohortBuffers {
         int n_min = 0;
         bool fits = true;
 
-        AlignedSlab<u16> maj_tok_u16;         // [b_maj, 39, 112]
+        AlignedSlab<u16> maj_tok_u16;  // [b_maj, 39, 112]
         AlignedSlab<u16> maj_tok_pad128_u16;  // [b_maj, 39, 128]
-        AlignedSlab<u32> maj_events_u32;      // [b_maj, 72]
-        AlignedSlab<i32> maj_event_lens;      // [b_maj]
-        AlignedSlab<i8> maj_desc_bk;          // [b_maj, 32, 16]
-        AlignedSlab<i32> maj_legal_counts;    // [b_maj]
-        AlignedSlab<i32> maj_cand_offsets;    // [b_maj]
-        AlignedSlab<i32> maj_idx;             // [b_maj] (game id in 0..B-1, or B sentinel)
+        AlignedSlab<u32> maj_events_u32;  // [b_maj, 72]
+        AlignedSlab<i32> maj_event_lens;  // [b_maj]
+        AlignedSlab<i8> maj_desc_bk;  // [b_maj, 32, 16]
+        AlignedSlab<i32> maj_legal_counts;  // [b_maj]
+        AlignedSlab<i32> maj_cand_offsets;  // [b_maj]
+        AlignedSlab<i32> maj_idx;  // [b_maj] (game id in 0..B-1, or B sentinel)
 
-        AlignedSlab<u16> min_tok_u16;         // [b_min, 39, 112]
+        AlignedSlab<u16> min_tok_u16;  // [b_min, 39, 112]
         AlignedSlab<u16> min_tok_pad128_u16;  // [b_min, 39, 128]
-        AlignedSlab<u32> min_events_u32;      // [b_min, 72]
-        AlignedSlab<i32> min_event_lens;      // [b_min]
-        AlignedSlab<i8> min_desc_bk;          // [b_min, 32, 16]
-        AlignedSlab<i32> min_legal_counts;    // [b_min]
-        AlignedSlab<i32> min_cand_offsets;    // [b_min]
-        AlignedSlab<i32> min_idx;             // [b_min] (game id in 0..B-1, or B sentinel)
+        AlignedSlab<u32> min_events_u32;  // [b_min, 72]
+        AlignedSlab<i32> min_event_lens;  // [b_min]
+        AlignedSlab<i8> min_desc_bk;  // [b_min, 32, 16]
+        AlignedSlab<i32> min_legal_counts;  // [b_min]
+        AlignedSlab<i32> min_cand_offsets;  // [b_min]
+        AlignedSlab<i32> min_idx;  // [b_min] (game id in 0..B-1, or B sentinel)
 
-        AlignedSlab<i32> inv_slot;            // [B] slot in maj (!use_minor) or min (use_minor)
-        AlignedSlab<u8> use_minor_u8;         // [B] exact 0/1 partition mask
+        AlignedSlab<i32> inv_slot;  // [B] slot in maj (!use_minor) or min (use_minor)
+        AlignedSlab<u8> use_minor_u8;  // [B] exact 0/1 partition mask
 
         void ensure(int b_total, int bm, int bn) {
             if (bm < 0 || bn < 0) {
-                throw std::invalid_argument("pack_partitioned_step: b_maj and b_min must be non-negative");
+                throw std::invalid_argument(
+                    "pack_partitioned_step: b_maj and b_min must be non-negative"
+                );
             }
             if (b_maj == bm && b_min == bn && static_cast<int>(inv_slot.count) == b_total) {
                 return;
             }
             b_maj = bm;
             b_min = bn;
-            maj_tok_u16.allocate(static_cast<std::size_t>(bm) * static_cast<std::size_t>(kTpuTokenFloatsV72));
+            maj_tok_u16.allocate(
+                static_cast<std::size_t>(bm) * static_cast<std::size_t>(kTpuTokenFloatsV72)
+            );
             maj_tok_pad128_u16.allocate(static_cast<std::size_t>(bm) * 39U * 128U);
             maj_events_u32.allocate(static_cast<std::size_t>(bm) * 72U);
             maj_event_lens.allocate(static_cast<std::size_t>(bm));
@@ -348,7 +373,9 @@ struct CohortBuffers {
             maj_cand_offsets.allocate(static_cast<std::size_t>(bm));
             maj_idx.allocate(static_cast<std::size_t>(bm));
 
-            min_tok_u16.allocate(static_cast<std::size_t>(bn) * static_cast<std::size_t>(kTpuTokenFloatsV72));
+            min_tok_u16.allocate(
+                static_cast<std::size_t>(bn) * static_cast<std::size_t>(kTpuTokenFloatsV72)
+            );
             min_tok_pad128_u16.allocate(static_cast<std::size_t>(bn) * 39U * 128U);
             min_events_u32.allocate(static_cast<std::size_t>(bn) * 72U);
             min_event_lens.allocate(static_cast<std::size_t>(bn));
@@ -361,15 +388,19 @@ struct CohortBuffers {
             use_minor_u8.allocate(static_cast<std::size_t>(b_total));
         }
     };
+
     PartitionBuffers part;
 
     void init(int b, int tc_mult = 16) {
         batch = b;
         max_tc = b * tc_mult;
-        tok_pub.allocate(static_cast<std::size_t>(b) * static_cast<std::size_t>(kTpuTokenFloatsV72));
+        tok_pub.allocate(
+            static_cast<std::size_t>(b) * static_cast<std::size_t>(kTpuTokenFloatsV72)
+        );
         tok_pub_pad128.allocate(static_cast<std::size_t>(b) * 39U * 128U);
         priv_extra.allocate(
-            static_cast<std::size_t>(b) * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72)
+            static_cast<std::size_t>(b) *
+            static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72)
         );
         events_u32.allocate(static_cast<std::size_t>(b) * 72U);
         event_lens.allocate(static_cast<std::size_t>(b));
@@ -471,7 +502,9 @@ public:
         done_b_.arrive_and_wait();
     }
 
-    [[nodiscard]] int num_threads() const noexcept { return n_; }
+    [[nodiscard]] int num_threads() const noexcept {
+        return n_;
+    }
 
 private:
     void run_loop() {
@@ -509,18 +542,27 @@ public:
         bool privq_factorization_a = false,
         int crn_group = 1
     )
-        : batch_(batch_per_cohort),
-          num_cohorts_(std::max(1, num_cohorts)),
-          tc_mult_(tc_mult),
+        : batch_(validate_positive("batch_per_cohort", batch_per_cohort)),
+          num_cohorts_(validate_positive("num_cohorts", num_cohorts)),
+          tc_mult_(validate_positive("tc_mult", tc_mult)),
           base_seed_(seed),
           rank_(rank),
           crn_group_(crn_group),
-          pool_(num_threads > 0 ? num_threads : std::max(1, static_cast<int>(std::thread::hardware_concurrency()))) {
+          pool_(
+              num_threads > 0 ? num_threads
+                              : std::max(1, static_cast<int>(std::thread::hardware_concurrency()))
+          ) {
+        if (static_cast<std::int64_t>(batch_) * static_cast<std::int64_t>(tc_mult_) >
+            static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("MahCuTpuPool: batch_per_cohort * tc_mult overflows int");
+        }
         if (crn_group_ != 1 && crn_group_ != 4) {
             throw std::invalid_argument("MahCuTpuPool: crn_group must be 1 or 4");
         }
         if (crn_group_ == 4 && (batch_ % 4) != 0) {
-            throw std::invalid_argument("MahCuTpuPool: crn_group=4 requires batch_per_cohort divisible by 4");
+            throw std::invalid_argument(
+                "MahCuTpuPool: crn_group=4 requires batch_per_cohort divisible by 4"
+            );
         }
         std::string err;
         if (!load_tables(tables_dir, table_set_, err)) {
@@ -609,7 +651,9 @@ public:
     ) {
         check_cohort(cohort);
         if ((batch_ % 4) != 0) {
-            throw std::invalid_argument("reset_eval_quads: batch_per_cohort must be a multiple of 4");
+            throw std::invalid_argument(
+                "reset_eval_quads: batch_per_cohort must be a multiple of 4"
+            );
         }
         auto& st = states_[cohort];
         auto& sd = seeds_[cohort];
@@ -676,6 +720,9 @@ public:
         bool stop_at_kyoku = false
     ) {
         check_cohort(cohort);
+        if (actions_ext == nullptr) {
+            throw std::invalid_argument("step_and_encode: actions_ext must not be null");
+        }
         auto& st = states_[cohort];
         auto& sd = seeds_[cohort];
         auto& dl = deals_[cohort];
@@ -754,8 +801,10 @@ public:
                 }
 
                 const int act = actions_ext[g];
-                const u8 c_ch =
-                    (is_chi_action(act) || act == kActionPon || act == kActionPonRed || act == kActionOpenKan) ? 1U : 0U;
+                const u8 c_ch = (is_chi_action(act) || act == kActionPon || act == kActionPonRed ||
+                                 act == kActionOpenKan)
+                    ? 1U
+                    : 0U;
                 const u8 r_ch = (is_fused_riichi_action(act) || act == kActionRiichi) ? 1U : 0U;
                 const u8 w_ch = (act == kActionRon || act == kActionTsumo) ? 1U : 0U;
                 const u8 ron_ch = (act == kActionRon) ? 1U : 0U;
@@ -792,7 +841,8 @@ public:
                 loc_stats[9] += td ? 1U : 0U;
 
                 for (int p = 0; p < 4; ++p) {
-                    bf.ds4_pts.ptr[g * 4 + p] = static_cast<float>(s.round.score[p] - pre_scores[p]);
+                    bf.ds4_pts.ptr[g * 4 + p] =
+                        static_cast<float>(s.round.score[p] - pre_scores[p]);
                 }
 
                 if (td) {
@@ -833,8 +883,16 @@ public:
                     bf.call_opp_u8.ptr[g] = 0U;
                     bf.riichi_opp_u8.ptr[g] = 0U;
                     bf.win_opp_u8.ptr[g] = 0U;
-                    std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
-                    std::fill_n(bf.cand_action_id_bk.ptr + static_cast<std::size_t>(g) * 32U, 32U, -1);
+                    std::memset(
+                        bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U,
+                        0,
+                        32U * 16U
+                    );
+                    std::fill_n(
+                        bf.cand_action_id_bk.ptr + static_cast<std::size_t>(g) * 32U,
+                        32U,
+                        -1
+                    );
                     for (int p = 0; p < 4; ++p) {
                         bf.scores4.ptr[g * 4 + p] = s.round.score[p];
                     }
@@ -866,7 +924,7 @@ public:
     // encode_priv=false on low-vCPU containers and filling priv/belief asynchronously later).
     void encode_priv_only(int cohort) {
         check_cohort(cohort);
-        auto& st = states_[cohort];
+        const auto& st = states_[cohort];
         auto& bf = bufs_[cohort];
         pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
             for (int g = lo; g < hi; ++g) {
@@ -902,11 +960,25 @@ public:
     ) {
         check_cohort(src_cohort);
         check_cohort(dst_cohort);
-        if (num_pairs * 2 > batch_) {
-            throw std::invalid_argument("clone_crn_pairs: 2*num_pairs exceeds batch_per_cohort");
+        if (src_cohort == dst_cohort) {
+            throw std::invalid_argument("clone_crn_pairs: src_cohort and dst_cohort must differ");
         }
-        auto& sst = states_[src_cohort];
-        auto& sdl = deals_[src_cohort];
+        if (num_pairs < 0 || num_pairs > batch_ / 2) {
+            throw std::invalid_argument(
+                "clone_crn_pairs: num_pairs must be in [0, batch_per_cohort / 2]"
+            );
+        }
+        if (num_pairs > 0 && src_indices == nullptr) {
+            throw std::invalid_argument("clone_crn_pairs: src_indices must not be null");
+        }
+        for (int p = 0; p < num_pairs; ++p) {
+            const int sg = src_indices[p];
+            if (sg < 0 || sg >= batch_) {
+                throw std::out_of_range("clone_crn_pairs: src_indices element out of range");
+            }
+        }
+        const auto& sst = states_[src_cohort];
+        const auto& sdl = deals_[src_cohort];
         auto& dst = states_[dst_cohort];
         auto& dsd = seeds_[dst_cohort];
         auto& ddl = deals_[dst_cohort];
@@ -932,6 +1004,10 @@ public:
                 bf.is_terminated.ptr[d1] = dst[d1].terminated ? 1U : 0U;
                 bf.dead_cleared.ptr[d0] = dst[d0].terminated ? 1U : 0U;
                 bf.dead_cleared.ptr[d1] = dst[d1].terminated ? 1U : 0U;
+                bf.term_done.ptr[d0] = 0U;
+                bf.term_done.ptr[d1] = 0U;
+                bf.kyoku_done.ptr[d0] = 0U;
+                bf.kyoku_done.ptr[d1] = 0U;
                 encode_game_into_scratch(dst_cohort, d0, false);
                 encode_game_into_scratch(dst_cohort, d1, false);
                 chunk_tc += bf.legal_counts.ptr[d0] + bf.legal_counts.ptr[d1];
@@ -996,7 +1072,9 @@ public:
     ) {
         check_cohort(src_cohort);
         if (dst_offset < 0 || count < 0) {
-            throw std::invalid_argument("save_fork_snaps: dst_offset and count must be non-negative");
+            throw std::invalid_argument(
+                "save_fork_snaps: dst_offset and count must be non-negative"
+            );
         }
         if (count > 0 && src_indices == nullptr) {
             throw std::invalid_argument("save_fork_snaps: null src_indices");
@@ -1004,10 +1082,13 @@ public:
         for (int i = 0; i < count; ++i) {
             const int sg = src_indices[i];
             if (sg < 0 || sg >= batch_) {
-                throw std::out_of_range("save_fork_snaps: src_indices out of [0, batch_per_cohort)");
+                throw std::out_of_range(
+                    "save_fork_snaps: src_indices out of [0, batch_per_cohort)"
+                );
             }
         }
-        const std::size_t need = static_cast<std::size_t>(dst_offset) + static_cast<std::size_t>(count);
+        const std::size_t need =
+            static_cast<std::size_t>(dst_offset) + static_cast<std::size_t>(count);
         if (fork_snaps_.size() < need) {
             fork_snaps_.resize(need);
             fork_snap_deals_.resize(need);
@@ -1018,7 +1099,8 @@ public:
         const auto& sdl = deals_[src_cohort];
         for (int i = 0; i < count; ++i) {
             const int sg = src_indices[i];
-            const std::size_t slot = static_cast<std::size_t>(dst_offset + i);
+            const std::size_t slot =
+                static_cast<std::size_t>(dst_offset) + static_cast<std::size_t>(i);
             const State& s = sst[sg];
             fork_snaps_[slot] = s;
             fork_snap_deals_[slot] = sdl[sg];
@@ -1039,7 +1121,9 @@ public:
         const std::size_t total = fork_snap_live_walls_.size();
         const std::size_t n = (count < 0) ? total : static_cast<std::size_t>(count);
         if (n > total) {
-            throw std::out_of_range("get_fork_snap_live_walls: count exceeds buffered snapshot count");
+            throw std::out_of_range(
+                "get_fork_snap_live_walls: count exceeds buffered snapshot count"
+            );
         }
         return std::vector<i32>(
             fork_snap_live_walls_.begin(),
@@ -1064,9 +1148,12 @@ public:
         bool skip_compact = false
     ) {
         check_cohort(dst_cohort);
-        if (src_pair_offset < 0 || num_pairs < 0 || num_pairs * 2 > batch_ ||
-            static_cast<int>(fork_snaps_.size()) < src_pair_offset + num_pairs) {
-            throw std::invalid_argument("materialize_crn_forks: invalid num_pairs or src_pair_offset");
+        if (src_pair_offset < 0 || num_pairs < 0 || num_pairs > batch_ / 2 ||
+            fork_snaps_.size() <
+                static_cast<std::size_t>(src_pair_offset) + static_cast<std::size_t>(num_pairs)) {
+            throw std::invalid_argument(
+                "materialize_crn_forks: invalid num_pairs or src_pair_offset"
+            );
         }
         auto& dst = states_[dst_cohort];
         auto& dsd = seeds_[dst_cohort];
@@ -1155,7 +1242,8 @@ public:
             static_cast<std::int64_t>(num_roots) * static_cast<std::int64_t>(k_branches) >
                 static_cast<std::int64_t>(batch_)) {
             throw std::invalid_argument(
-                "materialize_crn_forks_indexed: invalid num_roots/k_branches or N*k_branches > batch_per_cohort"
+                "materialize_crn_forks_indexed: invalid num_roots/k_branches or N*k_branches > "
+                "batch_per_cohort"
             );
         }
         if (num_roots > 0 && snap_indices == nullptr) {
@@ -1165,7 +1253,9 @@ public:
         for (int i = 0; i < num_roots; ++i) {
             const int sidx = snap_indices[i];
             if (sidx < 0 || sidx >= snap_count) {
-                throw std::out_of_range("materialize_crn_forks_indexed: snap_indices out of [0, snap_count)");
+                throw std::out_of_range(
+                    "materialize_crn_forks_indexed: snap_indices out of [0, snap_count)"
+                );
             }
         }
 
@@ -1267,6 +1357,9 @@ public:
         bool include_tok96 = true
     ) {
         check_cohort(cohort);
+        if (use_minor == nullptr) {
+            throw std::invalid_argument("pack_partitioned_step: use_minor must not be null");
+        }
         auto& bf = bufs_[cohort];
         auto& pt = bf.part;
         pt.ensure(batch_, b_maj, b_min);
@@ -1314,26 +1407,44 @@ public:
                         const std::size_t gu = static_cast<std::size_t>(pt.maj_idx.ptr[j]);
                         if (include_tok96) {
                             std::memcpy(
-                                pt.maj_tok_u16.ptr + ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
+                                pt.maj_tok_u16.ptr +
+                                    ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
                                 bf.tok_pub.ptr + gu * static_cast<std::size_t>(kTpuTokenFloatsV72),
                                 static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
                             );
                         }
-                        std::memcpy(pt.maj_tok_pad128_u16.ptr + ju * 39U * 128U, bf.tok_pub_pad128.ptr + gu * 39U * 128U, 39U * 128U * sizeof(u16));
-                        std::memcpy(pt.maj_events_u32.ptr + ju * 72U, bf.events_u32.ptr + gu * 72U, 72U * sizeof(u32));
+                        std::memcpy(
+                            pt.maj_tok_pad128_u16.ptr + ju * 39U * 128U,
+                            bf.tok_pub_pad128.ptr + gu * 39U * 128U,
+                            39U * 128U * sizeof(u16)
+                        );
+                        std::memcpy(
+                            pt.maj_events_u32.ptr + ju * 72U,
+                            bf.events_u32.ptr + gu * 72U,
+                            72U * sizeof(u32)
+                        );
                         pt.maj_event_lens.ptr[j] = bf.event_lens.ptr[gu];
-                        std::memcpy(pt.maj_desc_bk.ptr + ju * 32U * 16U, bf.desc_bk.ptr + gu * 32U * 16U, 32U * 16U);
+                        std::memcpy(
+                            pt.maj_desc_bk.ptr + ju * 32U * 16U,
+                            bf.desc_bk.ptr + gu * 32U * 16U,
+                            32U * 16U
+                        );
                         pt.maj_legal_counts.ptr[j] = bf.legal_counts.ptr[gu];
                         pt.maj_cand_offsets.ptr[j] = bf.cand_offsets.ptr[gu];
                     } else {
                         if (include_tok96) {
                             std::memset(
-                                pt.maj_tok_u16.ptr + ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
+                                pt.maj_tok_u16.ptr +
+                                    ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
                                 0,
                                 static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
                             );
                         }
-                        std::memset(pt.maj_tok_pad128_u16.ptr + ju * 39U * 128U, 0, 39U * 128U * sizeof(u16));
+                        std::memset(
+                            pt.maj_tok_pad128_u16.ptr + ju * 39U * 128U,
+                            0,
+                            39U * 128U * sizeof(u16)
+                        );
                         std::memset(pt.maj_events_u32.ptr + ju * 72U, 0, 72U * sizeof(u32));
                         pt.maj_event_lens.ptr[j] = 0;
                         std::memset(pt.maj_desc_bk.ptr + ju * 32U * 16U, 0, 32U * 16U);
@@ -1347,26 +1458,44 @@ public:
                         const std::size_t gu = static_cast<std::size_t>(pt.min_idx.ptr[j]);
                         if (include_tok96) {
                             std::memcpy(
-                                pt.min_tok_u16.ptr + ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
+                                pt.min_tok_u16.ptr +
+                                    ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
                                 bf.tok_pub.ptr + gu * static_cast<std::size_t>(kTpuTokenFloatsV72),
                                 static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
                             );
                         }
-                        std::memcpy(pt.min_tok_pad128_u16.ptr + ju * 39U * 128U, bf.tok_pub_pad128.ptr + gu * 39U * 128U, 39U * 128U * sizeof(u16));
-                        std::memcpy(pt.min_events_u32.ptr + ju * 72U, bf.events_u32.ptr + gu * 72U, 72U * sizeof(u32));
+                        std::memcpy(
+                            pt.min_tok_pad128_u16.ptr + ju * 39U * 128U,
+                            bf.tok_pub_pad128.ptr + gu * 39U * 128U,
+                            39U * 128U * sizeof(u16)
+                        );
+                        std::memcpy(
+                            pt.min_events_u32.ptr + ju * 72U,
+                            bf.events_u32.ptr + gu * 72U,
+                            72U * sizeof(u32)
+                        );
                         pt.min_event_lens.ptr[j] = bf.event_lens.ptr[gu];
-                        std::memcpy(pt.min_desc_bk.ptr + ju * 32U * 16U, bf.desc_bk.ptr + gu * 32U * 16U, 32U * 16U);
+                        std::memcpy(
+                            pt.min_desc_bk.ptr + ju * 32U * 16U,
+                            bf.desc_bk.ptr + gu * 32U * 16U,
+                            32U * 16U
+                        );
                         pt.min_legal_counts.ptr[j] = bf.legal_counts.ptr[gu];
                         pt.min_cand_offsets.ptr[j] = bf.cand_offsets.ptr[gu];
                     } else {
                         if (include_tok96) {
                             std::memset(
-                                pt.min_tok_u16.ptr + ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
+                                pt.min_tok_u16.ptr +
+                                    ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
                                 0,
                                 static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
                             );
                         }
-                        std::memset(pt.min_tok_pad128_u16.ptr + ju * 39U * 128U, 0, 39U * 128U * sizeof(u16));
+                        std::memset(
+                            pt.min_tok_pad128_u16.ptr + ju * 39U * 128U,
+                            0,
+                            39U * 128U * sizeof(u16)
+                        );
                         std::memset(pt.min_events_u32.ptr + ju * 72U, 0, 72U * sizeof(u32));
                         pt.min_event_lens.ptr[j] = 0;
                         std::memset(pt.min_desc_bk.ptr + ju * 32U * 16U, 0, 32U * 16U);
@@ -1382,7 +1511,12 @@ public:
     // Wave-8.5C Method 1: Flat 1D uint32 zero-transpose H2D rollout partitioner.
     // Packs cohort `c` directly into reusable per-(b_maj, b_min) 128-u32-aligned 1D uint32 buffer
     // matching `flat_part_slices(b_maj, b_min)` with zero maj_tok_u16 copy and el=0, lc=1 on pad lanes.
-    FlatPartBuffer& pack_rollout_step_flat_u32(int cohort, const u8* use_minor, int b_maj, int b_min) {
+    FlatPartBuffer& pack_rollout_step_flat_u32(
+        int cohort,
+        const u8* use_minor,
+        int b_maj,
+        int b_min
+    ) {
         check_cohort(cohort);
         auto& bf = bufs_[cohort];
         auto& fb = bf.get_flat_part_buf(b_maj, b_min);
@@ -1465,7 +1599,9 @@ public:
     FlatPartBuffer& pack_slice_actor_flat_u32(int cohort, int b_len) {
         check_cohort(cohort);
         if (b_len < 0 || b_len > batch_) {
-            throw std::invalid_argument("pack_slice_actor_flat_u32: b_len out of [0, batch_per_cohort]");
+            throw std::invalid_argument(
+                "pack_slice_actor_flat_u32: b_len out of [0, batch_per_cohort]"
+            );
         }
         auto& bf = bufs_[cohort];
         auto& fb = bf.get_flat_part_buf(b_len, 0);
@@ -1521,7 +1657,8 @@ public:
         const auto& bf = bufs_[cohort];
         const auto& L = slot_ptr->layout;
         u32* base = slot_ptr->flat_u32.ptr;
-        const std::size_t tick_base_g = static_cast<std::size_t>(tick_in_k) * static_cast<std::size_t>(batch_);
+        const std::size_t tick_base_g =
+            static_cast<std::size_t>(tick_in_k) * static_cast<std::size_t>(batch_);
 
         pool_.parallel_for_dynamic(batch_, 64, [&](int lo, int hi) {
             const std::size_t lo_u = static_cast<std::size_t>(lo);
@@ -1538,7 +1675,8 @@ public:
                     dst_g * 39U * static_cast<std::size_t>(kTpuPrivExtraColsV72 / 2),
                 bf.priv_extra.ptr +
                     lo_u * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72),
-                cnt * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) * sizeof(u16)
+                cnt * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) *
+                    sizeof(u16)
             );
             std::memcpy(
                 base + L.events_u32.start + dst_g * 72U,
@@ -1587,7 +1725,9 @@ public:
         if (buf_slot < 0 || buf_slot >= static_cast<int>(raw_k_bufs_.size()) ||
             !raw_k_bufs_[static_cast<std::size_t>(buf_slot)] ||
             raw_k_bufs_[static_cast<std::size_t>(buf_slot)]->flat_u32.ptr == nullptr) {
-            throw std::out_of_range("get_raw_k_flat_u32: buf_slot not initialized (call stage_raw_tick first)");
+            throw std::out_of_range(
+                "get_raw_k_flat_u32: buf_slot not initialized (call stage_raw_tick first)"
+            );
         }
         return *raw_k_bufs_[static_cast<std::size_t>(buf_slot)];
     }
@@ -1598,17 +1738,44 @@ public:
     }
 
     const State& state(int cohort, int g) const {
+        check_cohort(cohort);
+        if (g < 0 || g >= batch_) {
+            throw std::out_of_range("Invalid game index");
+        }
         return states_[cohort][g];
     }
 
-    const Tables& tables() const noexcept { return tables_; }
-    const RuleConfig& rules() const noexcept { return rules_; }
-    const V72EncodeMeta& meta() const noexcept { return meta_; }
-    int batch_per_cohort() const noexcept { return batch_; }
-    int num_cohorts() const noexcept { return num_cohorts_; }
-    int num_threads() const noexcept { return pool_.num_threads(); }
-    bool privq_factorization_a() const noexcept { return meta_.privq_factorization_a; }
-    int crn_group() const noexcept { return crn_group_; }
+    const Tables& tables() const noexcept {
+        return tables_;
+    }
+
+    const RuleConfig& rules() const noexcept {
+        return rules_;
+    }
+
+    const V72EncodeMeta& meta() const noexcept {
+        return meta_;
+    }
+
+    int batch_per_cohort() const noexcept {
+        return batch_;
+    }
+
+    int num_cohorts() const noexcept {
+        return num_cohorts_;
+    }
+
+    int num_threads() const noexcept {
+        return pool_.num_threads();
+    }
+
+    bool privq_factorization_a() const noexcept {
+        return meta_.privq_factorization_a;
+    }
+
+    int crn_group() const noexcept {
+        return crn_group_;
+    }
 
 private:
     void reset_lane_crn(
@@ -1638,7 +1805,13 @@ private:
             reset_with_seed(tables_, s, sd_g, dl_g, ecfg_);
         }
     }
-    void pack_flat_part_payload(const CohortBuffers& bf, FlatPartBuffer& fb, int n_maj, int n_min) noexcept {
+
+    void pack_flat_part_payload(
+        const CohortBuffers& bf,
+        FlatPartBuffer& fb,
+        int n_maj,
+        int n_min
+    ) noexcept {
         const auto& L = fb.layout;
         const int b_maj = L.b_maj;
         const int b_min = L.b_min;
@@ -1693,9 +1866,17 @@ private:
                             maj_lc[ju] = static_cast<u32>(bf.legal_counts.ptr[gu]);
                         } else {
                             // Newly vacated tail slot: zero payload ONCE so [n_maj..b_maj) stays all-zero
-                            std::memset(flat + L.maj_tok_u16.start + ju * 39U * 64U, 0, 39U * 128U * sizeof(u16));
+                            std::memset(
+                                flat + L.maj_tok_u16.start + ju * 39U * 64U,
+                                0,
+                                39U * 128U * sizeof(u16)
+                            );
                             std::memset(flat + L.maj_ev_u32.start + ju * 72U, 0, 72U * sizeof(u32));
-                            std::memset(flat + L.maj_desc_bk_i8.start + ju * 32U * 4U, 0, 32U * 16U);
+                            std::memset(
+                                flat + L.maj_desc_bk_i8.start + ju * 32U * 4U,
+                                0,
+                                32U * 16U
+                            );
                         }
                     } else {
                         const int j = slot - work_maj;
@@ -1720,9 +1901,17 @@ private:
                             min_el[ju] = static_cast<u32>(bf.event_lens.ptr[gu]);
                             min_lc[ju] = static_cast<u32>(bf.legal_counts.ptr[gu]);
                         } else {
-                            std::memset(flat + L.min_tok_u16.start + ju * 39U * 64U, 0, 39U * 128U * sizeof(u16));
+                            std::memset(
+                                flat + L.min_tok_u16.start + ju * 39U * 64U,
+                                0,
+                                39U * 128U * sizeof(u16)
+                            );
                             std::memset(flat + L.min_ev_u32.start + ju * 72U, 0, 72U * sizeof(u32));
-                            std::memset(flat + L.min_desc_bk_i8.start + ju * 32U * 4U, 0, 32U * 16U);
+                            std::memset(
+                                flat + L.min_desc_bk_i8.start + ju * 32U * 4U,
+                                0,
+                                32U * 16U
+                            );
                         }
                     }
                 }
@@ -1741,6 +1930,13 @@ private:
 
         fb.dirty_maj = n_maj;
         fb.dirty_min = n_min;
+    }
+
+    static int validate_positive(const char* name, int val) {
+        if (val <= 0) {
+            throw std::invalid_argument(std::string("MahCuTpuPool: ") + name + " must be positive");
+        }
+        return val;
     }
 
     void check_cohort(int c) const {
@@ -1773,17 +1969,9 @@ private:
         bf.kyotaku.ptr[g] = static_cast<i32>(s.round.kyotaku);
 
         ShantenOutV71 sh{};
-        u16* pub_dst =
-            bf.tok_pub.ptr + static_cast<std::size_t>(g) * static_cast<std::size_t>(kTpuTokenFloatsV72);
-        encode_actor_tokens_v72_fast(
-            tables_,
-            s,
-            rules_,
-            meta_,
-            false,
-            pub_dst,
-            &sh
-        );
+        u16* pub_dst = bf.tok_pub.ptr +
+            static_cast<std::size_t>(g) * static_cast<std::size_t>(kTpuTokenFloatsV72);
+        encode_actor_tokens_v72_fast(tables_, s, rules_, meta_, false, pub_dst, &sh);
         // Mirror public tokens into 128-aligned [B, 39, 128] slab (cols 112..127 = 0)
         u16* pad_dst = bf.tok_pub_pad128.ptr + static_cast<std::size_t>(g) * 39U * 128U;
         for (int r = 0; r < 39; ++r) {
@@ -1859,7 +2047,7 @@ private:
             const int knd = static_cast<int>(d_tmp[i * 16 + 1]);
             if (knd >= 4 && knd <= 6) {  // Chi=4, Pon=5, OpenKan=6
                 has_call = 1U;
-            } else if (knd == 3) {       // RiichiDiscard=3
+            } else if (knd == 3) {  // RiichiDiscard=3
                 has_riichi = 1U;
             } else if (knd == 9 || knd == 10) {  // Ron=9, Tsumo=10
                 has_win = 1U;
@@ -1870,7 +2058,12 @@ private:
         bf.win_opp_u8.ptr[g] = has_win;
     }
 
-    static void copy_encoded_lane(CohortBuffers& bf, int src_g, int dst_g, bool encode_priv) noexcept {
+    static void copy_encoded_lane(
+        CohortBuffers& bf,
+        int src_g,
+        int dst_g,
+        bool encode_priv
+    ) noexcept {
         const std::size_t su = static_cast<std::size_t>(src_g);
         const std::size_t du = static_cast<std::size_t>(dst_g);
 
@@ -1900,9 +2093,21 @@ private:
                     su * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72),
                 static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) * sizeof(u16)
             );
-            std::memcpy(bf.b1_cd1_u8.ptr + du * 4U * 37U, bf.b1_cd1_u8.ptr + su * 4U * 37U, 4U * 37U);
-            std::memcpy(bf.b2_wait_u64.ptr + du * 3U, bf.b2_wait_u64.ptr + su * 3U, 3U * sizeof(u64));
-            std::memcpy(bf.b2_danger_u64.ptr + du * 3U, bf.b2_danger_u64.ptr + su * 3U, 3U * sizeof(u64));
+            std::memcpy(
+                bf.b1_cd1_u8.ptr + du * 4U * 37U,
+                bf.b1_cd1_u8.ptr + su * 4U * 37U,
+                4U * 37U
+            );
+            std::memcpy(
+                bf.b2_wait_u64.ptr + du * 3U,
+                bf.b2_wait_u64.ptr + su * 3U,
+                3U * sizeof(u64)
+            );
+            std::memcpy(
+                bf.b2_danger_u64.ptr + du * 3U,
+                bf.b2_danger_u64.ptr + su * 3U,
+                3U * sizeof(u64)
+            );
         }
         std::memcpy(bf.events_u32.ptr + du * 72U, bf.events_u32.ptr + su * 72U, 72U * sizeof(u32));
         bf.event_lens.ptr[du] = bf.event_lens.ptr[su];
@@ -1917,7 +2122,11 @@ private:
             );
         }
         std::memcpy(bf.desc_bk.ptr + du * 32U * 16U, bf.desc_bk.ptr + su * 32U * 16U, 32U * 16U);
-        std::memcpy(bf.cand_action_id_bk.ptr + du * 32U, bf.cand_action_id_bk.ptr + su * 32U, 32U * sizeof(i32));
+        std::memcpy(
+            bf.cand_action_id_bk.ptr + du * 32U,
+            bf.cand_action_id_bk.ptr + su * 32U,
+            32U * sizeof(i32)
+        );
         bf.call_opp_u8.ptr[du] = bf.call_opp_u8.ptr[su];
         bf.riichi_opp_u8.ptr[du] = bf.riichi_opp_u8.ptr[su];
         bf.win_opp_u8.ptr[du] = bf.win_opp_u8.ptr[su];
@@ -1926,36 +2135,52 @@ private:
     void compact_descriptors(int cohort) noexcept {
         auto& bf = bufs_[cohort];
         int running = 0;
+        int written = 0;
         int overflows = 0;
         for (int g = 0; g < batch_; ++g) {
-            bf.cand_offsets.ptr[g] = running;
             const int lc = bf.legal_counts.ptr[g];
-            if (running + lc <= bf.max_tc) {
+            if (lc <= 0) {
+                bf.cand_offsets.ptr[g] = written;
+                bf.legal_counts.ptr[g] = 0;
+            } else if (running + lc <= bf.max_tc) {
+                bf.cand_offsets.ptr[g] = written;
                 const i8* src_d = bf.scratch_desc.data() + static_cast<std::size_t>(g) * 125U * 16U;
                 std::memcpy(
-                    bf.desc_compact.ptr + static_cast<std::size_t>(running) * 16U,
+                    bf.desc_compact.ptr + static_cast<std::size_t>(written) * 16U,
                     src_d,
                     static_cast<std::size_t>(lc) * 16U
                 );
                 for (int i = 0; i < lc; ++i) {
-                    bf.cand_action_id.ptr[running + i] = static_cast<u8>(src_d[i * 16]);
-                    bf.cand_game_id.ptr[running + i] = g;
+                    bf.cand_action_id.ptr[written + i] = static_cast<u8>(src_d[i * 16]);
+                    bf.cand_game_id.ptr[written + i] = g;
                 }
+                written += lc;
+                running += lc;
             } else {
+                // Overflow: keep offset in [0, max_tc], clamp dropped game cleanly to 0 legal slots
+                // so no caller reads OOB, and record true candidate demand in actual_tc.
+                bf.cand_offsets.ptr[g] = written;
+                bf.legal_counts.ptr[g] = 0;
+                std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
+                std::fill_n(bf.cand_action_id_bk.ptr + static_cast<std::size_t>(g) * 32U, 32U, -1);
                 ++overflows;
+                running += lc;
             }
-            running += lc;
         }
         bf.actual_tc = running;
         bf.overflow_count = overflows;
 
-        // Pad tail slots to sentinel game_id = batch_ (masked out by segment_max/sum on TPU!)
-        const int filled = std::min(running, bf.max_tc);
-        if (filled < bf.max_tc) {
-            const std::size_t rem = static_cast<std::size_t>(bf.max_tc - filled);
-            std::memset(bf.desc_compact.ptr + static_cast<std::size_t>(filled) * 16U, 0, rem * 16U);
-            std::memset(bf.cand_action_id.ptr + static_cast<std::size_t>(filled), 0, rem);
-            for (int i = filled; i < bf.max_tc; ++i) {
+        // Pad all unused tail slots [written, max_tc) to sentinel game_id = batch_
+        // (masked out by segment_max/sum on TPU!), clearing stale data even after overflow.
+        if (written < bf.max_tc) {
+            const std::size_t rem = static_cast<std::size_t>(bf.max_tc - written);
+            std::memset(
+                bf.desc_compact.ptr + static_cast<std::size_t>(written) * 16U,
+                0,
+                rem * 16U
+            );
+            std::memset(bf.cand_action_id.ptr + static_cast<std::size_t>(written), 0, rem);
+            for (int i = written; i < bf.max_tc; ++i) {
                 bf.cand_game_id.ptr[i] = batch_;
             }
         }

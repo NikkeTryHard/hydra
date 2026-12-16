@@ -289,14 +289,20 @@ impl WireState {
     }
 
     /// Encode exact `mahjax_tokens.actor_tokens` `[39, 48]` straight into BF16 `u16` buffer.
-    pub(crate) fn encode_tokens(&self, actor: u8, legal: &[bool; ACTION_COUNT], out_bf16: &mut [u16]) {
+    pub(crate) fn encode_tokens(
+        &self,
+        actor: u8,
+        legal: &[bool; ACTION_COUNT],
+        out_bf16: &mut [u16],
+    ) {
         debug_assert_eq!(out_bf16.len(), TOKEN_ELEMS);
         let mut buf = [0.0f32; TOKEN_ELEMS];
         let a_us = usize::from(actor);
 
         let is_discard_node = legal[..TILE_WITH_RED].iter().any(|&x| x) || legal[ACTION_TSUMOGIRI];
         let holds_draw = is_discard_node || legal[ACTION_TSUMO];
-        let drawn_present = holds_draw && self.last_draw >= 0 && (self.last_draw as usize) < TILE_WITH_RED;
+        let drawn_present =
+            holds_draw && self.last_draw >= 0 && (self.last_draw as usize) < TILE_WITH_RED;
         let drawn_face: i32 = if drawn_present {
             i32::from(tile37_face(self.last_draw as u8))
         } else {
@@ -345,7 +351,15 @@ impl WireState {
             }
         };
 
-        let make_key = |exp: u16, call: u16, origin: u8, owner_abs: u8, src_abs: u8, kind: u8, drawn: bool, red: bool| -> i64 {
+        let make_key = |exp: u16,
+                        call: u16,
+                        origin: u8,
+                        owner_abs: u8,
+                        src_abs: u8,
+                        kind: u8,
+                        drawn: bool,
+                        red: bool|
+         -> i64 {
             let mut k = i64::from(exp);
             k = k * SORT_POSITION_BASE + i64::from(call);
             k = k * 6 + i64::from(origin);
@@ -405,14 +419,20 @@ impl WireState {
                 for slot in 0..usize::from(m.count) {
                     let face = usize::from(m.faces[slot]);
                     let is_called = m.called_slot >= 0 && slot == (m.called_slot as usize);
-                    let exp = if is_called { m.called_exposure } else { m.call_pos };
+                    let exp = if is_called {
+                        m.called_exposure
+                    } else {
+                        m.call_pos
+                    };
                     let drawn = is_called && m.called_drawn;
                     let src_abs = if is_called { m.source_abs } else { 4 };
                     let red = m.red[slot];
                     push_pub(
                         face,
                         PubRec {
-                            sort_key: make_key(exp, m.call_pos, 4, seat, src_abs, m.kind, drawn, red),
+                            sort_key: make_key(
+                                exp, m.call_pos, 4, seat, src_abs, m.kind, drawn, red,
+                            ),
                             origin: 4,
                             owner_abs: seat,
                             source_abs: src_abs,
@@ -545,7 +565,7 @@ impl WireState {
         }
 
         // Seat rows 34..38
-        let round_wind = self.round_index / 4;
+        let round_wind = (self.round_index / 4) % 4;
         let ranks = self.rank_of_scores();
         let actor_furiten = self.furiten_by_discard[a_us] || self.furiten_by_pass[a_us];
         let furiten_ord: u8 = if actor_furiten {
@@ -746,10 +766,16 @@ impl WireState {
             };
 
             let (primary_face, primary_red) = if hand_discard {
-                (i32::from(tile37_face(action as u8)), tile37_is_red(action as u8))
+                (
+                    i32::from(tile37_face(action as u8)),
+                    tile37_is_red(action as u8),
+                )
             } else if tsumogiri || tsumo {
                 if self.last_draw >= 0 {
-                    (i32::from(tile37_face(last_draw_u8)), tile37_is_red(last_draw_u8))
+                    (
+                        i32::from(tile37_face(last_draw_u8)),
+                        tile37_is_red(last_draw_u8),
+                    )
                 } else {
                     (-1, false)
                 }
@@ -778,7 +804,8 @@ impl WireState {
             } else if kakan {
                 let kf = kan_face as i32;
                 rem[0] = kf;
-                rem_red[0] = i32::from(is_five_face(kan_face as u8) && own_red(kf) && own_black(kf) == 0);
+                rem_red[0] =
+                    i32::from(is_five_face(kan_face as u8) && own_red(kf) && own_black(kf) == 0);
             } else if ankan {
                 let kf = kan_face as i32;
                 rem = [kf, kf, kf, kf];
@@ -806,8 +833,7 @@ impl WireState {
             let claim_drawn = !(ron && self.kan_declared) && offered_drawn;
             let from_draw = tsumogiri || (claim && claim_drawn);
             let declares_riichi = kind == KIND_RIICHI_DISCARD;
-            let claim_intent =
-                matches!(kind, KIND_CHI | KIND_PON | KIND_DAIMINKAN | KIND_RON);
+            let claim_intent = matches!(kind, KIND_CHI | KIND_PON | KIND_DAIMINKAN | KIND_RON);
 
             if (0..SOURCE_ABSENT).contains(&source) {
                 readout |= 1u64 << (TILE_FACES + source as usize);
@@ -838,5 +864,47 @@ impl WireState {
             ]);
         }
         chosen_index.map(|idx| (legal_count, idx, readout.count_ones() as u8))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_tokens_wraps_round_wind_for_round_index_ge_16() {
+        let legal = [false; ACTION_COUNT];
+        let mut out_r0 = [0u16; TOKEN_ELEMS];
+        let st_r0 = WireState::new_round(0, 0, 0, 0, [25_000; 4], 0, [0, 1, 2, 3]);
+        st_r0.encode_tokens(0, &legal, &mut out_r0);
+
+        for round_index in [16u8, 20, 24, 255] {
+            let st = WireState::new_round(round_index, 0, 0, 0, [25_000; 4], 0, [0, 1, 2, 3]);
+            let mut out = [0u16; TOKEN_ELEMS];
+            st.encode_tokens(0, &legal, &mut out);
+            let rw = (round_index / 4) % 4;
+            let mbase = (TILE_FACES + 4) * TOKEN_WIDTH;
+            assert_eq!(
+                out[mbase + 1],
+                f32_to_bf16(f32::from(rw) / 3.0),
+                "round_index={round_index} match round_wind mismatch"
+            );
+            for (rel, &seat_wind) in st.seat_wind.iter().enumerate() {
+                let sbase = (TILE_FACES + rel) * TOKEN_WIDTH;
+                let expected = f32_to_bf16(f32::from((seat_wind + 4 - rw) % 4) / 3.0);
+                assert_eq!(
+                    out[sbase + 19],
+                    expected,
+                    "round_index={round_index} seat rel={rel} col 19 mismatch"
+                );
+            }
+            if round_index == 16 {
+                assert_eq!(out[mbase + 1], out_r0[mbase + 1]);
+                for rel in 0..4usize {
+                    let sbase = (TILE_FACES + rel) * TOKEN_WIDTH;
+                    assert_eq!(out[sbase + 19], out_r0[sbase + 19]);
+                }
+            }
+        }
     }
 }

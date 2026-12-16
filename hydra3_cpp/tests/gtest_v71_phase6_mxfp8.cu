@@ -579,6 +579,37 @@ TEST(V71Phase6Rtx5070, Mxfp8Sm120aEncoderForwardParityAndFallback) {
                 EXPECT_EQ(max_abs_diff(ref_v4_h, mx_v4_h), 0.0F) << label;
                 EXPECT_EQ(max_abs_diff(ref_vhl_h, mx_vhl_h), 0.0F) << label;
             }
+            if (batch == 4) {
+                const std::size_t nb1 = sz(hb.batch) * 34U * 4U;
+                const std::size_t nb2a = sz(hb.batch) * 3U;
+                const std::size_t nb2b = sz(hb.batch) * 3U * 34U;
+                Df rb1(nb1), rb2a(nb2a), rb2b(nb2b), mb1(nb1), mb2a(nb2a), mb2b(nb2b);
+                runner.forward(
+                    params,
+                    ref_ws,
+                    gb.in,
+                    {ref_log, nullptr, nullptr, nullptr, rb1, rb2a, rb2b},
+                    nullptr
+                );
+                v71_forward_mxfp8_sm120a(
+                    runner,
+                    params,
+                    pack,
+                    mx_base_ws,
+                    mx_ws,
+                    gb.in,
+                    {mx_log, nullptr, nullptr, nullptr, mb1, mb2a, mb2b},
+                    nullptr
+                );
+                sync_gpu();
+                const Vf rb1_h = d2h<float>(rb1, nb1);
+                const Vf rb2a_h = d2h<float>(rb2a, nb2a);
+                const Vf rb2b_h = d2h<float>(rb2b, nb2b);
+                EXPECT_GT(max_abs_value(rb1_h), 1.0e-5F) << label;
+                EXPECT_EQ(max_abs_diff(rb1_h, d2h<float>(mb1, nb1)), 0.0F) << label;
+                EXPECT_EQ(max_abs_diff(rb2a_h, d2h<float>(mb2a, nb2a)), 0.0F) << label;
+                EXPECT_EQ(max_abs_diff(rb2b_h, d2h<float>(mb2b, nb2b)), 0.0F) << label;
+            }
         };
 
     V71ModelConfig aligned_small{};

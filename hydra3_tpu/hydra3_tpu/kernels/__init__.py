@@ -63,4 +63,4 @@ def make_tpu_compiler_params(
     return pltpu.CompilerParams(**kw)
 
 
-__all__ = ["pl", "pltpu", "plsc", "make_tpu_compiler_params"]
+__all__ = ["make_tpu_compiler_params", "pl", "plsc", "pltpu"]

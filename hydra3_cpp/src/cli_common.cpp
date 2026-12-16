@@ -34,9 +34,9 @@ void print_usage() {
         stderr,
         "Usage: hydra3 <command> [options] [@profile.args]\n"
         "Commands:\n"
-        "  init       <out.safetensors> [--scorer edit|plain] [--width 128] [--depth 4]\n"
+        "  init       <out.safetensors> [--v71] [--scorer edit|plain] [--width 128] [--depth 4]\n"
         "             [--heads 4] [--ff 384] [--critic-classes 1|4] [--gated-attn] [--attn-res]\n"
-        "             [--v7] [--seed 1]\n"
+        "             [--v7] [--belief-rank 64] [--priv-critic] [--no-belief-heads] [--seed 1]\n"
         "  ppo        <init.safetensors> <out.safetensors> [--games 1024] [--generations 1]\n"
         "             [--epochs 1] [--minibatch 1024] [--grad-accum 1] [--lr 3e-4] [--min-lr 0]\n"
         "             [--warmup-steps 0] [--total-steps 0] [--beta2 0.999] [--weight-decay 1e-2]\n"
@@ -80,6 +80,11 @@ void print_usage() {
         "             [--critic-classes 1|4] [--gated-attn] [--attn-res] [--v7]\n"
         "             [--precision bf16|fp8] [--seed 1] [--tables mahcu/assets]\n"
         "  mjai-serve --cand <ckpt.safetensors> [--precision fp32|bf16] [--seed 1]\n"
+        "  distill-v72 --gpu <rtx5070|rtxpro6000|gh200|h100> [options] (use --help)\n"
+        "  ppo-v72    --gpu <rtx5070|rtxpro6000|gh200|h100> [options] (use --help)\n"
+        "  eval-v72   --gpu <rtx5070|rtxpro6000|gh200|h100> --cand <ckpt> --opp <ckpt> [options]\n"
+        "  bnet-v72   --gpu <rtx5070|rtxpro6000|gh200|h100> [options] (use --help)\n"
+        "  mjai-serve-v72 --gpu <rtx5070|rtxpro6000|gh200|h100> --cand <ckpt> [options]\n"
         "  version    Print build provenance JSON (alias: --version)\n"
     );
 }

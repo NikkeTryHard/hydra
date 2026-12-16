@@ -293,6 +293,49 @@ inline int query_sm_count() noexcept {
     return n_sms;
 }
 
+inline bool query_is_sm120_device() noexcept {
+    static constexpr int kMaxDevices = 64;
+
+    struct Sm120Cache {
+        std::atomic<std::int8_t> cached[kMaxDevices];
+
+        Sm120Cache() noexcept {
+            for (auto& slot : cached) {
+                slot.store(std::int8_t{-1}, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    static Sm120Cache cache;
+
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (dev >= 0 && dev < kMaxDevices) {
+        const std::int8_t v = cache.cached[dev].load(std::memory_order_relaxed);
+        if (v >= 0) {
+            return v != 0;
+        }
+    }
+    int major = 0;
+    int minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const bool is_sm120 = (major == 12 && minor == 0);
+    if (dev >= 0 && dev < kMaxDevices) {
+        cache.cached[dev].store(
+            is_sm120 ? std::int8_t{1} : std::int8_t{0},
+            std::memory_order_relaxed
+        );
+    }
+    return is_sm120;
+}
+
 inline bool stream_is_capturing(cudaStream_t stream) noexcept {
     cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
     return cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&

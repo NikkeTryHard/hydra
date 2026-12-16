@@ -3,11 +3,13 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <span>
 #include <sstream>
@@ -23,6 +25,7 @@
 #include "hydra3/config.hpp"
 #include "hydra3/io_corpus.hpp"
 #include "hydra3/io_safetensors.hpp"
+#include "hydra3/v71/checkpoint.hpp"
 
 namespace {
 
@@ -451,6 +454,38 @@ TEST(Phase0, FillGenerationSeedsCrnGroupGeneral) {
     EXPECT_EQ(s4[0], s4[3]);
     EXPECT_NE(s4[3], s4[4]);
     EXPECT_EQ(s4[4], s4[7]);
+}
+
+TEST(Phase0, V71ModelConfigsMatchAbsAndRelTolerance) {
+    hydra3::v71::V71ModelConfig a{};
+    hydra3::v71::V71ModelConfig b = a;
+    EXPECT_TRUE(hydra3::v71::v71_model_configs_match(a, b));
+
+    // Large field: 1 ULP around 30.0F is ~1.907e-6F (> 1e-6F); relative tol (3e-4F) must accept.
+    a.logit_softcap = 30.0F;
+    b.logit_softcap = std::nextafter(30.0F, 31.0F);
+    EXPECT_TRUE(hydra3::v71::v71_model_configs_match(a, b));
+    b.logit_softcap = 30.01F;
+    EXPECT_FALSE(hydra3::v71::v71_model_configs_match(a, b));
+
+    // Small field: rms_eps = 1e-5F with 5e-7F decimal rounding; absolute tol (1e-6F) must accept.
+    b = a;
+    a.rms_eps = 1.0e-5F;
+    b.rms_eps = 1.05e-5F;
+    EXPECT_TRUE(hydra3::v71::v71_model_configs_match(a, b));
+    b.rms_eps = 2.0e-5F;
+    EXPECT_FALSE(hydra3::v71::v71_model_configs_match(a, b));
+
+    // Non-finite floats and integer field mismatches must be rejected.
+    b = a;
+    b.logit_softcap = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE(hydra3::v71::v71_model_configs_match(a, b));
+    b = a;
+    b.rms_eps = std::numeric_limits<float>::infinity();
+    EXPECT_FALSE(hydra3::v71::v71_model_configs_match(a, b));
+    b = a;
+    b.depth += 1;
+    EXPECT_FALSE(hydra3::v71::v71_model_configs_match(a, b));
 }
 
 }  // namespace

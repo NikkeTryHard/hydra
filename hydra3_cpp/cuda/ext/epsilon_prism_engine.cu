@@ -23,6 +23,24 @@ void ck(cudaError_t e, const char* msg) {
     }
 }
 
+struct ActiveLanesRestoreGuard {
+    int*& slot;
+    int* saved;
+
+    ActiveLanesRestoreGuard(int*& target, const int* alias) noexcept : slot(target), saved(target) {
+        if (alias != nullptr && alias != saved) {
+            slot = const_cast<int*>(alias);
+        }
+    }
+
+    ActiveLanesRestoreGuard(const ActiveLanesRestoreGuard&) = delete;
+    ActiveLanesRestoreGuard& operator=(const ActiveLanesRestoreGuard&) = delete;
+
+    ~ActiveLanesRestoreGuard() {
+        slot = saved;
+    }
+};
+
 }  // namespace
 
 struct EpsilonPrismGpuEngine::Impl {
@@ -38,15 +56,20 @@ struct EpsilonPrismGpuEngine::Impl {
         if (max_b <= 0) {
             throw std::invalid_argument("EpsilonPrismGpuEngine: max_batch must be > 0");
         }
-        w = create_epsilon_weights(cfg.weights_bin, cfg.precision == EpsilonPrecision::Bf16);
-        ws = create_epsilon_workspace(max_b, cfg.precision);
-        allocate_epsilon_batch_buf(buf, max_b);
-        ck(cudaMalloc(&d_parsed, static_cast<Sz>(max_b) * sizeof(EpsParsedState)),
-           "eps malloc parsed");
-        ck(cudaMallocHost(&h_meta, 4U * sizeof(mahcu::u32)), "eps malloc pinned meta");
+        try {
+            w = create_epsilon_weights(cfg.weights_bin, cfg.precision == EpsilonPrecision::Bf16);
+            ws = create_epsilon_workspace(max_b, cfg.precision);
+            allocate_epsilon_batch_buf(buf, max_b);
+            ck(cudaMalloc(&d_parsed, static_cast<Sz>(max_b) * sizeof(EpsParsedState)),
+               "eps malloc parsed");
+            ck(cudaMallocHost(&h_meta, 4U * sizeof(mahcu::u32)), "eps malloc pinned meta");
+        } catch (...) {
+            cleanup();
+            throw;
+        }
     }
 
-    ~Impl() {
+    void cleanup() noexcept {
         if (h_meta != nullptr) {
             (void)cudaFreeHost(h_meta);
             h_meta = nullptr;
@@ -57,7 +80,13 @@ struct EpsilonPrismGpuEngine::Impl {
         }
         free_epsilon_batch_buf(buf);
         destroy_epsilon_workspace(ws);
+        ws = nullptr;
         destroy_epsilon_weights(w);
+        w = nullptr;
+    }
+
+    ~Impl() {
+        cleanup();
     }
 };
 
@@ -282,10 +311,8 @@ void EpsilonPrismGpuEngine::infer_active_lanes_async(
     batch.get_fast_device_handles(&fb, &tbl);
 
     // Temporarily alias buf.active_lanes to caller's compacted active_lanes (zero copy/sync!).
-    int* const owned_active_lanes = buf.active_lanes;
-    if (d_active_lanes != nullptr && d_active_lanes != owned_active_lanes) {
-        buf.active_lanes = const_cast<int*>(d_active_lanes);
-    }
+    // RAII restore guarantees ~Impl() never frees caller memory or leaks owned_active_lanes.
+    ActiveLanesRestoreGuard active_lanes_guard(buf.active_lanes, d_active_lanes);
 
     // 2. Parse states -> ROUND/SEAT/TILE/EVENT tokens + build candidates (1 memset + 1 memcpy!)
     ck(cudaMemsetAsync(buf.meta_counters, 0, 3U * sizeof(mahcu::u32), s), "eps zero meta");
@@ -316,7 +343,6 @@ void EpsilonPrismGpuEngine::infer_active_lanes_async(
         {&buf, active_count, max_ev, tot_trans, tot_act, d_mahcu_actions_out},
         s
     );
-    buf.active_lanes = owned_active_lanes;
 }
 
 void EpsilonPrismGpuEngine::infer_batch_actions_async(

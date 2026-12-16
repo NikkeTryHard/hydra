@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run or resume canonical Hydra3 v7.1.1 Stage-1A BC inside an active 1x or 4x H100 SSH session.
 # Seamlessly shares ${RUN_DIR} between 1x H100 and 4x H100 with configurable B_EFF (2048 or 4096)
-# and exact decision-preserving schedule/optimizer scaling, while aces_clearml_bridge.py
+# and exact decision-preserving schedule/optimizer scaling, while remote_clearml_bridge.py
 # streams logs, telemetry, and SHA-256-verified checkpoints live to local PC + ClearML.
 
 set -euo pipefail
@@ -41,17 +41,17 @@ START_TS="$(date +%s)"
 # scaling applied at chunk=4600 (opt_step=147200, decisions_seen=301465600) for B_eff 2048 -> 4096,
 # preserving exact 2,099,200,000 Stage-1A decisions (max_steps=586100) and 716,800,000 Stage-1B
 # cooldown decisions (175000 steps -> total_steps=761100, 2.816B total decisions).
-LR="${LR:-5.65685e-4}"
-MIN_LR="${MIN_LR:-2.12132e-5}"
+export LR="${LR:-5.65685e-4}"
+export MIN_LR="${MIN_LR:-2.12132e-5}"
 BETA1="${BETA1:-0.9}"
-BETA2="${BETA2:-0.9604}"
-WD="${WD:-0.05657}"
-CRITIC_WD="${CRITIC_WD:-0.11314}"
-NORM_WD="${NORM_WD:-0.01414}"
+export BETA2="${BETA2:-0.9604}"
+export WD="${WD:-0.05657}"
+export CRITIC_WD="${CRITIC_WD:-0.11314}"
+export NORM_WD="${NORM_WD:-0.01414}"
 WARMUP_STEPS="${WARMUP_STEPS:-4000}"
 STABLE_STEPS="${STABLE_STEPS:-582100}"
-TOTAL_STEPS="${TOTAL_STEPS:-761100}"
-MAX_STEPS="${MAX_STEPS:-586100}"
+export TOTAL_STEPS="${TOTAL_STEPS:-761100}"
+export MAX_STEPS="${MAX_STEPS:-586100}"
 SNAPSHOT_EVERY_STEPS="${SNAPSHOT_EVERY_STEPS:-12500}"
 EVAL_EVERY_CHUNKS="${EVAL_EVERY_CHUNKS:-80}"
 SAVE_EVERY_CHUNKS="${SAVE_EVERY_CHUNKS:-$(( NGPUS >= 4 ? 80 : 40 ))}"

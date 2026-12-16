@@ -22,6 +22,7 @@
 #include "hydra3/arena.hpp"
 #include "hydra3/v71/bc_ddp.hpp"
 #include "v71_ddp_dma.hpp"
+#include "v71_host_common.hpp"
 
 namespace hydra3::v71 {
 
@@ -87,30 +88,6 @@ using FnAllReduce = int (*)(const void*, void*, std::size_t, int, int, ncclComm_
 using FnBroadcast = int (*)(const void*, void*, std::size_t, int, int, ncclComm_t, cudaStream_t);
 using FnGroupStart = int (*)();
 using FnGroupEnd = int (*)();
-
-struct ScopedCudaDevice {
-    int prev = 0;
-    bool active = false;
-
-    ScopedCudaDevice() noexcept {
-        if (cudaGetDevice(&prev) == cudaSuccess) {
-            active = true;
-        } else {
-            (void)cudaGetLastError();
-        }
-    }
-
-    ~ScopedCudaDevice() noexcept {
-        if (active) {
-            (void)cudaSetDevice(prev);
-        }
-    }
-
-    ScopedCudaDevice(const ScopedCudaDevice&) = delete;
-    ScopedCudaDevice& operator=(const ScopedCudaDevice&) = delete;
-    ScopedCudaDevice(ScopedCudaDevice&&) = delete;
-    ScopedCudaDevice& operator=(ScopedCudaDevice&&) = delete;
-};
 
 struct NcclApi {
     void* lib = nullptr;

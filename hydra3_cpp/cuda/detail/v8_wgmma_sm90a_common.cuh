@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 
 #include "hydra3/kernels/v8_ffn_moe.cuh"
 
@@ -382,7 +384,7 @@ inline void launch_sm90a_kernel_ex(
     bool enable_pdl,
     int cluster_x,
     Args&&... args
-) noexcept {
+) {
     cudaLaunchConfig_t launch_cfg{};
     launch_cfg.gridDim = grid;
     launch_cfg.blockDim = block;
@@ -405,7 +407,13 @@ inline void launch_sm90a_kernel_ex(
     }
     launch_cfg.attrs = (num_attrs > 0) ? attrs : nullptr;
     launch_cfg.numAttrs = static_cast<unsigned int>(num_attrs);
-    (void)cudaLaunchKernelEx(&launch_cfg, kernel_fn, static_cast<Args&&>(args)...);
+    const cudaError_t err =
+        cudaLaunchKernelEx(&launch_cfg, kernel_fn, static_cast<Args&&>(args)...);
+    if (err != cudaSuccess) {
+        throw std::runtime_error(
+            std::string("v8 sm_90a cudaLaunchKernelEx failed: ") + cudaGetErrorString(err)
+        );
+    }
 }
 
 }  // namespace hydra3::kernels::v8::detail

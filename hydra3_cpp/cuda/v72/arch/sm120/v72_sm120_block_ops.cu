@@ -131,10 +131,8 @@ rms_bwd_out_pair(U32 du, U32 xu, U32 gu, float rstd, float coeff, float& dg0, fl
     );
 }
 
-// -----------------------------------------------------------------------------
 // 1. Fused 1-Pass Register-Cached BlockAttnRes + Optional LoopEmb + RMSNorm Fwd
 //    Templated on kSmemCols (48 for W<=384 -> -25% SMEM -> higher occupancy!).
-// -----------------------------------------------------------------------------
 template <int kNumSrc, int kSmemCols>
 __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_sm120_kernel(
     BlockAttnResV72Config cfg,
@@ -301,11 +299,9 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_rmsnorm_fwd_s
     }
 }
 
-// -----------------------------------------------------------------------------
 // 2. Low-Register Bank-Conflict-Free 1-Pass SMEM-Cached BlockAttnRes BF16 Bwd
 //    Pair-by-pair unpack cuts registers 96 -> ~56 (~1.8x occupancy) + kSmemCols=48
 //    for W<=384 cuts SMEM 16 KB -> 12 KB with STACK: 0!
-// -----------------------------------------------------------------------------
 template <int kNumSrc, int kSmemCols>
 __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_bwd_bf16_sm120_kernel(
     BlockAttnResV72Config cfg,
@@ -482,10 +478,8 @@ __global__ void __launch_bounds__(kArThreads, 6) v72_block_attnres_bwd_bf16_sm12
     }
 }
 
-// -----------------------------------------------------------------------------
 // 3. Zero-SMEM-Atomic Low-Register Persistent RMSNorm Backward (W<=512)
 //    Pair-by-pair unpack + L1 __ldg gamma cuts registers 80 -> ~66 (7 blocks/SM) with STACK: 0!
-// -----------------------------------------------------------------------------
 __global__ void __launch_bounds__(kArThreads, 7) v72_rmsnorm_bwd_sm120_kernel(
     RmsNormV72Config cfg,
     RmsNormV72BwdViews v
@@ -604,6 +598,10 @@ __global__ void __launch_bounds__(kArThreads, 7) v72_rmsnorm_bwd_sm120_kernel(
     }
 }
 
+bool al16(const void* ptr) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(ptr) & std::uintptr_t{15U}) == 0U;
+}
+
 }  // namespace
 
 bool try_launch_v72_block_attnres_rmsnorm_fwd_sm120(
@@ -613,8 +611,15 @@ bool try_launch_v72_block_attnres_rmsnorm_fwd_sm120(
 ) {
     if (cfg.rows <= 0 || cfg.width <= 0 || (cfg.width % 8) != 0 || cfg.width > 512 ||
         cfg.num_sources <= 0 || cfg.num_sources > kSm120MaxSources || v.query_bf16 == nullptr ||
-        v.rms_gamma_bf16 == nullptr || v.ln_out_bf16 == nullptr) {
+        v.rms_gamma_bf16 == nullptr || v.ln_out_bf16 == nullptr || !al16(v.query_bf16) ||
+        !al16(v.rms_gamma_bf16) || !al16(v.ln_out_bf16) || !al16(v.loop_emb_opt) ||
+        !al16(v.ar_out_opt)) {
         return false;
+    }
+    for (int s = 0; s < cfg.num_sources; ++s) {
+        if (v.sources_bf16[s] == nullptr || !al16(v.sources_bf16[s])) {
+            return false;
+        }
     }
     const unsigned int blocks = static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
     const bool w384 = (cfg.width <= 384);
@@ -668,8 +673,15 @@ bool try_launch_v72_block_attnres_bwd_bf16_sm120(
 ) {
     if (cfg.rows <= 0 || cfg.width <= 0 || (cfg.width % 8) != 0 || cfg.width > 512 ||
         cfg.num_sources <= 0 || cfg.num_sources > kSm120MaxSources || v.query_bf16 == nullptr ||
-        v.d_out_bf16 == nullptr || v.alpha == nullptr || v.rstd == nullptr) {
+        v.d_out_bf16 == nullptr || v.alpha == nullptr || v.rstd == nullptr || !al16(v.query_bf16) ||
+        !al16(v.d_out_bf16) || (!opts.overwrite_all && !al16(opts.last_skip_src_opt))) {
         return false;
+    }
+    for (int s = 0; s < cfg.num_sources; ++s) {
+        if (v.sources_bf16[s] == nullptr || v.d_sources_bf16_io[s] == nullptr ||
+            !al16(v.sources_bf16[s]) || !al16(v.d_sources_bf16_io[s])) {
+            return false;
+        }
     }
     const unsigned int need_blocks =
         static_cast<unsigned int>((cfg.rows + kArWarps - 1) / kArWarps);
@@ -725,7 +737,8 @@ bool try_launch_v72_rmsnorm_bwd_sm120(
 ) {
     if (cfg.rows <= 0 || cfg.width <= 0 || (cfg.width % 8) != 0 || cfg.width > 512 ||
         v.d_y == nullptr || v.x_in == nullptr || v.gamma == nullptr || v.rstd == nullptr ||
-        v.d_x_out == nullptr) {
+        v.d_x_out == nullptr || !al16(v.d_y) || !al16(v.x_in) || !al16(v.gamma) ||
+        !al16(v.d_x_out)) {
         return false;
     }
     const unsigned int need_blocks =

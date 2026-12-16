@@ -44,9 +44,7 @@ def _lp_kw(lp_scheduler: bool | None) -> dict[str, Any]:
 
 def _sum8(v64: jax.Array) -> jax.Array:
     """Pure-VPU balanced 3-deep pairwise 8-VREG sum `(64, 128) -> (8, 128)` with zero 3D reshapes."""
-    return (
-        (v64[0:8] + v64[8:16]) + (v64[16:24] + v64[24:32])
-    ) + (
+    return ((v64[0:8] + v64[8:16]) + (v64[16:24] + v64[24:32])) + (
         (v64[32:40] + v64[40:48]) + (v64[48:56] + v64[56:64])
     )
 
@@ -59,18 +57,18 @@ def _sum8_32(v32: jax.Array) -> jax.Array:
 class StackedRolloutWeights(NamedTuple):
     """Pre-stacked 6-layer BF16 weights + broadcast gammas/qar for zero-transpose Pure-NT rollout."""
 
-    w_qgkv_all: jax.Array    # [6, 4W, W] bf16 (un-transposed for Pure-NT wqgkv @ ln_t!)
-    w_o_all: jax.Array       # [6, W, W] bf16
-    w_gu_all: jax.Array      # [6, 2F, W] bf16 (un-transposed for Pure-NT wgu @ ln_t!)
-    w_dn_all: jax.Array      # [6, W, F] bf16
-    g_pa_t_all: jax.Array    # [6, W, 128] bf16
-    g_q_t_all: jax.Array     # [6, W, 128] bf16
-    g_k_t_all: jax.Array     # [6, W, 128] bf16
-    g_pf_t_all: jax.Array    # [6, W, 128] bf16
-    q_ar_t_all: jax.Array    # [13, W, 128] bf16 (for fused VPU rstd+dot on cur!)
-    q_ar_16: jax.Array       # [16, W] bf16 (rows 0..12 = attnres.q.0..12, rows 13..15 = 0)
-    g_fin_t: jax.Array       # [W, 128] bf16
-    b_h_T_all: jax.Array     # [6, H, 128_key, 128_query] f32
+    w_qgkv_all: jax.Array  # [6, 4W, W] bf16 (un-transposed for Pure-NT wqgkv @ ln_t!)
+    w_o_all: jax.Array  # [6, W, W] bf16
+    w_gu_all: jax.Array  # [6, 2F, W] bf16 (un-transposed for Pure-NT wgu @ ln_t!)
+    w_dn_all: jax.Array  # [6, W, F] bf16
+    g_pa_t_all: jax.Array  # [6, W, 128] bf16
+    g_q_t_all: jax.Array  # [6, W, 128] bf16
+    g_k_t_all: jax.Array  # [6, W, 128] bf16
+    g_pf_t_all: jax.Array  # [6, W, 128] bf16
+    q_ar_t_all: jax.Array  # [13, W, 128] bf16 (for fused VPU rstd+dot on cur!)
+    q_ar_16: jax.Array  # [16, W] bf16 (rows 0..12 = attnres.q.0..12, rows 13..15 = 0)
+    g_fin_t: jax.Array  # [W, 128] bf16
+    b_h_T_all: jax.Array  # [6, H, 128_key, 128_query] f32
 
 
 def pack_rollout_weights(
@@ -84,14 +82,18 @@ def pack_rollout_weights(
     H = cfg.heads
 
     def _st128(arrs):
-        return jnp.stack([jnp.broadcast_to(a.astype(jnp.bfloat16)[:, None], (W, 128)) for a in arrs], axis=0)
+        return jnp.stack(
+            [jnp.broadcast_to(a.astype(jnp.bfloat16)[:, None], (W, 128)) for a in arrs], axis=0
+        )
 
     q_13 = jnp.stack([params[f"attnres.q.{s}"].astype(jnp.bfloat16) for s in range(13)], axis=0)
     q_ar_t_all = jnp.broadcast_to(q_13[:, :, None], (13, W, 128))
     q_ar_16 = jnp.pad(q_13, ((0, 3), (0, 0)), constant_values=jnp.bfloat16(0.0))
 
     # Match backbone_vert_train.py exactly: expand b_graph in FP32 so ep0_init_kl -> ~0.
-    bg_all = jnp.stack([params[f"layers.{l}.b_graph"].astype(jnp.float32) for l in range(6)], axis=0)
+    bg_all = jnp.stack(
+        [params[f"layers.{l}.b_graph"].astype(jnp.float32) for l in range(6)], axis=0
+    )
     b_128 = (
         lax.dot_general(
             bg_all.reshape(6 * H, 16),
@@ -105,17 +107,27 @@ def pack_rollout_weights(
     b_h_T_all = jnp.swapaxes(b_128, 2, 3)  # [6, H, 128_key, 128_query]
 
     return StackedRolloutWeights(
-        w_qgkv_all=jnp.stack([params[f"layers.{l}.w_qgkv"].astype(jnp.bfloat16) for l in range(6)], axis=0),
-        w_o_all=jnp.stack([params[f"layers.{l}.w_o"].astype(jnp.bfloat16) for l in range(6)], axis=0),
-        w_gu_all=jnp.stack([params[f"layers.{l}.w_gate_up"].astype(jnp.bfloat16) for l in range(6)], axis=0),
-        w_dn_all=jnp.stack([params[f"layers.{l}.w_down"].astype(jnp.bfloat16) for l in range(6)], axis=0),
+        w_qgkv_all=jnp.stack(
+            [params[f"layers.{l}.w_qgkv"].astype(jnp.bfloat16) for l in range(6)], axis=0
+        ),
+        w_o_all=jnp.stack(
+            [params[f"layers.{l}.w_o"].astype(jnp.bfloat16) for l in range(6)], axis=0
+        ),
+        w_gu_all=jnp.stack(
+            [params[f"layers.{l}.w_gate_up"].astype(jnp.bfloat16) for l in range(6)], axis=0
+        ),
+        w_dn_all=jnp.stack(
+            [params[f"layers.{l}.w_down"].astype(jnp.bfloat16) for l in range(6)], axis=0
+        ),
         g_pa_t_all=_st128([params[f"layers.{l}.gamma_pre_attn"] for l in range(6)]),
         g_q_t_all=_st128([params[f"layers.{l}.gamma_q"] for l in range(6)]),
         g_k_t_all=_st128([params[f"layers.{l}.gamma_k"] for l in range(6)]),
         g_pf_t_all=_st128([params[f"layers.{l}.gamma_pre_ffn"] for l in range(6)]),
         q_ar_t_all=q_ar_t_all,
         q_ar_16=q_ar_16,
-        g_fin_t=jnp.broadcast_to(params["final_norm.gamma"].astype(jnp.bfloat16)[:, None], (W, 128)),
+        g_fin_t=jnp.broadcast_to(
+            params["final_norm.gamma"].astype(jnp.bfloat16)[:, None], (W, 128)
+        ),
         b_h_T_all=b_h_T_all,
     )
 
@@ -154,25 +166,26 @@ def _pack_games_3_bf16(x_b39w: jax.Array, align_sb: int) -> tuple[jax.Array, int
 
 # Shared zero-loop Pure-NT cohort helpers (100% bit-exact vs backbone_vert_train.py!)
 
+
 class _RolloutCohort(NamedTuple):
     """Compile-time handle grouping one cohort's base-pointer-disjoint VMEM buffers."""
 
-    r_base: tuple[Any, ...]   # (r0,) on S0; (r0, r4) on S1; (r0, r4, r8) on S2
-    cur_t: Any                # VMEM [W, m_c] bf16
-    stage_out_t: Any          # r4_out on S0, r8_out on S1, None on S2
-    rstd_cache: Any           # VMEM [1, 8, m_c] f32 on S0, else None
-    logits_cache: Any         # VMEM [n_cache, 8, m_c] f32
-    xin_t: Any                # VMEM [W, m_c] f32 (restored + full-cohort for hoisted gh!)
-    ln_t: Any                 # VMEM [W, m_c] bf16
-    ag_t: Any                 # VMEM [W, m_c] bf16
-    big_t: Any                # VMEM [big_w, m_c] bf16
-    act_t: Any                # VMEM [F, m_c] bf16
-    q_mat: Any                # VMEM [n_slots, 256, 256] bf16 (all n_pairs buffered!)
-    k_mat: Any                # VMEM [n_slots, 256, 256] bf16
-    v_mat: Any                # VMEM [n_slots, 256, 256] bf16
-    s_buf: Any                # VMEM [n_slots, 256, 256] f32
-    pT_buf: Any               # VMEM [n_slots, 256, 256] bf16
-    row_off: int              # 0 for Cohort A, 512 for Cohort B (in [m_tile, W] x_ref/y_ref)
+    r_base: tuple[Any, ...]  # (r0,) on S0; (r0, r4) on S1; (r0, r4, r8) on S2
+    cur_t: Any  # VMEM [W, m_c] bf16
+    stage_out_t: Any  # r4_out on S0, r8_out on S1, None on S2
+    rstd_cache: Any  # VMEM [1, 8, m_c] f32 on S0, else None
+    logits_cache: Any  # VMEM [n_cache, 8, m_c] f32
+    xin_t: Any  # VMEM [W, m_c] f32 (restored + full-cohort for hoisted gh!)
+    ln_t: Any  # VMEM [W, m_c] bf16
+    ag_t: Any  # VMEM [W, m_c] bf16
+    big_t: Any  # VMEM [big_w, m_c] bf16
+    act_t: Any  # VMEM [F, m_c] bf16
+    q_mat: Any  # VMEM [n_slots, 256, 256] bf16 (all n_pairs buffered!)
+    k_mat: Any  # VMEM [n_slots, 256, 256] bf16
+    v_mat: Any  # VMEM [n_slots, 256, 256] bf16
+    s_buf: Any  # VMEM [n_slots, 256, 256] f32
+    pT_buf: Any  # VMEM [n_slots, 256, 256] bf16
+    row_off: int  # 0 for Cohort A, 512 for Cohort B (in [m_tile, W] x_ref/y_ref)
 
 
 def _transpose_entry_cohort(x_ref, dst_r0_t, *, W: int, sb_c: int, row_off: int) -> None:
@@ -250,7 +263,9 @@ def _ar_rmsnorm_fwd_cohort(
     if M == 1:
         cid0 = cache_ids[0]
         if cid0 is not None and rstd_cache is not None:
-            rpa_list = [rstd_cache[cid0, :, sb * 128 : sb * 128 + 128][0:1, :] for sb in range(sb_c)]
+            rpa_list = [
+                rstd_cache[cid0, :, sb * 128 : sb * 128 + 128][0:1, :] for sb in range(sb_c)
+            ]
         else:
             rpa_list = []
             for sb in range(sb_c):
@@ -269,7 +284,9 @@ def _ar_rmsnorm_fwd_cohort(
             for sb in range(sb_c):
                 s0 = sb * 128
                 xh = src_refs[0][c0 : c0 + 64, s0 : s0 + 128].astype(jnp.float32)
-                out_t_buf[c0 : c0 + 64, s0 : s0 + 128] = (xh * rpa_list[sb] * gh).astype(jnp.bfloat16)
+                out_t_buf[c0 : c0 + 64, s0 : s0 + 128] = (xh * rpa_list[sb] * gh).astype(
+                    jnp.bfloat16
+                )
         return
 
     # Pass 0: hoist `qh` across all `sb_c` SBs for any uncached `cur` source (4x fewer qar VLDs!)
@@ -321,15 +338,23 @@ def _ar_rmsnorm_fwd_cohort(
     # Pass 2 (`c0` outer, `sb` inner): hoists `gh` 4x AND maximizes store-to-load distance on `xin_t_buf`!
     if transpose_out:
         for c0 in range(0, W, 128):
-            gh0_bf = g_t_ref[c0 : c0 + 64, :] if g_layer is None else g_t_ref[g_layer, c0 : c0 + 64, :]
-            gh1_bf = g_t_ref[c0 + 64 : c0 + 128, :] if g_layer is None else g_t_ref[g_layer, c0 + 64 : c0 + 128, :]
+            gh0_bf = (
+                g_t_ref[c0 : c0 + 64, :] if g_layer is None else g_t_ref[g_layer, c0 : c0 + 64, :]
+            )
+            gh1_bf = (
+                g_t_ref[c0 + 64 : c0 + 128, :]
+                if g_layer is None
+                else g_t_ref[g_layer, c0 + 64 : c0 + 128, :]
+            )
             for sb in range(sb_c):
                 s0 = sb * 128
                 rpa = rpa_list[sb]
-                h0 = (xin_t_buf[c0 : c0 + 64, s0 : s0 + 128] * rpa * gh0_bf.astype(jnp.float32)).astype(jnp.bfloat16)
-                h1 = (xin_t_buf[c0 + 64 : c0 + 128, s0 : s0 + 128] * rpa * gh1_bf.astype(jnp.float32)).astype(
-                    jnp.bfloat16
-                )
+                h0 = (
+                    xin_t_buf[c0 : c0 + 64, s0 : s0 + 128] * rpa * gh0_bf.astype(jnp.float32)
+                ).astype(jnp.bfloat16)
+                h1 = (
+                    xin_t_buf[c0 + 64 : c0 + 128, s0 : s0 + 128] * rpa * gh1_bf.astype(jnp.float32)
+                ).astype(jnp.bfloat16)
                 out_t_buf[row_off + s0 : row_off + s0 + 128, c0 : c0 + 128] = jnp.swapaxes(
                     jnp.concatenate([h0, h1], axis=0), 0, 1
                 )
@@ -358,7 +383,15 @@ def _swiglu_cohort(big_t_buf, act_t_buf, *, F: int, sb_c: int) -> None:
 
 
 def _attn_qkv_prep_all(
-    c: _RolloutCohort, gqt_r, gkt_r, l_loc: int, *, W: int, n_pairs: int, n_pairs_sb: int, eps: float
+    c: _RolloutCohort,
+    gqt_r,
+    gkt_r,
+    l_loc: int,
+    *,
+    W: int,
+    n_pairs: int,
+    n_pairs_sb: int,
+    eps: float,
 ) -> None:
     """VPU: QK-RMSNorm + V-pack across ALL `n_pairs` head-pairs into cohort's private `[n_slots, 256, 256]`."""
     inv64 = 1.0 / 64.0
@@ -375,9 +408,9 @@ def _attn_qkv_prep_all(
                     s_abs = s0 + sb_off
                     qh = c.big_t[c0 + r0 : c0 + r0 + 64, s_abs : s_abs + 128].astype(jnp.float32)
                     rq = lax.rsqrt(jnp.sum(_sum8(qh * qh), axis=0, keepdims=True) * inv64 + eps)
-                    c.q_mat[idx, sb_off + r0 : sb_off + r0 + 64, sb_off : sb_off + 128] = (qh * rq * gq).astype(
-                        jnp.bfloat16
-                    )
+                    c.q_mat[idx, sb_off + r0 : sb_off + r0 + 64, sb_off : sb_off + 128] = (
+                        qh * rq * gq
+                    ).astype(jnp.bfloat16)
         for hi, k_col in ((0, 0), (1, 128)):
             r0 = hi * 64
             gk = gkt_r[l_loc, c0 + r0 : c0 + r0 + 64, :].astype(jnp.float32)
@@ -386,17 +419,21 @@ def _attn_qkv_prep_all(
                 s0 = pi * 256
                 for sb_off in (0, 128):
                     s_abs = s0 + sb_off
-                    kh = c.big_t[2 * W + c0 + r0 : 2 * W + c0 + r0 + 64, s_abs : s_abs + 128].astype(jnp.float32)
+                    kh = c.big_t[
+                        2 * W + c0 + r0 : 2 * W + c0 + r0 + 64, s_abs : s_abs + 128
+                    ].astype(jnp.float32)
                     rk = lax.rsqrt(jnp.sum(_sum8(kh * kh), axis=0, keepdims=True) * inv64 + eps)
-                    c.k_mat[idx, sb_off + r0 : sb_off + r0 + 64, k_col : k_col + 128] = (kh * rk * gk).astype(
-                        jnp.bfloat16
-                    )
+                    c.k_mat[idx, sb_off + r0 : sb_off + r0 + 64, k_col : k_col + 128] = (
+                        kh * rk * gk
+                    ).astype(jnp.bfloat16)
         for pi in range(n_pairs_sb):
             idx = sb_base + pi
             s0 = pi * 256
             for sb_off in (0, 128):
                 s_abs = s0 + sb_off
-                c.v_mat[idx, sb_off : sb_off + 64, 0:128] = c.big_t[3 * W + c0 : 3 * W + c0 + 64, s_abs : s_abs + 128]
+                c.v_mat[idx, sb_off : sb_off + 64, 0:128] = c.big_t[
+                    3 * W + c0 : 3 * W + c0 + 64, s_abs : s_abs + 128
+                ]
                 c.v_mat[idx, sb_off + 64 : sb_off + 128, 128:256] = c.big_t[
                     3 * W + c0 + 64 : 3 * W + c0 + 128, s_abs : s_abs + 128
                 ]
@@ -406,7 +443,10 @@ def _attn_qkt_all(c: _RolloutCohort, *, n_slots: int) -> None:
     """MXU: all `n_slots` paired `[256, 256] @ [256, 256]` QK^T GEMMs."""
     for idx in range(n_slots):
         c.s_buf[idx, :, :] = lax.dot_general(
-            c.k_mat[idx, :, :], c.q_mat[idx, :, :], (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            c.k_mat[idx, :, :],
+            c.q_mat[idx, :, :],
+            (((0,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         )
 
 
@@ -425,20 +465,26 @@ def _attn_soft_all(c: _RolloutCohort, bht_r, l_loc: int, *, n_pairs: int, n_pair
                 (128, 0, h0),
                 (128, 128, h1),
             ):
-                st = c.s_buf[idx, h_off : h_off + 128, sb_off : sb_off + 128] * scale_log2 + bht_r[l_loc, h_idx, :, :]
+                st = (
+                    c.s_buf[idx, h_off : h_off + 128, sb_off : sb_off + 128] * scale_log2
+                    + bht_r[l_loc, h_idx, :, :]
+                )
                 mx = jnp.max(st, axis=0, keepdims=True)
                 e = jnp.exp2(st - mx)
                 sm = jnp.sum(e, axis=0, keepdims=True)
-                c.pT_buf[idx, h_off : h_off + 128, sb_off : sb_off + 128] = (e * lax.reciprocal(sm)).astype(
-                    jnp.bfloat16
-                )
+                c.pT_buf[idx, h_off : h_off + 128, sb_off : sb_off + 128] = (
+                    e * lax.reciprocal(sm)
+                ).astype(jnp.bfloat16)
 
 
 def _attn_pv_all(c: _RolloutCohort, *, n_slots: int) -> None:
     """MXU: all `n_slots` paired `[256, 256] @ [256, 256]` PV GEMMs."""
     for idx in range(n_slots):
         c.s_buf[idx, :, :] = lax.dot_general(
-            c.v_mat[idx, :, :], c.pT_buf[idx, :, :], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            c.v_mat[idx, :, :],
+            c.pT_buf[idx, :, :],
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         )
 
 
@@ -454,13 +500,18 @@ def _attn_gate_all(c: _RolloutCohort, *, W: int, n_pairs: int, n_pairs_sb: int) 
                 s_abs = s0 + sb_off
                 o0 = c.s_buf[idx, sb_off : sb_off + 64, sb_off : sb_off + 128]
                 g0 = c.big_t[W + c0 : W + c0 + 64, s_abs : s_abs + 128].astype(jnp.float32)
-                c.ag_t[c0 : c0 + 64, s_abs : s_abs + 128] = (o0 * jax.nn.sigmoid(g0)).astype(jnp.bfloat16)
+                c.ag_t[c0 : c0 + 64, s_abs : s_abs + 128] = (o0 * jax.nn.sigmoid(g0)).astype(
+                    jnp.bfloat16
+                )
                 o1 = c.s_buf[idx, sb_off + 64 : sb_off + 128, sb_off : sb_off + 128]
                 g1 = c.big_t[W + c0 + 64 : W + c0 + 128, s_abs : s_abs + 128].astype(jnp.float32)
-                c.ag_t[c0 + 64 : c0 + 128, s_abs : s_abs + 128] = (o1 * jax.nn.sigmoid(g1)).astype(jnp.bfloat16)
+                c.ag_t[c0 + 64 : c0 + 128, s_abs : s_abs + 128] = (o1 * jax.nn.sigmoid(g1)).astype(
+                    jnp.bfloat16
+                )
 
 
 # Parameterized 3x2L Rollout Stages (S0: L0..L1, S1: L2..L3, S2: L4..L5 + sub_fin)
+
 
 def _stage_rollout_2l_pallas(
     stage_idx: int,
@@ -550,12 +601,18 @@ def _stage_rollout_2l_pallas(
 
     def _mxu_wqgkv(c: _RolloutCohort, wqgkv_r, l_loc: int) -> None:
         c.big_t[0 : 4 * W, :] = lax.dot_general(
-            wqgkv_r[l_loc, :, :], c.ln_t[...], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            wqgkv_r[l_loc, :, :],
+            c.ln_t[...],
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         ).astype(jnp.bfloat16)
 
     def _mxu_wo(c: _RolloutCohort, wo_r, l_loc: int, skip_a: bool) -> None:
         proj = lax.dot_general(
-            wo_r[l_loc, :, :], c.ag_t[...], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            wo_r[l_loc, :, :],
+            c.ag_t[...],
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         )
         if skip_a:
             c.cur_t[...] = (c.cur_t[...].astype(jnp.float32) + proj).astype(jnp.bfloat16)
@@ -564,7 +621,10 @@ def _stage_rollout_2l_pallas(
 
     def _mxu_wgu(c: _RolloutCohort, wgu_r, l_loc: int) -> None:
         c.big_t[0 : 2 * F, :] = lax.dot_general(
-            wgu_r[l_loc, :, :], c.ln_t[...], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            wgu_r[l_loc, :, :],
+            c.ln_t[...],
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
         ).astype(jnp.bfloat16)
 
     def _mxu_wdn(c: _RolloutCohort, wdn_r, l_loc: int, dst_is_stage_out: bool) -> None:
@@ -572,7 +632,10 @@ def _stage_rollout_2l_pallas(
         dst[...] = (
             c.cur_t[...].astype(jnp.float32)
             + lax.dot_general(
-                wdn_r[l_loc, :, :], c.act_t[...], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+                wdn_r[l_loc, :, :],
+                c.act_t[...],
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
             )
         ).astype(jnp.bfloat16)
 
@@ -677,14 +740,22 @@ def _stage_rollout_2l_pallas(
                 _transpose_entry_cohort(x_ref, c.r_base[0], W=W, sb_c=sb_c, row_off=0)
             for slot in range(n_cache):
                 rs = _cache_rstd_vpu(
-                    c.r_base[slot], c.rstd_cache, slot, W=W, sb_c=sb_c, eps=eps, save_rstd=(stage_idx == 0 and slot == 0)
+                    c.r_base[slot],
+                    c.rstd_cache,
+                    slot,
+                    W=W,
+                    sb_c=sb_c,
+                    eps=eps,
+                    save_rstd=(stage_idx == 0 and slot == 0),
                 )
                 _cache_logits_mxu(c.r_base[slot], qar8_r, rs, c.logits_cache, slot)
             for l_loc in range(2):
                 sub_a, log_a, skip_a, use_cur_a, sub_f, log_f, dst_out = layer_cfg[l_loc]
                 _run_ar(c, use_cur_a, sub_a, log_a, qar_t_r, gpa_t_r, l_loc, c.ln_t)
                 _mxu_wqgkv(c, wqgkv_r, l_loc)
-                _attn_qkv_prep_all(c, gqt_r, gkt_r, l_loc, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps)
+                _attn_qkv_prep_all(
+                    c, gqt_r, gkt_r, l_loc, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps
+                )
                 _attn_qkt_all(c, n_slots=n_slots)
                 _attn_soft_all(c, bht_r, l_loc, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb)
                 _attn_pv_all(c, n_slots=n_slots)
@@ -704,16 +775,24 @@ def _stage_rollout_2l_pallas(
         # Prologue: interleave entry transpose + rstd/logit caching across A || B
         if stage_idx == 0:
             _transpose_entry_cohort(x_ref, ca.r_base[0], W=W, sb_c=sb_c, row_off=ca.row_off)
-            rs_a = _cache_rstd_vpu(ca.r_base[0], ca.rstd_cache, 0, W=W, sb_c=sb_c, eps=eps, save_rstd=True)
+            rs_a = _cache_rstd_vpu(
+                ca.r_base[0], ca.rstd_cache, 0, W=W, sb_c=sb_c, eps=eps, save_rstd=True
+            )
             _cache_logits_mxu(ca.r_base[0], qar8_r, rs_a, ca.logits_cache, 0)
             _transpose_entry_cohort(x_ref, cb.r_base[0], W=W, sb_c=sb_c, row_off=cb.row_off)
-            rs_b = _cache_rstd_vpu(cb.r_base[0], cb.rstd_cache, 0, W=W, sb_c=sb_c, eps=eps, save_rstd=True)
+            rs_b = _cache_rstd_vpu(
+                cb.r_base[0], cb.rstd_cache, 0, W=W, sb_c=sb_c, eps=eps, save_rstd=True
+            )
             _cache_logits_mxu(cb.r_base[0], qar8_r, rs_b, cb.logits_cache, 0)
         else:
             for slot in range(n_cache):
-                rs_a = _cache_rstd_vpu(ca.r_base[slot], None, slot, W=W, sb_c=sb_c, eps=eps, save_rstd=False)
+                rs_a = _cache_rstd_vpu(
+                    ca.r_base[slot], None, slot, W=W, sb_c=sb_c, eps=eps, save_rstd=False
+                )
                 _cache_logits_mxu(ca.r_base[slot], qar8_r, rs_a, ca.logits_cache, slot)
-                rs_b = _cache_rstd_vpu(cb.r_base[slot], None, slot, W=W, sb_c=sb_c, eps=eps, save_rstd=False)
+                rs_b = _cache_rstd_vpu(
+                    cb.r_base[slot], None, slot, W=W, sb_c=sb_c, eps=eps, save_rstd=False
+                )
                 _cache_logits_mxu(cb.r_base[slot], qar8_r, rs_b, cb.logits_cache, slot)
 
         # Layer 0 (l_loc = 0) & Layer 1 (l_loc = 1) seamlessly pipelined across A || B!
@@ -725,9 +804,13 @@ def _stage_rollout_2l_pallas(
         _mxu_wqgkv(ca, wqgkv_r, 0)
         _run_ar(cb, use_cur_a0, sub_a0, log_a0, qar_t_r, gpa_t_r, 0, cb.ln_t)
         _mxu_wqgkv(cb, wqgkv_r, 0)
-        _attn_qkv_prep_all(ca, gqt_r, gkt_r, 0, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps)
+        _attn_qkv_prep_all(
+            ca, gqt_r, gkt_r, 0, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps
+        )
         _attn_qkt_all(ca, n_slots=n_slots)
-        _attn_qkv_prep_all(cb, gqt_r, gkt_r, 0, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps)
+        _attn_qkv_prep_all(
+            cb, gqt_r, gkt_r, 0, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps
+        )
         _attn_qkt_all(cb, n_slots=n_slots)
         _attn_soft_all(ca, bht_r, 0, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb)
         _attn_pv_all(ca, n_slots=n_slots)
@@ -753,9 +836,13 @@ def _stage_rollout_2l_pallas(
         _mxu_wqgkv(ca, wqgkv_r, 1)
         _run_ar(cb, use_cur_a1, sub_a1, log_a1, qar_t_r, gpa_t_r, 1, cb.ln_t)
         _mxu_wqgkv(cb, wqgkv_r, 1)
-        _attn_qkv_prep_all(ca, gqt_r, gkt_r, 1, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps)
+        _attn_qkv_prep_all(
+            ca, gqt_r, gkt_r, 1, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps
+        )
         _attn_qkt_all(ca, n_slots=n_slots)
-        _attn_qkv_prep_all(cb, gqt_r, gkt_r, 1, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps)
+        _attn_qkv_prep_all(
+            cb, gqt_r, gkt_r, 1, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps
+        )
         _attn_qkt_all(cb, n_slots=n_slots)
         _attn_soft_all(ca, bht_r, 1, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb)
         _attn_pv_all(ca, n_slots=n_slots)
@@ -807,9 +894,17 @@ def _stage_rollout_2l_pallas(
     )
     call_args.extend(
         [
-            sw.w_qgkv_all, sw.w_o_all, sw.w_gu_all, sw.w_dn_all,
-            sw.g_pa_t_all, sw.g_q_t_all, sw.g_k_t_all, sw.g_pf_t_all,
-            sw.q_ar_t_all, sw.q_ar_16, sw.b_h_T_all,
+            sw.w_qgkv_all,
+            sw.w_o_all,
+            sw.w_gu_all,
+            sw.w_dn_all,
+            sw.g_pa_t_all,
+            sw.g_q_t_all,
+            sw.g_k_t_all,
+            sw.g_pf_t_all,
+            sw.q_ar_t_all,
+            sw.q_ar_16,
+            sw.b_h_T_all,
         ]
     )
     if stage_idx == 2:
@@ -817,10 +912,16 @@ def _stage_rollout_2l_pallas(
         call_args.append(sw.g_fin_t)
 
     if stage_idx == 0:
-        out_shape: Any = tuple(jax.ShapeDtypeStruct((n_tiles, W, m_c), jnp.bfloat16) for _ in range(2 * n_coh))
-        out_specs: Any = tuple(pl.BlockSpec((None, W, m_c), lambda i: (i, 0, 0)) for _ in range(2 * n_coh))
+        out_shape: Any = tuple(
+            jax.ShapeDtypeStruct((n_tiles, W, m_c), jnp.bfloat16) for _ in range(2 * n_coh)
+        )
+        out_specs: Any = tuple(
+            pl.BlockSpec((None, W, m_c), lambda i: (i, 0, 0)) for _ in range(2 * n_coh)
+        )
     elif stage_idx == 1:
-        out_shape = tuple(jax.ShapeDtypeStruct((n_tiles, W, m_c), jnp.bfloat16) for _ in range(n_coh))
+        out_shape = tuple(
+            jax.ShapeDtypeStruct((n_tiles, W, m_c), jnp.bfloat16) for _ in range(n_coh)
+        )
         out_specs = tuple(pl.BlockSpec((None, W, m_c), lambda i: (i, 0, 0)) for _ in range(n_coh))
     else:
         out_shape = jax.ShapeDtypeStruct((n_tiles, m_tile, W), jnp.bfloat16)
@@ -828,22 +929,22 @@ def _stage_rollout_2l_pallas(
 
     scratch_list: list[Any] = []
     for _ in range(n_coh):
-        scratch_list.append(pltpu.VMEM((W, m_c), jnp.bfloat16))         # cur_t
+        scratch_list.append(pltpu.VMEM((W, m_c), jnp.bfloat16))  # cur_t
         if stage_idx == 0:
-            scratch_list.append(pltpu.VMEM((1, 8, m_c), jnp.float32))   # rstd_cache (r0 only)
+            scratch_list.append(pltpu.VMEM((1, 8, m_c), jnp.float32))  # rstd_cache (r0 only)
         scratch_list.extend(
             [
-                pltpu.VMEM((n_cache, 8, m_c), jnp.float32),             # logits_cache
-                pltpu.VMEM((W, m_c), jnp.float32),                      # xin_t (restored!)
-                pltpu.VMEM((W, m_c), jnp.bfloat16),                     # ln_t
-                pltpu.VMEM((W, m_c), jnp.bfloat16),                     # ag_t
-                pltpu.VMEM((big_w, m_c), jnp.bfloat16),                 # big_t
-                pltpu.VMEM((F, m_c), jnp.bfloat16),                     # act_t
-                pltpu.VMEM((n_slots, 256, 256), jnp.bfloat16),          # q_mat
-                pltpu.VMEM((n_slots, 256, 256), jnp.bfloat16),          # k_mat
-                pltpu.VMEM((n_slots, 256, 256), jnp.bfloat16),          # v_mat
-                pltpu.VMEM((n_slots, 256, 256), jnp.float32),           # s_buf
-                pltpu.VMEM((n_slots, 256, 256), jnp.bfloat16),          # pT_buf
+                pltpu.VMEM((n_cache, 8, m_c), jnp.float32),  # logits_cache
+                pltpu.VMEM((W, m_c), jnp.float32),  # xin_t (restored!)
+                pltpu.VMEM((W, m_c), jnp.bfloat16),  # ln_t
+                pltpu.VMEM((W, m_c), jnp.bfloat16),  # ag_t
+                pltpu.VMEM((big_w, m_c), jnp.bfloat16),  # big_t
+                pltpu.VMEM((F, m_c), jnp.bfloat16),  # act_t
+                pltpu.VMEM((n_slots, 256, 256), jnp.bfloat16),  # q_mat
+                pltpu.VMEM((n_slots, 256, 256), jnp.bfloat16),  # k_mat
+                pltpu.VMEM((n_slots, 256, 256), jnp.bfloat16),  # v_mat
+                pltpu.VMEM((n_slots, 256, 256), jnp.float32),  # s_buf
+                pltpu.VMEM((n_slots, 256, 256), jnp.bfloat16),  # pT_buf
             ]
         )
 
@@ -884,7 +985,9 @@ def make_rollout_mega_6l_op(
         r0_sb: jax.Array,  # [n_sb, 128, W] bf16 (n_sb EVEN; >=8 unlocks Dual-512 m_tile=1024!)
     ) -> jax.Array:
         """Zero-copy `[n_sb, 128, W] -> [n_sb, 128, W]` 3x2L Dual-512 rollout."""
-        assert cfg.depth == 6 and cfg.rec_loops == 1 and cfg.enable_attn_res and cfg.enable_graph_bias
+        assert (
+            cfg.depth == 6 and cfg.rec_loops == 1 and cfg.enable_attn_res and cfg.enable_graph_bias
+        )
         n_sb_orig, sb_len, W = r0_sb.shape
         assert sb_len == 128 and n_sb_orig % 2 == 0 and W % 128 == 0
         H = cfg.heads
@@ -900,7 +1003,9 @@ def make_rollout_mega_6l_op(
             pad_sb = (8 - (n_sb_orig % 8)) % 8
             n_sb_pad = n_sb_orig + pad_sb
             if pad_sb > 0:
-                r0_bf = jnp.pad(r0_bf, ((0, pad_sb), (0, 0), (0, 0)), constant_values=jnp.bfloat16(0.0))
+                r0_bf = jnp.pad(
+                    r0_bf, ((0, pad_sb), (0, 0), (0, 0)), constant_values=jnp.bfloat16(0.0)
+                )
         else:
             dual = False
             sb_c = 4 if n_sb_orig == 4 else 2
@@ -913,34 +1018,76 @@ def make_rollout_mega_6l_op(
         x_tiled = r0_bf.reshape(n_tiles, m_tile, W)
 
         s0_out = _stage_rollout_2l_pallas(
-            0, (x_tiled,), sw, H=H, F=F, eps=eps, sb_c=sb_c, dual=dual,
-            interpret=interpret, lp_scheduler=lp_scheduler,
+            0,
+            (x_tiled,),
+            sw,
+            H=H,
+            F=F,
+            eps=eps,
+            sb_c=sb_c,
+            dual=dual,
+            interpret=interpret,
+            lp_scheduler=lp_scheduler,
         )
         if dual:
             r0_a, r0_b, r4_a, r4_b = s0_out
             r8_a, r8_b = _stage_rollout_2l_pallas(
-                1, (r0_a, r4_a, r0_b, r4_b), sw, H=H, F=F, eps=eps, sb_c=sb_c, dual=True,
-                interpret=interpret, lp_scheduler=lp_scheduler,
+                1,
+                (r0_a, r4_a, r0_b, r4_b),
+                sw,
+                H=H,
+                F=F,
+                eps=eps,
+                sb_c=sb_c,
+                dual=True,
+                interpret=interpret,
+                lp_scheduler=lp_scheduler,
             )
             y_tiled = _stage_rollout_2l_pallas(
-                2, (r0_a, r4_a, r8_a, r0_b, r4_b, r8_b), sw, H=H, F=F, eps=eps, sb_c=sb_c, dual=True,
-                interpret=interpret, lp_scheduler=lp_scheduler,
+                2,
+                (r0_a, r4_a, r8_a, r0_b, r4_b, r8_b),
+                sw,
+                H=H,
+                F=F,
+                eps=eps,
+                sb_c=sb_c,
+                dual=True,
+                interpret=interpret,
+                lp_scheduler=lp_scheduler,
             )
         else:
             r0_t, r4_t = s0_out
             (r8_t,) = _stage_rollout_2l_pallas(
-                1, (r0_t, r4_t), sw, H=H, F=F, eps=eps, sb_c=sb_c, dual=False,
-                interpret=interpret, lp_scheduler=lp_scheduler,
+                1,
+                (r0_t, r4_t),
+                sw,
+                H=H,
+                F=F,
+                eps=eps,
+                sb_c=sb_c,
+                dual=False,
+                interpret=interpret,
+                lp_scheduler=lp_scheduler,
             )
             y_tiled = _stage_rollout_2l_pallas(
-                2, (r0_t, r4_t, r8_t), sw, H=H, F=F, eps=eps, sb_c=sb_c, dual=False,
-                interpret=interpret, lp_scheduler=lp_scheduler,
+                2,
+                (r0_t, r4_t, r8_t),
+                sw,
+                H=H,
+                F=F,
+                eps=eps,
+                sb_c=sb_c,
+                dual=False,
+                interpret=interpret,
+                lp_scheduler=lp_scheduler,
             )
 
         y_sb = y_tiled.reshape(n_sb_pad, 128, W)
         return y_sb[:n_sb_orig] if pad_sb > 0 else y_sb
 
-    def _run_with_stacked(sw: StackedRolloutWeights, cfg: V72ModelConfig, res_0: jax.Array) -> jax.Array:
+    def _run_with_stacked(
+        sw: StackedRolloutWeights, cfg: V72ModelConfig, res_0: jax.Array
+    ) -> jax.Array:
         B, S, _ = res_0.shape
         assert S == 39
         align_sb = 8 if B >= 24 else (4 if B >= 12 else 2)
@@ -948,13 +1095,17 @@ def make_rollout_mega_6l_op(
         y_sb = _run_with_stacked_sb(sw, cfg, x_sb)
         return unpack_games_3_3d(y_sb, n_sb, B)
 
-    def _mega_op(params: dict[str, jax.Array], cfg: V72ModelConfig, res_0: jax.Array, _edge_idx) -> jax.Array:
+    def _mega_op(
+        params: dict[str, jax.Array], cfg: V72ModelConfig, res_0: jax.Array, _edge_idx
+    ) -> jax.Array:
         sw = params.get("_stacked_rollout_w") if isinstance(params, dict) else None
         if not isinstance(sw, StackedRolloutWeights):
             sw = pack_rollout_weights(params, cfg, e128_oh_f32, mask_128_f32)
         return _run_with_stacked(sw, cfg, res_0)
 
-    _mega_op.pack_weights = lambda params, cfg: pack_rollout_weights(params, cfg, e128_oh_f32, mask_128_f32)  # type: ignore[attr-defined]
+    _mega_op.pack_weights = lambda params, cfg: pack_rollout_weights(
+        params, cfg, e128_oh_f32, mask_128_f32
+    )  # type: ignore[attr-defined]
     _mega_op.run_prestacked = _run_with_stacked  # type: ignore[attr-defined]
     _mega_op.run_prestacked_sb = _run_with_stacked_sb  # type: ignore[attr-defined]
     return _mega_op
@@ -969,7 +1120,11 @@ def _get_cached_rollout_op(
     interpret: bool,
     lp_scheduler: bool | None,
 ):
-    et = build_edge_type_39x39() if edge_type_39 is None else np.asarray(edge_type_39, dtype=np.int32)
+    et = (
+        build_edge_type_39x39()
+        if edge_type_39 is None
+        else np.asarray(edge_type_39, dtype=np.int32)
+    )
     key = (et.tobytes(), bool(interpret), lp_scheduler)
     cached = _CACHED_ROLLOUT_OPS.get(key)
     if cached is None:
@@ -991,9 +1146,9 @@ def rollout_mega_6l_prestacked(
     """Shared pre-stacked 6-layer inference entrypoint (`[B, 39, W] -> [B, 39, W]`)."""
     if op is not None:
         return op.run_prestacked(stacked_w, cfg, res_0)
-    return _get_cached_rollout_op(edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler).run_prestacked(
-        stacked_w, cfg, res_0
-    )
+    return _get_cached_rollout_op(
+        edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler
+    ).run_prestacked(stacked_w, cfg, res_0)
 
 
 def rollout_mega_6l_prestacked_sb(
@@ -1009,9 +1164,9 @@ def rollout_mega_6l_prestacked_sb(
     """Zero-copy pre-stacked 3x2L Dual-512 rollout entrypoint (`[n_sb, 128, W] -> [n_sb, 128, W]`)."""
     if op is not None:
         return op.run_prestacked_sb(stacked_w, cfg, r0_sb)
-    return _get_cached_rollout_op(edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler).run_prestacked_sb(
-        stacked_w, cfg, r0_sb
-    )
+    return _get_cached_rollout_op(
+        edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler
+    ).run_prestacked_sb(stacked_w, cfg, r0_sb)
 
 
 __all__ = [

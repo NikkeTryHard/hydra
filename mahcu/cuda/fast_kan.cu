@@ -5,7 +5,7 @@
 #include <cuda_runtime.h>
 
 #include "fast_hand.hpp"
-#include "packet.hpp"
+#include "fast_launch.hpp"
 
 namespace mahcu::fast {
 namespace {

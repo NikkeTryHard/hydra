@@ -101,5 +101,102 @@ bool backward_bf16_encoder_fp8_layer(
 );
 
 [[nodiscard]] bool should_use_qkv_fp8(const ModelConfig& cfg, bool run_fp8) noexcept;
+void set_defer_scorer_unpack_for_capture(bool defer_unpack, bool acc_shared) noexcept;
+
+// RAII guard for CUDA stream capture + intermediate cudaGraph_t ownership.
+class StreamCaptureGuard {
+public:
+    StreamCaptureGuard(cudaStream_t stream, const char* begin_op) : stream_(stream) {
+        cuda_check(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal), begin_op);
+        capturing_ = true;
+    }
+
+    ~StreamCaptureGuard() {
+        if (capturing_) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(stream_, &abandoned);
+            if (abandoned != nullptr) {
+                (void)cudaGraphDestroy(abandoned);
+            }
+        }
+        if (graph_ != nullptr) {
+            (void)cudaGraphDestroy(graph_);
+        }
+    }
+
+    StreamCaptureGuard(const StreamCaptureGuard&) = delete;
+    StreamCaptureGuard& operator=(const StreamCaptureGuard&) = delete;
+    StreamCaptureGuard(StreamCaptureGuard&&) = delete;
+    StreamCaptureGuard& operator=(StreamCaptureGuard&&) = delete;
+
+    [[nodiscard]] cudaGraph_t end(const char* end_op) {
+        capturing_ = false;
+        cuda_check(cudaStreamEndCapture(stream_, &graph_), end_op);
+        return graph_;
+    }
+
+private:
+    cudaStream_t stream_ = nullptr;
+    cudaGraph_t graph_ = nullptr;
+    bool capturing_ = false;
+};
+
+struct WsCaptureGuard {
+    PolicyTrainWorkspace& ws;
+
+    WsCaptureGuard(
+        PolicyTrainWorkspace& w,
+        CublasLtContext* aux,
+        bool overwrite_c0,
+        bool defer_unpack,
+        bool acc_shared,
+        const float* anchor_kl_ptr
+    )
+        : ws(w) {
+        ws.cublas_aux_ptr = aux;
+        ws.overwrite_enc_dw_on_c0 = overwrite_c0;
+        ws.d_anchor_kl_coef_ptr = anchor_kl_ptr;
+        set_defer_scorer_unpack_for_capture(defer_unpack, acc_shared);
+    }
+
+    ~WsCaptureGuard() {
+        ws.cublas_aux_ptr = nullptr;
+        ws.overwrite_enc_dw_on_c0 = false;
+        ws.d_anchor_kl_coef_ptr = nullptr;
+        set_defer_scorer_unpack_for_capture(false, false);
+    }
+
+    WsCaptureGuard(const WsCaptureGuard&) = delete;
+    WsCaptureGuard& operator=(const WsCaptureGuard&) = delete;
+    WsCaptureGuard(WsCaptureGuard&&) = delete;
+    WsCaptureGuard& operator=(WsCaptureGuard&&) = delete;
+};
+
+inline void destroy_policy_trainer_handles(
+    cudaStream_t& aux_stream,
+    cudaEvent_t& ev_fork,
+    cudaEvent_t& ev_join,
+    cudaEvent_t (&ev_res_done_g4)[2],
+    cudaEvent_t (&ev_a_done_g4)[2],
+    cudaEvent_t& ev_dz_done_g4
+) noexcept {
+    auto destroy_ev = [](cudaEvent_t& ev) noexcept {
+        if (ev != nullptr) {
+            (void)cudaEventDestroy(ev);
+            ev = nullptr;
+        }
+    };
+    destroy_ev(ev_dz_done_g4);
+    for (int i = 0; i < 2; ++i) {
+        destroy_ev(ev_a_done_g4[i]);
+        destroy_ev(ev_res_done_g4[i]);
+    }
+    destroy_ev(ev_join);
+    destroy_ev(ev_fork);
+    if (aux_stream != nullptr) {
+        (void)cudaStreamDestroy(aux_stream);
+        aux_stream = nullptr;
+    }
+}
 
 }  // namespace hydra3::detail

@@ -44,6 +44,33 @@ struct V71BwdLinearArgs {
     bool dy_already_bf16 = false;
 };
 
+struct V71TrainerFwdEncCtx {
+    CublasLtContext* cublas = nullptr;
+    const V71PolicyParams* params = nullptr;
+    V71TrainWorkspace* ws = nullptr;
+    cudaStream_t stream = nullptr;
+    cudaStream_t aux_stream = nullptr;
+    const cudaEvent_t* ev_dy_ready = nullptr;
+    const cudaEvent_t* ev_dw_free = nullptr;
+};
+
+struct V71TrainerLinFwdArgs {
+    CublasLtContext* cublas = nullptr;
+    const V71PolicyParams* params = nullptr;
+    bool precast = false;
+    bool h100_tf32 = false;
+    bool h100_fp32 = false;
+    PrecisionMode mode = PrecisionMode::Fp32;
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    const float* x = nullptr;
+    __nv_bfloat16* x_bf16 = nullptr;
+    int w_id = -1;
+    int b_id = -1;
+    float* y = nullptr;
+};
+
 struct V71EncBwdW3Ctx {
     CublasLtContext* cublas = nullptr;
     CublasLtContext* aux_cublas = nullptr;
@@ -79,8 +106,10 @@ void v71_add_roles_f32(
 void v71_add_inplace_f32(float* dst, const float* src, std::size_t numel, cudaStream_t s);
 void v71_linear_fwd(const V71LinearFwdArgs& a, cudaStream_t s);
 
-// Trainer forward helpers (defined in v71_trainer_fwd.cu)
+// Trainer forward helpers (defined in trainer_fwd.cu and trainer_fwd_enc.cu)
 void v71_linear_fwd_precast_bf16(const V71LinearFwdArgs& a, cudaStream_t s);
+void v71_trainer_lin_fwd(const V71TrainerLinFwdArgs& a, cudaStream_t s);
+void v71_trainer_forward_encoder(const V71TrainerFwdEncCtx& ctx, const V71ForwardInputs& in);
 void v71_pin_h100_l2_window(
     cudaStream_t stream,
     void* base_ptr,
@@ -127,7 +156,7 @@ void v71_roles_bwd_accum(
     cudaStream_t s
 );
 
-// Trainer loop linear backward & G4 encoder backward helpers (defined in v71_trainer_loop.cu)
+// Trainer loop linear backward & G4 encoder backward helpers (trainer_loop.cu, trainer_loop_bwd.cu)
 void v71_linear_bwd_dx(const V71BwdLinearArgs& a, cudaStream_t s);
 void v71_linear_bwd_dw(const V71BwdLinearArgs& a, cudaStream_t s);
 void v71_backward_encoder_w3_g4_range(

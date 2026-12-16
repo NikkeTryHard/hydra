@@ -14,6 +14,7 @@ hydra3_cpp/cuda/core/scorer_edit_fwd.cu
 hydra3_cpp/cuda/core/scorer_tables.cu
 hydra3_cpp/cuda/core/scorer_tables_bwd.cu
 hydra3_cpp/cuda/detail/ln_common.cuh
+hydra3_cpp/cuda/detail/v7_common.cuh
 hydra3_cpp/cuda/legacy/embed_ln_bf16.cu
 hydra3_cpp/cuda/legacy/ln_fwd_fp32.cu
 hydra3_cpp/cuda/legacy/mxfp8_add_ln.cu
@@ -26,7 +27,6 @@ hydra3_cpp/cuda/runtime/train_loss_opt.cu
 hydra3_cpp/cuda/runtime/train_opt.cu
 hydra3_cpp/cuda/runtime/trainer_bf16_bwd_scorer.cu
 hydra3_cpp/cuda/runtime/trainer_bf16_fwd.cu
-hydra3_cpp/cuda/runtime/trainer_loop.cu
 hydra3_cpp/cuda/runtime/v7_rl_diag.cu
 hydra3_cpp/cuda/runtime/v7_rl_ops.cu
 hydra3_cpp/cuda/v7/ln_bwd_aux.cu

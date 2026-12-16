@@ -16,13 +16,12 @@ from __future__ import annotations
 from typing import Any, NamedTuple
 
 import jax
-from jax import lax
-from jax.experimental.layout import Format, Layout
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
+from jax.experimental.layout import Format, Layout
 
 from .config import PRIV_EXTRA_COLS, PUBLIC_WIRE_WIDTH, SEQ_LEN
-
 
 _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
 _SLAB_UPDATE_JIT_CACHE: dict[Any, Any] = {}
@@ -110,23 +109,22 @@ def _tv_ring_update_chunk_jit(
         chunk_raw[6],
     )
     return tuple(
-        lax.dynamic_update_slice_in_dim(r, c, start_idx, axis=0)
-        for r, c in zip(ring, c_items)
+        lax.dynamic_update_slice_in_dim(r, c, start_idx, axis=0) for r, c in zip(ring, c_items)
     )
 
 
 class CriticReplayGroup(NamedTuple):
     """Compact critic-only microbatch group kept resident in TPU HBM."""
 
-    tok_pub_bf16: jax.Array      # [B_micro, 39, 112] bf16
-    priv_extra_bf16: jax.Array   # [B_micro, 39, 16] bf16
-    events_u32: jax.Array        # [B_micro, 72] u32
-    event_lens: jax.Array        # [B_micro] i32
-    chosen_desc_i8: jax.Array    # [B_micro, 16] i8
-    returns: jax.Array           # [B_micro] f32
-    rank4_soft_tgt: jax.Array    # [B_micro, 4, 4] f32
-    hlgauss_tgt: jax.Array       # [B_micro] f32
-    hlgauss_mask: jax.Array      # [B_micro] f32
+    tok_pub_bf16: jax.Array  # [B_micro, 39, 112] bf16
+    priv_extra_bf16: jax.Array  # [B_micro, 39, 16] bf16
+    events_u32: jax.Array  # [B_micro, 72] u32
+    event_lens: jax.Array  # [B_micro] i32
+    chosen_desc_i8: jax.Array  # [B_micro, 16] i8
+    returns: jax.Array  # [B_micro] f32
+    rank4_soft_tgt: jax.Array  # [B_micro, 4, 4] f32
+    hlgauss_tgt: jax.Array  # [B_micro] f32
+    hlgauss_mask: jax.Array  # [B_micro] f32
 
 
 class CriticReplayRing:
@@ -222,7 +220,9 @@ class ContiguousCriticReplayRing:
         )
         if self._slab is None or self._device != device:
             total = self.max_gens * G
-            bytes_per_gen = sum(int(x.size) * int(x.dtype.itemsize) for x in jax.tree.leaves(gen_slab))
+            bytes_per_gen = sum(
+                int(x.size) * int(x.dtype.itemsize) for x in jax.tree.leaves(gen_slab)
+            )
             est_bytes = bytes_per_gen * self.max_gens
             if est_bytes > self.max_hbm_bytes:
                 raise MemoryError(
@@ -238,12 +238,16 @@ class ContiguousCriticReplayRing:
                 return jax.tree.map(
                     lambda sd: jnp.zeros(sd[0], dtype=sd[1]),
                     leaf_specs,
-                    is_leaf=lambda v: isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], tuple),
+                    is_leaf=lambda v: (
+                        isinstance(v, tuple) and len(v) == 2 and isinstance(v[0], tuple)
+                    ),
                 )
 
             self._slab = _alloc_slab_jit()
             self._device = device
-            self._slot_starts_d = [jax.device_put(np.int32(s * G), device) for s in range(self.max_gens)]
+            self._slot_starts_d = [
+                jax.device_put(np.int32(s * G), device) for s in range(self.max_gens)
+            ]
             self._num_gens = 0
             self._write_idx = 0
             self._allocated_bytes = est_bytes
@@ -386,7 +390,9 @@ class TerminalVerifiedRing:
         self._sync_chunk: int = min(512, self.cap)
         self._sync_full_count: int = 0
         self._sync_delta_chunks: int = 0
-        self._heldout_masks: list[np.ndarray] = [self._build_heldout_mask_cohort(c) for c in range(self.C)]
+        self._heldout_masks: list[np.ndarray] = [
+            self._build_heldout_mask_cohort(c) for c in range(self.C)
+        ]
 
     @property
     def p_valid(self) -> np.ndarray:
@@ -441,9 +447,9 @@ class TerminalVerifiedRing:
     def select_capture_indices(
         self,
         cohort: int,
-        legal_counts: np.ndarray,     # [Bc]
-        call_opp: np.ndarray,         # [Bc] u8
-        riichi_opp: np.ndarray,       # [Bc] u8
+        legal_counts: np.ndarray,  # [Bc]
+        call_opp: np.ndarray,  # [Bc] u8
+        riichi_opp: np.ndarray,  # [Bc] u8
     ) -> np.ndarray:
         """Fast O(Bc) horizon-independent stratified Bernoulli draw returning taken lane indices."""
         active = legal_counts >= 2
@@ -462,13 +468,13 @@ class TerminalVerifiedRing:
     def store_captured_rows(
         self,
         cohort: int,
-        idx: np.ndarray,              # [n_take] i32
-        tok_sub: np.ndarray,          # [n_take, 39, 112] u16
-        priv_sub: np.ndarray,         # [n_take, 39, 16] u16
-        ev_sub: np.ndarray,           # [n_take, 72] u32
-        el_sub: np.ndarray,           # [n_take] i32
-        ch_desc_sub: np.ndarray,      # [n_take, 16] i8
-        seat_sub: np.ndarray,         # [n_take] i8/i32
+        idx: np.ndarray,  # [n_take] i32
+        tok_sub: np.ndarray,  # [n_take, 39, 112] u16
+        priv_sub: np.ndarray,  # [n_take, 39, 16] u16
+        ev_sub: np.ndarray,  # [n_take, 72] u32
+        el_sub: np.ndarray,  # [n_take] i32
+        ch_desc_sub: np.ndarray,  # [n_take, 16] i8
+        seat_sub: np.ndarray,  # [n_take] i8/i32
     ) -> None:
         """Insert pre-sliced rows into flat pending pool (safe to run on dedicated FIFO worker thread)."""
         n_take = int(idx.size)
@@ -494,15 +500,15 @@ class TerminalVerifiedRing:
     def capture_step(
         self,
         cohort: int,
-        tok_pub_u16: np.ndarray,      # [Bc, 39, 112]
-        priv_extra_u16: np.ndarray,   # [Bc, 39, 16]
-        events_u32: np.ndarray,       # [Bc, 72]
-        event_lens: np.ndarray,       # [Bc]
-        chosen_desc_i8: np.ndarray,   # [Bc, 16]
-        actor_seat: np.ndarray,       # [Bc]
-        legal_counts: np.ndarray,     # [Bc]
-        call_opp: np.ndarray,         # [Bc] u8
-        riichi_opp: np.ndarray,       # [Bc] u8
+        tok_pub_u16: np.ndarray,  # [Bc, 39, 112]
+        priv_extra_u16: np.ndarray,  # [Bc, 39, 16]
+        events_u32: np.ndarray,  # [Bc, 72]
+        event_lens: np.ndarray,  # [Bc]
+        chosen_desc_i8: np.ndarray,  # [Bc, 16]
+        actor_seat: np.ndarray,  # [Bc]
+        legal_counts: np.ndarray,  # [Bc]
+        call_opp: np.ndarray,  # [Bc] u8
+        riichi_opp: np.ndarray,  # [Bc] u8
     ) -> None:
         """Horizon-independent stratified Bernoulli capture into zero-cap flat pending pool."""
         idx = self.select_capture_indices(cohort, legal_counts, call_opp, riichi_opp)
@@ -620,10 +626,18 @@ class TerminalVerifiedRing:
             hs_arr = np.asarray(ho_slots, dtype=np.int32)
             hr_arr = ranks_done[np.asarray(ho_rank_idx, dtype=np.int32)]
             self.u_ptr, self.u_fill, n_u = self._write_ring_batch(
-                hs_arr, hr_arr,
-                self.u_tok_pub, self.u_priv_ex, self.u_events, self.u_ev_lens,
-                self.u_ch_desc, self.u_ret, self.u_rk4,
-                self.u_ptr, self.u_fill, self.unif_cap,
+                hs_arr,
+                hr_arr,
+                self.u_tok_pub,
+                self.u_priv_ex,
+                self.u_events,
+                self.u_ev_lens,
+                self.u_ch_desc,
+                self.u_ret,
+                self.u_rk4,
+                self.u_ptr,
+                self.u_fill,
+                self.unif_cap,
             )
             self.u_committed_total += n_u
             committed += n_u
@@ -633,10 +647,18 @@ class TerminalVerifiedRing:
             tr_arr = ranks_done[np.asarray(tr_rank_idx, dtype=np.int32)]
             wp_before = self.v_ptr
             self.v_ptr, self.v_fill, n_v = self._write_ring_batch(
-                ts_arr, tr_arr,
-                self.v_tok_pub, self.v_priv_ex, self.v_events, self.v_ev_lens,
-                self.v_ch_desc, self.v_ret, self.v_rk4,
-                self.v_ptr, self.v_fill, self.cap,
+                ts_arr,
+                tr_arr,
+                self.v_tok_pub,
+                self.v_priv_ex,
+                self.v_events,
+                self.v_ev_lens,
+                self.v_ch_desc,
+                self.v_ret,
+                self.v_rk4,
+                self.v_ptr,
+                self.v_fill,
+                self.cap,
             )
             if self._v_dirty_count == 0:
                 self._v_dirty_start = wp_before
@@ -674,7 +696,15 @@ class TerminalVerifiedRing:
             u_ret=self.u_ret[:uf],
             u_rk4=self.u_rk4[:uf],
             meta=np.array(
-                [self.v_fill, self.v_ptr, self.v_committed_total, self.u_fill, self.u_ptr, self.u_committed_total, self.verified_total],
+                [
+                    self.v_fill,
+                    self.v_ptr,
+                    self.v_committed_total,
+                    self.u_fill,
+                    self.u_ptr,
+                    self.u_committed_total,
+                    self.verified_total,
+                ],
                 dtype=np.int64,
             ),
         )
@@ -861,24 +891,45 @@ class TerminalVerifiedRing:
     def sample_train_batch(self, batch_size: int, device: jax.Device):
         idx = self.rng.integers(0, self.v_fill, size=batch_size)
         return self._put_indices(
-            idx, self.v_tok_pub, self.v_priv_ex, self.v_events, self.v_ev_lens,
-            self.v_ch_desc, self.v_ret, self.v_rk4, device,
+            idx,
+            self.v_tok_pub,
+            self.v_priv_ex,
+            self.v_events,
+            self.v_ev_lens,
+            self.v_ch_desc,
+            self.v_ret,
+            self.v_rk4,
+            device,
         )
 
     def sample_train_batch_split(self, batch_size: int, device: jax.Device):
         """Sample split-stem (tok_pub_bf16, priv_ex_bf16, ...) training batch with zero concat."""
         idx = self.rng.integers(0, self.v_fill, size=batch_size)
         return self._put_indices_split(
-            idx, self.v_tok_pub, self.v_priv_ex, self.v_events, self.v_ev_lens,
-            self.v_ch_desc, self.v_ret, self.v_rk4, device,
+            idx,
+            self.v_tok_pub,
+            self.v_priv_ex,
+            self.v_events,
+            self.v_ev_lens,
+            self.v_ch_desc,
+            self.v_ret,
+            self.v_rk4,
+            device,
         )
 
     def sample_uniform_eval_batch(self, batch_size: int, device: jax.Device):
         replace = self.u_fill < batch_size
         idx = self.rng.choice(self.u_fill, size=batch_size, replace=replace)
         return self._put_indices(
-            idx, self.u_tok_pub, self.u_priv_ex, self.u_events, self.u_ev_lens,
-            self.u_ch_desc, self.u_ret, self.u_rk4, device,
+            idx,
+            self.u_tok_pub,
+            self.u_priv_ex,
+            self.u_events,
+            self.u_ev_lens,
+            self.u_ch_desc,
+            self.u_ret,
+            self.u_rk4,
+            device,
         )
 
     def sample_uniform_eval_batch_split(self, batch_size: int, device: jax.Device):
@@ -886,6 +937,13 @@ class TerminalVerifiedRing:
         replace = self.u_fill < batch_size
         idx = self.rng.choice(self.u_fill, size=batch_size, replace=replace)
         return self._put_indices_split(
-            idx, self.u_tok_pub, self.u_priv_ex, self.u_events, self.u_ev_lens,
-            self.u_ch_desc, self.u_ret, self.u_rk4, device,
+            idx,
+            self.u_tok_pub,
+            self.u_priv_ex,
+            self.u_events,
+            self.u_ev_lens,
+            self.u_ch_desc,
+            self.u_ret,
+            self.u_rk4,
+            device,
         )

@@ -12,6 +12,7 @@
 #include "hydra3/g4_profile.hpp"
 #include "hydra3/kernels.cuh"
 #include "hydra3/kernels/g4/attn_bwd_g4.cuh"
+#include "hydra3/kernels/mxfp8_ffn_sm120a.cuh"
 
 namespace hydra3::kernels {
 
@@ -783,6 +784,9 @@ void launch_attn_bwd_qkv_fp8_e4m3_g1_to_fp8_e5m2(
 ) {
     if (batch <= 0) {
         return;
+    }
+    if (!sm120a_ffn_fused_available()) {
+        throw std::runtime_error("FP8 QKV attention backward requires sm_120a");
     }
     const unsigned int grid = static_cast<unsigned int>(batch * heads);
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));

@@ -343,6 +343,12 @@ struct CublasLtContext::Impl {
         detail::CachedPlan& out,
         cudaStream_t stream
     );
+    bool try_build_effective_plan(
+        const GemmKey& key,
+        std::int32_t sm_count_target,
+        detail::CachedPlan& out,
+        cudaStream_t stream
+    );
     detail::CachedPlan& get_or_prepare(const GemmKey& key, cudaStream_t stream);
 };
 

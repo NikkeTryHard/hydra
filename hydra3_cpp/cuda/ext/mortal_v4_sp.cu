@@ -2380,6 +2380,10 @@ struct MortalSpWorkspace {
     bool is_hopper = false;
     int max_b = 0;
 
+    MortalSpWorkspace() = default;
+    MortalSpWorkspace(const MortalSpWorkspace&) = delete;
+    MortalSpWorkspace& operator=(const MortalSpWorkspace&) = delete;
+
     void allocate(int max_batch) {
         if (max_batch <= 0 || max_batch > 65535) {
             throw std::invalid_argument(

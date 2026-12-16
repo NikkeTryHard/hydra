@@ -1,10 +1,17 @@
 // Cache table loading and the derived one-byte suit flags.
 #include "mahcu/tables.hpp"
 
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "mahcu/common.hpp"
@@ -96,34 +103,154 @@ bool pack_shanten(const std::vector<u32>& raw, std::vector<u32>& packed) {
     return true;
 }
 
+struct FileStamp {
+    std::uintmax_t size = 0U;
+    std::int64_t mtime_ns = 0;
+
+    bool operator==(const FileStamp&) const noexcept = default;
+};
+
+struct CachedTables {
+    std::array<FileStamp, 3U> stamps{};
+    std::vector<u32> hand;
+    std::vector<u32> yaku;
+    std::vector<u32> shanten;
+    std::vector<u8> suit_flags;
+};
+
+struct TableHostCache {
+    std::mutex mu;
+    std::unordered_map<std::string, std::shared_ptr<const CachedTables>> entries;
+};
+
+TableHostCache& host_table_cache() {
+    static TableHostCache cache;
+    return cache;
+}
+
+bool stat_file_stamp(const std::string& path, FileStamp& out) noexcept {
+    std::error_code ec;
+    const std::uintmax_t sz = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return false;
+    }
+    const auto mt = std::filesystem::last_write_time(path, ec);
+    if (ec) {
+        return false;
+    }
+    out.size = sz;
+    out.mtime_ns = static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(mt.time_since_epoch()).count()
+    );
+    return true;
+}
+
+bool probe_table_stamps(
+    const std::string& hand_path,
+    const std::string& yaku_path,
+    const std::string& shanten_path,
+    std::array<FileStamp, 3U>& out
+) noexcept {
+    return stat_file_stamp(hand_path, out[0]) && stat_file_stamp(yaku_path, out[1]) &&
+        stat_file_stamp(shanten_path, out[2]);
+}
+
+std::string canonical_dir_key(const std::string& directory) {
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(directory, ec);
+    return ec ? directory : canon.string();
+}
+
+void bind_table_view(TableSet& set) noexcept {
+    set.view.hand_bits = set.hand.data();
+    set.view.suit_flags = set.suit_flags.data();
+    set.view.yaku = set.yaku.data();
+    set.view.shanten = set.shanten.data();
+}
+
+void invalidate_cache_key(const std::string& dir_key) {
+    auto& cache = host_table_cache();
+    std::scoped_lock lk(cache.mu);
+    cache.entries.erase(dir_key);
+}
+
 }  // namespace
 
 bool load_tables(const std::string& directory, TableSet& set, std::string& error) {
     const std::string hand_path = directory + "/hand_cache.bin";
     const std::string yaku_path = directory + "/yaku_cache.bin";
     const std::string shanten_path = directory + "/shanten_cache.bin";
+
+    std::array<FileStamp, 3U> cur_stamps{};
+    const bool stamps_ok = probe_table_stamps(hand_path, yaku_path, shanten_path, cur_stamps);
+    const std::string dir_key = canonical_dir_key(directory);
+
+    if (stamps_ok) {
+        std::shared_ptr<const CachedTables> hit;
+        {
+            auto& cache = host_table_cache();
+            std::scoped_lock lk(cache.mu);
+            const auto it = cache.entries.find(dir_key);
+            if (it != cache.entries.end() && it->second != nullptr &&
+                it->second->stamps == cur_stamps) {
+                hit = it->second;
+            }
+        }
+        if (hit != nullptr) {
+            set.hand = hit->hand;
+            set.yaku = hit->yaku;
+            set.shanten = hit->shanten;
+            set.suit_flags = hit->suit_flags;
+            bind_table_view(set);
+            return true;
+        }
+    } else {
+        invalidate_cache_key(dir_key);
+    }
+
     if (!read_binary(hand_path, 61036, set.hand)) {
+        invalidate_cache_key(dir_key);
         error = "cannot read " + hand_path;
         return false;
     }
     if (!read_binary(yaku_path, kSuitCodeCount * 3, set.yaku)) {
+        invalidate_cache_key(dir_key);
         error = "cannot read " + yaku_path;
         return false;
     }
     std::vector<u32> raw_shanten;
     if (!read_binary(shanten_path, kShantenRowCount * 9, raw_shanten)) {
+        invalidate_cache_key(dir_key);
         error = "cannot read " + shanten_path;
         return false;
     }
     if (!pack_shanten(raw_shanten, set.shanten)) {
+        invalidate_cache_key(dir_key);
         error = "shanten table value exceeds 2-bit packing range";
         return false;
     }
     derive_suit_flags(set.hand, set.suit_flags);
-    set.view.hand_bits = set.hand.data();
-    set.view.suit_flags = set.suit_flags.data();
-    set.view.yaku = set.yaku.data();
-    set.view.shanten = set.shanten.data();
+    bind_table_view(set);
+
+    if (stamps_ok) {
+        std::array<FileStamp, 3U> post_stamps{};
+        if (probe_table_stamps(hand_path, yaku_path, shanten_path, post_stamps) &&
+            post_stamps == cur_stamps) {
+            auto entry = std::make_shared<CachedTables>();
+            entry->stamps = cur_stamps;
+            entry->hand = set.hand;
+            entry->yaku = set.yaku;
+            entry->shanten = set.shanten;
+            entry->suit_flags = set.suit_flags;
+            auto& cache = host_table_cache();
+            std::scoped_lock lk(cache.mu);
+            constexpr std::size_t kMaxCachedDirs = 4U;
+            if (cache.entries.size() >= kMaxCachedDirs && !cache.entries.contains(dir_key)) {
+                cache.entries.clear();
+            }
+            cache.entries[dir_key] = std::move(entry);
+        }
+    }
     return true;
 }
 

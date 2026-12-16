@@ -196,13 +196,9 @@ def engine_info() -> dict:
     repo_root = run_quiet(["git", "rev-parse", "--show-toplevel"], cwd=MAHJAX_ROOT)
     if repo_root:
         rel = os.path.relpath(MAHJAX_ROOT, repo_root)
-        dirty = run_quiet(
-            ["git", "status", "--porcelain", "--", rel], cwd=pathlib.Path(repo_root)
-        )
+        dirty = run_quiet(["git", "status", "--porcelain", "--", rel], cwd=pathlib.Path(repo_root))
         remote = run_quiet(["git", "remote", "get-url", "origin"], cwd=pathlib.Path(repo_root))
-        tag = run_quiet(
-            ["git", "describe", "--tags", "--exact-match"], cwd=pathlib.Path(repo_root)
-        )
+        tag = run_quiet(["git", "describe", "--tags", "--exact-match"], cwd=pathlib.Path(repo_root))
     else:
         rel = None
         dirty = None
@@ -263,7 +259,7 @@ def make_consumer(variant: str):
         return consume
 
     if variant == "packet":
-        tests_dir = str(Path(__file__).resolve().parents[1] / "tests")
+        tests_dir = str(pathlib.Path(__file__).resolve().parents[1] / "tests")
         if tests_dir not in sys.path:
             sys.path.insert(0, tests_dir)
         from mahjax_actions import action_descriptors
@@ -300,16 +296,10 @@ def make_lane_fn(variant: str, decisions: int, pool_size: int):
             completed = completed + jnp.where(done, since + 1, 0).astype(jnp.int32)
             resets = resets + done.astype(jnp.int32)
             since = jnp.where(done, jnp.int32(0), since + 1).astype(jnp.int32)
-            pool_index = jnp.where(
-                done, (pool_index + 1) % pool_size, pool_index
-            ).astype(jnp.int32)
-            fresh = jax.tree_util.tree_map(
-                lambda leaf: jnp.take(leaf, pool_index, axis=0), pool
-            )
+            pool_index = jnp.where(done, (pool_index + 1) % pool_size, pool_index).astype(jnp.int32)
+            fresh = jax.tree_util.tree_map(lambda leaf: jnp.take(leaf, pool_index, axis=0), pool)
             state = jax.tree_util.tree_map(
-                lambda stepped_leaf, fresh_leaf: jnp.where(
-                    done, fresh_leaf, stepped_leaf
-                ),
+                lambda stepped_leaf, fresh_leaf: jnp.where(done, fresh_leaf, stepped_leaf),
                 stepped,
                 fresh,
             )
@@ -499,8 +489,7 @@ def main() -> int:
     idle, holders = wait_for_idle_gpu(args.idle_wait)
     if not idle:
         print(
-            "error: refusing to measure, other GPU compute processes are running: "
-            f"{holders}",
+            f"error: refusing to measure, other GPU compute processes are running: {holders}",
             file=sys.stderr,
         )
         return 3
@@ -568,7 +557,7 @@ def main() -> int:
 
     payload = {
         "format": "hydra3.mahjax-simulator-benchmark.v1",
-        "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "created_utc": datetime.datetime.now(datetime.UTC).isoformat(),
         "device": device,
         "driver": device["driver"],
         "gpu_exclusive": {
@@ -631,21 +620,31 @@ def main() -> int:
             "exact_command": " ".join([sys.executable, *sys.argv]),
         },
         "notes": [
-            "One decision is one action in every lane, i.e. one lockstep batched "
-            "env.step. steps/s is that lockstep iteration rate; decisions/s = "
-            "lanes * steps/s.",
-            "The observe and packet variants add a scalar reduction of their "
-            "outputs. The reduction keeps the work live; it is an artifact of "
-            "the harness, not part of env.step, and is included in those rows.",
-            "The deterministic policy never declares riichi (action 72 loses to "
-            "every hand-discard index) but claims and wins whenever offered, so "
-            "the measured decisions/hanchan belongs to this policy, not to a "
-            "trained actor.",
-            "The pre-dealt restart bank avoids paying env.init inside the timed "
-            "loop; the resulting per-step gather/select is included in every "
-            "variant and is the same across lane counts.",
-            "State buffers are carried by lax.scan and not donated; no host "
-            "synchronisation or transfer happens inside a timed run.",
+            (
+                "One decision is one action in every lane, i.e. one lockstep batched "
+                "env.step. steps/s is that lockstep iteration rate; decisions/s = "
+                "lanes * steps/s."
+            ),
+            (
+                "The observe and packet variants add a scalar reduction of their "
+                "outputs. The reduction keeps the work live; it is an artifact of "
+                "the harness, not part of env.step, and is included in those rows."
+            ),
+            (
+                "The deterministic policy never declares riichi (action 72 loses to "
+                "every hand-discard index) but claims and wins whenever offered, so "
+                "the measured decisions/hanchan belongs to this policy, not to a "
+                "trained actor."
+            ),
+            (
+                "The pre-dealt restart bank avoids paying env.init inside the timed "
+                "loop; the resulting per-step gather/select is included in every "
+                "variant and is the same across lane counts."
+            ),
+            (
+                "State buffers are carried by lax.scan and not donated; no host "
+                "synchronisation or transfer happens inside a timed run."
+            ),
         ],
         "results": results,
     }

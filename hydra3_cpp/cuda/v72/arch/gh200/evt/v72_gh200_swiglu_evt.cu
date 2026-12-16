@@ -391,10 +391,8 @@ template <class Gemm>
     }
 }
 
-// ============================================================================
 // P5.1 Step 1: Up GEMM = up[M, F] = bf16_rn(X[M, W] @ W_up[F, W]^T)
 // Writes directly to gate_up[:, F:] (stride 2*F) in training or up_scratch (stride F) in eval.
-// ============================================================================
 template <class TileShape, class ClusterShape, class KernelSchedule, class EpilogueSchedule>
 struct UpGemmKernel {
     using ElementA = cutlass::bfloat16_t;
@@ -494,11 +492,9 @@ struct UpGemmKernel {
     }
 };
 
-// ============================================================================
 // P5.1 Step 2: Gate + SwiGLU EVT = gate = bf16_rn(X @ W_gate^T),
 //              [optional Sm90AuxStore -> gate_up[:, :F]],
 //              act = bf16_rn(silu(gate) * up) [C TMA-loaded from up]
-// ============================================================================
 template <class TileShape, class ClusterShape, class KernelSchedule, class EpilogueSchedule>
 struct GateSwigluFwdEvtKernel {
     using ElementA = cutlass::bfloat16_t;
@@ -638,14 +634,12 @@ struct GateSwigluFwdEvtKernel {
     }
 };
 
-// ============================================================================
 // P5.2 Backward: W_down dX + SwiGLU Backward DAG EVT (100% eliminates d_act HBM & v72_swiglu_bwd!)
 //   d_act  = d_out[M, W] @ W_down[W, F]          (FP32 acc, stays in registers)
 //   gate   = C TMA-load from gate_up[:, :F]      (stride 2*F)
 //   up     = AuxLoad TMA from gate_up[:, F:]     (stride 2*F)
 //   d_up   = AuxStore TMA to d_gate_up[:, F:]    (stride 2*F) = bf16_rn(d_act * gate * sig(gate))
 //   d_gate = D TMA-store to d_gate_up[:, :F]     (stride 2*F) = bf16_rn(d_act * up * dsilu(gate))
-// ============================================================================
 template <class TileShape, class ClusterShape, class KernelSchedule, class EpilogueSchedule>
 struct WdownDxSwigluBwdEvtKernel {
     using ElementA = cutlass::bfloat16_t;

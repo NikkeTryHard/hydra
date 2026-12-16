@@ -355,8 +355,9 @@ void run_eval_side_graphed(
     int a_buck,
     cudaStream_t stream
 ) {
-    const std::uint64_t key = (side.is_ref ? (std::uint64_t{1} << 40U) : std::uint64_t{0}) |
-        (static_cast<std::uint64_t>(b_buck) << 20U) | static_cast<std::uint64_t>(a_buck);
+    const std::uint64_t key = (side.is_ref ? (std::uint64_t{1} << 63U) : std::uint64_t{0}) |
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(b_buck)) << 32U) |
+        static_cast<std::uint64_t>(static_cast<std::uint32_t>(a_buck));
     cudaGraphExec_t exec = nullptr;
     for (const auto& kv : cache.side_execs) {
         if (kv.first == key) {

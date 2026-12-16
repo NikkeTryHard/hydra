@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "host_util.hpp"
 #include "hydra3/build_info.hpp"
 #include "hydra3/checkpoint.hpp"
 #include "hydra3/io_safetensors.hpp"
@@ -92,7 +93,7 @@ public:
         const std::string token(s_.substr(start, pos_ - start));
         char* end = nullptr;
         const double val = std::strtod(token.c_str(), &end);
-        if (end == token.c_str() || !std::isfinite(val)) {
+        if (end == token.c_str() || *end != '\0' || !std::isfinite(val)) {
             throw std::runtime_error("invalid number in metadata JSON: " + token);
         }
         return val;
@@ -250,26 +251,6 @@ void parse_opt_json(std::string_view json, CheckpointMeta& meta) {
         );
     }
     return v;
-}
-
-[[nodiscard]] std::string json_quote_sv(std::string_view s) {
-    static constexpr std::string_view kEsc = "\"\\\b\f\n\r\t";
-    static constexpr std::string_view kCode = "\"\\bfnrt";
-    std::string out;
-    out.reserve(s.size() + 2U);
-    out.push_back('"');
-    for (const char ch : s) {
-        if (const std::size_t pos = kEsc.find(ch); pos != std::string_view::npos) {
-            out.push_back('\\');
-            out.push_back(kCode[pos]);
-        } else if (const auto uc = static_cast<unsigned char>(ch); uc < 0x20U) {
-            out += std::format("\\u{:04x}", static_cast<unsigned>(uc));
-        } else {
-            out.push_back(ch);
-        }
-    }
-    out.push_back('"');
-    return out;
 }
 
 [[nodiscard]] std::string_view trim_ws(std::string_view s) noexcept {
@@ -460,10 +441,10 @@ std::string append_resume_lineage_json(
         R"({{"phase_idx":{},"updates":{},"git_sha":{},"git_dirty":{},"git_diff_sha256":{},"parent_sha256":{}}})",
         phase_idx,
         updates,
-        json_quote_sv((bi.git_sha != nullptr) ? bi.git_sha : "unknown"),
+        host_util::json_escape((bi.git_sha != nullptr) ? bi.git_sha : "unknown"),
         bi.git_dirty ? "true" : "false",
-        json_quote_sv((bi.git_diff_sha256 != nullptr) ? bi.git_diff_sha256 : ""),
-        json_quote_sv(parent_sha256)
+        host_util::json_escape((bi.git_diff_sha256 != nullptr) ? bi.git_diff_sha256 : ""),
+        host_util::json_escape(parent_sha256)
     );
     const std::string_view trimmed = trim_ws(prev_lineage_json);
     if (trimmed.empty() || trimmed == "null" || trimmed == "[]") {

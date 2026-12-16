@@ -20,7 +20,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import re
 import sys
 import time
 from pathlib import Path
@@ -36,11 +35,6 @@ if _REPO_TPU_ROOT not in sys.path:
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax import lax
-from jax._src.interpreters import mlir as jax_mlir
-from jax._src.lib.mlir import ir, passmanager
-from jax.experimental.mosaic.dialects import tpu as mosaic_tpu
-
 from hydra3_tpu.config import V72ModelConfig, attnres_source_slots, build_edge_type_39x39
 from hydra3_tpu.kernels.backbone_vert_train import (
     StackedBackboneStage01Weights,
@@ -64,6 +58,10 @@ from hydra3_tpu.model import (
     _rmsnorm_bf16,
 )
 from hydra3_tpu.safetensors_io import init_model_params
+from jax import lax
+from jax._src.interpreters import mlir as jax_mlir
+from jax._src.lib.mlir import ir, passmanager
+from jax.experimental.mosaic.dialects import tpu as mosaic_tpu
 
 
 def _rel(a: jax.Array, b: jax.Array) -> float:
@@ -97,10 +95,14 @@ def _backbone_from_res0_ref(
         x_a = _block_attnres(src_a, params[f"attnres.q.{sub_a}"], eps)
         ln_a = _rmsnorm_bf16(x_a, params[f"layers.{l}.gamma_pre_attn"], eps)
         qgkv = _gemm_bf16(ln_a, params[f"layers.{l}.w_qgkv"])
-        q = _rmsnorm_bf16(qgkv[:, :, 0:W].reshape(B, S, H, 64), params[f"layers.{l}.gamma_q"].reshape(H, 64), eps)
+        q = _rmsnorm_bf16(
+            qgkv[:, :, 0:W].reshape(B, S, H, 64), params[f"layers.{l}.gamma_q"].reshape(H, 64), eps
+        )
         g = qgkv[:, :, W : 2 * W].reshape(B, S, H, 64)
         k = _rmsnorm_bf16(
-            qgkv[:, :, 2 * W : 3 * W].reshape(B, S, H, 64), params[f"layers.{l}.gamma_k"].reshape(H, 64), eps
+            qgkv[:, :, 2 * W : 3 * W].reshape(B, S, H, 64),
+            params[f"layers.{l}.gamma_k"].reshape(H, 64),
+            eps,
         )
         v = qgkv[:, :, 3 * W : 4 * W].reshape(B, S, H, 64)
         sc = (
@@ -189,7 +191,9 @@ def _compute_pallas_vmem_budget(eqn: Any) -> dict[str, Any]:
     n_pref = getattr(gm, "num_index_operands", 0)
     in_avals = [v.aval for v in inner_invars[n_pref : n_pref + n_in]]
     out_avals = [v.aval for v in inner_invars[n_pref + n_in : n_pref + n_in + n_out]]
-    scratch_avals = [v.aval for v in inner_invars[n_pref + n_in + n_out : n_pref + n_in + n_out + n_scratch]]
+    scratch_avals = [
+        v.aval for v in inner_invars[n_pref + n_in + n_out : n_pref + n_in + n_out + n_scratch]
+    ]
 
     for idx, aval in enumerate(in_avals):
         if _is_hbm(aval):
@@ -254,19 +258,13 @@ def _extract_canonicalized_mosaic_mlir(stablehlo_text: str) -> list[dict[str, An
 
                     matmul_lines = [ln for ln in asm.splitlines() if "tpu.matmul" in ln]
                     mm_8x384_all = [ln for ln in matmul_lines if "vector<8x384xbf16>" in ln]
-                    mm_8x384_256 = [
-                        ln for ln in mm_8x384_all if "vector<384x256xbf16>" in ln
-                    ]
+                    mm_8x384_256 = [ln for ln in mm_8x384_all if "vector<384x256xbf16>" in ln]
                     mm_16x384_512 = [
                         ln
                         for ln in matmul_lines
                         if "vector<16x384xbf16>" in ln and "vector<384x512xbf16>" in ln
                     ]
-                    mm_8x384_512 = [
-                        ln
-                        for ln in mm_8x384_all
-                        if "vector<384x512xbf16>" in ln
-                    ]
+                    mm_8x384_512 = [ln for ln in mm_8x384_all if "vector<384x512xbf16>" in ln]
                     kernels.append(
                         {
                             "name": kname,
@@ -285,9 +283,8 @@ def _extract_canonicalized_mosaic_mlir(stablehlo_text: str) -> list[dict[str, An
     return kernels
 
 
-# ---------------------------------------------------------------------------
 # Test 1: rollout_mega_6l Wave-8.5 Parity (B=6 m_tile=256 AND B=12 m_tile=512)
-# ---------------------------------------------------------------------------
+
 
 def test_rollout_mega_6l_wave85_parity() -> None:
     """Verify rollout_mega_6l Wave-8.5 parity on B=6 (m_tile=256) and B=12 (m_tile=512)."""
@@ -316,10 +313,9 @@ def test_rollout_mega_6l_wave85_parity() -> None:
         )
 
 
-# ---------------------------------------------------------------------------
 # Test 2: backbone_vert_train Wave-8.5 Fwd + Full Bwd (dx + ALL 68 grads)
 #         on BOTH B=6 (m_tile=256) AND B=12 (m_tile=512), Flat + Hoisted + Scan!
-# ---------------------------------------------------------------------------
+
 
 def test_backbone_vert_train_wave85_fwd_bwd_parity() -> None:
     """Verify Fwd & full Bwd (dx + all 68 param grads) for flat, hoisted, and trainer scan paths."""
@@ -351,26 +347,38 @@ def test_backbone_vert_train_wave85_fwd_bwd_parity() -> None:
         assert _max_abs(y_flat, y_pre) == 0.0, f"B={B}: prestacked fwd must be bit-exact vs flat!"
         f_abs = _max_abs(y_ref, y_pre)
         f_rel = _rel(y_ref, y_pre)
-        assert f_abs < 6e-2 and f_rel < 1.2e-2, f"B={B}: fwd mismatch abs={f_abs:.4e}, rel={f_rel:.4e}"
+        assert f_abs < 6e-2 and f_rel < 1.2e-2, (
+            f"B={B}: fwd mismatch abs={f_abs:.4e}, rel={f_rel:.4e}"
+        )
 
         gp_ref, dr0_ref = jax.grad(
-            lambda pp, rr: jnp.sum(_f32(_backbone_from_res0_ref(pp, cfg, rr, edge_np)) * _f32(dy)),
+            lambda pp, rr, _dy=dy: jnp.sum(
+                _f32(_backbone_from_res0_ref(pp, cfg, rr, edge_np)) * _f32(_dy)
+            ),
             argnums=(0, 1),
         )(params, r0)
         gp_flat, dr0_flat = jax.grad(
-            lambda pp, rr: jnp.sum(_f32(backbone_vert_train(pp, cfg, rr, op=bvt_cpu)) * _f32(dy)),
+            lambda pp, rr, _dy=dy: jnp.sum(
+                _f32(backbone_vert_train(pp, cfg, rr, op=bvt_cpu)) * _f32(_dy)
+            ),
             argnums=(0, 1),
         )(params, r0)
         gsw_pre, dr0_pre = jax.grad(
-            lambda ss, rr: jnp.sum(_f32(backbone_vert_train_prestacked(ss, cfg, rr, op=bvt_cpu)) * _f32(dy)),
+            lambda ss, rr, _dy=dy: jnp.sum(
+                _f32(backbone_vert_train_prestacked(ss, cfg, rr, op=bvt_cpu)) * _f32(_dy)
+            ),
             argnums=(0, 1),
         )(sw, r0)
         gp_un = unstack_backbone_dweights_stage01(gsw_pre)
 
         # Bit-exact check: hoisted stack -> prestacked -> unstack == flat backbone_vert_train!
-        assert _max_abs(dr0_flat, dr0_pre) == 0.0, f"B={B}: dx mismatch between flat and prestacked!"
+        assert _max_abs(dr0_flat, dr0_pre) == 0.0, (
+            f"B={B}: dx mismatch between flat and prestacked!"
+        )
         for k in bb_keys:
-            assert _max_abs(gp_flat[k], gp_un[k]) == 0.0, f"B={B}: flat vs hoisted grad mismatch on {k}!"
+            assert _max_abs(gp_flat[k], gp_un[k]) == 0.0, (
+                f"B={B}: flat vs hoisted grad mismatch on {k}!"
+            )
 
         dr0_rel = _rel(dr0_ref, dr0_pre)
         dr0_abs = _max_abs(dr0_ref, dr0_pre)
@@ -379,7 +387,9 @@ def test_backbone_vert_train_wave85_fwd_bwd_parity() -> None:
         worst_k, worst_rel, worst_abs = "", 0.0, 0.0
         for k in bb_keys:
             if k == "attnres.q.0":
-                assert float(jnp.max(jnp.abs(_f32(gp_un[k])))) == 0.0, "attnres.q.0 must have exact 0 grad!"
+                assert float(jnp.max(jnp.abs(_f32(gp_un[k])))) == 0.0, (
+                    "attnres.q.0 must have exact 0 grad!"
+                )
                 continue
             rl = _rel(gp_ref[k], gp_un[k])
             ma = _max_abs(gp_ref[k], gp_un[k])
@@ -406,9 +416,9 @@ def test_backbone_vert_train_wave85_fwd_bwd_parity() -> None:
 
         def _body(g_acc, pair):
             r_m, dy_m = pair
-            g_sw = jax.grad(lambda s: jnp.sum(_f32(op_use({"_stacked_backbone_w": s}, cfg, r_m)) * _f32(dy_m)))(
-                sw_loc
-            )
+            g_sw = jax.grad(
+                lambda s: jnp.sum(_f32(op_use({"_stacked_backbone_w": s}, cfg, r_m)) * _f32(dy_m))
+            )(sw_loc)
             return jax.tree.map(lambda a, g: a + g * inv_n, g_acc, g_sw), None
 
         g_init = jax.tree.map(jnp.zeros_like, sw_loc)
@@ -424,28 +434,37 @@ def test_backbone_vert_train_wave85_fwd_bwd_parity() -> None:
     )
     assert "hydra_bvt_s0_fwd" in scan_hlo and "hydra_bvt_s0_bwd" in scan_hlo
     # 2. Verify eager multi-microstep FP32 accumulation matches plain accumulation bit-for-bit on CPU!
-    r0_pair = jnp.asarray(rng.normal(0.0, 0.25, (2, 6, 39, 384)).astype(np.float32), dtype=jnp.bfloat16)
-    dy_pair = jnp.asarray(rng.normal(0.0, 0.2, (2, 6, 39, 384)).astype(np.float32), dtype=jnp.bfloat16)
+    r0_pair = jnp.asarray(
+        rng.normal(0.0, 0.25, (2, 6, 39, 384)).astype(np.float32), dtype=jnp.bfloat16
+    )
+    dy_pair = jnp.asarray(
+        rng.normal(0.0, 0.2, (2, 6, 39, 384)).astype(np.float32), dtype=jnp.bfloat16
+    )
     sw_loc = bvt_cpu.stack_weights(params)
     g_acc_sw = jax.tree.map(jnp.zeros_like, sw_loc)
     g_acc_p = jax.tree.map(jnp.zeros_like, params)
     for m_i in range(2):
         g_sw = jax.grad(
-            lambda s: jnp.sum(_f32(bvt_cpu({"_stacked_backbone_w": s}, cfg, r0_pair[m_i])) * _f32(dy_pair[m_i]))
+            lambda s, _i=m_i: jnp.sum(
+                _f32(bvt_cpu({"_stacked_backbone_w": s}, cfg, r0_pair[_i])) * _f32(dy_pair[_i])
+            )
         )(sw_loc)
-        g_p = jax.grad(lambda pp: jnp.sum(_f32(bvt_cpu(pp, cfg, r0_pair[m_i])) * _f32(dy_pair[m_i])))(params)
+        g_p = jax.grad(
+            lambda pp, _i=m_i: jnp.sum(_f32(bvt_cpu(pp, cfg, r0_pair[_i])) * _f32(dy_pair[_i]))
+        )(params)
         g_acc_sw = jax.tree.map(lambda a, g: a + g * inv_n, g_acc_sw, g_sw)
         g_acc_p = jax.tree.map(lambda a, g: a + g * inv_n, g_acc_p, g_p)
     g_hoist = bvt_cpu.unstack_dweights(g_acc_sw)
     for k in bb_keys:
         assert _max_abs(g_hoist[k], g_acc_p[k]) < 1e-6, f"Scan hoisted vs plain mismatch on {k}"
-    print("[PASS] trainer.py hoisted lax.scan TPU trace + 2-microstep FP32 accumulation verified (<1e-6 on all 68 keys)!")
+    print(
+        "[PASS] trainer.py hoisted lax.scan TPU trace + 2-microstep FP32 accumulation verified (<1e-6 on all 68 keys)!"
+    )
 
 
-# ---------------------------------------------------------------------------
 # Test 3: Canonicalized Mosaic TPU MLIR + Explicit VMEM Audit for ALL 5 Kernels
 #         at B=2048 (m_tile=512, n_tiles=171)
-# ---------------------------------------------------------------------------
+
 
 def test_wave85_mosaic_mlir_and_vmem_audit_b2048() -> None:
     """Lower all 5 kernels at B=2048 to Mosaic TPU MLIR; verify VMEM < 82 MiB & 0 Wave-8 bugs."""
@@ -474,7 +493,9 @@ def test_wave85_mosaic_mlir_and_vmem_audit_b2048() -> None:
     sw_spec = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), sw)
     fn_bvt = jax.jit(
         lambda s, rr, dd: jax.grad(
-            lambda ss, r_: jnp.sum(_f32(backbone_vert_train_prestacked(ss, cfg, r_, op=bvt_op)) * _f32(dd)),
+            lambda ss, r_: jnp.sum(
+                _f32(backbone_vert_train_prestacked(ss, cfg, r_, op=bvt_op)) * _f32(dd)
+            ),
             argnums=(0, 1),
         )(s, rr)
     )
@@ -492,44 +513,60 @@ def test_wave85_mosaic_mlir_and_vmem_audit_b2048() -> None:
     ]
 
     # Verify ZERO 67 MB (384x87552) inter-stage HBM reshape/transpose copies in outer StableHLO!
-    assert "tensor<384x87552xbf16>" not in bvt_hlo, "Found legacy 2D (384, 87552) tensor in StableHLO!"
-    assert "tensor<171x2x384x256xbf16>" in bvt_hlo, "Expected zero-copy hybrid tiled (171, 2, 384, 256) tensors!"
-    assert "tensor<342x384x256xbf16>" in bvt_hlo, "Expected zero-copy bwd tiled (342, 384, 256) tensors!"
+    assert "tensor<384x87552xbf16>" not in bvt_hlo, (
+        "Found legacy 2D (384, 87552) tensor in StableHLO!"
+    )
+    assert "tensor<171x2x384x256xbf16>" in bvt_hlo, (
+        "Expected zero-copy hybrid tiled (171, 2, 384, 256) tensors!"
+    )
+    assert "tensor<342x384x256xbf16>" in bvt_hlo, (
+        "Expected zero-copy bwd tiled (342, 384, 256) tensors!"
+    )
     # Verify ZERO per-microstep weight transpose or b_graph dot in outer StableHLO of prestacked BVT!
-    assert "stablehlo.transpose" not in bvt_hlo, "Unexpected outer stablehlo.transpose inside prestacked BVT!"
-    assert "stablehlo.dot_general" not in bvt_hlo, "Unexpected outer stablehlo.dot_general inside prestacked BVT!"
+    assert "stablehlo.transpose" not in bvt_hlo, (
+        "Unexpected outer stablehlo.transpose inside prestacked BVT!"
+    )
+    assert "stablehlo.dot_general" not in bvt_hlo, (
+        "Unexpected outer stablehlo.dot_general inside prestacked BVT!"
+    )
 
     # Explicit VMEM Audit (< 82 MiB inside vmem_limit_mib=92)
     all_eqns = _walk_pallas_calls(j_rm) + _walk_pallas_calls(j_bvt)
     assert len(all_eqns) == 5
     vmem_by_name: dict[str, dict[str, Any]] = {}
-    print("\n=== Wave-8.5B Explicit VMEM Budget Table (14m, B=2048, Fwd=512/Bwd=256, vmem_limit_mib=92) ===")
-    print(f"{'Kernel Name':<24} {'Grid':<8} {'In(MiB)':>8} {'Out(MiB)':>9} {'Scr(MiB)':>9} {'Total':>8} {'LLO Free':>9}")
+    print(
+        "\n=== Wave-8.5B Explicit VMEM Budget Table (14m, B=2048, Fwd=512/Bwd=256, vmem_limit_mib=92) ==="
+    )
+    print(
+        f"{'Kernel Name':<24} {'Grid':<8} {'In(MiB)':>8} {'Out(MiB)':>9} {'Scr(MiB)':>9} {'Total':>8} {'LLO Free':>9}"
+    )
     for eqn in all_eqns:
         b = _compute_pallas_vmem_budget(eqn)
         vmem_by_name[b["name"]] = b
         assert b["limit_mib"] == 92.0
         assert b["total_mib"] < 82.0, f"{b['name']} exceeded 82 MiB: {b['total_mib']:.2f} MiB"
-        assert b["headroom_mib"] >= 10.0, f"{b['name']} headroom < 10 MiB: {b['headroom_mib']:.2f} MiB"
+        assert b["headroom_mib"] >= 10.0, (
+            f"{b['name']} headroom < 10 MiB: {b['headroom_mib']:.2f} MiB"
+        )
         print(
-            f"{b['name']:<24} {str(b['grid']):<8} {b['in_mib']:8.2f} {b['out_mib']:9.2f} "
+            f"{b['name']:<24} {b['grid']!s:<8} {b['in_mib']:8.2f} {b['out_mib']:9.2f} "
             f"{b['scratch_mib']:9.2f} {b['total_mib']:8.2f} {b['headroom_mib']:9.2f}"
         )
 
     # Mosaic MLIR Counter Audit (ALL 5 Wave-8 bugs 100% eradicated!)
     expected_transposes = {
         "hydra_rollout_mega_6l": 24,  # 12 entry + 12 exit ONLY (0 inside 6 layers!)
-        "hydra_bvt_s0_fwd": 12,       # 12 r0 entry ONLY
-        "hydra_bvt_s1_fwd": 24,       # 12 r0 entry + 12 enc exit
-        "hydra_bvt_s1_bwd": 12,       # 6 r0 entry + 6 d_enc entry (m_tile_bwd=256!)
-        "hydra_bvt_s0_bwd": 12,       # 6 r0 entry + 6 dr0 exit (m_tile_bwd=256!)
+        "hydra_bvt_s0_fwd": 12,  # 12 r0 entry ONLY
+        "hydra_bvt_s1_fwd": 24,  # 12 r0 entry + 12 enc exit
+        "hydra_bvt_s1_bwd": 12,  # 6 r0 entry + 6 d_enc entry (m_tile_bwd=256!)
+        "hydra_bvt_s0_bwd": 12,  # 6 r0 entry + 6 dr0 exit (m_tile_bwd=256!)
     }
     expected_8x384_total = {
-        "hydra_rollout_mega_6l": 0,   # uses 3x [16,384]@[384,512] instead
-        "hydra_bvt_s0_fwd": 2,        # invariant r0, r4 ONLY (N=512)
-        "hydra_bvt_s1_fwd": 3,        # invariant r0, r4, r8 ONLY (N=512)
-        "hydra_bvt_s1_bwd": 3,        # invariant r0, r4, r8 ONLY (N=256 at m_tile_bwd=256)
-        "hydra_bvt_s0_bwd": 2,        # invariant r0, r4 ONLY (N=256 at m_tile_bwd=256)
+        "hydra_rollout_mega_6l": 0,  # uses 3x [16,384]@[384,512] instead
+        "hydra_bvt_s0_fwd": 2,  # invariant r0, r4 ONLY (N=512)
+        "hydra_bvt_s1_fwd": 3,  # invariant r0, r4, r8 ONLY (N=512)
+        "hydra_bvt_s1_bwd": 3,  # invariant r0, r4, r8 ONLY (N=256 at m_tile_bwd=256)
+        "hydra_bvt_s0_bwd": 2,  # invariant r0, r4 ONLY (N=256 at m_tile_bwd=256)
     }
 
     print(
@@ -554,7 +591,9 @@ def test_wave85_mosaic_mlir_and_vmem_audit_b2048() -> None:
             f"{nm}: expected {expected_transposes[nm]} tpu.transpose, got {k['tpu_transpose']}"
         )
         if not nm.endswith("_bwd"):
-            assert k["mm_8x384_x_384x256"] == 0, f"{nm}: expected 0 cur-source (8,384)@(384,256) matmuls"
+            assert k["mm_8x384_x_384x256"] == 0, (
+                f"{nm}: expected 0 cur-source (8,384)@(384,256) matmuls"
+            )
         assert k["mm_8x384_total"] == expected_8x384_total[nm], (
             f"{nm}: expected {expected_8x384_total[nm]} total (8,384) matmuls, got {k['mm_8x384_total']}"
         )
@@ -563,7 +602,9 @@ def test_wave85_mosaic_mlir_and_vmem_audit_b2048() -> None:
                 f"rollout: expected 3 [16,384]@[384,512] matmuls, got {k['mm_16x384_x_384x512']}"
             )
 
-    print("[PASS] All 5 Wave-8.5 kernels passed VMEM (< 82 MiB) & Mosaic MLIR zero-bug certification!")
+    print(
+        "[PASS] All 5 Wave-8.5 kernels passed VMEM (< 82 MiB) & Mosaic MLIR zero-bug certification!"
+    )
 
 
 if __name__ == "__main__":

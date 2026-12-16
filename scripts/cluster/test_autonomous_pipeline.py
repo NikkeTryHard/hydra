@@ -19,8 +19,11 @@ import autonomous_pipeline_driver as apd  # noqa: E402
 import run_phase5b_exploiters as p5b  # noqa: E402
 
 
-def _write_fake_safetensors(path: Path, updates: int) -> None:
-    hdr = json.dumps({"__metadata__": {"updates": str(updates)}}).encode("utf-8")
+def _write_fake_safetensors(path: Path, updates: int, *, has_optimizer: bool = False) -> None:
+    meta: dict[str, str] = {"updates": str(updates)}
+    if has_optimizer:
+        meta["has_optimizer"] = "true"
+    hdr = json.dumps({"__metadata__": meta}).encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(struct.pack("<Q", len(hdr)) + hdr)
 
@@ -167,9 +170,7 @@ class AutonomousPipelineTests(unittest.TestCase):
 
     def test_phase5b_exploiter_promotes_uses_true_neutral_baseline(self) -> None:
         # Equal-strength exploiter vs 1500-gen champion scores raw -11.25 (edge 0.0 -> MUST promote!)
-        ok, em, ea = p5b.exploiter_promotes(
-            {"delta_pt_10d": -11.25}, {"delta_pt_10d": -3.0}
-        )
+        ok, em, ea = p5b.exploiter_promotes({"delta_pt_10d": -11.25}, {"delta_pt_10d": -3.0})
         self.assertTrue(ok)
         self.assertAlmostEqual(em, 0.0, places=6)
         self.assertAlmostEqual(ea, 8.25, places=6)
@@ -241,6 +242,153 @@ class AutonomousPipelineTests(unittest.TestCase):
             drv.state["champion_ckpt"] = str(root / "dummy.safetensors")
             drv._run_phase5c_oorasu_ab(fake_bin)
             self.assertEqual(seen_precs, ["bf16_sr", "bf16_sr"])
+
+    def test_phase5b_cycle_resume_uses_champ_not_stale_latest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "pipeline"
+            fake_bin = root / "bin" / "hydra3"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_bytes(b"bin")
+            plan = apd.default_plan(root, fake_bin, apd.sha256_file(fake_bin))
+            plan["auto_chain_sbatch"] = False
+            plan["phase5b"]["cycles"] = 2
+            plan["phase5b"]["hardening_gens"] = 80
+            plan_p = pr / "pipeline_plan.json"
+            apd._atomic_write_json(plan_p, plan)
+
+            champ = root / "artifacts" / "champ_c0.safetensors"
+            _write_fake_safetensors(champ, 1000, has_optimizer=True)
+            work_5b = Path(plan["phase5b"]["work_dir"])
+            h_latest = work_5b / "main_hardened" / "ckpts" / "latest.safetensors"
+            # Stale h_latest left behind from rejected cycle 0 at updates=1080.
+            _write_fake_safetensors(h_latest, 1080, has_optimizer=True)
+
+            drv = apd.AutonomousPipelineDriver(plan_p, pr, root / "work", "500001", dry_run=False)
+            drv.state["stage"] = "phase5b_hbr_psro"
+            drv.state["champion_ckpt"] = str(champ)
+            drv.state["phase5b_cycles_done"] = 1
+
+            seen_in_ckpts: list[str] = []
+
+            def _fake_ppo(stage, cmd, run_dir, latest_ckpt, audit_interval_s=300.0):
+                seen_in_ckpts.append(cmd[3])
+                # First invocation stops mid-cycle at updates=1030; second completes at 1080.
+                if len(seen_in_ckpts) == 1:
+                    _write_fake_safetensors(latest_ckpt, 1030, has_optimizer=True)
+                    drv.stop_requested = True
+                    return 0, True, False
+                _write_fake_safetensors(latest_ckpt, 1080, has_optimizer=True)
+                return 0, True, False
+
+            drv._run_ppo_monitored = _fake_ppo  # type: ignore[method-assign]
+            drv._run_eval_v71 = lambda *a, **kw: {"delta_pt_10d": -12.0, "mean_rank": 2.52}  # type: ignore[method-assign]
+
+            with mock.patch.object(
+                apd.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")
+            ):
+                # Fresh start of cycle 1 must seed from `champ`, NOT stale cycle-0 `h_latest`.
+                cont1 = drv._run_phase5b_hbr_psro(fake_bin, root / "data")
+                self.assertFalse(cont1)
+                self.assertEqual(seen_in_ckpts[0], str(champ))
+                self.assertEqual(drv.state["phase5b_cycles_done"], 1)
+
+                # Mid-cycle restart of cycle 1 after progress MUST resume from `h_latest`.
+                drv.stop_requested = False
+                cont2 = drv._run_phase5b_hbr_psro(fake_bin, root / "data")
+                self.assertTrue(cont2)
+                self.assertEqual(seen_in_ckpts[1], str(h_latest))
+                self.assertEqual(drv.state["phase5b_cycles_done"], 2)
+
+    def test_phase5b_crashed_partial_run_never_promotes_or_completes_cycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "pipeline"
+            fake_bin = root / "bin" / "hydra3"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_bytes(b"bin")
+            plan = apd.default_plan(root, fake_bin, apd.sha256_file(fake_bin))
+            plan["auto_chain_sbatch"] = False
+            plan["phase5b"]["cycles"] = 1
+            plan["phase5b"]["hardening_gens"] = 80
+            plan_p = pr / "pipeline_plan.json"
+            apd._atomic_write_json(plan_p, plan)
+
+            champ = root / "artifacts" / "champ.safetensors"
+            _write_fake_safetensors(champ, 1000, has_optimizer=True)
+
+            drv = apd.AutonomousPipelineDriver(plan_p, pr, root / "work", "500002", dry_run=False)
+            drv.state["stage"] = "phase5b_hbr_psro"
+            drv.state["champion_ckpt"] = str(champ)
+            eval_calls: list[str] = []
+
+            def _fail_eval(*args, **kwargs):
+                eval_calls.append("called")
+                return {"delta_pt_10d": 0.0, "mean_rank": 2.30}
+
+            drv._run_eval_v71 = _fail_eval  # type: ignore[method-assign]
+
+            # Case 1: non-zero rc even with partial progress MUST raise and never evaluate/promote.
+            def _crashed_ppo(stage, cmd, run_dir, latest_ckpt, audit_interval_s=300.0):
+                _write_fake_safetensors(latest_ckpt, 1020, has_optimizer=True)
+                return 1, True, False
+
+            drv._run_ppo_monitored = _crashed_ppo  # type: ignore[method-assign]
+            with (
+                mock.patch.object(
+                    apd.subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+                ),
+                self.assertRaises(RuntimeError),
+            ):
+                drv._run_phase5b_hbr_psro(fake_bin, root / "data")
+            self.assertEqual(eval_calls, [])
+            self.assertEqual(drv.state["phase5b_cycles_done"], 0)
+            self.assertEqual(drv.state["champion_ckpt"], str(champ))
+
+            # Case 2: rc==0 but updates < target_u MUST return False without promoting/completing.
+            def _partial_ok_ppo(stage, cmd, run_dir, latest_ckpt, audit_interval_s=300.0):
+                _write_fake_safetensors(latest_ckpt, 1040, has_optimizer=True)
+                return 0, True, False
+
+            drv._run_ppo_monitored = _partial_ok_ppo  # type: ignore[method-assign]
+            with mock.patch.object(
+                apd.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")
+            ):
+                cont = drv._run_phase5b_hbr_psro(fake_bin, root / "data")
+            self.assertFalse(cont)
+            self.assertEqual(eval_calls, [])
+            self.assertEqual(drv.state["phase5b_cycles_done"], 0)
+            self.assertEqual(drv.state["champion_ckpt"], str(champ))
+
+    def test_crashloop_halt_returns_exit_code_3(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pr = root / "pipeline"
+            fake_bin = root / "bin" / "hydra3"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_bytes(b"bin")
+            plan = apd.default_plan(root, fake_bin, apd.sha256_file(fake_bin))
+            plan["auto_chain_sbatch"] = False
+            plan_p = pr / "pipeline_plan.json"
+            apd._atomic_write_json(plan_p, plan)
+
+            s2_dir = Path(plan["stage2"]["run_dir"])
+            (s2_dir / "ckpts").mkdir(parents=True)
+            _write_fake_safetensors(s2_dir / "ckpts" / "bc_anchor.safetensors", 0)
+
+            drv = apd.AutonomousPipelineDriver(plan_p, pr, root / "work", "600001", dry_run=False)
+            drv.state["consecutive_no_progress_restarts"] = 1
+            drv._run_ppo_monitored = lambda *a, **kw: (1, False, False)  # type: ignore[method-assign]
+
+            rc = drv.run()
+            self.assertEqual(rc, 3)
+            self.assertTrue((pr / "PIPELINE_HALTED_CRASHLOOP.json").exists())
+
+            # Subsequent job sees the crash-loop sentinel and also returns 3.
+            drv2 = apd.AutonomousPipelineDriver(plan_p, pr, root / "work", "600002", dry_run=False)
+            self.assertEqual(drv2.run(), 3)
 
 
 if __name__ == "__main__":

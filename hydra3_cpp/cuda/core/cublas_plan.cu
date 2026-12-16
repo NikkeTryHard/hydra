@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -183,10 +184,17 @@ void set_desc_attr(
     return std::to_string(key.m) + "x" + std::to_string(key.n) + "x" + std::to_string(key.k);
 }
 
+[[nodiscard]] bool env_fast_probe_enabled() noexcept {
+    const char* const env = std::getenv("HYDRA3_CUBLAS_FAST_PROBE");
+    return env != nullptr && env[0] == '1' && env[1] == '\0';
+}
+
 }  // namespace
 
 CublasLtContext::Impl::Impl(std::size_t ws_bytes, bool allow_inplace_red)
-    : workspace_bytes(ws_bytes), allow_inplace(allow_inplace_red) {
+    : workspace_bytes(ws_bytes),
+      allow_inplace(allow_inplace_red),
+      fast_probe(env_fast_probe_enabled()) {
     (void)probe_arena_registry();
     if (cudaGetDevice(&dev_id) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -440,6 +448,39 @@ bool CublasLtContext::Impl::try_build_with_fp8_tn_fallback(
     return true;
 }
 
+bool CublasLtContext::Impl::try_build_effective_plan(
+    const GemmKey& key,
+    std::int32_t sm_target,
+    detail::CachedPlan& plan,
+    cudaStream_t stream
+) {
+    // FP32 parity and gradient checks always split the GELU, so they use the
+    // exact erff() instead of cuBLASLt's tanh approximation. BF16 uses the
+    // fused GELU_BIAS or GELU_AUX_BIAS epilogue unless cuBLASLt rejects it on
+    // this shape.
+    const bool want_gelu =
+        (key.epilogue == GemmEpilogue::GeluBias || key.epilogue == GemmEpilogue::GeluAuxBias);
+    if (key.dtype == GemmDtype::TF32 && (want_gelu || key.epilogue == GemmEpilogue::DgeluBgrad)) {
+        return false;
+    }
+    if (want_gelu && key.dtype == GemmDtype::FP32) {
+        if (!build_and_probe_plan(key, GemmEpilogue::Bias, sm_target, plan, stream)) {
+            return false;
+        }
+        plan.split_gelu = true;
+        return true;
+    }
+    if (try_build_with_fp8_tn_fallback(key, key.epilogue, sm_target, plan, stream)) {
+        return true;
+    }
+    if (want_gelu && !detail::is_fp8_out_dtype(key.dtype) &&
+        try_build_with_fp8_tn_fallback(key, GemmEpilogue::Bias, sm_target, plan, stream)) {
+        plan.split_gelu = true;
+        return true;
+    }
+    return false;
+}
+
 detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cudaStream_t stream) {
     const std::int32_t sm_target = detail::active_h100_cublas_sm_count_target();
     const detail::PlanCacheKey cache_key{key, sm_target};
@@ -454,14 +495,6 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
             ") during CUDA Graph capture"
         );
     }
-    detail::CachedPlan plan{};
-    detail::ScopeGuard plan_guard{[&plan]() noexcept {
-        plan.destroy();
-    }};
-    // FP32 parity and gradient checks always split the GELU, so they use the
-    // exact erff() instead of cuBLASLt's tanh approximation. BF16 uses the
-    // fused GELU_BIAS or GELU_AUX_BIAS epilogue unless cuBLASLt rejects it on
-    // this shape.
     const bool want_gelu =
         (key.epilogue == GemmEpilogue::GeluBias || key.epilogue == GemmEpilogue::GeluAuxBias);
     if (key.dtype == GemmDtype::TF32 && (want_gelu || key.epilogue == GemmEpilogue::DgeluBgrad)) {
@@ -469,20 +502,12 @@ detail::CachedPlan& CublasLtContext::Impl::get_or_prepare(const GemmKey& key, cu
             "cuBLASLt TF32 forbids fused tanh GELU epilogue; use standalone exact erff GELU"
         );
     }
-    if (want_gelu && key.dtype == GemmDtype::FP32) {
-        if (!build_and_probe_plan(key, GemmEpilogue::Bias, sm_target, plan, stream)) {
-            throw std::runtime_error("cuBLASLt FP32 BIAS probe failed for " + gemm_shape_str(key));
-        }
-        plan.split_gelu = true;
-    } else if (!try_build_with_fp8_tn_fallback(key, key.epilogue, sm_target, plan, stream)) {
-        if (want_gelu && !detail::is_fp8_out_dtype(key.dtype) &&
-            try_build_with_fp8_tn_fallback(key, GemmEpilogue::Bias, sm_target, plan, stream)) {
-            plan.split_gelu = true;
-        } else {
-            throw std::runtime_error(
-                "cuBLASLt found no valid algorithm for " + gemm_shape_str(key)
-            );
-        }
+    detail::CachedPlan plan{};
+    detail::ScopeGuard plan_guard{[&plan]() noexcept {
+        plan.destroy();
+    }};
+    if (!try_build_effective_plan(key, sm_target, plan, stream)) {
+        throw std::runtime_error("cuBLASLt found no valid algorithm for " + gemm_shape_str(key));
     }
     auto [ins, inserted] = plans.emplace(cache_key, plan);
     if (inserted) {
@@ -520,7 +545,7 @@ bool CublasLtContext::try_prepare(const GemmKey& key, cudaStream_t stream) {
     detail::ScopeGuard plan_guard{[&plan]() noexcept {
         plan.destroy();
     }};
-    if (!impl_->try_build_with_fp8_tn_fallback(key, key.epilogue, sm_target, plan, stream)) {
+    if (!impl_->try_build_effective_plan(key, sm_target, plan, stream)) {
         return false;
     }
     auto [ins, inserted] = impl_->plans.emplace(cache_key, plan);
