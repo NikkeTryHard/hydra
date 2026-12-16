@@ -239,6 +239,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--adv-spread-filter-q", type=float, default=0.0)
     p.add_argument("--adv-spread-filter-floor", type=float, default=0.0)
     p.add_argument("--adv-spread-min", type=float, default=0.0)
+    p.add_argument("--xprof-dir", default="", help="Optional JAX XProf trace output directory")
+    p.add_argument("--xprof-start-gen", type=int, default=22)
+    p.add_argument("--xprof-end-gen", type=int, default=24)
     args = p.parse_args()
     if args.no_muon:
         args.opt_mode = "adamw"
@@ -821,8 +824,14 @@ def main() -> None:
         )
 
     alert_hist: list[dict[str, float]] = []
+    xprof_active = False
     try:
         for gen in range(start_gen, args.gens + 1):
+            if args.xprof_dir and not xprof_active and gen == int(args.xprof_start_gen):
+                Path(args.xprof_dir).mkdir(parents=True, exist_ok=True)
+                jax.profiler.start_trace(args.xprof_dir)
+                xprof_active = True
+                print(f"[XPROF] Started live TPU trace -> {args.xprof_dir} at gen {gen}", flush=True)
             pfsp_w = _compute_pfsp_weights(len(league_pool)) if league_pool else None
             state, m = trainer.run_generation(
                 state,
@@ -831,6 +840,10 @@ def main() -> None:
                 league_pool=league_pool if league_pool else None,
                 league_opp_weights=pfsp_w,
             )
+            if xprof_active and gen >= int(args.xprof_end_gen):
+                jax.profiler.stop_trace()
+                xprof_active = False
+                print(f"[XPROF] Stopped live TPU trace at gen {gen} -> {args.xprof_dir}", flush=True)
             total_decs += int(m["decisions"])
             m["total_decisions"] = float(total_decs)
             m["wall_s"] = time.perf_counter() - t_run0
