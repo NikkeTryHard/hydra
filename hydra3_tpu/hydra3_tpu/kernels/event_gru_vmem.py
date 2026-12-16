@@ -426,7 +426,7 @@ def _unpack_oh128_chunk(pk_8bt: jax.Array, *, mat_dtype: Any = jnp.bfloat16) -> 
       rows 14..51 : tile37   (38, clamped <= 37)
       rows 52..59 : turn_b   (8)
       rows 60..61 : post_rii (2)
-      rows 62..65 : chi_geom (4, kind == 4 verbatim check!)
+      rows 62..65 : chi_geom (4, kind == 3 kPubEvChi)
       rows 66..127: zero-padded for native 128-lane MXU alignment
     """
     u32 = jnp.uint32
@@ -445,7 +445,7 @@ def _unpack_oh128_chunk(pk_8bt: jax.Array, *, mat_dtype: Any = jnp.bfloat16) -> 
         jnp.where(tile37 == 34, 4, jnp.where(tile37 == 35, 13, jnp.where(tile37 == 36, 22, -1))),
     )
     diff = face - meld_lo
-    chi_ok = (kind == 4) & (face >= 0) & (face < 27) & (meld_lo < 27) & (diff >= 0) & (diff <= 2)
+    chi_ok = (kind == 3) & (face >= 0) & (face < 27) & (meld_lo < 27) & (diff >= 0) & (diff <= 2)
     chi_geom = jnp.where(chi_ok, diff + 1, 0)
 
     ev_valid = jnp.broadcast_to(kind[:, None], (pk.shape[0], 128)) != 0

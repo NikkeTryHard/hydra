@@ -24,7 +24,9 @@ from hydra3_tpu.trainer import Hydra3TpuTrainer, make_initial_train_state
 
 def test_tv_ring_and_replay_ring() -> None:
     u4 = np.asarray(payoff_vector("arena"), dtype=np.float32)
-    ring = TerminalVerifiedRing(2, 4, u4, slots_per_lane=4, capacity=64, unif_eval_cap=32, seed=42)
+    ring = TerminalVerifiedRing(
+        2, 4, u4, slots_per_lane=4, capacity=64, unif_eval_cap=32, seed=42, p_calib=1.0, c_tv=1.0
+    )
     Bc = 4
     tok_p = np.zeros((Bc, 39, 96), dtype=np.uint16)
     priv_e = np.zeros((Bc, 39, 8), dtype=np.uint16)
@@ -44,7 +46,7 @@ def test_tv_ring_and_replay_ring() -> None:
     rk4 = np.zeros((Bc, 4), dtype=np.int32)
     rk4[1] = [3, 0, 2, 1]  # abs seat 0->rank3, seat 1->rank0, seat 2->rank2, seat 3->rank1
     n_comm = ring.commit_terminals(0, td, rk4)
-    assert n_comm == 4 and ring.v_fill == 4 and ring.u_fill == 0, f"Training lane leaked into heldout u_*: v={ring.v_fill} u={ring.u_fill}"
+    assert n_comm == 6 and ring.v_fill == 6 and ring.u_fill == 0, f"Training lane leaked into heldout u_*: v={ring.v_fill} u={ring.u_fill}"
     assert abs(float(ring.v_ret[0]) - float(u4[0])) < 1e-6
     # Verify relative seat rotation for seat=1: rel 0=abs1(rk0), rel 1=abs2(rk2), rel 2=abs3(rk1), rel 3=abs0(rk3)
     expected = np.zeros((4, 4), dtype=np.float32)
@@ -60,7 +62,7 @@ def test_tv_ring_and_replay_ring() -> None:
     rk4_0 = np.zeros((Bc, 4), dtype=np.int32)
     rk4_0[0] = [1, 3, 0, 2]  # actor_seat=0 -> rank 1
     n_comm0 = ring.commit_terminals(0, td0, rk4_0)
-    assert n_comm0 == 1 and ring.v_fill == 4 and ring.u_fill == 1, f"Held-out lane leaked into train v_*: v={ring.v_fill} u={ring.u_fill}"
+    assert n_comm0 == 6 and ring.v_fill == 6 and ring.u_fill == 6, f"Held-out lane leaked into train v_*: v={ring.v_fill} u={ring.u_fill}"
     assert abs(float(ring.u_ret[0]) - float(u4[1])) < 1e-6
     assert not np.any(ring.p_valid[0]), "Held-out pending slots must clear on terminal commit!"
 
@@ -235,6 +237,8 @@ def test_end_to_end_all_features_and_eval() -> None:
         tv_min_fill=16,
         tv_critic_weight=0.25,
         tv_critic_passes=1,
+        tv_p_calib=1.0,
+        tv_c_train=1.0,
     )
     ap = init_model_params(actor_cfg, seed=11)
     qp = init_model_params(privq_cfg, seed=22)

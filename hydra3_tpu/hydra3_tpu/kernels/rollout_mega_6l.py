@@ -18,9 +18,9 @@ communicating `(r0_t, r4_t, r6_t)` in zero-copy `(n_tiles, W, m_tile)` tiled lay
 Preserves all Wave-8.5B hardware wins inside both 3L kernels:
 - Unified FULL `m_tile = 512` `[feature, m_tile]` Pure-NT layout (`fuse_transposed_lhs=False`)
 - 2-slot double-buffered head-pair software pipelining (`pipe_heads`)
-- Balanced 3-deep tree `_sum8`, zero 3D `(8, 8, 128)` reshapes, `_fast_sigmoid`, direct FP32
-  residual add (no `tmp_f32_t_buf`), inline weight refs, `0` `scf.for`, `0` `late_unroll`,
-  `0` `transpose_lhs_hint = true`.
+- Balanced 3-deep tree `_sum8`, zero 3D `(8, 8, 128)` reshapes, exact `jax.nn.sigmoid`/`silu`,
+  FP32 `b_graph` matching `backbone_vert_train.py`, direct FP32 residual add (no `tmp_f32_t_buf`),
+  inline weight refs, `0` `scf.for`, `0` `late_unroll`, `0` `transpose_lhs_hint = true`.
 - 100% API compatibility: `StackedRolloutWeights`, `pack_rollout_weights`,
   `make_rollout_mega_6l_op`, `.pack_weights`, `.run_prestacked`, `.run_prestacked_sb`,
   `rollout_mega_6l_prestacked`, `rollout_mega_6l_prestacked_sb`.
@@ -57,11 +57,6 @@ def _sum8(v64: jax.Array) -> jax.Array:
     )
 
 
-def _fast_sigmoid(v: jax.Array) -> jax.Array:
-    """Fast hardware `exp2` + `reciprocal` sigmoid (4 VPU ops, no tanh polynomial or extra neg)."""
-    return lax.reciprocal(jnp.float32(1.0) + jnp.exp2(v * jnp.float32(-_LOG2E)))
-
-
 class StackedRolloutWeights(NamedTuple):
     """Pre-stacked 6-layer BF16 weights + broadcast gammas/qar for zero-transpose Pure-NT rollout."""
 
@@ -96,11 +91,12 @@ def pack_rollout_weights(
     q_ar_t_all = jnp.broadcast_to(q_13[:, :, None], (13, W, 128))
     q_ar_16 = jnp.pad(q_13, ((0, 3), (0, 0)), constant_values=jnp.bfloat16(0.0))
 
-    bg_all = jnp.stack([params[f"layers.{l}.b_graph"].astype(jnp.bfloat16) for l in range(6)], axis=0)
+    # Match backbone_vert_train.py:87 exactly: expand b_graph in FP32 so ep0_init_kl -> ~0.
+    bg_all = jnp.stack([params[f"layers.{l}.b_graph"].astype(jnp.float32) for l in range(6)], axis=0)
     b_128 = (
         lax.dot_general(
             bg_all.reshape(6 * H, 16),
-            e128_oh_bf16,
+            e128_oh_bf16.astype(jnp.float32),
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
         ).reshape(6, H, 128, 128)
@@ -289,13 +285,13 @@ def _ar_rmsnorm_tile(
 
 
 def _swiglu_rollout_tile(big_t_buf, act_t_buf, *, F: int, sb_per_tile: int) -> None:
-    """VREG-safe (64, 128) Python-unrolled fast-exp2 SwiGLU directly on `[2F, m_tile] -> [F, m_tile]`."""
+    """VREG-safe (64, 128) Python-unrolled exact SwiGLU directly on `[2F, m_tile] -> [F, m_tile]`."""
     for sb in range(sb_per_tile):
         s0 = sb * 128
         for f0 in range(0, F, 64):
             g_v = big_t_buf[f0 : f0 + 64, s0 : s0 + 128].astype(jnp.float32)
             u_v = big_t_buf[F + f0 : F + f0 + 64, s0 : s0 + 128].astype(jnp.float32)
-            act_t_buf[f0 : f0 + 64, s0 : s0 + 128] = (g_v * _fast_sigmoid(g_v) * u_v).astype(jnp.bfloat16)
+            act_t_buf[f0 : f0 + 64, s0 : s0 + 128] = (jax.nn.silu(g_v) * u_v).astype(jnp.bfloat16)
 
 
 def _attn_paired_rollout(
@@ -406,10 +402,10 @@ def _attn_paired_rollout(
                 s_abs = s0 + sb_off
                 o0 = s_buf[idx, sb_off : sb_off + 64, sb_off : sb_off + 128]
                 g0 = big_t_buf[W + c0 : W + c0 + 64, s_abs : s_abs + 128].astype(jnp.float32)
-                ag_t_buf[c0 : c0 + 64, s_abs : s_abs + 128] = (o0 * _fast_sigmoid(g0)).astype(jnp.bfloat16)
+                ag_t_buf[c0 : c0 + 64, s_abs : s_abs + 128] = (o0 * jax.nn.sigmoid(g0)).astype(jnp.bfloat16)
                 o1 = s_buf[idx, sb_off + 64 : sb_off + 128, sb_off : sb_off + 128]
                 g1 = big_t_buf[W + c0 + 64 : W + c0 + 128, s_abs : s_abs + 128].astype(jnp.float32)
-                ag_t_buf[c0 + 64 : c0 + 128, s_abs : s_abs + 128] = (o1 * _fast_sigmoid(g1)).astype(jnp.bfloat16)
+                ag_t_buf[c0 + 64 : c0 + 128, s_abs : s_abs + 128] = (o1 * jax.nn.sigmoid(g1)).astype(jnp.bfloat16)
 
     if n_pairs == 3:
         _qk_prep(0, 0)
@@ -793,7 +789,7 @@ def make_rollout_mega_6l_op(
     """Build Wave-8.5C Fast-Compile 2x3L Pure-NT Full-512 Zero-Transpose rollout operator."""
     _, mask_128_np, e128_oh_np, _ = _build_packed_128_tables(edge_type_39)
     mask_128_f32 = jnp.asarray(mask_128_np, dtype=jnp.float32)
-    e128_oh_bf16 = jnp.asarray(e128_oh_np, dtype=jnp.bfloat16)
+    e128_oh_f32 = jnp.asarray(e128_oh_np, dtype=jnp.float32)
 
     def _run_with_stacked_sb(
         sw: StackedRolloutWeights,
@@ -836,10 +832,10 @@ def make_rollout_mega_6l_op(
     def _mega_op(params: dict[str, jax.Array], cfg: V72ModelConfig, res_0: jax.Array, _edge_idx) -> jax.Array:
         sw = params.get("_stacked_rollout_w") if isinstance(params, dict) else None
         if not isinstance(sw, StackedRolloutWeights):
-            sw = pack_rollout_weights(params, cfg, e128_oh_bf16, mask_128_f32)
+            sw = pack_rollout_weights(params, cfg, e128_oh_f32, mask_128_f32)
         return _run_with_stacked(sw, cfg, res_0)
 
-    _mega_op.pack_weights = lambda params, cfg: pack_rollout_weights(params, cfg, e128_oh_bf16, mask_128_f32)  # type: ignore[attr-defined]
+    _mega_op.pack_weights = lambda params, cfg: pack_rollout_weights(params, cfg, e128_oh_f32, mask_128_f32)  # type: ignore[attr-defined]
     _mega_op.run_prestacked = _run_with_stacked  # type: ignore[attr-defined]
     _mega_op.run_prestacked_sb = _run_with_stacked_sb  # type: ignore[attr-defined]
     return _mega_op

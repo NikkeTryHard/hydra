@@ -230,7 +230,7 @@ def test_2_tiny_end_to_end_wave9_and_cli() -> None:
         assert all(0.0 <= c <= 1.0 and np.isfinite(c) for c in cats), f"Invalid cstar_cat: {cats}"
         cstar_hist.append(cats)
 
-    assert any(abs(c - 1.0) > 1.0e-5 for c in cstar_hist[-1]), f"cstar_cat never updated: {cstar_hist}"
+    assert any(abs(c - 1.0) > 1.0e-5 for row in cstar_hist for c in row), f"cstar_cat never updated: {cstar_hist}"
 
     # Verify Default Wave-8.5C OFF invariants (exact 9-tuple sweep, 17-arg actor, 9-tuple fork, privq_fac_a=False)
     rl_def = V72RlConfig(

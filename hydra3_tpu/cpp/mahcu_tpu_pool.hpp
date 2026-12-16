@@ -257,6 +257,12 @@ struct CohortBuffers {
     AlignedSlab<float> rewards4;      // [B, 4] terminal placement utility (arena PL) per abs seat
     AlignedSlab<float> ds4_pts;       // [B, 4] round score delta in raw 100-pt MahCu units per abs seat (* SCORE_UNIT_PTS=100.0 in Python)
     AlignedSlab<i32> scores4;         // [B, 4] raw score (in 100-pt units) of current state
+    AlignedSlab<u64> game_wall_seed;  // [B] active hanchan wall seed (shared across CRN quad when crn_group==4)
+    AlignedSlab<i32> quad_gen;        // [B] low 31-bit per-lane hanchan counter (matches across CRN quad)
+    AlignedSlab<i32> round_key;       // [B] (round << 8) | min(honba, 255)
+    AlignedSlab<i32> round_dealer;    // [B] current kyoku dealer seat (0..3)
+    AlignedSlab<i32> init_dealer;     // [B] initial East-1 dealer seat (0..3, init_wind[d]==0)
+    AlignedSlab<i32> kyotaku;         // [B] current riichi sticks on table
 
     // Per-step combat & style telemetry (exact parity with clearml_v72_tailer.py!)
     AlignedSlab<u8> step_call_opp;    // [B] 1 if any meld call (chi/pon/open-kan) was legal before step
@@ -385,6 +391,12 @@ struct CohortBuffers {
         rewards4.allocate(static_cast<std::size_t>(b) * 4U);
         ds4_pts.allocate(static_cast<std::size_t>(b) * 4U);
         scores4.allocate(static_cast<std::size_t>(b) * 4U);
+        game_wall_seed.allocate(static_cast<std::size_t>(b));
+        quad_gen.allocate(static_cast<std::size_t>(b));
+        round_key.allocate(static_cast<std::size_t>(b));
+        round_dealer.allocate(static_cast<std::size_t>(b));
+        init_dealer.allocate(static_cast<std::size_t>(b));
+        kyotaku.allocate(static_cast<std::size_t>(b));
 
         step_call_opp.allocate(static_cast<std::size_t>(b));
         step_call_chosen.allocate(static_cast<std::size_t>(b));
@@ -492,14 +504,22 @@ public:
         u64 seed,
         int rank = 0,
         int tc_mult = 16,
-        bool privq_factorization_a = false
+        bool privq_factorization_a = false,
+        int crn_group = 1
     )
         : batch_(batch_per_cohort),
           num_cohorts_(std::max(1, num_cohorts)),
           tc_mult_(tc_mult),
           base_seed_(seed),
           rank_(rank),
+          crn_group_(crn_group),
           pool_(num_threads > 0 ? num_threads : std::max(1, static_cast<int>(std::thread::hardware_concurrency()))) {
+        if (crn_group_ != 1 && crn_group_ != 4) {
+            throw std::invalid_argument("MahCuTpuPool: crn_group must be 1 or 4");
+        }
+        if (crn_group_ == 4 && (batch_ % 4) != 0) {
+            throw std::invalid_argument("MahCuTpuPool: crn_group=4 requires batch_per_cohort divisible by 4");
+        }
         std::string err;
         if (!load_tables(tables_dir, table_set_, err)) {
             throw std::runtime_error("Failed to load MahCu tables from " + tables_dir + ": " + err);
@@ -540,10 +560,7 @@ public:
         pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
             int chunk_tc = 0;
             for (int g = lo; g < hi; ++g) {
-                gg[g] += 1ULL;
-                sd[g] = derive_game_seed(base_seed_, rank_, cohort, g, gg[g]);
-                dl[g] = 0U;
-                reset_with_seed(tables_, st[g], sd[g], dl[g], ecfg_);
+                reset_lane_crn(cohort, g, st[g], sd[g], dl[g], gg[g]);
                 bf.prev_actor_seat.ptr[g] = static_cast<i32>(st[g].current_player);
                 bf.term_done.ptr[g] = 0U;
                 bf.kyoku_done.ptr[g] = 0U;
@@ -578,12 +595,15 @@ public:
 
     // Duplicate-deal quad reset for low-variance held-out evaluation (4 games per quad
     // share identical wall seed and crn_round_wall_key across seat rotations 0..3).
+    // Exact 1:1 CUDA eval_quad_seed parity (v72_eval_stats.hpp:16-25) with ADR-V72-038 indep_dir_seeds.
     void reset_eval_quads(
         int cohort,
         u64 eval_seed,
         u64 quad_offset,
         bool encode_priv = false,
-        bool skip_compact = false
+        bool skip_compact = false,
+        bool swap_seats = false,
+        bool indep_dir_seeds = true
     ) {
         check_cohort(cohort);
         if ((batch_ % 4) != 0) {
@@ -595,12 +615,15 @@ public:
         auto& bf = bufs_[cohort];
         std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
         std::atomic<int> total_tc{0};
+        const u64 dir_salt =
+            (indep_dir_seeds && swap_seats) ? 0x3F1B72D19E3779B9ULL : 0x00000000E7A172D1ULL;
+        const u64 base_mixed = mix_u64(eval_seed ^ dir_salt);
 
         pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
             int chunk_tc = 0;
             for (int g = lo; g < hi; ++g) {
-                const u64 qid = quad_offset + static_cast<u64>(g / 4);
-                sd[g] = splitmix64(eval_seed ^ splitmix64(qid + 1ULL));
+                const int quad_1based = static_cast<int>(quad_offset + static_cast<u64>(g / 4)) + 1;
+                sd[g] = lane_seed(base_mixed, quad_1based);
                 dl[g] = 0U;
                 reset_with_seed(tables_, st[g], sd[g], dl[g], ecfg_);
                 bf.prev_actor_seat.ptr[g] = static_cast<i32>(st[g].current_player);
@@ -777,10 +800,7 @@ public:
                         bf.term_rank4.ptr[g * 4 + order[r]] = static_cast<i8>(r);
                     }
                     if (auto_reset) {
-                        gg[g] += 1ULL;
-                        sd[g] = derive_game_seed(base_seed_, rank_, cohort, g, gg[g]);
-                        dl[g] = 0U;
-                        reset_with_seed(tables_, s, sd[g], dl[g], ecfg_);
+                        reset_lane_crn(cohort, g, s, sd[g], dl[g], gg[g]);
                         bf.is_terminated.ptr[g] = 0U;
                         bf.dead_cleared.ptr[g] = 0U;
                         bf.fork_frozen.ptr[g] = 0U;
@@ -1566,8 +1586,36 @@ public:
     int num_cohorts() const noexcept { return num_cohorts_; }
     int num_threads() const noexcept { return pool_.num_threads(); }
     bool privq_factorization_a() const noexcept { return meta_.privq_factorization_a; }
+    int crn_group() const noexcept { return crn_group_; }
 
 private:
+    void reset_lane_crn(
+        int cohort,
+        int g,
+        State& s,
+        u64& sd_g,
+        u32& dl_g,
+        u64& gg_g
+    ) const noexcept {
+        gg_g += 1ULL;
+        dl_g = 0U;
+        if (crn_group_ == 4) {
+            const int q = g / 4;
+            const int k = g & 3;
+            sd_g = derive_game_seed(base_seed_, rank_, cohort, q, gg_g);
+            WallRng rng = dealer_rng_init(sd_g);
+            const int dealer0 = static_cast<int>(rng_below(rng, kPlayers));
+            const int dealer = (dealer0 + k) & 3;
+            WallSlot slot;
+            const u32 wall_key = ecfg_.crn_round_wall_key ? crn_wall_key(0, 0) : dl_g;
+            prepare_next_wall(tables_, ecfg_.rules, sd_g, wall_key, slot);
+            ++dl_g;
+            reset_with_dealer<false>(tables_, s, dealer, slot.round, ecfg_);
+        } else {
+            sd_g = derive_game_seed(base_seed_, rank_, cohort, g, gg_g);
+            reset_with_seed(tables_, s, sd_g, dl_g, ecfg_);
+        }
+    }
     void pack_flat_part_payload(const CohortBuffers& bf, FlatPartBuffer& fb, int n_maj, int n_min) noexcept {
         const auto& L = fb.layout;
         const int b_maj = L.b_maj;
@@ -1687,6 +1735,20 @@ private:
         for (int p = 0; p < 4; ++p) {
             bf.scores4.ptr[g * 4 + p] = s.round.score[p];
         }
+        bf.game_wall_seed.ptr[g] = seeds_[cohort][g];
+        bf.quad_gen.ptr[g] = static_cast<i32>(game_gen_[cohort][g] & 0x7FFFFFFFULL);
+        bf.round_key.ptr[g] =
+            (static_cast<i32>(s.round.round) << 8) | std::min(static_cast<int>(s.round.honba), 255);
+        bf.round_dealer.ptr[g] = static_cast<i32>(s.round.dealer);
+        int init_d = 0;
+        for (int p = 0; p < 4; ++p) {
+            if (s.round.init_wind[p] == 0) {
+                init_d = p;
+                break;
+            }
+        }
+        bf.init_dealer.ptr[g] = init_d;
+        bf.kyotaku.ptr[g] = static_cast<i32>(s.round.kyotaku);
 
         ShantenOutV71 sh{};
         u16* pub_dst = bf.tok_pub.ptr + static_cast<std::size_t>(g) * 39U * 96U;
@@ -1783,6 +1845,12 @@ private:
 
         bf.actor_seat.ptr[du] = bf.actor_seat.ptr[su];
         std::memcpy(bf.scores4.ptr + du * 4U, bf.scores4.ptr + su * 4U, 4U * sizeof(i32));
+        bf.game_wall_seed.ptr[du] = bf.game_wall_seed.ptr[su];
+        bf.quad_gen.ptr[du] = bf.quad_gen.ptr[su];
+        bf.round_key.ptr[du] = bf.round_key.ptr[su];
+        bf.round_dealer.ptr[du] = bf.round_dealer.ptr[su];
+        bf.init_dealer.ptr[du] = bf.init_dealer.ptr[su];
+        bf.kyotaku.ptr[du] = bf.kyotaku.ptr[su];
         std::memcpy(bf.tok_pub.ptr + du * 39U * 96U, bf.tok_pub.ptr + su * 39U * 96U, 39U * 96U * sizeof(u16));
         std::memcpy(
             bf.tok_pub_pad128.ptr + du * 39U * 128U,
@@ -1866,6 +1934,7 @@ private:
     int tc_mult_ = 16;
     u64 base_seed_ = 1ULL;
     int rank_ = 0;
+    int crn_group_ = 1;
     WorkPool pool_;
 
     std::vector<std::vector<State>> states_;

@@ -106,6 +106,12 @@ nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
     d["term_rank4"] = view_nd(bf.term_rank4.ptr, {B, 4U}, self_obj);
     d["ds4_pts"] = view_nd(bf.ds4_pts.ptr, {B, 4U}, self_obj);
     d["scores4"] = view_nd(bf.scores4.ptr, {B, 4U}, self_obj);
+    d["game_wall_seed"] = view_nd(bf.game_wall_seed.ptr, {B}, self_obj);
+    d["quad_gen"] = view_nd(bf.quad_gen.ptr, {B}, self_obj);
+    d["round_key"] = view_nd(bf.round_key.ptr, {B}, self_obj);
+    d["round_dealer"] = view_nd(bf.round_dealer.ptr, {B}, self_obj);
+    d["init_dealer"] = view_nd(bf.init_dealer.ptr, {B}, self_obj);
+    d["kyotaku"] = view_nd(bf.kyotaku.ptr, {B}, self_obj);
     d["step_call_opp"] = view_nd(bf.step_call_opp.ptr, {B}, self_obj);
     d["step_call_chosen"] = view_nd(bf.step_call_chosen.ptr, {B}, self_obj);
     d["step_riichi_opp"] = view_nd(bf.step_riichi_opp.ptr, {B}, self_obj);
@@ -180,7 +186,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
 
     nb::class_<MahCuTpuPool>(m, "MahCuTpuPool")
         .def(
-            nb::init<const std::string&, int, int, int, std::uint64_t, int, int, bool>(),
+            nb::init<const std::string&, int, int, int, std::uint64_t, int, int, bool, int>(),
             nb::arg("tables_dir"),
             nb::arg("batch_per_cohort"),
             nb::arg("num_cohorts") = 2,
@@ -188,7 +194,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("seed") = 1ULL,
             nb::arg("rank") = 0,
             nb::arg("tc_mult") = 16,
-            nb::arg("privq_factorization_a") = false
+            nb::arg("privq_factorization_a") = false,
+            nb::arg("crn_group") = 1
         )
         .def(
             "reset_cohort",
@@ -207,15 +214,21 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                std::uint64_t eval_seed,
                std::uint64_t quad_offset,
                bool encode_priv,
-               bool skip_compact) {
+               bool skip_compact,
+               bool swap_seats,
+               bool indep_dir_seeds) {
                 nb::gil_scoped_release release;
-                self.reset_eval_quads(cohort, eval_seed, quad_offset, encode_priv, skip_compact);
+                self.reset_eval_quads(
+                    cohort, eval_seed, quad_offset, encode_priv, skip_compact, swap_seats, indep_dir_seeds
+                );
             },
             nb::arg("cohort"),
             nb::arg("eval_seed"),
             nb::arg("quad_offset") = 0ULL,
             nb::arg("encode_priv") = false,
-            nb::arg("skip_compact") = false
+            nb::arg("skip_compact") = false,
+            nb::arg("swap_seats") = false,
+            nb::arg("indep_dir_seeds") = true
         )
         .def(
             "step_and_encode",
@@ -521,5 +534,6 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         .def_prop_ro("num_cohorts", &MahCuTpuPool::num_cohorts)
         .def_prop_ro("num_threads", &MahCuTpuPool::num_threads)
         .def_prop_ro("privq_factorization_a", &MahCuTpuPool::privq_factorization_a)
+        .def_prop_ro("crn_group", &MahCuTpuPool::crn_group)
         .def_prop_ro("fork_snap_count", &MahCuTpuPool::fork_snap_count);
 }

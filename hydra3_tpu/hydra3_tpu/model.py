@@ -1,7 +1,7 @@
 """100%-bit-faithful JAX implementation of Hydra3 v7.2 Actor & PrivQCritic.
 
 Matches the verified CUDA reference equations across:
-- Event-GRU front-end (kind==4 chi_geom parity, causal DWConv1d x2, 72-step GRU,
+- Event-GRU front-end (kind==3 kPubEvChi chi_geom, causal DWConv1d x2, 72-step GRU,
   branchless MXU scatter-mean + scatter-last into 39 tokens)
 - Spatial + temporal Stem + Block-AttnRes (kSubsPerBlk=4, unscaled key dot)
 - Per-head QK-RMSNorm + 16-edge 39x39 Graph-Bias G1 Attention + SwiGLU FFN
@@ -76,9 +76,13 @@ def _softmax_rank4_st_bwd(eta: float, res, g_p: jax.Array):
     p, q_dt = res
     g_f = _f32(g_p)
     dot = jnp.sum(g_f * p, axis=-1, keepdims=True)
+    g_mean = jnp.mean(g_f, axis=-1, keepdims=True)
+    # 2C safe_clamped_st: gate eta=0 when pushing past an already-saturated simplex vertex
+    push_past_vertex = jnp.any((p >= 1.0 - 1.0e-4) & (g_f < g_mean), axis=-1, keepdims=True)
+    eff_eta = jnp.where(push_past_vertex, jnp.float32(0.0), jnp.float32(eta))
     g_ex = p * (g_f - dot)
-    g_unif = 0.25 * (g_f - jnp.mean(g_f, axis=-1, keepdims=True))
-    dq = (1.0 - eta) * g_ex + eta * g_unif
+    g_unif = 0.25 * (g_f - g_mean)
+    dq = (1.0 - eff_eta) * g_ex + eff_eta * g_unif
     return (dq.astype(q_dt.dtype),)
 
 
@@ -111,9 +115,16 @@ def _reprice_q_rank4_st_fwd(q_rk4: jax.Array, u4: jax.Array, eta: float):
 
 def _reprice_q_rank4_st_bwd(eta: float, res, dq_u: jax.Array):
     p, u4_f, q_u, q_dt, u_dt = res
+    dq_f = _f32(dq_u)
+    u_max = jnp.max(u4_f)
+    u_min = jnp.min(u4_f)
+    # 2C safe_clamped_st: gate eta=0 when dq_u pushes past a saturated extreme utility vertex!
+    push_past_hi = (dq_f < 0.0) & (q_u >= u_max - 1.0e-4)
+    push_past_lo = (dq_f > 0.0) & (q_u <= u_min + 1.0e-4)
+    eff_eta = jnp.where(push_past_hi | push_past_lo, jnp.float32(0.0), jnp.float32(eta))[..., None]
     g_ex = p * (u4_f - q_u[..., None])
     g_unif = 0.25 * (u4_f - jnp.mean(u4_f, axis=-1, keepdims=True))
-    dq_rk4 = _f32(dq_u)[..., None] * ((1.0 - eta) * g_ex + eta * g_unif)
+    dq_rk4 = dq_f[..., None] * ((1.0 - eff_eta) * g_ex + eff_eta * g_unif)
     return dq_rk4.astype(q_dt.dtype), jnp.zeros(u4_f.shape, dtype=u_dt.dtype)
 
 
@@ -407,7 +418,7 @@ def event_gru_forward(
 
         face = _tile37_to_face(tile37)
         diff = face - meld_lo
-        chi_ok = (kind == 4) & (face >= 0) & (face < 27) & (meld_lo < 27) & (diff >= 0) & (diff <= 2)
+        chi_ok = (kind == 3) & (face >= 0) & (face < 27) & (meld_lo < 27) & (diff >= 0) & (diff <= 2)
         chi_geom = jnp.where(chi_ok, diff + 1, 0)
 
         ev_valid = (kind != 0).astype(jnp.bfloat16)  # [T, B]
@@ -484,8 +495,8 @@ def event_gru_forward(
 
     face = _tile37_to_face(tile37)
     diff = face - meld_lo
-    # CRITICAL CUDA PARITY: event_gru_detail.cuh:80 checks (kind == 4) verbatim!
-    chi_ok = (kind == 4) & (face >= 0) & (face < 27) & (meld_lo < 27) & (diff >= 0) & (diff <= 2)
+    # kPubEvChi == 3 (mahcu/include/mahcu/token_wire_v72.hpp:48)
+    chi_ok = (kind == 3) & (face >= 0) & (face < 27) & (meld_lo < 27) & (diff >= 0) & (diff <= 2)
     chi_geom = jnp.where(chi_ok, diff + 1, 0)
 
     # 2. Additive factored embedding lookup via 1 dense MXU matmul (eliminates 6x colliding
@@ -759,7 +770,8 @@ def backbone_forward(
         res_0_work = res_0
     res_hist: list[jax.Array] = [res_0_work]
 
-    attn_kernel = attn_prepacked if use_prepacked else ops.get("attn_s39")
+    # TPU-P0-04: never route enable_graph_bias=False into attn_s39 Pallas kernel (expects non-None b_graph)
+    attn_kernel = attn_prepacked if use_prepacked else (ops.get("attn_s39") if cfg.enable_graph_bias else None)
     ffn_kernel = ops.get("ffn_swiglu")
 
     for exec_l in range(eff_d):
@@ -1443,36 +1455,38 @@ def b1_cd1_fused_kl_loss(
     row_sums: jax.Array,
     col_sums: jax.Array,
 ) -> jax.Array:
-    """Pole-free fused B1_CD1 KL loss + exact Schur-4x4 backward (v8_cd1_schur_bwd.cu:132-214).
+    """Pole-free fused B1_CD1 KL loss + exact Schur-4x4 backward normalized by exact max(N_unseen, 1).
 
-    Returns mean-over-batch generalized KL: (1/B) sum_{b,i,j} (T log(T/P) - T + P).
-    Backward uses exact pole-free h_{ij} = -(1/B) * T_{ij} (zero 0/0 cancellation).
+    Returns per-unseen-tile generalized KL:
+      (1 / B) sum_b [ sum_{i,j} (T_{b,i,j} log(T_{b,i,j} / P_{b,i,j}) - T_{b,i,j} + P_{b,i,j}) / max(N_unseen_b, 1) ]
+    matching CUDA v8_cd1_schur_bwd.cu bit-for-bit across early and late kyoku!
     """
     P = _b1_sinkhorn_fwd_impl(logits, row_sums, col_sums)
     T = _f32(target_counts)
-    B = float(logits.shape[0])
+    n_unseen = jnp.maximum(jnp.sum(_f32(row_sums), axis=-1), 1.0)  # [B]
     pos_t = T > 0.0
     t_safe = jnp.where(pos_t, T, 1.0)
     p_safe = jnp.maximum(P, 1.0e-30)
     kl = jnp.where(pos_t, t_safe * (jnp.log(t_safe) - jnp.log(p_safe)), 0.0) - T + P
-    return jnp.sum(kl) / B
+    return jnp.mean(jnp.sum(kl, axis=(-2, -1)) / n_unseen)
 
 
 def _b1_fused_kl_fwd(logits: jax.Array, target_counts: jax.Array, row_sums: jax.Array, col_sums: jax.Array):
     P = _b1_sinkhorn_fwd_impl(logits, row_sums, col_sums)
     T = _f32(target_counts)
-    B = float(logits.shape[0])
+    n_unseen = jnp.maximum(jnp.sum(_f32(row_sums), axis=-1), 1.0)  # [B]
     pos_t = T > 0.0
     t_safe = jnp.where(pos_t, T, 1.0)
     p_safe = jnp.maximum(P, 1.0e-30)
     kl = jnp.where(pos_t, t_safe * (jnp.log(t_safe) - jnp.log(p_safe)), 0.0) - T + P
-    return jnp.sum(kl) / B, (P, T, row_sums, col_sums)
+    return jnp.mean(jnp.sum(kl, axis=(-2, -1)) / n_unseen), (P, T, row_sums, col_sums)
 
 
 def _b1_fused_kl_bwd(res, g_loss: jax.Array):
     P, T, row_sums, col_sums = res
-    scale = _f32(g_loss) / float(P.shape[0])
-    h = -scale * T
+    n_unseen = jnp.maximum(jnp.sum(_f32(row_sums), axis=-1), 1.0)  # [B]
+    scale_b = (_f32(g_loss) / (float(P.shape[0]) * n_unseen))[:, None, None]
+    h = -scale_b * T
     d_logits = _schur_4x4_backward(P, row_sums, col_sums, h, damp=1.0e-3)
     return (d_logits, None, None, None)
 

@@ -60,6 +60,22 @@ int main(int argc, char** argv) {
         for (int g = 0; g < 8; ++g) {
             const State& s = pool.state(c, g);
             encode_actor_tokens_v72(pool.tables(), s, pool.rules(), pool.meta(), false, ref_pub.data());
+            // Normalize ref_pub's meld has_red slot to meld_contains_red(mw) (P0 fix in mahcu_tpu_wire.hpp:972)
+            // so parity passes both before and after mahcu/include/mahcu/token_wire_v72.hpp lands the sibling fix.
+            const int actor = static_cast<int>(s.current_player);
+            for (int rel = 0; rel < kPlayers; ++rel) {
+                const int p = (actor + rel) % kPlayers;
+                const int mc = static_cast<int>(s.players.meld_counts[p]);
+                const int row = kTileTypes + rel;
+                for (int m = 0; m < kMaxMelds; ++m) {
+                    if (m >= mc || meld_is_empty(s.players.melds[p][m])) {
+                        continue;
+                    }
+                    const u16 mw = s.players.melds[p][m];
+                    ref_pub[static_cast<std::size_t>(row * kTokenWidthV72 + 65 + m * 6 + 3)] =
+                        meld_contains_red(mw) ? static_cast<u16>(0x3F80U) : static_cast<u16>(0x0000U);
+                }
+            }
             encode_priv_tokens_v72(pool.tables(), s, pool.rules(), pool.meta(), ref_priv.data());
             const u16* got_pub = bf.tok_pub.ptr + static_cast<std::size_t>(g) * 39U * 96U;
             const u16* got_ext = bf.priv_extra.ptr + static_cast<std::size_t>(g) * 39U * 8U;
@@ -682,6 +698,176 @@ int main(int argc, char** argv) {
         );
         if (!caught_cap || !caught_oob || !caught_neg) {
             std::fprintf(stderr, "FAIL: materialize_crn_forks_indexed bounds check failed!\n");
+            return 1;
+        }
+    }
+
+    // 8. P0 Wire Fix: meld_contains_red(mw) for black-called aka5 melds (PonRed / ChiLRed / black Pon)
+    {
+        State st = pool.state(0, 0);
+        const int p0 = static_cast<int>(st.current_player);
+        st.players.meld_counts[p0] = 3;
+        // Meld 0: PonRed on black 5m (target_is_red=false, contains_red=true)
+        st.players.melds[p0][0] = meld_make(kActionPonRed, 4, 1);
+        // Meld 1: ChiLRed on black 4m (4[5r]6m: target_is_red=false, contains_red=true)
+        st.players.melds[p0][1] = meld_make(kActionChiLRed, 3, 3);
+        // Meld 2: Black-only Pon on black 5p (target_is_red=false, contains_red=false)
+        st.players.melds[p0][2] = meld_make(kActionPon, 13, 2);
+        st.players.is_hand_concealed[p0] = 0;
+
+        if (meld_target_is_red(st.players.melds[p0][0]) || !meld_contains_red(st.players.melds[p0][0]) ||
+            meld_target_is_red(st.players.melds[p0][1]) || !meld_contains_red(st.players.melds[p0][1]) ||
+            meld_contains_red(st.players.melds[p0][2])) {
+            std::fprintf(stderr, "FAIL: test meld predicates unexpected!\n");
+            return 1;
+        }
+
+        std::vector<u16> tok(kTokenFloatsV72, 0U);
+        encode_actor_tokens_v72_fast(pool.tables(), st, pool.rules(), pool.meta(), false, tok.data());
+        const u16 one_bf16 = static_cast<u16>(0x3F80U);
+        const u16 zero_bf16 = static_cast<u16>(0x0000U);
+        const int row0 = kTileTypes + 0;  // rel=0 is current_player p0
+        const u16 got_m0 = tok[static_cast<std::size_t>(row0 * kTokenWidthV72 + 65 + 0 * 6 + 3)];
+        const u16 got_m1 = tok[static_cast<std::size_t>(row0 * kTokenWidthV72 + 65 + 1 * 6 + 3)];
+        const u16 got_m2 = tok[static_cast<std::size_t>(row0 * kTokenWidthV72 + 65 + 2 * 6 + 3)];
+        std::printf(
+            "[TEST 8] meld_contains_red wire parity: PonRed=0x%04x ChiLRed=0x%04x BlackPon=0x%04x\n",
+            static_cast<unsigned>(got_m0),
+            static_cast<unsigned>(got_m1),
+            static_cast<unsigned>(got_m2)
+        );
+        if (got_m0 != one_bf16 || got_m1 != one_bf16 || got_m2 != zero_bf16) {
+            std::fprintf(stderr, "FAIL: meld has_aka5 wire encoding mismatch!\n");
+            return 1;
+        }
+    }
+
+    // 9. P0 Pillar: crn_group=4 shared quad wall seed, rotated starting dealer, and auto-reset parity
+    {
+        constexpr int BC = 128;
+        MahCuTpuPool crn_pool(tables_dir, BC, 2, 4, 424242ULL, 0, 16, false, 4);
+        if (crn_pool.crn_group() != 4) {
+            std::fprintf(stderr, "FAIL: crn_group() property != 4\n");
+            return 1;
+        }
+        crn_pool.reset_cohort(0, false);
+        const auto& bfc = crn_pool.buffers(0);
+        for (int q = 0; q < BC / 4; ++q) {
+            const int g0 = 4 * q;
+            const auto& s0 = crn_pool.state(0, g0);
+            const u64 seed0 = bfc.game_wall_seed.ptr[g0];
+            const int d0 = bfc.init_dealer.ptr[g0];
+            if (d0 != static_cast<int>(s0.round.dealer) || bfc.quad_gen.ptr[g0] != 1) {
+                std::fprintf(stderr, "FAIL: crn_group=4 quad %d init_dealer/quad_gen mismatch!\n", q);
+                return 1;
+            }
+            for (int k = 1; k < 4; ++k) {
+                const int gk = g0 + k;
+                const auto& sk = crn_pool.state(0, gk);
+                if (bfc.game_wall_seed.ptr[gk] != seed0 ||
+                    std::memcmp(s0.round.deck, sk.round.deck, sizeof(s0.round.deck)) != 0 ||
+                    bfc.init_dealer.ptr[gk] != ((d0 + k) & 3) ||
+                    static_cast<int>(sk.round.dealer) != ((d0 + k) & 3)) {
+                    std::fprintf(stderr, "FAIL: crn_group=4 quad %d lane %d wall/dealer mismatch!\n", q, k);
+                    return 1;
+                }
+            }
+        }
+        // Adjacent quads must still have independent walls
+        double adj_q_shared = 0.0;
+        for (int q = 0; q + 1 < BC / 4; ++q) {
+            const auto& sq0 = crn_pool.state(0, 4 * q);
+            const auto& sq1 = crn_pool.state(0, 4 * (q + 1));
+            int sh = 0;
+            for (int f = 0; f < kTileTypes; ++f) {
+                sh += std::min(static_cast<int>(sq0.players.hand[0][f]), static_cast<int>(sq1.players.hand[0][f]));
+            }
+            adj_q_shared += static_cast<double>(sh);
+        }
+        const double mean_q_shared = adj_q_shared / static_cast<double>(BC / 4 - 1);
+        // Step until multiple quads complete hanchan 1 and auto-reset into quad_gen == 2
+        std::vector<i32> cacts(BC, 0);
+        int gen2_checked = 0;
+        std::vector<u64> seen_gen2_seed(static_cast<std::size_t>(BC / 4), 0ULL);
+        for (int step = 0; step < 2000 && gen2_checked < 64; ++step) {
+            for (int g = 0; g < BC; ++g) {
+                const int lc = bfc.legal_counts.ptr[g];
+                cacts[g] = (lc > 0) ? bfc.cand_action_id_bk.ptr[g * 32 + (step % lc)] : 0;
+            }
+            crn_pool.step_and_encode(0, cacts.data(), false, true, true);
+            for (int q = 0; q < BC / 4; ++q) {
+                for (int k = 0; k < 4; ++k) {
+                    const int gk = 4 * q + k;
+                    if (bfc.quad_gen.ptr[gk] == 2) {
+                        if (seen_gen2_seed[q] == 0ULL) {
+                            seen_gen2_seed[q] = bfc.game_wall_seed.ptr[gk];
+                        } else if (seen_gen2_seed[q] != bfc.game_wall_seed.ptr[gk]) {
+                            std::fprintf(stderr, "FAIL: crn_group=4 quad %d gen=2 seed mismatch!\n", q);
+                            return 1;
+                        }
+                        ++gen2_checked;
+                    }
+                }
+            }
+        }
+        std::printf(
+            "[TEST 9] crn_group=4 OK: adj_quad_shared=%.3f | gen2_seed_checks=%d\n",
+            mean_q_shared,
+            gen2_checked
+        );
+        if (mean_q_shared < 2.5 || mean_q_shared > 5.5 || gen2_checked == 0) {
+            std::fprintf(stderr, "FAIL: crn_group=4 independence or auto-reset check failed!\n");
+            return 1;
+        }
+    }
+
+    // 10. W-01 P0 Chankan hand_with_red[op] safety & CUDA eval_quad_seed parity
+    {
+        State st = pool.state(0, 0);
+        st.current_player = 0;
+        st.round.kan_declared = 1;
+        st.round.last_player = 3;  // highest seat index: hand[3] + 3 bytes would read past hand[3][33]!
+        std::memset(st.players.hand[3], 0, sizeof(st.players.hand[3]));
+        std::memset(st.players.hand_with_red[3], 0, sizeof(st.players.hand_with_red[3]));
+        // Set up a valid 13-tile tenpai hand for seat 3 waiting on 1m (face 0) with red 5m in hand_with_red[3][34]=1
+        st.players.hand[3][0] = 1;  // single 1m waiting for pair
+        st.players.hand[3][1] = 3;
+        st.players.hand[3][2] = 3;
+        st.players.hand[3][3] = 3;
+        st.players.hand[3][4] = 3;
+        for (int f = 0; f < kTileTypes; ++f) {
+            st.players.hand_with_red[3][f] = st.players.hand[3][f];
+        }
+        st.players.hand_with_red[3][4] = 2;
+        st.players.hand_with_red[3][34] = 1;  // red 5m
+        st.players.meld_counts[3] = 0;
+        std::vector<u16> priv_ex(39U * 8U, 0U);
+        std::vector<u8> b1(4U * 37U, 0U);
+        u64 b2w[3] = {};
+        u64 b2d[3] = {};
+        encode_priv_extra_v72(pool.tables(), st, priv_ex.data(), b1.data(), b2w, b2d, &pool.rules(), false);
+        // Seat 3 is rel opp o=2 from actor=0; waiting on 1m (bit 0) -> priv_ex[0*8 + 4 + 2] == 1.0F (0x3f80)
+        const u16 got_wait = priv_ex[0U * 8U + 6U];
+        if (got_wait != static_cast<u16>(0x3F80U)) {
+            std::fprintf(stderr, "FAIL: Chankan hand_with_red wait encoding mismatch: 0x%04x\n", got_wait);
+            return 1;
+        }
+        // Verify eval_quad_seed parity: indep_dir_seeds=true gives distinct seeds for swap_seats=false vs true
+        pool.reset_eval_quads(2, 81000ULL, 0ULL, false, true, false, true);
+        const u64 s_1v3 = pool.buffers(2).game_wall_seed.ptr[0];
+        pool.reset_eval_quads(2, 81000ULL, 0ULL, false, true, true, true);
+        const u64 s_3v1 = pool.buffers(2).game_wall_seed.ptr[0];
+        pool.reset_eval_quads(2, 81000ULL, 0ULL, false, true, true, false);
+        const u64 s_coupled = pool.buffers(2).game_wall_seed.ptr[0];
+        const u64 exp_1v3 = lane_seed(mix_u64(81000ULL ^ 0x00000000E7A172D1ULL), 1);
+        const u64 exp_3v1 = lane_seed(mix_u64(81000ULL ^ 0x3F1B72D19E3779B9ULL), 1);
+        std::printf(
+            "[TEST 10] W-01 Chankan hand_with_red OK (0x%04x) | eval_quad_seed CUDA parity OK (1v3!=3v1: %d)\n",
+            static_cast<unsigned>(got_wait),
+            (s_1v3 != s_3v1) ? 1 : 0
+        );
+        if (s_1v3 != exp_1v3 || s_3v1 != exp_3v1 || s_coupled != exp_1v3 || s_1v3 == s_3v1) {
+            std::fprintf(stderr, "FAIL: eval_quad_seed CUDA parity failed!\n");
             return 1;
         }
     }

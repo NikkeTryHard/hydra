@@ -1,25 +1,30 @@
-"""Production Pure Zero-RL v7.2 TPU Training Entrypoint (Full Post-Round-2.5 Feature Parity).
+"""Production Clean Pure Zero-RL v7.2-Clean TPU Training Entrypoint.
 
 Supports:
-- 1:1 CUDA-compatible F32 safetensors checkpoints (actor.ema / privq.ema).
-- Full Tier-2 Pallas Mosaic TPU SOL kernels (16.4k dec/s EP1 / 9.7k dec/s EP2 on v6e-1).
-- On-HBM Shuffled Critic Replay Ring (`--critic-replay-gens`, `--critic-replay-passes`).
-- Mixed-Self Frozen League (`--league-ckpt`, `--frozen-league-frac`) + dynamic best-self pool.
-- Co-Accumulated G1-TV Delayed Terminal-Verified Critic (`--tv-critic-slots`, `--tv-critic-weight`).
-- Rollout-Wide Cross-Kyoku CRN Counterfactual Forks (`--fork-max-count`, `--fork-horizon`).
-- Fast Duplicate-Deal Bidirectional TPU H2H Mid-Evals (`--eval-every`, `--eval-quads-per-dir`).
-- Full ClearML-tailer-compatible JSONL metrics, alerts, and eval JSONs.
+- 1:1 CUDA-compatible F32 safetensors checkpoints with atomic fsync + __metadata__ + canary logit hash.
+- Full Tier-2 Pallas Mosaic TPU SOL kernels (exact sigmoid + FP32 b_graph).
+- Exact B1 / max(N_unseen, 1) normalization, Event-GRU kPubEvChi=3, safe_clamped_st, dual_clip-DR.
+- Per-Head Pion(2,3) + Whole-Matrix Pion(3,2), True Full-Network Cautious-AdamW (--no-muon), Hyperball.
+- Forward-KL EMAgnet, VRPO v2 two-timescale LR, Decaying Clip, ADR-026 4-cat entropy floor.
+- crn_group=4 exact wall-luck LOO, persistent hanchan-scoped PFSP league (>=25% 1v3), optional V_GRP.
+- Flat-Pool Horizon-Independent Stratified Bernoulli G1-TV (0% held-out leakage, 0 length bias).
+- Preemption-proof resume_bundle/ (actor/privq latest+ema+eval_ema, opt_state, tv_ring, rng_key,
+  TETHER EB cstar EMAs, league pool, start_gen-salted pool seed, SIGTERM/SIGINT graceful flush).
 """
 
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
+import contextlib
+import hashlib
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 _DEFAULT_SCOPED_VMEM_KIB = 73728
 _scoped_vmem_kib = str(_DEFAULT_SCOPED_VMEM_KIB)
@@ -43,26 +48,101 @@ from hydra3_tpu.config import (
 )
 from hydra3_tpu.eval_tpu import evaluate_h2h_tpu
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
+from hydra3_tpu.optim import resolve_opt_mode
 from hydra3_tpu.safetensors_io import (
+    compute_canary_logit_hash,
     count_params,
+    get_git_sha,
     init_model_params,
+    load_opt_state_safetensors,
     load_safetensors_params,
+    opt_state_to_numpy,
     params_to_numpy_f32,
+    save_opt_state_numpy,
     save_safetensors_numpy,
 )
 from hydra3_tpu.trainer import Hydra3TpuTrainer, make_initial_train_state
 
 
+def _splitmix64(x: int) -> int:
+    z = (int(x) + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+
+def derive_pool_seed(base_seed: int, start_gen: int) -> int:
+    """Salt pool RNG seed with start_gen so resumed runs NEVER replay gen-1 walls."""
+    if start_gen <= 1:
+        return int(base_seed)
+    mixed = _splitmix64(int(base_seed) ^ ((int(start_gen) * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF))
+    return int(mixed & 0x7FFFFFFF)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _parse_float4(spec: str, *, allow_empty: bool = False) -> tuple[float, float, float, float] | None:
+    s = spec.strip()
+    if not s:
+        if allow_empty:
+            return None
+        raise ValueError("Expected 4 comma-separated floats, got empty string")
+    parts = [float(tok.strip()) for tok in s.split(",") if tok.strip()]
+    if len(parts) != 4:
+        raise ValueError(f"Expected 4 comma-separated floats, got {spec!r}")
+    return (parts[0], parts[1], parts[2], parts[3])
+
+
+def _compute_pfsp_weights(n_pool: int, anchor_weight: float = 0.35) -> np.ndarray:
+    """Balanced multi-tier PFSP weights: anchor + recency-tilted historical snapshots."""
+    if n_pool <= 1:
+        return np.ones((max(1, n_pool),), dtype=np.float64)
+    w = np.zeros((n_pool,), dtype=np.float64)
+    w[0] = anchor_weight
+    rem = 1.0 - anchor_weight
+    # Mild recency tilt among snapshots 1..n_pool-1 so latest strong peers get frequent play
+    idx = np.arange(1, n_pool, dtype=np.float64)
+    sub = 0.5 + 0.5 * (idx / float(n_pool - 1))
+    w[1:] = rem * (sub / float(np.sum(sub)))
+    return w
+
+
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Hydra3 v7.2 Pure Zero-RL TPU Trainer (Post-Round-2.5)")
+    p = argparse.ArgumentParser(description="Hydra3 v7.2-Clean Pure Zero-RL TPU Trainer")
     p.add_argument("--preset", default="14m", choices=("14m", "14m_rec", "18m", "21m", "27m", "54m", "fast12m"))
     p.add_argument("--backend", default="tier2", choices=("xla", "tier15", "tier2"))
     p.add_argument("--tables-dir", required=True, help="Path to mahcu/assets")
     p.add_argument("--out-dir", required=True, help="Output directory for metrics, alerts, evals, checkpoints")
     p.add_argument("--init-actor", default="", help="Initial actor F32 safetensors")
     p.add_argument("--init-privq", default="", help="Initial privq F32 safetensors")
+    p.add_argument("--init-actor-ema", default="", help="Optional separate actor EMA safetensors")
+    p.add_argument("--init-privq-ema", default="", help="Optional separate privq EMA safetensors")
+    p.add_argument("--init-eval-ema", default="", help="Optional separate decoupled eval EMA safetensors")
+    p.add_argument("--init-actor-opt", default="", help="Optional actor optimizer state safetensors")
+    p.add_argument("--init-privq-opt", default="", help="Optional privq optimizer state safetensors")
+    p.add_argument("--resume-dir", default="", help="Preemption-proof resume directory (overrides init-* / start-gen)")
     p.add_argument("--league-ckpt", default="", help="Frozen anchor opponent safetensors (e.g. zero_rl_s1_14m)")
-    p.add_argument("--frozen-league-frac", type=float, default=0.25)
+    p.add_argument("--frozen-league-frac", type=float, default=0.375)
+    p.add_argument("--league-table-mix", default="0.25,0.25,0.25,0.25", help="4self,3v1,2v2,1v3 mix (empty => use frozen-league-frac)")
+    p.add_argument("--league-rotate-gens", type=int, default=16)
+    p.add_argument("--league-snapshot-every", type=int, default=160)
+    p.add_argument("--league-max-pool", type=int, default=8)
     p.add_argument("--gens", type=int, default=2560)
     p.add_argument("--start-gen", type=int, default=1)
     p.add_argument("--batch-per-cohort", type=int, default=512)
@@ -71,27 +151,50 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--pack-steps", type=int, default=4)
     p.add_argument("--ppo-epochs", type=int, default=1)
     p.add_argument("--critic-epochs", type=int, default=0, help="0 => match ppo_epochs; >0 => independent critic epochs")
-    p.add_argument("--num-minibatches", type=int, default=2)
+    p.add_argument("--num-minibatches", type=int, default=1, help="1 => TRUE 100%% on-policy 65,536 dec/step")
+    p.add_argument("--actor-accum-gens", type=int, default=1, help="Accumulate exact on-policy actor grads over K gens")
     p.add_argument("--critic-warmup-gens", type=int, default=15)
     p.add_argument("--lr-warmup-gens", type=int, default=40)
     p.add_argument("--actor-lr", type=float, default=8.0e-5)
     p.add_argument("--critic-lr", type=float, default=1.0e-4)
+    p.add_argument("--critic-lr-exp", type=float, default=0.5, help="VRPO v2 two-timescale critic LR exponent (0.5 => T^-0.5)")
     p.add_argument("--lr-min-ratio", type=float, default=0.20)
     p.add_argument("--clip-lo", type=float, default=0.04)
     p.add_argument("--clip-hi", type=float, default=0.06)
+    p.add_argument("--decay-clip", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--kl-ema-beta", type=float, default=0.02)
+    p.add_argument("--kl-ema-forward", action=argparse.BooleanOptionalAction, default=True, help="Forward-KL EMAgnet (default True)")
     p.add_argument("--kl-old-beta", type=float, default=0.15)
-    p.add_argument("--kl-unif-beta", type=float, default=0.0003)
-    p.add_argument("--kl-unif-end", type=float, default=0.00015)
-    p.add_argument("--ent-scale-start", type=float, default=0.0)
-    p.add_argument("--ent-scale-end", type=float, default=0.0)
-    p.add_argument("--ema-beta", type=float, default=0.98)
+    p.add_argument("--kl-unif-beta", "--kl-unif-start", dest="kl_unif_beta", type=float, default=0.015)
+    p.add_argument("--kl-unif-end", type=float, default=0.001)
+    p.add_argument("--ent-scale-start", type=float, default=1.0, help="ADR-026 4-cat fixed entropy floor")
+    p.add_argument("--ent-scale-end", type=float, default=1.0)
+    p.add_argument("--ent-cat-weights", default="0.0020,0.0040,0.0035,0.0020", help="disc,riichi,meld,other entropy weights")
+    p.add_argument("--ema-beta", type=float, default=0.9606, help="4-fleet decision-matched training EMA on 65k dec/gen")
+    p.add_argument("--eval-ema-beta", type=float, default=0.996, help="Decoupled slow eval EMA (0 => share actor_ema)")
+    p.add_argument("--adv-fixed-scale", type=float, default=0.0, help="Fixed physical advantage divisor (e.g. 0.24; 0 => off)")
     p.add_argument("--alpha-q-start", type=float, default=0.5)
     p.add_argument("--alpha-q-end", type=float, default=1.0)
     p.add_argument("--alpha-q-warmup-gens", type=int, default=15)
     p.add_argument("--gae-lambda", type=float, default=0.98)
     p.add_argument("--utility-mode", default="arena", choices=("arena", "tenhou", "mean_rank"))
-    # Production Round-2.5 Critic Signal & Replay
+    # Optimizer & Regularization (Clean Pure Zero-RL v7.2-Clean)
+    p.add_argument("--opt-mode", default="pion", choices=("pion", "adamw", "muon"))
+    p.add_argument("--no-muon", action="store_true", help="Run full-network Cautious-AdamW across BOTH Region A & B")
+    p.add_argument("--bf16-ns", action=argparse.BooleanOptionalAction, default=False, help="Use BF16 NS (default False => FP32)")
+    p.add_argument("--enable-hyperball", action="store_true", help="Radius-preserving Hyperball constraint on 2D matrices")
+    p.add_argument("--hyperball-lr-scale", type=float, default=0.2)
+    p.add_argument("--adam-wd", type=float, default=0.01, help="Decoupled Region-B Cautious-AdamW weight decay")
+    p.add_argument("--critic-wd", type=float, default=0.03)
+    p.add_argument("--actor-anchor-wd", type=float, default=0.0, help="Explicit actor anchor WD (decoupled from --adam-wd)")
+    p.add_argument("--qboost-4seat", action="store_true", help="Enable 4-seat QBoost head on PrivQCritic")
+    # Variance Reduction Pillars (v7.1.1 crn_group=4 & stationary V_GRP)
+    p.add_argument("--crn-group", type=int, default=1, choices=(1, 4), help="4 => exact quad wall-luck LOO")
+    p.add_argument("--no-crn-loo-shrink", action="store_true")
+    p.add_argument("--use-vgrp", action="store_true", help="Enable stationary kyoku-end V_GRP Markov valuation")
+    p.add_argument("--vgrp-ckpt", default="", help="Path to grp_v71.bin (empty => auto-detect repo asset)")
+    p.add_argument("--vgrp-blend", type=float, default=1.0)
+    # Production Critic Signal, Replay, & Flat-Pool Stratified Bernoulli G1-TV
     p.add_argument("--critic-replay-gens", type=int, default=4)
     p.add_argument("--critic-replay-passes", type=int, default=3)
     p.add_argument("--fork-max-count", type=int, default=256)
@@ -103,21 +206,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tv-min-fill", type=int, default=2048)
     p.add_argument("--tv-critic-weight", type=float, default=0.25)
     p.add_argument("--tv-critic-passes", type=int, default=1)
+    p.add_argument("--tv-p-calib", type=float, default=0.0075, help="Constant Bernoulli p on 1/8 held-out lanes")
+    p.add_argument("--tv-c-train", type=float, default=0.004, help="Stratified Bernoulli base c_tv on training lanes")
     # Inline fast TPU H2H eval & checkpointing
     p.add_argument("--eval-every", type=int, default=320)
     p.add_argument("--eval-quads-per-dir", type=int, default=256)
     p.add_argument("--eval-seed", type=int, default=81000)
+    p.add_argument("--indep-dir-seeds", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--save-every", type=int, default=160)
     p.add_argument("--cpu-threads", type=int, default=22)
-    p.add_argument("--seed", type=int, default=91000)
+    p.add_argument("--seed", type=int, default=92500)
     p.add_argument("--scoped-vmem-kib", type=int, default=_DEFAULT_SCOPED_VMEM_KIB)
-    # Wave-9 Algorithmic Breakthrough Pack (all opt-in; defaults preserve 100% Wave-8.5C behavior)
-    p.add_argument("--wave9-vr-pack", action="store_true", help="Enable Rank #1-#5 Wave-9 VR/Fork bundle")
+    # Wave-9 / Explicit Opt-In Algorithmic Flags (ALL unablated regressions OFF by default!)
+    p.add_argument("--wave9-vr-pack", action="store_true", help="Enable legacy Wave-9 VR/Fork bundle")
     p.add_argument("--privq-factorization-a", action="store_true", help="Enable PrivQ Factorization-A opp-hand encoding")
     p.add_argument("--live-vpi", action="store_true", help="VR-1A: live pi_theta expectation baseline for DR CV")
-    p.add_argument("--kuba-baseline", action="store_true", help="VR-1B: Kuba optimal minimum-variance baseline")
-    p.add_argument("--adaptive-dr-cstar", action="store_true", help="VR-1D: lagged-EMA per-category optimal c*_kappa")
-    p.add_argument("--fix-qmse-jacobian", action="store_true", help="VR-1D: straight-through non-vanishing rank4 Jacobian")
+    p.add_argument("--kuba-baseline", action="store_true", help="VR-1B: Kuba baseline (auto-disabled under DR!)")
+    p.add_argument("--adaptive-dr-cstar", action="store_true", help="VR-1D: TETHER Empirical-Bayes c*_kappa")
+    p.add_argument("--fix-qmse-jacobian", action="store_true", help="2C: safe_clamped_st non-vanishing rank4 Jacobian")
     p.add_argument("--unify-trunc-head", action="store_true", help="VR-1C: unify horizon truncation bootstrap with Q_priv")
     p.add_argument("--fork-delta-p", action="store_true", help="Bet #1: 4D zero-sum delta-p CRN fork supervision")
     p.add_argument("--fork-delta-p-weight", type=float, default=1.0)
@@ -134,6 +240,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--adv-spread-filter-floor", type=float, default=0.0)
     p.add_argument("--adv-spread-min", type=float, default=0.0)
     args = p.parse_args()
+    if args.no_muon:
+        args.opt_mode = "adamw"
     if args.wave9_vr_pack:
         args.live_vpi = True
         args.kuba_baseline = True
@@ -146,13 +254,19 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def _check_alerts(m: dict[str, float], hist: list[dict[str, float]] | None = None) -> list[dict]:
-    alerts = []
+def _check_alerts(m: dict[str, float], hist: list[dict[str, float]] | None = None) -> list[dict[str, Any]]:
+    alerts: list[dict[str, Any]] = []
     g = int(m["gen"])
     if m.get("nonfinite", 0.0) > 0.0:
         alerts.append({"level": "RED", "rule": "nonfinite_grad", "gen": g, "val": m["nonfinite"]})
     if m.get("ep0_init_kl", 0.0) > 1.0e-4:
         alerts.append({"level": "RED", "rule": "ep0_init_kl_spike", "gen": g, "val": m["ep0_init_kl"]})
+    if "actor/loss_b1" in m:
+        b1 = m["actor/loss_b1"]
+        if b1 > 2.50:
+            alerts.append({"level": "RED", "rule": "b1_loss_unnormalized_or_explode", "gen": g, "val": b1})
+        elif b1 > 1.25:
+            alerts.append({"level": "YELLOW", "rule": "b1_loss_high", "gen": g, "val": b1})
     if "actor/entropy" in m:
         ent = m["actor/entropy"]
         if ent < 0.18:
@@ -187,7 +301,6 @@ def _check_alerts(m: dict[str, float], hist: list[dict[str, float]] | None = Non
             alerts.append({"level": "RED", "rule": "adv_std_collapse_or_explode", "gen": g, "val": astd})
         elif astd < 0.01 or astd > 5.0:
             alerts.append({"level": "YELLOW", "rule": "adv_std_collapse_or_explode", "gen": g, "val": astd})
-    # Rolling 10-gen fork calibration check (immune to single-gen 64-pair binomial noise!)
     recent = (hist[-9:] if hist else []) + [m]
     if g > 50 and len(recent) >= 5 and m.get("fork_unif_valid", 0.0) >= 16.0 and "fork_sign_acc" in m:
         fsa_mean = sum(x.get("fork_sign_acc", 0.5) for x in recent) / len(recent)
@@ -196,7 +309,6 @@ def _check_alerts(m: dict[str, float], hist: list[dict[str, float]] | None = Non
             alerts.append({"level": "RED", "rule": "fork_sign_inverted", "gen": g, "val": fsa_mean, "slope": fsl_mean})
         elif fsa_mean < 0.46:
             alerts.append({"level": "YELLOW", "rule": "fork_sign_low", "gen": g, "val": fsa_mean, "slope": fsl_mean})
-    # Rolling 5-gen deal-in collapse check (catches defensive degradation like 0.40 -> 0.55)
     recent5 = recent[-5:]
     if g > 50 and len(recent5) >= 5 and "dealin_per_kyoku" in m:
         dl_mean = sum(x.get("dealin_per_kyoku", 0.4) for x in recent5) / len(recent5)
@@ -213,7 +325,6 @@ def _check_alerts(m: dict[str, float], hist: list[dict[str, float]] | None = Non
             alerts.append({"level": "RED", "rule": "tv_critic_divergence", "gen": g, "val": tv_ce})
         elif tv_mse > 1.0:
             alerts.append({"level": "YELLOW", "rule": "tv_critic_divergence", "gen": g, "val": tv_mse})
-        # TV ring memorization check: held-out uniform CE minus prioritized train CE
         tv_tr_ce = m.get("tv/tv_q_rk4_ce", m.get("tv_rk4_ce", 0.0))
         if tv_tr_ce > 0.0 and m.get("tv_active", 0.0) > 0.0:
             gaps = [
@@ -224,18 +335,67 @@ def _check_alerts(m: dict[str, float], hist: list[dict[str, float]] | None = Non
             if len(gaps) >= 3:
                 gap_mean = sum(gaps) / len(gaps)
                 if gap_mean > 0.22:
-                    alerts.append({"level": "RED", "rule": "tv_overfit_gap", "gen": g, "val": gap_mean, "train_ce": tv_tr_ce, "unif_ce": tv_ce})
+                    alerts.append({
+                        "level": "RED",
+                        "rule": "tv_overfit_gap",
+                        "gen": g,
+                        "val": gap_mean,
+                        "train_ce": tv_tr_ce,
+                        "unif_ce": tv_ce,
+                    })
                 elif gap_mean > 0.12:
-                    alerts.append({"level": "YELLOW", "rule": "tv_overfit_gap", "gen": g, "val": gap_mean, "train_ce": tv_tr_ce, "unif_ce": tv_ce})
+                    alerts.append({
+                        "level": "YELLOW",
+                        "rule": "tv_overfit_gap",
+                        "gen": g,
+                        "val": gap_mean,
+                        "train_ce": tv_tr_ce,
+                        "unif_ce": tv_ce,
+                    })
     return alerts
+
+
+def _build_ckpt_metadata(
+    *,
+    git_sha: str,
+    preset: str,
+    backend: str,
+    is_ema: bool,
+    ema_kind: str,
+    gen: int,
+    total_decisions: int,
+    opt_mode: str,
+    use_muon: bool,
+    canary_hash: str = "",
+) -> dict[str, str]:
+    meta = {
+        "git_sha": git_sha,
+        "arch": preset,
+        "backend": backend,
+        "is_ema": "true" if is_ema else "false",
+        "ema_kind": ema_kind,
+        "gen": str(int(gen)),
+        "total_decisions": str(int(total_decisions)),
+        "opt_mode": opt_mode,
+        "use_muon": "true" if use_muon else "false",
+        "b1_norm_unseen": "true",
+        "b1_norm_90": "exact_n_unseen",
+    }
+    if canary_hash:
+        meta["canary_logit_hash"] = canary_hash
+    return meta
 
 
 def main() -> None:
     args = parse_args()
     out_dir = Path(args.out_dir)
     eval_dir = out_dir / "evals"
+    bundle_dir = out_dir / "resume_bundle"
+    league_dir = out_dir / "league"
     out_dir.mkdir(parents=True, exist_ok=True)
     eval_dir.mkdir(parents=True, exist_ok=True)
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    league_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "metrics.jsonl"
     alerts_path = out_dir / "tpu_alerts.jsonl"
 
@@ -245,10 +405,17 @@ def main() -> None:
     kcfg = detect_tpu_kernel_config(backend)
     if kcfg.platform != "tpu":
         backend = "xla"
-    print(f"[TPU] Detected {kcfg} -> active backend={backend}", flush=True)
+    git_sha = get_git_sha()
+
+    ent_cat_w = _parse_float4(args.ent_cat_weights, allow_empty=False)
+    assert ent_cat_w is not None
+    league_mix = _parse_float4(args.league_table_mix, allow_empty=True)
+    use_muon = args.opt_mode != "adamw"
 
     actor_cfg = V72ModelConfig.from_preset(args.preset, is_priv_qcritic=False)
-    privq_cfg = V72ModelConfig.from_preset(args.preset, is_priv_qcritic=True)
+    privq_cfg = V72ModelConfig.from_preset(
+        args.preset, is_priv_qcritic=True, enable_qboost_4seat=bool(args.qboost_4seat)
+    )
     rl_cfg = V72RlConfig(
         gens=args.gens,
         batch_per_cohort=args.batch_per_cohort,
@@ -259,27 +426,48 @@ def main() -> None:
         ppo_epochs=args.ppo_epochs,
         critic_epochs=args.critic_epochs,
         num_minibatches=args.num_minibatches,
+        actor_accum_gens=args.actor_accum_gens,
         critic_warmup_gens=args.critic_warmup_gens,
         lr_warmup_gens=args.lr_warmup_gens,
         actor_lr=args.actor_lr,
         critic_lr=args.critic_lr,
+        critic_lr_exp=args.critic_lr_exp,
         lr_min_ratio=args.lr_min_ratio,
         clip_lo=args.clip_lo,
         clip_hi=args.clip_hi,
+        decay_clip=args.decay_clip,
         kl_ema_beta=args.kl_ema_beta,
+        kl_ema_forward=args.kl_ema_forward,
         kl_old_beta=args.kl_old_beta,
         kl_unif_beta=args.kl_unif_beta,
         kl_unif_end=args.kl_unif_end,
         ent_scale_start=args.ent_scale_start,
         ent_scale_end=args.ent_scale_end,
+        ent_cat_weights=ent_cat_w,
         ema_beta=args.ema_beta,
+        eval_ema_beta=args.eval_ema_beta,
+        adv_fixed_scale=args.adv_fixed_scale,
         alpha_q_start=args.alpha_q_start,
         alpha_q_end=args.alpha_q_end,
         alpha_q_warmup_gens=args.alpha_q_warmup_gens,
         gae_lambda=args.gae_lambda,
+        use_muon=use_muon,
+        opt_mode=args.opt_mode,
+        muon_bf16_ns=args.bf16_ns,
+        enable_hyperball=args.enable_hyperball,
+        hyperball_lr_scale=args.hyperball_lr_scale,
+        region_b_wd=args.adam_wd,
+        critic_wd=args.critic_wd,
         critic_replay_gens=args.critic_replay_gens,
         critic_replay_passes=args.critic_replay_passes,
         frozen_league_frac=args.frozen_league_frac,
+        league_table_mix=league_mix,
+        league_rotate_gens=args.league_rotate_gens,
+        crn_group=args.crn_group,
+        crn_loo_shrink=not args.no_crn_loo_shrink,
+        use_vgrp=args.use_vgrp,
+        vgrp_ckpt=args.vgrp_ckpt,
+        vgrp_blend=args.vgrp_blend,
         fork_max_count=args.fork_max_count,
         fork_horizon=args.fork_horizon,
         fork_pair_weight=args.fork_pair_weight,
@@ -289,6 +477,8 @@ def main() -> None:
         tv_min_fill=args.tv_min_fill,
         tv_critic_weight=args.tv_critic_weight,
         tv_critic_passes=args.tv_critic_passes,
+        tv_p_calib=args.tv_p_calib,
+        tv_c_train=args.tv_c_train,
         privq_factorization_a=args.privq_factorization_a,
         live_vpi=args.live_vpi,
         kuba_baseline=args.kuba_baseline,
@@ -310,35 +500,148 @@ def main() -> None:
         adv_spread_filter_floor=args.adv_spread_filter_floor,
         adv_spread_min=args.adv_spread_min,
     )
+    resolved_opt = resolve_opt_mode(rl_cfg)
+    print(
+        f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "
+        f"bf16_ns={rl_cfg.muon_bf16_ns} hyperball={rl_cfg.enable_hyperball} "
+        f"fwd_kl={rl_cfg.kl_ema_forward} crn_group={rl_cfg.crn_group} vgrp={rl_cfg.use_vgrp} "
+        f"mb={rl_cfg.num_minibatches} accum={rl_cfg.actor_accum_gens} git={git_sha}",
+        flush=True,
+    )
 
     dev = jax.devices()[0]
-    ap = load_safetensors_params(args.init_actor, actor_cfg, strict=True) if args.init_actor else init_model_params(actor_cfg, seed=args.seed)
-    qp = load_safetensors_params(args.init_privq, privq_cfg, strict=True) if args.init_privq else init_model_params(privq_cfg, seed=args.seed + 1)
+    start_gen = int(args.start_gen)
+    best_s1_pl120 = -1.0e9
+    resumed_rng_key: jax.Array | None = None
+    resumed_trainer_state: dict[str, Any] | None = None
+    resumed_tv_npz: Path | None = None
+    resumed_league_paths: list[str] = []
+
+    init_actor_path = args.init_actor
+    init_privq_path = args.init_privq
+    init_actor_ema_path = args.init_actor_ema
+    init_privq_ema_path = args.init_privq_ema
+    init_eval_ema_path = args.init_eval_ema
+    init_actor_opt_path = args.init_actor_opt
+    init_privq_opt_path = args.init_privq_opt
+
+    if args.resume_dir:
+        r_root = Path(args.resume_dir)
+        r_bundle = r_root / "resume_bundle" if (r_root / "resume_bundle").is_dir() else r_root
+        meta_file = r_root / "checkpoint_meta.json"
+        if not meta_file.exists():
+            meta_file = r_bundle / "checkpoint_meta.json"
+        if meta_file.exists():
+            meta_d = json.loads(meta_file.read_text(encoding="utf-8"))
+            start_gen = max(start_gen, int(meta_d.get("gen", 0)) + 1)
+        tstate_file = r_bundle / "trainer_state.json"
+        if tstate_file.exists():
+            ts_d = json.loads(tstate_file.read_text(encoding="utf-8"))
+            best_s1_pl120 = float(ts_d.get("best_s1_pl120", best_s1_pl120))
+            resumed_trainer_state = ts_d.get("trainer_state")
+            resumed_league_paths = list(ts_d.get("league_ckpt_paths", []))
+            if "jax_rng_key_u32" in ts_d and len(ts_d["jax_rng_key_u32"]) == 2:
+                resumed_rng_key = jax.device_put(
+                    jnp.asarray(ts_d["jax_rng_key_u32"], dtype=jnp.uint32), dev
+                )
+        for cand_attr, fname in (
+            ("actor_latest", "actor.latest.safetensors"),
+            ("privq_latest", "privq.latest.safetensors"),
+            ("actor_ema", "actor.ema.safetensors"),
+            ("privq_ema", "privq.ema.safetensors"),
+            ("eval_ema", "actor.eval_ema.safetensors"),
+        ):
+            p_c = r_root / fname
+            if not p_c.exists():
+                p_c = r_bundle / fname
+            if p_c.exists():
+                if cand_attr == "actor_latest":
+                    init_actor_path = str(p_c)
+                elif cand_attr == "privq_latest":
+                    init_privq_path = str(p_c)
+                elif cand_attr == "actor_ema":
+                    init_actor_ema_path = str(p_c)
+                elif cand_attr == "privq_ema":
+                    init_privq_ema_path = str(p_c)
+                elif cand_attr == "eval_ema":
+                    init_eval_ema_path = str(p_c)
+        if (r_bundle / "actor_opt.safetensors").exists():
+            init_actor_opt_path = str(r_bundle / "actor_opt.safetensors")
+        if (r_bundle / "privq_opt.safetensors").exists():
+            init_privq_opt_path = str(r_bundle / "privq_opt.safetensors")
+        if (r_bundle / "tv_ring_state.npz").exists():
+            resumed_tv_npz = r_bundle / "tv_ring_state.npz"
+        print(
+            f"[RESUME] Loaded bundle from {r_root} -> start_gen={start_gen} "
+            f"opt_resume={bool(init_actor_opt_path and init_privq_opt_path)} "
+            f"tv_resume={resumed_tv_npz is not None} best_s1={best_s1_pl120:+.2f}",
+            flush=True,
+        )
+
+    ap = load_safetensors_params(init_actor_path, actor_cfg, strict=True) if init_actor_path else init_model_params(actor_cfg, seed=args.seed)
+    qp = load_safetensors_params(init_privq_path, privq_cfg, strict=True) if init_privq_path else init_model_params(privq_cfg, seed=args.seed + 1)
+    ap_ema = load_safetensors_params(init_actor_ema_path, actor_cfg, strict=True) if init_actor_ema_path else None
+    qp_ema = load_safetensors_params(init_privq_ema_path, privq_cfg, strict=True) if init_privq_ema_path else None
+    ap_eval_ema = load_safetensors_params(init_eval_ema_path, actor_cfg, strict=True) if init_eval_ema_path else None
+    a_opt_loaded = (
+        load_opt_state_safetensors(init_actor_opt_path, ap, actor_cfg, use_muon=use_muon, device=dev)
+        if init_actor_opt_path
+        else None
+    )
+    q_opt_loaded = (
+        load_opt_state_safetensors(init_privq_opt_path, qp, privq_cfg, use_muon=use_muon, device=dev)
+        if init_privq_opt_path
+        else None
+    )
     print(f"[MODEL] Actor={count_params(ap):,} | PrivQ={count_params(qp):,}", flush=True)
 
-    # Frozen anchor league pool (committed to active device so rotating opponents never recompile!)
+    # Dynamic Multi-Tier PFSP Frozen League Pool (index 0 = anchor S1 / initial actor!)
     s1_ref_raw = load_safetensors_params(args.league_ckpt, actor_cfg, strict=True) if args.league_ckpt else jax.tree.map(jnp.copy, ap)
     s1_ref = jax.device_put(s1_ref_raw, dev)
-    league_pool = [s1_ref] if args.frozen_league_frac > 0.0 else []
-    best_s1_pl120 = -1.0e9
+    league_enabled = (args.frozen_league_frac > 0.0) or (league_mix is not None and (league_mix[1] + league_mix[2] + league_mix[3]) > 0.0)
+    league_pool: list[dict[str, jax.Array]] = [s1_ref] if league_enabled else []
+    league_ckpt_paths: list[str] = [args.league_ckpt] if league_enabled else []
+    if league_enabled and resumed_league_paths:
+        for lp_str in resumed_league_paths[1:]:
+            lp = Path(lp_str)
+            if lp.exists() and len(league_pool) < args.league_max_pool:
+                league_pool.append(jax.device_put(load_safetensors_params(lp, actor_cfg, strict=True), dev))
+                league_ckpt_paths.append(str(lp))
 
-    # Allocate 2 dedicated aux cohorts for 2-cohort CPU-TPU eval / CRN fork ping-pong!
+    # Salt pool seed on resume so resumed runs NEVER replay gen-1 walls!
+    pool_seed = derive_pool_seed(args.seed, start_gen)
     aux_cohorts = 2 if (args.eval_every > 0 or args.fork_max_count > 0) else 0
     pool = mext.MahCuTpuPool(
         args.tables_dir,
         args.batch_per_cohort,
         args.num_cohorts + aux_cohorts,
         args.cpu_threads,
-        args.seed,
+        pool_seed,
         0,
         16,
         privq_factorization_a=args.privq_factorization_a,
+        crn_group=args.crn_group,
     )
     for c in range(args.num_cohorts):
         pool.reset_cohort(c, True)
 
     tr_ops, ro_ops = make_kernel_ops(backend)
-    state = make_initial_train_state(ap, qp, actor_cfg, privq_cfg, seed=args.seed + 7, device=dev)
+    state = make_initial_train_state(
+        ap,
+        qp,
+        actor_cfg,
+        privq_cfg,
+        seed=args.seed + 7 + start_gen,
+        device=dev,
+        use_muon=use_muon,
+        actor_ema=ap_ema,
+        privq_ema=qp_ema,
+        actor_opt=a_opt_loaded,
+        privq_opt=q_opt_loaded,
+    )
+    if resumed_rng_key is not None:
+        state = state._replace(rng_key=resumed_rng_key)
+
     trainer = Hydra3TpuTrainer(
         actor_cfg,
         privq_cfg,
@@ -349,57 +652,198 @@ def main() -> None:
         device=dev,
         seed=args.seed,
     )
+    if ap_eval_ema is not None:
+        trainer.set_eval_actor(ap_eval_ema)
+    elif rl_cfg.eval_ema_beta > 0.0:
+        trainer.set_eval_actor(state.actor_ema)
+    if resumed_trainer_state is not None:
+        trainer.restore_trainer_state(resumed_trainer_state)
+    if resumed_tv_npz is not None and trainer._tv_ring is not None:
+        trainer._tv_ring.load_state_npz(resumed_tv_npz)
 
-    total_decs = (args.start_gen - 1) * args.num_cohorts * args.horizon * args.batch_per_cohort
+    total_decs = (
+        int(trainer.total_decisions)
+        if (resumed_trainer_state is not None and trainer.total_decisions > 0)
+        else (start_gen - 1) * args.num_cohorts * args.horizon * args.batch_per_cohort
+    )
     t_run0 = time.perf_counter()
 
-    # Single-worker background writer overlaps disk safetensors flush with the next TPU gen!
+    preempt_requested = False
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        nonlocal preempt_requested
+        preempt_requested = True
+        print(f"[SIGNAL] Received signal {signum}; will flush preemption-proof resume_bundle after current gen.", flush=True)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(_sig, _on_signal)
+
     save_executor = ThreadPoolExecutor(max_workers=1)
-    pending_save: Future | None = None
+    pending_save: Future[Any] | None = None
 
     def _submit_async_save(
-        file_blobs: list[tuple[Path, dict[str, np.ndarray]]],
-        meta_payload: tuple[Path, str] | None = None,
+        model_blobs: list[tuple[Path, dict[str, np.ndarray], dict[str, str]]],
+        *,
+        opt_blobs: list[tuple[Path, dict[str, np.ndarray], dict[str, str]]] | None = None,
+        tv_ring_snap: Path | None = None,
+        trainer_state_payload: tuple[Path, dict[str, Any]] | None = None,
+        meta_payload: tuple[Path, dict[str, Any]] | None = None,
+        synchronous: bool = False,
     ) -> None:
         nonlocal pending_save
         if pending_save is not None:
             pending_save.result()
+            pending_save = None
+        if tv_ring_snap is not None and trainer._tv_ring is not None:
+            trainer._tv_ring.save_state_npz(tv_ring_snap)
 
         def _write_all() -> None:
-            for p_dst, np_blob in file_blobs:
-                save_safetensors_numpy(p_dst, np_blob)
+            file_hashes: dict[str, str] = {}
+            for p_dst, np_blob, meta in model_blobs:
+                save_safetensors_numpy(p_dst, np_blob, metadata=meta)
+                file_hashes[p_dst.name] = _sha256_file(p_dst)
+            if opt_blobs:
+                for p_dst, opt_blob, meta in opt_blobs:
+                    save_opt_state_numpy(p_dst, opt_blob, metadata=meta)
+                    file_hashes[p_dst.name] = _sha256_file(p_dst)
+            if trainer_state_payload is not None:
+                ts_path, ts_dict = trainer_state_payload
+                ts_full = {**ts_dict, "file_sha256": file_hashes}
+                _atomic_write_text(ts_path, json.dumps(ts_full, indent=2))
             if meta_payload is not None:
-                m_path, m_txt = meta_payload
-                tmp_m = m_path.with_name(m_path.name + ".tmp")
-                tmp_m.write_text(m_txt)
-                os.replace(tmp_m, m_path)
+                m_path, m_dict = meta_payload
+                m_full = {**m_dict, "file_sha256": file_hashes}
+                _atomic_write_text(m_path, json.dumps(m_full, indent=2))
 
-        pending_save = save_executor.submit(_write_all)
+        if synchronous:
+            _write_all()
+        else:
+            pending_save = save_executor.submit(_write_all)
+
+    def _flush_checkpoint_bundle(cur_gen: int, *, synchronous: bool = False) -> None:
+        eval_actor_p = trainer.get_eval_actor(state)
+        a_ema_np = params_to_numpy_f32(state.actor_ema)
+        q_ema_np = params_to_numpy_f32(state.privq_ema)
+        a_lat_np = params_to_numpy_f32(state.actor)
+        q_lat_np = params_to_numpy_f32(state.privq)
+        a_eval_np = params_to_numpy_f32(eval_actor_p) if rl_cfg.eval_ema_beta > 0.0 else None
+        a_opt_np = opt_state_to_numpy(state.actor_opt)
+        q_opt_np = opt_state_to_numpy(state.privq_opt)
+        canary_ema = compute_canary_logit_hash(state.actor_ema, actor_cfg)
+        canary_lat = compute_canary_logit_hash(state.actor, actor_cfg)
+        canary_eval = compute_canary_logit_hash(eval_actor_p, actor_cfg) if a_eval_np is not None else canary_ema
+
+        m_blobs: list[tuple[Path, dict[str, np.ndarray], dict[str, str]]] = [
+            (
+                out_dir / "actor.ema.safetensors",
+                a_ema_np,
+                _build_ckpt_metadata(
+                    git_sha=git_sha, preset=args.preset, backend=backend, is_ema=True, ema_kind="train_ema",
+                    gen=cur_gen, total_decisions=total_decs, opt_mode=resolved_opt, use_muon=use_muon, canary_hash=canary_ema,
+                ),
+            ),
+            (
+                out_dir / "privq.ema.safetensors",
+                q_ema_np,
+                _build_ckpt_metadata(
+                    git_sha=git_sha, preset=args.preset, backend=backend, is_ema=True, ema_kind="privq_ema",
+                    gen=cur_gen, total_decisions=total_decs, opt_mode=resolved_opt, use_muon=use_muon,
+                ),
+            ),
+            (
+                out_dir / "actor.latest.safetensors",
+                a_lat_np,
+                _build_ckpt_metadata(
+                    git_sha=git_sha, preset=args.preset, backend=backend, is_ema=False, ema_kind="latest",
+                    gen=cur_gen, total_decisions=total_decs, opt_mode=resolved_opt, use_muon=use_muon, canary_hash=canary_lat,
+                ),
+            ),
+            (
+                out_dir / "privq.latest.safetensors",
+                q_lat_np,
+                _build_ckpt_metadata(
+                    git_sha=git_sha, preset=args.preset, backend=backend, is_ema=False, ema_kind="latest",
+                    gen=cur_gen, total_decisions=total_decs, opt_mode=resolved_opt, use_muon=use_muon,
+                ),
+            ),
+        ]
+        if a_eval_np is not None:
+            m_blobs.append((
+                out_dir / "actor.eval_ema.safetensors",
+                a_eval_np,
+                _build_ckpt_metadata(
+                    git_sha=git_sha, preset=args.preset, backend=backend, is_ema=True, ema_kind="eval_ema",
+                    gen=cur_gen, total_decisions=total_decs, opt_mode=resolved_opt, use_muon=use_muon, canary_hash=canary_eval,
+                ),
+            ))
+        opt_meta = {
+            "git_sha": git_sha,
+            "arch": args.preset,
+            "gen": str(int(cur_gen)),
+            "opt_mode": resolved_opt,
+            "use_muon": "true" if use_muon else "false",
+        }
+        o_blobs = [
+            (bundle_dir / "actor_opt.safetensors", a_opt_np, opt_meta),
+            (bundle_dir / "privq_opt.safetensors", q_opt_np, opt_meta),
+        ]
+        rng_u32 = [int(x) for x in np.asarray(jax.device_get(state.rng_key), dtype=np.uint32).reshape(-1).tolist()]
+        ts_dict = {
+            "gen": int(cur_gen),
+            "total_decisions": int(total_decs),
+            "best_s1_pl120": float(best_s1_pl120),
+            "jax_rng_key_u32": rng_u32,
+            "league_ckpt_paths": list(league_ckpt_paths),
+            "trainer_state": trainer.export_trainer_state(),
+            "ts": time.time(),
+        }
+        meta_dict = {
+            "gen": int(cur_gen),
+            "total_decisions": int(total_decs),
+            "git_sha": git_sha,
+            "arch": args.preset,
+            "backend": backend,
+            "opt_mode": resolved_opt,
+            "use_muon": use_muon,
+            "b1_norm_unseen": True,
+            "canary_logit_hash_ema": canary_ema,
+            "canary_logit_hash_eval": canary_eval,
+            "ts": time.time(),
+        }
+        _submit_async_save(
+            m_blobs,
+            opt_blobs=o_blobs,
+            tv_ring_snap=(bundle_dir / "tv_ring_state.npz") if trainer._tv_ring is not None else None,
+            trainer_state_payload=(bundle_dir / "trainer_state.json", ts_dict),
+            meta_payload=(out_dir / "checkpoint_meta.json", meta_dict),
+            synchronous=synchronous,
+        )
 
     alert_hist: list[dict[str, float]] = []
     try:
-        for gen in range(args.start_gen, args.gens + 1):
-            # Rotate frozen league opponent: 50% S1 anchor, 50% best Stage-2 snapshots once populated
-            opp_p = None
-            if league_pool:
-                if len(league_pool) == 1 or (gen & 1) == 1:
-                    opp_p = league_pool[0]
-                else:
-                    opp_p = league_pool[1 + ((gen // 2) % (len(league_pool) - 1))]
-
-            state, m = trainer.run_generation(state, pool, gen=gen, league_opp=opp_p)
+        for gen in range(start_gen, args.gens + 1):
+            pfsp_w = _compute_pfsp_weights(len(league_pool)) if league_pool else None
+            state, m = trainer.run_generation(
+                state,
+                pool,
+                gen=gen,
+                league_pool=league_pool if league_pool else None,
+                league_opp_weights=pfsp_w,
+            )
             total_decs += int(m["decisions"])
             m["total_decisions"] = float(total_decs)
             m["wall_s"] = time.perf_counter() - t_run0
+            m["league_pool_size"] = float(len(league_pool))
 
             alerts = _check_alerts(m, alert_hist)
             alert_hist.append(m)
             if len(alert_hist) > 20:
                 alert_hist.pop(0)
-            with metrics_path.open("a") as f:
+            with metrics_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(m) + "\n")
             if alerts:
-                with alerts_path.open("a") as f:
+                with alerts_path.open("a", encoding="utf-8") as f:
                     for a in alerts:
                         f.write(json.dumps(a) + "\n")
 
@@ -407,35 +851,58 @@ def main() -> None:
                 f"[gen {gen:4d}/{args.gens}] {m['decisions_per_sec']:7,.0f} dec/s | "
                 f"gen={m['gen_s']:.2f}s (r={m['rollout_s']:.2f} sw={m['sweep_gae_s']:.2f} "
                 f"fk={m['fork_s']:.2f} a={m['actor_upd_s']:.2f} c={m['critic_upd_s']:.2f}) | "
-                f"ent={m.get('actor/entropy', 0.0):.3f} q_ce={m.get('critic/q_act_rk4_ce', 0.0):.3f} "
-                f"f_acc={m.get('fork_sign_acc', 0.0):.3f} f_sl={m.get('fork_gap_slope', 0.0):.2f} "
+                f"ent={m.get('actor/entropy', 0.0):.3f} b1={m.get('actor/loss_b1', 0.0):.3f} "
+                f"q_ce={m.get('critic/q_act_rk4_ce', 0.0):.3f} ev={m.get('critic_ev', 0.0):.3f} "
                 f"tv_ce={m.get('tv_unif/tv_q_rk4_ce', 0.0):.3f} dealin={m.get('dealin_per_kyoku', 0.0):.3f} "
-                f"gn={m['actor_grad_norm']:.2f}/{m['critic_grad_norm']:.2f} nf={int(m['nonfinite'])} al={len(alerts)}",
+                f"gn={m['actor_grad_norm']:.2f}/{m['critic_grad_norm']:.2f} "
+                f"nf={int(m['nonfinite'])} al={len(alerts)}",
                 flush=True,
             )
 
-            # Non-blocking periodic & milestone checkpoint saves (host snapshot -> async atomic flush)
-            if (args.save_every > 0 and gen % args.save_every == 0) or gen == args.gens:
-                blobs = [
-                    (out_dir / "actor.ema.safetensors", params_to_numpy_f32(state.actor_ema)),
-                    (out_dir / "privq.ema.safetensors", params_to_numpy_f32(state.privq_ema)),
-                    (out_dir / "actor.latest.safetensors", params_to_numpy_f32(state.actor)),
-                    (out_dir / "privq.latest.safetensors", params_to_numpy_f32(state.privq)),
-                ]
-                meta_txt = json.dumps({"gen": int(gen), "total_decisions": int(total_decs), "ts": time.time()})
-                _submit_async_save(blobs, (out_dir / "checkpoint_meta.json", meta_txt))
+            # Dynamic multi-tier PFSP snapshot growth (no +2.0 gate deadlock!)
+            if league_enabled and args.league_snapshot_every > 0 and gen % args.league_snapshot_every == 0:
+                snap_actor = trainer.get_eval_actor(state)
+                snap_path = league_dir / f"snap_gen{gen:04d}.safetensors"
+                snap_np = params_to_numpy_f32(snap_actor)
+                snap_meta = _build_ckpt_metadata(
+                    git_sha=git_sha, preset=args.preset, backend=backend, is_ema=True, ema_kind="league_snap",
+                    gen=gen, total_decisions=total_decs, opt_mode=resolved_opt, use_muon=use_muon,
+                    canary_hash=compute_canary_logit_hash(snap_actor, actor_cfg),
+                )
+                save_safetensors_numpy(snap_path, snap_np, metadata=snap_meta)
+                league_pool.append(jax.device_put(jax.tree.map(jnp.copy, snap_actor), dev))
+                league_ckpt_paths.append(str(snap_path))
+                if len(league_pool) > args.league_max_pool:
+                    # Keep index 0 = S1 anchor, evict oldest dynamic snapshot
+                    league_pool.pop(1)
+                    league_ckpt_paths.pop(1)
 
-            # Fast duplicate-deal bidirectional TPU H2H mid-eval vs S1 anchor!
+            # Periodic & milestone preemption-proof atomic saves
+            if (args.save_every > 0 and gen % args.save_every == 0) or gen == args.gens:
+                _flush_checkpoint_bundle(gen, synchronous=False)
+
+            # Fast duplicate-deal bidirectional TPU H2H mid-eval vs S1 anchor (VR-1A indep_dir_seeds!)
             if args.eval_every > 0 and (gen % args.eval_every == 0 or gen == args.gens):
                 tag = f"gen{gen:04d}"
-                a_ema_np = params_to_numpy_f32(state.actor_ema)
+                eval_actor_p = trainer.get_eval_actor(state)
+                a_eval_np = params_to_numpy_f32(eval_actor_p)
                 q_ema_np = params_to_numpy_f32(state.privq_ema)
+                eval_meta_a = _build_ckpt_metadata(
+                    git_sha=git_sha, preset=args.preset, backend=backend, is_ema=True,
+                    ema_kind="eval_ema" if rl_cfg.eval_ema_beta > 0.0 else "train_ema",
+                    gen=gen, total_decisions=total_decs, opt_mode=resolved_opt, use_muon=use_muon,
+                    canary_hash=compute_canary_logit_hash(eval_actor_p, actor_cfg),
+                )
+                eval_meta_q = _build_ckpt_metadata(
+                    git_sha=git_sha, preset=args.preset, backend=backend, is_ema=True, ema_kind="privq_ema",
+                    gen=gen, total_decisions=total_decs, opt_mode=resolved_opt, use_muon=use_muon,
+                )
                 _submit_async_save([
-                    (out_dir / f"actor.ema.{tag}.safetensors", a_ema_np),
-                    (out_dir / f"privq.ema.{tag}.safetensors", q_ema_np),
+                    (out_dir / f"actor.ema.{tag}.safetensors", a_eval_np, eval_meta_a),
+                    (out_dir / f"privq.ema.{tag}.safetensors", q_ema_np, eval_meta_q),
                 ])
                 ev_res = evaluate_h2h_tpu(
-                    state.actor_ema,
+                    eval_actor_p,
                     s1_ref,
                     actor_cfg,
                     pool,
@@ -443,6 +910,7 @@ def main() -> None:
                     cohort2=args.num_cohorts + 1,
                     eval_seed=args.eval_seed,
                     num_quads_per_dir=args.eval_quads_per_dir,
+                    indep_dir_seeds=args.indep_dir_seeds,
                     rollout_kernel_ops=ro_ops,
                     device=dev,
                 )
@@ -450,25 +918,27 @@ def main() -> None:
                 ev_res["opp_type"] = "s1_h2h"
                 ev_res["opponent"] = "s1_h2h"
                 ev_path = eval_dir / f"{tag}_vs_s1_h2h.json"
-                ev_path.write_text(json.dumps(ev_res, indent=2))
+                _atomic_write_text(ev_path, json.dumps(ev_res, indent=2))
                 print(
                     f"  [EVAL {tag} vs S1] {ev_res['games']}g ({ev_res['games_per_sec']:.1f} g/s, {ev_res['wall_s']:.1f}s) | "
                     f"PL120={ev_res['arena_pl120']:+.2f}±{ev_res['arena_pl120_se']:.2f} "
                     f"[{ev_res['arena_pl120_ci95_lo']:+.2f}, {ev_res['arena_pl120_ci95_hi']:+.2f}] | "
                     f"pt7d={ev_res['pt7d']:+.2f} MR={ev_res['mean_rank']:.4f} "
-                    f"call={ev_res['call_rate']:.3f} riichi={ev_res['riichi_rate']:.3f}",
+                    f"call={ev_res['call_rate']:.3f} riichi={ev_res['riichi_rate']:.3f} "
+                    f"to={ev_res.get('games_timed_out', 0)}",
                     flush=True,
                 )
                 if ev_res["arena_pl120"] > best_s1_pl120:
                     best_s1_pl120 = ev_res["arena_pl120"]
                     _submit_async_save([
-                        (out_dir / "actor.ema.best.safetensors", a_ema_np),
-                        (out_dir / "privq.ema.best.safetensors", q_ema_np),
+                        (out_dir / "actor.ema.best.safetensors", a_eval_np, eval_meta_a),
+                        (out_dir / "privq.ema.best.safetensors", q_ema_np, eval_meta_q),
                     ])
-                    if league_pool and ev_res["arena_pl120"] > 2.0:
-                        league_pool.append(jax.device_put(jax.tree.map(jnp.copy, state.actor_ema), dev))
-                        if len(league_pool) > 5:
-                            league_pool.pop(1)  # keep index 0 = S1 anchor + 4 latest best snapshots!
+
+            if preempt_requested:
+                print(f"[PREEMPT] Flushing synchronous preemption-proof resume_bundle at gen={gen}...", flush=True)
+                _flush_checkpoint_bundle(gen, synchronous=True)
+                break
     finally:
         if pending_save is not None:
             pending_save.result()

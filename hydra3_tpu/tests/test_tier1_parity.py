@@ -42,6 +42,7 @@ from hydra3_tpu.optim import (
     generation_schedule,
     init_opt_state,
     optimizer_step,
+    param_allows_wd,
 )
 from hydra3_tpu.rl_loss import (
     actor_minibatch_loss,
@@ -172,7 +173,8 @@ def test_b1_schur_vjp_finite_diff() -> None:
         pos = T_j > 0.0
         ts = jnp.where(pos, T_j, 1.0)
         kl = jnp.where(pos, ts * (jnp.log(ts) - jnp.log(jnp.maximum(P, 1.0e-30))), 0.0) - T_j + P
-        return jnp.sum(kl) / float(B)
+        n_unseen = jnp.maximum(jnp.sum(r_j, axis=-1), 1.0)
+        return jnp.mean(jnp.sum(kl, axis=(-2, -1)) / n_unseen)
 
     g_unr = jax.grad(_unrolled_kl)(logits)
     max_abs = float(jnp.max(jnp.abs(g_unr - g_schur)))
@@ -297,7 +299,8 @@ def test_muon_simbav2_and_schedules() -> None:
             continue
         w_ref, m_ref, v_ref = _cautious_adamw_tensor(
             w, r_grads[k] * clip_s, r_opt.adam_m[k], r_opt.adam_v[k],
-            lr=jnp.float32(1e-4), wd=0.03, beta1=rl_cfg.adam_beta1, beta2=rl_cfg.adam_beta2,
+            lr=jnp.float32(1e-4), wd=0.03 if param_allows_wd(k) else 0.0,
+            beta1=rl_cfg.adam_beta1, beta2=rl_cfg.adam_beta2,
             eps=rl_cfg.adam_eps, bc1_inv=bc1_inv, bc2_inv=bc2_inv,
         )
         rb_max_diff = max(

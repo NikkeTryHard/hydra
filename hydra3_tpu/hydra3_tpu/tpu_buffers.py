@@ -26,10 +26,10 @@ _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.2
 
 @jax.jit(donate_argnums=(0,))
 def _slab_update_slot_jit(
-    slab: "CriticReplayGroup",
-    gen_slab: "CriticReplayGroup",
+    slab: CriticReplayGroup,
+    gen_slab: CriticReplayGroup,
     start_group: jax.Array,
-) -> "CriticReplayGroup":
+) -> CriticReplayGroup:
     """In-place donated HBM slice write of one generation [G, B_micro, ...] into [R*G, B_micro, ...]."""
     return jax.tree.map(
         lambda dst, src: lax.dynamic_update_slice_in_dim(dst, src, start_group, axis=0),
@@ -214,7 +214,15 @@ def _prefault_zero(arr: np.ndarray) -> None:
 
 
 class TerminalVerifiedRing:
-    """Host-RAM Commit-D.1 + E Delayed Terminal-Verified Critic Ring (S=4 pending/lane)."""
+    """Host-RAM Horizon-Independent Stratified Bernoulli G1-TV Ring (0 length bias, 0 cap overflow!).
+
+    Replaces fixed-slot per-hanchan Alg-R/ES reservoirs (which suffered +22.7σ/+60.8σ length bias
+    and S_buf=4 cap bias) with a dynamically growable flat pending pool and per-lane lists:
+    - Held-out `(gl & 7) == 0` lanes sample with constant horizon-independent `p_calib` (`VIF=1.00x`)
+      into dedicated `calib_ring` (`u_*`), NEVER entering `train_ring` (`v_*`).
+    - Training `(gl & 7) != 0` lanes sample with unweighted horizon-independent stratified Bernoulli
+      `p_t = min(1.0, c_tv * w_t)` into dedicated `train_ring` (`v_*`), NEVER entering `u_*`.
+    """
 
     def __init__(
         self,
@@ -226,6 +234,8 @@ class TerminalVerifiedRing:
         capacity: int = 16384,
         unif_eval_cap: int = 2048,
         seed: int = 777,
+        p_calib: float = 0.0075,
+        c_tv: float = 0.004,
     ) -> None:
         self.C = int(num_cohorts)
         self.Bc = int(batch_per_cohort)
@@ -235,19 +245,23 @@ class TerminalVerifiedRing:
         self.unif_cap = max(256, int(unif_eval_cap))
         self.u4 = np.asarray(u4, dtype=np.float32)
         self.rng = np.random.default_rng(seed)
+        self.p_calib = float(min(max(p_calib, 0.0), 1.0))
+        self.c_tv = float(max(c_tv, 0.0))
 
-        # Pending snapshots per lane [L, S, ...] (~34 MB for L=1024, S=4)
-        self.p_valid = np.zeros((self.L, self.S), dtype=np.bool_)
-        self.p_prio = np.full((self.L, self.S), -1.0e9, dtype=np.float32)
-        self.p_seen_unif = np.zeros((self.L,), dtype=np.int32)
-        self.p_tok_pub = np.zeros((self.L, self.S, 39, 96), dtype=np.uint16)
-        self.p_priv_ex = np.zeros((self.L, self.S, 39, 8), dtype=np.uint16)
-        self.p_events = np.zeros((self.L, self.S, 72), dtype=np.uint32)
-        self.p_ev_lens = np.zeros((self.L, self.S), dtype=np.int32)
-        self.p_ch_desc = np.zeros((self.L, self.S, 16), dtype=np.int8)
-        self.p_seat = np.zeros((self.L, self.S), dtype=np.int8)
+        # Dynamic growable flat pending slab pool (zero per-lane cap truncation, zero overflow!)
+        init_pool = max(8 * self.L, 512)
+        self._pool_cap = init_pool
+        self._pool_tok_pub = np.zeros((init_pool, 39, 96), dtype=np.uint16)
+        self._pool_priv_ex = np.zeros((init_pool, 39, 8), dtype=np.uint16)
+        self._pool_events = np.zeros((init_pool, 72), dtype=np.uint32)
+        self._pool_ev_lens = np.zeros((init_pool,), dtype=np.int32)
+        self._pool_ch_desc = np.zeros((init_pool, 16), dtype=np.int8)
+        self._pool_seat = np.zeros((init_pool,), dtype=np.int8)
+        self._free_slots: list[int] = list(range(init_pool - 1, -1, -1))
+        self._pend_by_lane: list[list[int]] = [[] for _ in range(self.L)]
+        self.pend_overflow_count: int = 0
 
-        # Verified training ring [cap, ...] (~138 MB for cap=16384)
+        # Verified training ring (`train_ring`, v_* ONLY; strictly non-heldout lanes!)
         self.v_tok_pub = np.zeros((self.cap, 39, 96), dtype=np.uint16)
         self.v_priv_ex = np.zeros((self.cap, 39, 8), dtype=np.uint16)
         self.v_events = np.zeros((self.cap, 72), dtype=np.uint32)
@@ -261,10 +275,7 @@ class TerminalVerifiedRing:
         self.u_committed_total = 0
         self.verified_total = 0
 
-        # Separate STRICTLY HELD-OUT UNIFORM-ONLY read-only EMA evaluation ring (Commit-E + P0.1).
-        # Lanes satisfying _is_heldout_lane(gl) (1/8 independent matches, disjoint Philox walls)
-        # commit ONLY slot 0 into u_* and NEVER enter v_* training targets. Training lanes commit
-        # slots 0..S-1 ONLY into v_* and NEVER enter u_*.
+        # Dedicated strictly held-out uniform calibration ring (`calib_ring`, u_* ONLY; 0.00% leakage!)
         self.u_tok_pub = np.zeros((self.unif_cap, 39, 96), dtype=np.uint16)
         self.u_priv_ex = np.zeros((self.unif_cap, 39, 8), dtype=np.uint16)
         self.u_events = np.zeros((self.unif_cap, 72), dtype=np.uint32)
@@ -276,23 +287,14 @@ class TerminalVerifiedRing:
         self.u_ptr = 0
         self._rel4 = np.arange(4, dtype=np.int32)
         self._eye4 = np.eye(4, dtype=np.float32)
-        # Zero-copy flattened [L*S, ...] views for direct zero-alloc np.take(..., out=ring[sl])
-        self._p_tok_pub_flat = self.p_tok_pub.reshape(self.L * self.S, 39, 96)
-        self._p_priv_ex_flat = self.p_priv_ex.reshape(self.L * self.S, 39, 8)
-        self._p_events_flat = self.p_events.reshape(self.L * self.S, 72)
-        self._p_ev_lens_flat = self.p_ev_lens.reshape(self.L * self.S)
-        self._p_ch_desc_flat = self.p_ch_desc.reshape(self.L * self.S, 16)
 
-        # Pre-fault all large anonymous-mmap ring slabs at init (eliminates Gen 11-13 +60ms/gen spikes!)
         for arr in (
-            self.p_valid,
-            self.p_seen_unif,
-            self.p_tok_pub,
-            self.p_priv_ex,
-            self.p_events,
-            self.p_ev_lens,
-            self.p_ch_desc,
-            self.p_seat,
+            self._pool_tok_pub,
+            self._pool_priv_ex,
+            self._pool_events,
+            self._pool_ev_lens,
+            self._pool_ch_desc,
+            self._pool_seat,
             self.v_tok_pub,
             self.v_priv_ex,
             self.v_events,
@@ -318,6 +320,34 @@ class TerminalVerifiedRing:
         self._sync_chunk: int = min(512, self.cap)
         self._sync_full_count: int = 0
         self._sync_delta_chunks: int = 0
+
+    @property
+    def p_valid(self) -> np.ndarray:
+        """Compatibility view `[L]` bool indicating whether each lane has any pending snapshots."""
+        return np.array([bool(lst) for lst in self._pend_by_lane], dtype=np.bool_)
+
+    def pending_count(self, global_lane: int | None = None) -> int:
+        if global_lane is not None:
+            return len(self._pend_by_lane[int(global_lane)])
+        return sum(len(lst) for lst in self._pend_by_lane)
+
+    def _grow_pool(self, min_extra: int) -> None:
+        old_cap = self._pool_cap
+        new_cap = max(old_cap * 2, old_cap + min_extra + 256)
+        pad = new_cap - old_cap
+
+        def _extend(a: np.ndarray) -> np.ndarray:
+            ext = np.zeros((pad,) + a.shape[1:], dtype=a.dtype)
+            return np.concatenate([a, ext], axis=0)
+
+        self._pool_tok_pub = _extend(self._pool_tok_pub)
+        self._pool_priv_ex = _extend(self._pool_priv_ex)
+        self._pool_events = _extend(self._pool_events)
+        self._pool_ev_lens = _extend(self._pool_ev_lens)
+        self._pool_ch_desc = _extend(self._pool_ch_desc)
+        self._pool_seat = _extend(self._pool_seat)
+        self._free_slots.extend(range(new_cap - 1, old_cap - 1, -1))
+        self._pool_cap = new_cap
 
     def is_heldout_lane(self, global_lane: int) -> bool:
         """Reserve 1/8 independent game lanes exclusively for read-only held-out TV calibration."""
@@ -349,208 +379,231 @@ class TerminalVerifiedRing:
         call_opp: np.ndarray,         # [Bc] u8
         riichi_opp: np.ndarray,       # [Bc] u8
     ) -> None:
-        """Sub-millisecond vectorized reservoir capture into pending slots (slot 0=unif, 1..S-1=priority)."""
-        base = cohort * self.Bc
-        lanes = np.arange(base, base + self.Bc, dtype=np.int32)
+        """Horizon-independent stratified Bernoulli capture into zero-cap flat pending pool."""
         active = legal_counts >= 2
         if not np.any(active):
             return
-
-        # 1. Slot 0: Exact uniform reservoir across every non-trivial decision in the hanchan
-        self.p_seen_unif[lanes] += active.astype(np.int32)
+        ho_mask = self._heldout_mask_cohort(cohort)
+        w_t = 1.0 + 3.0 * riichi_opp.astype(np.float32) + 2.0 * call_opp.astype(np.float32)
+        p_train = np.minimum(1.0, self.c_tv * w_t)
+        p_t = np.where(ho_mask, np.float32(self.p_calib), p_train)
         u_draw = self.rng.random(self.Bc)
-        take_u = active & (u_draw * np.maximum(self.p_seen_unif[lanes], 1) < 1.0)
-        if np.any(take_u):
-            idx = np.flatnonzero(take_u)
-            gl = lanes[idx]
-            self.p_valid[gl, 0] = True
-            self.p_tok_pub[gl, 0] = tok_pub_u16[idx]
-            self.p_priv_ex[gl, 0] = priv_extra_u16[idx]
-            self.p_events[gl, 0] = events_u32[idx]
-            self.p_ev_lens[gl, 0] = event_lens[idx]
-            self.p_ch_desc[gl, 0] = chosen_desc_i8[idx]
-            self.p_seat[gl, 0] = actor_seat[idx].astype(np.int8)
+        take = active & (u_draw < p_t)
+        if not np.any(take):
+            return
 
-        # 2. Slots 1..S-1: Priority reservoir (training lanes ONLY; held-out calibration lanes
-        # only ever commit uniform slot 0 and never enter training).
-        if self.S > 1:
-            train_active = active & (~self._heldout_mask_cohort(cohort))
-            weight = 1.0 + 3.0 * riichi_opp.astype(np.float32) + 2.0 * call_opp.astype(np.float32)
-            # Log-key = log(U) / weight (larger = higher priority)
-            key = np.log(np.maximum(self.rng.random(self.Bc), 1.0e-7)).astype(np.float32) / weight
-            sub_prio = self.p_prio[lanes, 1:]  # [Bc, S-1]
-            min_slot = np.argmin(sub_prio, axis=1)  # [Bc] in 0..S-2
-            min_val = sub_prio[np.arange(self.Bc), min_slot]
-            take_p = train_active & (key > min_val)
-            if np.any(take_p):
-                idx = np.flatnonzero(take_p)
-                gl = lanes[idx]
-                sl = min_slot[idx] + 1
-                self.p_valid[gl, sl] = True
-                self.p_prio[gl, sl] = key[idx]
-                self.p_tok_pub[gl, sl] = tok_pub_u16[idx]
-                self.p_priv_ex[gl, sl] = priv_extra_u16[idx]
-                self.p_events[gl, sl] = events_u32[idx]
-                self.p_ev_lens[gl, sl] = event_lens[idx]
-                self.p_ch_desc[gl, sl] = chosen_desc_i8[idx]
-                self.p_seat[gl, sl] = actor_seat[idx].astype(np.int8)
+        idx = np.flatnonzero(take)
+        n_take = int(idx.size)
+        if len(self._free_slots) < n_take:
+            self._grow_pool(n_take - len(self._free_slots))
+
+        slots = np.empty((n_take,), dtype=np.int32)
+        base = cohort * self.Bc
+        for j in range(n_take):
+            sl = self._free_slots.pop()
+            slots[j] = sl
+            self._pend_by_lane[base + int(idx[j])].append(sl)
+
+        self._pool_tok_pub[slots] = tok_pub_u16[idx]
+        self._pool_priv_ex[slots] = priv_extra_u16[idx]
+        self._pool_events[slots] = events_u32[idx]
+        self._pool_ev_lens[slots] = event_lens[idx]
+        self._pool_ch_desc[slots] = chosen_desc_i8[idx]
+        self._pool_seat[slots] = actor_seat[idx].astype(np.int8)
+
+    def _write_ring_batch(
+        self,
+        pool_slots: np.ndarray,
+        ranks_per_entry: np.ndarray,
+        dst_tok: np.ndarray,
+        dst_priv: np.ndarray,
+        dst_ev: np.ndarray,
+        dst_evl: np.ndarray,
+        dst_desc: np.ndarray,
+        dst_ret: np.ndarray,
+        dst_rk4: np.ndarray,
+        cur_ptr: int,
+        cur_fill: int,
+        ring_cap: int,
+    ) -> tuple[int, int, int]:
+        n_all = int(pool_slots.size)
+        if n_all == 0:
+            return cur_ptr, cur_fill, 0
+        if n_all > ring_cap:
+            eff_slots = pool_slots[n_all - ring_cap :]
+            eff_ranks = ranks_per_entry[n_all - ring_cap :]
+            wp_eff = (cur_ptr + n_all - ring_cap) % ring_cap
+            n_eff = ring_cap
+        else:
+            eff_slots = pool_slots
+            eff_ranks = ranks_per_entry
+            wp_eff = cur_ptr
+            n_eff = n_all
+
+        seats = (self._pool_seat[eff_slots].astype(np.int32)) & 3
+        abs_p = (seats[:, None] + self._rel4[None, :]) & 3
+        rel_r = np.take_along_axis(eff_ranks, abs_p, axis=1)
+        rel_oh = self._eye4[rel_r]
+        ret = self.u4[rel_r[:, 0]]
+
+        if wp_eff + n_eff <= ring_cap:
+            sl = slice(wp_eff, wp_eff + n_eff)
+            dst_tok[sl] = self._pool_tok_pub[eff_slots]
+            dst_priv[sl] = self._pool_priv_ex[eff_slots]
+            dst_ev[sl] = self._pool_events[eff_slots]
+            dst_evl[sl] = self._pool_ev_lens[eff_slots]
+            dst_desc[sl] = self._pool_ch_desc[eff_slots]
+            dst_ret[sl] = ret
+            dst_rk4[sl] = rel_oh
+        else:
+            n1 = ring_cap - wp_eff
+            n2 = n_eff - n1
+            f1, f2 = eff_slots[:n1], eff_slots[n1:]
+            s1, s2 = slice(wp_eff, ring_cap), slice(0, n2)
+            dst_tok[s1] = self._pool_tok_pub[f1]
+            dst_priv[s1] = self._pool_priv_ex[f1]
+            dst_ev[s1] = self._pool_events[f1]
+            dst_evl[s1] = self._pool_ev_lens[f1]
+            dst_desc[s1] = self._pool_ch_desc[f1]
+            dst_ret[s1] = ret[:n1]
+            dst_rk4[s1] = rel_oh[:n1]
+
+            dst_tok[s2] = self._pool_tok_pub[f2]
+            dst_priv[s2] = self._pool_priv_ex[f2]
+            dst_ev[s2] = self._pool_events[f2]
+            dst_evl[s2] = self._pool_ev_lens[f2]
+            dst_desc[s2] = self._pool_ch_desc[f2]
+            dst_ret[s2] = ret[n1:]
+            dst_rk4[s2] = rel_oh[n1:]
+
+        new_ptr = (cur_ptr + n_all) % ring_cap
+        new_fill = min(cur_fill + n_all, ring_cap)
+        return new_ptr, new_fill, n_all
 
     def commit_terminals(self, cohort: int, term_done: np.ndarray, term_rank4: np.ndarray) -> int:
-        """Stamp exact terminal 4-seat ranks onto pending snapshots of finished hanchans (vectorized)."""
+        """Stamp exact terminal 4-seat ranks onto all pending snapshots of finished hanchans."""
         done_local = np.flatnonzero(term_done)
         if done_local.size == 0:
             return 0
         base = cohort * self.Bc
-        gl_done = base + done_local
         ranks_done = np.clip(term_rank4[done_local].astype(np.int32, copy=False), 0, 3)
 
-        if self.L >= 8:
-            is_ho = (gl_done & 7) == 0
-        elif self.L >= 2:
-            is_ho = gl_done == 0
-        else:
-            is_ho = np.zeros((done_local.size,), dtype=np.bool_)
+        ho_slots: list[int] = []
+        ho_rank_idx: list[int] = []
+        tr_slots: list[int] = []
+        tr_rank_idx: list[int] = []
+
+        for pos, g_loc in enumerate(done_local):
+            gl = base + int(g_loc)
+            lane_slots = self._pend_by_lane[gl]
+            if not lane_slots:
+                continue
+            if self.is_heldout_lane(gl):
+                ho_slots.extend(lane_slots)
+                ho_rank_idx.extend([pos] * len(lane_slots))
+            else:
+                tr_slots.extend(lane_slots)
+                tr_rank_idx.extend([pos] * len(lane_slots))
+            self._free_slots.extend(lane_slots)
+            lane_slots.clear()
 
         committed = 0
-
-        # 1. Held-out calibration lanes: slot 0 -> u_* ONLY (never v_*!)
-        ho_mask = is_ho & self.p_valid[gl_done, 0]
-        if np.any(ho_mask):
-            ho_idx = np.flatnonzero(ho_mask)
-            n_u = int(ho_idx.size)
-            up = self.u_ptr
-            cap_u = self.unif_cap
-
-            # If a single call commits more than cap_u entries, only the last cap_u survive in u_*
-            if n_u > cap_u:
-                eff_idx = ho_idx[n_u - cap_u :]
-                wp_eff = (up + n_u - cap_u) % cap_u
-                n_eff = cap_u
-            else:
-                eff_idx = ho_idx
-                wp_eff = up
-                n_eff = n_u
-
-            ho_gl = gl_done[eff_idx]
-            ho_ranks = ranks_done[eff_idx]
-            seats_u = (self.p_seat[ho_gl, 0].astype(np.int32)) & 3
-            abs_p_u = (seats_u[:, None] + self._rel4[None, :]) & 3
-            rel_r_u = np.take_along_axis(ho_ranks, abs_p_u, axis=1)
-            rel_oh_u = self._eye4[rel_r_u]
-            ret_u = self.u4[rel_r_u[:, 0]]
-
-            ho_flat = ho_gl * self.S
-            if wp_eff + n_eff <= cap_u:
-                sl = slice(wp_eff, wp_eff + n_eff)
-                self.u_tok_pub[sl] = self._p_tok_pub_flat[ho_flat]
-                self.u_priv_ex[sl] = self._p_priv_ex_flat[ho_flat]
-                self.u_events[sl] = self._p_events_flat[ho_flat]
-                self.u_ev_lens[sl] = self._p_ev_lens_flat[ho_flat]
-                self.u_ch_desc[sl] = self._p_ch_desc_flat[ho_flat]
-                self.u_ret[sl] = ret_u
-                self.u_rk4[sl] = rel_oh_u
-            else:
-                n1 = cap_u - wp_eff
-                n2 = n_eff - n1
-                f1, f2 = ho_flat[:n1], ho_flat[n1:]
-                s1, s2 = slice(wp_eff, cap_u), slice(0, n2)
-                self.u_tok_pub[s1] = self._p_tok_pub_flat[f1]
-                self.u_priv_ex[s1] = self._p_priv_ex_flat[f1]
-                self.u_events[s1] = self._p_events_flat[f1]
-                self.u_ev_lens[s1] = self._p_ev_lens_flat[f1]
-                self.u_ch_desc[s1] = self._p_ch_desc_flat[f1]
-                self.u_ret[s1] = ret_u[:n1]
-                self.u_rk4[s1] = rel_oh_u[:n1]
-
-                self.u_tok_pub[s2] = self._p_tok_pub_flat[f2]
-                self.u_priv_ex[s2] = self._p_priv_ex_flat[f2]
-                self.u_events[s2] = self._p_events_flat[f2]
-                self.u_ev_lens[s2] = self._p_ev_lens_flat[f2]
-                self.u_ch_desc[s2] = self._p_ch_desc_flat[f2]
-                self.u_ret[s2] = ret_u[n1:]
-                self.u_rk4[s2] = rel_oh_u[n1:]
-
-            self.u_ptr = (up + n_u) % cap_u
-            self.u_fill = min(self.u_fill + n_u, cap_u)
+        if ho_slots:
+            hs_arr = np.asarray(ho_slots, dtype=np.int32)
+            hr_arr = ranks_done[np.asarray(ho_rank_idx, dtype=np.int32)]
+            self.u_ptr, self.u_fill, n_u = self._write_ring_batch(
+                hs_arr, hr_arr,
+                self.u_tok_pub, self.u_priv_ex, self.u_events, self.u_ev_lens,
+                self.u_ch_desc, self.u_ret, self.u_rk4,
+                self.u_ptr, self.u_fill, self.unif_cap,
+            )
             self.u_committed_total += n_u
             committed += n_u
 
-        # 2. Training lanes: commit all valid slots 0..S-1 in exact row-major order into v_* ONLY!
-        tr_idx = np.flatnonzero(~is_ho)
-        if tr_idx.size > 0:
-            tr_gl = gl_done[tr_idx]
-            row_i, sl_i = np.nonzero(self.p_valid[tr_gl, :])
-            n_v = int(row_i.size)
-            if n_v > 0:
-                wp = self.v_ptr
-                cap_v = self.cap
-                if n_v > cap_v:
-                    tail = slice(n_v - cap_v, n_v)
-                    row_eff = row_i[tail]
-                    sl_eff = sl_i[tail]
-                    wp_eff = (wp + n_v - cap_v) % cap_v
-                    n_eff = cap_v
-                else:
-                    row_eff = row_i
-                    sl_eff = sl_i
-                    wp_eff = wp
-                    n_eff = n_v
-
-                v_gl = tr_gl[row_eff]
-                v_ranks = ranks_done[tr_idx[row_eff]]
-                seats_v = (self.p_seat[v_gl, sl_eff].astype(np.int32)) & 3
-                abs_p_v = (seats_v[:, None] + self._rel4[None, :]) & 3
-                rel_r_v = np.take_along_axis(v_ranks, abs_p_v, axis=1)
-                rel_oh_v = self._eye4[rel_r_v]
-                ret_v = self.u4[rel_r_v[:, 0]]
-
-                v_flat = v_gl * self.S + sl_eff
-                if wp_eff + n_eff <= cap_v:
-                    sl = slice(wp_eff, wp_eff + n_eff)
-                    self.v_tok_pub[sl] = self._p_tok_pub_flat[v_flat]
-                    self.v_priv_ex[sl] = self._p_priv_ex_flat[v_flat]
-                    self.v_events[sl] = self._p_events_flat[v_flat]
-                    self.v_ev_lens[sl] = self._p_ev_lens_flat[v_flat]
-                    self.v_ch_desc[sl] = self._p_ch_desc_flat[v_flat]
-                    self.v_ret[sl] = ret_v
-                    self.v_rk4[sl] = rel_oh_v
-                else:
-                    n1 = cap_v - wp_eff
-                    n2 = n_eff - n1
-                    f1, f2 = v_flat[:n1], v_flat[n1:]
-                    s1, s2 = slice(wp_eff, cap_v), slice(0, n2)
-
-                    self.v_tok_pub[s1] = self._p_tok_pub_flat[f1]
-                    self.v_priv_ex[s1] = self._p_priv_ex_flat[f1]
-                    self.v_events[s1] = self._p_events_flat[f1]
-                    self.v_ev_lens[s1] = self._p_ev_lens_flat[f1]
-                    self.v_ch_desc[s1] = self._p_ch_desc_flat[f1]
-                    self.v_ret[s1] = ret_v[:n1]
-                    self.v_rk4[s1] = rel_oh_v[:n1]
-
-                    self.v_tok_pub[s2] = self._p_tok_pub_flat[f2]
-                    self.v_priv_ex[s2] = self._p_priv_ex_flat[f2]
-                    self.v_events[s2] = self._p_events_flat[f2]
-                    self.v_ev_lens[s2] = self._p_ev_lens_flat[f2]
-                    self.v_ch_desc[s2] = self._p_ch_desc_flat[f2]
-                    self.v_ret[s2] = ret_v[n1:]
-                    self.v_rk4[s2] = rel_oh_v[n1:]
-
-                if self._v_dirty_count == 0:
-                    self._v_dirty_start = wp
-                self._v_dirty_count = min(self._v_dirty_count + n_v, cap_v)
-                self.v_ptr = (wp + n_v) % cap_v
-                self.v_fill = min(self.v_fill + n_v, cap_v)
-                self.v_committed_total += n_v
-                committed += n_v
-
-        # Clear pending slots for all newly reset hanchans
-        self.p_valid[gl_done, :] = False
-        self.p_prio[gl_done, :] = -1.0e9
-        self.p_seen_unif[gl_done] = 0
+        if tr_slots:
+            ts_arr = np.asarray(tr_slots, dtype=np.int32)
+            tr_arr = ranks_done[np.asarray(tr_rank_idx, dtype=np.int32)]
+            wp_before = self.v_ptr
+            self.v_ptr, self.v_fill, n_v = self._write_ring_batch(
+                ts_arr, tr_arr,
+                self.v_tok_pub, self.v_priv_ex, self.v_events, self.v_ev_lens,
+                self.v_ch_desc, self.v_ret, self.v_rk4,
+                self.v_ptr, self.v_fill, self.cap,
+            )
+            if self._v_dirty_count == 0:
+                self._v_dirty_start = wp_before
+            self._v_dirty_count = min(self._v_dirty_count + n_v, self.cap)
+            self.v_committed_total += n_v
+            committed += n_v
 
         self.verified_total += committed
         return committed
+
+    def save_state_npz(self, path: str | Any) -> None:
+        """Persist verified `train_ring (v_*)` & `calib_ring (u_*)` atomically for preemption-proof resume."""
+        import os
+        from pathlib import Path
+
+        dst = Path(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}.npz")
+        vf = int(self.v_fill)
+        uf = int(self.u_fill)
+        np.savez_compressed(
+            tmp,
+            v_tok_pub=self.v_tok_pub[:vf],
+            v_priv_ex=self.v_priv_ex[:vf],
+            v_events=self.v_events[:vf],
+            v_ev_lens=self.v_ev_lens[:vf],
+            v_ch_desc=self.v_ch_desc[:vf],
+            v_ret=self.v_ret[:vf],
+            v_rk4=self.v_rk4[:vf],
+            u_tok_pub=self.u_tok_pub[:uf],
+            u_priv_ex=self.u_priv_ex[:uf],
+            u_events=self.u_events[:uf],
+            u_ev_lens=self.u_ev_lens[:uf],
+            u_ch_desc=self.u_ch_desc[:uf],
+            u_ret=self.u_ret[:uf],
+            u_rk4=self.u_rk4[:uf],
+            meta=np.array(
+                [self.v_fill, self.v_ptr, self.v_committed_total, self.u_fill, self.u_ptr, self.u_committed_total, self.verified_total],
+                dtype=np.int64,
+            ),
+        )
+        os.replace(tmp, dst)
+
+    def load_state_npz(self, path: str | Any) -> None:
+        """Restore verified `train_ring (v_*)` & `calib_ring (u_*)` after preemption."""
+        with np.load(str(path), allow_pickle=False) as z:
+            meta = z["meta"]
+            vf = min(int(meta[0]), self.cap, int(z["v_ret"].shape[0]))
+            uf = min(int(meta[3]), self.unif_cap, int(z["u_ret"].shape[0]))
+            if vf > 0:
+                self.v_tok_pub[:vf] = z["v_tok_pub"][:vf]
+                self.v_priv_ex[:vf] = z["v_priv_ex"][:vf]
+                self.v_events[:vf] = z["v_events"][:vf]
+                self.v_ev_lens[:vf] = z["v_ev_lens"][:vf]
+                self.v_ch_desc[:vf] = z["v_ch_desc"][:vf]
+                self.v_ret[:vf] = z["v_ret"][:vf]
+                self.v_rk4[:vf] = z["v_rk4"][:vf]
+            if uf > 0:
+                self.u_tok_pub[:uf] = z["u_tok_pub"][:uf]
+                self.u_priv_ex[:uf] = z["u_priv_ex"][:uf]
+                self.u_events[:uf] = z["u_events"][:uf]
+                self.u_ev_lens[:uf] = z["u_ev_lens"][:uf]
+                self.u_ch_desc[:uf] = z["u_ch_desc"][:uf]
+                self.u_ret[:uf] = z["u_ret"][:uf]
+                self.u_rk4[:uf] = z["u_rk4"][:uf]
+            self.v_fill = vf
+            self.v_ptr = int(meta[1]) % self.cap
+            self.v_committed_total = int(meta[2])
+            self.u_fill = uf
+            self.u_ptr = int(meta[4]) % self.unif_cap
+            self.u_committed_total = int(meta[5])
+            self.verified_total = int(meta[6])
+            self._dev_cache = None
+            self._v_dirty_count = vf
+            self._v_dirty_start = 0
 
     def _put_indices(
         self,

@@ -5,14 +5,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from safetensors import safe_open as st_safe_open
 from safetensors.numpy import load_file as st_load_numpy
 from safetensors.numpy import save_file as st_save_numpy
 
@@ -105,6 +108,9 @@ def expected_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
     if cfg.is_priv_qcritic and cfg.enable_dist_q_rank4:
         specs["scorer.w_q_rank4"] = (4, W)
         specs["scorer.b_q_rank4"] = (4,)
+        if cfg.enable_qboost_4seat:
+            specs["scorer.w_q_rank4_opp"] = (12, W)
+            specs["scorer.b_q_rank4_opp"] = (12,)
 
     # ValueHead Region-B params
     specs["critic.pma_seeds"] = (PMA_SEEDS, W)
@@ -170,16 +176,27 @@ def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
         if key.endswith(".gamma") or ".gamma_" in key:
             arr = np.ones(shape, dtype=np.float32)
         elif (
-            key.endswith((".b", ".b_mid", ".b_out", ".b_in", ".b_rank4", ".b_hlgauss", ".b_q_rank4"))
-            or key.endswith((".dw1_b", ".dw2_b", ".gru_bx", ".gru_bh", ".b_graph", ".b1_bias", ".b_b2_wait", ".b_b2_danger"))
-            or key.startswith("attnres.q.")
-            or key.startswith("rec.loop_emb.")
-            or key == "scorer.w_q_rank4"
+            key.endswith(
+                (
+                    ".b", ".b_mid", ".b_out", ".b_in", ".b_rank4", ".b_hlgauss", ".b_q_rank4", ".b_q_rank4_opp",
+                    ".dw1_b", ".dw2_b", ".gru_bx", ".gru_bh", ".b_graph", ".b1_bias", ".b_b2_wait", ".b_b2_danger",
+                )
+            )
+            or key.startswith(("attnres.q.", "rec.loop_emb."))
+            or key in ("scorer.w_q_rank4", "scorer.w_q_rank4_opp")
             or (key == "scorer.w_out" and cfg.is_priv_qcritic)
         ):
             arr = np.zeros(shape, dtype=np.float32)
         elif key in ("critic.alpha_sb1", "critic.alpha_sb2"):
             arr = np.full(shape, 0.1, dtype=np.float32)
+        elif key in ("event_gru.dw1_w", "event_gru.dw2_w"):
+            # Kaiming fan_in = kernel_size (5), fixing 100x Event-GRU scratch attenuation
+            std = math.sqrt(2.0 / float(EVENT_CONV_KERNEL))
+            arr = rng.normal(0.0, std, size=shape).astype(np.float32)
+        elif key in ("event_gru.gru_wx", "event_gru.gru_wh"):
+            # True fan_in = EVENT_DIM (128), not fan_out (384)
+            std = 1.0 / math.sqrt(float(EVENT_DIM))
+            arr = rng.normal(0.0, std, size=shape).astype(np.float32)
         elif key == "event_gru.w_out_proj":
             std = res_scale / math.sqrt(2.0 * EVENT_DIM)
             arr = rng.normal(0.0, std, size=shape).astype(np.float32)
@@ -192,16 +209,52 @@ def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
         elif key == "scorer.w_tile_edit":
             std = 0.25 / math.sqrt(W)
             arr = rng.normal(0.0, std, size=shape).astype(np.float32)
+        elif key == "scorer.w_out":
+            # Linear output projection [1, W] stored 1D: fan_in = W (fixes 2.55x scale mismatch)
+            std = 1.0 / math.sqrt(float(W))
+            arr = rng.normal(0.0, std, size=shape).astype(np.float32)
         elif len(shape) == 2:
             fan_in = shape[1]
             std = 1.0 / math.sqrt(float(fan_in))
             arr = rng.normal(0.0, std, size=shape).astype(np.float32)
         else:
-            # 1D embeddings (null_prim, null_seat, edit_red_emb, actor scorer.w_out)
+            # 1D embeddings (null_prim, null_seat, edit_red_emb)
             arr = rng.normal(0.0, 0.02, size=shape).astype(np.float32)
         out[key] = arr
 
     return {k: jnp.asarray(v, dtype=jnp.float32) for k, v in out.items()}
+
+
+_OPTIONAL_QBOOST_4SEAT_KEYS: frozenset[str] = frozenset(
+    ("scorer.w_q_rank4_opp", "scorer.b_q_rank4_opp")
+)
+_GIT_SHA_CACHE: str | None = None
+
+
+def get_git_sha() -> str:
+    """Return short git SHA of the current repository (cached once per process)."""
+    global _GIT_SHA_CACHE
+    if _GIT_SHA_CACHE is not None:
+        return _GIT_SHA_CACHE
+    try:
+        repo_root = Path(__file__).resolve().parents[2]
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+        )
+        _GIT_SHA_CACHE = out.decode("utf-8", errors="ignore").strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        _GIT_SHA_CACHE = "unknown"
+    return _GIT_SHA_CACHE
+
+
+def load_safetensors_metadata(path: str | Path) -> dict[str, str]:
+    """Read embedded safetensors `__metadata__` dictionary without loading tensor payloads."""
+    with st_safe_open(str(path), framework="numpy") as f:
+        meta = f.metadata()
+    return dict(meta) if meta else {}
 
 
 def load_safetensors_params(
@@ -215,6 +268,9 @@ def load_safetensors_params(
     specs = expected_param_specs(cfg)
     missing = [k for k in specs if k not in raw]
     extra = [k for k in raw if k not in specs]
+    # Allow loading CUDA --qboost-4seat PrivQ checkpoints seamlessly even when enable_qboost_4seat=False
+    if cfg.is_priv_qcritic and (not cfg.enable_qboost_4seat):
+        extra = [k for k in extra if k not in _OPTIONAL_QBOOST_4SEAT_KEYS]
     if strict and (missing or extra):
         raise KeyError(
             f"Safetensors key mismatch for {path}: missing={missing[:8]} ({len(missing)}), "
@@ -225,9 +281,13 @@ def load_safetensors_params(
         if key not in raw:
             continue
         arr = raw[key]
+        if arr.dtype != np.float32:
+            raise ValueError(f"Dtype mismatch for {key}: got {arr.dtype}, expected float32")
         if tuple(arr.shape) != expected_shape:
             raise ValueError(f"Shape mismatch for {key}: got {arr.shape}, expected {expected_shape}")
-        params[key] = jnp.asarray(arr, dtype=jnp.float32)
+        if not bool(np.all(np.isfinite(arr))):
+            raise ValueError(f"Non-finite weights detected in {path} tensor {key!r}")
+        params[key] = jnp.asarray(np.ascontiguousarray(arr, dtype=np.float32), dtype=jnp.float32)
     return params
 
 
@@ -244,16 +304,220 @@ def params_to_numpy_f32(params: ParamsDict) -> dict[str, np.ndarray]:
     return {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in host.items()}
 
 
-def save_safetensors_numpy(path: str | Path, np_dict: dict[str, np.ndarray]) -> None:
-    """Atomically write C-contiguous host float32 numpy arrays to a CUDA-compatible F32 safetensors file."""
+def verify_numpy_params_for_save(np_dict: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Enforce C-contiguity, exact F32 dtype, and finite norms before writing any checkpoint."""
+    c_dict: dict[str, np.ndarray] = {}
+    for k, v in np_dict.items():
+        arr = np.ascontiguousarray(v, dtype=np.float32)
+        if not arr.flags.c_contiguous:
+            raise ValueError(f"Save canary failed: tensor {k!r} is not C-contiguous")
+        if not bool(np.all(np.isfinite(arr))):
+            raise ValueError(f"Save canary failed: non-finite value in tensor {k!r}")
+        c_dict[k] = arr
+    return c_dict
+
+
+def _atomic_save_safetensors(
+    path: str | Path,
+    tensors: dict[str, np.ndarray],
+    metadata: dict[str, str] | None = None,
+) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    c_dict = {k: np.ascontiguousarray(v, dtype=np.float32) for k, v in np_dict.items()}
-    tmp_path = path.with_name(path.name + ".tmp")
-    st_save_numpy(c_dict, str(tmp_path))
-    os.replace(tmp_path, path)
+    clean_meta = {str(k): str(v) for k, v in metadata.items()} if metadata else None
+    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        st_save_numpy(tensors, str(tmp_path), metadata=clean_meta)
+        with open(tmp_path, "rb") as f:
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
-def save_safetensors_params(path: str | Path, params: ParamsDict) -> None:
-    """Save JAX FP32 master parameters as a CUDA-compatible F32 safetensors checkpoint."""
-    save_safetensors_numpy(path, params_to_numpy_f32(params))
+def save_safetensors_numpy(
+    path: str | Path,
+    np_dict: dict[str, np.ndarray],
+    *,
+    metadata: dict[str, str] | None = None,
+) -> None:
+    """Atomically write C-contiguous finite F32 arrays to safetensors (`*.tmp.<pid>` + `fsync` + `os.replace`)."""
+    c_dict = verify_numpy_params_for_save(np_dict)
+    _atomic_save_safetensors(path, c_dict, metadata=metadata)
+
+
+def save_safetensors_params(
+    path: str | Path,
+    params: ParamsDict,
+    *,
+    metadata: dict[str, str] | None = None,
+) -> None:
+    """Save JAX FP32 master parameters as an atomic CUDA-compatible F32 safetensors checkpoint."""
+    save_safetensors_numpy(path, params_to_numpy_f32(params), metadata=metadata)
+
+
+def compute_canary_logit_hash(
+    params: ParamsDict | dict[str, np.ndarray],
+    cfg: V72ModelConfig,
+) -> str:
+    """Compute deterministic fixed-input forward logit hash for save-time TPU/CUDA parity canary.
+
+    Uses a fixed synthetic B=1 state containing a kPubEvChi (kind=3) event and 4 legal actions,
+    verifies finite outputs, and hashes rounded FP32 action logits + value logits into a 16-hex digest.
+    """
+    from .model import forward_model
+
+    rng = np.random.default_rng(20260720)
+    tok = jnp.asarray(rng.normal(0.0, 0.25, (1, SEQ_LEN, cfg.wire_width)).astype(np.float32), dtype=jnp.bfloat16)
+    ev = np.zeros((1, 72), dtype=np.uint32)
+    # Include a discard (kind=1) and a kPubEvChi (kind=3, tile=4, meld_lo=3) so Event-GRU Chi is exercised!
+    ev[0, 0] = np.uint32((0 & 3) | (1 << 2) | (4 << 6) | (0 << 12) | (1 << 13) | (0 << 16))
+    ev[0, 1] = np.uint32((1 & 3) | (3 << 2) | (4 << 6) | (0 << 12) | (2 << 13) | (3 << 16))
+    el = jnp.asarray([2], dtype=jnp.int32)
+    desc_bk = np.full((1, 32, 16), -1, dtype=np.int8)
+    for k in range(4):
+        desc_bk[0, k, 0] = k
+        desc_bk[0, k, 1] = 1
+        desc_bk[0, k, 3] = k * 4
+        desc_bk[0, k, 7] = k * 4
+    lcs = jnp.asarray([4], dtype=jnp.int32)
+    p_jax = {
+        k: (v if isinstance(v, jax.Array) else jnp.asarray(np.ascontiguousarray(v, dtype=np.float32)))
+        for k, v in params.items()
+        if not k.startswith("_")
+    }
+    out = forward_model(
+        p_jax,
+        cfg,
+        tok,
+        events_u32=jnp.asarray(ev),
+        event_lens=el,
+        desc_bk=jnp.asarray(desc_bk),
+        legal_counts=lcs,
+        return_dense_bk=True,
+        skip_value_head=False,
+        skip_belief_heads=True,
+        kernel_ops={},
+    )
+    assert out.action_logits is not None and out.rank4_logits is not None
+    a_np = np.asarray(jax.device_get(out.action_logits[0, :4]), dtype=np.float32)
+    r_np = np.asarray(jax.device_get(out.rank4_logits[0, 0, :]), dtype=np.float32)
+    if not (bool(np.all(np.isfinite(a_np))) and bool(np.all(np.isfinite(r_np)))):
+        raise ValueError("Canary forward check failed: non-finite logits!")
+    # Quantize to 1e-3 to stay robust to benign BF16 rounding while catching any layout/transpose corruption
+    q_vec = np.round(np.concatenate([a_np, r_np], axis=0), 3).astype(np.float32)
+    return hashlib.sha256(np.ascontiguousarray(q_vec).tobytes()).hexdigest()[:16]
+
+
+def opt_state_to_numpy(opt_state: Any) -> dict[str, np.ndarray]:
+    """Snapshot an `OptState` into a flat host dict ready for atomic safetensors serialization."""
+    step_i = int(np.asarray(jax.device_get(opt_state.step)).reshape(-1)[0])
+    host_muon = jax.device_get(opt_state.muon_m)
+    host_am = jax.device_get(opt_state.adam_m)
+    host_av = jax.device_get(opt_state.adam_v)
+    out: dict[str, np.ndarray] = {"__opt__.step": np.array([step_i], dtype=np.int64)}
+    for k, v in host_muon.items():
+        arr = np.ascontiguousarray(v, dtype=np.float32)
+        if not bool(np.all(np.isfinite(arr))):
+            raise ValueError(f"Non-finite value in opt_state.muon_m[{k!r}]")
+        out[f"muon_m.{k}"] = arr
+    for k, v in host_am.items():
+        arr = np.ascontiguousarray(v, dtype=np.float32)
+        if not bool(np.all(np.isfinite(arr))):
+            raise ValueError(f"Non-finite value in opt_state.adam_m[{k!r}]")
+        out[f"adam_m.{k}"] = arr
+    for k, v in host_av.items():
+        arr = np.ascontiguousarray(v, dtype=np.float32)
+        if not bool(np.all(np.isfinite(arr))):
+            raise ValueError(f"Non-finite value in opt_state.adam_v[{k!r}]")
+        out[f"adam_v.{k}"] = arr
+    return out
+
+
+def save_opt_state_numpy(
+    path: str | Path,
+    opt_np: dict[str, np.ndarray],
+    *,
+    metadata: dict[str, str] | None = None,
+) -> None:
+    """Atomically write a host `opt_state` numpy dict to `opt_state.safetensors`."""
+    c_dict: dict[str, np.ndarray] = {}
+    for k, v in opt_np.items():
+        if k == "__opt__.step":
+            c_dict[k] = np.ascontiguousarray(v, dtype=np.int64)
+        else:
+            arr = np.ascontiguousarray(v, dtype=np.float32)
+            if not bool(np.all(np.isfinite(arr))):
+                raise ValueError(f"Non-finite optimizer tensor {k!r}")
+            c_dict[k] = arr
+    _atomic_save_safetensors(path, c_dict, metadata=metadata)
+
+
+def save_opt_state_safetensors(
+    path: str | Path,
+    opt_state: Any,
+    *,
+    metadata: dict[str, str] | None = None,
+) -> None:
+    """Atomically persist `OptState` (`step`, `muon_m`, `adam_m`, `adam_v`) for zero-shock resume."""
+    save_opt_state_numpy(path, opt_state_to_numpy(opt_state), metadata=metadata)
+
+
+def load_opt_state_safetensors(
+    path: str | Path,
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    *,
+    use_muon: bool = True,
+    strict: bool = True,
+    device: jax.Device | None = None,
+) -> Any:
+    """Load `OptState` from `opt_state.safetensors`, verifying exact keys, shapes, and finiteness."""
+    from .optim import OptState, init_opt_state
+
+    raw = st_load_numpy(str(path))
+    template = init_opt_state(params, cfg, use_muon=use_muon)
+    if "__opt__.step" in raw:
+        step_val = int(np.asarray(raw["__opt__.step"]).reshape(-1)[0])
+    else:
+        if strict:
+            raise KeyError(f"Missing '__opt__.step' in {path}")
+        step_val = 0
+
+    def _load_bucket(prefix: str, tmpl: ParamsDict) -> ParamsDict:
+        res: ParamsDict = {}
+        for k, v_tmpl in tmpl.items():
+            rk = f"{prefix}.{k}"
+            if rk not in raw:
+                if strict:
+                    raise KeyError(f"Missing optimizer tensor {rk!r} in {path}")
+                res[k] = v_tmpl
+                continue
+            arr = raw[rk]
+            if tuple(arr.shape) != tuple(v_tmpl.shape):
+                raise ValueError(f"Shape mismatch for {rk!r}: got {arr.shape}, expected {v_tmpl.shape}")
+            if not bool(np.all(np.isfinite(arr))):
+                raise ValueError(f"Non-finite optimizer tensor {rk!r} in {path}")
+            res[k] = jnp.asarray(np.ascontiguousarray(arr, dtype=np.float32), dtype=jnp.float32)
+        return res
+
+    opt = OptState(
+        step=jnp.int32(step_val),
+        muon_m=_load_bucket("muon_m", template.muon_m),
+        adam_m=_load_bucket("adam_m", template.adam_m),
+        adam_v=_load_bucket("adam_v", template.adam_v),
+    )
+    return jax.device_put(opt, device) if device is not None else opt

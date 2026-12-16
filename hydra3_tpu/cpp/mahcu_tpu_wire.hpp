@@ -969,7 +969,7 @@ inline void encode_actor_tokens_v72_fast(
                 : (meld_is_pon(mw) ? 0.50F : (meld_is_closed_kan(mw) ? 0.75F : 1.0F));
             const int suit = (tf < 27) ? (tf / 9) : 3;
             const int rank = (tf < 27) ? (tf % 9) : (tf - 27);
-            const bool has_red = meld_target_is_red(mw);
+            const bool has_red = meld_contains_red(mw);
             const int src = meld_src(mw);
             const bool out_m = meld_has_outside(mw);
             put(row, c0 + 0, kind_v);
@@ -1118,7 +1118,26 @@ inline void encode_priv_extra_v72(
     }
 
     BeliefTargetsV71 bel{};
-    extract_belief_targets_v71(state, bel, &tables);
+    // W-01 P0 fix: use hand_with_red[op] (i8[37], NEVER hand[op] i8[34]) in hand_can_win_all on Chankan!
+    for (int o = 0; o < 3; ++o) {
+        const int op = (actor + 1 + o) & 3;
+        bool cw[kTileTypes] = {};
+        if (state.round.kan_declared != 0 && op == static_cast<int>(state.round.last_player)) {
+            hand_can_win_all(tables, state.players.hand_with_red[op], cw);
+        } else {
+            for (int f = 0; f < kTileTypes; ++f) {
+                cw[f] = state.players.can_win[op][f];
+            }
+        }
+        u64 wmask = 0ULL;
+        for (int f = 0; f < kTileTypes; ++f) {
+            if (cw[f]) {
+                wmask |= 1ULL << static_cast<u32>(f);
+            }
+        }
+        bel.b2b_waits[o] = wmask;
+        bel.b2a_tenpai[o] = (wmask != 0ULL) ? 1U : 0U;
+    }
 
     int hero_deal_in_cnt = 0;
     for (int f = 0; f < kTileTypes; ++f) {

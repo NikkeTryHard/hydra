@@ -958,6 +958,8 @@ def evaluate_h2h_tpu(
     device: jax.Device | None = None,
     enable_tail_compact: bool = True,
     tail_batch_size: int | None = None,
+    indep_dir_seeds: bool = True,
+    max_steps: int = 4096,
 ) -> dict[str, Any]:
     """Run exact duplicate-deal bidirectional H2H (num_quads_per_dir*4*2 games total).
 
@@ -1090,7 +1092,6 @@ def evaluate_h2h_tpu(
     sample_v0 = _get_views(cohorts[0])
     use_skip_compact = _supports_skip_compact(pool) and ("desc_bk" in sample_v0)
 
-    hero_ranks = np.zeros(4, dtype=np.int64)
     hero_calls = hero_call_opps = hero_riichis = hero_riichi_opps = hero_wins = hero_win_opps = 0
     total_kyokus = 0
     full_part_steps = 0
@@ -1324,6 +1325,24 @@ def evaluate_h2h_tpu(
     slot_pending: list[tuple[str, jax.Array, np.ndarray, Any] | None] = [None] * n_slots
     completed_ranks: dict[tuple[int, int], np.ndarray] = {}
 
+    # VR-1A (ADR-V72-038): exact CUDA eval_quad_seed parity (v72_eval_stats.hpp:16-25)
+    _DIR_3V1_SALT = 0x3F1B72D19E3779B9
+    _reset_eval_fn = getattr(pool, "reset_eval_quads", None)
+    _has_native_indep_seed = False
+    if _reset_eval_fn is not None:
+        if "indep_dir_seeds" in (getattr(_reset_eval_fn, "__doc__", "") or ""):
+            _has_native_indep_seed = True
+        else:
+            try:
+                _has_native_indep_seed = "indep_dir_seeds" in inspect.signature(_reset_eval_fn).parameters
+            except (TypeError, ValueError):
+                _has_native_indep_seed = False
+
+    def _dir_seed(direction: int) -> int:
+        if indep_dir_seeds and direction == 1:
+            return (int(eval_seed) ^ _DIR_3V1_SALT) & 0xFFFFFFFFFFFFFFFF
+        return int(eval_seed) & 0xFFFFFFFFFFFFFFFF
+
     def _load_next_job(s: int) -> bool:
         nxt = next(job_iter, None)
         if nxt is None:
@@ -1333,7 +1352,18 @@ def evaluate_h2h_tpu(
             return False
         direction, w = nxt
         c = cohorts[s]
-        pool.reset_eval_quads(c, int(eval_seed), int(w * quads_per_wave), False)
+        if _has_native_indep_seed:
+            pool.reset_eval_quads(
+                c,
+                int(eval_seed) & 0xFFFFFFFFFFFFFFFF,
+                int(w * quads_per_wave),
+                False,
+                use_skip_compact,
+                direction == 1,
+                bool(indep_dir_seeds),
+            )
+        else:
+            pool.reset_eval_quads(c, _dir_seed(direction), int(w * quads_per_wave), False)
         slot_job[s] = nxt
         slot_ranks[s] = np.full((B, 4), -1, dtype=np.int32)
         slot_done[s] = np.zeros((B,), dtype=np.bool_)
@@ -1482,7 +1512,7 @@ def evaluate_h2h_tpu(
                 slot_n_alive[s] -= int(nidx.size)
 
         slot_steps[s] += 1
-        if slot_n_alive[s] <= 0 or slot_steps[s] >= 3000:
+        if slot_n_alive[s] <= 0 or slot_steps[s] >= max_steps:
             completed_ranks[job] = slot_ranks[s].copy()
             _load_next_job(s)
         else:
@@ -1515,39 +1545,70 @@ def evaluate_h2h_tpu(
     quad_pt9d_3v1: list[float] = []
     quad_mr_1v3: list[float] = []
     quad_mr_3v1: list[float] = []
+    quad_rates_1v3: list[np.ndarray] = []
+    quad_rates_3v1_opp: list[np.ndarray] = []
+    quad_complete_mask: dict[int, list[bool]] = {0: [], 1: []}
+    completed_games = 0
+    timed_out_games = 0
 
     for direction in (0, 1):  # 0 = 1v3 (1 hero vs 3 opp), 1 = 3v1 (3 hero vs 1 opp)
         for w in range(n_waves):
             final_ranks = completed_ranks[(direction, w)]
-            # Aggregate per duplicate-deal quad (4 games per quad).
-            # Direction 0 (1v3): unique seat k is Hero -> Hero's 1-seat payout.
-            # Direction 1 (3v1): unique seat k is Opponent -> Opponent's 1-seat payout
-            # (matching CUDA eval-v72 dir_3v1_opp 1:1, so Hero net = 0.5 * (dir_1v3 - dir_3v1_opp)!).
+            # Aggregate per duplicate-deal quad (4 games per quad), guarding strictly against
+            # timed-out games (rank == -1 or out of 0..3; NEVER index _PL120_U[-1]!).
+            # Direction 0 (1v3): unique seat k is Hero -> Hero's 1-seat payout & 4-rank vector.
+            # Direction 1 (3v1): unique seat k is Opponent -> Opponent's 1-seat payout & 4-rank vector
+            # (matching CUDA v72_eval_stats.cpp:937-965 1:1!).
             for q in range(quads_per_wave):
+                q_ok = True
                 pl_q = pt7_q = pt9_q = mr_q = 0.0
+                r_cnt = np.zeros(4, dtype=np.float64)
                 for k in range(4):
                     g = 4 * q + k
                     rk = int(final_ranks[g, k])  # rank of unique seat k
-                    pl_q += _PL120_U[rk]
-                    pt7_q += _PT7D_U[rk]
-                    pt9_q += _PT9D_REL_U[rk]
-                    mr_q += (rk + 1.0)
-                    if direction == 0:
-                        hero_ranks[rk] += 1
+                    if rk < 0 or rk > 3:
+                        q_ok = False
+                        timed_out_games += 1
                     else:
-                        for s in range(4):
-                            if s != k:
-                                hero_ranks[int(final_ranks[g, s])] += 1
+                        completed_games += 1
+                        pl_q += _PL120_U[rk]
+                        pt7_q += _PT7D_U[rk]
+                        pt9_q += _PT9D_REL_U[rk]
+                        mr_q += (rk + 1.0)
+                        r_cnt[rk] += 1.0
+                quad_complete_mask[direction].append(q_ok)
+                if not q_ok:
+                    continue
                 if direction == 0:
                     quad_pl120_1v3.append(pl_q / 4.0)
                     quad_pt7d_1v3.append(pt7_q / 4.0)
                     quad_pt9d_1v3.append(pt9_q / 4.0)
                     quad_mr_1v3.append(mr_q / 4.0)
+                    quad_rates_1v3.append(r_cnt / 4.0)
                 else:
                     quad_pl120_3v1.append(pl_q / 4.0)
                     quad_pt7d_3v1.append(pt7_q / 4.0)
                     quad_pt9d_3v1.append(pt9_q / 4.0)
                     quad_mr_3v1.append(mr_q / 4.0)
+                    quad_rates_3v1_opp.append(r_cnt / 4.0)
+
+    # In legacy coupled-seed mode (indep_dir_seeds=False), keep only paired quads valid in BOTH dirs
+    if not indep_dir_seeds:
+        pair_ok = [a and b for a, b in zip(quad_complete_mask[0], quad_complete_mask[1])]
+        idx0 = [i for i, ok in enumerate(quad_complete_mask[0]) if ok]
+        idx1 = [i for i, ok in enumerate(quad_complete_mask[1]) if ok]
+        keep0 = [pos for pos, q_i in enumerate(idx0) if pair_ok[q_i]]
+        keep1 = [pos for pos, q_i in enumerate(idx1) if pair_ok[q_i]]
+        quad_pl120_1v3 = [quad_pl120_1v3[i] for i in keep0]
+        quad_pt7d_1v3 = [quad_pt7d_1v3[i] for i in keep0]
+        quad_pt9d_1v3 = [quad_pt9d_1v3[i] for i in keep0]
+        quad_mr_1v3 = [quad_mr_1v3[i] for i in keep0]
+        quad_rates_1v3 = [quad_rates_1v3[i] for i in keep0]
+        quad_pl120_3v1 = [quad_pl120_3v1[i] for i in keep1]
+        quad_pt7d_3v1 = [quad_pt7d_3v1[i] for i in keep1]
+        quad_pt9d_3v1 = [quad_pt9d_3v1[i] for i in keep1]
+        quad_mr_3v1 = [quad_mr_3v1[i] for i in keep1]
+        quad_rates_3v1_opp = [quad_rates_3v1_opp[i] for i in keep1]
 
     q_pl_1 = np.asarray(quad_pl120_1v3, dtype=np.float64)
     q_pl_3_opp = np.asarray(quad_pl120_3v1, dtype=np.float64)
@@ -1558,42 +1619,84 @@ def evaluate_h2h_tpu(
     q_mr_1 = np.asarray(quad_mr_1v3, dtype=np.float64)
     q_mr_3_opp = np.asarray(quad_mr_3v1, dtype=np.float64)
 
-    # Bidirectional net per matched duplicate-deal quad (1:1 identical to CUDA eval-v72!)
-    q_pl_net = 0.5 * (q_pl_1 - q_pl_3_opp)
-    q_pt7_net = 0.5 * (q_pt7_1 - q_pt7_3_opp)
-    q_pt9_net = 0.5 * (q_pt9_1 - q_pt9_3_opp)
-    q_mr_net = 0.5 * (q_mr_1 + (5.0 - q_mr_3_opp))
+    nq1 = int(q_pl_1.size)
+    nq3 = int(q_pl_3_opp.size)
+    nq = min(nq1, nq3)
 
-    nq = int(q_pl_net.size)
-    t_crit = _t_crit_95(nq - 1)
+    # Exact per-direction & symmetric bidirectional rank_rates (v72_eval_stats.cpp:937-962; ZERO 2x dilution!)
+    p1_mean = (
+        np.mean(np.stack(quad_rates_1v3, axis=0), axis=0)
+        if quad_rates_1v3
+        else np.full(4, 0.25, dtype=np.float64)
+    )
+    p3_mean = (
+        np.mean(np.stack(quad_rates_3v1_opp, axis=0), axis=0)
+        if quad_rates_3v1_opp
+        else np.full(4, 0.25, dtype=np.float64)
+    )
+    rank_rates_net = 0.25 + 0.5 * (p1_mean - p3_mean)
 
-    def _stats(arr: np.ndarray) -> tuple[float, float, float, float, float, float]:
+    def _stats_1d(arr: np.ndarray) -> tuple[float, float, float, float, float, float]:
+        if arr.size == 0:
+            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         m = float(np.mean(arr))
         se = float(np.std(arr, ddof=1) / math.sqrt(arr.size)) if arr.size > 1 else 0.0
+        tc = _t_crit_95(int(arr.size) - 1)
         p05 = float(np.percentile(arr, 5))
         p95 = float(np.percentile(arr, 95))
-        return m, se, m - t_crit * se, m + t_crit * se, p05, p95
+        return m, se, m - tc * se, m + tc * se, p05, p95
 
-    pl_m, pl_se, pl_lo, pl_hi, pl_p05, pl_p95 = _stats(q_pl_net)
-    pt7_m, pt7_se, pt7_lo, pt7_hi, pt7_p05, pt7_p95 = _stats(q_pt7_net)
-    pt9_m, pt9_se, pt9_lo, pt9_hi, _, _ = _stats(q_pt9_net)
-    mr_m, mr_se, mr_lo, mr_hi, mr_p05, mr_p95 = _stats(q_mr_net)
-    pl1_m, pl1_se, _, _, _, _ = _stats(q_pl_1)
-    pl3_m, pl3_se, _, _, _, _ = _stats(q_pl_3_opp)
+    def _stats_bidir(
+        a1: np.ndarray, a3: np.ndarray, *, is_mr: bool = False
+    ) -> tuple[float, float, float, float, float, float, np.ndarray]:
+        n_pair = min(a1.size, a3.size)
+        q_net = (
+            0.5 * (a1[:n_pair] + (5.0 - a3[:n_pair]))
+            if is_mr
+            else 0.5 * (a1[:n_pair] - a3[:n_pair])
+        )
+        if a1.size == 0 or a3.size == 0:
+            base = 2.5 if is_mr else 0.0
+            return base, 0.0, base, base, base, base, q_net
+        if indep_dir_seeds:
+            m1 = float(np.mean(a1))
+            m3 = float(np.mean(a3))
+            m = 0.5 * (m1 + (5.0 - m3)) if is_mr else 0.5 * (m1 - m3)
+            v1 = float(np.var(a1, ddof=1) / a1.size) if a1.size > 1 else 0.0
+            v3 = float(np.var(a3, ddof=1) / a3.size) if a3.size > 1 else 0.0
+            se = 0.5 * math.sqrt(max(0.0, v1 + v3))
+            df1 = max(1, int(a1.size) - 1)
+            df3 = max(1, int(a3.size) - 1)
+            denom = (v1 * v1) / float(df1) + (v3 * v3) / float(df3)
+            w_df = int(round(((v1 + v3) ** 2) / denom)) if denom > 1.0e-18 else max(1, n_pair - 1)
+            tc = _t_crit_95(max(1, w_df))
+            p05 = float(np.percentile(q_net, 5)) if q_net.size > 0 else m
+            p95 = float(np.percentile(q_net, 95)) if q_net.size > 0 else m
+            return m, se, m - tc * se, m + tc * se, p05, p95, q_net
+        m, se, lo, hi, p05, p95 = _stats_1d(q_net)
+        return m, se, lo, hi, p05, p95, q_net
+
+    pl_m, pl_se, pl_lo, pl_hi, pl_p05, pl_p95, q_pl_net = _stats_bidir(q_pl_1, q_pl_3_opp)
+    pt7_m, pt7_se, pt7_lo, pt7_hi, pt7_p05, pt7_p95, _ = _stats_bidir(q_pt7_1, q_pt7_3_opp)
+    pt9_m, pt9_se, pt9_lo, pt9_hi, _, _, _ = _stats_bidir(q_pt9_1, q_pt9_3_opp)
+    mr_m, mr_se, mr_lo, mr_hi, mr_p05, mr_p95, _ = _stats_bidir(q_mr_1, q_mr_3_opp, is_mr=True)
+    pl1_m, pl1_se, _, _, _, _ = _stats_1d(q_pl_1)
+    pl3_m, pl3_se, _, _, _, _ = _stats_1d(q_pl_3_opp)
 
     wall_s = time.perf_counter() - t0
     total_games = actual_quads * 4 * 2
-    rank_tot = max(int(np.sum(hero_ranks)), 1)
 
     return {
         "eval_seed": int(eval_seed),
+        "indep_dir_seeds": bool(indep_dir_seeds),
         "opp_type": "s1_h2h",
         "bidirectional": True,
         "aivat_applied": False,
         "games": int(total_games),
-        "games_completed": int(total_games),
+        "games_completed": int(completed_games),
+        "games_timed_out": int(timed_out_games),
         "quads_per_dir": int(nq),
-        "games_per_sec": float(total_games) / max(wall_s, 1.0e-6),
+        "games_per_sec": float(completed_games) / max(wall_s, 1.0e-6),
         "wall_s": float(wall_s),
         "arena_pl120": pl_m,
         "arena_pl120_se": pl_se,
@@ -1608,16 +1711,18 @@ def evaluate_h2h_tpu(
         "arena_pl_raw_p05": pl_p05 / 120.0,
         "arena_pl_raw_p95": pl_p95 / 120.0,
         "dir_1v3": {
-            "games": int(actual_quads * 4),
-            "quads": int(nq),
+            "games": int(nq1 * 4),
+            "quads": int(nq1),
             "arena_pl_raw": pl1_m / 120.0,
             "arena_pl_raw_se": pl1_se / 120.0,
+            "rank_rates": [float(p1_mean[r]) for r in range(4)],
         },
         "dir_3v1_opp": {
-            "games": int(actual_quads * 4),
-            "quads": int(nq),
+            "games": int(nq3 * 4),
+            "quads": int(nq3),
             "arena_pl_raw": pl3_m / 120.0,
             "arena_pl_raw_se": pl3_se / 120.0,
+            "rank_rates": [float(p3_mean[r]) for r in range(4)],
         },
         "pt_7d": pt7_m,
         "pt_7d_se": pt7_se,
@@ -1638,7 +1743,7 @@ def evaluate_h2h_tpu(
         "mean_rank_ci95_hi": mr_hi,
         "mean_rank_p05": mr_p05,
         "mean_rank_p95": mr_p95,
-        "rank_rates": [float(hero_ranks[r]) / float(rank_tot) for r in range(4)],
+        "rank_rates": [float(rank_rates_net[r]) for r in range(4)],
         "call_rate": float(hero_calls) / float(max(hero_call_opps, 1)),
         "riichi_rate": float(hero_riichis) / float(max(hero_riichi_opps, 1)),
         "win_chosen_rate": float(hero_wins) / float(max(hero_win_opps, 1)),

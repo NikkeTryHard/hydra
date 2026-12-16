@@ -45,6 +45,10 @@ POLAR_EXPRESS_5: tuple[tuple[float, float, float], ...] = (
     (1.877922, -1.255627, 0.377704),
 )
 
+# Exact Pion High-Pass NS coefficients (arXiv:2605.19282 Eqs. 7-8, strictly P-then-S order)
+PION_PROMO: tuple[float, float, float] = (1.875, -1.25, 0.375)
+PION_SUPP: tuple[float, float, float] = (0.0, 2.5, -1.5)
+
 UtilityMode = Literal["arena", "tenhou", "mean_rank"]
 KernelBackend = Literal["xla", "tier15", "tier2"]
 
@@ -75,6 +79,7 @@ class V72ModelConfig:
     enable_attn_res: bool = True
     enable_graph_bias: bool = True
     enable_dist_q_rank4: bool = True
+    enable_qboost_4seat: bool = False
     rec_core_start: int = 0
     rec_core_len: int = 0
     rec_loops: int = 1
@@ -123,7 +128,14 @@ class V72ModelConfig:
         return lp >= 1 and ((exec_l - self.rec_core_start) % self.rec_core_len) == 0
 
     @classmethod
-    def from_preset(cls, name: str, *, is_priv_qcritic: bool = False) -> "V72ModelConfig":
+    def from_preset(
+        cls,
+        name: str,
+        *,
+        is_priv_qcritic: bool = False,
+        enable_qboost_4seat: bool = False,
+        enable_graph_bias: bool = True,
+    ) -> V72ModelConfig:
         presets: dict[str, dict] = {
             "14m": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
             "mvp": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
@@ -139,7 +151,13 @@ class V72ModelConfig:
         }
         if name not in presets:
             raise ValueError(f"Unknown v7.2 preset {name!r}; valid={sorted(presets)}")
-        return cls(preset=name, is_priv_qcritic=is_priv_qcritic, **presets[name])
+        return cls(
+            preset=name,
+            is_priv_qcritic=is_priv_qcritic,
+            enable_qboost_4seat=enable_qboost_4seat,
+            enable_graph_bias=enable_graph_bias,
+            **presets[name],
+        )
 
 
 @dataclass(frozen=True)
@@ -211,10 +229,14 @@ class V72RlConfig:
     utility_mode: UtilityMode = "arena"
     lambda_4th: float = 8.5
 
-    # Optimization (MuonV72 + Region-B Cautious-AdamW)
+    # Optimization (Pion / MuonV72 / Full Cautious-AdamW + optional Hyperball)
     use_muon: bool = True
+    opt_mode: str = "auto"  # "auto" (adamw if !use_muon else muon), "pion", "muon", "adamw"
+    enable_hyperball: bool = False
+    hyperball_lr_scale: float = 0.2
     actor_lr: float = 1.0e-4
     critic_lr: float = 1.0e-4
+    critic_lr_exp: float = 0.0  # 0.0 => legacy schedule; 0.5 => VRPO v2 two-timescale (actor_ratio^0.5)
     lr_min_ratio: float = 0.25
     lr_warmup_gens: int = 40
     critic_warmup_gens: int = 15
@@ -224,11 +246,12 @@ class V72RlConfig:
     muon_beta1: float = 0.95
     muon_ns_iters: int = 5
     muon_rms_scale: float = 0.2
-    muon_bf16_ns: bool = True
+    muon_bf16_ns: bool = False  # FP32 NS default (eliminates 9.5%-12.6% spiked-RL BF16 error)
     adam_beta1: float = 0.9
     adam_beta2: float = 0.95
     adam_eps: float = 1.0e-8
-    actor_anchor_wd: float = 0.0  # Pure Zero-RL (--from-scratch)
+    actor_anchor_wd: float = 0.0  # Pure Zero-RL anchor decay (--from-scratch => 0.0)
+    region_b_wd: float = 0.01     # Decoupled Actor Region-B / full-AdamW WD (--adam-wd)
     critic_wd: float = 0.03
     max_grad_norm: float = 0.5
 
@@ -237,15 +260,19 @@ class V72RlConfig:
     critic_epochs: int = 0           # 0 => match ppo_epochs; >0 => independent critic epoch count (CUDA parity)
     num_minibatches: int = 2
     rollout_accum_gens: int = 1
+    actor_accum_gens: int = 1        # >1 => accumulate exact 1-step on-policy actor grads across K gens
     clip_lo: float = 0.20
     clip_hi: float = 0.28
+    decay_clip: bool = False     # VRPO v2 decaying clip proportional to actor_lr / base_actor_lr
     dual_clip: float = 2.0
     adv_clip: float = 5.0
+    adv_fixed_scale: float = 0.0  # >0.0 (e.g. 0.24) => divide adv_td & a_q by fixed physical scale
     dr_control_variate: bool = True
     alpha_q_start: float = 0.0
     alpha_q_end: float = 1.0
     alpha_q_warmup_gens: int = 20
     kl_ema_beta: float = 0.04
+    kl_ema_forward: bool = True  # Forward-KL EMAgnet (arXiv:2606.23995); False => legacy Reverse-KL
     kl_bc_beta: float = 0.0  # Pure Zero-RL
     kl_old_beta: float = 0.0
     kl_unif_beta: float = 0.0
@@ -254,11 +281,16 @@ class V72RlConfig:
     ent_scale_end: float = 1.0
     ent_cat_weights: tuple[float, float, float, float] = (4.0e-4, 4.0e-4, 6.0e-4, 2.0e-4)
 
-    # GAE / Q-Boosting
+    # GAE / Q-Boosting / CRN Wall-Luck LOO / Stationary Kyoku-End V_GRP
     gamma: float = 1.0
     gae_lambda: float = 0.95
     use_q_boost: bool = True
     score_shaping_weight: float = 0.0
+    crn_group: int = 1               # 1 = independent games; 4 = 4-lane CRN quads with exact LOO subtraction
+    crn_loo_shrink: bool = True      # True = optimal clipped cov/var shrinkage in [0, 1]; False = exact 1.0 LOO
+    use_vgrp: bool = False           # Stationary kyoku-end V_GRP bootstrap for GAE & leak-free kyoku forks
+    vgrp_ckpt: str = ""              # Optional path to H3GRP1 binary (e.g. v7/v7.1/assets/grp_v71.bin)
+    vgrp_blend: float = 1.0          # Blend weight for kyoku-end V_GRP (1.0 = full stationary kyoku truncation)
 
     # Auxiliary & PrivQCritic loss weights
     b1_weight: float = 0.10
@@ -275,6 +307,7 @@ class V72RlConfig:
 
     # EMA
     ema_beta: float = 0.995
+    eval_ema_beta: float = 0.0   # >0.0 (e.g. 0.996) => decoupled slow eval/checkpoint EMA
     privq_ema_beta: float = 0.95
     ref_reset_every: int = 0
 
@@ -282,6 +315,8 @@ class V72RlConfig:
     critic_replay_gens: int = 0      # 0 = off; 4..8 = on-HBM shuffled critic replay ring
     critic_replay_passes: int = 0    # 0 = off; 3 = replay passes per gen
     frozen_league_frac: float = 0.0  # 0.0 = pure self-play; 0.25 = 1/4 frozen opponent seat (Commit-A)
+    league_table_mix: tuple[float, float, float, float] | None = None  # (4x-self, 3v1, 2v2, 1v3) hanchan mix
+    league_rotate_gens: int = 16     # Gens between PFSP cohort opponent slot draws (drains at term_done)
     fork_max_count: int = 0          # 0 = off; 256 = rollout-wide cross-kyoku CRN paired forks (Commit-B+E)
     fork_horizon: int = 16           # Continuation steps per fork branch
     fork_waves: int = 8              # Number of rollout waves across horizon to sample fork roots
@@ -289,8 +324,10 @@ class V72RlConfig:
     tv_critic_cap: int = 16384       # Verified terminal ring capacity in host RAM
     tv_batch_size: int = 2048        # Fixed TV microbatch size, strictly decoupled from pack_steps!
     tv_min_fill: int = 2048          # Fixed TV activation threshold, strictly decoupled from pack_steps!
-    tv_critic_weight: float = 0.25   # Co-accumulated gradient weight before MuonV72 (Commit-D.1)
+    tv_critic_weight: float = 0.25   # Co-accumulated gradient weight before optimizer
     tv_critic_passes: int = 1        # Co-accumulated microbatches per critic minibatch
+    tv_p_calib: float = 0.0075       # Held-out (g&7)==0 constant-p horizon-independent Bernoulli rate
+    tv_c_train: float = 0.004        # Training stratified Bernoulli base rate p_t = min(1, c_tv * w_t)
 
     # Wave-9 Algorithmic Breakthrough Pack (VR-1 Core + Bet #1 4D Δp Fork + Ataraxos §2.3/§2.4)
     privq_factorization_a: bool = False
