@@ -151,9 +151,7 @@ def log_eval_record(
         _log_scalar(
             logger, f"{pfx}/Search_Rates", "voi_skip_rate", rec.get("search_voi_skip_rate"), it
         )
-        _log_scalar(
-            logger, f"{pfx}/Search_Rates", "oorasu_rate", rec.get("search_oorasu_rate"), it
-        )
+        _log_scalar(logger, f"{pfx}/Search_Rates", "oorasu_rate", rec.get("search_oorasu_rate"), it)
         _log_scalar(
             logger,
             f"{pfx}/Search_Rates",
@@ -184,10 +182,17 @@ def log_eval_record(
     red_bias = 1 if (aivat_applied and mz > 4.50) else 0
     yel_bias = 1 if (aivat_applied and 3.85 < mz <= 4.50) else 0
     red_cons = 1 if (gdone <= 0.0 or rr_bad or mscore < 10000.0 or mscore > 40000.0) else 0
-    red_asym = 1 if (bool(rec.get("bidirectional", False)) and z_asym > 5.0 and asym_raw > 0.06) else 0
+    red_asym = (
+        1 if (bool(rec.get("bidirectional", False)) and z_asym > 5.0 and asym_raw > 0.06) else 0
+    )
     yel_asym = (
         1
-        if (bool(rec.get("bidirectional", False)) and not red_asym and z_asym > 3.5 and asym_raw > 0.04)
+        if (
+            bool(rec.get("bidirectional", False))
+            and not red_asym
+            and z_asym > 3.5
+            and asym_raw > 0.04
+        )
         else 0
     )
     yel_vr = 1 if (aivat_applied and gdone >= 512.0 and vr < 1.02) else 0
@@ -249,11 +254,19 @@ def _git_and_gpu_env() -> dict[str, str]:
     except (subprocess.SubprocessError, OSError):
         pass
     try:
-        env["gpu_info"] = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
-            text=True,
-            timeout=3.0,
-        ).strip().splitlines()[0]
+        env["gpu_info"] = (
+            subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.total,driver_version",
+                    "--format=csv,noheader",
+                ],
+                text=True,
+                timeout=3.0,
+            )
+            .strip()
+            .splitlines()[0]
+        )
     except (subprocess.SubprocessError, OSError, IndexError):
         pass
     return env
@@ -383,12 +396,26 @@ def main() -> int:
         try:
             task.set_user_properties(
                 {"name": "git_sha", "value": env_meta["git_sha"], "description": "HEAD commit SHA"},
-                {"name": "gpu", "value": env_meta["gpu_info"], "description": "GPU hardware & driver"},
-                {"name": "num_json_files", "value": str(len(loaded)), "description": "Number of eval JSONs logged"},
-                {"name": "iter", "value": str(args.iter), "description": "Checkpoint generation/iteration"},
+                {
+                    "name": "gpu",
+                    "value": env_meta["gpu_info"],
+                    "description": "GPU hardware & driver",
+                },
+                {
+                    "name": "num_json_files",
+                    "value": str(len(loaded)),
+                    "description": "Number of eval JSONs logged",
+                },
+                {
+                    "name": "iter",
+                    "value": str(args.iter),
+                    "description": "Checkpoint generation/iteration",
+                },
             )
-        except Exception:
-            pass
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            print(
+                f"[v72_clearml_eval_log] WARN: set_user_properties failed: {exc}", file=sys.stderr
+            )
         logger = task.get_logger()
         logger.report_text(verbose_desc, print_console=False)
         print(f"[v72_clearml_eval_log] task_id={task.id} url={task.get_output_log_web_page()}")
@@ -396,7 +423,12 @@ def main() -> int:
     tot_r = 0
     tot_y = 0
     for idx, (p, rec) in enumerate(loaded):
-        opp_tag = p.stem if len(loaded) > 1 and len({str(r.get("opp_type", fp.stem)) for fp, r in loaded}) < len(loaded) else str(rec.get("opp_type", p.stem))
+        opp_tag = (
+            p.stem
+            if len(loaded) > 1
+            and len({str(r.get("opp_type", fp.stem)) for fp, r in loaded}) < len(loaded)
+            else str(rec.get("opp_type", p.stem))
+        )
         rc, yc = log_eval_record(logger, rec, opp_tag, args.iter)
         tot_r += rc
         tot_y += yc
@@ -413,8 +445,11 @@ def main() -> int:
         if task is not None:
             try:
                 task.upload_artifact(name=f"eval_{p.stem}", artifact_object=str(p))
-            except Exception:
-                pass
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                print(
+                    f"[v72_clearml_eval_log] WARN: upload_artifact eval_{p.stem} failed: {exc}",
+                    file=sys.stderr,
+                )
 
     for lf in args.log_file:
         lp = Path(lf)
@@ -425,8 +460,11 @@ def main() -> int:
             if task is not None:
                 try:
                     task.upload_artifact(name=f"log_{lp.stem}", artifact_object=str(lp))
-                except Exception:
-                    pass
+                except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                    print(
+                        f"[v72_clearml_eval_log] WARN: upload_artifact log_{lp.stem} failed: {exc}",
+                        file=sys.stderr,
+                    )
 
     if logger is not None:
         logger.flush()
