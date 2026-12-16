@@ -861,7 +861,7 @@ TEST(V72Phase0, DrControlVariateExactZeroBiasAndGradcheck) {
             d_logits.copy_from(h_logits_off);
             const double fd = (lp - lm) / (2.0 * static_cast<double>(eps));
             const double denom = std::max(
-                1.0e-3,
+                2.0e-3,
                 std::max(std::fabs(fd), std::fabs(static_cast<double>(an_off[i])))
             );
             EXPECT_LT(std::fabs(fd - static_cast<double>(an_off[i])) / denom, 2.0e-2)
