@@ -1104,7 +1104,8 @@ def _check_alerts(
         and "dealin_per_kyoku" in m
     ):
         dl_mean = sum(float(x.get("dealin_per_kyoku", 0.4)) for x in recent5) / len(recent5)
-        if dl_mean > 0.54:
+        dl_hi_red = 0.72 if from_scratch else 0.54
+        if dl_mean > dl_hi_red:
             alerts.append({"level": "RED", "rule": "dealin_spike", "gen": g, "val": dl_mean})
         elif dl_mean > 0.48:
             alerts.append(
