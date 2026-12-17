@@ -101,14 +101,60 @@ endif()
 
 add_executable(mahcu_cuda_bench bench.cpp)
 target_link_libraries(mahcu_cuda_bench PRIVATE mahcu_cuda)
+target_compile_options(mahcu_cuda_bench PRIVATE -Wall -Wextra -Wshadow -Wconversion)
+if(MAHCU_WERROR)
+    target_compile_options(mahcu_cuda_bench PRIVATE -Werror)
+endif()
 
 add_executable(mahcu_cuda_parity parity.cpp)
 target_link_libraries(mahcu_cuda_parity PRIVATE mahcu_cuda)
 target_compile_options(mahcu_cuda_parity PRIVATE -Wall -Wextra -Wshadow -Wconversion)
+if(MAHCU_WERROR)
+    target_compile_options(mahcu_cuda_parity PRIVATE -Werror)
+endif()
 
 add_executable(mahcu_per_seat_parity ../tests/cuda_parity.cu)
 target_link_libraries(mahcu_per_seat_parity PRIVATE mahcu_cuda)
 set_target_properties(mahcu_per_seat_parity PROPERTIES CUDA_ARCHITECTURES "${MAHCU_CUDA_ARCHS}")
+if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+    target_compile_options(mahcu_per_seat_parity PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --threads=0
+                                 -Xcompiler=-Wall,-Wextra,-Wconversion,-Wsign-conversion,-Wshadow>
+    )
+    if(HYDRA3_DEVICE_SANITIZE_MEMCHECK)
+        target_compile_options(mahcu_per_seat_parity PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-fdevice-sanitize=memcheck
+                                     $<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O1>>
+        )
+    elseif(DEFINED HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE
+       AND NOT "${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}" STREQUAL ""
+       AND NOT "${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}" STREQUAL "0"
+       AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+        target_compile_options(mahcu_per_seat_parity PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:--Ofast-compile=${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}>>
+            $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:--split-compile=0>>
+        )
+    else()
+        target_compile_options(mahcu_per_seat_parity PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O3>>
+            $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:--split-compile=0>>
+        )
+    endif()
+    if(MAHCU_WERROR)
+        target_compile_options(mahcu_per_seat_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror>)
+    endif()
+elseif(CMAKE_CUDA_COMPILER_ID MATCHES "Clang")
+    target_compile_options(mahcu_per_seat_parity PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-Wno-unknown-cuda-version -Wall -Wextra -Wconversion -Wsign-conversion
+                                 -Wshadow>
+    )
+    if(MAHCU_WERROR)
+        target_compile_options(mahcu_per_seat_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Werror>)
+    endif()
+endif()
+if(MAHCU_CUDA_LINEINFO)
+    target_compile_options(mahcu_per_seat_parity PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>)
+endif()
 get_filename_component(_mahcu_assets_dir "${CMAKE_CURRENT_SOURCE_DIR}/../assets" ABSOLUTE)
 add_test(NAME mahcu_per_seat_parity
     COMMAND $<TARGET_FILE:mahcu_per_seat_parity> "${_mahcu_assets_dir}"

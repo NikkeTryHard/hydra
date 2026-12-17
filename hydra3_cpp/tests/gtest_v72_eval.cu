@@ -603,6 +603,14 @@ TEST(V72Eval, ContinuousRefillV72Bf16ParityWithWaveMode) {
     EXPECT_DOUBLE_EQ(v72_same_c.mean_score, v72_same_w.mean_score);
 }
 
+TEST(V72Eval, ContinuousRefillAndAivatResetSanitizerSmoke) {
+    // Bounded single-refill + AIVAT-reset smoke so v72_eval_prepare_refill_kernel and
+    // aivat_reset_kernel stay covered in <1s under default uncapped racecheck/initcheck/synccheck.
+    EXPECT_NO_THROW(
+        hydra3::v72::run_v72_eval_refill_aivat_sanitizer_smoke(HYDRA3_TEST_ASSETS_DIR, 72919ULL)
+    );
+}
+
 #ifdef HYDRA3_HAS_BC_RUST
 TEST(V72Eval, MjaiRequestIdLeadingZeroQuotedValidJson) {
     const std::string gpu_name =

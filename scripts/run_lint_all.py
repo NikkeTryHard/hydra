@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import fcntl
 import os
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from _mem_guard import ensure_mem_guarded_scope
+from _mem_guard import ensure_mem_guarded_scope, read_effective_headroom_mib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUST_MANIFEST = "native/bc/Cargo.toml"
@@ -73,8 +74,38 @@ def _build_rust_test_check() -> CheckSpec:
     )
 
 
+def _bounded_build_jobs() -> int:
+    cpus = max(1, os.cpu_count() or 8)
+    headroom_gib = max(1, read_effective_headroom_mib() // 1024)
+    return max(1, min(cpus, 10, headroom_gib // 2))
+
+
+def _prewarm_ctest_discovery(bdir: Path) -> None:
+    """Serialize PRE_TEST discovery once so concurrent CTest queries never race `*_tests.cmake`."""
+    if not (bdir / "CTestTestfile.cmake").is_file():
+        return
+    lock_path = bdir / ".ctest_discovery.lock"
+    try:
+        with open(lock_path, "a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            subprocess.run(
+                ["ctest", "--test-dir", str(bdir), "-N"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+    except OSError:
+        subprocess.run(
+            ["ctest", "--test-dir", str(bdir), "-N"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+
 def _build_checks() -> list[CheckSpec]:
     py = sys.executable
+    build_jobs = _bounded_build_jobs()
     shell_scripts = _find_shell_scripts()
     lint_shell_cmd = ["shellcheck", "-S", "warning", *shell_scripts] if shell_scripts else ["true"]
     return [
@@ -85,6 +116,7 @@ def _build_checks() -> list[CheckSpec]:
                 "--build",
                 "build/hydra3",
                 "-j",
+                str(build_jobs),
                 "--target",
                 "hydra3_cppcheck",
                 "hydra3_clang_tidy",
@@ -138,6 +170,8 @@ def _build_checks() -> list[CheckSpec]:
             [
                 "ruff",
                 "check",
+                "--cache-dir",
+                ".ruff_cache/check",
                 "scripts",
                 "tests/engine_parity.py",
                 "mahcu/tests",
@@ -153,6 +187,8 @@ def _build_checks() -> list[CheckSpec]:
                 "ruff",
                 "format",
                 "--check",
+                "--cache-dir",
+                ".ruff_cache/format",
                 "scripts",
                 "tests/engine_parity.py",
                 "mahcu/tests",
@@ -167,7 +203,7 @@ def _build_checks() -> list[CheckSpec]:
             "lint-toml",
             ["taplo", "check", "pyproject.toml", RUST_MANIFEST, ".cargo/config.toml"],
         ),
-        CheckSpec("test-scripts", ["pytest", "-q", "scripts/cluster"]),
+        CheckSpec("test-scripts", [py, "-m", "pytest", "-q", "scripts/cluster"]),
     ]
 
 
@@ -182,6 +218,8 @@ def _run_one(check: CheckSpec) -> tuple[str, int, float, str]:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
     except FileNotFoundError as exc:
@@ -193,16 +231,36 @@ def main() -> int:
     ensure_mem_guarded_scope(sys.argv, label="lint-all")
     (REPO_ROOT / "build" / "cppcheck-tpu-cache").mkdir(parents=True, exist_ok=True)
     checks = _build_checks()
+    initial_checks = [c for c in checks if c.name != "test-scripts"]
+    deferred_checks = [c for c in checks if c.name == "test-scripts"]
+    has_lint_cpp = any(c.name == "lint-cpp" for c in initial_checks)
     max_workers = min(len(checks), max(4, (os.cpu_count() or 8) // 2))
     t_start = time.monotonic()
     results: list[tuple[str, int, float, str]] = []
+    deferred_submitted = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = [pool.submit(_run_one, check) for check in checks]
-        for fut in concurrent.futures.as_completed(futs):
-            name, rc, dt, out = fut.result()
-            results.append((name, rc, dt, out))
-            tag = "PASS" if rc == 0 else f"FAIL(rc={rc})"
-            print(f"[lint-all] {tag:<12} {name:<14} ({dt:.2f}s)", flush=True)
+        pending: set[concurrent.futures.Future[tuple[str, int, float, str]]] = {
+            pool.submit(_run_one, check) for check in initial_checks
+        }
+        if not has_lint_cpp and deferred_checks:
+            _prewarm_ctest_discovery(REPO_ROOT / "build" / "hydra3")
+            for check in deferred_checks:
+                pending.add(pool.submit(_run_one, check))
+            deferred_submitted = True
+        while pending:
+            done, pending = concurrent.futures.wait(
+                pending, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for fut in done:
+                name, rc, dt, out = fut.result()
+                results.append((name, rc, dt, out))
+                tag = "PASS" if rc == 0 else f"FAIL(rc={rc})"
+                print(f"[lint-all] {tag:<12} {name:<14} ({dt:.2f}s)", flush=True)
+                if name == "lint-cpp" and deferred_checks and not deferred_submitted:
+                    _prewarm_ctest_discovery(REPO_ROOT / "build" / "hydra3")
+                    for check in deferred_checks:
+                        pending.add(pool.submit(_run_one, check))
+                    deferred_submitted = True
 
     failed = [(name, rc, out) for name, rc, _, out in results if rc != 0]
     wall = time.monotonic() - t_start

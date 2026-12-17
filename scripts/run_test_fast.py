@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,7 @@ from contextlib import suppress
 from _affected_tests import build_ctest_regex, find_repo_root, resolve_affected_ctests
 from _gpu_sched import CompletedJob, format_resource_hog_summary, read_cgroup_memory_peak_mb
 from _mem_guard import ensure_mem_guarded_scope
-from _mps import apply_fast_cuda_env, mps_session
+from _mps import apply_fast_cuda_env, mps_session, mps_terminate_client_tree
 
 _COST_EMA_MAX_N = 5
 
@@ -132,8 +133,8 @@ def _update_bounded_ctest_cost_data(
     merged: dict[str, tuple[int, float]] = dict(post_costs)
     for name, meas_dt in measured:
         prev = prev_costs.get(name)
-        if prev is None or prev[0] > _COST_EMA_MAX_N:
-            # First observation or legacy poisoned cumulative count (e.g. n=71..307 from COST).
+        if prev is None or prev[0] <= 0 or prev[0] > _COST_EMA_MAX_N:
+            # First observation (n<=0) or legacy poisoned cumulative count (e.g. n=71..307).
             merged[name] = (1, round(meas_dt, 6))
         else:
             prev_n, prev_avg = prev
@@ -155,6 +156,65 @@ def _update_bounded_ctest_cost_data(
         with suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+def _pgid_has_live_procs(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _terminate_proc_group(
+    proc: subprocess.Popen[bytes], *, use_mps: bool, grace_s: float = 1.5
+) -> None:
+    """Terminate an entire ctest process group cleanly before releasing any MPS lease."""
+    pgid = proc.pid
+    with suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, grace_s)
+    with suppress(KeyboardInterrupt, SystemExit):
+        while time.monotonic() < deadline:
+            if proc.poll() is not None and not _pgid_has_live_procs(pgid):
+                return
+            time.sleep(0.05)
+    if proc.poll() is None or _pgid_has_live_procs(pgid):
+        if use_mps:
+            with suppress(OSError, ValueError):
+                mps_terminate_client_tree(pgid)
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, signal.SIGKILL)
+        with suppress(OSError):
+            proc.kill()
+    with suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=5.0)
+
+
+def _run_ctest_in_group(cmd: list[str], *, cwd: str) -> int:
+    """Run `ctest` in its own session/pgid and reap the entire group on interrupt/SIGTERM."""
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    with suppress(ValueError, OSError):
+        signal.signal(signal.SIGTERM, lambda s, _f: (_ for _ in ()).throw(SystemExit(128 + s)))
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, start_new_session=True)
+        try:
+            rc = proc.wait()
+        except BaseException:
+            use_mps = bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"))
+            _terminate_proc_group(proc, use_mps=use_mps)
+            raise
+        if rc < 0 and _pgid_has_live_procs(proc.pid):
+            use_mps = bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"))
+            _terminate_proc_group(proc, use_mps=use_mps, grace_s=0.5)
+        return rc
+    finally:
+        with suppress(ValueError, OSError):
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def main() -> int:
@@ -264,7 +324,7 @@ def main() -> int:
                     print("[test-fast] 0 CTests affected by diff — skipping cleanly.", flush=True)
                 return 0
             if user_rx is not None or len(selected) < plan.total_ctests:
-                ctest_extra.extend(["--no-tests=error", "-R", build_ctest_regex(selected)])
+                ctest_extra.extend(["-R", build_ctest_regex(selected)])
     elif args.build:
         rc = _build_targets(bdir, None, args.jobs)
         if rc != 0:
@@ -306,7 +366,7 @@ def main() -> int:
     t0 = time.monotonic()
     try:
         with mps_session():
-            rc = subprocess.run(cmd, check=False, cwd=bdir).returncode
+            rc = _run_ctest_in_group(cmd, cwd=bdir)
         wall_s = time.monotonic() - t0
         measured = _parse_junit_durations(junit_path)
         if measured:
@@ -325,7 +385,7 @@ def main() -> int:
                     ),
                     flush=True,
                 )
-        return rc
+        return (128 + (-rc)) if rc < 0 else rc
     finally:
         if tmp_junit is not None:
             with suppress(OSError):

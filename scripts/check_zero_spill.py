@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce STACK: 0 on hot CUDA kernels via cuobjdump."""
+"""Enforce STACK: 0 and LOCAL: 0 on hot CUDA kernels via cuobjdump."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ DEFAULT_PATTERNS = [
 ARCH_RE = re.compile(r"arch\s*=\s*([^,\s]+)")
 ARCH_PAT_RE = re.compile(r"^(sm_\d+[a-z]?):(.+)$")
 FUNC_RE = re.compile(r"Function\s+(.+):\s*$")
-RES_RE = re.compile(r"\b(REG|STACK|SHARED):(\d+)")
+RES_RE = re.compile(r"\b(REG|STACK|SHARED|LOCAL):(\d+)")
 TAIL_IDENT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)$")
 
 
@@ -180,7 +180,7 @@ def main(argv: list[str]) -> int:
         or shutil.which("cuobjdump")
     ) or sys.exit("ERROR: cuobjdump not found")
 
-    records: dict[str, list[tuple[str, str, str, str]]] = {}
+    records: dict[str, list[tuple[str, str, str, str, str]]] = {}
     seen, code_arches, arch, pending = set(), {}, "unknown", ""
     cmd = [cuobjdump, "--dump-resource-usage", target]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace") as proc:
@@ -192,7 +192,13 @@ def main(argv: list[str]) -> int:
                 pending = m.group(1)
             elif pending and "REG:" in line:
                 v = dict(RES_RE.findall(line))
-                rec = (pending, v.get("REG", "?"), v.get("STACK", ""), v.get("SHARED", "?"))
+                rec = (
+                    pending,
+                    v.get("REG", "?"),
+                    v.get("STACK", ""),
+                    v.get("SHARED", "?"),
+                    v.get("LOCAL", ""),
+                )
                 records.setdefault(arch, []).append(rec)
                 code_arches[arch], pending = None, ""
                 seen.add(arch)
@@ -201,13 +207,15 @@ def main(argv: list[str]) -> int:
 
     all_raw = [rec[0] for arch_recs in records.values() for rec in arch_recs]
     dem_map = _demangle_symbols(all_raw)
-    parsed_records: dict[str, list[tuple[str, str, str, frozenset[str] | None, str, str, str]]] = {}
+    parsed_records: dict[
+        str, list[tuple[str, str, str, frozenset[str] | None, str, str, str, str]]
+    ] = {}
     for arch_name, arch_recs in records.items():
-        parsed: list[tuple[str, str, str, frozenset[str] | None, str, str, str]] = []
-        for fn, reg, stack, smem in arch_recs:
+        parsed: list[tuple[str, str, str, frozenset[str] | None, str, str, str, str]] = []
+        for fn, reg, stack, smem, local in arch_recs:
             dem = dem_map.get(fn, fn)
             base_name, raw_tokens = _extract_base_name(fn, dem)
-            parsed.append((fn, dem, base_name, raw_tokens, reg, stack, smem))
+            parsed.append((fn, dem, base_name, raw_tokens, reg, stack, smem, local))
         parsed_records[arch_name] = parsed
 
     fails = [f"FAIL: forbidden arch '{a}' in {target}" for a in forbid if a in seen]
@@ -234,19 +242,23 @@ def main(argv: list[str]) -> int:
             ]
             if not hits:
                 fails.append(f"FAIL [{a}]: pattern '{pat}' not found in {target}")
-            for fn, _dem, _base, _toks, reg, stack, smem in hits:
+            for fn, _dem, _base, _toks, reg, stack, smem, local in hits:
                 matched = True
-                if not stack:
-                    fails.append(f"FAIL [{a}]: unparseable STACK for {fn}")
-                elif int(stack) != 0:
-                    fails.append(f"FAIL [{a}]: SPILL {fn} REG:{reg} STACK:{stack} SHARED:{smem}")
+                if not stack or not local:
+                    fails.append(f"FAIL [{a}]: unparseable STACK/LOCAL for {fn}")
+                elif int(stack) != 0 or int(local) != 0:
+                    fails.append(
+                        f"FAIL [{a}]: SPILL {fn} REG:{reg} STACK:{stack} SHARED:{smem} LOCAL:{local}"
+                    )
                 else:
-                    print(f"OK [{a}]: {fn} -> REG:{reg} STACK:0 SHARED:{smem}")
+                    print(f"OK [{a}]: {fn} -> REG:{reg} STACK:0 SHARED:{smem} LOCAL:0")
 
     if fails or not matched:
         print("\n".join(fails or [f"FAIL: no kernels matched in {target}"]), file=sys.stderr)
         return 1
-    print(f"OK: {len(patterns)} patterns passed STACK: 0 in {target} ({' '.join(check_archs)})")
+    print(
+        f"OK: {len(patterns)} patterns passed STACK: 0 LOCAL: 0 in {target} ({' '.join(check_archs)})"
+    )
     return 0
 
 

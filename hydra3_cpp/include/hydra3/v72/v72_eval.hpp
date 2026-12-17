@@ -248,6 +248,10 @@ double fit_fold_ridge_with_lambda(
 
 V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg);
 
+// Bounded single-refill + AIVAT-reset GPU smoke exercising v72_eval_prepare_refill_kernel
+// and aivat_reset_kernel in <1s under uncapped compute-sanitizer racecheck/initcheck/synccheck.
+void run_v72_eval_refill_aivat_sanitizer_smoke(const std::string& assets_dir, std::uint64_t seed);
+
 int cmd_eval_v72(const std::vector<std::string>& args);
 
 }  // namespace hydra3::v72

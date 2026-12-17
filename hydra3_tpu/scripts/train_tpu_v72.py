@@ -41,6 +41,10 @@ if "xla_tpu_scoped_vmem_limit_kib" not in _cur_libtpu:
     os.environ["LIBTPU_INIT_ARGS"] = (
         _cur_libtpu + f" --xla_tpu_scoped_vmem_limit_kib={_scoped_vmem_kib}"
     ).strip()
+if os.environ.get("JAX_COMPILATION_CACHE_DIR"):
+    os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
+    os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1")
+    os.environ.setdefault("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all")
 
 import jax
 import jax.numpy as jnp
@@ -295,6 +299,7 @@ def save_resume_bundle_atomic(
     eval_ref_src: Path | None = None,
     league_dir: Path | None = None,
     active_league_paths: list[str] | None = None,
+    bundle_only_model_blobs: list[tuple[str, dict[str, np.ndarray], dict[str, str]]] | None = None,
 ) -> dict[str, str]:
     """Atomically stage and swap a complete `resume_bundle/` with `resume_bundle.prev/` backup.
 
@@ -314,6 +319,11 @@ def save_resume_bundle_atomic(
         p_st = st_dir / fname
         save_safetensors_numpy(p_st, np_blob, metadata=meta)
         file_hashes[fname] = _sha256_file(p_st)
+    if bundle_only_model_blobs:
+        for fname, np_blob, meta in bundle_only_model_blobs:
+            p_st = st_dir / fname
+            save_safetensors_numpy(p_st, np_blob, metadata=meta)
+            file_hashes[fname] = _sha256_file(p_st)
     for fname, opt_blob, meta in opt_blobs:
         p_st = st_dir / fname
         save_opt_state_numpy(p_st, opt_blob, metadata=meta)
@@ -606,6 +616,12 @@ def parse_args() -> argparse.Namespace:
         help="Decoupled slow eval EMA (0 => share actor_ema)",
     )
     p.add_argument(
+        "--ref-reset-every",
+        type=int,
+        default=0,
+        help="NashPG periodic hard KL-reference snapshot cadence in gens (0 => track actor_ema)",
+    )
+    p.add_argument(
         "--adv-fixed-scale",
         type=float,
         default=0.0,
@@ -637,7 +653,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--cautious-wd",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=None,
         help="Enable Cautious weight decay masking (default False => standard decoupled WD)",
     )
     p.add_argument(
@@ -822,7 +838,11 @@ def parse_args() -> argparse.Namespace:
     elif args.opt_mode == "cautious_adamw":
         args.opt_mode = "adamw"
         args.cautious_adamw = True
-        args.cautious_wd = True
+        if args.cautious_wd is None:
+            args.cautious_wd = True
+    args.cautious_wd = bool(args.cautious_wd) if args.cautious_wd is not None else False
+    if int(args.ref_reset_every) < 0:
+        raise ValueError(f"--ref-reset-every must be >= 0, got {args.ref_reset_every}")
     if args.no_muon:
         args.opt_mode = "adamw"
     if args.qboost_4seat:
@@ -1185,6 +1205,7 @@ def main() -> None:
     init_actor_ema_path = args.init_actor_ema
     init_privq_ema_path = args.init_privq_ema
     init_eval_ema_path = args.init_eval_ema
+    init_kl_ref_path = ""
     init_actor_opt_path = args.init_actor_opt
     init_privq_opt_path = args.init_privq_opt
 
@@ -1221,6 +1242,8 @@ def main() -> None:
             init_privq_ema_path = str(verified_paths["privq.ema.safetensors"])
         if "actor.eval_ema.safetensors" in verified_paths:
             init_eval_ema_path = str(verified_paths["actor.eval_ema.safetensors"])
+        if "actor.kl_ref.safetensors" in verified_paths:
+            init_kl_ref_path = str(verified_paths["actor.kl_ref.safetensors"])
         if "actor_opt.safetensors" in verified_paths:
             init_actor_opt_path = str(verified_paths["actor_opt.safetensors"])
         if "privq_opt.safetensors" in verified_paths:
@@ -1289,6 +1312,7 @@ def main() -> None:
         ent_cat_weights=ent_cat_w,
         ema_beta=args.ema_beta,
         eval_ema_beta=args.eval_ema_beta,
+        ref_reset_every=int(args.ref_reset_every),
         adv_fixed_scale=args.adv_fixed_scale,
         alpha_q_start=args.alpha_q_start,
         alpha_q_end=args.alpha_q_end,
@@ -1389,6 +1413,11 @@ def main() -> None:
         if init_eval_ema_path
         else None
     )
+    ap_kl_ref = (
+        load_safetensors_params(init_kl_ref_path, actor_cfg, strict=True)
+        if init_kl_ref_path
+        else None
+    )
     a_opt_loaded = (
         load_opt_state_safetensors(
             init_actor_opt_path, ap, actor_cfg, use_muon=use_muon, device=dev
@@ -1413,7 +1442,10 @@ def main() -> None:
     eval_ref_root_path = out_dir / "eval_ref.safetensors"
     if args.eval_ref_ckpt:
         # Explicit --eval-ref-ckpt is strictly for evaluation and excluded from league_pool.
+        eval_ref_src_p = Path(args.eval_ref_ckpt)
         s1_ref_raw = load_safetensors_params(args.eval_ref_ckpt, actor_cfg, strict=True)
+        if eval_ref_src_p.resolve() != eval_ref_root_path.resolve():
+            _link_or_copy_atomic(eval_ref_src_p, eval_ref_root_path)
     elif resumed_eval_ref_path is not None:
         s1_ref_raw = load_safetensors_params(resumed_eval_ref_path, actor_cfg, strict=True)
         if resumed_eval_ref_path.resolve() != eval_ref_root_path.resolve():
@@ -1538,6 +1570,11 @@ def main() -> None:
         trainer.set_eval_actor(ap_eval_ema)
     elif rl_cfg.eval_ema_beta > 0.0:
         trainer.set_eval_actor(state.actor_ema)
+    if ap_kl_ref is not None and rl_cfg.ref_reset_every > 0:
+        trainer._actor_kl_ref = jax.tree.map(
+            lambda x: jax.device_put(jnp.array(x, copy=True), dev),
+            ap_kl_ref,
+        )
     if resumed_trainer_state is not None:
         trainer.restore_trainer_state(resumed_trainer_state)
     if resumed_tv_npz is not None and trainer._tv_ring is not None:
@@ -1597,6 +1634,11 @@ def main() -> None:
         a_lat_np = params_to_numpy_f32(state.actor)
         q_lat_np = params_to_numpy_f32(state.privq)
         a_eval_np = params_to_numpy_f32(eval_actor_p) if rl_cfg.eval_ema_beta > 0.0 else None
+        a_kl_ref_np = (
+            params_to_numpy_f32(trainer._actor_kl_ref)
+            if (rl_cfg.ref_reset_every > 0 and trainer._actor_kl_ref is not None)
+            else None
+        )
         a_opt_np = opt_state_to_numpy(state.actor_opt)
         q_opt_np = opt_state_to_numpy(state.privq_opt)
         canary_ema = compute_canary_logit_hash(state.actor_ema, actor_cfg)
@@ -1695,6 +1737,26 @@ def main() -> None:
                     ),
                 )
             )
+        bundle_only_blobs: list[tuple[str, dict[str, np.ndarray], dict[str, str]]] = []
+        if a_kl_ref_np is not None:
+            bundle_only_blobs.append(
+                (
+                    "actor.kl_ref.safetensors",
+                    a_kl_ref_np,
+                    _build_ckpt_metadata(
+                        git_sha=git_sha,
+                        preset=args.preset,
+                        backend=backend,
+                        is_ema=True,
+                        ema_kind="kl_ref",
+                        gen=cur_gen,
+                        total_decisions=total_decs,
+                        opt_mode=resolved_opt,
+                        use_muon=use_muon,
+                        privq_factorization_a=bool(args.privq_factorization_a),
+                    ),
+                )
+            )
         opt_meta = {
             "git_sha": git_sha,
             "arch": args.preset,
@@ -1768,6 +1830,7 @@ def main() -> None:
                 eval_ref_src=eval_ref_root_path if eval_ref_root_path.exists() else None,
                 league_dir=league_dir if league_enabled else None,
                 active_league_paths=active_league_snap if league_enabled else None,
+                bundle_only_model_blobs=bundle_only_blobs or None,
             )
 
         if synchronous:

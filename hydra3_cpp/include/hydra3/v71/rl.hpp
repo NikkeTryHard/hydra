@@ -577,6 +577,8 @@ public:
     void set_crn_group(int crn_group) noexcept;
     // -1: auto (enabled on Hopper H100), 0: force sequential, 1: force unified cohort.
     void set_unified_cohorts(int mode) noexcept;
+    // 0: unlimited full hanchan (default); >0: bound turn loop for bounded smoke tests.
+    void set_max_turns(int max_turns) noexcept;
 
     // Runs up to M=4 PFSP sub-cohorts with STRICT symmetric T_opp == T_cand, CRN shared wall
     // blocks, all-4-seat kyoku-start value logit capture, and focal-seat-only archiving.

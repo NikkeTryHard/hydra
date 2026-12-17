@@ -1568,6 +1568,15 @@ def evaluate_h2h_tpu(
                     aidx = np.flatnonzero(alive)
                     acts[aidx] = act_ids[offs[aidx] + ch_local[aidx]].astype(np.int32)
 
+        pre_step_actor_seat = (
+            np.array(v["actor_seat"], copy=True)
+            if (
+                v.get("kyoku_open_mask") is None
+                and v.get("prev_actor_seat") is None
+                and "actor_seat" in v
+            )
+            else None
+        )
         if step_extra_kw:
             pool.step_and_encode(c, acts, False, False, **step_extra_kw)
         else:
@@ -1604,8 +1613,8 @@ def evaluate_h2h_tpu(
                 prev_seats = vn.get("prev_actor_seat")
                 if prev_seats is not None:
                     slot_seat_open[s][called_idx, prev_seats[called_idx] & 3] = True
-                else:
-                    slot_seat_open[s][called_idx, v["actor_seat"][called_idx] & 3] = True
+                elif pre_step_actor_seat is not None:
+                    slot_seat_open[s][called_idx, pre_step_actor_seat[called_idx] & 3] = True
 
         kd_idx = np.flatnonzero(active_lanes & (vn["kyoku_done"] > 0))
         alive_kd = int(kd_idx.size)

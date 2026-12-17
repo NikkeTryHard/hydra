@@ -45,6 +45,7 @@ _GLOBAL_TRIGGER_FILES = frozenset(
         "scripts/run_gpu_sanitizers.py",
         "scripts/run_check_all.py",
         "scripts/_mps.py",
+        "scripts/_gpu_sched.py",
         "scripts/_mem_guard.py",
         "scripts/_affected_tests.py",
         "scripts/gen_build_info.py",
@@ -52,11 +53,13 @@ _GLOBAL_TRIGGER_FILES = frozenset(
 )
 _HOPPER_ARCH_RE = re.compile(r"(?:^|/)arch/(?:h100|gh200)/")
 _AMPERE_ARCH_RE = re.compile(r"(?:^|/)arch/a100/")
+_BUILT_GIT_SHA_RE = re.compile(r'kGitShaBuf\s*\[\s*\d*\s*\]\s*[^=]*=\s*"([^"]*)"')
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,40}$")
 _GRAPH_NODE_RE = re.compile(r'^"(0x[0-9a-fA-F]+)" \[label="([^"]+)"')
 _GRAPH_EDGE_RE = re.compile(r'^"(0x[0-9a-fA-F]+)" -> "(0x[0-9a-fA-F]+)"')
 _HWS_RE = re.compile(r"[ \t\v\f]+")
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_NUM_RE = re.compile(r"(?:\d|\.\d)(?:[0-9A-Za-z_.]|'[0-9A-Za-z_]|[eEpP][+-])*")
+_NUM_RE = re.compile(r"(?:\d|\.\d)(?:[eEpP][+-]|'[0-9A-Za-z_]|[0-9A-Za-z_.])*")
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _DIR_KW_RE = re.compile(r"^(?:#|%:)(?:[ \t\v\f]|/\*.*?\*/)*([A-Za-z_][A-Za-z0-9_]*)", re.DOTALL)
 _DEFINE_NAME_RE = re.compile(
@@ -167,11 +170,28 @@ class AffectedPlan:
     affected_gtest_filters: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-def _is_tpu_ext_file(rel: str) -> bool:
-    return rel.startswith(("hydra3_tpu/hydra3_tpu/ext/", "hydra3_tpu/cpp/ext_")) or rel in (
-        "hydra3_tpu/scripts/eval_ext_tpu.py",
+_TPU_SHARED_CORE_EXT_FILES = frozenset(
+    {
         "hydra3_tpu/cpp/mahcu_tpu_nb.cpp",
-        *TPU_CPU_EXT_TESTS,
+        "hydra3_tpu/cpp/mahcu_tpu_pool.hpp",
+        "hydra3_tpu/cpp/mahcu_tpu_wire.hpp",
+        "hydra3_tpu/hydra3_tpu/config.py",
+        "hydra3_tpu/hydra3_tpu/model.py",
+        "hydra3_tpu/hydra3_tpu/safetensors_io.py",
+    }
+)
+_TPU_SHARED_CORE_EXT_PREFIXES = ("mahcu/include/", "mahcu/src/", "mahcu/assets/")
+
+
+def _is_tpu_shared_core_ext_file(rel: str) -> bool:
+    return rel in _TPU_SHARED_CORE_EXT_FILES or rel.startswith(_TPU_SHARED_CORE_EXT_PREFIXES)
+
+
+def _is_tpu_ext_file(rel: str) -> bool:
+    return (
+        rel.startswith(("hydra3_tpu/hydra3_tpu/ext/", "hydra3_tpu/cpp/ext_"))
+        or _is_tpu_shared_core_ext_file(rel)
+        or rel in ("hydra3_tpu/scripts/eval_ext_tpu.py", *TPU_CPU_EXT_TESTS)
     )
 
 
@@ -226,14 +246,14 @@ def resolve_affected_non_ctest(
     for rel in changed:
         if rel.startswith("hydra3_tpu/tests/") and rel.endswith(".py"):
             tpu_tests.add(rel)
-        elif rel == "hydra3_tpu/cpp/mahcu_tpu_nb.cpp":
+        elif _is_tpu_shared_core_ext_file(rel):
             tpu_tests.update(TPU_CPU_CORE_TESTS)
             tpu_tests.update(TPU_CPU_EXT_TESTS)
         elif rel in _TPU_HOST_TEST_SRCS:
             continue
         elif _is_tpu_ext_file(rel):
             tpu_tests.update(TPU_CPU_EXT_TESTS)
-        elif rel.startswith(("hydra3_tpu/", "mahcu/include/", "mahcu/src/", "mahcu/assets/")):
+        elif rel.startswith("hydra3_tpu/"):
             tpu_tests.update(TPU_CPU_CORE_TESTS)
     return script_hit, tuple(sorted(tpu_tests)), tpu_host_hit
 
@@ -295,11 +315,108 @@ def find_repo_root(start_dir: str) -> str:
         ["git", "-C", start_dir, "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if p.returncode == 0 and p.stdout.strip():
         return os.path.realpath(p.stdout.strip())
     return os.path.realpath(start_dir)
+
+
+def _read_built_git_sha(build_dir: str) -> str | None:
+    """Read `kGitShaBuf` from `<build_dir>/generated/build_info_gen.cpp` when present.
+
+    Returns `None` when the generated file is absent, the stripped SHA string when parsed,
+    or `""` if the file exists but cannot be read or parsed (fail-safe signal).
+    """
+    gen_path = os.path.join(build_dir, "generated", "build_info_gen.cpp")
+    if not os.path.isfile(gen_path):
+        return None
+    try:
+        with open(gen_path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return ""
+    m = _BUILT_GIT_SHA_RE.search(text)
+    if m is None:
+        return ""
+    return m.group(1).strip()
+
+
+def _git_rev_parse(repo_dir: str, rev: str) -> str | None:
+    p = subprocess.run(
+        ["git", "-C", repo_dir, "rev-parse", "--verify", "--quiet", rev],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if p.returncode != 0:
+        return None
+    out = p.stdout.strip()
+    return out or None
+
+
+def _apply_built_sha_drift(
+    repo_dir: str,
+    build_dir: str,
+    changed: list[str],
+    diff_label: str,
+) -> tuple[list[str], str, str | None]:
+    """Union unbuilt `built_sha..HEAD` commits when `build_info_gen.cpp` lags behind `HEAD`."""
+    built_sha = _read_built_git_sha(build_dir)
+    if built_sha is None:
+        return changed, diff_label, None
+    if not _HEX_SHA_RE.fullmatch(built_sha):
+        return (
+            changed,
+            diff_label,
+            f"unreadable or invalid built git SHA in build_info_gen.cpp ({built_sha!r})",
+        )
+    head_full = _git_rev_parse(repo_dir, "HEAD")
+    if head_full is None:
+        return changed, diff_label, "git rev-parse HEAD failed while checking built SHA drift"
+    built_full = _git_rev_parse(repo_dir, f"{built_sha}^{{commit}}")
+    if built_full is None:
+        return (
+            changed,
+            diff_label,
+            f"built git SHA {built_sha} from build_info_gen.cpp is unreachable in repo",
+        )
+    if built_full == head_full:
+        return changed, diff_label, None
+
+    anc_p = subprocess.run(
+        ["git", "-C", repo_dir, "merge-base", "--is-ancestor", built_full, "HEAD"],
+        capture_output=True,
+        check=False,
+    )
+    if anc_p.returncode != 0:
+        return (
+            changed,
+            diff_label,
+            f"built git SHA {built_full[:12]} is not an ancestor of HEAD",
+        )
+
+    committed, rc_comm = _git_z_paths(
+        repo_dir, ["diff", "--no-renames", "--name-only", "-z", f"{built_full}..HEAD"]
+    )
+    if rc_comm != 0:
+        return changed, diff_label, f"git diff {built_full[:12]}..HEAD failed"
+
+    if diff_label == "working-tree":
+        wt_vs_built, rc_wt = _git_z_paths(
+            repo_dir, ["diff", "--no-renames", "--name-only", "-z", built_full]
+        )
+        if rc_wt != 0:
+            return changed, diff_label, f"git diff {built_full[:12]} failed"
+        merged = sorted(set(changed) | set(committed) | set(wt_vs_built))
+        return merged, f"{built_full}..WORKTREE", None
+
+    merged = sorted(set(changed) | set(committed))
+    return merged, f"{built_full}..HEAD", None
 
 
 def _git_z_paths(repo_dir: str, args: list[str]) -> tuple[list[str], int]:
@@ -567,6 +684,25 @@ def _scan_line_comment(src: str, pos: int, line: int) -> tuple[int, int]:
     return n, line
 
 
+def _scan_raw_string(src: str, pos: int, line: int, lit_pref: str) -> tuple[int, int] | None:
+    after_q = pos + len(lit_pref)
+    paren = src.find("(", after_q)
+    if paren == -1:
+        return None
+    delim = src[after_q:paren]
+    if len(delim) > 16 or any(c in " ()\\\t\v\f\n\r" for c in delim):
+        return None
+    close_seq = f'){delim}"'
+    end_pos = src.find(close_seq, paren + 1)
+    if end_pos == -1:
+        return None
+    end_i = end_pos + len(close_seq)
+    m_udl = _IDENT_RE.match(src, end_i)
+    if m_udl is not None:
+        end_i = m_udl.end()
+    return end_i, line + src.count("\n", pos, end_i)
+
+
 def _scan_directive(src: str, pos: int, line: int) -> tuple[int, int] | None:
     n = len(src)
     i = pos + (2 if src.startswith("%:", pos) else 1)
@@ -593,9 +729,18 @@ def _scan_directive(src: str, pos: int, line: int) -> tuple[int, int] | None:
             if nxt == "/":
                 i, line = _scan_line_comment(src, i, line)
                 break
-        if c in ('"', "'"):
-            quote = c
-            i += 1
+            if nxt == "\\" and _match_line_splice(src, i + 1) != -1:
+                return None
+        lit_pref = _match_lit_prefix(src, i)
+        if lit_pref is not None:
+            if lit_pref.endswith('R"'):
+                res = _scan_raw_string(src, i, line, lit_pref)
+                if res is None:
+                    return None
+                i, line = res
+                continue
+            quote = lit_pref[-1]
+            i += len(lit_pref)
             while i < n:
                 qc = src[i]
                 if qc == "\n":
@@ -612,6 +757,14 @@ def _scan_directive(src: str, pos: int, line: int) -> tuple[int, int] | None:
                     i += 1
                     break
                 i += 1
+            continue
+        if c.isdigit() or (c == "." and i + 1 < n and src[i + 1].isdigit()):
+            m_num = _NUM_RE.match(src, i)
+            i = m_num.end() if m_num is not None else i + 1
+            continue
+        if c.isascii() and (c.isalpha() or c == "_"):
+            m_id = _IDENT_RE.match(src, i)
+            i = m_id.end() if m_id is not None else i + 1
             continue
         i += 1
     return i, line
@@ -648,13 +801,10 @@ def _tokenize_cpp23(src: str) -> list[_CppToken] | None:
             m_ws = _HWS_RE.match(src, i)
             i = m_ws.end() if m_ws is not None else i + 1
             continue
-        if ch == "\\":
-            sp = _match_line_splice(src, i)
-            if sp != -1:
-                tokens.append(_CppToken("OTHER", "\\\n", line, line + 1))
-                i = sp
-                line += 1
-                continue
+        # Fail safe on top-level line splices (`\\\n`) outside directives/comments/literals,
+        # which can form tokens across physical lines (e.g. `/\\\n*`, `%\\\n:define`, `TE\\\nST`).
+        if ch == "\\" and _match_line_splice(src, i) != -1:
+            return None
         if at_line_start and (ch == "#" or src.startswith("%:", i)):
             start_line = line
             res = _scan_directive(src, i, line)
@@ -683,22 +833,10 @@ def _tokenize_cpp23(src: str) -> list[_CppToken] | None:
             start = i
             start_line = line
             if lit_pref.endswith('R"'):
-                after_q = i + len(lit_pref)
-                paren = src.find("(", after_q)
-                if paren == -1:
+                res = _scan_raw_string(src, i, line, lit_pref)
+                if res is None:
                     return None
-                delim = src[after_q:paren]
-                if len(delim) > 16 or any(c in " ()\\\t\v\f\n\r" for c in delim):
-                    return None
-                close_seq = f'){delim}"'
-                end_pos = src.find(close_seq, paren + 1)
-                if end_pos == -1:
-                    return None
-                i = end_pos + len(close_seq)
-                m_udl = _IDENT_RE.match(src, i)
-                if m_udl is not None:
-                    i = m_udl.end()
-                line += src.count("\n", start, i)
+                i, line = res
                 tokens.append(_CppToken("STR", src[start:i], start_line, line))
                 at_line_start = False
                 continue
@@ -936,6 +1074,8 @@ def _split_git_range(repo_dir: str, ref_spec: str) -> tuple[str | None, str | No
             ["git", "-C", repo_dir, "merge-base", lhs_rev, rhs_rev],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if p.returncode != 0 or not p.stdout.strip():
@@ -1080,7 +1220,14 @@ def narrow_gtest_cases_for_diff(
     if eff_post_rev is not None:
         diff_cmd.append(eff_post_rev)
     diff_cmd.extend(["--", rel_path])
-    p = subprocess.run(diff_cmd, capture_output=True, text=True, check=False)
+    p = subprocess.run(
+        diff_cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if p.returncode != 0:
         return None
 
@@ -1182,6 +1329,12 @@ def resolve_affected_binaries(
     repo_abs = os.path.normpath(os.path.abspath(repo_dir))
     bdir_real = os.path.realpath(build_dir)
     changed, diff_label, err = detect_changed_files(repo_real, base_ref)
+    orig_worktree_changed: frozenset[str] = frozenset()
+    is_auto_ref = (base_ref or "").strip() in ("", "1", "true", "yes", "auto")
+    if not err and is_auto_ref and diff_label in ("working-tree", "HEAD~1..HEAD", "HEAD(root)"):
+        if diff_label == "working-tree":
+            orig_worktree_changed = frozenset(changed)
+        changed, diff_label, err = _apply_built_sha_drift(repo_real, bdir_real, changed, diff_label)
     if err:
         return AffectedPlan(
             True,
@@ -1216,7 +1369,15 @@ def resolve_affected_binaries(
     semantic_changed: list[str] = []
     comment_only_files: list[str] = []
     for rel in changed:
-        if _is_comment_only_changed_file(repo_real, rel, pre_rev, post_rev):
+        is_cmt_only = _is_comment_only_changed_file(repo_real, rel, pre_rev, post_rev)
+        if (
+            is_cmt_only
+            and rel in orig_worktree_changed
+            and pre_rev is not None
+            and pre_rev != "HEAD"
+        ):
+            is_cmt_only = _is_comment_only_changed_file(repo_real, rel, "HEAD", None)
+        if is_cmt_only:
             comment_only_files.append(rel)
         else:
             semantic_changed.append(rel)
@@ -1279,6 +1440,8 @@ def resolve_affected_binaries(
         ["ninja", "-C", bdir_real, "-t", "deps"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if deps_p.returncode != 0:
@@ -1296,7 +1459,14 @@ def resolve_affected_binaries(
 
     uniq_bins = sorted(set(target_bins))
     graph_cmd = ["ninja", "-C", bdir_real, "-t", "graph", *uniq_bins]
-    graph_p = subprocess.run(graph_cmd, capture_output=True, text=True, check=False)
+    graph_p = subprocess.run(
+        graph_cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
     if graph_p.returncode != 0:
         return AffectedPlan(
             True,
@@ -1525,6 +1695,8 @@ def resolve_affected_ctests(
         cwd=bdir_real,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if p.returncode != 0:
@@ -1612,24 +1784,31 @@ def resolve_affected_ctests(
         )
 
     selected: set[str] = set()
+    effective_gtest_filters = dict(bin_plan.affected_gtest_filters)
     for b in bin_plan.affected_bins:
         entries = bin_to_tests.get(b, ())
-        narrow_cases = bin_plan.affected_gtest_filters.get(b)
+        narrow_cases = effective_gtest_filters.get(b)
         if narrow_cases:
-            matched_filtered: list[str] = []
-            has_filtered = False
+            filtered_entries: list[tuple[str, str]] = []
             for tname, gtest_flt in entries:
                 if gtest_flt is None:
                     selected.add(tname)
                 else:
-                    has_filtered = True
-                    if any(_gtest_filter_matches(gtest_flt, case) for case in narrow_cases):
-                        matched_filtered.append(tname)
-            if has_filtered:
-                if matched_filtered:
-                    selected.update(matched_filtered)
+                    filtered_entries.append((tname, gtest_flt))
+            if filtered_entries:
+                all_cases_matched = all(
+                    any(_gtest_filter_matches(gtest_flt, case) for _, gtest_flt in filtered_entries)
+                    for case in narrow_cases
+                )
+                if all_cases_matched:
+                    selected.update(
+                        tname
+                        for tname, gtest_flt in filtered_entries
+                        if any(_gtest_filter_matches(gtest_flt, case) for case in narrow_cases)
+                    )
                 else:
                     selected.update(tname for tname, _ in entries)
+                    effective_gtest_filters.pop(b, None)
         else:
             selected.update(tname for tname, _ in entries)
 
@@ -1657,7 +1836,7 @@ def resolve_affected_ctests(
         affected_tpu_tests=bin_plan.affected_tpu_tests,
         affected_tpu_host=bin_plan.affected_tpu_host,
         affected_tpu_host_bins=bin_plan.affected_tpu_host_bins,
-        affected_gtest_filters=bin_plan.affected_gtest_filters,
+        affected_gtest_filters=effective_gtest_filters,
     )
 
 

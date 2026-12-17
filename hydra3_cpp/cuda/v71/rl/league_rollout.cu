@@ -607,6 +607,7 @@ struct V71LeagueRolloutCollector::Impl {
     V71RolloutGraphRunner gr_run{true};
     bool use_h100_graphs = false;
     int unified_mode = -1;
+    int max_turns = 0;
     u32* h_pin = nullptr;
 
     Impl(V71ModelConfig ac, int max_g, PrecisionMode pr, const V71ModelConfig* pc)
@@ -787,6 +788,10 @@ void V71LeagueRolloutCollector::set_crn_group(int crn_group) noexcept {
 
 void V71LeagueRolloutCollector::set_unified_cohorts(int mode) noexcept {
     impl_->unified_mode = mode;
+}
+
+void V71LeagueRolloutCollector::set_max_turns(int max_turns) noexcept {
+    impl_->max_turns = std::max(0, max_turns);
 }
 
 V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
@@ -998,7 +1003,8 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
         const kernels::PfspScatterCfg scfg{sum_g};
         const u32 cg = static_cast<u32>(sum_g);
         const sz cnt_bytes = static_cast<sz>(5 + 2 * num_u) * sizeof(u32);
-        for (u32 turn = 0U; turn < 2048U; ++turn) {
+        const u32 max_t = (m.max_turns > 0) ? static_cast<u32>(m.max_turns) : 2048U;
+        for (u32 turn = 0U; turn < max_t; ++turn) {
             zm(m.cv.d_dec_cursor, 0, 16U + cnt_bytes, s);
             bat.encode_packet_v71_async(m.cv, s);
             bat.extract_v71_priv_and_belief_async(m.pv, s);
@@ -1170,7 +1176,8 @@ V71LeagueRolloutStats V71LeagueRolloutCollector::collect_pfsp_cohorts(
         const u32 cg = static_cast<u32>(c.games), pgrid = (cg + u32{kThr - 1}) / u32{kThr};
         const PartCfg pcfg{c.games, seat_off, soff};
         const kernels::PfspScatterCfg scfg{c.games};
-        for (u32 turn = 0U; turn < 2048U; ++turn) {
+        const u32 max_t = (m.max_turns > 0) ? static_cast<u32>(m.max_turns) : 2048U;
+        for (u32 turn = 0U; turn < max_t; ++turn) {
             zm(m.cv.d_dec_cursor, 0, 36U, s);
             bat.encode_packet_v71_async(m.cv, s);
             bat.extract_v71_priv_and_belief_async(m.pv, s);

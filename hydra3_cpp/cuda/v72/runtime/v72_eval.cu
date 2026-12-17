@@ -1242,6 +1242,12 @@ struct EvalSlotModel {
     ) {
         family = type;
         is_hopper = hopper;
+        if (fp32 && prec_str != "auto" && prec_str != "fp32") {
+            throw std::invalid_argument(
+                "run_v72_paired_eval: conflicting fp32 flag with precision: " + prec_str
+            );
+        }
+        const std::string eff_prec = (fp32 && prec_str == "auto") ? std::string("fp32") : prec_str;
         if (type == "v72") {
             v72_cfg = v72_actor_config_from_name(arch);
             v72 = std::make_unique<V72ModelParams>();
@@ -1253,11 +1259,11 @@ struct EvalSlotModel {
             ws_v72->allocate(v72_cfg, std::max(B, compact_b_cap), cap_cands, true);
         } else if (type == "v71") {
             hydra3::v71::PrecisionMode prec = hydra3::v71::PrecisionMode::Bf16Sr;
-            if (fp32 || prec_str == "fp32") {
+            if (eff_prec == "fp32") {
                 prec = hydra3::v71::PrecisionMode::Fp32;
-            } else if (prec_str == "tf32") {
+            } else if (eff_prec == "tf32") {
                 prec = hydra3::v71::PrecisionMode::Tf32;
-            } else if (prec_str == "bf16" || prec_str == "auto") {
+            } else if (eff_prec == "bf16" || eff_prec == "auto") {
                 prec = hydra3::v71::PrecisionMode::Bf16Sr;
             } else {
                 throw std::invalid_argument(
@@ -1290,11 +1296,11 @@ struct EvalSlotModel {
             }
             hydra3::ext::MortalV4Config mcfg{};
             mcfg.weights_safetensors = ckpt;
-            if (prec_str == "fp32" || (prec_str == "auto" && fp32)) {
+            if (eff_prec == "fp32") {
                 mcfg.precision = hydra3::ext::MortalPrecision::Fp32;
-            } else if (prec_str == "tf32") {
+            } else if (eff_prec == "tf32") {
                 mcfg.precision = hydra3::ext::MortalPrecision::Tf32;
-            } else if (prec_str == "bf16" || prec_str == "auto") {
+            } else if (eff_prec == "bf16" || eff_prec == "auto") {
                 mcfg.precision = hydra3::ext::MortalPrecision::Bf16;
             } else {
                 throw std::invalid_argument(
@@ -1310,11 +1316,11 @@ struct EvalSlotModel {
             }
             hydra3::ext::EpsilonPrismConfig ecfg{};
             ecfg.weights_bin = ckpt;
-            if (prec_str == "bf16" && !fp32) {
+            if (eff_prec == "bf16") {
                 ecfg.precision = hydra3::ext::EpsilonPrecision::Bf16;
-            } else if (prec_str == "fp32" || fp32) {
+            } else if (eff_prec == "fp32") {
                 ecfg.precision = hydra3::ext::EpsilonPrecision::Fp32;
-            } else if (prec_str == "tf32" || prec_str == "auto") {
+            } else if (eff_prec == "tf32" || eff_prec == "auto") {
                 // Default "auto" to TF32: 997/1000 (99.70%) exact FP32 parity at ~3.7x faster GEMM!
                 ecfg.precision = hydra3::ext::EpsilonPrecision::Tf32;
             } else {
@@ -1769,13 +1775,15 @@ void write_eval_json(
           << ",\"s1_2nd_to_4th_rate\":" << tmp.s1_2nd_to_4th_rate
           << ",\"s4_4th_escape_rate\":" << tmp.s4_4th_escape_rate << "}";
     };
+    const std::string cand_prec_out =
+        (cfg.cand_fp32 && cfg.cand_prec == "auto") ? std::string("fp32") : cfg.cand_prec;
     const std::string opp_prec_out =
         (cfg.opp_fp32 && cfg.opp_prec == "auto") ? std::string("fp32") : cfg.opp_prec;
     const bool opp_fp32_out = cfg.opp_fp32 || (cfg.opp_prec == "fp32");
     f << "{\n"
       << "  \"cand_type\": \"" << json_escape(cfg.cand_type) << "\",\n"
       << "  \"cand_arch\": \"" << json_escape(cfg.cand_arch) << "\",\n"
-      << "  \"cand_prec\": \"" << json_escape(cfg.cand_prec) << "\",\n"
+      << "  \"cand_prec\": \"" << json_escape(cand_prec_out) << "\",\n"
       << "  \"cand_temp\": " << cfg.cand_temp << ",\n"
       << "  \"cand_ckpt\": \"" << json_escape(cfg.cand_ckpt) << "\",\n"
       << "  \"opp_type\": \"" << json_escape(cfg.opp_type) << "\",\n"
@@ -1938,11 +1946,15 @@ void validate_eval_slot_config(
     bool fp32,
     const std::string& prec_str
 ) {
+    if (fp32 && prec_str != "auto" && prec_str != "fp32") {
+        throw std::invalid_argument(
+            "run_v72_paired_eval: conflicting fp32 flag with precision: " + prec_str
+        );
+    }
     if (type == "v72") {
         (void)v72_actor_config_from_name(arch);
     } else if (type == "v71") {
-        if (!fp32 && prec_str != "fp32" && prec_str != "tf32" && prec_str != "bf16" &&
-            prec_str != "auto") {
+        if (prec_str != "fp32" && prec_str != "tf32" && prec_str != "bf16" && prec_str != "auto") {
             throw std::invalid_argument(
                 "run_v72_paired_eval: unsupported v71 precision: " + prec_str
             );
@@ -1964,8 +1976,7 @@ void validate_eval_slot_config(
                 "run_v72_paired_eval: epsilon760 requires DJL weights.bin path"
             );
         }
-        if (!fp32 && prec_str != "bf16" && prec_str != "fp32" && prec_str != "tf32" &&
-            prec_str != "auto") {
+        if (prec_str != "bf16" && prec_str != "fp32" && prec_str != "tf32" && prec_str != "auto") {
             throw std::invalid_argument(
                 "run_v72_paired_eval: unsupported epsilon760 precision: " + prec_str
             );
@@ -3321,6 +3332,147 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         );
     }
     return sum;
+}
+
+void run_v72_eval_refill_aivat_sanitizer_smoke(const std::string& assets_dir, std::uint64_t seed) {
+    mahcu::TableSet tbl{};
+    std::string err;
+    if (!mahcu::load_tables(assets_dir, tbl, err)) {
+        throw std::runtime_error("eval refill smoke load_tables failed: " + err);
+    }
+    constexpr int kB = 8;
+    constexpr int kRefill = 4;
+    mahcu::EngineConfig ecfg{};
+    ecfg.fused_riichi = true;
+    ecfg.crn_round_wall_key = true;
+    mahcu::CudaBatch batch(tbl.view, ecfg, kB, seed, false);
+    batch.reset();
+
+    cudaStream_t stream = nullptr;
+    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "eval smoke stream");
+
+    struct BufGuard {
+        cudaStream_t st = nullptr;
+        int* refill_lanes = nullptr;
+        U64* refill_seeds = nullptr;
+        U64* refill_rng_keys = nullptr;
+        std::uint8_t* refill_swap = nullptr;
+        U64* lane_seeds = nullptr;
+        U64* lane_rng_keys = nullptr;
+        std::uint8_t* lane_swap = nullptr;
+        std::uint8_t* latched_done = nullptr;
+        std::uint16_t* lane_hanchan_flags = nullptr;
+        mahcu::AivatLaneState* aivat_states = nullptr;
+
+        ~BufGuard() noexcept {
+            (void)cudaFree(aivat_states);
+            (void)cudaFree(lane_hanchan_flags);
+            (void)cudaFree(latched_done);
+            (void)cudaFree(lane_swap);
+            (void)cudaFree(lane_rng_keys);
+            (void)cudaFree(lane_seeds);
+            (void)cudaFree(refill_swap);
+            (void)cudaFree(refill_rng_keys);
+            (void)cudaFree(refill_seeds);
+            (void)cudaFree(refill_lanes);
+            if (st != nullptr) {
+                (void)cudaStreamDestroy(st);
+            }
+        }
+    } g{stream};
+
+    ck(cudaMalloc(&g.refill_lanes, static_cast<Sz>(kRefill) * sizeof(int)), "smoke refill_lanes");
+    ck(cudaMalloc(&g.refill_seeds, static_cast<Sz>(kRefill) * sizeof(U64)), "smoke refill_seeds");
+    ck(cudaMalloc(&g.refill_rng_keys, static_cast<Sz>(kRefill) * sizeof(U64)),
+       "smoke refill_rng_keys");
+    ck(cudaMalloc(&g.refill_swap, static_cast<Sz>(kRefill) * sizeof(std::uint8_t)),
+       "smoke refill_swap");
+    ck(cudaMalloc(&g.lane_seeds, static_cast<Sz>(kB) * sizeof(U64)), "smoke lane_seeds");
+    ck(cudaMalloc(&g.lane_rng_keys, static_cast<Sz>(kB) * sizeof(U64)), "smoke lane_rng_keys");
+    ck(cudaMalloc(&g.lane_swap, static_cast<Sz>(kB) * sizeof(std::uint8_t)), "smoke lane_swap");
+    ck(cudaMalloc(&g.latched_done, static_cast<Sz>(kB) * sizeof(std::uint8_t)),
+       "smoke latched_done");
+    ck(cudaMalloc(&g.lane_hanchan_flags, static_cast<Sz>(kB) * sizeof(std::uint16_t)),
+       "smoke lane_hanchan_flags");
+    ck(cudaMalloc(&g.aivat_states, static_cast<Sz>(kB) * sizeof(mahcu::AivatLaneState)),
+       "smoke aivat_states");
+
+    ck(cudaMemsetAsync(g.lane_seeds, 0, static_cast<Sz>(kB) * sizeof(U64), stream), "zero seeds");
+    ck(cudaMemsetAsync(g.lane_rng_keys, 0, static_cast<Sz>(kB) * sizeof(U64), stream), "zero keys");
+    ck(cudaMemsetAsync(g.lane_swap, 0, static_cast<Sz>(kB), stream), "zero swap");
+    ck(cudaMemsetAsync(g.latched_done, 1, static_cast<Sz>(kB), stream), "init done");
+    ck(cudaMemsetAsync(
+           g.lane_hanchan_flags,
+           1,
+           static_cast<Sz>(kB) * sizeof(std::uint16_t),
+           stream
+       ),
+       "init flags");
+
+    const std::array<int, kRefill> h_lanes{0, 1, 2, 3};
+    const std::array<U64, kRefill> h_seeds{seed + 1U, seed + 2U, seed + 3U, seed + 4U};
+    const std::array<U64, kRefill> h_keys{seed + 11U, seed + 12U, seed + 13U, seed + 14U};
+    const std::array<std::uint8_t, kRefill> h_swap{0U, 1U, 0U, 1U};
+    ck(cudaMemcpyAsync(
+           g.refill_lanes,
+           h_lanes.data(),
+           sizeof(h_lanes),
+           cudaMemcpyHostToDevice,
+           stream
+       ),
+       "h2d lanes");
+    ck(cudaMemcpyAsync(
+           g.refill_seeds,
+           h_seeds.data(),
+           sizeof(h_seeds),
+           cudaMemcpyHostToDevice,
+           stream
+       ),
+       "h2d seeds");
+    ck(cudaMemcpyAsync(
+           g.refill_rng_keys,
+           h_keys.data(),
+           sizeof(h_keys),
+           cudaMemcpyHostToDevice,
+           stream
+       ),
+       "h2d keys");
+    ck(cudaMemcpyAsync(
+           g.refill_swap,
+           h_swap.data(),
+           sizeof(h_swap),
+           cudaMemcpyHostToDevice,
+           stream
+       ),
+       "h2d swap");
+
+    batch.reset_with_seeds_async(g.lane_seeds, stream);
+    batch.aivat_reset_async(g.aivat_states, nullptr, stream);
+    mahcu::fast::DeviceBatch fast_fb{};
+    mahcu::Tables fast_tbl{};
+    batch.get_fast_device_handles(&fast_fb, &fast_tbl);
+
+    v72_eval_prepare_refill_kernel<<<1U, 256U, 0U, stream>>>(
+        {g.refill_lanes,
+         g.refill_seeds,
+         g.refill_rng_keys,
+         g.refill_swap,
+         kRefill,
+         g.lane_seeds,
+         g.lane_rng_keys,
+         g.lane_swap,
+         g.latched_done,
+         g.lane_hanchan_flags,
+         fast_fb.cold_queue,
+         fast_fb.cold_count,
+         g.aivat_states}
+    );
+    ck(cudaGetLastError(), "eval smoke prepare refill");
+    mahcu::fast::launch_fast_reset_fallback(fast_fb, seed, fast_tbl, ecfg, stream);
+    ck(cudaGetLastError(), "eval smoke refill reset");
+    batch.mark_fast_dirty();
+    batch.aivat_observe_post_step_async(g.aivat_states, stream);
+    ck(cudaStreamSynchronize(stream), "eval smoke sync");
 }
 
 }  // namespace hydra3::v72

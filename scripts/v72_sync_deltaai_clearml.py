@@ -25,7 +25,7 @@ from pathlib import Path
 def _read_run_exit(path: Path) -> tuple[int | None, bool, str]:
     """Return (exit_code, preempted, signature) parsed from run_exit.json."""
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError):
         return None, False, ""
     if not isinstance(doc, dict):
@@ -146,13 +146,13 @@ def _run_sync(args: argparse.Namespace, local_dir: Path) -> int:
     }
     if manifest_path.exists():
         try:
-            m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            m = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(m, dict):
                 cfg_dict["manifest"] = m
                 if isinstance(m.get("hardware"), str) and m["hardware"].strip():
                     hw_label = m["hardware"].strip()
                     cfg_dict["hardware"] = hw_label
-        except json.JSONDecodeError:
+        except (OSError, json.JSONDecodeError):
             pass
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -207,9 +207,7 @@ def _run_sync(args: argparse.Namespace, local_dir: Path) -> int:
         cmd.extend(["--reuse-task-id", reuse_tid])
 
     if not args.follow:
-        p_dead = subprocess.Popen(["/bin/true"])
-        p_dead.wait()
-        cmd.extend(["--watch-pid", str(p_dead.pid)])
+        cmd.append("--once")
         print(f"[sync-deltaai] uploading verbosely to ClearML ({args.name})...", flush=True)
         subprocess.run(cmd, env=env, check=True)
         return 0
@@ -229,7 +227,9 @@ def _run_sync(args: argparse.Namespace, local_dir: Path) -> int:
     try:
         while not stop:
             time.sleep(max(5.0, args.sync_interval))
-            if not _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights):
+            if not args.skip_rsync and not _rsync_once(
+                args.remote_host, args.remote_dir, local_dir, args.include_weights
+            ):
                 print(
                     f"[sync-deltaai] warning: periodic rsync failed for "
                     f"{args.remote_host}:{args.remote_dir}; will retry",
@@ -253,7 +253,7 @@ def _run_sync(args: argparse.Namespace, local_dir: Path) -> int:
                         flush=True,
                     )
                     time.sleep(3.0)
-                    if not _rsync_once(
+                    if not args.skip_rsync and not _rsync_once(
                         args.remote_host, args.remote_dir, local_dir, args.include_weights
                     ):
                         print(

@@ -533,7 +533,7 @@ void update_tether_eb_cstar_ddp(
     }
 }
 
-void wait_for_ddp_mid_eval_handshake(
+bool wait_for_ddp_mid_eval_handshake(
     const std::string& out_dir,
     int gen,
     V72ModelParams& actor,
@@ -561,6 +561,16 @@ void wait_for_ddp_mid_eval_handshake(
     }
     const std::string privq_ckpt = out_dir + "/privq.ema." + tag + ".safetensors";
     privq.save_safetensors(privq_ckpt, true, &privq_ema_meta);
+    if (g_v72_ddp_preempt_requested != 0) {
+        t_start += std::chrono::steady_clock::now() - pause_t0;
+        std::printf(
+            "[ppo-v72-ddp mid-eval] SIGUSR1 received before eval request at gen %d; aborting wait "
+            "for preemption flush.\n",
+            gen
+        );
+        std::fflush(stdout);
+        return false;
+    }
     const std::filesystem::path done_path = eval_dir / (".eval_done_" + tag);
     const std::filesystem::path fail_path = eval_dir / (".eval_fail_" + tag);
     const std::filesystem::path req_tmp = eval_dir / (".eval_req_" + tag + ".tmp");
@@ -577,6 +587,19 @@ void wait_for_ddp_mid_eval_handshake(
     std::printf("[ppo-v72-ddp mid-eval] paused at gen %d waiting for %s\n", gen, done_path.c_str());
     std::fflush(stdout);
     while (!std::filesystem::exists(done_path)) {
+        if (g_v72_ddp_preempt_requested != 0) {
+            const auto pause_dur = std::chrono::steady_clock::now() - pause_t0;
+            t_start += pause_dur;
+            const double pause_sec = std::chrono::duration<double>(pause_dur).count();
+            std::printf(
+                "[ppo-v72-ddp mid-eval] SIGUSR1 received while waiting for %s after %.1fs; "
+                "aborting wait for preemption flush.\n",
+                done_path.c_str(),
+                pause_sec
+            );
+            std::fflush(stdout);
+            return false;
+        }
         if (std::filesystem::exists(fail_path)) {
             throw std::runtime_error("ppo-v72-ddp mid-eval failed at " + tag);
         }
@@ -587,6 +610,7 @@ void wait_for_ddp_mid_eval_handshake(
     const double pause_sec = std::chrono::duration<double>(pause_dur).count();
     std::printf("[ppo-v72-ddp mid-eval] resumed gen %d after %.1fs\n", gen, pause_sec);
     std::fflush(stdout);
+    return (g_v72_ddp_preempt_requested == 0);
 }
 
 template <typename Fn>
@@ -7217,6 +7241,27 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         }
         // All DDP ranks run inside one OS process sharing g_v72_ddp_preempt_requested; exit in
         // lockstep after rank 0 flushes latest + EMA + eval_ema + opt_state + checkpoint_meta.
+        auto emit_ddp_preempt_flush = [&](int flush_gen) {
+            if (last_saved_gen != flush_gen) {
+                save_ddp_rl_checkpoints(flush_gen);
+            }
+            summary.preempted = true;
+            std::printf(
+                "[ppo-v72-ddp preempt] SIGUSR1 broadcast across %d ranks; flushed "
+                "latest+ema+eval_ema+opt_state at gen=%d decisions=%llu, exiting cleanly.\n",
+                W,
+                flush_gen,
+                static_cast<unsigned long long>(summary.total_decisions)
+            );
+            std::fflush(stdout);
+            if (logf) {
+                logf << "{\"event\":\"preempt_flush\",\"signal\":\"SIGUSR1\",\"gpus\":" << W
+                     << ",\"gen\":" << flush_gen << ",\"decisions\":" << summary.total_decisions
+                     << ",\"actor_opt_steps\":" << a_step << ",\"critic_opt_steps\":" << q_step
+                     << "}\n";
+                logf.flush();
+            }
+        };
         const bool preempted = (g_v72_ddp_preempt_requested != 0);
         const bool periodic_save = (cfg.save_every > 0 && (gen % cfg.save_every) == 0);
         if (preempted) {
@@ -7228,22 +7273,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             save_ddp_rl_checkpoints(gen);
         }
         if (preempted) {
-            summary.preempted = true;
-            std::printf(
-                "[ppo-v72-ddp preempt] SIGUSR1 broadcast across %d ranks; flushed "
-                "latest+ema+eval_ema+opt_state at gen=%d decisions=%llu, exiting cleanly.\n",
-                W,
-                gen,
-                static_cast<unsigned long long>(summary.total_decisions)
-            );
-            std::fflush(stdout);
-            if (logf) {
-                logf << "{\"event\":\"preempt_flush\",\"signal\":\"SIGUSR1\",\"gpus\":" << W
-                     << ",\"gen\":" << gen << ",\"decisions\":" << summary.total_decisions
-                     << ",\"actor_opt_steps\":" << a_step << ",\"critic_opt_steps\":" << q_step
-                     << "}\n";
-                logf.flush();
-            }
+            emit_ddp_preempt_flush(gen);
             break;
         }
         if (cfg.eval_every > 0 && (gen % cfg.eval_every) == 0 && gen < cfg.gens) {
@@ -7253,7 +7283,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             ck(cudaSetDevice(ranks[0]->dev), "ddp mid-eval dev");
             const auto meta_act_eval = make_ddp_ckpt_meta(false, true, gen);
             const auto meta_prq_eval = make_ddp_ckpt_meta(true, true, gen);
-            wait_for_ddp_mid_eval_handshake(
+            const bool eval_ok = wait_for_ddp_mid_eval_handshake(
                 cfg.out_dir,
                 gen,
                 ranks[0]->actor,
@@ -7264,6 +7294,10 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 ranks[0]->stream,
                 t_start
             );
+            if (!eval_ok) {
+                emit_ddp_preempt_flush(gen);
+                break;
+            }
         }
     }
 

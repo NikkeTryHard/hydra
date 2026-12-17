@@ -40,4 +40,33 @@ TEST(V72Distill, EndToEndGpuSelfPlayDistillationSmokeAndCheckpoint) {
     std::filesystem::remove_all(cfg.out_dir);
 }
 
+TEST(V72Distill, V72TeacherSoftTargetsSanitizerSmoke) {
+    // Minimal 1-step teacher_type="v72" smoke so v72_teacher_v72_soft_targets_kernel stays covered
+    // under default uncapped racecheck without paying the 8-step 54M teacher benchmark cost.
+    hydra3::v72::V72DistillConfig cfg{};
+    cfg.teacher_ckpt = "__synthetic__";
+    cfg.teacher_type = "v72";
+    cfg.teacher_arch = "fast12m";
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.out_dir = hydra3::v72::test_util::tmp_path("test_v72_distill_v72teacher_smoke");
+    cfg.arch = "fast12m";
+    cfg.steps = 1;
+    cfg.games = 8;
+    cfg.grad_accum = 1;
+    cfg.rollout_stride = 1;
+    cfg.warmup_ticks = 1;
+    cfg.warmup_steps = 0;
+    cfg.log_every = 1;
+    cfg.save_every = 0;
+    cfg.seed = 72779ULL;
+
+    std::filesystem::remove_all(cfg.out_dir);
+    const auto sum = hydra3::v72::run_v72_stage1_distill(cfg);
+    EXPECT_EQ(sum.steps_done, 1);
+    EXPECT_EQ(sum.total_states, 8ULL);
+    EXPECT_TRUE(std::isfinite(sum.first_kl));
+    EXPECT_TRUE(std::isfinite(sum.last_kl));
+    std::filesystem::remove_all(cfg.out_dir);
+}
+
 }  // namespace

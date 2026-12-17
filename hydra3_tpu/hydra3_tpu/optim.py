@@ -96,20 +96,33 @@ def _ns_wide(
     else:
         coeffs = POLAR_EXPRESS_5 if ns_iters >= 5 else ((3.4445, -4.7750, 2.0315),) * ns_iters
         total_iters = int(ns_iters)
+    dot_prec = lax.Precision.DEFAULT if bf16_ns else lax.Precision.HIGHEST
     for k in range(total_iters):
         a, b, c = coeffs[min(k, len(coeffs) - 1)]
         X_in = X.astype(jnp.bfloat16) if bf16_ns else X
         A = lax.dot_general(
-            X_in, X_in, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+            X_in,
+            X_in,
+            (((1,), (1,)), ((), ())),
+            precision=dot_prec,
+            preferred_element_type=jnp.float32,
         )  # [m, m]
         A_in = A.astype(jnp.bfloat16) if bf16_ns else A
         A2 = lax.dot_general(
-            A_in, A_in, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            A_in,
+            A_in,
+            (((1,), (0,)), ((), ())),
+            precision=dot_prec,
+            preferred_element_type=jnp.float32,
         )
         B = b * A + c * A2
         B_in = B.astype(jnp.bfloat16) if bf16_ns else B
         BX = lax.dot_general(
-            B_in, X_in, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+            B_in,
+            X_in,
+            (((1,), (0,)), ((), ())),
+            precision=dot_prec,
+            preferred_element_type=jnp.float32,
         )
         X = BX if a == 0.0 else (a * X_in.astype(jnp.float32) + BX)
         if bf16_ns:

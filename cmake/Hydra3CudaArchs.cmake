@@ -11,7 +11,7 @@ set(
     HYDRA3_CUDA_FAST_COMPILE
     ""
     CACHE STRING
-    "Optional CUDA 13+ --Ofast-compile level (min, mid, max, 0; defaults to max when HYDRA3_DEVICE_SANITIZE_MEMCHECK=ON)"
+    "Optional CUDA 12.8+ --Ofast-compile level (min, mid, max, 0; disabled when HYDRA3_DEVICE_SANITIZE_MEMCHECK=ON, which uses -Xptxas=-O1)"
 )
 set(HYDRA3_CUDA_ARCHS "120a" CACHE STRING "CUDA architectures (e.g. 120a, 120, 80, 90a, 90a;120a)")
 

@@ -228,7 +228,7 @@ struct PosixFlockGuard {
     int fd = -1;
 
     PosixFlockGuard(const std::string& lock_path, int op) noexcept {
-        fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
+        fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         if (fd >= 0) {
             while (::flock(fd, op) != 0) {
                 if (errno != EINTR) {
@@ -261,7 +261,12 @@ void ensure_disk_cache_loaded_locked(Sm120PlanRegistry& reg) {
         return;
     }
     reg.disk_path = env_p;
-    PosixFlockGuard flock_guard(reg.disk_path + ".lock", LOCK_SH);
+    const std::filesystem::path lock_path(reg.disk_path + ".lock");
+    if (lock_path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(lock_path.parent_path(), ec);
+    }
+    PosixFlockGuard flock_guard(lock_path.string(), LOCK_SH);
     std::ifstream ifs(reg.disk_path);
     std::string line;
     while (ifs.is_open() && std::getline(ifs, line)) {
@@ -330,7 +335,7 @@ void persist_disk_cache_algo_locked(
     if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(hex_buf)) {
         return;
     }
-    const int fd = ::open(reg.disk_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    const int fd = ::open(reg.disk_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) {
         return;
     }

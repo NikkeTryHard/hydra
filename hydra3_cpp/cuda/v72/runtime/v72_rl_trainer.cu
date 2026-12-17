@@ -266,7 +266,7 @@ void update_tether_eb_cstar(
     }
 }
 
-void wait_for_mid_eval_handshake(
+bool wait_for_mid_eval_handshake(
     const std::string& out_dir,
     int gen,
     V72ModelParams& actor,
@@ -294,6 +294,16 @@ void wait_for_mid_eval_handshake(
     }
     const std::string privq_ckpt = out_dir + "/privq.ema." + tag + ".safetensors";
     privq.save_safetensors(privq_ckpt, true, &privq_ema_meta);
+    if (g_v72_preempt_requested != 0) {
+        t_start += std::chrono::steady_clock::now() - pause_t0;
+        std::printf(
+            "[ppo-v72 mid-eval] SIGUSR1 received before eval request at gen %d; aborting wait for "
+            "preemption flush.\n",
+            gen
+        );
+        std::fflush(stdout);
+        return false;
+    }
     const std::filesystem::path done_path = eval_dir / (".eval_done_" + tag);
     const std::filesystem::path fail_path = eval_dir / (".eval_fail_" + tag);
     const std::filesystem::path req_tmp = eval_dir / (".eval_req_" + tag + ".tmp");
@@ -310,6 +320,19 @@ void wait_for_mid_eval_handshake(
     std::printf("[ppo-v72 mid-eval] paused at gen %d waiting for %s\n", gen, done_path.c_str());
     std::fflush(stdout);
     while (!std::filesystem::exists(done_path)) {
+        if (g_v72_preempt_requested != 0) {
+            const auto pause_dur = std::chrono::steady_clock::now() - pause_t0;
+            t_start += pause_dur;
+            const double pause_sec = std::chrono::duration<double>(pause_dur).count();
+            std::printf(
+                "[ppo-v72 mid-eval] SIGUSR1 received while waiting for %s after %.1fs; aborting "
+                "wait for preemption flush.\n",
+                done_path.c_str(),
+                pause_sec
+            );
+            std::fflush(stdout);
+            return false;
+        }
         if (std::filesystem::exists(fail_path)) {
             throw std::runtime_error("ppo-v72 mid-eval failed at " + tag);
         }
@@ -320,6 +343,7 @@ void wait_for_mid_eval_handshake(
     const double pause_sec = std::chrono::duration<double>(pause_dur).count();
     std::printf("[ppo-v72 mid-eval] resumed gen %d after %.1fs\n", gen, pause_sec);
     std::fflush(stdout);
+    return (g_v72_preempt_requested == 0);
 }
 
 struct CompactDescArgs {
@@ -7864,33 +7888,39 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             }
         }
 
+        auto emit_preempt_flush = [&](int flush_gen) {
+            if (last_saved_gen != flush_gen) {
+                save_rl_checkpoints(flush_gen);
+            }
+            summary.preempted = true;
+            std::printf(
+                "[ppo-v72 preempt] SIGUSR1 received; flushed latest+ema+eval_ema+opt_state at "
+                "gen=%d decisions=%llu, exiting cleanly.\n",
+                flush_gen,
+                static_cast<unsigned long long>(summary.total_decisions)
+            );
+            std::fflush(stdout);
+            if (logf) {
+                logf << "{\"event\":\"preempt_flush\",\"signal\":\"SIGUSR1\",\"gen\":" << flush_gen
+                     << ",\"decisions\":" << summary.total_decisions
+                     << ",\"actor_opt_steps\":" << actor_opt_step
+                     << ",\"critic_opt_steps\":" << privq_opt_step << "}\n";
+                logf.flush();
+            }
+        };
         const bool preempted = (g_v72_preempt_requested != 0);
         const bool periodic_save = (cfg.save_every > 0 && (gen % cfg.save_every) == 0);
         if (periodic_save || preempted) {
             save_rl_checkpoints(gen);
         }
         if (preempted) {
-            summary.preempted = true;
-            std::printf(
-                "[ppo-v72 preempt] SIGUSR1 received; flushed latest+ema+eval_ema+opt_state at "
-                "gen=%d decisions=%llu, exiting cleanly.\n",
-                gen,
-                static_cast<unsigned long long>(summary.total_decisions)
-            );
-            std::fflush(stdout);
-            if (logf) {
-                logf << "{\"event\":\"preempt_flush\",\"signal\":\"SIGUSR1\",\"gen\":" << gen
-                     << ",\"decisions\":" << summary.total_decisions
-                     << ",\"actor_opt_steps\":" << actor_opt_step
-                     << ",\"critic_opt_steps\":" << privq_opt_step << "}\n";
-                logf.flush();
-            }
+            emit_preempt_flush(gen);
             break;
         }
         if (cfg.eval_every > 0 && (gen % cfg.eval_every) == 0 && gen < cfg.gens) {
             const auto meta_act_eval = make_ckpt_meta(false, true, gen);
             const auto meta_prq_eval = make_ckpt_meta(true, true, gen);
-            wait_for_mid_eval_handshake(
+            const bool eval_ok = wait_for_mid_eval_handshake(
                 cfg.out_dir,
                 gen,
                 actor,
@@ -7901,6 +7931,10 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 stream,
                 t_start
             );
+            if (!eval_ok) {
+                emit_preempt_flush(gen);
+                break;
+            }
         }
     }
 

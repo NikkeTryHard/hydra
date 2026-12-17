@@ -168,6 +168,8 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
     cfg.auto_batch_games = true;
     std::string gpu_target;
     std::uint32_t explicit_search_flags = 0U;
+    bool explicit_cand_prec = false;
+    bool explicit_opp_prec = false;
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto need = [&] -> const std::string& {
@@ -194,12 +196,14 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             cfg.cand_fp32 = true;
         } else if (a == "--cand-prec") {
             cfg.cand_prec = need();
+            explicit_cand_prec = true;
         } else if (a == "--opp-type") {
             cfg.opp_type = need();
         } else if (a == "--opp-arch") {
             cfg.opp_arch = need();
         } else if (a == "--opp-prec") {
             cfg.opp_prec = need();
+            explicit_opp_prec = true;
         } else if (a == "--assets-dir") {
             cfg.assets_dir = need();
         } else if (a == "--games") {
@@ -217,7 +221,6 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             cfg.opp_temp = std::stof(need());
         } else if (a == "--opp-fp32") {
             cfg.opp_fp32 = true;
-            cfg.opp_prec = "fp32";
         } else if (a == "--aivat") {
             cfg.use_aivat = true;
         } else if (a == "--bidirectional") {
@@ -240,6 +243,22 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
         } else {
             throw std::invalid_argument("eval-v72: unknown option " + a);
         }
+    }
+    if (cfg.cand_fp32) {
+        if (explicit_cand_prec && cfg.cand_prec != "auto" && cfg.cand_prec != "fp32") {
+            throw std::invalid_argument(
+                "eval-v72: conflicting --cand-fp32 and --cand-prec " + cfg.cand_prec
+            );
+        }
+        cfg.cand_prec = "fp32";
+    }
+    if (cfg.opp_fp32) {
+        if (explicit_opp_prec && cfg.opp_prec != "auto" && cfg.opp_prec != "fp32") {
+            throw std::invalid_argument(
+                "eval-v72: conflicting --opp-fp32 and --opp-prec " + cfg.opp_prec
+            );
+        }
+        cfg.opp_prec = "fp32";
     }
     v72_select_gpu_target_by_name(gpu_target);
     const ScopedCliExplicitSearchFlags explicit_flags_guard(explicit_search_flags);

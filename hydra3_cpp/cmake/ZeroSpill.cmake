@@ -410,6 +410,9 @@ set_tests_properties(hydra3_v72_ddp_zero_spill PROPERTIES LABELS "cpu;spill;v72"
 
 add_test(NAME hydra3_v72_bnet_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_bnet>
+        v72_bnet_sf_gather_kernel
+        v72_bnet_sf_bilinear_fwd_kernel
+        v72_bnet_sf_bilinear_bwd_kernel
         v72_bnet_pool_enc_kernel
         v72_bnet_build_prefix_kernel
         v72_bnet_combine_tok_kernel

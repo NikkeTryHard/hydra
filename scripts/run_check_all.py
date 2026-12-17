@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import glob
 import os
 import shutil
@@ -16,15 +17,18 @@ from concurrent.futures import ThreadPoolExecutor
 from _affected_tests import (
     TPU_CPU_CORE_TESTS,
     TPU_HOST_TEST_BINS,
+    _global_trigger_reason,
     detect_changed_files,
     find_repo_root,
     rebuild_rust_bc,
+    resolve_affected_binaries,
     resolve_affected_ctests,
     resolve_affected_non_ctest,
     resolve_affected_tpu_host_bins,
     rust_bc_staleness,
 )
-from _mem_guard import ensure_mem_guarded_scope
+from _mem_guard import ensure_mem_guarded_scope, read_effective_headroom_mib
+from run_gpu_sanitizers import build_jobs as _build_sanitizer_jobs
 
 TPU_EXT_TARGET = "_mahcu_tpu_ext"
 _TPU_CPP_SRC_EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl")
@@ -45,6 +49,8 @@ def run_captured(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return p.returncode, time.monotonic() - t0, p.stdout
 
@@ -54,15 +60,81 @@ def report(name: str, rc: int, dt: float) -> None:
     print(f"[check-all] {msg}", file=sys.stderr if rc else sys.stdout, flush=True)
 
 
-def _explicit_memcheck_build_dir(bdir: str) -> str | None:
-    """Return explicit HYDRA3_MEMCHECK_BUILD_DIR path if configured and distinct from bdir."""
+def _bounded_build_jobs(cpus: int) -> int:
+    """Bound parallel compile jobs by CPU count and live RAM headroom (~2 GiB/job, cap 10)."""
+    headroom_gib = max(1, read_effective_headroom_mib() // 1024)
+    return max(1, min(cpus, 10, headroom_gib // 2))
+
+
+def _read_cmake_cache(bdir: str) -> dict[str, str] | None:
+    """Parse `KEY:TYPE=VALUE` entries from `<bdir>/CMakeCache.txt`, or None if unreadable."""
+    cache_path = os.path.join(bdir, "CMakeCache.txt")
+    if not os.path.isfile(cache_path):
+        return None
+    out: dict[str, str] = {}
+    try:
+        with open(cache_path, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                ln = raw.strip()
+                if not ln or ln.startswith(("#", "//")):
+                    continue
+                if "=" not in ln:
+                    continue
+                lhs, val = ln.split("=", 1)
+                key = lhs.split(":", 1)[0].strip()
+                if key:
+                    out[key] = val.strip()
+    except OSError:
+        return None
+    return out
+
+
+def _cmake_bool_is_off(cache: dict[str, str] | None, key: str) -> bool:
+    if cache is None or key not in cache:
+        return False
+    return cache[key].strip().upper() in ("OFF", "0", "FALSE", "NO")
+
+
+def _memcheck_cache_matches(bdir: str, mc_bdir: str) -> bool:
+    """Return True iff `mc_bdir` CMakeCache matches `bdir` CUDA arch, build type, and ASan mode."""
+    b_cache = _read_cmake_cache(bdir)
+    mc_cache = _read_cmake_cache(mc_bdir)
+    if b_cache is None or mc_cache is None:
+        return False
+    b_type = b_cache.get("CMAKE_BUILD_TYPE", "")
+    mc_type = mc_cache.get("CMAKE_BUILD_TYPE", "")
+    if not b_type or b_type != mc_type:
+        return False
+    if b_cache.get("CMAKE_CUDA_ARCHITECTURES", "") != mc_cache.get("CMAKE_CUDA_ARCHITECTURES", ""):
+        return False
+    if b_cache.get("HYDRA3_CUDA_ARCHS", "") != mc_cache.get("HYDRA3_CUDA_ARCHS", ""):
+        return False
+    if (
+        b_cache.get("HYDRA3_HOST_ASAN", "OFF").upper()
+        != mc_cache.get("HYDRA3_HOST_ASAN", "OFF").upper()
+    ):
+        return False
+    return not _cmake_bool_is_off(mc_cache, "HYDRA3_DEVICE_SANITIZE_MEMCHECK")
+
+
+def _resolve_memcheck_build_dir(bdir: str) -> tuple[str | None, bool]:
+    """Return `(mc_bdir, is_explicit)` for explicit env var or compatible sibling san-memcheck."""
     mc_env = os.environ.get("HYDRA3_MEMCHECK_BUILD_DIR", "").strip()
-    if not mc_env or mc_env.lower() in ("0", "off", "no", "false"):
-        return None
-    mc_bdir = os.path.abspath(mc_env)
-    if os.path.realpath(mc_bdir) == os.path.realpath(bdir):
-        return None
-    return mc_bdir
+    if mc_env.lower() in ("0", "off", "no", "false"):
+        return None, False
+    if mc_env:
+        mc_bdir = os.path.abspath(mc_env)
+        if os.path.realpath(mc_bdir) == os.path.realpath(bdir):
+            return None, False
+        return mc_bdir, True
+    cand = os.path.join(os.path.dirname(os.path.abspath(bdir)), "hydra3-san-memcheck")
+    if (
+        os.path.realpath(cand) != os.path.realpath(bdir)
+        and os.path.isfile(os.path.join(cand, "build.ninja"))
+        and _memcheck_cache_matches(bdir, cand)
+    ):
+        return cand, False
+    return None, False
 
 
 def _tpu_build_dir_candidates(repo: str) -> list[str]:
@@ -93,12 +165,15 @@ def _tpu_cmake_has_target(tpu_bdir: str, target: str) -> bool:
     if os.path.isdir(os.path.join(tpu_bdir, "CMakeFiles", f"{target}.dir")):
         return True
     if os.path.isfile(os.path.join(tpu_bdir, "build.ninja")):
-        p = subprocess.run(
-            ["ninja", "-C", tpu_bdir, "-t", "query", target],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        try:
+            p = subprocess.run(
+                ["ninja", "-C", tpu_bdir, "-t", "query", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        except FileNotFoundError:
+            return False
         return p.returncode == 0
     return False
 
@@ -142,6 +217,7 @@ def _tpu_cpu_env(repo: str, ext_dir: str | None = None) -> dict[str, str]:
     env["JAX_PLATFORMS"] = "cpu"
     env["CUDA_VISIBLE_DEVICES"] = ""
     env.setdefault("JAX_COMPILATION_CACHE_DIR", os.path.join(repo, ".pixi", "jax-cache-tpu-v1"))
+    env.setdefault("JAX_COMPILATION_CACHE_MAX_SIZE", "4294967296")
     env.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
     env.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1")
     env.setdefault("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all")
@@ -248,10 +324,11 @@ def _find_tpu_host_bin(
 
 def _prebuild_tpu(
     repo: str,
-    cpus: int,
+    build_jobs: int,
     *,
     host_bins: Sequence[str],
     need_ext: bool,
+    require_tpu_host: bool = False,
 ) -> tuple[int, str | None, frozenset[str]]:
     """Build configured `build/hydra3-tpu` targets; log loudly and skip only if configure is absent."""
     tpu_bdir = _find_configured_tpu_build_dir(repo)
@@ -264,10 +341,20 @@ def _prebuild_tpu(
         )
         return 0, None, frozenset()
 
+    tpu_cache = _read_cmake_cache(tpu_bdir)
     targets: list[str] = []
     if need_ext:
         if _tpu_cmake_has_target(tpu_bdir, TPU_EXT_TARGET):
             targets.append(TPU_EXT_TARGET)
+        elif _cmake_bool_is_off(tpu_cache, "HYDRA3_TPU_BUILD_PYTHON"):
+            msg = (
+                f"{tpu_bdir} has HYDRA3_TPU_BUILD_PYTHON=OFF, disabling {TPU_EXT_TARGET} "
+                "(reconfigure with -DHYDRA3_TPU_BUILD_PYTHON=ON)"
+            )
+            if require_tpu_host:
+                print(f"ERROR: [check-all] {msg}", file=sys.stderr, flush=True)
+                return 2, tpu_bdir, frozenset()
+            print(f"WARN: [check-all] {msg}", file=sys.stderr, flush=True)
         else:
             print(
                 f"WARN: [check-all] {TPU_EXT_TARGET} target is not enabled in {tpu_bdir} "
@@ -292,19 +379,25 @@ def _prebuild_tpu(
         f"[check-all] Phase 0c: build TPU C++ targets ({tpu_bdir}): {' '.join(targets)}",
         flush=True,
     )
-    cmd = ["cmake", "--build", tpu_bdir, "--target", *targets, "-j", str(cpus)]
+    cmd = ["cmake", "--build", tpu_bdir, "--target", *targets, "-j", str(build_jobs)]
     rc = subprocess.run(cmd, check=False).returncode
+    if (
+        rc == 0
+        and TPU_EXT_TARGET in targets
+        and not glob.glob(os.path.join(tpu_bdir, f"{TPU_EXT_TARGET}*.so"))
+    ):
+        print(
+            f"ERROR: [check-all] built {TPU_EXT_TARGET} in {tpu_bdir} but no .so artifact was produced",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2, tpu_bdir, frozenset()
     return rc, tpu_bdir, frozenset(targets) if rc == 0 else frozenset()
 
 
 def _run_script_tests(repo: str) -> tuple[int, float, str]:
-    """Run CPU-only Python script unit tests (`pytest -q scripts/cluster`)."""
-    pytest_bin = shutil.which("pytest")
-    cmd = (
-        [pytest_bin, "-q", "scripts/cluster"]
-        if pytest_bin
-        else [sys.executable, "-m", "pytest", "-q", "scripts/cluster"]
-    )
+    """Run CPU-only Python script unit tests (`python -m pytest -q scripts/cluster`)."""
+    cmd = [sys.executable, "-m", "pytest", "-q", "scripts/cluster"]
     return run_captured(cmd, cwd=repo)
 
 
@@ -313,12 +406,28 @@ def _run_tpu_python_tests(
     tests: Sequence[str],
     *,
     require_tpu: bool,
+    require_tpu_host: bool = False,
     built_tpu_bdir: str | None = None,
     built_tpu_targets: frozenset[str] = frozenset(),
 ) -> tuple[int, float, str]:
     """Run CPU-only TPU Python test scripts under `JAX_PLATFORMS=cpu` & `CUDA_VISIBLE_DEVICES=''`."""
     t0 = time.monotonic()
+    tpu_bdir = built_tpu_bdir or _find_configured_tpu_build_dir(repo)
     ext_dir = _find_mahcu_tpu_ext_dir(repo, preferred_dir=built_tpu_bdir)
+    if require_tpu_host and tpu_bdir is not None:
+        tpu_cache = _read_cmake_cache(tpu_bdir)
+        if _cmake_bool_is_off(tpu_cache, "HYDRA3_TPU_BUILD_PYTHON"):
+            msg = (
+                f"{tpu_bdir} has HYDRA3_TPU_BUILD_PYTHON=OFF; reconfigure with "
+                "-DHYDRA3_TPU_BUILD_PYTHON=ON so _mahcu_tpu_ext stays enabled"
+            )
+            return 2, time.monotonic() - t0, f"ERROR: [check-all] {msg}\n"
+        if _tpu_cmake_has_target(tpu_bdir, TPU_EXT_TARGET) and ext_dir is None:
+            msg = (
+                f"{TPU_EXT_TARGET} is configured in {tpu_bdir} but missing on disk; "
+                "rebuild build/hydra3-tpu or pass --build"
+            )
+            return 2, time.monotonic() - t0, f"ERROR: [check-all] {msg}\n"
     if ext_dir and TPU_EXT_TARGET not in built_tpu_targets:
         newest_src = _newest_tpu_cpp_source_mtime_ns(repo)
         ext_sos = glob.glob(os.path.join(ext_dir, f"{TPU_EXT_TARGET}*.so"))
@@ -328,12 +437,13 @@ def _run_tpu_python_tests(
             except OSError:
                 newest_so = newest_src
             if newest_so < newest_src:
-                print(
-                    f"WARN: [check-all] {TPU_EXT_TARGET} in {ext_dir} is older than "
-                    "hydra3_tpu/cpp or mahcu sources; rebuild build/hydra3-tpu or pass --build",
-                    file=sys.stderr,
-                    flush=True,
+                msg = (
+                    f"{TPU_EXT_TARGET} in {ext_dir} is older than hydra3_tpu/cpp or mahcu "
+                    "sources; rebuild build/hydra3-tpu or pass --build"
                 )
+                if require_tpu_host:
+                    return 2, time.monotonic() - t0, f"ERROR: [check-all] {msg}\n"
+                print(f"WARN: [check-all] {msg}", file=sys.stderr, flush=True)
 
     tpu_py = _find_tpu_python(repo, ext_dir=ext_dir)
     if tpu_py is None:
@@ -445,7 +555,7 @@ def _run_tpu_host_tests(
     return 0, time.monotonic() - t0, "\n".join(logs) + "\n"
 
 
-def _prebuild(bdir: str, affected_ref: str | None, cpus: int) -> int:
+def _prebuild(bdir: str, affected_ref: str | None, build_jobs: int) -> int:
     """Build required binaries once upfront so Phase-1 static analysis and tests never race Ninja."""
     if not os.path.isfile(os.path.join(bdir, "build.ninja")):
         print(
@@ -462,7 +572,9 @@ def _prebuild(bdir: str, affected_ref: str | None, cpus: int) -> int:
                 rc_rust = rebuild_rust_bc(repo)
                 if rc_rust != 0:
                     return rc_rust
-        return subprocess.run(["cmake", "--build", bdir, "-j", str(cpus)], check=False).returncode
+        return subprocess.run(
+            ["cmake", "--build", bdir, "-j", str(build_jobs)], check=False
+        ).returncode
 
     ref = None if affected_ref == "auto" else affected_ref
     plan = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=True)
@@ -472,22 +584,106 @@ def _prebuild(bdir: str, affected_ref: str | None, cpus: int) -> int:
         flush=True,
     )
     if plan.run_all:
-        return subprocess.run(["cmake", "--build", bdir, "-j", str(cpus)], check=False).returncode
+        return subprocess.run(
+            ["cmake", "--build", bdir, "-j", str(build_jobs)], check=False
+        ).returncode
     targets = sorted(plan.affected_bins)
     if not targets:
         return 0
-    rc = subprocess.run(["ninja", "-C", bdir, "-j", str(cpus), *targets], check=False).returncode
+    rc = subprocess.run(
+        ["ninja", "-C", bdir, "-j", str(build_jobs), *targets], check=False
+    ).returncode
     if rc != 0:
         return rc
     plan2 = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=False)
     if plan2.run_all:
-        return subprocess.run(["cmake", "--build", bdir, "-j", str(cpus)], check=False).returncode
+        return subprocess.run(
+            ["cmake", "--build", bdir, "-j", str(build_jobs)], check=False
+        ).returncode
     extra_bins = sorted(plan2.affected_bins - plan.affected_bins)
     if extra_bins:
         return subprocess.run(
-            ["ninja", "-C", bdir, "-j", str(cpus), *extra_bins], check=False
+            ["ninja", "-C", bdir, "-j", str(build_jobs), *extra_bins], check=False
         ).returncode
     return 0
+
+
+def _memcheck_gpu_bins(bdir: str, assets_dir: str, full: bool) -> list[str]:
+    """Return sorted build-dir-relative GPU memcheck targets (excluding CPU-only targets)."""
+    jobs = _build_sanitizer_jobs(bdir, assets_dir, full)
+    return sorted({os.path.relpath(j.exe, bdir) for j in jobs if j.tool == "memcheck"})
+
+
+def _prebuild_memcheck(
+    bdir: str,
+    mc_bdir: str,
+    assets_dir: str,
+    *,
+    full: bool,
+    affected_ref: str | None,
+    build_jobs: int,
+) -> int:
+    """Build only affected GPU memcheck binaries in `mc_bdir` (never CPU-only targets)."""
+    if not os.path.isfile(os.path.join(mc_bdir, "build.ninja")):
+        print(
+            f"ERROR: {mc_bdir}/build.ninja not found (configure san-memcheck preset first)",
+            file=sys.stderr,
+        )
+        return 2
+    mc_bins = _memcheck_gpu_bins(bdir, assets_dir, full)
+    if not mc_bins:
+        return 0
+    if affected_ref is None:
+        return subprocess.run(
+            ["ninja", "-C", mc_bdir, "-j", str(build_jobs), *mc_bins], check=False
+        ).returncode
+
+    repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
+    ref = None if affected_ref == "auto" else affected_ref
+    plan = resolve_affected_binaries(repo, mc_bdir, mc_bins, ref, auto_rebuild_rust=False)
+    targets = mc_bins if plan.run_all else sorted(plan.affected_bins)
+    if not targets:
+        print(
+            "[check-all] Phase 0b: 0 GPU memcheck binaries affected — skipping memcheck build",
+            flush=True,
+        )
+        return 0
+    rc = subprocess.run(
+        ["ninja", "-C", mc_bdir, "-j", str(build_jobs), *targets], check=False
+    ).returncode
+    if rc != 0:
+        return rc
+    if not plan.run_all:
+        plan2 = resolve_affected_binaries(repo, mc_bdir, mc_bins, ref, auto_rebuild_rust=False)
+        extra = mc_bins if plan2.run_all else sorted(plan2.affected_bins - plan.affected_bins)
+        if extra:
+            return subprocess.run(
+                ["ninja", "-C", mc_bdir, "-j", str(build_jobs), *extra], check=False
+            ).returncode
+    return 0
+
+
+def _prewarm_ctest_discovery(bdir: str) -> None:
+    """Run `ctest -N` once serially so PRE_TEST `*_tests.cmake` writes never race Phase 1."""
+    if not os.path.isfile(os.path.join(bdir, "CTestTestfile.cmake")):
+        return
+    lock_path = os.path.join(bdir, ".ctest_discovery.lock")
+    try:
+        with open(lock_path, "a+", encoding="utf-8") as lock_f:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            subprocess.run(
+                ["ctest", "--test-dir", bdir, "-N"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+    except OSError:
+        subprocess.run(
+            ["ctest", "--test-dir", bdir, "-N"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
 
 
 def _resolve_non_ctest_scope(
@@ -499,12 +695,15 @@ def _resolve_non_ctest_scope(
     if affected_ref is None:
         return True, TPU_CPU_CORE_TESTS, TPU_HOST_TEST_BINS
     ref = None if affected_ref == "auto" else affected_ref
-    if os.path.isfile(os.path.join(bdir, "build.ninja")):
-        plan = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=False)
-        return plan.affected_script_tests, plan.affected_tpu_tests, plan.affected_tpu_host_bins
     changed, _lbl, err = detect_changed_files(repo, ref)
     if err:
         return True, TPU_CPU_CORE_TESTS, TPU_HOST_TEST_BINS
+    if any(_global_trigger_reason(rel) is not None for rel in changed):
+        run_scripts, tpu_py_tests, _ = resolve_affected_non_ctest(changed, run_all=True)
+        return run_scripts, tpu_py_tests, resolve_affected_tpu_host_bins(changed, run_all=True)
+    if os.path.isfile(os.path.join(bdir, "build.ninja")):
+        plan = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=False)
+        return plan.affected_script_tests, plan.affected_tpu_tests, plan.affected_tpu_host_bins
     run_scripts, tpu_py_tests, _ = resolve_affected_non_ctest(changed)
     return run_scripts, tpu_py_tests, resolve_affected_tpu_host_bins(changed)
 
@@ -547,6 +746,7 @@ def main() -> int:
     here, bdir = os.path.dirname(os.path.abspath(__file__)), os.path.abspath(a.build_dir)
     repo = find_repo_root(here)
     cpus = max(1, os.cpu_count() or 8)
+    build_jobs = _bounded_build_jobs(cpus)
     affected_ref = a.affected
     if affected_ref is None:
         env_aff = os.environ.get("HYDRA3_AFFECTED", "").strip()
@@ -573,9 +773,10 @@ def main() -> int:
             t_tpu_b = time.monotonic()
             rc_tpu_b, built_tpu_bdir, built_tpu_targets = _prebuild_tpu(
                 repo,
-                cpus,
+                build_jobs,
                 host_bins=tpu_hosts_to_run,
                 need_ext=bool(tpu_tests_to_run or tpu_hosts_to_run),
+                require_tpu_host=require_tpu_host,
             )
             if built_tpu_bdir is not None or rc_tpu_b != 0:
                 report("tpu-build", rc_tpu_b, time.monotonic() - t_tpu_b)
@@ -587,6 +788,7 @@ def main() -> int:
                 repo,
                 tpu_tests_to_run,
                 require_tpu=require_tpu,
+                require_tpu_host=require_tpu_host,
                 built_tpu_bdir=built_tpu_bdir,
                 built_tpu_targets=built_tpu_targets,
             )
@@ -610,22 +812,30 @@ def main() -> int:
             print(f"=== FAIL LOG: {name} ===\n{out.rstrip()}\n{'=' * 40}", file=sys.stderr)
         return 1 if failures else 0
 
-    mc_bdir = _explicit_memcheck_build_dir(bdir)
+    mc_bdir, mc_is_explicit = _resolve_memcheck_build_dir(bdir)
     built_tpu_bdir = None
     built_tpu_targets = frozenset()
     if a.build:
         print("[check-all] Phase 0: build targets", flush=True)
-        rc_build = _prebuild(bdir, affected_ref, cpus)
+        rc_build = _prebuild(bdir, affected_ref, build_jobs)
         report("build", rc_build, time.monotonic() - t0)
         if rc_build != 0:
             return rc_build
         if mc_bdir is not None:
             t_mc = time.monotonic()
+            mc_kind = "explicit HYDRA3_MEMCHECK_BUILD_DIR" if mc_is_explicit else "auto-detected"
             print(
-                f"[check-all] Phase 0b: build explicit HYDRA3_MEMCHECK_BUILD_DIR ({mc_bdir})",
+                f"[check-all] Phase 0b: build GPU memcheck binaries ({mc_kind}: {mc_bdir})",
                 flush=True,
             )
-            rc_mc = _prebuild(mc_bdir, affected_ref, cpus)
+            rc_mc = _prebuild_memcheck(
+                bdir,
+                mc_bdir,
+                a.assets_dir,
+                full=a.full,
+                affected_ref=affected_ref,
+                build_jobs=build_jobs,
+            )
             report("memcheck-build", rc_mc, time.monotonic() - t_mc)
             if rc_mc != 0:
                 return rc_mc
@@ -633,14 +843,17 @@ def main() -> int:
             t_tpu_b = time.monotonic()
             rc_tpu_b, built_tpu_bdir, built_tpu_targets = _prebuild_tpu(
                 repo,
-                cpus,
+                build_jobs,
                 host_bins=tpu_host_bins,
                 need_ext=bool(tpu_py_tests or tpu_host_bins),
+                require_tpu_host=require_tpu_host,
             )
             if built_tpu_bdir is not None or rc_tpu_b != 0:
                 report("tpu-build", rc_tpu_b, time.monotonic() - t_tpu_b)
             if rc_tpu_b != 0:
                 return rc_tpu_b
+
+    _prewarm_ctest_discovery(bdir)
 
     aff_flags: list[str] = []
     if affected_ref is not None:
@@ -649,6 +862,8 @@ def main() -> int:
         "cmake",
         "--build",
         bdir,
+        "-j",
+        str(build_jobs),
         "--target",
         "hydra3_cppcheck",
         "cppcheck",
@@ -681,6 +896,7 @@ def main() -> int:
                 repo,
                 tpu_py_tests,
                 require_tpu=require_tpu,
+                require_tpu_host=require_tpu_host,
                 built_tpu_bdir=built_tpu_bdir,
                 built_tpu_targets=built_tpu_targets,
             )
@@ -704,12 +920,6 @@ def main() -> int:
 
         rc_fast, dt_fast, out_fast = f_fast.result()
         report("test-fast", rc_fast, dt_fast)
-        print("[check-all] Phase 2: GPU compute-sanitizer gate", flush=True)
-        t_san = time.monotonic()
-        rc_san = subprocess.run(san_cmd, check=False).returncode
-        dt_san = time.monotonic() - t_san
-        report("gpu-sanitizers", rc_san, dt_san)
-
         rc_static, dt_static, out_static = f_static.result()
         report("static-analysis", rc_static, dt_static)
         rc_scripts, dt_scripts, out_scripts = (
@@ -727,6 +937,12 @@ def main() -> int:
         )
         if f_tpu_host is not None:
             report("tpu-host", rc_tpu_host, dt_tpu_host)
+
+    print("[check-all] Phase 2: GPU compute-sanitizer gate", flush=True)
+    t_san = time.monotonic()
+    rc_san = subprocess.run(san_cmd, check=False).returncode
+    dt_san = time.monotonic() - t_san
+    report("gpu-sanitizers", rc_san, dt_san)
 
     for name, rc, out in (
         ("static-analysis", rc_static, out_static),

@@ -66,19 +66,50 @@ def read_cgroup_memory_peak_mb() -> int | None:
     return None
 
 
+def _resolve_gpu_selector(device_index: int | str | None = None) -> int | str:
+    """Normalize explicit index/UUID or resolve first GPU from `CUDA_VISIBLE_DEVICES`."""
+    if device_index is None:
+        raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if raw is None:
+            raw = (
+                os.environ.get("HYDRA3_MPS_ORIG_CUDA_VISIBLE_DEVICES")
+                or os.environ.get("HYDRA3_MPS_TARGET_DEVICES")
+                or ""
+            )
+        tok = next((p.strip() for p in raw.strip().split(",") if p.strip()), "")
+        if tok.isdigit():
+            return int(tok)
+        if tok.startswith(("GPU-", "MIG-")):
+            return tok
+        return 0
+    if isinstance(device_index, int):
+        return max(0, device_index)
+    tok = device_index.strip()
+    if not tok:
+        return 0
+    if tok.isdigit():
+        return int(tok)
+    return tok
+
+
 class NvmlMonitor:
     """Direct `ctypes` NVML + `/proc` per-pgid VRAM/RAM monitor with `nvidia-smi` fallback."""
 
-    def __init__(self, device_index: int = 0) -> None:
-        self._idx, self._lib, self._dev = device_index, None, None
+    def __init__(self, device_index: int | str | None = 0) -> None:
+        self._idx: int | str = _resolve_gpu_selector(device_index)
+        self._lib: Any = None
+        self._dev: _VP | None = None
         self._ready, self._tried, self._cap = False, False, 128
-        self._lock, self._stop_ev = threading.Lock(), threading.Event()
+        self._lock, self._poll_lock = threading.Lock(), threading.Lock()
+        self._stop_ev = threading.Event()
         self._jobs: dict[int, list[int]] = {}  # pgid -> [fast, cur_r, peak_r, cur_v, peak_v]
         self._pid_pgid: dict[int, int] = {}
         self._pid_mps: dict[int, bool] = {}
         self._thr: threading.Thread | None = None
-        self.last_total_vram_mb = self.last_free_vram_mb = self.peak_total_vram_mb = 0
-        self.peak_host_ram_mb = 0
+        self.last_total_vram_mb: int = 0
+        self.last_free_vram_mb: int | None = None
+        self.peak_total_vram_mb: int = 0
+        self.peak_host_ram_mb: int = 0
 
     def __enter__(self) -> Self:
         self.start()
@@ -87,56 +118,110 @@ class NvmlMonitor:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
+    def _lookup_uuid_prefix(self, lib: Any, prefix: str, dev: _VP) -> int:
+        cnt = _U32(0)
+        lib.nvmlDeviceGetCount_v2.argtypes = [ct.POINTER(_U32)]
+        lib.nvmlDeviceGetCount_v2.restype = ct.c_int
+        lib.nvmlDeviceGetUUID.argtypes = [_VP, ct.c_char_p, _U32]
+        lib.nvmlDeviceGetUUID.restype = ct.c_int
+        if lib.nvmlDeviceGetCount_v2(ct.byref(cnt)) != NVML_SUCCESS:
+            return -1
+        for i in range(int(cnt.value)):
+            cand = _VP()
+            if lib.nvmlDeviceGetHandleByIndex_v2(i, ct.byref(cand)) != NVML_SUCCESS:
+                continue
+            buf = ct.create_string_buffer(96)
+            if lib.nvmlDeviceGetUUID(cand, buf, len(buf)) == NVML_SUCCESS:
+                full = buf.value.decode("utf-8", errors="replace")
+                if full.startswith(prefix):
+                    dev.value = cand.value
+                    self._idx = full
+                    return NVML_SUCCESS
+        return -1
+
     def _ensure_nvml(self) -> bool:
-        if self._tried:
+        with self._lock:
+            if self._tried:
+                return self._ready
+            self._tried = True
+            with suppress(OSError, AttributeError):
+                lib: Any = ct.CDLL("libnvidia-ml.so.1")
+                lib.nvmlInit_v2.restype = lib.nvmlShutdown.restype = ct.c_int
+                lib.nvmlDeviceGetHandleByIndex_v2.argtypes = [_U32, ct.POINTER(_VP)]
+                lib.nvmlDeviceGetHandleByIndex_v2.restype = ct.c_int
+                lib.nvmlDeviceGetMemoryInfo_v2.argtypes = [_VP, ct.POINTER(NvmlMemoryV2)]
+                lib.nvmlDeviceGetMemoryInfo_v2.restype = ct.c_int
+                if hasattr(lib, "nvmlDeviceGetHandleByUUID"):
+                    lib.nvmlDeviceGetHandleByUUID.argtypes = [ct.c_char_p, ct.POINTER(_VP)]
+                    lib.nvmlDeviceGetHandleByUUID.restype = ct.c_int
+                dev = _VP()
+                if lib.nvmlInit_v2() == NVML_SUCCESS:
+                    if isinstance(self._idx, str):
+                        rc = (
+                            lib.nvmlDeviceGetHandleByUUID(self._idx.encode("utf-8"), ct.byref(dev))
+                            if hasattr(lib, "nvmlDeviceGetHandleByUUID")
+                            else -1
+                        )
+                        if (
+                            rc != NVML_SUCCESS
+                            and hasattr(lib, "nvmlDeviceGetCount_v2")
+                            and hasattr(lib, "nvmlDeviceGetUUID")
+                        ):
+                            rc = self._lookup_uuid_prefix(lib, self._idx, dev)
+                    else:
+                        rc = lib.nvmlDeviceGetHandleByIndex_v2(self._idx, ct.byref(dev))
+                    if rc == NVML_SUCCESS:
+                        self._lib, self._dev, self._ready = lib, dev, True
+                    else:
+                        lib.nvmlShutdown()
             return self._ready
-        self._tried = True
-        with suppress(OSError, AttributeError):
-            lib: Any = ct.CDLL("libnvidia-ml.so.1")
-            lib.nvmlInit_v2.restype = lib.nvmlShutdown.restype = ct.c_int
-            lib.nvmlDeviceGetHandleByIndex_v2.argtypes = [_U32, ct.POINTER(_VP)]
-            lib.nvmlDeviceGetMemoryInfo_v2.argtypes = [_VP, ct.POINTER(NvmlMemoryV2)]
-            lib.nvmlDeviceGetHandleByIndex_v2.restype = ct.c_int
-            lib.nvmlDeviceGetMemoryInfo_v2.restype = ct.c_int
-            dev = _VP()
-            if lib.nvmlInit_v2() == NVML_SUCCESS:
-                if lib.nvmlDeviceGetHandleByIndex_v2(self._idx, ct.byref(dev)) == NVML_SUCCESS:
-                    self._lib, self._dev, self._ready = lib, dev, True
-                else:
-                    lib.nvmlShutdown()
-        return self._ready
 
     def close(self) -> None:
-        self.stop()
-        with suppress(OSError, AttributeError):
-            if self._ready and self._lib is not None:
-                self._lib.nvmlShutdown()
-        self._ready, self._lib, self._dev = False, None, None
+        self.stop(timeout=2.0)
+        with self._poll_lock, self._lock:
+            if self._thr is not None and self._thr.is_alive():
+                return
+            with suppress(OSError, AttributeError):
+                if self._ready and self._lib is not None:
+                    self._lib.nvmlShutdown()
+            self._ready, self._lib, self._dev = False, None, None
 
     def _smi(self, flag: str) -> list[list[str]]:
         cmd = ["nvidia-smi", f"--id={self._idx}", flag, "--format=csv,noheader,nounits"]
         with suppress(OSError, subprocess.SubprocessError):
-            p = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=5)
+            p = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=5,
+            )
             if p.returncode == 0:
                 return [[x.strip() for x in ln.split(",")] for ln in p.stdout.splitlines() if ln]
         return []
 
     def memory_info_mb(self) -> tuple[int, int, int]:
         """Return `(total_mb, free_mb, used_mb)` via NVML v2 or `nvidia-smi` fallback."""
-        if self._ensure_nvml() and self._lib is not None and self._dev is not None:
-            mem = NvmlMemoryV2(version=ct.sizeof(NvmlMemoryV2) | (2 << 24))
-            if self._lib.nvmlDeviceGetMemoryInfo_v2(self._dev, ct.byref(mem)) == NVML_SUCCESS:
-                return int(mem.total >> 20), int(mem.free >> 20), int(mem.used >> 20)
+        if self._ensure_nvml():
+            with self._lock:
+                lib, dev = self._lib, self._dev
+            if lib is not None and dev is not None:
+                mem = NvmlMemoryV2(version=ct.sizeof(NvmlMemoryV2) | (2 << 24))
+                if lib.nvmlDeviceGetMemoryInfo_v2(dev, ct.byref(mem)) == NVML_SUCCESS:
+                    return int(mem.total >> 20), int(mem.free >> 20), int(mem.used >> 20)
         for p in self._smi("--query-gpu=memory.total,memory.free,memory.used"):
             with suppress(ValueError, IndexError):
                 return int(float(p[0])), int(float(p[1])), int(float(p[2]))
         return 0, 0, 0
 
-    def _nvml_procs(self) -> list[tuple[int, int]]:
-        lib, dev, rows = self._lib, self._dev, []
+    def _nvml_procs(self, lib: Any, dev: _VP) -> list[tuple[int, int]]:
+        rows: list[tuple[int, int]] = []
+        done_modes: set[int] = set()
         if (dfn := getattr(lib, "nvmlDeviceGetRunningProcessDetailList", None)) is not None:
             dfn.argtypes, dfn.restype = [_VP, ct.POINTER(NvmlProcessDetailListV1)], ct.c_int
-            ver, ok = ct.sizeof(NvmlProcessDetailListV1) | (1 << 24), False
+            ver = ct.sizeof(NvmlProcessDetailListV1) | (1 << 24)
             for mode in (2, 0):  # MPS, COMPUTE
                 for _ in range(2):
                     buf = (NvmlProcessDetailV1 * self._cap)()
@@ -145,15 +230,17 @@ class NvmlMonitor:
                         self._cap = max(self._cap * 2, int(pl.numProcArrayEntries) + 16)
                         continue
                     if rc == NVML_SUCCESS:
-                        ok = True
+                        done_modes.add(mode)
                         rows += [
                             (int(b.pid), int(b.usedGpuMemory))
                             for b in buf[: int(pl.numProcArrayEntries)]
                         ]
                     break
-            if ok:
+            if done_modes == {2, 0}:
                 return rows
-        for k in ("MPSCompute", "Compute"):
+        for mode, k in ((2, "MPSCompute"), (0, "Compute")):
+            if mode in done_modes:
+                continue
             if (fn := getattr(lib, f"nvmlDeviceGet{k}RunningProcesses_v3", None)) is None:
                 continue
             fn.argtypes = [_VP, ct.POINTER(_U32), ct.POINTER(NvmlProcessInfoV2)]
@@ -170,8 +257,13 @@ class NvmlMonitor:
 
     def running_process_vram_mb(self) -> dict[int, int]:
         """Return `{pid: vram_mb}` across compute + MPS clients, excluding MPS servers."""
-        if self._ensure_nvml() and self._lib is not None and self._dev is not None:
-            raw = self._nvml_procs()
+        lib: Any = None
+        dev: _VP | None = None
+        if self._ensure_nvml():
+            with self._lock:
+                lib, dev = self._lib, self._dev
+        if lib is not None and dev is not None:
+            raw = self._nvml_procs(lib, dev)
         else:
             raw = [
                 (int(p[0]), int(float(p[1])) << 20)
@@ -206,32 +298,37 @@ class NvmlMonitor:
             return (st[1], st[3]) if (st := self._jobs.get(pgid)) else (0, 0)
 
     def poll_once(self) -> tuple[int, int, int]:
-        tot, free, used = self.memory_info_mb()
-        pv = self.running_process_vram_mb() if self._jobs else {}
-        pg_v: dict[int, int] = {}
-        for pid, mb in pv.items():
-            if (pg := self._pid_pgid.get(pid)) is None:
-                with suppress(OSError, ValueError):
-                    raw = Path(f"/proc/{pid}/stat").read_text("utf-8", "replace")
-                    if (rp := raw.rfind(")")) >= 0 and len(f := raw[rp + 2 :].split()) > 2:
-                        pg = int(f[2])
-            if pg is not None:
-                self._pid_pgid[pid], pg_v[pg] = pg, pg_v.get(pg, 0) + mb
-        self._pid_pgid = {p: g for p, g in self._pid_pgid.items() if p in pv}
-        with self._lock:
-            if tot > 0:
-                self.last_total_vram_mb, self.last_free_vram_mb = tot, free
-                self.peak_total_vram_mb = max(self.peak_total_vram_mb, used)
-            pgids = list(self._jobs)
-        tot_r = 0
-        for pgid in pgids:
-            cr, fr = _tree_rss_mb(pgid)
-            cv, tot_r = pg_v.get(pgid, 0), tot_r + cr
+        with self._poll_lock:
+            tot, free, used = self.memory_info_mb()
             with self._lock:
-                if (st := self._jobs.get(pgid)) is not None:
-                    st[1:] = [cr, max(st[2], fr), cv, max(st[4], cv)]
-        self.peak_host_ram_mb = max(self.peak_host_ram_mb, tot_r)
-        return tot, free, used
+                has_jobs = bool(self._jobs)
+            pv = self.running_process_vram_mb() if has_jobs else {}
+            pg_v: dict[int, int] = {}
+            for pid, mb in pv.items():
+                if (pg := self._pid_pgid.get(pid)) is None:
+                    with suppress(OSError, ValueError):
+                        raw = Path(f"/proc/{pid}/stat").read_text("utf-8", "replace")
+                        if (rp := raw.rfind(")")) >= 0 and len(f := raw[rp + 2 :].split()) > 2:
+                            pg = int(f[2])
+                if pg is not None:
+                    self._pid_pgid[pid], pg_v[pg] = pg, pg_v.get(pg, 0) + mb
+            self._pid_pgid = {p: g for p, g in self._pid_pgid.items() if p in pv}
+            with self._lock:
+                if tot > 0:
+                    self.last_total_vram_mb = tot
+                    self.last_free_vram_mb = free
+                    self.peak_total_vram_mb = max(self.peak_total_vram_mb, used)
+                pgids = list(self._jobs)
+            tot_r = 0
+            for pgid in pgids:
+                cr, fr = _tree_rss_mb(pgid)
+                cv, tot_r = pg_v.get(pgid, 0), tot_r + cr
+                with self._lock:
+                    if (st := self._jobs.get(pgid)) is not None:
+                        st[1:] = [cr, max(st[2], fr), cv, max(st[4], cv)]
+            with self._lock:
+                self.peak_host_ram_mb = max(self.peak_host_ram_mb, tot_r)
+            return tot, free, used
 
     def start(self) -> None:
         if self._thr and self._thr.is_alive():
@@ -247,11 +344,13 @@ class NvmlMonitor:
                 fast = any(st[0] or st[4] == 0 for st in self._jobs.values())
             self._stop_ev.wait(0.025 if fast else 0.075)
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 2.0) -> None:
         self._stop_ev.set()
-        if self._thr:
-            self._thr.join(timeout=1.0)
-            self._thr = None
+        thr = self._thr
+        if thr is not None:
+            thr.join(timeout=min(2.0, max(0.0, timeout)))
+            if not thr.is_alive():
+                self._thr = None
 
 
 class ResourceStatsDB:
@@ -313,9 +412,10 @@ class ResourceStatsDB:
                 return f"VRAM jump on {key}: {ov} -> {mv} MiB (+{round((mv - ov) * 100.0 / ov)}%)"
             return None
         r0, v0 = max(0, int(rec.get("ram_mb", 0))), max(0, int(rec.get("vram_mb", 0)))
-        dr, dv = max(mr, round(0.95 * r0)), max(mv, round(0.95 * v0))
-        nr = int(dr if (solo or r0 == 0) else min(r0, dr))
-        nv = int(dv if (solo or v0 == 0) else min(v0, dv))
+        # Only decay peaks on verified solo runs (or uninitialized 0 baselines);
+        # concurrent runs absorb higher peaks without decaying below cached peaks.
+        nr = int(max(mr, round(0.95 * r0)) if (solo or r0 == 0) else max(r0, mr))
+        nv = int(max(mv, round(0.95 * v0)) if (solo or v0 == 0) else max(v0, mv))
         ndt = round(0.30 * float(rec.get("dt", mdt)) + 0.70 * mdt, 3)
         n1 = int(rec.get("n", 0)) + 1
         self.tests[key] = {"dt": ndt, "ram_mb": nr, "vram_mb": nv, "code_sig": code_sig, "n": n1}
@@ -343,6 +443,7 @@ class RunningJob:
     cur_vram_mb: int = 0
     state: str = "FRESH"
     exclusive_probe: bool = False
+    pgid: int = 0
 
 
 @dataclass(frozen=True)
@@ -384,7 +485,14 @@ def can_admit(
     excl = (gpu and any(j.exclusive_probe for j in rgpu)) or (
         cand.exclusive_probe and bool(rgpu if gpu else running)
     )
-    if excl or (is_backfill and (cand.state == "STALE" or cand.exclusive_probe)):
+    if excl or (
+        is_backfill
+        and (
+            cand.state == "STALE"
+            or cand.exclusive_probe
+            or (head is not None and head.exclusive_probe)
+        )
+    ):
         return False
     va = effective_avail_vram_mb(free_vram_mb, rgpu, vram_reserve_mb)
     ra = effective_avail_ram_mb(headroom_ram_mb, running, ram_floor_mb)
@@ -411,13 +519,23 @@ def can_admit(
 
 
 def pick_admissible_index(
-    pending: Sequence[JobEstimate], fv: int, hr: int, running: Sequence[RunningJob], **kw: Any
+    pending: Sequence[JobEstimate],
+    fv: int,
+    hr: int,
+    running: Sequence[RunningJob],
+    *,
+    allow_solo_when_idle: bool = True,
+    **kw: Any,
 ) -> int | None:
     """Return index of next admissible job (head first, then EASY backfill scan)."""
+    if not pending:
+        return None
     for i, job in enumerate(pending):
         head = pending[0] if i > 0 else None
         if can_admit(job, fv, hr, running, is_backfill=i > 0, head=head, **kw):
             return i
+    if allow_solo_when_idle and not running:
+        return 0
     return None
 
 

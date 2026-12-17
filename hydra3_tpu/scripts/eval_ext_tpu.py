@@ -167,6 +167,8 @@ def _print_summary(rec: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    if args.clearml_log and not args.json_out:
+        raise ValueError("--clearml-log requires --json-out <path>")
 
     # Configure TPU scoped VMEM BEFORE importing JAX so Mosaic Pallas kernels keep full VMEM.
     cur_libtpu = os.environ.get("LIBTPU_INIT_ARGS", "")
@@ -214,8 +216,6 @@ def main(argv: list[str] | None = None) -> int:
     _print_summary(summary)
 
     if args.clearml_log:
-        if not args.json_out:
-            raise ValueError("--clearml-log requires --json-out <path>")
         repo_root = Path(__file__).resolve().parents[2]
         log_script = repo_root / "scripts" / "v72_clearml_eval_log.py"
         task_name = (

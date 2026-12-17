@@ -671,4 +671,41 @@ TEST(V71RlTest, WaveRl4UnifiedLeagueBitExactParity) {
     EXPECT_GT(seen_n, 0);
 }
 
+TEST(V71RlTest, UnifiedLeaguePartitionScatterSanitizerSmoke) {
+    // Minimal 4-game unified-cohort smoke so v71_pfsp_unified_part_k and
+    // v71_league_pfsp_scatter_kernel stay covered under default uncapped racecheck.
+    V71ModelConfig cfg = V71ModelConfig::v71_tiny_test();
+    cfg.enable_belief_heads = false;
+    V71ModelConfig pcfg = cfg;
+    pcfg.is_priv_critic = true;
+
+    V71PolicyParams cand(cfg, kFp32), opp0(cfg, kFp32), opp1(cfg, kFp32), priv(pcfg, kFp32);
+    cand.init_seeded(0x5B01ULL);
+    opp0.init_seeded(0x5B02ULL);
+    opp1.init_seeded(0x5B03ULL);
+    priv.init_seeded(0x5B04ULL);
+
+    V71PolicyRunner runner(8U << 20U, false);
+    mahcu::TableSet ts{};
+    std::string err;
+    ASSERT_TRUE(mahcu::load_tables(HYDRA3_TEST_ASSETS_DIR, ts, err)) << err;
+    constexpr int kSubG = 2;
+    constexpr int kTotG = kSubG * 2;
+    const std::vector<V71LeagueSubCohort> cohorts{
+        {&opp0, "opp0", kSubG, 0},
+        {&opp1, "opp1", kSubG, 1},
+    };
+    Arch a_uni(8192U, 8192U * 16U, kTotG);
+    a_uni.reset_cursors();
+    V71LeagueRolloutCollector col_uni(cfg, kTotG, kFp32, &pcfg);
+    col_uni.set_crn_group(2);
+    col_uni.set_unified_cohorts(1);
+    col_uni.set_max_turns(8);
+    const auto st =
+        col_uni
+            .collect_pfsp_cohorts(ts.view, cand, runner, a_uni, cohorts, 0x61A7ULL, 1.0F, 0, &priv);
+    EXPECT_EQ(st.total_games, static_cast<u32>(kTotG));
+    EXPECT_GT(st.focal_decisions, 0U);
+}
+
 }  // namespace
