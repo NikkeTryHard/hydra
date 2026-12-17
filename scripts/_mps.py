@@ -55,6 +55,7 @@ _SERVER_NAME = "hydra3"
 _MPS_UNIT = "hydra3-mps.service"
 _REAPER_UNIT = "hydra3-mps-reaper.service"
 _PROTECTED_PIPES = frozenset({"/tmp/nvidia-mps", "/run/nvidia-mps", "/var/run/nvidia-mps"})
+_BARE_UUID_PREFIXES = frozenset({"GPU-", "MIG-", "MIG-GPU-"})
 _LEASE_SEQ = itertools.count(1)
 _V3_SUPPORT_CACHE: dict[str, bool] = {}
 
@@ -114,7 +115,7 @@ def strip_mps_env(env: dict[str, str] | os._Environ[str]) -> None:
     """Clear all MPS v2/v3 env vars from `env` and blank `CUDA_MPS_PIPE_DIRECTORY`."""
     orig_cvd = env.pop(_ORIG_CVD_K, None)
     if orig_cvd is not None:
-        env["CUDA_VISIBLE_DEVICES"] = orig_cvd
+        env.setdefault("CUDA_VISIBLE_DEVICES", orig_cvd)
     for k in _MPS_STRIP_KEYS:
         env.pop(k, None)
     for k in [k for k in env if k.startswith("CUDA_MPS_")]:
@@ -127,11 +128,11 @@ def active_gpu_selector(env: Mapping[str, str] | None = None) -> int | str:
     src = os.environ if env is None else env
     raw = src.get("CUDA_VISIBLE_DEVICES")
     if raw is None:
-        raw = src.get(_ORIG_CVD_K) or src.get(_TARGET_DEVICES_K) or ""
-    tok = next((p.strip() for p in raw.strip().split(",") if p.strip()), "")
-    if tok.isdigit():
+        raw = src.get(_TARGET_DEVICES_K) or src.get(_ORIG_CVD_K) or ""
+    tok = raw.split(",", 1)[0].strip()
+    if tok.isascii() and tok.isdigit():
         return int(tok)
-    if tok.startswith(("GPU-", "MIG-")):
+    if tok.startswith(("GPU-", "MIG-")) and tok not in _BARE_UUID_PREFIXES:
         return tok
     return 0
 
@@ -185,61 +186,66 @@ def _enumerate_gpu_uuids() -> tuple[dict[int, str], list[str]]:
     return by_idx, all_uuids
 
 
-def _cvd_hides_all_gpus(cvd: str | None) -> bool:
-    if cvd is None:
-        return False
-    s = cvd.strip()
-    if not s:
-        return True
-    first = next((p.strip() for p in s.split(",") if p.strip()), "")
-    return not first or first.startswith("-") or first.lower() == "nodevfiles"
+def _parse_cvd(raw: str | None) -> tuple[bool, list[str], list[str]]:
+    """Parse `CUDA_VISIBLE_DEVICES` per CUDA spec: halt at the first invalid/out-of-range/ambiguous token.
 
-
-def _resolve_cvd_uuids(cvd: str) -> list[str]:
-    toks: list[str] = []
-    for part in cvd.split(","):
+    Returns `(is_restricted, valid_tokens, resolved_uuids)`.
+    """
+    if raw is None:
+        return False, [], []
+    if not raw.strip():
+        return True, [], []
+    enumerated = False
+    by_idx: dict[int, str] = {}
+    all_uuids: list[str] = []
+    valid_toks: list[str] = []
+    resolved: list[str] = []
+    for part in raw.split(","):
         tok = part.strip()
         if not tok:
-            continue
-        if tok.startswith("-"):
             break
-        toks.append(tok)
-    if not toks:
-        return []
-    by_idx, all_uuids = _enumerate_gpu_uuids()
-    resolved: list[str] = []
-    for tok in toks:
-        val: str | None = None
-        if tok.isdigit():
-            val = by_idx.get(int(tok))
-        elif tok.startswith(("GPU-", "MIG-")):
-            if tok in all_uuids:
+        is_idx = tok.isascii() and tok.isdigit()
+        is_uuid = tok.startswith(("GPU-", "MIG-")) and tok not in _BARE_UUID_PREFIXES
+        if not (is_idx or is_uuid):
+            break
+        if not enumerated:
+            by_idx, all_uuids = _enumerate_gpu_uuids()
+            enumerated = True
+        if by_idx or all_uuids:
+            val: str | None = None
+            if is_idx:
+                val = by_idx.get(int(tok))
+            elif tok in all_uuids:
                 val = tok
             else:
                 matches = [u for u in all_uuids if u.startswith(tok)]
-                val = matches[0] if len(matches) == 1 else tok
-        if val and val not in resolved:
-            resolved.append(val)
-    return resolved
+                if len(matches) == 1:
+                    val = matches[0]
+            if val is None:
+                break
+            valid_toks.append(tok)
+            if val not in resolved:
+                resolved.append(val)
+        else:
+            valid_toks.append(tok)
+    return True, valid_toks, resolved
+
+
+def _cvd_hides_all_gpus(cvd: str | None) -> bool:
+    is_restricted, valid_toks, _ = _parse_cvd(cvd)
+    return is_restricted and not valid_toks
+
+
+def _resolve_cvd_uuids(cvd: str) -> list[str]:
+    return _parse_cvd(cvd)[2]
 
 
 def _resolve_target_gpus(env: Mapping[str, str]) -> tuple[str, str, list[str], str]:
     """Return `(scope_tag, norm_cvd, resolved_uuids, daemon_cvd)` for caller's GPU selection."""
-    raw = env.get("CUDA_VISIBLE_DEVICES")
-    if raw is None or not raw.strip():
+    is_restricted, valid_toks, resolved_uuids = _parse_cvd(env.get("CUDA_VISIBLE_DEVICES"))
+    if not is_restricted or not valid_toks:
         return "", "", [], ""
-    toks: list[str] = []
-    for part in raw.split(","):
-        tok = part.strip()
-        if not tok:
-            continue
-        if tok.startswith("-"):
-            break
-        toks.append(tok)
-    if not toks:
-        return "", "", [], ""
-    norm_cvd = ",".join(toks)
-    resolved_uuids = _resolve_cvd_uuids(norm_cvd)
+    norm_cvd = ",".join(valid_toks)
     daemon_cvd = ",".join(resolved_uuids) if resolved_uuids else norm_cvd
     scope_tag = f"gpu-{hashlib.sha256(daemon_cvd.encode('utf-8')).hexdigest()[:12]}"
     return scope_tag, norm_cvd, resolved_uuids, daemon_cvd
@@ -533,18 +539,31 @@ def reap_leaked_mps_servers(
     return sorted(reaped)
 
 
-def _supports_mps_v3(ctrl: str) -> bool:
-    if os.environ.get("HYDRA3_MPS_PROTOCOL", "").strip() == "2":
-        return False
+def _binary_supports_mps_v3(ctrl: str) -> bool:
     if ctrl not in _V3_SUPPORT_CACHE:
         _, out = _run_out([ctrl, "--help"], timeout=5.0)
         _V3_SUPPORT_CACHE[ctrl] = "--protocol" in out
     return _V3_SUPPORT_CACHE[ctrl]
 
 
+def _supports_mps_v3(ctrl: str) -> bool:
+    if os.environ.get("HYDRA3_MPS_PROTOCOL", "").strip() == "2":
+        return False
+    return _binary_supports_mps_v3(ctrl)
+
+
+def _proto_matches_requested(proto: int) -> bool:
+    req = os.environ.get("HYDRA3_MPS_PROTOCOL", "").strip()
+    if req == "2":
+        return proto == 2
+    if req == "3":
+        return proto == 3
+    return True
+
+
 def _mps_ctrl_cmd(ctrl: str, proto: int = 2) -> list[str]:
     """Return `[ctrl, '-p', str(proto)]` only when MPS v3 protocol selection is supported."""
-    if _supports_mps_v3(ctrl):
+    if _binary_supports_mps_v3(ctrl):
         return [ctrl, "-p", str(proto)]
     return [ctrl]
 
@@ -646,7 +665,11 @@ def _resolve_ctrl_pipe_and_proto(pipe_dir: str | None) -> tuple[str, int]:
             ncp = os.path.normpath(cp) if cp else ""
             if ncp and (norm in (ncp, os.path.normpath(cli)) or norm.startswith(ncp + os.sep)):
                 return cp, _infer_proto_and_unit(anc, st, cp)[0]
-    return norm, (3 if os.environ.get(_PROTO_K, "").strip() == "3" else 2)
+    if os.environ.get(_PROTO_K, "").strip() == "3":
+        ctrl = shutil.which("nvidia-cuda-mps-control")
+        if ctrl and _binary_supports_mps_v3(ctrl):
+            return norm, 3
+    return norm, 2
 
 
 def _collect_tree_and_pgid_pids(root_pid: int) -> set[int]:
@@ -697,7 +720,7 @@ def _parse_v3_client_pids(csv_text: str) -> set[int]:
 
 
 def _list_active_mps_clients(ctrl: str, ctrl_pipe: str, proto: int) -> tuple[set[int], list[int]]:
-    if proto == 3:
+    if proto == 3 and _binary_supports_mps_v3(ctrl):
         env3 = _mps_ctrl_env(ctrl_pipe, 3)
         rc, out = _run_out([ctrl, "-p", "3", "client", "list", "--all", "--format=csv"], env=env3)
         if rc == 0:
@@ -725,7 +748,7 @@ def mps_terminate_client_tree(root_pid: int, pipe_dir: str | None = None) -> lis
     if not matched:
         return []
     terminated: list[int] = []
-    if proto == 3 and not srvs:
+    if proto == 3 and not srvs and _binary_supports_mps_v3(ctrl):
         env3 = _mps_ctrl_env(ctrl_pipe, 3)
         for pid in matched:
             if _run_q([ctrl, "-p", "3", "client", "terminate", str(pid)], env=env3) == 0:
@@ -791,7 +814,7 @@ def _launch_mps_daemon(
     }
     if proto == 3:
         base_env[_PROTO_K] = "3"
-    elif _supports_mps_v3(ctrl):
+    elif _binary_supports_mps_v3(ctrl):
         base_env[_PROTO_K] = "2"
     for k in ("PATH", "LD_LIBRARY_PATH"):
         if k in os.environ:
@@ -824,7 +847,7 @@ def _launch_mps_daemon(
         if _run_q(cmd) == 0:
             return True, unit_name
     proc_env = {**os.environ, **base_env}
-    if proto == 2 and not _supports_mps_v3(ctrl):
+    if proto == 2 and not _binary_supports_mps_v3(ctrl):
         proc_env.pop(_PROTO_K, None)
     if not daemon_cvd:
         proc_env.pop("CUDA_VISIBLE_DEVICES", None)
@@ -848,7 +871,7 @@ def _mps_is_healthy(ctrl: str, ctrl_pipe: str, client_pipe: str, proto: int) -> 
         return False
     env = _mps_ctrl_env(ctrl_pipe, proto)
     if proto == 3:
-        if not client_pipe or not os.path.isdir(client_pipe):
+        if not _binary_supports_mps_v3(ctrl) or not client_pipe or not os.path.isdir(client_pipe):
             return False
         rc, out = _run_out([ctrl, "-p", "3", "server", "get", _SERVER_NAME, "status"], env=env)
         val = out.strip().splitlines()[-1].split(":")[-1].strip().upper() if out.strip() else ""
@@ -871,7 +894,7 @@ def _stop_persistent_mps_locked(root: str, ctrl: str | None, *, default_unit: st
     proto, unit = _infer_proto_and_unit(root, st, ctrl_pipe, default_unit=default_unit)
     if ctrl and os.path.isdir(ctrl_pipe):
         env = _mps_ctrl_env(ctrl_pipe, proto)
-        if proto == 3:
+        if proto == 3 and _binary_supports_mps_v3(ctrl):
             _run_q([ctrl, "-p", "3", "-q"], env=env)
         else:
             _run_q(_mps_ctrl_cmd(ctrl, 2), env=env, inp=b"quit\n")
@@ -1003,6 +1026,7 @@ def _spawn_idle_reaper(root: str, ttl_s: float) -> None:
             if _run_q([sctl, "--user", "is-active", "--quiet", reaper_unit], timeout=2.0) == 0:
                 return
             _run_q([sctl, "--user", "reset-failed", reaper_unit], timeout=2.0)
+        eflags = ["-E", f"PATH={os.environ['PATH']}"] if "PATH" in os.environ else []
         scmd = [
             srun,
             "--user",
@@ -1011,6 +1035,7 @@ def _spawn_idle_reaper(root: str, ttl_s: float) -> None:
             f"--unit={reaper_unit}",
             "--slice=app.slice",
             "--service-type=simple",
+            *eflags,
             "--",
             *cmd,
         ]
@@ -1088,6 +1113,9 @@ def _ephemeral_mps_session(ctrl: str, pinned_mem_limit_mb: float | None = None) 
     base = ev.get("TMPDIR") or os.path.expanduser("~/tmp")
     os.makedirs(base, exist_ok=True)
     _, norm_cvd, _, daemon_cvd = _resolve_target_gpus(ev)
+    if ev.get("CUDA_VISIBLE_DEVICES") is not None and not norm_cvd:
+        yield
+        return
     with TemporaryDirectory(prefix=_MPS_DIR_PREFIX, dir=base, ignore_cleanup_errors=True) as root:
         with suppress(OSError):
             os.chmod(root, 0o700)
@@ -1144,12 +1172,14 @@ def _ephemeral_mps_session(ctrl: str, pinned_mem_limit_mb: float | None = None) 
         try:
             yield
         finally:
-            with suppress(ValueError, OSError):
-                signal.signal(signal.SIGTERM, prev_sig)
-            atexit.unregister(_stop_mps)
-            _stop_mps()
-            for k, old_v in prev.items():
-                ev.pop(k, None) if old_v is None else ev.__setitem__(k, old_v)
+            try:
+                atexit.unregister(_stop_mps)
+                _stop_mps()
+                for k, old_v in prev.items():
+                    ev.pop(k, None) if old_v is None else ev.__setitem__(k, old_v)
+            finally:
+                with suppress(ValueError, OSError):
+                    signal.signal(signal.SIGTERM, prev_sig)
 
 
 @contextmanager
@@ -1160,12 +1190,11 @@ def mps_session(
     ev = os.environ
     ctrl = shutil.which("nvidia-cuda-mps-control")
     apply_fast_cuda_env(ev)
-    if (
-        not ctrl
-        or ev.get("HYDRA3_NO_MPS") == "1"
-        or ev.get(_PIPE_K)
-        or _cvd_hides_all_gpus(ev.get("CUDA_VISIBLE_DEVICES"))
-    ):
+    if not ctrl or ev.get("HYDRA3_NO_MPS") == "1" or ev.get(_PIPE_K):
+        yield
+        return
+    scope_tag, norm_cvd, resolved_uuids, daemon_cvd = _resolve_target_gpus(ev)
+    if ev.get("CUDA_VISIBLE_DEVICES") is not None and not norm_cvd:
         yield
         return
     reap_leaked_mps_servers()
@@ -1179,7 +1208,6 @@ def mps_session(
             yield
         return
 
-    scope_tag, norm_cvd, resolved_uuids, daemon_cvd = _resolve_target_gpus(ev)
     root = get_persistent_mps_root(scope_tag)
     mps_unit, _ = _default_units_for_root(root)
     leases_dir = os.path.join(root, "leases")
@@ -1204,6 +1232,7 @@ def mps_session(
             proto, _ = _infer_proto_and_unit(root, st, cp, default_unit=mps_unit)
             if (
                 st
+                and _proto_matches_requested(proto)
                 and _state_matches_scope(st, scope_tag, norm_cvd, resolved_uuids)
                 and _mps_is_healthy(ctrl, cp, cli_p, proto)
             ):
@@ -1227,7 +1256,9 @@ def mps_session(
                         cp = str(st.get("ctrl_pipe_dir") or os.path.join(root, "pipe"))
                         cli_p = str(st.get("client_pipe_dir") or cp)
                         proto, _ = _infer_proto_and_unit(root, st, cp, default_unit=mps_unit)
-                        if _mps_is_healthy(ctrl, cp, cli_p, proto):
+                        if _proto_matches_requested(proto) and _mps_is_healthy(
+                            ctrl, cp, cli_p, proto
+                        ):
                             state = st
                             break
                     if _prune_and_count_leases(leases_dir) == 0:
@@ -1273,7 +1304,7 @@ def mps_session(
     ev[_CTRL_PIPE_K] = str(state["ctrl_pipe_dir"])
     if int(str(state.get("protocol", 2))) == 3:
         ev[_PROTO_K] = "3"
-    elif _supports_mps_v3(ctrl):
+    elif _binary_supports_mps_v3(ctrl):
         ev[_PROTO_K] = "2"
     else:
         ev.pop(_PROTO_K, None)
@@ -1304,12 +1335,14 @@ def mps_session(
     try:
         yield
     finally:
-        with suppress(ValueError, OSError):
-            signal.signal(signal.SIGTERM, prev_sig)
-        atexit.unregister(_release_lease)
-        _release_lease()
-        for k, old_v in prev.items():
-            ev.pop(k, None) if old_v is None else ev.__setitem__(k, old_v)
+        try:
+            atexit.unregister(_release_lease)
+            _release_lease()
+            for k, old_v in prev.items():
+                ev.pop(k, None) if old_v is None else ev.__setitem__(k, old_v)
+        finally:
+            with suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sig)
 
 
 if __name__ == "__main__":

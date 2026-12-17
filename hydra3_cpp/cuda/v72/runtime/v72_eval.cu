@@ -1249,6 +1249,12 @@ struct EvalSlotModel {
         }
         const std::string eff_prec = (fp32 && prec_str == "auto") ? std::string("fp32") : prec_str;
         if (type == "v72") {
+            if (eff_prec != "auto" && eff_prec != "bf16") {
+                throw std::invalid_argument(
+                    "run_v72_paired_eval: unsupported v72 precision (only bf16/auto supported): " +
+                    eff_prec
+                );
+            }
             v72_cfg = v72_actor_config_from_name(arch);
             v72 = std::make_unique<V72ModelParams>();
             v72->allocate_and_init(v72_cfg, seed, false);
@@ -1937,6 +1943,10 @@ void write_eval_json(
         emit_dbl_vec("quad_raw_pl120_net", s.quad_raw_pl120_net);
     }
     f << "\n}\n";
+    f.flush();
+    if (!f) {
+        throw std::runtime_error("run_v72_paired_eval: failed to write eval json: " + path);
+    }
 }
 
 void validate_eval_slot_config(
@@ -1952,6 +1962,14 @@ void validate_eval_slot_config(
         );
     }
     if (type == "v72") {
+        if (fp32 || (prec_str != "auto" && prec_str != "bf16")) {
+            const std::string eff_prec =
+                (fp32 && prec_str == "auto") ? std::string("fp32") : prec_str;
+            throw std::invalid_argument(
+                "run_v72_paired_eval: unsupported v72 precision (only bf16/auto supported): " +
+                eff_prec
+            );
+        }
         (void)v72_actor_config_from_name(arch);
     } else if (type == "v71") {
         if (prec_str != "fp32" && prec_str != "tf32" && prec_str != "bf16" && prec_str != "auto") {

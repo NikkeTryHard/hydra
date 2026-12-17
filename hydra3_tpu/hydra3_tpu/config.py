@@ -252,7 +252,7 @@ class V72RlConfig:
     use_muon: bool = True
     opt_mode: str = "auto"  # "auto", "pion", "muon", "adamw", "clean_adamw", "cautious_adamw"
     cautious_adam_mask: bool = False
-    cautious_wd: bool = False
+    cautious_wd: bool | None = None
     skip_actor_value_head: bool = True
     enable_hyperball: bool = False
     hyperball_lr_scale: float = 0.2
@@ -408,7 +408,8 @@ class V72RlConfig:
             object.__setattr__(self, "opt_mode", "adamw")
             object.__setattr__(self, "use_muon", False)
             object.__setattr__(self, "cautious_adam_mask", True)
-            object.__setattr__(self, "cautious_wd", True)
+            if self.cautious_wd is None:
+                object.__setattr__(self, "cautious_wd", True)
         elif mode == "adamw":
             object.__setattr__(self, "opt_mode", "adamw")
             object.__setattr__(self, "use_muon", False)
@@ -417,6 +418,8 @@ class V72RlConfig:
             object.__setattr__(self, "use_muon", True)
         elif mode == "auto":
             object.__setattr__(self, "opt_mode", "auto")
+        if self.cautious_wd is None:
+            object.__setattr__(self, "cautious_wd", False)
 
 
 def build_edge_type_39x39() -> np.ndarray:

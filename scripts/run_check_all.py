@@ -13,11 +13,14 @@ import sys
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
 
 from _affected_tests import (
     TPU_CPU_CORE_TESTS,
+    TPU_CPU_EXT_TESTS,
     TPU_HOST_TEST_BINS,
     _global_trigger_reason,
+    compute_effective_affected_ref,
     detect_changed_files,
     find_repo_root,
     rebuild_rust_bc,
@@ -28,9 +31,17 @@ from _affected_tests import (
     rust_bc_staleness,
 )
 from _mem_guard import ensure_mem_guarded_scope, read_effective_headroom_mib
-from run_gpu_sanitizers import build_jobs as _build_sanitizer_jobs
+from run_gpu_sanitizers import (
+    _cmake_caches_compatible_for_memcheck,
+)
+from run_gpu_sanitizers import (
+    build_jobs as _build_sanitizer_jobs,
+)
 
 TPU_EXT_TARGET = "_mahcu_tpu_ext"
+_TPU_EXT_REQUIRED_TESTS = frozenset(
+    (*TPU_CPU_EXT_TESTS, "hydra3_tpu/tests/test_wave9_vr1_bet12.py")
+)
 _TPU_CPP_SRC_EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl")
 
 
@@ -96,25 +107,8 @@ def _cmake_bool_is_off(cache: dict[str, str] | None, key: str) -> bool:
 
 
 def _memcheck_cache_matches(bdir: str, mc_bdir: str) -> bool:
-    """Return True iff `mc_bdir` CMakeCache matches `bdir` CUDA arch, build type, and ASan mode."""
-    b_cache = _read_cmake_cache(bdir)
-    mc_cache = _read_cmake_cache(mc_bdir)
-    if b_cache is None or mc_cache is None:
-        return False
-    b_type = b_cache.get("CMAKE_BUILD_TYPE", "")
-    mc_type = mc_cache.get("CMAKE_BUILD_TYPE", "")
-    if not b_type or b_type != mc_type:
-        return False
-    if b_cache.get("CMAKE_CUDA_ARCHITECTURES", "") != mc_cache.get("CMAKE_CUDA_ARCHITECTURES", ""):
-        return False
-    if b_cache.get("HYDRA3_CUDA_ARCHS", "") != mc_cache.get("HYDRA3_CUDA_ARCHS", ""):
-        return False
-    if (
-        b_cache.get("HYDRA3_HOST_ASAN", "OFF").upper()
-        != mc_cache.get("HYDRA3_HOST_ASAN", "OFF").upper()
-    ):
-        return False
-    return not _cmake_bool_is_off(mc_cache, "HYDRA3_DEVICE_SANITIZE_MEMCHECK")
+    """Return True iff `mc_bdir` CMakeCache matches `bdir` arch/type/ASan and enables memcheck."""
+    return _cmake_caches_compatible_for_memcheck(bdir, mc_bdir)
 
 
 def _resolve_memcheck_build_dir(bdir: str) -> tuple[str | None, bool]:
@@ -125,6 +119,14 @@ def _resolve_memcheck_build_dir(bdir: str) -> tuple[str | None, bool]:
     if mc_env:
         mc_bdir = os.path.abspath(mc_env)
         if os.path.realpath(mc_bdir) == os.path.realpath(bdir):
+            return None, False
+        if not _memcheck_cache_matches(bdir, mc_bdir):
+            print(
+                f"WARN: [check-all] ignoring incompatible HYDRA3_MEMCHECK_BUILD_DIR={mc_bdir} "
+                f"(CMakeCache mismatch with {bdir} or HYDRA3_DEVICE_SANITIZE_MEMCHECK=OFF)",
+                file=sys.stderr,
+                flush=True,
+            )
             return None, False
         return mc_bdir, True
     cand = os.path.join(os.path.dirname(os.path.abspath(bdir)), "hydra3-san-memcheck")
@@ -162,8 +164,6 @@ def _find_configured_tpu_build_dir(repo: str) -> str | None:
 
 
 def _tpu_cmake_has_target(tpu_bdir: str, target: str) -> bool:
-    if os.path.isdir(os.path.join(tpu_bdir, "CMakeFiles", f"{target}.dir")):
-        return True
     if os.path.isfile(os.path.join(tpu_bdir, "build.ninja")):
         try:
             p = subprocess.run(
@@ -175,7 +175,7 @@ def _tpu_cmake_has_target(tpu_bdir: str, target: str) -> bool:
         except FileNotFoundError:
             return False
         return p.returncode == 0
-    return False
+    return os.path.isdir(os.path.join(tpu_bdir, "CMakeFiles", f"{target}.dir"))
 
 
 def _newest_tpu_cpp_source_mtime_ns(repo: str) -> int:
@@ -414,15 +414,19 @@ def _run_tpu_python_tests(
     t0 = time.monotonic()
     tpu_bdir = built_tpu_bdir or _find_configured_tpu_build_dir(repo)
     ext_dir = _find_mahcu_tpu_ext_dir(repo, preferred_dir=built_tpu_bdir)
-    if require_tpu_host and tpu_bdir is not None:
-        tpu_cache = _read_cmake_cache(tpu_bdir)
-        if _cmake_bool_is_off(tpu_cache, "HYDRA3_TPU_BUILD_PYTHON"):
-            msg = (
-                f"{tpu_bdir} has HYDRA3_TPU_BUILD_PYTHON=OFF; reconfigure with "
-                "-DHYDRA3_TPU_BUILD_PYTHON=ON so _mahcu_tpu_ext stays enabled"
-            )
-            return 2, time.monotonic() - t0, f"ERROR: [check-all] {msg}\n"
-        if _tpu_cmake_has_target(tpu_bdir, TPU_EXT_TARGET) and ext_dir is None:
+    ext_target_configured = bool(
+        tpu_bdir is not None and _tpu_cmake_has_target(tpu_bdir, TPU_EXT_TARGET)
+    )
+    if tpu_bdir is not None:
+        if require_tpu_host:
+            tpu_cache = _read_cmake_cache(tpu_bdir)
+            if _cmake_bool_is_off(tpu_cache, "HYDRA3_TPU_BUILD_PYTHON"):
+                msg = (
+                    f"{tpu_bdir} has HYDRA3_TPU_BUILD_PYTHON=OFF; reconfigure with "
+                    "-DHYDRA3_TPU_BUILD_PYTHON=ON so _mahcu_tpu_ext stays enabled"
+                )
+                return 2, time.monotonic() - t0, f"ERROR: [check-all] {msg}\n"
+        if ext_target_configured and ext_dir is None:
             msg = (
                 f"{TPU_EXT_TARGET} is configured in {tpu_bdir} but missing on disk; "
                 "rebuild build/hydra3-tpu or pass --build"
@@ -441,7 +445,7 @@ def _run_tpu_python_tests(
                     f"{TPU_EXT_TARGET} in {ext_dir} is older than hydra3_tpu/cpp or mahcu "
                     "sources; rebuild build/hydra3-tpu or pass --build"
                 )
-                if require_tpu_host:
+                if require_tpu_host or ext_target_configured:
                     return 2, time.monotonic() - t0, f"ERROR: [check-all] {msg}\n"
                 print(f"WARN: [check-all] {msg}", file=sys.stderr, flush=True)
 
@@ -468,22 +472,34 @@ def _run_tpu_python_tests(
         and os.path.isfile(os.path.join(repo, w9))
     )
     if wants_w9:
-        if has_ext:
-            selected.append(w9)
-        else:
-            print(
-                f"WARN: [check-all] {TPU_EXT_TARGET} not importable by {tpu_py} "
-                f"(ext_dir={ext_dir or 'none'}); skipping {w9} "
-                "(configure/build build/hydra3-tpu with nanobind to run native ext tests)",
-                file=sys.stderr,
-                flush=True,
-            )
+        selected.append(w9)
+
+    skip_notes: list[str] = []
+    if not has_ext:
+        ext_req = [rel for rel in selected if rel in _TPU_EXT_REQUIRED_TESTS]
+        if ext_req:
+            if ext_target_configured:
+                msg = (
+                    f"{TPU_EXT_TARGET} is configured in {tpu_bdir} but not importable by "
+                    f"{tpu_py} (ext_dir={ext_dir or 'none'}); cannot run {', '.join(ext_req)}"
+                )
+                return 2, time.monotonic() - t0, f"ERROR: [check-all] {msg}\n"
+            for rel in ext_req:
+                warn = (
+                    f"WARN: [check-all] {TPU_EXT_TARGET} not importable by {tpu_py} "
+                    f"(ext_dir={ext_dir or 'none'}); skipping {rel} "
+                    "(configure/build build/hydra3-tpu with nanobind to run native ext tests)"
+                )
+                print(warn, file=sys.stderr, flush=True)
+                skip_notes.append(warn)
+            selected = [rel for rel in selected if rel not in _TPU_EXT_REQUIRED_TESTS]
 
     logs: list[str] = [
         (
             f"[tpu-py] interpreter={tpu_py} tests={len(selected)} mext={int(has_ext)} "
             f"ext_dir={ext_dir or 'none'}"
-        )
+        ),
+        *skip_notes,
     ]
     for rel in selected:
         rc, dt_one, out_one = run_captured([tpu_py, os.path.join(repo, rel)], cwd=repo, env=env)
@@ -555,14 +571,14 @@ def _run_tpu_host_tests(
     return 0, time.monotonic() - t0, "\n".join(logs) + "\n"
 
 
-def _prebuild(bdir: str, affected_ref: str | None, build_jobs: int) -> int:
-    """Build required binaries once upfront so Phase-1 static analysis and tests never race Ninja."""
+def _prebuild(bdir: str, affected_ref: str | None, build_jobs: int) -> tuple[int, bool, bool]:
+    """Build required binaries upfront; return `(rc, ran_full, dirty_diff_mismatch)`."""
     if not os.path.isfile(os.path.join(bdir, "build.ninja")):
         print(
             f"ERROR: {bdir}/build.ninja not found (run `pixi run configure` first)",
             file=sys.stderr,
         )
-        return 2
+        return 2, False, False
     repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
     if affected_ref is None:
         changed, _lbl, err = detect_changed_files(repo)
@@ -571,41 +587,59 @@ def _prebuild(bdir: str, affected_ref: str | None, build_jobs: int) -> int:
             if rust_stale:
                 rc_rust = rebuild_rust_bc(repo)
                 if rc_rust != 0:
-                    return rc_rust
-        return subprocess.run(
+                    return rc_rust, True, False
+        rc = subprocess.run(
             ["cmake", "--build", bdir, "-j", str(build_jobs)], check=False
         ).returncode
+        return rc, True, False
 
-    ref = None if affected_ref == "auto" else affected_ref
-    plan = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=True)
+    raw_ref = None if affected_ref == "auto" else affected_ref
+    eff_ref, force_full, drift_reason = compute_effective_affected_ref(repo, bdir, raw_ref)
+    plan = resolve_affected_ctests(
+        repo,
+        bdir,
+        raw_ref if force_full else eff_ref,
+        auto_rebuild_rust=True,
+    )
+    run_all = force_full or plan.run_all
+    plan_reason = drift_reason if (force_full and not plan.run_all) else plan.reason
     print(
         f"[check-all] affected ({plan.diff_label}, {len(plan.changed_files)} changed): "
-        f"{plan.reason}",
+        f"{plan_reason}",
         flush=True,
     )
-    if plan.run_all:
-        return subprocess.run(
+    if run_all:
+        rc = subprocess.run(
             ["cmake", "--build", bdir, "-j", str(build_jobs)], check=False
         ).returncode
+        return rc, True, plan.dirty_diff_mismatch
     targets = sorted(plan.affected_bins)
     if not targets:
-        return 0
+        return 0, False, plan.dirty_diff_mismatch
     rc = subprocess.run(
         ["ninja", "-C", bdir, "-j", str(build_jobs), *targets], check=False
     ).returncode
     if rc != 0:
-        return rc
-    plan2 = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=False)
+        return rc, False, plan.dirty_diff_mismatch
+    plan2 = resolve_affected_ctests(
+        repo,
+        bdir,
+        eff_ref,
+        auto_rebuild_rust=False,
+        allow_comment_only_skip=not plan.dirty_diff_mismatch,
+    )
     if plan2.run_all:
-        return subprocess.run(
+        rc = subprocess.run(
             ["cmake", "--build", bdir, "-j", str(build_jobs)], check=False
         ).returncode
+        return rc, True, plan.dirty_diff_mismatch or plan2.dirty_diff_mismatch
     extra_bins = sorted(plan2.affected_bins - plan.affected_bins)
     if extra_bins:
-        return subprocess.run(
+        rc = subprocess.run(
             ["ninja", "-C", bdir, "-j", str(build_jobs), *extra_bins], check=False
         ).returncode
-    return 0
+        return rc, False, plan.dirty_diff_mismatch or plan2.dirty_diff_mismatch
+    return 0, False, plan.dirty_diff_mismatch or plan2.dirty_diff_mismatch
 
 
 def _memcheck_gpu_bins(bdir: str, assets_dir: str, full: bool) -> list[str]:
@@ -639,8 +673,13 @@ def _prebuild_memcheck(
         ).returncode
 
     repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
-    ref = None if affected_ref == "auto" else affected_ref
-    plan = resolve_affected_binaries(repo, mc_bdir, mc_bins, ref, auto_rebuild_rust=False)
+    raw_ref = None if affected_ref == "auto" else affected_ref
+    mc_eff_ref, mc_force_full, _mc_reason = compute_effective_affected_ref(repo, mc_bdir, raw_ref)
+    if mc_force_full:
+        return subprocess.run(
+            ["ninja", "-C", mc_bdir, "-j", str(build_jobs), *mc_bins], check=False
+        ).returncode
+    plan = resolve_affected_binaries(repo, mc_bdir, mc_bins, mc_eff_ref, auto_rebuild_rust=False)
     targets = mc_bins if plan.run_all else sorted(plan.affected_bins)
     if not targets:
         print(
@@ -654,7 +693,14 @@ def _prebuild_memcheck(
     if rc != 0:
         return rc
     if not plan.run_all:
-        plan2 = resolve_affected_binaries(repo, mc_bdir, mc_bins, ref, auto_rebuild_rust=False)
+        plan2 = resolve_affected_binaries(
+            repo,
+            mc_bdir,
+            mc_bins,
+            mc_eff_ref,
+            auto_rebuild_rust=False,
+            allow_comment_only_skip=not plan.dirty_diff_mismatch,
+        )
         extra = mc_bins if plan2.run_all else sorted(plan2.affected_bins - plan.affected_bins)
         if extra:
             return subprocess.run(
@@ -667,23 +713,23 @@ def _prewarm_ctest_discovery(bdir: str) -> None:
     """Run `ctest -N` once serially so PRE_TEST `*_tests.cmake` writes never race Phase 1."""
     if not os.path.isfile(os.path.join(bdir, "CTestTestfile.cmake")):
         return
+    ctest_bin = shutil.which("ctest")
+    if not ctest_bin:
+        return
     lock_path = os.path.join(bdir, ".ctest_discovery.lock")
-    try:
-        with open(lock_path, "a+", encoding="utf-8") as lock_f:
+    with ExitStack() as stack:
+        try:
+            lock_f = stack.enter_context(open(lock_path, "a+", encoding="utf-8"))
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            stack.close()
+        with suppress(OSError):
             subprocess.run(
-                ["ctest", "--test-dir", bdir, "-N"],
+                [ctest_bin, "--test-dir", bdir, "-N"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
-    except OSError:
-        subprocess.run(
-            ["ctest", "--test-dir", bdir, "-N"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
 
 
 def _resolve_non_ctest_scope(
@@ -695,14 +741,17 @@ def _resolve_non_ctest_scope(
     if affected_ref is None:
         return True, TPU_CPU_CORE_TESTS, TPU_HOST_TEST_BINS
     ref = None if affected_ref == "auto" else affected_ref
-    changed, _lbl, err = detect_changed_files(repo, ref)
+    eff_ref, force_full, _drift_reason = compute_effective_affected_ref(repo, bdir, ref)
+    if force_full:
+        return True, tuple(sorted((*TPU_CPU_CORE_TESTS, *TPU_CPU_EXT_TESTS))), TPU_HOST_TEST_BINS
+    changed, _lbl, err = detect_changed_files(repo, eff_ref)
     if err:
         return True, TPU_CPU_CORE_TESTS, TPU_HOST_TEST_BINS
     if any(_global_trigger_reason(rel) is not None for rel in changed):
         run_scripts, tpu_py_tests, _ = resolve_affected_non_ctest(changed, run_all=True)
         return run_scripts, tpu_py_tests, resolve_affected_tpu_host_bins(changed, run_all=True)
     if os.path.isfile(os.path.join(bdir, "build.ninja")):
-        plan = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=False)
+        plan = resolve_affected_ctests(repo, bdir, eff_ref, auto_rebuild_rust=False)
         return plan.affected_script_tests, plan.affected_tpu_tests, plan.affected_tpu_host_bins
     run_scripts, tpu_py_tests, _ = resolve_affected_non_ctest(changed)
     return run_scripts, tpu_py_tests, resolve_affected_tpu_host_bins(changed)
@@ -762,6 +811,24 @@ def main() -> int:
     ).lower() in ("1", "true", "yes")
 
     t0 = time.monotonic()
+    raw_affected_ref = None if (affected_ref is None or affected_ref == "auto") else affected_ref
+    force_full_affected = False
+    eff_affected_ref: str | None = affected_ref
+    if affected_ref is not None:
+        eff_ref, force_full_affected, drift_reason = compute_effective_affected_ref(
+            repo, bdir, raw_affected_ref
+        )
+        if force_full_affected:
+            print(
+                f"[check-all] affected fail-safe -> full suite ({drift_reason})",
+                flush=True,
+            )
+            eff_affected_ref = None
+        elif eff_ref is not None:
+            eff_affected_ref = eff_ref
+        else:
+            eff_affected_ref = "auto"
+
     run_scripts, tpu_py_tests, tpu_host_bins = _resolve_non_ctest_scope(repo, bdir, affected_ref)
 
     if a.tpu_only:
@@ -815,12 +882,18 @@ def main() -> int:
     mc_bdir, mc_is_explicit = _resolve_memcheck_build_dir(bdir)
     built_tpu_bdir = None
     built_tpu_targets = frozenset()
+    dirty_diff_mismatch = False
     if a.build:
         print("[check-all] Phase 0: build targets", flush=True)
-        rc_build = _prebuild(bdir, affected_ref, build_jobs)
+        rc_build, prebuild_ran_full, dirty_diff_mismatch = _prebuild(
+            bdir, eff_affected_ref, build_jobs
+        )
         report("build", rc_build, time.monotonic() - t0)
         if rc_build != 0:
             return rc_build
+        if affected_ref is not None and prebuild_ran_full:
+            force_full_affected = True
+            eff_affected_ref = None
         if mc_bdir is not None:
             t_mc = time.monotonic()
             mc_kind = "explicit HYDRA3_MEMCHECK_BUILD_DIR" if mc_is_explicit else "auto-detected"
@@ -833,7 +906,7 @@ def main() -> int:
                 mc_bdir,
                 a.assets_dir,
                 full=a.full,
-                affected_ref=affected_ref,
+                affected_ref=None if force_full_affected else eff_affected_ref,
                 build_jobs=build_jobs,
             )
             report("memcheck-build", rc_mc, time.monotonic() - t_mc)
@@ -853,11 +926,15 @@ def main() -> int:
             if rc_tpu_b != 0:
                 return rc_tpu_b
 
-    _prewarm_ctest_discovery(bdir)
-
     aff_flags: list[str] = []
-    if affected_ref is not None:
-        aff_flags = ["--affected"] if affected_ref == "auto" else ["--affected", affected_ref]
+    if affected_ref is not None and not force_full_affected:
+        if eff_affected_ref is None or eff_affected_ref == "auto":
+            aff_flags = ["--affected"]
+        else:
+            aff_flags = ["--affected", eff_affected_ref]
+    child_env = (
+        {**os.environ, "HYDRA3_AFFECTED_NO_COMMENT_SKIP": "1"} if dirty_diff_mismatch else None
+    )
     static_cmd = [
         "cmake",
         "--build",
@@ -887,9 +964,6 @@ def main() -> int:
 
     print("[check-all] Phase 1: static analysis || test-fast || script/TPU CPU suites", flush=True)
     with ThreadPoolExecutor(max_workers=5) as pool:
-        f_static = pool.submit(run_captured, static_cmd)
-        f_fast = pool.submit(run_captured, fast_cmd)
-        f_scripts = pool.submit(_run_script_tests, repo) if run_scripts else None
         f_tpu_py = (
             pool.submit(
                 _run_tpu_python_tests,
@@ -917,11 +991,26 @@ def main() -> int:
             if tpu_host_bins
             else None
         )
-
-        rc_fast, dt_fast, out_fast = f_fast.result()
-        report("test-fast", rc_fast, dt_fast)
-        rc_static, dt_static, out_static = f_static.result()
-        report("static-analysis", rc_static, dt_static)
+        if a.build:
+            _prewarm_ctest_discovery(bdir)
+            f_static = pool.submit(run_captured, static_cmd)
+            f_fast = pool.submit(run_captured, fast_cmd, env=child_env)
+            f_scripts = pool.submit(_run_script_tests, repo) if run_scripts else None
+            rc_fast, dt_fast, out_fast = f_fast.result()
+            report("test-fast", rc_fast, dt_fast)
+            rc_static, dt_static, out_static = f_static.result()
+            report("static-analysis", rc_static, dt_static)
+        else:
+            # Without Phase-0 --build, static_cmd may trigger RERUN_CMAKE; finish it before
+            # prewarming CTest discovery so PRE_TEST *_tests.cmake writes never race Phase 1.
+            f_static = pool.submit(run_captured, static_cmd)
+            rc_static, dt_static, out_static = f_static.result()
+            report("static-analysis", rc_static, dt_static)
+            _prewarm_ctest_discovery(bdir)
+            f_fast = pool.submit(run_captured, fast_cmd, env=child_env)
+            f_scripts = pool.submit(_run_script_tests, repo) if run_scripts else None
+            rc_fast, dt_fast, out_fast = f_fast.result()
+            report("test-fast", rc_fast, dt_fast)
         rc_scripts, dt_scripts, out_scripts = (
             f_scripts.result() if f_scripts is not None else (0, 0.0, "")
         )
@@ -940,7 +1029,7 @@ def main() -> int:
 
     print("[check-all] Phase 2: GPU compute-sanitizer gate", flush=True)
     t_san = time.monotonic()
-    rc_san = subprocess.run(san_cmd, check=False).returncode
+    rc_san = subprocess.run(san_cmd, env=child_env, check=False).returncode
     dt_san = time.monotonic() - t_san
     report("gpu-sanitizers", rc_san, dt_san)
 

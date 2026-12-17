@@ -36,6 +36,7 @@ os.environ.setdefault(
 os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
 os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1")
 os.environ.setdefault("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all")
+os.environ.setdefault("JAX_COMPILATION_CACHE_MAX_SIZE", "4294967296")
 
 import math
 import sys
@@ -2148,6 +2149,12 @@ def test_12_prelaunch_resume_wd_crn_alerts_and_cli() -> None:
         cfg_caut.use_muon is False
         and cfg_caut.cautious_adam_mask is True
         and cfg_caut.cautious_wd is True
+    )
+    cfg_caut_no_wd = V72RlConfig(opt_mode="cautious_adamw", cautious_wd=False)
+    assert (
+        cfg_caut_no_wd.use_muon is False
+        and cfg_caut_no_wd.cautious_adam_mask is True
+        and cfg_caut_no_wd.cautious_wd is False
     )
 
     old_argv = sys.argv

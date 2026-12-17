@@ -7908,10 +7908,13 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 logf.flush();
             }
         };
-        const bool preempted = (g_v72_preempt_requested != 0);
+        bool preempted = (g_v72_preempt_requested != 0);
         const bool periodic_save = (cfg.save_every > 0 && (gen % cfg.save_every) == 0);
         if (periodic_save || preempted) {
             save_rl_checkpoints(gen);
+        }
+        if (!preempted && g_v72_preempt_requested != 0) {
+            preempted = true;
         }
         if (preempted) {
             emit_preempt_flush(gen);

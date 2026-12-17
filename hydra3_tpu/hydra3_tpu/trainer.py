@@ -1413,6 +1413,7 @@ class Hydra3TpuTrainer:
         self._actor_eval_ema: ParamsDict | None = None
         # Optional periodic NashPG KL-reference snapshot (used only when ref_reset_every > 0)
         self._actor_kl_ref: ParamsDict | None = None
+        self._last_kl_ref_gen: int = 0
         # VR-2 21x21 Correlation-Cholesky AIVAT + Opening-Deal Reshuffle (0 bytes when disabled!)
         self._use_vr2: bool = bool(rl_cfg.aivat_in_rl)
         self._use_imag_deal: bool = bool(rl_cfg.aivat_in_rl and rl_cfg.imag_deal_m > 0)
@@ -1690,6 +1691,7 @@ class Hydra3TpuTrainer:
             "ema_crn_inited": bool(self._ema_crn_inited),
             "cohort_cur_opp_slot": [int(x) for x in self._cohort_cur_opp_slot],
             "league_mid_hanchan_scrambles": int(self._league_mid_hanchan_scrambles),
+            "last_kl_ref_gen": int(self._last_kl_ref_gen),
         }
         if self._vr2_estimator is not None:
             out.update(self._vr2_estimator.export_state())
@@ -1728,6 +1730,7 @@ class Hydra3TpuTrainer:
         ):
             self._cohort_cur_opp_slot = [int(x) for x in data["cohort_cur_opp_slot"]]
         self._league_mid_hanchan_scrambles = int(data.get("league_mid_hanchan_scrambles", 0))
+        self._last_kl_ref_gen = int(data.get("last_kl_ref_gen", 0))
         if self._vr2_estimator is not None:
             self._vr2_estimator.restore_state(data)
 
@@ -8472,7 +8475,11 @@ class Hydra3TpuTrainer:
         # and sync kl_ref from actor_ema every ref_reset_every gens when ref_reset_every > 0.
         update_actor_ema = bool(actor_stepped)
         sync_kl_ref = bool(
-            actor_stepped and (rl_cfg.ref_reset_every <= 0 or (gen % rl_cfg.ref_reset_every) == 0)
+            actor_stepped
+            and (
+                rl_cfg.ref_reset_every <= 0
+                or (gen - self._last_kl_ref_gen) >= rl_cfg.ref_reset_every
+            )
         )
         if sync_kl_ref:
             self._actor_ema_ro_cache = None
@@ -8572,6 +8579,7 @@ class Hydra3TpuTrainer:
             if sync_kl_ref:
                 if rl_cfg.ref_reset_every > 0:
                     self._actor_kl_ref = jax.tree.map(jnp.copy, actor_ema)
+                    self._last_kl_ref_gen = int(gen)
                     kl_ref_next = self._actor_kl_ref
                 else:
                     kl_ref_next = actor_ema

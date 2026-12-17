@@ -66,36 +66,38 @@ def read_cgroup_memory_peak_mb() -> int | None:
     return None
 
 
+_BARE_UUID_PREFIXES = frozenset({"GPU-", "MIG-", "MIG-GPU-"})
+
+
 def _resolve_gpu_selector(device_index: int | str | None = None) -> int | str:
     """Normalize explicit index/UUID or resolve first GPU from `CUDA_VISIBLE_DEVICES`."""
     if device_index is None:
         raw = os.environ.get("CUDA_VISIBLE_DEVICES")
         if raw is None:
             raw = (
-                os.environ.get("HYDRA3_MPS_ORIG_CUDA_VISIBLE_DEVICES")
-                or os.environ.get("HYDRA3_MPS_TARGET_DEVICES")
+                os.environ.get("HYDRA3_MPS_TARGET_DEVICES")
+                or os.environ.get("HYDRA3_MPS_ORIG_CUDA_VISIBLE_DEVICES")
                 or ""
             )
-        tok = next((p.strip() for p in raw.strip().split(",") if p.strip()), "")
-        if tok.isdigit():
-            return int(tok)
-        if tok.startswith(("GPU-", "MIG-")):
-            return tok
-        return 0
-    if isinstance(device_index, int):
+    elif isinstance(device_index, int):
         return max(0, device_index)
-    tok = device_index.strip()
+    else:
+        raw = device_index
+    # Per CUDA spec, halt at the first token rather than skipping past leading empty/invalid entries.
+    tok = raw.split(",", 1)[0].strip()
     if not tok:
         return 0
-    if tok.isdigit():
+    if tok.isascii() and tok.isdigit():
         return int(tok)
-    return tok
+    if tok.startswith(("GPU-", "MIG-")) and tok not in _BARE_UUID_PREFIXES:
+        return tok
+    return 0
 
 
 class NvmlMonitor:
     """Direct `ctypes` NVML + `/proc` per-pgid VRAM/RAM monitor with `nvidia-smi` fallback."""
 
-    def __init__(self, device_index: int | str | None = 0) -> None:
+    def __init__(self, device_index: int | str | None = None) -> None:
         self._idx: int | str = _resolve_gpu_selector(device_index)
         self._lib: Any = None
         self._dev: _VP | None = None
@@ -119,6 +121,8 @@ class NvmlMonitor:
         self.close()
 
     def _lookup_uuid_prefix(self, lib: Any, prefix: str, dev: _VP) -> int:
+        if not prefix or prefix in _BARE_UUID_PREFIXES:
+            return -1
         cnt = _U32(0)
         lib.nvmlDeviceGetCount_v2.argtypes = [ct.POINTER(_U32)]
         lib.nvmlDeviceGetCount_v2.restype = ct.c_int
@@ -126,18 +130,51 @@ class NvmlMonitor:
         lib.nvmlDeviceGetUUID.restype = ct.c_int
         if lib.nvmlDeviceGetCount_v2(ct.byref(cnt)) != NVML_SUCCESS:
             return -1
+        is_mig = prefix.startswith("MIG-")
+        has_mig_api = (
+            is_mig
+            and hasattr(lib, "nvmlDeviceGetMaxMigDeviceCount")
+            and hasattr(lib, "nvmlDeviceGetMigDeviceHandleByIndex")
+        )
+        if has_mig_api:
+            lib.nvmlDeviceGetMaxMigDeviceCount.argtypes = [_VP, ct.POINTER(_U32)]
+            lib.nvmlDeviceGetMaxMigDeviceCount.restype = ct.c_int
+            lib.nvmlDeviceGetMigDeviceHandleByIndex.argtypes = [_VP, _U32, ct.POINTER(_VP)]
+            lib.nvmlDeviceGetMigDeviceHandleByIndex.restype = ct.c_int
+        matches: list[tuple[int, str]] = []
         for i in range(int(cnt.value)):
             cand = _VP()
             if lib.nvmlDeviceGetHandleByIndex_v2(i, ct.byref(cand)) != NVML_SUCCESS:
                 continue
-            buf = ct.create_string_buffer(96)
-            if lib.nvmlDeviceGetUUID(cand, buf, len(buf)) == NVML_SUCCESS:
-                full = buf.value.decode("utf-8", errors="replace")
-                if full.startswith(prefix):
-                    dev.value = cand.value
-                    self._idx = full
-                    return NVML_SUCCESS
-        return -1
+            if is_mig:
+                if not has_mig_api:
+                    continue
+                max_mig = _U32(0)
+                if lib.nvmlDeviceGetMaxMigDeviceCount(cand, ct.byref(max_mig)) != NVML_SUCCESS:
+                    continue
+                for mi in range(int(max_mig.value)):
+                    mig_dev = _VP()
+                    if (
+                        lib.nvmlDeviceGetMigDeviceHandleByIndex(cand, mi, ct.byref(mig_dev))
+                        != NVML_SUCCESS
+                    ):
+                        continue
+                    buf = ct.create_string_buffer(96)
+                    if lib.nvmlDeviceGetUUID(mig_dev, buf, len(buf)) == NVML_SUCCESS:
+                        full = buf.value.decode("utf-8", errors="replace")
+                        if full.startswith(prefix):
+                            matches.append((int(mig_dev.value or 0), full))
+            else:
+                buf = ct.create_string_buffer(96)
+                if lib.nvmlDeviceGetUUID(cand, buf, len(buf)) == NVML_SUCCESS:
+                    full = buf.value.decode("utf-8", errors="replace")
+                    if full.startswith(prefix):
+                        matches.append((int(cand.value or 0), full))
+        if len(matches) != 1:
+            return -1
+        dev.value = matches[0][0]
+        self._idx = matches[0][1]
+        return NVML_SUCCESS
 
     def _ensure_nvml(self) -> bool:
         with self._lock:

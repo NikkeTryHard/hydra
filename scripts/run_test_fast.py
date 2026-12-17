@@ -20,7 +20,12 @@ import time
 import xml.etree.ElementTree as ET
 from contextlib import suppress
 
-from _affected_tests import build_ctest_regex, find_repo_root, resolve_affected_ctests
+from _affected_tests import (
+    build_ctest_regex,
+    compute_effective_affected_ref,
+    find_repo_root,
+    resolve_affected_ctests,
+)
 from _gpu_sched import CompletedJob, format_resource_hog_summary, read_cgroup_memory_peak_mb
 from _mem_guard import ensure_mem_guarded_scope
 from _mps import apply_fast_cuda_env, mps_session, mps_terminate_client_tree
@@ -183,16 +188,31 @@ def _terminate_proc_group(
             if proc.poll() is not None and not _pgid_has_live_procs(pgid):
                 return
             time.sleep(0.05)
-    if proc.poll() is None or _pgid_has_live_procs(pgid):
-        if use_mps:
+
+    def _force_kill_and_reap() -> None:
+        if proc.poll() is None or _pgid_has_live_procs(pgid):
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pgid, signal.SIGKILL)
+            with suppress(OSError):
+                proc.kill()
+        with suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait(timeout=5.0)
+
+    prev_mask: set[int] | None = None
+    sigs = {signal.SIGINT, signal.SIGTERM}
+    with suppress(AttributeError, ValueError, OSError):
+        prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+    try:
+        if (proc.poll() is None or _pgid_has_live_procs(pgid)) and use_mps:
             with suppress(OSError, ValueError):
                 mps_terminate_client_tree(pgid)
-        with suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(pgid, signal.SIGKILL)
-        with suppress(OSError):
-            proc.kill()
-    with suppress(OSError, subprocess.TimeoutExpired):
-        proc.wait(timeout=5.0)
+    finally:
+        try:
+            _force_kill_and_reap()
+        finally:
+            if prev_mask is not None:
+                with suppress(AttributeError, ValueError, OSError):
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
 
 
 def _run_ctest_in_group(cmd: list[str], *, cwd: str) -> int:
@@ -208,7 +228,7 @@ def _run_ctest_in_group(cmd: list[str], *, cwd: str) -> int:
             use_mps = bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"))
             _terminate_proc_group(proc, use_mps=use_mps)
             raise
-        if rc < 0 and _pgid_has_live_procs(proc.pid):
+        if _pgid_has_live_procs(proc.pid):
             use_mps = bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"))
             _terminate_proc_group(proc, use_mps=use_mps, grace_s=0.5)
         return rc
@@ -249,35 +269,42 @@ def main() -> int:
     ctest_extra = list(extra)
     if affected_ref is not None:
         repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
+        raw_ref = None if affected_ref == "auto" else affected_ref
+        eff_ref, force_full, drift_reason = compute_effective_affected_ref(repo, bdir, raw_ref)
         plan = resolve_affected_ctests(
             repo,
             bdir,
-            None if affected_ref == "auto" else affected_ref,
+            raw_ref if force_full else eff_ref,
             auto_rebuild_rust=args.build,
         )
+        run_all = force_full or plan.run_all
+        plan_reason = drift_reason if (force_full and not plan.run_all) else plan.reason
         print(
             f"[test-fast] affected ({plan.diff_label}, {len(plan.changed_files)} changed): "
-            f"{plan.reason}",
+            f"{plan_reason}",
             flush=True,
         )
         if args.build:
-            targets = None if plan.run_all else sorted(plan.affected_bins)
+            targets = None if run_all else sorted(plan.affected_bins)
             rc = _build_targets(bdir, targets, args.jobs)
             if rc != 0:
                 return rc
-            if not plan.run_all and targets:
-                # Re-resolve after Ninja refreshes .ninja_deps in case an edited header added includes.
+            if not run_all and targets:
+                # Re-resolve using pre-build eff_ref so Ninja overwriting build_info_gen.cpp
+                # to HEAD never drops unbuilt commits while still picking up new header deps.
                 plan2 = resolve_affected_ctests(
                     repo,
                     bdir,
-                    None if affected_ref == "auto" else affected_ref,
+                    eff_ref,
                     auto_rebuild_rust=False,
+                    allow_comment_only_skip=not plan.dirty_diff_mismatch,
                 )
                 if plan2.run_all:
                     rc = _build_targets(bdir, None, args.jobs)
                     if rc != 0:
                         return rc
                     plan = plan2
+                    run_all = True
                 else:
                     extra_bins = sorted(plan2.affected_bins - plan.affected_bins)
                     if extra_bins:
@@ -285,7 +312,7 @@ def main() -> int:
                         if rc != 0:
                             return rc
                     plan = plan2
-        if not plan.run_all:
+        if not run_all:
             ctest_extra, user_rx = _extract_user_regex(ctest_extra)
             selected = list(plan.affected_ctests)
             if user_rx is not None:

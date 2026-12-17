@@ -51,6 +51,7 @@ from dataclasses import dataclass
 from functools import cache
 
 from _affected_tests import (
+    compute_effective_affected_ref,
     detect_changed_files,
     find_repo_root,
     rebuild_rust_bc,
@@ -133,6 +134,7 @@ _RUNNER_CONTROL_ENV_KEYS = frozenset(
         "HYDRA3_RACECHECK_SYNC_LIMIT",
         "HYDRA3_RACECHECK_LAUNCH_COUNT",
         "HYDRA3_RACECHECK_MAHCU",
+        "HYDRA3_RACECHECK_MPS",
         "HYDRA3_MEM_GUARD_ACTIVE",
         "HYDRA3_IN_MEM_GUARD",
         "HYDRA3_NO_MEM_GUARD",
@@ -427,19 +429,20 @@ def _read_cmake_cache(bdir: str) -> dict[str, str]:
 
 
 def _cmake_caches_compatible_for_memcheck(bdir: str, mc_bdir: str) -> bool:
-    """Return True iff both build dirs have matching CMakeCache arch, build type, and ASan flags."""
+    """Return True iff both build dirs match arch/build type/ASan and enable device memcheck."""
     c1, c2 = _read_cmake_cache(bdir), _read_cmake_cache(mc_bdir)
     if not c1 or not c2:
         return False
-    return all(
-        c1.get(k, "") == c2.get(k, "")
-        for k in (
-            "CMAKE_BUILD_TYPE",
-            "HYDRA3_CUDA_ARCHS",
-            "CMAKE_CUDA_ARCHITECTURES",
-            "HYDRA3_HOST_ASAN",
-        )
-    )
+    for k in ("CMAKE_BUILD_TYPE", "HYDRA3_CUDA_ARCHS", "CMAKE_CUDA_ARCHITECTURES"):
+        v1, v2 = c1.get(k, ""), c2.get(k, "")
+        if not v1 or v1 != v2:
+            return False
+    if "HYDRA3_HOST_ASAN" not in c1 or "HYDRA3_HOST_ASAN" not in c2:
+        return False
+    if c1["HYDRA3_HOST_ASAN"].upper() != c2["HYDRA3_HOST_ASAN"].upper():
+        return False
+    mc_san = c2.get("HYDRA3_DEVICE_SANITIZE_MEMCHECK", "").strip().upper()
+    return mc_san not in ("", "OFF", "0", "FALSE", "NO")
 
 
 def _targets_hopper(caps: SanCaps, bdir: str = "") -> bool:
@@ -869,7 +872,7 @@ def expand_shards(
             if narrowed:
                 nset = set(narrowed)
                 matched = [c for c in cases if c in nset]
-                if matched:
+                if matched and nset.issubset(matched):
                     cases = matched
                     is_narrowed = True
         if disable_sharding or not job.is_gtest or len(cases) <= 1:
@@ -1176,14 +1179,30 @@ def _build_san_cmd(
     return [san, *port_flags, *COMMON, *extra_common, *tflags, shard.exe, *shard.args]
 
 
-def _kill_proc_group(proc: subprocess.Popen[str], *, use_mps: bool = False) -> None:
-    if use_mps:
-        with suppress(OSError, ValueError):
-            mps_terminate_client_tree(proc.pid)
-    with suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    with suppress(OSError):
-        proc.kill()
+def _kill_proc_group(
+    proc: subprocess.Popen[str], *, use_mps: bool = False, reap_timeout_s: float = 0.0
+) -> None:
+    prev_mask: set[int] | None = None
+    sigs = {signal.SIGINT, signal.SIGTERM}
+    with suppress(AttributeError, ValueError, OSError):
+        prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+    try:
+        if use_mps:
+            with suppress(OSError, ValueError):
+                mps_terminate_client_tree(proc.pid)
+    finally:
+        try:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with suppress(OSError):
+                proc.kill()
+            if reap_timeout_s > 0.0:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=reap_timeout_s)
+        finally:
+            if prev_mask is not None:
+                with suppress(AttributeError, ValueError, OSError):
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
 
 
 def run_shard(
@@ -1393,9 +1412,11 @@ def _ambient_hydra_env() -> tuple[tuple[str, str], ...]:
         "HYDRA3_CUBLAS_FAST_PROBE": os.environ.get("HYDRA3_CUBLAS_FAST_PROBE", "1"),
     }
     for k, v in os.environ.items():
-        if (k.startswith("HYDRA3_") and k not in _RUNNER_CONTROL_ENV_KEYS) or k.startswith(
-            "NV_COMPUTE_SANITIZER_"
-        ):
+        if (
+            k.startswith("HYDRA3_")
+            and not k.startswith("HYDRA3_MPS_")
+            and k not in _RUNNER_CONTROL_ENV_KEYS
+        ) or k.startswith("NV_COMPUTE_SANITIZER_"):
             items[k] = v
     return tuple(sorted(items.items()))
 
@@ -1639,11 +1660,8 @@ def _run_phase(
         return
     pending.sort(key=lambda sh: (-sh.est_dt, sh.label))
     t0 = time.monotonic()
-    print(
-        f"[compute-sanitizer] phase {phase_name}: {len(pending)} shards "
-        f"(workers={max_workers}, mps={int(use_mps)})",
-        flush=True,
-    )
+    req_mps = use_mps and (os.environ.get("HYDRA3_NO_MPS", "").strip() != "1")
+    mps_active = False
     cond = threading.Condition()
     proc_lock = threading.Lock()
     cancel_ev = threading.Event()
@@ -1660,9 +1678,7 @@ def _run_phase(
     tot_vram_mb, init_free_vram_mb, _ = nvml_mon.poll_once()
     vram_reserve_mb = 1280
     vram_known_mb = max(init_free_vram_mb, tot_vram_mb)
-    mps_cap_mb = (
-        max(3072, min(9216, vram_known_mb - 1536)) if (use_mps and vram_known_mb > 0) else 0
-    )
+    mps_cap_mb = 0
 
     def _shard_res_key(sh: ShardJob) -> str:
         return f"{sh.tool}:{sh.label}"
@@ -1701,12 +1717,34 @@ def _run_phase(
             exclusive_probe=def_vram >= 5632,
         )
 
-    def kill_all_active() -> None:
+    def kill_all_active(*, mps_live: bool = False) -> None:
         cancel_ev.set()
-        with proc_lock:
-            procs = list(active_procs)
-        for p in procs:
-            _kill_proc_group(p, use_mps=use_mps)
+        prev_mask: set[int] | None = None
+        sigs = {signal.SIGINT, signal.SIGTERM}
+        with suppress(AttributeError, ValueError, OSError):
+            prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+        deferred_exc: BaseException | None = None
+        try:
+            with proc_lock:
+                procs = list(active_procs)
+            for p in procs:
+                try:
+                    _kill_proc_group(p, use_mps=mps_live, reap_timeout_s=5.0)
+                except BaseException as exc:  # noqa: BLE001
+                    if deferred_exc is None:
+                        deferred_exc = exc
+                    with suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(p.pid, signal.SIGKILL)
+                    with suppress(OSError):
+                        p.kill()
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        p.wait(timeout=5.0)
+        finally:
+            if prev_mask is not None:
+                with suppress(AttributeError, ValueError, OSError):
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+        if deferred_exc is not None:
+            raise deferred_exc
 
     def record_pass(
         sh: ShardJob,
@@ -1767,11 +1805,11 @@ def _run_phase(
                 rc_sync_limit,
                 eff_timeout,
                 show_backtrace=False,
-                disable_mps=not use_mps,
+                disable_mps=not mps_active,
                 active_procs=active_procs,
                 proc_lock=proc_lock,
                 nvml_mon=nvml_mon,
-                mps_mem_limit_mb=mps_cap_mb if (use_mps and mps_cap_mb > 0) else None,
+                mps_mem_limit_mb=mps_cap_mb if (mps_active and mps_cap_mb > 0) else None,
                 full=full,
                 include_cutlass=include_cutlass,
                 on_spawn=_on_spawn,
@@ -1819,7 +1857,7 @@ def _run_phase(
                     )
                 else:
                     can_waive, _ = _can_waive_mps_flake(
-                        sh, rc, out, use_mps=use_mps, had_san_err=had_san_err
+                        sh, rc, out, use_mps=mps_active, had_san_err=had_san_err
                     )
                     diagnostic_only = not can_waive
                     retry_queue.append((sh, rc, dt, out, had_san_err))
@@ -1855,84 +1893,108 @@ def _run_phase(
                 else:
                     print(f"[FAIL exc] {name}", file=sys.stderr, flush=True)
 
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    sigterm_installed = False
+    with suppress(ValueError, OSError):
+        signal.signal(signal.SIGTERM, lambda s, _f: (_ for _ in ()).throw(SystemExit(128 + s)))
+        sigterm_installed = True
+
     try:
-        phase_ctx = mps_session() if use_mps else nullcontext()
-        with phase_ctx, ThreadPoolExecutor(max_workers=max_workers) as pool:
+        phase_ctx = mps_session() if req_mps else nullcontext()
+        with phase_ctx:
+            mps_active = req_mps and bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"))
+            mps_cap_mb = (
+                max(3072, min(9216, vram_known_mb - 1536))
+                if (mps_active and vram_known_mb > 0)
+                else 0
+            )
+            print(
+                f"[compute-sanitizer] phase {phase_name}: {len(pending)} shards "
+                f"(workers={max_workers}, mps={int(mps_active)})",
+                flush=True,
+            )
             try:
-                with cond:
-                    while pending or inflight > 0:
-                        launched = False
-                        while free_slots and pending:
-                            if nvml_mon.last_free_vram_mb is not None:
-                                live_free_vram = nvml_mon.last_free_vram_mb
-                            elif tot_vram_mb > 0:
-                                live_free_vram = init_free_vram_mb
-                            else:
-                                live_free_vram = 8192
-                            live_ram_hd = read_effective_headroom_mib(reserve_mib)
-                            running_list = list(running_map.values())
-                            for rj in running_list:
-                                if rj.pgid > 0:
-                                    rj.cur_ram_mb, rj.cur_vram_mb = nvml_mon.job_usage_mb(rj.pgid)
-                            cand_ests = [_shard_estimate(sh) for sh in pending]
-                            ram_floor_eff = max(1024, headroom_floor_mb)
-                            pick_idx = pick_admissible_index(
-                                cand_ests,
-                                live_free_vram,
-                                live_ram_hd,
-                                running_list,
-                                vram_reserve_mb=vram_reserve_mb,
-                                ram_floor_mb=ram_floor_eff,
-                                max_cold_gpu=max_workers,
-                            )
-                            if inflight == 0 and (
-                                pick_idx is None
-                                or live_free_vram < max(2048, vram_reserve_mb)
-                                or live_ram_hd < ram_floor_eff
-                            ):
-                                if not warned_low_headroom:
-                                    warned_low_headroom = True
-                                    print(
-                                        f"[compute-sanitizer] WARNING: phase {phase_name} low "
-                                        f"headroom (free_vram={live_free_vram}MiB, "
-                                        f"ram_hd={live_ram_hd}MiB); admitting solo head "
-                                        f"{cand_ests[0].label} to prevent deadlock",
-                                        file=sys.stderr,
-                                        flush=True,
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    try:
+                        with cond:
+                            while pending or inflight > 0:
+                                launched = False
+                                while free_slots and pending:
+                                    if nvml_mon.last_free_vram_mb is not None:
+                                        live_free_vram = nvml_mon.last_free_vram_mb
+                                    elif tot_vram_mb > 0:
+                                        live_free_vram = init_free_vram_mb
+                                    else:
+                                        live_free_vram = 8192
+                                    live_ram_hd = read_effective_headroom_mib(reserve_mib)
+                                    running_list = list(running_map.values())
+                                    for rj in running_list:
+                                        if rj.pgid > 0:
+                                            rj.cur_ram_mb, rj.cur_vram_mb = nvml_mon.job_usage_mb(
+                                                rj.pgid
+                                            )
+                                    cand_ests = [_shard_estimate(sh) for sh in pending]
+                                    ram_floor_eff = max(1024, headroom_floor_mb)
+                                    pick_idx = pick_admissible_index(
+                                        cand_ests,
+                                        live_free_vram,
+                                        live_ram_hd,
+                                        running_list,
+                                        vram_reserve_mb=vram_reserve_mb,
+                                        ram_floor_mb=ram_floor_eff,
+                                        max_cold_gpu=max_workers,
                                     )
-                                if pick_idx is None:
-                                    pick_idx = 0
-                            if pick_idx is None:
-                                break
-                            sh = pending.pop(pick_idx)
-                            est = cand_ests[pick_idx]
-                            slot_id = free_slots.pop()
-                            inflight += 1
-                            running_map[slot_id] = RunningJob(
-                                label=est.label,
-                                est_dt=est.est_dt,
-                                est_ram_mb=est.est_ram_mb,
-                                est_vram_mb=est.est_vram_mb,
-                                start_t=time.monotonic(),
-                                state=est.state,
-                                exclusive_probe=est.exclusive_probe,
-                                pgid=0,
-                            )
-                            solo_map[slot_id] = len(running_map) == 1
-                            if len(running_map) > 1:
-                                for k in solo_map:
-                                    solo_map[k] = False
-                            launched = True
-                            pool.submit(worker, slot_id, sh, est)
-                        if not pending and inflight == 0:
-                            break
-                        if not launched:
-                            cond.wait(timeout=1.5)
-            except BaseException:
-                # Children run in separate process groups (start_new_session=True), so SIGINT
-                # only interrupts the main thread; explicitly reap active sanitizer groups first.
-                kill_all_active()
-                raise
+                                    if inflight == 0 and (
+                                        pick_idx is None
+                                        or live_free_vram < max(2048, vram_reserve_mb)
+                                        or live_ram_hd < ram_floor_eff
+                                    ):
+                                        if not warned_low_headroom:
+                                            warned_low_headroom = True
+                                            print(
+                                                f"[compute-sanitizer] WARNING: phase {phase_name} low "
+                                                f"headroom (free_vram={live_free_vram}MiB, "
+                                                f"ram_hd={live_ram_hd}MiB); admitting solo head "
+                                                f"{cand_ests[0].label} to prevent deadlock",
+                                                file=sys.stderr,
+                                                flush=True,
+                                            )
+                                        if pick_idx is None:
+                                            pick_idx = 0
+                                    if pick_idx is None:
+                                        break
+                                    sh = pending.pop(pick_idx)
+                                    est = cand_ests[pick_idx]
+                                    slot_id = free_slots.pop()
+                                    inflight += 1
+                                    running_map[slot_id] = RunningJob(
+                                        label=est.label,
+                                        est_dt=est.est_dt,
+                                        est_ram_mb=est.est_ram_mb,
+                                        est_vram_mb=est.est_vram_mb,
+                                        start_t=time.monotonic(),
+                                        state=est.state,
+                                        exclusive_probe=est.exclusive_probe,
+                                        pgid=0,
+                                    )
+                                    solo_map[slot_id] = len(running_map) == 1
+                                    if len(running_map) > 1:
+                                        for k in solo_map:
+                                            solo_map[k] = False
+                                    launched = True
+                                    pool.submit(worker, slot_id, sh, est)
+                                if not pending and inflight == 0:
+                                    break
+                                if not launched:
+                                    cond.wait(timeout=1.5)
+                    except BaseException:
+                        # Children run in separate process groups (start_new_session=True), so SIGINT/SIGTERM
+                        # only interrupts the main thread; explicitly reap active sanitizer groups first.
+                        kill_all_active(mps_live=mps_active)
+                        raise
+            finally:
+                if cancel_ev.is_set():
+                    kill_all_active(mps_live=mps_active)
 
         # Serial non-MPS verification & full backtrace capture for any failed shard.
         # Parallel stdout/stderr is ALWAYS preserved; serial retries NEVER write persistent cache
@@ -1940,94 +2002,104 @@ def _run_phase(
         # from a signal/crash (rc1 < 0 or rc1 >= 128), printed a GTest [  FAILED  ] assertion,
         # failed a non-GTest binary without an explicit MPS init/transport marker (or with any
         # MISMATCH/FAIL/ERROR token), or reported any compute-sanitizer finding.
-        for sh, rc1, dt1, out1, had_san_err in retry_queue:
-            retry_timeout = _effective_shard_timeout(sh, shard_timeout_s)
-            sh2, rc2, dt2, out2, peak_ram2, peak_vram2 = run_shard(
-                0,
-                sh,
-                san,
-                caps,
-                rc_w,
-                rc_launch_count,
-                rc_sync_limit,
-                retry_timeout,
-                show_backtrace=True,
-                disable_mps=True,
-                active_procs=active_procs,
-                proc_lock=proc_lock,
-                nvml_mon=nvml_mon,
-                full=full,
-                include_cutlass=include_cutlass,
-            )
-            name2 = f"{sh2.tool}:{sh2.label}"
-            had_san_err2 = _has_sanitizer_error(out2)
-            can_waive_mps_flake, reasons = _can_waive_mps_flake(
-                sh2, rc1, out1, use_mps=use_mps, had_san_err=had_san_err
-            )
-            if rc2 == 0 and not had_san_err2 and can_waive_mps_flake:
-                flaky_serial_ok.append(name2)
-                if out1.strip():
+        try:
+            for sh, rc1, dt1, out1, had_san_err in retry_queue:
+                retry_timeout = _effective_shard_timeout(sh, shard_timeout_s)
+                sh2, rc2, dt2, out2, peak_ram2, peak_vram2 = run_shard(
+                    0,
+                    sh,
+                    san,
+                    caps,
+                    rc_w,
+                    rc_launch_count,
+                    rc_sync_limit,
+                    retry_timeout,
+                    show_backtrace=True,
+                    disable_mps=True,
+                    active_procs=active_procs,
+                    proc_lock=proc_lock,
+                    nvml_mon=nvml_mon,
+                    full=full,
+                    include_cutlass=include_cutlass,
+                    cancel_ev=cancel_ev,
+                )
+                name2 = f"{sh2.tool}:{sh2.label}"
+                had_san_err2 = _has_sanitizer_error(out2)
+                can_waive_mps_flake, reasons = _can_waive_mps_flake(
+                    sh2, rc1, out1, use_mps=mps_active, had_san_err=had_san_err
+                )
+                if rc2 == 0 and not had_san_err2 and can_waive_mps_flake:
+                    flaky_serial_ok.append(name2)
+                    if out1.strip():
+                        print(
+                            f"=== BEGIN PARALLEL FAILURE LOG (serial retry passed; NOT cached): "
+                            f"{name2} (parallel exit={rc1}, {dt1:.1f}s) ===\n"
+                            f"{out1.rstrip()}\n"
+                            f"=== END PARALLEL FAILURE LOG: {name2} ===",
+                            file=sys.stderr,
+                        )
+                    skip_tag = "; skipped" if _has_gtest_skip(out2) else ""
+                    record_pass(
+                        sh2,
+                        f"{name2} [flaky-serial-ok{skip_tag}; uncached]",
+                        dt2,
+                        write_cache=False,
+                        ram_mb=peak_ram2,
+                        vram_mb=peak_vram2,
+                        solo=True,
+                    )
+                elif rc2 == 0 and not had_san_err2:
+                    reason_tag = "+".join(reasons) or "unwaivable"
+                    failed.append(f"{name2}[flaky-{reason_tag}]")
                     print(
-                        f"=== BEGIN PARALLEL FAILURE LOG (serial retry passed; NOT cached): "
-                        f"{name2} (parallel exit={rc1}, {dt1:.1f}s) ===\n"
+                        f"=== BEGIN PARALLEL FAILURE LOG (non-deterministic {reason_tag}; "
+                        f"serial retry exited 0): {name2} (parallel exit={rc1}, {dt1:.1f}s) ===\n"
                         f"{out1.rstrip()}\n"
                         f"=== END PARALLEL FAILURE LOG: {name2} ===",
                         file=sys.stderr,
                     )
-                skip_tag = "; skipped" if _has_gtest_skip(out2) else ""
-                record_pass(
-                    sh2,
-                    f"{name2} [flaky-serial-ok{skip_tag}; uncached]",
-                    dt2,
-                    write_cache=False,
-                    ram_mb=peak_ram2,
-                    vram_mb=peak_vram2,
-                    solo=True,
-                )
-            elif rc2 == 0 and not had_san_err2:
-                reason_tag = "+".join(reasons) or "unwaivable"
-                failed.append(f"{name2}[flaky-{reason_tag}]")
-                print(
-                    f"=== BEGIN PARALLEL FAILURE LOG (non-deterministic {reason_tag}; "
-                    f"serial retry exited 0): {name2} (parallel exit={rc1}, {dt1:.1f}s) ===\n"
-                    f"{out1.rstrip()}\n"
-                    f"=== END PARALLEL FAILURE LOG: {name2} ===",
-                    file=sys.stderr,
-                )
-                print(
-                    f"[FAIL-FLAKY {dt2:.1f}s] {name2} "
-                    f"(parallel exit={rc1} [{reason_tag}]; serial retry exited 0 — "
-                    "NOT cached, failing gate)",
-                    file=sys.stderr,
-                    flush=True,
-                )
-            else:
-                failed.append(name2)
-                if out1.strip() and out1.strip() != out2.strip():
                     print(
-                        f"=== BEGIN PARALLEL LOG: {name2} (exit={rc1}, {dt1:.1f}s) ===\n"
-                        f"{out1.rstrip()}\n=== END PARALLEL LOG: {name2} ===",
+                        f"[FAIL-FLAKY {dt2:.1f}s] {name2} "
+                        f"(parallel exit={rc1} [{reason_tag}]; serial retry exited 0 — "
+                        "NOT cached, failing gate)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    failed.append(name2)
+                    if out1.strip() and out1.strip() != out2.strip():
+                        print(
+                            f"=== BEGIN PARALLEL LOG: {name2} (exit={rc1}, {dt1:.1f}s) ===\n"
+                            f"{out1.rstrip()}\n=== END PARALLEL LOG: {name2} ===",
+                            file=sys.stderr,
+                        )
+                    print(
+                        f"=== BEGIN SERIAL LOG: {name2} (exit={rc2}, {dt2:.1f}s) ===\n"
+                        f"{out2.rstrip()}\n=== END SERIAL LOG: {name2} ===",
                         file=sys.stderr,
                     )
-                print(
-                    f"=== BEGIN SERIAL LOG: {name2} (exit={rc2}, {dt2:.1f}s) ===\n"
-                    f"{out2.rstrip()}\n=== END SERIAL LOG: {name2} ===",
-                    file=sys.stderr,
-                )
-                san_note = ", sanitizer-error-on-rc0" if (rc2 == 0 and had_san_err2) else ""
-                print(
-                    f"[FAIL {dt2:.1f}s] {name2} (exit={rc2}, parallel_exit={rc1}{san_note})",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                    san_note = ", sanitizer-error-on-rc0" if (rc2 == 0 and had_san_err2) else ""
+                    print(
+                        f"[FAIL {dt2:.1f}s] {name2} (exit={rc2}, parallel_exit={rc1}{san_note})",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        except BaseException:
+            kill_all_active(mps_live=False)
+            raise
     finally:
-        kill_all_active()
-        nvml_mon.close()
-        with suppress(OSError):
-            save_timings(timings_path, timings)
-        if res_db is not None:
+        try:
+            kill_all_active(mps_live=False)
+            nvml_mon.close()
             with suppress(OSError):
-                res_db.save()
+                save_timings(timings_path, timings)
+            if res_db is not None:
+                with suppress(OSError):
+                    res_db.save()
+        finally:
+            if sigterm_installed:
+                with suppress(ValueError, OSError):
+                    signal.signal(signal.SIGTERM, prev_sigterm)
     print(
         f"[compute-sanitizer] phase {phase_name} done in {time.monotonic() - t0:.1f}s", flush=True
     )
@@ -2054,12 +2126,12 @@ _NINJA_BENIGN_LINE_RE = re.compile(
     r"(?:"
     r"^ninja:\s*(?:Entering directory|no work to do)"
     r"|\bRe-checking globbed directories\b"
-    r"|\bRe-running CMake\b"
     r"|\.build_info_always\b"
     r"|\bChecking Hydra3 build provenance\b"
     r")",
     re.IGNORECASE,
 )
+_NINJA_VERIFY_GLOBS_RE = re.compile(r"[ \t]+(?:[^\s$]|\$.)*cmake\.verify_globs\b")
 
 
 def _ninja_has_pending_work(bdir: str, rel_bins: list[str]) -> bool:
@@ -2104,7 +2176,7 @@ def _ninja_has_pending_work(bdir: str, rel_bins: list[str]) -> bool:
                     continue
                 if ln.startswith("build build.ninja") and "RERUN_CMAKE" in ln:
                     has_build_ninja_rule = True
-                    out_lines.append(re.sub(r"\s+\S*cmake\.verify_globs\b", "", ln))
+                    out_lines.append(_NINJA_VERIFY_GLOBS_RE.sub("", ln))
                     continue
                 out_lines.append(ln)
             with tempfile.NamedTemporaryFile(
@@ -2295,36 +2367,42 @@ def main() -> int:
     affected_bins: frozenset[str] | None = None
     affected_gtest_filters: dict[str, tuple[str, ...]] = {}
     if affected_ref is not None:
+        raw_ref = None if affected_ref == "auto" else affected_ref
+        eff_ref, force_full, drift_reason = compute_effective_affected_ref(repo, bdir, raw_ref)
         plan = resolve_affected_binaries(
             repo,
             bdir,
             all_rel_bins,
-            None if affected_ref == "auto" else affected_ref,
+            raw_ref if force_full else eff_ref,
             auto_rebuild_rust=a.build,
         )
+        run_all = force_full or plan.run_all
+        plan_reason = drift_reason if (force_full and not plan.run_all) else plan.reason
         print(
             f"[compute-sanitizer] affected ({plan.diff_label}, {len(plan.changed_files)} changed): "
-            f"{plan.reason}",
+            f"{plan_reason}",
             flush=True,
         )
         if a.build:
-            to_build = all_rel_bins if plan.run_all else sorted(plan.affected_bins)
+            to_build = all_rel_bins if run_all else sorted(plan.affected_bins)
             rc = _build_ninja_bins(bdir, to_build, cpus)
             if rc != 0:
                 return rc
-            if not plan.run_all and to_build:
+            if not run_all and to_build:
                 plan2 = resolve_affected_binaries(
                     repo,
                     bdir,
                     all_rel_bins,
-                    None if affected_ref == "auto" else affected_ref,
+                    eff_ref,
                     auto_rebuild_rust=False,
+                    allow_comment_only_skip=not plan.dirty_diff_mismatch,
                 )
                 if plan2.run_all:
                     rc = _build_ninja_bins(bdir, all_rel_bins, cpus)
                     if rc != 0:
                         return rc
                     plan = plan2
+                    run_all = True
                 else:
                     extra_bins = sorted(plan2.affected_bins - plan.affected_bins)
                     if extra_bins:
@@ -2332,7 +2410,7 @@ def main() -> int:
                         if rc != 0:
                             return rc
                     plan = plan2
-        if not plan.run_all:
+        if not run_all:
             if not plan.affected_bins:
                 print(
                     "[compute-sanitizer] 0 GPU sanitizer binaries affected by diff — skipping cleanly.",
@@ -2544,7 +2622,13 @@ def main() -> int:
     light_pending = [s for s in pending_shards if s.tool != "racecheck"]
     rc_pending = [s for s in pending_shards if s.tool == "racecheck"]
     uncached_cases = total_cases - cached_cases
-    rc_use_mps = os.environ.get("HYDRA3_RACECHECK_MPS", "").strip().lower() in ("1", "true", "yes")
+    no_mps = os.environ.get("HYDRA3_NO_MPS", "").strip() == "1"
+    light_use_mps = not no_mps
+    rc_use_mps = (not no_mps) and os.environ.get("HYDRA3_RACECHECK_MPS", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
 
     t0 = time.monotonic()
     mc_mode = f"cuCatch({mc_bdir})" if mc_bdir else "binary(stream-races=no)"
@@ -2580,6 +2664,7 @@ def main() -> int:
         failed,
         flaky_serial_ok,
         completed_timings,
+        use_mps=light_use_mps,
         res_db=res_db,
         completed_jobs=completed_jobs,
         full=a.full,

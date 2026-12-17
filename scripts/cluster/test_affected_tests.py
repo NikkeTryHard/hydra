@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import ctypes as ct
 import fcntl
+import hashlib
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
+import time
+import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +33,7 @@ from _affected_tests import (  # noqa: E402
     _scan_directive,
     _tokenize_cpp23,
     build_ctest_regex,
+    compute_effective_affected_ref,
     detect_changed_files,
     is_comment_or_ws_only_cpp_diff,
     is_rust_bc_source,
@@ -807,13 +815,14 @@ def test_resolve_affected_ctests_not_built_zero_spill_and_other_guards(
     }
 
 
-def _write_build_info_gen(bdir: Path, sha: str, *, dirty: bool = False) -> None:
+def _write_build_info_gen(bdir: Path, sha: str, *, dirty: bool = False, diff_sha: str = "") -> None:
     gen = bdir / "generated" / "build_info_gen.cpp"
     gen.parent.mkdir(parents=True, exist_ok=True)
     gen.write_text(
         "namespace hydra3::detail {\n"
         "namespace {\n"
         f'const char kGitShaBuf[64] = "{sha}";\n'
+        f'const char kGitDiffSha256Buf[80] = "{diff_sha}";\n'
         "}\n"
         f"extern const bool kGitDirty = {'true' if dirty else 'false'};\n"
         "}\n",
@@ -1091,8 +1100,9 @@ def test_p2_06_gpu_sched_global_trigger_and_check_all_guards(monkeypatch, tmp_pa
     def _raise_fnf(*_a, **_kw):
         raise FileNotFoundError("ninja")
 
-    monkeypatch.setattr("run_check_all.subprocess.run", _raise_fnf)
-    assert _tpu_cmake_has_target(str(b_std), "_mahcu_tpu_ext") is False
+    with monkeypatch.context() as mp:
+        mp.setattr("run_check_all.subprocess.run", _raise_fnf)
+        assert _tpu_cmake_has_target(str(b_std), "_mahcu_tpu_ext") is False
 
     # P1-HAR-08: HYDRA3_TPU_BUILD_PYTHON=OFF or stale _mahcu_tpu_ext fails closed under require_tpu_host.
     tpu_bdir = tmp_path / "build" / "hydra3-tpu"
@@ -1125,3 +1135,1019 @@ def test_p2_06_gpu_sched_global_trigger_and_check_all_guards(monkeypatch, tmp_pa
         built_tpu_bdir=str(tpu_bdir),
     )
     assert rc_stale == 2 and "older than" in out_stale
+
+
+def _setup_p1_03_mock_repo(tmp_path: Path) -> tuple[Path, Path, str, str, str, str, str, str]:
+    """Create a mini Git repo + mock Ninja/CTest build dir for P1-03 `--build --affected` tests."""
+    test_rel = "hydra3_cpp/tests/gtest_demo.cu"
+    _init_git_repo(
+        tmp_path,
+        {".gitignore": "build/\nmahcu/assets/\n", test_rel: _SAMPLE_GTEST_CU, "README.md": "v1\n"},
+    )
+    sha1 = _git(tmp_path, "rev-parse", "HEAD").strip()
+
+    # Commit 2 modifies CaseBeta.
+    (tmp_path / test_rel).write_text(
+        _SAMPLE_GTEST_CU.replace("EXPECT_EQ(y, 6);", "EXPECT_EQ(y, 99);"),
+        encoding="utf-8",
+    )
+    _git(tmp_path, "add", test_rel)
+    _git(tmp_path, "commit", "-q", "-m", "break CaseBeta")
+    sha2 = _git(tmp_path, "rev-parse", "HEAD").strip()
+
+    bdir = tmp_path / "build" / "hydra3"
+    bin_rel = "hydra3_cpp/hydra3_gtest_demo"
+    (bdir / "hydra3_cpp").mkdir(parents=True, exist_ok=True)
+    (bdir / "build.ninja").write_text("# mock\n", encoding="utf-8")
+    (bdir / "ctest_resources.json").write_text("{}", encoding="utf-8")
+    bin_path = bdir / bin_rel
+    bin_path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    bin_path.chmod(0o755)
+    deps_txt = f"obj/gtest_demo.cu.o: #deps 1, deps mtime 1 (VALID)\n    {tmp_path / test_rel}\n\n"
+    graph_txt = (
+        "digraph ninja {\n"
+        '"0x1" [label="obj/gtest_demo.cu.o"]\n'
+        f'"0x2" [label="{bin_rel}"]\n'
+        '"0x1" -> "0x2"\n'
+        "}\n"
+    )
+    ctest_payload = (
+        '{"tests": ['
+        f'{{"name": "demo.DemoSuite.CaseAlpha", "command": ["{bin_path}", "--gtest_filter=DemoSuite.CaseAlpha"]}},'
+        f'{{"name": "demo.DemoSuite.CaseBeta", "command": ["{bin_path}", "--gtest_filter=DemoSuite.CaseBeta"]}}'
+        "]}"
+    )
+    return (
+        tmp_path,
+        bdir,
+        sha1,
+        sha2,
+        test_rel,
+        bin_rel,
+        deps_txt,
+        graph_txt + "|||" + ctest_payload,
+    )
+
+
+def test_p1_03_build_affected_survives_build_info_gen_overwrite_all_4_scenarios(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import run_check_all
+    import run_gpu_sanitizers
+    import run_test_fast
+
+    repo, bdir, sha1, sha2, test_rel, bin_rel, deps_txt, packed = _setup_p1_03_mock_repo(tmp_path)
+    graph_txt, ctest_payload = packed.split("|||", 1)
+    assets_dir = repo / "mahcu" / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    real_run = subprocess.run
+
+    def fake_affected_run(cmd, *args, **kwargs):
+        if cmd[:1] == ["ninja"] and "-t" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=(deps_txt if "deps" in cmd else graph_txt), stderr=""
+            )
+        if cmd[:2] == ["ctest", "--show-only=json-v1"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=ctest_payload, stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("_affected_tests.subprocess.run", fake_affected_run)
+    monkeypatch.setattr(run_test_fast, "ensure_mem_guarded_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(run_test_fast, "find_repo_root", lambda _p: str(repo))
+
+    @contextmanager
+    def _noop_mps():
+        yield
+
+    monkeypatch.setattr(run_test_fast, "mps_session", _noop_mps)
+
+    def _run_test_fast_case() -> list[str]:
+        ctest_cmds: list[list[str]] = []
+
+        def fake_build(build_dir: str, targets: list[str] | None, _jobs: int) -> int:
+            # Simulate Ninja running gen_build_info.py and overwriting build_info_gen.cpp to HEAD!
+            cur_head = _git(repo, "rev-parse", "HEAD").strip()
+            _write_build_info_gen(Path(build_dir), cur_head, dirty=False)
+            return 0
+
+        def fake_ctest(cmd: list[str], *, cwd: str) -> int:
+            _ = cwd
+            ctest_cmds.append(list(cmd))
+            return 0
+
+        with monkeypatch.context() as mp:
+            mp.setattr(run_test_fast, "_build_targets", fake_build)
+            mp.setattr(run_test_fast, "_run_ctest_in_group", fake_ctest)
+            mp.setattr(
+                sys,
+                "argv",
+                [
+                    "run_test_fast.py",
+                    str(bdir),
+                    str(bdir / "ctest_resources.json"),
+                    "--build",
+                    "--affected",
+                ],
+            )
+            rc = run_test_fast.main()
+        assert rc == 0
+        assert len(ctest_cmds) == 1
+        return ctest_cmds[0]
+
+    def _run_sanitizers_case() -> tuple[set[str], dict[str, tuple[str, ...]]]:
+        captured_filters: dict[str, tuple[str, ...]] = {}
+        captured_bins: set[str] = set()
+
+        def fake_ninja_build(build_dir: str, rel_bins: list[str], _jobs: int) -> int:
+            _ = rel_bins
+            cur_head = _git(repo, "rev-parse", "HEAD").strip()
+            _write_build_info_gen(Path(build_dir), cur_head, dirty=False)
+            return 0
+
+        fake_bin = str(bdir / bin_rel)
+        fake_job = run_gpu_sanitizers.BaseJob(
+            "memcheck", "hydra3_gtest_demo", fake_bin, ("--gtest_brief=1",), ()
+        )
+
+        def fake_expand(base_jobs, *_a, affected_gtest_filters=None, **_kw):
+            for j in base_jobs:
+                captured_bins.add(os.path.relpath(j.exe, str(bdir)))
+            if affected_gtest_filters:
+                captured_filters.update(affected_gtest_filters)
+            return [], 0, 0
+
+        with monkeypatch.context() as mp:
+            mp.setattr(run_gpu_sanitizers, "ensure_mem_guarded_scope", lambda *_a, **_kw: None)
+            mp.setattr(run_gpu_sanitizers, "find_repo_root", lambda _p: str(repo))
+            mp.setattr(run_gpu_sanitizers, "_build_ninja_bins", fake_ninja_build)
+            mp.setattr(run_gpu_sanitizers, "build_jobs", lambda *_a, **_kw: [fake_job])
+            mp.setattr(run_gpu_sanitizers, "discover_all_cases", lambda _j: {})
+            mp.setattr(run_gpu_sanitizers, "_gpu_vram_mb", lambda: (8192, 8192))
+            mp.setattr(run_gpu_sanitizers, "expand_shards", fake_expand)
+            mp.setattr(run_gpu_sanitizers, "_run_phase", lambda *_a, **_kw: None)
+            mp.setattr(
+                run_gpu_sanitizers,
+                "_probe_san_caps",
+                lambda _s: run_gpu_sanitizers.SanCaps(True, True, True, True, False, (2026, 4)),
+            )
+            mp.setattr(
+                run_gpu_sanitizers,
+                "_san_env_sig",
+                lambda *_a, **_kw: "sig",
+            )
+            mp.setenv("HYDRA3_SANITIZER_BIN", "/bin/true")
+            mp.setenv("HYDRA3_MEMCHECK_BUILD_DIR", "off")
+            mp.setattr(
+                sys,
+                "argv",
+                ["run_gpu_sanitizers.py", str(bdir), str(assets_dir), "--build", "--affected"],
+            )
+            rc = run_gpu_sanitizers.main()
+        assert rc == 0
+        return captured_bins, captured_filters
+
+    # Scenario 1: Dirty README.md over unbuilt C1..C2 (CaseBeta) -> MUST NOT drop CaseBeta.
+    _write_build_info_gen(bdir, sha1)
+    (repo / "README.md").write_text("v1 dirty\n", encoding="utf-8")
+    eff_ref, force_full, _ = compute_effective_affected_ref(str(repo), str(bdir), None)
+    assert eff_ref == sha1 and force_full is False
+    cmd1 = _run_test_fast_case()
+    assert "-R" in cmd1 and "CaseBeta" in cmd1[cmd1.index("-R") + 1]
+
+    _write_build_info_gen(bdir, sha1)
+    san_bins1, san_flt1 = _run_sanitizers_case()
+    assert san_bins1 == {bin_rel}
+    assert san_flt1 == {bin_rel: ("DemoSuite.CaseBeta",)}
+
+    # Scenario 2: Dirty CaseAlpha over unbuilt broken CaseBeta -> MUST include BOTH.
+    _write_build_info_gen(bdir, sha1)
+    (repo / test_rel).write_text(
+        _SAMPLE_GTEST_CU.replace("EXPECT_EQ(y, 6);", "EXPECT_EQ(y, 99);").replace(
+            "EXPECT_EQ(fn(2), 4);", "EXPECT_EQ(fn(2), 4);\n    EXPECT_GT(x, 0);"
+        ),
+        encoding="utf-8",
+    )
+    cmd2 = _run_test_fast_case()
+    rx2 = cmd2[cmd2.index("-R") + 1] if "-R" in cmd2 else ""
+    assert "-R" not in cmd2 or ("CaseAlpha" in rx2 and "CaseBeta" in rx2)
+
+    _write_build_info_gen(bdir, sha1)
+    san_bins2, san_flt2 = _run_sanitizers_case()
+    assert san_bins2 == {bin_rel}
+    assert san_flt2 == {bin_rel: ("DemoSuite.CaseAlpha", "DemoSuite.CaseBeta")}
+
+    # Scenario 3: Clean worktree with 2+ unbuilt commits (C2=CaseBeta, C3=README) -> MUST catch C2.
+    _git(repo, "checkout", "--", test_rel)
+    (repo / "README.md").write_text("v2\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-q", "-m", "docs only C3")
+    _write_build_info_gen(bdir, sha1)
+    eff_clean, force_clean, _ = compute_effective_affected_ref(str(repo), str(bdir), None)
+    assert eff_clean == f"{sha1}..HEAD" and force_clean is False
+    cmd3 = _run_test_fast_case()
+    assert "-R" in cmd3 and "CaseBeta" in cmd3[cmd3.index("-R") + 1]
+
+    _write_build_info_gen(bdir, sha1)
+    san_bins3, san_flt3 = _run_sanitizers_case()
+    assert san_bins3 == {bin_rel}
+    assert san_flt3 == {bin_rel: ("DemoSuite.CaseBeta",)}
+
+    # Scenario 4: check-all --affected with CMakeLists.txt in C1..HEAD + dirty README.md ->
+    # Phase 0 overwrites build_info_gen.cpp to HEAD, yet fast_cmd & san_cmd MUST omit --affected!
+    (repo / "CMakeLists.txt").write_text("# cmake\n", encoding="utf-8")
+    _git(repo, "add", "CMakeLists.txt")
+    _git(repo, "commit", "-q", "-m", "touch cmake C4")
+    sha4 = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / "README.md").write_text("v2 dirty\n", encoding="utf-8")
+    _write_build_info_gen(bdir, sha2)
+
+    forwarded_cmds: list[list[str]] = []
+
+    def fake_check_all_run(cmd, *args, **kwargs):
+        if cmd[:2] == ["cmake", "--build"] and "--target" not in cmd:
+            _write_build_info_gen(bdir, sha4, dirty=True)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if len(cmd) >= 2 and str(cmd[1]).endswith("run_gpu_sanitizers.py"):
+            forwarded_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_run(cmd, *args, **kwargs)
+
+    def fake_run_captured(cmd, *args, **kwargs):
+        _ = args, kwargs
+        forwarded_cmds.append(list(cmd))
+        return 0, 0.01, ""
+
+    with monkeypatch.context() as mp:
+        mp.setattr(run_check_all, "ensure_mem_guarded_scope", lambda *_a, **_kw: None)
+        mp.setattr(run_check_all, "find_repo_root", lambda _p: str(repo))
+        mp.setattr(run_check_all, "_resolve_memcheck_build_dir", lambda _b: (None, False))
+        mp.setattr(run_check_all, "_prewarm_ctest_discovery", lambda _b: None)
+        mp.setattr(run_check_all, "_prebuild_tpu", lambda *_a, **_kw: (0, None, frozenset()))
+        mp.setattr(run_check_all, "_run_script_tests", lambda _r: (0, 0.01, ""))
+        mp.setattr(run_check_all, "_run_tpu_python_tests", lambda *_a, **_kw: (0, 0.01, ""))
+        mp.setattr(run_check_all, "_run_tpu_host_tests", lambda *_a, **_kw: (0, 0.01, ""))
+        mp.setattr(run_check_all, "run_captured", fake_run_captured)
+        mp.setattr(run_check_all.subprocess, "run", fake_check_all_run)
+        mp.setattr(
+            sys,
+            "argv",
+            ["run_check_all.py", str(bdir), str(assets_dir), "--build", "--affected"],
+        )
+        rc_ca = run_check_all.main()
+    assert rc_ca == 0
+    fast_calls = [
+        c for c in forwarded_cmds if len(c) >= 2 and str(c[1]).endswith("run_test_fast.py")
+    ]
+    san_calls = [
+        c for c in forwarded_cmds if len(c) >= 2 and str(c[1]).endswith("run_gpu_sanitizers.py")
+    ]
+    assert len(fast_calls) == 1 and "--affected" not in fast_calls[0]
+    assert len(san_calls) == 1 and "--affected" not in san_calls[0]
+
+
+def test_p2_16_dirty_build_clean_revert_vs_dirty_loop_and_lexer_and_ext_triggers(
+    monkeypatch, tmp_path: Path
+) -> None:
+    repo, bdir, _sha1, sha2, test_rel, bin_rel, deps_txt, packed = _setup_p1_03_mock_repo(tmp_path)
+    graph_txt, _ = packed.split("|||", 1)
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd[:1] == ["ninja"] and "-t" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=(deps_txt if "deps" in cmd else graph_txt), stderr=""
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("_affected_tests.subprocess.run", fake_run)
+
+    # 1. kGitDirty=true while worktree is now clean (reverted dirty build) -> force_full=True.
+    _write_build_info_gen(bdir, sha2, dirty=True, diff_sha="0" * 64)
+    _, force_full, reason = compute_effective_affected_ref(str(repo), str(bdir), None)
+    assert force_full is True and "kGitDirty=true" in reason
+    plan_rev = resolve_affected_binaries(str(repo), str(bdir), [bin_rel])
+    assert plan_rev.run_all is True and "kGitDirty=true" in plan_rev.reason
+
+    # 2. Normal dirty iterative loop: kGitDirty=true while tracked worktree is dirty stays fast.
+    (repo / test_rel).write_text(
+        (repo / test_rel)
+        .read_text(encoding="utf-8")
+        .replace("EXPECT_EQ(fn(2), 4);", "EXPECT_EQ(fn(2), 4);\n    EXPECT_GT(x, 0);"),
+        encoding="utf-8",
+    )
+    _, force_dirty, _ = compute_effective_affected_ref(str(repo), str(bdir), None)
+    assert force_dirty is False
+    plan_dirty = resolve_affected_binaries(str(repo), str(bdir), [bin_rel])
+    assert not plan_dirty.run_all
+    assert plan_dirty.affected_gtest_filters == {bin_rel: ("DemoSuite.CaseAlpha",)}
+
+    # 3. kGitDirty=true + mismatched diff hash + comment-only edit -> MUST NOT skip as comment-only!
+    _git(repo, "checkout", "--", test_rel)
+    (repo / test_rel).write_text(
+        "// reverted semantic edit down to comment\n"
+        + (repo / test_rel).read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    plan_cmt_mismatch = resolve_affected_binaries(str(repo), str(bdir), [bin_rel])
+    assert not plan_cmt_mismatch.run_all
+    assert plan_cmt_mismatch.dirty_diff_mismatch is True
+    assert plan_cmt_mismatch.affected_bins == frozenset({bin_rel})
+
+    # Matching diff hash re-enables comment-only skip cleanly.
+    cur_diff_bytes = subprocess.run(
+        ["git", "-C", str(repo), "diff", "HEAD"], capture_output=True, check=True
+    ).stdout
+    _write_build_info_gen(
+        bdir, sha2, dirty=True, diff_sha=hashlib.sha256(cur_diff_bytes).hexdigest()
+    )
+    plan_cmt_match = resolve_affected_binaries(str(repo), str(bdir), [bin_rel])
+    assert not plan_cmt_match.run_all
+    assert plan_cmt_match.dirty_diff_mismatch is False
+    assert plan_cmt_match.affected_bins == frozenset()
+
+    # 4. P2-16(a): newly added test_ext_tpu_parity.py triggers.
+    all_core_ext = set(TPU_CPU_CORE_TESTS) | set(TPU_CPU_EXT_TESTS)
+    for shared_rel in (
+        "hydra3_tpu/hydra3_tpu/eval_tpu.py",
+        "hydra3_tpu/hydra3_tpu/kernels/__init__.py",
+        "hydra3_tpu/hydra3_tpu/kernels/dispatch.py",
+    ):
+        _, tpu_tests, _ = resolve_affected_non_ctest([shared_rel])
+        assert set(tpu_tests) == all_core_ext, shared_rel
+    script_hit, tpu_tests, _ = resolve_affected_non_ctest(["scripts/v72_clearml_eval_log.py"])
+    assert script_hit is True and tpu_tests == TPU_CPU_EXT_TESTS
+
+    # 5. P2-16(c): multiline block comment before #define + escaped backslash + line splice.
+    toks_bc = _tokenize_cpp23("/* multi\nline */ #define FOO 1\nint x = 0;\n")
+    assert toks_bc is not None and toks_bc[0].kind == "DIR"
+    assert _tokenize_cpp23("int a = 1; /* multi\nline */ #define FOO 1\n") is None
+    src_esc_splice = '#define S "foo\\\\\n" + 1\nint y = 2;\n'
+    res_es = _scan_directive(src_esc_splice, 0, 1)
+    assert res_es is not None and res_es[1] == 2
+    assert src_esc_splice[res_es[0] :] == "\nint y = 2;\n"
+
+
+def test_p1_04_test_tpu_host_bash_set_e_aborts_on_cmake_failure() -> None:
+    cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    task_cmd = str(cfg["tool"]["pixi"]["tasks"]["test-tpu-host"])
+    assert "bash -lc 'set -e;" in task_cmd
+    # Ensure cmake -S is separated by `;` (not `&&`), so `set -e` aborts immediately on failure.
+    assert "-DHYDRA3_TPU_BUILD_PYTHON=ON; extra=();" in task_cmd
+    p = subprocess.run(
+        ["bash", "-lc", "set -e; false; extra=(); echo SHOULD_NOT_RUN"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p.returncode != 0 and "SHOULD_NOT_RUN" not in p.stdout
+
+
+def test_p2_02_and_p2_19_run_test_fast_double_signal_and_rc0_orphan_cleanup(
+    monkeypatch,
+) -> None:
+    import run_test_fast
+
+    # Spawn a SIGTERM-ignoring process in its own session/pgid.
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
+        ],
+        start_new_session=True,
+    )
+    time.sleep(0.05)
+
+    def _interrupt_mps(_pgid: int) -> list[int]:
+        raise KeyboardInterrupt("simulated 2nd SIGINT during MPS terminate")
+
+    monkeypatch.setattr(run_test_fast, "mps_terminate_client_tree", _interrupt_mps)
+    raised = False
+    try:
+        run_test_fast._terminate_proc_group(proc, use_mps=True, grace_s=0.05)
+    except KeyboardInterrupt:
+        raised = True
+    assert raised is True
+    assert proc.poll() is not None
+    assert run_test_fast._pgid_has_live_procs(proc.pid) is False
+
+    # P2-19: even when parent exits rc=0, surviving background grandchild in private pgid is reaped.
+    child_code = (
+        "import subprocess, sys; "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        "sys.exit(0)"
+    )
+    called_cleanup: list[int] = []
+    real_term = run_test_fast._terminate_proc_group
+
+    def _spy_term(p, *, use_mps: bool, grace_s: float = 1.5) -> None:
+        called_cleanup.append(p.pid)
+        real_term(p, use_mps=use_mps, grace_s=grace_s)
+
+    monkeypatch.setattr(run_test_fast, "_terminate_proc_group", _spy_term)
+    rc = run_test_fast._run_ctest_in_group([sys.executable, "-c", child_code], cwd=str(ROOT))
+    assert rc == 0
+    assert len(called_cleanup) == 1
+    assert run_test_fast._pgid_has_live_procs(called_cleanup[0]) is False
+
+
+def test_p2_03_and_p2_19_mps_cvd_spec_and_nvml_sched(monkeypatch, tmp_path: Path) -> None:
+    import _gpu_sched
+    import _mps
+
+    two_gpus = ({0: "GPU-aaaa-1111", 1: "GPU-bbbb-2222"}, ["GPU-aaaa-1111", "GPU-bbbb-2222"])
+    one_gpu = ({0: "GPU-aaaa-1111"}, ["GPU-aaaa-1111"])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_mps, "_enumerate_gpu_uuids", lambda: two_gpus)
+        # Stop at first invalid/empty/out-of-range token: never expose trailing GPUs.
+        assert _mps._resolve_cvd_uuids("0,99,1") == ["GPU-aaaa-1111"]
+        assert _mps._resolve_cvd_uuids("0,invalid,1") == ["GPU-aaaa-1111"]
+        assert _mps._resolve_cvd_uuids("0,,1") == ["GPU-aaaa-1111"]
+        assert _mps._resolve_cvd_uuids(",1") == []
+        assert _mps._resolve_cvd_uuids("GPU-") == []
+        assert _mps._resolve_cvd_uuids("GPU-aaaa") == ["GPU-aaaa-1111"]
+        for hide_val in ("", "-1", "None", "void", "99", ",1", "GPU-"):
+            assert _mps._cvd_hides_all_gpus(hide_val) is True, hide_val
+            assert _mps._resolve_target_gpus({"CUDA_VISIBLE_DEVICES": hide_val}) == ("", "", [], "")
+        # Hide-all in mps_session skips MPS AND preserves CUDA_VISIBLE_DEVICES.
+        mp.setattr(_mps.shutil, "which", lambda _n: "/usr/bin/nvidia-cuda-mps-control")
+        mp.delenv("CUDA_MPS_PIPE_DIRECTORY", raising=False)
+        mp.delenv("HYDRA3_NO_MPS", raising=False)
+        mp.setenv("CUDA_VISIBLE_DEVICES", "None")
+        with _mps.mps_session():
+            assert os.environ.get("CUDA_VISIBLE_DEVICES") == "None"
+            assert not os.environ.get("CUDA_MPS_PIPE_DIRECTORY")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_mps, "_enumerate_gpu_uuids", lambda: one_gpu)
+        assert _mps._resolve_cvd_uuids("1,0") == []
+        assert _mps._cvd_hides_all_gpus("1,0") is True
+
+    # P2-19: strip_mps_env uses setdefault so explicit override isn't clobbered.
+    env_ov = {
+        "CUDA_VISIBLE_DEVICES": "2",
+        _mps._ORIG_CVD_K: "1",
+        _mps._PIPE_K: "/tmp/p",
+    }
+    _mps.strip_mps_env(env_ov)
+    assert env_ov["CUDA_VISIBLE_DEVICES"] == "2" and env_ov[_mps._PIPE_K] == ""
+    env_restore = {_mps._ORIG_CVD_K: "1", _mps._PIPE_K: "/tmp/p"}
+    _mps.strip_mps_env(env_restore)
+    assert env_restore["CUDA_VISIBLE_DEVICES"] == "1"
+
+    # P2-19: active_gpu_selector prefers _TARGET_DEVICES_K over _ORIG_CVD_K and halts on `,1`.
+    assert (
+        _mps.active_gpu_selector({_mps._TARGET_DEVICES_K: "GPU-aaaa-1111", _mps._ORIG_CVD_K: "1"})
+        == "GPU-aaaa-1111"
+    )
+    assert _mps.active_gpu_selector({"CUDA_VISIBLE_DEVICES": ",1"}) == 0
+
+    # P2-19: pre-r595 absent state.json + pre-exported PROTO=3 must NOT invoke `-p 3`.
+    with monkeypatch.context() as mp:
+        mp.setenv(_mps._PROTO_K, "3")
+        mp.setattr(_mps.shutil, "which", lambda _n: "/fake/mps-ctrl")
+        mp.setattr(_mps, "_binary_supports_mps_v3", lambda _c: False)
+        pipe_d = tmp_path / "no_state_pipe"
+        pipe_d.mkdir()
+        _, proto = _mps._resolve_ctrl_pipe_and_proto(str(pipe_d))
+        assert proto == 2
+        seen_cmds: list[list[str]] = []
+        mp.setattr(_mps, "_run_out", lambda cmd, **_kw: seen_cmds.append(list(cmd)) or (0, ""))
+        _mps._list_active_mps_clients("/fake/mps-ctrl", str(pipe_d), 3)
+        assert seen_cmds and all("-p" not in c for c in seen_cmds)
+
+    # P2-19: HYDRA3_MPS_PROTOCOL=2 rejects reusing warm v3 daemon.
+    with monkeypatch.context() as mp:
+        mp.setenv("HYDRA3_MPS_PROTOCOL", "2")
+        assert _mps._proto_matches_requested(3) is False
+        assert _mps._proto_matches_requested(2) is True
+
+    # P2-19: _spawn_idle_reaper passes -E PATH=... to systemd-run.
+    with monkeypatch.context() as mp:
+        reaper_cmds: list[list[str]] = []
+        mp.setattr(_mps, "_systemd_user_available", lambda: "/usr/bin/systemd-run")
+        mp.setattr(_mps.shutil, "which", lambda _n: None)
+        mp.setattr(_mps, "_run_q", lambda cmd, **_kw: reaper_cmds.append(list(cmd)) or 0)
+        _mps._spawn_idle_reaper(str(tmp_path / "mps"), 60.0)
+        assert reaper_cmds and any(arg.startswith("PATH=") for arg in reaper_cmds[0])
+
+    # P2-19: _gpu_sched comma-split, halt on invalid first token, default device_index=None, MIG+ambiguity.
+    with monkeypatch.context() as mp:
+        mp.setenv("CUDA_VISIBLE_DEVICES", "1,0")
+        assert _gpu_sched._resolve_gpu_selector() == 1
+        assert _gpu_sched.NvmlMonitor()._idx == 1
+        mp.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        mp.delenv("HYDRA3_MPS_TARGET_DEVICES", raising=False)
+        mp.delenv("HYDRA3_MPS_ORIG_CUDA_VISIBLE_DEVICES", raising=False)
+        assert _gpu_sched.NvmlMonitor()._idx == 0
+    assert _gpu_sched._resolve_gpu_selector("1,2") == 1
+    assert _gpu_sched._resolve_gpu_selector(",1") == 0
+    assert _gpu_sched._resolve_gpu_selector("invalid,1") == 0
+    assert _gpu_sched._resolve_gpu_selector("GPU-") == 0
+
+    class _CFn:
+        def __init__(self, fn) -> None:
+            self._fn = fn
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._fn(*args)
+
+    class _FakeNvml:
+        def __init__(self, gpu_uuids: list[str], mig_map: dict[int, list[str]]) -> None:
+            self._gpu_uuids = gpu_uuids
+            self._mig_map = mig_map
+            self.nvmlDeviceGetCount_v2 = _CFn(self._get_count)
+            self.nvmlDeviceGetHandleByIndex_v2 = _CFn(self._get_handle)
+            self.nvmlDeviceGetUUID = _CFn(self._get_uuid)
+            self.nvmlDeviceGetMaxMigDeviceCount = _CFn(self._get_mig_cnt)
+            self.nvmlDeviceGetMigDeviceHandleByIndex = _CFn(self._get_mig_handle)
+
+        def _get_count(self, ptr) -> int:
+            ptr._obj.value = len(self._gpu_uuids)
+            return 0
+
+        def _get_handle(self, idx: int, ptr) -> int:
+            ptr._obj.value = 100 + idx
+            return 0
+
+        def _get_mig_cnt(self, dev, ptr) -> int:
+            ptr._obj.value = len(self._mig_map.get(int(dev.value) - 100, []))
+            return 0
+
+        def _get_mig_handle(self, dev, mi: int, ptr) -> int:
+            gidx = int(dev.value) - 100
+            ptr._obj.value = 1000 + gidx * 10 + mi
+            return 0
+
+        def _get_uuid(self, dev, buf, _sz: int) -> int:
+            v = int(dev.value)
+            if v >= 1000:
+                gidx = (v - 1000) // 10
+                mi = (v - 1000) % 10
+                u = self._mig_map[gidx][mi]
+            else:
+                u = self._gpu_uuids[v - 100]
+            buf.value = u.encode("utf-8")
+            return 0
+
+    fake_lib = _FakeNvml(
+        ["GPU-aaaa-1111", "GPU-aaaa-2222"],
+        {0: ["MIG-xxxx-0001", "MIG-yyyy-0002"], 1: []},
+    )
+    mon = _gpu_sched.NvmlMonitor("MIG-xxxx")
+    out_dev = ct.c_void_p()
+    assert mon._lookup_uuid_prefix(fake_lib, "MIG-xxxx", out_dev) == 0
+    assert mon._idx == "MIG-xxxx-0001" and out_dev.value == 1000
+    assert mon._lookup_uuid_prefix(fake_lib, "GPU-aaaa", out_dev) == -1
+    assert mon._lookup_uuid_prefix(fake_lib, "GPU-", out_dev) == -1
+
+
+def test_p2_05_p2_16b_p2_18_and_swarm2_p1_04_gpu_sanitizers(monkeypatch, tmp_path: Path) -> None:
+    import run_gpu_sanitizers as rgs
+
+    # P2-18(b): HYDRA3_RACECHECK_MPS and HYDRA3_MPS_* excluded from cache env sig.
+    with monkeypatch.context() as mp:
+        mp.setenv("HYDRA3_RACECHECK_MPS", "1")
+        mp.setenv("HYDRA3_MPS_PROTOCOL", "2")
+        mp.setenv("HYDRA3_MPS_TARGET_DEVICES", "GPU-aaaa")
+        amb = dict(rgs._ambient_hydra_env())
+        assert "HYDRA3_RACECHECK_MPS" not in amb
+        assert not any(k.startswith("HYDRA3_MPS_") for k in amb)
+
+    # P2-18(c): _cmake_caches_compatible_for_memcheck fails closed on missing keys & MEMCHECK=OFF.
+    b1 = tmp_path / "b1"
+    b2 = tmp_path / "b2"
+    b1.mkdir()
+    b2.mkdir()
+    base_cache = (
+        "CMAKE_BUILD_TYPE:STRING=Release\n"
+        "HYDRA3_CUDA_ARCHS:STRING=120a\n"
+        "CMAKE_CUDA_ARCHITECTURES:STRING=75\n"
+        "HYDRA3_HOST_ASAN:BOOL=OFF\n"
+    )
+    (b1 / "CMakeCache.txt").write_text(
+        base_cache + "HYDRA3_DEVICE_SANITIZE_MEMCHECK:BOOL=OFF\n", encoding="utf-8"
+    )
+    (b2 / "CMakeCache.txt").write_text(
+        base_cache + "HYDRA3_DEVICE_SANITIZE_MEMCHECK:BOOL=OFF\n", encoding="utf-8"
+    )
+    assert rgs._cmake_caches_compatible_for_memcheck(str(b1), str(b2)) is False
+    (b2 / "CMakeCache.txt").write_text(base_cache, encoding="utf-8")
+    assert rgs._cmake_caches_compatible_for_memcheck(str(b1), str(b2)) is False
+    (b2 / "CMakeCache.txt").write_text(
+        base_cache + "HYDRA3_DEVICE_SANITIZE_MEMCHECK:BOOL=ON\n", encoding="utf-8"
+    )
+    assert rgs._cmake_caches_compatible_for_memcheck(str(b1), str(b2)) is True
+    # Missing HYDRA3_CUDA_ARCHS in both -> fail closed.
+    (b1 / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n", encoding="utf-8")
+    (b2 / "CMakeCache.txt").write_text(
+        "CMAKE_BUILD_TYPE:STRING=Release\nHYDRA3_DEVICE_SANITIZE_MEMCHECK:BOOL=ON\n",
+        encoding="utf-8",
+    )
+    assert rgs._cmake_caches_compatible_for_memcheck(str(b1), str(b2)) is False
+
+    # P2-18(a): _ninja_has_pending_work does NOT ignore Re-running CMake when needs_sanitize=False
+    # and handles escaped spaces in bdir with cmake.verify_globs.
+    standalone_bdir = tmp_path / "mahcu_standalone"
+    standalone_bdir.mkdir()
+    (standalone_bdir / "build.ninja").write_text("rule R\n  command = true\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            rgs.subprocess,
+            "run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(
+                cmd, 0, stdout="[1/1] Re-running CMake...\n", stderr=""
+            ),
+        )
+        assert rgs._ninja_has_pending_work(str(standalone_bdir), ["bin_a"]) is True
+
+    spaced_bdir = tmp_path / "my build dir"
+    spaced_bdir.mkdir()
+    (spaced_bdir / "build.ninja").write_text(
+        "build build.ninja: RERUN_CMAKE /tmp/my$ build$ dir/CMakeFiles/cmake.verify_globs CMakeLists.txt\n",
+        encoding="utf-8",
+    )
+    sanitized_contents: list[str] = []
+
+    def _capture_ninja_manifest(cmd, **_kw):
+        f_idx = cmd.index("-f") + 1
+        sanitized_contents.append(Path(cmd[f_idx]).read_text(encoding="utf-8"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="ninja: no work to do.\n", stderr="")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(rgs.subprocess, "run", _capture_ninja_manifest)
+        assert rgs._ninja_has_pending_work(str(spaced_bdir), ["bin_a"]) is False
+    assert sanitized_contents and "cmake.verify_globs" not in sanitized_contents[0]
+    assert "/tmp/my$" not in sanitized_contents[0]
+
+    # P2-16(b): expand_shards refuses partial-macro narrowing unless ALL cases matched.
+    exe = str(tmp_path / "hydra3_cpp" / "hydra3_gtest_demo")
+    job = rgs.BaseJob("memcheck", "hydra3_gtest_demo", exe, ("--gtest_brief=1",), ())
+    caps = rgs.SanCaps(True, True, True, True, False, (2026, 4))
+    shards_partial, _, _ = rgs.expand_shards(
+        [job],
+        {(exe, ""): ["DemoSuite.CaseAlpha", "ExpandedSuite.CaseGamma"]},
+        {},
+        18.0,
+        64,
+        True,
+        "",
+        False,
+        str(tmp_path),
+        "sig",
+        caps,
+        affected_gtest_filters={
+            "hydra3_cpp/hydra3_gtest_demo": ("DemoSuite.CaseAlpha", "HEADER_MACRO.CaseGamma")
+        },
+        bdir=str(tmp_path),
+    )
+    assert len(shards_partial) == 1 and shards_partial[0].args == ("--gtest_brief=1",)
+
+    # P2-05: _run_phase derives live mps_active=False when HYDRA3_NO_MPS=1 or mps_session fails.
+    shard = rgs.ShardJob(
+        "memcheck", "demo::A", exe, ("--gtest_brief=1",), (), ("k1",), (), 1.0, None, True
+    )
+    seen_disable_mps: list[bool] = []
+    seen_mem_limits: list[int | None] = []
+
+    def fake_run_shard(_slot, sh, *_a, disable_mps=False, mps_mem_limit_mb=None, **_kw):
+        seen_disable_mps.append(disable_mps)
+        seen_mem_limits.append(mps_mem_limit_mb)
+        # Parallel fails with non-0, serial retry passes -> MUST NOT waive when mps_active=False!
+        if len(seen_disable_mps) == 1:
+            return sh, 1, 0.1, "transient failure", 10, 10
+        return sh, 0, 0.1, "ok", 10, 10
+
+    @contextmanager
+    def _failed_mps():
+        # Yields WITHOUT setting CUDA_MPS_PIPE_DIRECTORY (simulates failed MPS startup).
+        yield
+
+    class _DummyNvml:
+        last_free_vram_mb = 8192
+
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def poll_once(self) -> tuple[int, int, int]:
+            return 12288, 8192, 4096
+
+        def job_usage_mb(self, _pgid: int) -> tuple[int, int]:
+            return 0, 0
+
+        def close(self) -> None:
+            pass
+
+    failed_out: list[str] = []
+    flaky_out: list[str] = []
+    with monkeypatch.context() as mp:
+        mp.delenv("CUDA_MPS_PIPE_DIRECTORY", raising=False)
+        mp.delenv("HYDRA3_NO_MPS", raising=False)
+        mp.setattr(rgs, "mps_session", _failed_mps)
+        mp.setattr(rgs, "NvmlMonitor", _DummyNvml)
+        mp.setattr(rgs, "run_shard", fake_run_shard)
+        rgs._run_phase(
+            "mem/init/sync",
+            [shard],
+            1,
+            1024,
+            1024,
+            "/bin/true",
+            caps,
+            2,
+            0,
+            8,
+            30.0,
+            False,
+            {},
+            str(tmp_path / "timings.json"),
+            failed_out,
+            flaky_out,
+            [],
+            use_mps=True,
+        )
+    assert seen_disable_mps == [True, True]
+    assert seen_mem_limits == [None, None]
+    assert flaky_out == [] and any("non-mps" in f for f in failed_out)
+
+    # Swarm 2 P1-04(a): SIGTERM during non-MPS phase raises SystemExit(143) and kills active child.
+    spawned_pids: list[int] = []
+
+    def _run_sleeper_shard(_slot, sh, *_a, active_procs=None, proc_lock=None, on_spawn=None, **_kw):
+        p = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        spawned_pids.append(p.pid)
+        if active_procs is not None and proc_lock is not None:
+            with proc_lock:
+                active_procs.add(p)
+        if on_spawn is not None:
+            on_spawn(p.pid)
+        # Deliver SIGTERM to the main thread once the child is registered and running.
+        threading.Timer(0.05, os.kill, args=(os.getpid(), signal.SIGTERM)).start()
+        try:
+            out, _ = p.communicate(timeout=30)
+            return sh, p.returncode, 0.1, out or "", 0, 0
+        finally:
+            if active_procs is not None and proc_lock is not None:
+                with proc_lock:
+                    active_procs.discard(p)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(rgs, "NvmlMonitor", _DummyNvml)
+        mp.setattr(rgs, "run_shard", _run_sleeper_shard)
+        exit_code = None
+        try:
+            rgs._run_phase(
+                "racecheck",
+                [shard],
+                1,
+                1024,
+                1024,
+                "/bin/true",
+                caps,
+                2,
+                0,
+                8,
+                30.0,
+                False,
+                {},
+                str(tmp_path / "timings2.json"),
+                [],
+                [],
+                [],
+                use_mps=False,
+            )
+        except SystemExit as exc:
+            exit_code = exc.code
+        assert exit_code == 128 + signal.SIGTERM
+        assert len(spawned_pids) == 1
+        time.sleep(0.05)
+        try:
+            os.killpg(spawned_pids[0], 0)
+            still_alive = True
+        except ProcessLookupError:
+            still_alive = False
+        assert still_alive is False
+
+    # Swarm 2 P1-04(b): Double-signal resilience in Phase-1 MPS teardown kills & reaps active
+    # child BEFORE phase_ctx.__exit__() releases the MPS lease.
+    mps_events: list[str] = []
+    mps_spawned: list[subprocess.Popen[str]] = []
+
+    @contextmanager
+    def _tracking_mps():
+        prev_pipe = os.environ.get("CUDA_MPS_PIPE_DIRECTORY")
+        os.environ["CUDA_MPS_PIPE_DIRECTORY"] = str(tmp_path / "fake_mps_pipe")
+        mps_events.append("mps_enter")
+        try:
+            yield
+        finally:
+            # Every spawned child MUST already be dead & reaped before MPS lease release!
+            assert mps_spawned and all(p.poll() is not None for p in mps_spawned)
+            mps_events.append("mps_exit")
+            if prev_pipe is None:
+                os.environ.pop("CUDA_MPS_PIPE_DIRECTORY", None)
+            else:
+                os.environ["CUDA_MPS_PIPE_DIRECTORY"] = prev_pipe
+
+    def _run_mps_sleeper(_slot, sh, *_a, active_procs=None, proc_lock=None, on_spawn=None, **_kw):
+        p = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        mps_spawned.append(p)
+        if active_procs is not None and proc_lock is not None:
+            with proc_lock:
+                active_procs.add(p)
+        if on_spawn is not None:
+            on_spawn(p.pid)
+        threading.Timer(0.05, os.kill, args=(os.getpid(), signal.SIGTERM)).start()
+        try:
+            out, _ = p.communicate(timeout=30)
+            return sh, p.returncode, 0.1, out or "", 0, 0
+        finally:
+            if active_procs is not None and proc_lock is not None:
+                with proc_lock:
+                    active_procs.discard(p)
+
+    with monkeypatch.context() as mp:
+        mp.delenv("HYDRA3_NO_MPS", raising=False)
+        mp.setattr(rgs, "mps_session", _tracking_mps)
+        mp.setattr(rgs, "NvmlMonitor", _DummyNvml)
+        mp.setattr(rgs, "run_shard", _run_mps_sleeper)
+
+        def _interrupt_mps_term(pid: int) -> list[int]:
+            mps_events.append(f"mps_term:{pid}")
+            raise KeyboardInterrupt("simulated 2nd signal during MPS teardown")
+
+        mp.setattr(rgs, "mps_terminate_client_tree", _interrupt_mps_term)
+        got_exc: BaseException | None = None
+        try:
+            rgs._run_phase(
+                "mem/init/sync",
+                [shard],
+                1,
+                1024,
+                1024,
+                "/bin/true",
+                caps,
+                2,
+                0,
+                8,
+                30.0,
+                False,
+                {},
+                str(tmp_path / "timings3.json"),
+                [],
+                [],
+                [],
+                use_mps=True,
+            )
+        except (KeyboardInterrupt, SystemExit) as exc:
+            got_exc = exc
+        assert got_exc is not None
+        assert mps_events[0] == "mps_enter"
+        assert mps_events[-1] == "mps_exit"
+        assert any(ev.startswith("mps_term:") for ev in mps_events)
+        assert len(mps_spawned) == 1 and mps_spawned[0].poll() is not None
+
+
+def test_p2_17_and_swarm2_p1_03_check_all_and_lint_all_guards(monkeypatch, tmp_path: Path) -> None:
+    import run_check_all
+    import run_lint_all
+
+    # P2-17(a): explicit HYDRA3_MEMCHECK_BUILD_DIR with incompatible cache is rejected.
+    b_std = tmp_path / "build" / "hydra3"
+    b_bad = tmp_path / "build" / "hydra3-h100"
+    for d, arch, san in ((b_std, "120a", "OFF"), (b_bad, "90a", "ON")):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "build.ninja").write_text("# mock\n", encoding="utf-8")
+        (d / "CMakeCache.txt").write_text(
+            "CMAKE_BUILD_TYPE:STRING=Release\n"
+            "CMAKE_CUDA_ARCHITECTURES:STRING=75\n"
+            f"HYDRA3_CUDA_ARCHS:STRING={arch}\n"
+            "HYDRA3_HOST_ASAN:BOOL=OFF\n"
+            f"HYDRA3_DEVICE_SANITIZE_MEMCHECK:BOOL={san}\n",
+            encoding="utf-8",
+        )
+    with monkeypatch.context() as mp:
+        mp.setenv("HYDRA3_MEMCHECK_BUILD_DIR", str(b_bad))
+        assert _resolve_memcheck_build_dir(str(b_std)) == (None, False)
+
+    # P2-17(b): _tpu_cmake_has_target queries ninja BEFORE checking stale CMakeFiles/<t>.dir.
+    tpu_bdir = tmp_path / "build" / "hydra3-tpu"
+    (tpu_bdir / "CMakeFiles" / "_mahcu_tpu_ext.dir").mkdir(parents=True, exist_ok=True)
+    (tpu_bdir / "build.ninja").write_text("# mock without _mahcu_tpu_ext\n", encoding="utf-8")
+    assert _tpu_cmake_has_target(str(tpu_bdir), "_mahcu_tpu_ext") is False
+
+    # P2-17(c): _prewarm_ctest_discovery handles absent ctest cleanly in both runners.
+    (b_std / "CTestTestfile.cmake").write_text("# empty\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(run_check_all.shutil, "which", lambda _n: None)
+        mp.setattr(run_lint_all.shutil, "which", lambda _n: None)
+        run_check_all._prewarm_ctest_discovery(str(b_std))
+        run_lint_all._prewarm_ctest_discovery(b_std)
+
+    # P2-17(e): _resolve_non_ctest_scope catches ext TPU edit in C1..HEAD despite dirty CMakeLists.txt.
+    repo = tmp_path / "ext_repo"
+    ext_file = "hydra3_tpu/hydra3_tpu/ext/mortal_net.py"
+    _init_git_repo(repo, {ext_file: "v = 1\n", "CMakeLists.txt": "# v1\n"})
+    sha1 = _git(repo, "rev-parse", "HEAD").strip()
+    (repo / ext_file).write_text("v = 2\n", encoding="utf-8")
+    _git(repo, "add", ext_file)
+    _git(repo, "commit", "-q", "-m", "edit ext")
+    (repo / "CMakeLists.txt").write_text("# dirty\n", encoding="utf-8")
+    b_ext = repo / "build" / "hydra3"
+    _write_build_info_gen(b_ext, sha1)
+    run_scripts, tpu_py, tpu_host = _resolve_non_ctest_scope(str(repo), str(b_ext), "auto")
+    assert run_scripts is True
+    assert set(TPU_CPU_EXT_TESTS).issubset(set(tpu_py))
+    assert tpu_host == TPU_HOST_TEST_BINS
+
+    # Swarm 2 P1-03: nanobind-free workstation cleanly skips test_ext_tpu_parity.py &
+    # test_wave9_vr1_bet12.py with WARN, while configured-yet-missing/unimportable fails closed.
+    nb_repo = tmp_path / "nb_repo"
+    for rel in (
+        "hydra3_tpu/tests/test_zero_risk_regressions.py",
+        "hydra3_tpu/tests/test_ext_tpu_parity.py",
+        "hydra3_tpu/tests/test_wave9_vr1_bet12.py",
+    ):
+        p = nb_repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("print('ok')\n", encoding="utf-8")
+    nb_tpu_bdir = nb_repo / "build" / "hydra3-tpu"
+    nb_tpu_bdir.mkdir(parents=True, exist_ok=True)
+    (nb_tpu_bdir / "build.ninja").write_text("# no _mahcu_tpu_ext\n", encoding="utf-8")
+    (nb_tpu_bdir / "CMakeCache.txt").write_text(
+        "HYDRA3_TPU_BUILD_PYTHON:BOOL=ON\n", encoding="utf-8"
+    )
+    ran_scripts: list[str] = []
+
+    def _fake_capture(cmd, **_kw):
+        ran_scripts.append(os.path.relpath(cmd[1], str(nb_repo)))
+        return 0, 0.01, "ok\n"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(run_check_all, "_find_tpu_python", lambda *_a, **_kw: sys.executable)
+        mp.setattr(run_check_all, "_has_mahcu_tpu_ext", lambda *_a, **_kw: False)
+        mp.setattr(run_check_all, "run_captured", _fake_capture)
+        mp.delenv("HYDRA3_TPU_BUILD_DIR", raising=False)
+        rc_skip, _, out_skip = _run_tpu_python_tests(
+            str(nb_repo),
+            (
+                "hydra3_tpu/tests/test_zero_risk_regressions.py",
+                "hydra3_tpu/tests/test_ext_tpu_parity.py",
+            ),
+            require_tpu=False,
+            require_tpu_host=False,
+            built_tpu_bdir=str(nb_tpu_bdir),
+        )
+    assert rc_skip == 0
+    assert ran_scripts == ["hydra3_tpu/tests/test_zero_risk_regressions.py"]
+    assert "skipping hydra3_tpu/tests/test_ext_tpu_parity.py" in out_skip
+    assert "skipping hydra3_tpu/tests/test_wave9_vr1_bet12.py" in out_skip
+
+    # When _mahcu_tpu_ext target IS configured in build/hydra3-tpu yet missing on disk -> fail closed!
+    with monkeypatch.context() as mp:
+        mp.setattr(run_check_all, "_tpu_cmake_has_target", lambda _d, t: t == "_mahcu_tpu_ext")
+        rc_miss, _, out_miss = _run_tpu_python_tests(
+            str(nb_repo),
+            ("hydra3_tpu/tests/test_ext_tpu_parity.py",),
+            require_tpu=False,
+            require_tpu_host=False,
+            built_tpu_bdir=str(nb_tpu_bdir),
+        )
+    assert rc_miss == 2 and "missing on disk" in out_miss
+
+    # When _mahcu_tpu_ext target IS configured and .so exists on disk yet is not importable -> fail closed!
+    (nb_tpu_bdir / "_mahcu_tpu_ext.cpython-312-x86_64-linux-gnu.so").write_bytes(b"elf")
+    with monkeypatch.context() as mp:
+        mp.setattr(run_check_all, "_tpu_cmake_has_target", lambda _d, t: t == "_mahcu_tpu_ext")
+        mp.setattr(run_check_all, "_find_tpu_python", lambda *_a, **_kw: sys.executable)
+        mp.setattr(run_check_all, "_has_mahcu_tpu_ext", lambda *_a, **_kw: False)
+        rc_unimp, _, out_unimp = _run_tpu_python_tests(
+            str(nb_repo),
+            ("hydra3_tpu/tests/test_ext_tpu_parity.py",),
+            require_tpu=False,
+            require_tpu_host=False,
+            built_tpu_bdir=str(nb_tpu_bdir),
+        )
+    assert rc_unimp == 2 and "not importable" in out_unimp

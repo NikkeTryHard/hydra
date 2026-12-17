@@ -45,6 +45,16 @@ def _is_clean_preemption(exit_code: int | None, preempted: bool) -> bool:
     return preempted and exit_code in (0, 75)
 
 
+def _check_final_run_exit(re_path: Path) -> tuple[bool, int | None]:
+    """Return (is_final_exit, exit_code), ignoring corrupt/partial or clean-preemption files."""
+    if not re_path.exists():
+        return False, None
+    re_exit_code, re_preempted, _ = _read_run_exit(re_path)
+    if re_exit_code is None or _is_clean_preemption(re_exit_code, re_preempted):
+        return False, None
+    return True, re_exit_code
+
+
 def _rsync_once(remote_host: str, remote_dir: str, local_dir: Path, include_weights: bool) -> bool:
     rsync_cmd = [
         "rsync",
@@ -239,7 +249,13 @@ def _run_sync(args: argparse.Namespace, local_dir: Path) -> int:
             re_path = local_dir / "run_exit.json"
             if re_path.exists():
                 re_exit_code, re_preempted, re_sig = _read_run_exit(re_path)
-                if _is_clean_preemption(re_exit_code, re_preempted):
+                if re_exit_code is None:
+                    print(
+                        "[sync-deltaai] warning: corrupt/partial run_exit.json; keeping follow active...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                elif _is_clean_preemption(re_exit_code, re_preempted):
                     if re_sig != seen_preempt_sig:
                         seen_preempt_sig = re_sig
                         print(
@@ -248,28 +264,28 @@ def _run_sync(args: argparse.Namespace, local_dir: Path) -> int:
                             flush=True,
                         )
                 else:
-                    print(
-                        "[sync-deltaai] detected run_exit.json; performing final sync...",
-                        flush=True,
-                    )
-                    time.sleep(3.0)
-                    if not args.skip_rsync and not _rsync_once(
-                        args.remote_host, args.remote_dir, local_dir, args.include_weights
-                    ):
+                    is_final, _ = _check_final_run_exit(re_path)
+                    if is_final:
                         print(
-                            f"[sync-deltaai] warning: final rsync failed for "
-                            f"{args.remote_host}:{args.remote_dir}",
-                            file=sys.stderr,
+                            "[sync-deltaai] detected run_exit.json; performing final sync...",
                             flush=True,
                         )
-                    re_exit_code, re_preempted, _ = _read_run_exit(re_path)
-                    if (
-                        re_exit_code is not None
-                        and re_exit_code != 0
-                        and not _is_clean_preemption(re_exit_code, re_preempted)
-                    ):
-                        exit_rc = re_exit_code
-                    break
+                        time.sleep(3.0)
+                        if not args.skip_rsync and not _rsync_once(
+                            args.remote_host, args.remote_dir, local_dir, args.include_weights
+                        ):
+                            print(
+                                f"[sync-deltaai] warning: final rsync failed for "
+                                f"{args.remote_host}:{args.remote_dir}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        is_final_post, post_ec = _check_final_run_exit(re_path)
+                        if not is_final_post:
+                            continue
+                        if post_ec is not None and post_ec != 0:
+                            exit_rc = post_ec
+                        break
             if tailer_proc.poll() is not None:
                 if tailer_proc.returncode not in (None, 0):
                     exit_rc = int(tailer_proc.returncode)

@@ -7262,7 +7262,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 logf.flush();
             }
         };
-        const bool preempted = (g_v72_ddp_preempt_requested != 0);
+        bool preempted = (g_v72_ddp_preempt_requested != 0);
         const bool periodic_save = (cfg.save_every > 0 && (gen % cfg.save_every) == 0);
         if (preempted) {
             run_ranks(devs, test_same_gpu, [&](int r) {
@@ -7271,6 +7271,12 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         }
         if (periodic_save || preempted) {
             save_ddp_rl_checkpoints(gen);
+        }
+        if (!preempted && g_v72_ddp_preempt_requested != 0) {
+            preempted = true;
+            run_ranks(devs, test_same_gpu, [&](int r) {
+                ck(cudaStreamSynchronize(ranks[static_cast<Sz>(r)]->stream), "ddp preempt sync");
+            });
         }
         if (preempted) {
             emit_ddp_preempt_flush(gen);

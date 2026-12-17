@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -84,23 +85,23 @@ def _prewarm_ctest_discovery(bdir: Path) -> None:
     """Serialize PRE_TEST discovery once so concurrent CTest queries never race `*_tests.cmake`."""
     if not (bdir / "CTestTestfile.cmake").is_file():
         return
+    ctest_bin = shutil.which("ctest")
+    if not ctest_bin:
+        return
     lock_path = bdir / ".ctest_discovery.lock"
-    try:
-        with open(lock_path, "a+", encoding="utf-8") as lock_f:
+    with ExitStack() as stack:
+        try:
+            lock_f = stack.enter_context(open(lock_path, "a+", encoding="utf-8"))
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            stack.close()
+        with suppress(OSError):
             subprocess.run(
-                ["ctest", "--test-dir", str(bdir), "-N"],
+                [ctest_bin, "--test-dir", str(bdir), "-N"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
             )
-    except OSError:
-        subprocess.run(
-            ["ctest", "--test-dir", str(bdir), "-N"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
 
 
 def _build_checks() -> list[CheckSpec]:

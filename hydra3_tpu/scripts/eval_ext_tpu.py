@@ -176,6 +176,11 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["LIBTPU_INIT_ARGS"] = (
             cur_libtpu + f" --xla_tpu_scoped_vmem_limit_kib={int(args.scoped_vmem_kib)}"
         ).strip()
+    if os.environ.get("JAX_COMPILATION_CACHE_DIR"):
+        os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
+        os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1")
+        os.environ.setdefault("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all")
+        os.environ.setdefault("JAX_COMPILATION_CACHE_MAX_SIZE", "4294967296")
 
     tpu_pkg_root = Path(__file__).resolve().parents[1]
     if str(tpu_pkg_root) not in sys.path:

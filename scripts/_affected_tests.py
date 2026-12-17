@@ -10,6 +10,7 @@ unindexed C++/CUDA headers change.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -54,6 +55,8 @@ _GLOBAL_TRIGGER_FILES = frozenset(
 _HOPPER_ARCH_RE = re.compile(r"(?:^|/)arch/(?:h100|gh200)/")
 _AMPERE_ARCH_RE = re.compile(r"(?:^|/)arch/a100/")
 _BUILT_GIT_SHA_RE = re.compile(r'kGitShaBuf\s*\[\s*\d*\s*\]\s*[^=]*=\s*"([^"]*)"')
+_BUILT_GIT_DIRTY_RE = re.compile(r"\bkGitDirty\b[^=]*=\s*(true|false)\b")
+_BUILT_GIT_DIFF_SHA_RE = re.compile(r'kGitDiffSha256Buf\s*\[\s*\d*\s*\]\s*[^=]*=\s*"([^"]*)"')
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{4,40}$")
 _GRAPH_NODE_RE = re.compile(r'^"(0x[0-9a-fA-F]+)" \[label="([^"]+)"')
 _GRAPH_EDGE_RE = re.compile(r'^"(0x[0-9a-fA-F]+)" -> "(0x[0-9a-fA-F]+)"')
@@ -168,6 +171,7 @@ class AffectedPlan:
     affected_tpu_host: bool = False
     affected_tpu_host_bins: tuple[str, ...] = ()
     affected_gtest_filters: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    dirty_diff_mismatch: bool = False
 
 
 _TPU_SHARED_CORE_EXT_FILES = frozenset(
@@ -176,6 +180,9 @@ _TPU_SHARED_CORE_EXT_FILES = frozenset(
         "hydra3_tpu/cpp/mahcu_tpu_pool.hpp",
         "hydra3_tpu/cpp/mahcu_tpu_wire.hpp",
         "hydra3_tpu/hydra3_tpu/config.py",
+        "hydra3_tpu/hydra3_tpu/eval_tpu.py",
+        "hydra3_tpu/hydra3_tpu/kernels/__init__.py",
+        "hydra3_tpu/hydra3_tpu/kernels/dispatch.py",
         "hydra3_tpu/hydra3_tpu/model.py",
         "hydra3_tpu/hydra3_tpu/safetensors_io.py",
     }
@@ -191,7 +198,12 @@ def _is_tpu_ext_file(rel: str) -> bool:
     return (
         rel.startswith(("hydra3_tpu/hydra3_tpu/ext/", "hydra3_tpu/cpp/ext_"))
         or _is_tpu_shared_core_ext_file(rel)
-        or rel in ("hydra3_tpu/scripts/eval_ext_tpu.py", *TPU_CPU_EXT_TESTS)
+        or rel
+        in (
+            "hydra3_tpu/scripts/eval_ext_tpu.py",
+            "scripts/v72_clearml_eval_log.py",
+            *TPU_CPU_EXT_TESTS,
+        )
     )
 
 
@@ -324,24 +336,58 @@ def find_repo_root(start_dir: str) -> str:
     return os.path.realpath(start_dir)
 
 
+def _read_build_info_git_state(build_dir: str) -> tuple[str | None, bool, str]:
+    """Read `(kGitShaBuf, kGitDirty, kGitDiffSha256Buf)` from `<build_dir>/generated/build_info_gen.cpp`.
+
+    Returns `(None, False, "")` when the generated file is absent, or `("", False, "")` if the
+    file exists but cannot be read or parsed (fail-safe signal).
+    """
+    gen_path = os.path.join(build_dir, "generated", "build_info_gen.cpp")
+    if not os.path.isfile(gen_path):
+        return None, False, ""
+    try:
+        with open(gen_path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return "", False, ""
+    m_sha = _BUILT_GIT_SHA_RE.search(text)
+    if m_sha is None:
+        return "", False, ""
+    m_dirty = _BUILT_GIT_DIRTY_RE.search(text)
+    is_dirty = bool(m_dirty and m_dirty.group(1) == "true")
+    m_diff = _BUILT_GIT_DIFF_SHA_RE.search(text)
+    diff_sha = m_diff.group(1).strip() if m_diff is not None else ""
+    return m_sha.group(1).strip(), is_dirty, diff_sha
+
+
 def _read_built_git_sha(build_dir: str) -> str | None:
     """Read `kGitShaBuf` from `<build_dir>/generated/build_info_gen.cpp` when present.
 
     Returns `None` when the generated file is absent, the stripped SHA string when parsed,
     or `""` if the file exists but cannot be read or parsed (fail-safe signal).
     """
-    gen_path = os.path.join(build_dir, "generated", "build_info_gen.cpp")
-    if not os.path.isfile(gen_path):
-        return None
-    try:
-        with open(gen_path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-    except OSError:
-        return ""
-    m = _BUILT_GIT_SHA_RE.search(text)
-    if m is None:
-        return ""
-    return m.group(1).strip()
+    return _read_build_info_git_state(build_dir)[0]
+
+
+def _git_tracked_dirty_diff_sha256(repo_dir: str) -> tuple[bool, str, bool]:
+    """Return `(is_tracked_dirty, sha256(git diff HEAD), ok)` matching `gen_build_info.py`."""
+    st_p = subprocess.run(
+        ["git", "-C", repo_dir, "status", "--porcelain", "--untracked-files=no"],
+        capture_output=True,
+        check=False,
+    )
+    if st_p.returncode != 0:
+        return False, "", False
+    if not st_p.stdout.strip():
+        return False, "", True
+    df_p = subprocess.run(
+        ["git", "-C", repo_dir, "diff", "HEAD"],
+        capture_output=True,
+        check=False,
+    )
+    if df_p.returncode != 0:
+        return True, "", False
+    return True, hashlib.sha256(df_p.stdout).hexdigest(), True
 
 
 def _git_rev_parse(repo_dir: str, rev: str) -> str | None:
@@ -359,34 +405,138 @@ def _git_rev_parse(repo_dir: str, rev: str) -> str | None:
     return out or None
 
 
+def compute_effective_affected_ref(
+    repo_dir: str,
+    build_dir: str,
+    git_ref: str | None = None,
+) -> tuple[str | None, bool, str]:
+    """Capture pre-build effective ref BEFORE Ninja overwrites `build_info_gen.cpp` to `HEAD`.
+
+    Returns `(effective_ref, force_full, reason)`.
+    - Explicit refs pass through unchanged: `(ref, False, "")`.
+    - Auto mode (`None` / `""` / `"auto"`): inspects `build_info_gen.cpp`:
+      - Lags `HEAD` (ancestor): returns `built_full` when worktree is dirty (`built_full..WORKTREE`)
+        or `f"{built_full}..HEAD"` when clean.
+      - Corrupt / unreachable / non-ancestor SHA: returns `(None, True, reason)`.
+      - `built_sha == HEAD` with `kGitDirty=true` while tracked worktree is now clean (reverted
+        dirty build): returns `(None, True, reason)`; dirty iterative loops stay fast (`False`).
+    """
+    ref = (git_ref or "").strip()
+    if ref not in ("", "1", "true", "yes", "auto"):
+        return ref, False, ""
+    repo_real = os.path.realpath(repo_dir)
+    bdir_real = os.path.realpath(build_dir)
+    built_sha, built_dirty, _built_diff_sha = _read_build_info_git_state(bdir_real)
+    if built_sha is None:
+        return None, False, ""
+    if not _HEX_SHA_RE.fullmatch(built_sha):
+        return (
+            None,
+            True,
+            f"unreadable or invalid built git SHA in build_info_gen.cpp ({built_sha!r})",
+        )
+    head_full = _git_rev_parse(repo_real, "HEAD")
+    if head_full is None:
+        return None, True, "git rev-parse HEAD failed while checking built SHA drift"
+    built_full = _git_rev_parse(repo_real, f"{built_sha}^{{commit}}")
+    if built_full is None:
+        return (
+            None,
+            True,
+            f"built git SHA {built_sha} from build_info_gen.cpp is unreachable in repo",
+        )
+    if built_full == head_full:
+        if built_dirty:
+            tracked_dirty, _cur_diff_sha, ok = _git_tracked_dirty_diff_sha256(repo_real)
+            if not ok:
+                return None, True, "git status/diff failed while checking kGitDirty build state"
+            if not tracked_dirty:
+                return (
+                    None,
+                    True,
+                    (
+                        "built binaries recorded kGitDirty=true while tracked worktree is now "
+                        "clean (reverted dirty build)"
+                    ),
+                )
+        return None, False, ""
+
+    anc_p = subprocess.run(
+        ["git", "-C", repo_real, "merge-base", "--is-ancestor", built_full, "HEAD"],
+        capture_output=True,
+        check=False,
+    )
+    if anc_p.returncode != 0:
+        return None, True, f"built git SHA {built_full[:12]} is not an ancestor of HEAD"
+
+    st_p = subprocess.run(
+        ["git", "-C", repo_real, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        capture_output=True,
+        check=False,
+    )
+    if st_p.returncode != 0:
+        return None, True, "git status failed while checking built SHA drift"
+    if _parse_porcelain_z(st_p.stdout):
+        return built_full, False, f"built git SHA {built_full[:12]} lags HEAD (dirty worktree)"
+    return f"{built_full}..HEAD", False, f"built git SHA {built_full[:12]} lags HEAD"
+
+
 def _apply_built_sha_drift(
     repo_dir: str,
     build_dir: str,
     changed: list[str],
     diff_label: str,
-) -> tuple[list[str], str, str | None]:
+) -> tuple[list[str], str, str | None, bool]:
     """Union unbuilt `built_sha..HEAD` commits when `build_info_gen.cpp` lags behind `HEAD`."""
-    built_sha = _read_built_git_sha(build_dir)
+    built_sha, built_dirty, built_diff_sha = _read_build_info_git_state(build_dir)
     if built_sha is None:
-        return changed, diff_label, None
+        return changed, diff_label, None, False
     if not _HEX_SHA_RE.fullmatch(built_sha):
         return (
             changed,
             diff_label,
             f"unreadable or invalid built git SHA in build_info_gen.cpp ({built_sha!r})",
+            False,
         )
     head_full = _git_rev_parse(repo_dir, "HEAD")
     if head_full is None:
-        return changed, diff_label, "git rev-parse HEAD failed while checking built SHA drift"
+        return (
+            changed,
+            diff_label,
+            "git rev-parse HEAD failed while checking built SHA drift",
+            False,
+        )
     built_full = _git_rev_parse(repo_dir, f"{built_sha}^{{commit}}")
     if built_full is None:
         return (
             changed,
             diff_label,
             f"built git SHA {built_sha} from build_info_gen.cpp is unreachable in repo",
+            False,
         )
     if built_full == head_full:
-        return changed, diff_label, None
+        if built_dirty:
+            tracked_dirty, cur_diff_sha, ok = _git_tracked_dirty_diff_sha256(repo_dir)
+            if not ok:
+                return (
+                    changed,
+                    diff_label,
+                    "git status/diff failed while checking kGitDirty build state",
+                    False,
+                )
+            if not tracked_dirty:
+                return (
+                    changed,
+                    diff_label,
+                    (
+                        "built binaries recorded kGitDirty=true while tracked worktree is now "
+                        "clean (reverted dirty build)"
+                    ),
+                    False,
+                )
+            dirty_mismatch = (not built_diff_sha) or (cur_diff_sha != built_diff_sha)
+            return changed, diff_label, None, dirty_mismatch
+        return changed, diff_label, None, False
 
     anc_p = subprocess.run(
         ["git", "-C", repo_dir, "merge-base", "--is-ancestor", built_full, "HEAD"],
@@ -398,25 +548,26 @@ def _apply_built_sha_drift(
             changed,
             diff_label,
             f"built git SHA {built_full[:12]} is not an ancestor of HEAD",
+            False,
         )
 
     committed, rc_comm = _git_z_paths(
         repo_dir, ["diff", "--no-renames", "--name-only", "-z", f"{built_full}..HEAD"]
     )
     if rc_comm != 0:
-        return changed, diff_label, f"git diff {built_full[:12]}..HEAD failed"
+        return changed, diff_label, f"git diff {built_full[:12]}..HEAD failed", False
 
     if diff_label == "working-tree":
         wt_vs_built, rc_wt = _git_z_paths(
             repo_dir, ["diff", "--no-renames", "--name-only", "-z", built_full]
         )
         if rc_wt != 0:
-            return changed, diff_label, f"git diff {built_full[:12]} failed"
+            return changed, diff_label, f"git diff {built_full[:12]} failed", False
         merged = sorted(set(changed) | set(committed) | set(wt_vs_built))
-        return merged, f"{built_full}..WORKTREE", None
+        return merged, f"{built_full}..WORKTREE", None, built_dirty
 
     merged = sorted(set(changed) | set(committed))
-    return merged, f"{built_full}..HEAD", None
+    return merged, f"{built_full}..HEAD", None, built_dirty
 
 
 def _git_z_paths(repo_dir: str, args: list[str]) -> tuple[list[str], int]:
@@ -751,7 +902,16 @@ def _scan_directive(src: str, pos: int, line: int) -> tuple[int, int] | None:
                         i = sp
                         line += 1
                         continue
-                    i += 2
+                    j = i + 1
+                    while j < n:
+                        sp2 = _match_line_splice(src, j)
+                        if sp2 == -1:
+                            break
+                        j = sp2
+                        line += 1
+                    if j >= n or src[j] == "\n":
+                        return None
+                    i = j + 1
                     continue
                 if qc == quote:
                     i += 1
@@ -825,7 +985,15 @@ def _tokenize_cpp23(src: str) -> list[_CppToken] | None:
                 res = _scan_block_comment(src, i, line)
                 if res is None:
                     return None
-                i, line = res
+                new_i, new_line = res
+                if new_line > line and not at_line_start:
+                    # Multiline `/* ... */` ending on a new line before `#`/`%:` is ambiguous
+                    # across preprocessors; fail safe unless nothing preceded `/*` on its line.
+                    m_ws = _HWS_RE.match(src, new_i)
+                    peek = m_ws.end() if m_ws is not None else new_i
+                    if peek < n and (src[peek] == "#" or src.startswith("%:", peek)):
+                        return None
+                i, line = new_i, new_line
                 continue
 
         lit_pref = _match_lit_prefix(src, i)
@@ -851,9 +1019,16 @@ def _tokenize_cpp23(src: str) -> list[_CppToken] | None:
                         i = sp
                         line += 1
                         continue
-                    if i + 1 >= n:
+                    j = i + 1
+                    while j < n:
+                        sp2 = _match_line_splice(src, j)
+                        if sp2 == -1:
+                            break
+                        j = sp2
+                        line += 1
+                    if j >= n or src[j] == "\n":
                         return None
-                    i += 2
+                    i = j + 1
                     continue
                 if c == "\n":
                     return None
@@ -1323,6 +1498,7 @@ def resolve_affected_binaries(
     base_ref: str | None = None,
     *,
     auto_rebuild_rust: bool | None = None,
+    allow_comment_only_skip: bool | None = None,
 ) -> AffectedPlan:
     """Resolve the exact subset of `target_bins` (build_dir-relative) affected by git diff."""
     repo_real = os.path.realpath(repo_dir)
@@ -1330,11 +1506,14 @@ def resolve_affected_binaries(
     bdir_real = os.path.realpath(build_dir)
     changed, diff_label, err = detect_changed_files(repo_real, base_ref)
     orig_worktree_changed: frozenset[str] = frozenset()
+    dirty_diff_mismatch = False
     is_auto_ref = (base_ref or "").strip() in ("", "1", "true", "yes", "auto")
     if not err and is_auto_ref and diff_label in ("working-tree", "HEAD~1..HEAD", "HEAD(root)"):
         if diff_label == "working-tree":
             orig_worktree_changed = frozenset(changed)
-        changed, diff_label, err = _apply_built_sha_drift(repo_real, bdir_real, changed, diff_label)
+        changed, diff_label, err, dirty_diff_mismatch = _apply_built_sha_drift(
+            repo_real, bdir_real, changed, diff_label
+        )
     if err:
         return AffectedPlan(
             True,
@@ -1346,9 +1525,17 @@ def resolve_affected_binaries(
             affected_tpu_tests=_run_all_tpu_tests(changed),
             affected_tpu_host=True,
             affected_tpu_host_bins=TPU_HOST_TEST_BINS,
+            dirty_diff_mismatch=dirty_diff_mismatch,
         )
     if not changed:
-        return AffectedPlan(False, "no changed files", diff_label, (), frozenset())
+        return AffectedPlan(
+            False,
+            "no changed files",
+            diff_label,
+            (),
+            frozenset(),
+            dirty_diff_mismatch=dirty_diff_mismatch,
+        )
 
     for rel in changed:
         trig = _global_trigger_reason(rel)
@@ -1363,13 +1550,21 @@ def resolve_affected_binaries(
                 affected_tpu_tests=_run_all_tpu_tests(changed),
                 affected_tpu_host=True,
                 affected_tpu_host_bins=TPU_HOST_TEST_BINS,
+                dirty_diff_mismatch=dirty_diff_mismatch,
             )
 
     pre_rev, post_rev = _resolve_diff_endpoints(repo_real, diff_label)
+    eff_allow_comment_skip = (
+        allow_comment_only_skip
+        if allow_comment_only_skip is not None
+        else (os.environ.get("HYDRA3_AFFECTED_NO_COMMENT_SKIP", "").strip() != "1")
+    ) and (not dirty_diff_mismatch)
     semantic_changed: list[str] = []
     comment_only_files: list[str] = []
     for rel in changed:
-        is_cmt_only = _is_comment_only_changed_file(repo_real, rel, pre_rev, post_rev)
+        is_cmt_only = eff_allow_comment_skip and _is_comment_only_changed_file(
+            repo_real, rel, pre_rev, post_rev
+        )
         if (
             is_cmt_only
             and rel in orig_worktree_changed
@@ -1627,6 +1822,7 @@ def resolve_affected_binaries(
             affected_tpu_tests=tpu_tests,
             affected_tpu_host=tpu_host_hit,
             affected_tpu_host_bins=tpu_host_bins,
+            dirty_diff_mismatch=dirty_diff_mismatch,
         )
 
     reachable = _bfs_reachable(seed_ids, fwd)
@@ -1661,6 +1857,7 @@ def resolve_affected_binaries(
         affected_tpu_host=tpu_host_hit,
         affected_tpu_host_bins=tpu_host_bins,
         affected_gtest_filters=affected_gtest_filters,
+        dirty_diff_mismatch=dirty_diff_mismatch,
     )
 
 
@@ -1686,6 +1883,7 @@ def resolve_affected_ctests(
     base_ref: str | None = None,
     *,
     auto_rebuild_rust: bool | None = None,
+    allow_comment_only_skip: bool | None = None,
 ) -> AffectedPlan:
     """Resolve the exact subset of CTests affected by git diff using Ninja deps + CTest JSON."""
     repo_real = os.path.realpath(repo_dir)
@@ -1766,6 +1964,7 @@ def resolve_affected_ctests(
         sorted(bin_to_tests),
         base_ref,
         auto_rebuild_rust=auto_rebuild_rust,
+        allow_comment_only_skip=allow_comment_only_skip,
     )
     if bin_plan.run_all:
         return AffectedPlan(
@@ -1781,6 +1980,7 @@ def resolve_affected_ctests(
             affected_tpu_tests=bin_plan.affected_tpu_tests or TPU_CPU_CORE_TESTS,
             affected_tpu_host=True,
             affected_tpu_host_bins=bin_plan.affected_tpu_host_bins or TPU_HOST_TEST_BINS,
+            dirty_diff_mismatch=bin_plan.dirty_diff_mismatch,
         )
 
     selected: set[str] = set()
@@ -1837,6 +2037,7 @@ def resolve_affected_ctests(
         affected_tpu_host=bin_plan.affected_tpu_host,
         affected_tpu_host_bins=bin_plan.affected_tpu_host_bins,
         affected_gtest_filters=effective_gtest_filters,
+        dirty_diff_mismatch=bin_plan.dirty_diff_mismatch,
     )
 
 

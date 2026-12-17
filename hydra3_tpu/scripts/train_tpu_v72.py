@@ -45,6 +45,7 @@ if os.environ.get("JAX_COMPILATION_CACHE_DIR"):
     os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
     os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1")
     os.environ.setdefault("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all")
+    os.environ.setdefault("JAX_COMPILATION_CACHE_MAX_SIZE", "4294967296")
 
 import jax
 import jax.numpy as jnp
@@ -152,22 +153,27 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _link_or_copy_atomic(src: Path, dst: Path) -> None:
     """Atomically publish `src` to `dst` via hardlink (0 extra space) or fsynced copy fallback."""
+    src_real = src.resolve(strict=True)
+    if not dst.is_symlink() and dst.exists():
+        with contextlib.suppress(OSError):
+            if os.path.samefile(src_real, dst):
+                return
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
-    if tmp.exists():
+    if tmp.exists() or tmp.is_symlink():
         with contextlib.suppress(OSError):
             tmp.unlink()
     try:
         try:
-            os.link(src, tmp)
+            os.link(src_real, tmp)
         except OSError:
-            shutil.copy2(src, tmp)
+            shutil.copy2(src_real, tmp)
             with tmp.open("rb") as f:
                 os.fsync(f.fileno())
         os.replace(tmp, dst)
         _fsync_dir(dst.parent)
     except BaseException:
-        if tmp.exists():
+        if tmp.exists() or tmp.is_symlink():
             with contextlib.suppress(OSError):
                 tmp.unlink()
         raise

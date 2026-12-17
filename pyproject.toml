@@ -58,7 +58,7 @@ lint-shell = "bash -lc 'find scripts hydra3_tpu -maxdepth 3 \\( -name \"*.sh\" -
 lint-toml = "taplo check pyproject.toml native/bc/Cargo.toml .cargo/config.toml"
 test-scripts = "pytest -q scripts/cluster"
 test-tpu = "python scripts/run_check_all.py build/hydra3 mahcu/assets --tpu-only --build --require-tpu --require-tpu-host"
-test-tpu-host = "python scripts/_mem_guard.py --label test-tpu-host -- bash -lc 'cmake -S hydra3_tpu/cpp -B build/hydra3-tpu -G Ninja -DHYDRA3_TPU_BUILD_PYTHON=ON && extra=(); if ninja -C build/hydra3-tpu -t query _mahcu_tpu_ext >/dev/null 2>&1; then extra=(_mahcu_tpu_ext); fi; cmake --build build/hydra3-tpu --target test_mahcu_tpu_host test_ext_mortal_host test_ext_epsilon_host ${extra[*]} -j && build/hydra3-tpu/test_mahcu_tpu_host mahcu/assets && build/hydra3-tpu/test_ext_mortal_host mahcu/assets && build/hydra3-tpu/test_ext_epsilon_host mahcu/assets'"
+test-tpu-host = "python scripts/_mem_guard.py --label test-tpu-host -- bash -lc 'set -e; cmake -S hydra3_tpu/cpp -B build/hydra3-tpu -G Ninja -DHYDRA3_TPU_BUILD_PYTHON=ON; extra=(); if ninja -C build/hydra3-tpu -t query _mahcu_tpu_ext >/dev/null 2>&1; then extra=(_mahcu_tpu_ext); fi; cmake --build build/hydra3-tpu --target test_mahcu_tpu_host test_ext_mortal_host test_ext_epsilon_host ${extra[*]} -j; build/hydra3-tpu/test_mahcu_tpu_host mahcu/assets; build/hydra3-tpu/test_ext_mortal_host mahcu/assets; build/hydra3-tpu/test_ext_epsilon_host mahcu/assets'"
 lint-all = "python scripts/run_lint_all.py"
 eval-v72 = "python scripts/eval_mahcu_aivat.py"
 eval-v72-diff = "python scripts/v72_paired_eval_diff.py"

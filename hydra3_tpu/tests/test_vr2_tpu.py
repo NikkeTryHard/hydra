@@ -26,6 +26,7 @@ os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", str(_REPO_ROOT / ".pixi" / "j
 os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
 os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1")
 os.environ.setdefault("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all")
+os.environ.setdefault("JAX_COMPILATION_CACHE_MAX_SIZE", "4294967296")
 _TPU_PKG_ROOT = _REPO_ROOT / "hydra3_tpu"
 _TPU_SCRIPTS_DIR = _TPU_PKG_ROOT / "scripts"
 _BUILD_W112 = Path("/home/cachybtw/tmp/build_mahcu_tpu_w112")
