@@ -114,11 +114,10 @@ def _extract_itanium_base_and_tokens(raw: str) -> tuple[str, frozenset[str]]:
                 length >= 3
                 and end <= n
                 and (raw[j].isalpha() or raw[j] == "_")
+                and not (raw[j] == "_" and k > 0 and raw[k - 1] == "S")
                 and all(c.isalnum() or c == "_" for c in raw[j:end])
             ):
                 tokens.append(raw[j:end])
-                k = end
-                continue
         k += 1
     return base or raw, frozenset(tokens)
 

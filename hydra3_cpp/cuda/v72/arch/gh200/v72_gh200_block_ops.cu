@@ -46,8 +46,10 @@ constexpr int bwd_w384_bounds_occ() noexcept {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
     if constexpr (kNumSrc == 1) {
         return kHasLoopEmb ? 7 : 8;  // 6-7.5 KiB SMEM -> 8 CTAs/SM (64 regs)
-    } else if constexpr (kNumSrc <= 3) {
-        return kHasLoopEmb ? 6 : 7;  // 24-30 KiB SMEM -> 7 CTAs/SM (72 regs -> 56 rows/SM)
+    } else if constexpr (kNumSrc == 2) {
+        return kHasLoopEmb ? 6 : 7;  // 24 KiB SMEM -> 7 CTAs/SM (72 regs -> 56 rows/SM)
+    } else if constexpr (kNumSrc == 3) {
+        return 6;  // 31 KiB SMEM -> 6 CTAs/SM (80 regs -> STACK: 0 on CUDA 12.9 sm_90a)
     } else {
         return kHasLoopEmb ? 5 : 6;  // 36 KiB SMEM -> 6 CTAs/SM (80 regs -> 48 rows/SM)
     }
