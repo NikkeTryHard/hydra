@@ -442,6 +442,11 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
         u32 passed_done = 0U;
         u64 seen_discs = 0ULL;
         const int actor = ws.actor;
+        const bool claim_disc_win =
+            (ws.target >= 0 && ws.kan_declared == 0U && ws.last_player >= 0 &&
+             ws.last_player < kPlayers);
+        const int claim_last_p = claim_disc_win ? ws.last_player : -1;
+        const int claim_dist_actor = claim_disc_win ? ((actor - claim_last_p) & 3) : 0;
         bool found_hist_riichi = false;
         for (int stp = ws.round_step - 1; stp >= 0; --stp) {
             int a = 0;
@@ -462,7 +467,8 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
                 continue;
             }
             const bool is_disc = (act >= 0 && act < kTileTypesWithRed) || act == kActionTsumogiri;
-            const bool is_call = (act >= kActionPon && act <= kActionChiRRed);
+            const bool is_call =
+                (act >= kActionPon && act <= kActionChiRRed) || is_self_kan_action(act);
             if (is_disc) {
                 int tile = -1;
                 bool is_tsumo = (tg == 1 || act == kActionTsumogiri);
@@ -480,6 +486,8 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
                 if (tile < 0 && act >= 0 && act < kTileTypesWithRed) {
                     tile = act;
                 }
+                const bool is_live_claim_disc =
+                    claim_disc_win && (stp == ws.round_step - 1) && (a == claim_last_p);
                 if (a != actor) {
                     const int o_a = (a - actor + 3) & 3;
                     passed_done |= 1U << static_cast<u32>(o_a);
@@ -487,16 +495,23 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
                 if (tile >= 0 && tile < kTileTypesWithRed) {
                     const int face = to_tile_type(tile);
                     const u64 fbit = 1ULL << static_cast<u32>(face);
-                    if ((passed_done & 1U) == 0U) {
-                        ws.passed_mask[0] |= fbit;
+#pragma unroll
+                    for (int o = 0; o < 3; ++o) {
+                        if (((passed_done >> static_cast<u32>(o)) & 1U) == 0U) {
+                            if (is_live_claim_disc) {
+                                const int op = (actor + 1 + o) & 3;
+                                const int dist_op = (op - claim_last_p) & 3;
+                                if (dist_op > 0 && dist_op < claim_dist_actor) {
+                                    ws.passed_mask[o] |= fbit;
+                                }
+                            } else {
+                                ws.passed_mask[o] |= fbit;
+                            }
+                        }
                     }
-                    if ((passed_done & 2U) == 0U) {
-                        ws.passed_mask[1] |= fbit;
+                    if (!is_live_claim_disc) {
+                        seen_discs |= fbit;
                     }
-                    if ((passed_done & 4U) == 0U) {
-                        ws.passed_mask[2] |= fbit;
-                    }
-                    seen_discs |= fbit;
                     if (ws.seen_call[a] == 0U) {
                         if (is_tsumo) {
                             if (ws.streak_done[a] == 0U) {
@@ -617,7 +632,7 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
                 if (ws.opp_first_slot[o][f] < 0) {
                     ws.opp_first_slot[o][f] = static_cast<i8>(s);
                 }
-                if (s < 6 && f < 27) {
+                if (s < 6 && f < 27 && (ws.riichi[p] != 0U || omc >= 2)) {
                     const int rd = f % 9;
                     const int base = f - rd;
                     if (rd == 2) {
@@ -1070,14 +1085,34 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
                     sum_sc += (s1 >= 4U || s2 >= 4U) ? 2 : ((s1 >= 3U || s2 >= 3U) ? 1 : 0);
                 }
                 adj_kabe = __fdiv_rn(static_cast<float>(sum_sc), static_cast<float>(2 * n_sh));
-                if (r <= 2) {
-                    const u8 nb = ws.seen[f + 1];
-                    no_chance = (nb >= 4U) ? 1.0F : 0.0F;
-                    one_chance = (nb == 3U) ? 1.0F : 0.0F;
-                } else if (r >= 6) {
-                    const u8 nb = ws.seen[f - 1];
-                    no_chance = (nb >= 4U) ? 1.0F : 0.0F;
-                    one_chance = (nb == 3U) ? 1.0F : 0.0F;
+                if (r <= 2 || r >= 6) {
+                    int k_min = 4;
+                    if (r >= 2) {
+                        const int s_lo = static_cast<int>(ws.seen[f - 2]);
+                        const int s_hi = static_cast<int>(ws.seen[f - 1]);
+                        const int b = (s_lo > s_hi) ? s_lo : s_hi;
+                        if (b < k_min) {
+                            k_min = b;
+                        }
+                    }
+                    if (r >= 1 && r <= 7) {
+                        const int s_lo = static_cast<int>(ws.seen[f - 1]);
+                        const int s_hi = static_cast<int>(ws.seen[f + 1]);
+                        const int b = (s_lo > s_hi) ? s_lo : s_hi;
+                        if (b < k_min) {
+                            k_min = b;
+                        }
+                    }
+                    if (r <= 6) {
+                        const int s_lo = static_cast<int>(ws.seen[f + 1]);
+                        const int s_hi = static_cast<int>(ws.seen[f + 2]);
+                        const int b = (s_lo > s_hi) ? s_lo : s_hi;
+                        if (b < k_min) {
+                            k_min = b;
+                        }
+                    }
+                    no_chance = (k_min >= 4) ? 1.0F : 0.0F;
+                    one_chance = (k_min == 3) ? 1.0F : 0.0F;
                 }
                 u64 adj_m = 0ULL;
                 if (r >= 2) {
@@ -1160,7 +1195,8 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
                 if ((gm & fbit) != 0ULL) {
                     d = 0.0F;
                 } else if (f >= 27) {
-                    d = 1.0F;
+                    const int sf = static_cast<int>(ws.seen[f]);
+                    d = (sf >= 4) ? 0.0F : ((sf == 3) ? 0.15F : ((sf == 2) ? 0.5F : 1.0F));
                 } else {
                     const int r = f % 9;
                     const int b = f - r;
@@ -1613,8 +1649,10 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             u8 urm = 0U;
             int urem = 0;
             const u8* dk = batch.deck + fast::deck_idx(game, 0);
-            const int hi_ix = (dk[kDeckPerSeatFlagOff] != 0U) ? kFirstDrawIndex : nd;
-            for (int ix = 0; ix <= hi_ix && ix < kPhysicalTiles; ++ix) {
+            const int raw_hi = (dk[kDeckPerSeatFlagOff] != 0U) ? kFirstDrawIndex : nd;
+            const int hi_ix = (raw_hi < kPhysicalTiles) ? raw_hi : (kPhysicalTiles - 1);
+            int live_left = ws.wall_rem;
+            for (int ix = hi_ix; ix >= 0; --ix) {
                 const bool is_rev_dora = (ix & 1) == 1 && ix <= kFirstDoraIndicatorIndex &&
                     ix >= kFirstDoraIndicatorIndex - 2 * (n_dora - 1);
                 const bool is_drawn_rinshan =
@@ -1629,12 +1667,13 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
                     if (is_red_tile(tile)) {
                         urm |= static_cast<u8>(1U << static_cast<u32>(tile - 34));
                     }
-                    if (ix >= ld) {
+                    if (ix >= ld && live_left > 0) {
                         ws.wall_bag[to_tile_type(tile)] += 1U;
                         if (is_red_tile(tile)) {
                             ++wred;
                             wrm |= static_cast<u8>(1U << static_cast<u32>(tile - 34));
                         }
+                        --live_left;
                     }
                 }
             }
@@ -1725,8 +1764,10 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
             u8 wrm = 0U;
             u8 urm = 0U;
             int urem = 0;
-            const int hi_ix = (st.round.per_seat_queues != 0U) ? kFirstDrawIndex : nd;
-            for (int ix = 0; ix <= hi_ix && ix < kPhysicalTiles; ++ix) {
+            const int raw_hi = (st.round.per_seat_queues != 0U) ? kFirstDrawIndex : nd;
+            const int hi_ix = (raw_hi < kPhysicalTiles) ? raw_hi : (kPhysicalTiles - 1);
+            int live_left = ws.wall_rem;
+            for (int ix = hi_ix; ix >= 0; --ix) {
                 const bool is_rev_dora = (ix & 1) == 1 && ix <= kFirstDoraIndicatorIndex &&
                     ix >= kFirstDoraIndicatorIndex - 2 * (n_dora - 1);
                 const bool is_drawn_rinshan =
@@ -1741,12 +1782,13 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_priv_kern
                     if (is_red_tile(tile)) {
                         urm |= static_cast<u8>(1U << static_cast<u32>(tile - 34));
                     }
-                    if (ix >= ld) {
+                    if (ix >= ld && live_left > 0) {
                         ws.wall_bag[to_tile_type(tile)] += 1U;
                         if (is_red_tile(tile)) {
                             ++wred;
                             wrm |= static_cast<u8>(1U << static_cast<u32>(tile - 34));
                         }
+                        --live_left;
                     }
                 }
             }

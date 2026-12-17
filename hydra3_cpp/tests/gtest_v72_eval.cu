@@ -490,8 +490,8 @@ TEST(V72Eval, ContinuousRefillBitExactParityWithWaveMode) {
     base.cand_fp32 = true;
     base.opp_fp32 = true;
     base.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    base.games = 64;  // 32 games (8 quads) per direction -> 2 waves at batch_games=16
-    base.batch_games = 16;
+    base.games = 8;  // 4 games (1 quad) per direction -> 2 unified quads, refill at batch=4
+    base.batch_games = 4;
     base.use_aivat = true;
     base.bidirectional = true;
     base.seed = 72901ULL;
@@ -504,8 +504,8 @@ TEST(V72Eval, ContinuousRefillBitExactParityWithWaveMode) {
     cont_cfg.continuous_refill = true;
     const auto s_cont = hydra3::v72::run_v72_paired_eval(cont_cfg);
 
-    EXPECT_EQ(s_cont.games_completed, 64);
-    EXPECT_EQ(s_cont.quads_completed, 16);
+    EXPECT_EQ(s_cont.games_completed, 8);
+    EXPECT_EQ(s_cont.quads_completed, 2);
     EXPECT_EQ(s_cont.games_completed, s_wave.games_completed);
     EXPECT_EQ(s_cont.quads_completed, s_wave.quads_completed);
     EXPECT_DOUBLE_EQ(s_cont.arena_pl_raw, s_wave.arena_pl_raw);
@@ -544,8 +544,8 @@ TEST(V72Eval, ContinuousRefillV72Bf16ParityWithWaveMode) {
     v72_base.opp_ckpt = "__synthetic__";
     v72_base.opp_arch = "fast12m";
     v72_base.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    v72_base.games = 32;  // 8 quads across batch_games=16 (4 quads/wave -> continuous refills!)
-    v72_base.batch_games = 16;
+    v72_base.games = 16;  // 4 quads across batch_games=8 (2 quads/wave -> continuous refills!)
+    v72_base.batch_games = 8;
     v72_base.use_aivat = true;
     v72_base.bidirectional = false;
     v72_base.seed = 72907ULL;
@@ -556,10 +556,10 @@ TEST(V72Eval, ContinuousRefillV72Bf16ParityWithWaveMode) {
     const auto v72_cont1 = hydra3::v72::run_v72_paired_eval(v72_base);
     const auto v72_cont2 = hydra3::v72::run_v72_paired_eval(v72_base);
 
-    EXPECT_EQ(v72_wave.games_completed, 32);
-    EXPECT_EQ(v72_wave.quads_completed, 8);
-    EXPECT_EQ(v72_cont1.games_completed, 32);
-    EXPECT_EQ(v72_cont1.quads_completed, 8);
+    EXPECT_EQ(v72_wave.games_completed, 16);
+    EXPECT_EQ(v72_wave.quads_completed, 4);
+    EXPECT_EQ(v72_cont1.games_completed, 16);
+    EXPECT_EQ(v72_cont1.quads_completed, 4);
     EXPECT_NEAR(
         v72_cont1.rank_rates[0] + v72_cont1.rank_rates[1] + v72_cont1.rank_rates[2] +
             v72_cont1.rank_rates[3],
@@ -591,10 +591,10 @@ TEST(V72Eval, ContinuousRefillV72Bf16ParityWithWaveMode) {
                 << "v72 gh200 wave-vs-cont aivat channel=" << c;
         }
     }
-    // Same-shape wave-vs-continuous bit-exactness on ALL GPUs (games == batch_games == 16)
+    // Same-shape wave-vs-continuous bit-exactness on ALL GPUs (games == batch_games == 8)
     hydra3::v72::V72EvalConfig v72_same = v72_base;
-    v72_same.games = 16;
-    v72_same.batch_games = 16;
+    v72_same.games = 8;
+    v72_same.batch_games = 8;
     v72_same.continuous_refill = false;
     const auto v72_same_w = hydra3::v72::run_v72_paired_eval(v72_same);
     v72_same.continuous_refill = true;

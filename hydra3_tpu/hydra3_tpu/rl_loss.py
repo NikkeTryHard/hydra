@@ -189,14 +189,16 @@ def hlgauss_ce_loss(
 
 
 def rank4_soft_ce_loss(logits: jax.Array, soft_targets: jax.Array) -> jax.Array:
-    """Exact 4-seat simultaneous rank4 soft-CE (ALWAYS divided by 4*B; v72_heads.cu:734-802)."""
+    """Exact 4-seat simultaneous rank4 soft-CE normalized by active seat count (CUDA parity)."""
     # logits: [B, 4, 4], soft_targets: [B, 4, 4]
     qsum = jnp.sum(soft_targets.astype(jnp.float32), axis=-1, keepdims=True)
     active = qsum > 0.5
     q = jnp.where(active, soft_targets.astype(jnp.float32) / jnp.maximum(qsum, 1.0e-30), 0.0)
     log_p = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
     per_seat = -jnp.sum(q * log_p, axis=-1)
-    return jnp.sum(jnp.where(active[..., 0], per_seat, 0.0)) / float(logits.shape[0] * 4)
+    active_m = active[..., 0]
+    n_active = jnp.maximum(jnp.sum(active_m.astype(jnp.float32)), 1.0)
+    return jnp.sum(jnp.where(active_m, per_seat, 0.0)) / n_active
 
 
 def unpack_b2_bits(mask_u32_pair: jax.Array) -> jax.Array:
@@ -476,9 +478,9 @@ def apply_crn_group_loo(
     """Zero-bias leave-one-out CRN wall-luck control variate across 4-lane duplicate-wall quads.
 
     For each decision `(t, 4q+k)`, averages the advantages of the 3 peer lanes `j != k` in quad `q`
-    that visited the exact same `(quad_gen, round, honba, actor_seat)` deal. Allows signed
-    `beta in [-3.0, 1.0]` (handling negative `r = -0.93` 1v3 league peer correlation) and uses
-    strictly out-of-sample lagged `beta_lag` whenever provided (zero in-sample bias!).
+    that visited the exact same non-negative `(quad_gen, round, honba, actor_seat)` key (`crn_key < 0`
+    explicitly disables LOO, e.g. on `1v3` league quads with disjoint hero seats). Uses strictly
+    out-of-sample lagged `beta_lag` whenever provided (zero in-sample bias!).
     """
     T, B = adv_td.shape
     if crn_group != 4 or (B % 4) != 0 or B < 4:
@@ -500,7 +502,7 @@ def apply_crn_group_loo(
         act_p = jnp.stack([act_q[:, j, :] for j in peers], axis=1)[:, None, :, :]  # [Q, 1, 3, T']
         adv_p = jnp.stack([adv_q[:, j, :] for j in peers], axis=1)[:, None, :, :]  # [Q, 1, 3, T']
 
-        eq = act_p & (key_k == key_p)  # [Q, T, 3, T']
+        eq = act_p & (key_k >= 0) & (key_k == key_p)  # [Q, T, 3, T']
         eq_f = eq.astype(jnp.float32)
         cnt_p = jnp.sum(eq_f, axis=-1)  # [Q, T, 3]
         matched_p = cnt_p > 0.0
@@ -1780,6 +1782,7 @@ def privq_fork_pair_loss(
     accepts_fix_jac = _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian")
 
     if can_tiled_sb:
+        use_interpret = bool(ops.get("_interpret", False))
         tok_pub = (
             lax.bitcast_convert_type(tokens_priv_bf16, jnp.bfloat16)
             if tokens_priv_bf16.dtype == jnp.uint16
@@ -1820,14 +1823,20 @@ def privq_fork_pair_loss(
                     events_u32,
                     event_lens,
                     fp32_matmul=False,
+                    interpret=use_interpret,
                     return_padded_40=True,
                 )
+        stem_kw: dict[str, Any] = {"tokens_priv_extra_bf16": tok_priv}
+        if _fn_accepts_kwarg(stem_pack_3g, "interpret") and (
+            "interpret" not in getattr(stem_pack_3g, "keywords", {})
+        ):
+            stem_kw["interpret"] = use_interpret
         r0_sb, _, orig_B = stem_pack_3g(
             privq_params,
             cfg,
             tok_pub,
             eg_40,
-            tokens_priv_extra_bf16=tok_priv,
+            **stem_kw,
         )
         sw_b = privq_params.get("_stacked_backbone_w") if isinstance(privq_params, dict) else None
         if sw_b is None:

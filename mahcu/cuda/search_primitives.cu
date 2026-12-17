@@ -43,6 +43,15 @@ struct CopyIndexedPairsArgs {
     bool enable_per_seat_queues = false;
 };
 
+struct EnablePerSeatArgs {
+    int dst_offset = 0;
+    int count = 0;
+    int pair_stride = 0;
+    bool use_red_fives = true;
+    bool enable_ura_dora = true;
+    bool enable_single_double_yakuman = false;
+};
+
 struct InjectArgs {
     BeliefWorldInjectViews v{};
     bool use_red_fives = true;
@@ -410,6 +419,147 @@ __global__ void __launch_bounds__(128, 4) copy_indexed_pairs_kernel(
 }
 
 __global__ void __launch_bounds__(
+    kSearchBlock,
+    4
+) enable_per_seat_queues_kernel(fast::DeviceBatch batch, Tables tables, EnablePerSeatArgs args) {
+    const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int total = (args.pair_stride > 0) ? (2 * args.count) : args.count;
+    if (idx >= total || args.count <= 0) {
+        return;
+    }
+    int lane = args.dst_offset + idx;
+    if (args.pair_stride > 0) {
+        const int branch = (idx >= args.count) ? 1 : 0;
+        const int i = branch ? (idx - args.count) : idx;
+        lane = args.dst_offset + (branch ? args.pair_stride : 0) + i;
+    }
+    if (lane < 0 || lane >= batch.games) {
+        return;
+    }
+    const u32 rp = batch.hot[fast::aosoa_idx(lane, fast::kHotWords, fast::kRoundPack)];
+    if (((rp >> 27U) & 3U) != 0U) {
+        return;
+    }
+    u8* const dd = batch.deck + static_cast<std::size_t>(lane) * fast::kDeckStride;
+    if (dd[kDeckPerSeatFlagOff] != 0U) {
+        return;
+    }
+    const int next_ix = static_cast<int>(static_cast<i8>(rp & 0xFFU));
+    const int last_ix = static_cast<int>(static_cast<i8>((rp >> 8U) & 0xFFU));
+    if (next_ix < kDeadWallTiles - 1 || next_ix > kFirstDrawIndex) {
+        return;
+    }
+    for (int ix = next_ix + 1; ix <= kFirstDrawIndex; ++ix) {
+        dd[ix] = kDrawnDeckSentinel;
+    }
+    const int d = kFirstDrawIndex - next_ix;
+    const u32 f1 = batch.hot[fast::aosoa_idx(lane, fast::kHotWords, fast::kFlags1)];
+    const int dealer = static_cast<int>((f1 >> 10U) & 3U);
+    for (int p = 0; p < kPlayers; ++p) {
+        const int rel = (p - dealer) & 3;
+        dd[kDeckSeatCntOff + p] = static_cast<u8>((d - rel + 3) >> 2);
+    }
+    dd[kDeckPerSeatFlagOff] = 1U;
+
+    // Refresh cm.{has_yaku,fan,fu}[left_p][1] on 0->1 when claims are pending after a discard
+    // and per-seat draw queues shift next_drawer's next draw (`new_next_ix != next_ix`),
+    // matching `mahcu_tpu_pool.hpp:enable_per_seat_queues_on_state` with STACK: 0.
+    __shared__ InjectHeroWinSmem sh_hw;
+    const int tgt = static_cast<int>((f1 >> 21U) & 0x3FU) - 1;
+    const bool kan_decl = ((f1 >> 28U) & 1U) != 0U;
+    const int last_p = static_cast<int>((f1 >> 12U) & 7U) - 1;
+    if (tgt < 0 || tgt >= kTileTypesWithRed || kan_decl || last_p < 0 || last_p >= kPlayers) {
+        return;
+    }
+    const int left_p = (last_p + 1) & 3;
+    const int new_next_ix = peek_seat_draw_ix(dd, dd + kDeckSeatCntOff, dealer, left_p, last_ix);
+    if (new_next_ix == next_ix) {
+        return;
+    }
+    const int new_next_tile =
+        (new_next_ix >= 0 && new_next_ix < kPhysicalTiles) ? static_cast<int>(dd[new_next_ix]) : -1;
+    const int new_next_type = (new_next_tile >= 0 && new_next_tile < kTileTypesWithRed)
+        ? to_tile_type(new_next_tile)
+        : -1;
+
+    u32 hi_word = batch.hot[fast::aosoa_idx(lane, fast::kHotWords, fast::kHiMasksAndYaku)];
+    if (((hi_word >> 24U) & 0xFFU) != 0xFFU && new_next_tile >= 0) {
+        hi_word = (hi_word & 0x00FFFFFFU) | (static_cast<u32>(new_next_tile & 0xFF) << 24U);
+        batch.hot[fast::aosoa_idx(lane, fast::kHotWords, fast::kHiMasksAndYaku)] = hi_word;
+    }
+
+    fast::ColdMeta& cm = batch.cold[lane];
+    bool left_cw = false;
+    if (new_next_type >= 0) {
+        const u32 cw_lo =
+            batch.hot[fast::aosoa_idx(lane, fast::kHotWords, fast::kCanWinLo0 + left_p)];
+        const u32 cw_hi = (hi_word >> static_cast<u32>(left_p * 2)) & 3U;
+        left_cw = (new_next_type < 32)
+            ? (((cw_lo >> static_cast<u32>(new_next_type)) & 1U) != 0U)
+            : (((cw_hi >> static_cast<u32>(new_next_type - 32)) & 1U) != 0U);
+    }
+    if (!left_cw) {
+        cm.has_yaku[left_p][1] = 0U;
+        cm.fan[left_p][1] = 0;
+        cm.fu[left_p][1] = 0;
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const u32 f0 = batch.hot[fast::aosoa_idx(lane, fast::kHotWords, fast::kFlags0)];
+    const bool seat_rii = ((f0 >> static_cast<u32>(left_p)) & 1U) != 0U;
+    i8* const dora = sh_hw.dora[tid];
+#pragma unroll
+    for (int f = 0; f < kTileTypes; ++f) {
+        dora[f] = 0;
+    }
+#pragma unroll
+    for (int i = 0; i < kMaxDoraIndicators; ++i) {
+        const int ind = static_cast<int>(cm.dora_indicators[i]);
+        if (ind >= 0) {
+            dora[dora_of_indicator(to_tile_type(ind))] += 1;
+        }
+        if (seat_rii && args.enable_ura_dora) {
+            const int ura = static_cast<int>(cm.ura_dora_indicators[i]);
+            if (ura >= 0) {
+                dora[dora_of_indicator(to_tile_type(ura))] += 1;
+            }
+        }
+    }
+    const u32 hm = batch.hot[fast::aosoa_idx(lane, fast::kHotWords, fast::kHandM0 + left_p)];
+    const u32 hp = batch.hot[fast::aosoa_idx(lane, fast::kHotWords, fast::kHandP0 + left_p)];
+    const u32 hs = batch.hot[fast::aosoa_idx(lane, fast::kHotWords, fast::kHandS0 + left_p)];
+    const u32 hz = batch.hot[fast::aosoa_idx(lane, fast::kHotWords, fast::kHandZ0 + left_p)];
+    const int n_meld = static_cast<int>((hz >> 24U) & 7U);
+    i8* const h37 = sh_hw.hand37[tid];
+    expand_hand37_local(h37, hm, hp, hs, hz);
+    u16* const melds = sh_hw.melds[tid];
+#pragma unroll
+    for (int m = 0; m < kMaxMelds; ++m) {
+        melds[m] = batch.melds[fast::aosoa_idx(lane, 16, left_p * kMaxMelds + m)];
+    }
+    const int prev_wind = static_cast<int>(cm.round) / kPlayers;
+    const int seat_wind = static_cast<int>(cm.seat_wind[left_p]);
+    const YakuValue yv = yaku_evaluate(
+        tables,
+        h37,
+        melds,
+        n_meld,
+        new_next_tile,
+        seat_rii,
+        /*is_ron=*/false,
+        prev_wind,
+        seat_wind,
+        dora,
+        args.use_red_fives,
+        nullptr,
+        args.enable_single_double_yakuman
+    );
+    cm.has_yaku[left_p][1] = yv.has_yaku ? 1U : 0U;
+    cm.fan[left_p][1] = yv.fan;
+    cm.fu[left_p][1] = yv.fu;
+}
+
+__global__ void __launch_bounds__(
     64,
     4
 ) inject_belief_worlds_kernel(fast::DeviceBatch batch, Tables tables, InjectArgs args) {
@@ -748,19 +898,50 @@ __global__ void __launch_bounds__(
     }
 
 #pragma unroll 1
-    for (int rel = 0; rel < kPlayers; ++rel) {
-        const int seat = (hero + rel) & 3;
+    for (int pass = 0; pass < 5; ++pass) {
+        const int seat = (pass < kPlayers) ? ((hero + pass) & 3) : left_p;
         bool do_eval = false;
         bool is_ron = true;
         int win_tile = tgt;
         u32 opp_c = 0U;
-        const bool seat_rii = ((flags0 >> static_cast<u32>(seat)) & 1U) != 0U;
+        const bool seat_rii = (seat >= 0 && seat < kPlayers)
+            ? (((flags0 >> static_cast<u32>(seat)) & 1U) != 0U)
+            : false;
 
-        if (rel == 0) {
+        if (pass == 0) {
             if (hero_can_tsumo || hero_can_ron) {
                 is_ron = hero_can_ron;
                 win_tile = is_ron ? tgt : last_draw;
                 do_eval = (win_tile >= 0 && win_tile < kTileTypesWithRed);
+            }
+        } else if (pass == 4) {
+            // Rebuild cm_h.{has_yaku,fan,fu}[left_p][1] (kWinNextDraw) from THIS world's shuffled
+            // deck and ura-dora using the single shared yaku_evaluate call site (STACK: 0).
+            if (has_tgt && !kan_decl && !post_ron && left_p >= 0 && next_ix_c >= last_ix_c) {
+                const u8* const dk_l = batch.deck + static_cast<std::size_t>(k) * fast::kDeckStride;
+                const int dealer_l = static_cast<int>((flags1 >> 10U) & 3U);
+                const int draw_ix = (dk_l[kDeckPerSeatFlagOff] != 0U)
+                    ? peek_seat_draw_ix(dk_l, dk_l + kDeckSeatCntOff, dealer_l, left_p, last_ix_c)
+                    : next_ix_c;
+                const int next_tile = (draw_ix >= 0 && draw_ix < kPhysicalTiles)
+                    ? static_cast<int>(dk_l[draw_ix])
+                    : -1;
+                const int next_type = (next_tile >= 0 && next_tile < kTileTypesWithRed)
+                    ? to_tile_type(next_tile)
+                    : -1;
+                if (next_type >= 0) {
+                    const u32 cw_lo =
+                        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kCanWinLo0 + left_p)];
+                    const u32 cw_hi = (hi_word >> static_cast<u32>(left_p * 2)) & 3U;
+                    const bool left_cw = (next_type < 32)
+                        ? (((cw_lo >> static_cast<u32>(next_type)) & 1U) != 0U)
+                        : (((cw_hi >> static_cast<u32>(next_type - 32)) & 1U) != 0U);
+                    if (left_cw) {
+                        is_ron = false;
+                        win_tile = next_tile;
+                        do_eval = true;
+                    }
+                }
             }
         } else if (
             can_opp_claim && seat != last_p &&
@@ -777,7 +958,7 @@ __global__ void __launch_bounds__(
                                    (flags0 >> static_cast<u32>(20 + seat))) &
                                   1U) != 0U;
             const bool opp_kokushi_tgt =
-                ((opp_kokushi_tgt_mask >> static_cast<u32>(rel - 1)) & 1U) != 0U;
+                ((opp_kokushi_tgt_mask >> static_cast<u32>(pass - 1)) & 1U) != 0U;
             const bool ankan_blocks_ron =
                 is_ankan_chankan && (!args.enable_kokushi_ankan_chankan || !opp_kokushi_tgt);
             // Respect claim priority (`mask.hpp:204-295`): an opponent can only still hold an
@@ -863,7 +1044,7 @@ __global__ void __launch_bounds__(
             const int n_meld = static_cast<int>((hz >> 24U) & 7U);
             i8* const h37 = sh_hw.hand37[tid];
             expand_hand37_local(h37, hm, hp, hs, hz);
-            if (rel == 0 && !is_ron && h37[win_tile] > 0) {
+            if (pass == 0 && !is_ron && h37[win_tile] > 0) {
                 // Hero's 14-tile Tsumo hand already includes last_draw; yaku_evaluate folds
                 // `win_tile` in, matching pre-draw yaku_lookahead.
                 h37[win_tile] = static_cast<i8>(h37[win_tile] - 1);
@@ -889,10 +1070,11 @@ __global__ void __launch_bounds__(
                 nullptr,
                 args.enable_single_double_yakuman
             );
-            cm_h.has_yaku[seat][0] = yv.has_yaku ? 1U : 0U;
-            cm_h.fan[seat][0] = yv.fan;
-            cm_h.fu[seat][0] = yv.fu;
-            if (rel > 0) {
+            const int ycol = (pass == 4) ? 1 : 0;
+            cm_h.has_yaku[seat][ycol] = yv.has_yaku ? 1U : 0U;
+            cm_h.fan[seat][ycol] = yv.fan;
+            cm_h.fu[seat][ycol] = yv.fu;
+            if (pass > 0 && pass < kPlayers) {
                 if (yv.has_yaku || is_haitei_c || kan_decl) {
                     opp_c |= fast::kClaimRonBit;
                 } else {
@@ -902,7 +1084,7 @@ __global__ void __launch_bounds__(
             }
         }
 
-        if (rel > 0 && opp_c != 0U) {
+        if (pass > 0 && pass < kPlayers && opp_c != 0U) {
             fast::set_claim(clo, chi, seat, opp_c);
             batch.pmask[fast::aosoa_idx(k, 12, seat * 3 + 2)] = opp_c << 10U;
         }
@@ -1277,6 +1459,8 @@ __global__ void __launch_bounds__(
     const u32 hi_word = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHiMasksAndYaku)];
     const fast::ColdMeta& cm = batch.cold[g];
     const int hero = static_cast<int>((f1 >> 8U) & 3U);
+    const bool kan_decl = ((f1 >> 28U) & 1U) != 0U;
+    const int last_p = static_cast<int>((f1 >> 12U) & 7U) - 1;
     const int prev_wind = static_cast<int>(cm.round) / 4;
     const int nd = static_cast<int>(static_cast<i8>(rp & 0xFFU));
     const int ld = static_cast<int>(static_cast<i8>((rp >> 8U) & 0xFFU));
@@ -1298,9 +1482,22 @@ __global__ void __launch_bounds__(
 #pragma unroll 1
     for (int rel = 1; rel <= 3; ++rel) {
         const int opp = (hero + rel) & 3;
-        const u32 cw_lo = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kCanWinLo0 + opp)];
-        const u32 cw_hi = (hi_word >> static_cast<u32>(opp * 2)) & 3U;
-        const u64 cw = static_cast<u64>(cw_lo) | (static_cast<u64>(cw_hi) << 32U);
+        u64 cw = 0ULL;
+        if (kan_decl && opp == last_p) {
+            const u32 chm = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + opp)];
+            const u32 chp = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + opp)];
+            const u32 chs = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + opp)];
+            const u32 chz = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + opp)];
+            cw = swar::fast_can_win_mask(tables, chm, chp, chs, chz);
+            if (((chz >> 24U) & 7U) == 0U) {
+                cw |= kokushi_wait_mask_swar(chm, chp, chs, chz);
+            }
+        } else {
+            const u32 cw_lo =
+                batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kCanWinLo0 + opp)];
+            const u32 cw_hi = (hi_word >> static_cast<u32>(opp * 2)) & 3U;
+            cw = static_cast<u64>(cw_lo) | (static_cast<u64>(cw_hi) << 32U);
+        }
         const std::size_t out_idx =
             static_cast<std::size_t>(g) * 3U + static_cast<std::size_t>(rel - 1);
         if (args.wait_u64_out != nullptr) {
@@ -1365,7 +1562,197 @@ __global__ void __launch_bounds__(
     }
 }
 
+__global__ void __launch_bounds__(kSearchBlock, 4) extract_v72_b2_wait_danger_state_kernel(
+    const State* states,
+    Tables tables,
+    B2WaitDangerArgs args
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int g = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (g >= args.games) {
+        return;
+    }
+
+    __shared__ B2WaitDangerShared sh;
+    const State& st = states[g];
+    const int hero = static_cast<int>(st.current_player) & 3;
+    const int prev_wind = static_cast<int>(st.round.round) / 4;
+    const bool is_haitei = (st.round.next_deck_ix < st.round.last_deck_ix);
+    const bool kan_decl = st.round.kan_declared;
+    const int last_p = static_cast<int>(st.round.last_player);
+
+    i8* const dora0 = sh.dora0[tid];
+#pragma unroll
+    for (int t = 0; t < kTileTypes; ++t) {
+        dora0[t] = 0;
+    }
+#pragma unroll
+    for (int i = 0; i < kMaxDoraIndicators; ++i) {
+        const int ind = static_cast<int>(st.round.dora_indicators[i]);
+        if (ind >= 0) {
+            dora0[dora_of_indicator(to_tile_type(ind))] += 1;
+        }
+    }
+
+#pragma unroll 1
+    for (int rel = 1; rel <= 3; ++rel) {
+        const int opp = (hero + rel) & 3;
+        u64 cw = 0ULL;
+        if (kan_decl && opp == last_p) {
+            u32 chm = 0U;
+            u32 chp = 0U;
+            u32 chs = 0U;
+            u32 chz = 0U;
+            u32 sm = 0U;
+            u32 sp = 0U;
+            u32 ss = 0U;
+            for (int r = 0; r < 9; ++r) {
+                const u32 cm_v = static_cast<u32>(st.players.hand[opp][r]);
+                const u32 cp_v = static_cast<u32>(st.players.hand[opp][9 + r]);
+                const u32 cs_v = static_cast<u32>(st.players.hand[opp][18 + r]);
+                chm |= cm_v << static_cast<u32>(r * 3);
+                chp |= cp_v << static_cast<u32>(r * 3);
+                chs |= cs_v << static_cast<u32>(r * 3);
+                sm += cm_v;
+                sp += cp_v;
+                ss += cs_v;
+            }
+            for (int h = 0; h < 7; ++h) {
+                chz |= static_cast<u32>(st.players.hand[opp][27 + h]) << static_cast<u32>(h * 3);
+            }
+            chm |= sm << 27U;
+            chp |= sp << 27U;
+            chs |= ss << 27U;
+            cw = swar::fast_can_win_mask(tables, chm, chp, chs, chz);
+            if (st.players.meld_counts[opp] == 0) {
+                cw |= kokushi_wait_mask_swar(chm, chp, chs, chz);
+            }
+        } else {
+            for (int t = 0; t < kTileTypes; ++t) {
+                if (st.players.can_win[opp][t]) {
+                    cw |= 1ULL << static_cast<u32>(t);
+                }
+            }
+        }
+        const std::size_t out_idx =
+            static_cast<std::size_t>(g) * 3U + static_cast<std::size_t>(rel - 1);
+        if (args.wait_u64_out != nullptr) {
+            args.wait_u64_out[out_idx] = cw;
+        }
+        if (args.danger_u64_out == nullptr) {
+            continue;
+        }
+        const bool furiten = is_furiten(st.players, opp);
+        if (furiten || cw == 0ULL) {
+            args.danger_u64_out[out_idx] = 0ULL;
+            continue;
+        }
+        if (st.players.riichi[opp] || is_haitei) {
+            args.danger_u64_out[out_idx] = cw;
+            continue;
+        }
+        const int n_meld = static_cast<int>(st.players.meld_counts[opp]);
+        const int opp_wind = static_cast<int>(st.round.seat_wind[opp]);
+        i8* const h37 = sh.hand37[tid];
+        for (int f = 0; f < kTileTypesWithRed; ++f) {
+            h37[f] = st.players.hand_with_red[opp][f];
+        }
+        u16* const melds = sh.melds[tid];
+#pragma unroll
+        for (int m = 0; m < kMaxMelds; ++m) {
+            melds[m] = st.players.melds[opp][m];
+        }
+        u64 danger_mask = 0ULL;
+        u64 rest = cw;
+        while (rest != 0ULL) {
+            const int t = __ffsll(static_cast<long long>(rest)) - 1;
+            rest &= rest - 1ULL;
+            if (t < 0 || t >= kTileTypes) {
+                continue;
+            }
+            const YakuValue yv = yaku_evaluate(
+                tables,
+                h37,
+                melds,
+                n_meld,
+                t,
+                false,
+                /*is_ron=*/true,
+                prev_wind,
+                opp_wind,
+                dora0,
+                args.use_red_fives,
+                nullptr,
+                args.enable_single_double_yakuman
+            );
+            if (yv.has_yaku) {
+                danger_mask |= (1ULL << static_cast<u32>(t));
+            }
+        }
+        args.danger_u64_out[out_idx] = danger_mask;
+    }
+}
+
 }  // namespace
+
+void launch_enable_per_seat_queues(
+    const fast::DeviceBatch& batch,
+    const Tables& tables,
+    const RuleConfig& rules,
+    int dst_offset,
+    int count,
+    int pair_stride,
+    cudaStream_t stream
+) {
+    if (count <= 0 || batch.games <= 0) {
+        return;
+    }
+    const int total = (pair_stride > 0) ? (2 * count) : count;
+    const unsigned int blocks =
+        static_cast<unsigned int>((total + kSearchBlock - 1) / kSearchBlock);
+    const EnablePerSeatArgs args{
+        dst_offset,
+        count,
+        pair_stride,
+        rules.use_red_fives,
+        rules.enable_ura_dora,
+        rules.enable_single_double_yakuman
+    };
+    enable_per_seat_queues_kernel<<<blocks, static_cast<unsigned int>(kSearchBlock), 0U, stream>>>(
+        batch,
+        tables,
+        args
+    );
+}
+
+void launch_extract_v72_b2_wait_danger_state(
+    const State* states,
+    int games,
+    const Tables& tables,
+    const RuleConfig& rules,
+    u64* d_wait_u64,
+    u64* d_danger_u64,
+    cudaStream_t stream
+) {
+    if (games <= 0 || states == nullptr || (d_wait_u64 == nullptr && d_danger_u64 == nullptr)) {
+        return;
+    }
+    const unsigned int blocks =
+        static_cast<unsigned int>((games + kSearchBlock - 1) / kSearchBlock);
+    const B2WaitDangerArgs args{
+        games,
+        rules.use_red_fives,
+        rules.enable_ura_dora,
+        rules.enable_single_double_yakuman,
+        d_wait_u64,
+        d_danger_u64
+    };
+    extract_v72_b2_wait_danger_state_kernel<<<
+        blocks,
+        static_cast<unsigned int>(kSearchBlock),
+        0U,
+        stream>>>(states, tables, args);
+}
 
 void launch_extract_v72_b2_wait_danger(
     const fast::DeviceBatch& batch,

@@ -506,7 +506,12 @@ void v72_model_forward(
     ws.last_fwd_used_gh200_eg_bf16 = false;
     ws.last_fwd_used_gh200_zero_ar = false;
     if (use_gh200) {
-        ws.gh200_exec.ensure_bound(ws.arena, ws.arena_bytes, ws.cublas_ws);
+        ws.gh200_exec.ensure_bound(
+            ws.arena,
+            ws.arena_bytes,
+            ws.cublas_ws,
+            reinterpret_cast<std::uintptr_t>(ws.cublas_lt)
+        );
     }
 
     const int S = kV72SeqLen;
@@ -602,7 +607,8 @@ void v72_model_forward(
     }
     const bool allow_gh200_graph = use_gh200 && gh200_backbone_graph_enabled() &&
         stream != nullptr && params.weight_bf16 != nullptr && ws.arena != nullptr;
-    const int min_graph_warmup = (12 / std::max(1, eff_d)) + 1;
+    const int min_wo_reps = cfg.enable_attn_res ? std::max(1, eff_d / 2) : std::max(1, eff_d);
+    const int min_graph_warmup = (12 + min_wo_reps - 1) / min_wo_reps;
     for (int b0 = 0; b0 < B; b0 += chunk_b) {
         const int bc = (b0 + chunk_b <= B) ? chunk_b : (B - b0);
         const int rc = bc * S;
@@ -1094,10 +1100,12 @@ void v72_model_forward(
             gkey.cublas_ws = ws.cublas_ws;
             gkey.cublas_ws_bytes = ws.cublas_ws_bytes;
             gkey.weight_bf16 = params.weight_bf16;
+            gkey.cublas_lt_handle = reinterpret_cast<std::uintptr_t>(ws.cublas_lt);
             gkey.dev = cur_dev;
             gkey.b0 = b0;
             gkey.bc = bc;
             gkey.max_batch = ws.max_batch;
+            gkey.wire_width = cfg.wire_width;
             gkey.width = W;
             gkey.depth = cfg.depth;
             gkey.eff_depth = eff_d;
@@ -1113,6 +1121,8 @@ void v72_model_forward(
                 (cfg.enable_attn_res ? (1U << 3U) : 0U) |
                 (cfg.enable_graph_bias ? (1U << 4U) : 0U) | (ws.inference_only ? (1U << 7U) : 0U)
             );
+            gkey.is_priv_qcritic = cfg.is_priv_qcritic;
+            gkey.enable_event_gru = cfg.enable_event_gru;
 
             V72Gh200ChunkGraphEntry* entry = nullptr;
             for (auto& g : ws.gh200_exec.graphs) {

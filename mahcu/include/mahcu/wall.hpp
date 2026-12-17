@@ -85,31 +85,32 @@ inline constexpr u8 kDrawnDeckSentinel = 0x7FU;
 inline constexpr int kDeckSeatCntOff = 136;
 inline constexpr int kDeckPerSeatFlagOff = 140;
 
-// Call-resilient per-seat draw queue lookup (exact bijection onto [14..83]):
-// partitions the 70 live-wall tiles by seat congruence class relative to dealer
-// so Chi/Pon never shift non-calling seats' draws out of phase. When a seat
-// exhausts its 17/18-tile primary lane in a multi-meld round, scans [14..83]
-// for the first undrawn tile (< kTileTypesWithRed). Falls back to top dead-wall
-// slot (kDeadWallTiles - 1 = 13, always < kTileTypesWithRed) only if all 70
-// live-wall slots are already drawn (e.g. Haitei discard yaku_lookahead with 0 Kans).
+// Call-resilient per-seat draw queue lookup (exact bijection onto [last_deck_ix..83]):
+// partitions the live-wall tiles by seat congruence class relative to dealer so Chi/Pon never
+// shift non-calling seats' draws out of phase. Clamps both primary and fallback scans to
+// [lo..83] where lo = max(last_deck_ix, kDeadWallTiles) so post-Kan dead-wall extension slots
+// [14..last_deck_ix-1] are never drawn. Falls back to lo - 1 only if all live-wall slots are
+// already drawn (e.g. Haitei discard yaku_lookahead).
 template <typename DeckElem>
 MAHCU_HD MAHCU_INLINE int peek_seat_draw_ix(
     const DeckElem* deck,
     const u8* seat_cnt4,
     int dealer,
-    int draw_p
+    int draw_p,
+    int last_deck_ix = kDeadWallTiles
 ) noexcept {
+    const int lo = (last_deck_ix > kDeadWallTiles) ? last_deck_ix : kDeadWallTiles;
     const int rel = (draw_p - dealer) & 3;
     const int ix = kFirstDrawIndex - (4 * static_cast<int>(seat_cnt4[draw_p]) + rel);
-    if (ix >= kDeadWallTiles && static_cast<u8>(deck[ix]) < static_cast<u8>(kTileTypesWithRed)) {
+    if (ix >= lo && static_cast<u8>(deck[ix]) < static_cast<u8>(kTileTypesWithRed)) {
         return ix;
     }
-    for (int j = kDeadWallTiles; j <= kFirstDrawIndex; ++j) {
+    for (int j = lo; j <= kFirstDrawIndex; ++j) {
         if (static_cast<u8>(deck[j]) < static_cast<u8>(kTileTypesWithRed)) {
             return j;
         }
     }
-    return kDeadWallTiles - 1;
+    return lo - 1;
 }
 
 }  // namespace mahcu

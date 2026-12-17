@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "hydra3/v72/arch/sm120_opt.hpp"
 
@@ -164,16 +166,34 @@ struct Sm120LtPlan {
 
 struct Sm120PlanRegistry {
     std::mutex mu;
+    std::condition_variable cv;
     std::unordered_map<Sm120LtKey, Sm120LtPlan, Sm120LtKeyHash> plans;
     bool disk_loaded = false;
     std::string disk_path;
     std::unordered_map<std::string, cublasLtMatmulAlgo_t> disk_algos;
+    std::unordered_set<std::string> inflight_dkeys;
 };
 
 Sm120PlanRegistry& registry() {
     // Intentionally immortal to avoid CUDA teardown order issues at process exit.
     static auto* reg = new Sm120PlanRegistry();
     return *reg;
+}
+
+bool algo_uses_inplace_reduction(const cublasLtMatmulAlgo_t& algo) noexcept {
+    std::uint32_t red_scheme = CUBLASLT_REDUCTION_SCHEME_NONE;
+    std::size_t sz = 0U;
+    const cublasStatus_t st = cublasLtMatmulAlgoConfigGetAttribute(
+        &algo,
+        CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+        &red_scheme,
+        sizeof(red_scheme),
+        &sz
+    );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    return (red_scheme & static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_INPLACE)) != 0U;
 }
 
 std::string make_disk_cache_key(const Sm120DeviceSig& sig, const Sm120LtKey& k) {
@@ -249,11 +269,11 @@ void persist_disk_cache_algo_locked(
     const cublasLtMatmulAlgo_t& algo
 ) {
     ensure_disk_cache_loaded_locked(reg);
+    const std::string dkey = make_disk_cache_key(sig, key);
+    reg.disk_algos[dkey] = algo;
     if (reg.disk_path.empty()) {
         return;
     }
-    const std::string dkey = make_disk_cache_key(sig, key);
-    reg.disk_algos[dkey] = algo;
     std::error_code ec;
     const std::filesystem::path p(reg.disk_path);
     if (p.has_parent_path()) {
@@ -298,7 +318,7 @@ bool try_load_cached_algo(
             }
         }
     }
-    if (!found) {
+    if (!found || algo_uses_inplace_reduction(cand)) {
         return false;
     }
     cublasLtMatmulHeuristicResult_t chk{};
@@ -375,7 +395,8 @@ Sm120LtPlan build_heuristic_plan(
         ),
         "sm120 pref ws"
     );
-    cublasLtMatmulHeuristicResult_t res{};
+    constexpr int kHeurCands = 8;
+    cublasLtMatmulHeuristicResult_t res[kHeurCands]{};
     int returned = 0;
     const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
         ws.cublas_lt,
@@ -385,16 +406,23 @@ Sm120LtPlan build_heuristic_plan(
         p.c_desc,
         p.c_desc,
         pref,
-        1,
-        &res,
+        kHeurCands,
+        res,
         &returned
     );
     (void)cublasLtMatmulPreferenceDestroy(pref);
-    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0 && res.state == CUBLAS_STATUS_SUCCESS &&
-        res.workspaceSize <= ws.cublas_ws_bytes) {
-        p.algo = res.algo;
-        p.algo_ws_bytes = res.workspaceSize;
-        p.has_algo = true;
+    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
+        const int n_chk = (returned < kHeurCands) ? returned : kHeurCands;
+        for (int i = 0; i < n_chk; ++i) {
+            if (res[i].state == CUBLAS_STATUS_SUCCESS &&
+                res[i].workspaceSize <= ws.cublas_ws_bytes &&
+                !algo_uses_inplace_reduction(res[i].algo)) {
+                p.algo = res[i].algo;
+                p.algo_ws_bytes = res[i].workspaceSize;
+                p.has_algo = true;
+                break;
+            }
+        }
     }
 
     const std::size_t flops = std::size_t{2U} * static_cast<std::size_t>(key.m) *
@@ -515,7 +543,8 @@ void autotune_plan_algo(
     bool found_winner = false;
     const int n_try = (returned < 16) ? returned : 16;
     for (int i = 0; i < n_try; ++i) {
-        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > ws.cublas_ws_bytes) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > ws.cublas_ws_bytes ||
+            algo_uses_inplace_reduction(res[i].algo)) {
             continue;
         }
         bool warm_ok = true;
@@ -666,58 +695,130 @@ void lt_gemm_bf16_sm120(
         dev
     };
 
-    // Fast lock-free thread-local descriptor & algo lookup (zero mutex, zero Create/Destroy!).
-    // Lazy-on-repeat autotuning: transient eval/search batch sizes use heuristic #0 immediately
-    // with zero sync stalls; hot recurring shapes (>= 12 launches) autotune once & stay pinned.
+    // Fast lock-free thread-local cache stores ONLY settled plans (!eligible || autotuned).
+    // Unsettled plans track `calls` in process-global `reg.plans[key]` so ephemeral DDP
+    // `run_ranks()` threads advance warmup monotonically and deduplicate cold autotuning.
     thread_local std::unordered_map<Sm120LtKey, Sm120LtPlan, Sm120LtKeyHash> tl_cache;
-    auto tl_it = tl_cache.find(key);
-    if (tl_it == tl_cache.end()) {
+    Sm120LtPlan plan{};
+    const auto tl_it = tl_cache.find(key);
+    if (tl_it != tl_cache.end()) {
+        plan = tl_it->second;
+    } else {
         auto& reg = registry();
-        Sm120LtPlan plan{};
-        bool found = false;
+        bool need_autotune = false;
+        std::string dkey;
         {
-            std::lock_guard<std::mutex> lk(reg.mu);
-            const auto it = reg.plans.find(key);
-            if (it != reg.plans.end()) {
+            std::unique_lock<std::mutex> lk(reg.mu);
+            auto it = reg.plans.find(key);
+            if (it == reg.plans.end()) {
+                lk.unlock();
+                Sm120LtPlan built = build_heuristic_plan(ws, key, op_a, op_b, type_c);
+                lk.lock();
+                const auto [ins_it, inserted] = reg.plans.emplace(key, built);
+                if (!inserted) {
+                    (void)cublasLtMatrixLayoutDestroy(built.c_desc);
+                    (void)cublasLtMatrixLayoutDestroy(built.b_desc);
+                    (void)cublasLtMatrixLayoutDestroy(built.a_desc);
+                    (void)cublasLtMatmulDescDestroy(built.op_desc);
+                }
+                it = ins_it;
+            }
+            if (!it->second.eligible || it->second.autotuned) {
                 plan = it->second;
-                found = true;
-            }
-        }
-        if (!found) {
-            Sm120LtPlan built = build_heuristic_plan(ws, key, op_a, op_b, type_c);
-            std::lock_guard<std::mutex> lk(reg.mu);
-            const auto [ins_it, inserted] = reg.plans.emplace(key, built);
-            plan = ins_it->second;
-            if (!inserted) {
-                (void)cublasLtMatrixLayoutDestroy(built.c_desc);
-                (void)cublasLtMatrixLayoutDestroy(built.b_desc);
-                (void)cublasLtMatrixLayoutDestroy(built.a_desc);
-                (void)cublasLtMatmulDescDestroy(built.op_desc);
-            }
-        }
-        tl_it = tl_cache.emplace(key, plan).first;
-    }
-    Sm120LtPlan& plan = tl_it->second;
-    if (plan.eligible && !plan.autotuned) {
-        if (lt_autotune_disabled()) {
-            plan.autotuned = true;
-        } else if (plan.calls >= 12 || ++plan.calls >= 12) {
-            auto& reg = registry();
-            bool already = false;
-            {
-                std::lock_guard<std::mutex> lk(reg.mu);
-                const auto it = reg.plans.find(key);
-                if (it != reg.plans.end() && it->second.autotuned) {
-                    plan.algo = it->second.algo;
-                    plan.algo_ws_bytes = it->second.algo_ws_bytes;
-                    plan.has_algo = it->second.has_algo;
-                    plan.autotuned = true;
-                    already = true;
+                lk.unlock();
+                tl_cache.emplace(key, plan);
+            } else if (lt_autotune_disabled()) {
+                it->second.autotuned = true;
+                plan = it->second;
+                lk.unlock();
+                tl_cache.emplace(key, plan);
+            } else {
+                const Sm120DeviceSig sig = query_dev_sig(key.dev);
+                dkey = make_disk_cache_key(sig, key);
+                ensure_disk_cache_loaded_locked(reg);
+                if (reg.disk_algos.find(dkey) != reg.disk_algos.end()) {
+                    plan = it->second;
+                    lk.unlock();
+                    if (try_load_cached_algo(ws, sig, key, plan)) {
+                        lk.lock();
+                        auto uit = reg.plans.find(key);
+                        if (uit != reg.plans.end()) {
+                            uit->second.algo = plan.algo;
+                            uit->second.algo_ws_bytes = plan.algo_ws_bytes;
+                            uit->second.has_algo = plan.has_algo;
+                            uit->second.autotuned = true;
+                        }
+                        lk.unlock();
+                        tl_cache.emplace(key, plan);
+                    } else {
+                        lk.lock();
+                        reg.disk_algos.erase(dkey);
+                        lk.unlock();
+                    }
+                } else {
+                    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                    const bool capturing =
+                        (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+                         cap != cudaStreamCaptureStatusNone);
+                    if (!capturing) {
+                        if (it->second.calls < 12) {
+                            ++it->second.calls;
+                        }
+                        if (it->second.calls >= 12) {
+                            reg.cv.wait(lk, [&] {
+                                return reg.inflight_dkeys.find(dkey) == reg.inflight_dkeys.end();
+                            });
+                            it = reg.plans.find(key);
+                            if (it != reg.plans.end() && it->second.autotuned) {
+                                plan = it->second;
+                                lk.unlock();
+                                tl_cache.emplace(key, plan);
+                            } else if (reg.disk_algos.find(dkey) != reg.disk_algos.end()) {
+                                plan = it->second;
+                                lk.unlock();
+                                if (try_load_cached_algo(ws, sig, key, plan)) {
+                                    lk.lock();
+                                    auto uit = reg.plans.find(key);
+                                    if (uit != reg.plans.end()) {
+                                        uit->second.algo = plan.algo;
+                                        uit->second.algo_ws_bytes = plan.algo_ws_bytes;
+                                        uit->second.has_algo = plan.has_algo;
+                                        uit->second.autotuned = true;
+                                    }
+                                    lk.unlock();
+                                    tl_cache.emplace(key, plan);
+                                }
+                            } else {
+                                reg.inflight_dkeys.insert(dkey);
+                                plan = it->second;
+                                need_autotune = true;
+                            }
+                        } else {
+                            plan = it->second;
+                        }
+                    } else {
+                        plan = it->second;
+                    }
                 }
             }
-            if (!already) {
-                autotune_plan_algo(ws, key, op_a, op_b, type_c, beta, stream, plan);
-                if (plan.autotuned) {
+        }
+        if (need_autotune) {
+            struct InflightGuard {
+                Sm120PlanRegistry& r;
+                const std::string& dk;
+
+                ~InflightGuard() noexcept {
+                    {
+                        std::lock_guard<std::mutex> lk(r.mu);
+                        r.inflight_dkeys.erase(dk);
+                    }
+                    r.cv.notify_all();
+                }
+            } inflight_guard{reg, dkey};
+
+            autotune_plan_algo(ws, key, op_a, op_b, type_c, beta, stream, plan);
+            if (plan.autotuned) {
+                {
                     std::lock_guard<std::mutex> lk(reg.mu);
                     auto it = reg.plans.find(key);
                     if (it != reg.plans.end()) {
@@ -727,6 +828,7 @@ void lt_gemm_bf16_sm120(
                         it->second.autotuned = true;
                     }
                 }
+                tl_cache.emplace(key, plan);
             }
         }
     }

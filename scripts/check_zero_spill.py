@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Enforce STACK: 0 on hot CUDA kernels via cuobjdump."""
 
+from __future__ import annotations
+
 import os
 import re
 import shutil
@@ -20,6 +22,140 @@ ARCH_RE = re.compile(r"arch\s*=\s*([^,\s]+)")
 ARCH_PAT_RE = re.compile(r"^(sm_\d+[a-z]?):(.+)$")
 FUNC_RE = re.compile(r"Function\s+(.+):\s*$")
 RES_RE = re.compile(r"\b(REG|STACK|SHARED):(\d+)")
+TAIL_IDENT_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)$")
+
+
+def _demangle_symbols(raw_syms: list[str]) -> dict[str, str]:
+    """Batch-demangle C++ kernel symbols (preferring llvm-cxxfilt for deep CUTLASS templates)."""
+    uniq = sorted(set(raw_syms))
+    if not uniq:
+        return {}
+    tool = shutil.which("llvm-cxxfilt") or shutil.which("c++filt")
+    if not tool:
+        return {sym: sym for sym in uniq}
+    try:
+        proc = subprocess.run(
+            [tool],
+            input="\n".join(uniq) + "\n",
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return {sym: sym for sym in uniq}
+    if proc.returncode != 0:
+        return {sym: sym for sym in uniq}
+    lines = proc.stdout.splitlines()
+    if len(lines) != len(uniq):
+        return {sym: sym for sym in uniq}
+    return dict(zip(uniq, lines))
+
+
+def _strip_balanced_suffix(text: str, open_ch: str, close_ch: str) -> str:
+    if not text.endswith(close_ch):
+        return text
+    depth = 0
+    for idx in range(len(text) - 1, -1, -1):
+        ch = text[idx]
+        if ch == close_ch:
+            depth += 1
+        elif ch == open_ch:
+            depth -= 1
+            if depth == 0:
+                return text[:idx].strip()
+    return text
+
+
+def _extract_itanium_base_and_tokens(raw: str) -> tuple[str, frozenset[str]]:
+    """Fallback Itanium length-prefixed identifier extractor when a symbol stays mangled."""
+    if not raw.startswith("_Z"):
+        return raw, frozenset({raw})
+    tokens: list[str] = []
+    base = ""
+    i = 2
+    n = len(raw)
+    if i < n and raw[i] == "N":
+        i += 1
+        while i < n and raw[i] in "rVKRO":
+            i += 1
+        while i < n and raw[i].isdigit():
+            j = i
+            while j < n and raw[j].isdigit():
+                j += 1
+            length = int(raw[i:j])
+            end = j + length
+            if length <= 0 or end > n:
+                break
+            tok = raw[j:end]
+            tokens.append(tok)
+            base = tok
+            i = end
+    elif i < n and raw[i].isdigit():
+        j = i
+        while j < n and raw[j].isdigit():
+            j += 1
+        length = int(raw[i:j])
+        end = j + length
+        if length > 0 and end <= n:
+            base = raw[j:end]
+            tokens.append(base)
+            i = end
+    # Scan remaining template/parameter segments for length-prefixed source-name tokens.
+    k = i
+    while k < n:
+        if raw[k].isdigit() and (k == 0 or not raw[k - 1].isdigit()):
+            j = k
+            while j < n and raw[j].isdigit():
+                j += 1
+            length = int(raw[k:j])
+            end = j + length
+            if (
+                length >= 3
+                and end <= n
+                and (raw[j].isalpha() or raw[j] == "_")
+                and all(c.isalnum() or c == "_" for c in raw[j:end])
+            ):
+                tokens.append(raw[j:end])
+                k = end
+                continue
+        k += 1
+    return base or raw, frozenset(tokens)
+
+
+def _extract_base_name(raw: str, demangled: str) -> tuple[str, frozenset[str] | None]:
+    """Return `(base_name, raw_tokens_if_still_mangled)` for exact symbol matching."""
+    if demangled == raw and raw.startswith("_Z"):
+        return _extract_itanium_base_and_tokens(raw)
+    head = _strip_balanced_suffix(demangled.strip(), "(", ")")
+    head = _strip_balanced_suffix(head, "<", ">")
+    match = TAIL_IDENT_RE.search(head)
+    return (match.group(1) if match else head), None
+
+
+def _matches_pattern(
+    pat: str, raw: str, demangled: str, base_name: str, raw_tokens: frozenset[str] | None
+) -> bool:
+    """Match kernel pattern using boundary-anchored symbol/identifier semantics (no bare substring)."""
+    if pat.endswith("*"):
+        prefix = pat[:-1]
+        if base_name.startswith(prefix) or raw.startswith(prefix):
+            return True
+        if base_name == "device_kernel":
+            if raw_tokens is not None:
+                return any(tok.startswith(prefix) for tok in raw_tokens)
+            return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(prefix)}", demangled))
+        return False
+
+    if pat in (raw, base_name):
+        return True
+    # CUTLASS wrapper kernels all share function base name `device_kernel<...>`; allow matching
+    # exact identifier tokens (e.g. EVT functor / MMA atom structs) inside the template args.
+    if base_name == "device_kernel":
+        if raw_tokens is not None:
+            return pat in raw_tokens
+        return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(pat)}(?![A-Za-z0-9_])", demangled))
+    return False
 
 
 def main(argv: list[str]) -> int:
@@ -63,6 +199,17 @@ def main(argv: list[str]) -> int:
         if (rc := proc.wait()) != 0:
             return rc
 
+    all_raw = [rec[0] for arch_recs in records.values() for rec in arch_recs]
+    dem_map = _demangle_symbols(all_raw)
+    parsed_records: dict[str, list[tuple[str, str, str, frozenset[str] | None, str, str, str]]] = {}
+    for arch_name, arch_recs in records.items():
+        parsed: list[tuple[str, str, str, frozenset[str] | None, str, str, str]] = []
+        for fn, reg, stack, smem in arch_recs:
+            dem = dem_map.get(fn, fn)
+            base_name, raw_tokens = _extract_base_name(fn, dem)
+            parsed.append((fn, dem, base_name, raw_tokens, reg, stack, smem))
+        parsed_records[arch_name] = parsed
+
     fails = [f"FAIL: forbidden arch '{a}' in {target}" for a in forbid if a in seen]
     fails += [f"FAIL: required arch '{a}' missing in {target}" for a in req if a not in code_arches]
     check_archs = req or list(code_arches)
@@ -71,16 +218,23 @@ def main(argv: list[str]) -> int:
         if arch_match := ARCH_PAT_RE.match(raw_pat):
             a, pat = arch_match.group(1), arch_match.group(2)
             if a not in code_arches:
-                print(f"SKIP [{a}]: arch not built in {target} for '{pat}'")
+                fails.append(
+                    f"FAIL [{a}]: requested arch '{a}' missing from cuobjdump output in "
+                    f"{target} for '{pat}'"
+                )
                 continue
             pairs = [(a, pat)]
         else:
             pairs = [(a, raw_pat) for a in check_archs]
         for a, pat in pairs:
-            hits = [r for r in records.get(a, ()) if pat in r[0]]
+            hits = [
+                r
+                for r in parsed_records.get(a, ())
+                if _matches_pattern(pat, r[0], r[1], r[2], r[3])
+            ]
             if not hits:
                 fails.append(f"FAIL [{a}]: pattern '{pat}' not found in {target}")
-            for fn, reg, stack, smem in hits:
+            for fn, _dem, _base, _toks, reg, stack, smem in hits:
                 matched = True
                 if not stack:
                     fails.append(f"FAIL [{a}]: unparseable STACK for {fn}")

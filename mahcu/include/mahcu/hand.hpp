@@ -126,7 +126,7 @@ MAHCU_HD inline bool hand_can_added_kan(const i8* hand, int tile) {
 MAHCU_HD inline bool hand_can_closed_kan(const i8* hand, int tile) {
     const int type = to_tile_type(tile);
     if (is_five_type(type)) {
-        return hand[type] == 3 && hand[to_red(type)] == 1;
+        return hand[type] == 4 || (hand[type] == 3 && hand[to_red(type)] == 1);
     }
     return hand[type] == 4;
 }
@@ -668,7 +668,7 @@ MAHCU_HD inline void hand_added_kan(i8* hand, int tile) {
 
 MAHCU_HD inline void hand_closed_kan(i8* hand, int tile) {
     const int type = to_tile_type(tile);
-    if (is_five_type(type)) {
+    if (is_five_type(type) && hand[to_red(type)] > 0) {
         hand_sub37(hand, to_red(type));
         hand_sub37(hand, type, 3);
     } else {

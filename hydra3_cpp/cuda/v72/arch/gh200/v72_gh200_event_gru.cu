@@ -604,7 +604,7 @@ __launch_bounds__(kRecThreads, (kRegKs == kFwdRegKsHopper) ? 2 : 1) v72_event_gr
 }
 
 template <int kRegKs>
-void ensure_event_gru_rec_fwd_smem_gh200() {
+void ensure_event_gru_rec_fwd_smem_gh200(cudaStream_t stream) {
     static std::atomic<std::uint64_t> done_mask{0ULL};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -612,20 +612,28 @@ void ensure_event_gru_rec_fwd_smem_gh200() {
         return;
     }
     const std::uint64_t bit = std::uint64_t{1U} << static_cast<unsigned int>(dev);
-    if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL) {
-        check_cuda(
-            cudaFuncSetAttribute(
-                v72_event_gru_rec_fwd_gh200_kernel<kRegKs>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(fwd_dyn_smem_bytes<kRegKs>())
-            ),
-            "v72_event_gru_rec_fwd_gh200_smem"
-        );
-        (void)cudaFuncSetAttribute(
-            v72_event_gru_rec_fwd_gh200_kernel<kRegKs>,
-            cudaFuncAttributePreferredSharedMemoryCarveout,
-            100
-        );
+    if ((done_mask.load(std::memory_order_relaxed) & bit) != 0ULL) {
+        return;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    const cudaError_t e_dyn = cudaFuncSetAttribute(
+        v72_event_gru_rec_fwd_gh200_kernel<kRegKs>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(fwd_dyn_smem_bytes<kRegKs>())
+    );
+    check_cuda(e_dyn, "v72_event_gru_rec_fwd_gh200_smem");
+    const cudaError_t e_carve = cudaFuncSetAttribute(
+        v72_event_gru_rec_fwd_gh200_kernel<kRegKs>,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    if (e_carve != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (e_dyn == cudaSuccess && e_carve == cudaSuccess) {
         done_mask.fetch_or(bit, std::memory_order_relaxed);
     }
 }
@@ -695,7 +703,7 @@ void launch_v72_event_gru_fwd_gh200(
     const unsigned int rec_blocks =
         static_cast<unsigned int>((cfg.batch + kGamesPerCta - 1) / kGamesPerCta);
     if (ptx::query_cur_is_hopper()) {
-        ensure_event_gru_rec_fwd_smem_gh200<kFwdRegKsHopper>();
+        ensure_event_gru_rec_fwd_smem_gh200<kFwdRegKsHopper>(stream);
         v72_event_gru_rec_fwd_gh200_kernel<kFwdRegKsHopper>
             <<<rec_blocks, kRecThreads, fwd_dyn_smem_bytes<kFwdRegKsHopper>(), stream>>>(
                 cfg,
@@ -704,7 +712,7 @@ void launch_v72_event_gru_fwd_gh200(
                 ws
             );
     } else {
-        ensure_event_gru_rec_fwd_smem_gh200<kFwdRegKsFallback>();
+        ensure_event_gru_rec_fwd_smem_gh200<kFwdRegKsFallback>(stream);
         v72_event_gru_rec_fwd_gh200_kernel<kFwdRegKsFallback>
             <<<rec_blocks, kRecThreads, fwd_dyn_smem_bytes<kFwdRegKsFallback>(), stream>>>(
                 cfg,

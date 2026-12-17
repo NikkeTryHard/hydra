@@ -1570,6 +1570,7 @@ TEST(V72Model, Gh200IsolatedKernelParityWithCommon) {
     (void)cublasDestroy(blas);
 
     EXPECT_LT(max_abs_f32(ref_ev_out.download(), gh_ev_out.download()), 3.0e-2F);
+    EXPECT_LT(max_abs_f32(ref_demb.download(), gh_demb.download()), 8.0e-2F);
     EXPECT_LT(max_abs_f32(ref_dgwh.download(), gh_dgwh.download()), 8.0e-2F);
     EXPECT_LT(max_abs_f32(ref_dgwx.download(), gh_dgwx.download()), 8.0e-2F);
     EXPECT_LT(max_abs_f32(ref_dgbx.download(), gh_dgbx.download()), 8.0e-2F);
@@ -2696,6 +2697,132 @@ TEST(V72Model, LegacyWire96And104ZeroInitBackwardCompatBitExact) {
         EXPECT_FLOAT_EQ(max_pert_rk, 0.0F);
         EXPECT_FLOAT_EQ(max_leg_rk, 0.0F);
         std::filesystem::remove(leg_qpath);
+    }
+}
+
+TEST(V72Model, Gh200BlockAttnResRmsNormBwdParity) {
+    // Direct parity coverage for fused zero-ar_out BlockAttnRes + RMSNorm backward across
+    // ns=1..4 with and without loop_emb / last_skip_src_opt.
+    constexpr int kR = 4 * 39;
+    constexpr int kW = 384;
+    constexpr float kEps = 1.0e-5F;
+    std::mt19937 rng(72993U);
+    std::normal_distribution<float> nd(0.0F, 0.5F);
+    auto mk_bf16 = [&](Sz n) {
+        std::vector<Bf16> v(n);
+        for (auto& x : v) {
+            x = __float2bfloat16(nd(rng));
+        }
+        return v;
+    };
+    auto max_abs_f32 = [](const std::vector<float>& a, const std::vector<float>& b) {
+        float mx = 0.0F;
+        for (Sz i = 0U; i < a.size(); ++i) {
+            mx = std::max(mx, std::fabs(a[i] - b[i]));
+        }
+        return mx;
+    };
+    auto max_abs_bf16 = [](const std::vector<Bf16>& a, const std::vector<Bf16>& b) {
+        float mx = 0.0F;
+        for (Sz i = 0U; i < a.size(); ++i) {
+            mx = std::max(mx, std::fabs(__bfloat162float(a[i]) - __bfloat162float(b[i])));
+        }
+        return mx;
+    };
+
+    for (int ns = 1; ns <= 4; ++ns) {
+        std::array<std::unique_ptr<DevArr<Bf16>>, 4> d_src;
+        std::array<std::unique_ptr<DevArr<Bf16>>, 4> ref_ds;
+        std::array<std::unique_ptr<DevArr<Bf16>>, 4> gh_ds;
+        for (int s = 0; s < ns; ++s) {
+            d_src[static_cast<Sz>(s)] = std::make_unique<DevArr<Bf16>>(static_cast<Sz>(kR * kW));
+            d_src[static_cast<Sz>(s)]->upload(mk_bf16(static_cast<Sz>(kR * kW)));
+            ref_ds[static_cast<Sz>(s)] = std::make_unique<DevArr<Bf16>>(static_cast<Sz>(kR * kW));
+            gh_ds[static_cast<Sz>(s)] = std::make_unique<DevArr<Bf16>>(static_cast<Sz>(kR * kW));
+        }
+        DevArr<Bf16> d_q(kW), d_g(kW), d_dy(kR * kW), d_skip(kR * kW);
+        d_q.upload(mk_bf16(kW));
+        d_g.upload(mk_bf16(kW));
+        d_dy.upload(mk_bf16(kR * kW));
+        d_skip.upload(mk_bf16(kR * kW));
+
+        DevArr<Bf16> ref_ar(kR * kW), ref_ln(kR * kW), ref_dx(kR * kW);
+        DevArr<float> ref_a(static_cast<Sz>(kR * ns)), ref_r(static_cast<Sz>(kR * ns));
+        DevArr<float> ref_lr(kR), ref_dg(kW), ref_dq(kW);
+        DevArr<float> gh_dg(kW), gh_dq(kW);
+
+        BlockAttnResV72FwdViews rfv{};
+        for (int s = 0; s < ns; ++s) {
+            rfv.sources_bf16[s] = d_src[static_cast<Sz>(s)]->get();
+        }
+        rfv.query_bf16 = d_q.get();
+        rfv.out_bf16 = ref_ar.get();
+        rfv.alpha_out = ref_a.get();
+        rfv.rstd_out = ref_r.get();
+        launch_v72_block_attnres_fwd({kR, kW, ns, kEps}, rfv, nullptr);
+        launch_v72_rmsnorm_fwd(
+            {kR, kW, kEps},
+            {ref_ar.get(), d_g.get(), ref_ln.get(), ref_lr.get()},
+            nullptr
+        );
+
+        // Seed last source's reference grad with d_skip so reference matches last_skip_src_opt.
+        const auto h_skip = d_skip.download();
+        ref_ds[static_cast<Sz>(ns - 1)]->upload(h_skip);
+        launch_v72_rmsnorm_bwd(
+            {kR, kW, kEps},
+            {d_dy.get(), ref_ar.get(), d_g.get(), ref_lr.get(), ref_dx.get(), ref_dg.get()},
+            nullptr
+        );
+        BlockAttnResV72BwdBf16Views rbv{};
+        for (int s = 0; s < ns; ++s) {
+            rbv.sources_bf16[s] = d_src[static_cast<Sz>(s)]->get();
+            rbv.d_sources_bf16_io[s] = ref_ds[static_cast<Sz>(s)]->get();
+        }
+        rbv.query_bf16 = d_q.get();
+        rbv.d_out_bf16 = ref_dx.get();
+        rbv.alpha = ref_a.get();
+        rbv.rstd = ref_r.get();
+        rbv.d_query_f32_io = ref_dq.get();
+        launch_v72_block_attnres_bwd_bf16({kR, kW, ns, kEps}, rbv, nullptr);
+
+        gh200::BlockAttnResRmsNormBwdGh200Views gbv{};
+        for (int s = 0; s < ns; ++s) {
+            gbv.sources_bf16[s] = d_src[static_cast<Sz>(s)]->get();
+            gbv.d_sources_bf16_io[s] = gh_ds[static_cast<Sz>(s)]->get();
+        }
+        gbv.query_bf16 = d_q.get();
+        gbv.rms_gamma_bf16 = d_g.get();
+        gbv.d_ln_out_bf16 = d_dy.get();
+        gbv.alpha = ref_a.get();
+        gbv.rstd_src = ref_r.get();
+        gbv.ln_rstd = ref_lr.get();
+        gbv.d_query_f32_io = gh_dq.get();
+        gbv.d_rms_gamma_f32_io = gh_dg.get();
+        ASSERT_TRUE(
+            gh200::try_launch_v72_block_attnres_rmsnorm_bwd_gh200(
+                {kR, kW, ns, kEps},
+                gbv,
+                {d_skip.get(), false},
+                nullptr
+            )
+        );
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        for (int s = 0; s < ns; ++s) {
+            EXPECT_LT(
+                max_abs_bf16(
+                    ref_ds[static_cast<Sz>(s)]->download(),
+                    gh_ds[static_cast<Sz>(s)]->download()
+                ),
+                8.0e-2F
+            ) << "ns="
+              << ns << " src=" << s;
+        }
+        EXPECT_LT(max_abs_f32(ref_dg.download(), gh_dg.download()), 8.0e-2F) << "ns=" << ns;
+        if (ns > 1) {
+            EXPECT_LT(max_abs_f32(ref_dq.download(), gh_dq.download()), 8.0e-2F) << "ns=" << ns;
+        }
     }
 }
 

@@ -1732,6 +1732,7 @@ __device__ __forceinline__ void eval_draw_iterative_hopper(
                     fr.tp[t_last] = acc_tp;
                 }
             }
+            __syncwarp();
             if (lane == 0) {
                 fr.idx = fr.n_items;
             }
@@ -1857,6 +1858,7 @@ __device__ __forceinline__ void eval_draw_iterative_hopper(
                     __syncwarp();
                 }
             }
+            __syncwarp();
             if (lane == 0) {
                 fr.idx = fr.n_items;
             }
@@ -1866,6 +1868,7 @@ __device__ __forceinline__ void eval_draw_iterative_hopper(
 
         const int cur_i = static_cast<int>(fr.idx);
         const int t37 = static_cast<int>(fr.item_t37[cur_i]);
+        __syncwarp();
         if (lane == 0) {
             fr.idx = static_cast<u8>(cur_i + 1);
         }
@@ -2345,6 +2348,7 @@ __device__ __forceinline__ void eval_draw_iterative(
                 }
                 __syncwarp();
             }
+            __syncwarp();
             if (lane == 0) {
                 fr.idx = fr.n_items;
             }
@@ -2354,6 +2358,7 @@ __device__ __forceinline__ void eval_draw_iterative(
 
         const int cur_i = static_cast<int>(fr.idx);
         const int t37 = static_cast<int>(fr.item_t37[cur_i]);
+        __syncwarp();
         if (lane == 0) {
             fr.idx = static_cast<u8>(cur_i + 1);
         }
@@ -2607,64 +2612,71 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_prep_kernel(SpPrepArgs a) {
         float fallback_ev = 0.0F;
         if (lane == 0 && ((e.flags & (kMfCanTsumo | kMfCanRon)) != 0U)) {
             const bool is_ron = ((e.flags & kMfCanRon) != 0U) && ((e.flags & kMfCanTsumo) == 0U);
-            const int wt =
-                is_ron ? static_cast<int>(e.last_kawa_tile) : static_cast<int>(e.last_self_tsumo);
-            u32 hm = e.hm, hp = e.hp, hs = e.hs, hz = e.hz;
-            if (!is_ron && wt >= 0) {
-                mortal_swar_sub_t37(hm, hp, hs, hz, wt);
-            }
-            for (int f = 0; f < 34; ++f) {
-                s_h37[f] = static_cast<i8>(mortal_swar_cnt(hm, hp, hs, hz, f));
-                s_dora34[f] = static_cast<i8>(e.dora_factor[f]);
-            }
-            const int r0 = static_cast<int>((hz >> 21U) & 1U);
-            const int r1 = static_cast<int>((hz >> 22U) & 1U);
-            const int r2 = static_cast<int>((hz >> 23U) & 1U);
-            s_h37[34] = static_cast<i8>(r0);
-            s_h37[35] = static_cast<i8>(r1);
-            s_h37[36] = static_cast<i8>(r2);
-            s_h37[4] = static_cast<i8>(s_h37[4] - r0);
-            s_h37[13] = static_cast<i8>(s_h37[13] - r1);
-            s_h37[22] = static_cast<i8>(s_h37[22] - r2);
-            const YakuValue yv = yaku_evaluate(
-                a.tables,
-                s_h37,
-                e.melds,
-                static_cast<int>((hz >> 24U) & 7U),
-                wt,
-                (e.flags2 & kMf2RiichiAcc) != 0U,
-                is_ron,
-                static_cast<int>(e.bakaze) - 27,
-                static_cast<int>(e.jikaze) - 27,
-                s_dora34,
-                true,
-                nullptr,
-                false
-            );
-            if (yv.has_yaku) {
-                const bool is_oya = (e.oya_rel == 0U);
-                int fan = yv.fan;
-                if (yv.fu > 0) {
+            const bool is_oya = (e.oya_rel == 0U);
+            if (!is_ron && ((e.flags3 & kMf3FirstTurnTenhou) != 0U)) {
+                const MortalPoint mp = mortal_point_from_base(is_oya, 8000);
+                fallback_ev = static_cast<float>(mp.tsumo_total);
+            } else {
+                const int wt = is_ron ? static_cast<int>(e.last_kawa_tile)
+                                      : static_cast<int>(e.last_self_tsumo);
+                u32 hm = e.hm, hp = e.hp, hs = e.hs, hz = e.hz;
+                if (!is_ron && wt >= 0) {
+                    mortal_swar_sub_t37(hm, hp, hs, hz, wt);
+                }
+                for (int f = 0; f < 34; ++f) {
+                    s_h37[f] = static_cast<i8>(mortal_swar_cnt(hm, hp, hs, hz, f));
+                    s_dora34[f] = static_cast<i8>(e.dora_factor[f]);
+                }
+                const int r0 = static_cast<int>((hz >> 21U) & 1U);
+                const int r1 = static_cast<int>((hz >> 22U) & 1U);
+                const int r2 = static_cast<int>((hz >> 23U) & 1U);
+                s_h37[34] = static_cast<i8>(r0);
+                s_h37[35] = static_cast<i8>(r1);
+                s_h37[36] = static_cast<i8>(r2);
+                s_h37[4] = static_cast<i8>(s_h37[4] - r0);
+                s_h37[13] = static_cast<i8>(s_h37[13] - r1);
+                s_h37[22] = static_cast<i8>(s_h37[22] - r2);
+                const YakuValue yv = yaku_evaluate(
+                    a.tables,
+                    s_h37,
+                    e.melds,
+                    static_cast<int>((hz >> 24U) & 7U),
+                    wt,
+                    (e.flags2 & kMf2RiichiAcc) != 0U,
+                    is_ron,
+                    static_cast<int>(e.bakaze) - 27,
+                    static_cast<int>(e.jikaze) - 27,
+                    s_dora34,
+                    true,
+                    nullptr,
+                    false
+                );
+                const bool is_yak = (yv.has_yaku && yv.fu == 0);
+                int sit_fan = 0;
+                if (!is_yak && yv.fu > 0) {
                     if ((e.flags2 & kMf2IsIppatsu) != 0U && (e.flags2 & kMf2RiichiAcc) != 0U)
-                        ++fan;
+                        ++sit_fan;
                     if ((e.flags2 & kMf2CanWRiichi) != 0U && (e.flags2 & kMf2RiichiAcc) != 0U)
-                        ++fan;
+                        ++sit_fan;
                     if (is_ron) {
                         if ((e.flags3 & kMf3RobbingKan) != 0U)
-                            ++fan;
+                            ++sit_fan;
                         else if ((e.flags2 & kMf2IsHaitei) != 0U)
-                            ++fan;
+                            ++sit_fan;
                     } else {
                         if ((e.flags2 & kMf2CanAfterKan) != 0U)
-                            ++fan;
+                            ++sit_fan;
                         else if ((e.flags2 & kMf2IsHaitei) != 0U)
-                            ++fan;
+                            ++sit_fan;
                     }
                 }
-                const MortalPoint mp = (yv.fu == 0)
-                    ? mortal_point_from_base(is_oya, 8000 * ((fan > 0) ? fan : 1))
-                    : mortal_point_calc(is_oya, yv.fu, (fan > 0) ? fan : 1);
-                fallback_ev = static_cast<float>(mp.tsumo_total);
+                if (yv.has_yaku || sit_fan > 0) {
+                    const int fan = yv.fan + sit_fan;
+                    const MortalPoint mp = is_yak
+                        ? mortal_point_from_base(is_oya, 8000 * ((fan > 0) ? fan : 1))
+                        : mortal_point_calc(is_oya, yv.fu, (fan > 0) ? fan : 1);
+                    fallback_ev = static_cast<float>(mp.tsumo_total);
+                }
             }
         }
         fallback_ev = __shfl_sync(kFullMask, fallback_ev, 0);

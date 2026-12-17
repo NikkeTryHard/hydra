@@ -4,8 +4,12 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1200,16 +1204,54 @@ bool mortal_lt_autotune_disabled() noexcept {
 }
 
 int mortal_lt_max_canonical_n(const LtShapeKey& k) noexcept {
+    if (k.m == kDqnOut && k.k == kFcDim) {
+        return 65535;
+    }
     return (k.m == kFcDim && k.k == kFlatDim) ? kHopperMaxChunkVal : (kHopperMaxChunkVal * kLen);
 }
 
 int mortal_lt_batch_tier(const LtShapeKey& k) noexcept {
+    // Step-4 Dueling DQN FP32 head uses ONE canonical tier across all batch sizes so changing B
+    // never switches K-tile / reduction order.
+    if (k.m == kDqnOut && k.k == kFcDim) {
+        return 0;
+    }
     // Tier 0: tiny-batch / Pass-2 (B <= 32) -> small-N / tall-M Hopper WGMMA tile.
     // Tier 1: large-batch / Pass-1 (B >= 64, up to B = 512) -> wide L2-resident Hopper WGMMA tile.
     // HeadFC uses n == B (m == kFcDim, k == kFlatDim); Stem/Conv0-1/HeadConv use n == B * kLen.
     const int n_small_max = (k.m == kFcDim && k.k == kFlatDim) ? 32 : (32 * kLen);
     return (k.n <= n_small_max) ? 0 : 1;
 }
+
+struct ScopedPosixFlock {
+    int fd = -1;
+
+    ScopedPosixFlock(const std::string& lock_path, int operation, bool create_if_missing) noexcept {
+        const int flags = create_if_missing ? (O_CREAT | O_RDWR) : O_RDONLY;
+        fd = ::open(lock_path.c_str(), flags, 0666);
+        if (fd < 0) {
+            return;
+        }
+        int rc = 0;
+        do {
+            rc = ::flock(fd, operation);
+        } while (rc != 0 && errno == EINTR);
+        if (rc != 0) {
+            (void)::close(fd);
+            fd = -1;
+        }
+    }
+
+    ~ScopedPosixFlock() noexcept {
+        if (fd >= 0) {
+            (void)::flock(fd, LOCK_UN);
+            (void)::close(fd);
+        }
+    }
+
+    ScopedPosixFlock(const ScopedPosixFlock&) = delete;
+    ScopedPosixFlock& operator=(const ScopedPosixFlock&) = delete;
+};
 
 std::string mortal_lt_cache_key(const MortalDeviceSig& sig, const LtShapeKey& k) {
     char buf[160];
@@ -1257,6 +1299,7 @@ void mortal_lt_load_disk_locked(MortalLtDiskCache& c) {
         return;
     }
     c.path = env_p;
+    const ScopedPosixFlock read_lock(c.path + ".lock", LOCK_SH, false);
     std::ifstream ifs(c.path);
     if (!ifs.is_open()) {
         return;
@@ -1327,6 +1370,7 @@ void mortal_lt_persist_disk_locked(
     if (p.has_parent_path()) {
         std::filesystem::create_directories(p.parent_path(), ec);
     }
+    const ScopedPosixFlock write_lock(c.path + ".lock", LOCK_EX, true);
     std::ofstream ofs(c.path, std::ios::app);
     if (!ofs.is_open()) {
         return;
@@ -1557,9 +1601,9 @@ struct MortalNetWorkspace {
         ck(cudaMalloc(&cublas_ws, cublas_ws_bytes), "mortal cublas ws");
         ck(cudaMemset(cublas_ws, 0, cublas_ws_bytes), "mortal cublas ws zero");
         ck_bl(cublasSetWorkspace(cublas, cublas_ws, cublas_ws_bytes), "mortal setWorkspace");
-        if (is_hopper) {
-            ck_bl(cublasLtCreate(&cublas_lt), "mortal cublasLtCreate");
-        }
+        // Create cublasLt unconditionally so Step-4 FP32 Dueling DQN head uses canonical no-splitK
+        // CUBLASLT_REDUCTION_SCHEME_NONE on every GPU (BF16 WGMMA plans stay strictly Hopper-only).
+        ck_bl(cublasLtCreate(&cublas_lt), "mortal cublasLtCreate");
         // Allocate d_real_b unconditionally so padded CUDA Graph buckets never read/write OOB
         // on either Hopper or non-Hopper GPUs when B < b_pad.
         ck(cudaMalloc(&d_real_b, sizeof(int)), "mortal d_real_b");
@@ -1726,6 +1770,17 @@ struct MortalNetWorkspace {
                         &sz_out
                     ) == CUBLAS_STATUS_SUCCESS &&
                     splitk > 1) {
+                    return false;
+                }
+                std::uint32_t red = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
+                if (cublasLtMatmulAlgoConfigGetAttribute(
+                        &cand,
+                        CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                        &red,
+                        sizeof(red),
+                        &sz_out
+                    ) == CUBLAS_STATUS_SUCCESS &&
+                    red != static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE)) {
                     return false;
                 }
                 cublasLtMatmulHeuristicResult_t chk{};
@@ -1970,6 +2025,301 @@ struct MortalNetWorkspace {
         );
     }
 
+    bool try_gemm_lt_f32_nosplitk(
+        int m_out,
+        int n_rows,
+        int k_in,
+        const float* w_f32,
+        const float* a_f32,
+        float* c_f32,
+        bool use_tf32,
+        cudaStream_t stream
+    ) {
+        if (cublas_lt == nullptr) {
+            return false;
+        }
+        // Encode mode in LtShapeKey::out_bf16 as 2 (FP32 pedantic) or 3 (TF32) so disk and memory
+        // caches stay 100% disjoint from BF16 plans (0 = BF16->FP32, 1 = BF16->BF16).
+        const int mode_id = use_tf32 ? 3 : 2;
+        const LtShapeKey key{m_out, n_rows, k_in, mode_id};
+        auto it = lt_plans.find(key);
+        if (it == lt_plans.end()) {
+            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+            if (stream != nullptr) {
+                (void)cudaStreamIsCapturing(stream, &cap_st);
+            }
+            if (cap_st != cudaStreamCaptureStatusNone) {
+                return false;
+            }
+            LtPlanGuard plan_guard{};
+            LtPlanEntry& p = plan_guard.plan;
+            const cublasComputeType_t ct =
+                use_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F_PEDANTIC;
+            const cublasOperation_t op_a = CUBLAS_OP_T;
+            const cublasOperation_t op_b = CUBLAS_OP_N;
+            ck_bl(cublasLtMatmulDescCreate(&p.op_desc, ct, CUDA_R_32F), "m lt f32 op");
+            ck_bl(
+                cublasLtMatmulDescSetAttribute(
+                    p.op_desc,
+                    CUBLASLT_MATMUL_DESC_TRANSA,
+                    &op_a,
+                    sizeof(op_a)
+                ),
+                "m lt f32 ta"
+            );
+            ck_bl(
+                cublasLtMatmulDescSetAttribute(
+                    p.op_desc,
+                    CUBLASLT_MATMUL_DESC_TRANSB,
+                    &op_b,
+                    sizeof(op_b)
+                ),
+                "m lt f32 tb"
+            );
+            const auto m_u64 = static_cast<std::uint64_t>(m_out);
+            const auto n_u64 = static_cast<std::uint64_t>(n_rows);
+            const auto k_u64 = static_cast<std::uint64_t>(k_in);
+            const auto m_i64 = static_cast<std::int64_t>(m_out);
+            const auto k_i64 = static_cast<std::int64_t>(k_in);
+            ck_bl(
+                cublasLtMatrixLayoutCreate(&p.a_desc, CUDA_R_32F, k_u64, m_u64, k_i64),
+                "m lt f32 layout a"
+            );
+            ck_bl(
+                cublasLtMatrixLayoutCreate(&p.b_desc, CUDA_R_32F, k_u64, n_u64, k_i64),
+                "m lt f32 layout b"
+            );
+            ck_bl(
+                cublasLtMatrixLayoutCreate(&p.c_desc, CUDA_R_32F, m_u64, n_u64, m_i64),
+                "m lt f32 layout c"
+            );
+            const MortalDeviceSig sig = query_mortal_dev_sig();
+            auto algo_is_valid_nosplitk = [&](const cublasLtMatmulAlgo_t& cand) -> bool {
+                std::int32_t splitk = 1;
+                std::size_t sz_out = 0U;
+                if (cublasLtMatmulAlgoConfigGetAttribute(
+                        &cand,
+                        CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                        &splitk,
+                        sizeof(splitk),
+                        &sz_out
+                    ) == CUBLAS_STATUS_SUCCESS &&
+                    splitk > 1) {
+                    return false;
+                }
+                std::uint32_t red = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
+                if (cublasLtMatmulAlgoConfigGetAttribute(
+                        &cand,
+                        CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                        &red,
+                        sizeof(red),
+                        &sz_out
+                    ) == CUBLAS_STATUS_SUCCESS &&
+                    red != static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE)) {
+                    return false;
+                }
+                cublasLtMatmulHeuristicResult_t chk{};
+                return cublasLtMatmulAlgoCheck(
+                           cublas_lt,
+                           p.op_desc,
+                           p.a_desc,
+                           p.b_desc,
+                           p.c_desc,
+                           p.c_desc,
+                           &cand,
+                           &chk
+                       ) == CUBLAS_STATUS_SUCCESS &&
+                    chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= cublas_ws_bytes;
+            };
+            auto& dcache = mortal_lt_disk_cache();
+            bool has_disk_cache_env = false;
+            {
+                std::lock_guard<std::mutex> lk(dcache.mu);
+                mortal_lt_load_disk_locked(dcache);
+                has_disk_cache_env = !dcache.path.empty();
+                const auto cmit =
+                    dcache.canonical_mk_algos.find(mortal_lt_canonical_mk_key(sig, key));
+                if (cmit != dcache.canonical_mk_algos.end() &&
+                    algo_is_valid_nosplitk(cmit->second)) {
+                    p.algo = cmit->second;
+                    p.has_algo = true;
+                }
+                if (!p.has_algo) {
+                    const auto dit = dcache.algos.find(mortal_lt_cache_key(sig, key));
+                    if (dit != dcache.algos.end() && algo_is_valid_nosplitk(dit->second)) {
+                        p.algo = dit->second;
+                        p.has_algo = true;
+                    }
+                }
+            }
+            if (!p.has_algo) {
+                LtPrefGuard pref_guard{};
+                ck_bl(cublasLtMatmulPreferenceCreate(&pref_guard.pref), "m lt f32 pref");
+                ck_bl(
+                    cublasLtMatmulPreferenceSetAttribute(
+                        pref_guard.pref,
+                        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                        &cublas_ws_bytes,
+                        sizeof(cublas_ws_bytes)
+                    ),
+                    "m lt f32 pref ws"
+                );
+                const std::uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+                ck_bl(
+                    cublasLtMatmulPreferenceSetAttribute(
+                        pref_guard.pref,
+                        CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+                        &red_mask,
+                        sizeof(red_mask)
+                    ),
+                    "m lt f32 pref red"
+                );
+                constexpr int kMaxCand = 32;
+                cublasLtMatmulHeuristicResult_t heur[kMaxCand]{};
+                int n_found = 0;
+                const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+                    cublas_lt,
+                    p.op_desc,
+                    p.a_desc,
+                    p.b_desc,
+                    p.c_desc,
+                    p.c_desc,
+                    pref_guard.pref,
+                    kMaxCand,
+                    heur,
+                    &n_found
+                );
+                if (hst == CUBLAS_STATUS_SUCCESS && n_found > 0) {
+                    const float alpha = 1.0F;
+                    const float beta = 0.0F;
+                    const bool skip_tune =
+                        !is_hopper || !has_disk_cache_env || mortal_lt_autotune_disabled();
+                    bool tuned_for_disk = false;
+                    if (skip_tune || n_found == 1) {
+                        for (int i = 0; i < n_found; ++i) {
+                            if (heur[i].state == CUBLAS_STATUS_SUCCESS &&
+                                heur[i].workspaceSize <= cublas_ws_bytes &&
+                                algo_is_valid_nosplitk(heur[i].algo)) {
+                                p.algo = heur[i].algo;
+                                p.has_algo = true;
+                                tuned_for_disk = is_hopper && !skip_tune;
+                                break;
+                            }
+                        }
+                    } else {
+                        ScopedCudaEvent ev0{};
+                        ScopedCudaEvent ev1{};
+                        float best_ms = 1.0e30F;
+                        for (int i = 0; i < n_found; ++i) {
+                            if (heur[i].state != CUBLAS_STATUS_SUCCESS ||
+                                heur[i].workspaceSize > cublas_ws_bytes ||
+                                !algo_is_valid_nosplitk(heur[i].algo)) {
+                                continue;
+                            }
+                            const cublasStatus_t wst = cublasLtMatmul(
+                                cublas_lt,
+                                p.op_desc,
+                                &alpha,
+                                w_f32,
+                                p.a_desc,
+                                a_f32,
+                                p.b_desc,
+                                &beta,
+                                c_f32,
+                                p.c_desc,
+                                c_f32,
+                                p.c_desc,
+                                &heur[i].algo,
+                                cublas_ws,
+                                cublas_ws_bytes,
+                                stream
+                            );
+                            if (wst != CUBLAS_STATUS_SUCCESS) {
+                                continue;
+                            }
+                            constexpr int kReps = 5;
+                            float samples[kReps]{};
+                            bool ok = true;
+                            for (int rep = 0; rep < kReps; ++rep) {
+                                ck(cudaEventRecord(ev0.ev, stream), "m lt f32 rec0");
+                                if (cublasLtMatmul(
+                                        cublas_lt,
+                                        p.op_desc,
+                                        &alpha,
+                                        w_f32,
+                                        p.a_desc,
+                                        a_f32,
+                                        p.b_desc,
+                                        &beta,
+                                        c_f32,
+                                        p.c_desc,
+                                        c_f32,
+                                        p.c_desc,
+                                        &heur[i].algo,
+                                        cublas_ws,
+                                        cublas_ws_bytes,
+                                        stream
+                                    ) != CUBLAS_STATUS_SUCCESS) {
+                                    ok = false;
+                                    break;
+                                }
+                                ck(cudaEventRecord(ev1.ev, stream), "m lt f32 rec1");
+                                ck(cudaEventSynchronize(ev1.ev), "m lt f32 sync");
+                                ck(cudaEventElapsedTime(&samples[rep], ev0.ev, ev1.ev),
+                                   "m lt f32 elapsed");
+                            }
+                            if (!ok) {
+                                continue;
+                            }
+                            std::sort(samples, samples + kReps);
+                            const float med_ms = samples[kReps / 2];
+                            if (med_ms < best_ms) {
+                                best_ms = med_ms;
+                                p.algo = heur[i].algo;
+                                p.has_algo = true;
+                                tuned_for_disk = true;
+                            }
+                        }
+                    }
+                    if (p.has_algo) {
+                        std::lock_guard<std::mutex> lk(dcache.mu);
+                        mortal_lt_persist_disk_locked(dcache, sig, key, p.algo, tuned_for_disk);
+                    }
+                }
+            }
+            it = lt_plans.emplace(key, p).first;
+            plan_guard.release();
+        }
+        const LtPlanEntry& pl = it->second;
+        if (!pl.has_algo) {
+            return false;
+        }
+        const float alpha = 1.0F;
+        const float beta = 0.0F;
+        ck_bl(
+            cublasLtMatmul(
+                cublas_lt,
+                pl.op_desc,
+                &alpha,
+                w_f32,
+                pl.a_desc,
+                a_f32,
+                pl.b_desc,
+                &beta,
+                c_f32,
+                pl.c_desc,
+                c_f32,
+                pl.c_desc,
+                &pl.algo,
+                cublas_ws,
+                cublas_ws_bytes,
+                stream
+            ),
+            "mortal lt f32 gemm"
+        );
+        return true;
+    }
+
     void gemm_tn(
         int m_out,
         int n_rows,
@@ -1979,7 +2329,8 @@ struct MortalNetWorkspace {
         const float* a_f32,
         const Bf16* a_bf16,
         float* c_f32,
-        cudaStream_t stream
+        cudaStream_t stream,
+        bool force_lt_nosplitk = false
     ) {
         const float alpha = 1.0F;
         const float beta = 0.0F;
@@ -2012,9 +2363,22 @@ struct MortalNetWorkspace {
                 "mortal gemm bf16"
             );
         } else {
-            const cublasComputeType_t ct = (prec == MortalPrecision::Tf32)
-                ? CUBLAS_COMPUTE_32F_FAST_TF32
-                : CUBLAS_COMPUTE_32F_PEDANTIC;
+            const bool use_tf32 = (prec == MortalPrecision::Tf32);
+            if (force_lt_nosplitk &&
+                try_gemm_lt_f32_nosplitk(
+                    m_out,
+                    n_rows,
+                    k_in,
+                    w_f32,
+                    a_f32,
+                    c_f32,
+                    use_tf32,
+                    stream
+                )) {
+                return;
+            }
+            const cublasComputeType_t ct =
+                use_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F_PEDANTIC;
             ck_bl(
                 cublasGemmEx(
                     cublas,
@@ -2243,8 +2607,9 @@ void run_mortal_net_forward_eager(
         ck(cudaGetLastError(), "mortal head_fc bias_mish launch");
     }
 
-    // 4. Dueling DQN Head (always FP32 for exact Q-value precision!)
-    ws.gemm_tn(kDqnOut, B, kFcDim, w.dqn_w_f32, nullptr, ws.phi, nullptr, ws.raw47, stream);
+    // 4. Dueling DQN Head (always FP32, routed through canonical no-splitK cublasLt so batch-size
+    // changes never introduce Split-K reduction drift or Stream-17 splitKreduce launches!)
+    ws.gemm_tn(kDqnOut, B, kFcDim, w.dqn_w_f32, nullptr, ws.phi, nullptr, ws.raw47, stream, true);
     mortal_dueling_dqn_kernel<<<static_cast<unsigned int>(B), 64U, 0U, stream>>>(
         {ws.raw47, w.dqn_b, d_mask46, d_q46_out, d_act_out, d_real_b, B}
     );

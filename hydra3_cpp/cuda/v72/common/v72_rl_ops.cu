@@ -363,7 +363,6 @@ __device__ __forceinline__ float rl_adamw_moment_step(
 __device__ __forceinline__ float rl_adamw_apply_update(
     float w,
     float w_anc,
-    float g,
     float u,
     float phi,
     bool active_bit,
@@ -380,7 +379,8 @@ __device__ __forceinline__ float rl_adamw_apply_update(
                 wd_term = c.anchor_wd * dw;
             }
         } else {
-            const bool apply_wd = c.cautious_wd ? (u_eff * dw > 0.0F) : (g != 0.0F);
+            // Unconditional decoupled WD when !cautious_wd (matches TPU optim.py & Region-B AdamW).
+            const bool apply_wd = c.cautious_wd ? (u_eff * dw > 0.0F) : true;
             if (apply_wd) {
                 wd_term = c.anchor_wd * dw;
             }
@@ -531,7 +531,6 @@ __global__ void __launch_bounds__(256, 4) v72_rl_cautious_adamw_anchor_kernel(
         w.x = rl_adamw_apply_update(
             w.x,
             wa.x,
-            gx,
             u0,
             phi,
             (a_mask & 1U) != 0U,
@@ -544,7 +543,6 @@ __global__ void __launch_bounds__(256, 4) v72_rl_cautious_adamw_anchor_kernel(
         w.y = rl_adamw_apply_update(
             w.y,
             wa.y,
-            gy,
             u1,
             phi,
             (a_mask & 2U) != 0U,
@@ -557,7 +555,6 @@ __global__ void __launch_bounds__(256, 4) v72_rl_cautious_adamw_anchor_kernel(
         w.z = rl_adamw_apply_update(
             w.z,
             wa.z,
-            gz,
             u2,
             phi,
             (a_mask & 4U) != 0U,
@@ -570,7 +567,6 @@ __global__ void __launch_bounds__(256, 4) v72_rl_cautious_adamw_anchor_kernel(
         w.w = rl_adamw_apply_update(
             w.w,
             wa.w,
-            gw,
             u3,
             phi,
             (a_mask & 8U) != 0U,
@@ -2990,36 +2986,6 @@ __global__ void __launch_bounds__(256, 4) v72_accum_hero_style_stats_kernel(RlHe
     }
 }
 
-__global__ void __launch_bounds__(kThreads, 4) v72_b1_kl_loss_metric_kernel(
-    int batch,
-    const float* b1_probs_4x37,
-    const float* b1_targets_4x37,
-    float weight_scale,
-    float* loss_accum1
-) {
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int b = static_cast<int>(blockIdx.x) * kWarpsPerBlk + warp;
-    if (b >= batch) {
-        return;
-    }
-    const Sz base = static_cast<Sz>(b) * 148U;
-    float loc = 0.0F;
-    for (int k = lane; k < 148; k += kWarp) {
-        const float t = b1_targets_4x37[base + static_cast<Sz>(k)];
-        const float p = fmaxf(b1_probs_4x37[base + static_cast<Sz>(k)], 1.0e-30F);
-        float kl = p - t;
-        if (t > 0.0F) {
-            kl += t * (logf(t) - logf(p));
-        }
-        loc += kl;
-    }
-    loc = warp_sum(loc);
-    if (lane == 0 && loc != 0.0F) {
-        atomicAdd(loss_accum1, loc * (weight_scale / (static_cast<float>(batch) * 90.0F)));
-    }
-}
-
 __global__ void __launch_bounds__(256, 4) v72_critic_ev_stats_kernel(
     int n,
     const float* pred_v,
@@ -3569,29 +3535,6 @@ void launch_v72_accum_hero_style_stats(const RlHeroStyleArgs& a, cudaStream_t st
         0U,
         stream>>>(a);
     ck_launch(cudaGetLastError(), "v72_accum_hero_style_stats");
-}
-
-void launch_v72_b1_kl_loss_metric(
-    int batch,
-    const float* b1_probs_4x37,
-    const float* b1_targets_4x37,
-    float weight_scale,
-    float* loss_accum1,
-    cudaStream_t stream
-) {
-    if (batch <= 0 || b1_probs_4x37 == nullptr || b1_targets_4x37 == nullptr ||
-        loss_accum1 == nullptr || weight_scale == 0.0F) {
-        return;
-    }
-    const unsigned int blks = static_cast<unsigned int>((batch + kWarpsPerBlk - 1) / kWarpsPerBlk);
-    v72_b1_kl_loss_metric_kernel<<<blks, kThreads, 0U, stream>>>(
-        batch,
-        b1_probs_4x37,
-        b1_targets_4x37,
-        weight_scale,
-        loss_accum1
-    );
-    ck_launch(cudaGetLastError(), "v72_b1_kl_loss_metric");
 }
 
 void launch_v72_critic_ev_stats(

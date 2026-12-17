@@ -47,6 +47,54 @@ struct AgariCertInput {
     int base_fu = 30;  // 0 for yakuman, else 20..110
     bool is_yakuman = false;
     std::uint32_t reachable_ura_mask = 1U;  // bits 0..20
+    bool pao_active = false;  // true => sekinin-barai alters payment split; never certify
+};
+
+MAHCU_HD inline AgariCertRuleParams agari_cert_rules_from_rule_config(
+    const mahcu::RuleConfig& rc,
+    int round_limit = 7,
+    int target_score = 30000
+) noexcept {
+    AgariCertRuleParams out{};
+    out.west_round_enabled = rc.enable_west_round;
+    out.agariyame_enabled = rc.enable_agariyame;
+    out.tobi_enabled = rc.enable_tobi;
+    out.kiriage_mangan = rc.enable_kiriage_mangan;
+    out.allow_double_ron = rc.allow_double_ron;
+    out.round_limit = (round_limit >= 0) ? round_limit : 0;
+    out.target_score = target_score;
+    return out;
+}
+
+inline mahcu::RuleConfig& active_agari_rule_config_tls_slot() noexcept {
+    static thread_local mahcu::RuleConfig tls_rc = mahcu::RuleConfig::tenhou_houou();
+    return tls_rc;
+}
+
+inline const mahcu::RuleConfig& get_active_agari_rule_config_tls() noexcept {
+    return active_agari_rule_config_tls_slot();
+}
+
+inline void set_active_agari_rule_config_tls(const mahcu::RuleConfig& rc) noexcept {
+    active_agari_rule_config_tls_slot() = rc;
+}
+
+struct ScopedActiveAgariRuleConfig {
+    mahcu::RuleConfig prev{};
+
+    explicit ScopedActiveAgariRuleConfig(const mahcu::RuleConfig& rc) noexcept
+        : prev(get_active_agari_rule_config_tls()) {
+        set_active_agari_rule_config_tls(rc);
+    }
+
+    ~ScopedActiveAgariRuleConfig() noexcept {
+        set_active_agari_rule_config_tls(prev);
+    }
+
+    ScopedActiveAgariRuleConfig(const ScopedActiveAgariRuleConfig&) = delete;
+    ScopedActiveAgariRuleConfig& operator=(const ScopedActiveAgariRuleConfig&) = delete;
+    ScopedActiveAgariRuleConfig(ScopedActiveAgariRuleConfig&&) = delete;
+    ScopedActiveAgariRuleConfig& operator=(ScopedActiveAgariRuleConfig&&) = delete;
 };
 
 MAHCU_HD inline int agari_dora_next_face(int ind_face) noexcept {
@@ -201,6 +249,9 @@ MAHCU_HD inline AgariCert agari_certify_win(
     const AgariCertInput& in,
     const AgariCertRuleParams& rules = AgariCertRuleParams{}
 ) noexcept {
+    if (in.pao_active) {
+        return AgariCert::None;
+    }
     const std::uint32_t mask = in.reachable_ura_mask & 0x1FFFFFU;
     if (mask == 0U || in.base_han <= 0) {
         return AgariCert::None;

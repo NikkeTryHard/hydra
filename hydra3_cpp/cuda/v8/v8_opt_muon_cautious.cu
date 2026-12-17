@@ -426,10 +426,10 @@ __global__ __launch_bounds__(kOptBlockThreads, 4) void v8_component_gradnorm3_ke
     std::uint32_t bad = 0U;
     for (std::size_t i = start_n4 + tid; i < n4; i += stride) {
         const float4 v = g4[i];
-        if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w)) {
+        const float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        if (!isfinite(v.x) || !isfinite(v.y) || !isfinite(v.z) || !isfinite(v.w) || !isfinite(sq)) {
             bad = 1U;
         }
-        const float sq = v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         if (i < actor_n4) {
             acc_enc += sq;
         } else if (i < critic_n4) {
@@ -442,6 +442,9 @@ __global__ __launch_bounds__(kOptBlockThreads, 4) void v8_component_gradnorm3_ke
     acc_enc = warp_sum_f32(acc_enc);
     acc_act = warp_sum_f32(acc_act);
     acc_crit = warp_sum_f32(acc_crit);
+    if (!isfinite(acc_enc) || !isfinite(acc_act) || !isfinite(acc_crit)) {
+        bad = 1U;
+    }
     const std::uint32_t warp_bad = (__ballot_sync(kFullMask, bad != 0U) != 0U) ? 1U : 0U;
 
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -467,8 +470,14 @@ __global__ __launch_bounds__(kOptBlockThreads, 4) void v8_component_gradnorm3_ke
             any_bad |= s_bad[w];
         }
         const float tot = te + ta + tc;
+        if (!isfinite(tot) || !isfinite(te) || !isfinite(ta) || !isfinite(tc)) {
+            any_bad = 1U;
+        }
         if (tot != 0.0f) {
-            atomicAdd(&d_sum_sq4[0], tot);
+            const float prev = atomicAdd(&d_sum_sq4[0], tot);
+            if (!isfinite(prev + tot)) {
+                any_bad = 1U;
+            }
         }
         if (te != 0.0f) {
             atomicAdd(&d_sum_sq4[1], te);

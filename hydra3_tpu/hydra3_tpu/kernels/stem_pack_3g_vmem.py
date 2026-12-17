@@ -49,13 +49,13 @@ def _sum8(v64: jax.Array) -> jax.Array:
 def _row_valid_mask_64(
     pid, g0: int, r_off: int, *, bg: int, B: int, need_b_mask: bool
 ) -> jax.Array:
-    """Build `(64, 1)` FP32 validity mask for rows `r_off..r_off+63` using pure `tpu.iota`."""
+    """Build `(64, 1)` boolean validity mask for rows `r_off..r_off+63` using pure `tpu.iota`."""
     r_i = jnp.arange(64, dtype=jnp.int32)[:, None] + r_off
     r_ok = r_i < 117
     if need_b_mask:
         r_g = (r_i >= 39).astype(jnp.int32) + (r_i >= 78).astype(jnp.int32)
         r_ok = r_ok & ((pid * bg + g0 + r_g) < B)
-    return r_ok.astype(jnp.float32)
+    return r_ok
 
 
 def _pack_tokens_to_sb(
@@ -248,22 +248,27 @@ def _stem_pack_3g_fwd_pallas(
                         )
 
                 for r_off in (0, 64):
-                    v_mask = _row_valid_mask_64(pid, g0, r_off, bg=bg, B=B, need_b_mask=need_b_mask)
+                    v_mask_b = _row_valid_mask_64(
+                        pid, g0, r_off, bg=bg, B=B, need_b_mask=need_b_mask
+                    )
                     sq_acc = jnp.zeros((64, 128), dtype=jnp.float32)
                     for c0 in range(0, W, 128):
                         sf = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(
                             jnp.float32
                         )
                         sq_acc = sq_acc + sf * sf
-                    rstd = lax.rsqrt(jnp.sum(sq_acc, axis=-1, keepdims=True) * inv_w + eps) * v_mask
+                    rstd = jnp.where(
+                        v_mask_b,
+                        lax.rsqrt(jnp.sum(sq_acc, axis=-1, keepdims=True) * inv_w + eps),
+                        jnp.float32(0.0),
+                    )
                     for c0 in range(0, W, 128):
                         sf = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(
                             jnp.float32
                         )
                         gh = gam_r[0:1, c0 : c0 + 128].astype(jnp.float32)
-                        r0_out[sb, r_off : r_off + 64, c0 : c0 + 128] = (sf * rstd * gh).astype(
-                            jnp.bfloat16
-                        )
+                        out_f = jnp.where(v_mask_b, sf * rstd * gh, jnp.float32(0.0))
+                        r0_out[sb, r_off : r_off + 64, c0 : c0 + 128] = out_f.astype(jnp.bfloat16)
 
         if has_tail_tiles:
 
@@ -487,7 +492,7 @@ def _stem_pack_3g_bwd_pallas(
 
             # 3b. RMSNorm Bwd in VREG-safe (64, 128) chunks (peak <= 20 VREGs, zero spills!)
             for r_off in (0, 64):
-                v_mask = _row_valid_mask_64(pid, g0, r_off, bg=bg, B=B, need_b_mask=need_b_mask)
+                v_mask_b = _row_valid_mask_64(pid, g0, r_off, bg=bg, B=B, need_b_mask=need_b_mask)
                 sq_acc = jnp.zeros((64, 128), dtype=jnp.float32)
                 for c0 in range(0, W, 128):
                     sf = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(jnp.float32)
@@ -498,7 +503,11 @@ def _stem_pack_3g_bwd_pallas(
                 for c0 in range(0, W, 128):
                     sf = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(jnp.float32)
                     xu = sf * rstd
-                    dy = dr0_r[sb, r_off : r_off + 64, c0 : c0 + 128].astype(jnp.float32) * v_mask
+                    dy = jnp.where(
+                        v_mask_b,
+                        dr0_r[sb, r_off : r_off + 64, c0 : c0 + 128].astype(jnp.float32),
+                        jnp.float32(0.0),
+                    )
                     p = dy * xu
                     dgam_8_acc[:, c0 : c0 + 128] = dgam_8_acc[:, c0 : c0 + 128] + _sum8(p)
                     gh = gam_r[0:1, c0 : c0 + 128].astype(jnp.float32)
@@ -508,9 +517,13 @@ def _stem_pack_3g_bwd_pallas(
                 for c0 in range(0, W, 128):
                     sf = pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128].astype(jnp.float32)
                     xu = sf * rstd
-                    dy = dr0_r[sb, r_off : r_off + 64, c0 : c0 + 128].astype(jnp.float32) * v_mask
+                    dy = jnp.where(
+                        v_mask_b,
+                        dr0_r[sb, r_off : r_off + 64, c0 : c0 + 128].astype(jnp.float32),
+                        jnp.float32(0.0),
+                    )
                     gh = gam_r[0:1, c0 : c0 + 128].astype(jnp.float32)
-                    d_pre = (dy * gh - xu * dot) * rstd * v_mask
+                    d_pre = jnp.where(v_mask_b, (dy * gh - xu * dot) * rstd, jnp.float32(0.0))
                     dpos_sb_acc[r_off : r_off + 64, c0 : c0 + 128] = (
                         dpos_sb_acc[r_off : r_off + 64, c0 : c0 + 128] + d_pre
                     )

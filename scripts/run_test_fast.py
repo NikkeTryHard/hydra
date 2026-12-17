@@ -92,7 +92,12 @@ def main() -> int:
     ctest_extra = list(extra)
     if affected_ref is not None:
         repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
-        plan = resolve_affected_ctests(repo, bdir, None if affected_ref == "auto" else affected_ref)
+        plan = resolve_affected_ctests(
+            repo,
+            bdir,
+            None if affected_ref == "auto" else affected_ref,
+            auto_rebuild_rust=args.build,
+        )
         print(
             f"[test-fast] affected ({plan.diff_label}, {len(plan.changed_files)} changed): "
             f"{plan.reason}",
@@ -106,7 +111,10 @@ def main() -> int:
             if not plan.run_all and targets:
                 # Re-resolve after Ninja refreshes .ninja_deps in case an edited header added includes.
                 plan2 = resolve_affected_ctests(
-                    repo, bdir, None if affected_ref == "auto" else affected_ref
+                    repo,
+                    bdir,
+                    None if affected_ref == "auto" else affected_ref,
+                    auto_rebuild_rust=False,
                 )
                 if plan2.run_all:
                     rc = _build_targets(bdir, None, args.jobs)
@@ -124,10 +132,39 @@ def main() -> int:
             ctest_extra, user_rx = _extract_user_regex(ctest_extra)
             selected = list(plan.affected_ctests)
             if user_rx is not None:
-                compiled = re.compile(user_rx)
+                try:
+                    compiled = re.compile(user_rx)
+                except re.error as exc:
+                    print(
+                        f"ERROR: [test-fast] invalid -R regex {user_rx!r}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 2
                 selected = [name for name in selected if compiled.search(name)]
             if not selected:
-                print("[test-fast] 0 CTests affected by diff — skipping cleanly.", flush=True)
+                if user_rx is not None:
+                    print(
+                        f"ERROR: [test-fast] -R {user_rx!r} matched 0 affected CTests "
+                        f"(out of {len(plan.affected_ctests)} affected)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 8
+                extra_suites: list[str] = []
+                if plan.affected_script_tests:
+                    extra_suites.append("pixi run test-scripts")
+                if plan.affected_tpu_tests or plan.affected_tpu_host:
+                    extra_suites.append("pixi run test-tpu")
+                if extra_suites:
+                    print(
+                        "[test-fast] 0 CTests affected by diff "
+                        f"(non-CTest checks affected: {', '.join(extra_suites)}; "
+                        "run `pixi run check-all --affected`).",
+                        flush=True,
+                    )
+                else:
+                    print("[test-fast] 0 CTests affected by diff — skipping cleanly.", flush=True)
                 return 0
             if user_rx is not None or len(selected) < plan.total_ctests:
                 ctest_extra.extend(["--no-tests=error", "-R", build_ctest_regex(selected)])
@@ -135,6 +172,9 @@ def main() -> int:
         rc = _build_targets(bdir, None, args.jobs)
         if rc != 0:
             return rc
+
+    if not any(tok == "--no-tests" or tok.startswith("--no-tests=") for tok in ctest_extra):
+        ctest_extra.append("--no-tests=error")
 
     # Lossless cold-start acceleration for short-lived GPU test processes:
     # skip 144-launch/192-MiB cold SM120 cuBLASLt autotune sweeps and use fast cuBLAS probes.

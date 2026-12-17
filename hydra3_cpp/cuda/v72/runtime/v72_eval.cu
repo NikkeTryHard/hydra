@@ -32,6 +32,28 @@
 #include "mahcu/wall.hpp"
 
 namespace hydra3::v72 {
+
+namespace eval_detail {
+inline constexpr std::uint32_t kExplicitDepth = 1U << 0U;
+inline constexpr std::uint32_t kExplicitTau = 1U << 1U;
+inline constexpr std::uint32_t kExplicitOorasuTau = 1U << 2U;
+inline constexpr std::uint32_t kExplicitSpartaGuard = 1U << 3U;
+inline constexpr std::uint32_t kExplicitSpartaZ = 1U << 4U;
+inline constexpr std::uint32_t kExplicitScreenWorlds = 1U << 5U;
+inline constexpr std::uint32_t kExplicitConfirmWorlds = 1U << 6U;
+inline constexpr std::uint32_t kExplicitPolicyPortfolio = 1U << 7U;
+
+thread_local std::uint32_t g_cli_explicit_search_flags = 0U;
+
+std::uint32_t swap_cli_explicit_search_flags(std::uint32_t mask) noexcept;
+
+std::uint32_t swap_cli_explicit_search_flags(std::uint32_t mask) noexcept {
+    const std::uint32_t prev = g_cli_explicit_search_flags;
+    g_cli_explicit_search_flags = mask;
+    return prev;
+}
+}  // namespace eval_detail
+
 namespace {
 
 using Bf16 = __nv_bfloat16;
@@ -711,6 +733,9 @@ __global__ void __launch_bounds__(256, 4) v72_eval_record_combat_kernel(EvalComb
     const bool sw = (a.lane_swap != nullptr) ? (a.lane_swap[g] != 0U) : (a.swap_seats != 0);
     const U32 hero_bit = 1U << static_cast<unsigned int>(hero_seat);
     const U32 cand_mask = sw ? (0xFU ^ hero_bit) : hero_bit;
+    // Accumulate 1v3 (dir 0) and 3v1 (dir 1) combat counters separately so --bidirectional never
+    // pools 3 hero seats of 3v1 self-play with 1 hero seat of 1v3 (75% self-play bias!).
+    unsigned long long* const cb = a.combat_out + (sw ? kEvalCombatSlots : 0);
 
     const int actor = static_cast<int>(mp.current_player) & 3;
     const int act = a.merged_act[g];
@@ -758,29 +783,36 @@ __global__ void __launch_bounds__(256, 4) v72_eval_record_combat_kernel(EvalComb
     const int pre_kyotaku_u100 = static_cast<int>(mp.kyotaku) * mahcu::kRiichiBetScore;
     const bool is_oorasu = (mp.round >= 7);
     const bool act_is_riichi = (act == mahcu::kActionRiichi) || mahcu::is_fused_riichi_action(act);
+    // Triple-Ron aborts the round BEFORE accept_riichi() (rules.hpp:1080-1096), whereas 4-Riichi
+    // and 4-Kan aborts DO call accept_riichi() even on a kyoku-ending Pass or 2-step discard.
+    const bool is_triple_ron_abort =
+        (!is_ron_settled && act == mahcu::kActionRon && pre_pend != 0U);
+    const bool riichi_accepted_on_end = !is_ron_settled && !is_triple_ron_abort;
 
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
         if (((cand_mask >> static_cast<unsigned int>(p)) & 1U) == 0U) {
             continue;
         }
-        atomicAdd(&a.combat_out[kCombatKyokus], 1ULL);
+        atomicAdd(&cb[kCombatKyokus], 1ULL);
         const bool did_riichi = (((pf.x >> static_cast<unsigned int>(p)) & 1U) != 0U) ||
-            (!is_ron_settled && p == actor && act_is_riichi);
+            (riichi_accepted_on_end &&
+             ((((pf.x >> static_cast<unsigned int>(4 + p)) & 1U) != 0U) ||
+              (p == actor && act_is_riichi)));
         if (did_riichi) {
-            atomicAdd(&a.combat_out[kCombatRiichis], 1ULL);
+            atomicAdd(&cb[kCombatRiichis], 1ULL);
         }
         const bool is_concealed = (((pf.x >> static_cast<unsigned int>(24 + p)) & 1U) != 0U);
         if (!is_concealed) {
-            atomicAdd(&a.combat_out[kCombatCalls], 1ULL);
+            atomicAdd(&cb[kCombatCalls], 1ULL);
         }
         if (((winner_mask >> static_cast<unsigned int>(p)) & 1U) != 0U) {
-            atomicAdd(&a.combat_out[kCombatWins], 1ULL);
+            atomicAdd(&cb[kCombatWins], 1ULL);
             if (is_tsumo_win) {
-                atomicAdd(&a.combat_out[kCombatTsumos], 1ULL);
+                atomicAdd(&cb[kCombatTsumos], 1ULL);
             }
             if (!did_riichi && is_concealed) {
-                atomicAdd(&a.combat_out[kCombatDamaWins], 1ULL);
+                atomicAdd(&cb[kCombatDamaWins], 1ULL);
             }
             int gain_u100 = cm.score[p] - mp.scores[p];
             if (p == kyotaku_winner) {
@@ -788,21 +820,21 @@ __global__ void __launch_bounds__(256, 4) v72_eval_record_combat_kernel(EvalComb
             }
             if (gain_u100 > 0) {
                 atomicAdd(
-                    &a.combat_out[kCombatWinPtsSum],
+                    &cb[kCombatWinPtsSum],
                     static_cast<unsigned long long>(gain_u100) * 100ULL
                 );
             }
             if (is_oorasu && eval_rank_of_meta(mp, p) == 3) {
-                atomicAdd(&a.combat_out[kCombatOorasu4thWins], 1ULL);
+                atomicAdd(&cb[kCombatOorasu4thWins], 1ULL);
                 if (post_term && eval_rank_of_cold(cm, p) == 3) {
-                    atomicAdd(&a.combat_out[kCombatCertBottomWins], 1ULL);
+                    atomicAdd(&cb[kCombatCertBottomWins], 1ULL);
                 }
             }
         }
         if (is_ron_settled && p == pre_last && cm.score[p] < mp.scores[p]) {
-            atomicAdd(&a.combat_out[kCombatDealins], 1ULL);
+            atomicAdd(&cb[kCombatDealins], 1ULL);
             atomicAdd(
-                &a.combat_out[kCombatDealinPtsSum],
+                &cb[kCombatDealinPtsSum],
                 static_cast<unsigned long long>(mp.scores[p] - cm.score[p]) * 100ULL
             );
         }
@@ -843,15 +875,15 @@ __global__ void __launch_bounds__(256, 4) v72_eval_record_combat_kernel(EvalComb
                 if (was_s1_2nd || was_s4_4th) {
                     const int post_rk = eval_rank_of_cold(cm, p);
                     if (was_s1_2nd) {
-                        atomicAdd(&a.combat_out[kCombatS1_2nd], 1ULL);
+                        atomicAdd(&cb[kCombatS1_2nd], 1ULL);
                         if (post_rk == 3) {
-                            atomicAdd(&a.combat_out[kCombatS1_2ndTo4th], 1ULL);
+                            atomicAdd(&cb[kCombatS1_2ndTo4th], 1ULL);
                         }
                     }
                     if (was_s4_4th) {
-                        atomicAdd(&a.combat_out[kCombatS4_4th], 1ULL);
+                        atomicAdd(&cb[kCombatS4_4th], 1ULL);
                         if (post_rk < 3) {
-                            atomicAdd(&a.combat_out[kCombatS4_4thEscape], 1ULL);
+                            atomicAdd(&cb[kCombatS4_4thEscape], 1ULL);
                         }
                     }
                 }
@@ -995,7 +1027,7 @@ struct EvalBuffers {
         mal(lane_swap, b);
         mal(pre_flags, b);
         mal(lane_hanchan_flags, b);
-        mal(d_combat, static_cast<Sz>(kEvalCombatSlots));
+        mal(d_combat, static_cast<Sz>(2 * kEvalCombatSlots));
         mal(done_records, b);
         mal(refill_lanes, b);
         mal(refill_seeds, b);
@@ -1544,10 +1576,118 @@ void copy_block_to_summary(const EvalMetricsBlock& b, V72EvalSummary& s) {
     s.raw_arena_pl_raw_se = b.raw_arena_pl_raw_se;
 }
 
+V72SearchR34Config resolve_eval_search_cfg(
+    const V72EvalConfig& cfg,
+    bool privq_fact_a_detected
+) noexcept {
+    V72SearchR34Config scfg{};
+    scfg.rung = static_cast<V72Rung>(std::clamp(cfg.search_rung, 0, 4));
+    scfg.num_worlds = cfg.search_worlds;
+    scfg.uma_lambda = cfg.uma_lambda;
+    scfg.utility_mode = cfg.utility_mode;
+    if (cfg.search_ataraxos_core) {
+        // Apply Ataraxos-Core defaults FIRST, then overlay ONLY explicitly-set CLI overrides (or
+        // non-default struct fields from direct C++ callers) so Ataraxos-Core never clobbers
+        // explicit --search-sparta-guard / --search-confirm-worlds / --search-depth 4 / etc.
+        v72_apply_ataraxos_core_defaults(scfg);
+        const std::uint32_t em = eval_detail::g_cli_explicit_search_flags;
+        if ((em & eval_detail::kExplicitDepth) != 0U || cfg.search_depth != 4) {
+            scfg.rollout_depth = cfg.search_depth;
+        }
+        if ((em & eval_detail::kExplicitTau) != 0U ||
+            std::abs(cfg.search_tau - kV72DefaultSearchTau) > 1.0e-6F) {
+            scfg.tau = cfg.search_tau;
+        }
+        if ((em & eval_detail::kExplicitOorasuTau) != 0U || cfg.search_oorasu_tau >= 0.0F) {
+            scfg.oorasu_tau = cfg.search_oorasu_tau;
+        }
+        if ((em & eval_detail::kExplicitSpartaGuard) != 0U || cfg.search_sparta_guard) {
+            scfg.use_sparta_guard = cfg.search_sparta_guard;
+            scfg.sparta_z = cfg.search_sparta_z;
+        }
+        if ((em & eval_detail::kExplicitSpartaZ) != 0U ||
+            std::abs(cfg.search_sparta_z - 2.0F) > 1.0e-6F) {
+            scfg.sparta_z = cfg.search_sparta_z;
+        }
+        if ((em & eval_detail::kExplicitScreenWorlds) != 0U || cfg.search_screen_worlds > 0) {
+            scfg.screen_worlds = cfg.search_screen_worlds;
+        }
+        if ((em & eval_detail::kExplicitConfirmWorlds) != 0U || cfg.search_confirm_worlds > 0) {
+            scfg.confirm_worlds = cfg.search_confirm_worlds;
+        }
+        if ((em & eval_detail::kExplicitPolicyPortfolio) != 0U || cfg.search_policy_portfolio) {
+            scfg.enable_policy_portfolio = cfg.search_policy_portfolio;
+        }
+    } else {
+        scfg.rollout_depth = cfg.search_depth;
+        scfg.tau = cfg.search_tau;
+        if (cfg.search_oorasu_tau >= 0.0F) {
+            scfg.oorasu_tau = cfg.search_oorasu_tau;
+        }
+        scfg.use_sparta_guard = cfg.search_sparta_guard;
+        scfg.sparta_z = cfg.search_sparta_z;
+        scfg.screen_worlds = cfg.search_screen_worlds;
+        scfg.confirm_worlds = cfg.search_confirm_worlds;
+        scfg.enable_policy_portfolio = cfg.search_policy_portfolio;
+    }
+    if (cfg.search_rollout_to_kyoku_end) {
+        scfg.rollout_to_kyoku_end = true;
+    }
+    scfg.enable_bayes_reweight = cfg.search_bayes_reweight;
+    scfg.bayes_ess_floor = cfg.search_bayes_ess_floor;
+    scfg.privq_factorization_a = cfg.privq_factorization_a || privq_fact_a_detected;
+    scfg.enable_agari_certified = cfg.enable_agari_certified;
+    return scfg;
+}
+
+EvalCombatCounts extract_combat_counts(const unsigned long long* raw) noexcept {
+    EvalCombatCounts cc{};
+    cc.kyokus = static_cast<std::uint64_t>(raw[kCombatKyokus]);
+    cc.wins = static_cast<std::uint64_t>(raw[kCombatWins]);
+    cc.tsumos = static_cast<std::uint64_t>(raw[kCombatTsumos]);
+    cc.dealins = static_cast<std::uint64_t>(raw[kCombatDealins]);
+    cc.riichis = static_cast<std::uint64_t>(raw[kCombatRiichis]);
+    cc.calls = static_cast<std::uint64_t>(raw[kCombatCalls]);
+    cc.dama_wins = static_cast<std::uint64_t>(raw[kCombatDamaWins]);
+    cc.win_pts_sum = static_cast<std::uint64_t>(raw[kCombatWinPtsSum]);
+    cc.dealin_pts_sum = static_cast<std::uint64_t>(raw[kCombatDealinPtsSum]);
+    cc.oorasu_4th_wins = static_cast<std::uint64_t>(raw[kCombatOorasu4thWins]);
+    cc.cert_bottom_wins = static_cast<std::uint64_t>(raw[kCombatCertBottomWins]);
+    cc.s1_2nd_count = static_cast<std::uint64_t>(raw[kCombatS1_2nd]);
+    cc.s1_2nd_to_4th_count = static_cast<std::uint64_t>(raw[kCombatS1_2ndTo4th]);
+    cc.s4_4th_count = static_cast<std::uint64_t>(raw[kCombatS4_4th]);
+    cc.s4_4th_escape_count = static_cast<std::uint64_t>(raw[kCombatS4_4thEscape]);
+    return cc;
+}
+
+EvalCombatCounts sum_combat_counts(const EvalCombatCounts& a, const EvalCombatCounts& b) noexcept {
+    EvalCombatCounts out{};
+    out.kyokus = a.kyokus + b.kyokus;
+    out.wins = a.wins + b.wins;
+    out.tsumos = a.tsumos + b.tsumos;
+    out.dealins = a.dealins + b.dealins;
+    out.riichis = a.riichis + b.riichis;
+    out.calls = a.calls + b.calls;
+    out.dama_wins = a.dama_wins + b.dama_wins;
+    out.win_pts_sum = a.win_pts_sum + b.win_pts_sum;
+    out.dealin_pts_sum = a.dealin_pts_sum + b.dealin_pts_sum;
+    out.oorasu_4th_wins = a.oorasu_4th_wins + b.oorasu_4th_wins;
+    out.cert_bottom_wins = a.cert_bottom_wins + b.cert_bottom_wins;
+    out.s1_2nd_count = a.s1_2nd_count + b.s1_2nd_count;
+    out.s1_2nd_to_4th_count = a.s1_2nd_to_4th_count + b.s1_2nd_to_4th_count;
+    out.s4_4th_count = a.s4_4th_count + b.s4_4th_count;
+    out.s4_4th_escape_count = a.s4_4th_escape_count + b.s4_4th_escape_count;
+    return out;
+}
+
 void write_eval_json(
     const std::string& path,
     const V72EvalConfig& cfg,
     const V72EvalSummary& s,
+    const V72SearchR34Config& resolved_scfg,
+    const EvalCombatCounts& cc_1v3,
+    const EvalCombatCounts& cc_3v1,
+    const EvalCombatCounts& cc_all,
     int eff_batch_games,
     bool fused_v72_mirror
 ) {
@@ -1611,6 +1751,33 @@ void write_eval_json(
           << ",\"raw_arena_pl_raw\":" << b.raw_arena_pl_raw
           << ",\"raw_arena_pl_raw_se\":" << b.raw_arena_pl_raw_se << "}";
     };
+    auto emit_combat_obj = [&](const EvalCombatCounts& c) {
+        V72EvalSummary tmp{};
+        populate_eval_combat_telemetry(c, tmp);
+        f << "{"
+          << "\"rate_basis\":\"per_kyoku\""
+          << ",\"kyokus\":" << tmp.combat_kyokus << ",\"wins\":" << tmp.combat_wins
+          << ",\"tsumos\":" << tmp.combat_tsumos << ",\"dealins\":" << tmp.combat_dealins
+          << ",\"riichis\":" << tmp.combat_riichis << ",\"calls\":" << tmp.combat_calls
+          << ",\"dama_wins\":" << tmp.combat_dama_wins
+          << ",\"oorasu_4th_wins\":" << tmp.combat_oorasu_4th_wins
+          << ",\"cert_bottom_wins\":" << tmp.combat_cert_bottom_wins
+          << ",\"s1_2nd_count\":" << tmp.combat_s1_2nd_count
+          << ",\"s1_2nd_to_4th_count\":" << tmp.combat_s1_2nd_to_4th_count
+          << ",\"s4_4th_count\":" << tmp.combat_s4_4th_count
+          << ",\"s4_4th_escape_count\":" << tmp.combat_s4_4th_escape_count
+          << ",\"win_rate\":" << tmp.win_rate << ",\"tsumo_rate\":" << tmp.tsumo_rate
+          << ",\"dealin_rate\":" << tmp.dealin_rate << ",\"riichi_rate\":" << tmp.riichi_rate
+          << ",\"riichi_per_kyoku\":" << tmp.riichi_rate << ",\"call_rate\":" << tmp.call_rate
+          << ",\"fuuro_per_kyoku\":" << tmp.call_rate << ",\"dama_rate\":" << tmp.dama_rate
+          << ",\"avg_win_pts\":" << tmp.avg_win_pts << ",\"avg_dealin_pts\":" << tmp.avg_dealin_pts
+          << ",\"cert_bottom_win_share\":" << tmp.cert_bottom_win_share
+          << ",\"s1_2nd_to_4th_rate\":" << tmp.s1_2nd_to_4th_rate
+          << ",\"s4_4th_escape_rate\":" << tmp.s4_4th_escape_rate << "}";
+    };
+    const std::string opp_prec_out =
+        (cfg.opp_fp32 && cfg.opp_prec == "auto") ? std::string("fp32") : cfg.opp_prec;
+    const bool opp_fp32_out = cfg.opp_fp32 || (cfg.opp_prec == "fp32");
     f << "{\n"
       << "  \"cand_type\": \"" << json_escape(cfg.cand_type) << "\",\n"
       << "  \"cand_arch\": \"" << json_escape(cfg.cand_arch) << "\",\n"
@@ -1618,7 +1785,8 @@ void write_eval_json(
       << "  \"cand_temp\": " << cfg.cand_temp << ",\n"
       << "  \"cand_ckpt\": \"" << json_escape(cfg.cand_ckpt) << "\",\n"
       << "  \"opp_type\": \"" << json_escape(cfg.opp_type) << "\",\n"
-      << "  \"opp_prec\": \"" << json_escape(cfg.opp_prec) << "\",\n"
+      << "  \"opp_prec\": \"" << json_escape(opp_prec_out) << "\",\n"
+      << "  \"opp_fp32\": " << (opp_fp32_out ? "true" : "false") << ",\n"
       << "  \"opp_temp\": " << cfg.opp_temp << ",\n"
       << "  \"opp_ckpt\": \"" << json_escape(cfg.opp_ckpt) << "\",\n"
       << "  \"continuous_refill\": " << (cfg.continuous_refill ? "true" : "false") << ",\n"
@@ -1627,14 +1795,9 @@ void write_eval_json(
       << "  \"utility_mode\": \"" << v72_utility_mode_name(cfg.utility_mode) << "\",\n"
       << "  \"seed\": " << cfg.seed << ",\n"
       << "  \"search_rung\": " << cfg.search_rung << ",\n"
-      << "  \"search_worlds\": " << cfg.search_worlds << ",\n"
-      << "  \"search_depth\": "
-      << ((cfg.search_ataraxos_core && cfg.search_depth == 4) ? 12 : cfg.search_depth) << ",\n"
-      << "  \"search_tau\": "
-      << ((cfg.search_ataraxos_core && std::abs(cfg.search_tau - kV72DefaultSearchTau) <= 1.0e-6F)
-              ? 0.03F
-              : cfg.search_tau)
-      << ",\n"
+      << "  \"search_worlds\": " << resolved_scfg.num_worlds << ",\n"
+      << "  \"search_depth\": " << resolved_scfg.rollout_depth << ",\n"
+      << "  \"search_tau\": " << resolved_scfg.tau << ",\n"
       << "  \"bidirectional\": " << (s.bidirectional ? "true" : "false") << ",\n"
       << "  \"indep_dir_seeds\": " << (cfg.indep_dir_seeds ? "true" : "false") << ",\n"
       << "  \"use_aivat\": " << (cfg.use_aivat ? "true" : "false") << ",\n"
@@ -1747,6 +1910,14 @@ void write_eval_json(
     emit_block(s.dir_1v3, s.dir_1v3_aivat_diag);
     f << ",\n  \"dir_3v1_opp\": ";
     emit_block(s.dir_3v1_opp, s.dir_3v1_aivat_diag);
+    f << ",\n  \"combat\": ";
+    emit_combat_obj(cc_1v3);
+    if (s.bidirectional) {
+        f << ",\n  \"combat_3v1\": ";
+        emit_combat_obj(cc_3v1);
+        f << ",\n  \"combat_all\": ";
+        emit_combat_obj(cc_all);
+    }
     auto emit_dbl_vec = [&](const char* key, const std::vector<double>& vec) {
         f << ",\n  \"" << key << "\": [";
         for (Sz i = 0U; i < vec.size(); ++i) {
@@ -2013,6 +2184,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     std::vector<std::uint8_t> h_latched;
     std::vector<std::int32_t> h_merged_act;
     std::vector<mahcu::State> h_states;
+    V72SearchR34Config resolved_scfg = resolve_eval_search_cfg(cfg, false);
     if (cfg.search_rung > 0) {
         if (cand_m.family != "v72") {
             throw std::invalid_argument(
@@ -2045,6 +2217,10 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         if (cfg.cand_privq_ckpt != "__synthetic__") {
             s_privq->load_safetensors(cfg.cand_privq_ckpt, false);
         }
+        // Respect checkpoint __metadata__["privq_factorization_a"] auto-detected during load.
+        q_cfg.privq_factorization_a =
+            cfg.privq_factorization_a || s_privq->cfg.privq_factorization_a;
+        resolved_scfg = resolve_eval_search_cfg(cfg, s_privq->cfg.privq_factorization_a);
         BNetV72Config b_cfg{};
         b_cfg.enc_width = cand_m.v72_cfg.width;
         if (cfg.search_rung >= 2) {
@@ -2054,7 +2230,9 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                 s_bnet->load_safetensors(cfg.cand_bnet_ckpt);
             }
         }
-        const V72ModelConfig f_cfg = omit_fast_ataraxos
+        const bool alias_fast_to_actor =
+            omit_fast_ataraxos || (cfg.search_rung < 4 && cfg.cand_fast_ckpt.empty());
+        const V72ModelConfig f_cfg = alias_fast_to_actor
             ? cand_m.v72_cfg
             : v72_fast_config_from_names(
                   cfg.cand_fast_arch,
@@ -2068,11 +2246,15 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                 s_fast->load_safetensors(cfg.cand_fast_ckpt, false);
             }
         }
-        const int kw_base = cfg.search_bayes_reweight ? (2 * cfg.search_worlds) : cfg.search_worlds;
-        const int kw = std::max({1, kw_base, cfg.search_screen_worlds});
-        const int rl = cfg.search_ataraxos_core
-            ? std::max({kw, 256, std::min(512, 4 * kw)})
-            : std::max({kw, 256, 2 * cfg.search_confirm_worlds});
+        const int kw_base = resolved_scfg.enable_bayes_reweight ? (2 * resolved_scfg.num_worlds)
+                                                                : resolved_scfg.num_worlds;
+        const int kw = std::max({1, kw_base, resolved_scfg.screen_worlds});
+        const int rl = std::max({
+            kw,
+            256,
+            resolved_scfg.ataraxos_core ? std::min(512, 4 * kw) : kw,
+            2 * resolved_scfg.confirm_worlds,
+        });
         s_eng = std::make_unique<V72SearchR34Engine>();
         s_eng->init(cand_m.v72_cfg, q_cfg, b_cfg, f_cfg, tables_owner, kw, rl);
         h_meta.resize(static_cast<Sz>(B));
@@ -2852,46 +3034,14 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                         for (int g = 0; g < B; ++g) {
                             if (h_latched[static_cast<Sz>(g)] == 0U &&
                                 h_lc[static_cast<Sz>(g)] > 1U && is_cand_lane(g)) {
-                                V72SearchR34Config scfg{};
-                                scfg.rung = static_cast<V72Rung>(std::clamp(cfg.search_rung, 0, 4));
-                                scfg.num_worlds = cfg.search_worlds;
-                                scfg.rollout_depth = cfg.search_depth;
-                                scfg.tau = cfg.search_tau;
-                                if (cfg.search_oorasu_tau >= 0.0F) {
-                                    scfg.oorasu_tau = cfg.search_oorasu_tau;
-                                }
-                                scfg.use_sparta_guard = cfg.search_sparta_guard;
-                                scfg.sparta_z = cfg.search_sparta_z;
-                                scfg.uma_lambda = cfg.uma_lambda;
-                                scfg.utility_mode = cfg.utility_mode;
-                                scfg.screen_worlds = cfg.search_screen_worlds;
-                                scfg.confirm_worlds = cfg.search_confirm_worlds;
-                                scfg.enable_policy_portfolio = cfg.search_policy_portfolio;
-                                if (cfg.search_ataraxos_core) {
-                                    v72_apply_ataraxos_core_defaults(scfg);
-                                    if (cfg.search_depth != 4) {
-                                        scfg.rollout_depth = cfg.search_depth;
-                                    }
-                                    if (std::abs(cfg.search_tau - kV72DefaultSearchTau) > 1.0e-6F) {
-                                        scfg.tau = cfg.search_tau;
-                                    }
-                                    if (cfg.search_oorasu_tau >= 0.0F) {
-                                        scfg.oorasu_tau = cfg.search_oorasu_tau;
-                                    }
-                                }
-                                if (cfg.search_rollout_to_kyoku_end) {
-                                    scfg.rollout_to_kyoku_end = true;
-                                }
-                                scfg.enable_bayes_reweight = cfg.search_bayes_reweight;
-                                scfg.bayes_ess_floor = cfg.search_bayes_ess_floor;
-                                scfg.privq_factorization_a = cfg.privq_factorization_a;
-                                scfg.enable_agari_certified = cfg.enable_agari_certified;
+                                V72SearchR34Config scfg = resolved_scfg;
                                 scfg.rng_seed = cfg.seed ^
                                     (static_cast<U64>(quads_done + (swap_seats ? 0x100000 : 0)) *
                                      static_cast<U64>(0xBF58476D1CE4E5B9ULL)) ^
                                     (rng_tick * static_cast<U64>(0x94D049BB133111EBULL)) ^
                                     (static_cast<U64>(g) * static_cast<U64>(0x9E3779B97F4A7C15ULL));
                                 const auto t_s0 = std::chrono::steady_clock::now();
+                                const ScopedActiveAgariRuleConfig rc_guard(ecfg.rules);
                                 const auto sr = s_eng->search_state(
                                     *cand_m.v72,
                                     s_privq.get(),
@@ -3027,7 +3177,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     ck(cudaMemsetAsync(
            buf.d_combat,
            0,
-           static_cast<Sz>(kEvalCombatSlots) * sizeof(unsigned long long),
+           static_cast<Sz>(2 * kEvalCombatSlots) * sizeof(unsigned long long),
            stream
        ),
        "eval zero combat");
@@ -3052,11 +3202,11 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     const double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 
-    unsigned long long h_combat[kEvalCombatSlots] = {};
+    unsigned long long h_combat[2 * kEvalCombatSlots] = {};
     ck(cudaMemcpyAsync(
            h_combat,
            buf.d_combat,
-           static_cast<Sz>(kEvalCombatSlots) * sizeof(unsigned long long),
+           static_cast<Sz>(2 * kEvalCombatSlots) * sizeof(unsigned long long),
            cudaMemcpyDeviceToHost,
            stream
        ),
@@ -3065,23 +3215,12 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
 
     V72EvalSummary sum{};
     sum.bidirectional = cfg.bidirectional;
-    EvalCombatCounts cc{};
-    cc.kyokus = static_cast<std::uint64_t>(h_combat[kCombatKyokus]);
-    cc.wins = static_cast<std::uint64_t>(h_combat[kCombatWins]);
-    cc.tsumos = static_cast<std::uint64_t>(h_combat[kCombatTsumos]);
-    cc.dealins = static_cast<std::uint64_t>(h_combat[kCombatDealins]);
-    cc.riichis = static_cast<std::uint64_t>(h_combat[kCombatRiichis]);
-    cc.calls = static_cast<std::uint64_t>(h_combat[kCombatCalls]);
-    cc.dama_wins = static_cast<std::uint64_t>(h_combat[kCombatDamaWins]);
-    cc.win_pts_sum = static_cast<std::uint64_t>(h_combat[kCombatWinPtsSum]);
-    cc.dealin_pts_sum = static_cast<std::uint64_t>(h_combat[kCombatDealinPtsSum]);
-    cc.oorasu_4th_wins = static_cast<std::uint64_t>(h_combat[kCombatOorasu4thWins]);
-    cc.cert_bottom_wins = static_cast<std::uint64_t>(h_combat[kCombatCertBottomWins]);
-    cc.s1_2nd_count = static_cast<std::uint64_t>(h_combat[kCombatS1_2nd]);
-    cc.s1_2nd_to_4th_count = static_cast<std::uint64_t>(h_combat[kCombatS1_2ndTo4th]);
-    cc.s4_4th_count = static_cast<std::uint64_t>(h_combat[kCombatS4_4th]);
-    cc.s4_4th_escape_count = static_cast<std::uint64_t>(h_combat[kCombatS4_4thEscape]);
-    populate_eval_combat_telemetry(cc, sum);
+    const EvalCombatCounts cc_1v3 = extract_combat_counts(h_combat);
+    const EvalCombatCounts cc_3v1 = extract_combat_counts(h_combat + kEvalCombatSlots);
+    const EvalCombatCounts cc_all = sum_combat_counts(cc_1v3, cc_3v1);
+    // Primary combat telemetry is pure 1v3 (matching non-bidirectional semantics and avoiding the
+    // 75% 3v1 self-play seat-pooling bias); bidirectional JSON also emits combat_3v1 & combat_all.
+    populate_eval_combat_telemetry(cc_1v3, sum);
 
     auto rates_to_pl120 = [](const std::array<double, 4>& p) -> double {
         return 90.0 * p[0] + 50.0 * p[1] - 10.0 * p[2] - 130.0 * p[3];
@@ -3173,7 +3312,17 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         }
     }
     if (!cfg.json_out.empty()) {
-        write_eval_json(cfg.json_out, cfg, sum, eff_batch_games, fused_v72_mirror);
+        write_eval_json(
+            cfg.json_out,
+            cfg,
+            sum,
+            resolved_scfg,
+            cc_1v3,
+            cc_3v1,
+            cc_all,
+            eff_batch_games,
+            fused_v72_mirror
+        );
     }
     return sum;
 }

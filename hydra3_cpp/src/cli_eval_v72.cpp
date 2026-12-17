@@ -10,7 +10,38 @@
 #include "hydra3/v72/v72_gpu_target.hpp"
 
 namespace hydra3::v72 {
+
+namespace eval_detail {
+inline constexpr std::uint32_t kExplicitDepth = 1U << 0U;
+inline constexpr std::uint32_t kExplicitTau = 1U << 1U;
+inline constexpr std::uint32_t kExplicitOorasuTau = 1U << 2U;
+inline constexpr std::uint32_t kExplicitSpartaGuard = 1U << 3U;
+inline constexpr std::uint32_t kExplicitSpartaZ = 1U << 4U;
+inline constexpr std::uint32_t kExplicitScreenWorlds = 1U << 5U;
+inline constexpr std::uint32_t kExplicitConfirmWorlds = 1U << 6U;
+inline constexpr std::uint32_t kExplicitPolicyPortfolio = 1U << 7U;
+
+std::uint32_t swap_cli_explicit_search_flags(std::uint32_t mask) noexcept;
+
+}  // namespace eval_detail
+
 namespace {
+
+struct ScopedCliExplicitSearchFlags {
+    std::uint32_t prev = 0U;
+
+    explicit ScopedCliExplicitSearchFlags(std::uint32_t mask) noexcept
+        : prev(eval_detail::swap_cli_explicit_search_flags(mask)) {}
+
+    ~ScopedCliExplicitSearchFlags() noexcept {
+        (void)eval_detail::swap_cli_explicit_search_flags(prev);
+    }
+
+    ScopedCliExplicitSearchFlags(const ScopedCliExplicitSearchFlags&) = delete;
+    ScopedCliExplicitSearchFlags& operator=(const ScopedCliExplicitSearchFlags&) = delete;
+    ScopedCliExplicitSearchFlags(ScopedCliExplicitSearchFlags&&) = delete;
+    ScopedCliExplicitSearchFlags& operator=(ScopedCliExplicitSearchFlags&&) = delete;
+};
 
 void print_eval_v72_usage() {
     std::puts(
@@ -65,12 +96,78 @@ void print_eval_v72_usage() {
     );
 }
 
+bool parse_eval_search_opt(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    std::size_t& i,
+    V72EvalConfig& cfg,
+    std::uint32_t& explicit_search_flags
+) {
+    auto need = [&] -> const std::string& {
+        if (i + 1U >= args.size()) {
+            throw std::invalid_argument("eval-v72: missing value for " + a);
+        }
+        return args[++i];
+    };
+    if (a == "--search-rung") {
+        cfg.search_rung = std::stoi(need());
+    } else if (a == "--cand-privq") {
+        cfg.cand_privq_ckpt = need();
+    } else if (a == "--cand-privq-arch") {
+        cfg.cand_privq_arch = need();
+    } else if (a == "--cand-bnet") {
+        cfg.cand_bnet_ckpt = need();
+    } else if (a == "--cand-fast") {
+        cfg.cand_fast_ckpt = need();
+    } else if (a == "--cand-fast-arch") {
+        cfg.cand_fast_arch = need();
+    } else if (a == "--search-worlds") {
+        cfg.search_worlds = std::stoi(need());
+    } else if (a == "--search-depth") {
+        cfg.search_depth = std::stoi(need());
+        explicit_search_flags |= eval_detail::kExplicitDepth;
+    } else if (a == "--search-tau") {
+        cfg.search_tau = std::stof(need());
+        explicit_search_flags |= eval_detail::kExplicitTau;
+    } else if (a == "--search-oorasu-tau") {
+        cfg.search_oorasu_tau = std::stof(need());
+        explicit_search_flags |= eval_detail::kExplicitOorasuTau;
+    } else if (a == "--search-sparta-guard") {
+        cfg.search_sparta_guard = true;
+        explicit_search_flags |= eval_detail::kExplicitSpartaGuard;
+    } else if (a == "--search-sparta-z") {
+        cfg.search_sparta_z = std::stof(need());
+        explicit_search_flags |= eval_detail::kExplicitSpartaZ;
+    } else if (a == "--search-screen-worlds") {
+        cfg.search_screen_worlds = std::stoi(need());
+        explicit_search_flags |= eval_detail::kExplicitScreenWorlds;
+    } else if (a == "--search-confirm-worlds") {
+        cfg.search_confirm_worlds = std::stoi(need());
+        explicit_search_flags |= eval_detail::kExplicitConfirmWorlds;
+    } else if (a == "--search-policy-portfolio") {
+        cfg.search_policy_portfolio = true;
+        explicit_search_flags |= eval_detail::kExplicitPolicyPortfolio;
+    } else if (a == "--search-ataraxos-core") {
+        cfg.search_ataraxos_core = true;
+    } else if (a == "--search-rollout-to-kyoku-end") {
+        cfg.search_rollout_to_kyoku_end = true;
+    } else if (a == "--search-bayes-reweight") {
+        cfg.search_bayes_reweight = true;
+    } else if (a == "--search-bayes-ess-floor") {
+        cfg.search_bayes_ess_floor = std::stof(need());
+    } else {
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int cmd_eval_v72(const std::vector<std::string>& args) {
     V72EvalConfig cfg{};
     cfg.auto_batch_games = true;
     std::string gpu_target;
+    std::uint32_t explicit_search_flags = 0U;
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto need = [&] -> const std::string& {
@@ -120,6 +217,7 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             cfg.opp_temp = std::stof(need());
         } else if (a == "--opp-fp32") {
             cfg.opp_fp32 = true;
+            cfg.opp_prec = "fp32";
         } else if (a == "--aivat") {
             cfg.use_aivat = true;
         } else if (a == "--bidirectional") {
@@ -128,59 +226,23 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             cfg.indep_dir_seeds = false;
         } else if (a == "--json-out") {
             cfg.json_out = need();
-        } else if (a == "--search-rung") {
-            cfg.search_rung = std::stoi(need());
-        } else if (a == "--cand-privq") {
-            cfg.cand_privq_ckpt = need();
-        } else if (a == "--cand-privq-arch") {
-            cfg.cand_privq_arch = need();
-        } else if (a == "--cand-bnet") {
-            cfg.cand_bnet_ckpt = need();
-        } else if (a == "--cand-fast") {
-            cfg.cand_fast_ckpt = need();
-        } else if (a == "--cand-fast-arch") {
-            cfg.cand_fast_arch = need();
-        } else if (a == "--search-worlds") {
-            cfg.search_worlds = std::stoi(need());
-        } else if (a == "--search-depth") {
-            cfg.search_depth = std::stoi(need());
-        } else if (a == "--search-tau") {
-            cfg.search_tau = std::stof(need());
-        } else if (a == "--search-oorasu-tau") {
-            cfg.search_oorasu_tau = std::stof(need());
-        } else if (a == "--search-sparta-guard") {
-            cfg.search_sparta_guard = true;
-        } else if (a == "--search-sparta-z") {
-            cfg.search_sparta_z = std::stof(need());
         } else if (a == "--utility-mode") {
             cfg.utility_mode = v72_utility_mode_from_name(need());
         } else if (a == "--dist-q-rank4") {
             cfg.dist_q_rank4 = true;
-        } else if (a == "--search-screen-worlds") {
-            cfg.search_screen_worlds = std::stoi(need());
-        } else if (a == "--search-confirm-worlds") {
-            cfg.search_confirm_worlds = std::stoi(need());
-        } else if (a == "--search-policy-portfolio") {
-            cfg.search_policy_portfolio = true;
-        } else if (a == "--search-ataraxos-core") {
-            cfg.search_ataraxos_core = true;
-        } else if (a == "--search-rollout-to-kyoku-end") {
-            cfg.search_rollout_to_kyoku_end = true;
-        } else if (a == "--search-bayes-reweight") {
-            cfg.search_bayes_reweight = true;
-        } else if (a == "--search-bayes-ess-floor") {
-            cfg.search_bayes_ess_floor = std::stof(need());
         } else if (a == "--privq-fact-a") {
             cfg.privq_factorization_a = true;
         } else if (a == "--no-agari-certified") {
             cfg.enable_agari_certified = false;
         } else if (a == "--seed") {
             cfg.seed = std::stoull(need());
+        } else if (parse_eval_search_opt(a, args, i, cfg, explicit_search_flags)) {
         } else {
             throw std::invalid_argument("eval-v72: unknown option " + a);
         }
     }
     v72_select_gpu_target_by_name(gpu_target);
+    const ScopedCliExplicitSearchFlags explicit_flags_guard(explicit_search_flags);
     const auto s = run_v72_paired_eval(cfg);
     std::println(
         "[eval-v72 DONE] games={} ({} quads{}) arena_pl={:+.4f}+/-{:.4f} (raw={:+.4f}+/-{:.4f}) "

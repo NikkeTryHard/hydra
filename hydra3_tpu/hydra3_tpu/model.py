@@ -2133,16 +2133,23 @@ def forward_model(
                     events_u32,
                     event_lens,
                     fp32_matmul=gru_fp32_matmul,
+                    interpret=bool(ops.get("_interpret", False)),
                     return_padded_40=True,
                 )
 
         # 2. Fused Stem + 3-Game Pack -> r0_sb [n_sb, 128, W]
+        use_interpret = bool(ops.get("_interpret", False))
+        stem_kw: dict[str, Any] = {"tokens_priv_extra_bf16": tok_priv}
+        if _fn_accepts_kwarg(stem_pack_3g, "interpret") and (
+            "interpret" not in getattr(stem_pack_3g, "keywords", {})
+        ):
+            stem_kw["interpret"] = use_interpret
         r0_sb, n_sb, orig_B = stem_pack_3g(
             params,
             cfg,
             tok_pub,
             eg_40,
-            tokens_priv_extra_bf16=tok_priv,
+            **stem_kw,
         )
 
         # 3. Backbone staying natively in [n_sb, 128, W] (ZERO pack/unpack!)
@@ -2304,6 +2311,7 @@ def forward_model(
                 cd1_row_sums=cd1_row_sums,
                 cd1_col_sums=cd1_col_sums,
                 use_pallas=True,
+                interpret=use_interpret,
             )
 
         return ModelOutputs(

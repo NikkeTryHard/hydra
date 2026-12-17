@@ -225,6 +225,8 @@ struct V72OptConfig {
     V72NsMode ns_mode = V72NsMode::PolarExpress5;
     bool per_head_pion = false;  // true => w_qgkv/w_o per-head Pion23, FFN/scorer Pion32
     bool enable_hyperball = false;  // Frobenius-sphere Hyperball (wd=0) + Muown on w_sb1/2
+    bool cautious_mask = false;  // Opt-in Cautious-AdamW masking in Region B
+    bool cautious_wd = false;  // Opt-in Cautious WD in Region A (non-hyperball) & Region B
     int step_idx = 1;
 };
 
@@ -236,10 +238,12 @@ struct V72Gh200ChunkGraphKey {
     const void* dw_cublas_ws = nullptr;
     const void* weight_bf16 = nullptr;
     const void* grad_f32 = nullptr;  // nullptr for forward graphs
+    std::uintptr_t cublas_lt_handle = 0U;
     int dev = 0;
     int b0 = 0;
     int bc = 0;
     int max_batch = 0;
+    int wire_width = 0;
     int width = 0;
     int depth = 0;
     int eff_depth = 0;
@@ -251,16 +255,20 @@ struct V72Gh200ChunkGraphKey {
     int rec_loops = 0;
     std::uint32_t rms_eps_bits = 0U;
     std::uint16_t flags = 0U;
+    bool is_priv_qcritic = false;
+    bool enable_event_gru = false;
 
     bool operator==(const V72Gh200ChunkGraphKey& o) const noexcept {
         return arena == o.arena && arena_bytes == o.arena_bytes && cublas_ws == o.cublas_ws &&
             cublas_ws_bytes == o.cublas_ws_bytes && dw_cublas_ws == o.dw_cublas_ws &&
-            weight_bf16 == o.weight_bf16 && grad_f32 == o.grad_f32 && dev == o.dev && b0 == o.b0 &&
-            bc == o.bc && max_batch == o.max_batch && width == o.width && depth == o.depth &&
-            eff_depth == o.eff_depth && heads == o.heads && swiglu_ff == o.swiglu_ff &&
-            event_dim == o.event_dim && rec_core_start == o.rec_core_start &&
-            rec_core_len == o.rec_core_len && rec_loops == o.rec_loops &&
-            rms_eps_bits == o.rms_eps_bits && flags == o.flags;
+            weight_bf16 == o.weight_bf16 && grad_f32 == o.grad_f32 &&
+            cublas_lt_handle == o.cublas_lt_handle && dev == o.dev && b0 == o.b0 && bc == o.bc &&
+            max_batch == o.max_batch && wire_width == o.wire_width && width == o.width &&
+            depth == o.depth && eff_depth == o.eff_depth && heads == o.heads &&
+            swiglu_ff == o.swiglu_ff && event_dim == o.event_dim &&
+            rec_core_start == o.rec_core_start && rec_core_len == o.rec_core_len &&
+            rec_loops == o.rec_loops && rms_eps_bits == o.rms_eps_bits && flags == o.flags &&
+            is_priv_qcritic == o.is_priv_qcritic && enable_event_gru == o.enable_event_gru;
     }
 };
 
@@ -294,6 +302,7 @@ struct V72Gh200ExecState {
     const void* bound_arena = nullptr;
     std::size_t bound_arena_bytes = 0U;
     const void* bound_cublas_ws = nullptr;
+    std::uintptr_t bound_cublas_lt = 0U;
     std::vector<V72Gh200ChunkGraphEntry> graphs;
 
     V72Gh200ExecState() = default;
@@ -320,10 +329,11 @@ struct V72Gh200ExecState {
     void ensure_bound(
         const void* cur_arena,
         std::size_t cur_arena_bytes,
-        const void* cur_cublas_ws
+        const void* cur_cublas_ws,
+        std::uintptr_t cur_cublas_lt = 0U
     ) noexcept {
         if (bound_arena != cur_arena || bound_arena_bytes != cur_arena_bytes ||
-            bound_cublas_ws != cur_cublas_ws) {
+            bound_cublas_ws != cur_cublas_ws || bound_cublas_lt != cur_cublas_lt) {
             if (stream_dw != nullptr) {
                 (void)cudaStreamSynchronize(stream_dw);
             }
@@ -331,10 +341,25 @@ struct V72Gh200ExecState {
             bound_arena = cur_arena;
             bound_arena_bytes = cur_arena_bytes;
             bound_cublas_ws = cur_cublas_ws;
+            bound_cublas_lt = cur_cublas_lt;
         }
     }
 
     void reset() noexcept {
+        int prev_dev = -1;
+        const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        if (!had_prev) {
+            (void)cudaGetLastError();
+        }
+        const bool need_switch = (dev >= 0 && (!had_prev || prev_dev != dev));
+        bool switched = false;
+        if (need_switch) {
+            if (cudaSetDevice(dev) == cudaSuccess) {
+                switched = true;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
         // Drain async dW work before destroying graphs, events, workspace, handle, and stream_dw.
         if (stream_dw != nullptr) {
             (void)cudaStreamSynchronize(stream_dw);
@@ -374,6 +399,10 @@ struct V72Gh200ExecState {
         bound_arena = nullptr;
         bound_arena_bytes = 0U;
         bound_cublas_ws = nullptr;
+        bound_cublas_lt = 0U;
+        if (switched && had_prev && prev_dev >= 0 && cudaSetDevice(prev_dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+        }
     }
 };
 
@@ -523,6 +552,7 @@ struct V72ModelWorkspace {
     float* d_b2_wait_f32 = nullptr;  // [B*3*34]
     float* d_b2_danger_f32 = nullptr;  // [B*3*34]
     float* d_eg_tokens_2d_f32 = nullptr;  // [B*39, 2*D_e]
+    float* bwd_scalar_scratch = nullptr;  // [8] device-side active mask / B1 scale scratch
 
     // ARCH-U3: Forward -> backward GH200 layout provenance (prevents silent fallback mismatch).
     bool last_fwd_used_gh200_df1b = false;

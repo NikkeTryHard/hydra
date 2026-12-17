@@ -333,7 +333,7 @@ def test_tpu6_train_tpu_pre_jax_scoped_vmem_equals_syntax() -> None:
     for argv, expected in (
         (["--scoped-vmem-kib=65536"], "--xla_tpu_scoped_vmem_limit_kib=65536"),
         (["--scoped-vmem-kib", "49152"], "--xla_tpu_scoped_vmem_limit_kib=49152"),
-        ([], "--xla_tpu_scoped_vmem_limit_kib=73728"),
+        ([], "--xla_tpu_scoped_vmem_limit_kib=98304"),
     ):
         proc = subprocess.run(
             [sys.executable, "-c", probe, *argv],

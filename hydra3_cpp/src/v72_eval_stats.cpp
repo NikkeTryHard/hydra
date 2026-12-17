@@ -249,6 +249,12 @@ void populate_eval_combat_telemetry(const EvalCombatCounts& c, V72EvalSummary& o
     auto safe_div = [](std::uint64_t num, std::uint64_t den) noexcept -> double {
         return (den > 0ULL) ? (static_cast<double>(num) / static_cast<double>(den)) : 0.0;
     };
+    // Per-kyoku rates (denominator = candidate kyokus participated in):
+    //   win_rate    = (tsumo + ron) / kyokus
+    //   tsumo_rate  = tsumo / kyokus
+    //   dealin_rate = houjuu / kyokus
+    //   riichi_rate = accepted-riichi kyokus / kyokus (Tenhou riichi rate, per-kyoku)
+    //   call_rate   = open-hand (fuuro) kyokus / kyokus (Tenhou call rate, per-kyoku)
     out.win_rate = safe_div(c.wins, c.kyokus);
     out.tsumo_rate = safe_div(c.tsumos, c.kyokus);
     out.dealin_rate = safe_div(c.dealins, c.kyokus);

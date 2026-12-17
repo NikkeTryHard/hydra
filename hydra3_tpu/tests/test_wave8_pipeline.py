@@ -377,7 +377,7 @@ def test_hoisted_actor_critic_and_unified_tv_parity() -> None:
     @jax.jit
     def _actor_opt_ref(ap_in, g_in, aopt_in):
         return optimizer_step(
-            ap_in, g_in, aopt_in, a_cfg, lr=lr_a, region_b_wd=rl_cfg.actor_anchor_wd, rl_cfg=rl_cfg
+            ap_in, g_in, aopt_in, a_cfg, lr=lr_a, region_b_wd=rl_cfg.region_b_wd, rl_cfg=rl_cfg
         )
 
     g_a_ref = jax.tree.map(jnp.zeros_like, ap)
@@ -1148,13 +1148,17 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         counts = {
             "bvt_s0_fwd": cc_blob.count("hydra_bvt_s0_fwd"),
             "bvt_s1_fwd": cc_blob.count("hydra_bvt_s1_fwd"),
+            "bvt_s2_fwd": cc_blob.count("hydra_bvt_s2_fwd"),
+            "bvt_s2_bwd": cc_blob.count("hydra_bvt_s2_bwd"),
             "bvt_s1_bwd": cc_blob.count("hydra_bvt_s1_bwd"),
             "bvt_s0_bwd": cc_blob.count("hydra_bvt_s0_bwd"),
-            "rollout_mega": cc_blob.count("hydra_rollout_mega_6l"),
-            "edit_all_k_fwd": cc_blob.count("edit_scorer_all_k_vmem_fwd"),
-            "edit_all_k_bwd": cc_blob.count("edit_scorer_all_k_vmem_bwd"),
-            "edit_chosen_fwd": cc_blob.count("edit_scorer_chosen_vmem_fwd"),
-            "edit_chosen_bwd": cc_blob.count("edit_scorer_chosen_vmem_bwd"),
+            "rollout_s0": cc_blob.count("hydra_rollout_s0_2l"),
+            "rollout_s1": cc_blob.count("hydra_rollout_s1_2l"),
+            "rollout_s2": cc_blob.count("hydra_rollout_s2_2l"),
+            "edit_all_k_fwd": cc_blob.count("edit_scorer_all_k_sb_vmem_fwd"),
+            "edit_all_k_bwd": cc_blob.count("edit_scorer_all_k_sb_vmem_bwd"),
+            "edit_chosen_fwd": cc_blob.count("edit_scorer_chosen_sb_vmem_fwd"),
+            "edit_chosen_bwd": cc_blob.count("edit_scorer_chosen_sb_vmem_bwd"),
             "egru": sum(1 for ln in cc_lines if "event_gru" in ln or "egru" in ln),
         }
         assert "searchsorted" not in mlir, f"{name} contains searchsorted!"
@@ -1192,9 +1196,11 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
             sbool,
         )
         r_crit = _audit_mlir("critic_mb_step_fn", e_crit.mlir_module())
-        # CRITICAL: EXACTLY 1 backbone_vert_train F+B call site (NOT 2, NOT 3!)
+        # CRITICAL: EXACTLY 1 Pass-3.5 3x2L backbone_vert_train F+B call site (NOT 2, NOT 3!)
         assert r_crit["counts"]["bvt_s0_fwd"] == 1, f"critic bvt_s0_fwd={r_crit['counts']}"
         assert r_crit["counts"]["bvt_s1_fwd"] == 1, f"critic bvt_s1_fwd={r_crit['counts']}"
+        assert r_crit["counts"]["bvt_s2_fwd"] == 1, f"critic bvt_s2_fwd={r_crit['counts']}"
+        assert r_crit["counts"]["bvt_s2_bwd"] == 1, f"critic bvt_s2_bwd={r_crit['counts']}"
         assert r_crit["counts"]["bvt_s1_bwd"] == 1, f"critic bvt_s1_bwd={r_crit['counts']}"
         assert r_crit["counts"]["bvt_s0_bwd"] == 1, f"critic bvt_s0_bwd={r_crit['counts']}"
         assert r_crit["counts"]["edit_chosen_fwd"] == 1 and r_crit["counts"]["edit_chosen_bwd"] == 1
@@ -1224,7 +1230,12 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
             sf32,
         )
         r_act = _audit_mlir("actor_mb_step_fn", e_act.mlir_module())
-        assert r_act["counts"]["bvt_s0_fwd"] == 1 and r_act["counts"]["bvt_s1_bwd"] == 1
+        assert (
+            r_act["counts"]["bvt_s0_fwd"] == 1
+            and r_act["counts"]["bvt_s2_fwd"] == 1
+            and r_act["counts"]["bvt_s2_bwd"] == 1
+            and r_act["counts"]["bvt_s0_bwd"] == 1
+        )
         assert r_act["counts"]["edit_all_k_fwd"] == 1 and r_act["counts"]["edit_all_k_bwd"] == 1
         assert r_act["scatter"] == 0, f"Unexpected scatter in actor_mb_step_fn: {r_act['scatter']}"
         results.append(r_act)
@@ -1242,10 +1253,12 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
             sbool,
         )
         r_sw = _audit_mlir("sweep_and_gae_compact", e_sw.mlir_module())
-        # Exactly 3 rollout_mega_6l (actor_ema B=1536, privq_ema B=2048, boot B=1024 — NOT 4!)
-        assert r_sw["counts"]["rollout_mega"] == 3, (
-            f"Expected 3 rollout_mega in sweep, got {r_sw['counts']}"
-        )
+        # Exactly 3 Pass-3.5 3x2L rollout calls (actor_ema, privq_ema, boot — NOT 4!)
+        assert (
+            r_sw["counts"]["rollout_s0"] == 3
+            and r_sw["counts"]["rollout_s1"] == 3
+            and r_sw["counts"]["rollout_s2"] == 3
+        ), f"Expected 3x 3x2L rollout in sweep, got {r_sw['counts']}"
         assert r_sw["counts"]["edit_all_k_fwd"] == 2
         results.append(r_sw)
 
@@ -1257,7 +1270,12 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         assert r_ro["while"] == 0 and r_ro["scatter"] == 0 and r_ro["case"] == 0, (
             f"Bad rollout IR: {r_ro}"
         )
-        assert r_ro["counts"]["rollout_mega"] == 2 and r_ro["counts"]["edit_all_k_fwd"] == 2
+        assert (
+            r_ro["counts"]["rollout_s0"] == 2
+            and r_ro["counts"]["rollout_s1"] == 2
+            and r_ro["counts"]["rollout_s2"] == 2
+            and r_ro["counts"]["edit_all_k_fwd"] == 2
+        )
         results.append(r_ro)
 
         # Export eval_tpu _dual_greedy_step_part
@@ -1281,7 +1299,12 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         assert r_ev["while"] == 0 and r_ev["scatter"] == 0 and r_ev["case"] == 0, (
             f"Bad eval IR: {r_ev}"
         )
-        assert r_ev["counts"]["rollout_mega"] == 2 and r_ev["counts"]["edit_all_k_fwd"] == 2
+        assert (
+            r_ev["counts"]["rollout_s0"] == 2
+            and r_ev["counts"]["rollout_s1"] == 2
+            and r_ev["counts"]["rollout_s2"] == 2
+            and r_ev["counts"]["edit_all_k_fwd"] == 2
+        )
         results.append(r_ev)
 
         # Export fork_grad_fn + fork_actor_step
@@ -1298,7 +1321,11 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         )
         e_fg = export.export(trainer._fork_grad_fn, platforms=("tpu",))(qp_s, fork_b_s, sf32)
         r_fg = _audit_mlir("fork_grad_fn", e_fg.mlir_module())
-        assert r_fg["counts"]["bvt_s0_fwd"] == 1 and r_fg["counts"]["edit_chosen_fwd"] == 2
+        assert (
+            r_fg["counts"]["bvt_s0_fwd"] == 1
+            and r_fg["counts"]["bvt_s2_fwd"] == 1
+            and r_fg["counts"]["edit_chosen_fwd"] == 2
+        )
         assert r_fg["while"] == 0 and r_fg["scatter"] == 0
         results.append(r_fg)
 
@@ -1312,7 +1339,12 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         )
         r_fa = _audit_mlir("fork_actor_step", e_fa.mlir_module())
         assert r_fa["while"] == 0 and r_fa["scatter"] == 0 and r_fa["case"] == 0
-        assert r_fa["counts"]["rollout_mega"] == 1 and r_fa["counts"]["edit_all_k_fwd"] == 1
+        assert (
+            r_fa["counts"]["rollout_s0"] == 1
+            and r_fa["counts"]["rollout_s1"] == 1
+            and r_fa["counts"]["rollout_s2"] == 1
+            and r_fa["counts"]["edit_all_k_fwd"] == 1
+        )
         results.append(r_fa)
 
     total_kb = sum(r["bytes"] for r in results) / 1024.0
@@ -1322,7 +1354,7 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         print(
             f"  - {r['name']:26s} | {r['bytes'] / 1024.0:7.1f} KiB | tpu_cc={r['tpu_cc']:2d} | "
             f"while={r['while']} scatter={r['scatter']} gather={r['gather']:2d} case={r['case']} | "
-            f"bvt={c['bvt_s0_fwd']}/{c['bvt_s1_bwd']} mega={c['rollout_mega']} "
+            f"bvt={c['bvt_s0_fwd']}/{c['bvt_s2_bwd']} mega={c['rollout_s0']} "
             f"es_k={c['edit_all_k_fwd']}/{c['edit_all_k_bwd']} es_ch={c['edit_chosen_fwd']}/{c['edit_chosen_bwd']}"
         )
     print(

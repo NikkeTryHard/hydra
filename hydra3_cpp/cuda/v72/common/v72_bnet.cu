@@ -1,11 +1,16 @@
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <random>
 #include <sstream>
@@ -820,7 +825,8 @@ __global__ void __launch_bounds__(256, 4) v72_bnet_loss_bwd_kernel(BNetLossArgs 
     const float* tgt = a.tgt_4x37 + static_cast<Sz>(b) * 148U;
     const float* rs =
         (a.row_sums_4 != nullptr) ? (a.row_sums_4 + static_cast<Sz>(b) * 4U) : nullptr;
-    const float inv_norm = 1.0F / (static_cast<float>(a.batch) * 90.0F);
+    const float n_unseen = (rs != nullptr) ? fmaxf(rs[0] + rs[1] + rs[2] + rs[3], 1.0F) : 90.0F;
+    const float inv_norm = 1.0F / (static_cast<float>(a.batch) * n_unseen);
 
     // Reconstruct exact remaining zone capacities entering block `s`.
     float rem0 = 1.0F;
@@ -1599,6 +1605,41 @@ std::vector<BNetSlice> bnet_slices(const BNetV72Params& p) {
     return out;
 }
 
+struct BNetPosixFdGuard {
+    int fd = -1;
+
+    explicit BNetPosixFdGuard(int f) noexcept : fd(f) {}
+
+    ~BNetPosixFdGuard() noexcept {
+        if (fd >= 0) {
+            static_cast<void>(::close(fd));
+        }
+    }
+
+    BNetPosixFdGuard(const BNetPosixFdGuard&) = delete;
+    BNetPosixFdGuard& operator=(const BNetPosixFdGuard&) = delete;
+};
+
+void bnet_posix_write_all(int fd, const void* data, Sz bytes, const std::string& path) {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    Sz written = 0U;
+    while (written < bytes) {
+        const ssize_t n = ::write(fd, p + written, bytes - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            throw std::runtime_error(
+                "bnet save_safetensors: write failed on " + path + ": " + std::strerror(errno)
+            );
+        }
+        if (n == 0) {
+            throw std::runtime_error("bnet save_safetensors: short write on " + path);
+        }
+        written += static_cast<Sz>(n);
+    }
+}
+
 }  // namespace
 
 void BNetV72Params::save_safetensors(const std::string& path) const {
@@ -1608,6 +1649,16 @@ void BNetV72Params::save_safetensors(const std::string& path) const {
         "bnet save d2h"
     );
     const auto sl = bnet_slices(*this);
+    for (const auto& s : sl) {
+        for (Sz k = 0U; k < s.numel; ++k) {
+            if (!std::isfinite(h[s.offset + k])) {
+                throw std::runtime_error(
+                    "bnet save_safetensors: non-finite value in tensor " + s.name + " at index " +
+                    std::to_string(k)
+                );
+            }
+        }
+    }
     std::ostringstream hdr;
     hdr << "{";
     Sz bo = 0U;
@@ -1626,20 +1677,44 @@ void BNetV72Params::save_safetensors(const std::string& path) const {
         hs.push_back(' ');
     }
     const U64 hlen = static_cast<U64>(hs.size());
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        throw std::runtime_error("bnet save_safetensors: open failed: " + path);
-    }
-    out.write(reinterpret_cast<const char*>(&hlen), 8);
-    out.write(hs.data(), static_cast<std::streamsize>(hs.size()));
-    for (const auto& s : sl) {
-        out.write(
-            reinterpret_cast<const char*>(h.data() + s.offset),
-            static_cast<std::streamsize>(s.numel * sizeof(float))
+    const std::string tmp_path = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    BNetPosixFdGuard guard(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
+    if (guard.fd < 0) {
+        throw std::runtime_error(
+            "bnet save_safetensors: open failed: " + tmp_path + ": " + std::strerror(errno)
         );
     }
-    if (!out.good()) {
-        throw std::runtime_error("bnet save_safetensors: write error: " + path);
+    try {
+        bnet_posix_write_all(guard.fd, &hlen, 8U, tmp_path);
+        bnet_posix_write_all(guard.fd, hs.data(), hs.size(), tmp_path);
+        for (const auto& s : sl) {
+            bnet_posix_write_all(guard.fd, h.data() + s.offset, s.numel * sizeof(float), tmp_path);
+        }
+        if (::fsync(guard.fd) != 0) {
+            throw std::runtime_error(
+                "bnet save_safetensors: fsync failed on " + tmp_path + ": " + std::strerror(errno)
+            );
+        }
+        const int close_rc = ::close(guard.fd);
+        guard.fd = -1;
+        if (close_rc != 0) {
+            throw std::runtime_error(
+                "bnet save_safetensors: close failed on " + tmp_path + ": " + std::strerror(errno)
+            );
+        }
+        if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+            throw std::runtime_error(
+                "bnet save_safetensors: atomic rename failed " + tmp_path + " -> " + path + ": " +
+                std::strerror(errno)
+            );
+        }
+    } catch (...) {
+        if (guard.fd >= 0) {
+            static_cast<void>(::close(guard.fd));
+            guard.fd = -1;
+        }
+        static_cast<void>(::unlink(tmp_path.c_str()));
+        throw;
     }
 }
 
@@ -1655,7 +1730,13 @@ void BNetV72Params::load_safetensors(const std::string& path) {
     }
     std::string hs(static_cast<Sz>(hlen), '\0');
     in.read(hs.data(), static_cast<std::streamsize>(hlen));
+    if (!in.good()) {
+        throw std::runtime_error("bnet load_safetensors: truncated header in " + path);
+    }
     const std::streamoff base = static_cast<std::streamoff>(8ULL + hlen);
+    in.seekg(0, std::ios::end);
+    const std::streamoff file_end = in.tellg();
+    const Sz payload_bytes = (file_end >= base) ? static_cast<Sz>(file_end - base) : 0U;
 
     std::vector<float> h(total_numel, 0.0F);
     for (const auto& s : bnet_slices(*this)) {
@@ -1673,10 +1754,16 @@ void BNetV72Params::load_safetensors(const std::string& path) {
         }
         const Sz lb = op + 16U;
         const Sz cm = hs.find(',', lb);
+        if (cm == std::string::npos || cm <= lb) {
+            throw std::runtime_error("bnet load_safetensors: malformed offsets on " + s.name);
+        }
         const Sz rb = hs.find(']', cm);
+        if (rb == std::string::npos || rb <= cm + 1U) {
+            throw std::runtime_error("bnet load_safetensors: malformed offsets on " + s.name);
+        }
         const Sz b0 = std::stoull(hs.substr(lb, cm - lb));
         const Sz b1 = std::stoull(hs.substr(cm + 1U, rb - cm - 1U));
-        if ((b1 - b0) != s.numel * sizeof(float)) {
+        if (b1 < b0 || (b1 - b0) != s.numel * sizeof(float) || b1 > payload_bytes) {
             throw std::runtime_error("bnet load_safetensors: size mismatch on " + s.name);
         }
         in.seekg(base + static_cast<std::streamoff>(b0), std::ios::beg);
@@ -1684,6 +1771,17 @@ void BNetV72Params::load_safetensors(const std::string& path) {
             reinterpret_cast<char*>(h.data() + s.offset),
             static_cast<std::streamsize>(s.numel * sizeof(float))
         );
+        if (!in.good()) {
+            throw std::runtime_error("bnet load_safetensors: truncated data on " + s.name);
+        }
+        for (Sz k = 0U; k < s.numel; ++k) {
+            if (!std::isfinite(h[s.offset + k])) {
+                throw std::runtime_error(
+                    "bnet load_safetensors: non-finite value in tensor " + s.name + " at index " +
+                    std::to_string(k) + " in " + path
+                );
+            }
+        }
     }
     ck_c(
         cudaMemcpy(master_f32, h.data(), total_numel * sizeof(float), cudaMemcpyHostToDevice),

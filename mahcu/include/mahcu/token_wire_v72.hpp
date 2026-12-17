@@ -594,6 +594,12 @@ inline void encode_actor_tokens_v72(
     int first_pr_slot[kPlayers] = {999, 999, 999, 999};
     bool found_hist_riichi = false;
 
+    const bool claim_disc_win =
+        (state.round.target >= 0 && !state.round.kan_declared && state.round.last_player >= 0 &&
+         state.round.last_player < kPlayers);
+    const int claim_last_p = claim_disc_win ? static_cast<int>(state.round.last_player) : -1;
+    const int claim_dist_actor = claim_disc_win ? ((actor - claim_last_p) & 3) : 0;
+
     for (int stp = rstep - 1; stp >= 0; --stp) {
         const int a = static_cast<int>(state.round.action_history[0][stp]);
         if (a < 0 || a >= kPlayers) {
@@ -602,7 +608,8 @@ inline void encode_actor_tokens_v72(
         const int act = static_cast<int>(state.round.action_history[1][stp]) & 0x7F;
         const int tg = static_cast<int>(state.round.action_history[2][stp]);
         const bool is_disc = (act >= 0 && act < kTileTypesWithRed) || act == kActionTsumogiri;
-        const bool is_call = (act >= kActionPon && act <= kActionChiRRed);
+        const bool is_call =
+            (act >= kActionPon && act <= kActionChiRRed) || is_self_kan_action(act);
         if (is_disc) {
             int tile = -1;
             bool is_tsumo = (tg == 1 || act == kActionTsumogiri);
@@ -619,6 +626,8 @@ inline void encode_actor_tokens_v72(
             if (tile < 0 && act >= 0 && act < kTileTypesWithRed) {
                 tile = act;
             }
+            const bool is_live_claim_disc =
+                claim_disc_win && (stp == rstep - 1) && (a == claim_last_p);
             if (a != actor) {
                 const int o_a = (a - actor + 3) & 3;
                 passed_done |= 1U << static_cast<u32>(o_a);
@@ -628,10 +637,20 @@ inline void encode_actor_tokens_v72(
                 const u64 fbit = 1ULL << static_cast<u32>(face);
                 for (int o = 0; o < 3; ++o) {
                     if (((passed_done >> static_cast<u32>(o)) & 1U) == 0U) {
-                        passed_mask[o] |= fbit;
+                        if (is_live_claim_disc) {
+                            const int op = (actor + 1 + o) & 3;
+                            const int dist_op = (op - claim_last_p) & 3;
+                            if (dist_op > 0 && dist_op < claim_dist_actor) {
+                                passed_mask[o] |= fbit;
+                            }
+                        } else {
+                            passed_mask[o] |= fbit;
+                        }
                     }
                 }
-                seen_discs |= fbit;
+                if (!is_live_claim_disc) {
+                    seen_discs |= fbit;
+                }
                 if (seen_call[a] == 0U) {
                     if (is_tsumo) {
                         if (streak_done[a] == 0U) {
@@ -740,7 +759,7 @@ inline void encode_actor_tokens_v72(
                 if (opp_first_slot[o][f] < 0) {
                     opp_first_slot[o][f] = s;
                 }
-                if (s < 6 && f < 27) {
+                if (s < 6 && f < 27 && (state.players.riichi[p] || open_mc[p] >= 2)) {
                     const int rd = f % 9;
                     const int base = f - rd;
                     if (rd == 2 || rd == 3) {
@@ -889,12 +908,34 @@ inline void encode_actor_tokens_v72(
                 sum_sc += (s1 >= 4 || s2 >= 4) ? 2 : ((s1 >= 3 || s2 >= 3) ? 1 : 0);
             }
             adj_kabe = fdiv_exact(static_cast<float>(sum_sc), static_cast<float>(2 * n_sh));
-            if (r <= 2) {
-                no_chance = (seen[f + 1] >= 4) ? 1.0F : 0.0F;
-                one_chance = (seen[f + 1] == 3) ? 1.0F : 0.0F;
-            } else if (r >= 6) {
-                no_chance = (seen[f - 1] >= 4) ? 1.0F : 0.0F;
-                one_chance = (seen[f - 1] == 3) ? 1.0F : 0.0F;
+            if (r <= 2 || r >= 6) {
+                int k_min = 4;
+                if (r >= 2) {
+                    const int s_lo = seen[f - 2];
+                    const int s_hi = seen[f - 1];
+                    const int b = (s_lo > s_hi) ? s_lo : s_hi;
+                    if (b < k_min) {
+                        k_min = b;
+                    }
+                }
+                if (r >= 1 && r <= 7) {
+                    const int s_lo = seen[f - 1];
+                    const int s_hi = seen[f + 1];
+                    const int b = (s_lo > s_hi) ? s_lo : s_hi;
+                    if (b < k_min) {
+                        k_min = b;
+                    }
+                }
+                if (r <= 6) {
+                    const int s_lo = seen[f + 1];
+                    const int s_hi = seen[f + 2];
+                    const int b = (s_lo > s_hi) ? s_lo : s_hi;
+                    if (b < k_min) {
+                        k_min = b;
+                    }
+                }
+                no_chance = (k_min >= 4) ? 1.0F : 0.0F;
+                one_chance = (k_min == 3) ? 1.0F : 0.0F;
             }
         } else {
             adj_kabe = (seen[f] >= 3) ? 1.0F : ((seen[f] == 2) ? 0.5F : 0.0F);
@@ -976,7 +1017,8 @@ inline void encode_actor_tokens_v72(
             if ((gm & fbit) != 0ULL) {
                 d = 0.0F;
             } else if (f >= 27) {
-                d = 1.0F;
+                const int sf = seen[f];
+                d = (sf >= 4) ? 0.0F : ((sf == 3) ? 0.15F : ((sf == 2) ? 0.5F : 1.0F));
             } else {
                 const int r = f % 9;
                 const int b = f - r;
@@ -1600,6 +1642,7 @@ inline void encode_priv_tokens_v72(
     const bool fact_a = meta.privq_factorization_a;
     const int ld = static_cast<int>(state.round.last_deck_ix);
     const int nd = static_cast<int>(state.round.next_deck_ix);
+    const int wall_rem = clamp_int(nd - ld + 1, 0, 70);
     const int n_dora =
         clamp_int(1 + static_cast<int>(state.round.n_kan_doras), 1, kMaxDoraIndicators);
     // Unordered wall multiset counts (never order-dependent!).
@@ -1636,17 +1679,19 @@ inline void encode_priv_tokens_v72(
         wall_red5 = ((unseen_red_mask & 1U) ? 1 : 0) + ((unseen_red_mask & 2U) ? 1 : 0) +
             ((unseen_red_mask & 4U) ? 1 : 0);
     } else {
-        const int hi_ix = (state.round.per_seat_queues != 0U) ? kFirstDrawIndex : nd;
-        for (int ix = ld; ix <= hi_ix && ix < kPhysicalTiles; ++ix) {
-            if (ix < 0) {
-                continue;
-            }
+        const int hi_ix = (state.round.per_seat_queues != 0U)
+            ? kFirstDrawIndex
+            : ((nd < kPhysicalTiles) ? nd : (kPhysicalTiles - 1));
+        const int lo_ix = (ld > 0) ? ld : 0;
+        int live_left = wall_rem;
+        for (int ix = hi_ix; ix >= lo_ix && live_left > 0; --ix) {
             const int tile = static_cast<int>(state.round.deck[ix]);
             if (tile >= 0 && tile < kTileTypesWithRed) {
                 ++wall_bag[to_tile_type(tile)];
                 if (is_red_tile(tile)) {
                     ++wall_red5;
                 }
+                --live_left;
             }
         }
     }
@@ -1872,11 +1917,6 @@ inline void encode_priv_tokens_v72(
 
     put(38, 112, clampf(fdiv_exact(static_cast<float>(wall_red5), 3.0F), 0.0F, 1.0F));
     put(38, 113, fdiv_exact(static_cast<float>(total_opp_tenpai), 3.0F));
-    const int wall_rem = clamp_int(
-        static_cast<int>(state.round.next_deck_ix) - static_cast<int>(state.round.last_deck_ix) + 1,
-        0,
-        70
-    );
     put(38, 114, fdiv_exact(static_cast<float>(wall_rem), 70.0F));
     put(38, 120, clampf(fdiv_exact(static_cast<float>(min_opp_shanten), 7.0F), 0.0F, 1.0F));
     put(38, 121, clampf(static_cast<float>(sum_opp_live_waits) * (1.0F / 32.0F), 0.0F, 1.0F));

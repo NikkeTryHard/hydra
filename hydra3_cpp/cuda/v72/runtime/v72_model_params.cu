@@ -581,13 +581,19 @@ __global__ void __launch_bounds__(32, 1) v72_accum_opt_gen_stats_kernel(
     std::uint32_t* d_nonfinite2
 ) {
     if (threadIdx.x == 0) {
+        bool nf = (d_nonfinite2 != nullptr && d_nonfinite2[0] != 0U);
         if (d_norm_sq5 != nullptr) {
             const float step_sq = d_norm_sq5[0];
-            if (step_sq > d_norm_sq5[4]) {
+            if (!isfinite(step_sq)) {
+                nf = true;
+                if (d_nonfinite2 != nullptr) {
+                    d_nonfinite2[0] = 1U;
+                }
+            } else if (step_sq > d_norm_sq5[4]) {
                 d_norm_sq5[4] = step_sq;
             }
         }
-        if (d_nonfinite2 != nullptr && d_nonfinite2[0] != 0U) {
+        if (d_nonfinite2 != nullptr && nf) {
             d_nonfinite2[1] += 1U;
         }
     }
@@ -601,7 +607,9 @@ __global__ void __launch_bounds__(256, 4) v72_scale_grads_kernel(
     Sz numel
 ) {
     const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 4U;
-    if (d_nonfinite != nullptr && *d_nonfinite != 0U) {
+    const float norm_sq = (d_norm_sq != nullptr) ? d_norm_sq[0] : 0.0F;
+    const float norm = sqrtf(fmaxf(norm_sq, 0.0F));
+    if ((d_nonfinite != nullptr && *d_nonfinite != 0U) || !isfinite(norm_sq) || !isfinite(norm)) {
         if (idx + 4U <= numel) {
             *reinterpret_cast<float4*>(grads + idx) = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
         } else {
@@ -611,7 +619,6 @@ __global__ void __launch_bounds__(256, 4) v72_scale_grads_kernel(
         }
         return;
     }
-    const float norm = sqrtf(d_norm_sq[0]);
     if (norm <= max_norm || norm <= 1.0e-12F) {
         return;
     }
@@ -1137,6 +1144,9 @@ void V72ModelParams::allocate_and_init(
             // GRU weights are stored [D_e, 3*D_e] (row-major fan_in x fan_out): use fan_in=D_e.
             const float fan_in = static_cast<float>(std::max<Sz>(1U, s.shape[0]));
             fill_norm(s.offset, s.numel, 1.0F / std::sqrt(fan_in));
+        } else if (s.name == "scorer.w_out") {
+            // Near-uniform PPO small output-head init (std = 0.02F, matching TPU safetensors_io.py).
+            fill_norm(s.offset, s.numel, 0.02F);
         } else if (s.shape.size() == 2U) {
             const float fan_in = static_cast<float>(s.shape[1]);
             float sd = 1.0F / std::sqrt(fan_in);
@@ -1148,6 +1158,22 @@ void V72ModelParams::allocate_and_init(
                 sd *= 0.25F;
             }
             fill_norm(s.offset, s.numel, sd);
+            if (s.name == "critic.w_sb1" || s.name == "critic.w_sb2") {
+                const Sz rows = s.shape[0];
+                const Sz cols = s.shape[1];
+                for (Sz r = 0U; r < rows; ++r) {
+                    float* row_p = h.data() + s.offset + r * cols;
+                    double sq = 0.0;
+                    for (Sz c = 0U; c < cols; ++c) {
+                        const double v = static_cast<double>(row_p[c]);
+                        sq += v * v;
+                    }
+                    const auto inv_n = static_cast<float>(1.0 / std::sqrt(sq + 1.0e-12));
+                    for (Sz c = 0U; c < cols; ++c) {
+                        row_p[c] *= inv_n;
+                    }
+                }
+            }
         } else {
             fill_norm(s.offset, s.numel, 0.02F);
         }
@@ -1248,6 +1274,16 @@ void V72ModelParams::save_safetensors(
     std::vector<float> h(total_numel);
     ck(cudaMemcpy(h.data(), src_dev, total_numel * sizeof(float), cudaMemcpyDeviceToHost),
        "v72 save_safetensors download");
+    for (const auto& s : slices) {
+        for (Sz k = 0U; k < s.numel; ++k) {
+            if (!std::isfinite(h[s.offset + k])) {
+                throw std::runtime_error(
+                    "v72 save_safetensors: non-finite value in tensor " + s.name + " at index " +
+                    std::to_string(k)
+                );
+            }
+        }
+    }
 
     std::ostringstream hdr;
     hdr << "{";
@@ -1362,11 +1398,25 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
         }
     }
     const std::streamoff data_base = static_cast<std::streamoff>(8ULL + hlen);
+    in.seekg(0, std::ios::end);
+    const std::streamoff file_end = in.tellg();
+    const Sz payload_bytes = (file_end >= data_base) ? static_cast<Sz>(file_end - data_base) : 0U;
 
     std::vector<float> h(total_numel, 0.0F);
     float* dst_dev = (load_into_ema && ema_f32 != nullptr) ? ema_f32 : master_f32;
     ck(cudaMemcpy(h.data(), dst_dev, total_numel * sizeof(float), cudaMemcpyDeviceToHost),
        "v72 load_safetensors pre-read");
+
+    auto verify_finite_slice = [&](const V72TensorSlice& s) {
+        for (Sz k = 0U; k < s.numel; ++k) {
+            if (!std::isfinite(h[s.offset + k])) {
+                throw std::runtime_error(
+                    "v72 load_safetensors: non-finite value in tensor " + s.name + " at index " +
+                    std::to_string(k) + " in " + path
+                );
+            }
+        }
+    };
 
     for (const auto& s : slices) {
         const auto it = entries.find(s.name);
@@ -1409,7 +1459,8 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
             const Sz src_cols = ent.shape[1];
             const Sz dst_cols = s.shape[1];
             const Sz src_numel = rows * src_cols;
-            if (ent.b1 < ent.b0 || (ent.b1 - ent.b0) != src_numel * sizeof(float)) {
+            if (ent.b1 < ent.b0 || (ent.b1 - ent.b0) != src_numel * sizeof(float) ||
+                ent.b1 > payload_bytes) {
                 throw std::runtime_error("v72 load_safetensors: size mismatch on " + s.name);
             }
             std::vector<float> leg(src_numel, 0.0F);
@@ -1436,9 +1487,11 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
                     std::memcpy(dst_row + 112U, src_row + 96U, 8U * sizeof(float));
                 }
             }
+            verify_finite_slice(s);
             continue;
         }
-        if (ent.b1 < ent.b0 || (ent.b1 - ent.b0) != s.numel * sizeof(float)) {
+        if (ent.b1 < ent.b0 || (ent.b1 - ent.b0) != s.numel * sizeof(float) ||
+            ent.b1 > payload_bytes) {
             throw std::runtime_error("v72 load_safetensors: size mismatch on " + s.name);
         }
         in.seekg(data_base + static_cast<std::streamoff>(ent.b0), std::ios::beg);
@@ -1449,6 +1502,7 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
         if (!in.good()) {
             throw std::runtime_error("v72 load_safetensors: truncated tensor data on " + s.name);
         }
+        verify_finite_slice(s);
     }
     ck(cudaMemcpy(dst_dev, h.data(), total_numel * sizeof(float), cudaMemcpyHostToDevice),
        "v72 load_safetensors upload");
@@ -1660,6 +1714,11 @@ V72ModelWorkspace::~V72ModelWorkspace() {
 }
 
 void V72ModelWorkspace::free_all() noexcept {
+    // Drain secondary stream_dw and destroy captured graphs BEFORE freeing arena/cublas_ws/cublas_lt.
+    // Never synchronize borrowed active_stream here (owner may already have destroyed it).
+    gh200_exec.reset();
+    active_stream = nullptr;
+    bwd_scalar_scratch = nullptr;
     if (arena != nullptr)
         (void)cudaFree(arena);
     arena = nullptr;
@@ -1909,6 +1968,7 @@ void V72ModelWorkspace::allocate(
     const Sz o_db2w = tr ? reserve(B * 3U * 34U, 4U) : 0U;
     const Sz o_db2d = tr ? reserve(B * 3U * 34U, 4U) : 0U;
     const Sz o_degs = tr ? reserve(R * 2U * De, 4U) : 0U;
+    const Sz o_bwd_sc = tr ? reserve(8U, 4U) : 0U;
 
     arena_bytes = align_up(bytes, 256U);
     ck(cudaMalloc(&arena, arena_bytes), "V72ModelWorkspace malloc arena");
@@ -2033,6 +2093,7 @@ void V72ModelWorkspace::allocate(
     d_b2_wait_f32 = tr ? ptr_f(o_db2w) : nullptr;
     d_b2_danger_f32 = tr ? ptr_f(o_db2d) : nullptr;
     d_eg_tokens_2d_f32 = tr ? ptr_f(o_degs) : nullptr;
+    bwd_scalar_scratch = tr ? ptr_f(o_bwd_sc) : nullptr;
 }
 
 void v72_model_optimizer_step(
@@ -2106,9 +2167,9 @@ void v72_model_optimizer_step(
         mcfg.beta1 = ocfg.muon_momentum;
         mcfg.weight_decay = (ocfg.enable_hyperball || sp.is_row_sphere) ? 0.0F : ocfg.muon_wd;
         mcfg.max_grad_norm = 0.0F;
-        mcfg.cautious_wd = false;
+        mcfg.cautious_wd = ocfg.cautious_wd;
         mcfg.bf16_ns = ocfg.bf16_ns;
-        mcfg.enable_hyperball = ocfg.enable_hyperball && !sp.is_row_sphere;
+        mcfg.enable_hyperball = ocfg.enable_hyperball;
         mcfg.row_tangent_proj = ocfg.enable_hyperball && sp.is_row_sphere;
         mcfg.step = static_cast<std::uint32_t>(std::max(1, ocfg.step_idx));
         const std::uint64_t seed =
@@ -2159,9 +2220,11 @@ void v72_model_optimizer_step(
             gv.grad_f32 = params.grad_f32;
             gv.mom_f32 = opt.muon_m_f32;
             gv.scratch_f32 = opt.muon_scratch_f32;
+            gv.grad_norm_sq = opt.grad_norm_sq_dev;
             gv.nonfinite_flag = opt.nonfinite_dev;
-            gv.hyperball_radii_f32 =
-                grp.cfg.enable_hyperball ? params.hyperball_radii_f32 : nullptr;
+            gv.hyperball_radii_f32 = (grp.cfg.enable_hyperball && !grp.cfg.row_tangent_proj)
+                ? params.hyperball_radii_f32
+                : nullptr;
             gv.items = grp.items.data() + off;
             gv.num_items = cnt;
             launch_v72_muon_group_step(ws.cublas, grp.cfg, gv, stream);
@@ -2202,8 +2265,8 @@ void v72_model_optimizer_step(
         acfg.eps = 1.0e-8F;
         acfg.weight_decay = ocfg.adam_wd;
         acfg.max_grad_norm = 0.0F;  // already globally clipped above
-        acfg.cautious_wd = false;
-        acfg.cautious_mask = false;
+        acfg.cautious_wd = ocfg.cautious_wd;
+        acfg.cautious_mask = ocfg.cautious_mask;
         hydra3::kernels::v8::CautiousAdamWViews av{};
         av.param_f32 = params.master_f32 + params.muon_numel;
         av.param_bf16_opt = params.weight_bf16 + params.muon_numel;

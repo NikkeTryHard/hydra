@@ -23,6 +23,7 @@ add_custom_target(test-sanitizer
         "${CMAKE_SOURCE_DIR}/mahcu/assets"
     DEPENDS
         mahcu_cuda_parity
+        mahcu_per_seat_parity
         ${HYDRA3_GPU_GTEST_TARGETS}
     COMMENT "Running GPU compute-sanitizer memcheck and racecheck on MahCu and NN suites"
     USES_TERMINAL
@@ -42,7 +43,11 @@ add_custom_target(check-all
 find_program(HYDRA3_CPPCHECK cppcheck)
 if(HYDRA3_CPPCHECK)
     set(HYDRA3_CPPCHECK_CACHE "${CMAKE_BINARY_DIR}/cppcheck_cache/hydra3")
-    file(MAKE_DIRECTORY "${HYDRA3_CPPCHECK_CACHE}")
+    set(HYDRA3_CPPCHECK_TESTS_CACHE "${CMAKE_BINARY_DIR}/cppcheck_cache/hydra3_tests")
+    file(MAKE_DIRECTORY "${HYDRA3_CPPCHECK_CACHE}" "${HYDRA3_CPPCHECK_TESTS_CACHE}")
+    file(GLOB_RECURSE HYDRA3_CPPCHECK_HEADERS CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp"
+    )
     add_custom_target(hydra3_cppcheck
         COMMAND ${HYDRA3_CPPCHECK}
             -j ${HYDRA3_NPROC}
@@ -57,7 +62,27 @@ if(HYDRA3_CPPCHECK)
             -I ${CMAKE_CURRENT_SOURCE_DIR}/src
             -I ${CMAKE_SOURCE_DIR}/mahcu/include
             ${CMAKE_CURRENT_SOURCE_DIR}/src
-        COMMENT "cppcheck on hydra3_cpp/src (${HYDRA3_NPROC} jobs, cached)"
+            ${HYDRA3_CPPCHECK_HEADERS}
+        COMMAND ${HYDRA3_CPPCHECK}
+            -j ${HYDRA3_NPROC}
+            --cppcheck-build-dir=${HYDRA3_CPPCHECK_TESTS_CACHE}
+            --enable=warning,performance,portability
+            --check-level=normal
+            --std=c++23
+            --library=googletest
+            --suppress=objectIndex:*mahcu/include/mahcu/wall.hpp
+            --suppress=memsetClassFloat:*hydra3_cpp/tests/gtest_host_unit.cpp
+            --suppress=passedByValue:*hydra3_cpp/tests/gtest_host_unit.cpp
+            --suppress=invalidPointerCast:*hydra3_cpp/cuda/detail/v8_attn_common.cuh
+            --suppress=throwInEntryPoint:*hydra3_cpp/tests/test_host.cpp
+            --error-exitcode=1
+            --inline-suppr
+            --quiet
+            -I ${CMAKE_CURRENT_SOURCE_DIR}/include
+            -I ${CMAKE_CURRENT_SOURCE_DIR}/src
+            -I ${CMAKE_SOURCE_DIR}/mahcu/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests
+        COMMENT "cppcheck on hydra3_cpp/{src,include,tests} (${HYDRA3_NPROC} jobs, cached)"
         VERBATIM
     )
 endif()

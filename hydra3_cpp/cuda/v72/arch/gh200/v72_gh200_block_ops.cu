@@ -2070,31 +2070,44 @@ __global__ void __launch_bounds__(
 }
 
 template <int kNumSrc>
-void set_ar_bwd_carveout_ns(int pct) noexcept {
+bool set_ar_bwd_carveout_ns(int pct) noexcept {
     constexpr auto kAttr = cudaFuncAttributePreferredSharedMemoryCarveout;
-    (void)cudaFuncSetAttribute(
-        v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<kNumSrc, false, false>,
-        kAttr,
-        pct
-    );
-    (void)cudaFuncSetAttribute(
-        v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<kNumSrc, false, true>,
-        kAttr,
-        pct
-    );
-    (void)cudaFuncSetAttribute(
-        v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<kNumSrc, true, false>,
-        kAttr,
-        pct
-    );
-    (void)cudaFuncSetAttribute(
-        v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<kNumSrc, true, true>,
-        kAttr,
-        pct
-    );
+    auto set_ok = [&](const void* fn) noexcept -> bool {
+        if (cudaFuncSetAttribute(fn, kAttr, pct) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return true;
+    };
+    bool ok = true;
+    ok = set_ok(
+             reinterpret_cast<const void*>(
+                 v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<kNumSrc, false, false>
+             )
+         ) &&
+        ok;
+    ok = set_ok(
+             reinterpret_cast<const void*>(
+                 v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<kNumSrc, false, true>
+             )
+         ) &&
+        ok;
+    ok = set_ok(
+             reinterpret_cast<const void*>(
+                 v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<kNumSrc, true, false>
+             )
+         ) &&
+        ok;
+    ok = set_ok(
+             reinterpret_cast<const void*>(
+                 v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel<kNumSrc, true, true>
+             )
+         ) &&
+        ok;
+    return ok;
 }
 
-void ensure_ar_bwd_smem_carveout_gh200() noexcept {
+void ensure_ar_bwd_smem_carveout_gh200(cudaStream_t stream) noexcept {
     static std::atomic<std::uint64_t> done_mask{0ULL};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -2102,13 +2115,21 @@ void ensure_ar_bwd_smem_carveout_gh200() noexcept {
         return;
     }
     const std::uint64_t bit = std::uint64_t{1U} << static_cast<unsigned int>(dev);
-    if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL) {
-        // Right-sized Hopper SMEM carveout unlocks 8/7/7/6 CTAs/SM (64/56/56/48 rows/SM!)
-        // for ns=1..4 with 0 bank conflicts and pure 128-bit half-warp vectorization.
-        set_ar_bwd_carveout_ns<1>(50);
-        set_ar_bwd_carveout_ns<2>(90);
-        set_ar_bwd_carveout_ns<3>(100);
-        set_ar_bwd_carveout_ns<4>(100);
+    if ((done_mask.load(std::memory_order_relaxed) & bit) != 0ULL) {
+        return;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    // Right-sized Hopper SMEM carveout unlocks 8/7/7/6 CTAs/SM (64/56/56/48 rows/SM!)
+    // for ns=1..4 with 0 bank conflicts and pure 128-bit half-warp vectorization.
+    bool ok = true;
+    ok = set_ar_bwd_carveout_ns<1>(50) && ok;
+    ok = set_ar_bwd_carveout_ns<2>(90) && ok;
+    ok = set_ar_bwd_carveout_ns<3>(100) && ok;
+    ok = set_ar_bwd_carveout_ns<4>(100) && ok;
+    if (ok) {
         done_mask.fetch_or(bit, std::memory_order_relaxed);
     }
 }
@@ -2394,7 +2415,7 @@ bool try_launch_v72_block_attnres_rmsnorm_bwd_gh200(
             return false;
         }
     }
-    ensure_ar_bwd_smem_carveout_gh200();
+    ensure_ar_bwd_smem_carveout_gh200(stream);
     const bool has_le = (v.loop_emb_opt != nullptr || v.d_loop_emb_f32_io != nullptr);
     const unsigned int sm = static_cast<unsigned int>(ptx::query_cur_sm_count());
     const unsigned int need =

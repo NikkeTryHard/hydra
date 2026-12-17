@@ -37,8 +37,15 @@ class OptMetrics(NamedTuple):
 
 
 def param_allows_wd(key: str) -> bool:
-    """Return False for RMSNorm gammas, biases, AttnRes queries, loop embeddings, and scalar gates."""
+    """Return False for RMSNorm gammas, biases, AttnRes queries, loop embeddings, scalar gates, and CUDA-exempt embeddings."""
     if key.startswith(("attnres.q.", "rec.loop_emb.")):
+        return False
+    if key in (
+        "critic.pma_seeds",
+        "scorer.null_prim",
+        "scorer.null_seat",
+        "scorer.edit_red_emb",
+    ):
         return False
     leaf = key.rsplit(".", 1)[-1]
     if leaf == "gamma" or leaf.startswith("gamma_"):
@@ -58,11 +65,15 @@ def init_opt_state(params: ParamsDict, cfg: V72ModelConfig, *, use_muon: bool = 
 
 def resolve_opt_mode(rl_cfg: V72RlConfig) -> str:
     """Resolve effective optimizer mode in {'adamw', 'muon', 'pion'} cleanly."""
-    mode = str(getattr(rl_cfg, "opt_mode", "auto")).lower()
+    mode = str(getattr(rl_cfg, "opt_mode", "auto")).strip().lower()
     if mode == "auto":
         return "muon" if rl_cfg.use_muon else "adamw"
-    if mode not in ("adamw", "muon", "pion"):
-        raise ValueError(f"Unknown opt_mode {mode!r}; expected 'auto', 'pion', 'muon', or 'adamw'")
+    if mode in ("adamw", "clean_adamw", "cautious_adamw"):
+        return "adamw"
+    if mode not in ("muon", "pion"):
+        raise ValueError(
+            f"Unknown opt_mode {mode!r}; expected 'auto', 'pion', 'muon', 'adamw', 'clean_adamw', or 'cautious_adamw'"
+        )
     return mode
 
 
@@ -205,6 +216,9 @@ def _muon_step_slices_batch(
     return jax.vmap(_one_slice)(W_batch, G_batch, M_batch)
 
 
+_ADAMW_PACK_MAX_ELEMS: int = 4096
+
+
 def _cautious_adamw_tensor(
     w: jax.Array,
     g: jax.Array,
@@ -218,6 +232,7 @@ def _cautious_adamw_tensor(
     eps: float,
     bc1_inv: jax.Array,
     bc2_inv: jax.Array,
+    skip_nf: jax.Array | None = None,
     cautious_mask: bool = False,
     cautious_wd: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -226,17 +241,21 @@ def _cautious_adamw_tensor(
     Defaults to Clean AdamW (`cautious_mask=False, cautious_wd=False`, `beta2=0.95`) because
     Cautious-AdamW cuts RL EffSNR by -43.8% at post-VR-2 SNR and shrinks WD 2.64x-1667x.
     """
-    m_new = beta1 * m + (1.0 - beta1) * g
-    v_new = beta2 * v + (1.0 - beta2) * (g * g)
+    wf = w.astype(jnp.float32)
+    gf = g.astype(jnp.float32)
+    mf = m.astype(jnp.float32)
+    vf = v.astype(jnp.float32)
+    m_new = beta1 * mf + (1.0 - beta1) * gf
+    v_new = beta2 * vf + (1.0 - beta2) * (gf * gf)
     m_hat = m_new * bc1_inv
     v_hat = v_new * bc2_inv
     u_raw = m_hat / (jnp.sqrt(v_hat) + eps)
 
     if cautious_mask:
         # Warp-local 128-element 1/mean(mask) rescaling capped at 4.0
-        n = w.size
+        n = int(wf.size)
         pad = (-n) % 128
-        mask_flat = ((m_hat * g) > 0.0).reshape(-1).astype(jnp.float32)
+        mask_flat = ((m_hat * gf) > 0.0).reshape(-1).astype(jnp.float32)
         valid_flat = jnp.ones((n,), dtype=jnp.float32)
         if pad > 0:
             mask_flat = jnp.pad(mask_flat, (0, pad))
@@ -246,17 +265,23 @@ def _cautious_adamw_tensor(
         grp_act = jnp.sum(mask_grp, axis=-1, keepdims=True)
         grp_valid = jnp.sum(valid_grp, axis=-1, keepdims=True)
         phi = jnp.minimum(4.0, grp_valid / jnp.maximum(grp_act, 1.0))
-        phi_flat = jnp.broadcast_to(phi, mask_grp.shape).reshape(-1)[:n].reshape(w.shape)
-        u = jnp.where((m_hat * g) > 0.0, phi_flat * u_raw, 0.0)
+        phi_flat = jnp.broadcast_to(phi, mask_grp.shape).reshape(-1)[:n].reshape(wf.shape)
+        u = jnp.where((m_hat * gf) > 0.0, phi_flat * u_raw, 0.0)
     else:
         u = u_raw
 
     if wd > 0.0:
-        wd_term = jnp.where((u * w) > 0.0, lr * wd * w, 0.0) if cautious_wd else (lr * wd * w)
+        wd_term = jnp.where((u * wf) > 0.0, lr * wd * wf, 0.0) if cautious_wd else (lr * wd * wf)
     else:
         wd_term = 0.0
-    w_new = w - lr * u - wd_term
-    return w_new, m_new, v_new
+    w_new = wf - lr * u - wd_term
+    if skip_nf is not None:
+        return (
+            jnp.where(skip_nf, wf, w_new).astype(w.dtype),
+            jnp.where(skip_nf, mf, m_new),
+            jnp.where(skip_nf, vf, v_new),
+        )
+    return w_new.astype(w.dtype), m_new, v_new
 
 
 def _cautious_adamw_packed(
@@ -277,13 +302,11 @@ def _cautious_adamw_packed(
     cautious_mask: bool = False,
     cautious_wd: bool = False,
 ) -> tuple[ParamsDict, ParamsDict, ParamsDict]:
-    """Pack Clean/Cautious AdamW tensors into ONE 128-group-aligned flat buffer (100% bit-exact!).
+    """Pack tiny (<4096-elem) AdamW tensors into ONE 128-lane 2D buffer `[G, 128]` (100% bit-exact!).
 
-    Pads each tensor to a multiple of 128 so every 128-element warp-local rescaling group
-    matches per-tensor `_cautious_adamw_tensor` bit-for-bit while collapsing ~100 tiny HBM
-    launches into a single vectorized pass. Respects `param_allows_wd` (zero WD on norms,
-    biases, `attnres.q.*`, `rec.loop_emb.*`, and scalar gates) and `skip_nf` (leaves weights
-    and Adam moments bit-exact unchanged on any nonfinite gradient step).
+    Pads each tiny tensor to a multiple of 128 and computes directly in `[n_grp, 128]` 2D shape
+    so every 128-element warp-local rescaling group matches per-tensor `_cautious_adamw_tensor`
+    bit-for-bit with native 128-lane TPU VPU tiling and zero minor-dim padding blowup.
     """
     if not keys:
         return {}, {}, {}
@@ -329,10 +352,10 @@ def _cautious_adamw_packed(
         grp_valid_parts.append(gv)
         wd_mask_parts.append(wm)
 
-    W = jnp.concatenate(w_parts, axis=0)
-    G = jnp.concatenate(g_parts, axis=0)
-    M = jnp.concatenate(m_parts, axis=0)
-    V = jnp.concatenate(v_parts, axis=0)
+    W = jnp.concatenate(w_parts, axis=0).reshape(-1, 128)
+    G = jnp.concatenate(g_parts, axis=0).reshape(-1, 128)
+    M = jnp.concatenate(m_parts, axis=0).reshape(-1, 128)
+    V = jnp.concatenate(v_parts, axis=0).reshape(-1, 128)
 
     M_new = beta1 * M + (1.0 - beta1) * G
     V_new = beta2 * V + (1.0 - beta2) * (G * G)
@@ -344,16 +367,16 @@ def _cautious_adamw_packed(
         grp_valid = jnp.asarray(np.concatenate(grp_valid_parts, axis=0), dtype=jnp.float32)[:, None]
         # On padded lanes G == 0 => M_hat * G == 0.0 => act_cond is False, matching per-tensor mask_grp!
         act_cond = (M_hat * G) > 0.0
-        mask_grp = act_cond.astype(jnp.float32).reshape(-1, 128)
-        grp_act = jnp.sum(mask_grp, axis=-1, keepdims=True)
+        grp_act = jnp.sum(act_cond.astype(jnp.float32), axis=-1, keepdims=True)
         phi = jnp.minimum(4.0, grp_valid / jnp.maximum(grp_act, 1.0))
-        phi_flat = jnp.broadcast_to(phi, mask_grp.shape).reshape(-1)
-        U = jnp.where(act_cond, phi_flat * U_raw, 0.0)
+        U = jnp.where(act_cond, phi * U_raw, 0.0)
     else:
         U = U_raw
 
     if wd > 0.0:
-        wd_mask = jnp.asarray(np.concatenate(wd_mask_parts, axis=0), dtype=jnp.bool_)
+        wd_mask = jnp.asarray(np.concatenate(wd_mask_parts, axis=0), dtype=jnp.bool_).reshape(
+            -1, 128
+        )
         wd_active = (wd_mask & ((U * W) > 0.0)) if cautious_wd else wd_mask
         wd_term = jnp.where(wd_active, lr * wd * W, 0.0)
     else:
@@ -361,11 +384,11 @@ def _cautious_adamw_packed(
     W_new = W - lr * U - wd_term
 
     if skip_nf is not None:
-        W_out = jnp.where(skip_nf, W, W_new)
-        M_out = jnp.where(skip_nf, M, M_new)
-        V_out = jnp.where(skip_nf, V, V_new)
+        W_out = jnp.where(skip_nf, W, W_new).reshape(-1)
+        M_out = jnp.where(skip_nf, M, M_new).reshape(-1)
+        V_out = jnp.where(skip_nf, V, V_new).reshape(-1)
     else:
-        W_out, M_out, V_out = W_new, M_new, V_new
+        W_out, M_out, V_out = W_new.reshape(-1), M_new.reshape(-1), V_new.reshape(-1)
 
     out_p: ParamsDict = {}
     out_m: ParamsDict = {}
@@ -374,6 +397,90 @@ def _cautious_adamw_packed(
         out_p[k] = W_out[off : off + n].reshape(shape).astype(dt)
         out_m[k] = M_out[off : off + n].reshape(shape)
         out_v[k] = V_out[off : off + n].reshape(shape)
+    return out_p, out_m, out_v
+
+
+def _cautious_adamw_update(
+    params: ParamsDict,
+    grads: ParamsDict,
+    adam_m: ParamsDict,
+    adam_v: ParamsDict,
+    keys: list[str],
+    *,
+    lr: jax.Array,
+    wd: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+    bc1_inv: jax.Array,
+    bc2_inv: jax.Array,
+    skip_nf: jax.Array | None = None,
+    cautious_mask: bool = False,
+    cautious_wd: bool = False,
+) -> tuple[ParamsDict, ParamsDict, ParamsDict]:
+    """Hybrid bit-exact AdamW: native per-leaf on large (>=4096) matrices, packed on tiny (<4096) leaves.
+
+    Keeping large 2D weight matrices native enables in-place donated TPU updates in native T(8,128)
+    layout with zero concat/dynamic-update-slice copies and eliminates XLA's 4x fusion cloning and
+    1D minor-16 8x padding blowup on full-network Clean AdamW, while packing tiny 1D norms/biases
+    (<0.1M params) collapses ~70 tiny HBM launches into one ~105 KB `[G, 128]` vector update.
+    """
+    if not keys:
+        return {}, {}, {}
+
+    large_keys = [k for k in keys if int(params[k].size) >= _ADAMW_PACK_MAX_ELEMS]
+    small_keys = [k for k in keys if int(params[k].size) < _ADAMW_PACK_MAX_ELEMS]
+
+    upd_p: ParamsDict = {}
+    upd_m: ParamsDict = {}
+    upd_v: ParamsDict = {}
+    for k in large_keys:
+        wd_k = wd if param_allows_wd(k) else 0.0
+        w_o, m_o, v_o = _cautious_adamw_tensor(
+            params[k],
+            grads[k],
+            adam_m[k],
+            adam_v[k],
+            lr=lr,
+            wd=wd_k,
+            beta1=beta1,
+            beta2=beta2,
+            eps=eps,
+            bc1_inv=bc1_inv,
+            bc2_inv=bc2_inv,
+            skip_nf=skip_nf,
+            cautious_mask=cautious_mask,
+            cautious_wd=cautious_wd,
+        )
+        upd_p[k] = w_o
+        upd_m[k] = m_o
+        upd_v[k] = v_o
+
+    if small_keys:
+        sp, sm, sv = _cautious_adamw_packed(
+            params,
+            grads,
+            adam_m,
+            adam_v,
+            small_keys,
+            lr=lr,
+            wd=wd,
+            beta1=beta1,
+            beta2=beta2,
+            eps=eps,
+            bc1_inv=bc1_inv,
+            bc2_inv=bc2_inv,
+            skip_nf=skip_nf,
+            cautious_mask=cautious_mask,
+            cautious_wd=cautious_wd,
+        )
+        upd_p.update(sp)
+        upd_m.update(sm)
+        upd_v.update(sv)
+
+    out_p = {k: upd_p[k] for k in keys}
+    out_m = {k: upd_m[k] for k in keys}
+    out_v = {k: upd_v[k] for k in keys}
     return out_p, out_m, out_v
 
 
@@ -452,7 +559,7 @@ def optimizer_step(
                 "optimizer_step with opt_mode='adamw' / use_muon=False requires OptState initialized with "
                 f"use_muon=False (missing {len(missing_adam)} keys in adam_m/adam_v, e.g. {missing_adam[:3]})"
             )
-        all_p, all_m, all_v = _cautious_adamw_packed(
+        all_p, all_m, all_v = _cautious_adamw_update(
             params,
             clipped_grads,
             opt_state.adam_m,
@@ -567,9 +674,9 @@ def optimizer_step(
                     _simbav2_row_l2_proj(new_params[sb_key], eps=cfg.rms_eps),
                 )
 
-        # 4. Region B — Packed 128-group-aligned Clean AdamW (NaN-safe, zero norm/bias WD)
+        # 4. Region B — Hybrid native (>=4096) + 2D-packed (<4096) Clean AdamW (NaN-safe, zero norm/bias WD)
         region_b_keys = [k for k in params if k not in slices_map]
-        rb_p, rb_m, rb_v = _cautious_adamw_packed(
+        rb_p, rb_m, rb_v = _cautious_adamw_update(
             params,
             clipped_grads,
             opt_state.adam_m,

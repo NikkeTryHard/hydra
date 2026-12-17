@@ -22,6 +22,8 @@ void print_ppo_v72_usage() {
         "actor_bc)\n"
         "  --init-privq <ckpt>       Optional initial v7.2-PrivQCritic checkpoint\n"
         "  --init-actor-ema <ckpt>   Optional separate actor EMA checkpoint for resume\n"
+        "  --init-actor-eval-ema <ckpt> Optional separate slow actor Eval EMA checkpoint for "
+        "resume\n"
         "  --init-privq-ema <ckpt>   Optional separate PrivQCritic EMA checkpoint for resume\n"
         "  --resume-opt-state <path> Optional optimizer-state checkpoint (opt_state.bin) for "
         "resume\n"
@@ -57,7 +59,13 @@ void print_ppo_v72_usage() {
         "  --lr-warmup-gens <N>      Linear RL LR warmup gens (default: 0)\n"
         "  --lr-min-ratio <F>        Cosine LR decay floor ratio (default: 1.0 constant)\n"
         "  --actor-anchor-wd <F>     Actor anchor WD toward init ckpt (default: 0.01)\n"
-        "  --adam-wd <F>             Actor Region-B / Cautious-AdamW decoupled WD (default: 0.01)\n"
+        "  --adam-wd <F>             Actor Region-B / Clean-AdamW decoupled WD (default: 0.01)\n"
+        "  --adam-beta2 <F>          AdamW / Muon Region-B beta2 (default: 0.95)\n"
+        "  --cautious-adamw / --no-cautious-adamw Enable/disable Cautious-AdamW masking (default: "
+        "off)\n"
+        "  --cautious-wd / --no-cautious-wd Enable/disable Cautious WD (default: off)\n"
+        "  --skip-actor-value-head / --no-skip-actor-value-head Skip unread Actor ValueHead "
+        "(default: on)\n"
         "  --critic-wd <F>           PrivQCritic WD (default: 0.03)\n"
         "  --clip-lo <F>             PPO lower clip epsilon (default: 0.20)\n"
         "  --clip-hi <F>             PPO upper clip epsilon (default: 0.28)\n"
@@ -98,7 +106,7 @@ void print_ppo_v72_usage() {
         "  --no-q-boost              Disable Fan & Farina Q-boosting in Semi-MDP trace\n"
         "  --dr-control-variate      Enable Frontier §4.2 exact zero-bias DR PG (g = c*sum "
         "d(pi)*A_q + s_A*(adv - c*A_q[A]))\n"
-        "  --score-shaping <F>       Non-terminal score-shaping multiplier (default: 1.0, 0=pure)\n"
+        "  --score-shaping <F>       Non-terminal score-shaping multiplier (default: 0.0, 0=pure)\n"
         "  --fork-audit-prob <F>     Randomized 1-alt counterfactual fork prob (default: 0.0)\n"
         "  --fork-max-count <N>      Max counterfactual forks per GPU per gen (default: 256, <= "
         "games/2)\n"
@@ -115,7 +123,7 @@ void print_ppo_v72_usage() {
         "  --tv-critic-cap <N>       G1-TV verified terminal ring capacity (default: 16384)\n"
         "  --tv-critic-passes <P>    G1-TV zero-bootstrap critic passes per gen (default: 1)\n"
         "  --tv-critic-weight <W>    G1-TV loss weight multiplier (default: 1.0)\n"
-        "  --tv-c-scale <F>          G1-TV training Bernoulli base rate (default: 0.004)\n"
+        "  --tv-c-scale <F>          G1-TV training Bernoulli base rate (default: 0.0012)\n"
         "  --tv-p-calib <F>          G1-TV held-out (g&7)==0 constant rate (default: 0.0075)\n"
         "  --bc-transfer-to-ema      Transfer BC anchor KL weight to EMA when calibrated\n"
         "  --bc-transfer-max <F>     Max fraction of kl_bc released to kl_ema (default: 1.0)\n"
@@ -148,6 +156,58 @@ void print_ppo_v72_usage() {
     );
 }
 
+bool parse_ppo_opt_hyper_flags(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    std::size_t& i,
+    V72RlConfig& cfg
+) {
+    auto need = [&] -> const std::string& {
+        if (i + 1U >= args.size()) {
+            throw std::invalid_argument("ppo-v72: missing value for " + a);
+        }
+        return args[++i];
+    };
+    if (a == "--actor-lr") {
+        cfg.actor_lr = std::stof(need());
+    } else if (a == "--critic-lr") {
+        cfg.critic_lr = std::stof(need());
+    } else if (a == "--critic-lr-exp") {
+        cfg.critic_lr_exp = std::stof(need());
+    } else if (a == "--lr-warmup-gens") {
+        cfg.lr_warmup_gens = std::stoi(need());
+    } else if (a == "--lr-min-ratio") {
+        cfg.lr_min_ratio = std::stof(need());
+    } else if (a == "--actor-anchor-wd") {
+        cfg.actor_anchor_wd = std::stof(need());
+    } else if (a == "--adam-wd") {
+        cfg.adam_wd = std::stof(need());
+    } else if (a == "--adam-beta2") {
+        const float b2 = std::stof(need());
+        if (b2 <= 0.0F || b2 >= 1.0F) {
+            throw std::invalid_argument("ppo-v72: --adam-beta2 must be in (0, 1)");
+        }
+        cfg.adam_beta2 = b2;
+    } else if (a == "--cautious-adamw") {
+        cfg.cautious_adamw = true;
+    } else if (a == "--no-cautious-adamw") {
+        cfg.cautious_adamw = false;
+    } else if (a == "--cautious-wd") {
+        cfg.cautious_wd = true;
+    } else if (a == "--no-cautious-wd") {
+        cfg.cautious_wd = false;
+    } else if (a == "--skip-actor-value-head") {
+        cfg.skip_actor_value_head = true;
+    } else if (a == "--no-skip-actor-value-head") {
+        cfg.skip_actor_value_head = false;
+    } else if (a == "--critic-wd") {
+        cfg.critic_wd = std::stof(need());
+    } else {
+        return false;
+    }
+    return true;
+}
+
 bool parse_ppo_core_opt(
     const std::string& a,
     const std::vector<std::string>& args,
@@ -160,17 +220,24 @@ bool parse_ppo_core_opt(
         }
         return args[++i];
     };
+    if (parse_ppo_opt_hyper_flags(a, args, i, cfg)) {
+        return true;
+    }
     if (a == "--init-actor") {
         cfg.init_actor_ckpt = need();
     } else if (a == "--from-scratch") {
         cfg.from_scratch = true;
-        cfg.init_actor_ckpt = "__scratch__";
+        if (cfg.init_actor_ckpt.empty()) {
+            cfg.init_actor_ckpt = "__scratch__";
+        }
         cfg.kl_bc_beta = 0.0F;
         cfg.actor_anchor_wd = 0.0F;
     } else if (a == "--init-privq") {
         cfg.init_privq_ckpt = need();
     } else if (a == "--init-actor-ema") {
         cfg.init_actor_ema_ckpt = need();
+    } else if (a == "--init-actor-eval-ema") {
+        cfg.init_actor_eval_ema_ckpt = need();
     } else if (a == "--init-privq-ema") {
         cfg.init_privq_ema_ckpt = need();
     } else if (a == "--resume-opt-state") {
@@ -219,22 +286,6 @@ bool parse_ppo_core_opt(
         cfg.gate_alpha_q_on_calib = true;
     } else if (a == "--calib-min-sign") {
         cfg.calib_min_sign = std::stof(need());
-    } else if (a == "--actor-lr") {
-        cfg.actor_lr = std::stof(need());
-    } else if (a == "--critic-lr") {
-        cfg.critic_lr = std::stof(need());
-    } else if (a == "--critic-lr-exp") {
-        cfg.critic_lr_exp = std::stof(need());
-    } else if (a == "--lr-warmup-gens") {
-        cfg.lr_warmup_gens = std::stoi(need());
-    } else if (a == "--lr-min-ratio") {
-        cfg.lr_min_ratio = std::stof(need());
-    } else if (a == "--actor-anchor-wd") {
-        cfg.actor_anchor_wd = std::stof(need());
-    } else if (a == "--adam-wd") {
-        cfg.adam_wd = std::stof(need());
-    } else if (a == "--critic-wd") {
-        cfg.critic_wd = std::stof(need());
     } else if (a == "--clip-lo") {
         cfg.clip_lo = std::stof(need());
     } else if (a == "--clip-hi") {
@@ -295,10 +346,6 @@ bool parse_ppo_frontier_opt(
         cfg.kl_unif_beta = std::stof(need());
     } else if (a == "--kl-unif-end") {
         cfg.kl_unif_end = std::stof(need());
-    } else if (a == "--clip-lo") {
-        cfg.clip_lo = std::stof(need());
-    } else if (a == "--clip-hi") {
-        cfg.clip_hi = std::stof(need());
     } else if (a == "--q-rk4-weight") {
         cfg.q_rk4_weight = std::stof(need());
     } else if (a == "--q-mse-weight") {

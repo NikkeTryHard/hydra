@@ -269,21 +269,33 @@ pub(crate) fn apply_ankan_state(
 
 pub(crate) fn apply_dora_event(st: &mut WireState, dora_marker: &str) {
     if let Some(d) = parse_tile37(dora_marker) {
-        if st.reveal_kan_dora > 0 {
-            st.reveal_kan_dora -= 1;
-            if st.dora_len < 5 {
-                st.dora[st.dora_len] = d as i8;
-                st.dora_len += 1;
-            }
-        } else if st.defer_kan_dora > 0 {
+        if st.reveal_kan_dora == 0 && st.defer_kan_dora > 0 {
             if st.pending_dora_len < 5 {
                 st.pending_dora[st.pending_dora_len] = d as i8;
                 st.pending_dora_len += 1;
             }
             st.defer_kan_dora -= 1;
-        } else if st.dora_len < 5 {
-            st.dora[st.dora_len] = d as i8;
-            st.dora_len += 1;
+        } else {
+            if st.reveal_kan_dora > 0 {
+                st.reveal_kan_dora -= 1;
+            }
+            // Flush any earlier queued pending kan-dora before revealing an immediate dora so
+            // chained-kan indicators remain strictly chronological [D0, D1, D2].
+            let plen = st.pending_dora_len.min(st.pending_dora.len());
+            if plen > 0 {
+                for &pd in &st.pending_dora[..plen] {
+                    if pd >= 0 && st.dora_len < 5 {
+                        st.dora[st.dora_len] = pd;
+                        st.dora_len += 1;
+                    }
+                }
+                st.pending_dora[..plen].fill(-1);
+                st.pending_dora_len = 0;
+            }
+            if st.dora_len < 5 {
+                st.dora[st.dora_len] = d as i8;
+                st.dora_len += 1;
+            }
         }
     }
 }
@@ -483,8 +495,11 @@ pub(crate) fn apply_kakan_pre_chankan_state(
     t: u8,
 ) -> Result<(), String> {
     let face = tile37_face(t);
-    st.flush_pending_dora();
-    st.defer_kan_dora = st.defer_kan_dora.saturating_add(1);
+    // Avoid flushing already-queued early pending_dora before the Chankan window (Tenhou
+    // chankan_precedes_pending_kan_dora = true), while promoting unemitted defer_kan_dora so
+    // late-dora feeds (RiichiEnv v0.4.12) reveal Kan #1's dora after Chankan passes.
+    st.reveal_kan_dora = st.reveal_kan_dora.saturating_add(st.defer_kan_dora);
+    st.defer_kan_dora = 1;
     if !st.remove_tile(actor, t) {
         return Err("kakan tile missing".to_owned());
     }

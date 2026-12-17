@@ -767,9 +767,12 @@ int cmd_ppo(const std::vector<std::string>& args) {
     if (opt.games <= 0) {
         throw std::invalid_argument("ppo --games must be positive");
     }
-    const std::uint64_t cap_dec64 =
-        std::max<std::uint64_t>(static_cast<std::uint64_t>(opt.games) * 1450ULL, 262144ULL);
-    if (cap_dec64 > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) / 10ULL) {
+    const std::uint64_t cap_dec64 = std::max<std::uint64_t>(
+        static_cast<std::uint64_t>(opt.games) * std::uint64_t{1450U},
+        std::uint64_t{262144U}
+    );
+    if (cap_dec64 > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()) /
+            std::uint64_t{10U}) {
         throw std::invalid_argument(
             std::format(
                 "ppo --games={} exceeds uint32 RolloutArchiveBuffers action capacity",

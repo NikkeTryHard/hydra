@@ -312,7 +312,7 @@ class TerminalVerifiedRing:
         unif_eval_cap: int = 2048,
         seed: int = 777,
         p_calib: float = 0.0075,
-        c_tv: float = 0.004,
+        c_tv: float = 0.0012,
         crn_group: int = 1,
     ) -> None:
         self.C = int(num_cohorts)
@@ -402,6 +402,13 @@ class TerminalVerifiedRing:
         self._heldout_masks: list[np.ndarray] = [
             self._build_heldout_mask_cohort(c) for c in range(self.C)
         ]
+        # Reusable L1-resident scratch buffers for zero-allocation O(Bc) select_capture_indices
+        self._tmp_active = np.empty((self.Bc,), dtype=np.bool_)
+        self._tmp_p = np.empty((self.Bc,), dtype=np.float32)
+        self._tmp_u = np.empty((self.Bc,), dtype=np.float32)
+        self._tmp_take = np.empty((self.Bc,), dtype=np.bool_)
+        self._empty_i32 = np.empty((0,), dtype=np.int32)
+        self._tv_p_max = np.float32(max(min(1.0, 8.0 * self.c_tv), self.p_calib))
 
     @property
     def p_valid(self) -> np.ndarray:
@@ -470,18 +477,91 @@ class TerminalVerifiedRing:
         self,
         cohort: int,
         legal_counts: np.ndarray,  # [Bc]
-        call_opp: np.ndarray,  # [Bc] u8
-        riichi_opp: np.ndarray,  # [Bc] u8
+        call_opp: np.ndarray,  # [Bc] u8 (unused when tv_weight is provided)
+        riichi_opp: np.ndarray,  # [Bc] u8 (unused when tv_weight is provided)
         hero_mask: np.ndarray | None = None,  # optional [Bc] bool
+        *,
+        tv_weight: np.ndarray | None = None,  # optional [Bc] f32 precomputed in C++ L1 cache
+        win_legal: np.ndarray | None = None,  # optional [Bc] bool/u8
+        opp_threat: np.ndarray | None = None,  # optional [Bc] bool/u8 (opp_riichi || opp_open2)
+        round_id: np.ndarray | None = None,  # optional [Bc] i32 (0..7)
+        scores4: np.ndarray | None = None,  # optional [Bc, 4] i32 (100-pt units)
+        actor_seat: np.ndarray | None = None,  # optional [Bc] i32 (0..3)
     ) -> np.ndarray:
-        """Fast O(Bc) horizon-independent stratified Bernoulli draw returning taken lane indices."""
+        """Fast O(Bc) horizon-independent stratified Bernoulli draw matching CUDA v72_rl_ops.cu:2135-2171."""
+        ho_mask = self._heldout_mask_cohort(cohort)
+        if tv_weight is not None:
+            if float(self._tv_p_max) < 0.15:
+                # Sparse Bernoulli fast path (<1 ms / 128 steps on Bc=512!):
+                # upper-bound prefilter reduces 512 lanes to ~5 scalar candidates per step!
+                u_arr = self._tmp_u
+                self.rng.random(self.Bc, dtype=np.float32, out=u_arr)
+                np.less(u_arr, self._tv_p_max, out=self._tmp_take)
+                cand = np.flatnonzero(self._tmp_take)
+                if cand.size == 0:
+                    return self._empty_i32
+                c_tv = self.c_tv
+                p_cal = self.p_calib
+                out: list[int] = []
+                if hero_mask is None:
+                    for idx in cand.tolist():
+                        if legal_counts[idx] >= 2:
+                            p_i = p_cal if ho_mask[idx] else min(1.0, c_tv * float(tv_weight[idx]))
+                            if float(u_arr[idx]) < p_i:
+                                out.append(idx)
+                else:
+                    for idx in cand.tolist():
+                        if legal_counts[idx] >= 2 and hero_mask[idx]:
+                            p_i = p_cal if ho_mask[idx] else min(1.0, c_tv * float(tv_weight[idx]))
+                            if float(u_arr[idx]) < p_i:
+                                out.append(idx)
+                return np.asarray(out, dtype=np.int32) if out else self._empty_i32
+            np.greater_equal(legal_counts, 2, out=self._tmp_active)
+            if hero_mask is not None:
+                np.bitwise_and(self._tmp_active, hero_mask, out=self._tmp_active)
+            if not np.any(self._tmp_active):
+                return self._empty_i32
+            np.multiply(tv_weight, np.float32(self.c_tv), out=self._tmp_p)
+            np.minimum(self._tmp_p, np.float32(1.0), out=self._tmp_p)
+            self._tmp_p[ho_mask] = np.float32(self.p_calib)
+            self.rng.random(self.Bc, dtype=np.float32, out=self._tmp_u)
+            np.less(self._tmp_u, self._tmp_p, out=self._tmp_take)
+            np.bitwise_and(self._tmp_active, self._tmp_take, out=self._tmp_take)
+            if not np.any(self._tmp_take):
+                return self._empty_i32
+            return np.flatnonzero(self._tmp_take).astype(np.int32)
+
         active = legal_counts >= 2
         if hero_mask is not None:
             active = active & np.asarray(hero_mask, dtype=np.bool_)
         if not np.any(active):
             return np.empty((0,), dtype=np.int32)
-        ho_mask = self._heldout_mask_cohort(cohort)
-        w_t = 1.0 + 3.0 * riichi_opp.astype(np.float32) + 2.0 * call_opp.astype(np.float32)
+        riichi_b = np.asarray(riichi_opp, dtype=np.bool_)
+        call_b = np.asarray(call_opp, dtype=np.bool_) & (~riichi_b)
+        w_t = np.ones((self.Bc,), dtype=np.float32)
+        w_t += np.where(riichi_b, np.float32(7.0), np.float32(0.0))
+        w_t += np.where(call_b, np.float32(5.0), np.float32(0.0))
+        if opp_threat is not None:
+            w_t += np.where(
+                np.asarray(opp_threat, dtype=np.bool_), np.float32(5.0), np.float32(0.0)
+            )
+        if round_id is not None:
+            rnd = np.asarray(round_id, dtype=np.int32)
+            oorasu = rnd >= 6
+            w_t += np.where(oorasu, np.float32(5.0), np.float32(0.0))
+            if scores4 is not None and actor_seat is not None:
+                south_mid = (rnd >= 4) & (~oorasu)
+                if np.any(south_mid):
+                    sc = np.asarray(scores4, dtype=np.int32)
+                    seat = np.asarray(actor_seat, dtype=np.int32) & 3
+                    hs = sc[np.arange(self.Bc), seat][:, None]
+                    diffs = np.abs(sc - hs)
+                    diffs[np.arange(self.Bc), seat] = 100000
+                    tight = south_mid & (np.min(diffs, axis=1) <= 40)
+                    w_t += np.where(tight, np.float32(3.0), np.float32(0.0))
+        w_t = np.minimum(w_t, np.float32(8.0))
+        if win_legal is not None:
+            w_t = np.where(np.asarray(win_legal, dtype=np.bool_), np.float32(1.0), w_t)
         p_train = np.minimum(1.0, self.c_tv * w_t)
         p_t = np.where(ho_mask, np.float32(self.p_calib), p_train)
         u_draw = self.rng.random(self.Bc)
@@ -698,7 +778,7 @@ class TerminalVerifiedRing:
         return committed
 
     def save_state_npz(self, path: str | Any) -> None:
-        """Persist verified `train_ring (v_*)` & `calib_ring (u_*)` atomically for preemption-proof resume."""
+        """Persist verified `train_ring (v_*)` & `calib_ring (u_*)` atomically with fsync for preemption-proof resume."""
         import os
         from pathlib import Path
 
@@ -707,36 +787,55 @@ class TerminalVerifiedRing:
         tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}.npz")
         vf = int(self.v_fill)
         uf = int(self.u_fill)
-        np.savez_compressed(
-            tmp,
-            v_tok_pub=self.v_tok_pub[:vf],
-            v_priv_ex=self.v_priv_ex[:vf],
-            v_events=self.v_events[:vf],
-            v_ev_lens=self.v_ev_lens[:vf],
-            v_ch_desc=self.v_ch_desc[:vf],
-            v_ret=self.v_ret[:vf],
-            v_rk4=self.v_rk4[:vf],
-            u_tok_pub=self.u_tok_pub[:uf],
-            u_priv_ex=self.u_priv_ex[:uf],
-            u_events=self.u_events[:uf],
-            u_ev_lens=self.u_ev_lens[:uf],
-            u_ch_desc=self.u_ch_desc[:uf],
-            u_ret=self.u_ret[:uf],
-            u_rk4=self.u_rk4[:uf],
-            meta=np.array(
-                [
-                    self.v_fill,
-                    self.v_ptr,
-                    self.v_committed_total,
-                    self.u_fill,
-                    self.u_ptr,
-                    self.u_committed_total,
-                    self.verified_total,
-                ],
-                dtype=np.int64,
-            ),
-        )
-        os.replace(tmp, dst)
+        try:
+            with tmp.open("wb") as fh:
+                np.savez_compressed(
+                    fh,
+                    v_tok_pub=self.v_tok_pub[:vf],
+                    v_priv_ex=self.v_priv_ex[:vf],
+                    v_events=self.v_events[:vf],
+                    v_ev_lens=self.v_ev_lens[:vf],
+                    v_ch_desc=self.v_ch_desc[:vf],
+                    v_ret=self.v_ret[:vf],
+                    v_rk4=self.v_rk4[:vf],
+                    u_tok_pub=self.u_tok_pub[:uf],
+                    u_priv_ex=self.u_priv_ex[:uf],
+                    u_events=self.u_events[:uf],
+                    u_ev_lens=self.u_ev_lens[:uf],
+                    u_ch_desc=self.u_ch_desc[:uf],
+                    u_ret=self.u_ret[:uf],
+                    u_rk4=self.u_rk4[:uf],
+                    meta=np.array(
+                        [
+                            self.v_fill,
+                            self.v_ptr,
+                            self.v_committed_total,
+                            self.u_fill,
+                            self.u_ptr,
+                            self.u_committed_total,
+                            self.verified_total,
+                        ],
+                        dtype=np.int64,
+                    ),
+                )
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, dst)
+            try:
+                dir_fd = os.open(str(dst.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        except BaseException:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            raise
 
     def load_state_npz(self, path: str | Any) -> bool:
         """Restore verified `train_ring (v_*)` & `calib_ring (u_*)` after preemption.

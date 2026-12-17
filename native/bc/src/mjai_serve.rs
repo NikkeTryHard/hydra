@@ -346,7 +346,7 @@ pub(crate) struct LiveGame {
     game_init_wind: Option<[u8; 4]>,
     state: Option<WireState>,
     pending_resp: Option<PendingResp>,
-    pending_kakan_commit: Option<usize>,
+    pending_kakan_commit: Option<(usize, usize)>,
     pending_double_riichi: [bool; 4],
     has_drawn_since_call: [bool; 4],
     pending_riichi_discard: Option<(u8, bool)>,
@@ -384,20 +384,37 @@ impl LiveGame {
         {
             st.furiten_by_pass[self.player_id] = true;
         }
-        if let Some(ka) = self.pending_kakan_commit.take()
+        if let Some((ka, flush_n)) = self.pending_kakan_commit.take()
             && !any_hora
             && let Some(st) = self.state.as_mut()
         {
             st.n_kan[ka] += 1;
             st.is_after_kan = true;
             st.ippatsu = [false; 4];
+            let take = flush_n.min(st.pending_dora_len);
+            if take > 0 {
+                for &d in &st.pending_dora[..take] {
+                    if d >= 0 && st.dora_len < 5 {
+                        st.dora[st.dora_len] = d;
+                        st.dora_len += 1;
+                    }
+                }
+                let rem = st.pending_dora_len - take;
+                st.pending_dora.copy_within(take..st.pending_dora_len, 0);
+                st.pending_dora[rem..].fill(-1);
+                st.pending_dora_len = rem;
+            }
         }
     }
     fn apply_kakan(&mut self, actor: usize, t: u8) -> Result<(), String> {
         let st = self.state.as_mut().ok_or("kakan before start_kyoku")?;
         let face = tile37_face(t);
-        st.flush_pending_dora();
-        st.defer_kan_dora = st.defer_kan_dora.saturating_add(1);
+        // Keep any already-queued early pending_dora hidden during the Chankan window (Tenhou
+        // chankan_precedes_pending_kan_dora = true), flushing only pre-Kakan entries once Chankan
+        // passes, while promoting unemitted defer_kan_dora for late-dora feeds (RiichiEnv v0.4.12).
+        let deferred_flush_n = st.pending_dora_len;
+        st.reveal_kan_dora = st.reveal_kan_dora.saturating_add(st.defer_kan_dora);
+        st.defer_kan_dora = 1;
         let actual = if actor == self.player_id {
             remove_tile_flex_five(st, actor, t).ok_or("kakan missing")?
         } else {
@@ -427,7 +444,7 @@ impl LiveGame {
         st.kan_declared = true;
         st.last_public_pos[actor] = pos;
         st.last_call_pos[actor] = pos;
-        self.pending_kakan_commit = Some(actor);
+        self.pending_kakan_commit = Some((actor, deferred_flush_n));
         if actor != self.player_id {
             let rm = response_legal_mask(st, self.player_id, actor, actual, true);
             self.pending_resp = Some(PendingResp {
@@ -800,7 +817,6 @@ impl LiveGame {
                     return self.apply_kakan(actor, kt);
                 }
                 let st = self.state.as_mut().ok_or("ankan before start_kyoku")?;
-                st.flush_pending_dora();
                 let mut any_red = false;
                 for s in &consumed {
                     let t = parse_tile37(s).ok_or("bad ankan tile")?;
@@ -853,6 +869,9 @@ impl LiveGame {
                     called_drawn: false,
                 };
                 if kokushi_chankan {
+                    let deferred_flush_n = st.pending_dora_len;
+                    st.reveal_kan_dora = st.reveal_kan_dora.saturating_add(st.defer_kan_dora);
+                    st.defer_kan_dora = 0;
                     let n = st.meld_len[actor];
                     if n >= 4 {
                         return Err("meld overflow".to_owned());
@@ -871,7 +890,7 @@ impl LiveGame {
                     if !st.riichi_accepted[actor] {
                         st.furiten_by_pass[actor] = false;
                     }
-                    self.pending_kakan_commit = Some(actor);
+                    self.pending_kakan_commit = Some((actor, deferred_flush_n));
                     self.pending_resp = Some(PendingResp {
                         discarder: actor,
                         tile37: face,
@@ -880,6 +899,7 @@ impl LiveGame {
                         had_after_kan: false,
                     });
                 } else {
+                    st.flush_pending_dora();
                     push_meld(st, actor, ankan_meld, true)?;
                 }
             }

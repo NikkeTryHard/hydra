@@ -64,8 +64,26 @@ void launch_copy_indexed_pairs(
     u64 pair_seed_base = 0ULL,
     bool enable_per_seat_queues = false
 );
+void launch_enable_per_seat_queues(
+    const fast::DeviceBatch& batch,
+    const Tables& tables,
+    const RuleConfig& rules,
+    int dst_offset,
+    int count,
+    int pair_stride,
+    cudaStream_t stream
+);
 void launch_extract_v72_b2_wait_danger(
     const fast::DeviceBatch& batch,
+    const Tables& tables,
+    const RuleConfig& rules,
+    u64* d_wait_u64,
+    u64* d_danger_u64,
+    cudaStream_t stream
+);
+void launch_extract_v72_b2_wait_danger_state(
+    const State* states,
+    int games,
     const Tables& tables,
     const RuleConfig& rules,
     u64* d_wait_u64,
@@ -370,7 +388,8 @@ __global__ void lookahead_kernel(State* states, int games, Tables tables, Engine
                       source.round.deck,
                       source.round.seat_draw_cnt,
                       source.round.dealer,
-                      next_seat(source.current_player)
+                      next_seat(source.current_player),
+                      static_cast<int>(source.round.last_deck_ix)
                   )]
                 : source.round.deck[source.round.next_deck_ix];
             sh.haitei = (source.round.is_haitei || live_wall_is_empty(source)) ? 1 : 0;
@@ -2509,6 +2528,18 @@ void CudaBatch::encode_packet_v72_dense_async(
             cuda_detail::launch_packet_v72_priv_state(impl.states, impl.tables, pcfg, privv, s);
             check(cudaGetLastError(), "packet_v72_priv_state");
         }
+        if (views.b2_wait_u64 != nullptr || views.b2_danger_u64 != nullptr) {
+            cuda_detail::launch_extract_v72_b2_wait_danger_state(
+                impl.states,
+                n_act,
+                impl.tables,
+                impl.config.rules,
+                views.b2_wait_u64,
+                views.b2_danger_u64,
+                s
+            );
+            check(cudaGetLastError(), "extract_v72_b2_wait_danger_state");
+        }
     }
 }
 
@@ -2659,6 +2690,18 @@ void CudaBatch::upload_state_broadcast_async(
         );
         check(cudaGetLastError(), "upload_state_broadcast tile");
     }
+    if (impl.config.per_seat_draw_queues) {
+        cuda_detail::launch_enable_per_seat_queues(
+            impl.fast_batch,
+            impl.tables,
+            impl.config.rules,
+            0,
+            num_lanes,
+            0,
+            s
+        );
+        check(cudaGetLastError(), "upload_state_broadcast enable_per_seat_queues");
+    }
     impl.fast_valid = true;
     impl.fast_dirty = true;
 }
@@ -2718,6 +2761,18 @@ void CudaBatch::upload_states_async(const State* host_states, int num_lanes, voi
     impl.ensure_fast(s);
     fast::launch_pack_states(impl.states, impl.deals, impl.base_seed, impl.fast_batch, s);
     check(cudaGetLastError(), "upload_states pack");
+    if (impl.config.per_seat_draw_queues) {
+        cuda_detail::launch_enable_per_seat_queues(
+            impl.fast_batch,
+            impl.tables,
+            impl.config.rules,
+            0,
+            num_lanes,
+            0,
+            s
+        );
+        check(cudaGetLastError(), "upload_states enable_per_seat_queues");
+    }
     impl.fast_valid = true;
     impl.fast_dirty = true;
 }
@@ -2768,9 +2823,21 @@ void CudaBatch::tile_worlds_slice_from_async(
         src_offset,
         d_world_seeds,
         dst_seeds,
-        dst_impl.config.per_seat_draw_queues
+        false
     );
     check(cudaGetLastError(), "tile_worlds_for_actions_kernel");
+    if (dst_impl.config.per_seat_draw_queues) {
+        cuda_detail::launch_enable_per_seat_queues(
+            dst_impl.fast_batch,
+            dst_impl.tables,
+            dst_impl.config.rules,
+            0,
+            src_k * m_actions,
+            0,
+            s
+        );
+        check(cudaGetLastError(), "tile_worlds enable_per_seat_queues");
+    }
     dst_impl.fast_valid = true;
     dst_impl.fast_dirty = true;
 }
@@ -2814,9 +2881,21 @@ void CudaBatch::copy_indexed_pairs_from_async(
         s,
         dst_seeds,
         pair_seed_base,
-        dst_impl.config.per_seat_draw_queues
+        false
     );
     check(cudaGetLastError(), "copy_indexed_pairs_kernel");
+    if (dst_impl.config.per_seat_draw_queues) {
+        cuda_detail::launch_enable_per_seat_queues(
+            dst_impl.fast_batch,
+            dst_impl.tables,
+            dst_impl.config.rules,
+            dst_offset,
+            count,
+            dst_stride,
+            s
+        );
+        check(cudaGetLastError(), "copy_indexed_pairs enable_per_seat_queues");
+    }
     dst_impl.fast_valid = true;
     dst_impl.fast_dirty = true;
 }

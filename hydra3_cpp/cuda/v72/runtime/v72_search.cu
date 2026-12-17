@@ -1158,35 +1158,54 @@ __global__ void __launch_bounds__(128, 4) v72_search_inject_worlds_kernel(Inject
         int wait_live = 0;
         int opp_dora = 0;
         int ura_cnt = 0;
-        bool river_furiten = false;
+        bool opp_furiten = false;
         for (int f = 0; f < 34; ++f) {
             const int dm = static_cast<int>(
                 fmaxf(0.0F, __bfloat162float(a.tok_pub_96[f * kTokPubW + 7]) * 4.0F + 0.5F)
             );
-            opp_dora += static_cast<int>(ws.opp_hand[z][f]) * dm;
+            // Mirror packet_v72.cu:1799-1828: include opponent open-meld & closed-kan tiles
+            // (public col 47 + z = meld_cnt_seat[op][f] * 0.25) in opp_dora and ura_cnt.
+            const int meld_f = static_cast<int>(
+                fmaxf(0.0F, __bfloat162float(a.tok_pub_96[f * kTokPubW + 47 + z]) * 4.0F + 0.5F)
+            );
+            const int tot_f = static_cast<int>(ws.opp_hand[z][f]) + meld_f;
+            opp_dora += tot_f * dm;
             if (!a.privq_factorization_a) {
-                ura_cnt += static_cast<int>(ws.opp_hand[z][f]) * static_cast<int>(ws.ura_mult[f]);
+                ura_cnt += tot_f * static_cast<int>(ws.ura_mult[f]);
             }
             if (((cw >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
                 wait_live += static_cast<int>(ws.wall_bag[f]);
-                if (__bfloat162float(a.tok_pub_96[f * kTokPubW + 64 + z]) > 0.1F) {
-                    river_furiten = true;
+                // Mirror packet_v72.cu furiten = river (col 64+z) | permanent Riichi pass-furiten
+                // via genbutsu (col 28+6*z) | same-cycle pass-furiten (col 96+z).
+                const bool river_f = __bfloat162float(a.tok_pub_96[f * kTokPubW + 64 + z]) > 0.1F;
+                const bool genb_f =
+                    __bfloat162float(a.tok_pub_96[f * kTokPubW + 28 + z * 6]) > 0.5F;
+                const bool pass_f = __bfloat162float(a.tok_pub_96[f * kTokPubW + 96 + z]) > 0.5F;
+                if (river_f || genb_f || pass_f) {
+                    opp_furiten = true;
                 }
             }
         }
+        int red_cnt = __popc(static_cast<U32>(ws.opp_red_mask[z]) & 7U);
+        const Bf16* opp_row = a.tok_pub_96 + (35 + z) * kTokPubW;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (__bfloat162float(opp_row[68 + m * 6]) > 0.5F) {
+                ++red_cnt;
+            }
+        }
         int deal_in_nf = 0;
-        if (!river_furiten && cw != 0ULL) {
+        if (!opp_furiten && cw != 0ULL) {
             for (int f = 0; f < 34; ++f) {
                 if (((cw >> static_cast<U32>(f)) & 1ULL) != 0ULL) {
                     deal_in_nf += static_cast<int>(ws.hero_hand[f]);
                 }
             }
         }
-        ws.opp_furiten[z] = river_furiten ? 1U : 0U;
+        ws.opp_furiten[z] = opp_furiten ? 1U : 0U;
         ws.opp_sh[z] = static_cast<std::int8_t>(opp_sh);
         ws.opp_dora[z] = static_cast<std::uint8_t>(opp_dora);
-        ws.opp_red[z] =
-            static_cast<std::uint8_t>(__popc(static_cast<U32>(ws.opp_red_mask[z]) & 7U));
+        ws.opp_red[z] = static_cast<std::uint8_t>(red_cnt);
         ws.opp_ura[z] = static_cast<std::uint8_t>(ura_cnt);
         ws.opp_wait_live[z] = static_cast<std::uint16_t>(wait_live);
         ws.opp_deal_in_nf[z] = static_cast<std::uint8_t>(deal_in_nf);

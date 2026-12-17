@@ -308,6 +308,18 @@ def _supports_skip_compact(pool: Any) -> bool:
         return False
 
 
+def _supports_compute_aivat(pool: Any) -> bool:
+    fn = getattr(pool, "step_and_encode", None)
+    if fn is None:
+        return False
+    if "compute_aivat" in (getattr(fn, "__doc__", "") or ""):
+        return True
+    try:
+        return "compute_aivat" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def compact_partition_sizes(batch_size: int, p_min: float = 0.25) -> tuple[int, int]:
     """Compute 12-aligned `(B_maj, B_min)` host-partition capacities (`< 3e-7` overflow at `B >= 512`).
 
@@ -1013,6 +1025,7 @@ def evaluate_h2h_tpu(
     tail_batch_size: int | None = None,
     indep_dir_seeds: bool = True,
     max_steps: int = 4096,
+    enable_aivat: bool = False,
 ) -> dict[str, Any]:
     """Run exact duplicate-deal bidirectional H2H (num_quads_per_dir*4*2 games total).
 
@@ -1146,9 +1159,16 @@ def evaluate_h2h_tpu(
 
     sample_v0 = _get_views(cohorts[0])
     use_skip_compact = _supports_skip_compact(pool) and ("desc_bk" in sample_v0)
+    use_compute_aivat_kw = _supports_compute_aivat(pool)
+    step_extra_kw: dict[str, Any] = {}
+    if use_skip_compact:
+        step_extra_kw["skip_compact"] = True
+    if use_compute_aivat_kw:
+        step_extra_kw["compute_aivat"] = bool(enable_aivat)
 
     hero_calls = hero_call_opps = hero_riichis = hero_riichi_opps = hero_wins = hero_win_opps = 0
     total_kyokus = 0
+    hero_seat_kyokus = 0
     full_part_steps = 0
     tail_compact_steps = 0
     tail_overflow_steps = 0
@@ -1468,7 +1488,7 @@ def evaluate_h2h_tpu(
 
     def _finish_step_slot(s: int) -> None:
         nonlocal hero_call_opps, hero_calls, hero_riichi_opps, hero_riichis
-        nonlocal hero_win_opps, hero_wins, total_kyokus
+        nonlocal hero_win_opps, hero_wins, total_kyokus, hero_seat_kyokus
         pend = slot_pending[s]
         if pend is None:
             return
@@ -1541,8 +1561,8 @@ def evaluate_h2h_tpu(
                     aidx = np.flatnonzero(alive)
                     acts[aidx] = act_ids[offs[aidx] + ch_local[aidx]].astype(np.int32)
 
-        if use_skip_compact:
-            pool.step_and_encode(c, acts, False, False, skip_compact=True)
+        if step_extra_kw:
+            pool.step_and_encode(c, acts, False, False, **step_extra_kw)
         else:
             pool.step_and_encode(c, acts, False, False)
         vn = _get_views(c)
@@ -1566,7 +1586,9 @@ def evaluate_h2h_tpu(
                 hero_riichis += int(np.sum(vn["step_riichi_ch"][h_alive]))
                 hero_win_opps += int(np.sum(vn["step_win_legal"][h_alive]))
                 hero_wins += int(np.sum(vn["step_win_chosen"][h_alive]))
-        total_kyokus += int(vn["kyoku_done"].sum())
+        alive_kd = int(vn["kyoku_done"][~done_mask].sum())
+        total_kyokus += alive_kd
+        hero_seat_kyokus += (1 if direction == 0 else 3) * alive_kd
 
         td = vn["term_done"]
         if td.any():
@@ -1810,9 +1832,12 @@ def evaluate_h2h_tpu(
         "mean_rank_p05": mr_p05,
         "mean_rank_p95": mr_p95,
         "rank_rates": [float(rank_rates_net[r]) for r in range(4)],
-        "call_rate": float(hero_calls) / float(max(hero_call_opps, 1)),
-        "riichi_rate": float(hero_riichis) / float(max(hero_riichi_opps, 1)),
-        "win_chosen_rate": float(hero_wins) / float(max(hero_win_opps, 1)),
+        "call_rate": float(hero_calls) / float(max(hero_seat_kyokus, 1)),
+        "riichi_rate": float(hero_riichis) / float(max(hero_seat_kyokus, 1)),
+        "call_opp_rate": float(hero_calls) / float(max(hero_call_opps, 1)),
+        "riichi_opp_rate": float(hero_riichis) / float(max(hero_riichi_opps, 1)),
+        "win_take_ratio": float(hero_wins) / float(max(hero_win_opps, 1)),
+        "hero_kyokus": int(hero_seat_kyokus),
         "full_partition_steps": int(full_part_steps),
         "tail_compact_steps": int(tail_compact_steps),
         "tail_overflow_steps": int(tail_overflow_steps),

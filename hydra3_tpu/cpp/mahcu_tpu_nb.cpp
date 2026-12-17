@@ -5,10 +5,32 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
 
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "ext_eval_pool_tpu.hpp"
 #include "mahcu_tpu_pool.hpp"
 
 namespace nb = nanobind;
+using hydra3::tpu_ext::compute_eps_flat_layout;
+using hydra3::tpu_ext::Eps2DLayout;
+using hydra3::tpu_ext::Eps2DPack;
+using hydra3::tpu_ext::EpsFlatLayout;
+using hydra3::tpu_ext::EpsFlatPack;
+using hydra3::tpu_ext::EpsFlatSlice;
+using hydra3::tpu_ext::EpsilonBatchBuffers;
+using hydra3::tpu_ext::EpsilonSingleRow;
+using hydra3::tpu_ext::ExtCohort;
+using hydra3::tpu_ext::ExtEvalPool;
+using hydra3::tpu_ext::ExtHarvestResult;
+using hydra3::tpu_ext::ExtOppKind;
+using hydra3::tpu_ext::ExtParityHelper;
 using hydra3::tpu_host::CohortBuffers;
 using hydra3::tpu_host::compute_flat_part_layout;
 using hydra3::tpu_host::compute_flat_raw_k_layout;
@@ -23,8 +45,18 @@ using hydra3::tpu_host::SliceU32;
 namespace {
 
 template <typename T, std::size_t N>
-nb::ndarray<nb::numpy, T> view_nd(T* ptr, const std::size_t (&shape)[N], nb::object owner) {
-    return nb::ndarray<nb::numpy, T>(ptr, N, shape, std::move(owner));
+nb::ndarray<nb::numpy, T> view_nd(
+    const hydra3::tpu_host::AlignedSlab<T>& slab,
+    const std::size_t (&shape)[N]
+) {
+    if (!slab.owner) {
+        return nb::ndarray<nb::numpy, T>(slab.ptr, N, shape);
+    }
+    auto* holder = new std::shared_ptr<void>(slab.owner);
+    nb::capsule owner(holder, [](void* p) noexcept {
+        delete static_cast<std::shared_ptr<void>*>(p);
+    });
+    return nb::ndarray<nb::numpy, T>(slab.ptr, N, shape, std::move(owner));
 }
 
 inline const std::uint8_t* require_u8_mask(
@@ -57,36 +89,94 @@ inline int parse_optional_tri_bool(const nb::object& obj, const char* name) {
     throw std::invalid_argument(std::string(name) + " must be bool or None");
 }
 
-nb::dict imag_deal_batch_to_dict(const ImagDealBatch& ib, nb::object owner) {
+nb::dict imag_deal_batch_to_dict(const ImagDealBatch& ib) {
     const std::size_t N = static_cast<std::size_t>(ib.n_imag);
     nb::dict d;
     d["n_imag"] = nb::int_(ib.n_imag);
     d["n_kyoku"] = nb::int_(ib.n_kyoku);
     d["imag_deal_m"] = nb::int_(ib.imag_deal_m);
     d["include_real"] = nb::bool_(ib.include_real);
-    d["cohort_ids"] = view_nd(ib.cohort_ids.ptr, {N}, owner);
-    d["tick_ids"] = view_nd(ib.tick_ids.ptr, {N}, owner);
-    d["game_ids"] = view_nd(ib.game_ids.ptr, {N}, owner);
-    d["seat_ids"] = view_nd(ib.seat_ids.ptr, {N}, owner);
-    d["draw_idx"] = view_nd(ib.draw_idx.ptr, {N}, owner);
+    d["cohort_ids"] = view_nd(ib.cohort_ids, {N});
+    d["tick_ids"] = view_nd(ib.tick_ids, {N});
+    d["game_ids"] = view_nd(ib.game_ids, {N});
+    d["seat_ids"] = view_nd(ib.seat_ids, {N});
+    d["draw_idx"] = view_nd(ib.draw_idx, {N});
     d["tok_pub_u16"] = view_nd(
-        ib.tok_pub_u16.ptr,
-        {N, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)},
-        owner
+        ib.tok_pub_u16,
+        {N, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
     );
-    d["tok_pub_pad128_u16"] = view_nd(ib.tok_pub_pad128_u16.ptr, {N, 39U, 128U}, owner);
+    d["tok_pub_pad128_u16"] = view_nd(ib.tok_pub_pad128_u16, {N, 39U, 128U});
     d["priv_extra_u16"] = view_nd(
-        ib.priv_extra_u16.ptr,
-        {N, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)},
-        owner
+        ib.priv_extra_u16,
+        {N, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)}
     );
-    d["events_u32"] = view_nd(ib.events_u32.ptr, {N, 72U}, owner);
-    d["event_lens"] = view_nd(ib.event_lens.ptr, {N}, owner);
+    d["events_u32"] = view_nd(ib.events_u32, {N, 72U});
+    d["event_lens"] = view_nd(ib.event_lens, {N});
     return d;
 }
 
 inline nb::tuple slice_tuple(SliceU32 s) {
     return nb::make_tuple(nb::int_(s.start), nb::int_(s.end));
+}
+
+inline nb::tuple eps_slice_tuple(EpsFlatSlice s) {
+    return nb::make_tuple(nb::int_(s.start), nb::int_(s.end));
+}
+
+nb::dict eps_flat_slices_py(int bsz, int max_ev, int max_tr, int max_act, bool rel_attr_only) {
+    const EpsFlatLayout L = compute_eps_flat_layout(bsz, max_ev, max_tr, max_act, rel_attr_only);
+    nb::dict d;
+    d["round_cat"] = eps_slice_tuple(L.round_cat);
+    d["seat_cat"] = eps_slice_tuple(L.seat_cat);
+    d["tile_cat"] = eps_slice_tuple(L.tile_cat);
+    d["event_cat"] = eps_slice_tuple(L.event_cat);
+    d["n_events"] = eps_slice_tuple(L.n_events);
+    d["trans_cat"] = eps_slice_tuple(L.trans_cat);
+    d["trans_code"] = eps_slice_tuple(L.trans_code);
+    d["n_trans"] = eps_slice_tuple(L.n_trans);
+    d["action_col"] = eps_slice_tuple(L.action_col);
+    d["n_actions"] = eps_slice_tuple(L.n_actions);
+    d["total_i32"] = nb::int_(L.total_i32);
+
+    d["round_scalar"] = eps_slice_tuple(L.round_scalar);
+    d["seat_scalar"] = eps_slice_tuple(L.seat_scalar);
+    d["event_scalar"] = eps_slice_tuple(L.event_scalar);
+    d["trans_scalar"] = eps_slice_tuple(L.trans_scalar);
+    d["discard_exact"] = eps_slice_tuple(L.discard_exact);
+    d["action_exact"] = eps_slice_tuple(L.action_exact);
+    d["prior"] = eps_slice_tuple(L.prior);
+    d["total_f32"] = nb::int_(L.total_f32);
+
+    d[rel_attr_only ? "rel_attr" : "rel_codes"] = eps_slice_tuple(L.rel);
+    d["total_i16"] = nb::int_(L.total_i16);
+    return d;
+}
+
+nb::dict eps_flat_pack_to_dict(const EpsFlatPack& fp) {
+    const EpsFlatLayout& L = fp.layout;
+    nb::dict d;
+    d["flat_i32"] = view_nd(fp.flat_i32, {L.total_i32});
+    d["flat_f32"] = view_nd(fp.flat_f32, {L.total_f32});
+    d["flat_i16"] = view_nd(fp.flat_i16, {L.total_i16});
+    d["bsz"] = nb::int_(L.bsz);
+    d["max_ev"] = nb::int_(L.max_ev);
+    d["max_tr"] = nb::int_(L.max_tr);
+    d["max_act"] = nb::int_(L.max_act);
+    d["rel_attr_only"] = nb::bool_(L.rel_attr_only);
+    return d;
+}
+
+nb::dict eps_2d_pack_to_dict(const Eps2DPack& p2d) {
+    const Eps2DLayout& L = p2d.layout;
+    nb::dict d;
+    d["eps_i32_2d"] = view_nd(p2d.i32_2d, {static_cast<std::size_t>(L.total_i32_rows), 256U});
+    d["eps_f32_2d"] = view_nd(p2d.f32_2d, {static_cast<std::size_t>(L.total_f32_rows), 256U});
+    d["eps_i16_2d"] = view_nd(p2d.i16_2d, {static_cast<std::size_t>(L.total_i16_rows), 256U});
+    d["bsz"] = nb::int_(L.bsz);
+    d["max_ev"] = nb::int_(L.max_ev);
+    d["max_tr"] = nb::int_(L.max_tr);
+    d["max_act"] = nb::int_(L.max_act);
+    return d;
 }
 
 nb::dict flat_part_slices_py(int b_maj, int b_min) {
@@ -120,72 +210,72 @@ nb::dict flat_raw_k_slices_py(int k_steps, int bc) {
     return d;
 }
 
-nb::dict get_cohort_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
+nb::dict get_cohort_views(MahCuTpuPool& pool, int cohort) {
     CohortBuffers& bf = pool.buffers(cohort);
     const std::size_t B = static_cast<std::size_t>(bf.batch);
     const std::size_t M = static_cast<std::size_t>(bf.max_tc);
     nb::dict d;
     d["tok_pub_u16"] = view_nd(
-        bf.tok_pub.ptr,
-        {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)},
-        self_obj
+        bf.tok_pub,
+        {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
     );
-    d["tok_pub_pad128_u16"] = view_nd(bf.tok_pub_pad128.ptr, {B, 39U, 128U}, self_obj);
+    d["tok_pub_pad128_u16"] = view_nd(bf.tok_pub_pad128, {B, 39U, 128U});
     d["priv_extra_u16"] = view_nd(
-        bf.priv_extra.ptr,
-        {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)},
-        self_obj
+        bf.priv_extra,
+        {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)}
     );
-    d["events_u32"] = view_nd(bf.events_u32.ptr, {B, 72U}, self_obj);
-    d["event_lens"] = view_nd(bf.event_lens.ptr, {B}, self_obj);
-    d["desc_compact"] = view_nd(bf.desc_compact.ptr, {M, 16U}, self_obj);
-    d["desc_bk"] = view_nd(bf.desc_bk.ptr, {B, 32U, 16U}, self_obj);
-    d["cand_action_id_bk"] = view_nd(bf.cand_action_id_bk.ptr, {B, 32U}, self_obj);
-    d["cand_game_id"] = view_nd(bf.cand_game_id.ptr, {M}, self_obj);
-    d["cand_action_id"] = view_nd(bf.cand_action_id.ptr, {M}, self_obj);
-    d["cand_offsets"] = view_nd(bf.cand_offsets.ptr, {B}, self_obj);
-    d["legal_counts"] = view_nd(bf.legal_counts.ptr, {B}, self_obj);
-    d["b1_cd1_u8"] = view_nd(bf.b1_cd1_u8.ptr, {B, 4U, 37U}, self_obj);
-    d["b2_wait_u64"] = view_nd(bf.b2_wait_u64.ptr, {B, 3U}, self_obj);
-    d["b2_danger_u64"] = view_nd(bf.b2_danger_u64.ptr, {B, 3U}, self_obj);
-    d["actor_seat"] = view_nd(bf.actor_seat.ptr, {B}, self_obj);
-    d["prev_actor_seat"] = view_nd(bf.prev_actor_seat.ptr, {B}, self_obj);
-    d["term_done"] = view_nd(bf.term_done.ptr, {B}, self_obj);
-    d["kyoku_done"] = view_nd(bf.kyoku_done.ptr, {B}, self_obj);
-    d["term_rank4"] = view_nd(bf.term_rank4.ptr, {B, 4U}, self_obj);
-    d["ds4_pts"] = view_nd(bf.ds4_pts.ptr, {B, 4U}, self_obj);
-    d["scores4"] = view_nd(bf.scores4.ptr, {B, 4U}, self_obj);
-    d["game_wall_seed"] = view_nd(bf.game_wall_seed.ptr, {B}, self_obj);
-    d["quad_gen"] = view_nd(bf.quad_gen.ptr, {B}, self_obj);
-    d["round_key"] = view_nd(bf.round_key.ptr, {B}, self_obj);
-    d["round_dealer"] = view_nd(bf.round_dealer.ptr, {B}, self_obj);
-    d["init_dealer"] = view_nd(bf.init_dealer.ptr, {B}, self_obj);
-    d["kyotaku"] = view_nd(bf.kyotaku.ptr, {B}, self_obj);
-    d["step_call_opp"] = view_nd(bf.step_call_opp.ptr, {B}, self_obj);
-    d["step_call_chosen"] = view_nd(bf.step_call_chosen.ptr, {B}, self_obj);
-    d["step_riichi_opp"] = view_nd(bf.step_riichi_opp.ptr, {B}, self_obj);
-    d["step_riichi_ch"] = view_nd(bf.step_riichi_ch.ptr, {B}, self_obj);
-    d["step_win_legal"] = view_nd(bf.step_win_legal.ptr, {B}, self_obj);
-    d["step_win_chosen"] = view_nd(bf.step_win_chosen.ptr, {B}, self_obj);
-    d["step_ron"] = view_nd(bf.step_ron.ptr, {B}, self_obj);
-    d["step_tsumo"] = view_nd(bf.step_tsumo.ptr, {B}, self_obj);
-    d["is_terminated"] = view_nd(bf.is_terminated.ptr, {B}, self_obj);
-    d["fork_frozen"] = view_nd(bf.fork_frozen.ptr, {B}, self_obj);
-    d["call_opp_u8"] = view_nd(bf.call_opp_u8.ptr, {B}, self_obj);
-    d["riichi_opp_u8"] = view_nd(bf.riichi_opp_u8.ptr, {B}, self_obj);
-    d["win_opp_u8"] = view_nd(bf.win_opp_u8.ptr, {B}, self_obj);
-    d["step_stats_u32"] = view_nd(bf.step_stats_u32.ptr, {10U}, self_obj);
+    d["events_u32"] = view_nd(bf.events_u32, {B, 72U});
+    d["event_lens"] = view_nd(bf.event_lens, {B});
+    d["desc_compact"] = view_nd(bf.desc_compact, {M, 16U});
+    d["desc_bk"] = view_nd(bf.desc_bk, {B, 32U, 16U});
+    d["cand_action_id_bk"] = view_nd(bf.cand_action_id_bk, {B, 32U});
+    d["cand_game_id"] = view_nd(bf.cand_game_id, {M});
+    d["cand_action_id"] = view_nd(bf.cand_action_id, {M});
+    d["cand_offsets"] = view_nd(bf.cand_offsets, {B});
+    d["legal_counts"] = view_nd(bf.legal_counts, {B});
+    d["b1_cd1_u8"] = view_nd(bf.b1_cd1_u8, {B, 4U, 37U});
+    d["b2_wait_u64"] = view_nd(bf.b2_wait_u64, {B, 3U});
+    d["b2_danger_u64"] = view_nd(bf.b2_danger_u64, {B, 3U});
+    d["actor_seat"] = view_nd(bf.actor_seat, {B});
+    d["prev_actor_seat"] = view_nd(bf.prev_actor_seat, {B});
+    d["term_done"] = view_nd(bf.term_done, {B});
+    d["kyoku_done"] = view_nd(bf.kyoku_done, {B});
+    d["term_rank4"] = view_nd(bf.term_rank4, {B, 4U});
+    d["ds4_pts"] = view_nd(bf.ds4_pts, {B, 4U});
+    d["scores4"] = view_nd(bf.scores4, {B, 4U});
+    d["game_wall_seed"] = view_nd(bf.game_wall_seed, {B});
+    d["quad_gen"] = view_nd(bf.quad_gen, {B});
+    d["round_key"] = view_nd(bf.round_key, {B});
+    d["round_dealer"] = view_nd(bf.round_dealer, {B});
+    d["init_dealer"] = view_nd(bf.init_dealer, {B});
+    d["kyotaku"] = view_nd(bf.kyotaku, {B});
+    d["step_call_opp"] = view_nd(bf.step_call_opp, {B});
+    d["step_call_chosen"] = view_nd(bf.step_call_chosen, {B});
+    d["step_riichi_opp"] = view_nd(bf.step_riichi_opp, {B});
+    d["step_riichi_ch"] = view_nd(bf.step_riichi_ch, {B});
+    d["step_win_legal"] = view_nd(bf.step_win_legal, {B});
+    d["step_win_chosen"] = view_nd(bf.step_win_chosen, {B});
+    d["step_ron"] = view_nd(bf.step_ron, {B});
+    d["step_tsumo"] = view_nd(bf.step_tsumo, {B});
+    d["is_terminated"] = view_nd(bf.is_terminated, {B});
+    d["fork_frozen"] = view_nd(bf.fork_frozen, {B});
+    d["call_opp_u8"] = view_nd(bf.call_opp_u8, {B});
+    d["riichi_opp_u8"] = view_nd(bf.riichi_opp_u8, {B});
+    d["win_opp_u8"] = view_nd(bf.win_opp_u8, {B});
+    d["tv_weight_f32"] = view_nd(bf.tv_weight_f32, {B});
+    d["raw1_u32"] = view_nd(bf.raw1_u32, {bf.raw1_layout.total_words});
+    d["step_stats_u32"] = view_nd(bf.step_stats_u32, {10U});
     if (bf.aivat_step_delta.ptr != nullptr) {
         const std::size_t C20 = static_cast<std::size_t>(mahcu::kAivatChannels);
-        d["aivat_step_delta"] = view_nd(bf.aivat_step_delta.ptr, {B, 4U, C20}, self_obj);
-        d["aivat_kyoku_ch20"] = view_nd(bf.aivat_kyoku_ch20.ptr, {B, 4U, C20}, self_obj);
+        d["aivat_step_delta"] = view_nd(bf.aivat_step_delta, {B, 4U, C20});
+        d["aivat_kyoku_ch20"] = view_nd(bf.aivat_kyoku_ch20, {B, 4U, C20});
     }
     d["actual_tc"] = nb::int_(bf.actual_tc);
     d["overflow_count"] = nb::int_(bf.overflow_count);
     return d;
 }
 
-nb::dict get_partition_views(nb::object self_obj, MahCuTpuPool& pool, int cohort) {
+nb::dict get_partition_views(MahCuTpuPool& pool, int cohort) {
     CohortBuffers& bf = pool.buffers(cohort);
     auto& pt = bf.part;
     const std::size_t B = static_cast<std::size_t>(bf.batch);
@@ -193,36 +283,628 @@ nb::dict get_partition_views(nb::object self_obj, MahCuTpuPool& pool, int cohort
     const std::size_t BN = static_cast<std::size_t>(pt.b_min);
     nb::dict d;
     d["maj_tok_u16"] = view_nd(
-        pt.maj_tok_u16.ptr,
-        {BM, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)},
-        self_obj
+        pt.maj_tok_u16,
+        {BM, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
     );
-    d["maj_tok_pad128_u16"] = view_nd(pt.maj_tok_pad128_u16.ptr, {BM, 39U, 128U}, self_obj);
-    d["maj_events_u32"] = view_nd(pt.maj_events_u32.ptr, {BM, 72U}, self_obj);
-    d["maj_event_lens"] = view_nd(pt.maj_event_lens.ptr, {BM}, self_obj);
-    d["maj_desc_bk"] = view_nd(pt.maj_desc_bk.ptr, {BM, 32U, 16U}, self_obj);
-    d["maj_legal_counts"] = view_nd(pt.maj_legal_counts.ptr, {BM}, self_obj);
-    d["maj_cand_offsets"] = view_nd(pt.maj_cand_offsets.ptr, {BM}, self_obj);
-    d["maj_idx"] = view_nd(pt.maj_idx.ptr, {BM}, self_obj);
+    d["maj_tok_pad128_u16"] = view_nd(pt.maj_tok_pad128_u16, {BM, 39U, 128U});
+    d["maj_events_u32"] = view_nd(pt.maj_events_u32, {BM, 72U});
+    d["maj_event_lens"] = view_nd(pt.maj_event_lens, {BM});
+    d["maj_desc_bk"] = view_nd(pt.maj_desc_bk, {BM, 32U, 16U});
+    d["maj_legal_counts"] = view_nd(pt.maj_legal_counts, {BM});
+    d["maj_cand_offsets"] = view_nd(pt.maj_cand_offsets, {BM});
+    d["maj_idx"] = view_nd(pt.maj_idx, {BM});
 
     d["min_tok_u16"] = view_nd(
-        pt.min_tok_u16.ptr,
-        {BN, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)},
-        self_obj
+        pt.min_tok_u16,
+        {BN, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
     );
-    d["min_tok_pad128_u16"] = view_nd(pt.min_tok_pad128_u16.ptr, {BN, 39U, 128U}, self_obj);
-    d["min_events_u32"] = view_nd(pt.min_events_u32.ptr, {BN, 72U}, self_obj);
-    d["min_event_lens"] = view_nd(pt.min_event_lens.ptr, {BN}, self_obj);
-    d["min_desc_bk"] = view_nd(pt.min_desc_bk.ptr, {BN, 32U, 16U}, self_obj);
-    d["min_legal_counts"] = view_nd(pt.min_legal_counts.ptr, {BN}, self_obj);
-    d["min_cand_offsets"] = view_nd(pt.min_cand_offsets.ptr, {BN}, self_obj);
-    d["min_idx"] = view_nd(pt.min_idx.ptr, {BN}, self_obj);
+    d["min_tok_pad128_u16"] = view_nd(pt.min_tok_pad128_u16, {BN, 39U, 128U});
+    d["min_events_u32"] = view_nd(pt.min_events_u32, {BN, 72U});
+    d["min_event_lens"] = view_nd(pt.min_event_lens, {BN});
+    d["min_desc_bk"] = view_nd(pt.min_desc_bk, {BN, 32U, 16U});
+    d["min_legal_counts"] = view_nd(pt.min_legal_counts, {BN});
+    d["min_cand_offsets"] = view_nd(pt.min_cand_offsets, {BN});
+    d["min_idx"] = view_nd(pt.min_idx, {BN});
 
-    d["inv_slot"] = view_nd(pt.inv_slot.ptr, {B}, self_obj);
-    d["use_minor_u8"] = view_nd(pt.use_minor_u8.ptr, {B}, self_obj);
+    d["inv_slot"] = view_nd(pt.inv_slot, {B});
+    d["use_minor_u8"] = view_nd(pt.use_minor_u8, {B});
     d["n_maj"] = nb::int_(pt.n_maj);
     d["n_min"] = nb::int_(pt.n_min);
     d["fits"] = nb::bool_(pt.fits);
+    return d;
+}
+
+template <typename T, std::size_t N>
+nb::ndarray<nb::numpy, T> view_shared_nd(
+    T* ptr,
+    const std::shared_ptr<void>& owner_sp,
+    const std::size_t (&shape)[N]
+) {
+    if (!owner_sp) {
+        return nb::ndarray<nb::numpy, T>(ptr, N, shape);
+    }
+    auto* holder = new std::shared_ptr<void>(owner_sp);
+    nb::capsule owner(holder, [](void* p) noexcept {
+        delete static_cast<std::shared_ptr<void>*>(p);
+    });
+    return nb::ndarray<nb::numpy, T>(ptr, N, shape, std::move(owner));
+}
+
+template <typename T, std::size_t N>
+nb::ndarray<nb::numpy, T> copy_ptr_nd(
+    const T* src,
+    std::size_t n_elems,
+    const std::size_t (&shape)[N]
+) {
+    auto* data = new T[std::max<std::size_t>(1U, n_elems)]{};
+    if (n_elems > 0U && src != nullptr) {
+        std::memcpy(data, src, n_elems * sizeof(T));
+    }
+    nb::capsule owner(data, [](void* p) noexcept {
+        delete[] static_cast<T*>(p);
+    });
+    return nb::ndarray<nb::numpy, T>(data, N, shape, std::move(owner));
+}
+
+nb::ndarray<nb::numpy, std::int32_t> select_tv_capture_py(
+    const MahCuTpuPool& pool,
+    int cohort,
+    float c_tv,
+    float p_calib,
+    int crn_group,
+    int total_lanes,
+    std::uint64_t step_seed,
+    const nb::object& hero_mask_obj
+) {
+    const std::uint8_t* hm_ptr = nullptr;
+    nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> hm_arr;
+    if (!hero_mask_obj.is_none()) {
+        hm_arr = nb::cast<nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu>>(hero_mask_obj);
+        hm_ptr = require_u8_mask(hm_arr, pool.batch_per_cohort(), "hero_mask");
+    }
+    const std::vector<std::int32_t> sel =
+        pool.select_tv_capture(cohort, c_tv, p_calib, crn_group, total_lanes, step_seed, hm_ptr);
+    const std::size_t n = sel.size();
+    return copy_ptr_nd(sel.data(), n, {n});
+}
+
+std::vector<int> parse_bucket_seq(const nb::object& obj, const char* name) {
+    if (obj.is_none()) {
+        return {};
+    }
+    std::vector<int> out;
+    try {
+        for (nb::handle item : obj) {
+            out.push_back(nb::cast<int>(item));
+        }
+    } catch (const nb::cast_error&) {
+        throw std::invalid_argument(std::string(name) + " must be a sequence of ints");
+    }
+    return out;
+}
+
+struct OptionalInt32Arg {
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> hold;
+    std::vector<std::int32_t> owned;
+    const std::int32_t* ptr = nullptr;
+    int len = 0;
+
+    void parse(const nb::object& obj, const char* name) {
+        if (obj.is_none()) {
+            return;
+        }
+        hold = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+        if (hold.ndim() != 1U) {
+            throw std::invalid_argument(std::string(name) + " must be a 1D contiguous CPU array");
+        }
+        len = static_cast<int>(hold.shape(0));
+        const auto dt = hold.dtype();
+        if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 32U) {
+            ptr = static_cast<const std::int32_t*>(hold.data());
+            return;
+        }
+        owned.resize(static_cast<std::size_t>(std::max(0, len)));
+        if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 64U) {
+            const auto* src = static_cast<const std::int64_t*>(hold.data());
+            for (int i = 0; i < len; ++i) {
+                owned[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(src[i]);
+            }
+        } else if (
+            dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) && dt.bits == 32U
+        ) {
+            const auto* src = static_cast<const std::uint32_t*>(hold.data());
+            for (int i = 0; i < len; ++i) {
+                owned[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(src[i]);
+            }
+        } else {
+            throw std::invalid_argument(std::string(name) + " must have int32/int64/uint32 dtype");
+        }
+        ptr = owned.data();
+    }
+};
+
+struct OptionalMortalArg {
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> hold;
+    std::vector<std::int32_t> owned_act;
+    const std::int32_t* act_ptr = nullptr;
+    const float* q_ptr = nullptr;
+    int len = 0;
+
+    void parse(const nb::object& obj, const char* name) {
+        if (obj.is_none()) {
+            return;
+        }
+        hold = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+        const auto dt = hold.dtype();
+        if (hold.ndim() == 2U) {
+            if (static_cast<int>(hold.shape(1)) != hydra3::tpu_ext::kMortalActSpace ||
+                dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Float) ||
+                dt.bits != 32U) {
+                throw std::invalid_argument(
+                    std::string(name) + " 2D input must be float32[B, 46] Q-values"
+                );
+            }
+            len = static_cast<int>(hold.shape(0));
+            q_ptr = static_cast<const float*>(hold.data());
+            return;
+        }
+        if (hold.ndim() != 1U) {
+            throw std::invalid_argument(
+                std::string(name) + " must be 1D int32[B] act46 or 2D float32[B, 46] q46"
+            );
+        }
+        len = static_cast<int>(hold.shape(0));
+        if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 32U) {
+            act_ptr = static_cast<const std::int32_t*>(hold.data());
+            return;
+        }
+        owned_act.resize(static_cast<std::size_t>(std::max(0, len)));
+        if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 64U) {
+            const auto* src = static_cast<const std::int64_t*>(hold.data());
+            for (int i = 0; i < len; ++i) {
+                owned_act[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(src[i]);
+            }
+        } else if (
+            dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) && dt.bits == 32U
+        ) {
+            const auto* src = static_cast<const std::uint32_t*>(hold.data());
+            for (int i = 0; i < len; ++i) {
+                owned_act[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(src[i]);
+            }
+        } else {
+            throw std::invalid_argument(
+                std::string(name) + " 1D input must have int32/int64/uint32 dtype"
+            );
+        }
+        act_ptr = owned_act.data();
+    }
+};
+
+nb::dict eps_batch_buf_to_dict(const std::shared_ptr<EpsilonBatchBuffers>& eb_ptr, std::size_t bo) {
+    const std::shared_ptr<void> owner_sp = std::static_pointer_cast<void>(eb_ptr);
+    EpsilonBatchBuffers& eb = *eb_ptr;
+    const auto e_max = static_cast<std::size_t>(eb.max_ev);
+    const auto s_len = static_cast<std::size_t>(eb.seq_len());
+    const auto t_max = static_cast<std::size_t>(eb.max_tr);
+    const auto a_max = static_cast<std::size_t>(eb.max_act);
+
+    nb::dict ob;
+    ob["round_cat"] = view_shared_nd(
+        eb.round_cat.data(),
+        owner_sp,
+        {bo, static_cast<std::size_t>(hydra3::tpu_ext::kEpsRoundCatW)}
+    );
+    ob["round_scalar"] = view_shared_nd(eb.round_scalar.data(), owner_sp, {bo, 1U});
+    ob["seat_cat"] = view_shared_nd(
+        eb.seat_cat.data(),
+        owner_sp,
+        {bo, 4U, static_cast<std::size_t>(hydra3::tpu_ext::kEpsSeatCatW)}
+    );
+    ob["seat_scalar"] = view_shared_nd(
+        eb.seat_scalar.data(),
+        owner_sp,
+        {bo, 4U, static_cast<std::size_t>(hydra3::tpu_ext::kEpsSeatScalarW)}
+    );
+    ob["tile_cat"] = view_shared_nd(
+        eb.tile_cat.data(),
+        owner_sp,
+        {bo, 34U, static_cast<std::size_t>(hydra3::tpu_ext::kEpsTileCatW)}
+    );
+    ob["event_cat"] = view_shared_nd(
+        eb.event_cat.data(),
+        owner_sp,
+        {bo, e_max, static_cast<std::size_t>(hydra3::tpu_ext::kEpsEventCatW)}
+    );
+    ob["event_scalar"] = view_shared_nd(eb.event_scalar.data(), owner_sp, {bo, e_max, 1U});
+    if (eb.rel_attr_only) {
+        ob["rel_attr"] = view_shared_nd(
+            eb.rel_attr.data(),
+            owner_sp,
+            {bo, s_len, static_cast<std::size_t>(hydra3::tpu_ext::kEpsRelAttrW)}
+        );
+    } else {
+        ob["rel_codes"] = view_shared_nd(eb.rel_codes.data(), owner_sp, {bo, s_len, s_len, 2U});
+    }
+    ob["n_events"] = view_shared_nd(eb.n_events.data(), owner_sp, {bo});
+    ob["trans_cat"] = view_shared_nd(
+        eb.trans_cat.data(),
+        owner_sp,
+        {bo, t_max, static_cast<std::size_t>(hydra3::tpu_ext::kEpsTransCatW)}
+    );
+    ob["trans_scalar"] = view_shared_nd(
+        eb.trans_scalar.data(),
+        owner_sp,
+        {bo, t_max, static_cast<std::size_t>(hydra3::tpu_ext::kEpsTransScalarW)}
+    );
+    ob["trans_code"] = view_shared_nd(
+        eb.trans_code.data(),
+        owner_sp,
+        {bo, t_max, static_cast<std::size_t>(hydra3::tpu_ext::kEpsFixed)}
+    );
+    ob["discard_exact"] = view_shared_nd(
+        eb.discard_exact.data(),
+        owner_sp,
+        {bo, t_max, static_cast<std::size_t>(hydra3::tpu_ext::kEpsDiscardExactW)}
+    );
+    ob["n_trans"] = view_shared_nd(eb.n_trans.data(), owner_sp, {bo});
+    ob["action_col"] = view_shared_nd(
+        eb.action_col.data(),
+        owner_sp,
+        {bo, a_max, static_cast<std::size_t>(hydra3::tpu_ext::kEpsActionColW)}
+    );
+    ob["action_exact"] = view_shared_nd(
+        eb.action_exact.data(),
+        owner_sp,
+        {bo, a_max, static_cast<std::size_t>(hydra3::tpu_ext::kEpsActionExactW)}
+    );
+    ob["prior"] = view_shared_nd(eb.prior.data(), owner_sp, {bo, a_max});
+    ob["n_actions"] = view_shared_nd(eb.n_actions.data(), owner_sp, {bo});
+    return ob;
+}
+
+nb::dict ext_cohort_prep_to_dict(const ExtEvalPool& pool, int cohort_idx) {
+    const ExtCohort& coh = pool.cohort(cohort_idx);
+    nb::dict d;
+    d["cohort_done"] = nb::bool_(coh.cohort_done);
+    d["n_hero"] = nb::int_(coh.n_hero);
+    d["n_opp"] = nb::int_(coh.n_opp);
+    d["b_hero"] = nb::int_(coh.b_hero);
+    d["b_opp"] = nb::int_(coh.b_opp);
+    d["n_alive"] = nb::int_(coh.n_alive);
+    d["n_quick_bypass"] = nb::int_(coh.n_quick_bypass);
+
+    if (coh.n_hero > 0 && coh.b_hero > 0) {
+        const auto bh = static_cast<std::size_t>(coh.b_hero);
+        d["hero_tok_pad128_u16"] = view_nd(coh.hero_tok_pad128, {bh, 39U, 128U});
+        d["hero_events_u32"] = view_nd(coh.hero_events_u32, {bh, 72U});
+        d["hero_event_lens"] = view_nd(coh.hero_event_lens, {bh});
+        d["hero_desc_bk"] = view_nd(coh.hero_desc_bk, {bh, 32U, 16U});
+        d["hero_legal_counts"] = view_nd(coh.hero_legal_counts, {bh});
+    }
+
+    if (coh.n_opp > 0 && coh.b_opp > 0) {
+        const auto bo = static_cast<std::size_t>(coh.b_opp);
+        const ExtOppKind ok = pool.opp_kind();
+        if (ok == ExtOppKind::kMortal) {
+            if (pool.packed_mortal()) {
+                d["opp_obs_bin"] = view_nd(
+                    coh.mortal_obs_bin,
+                    {bo,
+                     static_cast<std::size_t>(hydra3::tpu_ext::kMortalLen),
+                     static_cast<std::size_t>(hydra3::tpu_ext::kMortalPackedBinWords)}
+                );
+                d["opp_obs_cont"] = view_nd(
+                    coh.mortal_obs_cont,
+                    {bo,
+                     static_cast<std::size_t>(hydra3::tpu_ext::kMortalLen),
+                     static_cast<std::size_t>(hydra3::tpu_ext::kMortalPackedContCh)}
+                );
+            } else {
+                d["opp_obs"] = view_nd(
+                    coh.mortal_obs,
+                    {bo,
+                     static_cast<std::size_t>(hydra3::tpu_ext::kMortalLen),
+                     static_cast<std::size_t>(hydra3::tpu_ext::kMortalInCh)}
+                );
+            }
+            d["opp_mask46"] = view_nd(
+                coh.mortal_mask46,
+                {bo, static_cast<std::size_t>(hydra3::tpu_ext::kMortalActSpace)}
+            );
+        } else if (ok == ExtOppKind::kEpsilon) {
+            const std::shared_ptr<EpsilonBatchBuffers>& eb_ptr =
+                coh.eps_bufs[static_cast<std::size_t>(coh.eps_active_bucket)];
+            d["opp_batch"] = eps_batch_buf_to_dict(eb_ptr, bo);
+            d["opp_batch_2d"] = coh.eps_2d_main.valid
+                ? nb::object(eps_2d_pack_to_dict(coh.eps_2d_main))
+                : nb::none();
+            d["opp_batch_flat"] = coh.eps_flat_main.valid
+                ? nb::object(eps_flat_pack_to_dict(coh.eps_flat_main))
+                : nb::none();
+            d["eps_max_ev"] = nb::int_(eb_ptr->max_ev);
+            d["eps_max_tr"] = nb::int_(eb_ptr->max_tr);
+            d["eps_max_act"] = nb::int_(eb_ptr->max_act);
+            d["n_opp_main"] = nb::int_(coh.n_opp_main);
+            d["n_opp_strag"] = nb::int_(coh.n_opp_strag);
+            d["b_opp_strag"] = nb::int_(coh.b_opp_strag);
+            if (coh.n_opp_strag > 0 && coh.b_opp_strag > 0 && coh.eps_strag_bucket >= 0) {
+                const std::shared_ptr<EpsilonBatchBuffers>& eb_s =
+                    coh.eps_bufs[static_cast<std::size_t>(coh.eps_strag_bucket)];
+                d["opp_batch_strag"] =
+                    eps_batch_buf_to_dict(eb_s, static_cast<std::size_t>(coh.b_opp_strag));
+                d["opp_batch_strag_2d"] = coh.eps_2d_strag.valid
+                    ? nb::object(eps_2d_pack_to_dict(coh.eps_2d_strag))
+                    : nb::none();
+                d["opp_batch_strag_flat"] = coh.eps_flat_strag.valid
+                    ? nb::object(eps_flat_pack_to_dict(coh.eps_flat_strag))
+                    : nb::none();
+                d["eps_strag_max_ev"] = nb::int_(eb_s->max_ev);
+                d["eps_strag_max_tr"] = nb::int_(eb_s->max_tr);
+                d["eps_strag_max_act"] = nb::int_(eb_s->max_act);
+            } else {
+                d["opp_batch_strag"] = nb::none();
+                d["opp_batch_strag_2d"] = nb::none();
+                d["opp_batch_strag_flat"] = nb::none();
+            }
+        } else if (ok == ExtOppKind::kV71) {
+            d["opp_tokens"] = view_nd(
+                coh.v71_tokens_u16,
+                {bo,
+                 static_cast<std::size_t>(hydra3::tpu_ext::kV71TokenCount),
+                 static_cast<std::size_t>(hydra3::tpu_ext::kV71TokenWidth)}
+            );
+            d["opp_cands"] = view_nd(
+                coh.v71_cands_i8,
+                {bo,
+                 static_cast<std::size_t>(hydra3::tpu_ext::kV71MaxLegalCands),
+                 static_cast<std::size_t>(hydra3::tpu_ext::kV71CandWidth)}
+            );
+            d["v71_cand_words_u32"] = view_nd(
+                coh.v71_cand_words_u32,
+                {4U, bo, static_cast<std::size_t>(hydra3::tpu_ext::kV71MaxLegalCands)}
+            );
+            d["opp_n_legal"] = view_nd(coh.v71_n_legal, {bo});
+        } else {
+            d["opp_tok_pad128_u16"] = view_nd(coh.opp_v72_tok_pad128, {bo, 39U, 128U});
+            d["opp_events_u32"] = view_nd(coh.opp_v72_events_u32, {bo, 72U});
+            d["opp_event_lens"] = view_nd(coh.opp_v72_event_lens, {bo});
+            d["opp_desc_bk"] = view_nd(coh.opp_v72_desc_bk, {bo, 32U, 16U});
+            d["opp_legal_counts"] = view_nd(coh.opp_v72_legal_counts, {bo});
+        }
+    }
+    return d;
+}
+
+nb::dict ext_mortal_p2_to_dict(const ExtEvalPool& pool, int cohort_idx) {
+    const ExtCohort& coh = pool.cohort(cohort_idx);
+    nb::dict d;
+    d["n_pass2"] = nb::int_(coh.n_pass2);
+    d["b_pass2"] = nb::int_(coh.b_pass2);
+    if (coh.n_pass2 > 0 && coh.b_pass2 > 0) {
+        const auto bp2 = static_cast<std::size_t>(coh.b_pass2);
+        if (pool.packed_mortal()) {
+            d["obs_bin"] = view_nd(
+                coh.p2_obs_bin,
+                {bp2,
+                 static_cast<std::size_t>(hydra3::tpu_ext::kMortalLen),
+                 static_cast<std::size_t>(hydra3::tpu_ext::kMortalPackedBinWords)}
+            );
+            d["obs_cont"] = view_nd(
+                coh.p2_obs_cont,
+                {bp2,
+                 static_cast<std::size_t>(hydra3::tpu_ext::kMortalLen),
+                 static_cast<std::size_t>(hydra3::tpu_ext::kMortalPackedContCh)}
+            );
+        } else {
+            d["obs"] = view_nd(
+                coh.p2_obs,
+                {bp2,
+                 static_cast<std::size_t>(hydra3::tpu_ext::kMortalLen),
+                 static_cast<std::size_t>(hydra3::tpu_ext::kMortalInCh)}
+            );
+        }
+        d["mask46"] = view_nd(
+            coh.p2_mask46,
+            {bp2, static_cast<std::size_t>(hydra3::tpu_ext::kMortalActSpace)}
+        );
+    }
+    return d;
+}
+
+nb::dict ext_harvest_to_dict(const ExtHarvestResult& h) {
+    const auto q1 = static_cast<std::size_t>(h.n_quads_1v3);
+    const auto q3 = static_cast<std::size_t>(h.n_quads_3v1);
+    const auto c20 = static_cast<std::size_t>(mahcu::kAivatChannels);
+    const auto cs = static_cast<std::size_t>(hydra3::tpu_ext::kExtCombatSlots);
+
+    std::int64_t cb1[hydra3::tpu_ext::kExtCombatSlots];
+    std::int64_t cb3[hydra3::tpu_ext::kExtCombatSlots];
+    for (int i = 0; i < hydra3::tpu_ext::kExtCombatSlots; ++i) {
+        cb1[i] = static_cast<std::int64_t>(h.combat_1v3[static_cast<std::size_t>(i)]);
+        cb3[i] = static_cast<std::int64_t>(h.combat_3v1[static_cast<std::size_t>(i)]);
+    }
+
+    nb::dict d;
+    d["quads_1v3_p"] = copy_ptr_nd(h.quads_1v3_p.data(), h.quads_1v3_p.size(), {q1, 4U});
+    d["quads_1v3_score"] = copy_ptr_nd(h.quads_1v3_score.data(), h.quads_1v3_score.size(), {q1});
+    d["quads_1v3_cv"] = copy_ptr_nd(h.quads_1v3_cv.data(), h.quads_1v3_cv.size(), {q1, c20});
+    d["quads_3v1_p"] = copy_ptr_nd(h.quads_3v1_p.data(), h.quads_3v1_p.size(), {q3, 4U});
+    d["quads_3v1_score"] = copy_ptr_nd(h.quads_3v1_score.data(), h.quads_3v1_score.size(), {q3});
+    d["quads_3v1_cv"] = copy_ptr_nd(h.quads_3v1_cv.data(), h.quads_3v1_cv.size(), {q3, c20});
+    d["combat_1v3"] = copy_ptr_nd(cb1, cs, {cs});
+    d["combat_3v1"] = copy_ptr_nd(cb3, cs, {cs});
+    d["games_finished"] = nb::int_(h.games_finished);
+    d["games_timed_out"] = nb::int_(h.games_timed_out);
+    return d;
+}
+
+nb::dict epsilon_single_row_to_dict(const EpsilonSingleRow& r) {
+    const auto ne = static_cast<std::size_t>(r.n_events);
+    const auto seq = static_cast<std::size_t>(hydra3::tpu_ext::kEpsFixed + r.n_events);
+    const auto nt = static_cast<std::size_t>(r.n_trans);
+    const auto na = static_cast<std::size_t>(r.n_actions);
+
+    nb::dict d;
+    d["round_cat"] = copy_ptr_nd(
+        r.round_cat.data(),
+        r.round_cat.size(),
+        {static_cast<std::size_t>(hydra3::tpu_ext::kEpsRoundCatW)}
+    );
+    d["round_scalar"] = nb::float_(static_cast<double>(r.round_scalar));
+    d["seat_cat"] = copy_ptr_nd(
+        r.seat_cat.data(),
+        r.seat_cat.size(),
+        {4U, static_cast<std::size_t>(hydra3::tpu_ext::kEpsSeatCatW)}
+    );
+    d["seat_scalar"] = copy_ptr_nd(
+        r.seat_scalar.data(),
+        r.seat_scalar.size(),
+        {4U, static_cast<std::size_t>(hydra3::tpu_ext::kEpsSeatScalarW)}
+    );
+    d["tile_cat"] = copy_ptr_nd(
+        r.tile_cat.data(),
+        r.tile_cat.size(),
+        {34U, static_cast<std::size_t>(hydra3::tpu_ext::kEpsTileCatW)}
+    );
+    d["event_cat"] = copy_ptr_nd(
+        r.event_cat.data(),
+        r.event_cat.size(),
+        {ne, static_cast<std::size_t>(hydra3::tpu_ext::kEpsEventCatW)}
+    );
+    d["event_scalar"] = copy_ptr_nd(r.event_scalar.data(), r.event_scalar.size(), {ne});
+    d["rel_codes"] = copy_ptr_nd(r.rel_codes.data(), r.rel_codes.size(), {seq, seq, 2U});
+    d["trans_cat"] = copy_ptr_nd(
+        r.trans_cat.data(),
+        r.trans_cat.size(),
+        {nt, static_cast<std::size_t>(hydra3::tpu_ext::kEpsTransCatW)}
+    );
+    d["trans_scalar"] = copy_ptr_nd(
+        r.trans_scalar.data(),
+        r.trans_scalar.size(),
+        {nt, static_cast<std::size_t>(hydra3::tpu_ext::kEpsTransScalarW)}
+    );
+    d["trans_code"] = copy_ptr_nd(
+        r.trans_code.data(),
+        r.trans_code.size(),
+        {nt, static_cast<std::size_t>(hydra3::tpu_ext::kEpsFixed)}
+    );
+    d["discard_exact"] = copy_ptr_nd(
+        r.discard_exact.data(),
+        r.discard_exact.size(),
+        {nt, static_cast<std::size_t>(hydra3::tpu_ext::kEpsDiscardExactW)}
+    );
+    d["action_col"] = copy_ptr_nd(
+        r.action_col.data(),
+        r.action_col.size(),
+        {na, static_cast<std::size_t>(hydra3::tpu_ext::kEpsActionColW)}
+    );
+    d["action_exact"] = copy_ptr_nd(
+        r.action_exact.data(),
+        r.action_exact.size(),
+        {na, static_cast<std::size_t>(hydra3::tpu_ext::kEpsActionExactW)}
+    );
+    d["prior"] = copy_ptr_nd(r.prior.data(), r.prior.size(), {na});
+    d["cand_mahcu_actions"] =
+        copy_ptr_nd(r.cand_mahcu_actions.data(), r.cand_mahcu_actions.size(), {na});
+    d["n_events"] = nb::int_(r.n_events);
+    d["n_trans"] = nb::int_(r.n_trans);
+    d["n_actions"] = nb::int_(r.n_actions);
+    d["is_trivial"] = nb::bool_(r.is_trivial);
+    d["quick_action"] = nb::int_(r.quick_action);
+    d["overflow"] = nb::bool_(r.overflow);
+    return d;
+}
+
+nb::dict sampled_batch_to_dict(const ExtParityHelper::SampledBatch& sb, bool include_nchw) {
+    const auto nu = static_cast<std::size_t>(sb.n);
+    nb::list infos;
+    nb::list state_bytes_list;
+    nb::list eps_rows;
+    for (int i = 0; i < sb.n; ++i) {
+        const auto iu = static_cast<std::size_t>(i);
+        const auto& inf = sb.infos[iu];
+        nb::dict id;
+        id["terminated"] = nb::bool_(inf.terminated);
+        id["current_player"] = nb::int_(inf.current_player);
+        id["round"] = nb::int_(inf.round);
+        id["honba"] = nb::int_(inf.honba);
+        id["kyotaku"] = nb::int_(inf.kyotaku);
+        id["dealer"] = nb::int_(inf.dealer);
+        id["live_wall"] = nb::int_(inf.live_wall);
+        nb::list sc;
+        for (int p = 0; p < 4; ++p) {
+            sc.append(nb::int_(inf.scores4[static_cast<std::size_t>(p)]));
+        }
+        id["scores4"] = std::move(sc);
+        id["mortal_quick_action"] = nb::int_(inf.mortal_quick_action);
+        id["single_legal_action"] = nb::int_(inf.single_legal_action);
+        nb::list la;
+        for (int a : inf.legal_actions) {
+            la.append(nb::int_(a));
+        }
+        id["legal_actions"] = std::move(la);
+        infos.append(std::move(id));
+
+        const std::string& raw_b = sb.state_bytes[iu];
+        state_bytes_list.append(nb::bytes(raw_b.data(), raw_b.size()));
+        eps_rows.append(epsilon_single_row_to_dict(sb.epsilon_rows[iu]));
+    }
+
+    nb::dict d;
+    d["n"] = nb::int_(sb.n);
+    d["states_info"] = std::move(infos);
+    d["state_bytes"] = std::move(state_bytes_list);
+    d["mortal_obs_nlc"] = copy_ptr_nd(
+        sb.mortal_obs_nlc.data(),
+        sb.mortal_obs_nlc.size(),
+        {nu,
+         static_cast<std::size_t>(hydra3::tpu_ext::kMortalLen),
+         static_cast<std::size_t>(hydra3::tpu_ext::kMortalInCh)}
+    );
+    if (include_nchw) {
+        d["mortal_obs_nchw"] = copy_ptr_nd(
+            sb.mortal_obs_nchw.data(),
+            sb.mortal_obs_nchw.size(),
+            {nu,
+             static_cast<std::size_t>(hydra3::tpu_ext::kMortalInCh),
+             static_cast<std::size_t>(hydra3::tpu_ext::kMortalLen)}
+        );
+    }
+    d["mortal_mask46"] = copy_ptr_nd(
+        sb.mortal_mask46.data(),
+        sb.mortal_mask46.size(),
+        {nu, static_cast<std::size_t>(hydra3::tpu_ext::kMortalActSpace)}
+    );
+    d["epsilon_rows"] = std::move(eps_rows);
+    d["v71_tok_39x64"] = copy_ptr_nd(
+        sb.v71_tok_39x64.data(),
+        sb.v71_tok_39x64.size(),
+        {nu,
+         static_cast<std::size_t>(hydra3::tpu_ext::kV71TokenCount),
+         static_cast<std::size_t>(hydra3::tpu_ext::kV71TokenWidth)}
+    );
+    d["v71_cands_40x16"] = copy_ptr_nd(
+        sb.v71_cands_40x16.data(),
+        sb.v71_cands_40x16.size(),
+        {nu,
+         static_cast<std::size_t>(hydra3::tpu_ext::kV71MaxLegalCands),
+         static_cast<std::size_t>(hydra3::tpu_ext::kV71CandWidth)}
+    );
+    d["v71_cand_actions"] = copy_ptr_nd(
+        sb.v71_cand_actions.data(),
+        sb.v71_cand_actions.size(),
+        {nu, static_cast<std::size_t>(hydra3::tpu_ext::kV71MaxLegalCands)}
+    );
+    d["v71_n_legal"] = copy_ptr_nd(sb.v71_n_legal.data(), sb.v71_n_legal.size(), {nu});
+    d["v72_tok_pad128_u16"] =
+        copy_ptr_nd(sb.v72_tok_pad128.data(), sb.v72_tok_pad128.size(), {nu, 39U, 128U});
+    d["v72_events_u32"] =
+        copy_ptr_nd(sb.v72_events_u32.data(), sb.v72_events_u32.size(), {nu, 72U});
+    d["v72_event_lens"] = copy_ptr_nd(sb.v72_event_lens.data(), sb.v72_event_lens.size(), {nu});
+    d["v72_desc_bk"] = copy_ptr_nd(sb.v72_desc_bk.data(), sb.v72_desc_bk.size(), {nu, 32U, 16U});
+    d["v72_cand_actions"] =
+        copy_ptr_nd(sb.v72_cand_actions.data(), sb.v72_cand_actions.size(), {nu, 32U});
+    d["v72_n_legal"] = copy_ptr_nd(sb.v72_n_legal.data(), sb.v72_n_legal.size(), {nu});
     return d;
 }
 
@@ -234,6 +916,11 @@ NB_MODULE(_mahcu_tpu_ext, m) {
     m.attr("AIVAT_CHANNELS") = nb::int_(mahcu::kAivatChannels);
     m.attr("DS4_PTS_RAW_POINTS") = nb::bool_(hydra3::tpu_host::kDs4PtsRawPoints);
     m.attr("DS4_PTS_UNIT_PTS") = nb::float_(hydra3::tpu_host::kDs4PtsUnitPts);
+    m.attr("EXT_COMBAT_SLOTS") = nb::int_(static_cast<int>(hydra3::tpu_ext::kExtCombatSlots));
+    m.attr("MAHCU_STATE_SIZEOF") = nb::int_(sizeof(mahcu::State));
+    m.attr("MORTAL_PACKED_BIN_CH") = nb::int_(hydra3::tpu_ext::kMortalPackedBinCh);
+    m.attr("MORTAL_PACKED_BIN_WORDS") = nb::int_(hydra3::tpu_ext::kMortalPackedBinWords);
+    m.attr("MORTAL_PACKED_CONT_CH") = nb::int_(hydra3::tpu_ext::kMortalPackedContCh);
 
     m.def(
         "aivat_rl_chan_scale",
@@ -264,6 +951,16 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("Bc"),
         "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 K-step "
         "RolloutRawStep H2D."
+    );
+    m.def(
+        "eps_flat_slices",
+        &eps_flat_slices_py,
+        nb::arg("bsz"),
+        nb::arg("max_ev"),
+        nb::arg("max_tr"),
+        nb::arg("max_act"),
+        nb::arg("rel_attr_only") = true,
+        "Compute exact 128-element-aligned (start, end) slices for dtype-pure flat 1D Epsilon H2D."
     );
 
     nb::class_<MahCuTpuPool>(m, "MahCuTpuPool")
@@ -562,11 +1259,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         false
                     );
                 }
-                ImagDealBatch* raw = batch.release();
-                nb::capsule owner(raw, [](void* p) noexcept {
-                    delete static_cast<ImagDealBatch*>(p);
-                });
-                return imag_deal_batch_to_dict(*raw, std::move(owner));
+                return imag_deal_batch_to_dict(*batch);
             },
             nb::arg("cohort"),
             nb::arg("imag_deal_m") = 4,
@@ -591,8 +1284,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "materialize_captured_imag_deals",
-            [](nb::object self_obj, int imag_deal_m, std::uint64_t seed, bool include_real) {
-                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
+            [](MahCuTpuPool& pool, int imag_deal_m, std::uint64_t seed, bool include_real) {
                 ImagDealBatch* raw = nullptr;
                 {
                     nb::gil_scoped_release release;
@@ -603,7 +1295,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         false
                     );
                 }
-                return imag_deal_batch_to_dict(*raw, self_obj);
+                return imag_deal_batch_to_dict(*raw);
             },
             nb::arg("imag_deal_m") = 4,
             nb::arg("seed") = 1ULL,
@@ -611,27 +1303,25 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "views",
-            [](nb::object self_obj, int cohort) {
-                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
-                return get_cohort_views(self_obj, pool, cohort);
+            [](MahCuTpuPool& pool, int cohort) {
+                return get_cohort_views(pool, cohort);
             },
             nb::arg("cohort")
         )
         .def(
             "pack_partitioned_step",
-            [](nb::object self_obj,
+            [](MahCuTpuPool& pool,
                int cohort,
                nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> use_minor,
                int b_maj,
                int b_min,
                bool include_tok96) {
-                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
                 const auto* ptr = require_u8_mask(use_minor, pool.batch_per_cohort(), "use_minor");
                 {
                     nb::gil_scoped_release release;
                     pool.pack_partitioned_step(cohort, ptr, b_maj, b_min, include_tok96);
                 }
-                return get_partition_views(self_obj, pool, cohort);
+                return get_partition_views(pool, cohort);
             },
             nb::arg("cohort"),
             nb::arg("use_minor"),
@@ -641,12 +1331,11 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "pack_rollout_step_flat_u32",
-            [](nb::object self_obj,
+            [](MahCuTpuPool& pool,
                int cohort,
                nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> use_minor,
                int b_maj,
                int b_min) {
-                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
                 const auto* ptr = require_u8_mask(use_minor, pool.batch_per_cohort(), "use_minor");
                 FlatPartBuffer* fb_ptr = nullptr;
                 {
@@ -658,12 +1347,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 const std::size_t bm = static_cast<std::size_t>(b_maj);
                 const std::size_t bn = static_cast<std::size_t>(b_min);
                 return nb::make_tuple(
-                    view_nd(fb.flat_u32.ptr, {tw}, self_obj),
+                    view_nd(fb.flat_u32, {tw}),
                     nb::int_(fb.last_n_maj),
                     nb::int_(fb.last_n_min),
                     nb::bool_(fb.last_overflow),
-                    view_nd(fb.maj_gids.ptr, {bm}, self_obj),
-                    view_nd(fb.min_gids.ptr, {bn}, self_obj)
+                    view_nd(fb.maj_gids, {bm}),
+                    view_nd(fb.min_gids, {bn})
                 );
             },
             nb::arg("cohort"),
@@ -673,13 +1362,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "pack_eval_step_flat_u32",
-            [](nb::object self_obj,
+            [](MahCuTpuPool& pool,
                int cohort,
                nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> use_minor,
                nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> done_mask,
                int b_maj,
                int b_min) {
-                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
                 const auto* um_ptr =
                     require_u8_mask(use_minor, pool.batch_per_cohort(), "use_minor");
                 const auto* dm_ptr =
@@ -694,12 +1382,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 const std::size_t bm = static_cast<std::size_t>(b_maj);
                 const std::size_t bn = static_cast<std::size_t>(b_min);
                 return nb::make_tuple(
-                    view_nd(fb.flat_u32.ptr, {tw}, self_obj),
+                    view_nd(fb.flat_u32, {tw}),
                     nb::int_(fb.last_n_maj),
                     nb::int_(fb.last_n_min),
                     nb::bool_(fb.last_overflow),
-                    view_nd(fb.maj_gids.ptr, {bm}, self_obj),
-                    view_nd(fb.min_gids.ptr, {bn}, self_obj),
+                    view_nd(fb.maj_gids, {bm}),
+                    view_nd(fb.min_gids, {bn}),
                     nb::int_(fb.last_n_alive)
                 );
             },
@@ -711,8 +1399,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "pack_slice_actor_flat_u32",
-            [](nb::object self_obj, int cohort, int b_len) {
-                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
+            [](MahCuTpuPool& pool, int cohort, int b_len) {
                 FlatPartBuffer* fb_ptr = nullptr;
                 {
                     nb::gil_scoped_release release;
@@ -720,10 +1407,21 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 }
                 auto& fb = *fb_ptr;
                 const std::size_t tw = fb.layout.total_words;
-                return view_nd(fb.flat_u32.ptr, {tw}, self_obj);
+                return view_nd(fb.flat_u32, {tw});
             },
             nb::arg("cohort"),
             nb::arg("b_len")
+        )
+        .def(
+            "select_tv_capture",
+            &select_tv_capture_py,
+            nb::arg("cohort"),
+            nb::arg("c_tv"),
+            nb::arg("p_calib"),
+            nb::arg("crn_group"),
+            nb::arg("total_lanes"),
+            nb::arg("step_seed"),
+            nb::arg("hero_mask") = nb::none()
         )
         .def(
             "init_raw_k_staging",
@@ -747,11 +1445,10 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "get_raw_k_flat_u32",
-            [](nb::object self_obj, int buf_slot) {
-                auto& pool = nb::cast<MahCuTpuPool&>(self_obj);
+            [](MahCuTpuPool& pool, int buf_slot) {
                 RawKFlatBuffer& rk = pool.raw_k_buffer(buf_slot);
                 const std::size_t tw = rk.layout.total_words;
-                return view_nd(rk.flat_u32.ptr, {tw}, self_obj);
+                return view_nd(rk.flat_u32, {tw});
             },
             nb::arg("buf_slot")
         )
@@ -764,4 +1461,436 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         .def_prop_ro("enable_aivat_vr2", &MahCuTpuPool::enable_aivat_vr2)
         .def_prop_ro("fork_snap_count", &MahCuTpuPool::fork_snap_count)
         .def_prop_ro("imag_deal_snap_count", &MahCuTpuPool::imag_deal_snap_count);
+
+    nb::class_<ExtEvalPool>(m, "ExtEvalPool")
+        .def(
+            nb::init<const std::string&, int, int, int, const std::string&, bool, bool>(),
+            nb::arg("tables_dir"),
+            nb::arg("batch_per_cohort"),
+            nb::arg("num_cohorts") = 2,
+            nb::arg("num_threads") = 0,
+            nb::arg("opp_type") = "mortal0308",
+            nb::arg("packed_mortal") = false,
+            nb::arg("epsilon_rel_attr") = false
+        )
+        .def(
+            "reset_ext_eval",
+            [](ExtEvalPool& self,
+               std::uint64_t seed,
+               int total_games,
+               bool bidirectional,
+               bool indep_dir_seeds,
+               bool use_aivat,
+               const std::string& opp_type,
+               const nb::object& packed_mortal,
+               const nb::object& epsilon_rel_attr) {
+                const int pm_mode = parse_optional_tri_bool(packed_mortal, "packed_mortal");
+                const int era_mode = parse_optional_tri_bool(epsilon_rel_attr, "epsilon_rel_attr");
+                nb::gil_scoped_release release;
+                self.reset_ext_eval(
+                    seed,
+                    total_games,
+                    bidirectional,
+                    indep_dir_seeds,
+                    use_aivat,
+                    opp_type,
+                    pm_mode,
+                    era_mode
+                );
+            },
+            nb::arg("seed"),
+            nb::arg("total_games"),
+            nb::arg("bidirectional") = true,
+            nb::arg("indep_dir_seeds") = true,
+            nb::arg("use_aivat") = true,
+            nb::arg("opp_type") = "mortal0308",
+            nb::arg("packed_mortal") = nb::none(),
+            nb::arg("epsilon_rel_attr") = nb::none()
+        )
+        .def(
+            "prepare_cohort_initial",
+            [](ExtEvalPool& self,
+               int cohort,
+               const nb::object& b_hero_buckets,
+               const nb::object& b_opp_buckets) {
+                const std::vector<int> hb = parse_bucket_seq(b_hero_buckets, "b_hero_buckets");
+                const std::vector<int> ob = parse_bucket_seq(b_opp_buckets, "b_opp_buckets");
+                {
+                    nb::gil_scoped_release release;
+                    self.prepare_cohort_initial(cohort, hb, ob);
+                }
+                return ext_cohort_prep_to_dict(self, cohort);
+            },
+            nb::arg("cohort"),
+            nb::arg("b_hero_buckets"),
+            nb::arg("b_opp_buckets")
+        )
+        .def(
+            "check_mortal_pass2",
+            [](ExtEvalPool& self,
+               int cohort,
+               const nb::object& opp_act46_p1,
+               const nb::object& b_p2_buckets) {
+                OptionalMortalArg p1_arg;
+                p1_arg.parse(opp_act46_p1, "opp_act46_p1");
+                const std::vector<int> p2b = parse_bucket_seq(b_p2_buckets, "b_p2_buckets");
+                {
+                    nb::gil_scoped_release release;
+                    (void)self
+                        .check_mortal_pass2(cohort, p1_arg.act_ptr, p1_arg.q_ptr, p1_arg.len, p2b);
+                }
+                return ext_mortal_p2_to_dict(self, cohort);
+            },
+            nb::arg("cohort"),
+            nb::arg("opp_act46_p1"),
+            nb::arg("b_p2_buckets")
+        )
+        .def(
+            "find_mortal_pass2_lanes",
+            [](ExtEvalPool& self, int cohort, const nb::object& opp_act46_p1) {
+                OptionalMortalArg p1_arg;
+                p1_arg.parse(opp_act46_p1, "opp_act46_p1");
+                nb::gil_scoped_release release;
+                return self
+                    .find_mortal_pass2_lanes(cohort, p1_arg.act_ptr, p1_arg.q_ptr, p1_arg.len);
+            },
+            nb::arg("cohort"),
+            nb::arg("opp_act46_p1")
+        )
+        .def(
+            "encode_mortal_pass2_batch",
+            [](ExtEvalPool& self, int cohort, const nb::object& b_p2_buckets) {
+                const std::vector<int> p2b = parse_bucket_seq(b_p2_buckets, "b_p2_buckets");
+                {
+                    nb::gil_scoped_release release;
+                    (void)self.encode_mortal_pass2_batch(cohort, p2b);
+                }
+                return ext_mortal_p2_to_dict(self, cohort);
+            },
+            nb::arg("cohort"),
+            nb::arg("b_p2_buckets")
+        )
+        .def(
+            "step_and_prepare_mortal",
+            [](ExtEvalPool& self,
+               int cohort,
+               const nb::object& hero_cand_idx,
+               const nb::object& opp_act46_p1,
+               const nb::object& opp_act46_p2,
+               const nb::object& b_hero_buckets,
+               const nb::object& b_opp_buckets) {
+                OptionalInt32Arg h_arg;
+                h_arg.parse(hero_cand_idx, "hero_cand_idx");
+                OptionalMortalArg p1_arg;
+                p1_arg.parse(opp_act46_p1, "opp_act46_p1");
+                OptionalMortalArg p2_arg;
+                p2_arg.parse(opp_act46_p2, "opp_act46_p2");
+                const std::vector<int> hb = parse_bucket_seq(b_hero_buckets, "b_hero_buckets");
+                const std::vector<int> ob = parse_bucket_seq(b_opp_buckets, "b_opp_buckets");
+                {
+                    nb::gil_scoped_release release;
+                    self.step_and_prepare_mortal(
+                        cohort,
+                        h_arg.ptr,
+                        h_arg.len,
+                        p1_arg.act_ptr,
+                        p1_arg.q_ptr,
+                        p1_arg.len,
+                        p2_arg.act_ptr,
+                        p2_arg.q_ptr,
+                        p2_arg.len,
+                        hb,
+                        ob
+                    );
+                }
+                return ext_cohort_prep_to_dict(self, cohort);
+            },
+            nb::arg("cohort"),
+            nb::arg("hero_cand_idx") = nb::none(),
+            nb::arg("opp_act46_p1") = nb::none(),
+            nb::arg("opp_act46_p2") = nb::none(),
+            nb::arg("b_hero_buckets") = nb::list(),
+            nb::arg("b_opp_buckets") = nb::list()
+        )
+        .def(
+            "step_mortal_phase1_nonp2",
+            [](ExtEvalPool& self,
+               int cohort,
+               const nb::object& hero_cand_idx,
+               const nb::object& opp_act46_p1) {
+                OptionalInt32Arg h_arg;
+                h_arg.parse(hero_cand_idx, "hero_cand_idx");
+                OptionalMortalArg p1_arg;
+                p1_arg.parse(opp_act46_p1, "opp_act46_p1");
+                nb::gil_scoped_release release;
+                self.step_mortal_phase1_nonp2(
+                    cohort,
+                    h_arg.ptr,
+                    h_arg.len,
+                    p1_arg.act_ptr,
+                    p1_arg.q_ptr,
+                    p1_arg.len
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("hero_cand_idx") = nb::none(),
+            nb::arg("opp_act46_p1") = nb::none()
+        )
+        .def(
+            "step_mortal_phase2_finish",
+            [](ExtEvalPool& self,
+               int cohort,
+               const nb::object& opp_act46_p2,
+               const nb::object& b_hero_buckets,
+               const nb::object& b_opp_buckets) {
+                OptionalMortalArg p2_arg;
+                p2_arg.parse(opp_act46_p2, "opp_act46_p2");
+                const std::vector<int> hb = parse_bucket_seq(b_hero_buckets, "b_hero_buckets");
+                const std::vector<int> ob = parse_bucket_seq(b_opp_buckets, "b_opp_buckets");
+                {
+                    nb::gil_scoped_release release;
+                    self.step_mortal_phase2_finish(
+                        cohort,
+                        p2_arg.act_ptr,
+                        p2_arg.q_ptr,
+                        p2_arg.len,
+                        hb,
+                        ob
+                    );
+                }
+                return ext_cohort_prep_to_dict(self, cohort);
+            },
+            nb::arg("cohort"),
+            nb::arg("opp_act46_p2") = nb::none(),
+            nb::arg("b_hero_buckets") = nb::list(),
+            nb::arg("b_opp_buckets") = nb::list()
+        )
+        .def(
+            "step_and_prepare_epsilon",
+            [](ExtEvalPool& self,
+               int cohort,
+               const nb::object& hero_cand_idx,
+               const nb::object& opp_cand_idx,
+               const nb::object& b_hero_buckets,
+               const nb::object& b_opp_buckets) {
+                OptionalInt32Arg h_arg;
+                h_arg.parse(hero_cand_idx, "hero_cand_idx");
+                OptionalInt32Arg o_arg;
+                o_arg.parse(opp_cand_idx, "opp_cand_idx");
+                const std::vector<int> hb = parse_bucket_seq(b_hero_buckets, "b_hero_buckets");
+                const std::vector<int> ob = parse_bucket_seq(b_opp_buckets, "b_opp_buckets");
+                {
+                    nb::gil_scoped_release release;
+                    self.step_and_prepare_indexed(
+                        cohort,
+                        ExtOppKind::kEpsilon,
+                        h_arg.ptr,
+                        h_arg.len,
+                        o_arg.ptr,
+                        o_arg.len,
+                        hb,
+                        ob
+                    );
+                }
+                return ext_cohort_prep_to_dict(self, cohort);
+            },
+            nb::arg("cohort"),
+            nb::arg("hero_cand_idx") = nb::none(),
+            nb::arg("opp_cand_idx") = nb::none(),
+            nb::arg("b_hero_buckets") = nb::list(),
+            nb::arg("b_opp_buckets") = nb::list()
+        )
+        .def(
+            "step_and_prepare_v71",
+            [](ExtEvalPool& self,
+               int cohort,
+               const nb::object& hero_cand_idx,
+               const nb::object& opp_cand_idx,
+               const nb::object& b_hero_buckets,
+               const nb::object& b_opp_buckets) {
+                OptionalInt32Arg h_arg;
+                h_arg.parse(hero_cand_idx, "hero_cand_idx");
+                OptionalInt32Arg o_arg;
+                o_arg.parse(opp_cand_idx, "opp_cand_idx");
+                const std::vector<int> hb = parse_bucket_seq(b_hero_buckets, "b_hero_buckets");
+                const std::vector<int> ob = parse_bucket_seq(b_opp_buckets, "b_opp_buckets");
+                {
+                    nb::gil_scoped_release release;
+                    self.step_and_prepare_indexed(
+                        cohort,
+                        ExtOppKind::kV71,
+                        h_arg.ptr,
+                        h_arg.len,
+                        o_arg.ptr,
+                        o_arg.len,
+                        hb,
+                        ob
+                    );
+                }
+                return ext_cohort_prep_to_dict(self, cohort);
+            },
+            nb::arg("cohort"),
+            nb::arg("hero_cand_idx") = nb::none(),
+            nb::arg("opp_cand_idx") = nb::none(),
+            nb::arg("b_hero_buckets") = nb::list(),
+            nb::arg("b_opp_buckets") = nb::list()
+        )
+        .def(
+            "step_and_prepare_v72",
+            [](ExtEvalPool& self,
+               int cohort,
+               const nb::object& hero_cand_idx,
+               const nb::object& opp_cand_idx,
+               const nb::object& b_hero_buckets,
+               const nb::object& b_opp_buckets) {
+                OptionalInt32Arg h_arg;
+                h_arg.parse(hero_cand_idx, "hero_cand_idx");
+                OptionalInt32Arg o_arg;
+                o_arg.parse(opp_cand_idx, "opp_cand_idx");
+                const std::vector<int> hb = parse_bucket_seq(b_hero_buckets, "b_hero_buckets");
+                const std::vector<int> ob = parse_bucket_seq(b_opp_buckets, "b_opp_buckets");
+                {
+                    nb::gil_scoped_release release;
+                    self.step_and_prepare_indexed(
+                        cohort,
+                        ExtOppKind::kV72,
+                        h_arg.ptr,
+                        h_arg.len,
+                        o_arg.ptr,
+                        o_arg.len,
+                        hb,
+                        ob
+                    );
+                }
+                return ext_cohort_prep_to_dict(self, cohort);
+            },
+            nb::arg("cohort"),
+            nb::arg("hero_cand_idx") = nb::none(),
+            nb::arg("opp_cand_idx") = nb::none(),
+            nb::arg("b_hero_buckets") = nb::list(),
+            nb::arg("b_opp_buckets") = nb::list()
+        )
+        .def(
+            "get_finished_quad_aivat_and_combat",
+            [](const ExtEvalPool& self) {
+                ExtHarvestResult h;
+                {
+                    nb::gil_scoped_release release;
+                    h = self.get_finished_quad_aivat_and_combat();
+                }
+                return ext_harvest_to_dict(h);
+            }
+        )
+        .def(
+            "debug_cohort_summary",
+            [](const ExtEvalPool& self, int cohort) {
+                const ExtCohort& coh = self.cohort(cohort);
+                nb::dict d;
+                d["cohort_done"] = nb::bool_(coh.cohort_done);
+                d["n_alive"] = nb::int_(coh.n_alive);
+                d["n_quick_bypass"] = nb::int_(coh.n_quick_bypass);
+                d["n_hero"] = nb::int_(coh.n_hero);
+                d["n_opp"] = nb::int_(coh.n_opp);
+                d["n_opp_main"] = nb::int_(coh.n_opp_main);
+                d["n_opp_strag"] = nb::int_(coh.n_opp_strag);
+                d["n_pass2"] = nb::int_(coh.n_pass2);
+                d["lane_quad"] =
+                    copy_ptr_nd(coh.lane_quad.data(), coh.lane_quad.size(), {coh.lane_quad.size()});
+                d["lane_dir"] =
+                    copy_ptr_nd(coh.lane_dir.data(), coh.lane_dir.size(), {coh.lane_dir.size()});
+                d["lane_seat"] =
+                    copy_ptr_nd(coh.lane_seat.data(), coh.lane_seat.size(), {coh.lane_seat.size()});
+                d["hero_nn_lanes"] = copy_ptr_nd(
+                    coh.hero_nn_lanes.data(),
+                    coh.hero_nn_lanes.size(),
+                    {coh.hero_nn_lanes.size()}
+                );
+                d["opp_nn_lanes"] = copy_ptr_nd(
+                    coh.opp_nn_lanes.data(),
+                    static_cast<std::size_t>(std::max(0, coh.n_opp)),
+                    {static_cast<std::size_t>(std::max(0, coh.n_opp))}
+                );
+                return d;
+            },
+            nb::arg("cohort")
+        )
+        .def_prop_ro("batch_per_cohort", &ExtEvalPool::batch_per_cohort)
+        .def_prop_ro("num_cohorts", &ExtEvalPool::num_cohorts)
+        .def_prop_ro("num_threads", &ExtEvalPool::num_threads)
+        .def_prop_ro("opp_type", &ExtEvalPool::opp_type)
+        .def_prop_rw(
+            "enable_agari_guard",
+            &ExtEvalPool::enable_agari_guard,
+            &ExtEvalPool::set_enable_agari_guard
+        )
+        .def_prop_rw("packed_mortal", &ExtEvalPool::packed_mortal, &ExtEvalPool::set_packed_mortal)
+        .def_prop_rw(
+            "epsilon_rel_attr",
+            &ExtEvalPool::epsilon_rel_attr,
+            &ExtEvalPool::set_epsilon_rel_attr
+        );
+
+    nb::class_<ExtParityHelper>(m, "ExtParityHelper")
+        .def(nb::init<const std::string&>(), nb::arg("tables_dir"))
+        .def(
+            "sample_states",
+            [](ExtParityHelper& self,
+               std::uint64_t seed,
+               int n_games,
+               int steps_per_game,
+               bool include_nchw) {
+                ExtParityHelper::SampledBatch sb;
+                {
+                    nb::gil_scoped_release release;
+                    sb = self.sample_states(seed, n_games, steps_per_game, include_nchw);
+                }
+                return sampled_batch_to_dict(sb, include_nchw);
+            },
+            nb::arg("seed") = 91000ULL,
+            nb::arg("n_games") = 16,
+            nb::arg("steps_per_game") = 12,
+            nb::arg("include_nchw") = true
+        )
+        .def(
+            "encode_state_bytes",
+            [](ExtParityHelper& self, const nb::bytes& raw_state, bool include_nchw) {
+                const char* ptr = raw_state.c_str();
+                const std::size_t len = raw_state.size();
+                ExtParityHelper::SampledBatch sb;
+                {
+                    nb::gil_scoped_release release;
+                    sb = self.encode_raw_state_bytes(ptr, len, include_nchw);
+                }
+                return sampled_batch_to_dict(sb, include_nchw);
+            },
+            nb::arg("state_bytes"),
+            nb::arg("include_nchw") = true
+        )
+        .def(
+            "mortal_decode_pass1_from_bytes",
+            [](const ExtParityHelper& self,
+               const nb::bytes& raw_state,
+               nb::ndarray<const float, nb::shape<46>, nb::c_contig, nb::device::cpu> q46,
+               nb::ndarray<const std::uint8_t, nb::shape<46>, nb::c_contig, nb::device::cpu> mask46,
+               bool enable_agari_guard) {
+                const char* ptr = raw_state.c_str();
+                const std::size_t len = raw_state.size();
+                const auto* qp = q46.data();
+                const auto* mp = mask46.data();
+                hydra3::tpu_ext::MortalDecodeResult res;
+                {
+                    nb::gil_scoped_release release;
+                    res = self.decode_mortal_pass1_from_bytes(ptr, len, qp, mp, enable_agari_guard);
+                }
+                nb::dict d;
+                d["mahcu_action"] = nb::int_(res.mahcu_action);
+                d["needs_pass2_kan"] = nb::bool_(res.needs_pass2_kan);
+                d["needs_step2_riichi"] = nb::bool_(res.needs_step2_riichi);
+                return d;
+            },
+            nb::arg("state_bytes"),
+            nb::arg("q46"),
+            nb::arg("mask46"),
+            nb::arg("enable_agari_guard") = true
+        );
 }

@@ -375,6 +375,7 @@ __device__ __forceinline__ void mortal_shanten_base_init_warp(
     MortalShantenBase& sb
 ) noexcept {
     constexpr mahcu::u32 kFull = 0xFFFFFFFFU;
+    __syncwarp();
     int my_code = 0;
     mahcu::u32 my_w = 0U;
     if (lane < 4) {
@@ -600,6 +601,7 @@ __device__ __forceinline__ void mortal_shanten_base_init_warp_hopper(
     MortalShantenBaseHopper& sb
 ) noexcept {
     constexpr mahcu::u32 kFull = 0xFFFFFFFFU;
+    __syncwarp();
     int my_code = 0;
     mahcu::u32 my_w = 0U;
     if (lane < 4) {

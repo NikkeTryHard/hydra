@@ -869,16 +869,6 @@ struct RlHeroStyleArgs {
 
 void launch_v72_accum_hero_style_stats(const RlHeroStyleArgs& a, cudaStream_t stream);
 
-// Accumulates normalized per-unseen-tile B1_CD1 KL divergence sum(KL(T || P)) / (B * 90.0F) * scale.
-void launch_v72_b1_kl_loss_metric(
-    int batch,
-    const float* b1_probs_4x37,
-    const float* b1_targets_4x37,
-    float weight_scale,
-    float* loss_accum1,
-    cudaStream_t stream
-);
-
 // Accumulates FP64 {sum_y, sum_y2, sum_p, sum_e, sum_e2, count} (e = p - y) for critic_ev/bias.
 void launch_v72_critic_ev_stats(
     int n,
@@ -953,6 +943,8 @@ struct V72RlConfig {
         init_actor_ckpt;  // Optional actor safetensors (empty/"__scratch__" => Pure Zero-RL)
     std::string init_privq_ckpt;  // Optional PrivQCritic ckpt (empty => fresh zero-init Q-head)
     std::string init_actor_ema_ckpt;  // Optional separate actor EMA ckpt (preserves EMA on resume)
+    std::string
+        init_actor_eval_ema_ckpt;  // Optional separate slow Eval EMA ckpt (preserves eval_ema on resume)
     std::string init_privq_ema_ckpt;  // Optional separate PrivQ EMA ckpt (preserves EMA on resume)
     std::string resume_opt_state_path;  // Optional atomic opt_state.bin path for optimizer resume
     std::string assets_dir = "mahcu/assets";

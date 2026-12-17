@@ -198,6 +198,8 @@ HYDRA3_V8_OPT_HD float sapo_soft_gate(
 }
 
 // CPU reference helpers for pure C++23 GTest verification (zero CUDA runtime).
+// Matches un-collapsed SimBaV2 hyperspherical LERP block (arXiv:2502.15280 Sec. 4.1):
+//   x_hat = L2Norm(x), r_hat = L2Norm(r), y = (1 - alpha) * x_hat + alpha * r_hat, out = L2Norm(y).
 inline void simbav2_lerp_norm_cpu_ref(
     const float* x,
     const float* r,
@@ -207,14 +209,24 @@ inline void simbav2_lerp_norm_cpu_ref(
     float* out,
     float& rstd_out
 ) noexcept {
-    auto sq = static_cast<double>(eps);
-    const float one_minus_a = 1.0f - alpha;
+    auto sq_x = static_cast<double>(eps);
+    auto sq_r = static_cast<double>(eps);
     for (int j = 0; j < width; ++j) {
-        const float y = one_minus_a * x[j] + alpha * r[j];
-        out[j] = y;
-        sq += static_cast<double>(y) * static_cast<double>(y);
+        sq_x += static_cast<double>(x[j]) * static_cast<double>(x[j]);
+        sq_r += static_cast<double>(r[j]) * static_cast<double>(r[j]);
     }
-    const auto rstd = static_cast<float>(1.0 / std::sqrt(sq));
+    const double inv_x = 1.0 / std::sqrt(sq_x);
+    const double inv_r = 1.0 / std::sqrt(sq_r);
+    auto sq_y = static_cast<double>(eps);
+    const double a = static_cast<double>(alpha);
+    const double one_minus_a = 1.0 - a;
+    for (int j = 0; j < width; ++j) {
+        const double y = one_minus_a * (static_cast<double>(x[j]) * inv_x) +
+            a * (static_cast<double>(r[j]) * inv_r);
+        out[j] = static_cast<float>(y);
+        sq_y += y * y;
+    }
+    const auto rstd = static_cast<float>(1.0 / std::sqrt(sq_y));
     rstd_out = rstd;
     for (int j = 0; j < width; ++j) {
         out[j] *= rstd;
@@ -230,24 +242,52 @@ inline void simbav2_lerp_norm_bwd_cpu_ref(
     int width,
     float* d_x,
     float* d_r,
-    float& d_alpha
+    float& d_alpha,
+    float eps = 1.0e-6f
 ) noexcept {
-    const float one_minus_a = 1.0f - alpha;
-    double dot = 0.0;
+    auto sq_x = static_cast<double>(eps);
+    auto sq_r = static_cast<double>(eps);
     for (int j = 0; j < width; ++j) {
-        const float y_hat = (one_minus_a * x[j] + alpha * r[j]) * rstd;
-        dot += static_cast<double>(d_out[j]) * static_cast<double>(y_hat);
+        sq_x += static_cast<double>(x[j]) * static_cast<double>(x[j]);
+        sq_r += static_cast<double>(r[j]) * static_cast<double>(r[j]);
     }
-    const auto dot_f = static_cast<float>(dot);
-    double da = 0.0;
+    const double inv_x = 1.0 / std::sqrt(sq_x);
+    const double inv_r = 1.0 / std::sqrt(sq_r);
+    const double a = static_cast<double>(alpha);
+    const double one_minus_a = 1.0 - a;
+    const double rstd_d = static_cast<double>(rstd);
+
+    double dot_gy = 0.0;
+    double dot_gx = 0.0;
+    double dot_gr = 0.0;
+    double dot_yx = 0.0;
+    double dot_yr = 0.0;
     for (int j = 0; j < width; ++j) {
-        const float y_hat = (one_minus_a * x[j] + alpha * r[j]) * rstd;
-        const float d_yraw = rstd * (d_out[j] - y_hat * dot_f);
-        d_x[j] = one_minus_a * d_yraw;
-        d_r[j] = alpha * d_yraw;
-        da += static_cast<double>(d_yraw) * static_cast<double>(r[j] - x[j]);
+        const double x_hat = static_cast<double>(x[j]) * inv_x;
+        const double r_hat = static_cast<double>(r[j]) * inv_r;
+        const double g = static_cast<double>(d_out[j]);
+        const double y_hat = (one_minus_a * x_hat + a * r_hat) * rstd_d;
+        dot_gy += g * y_hat;
+        dot_gx += g * x_hat;
+        dot_gr += g * r_hat;
+        dot_yx += y_hat * x_hat;
+        dot_yr += y_hat * r_hat;
     }
-    d_alpha = static_cast<float>(da);
+    const double dy_dot_x = rstd_d * (dot_gx - dot_gy * dot_yx);
+    const double dy_dot_r = rstd_d * (dot_gr - dot_gy * dot_yr);
+    d_alpha = static_cast<float>(dy_dot_r - dy_dot_x);
+
+    const double scale_x = inv_x * one_minus_a;
+    const double scale_r = inv_r * a;
+    for (int j = 0; j < width; ++j) {
+        const double x_hat = static_cast<double>(x[j]) * inv_x;
+        const double r_hat = static_cast<double>(r[j]) * inv_r;
+        const double g = static_cast<double>(d_out[j]);
+        const double y_hat = (one_minus_a * x_hat + a * r_hat) * rstd_d;
+        const double d_yraw = rstd_d * (g - y_hat * dot_gy);
+        d_x[j] = static_cast<float>(scale_x * (d_yraw - x_hat * dy_dot_x));
+        d_r[j] = static_cast<float>(scale_r * (d_yraw - r_hat * dy_dot_r));
+    }
 }
 
 inline void deltanet_m2_step_opp_cpu_ref(

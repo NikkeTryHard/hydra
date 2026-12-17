@@ -482,7 +482,11 @@ def test_3_offline_tpu_v6e_hlo_hygiene(*, full_export: bool = False) -> None:
         ln for ln in mlir_fk.splitlines() if "stablehlo.custom_call @tpu_custom_call" in ln
     )
     assert cc_fk.count("hydra_stem_pack_3g_fwd") == 1
-    assert cc_fk.count("hydra_bvt_s0_fwd") == 1 and cc_fk.count("hydra_bvt_s1_fwd") == 1
+    assert (
+        cc_fk.count("hydra_bvt_s0_fwd") == 1
+        and cc_fk.count("hydra_bvt_s1_fwd") == 1
+        and cc_fk.count("hydra_bvt_s2_fwd") == 1
+    )
     assert cc_fk.count("edit_scorer_chosen_sb_vmem_fwd") == 3
     assert cc_fk.count("edit_scorer_chosen_sb_vmem_bwd") == 3
 

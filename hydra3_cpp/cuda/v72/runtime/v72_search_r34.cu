@@ -1554,10 +1554,18 @@ void populate_bayes_pre_event_world_state(
     }
 
     mahcu::u8 mask[mahcu::kMaxActions]{};
-    const mahcu::RuleConfig rcfg = mahcu::RuleConfig::tenhou_houou();
+    const mahcu::RuleConfig rcfg = get_active_agari_rule_config_tls();
+    // rollback_public_state_to restores next_deck_ix to opp's post-draw value, so live draws
+    // remaining after this draw is (next_deck_ix - last_deck_ix + 1), matching rules.hpp:235.
+    const int live_draws_left = std::max(
+        0,
+        static_cast<int>(st_out.round.next_deck_ix) - static_cast<int>(st_out.round.last_deck_ix) +
+            1
+    );
+    st_out.round.is_haitei = (live_draws_left == 0);
     if (ev.is_tsumogiri && t37 >= 0 && t37 < mahcu::kTileTypesWithRed && h37[t37] > 0) {
         st_out.round.last_draw = static_cast<mahcu::i8>(t37);
-        mahcu::mask_after_draw(tables, st_out, h37, opp, t37, rcfg, -1, mask);
+        mahcu::mask_after_draw(tables, st_out, h37, opp, t37, rcfg, live_draws_left, mask);
     } else {
         st_out.round.last_draw = -1;
         for (int f = 0; f < mahcu::kTileTypesWithRed; ++f) {
@@ -1571,10 +1579,9 @@ void populate_bayes_pre_event_world_state(
                 mask[mahcu::kTileTypesWithRed + type] = can_kan ? 1U : 0U;
             }
         }
-        const int rem = static_cast<int>(st_out.round.next_deck_ix) -
-            static_cast<int>(st_out.round.last_deck_ix);
         const bool can_riichi = !st_out.players.riichi[opp] &&
-            st_out.players.is_hand_concealed[opp] && rem >= mahcu::kMinLiveDrawsForRiichi &&
+            st_out.players.is_hand_concealed[opp] &&
+            live_draws_left >= mahcu::kMinLiveDrawsForRiichi &&
             st_out.round.score[opp] >= mahcu::kRiichiBetScore &&
             mahcu::hand_can_riichi(tables, h37);
         mask[mahcu::kActionRiichi] = can_riichi ? 1U : 0U;
@@ -1902,11 +1909,15 @@ void v72_extract_public_search_state(
             ++n_dora_ind;
         }
     }
+    const mahcu::RuleConfig active_rules = get_active_agari_rule_config_tls();
     const bool hero_riichi = (st.players.riichi[hero] != 0);
     oo.hero_riichi = hero_riichi ? 1U : 0U;
-    oo.num_ura_slots = static_cast<std::uint8_t>(std::clamp(n_dora_ind, 0, 5));
+    oo.num_ura_slots = active_rules.enable_ura_dora
+        ? static_cast<std::uint8_t>(std::clamp(n_dora_ind, 0, 5))
+        : static_cast<std::uint8_t>(0U);
     oo.ura_hit_probs[0] = 1.0F;
-    const bool hero_ippatsu = (st.players.ippatsu[hero] != 0) && hero_riichi;
+    const bool hero_ippatsu =
+        active_rules.enable_ippatsu && (st.players.ippatsu[hero] != 0) && hero_riichi;
     const bool hero_dbl_riichi = (st.players.double_riichi[hero] != 0);
     int ron_base_fan = 0;
     int ron_base_fu = 30;
@@ -1933,9 +1944,9 @@ void v72_extract_public_search_state(
                 st.round.round / mahcu::kPlayers,
                 st.round.seat_wind[hero],
                 omote_dora,
-                true,
+                active_rules.use_red_fives,
                 nullptr,
-                false
+                active_rules.enable_single_double_yakuman
             );
             const bool is_ym = yv.has_yaku && (yv.fu == 0);
             if (is_ym || yv.has_yaku || sit_han > 0) {
@@ -1945,14 +1956,14 @@ void v72_extract_public_search_state(
                 ron_base_fan = fan;
                 ron_base_fu = fu;
                 ron_is_ym = is_ym;
-                const int bp = mahcu::yaku_score(fan, fu, false);
+                const int bp = mahcu::yaku_score(fan, fu, active_rules.enable_kiriage_mangan);
                 oo.ron_pts = ceil100_hd(bp * ((hero == static_cast<int>(oo.dealer)) ? 6 : 4));
             }
         } else {
             const int fan = std::max(1, 1 + sit_han);
             ron_base_fan = fan;
             ron_base_fu = 30;
-            const int bp = mahcu::yaku_score(fan, 30, false);
+            const int bp = mahcu::yaku_score(fan, 30, active_rules.enable_kiriage_mangan);
             oo.ron_pts = ceil100_hd(bp * ((hero == static_cast<int>(oo.dealer)) ? 6 : 4));
         }
     }
@@ -1982,9 +1993,9 @@ void v72_extract_public_search_state(
                 st.round.round / mahcu::kPlayers,
                 st.round.seat_wind[hero],
                 omote_dora,
-                true,
+                active_rules.use_red_fives,
                 nullptr,
-                false
+                active_rules.enable_single_double_yakuman
             );
             const bool hand_ym = yv.has_yaku && (yv.fu == 0);
             const bool is_ym = hand_ym || pure_first;
@@ -2001,7 +2012,7 @@ void v72_extract_public_search_state(
                 tsumo_base_fan = fan;
                 tsumo_base_fu = fu;
                 tsumo_is_ym = is_ym;
-                oo.tsumo_basic_pts = mahcu::yaku_score(fan, fu, false);
+                oo.tsumo_basic_pts = mahcu::yaku_score(fan, fu, active_rules.enable_kiriage_mangan);
             }
         } else {
             const int fan = pure_first ? 1 : std::max(1, 1 + sit_han);
@@ -2009,7 +2020,7 @@ void v72_extract_public_search_state(
             tsumo_base_fan = fan;
             tsumo_base_fu = fu;
             tsumo_is_ym = pure_first;
-            oo.tsumo_basic_pts = mahcu::yaku_score(fan, fu, false);
+            oo.tsumo_basic_pts = mahcu::yaku_score(fan, fu, active_rules.enable_kiriage_mangan);
         }
     }
 
@@ -2193,8 +2204,14 @@ void v72_extract_public_search_state(
             static_cast<int>(oo.num_ura_slots)
         );
 
-        AgariCertRuleParams cert_rules{};
-        cert_rules.round_limit = std::max(0, static_cast<int>(st.round.round_limit));
+        const AgariCertRuleParams cert_rules = agari_cert_rules_from_rule_config(
+            active_rules,
+            std::max(0, static_cast<int>(st.round.round_limit))
+        );
+        // Active pao (sekinin-barai) alters score transfers and can trigger Tobi or shift rank;
+        // never issue CertTop/CertBottom when mahcu::pao_info indicates liability.
+        const bool hero_pao_active =
+            active_rules.enable_pao && mahcu::pao_info(st, hero, active_rules).active;
         if (oo.can_ron != 0U && ron_base_fan > 0 && oo.ron_target_seat < 4U) {
             AgariCertInput ci{};
             for (int p = 0; p < 4; ++p) {
@@ -2213,6 +2230,7 @@ void v72_extract_public_search_state(
             ci.base_fu = ron_base_fu;
             ci.is_yakuman = ron_is_ym;
             ci.reachable_ura_mask = oo.reachable_ura_mask;
+            ci.pao_active = hero_pao_active;
             oo.ron_cert = static_cast<std::uint8_t>(agari_certify_win(ci, cert_rules));
         }
         if (oo.can_tsumo != 0U && tsumo_base_fan > 0) {
@@ -2233,6 +2251,7 @@ void v72_extract_public_search_state(
             ci.base_fu = tsumo_base_fu;
             ci.is_yakuman = tsumo_is_ym;
             ci.reachable_ura_mask = oo.reachable_ura_mask;
+            ci.pao_active = hero_pao_active;
             oo.tsumo_cert = static_cast<std::uint8_t>(agari_certify_win(ci, cert_rules));
         }
 
@@ -2256,14 +2275,22 @@ void v72_extract_public_search_state(
             for (int k = 0; k < 9; ++k) {
                 if (ron_base_fan > 0) {
                     const int bp = ron_is_ym
-                        ? mahcu::yaku_score(ron_base_fan, 0, false)
-                        : mahcu::yaku_score(ron_base_fan + k, ron_base_fu, false);
+                        ? mahcu::yaku_score(ron_base_fan, 0, active_rules.enable_kiriage_mangan)
+                        : mahcu::yaku_score(
+                              ron_base_fan + k,
+                              ron_base_fu,
+                              active_rules.enable_kiriage_mangan
+                          );
                     oo.ron_pts_by_ura[k] = ceil100_hd(bp * ron_mult);
                 }
                 if (tsumo_base_fan > 0) {
                     oo.tsumo_bp_by_ura[k] = tsumo_is_ym
-                        ? mahcu::yaku_score(tsumo_base_fan, 0, false)
-                        : mahcu::yaku_score(tsumo_base_fan + k, tsumo_base_fu, false);
+                        ? mahcu::yaku_score(tsumo_base_fan, 0, active_rules.enable_kiriage_mangan)
+                        : mahcu::yaku_score(
+                              tsumo_base_fan + k,
+                              tsumo_base_fu,
+                              active_rules.enable_kiriage_mangan
+                          );
                 }
             }
         }
@@ -3110,10 +3137,13 @@ V72SearchR34Result V72SearchR34Engine::search_state(
             if (!valid_world_ids.empty()) {
                 // Step A: Partial-History Residual prior-delta pass over 2 * n_ev <= 6 states.
                 // Evaluates B1_CD1 wall-referenced log-potential delta strictly across each event
-                // H_pre(e) -> H_post(e) so unscored earlier/later public history is 100% preserved.
+                // H_pre(e) -> H_post(e) using `actor` (the model that sampled the worlds) whenever
+                // `actor` fits `ws_fast_`, falling back to `ll_model` only on cross-arch splits.
                 std::vector<float> h_prior_delta(static_cast<Sz>(K), 0.0F);
+                const V72ModelParams* prior_b1_model =
+                    (!actor.cfg.is_priv_qcritic && cfg_matches_fast(actor.cfg)) ? &actor : ll_model;
                 const int pair_n = 2 * n_ev;
-                if (!ll_model->cfg.is_priv_qcritic && pair_n <= max_roll_lanes_) {
+                if (!prior_b1_model->cfg.is_priv_qcritic && pair_n <= max_roll_lanes_) {
                     std::vector<mahcu::State> pair_states(static_cast<Sz>(pair_n));
                     for (int e_i = 0; e_i < n_ev; ++e_i) {
                         const auto& ev = crit_events[static_cast<Sz>(e_i)];
@@ -3131,8 +3161,8 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                     ppv.tok_v71_bf16 = d_roll_tok71_;
                     ppv.desc_i8 = d_roll_desc_d_;
                     ppv.tok_v72_pub_bf16 = d_roll_tok72_;
-                    ppv.events_u32 = ll_model->cfg.enable_event_gru ? d_roll_ev_ : nullptr;
-                    ppv.event_lens = ll_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr;
+                    ppv.events_u32 = prior_b1_model->cfg.enable_event_gru ? d_roll_ev_ : nullptr;
+                    ppv.event_lens = prior_b1_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr;
                     batch_roll_->encode_packet_v72_dense_async(ppv, stream, pair_n);
                     ck(cudaMemsetAsync(d_roll_tc2_, 0, 8U, stream), "bayes prior ztc");
                     const U32 p_cap =
@@ -3143,7 +3173,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                         0U,
                         stream>>>(
                         {d_roll_desc_d_,
-                         ll_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr,
+                         prior_b1_model->cfg.enable_event_gru ? d_roll_evl_ : nullptr,
                          nullptr,
                          nullptr,
                          d_roll_desc_c_,
@@ -3167,18 +3197,20 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                         fin_p.desc_i8 = d_roll_desc_c_;
                         fin_p.offsets = d_roll_offs_;
                         fin_p.legal_count = d_roll_lc_;
-                        fin_p.events_u32 =
-                            (ll_model->cfg.enable_event_gru && p_ev > 0) ? d_roll_ev_ : nullptr;
-                        fin_p.event_lens =
-                            (ll_model->cfg.enable_event_gru && p_ev > 0) ? d_roll_evl_ : nullptr;
+                        fin_p.events_u32 = (prior_b1_model->cfg.enable_event_gru && p_ev > 0)
+                            ? d_roll_ev_
+                            : nullptr;
+                        fin_p.event_lens = (prior_b1_model->cfg.enable_event_gru && p_ev > 0)
+                            ? d_roll_evl_
+                            : nullptr;
                         fin_p.event_seq_len =
-                            (ll_model->cfg.enable_event_gru && p_ev > 0) ? p_ev : 0;
+                            (prior_b1_model->cfg.enable_event_gru && p_ev > 0) ? p_ev : 0;
                         fin_p.event_stride =
-                            (ll_model->cfg.enable_event_gru && p_ev > 0) ? kV72MaxEvents : 0;
+                            (prior_b1_model->cfg.enable_event_gru && p_ev > 0) ? kV72MaxEvents : 0;
                         fin_p.skip_value_head = true;
                         fin_p.skip_belief_heads = false;
                         V72ForwardOutput fout_p{};
-                        v72_model_forward(*ll_model, ws_fast_, fin_p, fout_p, false, stream);
+                        v72_model_forward(*prior_b1_model, ws_fast_, fin_p, fout_p, false, stream);
                         if (fout_p.b1_logits != nullptr) {
                             std::vector<float> h_b1_pair(static_cast<Sz>(pair_n) * 148U, 0.0F);
                             ck(cudaMemcpyAsync(
@@ -4598,11 +4630,10 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         c_st.eq_logits_opt = nullptr;
         const int confirm_riichi_invalid =
             base_.sample_worlds_only(actor, bnet_opt, c_st, cbc, stream);
-        int Kc_eff = Kc;
+        int Kc_eff = (confirm_riichi_invalid >= Kc) ? 0 : Kc;
         const int* d_cperm = nullptr;
         std::vector<int> c_valid;
-        if (confirm_riichi_invalid > 0 && confirm_riichi_invalid < Kc &&
-            base_.last_world_valid_dev() != nullptr) {
+        if (Kc_eff > 0 && confirm_riichi_invalid > 0 && base_.last_world_valid_dev() != nullptr) {
             ck(cudaMemcpyAsync(
                    h_world_valid_pin_,
                    base_.last_world_valid_dev(),
@@ -4618,7 +4649,9 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                     c_valid.push_back(k);
                 }
             }
-            if (!c_valid.empty() && static_cast<int>(c_valid.size()) < Kc) {
+            if (c_valid.empty()) {
+                Kc_eff = 0;
+            } else if (static_cast<int>(c_valid.size()) < Kc) {
                 Kc_eff = static_cast<int>(c_valid.size());
                 ck(cudaMemcpyAsync(
                        d_world_perm_,
@@ -4631,70 +4664,85 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                 d_cperm = d_world_perm_;
             }
         }
-        v72_r3_unpack_bnet_worlds_kernel<<<static_cast<unsigned int>(Kc_eff), 128U, 0U, stream>>>(
-            {base_.last_worlds_dev(),
-             d_cperm,
-             d_opp_hands_,
-             d_opp_aka_,
-             d_wall_bag_,
-             d_wall_aka_,
-             d_world_seeds_,
-             Kc_eff,
-             cfg.rng_seed ^ static_cast<U64>(0xBEEF72009911ULL)}
-        );
-        batch_worlds_->tile_worlds_from_async(*batch_root1_, 1, Kc_eff, stream);
-        mahcu::BeliefWorldInjectViews civ = iv;
-        civ.num_worlds = Kc_eff;
-        batch_worlds_->inject_belief_worlds_async(civ, stream);
-
-        const std::vector<int> pair_cands = {best_i, prior_best};
-        run_rollout_wave(
-            pair_cands,
-            0,
-            Kc_eff,
-            res.best_continuation_policy,
-            c_valid.empty() ? nullptr : c_valid.data()
-        );
-        const double prior_delta = use_tau
-            ? (static_cast<double>(eff_tb) *
-               (static_cast<double>(log_pi[static_cast<Sz>(best_i)]) -
-                static_cast<double>(log_pi[static_cast<Sz>(prior_best)])))
-            : 0.0;
-        std::vector<double> c_diffs(static_cast<Sz>(Kc_eff), 0.0);
-        double c_mean = 0.0;
-        for (int k = 0; k < Kc_eff; ++k) {
-            double u_best = static_cast<double>(h_leaf_util_pin_[k]);
-            double u_prior = static_cast<double>(h_leaf_util_pin_[Kc_eff + k]);
-            if (is_oorasu && !cfg.ataraxos_core) {
-                u_best = 0.5 * u_best + 0.5 * static_cast<double>(res.q_r3[best_i]);
-                u_prior = 0.5 * u_prior + 0.5 * static_cast<double>(res.q_r3[prior_best]);
+        if (Kc_eff <= 0) {
+            // Abort confirmation rollout cleanly when 100% of confirmation worlds fail hard
+            // declared-Riichi tenpai validation (never roll out invalid Riichi worlds!).
+            res.confirm_eb_lower = 0.0F;
+            res.confirm_worlds_run = 0;
+            if (cfg.use_sparta_guard) {
+                best_i = prior_best;
             }
-            c_diffs[static_cast<Sz>(k)] = prior_delta + (u_best - u_prior);
-            c_mean += c_diffs[static_cast<Sz>(k)];
-        }
-        c_mean /= static_cast<double>(Kc_eff);
-        double c_ss = 0.0;
-        for (int k = 0; k < Kc_eff; ++k) {
-            const double df = c_diffs[static_cast<Sz>(k)] - c_mean;
-            c_ss += df * df;
-        }
-        const double c_se = std::sqrt(
-            c_ss / (static_cast<double>(Kc_eff) * static_cast<double>(std::max(1, Kc_eff - 1)))
-        );
-        // Paired one-sided Student-t confirmation LCB on independent fresh worlds Kc_eff
-        // (Cornish-Fisher expansion of t_{1-alpha, df} matching one-sided normal quantile z_base).
-        const double z_base = std::max(1.645, static_cast<double>(cfg.sparta_z));
-        const double df = static_cast<double>(std::max(1, Kc_eff - 1));
-        const double z2 = z_base * z_base;
-        const double z3 = z2 * z_base;
-        const double z5 = z3 * z2;
-        const double t_crit = z_base + (z3 + z_base) / (4.0 * df) +
-            (5.0 * z5 + 16.0 * z3 + 3.0 * z_base) / (96.0 * df * df);
-        const double confirm_lcb = c_mean - t_crit * c_se;
-        res.confirm_eb_lower = static_cast<float>(confirm_lcb);
-        res.confirm_worlds_run = Kc_eff;
-        if (cfg.use_sparta_guard && confirm_lcb <= 0.0) {
-            best_i = prior_best;
+        } else {
+            v72_r3_unpack_bnet_worlds_kernel<<<
+                static_cast<unsigned int>(Kc_eff),
+                128U,
+                0U,
+                stream>>>(
+                {base_.last_worlds_dev(),
+                 d_cperm,
+                 d_opp_hands_,
+                 d_opp_aka_,
+                 d_wall_bag_,
+                 d_wall_aka_,
+                 d_world_seeds_,
+                 Kc_eff,
+                 cfg.rng_seed ^ static_cast<U64>(0xBEEF72009911ULL)}
+            );
+            batch_worlds_->tile_worlds_from_async(*batch_root1_, 1, Kc_eff, stream);
+            mahcu::BeliefWorldInjectViews civ = iv;
+            civ.num_worlds = Kc_eff;
+            batch_worlds_->inject_belief_worlds_async(civ, stream);
+
+            const std::vector<int> pair_cands = {best_i, prior_best};
+            run_rollout_wave(
+                pair_cands,
+                0,
+                Kc_eff,
+                res.best_continuation_policy,
+                c_valid.empty() ? nullptr : c_valid.data()
+            );
+            const double prior_delta = use_tau
+                ? (static_cast<double>(eff_tb) *
+                   (static_cast<double>(log_pi[static_cast<Sz>(best_i)]) -
+                    static_cast<double>(log_pi[static_cast<Sz>(prior_best)])))
+                : 0.0;
+            std::vector<double> c_diffs(static_cast<Sz>(Kc_eff), 0.0);
+            double c_mean = 0.0;
+            for (int k = 0; k < Kc_eff; ++k) {
+                double u_best = static_cast<double>(h_leaf_util_pin_[k]);
+                double u_prior = static_cast<double>(h_leaf_util_pin_[Kc_eff + k]);
+                if (is_oorasu && !cfg.ataraxos_core) {
+                    u_best = 0.5 * u_best + 0.5 * static_cast<double>(res.q_r3[best_i]);
+                    u_prior = 0.5 * u_prior + 0.5 * static_cast<double>(res.q_r3[prior_best]);
+                }
+                c_diffs[static_cast<Sz>(k)] = prior_delta + (u_best - u_prior);
+                c_mean += c_diffs[static_cast<Sz>(k)];
+            }
+            c_mean /= static_cast<double>(Kc_eff);
+            double c_ss = 0.0;
+            for (int k = 0; k < Kc_eff; ++k) {
+                const double df = c_diffs[static_cast<Sz>(k)] - c_mean;
+                c_ss += df * df;
+            }
+            const double c_se = std::sqrt(
+                c_ss / (static_cast<double>(Kc_eff) * static_cast<double>(std::max(1, Kc_eff - 1)))
+            );
+            // Paired one-sided Student-t confirmation LCB on independent fresh worlds Kc_eff
+            // (Cornish-Fisher expansion of t_{1-alpha, df} matching one-sided normal quantile
+            // z_base).
+            const double z_base = std::max(1.645, static_cast<double>(cfg.sparta_z));
+            const double df = static_cast<double>(std::max(1, Kc_eff - 1));
+            const double z2 = z_base * z_base;
+            const double z3 = z2 * z_base;
+            const double z5 = z3 * z2;
+            const double t_crit = z_base + (z3 + z_base) / (4.0 * df) +
+                (5.0 * z5 + 16.0 * z3 + 3.0 * z_base) / (96.0 * df * df);
+            const double confirm_lcb = c_mean - t_crit * c_se;
+            res.confirm_eb_lower = static_cast<float>(confirm_lcb);
+            res.confirm_worlds_run = Kc_eff;
+            if (cfg.use_sparta_guard && confirm_lcb <= 0.0) {
+                best_i = prior_best;
+            }
         }
     } else if (
         cfg.use_sparta_guard && best_i != prior_best && res.sparta_z_vs_prior < cfg.sparta_z

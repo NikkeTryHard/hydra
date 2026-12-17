@@ -110,8 +110,13 @@ inline void enable_per_seat_queues_on_state(
     // whenever an earlier call shifted phase so peek_seat_draw_ix != linear next_ix.
     if (s.round.target >= 0 && !s.round.kan_declared && s.round.last_player >= 0) {
         const int next_drawer = next_seat(static_cast<int>(s.round.last_player));
-        const int new_next_ix =
-            peek_seat_draw_ix(s.round.deck, s.round.seat_draw_cnt, dealer, next_drawer);
+        const int new_next_ix = peek_seat_draw_ix(
+            s.round.deck,
+            s.round.seat_draw_cnt,
+            dealer,
+            next_drawer,
+            static_cast<int>(s.round.last_deck_ix)
+        );
         if (new_next_ix != next_ix) {
             const int new_next_tile = static_cast<int>(s.round.deck[new_next_ix]);
             const int new_next_type = (new_next_tile >= 0 && new_next_tile < kTileTypesWithRed)
@@ -1413,6 +1418,7 @@ inline void reshuffle_opening_deal_state(
 
 template <typename T>
 struct AlignedSlab {
+    std::shared_ptr<void> owner;
     T* ptr = nullptr;
     std::size_t count = 0;
 
@@ -1422,21 +1428,19 @@ struct AlignedSlab {
         allocate(n);
     }
 
-    ~AlignedSlab() {
-        reset();
-    }
+    ~AlignedSlab() = default;
 
     AlignedSlab(const AlignedSlab&) = delete;
     AlignedSlab& operator=(const AlignedSlab&) = delete;
 
-    AlignedSlab(AlignedSlab&& o) noexcept : ptr(o.ptr), count(o.count) {
+    AlignedSlab(AlignedSlab&& o) noexcept : owner(std::move(o.owner)), ptr(o.ptr), count(o.count) {
         o.ptr = nullptr;
         o.count = 0;
     }
 
     AlignedSlab& operator=(AlignedSlab&& o) noexcept {
         if (this != &o) {
-            reset();
+            owner = std::move(o.owner);
             ptr = o.ptr;
             count = o.count;
             o.ptr = nullptr;
@@ -1454,17 +1458,31 @@ struct AlignedSlab {
         const std::size_t bytes = ((n * sizeof(T) + 4095U) / 4096U) * 4096U;
         void* p = nullptr;
         if (posix_memalign(&p, 4096U, bytes) != 0 || p == nullptr) {
+            count = 0;
             throw std::bad_alloc();
         }
         std::memset(p, 0, bytes);
+        try {
+            owner = std::shared_ptr<void>(p, [](void* q) noexcept {
+                std::free(q);
+            });
+        } catch (...) {
+            std::free(p);
+            count = 0;
+            throw;
+        }
         ptr = static_cast<T*>(p);
     }
 
+    void alias(const std::shared_ptr<void>& shared_owner, T* sub_ptr, std::size_t n) noexcept {
+        owner = shared_owner;
+        ptr = sub_ptr;
+        count = n;
+    }
+
     void reset() noexcept {
-        if (ptr != nullptr) {
-            std::free(ptr);
-            ptr = nullptr;
-        }
+        owner.reset();
+        ptr = nullptr;
         count = 0;
     }
 };
@@ -1650,10 +1668,14 @@ struct CohortBuffers {
     int actual_tc = 0;
     int overflow_count = 0;
 
-    // 4 KiB-aligned slabs for zero-copy nanobind ndarray views & fast PCIe DMA
+    // 4 KiB-aligned slabs for zero-copy nanobind ndarray views & fast PCIe DMA.
+    // Single contiguous flat_raw_k_slices(1, B) slab backs the 10 rollout/training fields below
+    // (512-byte aligned per slice) so pure self-play uploads once with 0.000 ms pack copy!
+    FlatRawKLayout raw1_layout{};
+    AlignedSlab<u32> raw1_u32;  // [raw1_layout.total_words]
     AlignedSlab<u16> tok_pub;  // [B, 39, 112] BF16 raw uint16 bits
     AlignedSlab<u16>
-        tok_pub_pad128;  // [B, 39, 128] BF16 raw uint16 bits (cols 112..127 = 0, zero PJRT transpose!)
+        tok_pub_pad128;  // [B, 39, 128] BF16 raw uint16 bits (aliased into raw1_u32, cols 112..127 = 0)
     AlignedSlab<u16> priv_extra;  // [B, 39, 16]  BF16 raw uint16 bits
     AlignedSlab<u32> events_u32;  // [B, 72]
     AlignedSlab<i32> event_lens;  // [B]
@@ -1705,6 +1727,7 @@ struct CohortBuffers {
         call_opp_u8;  // [B] 1 if current state has legal chi/pon/open-kan (zero Python scan!)
     AlignedSlab<u8> riichi_opp_u8;  // [B] 1 if current state has legal riichi
     AlignedSlab<u8> win_opp_u8;  // [B] 1 if current state has legal ron/tsumo
+    AlignedSlab<float> tv_weight_f32;  // [B] L1-cached G1-TV stratified capture weight in [1, 8]
     // Per-step cohort scalar sums: [call_opp, call_ch, riichi_opp, riichi_ch, win_leg, win_ch, ron, tsumo, kyoku, term]
     AlignedSlab<u32> step_stats_u32;  // [10]
 
@@ -1804,30 +1827,43 @@ struct CohortBuffers {
     void init(int b, int tc_mult = 16, bool enable_aivat_vr2 = false) {
         batch = b;
         max_tc = b * tc_mult;
-        tok_pub.allocate(
-            static_cast<std::size_t>(b) * static_cast<std::size_t>(kTpuTokenFloatsV72)
+        const std::size_t bu = static_cast<std::size_t>(b);
+        tok_pub.allocate(bu * static_cast<std::size_t>(kTpuTokenFloatsV72));
+
+        // Back all 10 rollout/training fields directly in ONE 4 KiB-aligned raw1_u32 slab
+        // (exact flat_raw_k_slices(1, b) layout, 512-byte aligned per slice -> 0 pack memcpy!).
+        raw1_layout = compute_flat_raw_k_layout(1, b);
+        raw1_u32.allocate(raw1_layout.total_words);
+        auto bind_raw1 = [&](auto& slab, const SliceU32& sl, std::size_t elem_count) {
+            using ElemT = std::remove_pointer_t<decltype(slab.ptr)>;
+            slab.alias(
+                raw1_u32.owner,
+                static_cast<ElemT*>(static_cast<void*>(raw1_u32.ptr + sl.start)),
+                elem_count
+            );
+        };
+        bind_raw1(tok_pub_pad128, raw1_layout.tok_pub_pad128_u16, bu * 39U * 128U);
+        bind_raw1(
+            priv_extra,
+            raw1_layout.priv_extra_u16,
+            bu * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72)
         );
-        tok_pub_pad128.allocate(static_cast<std::size_t>(b) * 39U * 128U);
-        priv_extra.allocate(
-            static_cast<std::size_t>(b) *
-            static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72)
-        );
-        events_u32.allocate(static_cast<std::size_t>(b) * 72U);
-        event_lens.allocate(static_cast<std::size_t>(b));
+        bind_raw1(events_u32, raw1_layout.events_u32, bu * 72U);
+        bind_raw1(event_lens, raw1_layout.event_lens, bu);
         desc_compact.allocate(static_cast<std::size_t>(max_tc) * 16U);
-        desc_bk.allocate(static_cast<std::size_t>(b) * 32U * 16U);
-        cand_action_id_bk.allocate(static_cast<std::size_t>(b) * 32U);
-        std::fill_n(cand_action_id_bk.ptr, static_cast<std::size_t>(b) * 32U, -1);
+        bind_raw1(desc_bk, raw1_layout.desc_bk, bu * 32U * 16U);
+        cand_action_id_bk.allocate(bu * 32U);
+        std::fill_n(cand_action_id_bk.ptr, bu * 32U, -1);
         cand_game_id.allocate(static_cast<std::size_t>(max_tc));
         cand_action_id.allocate(static_cast<std::size_t>(max_tc));
-        cand_offsets.allocate(static_cast<std::size_t>(b));
-        legal_counts.allocate(static_cast<std::size_t>(b));
-        b1_cd1_u8.allocate(static_cast<std::size_t>(b) * 4U * 37U);
-        b2_wait_u64.allocate(static_cast<std::size_t>(b) * 3U);
-        b2_danger_u64.allocate(static_cast<std::size_t>(b) * 3U);
+        cand_offsets.allocate(bu);
+        bind_raw1(legal_counts, raw1_layout.legal_counts, bu);
+        bind_raw1(b1_cd1_u8, raw1_layout.b1_cd1_u8, bu * 4U * 37U);
+        bind_raw1(b2_wait_u64, raw1_layout.b2_wait_u32, bu * 3U);
+        bind_raw1(b2_danger_u64, raw1_layout.b2_danger_u32, bu * 3U);
 
-        actor_seat.allocate(static_cast<std::size_t>(b));
-        prev_actor_seat.allocate(static_cast<std::size_t>(b));
+        bind_raw1(actor_seat, raw1_layout.actor_seat, bu);
+        prev_actor_seat.allocate(bu);
         term_done.allocate(static_cast<std::size_t>(b));
         kyoku_done.allocate(static_cast<std::size_t>(b));
         term_rank4.allocate(static_cast<std::size_t>(b) * 4U);
@@ -1852,9 +1888,11 @@ struct CohortBuffers {
         is_terminated.allocate(static_cast<std::size_t>(b));
         dead_cleared.allocate(static_cast<std::size_t>(b));
         fork_frozen.allocate(static_cast<std::size_t>(b));
-        call_opp_u8.allocate(static_cast<std::size_t>(b));
-        riichi_opp_u8.allocate(static_cast<std::size_t>(b));
-        win_opp_u8.allocate(static_cast<std::size_t>(b));
+        call_opp_u8.allocate(bu);
+        riichi_opp_u8.allocate(bu);
+        win_opp_u8.allocate(bu);
+        tv_weight_f32.allocate(bu);
+        std::fill_n(tv_weight_f32.ptr, bu, 1.0F);
         step_stats_u32.allocate(10U);
         if (enable_aivat_vr2) {
             aivat_step_delta.allocate(
@@ -3470,6 +3508,58 @@ public:
         return fb;
     }
 
+    // Fast L1-cached G1-TV stratified Bernoulli capture selector matching tpu_buffers.py:469-522.
+    // Eliminates ~21-33 ms/gen Python/NumPy per-step allocation + cold tok_pub cache scans.
+    std::vector<i32> select_tv_capture(
+        int cohort,
+        float c_tv,
+        float p_calib,
+        int crn_group,
+        int total_lanes,
+        u64 step_seed,
+        const u8* hero_mask = nullptr
+    ) const {
+        check_cohort(cohort);
+        const auto& bf = bufs_[cohort];
+        std::vector<i32> selected;
+        selected.reserve(16U);
+        const int base = cohort * batch_;
+        for (int g = 0; g < batch_; ++g) {
+            if (bf.legal_counts.ptr[g] < 2) {
+                continue;
+            }
+            if (hero_mask != nullptr && hero_mask[g] == 0U) {
+                continue;
+            }
+            const int gl = base + g;
+            bool is_ho = false;
+            if (crn_group == 4) {
+                if (total_lanes >= 32) {
+                    is_ho = (((gl >> 2) & 7) == 0);
+                } else if (total_lanes >= 8) {
+                    is_ho = ((gl >> 2) == 0);
+                }
+            } else if (total_lanes >= 8) {
+                is_ho = ((gl & 7) == 0);
+            } else if (total_lanes >= 2) {
+                is_ho = (gl == 0);
+            }
+            const float p_t = is_ho ? p_calib : std::min(1.0F, c_tv * bf.tv_weight_f32.ptr[g]);
+            if (p_t <= 0.0F) {
+                continue;
+            }
+            u64 z = step_seed + (static_cast<u64>(g) + 1ULL) * 0x9E3779B97F4A7C15ULL;
+            z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+            z = z ^ (z >> 31U);
+            const float u = static_cast<float>(z >> 40U) * (1.0F / 16777216.0F);
+            if (u < p_t) {
+                selected.push_back(static_cast<i32>(g));
+            }
+        }
+        return selected;
+    }
+
     // Wave-8.5C Method 3: C++ double-buffered raw-K rollout staging into 1D uint32 flat slabs.
     void init_raw_k_staging(int k_steps, int num_slots = 4) {
         if (k_steps <= 0 || num_slots <= 0 || num_slots > 64) {
@@ -3983,6 +4073,7 @@ private:
         bf.call_opp_u8.ptr[g] = 0U;
         bf.riichi_opp_u8.ptr[g] = 0U;
         bf.win_opp_u8.ptr[g] = 0U;
+        bf.tv_weight_f32.ptr[g] = 1.0F;
         std::memset(bf.desc_bk.ptr + gu * 32U * 16U, 0, 32U * 16U);
         std::fill_n(bf.cand_action_id_bk.ptr + gu * 32U, 32U, -1);
     }
@@ -4098,6 +4189,52 @@ private:
         bf.call_opp_u8.ptr[g] = has_call;
         bf.riichi_opp_u8.ptr[g] = has_riichi;
         bf.win_opp_u8.ptr[g] = has_win;
+
+        // L1-hot G1-TV stratified capture weight matching tpu_buffers.py:490-515 bit-for-bit!
+        float tv_w = 1.0F;
+        if (has_riichi != 0U) {
+            tv_w += 7.0F;
+        } else if (has_call != 0U) {
+            tv_w += 5.0F;
+        }
+        bool opp_threat = false;
+        constexpr std::size_t kTokW = static_cast<std::size_t>(kTpuTokenWidthV72);
+        for (std::size_t r = 35U; r < 38U; ++r) {
+            const u16* row_ptr = pub_dst + r * kTokW;
+            if (row_ptr[26U] != 0U || row_ptr[33U] >= 0x3F00U) {
+                opp_threat = true;
+                break;
+            }
+        }
+        if (opp_threat) {
+            tv_w += 5.0F;
+        }
+        const int rnd_id = static_cast<int>(s.round.round);
+        if (rnd_id >= 6) {
+            tv_w += 5.0F;
+        } else if (rnd_id >= 4) {
+            const int seat_tv = static_cast<int>(s.current_player) & 3;
+            const int hs_tv = s.round.score[seat_tv];
+            int min_diff = 100000;
+            for (int p = 0; p < 4; ++p) {
+                if (p != seat_tv) {
+                    const int d = std::abs(s.round.score[p] - hs_tv);
+                    if (d < min_diff) {
+                        min_diff = d;
+                    }
+                }
+            }
+            if (min_diff <= 40) {
+                tv_w += 3.0F;
+            }
+        }
+        if (tv_w > 8.0F) {
+            tv_w = 8.0F;
+        }
+        if (pub_dst[34U * kTokW + 56U] != 0U) {
+            tv_w = 1.0F;
+        }
+        bf.tv_weight_f32.ptr[g] = tv_w;
     }
 
     static void copy_encoded_lane(
@@ -4172,6 +4309,7 @@ private:
         bf.call_opp_u8.ptr[du] = bf.call_opp_u8.ptr[su];
         bf.riichi_opp_u8.ptr[du] = bf.riichi_opp_u8.ptr[su];
         bf.win_opp_u8.ptr[du] = bf.win_opp_u8.ptr[su];
+        bf.tv_weight_f32.ptr[du] = bf.tv_weight_f32.ptr[su];
     }
 
     void compact_descriptors(int cohort) noexcept {

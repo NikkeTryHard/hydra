@@ -57,6 +57,13 @@ _GRAPH_EDGE_RE = re.compile(r'^"(0x[0-9a-fA-F]+)" -> "(0x[0-9a-fA-F]+)"')
 
 _RUST_BC_MANIFEST = "native/bc/Cargo.toml"
 _RUST_BC_STATICLIB = "native/bc/target/release/libhydra3_bc.a"
+TPU_CPU_CORE_TESTS = (
+    "hydra3_tpu/tests/test_p0_clean_zerorl.py",
+    "hydra3_tpu/tests/test_vr2_tpu.py",
+    "hydra3_tpu/tests/test_zero_risk_regressions.py",
+    "hydra3_tpu/tests/test_tier1_parity.py",
+    "hydra3_tpu/tests/test_production_features.py",
+)
 
 
 @dataclass(frozen=True)
@@ -69,6 +76,30 @@ class AffectedPlan:
     affected_ctests: tuple[str, ...] = ()
     total_ctests: int = 0
     needs_rust_rebuild: bool = False
+    affected_script_tests: bool = False
+    affected_tpu_tests: tuple[str, ...] = ()
+    affected_tpu_host: bool = False
+
+
+def resolve_affected_non_ctest(
+    changed: Sequence[str],
+    *,
+    run_all: bool = False,
+) -> tuple[bool, tuple[str, ...], bool]:
+    """Return `(affected_script_tests, affected_tpu_tests, affected_tpu_host)` for `changed`."""
+    if run_all:
+        return True, TPU_CPU_CORE_TESTS, True
+    script_hit = any(rel.startswith("scripts/") or rel == "pyproject.toml" for rel in changed)
+    tpu_host_hit = any(
+        rel.startswith(("hydra3_tpu/cpp/", "mahcu/include/", "mahcu/src/")) for rel in changed
+    )
+    tpu_tests: set[str] = set()
+    for rel in changed:
+        if rel.startswith("hydra3_tpu/tests/") and rel.endswith(".py"):
+            tpu_tests.add(rel)
+        elif rel.startswith(("hydra3_tpu/", "mahcu/include/", "mahcu/src/", "mahcu/assets/")):
+            tpu_tests.update(TPU_CPU_CORE_TESTS)
+    return script_hit, tuple(sorted(tpu_tests)), tpu_host_hit
 
 
 def is_rust_bc_source(rel: str) -> bool:
@@ -114,7 +145,13 @@ def rebuild_rust_bc(repo_dir: str) -> int:
         return 2
     cmd = ["cargo", "build", "--release", "--manifest-path", manifest]
     print(f"[affected] rebuilding stale Rust archive: {' '.join(cmd)}", flush=True)
-    return subprocess.run(cmd, cwd=repo_dir, check=False).returncode
+    rc = subprocess.run(cmd, cwd=repo_dir, check=False).returncode
+    if rc == 0:
+        lib_path = os.path.join(repo_dir, _RUST_BC_STATICLIB)
+        if os.path.isfile(lib_path):
+            # Touch mtime so Ninja relinks and staleness checks clear even on no-op Cargo builds.
+            os.utime(lib_path, None)
+    return rc
 
 
 def find_repo_root(start_dir: str) -> str:
@@ -332,14 +369,34 @@ def resolve_affected_binaries(
     bdir_real = os.path.realpath(build_dir)
     changed, diff_label, err = detect_changed_files(repo_real, base_ref)
     if err:
-        return AffectedPlan(True, err, diff_label, tuple(changed), frozenset(target_bins))
+        return AffectedPlan(
+            True,
+            err,
+            diff_label,
+            tuple(changed),
+            frozenset(target_bins),
+            affected_script_tests=True,
+            affected_tpu_tests=TPU_CPU_CORE_TESTS,
+            affected_tpu_host=True,
+        )
     if not changed:
         return AffectedPlan(False, "no changed files", diff_label, (), frozenset())
 
     for rel in changed:
         trig = _global_trigger_reason(rel)
         if trig:
-            return AffectedPlan(True, trig, diff_label, tuple(changed), frozenset(target_bins))
+            return AffectedPlan(
+                True,
+                trig,
+                diff_label,
+                tuple(changed),
+                frozenset(target_bins),
+                affected_script_tests=True,
+                affected_tpu_tests=TPU_CPU_CORE_TESTS,
+                affected_tpu_host=True,
+            )
+
+    script_hit, tpu_tests, tpu_host_hit = resolve_affected_non_ctest(changed)
 
     rust_stale, rust_stale_reason = rust_bc_staleness(repo_real, changed)
     needs_rust_rebuild = rust_stale
@@ -366,9 +423,8 @@ def resolve_affected_binaries(
             needs_rust_rebuild = False
         else:
             print(
-                f"WARNING: [affected] {rust_stale_reason}; libhydra3_bc.a is STATIC IMPORTED "
-                "in CMake (Ninja will not run cargo). Run `pixi run build-bc` first so C++ "
-                "targets do not link stale Rust code.",
+                f"WARNING: [affected] {rust_stale_reason}; run with --build or "
+                "`pixi run build-bc` first so C++ targets do not link stale Rust code.",
                 file=sys.stderr,
                 flush=True,
             )
@@ -477,13 +533,28 @@ def resolve_affected_binaries(
             )
 
     if not seed_ids:
+        non_cpp_notes: list[str] = []
+        if script_hit:
+            non_cpp_notes.append("script tests")
+        if tpu_tests:
+            non_cpp_notes.append(f"{len(tpu_tests)} TPU Python test(s)")
+        if tpu_host_hit:
+            non_cpp_notes.append("test_mahcu_tpu_host")
+        reason = (
+            f"0 C++/CUDA binaries affected; affected non-CTest: {', '.join(non_cpp_notes)}"
+            if non_cpp_notes
+            else "no C++/CUDA binaries affected"
+        )
         return AffectedPlan(
             False,
-            "no C++/CUDA binaries affected",
+            reason,
             diff_label,
             tuple(changed),
             frozenset(),
             needs_rust_rebuild=needs_rust_rebuild,
+            affected_script_tests=script_hit,
+            affected_tpu_tests=tpu_tests,
+            affected_tpu_host=tpu_host_hit,
         )
 
     reachable = _bfs_reachable(seed_ids, fwd)
@@ -500,6 +571,9 @@ def resolve_affected_binaries(
         tuple(changed),
         hit_bins,
         needs_rust_rebuild=needs_rust_rebuild,
+        affected_script_tests=script_hit,
+        affected_tpu_tests=tpu_tests,
+        affected_tpu_host=tpu_host_hit,
     )
 
 
@@ -592,6 +666,9 @@ def resolve_affected_ctests(
             (),
             len(tests),
             needs_rust_rebuild=bin_plan.needs_rust_rebuild,
+            affected_script_tests=True,
+            affected_tpu_tests=TPU_CPU_CORE_TESTS,
+            affected_tpu_host=True,
         )
 
     selected: set[str] = set()
@@ -618,6 +695,9 @@ def resolve_affected_ctests(
         ordered,
         len(tests),
         needs_rust_rebuild=bin_plan.needs_rust_rebuild,
+        affected_script_tests=bin_plan.affected_script_tests,
+        affected_tpu_tests=bin_plan.affected_tpu_tests,
+        affected_tpu_host=bin_plan.affected_tpu_host,
     )
 
 

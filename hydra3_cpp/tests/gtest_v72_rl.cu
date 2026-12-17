@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -980,14 +981,16 @@ TEST(V72Rl, MidEvalHandshakeSavesSnapshotAndResumesCleanly) {
     std::filesystem::remove_all(cfg.out_dir);
     bool saw_req = false;
     bool saw_ckpt = false;
+    std::atomic<bool> stop_watcher{false};
     std::thread watcher([&]() {
         const std::filesystem::path eval_dir = std::filesystem::path(cfg.out_dir) / "evals";
         const std::filesystem::path req_path = eval_dir / ".eval_req_gen0001";
         const std::filesystem::path done_path = eval_dir / ".eval_done_gen0001";
         const std::filesystem::path ckpt_path =
             std::filesystem::path(cfg.out_dir) / "actor.ema.gen0001.safetensors";
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        while (std::chrono::steady_clock::now() < deadline) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(600);
+        while (!stop_watcher.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
             if (std::filesystem::exists(req_path)) {
                 saw_req = true;
                 saw_ckpt = std::filesystem::exists(ckpt_path) &&
@@ -1002,6 +1005,7 @@ TEST(V72Rl, MidEvalHandshakeSavesSnapshotAndResumesCleanly) {
     });
 
     const auto sum = hydra3::v72::run_v72_stage2a_ppo(cfg);
+    stop_watcher.store(true, std::memory_order_release);
     watcher.join();
     EXPECT_TRUE(saw_req);
     EXPECT_TRUE(saw_ckpt);

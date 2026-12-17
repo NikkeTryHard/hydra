@@ -101,20 +101,46 @@ TEST(V8HeadsOptCpu, SimBaV2UnitNormChordAndCentralFdGrad) {
     constexpr float kEps = 1.0e-6f;
     constexpr float kAlpha = 0.15f;
 
+    // Explicitly non-unit inputs (||x||_2 != 1, ||r||_2 != 1) to cover pre-LERP L2Norm.
     std::array<float, kW> x{};
     std::array<float, kW> r{};
     std::array<float, kW> d_out{};
     for (int j = 0; j < kW; ++j) {
-        x[static_cast<std::size_t>(j)] = std::sin(0.37f * static_cast<float>(j + 1));
-        r[static_cast<std::size_t>(j)] = std::cos(0.53f * static_cast<float>(j + 2));
+        x[static_cast<std::size_t>(j)] = 3.7f * std::sin(0.37f * static_cast<float>(j + 1));
+        r[static_cast<std::size_t>(j)] = 0.18f * std::cos(0.53f * static_cast<float>(j + 2));
         d_out[static_cast<std::size_t>(j)] = 0.25f * std::sin(0.71f * static_cast<float>(j + 3));
     }
+    EXPECT_GT(l2_norm(x), 5.0);
+    EXPECT_LT(l2_norm(r), 0.9);
 
     std::array<float, kW> out{};
     float rstd = 0.0f;
     v8d::simbav2_lerp_norm_cpu_ref(x.data(), r.data(), kAlpha, kW, kEps, out.data(), rstd);
 
     EXPECT_NEAR(l2_norm(out), 1.0, 1.0e-5);
+
+    // Pre-LERP L2Norm scale invariance: scaling x and r by distinct positive factors leaves out
+    // invariant up to O(eps).
+    std::array<float, kW> x_scaled{};
+    std::array<float, kW> r_scaled{};
+    for (std::size_t j = 0U; j < static_cast<std::size_t>(kW); ++j) {
+        x_scaled[j] = 0.27f * x[j];
+        r_scaled[j] = 6.4f * r[j];
+    }
+    std::array<float, kW> out_scaled{};
+    float rstd_scaled = 0.0f;
+    v8d::simbav2_lerp_norm_cpu_ref(
+        x_scaled.data(),
+        r_scaled.data(),
+        kAlpha,
+        kW,
+        kEps,
+        out_scaled.data(),
+        rstd_scaled
+    );
+    for (std::size_t j = 0U; j < static_cast<std::size_t>(kW); ++j) {
+        EXPECT_NEAR(out_scaled[j], out[j], 1.0e-4f);
+    }
 
     std::array<float, kW> dx{};
     std::array<float, kW> dr{};
@@ -128,7 +154,8 @@ TEST(V8HeadsOptCpu, SimBaV2UnitNormChordAndCentralFdGrad) {
         kW,
         dx.data(),
         dr.data(),
-        d_alpha
+        d_alpha,
+        kEps
     );
 
     const auto eval_loss =

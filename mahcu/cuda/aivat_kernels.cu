@@ -2196,8 +2196,9 @@ __global__ void __launch_bounds__(kImagBlockThreads, 4) imag_deal_reshuffle_kern
         }
     }
     if (can_tenhou) {
+        // fu == 0 encodes the yakuman multiplier; tsumo() adds +1 for pure_first_turn.
         cm.has_yaku[dealer_u][0] = 1U;
-        cm.fan[dealer_u][0] = 13;
+        cm.fan[dealer_u][0] = 0;
         cm.fu[dealer_u][0] = 0;
     }
 }

@@ -336,7 +336,7 @@ __global__ __launch_bounds__(
             const u8* const dk_peek = batch.deck + deck_idx(lane, 0);
             const int dealer_peek = static_cast<int>((flags1 >> 10U) & 3U);
             const int next_ix =
-                peek_seat_draw_ix(dk_peek, dk_peek + kDeckSeatCntOff, dealer_peek, left);
+                peek_seat_draw_ix(dk_peek, dk_peek + kDeckSeatCntOff, dealer_peek, left, L);
             next_tile = static_cast<int>(dk_peek[next_ix]);
         } else {
             next_tile = static_cast<int>(__ldg(batch.deck + deck_idx(lane, N)));
@@ -750,7 +750,7 @@ __global__ __launch_bounds__(
                 u8* const dk_draw = batch.deck + deck_idx(lane, 0);
                 const int dealer_draw = static_cast<int>((flags1 >> 10U) & 3U);
                 const int draw_ix =
-                    peek_seat_draw_ix(dk_draw, dk_draw + kDeckSeatCntOff, dealer_draw, left);
+                    peek_seat_draw_ix(dk_draw, dk_draw + kDeckSeatCntOff, dealer_draw, left, L);
                 dk_draw[draw_ix] = kDrawnDeckSentinel;
                 dk_draw[kDeckSeatCntOff + left] =
                     static_cast<u8>(dk_draw[kDeckSeatCntOff + left] + 1U);

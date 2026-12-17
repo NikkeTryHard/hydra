@@ -20,6 +20,7 @@ import hashlib
 import inspect
 import json
 import os
+import shutil
 import signal
 import sys
 import time
@@ -27,7 +28,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-_DEFAULT_SCOPED_VMEM_KIB = 73728
+_DEFAULT_SCOPED_VMEM_KIB = 98304
 _scoped_vmem_kib = str(_DEFAULT_SCOPED_VMEM_KIB)
 for _arg_idx, _arg in enumerate(sys.argv[1:], start=1):
     if _arg.startswith("--scoped-vmem-kib="):
@@ -92,14 +93,55 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _fsync_dir(dir_path: Path) -> None:
+    try:
+        dir_fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    with tmp.open("w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except BaseException:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        raise
+
+
+def _link_or_copy_atomic(src: Path, dst: Path) -> None:
+    """Atomically publish `src` to `dst` via hardlink (0 extra space) or fsynced copy fallback."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.tmp.{os.getpid()}")
+    if tmp.exists():
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+    try:
+        try:
+            os.link(src, tmp)
+        except OSError:
+            shutil.copy2(src, tmp)
+            with tmp.open("rb") as f:
+                os.fsync(f.fileno())
+        os.replace(tmp, dst)
+        _fsync_dir(dst.parent)
+    except BaseException:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        raise
 
 
 def _parse_float4(
@@ -215,6 +257,170 @@ def _verify_resume_file_sha256(path: Path, expected_hashes: dict[str, str]) -> N
         )
 
 
+def save_resume_bundle_atomic(
+    *,
+    out_dir: Path,
+    bundle_dir: Path,
+    model_blobs: list[tuple[str, dict[str, np.ndarray], dict[str, str]]],
+    opt_blobs: list[tuple[str, dict[str, np.ndarray], dict[str, str]]],
+    ts_dict: dict[str, Any],
+    meta_dict: dict[str, Any],
+    stage_dir: Path | None = None,
+    tv_ring_staged_path: Path | None = None,
+    eval_ref_src: Path | None = None,
+    league_dir: Path | None = None,
+) -> dict[str, str]:
+    """Atomically stage and swap a complete `resume_bundle/` with `resume_bundle.prev/` backup.
+
+    All files (weights, optimizer states, TV ring, immutable `eval_ref.safetensors`, optional
+    `league/` snapshots, `trainer_state.json`, and `checkpoint_meta.json` WRITTEN LAST) are
+    fsynced inside `resume_bundle.tmp/` before swapping into `resume_bundle/`. Zero in-place
+    tearing on SIGKILL or Colab preemption!
+    """
+    own_stage = stage_dir is None
+    st_dir = bundle_dir.parent / f"{bundle_dir.name}.tmp" if stage_dir is None else Path(stage_dir)
+    if own_stage and st_dir.exists():
+        shutil.rmtree(st_dir)
+    st_dir.mkdir(parents=True, exist_ok=True)
+
+    file_hashes: dict[str, str] = {}
+    for fname, np_blob, meta in model_blobs:
+        p_st = st_dir / fname
+        save_safetensors_numpy(p_st, np_blob, metadata=meta)
+        file_hashes[fname] = _sha256_file(p_st)
+    for fname, opt_blob, meta in opt_blobs:
+        p_st = st_dir / fname
+        save_opt_state_numpy(p_st, opt_blob, metadata=meta)
+        file_hashes[fname] = _sha256_file(p_st)
+    if tv_ring_staged_path is not None and tv_ring_staged_path.exists():
+        p_tv_dst = st_dir / "tv_ring_state.npz"
+        if tv_ring_staged_path.resolve() != p_tv_dst.resolve():
+            _link_or_copy_atomic(tv_ring_staged_path, p_tv_dst)
+        file_hashes["tv_ring_state.npz"] = _sha256_file(p_tv_dst)
+
+    ref_cand = eval_ref_src if eval_ref_src is not None else (bundle_dir / "eval_ref.safetensors")
+    if ref_cand.exists():
+        p_ref_dst = st_dir / "eval_ref.safetensors"
+        if ref_cand.resolve() != p_ref_dst.resolve():
+            _link_or_copy_atomic(ref_cand, p_ref_dst)
+        file_hashes["eval_ref.safetensors"] = _sha256_file(p_ref_dst)
+
+    if league_dir is not None and league_dir.is_dir():
+        st_league = st_dir / "league"
+        for lp in sorted(league_dir.glob("*.safetensors")):
+            dst_lp = st_league / lp.name
+            _link_or_copy_atomic(lp, dst_lp)
+            file_hashes[f"league/{lp.name}"] = _sha256_file(dst_lp)
+
+    cur_gen = int(meta_dict.get("gen", ts_dict.get("gen", 0)))
+    ts_full = {**ts_dict, "gen": cur_gen, "file_sha256": file_hashes}
+    _atomic_write_text(st_dir / "trainer_state.json", json.dumps(ts_full, indent=2))
+
+    # Write checkpoint_meta.json LAST inside stage_dir before atomic swap!
+    m_full = {**meta_dict, "gen": cur_gen, "file_sha256": file_hashes}
+    m_txt = json.dumps(m_full, indent=2)
+    _atomic_write_text(st_dir / "checkpoint_meta.json", m_txt)
+    _atomic_write_text(st_dir / "CURRENT", f"{cur_gen}\n")
+    _fsync_dir(st_dir)
+
+    prev_dir = bundle_dir.parent / f"{bundle_dir.name}.prev"
+    if prev_dir.exists():
+        shutil.rmtree(prev_dir)
+    if bundle_dir.exists():
+        os.rename(bundle_dir, prev_dir)
+    os.rename(st_dir, bundle_dir)
+    _fsync_dir(bundle_dir.parent)
+
+    # Publish root convenience model safetensors (zero-copy hardlink) and root checkpoint_meta.json LAST.
+    for fname, _, _ in model_blobs:
+        _link_or_copy_atomic(bundle_dir / fname, out_dir / fname)
+    _atomic_write_text(out_dir / "checkpoint_meta.json", m_txt)
+    return file_hashes
+
+
+def load_and_verify_resume_bundle(resume_dir: str | Path) -> dict[str, Any]:
+    """Fail-closed resume bundle verifier: checks manifest completeness, gen consistency, and SHA-256."""
+    r_root = Path(resume_dir)
+    if (r_root / "resume_bundle").is_dir():
+        r_bundle = r_root / "resume_bundle"
+    elif (r_root / "checkpoint_meta.json").exists() or (r_root / "trainer_state.json").exists():
+        r_bundle = r_root
+    elif (r_root / "resume_bundle.prev").is_dir():
+        r_bundle = r_root / "resume_bundle.prev"
+    else:
+        raise FileNotFoundError(
+            f"[RESUME] No resume_bundle or checkpoint_meta.json found under {r_root}"
+        )
+
+    meta_file = r_bundle / "checkpoint_meta.json"
+    if not meta_file.exists():
+        meta_file = r_root / "checkpoint_meta.json"
+    if not meta_file.exists():
+        raise FileNotFoundError(f"[RESUME] Missing checkpoint_meta.json under {r_root}")
+    meta_d = json.loads(meta_file.read_text(encoding="utf-8"))
+    if "gen" not in meta_d:
+        raise RuntimeError(f"[RESUME] checkpoint_meta.json missing 'gen': {meta_file}")
+    meta_gen = int(meta_d["gen"])
+
+    ts_d: dict[str, Any] = {}
+    tstate_file = r_bundle / "trainer_state.json"
+    if tstate_file.exists():
+        ts_d = json.loads(tstate_file.read_text(encoding="utf-8"))
+        if "gen" not in ts_d or int(ts_d["gen"]) != meta_gen:
+            raise RuntimeError(
+                f"[RESUME] Generation mismatch between trainer_state.json (gen={ts_d.get('gen')}) "
+                f"and checkpoint_meta.json (gen={meta_gen}) in {r_bundle}; refusing torn resume!"
+            )
+
+    raw_hashes = meta_d.get("file_sha256")
+    if not isinstance(raw_hashes, dict) or not raw_hashes:
+        raise RuntimeError(
+            f"[RESUME] checkpoint_meta.json missing non-empty 'file_sha256' manifest: {meta_file}"
+        )
+    expected_hashes = {str(k): str(v) for k, v in raw_hashes.items()}
+    if ts_d and isinstance(ts_d.get("file_sha256"), dict):
+        ts_hashes = {str(k): str(v) for k, v in ts_d["file_sha256"].items()}
+        if ts_hashes != expected_hashes:
+            raise RuntimeError(
+                f"[RESUME] file_sha256 manifest mismatch between trainer_state.json and "
+                f"checkpoint_meta.json in {r_bundle}; refusing torn resume!"
+            )
+
+    # Fail-closed verification of EVERY manifest file recorded in checkpoint_meta.json["file_sha256"].
+    verified_paths: dict[str, Path] = {}
+    for rel_name, exp_sha in expected_hashes.items():
+        p_b = r_bundle / rel_name
+        p_r = r_root / rel_name
+        if p_b.exists():
+            p_found = p_b
+        elif p_r.exists():
+            p_found = p_r
+        else:
+            raise FileNotFoundError(
+                f"[RESUME] Missing required manifest file {rel_name!r} listed in "
+                f"checkpoint_meta.json['file_sha256'] under {r_root}"
+            )
+        got_sha = _sha256_file(p_found)
+        if got_sha != exp_sha:
+            raise RuntimeError(
+                f"[RESUME] SHA-256 mismatch for {p_found}: got={got_sha[:16]} expected={exp_sha[:16]} "
+                "(bundle was interrupted or corrupted; refusing torn resume!)"
+            )
+        verified_paths[rel_name] = p_found
+
+    from_scratch_meta = bool(meta_d.get("from_scratch", ts_d.get("from_scratch", False)))
+    return {
+        "root": r_root,
+        "bundle_dir": r_bundle,
+        "meta": meta_d,
+        "trainer_state": ts_d,
+        "gen": meta_gen,
+        "from_scratch": from_scratch_meta,
+        "file_sha256": expected_hashes,
+        "verified_paths": verified_paths,
+    }
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Hydra3 v7.2-Clean Pure Zero-RL TPU Trainer")
     p.add_argument(
@@ -250,6 +456,11 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--league-ckpt", default="", help="Frozen anchor opponent safetensors (e.g. zero_rl_s1_14m)"
+    )
+    p.add_argument(
+        "--eval-ref-ckpt",
+        default="",
+        help="Explicit pinned evaluation reference safetensors (excluded from league_pool)",
     )
     p.add_argument("--frozen-league-frac", type=float, default=0.375)
     p.add_argument(
@@ -343,19 +554,38 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--alpha-q-start", type=float, default=0.5)
     p.add_argument("--alpha-q-end", type=float, default=1.0)
-    p.add_argument("--alpha-q-warmup-gens", type=int, default=15)
+    p.add_argument("--alpha-q-warmup-gens", type=int, default=40)
     p.add_argument("--gae-lambda", type=float, default=0.98)
     p.add_argument("--utility-mode", default="arena", choices=("arena", "tenhou", "mean_rank"))
     # Optimizer & Regularization (Clean Pure Zero-RL v7.2-Clean)
     p.add_argument(
         "--opt-mode",
         default="pion",
-        choices=("pion", "adamw", "cautious_adamw", "muon"),
+        choices=("pion", "adamw", "clean_adamw", "cautious_adamw", "muon"),
     )
     p.add_argument(
         "--no-muon",
         action="store_true",
         help="Run full-network Clean AdamW across BOTH Region A & B",
+    )
+    p.add_argument("--adam-beta2", type=float, default=0.95)
+    p.add_argument(
+        "--cautious-adamw",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable Cautious-AdamW gradient sign masking (default False => Clean AdamW)",
+    )
+    p.add_argument(
+        "--cautious-wd",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable Cautious weight decay masking (default False => standard decoupled WD)",
+    )
+    p.add_argument(
+        "--skip-actor-value-head",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Skip dead unread Actor ValueHead when PrivQCritic is active (default True)",
     )
     p.add_argument(
         "--bf16-ns",
@@ -415,8 +645,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--tv-c-train",
         type=float,
-        default=0.004,
-        help="Stratified Bernoulli base c_tv on training lanes",
+        default=0.0012,
+        help="Stratified Bernoulli base c_tv on training lanes (CUDA parity w in [1,8])",
     )
     # Inline fast TPU H2H eval & checkpointing
     p.add_argument("--eval-every", type=int, default=320)
@@ -469,7 +699,8 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--live-vpi",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="VR-1A: live pi_theta expectation baseline for DR CV",
     )
     p.add_argument(
@@ -478,16 +709,21 @@ def parse_args() -> argparse.Namespace:
         help="VR-1B: Kuba baseline (auto-disabled under DR!)",
     )
     p.add_argument(
-        "--adaptive-dr-cstar", action="store_true", help="VR-1D: TETHER Empirical-Bayes c*_kappa"
+        "--adaptive-dr-cstar",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="VR-1D: TETHER Empirical-Bayes c*_kappa",
     )
     p.add_argument(
         "--fix-qmse-jacobian",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="2C: safe_clamped_st non-vanishing rank4 Jacobian",
     )
     p.add_argument(
         "--unify-trunc-head",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="VR-1C: unify horizon truncation bootstrap with Q_priv",
     )
     p.add_argument(
@@ -522,10 +758,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--xprof-start-gen", type=int, default=22)
     p.add_argument("--xprof-end-gen", type=int, default=24)
     args = p.parse_args()
-    if args.opt_mode == "cautious_adamw":
+    if args.opt_mode == "clean_adamw":
         args.opt_mode = "adamw"
+    elif args.opt_mode == "cautious_adamw":
+        args.opt_mode = "adamw"
+        args.cautious_adamw = True
+        args.cautious_wd = True
     if args.no_muon:
         args.opt_mode = "adamw"
+    if args.qboost_4seat:
+        raise ValueError(
+            "--qboost-4seat is disabled on TPU until compute_semimdp_gae consumes opponent-seat "
+            "QBoost control variates (prevents dead w_q_rank4_opp compute)."
+        )
     if int(args.seed) in (81000, 91000):
         raise ValueError(
             f"Forbidden training seed {args.seed}: 81000 and 91000 are reserved strictly for "
@@ -541,58 +786,113 @@ def parse_args() -> argparse.Namespace:
         if args.imag_deal_m <= 0:
             args.imag_deal_m = 4
         args.fork_per_seat_draw_queues = True
-        args.live_vpi = True
-        args.adaptive_dr_cstar = True
-        args.fix_qmse_jacobian = True
-        args.unify_trunc_head = True
+        if args.live_vpi is None:
+            args.live_vpi = True
+        if args.adaptive_dr_cstar is None:
+            args.adaptive_dr_cstar = True
+        if args.fix_qmse_jacobian is None:
+            args.fix_qmse_jacobian = True
+        if args.unify_trunc_head is None:
+            args.unify_trunc_head = True
         args.fork_delta_p = True
+    args.live_vpi = bool(args.live_vpi) if args.live_vpi is not None else False
+    args.adaptive_dr_cstar = (
+        bool(args.adaptive_dr_cstar) if args.adaptive_dr_cstar is not None else False
+    )
+    args.fix_qmse_jacobian = (
+        bool(args.fix_qmse_jacobian) if args.fix_qmse_jacobian is not None else False
+    )
+    args.unify_trunc_head = (
+        bool(args.unify_trunc_head) if args.unify_trunc_head is not None else False
+    )
     return args
 
 
 def _check_alerts(
     m: dict[str, float], hist: list[dict[str, float]] | None = None
 ) -> list[dict[str, Any]]:
+    """Calibrated inline TPU alerts aligned 1:1 with `clearml_v72_tailer.py:AlertState`."""
     alerts: list[dict[str, Any]] = []
     g = int(m["gen"])
+    from_scratch = bool(m.get("from_scratch", False))
+    ent_v = m.get("actor/entropy", m.get("entropy"))
+    actor_stepped = bool(m.get("actor_stepped", 0.0) > 0.5) or (
+        ent_v is not None and float(ent_v) > 0.0 and ("actor_stepped" not in m)
+    )
+    recent = (hist[-9:] if hist else []) + [m]
+    recent5 = recent[-5:]
+    stepped_recent = [
+        x
+        for x in recent
+        if (x.get("actor_stepped", 0.0) > 0.5)
+        or ("actor_stepped" not in x and float(x.get("actor/entropy", x.get("entropy", 0.0))) > 0.0)
+    ]
+
     if m.get("nonfinite", 0.0) > 0.0:
         alerts.append({"level": "RED", "rule": "nonfinite_grad", "gen": g, "val": m["nonfinite"]})
-    if m.get("ep0_init_kl", 0.0) > 1.0e-4:
-        alerts.append(
-            {"level": "RED", "rule": "ep0_init_kl_spike", "gen": g, "val": m["ep0_init_kl"]}
-        )
+    ep0 = abs(float(m.get("ep0_init_kl", 0.0)))
+    if ep0 > 2.0e-4:
+        alerts.append({"level": "RED", "rule": "ep0_init_kl_spike", "gen": g, "val": ep0})
+    elif ep0 > 5.0e-5:
+        alerts.append({"level": "YELLOW", "rule": "ep0_init_kl_warn", "gen": g, "val": ep0})
+
     if "actor/loss_b1" in m:
-        b1 = m["actor/loss_b1"]
+        b1 = float(m["actor/loss_b1"])
         if b1 > 2.50:
             alerts.append(
                 {"level": "RED", "rule": "b1_loss_unnormalized_or_explode", "gen": g, "val": b1}
             )
-        elif b1 > 1.25:
+        elif g >= 50 and b1 > 1.25:
             alerts.append({"level": "YELLOW", "rule": "b1_loss_high", "gen": g, "val": b1})
-    if "actor/entropy" in m:
-        ent = m["actor/entropy"]
+
+    if actor_stepped and ent_v is not None and float(ent_v) > 0.0:
+        ent = float(ent_v)
         if ent < 0.18:
             alerts.append({"level": "RED", "rule": "entropy_collapse", "gen": g, "val": ent})
-        elif ent < 0.30:
+        elif ent < 0.32:
             alerts.append({"level": "YELLOW", "rule": "entropy_low", "gen": g, "val": ent})
-        elif ent > 2.5:
+        elif ent > 2.40:
             alerts.append({"level": "RED", "rule": "entropy_explosion", "gen": g, "val": ent})
-        elif ent > 2.2:
+        elif g >= 2000 and ent > 1.35:
             alerts.append({"level": "YELLOW", "rule": "entropy_high", "gen": g, "val": ent})
-    if "actor/approx_kl" in m:
-        akl = m["actor/approx_kl"]
-        if akl > 0.05:
+
+    if actor_stepped and "actor/approx_kl" in m:
+        akl = abs(float(m["actor/approx_kl"]))
+        prev_akl_high = (
+            len(stepped_recent) >= 2
+            and abs(float(stepped_recent[-2].get("actor/approx_kl", 0.0))) > 0.20
+        )
+        if akl > 0.50 or (akl > 0.20 and prev_akl_high):
             alerts.append({"level": "RED", "rule": "approx_kl_explode", "gen": g, "val": akl})
-        elif akl > 0.02:
-            alerts.append({"level": "YELLOW", "rule": "approx_kl_explode", "gen": g, "val": akl})
-    if g > 50 and "kl_ema" in m:
-        kle = m["kl_ema"]
-        if kle > 0.09:
-            alerts.append({"level": "RED", "rule": "kl_ema_spike", "gen": g, "val": kle})
-        elif kle > 0.05:
-            alerts.append({"level": "YELLOW", "rule": "kl_ema_spike", "gen": g, "val": kle})
-    agn = m.get("actor_grad_norm", 0.0)
-    cgn = m.get("critic_grad_norm", 0.0)
-    if agn > 50.0 or cgn > 50.0:
+        elif akl > 0.05:
+            alerts.append({"level": "YELLOW", "rule": "approx_kl_high", "gen": g, "val": akl})
+
+    kl_min_gen = 100 if from_scratch else 50
+    if actor_stepped and g >= kl_min_gen and "kl_ema" in m:
+        kle_vals = [float(x["kl_ema"]) for x in stepped_recent[-5:] if "kl_ema" in x]
+        if len(kle_vals) >= 5:
+            mean_kle = sum(kle_vals) / len(kle_vals)
+            if mean_kle > 0.35:
+                alerts.append(
+                    {"level": "RED", "rule": "kl_ema_divergence", "gen": g, "val": mean_kle}
+                )
+            elif mean_kle > 0.15:
+                alerts.append(
+                    {"level": "YELLOW", "rule": "kl_ema_spike", "gen": g, "val": mean_kle}
+                )
+
+    agn = float(m.get("actor_grad_norm", 0.0))
+    cgn = float(m.get("critic_grad_norm", 0.0))
+    max_gn = max(agn, cgn)
+    prev_gn_high = (
+        len(recent) >= 2
+        and max(
+            float(recent[-2].get("actor_grad_norm", 0.0)),
+            float(recent[-2].get("critic_grad_norm", 0.0)),
+        )
+        > 50.0
+    )
+    if max_gn > 200.0 or (max_gn > 50.0 and prev_gn_high):
         alerts.append(
             {
                 "level": "RED",
@@ -602,7 +902,7 @@ def _check_alerts(
                 "critic_gn": cgn,
             }
         )
-    elif agn > 10.0 or cgn > 10.0:
+    elif max_gn > 10.0:
         alerts.append(
             {
                 "level": "YELLOW",
@@ -612,19 +912,41 @@ def _check_alerts(
                 "critic_gn": cgn,
             }
         )
-    if g > 20 and "adv_std" in m:
-        astd = m["adv_std"]
-        if astd < 1.0e-4 or astd > 20.0:
+
+    if actor_stepped and g >= 30 and "adv_std" in m:
+        astd = float(m["adv_std"])
+        bad_astd = (astd < 1.0e-4) or (astd > 2.5)
+        consec_bad_astd = (
+            bad_astd
+            and len(stepped_recent) >= 3
+            and all(
+                (float(x.get("adv_std", 0.1)) < 1.0e-4) or (float(x.get("adv_std", 0.1)) > 2.5)
+                for x in stepped_recent[-3:]
+                if "adv_std" in x
+            )
+            and sum(1 for x in stepped_recent[-3:] if "adv_std" in x) >= 3
+        )
+        if consec_bad_astd:
             alerts.append(
                 {"level": "RED", "rule": "adv_std_collapse_or_explode", "gen": g, "val": astd}
             )
-        elif astd < 0.01 or astd > 5.0:
+        elif astd < 0.02 or astd > 0.80:
+            alerts.append({"level": "YELLOW", "rule": "adv_std_anomaly", "gen": g, "val": astd})
+
+    # Calibrated HL-Gauss guard: never false-RED on scratch draws (H(y=0)=1.2431) or uniform init (ln(21)=3.0445)
+    hlg_v = m.get("critic/v_hlg_ce", m.get("hlgauss"))
+    hlg_min_gen = 100 if from_scratch else 50
+    if g >= hlg_min_gen and hlg_v is not None and float(hlg_v) > 0.0:
+        hlg = float(hlg_v)
+        if hlg < 0.50 or hlg > 3.50:
             alerts.append(
-                {"level": "YELLOW", "rule": "adv_std_collapse_or_explode", "gen": g, "val": astd}
+                {"level": "RED", "rule": "hlgauss_collapse_or_explode", "gen": g, "val": hlg}
             )
-    recent = (hist[-9:] if hist else []) + [m]
+
+    min_fork_gen = 250 if from_scratch else 60
     if (
-        g > 50
+        actor_stepped
+        and g >= min_fork_gen
         and len(recent) >= 5
         and m.get("fork_unif_valid", 0.0) >= 16.0
         and "fork_sign_acc" in m
@@ -651,36 +973,60 @@ def _check_alerts(
                     "slope": fsl_mean,
                 }
             )
-    recent5 = recent[-5:]
-    if g > 50 and len(recent5) >= 5 and "dealin_per_kyoku" in m:
-        dl_mean = sum(x.get("dealin_per_kyoku", 0.4) for x in recent5) / len(recent5)
+
+    ent5_vals = [
+        float(x["actor/entropy"])
+        for x in recent5
+        if "actor/entropy" in x and float(x["actor/entropy"]) > 0.0
+    ]
+    mean_ent5 = (sum(ent5_vals) / len(ent5_vals)) if ent5_vals else 9.9
+    style_guard_active = (
+        (not from_scratch and g >= 100)
+        or (from_scratch and g >= 400 and mean_ent5 < 0.95)
+        or (g >= 2000)
+    )
+    kyoku_ok = (
+        True
+        if not any("kyokus_done" in x for x in recent5)
+        else (sum(float(x.get("kyokus_done", 0.0)) for x in recent5) >= 64.0)
+    )
+    if (
+        actor_stepped
+        and style_guard_active
+        and kyoku_ok
+        and len(recent5) >= 5
+        and "dealin_per_kyoku" in m
+    ):
+        dl_mean = sum(float(x.get("dealin_per_kyoku", 0.4)) for x in recent5) / len(recent5)
         if dl_mean > 0.54:
             alerts.append({"level": "RED", "rule": "dealin_spike", "gen": g, "val": dl_mean})
         elif dl_mean > 0.48:
-            alerts.append({"level": "YELLOW", "rule": "dealin_spike", "gen": g, "val": dl_mean})
-    if g > 50 and m.get("critic/q_act_rk4_ce", 0.0) > 1.45:
+            alerts.append(
+                {"level": "YELLOW", "rule": "dealin_drift_warn", "gen": g, "val": dl_mean}
+            )
+
+    if g >= 50 and float(m.get("critic/q_act_rk4_ce", 0.0)) > 1.45:
         alerts.append(
             {"level": "RED", "rule": "critic_divergence", "gen": g, "val": m["critic/q_act_rk4_ce"]}
         )
-    if g > 50 and "tv_unif/tv_q_rk4_ce" in m:
-        tv_ce = m["tv_unif/tv_q_rk4_ce"]
-        tv_mse = m.get("tv_unif/tv_q_mse", 0.0)
-        if tv_ce > 1.45:
+
+    tv_unif_n = float(m.get("tv_unif_n", m.get("tv_heldout_fill", 0.0)))
+    if g >= 100 and tv_unif_n >= 128.0 and "tv_unif/tv_q_rk4_ce" in m:
+        tv_ce = float(m["tv_unif/tv_q_rk4_ce"])
+        tv_mse = float(m.get("tv_unif/tv_q_mse", 0.0))
+        if tv_ce > 1.48 or tv_mse > 0.65:
             alerts.append({"level": "RED", "rule": "tv_critic_divergence", "gen": g, "val": tv_ce})
-        elif tv_mse > 1.0:
-            alerts.append(
-                {"level": "YELLOW", "rule": "tv_critic_divergence", "gen": g, "val": tv_mse}
-            )
-        tv_tr_ce = m.get("tv/tv_q_rk4_ce", m.get("tv_rk4_ce", 0.0))
-        if tv_tr_ce > 0.0 and m.get("tv_active", 0.0) > 0.0:
+        tv_tr_ce = float(m.get("tv/tv_q_rk4_ce", m.get("tv_rk4_ce", 0.0)))
+        if tv_tr_ce > 0.0 and float(m.get("tv_active", 0.0)) > 0.0:
             gaps = [
                 (
-                    x.get("tv_unif/tv_q_rk4_ce", 0.0)
-                    - x.get("tv/tv_q_rk4_ce", x.get("tv_rk4_ce", 0.0))
+                    float(x.get("tv_unif/tv_q_rk4_ce", 0.0))
+                    - float(x.get("tv/tv_q_rk4_ce", x.get("tv_rk4_ce", 0.0)))
                 )
                 for x in recent[-3:]
-                if x.get("tv/tv_q_rk4_ce", x.get("tv_rk4_ce", 0.0)) > 0.0
-                and x.get("tv_unif/tv_q_rk4_ce", 0.0) > 0.0
+                if float(x.get("tv_unif_n", x.get("tv_heldout_fill", 0.0))) >= 128.0
+                and float(x.get("tv/tv_q_rk4_ce", x.get("tv_rk4_ce", 0.0))) > 0.0
+                and float(x.get("tv_unif/tv_q_rk4_ce", 0.0)) > 0.0
             ]
             if len(gaps) >= 3:
                 gap_mean = sum(gaps) / len(gaps)
@@ -720,6 +1066,7 @@ def _build_ckpt_metadata(
     total_decisions: int,
     opt_mode: str,
     use_muon: bool,
+    privq_factorization_a: bool = False,
     canary_hash: str = "",
 ) -> dict[str, str]:
     meta = {
@@ -732,6 +1079,7 @@ def _build_ckpt_metadata(
         "total_decisions": str(int(total_decisions)),
         "opt_mode": opt_mode,
         "use_muon": "true" if use_muon else "false",
+        "privq_factorization_a": "true" if privq_factorization_a else "false",
         "b1_norm_unseen": "true",
         "b1_norm_90": "exact_n_unseen",
     }
@@ -765,7 +1113,75 @@ def main() -> None:
     assert ent_cat_w is not None
     league_mix = _parse_float4(args.league_table_mix, allow_empty=True)
     use_muon = args.opt_mode != "adamw"
+    dev = jax.devices()[0]
+    start_gen = int(args.start_gen)
+    best_s1_pl120 = -1.0e9
+    resumed_rng_key: jax.Array | None = None
+    resumed_trainer_state: dict[str, Any] | None = None
+    resumed_tv_npz: Path | None = None
+    resumed_eval_ref_path: Path | None = None
+    resumed_league_paths: list[str] = []
+
+    init_actor_path = args.init_actor
+    init_privq_path = args.init_privq
+    init_actor_ema_path = args.init_actor_ema
+    init_privq_ema_path = args.init_privq_ema
+    init_eval_ema_path = args.init_eval_ema
+    init_actor_opt_path = args.init_actor_opt
+    init_privq_opt_path = args.init_privq_opt
+
     from_scratch = bool(args.from_scratch or (not args.init_actor and not args.resume_dir))
+    resumed_from_root: Path | None = None
+    if args.resume_dir:
+        bundle_info = load_and_verify_resume_bundle(args.resume_dir)
+        r_root = Path(bundle_info["root"])
+        resumed_from_root = r_root
+        start_gen = max(start_gen, int(bundle_info["gen"]) + 1)
+        from_scratch = bool(from_scratch or bundle_info["from_scratch"])
+        ts_d = bundle_info["trainer_state"]
+        verified_paths: dict[str, Path] = bundle_info["verified_paths"]
+        if ts_d:
+            best_s1_pl120 = float(ts_d.get("best_s1_pl120", best_s1_pl120))
+            resumed_trainer_state = ts_d.get("trainer_state")
+            resumed_league_paths = list(ts_d.get("league_ckpt_paths", []))
+            if "jax_rng_key_u32" in ts_d and len(ts_d["jax_rng_key_u32"]) == 2:
+                raw_k = jnp.asarray(ts_d["jax_rng_key_u32"], dtype=jnp.uint32)
+                if hasattr(jax.random, "wrap_key_data"):
+                    raw_k = jax.random.wrap_key_data(raw_k)
+                resumed_rng_key = jax.device_put(raw_k, dev)
+        if "actor.latest.safetensors" in verified_paths:
+            init_actor_path = str(verified_paths["actor.latest.safetensors"])
+        if "privq.latest.safetensors" in verified_paths:
+            init_privq_path = str(verified_paths["privq.latest.safetensors"])
+        if "actor.ema.safetensors" in verified_paths:
+            init_actor_ema_path = str(verified_paths["actor.ema.safetensors"])
+        if "privq.ema.safetensors" in verified_paths:
+            init_privq_ema_path = str(verified_paths["privq.ema.safetensors"])
+        if "actor.eval_ema.safetensors" in verified_paths:
+            init_eval_ema_path = str(verified_paths["actor.eval_ema.safetensors"])
+        if "actor_opt.safetensors" in verified_paths:
+            init_actor_opt_path = str(verified_paths["actor_opt.safetensors"])
+        if "privq_opt.safetensors" in verified_paths:
+            init_privq_opt_path = str(verified_paths["privq_opt.safetensors"])
+        if "tv_ring_state.npz" in verified_paths:
+            resumed_tv_npz = verified_paths["tv_ring_state.npz"]
+        if "eval_ref.safetensors" in verified_paths:
+            resumed_eval_ref_path = verified_paths["eval_ref.safetensors"]
+        print(
+            f"[RESUME] Verified bundle ({len(verified_paths)} sha256) from {r_root} -> "
+            f"start_gen={start_gen} opt_resume={bool(init_actor_opt_path and init_privq_opt_path)} "
+            f"tv_resume={resumed_tv_npz is not None} eval_ref={resumed_eval_ref_path is not None} "
+            f"best_s1={best_s1_pl120:+.2f}",
+            flush=True,
+        )
+
+    eff_actor_anchor_wd = 0.0 if from_scratch else float(args.actor_anchor_wd)
+    if eff_actor_anchor_wd > 0.0:
+        raise ValueError(
+            f"--actor-anchor-wd={eff_actor_anchor_wd} is unsupported on TPU "
+            "(no proximal BC anchor subtraction yet, and ignored under Muon/Pion); "
+            "pass --actor-anchor-wd 0.0 and use --adam-wd instead."
+        )
     if args.use_vgrp and not args.vgrp_ckpt:
         repo_vgrp = Path(__file__).resolve().parents[2] / "v7" / "v7.1" / "assets" / "grp_v71.bin"
         if repo_vgrp.exists():
@@ -818,10 +1234,14 @@ def main() -> None:
         gae_lambda=args.gae_lambda,
         use_muon=use_muon,
         opt_mode=args.opt_mode,
+        cautious_adam_mask=bool(args.cautious_adamw),
+        cautious_wd=bool(args.cautious_wd),
+        skip_actor_value_head=bool(args.skip_actor_value_head),
+        adam_beta2=float(args.adam_beta2),
         muon_bf16_ns=args.bf16_ns,
         enable_hyperball=args.enable_hyperball,
         hyperball_lr_scale=args.hyperball_lr_scale,
-        actor_anchor_wd=0.0 if from_scratch else args.actor_anchor_wd,
+        actor_anchor_wd=eff_actor_anchor_wd,
         region_b_wd=args.adam_wd,
         critic_wd=args.critic_wd,
         critic_replay_gens=args.critic_replay_gens,
@@ -874,99 +1294,13 @@ def main() -> None:
     resolved_opt = resolve_opt_mode(rl_cfg)
     print(
         f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "
+        f"cautious={rl_cfg.cautious_adam_mask}/{rl_cfg.cautious_wd} beta2={rl_cfg.adam_beta2} "
         f"bf16_ns={rl_cfg.muon_bf16_ns} hyperball={rl_cfg.enable_hyperball} "
         f"fwd_kl={rl_cfg.kl_ema_forward} crn_group={rl_cfg.crn_group} vgrp={rl_cfg.use_vgrp} "
         f"vr2={rl_cfg.aivat_in_rl}(m={rl_cfg.imag_deal_m}) psq={rl_cfg.fork_per_seat_draw_queues} "
         f"mb={rl_cfg.num_minibatches} accum={rl_cfg.actor_accum_gens} git={git_sha}",
         flush=True,
     )
-
-    dev = jax.devices()[0]
-    start_gen = int(args.start_gen)
-    best_s1_pl120 = -1.0e9
-    resumed_rng_key: jax.Array | None = None
-    resumed_trainer_state: dict[str, Any] | None = None
-    resumed_tv_npz: Path | None = None
-    resumed_league_paths: list[str] = []
-
-    init_actor_path = args.init_actor
-    init_privq_path = args.init_privq
-    init_actor_ema_path = args.init_actor_ema
-    init_privq_ema_path = args.init_privq_ema
-    init_eval_ema_path = args.init_eval_ema
-    init_actor_opt_path = args.init_actor_opt
-    init_privq_opt_path = args.init_privq_opt
-
-    resumed_file_hashes: dict[str, str] = {}
-    resumed_from_root: Path | None = None
-    if args.resume_dir:
-        r_root = Path(args.resume_dir)
-        resumed_from_root = r_root
-        r_bundle = r_root / "resume_bundle" if (r_root / "resume_bundle").is_dir() else r_root
-        meta_file = r_root / "checkpoint_meta.json"
-        if not meta_file.exists():
-            meta_file = r_bundle / "checkpoint_meta.json"
-        if meta_file.exists():
-            meta_d = json.loads(meta_file.read_text(encoding="utf-8"))
-            start_gen = max(start_gen, int(meta_d.get("gen", 0)) + 1)
-            if isinstance(meta_d.get("file_sha256"), dict):
-                resumed_file_hashes.update(
-                    {str(k): str(v) for k, v in meta_d["file_sha256"].items()}
-                )
-            if "from_scratch" in meta_d:
-                from_scratch = bool(from_scratch or meta_d["from_scratch"])
-        tstate_file = r_bundle / "trainer_state.json"
-        if tstate_file.exists():
-            ts_d = json.loads(tstate_file.read_text(encoding="utf-8"))
-            best_s1_pl120 = float(ts_d.get("best_s1_pl120", best_s1_pl120))
-            resumed_trainer_state = ts_d.get("trainer_state")
-            resumed_league_paths = list(ts_d.get("league_ckpt_paths", []))
-            if isinstance(ts_d.get("file_sha256"), dict):
-                resumed_file_hashes.update({str(k): str(v) for k, v in ts_d["file_sha256"].items()})
-            if "from_scratch" in ts_d:
-                from_scratch = bool(from_scratch or ts_d["from_scratch"])
-            if "jax_rng_key_u32" in ts_d and len(ts_d["jax_rng_key_u32"]) == 2:
-                raw_k = jnp.asarray(ts_d["jax_rng_key_u32"], dtype=jnp.uint32)
-                if hasattr(jax.random, "wrap_key_data"):
-                    raw_k = jax.random.wrap_key_data(raw_k)
-                resumed_rng_key = jax.device_put(raw_k, dev)
-        for cand_attr, fname in (
-            ("actor_latest", "actor.latest.safetensors"),
-            ("privq_latest", "privq.latest.safetensors"),
-            ("actor_ema", "actor.ema.safetensors"),
-            ("privq_ema", "privq.ema.safetensors"),
-            ("eval_ema", "actor.eval_ema.safetensors"),
-        ):
-            p_c = r_root / fname
-            if not p_c.exists():
-                p_c = r_bundle / fname
-            if p_c.exists():
-                _verify_resume_file_sha256(p_c, resumed_file_hashes)
-                if cand_attr == "actor_latest":
-                    init_actor_path = str(p_c)
-                elif cand_attr == "privq_latest":
-                    init_privq_path = str(p_c)
-                elif cand_attr == "actor_ema":
-                    init_actor_ema_path = str(p_c)
-                elif cand_attr == "privq_ema":
-                    init_privq_ema_path = str(p_c)
-                elif cand_attr == "eval_ema":
-                    init_eval_ema_path = str(p_c)
-        if (r_bundle / "actor_opt.safetensors").exists():
-            _verify_resume_file_sha256(r_bundle / "actor_opt.safetensors", resumed_file_hashes)
-            init_actor_opt_path = str(r_bundle / "actor_opt.safetensors")
-        if (r_bundle / "privq_opt.safetensors").exists():
-            _verify_resume_file_sha256(r_bundle / "privq_opt.safetensors", resumed_file_hashes)
-            init_privq_opt_path = str(r_bundle / "privq_opt.safetensors")
-        if (r_bundle / "tv_ring_state.npz").exists():
-            _verify_resume_file_sha256(r_bundle / "tv_ring_state.npz", resumed_file_hashes)
-            resumed_tv_npz = r_bundle / "tv_ring_state.npz"
-        print(
-            f"[RESUME] Verified bundle ({len(resumed_file_hashes)} sha256) from {r_root} -> "
-            f"start_gen={start_gen} opt_resume={bool(init_actor_opt_path and init_privq_opt_path)} "
-            f"tv_resume={resumed_tv_npz is not None} best_s1={best_s1_pl120:+.2f}",
-            flush=True,
-        )
 
     ap = (
         load_safetensors_params(init_actor_path, actor_cfg, strict=True)
@@ -1009,21 +1343,55 @@ def main() -> None:
     )
     print(f"[MODEL] Actor={count_params(ap):,} | PrivQ={count_params(qp):,}", flush=True)
 
-    # Dynamic Multi-Tier PFSP Frozen League Pool
-    # P0-09a: On --from-scratch without external --league-ckpt, start with league_pool = [] and
-    # NEVER pin random Gen-0 weights forever (admit snapshots only after maturity gen >= league_min_gen!).
+    # Dynamic Multi-Tier PFSP Frozen League Pool & Immutable Gen-0 Eval Reference (P0-11)
+    # On --from-scratch without external --league-ckpt, persist immutable Gen-0 initial weights in
+    # `resume_bundle/eval_ref.safetensors` and reload it on resume — NEVER overwrite s1_ref with trained ap!
     has_external_anchor = bool(args.league_ckpt)
-    s1_ref_raw = (
-        load_safetensors_params(args.league_ckpt, actor_cfg, strict=True)
-        if args.league_ckpt
-        else jax.tree.map(jnp.copy, ap)
-    )
+    eval_ref_bundle_path = bundle_dir / "eval_ref.safetensors"
+    if args.eval_ref_ckpt:
+        # Explicit --eval-ref-ckpt is strictly for evaluation and excluded from league_pool.
+        s1_ref_raw = load_safetensors_params(args.eval_ref_ckpt, actor_cfg, strict=True)
+    elif resumed_eval_ref_path is not None:
+        s1_ref_raw = load_safetensors_params(resumed_eval_ref_path, actor_cfg, strict=True)
+        if resumed_eval_ref_path.resolve() != eval_ref_bundle_path.resolve():
+            _link_or_copy_atomic(resumed_eval_ref_path, eval_ref_bundle_path)
+    elif args.league_ckpt:
+        s1_ref_raw = load_safetensors_params(args.league_ckpt, actor_cfg, strict=True)
+    elif args.resume_dir:
+        raise FileNotFoundError(
+            "[RESUME] Refusing to overwrite s1_ref with resumed trained actor.latest weights: "
+            "resume_bundle/eval_ref.safetensors is missing and neither --eval-ref-ckpt nor "
+            "--league-ckpt was provided."
+        )
+    else:
+        s1_ref_raw = jax.tree.map(jnp.copy, ap)
+        eval_ref_meta = _build_ckpt_metadata(
+            git_sha=git_sha,
+            preset=args.preset,
+            backend=backend,
+            is_ema=False,
+            ema_kind="eval_ref",
+            gen=0,
+            total_decisions=0,
+            opt_mode=resolved_opt,
+            use_muon=use_muon,
+            privq_factorization_a=bool(args.privq_factorization_a),
+            canary_hash=compute_canary_logit_hash(ap, actor_cfg),
+        )
+        save_safetensors_numpy(
+            eval_ref_bundle_path, params_to_numpy_f32(ap), metadata=eval_ref_meta
+        )
     s1_ref = jax.device_put(s1_ref_raw, dev)
+    league_anchor_ref = (
+        jax.device_put(load_safetensors_params(args.league_ckpt, actor_cfg, strict=True), dev)
+        if args.league_ckpt
+        else s1_ref
+    )
     league_enabled = (args.frozen_league_frac > 0.0) or (
         league_mix is not None and (league_mix[1] + league_mix[2] + league_mix[3]) > 0.0
     )
     pin_init_anchor = league_enabled and (has_external_anchor or (not from_scratch))
-    league_pool: list[dict[str, jax.Array]] = [s1_ref] if pin_init_anchor else []
+    league_pool: list[dict[str, jax.Array]] = [league_anchor_ref] if pin_init_anchor else []
     league_ckpt_paths: list[str] = [args.league_ckpt] if pin_init_anchor else []
     if league_enabled and resumed_league_paths:
         resume_iter = resumed_league_paths[1:] if pin_init_anchor else resumed_league_paths
@@ -1091,7 +1459,7 @@ def main() -> None:
         kernel_ops=tr_ops,
         rollout_kernel_ops=ro_ops,
         device=dev,
-        seed=args.seed,
+        seed=pool_seed,
     )
     if ap_eval_ema is not None:
         trainer.set_eval_actor(ap_eval_ema)
@@ -1129,48 +1497,27 @@ def main() -> None:
     def _submit_async_save(
         model_blobs: list[tuple[Path, dict[str, np.ndarray], dict[str, str]]],
         *,
-        opt_blobs: list[tuple[Path, dict[str, np.ndarray], dict[str, str]]] | None = None,
-        tv_ring_snap: Path | None = None,
-        trainer_state_payload: tuple[Path, dict[str, Any]] | None = None,
-        meta_payload: tuple[Path, dict[str, Any]] | None = None,
         synchronous: bool = False,
     ) -> None:
         nonlocal pending_save
         if pending_save is not None:
             pending_save.result()
             pending_save = None
-        if tv_ring_snap is not None and trainer._tv_ring is not None:
-            trainer._tv_ring.save_state_npz(tv_ring_snap)
 
-        def _write_all() -> None:
-            file_hashes: dict[str, str] = {}
+        def _write_standalone() -> None:
             for p_dst, np_blob, meta in model_blobs:
                 save_safetensors_numpy(p_dst, np_blob, metadata=meta)
-                file_hashes[p_dst.name] = _sha256_file(p_dst)
-            if opt_blobs:
-                for p_dst, opt_blob, meta in opt_blobs:
-                    save_opt_state_numpy(p_dst, opt_blob, metadata=meta)
-                    file_hashes[p_dst.name] = _sha256_file(p_dst)
-            if tv_ring_snap is not None and tv_ring_snap.exists():
-                file_hashes[tv_ring_snap.name] = _sha256_file(tv_ring_snap)
-            if trainer_state_payload is not None:
-                ts_path, ts_dict = trainer_state_payload
-                ts_full = {**ts_dict, "file_sha256": file_hashes}
-                _atomic_write_text(ts_path, json.dumps(ts_full, indent=2))
-            if meta_payload is not None:
-                m_path, m_dict = meta_payload
-                m_full = {**m_dict, "file_sha256": file_hashes}
-                m_txt = json.dumps(m_full, indent=2)
-                _atomic_write_text(m_path, m_txt)
-                _atomic_write_text(bundle_dir / "checkpoint_meta.json", m_txt)
-                _atomic_write_text(bundle_dir / "CURRENT", f"{int(m_dict.get('gen', 0))}\n")
 
         if synchronous:
-            _write_all()
+            _write_standalone()
         else:
-            pending_save = save_executor.submit(_write_all)
+            pending_save = save_executor.submit(_write_standalone)
 
     def _flush_checkpoint_bundle(cur_gen: int, *, synchronous: bool = False) -> None:
+        nonlocal pending_save
+        if pending_save is not None:
+            pending_save.result()
+            pending_save = None
         eval_actor_p = trainer.get_eval_actor(state)
         a_ema_np = params_to_numpy_f32(state.actor_ema)
         q_ema_np = params_to_numpy_f32(state.privq_ema)
@@ -1187,9 +1534,9 @@ def main() -> None:
             else canary_ema
         )
 
-        m_blobs: list[tuple[Path, dict[str, np.ndarray], dict[str, str]]] = [
+        m_blobs: list[tuple[str, dict[str, np.ndarray], dict[str, str]]] = [
             (
-                out_dir / "actor.ema.safetensors",
+                "actor.ema.safetensors",
                 a_ema_np,
                 _build_ckpt_metadata(
                     git_sha=git_sha,
@@ -1201,11 +1548,12 @@ def main() -> None:
                     total_decisions=total_decs,
                     opt_mode=resolved_opt,
                     use_muon=use_muon,
+                    privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=canary_ema,
                 ),
             ),
             (
-                out_dir / "privq.ema.safetensors",
+                "privq.ema.safetensors",
                 q_ema_np,
                 _build_ckpt_metadata(
                     git_sha=git_sha,
@@ -1217,10 +1565,11 @@ def main() -> None:
                     total_decisions=total_decs,
                     opt_mode=resolved_opt,
                     use_muon=use_muon,
+                    privq_factorization_a=bool(args.privq_factorization_a),
                 ),
             ),
             (
-                out_dir / "actor.latest.safetensors",
+                "actor.latest.safetensors",
                 a_lat_np,
                 _build_ckpt_metadata(
                     git_sha=git_sha,
@@ -1232,11 +1581,12 @@ def main() -> None:
                     total_decisions=total_decs,
                     opt_mode=resolved_opt,
                     use_muon=use_muon,
+                    privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=canary_lat,
                 ),
             ),
             (
-                out_dir / "privq.latest.safetensors",
+                "privq.latest.safetensors",
                 q_lat_np,
                 _build_ckpt_metadata(
                     git_sha=git_sha,
@@ -1248,13 +1598,14 @@ def main() -> None:
                     total_decisions=total_decs,
                     opt_mode=resolved_opt,
                     use_muon=use_muon,
+                    privq_factorization_a=bool(args.privq_factorization_a),
                 ),
             ),
         ]
         if a_eval_np is not None:
             m_blobs.append(
                 (
-                    out_dir / "actor.eval_ema.safetensors",
+                    "actor.eval_ema.safetensors",
                     a_eval_np,
                     _build_ckpt_metadata(
                         git_sha=git_sha,
@@ -1266,6 +1617,7 @@ def main() -> None:
                         total_decisions=total_decs,
                         opt_mode=resolved_opt,
                         use_muon=use_muon,
+                        privq_factorization_a=bool(args.privq_factorization_a),
                         canary_hash=canary_eval,
                     ),
                 )
@@ -1276,10 +1628,11 @@ def main() -> None:
             "gen": str(int(cur_gen)),
             "opt_mode": resolved_opt,
             "use_muon": "true" if use_muon else "false",
+            "privq_factorization_a": "true" if args.privq_factorization_a else "false",
         }
         o_blobs = [
-            (bundle_dir / "actor_opt.safetensors", a_opt_np, opt_meta),
-            (bundle_dir / "privq_opt.safetensors", q_opt_np, opt_meta),
+            ("actor_opt.safetensors", a_opt_np, opt_meta),
+            ("privq_opt.safetensors", q_opt_np, opt_meta),
         ]
         rng_raw = (
             jax.random.key_data(state.rng_key)
@@ -1309,22 +1662,42 @@ def main() -> None:
             "backend": backend,
             "opt_mode": resolved_opt,
             "use_muon": use_muon,
+            "privq_factorization_a": bool(args.privq_factorization_a),
             "from_scratch": bool(from_scratch),
             "b1_norm_unseen": True,
             "canary_logit_hash_ema": canary_ema,
             "canary_logit_hash_eval": canary_eval,
             "ts": time.time(),
         }
-        _submit_async_save(
-            m_blobs,
-            opt_blobs=o_blobs,
-            tv_ring_snap=(bundle_dir / "tv_ring_state.npz")
-            if trainer._tv_ring is not None
-            else None,
-            trainer_state_payload=(bundle_dir / "trainer_state.json", ts_dict),
-            meta_payload=(out_dir / "checkpoint_meta.json", meta_dict),
-            synchronous=synchronous,
-        )
+
+        # Stage TV ring snapshot into resume_bundle.tmp/ on the main thread (zero in-place tearing!)
+        stage_dir = bundle_dir.parent / f"{bundle_dir.name}.tmp"
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        tv_staged: Path | None = None
+        if trainer._tv_ring is not None:
+            tv_staged = stage_dir / "tv_ring_state.npz"
+            trainer._tv_ring.save_state_npz(tv_staged)
+
+        def _commit_bundle() -> None:
+            save_resume_bundle_atomic(
+                out_dir=out_dir,
+                bundle_dir=bundle_dir,
+                model_blobs=m_blobs,
+                opt_blobs=o_blobs,
+                ts_dict=ts_dict,
+                meta_dict=meta_dict,
+                stage_dir=stage_dir,
+                tv_ring_staged_path=tv_staged,
+                eval_ref_src=eval_ref_bundle_path if eval_ref_bundle_path.exists() else None,
+                league_dir=league_dir if league_enabled else None,
+            )
+
+        if synchronous:
+            _commit_bundle()
+        else:
+            pending_save = save_executor.submit(_commit_bundle)
 
     alert_hist: list[dict[str, float]] = []
     xprof_active = False
@@ -1418,6 +1791,7 @@ def main() -> None:
                     total_decisions=total_decs,
                     opt_mode=resolved_opt,
                     use_muon=use_muon,
+                    privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=compute_canary_logit_hash(snap_actor, actor_cfg),
                 )
                 save_safetensors_numpy(snap_path, snap_np, metadata=snap_meta)
@@ -1432,6 +1806,7 @@ def main() -> None:
                     evict_idx = 1 if pin_init_anchor else 0
                     league_pool.pop(evict_idx)
                     league_ckpt_paths.pop(evict_idx)
+                    trainer.on_league_evict(evict_idx, len(league_pool))
 
             # Fast duplicate-deal bidirectional TPU H2H mid-eval vs S1 anchor (VR-1A indep_dir_seeds!)
             # P1 #11: Run evaluation BEFORE _flush_checkpoint_bundle so updated best_s1_pl120 is saved!
@@ -1451,6 +1826,7 @@ def main() -> None:
                     total_decisions=total_decs,
                     opt_mode=resolved_opt,
                     use_muon=use_muon,
+                    privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=compute_canary_logit_hash(eval_actor_p, actor_cfg),
                 )
                 eval_meta_q = _build_ckpt_metadata(
@@ -1463,6 +1839,7 @@ def main() -> None:
                     total_decisions=total_decs,
                     opt_mode=resolved_opt,
                     use_muon=use_muon,
+                    privq_factorization_a=bool(args.privq_factorization_a),
                 )
                 _submit_async_save(
                     [

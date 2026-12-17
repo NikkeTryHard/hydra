@@ -496,7 +496,7 @@ __global__ void __launch_bounds__(kRecThreads, kBwdRecMinBlocks) v72_event_gru_r
     }
 }
 
-void ensure_event_gru_rec_bwd_smem_gh200() {
+void ensure_event_gru_rec_bwd_smem_gh200(cudaStream_t stream) {
     static std::atomic<std::uint64_t> done_mask{0ULL};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -504,20 +504,28 @@ void ensure_event_gru_rec_bwd_smem_gh200() {
         return;
     }
     const std::uint64_t bit = std::uint64_t{1U} << static_cast<unsigned int>(dev);
-    if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL) {
-        check_cuda(
-            cudaFuncSetAttribute(
-                v72_event_gru_rec_bwd_gh200_kernel,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(kBwdDynSmemBytes8)
-            ),
-            "v72_event_gru_rec_bwd_gh200_smem"
-        );
-        (void)cudaFuncSetAttribute(
-            v72_event_gru_rec_bwd_gh200_kernel,
-            cudaFuncAttributePreferredSharedMemoryCarveout,
-            100
-        );
+    if ((done_mask.load(std::memory_order_relaxed) & bit) != 0ULL) {
+        return;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    const cudaError_t e_dyn = cudaFuncSetAttribute(
+        v72_event_gru_rec_bwd_gh200_kernel,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kBwdDynSmemBytes8)
+    );
+    check_cuda(e_dyn, "v72_event_gru_rec_bwd_gh200_smem");
+    const cudaError_t e_carve = cudaFuncSetAttribute(
+        v72_event_gru_rec_bwd_gh200_kernel,
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        100
+    );
+    if (e_carve != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    if (e_dyn == cudaSuccess && e_carve == cudaSuccess) {
         done_mask.fetch_or(bit, std::memory_order_relaxed);
     }
 }
@@ -816,7 +824,7 @@ void launch_v72_event_gru_bwd_gh200(
         );
     }
 
-    ensure_event_gru_rec_bwd_smem_gh200();
+    ensure_event_gru_rec_bwd_smem_gh200(stream);
     const unsigned int rec_blocks =
         static_cast<unsigned int>((cfg.batch + kGamesPerCta - 1) / kGamesPerCta);
     v72_event_gru_rec_bwd_gh200_kernel<<<rec_blocks, kRecThreads, kBwdDynSmemBytes8, stream>>>(

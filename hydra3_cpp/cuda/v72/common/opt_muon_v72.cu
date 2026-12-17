@@ -171,6 +171,7 @@ struct MuonHyperballArgs {
     bool col_slices = false;
     float lr = 0.0F;
     bool fair_cast_sr = false;
+    bool skip_frob_proj = false;
     std::uint32_t step = 1U;
     MuonGroupSpecMeta meta{};
 };
@@ -639,10 +640,16 @@ __global__ void __launch_bounds__(kThreads, 4) v72_muon_hb_step_kernel(MuonHyper
     const std::size_t scratch_off = static_cast<std::size_t>(sl) * a.numel;
     float* weight_sl =
         a.col_slices ? (a.weight_f32 + spec_off) : (a.weight_f32 + spec_off + local_off);
+    __nv_bfloat16* weight_bf16_sl = (a.weight_bf16 != nullptr)
+        ? (a.col_slices ? (a.weight_bf16 + spec_off) : (a.weight_bf16 + spec_off + local_off))
+        : nullptr;
     const float* orth_f32_sl = (a.orth_f32 != nullptr) ? (a.orth_f32 + scratch_off) : nullptr;
     const __nv_bfloat16* orth_bf16_sl =
         (a.orth_bf16 != nullptr) ? (a.orth_bf16 + scratch_off) : nullptr;
     const int col_off = a.col_slices ? (local_sl * a.slice_cols) : 0;
+    const std::size_t elem_offset = a.col_slices ? 0U : local_off;
+    const std::uint64_t sr_seed = a.meta.sr_seed[spec_idx];
+    const std::uint32_t eff_step = (a.step > 0U) ? a.step : 1U;
 
     // Soft-Hyperball noise floor (floor=1.0F): preserves 100% of rank>=1 signals while
     // eliminating 158x-306x re-amplification of Pion-suppressed pure-noise slices.
@@ -658,7 +665,23 @@ __global__ void __launch_bounds__(kThreads, 4) v72_muon_hb_step_kernel(MuonHyper
             (orth_bf16_sl != nullptr) ? __bfloat162float(orth_bf16_sl[i]) : orth_f32_sl[i];
         const float wt = weight_sl[phys] - step_scale * u;
         weight_sl[phys] = wt;
-        loc_wt += static_cast<double>(wt) * static_cast<double>(wt);
+        if (a.skip_frob_proj) {
+            if (weight_bf16_sl != nullptr) {
+                if (a.fair_cast_sr) {
+                    weight_bf16_sl[phys] = sr_cast_f32_to_bf16(
+                        wt,
+                        splitmix64_rand16(sr_seed, eff_step, elem_offset + phys)
+                    );
+                } else {
+                    weight_bf16_sl[phys] = __float2bfloat16(wt);
+                }
+            }
+        } else {
+            loc_wt += static_cast<double>(wt) * static_cast<double>(wt);
+        }
+    }
+    if (a.skip_frob_proj) {
+        return;
     }
     loc_wt = warp_sum_f64(loc_wt);
     const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -816,6 +839,7 @@ __global__ void __launch_bounds__(kThreads, 4) v72_muon_hb_fused_1cta_kernel(Muo
         return;
     }
 
+    const std::uint32_t eff_step = (a.step > 0U) ? a.step : 1U;
     double loc_wt = 0.0;
     for (std::size_t i = tid; i < a.numel; i += static_cast<std::size_t>(kThreads)) {
         const std::size_t phys = muon_phys_idx(i, a.slice_cols, a.full_cols, col_off, a.col_slices);
@@ -823,7 +847,23 @@ __global__ void __launch_bounds__(kThreads, 4) v72_muon_hb_fused_1cta_kernel(Muo
             (orth_bf16_sl != nullptr) ? __bfloat162float(orth_bf16_sl[i]) : orth_f32_sl[i];
         const float wt = weight_sl[phys] - step_scale * u;
         weight_sl[phys] = wt;
-        loc_wt += static_cast<double>(wt) * static_cast<double>(wt);
+        if (a.skip_frob_proj) {
+            if (weight_bf16_sl != nullptr) {
+                if (a.fair_cast_sr) {
+                    weight_bf16_sl[phys] = sr_cast_f32_to_bf16(
+                        wt,
+                        splitmix64_rand16(sr_seed, eff_step, elem_offset + phys)
+                    );
+                } else {
+                    weight_bf16_sl[phys] = __float2bfloat16(wt);
+                }
+            }
+        } else {
+            loc_wt += static_cast<double>(wt) * static_cast<double>(wt);
+        }
+    }
+    if (a.skip_frob_proj) {
+        return;
     }
     loc_wt = warp_sum_f64(loc_wt);
     if (lane == 0) {
@@ -845,7 +885,6 @@ __global__ void __launch_bounds__(kThreads, 4) v72_muon_hb_fused_1cta_kernel(Muo
         return;
     }
 
-    const std::uint32_t eff_step = (a.step > 0U) ? a.step : 1U;
     for (std::size_t i = tid; i < a.numel; i += static_cast<std::size_t>(kThreads)) {
         const std::size_t phys = muon_phys_idx(i, a.slice_cols, a.full_cols, col_off, a.col_slices);
         const float w_new = weight_sl[phys] * proj_scale;
@@ -896,13 +935,16 @@ struct MuonLtKey {
     int op_b = 0;
     int dtype_id = 0;  // 0 = FP32, 1 = BF16
     int compute_id = 0;  // 0 = 32F, 1 = 32F_FAST_TF32
+    int has_beta = 0;
+    int c_eq_d = 1;
     int dev = 0;
 
     bool operator==(const MuonLtKey& o) const noexcept {
         return m == o.m && n == o.n && k == o.k && lda == o.lda && ldb == o.ldb && ldc == o.ldc &&
             batch == o.batch && stride_a == o.stride_a && stride_b == o.stride_b &&
             stride_c == o.stride_c && op_a == o.op_a && op_b == o.op_b && dtype_id == o.dtype_id &&
-            compute_id == o.compute_id && dev == o.dev;
+            compute_id == o.compute_id && has_beta == o.has_beta && c_eq_d == o.c_eq_d &&
+            dev == o.dev;
     }
 };
 
@@ -923,9 +965,26 @@ struct MuonLtKeyHash {
         mix(static_cast<std::size_t>(x.stride_b));
         mix(static_cast<std::size_t>(x.stride_c));
         mix(static_cast<std::size_t>(
-            (x.op_a << 10) | (x.op_b << 8) | (x.dtype_id << 6) | (x.compute_id << 4) | x.dev
+            (x.op_a << 12) | (x.op_b << 10) | (x.dtype_id << 8) | (x.compute_id << 6) |
+            (x.has_beta << 5) | (x.c_eq_d << 4) | x.dev
         ));
         return h;
+    }
+};
+
+struct MuonLtStreamKey {
+    int dev = 0;
+    std::uintptr_t stream_id = 0U;
+
+    bool operator==(const MuonLtStreamKey& o) const noexcept {
+        return dev == o.dev && stream_id == o.stream_id;
+    }
+};
+
+struct MuonLtStreamKeyHash {
+    std::size_t operator()(const MuonLtStreamKey& x) const noexcept {
+        constexpr std::size_t kMix = static_cast<std::size_t>(0x9E3779B97F4A7C15ULL);
+        return (static_cast<std::size_t>(x.dev) * kMix) ^ (x.stream_id + (x.stream_id >> 7U));
     }
 };
 
@@ -941,46 +1000,62 @@ struct MuonLtPlan {
 
 struct MuonLtRegistry {
     std::mutex mu;
-    std::unordered_map<int, MuonLtDeviceCtx> dev_ctxs;
+    std::unordered_map<int, cublasLtHandle_t> dev_handles;
+    std::unordered_map<int, int> dev_ws_count;
+    std::unordered_map<MuonLtStreamKey, MuonLtDeviceCtx, MuonLtStreamKeyHash> stream_ctxs;
     std::unordered_map<MuonLtKey, MuonLtPlan, MuonLtKeyHash> plans;
 };
 
 MuonLtRegistry& muon_lt_registry() {
-    // Intentionally immortal to avoid CUDA teardown ordering issues at process exit.
+    // Intentionally immortal to avoid CUDA teardown order issues at process exit.
     static auto* reg = new MuonLtRegistry();
     return *reg;
 }
 
 MuonLtDeviceCtx get_muon_lt_dev_ctx(int dev, cudaStream_t stream) {
-    thread_local std::unordered_map<int, MuonLtDeviceCtx> tl_ctxs;
-    const auto tl_it = tl_ctxs.find(dev);
+    const MuonLtStreamKey skey{dev, reinterpret_cast<std::uintptr_t>(stream)};
+    thread_local std::unordered_map<MuonLtStreamKey, MuonLtDeviceCtx, MuonLtStreamKeyHash> tl_ctxs;
+    const auto tl_it = tl_ctxs.find(skey);
     if (tl_it != tl_ctxs.end()) {
         return tl_it->second;
     }
     auto& reg = muon_lt_registry();
     std::lock_guard<std::mutex> lk(reg.mu);
-    const auto it = reg.dev_ctxs.find(dev);
-    if (it != reg.dev_ctxs.end()) {
-        tl_ctxs.emplace(dev, it->second);
+    const auto it = reg.stream_ctxs.find(skey);
+    if (it != reg.stream_ctxs.end()) {
+        tl_ctxs.emplace(skey, it->second);
         return it->second;
     }
+    cublasLtHandle_t handle = nullptr;
+    const auto hit = reg.dev_handles.find(dev);
+    if (hit != reg.dev_handles.end()) {
+        handle = hit->second;
+    } else {
+        check_cublas(cublasLtCreate(&handle), "v72_muon_lt_create");
+        reg.dev_handles.emplace(dev, handle);
+    }
     MuonLtDeviceCtx ctx{};
-    check_cublas(cublasLtCreate(&ctx.handle), "v72_muon_lt_create");
+    ctx.handle = handle;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     const bool capturing =
         (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone);
-    if (!capturing) {
+    constexpr int kMaxStreamWsPerDev = 32;
+    int& ws_cnt = reg.dev_ws_count[dev];
+    if (!capturing && ws_cnt < kMaxStreamWsPerDev) {
         constexpr std::size_t kMuonLtWsBytes = std::size_t{4U} << 20U;
         if (cudaMalloc(&ctx.ws, kMuonLtWsBytes) == cudaSuccess && ctx.ws != nullptr) {
             ctx.ws_bytes = kMuonLtWsBytes;
+            ++ws_cnt;
         } else {
             (void)cudaGetLastError();
             ctx.ws = nullptr;
             ctx.ws_bytes = 0U;
         }
     }
-    reg.dev_ctxs.emplace(dev, ctx);
-    tl_ctxs.emplace(dev, ctx);
+    if (!capturing && ctx.ws != nullptr) {
+        reg.stream_ctxs.emplace(skey, ctx);
+        tl_ctxs.emplace(skey, ctx);
+    }
     return ctx;
 }
 
@@ -1162,6 +1237,8 @@ void run_muon_lt_gemm(const MuonLtGemmArgs& g) {
         static_cast<int>(g.op_b),
         (g.dtype == CUDA_R_16BF) ? 1 : 0,
         (g.ct == CUBLAS_COMPUTE_32F_FAST_TF32) ? 1 : 0,
+        (g.beta != 0.0F) ? 1 : 0,
+        (g.c == g.d) ? 1 : 0,
         g.dev
     };
 
@@ -1258,6 +1335,26 @@ void run_muon_lt_gemm(const MuonLtGemmArgs& g) {
             ctx.ws_bytes,
             g.stream
         );
+        if (st != CUBLAS_STATUS_SUCCESS && algo_ptr != nullptr) {
+            st = cublasLtMatmul(
+                ctx.handle,
+                plan.op_desc,
+                &g.alpha,
+                g.a,
+                plan.a_desc,
+                g.b,
+                plan.b_desc,
+                &g.beta,
+                g.d,
+                plan.c_desc,
+                g.d,
+                plan.c_desc,
+                nullptr,
+                ctx.ws,
+                ctx.ws_bytes,
+                g.stream
+            );
+        }
     }
     check_cublas(st, g.tag);
 }
@@ -1340,7 +1437,7 @@ void launch_v72_muon_group_step(
     const dim3 grid_2d(grid_1d, static_cast<unsigned int>(total_sl));
     const float eff_rms_scale = cfg.rms_scale * std::sqrt(static_cast<float>(max_dim));
     const bool use_1cta_fused = (total_sl >= 4 && mn <= 65536U);
-    const bool use_hb = (cfg.enable_hyperball && !cfg.row_tangent_proj);
+    const bool use_hb = cfg.enable_hyperball;
 
     const MuonPrepArgs prep{
         v.grad_f32,
@@ -1479,6 +1576,7 @@ void launch_v72_muon_group_step(
             cfg.col_slices,
             cfg.lr,
             cfg.fair_cast_sr,
+            cfg.row_tangent_proj,
             cfg.step,
             meta
         };
@@ -1495,7 +1593,9 @@ void launch_v72_muon_group_step(
             }
             v72_muon_hb_stats_kernel<<<grid_2d, kThreads, 0U, stream>>>(hb);
             v72_muon_hb_step_kernel<<<grid_2d, kThreads, 0U, stream>>>(hb);
-            v72_muon_hb_proj_kernel<<<grid_2d, kThreads, 0U, stream>>>(hb);
+            if (!cfg.row_tangent_proj) {
+                v72_muon_hb_proj_kernel<<<grid_2d, kThreads, 0U, stream>>>(hb);
+            }
         }
     } else {
         const MuonApplyArgs apply{

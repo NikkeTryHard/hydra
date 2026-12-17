@@ -1291,7 +1291,7 @@ __launch_bounds__(kThreads, kBwdMinBlocksGh200) v72_attn_g1_fused_qk_graph_bwd_g
     }
 }
 
-void ensure_smem_carveout_gh200() noexcept {
+void ensure_smem_carveout_gh200(cudaStream_t stream) noexcept {
     static std::atomic<std::uint64_t> done_mask{0ULL};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -1299,25 +1299,62 @@ void ensure_smem_carveout_gh200() noexcept {
         return;
     }
     const std::uint64_t bit = std::uint64_t{1U} << static_cast<unsigned int>(dev);
-    if ((done_mask.load(std::memory_order_relaxed) & bit) == 0ULL) {
-        constexpr auto kCarve = cudaFuncAttributePreferredSharedMemoryCarveout;
-        constexpr auto kMaxDyn = cudaFuncAttributeMaxDynamicSharedMemorySize;
-        constexpr int kBwdDynBytes = static_cast<int>(sizeof(AttnBwdFusedQkGraphSmem));
-        // 100% carveout on Hopper (228 KiB SMEM) fits 6 CTAs/SM Fwd (36 KiB) & 4 CTAs/SM Bwd (52 KiB).
-        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<false>, kCarve, 100);
-        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<true>, kCarve, 100);
-        (void)cudaFuncSetAttribute(
-            v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<false>,
-            kMaxDyn,
-            kBwdDynBytes
-        );
-        (void)cudaFuncSetAttribute(
-            v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<true>,
-            kMaxDyn,
-            kBwdDynBytes
-        );
-        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<false>, kCarve, 100);
-        (void)cudaFuncSetAttribute(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<true>, kCarve, 100);
+    if ((done_mask.load(std::memory_order_relaxed) & bit) != 0ULL) {
+        return;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    constexpr auto kCarve = cudaFuncAttributePreferredSharedMemoryCarveout;
+    constexpr auto kMaxDyn = cudaFuncAttributeMaxDynamicSharedMemorySize;
+    constexpr int kBwdDynBytes = static_cast<int>(sizeof(AttnBwdFusedQkGraphSmem));
+    auto set_ok = [](const void* fn, cudaFuncAttribute attr, int val) noexcept -> bool {
+        if (cudaFuncSetAttribute(fn, attr, val) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return true;
+    };
+    // 100% carveout on Hopper (228 KiB SMEM) fits 6 CTAs/SM Fwd (36 KiB) & 4 CTAs/SM Bwd (52 KiB).
+    bool ok = true;
+    ok = set_ok(
+             reinterpret_cast<const void*>(v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<false>),
+             kCarve,
+             100
+         ) &&
+        ok;
+    ok = set_ok(
+             reinterpret_cast<const void*>(v72_attn_g1_fused_qk_graph_fwd_gh200_kernel<true>),
+             kCarve,
+             100
+         ) &&
+        ok;
+    ok = set_ok(
+             reinterpret_cast<const void*>(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<false>),
+             kMaxDyn,
+             kBwdDynBytes
+         ) &&
+        ok;
+    ok = set_ok(
+             reinterpret_cast<const void*>(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<true>),
+             kMaxDyn,
+             kBwdDynBytes
+         ) &&
+        ok;
+    ok = set_ok(
+             reinterpret_cast<const void*>(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<false>),
+             kCarve,
+             100
+         ) &&
+        ok;
+    ok = set_ok(
+             reinterpret_cast<const void*>(v72_attn_g1_fused_qk_graph_bwd_gh200_kernel<true>),
+             kCarve,
+             100
+         ) &&
+        ok;
+    if (ok) {
         done_mask.fetch_or(bit, std::memory_order_relaxed);
     }
 }
@@ -1337,7 +1374,7 @@ bool try_launch_v72_attn_g1_fused_qk_graph_fwd_gh200(
         !ptx::al16(v.attn_raw_bf16_out)) {
         return false;
     }
-    ensure_smem_carveout_gh200();
+    ensure_smem_carveout_gh200(stream);
     const int occ = ptx::query_cur_is_hopper() ? 6 : 2;
     const dim3 grid =
         make_sm_aligned_persistent_grid(cfg.batch, cfg.heads, occ, ptx::query_cur_sm_count());
@@ -1378,7 +1415,7 @@ bool try_launch_v72_attn_g1_fused_qk_graph_bwd_gh200(
         !ptx::al16(v.dgamma_k_f32_io) || !ptx::al16(v.d_b_graph_f32_io)) {
         return false;
     }
-    ensure_smem_carveout_gh200();
+    ensure_smem_carveout_gh200(stream);
     const int occ = ptx::query_cur_is_hopper() ? 4 : 1;
     const dim3 grid =
         make_sm_aligned_persistent_grid(cfg.batch, cfg.heads, occ, ptx::query_cur_sm_count());

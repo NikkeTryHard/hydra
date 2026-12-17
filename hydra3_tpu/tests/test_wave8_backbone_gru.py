@@ -442,7 +442,11 @@ def test_rollout_mega_6l_wave8_parity_and_mlir() -> None:
         fn = jax.jit(lambda s, r: rollout_mega_6l_prestacked(s, r, cfg, op=op_tpu))
         j = jax.make_jaxpr(fn)(sw_spec, r0_s)
         names = [e.params.get("name") for e in _walk_pallas_calls(j)]
-        assert names == ["hydra_rollout_mega_6l"], f"Unexpected rollout kernel names: {names}"
+        assert names == [
+            "hydra_rollout_s0_2l",
+            "hydra_rollout_s1_2l",
+            "hydra_rollout_s2_2l",
+        ], f"Unexpected rollout kernel names: {names}"
         mlir = export.export(fn, platforms=("tpu",))(sw_spec, r0_s).mlir_module()
         assert len(mlir) > 1000
     print(
@@ -553,6 +557,8 @@ def test_backbone_vert_train_wave8_parity_prestacked_and_mlir() -> None:
         assert names == [
             "hydra_bvt_s0_fwd",
             "hydra_bvt_s1_fwd",
+            "hydra_bvt_s2_fwd",
+            "hydra_bvt_s2_bwd",
             "hydra_bvt_s1_bwd",
             "hydra_bvt_s0_bwd",
         ], names
@@ -592,12 +598,11 @@ def test_wave8_fast_compile_eqn_reduction() -> None:
     bvt_mlir = export.export(fn_bvt, platforms=("tpu",))(sw_spec, r0_s, dy_s).mlir_module()
     bvt_const_b = sum(len(m.group(0)) for m in re.finditer(r'dense<"0x[0-9A-Fa-f]+">', bvt_mlir))
     bvt_kernel_b = sum(len(m.group(0)) for m in re.finditer(r'backend_config = "[^"]+"', bvt_mlir))
-    bvt_drop = _WAVE7_BVT_EQNS / float(bvt_eqns)
-    assert bvt_drop >= 3.0, (
-        f"Expected >= 3x eqn drop on backbone_vert_train, got {bvt_drop:.2f}x ({bvt_eqns})"
-    )
+    assert len(bvt_calls) == 6, f"Expected 6 Pass-3.5 3x2L BVT kernels, got {bvt_breakdown}"
+    assert bvt_eqns <= 260_000, f"Unexpected Pass-3.5 BVT eqn bloat: {bvt_eqns}"
+    assert len(bvt_mlir) <= 8_000_000, f"Unexpected Pass-3.5 BVT MLIR bloat: {len(bvt_mlir)}B"
 
-    # 2. rollout_mega_6l B=2048
+    # 2. rollout_mega_6l B=2048 (Pass-3.5 3x2L)
     rm = make_rollout_mega_6l_op(edge_np, interpret=False)
     rsw = rm.pack_weights(params, cfg)
     rsw_spec = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), rsw)
@@ -605,21 +610,15 @@ def test_wave8_fast_compile_eqn_reduction() -> None:
     rm_calls = _walk_pallas_calls(jax.make_jaxpr(fn_rm)(rsw_spec, r0_s))
     rm_eqns = sum(_count_sub_eqns(e.params["jaxpr"]) for e in rm_calls)
     rm_mlir = export.export(fn_rm, platforms=("tpu",))(rsw_spec, r0_s).mlir_module()
-    rm_drop = _WAVE7_ROLLOUT_EQNS / float(rm_eqns)
-    rm_mlir_drop = _WAVE7_ROLLOUT_MLIR_BYTES / float(len(rm_mlir))
-    assert rm_drop >= 5.0, (
-        f"Expected >= 5x eqn drop on rollout_mega_6l, got {rm_drop:.2f}x ({rm_eqns})"
-    )
-    assert rm_mlir_drop >= 4.5, (
-        f"Expected >= 4.5x MLIR drop on rollout_mega_6l, got {rm_mlir_drop:.2f}x"
-    )
+    assert len(rm_calls) == 3, f"Expected 3 Pass-3.5 3x2L rollout kernels, got {len(rm_calls)}"
+    assert rm_eqns <= 110_000, f"Unexpected Pass-3.5 rollout eqn bloat: {rm_eqns}"
+    assert len(rm_mlir) <= 3_000_000, f"Unexpected Pass-3.5 rollout MLIR bloat: {len(rm_mlir)}B"
 
     print(
-        f"[PASS] Fast-Compile Eqn & MLIR Reduction (B=2048, 14m):\n"
-        f"  backbone_vert_train F+B: eqns {_WAVE7_BVT_EQNS} -> {bvt_eqns} ({bvt_drop:.2f}x drop), "
+        f"[PASS] Pass-3.5 3x2L Eqn & MLIR Budget (B=2048, 14m):\n"
+        f"  backbone_vert_train F+B: {len(bvt_calls)} kernels, eqns={bvt_eqns}, "
         f"per-stage={bvt_breakdown}, total_mlir={len(bvt_mlir)}B (static_const={bvt_const_b}B, pallas_kernels={bvt_kernel_b}B)\n"
-        f"  rollout_mega_6l:         eqns {_WAVE7_ROLLOUT_EQNS} -> {rm_eqns} ({rm_drop:.2f}x drop), "
-        f"mlir {_WAVE7_ROLLOUT_MLIR_BYTES}B -> {len(rm_mlir)}B ({rm_mlir_drop:.2f}x smaller)"
+        f"  rollout_mega_6l:         {len(rm_calls)} kernels, eqns={rm_eqns}, mlir={len(rm_mlir)}B"
     )
 
 
@@ -671,7 +670,9 @@ def test_wave8_explicit_vmem_budgets_under_84_mib() -> None:
     )(eg_specs, ev_s, el_s, dy_s)
 
     all_eqns = _walk_pallas_calls(j_bvt) + _walk_pallas_calls(j_rm) + _walk_pallas_calls(j_eg)
-    assert len(all_eqns) == 7
+    assert len(all_eqns) == 11, (
+        f"Expected 11 Pass-3.5 kernels (6 BVT + 3 RM + 2 GRU), got {len(all_eqns)}"
+    )
 
     print("\n=== Wave-8 Explicit VMEM Budget Table (14m, B=2048, vmem_limit_mib=92) ===")
     print(

@@ -26,6 +26,7 @@ def _rsync_once(remote_host: str, remote_dir: str, local_dir: Path, include_weig
         "rsync",
         "-az",
         "--partial",
+        "--delay-updates",
         "--exclude=*.nsys-rep",
         "--exclude=*.sqlite",
     ]
@@ -83,18 +84,22 @@ def main() -> int:
         if not args.follow:
             return 1
 
+    hw_label = "NCSA DeltaAI NVIDIA GH200 120GB (sm_90a, Grace aarch64)"
     manifest_path = local_dir / "run_manifest.json"
     cfg_dict: dict[str, object] = {
         "remote_host": args.remote_host,
         "remote_dir": args.remote_dir,
         "local_mirror": str(local_dir),
-        "hardware": "NCSA DeltaAI NVIDIA GH200 120GB (sm_90a, Grace aarch64)",
+        "hardware": hw_label,
     }
     if manifest_path.exists():
         try:
             m = json.loads(manifest_path.read_text(encoding="utf-8"))
             if isinstance(m, dict):
                 cfg_dict["manifest"] = m
+                if isinstance(m.get("hardware"), str) and m["hardware"].strip():
+                    hw_label = m["hardware"].strip()
+                    cfg_dict["hardware"] = hw_label
         except json.JSONDecodeError:
             pass
 
@@ -124,6 +129,11 @@ def main() -> int:
         str(local_dir / "train.log"),
         "--eval-log",
         str(local_dir / "eval.log"),
+        "--exit-code-file",
+        str(local_dir / "train.exitcode"),
+        "--no-local-gpu",
+        "--hardware-label",
+        hw_label,
         "--tags",
         args.tags,
         "--config-json",

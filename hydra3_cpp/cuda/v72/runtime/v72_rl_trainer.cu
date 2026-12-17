@@ -186,6 +186,9 @@ struct DevF32Buf {
 };
 
 void apply_muon_recipe_cfg(const V72RlConfig& cfg, V72OptConfig& ocfg) noexcept {
+    ocfg.adam_beta2 = cfg.adam_beta2;
+    ocfg.cautious_mask = cfg.cautious_adamw;
+    ocfg.cautious_wd = cfg.cautious_wd;
     ocfg.bf16_ns = cfg.bf16_ns;
     if constexpr (requires { ocfg.ns_mode; }) {
         if (cfg.ns_mode == "polar5" || cfg.ns_mode == "polar") {
@@ -1003,9 +1006,74 @@ void save_v72_opt_state(
     }
 }
 
+void write_v72_checkpoint_meta_atomic(
+    const std::string& path,
+    int gen,
+    U64 total_decisions,
+    int actor_opt_step,
+    int privq_opt_step,
+    bool use_muon,
+    bool from_scratch
+) {
+    char buf[256];
+    const int n = std::snprintf(
+        buf,
+        sizeof(buf),
+        "{\"gen\": %d, \"total_decisions\": %llu, \"actor_opt_step\": %d, \"privq_opt_step\": %d, "
+        "\"use_muon\": %s, \"from_scratch\": %s}\n",
+        gen,
+        static_cast<unsigned long long>(total_decisions),
+        actor_opt_step,
+        privq_opt_step,
+        use_muon ? "true" : "false",
+        from_scratch ? "true" : "false"
+    );
+    if (n <= 0 || static_cast<Sz>(n) >= sizeof(buf)) {
+        throw std::runtime_error("v72 write_checkpoint_meta: failed to format JSON payload");
+    }
+    const std::string tmp_path = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    RlPosixFdGuard guard(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644));
+    if (guard.fd < 0) {
+        throw std::runtime_error(
+            "v72 write_checkpoint_meta: failed to open " + tmp_path + ": " + std::strerror(errno)
+        );
+    }
+    try {
+        rl_posix_write_all(guard.fd, buf, static_cast<Sz>(n), tmp_path);
+        if (::fsync(guard.fd) != 0) {
+            throw std::runtime_error(
+                "v72 write_checkpoint_meta: fsync failed on " + tmp_path + ": " +
+                std::strerror(errno)
+            );
+        }
+        const int close_rc = ::close(guard.fd);
+        guard.fd = -1;
+        if (close_rc != 0) {
+            throw std::runtime_error(
+                "v72 write_checkpoint_meta: close failed on " + tmp_path + ": " +
+                std::strerror(errno)
+            );
+        }
+        if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+            throw std::runtime_error(
+                "v72 write_checkpoint_meta: atomic rename failed " + tmp_path + " -> " + path +
+                ": " + std::strerror(errno)
+            );
+        }
+    } catch (...) {
+        if (guard.fd >= 0) {
+            static_cast<void>(::close(guard.fd));
+            guard.fd = -1;
+        }
+        static_cast<void>(::unlink(tmp_path.c_str()));
+        throw;
+    }
+}
+
 V72OptStateHeader load_v72_opt_state(
     const std::string& path,
     bool use_muon,
+    int expected_start_gen,
     const V72ModelParams& actor,
     const V72ModelParams& privq,
     RlAdamState& opt_actor,
@@ -1029,6 +1097,13 @@ V72OptStateHeader load_v72_opt_state(
         throw std::runtime_error(
             "v72 load_opt_state: unsupported schema version " + std::to_string(hdr.version) +
             " in " + path
+        );
+    }
+    if (expected_start_gen > 1 && hdr.gen != static_cast<std::int64_t>(expected_start_gen - 1)) {
+        throw std::runtime_error(
+            "v72 load_opt_state: gen mismatch in " + path + " (file gen=" +
+            std::to_string(hdr.gen) + ", expected " + std::to_string(expected_start_gen - 1) +
+            " for start_gen=" + std::to_string(expected_start_gen) + ")"
         );
     }
     const bool file_muon = (hdr.use_muon != 0U);
@@ -1081,7 +1156,7 @@ V72OptStateHeader load_v72_opt_state(
 
     const Sz max_n = std::max(actor.total_numel, privq.total_numel);
     std::vector<float> h_buf(max_n);
-    auto read_dev_f32 = [&](float* dev_ptr, Sz n, const char* tag) {
+    auto read_dev_f32 = [&](float* dev_ptr, Sz n, const char* tag, bool require_nonneg) {
         if (n == 0U) {
             return;
         }
@@ -1092,20 +1167,29 @@ V72OptStateHeader load_v72_opt_state(
         if (!in.good()) {
             throw std::runtime_error("v72 load_opt_state: truncated tensor payload in " + path);
         }
+        for (Sz k = 0U; k < n; ++k) {
+            const float val = h_buf[k];
+            if (!std::isfinite(val) || (require_nonneg && val < 0.0F)) {
+                throw std::runtime_error(
+                    std::string("v72 load_opt_state: invalid moment value in ") + tag +
+                    " at index " + std::to_string(k) + " in " + path
+                );
+            }
+        }
         ck(cudaMemcpy(dev_ptr, h_buf.data(), n * sizeof(float), cudaMemcpyHostToDevice), tag);
     };
     if (use_muon) {
-        read_dev_f32(opt_actor_muon.muon_m_f32, actor.muon_numel, "opt load actor muon_m");
-        read_dev_f32(opt_actor_muon.adam_m_f32, actor.adamw_numel, "opt load actor adam_m");
-        read_dev_f32(opt_actor_muon.adam_v_f32, actor.adamw_numel, "opt load actor adam_v");
-        read_dev_f32(opt_privq_muon.muon_m_f32, privq.muon_numel, "opt load privq muon_m");
-        read_dev_f32(opt_privq_muon.adam_m_f32, privq.adamw_numel, "opt load privq adam_m");
-        read_dev_f32(opt_privq_muon.adam_v_f32, privq.adamw_numel, "opt load privq adam_v");
+        read_dev_f32(opt_actor_muon.muon_m_f32, actor.muon_numel, "opt load actor muon_m", false);
+        read_dev_f32(opt_actor_muon.adam_m_f32, actor.adamw_numel, "opt load actor adam_m", false);
+        read_dev_f32(opt_actor_muon.adam_v_f32, actor.adamw_numel, "opt load actor adam_v", true);
+        read_dev_f32(opt_privq_muon.muon_m_f32, privq.muon_numel, "opt load privq muon_m", false);
+        read_dev_f32(opt_privq_muon.adam_m_f32, privq.adamw_numel, "opt load privq adam_m", false);
+        read_dev_f32(opt_privq_muon.adam_v_f32, privq.adamw_numel, "opt load privq adam_v", true);
     } else {
-        read_dev_f32(opt_actor.m, actor.total_numel, "opt load actor m");
-        read_dev_f32(opt_actor.v, actor.total_numel, "opt load actor v");
-        read_dev_f32(opt_privq.m, privq.total_numel, "opt load privq m");
-        read_dev_f32(opt_privq.v, privq.total_numel, "opt load privq v");
+        read_dev_f32(opt_actor.m, actor.total_numel, "opt load actor m", false);
+        read_dev_f32(opt_actor.v, actor.total_numel, "opt load actor v", true);
+        read_dev_f32(opt_privq.m, privq.total_numel, "opt load privq m", false);
+        read_dev_f32(opt_privq.v, privq.total_numel, "opt load privq v", true);
     }
     return hdr;
 }
@@ -1196,7 +1280,6 @@ struct RlRolloutArena {
     float* ppo_diag6 = nullptr;  // [6] {clip, dual_clip, n_valid, adv, adv2, rdev}
     float* reg_metrics6 = nullptr;  // [6]
     float* actor_loss7 = nullptr;  // [7]
-    float* actor_b1_loss1 = nullptr;  // [1]
     float* critic_loss7 = nullptr;  // [7]
     float* replay_loss7 = nullptr;  // [7]
     double* critic_ev_stats6 = nullptr;  // [6]
@@ -1382,7 +1465,6 @@ struct RlRolloutArena {
         mal(ppo_diag6, 6U);
         mal(reg_metrics6, 6U);
         mal(actor_loss7, 7U);
-        mal(actor_b1_loss1, 1U);
         mal(critic_loss7, 7U);
         mal(replay_loss7, 7U);
         mal(critic_ev_stats6, 6U);
@@ -1633,7 +1715,6 @@ struct RlRolloutArena {
         fr(ppo_diag6);
         fr(reg_metrics6);
         fr(actor_loss7);
-        fr(actor_b1_loss1);
         fr(critic_loss7);
         fr(replay_loss7);
         fr(critic_ev_stats6);
@@ -2091,9 +2172,10 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
     const bool qboost4_active = cfg.qboost_4seat && cfg.dist_q_rank4;
     const V72PayoffVec payoff_vec = v72_payoff_vec(cfg.utility_mode, cfg.uma_lambda);
 
+    const bool has_actor_ckpt = !cfg.init_actor_ckpt.empty() &&
+        cfg.init_actor_ckpt != "__scratch__" && cfg.init_actor_ckpt != "__synthetic__";
     const bool is_scratch =
         cfg.from_scratch || cfg.init_actor_ckpt.empty() || cfg.init_actor_ckpt == "__scratch__";
-    const bool has_actor_ckpt = !is_scratch && cfg.init_actor_ckpt != "__synthetic__";
     const bool need_bc_kl = (cfg.kl_bc_beta > 0.0F);
 
     V72ModelParams actor;
@@ -3385,9 +3467,10 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     const bool qboost4_active = cfg.qboost_4seat && cfg.dist_q_rank4;
     const V72PayoffVec payoff_vec = v72_payoff_vec(cfg.utility_mode, cfg.uma_lambda);
 
+    const bool has_actor_ckpt = !cfg.init_actor_ckpt.empty() &&
+        cfg.init_actor_ckpt != "__scratch__" && cfg.init_actor_ckpt != "__synthetic__";
     const bool is_scratch =
         cfg.from_scratch || cfg.init_actor_ckpt.empty() || cfg.init_actor_ckpt == "__scratch__";
-    const bool has_actor_ckpt = !is_scratch && cfg.init_actor_ckpt != "__synthetic__";
     const bool need_bc_kl = (cfg.kl_bc_beta > 0.0F);
     const bool need_bc_anchor_wd = !is_scratch && (cfg.actor_anchor_wd > 0.0F);
     const bool need_actor_bc = need_bc_kl || need_bc_anchor_wd;
@@ -3475,6 +3558,11 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             actor.total_numel,
             stream
         );
+        if (!cfg.init_actor_eval_ema_ckpt.empty()) {
+            ck(cudaStreamSynchronize(stream), "sync before init actor eval ema");
+            EvalEmaSaveGuard eval_ema_load_guard(actor, actor_eval_ema.ptr);
+            actor.load_safetensors(cfg.init_actor_eval_ema_ckpt, true);
+        }
     }
     sync_eval_clone_from_ema(actor, actor_ema, stream);
     sync_eval_clone_from_ema(privq, privq_ema, stream);
@@ -3617,8 +3705,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             qcfg.enable_event_gru
         );
     }
-    const int max_forks = std::min(B / 2, std::max(1, cfg.fork_max_count));
-    const int num_forks = (cfg.fork_audit_prob > 0.0F && B >= 2 && cfg.fork_horizon >= 1)
+    const int max_forks = (cfg.fork_max_count > 0) ? std::min(B / 2, cfg.fork_max_count) : 0;
+    const int num_forks =
+        (cfg.fork_audit_prob > 0.0F && cfg.fork_max_count > 0 && B >= 2 && cfg.fork_horizon >= 1)
         ? std::min(
               max_forks,
               std::max(
@@ -3700,8 +3789,6 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         );
         imag_batch->reset_with_epoch_async(cfg.seed ^ 0x1A6DEA1ULL, stream);
     }
-    // Synchronize the active stream before unwinding imag_batch/tv_ring/gh_sync/replay_ring/rb.
-    ScopedStreamSyncGuard stream_sync_guard(stream);
 
     // Stage-2C Discrete Multi-Lambda Grid: {2.5, 7.4, 8.5, 10.0, 12.0} with 50% mass on 8.5
     static constexpr float kLamGrid[5] = {2.5F, 7.4F, 8.5F, 10.0F, 12.0F};
@@ -3801,6 +3888,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
            ),
            "rl h2d osm");
     }
+    // Declared AFTER all GPU RAII owners (incl. league_models/ws_league) so unwind syncs stream first.
+    ScopedStreamSyncGuard stream_sync_guard(stream);
 
     const float eff_gamma = (cfg.gamma > 0.0F) ? cfg.gamma : (cfg.dist_q_rank4 ? 1.0F : 0.995F);
     std::vector<int> tc_per_t(static_cast<Sz>(T), 0);
@@ -3858,6 +3947,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         const V72OptStateHeader loaded_opt = load_v72_opt_state(
             cfg.resume_opt_state_path,
             cfg.use_muon,
+            start_gen,
             actor,
             privq,
             opt_actor,
@@ -3922,6 +4012,15 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             opt_privq,
             opt_actor_muon,
             opt_privq_muon
+        );
+        write_v72_checkpoint_meta_atomic(
+            cfg.out_dir + "/checkpoint_meta.json",
+            save_gen,
+            summary.total_decisions,
+            actor_opt_step,
+            privq_opt_step,
+            cfg.use_muon,
+            is_scratch
         );
         last_saved_gen = save_gen;
     };
@@ -5866,7 +5965,6 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
         ck(cudaMemsetAsync(rb.rl_loss2, 0, 2U * sizeof(float), stream), "zero rll2");
         ck(cudaMemsetAsync(rb.reg_metrics6, 0, 6U * sizeof(float), stream), "zero regm6");
         ck(cudaMemsetAsync(rb.actor_loss7, 0, 7U * sizeof(float), stream), "zero actloss7");
-        ck(cudaMemsetAsync(rb.actor_b1_loss1, 0, sizeof(float), stream), "zero actb1");
         if (!critic_only && has_league) {
             RlMaskNonHeroActorAuxArgs mna{};
             mna.hero_mask_tb = rb.hero_mask;
@@ -6179,16 +6277,6 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     tgt.b2_wait_weight = cfg.b2_weight * inv_mb * w_mult;
                     tgt.b2_danger_targets = rb.b2_danger + tu * bu * 102U;
                     tgt.b2_danger_weight = cfg.b2_weight * inv_mb * w_mult;
-                    if (fout_a.b1_probs != nullptr && cfg.b1_weight > 0.0F) {
-                        launch_v72_b1_kl_loss_metric(
-                            b_eff,
-                            fout_a.b1_probs,
-                            rb.b1_counts + tu * bu * 148U,
-                            inv_mb * w_mult,
-                            rb.actor_b1_loss1,
-                            stream
-                        );
-                    }
                     v72_model_backward_and_loss(
                         actor,
                         ws_actor,
@@ -6347,14 +6435,6 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                    stream
                ),
                "d2h actl7");
-            ck(cudaMemcpyAsync(
-                   rb.h_metrics_pinned + 38,
-                   rb.actor_b1_loss1,
-                   sizeof(float),
-                   cudaMemcpyDeviceToHost,
-                   stream
-               ),
-               "d2h actb1");
             ck(cudaMemcpyAsync(
                    rb.h_sd_pinned + 12,
                    actor_nf_ptr,
@@ -6971,16 +7051,21 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 privq.zero_grad(stream);
                 for (int k = 0; k < u_mb; ++k) {
                     const int unit = perm[static_cast<Sz>(cursor++)];
-                    const Sz su = static_cast<Sz>(rr_pack2 ? (unit * 2) : unit);
-                    const int tc0 = replay_ring.tc_slot[su];
-                    const bool pair2 = rr_pack2 && (tc0 > 0) &&
-                        (replay_ring.tc_slot[su + 1U] > 0) &&
-                        (tc0 + replay_ring.tc_slot[su + 1U] <= 2 * cap_cands);
+                    Sz su = static_cast<Sz>(rr_pack2 ? (unit * 2) : unit);
+                    int tc0 = replay_ring.tc_slot[su];
+                    const int tc1 = rr_pack2 ? replay_ring.tc_slot[su + 1U] : 0;
+                    const bool pair2 =
+                        rr_pack2 && (tc0 > 0) && (tc1 > 0) && (tc0 + tc1 <= 2 * cap_cands);
                     if (!pair2 && tc0 <= 0) {
-                        continue;
+                        if (rr_pack2 && tc1 > 0) {
+                            su += 1U;
+                            tc0 = tc1;
+                        } else {
+                            continue;
+                        }
                     }
                     const int b_eff = pair2 ? (2 * B) : B;
-                    const int tc_eff = pair2 ? (tc0 + replay_ring.tc_slot[su + 1U]) : tc0;
+                    const int tc_eff = pair2 ? (tc0 + tc1) : tc0;
                     const float w_mult = pair2 ? 2.0F : 1.0F;
                     const std::int8_t* desc_ptr = replay_ring.desc_compact + su * ccu * 16U;
                     const U32* off_ptr = replay_ring.offsets + su * bu;
@@ -7471,9 +7556,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 ? (rb.h_metrics_pinned[31 + 3] / (act_div * cfg.hlgauss_weight))
                 : 0.0F;
             const float actor_loss_b1 = (!critic_only && cfg.b1_weight > 0.0F)
-                ? ((rb.h_metrics_pinned[31 + 4] > 0.0F)
-                       ? (rb.h_metrics_pinned[31 + 4] / (act_div * cfg.b1_weight))
-                       : (rb.h_metrics_pinned[38] / act_div))
+                ? (rb.h_metrics_pinned[31 + 4] / (act_div * cfg.b1_weight))
                 : 0.0F;
             const float actor_loss_b2a = (!critic_only && cfg.b2_weight > 0.0F)
                 ? (rb.h_metrics_pinned[31 + 5] / (act_div * cfg.b2_weight))

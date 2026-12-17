@@ -1,0 +1,237 @@
+"""Canonical 8,192g Double-Buffered TPU External Evaluator CLI (ADR-V72-054).
+
+Runs Hero Hydra3 v7.2 against Mortal-0308 (FP32), Epsilon-Prism v760 (TF32), Hydra 7.1.1 (BF16),
+or Hydra 7.2 (BF16) natively on TPU v6e-1 with 100% CUDA-compatible mirror-quad seeding
+(`seed 91000` / `81000`), bidirectional `1v3`/`3v1`, K=8 cross-fitted 20-ch AIVAT ridge,
+Student-t 95% CIs, Hotelling T^2, Hausman z, pure 1v3 combat telemetry, optional XProf capture,
+and ClearML-compatible JSON output.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+def _parse_buckets(raw: str) -> tuple[int, ...]:
+    s = raw.strip()
+    if not s:
+        return ()
+    return tuple(int(tok.strip()) for tok in s.split(",") if tok.strip())
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Native TPU v6e-1 canonical external evaluator (Mortal / Epsilon / v71 / v72)."
+    )
+    ap.add_argument("--cand-ckpt", required=True, help="Hero Hydra3 v7.2 safetensors checkpoint.")
+    ap.add_argument("--cand-arch", default="14m", help="Hero v7.2 preset (default: 14m).")
+    ap.add_argument("--cand-prec", default="bf16", choices=("bf16", "tf32", "fp32"))
+    ap.add_argument(
+        "--opp-type",
+        required=True,
+        choices=("mortal0308", "epsilon760", "v71", "v72"),
+        help="Opponent engine family.",
+    )
+    ap.add_argument("--opp-ckpt", required=True, help="Opponent checkpoint / weights path.")
+    ap.add_argument("--opp-arch", default="14m", help="Opponent v7.2 preset (when --opp-type v72).")
+    ap.add_argument(
+        "--opp-prec",
+        default="auto",
+        choices=("auto", "fp32", "tf32", "bf16"),
+        help="Opponent precision (auto -> fp32 mortal0308, tf32 epsilon760, bf16 v71/v72).",
+    )
+    ap.add_argument(
+        "--opp-fp32",
+        action="store_true",
+        help="Force IEEE FP32 precision for opponent (always default for mortal0308).",
+    )
+    ap.add_argument("--tables", "--assets-dir", dest="tables_dir", default="mahcu/assets")
+    ap.add_argument("--games", type=int, default=8192, help="Total games (default: 8192).")
+    ap.add_argument(
+        "--cohort-batch",
+        "--batch-games",
+        dest="cohort_batch",
+        type=int,
+        default=512,
+        help="Concurrent games per ping-pong cohort (2 cohorts active; default: 512).",
+    )
+    ap.add_argument(
+        "--nn-buckets",
+        default="",
+        help="Optional comma-separated static B_nn capacities (e.g. '256,512,1024').",
+    )
+    ap.add_argument(
+        "--p2-buckets",
+        default="32,128",
+        help="Static Pass-2 batch buckets for Mortal Riichi/Kan select (default: '32,128').",
+    )
+    ap.add_argument("--seed", type=int, default=91000, help="Mirror-quad eval seed (91000/81000).")
+    ap.add_argument(
+        "--bidirectional",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run symmetric 1v3 + 3v1 bidirectional evaluation (default: enabled).",
+    )
+    ap.add_argument(
+        "--indep-dir-seeds",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use independent 64-bit salt for 3v1 direction (ADR-V72-038; default: enabled).",
+    )
+    ap.add_argument(
+        "--use-aivat",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable K=8 cross-fitted 20-ch Tier-0++ AIVAT ridge (default: enabled).",
+    )
+    ap.add_argument("--uma-lambda", type=float, default=8.5)
+    ap.add_argument("--utility-mode", default="arena", choices=("arena", "tenhou", "mean_rank"))
+    ap.add_argument(
+        "--kernel-backend",
+        default="tier2",
+        choices=("xla", "tier15", "tier2"),
+        help="Hero v7.2 TPU kernel backend (default: tier2).",
+    )
+    ap.add_argument(
+        "--scoped-vmem-kib",
+        type=int,
+        default=98304,
+        help="XLA TPU scoped VMEM limit KiB applied before JAX init (default: 98304).",
+    )
+    ap.add_argument("--num-threads", type=int, default=0, help="Host C++ worker threads (0=auto).")
+    ap.add_argument("--max-ticks", type=int, default=16384)
+    ap.add_argument("--json-out", default="", help="Output path for ClearML-compatible JSON.")
+    ap.add_argument(
+        "--profile-xprof-dir",
+        default="",
+        help="Optional directory for steady-state JAX/XProf trace capture.",
+    )
+    ap.add_argument("--profile-xprof-start-tick", type=int, default=20)
+    ap.add_argument("--profile-xprof-ticks", type=int, default=40)
+    ap.add_argument("--clearml-log", action="store_true", help="Upload --json-out to ClearML.")
+    ap.add_argument("--clearml-project", default="Hydra3/v7.2")
+    ap.add_argument("--clearml-name", default="")
+    ap.add_argument("--clearml-iter", type=int, default=0)
+    ap.add_argument("--clearml-tags", default="v7.2,tpu,eval,plackett_luce,aivat")
+    return ap
+
+
+def _print_summary(rec: dict[str, Any]) -> None:
+    pl120 = float(rec["aivat_arena_pl120"])
+    pl120_se = float(rec["aivat_arena_pl120_se"])
+    ci_lo = 120.0 * float(rec["arena_pl_raw_ci95_lo"])
+    ci_hi = 120.0 * float(rec["arena_pl_raw_ci95_hi"])
+    cs_lo = float(rec["arena_pl120_cs95_lo"])
+    cs_hi = float(rec["arena_pl120_cs95_hi"])
+    print(
+        f"[eval-ext-tpu] opp={rec['opp_type']}({rec['opp_prec']}) "
+        f"games={rec['games_completed']} quads={rec['quads_completed']} "
+        f"seed={rec['seed']} bidir={rec['bidirectional']} "
+        f"speed={rec['games_per_sec']:.2f} g/s wall={rec['eval_wall_s']:.2f}s"
+    )
+    print(
+        f"  PL120: {pl120:+.2f} +/- {pl120_se:.2f} "
+        f"(95% t-CI [{ci_lo:+.2f}, {ci_hi:+.2f}], AsympCS95 [{cs_lo:+.2f}, {cs_hi:+.2f}])"
+    )
+    print(
+        f"  pt7d={rec['pt_7d']:+.2f} +/- {rec['pt_7d_se']:.2f} | "
+        f"pt9d_rel={rec['pt_9d_rel']:+.2f} | "
+        f"MR={rec['mean_rank']:.4f} +/- {rec['mean_rank_se']:.4f} | "
+        f"HDan={rec['stable_dan_houou']:.2f}d"
+    )
+    print(
+        f"  AIVAT: applied={rec['aivat_applied']} VR={rec['aivat_vr_factor']:.2f}x "
+        f"OOF_R2={rec['aivat_oof_r2']:.4f} lam={rec['aivat_best_lambda']:.2f} "
+        f"Hotelling_p={rec['aivat_hotelling_p']:.3e} Hausman_z={rec['aivat_hausman_z']:+.2f} "
+        f"max|z|={rec['aivat_max_abs_z']:.2f}"
+    )
+    if int(rec.get("combat_kyokus", 0)) > 0:
+        print(
+            f"  Combat(1v3, {rec['combat_kyokus']} kyokus): "
+            f"win={100.0 * rec['win_rate']:.2f}% tsumo={100.0 * rec['tsumo_rate']:.2f}% "
+            f"dealin={100.0 * rec['dealin_rate']:.2f}% riichi={100.0 * rec['riichi_rate']:.2f}% "
+            f"call={100.0 * rec['call_rate']:.2f}% dama={100.0 * rec['dama_rate']:.2f}%"
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+
+    # Configure TPU scoped VMEM BEFORE importing JAX so Mosaic Pallas kernels keep full VMEM.
+    cur_libtpu = os.environ.get("LIBTPU_INIT_ARGS", "")
+    if "xla_tpu_scoped_vmem_limit_kib" not in cur_libtpu:
+        os.environ["LIBTPU_INIT_ARGS"] = (
+            cur_libtpu + f" --xla_tpu_scoped_vmem_limit_kib={int(args.scoped_vmem_kib)}"
+        ).strip()
+
+    tpu_pkg_root = Path(__file__).resolve().parents[1]
+    if str(tpu_pkg_root) not in sys.path:
+        sys.path.insert(0, str(tpu_pkg_root))
+
+    from hydra3_tpu.ext.eval_ext_tpu import ExtEvalConfig, evaluate_ext_tpu
+
+    cfg = ExtEvalConfig(
+        cand_ckpt=str(args.cand_ckpt),
+        cand_arch=str(args.cand_arch),
+        cand_prec=str(args.cand_prec),
+        opp_type=str(args.opp_type),
+        opp_ckpt=str(args.opp_ckpt),
+        opp_arch=str(args.opp_arch),
+        opp_prec=str(args.opp_prec),
+        opp_fp32=bool(args.opp_fp32),
+        tables_dir=str(args.tables_dir),
+        games=int(args.games),
+        cohort_batch=int(args.cohort_batch),
+        nn_buckets=_parse_buckets(args.nn_buckets),
+        p2_buckets=_parse_buckets(args.p2_buckets) or (32, 128),
+        seed=int(args.seed),
+        bidirectional=bool(args.bidirectional),
+        indep_dir_seeds=bool(args.indep_dir_seeds),
+        use_aivat=bool(args.use_aivat),
+        uma_lambda=float(args.uma_lambda),
+        utility_mode=str(args.utility_mode),
+        kernel_backend=args.kernel_backend,
+        num_threads=int(args.num_threads),
+        max_ticks=int(args.max_ticks),
+        json_out=str(args.json_out),
+        profile_xprof_dir=str(args.profile_xprof_dir),
+        profile_xprof_start_tick=int(args.profile_xprof_start_tick),
+        profile_xprof_ticks=int(args.profile_xprof_ticks),
+    )
+
+    summary = evaluate_ext_tpu(cfg)
+    _print_summary(summary)
+
+    if args.clearml_log:
+        if not args.json_out:
+            raise ValueError("--clearml-log requires --json-out <path>")
+        repo_root = Path(__file__).resolve().parents[2]
+        log_script = repo_root / "scripts" / "v72_clearml_eval_log.py"
+        task_name = (
+            args.clearml_name or f"tpu_eval_{args.cand_arch}_vs_{args.opp_type}_s{args.seed}"
+        )
+        cmd = [
+            sys.executable,
+            str(log_script),
+            "--project",
+            str(args.clearml_project),
+            "--name",
+            task_name,
+            "--iter",
+            str(int(args.clearml_iter)),
+            "--tags",
+            str(args.clearml_tags),
+            str(args.json_out),
+        ]
+        subprocess.run(cmd, check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

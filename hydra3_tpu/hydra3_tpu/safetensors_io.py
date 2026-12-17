@@ -170,10 +170,10 @@ def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
     """Initialize FP32 master parameters matching allocate_and_init in v72_model_params.cu:481-527."""
     rng = np.random.default_rng(seed)
     specs = expected_param_specs(cfg)
-    D = cfg.depth
+    eff_d = cfg.eff_depth
     W = cfg.width
     F = cfg.ff_dim
-    res_scale = 1.0 / math.sqrt(2.0 * D)
+    res_scale = 1.0 / math.sqrt(2.0 * float(eff_d))
 
     out: dict[str, np.ndarray] = {}
     for key, shape in specs.items():
@@ -228,9 +228,8 @@ def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
             std = 0.25 / math.sqrt(W)
             arr = rng.normal(0.0, std, size=shape).astype(np.float32)
         elif key == "scorer.w_out":
-            # Linear output projection [1, W] stored 1D: fan_in = W (fixes 2.55x scale mismatch)
-            std = 1.0 / math.sqrt(float(W))
-            arr = rng.normal(0.0, std, size=shape).astype(np.float32)
+            # Near-uniform PPO small output-head init (std = 0.02, matching CUDA v72_model_params.cu).
+            arr = rng.normal(0.0, 0.02, size=shape).astype(np.float32)
         elif len(shape) == 2:
             fan_in = shape[1]
             std = 1.0 / math.sqrt(float(fan_in))
@@ -239,6 +238,14 @@ def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
             # 1D embeddings (null_prim, null_seat, edit_red_emb)
             arr = rng.normal(0.0, 0.02, size=shape).astype(np.float32)
         out[key] = arr
+
+    # SimBaV2 unit-sphere row L2 normalization at scratch init (before copying to EMA), matching CUDA.
+    eps = float(cfg.rms_eps)
+    for sb_key in ("critic.w_sb1", "critic.w_sb2"):
+        if sb_key in out:
+            w_sb = out[sb_key]
+            row_inv = 1.0 / np.sqrt(np.sum(w_sb * w_sb, axis=-1, keepdims=True) + eps)
+            out[sb_key] = (w_sb * row_inv).astype(np.float32)
 
     return {k: jnp.asarray(v, dtype=jnp.float32) for k, v in out.items()}
 
@@ -477,10 +484,15 @@ def save_safetensors_numpy(
     np_dict: dict[str, np.ndarray],
     *,
     metadata: dict[str, str] | None = None,
+    privq_factorization_a: bool | None = None,
 ) -> None:
     """Atomically write C-contiguous finite F32 arrays to safetensors (`*.tmp.<pid>` + `fsync` + `os.replace`)."""
     c_dict = verify_numpy_params_for_save(np_dict)
-    _atomic_save_safetensors(path, c_dict, metadata=metadata)
+    meta_out = dict(metadata) if metadata is not None else None
+    if privq_factorization_a is not None:
+        meta_out = {} if meta_out is None else meta_out
+        meta_out["privq_factorization_a"] = "true" if privq_factorization_a else "false"
+    _atomic_save_safetensors(path, c_dict, metadata=meta_out)
 
 
 def save_safetensors_params(
@@ -488,9 +500,15 @@ def save_safetensors_params(
     params: ParamsDict,
     *,
     metadata: dict[str, str] | None = None,
+    privq_factorization_a: bool | None = None,
 ) -> None:
     """Save JAX FP32 master parameters as an atomic CUDA-compatible F32 safetensors checkpoint."""
-    save_safetensors_numpy(path, params_to_numpy_f32(params), metadata=metadata)
+    save_safetensors_numpy(
+        path,
+        params_to_numpy_f32(params),
+        metadata=metadata,
+        privq_factorization_a=privq_factorization_a,
+    )
 
 
 def compute_canary_logit_hash(

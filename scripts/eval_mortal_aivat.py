@@ -441,7 +441,7 @@ def main() -> int:
             / "eval"
             / "mortal-models"
             / "v4"
-            / "model_v4_20240308_best_min.pth"
+            / "model_v4_20240308_mortal_min.pth"
         ),
     )
     ap.add_argument(

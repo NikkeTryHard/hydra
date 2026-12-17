@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from ..config import KernelBackend, build_edge_type_39x39
@@ -119,9 +120,11 @@ def make_kernel_ops(
         "attn_s39_prepacked": make_attn_s39_prepacked_op(edge_np, interpret=interpret),
         "pack_games_6": pack_games_6_3d,
         "unpack_games_6": unpack_games_6_3d,
+        "_interpret": bool(interpret),
     }
     rollout_ops: dict[str, Any] = {
         "rollout_mega_6l": make_rollout_mega_6l_op(edge_np, interpret=interpret),
+        "_interpret": bool(interpret),
     }
     if backend == "tier2":
         gru_fused_op = make_event_gru_fused_vmem_op(interpret=interpret)
@@ -139,21 +142,18 @@ def make_kernel_ops(
             es_ops = make_edit_scorer_vmem_ops(interpret=interpret)
         train_ops.update(es_ops)
         rollout_ops.update(es_ops)
-        use_tiled_enc_sb = (not interpret) and (
-            os.environ.get("HYDRA3_TPU_NO_TILED_ENC_SB", "0") != "1"
-        )
+        use_tiled_enc_sb = os.environ.get("HYDRA3_TPU_NO_TILED_ENC_SB", "0") != "1"
         train_ops["use_tiled_enc_sb"] = use_tiled_enc_sb
         rollout_ops["use_tiled_enc_sb"] = use_tiled_enc_sb
-        if (not interpret) and (os.environ.get("HYDRA3_TPU_NO_STEM_PACK_3G", "0") != "1"):
+        if os.environ.get("HYDRA3_TPU_NO_STEM_PACK_3G", "0") != "1":
             try:
                 from . import stem_pack_3g_vmem as _stem_mod
             except ImportError:
                 _stem_mod = None
             if _stem_mod is not None:
-                stem_op = getattr(_stem_mod, "stem_pack_3g_vmem", None)
-                if stem_op is None and hasattr(_stem_mod, "make_stem_pack_3g_vmem_op"):
-                    stem_op = _stem_mod.make_stem_pack_3g_vmem_op(interpret=interpret)
-                if stem_op is not None:
+                stem_fn = getattr(_stem_mod, "stem_pack_3g_vmem", None)
+                if stem_fn is not None:
+                    stem_op = partial(stem_fn, interpret=interpret)
                     train_ops["stem_pack_3g"] = stem_op
                     rollout_ops["stem_pack_3g"] = stem_op
     elif backend != "tier15":

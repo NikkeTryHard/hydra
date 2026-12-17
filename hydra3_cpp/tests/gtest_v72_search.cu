@@ -1130,10 +1130,14 @@ TEST(V72SearchAndBNet, R4CompactDescSkipsDoneAndLatchedLanesWithoutOverflow) {
     ASSERT_EQ(cudaMemcpy(h_tc2, d_tc2, 8U, cudaMemcpyDeviceToHost), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(h_lc.data(), d_lc, kLanes, cudaMemcpyDeviceToHost), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(h_offs.data(), d_offs, kLanes * 4U, cudaMemcpyDeviceToHost), cudaSuccess);
-    ASSERT_EQ(
-        cudaMemcpy(h_compact.data(), d_compact, h_compact.size(), cudaMemcpyDeviceToHost),
-        cudaSuccess
-    );
+    const std::size_t copy_bytes =
+        std::min<std::size_t>(static_cast<std::size_t>(h_tc2[0]) * 16U, h_compact.size());
+    if (copy_bytes > 0U) {
+        ASSERT_EQ(
+            cudaMemcpy(h_compact.data(), d_compact, copy_bytes, cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+    }
 
     EXPECT_EQ(h_tc2[0], static_cast<std::uint32_t>(10 * kLivePerLane));
     EXPECT_EQ(h_tc2[1], 12U);

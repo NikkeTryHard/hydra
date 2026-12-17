@@ -1,11 +1,17 @@
 #include <cublasLt.h>
 #include <cuda_runtime.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -13,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "hydra3/v72/arch/gh200_opt.hpp"
 
@@ -222,10 +229,12 @@ struct Gh200LtPlan {
 
 struct Gh200PlanRegistry {
     std::mutex mu;
+    std::condition_variable cv;
     std::unordered_map<Gh200LtKey, Gh200LtPlan, Gh200LtKeyHash> plans;
     bool disk_loaded = false;
     std::string disk_path;
     std::unordered_map<std::string, cublasLtMatmulAlgo_t> disk_algos;
+    std::unordered_set<std::string> inflight_dkeys;
 };
 
 Gh200PlanRegistry& registry() {
@@ -233,6 +242,49 @@ Gh200PlanRegistry& registry() {
     static auto* reg = new Gh200PlanRegistry();
     return *reg;
 }
+
+bool algo_uses_inplace_reduction(const cublasLtMatmulAlgo_t& algo) noexcept {
+    std::uint32_t red_scheme = CUBLASLT_REDUCTION_SCHEME_NONE;
+    std::size_t sz = 0U;
+    const cublasStatus_t st = cublasLtMatmulAlgoConfigGetAttribute(
+        &algo,
+        CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+        &red_scheme,
+        sizeof(red_scheme),
+        &sz
+    );
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    return (red_scheme & static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_INPLACE)) != 0U;
+}
+
+struct PosixFlockGuard {
+    int fd = -1;
+
+    PosixFlockGuard(const std::string& lock_path, int op) noexcept {
+        fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
+        if (fd >= 0) {
+            while (::flock(fd, op) != 0) {
+                if (errno != EINTR) {
+                    (void)::close(fd);
+                    fd = -1;
+                    break;
+                }
+            }
+        }
+    }
+
+    ~PosixFlockGuard() noexcept {
+        if (fd >= 0) {
+            (void)::flock(fd, LOCK_UN);
+            (void)::close(fd);
+        }
+    }
+
+    PosixFlockGuard(const PosixFlockGuard&) = delete;
+    PosixFlockGuard& operator=(const PosixFlockGuard&) = delete;
+};
 
 void ensure_disk_cache_loaded_locked(Gh200PlanRegistry& reg) {
     if (reg.disk_loaded) {
@@ -286,22 +338,19 @@ void persist_disk_cache_algo_locked(
     const cublasLtMatmulAlgo_t& algo
 ) {
     ensure_disk_cache_loaded_locked(reg);
+    const std::string dkey = make_disk_cache_key(sig, key);
+    reg.disk_algos[dkey] = algo;
     if (reg.disk_path.empty()) {
         return;
     }
-    const std::string dkey = make_disk_cache_key(sig, key);
-    reg.disk_algos[dkey] = algo;
     std::error_code ec;
     const std::filesystem::path p(reg.disk_path);
     if (p.has_parent_path()) {
         std::filesystem::create_directories(p.parent_path(), ec);
     }
-    std::ofstream ofs(reg.disk_path, std::ios::app);
-    if (!ofs.is_open()) {
-        return;
-    }
+    PosixFlockGuard flock_guard(reg.disk_path + ".lock", LOCK_EX);
     char hex_buf[256];
-    (void)std::snprintf(
+    const int n = std::snprintf(
         hex_buf,
         sizeof(hex_buf),
         "%s %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
@@ -315,8 +364,29 @@ void persist_disk_cache_algo_locked(
         static_cast<unsigned long long>(algo.data[6]),
         static_cast<unsigned long long>(algo.data[7])
     );
-    ofs << hex_buf;
-    ofs.flush();
+    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(hex_buf)) {
+        return;
+    }
+    const int fd = ::open(reg.disk_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        return;
+    }
+    const std::size_t total = static_cast<std::size_t>(n);
+    std::size_t off = 0U;
+    while (off < total) {
+        const ssize_t w = ::write(fd, hex_buf + off, total - off);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (w == 0) {
+            break;
+        }
+        off += static_cast<std::size_t>(w);
+    }
+    (void)::close(fd);
 }
 
 bool try_load_cached_algo(
@@ -341,6 +411,9 @@ bool try_load_cached_algo(
         }
     }
     if (!found) {
+        return false;
+    }
+    if (algo_uses_inplace_reduction(cand)) {
         return false;
     }
     cublasLtMatmulHeuristicResult_t chk{};
@@ -418,7 +491,8 @@ Gh200LtPlan build_heuristic_plan(
         ),
         "gh200 pref ws"
     );
-    cublasLtMatmulHeuristicResult_t res{};
+    constexpr int kHeurCands = 8;
+    cublasLtMatmulHeuristicResult_t res[kHeurCands]{};
     int returned = 0;
     const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
         lt_handle,
@@ -428,16 +502,22 @@ Gh200LtPlan build_heuristic_plan(
         p.c_desc,
         p.c_desc,
         pref,
-        1,
-        &res,
+        kHeurCands,
+        res,
         &returned
     );
     (void)cublasLtMatmulPreferenceDestroy(pref);
-    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0 && res.state == CUBLAS_STATUS_SUCCESS &&
-        res.workspaceSize <= lt_ws_bytes) {
-        p.algo = res.algo;
-        p.algo_ws_bytes = res.workspaceSize;
-        p.has_algo = true;
+    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
+        const int n_chk = (returned < kHeurCands) ? returned : kHeurCands;
+        for (int i = 0; i < n_chk; ++i) {
+            if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= lt_ws_bytes &&
+                !algo_uses_inplace_reduction(res[i].algo)) {
+                p.algo = res[i].algo;
+                p.algo_ws_bytes = res[i].workspaceSize;
+                p.has_algo = true;
+                break;
+            }
+        }
     }
 
     const std::size_t flops = std::size_t{2U} * static_cast<std::size_t>(key.m) *
@@ -569,7 +649,8 @@ bool autotune_plan_algo(
     bool found_winner = false;
     const int n_try = (returned < kMaxCands) ? returned : kMaxCands;
     for (int i = 0; i < n_try; ++i) {
-        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > lt_ws_bytes) {
+        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > lt_ws_bytes ||
+            algo_uses_inplace_reduction(res[i].algo)) {
             continue;
         }
         bool warm_ok = true;
@@ -719,80 +800,172 @@ void lt_gemm_bf16_gh200(
         dev
     };
 
+    // Fast lock-free thread-local cache stores ONLY settled plans (!eligible || autotuned).
+    // Unsettled plans track `calls` in process-global `reg.plans[key]` so ephemeral DDP
+    // `run_ranks()` threads advance warmup monotonically and deduplicate cold autotuning.
     thread_local std::unordered_map<Gh200LtKey, Gh200LtPlan, Gh200LtKeyHash> tl_cache;
-    auto tl_it = tl_cache.find(key);
-    if (tl_it == tl_cache.end()) {
+    Gh200LtPlan plan{};
+    const auto tl_it = tl_cache.find(key);
+    if (tl_it != tl_cache.end()) {
+        plan = tl_it->second;
+    } else {
         auto& reg = registry();
-        Gh200LtPlan plan{};
-        bool found = false;
+        bool need_autotune = false;
+        std::string dkey;
         {
-            std::lock_guard<std::mutex> lk(reg.mu);
-            const auto it = reg.plans.find(key);
-            if (it != reg.plans.end()) {
+            std::unique_lock<std::mutex> lk(reg.mu);
+            auto it = reg.plans.find(key);
+            if (it == reg.plans.end()) {
+                lk.unlock();
+                Gh200LtPlan built =
+                    build_heuristic_plan(lt_handle, lt_ws_bytes, key, op_a, op_b, type_c);
+                lk.lock();
+                const auto [ins_it, inserted] = reg.plans.emplace(key, built);
+                if (!inserted) {
+                    (void)cublasLtMatrixLayoutDestroy(built.c_desc);
+                    (void)cublasLtMatrixLayoutDestroy(built.b_desc);
+                    (void)cublasLtMatrixLayoutDestroy(built.a_desc);
+                    (void)cublasLtMatmulDescDestroy(built.op_desc);
+                }
+                it = ins_it;
+            }
+            if (!it->second.eligible || it->second.autotuned) {
                 plan = it->second;
-                found = true;
+                lk.unlock();
+                tl_cache.emplace(key, plan);
+            } else if (lt_autotune_disabled()) {
+                it->second.autotuned = true;
+                plan = it->second;
+                lk.unlock();
+                tl_cache.emplace(key, plan);
+            } else {
+                const Gh200DeviceSig sig = query_dev_sig(key.dev);
+                dkey = make_disk_cache_key(sig, key);
+                ensure_disk_cache_loaded_locked(reg);
+                if (reg.disk_algos.find(dkey) != reg.disk_algos.end()) {
+                    plan = it->second;
+                    lk.unlock();
+                    if (try_load_cached_algo(lt_handle, lt_ws_bytes, sig, key, plan)) {
+                        lk.lock();
+                        auto uit = reg.plans.find(key);
+                        if (uit != reg.plans.end()) {
+                            uit->second.algo = plan.algo;
+                            uit->second.algo_ws_bytes = plan.algo_ws_bytes;
+                            uit->second.has_algo = plan.has_algo;
+                            uit->second.autotuned = true;
+                        }
+                        lk.unlock();
+                        tl_cache.emplace(key, plan);
+                    } else {
+                        lk.lock();
+                        reg.disk_algos.erase(dkey);
+                        lk.unlock();
+                    }
+                } else {
+                    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                    const bool capturing =
+                        (cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+                         cap != cudaStreamCaptureStatusNone);
+                    if (!capturing) {
+                        if (it->second.calls < 12) {
+                            ++it->second.calls;
+                        }
+                        if (it->second.calls >= 12) {
+                            reg.cv.wait(lk, [&] {
+                                return reg.inflight_dkeys.find(dkey) == reg.inflight_dkeys.end();
+                            });
+                            it = reg.plans.find(key);
+                            if (it != reg.plans.end() && it->second.autotuned) {
+                                plan = it->second;
+                                lk.unlock();
+                                tl_cache.emplace(key, plan);
+                            } else if (reg.disk_algos.find(dkey) != reg.disk_algos.end()) {
+                                plan = it->second;
+                                lk.unlock();
+                                if (try_load_cached_algo(lt_handle, lt_ws_bytes, sig, key, plan)) {
+                                    lk.lock();
+                                    auto uit = reg.plans.find(key);
+                                    if (uit != reg.plans.end()) {
+                                        uit->second.algo = plan.algo;
+                                        uit->second.algo_ws_bytes = plan.algo_ws_bytes;
+                                        uit->second.has_algo = plan.has_algo;
+                                        uit->second.autotuned = true;
+                                    }
+                                    lk.unlock();
+                                    tl_cache.emplace(key, plan);
+                                }
+                            } else {
+                                reg.inflight_dkeys.insert(dkey);
+                                plan = it->second;
+                                need_autotune = true;
+                            }
+                        } else {
+                            plan = it->second;
+                        }
+                    } else {
+                        plan = it->second;
+                    }
+                }
             }
         }
-        if (!found) {
-            Gh200LtPlan built =
-                build_heuristic_plan(lt_handle, lt_ws_bytes, key, op_a, op_b, type_c);
-            std::lock_guard<std::mutex> lk(reg.mu);
-            const auto [ins_it, inserted] = reg.plans.emplace(key, built);
-            plan = ins_it->second;
-            if (!inserted) {
-                (void)cublasLtMatrixLayoutDestroy(built.c_desc);
-                (void)cublasLtMatrixLayoutDestroy(built.b_desc);
-                (void)cublasLtMatrixLayoutDestroy(built.a_desc);
-                (void)cublasLtMatmulDescDestroy(built.op_desc);
+        if (need_autotune) {
+            struct InflightGuard {
+                Gh200PlanRegistry& r;
+                const std::string& dk;
+
+                ~InflightGuard() noexcept {
+                    {
+                        std::lock_guard<std::mutex> lk(r.mu);
+                        r.inflight_dkeys.erase(dk);
+                    }
+                    r.cv.notify_all();
+                }
+            } inflight_guard{reg, dkey};
+
+            // Drain companion stream_dw / active_stream before cold autotune so dX timing never
+            // races live dW GEMMs (or vice versa).
+            auto sync_if_not_capturing = [](cudaStream_t s) noexcept {
+                if (s == nullptr) {
+                    return;
+                }
+                cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(s, &cs) == cudaSuccess &&
+                    cs == cudaStreamCaptureStatusNone) {
+                    (void)cudaStreamSynchronize(s);
+                }
+            };
+            sync_if_not_capturing(stream);
+            if (ws.gh200_exec.stream_dw != nullptr && ws.gh200_exec.stream_dw != stream) {
+                sync_if_not_capturing(ws.gh200_exec.stream_dw);
             }
-        }
-        tl_it = tl_cache.emplace(key, plan).first;
-    }
-    Gh200LtPlan& plan = tl_it->second;
-    if (plan.eligible && !plan.autotuned) {
-        if (lt_autotune_disabled()) {
-            plan.autotuned = true;
-        } else {
-            if (plan.calls < 12) {
-                ++plan.calls;
+            if (ws.active_stream != nullptr && ws.active_stream != stream &&
+                ws.active_stream != ws.gh200_exec.stream_dw) {
+                sync_if_not_capturing(ws.active_stream);
             }
-            if (plan.calls >= 12) {
-                auto& reg = registry();
-                bool already = false;
+
+            if (autotune_plan_algo(
+                    lt_handle,
+                    lt_ws,
+                    lt_ws_bytes,
+                    key,
+                    op_a,
+                    op_b,
+                    type_c,
+                    beta,
+                    stream,
+                    plan
+                )) {
                 {
                     std::lock_guard<std::mutex> lk(reg.mu);
-                    const auto it = reg.plans.find(key);
-                    if (it != reg.plans.end() && it->second.autotuned) {
-                        plan.algo = it->second.algo;
-                        plan.algo_ws_bytes = it->second.algo_ws_bytes;
-                        plan.has_algo = it->second.has_algo;
-                        plan.autotuned = true;
-                        already = true;
+                    auto it = reg.plans.find(key);
+                    if (it != reg.plans.end()) {
+                        it->second.algo = plan.algo;
+                        it->second.algo_ws_bytes = plan.algo_ws_bytes;
+                        it->second.has_algo = plan.has_algo;
+                        it->second.autotuned = true;
                     }
                 }
-                if (!already) {
-                    if (autotune_plan_algo(
-                            lt_handle,
-                            lt_ws,
-                            lt_ws_bytes,
-                            key,
-                            op_a,
-                            op_b,
-                            type_c,
-                            beta,
-                            stream,
-                            plan
-                        )) {
-                        std::lock_guard<std::mutex> lk(reg.mu);
-                        auto it = reg.plans.find(key);
-                        if (it != reg.plans.end()) {
-                            it->second.algo = plan.algo;
-                            it->second.algo_ws_bytes = plan.algo_ws_bytes;
-                            it->second.has_algo = plan.has_algo;
-                            it->second.autotuned = true;
-                        }
-                    }
-                }
+                tl_cache.emplace(key, plan);
             }
         }
     }

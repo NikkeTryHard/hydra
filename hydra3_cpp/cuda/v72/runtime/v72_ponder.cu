@@ -67,14 +67,36 @@ mahcu::State make_speculative_draw_state(
     }
     st.players.furiten_by_discard[hero] = furiten_by_river;
 
+    st.round.can_after_kan = false;
+    st.round.kan_declared = false;
+    st.round.can_robbing_kan = false;
     st.round.is_haitei = (live_left == 1);
+    const int draw_face = mahcu::to_tile_type(tile37);
+    st.players.has_yaku[hero][mahcu::kWinNextDraw] = false;
+    st.players.fan[hero][mahcu::kWinNextDraw] = 0;
+    st.players.fu[hero][mahcu::kWinNextDraw] = 0;
+    if (!st.players.riichi[hero] && can_win[draw_face]) {
+        // Compute open-hand Tsumo yaku strictly from public dora indicators (zero ura leakage).
+        mahcu::i8 dora_pub[mahcu::kTileTypes]{};
+        for (int d = 0; d < mahcu::kMaxDoraIndicators; ++d) {
+            const int ind = st.round.dora_indicators[d];
+            if (ind >= 0) {
+                dora_pub[mahcu::dora_of_indicator(mahcu::to_tile_type(ind))] += 1;
+            }
+        }
+        const auto yv = mahcu::judge_hand(tables, st, rules, hero, false, tile37, dora_pub);
+        st.players.has_yaku[hero][mahcu::kWinNextDraw] = yv.has_yaku;
+        st.players.fan[hero][mahcu::kWinNextDraw] = yv.fan;
+        st.players.fu[hero][mahcu::kWinNextDraw] = yv.fu;
+    }
     mahcu::u8 mask[mahcu::kMaxActions]{};
     if (st.players.riichi[hero]) {
         mahcu::mask_after_draw_in_riichi(tables, st, hand37, hero, tile37, mask);
     } else {
         mahcu::mask_after_draw(tables, st, hand37, hero, tile37, rules, -1, mask);
     }
-    st.players.furiten_by_pass[hero] = false;
+    mahcu::clear_furiten_by_pass(st, hero);
+    mahcu::promote_next_draw_yaku(st, hero);
     st.round.target = -1;
     st.round.next_deck_ix = st.round.next_deck_ix - 1;
     st.round.last_draw = static_cast<mahcu::i8>(tile37);
@@ -100,8 +122,10 @@ mahcu::State make_speculative_call_state(
     has_non_pass_out = false;
     mahcu::State st = base;
     const int r_idx = static_cast<int>(st.players.discard_counts[opp_seat]);
+    const bool opp_riichi_decl = st.players.riichi_declared[opp_seat] != 0;
     if (r_idx < mahcu::kMaxRiverTiles) {
-        st.players.river[opp_seat][r_idx] = mahcu::river_pack_discard(tile37, is_tsumogiri, false);
+        st.players.river[opp_seat][r_idx] =
+            mahcu::river_pack_discard(tile37, is_tsumogiri, opp_riichi_decl);
         st.players.discard_counts[opp_seat] = static_cast<mahcu::i8>(r_idx + 1);
     }
     if (st.round.round_step < mahcu::kActionHistoryLength) {
@@ -114,11 +138,16 @@ mahcu::State make_speculative_call_state(
     st.round.last_player = static_cast<mahcu::i8>(opp_seat);
     st.round.target = static_cast<mahcu::i8>(tile37);
     st.round.last_draw = -1;
+    st.players.ippatsu[opp_seat] = false;
+    st.round.can_after_kan = false;
+    st.round.kan_declared = false;
+    st.round.can_robbing_kan = false;
 
     mahcu::u8 mask[mahcu::kMaxActions]{};
     const int face = mahcu::to_tile_type(tile37);
     const int live_left =
         static_cast<int>(st.round.next_deck_ix) - static_cast<int>(st.round.last_deck_ix) + 1;
+    st.round.is_haitei = (live_left <= 0);
 
     // Check Ron legality (non-furiten + hand completes on face + exact yaku or houtei check).
     // Always refresh can_win and furiten_by_discard strictly from hero's current hand + river.
@@ -148,8 +177,9 @@ mahcu::State make_speculative_call_state(
     for (int p = 0; p < mahcu::kPlayers; ++p) {
         total_kans += static_cast<int>(st.players.n_kan[p]);
     }
-    // Check Pon / OpenKan / Chi legality (only when hero is not in Riichi and wall > 0)
-    if (!st.players.riichi[hero] && live_left > 0) {
+    // Check Pon / OpenKan / Chi legality only when Ron is not legal (matching claims_open_to /
+    // mjai_serve Ron-exclusive claim priority), hero is not in Riichi, and wall > 0.
+    if (mask[mahcu::kActionRon] == 0U && !st.players.riichi[hero] && live_left > 0) {
         const int hcnt = static_cast<int>(st.players.hand[hero][face]);
         const bool red_avail = rules.use_red_fives && mahcu::is_five_type(face) &&
             (st.players.hand_with_red[hero][mahcu::to_red(face)] > 0);
@@ -227,6 +257,7 @@ std::uint64_t v72_public_state_hash(const mahcu::State& st, int hero_seat) noexc
     hash_mix(h, static_cast<U64>(st.round.is_haitei ? 1U : 0U));
     hash_mix(h, static_cast<U64>(st.round.can_after_kan ? 1U : 0U));
     hash_mix(h, static_cast<U64>(st.round.kan_declared ? 1U : 0U));
+    hash_mix(h, static_cast<U64>(st.round.can_robbing_kan ? 1U : 0U));
 
     // Hero's own hand (strictly hero-only — NEVER touches opponent hands or hidden deck!)
     for (int f = 0; f < mahcu::kTileTypesWithRed; ++f) {
@@ -237,6 +268,7 @@ std::uint64_t v72_public_state_hash(const mahcu::State& st, int hero_seat) noexc
         hash_mix(h, static_cast<U64>(static_cast<std::uint32_t>(st.round.score[p])));
         hash_mix(h, static_cast<U64>(st.round.init_wind[p] & 3));
         hash_mix(h, static_cast<U64>(st.players.riichi[p] ? 1U : 0U));
+        hash_mix(h, static_cast<U64>(st.players.riichi_declared[p] ? 1U : 0U));
         hash_mix(h, static_cast<U64>(st.players.double_riichi[p] ? 1U : 0U));
         hash_mix(h, static_cast<U64>(st.players.ippatsu[p] ? 1U : 0U));
         const int dc = std::clamp(static_cast<int>(st.players.discard_counts[p]), 0, 24);
@@ -297,9 +329,18 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
     const int cur_player = static_cast<int>(base_state.current_player) & 3;
     const int kamicha = (hero + 3) & 3;
 
+    // Partition Priority-0 (pending opponent discard) vs Priority-1 (imminent hero draw):
+    // once Kamicha has already discarded (`target >= 0 && last_player == kamicha`) or Hero's
+    // draw is next (`cur_player == hero && target < 0`), skip Priority-0 to avoid simulating a
+    // double discard from Kamicha.
+    const bool kamicha_just_discarded = (base_state.round.target >= 0) &&
+        ((static_cast<int>(base_state.round.last_player) & 3) == kamicha);
+    const bool opp_discard_pending =
+        (base_state.round.target >= 0) ? !kamicha_just_discarded : (cur_player != hero);
+
     // Priority 0: Callable opponent discards (both tsumogiri and tedashi variants,
     // prioritizing tsumogiri=true first whenever the acting opponent is in Riichi!).
-    if (max_callable > 0) {
+    if (max_callable > 0 && opp_discard_pending) {
         const int opp_src = (cur_player != hero) ? cur_player : kamicha;
         const bool opp_in_riichi = (base_state.players.riichi[opp_src] != 0);
 
@@ -366,15 +407,7 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
         }
     }
 
-    // Priority 1: Top-P highest-value unseen live hero draws.
-    // Guard: NEVER generate 0%-hit speculative draw states while an opponent's discard is still
-    // pending (because `v72_public_state_hash` hashes `round_step` and `river[opp]`).
-    // Once Kamicha HAS discarded (`target >= 0 && last_player == kamicha`), Hero's draw is next
-    // even if `current_player` still points at Kamicha (as in live MJAI right after Dahai).
-    const bool kamicha_just_discarded = (base_state.round.target >= 0) &&
-        ((static_cast<int>(base_state.round.last_player) & 3) == kamicha);
-    const bool opp_discard_pending =
-        (base_state.round.target >= 0) ? !kamicha_just_discarded : (cur_player != hero);
+    // Priority 1: Top-P highest-value unseen live hero draws (only when no opp discard is pending).
     if (!opp_discard_pending && max_draws > 0 && oo.live_wall > 0U) {
         struct ScoredDraw {
             int score = 0;

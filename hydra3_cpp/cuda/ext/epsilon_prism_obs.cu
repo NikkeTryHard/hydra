@@ -861,7 +861,15 @@ __global__ void __launch_bounds__(64, 4) eps_parse_state_tokens_kernel(EpsParseA
             ps.last_ev_tile = static_cast<i8>(to_tile_type(target));
             ps.last_ev_aka = (target >= 34) ? 1U : 0U;
             ps.last_ev_rinshan = 0U;
-            ps.last_kan_kind = robbing ? 2U : 0U;  // KAKAN (+1) on chankan
+            if (robbing) {
+                // Distinguish Kokushi Ankan Chankan (4U -> 1U=ANKAN) from Kakan Chankan
+                // (5U -> 2U=KAKAN) using the actual recorded kan event kind.
+                const u8 lk = (n_kans_total > 0) ? sm.kan_kind_list[n_kans_total - 1]
+                                                 : ((n_raw > 0) ? sm.raw[n_raw - 1].kind : 5U);
+                ps.last_kan_kind = (lk == 4U) ? 1U : ((lk == 3U) ? 3U : 2U);
+            } else {
+                ps.last_kan_kind = 0U;
+            }
         }
 
         // Current 13-tile hand waits / ukeire (when hand_size + 3*melds == 13)

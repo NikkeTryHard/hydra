@@ -468,7 +468,7 @@ def main() -> None:
     )
     ap.add_argument(
         "--mortal-pth",
-        default=str(REPO_ROOT / "v7/v7.1/eval/mortal-models/v4/model_v4_20240308_best_min.pth"),
+        default=str(REPO_ROOT / "v7/v7.1/eval/mortal-models/v4/model_v4_20240308_mortal_min.pth"),
     )
     ap.add_argument(
         "--mortal-st", default=str(REPO_ROOT / "v7/v7.2/eval/ext_weights/mortal_0308.safetensors")

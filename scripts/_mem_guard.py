@@ -16,6 +16,7 @@ import argparse
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from contextlib import suppress
@@ -27,6 +28,7 @@ NO_GUARD_ENV = "HYDRA3_NO_MEM_GUARD"
 HEADROOM_ENV = "HYDRA3_MEM_HEADROOM_MIB"
 RESERVE_GIB_ENV = "HYDRA3_MEM_RESERVE_GIB"
 SWAP_MAX_GIB_ENV = "HYDRA3_MEM_SWAP_MAX_GIB"
+SHARED_SLICE = "hydra3-jobs.slice"
 OOM_SCORE_ADJ_DEFAULT = 900
 MIN_BUDGET_MIB = 4096
 
@@ -155,18 +157,27 @@ def compute_scope_limits_mib(
     reserve_mib: int | None = None,
     min_limit_mib: int = MIN_BUDGET_MIB,
 ) -> tuple[int, int, int, int]:
-    """Return (avail_mib, reserve_mib, mem_high_mib, mem_max_mib) from live RAM.
+    """Return (avail_mib, reserve_mib, mem_high_mib, mem_max_mib) from live RAM & cgroup caps.
 
-    Raises RuntimeError if live MemAvailable cannot satisfy reserve + min_limit_mib so heavy
-    workloads never breach the workstation desktop reserve.
+    Raises RuntimeError if live MemAvailable (or ancestor cgroup headroom) cannot satisfy
+    reserve + min_limit_mib so heavy workloads never breach the workstation desktop reserve.
     """
     total_mib, avail_mib = read_meminfo_mib()
     res_mib = default_reserve_mib(total_mib) if reserve_mib is None else max(2048, reserve_mib)
-    budget_mib = avail_mib - res_mib
+    host_budget_mib = avail_mib - res_mib
+    cg_headroom_mib = read_cgroup_headroom_mib()
+    budget_mib = (
+        min(host_budget_mib, cg_headroom_mib) if cg_headroom_mib is not None else host_budget_mib
+    )
     if budget_mib < min_limit_mib:
+        cg_note = (
+            f", cgroup_headroom={cg_headroom_mib / 1024.0:.1f}GiB"
+            if cg_headroom_mib is not None
+            else ""
+        )
         raise RuntimeError(
-            f"Refusing to start heavy job: MemAvailable={avail_mib / 1024.0:.1f}GiB is too low "
-            f"to preserve reserve={res_mib / 1024.0:.1f}GiB + "
+            f"Refusing to start heavy job: MemAvailable={avail_mib / 1024.0:.1f}GiB{cg_note} is "
+            f"too low to preserve reserve={res_mib / 1024.0:.1f}GiB + "
             f"min_budget={min_limit_mib / 1024.0:.1f}GiB "
             f"(usable={budget_mib / 1024.0:.1f}GiB; set {NO_GUARD_ENV}=1 or adjust "
             "--reserve-gib/--min-budget-mib only if intentional)."
@@ -216,6 +227,64 @@ def _resolve_swap_max(swap_max: str | None, swap_max_gib: float | None) -> str:
     return "0"
 
 
+def _slice_cgroup_dir(slice_name: str = SHARED_SLICE) -> Path:
+    """Resolve the systemd cgroup v2 directory for a (possibly hyphenated) user slice."""
+    uid = os.getuid()
+    base = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service")
+    stem = slice_name.removesuffix(".slice")
+    parts = [p for p in stem.split("-") if p]
+    cur = base
+    for idx in range(len(parts)):
+        cur = cur / ("-".join(parts[: idx + 1]) + ".slice")
+    return cur
+
+
+def _read_slice_current_mib(slice_name: str = SHARED_SLICE) -> int:
+    """Return current combined memory usage (MiB) of the shared systemd user slice, or 0."""
+    cur_p = _slice_cgroup_dir(slice_name) / "memory.current"
+    try:
+        raw = cur_p.read_text(encoding="utf-8").strip()
+        return max(0, int(raw) // (1024 * 1024))
+    except (OSError, ValueError):
+        return 0
+
+
+def _configure_shared_slice_cap(
+    mem_max_mib: int,
+    swap_spec: str,
+    slice_name: str = SHARED_SLICE,
+) -> int:
+    """Apply combined runtime cap to SHARED_SLICE so concurrent guarded jobs cannot double-spend."""
+    slice_cur_mib = _read_slice_current_mib(slice_name)
+    slice_max_mib = max(slice_cur_mib + mem_max_mib, slice_cur_mib + 1024)
+    cg_max_mib = current_cgroup_mem_max_mib()
+    if cg_max_mib is not None:
+        slice_max_mib = min(slice_max_mib, cg_max_mib)
+    slice_max_mib = max(mem_max_mib, slice_max_mib)
+    slice_high_mib = max(1024, slice_max_mib - min(2048, max(512, slice_max_mib // 10)))
+    sctl = shutil.which("systemctl")
+    if sctl:
+        with suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(
+                [
+                    sctl,
+                    "--user",
+                    "set-property",
+                    "--runtime",
+                    slice_name,
+                    "MemoryAccounting=yes",
+                    f"MemoryMax={slice_max_mib}M",
+                    f"MemoryHigh={slice_high_mib}M",
+                    f"MemorySwapMax={swap_spec}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+            )
+    return slice_max_mib
+
+
 def _probe_systemd_user_scope() -> tuple[str | None, bool]:
     """Return (systemd_run_path, supports_expand_environment_no)."""
     srun = shutil.which("systemd-run")
@@ -226,6 +295,7 @@ def _probe_systemd_user_scope() -> tuple[str | None, bool]:
     base_props = [
         "--user",
         "--scope",
+        f"--slice={SHARED_SLICE}",
         "--quiet",
         "--collect",
         "-p",
@@ -294,11 +364,13 @@ def _build_guarded_cmd_with_max(
         )
         return inner, note, mem_max_mib, False
 
+    slice_max_mib = _configure_shared_slice_cap(mem_max_mib, swap_spec)
     unit_desc = f"Hydra3 memory-guarded {label}"
     wrapped = [
         srun,
         "--user",
         "--scope",
+        f"--slice={SHARED_SLICE}",
         "--quiet",
         "--collect",
         f"--description={unit_desc}",
@@ -319,6 +391,7 @@ def _build_guarded_cmd_with_max(
     note = (
         f"[mem-guard] {label}: avail={avail_mib / 1024:.1f}GiB reserve={res_mib / 1024:.1f}GiB -> "
         f"MemoryMax={mem_max_mib / 1024:.1f}GiB MemoryHigh={mem_high_mib / 1024:.1f}GiB "
+        f"slice={SHARED_SLICE}({slice_max_mib / 1024:.1f}GiB) "
         f"MemorySwapMax={swap_spec} {oom_note}"
     )
     return wrapped, note, mem_max_mib, True
@@ -382,18 +455,73 @@ def ensure_mem_guarded_scope(
     except RuntimeError as exc:
         print(f"ERROR: [mem-guard] {exc}", file=sys.stderr, flush=True)
         raise SystemExit(2) from exc
+    print(note, flush=True)
+    if not uses_scope:
+        return
     os.environ[GUARD_ACTIVE_ENV] = "1"
     os.environ[ALT_GUARD_ACTIVE_ENV] = "1"
     os.environ["HYDRA3_MEM_GUARD_MAX_MIB"] = str(mem_max_mib)
     if res_override is not None:
         os.environ[RESERVE_GIB_ENV] = f"{res_override / 1024.0:.3f}"
-    print(note, flush=True)
-    if not uses_scope:
-        return
     os.execv(wrapped[0], wrapped)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _normalize_exit_code(rc: int) -> int:
+    """Convert negative subprocess signal return codes to POSIX 128 + signum (e.g. -9 -> 137)."""
+    return 128 - rc if rc < 0 else rc
+
+
+def _run_forwarding_signals(cmd: list[str], env: dict[str, str]) -> int:
+    """Run `cmd` forwarding SIGTERM/SIGINT so terminating the wrapper never orphans scope jobs."""
+    try:
+        proc = subprocess.Popen(cmd, env=env)
+    except FileNotFoundError:
+        print(f"ERROR: [mem-guard] command not found: {cmd[0]}", file=sys.stderr, flush=True)
+        return 127
+    except PermissionError:
+        print(f"ERROR: [mem-guard] permission denied: {cmd[0]}", file=sys.stderr, flush=True)
+        return 126
+
+    prev_handlers: dict[int, object] = {}
+
+    def _forward(signum: int, _frame: object) -> None:
+        with suppress(ProcessLookupError, OSError):
+            proc.send_signal(signum)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with suppress(ValueError, OSError):
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _forward)
+    try:
+        while True:
+            try:
+                rc = proc.wait()
+                return _normalize_exit_code(rc)
+            except KeyboardInterrupt:
+                with suppress(ProcessLookupError, OSError):
+                    proc.send_signal(signal.SIGINT)
+    finally:
+        for sig, prev in prev_handlers.items():
+            with suppress(ValueError, OSError):
+                signal.signal(sig, prev)  # type: ignore[arg-type]
+
+
+def _exec_or_run(cmd: list[str], env: dict[str, str], *, allow_exec: bool) -> int:
+    if allow_exec:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        try:
+            os.execvpe(cmd[0], cmd, env)
+        except FileNotFoundError:
+            print(f"ERROR: [mem-guard] command not found: {cmd[0]}", file=sys.stderr, flush=True)
+            return 127
+        except PermissionError:
+            print(f"ERROR: [mem-guard] permission denied: {cmd[0]}", file=sys.stderr, flush=True)
+            return 126
+    return _run_forwarding_signals(cmd, env)
+
+
+def main(argv: list[str] | None = None, *, allow_exec: bool = False) -> int:
     ap = argparse.ArgumentParser(
         description="Run a command inside a live-RAM-calibrated systemd user scope (OOM-safe)."
     )
@@ -456,9 +584,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.reserve_gib is not None:
         env[RESERVE_GIB_ENV] = f"{args.reserve_gib:.3f}"
     if os.environ.get(NO_GUARD_ENV, "").lower() in ("1", "true", "yes") or is_mem_guard_active():
-        return subprocess.run(cmd, env=env, check=False).returncode
+        return _exec_or_run(cmd, env, allow_exec=allow_exec)
     try:
-        wrapped, note, mem_max_mib, _uses_scope = _build_guarded_cmd_with_max(
+        wrapped, note, mem_max_mib, uses_scope = _build_guarded_cmd_with_max(
             cmd,
             label=args.label,
             reserve_mib=reserve_mib,
@@ -470,12 +598,13 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         print(f"ERROR: [mem-guard] {exc}", file=sys.stderr, flush=True)
         return 2
-    env[GUARD_ACTIVE_ENV] = "1"
-    env[ALT_GUARD_ACTIVE_ENV] = "1"
-    env["HYDRA3_MEM_GUARD_MAX_MIB"] = str(mem_max_mib)
+    if uses_scope:
+        env[GUARD_ACTIVE_ENV] = "1"
+        env[ALT_GUARD_ACTIVE_ENV] = "1"
+        env["HYDRA3_MEM_GUARD_MAX_MIB"] = str(mem_max_mib)
     print(note, flush=True)
-    return subprocess.run(wrapped, env=env, check=False).returncode
+    return _exec_or_run(wrapped, env, allow_exec=allow_exec)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(allow_exec=True))

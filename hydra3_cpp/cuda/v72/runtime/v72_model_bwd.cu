@@ -161,17 +161,56 @@ __global__ void __launch_bounds__(256, 4) v72_stem_pos_bwd_kernel(
     d_pos_emb_f32[static_cast<Sz>(t) * w + c] += acc;
 }
 
+__global__ void __launch_bounds__(256, 4) v72_b1_active_scale_kernel(
+    const float* __restrict__ row_sums_4,
+    int batch,
+    float b1_weight,
+    float* __restrict__ out2
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    int local_active = 0;
+    for (int b = tid; b < batch; b += 256) {
+        const float* rs = row_sums_4 + static_cast<Sz>(b) * 4U;
+        if (rs[0] + rs[1] + rs[2] + rs[3] > 0.0F) {
+            ++local_active;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_active += __shfl_down_sync(0xFFFFFFFFU, local_active, off);
+    }
+    __shared__ int s_act[8];
+    if ((tid & 31) == 0) {
+        s_act[tid >> 5] = local_active;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const int active =
+            s_act[0] + s_act[1] + s_act[2] + s_act[3] + s_act[4] + s_act[5] + s_act[6] + s_act[7];
+        if (active > 0) {
+            const float inv_act = 1.0F / static_cast<float>(active);
+            out2[0] = b1_weight * inv_act;
+            out2[1] = static_cast<float>(batch) * inv_act;
+        } else {
+            out2[0] = 0.0F;
+            out2[1] = 0.0F;
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256, 4) v72_b1_kl_loss_kernel(
     const float* __restrict__ probs,
     const float* __restrict__ targets,
     const float* __restrict__ row_sums_4,
     float* __restrict__ d_loss_out,
     float loss_scale,
-    Sz total_elems
+    Sz total_elems,
+    const float* __restrict__ loss_scale_dev_opt
 ) {
+    const float eff_scale = (loss_scale_dev_opt != nullptr) ? loss_scale_dev_opt[0] : loss_scale;
     const Sz idx = static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x);
     float val = 0.0F;
-    if (idx < total_elems) {
+    if (idx < total_elems && eff_scale > 0.0F) {
         const float t = targets[idx];
         if (t > 0.0F) {
             const Sz b = idx / 148U;
@@ -181,7 +220,7 @@ __global__ void __launch_bounds__(256, 4) v72_b1_kl_loss_kernel(
                 1.0F
             );
             const float p = fmaxf(probs[idx], 1.0e-7F);
-            val = t * (logf(t) - logf(p)) * (loss_scale / n_unseen);
+            val = t * (logf(t) - logf(p)) * (eff_scale / n_unseen);
         }
     }
 #pragma unroll
@@ -210,7 +249,8 @@ __global__ void __launch_bounds__(128, 6) v72_b1_bilinear_bwd_kernel(
     float* d_seat_p,  // [B, 4, 128]
     float* d_tile_p,  // [B, 37, 128]
     float* d_b1_bias_io,  // [4, 37]
-    int batch
+    int batch,
+    const float* b1_rescale_dev_opt
 ) {
     const int b = static_cast<int>(blockIdx.x);
     if (b >= batch) {
@@ -218,7 +258,8 @@ __global__ void __launch_bounds__(128, 6) v72_b1_bilinear_bwd_kernel(
     }
     const int r = static_cast<int>(threadIdx.x);  // 0..127
     constexpr int kR = kV72BeliefRank;
-    const float scale = rsqrtf(static_cast<float>(kR));
+    const float b1_mult = (b1_rescale_dev_opt != nullptr) ? b1_rescale_dev_opt[0] : 1.0F;
+    const float scale = rsqrtf(static_cast<float>(kR)) * b1_mult;
     const float* dl = d_logits + static_cast<Sz>(b) * 148U;
     const float* sp = seat_p + static_cast<Sz>(b) * 4U * kR;
     const float* tp = tile_p + static_cast<Sz>(b) * 37U * kR;
@@ -240,7 +281,7 @@ __global__ void __launch_bounds__(128, 6) v72_b1_bilinear_bwd_kernel(
         dtp[f * kR + r] = acc * scale;
     }
     for (int zf = r; zf < 148; zf += 128) {
-        atomicAdd(d_b1_bias_io + zf, dl[zf]);
+        atomicAdd(d_b1_bias_io + zf, dl[zf] * b1_mult);
     }
 }
 
@@ -428,6 +469,97 @@ dev_payoff_vec_bwd(V72UtilityMode mode, float uma_lambda) noexcept {
     return V72PayoffVec{{1.0F, 0.5F, 0.0F, -(uma_lambda / 6.0F)}};
 }
 
+struct DistQActiveScalesArgs {
+    const float* q_rk4_soft_tgt = nullptr;
+    const float* q_rk4_mask = nullptr;
+    const float* q_scalar_mask = nullptr;
+    const float* q_rk4_opp_soft_tgt = nullptr;
+    const float* q_rk4_opp_mask = nullptr;
+    float* scales_out3 = nullptr;  // [3]: {ce_scale, mse_scale, opp_ce_scale}
+    int total_cands = 0;
+    float ce_weight = 0.0F;
+    float mse_weight = 0.0F;
+    float opp_ce_weight = 0.0F;
+};
+
+// Computes exact active-mask normalization scales for PrivQ action heads (matching ValueHead &
+// TPU 1.000x under 1/8 TV holdout and League hero_mask) while preserving V72-DEF-7 masked NaN
+// safety (never reading targets where mask <= 0).
+__global__ void __launch_bounds__(256, 4) v72_dist_q_active_scales_kernel(DistQActiveScalesArgs a) {
+    const int tid = static_cast<int>(threadIdx.x);
+    float loc_ce = 0.0F;
+    float loc_mse = 0.0F;
+    float loc_opp = 0.0F;
+    const bool need_ce = (a.q_rk4_soft_tgt != nullptr && a.ce_weight > 0.0F);
+    const bool need_mse = (a.mse_weight > 0.0F);
+    const bool need_opp = (a.q_rk4_opp_soft_tgt != nullptr && a.opp_ce_weight > 0.0F);
+    for (int c = tid; c < a.total_cands; c += 256) {
+        if (need_ce) {
+            const float m = (a.q_rk4_mask != nullptr) ? a.q_rk4_mask[c] : 1.0F;
+            if (m > 0.0F) {
+                const float* y = a.q_rk4_soft_tgt + static_cast<Sz>(c) * 4U;
+                if (y[0] + y[1] + y[2] + y[3] > 0.5F) {
+                    loc_ce += m;
+                }
+            }
+        }
+        if (need_mse) {
+            if (a.q_scalar_mask != nullptr) {
+                const float m = a.q_scalar_mask[c];
+                if (m > 0.0F) {
+                    loc_mse += m;
+                }
+            } else {
+                loc_mse += 1.0F;
+            }
+        }
+        if (need_opp) {
+            const float m = (a.q_rk4_opp_mask != nullptr) ? a.q_rk4_opp_mask[c] : 1.0F;
+            if (m > 0.0F) {
+                const float* ybase = a.q_rk4_opp_soft_tgt + static_cast<Sz>(c) * 12U;
+                int valid_opps = 0;
+#pragma unroll
+                for (int opp = 0; opp < 3; ++opp) {
+                    const float* y = ybase + opp * 4;
+                    if (y[0] + y[1] + y[2] + y[3] > 0.5F) {
+                        ++valid_opps;
+                    }
+                }
+                if (valid_opps > 0) {
+                    loc_opp += m * static_cast<float>(valid_opps);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        loc_ce += __shfl_down_sync(0xFFFFFFFFU, loc_ce, off);
+        loc_mse += __shfl_down_sync(0xFFFFFFFFU, loc_mse, off);
+        loc_opp += __shfl_down_sync(0xFFFFFFFFU, loc_opp, off);
+    }
+    __shared__ float s_red[3][8];
+    if ((tid & 31) == 0) {
+        const int w = tid >> 5;
+        s_red[0][w] = loc_ce;
+        s_red[1][w] = loc_mse;
+        s_red[2][w] = loc_opp;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float sum_ce = s_red[0][0] + s_red[0][1] + s_red[0][2] + s_red[0][3] + s_red[0][4] +
+            s_red[0][5] + s_red[0][6] + s_red[0][7];
+        const float sum_mse = s_red[1][0] + s_red[1][1] + s_red[1][2] + s_red[1][3] + s_red[1][4] +
+            s_red[1][5] + s_red[1][6] + s_red[1][7];
+        const float sum_opp = s_red[2][0] + s_red[2][1] + s_red[2][2] + s_red[2][3] + s_red[2][4] +
+            s_red[2][5] + s_red[2][6] + s_red[2][7];
+        a.scales_out3[0] = (need_ce && sum_ce > 0.0F) ? (a.ce_weight / fmaxf(sum_ce, 1.0F)) : 0.0F;
+        a.scales_out3[1] =
+            (need_mse && sum_mse > 0.0F) ? (a.mse_weight / fmaxf(sum_mse, 1.0F)) : 0.0F;
+        a.scales_out3[2] =
+            (need_opp && sum_opp > 0.0F) ? (a.opp_ce_weight / fmaxf(sum_opp, 1.0F)) : 0.0F;
+    }
+}
+
 struct DistQRank4BwdArgs {
     const float* q_rk4_logits = nullptr;  // [TC, 4]
     const float* q_rk4_soft_tgt = nullptr;  // optional [TC, 4]
@@ -435,6 +567,7 @@ struct DistQRank4BwdArgs {
     const float* q_scalar_tgt = nullptr;  // optional [TC]
     const float* q_scalar_mask = nullptr;  // optional [TC]
     const float* q_pair_grad_in = nullptr;  // optional [TC]
+    const float* active_scales_dev = nullptr;  // optional [3]: {ce_scale, mse_scale, opp_ce_scale}
     float* d_q_rk4_out = nullptr;  // [TC, 4]
     float* loss_out = nullptr;  // optional combined scalar accumulator (slot 1)
     float* ce_loss_out = nullptr;  // optional pure weighted q_rank4 CE accumulator (slot 4)
@@ -455,6 +588,8 @@ __device__ __forceinline__ void dist_q_rank4_eval_cand(
     const DistQRank4BwdArgs& a,
     int c,
     const V72PayoffVec& pv,
+    float eff_ce_scale,
+    float eff_mse_scale,
     float& ce_acc,
     float& mse_acc
 ) noexcept {
@@ -480,18 +615,22 @@ __device__ __forceinline__ void dist_q_rank4_eval_cand(
     float g2 = 0.0F;
     float g3 = 0.0F;
 
-    if (a.q_rk4_soft_tgt != nullptr && a.ce_scale > 0.0F) {
+    if (a.q_rk4_soft_tgt != nullptr && eff_ce_scale > 0.0F) {
         const float m = (a.q_rk4_mask != nullptr) ? a.q_rk4_mask[c] : 1.0F;
         if (m > 0.0F) {
             const float* y = a.q_rk4_soft_tgt + static_cast<Sz>(c) * 4U;
-            const float w = a.ce_scale * m;
-            const float ce =
-                -(y[0] * (z0 - lse) + y[1] * (z1 - lse) + y[2] * (z2 - lse) + y[3] * (z3 - lse));
-            ce_acc += w * ce;
-            g0 += w * (p0 - y[0]);
-            g1 += w * (p1 - y[1]);
-            g2 += w * (p2 - y[2]);
-            g3 += w * (p3 - y[3]);
+            const float ysum = y[0] + y[1] + y[2] + y[3];
+            if (ysum > 0.5F) {
+                const float w = eff_ce_scale * m;
+                const float ce =
+                    -(y[0] * (z0 - lse) + y[1] * (z1 - lse) + y[2] * (z2 - lse) +
+                      y[3] * (z3 - lse));
+                ce_acc += w * ce;
+                g0 += w * (p0 - y[0]);
+                g1 += w * (p1 - y[1]);
+                g2 += w * (p2 - y[2]);
+                g3 += w * (p3 - y[3]);
+            }
         }
     }
 
@@ -504,13 +643,13 @@ __device__ __forceinline__ void dist_q_rank4_eval_cand(
 
     float dq_u = 0.0F;
     const float q_u = p0 * u0 + p1 * u1 + p2 * u2 + p3 * u3;
-    if (a.q_scalar_tgt != nullptr && a.mse_scale > 0.0F) {
+    if (a.q_scalar_tgt != nullptr && eff_mse_scale > 0.0F) {
         const float m = (a.q_scalar_mask != nullptr) ? a.q_scalar_mask[c] : 1.0F;
         if (m > 0.0F) {
             const float tgt_c = fminf(fmaxf(a.q_scalar_tgt[c], u_min), u_max);
             const float diff = q_u - tgt_c;
-            mse_acc += 0.5F * a.mse_scale * m * diff * diff;
-            dq_u += a.mse_scale * m * diff;
+            mse_acc += 0.5F * eff_mse_scale * m * diff * diff;
+            dq_u += eff_mse_scale * m * diff;
         }
     }
     if (a.q_pair_grad_in != nullptr) {
@@ -545,6 +684,10 @@ __device__ __forceinline__ void dist_q_rank4_eval_cand(
 }
 
 __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQRank4BwdArgs a) {
+    const float eff_ce_scale =
+        (a.active_scales_dev != nullptr) ? a.active_scales_dev[0] : a.ce_scale;
+    const float eff_mse_scale =
+        (a.active_scales_dev != nullptr) ? a.active_scales_dev[1] : a.mse_scale;
     float ce_acc = 0.0F;
     float mse_acc = 0.0F;
     if (a.lane_lambda_opt != nullptr) {
@@ -557,14 +700,22 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_loss_bwd_kernel(DistQ
                 const int off = static_cast<int>(a.offsets[b]);
                 const V72PayoffVec pv = dev_payoff_vec_bwd(a.u_mode, a.lane_lambda_opt[b]);
                 for (int k = lane; k < lc; k += 32) {
-                    dist_q_rank4_eval_cand(a, off + k, pv, ce_acc, mse_acc);
+                    dist_q_rank4_eval_cand(
+                        a,
+                        off + k,
+                        pv,
+                        eff_ce_scale,
+                        eff_mse_scale,
+                        ce_acc,
+                        mse_acc
+                    );
                 }
             }
         }
     } else {
         const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
         if (c < a.total_cands) {
-            dist_q_rank4_eval_cand(a, c, a.payoff, ce_acc, mse_acc);
+            dist_q_rank4_eval_cand(a, c, a.payoff, eff_ce_scale, eff_mse_scale, ce_acc, mse_acc);
         }
     }
     if (a.loss_out != nullptr || a.ce_loss_out != nullptr || a.mse_loss_out != nullptr) {
@@ -604,6 +755,7 @@ struct DistQRank4OppBwdArgs {
     const float* q_rk4_opp_logits = nullptr;  // [TC, 12]
     const float* q_rk4_opp_soft_tgt = nullptr;  // [TC, 12]
     const float* q_rk4_opp_mask = nullptr;  // optional [TC]
+    const float* active_scales_dev = nullptr;  // optional [3]: uses slot 2
     float* d_q_rk4_opp_out = nullptr;  // [TC, 12]
     int total_cands = 0;
     float ce_scale = 0.0F;
@@ -616,16 +768,18 @@ __global__ void __launch_bounds__(256, 4) v72_dist_q_rank4_opp_ce_bwd_kernel(
     if (c >= a.total_cands) {
         return;
     }
+    const float eff_ce_scale =
+        (a.active_scales_dev != nullptr) ? a.active_scales_dev[2] : a.ce_scale;
     const float m = (a.q_rk4_opp_mask != nullptr) ? a.q_rk4_opp_mask[c] : 1.0F;
     float* dst = a.d_q_rk4_opp_out + static_cast<Sz>(c) * 12U;
-    if (m <= 0.0F || a.ce_scale <= 0.0F || a.q_rk4_opp_soft_tgt == nullptr) {
+    if (m <= 0.0F || eff_ce_scale <= 0.0F || a.q_rk4_opp_soft_tgt == nullptr) {
 #pragma unroll
         for (int k = 0; k < 12; ++k) {
             dst[k] = 0.0F;
         }
         return;
     }
-    const float w = a.ce_scale * m;
+    const float w = eff_ce_scale * m;
     const float* zbase = a.q_rk4_opp_logits + static_cast<Sz>(c) * 12U;
     const float* ybase = a.q_rk4_opp_soft_tgt + static_cast<Sz>(c) * 12U;
 #pragma unroll
@@ -1169,7 +1323,12 @@ void v72_model_backward_and_loss(
     const bool use_gh200 = gh200::v72_use_gh200_opt();
     int cur_dev = 0;
     if (use_gh200) {
-        ws.gh200_exec.ensure_bound(ws.arena, ws.arena_bytes, ws.cublas_ws);
+        ws.gh200_exec.ensure_bound(
+            ws.arena,
+            ws.arena_bytes,
+            ws.cublas_ws,
+            reinterpret_cast<std::uintptr_t>(ws.cublas_lt)
+        );
         if (cudaGetDevice(&cur_dev) != cudaSuccess) {
             (void)cudaGetLastError();
             cur_dev = 0;
@@ -1178,6 +1337,23 @@ void v72_model_backward_and_loss(
     const bool use_stream_dw =
         use_gh200 && gh200_stream_dw_enabled() && ensure_gh200_dw_stream(ws, cur_dev, stream);
     cudaStream_t dw_stream = use_stream_dw ? ws.gh200_exec.stream_dw : stream;
+
+    struct ScopedDwStreamJoin {
+        cudaStream_t s = nullptr;
+        bool pending = false;
+
+        ~ScopedDwStreamJoin() noexcept {
+            if (pending && s != nullptr) {
+                cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(s, &cap) != cudaSuccess ||
+                    cap == cudaStreamCaptureStatusNone) {
+                    (void)cudaStreamSynchronize(s);
+                }
+            }
+        }
+    };
+
+    ScopedDwStreamJoin dw_join_guard{use_stream_dw ? dw_stream : nullptr, false};
     auto run_dw_gemm = [&](int m_rows,
                            int n_out,
                            int k_in,
@@ -1185,6 +1361,9 @@ void v72_model_backward_and_loss(
                            const Bf16* x,
                            float* dw_f32,
                            cudaStream_t target_stream) {
+        if (use_stream_dw && target_stream == dw_stream) {
+            dw_join_guard.pending = true;
+        }
         if (use_gh200) {
             gh200::lt_gemm_bf16_gh200(
                 ws,
@@ -1268,6 +1447,26 @@ void v72_model_backward_and_loss(
         if (cfg.is_priv_qcritic && cfg.enable_dist_q_rank4 && params.bf16.w_q_rank4 != nullptr &&
             !has_ext_dl) {
             const bool has_dist_q = (has_q_loss || has_q_rk4 || has_q_pair);
+            const float* q_rk4_mask_eff =
+                (tgt.q_rank4_mask != nullptr) ? tgt.q_rank4_mask : tgt.q_mask;
+            const float* q_opp_mask_eff =
+                (tgt.q_rank4_opp_mask != nullptr) ? tgt.q_rank4_opp_mask : q_rk4_mask_eff;
+            const bool use_dist_q_active_scales =
+                (has_q_loss || has_q_rk4 || has_q_rk4_opp) && ws.bwd_scalar_scratch != nullptr;
+            if (use_dist_q_active_scales) {
+                DistQActiveScalesArgs sa{};
+                sa.q_rk4_soft_tgt = has_q_rk4 ? tgt.q_rank4_soft_targets : nullptr;
+                sa.q_rk4_mask = q_rk4_mask_eff;
+                sa.q_scalar_mask = tgt.q_mask;
+                sa.q_rk4_opp_soft_tgt = has_q_rk4_opp ? tgt.q_rank4_opp_soft_targets : nullptr;
+                sa.q_rk4_opp_mask = q_opp_mask_eff;
+                sa.scales_out3 = ws.bwd_scalar_scratch;
+                sa.total_cands = TC;
+                sa.ce_weight = has_q_rk4 ? tgt.q_rank4_weight : 0.0F;
+                sa.mse_weight = has_q_loss ? tgt.q_weight : 0.0F;
+                sa.opp_ce_weight = has_q_rk4_opp ? tgt.q_rank4_weight : 0.0F;
+                v72_dist_q_active_scales_kernel<<<1U, 256U, 0U, stream>>>(sa);
+            }
             bool wrote_d_sc_mid = false;
             if (has_dist_q) {
                 const float inv_b = 1.0F / static_cast<float>(B);
@@ -1279,10 +1478,11 @@ void v72_model_backward_and_loss(
                 DistQRank4BwdArgs da{};
                 da.q_rk4_logits = ws.q_rank4_logits;
                 da.q_rk4_soft_tgt = tgt.q_rank4_soft_targets;
-                da.q_rk4_mask = (tgt.q_rank4_mask != nullptr) ? tgt.q_rank4_mask : tgt.q_mask;
+                da.q_rk4_mask = q_rk4_mask_eff;
                 da.q_scalar_tgt = tgt.q_targets;
                 da.q_scalar_mask = tgt.q_mask;
                 da.q_pair_grad_in = tgt.q_pair_grad_in;
+                da.active_scales_dev = use_dist_q_active_scales ? ws.bwd_scalar_scratch : nullptr;
                 da.d_q_rk4_out = ws.d_q_rank4_f32;
                 da.loss_out = d_loss_slots7 ? (d_loss_slots7 + 1) : nullptr;
                 da.ce_loss_out = d_loss_slots7 ? (d_loss_slots7 + 4) : nullptr;
@@ -1356,12 +1556,11 @@ void v72_model_backward_and_loss(
                 DistQRank4OppBwdArgs oa{};
                 oa.q_rk4_opp_logits = ws.q_rank4_opp_logits;
                 oa.q_rk4_opp_soft_tgt = tgt.q_rank4_opp_soft_targets;
-                oa.q_rk4_opp_mask = (tgt.q_rank4_opp_mask != nullptr)
-                    ? tgt.q_rank4_opp_mask
-                    : ((tgt.q_rank4_mask != nullptr) ? tgt.q_rank4_mask : tgt.q_mask);
+                oa.q_rk4_opp_mask = q_opp_mask_eff;
+                oa.active_scales_dev = ws.bwd_scalar_scratch;
                 oa.d_q_rk4_opp_out = ws.d_q_rank4_opp_f32;
                 oa.total_cands = TC;
-                // Scale 3-opponent rank-4 CE by 1/3 so 3 opponent seats balance 1:1 with hero seat.
+                // Fallback when scratch unavailable: 3-opponent rank-4 CE scaled by 1/3.
                 oa.ce_scale = tgt.q_rank4_weight * inv_b * (1.0F / 3.0F);
                 v72_dist_q_rank4_opp_ce_bwd_kernel<<<
                     static_cast<unsigned int>((TC + 255) / 256),
@@ -1819,14 +2018,16 @@ void v72_model_backward_and_loss(
                 cudaStreamWaitEvent(stream, ws.gh200_exec.ev_dw_chunk_done, 0U),
                 "v72 gh200 scorer dw join"
             );
+            dw_join_guard.pending = false;
         }
     }
 
     // 2. PMA-4 + SimBaV2 4-Seat Critic (+ HL-Gauss) Loss & Backward
-    const bool has_rk4 =
+    const bool has_rk4 = !in.skip_value_head &&
         ((tgt.rank4_targets != nullptr || tgt.rank4_soft_targets != nullptr) &&
          tgt.rank4_weight > 0.0F);
-    const bool has_hlg = (tgt.hlgauss_targets != nullptr && tgt.hlgauss_weight > 0.0F);
+    const bool has_hlg =
+        !in.skip_value_head && (tgt.hlgauss_targets != nullptr && tgt.hlgauss_weight > 0.0F);
     if (has_rk4 || has_hlg) {
         detail::ck_cuda(
             cudaMemsetAsync(ws.d_cr_h2, 0, static_cast<Sz>(B) * wu * sizeof(Bf16), stream),
@@ -2000,9 +2201,23 @@ void v72_model_backward_and_loss(
     }
 
     // 3. Belief Heads Loss & Backward (Actor only: B1_CD1 + B2a + B2b)
-    if (!cfg.is_priv_qcritic) {
+    if (!cfg.is_priv_qcritic && !in.skip_belief_heads) {
         if (tgt.b1_target_counts != nullptr && in.cd1_row_sums_4 != nullptr &&
             in.cd1_col_sums_37 != nullptr && tgt.b1_weight > 0.0F) {
+            // Scale B1 loss & Schur VJP by exact active hero count (row_sum > 0) so League masking
+            // never dilutes B1 gradients or telemetry.
+            const float* b1_scale_dev = nullptr;
+            const float* b1_rescale_dev = nullptr;
+            if (ws.bwd_scalar_scratch != nullptr) {
+                v72_b1_active_scale_kernel<<<1U, 256U, 0U, stream>>>(
+                    in.cd1_row_sums_4,
+                    B,
+                    tgt.b1_weight,
+                    ws.bwd_scalar_scratch
+                );
+                b1_scale_dev = ws.bwd_scalar_scratch;
+                b1_rescale_dev = ws.bwd_scalar_scratch + 1;
+            }
             // Use tikhonov_damp=1e-3 (well above FP32 ULP of wall Laplacian s33~50) to pin the
             // Laplacian [1,1,1,1] gauge mode cleanly without Cholesky cancellation in FP32.
             hydra3::kernels::v8::Cd1SchurBwdConfig cd1_bwd_cfg{};
@@ -2021,7 +2236,8 @@ void v72_model_backward_and_loss(
                     in.cd1_row_sums_4,
                     d_loss_slots7 + 4,
                     cd1_bwd_cfg.loss_scale,
-                    b1_elems
+                    b1_elems,
+                    b1_scale_dev
                 );
             }
             hydra3::kernels::v8::launch_v8_cd1_schur_4x4_vjp_bwd(
@@ -2041,7 +2257,8 @@ void v72_model_backward_and_loss(
                 ws.d_b1_seat_p_f32,
                 ws.d_b1_tile_p_f32,
                 params.grad.b1_bias,
-                B
+                B,
+                b1_rescale_dev
             );
 
             Bf16* b1_zones_tok = ws.d_tiles_bf16;
@@ -2913,6 +3130,7 @@ void v72_model_backward_and_loss(
                     cudaStreamWaitEvent(stream, ws.gh200_exec.ev_dw_chunk_done, 0U),
                     "v72 gh200 bwd dw chunk join"
                 );
+                dw_join_guard.pending = false;
             }
         };
 
@@ -2929,10 +3147,12 @@ void v72_model_backward_and_loss(
             gkey.dw_cublas_ws = use_stream_dw ? ws.gh200_exec.dw_cublas_ws : nullptr;
             gkey.weight_bf16 = params.weight_bf16;
             gkey.grad_f32 = params.grad_f32;
+            gkey.cublas_lt_handle = reinterpret_cast<std::uintptr_t>(ws.cublas_lt);
             gkey.dev = cur_dev;
             gkey.b0 = b0;
             gkey.bc = bc;
             gkey.max_batch = ws.max_batch;
+            gkey.wire_width = cfg.wire_width;
             gkey.width = W;
             gkey.depth = cfg.depth;
             gkey.eff_depth = eff_d;
@@ -2950,6 +3170,8 @@ void v72_model_backward_and_loss(
                 (ws.last_fwd_used_gh200_df1b ? (1U << 8U) : 0U) |
                 (ws.last_fwd_used_gh200_zero_ar ? (1U << 9U) : 0U)
             );
+            gkey.is_priv_qcritic = cfg.is_priv_qcritic;
+            gkey.enable_event_gru = cfg.enable_event_gru;
 
             V72Gh200ChunkGraphEntry* entry = nullptr;
             for (auto& g : ws.gh200_exec.graphs) {

@@ -51,6 +51,18 @@ def _run(cmd: list[str], cwd: Path) -> int:
     return subprocess.run(cmd, cwd=str(cwd), check=False).returncode
 
 
+def _require_tool(root: Path, name: str, *, allow_pixi: bool = True) -> str | None:
+    tool = _find_tool(root, name) if allow_pixi else shutil.which(name)
+    if tool is None:
+        where = ".pixi or PATH" if allow_pixi else "PATH"
+        print(
+            f"ERROR: pre-commit requires `{name}` (not found in {where}); "
+            "install the toolchain (e.g. `pixi install`) before committing.",
+            file=sys.stderr,
+        )
+    return tool
+
+
 def main() -> int:
     root = _resolve_repo_root()
     rc = _run([sys.executable, str(root / "scripts" / "check_code_hygiene.py"), str(root)], root)
@@ -65,56 +77,48 @@ def main() -> int:
         f for f in staged if f in PY_EXACT or (f.endswith(".py") and f.startswith(PY_PREFIXES))
     ]
     if staged_py:
-        ruff = _find_tool(root, "ruff")
+        ruff = _require_tool(root, "ruff")
         if ruff is None:
-            print("WARN: pre-commit skipping ruff (not found in .pixi or PATH)", file=sys.stderr)
-        else:
-            for args in (["check", *staged_py], ["format", "--check", *staged_py]):
-                rc = _run([ruff, *args], root)
-                if rc != 0:
-                    return rc
-        pyrefly = _find_tool(root, "pyrefly")
-        if pyrefly is None:
-            print("WARN: pre-commit skipping pyrefly (not found in .pixi or PATH)", file=sys.stderr)
-        else:
-            rc = _run([pyrefly, "check", *staged_py], root)
+            return 127
+        for args in (["check", *staged_py], ["format", "--check", *staged_py]):
+            rc = _run([ruff, *args], root)
             if rc != 0:
                 return rc
+        pyrefly = _require_tool(root, "pyrefly")
+        if pyrefly is None:
+            return 127
+        rc = _run([pyrefly, "check", *staged_py], root)
+        if rc != 0:
+            return rc
 
     staged_sh = [f for f in staged if f.endswith((".sh", ".slurm"))]
     if staged_sh:
-        shellcheck = _find_tool(root, "shellcheck")
+        shellcheck = _require_tool(root, "shellcheck")
         if shellcheck is None:
-            print(
-                "WARN: pre-commit skipping shellcheck (not found in .pixi or PATH)",
-                file=sys.stderr,
-            )
-        else:
-            rc = _run([shellcheck, "-S", "warning", *staged_sh], root)
-            if rc != 0:
-                return rc
+            return 127
+        rc = _run([shellcheck, "-S", "warning", *staged_sh], root)
+        if rc != 0:
+            return rc
 
     staged_toml = [f for f in staged if f in TOML_EXACT]
     if staged_toml:
-        taplo = _find_tool(root, "taplo")
+        taplo = _require_tool(root, "taplo")
         if taplo is None:
-            print("WARN: pre-commit skipping taplo (not found in .pixi or PATH)", file=sys.stderr)
-        else:
-            rc = _run([taplo, "check", *staged_toml], root)
-            if rc != 0:
-                return rc
+            return 127
+        rc = _run([taplo, "check", *staged_toml], root)
+        if rc != 0:
+            return rc
 
     if any(f.startswith("native/bc/") and f.endswith(".rs") for f in staged):
-        cargo = shutil.which("cargo")
+        cargo = _require_tool(root, "cargo", allow_pixi=False)
         if cargo is None:
-            print("WARN: pre-commit skipping cargo fmt (not found in PATH)", file=sys.stderr)
-        else:
-            rc = _run(
-                [cargo, "fmt", "--manifest-path", "native/bc/Cargo.toml", "--", "--check"],
-                root,
-            )
-            if rc != 0:
-                return rc
+            return 127
+        rc = _run(
+            [cargo, "fmt", "--manifest-path", "native/bc/Cargo.toml", "--", "--check"],
+            root,
+        )
+        if rc != 0:
+            return rc
 
     return 0
 

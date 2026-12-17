@@ -63,6 +63,7 @@ __device__ __forceinline__ int hot_peek_draw_tile(
     const DeviceBatch& batch,
     int lane,
     int next_deck_ix,
+    int last_deck_ix,
     u32 flags1,
     int draw_p
 ) {
@@ -71,7 +72,7 @@ __device__ __forceinline__ int hot_peek_draw_tile(
         return static_cast<int>(__ldg(dk + next_deck_ix));
     } else {
         const int dealer = static_cast<int>((flags1 >> 10U) & 3U);
-        const int ix = peek_seat_draw_ix(dk, dk + kDeckSeatCntOff, dealer, draw_p);
+        const int ix = peek_seat_draw_ix(dk, dk + kDeckSeatCntOff, dealer, draw_p, last_deck_ix);
         return static_cast<int>(dk[ix]);
     }
 }
@@ -80,13 +81,14 @@ template <bool kPerSeat>
 __device__ __forceinline__ void hot_commit_seat_draw(
     const DeviceBatch& batch,
     int lane,
+    int last_deck_ix,
     u32 flags1,
     int draw_p
 ) {
     if constexpr (kPerSeat) {
         u8* const dk = batch.deck + deck_idx(lane, 0);
         const int dealer = static_cast<int>((flags1 >> 10U) & 3U);
-        const int ix = peek_seat_draw_ix(dk, dk + kDeckSeatCntOff, dealer, draw_p);
+        const int ix = peek_seat_draw_ix(dk, dk + kDeckSeatCntOff, dealer, draw_p, last_deck_ix);
         dk[ix] = kDrawnDeckSentinel;
         dk[kDeckSeatCntOff + draw_p] = static_cast<u8>(dk[kDeckSeatCntOff + draw_p] + 1U);
     }
@@ -400,8 +402,14 @@ __launch_bounds__(kHotBlockThreads, kPerSeat ? 16 : kHotMinBlocksPerSm) void sel
 
                 // Issue global loads early so L2 latency hides behind SWAR hand/win ALU.
                 const int left = (cur + 1) & 3;
-                const int next_tile =
-                    hot_peek_draw_tile<kPerSeat>(batch, lane, next_deck_ix, flags1, left);
+                const int next_tile = hot_peek_draw_tile<kPerSeat>(
+                    batch,
+                    lane,
+                    next_deck_ix,
+                    last_deck_ix,
+                    flags1,
+                    left
+                );
                 u32 rm_lo = hot_at(kRiverMaskLo0 + cur);
 
                 // Tentatively subtract from shared hand and compute win mask + kokushi guard.
@@ -733,9 +741,15 @@ __launch_bounds__(kHotBlockThreads, kPerSeat ? 16 : kHotMinBlocksPerSm) void sel
                 const u32 riichi_bits = flags0 & 0xFU;
                 const bool is_riichi = ((riichi_bits >> static_cast<u32>(draw_p)) & 1U) != 0U;
                 const bool drawing_haitei = (next_deck_ix == last_deck_ix);
-                const int new_tile = (drawn_tile >= 0)
-                    ? drawn_tile
-                    : hot_peek_draw_tile<kPerSeat>(batch, lane, next_deck_ix, flags1, draw_p);
+                const int new_tile = (drawn_tile >= 0) ? drawn_tile
+                                                       : hot_peek_draw_tile<kPerSeat>(
+                                                             batch,
+                                                             lane,
+                                                             next_deck_ix,
+                                                             last_deck_ix,
+                                                             flags1,
+                                                             draw_p
+                                                         );
                 const int new_type = fast_tile_type(new_tile);
                 const bool can_tsumo = cw_has_bit(draw_p, new_type);
 
@@ -779,7 +793,7 @@ __launch_bounds__(kHotBlockThreads, kPerSeat ? 16 : kHotMinBlocksPerSm) void sel
                     m1 = 0U;
                     m2 = 1U << (kActionTsumogiri - 64);
                     write_pmask_row(batch, lane, draw_p, 0U, 0U, m2);
-                    hot_commit_seat_draw<kPerSeat>(batch, lane, flags1, draw_p);
+                    hot_commit_seat_draw<kPerSeat>(batch, lane, last_deck_ix, flags1, draw_p);
                     ++ctrl;
                     continue;
                 }
@@ -857,7 +871,7 @@ __launch_bounds__(kHotBlockThreads, kPerSeat ? 16 : kHotMinBlocksPerSm) void sel
                 m1 = nm1;
                 m2 = nm2;
                 write_pmask_row(batch, lane, draw_p, m0, m1, m2);
-                hot_commit_seat_draw<kPerSeat>(batch, lane, flags1, draw_p);
+                hot_commit_seat_draw<kPerSeat>(batch, lane, last_deck_ix, flags1, draw_p);
                 ++ctrl;
             }
         }

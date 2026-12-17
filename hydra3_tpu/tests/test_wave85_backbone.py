@@ -818,7 +818,37 @@ def test_pass35_align8_padding_and_assertions() -> None:
     )
 
 
+def test_prelaunch_vmem_cap_and_dispatch_interpret() -> None:
+    """Verify P1-16 VMEM cap alignment (<= scoped_mib - 2) and dispatch _interpret forwarding."""
+    from hydra3_tpu.kernels import make_tpu_compiler_params
+    from hydra3_tpu.kernels.dispatch import make_kernel_ops
+
+    prev_libtpu = os.environ.get("LIBTPU_INIT_ARGS")
+    try:
+        os.environ["LIBTPU_INIT_ARGS"] = "--xla_tpu_scoped_vmem_limit_kib=98304"
+        cp_96 = make_tpu_compiler_params(("parallel",), vmem_limit_mib=92, interpret=False)
+        assert getattr(cp_96, "vmem_limit_bytes", 92 * 1024 * 1024) == 92 * 1024 * 1024
+
+        os.environ["LIBTPU_INIT_ARGS"] = "--xla_tpu_scoped_vmem_limit_kib=73728"
+        cp_72 = make_tpu_compiler_params(("parallel",), vmem_limit_mib=92, interpret=False)
+        assert getattr(cp_72, "vmem_limit_bytes", 70 * 1024 * 1024) <= 70 * 1024 * 1024
+    finally:
+        if prev_libtpu is None:
+            os.environ.pop("LIBTPU_INIT_ARGS", None)
+        else:
+            os.environ["LIBTPU_INIT_ARGS"] = prev_libtpu
+
+    tr_i, ro_i = make_kernel_ops("tier2", interpret=True)
+    assert tr_i.get("_interpret") is True and ro_i.get("_interpret") is True
+    assert tr_i.get("use_tiled_enc_sb") is True and "stem_pack_3g" in tr_i
+    assert getattr(tr_i["stem_pack_3g"], "keywords", {}).get("interpret") is True
+    print(
+        "[PASS] Pre-launch VMEM cap alignment (<= scoped_mib - 2) & dispatch _interpret forwarding"
+    )
+
+
 if __name__ == "__main__":
+    test_prelaunch_vmem_cap_and_dispatch_interpret()
     test_wave85_mosaic_mlir_and_vmem_audit_b2048()
     test_pass35_align8_padding_and_assertions()
     test_rollout_mega_6l_wave85_parity()

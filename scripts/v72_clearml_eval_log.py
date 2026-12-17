@@ -192,8 +192,11 @@ def compute_dual_ruler_verdict(opp_recs: dict[str, dict[str, Any]]) -> dict[str,
 
     m_pl, m_se = extract_pl120_and_se(mortal_rec)
     e_pl, e_se = extract_pl120_and_se(eps_rec)
-    m_prec = str(mortal_rec.get("opp_prec", "auto")).lower()
+    m_prec = str(mortal_rec.get("opp_prec", "auto")).lower().strip() or "auto"
     m_fp32 = (m_prec == "fp32") or bool(mortal_rec.get("opp_fp32", False))
+    if m_fp32 and m_prec in ("auto", ""):
+        m_prec = "fp32"
+    m_label = "vs_mortal_fp32" if m_fp32 else f"vs_mortal_{m_prec}"
     m_delta = m_pl - S1_CANONICAL_REF["mortal0308"]
     e_delta = e_pl - S1_CANONICAL_REF["epsilon760"]
 
@@ -204,7 +207,11 @@ def compute_dual_ruler_verdict(opp_recs: dict[str, dict[str, Any]]) -> dict[str,
     dual_delta = dual_mean - S1_CANONICAL_REF["dual_ruler_mean"]
 
     tie_eps = 0.05
-    if m_pl > 0.0 and e_pl > 0.0:
+    if not m_fp32:
+        # Gate ALL PASS_* verdicts strictly on verified FP32 mortal_min!
+        verdict = "UNVERIFIED_NON_FP32_MORTAL"
+        verdict_code = -1
+    elif m_pl > 0.0 and e_pl > 0.0:
         verdict = "PASS_SUPERHUMAN"
         verdict_code = 2
     elif m_delta > tie_eps and e_delta > tie_eps:
@@ -220,17 +227,19 @@ def compute_dual_ruler_verdict(opp_recs: dict[str, dict[str, Any]]) -> dict[str,
         verdict = "WARN_SPLIT_RULER"
         verdict_code = 0
 
-    return {
-        "vs_mortal_fp32": {
-            "pl120": m_pl,
-            "se": m_se,
-            "delta_vs_s1": m_delta,
-            "opp_prec": m_prec,
-            "fp32_verified": m_fp32,
-            "beats_s1": m_delta > 0.0,
-            "beats_s1_2se": m_delta > 2.0 * m_se,
-            "beats_ruler_0": m_pl > 0.0,
-        },
+    mortal_entry = {
+        "pl120": m_pl,
+        "se": m_se,
+        "delta_vs_s1": m_delta,
+        "opp_prec": m_prec,
+        "fp32_verified": m_fp32,
+        "beats_s1": m_delta > 0.0,
+        "beats_s1_2se": m_delta > 2.0 * m_se,
+        "beats_ruler_0": m_pl > 0.0,
+    }
+    res: dict[str, Any] = {
+        "mortal_series_label": m_label,
+        "vs_mortal": mortal_entry,
         "vs_epsilon_prism": {
             "pl120": e_pl,
             "se": e_se,
@@ -249,6 +258,9 @@ def compute_dual_ruler_verdict(opp_recs: dict[str, dict[str, Any]]) -> dict[str,
         "verdict": verdict,
         "verdict_code": verdict_code,
     }
+    if m_fp32:
+        res["vs_mortal_fp32"] = mortal_entry
+    return res
 
 
 def log_composite_and_dual_ruler(
@@ -292,14 +304,15 @@ def log_composite_and_dual_ruler(
 
     dual = compute_dual_ruler_verdict(opp_recs)
     if dual is not None:
-        m = dual["vs_mortal_fp32"]
+        m = dual["vs_mortal"]
+        m_lbl = str(dual["mortal_series_label"])
         e = dual["vs_epsilon_prism"]
-        _log_scalar(logger, "Dual_Ruler/PL120", "vs_mortal_fp32", m["pl120"], it)
+        _log_scalar(logger, "Dual_Ruler/PL120", m_lbl, m["pl120"], it)
         _log_scalar(logger, "Dual_Ruler/PL120", "vs_epsilon_prism", e["pl120"], it)
         _log_scalar(
             logger, "Dual_Ruler/PL120", "dual_ruler_mean", dual["dual_ruler_mean_pl120"], it
         )
-        _log_scalar(logger, "Dual_Ruler/PL120_SE", "vs_mortal_fp32_se", m["se"], it)
+        _log_scalar(logger, "Dual_Ruler/PL120_SE", f"{m_lbl}_se", m["se"], it)
         _log_scalar(logger, "Dual_Ruler/PL120_SE", "vs_epsilon_prism_se", e["se"], it)
         _log_scalar(
             logger, "Dual_Ruler/PL120_SE", "dual_ruler_se_paired", dual["dual_ruler_se_paired"], it
@@ -307,7 +320,7 @@ def log_composite_and_dual_ruler(
         _log_scalar(
             logger, "Dual_Ruler/PL120_SE", "dual_ruler_se_indep", dual["dual_ruler_se_indep"], it
         )
-        _log_scalar(logger, "Dual_Ruler/Delta_vs_S1_PL120", "vs_mortal_fp32", m["delta_vs_s1"], it)
+        _log_scalar(logger, "Dual_Ruler/Delta_vs_S1_PL120", m_lbl, m["delta_vs_s1"], it)
         _log_scalar(
             logger, "Dual_Ruler/Delta_vs_S1_PL120", "vs_epsilon_prism", e["delta_vs_s1"], it
         )
@@ -437,41 +450,136 @@ def log_eval_record(
     _log_scalar(logger, f"{pfx}/AIVAT_Hausman_Z", "hausman_z", rec.get("aivat_hausman_z"), it)
     _log_scalar(logger, f"{pfx}/AIVAT_MaxAbsZ", "max_abs_z", rec.get("aivat_max_abs_z"), it)
     _log_scalar(logger, f"{pfx}/Eval_Speed", "games_per_sec", rec.get("games_per_sec"), it)
+    _log_scalar(logger, f"{pfx}/Eval_Timeouts", "games_timed_out", rec.get("games_timed_out"), it)
 
-    # Combat & Oorasu playstyle telemetry (unit-isolated: rates in [0,1], pts in Mahjong points)
+    # Strictly unit-separated combat & Oorasu playstyle telemetry:
+    #   - CUDA eval-v72: per-kyoku rates (pure 1v3 in `combat` / top-level, plus `combat_3v1` & `combat_all`)
+    #   - TPU eval_tpu.py: per-opportunity rates (`call_rate`, `riichi_rate`, `win_take_ratio`)
     ck = float(rec.get("combat_kyokus", 0) or 0)
-    if ck > 0.0:
-        _log_scalar(logger, f"{pfx}/Combat_Rates", "win_rate", rec.get("win_rate"), it)
-        _log_scalar(logger, f"{pfx}/Combat_Rates", "tsumo_rate", rec.get("tsumo_rate"), it)
-        _log_scalar(logger, f"{pfx}/Combat_Rates", "dealin_rate", rec.get("dealin_rate"), it)
-        _log_scalar(logger, f"{pfx}/Combat_Rates", "riichi_rate", rec.get("riichi_rate"), it)
-        _log_scalar(logger, f"{pfx}/Combat_Rates", "call_rate", rec.get("call_rate"), it)
-        _log_scalar(logger, f"{pfx}/Combat_Rates", "dama_rate", rec.get("dama_rate"), it)
-        _log_scalar(logger, f"{pfx}/Combat_Avg_Points", "avg_win_pts", rec.get("avg_win_pts"), it)
+    has_kyoku_combat = (ck > 0.0) or isinstance(rec.get("combat"), dict)
+    if has_kyoku_combat:
+        c_1v3 = rec.get("combat") if isinstance(rec.get("combat"), dict) else rec
         _log_scalar(
-            logger, f"{pfx}/Combat_Avg_Points", "avg_dealin_pts", rec.get("avg_dealin_pts"), it
+            logger,
+            f"{pfx}/Combat_Kyoku_Rates",
+            "win_rate",
+            c_1v3.get("win_rate", rec.get("win_rate")),
+            it,
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Combat_Kyoku_Rates",
+            "tsumo_rate",
+            c_1v3.get("tsumo_rate", rec.get("tsumo_rate")),
+            it,
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Combat_Kyoku_Rates",
+            "dealin_rate",
+            c_1v3.get("dealin_rate", rec.get("dealin_rate")),
+            it,
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Combat_Kyoku_Rates",
+            "riichi_rate",
+            c_1v3.get("riichi_rate", rec.get("riichi_rate")),
+            it,
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Combat_Kyoku_Rates",
+            "call_rate",
+            c_1v3.get("call_rate", rec.get("call_rate")),
+            it,
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Combat_Kyoku_Rates",
+            "dama_rate",
+            c_1v3.get("dama_rate", rec.get("dama_rate")),
+            it,
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Combat_Avg_Points",
+            "avg_win_pts",
+            c_1v3.get("avg_win_pts", rec.get("avg_win_pts")),
+            it,
+        )
+        _log_scalar(
+            logger,
+            f"{pfx}/Combat_Avg_Points",
+            "avg_dealin_pts",
+            c_1v3.get("avg_dealin_pts", rec.get("avg_dealin_pts")),
+            it,
         )
         _log_scalar(
             logger,
             f"{pfx}/Oorasu_Tail_Rates",
             "cert_bottom_win_share",
-            rec.get("cert_bottom_win_share"),
+            c_1v3.get("cert_bottom_win_share", rec.get("cert_bottom_win_share")),
             it,
         )
         _log_scalar(
             logger,
             f"{pfx}/Oorasu_Tail_Rates",
             "s1_2nd_to_4th_rate",
-            rec.get("s1_2nd_to_4th_rate"),
+            c_1v3.get("s1_2nd_to_4th_rate", rec.get("s1_2nd_to_4th_rate")),
             it,
         )
         _log_scalar(
             logger,
             f"{pfx}/Oorasu_Tail_Rates",
             "s4_4th_escape_rate",
-            rec.get("s4_4th_escape_rate"),
+            c_1v3.get("s4_4th_escape_rate", rec.get("s4_4th_escape_rate")),
             it,
         )
+        for sub_name, chart_sub in (
+            ("combat_3v1", "Combat_3v1_Kyoku_Rates"),
+            ("combat_all", "Combat_All_Kyoku_Rates"),
+        ):
+            csub = rec.get(sub_name)
+            if isinstance(csub, dict):
+                for rk in (
+                    "win_rate",
+                    "tsumo_rate",
+                    "dealin_rate",
+                    "riichi_rate",
+                    "call_rate",
+                    "dama_rate",
+                ):
+                    _log_scalar(logger, f"{pfx}/{chart_sub}", rk, csub.get(rk), it)
+    elif any(
+        k in rec
+        for k in (
+            "call_rate",
+            "riichi_rate",
+            "call_opp_rate",
+            "riichi_opp_rate",
+            "win_take_ratio",
+            "win_chosen_rate",
+        )
+    ):
+        has_kyoku_rates = rec.get("hero_kyokus") is not None
+        if has_kyoku_rates:
+            _log_scalar(logger, f"{pfx}/Combat_Kyoku_Rates", "call_rate", rec.get("call_rate"), it)
+            _log_scalar(
+                logger, f"{pfx}/Combat_Kyoku_Rates", "riichi_rate", rec.get("riichi_rate"), it
+            )
+        call_opp = rec.get("call_opp_rate")
+        if call_opp is None and not has_kyoku_rates:
+            call_opp = rec.get("call_rate")
+        riichi_opp = rec.get("riichi_opp_rate")
+        if riichi_opp is None and not has_kyoku_rates:
+            riichi_opp = rec.get("riichi_rate")
+        _log_scalar(logger, f"{pfx}/Opp_Action_Rates", "call_per_opp", call_opp, it)
+        _log_scalar(logger, f"{pfx}/Opp_Action_Rates", "riichi_per_opp", riichi_opp, it)
+        win_tr = rec.get("win_take_ratio")
+        if win_tr is None:
+            win_tr = rec.get("win_chosen_rate")
+        _log_scalar(logger, f"{pfx}/Opp_Action_Rates", "win_take_ratio", win_tr, it)
 
     # Bidirectional symmetry diagnostic
     p1 = d1.get("arena_pl_raw")
@@ -515,23 +623,57 @@ def log_eval_record(
             _log_scalar(logger, f"{pfx}/Search_Cont_Policy", "safety", cpol[1], it)
             _log_scalar(logger, f"{pfx}/Search_Cont_Policy", "value", cpol[2], it)
         _log_scalar(
-            logger, f"{pfx}/Search_Confirm", "eb_lower_mean", rec.get("search_confirm_eb_mean"), it
+            logger,
+            f"{pfx}/Search_Confirm_EB",
+            "eb_lower_mean",
+            rec.get("search_confirm_eb_mean"),
+            it,
         )
         _log_scalar(
-            logger, f"{pfx}/Search_Confirm", "sparta_z_mean", rec.get("search_sparta_z_mean"), it
+            logger, f"{pfx}/Search_Confirm_Z", "sparta_z_mean", rec.get("search_sparta_z_mean"), it
         )
 
-    # Eval Red / Yellow Alerts (40-test Bonferroni + conservation + symmetry + Stage-5 search)
+    # Eval Red / Yellow Alerts (40-test Bonferroni + Hotelling/Hausman + conservation + symmetry + timeouts + Stage-5 search)
     mz = float(rec.get("aivat_max_abs_z", 0.0) or 0.0)
     aivat_applied = bool(rec.get("aivat_applied", True))
     gdone = float(rec.get("games_completed", 0.0) or 0.0)
+    gtot = float(rec.get("games", gdone) or gdone)
+    gto = float(rec.get("games_timed_out", 0.0) or 0.0)
     mscore = float(rec.get("mean_score", 25000.0) or 25000.0)
     vr = float(rec.get("aivat_vr_factor", 1.5) or 1.5)
     rr_bad = isinstance(rr, list) and len(rr) == 4 and abs(sum(float(x) for x in rr) - 1.0) > 0.01
 
     red_bias = 1 if (aivat_applied and mz > 4.50) else 0
     yel_bias = 1 if (aivat_applied and 3.85 < mz <= 4.50) else 0
-    red_cons = 1 if (gdone <= 0.0 or rr_bad or mscore < 10000.0 or mscore > 40000.0) else 0
+    red_hh = 0
+    yel_hh = 0
+    if aivat_applied:
+        for sub_d in (rec, d1, d3):
+            if not isinstance(sub_d, dict):
+                continue
+            hp_raw = sub_d.get("aivat_hotelling_p", sub_d.get("hotelling_p"))
+            hz_raw = sub_d.get("aivat_hausman_z", sub_d.get("hausman_z"))
+            hp = (
+                float(hp_raw)
+                if isinstance(hp_raw, (int, float)) and not isinstance(hp_raw, bool)
+                else None
+            )
+            hz = (
+                float(hz_raw)
+                if isinstance(hz_raw, (int, float)) and not isinstance(hz_raw, bool)
+                else None
+            )
+            if (hp is not None and hp < 1.0e-4) or (hz is not None and abs(hz) > 4.0):
+                red_hh = 1
+            elif (hp is not None and hp < 1.0e-3) or (hz is not None and abs(hz) > 3.0):
+                yel_hh = 1
+        if red_hh:
+            yel_hh = 0
+    red_to = 1 if (gto >= 16.0 or (gtot > 0.0 and (gto / gtot) > 0.05)) else 0
+    yel_to = 1 if (gto > 0.0 and not red_to) else 0
+    red_cons = (
+        1 if (gdone <= 0.0 or rr_bad or mscore < 10000.0 or mscore > 40000.0 or red_to) else 0
+    )
     red_asym = (
         1 if (bool(rec.get("bidirectional", False)) and z_asym > 5.0 and asym_raw > 0.06) else 0
     )
@@ -561,17 +703,20 @@ def log_eval_record(
         )
         else 0
     )
-    red_cnt = red_bias + red_cons + red_asym + red_slat
-    yel_cnt = yel_bias + yel_asym + yel_vr + yel_slat + yel_sovr
+    red_cnt = red_bias + red_hh + red_cons + red_asym + red_slat
+    yel_cnt = yel_bias + yel_hh + yel_to + yel_asym + yel_vr + yel_slat + yel_sovr
     sev = 2 if red_cnt > 0 else (1 if yel_cnt > 0 else 0)
     _log_scalar(logger, "Alerts/Summary_Counts", "red_count", red_cnt, it)
     _log_scalar(logger, "Alerts/Summary_Counts", "yellow_count", yel_cnt, it)
     _log_scalar(logger, "Alerts/Severity_Level", "severity_0ok_1yel_2red", sev, it)
     _log_scalar(logger, "Alerts/Red_Flags", f"aivat_bias_{opp_tag}", red_bias, it)
+    _log_scalar(logger, "Alerts/Red_Flags", f"aivat_hotelling_hausman_{opp_tag}", red_hh, it)
     _log_scalar(logger, "Alerts/Red_Flags", f"conservation_{opp_tag}", red_cons, it)
     _log_scalar(logger, "Alerts/Red_Flags", f"bidir_asym_{opp_tag}", red_asym, it)
     _log_scalar(logger, "Alerts/Red_Flags", f"search_lat_red_{opp_tag}", red_slat, it)
     _log_scalar(logger, "Alerts/Yellow_Flags", f"aivat_z_watch_{opp_tag}", yel_bias, it)
+    _log_scalar(logger, "Alerts/Yellow_Flags", f"aivat_hotelling_hausman_{opp_tag}", yel_hh, it)
+    _log_scalar(logger, "Alerts/Yellow_Flags", f"eval_games_timed_out_{opp_tag}", yel_to, it)
     _log_scalar(logger, "Alerts/Yellow_Flags", f"bidir_asym_{opp_tag}", yel_asym, it)
     _log_scalar(logger, "Alerts/Yellow_Flags", f"aivat_vr_deg_{opp_tag}", yel_vr, it)
     _log_scalar(logger, "Alerts/Yellow_Flags", f"search_lat_warn_{opp_tag}", yel_slat, it)
@@ -783,14 +928,15 @@ def main() -> int:
         )
         eval_cfg_dict["ext3_paired_summary"] = ext3_preview
     if dual_preview is not None:
-        m = dual_preview["vs_mortal_fp32"]
+        m = dual_preview["vs_mortal"]
+        m_lbl = str(dual_preview["mortal_series_label"])
         e = dual_preview["vs_epsilon_prism"]
         summary_lines.append(
             f"- **Dual-Ruler Verdict:** `{dual_preview['verdict']}` "
             f"(dual_mean=`{dual_preview['dual_ruler_mean_pl120']:+.2f} ± {dual_preview['dual_ruler_se_paired']:.2f}` "
             f"paired / `{dual_preview['dual_ruler_se_indep']:.2f}` indep, "
             f"delta_vs_S1=`{dual_preview['dual_ruler_delta_vs_s1']:+.2f}`)\n"
-            f"  - `vs_mortal_fp32`: `{m['pl120']:+.2f} ± {m['se']:.2f}` PL120 "
+            f"  - `{m_lbl}`: `{m['pl120']:+.2f} ± {m['se']:.2f}` PL120 "
             f"(delta_vs_S1=`{m['delta_vs_s1']:+.2f}`, prec=`{m['opp_prec']}`, fp32_verified=`{m['fp32_verified']}`)\n"
             f"  - `vs_epsilon_prism`: `{e['pl120']:+.2f} ± {e['se']:.2f}` PL120 "
             f"(delta_vs_S1=`{e['delta_vs_s1']:+.2f}`, prec=`{e['opp_prec']}`)"
@@ -872,6 +1018,13 @@ def main() -> int:
                     file=sys.stderr,
                 )
 
+    # Emit unioned Summary_Counts across all logged evals at args.iter so earlier REDs are never overwritten
+    if len(loaded) > 1:
+        tot_sev = 2 if tot_r > 0 else (1 if tot_y > 0 else 0)
+        _log_scalar(logger, "Alerts/Summary_Counts", "red_count", tot_r, args.iter)
+        _log_scalar(logger, "Alerts/Summary_Counts", "yellow_count", tot_y, args.iter)
+        _log_scalar(logger, "Alerts/Severity_Level", "severity_0ok_1yel_2red", tot_sev, args.iter)
+
     ext3_logged, dual_logged = log_composite_and_dual_ruler(logger, canonical_opp_recs, args.iter)
     if ext3_logged is not None:
         ext_line = (
@@ -884,12 +1037,13 @@ def main() -> int:
         if logger is not None:
             logger.report_text(ext_line, print_console=False)
     if dual_logged is not None:
-        m = dual_logged["vs_mortal_fp32"]
+        m = dual_logged["vs_mortal"]
+        m_lbl = str(dual_logged["mortal_series_label"])
         e = dual_logged["vs_epsilon_prism"]
         dual_line = (
             f"[eval-log] DUAL-RULER={dual_logged['verdict']} "
             f"dual={dual_logged['dual_ruler_mean_pl120']:+.2f}±{dual_logged['dual_ruler_se_paired']:.2f} "
-            f"(vs_mortal_fp32={m['pl120']:+.2f}±{m['se']:.2f} [fp32={m['fp32_verified']}], "
+            f"({m_lbl}={m['pl120']:+.2f}±{m['se']:.2f} [fp32={m['fp32_verified']}], "
             f"vs_epsilon_prism={e['pl120']:+.2f}±{e['se']:.2f})"
         )
         print(dual_line)

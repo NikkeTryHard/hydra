@@ -36,6 +36,12 @@ class IsolationRule(NamedTuple):
     exact: frozenset[str]
     inc_pat: re.Pattern[str]
     code_pat: re.Pattern[str] | None = None
+    exclude_prefixes: tuple[str, ...] = ()
+    exclude_exact: frozenset[str] = frozenset()
+
+
+# Legacy MahCu file grandfathered with >10 kernel/launch params (all other mahcu/cuda/ enforce <=10).
+LEGACY_MAHCU_PARAM_EXEMPT = frozenset({"mahcu/cuda/packet.cu"})
 
 
 GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
@@ -121,6 +127,19 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
             r"|HopperH100|BlackwellG4|Rtx5070|is_h100)\b",
             re.ASCII,
         ),
+    ),
+    IsolationRule(
+        name="v72/common header",
+        prefixes=("hydra3_cpp/include/hydra3/v72/",),
+        exact=frozenset(),
+        inc_pat=re.compile(r"v71/arch/|v72/arch/|sm120_opt|gh200_opt|gh200_evt|h100|g4_opt"),
+        code_pat=re.compile(
+            r"\b(?:sm120|v72_use_sm120_opt|gh200|v72_use_gh200_opt"
+            r"|HopperH100|BlackwellG4|Rtx5070|is_h100)\b",
+            re.ASCII,
+        ),
+        exclude_prefixes=("hydra3_cpp/include/hydra3/v72/arch/",),
+        exclude_exact=frozenset({"hydra3_cpp/include/hydra3/v72/v72_gpu_target.hpp"}),
     ),
     IsolationRule(
         name="v72/arch/sm120",
@@ -345,6 +364,8 @@ def strip_comments(raw: str) -> str:
 def check_gpu_isolation(rel: str, no_comments: str, clean: str) -> list[str]:
     out: list[str] = []
     for rule in GPU_ISOLATION_RULES:
+        if rel in rule.exclude_exact or any(rel.startswith(p) for p in rule.exclude_prefixes):
+            continue
         if rel not in rule.exact and not any(rel.startswith(p) for p in rule.prefixes):
             continue
         for m in INCLUDE_RE.finditer(no_comments):
@@ -418,13 +439,9 @@ def main(argv: list[str] | None = None) -> int:
     if not files:
         sys.exit(f"ERROR: no source files found under {target_dir}")
 
-    format_files = sorted(
-        {
-            *files,
-            *_collect_cpp_files(root / "mahcu"),
-            *_collect_cpp_files(root / "hydra3_tpu" / "cpp"),
-        }
-    )
+    mahcu_files = _collect_cpp_files(root / "mahcu")
+    tpu_cpp_files = _collect_cpp_files(root / "hydra3_tpu" / "cpp")
+    format_files = sorted({*files, *mahcu_files, *tpu_cpp_files})
 
     n_workers = min(len(format_files), os.cpu_count() or 8)
     chunks: list[list[str]] = [[] for _ in range(n_workers)]
@@ -438,6 +455,7 @@ def main(argv: list[str] | None = None) -> int:
         {s for ln in p.read_text("utf-8").splitlines() if (s := ln.split("#", 1)[0].strip())}
         for p in (legacy_p, exempt_p)
     )
+    exempt = exempt | LEGACY_MAHCU_PARAM_EXEMPT
     fails: list[str] = []
     warns: list[str] = []
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
@@ -451,24 +469,26 @@ def main(argv: list[str] | None = None) -> int:
             for c in chunks
             if c
         ]
-        for path in files:
+        for path in format_files:
             rel = path.relative_to(root).as_posix()
+            is_hydra3_cpp = rel.startswith("hydra3_cpp/")
             raw_bytes = path.read_bytes()
-            lines = raw_bytes.count(b"\n")
-            if lines > max_lines:
-                warns.append(
-                    f"NOTE: file >{max_lines} lines (recommended cap): {rel} ({lines} lines)"
-                )
-            elif lines > new_max and rel not in legacy:
-                warns.append(
-                    f"NOTE: non-legacy >{new_max} lines (recommended cap): {rel} ({lines} lines)"
-                )
+            if is_hydra3_cpp:
+                lines = raw_bytes.count(b"\n")
+                if lines > max_lines:
+                    warns.append(
+                        f"NOTE: file >{max_lines} lines (recommended cap): {rel} ({lines} lines)"
+                    )
+                elif lines > new_max and rel not in legacy:
+                    warns.append(
+                        f"NOTE: non-legacy >{new_max} lines (recommended cap): {rel} ({lines} lines)"
+                    )
             raw = raw_bytes.decode("utf-8", errors="replace")
             no_comments = strip_comments(raw)
             if "pragma" in no_comments:
                 fails += bad_lines(path, no_comments, PRAGMA_RE, f"unapproved pragma in {rel}")
             if (
-                rel.startswith(("hydra3_cpp/cuda/", "hydra3_cpp/include/"))
+                rel.startswith(("hydra3_cpp/cuda/", "hydra3_cpp/include/", "mahcu/"))
                 and "tcgen05" in no_comments
             ):
                 fails += bad_lines(path, no_comments, TCGEN05_RE, f"forbidden tcgen05 in {rel}")
@@ -507,7 +527,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     banner_note = f", {banner_count} banner-checked" if not skip_banners else ""
     print(
-        f"OK: {len(files)} hydra3_cpp + {len(format_files)} formatted C++/CUDA{banner_note} passed"
+        f"OK: {len(format_files)} C++/CUDA hygiene+format checked "
+        f"({len(files)} hydra3_cpp, {len(mahcu_files)} mahcu, {len(tpu_cpp_files)} tpu_cpp)"
+        f"{banner_note} passed"
     )
     return 0
 

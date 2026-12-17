@@ -69,6 +69,7 @@ struct ServeV72Options {
     bool search_kyoku_end = false;
     float uma_lambda = 8.5F;
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
+    mahcu::RuleConfig rules = mahcu::RuleConfig::tenhou_houou();
     bool dist_q_rank4 = false;
     bool bank_aware = false;
     bool agari_certified = true;
@@ -135,6 +136,7 @@ void print_serve_v72_usage() {
         "  --override-log <path>     Append per-decision V72OverrideGateRecord JSONL diagnostics\n"
         "  --uma-lambda <L>          Placement Uma lambda (default: 8.5)\n"
         "  --utility-mode <tenhou|arena|mean_rank> Search utility mode (default: tenhou)\n"
+        "  --rules <tenhou|majsoul|mleague> Active mahcu RuleConfig preset (default: tenhou)\n"
         "  --dist-q-rank4            Load distributional 4-rank PrivQCritic\n"
         "  --privq-fact-a            Enable VR-1B Factorization-A PrivQCritic wire in search\n"
         "  --no-privq-fact-a         Disable VR-1B Factorization-A auto-detection\n"
@@ -216,6 +218,17 @@ ServeV72Options parse_serve_v72_options(const std::vector<std::string>& args) {
             opt.uma_lambda = std::stof(need());
         } else if (a == "--utility-mode") {
             opt.utility_mode = v72_utility_mode_from_name(need());
+        } else if (a == "--rules") {
+            const std::string& rv = need();
+            if (rv == "tenhou" || rv == "tenhou_houou") {
+                opt.rules = mahcu::RuleConfig::tenhou_houou();
+            } else if (rv == "majsoul" || rv == "majsoul_throne") {
+                opt.rules = mahcu::RuleConfig::majsoul_throne();
+            } else if (rv == "mleague") {
+                opt.rules = mahcu::RuleConfig::mleague();
+            } else {
+                throw std::invalid_argument("mjai-serve-v72: unknown --rules preset " + rv);
+            }
         } else if (a == "--dist-q-rank4") {
             opt.dist_q_rank4 = true;
         } else if (a == "--privq-fact-a" || a == "--privq-factorization-a") {
@@ -810,7 +823,8 @@ struct R0AgariCertOutcome {
 
 R0AgariCertOutcome evaluate_agari_cert(
     const mahcu::State& root_state,
-    const mahcu::Tables& tables_view
+    const mahcu::Tables& tables_view,
+    const mahcu::RuleConfig& rules = mahcu::RuleConfig::tenhou_houou()
 ) noexcept {
     R0AgariCertOutcome out{};
     const bool can_tsumo = (root_state.legal_action_mask[mahcu::kActionTsumo] != 0U);
@@ -821,6 +835,7 @@ R0AgariCertOutcome evaluate_agari_cert(
     V72OorasuState oo{};
     float rows4[4]{};
     float cols37[37]{};
+    const ScopedActiveAgariRuleConfig rc_guard(rules);
     v72_extract_public_search_state(root_state, tables_view, oo, rows4, cols37);
     if (can_tsumo && oo.tsumo_cert == static_cast<std::uint8_t>(AgariCert::CertTop)) {
         out.forced_action = mahcu::kActionTsumo;
@@ -852,12 +867,18 @@ public:
     Rung0Runner(Rung0Runner&&) = delete;
     Rung0Runner& operator=(Rung0Runner&&) = delete;
 
-    void init(const V72ModelConfig& acfg, const mahcu::TableSet& tables) {
+    void init(
+        const V72ModelConfig& acfg,
+        const mahcu::TableSet& tables,
+        const mahcu::RuleConfig& rules = mahcu::RuleConfig::tenhou_houou()
+    ) {
         free_all();
         try {
             tables_view_ = tables.view;
+            rules_ = rules;
             mahcu::EngineConfig ecfg{};
             ecfg.fused_riichi = true;
+            ecfg.rules = rules;
             batch_ = std::make_unique<mahcu::CudaBatch>(tables.view, ecfg, 1, 72701ULL, false);
             ws_.allocate(acfg, 1, kR0MaxAct, true);
             ck_cuda(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "mjai r0 stream");
@@ -876,6 +897,9 @@ public:
     }
 
     void free_all() noexcept {
+        if (stream_ != nullptr) {
+            (void)cudaStreamSynchronize(stream_);
+        }
         ws_.free_all();
         batch_.reset();
         free_dev(d_tok71_);
@@ -898,11 +922,40 @@ public:
         bool enable_agari_certified
     ) {
         const R0AgariCertOutcome cert = enable_agari_certified
-            ? evaluate_agari_cert(root_state, tables_view_)
+            ? evaluate_agari_cert(root_state, tables_view_, rules_)
             : R0AgariCertOutcome{};
         if (cert.forced_action >= 0) {
             return cert.forced_action;
         }
+        // Declare all host DMA staging buffers BEFORE the RAII stream-sync guard so exception
+        // unwinding synchronizes stream_ before any stack buffer goes out of scope (zero async
+        // UAF!).
+        std::array<std::int8_t, static_cast<std::size_t>(kR0MaxAct) * 16U> h_desc_d{};
+        std::array<std::int8_t, static_cast<std::size_t>(kR0MaxAct) * 16U> h_desc_c{};
+        std::array<float, static_cast<std::size_t>(kR0MaxAct)> h_logits{};
+        std::int32_t h_evl = 0;
+        std::uint8_t lc_u8 = 1U;
+        std::int32_t evlen = 0;
+
+        struct ScopedR0StreamSync {
+            cudaStream_t s = nullptr;
+            bool active = true;
+
+            ScopedR0StreamSync(cudaStream_t st_in, bool act_in) noexcept
+                : s(st_in), active(act_in) {}
+
+            ~ScopedR0StreamSync() noexcept {
+                if (active && s != nullptr) {
+                    (void)cudaStreamSynchronize(s);
+                }
+            }
+
+            ScopedR0StreamSync(const ScopedR0StreamSync&) = delete;
+            ScopedR0StreamSync& operator=(const ScopedR0StreamSync&) = delete;
+            ScopedR0StreamSync(ScopedR0StreamSync&&) = delete;
+            ScopedR0StreamSync& operator=(ScopedR0StreamSync&&) = delete;
+        } stream_sync_guard{stream_, true};
+
         batch_->upload_state_broadcast_async(root_state, 1, stream_);
         mahcu::PacketV72DenseViews pv{};
         pv.tok_v71_bf16 = d_tok71_;
@@ -912,8 +965,6 @@ public:
         pv.event_lens = actor.cfg.enable_event_gru ? d_evl_ : nullptr;
         batch_->encode_packet_v72_dense_async(pv, stream_);
 
-        std::array<std::int8_t, static_cast<std::size_t>(kR0MaxAct) * 16U> h_desc_d{};
-        std::int32_t h_evl = 0;
         ck_cuda(
             cudaMemcpyAsync(
                 h_desc_d.data(),
@@ -932,7 +983,6 @@ public:
         }
         ck_cuda(cudaStreamSynchronize(stream_), "mjai r0 enc sync");
 
-        std::array<std::int8_t, static_cast<std::size_t>(kR0MaxAct) * 16U> h_desc_c{};
         int num_act = 0;
         for (int a = 0; a < kR0MaxAct; ++a) {
             const std::size_t src = static_cast<std::size_t>(a) * 16U;
@@ -943,8 +993,8 @@ public:
             }
         }
         num_act = std::max(1, num_act);
-        const auto lc_u8 = static_cast<std::uint8_t>(num_act);
-        const std::int32_t evlen = std::clamp(h_evl, 0, kV72MaxEvents);
+        lc_u8 = static_cast<std::uint8_t>(num_act);
+        evlen = std::clamp(h_evl, 0, kV72MaxEvents);
         ck_cuda(
             cudaMemcpyAsync(
                 d_desc_c_,
@@ -984,7 +1034,6 @@ public:
             throw std::runtime_error("mjai-serve-v72: null Rung-0 action logits");
         }
 
-        std::array<float, static_cast<std::size_t>(kR0MaxAct)> h_logits{};
         ck_cuda(
             cudaMemcpyAsync(
                 h_logits.data(),
@@ -996,6 +1045,7 @@ public:
             "mjai r0 logits d2h"
         );
         ck_cuda(cudaStreamSynchronize(stream_), "mjai r0 fwd sync");
+        stream_sync_guard.active = false;
         int best_i = -1;
         float best_v = -std::numeric_limits<float>::infinity();
         for (int idx = 0; idx < num_act; ++idx) {
@@ -1017,6 +1067,7 @@ public:
 
 private:
     mahcu::Tables tables_view_{};
+    mahcu::RuleConfig rules_{};
     std::unique_ptr<mahcu::CudaBatch> batch_;
     V72ModelWorkspace ws_;
     cudaStream_t stream_ = nullptr;
@@ -1065,10 +1116,14 @@ public:
         acfg_ = v72_actor_config_from_name(opt_.arch);
         qcfg_ = v72_privq_config_from_names(opt_.privq_arch, opt_.arch);
         qcfg_.enable_dist_q_rank4 = opt_.dist_q_rank4;
-        const bool omit_fast_ataraxos = opt_.search_ataraxos_core && opt_.fast_ckpt.empty();
+        // Alias fcfg_ to acfg_ whenever --fast is omitted on Rung 1..3 (so --search-bayes-reweight
+        // can evaluate opponent likelihoods with `actor` instead of silently skipping!) or under
+        // --search-ataraxos-core.
+        const bool omit_fast_use_actor =
+            (opt_.search_rung < 4 || opt_.search_ataraxos_core) && opt_.fast_ckpt.empty();
         const bool same_fast_ckpt = !opt_.fast_ckpt.empty() && opt_.fast_ckpt == opt_.cand_ckpt;
         const bool alias_fast_to_actor =
-            omit_fast_ataraxos || (same_fast_ckpt && opt_.fast_ckpt != "__synthetic__");
+            omit_fast_use_actor || (same_fast_ckpt && opt_.fast_ckpt != "__synthetic__");
         fcfg_ = alias_fast_to_actor
             ? acfg_
             : v72_fast_config_from_names(opt_.fast_arch, acfg_, same_fast_ckpt);
@@ -1122,7 +1177,7 @@ public:
 
         use_r0_fast_ = (opt_.search_rung <= 0) && opt_.override_log_path.empty();
         if (use_r0_fast_) {
-            r0_.init(acfg_, tables_);
+            r0_.init(acfg_, tables_, opt_.rules);
         } else {
             const int init_max_worlds = std::max(
                 {1,
@@ -1163,6 +1218,7 @@ public:
     MjaiV72Server& operator=(MjaiV72Server&&) = delete;
 
     bool handle_line(std::string_view line) {
+        const ScopedActiveAgariRuleConfig rc_guard(opt_.rules);
         JsonCursor c{line, 0U};
         std::string op;
         std::uint32_t slot = kUnsetSlot;
@@ -1389,13 +1445,19 @@ private:
             if (lc == 0U) {
                 throw std::runtime_error("mjai-serve-v72: zero legal actions");
             }
+            // Observe public state & Pon history BEFORE the lc > 1 early return so forced
+            // single-legal-action turns never miss a Pon -> Kakan transition in slot_pon_hist_.
+            H3MjaiPublicState pub{};
+            const bool have_pub =
+                (h3_mjai_session_public_state(session_, st.slot, &pub) == 0 && pub.valid != 0U);
+            if (have_pub) {
+                slot_pon_hist_[st.slot].observe_pub(pub);
+            }
             std::uint8_t aid = aid_buf_[0];
             if (lc > 1U) {
-                H3MjaiPublicState pub{};
-                if (h3_mjai_session_public_state(session_, st.slot, &pub) != 0 || pub.valid == 0U) {
+                if (!have_pub) {
                     throw std::runtime_error("mjai-serve-v72: public_state unavailable");
                 }
-                slot_pon_hist_[st.slot].observe_pub(pub);
                 const mahcu::State mst =
                     mahcu_state_from_mjai_public_v72(pub, tables_.view, &slot_pon_hist_[st.slot]);
                 int best_mahcu_action = 0;

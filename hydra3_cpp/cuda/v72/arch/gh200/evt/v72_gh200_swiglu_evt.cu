@@ -382,6 +382,7 @@ template <class Gemm>
             stream,
             use_pdl
         );
+        launch_cfg.launch_config.attrs = launch_cfg.launch_attribute;
         const cudaError_t err = cudaLaunchKernelExC(&launch_cfg.launch_config, kptr, kparams);
         if (err != cudaSuccess) {
             (void)cudaGetLastError();

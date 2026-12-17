@@ -510,7 +510,7 @@ __global__ void __launch_bounds__(256, 4) v72_bce_logits_loss_bwd_kernel(
     float loss_acc = 0.0F;
     for (int idx = tid; idx < cfg.numel; idx += kBlockThreads) {
         const float y = targets[idx];
-        if (y < 0.0F || active_cnt <= 0) {
+        if (!(y >= 0.0F) || active_cnt <= 0) {
             d_logits_out[idx] = 0.0F;
             continue;
         }
@@ -535,13 +535,46 @@ __global__ void __launch_bounds__(256, 4) v72_cand_mse_loss_bwd_kernel(
     float* d_q_pred_out,
     float* d_loss_sum_out
 ) {
-    const float scale = cfg.loss_weight / static_cast<float>(cfg.total_cands);
-    const int stride = static_cast<int>(gridDim.x) * 256;
+    // Single-CTA 2-pass exact active-mask normalization (matching v72_rank4_ce_loss_bwd_kernel
+    // and preventing masked-slot NaN leaks by skipping q_target reads where !(m > 0.0F)).
+    constexpr int kBlockThreads = 256;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    float local_active = 0.0F;
+    if (mask_opt != nullptr) {
+        for (int idx = tid; idx < cfg.total_cands; idx += kBlockThreads) {
+            const float m = mask_opt[idx];
+            if (m > 0.0F) {
+                local_active += m;
+            }
+        }
+    } else if (tid == 0) {
+        local_active = static_cast<float>(cfg.total_cands);
+    }
+    __shared__ float s_active[8];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_active += __shfl_down_sync(kFullMask, local_active, off);
+    }
+    if ((tid & 31) == 0) {
+        s_active[tid >> 5] = local_active;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        s_active[0] = s_active[0] + s_active[1] + s_active[2] + s_active[3] + s_active[4] +
+            s_active[5] + s_active[6] + s_active[7];
+    }
+    __syncthreads();
+
+    const float active_sum = s_active[0];
+    const float scale = (active_sum > 0.0F) ? (cfg.loss_weight / fmaxf(active_sum, 1.0F)) : 0.0F;
     float loss_acc = 0.0F;
-    for (int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-         idx < cfg.total_cands;
-         idx += stride) {
+    for (int idx = tid; idx < cfg.total_cands; idx += kBlockThreads) {
         const float m = (mask_opt != nullptr) ? mask_opt[idx] : 1.0F;
+        if (!(m > 0.0F) || !(active_sum > 0.0F)) {
+            d_q_pred_out[idx] = 0.0F;
+            continue;
+        }
         const float diff = q_pred[idx] - q_target[idx];
         d_q_pred_out[idx] = m * diff * scale;
         if (d_loss_sum_out != nullptr) {
@@ -672,9 +705,7 @@ void launch_v72_cand_mse_loss_bwd(
     if (cfg.total_cands <= 0) {
         return;
     }
-    const unsigned int need = static_cast<unsigned int>((cfg.total_cands + 255) / 256);
-    const unsigned int blocks = (need < 528U) ? need : 528U;
-    v72_cand_mse_loss_bwd_kernel<<<blocks, 256U, 0U, stream>>>(
+    v72_cand_mse_loss_bwd_kernel<<<1U, 256U, 0U, stream>>>(
         cfg,
         q_pred_f32,
         q_target_f32,

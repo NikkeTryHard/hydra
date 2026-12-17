@@ -1,0 +1,3043 @@
+"""Unified Double-Buffered Ping/Pong Canonical 8,192g TPU External Evaluator (ADR-V72-054).
+
+Supports all 4 canonical opponents natively on TPU v6e-1 with zero local RTX 5070 dependency:
+  - `mortal0308` (FP32 default, or TF32/BF16) via `hydra3_tpu.ext.mortal_net`
+  - `epsilon760` (TF32 default, or FP32/BF16) via `hydra3_tpu.ext.epsilon_net`
+  - `v71`        (Hydra 7.1.1 BF16 default, or TF32/FP32) via `hydra3_tpu.ext.hydra711_net`
+  - `v72`        (Hydra 7.2 BF16 Pallas Tier-2) via `hydra3_tpu.model` / `eval_tpu`
+
+Provides:
+  - Exact 1:1 CUDA statistical certification (`v72_eval_stats.cpp` + `v72_eval_stats_aivat.cpp`):
+    K=8 cross-fitted simplex-preserving zero-intercept 20-ch AIVAT ridge with Sherman-Morrison
+    LOO-PRESS, exact Student-t 95% CIs, Welch-Satterthwaite bidirectional df, Anytime-Valid
+    AsympCS 95% bounds, Delta-Method Stable Dan SEs, Hotelling T^2 omnibus zero-bias guard,
+    Hausman drift z, pure 1v3 `combat` + `combat_3v1` + `combat_all`, and 100% ClearML-compatible
+    JSON output (`scripts/v72_clearml_eval_log.py` / `v7/v7.2/infra/clearml_v72_tailer.py`).
+  - Double-buffered 2-cohort CPU||TPU ping-pong engine overlapping multi-threaded C++ host
+    step/obs/SP encoding (`ThreadPoolExecutor(max_workers=1)`) with async TPU JIT execution.
+  - Fixed static `B_nn` buckets (`128 / 256 / 512 / 576|640 / 1024`) for zero XLA recompiles.
+  - Optional steady-state XProf capture (`profile_xprof_dir`).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import gc
+import importlib
+import inspect
+import json
+import math
+import os
+import threading
+import time
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ..config import KernelBackend, V72ModelConfig, detect_tpu_kernel_config
+from ..eval_tpu import (
+    EvalInferParams,
+    eval_infer_params_to_dict,
+    pack_eval_infer_params,
+)
+from ..kernels.dispatch import make_kernel_ops
+from ..model import ParamsDict, forward_model
+from ..safetensors_io import init_model_params, load_safetensors_params
+from .hydra711_net import (
+    V71_ACTION_WIDTH,
+    V71_MAX_LEGAL_CANDS,
+    V71_SEQ_LEN,
+    V71_TOKEN_WIDTH,
+    Hydra711Params,
+    hydra711_forward_batch,
+    load_hydra711_params,
+    pack_hydra711_params,
+)
+from .hydra711_rollout_vmem import (
+    V711_DEPTH,
+    V711_FF,
+    V711_WIDTH,
+    Hydra711ScorerVmemWeights,
+    Hydra711VmemWeights,
+    pack_hydra711_scorer_vmem_weights,
+    pack_hydra711_vmem_weights,
+)
+from .mortal_net import (
+    MORTAL_ACT_SPACE,
+    MORTAL_IN_CH,
+    MORTAL_PACKED_BIN_WORDS,
+    MORTAL_PACKED_CONT_CH,
+    MORTAL_SEQ_LEN,
+)
+
+# Exact constants matching hydra3_cpp/src/v72_eval_stats_internal.hpp
+AIVAT_CHANNELS: int = 20
+AIVAT_MIN_QUADS_PER_DIR: int = 64
+K_Z95: float = 1.9599639845400542
+K_HOTELLING_BIAS_FAIL_P: float = 1.0e-4
+K_PL_NORM_W: np.ndarray = np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float64)
+K_PL_RAW_W: np.ndarray = np.array([0.75, 5.0 / 12.0, -1.0 / 12.0, -13.0 / 12.0], dtype=np.float64)
+K_MR_W: np.ndarray = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+K_PT7D_W: np.ndarray = np.array([90.0, 45.0, 0.0, -135.0], dtype=np.float64)
+K_PT9D_W: np.ndarray = np.array([90.0, 45.0, 0.0, -165.0], dtype=np.float64)
+K_RIDGE_GAMMAS: tuple[float, ...] = (
+    0.003,
+    0.01,
+    0.03,
+    0.1,
+    0.3,
+    1.0,
+    3.0,
+    10.0,
+    30.0,
+    100.0,
+)
+K_EVAL_COMBAT_SLOTS: int = 15
+
+VALID_OPP_TYPES: frozenset[str] = frozenset({"mortal0308", "epsilon760", "v71", "v72"})
+
+
+@runtime_checkable
+class ExtEvalPool(Protocol):
+    """Exact nanobind C++ host pool contract to wire in `hydra3_tpu/cpp/mahcu_tpu_nb.cpp`.
+
+    All `step_and_prepare_*` and `prepare_cohort_initial` methods MUST release the Python GIL
+    while running multi-threaded C++ MahCu stepping, AIVAT accumulation, combat telemetry,
+    continuous refill, and opponent-specific feature/SP encoding on the specified `cohort` slab.
+    Because cohorts 0 and 1 own strictly disjoint C++ state/output slabs, the background host
+    thread safely processes Cohort B while TPU executes JAX JIT inference on Cohort A.
+    """
+
+    @property
+    def batch_per_cohort(self) -> int: ...
+
+    @property
+    def num_cohorts(self) -> int: ...
+
+    def reset_ext_eval(
+        self,
+        seed: int,
+        total_games: int,
+        bidirectional: bool = True,
+        indep_dir_seeds: bool = True,
+        use_aivat: bool = True,
+        opp_type: str = "mortal0308",
+    ) -> None: ...
+
+    def prepare_cohort_initial(
+        self,
+        cohort: int,
+        b_hero_buckets: Sequence[int],
+        b_opp_buckets: Sequence[int],
+    ) -> dict[str, Any]: ...
+
+    def check_mortal_pass2(
+        self,
+        cohort: int,
+        opp_act46_p1: np.ndarray,
+        b_p2_buckets: Sequence[int],
+    ) -> dict[str, Any]: ...
+
+    def step_and_prepare_mortal(
+        self,
+        cohort: int,
+        hero_cand_idx: np.ndarray | None,
+        opp_act46_p1: np.ndarray | None,
+        opp_act46_p2: np.ndarray | None,
+        b_hero_buckets: Sequence[int],
+        b_opp_buckets: Sequence[int],
+    ) -> dict[str, Any]: ...
+
+    def step_and_prepare_epsilon(
+        self,
+        cohort: int,
+        hero_cand_idx: np.ndarray | None,
+        opp_cand_idx: np.ndarray | None,
+        b_hero_buckets: Sequence[int],
+        b_opp_buckets: Sequence[int],
+    ) -> dict[str, Any]: ...
+
+    def step_and_prepare_v71(
+        self,
+        cohort: int,
+        hero_cand_idx: np.ndarray | None,
+        opp_cand_idx: np.ndarray | None,
+        b_hero_buckets: Sequence[int],
+        b_opp_buckets: Sequence[int],
+    ) -> dict[str, Any]: ...
+
+    def step_and_prepare_v72(
+        self,
+        cohort: int,
+        hero_cand_idx: np.ndarray | None,
+        opp_cand_idx: np.ndarray | None,
+        b_hero_buckets: Sequence[int],
+        b_opp_buckets: Sequence[int],
+    ) -> dict[str, Any]: ...
+
+    def get_finished_quad_aivat_and_combat(self) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True)
+class ExtEvalConfig:
+    """Configuration for canonical TPU external evaluation matching CUDA `V72EvalConfig`."""
+
+    cand_ckpt: str
+    opp_type: str
+    opp_ckpt: str
+    cand_arch: str = "14m"
+    cand_type: str = "v72"
+    cand_prec: str = "bf16"
+    opp_arch: str = "14m"
+    opp_prec: str = "auto"
+    opp_fp32: bool = False
+    tables_dir: str = "mahcu/assets"
+    games: int = 8192
+    cohort_batch: int = 1024
+    nn_buckets: tuple[int, ...] = ()
+    p2_buckets: tuple[int, ...] = (32, 128)
+    seed: int = 91000
+    bidirectional: bool = True
+    indep_dir_seeds: bool = True
+    use_aivat: bool = True
+    uma_lambda: float = 8.5
+    utility_mode: str = "arena"
+    kernel_backend: KernelBackend = "tier2"
+    num_threads: int = 0
+    max_ticks: int = 16384
+    json_out: str = ""
+    profile_xprof_dir: str = ""
+    profile_xprof_start_tick: int = 20
+    profile_xprof_ticks: int = 40
+    cand_temp: float = 0.0
+    opp_temp: float = 0.0
+    warmup_on_cpu: bool = False
+
+    def resolve_opp_prec(self) -> tuple[str, bool]:
+        """Resolve `(opp_prec_str, opp_fp32_bool)` matching CUDA `v72_eval.cu` defaults.
+
+        Defaults:
+          - `mortal0308`: `"fp32"` (strictly certified FP32 unless explicitly overridden)
+          - `epsilon760`: `"tf32"` (99.7% FP32 parity at ~3.7x faster GEMM)
+          - `v71` / `v72`: `"bf16"` (native BF16 MXU)
+        """
+        ot = str(self.opp_type).strip().lower()
+        p = str(self.opp_prec).strip().lower() or "auto"
+        if self.opp_fp32 and p == "auto":
+            return "fp32", True
+        if p == "auto":
+            if ot == "mortal0308":
+                return "fp32", True
+            if ot == "epsilon760":
+                return "tf32", False
+            return "bf16", False
+        if p not in ("fp32", "tf32", "bf16"):
+            raise ValueError(f"Unsupported opp_prec={self.opp_prec!r} for opp_type={ot!r}")
+        return p, (p == "fp32" or bool(self.opp_fp32))
+
+    def resolve_buckets(self, cohort_batch: int | None = None) -> tuple[int, ...]:
+        """Return ascending static `B_nn` capacities guaranteeing zero mid-eval XLA recompiles."""
+        b_c = int(cohort_batch if cohort_batch is not None else self.cohort_batch)
+        if self.nn_buckets:
+            raw = sorted({int(x) for x in self.nn_buckets if int(x) > 0})
+            if raw[-1] < b_c:
+                raw.append(b_c)
+            return tuple(raw)
+        return default_nn_buckets(b_c, self.opp_type)
+
+
+def default_nn_buckets(cohort_batch: int, opp_type: str = "") -> tuple[int, ...]:
+    """Static `B_nn` buckets covering `[1, cohort_batch]` with zero 513->1024 padding cliff."""
+    b = max(1, int(cohort_batch))
+    ot = str(opp_type).strip().lower()
+    if b >= 1024:
+        mid = 640 if ot == "mortal0308" else 576
+        base = [128, 256, 512, mid, 1024]
+        if b > 1024:
+            base.append(b)
+        return tuple(base)
+    if b >= 512:
+        if b == 512:
+            return (128, 256, 512)
+        mid = 640 if ot == "mortal0308" else 576
+        if b > mid:
+            return (128, 256, 512, mid, b)
+        return (128, 256, 512, b)
+    if b >= 256:
+        return (64, 128, 256) if b == 256 else (128, 256, b)
+    return (b,)
+
+
+@dataclass
+class QuadEvalRecord:
+    """One 4-seat duplicate-deal CRN quad observation (`v72_eval_stats.hpp:27-31`)."""
+
+    p: np.ndarray  # float64[4] finish rates (sum == 1.0)
+    mean_score: float = 25000.0
+    cv: np.ndarray = field(default_factory=lambda: np.zeros(AIVAT_CHANNELS, dtype=np.float64))
+
+
+@dataclass
+class EvalAivatFitDiag:
+    """Out-of-fold AIVAT ridge diagnostics (`v72_eval.hpp:71-74`)."""
+
+    oof_r2: float = 0.0
+    best_lambda: float = -1.0
+
+
+@dataclass
+class EvalCombatCounts:
+    """15 exact kyoku/hanchan combat & Oorasu counters (`v72_eval.hpp:76-92`)."""
+
+    kyokus: int = 0
+    wins: int = 0
+    tsumos: int = 0
+    dealins: int = 0
+    riichis: int = 0
+    calls: int = 0
+    dama_wins: int = 0
+    win_pts_sum: int = 0
+    dealin_pts_sum: int = 0
+    oorasu_4th_wins: int = 0
+    cert_bottom_wins: int = 0
+    s1_2nd_count: int = 0
+    s1_2nd_to_4th_count: int = 0
+    s4_4th_count: int = 0
+    s4_4th_escape_count: int = 0
+
+    @classmethod
+    def from_array(cls, raw: Sequence[int] | np.ndarray | None) -> EvalCombatCounts:
+        if raw is None:
+            return cls()
+        arr = [int(x) for x in raw]
+        if len(arr) < K_EVAL_COMBAT_SLOTS:
+            arr.extend([0] * (K_EVAL_COMBAT_SLOTS - len(arr)))
+        return cls(
+            kyokus=arr[0],
+            wins=arr[1],
+            tsumos=arr[2],
+            dealins=arr[3],
+            riichis=arr[4],
+            calls=arr[5],
+            dama_wins=arr[6],
+            win_pts_sum=arr[7],
+            dealin_pts_sum=arr[8],
+            oorasu_4th_wins=arr[9],
+            cert_bottom_wins=arr[10],
+            s1_2nd_count=arr[11],
+            s1_2nd_to_4th_count=arr[12],
+            s4_4th_count=arr[13],
+            s4_4th_escape_count=arr[14],
+        )
+
+    def __add__(self, other: EvalCombatCounts) -> EvalCombatCounts:
+        return EvalCombatCounts(
+            kyokus=self.kyokus + other.kyokus,
+            wins=self.wins + other.wins,
+            tsumos=self.tsumos + other.tsumos,
+            dealins=self.dealins + other.dealins,
+            riichis=self.riichis + other.riichis,
+            calls=self.calls + other.calls,
+            dama_wins=self.dama_wins + other.dama_wins,
+            win_pts_sum=self.win_pts_sum + other.win_pts_sum,
+            dealin_pts_sum=self.dealin_pts_sum + other.dealin_pts_sum,
+            oorasu_4th_wins=self.oorasu_4th_wins + other.oorasu_4th_wins,
+            cert_bottom_wins=self.cert_bottom_wins + other.cert_bottom_wins,
+            s1_2nd_count=self.s1_2nd_count + other.s1_2nd_count,
+            s1_2nd_to_4th_count=self.s1_2nd_to_4th_count + other.s1_2nd_to_4th_count,
+            s4_4th_count=self.s4_4th_count + other.s4_4th_count,
+            s4_4th_escape_count=self.s4_4th_escape_count + other.s4_4th_escape_count,
+        )
+
+
+def combat_counts_to_dict(c: EvalCombatCounts) -> dict[str, Any]:
+    """Convert `EvalCombatCounts` to exact CUDA `write_eval_json` `combat` dictionary."""
+
+    def _div(num: int, den: int) -> float:
+        return (float(num) / float(den)) if den > 0 else 0.0
+
+    riichi_r = _div(c.riichis, c.kyokus)
+    call_r = _div(c.calls, c.kyokus)
+    return {
+        "rate_basis": "per_kyoku",
+        "kyokus": int(c.kyokus),
+        "wins": int(c.wins),
+        "tsumos": int(c.tsumos),
+        "dealins": int(c.dealins),
+        "riichis": int(c.riichis),
+        "calls": int(c.calls),
+        "dama_wins": int(c.dama_wins),
+        "oorasu_4th_wins": int(c.oorasu_4th_wins),
+        "cert_bottom_wins": int(c.cert_bottom_wins),
+        "s1_2nd_count": int(c.s1_2nd_count),
+        "s1_2nd_to_4th_count": int(c.s1_2nd_to_4th_count),
+        "s4_4th_count": int(c.s4_4th_count),
+        "s4_4th_escape_count": int(c.s4_4th_escape_count),
+        "win_rate": _div(c.wins, c.kyokus),
+        "tsumo_rate": _div(c.tsumos, c.kyokus),
+        "dealin_rate": _div(c.dealins, c.kyokus),
+        "riichi_rate": riichi_r,
+        "riichi_per_kyoku": riichi_r,
+        "call_rate": call_r,
+        "fuuro_per_kyoku": call_r,
+        "dama_rate": _div(c.dama_wins, c.wins),
+        "avg_win_pts": _div(c.win_pts_sum, c.wins),
+        "avg_dealin_pts": _div(c.dealin_pts_sum, c.dealins),
+        "cert_bottom_win_share": _div(c.cert_bottom_wins, c.oorasu_4th_wins),
+        "s1_2nd_to_4th_rate": _div(c.s1_2nd_to_4th_count, c.s1_2nd_count),
+        "s4_4th_escape_rate": _div(c.s4_4th_escape_count, c.s4_4th_count),
+    }
+
+
+@dataclass
+class EvalMetricsBlock:
+    """Exact mirror of `hydra3::v72::EvalMetricsBlock` (`v72_eval_stats.hpp:33-91`)."""
+
+    quads_completed: int = 0
+    games_completed: int = 0
+    mean_rank: float = 2.5
+    mean_rank_se: float = 0.0
+    mean_pt: float = 0.0
+    mean_pt_se: float = 0.0
+    pt_7d: float = 0.0
+    pt_7d_se: float = 0.0
+    pt_9d: float = -7.5
+    pt_9d_rel: float = 0.0
+    pt_9d_se: float = 0.0
+    stable_dan_houou: float = 7.0
+    stable_dan_houou_se: float = 0.0
+    stable_dan_tokujou: float = 5.0
+    stable_dan_tokujou_se: float = 0.0
+    arena_pl_norm: float = 0.1
+    arena_pl_norm_se: float = 0.0
+    arena_pl_raw: float = 0.0
+    arena_pl_raw_se: float = 0.0
+    mean_score: float = 25000.0
+    rank_rates: list[float] = field(default_factory=lambda: [0.25, 0.25, 0.25, 0.25])
+
+    arena_pl_raw_ci95_lo: float = 0.0
+    arena_pl_raw_ci95_hi: float = 0.0
+    arena_pl120_cs95_lo: float = 0.0
+    arena_pl120_cs95_hi: float = 0.0
+    arena_pl_raw_p05: float = 0.0
+    arena_pl_raw_p95: float = 0.0
+    pt_7d_ci95_lo: float = 0.0
+    pt_7d_ci95_hi: float = 0.0
+    pt_7d_p05: float = 0.0
+    pt_7d_p95: float = 0.0
+    pt_9d_rel_ci95_lo: float = 0.0
+    pt_9d_rel_ci95_hi: float = 0.0
+    mean_rank_ci95_lo: float = 2.5
+    mean_rank_ci95_hi: float = 2.5
+    mean_rank_p05: float = 2.5
+    mean_rank_p95: float = 2.5
+
+    aivat_applied: bool = False
+    aivat_k_folds: int = 0
+    aivat_active_channels: int = 0
+    aivat_worst_channel: int = -1
+    aivat_max_abs_z: float = 0.0
+    aivat_channel_z: list[float] = field(default_factory=lambda: [0.0] * AIVAT_CHANNELS)
+    aivat_hotelling_t2: float = 0.0
+    aivat_hotelling_p: float = 1.0
+    aivat_hausman_z: float = 0.0
+    aivat_vr_factor: float = 1.0
+    raw_mean_rank: float = 2.5
+    raw_mean_rank_se: float = 0.0
+    raw_pt_7d: float = 0.0
+    raw_pt_7d_se: float = 0.0
+    raw_arena_pl_raw: float = 0.0
+    raw_arena_pl_raw_se: float = 0.0
+
+    def to_json_dict(self, diag: EvalAivatFitDiag) -> dict[str, Any]:
+        return {
+            "games": int(self.games_completed),
+            "quads": int(self.quads_completed),
+            "mean_rank": float(self.mean_rank),
+            "mean_rank_se": float(self.mean_rank_se),
+            "pt_7d": float(self.pt_7d),
+            "pt_7d_se": float(self.pt_7d_se),
+            "pt_9d": float(self.pt_9d),
+            "pt_9d_rel": float(self.pt_9d_rel),
+            "pt_9d_se": float(self.pt_9d_se),
+            "stable_dan_houou": float(self.stable_dan_houou),
+            "stable_dan_houou_se": float(self.stable_dan_houou_se),
+            "stable_dan_tokujou": float(self.stable_dan_tokujou),
+            "stable_dan_tokujou_se": float(self.stable_dan_tokujou_se),
+            "arena_pl_norm": float(self.arena_pl_norm),
+            "arena_pl_norm_se": float(self.arena_pl_norm_se),
+            "arena_pl_raw": float(self.arena_pl_raw),
+            "arena_pl_raw_se": float(self.arena_pl_raw_se),
+            "arena_pl_raw_ci95_lo": float(self.arena_pl_raw_ci95_lo),
+            "arena_pl_raw_ci95_hi": float(self.arena_pl_raw_ci95_hi),
+            "arena_pl120_cs95_lo": float(self.arena_pl120_cs95_lo),
+            "arena_pl120_cs95_hi": float(self.arena_pl120_cs95_hi),
+            "arena_pl_raw_p05": float(self.arena_pl_raw_p05),
+            "arena_pl_raw_p95": float(self.arena_pl_raw_p95),
+            "pt_7d_ci95_lo": float(self.pt_7d_ci95_lo),
+            "pt_7d_ci95_hi": float(self.pt_7d_ci95_hi),
+            "pt_7d_p05": float(self.pt_7d_p05),
+            "pt_7d_p95": float(self.pt_7d_p95),
+            "pt_9d_rel_ci95_lo": float(self.pt_9d_rel_ci95_lo),
+            "pt_9d_rel_ci95_hi": float(self.pt_9d_rel_ci95_hi),
+            "mean_rank_ci95_lo": float(self.mean_rank_ci95_lo),
+            "mean_rank_ci95_hi": float(self.mean_rank_ci95_hi),
+            "mean_rank_p05": float(self.mean_rank_p05),
+            "mean_rank_p95": float(self.mean_rank_p95),
+            "mean_score": float(self.mean_score),
+            "rank_rates": [float(x) for x in self.rank_rates],
+            "aivat_applied": bool(self.aivat_applied),
+            "aivat_k_folds": int(self.aivat_k_folds),
+            "aivat_active_channels": int(self.aivat_active_channels),
+            "aivat_worst_channel": int(self.aivat_worst_channel),
+            "aivat_max_abs_z": float(self.aivat_max_abs_z),
+            "aivat_hotelling_t2": float(self.aivat_hotelling_t2),
+            "aivat_hotelling_p": float(self.aivat_hotelling_p),
+            "aivat_hausman_z": float(self.aivat_hausman_z),
+            "aivat_vr_factor": float(self.aivat_vr_factor),
+            "aivat_oof_r2": float(diag.oof_r2),
+            "aivat_best_lambda": float(diag.best_lambda),
+            "raw_mean_rank": float(self.raw_mean_rank),
+            "raw_mean_rank_se": float(self.raw_mean_rank_se),
+            "raw_pt_7d": float(self.raw_pt_7d),
+            "raw_pt_7d_se": float(self.raw_pt_7d_se),
+            "raw_arena_pl_raw": float(self.raw_arena_pl_raw),
+            "raw_arena_pl_raw_se": float(self.raw_arena_pl_raw_se),
+        }
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Modified Lentz continued fraction for `I_x(a, b)` (`v72_eval_stats_aivat.cpp:17-60`)."""
+    tiny = 1.0e-30
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < tiny:
+        d = tiny
+    d = 1.0 / d
+    h = d
+    for m in range(1, 201):
+        dm = float(m)
+        m2 = 2.0 * dm
+        aa = dm * (b - dm) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + dm) * (qab + dm) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + aa / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 3.0e-12:
+            break
+    return h
+
+
+def reg_incomplete_beta(x: float, a: float, b: float) -> float:
+    """Regularized incomplete beta `I_x(a, b)` accurate to `< 1e-11` (`v72_eval_stats_aivat.cpp`)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    log_bt = (
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    bt = math.exp(log_bt)
+    if x < (a + 1.0) / (a + b + 2.0):
+        val = bt * _betacf(a, b, x) / a
+    else:
+        val = 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+    return min(1.0, max(0.0, val))
+
+
+def student_t_two_sided_tail(t: float, df: float) -> float:
+    if t <= 0.0:
+        return 1.0
+    x = df / (df + t * t)
+    return reg_incomplete_beta(x, 0.5 * df, 0.5)
+
+
+def student_t_pdf(t: float, df: float) -> float:
+    log_c = math.lgamma(0.5 * (df + 1.0)) - math.lgamma(0.5 * df) - 0.5 * math.log(df * math.pi)
+    return math.exp(log_c - 0.5 * (df + 1.0) * math.log1p((t * t) / df))
+
+
+def student_t_crit95(df: float) -> float:
+    """Exact two-sided 95% Student-t critical value (`v72_eval_stats.cpp:271-319`)."""
+    if not (df > 0.0) or not math.isfinite(df) or df > 1.0e6:
+        return K_Z95
+    if abs(df - 1.0) < 1.0e-12:
+        return 12.706204736432095
+    lo = K_Z95
+    hi = 12.706205 if df >= 1.0 else 1000.0
+    while student_t_two_sided_tail(hi, df) > 0.05 and hi < 1.0e8:
+        hi *= 2.0
+    z = K_Z95
+    z2 = z * z
+    inv_df = 1.0 / df
+    g1 = (z2 + 1.0) * z * 0.25
+    g2 = ((5.0 * z2 + 16.0) * z2 + 3.0) * z / 96.0
+    g3 = (((3.0 * z2 + 19.0) * z2 + 17.0) * z2 - 15.0) * z / 384.0
+    t = z + inv_df * (g1 + inv_df * (g2 + inv_df * g3))
+    if math.isnan(t) or t <= lo or t >= hi:
+        t = 0.5 * (lo + hi)
+    for _ in range(24):
+        f = student_t_two_sided_tail(t, df) - 0.05
+        if abs(f) < 1.0e-12:
+            break
+        if f > 0.0:
+            lo = t
+        else:
+            hi = t
+        deriv = -2.0 * student_t_pdf(t, df)
+        next_t = 0.5 * (lo + hi)
+        if abs(deriv) > 1.0e-15:
+            cand = t - f / deriv
+            if lo < cand < hi:
+                next_t = cand
+        step = abs(next_t - t)
+        t = next_t
+        if step < 1.0e-11:
+            break
+    return t
+
+
+def asymp_cs95_multiplier(n_quads: float) -> float:
+    """Waudby-Smith et al. (2024) Robbins normal-mixture 95% AsympCS (`v72_eval_stats.cpp:321`)."""
+    if not (n_quads > 1.0) or not math.isfinite(n_quads):
+        return K_Z95
+    alpha = 0.05
+    q_opt = 256.0
+    neg2_log_a = -2.0 * math.log(alpha)
+    rho_sq = (neg2_log_a + math.log1p(neg2_log_a)) / q_opt
+    q_rho2 = n_quads * rho_sq
+    m_cs = math.sqrt(2.0 * (1.0 + 1.0 / q_rho2) * math.log(math.sqrt(q_rho2 + 1.0) / alpha))
+    return max(m_cs, student_t_crit95(n_quads - 1.0))
+
+
+def _quad_form_4(g: np.ndarray, cov: np.ndarray) -> float:
+    return max(0.0, float(g @ cov @ g))
+
+
+def _compute_mean_and_cov4(rates: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    nq = int(rates.shape[0])
+    if nq == 0:
+        return np.zeros(4, dtype=np.float64), np.zeros((4, 4), dtype=np.float64)
+    p_mean = np.mean(rates, axis=0)
+    if nq <= 1:
+        return p_mean, np.zeros((4, 4), dtype=np.float64)
+    diff = rates - p_mean[None, :]
+    cov_mean = (diff.T @ diff) / float((nq - 1) * nq)
+    return p_mean, cov_mean
+
+
+def _welch_df(
+    w: np.ndarray,
+    cov1: np.ndarray,
+    df1: float,
+    cov3: np.ndarray,
+    df3: float,
+) -> float:
+    v1 = _quad_form_4(w, cov1)
+    v3 = _quad_form_4(w, cov3)
+    denom = ((v1 * v1) / df1 if df1 > 0.0 else 0.0) + ((v3 * v3) / df3 if df3 > 0.0 else 0.0)
+    if denom <= 1.0e-30:
+        return max(1.0, df1 + df3)
+    s = v1 + v3
+    return max(1.0, (s * s) / denom)
+
+
+def _populate_metrics_from_mean_cov(
+    p_mean: np.ndarray,
+    cov_mean: np.ndarray,
+    df_pl: float,
+    df_7d: float,
+    df_9d: float,
+    df_mr: float,
+    n_quads_cs: float,
+    quantile_rates: np.ndarray,
+    mean_score: float,
+    uma_lambda: float,
+) -> EvalMetricsBlock:
+    out = EvalMetricsBlock()
+    nq = int(quantile_rates.shape[0])
+    out.quads_completed = nq
+    out.games_completed = nq * 4
+    out.mean_score = float(mean_score)
+    if nq == 0:
+        return out
+
+    out.rank_rates = [float(p_mean[i]) for i in range(4)]
+    pt_uma_w = np.array([90.0, 45.0, 0.0, -15.0 * float(uma_lambda)], dtype=np.float64)
+
+    out.mean_rank = float(K_MR_W @ p_mean)
+    out.mean_rank_se = math.sqrt(_quad_form_4(K_MR_W, cov_mean))
+    out.mean_pt = float(pt_uma_w @ p_mean)
+    out.mean_pt_se = math.sqrt(_quad_form_4(pt_uma_w, cov_mean))
+    out.pt_7d = float(K_PT7D_W @ p_mean)
+    out.pt_7d_se = math.sqrt(_quad_form_4(K_PT7D_W, cov_mean))
+    out.pt_9d = float(K_PT9D_W @ p_mean)
+    out.pt_9d_rel = out.pt_9d + 7.5
+    out.pt_9d_se = math.sqrt(_quad_form_4(K_PT9D_W, cov_mean))
+    out.arena_pl_norm = float(K_PL_NORM_W @ p_mean)
+    out.arena_pl_norm_se = math.sqrt(_quad_form_4(K_PL_NORM_W, cov_mean))
+    out.arena_pl_raw = float(K_PL_RAW_W @ p_mean)
+    out.arena_pl_raw_se = math.sqrt(_quad_form_4(K_PL_RAW_W, cov_mean))
+
+    t_pl = student_t_crit95(df_pl)
+    t_7d = student_t_crit95(df_7d)
+    t_9d = student_t_crit95(df_9d)
+    t_mr = student_t_crit95(df_mr)
+    out.arena_pl_raw_ci95_lo = out.arena_pl_raw - t_pl * out.arena_pl_raw_se
+    out.arena_pl_raw_ci95_hi = out.arena_pl_raw + t_pl * out.arena_pl_raw_se
+    m_cs = max(asymp_cs95_multiplier(n_quads_cs), t_pl)
+    out.arena_pl120_cs95_lo = 120.0 * (out.arena_pl_raw - m_cs * out.arena_pl_raw_se)
+    out.arena_pl120_cs95_hi = 120.0 * (out.arena_pl_raw + m_cs * out.arena_pl_raw_se)
+    out.pt_7d_ci95_lo = out.pt_7d - t_7d * out.pt_7d_se
+    out.pt_7d_ci95_hi = out.pt_7d + t_7d * out.pt_7d_se
+    out.pt_9d_rel_ci95_lo = out.pt_9d_rel - t_9d * out.pt_9d_se
+    out.pt_9d_rel_ci95_hi = out.pt_9d_rel + t_9d * out.pt_9d_se
+    out.mean_rank_ci95_lo = out.mean_rank - t_mr * out.mean_rank_se
+    out.mean_rank_ci95_hi = out.mean_rank + t_mr * out.mean_rank_se
+
+    def _quantiles(w: np.ndarray) -> tuple[float, float]:
+        vals = np.sort(quantile_rates @ w)
+        i05 = min(nq - 1, math.floor(0.05 * float(nq - 1)))
+        i95 = min(nq - 1, math.ceil(0.95 * float(nq - 1)))
+        return float(vals[i05]), float(vals[i95])
+
+    out.arena_pl_raw_p05, out.arena_pl_raw_p95 = _quantiles(K_PL_RAW_W)
+    out.pt_7d_p05, out.pt_7d_p95 = _quantiles(K_PT7D_W)
+    out.mean_rank_p05, out.mean_rank_p95 = _quantiles(K_MR_W)
+
+    if p_mean[3] > 1.0e-9:
+        inv_p4 = 1.0 / float(p_mean[3])
+        out.stable_dan_houou = (6.0 * float(p_mean[0]) + 3.0 * float(p_mean[1])) * inv_p4 - 2.0
+        gh = np.array(
+            [6.0 * inv_p4, 3.0 * inv_p4, 0.0, -(out.stable_dan_houou + 2.0) * inv_p4],
+            dtype=np.float64,
+        )
+        out.stable_dan_houou_se = math.sqrt(_quad_form_4(gh, cov_mean))
+
+        out.stable_dan_tokujou = (5.0 * float(p_mean[0]) + 2.0 * float(p_mean[1])) * inv_p4 - 2.0
+        gt = np.array(
+            [5.0 * inv_p4, 2.0 * inv_p4, 0.0, -(out.stable_dan_tokujou + 2.0) * inv_p4],
+            dtype=np.float64,
+        )
+        out.stable_dan_tokujou_se = math.sqrt(_quad_form_4(gt, cov_mean))
+    else:
+        out.stable_dan_houou = 0.0
+        out.stable_dan_houou_se = 0.0
+        out.stable_dan_tokujou = 0.0
+        out.stable_dan_tokujou_se = 0.0
+    return out
+
+
+def _compute_metrics_from_rates(
+    rates: np.ndarray,
+    mean_score: float,
+    uma_lambda: float,
+) -> EvalMetricsBlock:
+    p_mean, cov_mean = _compute_mean_and_cov4(rates)
+    nq = float(rates.shape[0])
+    df = max(0.0, nq - 1.0)
+    return _populate_metrics_from_mean_cov(
+        p_mean, cov_mean, df, df, df, df, nq, rates, mean_score, uma_lambda
+    )
+
+
+def _compute_pl_oof_ss(raw_rates: np.ndarray, adj_rates: np.ndarray) -> tuple[float, float]:
+    nq = min(int(raw_rates.shape[0]), int(adj_rates.shape[0]))
+    if nq < 2:
+        return 0.0, 0.0
+    raw_pl = raw_rates[:nq] @ K_PL_RAW_W
+    adj_pl = adj_rates[:nq] @ K_PL_RAW_W
+    raw_mean = float(np.mean(raw_pl))
+    sst = float(np.sum((raw_pl - raw_mean) ** 2))
+    sse = float(np.sum((adj_pl - raw_mean) ** 2))
+    return sst, sse
+
+
+def _compute_pl_delta_stats(adj_rates: np.ndarray, raw_rates: np.ndarray) -> tuple[float, float]:
+    nq = min(int(adj_rates.shape[0]), int(raw_rates.shape[0]))
+    if nq == 0:
+        return 0.0, 0.0
+    delta = (adj_rates[:nq] - raw_rates[:nq]) @ K_PL_RAW_W
+    mean_d = float(np.mean(delta))
+    if nq <= 1:
+        return mean_d, 0.0
+    var_mean = float(np.sum((delta - mean_d) ** 2)) / float((nq - 1) * nq)
+    return mean_d, var_mean
+
+
+def compute_zero_bias_diagnostics(cv_mat: np.ndarray, out: EvalMetricsBlock) -> None:
+    """Exact 20-ch zero-mean z-audit + Hotelling T^2 (`v72_eval_stats_aivat.cpp:334-442`)."""
+    nq = int(cv_mat.shape[0])
+    if nq < 4:
+        return
+    dn = float(nq)
+    act_cols: list[int] = []
+    means: list[float] = []
+    stds: list[float] = []
+    for c in range(AIVAT_CHANNELS):
+        col = cv_mat[:, c]
+        m = float(np.mean(col))
+        sd = float(np.sqrt(np.sum((col - m) ** 2) / (dn - 1.0)))
+        se = sd / math.sqrt(dn)
+        if sd > 1.0e-5 and se > 1.0e-7:
+            out.aivat_active_channels += 1
+            z = m / se
+            out.aivat_channel_z[c] = z
+            az = abs(z)
+            if az > out.aivat_max_abs_z:
+                out.aivat_max_abs_z = az
+                out.aivat_worst_channel = c
+            act_cols.append(c)
+            means.append(m)
+            stds.append(sd)
+
+    p = len(act_cols)
+    if p > 0 and nq >= p + 2:
+        m_arr = np.asarray(means, dtype=np.float64)
+        inv_sd = 1.0 / np.asarray(stds, dtype=np.float64)
+        z_mat = (cv_mat[:, act_cols] - m_arr[None, :]) * inv_sd[None, :]
+        corr = (z_mat.T @ z_mat) / (dn - 1.0)
+        corr[np.diag_indices(p)] += 1.0e-4
+        v = m_arr * inv_sd
+        try:
+            l_chol = np.linalg.cholesky(corr)
+            y = np.linalg.solve(l_chol, v)
+            w = np.linalg.solve(l_chol.T, y)
+            quad_v = float(v @ w)
+            t2 = max(0.0, dn * quad_v)
+            out.aivat_hotelling_t2 = t2
+            d1 = float(p)
+            d2 = dn - d1
+            f_stat = (d2 / (d1 * (dn - 1.0))) * t2
+            if f_stat > 0.0:
+                out.aivat_hotelling_p = reg_incomplete_beta(
+                    d2 / (d2 + d1 * f_stat), 0.5 * d2, 0.5 * d1
+                )
+            else:
+                out.aivat_hotelling_p = 1.0
+        except np.linalg.LinAlgError:
+            pass
+
+
+def _fit_fold_ridge_with_lambda(
+    p_mat: np.ndarray,
+    cv_mat: np.ndarray,
+    train_idx: np.ndarray,
+) -> tuple[float, list[int], np.ndarray, np.ndarray | None]:
+    """Exact Sherman-Morrison LOO-PRESS simplex-preserving ridge (`v72_eval_stats_aivat.cpp:165`)."""
+    n_tr = int(train_idx.size)
+    if n_tr < 8:
+        return -1.0, [], np.empty(0, dtype=np.float64), None
+
+    dn_tr = float(n_tr)
+    y_tr = p_mat[train_idx]  # [n_tr, 4]
+    cv_tr = cv_mat[train_idx]  # [n_tr, 20]
+    y_mean = np.mean(y_tr, axis=0)
+    yc = y_tr - y_mean[None, :]
+    y_pl = yc @ K_PL_RAW_W
+    sse_null = float(np.sum(y_pl * y_pl))
+
+    rms = np.sqrt(np.mean(cv_tr * cv_tr, axis=0))
+    active_cols = [c for c in range(AIVAT_CHANNELS) if float(rms[c]) > 1.0e-9]
+    k = len(active_cols)
+    if k == 0:
+        return -1.0, [], np.empty(0, dtype=np.float64), None
+
+    invs = 1.0 / rms[active_cols]
+    x_mat = cv_tr[:, active_cols] * invs[None, :]  # [n_tr, k]
+    xtx = x_mat.T @ x_mat  # [k, k]
+    xty = x_mat.T @ yc  # [k, 4]
+    eye_k = np.eye(k, dtype=np.float64)
+
+    best_lambda = -1.0
+    best_press = sse_null
+    for gamma in K_RIDGE_GAMMAS:
+        lam = gamma * dn_tr
+        a_mat = xtx + lam * eye_k
+        try:
+            l_chol = np.linalg.cholesky(a_mat)
+        except np.linalg.LinAlgError:
+            continue
+        # Solve (L L^T) b = xty and (L L^T) inv_a = I
+        b_work = np.linalg.solve(l_chol.T, np.linalg.solve(l_chol, xty))
+        b_pl = b_work @ K_PL_RAW_W
+        inv_l = np.linalg.solve(l_chol, eye_k)
+        inv_a = np.linalg.solve(l_chol.T, inv_l)
+
+        pred = x_mat @ b_pl
+        hii = np.sum((x_mat @ inv_a) * x_mat, axis=1)
+        denom = 1.0 - hii
+        if bool(np.any(denom <= 1.0e-3)):
+            continue
+        loo_err = (y_pl - pred) / denom
+        press = float(np.sum(loo_err * loo_err))
+        if press < best_press:
+            best_press = press
+            best_lambda = lam
+
+    if best_lambda < 0.0:
+        return -1.0, active_cols, invs, np.zeros((k, 4), dtype=np.float64)
+
+    a_best = xtx + best_lambda * eye_k
+    try:
+        l_best = np.linalg.cholesky(a_best)
+        beta = np.linalg.solve(l_best.T, np.linalg.solve(l_best, xty))
+    except np.linalg.LinAlgError:
+        return -1.0, active_cols, invs, None
+    return best_lambda, active_cols, invs, beta
+
+
+def summarize_eval_quads_with_diag(
+    p_mat: np.ndarray,
+    scores: np.ndarray,
+    cv_mat: np.ndarray,
+    *,
+    uma_lambda: float = 8.5,
+    use_aivat: bool = True,
+) -> tuple[EvalMetricsBlock, np.ndarray, EvalAivatFitDiag]:
+    """Exact 1:1 port of `hydra3::v72::summarize_eval_quads_with_diag` (`v72_eval_stats.cpp:337`)."""
+    p_arr = np.asarray(p_mat, dtype=np.float64).reshape(-1, 4)
+    sc_arr = np.asarray(scores, dtype=np.float64).reshape(-1)
+    cv_arr = np.asarray(cv_mat, dtype=np.float64).reshape(-1, AIVAT_CHANNELS)
+    nq = int(p_arr.shape[0])
+    diag = EvalAivatFitDiag()
+    if nq == 0:
+        return EvalMetricsBlock(), np.empty((0, 4), dtype=np.float64), diag
+
+    mean_score = float(np.mean(sc_arr)) if sc_arr.size > 0 else 25000.0
+    raw = _compute_metrics_from_rates(p_arr, mean_score, uma_lambda)
+    out = _compute_metrics_from_rates(p_arr, mean_score, uma_lambda)
+    out.raw_mean_rank = raw.mean_rank
+    out.raw_mean_rank_se = raw.mean_rank_se
+    out.raw_pt_7d = raw.pt_7d
+    out.raw_pt_7d_se = raw.pt_7d_se
+    out.raw_arena_pl_raw = raw.arena_pl_raw
+    out.raw_arena_pl_raw_se = raw.arena_pl_raw_se
+
+    if use_aivat:
+        compute_zero_bias_diagnostics(cv_arr, out)
+
+    if (not use_aivat) or (nq < AIVAT_MIN_QUADS_PER_DIR) or (out.aivat_active_channels == 0):
+        return out, p_arr.copy(), diag
+
+    if out.aivat_hotelling_p < K_HOTELLING_BIAS_FAIL_P:
+        return out, p_arr.copy(), diag
+
+    k_folds = 8 if nq >= 32 else (4 if nq >= 16 else 2)
+    adj_rates = p_arr.copy()
+    all_idx = np.arange(nq, dtype=np.int64)
+    lambda_sum = 0.0
+    lambda_cnt = 0
+    for f in range(k_folds):
+        train_idx = all_idx[(all_idx % k_folds) != f]
+        test_idx = all_idx[(all_idx % k_folds) == f]
+        fold_lam, cols, invs, beta = _fit_fold_ridge_with_lambda(p_arr, cv_arr, train_idx)
+        if beta is None:
+            return out, p_arr.copy(), diag
+        if fold_lam >= 0.0:
+            lambda_sum += fold_lam
+            lambda_cnt += 1
+        x_test = cv_arr[test_idx][:, cols] * invs[None, :]
+        adj_rates[test_idx] -= x_test @ beta
+
+    adj = _compute_metrics_from_rates(adj_rates, mean_score, uma_lambda)
+    adj.aivat_applied = True
+    adj.aivat_k_folds = k_folds
+    adj.aivat_active_channels = out.aivat_active_channels
+    adj.aivat_worst_channel = out.aivat_worst_channel
+    adj.aivat_max_abs_z = out.aivat_max_abs_z
+    adj.aivat_channel_z = list(out.aivat_channel_z)
+    adj.aivat_hotelling_t2 = out.aivat_hotelling_t2
+    adj.aivat_hotelling_p = out.aivat_hotelling_p
+
+    d_mean, d_var = _compute_pl_delta_stats(adj_rates, p_arr)
+    d_se = math.sqrt(max(0.0, d_var))
+    adj.aivat_hausman_z = (d_mean / d_se) if d_se > 1.0e-12 else 0.0
+
+    adj.raw_mean_rank = raw.mean_rank
+    adj.raw_mean_rank_se = raw.mean_rank_se
+    adj.raw_pt_7d = raw.pt_7d
+    adj.raw_pt_7d_se = raw.pt_7d_se
+    adj.raw_arena_pl_raw = raw.arena_pl_raw
+    adj.raw_arena_pl_raw_se = raw.arena_pl_raw_se
+    if adj.arena_pl_raw_se > 1.0e-12 and raw.arena_pl_raw_se > 1.0e-12:
+        ratio = raw.arena_pl_raw_se / adj.arena_pl_raw_se
+        adj.aivat_vr_factor = ratio * ratio
+    else:
+        adj.aivat_vr_factor = 1.0
+
+    sst, sse = _compute_pl_oof_ss(p_arr, adj_rates)
+    diag.oof_r2 = (1.0 - sse / sst) if sst > 1.0e-18 else 0.0
+    diag.best_lambda = (lambda_sum / float(lambda_cnt)) if lambda_cnt > 0 else -1.0
+    return adj, adj_rates, diag
+
+
+def combine_bidirectional_quads_with_diag(
+    p_1v3: np.ndarray,
+    score_1v3: np.ndarray,
+    cv_1v3: np.ndarray,
+    p_3v1_opp: np.ndarray,
+    score_3v1_opp: np.ndarray,
+    cv_3v1_opp: np.ndarray,
+    *,
+    uma_lambda: float = 8.5,
+    use_aivat: bool = True,
+    indep_directions: bool = True,
+) -> tuple[
+    EvalMetricsBlock,
+    EvalMetricsBlock,
+    EvalMetricsBlock,
+    np.ndarray,
+    np.ndarray,
+    EvalAivatFitDiag,
+    EvalAivatFitDiag,
+    EvalAivatFitDiag,
+]:
+    """Exact 1:1 port of `combine_bidirectional_quads_with_diag` (`v72_eval_stats.cpp:511`)."""
+    r1_raw = np.asarray(p_1v3, dtype=np.float64).reshape(-1, 4)
+    r3_raw = np.asarray(p_3v1_opp, dtype=np.float64).reshape(-1, 4)
+    sc1 = np.asarray(score_1v3, dtype=np.float64).reshape(-1)
+    sc3 = np.asarray(score_3v1_opp, dtype=np.float64).reshape(-1)
+
+    s1, adj_1v3, d1_diag = summarize_eval_quads_with_diag(
+        r1_raw, sc1, cv_1v3, uma_lambda=uma_lambda, use_aivat=use_aivat
+    )
+    s3, adj_3v1, d3_diag = summarize_eval_quads_with_diag(
+        r3_raw, sc3, cv_3v1_opp, uma_lambda=uma_lambda, use_aivat=use_aivat
+    )
+
+    min_hotelling_p = min(s1.aivat_hotelling_p, s3.aivat_hotelling_p)
+    bias_tripped = use_aivat and (min_hotelling_p < K_HOTELLING_BIAS_FAIL_P)
+    if bias_tripped:
+        adj_1v3 = r1_raw.copy()
+        adj_3v1 = r3_raw.copy()
+
+    n1 = int(r1_raw.shape[0])
+    n3 = int(r3_raw.shape[0])
+    nq = min(int(adj_1v3.shape[0]), int(adj_3v1.shape[0]))
+    raw_sym = 0.25 + 0.5 * (r1_raw[:nq] - r3_raw[:nq])
+    adj_sym = 0.25 + 0.5 * (adj_1v3[:nq] - adj_3v1[:nq])
+    mean_score = float(np.mean(25000.0 + 0.5 * (sc1[:nq] - sc3[:nq]))) if nq > 0 else 25000.0
+
+    def _summarize_indep(r1: np.ndarray, r3: np.ndarray, q_rates: np.ndarray) -> EvalMetricsBlock:
+        m1, c1 = _compute_mean_and_cov4(r1)
+        m3, c3 = _compute_mean_and_cov4(r3)
+        m_net = 0.25 + 0.5 * (m1 - m3)
+        c_net = 0.25 * (c1 + c3)
+        df1 = max(0.0, float(r1.shape[0]) - 1.0)
+        df3 = max(0.0, float(r3.shape[0]) - 1.0)
+        return _populate_metrics_from_mean_cov(
+            m_net,
+            c_net,
+            _welch_df(K_PL_RAW_W, c1, df1, c3, df3),
+            _welch_df(K_PT7D_W, c1, df1, c3, df3),
+            _welch_df(K_PT9D_W, c1, df1, c3, df3),
+            _welch_df(K_MR_W, c1, df1, c3, df3),
+            float(nq),
+            q_rates,
+            mean_score,
+            uma_lambda,
+        )
+
+    if indep_directions and n1 > 0 and n3 > 0:
+        raw_net = _summarize_indep(r1_raw, r3_raw, raw_sym)
+        net = _summarize_indep(adj_1v3, adj_3v1, adj_sym)
+    else:
+        raw_net = _compute_metrics_from_rates(raw_sym, mean_score, uma_lambda)
+        net = _compute_metrics_from_rates(adj_sym, mean_score, uma_lambda)
+
+    net.quads_completed = s1.quads_completed + s3.quads_completed
+    net.games_completed = s1.games_completed + s3.games_completed
+    net.aivat_applied = (not bias_tripped) and (s1.aivat_applied or s3.aivat_applied)
+    net.aivat_k_folds = max(s1.aivat_k_folds, s3.aivat_k_folds) if net.aivat_applied else 0
+    net.aivat_active_channels = max(s1.aivat_active_channels, s3.aivat_active_channels)
+    if s1.aivat_max_abs_z >= s3.aivat_max_abs_z:
+        net.aivat_max_abs_z = s1.aivat_max_abs_z
+        net.aivat_worst_channel = s1.aivat_worst_channel
+    else:
+        net.aivat_max_abs_z = s3.aivat_max_abs_z
+        net.aivat_worst_channel = s3.aivat_worst_channel
+    net.aivat_channel_z = [
+        s1.aivat_channel_z[c]
+        if abs(s1.aivat_channel_z[c]) >= abs(s3.aivat_channel_z[c])
+        else s3.aivat_channel_z[c]
+        for c in range(AIVAT_CHANNELS)
+    ]
+    net.aivat_hotelling_p = min_hotelling_p
+    net.aivat_hotelling_t2 = (
+        s1.aivat_hotelling_t2
+        if s1.aivat_hotelling_p <= s3.aivat_hotelling_p
+        else s3.aivat_hotelling_t2
+    )
+    if net.aivat_applied:
+        if indep_directions:
+            dm1, dv1 = _compute_pl_delta_stats(adj_1v3, r1_raw)
+            dm3, dv3 = _compute_pl_delta_stats(adj_3v1, r3_raw)
+            d_mean = 0.5 * (dm1 - dm3)
+            d_se = 0.5 * math.sqrt(max(0.0, dv1 + dv3))
+            net.aivat_hausman_z = (d_mean / d_se) if d_se > 1.0e-12 else 0.0
+        else:
+            d_mean, d_var = _compute_pl_delta_stats(adj_sym, raw_sym)
+            d_se = math.sqrt(max(0.0, d_var))
+            net.aivat_hausman_z = (d_mean / d_se) if d_se > 1.0e-12 else 0.0
+    else:
+        net.aivat_hausman_z = 0.0
+
+    net.raw_mean_rank = raw_net.mean_rank
+    net.raw_mean_rank_se = raw_net.mean_rank_se
+    net.raw_pt_7d = raw_net.pt_7d
+    net.raw_pt_7d_se = raw_net.pt_7d_se
+    net.raw_arena_pl_raw = raw_net.arena_pl_raw
+    net.raw_arena_pl_raw_se = raw_net.arena_pl_raw_se
+    if net.arena_pl_raw_se > 1.0e-12 and raw_net.arena_pl_raw_se > 1.0e-12:
+        ratio = raw_net.arena_pl_raw_se / net.arena_pl_raw_se
+        net.aivat_vr_factor = ratio * ratio
+    else:
+        net.aivat_vr_factor = 1.0
+
+    net_diag = EvalAivatFitDiag()
+    if net.aivat_applied:
+        if d1_diag.best_lambda >= 0.0 and d3_diag.best_lambda >= 0.0:
+            net_diag.best_lambda = 0.5 * (d1_diag.best_lambda + d3_diag.best_lambda)
+        elif d1_diag.best_lambda >= 0.0:
+            net_diag.best_lambda = d1_diag.best_lambda
+        elif d3_diag.best_lambda >= 0.0:
+            net_diag.best_lambda = d3_diag.best_lambda
+        if indep_directions:
+            sst1, sse1 = _compute_pl_oof_ss(r1_raw, adj_1v3)
+            sst3, sse3 = _compute_pl_oof_ss(r3_raw, adj_3v1)
+            sst = sst1 + sst3
+            net_diag.oof_r2 = (1.0 - (sse1 + sse3) / sst) if sst > 1.0e-18 else 0.0
+        else:
+            sst, sse = _compute_pl_oof_ss(raw_sym, adj_sym)
+            net_diag.oof_r2 = (1.0 - sse / sst) if sst > 1.0e-18 else 0.0
+    return net, s1, s3, adj_sym, raw_sym, net_diag, d1_diag, d3_diag
+
+
+def build_eval_json_summary(
+    cfg: ExtEvalConfig,
+    *,
+    quads_1v3_p: np.ndarray,
+    quads_1v3_score: np.ndarray,
+    quads_1v3_cv: np.ndarray,
+    quads_3v1_p: np.ndarray,
+    quads_3v1_score: np.ndarray,
+    quads_3v1_cv: np.ndarray,
+    combat_1v3: EvalCombatCounts,
+    combat_3v1: EvalCombatCounts,
+    eval_wall_s: float,
+    games_timed_out: int = 0,
+    eff_batch_games: int = 0,
+    tpu_chip: str = "unknown",
+    nn_buckets: Sequence[int] = (),
+) -> dict[str, Any]:
+    """Assemble exact CUDA `eval-v72` + ClearML-compatible JSON summary dictionary."""
+    opp_prec_out, opp_fp32_out = cfg.resolve_opp_prec()
+    combat_all = combat_1v3 + combat_3v1
+    c1_dict = combat_counts_to_dict(combat_1v3)
+    c3_dict = combat_counts_to_dict(combat_3v1)
+    call_dict = combat_counts_to_dict(combat_all)
+
+    pl120_w = 120.0 * K_PL_RAW_W
+
+    if cfg.bidirectional:
+        net, s1, s3, adj_net, raw_net, net_diag, d1_diag, d3_diag = (
+            combine_bidirectional_quads_with_diag(
+                quads_1v3_p,
+                quads_1v3_score,
+                quads_1v3_cv,
+                quads_3v1_p,
+                quads_3v1_score,
+                quads_3v1_cv,
+                uma_lambda=cfg.uma_lambda,
+                use_aivat=cfg.use_aivat,
+                indep_directions=cfg.indep_dir_seeds,
+            )
+        )
+        quad_pl120_net = [float(x) for x in (adj_net @ pl120_w)]
+        quad_raw_pl120_net = [float(x) for x in (raw_net @ pl120_w)]
+    else:
+        net, adj_1v3, net_diag = summarize_eval_quads_with_diag(
+            quads_1v3_p,
+            quads_1v3_score,
+            quads_1v3_cv,
+            uma_lambda=cfg.uma_lambda,
+            use_aivat=cfg.use_aivat,
+        )
+        s1 = net
+        s3 = EvalMetricsBlock()
+        d1_diag = net_diag
+        d3_diag = EvalAivatFitDiag()
+        quad_pl120_net = [float(x) for x in (adj_1v3 @ pl120_w)]
+        r1_arr = np.asarray(quads_1v3_p, dtype=np.float64).reshape(-1, 4)
+        quad_raw_pl120_net = [float(x) for x in (r1_arr @ pl120_w)]
+
+    wall_s = max(float(eval_wall_s), 1.0e-9)
+    gps = float(net.games_completed) / wall_s
+    pl120 = 120.0 * net.arena_pl_raw
+    pl120_se = 120.0 * net.arena_pl_raw_se
+
+    rec: dict[str, Any] = {
+        "backend": "tpu",
+        "tpu_chip": str(tpu_chip),
+        "cand_type": str(cfg.cand_type),
+        "cand_arch": str(cfg.cand_arch),
+        "cand_prec": str(cfg.cand_prec),
+        "cand_temp": float(cfg.cand_temp),
+        "cand_ckpt": str(cfg.cand_ckpt),
+        "opp_type": str(cfg.opp_type),
+        "opp_prec": str(opp_prec_out),
+        "opp_fp32": bool(opp_fp32_out),
+        "opp_temp": float(cfg.opp_temp),
+        "opp_ckpt": str(cfg.opp_ckpt),
+        "continuous_refill": True,
+        "eff_batch_games": int(eff_batch_games or cfg.cohort_batch * 2),
+        "cohort_batch": int(cfg.cohort_batch),
+        "nn_buckets": [int(x) for x in nn_buckets],
+        "fused_v72_mirror": False,
+        "utility_mode": str(cfg.utility_mode),
+        "seed": int(cfg.seed),
+        "search_rung": 0,
+        "search_worlds": 0,
+        "search_depth": 0,
+        "search_tau": 0.0,
+        "bidirectional": bool(cfg.bidirectional),
+        "indep_dir_seeds": bool(cfg.indep_dir_seeds),
+        "use_aivat": bool(cfg.use_aivat),
+        "games": int(cfg.games),
+        "games_completed": int(net.games_completed),
+        "games_timed_out": int(games_timed_out),
+        "quads_completed": int(net.quads_completed),
+        "wall_sec": float(eval_wall_s),
+        "eval_wall_s": float(eval_wall_s),
+        "games_per_sec": float(gps),
+        "mean_rank": float(net.mean_rank),
+        "mean_rank_se": float(net.mean_rank_se),
+        "mean_pt": float(net.mean_pt),
+        "mean_pt_se": float(net.mean_pt_se),
+        "pt_7d": float(net.pt_7d),
+        "pt_7d_se": float(net.pt_7d_se),
+        "pt_9d": float(net.pt_9d),
+        "pt_9d_rel": float(net.pt_9d_rel),
+        "pt_9d_se": float(net.pt_9d_se),
+        "stable_dan_houou": float(net.stable_dan_houou),
+        "stable_dan_houou_se": float(net.stable_dan_houou_se),
+        "stable_dan_tokujou": float(net.stable_dan_tokujou),
+        "stable_dan_tokujou_se": float(net.stable_dan_tokujou_se),
+        "arena_pl_norm": float(net.arena_pl_norm),
+        "arena_pl_norm_se": float(net.arena_pl_norm_se),
+        "arena_pl_raw": float(net.arena_pl_raw),
+        "arena_pl_raw_se": float(net.arena_pl_raw_se),
+        "arena_pl120": float(pl120),
+        "arena_pl120_se": float(pl120_se),
+        "aivat_arena_pl120": float(pl120),
+        "aivat_arena_pl120_se": float(pl120_se),
+        "arena_pl_raw_ci95_lo": float(net.arena_pl_raw_ci95_lo),
+        "arena_pl_raw_ci95_hi": float(net.arena_pl_raw_ci95_hi),
+        "arena_pl120_cs95_lo": float(net.arena_pl120_cs95_lo),
+        "arena_pl120_cs95_hi": float(net.arena_pl120_cs95_hi),
+        "arena_pl_raw_p05": float(net.arena_pl_raw_p05),
+        "arena_pl_raw_p95": float(net.arena_pl_raw_p95),
+        "pt_7d_ci95_lo": float(net.pt_7d_ci95_lo),
+        "pt_7d_ci95_hi": float(net.pt_7d_ci95_hi),
+        "pt_7d_p05": float(net.pt_7d_p05),
+        "pt_7d_p95": float(net.pt_7d_p95),
+        "pt_9d_rel_ci95_lo": float(net.pt_9d_rel_ci95_lo),
+        "pt_9d_rel_ci95_hi": float(net.pt_9d_rel_ci95_hi),
+        "mean_rank_ci95_lo": float(net.mean_rank_ci95_lo),
+        "mean_rank_ci95_hi": float(net.mean_rank_ci95_hi),
+        "mean_rank_p05": float(net.mean_rank_p05),
+        "mean_rank_p95": float(net.mean_rank_p95),
+        "mean_score": float(net.mean_score),
+        "rank_rates": [float(x) for x in net.rank_rates],
+        "aivat_applied": bool(net.aivat_applied),
+        "aivat_k_folds": int(net.aivat_k_folds),
+        "aivat_active_channels": int(net.aivat_active_channels),
+        "aivat_worst_channel": int(net.aivat_worst_channel),
+        "aivat_max_abs_z": float(net.aivat_max_abs_z),
+        "aivat_hotelling_t2": float(net.aivat_hotelling_t2),
+        "aivat_hotelling_p": float(net.aivat_hotelling_p),
+        "aivat_hausman_z": float(net.aivat_hausman_z),
+        "aivat_channel_z": [float(x) for x in net.aivat_channel_z],
+        "aivat_vr_factor": float(net.aivat_vr_factor),
+        "aivat_oof_r2": float(net_diag.oof_r2),
+        "aivat_best_lambda": float(net_diag.best_lambda),
+        "combat_kyokus": int(combat_1v3.kyokus),
+        "combat_wins": int(combat_1v3.wins),
+        "combat_tsumos": int(combat_1v3.tsumos),
+        "combat_dealins": int(combat_1v3.dealins),
+        "combat_riichis": int(combat_1v3.riichis),
+        "combat_calls": int(combat_1v3.calls),
+        "combat_dama_wins": int(combat_1v3.dama_wins),
+        "combat_oorasu_4th_wins": int(combat_1v3.oorasu_4th_wins),
+        "combat_cert_bottom_wins": int(combat_1v3.cert_bottom_wins),
+        "combat_s1_2nd_count": int(combat_1v3.s1_2nd_count),
+        "combat_s1_2nd_to_4th_count": int(combat_1v3.s1_2nd_to_4th_count),
+        "combat_s4_4th_count": int(combat_1v3.s4_4th_count),
+        "combat_s4_4th_escape_count": int(combat_1v3.s4_4th_escape_count),
+        "win_rate": float(c1_dict["win_rate"]),
+        "tsumo_rate": float(c1_dict["tsumo_rate"]),
+        "dealin_rate": float(c1_dict["dealin_rate"]),
+        "riichi_rate": float(c1_dict["riichi_rate"]),
+        "call_rate": float(c1_dict["call_rate"]),
+        "dama_rate": float(c1_dict["dama_rate"]),
+        "avg_win_pts": float(c1_dict["avg_win_pts"]),
+        "avg_dealin_pts": float(c1_dict["avg_dealin_pts"]),
+        "cert_bottom_win_share": float(c1_dict["cert_bottom_win_share"]),
+        "s1_2nd_to_4th_rate": float(c1_dict["s1_2nd_to_4th_rate"]),
+        "s4_4th_escape_rate": float(c1_dict["s4_4th_escape_rate"]),
+        "search_calls": 0,
+        "search_overrides": 0,
+        "search_override_rate": 0.0,
+        "search_voi_skips": 0,
+        "search_voi_skip_rate": 0.0,
+        "search_oorasu_calls": 0,
+        "search_oorasu_rate": 0.0,
+        "search_stratified_calls": 0,
+        "search_stratified_rate": 0.0,
+        "search_cont_policy_fracs": [0.0, 0.0, 0.0],
+        "search_ms_mean": 0.0,
+        "search_ms_p95": 0.0,
+        "search_ms_max": 0.0,
+        "search_confirm_eb_mean": 0.0,
+        "search_sparta_z_mean": 0.0,
+        "raw_mean_rank": float(net.raw_mean_rank),
+        "raw_mean_rank_se": float(net.raw_mean_rank_se),
+        "raw_pt_7d": float(net.raw_pt_7d),
+        "raw_pt_7d_se": float(net.raw_pt_7d_se),
+        "raw_arena_pl_raw": float(net.raw_arena_pl_raw),
+        "raw_arena_pl_raw_se": float(net.raw_arena_pl_raw_se),
+        "dir_1v3": s1.to_json_dict(d1_diag),
+        "dir_3v1_opp": s3.to_json_dict(d3_diag),
+        "combat": c1_dict,
+    }
+    if cfg.bidirectional:
+        rec["combat_3v1"] = c3_dict
+        rec["combat_all"] = call_dict
+    if quad_pl120_net:
+        rec["quad_pl120_net"] = quad_pl120_net
+    if quad_raw_pl120_net:
+        rec["quad_raw_pl120_net"] = quad_raw_pl120_net
+    if cfg.profile_xprof_dir:
+        rec["profile_xprof_dir"] = str(cfg.profile_xprof_dir)
+    return rec
+
+
+def atomic_write_json(path: str | Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON with fsync + rename so live tailers never see partial files."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+    try:
+        text = json.dumps(payload, indent=2) + "\n"
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        raise
+
+
+def _load_v72_infer_params(
+    ckpt_path: str,
+    arch: str,
+    rkops: dict[str, Any],
+    device: jax.Device,
+    *,
+    seed: int = 42,
+) -> tuple[V72ModelConfig, EvalInferParams]:
+    cfg = V72ModelConfig.from_preset(arch)
+    if ckpt_path == "__synthetic__":
+        params: ParamsDict = init_model_params(cfg, seed=seed)
+    else:
+        params = load_safetensors_params(ckpt_path, cfg)
+    sh = jax.sharding.SingleDeviceSharding(device)
+    params_d = jax.device_put(params, sh)
+    mega = rkops.get("rollout_mega_6l")
+    use_mega = (
+        mega is not None
+        and hasattr(mega, "pack_weights")
+        and cfg.depth == 6
+        and cfg.rec_loops == 1
+        and cfg.enable_attn_res
+        and cfg.enable_graph_bias
+    )
+    stacked = jax.jit(lambda p: mega.pack_weights(p, cfg))(params_d) if use_mega else None
+    inf = jax.jit(lambda p, sw: pack_eval_infer_params(p, cfg, sw))(params_d, stacked)
+    return cfg, inf
+
+
+def _make_v72_greedy_jit(
+    cfg: V72ModelConfig,
+    rkops: dict[str, Any],
+) -> Callable[..., jax.Array]:
+    rkops_frozen = dict(rkops)
+
+    @jax.jit
+    def _step(
+        inf: EvalInferParams,
+        tok_pad128_u16: jax.Array,
+        ev_u32: jax.Array,
+        el_i32: jax.Array,
+        desc_bk: jax.Array,
+        lcs_i32: jax.Array,
+    ) -> jax.Array:
+        tok_3d = tok_pad128_u16.reshape(-1, 39, 128) if tok_pad128_u16.ndim == 1 else tok_pad128_u16
+        p_dict = eval_infer_params_to_dict(inf)
+        logits = forward_model(
+            p_dict,
+            cfg,
+            tok_3d,
+            events_u32=ev_u32,
+            event_lens=el_i32,
+            desc_bk=desc_bk,
+            legal_counts=lcs_i32,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=rkops_frozen,
+        ).action_logits
+        assert logits is not None
+        slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+        valid = slot_k < lcs_i32.astype(jnp.int32)[:, None]
+        return jnp.argmax(jnp.where(valid, logits, jnp.float32(-1.0e30)), axis=-1).astype(jnp.int32)
+
+    return _step
+
+
+def _extract_best_idx(out: Any) -> jax.Array:
+    """Normalize opponent forward output `(logits, best_idx)` or `logits` into `best_idx [B]`."""
+    if isinstance(out, tuple):
+        if len(out) >= 2 and out[1] is not None:
+            return jnp.asarray(out[1], dtype=jnp.int32)
+        return jnp.argmax(jnp.asarray(out[0], dtype=jnp.float32), axis=-1).astype(jnp.int32)
+    arr = jnp.asarray(out)
+    if arr.ndim == 1:
+        return arr.astype(jnp.int32)
+    return jnp.argmax(arr.astype(jnp.float32), axis=-1).astype(jnp.int32)
+
+
+def _call_with_optional_precision(fn: Callable[..., Any], *args: Any, precision: str) -> Any:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, precision=precision)
+    if "precision" in sig.parameters:
+        return fn(*args, precision=precision)
+    return fn(*args)
+
+
+def _align128_elems(n: int) -> int:
+    return (n + 127) & ~127
+
+
+def _eps_flat_layout(
+    bsz: int,
+    max_ev: int,
+    max_tr: int,
+    max_act: int,
+    rel_attr_only: bool,
+) -> tuple[
+    tuple[tuple[str, int, int, tuple[int, ...]], ...],
+    int,
+    tuple[tuple[str, int, int, tuple[int, ...]], ...],
+    int,
+    tuple[str, int, int, tuple[int, ...]],
+    int,
+]:
+    """Exact 128-element-aligned flat 1D layout matching C++ `compute_eps_flat_layout`."""
+    s_len = 39 + max_ev
+    i32_specs: tuple[tuple[str, tuple[int, ...]], ...] = (
+        ("round_cat", (bsz, 21)),
+        ("seat_cat", (bsz, 4, 21)),
+        ("tile_cat", (bsz, 34, 18)),
+        ("event_cat", (bsz, max_ev, 12)),
+        ("n_events", (bsz,)),
+        ("trans_cat", (bsz, max_tr, 18)),
+        ("trans_code", (bsz, max_tr, 39)),
+        ("n_trans", (bsz,)),
+        ("action_col", (bsz, max_act, 6)),
+        ("n_actions", (bsz,)),
+    )
+    f32_specs: tuple[tuple[str, tuple[int, ...]], ...] = (
+        ("round_scalar", (bsz, 1)),
+        ("seat_scalar", (bsz, 4, 2)),
+        ("event_scalar", (bsz, max_ev, 1)),
+        ("trans_scalar", (bsz, max_tr, 6)),
+        ("discard_exact", (bsz, max_tr, 8)),
+        ("action_exact", (bsz, max_act, 10)),
+        ("prior", (bsz, max_act)),
+    )
+
+    def _pack_slices(
+        specs: tuple[tuple[str, tuple[int, ...]], ...],
+    ) -> tuple[tuple[tuple[str, int, int, tuple[int, ...]], ...], int]:
+        cur = 0
+        out: list[tuple[str, int, int, tuple[int, ...]]] = []
+        for name, shp in specs:
+            numel = 1
+            for dim in shp:
+                numel *= dim
+            out.append((name, cur, cur + numel, shp))
+            cur += _align128_elems(numel)
+        return tuple(out), cur
+
+    i32_slices, total_i32 = _pack_slices(i32_specs)
+    f32_slices, total_f32 = _pack_slices(f32_specs)
+    if rel_attr_only:
+        rel_name = "rel_attr"
+        rel_shp: tuple[int, ...] = (bsz, s_len, 9)
+        rel_numel = bsz * s_len * 9
+    else:
+        rel_name = "rel_codes"
+        rel_shp = (bsz, s_len, s_len, 2)
+        rel_numel = bsz * s_len * s_len * 2
+    rel_slice = (rel_name, 0, rel_numel, rel_shp)
+    total_i16 = _align128_elems(rel_numel)
+    return i32_slices, total_i32, f32_slices, total_f32, rel_slice, total_i16
+
+
+def _pack_eps_dict_to_flat(batch: dict[str, Any]) -> dict[str, Any]:
+    """Pack a legacy 18-key Epsilon dict into 3 dtype-pure 128-aligned flat 1D NumPy arrays."""
+    bsz = int(batch["round_cat"].shape[0])
+    max_ev = int(batch["event_cat"].shape[1])
+    max_tr = int(batch["trans_cat"].shape[1])
+    max_act = int(batch["action_col"].shape[1])
+    rel_attr_only = "rel_attr" in batch
+
+    i32_slices, total_i32, f32_slices, total_f32, rel_slice, total_i16 = _eps_flat_layout(
+        bsz, max_ev, max_tr, max_act, rel_attr_only
+    )
+    flat_i32 = np.zeros((total_i32,), dtype=np.int32)
+    for name, s, e, _ in i32_slices:
+        if e > s:
+            flat_i32[s:e] = np.asarray(batch[name], dtype=np.int32).reshape(-1)
+    flat_f32 = np.zeros((total_f32,), dtype=np.float32)
+    for name, s, e, _ in f32_slices:
+        if e > s:
+            flat_f32[s:e] = np.asarray(batch[name], dtype=np.float32).reshape(-1)
+    flat_i16 = np.zeros((total_i16,), dtype=np.int16)
+    rel_name, rs, re, _ = rel_slice
+    if re > rs:
+        flat_i16[rs:re] = np.asarray(batch[rel_name], dtype=np.int16).reshape(-1)
+    return {
+        "flat_i32": flat_i32,
+        "flat_f32": flat_f32,
+        "flat_i16": flat_i16,
+        "bsz": bsz,
+        "max_ev": max_ev,
+        "max_tr": max_tr,
+        "max_act": max_act,
+        "rel_attr_only": rel_attr_only,
+    }
+
+
+def _unpack_eps_flat(
+    flat_i32: jax.Array,
+    flat_f32: jax.Array,
+    flat_i16: jax.Array,
+    spec: tuple[int, int, int, int, bool],
+) -> dict[str, jax.Array]:
+    """Static-slice unpack of 3 flat 1D Epsilon device arrays back into the exact 18-key dict."""
+    bsz, max_ev, max_tr, max_act, rel_attr_only = spec
+    i32_slices, _, f32_slices, _, rel_slice, _ = _eps_flat_layout(
+        bsz, max_ev, max_tr, max_act, rel_attr_only
+    )
+    out: dict[str, jax.Array] = {}
+    for name, s, e, shp in i32_slices:
+        out[name] = flat_i32[s:e].reshape(shp)
+    for name, s, e, shp in f32_slices:
+        out[name] = flat_f32[s:e].reshape(shp)
+    rel_name, rs, re, rshp = rel_slice
+    out[rel_name] = flat_i16[rs:re].reshape(rshp)
+    return out
+
+
+@dataclass(frozen=True)
+class _StagedCohort:
+    """Device-resident inputs for one cohort, staged asynchronously off the main TPU thread."""
+
+    cohort_done: bool
+    hero_args: tuple[jax.Array, ...] | None = None
+    opp_staged: Any = None
+    opp_raw_prep: dict[str, Any] | None = None
+
+
+@dataclass
+class _MortalStagedHandle:
+    """Two-stage H2D handle signaling as soon as Hero H2D finishes so Hero(cur) launches
+    immediately while Mortal_P1 H2D completes asynchronously on a dedicated `h2d_exec`."""
+
+    hero_ev: threading.Event = field(default_factory=threading.Event)
+    ok: bool = False
+    cohort_done: bool = False
+    hero_args: tuple[jax.Array, ...] | None = None
+    opp_prep: dict[str, Any] | None = None
+    opp_fut: Future[Any] | None = None
+    step_fut: Future[None] | None = None
+
+
+class _OpponentAdapter:
+    """Unified TPU-side opponent dispatcher for `mortal0308`, `epsilon760`, `v71`, `v72`."""
+
+    def __init__(
+        self,
+        opp_type: str,
+        opp_ckpt: str,
+        opp_arch: str,
+        opp_prec: str,
+        rkops: dict[str, Any],
+        device: jax.Device,
+        *,
+        use_packed_mortal: bool = True,
+        use_pallas: bool | None = None,
+    ) -> None:
+        self.opp_type = opp_type
+        self.opp_prec = opp_prec
+        self.device = device
+        self.sharding = jax.sharding.SingleDeviceSharding(device)
+        self.use_packed_mortal = bool(use_packed_mortal)
+        self.use_pallas = (
+            (device.platform == "tpu")
+            if use_pallas is None
+            else (bool(use_pallas) and device.platform == "tpu")
+        )
+        self.params: Any = None
+        self.jit_fn: Callable[..., jax.Array]
+        self._load(opp_ckpt, opp_arch, rkops)
+
+    def _load(self, opp_ckpt: str, opp_arch: str, rkops: dict[str, Any]) -> None:
+        ot = self.opp_type
+        self.vmem_weights: Any = None
+        self.v71_scorer_weights: Hydra711ScorerVmemWeights | None = None
+        self.v71_jit_packed: Callable[..., jax.Array] | None = None
+        self.use_v71_cand_words: bool = False
+        self.mortal_jit_nlc: Callable[..., jax.Array] | None = None
+        self.mortal_jit_nchw: Callable[..., jax.Array] | None = None
+        self.mortal_jit_packed: Callable[..., jax.Array] | None = None
+        self.eps_jit_2d: Callable[..., jax.Array] | None = None
+        self.eps_jit_flat: Callable[..., jax.Array] | None = None
+        if ot == "v71":
+            p_f32: Hydra711Params = load_hydra711_params(opp_ckpt, precision="fp32")
+            self.params = pack_hydra711_params(p_f32, self.opp_prec, device=self.device)
+            prec = self.opp_prec
+            can_pallas_v71 = (
+                self.use_pallas
+                and prec == "bf16"
+                and self.params.blk_qgkv_w.shape == (V711_DEPTH, 4 * V711_WIDTH, V711_WIDTH)
+                and self.params.blk_ff0_w.shape == (V711_DEPTH, V711_FF, V711_WIDTH)
+            )
+            if can_pallas_v71:
+                self.vmem_weights = jax.device_put(
+                    pack_hydra711_vmem_weights(self.params), self.sharding
+                )
+                self.v71_scorer_weights = jax.device_put(
+                    pack_hydra711_scorer_vmem_weights(self.params), self.sharding
+                )
+
+            v71_net_mod = importlib.import_module("hydra3_tpu.ext.hydra711_net")
+            v71_vmem_mod = importlib.import_module("hydra3_tpu.ext.hydra711_rollout_vmem")
+            fwd_pallas: Callable[..., Any] | None = getattr(
+                v71_net_mod, "hydra711_forward_pallas", None
+            ) or getattr(v71_vmem_mod, "hydra711_forward_pallas", None)
+            fwd_batch: Callable[..., Any] = hydra711_forward_batch
+            fwd_active: Callable[..., Any] = (
+                fwd_pallas if (can_pallas_v71 and fwd_pallas is not None) else fwd_batch
+            )
+
+            def _resolve_v71_sig(
+                fn: Callable[..., Any],
+            ) -> tuple[str | None, str | None, bool, bool, bool, bool, bool]:
+                sig_params = inspect.signature(fn).parameters
+                vm_kw = (
+                    "packed_vmem_weights"
+                    if "packed_vmem_weights" in sig_params
+                    else ("vmem_weights" if "vmem_weights" in sig_params else None)
+                )
+                sc_kw = (
+                    "packed_scorer_weights"
+                    if "packed_scorer_weights" in sig_params
+                    else ("scorer_weights" if "scorer_weights" in sig_params else None)
+                )
+                return (
+                    vm_kw,
+                    sc_kw,
+                    "cand_words_u32" in sig_params,
+                    "precision" in sig_params,
+                    "use_pallas" in sig_params,
+                    "cands" in sig_params,
+                    "n_legal" in sig_params,
+                )
+
+            batch_vm_kw, batch_sc_kw, _, batch_has_prec, batch_has_pal, _, _ = _resolve_v71_sig(
+                fwd_batch
+            )
+            (
+                act_vm_kw,
+                act_sc_kw,
+                act_has_cw,
+                act_has_prec,
+                act_has_pal,
+                act_has_cands,
+                act_has_n_leg,
+            ) = _resolve_v71_sig(fwd_active)
+            use_pallas_flag = self.use_pallas
+            self.use_v71_cand_words = can_pallas_v71 and act_has_cw
+
+            @jax.jit
+            def _v71_step(
+                p: Hydra711Params,
+                vw: Hydra711VmemWeights | None,
+                sw: Hydra711ScorerVmemWeights | None,
+                tok: jax.Array,
+                cands: jax.Array,
+                n_leg: jax.Array,
+            ) -> jax.Array:
+                tok_3d = tok.reshape(-1, V71_SEQ_LEN, V71_TOKEN_WIDTH) if tok.ndim == 1 else tok
+                cands_3d = (
+                    cands.reshape(-1, V71_MAX_LEGAL_CANDS, V71_ACTION_WIDTH)
+                    if cands.ndim == 1
+                    else cands
+                )
+                kw: dict[str, Any] = {}
+                if batch_has_prec:
+                    kw["precision"] = prec
+                if batch_has_pal:
+                    kw["use_pallas"] = use_pallas_flag
+                if batch_vm_kw is not None and vw is not None:
+                    kw[batch_vm_kw] = vw
+                if batch_sc_kw is not None and sw is not None:
+                    kw[batch_sc_kw] = sw
+                return _extract_best_idx(fwd_batch(p, tok_3d, cands_3d, n_leg, **kw))
+
+            self.jit_fn = _v71_step
+
+            if self.use_v71_cand_words:
+
+                @jax.jit
+                def _v71_step_packed(
+                    p: Hydra711Params,
+                    vw: Hydra711VmemWeights | None,
+                    sw: Hydra711ScorerVmemWeights | None,
+                    tok: jax.Array,
+                    cand_words_u32: jax.Array,
+                    n_leg: jax.Array,
+                ) -> jax.Array:
+                    tok_3d = tok.reshape(-1, V71_SEQ_LEN, V71_TOKEN_WIDTH) if tok.ndim == 1 else tok
+                    cw_3d = (
+                        cand_words_u32.reshape(4, -1, V71_MAX_LEGAL_CANDS)
+                        if cand_words_u32.ndim == 1
+                        else cand_words_u32
+                    )
+                    kw: dict[str, Any] = {"cand_words_u32": cw_3d}
+                    if act_has_prec:
+                        kw["precision"] = prec
+                    if act_has_pal:
+                        kw["use_pallas"] = use_pallas_flag
+                    if act_vm_kw is not None and vw is not None:
+                        kw[act_vm_kw] = vw
+                    if act_sc_kw is not None and sw is not None:
+                        kw[act_sc_kw] = sw
+                    if act_has_cands:
+                        kw["cands"] = None
+                    if act_has_n_leg:
+                        kw["n_legal"] = n_leg
+                    return _extract_best_idx(fwd_active(p, tok_3d, **kw))
+
+                self.v71_jit_packed = _v71_step_packed
+            return
+
+        if ot == "v72":
+            opp_cfg, opp_inf = _load_v72_infer_params(opp_ckpt, opp_arch, rkops, self.device)
+            self.params = opp_inf
+            self.jit_fn = _make_v72_greedy_jit(opp_cfg, rkops)
+            return
+
+        if ot == "mortal0308":
+            mod = importlib.import_module("hydra3_tpu.ext.mortal_net")
+            loader = getattr(mod, "load_mortal_v4_params", None) or getattr(
+                mod, "load_mortal_params", None
+            )
+            synth_loader = getattr(mod, "make_synthetic_mortal_v4_params", None)
+            fwd = getattr(mod, "mortal_v4_forward", None) or getattr(
+                mod, "mortal_forward_batch", None
+            )
+            fwd_packed = getattr(mod, "mortal_v4_forward_packed", None)
+            if loader is None or fwd is None:
+                raise AttributeError(
+                    "hydra3_tpu.ext.mortal_net must export load_mortal_v4_params and "
+                    "mortal_v4_forward"
+                )
+            if opp_ckpt == "__synthetic__" and synth_loader is not None:
+                p_raw = synth_loader()
+            else:
+                p_raw = _call_with_optional_precision(loader, opp_ckpt, precision=self.opp_prec)
+            self.params = jax.device_put(p_raw, self.sharding)
+            if self.use_pallas:
+                try:
+                    vmem_mod = importlib.import_module("hydra3_tpu.ext.mortal_b54_vmem")
+                    pack_vmem = getattr(vmem_mod, "pack_mortal_b54_vmem_weights", None)
+                    if pack_vmem is not None:
+                        self.vmem_weights = jax.device_put(pack_vmem(p_raw), self.sharding)
+                except ImportError:
+                    self.vmem_weights = None
+            prec = self.opp_prec
+            use_pallas = self.use_pallas
+            fwd_sig = inspect.signature(fwd)
+            has_nlc = "nlc" in fwd_sig.parameters
+            has_vmem = "vmem_weights" in fwd_sig.parameters
+            has_pallas = "use_pallas" in fwd_sig.parameters
+
+            def _make_mortal_jit(nlc_flag: bool) -> Callable[..., jax.Array]:
+                @jax.jit
+                def _mortal_step(
+                    p: Any,
+                    vw: Any,
+                    obs: jax.Array,
+                    mask46: jax.Array,
+                ) -> jax.Array:
+                    kw: dict[str, Any] = {}
+                    if "precision" in fwd_sig.parameters:
+                        kw["precision"] = prec
+                    if has_nlc:
+                        kw["nlc"] = nlc_flag
+                    if has_pallas:
+                        kw["use_pallas"] = use_pallas
+                    if has_vmem:
+                        kw["vmem_weights"] = vw
+                    return _extract_best_idx(fwd(p, obs, mask46, **kw))
+
+                return _mortal_step
+
+            self.mortal_jit_nlc = _make_mortal_jit(True)
+            self.mortal_jit_nchw = _make_mortal_jit(False)
+            if fwd_packed is not None:
+
+                @jax.jit
+                def _mortal_step_packed(
+                    p: Any,
+                    vw: Any,
+                    obs_bin: jax.Array,
+                    obs_cont: jax.Array,
+                    mask46: jax.Array,
+                ) -> jax.Array:
+                    return _extract_best_idx(
+                        fwd_packed(
+                            p,
+                            obs_bin,
+                            obs_cont,
+                            mask46,
+                            precision=prec,
+                            use_pallas=use_pallas,
+                            vmem_weights=vw,
+                        )
+                    )
+
+                self.mortal_jit_packed = _mortal_step_packed
+            self.jit_fn = self.mortal_jit_nlc
+            return
+
+        if ot == "epsilon760":
+            mod = importlib.import_module("hydra3_tpu.ext.epsilon_net")
+            loader = getattr(mod, "load_epsilon_params", None) or getattr(
+                mod, "load_epsilon_weights", None
+            )
+            fwd = getattr(mod, "epsilon_forward_batch", None) or getattr(
+                mod, "epsilon_prism_forward", None
+            )
+            if loader is None or fwd is None:
+                raise AttributeError(
+                    "hydra3_tpu.ext.epsilon_net must export load_epsilon_params and "
+                    "epsilon_forward_batch"
+                )
+            p_raw = _call_with_optional_precision(loader, opp_ckpt, precision=self.opp_prec)
+            self.params = jax.device_put(p_raw, self.sharding)
+            prec = self.opp_prec
+            fwd_sig = inspect.signature(fwd)
+            pos_params = [
+                nm
+                for nm, pr in fwd_sig.parameters.items()
+                if pr.kind
+                in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            ]
+            takes_batch_dict = len(pos_params) <= 2
+
+            def _eps_step_impl(p: Any, batch: Any) -> jax.Array:
+                kw = {"precision": prec} if "precision" in fwd_sig.parameters else {}
+                if takes_batch_dict or not isinstance(batch, dict):
+                    return _extract_best_idx(fwd(p, batch, **kw))
+                return _extract_best_idx(fwd(p, **batch, **kw))
+
+            @functools.partial(jax.jit, static_argnums=(4,))
+            def _eps_step_flat_impl(
+                p: Any,
+                flat_i32: jax.Array,
+                flat_f32: jax.Array,
+                flat_i16: jax.Array,
+                spec: tuple[int, int, int, int, bool],
+            ) -> jax.Array:
+                batch = _unpack_eps_flat(flat_i32, flat_f32, flat_i16, spec)
+                kw = {"precision": prec} if "precision" in fwd_sig.parameters else {}
+                if takes_batch_dict:
+                    return _extract_best_idx(fwd(p, batch, **kw))
+                return _extract_best_idx(fwd(p, **batch, **kw))
+
+            self.jit_fn = jax.jit(_eps_step_impl)
+            self.eps_jit_flat = _eps_step_flat_impl
+            if self.use_pallas:
+
+                @functools.partial(jax.jit, static_argnums=(4,))
+                def _eps_step_2d_impl(
+                    p: Any,
+                    i32_2d: jax.Array,
+                    f32_2d: jax.Array,
+                    i16_2d: jax.Array,
+                    spec_2d: tuple[int, int, int, int],
+                ) -> jax.Array:
+                    bsz, max_ev, max_tr, max_act = spec_2d
+                    batch_2d: dict[str, Any] = {
+                        "eps_i32_2d": i32_2d,
+                        "eps_f32_2d": f32_2d,
+                        "eps_i16_2d": i16_2d,
+                        "bsz": bsz,
+                        "max_ev": max_ev,
+                        "max_tr": max_tr,
+                        "max_act": max_act,
+                    }
+                    kw = {"precision": prec} if "precision" in fwd_sig.parameters else {}
+                    return _extract_best_idx(fwd(p, batch_2d, **kw))
+
+                self.eps_jit_2d = _eps_step_2d_impl
+            return
+
+        raise ValueError(f"Unsupported opp_type={ot!r}; valid={sorted(VALID_OPP_TYPES)}")
+
+    def _run_mortal_obs(self, obs_d: jax.Array, mask46_d: jax.Array) -> jax.Array:
+        is_nlc = obs_d.ndim == 3 and obs_d.shape[1] == MORTAL_SEQ_LEN
+        fn = self.mortal_jit_nlc if is_nlc else self.mortal_jit_nchw
+        assert fn is not None
+        return fn(self.params, self.vmem_weights, obs_d, mask46_d)
+
+    def _prep_host_arr(self, arr: np.ndarray, is_cpu: bool, *, flatten: bool = False) -> np.ndarray:
+        src = np.array(arr, copy=True) if is_cpu else arr
+        return src.reshape(-1) if flatten else src
+
+    def _copy_dict_if_cpu(self, raw_b: dict[str, Any], is_cpu: bool) -> dict[str, Any]:
+        if not is_cpu:
+            return raw_b
+        return {
+            k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v)
+            for k, v in raw_b.items()
+        }
+
+    def stage_to_device(self, prep: dict[str, Any], is_cpu: bool) -> Any:
+        """Stage opponent host arrays to TPU HBM (safe to execute in background thread)."""
+        if int(prep.get("n_opp", 0)) <= 0:
+            return None
+
+        ot = self.opp_type
+        if ot == "mortal0308":
+            if "opp_obs_bin" in prep and self.mortal_jit_packed is not None:
+                host_tuple = (
+                    self._prep_host_arr(prep["opp_obs_bin"], is_cpu, flatten=True),
+                    self._prep_host_arr(prep["opp_obs_cont"], is_cpu, flatten=True),
+                    self._prep_host_arr(prep["opp_mask46"], is_cpu),
+                )
+                return ("packed", jax.device_put(host_tuple, self.sharding))
+            host_unpacked = (
+                self._prep_host_arr(prep["opp_obs"], is_cpu),
+                self._prep_host_arr(prep["opp_mask46"], is_cpu),
+            )
+            return ("unpacked", jax.device_put(host_unpacked, self.sharding))
+
+        if ot == "epsilon760":
+            n_main = int(prep.get("n_opp_main", prep.get("n_opp", 0)))
+            n_strag = int(prep.get("n_opp_strag", 0))
+            b2d_main = prep.get("opp_batch_2d")
+            if isinstance(b2d_main, dict) and self.eps_jit_2d is not None:
+                spec_main_2d = (
+                    int(b2d_main["bsz"]),
+                    int(b2d_main["max_ev"]),
+                    int(b2d_main["max_tr"]),
+                    int(b2d_main["max_act"]),
+                )
+                host_2d_main = (
+                    self._prep_host_arr(b2d_main["eps_i32_2d"], is_cpu),
+                    self._prep_host_arr(b2d_main["eps_f32_2d"], is_cpu),
+                    self._prep_host_arr(b2d_main["eps_i16_2d"], is_cpu),
+                )
+                b2d_strag = prep.get("opp_batch_strag_2d")
+                if isinstance(b2d_strag, dict) and n_strag > 0:
+                    spec_strag_2d = (
+                        int(b2d_strag["bsz"]),
+                        int(b2d_strag["max_ev"]),
+                        int(b2d_strag["max_tr"]),
+                        int(b2d_strag["max_act"]),
+                    )
+                    host_2d_strag = (
+                        self._prep_host_arr(b2d_strag["eps_i32_2d"], is_cpu),
+                        self._prep_host_arr(b2d_strag["eps_f32_2d"], is_cpu),
+                        self._prep_host_arr(b2d_strag["eps_i16_2d"], is_cpu),
+                    )
+                    dev_main, dev_strag = jax.device_put(
+                        (host_2d_main, host_2d_strag), self.sharding
+                    )
+                    return (
+                        "split_2d",
+                        dev_main,
+                        spec_main_2d,
+                        n_main,
+                        dev_strag,
+                        spec_strag_2d,
+                        n_strag,
+                    )
+                return ("single_2d", jax.device_put(host_2d_main, self.sharding), spec_main_2d)
+
+            flat_main = prep.get("opp_batch_flat")
+            if isinstance(flat_main, dict) and self.eps_jit_flat is not None:
+                spec_main = (
+                    int(flat_main["bsz"]),
+                    int(flat_main["max_ev"]),
+                    int(flat_main["max_tr"]),
+                    int(flat_main["max_act"]),
+                    bool(flat_main["rel_attr_only"]),
+                )
+                host_flat_main = (
+                    self._prep_host_arr(flat_main["flat_i32"], is_cpu),
+                    self._prep_host_arr(flat_main["flat_f32"], is_cpu),
+                    self._prep_host_arr(flat_main["flat_i16"], is_cpu),
+                )
+                flat_strag = prep.get("opp_batch_strag_flat")
+                if isinstance(flat_strag, dict) and n_strag > 0:
+                    spec_strag = (
+                        int(flat_strag["bsz"]),
+                        int(flat_strag["max_ev"]),
+                        int(flat_strag["max_tr"]),
+                        int(flat_strag["max_act"]),
+                        bool(flat_strag["rel_attr_only"]),
+                    )
+                    host_flat_strag = (
+                        self._prep_host_arr(flat_strag["flat_i32"], is_cpu),
+                        self._prep_host_arr(flat_strag["flat_f32"], is_cpu),
+                        self._prep_host_arr(flat_strag["flat_i16"], is_cpu),
+                    )
+                    dev_main, dev_strag = jax.device_put(
+                        (host_flat_main, host_flat_strag), self.sharding
+                    )
+                    return (
+                        "split_flat",
+                        dev_main,
+                        spec_main,
+                        n_main,
+                        dev_strag,
+                        spec_strag,
+                        n_strag,
+                    )
+                return ("single_flat", jax.device_put(host_flat_main, self.sharding), spec_main)
+
+            host_main = self._copy_dict_if_cpu(prep["opp_batch"], is_cpu)
+            raw_strag = prep.get("opp_batch_strag")
+            if raw_strag is not None and n_strag > 0:
+                host_strag = self._copy_dict_if_cpu(raw_strag, is_cpu)
+                dev_main, dev_strag = jax.device_put((host_main, host_strag), self.sharding)
+                return ("split", dev_main, n_main, dev_strag, n_strag)
+            return ("single", jax.device_put(host_main, self.sharding))
+
+        if ot == "v71":
+            b_opp = int(prep.get("b_opp", prep["opp_n_legal"].shape[0]))
+            if (
+                self.use_v71_cand_words
+                and self.v71_jit_packed is not None
+                and "v71_cand_words_u32" in prep
+                and (b_opp % 16) == 0
+            ):
+                host_v71_packed = (
+                    self._prep_host_arr(prep["opp_tokens"], is_cpu, flatten=True),
+                    self._prep_host_arr(prep["v71_cand_words_u32"], is_cpu, flatten=True),
+                    self._prep_host_arr(prep["opp_n_legal"], is_cpu),
+                )
+                return ("packed", jax.device_put(host_v71_packed, self.sharding))
+            host_v71 = (
+                self._prep_host_arr(prep["opp_tokens"], is_cpu, flatten=True),
+                self._prep_host_arr(prep["opp_cands"], is_cpu, flatten=True),
+                self._prep_host_arr(prep["opp_n_legal"], is_cpu),
+            )
+            return ("raw", jax.device_put(host_v71, self.sharding))
+
+        host_v72 = (
+            self._prep_host_arr(prep["opp_tok_pad128_u16"], is_cpu, flatten=True),
+            self._prep_host_arr(prep["opp_events_u32"], is_cpu),
+            self._prep_host_arr(prep["opp_event_lens"], is_cpu),
+            self._prep_host_arr(prep["opp_desc_bk"], is_cpu),
+            self._prep_host_arr(prep["opp_legal_counts"], is_cpu),
+        )
+        return jax.device_put(host_v72, self.sharding)
+
+    def launch_staged(self, staged: Any) -> Any:
+        """Asynchronously enqueue opponent JIT compute from pre-staged device arrays."""
+        if staged is None:
+            return None
+
+        ot = self.opp_type
+        if ot == "mortal0308":
+            mode, dev_tuple = staged
+            if mode == "packed":
+                assert self.mortal_jit_packed is not None
+                obs_bin_d, obs_cont_d, mask46_d = dev_tuple
+                return self.mortal_jit_packed(
+                    self.params, self.vmem_weights, obs_bin_d, obs_cont_d, mask46_d
+                )
+            obs_d, mask46_d = dev_tuple
+            return self._run_mortal_obs(obs_d, mask46_d)
+
+        if ot == "epsilon760":
+            if isinstance(staged, tuple) and len(staged) >= 2 and isinstance(staged[0], str):
+                mode = staged[0]
+                if mode == "split_2d":
+                    assert self.eps_jit_2d is not None
+                    _, dev_main, spec_main, n_main, dev_strag, spec_strag, n_strag = staged
+                    act0 = self.eps_jit_2d(self.params, *dev_main, spec_main)
+                    act1 = self.eps_jit_2d(self.params, *dev_strag, spec_strag)
+                    return ("split", act0, n_main, act1, n_strag)
+                if mode == "single_2d":
+                    assert self.eps_jit_2d is not None
+                    _, dev_main, spec_main = staged
+                    return self.eps_jit_2d(self.params, *dev_main, spec_main)
+                if mode == "split_flat":
+                    assert self.eps_jit_flat is not None
+                    _, dev_main, spec_main, n_main, dev_strag, spec_strag, n_strag = staged
+                    act0 = self.eps_jit_flat(self.params, *dev_main, spec_main)
+                    act1 = self.eps_jit_flat(self.params, *dev_strag, spec_strag)
+                    return ("split", act0, n_main, act1, n_strag)
+                if mode == "single_flat":
+                    assert self.eps_jit_flat is not None
+                    _, dev_main, spec_main = staged
+                    return self.eps_jit_flat(self.params, *dev_main, spec_main)
+                if mode == "split":
+                    _, dev_main, n_main, dev_strag, n_strag = staged
+                    act0 = self.jit_fn(self.params, dev_main)
+                    act1 = self.jit_fn(self.params, dev_strag)
+                    return ("split", act0, n_main, act1, n_strag)
+                return self.jit_fn(self.params, staged[1])
+            return self.jit_fn(self.params, staged)
+
+        if ot == "v71":
+            mode, dev_tuple = staged
+            if mode == "packed":
+                assert self.v71_jit_packed is not None
+                tok_d, cw_d, n_leg_d = dev_tuple
+                return self.v71_jit_packed(
+                    self.params, self.vmem_weights, self.v71_scorer_weights, tok_d, cw_d, n_leg_d
+                )
+            tok_d, cands_d, n_leg_d = dev_tuple
+            return self.jit_fn(
+                self.params, self.vmem_weights, self.v71_scorer_weights, tok_d, cands_d, n_leg_d
+            )
+
+        tok_d, ev_d, el_d, desc_d, lc_d = staged
+        return self.jit_fn(self.params, tok_d, ev_d, el_d, desc_d, lc_d)
+
+    def put_and_launch(self, prep: dict[str, Any], is_cpu: bool) -> Any:
+        return self.launch_staged(self.stage_to_device(prep, is_cpu))
+
+    def launch_mortal_p2_async(self, p2: dict[str, Any], is_cpu: bool) -> jax.Array:
+        if "obs_bin" in p2 and self.mortal_jit_packed is not None:
+            host_p2 = (
+                self._prep_host_arr(p2["obs_bin"], is_cpu, flatten=True),
+                self._prep_host_arr(p2["obs_cont"], is_cpu, flatten=True),
+                self._prep_host_arr(p2["mask46"], is_cpu),
+            )
+            obs_bin_d, obs_cont_d, m46_d = jax.device_put(host_p2, self.sharding)
+            return self.mortal_jit_packed(
+                self.params, self.vmem_weights, obs_bin_d, obs_cont_d, m46_d
+            )
+
+        obs = self._prep_host_arr(p2["obs"], is_cpu)
+        m46 = self._prep_host_arr(p2["mask46"], is_cpu)
+        obs_d, m46_d = jax.device_put((obs, m46), self.sharding)
+        return self._run_mortal_obs(obs_d, m46_d)
+
+    def launch_mortal_p2(self, p2: dict[str, Any], is_cpu: bool) -> np.ndarray:
+        return np.asarray(jax.device_get(self.launch_mortal_p2_async(p2, is_cpu)), dtype=np.int32)
+
+    def warmup_buckets(self, buckets: Sequence[int], p2_buckets: Sequence[int]) -> None:
+        ot = self.opp_type
+        use_packed = (
+            ot == "mortal0308" and self.use_packed_mortal and self.mortal_jit_packed is not None
+        )
+
+        def _warmup_mortal_b(bi: int) -> None:
+            if use_packed:
+                assert self.mortal_jit_packed is not None
+                obs_bin_d, obs_cont_d, m46_d = jax.device_put(
+                    (
+                        np.zeros((bi * MORTAL_SEQ_LEN * MORTAL_PACKED_BIN_WORDS,), dtype=np.uint32),
+                        np.zeros((bi * MORTAL_SEQ_LEN * MORTAL_PACKED_CONT_CH,), dtype=np.float32),
+                        np.ones((bi, MORTAL_ACT_SPACE), dtype=np.uint8),
+                    ),
+                    self.sharding,
+                )
+                self.mortal_jit_packed(
+                    self.params, self.vmem_weights, obs_bin_d, obs_cont_d, m46_d
+                ).block_until_ready()
+            else:
+                obs_d, m46_d = jax.device_put(
+                    (
+                        np.zeros((bi, MORTAL_SEQ_LEN, MORTAL_IN_CH), dtype=np.float32),
+                        np.ones((bi, MORTAL_ACT_SPACE), dtype=np.uint8),
+                    ),
+                    self.sharding,
+                )
+                self._run_mortal_obs(obs_d, m46_d).block_until_ready()
+
+        for b in buckets:
+            bi = int(b)
+            if ot == "mortal0308":
+                _warmup_mortal_b(bi)
+            elif ot == "v71":
+                if self.use_v71_cand_words and self.v71_jit_packed is not None and (bi % 16) == 0:
+                    tok_d, cw_d, n_leg_d = jax.device_put(
+                        (
+                            np.zeros((bi * V71_SEQ_LEN * V71_TOKEN_WIDTH,), dtype=np.uint16),
+                            np.zeros((4 * bi * V71_MAX_LEGAL_CANDS,), dtype=np.uint32),
+                            np.ones((bi,), dtype=np.int32),
+                        ),
+                        self.sharding,
+                    )
+                    self.v71_jit_packed(
+                        self.params,
+                        self.vmem_weights,
+                        self.v71_scorer_weights,
+                        tok_d,
+                        cw_d,
+                        n_leg_d,
+                    ).block_until_ready()
+                else:
+                    tok_d, cands_d, n_leg_d = jax.device_put(
+                        (
+                            np.zeros((bi * V71_SEQ_LEN * V71_TOKEN_WIDTH,), dtype=np.uint16),
+                            np.full(
+                                (bi * V71_MAX_LEGAL_CANDS * V71_ACTION_WIDTH,), -1, dtype=np.int8
+                            ),
+                            np.ones((bi,), dtype=np.int32),
+                        ),
+                        self.sharding,
+                    )
+                    self.jit_fn(
+                        self.params,
+                        self.vmem_weights,
+                        self.v71_scorer_weights,
+                        tok_d,
+                        cands_d,
+                        n_leg_d,
+                    ).block_until_ready()
+            elif ot == "v72":
+                tok_d, ev_d, el_d, desc_d, lc_d = jax.device_put(
+                    (
+                        np.zeros((bi * 39 * 128,), dtype=np.uint16),
+                        np.zeros((bi, 72), dtype=np.uint32),
+                        np.zeros((bi,), dtype=np.int32),
+                        np.full((bi, 32, 16), -1, dtype=np.int8),
+                        np.ones((bi,), dtype=np.int32),
+                    ),
+                    self.sharding,
+                )
+                self.jit_fn(self.params, tok_d, ev_d, el_d, desc_d, lc_d).block_until_ready()
+            # Note: epsilon760 warmup is performed on the first live prepared batch schema
+            # because its exact bucket triple `(max_ev, max_tr, max_act)` is driven by C++.
+        if ot == "mortal0308":
+            for bp2 in p2_buckets:
+                bi = int(bp2)
+                if bi in buckets:
+                    continue
+                _warmup_mortal_b(bi)
+
+
+def create_ext_eval_pool(cfg: ExtEvalConfig, *, is_cpu: bool = False) -> ExtEvalPool:
+    """Instantiate the native nanobind `ExtEvalPool` from `_mahcu_tpu_ext`."""
+    try:
+        mext = importlib.import_module("_mahcu_tpu_ext")
+    except ImportError as exc:
+        raise ImportError(
+            "Native `_mahcu_tpu_ext` extension not found; build `hydra3_tpu/cpp` first."
+        ) from exc
+    pool_cls = getattr(mext, "ExtEvalPool", None)
+    if pool_cls is None:
+        raise AttributeError(
+            "`_mahcu_tpu_ext.ExtEvalPool` is not bound yet; wire `ExtEvalPool` in "
+            "`hydra3_tpu/cpp/mahcu_tpu_nb.cpp` matching the protocol in `eval_ext_tpu.py`."
+        )
+    opp_norm = str(cfg.opp_type).strip().lower()
+    req_threads = int(cfg.num_threads)
+    if opp_norm == "mortal0308" and (not is_cpu):
+        # Leave 6 vCPUs free on large TPU hosts so PJRT H2D Transpose and concurrent Pass-2
+        # encoding never starve behind full-host C++ ExtWorkPool saturation.
+        n_cpus = os.cpu_count() or 0
+        if n_cpus >= 16:
+            max_mortal_threads = max(1, n_cpus - 6)
+            if req_threads <= 0 or req_threads > max_mortal_threads:
+                req_threads = max_mortal_threads
+    base_kw: dict[str, Any] = {
+        "tables_dir": str(cfg.tables_dir),
+        "batch_per_cohort": int(cfg.cohort_batch),
+        "num_cohorts": 2,
+        "num_threads": req_threads,
+        "opp_type": str(cfg.opp_type),
+    }
+    if opp_norm == "mortal0308":
+        try:
+            return pool_cls(**base_kw, packed_mortal=True)
+        except TypeError:
+            pass
+    if opp_norm == "epsilon760":
+        try:
+            return pool_cls(**base_kw, epsilon_rel_attr=True)
+        except TypeError:
+            pass
+    return pool_cls(**base_kw)
+
+
+def evaluate_ext_tpu(
+    cfg: ExtEvalConfig,
+    pool: ExtEvalPool | None = None,
+    *,
+    device: jax.Device | None = None,
+    hero_params_override: ParamsDict | None = None,
+    opp_adapter_override: Any = None,
+) -> dict[str, Any]:
+    """Run double-buffered ping/pong canonical external evaluation on TPU v6e-1 (or CPU tests).
+
+    Overlaps C++ multi-threaded host step + obs/SP encoding on Cohort B via a dedicated
+    `ThreadPoolExecutor(max_workers=1)` strictly in parallel with async TPU JIT execution of
+    Hero v7.2 + Opponent (`mortal0308` / `epsilon760` / `v71` / `v72`) on Cohort A.
+    """
+    opp_type = str(cfg.opp_type).strip().lower()
+    if opp_type not in VALID_OPP_TYPES:
+        raise ValueError(f"Unsupported opp_type={cfg.opp_type!r}; valid={sorted(VALID_OPP_TYPES)}")
+    opp_prec, _ = cfg.resolve_opp_prec()
+
+    dev = device or jax.devices()[0]
+    sh = jax.sharding.SingleDeviceSharding(dev)
+    is_cpu = dev.platform == "cpu"
+    tpu_info = detect_tpu_kernel_config("xla" if is_cpu else cfg.kernel_backend)
+    eff_backend: KernelBackend = "xla" if is_cpu else cfg.kernel_backend
+    _, rkops = make_kernel_ops(eff_backend)
+
+    # 1. Load Hero v7.2 Actor EMA (slim 34-leaf EvalInferParams + 6L stacked rollout weights)
+    if hero_params_override is not None:
+        hero_cfg = V72ModelConfig.from_preset(cfg.cand_arch)
+        hero_d = jax.device_put(hero_params_override, sh)
+        mega = rkops.get("rollout_mega_6l")
+        use_mega = (
+            mega is not None
+            and hasattr(mega, "pack_weights")
+            and hero_cfg.depth == 6
+            and hero_cfg.rec_loops == 1
+            and hero_cfg.enable_attn_res
+            and hero_cfg.enable_graph_bias
+        )
+        stacked = jax.jit(lambda p: mega.pack_weights(p, hero_cfg))(hero_d) if use_mega else None
+        hero_inf = jax.jit(lambda p, sw: pack_eval_infer_params(p, hero_cfg, sw))(hero_d, stacked)
+    else:
+        hero_cfg, hero_inf = _load_v72_infer_params(cfg.cand_ckpt, cfg.cand_arch, rkops, dev)
+    hero_jit = _make_v72_greedy_jit(hero_cfg, rkops)
+
+    # 2. Load Opponent TPU adapter
+    opp_adapter = (
+        opp_adapter_override
+        if opp_adapter_override is not None
+        else _OpponentAdapter(
+            opp_type,
+            cfg.opp_ckpt,
+            cfg.opp_arch,
+            opp_prec,
+            rkops,
+            dev,
+            use_pallas=(eff_backend != "xla"),
+        )
+    )
+
+    # 3. Initialize C++ ExtEvalPool & reset canonical duplicate-deal queue
+    eval_pool = pool if pool is not None else create_ext_eval_pool(cfg, is_cpu=is_cpu)
+    cohort_b = int(eval_pool.batch_per_cohort)
+    n_cohorts = min(2, int(eval_pool.num_cohorts))
+    buckets = cfg.resolve_buckets(cohort_b)
+    p2_buckets = tuple(int(x) for x in cfg.p2_buckets)
+
+    # Enable lossless bit-packed Mortal observations and compact Epsilon rel_attr + 2-way split.
+    eval_pool_any: Any = eval_pool
+    if opp_type == "mortal0308" and hasattr(eval_pool_any, "packed_mortal"):
+        eval_pool_any.packed_mortal = True
+    if opp_type == "epsilon760" and hasattr(eval_pool_any, "epsilon_rel_attr"):
+        eval_pool_any.epsilon_rel_attr = True
+    use_packed_mortal = opp_type == "mortal0308" and bool(
+        getattr(eval_pool_any, "packed_mortal", False)
+    )
+    if isinstance(opp_adapter, _OpponentAdapter):
+        opp_adapter.use_packed_mortal = use_packed_mortal
+
+    eval_pool.reset_ext_eval(
+        seed=int(cfg.seed),
+        total_games=int(cfg.games),
+        bidirectional=bool(cfg.bidirectional),
+        indep_dir_seeds=bool(cfg.indep_dir_seeds),
+        use_aivat=bool(cfg.use_aivat),
+        opp_type=opp_type,
+    )
+
+    # 4. Warm up all static buckets BEFORE starting the eval wall clock (ZERO mid-eval compiles!)
+    if (not is_cpu) or cfg.warmup_on_cpu:
+        for b in buckets:
+            bi = int(b)
+            tok_d, ev_d, el_d, desc_d, lc_d = jax.device_put(
+                (
+                    np.zeros((bi * 39 * 128,), dtype=np.uint16),
+                    np.zeros((bi, 72), dtype=np.uint32),
+                    np.zeros((bi,), dtype=np.int32),
+                    np.full((bi, 32, 16), -1, dtype=np.int8),
+                    np.ones((bi,), dtype=np.int32),
+                ),
+                sh,
+            )
+            hero_jit(hero_inf, tok_d, ev_d, el_d, desc_d, lc_d).block_until_ready()
+        opp_adapter.warmup_buckets(buckets, p2_buckets)
+
+    has_async_opp_stage = hasattr(opp_adapter, "stage_to_device") and hasattr(
+        opp_adapter, "launch_staged"
+    )
+
+    def _copy_if_cpu(arr: np.ndarray, *, flatten: bool = False) -> np.ndarray:
+        src = np.array(arr, copy=True) if is_cpu else arr
+        return src.reshape(-1) if flatten else src
+
+    def _stage_hero_only(prep: dict[str, Any]) -> tuple[jax.Array, ...] | None:
+        if int(prep.get("n_hero", 0)) <= 0:
+            return None
+        hero_host = (
+            _copy_if_cpu(prep["hero_tok_pad128_u16"], flatten=True),
+            _copy_if_cpu(prep["hero_events_u32"]),
+            _copy_if_cpu(prep["hero_event_lens"]),
+            _copy_if_cpu(prep["hero_desc_bk"]),
+            _copy_if_cpu(prep["hero_legal_counts"]),
+        )
+        return jax.device_put(hero_host, sh)
+
+    def _stage_prep(prep: dict[str, Any], *, defer_opp_stage: bool = False) -> _StagedCohort:
+        if bool(prep.get("cohort_done", False)):
+            return _StagedCohort(cohort_done=True)
+
+        hero_args = _stage_hero_only(prep)
+
+        opp_staged: Any = None
+        opp_raw_prep: dict[str, Any] | None = None
+        if int(prep.get("n_opp", 0)) > 0:
+            if has_async_opp_stage and (not defer_opp_stage):
+                opp_staged = opp_adapter.stage_to_device(prep, is_cpu)
+            else:
+                opp_raw_prep = prep
+        return _StagedCohort(
+            cohort_done=False,
+            hero_args=hero_args,
+            opp_staged=opp_staged,
+            opp_raw_prep=opp_raw_prep,
+        )
+
+    def _launch_hero_staged(staged: _StagedCohort) -> jax.Array | None:
+        return hero_jit(hero_inf, *staged.hero_args) if staged.hero_args is not None else None
+
+    def _launch_opp_staged(staged: _StagedCohort) -> Any:
+        if has_async_opp_stage:
+            if staged.opp_staged is not None:
+                return opp_adapter.launch_staged(staged.opp_staged)
+            if staged.opp_raw_prep is not None:
+                return opp_adapter.launch_staged(
+                    opp_adapter.stage_to_device(staged.opp_raw_prep, is_cpu)
+                )
+            return None
+        if staged.opp_raw_prep is not None:
+            raw_strag = staged.opp_raw_prep.get("opp_batch_strag")
+            n_strag = int(staged.opp_raw_prep.get("n_opp_strag", 0))
+            if raw_strag is not None and n_strag > 0:
+                n_main = int(
+                    staged.opp_raw_prep.get("n_opp_main", staged.opp_raw_prep.get("n_opp", 0))
+                )
+                act0 = opp_adapter.put_and_launch(staged.opp_raw_prep, is_cpu)
+                act1 = opp_adapter.put_and_launch(
+                    {"n_opp": n_strag, "opp_batch": raw_strag}, is_cpu
+                )
+                return ("split", act0, n_main, act1, n_strag)
+            return opp_adapter.put_and_launch(staged.opp_raw_prep, is_cpu)
+        return None
+
+    def _launch_staged(staged: _StagedCohort) -> tuple[jax.Array | None, Any]:
+        return _launch_hero_staged(staged), _launch_opp_staged(staged)
+
+    has_async_mortal_p2 = hasattr(opp_adapter, "launch_mortal_p2_async")
+    _pool_step_mortal_p1: Callable[..., None] | None = (
+        getattr(eval_pool, "step_mortal_phase1_nonp2", None) if opp_type == "mortal0308" else None
+    )
+    _pool_step_mortal_p2: Callable[..., dict[str, Any]] | None = (
+        getattr(eval_pool, "step_mortal_phase2_finish", None) if opp_type == "mortal0308" else None
+    )
+    _pool_find_mortal_p2: Callable[..., int] | None = (
+        getattr(eval_pool, "find_mortal_pass2_lanes", None) if opp_type == "mortal0308" else None
+    )
+    _pool_encode_mortal_p2: Callable[..., dict[str, Any]] | None = (
+        getattr(eval_pool, "encode_mortal_pass2_batch", None) if opp_type == "mortal0308" else None
+    )
+    has_mortal_split_step = (_pool_step_mortal_p1 is not None) and (
+        _pool_step_mortal_p2 is not None
+    )
+    has_mortal_split_p2 = (
+        (_pool_find_mortal_p2 is not None)
+        and (_pool_encode_mortal_p2 is not None)
+        and has_mortal_split_step
+        and has_async_mortal_p2
+    )
+
+    if opp_type == "mortal0308":
+        _pool_step_mortal = eval_pool.step_and_prepare_mortal
+
+        def _submit_step(
+            cohort: int,
+            hero_idx: np.ndarray | None,
+            opp_act: np.ndarray | None,
+            opp_p2: np.ndarray | None,
+        ) -> dict[str, Any]:
+            return _pool_step_mortal(cohort, hero_idx, opp_act, opp_p2, buckets, buckets)
+    else:
+        _pool_step_idx = (
+            eval_pool.step_and_prepare_epsilon
+            if opp_type == "epsilon760"
+            else (
+                eval_pool.step_and_prepare_v71
+                if opp_type == "v71"
+                else eval_pool.step_and_prepare_v72
+            )
+        )
+
+        def _submit_step(
+            cohort: int,
+            hero_idx: np.ndarray | None,
+            opp_act: np.ndarray | None,
+            opp_p2: np.ndarray | None,
+        ) -> dict[str, Any]:
+            del opp_p2
+            return _pool_step_idx(cohort, hero_idx, opp_act, buckets, buckets)
+
+    # Keep opp H2D pre-staged in host_exec (zero PJRT Transpose contention with early
+    # 44-thread `step_mortal_phase1_nonp2` while preserving `pre_p1 = 0.00 ms`!).
+    defer_mortal_opp_h2d = False
+
+    def _step_and_stage(
+        cohort: int,
+        hero_idx: np.ndarray | None,
+        opp_act: np.ndarray | None,
+        opp_p2: np.ndarray | None,
+    ) -> _StagedCohort:
+        prep = _submit_step(cohort, hero_idx, opp_act, opp_p2)
+        return _stage_prep(prep, defer_opp_stage=defer_mortal_opp_h2d)
+
+    def _finish_mortal_p2_and_stage(
+        cohort: int,
+        p1_fut: Future[None],
+        opp_p2: np.ndarray,
+    ) -> _StagedCohort:
+        p1_fut.result()
+        assert _pool_step_mortal_p2 is not None
+        prep = _pool_step_mortal_p2(cohort, opp_p2, buckets, buckets)
+        return _stage_prep(prep, defer_opp_stage=defer_mortal_opp_h2d)
+
+    def _d2h_pair(
+        pend: tuple[jax.Array | None, Any],
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        h_d, o_d = pend
+        if isinstance(o_d, tuple) and len(o_d) == 5 and o_d[0] == "split":
+            _, act0_d, n0, act1_d, n1 = o_d
+            if h_d is not None:
+                h_raw, a0_raw, a1_raw = jax.device_get((h_d, act0_d, act1_d))
+                h_np: np.ndarray | None = np.asarray(h_raw, dtype=np.int32)
+            else:
+                a0_raw, a1_raw = jax.device_get((act0_d, act1_d))
+                h_np = None
+            a0_np = np.asarray(a0_raw, dtype=np.int32)[: int(n0)]
+            a1_np = np.asarray(a1_raw, dtype=np.int32)[: int(n1)]
+            return h_np, np.concatenate((a0_np, a1_np), axis=0)
+        if h_d is not None and o_d is not None:
+            h_raw, o_raw = jax.device_get((h_d, o_d))
+            return np.asarray(h_raw, dtype=np.int32), np.asarray(o_raw, dtype=np.int32)
+        if h_d is not None:
+            return np.asarray(jax.device_get(h_d), dtype=np.int32), None
+        if o_d is not None:
+            return None, np.asarray(jax.device_get(o_d), dtype=np.int32)
+        return None, None
+
+    def _d2h_and_resolve_p2(
+        cohort: int,
+        pend: tuple[jax.Array | None, Any],
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        h_np, o_np = _d2h_pair(pend)
+        p2_np: np.ndarray | None = None
+        if opp_type == "mortal0308" and o_np is not None:
+            p2 = eval_pool.check_mortal_pass2(cohort, o_np, p2_buckets)
+            if int(p2.get("n_pass2", 0)) > 0:
+                p2_np = opp_adapter.launch_mortal_p2(p2, is_cpu)
+        return h_np, o_np, p2_np
+
+    # 5. Prepare and stage initial ticks for all cohorts, then start timed ping/pong execution
+    initial_preps = [
+        eval_pool.prepare_cohort_initial(c, buckets, buckets) for c in range(n_cohorts)
+    ]
+    sample_ob: dict[str, Any] | None = next(
+        (p["opp_batch"] for p in initial_preps if isinstance(p.get("opp_batch"), dict)),
+        None,
+    )
+    use_2d_eps_warmup = (
+        any(isinstance(p.get("opp_batch_2d"), dict) for p in initial_preps)
+        and isinstance(opp_adapter, _OpponentAdapter)
+        and opp_adapter.eps_jit_2d is not None
+    )
+    use_flat_eps_warmup = (not use_2d_eps_warmup) and any(
+        isinstance(p.get("opp_batch_flat"), dict) for p in initial_preps
+    )
+    if (
+        opp_type == "epsilon760"
+        and ((not is_cpu) or cfg.warmup_on_cpu)
+        and opp_adapter_override is None
+        and sample_ob is not None
+    ):
+        pack_eps_2d_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+        if use_2d_eps_warmup:
+            vmem_mod = importlib.import_module("hydra3_tpu.ext.epsilon_vmem")
+            pack_eps_2d_fn = vmem_mod.pack_eps_dict_to_2d
+        eps_warmup_buckets = tuple(
+            sorted(set(buckets) | ({64} if (buckets and max(buckets) >= 128) else set()))
+        )
+        for bi in eps_warmup_buckets:
+            for ev_m, tr_m, act_m in ((32, 48, 48), (64, 64, 48), (112, 96, 48)):
+                w_batch: dict[str, Any] = {}
+                for k, v in sample_ob.items():
+                    if not isinstance(v, np.ndarray):
+                        w_batch[k] = v
+                        continue
+                    shp = list(v.shape)
+                    shp[0] = int(bi)
+                    if k in ("event_cat", "event_scalar"):
+                        shp[1] = ev_m
+                    elif k == "rel_codes":
+                        shp[1] = 39 + ev_m
+                        shp[2] = 39 + ev_m
+                    elif k == "rel_attr":
+                        shp[1] = 39 + ev_m
+                        shp[2] = 9
+                    elif k in (
+                        "trans_cat",
+                        "trans_scalar",
+                        "trans_code",
+                        "trans_flags",
+                        "discard_exact",
+                    ):
+                        shp[1] = tr_m
+                    elif k in ("action_col", "action_exact", "prior"):
+                        shp[1] = act_m
+                    arr = np.zeros(tuple(shp), dtype=v.dtype)
+                    if k == "n_events":
+                        arr[:] = ev_m
+                    elif k == "n_actions":
+                        arr[:] = min(act_m, 14)
+                    elif k == "rel_attr":
+                        arr[:, 0, 2] = ev_m + 1
+                    w_batch[k] = arr
+                w_prep: dict[str, Any] = {"n_opp": int(bi), "opp_batch": w_batch}
+                if pack_eps_2d_fn is not None:
+                    w_prep["opp_batch_2d"] = pack_eps_2d_fn(w_batch)
+                elif use_flat_eps_warmup:
+                    w_prep["opp_batch_flat"] = _pack_eps_dict_to_flat(w_batch)
+                out_w = opp_adapter.put_and_launch(w_prep, False)
+                if out_w is not None:
+                    out_w.block_until_ready()
+
+    ready: list[_StagedCohort | None] = [_stage_prep(p) for p in initial_preps]
+    cohort_done: list[bool] = [r.cohort_done if r is not None else True for r in ready]
+
+    xprof_active = False
+    xprof_dir = str(cfg.profile_xprof_dir).strip()
+    xprof_start = max(0, int(cfg.profile_xprof_start_tick))
+    xprof_end = xprof_start + max(1, int(cfg.profile_xprof_ticks))
+
+    gc_was_enabled = gc.isenabled()
+    if gc_was_enabled:
+        gc.collect()
+        gc.disable()
+
+    t0 = time.perf_counter()
+    eval_wall_s = 0.0
+    ticks = 0
+    try:
+        if n_cohorts == 2:
+            tpu_pending: list[tuple[jax.Array | None, Any] | None] = [None, None]
+            host_future: list[Future[_StagedCohort] | None] = [None, None]
+            mortal_handle: list[_MortalStagedHandle | None] = [None, None]
+            use_mortal_2stage = (opp_type == "mortal0308") and has_async_opp_stage
+
+            with (
+                ThreadPoolExecutor(max_workers=1) as host_exec,
+                ThreadPoolExecutor(max_workers=1) as h2d_exec,
+            ):
+
+                def _publish_mortal_2stage(
+                    prep: dict[str, Any], handle: _MortalStagedHandle
+                ) -> None:
+                    if bool(prep.get("cohort_done", False)):
+                        handle.cohort_done = True
+                        return
+                    handle.hero_args = _stage_hero_only(prep)
+                    # Defer `h2d_exec.submit` until AFTER `hero_ev.set()` + `Hero(cur)`
+                    # enqueue on main thread so `h2d_exec` never holds the GIL across
+                    # `hero_ev.wait()` wakeup (`-0.39 ms/tick` critical-path GIL win).
+                    if int(prep.get("n_opp", 0)) > 0:
+                        handle.opp_prep = prep
+
+                def _step_and_stage_mortal_2stage(
+                    cohort: int,
+                    hero_idx: np.ndarray | None,
+                    opp_act: np.ndarray | None,
+                    opp_p2: np.ndarray | None,
+                    handle: _MortalStagedHandle,
+                ) -> None:
+                    try:
+                        prep = _submit_step(cohort, hero_idx, opp_act, opp_p2)
+                        _publish_mortal_2stage(prep, handle)
+                        handle.ok = True
+                    finally:
+                        handle.hero_ev.set()
+
+                def _finish_mortal_p2_and_stage_2stage(
+                    cohort: int,
+                    p1_fut: Future[None],
+                    opp_p2: np.ndarray,
+                    handle: _MortalStagedHandle,
+                ) -> None:
+                    try:
+                        p1_fut.result()
+                        assert _pool_step_mortal_p2 is not None
+                        prep = _pool_step_mortal_p2(cohort, opp_p2, buckets, buckets)
+                        _publish_mortal_2stage(prep, handle)
+                        handle.ok = True
+                    finally:
+                        handle.hero_ev.set()
+
+                def _submit_mortal_full(
+                    cohort: int,
+                    hero_idx: np.ndarray | None,
+                    opp_act: np.ndarray | None,
+                    opp_p2: np.ndarray | None,
+                ) -> None:
+                    if use_mortal_2stage:
+                        h = _MortalStagedHandle()
+                        mortal_handle[cohort] = h
+                        h.step_fut = host_exec.submit(
+                            _step_and_stage_mortal_2stage, cohort, hero_idx, opp_act, opp_p2, h
+                        )
+                    else:
+                        host_future[cohort] = host_exec.submit(
+                            _step_and_stage, cohort, hero_idx, opp_act, opp_p2
+                        )
+
+                def _submit_mortal_p2_finish(
+                    cohort: int,
+                    p1_fut: Future[None],
+                    opp_p2: np.ndarray,
+                ) -> None:
+                    if use_mortal_2stage:
+                        h = _MortalStagedHandle()
+                        mortal_handle[cohort] = h
+                        h.step_fut = host_exec.submit(
+                            _finish_mortal_p2_and_stage_2stage, cohort, p1_fut, opp_p2, h
+                        )
+                    else:
+                        host_future[cohort] = host_exec.submit(
+                            _finish_mortal_p2_and_stage, cohort, p1_fut, opp_p2
+                        )
+
+                # Prime Cohort 0 asynchronously on TPU (already staged in HBM!)
+                if (not cohort_done[0]) and ready[0] is not None:
+                    tpu_pending[0] = _launch_staged(ready[0])
+                    ready[0] = None
+
+                cur = 1
+                while (
+                    (not (cohort_done[0] and cohort_done[1]))
+                    or (tpu_pending[0] is not None)
+                    or (tpu_pending[1] is not None)
+                    or (host_future[0] is not None)
+                    or (host_future[1] is not None)
+                    or (mortal_handle[0] is not None)
+                    or (mortal_handle[1] is not None)
+                ) and ticks < cfg.max_ticks:
+                    if xprof_dir and (not xprof_active) and ticks == xprof_start:
+                        Path(xprof_dir).mkdir(parents=True, exist_ok=True)
+                        jax.profiler.start_trace(xprof_dir)
+                        xprof_active = True
+
+                    other = 1 - cur
+                    pend_other = tpu_pending[other]
+
+                    if opp_type == "mortal0308" and pend_other is not None:
+                        # SOL-P10 Zero-Bubble Mortal Pipeline (2-stage Hero-first H2D + Split P2):
+                        # 1. Wait ONLY `hero_ev` on `cur` (~0.45ms earlier than full opp H2D) and
+                        #    enqueue `Hero(cur)` immediately while `h2d_exec` finishes `Mortal_P1`
+                        #    H2D on `cur` behind `Hero(cur)` with 6 free vCPUs.
+                        # 2. D2H `other` + 20us `find_mortal_pass2_lanes`: if `n_p2 > 0`, launch
+                        #    `step_mortal_phase1_nonp2` on `host_exec` IMMEDIATELY (~0.35ms earlier)
+                        #    while running DRF `encode_mortal_pass2_batch` + `launch_mortal_p2_async`
+                        #    on the main thread concurrently.
+                        # 3. Await `cur`'s `opp_fut` (already done on `h2d_exec`) -> launch
+                        #    `Mortal_P1(cur)` directly behind `Mortal_P2(other)` on TPU.
+                        # 4. Await `p2_d` -> queue zero-copy `step_mortal_phase2_finish` on
+                        #    `host_exec` right behind `p1_fut`.
+                        cur_handle = mortal_handle[cur]
+                        if cur_handle is not None:
+                            mortal_handle[cur] = None
+                            cur_handle.hero_ev.wait()
+                            if not cur_handle.ok:
+                                assert cur_handle.step_fut is not None
+                                cur_handle.step_fut.result()
+                            cohort_done[cur] = cur_handle.cohort_done
+
+                        fut_cur = host_future[cur]
+                        if fut_cur is not None:
+                            res_cur = fut_cur.result()
+                            host_future[cur] = None
+                            cohort_done[cur] = res_cur.cohort_done
+                            ready[cur] = None if cohort_done[cur] else res_cur
+
+                        staged_cur: _StagedCohort | None = None
+                        cur_h_d: jax.Array | None = None
+                        launch_cur_from_handle = False
+                        if (not cohort_done[cur]) and tpu_pending[cur] is None:
+                            if cur_handle is not None:
+                                launch_cur_from_handle = True
+                                cur_h_d = (
+                                    hero_jit(hero_inf, *cur_handle.hero_args)
+                                    if cur_handle.hero_args is not None
+                                    else None
+                                )
+                                if cur_handle.opp_prep is not None:
+                                    cur_handle.opp_fut = h2d_exec.submit(
+                                        opp_adapter.stage_to_device, cur_handle.opp_prep, is_cpu
+                                    )
+                                    cur_handle.opp_prep = None
+                            elif ready[cur] is not None:
+                                staged_cur = ready[cur]
+                                ready[cur] = None
+                                cur_h_d = _launch_hero_staged(staged_cur)
+
+                        tpu_pending[other] = None
+                        h_np, o_np = _d2h_pair(pend_other)
+                        p2_d: jax.Array | None = None
+                        p2_np: np.ndarray | None = None
+                        p1_fut: Future[None] | None = None
+                        if o_np is not None:
+                            if has_mortal_split_p2:
+                                assert _pool_find_mortal_p2 is not None
+                                assert _pool_encode_mortal_p2 is not None
+                                assert _pool_step_mortal_p1 is not None
+                                n_p2 = int(_pool_find_mortal_p2(other, o_np))
+                                if n_p2 > 0:
+                                    p1_fut = host_exec.submit(
+                                        _pool_step_mortal_p1, other, h_np, o_np
+                                    )
+                                    p2 = _pool_encode_mortal_p2(other, p2_buckets)
+                                    p2_d = opp_adapter.launch_mortal_p2_async(p2, is_cpu)
+                            else:
+                                p2 = eval_pool.check_mortal_pass2(other, o_np, p2_buckets)
+                                if int(p2.get("n_pass2", 0)) > 0:
+                                    if has_async_mortal_p2:
+                                        if has_mortal_split_step:
+                                            assert _pool_step_mortal_p1 is not None
+                                            p1_fut = host_exec.submit(
+                                                _pool_step_mortal_p1, other, h_np, o_np
+                                            )
+                                        p2_d = opp_adapter.launch_mortal_p2_async(p2, is_cpu)
+                                    else:
+                                        p2_np = opp_adapter.launch_mortal_p2(p2, is_cpu)
+
+                        if p2_d is None and p1_fut is None:
+                            _submit_mortal_full(other, h_np, o_np, p2_np)
+
+                        if launch_cur_from_handle:
+                            assert cur_handle is not None
+                            cur_opp_staged = (
+                                cur_handle.opp_fut.result()
+                                if cur_handle.opp_fut is not None
+                                else None
+                            )
+                            cur_o_d = (
+                                opp_adapter.launch_staged(cur_opp_staged)
+                                if cur_opp_staged is not None
+                                else None
+                            )
+                            tpu_pending[cur] = (cur_h_d, cur_o_d)
+                        elif staged_cur is not None:
+                            cur_o_d = _launch_opp_staged(staged_cur)
+                            tpu_pending[cur] = (cur_h_d, cur_o_d)
+
+                        if p2_d is not None:
+                            p2_np = np.asarray(jax.device_get(p2_d), dtype=np.int32)
+                            if p1_fut is not None:
+                                _submit_mortal_p2_finish(other, p1_fut, p2_np)
+                            else:
+                                _submit_mortal_full(other, h_np, o_np, p2_np)
+                    else:
+                        # Retrieve `cur` pre-staged TPU inputs prepared in background thread
+                        cur_handle = mortal_handle[cur]
+                        if cur_handle is not None:
+                            mortal_handle[cur] = None
+                            cur_handle.hero_ev.wait()
+                            if not cur_handle.ok:
+                                assert cur_handle.step_fut is not None
+                                cur_handle.step_fut.result()
+                            cohort_done[cur] = cur_handle.cohort_done
+                            if cohort_done[cur]:
+                                ready[cur] = None
+                            else:
+                                if cur_handle.opp_fut is not None:
+                                    cur_opp_staged = cur_handle.opp_fut.result()
+                                elif cur_handle.opp_prep is not None:
+                                    cur_opp_staged = opp_adapter.stage_to_device(
+                                        cur_handle.opp_prep, is_cpu
+                                    )
+                                    cur_handle.opp_prep = None
+                                else:
+                                    cur_opp_staged = None
+                                ready[cur] = _StagedCohort(
+                                    cohort_done=False,
+                                    hero_args=cur_handle.hero_args,
+                                    opp_staged=cur_opp_staged,
+                                )
+
+                        fut_cur = host_future[cur]
+                        if fut_cur is not None:
+                            res_cur = fut_cur.result()
+                            host_future[cur] = None
+                            cohort_done[cur] = res_cur.cohort_done
+                            ready[cur] = None if cohort_done[cur] else res_cur
+
+                        # Launch `cur` asynchronously on TPU FIRST (0 H2D wait, inputs in HBM!)
+                        if (
+                            (not cohort_done[cur])
+                            and ready[cur] is not None
+                            and tpu_pending[cur] is None
+                        ):
+                            tpu_pending[cur] = _launch_staged(ready[cur])
+                            ready[cur] = None
+
+                        # While TPU executes `cur`, D2H `other` and launch overlapped C++ + H2D!
+                        if pend_other is not None:
+                            tpu_pending[other] = None
+                            h_np, o_np, p2_np = _d2h_and_resolve_p2(other, pend_other)
+                            host_future[other] = host_exec.submit(
+                                _step_and_stage, other, h_np, o_np, p2_np
+                            )
+
+                    ticks += 1
+                    if xprof_active and ticks >= xprof_end:
+                        jax.profiler.stop_trace()
+                        xprof_active = False
+
+                    cur = other
+        else:
+            while (not cohort_done[0]) and ticks < cfg.max_ticks:
+                if xprof_dir and (not xprof_active) and ticks == xprof_start:
+                    Path(xprof_dir).mkdir(parents=True, exist_ok=True)
+                    jax.profiler.start_trace(xprof_dir)
+                    xprof_active = True
+                staged0 = ready[0]
+                assert staged0 is not None
+                pend0 = _launch_staged(staged0)
+                h_np, o_np, p2_np = _d2h_and_resolve_p2(0, pend0)
+                nxt = _step_and_stage(0, h_np, o_np, p2_np)
+                cohort_done[0] = nxt.cohort_done
+                ready[0] = None if cohort_done[0] else nxt
+                ticks += 1
+                if xprof_active and ticks >= xprof_end:
+                    jax.profiler.stop_trace()
+                    xprof_active = False
+        eval_wall_s = time.perf_counter() - t0
+    finally:
+        if xprof_active:
+            jax.profiler.stop_trace()
+        if gc_was_enabled:
+            gc.enable()
+            gc.collect()
+
+    # 6. Harvest completed quad outcomes, 20-ch AIVAT CVs, and 1v3/3v1 combat telemetry
+    harvest = eval_pool.get_finished_quad_aivat_and_combat()
+    q1_p = np.asarray(harvest.get("quads_1v3_p", np.empty((0, 4))), dtype=np.float64)
+    q1_sc = np.asarray(harvest.get("quads_1v3_score", np.empty((0,))), dtype=np.float64)
+    q1_cv = np.asarray(
+        harvest.get("quads_1v3_cv", np.zeros((q1_p.shape[0], AIVAT_CHANNELS))),
+        dtype=np.float64,
+    )
+    q3_p = np.asarray(harvest.get("quads_3v1_p", np.empty((0, 4))), dtype=np.float64)
+    q3_sc = np.asarray(harvest.get("quads_3v1_score", np.empty((0,))), dtype=np.float64)
+    q3_cv = np.asarray(
+        harvest.get("quads_3v1_cv", np.zeros((q3_p.shape[0], AIVAT_CHANNELS))),
+        dtype=np.float64,
+    )
+    cc_1v3 = EvalCombatCounts.from_array(harvest.get("combat_1v3"))
+    cc_3v1 = EvalCombatCounts.from_array(harvest.get("combat_3v1"))
+    games_timed_out = int(harvest.get("games_timed_out", 0))
+
+    summary = build_eval_json_summary(
+        cfg,
+        quads_1v3_p=q1_p,
+        quads_1v3_score=q1_sc,
+        quads_1v3_cv=q1_cv,
+        quads_3v1_p=q3_p,
+        quads_3v1_score=q3_sc,
+        quads_3v1_cv=q3_cv,
+        combat_1v3=cc_1v3,
+        combat_3v1=cc_3v1,
+        eval_wall_s=eval_wall_s,
+        games_timed_out=games_timed_out,
+        eff_batch_games=cohort_b * n_cohorts,
+        tpu_chip=tpu_info.chip_name,
+        nn_buckets=buckets,
+    )
+    if cfg.json_out:
+        atomic_write_json(cfg.json_out, summary)
+    return summary

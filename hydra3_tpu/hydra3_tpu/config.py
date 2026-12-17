@@ -248,9 +248,12 @@ class V72RlConfig:
     utility_mode: UtilityMode = "arena"
     lambda_4th: float = 8.5
 
-    # Optimization (Pion / MuonV72 / Full Cautious-AdamW + optional Hyperball)
+    # Optimization (Pion / MuonV72 / Clean AdamW / optional Cautious-AdamW + optional Hyperball)
     use_muon: bool = True
-    opt_mode: str = "auto"  # "auto" (adamw if !use_muon else muon), "pion", "muon", "adamw"
+    opt_mode: str = "auto"  # "auto", "pion", "muon", "adamw", "clean_adamw", "cautious_adamw"
+    cautious_adam_mask: bool = False
+    cautious_wd: bool = False
+    skip_actor_value_head: bool = True
     enable_hyperball: bool = False
     hyperball_lr_scale: float = 0.2
     actor_lr: float = 1.0e-4
@@ -293,7 +296,7 @@ class V72RlConfig:
     dr_control_variate: bool = True
     alpha_q_start: float = 0.0
     alpha_q_end: float = 1.0
-    alpha_q_warmup_gens: int = 20
+    alpha_q_warmup_gens: int = 40
     kl_ema_beta: float = 0.04
     kl_ema_forward: bool = True  # Forward-KL EMAgnet (arXiv:2606.23995); False => legacy Reverse-KL
     kl_bc_beta: float = 0.0  # Pure Zero-RL
@@ -360,7 +363,9 @@ class V72RlConfig:
     tv_critic_weight: float = 0.25  # Co-accumulated gradient weight before optimizer
     tv_critic_passes: int = 1  # Co-accumulated microbatches per critic minibatch
     tv_p_calib: float = 0.0075  # Held-out (g&7)==0 constant-p horizon-independent Bernoulli rate
-    tv_c_train: float = 0.004  # Training stratified Bernoulli base rate p_t = min(1, c_tv * w_t)
+    tv_c_train: float = (
+        0.0012  # Training stratified Bernoulli base rate p_t = min(1, c_tv * w_t), w in [1,8]
+    )
 
     # Wave-9 Algorithmic Breakthrough Pack (VR-1 Core + Bet #1 4D Δp Fork + Ataraxos §2.3/§2.4)
     privq_factorization_a: bool = False
@@ -393,6 +398,25 @@ class V72RlConfig:
     aivat_ema_beta: float = 0.85  # Exact CUDA v72_rl_trainer.cu Gram EMA decay
     aivat_max_abs_w: float = 4.0  # Exact CUDA v72_solve_vr2_ridge_corr weight clamp
     fork_per_seat_draw_queues: bool = True  # Call-resilient per-seat draw queues on CRN forks
+
+    def __post_init__(self) -> None:
+        mode = str(self.opt_mode).strip().lower()
+        if mode == "clean_adamw":
+            object.__setattr__(self, "opt_mode", "adamw")
+            object.__setattr__(self, "use_muon", False)
+        elif mode == "cautious_adamw":
+            object.__setattr__(self, "opt_mode", "adamw")
+            object.__setattr__(self, "use_muon", False)
+            object.__setattr__(self, "cautious_adam_mask", True)
+            object.__setattr__(self, "cautious_wd", True)
+        elif mode == "adamw":
+            object.__setattr__(self, "opt_mode", "adamw")
+            object.__setattr__(self, "use_muon", False)
+        elif mode in ("muon", "pion"):
+            object.__setattr__(self, "opt_mode", mode)
+            object.__setattr__(self, "use_muon", True)
+        elif mode == "auto":
+            object.__setattr__(self, "opt_mode", "auto")
 
 
 def build_edge_type_39x39() -> np.ndarray:

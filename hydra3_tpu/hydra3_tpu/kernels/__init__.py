@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import re
 from typing import Any
 
 try:
@@ -25,6 +26,19 @@ _DEFAULT_LP_SCHEDULER = os.environ.get("HYDRA3_TPU_LP_SCHEDULER", "0").strip().l
     "yes",
     "on",
 )
+
+
+_SCOPED_VMEM_RE = re.compile(r"--xla_tpu_scoped_vmem_limit_kib(?:=|\s+)(\d+)")
+
+
+def _active_scoped_vmem_mib() -> int | None:
+    """Return active `--xla_tpu_scoped_vmem_limit_kib` in MiB if explicitly set in LIBTPU_INIT_ARGS."""
+    raw = os.environ.get("LIBTPU_INIT_ARGS", "")
+    m = _SCOPED_VMEM_RE.search(raw)
+    if m is None:
+        return None
+    kib = int(m.group(1))
+    return kib // 1024 if kib > 0 else None
 
 
 def make_tpu_compiler_params(
@@ -47,7 +61,11 @@ def make_tpu_compiler_params(
     kw: dict[str, Any] = {"dimension_semantics": dimension_semantics}
     if not interpret:
         if "vmem_limit_bytes" in _CP_PARAMS and vmem_limit_mib > 0:
-            kw["vmem_limit_bytes"] = int(vmem_limit_mib) * 1024 * 1024
+            eff_mib = int(vmem_limit_mib)
+            scoped_mib = _active_scoped_vmem_mib()
+            if scoped_mib is not None:
+                eff_mib = min(eff_mib, max(32, scoped_mib - 2))
+            kw["vmem_limit_bytes"] = eff_mib * 1024 * 1024
         if "disable_bounds_checks" in _CP_PARAMS and disable_bounds_checks:
             kw["disable_bounds_checks"] = True
         if "fuse_transposed_lhs_in_matmul" in _CP_PARAMS and fuse_transposed_lhs:

@@ -68,6 +68,11 @@ from _mps import apply_fast_cuda_env, mps_session
 HEAVY_VRAM_TESTS = (
     "TwoRankStage1DistillAndStage2aPpoParitySmoke",
     "DdpLeagueRolloutAccumCriticReplayAndMuonParity",
+    "DdpFrontierRegretHeadAndTerminalVerifiedSmoke",
+    "StageS0CheckpointMetaScratchResumeEvalEmaAndActionQMaskScaling",
+    "PureZeroRlFromScratchSkipsBcAnchorAndWritesMetrics",
+    "UnshackledBcDecayToZeroAndNashPgRefReset",
+    "Actor54MForwardBackwardOverfitAndSafetensorsRoundtrip",
     "Rung4PolicyPortfolioEvalZeroCrashSmoke",
     "BakedInGpuAivatZeroBiasBidirectionalAndStableDan",
     "ContinuousRefillBitExactParityWithWaveMode",
@@ -75,10 +80,24 @@ HEAVY_VRAM_TESTS = (
     "EvalV72SearchRung3PairedCrnSmoke",
     "Rung0Rung1Rung2RealMahcuStateAndZeroConservationErrors",
     "Stage2bSearchDistillStage2cMultiLambdaAndPhase4HeterogeneousLeague",
+    "EpsilonPrismMahcuRolloutLegalitySmoke",
+    "MortalV4Batch128NonNullStreamParitySmoke",
+    "MortalV4MahcuRolloutLegalitySmoke",
+)
+
+# Whole binaries whose combined peak VRAM under MPS compute-sanitizer reaches 4-6 GiB.
+HEAVY_VRAM_BINS = (
+    "hydra3_gtest_v72_ddp",
+    "hydra3_gtest_v72_distill",
+    "hydra3_gtest_v72_model",
+    "hydra3_gtest_v72_rl",
+    "hydra3_gtest_v72_search_r34",
 )
 
 # Binaries that invoke cudaMallocAsync / cudaFreeAsync and keep --track-stream-ordered-races all.
-ASYNC_ALLOC_BINS = frozenset({"mahcu_cuda_parity", "hydra3_gtest_v71_wire"})
+ASYNC_ALLOC_BINS = frozenset(
+    {"mahcu_cuda_parity", "mahcu_per_seat_parity", "hydra3_gtest_v71_wire"}
+)
 
 # Binaries that load external adapter weights (mortal_0308.safetensors / epsilon_v760.weights.bin).
 EXT_WEIGHTS_BINS = frozenset({"hydra3_gtest_ext_parity", "hydra3_gtest_v72_eval"})
@@ -136,6 +155,12 @@ _GTEST_SKIP_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Concrete GTest failure banner (never waive as a transient MPS flake on serial retry).
+_GTEST_FAIL_RE = re.compile(r"\[\s*FAILED\s*\]")
+
+# Compute Sanitizer --version year.minor parser (e.g. "Version 2025.2.0.0" or "Version 2026.1.0.0").
+_SAN_VER_RE = re.compile(r"Version\s+(\d{4})\.(\d+)")
+
 # ELF64 sections excluded from semantic code+fatbin hash (metadata/provenance/debug only).
 _IGNORED_ELF_SECTIONS = frozenset(
     {
@@ -174,6 +199,22 @@ V71RL_RC = "-*SelfPlayAndM4PfspRolloutZeroEp0InitKl"
 V72EVAL_LONG_RC = (
     "-*BakedInGpuAivatZeroBiasBidirectionalAndStableDan:*Rung4PolicyPortfolioEvalZeroCrashSmoke"
 )
+# MortalV4Batch128NonNullStreamParitySmoke executes 128 concurrent SP hands (>1200s under
+# racecheck); all Mortal/Epsilon kernels are already racechecked by MortalV4MahcuRolloutLegalitySmoke,
+# MortalV4SyntheticSanitizerSmoke, and EpsilonPrism*, and Batch128 stays 100% covered in mem/init/sync.
+EXT_PARITY_LONG_RC = "-*MortalV4Batch128NonNullStreamParitySmoke"
+# Under default (non-full) synccheck/initcheck, skip multi-minute rollout stress loops whose kernels
+# are already exercised by fast smoke/unit cases in the same binary (all stay 100% covered by
+# memcheck, and re-enable under --full).
+V72EVAL_FAST_SYNC_INIT = (
+    "-*ContinuousRefillBitExactParityWithWaveMode:*ContinuousRefillV72Bf16ParityWithWaveMode"
+    ":*BakedInGpuAivatZeroBiasBidirectionalAndStableDan:*Rung4PolicyPortfolioEvalZeroCrashSmoke"
+)
+V72RL_FAST_SYNC_INIT = (
+    "-*ImagDealInterKyokuCvExactDistributionAndZeroBias:*CriticWarmupOwnLrClockAndSplitMetrics"
+    ":*UnshackledBcDecayToZeroNashPgRefResetAndMixedSelfLeague"
+)
+V72SEARCH_R34_FAST_SYNC_INIT = "-*EvalV72SearchRung3PairedCrnSmoke"
 
 COMMON = [
     "--target-processes",
@@ -206,6 +247,7 @@ class SanCaps:
     has_show_backtrace: bool
     has_check_warpgroup_mma: bool
     is_hopper: bool
+    san_version: tuple[int, int] = (0, 0)
 
 
 @dataclass(frozen=True)
@@ -232,9 +274,15 @@ class ShardJob:
     whole_binary_key: str | None = None
 
 
+def _parse_san_version(ver_txt: str) -> tuple[int, int]:
+    m = _SAN_VER_RE.search(ver_txt or "")
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
 @cache
 def _probe_san_caps(san: str) -> SanCaps:
     help_txt = subprocess.run([san, "--help"], capture_output=True, text=True, check=False).stdout
+    ver_txt = subprocess.run([san, "--version"], capture_output=True, text=True, check=False).stdout
     cc_txt = subprocess.run(
         ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
         capture_output=True,
@@ -248,6 +296,7 @@ def _probe_san_caps(san: str) -> SanCaps:
         has_show_backtrace="--show-backtrace" in help_txt,
         has_check_warpgroup_mma="--check-warpgroup-mma" in help_txt,
         is_hopper=is_hopper,
+        san_version=_parse_san_version(ver_txt),
     )
 
 
@@ -260,6 +309,7 @@ def build_jobs(
     include_long_eval_mc: bool = True,
     strict_racecheck: bool = False,
     is_hopper: bool = False,
+    san_version: tuple[int, int] = (0, 0),
 ) -> list[BaseJob]:
     _ = include_long_eval_mc
     nn = f"{bdir}/hydra3_cpp"
@@ -267,6 +317,8 @@ def build_jobs(
     mc_nn = f"{mc_root}/hydra3_cpp"
     mahcu = f"{mc_root}/mahcu/cuda/mahcu_cuda_parity"
     mahcu_std = f"{bdir}/mahcu/cuda/mahcu_cuda_parity"
+    mahcu_ps = f"{mc_root}/mahcu/cuda/mahcu_per_seat_parity"
+    mahcu_ps_std = f"{bdir}/mahcu/cuda/mahcu_per_seat_parity"
     g4_env = (("HYDRA3_FORCE_G4_PROFILE", "1"),)
 
     def gt(
@@ -281,6 +333,10 @@ def build_jobs(
         return BaseJob(tool, f"{name}{suf}", f"{exe_dir}/{name}", args, env, True, flt)
 
     v72_eval_rc_flt = "" if (strict_racecheck or full) else V72EVAL_LONG_RC
+    ext_parity_rc_flt = "" if (strict_racecheck or full) else EXT_PARITY_LONG_RC
+    v72_eval_si_flt = "" if full else V72EVAL_FAST_SYNC_INIT
+    v72_rl_si_flt = "" if full else V72RL_FAST_SYNC_INIT
+    v72_r34_si_flt = "" if full else V72SEARCH_R34_FAST_SYNC_INIT
 
     jobs: list[BaseJob] = [
         gt("memcheck", "hydra3_gtest_v71_rl"),
@@ -316,14 +372,27 @@ def build_jobs(
         gt("synccheck", "hydra3_gtest_v71_h100"),
         gt("racecheck", "hydra3_gtest_v71_h100"),
         BaseJob("memcheck", "mahcu_cuda_parity", mahcu, (assets,), (), is_gtest=False),
+        BaseJob("memcheck", "mahcu_per_seat_parity", mahcu_ps, (assets,), (), is_gtest=False),
+        BaseJob("initcheck", "mahcu_per_seat_parity", mahcu_ps_std, (assets,), (), is_gtest=False),
+        BaseJob("synccheck", "mahcu_per_seat_parity", mahcu_ps_std, (assets,), (), is_gtest=False),
         gt("racecheck", "hydra3_gtest_g4_wave5"),
         gt("memcheck", "hydra3_gtest_g4_wave6"),
         gt("memcheck", "hydra3_gtest_g4_wave5"),
         gt("memcheck", "hydra3_gtest_v7_rl_run5"),
     ]
-    if os.environ.get("HYDRA3_RACECHECK_MAHCU") == "1":
+    if full or os.environ.get("HYDRA3_RACECHECK_MAHCU") == "1":
         jobs.append(
             BaseJob("racecheck", "mahcu_cuda_parity", mahcu_std, (assets,), (), is_gtest=False)
+        )
+        jobs.append(
+            BaseJob(
+                "racecheck",
+                "mahcu_per_seat_parity",
+                mahcu_ps_std,
+                (assets,),
+                (),
+                is_gtest=False,
+            )
         )
     if full:
         jobs += [
@@ -397,21 +466,39 @@ def build_jobs(
             "hydra3_gtest_v72_search",
             "hydra3_gtest_v72_search_r34",
             "hydra3_gtest_v72_slice9",
-            "hydra3_gtest_ext_parity",
         )
     )
     jobs += [
         gt("racecheck", "hydra3_gtest_v72_eval", v72_eval_rc_flt),
+        gt("racecheck", "hydra3_gtest_ext_parity", ext_parity_rc_flt),
         gt("memcheck", "hydra3_gtest_v72_eval"),
-        gt("synccheck", "hydra3_gtest_v72_eval"),
-        gt("initcheck", "hydra3_gtest_v72_eval"),
+        gt("synccheck", "hydra3_gtest_v72_eval", v72_eval_si_flt),
+        gt("initcheck", "hydra3_gtest_v72_eval", v72_eval_si_flt),
         gt("synccheck", "hydra3_gtest_ext_parity"),
     ]
+    v72_si_filters = {
+        "hydra3_gtest_v72_rl": v72_rl_si_flt,
+        "hydra3_gtest_v72_search_r34": v72_r34_si_flt,
+    }
+    for n in (
+        "hydra3_gtest_v72_wire_gpu",
+        "hydra3_gtest_v72_blocks",
+        "hydra3_gtest_v72_heads",
+        "hydra3_gtest_v72_model",
+        "hydra3_gtest_v72_rl",
+        "hydra3_gtest_v72_ddp",
+        "hydra3_gtest_v72_search",
+        "hydra3_gtest_v72_search_r34",
+    ):
+        si_flt = v72_si_filters.get(n, "")
+        jobs.append(gt("synccheck", n, si_flt))
+        jobs.append(gt("initcheck", n, si_flt))
     # CUDA 12.9 Hopper cp.async.bulk TMA-store triggers a proven initcheck false positive in
-    # mortal_bn_mish_im2col_hopper_kernel (fixed in Compute Sanitizer 2026.1); keep initcheck on
-    # non-Hopper GPUs while synccheck/memcheck/racecheck run on all GPUs.
-    if not is_hopper:
-        jobs.append(gt("initcheck", "hydra3_gtest_ext_parity"))
+    # mortal_bn_mish_im2col_hopper_kernel (fixed in Compute Sanitizer 2026.1); narrow the Hopper
+    # skip to MortalV4* when Compute Sanitizer < 2026.1 so EpsilonPrism always runs initcheck.
+    has_hopper_tma_fp = is_hopper and (san_version == (0, 0) or san_version < (2026, 1))
+    ext_init_flt = "-ExtAdaptersGpu.MortalV4*" if has_hopper_tma_fp else ""
+    jobs.append(gt("initcheck", "hydra3_gtest_ext_parity", ext_init_flt))
     jobs.extend(
         gt("memcheck", n)
         for n in (
@@ -996,6 +1083,11 @@ def _has_gtest_skip(out: str) -> bool:
     return bool(out and _GTEST_SKIP_RE.search(out))
 
 
+def _has_gtest_failure(out: str) -> bool:
+    """Return True if GTest reported a test assertion failure ([  FAILED  ])."""
+    return bool(out and _GTEST_FAIL_RE.search(out))
+
+
 @cache
 def _san_env_sig(
     san: str,
@@ -1100,7 +1192,21 @@ def _update_timings(timings: dict[str, dict], shard: ShardJob, dt: float) -> Non
 
 
 def _is_heavy_vram_shard(shard: ShardJob) -> bool:
-    return any(tok in shard.label for tok in HEAVY_VRAM_TESTS)
+    return any(tok in shard.label for tok in HEAVY_VRAM_TESTS) or any(
+        b in shard.label for b in HEAVY_VRAM_BINS
+    )
+
+
+def _effective_shard_timeout(shard: ShardJob, shard_timeout_s: float) -> float:
+    if shard_timeout_s <= 0.0:
+        return 0.0
+    if _is_heavy_vram_shard(shard):
+        return max(shard_timeout_s, 1200.0)
+    if shard.tool == "racecheck" and any(
+        k in shard.label for k in ("v72_rl", "v71_rl", "v72_eval", "ext_parity")
+    ):
+        return max(shard_timeout_s, 900.0)
+    return shard_timeout_s
 
 
 def _run_phase(
@@ -1168,7 +1274,7 @@ def _run_phase(
         nonlocal inflight, heavy_vram_inflight
         name = f"{shard.tool}:{shard.label}"
         is_heavy = _is_heavy_vram_shard(shard)
-        eff_timeout = max(shard_timeout_s, 660.0) if is_heavy else shard_timeout_s
+        eff_timeout = _effective_shard_timeout(shard, shard_timeout_s)
         recorded = False
         try:
             sh, rc, dt, out = run_shard(
@@ -1207,10 +1313,13 @@ def _run_phase(
                     )
                 else:
                     had_san_err = _has_sanitizer_error(out)
+                    is_sig_crash = rc < 0 or rc >= 128
+                    had_gtest_fail = _has_gtest_failure(out)
+                    diagnostic_only = had_san_err or not use_mps or is_sig_crash or had_gtest_fail
                     retry_queue.append((sh, rc, dt, out, had_san_err))
                     tag = (
-                        "sanitizer finding detected — diagnostic-only serial backtrace capture"
-                        if had_san_err
+                        "diagnostic-only serial backtrace capture (will fail gate even if retry exits 0)"
+                        if diagnostic_only
                         else "queuing serial full-backtrace retry (will NOT be cached)"
                     )
                     print(
@@ -1282,9 +1391,11 @@ def _run_phase(
 
         # Serial non-MPS verification & full backtrace capture for any failed shard.
         # Parallel stdout/stderr is ALWAYS preserved; serial retries NEVER write persistent cache
-        # markers, and any parallel run with an actual sanitizer finding fails the gate even if the
-        # serial retry exits 0 (preventing flaky hazards from being hidden or cached).
+        # markers, and we NEVER waive a serial pass when the parallel failure ran non-MPS, died
+        # from a signal/crash (rc1 < 0 or rc1 >= 128), printed a GTest [  FAILED  ] assertion, or
+        # reported a compute-sanitizer finding.
         for sh, rc1, dt1, out1, had_san_err in retry_queue:
+            retry_timeout = _effective_shard_timeout(sh, shard_timeout_s)
             sh2, rc2, dt2, out2 = run_shard(
                 0,
                 sh,
@@ -1293,14 +1404,19 @@ def _run_phase(
                 rc_w,
                 rc_launch_count,
                 rc_sync_limit,
-                shard_timeout_s,
+                retry_timeout,
                 show_backtrace=True,
                 disable_mps=True,
                 active_procs=active_procs,
                 proc_lock=proc_lock,
             )
             name2 = f"{sh2.tool}:{sh2.label}"
-            if rc2 == 0 and not had_san_err:
+            is_sig_crash = rc1 < 0 or rc1 >= 128
+            had_gtest_fail = _has_gtest_failure(out1)
+            can_waive_mps_flake = (
+                use_mps and not had_san_err and not is_sig_crash and not had_gtest_fail
+            )
+            if rc2 == 0 and can_waive_mps_flake:
                 flaky_serial_ok.append(name2)
                 if out1.strip():
                     print(
@@ -1317,18 +1433,28 @@ def _run_phase(
                     dt2,
                     write_cache=False,
                 )
-            elif rc2 == 0 and had_san_err:
-                failed.append(f"{name2}[flaky-san-error]")
+            elif rc2 == 0:
+                reasons: list[str] = []
+                if had_san_err:
+                    reasons.append("san-error")
+                if not use_mps:
+                    reasons.append("non-mps")
+                if is_sig_crash:
+                    reasons.append(f"signal={rc1}")
+                if had_gtest_fail:
+                    reasons.append("gtest-failed")
+                reason_tag = "+".join(reasons) or "unwaivable"
+                failed.append(f"{name2}[flaky-{reason_tag}]")
                 print(
-                    f"=== BEGIN PARALLEL SANITIZER LOG (non-deterministic; serial retry exited 0): "
-                    f"{name2} (parallel exit={rc1}, {dt1:.1f}s) ===\n"
+                    f"=== BEGIN PARALLEL FAILURE LOG (non-deterministic {reason_tag}; "
+                    f"serial retry exited 0): {name2} (parallel exit={rc1}, {dt1:.1f}s) ===\n"
                     f"{out1.rstrip()}\n"
-                    f"=== END PARALLEL SANITIZER LOG: {name2} ===",
+                    f"=== END PARALLEL FAILURE LOG: {name2} ===",
                     file=sys.stderr,
                 )
                 print(
                     f"[FAIL-FLAKY {dt2:.1f}s] {name2} "
-                    f"(parallel exit={rc1} reported sanitizer error; serial retry exited 0 — "
+                    f"(parallel exit={rc1} [{reason_tag}]; serial retry exited 0 — "
                     "NOT cached, failing gate)",
                     file=sys.stderr,
                     flush=True,
@@ -1496,7 +1622,9 @@ def main() -> int:
             affected_ref = env_aff
 
     repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
-    std_jobs_all = build_jobs(bdir, a.assets_dir, a.full, is_hopper=caps.is_hopper)
+    std_jobs_all = build_jobs(
+        bdir, a.assets_dir, a.full, is_hopper=caps.is_hopper, san_version=caps.san_version
+    )
     all_rel_bins = sorted({_rel_bin(j.exe, bdir) for j in std_jobs_all})
     affected_bins: frozenset[str] | None = None
     if affected_ref is not None:
@@ -1604,19 +1732,21 @@ def main() -> int:
         rc_workers_conc = 1
     else:
         # With --force-synchronization-limit 8 (racecheck <3 GiB RSS) and -fdevice-sanitize /
-        # --track-stream-ordered-races=no (memcheck ~2-4 GiB RSS), budget safely against cgroup cap.
-        ram_light_cap = max(1, usable_ram // 4096)
-        auto_light = max(1, min(cpus // 2, max(1, free_vram // 1200), ram_light_cap, 6))
+        # --track-stream-ordered-races=no (memcheck/initcheck/synccheck ~1.5-2.5 GiB RSS), cap
+        # default MPS Phase-1 concurrency at 3 to prevent 6-way CUDA MPS OOM/client collisions.
+        ram_light_cap = max(1, usable_ram // 3072)
+        auto_light = max(1, min(cpus // 2, max(1, free_vram // 2500), ram_light_cap, 3))
         light_workers = max(1, min(a.jobs, ram_light_cap)) if a.jobs > 0 else auto_light
         rc_env = os.environ.get("HYDRA3_RACECHECK_MAX_CONCURRENT")
         rc_per_worker_mb = 4500 if (caps.has_force_sync_limit and rc_sync_limit > 0) else 13000
         ram_rc_cap = max(1, usable_ram // rc_per_worker_mb)
+        # Phase 2 runs non-MPS; cap default concurrency <= 2 to avoid 4-way GPU context contention.
         rc_workers_conc = (
             max(1, min(int(rc_env), ram_rc_cap))
             if rc_env
             else max(
                 1,
-                min(4, max(1, cpus // 4), max(1, free_vram // 2000), ram_rc_cap),
+                min(2, max(1, cpus // 4), max(1, free_vram // 2000), ram_rc_cap),
             )
         )
 
@@ -1631,11 +1761,12 @@ def main() -> int:
             "5000" if (caps.has_force_sync_limit and rc_sync_limit > 0) else "13000",
         )
     )
-    # Default to unbounded racecheck (0) now that --force-synchronization-limit 8 caps host trace
-    # RAM to <3 GiB; --strict-racecheck or --full (sanitizer-full) always enforces unlimited launches
-    # and full v72_eval racecheck coverage.
+    # Default to 2,000 launches/shard in fast racecheck so every unique kernel is verified dozens
+    # of times in seconds; --strict-racecheck or --full (sanitizer-full) enforces unlimited (0).
     strict_rc = a.strict_racecheck or a.full
-    rc_launch_count = 0 if strict_rc else int(os.environ.get("HYDRA3_RACECHECK_LAUNCH_COUNT", "0"))
+    rc_launch_count = (
+        0 if strict_rc else int(os.environ.get("HYDRA3_RACECHECK_LAUNCH_COUNT", "2000"))
+    )
 
     base_jobs = build_jobs(
         bdir,
@@ -1645,6 +1776,7 @@ def main() -> int:
         include_long_eval_mc=True,
         strict_racecheck=strict_rc,
         is_hopper=caps.is_hopper,
+        san_version=caps.san_version,
     )
     if affected_bins is not None:
         base_jobs = [

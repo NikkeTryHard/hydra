@@ -218,7 +218,8 @@ MAHCU_HD inline void draw(State& state, const Tables& tables, const RuleConfig& 
                                        state.round.deck,
                                        state.round.seat_draw_cnt,
                                        state.round.dealer,
-                                       current
+                                       current,
+                                       static_cast<int>(state.round.last_deck_ix)
                                    )
                                  : state.round.next_deck_ix;
     const int new_tile = state.round.deck[draw_ix];
@@ -353,13 +354,15 @@ MAHCU_HD inline void discard(
         state.players.has_nagashi_mangan[current] && is_terminal_or_honor(to_tile_type(tile));
     set_player_hand(state.players, current, hand_with_red);
 
-    const int next_ix = (state.round.per_seat_queues != 0U) ? peek_seat_draw_ix(
-                                                                  state.round.deck,
-                                                                  state.round.seat_draw_cnt,
-                                                                  state.round.dealer,
-                                                                  next_seat(current)
-                                                              )
-                                                            : state.round.next_deck_ix;
+    const int next_ix = (state.round.per_seat_queues != 0U)
+        ? peek_seat_draw_ix(
+              state.round.deck,
+              state.round.seat_draw_cnt,
+              state.round.dealer,
+              next_seat(current),
+              static_cast<int>(state.round.last_deck_ix)
+          )
+        : state.round.next_deck_ix;
     const int next_tile = state.round.deck[next_ix];
     u8 has_yaku[kPlayers][2] = {};
     i32 fan[kPlayers][2] = {};
@@ -665,6 +668,9 @@ MAHCU_HD inline bool hand_can_kokushi_ron(const i8* hand34, int meld_count, int 
 
 template <bool kLazyYaku = false>
 MAHCU_HD inline void kan(State& state, int action, const Tables& tables, const RuleConfig& config) {
+    // Snapshot pre-reveal dora state BEFORE reveal_pending_kan_dora so any robbed added kan
+    // scores and observes Kan #1's deferred indicator still face down (Tenhou rule
+    // chankan_precedes_pending_kan_dora = true, matching MahJax logic.py:1254-1259, 1334-1336).
     i8 face_down_dora[kMaxDoraIndicators];
     i8 face_down_ura[kMaxDoraIndicators];
     for (int index = 0; index < kMaxDoraIndicators; ++index) {
@@ -1313,6 +1319,28 @@ MAHCU_HD inline void pass(State& state, const RuleConfig& config) {
     } else if (no_meld) {
         const int next_player =
             can_robbing_kan ? state.round.last_player : next_seat(state.round.last_player);
+        // When a Kokushi Ankan Chankan window passes with no Ron, restore the closed kan's
+        // immediate kan-dora/uradora flip and last_deck_ix shift that kan() rolled back during
+        // the Chankan window (matching RiichiEnv v0.4.12 _resolve_kan and yaku_lookahead).
+        if (can_robbing_kan && config.enable_kokushi_ankan_chankan &&
+            state.round.last_player >= 0 && state.round.target >= 0) {
+            const int kan_maker = jax_idx_read(state.round.last_player, kPlayers);
+            const int kan_type = to_tile_type(state.round.target);
+            const int mcnt = clamp_int(state.players.meld_counts[kan_maker], 0, kMaxMelds);
+            bool was_closed_kan = false;
+            for (int slot = 0; slot < mcnt; ++slot) {
+                const u16 meld = state.players.melds[kan_maker][slot];
+                if (meld_is_closed_kan(meld) && meld_target_type(meld) == kan_type) {
+                    was_closed_kan = true;
+                    break;
+                }
+            }
+            if (was_closed_kan) {
+                reveal_pending_kan_dora(state, config);
+                turn_over_kan_dora(state, config);
+                state.round.last_deck_ix = static_cast<i8>(state.round.last_deck_ix + 1);
+            }
+        }
         state.current_player = static_cast<i8>(next_player);
         state.round.target = -1;
         state.round.draw_next = can_robbing_kan ? 0 : 1;
