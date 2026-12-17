@@ -12,6 +12,7 @@ artifact, and maximally verbose Markdown description to the local ClearML server
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import signal
@@ -19,6 +20,29 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+
+def _read_run_exit(path: Path) -> tuple[int | None, bool, str]:
+    """Return (exit_code, preempted, signature) parsed from run_exit.json."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, False, ""
+    if not isinstance(doc, dict):
+        return None, False, ""
+    exit_code: int | None = None
+    if doc.get("exit_code") is not None:
+        try:
+            exit_code = int(doc["exit_code"])
+        except (TypeError, ValueError):
+            exit_code = None
+    preempted = bool(doc.get("preempted", False))
+    sig = f"{doc.get('finished_iso', '')}:{doc.get('finished_ts', '')}:{exit_code}:{preempted}"
+    return exit_code, preempted, sig
+
+
+def _is_clean_preemption(exit_code: int | None, preempted: bool) -> bool:
+    return preempted and exit_code in (0, 75)
 
 
 def _rsync_once(remote_host: str, remote_dir: str, local_dir: Path, include_weights: bool) -> bool:
@@ -55,6 +79,11 @@ def main() -> int:
     ap.add_argument("--reuse-task-id", default="", help="Optional existing ClearML task id")
     ap.add_argument("--include-weights", action="store_true", help="Also rsync *.safetensors")
     ap.add_argument(
+        "--skip-rsync",
+        action="store_true",
+        help="Skip initial rsync when local_dir was just mirrored by cloud_sync_bridge.py",
+    )
+    ap.add_argument(
         "--follow",
         action="store_true",
         help="Mirror continuously every --sync-interval seconds and stream live to ClearML until run_exit.json appears or SIGTERM",
@@ -70,19 +99,42 @@ def main() -> int:
     local_dir.mkdir(parents=True, exist_ok=True)
     (local_dir / "evals").mkdir(parents=True, exist_ok=True)
 
-    print(
-        f"[sync-deltaai] initial rsync {args.remote_host}:{args.remote_dir} -> {local_dir}",
-        flush=True,
-    )
-    init_ok = _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights)
-    if not init_ok:
+    lock_path = local_dir / ".clearml_sync.lock"
+    lock_fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock_fh.close()
         print(
-            f"[sync-deltaai] ERROR: initial rsync failed for {args.remote_host}:{args.remote_dir}",
-            file=sys.stderr,
+            f"[sync-deltaai] another sync already active for {local_dir}; skipping",
             flush=True,
         )
-        if not args.follow:
-            return 1
+        return 0
+
+    try:
+        return _run_sync(args, local_dir)
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
+
+
+def _run_sync(args: argparse.Namespace, local_dir: Path) -> int:
+    if not args.skip_rsync:
+        print(
+            f"[sync-deltaai] initial rsync {args.remote_host}:{args.remote_dir} -> {local_dir}",
+            flush=True,
+        )
+        init_ok = _rsync_once(args.remote_host, args.remote_dir, local_dir, args.include_weights)
+        if not init_ok:
+            print(
+                f"[sync-deltaai] ERROR: initial rsync failed for {args.remote_host}:{args.remote_dir}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if not args.follow:
+                return 1
 
     hw_label = "NCSA DeltaAI NVIDIA GH200 120GB (sm_90a, Grace aarch64)"
     manifest_path = local_dir / "run_manifest.json"
@@ -143,8 +195,16 @@ def main() -> int:
     ]
     if args.baseline_eval_dir:
         cmd.extend(["--baseline-eval-dir", args.baseline_eval_dir])
-    if args.reuse_task_id:
-        cmd.extend(["--reuse-task-id", args.reuse_task_id])
+    reuse_tid = str(args.reuse_task_id or "").strip()
+    if not reuse_tid:
+        tid_file = local_dir / "clearml_task_id.txt"
+        if tid_file.exists():
+            try:
+                reuse_tid = tid_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                reuse_tid = ""
+    if reuse_tid:
+        cmd.extend(["--reuse-task-id", reuse_tid])
 
     if not args.follow:
         p_dead = subprocess.Popen(["/bin/true"])
@@ -163,6 +223,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
 
+    exit_rc = 0
+    seen_preempt_sig = ""
     tailer_proc = subprocess.Popen(cmd, env=env)
     try:
         while not stop:
@@ -174,18 +236,43 @@ def main() -> int:
                     file=sys.stderr,
                     flush=True,
                 )
-            if (local_dir / "run_exit.json").exists():
-                print("[sync-deltaai] detected run_exit.json; performing final sync...", flush=True)
-                time.sleep(3.0)
-                if not _rsync_once(
-                    args.remote_host, args.remote_dir, local_dir, args.include_weights
-                ):
+            re_path = local_dir / "run_exit.json"
+            if re_path.exists():
+                re_exit_code, re_preempted, re_sig = _read_run_exit(re_path)
+                if _is_clean_preemption(re_exit_code, re_preempted):
+                    if re_sig != seen_preempt_sig:
+                        seen_preempt_sig = re_sig
+                        print(
+                            f"[sync-deltaai] detected clean preemption run_exit.json "
+                            f"(exit_code={re_exit_code}); keeping follow active for resumed job...",
+                            flush=True,
+                        )
+                else:
                     print(
-                        f"[sync-deltaai] warning: final rsync failed for "
-                        f"{args.remote_host}:{args.remote_dir}",
-                        file=sys.stderr,
+                        "[sync-deltaai] detected run_exit.json; performing final sync...",
                         flush=True,
                     )
+                    time.sleep(3.0)
+                    if not _rsync_once(
+                        args.remote_host, args.remote_dir, local_dir, args.include_weights
+                    ):
+                        print(
+                            f"[sync-deltaai] warning: final rsync failed for "
+                            f"{args.remote_host}:{args.remote_dir}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    re_exit_code, re_preempted, _ = _read_run_exit(re_path)
+                    if (
+                        re_exit_code is not None
+                        and re_exit_code != 0
+                        and not _is_clean_preemption(re_exit_code, re_preempted)
+                    ):
+                        exit_rc = re_exit_code
+                    break
+            if tailer_proc.poll() is not None:
+                if tailer_proc.returncode not in (None, 0):
+                    exit_rc = int(tailer_proc.returncode)
                 break
     finally:
         time.sleep(4.0)
@@ -195,7 +282,11 @@ def main() -> int:
                 tailer_proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 tailer_proc.kill()
-    return 0
+                tailer_proc.wait(timeout=5)
+        tailer_rc = tailer_proc.returncode
+        if exit_rc == 0 and tailer_rc is not None and tailer_rc != 0:
+            exit_rc = int(tailer_rc)
+    return exit_rc
 
 
 if __name__ == "__main__":

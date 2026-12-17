@@ -24,11 +24,12 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_bwd_sm120_ke
     EventGruGradViews g,
     EventGruWorkspace ws
 ) {
-    __shared__ U32 s_dph_bf2[16][k3 / 2 + 2];  // 12.4 KB (d_pre_h[16, 384] packed as bf16x2)
-    __shared__ float s_dh_add[16][kDim + 4];  // 8.4 KB (d_pre_h @ W_h^T output)
+    alignas(16)
+        __shared__ U32 s_dph_bf2[16][k3 / 2 + 2];  // 12.4 KB (d_pre_h[16, 384] packed as bf16x2)
+    alignas(16) __shared__ float s_dh_add[16][kDim + 4];  // 8.4 KB (d_pre_h @ W_h^T output)
     __shared__ std::int32_t s_cnt[16][40];  // 2.56 KB
     __shared__ std::int32_t s_last[16][40];  // 2.56 KB
-    __shared__ float s_bhn[kDim];
+    alignas(16) __shared__ float s_bhn[kDim];
     __shared__ int s_len[16];
     __shared__ int s_max_t;
 

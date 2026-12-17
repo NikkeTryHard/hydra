@@ -46,7 +46,9 @@ if(HYDRA3_CCACHE AND HYDRA3_ENV)
         ${HYDRA3_ENV}
         "CCACHE_BASEDIR=${CMAKE_SOURCE_DIR}"
         "CCACHE_NOHASHDIR=1"
+        "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime"
         "CCACHE_COMPRESS=1"
+        "CCACHE_COMPRESSLEVEL=1"
         "CCACHE_ABSSTDERR=1"
         "CCACHE_MAXSIZE=30G"
         ${HYDRA3_CCACHE}

@@ -1411,6 +1411,8 @@ class Hydra3TpuTrainer:
         self._ema_crn_inited: bool = False
         # Optional decoupled slow evaluation EMA (eval_ema_beta > 0, e.g. 0.996 on 65k dec/gen)
         self._actor_eval_ema: ParamsDict | None = None
+        # Optional periodic NashPG KL-reference snapshot (used only when ref_reset_every > 0)
+        self._actor_kl_ref: ParamsDict | None = None
         # VR-2 21x21 Correlation-Cholesky AIVAT + Opening-Deal Reshuffle (0 bytes when disabled!)
         self._use_vr2: bool = bool(rl_cfg.aivat_in_rl)
         self._use_imag_deal: bool = bool(rl_cfg.aivat_in_rl and rl_cfg.imag_deal_m > 0)
@@ -1643,17 +1645,29 @@ class Hydra3TpuTrainer:
     def on_league_evict(self, evict_idx: int, new_pool_len: int) -> None:
         """Remap persistent per-hanchan opponent slot indices after `league_pool.pop(evict_idx)`."""
         ei = int(evict_idx)
+        if ei < 0:
+            return
         n_rem = max(1, int(new_pool_len))
         if self._table_opp_slot is not None:
             for c in range(len(self._table_opp_slot)):
                 sl = self._table_opp_slot[c]
                 remapped = np.where(sl > ei, sl - 1, sl)
-                self._table_opp_slot[c] = np.minimum(remapped, n_rem - 1).astype(np.int32)
+                self._table_opp_slot[c] = np.clip(remapped, 0, n_rem - 1).astype(np.int32)
         self._cohort_cur_opp_slot = [
-            min(s - 1 if s > ei else s, n_rem - 1) for s in self._cohort_cur_opp_slot
+            max(0, min(s - 1 if s > ei else s, n_rem - 1)) for s in self._cohort_cur_opp_slot
         ]
-        self._opp_infer_pool_cache.clear()
-        self._opp_ro_pool_cache.clear()
+        self._opp_infer_pool_cache = {
+            (k - 1 if k > ei else k): v
+            for k, v in self._opp_infer_pool_cache.items()
+            if k != ei and (k - 1 if k > ei else k) < n_rem
+        }
+        self._opp_ro_pool_cache = {
+            (k - 1 if k > ei else k): v
+            for k, v in self._opp_ro_pool_cache.items()
+            if k != ei and (k - 1 if k > ei else k) < n_rem
+        }
+        self._opp_infer_cache = None
+        self._opp_ro_cache = None
 
     def export_trainer_state(self) -> dict[str, Any]:
         """Serialize trainer scalar/EMA/league counters for preemption-proof resume."""
@@ -4397,10 +4411,19 @@ class Hydra3TpuTrainer:
         actor_stepped: bool,
         update_eval_ema: bool,
         update_actor_ema: bool | None = None,
+        pack_actor_ema: bool | None = None,
     ) -> Any:
         """Fused end-of-gen EMA update + weight canaries + rollout/infer pack + 1D scalar vector stack."""
         eff_update_actor_ema = bool(actor_stepped if update_actor_ema is None else update_actor_ema)
-        key = (bool(actor_stepped), bool(update_eval_ema), eff_update_actor_ema)
+        eff_pack_actor_ema = (
+            eff_update_actor_ema if pack_actor_ema is None else bool(pack_actor_ema)
+        )
+        key = (
+            bool(actor_stepped),
+            bool(update_eval_ema),
+            eff_update_actor_ema,
+            eff_pack_actor_ema,
+        )
         fn = self._eog_finalize_cache.get(key)
         if fn is not None:
             return fn
@@ -4410,7 +4433,7 @@ class Hydra3TpuTrainer:
         privq_cfg = self.privq_cfg
         mega = self._mega
         can_pack_a = self._can_pack_a and actor_stepped
-        can_pack_a_ema = self._can_pack_a and eff_update_actor_ema
+        can_pack_a_ema = self._can_pack_a and eff_pack_actor_ema
         can_pack_q = self._can_pack_q
         ema_beta = float(rl_cfg.ema_beta)
         eval_ema_beta = float(rl_cfg.eval_ema_beta)
@@ -4487,7 +4510,7 @@ class Hydra3TpuTrainer:
                 if (can_pack_a_ema and mega is not None)
                 else None
             )
-            actor_ema_s35 = _pack_scorer_shared_35(new_actor_ema) if eff_update_actor_ema else None
+            actor_ema_s35 = _pack_scorer_shared_35(new_actor_ema) if eff_pack_actor_ema else None
             privq_ro_w = (
                 mega.pack_weights(new_privq_ema, privq_cfg)
                 if (can_pack_q and mega is not None)
@@ -6660,11 +6683,29 @@ class Hydra3TpuTrainer:
                     RolloutRawStep(*_put_tuple(grp_views, self._sharding))
                 )
 
+        def _wait_stage_slot_ready(cohort_idx: int) -> None:
+            """Guarantee prior kImmutableZeroCopy H2D from this double-buffer slot finished before overwrite."""
+            if use_flat_raw_k:
+                if can_split_raw_k:
+                    if len(raw_groups_bf16_c[cohort_idx]) >= 2:
+                        jax.block_until_ready(
+                            (
+                                raw_groups_bf16_c[cohort_idx][-2],
+                                raw_groups_tail_c[cohort_idx][-2],
+                            )
+                        )
+                elif len(raw_groups_flat_c[cohort_idx]) >= 2:
+                    jax.block_until_ready(raw_groups_flat_c[cohort_idx][-2])
+            elif len(raw_groups_c[cohort_idx]) >= 2:
+                jax.block_until_ready(raw_groups_c[cohort_idx][-2])
+
         def _stage_raw_tick(cohort_idx: int, v_c: dict[str, Any]) -> None:
             _join_stage_cohort(cohort_idx)
             t_pos = stage_tick_c[cohort_idx]
             k_slot = t_pos % K
             g_idx = t_pos // K
+            if k_slot == 0:
+                _wait_stage_slot_ready(cohort_idx)
             stage_tick_c[cohort_idx] = t_pos + 1
             worker = self._stage_worker
             if use_flat_raw_k:
@@ -7550,7 +7591,13 @@ class Hydra3TpuTrainer:
 
         # 1. Wave-8.5C Zero-Gather Pack + Static-EMA lax.scan Dual-EMA Sweep + Boot/GAE + Critic Slab
         t_sw0 = time.perf_counter()
-        actor_ema_ro = self._with_actor_ro(state.actor_ema, cache_kind="actor_ema")
+        if rl_cfg.ref_reset_every > 0:
+            if self._actor_kl_ref is None:
+                self._actor_kl_ref = jax.tree.map(jnp.copy, state.actor_ema)
+            kl_ref_params = self._actor_kl_ref
+        else:
+            kl_ref_params = state.actor_ema
+        actor_ema_ro = self._with_actor_ro(kl_ref_params, cache_kind="actor_ema")
         privq_ema_ro = self._with_privq_ro(state.privq_ema)
 
         if use_host_staged_groups and use_flat_rollout_league:
@@ -7648,7 +7695,7 @@ class Hydra3TpuTrainer:
             del flat_pkts_list, flat_kinds, flat_ch, flat_old, flat_hero
         del pkts_c, pkt_kinds_c, ch_local_c, old_lp_c, hero_c
 
-        # Static-bucket active-hero actor_ema compaction (24 chunks league / 28 chunks self-play; safe 32-chunk fallback)
+        # Static-bucket active-hero actor_ema compaction (24 chunks league / 30 chunks self-play; safe 32-chunk fallback)
         # Note: TV futures are NOT joined here — deferred until during 832 ms actor_mb_step so sweep starts with 0 gap!
         need_actor_ema = (not sched["critic_only"]) and (rl_cfg.kl_ema_beta > 0.0)
         use_sp_ema_bucket = (not use_league) or (self._league_eff_opp_frac < 0.20)
@@ -7783,7 +7830,7 @@ class Hydra3TpuTrainer:
         privq_ema_inf_f: RolloutInferParams | None = None
         privq_ema_boot_f: BootValInferParams | None = None
         if do_forks and actual_pairs > 0 and (not use_asi_ppi):
-            actor_ema_inf_f = self._with_actor_infer(state.actor_ema, cache_kind="actor_ema")
+            actor_ema_inf_f = self._with_actor_infer(kl_ref_params, cache_kind="actor_ema")
             privq_ema_inf_f = self._with_privq_infer(state.privq_ema)
             privq_ema_boot_f = self._with_privq_boot_infer(state.privq_ema)
             pre_fork_root = self._prepare_crn_fork_root(
@@ -8037,9 +8084,7 @@ class Hydra3TpuTrainer:
 
             if run_fork_now:
                 if actor_ema_inf_f is None:
-                    actor_ema_inf_f = self._with_actor_infer(
-                        state.actor_ema, cache_kind="actor_ema"
-                    )
+                    actor_ema_inf_f = self._with_actor_infer(kl_ref_params, cache_kind="actor_ema")
                 if privq_ema_inf_f is None:
                     privq_ema_inf_f = self._with_privq_infer(state.privq_ema)
                 if privq_ema_boot_f is None:
@@ -8262,7 +8307,11 @@ class Hydra3TpuTrainer:
 
         tv_ring_dev = (
             self._tv_ring.sync_verified_to_device(self.device)
-            if (self._has_tv_feature and self._tv_ring is not None)
+            if (
+                self._has_tv_feature
+                and self._tv_ring is not None
+                and (self._use_unified_tv or tv_active)
+            )
             else None
         )
         tv_fill_i = max(1, self._tv_ring.v_fill) if self._tv_ring is not None else 1
@@ -8419,10 +8468,13 @@ class Hydra3TpuTrainer:
                 privq_nfs.append(nf_r)
 
         # Hit #5C: Fused end-of-gen EMA + canaries + ALL rollout/infer weight packs + ONE D2H scalar transfer!
-        update_actor_ema = bool(
+        # Update actor_ema continuously every gen (matching CUDA v72_rl_trainer.cu:7293-7307),
+        # and sync kl_ref from actor_ema every ref_reset_every gens when ref_reset_every > 0.
+        update_actor_ema = bool(actor_stepped)
+        sync_kl_ref = bool(
             actor_stepped and (rl_cfg.ref_reset_every <= 0 or (gen % rl_cfg.ref_reset_every) == 0)
         )
-        if update_actor_ema:
+        if sync_kl_ref:
             self._actor_ema_ro_cache = None
             self._actor_ema_infer_cache = None
         self._privq_ro_cache = None
@@ -8470,6 +8522,7 @@ class Hydra3TpuTrainer:
             actor_stepped=actor_stepped,
             update_eval_ema=update_eval_ema,
             update_actor_ema=update_actor_ema,
+            pack_actor_ema=sync_kl_ref,
         )
         (
             actor_ema,
@@ -8516,15 +8569,21 @@ class Hydra3TpuTrainer:
                         actor_p, self.actor_cfg, actor_ro_w, actor_s35
                     ),
                 )
-            if actor_ema_ro_w is not None:
-                self._actor_ema_ro_cache = (actor_ema, actor_ema_ro_w)
-            if actor_ema_s35 is not None:
-                self._actor_ema_infer_cache = (
-                    actor_ema,
-                    _build_rollout_infer_from_packed(
-                        actor_ema, self.actor_cfg, actor_ema_ro_w, actor_ema_s35
-                    ),
-                )
+            if sync_kl_ref:
+                if rl_cfg.ref_reset_every > 0:
+                    self._actor_kl_ref = jax.tree.map(jnp.copy, actor_ema)
+                    kl_ref_next = self._actor_kl_ref
+                else:
+                    kl_ref_next = actor_ema
+                if actor_ema_ro_w is not None:
+                    self._actor_ema_ro_cache = (kl_ref_next, actor_ema_ro_w)
+                if actor_ema_s35 is not None:
+                    self._actor_ema_infer_cache = (
+                        kl_ref_next,
+                        _build_rollout_infer_from_packed(
+                            kl_ref_next, self.actor_cfg, actor_ema_ro_w, actor_ema_s35
+                        ),
+                    )
         if privq_ro_w is not None:
             self._privq_ro_cache = (privq_ema, privq_ro_w)
         if privq_s35 is not None:
@@ -8820,9 +8879,11 @@ class Hydra3TpuTrainer:
                 [np.sum(~hm, axis=-1) for hm in self._seat_hero_mask], axis=0
             )
             metrics["league_1v3_frac"] = float(np.mean(opp_cnt_all == 3))
+            metrics["league_opp_frac"] = float(np.mean(opp_cnt_all) / 4.0)
             metrics["league_mid_hanchan_scrambles"] = float(self._league_mid_hanchan_scrambles)
         else:
             metrics["league_1v3_frac"] = 0.0
+            metrics["league_opp_frac"] = 0.0
             metrics["league_mid_hanchan_scrambles"] = 0.0
         if "actor/adv_spread_keep_frac" in metrics:
             metrics["adv_spread_keep_frac"] = metrics["actor/adv_spread_keep_frac"]

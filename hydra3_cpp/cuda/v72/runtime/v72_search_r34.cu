@@ -4664,9 +4664,10 @@ V72SearchR34Result V72SearchR34Engine::search_state(
                 d_cperm = d_world_perm_;
             }
         }
-        if (Kc_eff <= 0) {
-            // Abort confirmation rollout cleanly when 100% of confirmation worlds fail hard
-            // declared-Riichi tenpai validation (never roll out invalid Riichi worlds!).
+        if (Kc_eff < 2) {
+            // Abort confirmation rollout cleanly when < 2 valid confirmation worlds survive hard
+            // declared-Riichi tenpai validation (avoids invalid Riichi rollouts and 1-world zero-SE
+            // SPARTA confirmation overrides).
             res.confirm_eb_lower = 0.0F;
             res.confirm_worlds_run = 0;
             if (cfg.use_sparta_guard) {

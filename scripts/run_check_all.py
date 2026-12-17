@@ -15,14 +15,19 @@ from concurrent.futures import ThreadPoolExecutor
 
 from _affected_tests import (
     TPU_CPU_CORE_TESTS,
+    TPU_HOST_TEST_BINS,
     detect_changed_files,
     find_repo_root,
     rebuild_rust_bc,
     resolve_affected_ctests,
     resolve_affected_non_ctest,
+    resolve_affected_tpu_host_bins,
     rust_bc_staleness,
 )
 from _mem_guard import ensure_mem_guarded_scope
+
+TPU_EXT_TARGET = "_mahcu_tpu_ext"
+_TPU_CPP_SRC_EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl")
 
 
 def run_captured(
@@ -60,18 +65,102 @@ def _explicit_memcheck_build_dir(bdir: str) -> str | None:
     return mc_bdir
 
 
-def _tpu_cpu_env(repo: str) -> dict[str, str]:
+def _tpu_build_dir_candidates(repo: str) -> list[str]:
+    cands: list[str] = []
+    env_dir = os.environ.get("HYDRA3_TPU_BUILD_DIR", "").strip()
+    if env_dir:
+        cands.append(os.path.abspath(env_dir))
+    cands.append(os.path.join(repo, "build", "hydra3-tpu"))
+    cands.append(os.path.join(repo, "hydra3_tpu", "cpp", "build"))
+    return cands
+
+
+def _is_cmake_configured(d: str) -> bool:
+    return os.path.isfile(os.path.join(d, "CMakeCache.txt")) and (
+        os.path.isfile(os.path.join(d, "build.ninja"))
+        or os.path.isfile(os.path.join(d, "Makefile"))
+    )
+
+
+def _find_configured_tpu_build_dir(repo: str) -> str | None:
+    for cand in _tpu_build_dir_candidates(repo):
+        if _is_cmake_configured(cand):
+            return cand
+    return None
+
+
+def _tpu_cmake_has_target(tpu_bdir: str, target: str) -> bool:
+    if os.path.isdir(os.path.join(tpu_bdir, "CMakeFiles", f"{target}.dir")):
+        return True
+    if os.path.isfile(os.path.join(tpu_bdir, "build.ninja")):
+        p = subprocess.run(
+            ["ninja", "-C", tpu_bdir, "-t", "query", target],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return p.returncode == 0
+    return False
+
+
+def _newest_tpu_cpp_source_mtime_ns(repo: str) -> int:
+    newest = 0
+    roots = (
+        os.path.join(repo, "hydra3_tpu", "cpp"),
+        os.path.join(repo, "mahcu", "include"),
+        os.path.join(repo, "mahcu", "src"),
+    )
+    for root_dir in roots:
+        if not os.path.isdir(root_dir):
+            continue
+        for cur, dirs, files in os.walk(root_dir):
+            dirs[:] = [d for d in dirs if not d.startswith("build") and d != "__pycache__"]
+            for fn in files:
+                if fn != "CMakeLists.txt" and not fn.endswith(_TPU_CPP_SRC_EXTS):
+                    continue
+                try:
+                    mtime_ns = os.stat(os.path.join(cur, fn)).st_mtime_ns
+                except OSError:
+                    continue
+                newest = max(newest, mtime_ns)
+    return newest
+
+
+def _find_mahcu_tpu_ext_dir(repo: str, preferred_dir: str | None = None) -> str | None:
+    if preferred_dir and glob.glob(os.path.join(preferred_dir, f"{TPU_EXT_TARGET}*.so")):
+        return preferred_dir
+    configured = _find_configured_tpu_build_dir(repo)
+    cands = [configured] if configured is not None else _tpu_build_dir_candidates(repo)
+    for cand in cands:
+        if cand and glob.glob(os.path.join(cand, f"{TPU_EXT_TARGET}*.so")):
+            return cand
+    return None
+
+
+def _tpu_cpu_env(repo: str, ext_dir: str | None = None) -> dict[str, str]:
     env = {**os.environ}
     env["JAX_PLATFORMS"] = "cpu"
     env["CUDA_VISIBLE_DEVICES"] = ""
+    env.setdefault("JAX_COMPILATION_CACHE_DIR", os.path.join(repo, ".pixi", "jax-cache-tpu-v1"))
+    env.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
+    env.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1")
+    env.setdefault("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all")
+    parts: list[str] = []
+    resolved_ext_dir = ext_dir if ext_dir is not None else _find_mahcu_tpu_ext_dir(repo)
+    if resolved_ext_dir:
+        parts.append(resolved_ext_dir)
     tpu_root = os.path.join(repo, "hydra3_tpu")
+    if tpu_root not in parts:
+        parts.append(tpu_root)
     old_pp = env.get("PYTHONPATH", "").strip()
-    env["PYTHONPATH"] = f"{tpu_root}:{old_pp}" if old_pp else tpu_root
+    if old_pp:
+        parts.append(old_pp)
+    env["PYTHONPATH"] = os.pathsep.join(parts)
     return env
 
 
-def _find_tpu_python(repo: str) -> str | None:
-    """Locate a Python 3.12+ interpreter with both `jax` and `safetensors` installed."""
+def _find_tpu_python(repo: str, ext_dir: str | None = None) -> str | None:
+    """Locate a Python 3.12+ interpreter with `jax` + `safetensors` (preferring one matching `_mahcu_tpu_ext`)."""
     candidates: list[str] = []
     env_py = os.environ.get("HYDRA3_TPU_PYTHON", "").strip()
     if env_py:
@@ -85,8 +174,9 @@ def _find_tpu_python(repo: str) -> str | None:
         candidates.append(py312)
     candidates.append(sys.executable)
 
-    probe_env = _tpu_cpu_env(repo)
+    probe_env = _tpu_cpu_env(repo, ext_dir=ext_dir)
     seen: set[str] = set()
+    first_jax_py: str | None = None
     for cand in candidates:
         if not cand or not os.path.isfile(cand) or not os.access(cand, os.X_OK):
             continue
@@ -102,8 +192,11 @@ def _find_tpu_python(repo: str) -> str | None:
             check=False,
         )
         if probe.returncode == 0:
-            return cand
-    return None
+            if first_jax_py is None:
+                first_jax_py = cand
+            if _has_mahcu_tpu_ext(cand, probe_env):
+                return cand
+    return first_jax_py
 
 
 def _has_mahcu_tpu_ext(tpu_py: str, env: dict[str, str]) -> bool:
@@ -117,19 +210,91 @@ def _has_mahcu_tpu_ext(tpu_py: str, env: dict[str, str]) -> bool:
     return probe.returncode == 0
 
 
-def _find_tpu_host_bin(repo: str, bdir: str) -> str | None:
+def _find_tpu_host_bin(
+    repo: str,
+    bdir: str,
+    bin_name: str = "test_mahcu_tpu_host",
+    preferred_dir: str | None = None,
+) -> tuple[str | None, bool]:
     env_bin = os.environ.get("HYDRA3_TPU_HOST_BIN", "").strip()
-    candidates = [
-        env_bin,
-        os.path.join(repo, "build", "hydra3-tpu", "test_mahcu_tpu_host"),
-        os.path.join(repo, "hydra3_tpu", "cpp", "build", "test_mahcu_tpu_host"),
-        os.path.join(bdir, "test_mahcu_tpu_host"),
-        os.path.join(bdir, "hydra3_tpu", "test_mahcu_tpu_host"),
-    ]
+    if (
+        bin_name == "test_mahcu_tpu_host"
+        and env_bin
+        and os.path.isfile(env_bin)
+        and os.access(env_bin, os.X_OK)
+    ):
+        return env_bin, True
+    candidates: list[str] = []
+    if preferred_dir:
+        candidates.append(os.path.join(preferred_dir, bin_name))
+    if env_bin:
+        candidates.append(os.path.join(os.path.dirname(env_bin), bin_name))
+    configured = _find_configured_tpu_build_dir(repo)
+    if configured:
+        candidates.append(os.path.join(configured, bin_name))
+    for cand_dir in _tpu_build_dir_candidates(repo):
+        candidates.append(os.path.join(cand_dir, bin_name))
+    candidates.extend(
+        [
+            os.path.join(bdir, bin_name),
+            os.path.join(bdir, "hydra3_tpu", bin_name),
+        ]
+    )
     for cand in candidates:
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
-    return None
+            return cand, False
+    return None, False
+
+
+def _prebuild_tpu(
+    repo: str,
+    cpus: int,
+    *,
+    host_bins: Sequence[str],
+    need_ext: bool,
+) -> tuple[int, str | None, frozenset[str]]:
+    """Build configured `build/hydra3-tpu` targets; log loudly and skip only if configure is absent."""
+    tpu_bdir = _find_configured_tpu_build_dir(repo)
+    if tpu_bdir is None:
+        print(
+            "WARN: [check-all] build/hydra3-tpu is not CMake-configured; skipping TPU C++ prebuild "
+            "(configure with `cmake -S hydra3_tpu/cpp -B build/hydra3-tpu -G Ninja`)",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 0, None, frozenset()
+
+    targets: list[str] = []
+    if need_ext:
+        if _tpu_cmake_has_target(tpu_bdir, TPU_EXT_TARGET):
+            targets.append(TPU_EXT_TARGET)
+        else:
+            print(
+                f"WARN: [check-all] {TPU_EXT_TARGET} target is not enabled in {tpu_bdir} "
+                "(reconfigure with -DHYDRA3_TPU_BUILD_PYTHON=ON and nanobind to build it)",
+                file=sys.stderr,
+                flush=True,
+            )
+    for bname in host_bins:
+        if _tpu_cmake_has_target(tpu_bdir, bname):
+            targets.append(bname)
+        else:
+            print(
+                f"WARN: [check-all] TPU host target {bname} is not configured in {tpu_bdir} "
+                "(reconfigure build/hydra3-tpu from hydra3_tpu/cpp/CMakeLists.txt)",
+                file=sys.stderr,
+                flush=True,
+            )
+    if not targets:
+        return 0, tpu_bdir, frozenset()
+
+    print(
+        f"[check-all] Phase 0c: build TPU C++ targets ({tpu_bdir}): {' '.join(targets)}",
+        flush=True,
+    )
+    cmd = ["cmake", "--build", tpu_bdir, "--target", *targets, "-j", str(cpus)]
+    rc = subprocess.run(cmd, check=False).returncode
+    return rc, tpu_bdir, frozenset(targets) if rc == 0 else frozenset()
 
 
 def _run_script_tests(repo: str) -> tuple[int, float, str]:
@@ -148,10 +313,29 @@ def _run_tpu_python_tests(
     tests: Sequence[str],
     *,
     require_tpu: bool,
+    built_tpu_bdir: str | None = None,
+    built_tpu_targets: frozenset[str] = frozenset(),
 ) -> tuple[int, float, str]:
     """Run CPU-only TPU Python test scripts under `JAX_PLATFORMS=cpu` & `CUDA_VISIBLE_DEVICES=''`."""
     t0 = time.monotonic()
-    tpu_py = _find_tpu_python(repo)
+    ext_dir = _find_mahcu_tpu_ext_dir(repo, preferred_dir=built_tpu_bdir)
+    if ext_dir and TPU_EXT_TARGET not in built_tpu_targets:
+        newest_src = _newest_tpu_cpp_source_mtime_ns(repo)
+        ext_sos = glob.glob(os.path.join(ext_dir, f"{TPU_EXT_TARGET}*.so"))
+        if ext_sos and newest_src > 0:
+            try:
+                newest_so = max(os.stat(p).st_mtime_ns for p in ext_sos)
+            except OSError:
+                newest_so = newest_src
+            if newest_so < newest_src:
+                print(
+                    f"WARN: [check-all] {TPU_EXT_TARGET} in {ext_dir} is older than "
+                    "hydra3_tpu/cpp or mahcu sources; rebuild build/hydra3-tpu or pass --build",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    tpu_py = _find_tpu_python(repo, ext_dir=ext_dir)
     if tpu_py is None:
         msg = (
             "no Python 3.12 environment with `jax` + `safetensors` found "
@@ -164,15 +348,33 @@ def _run_tpu_python_tests(
         )
         return 0, time.monotonic() - t0, f"WARN: skipped CPU TPU Python suite ({msg})\n"
 
-    env = _tpu_cpu_env(repo)
+    env = _tpu_cpu_env(repo, ext_dir=ext_dir)
     has_ext = _has_mahcu_tpu_ext(tpu_py, env)
     selected = [rel for rel in tests if os.path.isfile(os.path.join(repo, rel))]
-    if has_ext and "hydra3_tpu/tests/test_wave9_vr1_bet12.py" not in selected:
-        w9 = "hydra3_tpu/tests/test_wave9_vr1_bet12.py"
-        if os.path.isfile(os.path.join(repo, w9)):
+    w9 = "hydra3_tpu/tests/test_wave9_vr1_bet12.py"
+    wants_w9 = (
+        any(rel in TPU_CPU_CORE_TESTS for rel in selected)
+        and w9 not in selected
+        and os.path.isfile(os.path.join(repo, w9))
+    )
+    if wants_w9:
+        if has_ext:
             selected.append(w9)
+        else:
+            print(
+                f"WARN: [check-all] {TPU_EXT_TARGET} not importable by {tpu_py} "
+                f"(ext_dir={ext_dir or 'none'}); skipping {w9} "
+                "(configure/build build/hydra3-tpu with nanobind to run native ext tests)",
+                file=sys.stderr,
+                flush=True,
+            )
 
-    logs: list[str] = [f"[tpu-py] interpreter={tpu_py} tests={len(selected)} mext={int(has_ext)}"]
+    logs: list[str] = [
+        (
+            f"[tpu-py] interpreter={tpu_py} tests={len(selected)} mext={int(has_ext)} "
+            f"ext_dir={ext_dir or 'none'}"
+        )
+    ]
     for rel in selected:
         rc, dt_one, out_one = run_captured([tpu_py, os.path.join(repo, rel)], cwd=repo, env=env)
         logs.append(f"--- {rel} (rc={rc}, {dt_one:.1f}s) ---\n{out_one.rstrip()}")
@@ -181,26 +383,66 @@ def _run_tpu_python_tests(
     return 0, time.monotonic() - t0, "\n".join(logs) + "\n"
 
 
-def _run_tpu_host_test(
+def _run_tpu_host_tests(
     repo: str,
     bdir: str,
     assets_dir: str,
     *,
+    host_bins: Sequence[str] = TPU_HOST_TEST_BINS,
     require_tpu_host: bool,
+    built_tpu_bdir: str | None = None,
+    built_tpu_targets: frozenset[str] = frozenset(),
 ) -> tuple[int, float, str]:
-    """Run C++23 `test_mahcu_tpu_host` binary when built/present."""
+    """Run all requested C++23 TPU host test binaries (`test_mahcu_tpu_host`, `test_ext_*_host`)."""
     t0 = time.monotonic()
-    tpu_bin = _find_tpu_host_bin(repo, bdir)
-    if tpu_bin is None:
+    newest_src = (
+        0
+        if all(bname in built_tpu_targets for bname in host_bins)
+        else _newest_tpu_cpp_source_mtime_ns(repo)
+    )
+    abs_assets = os.path.abspath(assets_dir)
+    logs: list[str] = []
+    missing: list[str] = []
+    stale: list[str] = []
+
+    for bname in host_bins:
+        tpu_bin, is_explicit_env = _find_tpu_host_bin(
+            repo, bdir, bname, preferred_dir=built_tpu_bdir
+        )
+        if tpu_bin is None:
+            missing.append(bname)
+            continue
+        if bname not in built_tpu_targets and not is_explicit_env and newest_src > 0:
+            try:
+                bin_mtime = os.stat(tpu_bin).st_mtime_ns
+            except OSError:
+                bin_mtime = 0
+            if bin_mtime < newest_src:
+                stale.append(f"{bname} ({tpu_bin})")
+                continue
+        rc_one, dt_one, out_one = run_captured([tpu_bin, abs_assets], cwd=repo)
+        logs.append(f"--- {bname} ({tpu_bin}, rc={rc_one}, {dt_one:.1f}s) ---\n{out_one.rstrip()}")
+        if rc_one != 0:
+            return rc_one, time.monotonic() - t0, "\n".join(logs) + "\n"
+
+    if missing or stale:
+        issues: list[str] = []
+        if missing:
+            issues.append(f"missing: {', '.join(missing)}")
+        if stale:
+            issues.append(f"stale (refused to run): {', '.join(stale)}")
         msg = (
-            "test_mahcu_tpu_host binary not built "
-            "(build hydra3_tpu/cpp into build/hydra3-tpu or set HYDRA3_TPU_HOST_BIN)"
+            f"TPU C++ host test binaries incomplete ({'; '.join(issues)}); "
+            "configure/build hydra3_tpu/cpp into build/hydra3-tpu "
+            "(`cmake -S hydra3_tpu/cpp -B build/hydra3-tpu -G Ninja && "
+            "cmake --build build/hydra3-tpu -j`) or set HYDRA3_TPU_HOST_BIN"
         )
         if require_tpu_host:
-            return 2, time.monotonic() - t0, f"ERROR: [check-all] {msg}\n"
-        print(f"WARN: [check-all] skipping test_mahcu_tpu_host: {msg}", file=sys.stderr, flush=True)
-        return 0, time.monotonic() - t0, f"WARN: skipped test_mahcu_tpu_host ({msg})\n"
-    return run_captured([tpu_bin, os.path.abspath(assets_dir)], cwd=repo)
+            logs.append(f"ERROR: [check-all] {msg}")
+            return 2, time.monotonic() - t0, "\n".join(logs) + "\n"
+        print(f"WARN: [check-all] {msg}", file=sys.stderr, flush=True)
+        logs.append(f"WARN: {msg}")
+    return 0, time.monotonic() - t0, "\n".join(logs) + "\n"
 
 
 def _prebuild(bdir: str, affected_ref: str | None, cpus: int) -> int:
@@ -252,18 +494,19 @@ def _resolve_non_ctest_scope(
     repo: str,
     bdir: str,
     affected_ref: str | None,
-) -> tuple[bool, tuple[str, ...], bool]:
-    """Return `(run_scripts, tpu_py_tests, run_tpu_host)` respecting `--affected` when active."""
+) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+    """Return `(run_scripts, tpu_py_tests, tpu_host_bins)` respecting `--affected` when active."""
     if affected_ref is None:
-        return True, TPU_CPU_CORE_TESTS, True
+        return True, TPU_CPU_CORE_TESTS, TPU_HOST_TEST_BINS
     ref = None if affected_ref == "auto" else affected_ref
     if os.path.isfile(os.path.join(bdir, "build.ninja")):
         plan = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=False)
-        return plan.affected_script_tests, plan.affected_tpu_tests, plan.affected_tpu_host
+        return plan.affected_script_tests, plan.affected_tpu_tests, plan.affected_tpu_host_bins
     changed, _lbl, err = detect_changed_files(repo, ref)
     if err:
-        return True, TPU_CPU_CORE_TESTS, True
-    return resolve_affected_non_ctest(changed)
+        return True, TPU_CPU_CORE_TESTS, TPU_HOST_TEST_BINS
+    run_scripts, tpu_py_tests, _ = resolve_affected_non_ctest(changed)
+    return run_scripts, tpu_py_tests, resolve_affected_tpu_host_bins(changed)
 
 
 def main() -> int:
@@ -285,7 +528,7 @@ def main() -> int:
     ap.add_argument(
         "--tpu-only",
         action="store_true",
-        help="Run only CPU TPU Python tests and test_mahcu_tpu_host (zero GPU, no CMake build)",
+        help="Run only CPU TPU Python tests and TPU C++ host test binaries (zero GPU)",
     )
     ap.add_argument(
         "--require-tpu",
@@ -295,7 +538,7 @@ def main() -> int:
     ap.add_argument(
         "--require-tpu-host",
         action="store_true",
-        help="Fail instead of warning if test_mahcu_tpu_host binary is not built",
+        help="Fail instead of warning if any TPU C++ host test binary is missing or stale",
     )
     raw_argv = [arg for arg in sys.argv[1:] if arg != "--"]
     a = ap.parse_args(raw_argv)
@@ -319,30 +562,57 @@ def main() -> int:
     ).lower() in ("1", "true", "yes")
 
     t0 = time.monotonic()
-    run_scripts, tpu_py_tests, run_tpu_host = _resolve_non_ctest_scope(repo, bdir, affected_ref)
+    run_scripts, tpu_py_tests, tpu_host_bins = _resolve_non_ctest_scope(repo, bdir, affected_ref)
 
     if a.tpu_only:
         tpu_tests_to_run = tpu_py_tests if affected_ref is not None else TPU_CPU_CORE_TESTS
+        tpu_hosts_to_run = tpu_host_bins if affected_ref is not None else TPU_HOST_TEST_BINS
+        built_tpu_bdir: str | None = None
+        built_tpu_targets: frozenset[str] = frozenset()
+        if a.build and (tpu_tests_to_run or tpu_hosts_to_run):
+            t_tpu_b = time.monotonic()
+            rc_tpu_b, built_tpu_bdir, built_tpu_targets = _prebuild_tpu(
+                repo,
+                cpus,
+                host_bins=tpu_hosts_to_run,
+                need_ext=bool(tpu_tests_to_run or tpu_hosts_to_run),
+            )
+            if built_tpu_bdir is not None or rc_tpu_b != 0:
+                report("tpu-build", rc_tpu_b, time.monotonic() - t_tpu_b)
+            if rc_tpu_b != 0:
+                return rc_tpu_b
         failures: list[tuple[str, int, str]] = []
         if tpu_tests_to_run:
             rc_tpu, dt_tpu, out_tpu = _run_tpu_python_tests(
-                repo, tpu_tests_to_run, require_tpu=require_tpu
+                repo,
+                tpu_tests_to_run,
+                require_tpu=require_tpu,
+                built_tpu_bdir=built_tpu_bdir,
+                built_tpu_targets=built_tpu_targets,
             )
             report("tpu-python", rc_tpu, dt_tpu)
             if rc_tpu != 0:
                 failures.append(("tpu-python", rc_tpu, out_tpu))
-        if run_tpu_host or affected_ref is None:
-            rc_host, dt_host, out_host = _run_tpu_host_test(
-                repo, bdir, a.assets_dir, require_tpu_host=require_tpu_host
+        if tpu_hosts_to_run:
+            rc_host, dt_host, out_host = _run_tpu_host_tests(
+                repo,
+                bdir,
+                a.assets_dir,
+                host_bins=tpu_hosts_to_run,
+                require_tpu_host=require_tpu_host,
+                built_tpu_bdir=built_tpu_bdir,
+                built_tpu_targets=built_tpu_targets,
             )
-            report("test_mahcu_tpu_host", rc_host, dt_host)
+            report("tpu-host", rc_host, dt_host)
             if rc_host != 0:
-                failures.append(("test_mahcu_tpu_host", rc_host, out_host))
+                failures.append(("tpu-host", rc_host, out_host))
         for name, _rc, out in failures:
             print(f"=== FAIL LOG: {name} ===\n{out.rstrip()}\n{'=' * 40}", file=sys.stderr)
         return 1 if failures else 0
 
     mc_bdir = _explicit_memcheck_build_dir(bdir)
+    built_tpu_bdir = None
+    built_tpu_targets = frozenset()
     if a.build:
         print("[check-all] Phase 0: build targets", flush=True)
         rc_build = _prebuild(bdir, affected_ref, cpus)
@@ -359,6 +629,18 @@ def main() -> int:
             report("memcheck-build", rc_mc, time.monotonic() - t_mc)
             if rc_mc != 0:
                 return rc_mc
+        if tpu_host_bins or tpu_py_tests:
+            t_tpu_b = time.monotonic()
+            rc_tpu_b, built_tpu_bdir, built_tpu_targets = _prebuild_tpu(
+                repo,
+                cpus,
+                host_bins=tpu_host_bins,
+                need_ext=bool(tpu_py_tests or tpu_host_bins),
+            )
+            if built_tpu_bdir is not None or rc_tpu_b != 0:
+                report("tpu-build", rc_tpu_b, time.monotonic() - t_tpu_b)
+            if rc_tpu_b != 0:
+                return rc_tpu_b
 
     aff_flags: list[str] = []
     if affected_ref is not None:
@@ -394,15 +676,29 @@ def main() -> int:
         f_fast = pool.submit(run_captured, fast_cmd)
         f_scripts = pool.submit(_run_script_tests, repo) if run_scripts else None
         f_tpu_py = (
-            pool.submit(_run_tpu_python_tests, repo, tpu_py_tests, require_tpu=require_tpu)
+            pool.submit(
+                _run_tpu_python_tests,
+                repo,
+                tpu_py_tests,
+                require_tpu=require_tpu,
+                built_tpu_bdir=built_tpu_bdir,
+                built_tpu_targets=built_tpu_targets,
+            )
             if tpu_py_tests
             else None
         )
         f_tpu_host = (
             pool.submit(
-                _run_tpu_host_test, repo, bdir, a.assets_dir, require_tpu_host=require_tpu_host
+                _run_tpu_host_tests,
+                repo,
+                bdir,
+                a.assets_dir,
+                host_bins=tpu_host_bins,
+                require_tpu_host=require_tpu_host,
+                built_tpu_bdir=built_tpu_bdir,
+                built_tpu_targets=built_tpu_targets,
             )
-            if run_tpu_host
+            if tpu_host_bins
             else None
         )
 
@@ -430,14 +726,14 @@ def main() -> int:
             f_tpu_host.result() if f_tpu_host is not None else (0, 0.0, "")
         )
         if f_tpu_host is not None:
-            report("test_mahcu_tpu_host", rc_tpu_host, dt_tpu_host)
+            report("tpu-host", rc_tpu_host, dt_tpu_host)
 
     for name, rc, out in (
         ("static-analysis", rc_static, out_static),
         ("test-fast", rc_fast, out_fast),
         ("test-scripts", rc_scripts, out_scripts),
         ("tpu-python", rc_tpu_py, out_tpu_py),
-        ("test_mahcu_tpu_host", rc_tpu_host, out_tpu_host),
+        ("tpu-host", rc_tpu_host, out_tpu_host),
     ):
         if rc != 0:
             print(f"=== FAIL LOG: {name} ===\n{out.rstrip()}\n{'=' * 40}", file=sys.stderr)

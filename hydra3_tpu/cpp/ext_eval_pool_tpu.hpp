@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -275,7 +276,6 @@ struct PreStepCombatSnap {
     int last_player = -1;
     std::uint8_t pend_mask = 0U;
     std::uint8_t riichi_mask = 0U;
-    std::uint8_t riichi_decl_mask = 0U;
     std::uint8_t concealed_mask = 0U;
 };
 
@@ -297,9 +297,6 @@ inline PreStepCombatSnap capture_pre_step_combat(const mahcu::State& st) noexcep
         if (st.players.riichi[p]) {
             snap.riichi_mask = static_cast<std::uint8_t>(snap.riichi_mask | bit);
         }
-        if (st.players.riichi_declared[p]) {
-            snap.riichi_decl_mask = static_cast<std::uint8_t>(snap.riichi_decl_mask | bit);
-        }
         if (st.players.is_hand_concealed[p]) {
             snap.concealed_mask = static_cast<std::uint8_t>(snap.concealed_mask | bit);
         }
@@ -307,8 +304,9 @@ inline PreStepCombatSnap capture_pre_step_combat(const mahcu::State& st) noexcep
     return snap;
 }
 
-// Exact 1:1 CPU mirror of `v72_eval_record_combat_kernel` (`v72_eval.cu:709-893`),
-// including Slice B's `P1-12b` Riichi acceptance fix across Triple-Ron vs 4-Riichi/4-Kan aborts.
+// Exact 1:1 CPU mirror of `v72_eval_record_combat_kernel` (`v72_eval.cu:709-893`).
+// Special abortive draws (4-Riichi, 4-Kan, Triple-Ron) defer round termination to the next
+// kActionKyuushu step, so accept_riichi() has already moved accepted declarations into riichi_mask.
 inline void accumulate_combat_on_kyoku_end(
     const PreStepCombatSnap& pre,
     const mahcu::State& post,
@@ -374,10 +372,6 @@ inline void accumulate_combat_on_kyoku_end(
 
     const int pre_kyotaku_u100 = pre.kyotaku * mahcu::kRiichiBetScore;
     const bool is_oorasu = (pre.round >= 7);
-    const bool act_is_riichi = (act == mahcu::kActionRiichi) || mahcu::is_fused_riichi_action(act);
-    const bool is_triple_ron_abort =
-        (!is_ron_settled && act == mahcu::kActionRon && pre.pend_mask != 0U);
-    const bool riichi_accepted_on_end = !is_ron_settled && !is_triple_ron_abort;
 
     for (int p = 0; p < 4; ++p) {
         const unsigned int pbit = 1U << static_cast<unsigned int>(p);
@@ -385,9 +379,7 @@ inline void accumulate_combat_on_kyoku_end(
             continue;
         }
         ++cb[kCombatKyokus];
-        const bool did_riichi = ((pre.riichi_mask & pbit) != 0U) ||
-            (riichi_accepted_on_end &&
-             (((pre.riichi_decl_mask & pbit) != 0U) || (p == pre.actor && act_is_riichi)));
+        const bool did_riichi = ((pre.riichi_mask & pbit) != 0U);
         if (did_riichi) {
             ++cb[kCombatRiichis];
         }
@@ -733,6 +725,7 @@ public:
         };
         total_ = total;
         chunk_ = eff_chunk;
+        first_exc_ = nullptr;
         next_.store(0, std::memory_order_relaxed);
         remaining_.store(n_ - 1, std::memory_order_release);
 
@@ -751,6 +744,11 @@ public:
         while (rem > 0) {
             remaining_.wait(rem, std::memory_order_acquire);
             rem = remaining_.load(std::memory_order_acquire);
+        }
+        if (first_exc_) {
+            std::exception_ptr ex = first_exc_;
+            first_exc_ = nullptr;
+            std::rethrow_exception(ex);
         }
     }
 
@@ -793,18 +791,26 @@ private:
         }
     }
 
-    void run_loop(int wid) {
+    void run_loop(int wid) noexcept {
         const int tot = total_;
         const int ch = chunk_;
         const void* ctx = job_ctx_;
         auto tramp = job_trampoline_;
-        while (true) {
-            const int lo = next_.fetch_add(ch, std::memory_order_relaxed);
-            if (lo >= tot) {
-                break;
+        try {
+            while (true) {
+                const int lo = next_.fetch_add(ch, std::memory_order_relaxed);
+                if (lo >= tot) {
+                    break;
+                }
+                const int hi = std::min(lo + ch, tot);
+                tramp(ctx, wid, lo, hi);
             }
-            const int hi = std::min(lo + ch, tot);
-            tramp(ctx, wid, lo, hi);
+        } catch (...) {
+            next_.store(tot, std::memory_order_relaxed);
+            const std::lock_guard<std::mutex> lock(exc_mu_);
+            if (!first_exc_) {
+                first_exc_ = std::current_exception();
+            }
         }
     }
 
@@ -815,6 +821,8 @@ private:
     alignas(64) std::atomic<int> next_{0};
     std::atomic<bool> stop_{false};
     std::atomic<bool> busy_{false};
+    std::mutex exc_mu_;
+    std::exception_ptr first_exc_{};
     int total_ = 0;
     int chunk_ = 8;
     const void* job_ctx_ = nullptr;
@@ -1803,18 +1811,23 @@ struct ExtCohort {
 
     void ensure_eps_cap(int cap, bool rel_attr_only = false) {
         const int need = std::max(batch, cap);
-        if (eps_cap >= need && eps_bufs[0] != nullptr &&
-            eps_bufs[0]->rel_attr_only == rel_attr_only) {
+        if (eps_cap >= need && eps_bufs[0] != nullptr && eps_bufs[1] != nullptr &&
+            eps_bufs[2] != nullptr && eps_bufs[0]->rel_attr_only == rel_attr_only) {
             return;
         }
-        eps_cap = need;
+        // Allocate fresh shared_ptr instances on capacity growth or rel_attr_only toggle so
+        // existing zero-copy NumPy capsules pinned to old EpsilonBatchBuffers never dangle.
+        std::array<std::shared_ptr<EpsilonBatchBuffers>, 3> fresh_bufs;
         for (std::size_t bi = 0U; bi < 3U; ++bi) {
-            if (!eps_bufs[bi]) {
-                eps_bufs[bi] = std::make_shared<EpsilonBatchBuffers>();
-            }
+            auto fresh = std::make_shared<EpsilonBatchBuffers>();
             const EpsBucketSpec& sp = kEpsDefaultBuckets[bi];
-            eps_bufs[bi]->ensure_capacity(need, sp.max_ev, sp.max_tr, sp.max_act, rel_attr_only);
+            fresh->ensure_capacity(need, sp.max_ev, sp.max_tr, sp.max_act, rel_attr_only);
+            fresh_bufs[bi] = std::move(fresh);
         }
+        for (std::size_t bi = 0U; bi < 3U; ++bi) {
+            eps_bufs[bi] = std::move(fresh_bufs[bi]);
+        }
+        eps_cap = need;
     }
 
     void ensure_v71_cap(int cap) {
@@ -1994,6 +2007,14 @@ public:
                 coh.ensure_eps_cap(batch_, enabled);
             }
         }
+    }
+
+    [[nodiscard]] bool epsilon_2d_pack() const noexcept {
+        return epsilon_2d_pack_.load(std::memory_order_acquire);
+    }
+
+    void set_epsilon_2d_pack(bool enabled) noexcept {
+        epsilon_2d_pack_.store(enabled, std::memory_order_release);
     }
 
     [[nodiscard]] const ExtCohort& cohort(int c) const {
@@ -2965,6 +2986,14 @@ public:
         out.games_finished = games_finished_;
         out.games_timed_out = std::max(0, total_games_target_ - games_finished_);
 
+        const bool require_coupled_pair = bidirectional_ && !indep_dir_seeds_;
+        auto quad_ready = [&](int d, std::size_t q) -> bool {
+            if (require_coupled_pair) {
+                return (qseats_[0][q].seen_mask == 0xFU) && (qseats_[1][q].seen_mask == 0xFU);
+            }
+            return qseats_[static_cast<std::size_t>(d)][q].seen_mask == 0xFU;
+        };
+
         auto emit_dir = [&](int d,
                             int& n_out,
                             std::vector<double>& p_out,
@@ -2972,8 +3001,8 @@ public:
                             std::vector<double>& cv_out) {
             const auto& vec = qseats_[static_cast<std::size_t>(d)];
             n_out = 0;
-            for (const auto& qs : vec) {
-                if (qs.seen_mask == 0xFU) {
+            for (std::size_t q = 0U; q < vec.size(); ++q) {
+                if (quad_ready(d, q)) {
                     ++n_out;
                 }
             }
@@ -2984,10 +3013,11 @@ public:
                 0.0
             );
             int idx = 0;
-            for (const auto& qs : vec) {
-                if (qs.seen_mask != 0xFU) {
+            for (std::size_t q = 0U; q < vec.size(); ++q) {
+                if (!quad_ready(d, q)) {
                     continue;
                 }
+                const auto& qs = vec[q];
                 const auto iu = static_cast<std::size_t>(idx);
                 double sc = 0.0;
                 for (int s = 0; s < 4; ++s) {
@@ -4231,9 +4261,10 @@ private:
             coh.eps_flat_main.valid = false;
             coh.eps_flat_strag.valid = false;
             if (coh.n_opp > 0 && coh.b_opp > 0) {
+                const bool allow_2d_pack = epsilon_2d_pack_.load(std::memory_order_acquire);
                 auto pack_split =
                     [&](const EpsilonBatchBuffers& eb, int b_pad, Eps2DPack& p2d, EpsFlatPack& pf) {
-                        const bool can_2d = eb.rel_attr_only && eb.max_ev >= 0 &&
+                        const bool can_2d = allow_2d_pack && eb.rel_attr_only && eb.max_ev >= 0 &&
                             eb.max_ev <= 128 && eb.max_tr > 0 && eb.max_tr <= 128 &&
                             eb.max_act > 0 && eb.max_act <= 63;
                         if (can_2d) {
@@ -4398,6 +4429,7 @@ private:
     std::atomic<bool> enable_agari_guard_{true};
     std::atomic<bool> packed_mortal_{false};
     std::atomic<bool> epsilon_rel_attr_{false};
+    std::atomic<bool> epsilon_2d_pack_{true};
 
     std::uint64_t eval_seed_ = 91000ULL;
     bool bidirectional_ = true;

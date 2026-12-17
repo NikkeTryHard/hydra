@@ -10,7 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -270,14 +272,28 @@ public:
             )) {
             throw std::logic_error("V71EncoderPool::parallel_for: concurrent reentrancy");
         }
+
+        struct BusyGuard {
+            std::atomic<bool>& flag;
+
+            ~BusyGuard() {
+                flag.store(false, std::memory_order_release);
+            }
+        } guard{busy_};
+
         fn_ = &fn;
         total_ = total;
         chunk_ = eff_chunk;
+        first_exc_ = nullptr;
         next_.store(0, std::memory_order_relaxed);
         start_b_.arrive_and_wait();
         run_loop();
         done_b_.arrive_and_wait();
-        busy_.store(false, std::memory_order_release);
+        if (first_exc_) {
+            std::exception_ptr ex = first_exc_;
+            first_exc_ = nullptr;
+            std::rethrow_exception(ex);
+        }
     }
 
     [[nodiscard]] int num_threads() const noexcept {
@@ -293,14 +309,25 @@ public:
     }
 
 private:
-    void run_loop() {
-        while (true) {
-            const int lo = next_.fetch_add(chunk_, std::memory_order_relaxed);
-            if (lo >= total_) {
-                break;
+    void run_loop() noexcept {
+        const int tot = total_;
+        const int ch = chunk_;
+        const auto* fn = fn_;
+        try {
+            while (true) {
+                const int lo = next_.fetch_add(ch, std::memory_order_relaxed);
+                if (lo >= tot) {
+                    break;
+                }
+                const int hi = std::min(lo + ch, tot);
+                (*fn)(lo, hi);
             }
-            const int hi = std::min(lo + chunk_, total_);
-            (*fn_)(lo, hi);
+        } catch (...) {
+            next_.store(tot, std::memory_order_relaxed);
+            const std::lock_guard<std::mutex> lock(exc_mu_);
+            if (!first_exc_) {
+                first_exc_ = std::current_exception();
+            }
         }
     }
 
@@ -310,6 +337,8 @@ private:
     std::vector<std::thread> workers_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> busy_{false};
+    std::mutex exc_mu_;
+    std::exception_ptr first_exc_{};
     std::atomic<int> next_{0};
     int total_ = 0;
     int chunk_ = 4;

@@ -40,8 +40,8 @@ class IsolationRule(NamedTuple):
     exclude_exact: frozenset[str] = frozenset()
 
 
-# Legacy MahCu file grandfathered with >10 kernel/launch params (all other mahcu/cuda/ enforce <=10).
-LEGACY_MAHCU_PARAM_EXEMPT = frozenset({"mahcu/cuda/packet.cu"})
+# Legacy MahCu pair grandfathered with >10 kernel/launch params (all other mahcu/cuda/ enforce <=10).
+LEGACY_MAHCU_PARAM_EXEMPT = frozenset({"mahcu/cuda/packet.cu", "mahcu/cuda/packet.hpp"})
 
 
 GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
@@ -152,8 +152,8 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
     ),
     IsolationRule(
         name="v72/arch/sm120 header",
-        prefixes=(),
-        exact=frozenset({"hydra3_cpp/include/hydra3/v72/arch/sm120_opt.hpp"}),
+        prefixes=("hydra3_cpp/include/hydra3/v72/arch/sm120",),
+        exact=frozenset(),
         inc_pat=re.compile(r"v71/arch/|v72/arch/gh200|gh200_opt|gh200_evt|h100|g4_opt"),
         code_pat=re.compile(
             r"\b(?:HopperH100|is_h100|BlackwellG4|gh200|v72_use_gh200_opt)\b", re.ASCII
@@ -168,13 +168,8 @@ GPU_ISOLATION_RULES: tuple[IsolationRule, ...] = (
     ),
     IsolationRule(
         name="v72/arch/gh200 header",
-        prefixes=(),
-        exact=frozenset(
-            {
-                "hydra3_cpp/include/hydra3/v72/arch/gh200_opt.hpp",
-                "hydra3_cpp/include/hydra3/v72/arch/gh200_evt.hpp",
-            }
-        ),
+        prefixes=("hydra3_cpp/include/hydra3/v72/arch/gh200",),
+        exact=frozenset(),
         inc_pat=re.compile(r"v71/arch/|v72/arch/sm120|sm120_opt|g4_opt"),
         code_pat=re.compile(r"\b(?:BlackwellG4|Rtx5070|sm120|v72_use_sm120_opt)\b", re.ASCII),
     ),
@@ -493,7 +488,7 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 fails += bad_lines(path, no_comments, TCGEN05_RE, f"forbidden tcgen05 in {rel}")
             clean = COMMENT_STR_RE.sub(lambda m: " " + "\n" * m.group(0).count("\n") + " ", raw)
-            if path.suffix in {".cu", ".cuh"} and rel not in exempt:
+            if path.suffix in {".cu", ".cuh", ".hpp"} and rel not in exempt:
                 fails += [
                     f"FAIL: {rel}:{ln}: {k} {nm} has {cnt} params (>{max_params})"
                     for k, nm, ln, cnt in find_signatures(clean)

@@ -228,6 +228,7 @@ fn apply_kakan_v71(
     ) {
         return Err("kakan not legal".to_owned());
     }
+    let pre_kakan_pending = st.pending_dora_len;
     apply_kakan_pre_chankan_state(st, actor, t)?;
     let mut chankan_ron = [false; 4];
     let mut h = idx + 1;
@@ -263,11 +264,25 @@ fn apply_kakan_v71(
             st.furiten_by_pass[s] = true;
         }
     }
-    // Bug 1 fix: mutate n_kan / is_after_kan / ippatsu ONLY after Chankan resolves with no Ron.
+    // Bug 1 fix: mutate n_kan / is_after_kan / ippatsu and flush pre-Kakan pending dora
+    // ONLY after Chankan resolves with no Ron (matches mjai_serve.rs).
     if !any_ron {
         st.n_kan[actor] += 1;
         st.is_after_kan = true;
         st.ippatsu = [false; 4];
+        let take = pre_kakan_pending.min(st.pending_dora_len);
+        if take > 0 {
+            for &d in &st.pending_dora[..take] {
+                if d >= 0 && st.dora_len < 5 {
+                    st.dora[st.dora_len] = d;
+                    st.dora_len += 1;
+                }
+            }
+            let rem = st.pending_dora_len - take;
+            st.pending_dora.copy_within(take..st.pending_dora_len, 0);
+            st.pending_dora[rem..].fill(-1);
+            st.pending_dora_len = rem;
+        }
     }
     Ok(())
 }
@@ -867,4 +882,51 @@ pub(crate) fn replay_mjai_jsonl_v71(
         kyokus,
         kyoku_idx: bufs.kyoku_idx,
     })
+}
+
+#[cfg(test)]
+mod consecutive_kan_v71_tests {
+    use super::*;
+
+    fn bf16_to_f32(bits: u16) -> f32 {
+        f32::from_bits(u32::from(bits) << 16)
+    }
+
+    #[test]
+    fn early_dora_consecutive_daiminkan_to_kakan_flushes_d1_in_v71() {
+        let mjai = concat!(
+            "{\"type\":\"start_kyoku\",\"bakaze\":\"E\",\"kyoku\":1,\"honba\":0,\"kyoutaku\":0,\"oya\":0,\"scores\":[25000,25000,25000,25000],\"dora_marker\":\"E\",\"tehais\":[[\"1m\",\"2m\",\"3m\",\"4m\",\"5m\",\"6m\",\"1s\",\"2s\",\"3s\",\"7s\",\"8s\",\"4p\",\"P\"],[\"P\",\"P\",\"P\",\"4p\",\"4p\",\"4p\",\"1p\",\"2p\",\"3p\",\"7m\",\"8m\",\"9m\",\"F\"],[\"1m\",\"2m\",\"3m\",\"7m\",\"8m\",\"9m\",\"1p\",\"2p\",\"3p\",\"7p\",\"8p\",\"9p\",\"E\"],[\"4m\",\"5m\",\"6m\",\"7m\",\"8m\",\"9m\",\"4s\",\"5s\",\"6s\",\"7s\",\"8s\",\"9s\",\"S\"]]}\n",
+            "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"9p\"}\n",
+            "{\"type\":\"dahai\",\"actor\":0,\"pai\":\"P\",\"tsumogiri\":false}\n",
+            "{\"type\":\"pon\",\"actor\":1,\"target\":0,\"pai\":\"P\",\"consumed\":[\"P\",\"P\"]}\n",
+            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"F\",\"tsumogiri\":false}\n",
+            "{\"type\":\"tsumo\",\"actor\":2,\"pai\":\"N\"}\n",
+            "{\"type\":\"dahai\",\"actor\":2,\"pai\":\"N\",\"tsumogiri\":true}\n",
+            "{\"type\":\"tsumo\",\"actor\":3,\"pai\":\"N\"}\n",
+            "{\"type\":\"dahai\",\"actor\":3,\"pai\":\"N\",\"tsumogiri\":true}\n",
+            "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"W\"}\n",
+            "{\"type\":\"dahai\",\"actor\":0,\"pai\":\"4p\",\"tsumogiri\":false}\n",
+            "{\"type\":\"kan\",\"actor\":1,\"target\":0,\"pai\":\"4p\",\"consumed\":[\"4p\",\"4p\",\"4p\"]}\n",
+            "{\"type\":\"dora\",\"dora_marker\":\"8s\"}\n",
+            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"5s\"}\n",
+            "{\"type\":\"kakan\",\"actor\":1,\"pai\":\"P\",\"consumed\":[\"P\",\"P\",\"P\"]}\n",
+            "{\"type\":\"dora\",\"dora_marker\":\"6p\"}\n",
+            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"5m\"}\n",
+            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"5m\",\"tsumogiri\":true}\n",
+            "{\"type\":\"ryukyoku\",\"reason\":\"fanpai\"}\n",
+            "{\"type\":\"end_kyoku\"}\n",
+            "{\"type\":\"end_game\"}\n"
+        );
+        let game = replay_mjai_jsonl_v71(mjai.as_bytes(), None)
+            .expect("v71 early-dora chained kan replay ok");
+        let last_dec = game.legal_u8.len() - 1;
+        let last_tok =
+            &game.tokens_bf16[last_dec * TOKEN_ELEMS_V71..(last_dec + 1) * TOKEN_ELEMS_V71];
+        // Global row 38 col 26 encodes dora_cnt / 5.0: D0 + flushed D1 = 2/5 (D2 still deferred).
+        let dora_frac = bf16_to_f32(last_tok[38 * 64 + 26]);
+        assert!(
+            (dora_frac - 0.4).abs() < 0.01,
+            "v71 dora_cnt/5 expected ~0.4 (2 indicators), got {dora_frac}"
+        );
+    }
 }

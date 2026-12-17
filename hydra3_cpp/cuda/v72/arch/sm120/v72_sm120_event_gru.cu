@@ -113,12 +113,13 @@ __global__ void __launch_bounds__(kRecThreads, 1) v72_event_gru_rec_fwd_sm120_ke
     EventGruFwdViews v,
     EventGruWorkspace ws
 ) {
-    __shared__ U32 s_h_bf2[16][66];  // 4.2 KB
-    __shared__ float s_uh[16][k3 + 4];  // 24.8 KB (reused as coalesced W_h staging tile)
-    __shared__ float s_br[kDim];
-    __shared__ float s_bz[kDim];
-    __shared__ float s_bn[kDim];
-    __shared__ float s_bhn[kDim];
+    alignas(16) __shared__ U32 s_h_bf2[16][66];  // 4.2 KB
+    alignas(16)
+        __shared__ float s_uh[16][k3 + 4];  // 24.8 KB (reused as coalesced W_h staging tile)
+    alignas(16) __shared__ float s_br[kDim];
+    alignas(16) __shared__ float s_bz[kDim];
+    alignas(16) __shared__ float s_bn[kDim];
+    alignas(16) __shared__ float s_bhn[kDim];
     __shared__ std::int32_t s_cnt[16][40];  // 2.56 KB
     __shared__ int s_len[16];
     __shared__ int s_max_t;

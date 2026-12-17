@@ -38,7 +38,9 @@ if(MAHCU_CCACHE AND MAHCU_ENV)
         ${MAHCU_ENV}
         "CCACHE_BASEDIR=${CMAKE_SOURCE_DIR}"
         "CCACHE_NOHASHDIR=1"
+        "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime"
         "CCACHE_COMPRESS=1"
+        "CCACHE_COMPRESSLEVEL=1"
         "CCACHE_ABSSTDERR=1"
         "CCACHE_MAXSIZE=30G"
         ${MAHCU_CCACHE}

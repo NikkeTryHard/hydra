@@ -254,7 +254,7 @@ struct PpoDdpShared {
     std::size_t critic_global_samples = 0U;
     int critic_forced_pb = 0;
     int critic_forced_steps = 0;
-    std::vector<bool> critic_nf_flags;
+    std::vector<std::uint8_t> critic_nf_flags;
     bool critic_step_any_nf = false;
     V71PpoGenMetrics* cur_metrics = nullptr;
 

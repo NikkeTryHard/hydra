@@ -275,11 +275,14 @@ def _run_mortal_b54_pallas_kernel(
         raise ValueError(
             f"num_blocks must be an integer in [1, {MORTAL_NUM_BLOCKS}], got {num_blocks}"
         )
+    bt_c = int(bt_c)
+    if bt_c <= 0 or bt_c % 8 != 0:
+        raise ValueError(f"bt_c must be a positive multiple of 8, got {bt_c}")
     n_tiles = int(x_tiled.shape[0])
     m_c = MORTAL_SEQ_LEN * bt_c
     mat_dtype = jnp.bfloat16 if precision == "bf16" else jnp.float32
     dot_kw = _dot_kwargs_for_precision(precision)
-    v = min(16, bt_c)
+    v = 16 if (bt_c % 16 == 0) else 8
     n_sub = bt_c // v
     interior_rows = (MORTAL_SEQ_LEN - 2) * bt_c  # 32 * bt_c
     # Keep single dot_general <= 6.38 MiB output ([2176, 768]): 1 call for bt_c<=64, 2 for bt_c>64.
@@ -661,11 +664,21 @@ def mortal_b54_pallas_tiled(
             f"Pre-packed vmem weights conv_w shape/dtype {(weights.conv_w.shape, weights.conv_w.dtype)} "
             f"!= expected K={MORTAL_CONV_CH} {expected_dtype} for precision={precision!r}"
         )
+    bt_c = int(bt_c)
+    if bt_c <= 0 or bt_c % 8 != 0:
+        raise ValueError(f"bt_c must be a positive multiple of 8, got {bt_c}")
     expected_in_ch = 3 * MORTAL_CONV_CH if stem_3tap else MORTAL_CONV_CH
-    if x_tiled.ndim != 4 or int(x_tiled.shape[3]) != expected_in_ch:
+    expected_m_c = MORTAL_SEQ_LEN * bt_c
+    if (
+        x_tiled.ndim != 4
+        or int(x_tiled.shape[0]) <= 0
+        or int(x_tiled.shape[1]) != 2
+        or int(x_tiled.shape[2]) != expected_m_c
+        or int(x_tiled.shape[3]) != expected_in_ch
+    ):
         raise ValueError(
-            f"Expected x_tiled shape [n_tiles, 2, 34*bt_c, {expected_in_ch}] "
-            f"(stem_3tap={stem_3tap}), got {x_tiled.shape}"
+            f"Expected x_tiled shape [n_tiles>0, 2, {expected_m_c}, {expected_in_ch}] "
+            f"(bt_c={bt_c}, stem_3tap={stem_3tap}), got {x_tiled.shape}"
         )
     return _run_mortal_b54_pallas_kernel(
         x_tiled.astype(jnp.float32),

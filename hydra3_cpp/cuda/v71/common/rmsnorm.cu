@@ -193,8 +193,8 @@ __global__ __launch_bounds__(128, 4) void v71_rmsnorm_bwd_kernel(
     RmsNormConfig cfg,
     RmsNormBwdViews v
 ) {
-    __shared__ float s_dg[kMaxRmsSmemWidth];
-    __shared__ float s_g[kFastRmsWidth];
+    alignas(16) __shared__ float s_dg[kMaxRmsSmemWidth];
+    alignas(16) __shared__ float s_g[kFastRmsWidth];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;

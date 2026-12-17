@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "hydra3/v72/agari_order_certified.hpp"
 #include "hydra3/v72/v72_ponder.hpp"
 #include "mahcu/evaluate.hpp"
 #include "mahcu/rules.hpp"
@@ -311,6 +312,7 @@ std::vector<V72PonderCandidate> v72_build_ponder_candidates(
     V72OorasuState oo{};
     float rows4[4]{};
     float cols37[37]{};
+    const ScopedActiveAgariRuleConfig rc_guard(rules);
     v72_extract_public_search_state(tmp_hero, host_tables, oo, rows4, cols37);
 
     // Check hero hand tile count (13-mod-3 -> waiting for call or draw!)
@@ -584,6 +586,7 @@ void V72PonderEngine::worker_loop() {
                     break;
                 }
                 try {
+                    const ScopedActiveAgariRuleConfig rc_guard(job.cfg.rules);
                     res = engine_.search_state(
                         *job.actor,
                         job.privq,
@@ -688,6 +691,7 @@ int V72PonderEngine::ponder_sync_budget(
         V72SearchR34Result res{};
         {
             std::lock_guard<std::mutex> glk(gpu_mu_);
+            const ScopedActiveAgariRuleConfig rc_guard(cfg.rules);
             res = engine_.search_state(
                 actor,
                 privq_opt,
@@ -743,6 +747,7 @@ V72SearchR34Result V72PonderEngine::search_or_hit(
     V72SearchR34Result res{};
     {
         std::lock_guard<std::mutex> glk(gpu_mu_);
+        const ScopedActiveAgariRuleConfig rc_guard(cfg.rules);
         res = engine_.search_state(
             actor,
             privq_opt,

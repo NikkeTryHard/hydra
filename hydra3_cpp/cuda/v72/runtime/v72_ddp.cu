@@ -42,6 +42,8 @@
 #include "v72_terminal_critic.cuh"
 
 namespace hydra3::v72 {
+bool read_v72_safetensors_metadata_gen(const std::string& path, std::int64_t& gen_out);
+
 namespace {
 
 using Bf16 = __nv_bfloat16;
@@ -1862,6 +1864,29 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
     const bool need_bc_anchor_wd = !is_scratch && (cfg.actor_anchor_wd > 0.0F);
     const bool need_actor_bc = need_bc_kl || need_bc_anchor_wd;
 
+    if (start_gen > 1 && !cfg.resume_opt_state_path.empty()) {
+        const auto expected_ckpt_gen = static_cast<std::int64_t>(start_gen - 1);
+        auto verify_resume_ckpt_gen = [&](const char* role, const std::string& path) {
+            std::int64_t ckpt_gen = -1;
+            if (read_v72_safetensors_metadata_gen(path, ckpt_gen) &&
+                ckpt_gen != expected_ckpt_gen) {
+                throw std::runtime_error(
+                    std::string("run_v72_stage2a_ppo_ddp: ") + role +
+                    " checkpoint __metadata__[\"gen\"] mismatch in " + path + " (file gen=" +
+                    std::to_string(ckpt_gen) + ", expected " + std::to_string(expected_ckpt_gen) +
+                    " for start_gen=" + std::to_string(start_gen) +
+                    "; possible mid-save SIGKILL tear)"
+                );
+            }
+        };
+        if (has_actor_ckpt) {
+            verify_resume_ckpt_gen("actor", cfg.init_actor_ckpt);
+        }
+        if (!cfg.init_privq_ckpt.empty() && cfg.init_privq_ckpt != "__synthetic__") {
+            verify_resume_ckpt_gen("privq", cfg.init_privq_ckpt);
+        }
+    }
+
     std::vector<int> devs(static_cast<Sz>(W), 0);
     if (!test_same_gpu) {
         for (int r = 0; r < W; ++r) {
@@ -2343,11 +2368,11 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         } else {
             mal(rk.am, rk.actor.total_numel);
             mal(rk.av, rk.actor.total_numel);
-            mal(rk.agn, 5U);
+            mal(rk.agn, 8U);
             mal(rk.anf, 2U);
             mal(rk.qm, rk.privq.total_numel);
             mal(rk.qv, rk.privq.total_numel);
-            mal(rk.qgn, 5U);
+            mal(rk.qgn, 8U);
             mal(rk.qnf, 2U);
             mal(rk.a_wd_mask, rk.actor.total_numel);
             mal(rk.q_wd_mask, rk.privq.total_numel);
@@ -3174,10 +3199,10 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             float* agn_p = cfg.use_muon ? rk.opt_a_muon.grad_norm_sq_dev : rk.agn;
             float* qgn_p = cfg.use_muon ? rk.opt_q_muon.grad_norm_sq_dev : rk.qgn;
             if (agn_p != nullptr) {
-                ck(cudaMemsetAsync(agn_p + 4, 0, sizeof(float), rk.stream), "ddp rst agn");
+                ck(cudaMemsetAsync(agn_p + 4, 0, 4U * sizeof(float), rk.stream), "ddp rst agn");
             }
             if (qgn_p != nullptr) {
-                ck(cudaMemsetAsync(qgn_p + 4, 0, sizeof(float), rk.stream), "ddp rst qgn");
+                ck(cudaMemsetAsync(qgn_p + 4, 0, 4U * sizeof(float), rk.stream), "ddp rst qgn");
             }
             if (gen == start_gen) {
                 U32* anf_p = cfg.use_muon ? rk.opt_a_muon.nonfinite_dev : rk.anf;
@@ -6676,12 +6701,12 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     const U32* anf_p = (cfg.use_muon ? rkl.opt_a_muon.nonfinite_dev : rkl.anf) + 1;
                     ck(cudaMemcpyAsync(
                            rkl.h_m16 + 21,
-                           agn_base,
-                           5U * 4U,
+                           agn_base + 4,
+                           4U * 4U,
                            cudaMemcpyDeviceToHost,
                            rkl.stream
                        ),
-                       "ddp agn5");
+                       "ddp agn4");
                     ck(cudaMemcpyAsync(
                            rkl.h_m16 + 31,
                            rkl.al7,
@@ -6716,12 +6741,12 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                    "ddp cl7");
                 ck(cudaMemcpyAsync(
                        rkl.h_m16 + 26,
-                       qgn_base,
-                       5U * 4U,
+                       qgn_base + 4,
+                       4U * 4U,
                        cudaMemcpyDeviceToHost,
                        rkl.stream
                    ),
-                   "ddp qgn5");
+                   "ddp qgn4");
                 ck(cudaMemcpyAsync(
                        rkl.h_m16 + 39,
                        rkl.replay_cl7,
@@ -6824,10 +6849,10 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 for (int k = 0; k < 4; ++k) {
                     g_game4[k] += static_cast<U64>(rkl.h_u16[8 + k]);
                 }
-                g_max_agn_sq = std::max(g_max_agn_sq, rkl.h_m16[21 + 4]);
+                g_max_agn_sq = std::max(g_max_agn_sq, rkl.h_m16[21 + 0]);
                 g_max_agn_a_sq = std::max(g_max_agn_a_sq, rkl.h_m16[21 + 1]);
                 g_max_agn_b_sq = std::max(g_max_agn_b_sq, rkl.h_m16[21 + 2]);
-                g_max_cgn_sq = std::max(g_max_cgn_sq, rkl.h_m16[26 + 4]);
+                g_max_cgn_sq = std::max(g_max_cgn_sq, rkl.h_m16[26 + 0]);
                 g_max_cgn_a_sq = std::max(g_max_cgn_a_sq, rkl.h_m16[26 + 1]);
                 g_max_cgn_b_sq = std::max(g_max_cgn_b_sq, rkl.h_m16[26 + 2]);
                 // After allreduce_sum_f32, every rank observes identical nonfinite steps;

@@ -9,6 +9,7 @@ unindexed C++/CUDA headers change.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -16,7 +17,7 @@ import subprocess
 import sys
 from collections import defaultdict, deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 _HEADER_EXTS = (".h", ".hh", ".hpp", ".hxx", ".cuh", ".inl")
 _CPP_CUDA_EXTS = (".c", ".cc", ".cpp", ".cxx", ".cu", *_HEADER_EXTS)
@@ -53,6 +54,76 @@ _HOPPER_ARCH_RE = re.compile(r"(?:^|/)arch/(?:h100|gh200)/")
 _AMPERE_ARCH_RE = re.compile(r"(?:^|/)arch/a100/")
 _GRAPH_NODE_RE = re.compile(r'^"(0x[0-9a-fA-F]+)" \[label="([^"]+)"')
 _GRAPH_EDGE_RE = re.compile(r'^"(0x[0-9a-fA-F]+)" -> "(0x[0-9a-fA-F]+)"')
+_HWS_RE = re.compile(r"[ \t\v\f]+")
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_NUM_RE = re.compile(r"(?:\d|\.\d)(?:[0-9A-Za-z_.]|'[0-9A-Za-z_]|[eEpP][+-])*")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_DIR_KW_RE = re.compile(r"^(?:#|%:)(?:[ \t\v\f]|/\*.*?\*/)*([A-Za-z_][A-Za-z0-9_]*)", re.DOTALL)
+_DEFINE_NAME_RE = re.compile(
+    r"^(?:#|%:)(?:[ \t\v\f]|/\*.*?\*/)*define(?:[ \t\v\f]|/\*.*?\*/)+([A-Za-z_][A-Za-z0-9_]*)",
+    re.DOTALL,
+)
+_LIT_PREFIXES = (
+    'u8R"',
+    'uR"',
+    'UR"',
+    'LR"',
+    'R"',
+    'u8"',
+    'u"',
+    'U"',
+    'L"',
+    "u8'",
+    "u'",
+    "U'",
+    "L'",
+    '"',
+    "'",
+)
+_PUNC4 = frozenset({"%:%:"})
+_PUNC3 = frozenset({"...", "<=>", "<<=", ">>=", "->*", "<<<", ">>>"})
+_PUNC2 = frozenset(
+    {
+        "::",
+        ".*",
+        "->",
+        "++",
+        "--",
+        "<<",
+        ">>",
+        "<=",
+        ">=",
+        "==",
+        "!=",
+        "&&",
+        "||",
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "%=",
+        "^=",
+        "&=",
+        "|=",
+        "##",
+        "<:",
+        ":>",
+        "<%",
+        "%>",
+        "%:",
+    }
+)
+_UNSUPPORTED_GTEST_MACROS = frozenset(
+    {
+        "TYPED_TEST",
+        "TYPED_TEST_P",
+        "TYPED_TEST_SUITE",
+        "TYPED_TEST_SUITE_P",
+        "FRIEND_TEST",
+        "INSTANTIATE_TYPED_TEST_SUITE_P",
+    }
+)
+_GTEST_FILTER_PREFIX = "--gtest_filter="
 
 
 _RUST_BC_MANIFEST = "native/bc/Cargo.toml"
@@ -63,6 +134,19 @@ TPU_CPU_CORE_TESTS = (
     "hydra3_tpu/tests/test_zero_risk_regressions.py",
     "hydra3_tpu/tests/test_tier1_parity.py",
     "hydra3_tpu/tests/test_production_features.py",
+)
+TPU_CPU_EXT_TESTS = ("hydra3_tpu/tests/test_ext_tpu_parity.py",)
+TPU_HOST_TEST_BINS = (
+    "test_mahcu_tpu_host",
+    "test_ext_mortal_host",
+    "test_ext_epsilon_host",
+)
+_TPU_HOST_TEST_SRCS = frozenset(
+    {
+        "hydra3_tpu/cpp/test_mahcu_tpu_host.cpp",
+        "hydra3_tpu/cpp/test_ext_mortal_host.cpp",
+        "hydra3_tpu/cpp/test_ext_epsilon_host.cpp",
+    }
 )
 
 
@@ -79,6 +163,53 @@ class AffectedPlan:
     affected_script_tests: bool = False
     affected_tpu_tests: tuple[str, ...] = ()
     affected_tpu_host: bool = False
+    affected_tpu_host_bins: tuple[str, ...] = ()
+    affected_gtest_filters: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+def _is_tpu_ext_file(rel: str) -> bool:
+    return rel.startswith(("hydra3_tpu/hydra3_tpu/ext/", "hydra3_tpu/cpp/ext_")) or rel in (
+        "hydra3_tpu/scripts/eval_ext_tpu.py",
+        "hydra3_tpu/cpp/mahcu_tpu_nb.cpp",
+        *TPU_CPU_EXT_TESTS,
+    )
+
+
+def _run_all_tpu_tests(changed: Sequence[str]) -> tuple[str, ...]:
+    if any(_is_tpu_ext_file(rel) for rel in changed):
+        return tuple(sorted((*TPU_CPU_CORE_TESTS, *TPU_CPU_EXT_TESTS)))
+    return TPU_CPU_CORE_TESTS
+
+
+def resolve_affected_tpu_host_bins(
+    changed: Sequence[str],
+    *,
+    run_all: bool = False,
+) -> tuple[str, ...]:
+    """Return the affected subset of C++23 TPU host test binaries for `changed`."""
+    if run_all:
+        return TPU_HOST_TEST_BINS
+    bins: set[str] = set()
+    for rel in changed:
+        if rel in (
+            "hydra3_tpu/cpp/test_mahcu_tpu_host.cpp",
+            "hydra3_tpu/cpp/mahcu_tpu_pool.hpp",
+            "hydra3_tpu/cpp/mahcu_tpu_wire.hpp",
+        ):
+            bins.add("test_mahcu_tpu_host")
+        elif rel in (
+            "hydra3_tpu/cpp/test_ext_mortal_host.cpp",
+            "hydra3_tpu/cpp/ext_mortal_tpu.hpp",
+        ):
+            bins.add("test_ext_mortal_host")
+        elif rel in (
+            "hydra3_tpu/cpp/test_ext_epsilon_host.cpp",
+            "hydra3_tpu/cpp/ext_epsilon_tpu.hpp",
+        ):
+            bins.add("test_ext_epsilon_host")
+        elif rel.startswith(("hydra3_tpu/cpp/", "mahcu/include/", "mahcu/src/", "mahcu/assets/")):
+            bins.update(TPU_HOST_TEST_BINS)
+    return tuple(b for b in TPU_HOST_TEST_BINS if b in bins)
 
 
 def resolve_affected_non_ctest(
@@ -88,15 +219,20 @@ def resolve_affected_non_ctest(
 ) -> tuple[bool, tuple[str, ...], bool]:
     """Return `(affected_script_tests, affected_tpu_tests, affected_tpu_host)` for `changed`."""
     if run_all:
-        return True, TPU_CPU_CORE_TESTS, True
+        return True, _run_all_tpu_tests(changed), True
     script_hit = any(rel.startswith("scripts/") or rel == "pyproject.toml" for rel in changed)
-    tpu_host_hit = any(
-        rel.startswith(("hydra3_tpu/cpp/", "mahcu/include/", "mahcu/src/")) for rel in changed
-    )
+    tpu_host_hit = bool(resolve_affected_tpu_host_bins(changed))
     tpu_tests: set[str] = set()
     for rel in changed:
         if rel.startswith("hydra3_tpu/tests/") and rel.endswith(".py"):
             tpu_tests.add(rel)
+        elif rel == "hydra3_tpu/cpp/mahcu_tpu_nb.cpp":
+            tpu_tests.update(TPU_CPU_CORE_TESTS)
+            tpu_tests.update(TPU_CPU_EXT_TESTS)
+        elif rel in _TPU_HOST_TEST_SRCS:
+            continue
+        elif _is_tpu_ext_file(rel):
+            tpu_tests.update(TPU_CPU_EXT_TESTS)
         elif rel.startswith(("hydra3_tpu/", "mahcu/include/", "mahcu/src/", "mahcu/assets/")):
             tpu_tests.update(TPU_CPU_CORE_TESTS)
     return script_hit, tuple(sorted(tpu_tests)), tpu_host_hit
@@ -355,6 +491,684 @@ def _bfs_reachable(seeds: set[str], fwd: dict[str, set[str]]) -> set[str]:
     return seen
 
 
+@dataclass(frozen=True)
+class _CppToken:
+    kind: str
+    text: str
+    start_line: int
+    end_line: int
+
+
+@dataclass(frozen=True)
+class _GTestSpan:
+    macro: str
+    suite: str
+    name: str
+    header_line: int
+    open_brace_line: int
+    close_brace_line: int
+
+
+@dataclass(frozen=True)
+class _ParsedGTestFile:
+    spans: tuple[_GTestSpan, ...]
+    directive_lines: tuple[tuple[int, int], ...]
+    defined_macros: frozenset[str]
+
+
+def _match_line_splice(src: str, pos: int) -> int:
+    if pos >= len(src) or src[pos] != "\\":
+        return -1
+    j = pos + 1
+    n = len(src)
+    while j < n and src[j] in " \t\v\f":
+        j += 1
+    if j < n and src[j] == "\n":
+        return j + 1
+    return -1
+
+
+def _scan_block_comment(src: str, pos: int, line: int) -> tuple[int, int] | None:
+    n = len(src)
+    end = src.find("*/", pos + 2)
+    limit = end if end != -1 else n
+    # Fail safe on line-spliced block-comment terminators (`*\\\n/`).
+    search = pos + 2
+    while True:
+        star = src.find("*\\", search, limit)
+        if star == -1:
+            break
+        sp = _match_line_splice(src, star + 1)
+        while sp != -1:
+            nxt = _match_line_splice(src, sp)
+            if nxt == -1:
+                break
+            sp = nxt
+        if sp != -1 and sp < n and src[sp] == "/":
+            return None
+        search = star + 1
+    if end == -1:
+        return None
+    return end + 2, line + src.count("\n", pos + 2, end)
+
+
+def _scan_line_comment(src: str, pos: int, line: int) -> tuple[int, int]:
+    n = len(src)
+    i = pos + 2
+    while i < n:
+        nl = src.find("\n", i)
+        if nl == -1:
+            return n, line
+        if src[i:nl].rstrip(" \t\v\f").endswith("\\"):
+            line += 1
+            i = nl + 1
+            continue
+        return nl, line
+    return n, line
+
+
+def _scan_directive(src: str, pos: int, line: int) -> tuple[int, int] | None:
+    n = len(src)
+    i = pos + (2 if src.startswith("%:", pos) else 1)
+    while i < n:
+        c = src[i]
+        if c == "\n":
+            break
+        if c == "\\":
+            sp = _match_line_splice(src, i)
+            if sp != -1:
+                i = sp
+                line += 1
+                continue
+            i += 1
+            continue
+        if c == "/" and i + 1 < n:
+            nxt = src[i + 1]
+            if nxt == "*":
+                res = _scan_block_comment(src, i, line)
+                if res is None:
+                    return None
+                i, line = res
+                continue
+            if nxt == "/":
+                i, line = _scan_line_comment(src, i, line)
+                break
+        if c in ('"', "'"):
+            quote = c
+            i += 1
+            while i < n:
+                qc = src[i]
+                if qc == "\n":
+                    break
+                if qc == "\\":
+                    sp = _match_line_splice(src, i)
+                    if sp != -1:
+                        i = sp
+                        line += 1
+                        continue
+                    i += 2
+                    continue
+                if qc == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        i += 1
+    return i, line
+
+
+def _match_lit_prefix(src: str, pos: int) -> str | None:
+    if src[pos] not in ('"', "'", "R", "u", "U", "L"):
+        return None
+    for pref in _LIT_PREFIXES:
+        if src.startswith(pref, pos):
+            return pref
+    return None
+
+
+def _tokenize_cpp23(src: str) -> list[_CppToken] | None:
+    """Lex normalized (LF-only) C++23/CUDA source into tokens; return None on ambiguity."""
+    tokens: list[_CppToken] = []
+    n = len(src)
+    i = 0
+    line = 1
+    at_line_start = True
+
+    while i < n:
+        ch = src[i]
+        if ch == "\n":
+            j = i + 1
+            while j < n and src[j] == "\n":
+                j += 1
+            line += j - i
+            i = j
+            at_line_start = True
+            continue
+        if ch in " \t\v\f":
+            m_ws = _HWS_RE.match(src, i)
+            i = m_ws.end() if m_ws is not None else i + 1
+            continue
+        if ch == "\\":
+            sp = _match_line_splice(src, i)
+            if sp != -1:
+                tokens.append(_CppToken("OTHER", "\\\n", line, line + 1))
+                i = sp
+                line += 1
+                continue
+        if at_line_start and (ch == "#" or src.startswith("%:", i)):
+            start_line = line
+            res = _scan_directive(src, i, line)
+            if res is None:
+                return None
+            end_i, end_line = res
+            tokens.append(_CppToken("DIR", src[i:end_i], start_line, end_line))
+            i = end_i
+            line = end_line
+            at_line_start = False
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = src[i + 1]
+            if nxt == "/":
+                i, line = _scan_line_comment(src, i, line)
+                continue
+            if nxt == "*":
+                res = _scan_block_comment(src, i, line)
+                if res is None:
+                    return None
+                i, line = res
+                continue
+
+        lit_pref = _match_lit_prefix(src, i)
+        if lit_pref is not None:
+            start = i
+            start_line = line
+            if lit_pref.endswith('R"'):
+                after_q = i + len(lit_pref)
+                paren = src.find("(", after_q)
+                if paren == -1:
+                    return None
+                delim = src[after_q:paren]
+                if len(delim) > 16 or any(c in " ()\\\t\v\f\n\r" for c in delim):
+                    return None
+                close_seq = f'){delim}"'
+                end_pos = src.find(close_seq, paren + 1)
+                if end_pos == -1:
+                    return None
+                i = end_pos + len(close_seq)
+                m_udl = _IDENT_RE.match(src, i)
+                if m_udl is not None:
+                    i = m_udl.end()
+                line += src.count("\n", start, i)
+                tokens.append(_CppToken("STR", src[start:i], start_line, line))
+                at_line_start = False
+                continue
+            quote = lit_pref[-1]
+            i += len(lit_pref)
+            closed = False
+            while i < n:
+                c = src[i]
+                if c == "\\":
+                    sp = _match_line_splice(src, i)
+                    if sp != -1:
+                        i = sp
+                        line += 1
+                        continue
+                    if i + 1 >= n:
+                        return None
+                    i += 2
+                    continue
+                if c == "\n":
+                    return None
+                if c == quote:
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return None
+            m_udl = _IDENT_RE.match(src, i)
+            if m_udl is not None:
+                i = m_udl.end()
+            kind = "STR" if quote == '"' else "CHAR"
+            tokens.append(_CppToken(kind, src[start:i], start_line, line))
+            at_line_start = False
+            continue
+
+        if ch.isdigit() or (ch == "." and i + 1 < n and src[i + 1].isdigit()):
+            m_num = _NUM_RE.match(src, i)
+            end_i = m_num.end() if m_num is not None else i + 1
+            tokens.append(_CppToken("NUM", src[i:end_i], line, line))
+            i = end_i
+            at_line_start = False
+            continue
+
+        if ch.isascii() and (ch.isalpha() or ch == "_"):
+            m_id = _IDENT_RE.match(src, i)
+            end_i = m_id.end() if m_id is not None else i + 1
+            tokens.append(_CppToken("IDENT", src[i:end_i], line, line))
+            i = end_i
+            at_line_start = False
+            continue
+
+        if i + 4 <= n and src[i : i + 4] in _PUNC4:
+            tokens.append(_CppToken("PUNC", src[i : i + 4], line, line))
+            i += 4
+        elif i + 3 <= n and src[i : i + 3] in _PUNC3:
+            tokens.append(_CppToken("PUNC", src[i : i + 3], line, line))
+            i += 3
+        elif i + 2 <= n and src[i : i + 2] in _PUNC2:
+            tokens.append(_CppToken("PUNC", src[i : i + 2], line, line))
+            i += 2
+        else:
+            kind = "PUNC" if ch.isascii() and not ch.isalnum() else "OTHER"
+            tokens.append(_CppToken(kind, ch, line, line))
+            i += 1
+        at_line_start = False
+
+    return tokens
+
+
+def is_comment_or_ws_only_cpp_diff(pre_src: str, post_src: str) -> bool:
+    """Return True iff pre_src and post_src are C++23 token-equivalent (comments/ws only).
+
+    Conservatively returns False on any preprocessor directive line change, any string/raw-string
+    or char literal change, any lexer ambiguity, or shifted `__LINE__` / `source_location`.
+    """
+    pre_norm = pre_src.replace("\r\n", "\n").replace("\r", "\n")
+    post_norm = post_src.replace("\r\n", "\n").replace("\r", "\n")
+    if pre_norm == post_norm:
+        return True
+    pre_toks = _tokenize_cpp23(pre_norm)
+    if pre_toks is None:
+        return False
+    post_toks = _tokenize_cpp23(post_norm)
+    if post_toks is None:
+        return False
+    if len(pre_toks) != len(post_toks):
+        return False
+    for a, b in zip(pre_toks, post_toks):
+        if a.kind != b.kind or a.text != b.text:
+            return False
+        if (
+            a.kind == "IDENT"
+            and a.text in ("__LINE__", "source_location")
+            and a.start_line != b.start_line
+        ):
+            return False
+    return True
+
+
+def _parse_gtest_spans(src: str) -> _ParsedGTestFile | None:
+    """Parse namespace/top-level brace-balanced TEST/TEST_F/TEST_P spans; fail safe on ambiguity."""
+    norm = src.replace("\r\n", "\n").replace("\r", "\n")
+    tokens = _tokenize_cpp23(norm)
+    if tokens is None:
+        return None
+
+    spans: list[_GTestSpan] = []
+    directive_lines: list[tuple[int, int]] = []
+    defined_macros: set[str] = set()
+    pp_if_stack: list[int] = []
+    scope_stack: list[str] = []
+    ns_brace_indices: set[int] = set()
+    active_test: tuple[str, str, str, int, int, int] | None = None
+
+    k = 0
+    m = len(tokens)
+    while k < m:
+        tok = tokens[k]
+        if tok.kind == "DIR":
+            directive_lines.append((tok.start_line, tok.end_line))
+            m_kw = _DIR_KW_RE.match(tok.text)
+            kw = m_kw.group(1) if m_kw is not None else ""
+            if kw == "define":
+                m_def = _DEFINE_NAME_RE.match(tok.text)
+                if m_def is not None:
+                    defined_macros.add(m_def.group(1))
+            elif kw in ("if", "ifdef", "ifndef"):
+                pp_if_stack.append(len(scope_stack))
+            elif kw in ("else", "elif", "elifdef", "elifndef"):
+                if not pp_if_stack or len(scope_stack) != pp_if_stack[-1]:
+                    return None
+            elif kw == "endif" and (not pp_if_stack or len(scope_stack) != pp_if_stack.pop()):
+                return None
+            k += 1
+            continue
+
+        if tok.kind == "IDENT" and tok.text in _UNSUPPORTED_GTEST_MACROS:
+            return None
+
+        in_ns_scope = all(s == "ns" for s in scope_stack)
+        if in_ns_scope and tok.kind == "IDENT" and tok.text == "namespace":
+            j = k + 1
+            while j < m:
+                jt = tokens[j]
+                if jt.kind == "DIR":
+                    j += 1
+                    continue
+                if jt.kind == "PUNC" and jt.text == "{":
+                    ns_brace_indices.add(j)
+                    break
+                if jt.kind == "PUNC" and jt.text in ("=", ";"):
+                    break
+                if jt.kind == "IDENT" or (jt.kind == "PUNC" and jt.text == "::"):
+                    j += 1
+                    continue
+                break
+
+        if (
+            in_ns_scope
+            and active_test is None
+            and tok.kind == "IDENT"
+            and tok.text in ("TEST", "TEST_F", "TEST_P")
+        ):
+            if (
+                k + 6 < m
+                and tokens[k + 1].kind == "PUNC"
+                and tokens[k + 1].text == "("
+                and tokens[k + 2].kind == "IDENT"
+                and tokens[k + 3].kind == "PUNC"
+                and tokens[k + 3].text == ","
+                and tokens[k + 4].kind == "IDENT"
+                and tokens[k + 5].kind == "PUNC"
+                and tokens[k + 5].text == ")"
+                and tokens[k + 6].kind == "PUNC"
+                and tokens[k + 6].text == "{"
+            ):
+                active_test = (
+                    tok.text,
+                    tokens[k + 2].text,
+                    tokens[k + 4].text,
+                    tok.start_line,
+                    tokens[k + 6].start_line,
+                    len(pp_if_stack),
+                )
+                scope_stack.append("test")
+                k += 7
+                continue
+            if k + 1 < m and tokens[k + 1].kind == "PUNC" and tokens[k + 1].text == "(":
+                return None
+
+        if tok.kind == "PUNC" and tok.text in ("<%", "%>"):
+            return None
+        if tok.kind == "PUNC" and tok.text == "{":
+            scope_stack.append("ns" if k in ns_brace_indices else "other")
+        elif tok.kind == "PUNC" and tok.text == "}":
+            if not scope_stack:
+                return None
+            closed_kind = scope_stack.pop()
+            if closed_kind == "test":
+                if active_test is None:
+                    return None
+                macro, suite, name, hdr_ln, open_ln, entry_pp = active_test
+                if len(pp_if_stack) != entry_pp:
+                    return None
+                spans.append(_GTestSpan(macro, suite, name, hdr_ln, open_ln, tok.start_line))
+                active_test = None
+        k += 1
+
+    if scope_stack or pp_if_stack or active_test is not None:
+        return None
+    if any(name in defined_macros for name in ("TEST", "TEST_F", "TEST_P")):
+        return None
+    seen_cases: set[tuple[str, str]] = set()
+    for sp in spans:
+        if sp.suite in defined_macros or sp.name in defined_macros:
+            return None
+        key = (sp.suite, sp.name)
+        if key in seen_cases:
+            return None
+        seen_cases.add(key)
+
+    return _ParsedGTestFile(
+        spans=tuple(spans),
+        directive_lines=tuple(directive_lines),
+        defined_macros=frozenset(defined_macros),
+    )
+
+
+def _split_git_range(repo_dir: str, ref_spec: str) -> tuple[str | None, str | None]:
+    if "..." in ref_spec:
+        lhs, rhs = ref_spec.split("...", 1)
+        lhs_rev = lhs or "HEAD"
+        rhs_rev = rhs or "HEAD"
+        p = subprocess.run(
+            ["git", "-C", repo_dir, "merge-base", lhs_rev, rhs_rev],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if p.returncode != 0 or not p.stdout.strip():
+            return None, None
+        return p.stdout.strip(), rhs_rev
+    if ".." in ref_spec:
+        lhs, rhs = ref_spec.split("..", 1)
+        return lhs or "HEAD", rhs or "HEAD"
+    return ref_spec, None
+
+
+def _resolve_diff_endpoints(repo_dir: str, diff_label: str) -> tuple[str | None, str | None]:
+    if diff_label == "working-tree":
+        return "HEAD", None
+    if diff_label == "HEAD(root)":
+        return None, None
+    if diff_label.endswith("..WORKTREE"):
+        pre_rev = diff_label[: -len("..WORKTREE")]
+        return (pre_rev or None), None
+    if ".." in diff_label:
+        return _split_git_range(repo_dir, diff_label)
+    return None, None
+
+
+def _git_show_text(repo_dir: str, rev: str, rel_path: str) -> str | None:
+    p = subprocess.run(
+        ["git", "-C", repo_dir, "show", f"{rev}:{rel_path}"],
+        capture_output=True,
+        check=False,
+    )
+    if p.returncode != 0:
+        return None
+    try:
+        return p.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _read_diff_pair(
+    repo_dir: str,
+    rel_path: str,
+    pre_rev: str,
+    post_rev: str | None = None,
+) -> tuple[str, str] | None:
+    pre_src = _git_show_text(repo_dir, pre_rev, rel_path)
+    if pre_src is None:
+        return None
+    if post_rev is None:
+        abs_p = os.path.join(repo_dir, rel_path)
+        if not os.path.isfile(abs_p):
+            return None
+        try:
+            with open(abs_p, encoding="utf-8") as f:
+                post_src = f.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+    else:
+        post_src = _git_show_text(repo_dir, post_rev, rel_path)
+        if post_src is None:
+            return None
+    return pre_src, post_src
+
+
+def _is_comment_only_changed_file(
+    repo_dir: str,
+    rel_path: str,
+    pre_rev: str | None,
+    post_rev: str | None,
+) -> bool:
+    if pre_rev is None or not rel_path.endswith(_CPP_CUDA_EXTS):
+        return False
+    pair = _read_diff_pair(repo_dir, rel_path, pre_rev, post_rev)
+    if pair is None:
+        return False
+    return is_comment_or_ws_only_cpp_diff(pair[0], pair[1])
+
+
+def _is_gtest_source(rel: str) -> bool:
+    return rel.startswith("hydra3_cpp/tests/gtest_") and rel.endswith((".cu", ".cpp"))
+
+
+def _find_containing_span(spans: Sequence[_GTestSpan], start: int, count: int) -> _GTestSpan | None:
+    if count == 0:
+        for sp in spans:
+            if sp.open_brace_line <= start < sp.close_brace_line:
+                return sp
+        return None
+    end = start + count - 1
+    for sp in spans:
+        if sp.open_brace_line < start and end < sp.close_brace_line:
+            return sp
+    return None
+
+
+def _hunk_overlaps_directive(
+    directive_lines: Sequence[tuple[int, int]], start: int, count: int
+) -> bool:
+    if count == 0:
+        return any(d_start <= start < d_end for d_start, d_end in directive_lines)
+    end = start + count - 1
+    return any(not (end < d_start or start > d_end) for d_start, d_end in directive_lines)
+
+
+def narrow_gtest_cases_for_diff(
+    repo_dir: str,
+    rel_path: str,
+    git_ref: str = "HEAD",
+    *,
+    post_ref: str | None = None,
+) -> tuple[str, ...] | None:
+    """Return sorted affected `Suite.Name` cases iff every diff hunk lies strictly inside TEST bodies.
+
+    Returns None (fail-safe to full binary) whenever any hunk touches outside a TEST/TEST_F body,
+    touches a preprocessor directive even inside a test, adds/removes/renames a test header,
+    modifies a parameterized TEST_P body (whose runtime name carries an instantiation prefix),
+    or hits any git/parse ambiguity.
+    """
+    if post_ref is None and ".." in git_ref:
+        pre_rev, eff_post_rev = _split_git_range(repo_dir, git_ref)
+        if pre_rev is None:
+            return None
+    else:
+        pre_rev = git_ref
+        eff_post_rev = post_ref
+
+    pair = _read_diff_pair(repo_dir, rel_path, pre_rev, eff_post_rev)
+    if pair is None:
+        return None
+    pre_src, post_src = pair
+
+    diff_cmd = [
+        "git",
+        "-C",
+        repo_dir,
+        "diff",
+        "-U0",
+        "--no-ext-diff",
+        "--no-color",
+        "--no-renames",
+        pre_rev,
+    ]
+    if eff_post_rev is not None:
+        diff_cmd.append(eff_post_rev)
+    diff_cmd.extend(["--", rel_path])
+    p = subprocess.run(diff_cmd, capture_output=True, text=True, check=False)
+    if p.returncode != 0:
+        return None
+
+    hunks: list[tuple[int, int, int, int]] = []
+    for ln in p.stdout.splitlines():
+        if ln.startswith("Binary files "):
+            return None
+        m = _HUNK_RE.match(ln)
+        if m is not None:
+            old_start = int(m.group(1))
+            old_count = 1 if m.group(2) is None else int(m.group(2))
+            new_start = int(m.group(3))
+            new_count = 1 if m.group(4) is None else int(m.group(4))
+            hunks.append((old_start, old_count, new_start, new_count))
+
+    if not hunks:
+        if pre_src.replace("\r\n", "\n").replace("\r", "\n") == post_src.replace(
+            "\r\n", "\n"
+        ).replace("\r", "\n"):
+            return ()
+        return None
+
+    pre_parsed = _parse_gtest_spans(pre_src)
+    post_parsed = _parse_gtest_spans(post_src)
+    if pre_parsed is None or post_parsed is None or not pre_parsed.spans:
+        return None
+
+    pre_keys = [(sp.macro, sp.suite, sp.name) for sp in pre_parsed.spans]
+    post_keys = [(sp.macro, sp.suite, sp.name) for sp in post_parsed.spans]
+    if pre_keys != post_keys:
+        return None
+
+    hit_cases: set[str] = set()
+    for old_start, old_count, new_start, new_count in hunks:
+        pre_sp = _find_containing_span(pre_parsed.spans, old_start, old_count)
+        post_sp = _find_containing_span(post_parsed.spans, new_start, new_count)
+        if pre_sp is None or post_sp is None:
+            return None
+        if (pre_sp.macro, pre_sp.suite, pre_sp.name) != (
+            post_sp.macro,
+            post_sp.suite,
+            post_sp.name,
+        ):
+            return None
+        # TEST_P runtime names carry instantiation/index prefixes (`Inst/Suite.Name/0`), so
+        # passing literal `Suite.Name` to `--gtest_filter` would risk a false negative.
+        if pre_sp.macro == "TEST_P":
+            return None
+        if _hunk_overlaps_directive(
+            pre_parsed.directive_lines, old_start, old_count
+        ) or _hunk_overlaps_directive(post_parsed.directive_lines, new_start, new_count):
+            return None
+        hit_cases.add(f"{pre_sp.suite}.{pre_sp.name}")
+
+    return tuple(sorted(hit_cases))
+
+
+def _extract_gtest_filter(cmd: Sequence[str]) -> str | None:
+    for arg in cmd[1:]:
+        if arg.startswith(_GTEST_FILTER_PREFIX):
+            return arg[len(_GTEST_FILTER_PREFIX) :]
+    return None
+
+
+def _gtest_pattern_matches(pattern: str, case_name: str) -> bool:
+    parts = []
+    for ch in pattern:
+        if ch == "*":
+            parts.append(".*")
+        elif ch == "?":
+            parts.append(".")
+        else:
+            parts.append(re.escape(ch))
+    return re.fullmatch("".join(parts), case_name) is not None
+
+
+def _gtest_filter_matches(filter_expr: str, case_name: str) -> bool:
+    if "-" in filter_expr:
+        pos_raw, neg_raw = filter_expr.split("-", 1)
+    else:
+        pos_raw, neg_raw = filter_expr, ""
+    pos_pats = [p for p in pos_raw.split(":") if p] if pos_raw else ["*"]
+    neg_pats = [p for p in neg_raw.split(":") if p] if neg_raw else []
+    if not any(_gtest_pattern_matches(pat, case_name) for pat in pos_pats):
+        return False
+    return not any(_gtest_pattern_matches(pat, case_name) for pat in neg_pats)
+
+
 def resolve_affected_binaries(
     repo_dir: str,
     build_dir: str,
@@ -376,8 +1190,9 @@ def resolve_affected_binaries(
             tuple(changed),
             frozenset(target_bins),
             affected_script_tests=True,
-            affected_tpu_tests=TPU_CPU_CORE_TESTS,
+            affected_tpu_tests=_run_all_tpu_tests(changed),
             affected_tpu_host=True,
+            affected_tpu_host_bins=TPU_HOST_TEST_BINS,
         )
     if not changed:
         return AffectedPlan(False, "no changed files", diff_label, (), frozenset())
@@ -392,13 +1207,31 @@ def resolve_affected_binaries(
                 tuple(changed),
                 frozenset(target_bins),
                 affected_script_tests=True,
-                affected_tpu_tests=TPU_CPU_CORE_TESTS,
+                affected_tpu_tests=_run_all_tpu_tests(changed),
                 affected_tpu_host=True,
+                affected_tpu_host_bins=TPU_HOST_TEST_BINS,
             )
 
-    script_hit, tpu_tests, tpu_host_hit = resolve_affected_non_ctest(changed)
+    pre_rev, post_rev = _resolve_diff_endpoints(repo_real, diff_label)
+    semantic_changed: list[str] = []
+    comment_only_files: list[str] = []
+    for rel in changed:
+        if _is_comment_only_changed_file(repo_real, rel, pre_rev, post_rev):
+            comment_only_files.append(rel)
+        else:
+            semantic_changed.append(rel)
 
-    rust_stale, rust_stale_reason = rust_bc_staleness(repo_real, changed)
+    if not semantic_changed:
+        reason = (
+            f"0 C++/CUDA binaries affected "
+            f"({len(comment_only_files)} comment/ws-only C++/CUDA edit(s) skipped)"
+        )
+        return AffectedPlan(False, reason, diff_label, tuple(changed), frozenset())
+
+    script_hit, tpu_tests, tpu_host_hit = resolve_affected_non_ctest(semantic_changed)
+    tpu_host_bins = resolve_affected_tpu_host_bins(semantic_changed)
+
+    rust_stale, rust_stale_reason = rust_bc_staleness(repo_real, semantic_changed)
     needs_rust_rebuild = rust_stale
     if rust_stale:
         should_rebuild = (
@@ -431,7 +1264,15 @@ def resolve_affected_binaries(
 
     if not os.path.isfile(os.path.join(bdir_real, "build.ninja")):
         return AffectedPlan(
-            True, "build.ninja missing", diff_label, tuple(changed), frozenset(target_bins)
+            True,
+            "build.ninja missing",
+            diff_label,
+            tuple(changed),
+            frozenset(target_bins),
+            affected_script_tests=True,
+            affected_tpu_tests=_run_all_tpu_tests(changed),
+            affected_tpu_host=True,
+            affected_tpu_host_bins=TPU_HOST_TEST_BINS,
         )
 
     deps_p = subprocess.run(
@@ -442,7 +1283,15 @@ def resolve_affected_binaries(
     )
     if deps_p.returncode != 0:
         return AffectedPlan(
-            True, "ninja -t deps failed", diff_label, tuple(changed), frozenset(target_bins)
+            True,
+            "ninja -t deps failed",
+            diff_label,
+            tuple(changed),
+            frozenset(target_bins),
+            affected_script_tests=True,
+            affected_tpu_tests=_run_all_tpu_tests(changed),
+            affected_tpu_host=True,
+            affected_tpu_host_bins=TPU_HOST_TEST_BINS,
         )
 
     uniq_bins = sorted(set(target_bins))
@@ -450,18 +1299,27 @@ def resolve_affected_binaries(
     graph_p = subprocess.run(graph_cmd, capture_output=True, text=True, check=False)
     if graph_p.returncode != 0:
         return AffectedPlan(
-            True, "ninja -t graph failed", diff_label, tuple(changed), frozenset(target_bins)
+            True,
+            "ninja -t graph failed",
+            diff_label,
+            tuple(changed),
+            frozenset(target_bins),
+            affected_script_tests=True,
+            affected_tpu_tests=_run_all_tpu_tests(changed),
+            affected_tpu_host=True,
+            affected_tpu_host_bins=TPU_HOST_TEST_BINS,
         )
 
     file_to_objs, valid_objs = parse_ninja_deps(deps_p.stdout, repo_dir, bdir_real)
     lbl_to_ids, fwd = parse_ninja_graph(graph_p.stdout)
     configured_archs = _read_configured_cuda_archs(bdir_real)
 
-    # Soundness guard for partial/fresh builds: if any header changed, every target binary and
-    # every compiled `.o` node in the graph must have valid `.ninja_deps`; otherwise an unbuilt
-    # target that includes the edited header would be missed.
+    # Soundness guard for partial/fresh builds: if any header changed semantically, every target
+    # binary and every compiled `.o` node in the graph must have valid `.ninja_deps`; otherwise
+    # an unbuilt target that includes the edited header would be missed.
     header_changed = any(
-        rel.startswith(("hydra3_cpp/", "mahcu/")) and rel.endswith(_HEADER_EXTS) for rel in changed
+        rel.startswith(("hydra3_cpp/", "mahcu/")) and rel.endswith(_HEADER_EXTS)
+        for rel in semantic_changed
     )
     if header_changed:
         missing_bin = next(
@@ -474,6 +1332,10 @@ def resolve_affected_binaries(
                 diff_label,
                 tuple(changed),
                 frozenset(uniq_bins),
+                affected_script_tests=True,
+                affected_tpu_tests=_run_all_tpu_tests(changed),
+                affected_tpu_host=True,
+                affected_tpu_host_bins=TPU_HOST_TEST_BINS,
             )
         graph_objs = [lbl for lbl in lbl_to_ids if lbl.endswith(".o")]
         unindexed_obj = next((o for o in graph_objs if o not in valid_objs), None)
@@ -484,6 +1346,10 @@ def resolve_affected_binaries(
                 diff_label,
                 tuple(changed),
                 frozenset(uniq_bins),
+                affected_script_tests=True,
+                affected_tpu_tests=_run_all_tpu_tests(changed),
+                affected_tpu_host=True,
+                affected_tpu_host_bins=TPU_HOST_TEST_BINS,
             )
 
     rust_lib_ids = {
@@ -491,12 +1357,18 @@ def resolve_affected_binaries(
     }
 
     seed_ids: set[str] = set()
-    for rel in changed:
+    full_bins: set[str] = set()
+    narrow_cases_by_bin: dict[str, set[str]] = defaultdict(set)
+    for rel in semantic_changed:
         if rel.startswith("native/bc/"):
             if rel.startswith("native/bc/target/"):
                 continue
             if rust_lib_ids:
                 seed_ids.update(rust_lib_ids)
+                rust_reach = _bfs_reachable(rust_lib_ids, fwd)
+                full_bins.update(
+                    b for b in uniq_bins if any(nid in rust_reach for nid in lbl_to_ids.get(b, ()))
+                )
             else:
                 return AffectedPlan(
                     True,
@@ -505,6 +1377,10 @@ def resolve_affected_binaries(
                     tuple(changed),
                     frozenset(uniq_bins),
                     needs_rust_rebuild=needs_rust_rebuild,
+                    affected_script_tests=True,
+                    affected_tpu_tests=_run_all_tpu_tests(changed),
+                    affected_tpu_host=True,
+                    affected_tpu_host_bins=TPU_HOST_TEST_BINS,
                 )
             continue
 
@@ -516,6 +1392,25 @@ def resolve_affected_binaries(
 
         if matched_ids:
             seed_ids.update(matched_ids)
+            rel_reach = _bfs_reachable(matched_ids, fwd)
+            rel_bins = {
+                b for b in uniq_bins if any(nid in rel_reach for nid in lbl_to_ids.get(b, ()))
+            }
+            narrowed_cases: tuple[str, ...] | None = None
+            if (
+                _is_gtest_source(rel)
+                and pre_rev is not None
+                and len(rel_bins) == 1
+                and len(file_to_objs.get(rel, ())) <= 1
+            ):
+                narrowed_cases = narrow_gtest_cases_for_diff(
+                    repo_real, rel, pre_rev, post_ref=post_rev
+                )
+            if narrowed_cases:
+                for b in rel_bins:
+                    narrow_cases_by_bin[b].update(narrowed_cases)
+            else:
+                full_bins.update(rel_bins)
             continue
 
         # Soundness guard: if an edited C++/CUDA file under hydra3_cpp/ or mahcu/ is absent
@@ -530,6 +1425,10 @@ def resolve_affected_binaries(
                 diff_label,
                 tuple(changed),
                 frozenset(uniq_bins),
+                affected_script_tests=True,
+                affected_tpu_tests=_run_all_tpu_tests(changed),
+                affected_tpu_host=True,
+                affected_tpu_host_bins=TPU_HOST_TEST_BINS,
             )
 
     if not seed_ids:
@@ -538,13 +1437,15 @@ def resolve_affected_binaries(
             non_cpp_notes.append("script tests")
         if tpu_tests:
             non_cpp_notes.append(f"{len(tpu_tests)} TPU Python test(s)")
-        if tpu_host_hit:
-            non_cpp_notes.append("test_mahcu_tpu_host")
+        if tpu_host_bins:
+            non_cpp_notes.append(", ".join(tpu_host_bins))
         reason = (
             f"0 C++/CUDA binaries affected; affected non-CTest: {', '.join(non_cpp_notes)}"
             if non_cpp_notes
             else "no C++/CUDA binaries affected"
         )
+        if comment_only_files:
+            reason += f"; {len(comment_only_files)} comment/ws-only C++/CUDA edit(s) skipped"
         return AffectedPlan(
             False,
             reason,
@@ -555,13 +1456,27 @@ def resolve_affected_binaries(
             affected_script_tests=script_hit,
             affected_tpu_tests=tpu_tests,
             affected_tpu_host=tpu_host_hit,
+            affected_tpu_host_bins=tpu_host_bins,
         )
 
     reachable = _bfs_reachable(seed_ids, fwd)
     hit_bins = frozenset(
         b for b in uniq_bins if any(nid in reachable for nid in lbl_to_ids.get(b, ()))
     )
+    affected_gtest_filters: dict[str, tuple[str, ...]] = {
+        b: tuple(sorted(cases))
+        for b, cases in sorted(narrow_cases_by_bin.items())
+        if b in hit_bins and b not in full_bins and cases
+    }
     reason = f"{len(hit_bins)}/{len(uniq_bins)} binaries affected"
+    if affected_gtest_filters:
+        total_cases = sum(len(v) for v in affected_gtest_filters.values())
+        reason += (
+            f" (sub-file narrowed: {total_cases} case(s) across "
+            f"{len(affected_gtest_filters)} bin(s))"
+        )
+    if comment_only_files:
+        reason += f" ({len(comment_only_files)} comment/ws-only skipped)"
     if needs_rust_rebuild:
         reason += " (WARNING: libhydra3_bc.a stale; run pixi run build-bc)"
     return AffectedPlan(
@@ -574,6 +1489,8 @@ def resolve_affected_binaries(
         affected_script_tests=script_hit,
         affected_tpu_tests=tpu_tests,
         affected_tpu_host=tpu_host_hit,
+        affected_tpu_host_bins=tpu_host_bins,
+        affected_gtest_filters=affected_gtest_filters,
     )
 
 
@@ -612,14 +1529,32 @@ def resolve_affected_ctests(
     )
     if p.returncode != 0:
         return AffectedPlan(
-            True, "ctest metadata query failed", base_ref or "auto", (), frozenset()
+            True,
+            "ctest metadata query failed",
+            base_ref or "auto",
+            (),
+            frozenset(),
+            affected_script_tests=True,
+            affected_tpu_tests=TPU_CPU_CORE_TESTS,
+            affected_tpu_host=True,
+            affected_tpu_host_bins=TPU_HOST_TEST_BINS,
         )
     try:
         tests = json.loads(p.stdout).get("tests", [])
     except json.JSONDecodeError:
-        return AffectedPlan(True, "ctest JSON parse failed", base_ref or "auto", (), frozenset())
+        return AffectedPlan(
+            True,
+            "ctest JSON parse failed",
+            base_ref or "auto",
+            (),
+            frozenset(),
+            affected_script_tests=True,
+            affected_tpu_tests=TPU_CPU_CORE_TESTS,
+            affected_tpu_host=True,
+            affected_tpu_host_bins=TPU_HOST_TEST_BINS,
+        )
 
-    bin_to_tests: dict[str, list[str]] = defaultdict(list)
+    bin_to_tests: dict[str, list[tuple[str, str | None]]] = defaultdict(list)
     zero_spill_tests: list[str] = []
     hygiene_tests: list[str] = []
     other_tests: list[str] = []
@@ -638,12 +1573,16 @@ def resolve_affected_ctests(
                 frozenset(),
                 (),
                 len(tests),
+                affected_script_tests=True,
+                affected_tpu_tests=TPU_CPU_CORE_TESTS,
+                affected_tpu_host=True,
+                affected_tpu_host_bins=TPU_HOST_TEST_BINS,
             )
         if name.endswith("_zero_spill"):
             zero_spill_tests.append(name)
         rel_bin = _extract_ctest_bin(cmd, bdir_real)
         if rel_bin:
-            bin_to_tests[rel_bin].append(name)
+            bin_to_tests[rel_bin].append((name, _extract_gtest_filter(cmd)))
         elif name == "hydra3_code_hygiene":
             hygiene_tests.append(name)
         else:
@@ -667,13 +1606,32 @@ def resolve_affected_ctests(
             len(tests),
             needs_rust_rebuild=bin_plan.needs_rust_rebuild,
             affected_script_tests=True,
-            affected_tpu_tests=TPU_CPU_CORE_TESTS,
+            affected_tpu_tests=bin_plan.affected_tpu_tests or TPU_CPU_CORE_TESTS,
             affected_tpu_host=True,
+            affected_tpu_host_bins=bin_plan.affected_tpu_host_bins or TPU_HOST_TEST_BINS,
         )
 
     selected: set[str] = set()
     for b in bin_plan.affected_bins:
-        selected.update(bin_to_tests.get(b, ()))
+        entries = bin_to_tests.get(b, ())
+        narrow_cases = bin_plan.affected_gtest_filters.get(b)
+        if narrow_cases:
+            matched_filtered: list[str] = []
+            has_filtered = False
+            for tname, gtest_flt in entries:
+                if gtest_flt is None:
+                    selected.add(tname)
+                else:
+                    has_filtered = True
+                    if any(_gtest_filter_matches(gtest_flt, case) for case in narrow_cases):
+                        matched_filtered.append(tname)
+            if has_filtered:
+                if matched_filtered:
+                    selected.update(matched_filtered)
+                else:
+                    selected.update(tname for tname, _ in entries)
+        else:
+            selected.update(tname for tname, _ in entries)
 
     changed = bin_plan.changed_files
     if any(rel == "scripts/check_zero_spill.py" for rel in changed):
@@ -698,9 +1656,79 @@ def resolve_affected_ctests(
         affected_script_tests=bin_plan.affected_script_tests,
         affected_tpu_tests=bin_plan.affected_tpu_tests,
         affected_tpu_host=bin_plan.affected_tpu_host,
+        affected_tpu_host_bins=bin_plan.affected_tpu_host_bins,
+        affected_gtest_filters=bin_plan.affected_gtest_filters,
     )
 
 
 def build_ctest_regex(test_names: Sequence[str]) -> str:
     """Build an exact anchored CTest `-R` regex compatible with kwsys::RegularExpression."""
     return "^(" + "|".join(re.escape(name) for name in test_names) + ")$"
+
+
+def _cli_main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Inspect affected CTests, GPU binaries, and TPU/script suites for a git diff."
+    )
+    ap.add_argument(
+        "--build-dir",
+        default="build/hydra3",
+        help="CMake/Ninja build directory (default: build/hydra3)",
+    )
+    ap.add_argument(
+        "--ref",
+        default=None,
+        help="Git ref or range (default: uncommitted working tree or HEAD~1..HEAD)",
+    )
+    ap.add_argument(
+        "--files",
+        nargs="*",
+        default=None,
+        help="Explicit repo-relative file paths for dry-run non-CTest TPU/script resolution",
+    )
+    args = ap.parse_args(argv)
+    repo = find_repo_root(os.path.dirname(os.path.abspath(__file__)))
+    if args.files is not None:
+        script_hit, tpu_tests, tpu_host_hit = resolve_affected_non_ctest(args.files)
+        host_bins = resolve_affected_tpu_host_bins(args.files)
+        print(
+            json.dumps(
+                {
+                    "changed_files": list(args.files),
+                    "affected_script_tests": script_hit,
+                    "affected_tpu_tests": list(tpu_tests),
+                    "affected_tpu_host": tpu_host_hit,
+                    "affected_tpu_host_bins": list(host_bins),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    bdir = args.build_dir if os.path.isabs(args.build_dir) else os.path.join(repo, args.build_dir)
+    plan = resolve_affected_ctests(repo, bdir, args.ref, auto_rebuild_rust=False)
+    print(
+        json.dumps(
+            {
+                "run_all": plan.run_all,
+                "reason": plan.reason,
+                "diff_label": plan.diff_label,
+                "changed_files": list(plan.changed_files),
+                "affected_bins": sorted(plan.affected_bins),
+                "affected_gtest_filters": {
+                    k: list(v) for k, v in sorted(plan.affected_gtest_filters.items())
+                },
+                "affected_ctests_count": len(plan.affected_ctests),
+                "total_ctests": plan.total_ctests,
+                "affected_script_tests": plan.affected_script_tests,
+                "affected_tpu_tests": list(plan.affected_tpu_tests),
+                "affected_tpu_host": plan.affected_tpu_host,
+                "affected_tpu_host_bins": list(plan.affected_tpu_host_bins),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

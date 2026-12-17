@@ -1,7 +1,11 @@
 #include <cublasLt.h>
 #include <cuda_runtime.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -220,6 +224,33 @@ std::string make_disk_cache_key(const Sm120DeviceSig& sig, const Sm120LtKey& k) 
     return std::string(buf);
 }
 
+struct PosixFlockGuard {
+    int fd = -1;
+
+    PosixFlockGuard(const std::string& lock_path, int op) noexcept {
+        fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
+        if (fd >= 0) {
+            while (::flock(fd, op) != 0) {
+                if (errno != EINTR) {
+                    (void)::close(fd);
+                    fd = -1;
+                    break;
+                }
+            }
+        }
+    }
+
+    ~PosixFlockGuard() noexcept {
+        if (fd >= 0) {
+            (void)::flock(fd, LOCK_UN);
+            (void)::close(fd);
+        }
+    }
+
+    PosixFlockGuard(const PosixFlockGuard&) = delete;
+    PosixFlockGuard& operator=(const PosixFlockGuard&) = delete;
+};
+
 void ensure_disk_cache_loaded_locked(Sm120PlanRegistry& reg) {
     if (reg.disk_loaded) {
         return;
@@ -230,6 +261,7 @@ void ensure_disk_cache_loaded_locked(Sm120PlanRegistry& reg) {
         return;
     }
     reg.disk_path = env_p;
+    PosixFlockGuard flock_guard(reg.disk_path + ".lock", LOCK_SH);
     std::ifstream ifs(reg.disk_path);
     std::string line;
     while (ifs.is_open() && std::getline(ifs, line)) {
@@ -279,23 +311,45 @@ void persist_disk_cache_algo_locked(
     if (p.has_parent_path()) {
         std::filesystem::create_directories(p.parent_path(), ec);
     }
-    std::ofstream ofs(reg.disk_path, std::ios::app);
-    if (!ofs.is_open()) {
+    PosixFlockGuard flock_guard(reg.disk_path + ".lock", LOCK_EX);
+    char hex_buf[256];
+    const int n = std::snprintf(
+        hex_buf,
+        sizeof(hex_buf),
+        "%s %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n",
+        dkey.c_str(),
+        static_cast<unsigned long long>(algo.data[0]),
+        static_cast<unsigned long long>(algo.data[1]),
+        static_cast<unsigned long long>(algo.data[2]),
+        static_cast<unsigned long long>(algo.data[3]),
+        static_cast<unsigned long long>(algo.data[4]),
+        static_cast<unsigned long long>(algo.data[5]),
+        static_cast<unsigned long long>(algo.data[6]),
+        static_cast<unsigned long long>(algo.data[7])
+    );
+    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(hex_buf)) {
         return;
     }
-    ofs << dkey;
-    char hex_word[20];
-    for (int i = 0; i < 8; ++i) {
-        (void)std::snprintf(
-            hex_word,
-            sizeof(hex_word),
-            " %016llx",
-            static_cast<unsigned long long>(algo.data[i])
-        );
-        ofs << hex_word;
+    const int fd = ::open(reg.disk_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) {
+        return;
     }
-    ofs << '\n';
-    ofs.flush();
+    const std::size_t total = static_cast<std::size_t>(n);
+    std::size_t off = 0U;
+    while (off < total) {
+        const ssize_t w = ::write(fd, hex_buf + off, total - off);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (w == 0) {
+            break;
+        }
+        off += static_cast<std::size_t>(w);
+    }
+    (void)::close(fd);
 }
 
 bool try_load_cached_algo(

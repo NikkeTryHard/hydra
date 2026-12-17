@@ -3135,7 +3135,9 @@ TEST(V72Rl, PrivQFactorizationAZeroLeakageCpuAndGpu) {
     mahcu::cuda_detail::PacketV72PrivViews pv{};
     pv.tok_v72_bf16 = d_pub;
     pv.out_priv72_bf16 = d_priv;
-    mahcu::cuda_detail::launch_packet_v72_priv_state(d_st, tbl.view, pcfg, pv, nullptr);
+    mahcu::Tables dev_tbl{};
+    batch.get_fast_device_handles(nullptr, &dev_tbl);
+    mahcu::cuda_detail::launch_packet_v72_priv_state(d_st, dev_tbl, pcfg, pv, nullptr);
     std::vector<mahcu::u16> gpu_fa(2U * mahcu::kPrivTokenFloatsV72, 0U);
     ASSERT_EQ(
         cudaMemcpy(

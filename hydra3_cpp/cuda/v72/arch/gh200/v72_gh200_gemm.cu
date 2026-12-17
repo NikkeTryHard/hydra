@@ -296,6 +296,7 @@ void ensure_disk_cache_loaded_locked(Gh200PlanRegistry& reg) {
         return;
     }
     reg.disk_path = env_p;
+    PosixFlockGuard flock_guard(reg.disk_path + ".lock", LOCK_SH);
     std::ifstream ifs(reg.disk_path);
     if (!ifs.is_open()) {
         return;

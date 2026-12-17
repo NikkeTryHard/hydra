@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -66,6 +67,30 @@ from hydra3_tpu.safetensors_io import (
     save_safetensors_numpy,
 )
 from hydra3_tpu.trainer import Hydra3TpuTrainer, make_initial_train_state
+
+
+def _resolve_git_sha() -> str:
+    """Resolve short git SHA via HYDRA3_GIT_SHA, safetensors_io.get_git_sha, or git rev-parse."""
+    env_sha = os.environ.get("HYDRA3_GIT_SHA", "").strip()
+    if env_sha and env_sha.lower() != "unknown":
+        return env_sha
+    sha = get_git_sha()
+    if sha and sha.lower() != "unknown":
+        return sha
+    for cwd_cand in (Path(__file__).resolve().parents[2], Path.cwd()):
+        try:
+            out = subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(cwd_cand),
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            got = out.decode("utf-8", errors="ignore").strip()
+            if got:
+                return got
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return "unknown"
 
 
 def _splitmix64(x: int) -> int:
@@ -269,6 +294,7 @@ def save_resume_bundle_atomic(
     tv_ring_staged_path: Path | None = None,
     eval_ref_src: Path | None = None,
     league_dir: Path | None = None,
+    active_league_paths: list[str] | None = None,
 ) -> dict[str, str]:
     """Atomically stage and swap a complete `resume_bundle/` with `resume_bundle.prev/` backup.
 
@@ -307,7 +333,40 @@ def save_resume_bundle_atomic(
 
     if league_dir is not None and league_dir.is_dir():
         st_league = st_dir / "league"
-        for lp in sorted(league_dir.glob("*.safetensors")):
+        raw_active = (
+            active_league_paths
+            if active_league_paths is not None
+            else ts_dict.get("league_ckpt_paths")
+        )
+        if isinstance(raw_active, list):
+            active_names: set[str] = set()
+            for lp_str in raw_active:
+                if not lp_str:
+                    continue
+                lp_p = Path(str(lp_str))
+                if not lp_p.is_absolute():
+                    if lp_p.parent in (Path("league"), Path(".")):
+                        cand = league_dir / lp_p.name
+                        if cand.exists():
+                            active_names.add(cand.name)
+                    elif (out_dir / lp_p).exists():
+                        try:
+                            if (out_dir / lp_p).resolve().parent == league_dir.resolve():
+                                active_names.add((out_dir / lp_p).name)
+                        except OSError:
+                            pass
+                else:
+                    try:
+                        if lp_p.resolve().parent == league_dir.resolve() and lp_p.exists():
+                            active_names.add(lp_p.name)
+                    except OSError:
+                        pass
+            league_files = [
+                league_dir / nm for nm in sorted(active_names) if (league_dir / nm).exists()
+            ]
+        else:
+            league_files = sorted(league_dir.glob("*.safetensors"))
+        for lp in league_files:
             dst_lp = st_league / lp.name
             _link_or_copy_atomic(lp, dst_lp)
             file_hashes[f"league/{lp.name}"] = _sha256_file(dst_lp)
@@ -341,12 +400,12 @@ def save_resume_bundle_atomic(
 def load_and_verify_resume_bundle(resume_dir: str | Path) -> dict[str, Any]:
     """Fail-closed resume bundle verifier: checks manifest completeness, gen consistency, and SHA-256."""
     r_root = Path(resume_dir)
-    if (r_root / "resume_bundle").is_dir():
+    if (r_root / "resume_bundle" / "checkpoint_meta.json").exists():
         r_bundle = r_root / "resume_bundle"
+    elif (r_root / "resume_bundle.prev" / "checkpoint_meta.json").exists():
+        r_bundle = r_root / "resume_bundle.prev"
     elif (r_root / "checkpoint_meta.json").exists() or (r_root / "trainer_state.json").exists():
         r_bundle = r_root
-    elif (r_root / "resume_bundle.prev").is_dir():
-        r_bundle = r_root / "resume_bundle.prev"
     else:
         raise FileNotFoundError(
             f"[RESUME] No resume_bundle or checkpoint_meta.json found under {r_root}"
@@ -1096,7 +1155,6 @@ def main() -> None:
     league_dir = out_dir / "league"
     out_dir.mkdir(parents=True, exist_ok=True)
     eval_dir.mkdir(parents=True, exist_ok=True)
-    bundle_dir.mkdir(parents=True, exist_ok=True)
     league_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "metrics.jsonl"
     alerts_path = out_dir / "tpu_alerts.jsonl"
@@ -1107,7 +1165,7 @@ def main() -> None:
     kcfg = detect_tpu_kernel_config(backend)
     if kcfg.platform != "tpu":
         backend = "xla"
-    git_sha = get_git_sha()
+    git_sha = _resolve_git_sha()
 
     ent_cat_w = _parse_float4(args.ent_cat_weights, allow_empty=False)
     assert ent_cat_w is not None
@@ -1132,14 +1190,18 @@ def main() -> None:
 
     from_scratch = bool(args.from_scratch or (not args.init_actor and not args.resume_dir))
     resumed_from_root: Path | None = None
+    resumed_bundle_dir: Path | None = None
+    resumed_verified_paths: dict[str, Path] = {}
     if args.resume_dir:
         bundle_info = load_and_verify_resume_bundle(args.resume_dir)
         r_root = Path(bundle_info["root"])
         resumed_from_root = r_root
+        resumed_bundle_dir = Path(bundle_info["bundle_dir"])
         start_gen = max(start_gen, int(bundle_info["gen"]) + 1)
         from_scratch = bool(from_scratch or bundle_info["from_scratch"])
         ts_d = bundle_info["trainer_state"]
         verified_paths: dict[str, Path] = bundle_info["verified_paths"]
+        resumed_verified_paths = verified_paths
         if ts_d:
             best_s1_pl120 = float(ts_d.get("best_s1_pl120", best_s1_pl120))
             resumed_trainer_state = ts_d.get("trainer_state")
@@ -1344,17 +1406,18 @@ def main() -> None:
     print(f"[MODEL] Actor={count_params(ap):,} | PrivQ={count_params(qp):,}", flush=True)
 
     # Dynamic Multi-Tier PFSP Frozen League Pool & Immutable Gen-0 Eval Reference (P0-11)
-    # On --from-scratch without external --league-ckpt, persist immutable Gen-0 initial weights in
-    # `resume_bundle/eval_ref.safetensors` and reload it on resume — NEVER overwrite s1_ref with trained ap!
+    # On --from-scratch without external --league-ckpt, persist immutable Gen-0 initial weights at
+    # `out_dir/eval_ref.safetensors` (copied into `resume_bundle/` on atomic save; avoids pre-creating
+    # empty `resume_bundle/` before Save #1!) and reload it on resume — NEVER overwrite s1_ref with trained ap!
     has_external_anchor = bool(args.league_ckpt)
-    eval_ref_bundle_path = bundle_dir / "eval_ref.safetensors"
+    eval_ref_root_path = out_dir / "eval_ref.safetensors"
     if args.eval_ref_ckpt:
         # Explicit --eval-ref-ckpt is strictly for evaluation and excluded from league_pool.
         s1_ref_raw = load_safetensors_params(args.eval_ref_ckpt, actor_cfg, strict=True)
     elif resumed_eval_ref_path is not None:
         s1_ref_raw = load_safetensors_params(resumed_eval_ref_path, actor_cfg, strict=True)
-        if resumed_eval_ref_path.resolve() != eval_ref_bundle_path.resolve():
-            _link_or_copy_atomic(resumed_eval_ref_path, eval_ref_bundle_path)
+        if resumed_eval_ref_path.resolve() != eval_ref_root_path.resolve():
+            _link_or_copy_atomic(resumed_eval_ref_path, eval_ref_root_path)
     elif args.league_ckpt:
         s1_ref_raw = load_safetensors_params(args.league_ckpt, actor_cfg, strict=True)
     elif args.resume_dir:
@@ -1378,9 +1441,7 @@ def main() -> None:
             privq_factorization_a=bool(args.privq_factorization_a),
             canary_hash=compute_canary_logit_hash(ap, actor_cfg),
         )
-        save_safetensors_numpy(
-            eval_ref_bundle_path, params_to_numpy_f32(ap), metadata=eval_ref_meta
-        )
+        save_safetensors_numpy(eval_ref_root_path, params_to_numpy_f32(ap), metadata=eval_ref_meta)
     s1_ref = jax.device_put(s1_ref_raw, dev)
     league_anchor_ref = (
         jax.device_put(load_safetensors_params(args.league_ckpt, actor_cfg, strict=True), dev)
@@ -1396,23 +1457,35 @@ def main() -> None:
     if league_enabled and resumed_league_paths:
         resume_iter = resumed_league_paths[1:] if pin_init_anchor else resumed_league_paths
         for lp_str in resume_iter:
-            if not lp_str:
+            if not lp_str or len(league_pool) >= args.league_max_pool:
                 continue
-            lp_cand = Path(lp_str)
-            if not lp_cand.is_absolute():
-                if resumed_from_root is not None and (resumed_from_root / lp_cand).exists():
-                    lp_cand = resumed_from_root / lp_cand
-                elif (out_dir / lp_cand).exists():
-                    lp_cand = out_dir / lp_cand
-            if lp_cand.exists() and len(league_pool) < args.league_max_pool:
-                league_pool.append(
-                    jax.device_put(load_safetensors_params(lp_cand, actor_cfg, strict=True), dev)
-                )
-                try:
-                    rel_lp = str(lp_cand.resolve().relative_to(out_dir.resolve()))
-                except ValueError:
-                    rel_lp = str(lp_cand)
-                league_ckpt_paths.append(rel_lp)
+            lp_raw = Path(lp_str)
+            lp_key = f"league/{lp_raw.name}"
+            lp_cand: Path | None = None
+            if lp_str in resumed_verified_paths:
+                lp_cand = resumed_verified_paths[lp_str]
+            elif lp_key in resumed_verified_paths:
+                lp_cand = resumed_verified_paths[lp_key]
+            elif not lp_raw.is_absolute():
+                for base in (resumed_bundle_dir, resumed_from_root, out_dir):
+                    if base is not None and (base / lp_raw).exists():
+                        lp_cand = base / lp_raw
+                        break
+            elif lp_raw.exists():
+                lp_cand = lp_raw
+            if lp_cand is None or not lp_cand.exists():
+                continue
+            dst_lp = league_dir / lp_cand.name
+            if lp_cand.resolve() != dst_lp.resolve():
+                _link_or_copy_atomic(lp_cand, dst_lp)
+            league_pool.append(
+                jax.device_put(load_safetensors_params(dst_lp, actor_cfg, strict=True), dev)
+            )
+            try:
+                rel_lp = str(dst_lp.resolve().relative_to(out_dir.resolve()))
+            except ValueError:
+                rel_lp = f"league/{dst_lp.name}"
+            league_ckpt_paths.append(rel_lp)
 
     # Salt pool seed on resume so resumed runs NEVER replay gen-1 walls!
     pool_seed = derive_pool_seed(args.seed, start_gen)
@@ -1680,6 +1753,8 @@ def main() -> None:
             tv_staged = stage_dir / "tv_ring_state.npz"
             trainer._tv_ring.save_state_npz(tv_staged)
 
+        active_league_snap = list(league_ckpt_paths)
+
         def _commit_bundle() -> None:
             save_resume_bundle_atomic(
                 out_dir=out_dir,
@@ -1690,8 +1765,9 @@ def main() -> None:
                 meta_dict=meta_dict,
                 stage_dir=stage_dir,
                 tv_ring_staged_path=tv_staged,
-                eval_ref_src=eval_ref_bundle_path if eval_ref_bundle_path.exists() else None,
+                eval_ref_src=eval_ref_root_path if eval_ref_root_path.exists() else None,
                 league_dir=league_dir if league_enabled else None,
+                active_league_paths=active_league_snap if league_enabled else None,
             )
 
         if synchronous:
@@ -1805,8 +1881,32 @@ def main() -> None:
                     # Keep index 0 ONLY when an external/S1 anchor is pinned; else evict oldest snap
                     evict_idx = 1 if pin_init_anchor else 0
                     league_pool.pop(evict_idx)
-                    league_ckpt_paths.pop(evict_idx)
+                    evicted_rel = league_ckpt_paths.pop(evict_idx)
                     trainer.on_league_evict(evict_idx, len(league_pool))
+                    if evicted_rel:
+                        if pending_save is not None:
+                            pending_save.result()
+                            pending_save = None
+                        ev_path = Path(evicted_rel)
+                        if not ev_path.is_absolute():
+                            ev_path = out_dir / ev_path
+                        try:
+                            ev_res = ev_path.resolve()
+                            if ev_res.parent == league_dir.resolve() and ev_res.exists():
+                                still_ref = any(
+                                    (
+                                        (
+                                            Path(p) if Path(p).is_absolute() else (out_dir / p)
+                                        ).resolve()
+                                        == ev_res
+                                    )
+                                    for p in league_ckpt_paths
+                                    if p
+                                )
+                                if not still_ref:
+                                    ev_res.unlink(missing_ok=True)
+                        except OSError:
+                            pass
 
             # Fast duplicate-deal bidirectional TPU H2H mid-eval vs S1 anchor (VR-1A indep_dir_seeds!)
             # P1 #11: Run evaluation BEFORE _flush_checkpoint_bundle so updated best_s1_pl120 is saved!

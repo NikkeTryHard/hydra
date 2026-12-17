@@ -191,10 +191,34 @@ function(hydra3_define_v71_rl_targets)
         CUDA::cuda_driver
     )
     set_target_properties(hydra3_v71_rl_kernels PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
-    target_compile_options(hydra3_v71_rl_kernels PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
-        $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
-    )
+    if(HYDRA3_DEVICE_SANITIZE_MEMCHECK AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+        # CUDA 13.5 cuCatch mis-tracks pointer bounds when cicc reassociates
+        # `xp + (fi - f * priv_dim)` into `(xp - f * priv_dim) + fi` at vrpo_qboost.cu:555.
+        # Keep vrpo_qboost.cu on automatic hybrid binary memcheck (0 errors, 211 ms) while
+        # keeping all other v71_rl_kernels TUs on cuCatch (CUDA_SEPARABLE_COMPILATION=OFF).
+        set(_v71_rl_cuda_no_san ${HYDRA3_CUDA_FLAGS})
+        list(REMOVE_ITEM _v71_rl_cuda_no_san "-fdevice-sanitize=memcheck")
+        target_compile_options(hydra3_v71_rl_kernels PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+            $<$<COMPILE_LANGUAGE:CUDA>:${_v71_rl_cuda_no_san}>
+        )
+        set(_v71_rl_cucatch_srcs
+            cuda/v71/rl/rl_adv.cu
+            cuda/v71/rl/rl_loss.cu
+            cuda/v71/rl/rollout.cu
+            cuda/v71/rl/league_rollout.cu
+            cuda/v71/rl/critic_fifo.cu
+            cuda/v71/phase5/pikl_rerank.cu
+        )
+        set_source_files_properties(${_v71_rl_cucatch_srcs} PROPERTIES
+            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fdevice-sanitize=memcheck>"
+        )
+    else()
+        target_compile_options(hydra3_v71_rl_kernels PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+            $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
+        )
+    endif()
 
     add_library(hydra3_v71_rl_host STATIC
         src/cli_common.cpp

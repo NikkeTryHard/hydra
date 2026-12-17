@@ -1664,51 +1664,75 @@ b1_sinkhorn.defvjp(_b1_sinkhorn_fwd, _b1_sinkhorn_bwd)
 
 
 @jax.custom_vjp
+def _b1_cd1_fused_kl_loss_impl(
+    logits: jax.Array,
+    target_counts: jax.Array,
+    row_sums: jax.Array,
+    col_sums: jax.Array,
+    active_mask: jax.Array,
+) -> jax.Array:
+    P = _b1_sinkhorn_fwd_impl(logits, row_sums, col_sums)
+    T = _f32(target_counts)
+    n_unseen = jnp.maximum(jnp.sum(_f32(row_sums), axis=-1), 1.0)  # [B]
+    m = _f32(active_mask)  # [B] in {0, 1}
+    pos_t = T > 0.0
+    t_safe = jnp.where(pos_t, T, 1.0)
+    p_safe = jnp.maximum(P, 1.0e-30)
+    kl = jnp.where(pos_t, t_safe * (jnp.log(t_safe) - jnp.log(p_safe)), 0.0) - T + P
+    kl_b = jnp.sum(kl, axis=(-2, -1)) / n_unseen
+    return jnp.sum(m * kl_b) / jnp.maximum(jnp.sum(m), 1.0)
+
+
+def _b1_fused_kl_fwd(
+    logits: jax.Array,
+    target_counts: jax.Array,
+    row_sums: jax.Array,
+    col_sums: jax.Array,
+    active_mask: jax.Array,
+):
+    P = _b1_sinkhorn_fwd_impl(logits, row_sums, col_sums)
+    T = _f32(target_counts)
+    n_unseen = jnp.maximum(jnp.sum(_f32(row_sums), axis=-1), 1.0)  # [B]
+    m = _f32(active_mask)  # [B] in {0, 1}
+    pos_t = T > 0.0
+    t_safe = jnp.where(pos_t, T, 1.0)
+    p_safe = jnp.maximum(P, 1.0e-30)
+    kl = jnp.where(pos_t, t_safe * (jnp.log(t_safe) - jnp.log(p_safe)), 0.0) - T + P
+    kl_b = jnp.sum(kl, axis=(-2, -1)) / n_unseen
+    return jnp.sum(m * kl_b) / jnp.maximum(jnp.sum(m), 1.0), (P, T, row_sums, col_sums, m)
+
+
+def _b1_fused_kl_bwd(res, g_loss: jax.Array):
+    P, T, row_sums, col_sums, m = res
+    n_unseen = jnp.maximum(jnp.sum(_f32(row_sums), axis=-1), 1.0)  # [B]
+    denom = jnp.maximum(jnp.sum(m), 1.0)
+    scale_b = (_f32(g_loss) * m / (denom * n_unseen))[:, None, None]
+    h = -scale_b * T
+    d_logits = _schur_4x4_backward(P, row_sums, col_sums, h, damp=1.0e-3)
+    return (d_logits, None, None, None, None)
+
+
+_b1_cd1_fused_kl_loss_impl.defvjp(_b1_fused_kl_fwd, _b1_fused_kl_bwd)
+
+
 def b1_cd1_fused_kl_loss(
     logits: jax.Array,
     target_counts: jax.Array,
     row_sums: jax.Array,
     col_sums: jax.Array,
+    valid_mask: jax.Array | None = None,
 ) -> jax.Array:
-    """Pole-free fused B1_CD1 KL loss + exact Schur-4x4 backward normalized by exact max(N_unseen, 1).
+    """Pole-free fused B1_CD1 KL loss + exact Schur-4x4 backward normalized by active heroes and max(N_unseen, 1).
 
-    Returns per-unseen-tile generalized KL:
-      (1 / B) sum_b [ sum_{i,j} (T_{b,i,j} log(T_{b,i,j} / P_{b,i,j}) - T_{b,i,j} + P_{b,i,j}) / max(N_unseen_b, 1) ]
-    matching CUDA v8_cd1_schur_bwd.cu bit-for-bit across early and late kyoku!
+    Returns per-unseen-tile generalized KL averaged over active rows (`sum(row_sums_b) > 0`,
+    and `valid_mask_b > 0` when provided):
+      (1 / max(sum_b m_b, 1)) sum_b m_b * [ sum_{i,j} (T_{b,i,j} log(T_{b,i,j} / P_{b,i,j}) - T_{b,i,j} + P_{b,i,j}) / max(N_unseen_b, 1) ]
+    matching CUDA `v72_model_bwd.cu:164-205,2208-2260` bit-for-bit across self-play and League!
     """
-    P = _b1_sinkhorn_fwd_impl(logits, row_sums, col_sums)
-    T = _f32(target_counts)
-    n_unseen = jnp.maximum(jnp.sum(_f32(row_sums), axis=-1), 1.0)  # [B]
-    pos_t = T > 0.0
-    t_safe = jnp.where(pos_t, T, 1.0)
-    p_safe = jnp.maximum(P, 1.0e-30)
-    kl = jnp.where(pos_t, t_safe * (jnp.log(t_safe) - jnp.log(p_safe)), 0.0) - T + P
-    return jnp.mean(jnp.sum(kl, axis=(-2, -1)) / n_unseen)
-
-
-def _b1_fused_kl_fwd(
-    logits: jax.Array, target_counts: jax.Array, row_sums: jax.Array, col_sums: jax.Array
-):
-    P = _b1_sinkhorn_fwd_impl(logits, row_sums, col_sums)
-    T = _f32(target_counts)
-    n_unseen = jnp.maximum(jnp.sum(_f32(row_sums), axis=-1), 1.0)  # [B]
-    pos_t = T > 0.0
-    t_safe = jnp.where(pos_t, T, 1.0)
-    p_safe = jnp.maximum(P, 1.0e-30)
-    kl = jnp.where(pos_t, t_safe * (jnp.log(t_safe) - jnp.log(p_safe)), 0.0) - T + P
-    return jnp.mean(jnp.sum(kl, axis=(-2, -1)) / n_unseen), (P, T, row_sums, col_sums)
-
-
-def _b1_fused_kl_bwd(res, g_loss: jax.Array):
-    P, T, row_sums, col_sums = res
-    n_unseen = jnp.maximum(jnp.sum(_f32(row_sums), axis=-1), 1.0)  # [B]
-    scale_b = (_f32(g_loss) / (float(P.shape[0]) * n_unseen))[:, None, None]
-    h = -scale_b * T
-    d_logits = _schur_4x4_backward(P, row_sums, col_sums, h, damp=1.0e-3)
-    return (d_logits, None, None, None)
-
-
-b1_cd1_fused_kl_loss.defvjp(_b1_fused_kl_fwd, _b1_fused_kl_bwd)
+    m = (jnp.sum(_f32(row_sums), axis=-1) > 0.0).astype(jnp.float32)
+    if valid_mask is not None:
+        m = m * (_f32(valid_mask) > 0.0).astype(jnp.float32)
+    return _b1_cd1_fused_kl_loss_impl(logits, target_counts, row_sums, col_sums, m)
 
 
 @jax.custom_vjp

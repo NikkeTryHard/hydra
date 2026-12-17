@@ -7,7 +7,13 @@ option(
     "Compile CUDA device code with -fdevice-sanitize=memcheck (CUDA 13.1+ cuCatch, use in separate build dir)"
     OFF
 )
-set(HYDRA3_CUDA_ARCHS "120" CACHE STRING "CUDA architectures (e.g. 120, 80, 90a, 90a;120a)")
+set(
+    HYDRA3_CUDA_FAST_COMPILE
+    ""
+    CACHE STRING
+    "Optional CUDA 13+ --Ofast-compile level (min, mid, max, 0; defaults to max when HYDRA3_DEVICE_SANITIZE_MEMCHECK=ON)"
+)
+set(HYDRA3_CUDA_ARCHS "120a" CACHE STRING "CUDA architectures (e.g. 120a, 120, 80, 90a, 90a;120a)")
 
 set(HYDRA3_EFFECTIVE_CUDA_ARCHS "")
 set(HYDRA3_SPILL_REQUIRED_ARCHS "")
@@ -53,13 +59,40 @@ list(REMOVE_DUPLICATES HYDRA3_SPILL_REQUIRED_ARCHS)
 list(REMOVE_DUPLICATES MAHCU_SPILL_REQUIRED_ARCHS)
 list(REMOVE_DUPLICATES HYDRA3_SPILL_FORBID_ARCHS)
 
+set(HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE "${HYDRA3_CUDA_FAST_COMPILE}")
+if(HYDRA3_DEVICE_SANITIZE_MEMCHECK)
+    # --Ofast-compile disables device inlining under -fdevice-sanitize=memcheck on CUDA 13.5,
+    # causing STACK:UNKNOWN and runtime stack overflows; use -Xptxas=-O1 instead.
+    set(HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE "")
+endif()
+
 set(HYDRA3_CUDA_FLAGS
     --expt-relaxed-constexpr
     --threads=0
-    $<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O3>
-    $<$<NOT:$<CONFIG:Debug>>:--split-compile=0>
     -Xcompiler=-Wall,-Wextra,-Wconversion,-Wsign-conversion,-Wshadow
 )
+if(HYDRA3_DEVICE_SANITIZE_MEMCHECK)
+    list(APPEND HYDRA3_CUDA_FLAGS
+        $<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O1>
+    )
+elseif(NOT "${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}" STREQUAL ""
+   AND NOT "${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}" STREQUAL "0"
+   AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+    # --Ofast-compile controls both cicc and ptxas internally and conflicts with
+    # explicit -Xptxas=-O<n> on CUDA 13.5.
+    list(APPEND HYDRA3_CUDA_FLAGS
+        $<$<NOT:$<CONFIG:Debug>>:--Ofast-compile=${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}>
+    )
+else()
+    list(APPEND HYDRA3_CUDA_FLAGS
+        $<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O3>
+    )
+endif()
+if(NOT HYDRA3_DEVICE_SANITIZE_MEMCHECK)
+    list(APPEND HYDRA3_CUDA_FLAGS
+        $<$<NOT:$<CONFIG:Debug>>:--split-compile=0>
+    )
+endif()
 if(HYDRA3_NEEDS_LEGACY_120A)
     list(APPEND HYDRA3_CUDA_FLAGS -gencode arch=compute_120a,code=sm_120a)
 endif()

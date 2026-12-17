@@ -1154,7 +1154,9 @@ public:
                 bnet_->load_safetensors(opt_.bnet_ckpt);
             }
         }
-        if (opt_.search_rung >= 4) {
+        const bool need_fast_model =
+            opt_.search_rung >= 4 || (opt_.search_bayes_reweight && !opt_.fast_ckpt.empty());
+        if (need_fast_model) {
             if (alias_fast_to_actor) {
                 fast_ptr_ = &actor_;
             } else if (!opt_.fast_ckpt.empty()) {
@@ -1536,6 +1538,7 @@ private:
         bool is_oorasu = false
     ) {
         V72PonderConfig pcfg{};
+        pcfg.rules = opt_.rules;
         int eff_r = std::clamp(opt_.search_rung, 0, 4);
         int eff_w = opt_.search_worlds;
         int eff_screen = opt_.screen_worlds;

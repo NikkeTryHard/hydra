@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -577,20 +578,26 @@ __global__ void __launch_bounds__(
 }
 
 __global__ void __launch_bounds__(32, 1) v72_accum_opt_gen_stats_kernel(
-    float* d_norm_sq5,
+    float* d_norm_sq8,
     std::uint32_t* d_nonfinite2
 ) {
     if (threadIdx.x == 0) {
         bool nf = (d_nonfinite2 != nullptr && d_nonfinite2[0] != 0U);
-        if (d_norm_sq5 != nullptr) {
-            const float step_sq = d_norm_sq5[0];
+        if (d_norm_sq8 != nullptr) {
+            const float step_sq = d_norm_sq8[0];
             if (!isfinite(step_sq)) {
                 nf = true;
                 if (d_nonfinite2 != nullptr) {
                     d_nonfinite2[0] = 1U;
                 }
-            } else if (step_sq > d_norm_sq5[4]) {
-                d_norm_sq5[4] = step_sq;
+            } else {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const float s = d_norm_sq8[c];
+                    if (isfinite(s) && s > d_norm_sq8[4 + c]) {
+                        d_norm_sq8[4 + c] = s;
+                    }
+                }
             }
         }
         if (d_nonfinite2 != nullptr && nf) {
@@ -1366,6 +1373,45 @@ void V72ModelParams::save_safetensors(
     }
 }
 
+bool read_v72_safetensors_metadata_gen(const std::string& path, std::int64_t& gen_out);
+
+bool read_v72_safetensors_metadata_gen(const std::string& path, std::int64_t& gen_out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("v72 read_safetensors_metadata_gen: cannot open " + path);
+    }
+    std::uint64_t hlen = 0ULL;
+    in.read(reinterpret_cast<char*>(&hlen), 8);
+    if (!in.good() || hlen == 0ULL || hlen > (64ULL << 20U)) {
+        throw std::runtime_error(
+            "v72 read_safetensors_metadata_gen: invalid header length in " + path
+        );
+    }
+    std::string hstr(static_cast<Sz>(hlen), '\0');
+    in.read(hstr.data(), static_cast<std::streamsize>(hlen));
+    if (!in.good()) {
+        throw std::runtime_error("v72 read_safetensors_metadata_gen: truncated header in " + path);
+    }
+    std::unordered_map<std::string, std::string> meta;
+    (void)parse_safetensors_header(hstr, &meta);
+    const auto it = meta.find("gen");
+    if (it == meta.end() || it->second.empty()) {
+        return false;
+    }
+    std::int64_t parsed = 0;
+    const char* const beg = it->second.data();
+    const char* const end = beg + it->second.size();
+    const auto [ptr, ec] = std::from_chars(beg, end, parsed);
+    if (ec != std::errc{} || ptr != end) {
+        throw std::runtime_error(
+            "v72 read_safetensors_metadata_gen: invalid __metadata__[\"gen\"]=\"" + it->second +
+            "\" in " + path
+        );
+    }
+    gen_out = parsed;
+    return true;
+}
+
 void V72ModelParams::load_safetensors(const std::string& path, bool load_into_ema) const {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
@@ -1629,8 +1675,8 @@ void V72OptState::allocate(const V72ModelParams& params) {
         ck(cudaMemset(adam_m_f32, 0, adamw_numel * sizeof(float)), "v72 opt zero adam_m");
         ck(cudaMemset(adam_v_f32, 0, adamw_numel * sizeof(float)), "v72 opt zero adam_v");
     }
-    ck(cudaMalloc(&grad_norm_sq_dev, 5U * sizeof(float)), "v72 opt grad_norm");
-    ck(cudaMemset(grad_norm_sq_dev, 0, 5U * sizeof(float)), "v72 opt zero grad_norm");
+    ck(cudaMalloc(&grad_norm_sq_dev, 8U * sizeof(float)), "v72 opt grad_norm");
+    ck(cudaMemset(grad_norm_sq_dev, 0, 8U * sizeof(float)), "v72 opt zero grad_norm");
     ck(cudaMalloc(&nonfinite_dev, 2U * sizeof(std::uint32_t)), "v72 opt nonfinite");
     ck(cudaMemset(nonfinite_dev, 0, 2U * sizeof(std::uint32_t)), "v72 opt zero nonfinite");
     muon_scratch_floats = 0U;
@@ -1694,7 +1740,8 @@ void V72OptState::allocate(const V72ModelParams& params) {
 
 void V72OptState::reset_gen_stats(cudaStream_t stream) const {
     if (grad_norm_sq_dev != nullptr) {
-        ck(cudaMemsetAsync(grad_norm_sq_dev + 4, 0, sizeof(float), stream), "v72 reset gn max");
+        ck(cudaMemsetAsync(grad_norm_sq_dev + 4, 0, 4U * sizeof(float), stream),
+           "v72 reset gn max");
     }
     if (nonfinite_dev != nullptr) {
         ck(cudaMemsetAsync(nonfinite_dev + 1, 0, sizeof(std::uint32_t), stream), "v72 reset nf");

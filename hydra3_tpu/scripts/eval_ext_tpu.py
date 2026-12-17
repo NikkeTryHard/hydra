@@ -104,7 +104,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="XLA TPU scoped VMEM limit KiB applied before JAX init (default: 98304).",
     )
     ap.add_argument("--num-threads", type=int, default=0, help="Host C++ worker threads (0=auto).")
-    ap.add_argument("--max-ticks", type=int, default=16384)
+    ap.add_argument(
+        "--max-ticks",
+        type=int,
+        default=0,
+        help="Maximum ping-pong ticks (0=auto-scale >= n_cohorts * n_waves * 4096, min 16384).",
+    )
     ap.add_argument("--json-out", default="", help="Output path for ClearML-compatible JSON.")
     ap.add_argument(
         "--profile-xprof-dir",
@@ -189,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         games=int(args.games),
         cohort_batch=int(args.cohort_batch),
         nn_buckets=_parse_buckets(args.nn_buckets),
-        p2_buckets=_parse_buckets(args.p2_buckets) or (32, 128),
+        p2_buckets=_parse_buckets(args.p2_buckets),
         seed=int(args.seed),
         bidirectional=bool(args.bidirectional),
         indep_dir_seeds=bool(args.indep_dir_seeds),

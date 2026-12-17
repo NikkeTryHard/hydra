@@ -31,7 +31,7 @@ __global__ __launch_bounds__(128, 4) void v71_sublayer_attnres_fwd_kernel(
     SublayerAttnResConfig cfg,
     SublayerAttnResFwdViews v
 ) {
-    __shared__ float s_q[kFastWidth];
+    alignas(16) __shared__ float s_q[kFastWidth];
     __shared__ float s_score[4][kMaxSources];
     __shared__ float s_rstd[4][kMaxSources];
     __shared__ float s_wgt[4][kMaxSources];
@@ -192,8 +192,8 @@ __global__ __launch_bounds__(128, 4) void v71_sublayer_attnres_fwd_kernel(
 __global__ __launch_bounds__(
     128
 ) void v71_sublayer_attnres_bwd_kernel(SublayerAttnResConfig cfg, SublayerAttnResSingleBwdViews v) {
-    __shared__ float s_q[kMaxSmemWidth];
-    __shared__ float s_dq[kMaxSmemWidth];
+    alignas(16) __shared__ float s_q[kMaxSmemWidth];
+    alignas(16) __shared__ float s_dq[kMaxSmemWidth];
     __shared__ float s_alpha[4][kMaxSources];
     __shared__ float s_rstd[4][kMaxSources];
     __shared__ float s_coeff[4][kMaxSources];

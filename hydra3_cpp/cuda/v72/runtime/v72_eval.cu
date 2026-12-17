@@ -782,12 +782,6 @@ __global__ void __launch_bounds__(256, 4) v72_eval_record_combat_kernel(EvalComb
 
     const int pre_kyotaku_u100 = static_cast<int>(mp.kyotaku) * mahcu::kRiichiBetScore;
     const bool is_oorasu = (mp.round >= 7);
-    const bool act_is_riichi = (act == mahcu::kActionRiichi) || mahcu::is_fused_riichi_action(act);
-    // Triple-Ron aborts the round BEFORE accept_riichi() (rules.hpp:1080-1096), whereas 4-Riichi
-    // and 4-Kan aborts DO call accept_riichi() even on a kyoku-ending Pass or 2-step discard.
-    const bool is_triple_ron_abort =
-        (!is_ron_settled && act == mahcu::kActionRon && pre_pend != 0U);
-    const bool riichi_accepted_on_end = !is_ron_settled && !is_triple_ron_abort;
 
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
@@ -795,10 +789,10 @@ __global__ void __launch_bounds__(256, 4) v72_eval_record_combat_kernel(EvalComb
             continue;
         }
         atomicAdd(&cb[kCombatKyokus], 1ULL);
-        const bool did_riichi = (((pf.x >> static_cast<unsigned int>(p)) & 1U) != 0U) ||
-            (riichi_accepted_on_end &&
-             ((((pf.x >> static_cast<unsigned int>(4 + p)) & 1U) != 0U) ||
-              (p == actor && act_is_riichi)));
+        // Special abortive draws end one tick later on kActionKyuushu, after accept_riichi() has
+        // already updated riichi[p] (4-Riichi / 4-Kan) or skipped it (Triple-Ron), and Riichi
+        // requires >= 4 live draws (never haitei). Thus pre-step riichi[p] is exact on kyoku end.
+        const bool did_riichi = (((pf.x >> static_cast<unsigned int>(p)) & 1U) != 0U);
         if (did_riichi) {
             atomicAdd(&cb[kCombatRiichis], 1ULL);
         }
@@ -2239,7 +2233,9 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                   cand_m.v72_cfg,
                   !cfg.cand_fast_ckpt.empty() && cfg.cand_fast_ckpt == cfg.cand_ckpt
               );
-        if (cfg.search_rung >= 4 && !omit_fast_ataraxos) {
+        if ((cfg.search_rung >= 4 ||
+             (resolved_scfg.enable_bayes_reweight && !cfg.cand_fast_ckpt.empty())) &&
+            !alias_fast_to_actor) {
             s_fast = std::make_unique<V72ModelParams>();
             s_fast->allocate_and_init(f_cfg, cfg.seed + 47ULL, false);
             if (cfg.cand_fast_ckpt != "__synthetic__") {

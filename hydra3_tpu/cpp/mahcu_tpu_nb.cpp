@@ -240,6 +240,7 @@ nb::dict get_cohort_views(MahCuTpuPool& pool, int cohort) {
     d["prev_actor_seat"] = view_nd(bf.prev_actor_seat, {B});
     d["term_done"] = view_nd(bf.term_done, {B});
     d["kyoku_done"] = view_nd(bf.kyoku_done, {B});
+    d["kyoku_open_mask"] = view_nd(bf.kyoku_open_mask, {B});
     d["term_rank4"] = view_nd(bf.term_rank4, {B, 4U});
     d["ds4_pts"] = view_nd(bf.ds4_pts, {B, 4U});
     d["scores4"] = view_nd(bf.scores4, {B, 4U});
@@ -1828,6 +1829,11 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             "epsilon_rel_attr",
             &ExtEvalPool::epsilon_rel_attr,
             &ExtEvalPool::set_epsilon_rel_attr
+        )
+        .def_prop_rw(
+            "epsilon_2d_pack",
+            &ExtEvalPool::epsilon_2d_pack,
+            &ExtEvalPool::set_epsilon_2d_pack
         );
 
     nb::class_<ExtParityHelper>(m, "ExtParityHelper")

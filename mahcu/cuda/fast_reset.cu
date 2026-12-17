@@ -545,9 +545,15 @@ __device__ __forceinline__ void commit_abortive_game_end(
     // (discard, next draw) lets an unpacking caller rebuild the reference's
     // non-lazy yaku columns for every seat.
     const u8* const dk = batch.deck + deck_idx(lane, 0);
-    const int next_ix = per_seat_queues
-        ? peek_seat_draw_ix(dk, dk + kDeckSeatCntOff, static_cast<int>((flags1 >> 10U) & 3U), left)
-        : next_deck_ix;
+    const int last_deck_ix = static_cast<int>(static_cast<i8>((rpack >> 8U) & 0xFFU));
+    const int next_ix = per_seat_queues ? peek_seat_draw_ix(
+                                              dk,
+                                              dk + kDeckSeatCntOff,
+                                              static_cast<int>((flags1 >> 10U) & 3U),
+                                              left,
+                                              last_deck_ix
+                                          )
+                                        : next_deck_ix;
     const u8 next_face = dk[next_ix];
     hi_yaku = (hi_yaku & 0xFFFFU) | (static_cast<u32>(tile & 0xFF) << 16U) |
         (static_cast<u32>(next_face) << 24U);

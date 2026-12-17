@@ -10,7 +10,7 @@ elseif(NOT DEFINED MAHCU_CUDA_ARCHS OR "${MAHCU_CUDA_ARCHS}" STREQUAL "")
     if(DEFINED HYDRA3_CUDA_ARCHS AND NOT "${HYDRA3_CUDA_ARCHS}" STREQUAL "")
         set(_mahcu_raw_archs "${HYDRA3_CUDA_ARCHS}")
     else()
-        set(_mahcu_raw_archs "120")
+        set(_mahcu_raw_archs "120a")
     endif()
     set(MAHCU_CUDA_ARCHS "")
     foreach(_arch IN LISTS _mahcu_raw_archs)
@@ -50,10 +50,39 @@ option(MAHCU_CUDA_LINEINFO "Emit CUDA line information for source-level profilin
 if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
     target_compile_options(mahcu_cuda PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr --threads=0
-                                 $<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O3>
-                                 $<$<NOT:$<CONFIG:Debug>>:--split-compile=0>
                                  -Xcompiler=-Wall,-Wextra,-Wconversion,-Wsign-conversion,-Wshadow>
     )
+    if(HYDRA3_DEVICE_SANITIZE_MEMCHECK)
+        # Apply -fdevice-sanitize=memcheck + -Xptxas=-O1 per-file, excluding the 3 giant
+        # MahCu state-machine TUs (batch.cu, packet.cu, fast_cold.cu) whose inlined CFGs spike
+        # CUDA 13.5 `ptxas -sanitize memcheck` past 15-18 GiB RSS. compute-sanitizer still checks
+        # those 3 TUs with 100% coverage via automatic hybrid binary instrumentation.
+        set(_mahcu_cucatch_srcs
+            observe.cu packet_v71_shanten.cu packet_v71_core.cu packet_v72.cu
+            fast_hot.cu fast_yaku.cu fast_reset.cu fast_kan.cu
+            search_primitives.cu aivat_kernels.cu
+        )
+        set(_mahcu_hybrid_srcs batch.cu packet.cu fast_cold.cu)
+        set_source_files_properties(${_mahcu_cucatch_srcs} PROPERTIES
+            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fdevice-sanitize=memcheck;$<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O1>>"
+        )
+        set_source_files_properties(${_mahcu_hybrid_srcs} PROPERTIES
+            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O3>;$<$<NOT:$<CONFIG:Debug>>:--split-compile=0>>"
+        )
+    elseif(DEFINED HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE
+       AND NOT "${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}" STREQUAL ""
+       AND NOT "${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}" STREQUAL "0"
+       AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+        target_compile_options(mahcu_cuda PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:--Ofast-compile=${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}>>
+            $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:--split-compile=0>>
+        )
+    else()
+        target_compile_options(mahcu_cuda PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O3>>
+            $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:--split-compile=0>>
+        )
+    endif()
     if(MAHCU_WERROR)
         target_compile_options(mahcu_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror>)
     endif()
@@ -68,11 +97,6 @@ elseif(CMAKE_CUDA_COMPILER_ID MATCHES "Clang")
 endif()
 if(MAHCU_CUDA_LINEINFO)
     target_compile_options(mahcu_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>)
-endif()
-if(HYDRA3_DEVICE_SANITIZE_MEMCHECK AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
-    target_compile_options(
-        mahcu_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-fdevice-sanitize=memcheck>
-    )
 endif()
 
 add_executable(mahcu_cuda_bench bench.cpp)

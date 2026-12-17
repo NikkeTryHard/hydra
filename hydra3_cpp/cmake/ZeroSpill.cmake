@@ -404,6 +404,7 @@ add_test(NAME hydra3_v72_ddp_zero_spill
         v72_ddp_event_gru_norm_kernel
         v72_ddp_league_merge_kernel
         v72_ddp_mask_nonhero_dlogits_kernel
+        v72_ddp_stamp_lambda_kernel
 )
 set_tests_properties(hydra3_v72_ddp_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 

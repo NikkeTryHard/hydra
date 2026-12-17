@@ -1922,6 +1922,9 @@ inline bool is_tenpai_no_tables(u32 hm, u32 hp, u32 hs, u32 hz, int len_div3) no
         }
     }
     for (int w = 0; w < 34; ++w) {
+        if (cnt[w] >= 4) {
+            continue;
+        }
         ++cnt[w];
         if (w < 27) {
             ++suit_sum[w / 9];
@@ -4681,6 +4684,10 @@ inline void sp_eval_draw_miss(
     const int target_v = target_sh + 1;
 #endif
 
+    // A closed quad (c == 4) blocks pairing/melding the 4th copy under the 4-copy cap,
+    // so any isolated c == 0 face in any suit can improve standard shanten (e.g. tanki proto-pair).
+    const bool has_quad = ((((hm | hp | hs) & 0x04924924U) | (hz & 0x00124924U)) != 0U);
+
     for (int s = 0; s < 4; ++s) {
         const u32 w = hand_words[s];
         const int base_f = s * 9;
@@ -4693,7 +4700,7 @@ inline void sp_eval_draw_miss(
             const __m128i d_lb = _mm_subs_epu8(cur_s, ones_v);
             if (!combine_sh_dp_le_sse(d_lb, sb.excl_comb[s], target_v)) {
                 std_suit_ok = false;
-            } else if (s < 3) {
+            } else if (s < 3 && !has_quad) {
 #if defined(__SSE4_1__)
                 const __m128i d_ge2 =
                     _mm_blendv_epi8(_mm_set1_epi8(127), d_lb, _mm_cmpgt_epi8(cur_s, ones_v));
@@ -4713,10 +4720,14 @@ inline void sp_eval_draw_miss(
                 active = kSuitLsb;
             } else {
                 if (std_suit_ok) {
-                    const u32 nz = (w | (w >> 1U) | (w >> 2U)) & kSuitLsb;
-                    active = tight_no_2
-                        ? ((nz | (nz << 3U) | (nz >> 3U)) & kSuitLsb)
-                        : ((nz | (nz << 3U) | (nz << 6U) | (nz >> 3U) | (nz >> 6U)) & kSuitLsb);
+                    if (has_quad) {
+                        active = kSuitLsb;
+                    } else {
+                        const u32 nz = (w | (w >> 1U) | (w >> 2U)) & kSuitLsb;
+                        active = tight_no_2
+                            ? ((nz | (nz << 3U) | (nz >> 3U)) & kSuitLsb)
+                            : ((nz | (nz << 3U) | (nz << 6U) | (nz >> 3U) | (nz >> 6U)) & kSuitLsb);
+                    }
                 }
                 if (may_chiitoi) {
                     active |= (w & ~(w >> 1U) & ~(w >> 2U)) & kSuitLsb;
@@ -4727,7 +4738,7 @@ inline void sp_eval_draw_miss(
             }
         } else {
             constexpr u32 kHonorLsb = 0x00049249U;
-            if (can_chiitoi_c0 || can_kokushi_c0) {
+            if (can_chiitoi_c0 || can_kokushi_c0 || (std_suit_ok && has_quad)) {
                 active = kHonorLsb;
             } else if (std_suit_ok) {
                 active = (w ^ (w >> 1U)) & kHonorLsb;

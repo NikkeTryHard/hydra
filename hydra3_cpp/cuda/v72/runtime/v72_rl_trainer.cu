@@ -39,6 +39,8 @@
 #include "v72_terminal_critic.cuh"
 
 namespace hydra3::v72 {
+bool read_v72_safetensors_metadata_gen(const std::string& path, std::int64_t& gen_out);
+
 namespace {
 
 using Bf16 = __nv_bfloat16;
@@ -832,12 +834,12 @@ struct RlAdamState {
         numel = n;
         ck(cudaMalloc(&m, n * sizeof(float)), "rl adam m");
         ck(cudaMalloc(&v, n * sizeof(float)), "rl adam v");
-        ck(cudaMalloc(&grad_norm_sq4, 5U * sizeof(float)), "rl adam gn");
+        ck(cudaMalloc(&grad_norm_sq4, 8U * sizeof(float)), "rl adam gn");
         ck(cudaMalloc(&nonfinite, 2U * sizeof(U32)), "rl adam nf");
         ck(cudaMalloc(&wd_mask, n), "rl adam wd_mask");
         ck(cudaMemset(m, 0, n * sizeof(float)), "zero rl m");
         ck(cudaMemset(v, 0, n * sizeof(float)), "zero rl v");
-        ck(cudaMemset(grad_norm_sq4, 0, 5U * sizeof(float)), "zero rl gn");
+        ck(cudaMemset(grad_norm_sq4, 0, 8U * sizeof(float)), "zero rl gn");
         ck(cudaMemset(nonfinite, 0, 2U * sizeof(U32)), "zero rl nf");
         const std::vector<std::uint8_t> h_mask = v72_build_adam_wd_mask(model);
         ck(cudaMemcpy(wd_mask, h_mask.data(), n, cudaMemcpyHostToDevice), "rl adam h2d wd_mask");
@@ -3475,6 +3477,29 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     const bool need_bc_anchor_wd = !is_scratch && (cfg.actor_anchor_wd > 0.0F);
     const bool need_actor_bc = need_bc_kl || need_bc_anchor_wd;
 
+    if (start_gen > 1 && !cfg.resume_opt_state_path.empty()) {
+        const auto expected_ckpt_gen = static_cast<std::int64_t>(start_gen - 1);
+        auto verify_resume_ckpt_gen = [&](const char* role, const std::string& path) {
+            std::int64_t ckpt_gen = -1;
+            if (read_v72_safetensors_metadata_gen(path, ckpt_gen) &&
+                ckpt_gen != expected_ckpt_gen) {
+                throw std::runtime_error(
+                    std::string("run_v72_stage2a_ppo: ") + role +
+                    " checkpoint __metadata__[\"gen\"] mismatch in " + path + " (file gen=" +
+                    std::to_string(ckpt_gen) + ", expected " + std::to_string(expected_ckpt_gen) +
+                    " for start_gen=" + std::to_string(start_gen) +
+                    "; possible mid-save SIGKILL tear)"
+                );
+            }
+        };
+        if (has_actor_ckpt) {
+            verify_resume_ckpt_gen("actor", cfg.init_actor_ckpt);
+        }
+        if (!cfg.init_privq_ckpt.empty() && cfg.init_privq_ckpt != "__synthetic__") {
+            verify_resume_ckpt_gen("privq", cfg.init_privq_ckpt);
+        }
+    }
+
     V72ModelParams actor;
     V72ModelParams actor_bc;
     V72ModelParams actor_ema;
@@ -4097,7 +4122,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
     auto reset_gen_gn_max = [&](V72OptState& opt_m, RlAdamState& opt_a) {
         float* gn = cfg.use_muon ? opt_m.grad_norm_sq_dev : opt_a.grad_norm_sq4;
         if (gn != nullptr) {
-            ck(cudaMemsetAsync(gn + 4, 0, sizeof(float), stream), "rl reset gn max");
+            ck(cudaMemsetAsync(gn + 4, 0, 4U * sizeof(float), stream), "rl reset gn max");
         }
     };
     auto reset_nonfinite_accum = [&](V72OptState& opt_m, RlAdamState& opt_a) {
@@ -6421,12 +6446,12 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                "d2h ppod6");
             ck(cudaMemcpyAsync(
                    rb.h_metrics_pinned + 21,
-                   actor_gn_base,
-                   5U * sizeof(float),
+                   actor_gn_base + 4,
+                   4U * sizeof(float),
                    cudaMemcpyDeviceToHost,
                    stream
                ),
-               "d2h agn5");
+               "d2h agn4");
             ck(cudaMemcpyAsync(
                    rb.h_metrics_pinned + 31,
                    rb.actor_loss7,
@@ -7417,12 +7442,12 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                "d2h crloss");
             ck(cudaMemcpyAsync(
                    rb.h_metrics_pinned + 26,
-                   privq_gn_base,
-                   5U * sizeof(float),
+                   privq_gn_base + 4,
+                   4U * sizeof(float),
                    cudaMemcpyDeviceToHost,
                    stream
                ),
-               "d2h cgn5");
+               "d2h cgn4");
             ck(cudaMemcpyAsync(
                    rb.h_metrics_pinned + 39,
                    rb.replay_loss7,
@@ -7532,12 +7557,12 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             const float ratio_dev_mean = critic_only ? 0.0F : (rb.h_metrics_pinned[20] / pd_n);
             const bool actor_stepped = (!critic_only && do_opt_step);
             const float actor_gn =
-                actor_stepped ? std::sqrt(std::max(0.0F, rb.h_metrics_pinned[21 + 4])) : 0.0F;
+                actor_stepped ? std::sqrt(std::max(0.0F, rb.h_metrics_pinned[21 + 0])) : 0.0F;
             const float actor_gn_a =
                 actor_stepped ? std::sqrt(std::max(0.0F, rb.h_metrics_pinned[21 + 1])) : 0.0F;
             const float actor_gn_b =
                 actor_stepped ? std::sqrt(std::max(0.0F, rb.h_metrics_pinned[21 + 2])) : 0.0F;
-            const float critic_gn = std::sqrt(std::max(0.0F, rb.h_metrics_pinned[26 + 4]));
+            const float critic_gn = std::sqrt(std::max(0.0F, rb.h_metrics_pinned[26 + 0]));
             const float critic_gn_a = std::sqrt(std::max(0.0F, rb.h_metrics_pinned[26 + 1]));
             const float critic_gn_b = std::sqrt(std::max(0.0F, rb.h_metrics_pinned[26 + 2]));
             const float actor_gn_p95 = rolling_p95(win_agn, actor_gn);

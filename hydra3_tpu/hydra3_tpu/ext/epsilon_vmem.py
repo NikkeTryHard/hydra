@@ -5929,8 +5929,8 @@ def eps_cand_dv_fused_pallas(
     t_slot, g_pack, h_grp, n_hgrp, m_grp, k_grp = _cand_pack_params(t_max)
     b_pad = int(kv_4g.shape[0]) * 4
     n_super = b_pad // g_pack
-    dual_st = n_super >= 2
-    eff_st = 2 if dual_st else 1
+    eff_st = _choose_bt(n_super, 2)
+    dual_st = eff_st == 2
     n_tiles = n_super // eff_st
 
     def _pad_b(x: jax.Array) -> jax.Array:
@@ -7560,7 +7560,7 @@ def estimate_epsilon_vmem_bytes(
     enc1_w_pinned = enc_w_pinned + (2 * 256 * 256 + 512 * 128) * 4
 
     n_sup8 = b_pad8 // g_pack
-    eff_st_f = 2 if n_sup8 >= 2 else 1
+    eff_st_f = _choose_bt(n_sup8, 2)
     n_kv_f = eff_st_f * 2 if g_pack == 8 else (eff_st_f if g_pack == 4 else 1)
     k_c = _CAT_PAD_C + 16
     cand_f_io = (

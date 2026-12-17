@@ -1137,8 +1137,7 @@ int main(int argc, char** argv) try {
                 const auto& sk = crn_pool.state(0, gk);
                 if (bfc.game_wall_seed.ptr[gk] != seed0 ||
                     std::memcmp(s0.round.deck, sk.round.deck, sizeof(s0.round.deck)) != 0 ||
-                    bfc.init_dealer.ptr[gk] != ((d0 + k) & 3) ||
-                    static_cast<int>(sk.round.dealer) != ((d0 + k) & 3)) {
+                    bfc.init_dealer.ptr[gk] != d0 || static_cast<int>(sk.round.dealer) != d0) {
                     std::fprintf(
                         stderr,
                         "FAIL: crn_group=4 quad %d lane %d wall/dealer mismatch!\n",

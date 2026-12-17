@@ -55,14 +55,14 @@ from .hydra711_net import (
     V71_MAX_LEGAL_CANDS,
     V71_SEQ_LEN,
     V71_TOKEN_WIDTH,
-    Hydra711Params,
     hydra711_forward_batch,
-    load_hydra711_params,
+    load_hydra711_params_and_config,
     pack_hydra711_params,
 )
 from .hydra711_rollout_vmem import (
     V711_DEPTH,
     V711_FF,
+    V711_HEADS,
     V711_WIDTH,
     Hydra711ScorerVmemWeights,
     Hydra711VmemWeights,
@@ -211,7 +211,7 @@ class ExtEvalConfig:
     utility_mode: str = "arena"
     kernel_backend: KernelBackend = "tier2"
     num_threads: int = 0
-    max_ticks: int = 16384
+    max_ticks: int = 0
     json_out: str = ""
     profile_xprof_dir: str = ""
     profile_xprof_start_tick: int = 20
@@ -230,27 +230,99 @@ class ExtEvalConfig:
         """
         ot = str(self.opp_type).strip().lower()
         p = str(self.opp_prec).strip().lower() or "auto"
-        if self.opp_fp32 and p == "auto":
-            return "fp32", True
-        if p == "auto":
-            if ot == "mortal0308":
-                return "fp32", True
-            if ot == "epsilon760":
-                return "tf32", False
-            return "bf16", False
-        if p not in ("fp32", "tf32", "bf16"):
+        if p not in ("auto", "fp32", "tf32", "bf16"):
             raise ValueError(f"Unsupported opp_prec={self.opp_prec!r} for opp_type={ot!r}")
-        return p, (p == "fp32" or bool(self.opp_fp32))
+        if self.opp_fp32:
+            if p not in ("auto", "fp32"):
+                raise ValueError(
+                    f"Conflicting opp_fp32=True and opp_prec={self.opp_prec!r}; "
+                    "pass opp_prec='fp32' or 'auto' when setting opp_fp32=True"
+                )
+            p = "fp32"
+        elif p == "auto":
+            if ot == "mortal0308":
+                p = "fp32"
+            elif ot == "epsilon760":
+                p = "tf32"
+            else:
+                p = "bf16"
+        if ot == "v72" and p != "bf16":
+            raise ValueError(
+                f"Unsupported opp_prec={p!r} for opp_type='v72' on TPU (only 'bf16' is supported)"
+            )
+        return p, (p == "fp32")
 
     def resolve_buckets(self, cohort_batch: int | None = None) -> tuple[int, ...]:
         """Return ascending static `B_nn` capacities guaranteeing zero mid-eval XLA recompiles."""
         b_c = int(cohort_batch if cohort_batch is not None else self.cohort_batch)
+        if b_c <= 0:
+            raise ValueError(f"cohort_batch must be positive, got {b_c}")
         if self.nn_buckets:
-            raw = sorted({int(x) for x in self.nn_buckets if int(x) > 0})
+            vals = [int(x) for x in self.nn_buckets]
+            if any(v <= 0 for v in vals):
+                raise ValueError(
+                    f"nn_buckets entries must be positive integers, got {self.nn_buckets!r}"
+                )
+            raw = sorted(set(vals))
             if raw[-1] < b_c:
                 raw.append(b_c)
             return tuple(raw)
         return default_nn_buckets(b_c, self.opp_type)
+
+    def resolve_p2_buckets(self) -> tuple[int, ...]:
+        """Validate and return ascending positive Pass-2 batch capacities for Mortal."""
+        vals = [int(x) for x in self.p2_buckets]
+        if not vals or any(v <= 0 for v in vals):
+            raise ValueError(
+                f"p2_buckets must be a non-empty sequence of positive integers, "
+                f"got {self.p2_buckets!r}"
+            )
+        return tuple(sorted(set(vals)))
+
+    def validate(self) -> None:
+        """Fail closed on unsupported non-default CLI/config knobs before running evaluation."""
+        ot = str(self.opp_type).strip().lower()
+        if ot not in VALID_OPP_TYPES:
+            raise ValueError(
+                f"Unsupported opp_type={self.opp_type!r}; valid={sorted(VALID_OPP_TYPES)}"
+            )
+        ct = str(self.cand_type).strip().lower()
+        if ct != "v72":
+            raise ValueError(
+                f"Unsupported cand_type={self.cand_type!r} on TPU (only 'v72' is supported)"
+            )
+        cp = str(self.cand_prec).strip().lower()
+        if cp != "bf16":
+            raise ValueError(
+                f"Unsupported cand_prec={self.cand_prec!r} on TPU (only 'bf16' is supported)"
+            )
+        c_temp = float(self.cand_temp)
+        if (not math.isfinite(c_temp)) or c_temp < 0.0 or c_temp > 1.0e-4:
+            raise ValueError(
+                f"Unsupported cand_temp={self.cand_temp!r} on TPU "
+                "(only greedy evaluation with cand_temp <= 1e-4 is supported)"
+            )
+        o_temp = float(self.opp_temp)
+        if (not math.isfinite(o_temp)) or o_temp < 0.0 or o_temp > 1.0e-4:
+            raise ValueError(
+                f"Unsupported opp_temp={self.opp_temp!r} on TPU "
+                "(only greedy evaluation with opp_temp <= 1e-4 is supported)"
+            )
+        if int(self.games) <= 0:
+            raise ValueError(f"games must be positive, got {self.games}")
+        if int(self.cohort_batch) <= 0:
+            raise ValueError(f"cohort_batch must be positive, got {self.cohort_batch}")
+        if int(self.max_ticks) < 0:
+            raise ValueError(f"max_ticks must be >= 0 (0=auto-scale), got {self.max_ticks}")
+        um = str(self.utility_mode).strip().lower()
+        if um not in ("arena", "tenhou", "mean_rank"):
+            raise ValueError(
+                f"Unsupported utility_mode={self.utility_mode!r}; "
+                "valid=('arena', 'tenhou', 'mean_rank')"
+            )
+        self.resolve_opp_prec()
+        self.resolve_buckets()
+        self.resolve_p2_buckets()
 
 
 def default_nn_buckets(cohort_batch: int, opp_type: str = "") -> tuple[int, ...]:
@@ -1650,14 +1722,18 @@ class _OpponentAdapter:
         self.eps_jit_2d: Callable[..., jax.Array] | None = None
         self.eps_jit_flat: Callable[..., jax.Array] | None = None
         if ot == "v71":
-            p_f32: Hydra711Params = load_hydra711_params(opp_ckpt, precision="fp32")
+            p_f32, v71_cfg = load_hydra711_params_and_config(opp_ckpt, precision="fp32")
             self.params = pack_hydra711_params(p_f32, self.opp_prec, device=self.device)
             prec = self.opp_prec
+            v71_softcap = float(v71_cfg.logit_softcap)
+            v71_rms_eps = float(v71_cfg.rms_eps)
             can_pallas_v71 = (
                 self.use_pallas
                 and prec == "bf16"
                 and self.params.blk_qgkv_w.shape == (V711_DEPTH, 4 * V711_WIDTH, V711_WIDTH)
                 and self.params.blk_ff0_w.shape == (V711_DEPTH, V711_FF, V711_WIDTH)
+                and self.params.blk_q_norm.shape
+                == (V711_DEPTH, V711_HEADS, V711_WIDTH // V711_HEADS)
             )
             if can_pallas_v71:
                 self.vmem_weights = jax.device_put(
@@ -1679,7 +1755,7 @@ class _OpponentAdapter:
 
             def _resolve_v71_sig(
                 fn: Callable[..., Any],
-            ) -> tuple[str | None, str | None, bool, bool, bool, bool, bool]:
+            ) -> tuple[str | None, str | None, bool, bool, bool, bool, bool, bool, bool]:
                 sig_params = inspect.signature(fn).parameters
                 vm_kw = (
                     "packed_vmem_weights"
@@ -1699,11 +1775,21 @@ class _OpponentAdapter:
                     "use_pallas" in sig_params,
                     "cands" in sig_params,
                     "n_legal" in sig_params,
+                    "logit_softcap" in sig_params,
+                    "rms_eps" in sig_params,
                 )
 
-            batch_vm_kw, batch_sc_kw, _, batch_has_prec, batch_has_pal, _, _ = _resolve_v71_sig(
-                fwd_batch
-            )
+            (
+                batch_vm_kw,
+                batch_sc_kw,
+                _,
+                batch_has_prec,
+                batch_has_pal,
+                _,
+                _,
+                batch_has_softcap,
+                batch_has_eps,
+            ) = _resolve_v71_sig(fwd_batch)
             (
                 act_vm_kw,
                 act_sc_kw,
@@ -1712,13 +1798,15 @@ class _OpponentAdapter:
                 act_has_pal,
                 act_has_cands,
                 act_has_n_leg,
+                act_has_softcap,
+                act_has_eps,
             ) = _resolve_v71_sig(fwd_active)
             use_pallas_flag = self.use_pallas
             self.use_v71_cand_words = can_pallas_v71 and act_has_cw
 
             @jax.jit
             def _v71_step(
-                p: Hydra711Params,
+                p: Any,
                 vw: Hydra711VmemWeights | None,
                 sw: Hydra711ScorerVmemWeights | None,
                 tok: jax.Array,
@@ -1736,6 +1824,10 @@ class _OpponentAdapter:
                     kw["precision"] = prec
                 if batch_has_pal:
                     kw["use_pallas"] = use_pallas_flag
+                if batch_has_softcap:
+                    kw["logit_softcap"] = v71_softcap
+                if batch_has_eps:
+                    kw["rms_eps"] = v71_rms_eps
                 if batch_vm_kw is not None and vw is not None:
                     kw[batch_vm_kw] = vw
                 if batch_sc_kw is not None and sw is not None:
@@ -1748,7 +1840,7 @@ class _OpponentAdapter:
 
                 @jax.jit
                 def _v71_step_packed(
-                    p: Hydra711Params,
+                    p: Any,
                     vw: Hydra711VmemWeights | None,
                     sw: Hydra711ScorerVmemWeights | None,
                     tok: jax.Array,
@@ -1766,6 +1858,10 @@ class _OpponentAdapter:
                         kw["precision"] = prec
                     if act_has_pal:
                         kw["use_pallas"] = use_pallas_flag
+                    if act_has_softcap:
+                        kw["logit_softcap"] = v71_softcap
+                    if act_has_eps:
+                        kw["rms_eps"] = v71_rms_eps
                     if act_vm_kw is not None and vw is not None:
                         kw[act_vm_kw] = vw
                     if act_sc_kw is not None and sw is not None:
@@ -1810,7 +1906,9 @@ class _OpponentAdapter:
                     vmem_mod = importlib.import_module("hydra3_tpu.ext.mortal_b54_vmem")
                     pack_vmem = getattr(vmem_mod, "pack_mortal_b54_vmem_weights", None)
                     if pack_vmem is not None:
-                        self.vmem_weights = jax.device_put(pack_vmem(p_raw), self.sharding)
+                        self.vmem_weights = jax.device_put(
+                            pack_vmem(p_raw, precision=self.opp_prec), self.sharding
+                        )
                 except ImportError:
                     self.vmem_weights = None
             prec = self.opp_prec
@@ -1894,8 +1992,20 @@ class _OpponentAdapter:
             ]
             takes_batch_dict = len(pos_params) <= 2
 
+            use_pallas = self.use_pallas
+            has_prec = "precision" in fwd_sig.parameters
+            has_use_pallas = "use_pallas" in fwd_sig.parameters
+
+            def _eps_kw() -> dict[str, Any]:
+                kw: dict[str, Any] = {}
+                if has_prec:
+                    kw["precision"] = prec
+                if has_use_pallas:
+                    kw["use_pallas"] = use_pallas
+                return kw
+
             def _eps_step_impl(p: Any, batch: Any) -> jax.Array:
-                kw = {"precision": prec} if "precision" in fwd_sig.parameters else {}
+                kw = _eps_kw()
                 if takes_batch_dict or not isinstance(batch, dict):
                     return _extract_best_idx(fwd(p, batch, **kw))
                 return _extract_best_idx(fwd(p, **batch, **kw))
@@ -1909,7 +2019,7 @@ class _OpponentAdapter:
                 spec: tuple[int, int, int, int, bool],
             ) -> jax.Array:
                 batch = _unpack_eps_flat(flat_i32, flat_f32, flat_i16, spec)
-                kw = {"precision": prec} if "precision" in fwd_sig.parameters else {}
+                kw = _eps_kw()
                 if takes_batch_dict:
                     return _extract_best_idx(fwd(p, batch, **kw))
                 return _extract_best_idx(fwd(p, **batch, **kw))
@@ -1936,8 +2046,7 @@ class _OpponentAdapter:
                         "max_tr": max_tr,
                         "max_act": max_act,
                     }
-                    kw = {"precision": prec} if "precision" in fwd_sig.parameters else {}
-                    return _extract_best_idx(fwd(p, batch_2d, **kw))
+                    return _extract_best_idx(fwd(p, batch_2d, **_eps_kw()))
 
                 self.eps_jit_2d = _eps_step_2d_impl
             return
@@ -2343,9 +2452,8 @@ def evaluate_ext_tpu(
     `ThreadPoolExecutor(max_workers=1)` strictly in parallel with async TPU JIT execution of
     Hero v7.2 + Opponent (`mortal0308` / `epsilon760` / `v71` / `v72`) on Cohort A.
     """
+    cfg.validate()
     opp_type = str(cfg.opp_type).strip().lower()
-    if opp_type not in VALID_OPP_TYPES:
-        raise ValueError(f"Unsupported opp_type={cfg.opp_type!r}; valid={sorted(VALID_OPP_TYPES)}")
     opp_prec, _ = cfg.resolve_opp_prec()
 
     dev = device or jax.devices()[0]
@@ -2394,7 +2502,21 @@ def evaluate_ext_tpu(
     cohort_b = int(eval_pool.batch_per_cohort)
     n_cohorts = min(2, int(eval_pool.num_cohorts))
     buckets = cfg.resolve_buckets(cohort_b)
-    p2_buckets = tuple(int(x) for x in cfg.p2_buckets)
+    p2_buckets = cfg.resolve_p2_buckets()
+
+    # Exact target game count matching C++ ExtEvalPool::reset_ext_eval quad rounding.
+    dir_games = max(4, (int(cfg.games) + 1) // 2) if cfg.bidirectional else max(1, int(cfg.games))
+    dir_quads = max(1, (dir_games + 3) // 4)
+    expected_games = dir_quads * (2 if cfg.bidirectional else 1) * 4
+    n_waves = max(1, (expected_games + cohort_b * n_cohorts - 1) // (cohort_b * n_cohorts))
+    auto_max_ticks = max(16384, n_cohorts * n_waves * 4096)
+    req_max_ticks = int(cfg.max_ticks)
+    if req_max_ticks == 0:
+        eff_max_ticks = auto_max_ticks
+    elif req_max_ticks >= 16384:
+        eff_max_ticks = max(req_max_ticks, auto_max_ticks)
+    else:
+        eff_max_ticks = req_max_ticks
 
     # Enable lossless bit-packed Mortal observations and compact Epsilon rel_attr + 2-way split.
     eval_pool_any: Any = eval_pool
@@ -2402,6 +2524,10 @@ def evaluate_ext_tpu(
         eval_pool_any.packed_mortal = True
     if opp_type == "epsilon760" and hasattr(eval_pool_any, "epsilon_rel_attr"):
         eval_pool_any.epsilon_rel_attr = True
+    if opp_type == "epsilon760" and hasattr(eval_pool_any, "epsilon_2d_pack"):
+        eval_pool_any.epsilon_2d_pack = bool(
+            isinstance(opp_adapter, _OpponentAdapter) and opp_adapter.use_pallas
+        )
     use_packed_mortal = opp_type == "mortal0308" and bool(
         getattr(eval_pool_any, "packed_mortal", False)
     )
@@ -2806,7 +2932,7 @@ def evaluate_ext_tpu(
                     or (host_future[1] is not None)
                     or (mortal_handle[0] is not None)
                     or (mortal_handle[1] is not None)
-                ) and ticks < cfg.max_ticks:
+                ) and ticks < eff_max_ticks:
                     if xprof_dir and (not xprof_active) and ticks == xprof_start:
                         Path(xprof_dir).mkdir(parents=True, exist_ok=True)
                         jax.profiler.start_trace(xprof_dir)
@@ -2980,7 +3106,7 @@ def evaluate_ext_tpu(
 
                     cur = other
         else:
-            while (not cohort_done[0]) and ticks < cfg.max_ticks:
+            while (not cohort_done[0]) and ticks < eff_max_ticks:
                 if xprof_dir and (not xprof_active) and ticks == xprof_start:
                     Path(xprof_dir).mkdir(parents=True, exist_ok=True)
                     jax.profiler.start_trace(xprof_dir)
@@ -3021,6 +3147,26 @@ def evaluate_ext_tpu(
     cc_1v3 = EvalCombatCounts.from_array(harvest.get("combat_1v3"))
     cc_3v1 = EvalCombatCounts.from_array(harvest.get("combat_3v1"))
     games_timed_out = int(harvest.get("games_timed_out", 0))
+    n_q1 = int(q1_p.shape[0])
+    n_q3 = int(q3_p.shape[0]) if cfg.bidirectional else 0
+    quad_games_completed = (n_q1 + n_q3) * 4
+    games_finished_raw = (
+        int(harvest["games_finished"]) if "games_finished" in harvest else quad_games_completed
+    )
+    incomplete_cohorts = [i for i, done in enumerate(cohort_done) if not done]
+    if (
+        incomplete_cohorts
+        or games_timed_out > 0
+        or games_finished_raw != expected_games
+        or quad_games_completed != expected_games
+    ):
+        raise RuntimeError(
+            f"evaluate_ext_tpu incomplete/truncated eval after {ticks}/{eff_max_ticks} ticks: "
+            f"incomplete_cohorts={incomplete_cohorts}, "
+            f"games_finished={games_finished_raw}/{expected_games}, "
+            f"quad_games_completed={quad_games_completed}/{expected_games}, "
+            f"games_timed_out={games_timed_out}"
+        )
 
     summary = build_eval_json_summary(
         cfg,

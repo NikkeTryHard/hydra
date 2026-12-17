@@ -212,14 +212,68 @@ def expected_v71_safetensors_specs(cfg: Hydra711Config) -> dict[str, tuple[int, 
     return specs
 
 
+def _validate_v71_config(cfg: Hydra711Config, path: Path) -> Hydra711Config:
+    if cfg.width <= 0 or cfg.depth <= 0 or cfg.heads <= 0 or cfg.width % cfg.heads != 0:
+        raise ValueError(
+            f"Invalid Hydra 7.1.1 architecture dimensions in {path}: "
+            f"width={cfg.width}, depth={cfg.depth}, heads={cfg.heads}"
+        )
+    if cfg.ff <= 0:
+        raise ValueError(f"Invalid Hydra 7.1.1 ff={cfg.ff} in {path}")
+    if cfg.token_width != V71_TOKEN_WIDTH:
+        raise ValueError(
+            f"Unsupported Hydra 7.1.1 token_width={cfg.token_width} in {path} "
+            f"(expected {V71_TOKEN_WIDTH})"
+        )
+    if (
+        cfg.num_actions <= 0
+        or cfg.critic_classes <= 0
+        or cfg.pma_seeds <= 0
+        or cfg.hl_gauss_bins <= 0
+        or cfg.belief_rank <= 0
+        or cfg.b3_outcome_classes <= 0
+    ):
+        raise ValueError(f"Invalid non-positive Hydra 7.1.1 head dimensions in {path}: {cfg}")
+    if not math.isfinite(cfg.logit_softcap) or cfg.logit_softcap < 0.0:
+        raise ValueError(
+            f"Invalid Hydra 7.1.1 logit_softcap={cfg.logit_softcap!r} in {path} (must be >= 0)"
+        )
+    if not math.isfinite(cfg.rms_eps) or cfg.rms_eps <= 0.0:
+        raise ValueError(f"Invalid Hydra 7.1.1 rms_eps={cfg.rms_eps!r} in {path} (must be > 0)")
+    return cfg
+
+
 def _parse_v71_metadata_config(path: Path) -> Hydra711Config:
     with st_safe_open(str(path), framework="numpy") as f:
         meta = f.metadata() or {}
+    fmt = meta.get("format")
+    if fmt is not None and str(fmt).strip() != "hydra3.policy.v71":
+        raise ValueError(
+            f"Unexpected Hydra 7.1.1 safetensors format={fmt!r} in {path} "
+            "(expected 'hydra3.policy.v71')"
+        )
+    arch_ver = meta.get("arch_version")
+    if arch_ver is not None and str(arch_ver).strip() != "v7.1":
+        raise ValueError(
+            f"Unexpected Hydra 7.1.1 arch_version={arch_ver!r} in {path} (expected 'v7.1')"
+        )
+    for wire_key in ("wire_version", "wire"):
+        wire_val = meta.get(wire_key)
+        if wire_val is not None and str(wire_val).strip() != "4":
+            raise ValueError(
+                f"Unexpected Hydra 7.1.1 {wire_key}={wire_val!r} in {path} (expected '4')"
+            )
     raw_cfg = meta.get("config")
     if not raw_cfg:
         return Hydra711Config()
     d = json.loads(raw_cfg)
-    return Hydra711Config(
+    if not isinstance(d, dict):
+        raise TypeError(f"Hydra 7.1.1 safetensors metadata 'config' must be a JSON object: {path}")
+    if bool(d.get("is_priv_critic", False)):
+        raise ValueError(
+            f"Hydra 7.1.1 checkpoint {path} has is_priv_critic=true and cannot run as a policy"
+        )
+    cfg = Hydra711Config(
         width=int(d.get("width", 512)),
         depth=int(d.get("depth", 8)),
         heads=int(d.get("heads", 8)),
@@ -235,6 +289,17 @@ def _parse_v71_metadata_config(path: Path) -> Hydra711Config:
         rms_eps=float(d.get("rms_eps", V71_RMS_EPS)),
         enable_belief_heads=bool(d.get("enable_belief_heads", True)),
     )
+    return _validate_v71_config(cfg, path)
+
+
+def load_hydra711_config(path: str | Path) -> Hydra711Config:
+    """Parse and validate `Hydra711Config` from a Hydra 7.1.1 safetensors checkpoint header."""
+    if str(path) == "__synthetic__":
+        return Hydra711Config()
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Hydra 7.1.1 checkpoint not found: {p}")
+    return _parse_v71_metadata_config(p)
 
 
 def pack_hydra711_params(
@@ -329,22 +394,23 @@ def init_synthetic_hydra711_params(
     return pack_hydra711_params(params, precision, device=device)
 
 
-def load_hydra711_params(
+def load_hydra711_params_and_config(
     path: str | Path,
     *,
     precision: str = "fp32",
     verify_all_tensors: bool = True,
     device: jax.Device | None = None,
-) -> Hydra711Params:
-    """Load Hydra 7.1.1 safetensors checkpoint into stacked `[depth, ...]` JAX arrays.
+) -> tuple[Hydra711Params, Hydra711Config]:
+    """Load Hydra 7.1.1 safetensors checkpoint and its validated metadata `Hydra711Config`.
 
-    Validates all 130 tensors in the checkpoint (exact key inventory, shapes, float32 dtype,
-    and finiteness) when `verify_all_tensors=True`, then packs the 104 policy tensors into
-    the 27-leaf `Hydra711Params` PyTree ready for `<3s` `jax.lax.scan` compilation.
+    Validates all non-optimizer model tensors in the checkpoint (exact key inventory ignoring
+    `opt.*` optimizer tensors, shapes, float32 dtype, and finiteness) when `verify_all_tensors=True`,
+    then packs the 104 policy tensors into the 27-leaf `Hydra711Params` PyTree.
     """
     p = Path(path)
     if str(path) == "__synthetic__":
-        return init_synthetic_hydra711_params(precision=precision, device=device)
+        cfg = Hydra711Config()
+        return init_synthetic_hydra711_params(cfg, precision=precision, device=device), cfg
     if not p.is_file():
         raise FileNotFoundError(f"Hydra 7.1.1 checkpoint not found: {p}")
 
@@ -354,7 +420,7 @@ def load_hydra711_params(
     if verify_all_tensors:
         specs = expected_v71_safetensors_specs(cfg)
         missing = [k for k in specs if k not in raw]
-        extra = [k for k in raw if k not in specs]
+        extra = [k for k in raw if k not in specs and not k.startswith("opt.")]
         if missing or extra:
             raise KeyError(
                 f"Hydra 7.1.1 safetensors key mismatch for {p}: "
@@ -414,7 +480,24 @@ def load_hydra711_params(
         score1_b=_get("score.net.1.bias"),
         score3_w=_get("score.net.3.weight").reshape(-1),
     )
-    return pack_hydra711_params(params, precision, device=device)
+    return pack_hydra711_params(params, precision, device=device), cfg
+
+
+def load_hydra711_params(
+    path: str | Path,
+    *,
+    precision: str = "fp32",
+    verify_all_tensors: bool = True,
+    device: jax.Device | None = None,
+) -> Hydra711Params:
+    """Load Hydra 7.1.1 safetensors checkpoint into stacked `[depth, ...]` JAX arrays."""
+    params, _ = load_hydra711_params_and_config(
+        path,
+        precision=precision,
+        verify_all_tensors=verify_all_tensors,
+        device=device,
+    )
+    return params
 
 
 def _normalize_precision(precision: str) -> str:
@@ -505,10 +588,15 @@ def _attnres_rmsnorm_list(
         return _rmsnorm(sources[0], norm_gamma, rms_eps)
     v_stack = jnp.stack(sources, axis=0).astype(jnp.float32)  # [S_cur, B, T, W]
     rstd_stack = jnp.stack(rstds, axis=0)  # [S_cur, B, T]
-    qdot = jnp.einsum("w,sbtw->sbt", query.astype(jnp.float32), v_stack)
+    qdot = jnp.einsum(
+        "w,sbtw->sbt",
+        query.astype(jnp.float32),
+        v_stack,
+        precision=lax.Precision.HIGHEST,
+    )
     scores = (qdot * rstd_stack) * jnp.float32(inv_sqrt_w)
     alpha = jax.nn.softmax(scores, axis=0)
-    h_mix = jnp.einsum("sbt,sbtw->btw", alpha, v_stack)
+    h_mix = jnp.einsum("sbt,sbtw->btw", alpha, v_stack, precision=lax.Precision.HIGHEST)
     return _rmsnorm(h_mix, norm_gamma, rms_eps)
 
 
@@ -524,12 +612,17 @@ def _attnres_rmsnorm(
     s_max = v_bank.shape[0]
     v_f32 = v_bank.astype(jnp.float32)
     rstd = lax.rsqrt(jnp.mean(v_f32 * v_f32, axis=-1) + jnp.float32(rms_eps))  # [S_max, B, T]
-    qdot = jnp.einsum("w,sbtw->sbt", query.astype(jnp.float32), v_f32)  # [S_max, B, T]
+    qdot = jnp.einsum(
+        "w,sbtw->sbt",
+        query.astype(jnp.float32),
+        v_f32,
+        precision=lax.Precision.HIGHEST,
+    )  # [S_max, B, T]
     scores = (qdot * rstd) * jnp.float32(inv_sqrt_w)
     valid = jnp.arange(s_max, dtype=jnp.int32) <= jnp.asarray(s_idx, dtype=jnp.int32)
     scores = jnp.where(valid[:, None, None], scores, jnp.float32(-1.0e30))
     alpha = jax.nn.softmax(scores, axis=0)
-    h_mix = jnp.einsum("sbt,sbtw->btw", alpha, v_f32)
+    h_mix = jnp.einsum("sbt,sbtw->btw", alpha, v_f32, precision=lax.Precision.HIGHEST)
     return _rmsnorm(h_mix, norm_gamma, rms_eps)
 
 
@@ -661,9 +754,12 @@ def _score_candidates_factored(
     tiles_dw1 = _linear(tiles, dw1, None, prec)  # [B, 34, W]
 
     w_edit_stack = jnp.stack(edit_ws, axis=2)  # [B, K, 5, 4]
-    w_edit_170 = jnp.einsum("bkmi,bkif->bkfm", w_edit_stack, oh_rem).reshape(
-        tiles.shape[0], cands_i32.shape[1], 5 * V71_TILE_FACES
-    )  # [B, K, 170]
+    w_edit_170 = jnp.einsum(
+        "bkmi,bkif->bkfm",
+        w_edit_stack,
+        oh_rem,
+        precision=lax.Precision.HIGHEST,
+    ).reshape(tiles.shape[0], cands_i32.shape[1], 5 * V71_TILE_FACES)  # [B, K, 170]
     edit0_tiles = _bmm_nn(w_edit_170, tiles_ew_170, prec)
     h_self_ew5 = _linear(h_self, ew5, None, prec)  # [B, W]
     flags_ew5 = _linear(flags_14, ew5[:, :V71_SCALAR_FLAG_COUNT], None, prec)  # [B, K, W]
@@ -704,7 +800,15 @@ def _score_candidates_factored(
         _linear(score_n0, params.score1_w, params.score1_b, prec), approximate=False
     )
     h1_rstd = lax.rsqrt(jnp.mean(score_h1 * score_h1, axis=-1) + jnp.float32(rms_eps))
-    z_raw = jnp.einsum("bkw,w->bk", score_h1, params.score3_w.astype(jnp.float32)) * h1_rstd
+    z_raw = (
+        jnp.einsum(
+            "bkw,w->bk",
+            score_h1,
+            params.score3_w.astype(jnp.float32),
+            precision=lax.Precision.HIGHEST,
+        )
+        * h1_rstd
+    )
     if logit_softcap > 0.0:
         cap = jnp.float32(logit_softcap)
         return cap * jnp.tanh(z_raw / cap)
@@ -745,7 +849,9 @@ def _score_candidates_direct(
 
     b_idx4 = jnp.arange(B, dtype=jnp.int32)[:, None, None]
     rem_h = tiles[b_idx4, rem_safe]  # [B, K, 4, W]
-    e_list = [jnp.einsum("bki,bkiw->bkw", wm, rem_h) for wm in edit_ws]
+    e_list = [
+        jnp.einsum("bki,bkiw->bkw", wm, rem_h, precision=lax.Precision.HIGHEST) for wm in edit_ws
+    ]
     flags_pad = jnp.pad(flags_14, ((0, 0), (0, 0), (0, W - V71_SCALAR_FLAG_COUNT)))
     e5 = h_self[:, None, :] + flags_pad
     edit_in = jnp.concatenate([*e_list, e5], axis=-1)
@@ -759,7 +865,15 @@ def _score_candidates_direct(
         _linear(score_n0, params.score1_w, params.score1_b, prec), approximate=False
     )
     h1_rstd = lax.rsqrt(jnp.mean(score_h1 * score_h1, axis=-1) + jnp.float32(rms_eps))
-    z_raw = jnp.einsum("bkw,w->bk", score_h1, params.score3_w.astype(jnp.float32)) * h1_rstd
+    z_raw = (
+        jnp.einsum(
+            "bkw,w->bk",
+            score_h1,
+            params.score3_w.astype(jnp.float32),
+            precision=lax.Precision.HIGHEST,
+        )
+        * h1_rstd
+    )
     if logit_softcap > 0.0:
         cap = jnp.float32(logit_softcap)
         return cap * jnp.tanh(z_raw / cap)
@@ -916,6 +1030,10 @@ def hydra711_forward_batch(
         `(logits [B, K] float32 with -1e30 on illegal slots, best_idx [B] int32 greedy argmax)`.
     """
     prec = _normalize_precision(precision)
+    if not math.isfinite(logit_softcap) or logit_softcap < 0.0:
+        raise ValueError(f"Hydra 7.1.1 logit_softcap must be finite and >= 0, got {logit_softcap}")
+    if not math.isfinite(rms_eps) or rms_eps <= 0.0:
+        raise ValueError(f"Hydra 7.1.1 rms_eps must be finite and > 0, got {rms_eps}")
     if tokens.dtype == jnp.uint16:
         tokens_wire = lax.bitcast_convert_type(tokens, jnp.bfloat16)
         tokens_stem = tokens_wire if prec == "bf16" else tokens_wire.astype(jnp.float32)
@@ -1070,6 +1188,10 @@ def make_hydra711_jit(
 ) -> Any:
     """Build a reusable `jax.jit`-compiled Hydra 7.1.1 forward function returning `(logits, best_idx)`."""
     prec = _normalize_precision(precision)
+    if not math.isfinite(logit_softcap) or logit_softcap < 0.0:
+        raise ValueError(f"Hydra 7.1.1 logit_softcap must be finite and >= 0, got {logit_softcap}")
+    if not math.isfinite(rms_eps) or rms_eps <= 0.0:
+        raise ValueError(f"Hydra 7.1.1 rms_eps must be finite and > 0, got {rms_eps}")
 
     @jax.jit
     def _fwd(
@@ -1116,7 +1238,9 @@ __all__ = [
     "hydra711_forward_batch",
     "hydra711_forward_pallas",
     "init_synthetic_hydra711_params",
+    "load_hydra711_config",
     "load_hydra711_params",
+    "load_hydra711_params_and_config",
     "make_hydra711_jit",
     "pack_hydra711_params",
     "pack_hydra711_scorer_vmem_weights",

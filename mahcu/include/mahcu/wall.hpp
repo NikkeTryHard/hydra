@@ -97,7 +97,7 @@ MAHCU_HD MAHCU_INLINE int peek_seat_draw_ix(
     const u8* seat_cnt4,
     int dealer,
     int draw_p,
-    int last_deck_ix = kDeadWallTiles
+    int last_deck_ix
 ) noexcept {
     const int lo = (last_deck_ix > kDeadWallTiles) ? last_deck_ix : kDeadWallTiles;
     const int rel = (draw_p - dealer) & 3;

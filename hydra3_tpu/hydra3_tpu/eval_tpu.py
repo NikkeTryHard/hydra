@@ -1166,9 +1166,15 @@ def evaluate_h2h_tpu(
     if use_compute_aivat_kw:
         step_extra_kw["compute_aivat"] = bool(enable_aivat)
 
-    hero_calls = hero_call_opps = hero_riichis = hero_riichi_opps = hero_wins = hero_win_opps = 0
+    hero_calls_dir = [0, 0]
+    hero_call_opps_dir = [0, 0]
+    hero_riichis_dir = [0, 0]
+    hero_riichi_opps_dir = [0, 0]
+    hero_wins_dir = [0, 0]
+    hero_win_opps_dir = [0, 0]
+    hero_fuuro_kyokus_dir = [0, 0]
+    hero_seat_kyokus_dir = [0, 0]
     total_kyokus = 0
-    hero_seat_kyokus = 0
     full_part_steps = 0
     tail_compact_steps = 0
     tail_overflow_steps = 0
@@ -1400,6 +1406,7 @@ def evaluate_h2h_tpu(
     slot_job: list[tuple[int, int] | None] = [None] * n_slots
     slot_ranks: list[np.ndarray] = [np.full((B, 4), -1, dtype=np.int32) for _ in range(n_slots)]
     slot_done: list[np.ndarray] = [np.zeros((B,), dtype=np.bool_) for _ in range(n_slots)]
+    slot_seat_open: list[np.ndarray] = [np.zeros((B, 4), dtype=np.bool_) for _ in range(n_slots)]
     slot_steps: list[int] = [0] * n_slots
     slot_ready_in: list[tuple[str, Any, Any, tuple[jax.Array, ...], np.ndarray, Any] | None] = [
         None
@@ -1451,6 +1458,7 @@ def evaluate_h2h_tpu(
         slot_job[s] = nxt
         slot_ranks[s] = np.full((B, 4), -1, dtype=np.int32)
         slot_done[s] = np.zeros((B,), dtype=np.bool_)
+        slot_seat_open[s].fill(False)
         slot_n_alive[s] = B
         slot_steps[s] = 0
         slot_ready_in[s] = _prep_step_inputs(s, c, direction, slot_done[s])
@@ -1487,8 +1495,7 @@ def evaluate_h2h_tpu(
             slot_ready_in[s] = None
 
     def _finish_step_slot(s: int) -> None:
-        nonlocal hero_call_opps, hero_calls, hero_riichi_opps, hero_riichis
-        nonlocal hero_win_opps, hero_wins, total_kyokus, hero_seat_kyokus
+        nonlocal total_kyokus
         pend = slot_pending[s]
         if pend is None:
             return
@@ -1567,28 +1574,65 @@ def evaluate_h2h_tpu(
             pool.step_and_encode(c, acts, False, False)
         vn = _get_views(c)
 
-        # Accumulate hero combat style stats ONLY on active hero lanes (0 dead-lane boolean masks!)
+        # Accumulate hero combat style stats ONLY on active hero lanes (separated by 1v3 vs 3v1!)
         if hero_gids_fast is not None:
             if hero_gids_fast.size > 0:
-                hero_call_opps += int(vn["step_call_opp"][hero_gids_fast].sum())
-                hero_calls += int(vn["step_call_chosen"][hero_gids_fast].sum())
-                hero_riichi_opps += int(vn["step_riichi_opp"][hero_gids_fast].sum())
-                hero_riichis += int(vn["step_riichi_ch"][hero_gids_fast].sum())
-                hero_win_opps += int(vn["step_win_legal"][hero_gids_fast].sum())
-                hero_wins += int(vn["step_win_chosen"][hero_gids_fast].sum())
+                hero_call_opps_dir[direction] += int(vn["step_call_opp"][hero_gids_fast].sum())
+                hero_calls_dir[direction] += int(vn["step_call_chosen"][hero_gids_fast].sum())
+                hero_riichi_opps_dir[direction] += int(vn["step_riichi_opp"][hero_gids_fast].sum())
+                hero_riichis_dir[direction] += int(vn["step_riichi_ch"][hero_gids_fast].sum())
+                hero_win_opps_dir[direction] += int(vn["step_win_legal"][hero_gids_fast].sum())
+                hero_wins_dir[direction] += int(vn["step_win_chosen"][hero_gids_fast].sum())
         else:
             assert alive is not None
             h_alive = alive & is_hero
             if np.any(h_alive):
-                hero_call_opps += int(np.sum(vn["step_call_opp"][h_alive]))
-                hero_calls += int(np.sum(vn["step_call_chosen"][h_alive]))
-                hero_riichi_opps += int(np.sum(vn["step_riichi_opp"][h_alive]))
-                hero_riichis += int(np.sum(vn["step_riichi_ch"][h_alive]))
-                hero_win_opps += int(np.sum(vn["step_win_legal"][h_alive]))
-                hero_wins += int(np.sum(vn["step_win_chosen"][h_alive]))
-        alive_kd = int(vn["kyoku_done"][~done_mask].sum())
-        total_kyokus += alive_kd
-        hero_seat_kyokus += (1 if direction == 0 else 3) * alive_kd
+                hero_call_opps_dir[direction] += int(np.sum(vn["step_call_opp"][h_alive]))
+                hero_calls_dir[direction] += int(np.sum(vn["step_call_chosen"][h_alive]))
+                hero_riichi_opps_dir[direction] += int(np.sum(vn["step_riichi_opp"][h_alive]))
+                hero_riichis_dir[direction] += int(np.sum(vn["step_riichi_ch"][h_alive]))
+                hero_win_opps_dir[direction] += int(np.sum(vn["step_win_legal"][h_alive]))
+                hero_wins_dir[direction] += int(np.sum(vn["step_win_chosen"][h_alive]))
+
+        # Track open-hand (!is_concealed) state per seat and count fuuro kyokus at kyoku end
+        # (matches ext_eval_pool_tpu.hpp:394-397 instead of summing raw call actions).
+        active_lanes = ~done_mask
+        open_mask_arr = vn.get("kyoku_open_mask")
+        if open_mask_arr is None:
+            called_idx = np.flatnonzero(active_lanes & (vn["step_call_chosen"] > 0))
+            if called_idx.size > 0:
+                prev_seats = vn.get("prev_actor_seat")
+                if prev_seats is not None:
+                    slot_seat_open[s][called_idx, prev_seats[called_idx] & 3] = True
+                else:
+                    slot_seat_open[s][called_idx, v["actor_seat"][called_idx] & 3] = True
+
+        kd_idx = np.flatnonzero(active_lanes & (vn["kyoku_done"] > 0))
+        alive_kd = int(kd_idx.size)
+        if alive_kd > 0:
+            total_kyokus += alive_kd
+            k_seats = seat_rot[kd_idx]
+            if open_mask_arr is not None:
+                km = open_mask_arr[kd_idx]
+                if direction == 0:
+                    hero_fuuro_kyokus_dir[0] += int(((km >> k_seats) & 1).sum())
+                    hero_seat_kyokus_dir[0] += alive_kd
+                else:
+                    all_open = (km & 1) + ((km >> 1) & 1) + ((km >> 2) & 1) + ((km >> 3) & 1)
+                    opp_open = (km >> k_seats) & 1
+                    hero_fuuro_kyokus_dir[1] += int((all_open - opp_open).sum())
+                    hero_seat_kyokus_dir[1] += 3 * alive_kd
+            else:
+                so = slot_seat_open[s]
+                if direction == 0:
+                    hero_fuuro_kyokus_dir[0] += int(so[kd_idx, k_seats].sum())
+                    hero_seat_kyokus_dir[0] += alive_kd
+                else:
+                    all_open = so[kd_idx].sum(axis=1)
+                    opp_open = so[kd_idx, k_seats].astype(np.int32)
+                    hero_fuuro_kyokus_dir[1] += int((all_open - opp_open).sum())
+                    hero_seat_kyokus_dir[1] += 3 * alive_kd
+                so[kd_idx, :] = False
 
         td = vn["term_done"]
         if td.any():
@@ -1774,6 +1818,28 @@ def evaluate_h2h_tpu(
     wall_s = time.perf_counter() - t0
     total_games = actual_quads * 4 * 2
 
+    hero_kyokus_1v3 = int(hero_seat_kyokus_dir[0])
+    hero_kyokus_3v1 = int(hero_seat_kyokus_dir[1])
+    hero_seat_kyokus = hero_kyokus_1v3 + hero_kyokus_3v1
+    hero_fuuro_all = int(hero_fuuro_kyokus_dir[0] + hero_fuuro_kyokus_dir[1])
+    hero_calls_all = int(hero_calls_dir[0] + hero_calls_dir[1])
+    hero_call_opps_all = int(hero_call_opps_dir[0] + hero_call_opps_dir[1])
+    hero_riichis_all = int(hero_riichis_dir[0] + hero_riichis_dir[1])
+    hero_riichi_opps_all = int(hero_riichi_opps_dir[0] + hero_riichi_opps_dir[1])
+    hero_wins_all = int(hero_wins_dir[0] + hero_wins_dir[1])
+    hero_win_opps_all = int(hero_win_opps_dir[0] + hero_win_opps_dir[1])
+
+    call_rate_1v3 = float(hero_fuuro_kyokus_dir[0]) / float(max(hero_kyokus_1v3, 1))
+    call_rate_3v1 = float(hero_fuuro_kyokus_dir[1]) / float(max(hero_kyokus_3v1, 1))
+    call_rate_all = float(hero_fuuro_all) / float(max(hero_seat_kyokus, 1))
+    riichi_rate_1v3 = float(hero_riichis_dir[0]) / float(max(hero_kyokus_1v3, 1))
+    riichi_rate_3v1 = float(hero_riichis_dir[1]) / float(max(hero_kyokus_3v1, 1))
+    riichi_rate_all = float(hero_riichis_all) / float(max(hero_seat_kyokus, 1))
+    call_opp_rate_1v3 = float(hero_calls_dir[0]) / float(max(hero_call_opps_dir[0], 1))
+    call_opp_rate_3v1 = float(hero_calls_dir[1]) / float(max(hero_call_opps_dir[1], 1))
+    riichi_opp_rate_1v3 = float(hero_riichis_dir[0]) / float(max(hero_riichi_opps_dir[0], 1))
+    riichi_opp_rate_3v1 = float(hero_riichis_dir[1]) / float(max(hero_riichi_opps_dir[1], 1))
+
     return {
         "eval_seed": int(eval_seed),
         "indep_dir_seeds": bool(indep_dir_seeds),
@@ -1804,6 +1870,11 @@ def evaluate_h2h_tpu(
             "arena_pl_raw": pl1_m / 120.0,
             "arena_pl_raw_se": pl1_se / 120.0,
             "rank_rates": [float(p1_mean[r]) for r in range(4)],
+            "hero_kyokus": hero_kyokus_1v3,
+            "call_rate": call_rate_1v3,
+            "riichi_rate": riichi_rate_1v3,
+            "call_opp_rate": call_opp_rate_1v3,
+            "riichi_opp_rate": riichi_opp_rate_1v3,
         },
         "dir_3v1_opp": {
             "games": int(nq3 * 4),
@@ -1811,6 +1882,11 @@ def evaluate_h2h_tpu(
             "arena_pl_raw": pl3_m / 120.0,
             "arena_pl_raw_se": pl3_se / 120.0,
             "rank_rates": [float(p3_mean[r]) for r in range(4)],
+            "hero_kyokus": hero_kyokus_3v1,
+            "hero_call_rate": call_rate_3v1,
+            "hero_riichi_rate": riichi_rate_3v1,
+            "hero_call_opp_rate": call_opp_rate_3v1,
+            "hero_riichi_opp_rate": riichi_opp_rate_3v1,
         },
         "pt_7d": pt7_m,
         "pt_7d_se": pt7_se,
@@ -1832,12 +1908,20 @@ def evaluate_h2h_tpu(
         "mean_rank_p05": mr_p05,
         "mean_rank_p95": mr_p95,
         "rank_rates": [float(rank_rates_net[r]) for r in range(4)],
-        "call_rate": float(hero_calls) / float(max(hero_seat_kyokus, 1)),
-        "riichi_rate": float(hero_riichis) / float(max(hero_seat_kyokus, 1)),
-        "call_opp_rate": float(hero_calls) / float(max(hero_call_opps, 1)),
-        "riichi_opp_rate": float(hero_riichis) / float(max(hero_riichi_opps, 1)),
-        "win_take_ratio": float(hero_wins) / float(max(hero_win_opps, 1)),
+        "call_rate": call_rate_1v3 if hero_kyokus_1v3 > 0 else call_rate_all,
+        "riichi_rate": riichi_rate_1v3 if hero_kyokus_1v3 > 0 else riichi_rate_all,
+        "call_rate_1v3": call_rate_1v3,
+        "call_rate_3v1": call_rate_3v1,
+        "call_rate_all": call_rate_all,
+        "riichi_rate_1v3": riichi_rate_1v3,
+        "riichi_rate_3v1": riichi_rate_3v1,
+        "riichi_rate_all": riichi_rate_all,
+        "call_opp_rate": float(hero_calls_all) / float(max(hero_call_opps_all, 1)),
+        "riichi_opp_rate": float(hero_riichis_all) / float(max(hero_riichi_opps_all, 1)),
+        "win_take_ratio": float(hero_wins_all) / float(max(hero_win_opps_all, 1)),
         "hero_kyokus": int(hero_seat_kyokus),
+        "hero_kyokus_1v3": hero_kyokus_1v3,
+        "hero_kyokus_3v1": hero_kyokus_3v1,
         "full_partition_steps": int(full_part_steps),
         "tail_compact_steps": int(tail_compact_steps),
         "tail_overflow_steps": int(tail_overflow_steps),

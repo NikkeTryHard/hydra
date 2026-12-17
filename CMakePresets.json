@@ -38,7 +38,7 @@
       "binaryDir": "${sourceDir}/build/hydra3",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "HYDRA3_CUDA_ARCHS": "120",
+        "HYDRA3_CUDA_ARCHS": "120a",
         "MAHCU_THIN_LTO": "ON",
         "MAHCU_NATIVE": "ON"
       }
@@ -95,11 +95,12 @@
     {
       "name": "dev-fast",
       "inherits": "base",
-      "displayName": "Hydra3 single-arch sm_120a SASS-only local dev/test build (Release)",
+      "displayName": "Hydra3 single-arch sm_120a SASS-only local dev/test build (Release + Ofast-compile=min)",
       "binaryDir": "${sourceDir}/build/hydra3-fast",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "HYDRA3_CUDA_ARCHS": "120a",
+        "HYDRA3_CUDA_FAST_COMPILE": "min",
         "HYDRA3_CUDA_LINEINFO": "ON",
         "MAHCU_CUDA_LINEINFO": "ON",
         "MAHCU_THIN_LTO": "OFF",
@@ -109,13 +110,13 @@
     {
       "name": "san-memcheck",
       "inherits": "base",
-      "displayName": "Hydra3 CUDA 13.5 -fdevice-sanitize=memcheck (cuCatch fast memcheck, sm_120a SASS-only)",
+      "displayName": "Hydra3 CUDA 13.5 -fdevice-sanitize=memcheck (cuCatch fast memcheck, sm_120a SASS-only + -Xptxas=-O1)",
       "binaryDir": "${sourceDir}/build/hydra3-san-memcheck",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "HYDRA3_CUDA_ARCHS": "120a",
         "HYDRA3_CUDA_LINEINFO": "ON",
-        "MAHCU_CUDA_LINEINFO": "ON",
+        "MAHCU_CUDA_LINEINFO": "OFF",
         "HYDRA3_DEVICE_SANITIZE_MEMCHECK": "ON",
         "MAHCU_THIN_LTO": "OFF",
         "MAHCU_NATIVE": "ON"

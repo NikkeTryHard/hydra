@@ -1696,6 +1696,8 @@ struct CohortBuffers {
     AlignedSlab<i32> prev_actor_seat;  // [B] seat that took the action just stepped
     AlignedSlab<u8> term_done;  // [B] 1 if hanchan ended on step
     AlignedSlab<u8> kyoku_done;  // [B] 1 if kyoku ended on step
+    AlignedSlab<u8>
+        kyoku_open_mask;  // [B] 4-bit mask (1<<p) of !is_hand_concealed[p] on kyoku_done
     AlignedSlab<i8> term_rank4;  // [B, 4] final placement 0..3 per abs seat when term_done=1
     AlignedSlab<float> rewards4;  // [B, 4] terminal placement utility (arena PL) per abs seat
     AlignedSlab<float>
@@ -1866,6 +1868,7 @@ struct CohortBuffers {
         prev_actor_seat.allocate(bu);
         term_done.allocate(static_cast<std::size_t>(b));
         kyoku_done.allocate(static_cast<std::size_t>(b));
+        kyoku_open_mask.allocate(static_cast<std::size_t>(b));
         term_rank4.allocate(static_cast<std::size_t>(b) * 4U);
         rewards4.allocate(static_cast<std::size_t>(b) * 4U);
         ds4_pts.allocate(static_cast<std::size_t>(b) * 4U);
@@ -2108,6 +2111,7 @@ public:
                 bf.prev_actor_seat.ptr[g] = static_cast<i32>(st[g].current_player);
                 bf.term_done.ptr[g] = 0U;
                 bf.kyoku_done.ptr[g] = 0U;
+                bf.kyoku_open_mask.ptr[g] = 0U;
                 bf.is_terminated.ptr[g] = 0U;
                 bf.dead_cleared.ptr[g] = 0U;
                 bf.fork_frozen.ptr[g] = 0U;
@@ -2178,6 +2182,7 @@ public:
                 bf.prev_actor_seat.ptr[g] = static_cast<i32>(st[g].current_player);
                 bf.term_done.ptr[g] = 0U;
                 bf.kyoku_done.ptr[g] = 0U;
+                bf.kyoku_open_mask.ptr[g] = 0U;
                 bf.is_terminated.ptr[g] = 0U;
                 bf.dead_cleared.ptr[g] = 0U;
                 bf.fork_frozen.ptr[g] = 0U;
@@ -2256,6 +2261,7 @@ public:
                     }
                     bf.term_done.ptr[g] = 0U;
                     bf.kyoku_done.ptr[g] = 0U;
+                    bf.kyoku_open_mask.ptr[g] = 0U;
                     bf.is_terminated.ptr[g] = 1U;
                     bf.step_call_opp.ptr[g] = 0U;
                     bf.step_call_chosen.ptr[g] = 0U;
@@ -2283,6 +2289,7 @@ public:
                     }
                     bf.term_done.ptr[g] = 0U;
                     bf.kyoku_done.ptr[g] = 0U;
+                    bf.kyoku_open_mask.ptr[g] = 0U;
                     bf.step_call_opp.ptr[g] = 0U;
                     bf.step_call_chosen.ptr[g] = 0U;
                     bf.step_riichi_opp.ptr[g] = 0U;
@@ -2311,8 +2318,13 @@ public:
                 const int pre_honba = static_cast<int>(s.round.honba);
                 const int pre_live_wall = vr2_detail::compute_live_wall(s);
                 int pre_scores[4];
+                u8 pre_open_mask = 0U;
                 for (int p = 0; p < 4; ++p) {
                     pre_scores[p] = s.round.score[p];
+                    if (!s.players.is_hand_concealed[p]) {
+                        pre_open_mask =
+                            static_cast<u8>(pre_open_mask | (1U << static_cast<unsigned int>(p)));
+                    }
                 }
 
                 const int act = actions_ext[g];
@@ -2357,6 +2369,7 @@ public:
                 bf.prev_actor_seat.ptr[g] = pre_actor;
                 bf.term_done.ptr[g] = td ? 1U : 0U;
                 bf.kyoku_done.ptr[g] = kd ? 1U : 0U;
+                bf.kyoku_open_mask.ptr[g] = kd ? pre_open_mask : 0U;
 
                 loc_stats[0] += has_call;
                 loc_stats[1] += c_ch;
@@ -2623,6 +2636,8 @@ public:
                 bf.term_done.ptr[d1] = 0U;
                 bf.kyoku_done.ptr[d0] = 0U;
                 bf.kyoku_done.ptr[d1] = 0U;
+                bf.kyoku_open_mask.ptr[d0] = 0U;
+                bf.kyoku_open_mask.ptr[d1] = 0U;
                 if (enable_aivat_vr2_) {
                     reset_aivat_lane(dst_cohort, d0);
                     reset_aivat_lane(dst_cohort, d1);
@@ -2641,6 +2656,7 @@ public:
             bf.win_opp_u8.ptr[g] = 0U;
             bf.term_done.ptr[g] = 0U;
             bf.kyoku_done.ptr[g] = 0U;
+            bf.kyoku_open_mask.ptr[g] = 0U;
             bf.step_call_opp.ptr[g] = 0U;
             bf.step_call_chosen.ptr[g] = 0U;
             bf.step_riichi_opp.ptr[g] = 0U;
@@ -2812,6 +2828,8 @@ public:
                 bf.term_done.ptr[d1] = 0U;
                 bf.kyoku_done.ptr[d0] = 0U;
                 bf.kyoku_done.ptr[d1] = 0U;
+                bf.kyoku_open_mask.ptr[d0] = 0U;
+                bf.kyoku_open_mask.ptr[d1] = 0U;
                 if (enable_aivat_vr2_) {
                     reset_aivat_lane(dst_cohort, d0);
                     reset_aivat_lane(dst_cohort, d1);
@@ -2829,6 +2847,7 @@ public:
             bf.win_opp_u8.ptr[g] = 0U;
             bf.term_done.ptr[g] = 0U;
             bf.kyoku_done.ptr[g] = 0U;
+            bf.kyoku_open_mask.ptr[g] = 0U;
             bf.step_call_opp.ptr[g] = 0U;
             bf.step_call_chosen.ptr[g] = 0U;
             bf.step_riichi_opp.ptr[g] = 0U;
@@ -2935,6 +2954,7 @@ public:
                     bf.fork_frozen.ptr[lane] = 0U;
                     bf.term_done.ptr[lane] = 0U;
                     bf.kyoku_done.ptr[lane] = 0U;
+                    bf.kyoku_open_mask.ptr[lane] = 0U;
                     bf.step_call_opp.ptr[lane] = 0U;
                     bf.step_call_chosen.ptr[lane] = 0U;
                     bf.step_riichi_opp.ptr[lane] = 0U;
@@ -2970,6 +2990,7 @@ public:
             bf.win_opp_u8.ptr[g] = 0U;
             bf.term_done.ptr[g] = 0U;
             bf.kyoku_done.ptr[g] = 0U;
+            bf.kyoku_open_mask.ptr[g] = 0U;
             bf.step_call_opp.ptr[g] = 0U;
             bf.step_call_chosen.ptr[g] = 0U;
             bf.step_riichi_opp.ptr[g] = 0U;
@@ -3826,16 +3847,14 @@ private:
         dl_g = 0U;
         if (crn_group_ == 4) {
             const int q = g / 4;
-            const int k = g & 3;
             sd_g = derive_game_seed(base_seed_, rank_, cohort, q, gg_g);
             WallRng rng = dealer_rng_init(sd_g);
             const int dealer0 = static_cast<int>(rng_below(rng, kPlayers));
-            const int dealer = (dealer0 + k) & 3;
             WallSlot slot;
             const u32 wall_key = ecfg_.crn_round_wall_key ? crn_wall_key(0, 0) : dl_g;
             prepare_next_wall(tables_, ecfg_.rules, sd_g, wall_key, slot);
             ++dl_g;
-            reset_with_dealer<false>(tables_, s, dealer, slot.round, ecfg_);
+            reset_with_dealer<false>(tables_, s, dealer0, slot.round, ecfg_);
         } else {
             sd_g = derive_game_seed(base_seed_, rank_, cohort, g, gg_g);
             reset_with_seed(tables_, s, sd_g, dl_g, ecfg_);
@@ -4174,12 +4193,16 @@ private:
             aid_bk_dst[i] = -1;
         }
         u8 has_call = 0U;
+        u8 has_meld_or_kan = 0U;
         u8 has_riichi = 0U;
         u8 has_win = 0U;
         for (int i = 0; i < lc; ++i) {
             const int knd = static_cast<int>(d_tmp[i * 16 + 1]);
             if (knd >= 4 && knd <= 6) {  // Chi=4, Pon=5, OpenKan=6
                 has_call = 1U;
+                has_meld_or_kan = 1U;
+            } else if (knd == 7 || knd == 8) {  // Ankan=7, Kakan=8
+                has_meld_or_kan = 1U;
             } else if (knd == 3) {  // RiichiDiscard=3
                 has_riichi = 1U;
             } else if (knd == 9 || knd == 10) {  // Ron=9, Tsumo=10
@@ -4190,11 +4213,11 @@ private:
         bf.riichi_opp_u8.ptr[g] = has_riichi;
         bf.win_opp_u8.ptr[g] = has_win;
 
-        // L1-hot G1-TV stratified capture weight matching tpu_buffers.py:490-515 bit-for-bit!
+        // L1-hot G1-TV stratified capture weight matching CUDA v72_rl_ops.cu:146-150 (Chi..Kakan)!
         float tv_w = 1.0F;
         if (has_riichi != 0U) {
             tv_w += 7.0F;
-        } else if (has_call != 0U) {
+        } else if (has_meld_or_kan != 0U) {
             tv_w += 5.0F;
         }
         bool opp_threat = false;

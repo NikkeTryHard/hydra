@@ -933,6 +933,13 @@ def epsilon_forward_batch(
     # Zero-copy 2D-packed T(8,128)-native fast path (0 reshapes, 0 transposes, 0 pads, 0 evicts!).
     if "eps_i32_2d" in batch:
         eps_i32_2d = jnp.asarray(batch["eps_i32_2d"], dtype=jnp.int32)
+        if use_pallas is False or (
+            use_pallas is None and (not interpret) and (not _is_tpu_target(eps_i32_2d))
+        ):
+            raise ValueError(
+                "epsilon_forward_batch: 2D-packed `eps_i32_2d` input requires Pallas "
+                "(use_pallas=True); pass an unpacked dict or flat batch when use_pallas=False"
+            )
         eps_f32_2d = jnp.asarray(batch["eps_f32_2d"], dtype=jnp.float32)
         eps_i16_2d = jnp.asarray(batch["eps_i16_2d"], dtype=jnp.int16)
         bsz = int(batch["bsz"])

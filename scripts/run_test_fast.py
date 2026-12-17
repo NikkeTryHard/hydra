@@ -14,10 +14,17 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from contextlib import suppress
 
 from _affected_tests import build_ctest_regex, find_repo_root, resolve_affected_ctests
+from _gpu_sched import CompletedJob, format_resource_hog_summary, read_cgroup_memory_peak_mb
 from _mem_guard import ensure_mem_guarded_scope
 from _mps import apply_fast_cuda_env, mps_session
+
+_COST_EMA_MAX_N = 5
 
 
 def _build_targets(build_dir: str, targets: list[str] | None, jobs: int) -> int:
@@ -58,6 +65,96 @@ def _extract_user_regex(extra: list[str]) -> tuple[list[str], str | None]:
         rest.append(tok)
         idx += 1
     return rest, user_rx
+
+
+def _extract_user_junit(extra: list[str]) -> str | None:
+    for idx, tok in enumerate(extra):
+        if tok == "--output-junit" and idx + 1 < len(extra):
+            return extra[idx + 1]
+        if tok.startswith("--output-junit="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def _read_ctest_cost_data(path: str) -> tuple[dict[str, tuple[int, float]], list[str]]:
+    """Read `CTestCostData.txt` into `(costs_by_name, tail_lines_after_sep)`."""
+    costs: dict[str, tuple[int, float]] = {}
+    tail: list[str] = []
+    if not os.path.isfile(path):
+        return costs, tail
+    in_tail = False
+    with suppress(OSError), open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.strip()
+            if line == "---":
+                in_tail = True
+                continue
+            if in_tail:
+                if line:
+                    tail.append(line)
+                continue
+            parts = line.rsplit(None, 2)
+            if len(parts) == 3:
+                with suppress(ValueError):
+                    costs[parts[0]] = (int(parts[1]), float(parts[2]))
+    return costs, tail
+
+
+def _parse_junit_durations(junit_path: str) -> list[tuple[str, float]]:
+    """Parse exact `(test_name, duration_s)` pairs from CTest 4.5.1 `--output-junit` XML."""
+    out: list[tuple[str, float]] = []
+    if not junit_path or not os.path.isfile(junit_path):
+        return out
+    try:
+        root = ET.parse(junit_path).getroot()
+    except (OSError, ET.ParseError):
+        return out
+    for tc in root.iter("testcase"):
+        name = (tc.attrib.get("name") or "").strip()
+        if not name or tc.attrib.get("status", "").lower() == "notrun":
+            continue
+        raw_t = tc.attrib.get("time", "")
+        with suppress(ValueError):
+            dt = max(0.0, float(raw_t))
+            out.append((name, dt))
+    return out
+
+
+def _update_bounded_ctest_cost_data(
+    cost_path: str,
+    prev_costs: dict[str, tuple[int, float]],
+    measured: list[tuple[str, float]],
+) -> None:
+    """Rewrite `CTestCostData.txt` with bounded-EMA costs (n <= 5), healing poisoned history."""
+    if not measured:
+        return
+    post_costs, tail = _read_ctest_cost_data(cost_path)
+    merged: dict[str, tuple[int, float]] = dict(post_costs)
+    for name, meas_dt in measured:
+        prev = prev_costs.get(name)
+        if prev is None or prev[0] > _COST_EMA_MAX_N:
+            # First observation or legacy poisoned cumulative count (e.g. n=71..307 from COST).
+            merged[name] = (1, round(meas_dt, 6))
+        else:
+            prev_n, prev_avg = prev
+            ema = 0.30 * prev_avg + 0.70 * meas_dt
+            merged[name] = (min(prev_n + 1, _COST_EMA_MAX_N), round(ema, 6))
+
+    parent = os.path.dirname(os.path.abspath(cost_path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".tmp_cost_", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for name, (cnt, avg) in merged.items():
+                f.write(f"{name} {cnt} {avg:g}\n")
+            f.write("---\n")
+            for failed_name in tail:
+                f.write(f"{failed_name}\n")
+        os.replace(tmp, cost_path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def main() -> int:
@@ -176,6 +273,21 @@ def main() -> int:
     if not any(tok == "--no-tests" or tok.startswith("--no-tests=") for tok in ctest_extra):
         ctest_extra.append("--no-tests=error")
 
+    cost_dir = os.path.join(bdir, "Testing", "Temporary")
+    cost_path = os.path.join(cost_dir, "CTestCostData.txt")
+    prev_costs, _ = _read_ctest_cost_data(cost_path)
+
+    user_junit = _extract_user_junit(ctest_extra)
+    tmp_junit: str | None = None
+    if user_junit is None:
+        os.makedirs(cost_dir, exist_ok=True)
+        fd, tmp_junit = tempfile.mkstemp(dir=cost_dir, prefix=".hydra3_junit_", suffix=".xml")
+        os.close(fd)
+        junit_path = tmp_junit
+        ctest_extra.extend(["--output-junit", junit_path])
+    else:
+        junit_path = user_junit if os.path.isabs(user_junit) else os.path.join(bdir, user_junit)
+
     # Lossless cold-start acceleration for short-lived GPU test processes:
     # skip 144-launch/192-MiB cold SM120 cuBLASLt autotune sweeps and use fast cuBLAS probes.
     apply_fast_cuda_env(os.environ)
@@ -191,8 +303,33 @@ def main() -> int:
         os.path.abspath(args.resource_spec_file),
         *ctest_extra,
     ]
-    with mps_session():
-        return subprocess.run(cmd, check=False, cwd=bdir).returncode
+    t0 = time.monotonic()
+    try:
+        with mps_session():
+            rc = subprocess.run(cmd, check=False, cwd=bdir).returncode
+        wall_s = time.monotonic() - t0
+        measured = _parse_junit_durations(junit_path)
+        if measured:
+            with suppress(OSError):
+                _update_bounded_ctest_cost_data(cost_path, prev_costs, measured)
+            if len(measured) >= 3:
+                sum_dt = sum(dt for _, dt in measured)
+                par = sum_dt / max(wall_s, 1e-6)
+                peak_ram = read_cgroup_memory_peak_mb()
+                ram_note = f"  scope_peak_ram={peak_ram:,} MiB" if peak_ram else ""
+                hdr = f"tests={len(measured)}  sum={sum_dt:.1f}s  wall={wall_s:.1f}s  par={par:.1f}x{ram_note}"
+                jobs = [CompletedJob(label=name, dt=dt) for name, dt in measured]
+                print(
+                    format_resource_hog_summary(
+                        jobs, prefix="[test-fast]", top_k=5, header_stats=hdr
+                    ),
+                    flush=True,
+                )
+        return rc
+    finally:
+        if tmp_junit is not None:
+            with suppress(OSError):
+                os.unlink(tmp_junit)
 
 
 if __name__ == "__main__":

@@ -780,6 +780,16 @@ def main() -> int:
     )
     ap.add_argument("--config-json", default="", help="Optional extra JSON config dictionary")
     ap.add_argument(
+        "--hardware-label",
+        default="",
+        help="Optional hardware/GPU label override (for remote GH200 / TPU evals logged locally)",
+    )
+    ap.add_argument(
+        "--git-sha",
+        default="",
+        help="Optional git commit SHA override (for remote evals logged locally)",
+    )
+    ap.add_argument(
         "--log-file",
         action="append",
         default=[],
@@ -795,6 +805,10 @@ def main() -> int:
         loaded.append((p, json.loads(p.read_text(encoding="utf-8"))))
 
     env_meta = _git_and_gpu_env()
+    if args.hardware_label.strip():
+        env_meta["gpu_info"] = args.hardware_label.strip()
+    if args.git_sha.strip():
+        env_meta["git_sha"] = args.git_sha.strip()
     extra_cfg: dict[str, Any] = {}
     if args.config_json:
         try:
@@ -831,12 +845,14 @@ def main() -> int:
     for idx, (p, rec) in enumerate(loaded):
         opp_tag = str(rec.get("opp_type", p.stem))
         ot_l = opp_tag.lower()
-        if "mortal" in ot_l or "mortal" in p.stem.lower():
-            canonical_opp_recs.setdefault("mortal0308", rec)
-        elif "epsilon" in ot_l or "epsilon" in p.stem.lower() or "prism" in p.stem.lower():
-            canonical_opp_recs.setdefault("epsilon760", rec)
-        elif ot_l == "v71" or "hydra711" in p.stem.lower():
-            canonical_opp_recs.setdefault("hydra711", rec)
+        stem_l = p.stem.lower()
+        if "_latest" not in stem_l and not stem_l.startswith("latest_"):
+            if "mortal" in ot_l or "mortal" in stem_l:
+                canonical_opp_recs.setdefault("mortal0308", rec)
+            elif "epsilon" in ot_l or "epsilon" in stem_l or "prism" in stem_l:
+                canonical_opp_recs.setdefault("epsilon760", rec)
+            elif ot_l == "v71" or "hydra711" in stem_l:
+                canonical_opp_recs.setdefault("hydra711", rec)
         pl_raw = float(rec.get("arena_pl_raw", 0.0) or 0.0)
         pl_se = float(rec.get("arena_pl_raw_se", 0.0) or 0.0)
         oof_r2 = rec.get("aivat_oof_r2")

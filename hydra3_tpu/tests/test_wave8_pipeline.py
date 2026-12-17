@@ -32,6 +32,10 @@ os.environ["JAX_PLATFORMS"] = "cpu"
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", str(_REPO_ROOT / ".pixi" / "jax-cache-tpu-v1"))
+os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
+os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1")
+os.environ.setdefault("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all")
 _TPU_PKG_ROOT = _REPO_ROOT / "hydra3_tpu"
 _TABLES_DIR = str(_REPO_ROOT / "mahcu" / "assets")
 if str(_TPU_PKG_ROOT) not in sys.path:
@@ -1157,8 +1161,18 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
             "rollout_s2": cc_blob.count("hydra_rollout_s2_2l"),
             "edit_all_k_fwd": cc_blob.count("edit_scorer_all_k_sb_vmem_fwd"),
             "edit_all_k_bwd": cc_blob.count("edit_scorer_all_k_sb_vmem_bwd"),
-            "edit_chosen_fwd": cc_blob.count("edit_scorer_chosen_sb_vmem_fwd"),
-            "edit_chosen_bwd": cc_blob.count("edit_scorer_chosen_sb_vmem_bwd"),
+            "edit_chosen_sb_fwd": cc_blob.count("edit_scorer_chosen_sb_vmem_fwd"),
+            "edit_chosen_sb_bwd": cc_blob.count("edit_scorer_chosen_sb_vmem_bwd"),
+            "edit_chosen_vmem_fwd": cc_blob.count("edit_scorer_chosen_vmem_fwd"),
+            "edit_chosen_vmem_bwd": cc_blob.count("edit_scorer_chosen_vmem_bwd"),
+            "edit_chosen_fwd": (
+                cc_blob.count("edit_scorer_chosen_sb_vmem_fwd")
+                + cc_blob.count("edit_scorer_chosen_vmem_fwd")
+            ),
+            "edit_chosen_bwd": (
+                cc_blob.count("edit_scorer_chosen_sb_vmem_bwd")
+                + cc_blob.count("edit_scorer_chosen_vmem_bwd")
+            ),
             "egru": sum(1 for ln in cc_lines if "event_gru" in ln or "egru" in ln),
         }
         assert "searchsorted" not in mlir, f"{name} contains searchsorted!"
@@ -1203,7 +1217,12 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         assert r_crit["counts"]["bvt_s2_bwd"] == 1, f"critic bvt_s2_bwd={r_crit['counts']}"
         assert r_crit["counts"]["bvt_s1_bwd"] == 1, f"critic bvt_s1_bwd={r_crit['counts']}"
         assert r_crit["counts"]["bvt_s0_bwd"] == 1, f"critic bvt_s0_bwd={r_crit['counts']}"
-        assert r_crit["counts"]["edit_chosen_fwd"] == 1 and r_crit["counts"]["edit_chosen_bwd"] == 1
+        assert (
+            r_crit["counts"]["edit_chosen_sb_fwd"] == 1
+            and r_crit["counts"]["edit_chosen_sb_bwd"] == 1
+            and r_crit["counts"]["edit_chosen_fwd"] == 1
+            and r_crit["counts"]["edit_chosen_bwd"] == 1
+        )
         assert r_crit["scatter"] == 0, (
             f"Unexpected scatter in critic_mb_step_fn: {r_crit['scatter']}"
         )
@@ -1324,7 +1343,10 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         assert (
             r_fg["counts"]["bvt_s0_fwd"] == 1
             and r_fg["counts"]["bvt_s2_fwd"] == 1
+            and r_fg["counts"]["edit_chosen_vmem_fwd"] == 2
+            and r_fg["counts"]["edit_chosen_vmem_bwd"] == 2
             and r_fg["counts"]["edit_chosen_fwd"] == 2
+            and r_fg["counts"]["edit_chosen_bwd"] == 2
         )
         assert r_fg["while"] == 0 and r_fg["scatter"] == 0
         results.append(r_fg)

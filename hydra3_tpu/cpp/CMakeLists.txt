@@ -16,6 +16,30 @@ set(MAHCU_ENABLE_CUDA OFF CACHE BOOL "" FORCE)
 set(MAHCU_THIN_LTO OFF CACHE BOOL "" FORCE)
 set(MAHCU_NATIVE ON CACHE BOOL "" FORCE)
 
+# Optional fast local toolchain (mold + ccache); falls back cleanly on Colab/Kaggle.
+find_program(TPU_MOLD mold)
+if(TPU_MOLD)
+    add_link_options(-fuse-ld=mold)
+endif()
+find_program(TPU_CCACHE ccache)
+find_program(TPU_ENV env)
+if(TPU_CCACHE AND TPU_ENV)
+    get_filename_component(_tpu_repo_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+    set(CMAKE_CXX_COMPILER_LAUNCHER
+        ${TPU_ENV}
+        "CCACHE_BASEDIR=${_tpu_repo_root}"
+        "CCACHE_NOHASHDIR=1"
+        "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime"
+        "CCACHE_COMPRESS=1"
+        "CCACHE_COMPRESSLEVEL=1"
+        "CCACHE_ABSSTDERR=1"
+        "CCACHE_MAXSIZE=30G"
+        ${TPU_CCACHE}
+    )
+elseif(TPU_CCACHE)
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${TPU_CCACHE})
+endif()
+
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 add_subdirectory("${REPO_ROOT}/mahcu" "${CMAKE_CURRENT_BINARY_DIR}/mahcu_build")
 
