@@ -58,11 +58,13 @@ int main(int argc, char** argv) {
         for (int game = 0; game < games; ++game) {
             const auto index = static_cast<std::size_t>(game);
             deals[index] = 0;
-            policies[index] = mahcu::WallRng{0x1234567890ABCDEFULL + static_cast<mahcu::u64>(game)};
+            policies[index] = mahcu::WallRng{
+                static_cast<mahcu::u64>(0x1234567890ABCDEFULL) + static_cast<mahcu::u64>(game)
+            };
             mahcu::reset_with_seed(
                 tables.view,
                 states[index],
-                0xABCDEF0123456789ULL + static_cast<mahcu::u64>(game),
+                static_cast<mahcu::u64>(0xABCDEF0123456789ULL) + static_cast<mahcu::u64>(game),
                 deals[index],
                 config
             );
@@ -76,7 +78,8 @@ int main(int argc, char** argv) {
                     mahcu::reset_with_seed(
                         tables.view,
                         states[index],
-                        0xABCDEF0123456789ULL + static_cast<mahcu::u64>(game),
+                        static_cast<mahcu::u64>(0xABCDEF0123456789ULL) +
+                            static_cast<mahcu::u64>(game),
                         deals[index],
                         config
                     );
@@ -86,7 +89,7 @@ int main(int argc, char** argv) {
                     tables.view,
                     states[index],
                     action,
-                    0xABCDEF0123456789ULL + static_cast<mahcu::u64>(game),
+                    static_cast<mahcu::u64>(0xABCDEF0123456789ULL) + static_cast<mahcu::u64>(game),
                     deals[index],
                     config
                 );
