@@ -420,6 +420,224 @@ __global__ void __launch_bounds__(256, 4) v72_b2_transpose_bias_kernel(
     out_b3_34[idx] = in_b34_3[(b * 34U + f) * 3U + opp] + bias3[opp];
 }
 
+[[nodiscard]] bool al16_fwd(const void* p) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U;
+}
+
+__device__ __forceinline__ float dot_f2x4_u4_fwd(
+    float2 x0,
+    float2 x1,
+    float2 x2,
+    float2 x3,
+    uint4 wu
+) noexcept {
+    const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.x));
+    const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.y));
+    const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.z));
+    const float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu.w));
+    return fmaf(
+        x0.x,
+        w0.x,
+        fmaf(
+            x0.y,
+            w0.y,
+            fmaf(
+                x1.x,
+                w1.x,
+                fmaf(x1.y, w1.y, fmaf(x2.x, w2.x, fmaf(x2.y, w2.y, fmaf(x3.x, w3.x, x3.y * w3.y))))
+            )
+        )
+    );
+}
+
+struct SmallOutProjFwdArgs {
+    const Bf16* x = nullptr;
+    const Bf16* w = nullptr;
+    const float* bias = nullptr;
+    float* y_out = nullptr;
+    float* softcap_out_opt = nullptr;
+    float softcap = 0.0F;
+    int rows = 0;
+    int width = 0;
+};
+
+// Vectorized 128-bit BF16 small-N output projection (N in {1, 4, 12}) + fused bias (+ optional
+// softcap for N=1): replaces Turing cutlass_75_align1 cuBLASLt fallbacks with 100% coalesced
+// uint4 loads and SMEM-resident weights (0 safetensors shape changes, STACK: 0).
+template <int kN>
+__global__ void __launch_bounds__(128, 4) v72_small_out_proj_fwd_kernel(SmallOutProjFwdArgs a) {
+    extern __shared__ uint4 s_w_u4[];
+    __shared__ float s_bias[kN];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w_u4 = a.width >> 3;
+    const int total_w_u4 = kN * w_u4;
+    const auto* w_g = reinterpret_cast<const uint4*>(a.w);
+    for (int i = tid; i < total_w_u4; i += 128) {
+        s_w_u4[i] = __ldg(w_g + i);
+    }
+    if (tid < kN) {
+        s_bias[tid] = (a.bias != nullptr) ? __ldg(a.bias + tid) : 0.0F;
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row_stride = static_cast<int>(gridDim.x) * 4;
+    const Sz wu = static_cast<Sz>(a.width);
+
+    for (int r = static_cast<int>(blockIdx.x) * 4 + warp; r < a.rows; r += row_stride) {
+        float acc[kN]{};
+        const auto* x_row = reinterpret_cast<const uint4*>(a.x + static_cast<Sz>(r) * wu);
+        for (int c = lane; c < w_u4; c += 32) {
+            const uint4 xv = __ldg(x_row + c);
+            const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+            const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+            const float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+            const float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+#pragma unroll
+            for (int n = 0; n < kN; ++n) {
+                acc[n] += dot_f2x4_u4_fwd(x0, x1, x2, x3, s_w_u4[n * w_u4 + c]);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < kN; ++n) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc[n] += __shfl_down_sync(0xFFFFFFFFU, acc[n], off);
+            }
+        }
+        if (lane == 0) {
+            if constexpr (kN == 1) {
+                const float raw = acc[0] + s_bias[0];
+                a.y_out[r] = raw;
+                if (a.softcap_out_opt != nullptr) {
+                    a.softcap_out_opt[r] =
+                        (a.softcap > 0.0F) ? (a.softcap * tanhf(raw / a.softcap)) : raw;
+                }
+            } else {
+                float* dst = a.y_out + static_cast<Sz>(r) * static_cast<Sz>(kN);
+#pragma unroll
+                for (int n = 0; n < kN; ++n) {
+                    dst[n] = acc[n] + s_bias[n];
+                }
+            }
+        }
+    }
+}
+
+template <int kN>
+[[nodiscard]] bool try_launch_small_out_proj_fwd(
+    const SmallOutProjFwdArgs& a,
+    cudaStream_t stream
+) {
+    if (a.rows <= 0) {
+        return true;
+    }
+    if ((a.width & 7) != 0 || a.width <= 0 || a.width > 1024 || a.x == nullptr || a.w == nullptr ||
+        a.y_out == nullptr || !al16_fwd(a.x) || !al16_fwd(a.w)) {
+        return false;
+    }
+    const unsigned int raw_blk = static_cast<unsigned int>((a.rows + 3) / 4);
+    const unsigned int blocks = (raw_blk < 1024U) ? raw_blk : 1024U;
+    const Sz smem_bytes = static_cast<Sz>(kN) * static_cast<Sz>(a.width) * sizeof(Bf16);
+    v72_small_out_proj_fwd_kernel<kN><<<blocks, 128U, smem_bytes, stream>>>(a);
+    detail::ck_cuda(cudaGetLastError(), "v72_small_out_proj_fwd");
+    return true;
+}
+
+struct B2FusedFwdArgs {
+    const Bf16* tiles = nullptr;
+    const Bf16* w_wait = nullptr;
+    const float* b_wait = nullptr;
+    const Bf16* w_danger = nullptr;
+    const float* b_danger = nullptr;
+    float* wait_out = nullptr;
+    float* danger_out = nullptr;
+    int batch = 0;
+    int width = 0;
+};
+
+// Single-pass fused B2a wait + B2b danger forward + bias + [B, 34, 3] -> [B, 3, 34] transpose:
+// halves ws.tiles HBM reads and eliminates both N=3 Turing cutlass_75_align1 GEMMs (STACK: 0).
+__global__ void __launch_bounds__(128, 4) v72_b2_fused_fwd_kernel(B2FusedFwdArgs a) {
+    extern __shared__ uint4 s_w_u4[];
+    __shared__ float s_bias[6];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int w_u4 = a.width >> 3;
+    const int half_u4 = 3 * w_u4;
+    const auto* ww_g = reinterpret_cast<const uint4*>(a.w_wait);
+    const auto* wd_g = reinterpret_cast<const uint4*>(a.w_danger);
+    for (int i = tid; i < half_u4; i += 128) {
+        s_w_u4[i] = __ldg(ww_g + i);
+        s_w_u4[half_u4 + i] = __ldg(wd_g + i);
+    }
+    if (tid < 3) {
+        s_bias[tid] = __ldg(a.b_wait + tid);
+        s_bias[3 + tid] = __ldg(a.b_danger + tid);
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int total_rows = a.batch * 34;
+    const int row_stride = static_cast<int>(gridDim.x) * 4;
+    const Sz wu = static_cast<Sz>(a.width);
+
+    for (int r = static_cast<int>(blockIdx.x) * 4 + warp; r < total_rows; r += row_stride) {
+        float acc[6]{};
+        const auto* x_row = reinterpret_cast<const uint4*>(a.tiles + static_cast<Sz>(r) * wu);
+        for (int c = lane; c < w_u4; c += 32) {
+            const uint4 xv = __ldg(x_row + c);
+            const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+            const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+            const float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+            const float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+#pragma unroll
+            for (int n = 0; n < 6; ++n) {
+                acc[n] += dot_f2x4_u4_fwd(x0, x1, x2, x3, s_w_u4[n * w_u4 + c]);
+            }
+        }
+#pragma unroll
+        for (int n = 0; n < 6; ++n) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                acc[n] += __shfl_down_sync(0xFFFFFFFFU, acc[n], off);
+            }
+        }
+        if (lane == 0) {
+            const Sz b = static_cast<Sz>(r / 34);
+            const Sz f = static_cast<Sz>(r) - b * 34U;
+#pragma unroll
+            for (int opp = 0; opp < 3; ++opp) {
+                const Sz dst_idx = (b * 3U + static_cast<Sz>(opp)) * 34U + f;
+                a.wait_out[dst_idx] = acc[opp] + s_bias[opp];
+                a.danger_out[dst_idx] = acc[3 + opp] + s_bias[3 + opp];
+            }
+        }
+    }
+}
+
+[[nodiscard]] bool try_launch_b2_fused_fwd(const B2FusedFwdArgs& a, cudaStream_t stream) {
+    if (a.batch <= 0) {
+        return true;
+    }
+    if ((a.width & 7) != 0 || a.width <= 0 || a.width > 1024 || a.tiles == nullptr ||
+        a.w_wait == nullptr || a.b_wait == nullptr || a.w_danger == nullptr ||
+        a.b_danger == nullptr || a.wait_out == nullptr || a.danger_out == nullptr ||
+        !al16_fwd(a.tiles) || !al16_fwd(a.w_wait) || !al16_fwd(a.w_danger)) {
+        return false;
+    }
+    const int total_rows = a.batch * 34;
+    const unsigned int raw_blk = static_cast<unsigned int>((total_rows + 3) / 4);
+    const unsigned int blocks = (raw_blk < 1024U) ? raw_blk : 1024U;
+    const Sz smem_bytes = 6U * static_cast<Sz>(a.width) * sizeof(Bf16);
+    v72_b2_fused_fwd_kernel<<<blocks, 128U, smem_bytes, stream>>>(a);
+    detail::ck_cuda(cudaGetLastError(), "v72_b2_fused_fwd");
+    return true;
+}
+
 EventGruWeights make_eg_weights(const V72ModelParams& p) noexcept {
     EventGruWeights eg{};
     eg.emb_table = p.f32.eg_emb_table;
@@ -1298,7 +1516,12 @@ void v72_model_forward(
             W,
             stream
         );
-        if (use_gh200 && tc_gemm > TC) {
+        const bool can_fast_small_proj =
+            ((W & 7) == 0 && W > 0 && W <= 1024 && al16_fwd(ws.sc_mid_act) &&
+             (params.bf16.w_q_rank4 == nullptr || al16_fwd(params.bf16.w_q_rank4)) &&
+             (params.bf16.w_q_rank4_opp == nullptr || al16_fwd(params.bf16.w_q_rank4_opp)) &&
+             (params.bf16.w_scorer_out == nullptr || al16_fwd(params.bf16.w_scorer_out)));
+        if (use_gh200 && tc_gemm > TC && !can_fast_small_proj) {
             detail::ck_cuda(
                 cudaMemsetAsync(
                     ws.sc_mid_act + static_cast<Sz>(TC) * wu,
@@ -1310,20 +1533,32 @@ void v72_model_forward(
             );
         }
         if (cfg.is_priv_qcritic && cfg.enable_dist_q_rank4 && params.bf16.w_q_rank4 != nullptr) {
-            detail::gemm_fwd_bf16_to_f32(
-                ws,
-                tc_gemm,
-                4,
-                W,
-                ws.sc_mid_act,
-                params.bf16.w_q_rank4,
-                ws.q_rank4_logits
-            );
-            v72_add_bias_f32_kernel<<<
-                static_cast<unsigned int>((TC * 4 + 255) / 256),
-                256U,
-                0U,
-                stream>>>(ws.q_rank4_logits, params.f32.b_q_rank4, TC, 4);
+            if (!try_launch_small_out_proj_fwd<4>(
+                    {ws.sc_mid_act,
+                     params.bf16.w_q_rank4,
+                     params.f32.b_q_rank4,
+                     ws.q_rank4_logits,
+                     nullptr,
+                     0.0F,
+                     TC,
+                     W},
+                    stream
+                )) {
+                detail::gemm_fwd_bf16_to_f32(
+                    ws,
+                    tc_gemm,
+                    4,
+                    W,
+                    ws.sc_mid_act,
+                    params.bf16.w_q_rank4,
+                    ws.q_rank4_logits
+                );
+                v72_add_bias_f32_kernel<<<
+                    static_cast<unsigned int>((TC * 4 + 255) / 256),
+                    256U,
+                    0U,
+                    stream>>>(ws.q_rank4_logits, params.f32.b_q_rank4, TC, 4);
+            }
             if (in.q_lane_lambda_opt != nullptr) {
                 const unsigned int blk_pl = static_cast<unsigned int>((B + 7) / 8);
                 v72_dist_q_rank4_reprice_per_lane_kernel<<<blk_pl, 256U, 0U, stream>>>(
@@ -1346,20 +1581,32 @@ void v72_model_forward(
             out.q_rank4_logits = ws.q_rank4_logits;
             if (params.enable_qboost_4seat && params.bf16.w_q_rank4_opp != nullptr &&
                 ws.q_rank4_opp_logits != nullptr && ws.action_q4_rel != nullptr) {
-                detail::gemm_fwd_bf16_to_f32(
-                    ws,
-                    tc_gemm,
-                    12,
-                    W,
-                    ws.sc_mid_act,
-                    params.bf16.w_q_rank4_opp,
-                    ws.q_rank4_opp_logits
-                );
-                v72_add_bias_f32_kernel<<<
-                    static_cast<unsigned int>((TC * 12 + 255) / 256),
-                    256U,
-                    0U,
-                    stream>>>(ws.q_rank4_opp_logits, params.f32.b_q_rank4_opp, TC, 12);
+                if (!try_launch_small_out_proj_fwd<12>(
+                        {ws.sc_mid_act,
+                         params.bf16.w_q_rank4_opp,
+                         params.f32.b_q_rank4_opp,
+                         ws.q_rank4_opp_logits,
+                         nullptr,
+                         0.0F,
+                         TC,
+                         W},
+                        stream
+                    )) {
+                    detail::gemm_fwd_bf16_to_f32(
+                        ws,
+                        tc_gemm,
+                        12,
+                        W,
+                        ws.sc_mid_act,
+                        params.bf16.w_q_rank4_opp,
+                        ws.q_rank4_opp_logits
+                    );
+                    v72_add_bias_f32_kernel<<<
+                        static_cast<unsigned int>((TC * 12 + 255) / 256),
+                        256U,
+                        0U,
+                        stream>>>(ws.q_rank4_opp_logits, params.f32.b_q_rank4_opp, TC, 12);
+                }
                 if (in.q_lane_lambda_opt != nullptr) {
                     const unsigned int blk_pl = static_cast<unsigned int>((B + 7) / 8);
                     v72_dist_q_rank4_reprice_all4_per_lane_kernel<<<blk_pl, 256U, 0U, stream>>>(
@@ -1394,6 +1641,52 @@ void v72_model_forward(
             if (in.emit_regret_head && params.bf16.w_scorer_out != nullptr) {
                 // Dedicated Decision-Regret head D(w, a) reuses pre-allocated scorer.w_out/b_out
                 // + ws.logits_raw with zero extra params and 100% safetensors compatibility!
+                if (!try_launch_small_out_proj_fwd<1>(
+                        {ws.sc_mid_act,
+                         params.bf16.w_scorer_out,
+                         params.f32.b_scorer_out,
+                         ws.logits_raw,
+                         nullptr,
+                         0.0F,
+                         TC,
+                         W},
+                        stream
+                    )) {
+                    detail::gemm_fwd_bf16_to_f32(
+                        ws,
+                        tc_gemm,
+                        1,
+                        W,
+                        ws.sc_mid_act,
+                        params.bf16.w_scorer_out,
+                        ws.logits_raw
+                    );
+                    const unsigned int blk_lr = static_cast<unsigned int>((TC + 255) / 256);
+                    v72_add_bias_f32_kernel<<<blk_lr, 256U, 0U, stream>>>(
+                        ws.logits_raw,
+                        params.f32.b_scorer_out,
+                        TC,
+                        1
+                    );
+                }
+                out.regret_logits = ws.logits_raw;
+            } else {
+                out.regret_logits = nullptr;
+            }
+        } else {
+            // Output dot -> raw_logits [TC] + b_scorer_out -> softcap
+            const float cap = cfg.is_priv_qcritic ? 0.0F : cfg.logit_softcap;
+            if (!try_launch_small_out_proj_fwd<1>(
+                    {ws.sc_mid_act,
+                     params.bf16.w_scorer_out,
+                     params.f32.b_scorer_out,
+                     ws.logits_raw,
+                     ws.logits_out,
+                     cap,
+                     TC,
+                     W},
+                    stream
+                )) {
                 detail::gemm_fwd_bf16_to_f32(
                     ws,
                     tc_gemm,
@@ -1410,30 +1703,8 @@ void v72_model_forward(
                     TC,
                     1
                 );
-                out.regret_logits = ws.logits_raw;
-            } else {
-                out.regret_logits = nullptr;
+                launch_v72_softcap_fwd({TC, cap}, ws.logits_raw, ws.logits_out, stream);
             }
-        } else {
-            // Output dot -> raw_logits [TC] + b_scorer_out -> softcap
-            detail::gemm_fwd_bf16_to_f32(
-                ws,
-                tc_gemm,
-                1,
-                W,
-                ws.sc_mid_act,
-                params.bf16.w_scorer_out,
-                ws.logits_raw
-            );
-            const unsigned int blk_lr = static_cast<unsigned int>((TC + 255) / 256);
-            v72_add_bias_f32_kernel<<<blk_lr, 256U, 0U, stream>>>(
-                ws.logits_raw,
-                params.f32.b_scorer_out,
-                TC,
-                1
-            );
-            const float cap = cfg.is_priv_qcritic ? 0.0F : cfg.logit_softcap;
-            launch_v72_softcap_fwd({TC, cap}, ws.logits_raw, ws.logits_out, stream);
             out.action_logits = ws.logits_out;
             out.q_rank4_logits = nullptr;
             out.q_rank4_opp_logits = nullptr;
@@ -1592,22 +1863,43 @@ void v72_model_forward(
         out.b1_logits = ws.b1_logits;
 
         // B2a wait & B2b danger: tiles [B*34, W] @ w_b2[3, W]^T -> transpose [B, 3, 34]
-        float* tmp_b2 = ws.d_tile_prim_f32;
-        detail::gemm_fwd_bf16_to_f32(ws, B * 34, 3, W, ws.tiles, params.bf16.w_b2_wait, tmp_b2);
-        const unsigned int blk_b2 = static_cast<unsigned int>((B * 102 + 255) / 256);
-        v72_b2_transpose_bias_kernel<<<blk_b2, 256U, 0U, stream>>>(
-            tmp_b2,
-            params.f32.b_b2_wait,
-            ws.b2_wait_logits,
-            B
-        );
-        detail::gemm_fwd_bf16_to_f32(ws, B * 34, 3, W, ws.tiles, params.bf16.w_b2_danger, tmp_b2);
-        v72_b2_transpose_bias_kernel<<<blk_b2, 256U, 0U, stream>>>(
-            tmp_b2,
-            params.f32.b_b2_danger,
-            ws.b2_danger_logits,
-            B
-        );
+        if (!try_launch_b2_fused_fwd(
+                {ws.tiles,
+                 params.bf16.w_b2_wait,
+                 params.f32.b_b2_wait,
+                 params.bf16.w_b2_danger,
+                 params.f32.b_b2_danger,
+                 ws.b2_wait_logits,
+                 ws.b2_danger_logits,
+                 B,
+                 W},
+                stream
+            )) {
+            float* tmp_b2 = ws.d_tile_prim_f32;
+            detail::gemm_fwd_bf16_to_f32(ws, B * 34, 3, W, ws.tiles, params.bf16.w_b2_wait, tmp_b2);
+            const unsigned int blk_b2 = static_cast<unsigned int>((B * 102 + 255) / 256);
+            v72_b2_transpose_bias_kernel<<<blk_b2, 256U, 0U, stream>>>(
+                tmp_b2,
+                params.f32.b_b2_wait,
+                ws.b2_wait_logits,
+                B
+            );
+            detail::gemm_fwd_bf16_to_f32(
+                ws,
+                B * 34,
+                3,
+                W,
+                ws.tiles,
+                params.bf16.w_b2_danger,
+                tmp_b2
+            );
+            v72_b2_transpose_bias_kernel<<<blk_b2, 256U, 0U, stream>>>(
+                tmp_b2,
+                params.f32.b_b2_danger,
+                ws.b2_danger_logits,
+                B
+            );
+        }
         out.b2_wait_logits = ws.b2_wait_logits;
         out.b2_danger_logits = ws.b2_danger_logits;
     } else {

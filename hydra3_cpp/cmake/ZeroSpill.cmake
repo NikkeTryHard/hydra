@@ -216,6 +216,8 @@ add_test(NAME hydra3_v72_model_zero_spill
         v72_b1_gather_tokens_kernel
         v72_b1_pack_tiles37_kernel
         v72_b2_transpose_bias_kernel
+        v72_b2_fused_fwd_kernel
+        v72_small_out_proj_fwd_kernel
         v72_relu_bf16_bwd_kernel
         v72_add_bias_bf16_kernel
         v72_silu_bias_bwd_kernel
@@ -227,6 +229,8 @@ add_test(NAME hydra3_v72_model_zero_spill
         v72_b1_unpack_dtiles37_kernel
         v72_b1_scatter_tokens_kernel
         v72_b2_untranspose_bwd_kernel
+        v72_b2_proj_bwd_scatter_kernel
+        v72_small_out_proj_bwd_kernel
         v72_b1_regather_tokens_kernel
         v72_dist_q_active_scales_kernel
         v72_dist_q_rank4_loss_bwd_kernel
@@ -351,8 +355,10 @@ add_test(NAME hydra3_ext_adapters_zero_spill
         mortal_stem_im2col_tiled_kernel
         mortal_bn_mish_im2col_kernel
         mortal_bn_mish_im2col_hopper_kernel
+        mortal_bn_mish_im2col_hopper_f32_kernel
         mortal_ca_resadd_kernel
         mortal_ca_resadd_hopper_kernel
+        mortal_ca_resadd_hopper_f32_kernel
         mortal_bias_mish_kernel
         mortal_dueling_dqn_kernel
         mortal_cast_f32_bf16_kernel

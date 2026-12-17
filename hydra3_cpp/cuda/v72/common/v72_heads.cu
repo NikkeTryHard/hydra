@@ -354,26 +354,138 @@ __device__ __forceinline__ void block_atomic_add_f32(float val, float* dst) noex
     }
 }
 
-__global__ void __launch_bounds__(256, 4) v72_rank4_ce_loss_bwd_kernel(
-    Rank4CeV72Config cfg,
+__device__ __forceinline__ int block_reduce_sum_i32(int val) noexcept {
+    __shared__ int s_red[8];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(kFullMask, val, off);
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((tid & 31) == 0) {
+        s_red[tid >> 5] = val;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        s_red[0] =
+            s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+    }
+    __syncthreads();
+    return s_red[0];
+}
+
+__device__ __forceinline__ float block_reduce_sum_f32(float val) noexcept {
+    __shared__ float s_red[8];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(kFullMask, val, off);
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((tid & 31) == 0) {
+        s_red[tid >> 5] = val;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        s_red[0] =
+            s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+    }
+    __syncthreads();
+    return s_red[0];
+}
+
+__device__ __forceinline__ float rank4_ce_eval_item(
+    int bs,
+    int active_cnt,
+    float scale,
     const float* logits,
     const std::uint8_t* targets,
-    const float* soft_targets,  // optional [B, 4, 4] probability distribution (sum <= 0 -> ignore)
-    float* d_logits_out,
-    float* d_loss_sum_out
-) {
-    // Single-CTA 2-pass exact active-count normalization so masked held-out lanes (e.g. 1/8 TV
-    // calib holdout) never dilute loss or gradients by 7/8.
-    constexpr int kBlockThreads = 256;
-    const int total = cfg.batch * 4;
-    const int tid = static_cast<int>(threadIdx.x);
-
-    int local_active = 0;
-    for (int bs = tid; bs < total; bs += kBlockThreads) {
+    const float* soft_targets,
+    float* dp,
+    bool write_dp0_via_u32
+) noexcept {
+    float q0 = 0.0F;
+    float q1 = 0.0F;
+    float q2 = 0.0F;
+    float q3 = 0.0F;
+    bool valid = (active_cnt > 0);
+    if (valid) {
         if (soft_targets != nullptr) {
             const float* sp = soft_targets + static_cast<Sz>(bs) * 4U;
-            const float qsum = sp[0] + sp[1] + sp[2] + sp[3];
-            if (qsum > 0.5F) {
+            q0 = sp[0];
+            q1 = sp[1];
+            q2 = sp[2];
+            q3 = sp[3];
+            const float qsum = q0 + q1 + q2 + q3;
+            if (!(qsum > 0.5F)) {
+                valid = false;
+            } else {
+                const float inv_q = 1.0F / qsum;
+                q0 *= inv_q;
+                q1 *= inv_q;
+                q2 *= inv_q;
+                q3 *= inv_q;
+            }
+        } else {
+            const int tgt = (targets != nullptr) ? static_cast<int>(targets[bs]) : -1;
+            if (tgt < 0 || tgt >= 4) {
+                valid = false;
+            } else {
+                q0 = (tgt == 0) ? 1.0F : 0.0F;
+                q1 = (tgt == 1) ? 1.0F : 0.0F;
+                q2 = (tgt == 2) ? 1.0F : 0.0F;
+                q3 = (tgt == 3) ? 1.0F : 0.0F;
+            }
+        }
+    }
+    float g0 = 0.0F;
+    float g1 = 0.0F;
+    float g2 = 0.0F;
+    float g3 = 0.0F;
+    float loss = 0.0F;
+    if (valid) {
+        const float* lp = logits + static_cast<Sz>(bs) * 4U;
+        const float l0 = lp[0];
+        const float l1 = lp[1];
+        const float l2 = lp[2];
+        const float l3 = lp[3];
+        const float mx = fmaxf(fmaxf(l0, l1), fmaxf(l2, l3));
+        const float e0 = expf(l0 - mx);
+        const float e1 = expf(l1 - mx);
+        const float e2 = expf(l2 - mx);
+        const float e3 = expf(l3 - mx);
+        const float sm = e0 + e1 + e2 + e3;
+        const float inv_sm = 1.0F / sm;
+        const float lz = mx + logf(sm);
+        g0 = (e0 * inv_sm - q0) * scale;
+        g1 = (e1 * inv_sm - q1) * scale;
+        g2 = (e2 * inv_sm - q2) * scale;
+        g3 = (e3 * inv_sm - q3) * scale;
+        loss = -(q0 * (l0 - lz) + q1 * (l1 - lz) + q2 * (l2 - lz) + q3 * (l3 - lz)) * scale;
+    }
+    if (write_dp0_via_u32) {
+        *reinterpret_cast<unsigned int*>(dp) = __float_as_uint(g0);
+    } else {
+        dp[0] = g0;
+    }
+    dp[1] = g1;
+    dp[2] = g2;
+    dp[3] = g3;
+    return loss;
+}
+
+__global__ void __launch_bounds__(256, 4) v72_rank4_ce_count_active_kernel(
+    int batch,
+    const std::uint8_t* targets,
+    const float* soft_targets,
+    unsigned int* active_cnt_out
+) {
+    const int total = batch * 4;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x) * 256;
+    int local_active = 0;
+    for (int bs = static_cast<int>(blockIdx.x) * 256 + tid; bs < total; bs += stride) {
+        if (soft_targets != nullptr) {
+            const float* sp = soft_targets + static_cast<Sz>(bs) * 4U;
+            if (sp[0] + sp[1] + sp[2] + sp[3] > 0.5F) {
                 ++local_active;
             }
         } else {
@@ -383,91 +495,107 @@ __global__ void __launch_bounds__(256, 4) v72_rank4_ce_loss_bwd_kernel(
             }
         }
     }
-    __shared__ int s_active[8];
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_active += __shfl_down_sync(kFullMask, local_active, off);
+    const int blk_active = block_reduce_sum_i32(local_active);
+    if (tid == 0 && blk_active > 0) {
+        atomicAdd(active_cnt_out, static_cast<unsigned int>(blk_active));
     }
-    if ((tid & 31) == 0) {
-        s_active[tid >> 5] = local_active;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        s_active[0] = s_active[0] + s_active[1] + s_active[2] + s_active[3] + s_active[4] +
-            s_active[5] + s_active[6] + s_active[7];
-    }
-    __syncthreads();
+}
 
-    const int active_cnt = s_active[0];
-    const float scale =
-        (active_cnt > 0) ? (cfg.loss_weight / static_cast<float>(active_cnt)) : 0.0F;
-    float loss_acc = 0.0F;
-    for (int bs = tid; bs < total; bs += kBlockThreads) {
-        const float* lp = logits + static_cast<Sz>(bs) * 4U;
-        float* dp = d_logits_out + static_cast<Sz>(bs) * 4U;
-        float q0 = 0.0F;
-        float q1 = 0.0F;
-        float q2 = 0.0F;
-        float q3 = 0.0F;
-        bool valid = (active_cnt > 0);
-        if (valid) {
+__global__ void __launch_bounds__(256, 4) v72_rank4_ce_loss_bwd_kernel(
+    Rank4CeV72Config cfg,
+    const float* logits,
+    const std::uint8_t* targets,
+    const float* soft_targets,  // optional [B, 4, 4] probability distribution (sum <= 0 -> ignore)
+    float* d_logits_out,
+    float* d_loss_sum_out,
+    const unsigned int* active_cnt_opt  // non-null => multi-CTA mode reading count, skipping bs==0
+) {
+    const int total = cfg.batch * 4;
+    const int tid = static_cast<int>(threadIdx.x);
+    int active_cnt = 0;
+    int start_bs = tid;
+    int stride = 256;
+    if (active_cnt_opt != nullptr) {
+        active_cnt = static_cast<int>(__ldg(active_cnt_opt));
+        start_bs = 1 + static_cast<int>(blockIdx.x) * 256 + tid;
+        stride = static_cast<int>(gridDim.x) * 256;
+    } else {
+        int local_active = 0;
+        for (int bs = tid; bs < total; bs += 256) {
             if (soft_targets != nullptr) {
                 const float* sp = soft_targets + static_cast<Sz>(bs) * 4U;
-                q0 = sp[0];
-                q1 = sp[1];
-                q2 = sp[2];
-                q3 = sp[3];
-                const float qsum = q0 + q1 + q2 + q3;
-                if (!(qsum > 0.5F)) {
-                    dp[0] = dp[1] = dp[2] = dp[3] = 0.0F;
-                    valid = false;
-                } else {
-                    const float inv_q = 1.0F / qsum;
-                    q0 *= inv_q;
-                    q1 *= inv_q;
-                    q2 *= inv_q;
-                    q3 *= inv_q;
+                if (sp[0] + sp[1] + sp[2] + sp[3] > 0.5F) {
+                    ++local_active;
                 }
             } else {
                 const int tgt = (targets != nullptr) ? static_cast<int>(targets[bs]) : -1;
-                if (tgt < 0 || tgt >= 4) {
-                    dp[0] = dp[1] = dp[2] = dp[3] = 0.0F;
-                    valid = false;
-                } else {
-                    q0 = (tgt == 0) ? 1.0F : 0.0F;
-                    q1 = (tgt == 1) ? 1.0F : 0.0F;
-                    q2 = (tgt == 2) ? 1.0F : 0.0F;
-                    q3 = (tgt == 3) ? 1.0F : 0.0F;
+                if (tgt >= 0 && tgt < 4) {
+                    ++local_active;
                 }
             }
-        } else {
-            dp[0] = dp[1] = dp[2] = dp[3] = 0.0F;
         }
-        if (valid) {
-            const float l0 = lp[0];
-            const float l1 = lp[1];
-            const float l2 = lp[2];
-            const float l3 = lp[3];
-            const float mx = fmaxf(fmaxf(l0, l1), fmaxf(l2, l3));
-            const float e0 = expf(l0 - mx);
-            const float e1 = expf(l1 - mx);
-            const float e2 = expf(l2 - mx);
-            const float e3 = expf(l3 - mx);
-            const float sm = e0 + e1 + e2 + e3;
-            const float inv_sm = 1.0F / sm;
-            const float lz = mx + logf(sm);
-            dp[0] = (e0 * inv_sm - q0) * scale;
-            dp[1] = (e1 * inv_sm - q1) * scale;
-            dp[2] = (e2 * inv_sm - q2) * scale;
-            dp[3] = (e3 * inv_sm - q3) * scale;
-            if (d_loss_sum_out != nullptr) {
-                loss_acc +=
-                    -(q0 * (l0 - lz) + q1 * (l1 - lz) + q2 * (l2 - lz) + q3 * (l3 - lz)) * scale;
-            }
+        active_cnt = block_reduce_sum_i32(local_active);
+    }
+
+    const float scale =
+        (active_cnt > 0) ? (cfg.loss_weight / static_cast<float>(active_cnt)) : 0.0F;
+    float loss_acc = 0.0F;
+    for (int bs = start_bs; bs < total; bs += stride) {
+        const float item_loss = rank4_ce_eval_item(
+            bs,
+            active_cnt,
+            scale,
+            logits,
+            targets,
+            soft_targets,
+            d_logits_out + static_cast<Sz>(bs) * 4U,
+            false
+        );
+        if (d_loss_sum_out != nullptr) {
+            loss_acc += item_loss;
         }
     }
     if (d_loss_sum_out != nullptr) {
         block_atomic_add_f32(loss_acc, d_loss_sum_out);
+    }
+}
+
+__global__ void __launch_bounds__(32, 1) v72_rank4_ce_loss_bwd_bs0_kernel(
+    Rank4CeV72Config cfg,
+    const float* logits,
+    const std::uint8_t* targets,
+    const float* soft_targets,
+    float* d_logits_out,
+    float* d_loss_sum_out
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    const int active_cnt = static_cast<int>(*reinterpret_cast<const unsigned int*>(d_logits_out));
+    const float scale =
+        (active_cnt > 0) ? (cfg.loss_weight / static_cast<float>(active_cnt)) : 0.0F;
+    const float loss0 =
+        rank4_ce_eval_item(0, active_cnt, scale, logits, targets, soft_targets, d_logits_out, true);
+    if (d_loss_sum_out != nullptr && loss0 != 0.0F) {
+        atomicAdd(d_loss_sum_out, loss0);
+    }
+}
+
+__global__ void __launch_bounds__(
+    256,
+    4
+) v72_bce_count_active_kernel(const float* targets, int numel, unsigned int* active_cnt_out) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x) * 256;
+    int local_active = 0;
+    for (int idx = static_cast<int>(blockIdx.x) * 256 + tid; idx < numel; idx += stride) {
+        if (targets[idx] >= 0.0F) {
+            ++local_active;
+        }
+    }
+    const int blk_active = block_reduce_sum_i32(local_active);
+    if (tid == 0 && blk_active > 0) {
+        atomicAdd(active_cnt_out, static_cast<unsigned int>(blk_active));
     }
 }
 
@@ -476,39 +604,31 @@ __global__ void __launch_bounds__(256, 4) v72_bce_logits_loss_bwd_kernel(
     const float* logits,
     const float* targets,
     float* d_logits_out,
-    float* d_loss_sum_out
+    float* d_loss_sum_out,
+    const unsigned int* active_cnt_opt  // non-null => multi-CTA mode reading count, skipping idx==0
 ) {
-    // Single-CTA 2-pass active-count normalization: negative target sentinels (y < 0.0F, used to
-    // mask non-hero opponent turns in league mode) receive zero grad/loss and do not dilute scale.
-    constexpr int kBlockThreads = 256;
     const int tid = static_cast<int>(threadIdx.x);
-
-    int local_active = 0;
-    for (int idx = tid; idx < cfg.numel; idx += kBlockThreads) {
-        if (targets[idx] >= 0.0F) {
-            ++local_active;
+    int active_cnt = 0;
+    int start_idx = tid;
+    int stride = 256;
+    if (active_cnt_opt != nullptr) {
+        active_cnt = static_cast<int>(__ldg(active_cnt_opt));
+        start_idx = 1 + static_cast<int>(blockIdx.x) * 256 + tid;
+        stride = static_cast<int>(gridDim.x) * 256;
+    } else {
+        int local_active = 0;
+        for (int idx = tid; idx < cfg.numel; idx += 256) {
+            if (targets[idx] >= 0.0F) {
+                ++local_active;
+            }
         }
+        active_cnt = block_reduce_sum_i32(local_active);
     }
-    __shared__ int s_active[8];
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_active += __shfl_down_sync(kFullMask, local_active, off);
-    }
-    if ((tid & 31) == 0) {
-        s_active[tid >> 5] = local_active;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        s_active[0] = s_active[0] + s_active[1] + s_active[2] + s_active[3] + s_active[4] +
-            s_active[5] + s_active[6] + s_active[7];
-    }
-    __syncthreads();
 
-    const int active_cnt = s_active[0];
     const float scale =
         (active_cnt > 0) ? (cfg.loss_weight / static_cast<float>(active_cnt)) : 0.0F;
     float loss_acc = 0.0F;
-    for (int idx = tid; idx < cfg.numel; idx += kBlockThreads) {
+    for (int idx = start_idx; idx < cfg.numel; idx += stride) {
         const float y = targets[idx];
         if (!(y >= 0.0F) || active_cnt <= 0) {
             d_logits_out[idx] = 0.0F;
@@ -527,49 +647,89 @@ __global__ void __launch_bounds__(256, 4) v72_bce_logits_loss_bwd_kernel(
     }
 }
 
+__global__ void __launch_bounds__(32, 1) v72_bce_logits_loss_bwd_idx0_kernel(
+    BceLogitsV72Config cfg,
+    const float* logits,
+    const float* targets,
+    float* d_logits_out,
+    float* d_loss_sum_out
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    const int active_cnt = static_cast<int>(*reinterpret_cast<const unsigned int*>(d_logits_out));
+    const float scale =
+        (active_cnt > 0) ? (cfg.loss_weight / static_cast<float>(active_cnt)) : 0.0F;
+    const float y = targets[0];
+    if (!(y >= 0.0F) || active_cnt <= 0) {
+        *reinterpret_cast<unsigned int*>(d_logits_out) = __float_as_uint(0.0F);
+        return;
+    }
+    const float x = logits[0];
+    const float p = 1.0F / (1.0F + expf(-x));
+    *reinterpret_cast<unsigned int*>(d_logits_out) = __float_as_uint((p - y) * scale);
+    if (d_loss_sum_out != nullptr) {
+        const float max_x = fmaxf(x, 0.0F);
+        const float loss0 = (max_x - x * y + log1pf(expf(-fabsf(x)))) * scale;
+        if (loss0 != 0.0F) {
+            atomicAdd(d_loss_sum_out, loss0);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(
+    256,
+    4
+) v72_cand_mse_count_active_kernel(const float* mask_opt, int total_cands, float* active_sum_out) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x) * 256;
+    float local_active = 0.0F;
+    for (int idx = static_cast<int>(blockIdx.x) * 256 + tid; idx < total_cands; idx += stride) {
+        const float m = mask_opt[idx];
+        if (m > 0.0F) {
+            local_active += m;
+        }
+    }
+    const float blk_active = block_reduce_sum_f32(local_active);
+    if (tid == 0 && blk_active > 0.0F) {
+        atomicAdd(active_sum_out, blk_active);
+    }
+}
+
 __global__ void __launch_bounds__(256, 4) v72_cand_mse_loss_bwd_kernel(
     CandMseV72Config cfg,
     const float* q_pred,
     const float* q_target,
     const float* mask_opt,
     float* d_q_pred_out,
-    float* d_loss_sum_out
+    float* d_loss_sum_out,
+    const float* active_sum_opt  // non-null => multi-CTA mode reading sum, skipping idx==0
 ) {
-    // Single-CTA 2-pass exact active-mask normalization (matching v72_rank4_ce_loss_bwd_kernel
-    // and preventing masked-slot NaN leaks by skipping q_target reads where !(m > 0.0F)).
-    constexpr int kBlockThreads = 256;
     const int tid = static_cast<int>(threadIdx.x);
-
-    float local_active = 0.0F;
-    if (mask_opt != nullptr) {
-        for (int idx = tid; idx < cfg.total_cands; idx += kBlockThreads) {
+    float active_sum = 0.0F;
+    int start_idx = static_cast<int>(blockIdx.x) * 256 + tid;
+    int stride = static_cast<int>(gridDim.x) * 256;
+    if (active_sum_opt != nullptr) {
+        active_sum = __ldg(active_sum_opt);
+        start_idx = 1 + static_cast<int>(blockIdx.x) * 256 + tid;
+    } else if (mask_opt == nullptr) {
+        active_sum = static_cast<float>(cfg.total_cands);
+    } else {
+        float local_active = 0.0F;
+        for (int idx = tid; idx < cfg.total_cands; idx += 256) {
             const float m = mask_opt[idx];
             if (m > 0.0F) {
                 local_active += m;
             }
         }
-    } else if (tid == 0) {
-        local_active = static_cast<float>(cfg.total_cands);
+        active_sum = block_reduce_sum_f32(local_active);
+        start_idx = tid;
+        stride = 256;
     }
-    __shared__ float s_active[8];
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_active += __shfl_down_sync(kFullMask, local_active, off);
-    }
-    if ((tid & 31) == 0) {
-        s_active[tid >> 5] = local_active;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        s_active[0] = s_active[0] + s_active[1] + s_active[2] + s_active[3] + s_active[4] +
-            s_active[5] + s_active[6] + s_active[7];
-    }
-    __syncthreads();
 
-    const float active_sum = s_active[0];
     const float scale = (active_sum > 0.0F) ? (cfg.loss_weight / fmaxf(active_sum, 1.0F)) : 0.0F;
     float loss_acc = 0.0F;
-    for (int idx = tid; idx < cfg.total_cands; idx += kBlockThreads) {
+    for (int idx = start_idx; idx < cfg.total_cands; idx += stride) {
         const float m = (mask_opt != nullptr) ? mask_opt[idx] : 1.0F;
         if (!(m > 0.0F) || !(active_sum > 0.0F)) {
             d_q_pred_out[idx] = 0.0F;
@@ -583,6 +743,34 @@ __global__ void __launch_bounds__(256, 4) v72_cand_mse_loss_bwd_kernel(
     }
     if (d_loss_sum_out != nullptr) {
         block_atomic_add_f32(loss_acc, d_loss_sum_out);
+    }
+}
+
+__global__ void __launch_bounds__(32, 1) v72_cand_mse_loss_bwd_idx0_kernel(
+    CandMseV72Config cfg,
+    const float* q_pred,
+    const float* q_target,
+    const float* mask_opt,
+    float* d_q_pred_out,
+    float* d_loss_sum_out
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+    const float active_sum = d_q_pred_out[0];
+    const float scale = (active_sum > 0.0F) ? (cfg.loss_weight / fmaxf(active_sum, 1.0F)) : 0.0F;
+    const float m = (mask_opt != nullptr) ? mask_opt[0] : 1.0F;
+    if (!(m > 0.0F) || !(active_sum > 0.0F)) {
+        d_q_pred_out[0] = 0.0F;
+        return;
+    }
+    const float diff = q_pred[0] - q_target[0];
+    d_q_pred_out[0] = m * diff * scale;
+    if (d_loss_sum_out != nullptr) {
+        const float loss0 = 0.5F * m * diff * diff * scale;
+        if (loss0 != 0.0F) {
+            atomicAdd(d_loss_sum_out, loss0);
+        }
     }
 }
 
@@ -661,14 +849,51 @@ void launch_v72_rank4_ce_loss_bwd(
     if (cfg.batch <= 0) {
         return;
     }
-    v72_rank4_ce_loss_bwd_kernel<<<1U, 256U, 0U, stream>>>(
-        cfg,
-        logits_f32,
-        targets_u8,
-        soft_targets_f32,
-        d_logits_out,
-        d_loss_sum_out
-    );
+    const int total = cfg.batch * 4;
+    const bool use_multi_cta =
+        (total >= 1024) && (d_logits_out != logits_f32) && (d_logits_out != soft_targets_f32);
+    if (use_multi_cta) {
+        const unsigned int raw_blk = static_cast<unsigned int>((total + 255) / 256);
+        const unsigned int blocks = (raw_blk < 256U) ? raw_blk : 256U;
+        auto* cnt_u32 = reinterpret_cast<unsigned int*>(d_logits_out);
+        check_cuda(
+            cudaMemsetAsync(cnt_u32, 0, sizeof(unsigned int), stream),
+            "v72_rank4_ce_zero_active"
+        );
+        v72_rank4_ce_count_active_kernel<<<blocks, 256U, 0U, stream>>>(
+            cfg.batch,
+            targets_u8,
+            soft_targets_f32,
+            cnt_u32
+        );
+        v72_rank4_ce_loss_bwd_kernel<<<blocks, 256U, 0U, stream>>>(
+            cfg,
+            logits_f32,
+            targets_u8,
+            soft_targets_f32,
+            d_logits_out,
+            d_loss_sum_out,
+            cnt_u32
+        );
+        v72_rank4_ce_loss_bwd_bs0_kernel<<<1U, 32U, 0U, stream>>>(
+            cfg,
+            logits_f32,
+            targets_u8,
+            soft_targets_f32,
+            d_logits_out,
+            d_loss_sum_out
+        );
+    } else {
+        v72_rank4_ce_loss_bwd_kernel<<<1U, 256U, 0U, stream>>>(
+            cfg,
+            logits_f32,
+            targets_u8,
+            soft_targets_f32,
+            d_logits_out,
+            d_loss_sum_out,
+            nullptr
+        );
+    }
     check_cuda(cudaGetLastError(), "v72_rank4_ce_loss_bwd");
 }
 
@@ -683,13 +908,42 @@ void launch_v72_bce_logits_loss_bwd(
     if (cfg.numel <= 0) {
         return;
     }
-    v72_bce_logits_loss_bwd_kernel<<<1U, 256U, 0U, stream>>>(
-        cfg,
-        logits_f32,
-        targets_f32,
-        d_logits_out,
-        d_loss_sum_out
-    );
+    const bool use_multi_cta =
+        (cfg.numel >= 2048) && (d_logits_out != logits_f32) && (d_logits_out != targets_f32);
+    if (use_multi_cta) {
+        const unsigned int raw_blk = static_cast<unsigned int>((cfg.numel + 255) / 256);
+        const unsigned int blocks = (raw_blk < 256U) ? raw_blk : 256U;
+        auto* cnt_u32 = reinterpret_cast<unsigned int*>(d_logits_out);
+        check_cuda(
+            cudaMemsetAsync(cnt_u32, 0, sizeof(unsigned int), stream),
+            "v72_bce_zero_active"
+        );
+        v72_bce_count_active_kernel<<<blocks, 256U, 0U, stream>>>(targets_f32, cfg.numel, cnt_u32);
+        v72_bce_logits_loss_bwd_kernel<<<blocks, 256U, 0U, stream>>>(
+            cfg,
+            logits_f32,
+            targets_f32,
+            d_logits_out,
+            d_loss_sum_out,
+            cnt_u32
+        );
+        v72_bce_logits_loss_bwd_idx0_kernel<<<1U, 32U, 0U, stream>>>(
+            cfg,
+            logits_f32,
+            targets_f32,
+            d_logits_out,
+            d_loss_sum_out
+        );
+    } else {
+        v72_bce_logits_loss_bwd_kernel<<<1U, 256U, 0U, stream>>>(
+            cfg,
+            logits_f32,
+            targets_f32,
+            d_logits_out,
+            d_loss_sum_out,
+            nullptr
+        );
+    }
     check_cuda(cudaGetLastError(), "v72_bce_logits_loss_bwd");
 }
 
@@ -705,14 +959,59 @@ void launch_v72_cand_mse_loss_bwd(
     if (cfg.total_cands <= 0) {
         return;
     }
-    v72_cand_mse_loss_bwd_kernel<<<1U, 256U, 0U, stream>>>(
-        cfg,
-        q_pred_f32,
-        q_target_f32,
-        mask_opt,
-        d_q_pred_out,
-        d_loss_sum_out
-    );
+    const unsigned int raw_blk = static_cast<unsigned int>((cfg.total_cands + 255) / 256);
+    const unsigned int blocks = (raw_blk < 256U) ? raw_blk : 256U;
+    if (mask_opt == nullptr) {
+        v72_cand_mse_loss_bwd_kernel<<<blocks, 256U, 0U, stream>>>(
+            cfg,
+            q_pred_f32,
+            q_target_f32,
+            nullptr,
+            d_q_pred_out,
+            d_loss_sum_out,
+            nullptr
+        );
+    } else if (
+        cfg.total_cands >= 2048 && d_q_pred_out != q_pred_f32 && d_q_pred_out != q_target_f32 &&
+        d_q_pred_out != mask_opt
+    ) {
+        check_cuda(
+            cudaMemsetAsync(d_q_pred_out, 0, sizeof(float), stream),
+            "v72_cand_mse_zero_active"
+        );
+        v72_cand_mse_count_active_kernel<<<blocks, 256U, 0U, stream>>>(
+            mask_opt,
+            cfg.total_cands,
+            d_q_pred_out
+        );
+        v72_cand_mse_loss_bwd_kernel<<<blocks, 256U, 0U, stream>>>(
+            cfg,
+            q_pred_f32,
+            q_target_f32,
+            mask_opt,
+            d_q_pred_out,
+            d_loss_sum_out,
+            d_q_pred_out
+        );
+        v72_cand_mse_loss_bwd_idx0_kernel<<<1U, 32U, 0U, stream>>>(
+            cfg,
+            q_pred_f32,
+            q_target_f32,
+            mask_opt,
+            d_q_pred_out,
+            d_loss_sum_out
+        );
+    } else {
+        v72_cand_mse_loss_bwd_kernel<<<1U, 256U, 0U, stream>>>(
+            cfg,
+            q_pred_f32,
+            q_target_f32,
+            mask_opt,
+            d_q_pred_out,
+            d_loss_sum_out,
+            nullptr
+        );
+    }
     check_cuda(cudaGetLastError(), "v72_cand_mse_loss_bwd");
 }
 

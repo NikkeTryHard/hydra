@@ -36,7 +36,10 @@ using Sz = std::size_t;
 
 constexpr int kStemKRaw = 3 * kInCh;  // 3036
 constexpr int kHopperStemKPad = 3040;  // +4 zero BF16s (3040 % 16 == 0, 16B TMA/WGMMA aligned)
-constexpr int kHopperMaxChunkVal = 512;  // 51 MiB active WS < 60 MiB GH200 L2 (14% faster conv0/1)
+constexpr int kHopperMaxChunkBf16 = 384;  // 38.25 MiB (40.1 MB) active WS < 50 MB GH200 L2
+constexpr int kHopperMaxChunkF32 = 512;  // Full 128x128/256x64 FP32 FFMA occupancy on 132 SMs
+constexpr int kHopperCaBf16RowU4 = 36;  // 32 + 4 uint4 pad (+16 banks/row -> 0 bank conflicts)
+constexpr int kHopperCaBf16RowBf16x2 = kHopperCaBf16RowU4 * 4;  // 144 bfloat162/row
 
 bool query_is_hopper_device() noexcept {
     int dev = 0;
@@ -410,6 +413,74 @@ __global__ void __launch_bounds__(128, 8) mortal_bn_mish_im2col_hopper_kernel(
     }
 }
 
+struct BnMishIm2ColHopperF32Args {
+    const float* x_f32;  // [B, 34, 256]
+    const float* scale;  // [256]
+    const float* shift;  // [256]
+    float* col_f32;  // [B * 34, 768]
+    int B;
+    int chunks_per_b;
+};
+
+// Hopper sm_90a 4-warp (128-thread/CTA) 128-bit vectorized float4 BN+Mish+3-tap im2col for strict
+// IEEE FP32 / TF32. Two 64-thread groups process 2 rows in parallel across all 64 float4 channel
+// quads (256 ch) with 100% coalesced 128-bit loads/stores and bank-conflict-free SMEM, STACK: 0!
+__global__ void __launch_bounds__(128, 8) mortal_bn_mish_im2col_hopper_f32_kernel(
+    BnMishIm2ColHopperF32Args a
+) {
+    const int blk = static_cast<int>(blockIdx.x);
+    const int b = blk / a.chunks_per_b;
+    const int ch = blk - b * a.chunks_per_b;
+    if (b >= a.B) {
+        return;
+    }
+    const int step = (kLen + a.chunks_per_b - 1) / a.chunks_per_b;
+    const int l_begin = ch * step;
+    if (l_begin >= kLen) {
+        return;
+    }
+    const int l_end = (l_begin + step < kLen) ? (l_begin + step) : kLen;
+    const int l_lo = (l_begin > 0) ? (l_begin - 1) : 0;
+    const int l_hi = (l_end < kLen) ? (l_end + 1) : kLen;
+    const int n_eval = l_hi - l_lo;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int row_grp = tid >> 6;  // 0 or 1 (2 rows in parallel per CTA)
+    const int f4_col = tid & 63;  // 0..63 (256 channels / 4)
+
+    const float4 sc = __ldg(reinterpret_cast<const float4*>(a.scale) + f4_col);
+    const float4 sh = __ldg(reinterpret_cast<const float4*>(a.shift) + f4_col);
+
+    const Sz b_off_f4 = static_cast<Sz>(b) * static_cast<Sz>(kLen * 64);
+    const auto* xb_f4 = reinterpret_cast<const float4*>(a.x_f32) + b_off_f4;
+    auto* col_f4 = reinterpret_cast<float4*>(a.col_f32);
+
+    extern __shared__ float4 s_bn_mish_f4[];  // [n_eval][64], 16B aligned, bank-conflict-free!
+
+    for (int r = row_grp; r < n_eval; r += 2) {
+        const int l = l_lo + r;
+        const float4 xv = __ldg(xb_f4 + static_cast<Sz>(l) * 64U + static_cast<Sz>(f4_col));
+        s_bn_mish_f4[r * 64 + f4_col] = make_float4(
+            mish_f32(fmaf(xv.x, sc.x, sh.x)),
+            mish_f32(fmaf(xv.y, sc.y, sh.y)),
+            mish_f32(fmaf(xv.z, sc.z, sh.z)),
+            mish_f32(fmaf(xv.w, sc.w, sh.w))
+        );
+    }
+    __syncthreads();
+
+    const float4 z4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    for (int l = l_begin + row_grp; l < l_end; l += 2) {
+        const int r = l - l_lo;
+        const Sz row_f4 = (static_cast<Sz>(b) * kLen + static_cast<Sz>(l)) * 192U;
+        col_f4[row_f4 + static_cast<Sz>(f4_col)] =
+            (l > 0) ? s_bn_mish_f4[(r - 1) * 64 + f4_col] : z4;
+        col_f4[row_f4 + 64U + static_cast<Sz>(f4_col)] = s_bn_mish_f4[r * 64 + f4_col];
+        col_f4[row_f4 + 128U + static_cast<Sz>(f4_col)] =
+            (l + 1 < kLen) ? s_bn_mish_f4[(r + 1) * 64 + f4_col] : z4;
+    }
+}
+
 struct CaResAddFusedArgs {
     float* x_nlc;  // [B, 34, 256] FP32 residual stream (updated in-place!)
     const void* h_ptr;  // Bf16* when h_is_bf16 else float* [B, 34, 256]
@@ -442,7 +513,9 @@ struct CaResAddHopperArgs {
 // - 17 warps cover kLen=34 in 2 exact full passes (c_splits==1) or 1 exact pass (c_splits==2) with
 //   ZERO warp-tail idle iterations (eliminates 34 % 16 == 2 14/16-warp stall in Pass-3!).
 // - Splits C=256 across grid.y (c_splits in {1,2,4,8}) for B<=64 so Pass-2 batches saturate SMs.
-// - 2-way parallel x 4-way ILP unrolled l=0..33 FP32 reduction breaks the 34-step FADD chain (<1e-6).
+// - Zero SMEM bank conflicts across all phases: s_h padded to 36 uint4/row (+16 banks/row),
+//   32-bit bfloat162 4-quarter reduction (zero LDS.U16, 2x fewer SMEM loads), and split
+//   s_gate_lo/s_gate_hi (eliminates 2-way gate_f4 stride-2 conflicts!).
 // - 100% coalesced float4 fc0 (16 full warps) & fc1 (4-lane shuffle) kills strided L1/L2 stalls.
 // - Register-scoped two-half (4+4 ch) Step 5 keeps peak live regs <= 56 (STACK: 0 at 2 CTAs/SM!).
 __global__ void __launch_bounds__(544, 2) mortal_ca_resadd_hopper_kernel(CaResAddHopperArgs a) {
@@ -459,26 +532,285 @@ __global__ void __launch_bounds__(544, 2) mortal_ca_resadd_hopper_kernel(CaResAd
     const auto* hb_u4 = reinterpret_cast<const uint4*>(a.h_bf16 + base);
     auto* col_u4 = reinterpret_cast<uint4*>(a.next_col);
 
-    alignas(16) __shared__ uint4 s_h[kLen][32];  // 17,408 B (reused for post-BN-Mish BF16!)
+    alignas(16) __shared__ uint4 s_h[kLen][kHopperCaBf16RowU4];  // 19,584 B (reused for im2col!)
     alignas(16) __shared__ float s_avg[kC];  // 1,024 B
     alignas(16) __shared__ float s_mx[kC];  // 1,024 B
+    alignas(16) __shared__ float s_psum[3][kC];  // 3,072 B (quarters 1..3 partial sums)
+    alignas(16) __shared__ float s_pmx[3][kC];  // 3,072 B (quarters 1..3 partial maxes)
     alignas(16) __shared__ float s_h1_avg[kCaHidden];  // 64 B
     alignas(16) __shared__ float s_h1_mx[kCaHidden];  // 64 B
-    alignas(16) __shared__ float s_gate[kC];  // 1,024 B
+    alignas(16) __shared__ float s_gate_lo[132];  // 528 B (+4 pad shifts s_gate_hi by +4 banks)
+    alignas(16) __shared__ float s_gate_hi[128];  // 512 B
 
     // 17 warps x 2 exact full passes cover all 34 rows with zero idle warps!
     s_h[warp][lane] = __ldg(hb_u4 + static_cast<Sz>(warp) * 32U + static_cast<Sz>(lane));
     s_h[warp + 17][lane] = __ldg(hb_u4 + static_cast<Sz>(warp + 17) * 32U + static_cast<Sz>(lane));
     __syncthreads();
 
-    // 2 halves/channel x 4-way ILP unrolled FP32 reduction across l=0..33 (bit-exact max, <1e-6 avg)
+    // 4-quarter x 32-bit bfloat162 vectorized FP32 reduction across l=0..33 (0 bank conflicts!)
+    {
+        float psum_a = 0.0F;
+        float psum_b = 0.0F;
+        float pmx_a = -1.0e30F;
+        float pmx_b = -1.0e30F;
+        const int pair = tid & 127;
+        const int q = tid >> 7;
+        if (tid < 512) {
+            const auto* s_h2 = reinterpret_cast<const __nv_bfloat162*>(s_h);
+            const int l0 = (q == 0) ? 0 : ((q == 1) ? 9 : ((q == 2) ? 17 : 26));
+            float sa0 = 0.0F;
+            float sa1 = 0.0F;
+            float sb0 = 0.0F;
+            float sb1 = 0.0F;
+            float ma0 = -1.0e30F;
+            float ma1 = -1.0e30F;
+            float mb0 = -1.0e30F;
+            float mb1 = -1.0e30F;
+#pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+                const float2 f0 =
+                    __bfloat1622float2(s_h2[(l0 + j) * kHopperCaBf16RowBf16x2 + pair]);
+                const float2 f1 =
+                    __bfloat1622float2(s_h2[(l0 + j + 1) * kHopperCaBf16RowBf16x2 + pair]);
+                sa0 += f0.x;
+                sb0 += f0.y;
+                sa1 += f1.x;
+                sb1 += f1.y;
+                ma0 = fmaxf(ma0, f0.x);
+                mb0 = fmaxf(mb0, f0.y);
+                ma1 = fmaxf(ma1, f1.x);
+                mb1 = fmaxf(mb1, f1.y);
+            }
+            psum_a = sa0 + sa1;
+            psum_b = sb0 + sb1;
+            pmx_a = fmaxf(ma0, ma1);
+            pmx_b = fmaxf(mb0, mb1);
+            if ((q & 1) == 0) {
+                const float2 f8 =
+                    __bfloat1622float2(s_h2[(l0 + 8) * kHopperCaBf16RowBf16x2 + pair]);
+                psum_a += f8.x;
+                psum_b += f8.y;
+                pmx_a = fmaxf(pmx_a, f8.x);
+                pmx_b = fmaxf(pmx_b, f8.y);
+            }
+            if (q > 0) {
+                reinterpret_cast<float2*>(s_psum[q - 1])[pair] = make_float2(psum_a, psum_b);
+                reinterpret_cast<float2*>(s_pmx[q - 1])[pair] = make_float2(pmx_a, pmx_b);
+            }
+        }
+        __syncthreads();
+        if (tid < 128) {
+            const float2 p1 = reinterpret_cast<const float2*>(s_psum[0])[pair];
+            const float2 p2 = reinterpret_cast<const float2*>(s_psum[1])[pair];
+            const float2 p3 = reinterpret_cast<const float2*>(s_psum[2])[pair];
+            const float inv_len = 1.0F / static_cast<float>(kLen);
+            reinterpret_cast<float2*>(s_avg)[pair] = make_float2(
+                ((psum_a + p1.x) + (p2.x + p3.x)) * inv_len,
+                ((psum_b + p1.y) + (p2.y + p3.y)) * inv_len
+            );
+            const float2 m1 = reinterpret_cast<const float2*>(s_pmx[0])[pair];
+            const float2 m2 = reinterpret_cast<const float2*>(s_pmx[1])[pair];
+            const float2 m3 = reinterpret_cast<const float2*>(s_pmx[2])[pair];
+            reinterpret_cast<float2*>(s_mx)[pair] = make_float2(
+                fmaxf(fmaxf(pmx_a, m1.x), fmaxf(m2.x, m3.x)),
+                fmaxf(fmaxf(pmx_b, m1.y), fmaxf(m2.y, m3.y))
+            );
+        }
+    }
+    __syncthreads();
+
+    // 16 full warps compute fc0 (256 -> 16) + Mish via 100% coalesced float4 + warp shuffle
+    if (warp < 16) {
+        const auto* w0k4 = reinterpret_cast<const float4*>(a.fc0_w + static_cast<Sz>(warp) * kC);
+        const auto* avg4 = reinterpret_cast<const float4*>(s_avg);
+        const auto* mx4 = reinterpret_cast<const float4*>(s_mx);
+        const float4 w0 = __ldg(w0k4 + lane);
+        const float4 w1 = __ldg(w0k4 + 32 + lane);
+        const float4 a0 = avg4[lane];
+        const float4 a1 = avg4[32 + lane];
+        const float4 mx0 = mx4[lane];
+        const float4 mx1 = mx4[32 + lane];
+        float da = fmaf(w0.x, a0.x, fmaf(w0.y, a0.y, fmaf(w0.z, a0.z, w0.w * a0.w)));
+        da = fmaf(w1.x, a1.x, fmaf(w1.y, a1.y, fmaf(w1.z, a1.z, fmaf(w1.w, a1.w, da))));
+        float dm = fmaf(w0.x, mx0.x, fmaf(w0.y, mx0.y, fmaf(w0.z, mx0.z, w0.w * mx0.w)));
+        dm = fmaf(w1.x, mx1.x, fmaf(w1.y, mx1.y, fmaf(w1.z, mx1.z, fmaf(w1.w, mx1.w, dm))));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            da += __shfl_xor_sync(0xFFFFFFFFU, da, off);
+            dm += __shfl_xor_sync(0xFFFFFFFFU, dm, off);
+        }
+        if (lane == 0) {
+            const float b0 = __ldg(a.fc0_b + warp);
+            s_h1_avg[warp] = mish_f32(da + b0);
+            s_h1_mx[warp] = mish_f32(dm + b0);
+        }
+    }
+    __syncthreads();
+
+    // 100% coalesced float4 fc1 (16 -> c_per_sp) + sigmoid gate into bank-conflict-free split halves
+    if (tid < 512) {
+        const int c_per_sp = kC / a.c_splits;
+        const int c_off = sp * c_per_sp;
+        const int n_f4 = c_per_sp * 4;
+        const auto* w1_f4 =
+            reinterpret_cast<const float4*>(a.fc1_w + static_cast<Sz>(c_off) * kCaHidden);
+        const auto* h1a4 = reinterpret_cast<const float4*>(s_h1_avg);
+        const auto* h1m4 = reinterpret_cast<const float4*>(s_h1_mx);
+        for (int idx = tid; idx < n_f4; idx += 512) {
+            const int loc_c = idx >> 2;
+            const int q = idx & 3;
+            const float4 w = __ldg(w1_f4 + idx);
+            const float4 ha = h1a4[q];
+            const float4 hm = h1m4[q];
+            float za = fmaf(w.x, ha.x, fmaf(w.y, ha.y, fmaf(w.z, ha.z, w.w * ha.w)));
+            float zm = fmaf(w.x, hm.x, fmaf(w.y, hm.y, fmaf(w.z, hm.z, w.w * hm.w)));
+            za += __shfl_xor_sync(0xFFFFFFFFU, za, 2);
+            zm += __shfl_xor_sync(0xFFFFFFFFU, zm, 2);
+            za += __shfl_xor_sync(0xFFFFFFFFU, za, 1);
+            zm += __shfl_xor_sync(0xFFFFFFFFU, zm, 1);
+            if (q == 0) {
+                const int c_glob = c_off + loc_c;
+                const float b1 = __ldg(a.fc1_b + c_glob);
+                const float gval = 1.0F / (1.0F + __expf(-((za + b1) + (zm + b1))));
+                const int g_idx = ((c_glob >> 3) << 2) | (c_glob & 3);
+                if ((c_glob & 4) == 0) {
+                    s_gate_lo[g_idx] = gval;
+                } else {
+                    s_gate_hi[g_idx] = gval;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Update x_nlc (float4) + compute next BN+Mish into s_h (reused SMEM!) for this CTA's slice.
+    // c_splits==1: l_step=17 (2 exact passes, zero idle warps); c_splits==2: l_step=34 (1 exact pass).
+    // Half-scoped loads keep peak live registers <= 56 so 2 CTAs/SM run with STACK: 0!
+    const int u4_per_sp = 32 / a.c_splits;
+    const int u4_off = sp * u4_per_sp;
+    const int u_loc = tid & (u4_per_sp - 1);
+    const int u_glob = u4_off + u_loc;
+    const int l_start = tid / u4_per_sp;
+    const int l_step = 544 / u4_per_sp;
+
+    if (l_start < kLen) {
+        const auto* gate_lo_f4 = reinterpret_cast<const float4*>(s_gate_lo);
+        const auto* gate_hi_f4 = reinterpret_cast<const float4*>(s_gate_hi);
+        const auto* ns_f4 = reinterpret_cast<const float4*>(a.next_bn_s) + u_glob * 2;
+        const auto* nb_f4 = reinterpret_cast<const float4*>(a.next_bn_b) + u_glob * 2;
+
+        for (int l = l_start; l < kLen; l += l_step) {
+            const uint4 hu = s_h[l][u_glob];
+            const Sz x_idx = (static_cast<Sz>(l) * 32U + static_cast<Sz>(u_glob)) * 2U;
+            uint2 y0{};
+            {
+                const float4 g0 = gate_lo_f4[u_glob];
+                const float4 ns0 = __ldg(ns_f4);
+                const float4 nb0 = __ldg(nb_f4);
+                const float4 x0 = xb_f4[x_idx];
+                const float4 h0 = unpack_bf16x4(hu.x, hu.y);
+                const float n0 = fmaf(h0.x, g0.x, x0.x);
+                const float n1 = fmaf(h0.y, g0.y, x0.y);
+                const float n2 = fmaf(h0.z, g0.z, x0.z);
+                const float n3 = fmaf(h0.w, g0.w, x0.w);
+                xb_f4[x_idx] = make_float4(n0, n1, n2, n3);
+                y0 = pack_bf16x4(
+                    mish_f32(fmaf(n0, ns0.x, nb0.x)),
+                    mish_f32(fmaf(n1, ns0.y, nb0.y)),
+                    mish_f32(fmaf(n2, ns0.z, nb0.z)),
+                    mish_f32(fmaf(n3, ns0.w, nb0.w))
+                );
+            }
+            uint2 y1{};
+            {
+                const float4 g1 = gate_hi_f4[u_glob];
+                const float4 ns1 = __ldg(ns_f4 + 1);
+                const float4 nb1 = __ldg(nb_f4 + 1);
+                const float4 x1 = xb_f4[x_idx + 1U];
+                const float4 h1 = unpack_bf16x4(hu.z, hu.w);
+                const float n4 = fmaf(h1.x, g1.x, x1.x);
+                const float n5 = fmaf(h1.y, g1.y, x1.y);
+                const float n6 = fmaf(h1.z, g1.z, x1.z);
+                const float n7 = fmaf(h1.w, g1.w, x1.w);
+                xb_f4[x_idx + 1U] = make_float4(n4, n5, n6, n7);
+                y1 = pack_bf16x4(
+                    mish_f32(fmaf(n4, ns1.x, nb1.x)),
+                    mish_f32(fmaf(n5, ns1.y, nb1.y)),
+                    mish_f32(fmaf(n6, ns1.z, nb1.z)),
+                    mish_f32(fmaf(n7, ns1.w, nb1.w))
+                );
+            }
+            s_h[l][u_glob] = make_uint4(y0.x, y0.y, y1.x, y1.y);
+        }
+    }
+    __syncthreads();
+
+    // Emit 128-bit coalesced 3-tap im2col for this CTA's channel slice directly from SMEM s_h!
+    const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
+    for (int l = l_start; l < kLen; l += l_step) {
+        const Sz row_u4 = (static_cast<Sz>(b) * kLen + static_cast<Sz>(l)) * 96U;
+        col_u4[row_u4 + static_cast<Sz>(u_glob)] = (l > 0) ? s_h[l - 1][u_glob] : z4;
+        col_u4[row_u4 + 32U + static_cast<Sz>(u_glob)] = s_h[l][u_glob];
+        col_u4[row_u4 + 64U + static_cast<Sz>(u_glob)] = (l + 1 < kLen) ? s_h[l + 1][u_glob] : z4;
+    }
+}
+
+struct CaResAddHopperF32Args {
+    float* x_nlc;  // [B, 34, 256] FP32 residual stream (updated in-place!)
+    const float* h_f32;  // [B, 34, 256] FP32
+    const float* fc0_w;  // [16, 256]
+    const float* fc0_b;  // [16]
+    const float* fc1_w;  // [256, 16]
+    const float* fc1_b;  // [256]
+    const float* next_bn_s;  // [256]
+    const float* next_bn_b;  // [256]
+    float* next_col;  // [B * 34, 768] FP32
+    int B;
+    int c_splits;  // power of 2 in {1, 2, 4, 8}; partitions C=256 across blockIdx.y
+};
+
+// Hopper sm_90a 17-warp (544-thread/CTA) 128-bit float4 fused CA + ResAdd + NextBN+Mish+im2col
+// for strict IEEE FP32 / TF32. Caches h_nlc[34][256] in 34 KiB SMEM (single DRAM read of h, reused
+// in-place for post-BN-Mish 3-tap im2col), 0 bank conflicts across all phases/splits, STACK: 0!
+__global__ void __launch_bounds__(544, 2) mortal_ca_resadd_hopper_f32_kernel(
+    CaResAddHopperF32Args a
+) {
+    const int b = static_cast<int>(blockIdx.x);
+    const int sp = static_cast<int>(blockIdx.y);
+    if (b >= a.B || sp >= a.c_splits) {
+        return;
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const Sz base = static_cast<Sz>(b) * static_cast<Sz>(kLen * kC);
+    auto* xb_f4 = reinterpret_cast<float4*>(a.x_nlc + base);
+    const auto* hb_f4 = reinterpret_cast<const float4*>(a.h_f32 + base);
+    auto* col_f4 = reinterpret_cast<float4*>(a.next_col);
+
+    alignas(16) __shared__ float4 s_h[kLen][64];  // 34,816 B (single read of h, reused for im2col!)
+    alignas(16) __shared__ float s_avg[kC];  // 1,024 B
+    alignas(16) __shared__ float s_mx[kC];  // 1,024 B
+    alignas(16) __shared__ float s_h1_avg[kCaHidden];  // 64 B
+    alignas(16) __shared__ float s_h1_mx[kCaHidden];  // 64 B
+    alignas(16) __shared__ float s_gate[kC];  // 1,024 B
+
+    // 17 warps x 4 exact 128-bit passes cover all 34 x 64 = 2,176 float4s with zero idle warps!
+    s_h[warp][lane] = __ldg(hb_f4 + static_cast<Sz>(warp) * 64U + static_cast<Sz>(lane));
+    s_h[warp][lane + 32] = __ldg(hb_f4 + static_cast<Sz>(warp) * 64U + static_cast<Sz>(lane + 32));
+    s_h[warp + 17][lane] = __ldg(hb_f4 + static_cast<Sz>(warp + 17) * 64U + static_cast<Sz>(lane));
+    s_h[warp + 17][lane + 32] =
+        __ldg(hb_f4 + static_cast<Sz>(warp + 17) * 64U + static_cast<Sz>(lane + 32));
+    __syncthreads();
+
+    // 2 halves/channel x 4-way ILP unrolled FP32 reduction across l=0..33 (32-bit LDS, 0 conflicts)
     {
         float psum = 0.0F;
         float pmx = -1.0e30F;
         const int c = tid & 255;
         const int half = tid >> 8;
         if (tid < 512) {
-            const auto* s_hb = reinterpret_cast<const Bf16*>(s_h);
+            const auto* s_hf = reinterpret_cast<const float*>(s_h);
             const int l0 = half * 17;
             float s0 = 0.0F;
             float s1 = 0.0F;
@@ -490,10 +822,10 @@ __global__ void __launch_bounds__(544, 2) mortal_ca_resadd_hopper_kernel(CaResAd
             float m3 = -1.0e30F;
 #pragma unroll
             for (int j = 0; j < 16; j += 4) {
-                const float v0 = __bfloat162float(s_hb[(l0 + j + 0) * kC + c]);
-                const float v1 = __bfloat162float(s_hb[(l0 + j + 1) * kC + c]);
-                const float v2 = __bfloat162float(s_hb[(l0 + j + 2) * kC + c]);
-                const float v3 = __bfloat162float(s_hb[(l0 + j + 3) * kC + c]);
+                const float v0 = s_hf[(l0 + j + 0) * kC + c];
+                const float v1 = s_hf[(l0 + j + 1) * kC + c];
+                const float v2 = s_hf[(l0 + j + 2) * kC + c];
+                const float v3 = s_hf[(l0 + j + 3) * kC + c];
                 s0 += v0;
                 s1 += v1;
                 s2 += v2;
@@ -503,7 +835,7 @@ __global__ void __launch_bounds__(544, 2) mortal_ca_resadd_hopper_kernel(CaResAd
                 m2 = fmaxf(m2, v2);
                 m3 = fmaxf(m3, v3);
             }
-            const float v16 = __bfloat162float(s_hb[(l0 + 16) * kC + c]);
+            const float v16 = s_hf[(l0 + 16) * kC + c];
             psum = ((s0 + s1) + (s2 + s3)) + v16;
             pmx = fmaxf(fmaxf(fmaxf(m0, m1), fmaxf(m2, m3)), v16);
             if (half == 1) {
@@ -577,74 +909,84 @@ __global__ void __launch_bounds__(544, 2) mortal_ca_resadd_hopper_kernel(CaResAd
     }
     __syncthreads();
 
-    // Update x_nlc (float4) + compute next BN+Mish into s_h (reused SMEM!) for this CTA's slice.
-    // c_splits==1: l_step=17 (2 exact passes, zero idle warps); c_splits==2: l_step=34 (1 exact pass).
-    // Half-scoped loads keep peak live registers <= 56 so 2 CTAs/SM run with STACK: 0!
-    const int u4_per_sp = 32 / a.c_splits;
-    const int u4_off = sp * u4_per_sp;
-    const int u_loc = tid & (u4_per_sp - 1);
-    const int u_glob = u4_off + u_loc;
-    const int l_start = tid / u4_per_sp;
-    const int l_step = 544 / u4_per_sp;
+    // Update x_nlc (float4) + compute next BN+Mish into s_h (reused SMEM!) + emit 3-tap im2col!
+    const auto* gate_f4 = reinterpret_cast<const float4*>(s_gate);
+    const auto* ns_f4 = reinterpret_cast<const float4*>(a.next_bn_s);
+    const auto* nb_f4 = reinterpret_cast<const float4*>(a.next_bn_b);
+    const float4 z4 = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
 
-    if (l_start < kLen) {
-        const auto* gate_f4 = reinterpret_cast<const float4*>(s_gate) + u_glob * 2;
-        const auto* ns_f4 = reinterpret_cast<const float4*>(a.next_bn_s) + u_glob * 2;
-        const auto* nb_f4 = reinterpret_cast<const float4*>(a.next_bn_b) + u_glob * 2;
-
-        for (int l = l_start; l < kLen; l += l_step) {
-            const uint4 hu = s_h[l][u_glob];
-            const Sz x_idx = (static_cast<Sz>(l) * 32U + static_cast<Sz>(u_glob)) * 2U;
-            uint2 y0{};
-            {
-                const float4 g0 = gate_f4[0];
-                const float4 ns0 = __ldg(ns_f4);
-                const float4 nb0 = __ldg(nb_f4);
-                const float4 x0 = xb_f4[x_idx];
-                const float4 h0 = unpack_bf16x4(hu.x, hu.y);
-                const float n0 = fmaf(h0.x, g0.x, x0.x);
-                const float n1 = fmaf(h0.y, g0.y, x0.y);
-                const float n2 = fmaf(h0.z, g0.z, x0.z);
-                const float n3 = fmaf(h0.w, g0.w, x0.w);
+    if (a.c_splits == 1) {
+        for (int half_c = 0; half_c < 2; ++half_c) {
+            const int u_glob = half_c * 32 + lane;
+            const float4 g = gate_f4[u_glob];
+            const float4 ns = __ldg(ns_f4 + u_glob);
+            const float4 nb = __ldg(nb_f4 + u_glob);
+            for (int row_p = 0; row_p < 2; ++row_p) {
+                const int l = warp + row_p * 17;
+                const float4 hv = s_h[l][u_glob];
+                const Sz x_idx = static_cast<Sz>(l) * 64U + static_cast<Sz>(u_glob);
+                const float4 xv = xb_f4[x_idx];
+                const float n0 = fmaf(hv.x, g.x, xv.x);
+                const float n1 = fmaf(hv.y, g.y, xv.y);
+                const float n2 = fmaf(hv.z, g.z, xv.z);
+                const float n3 = fmaf(hv.w, g.w, xv.w);
                 xb_f4[x_idx] = make_float4(n0, n1, n2, n3);
-                y0 = pack_bf16x4(
-                    mish_f32(fmaf(n0, ns0.x, nb0.x)),
-                    mish_f32(fmaf(n1, ns0.y, nb0.y)),
-                    mish_f32(fmaf(n2, ns0.z, nb0.z)),
-                    mish_f32(fmaf(n3, ns0.w, nb0.w))
+                s_h[l][u_glob] = make_float4(
+                    mish_f32(fmaf(n0, ns.x, nb.x)),
+                    mish_f32(fmaf(n1, ns.y, nb.y)),
+                    mish_f32(fmaf(n2, ns.z, nb.z)),
+                    mish_f32(fmaf(n3, ns.w, nb.w))
                 );
             }
-            uint2 y1{};
-            {
-                const float4 g1 = gate_f4[1];
-                const float4 ns1 = __ldg(ns_f4 + 1);
-                const float4 nb1 = __ldg(nb_f4 + 1);
-                const float4 x1 = xb_f4[x_idx + 1U];
-                const float4 h1 = unpack_bf16x4(hu.z, hu.w);
-                const float n4 = fmaf(h1.x, g1.x, x1.x);
-                const float n5 = fmaf(h1.y, g1.y, x1.y);
-                const float n6 = fmaf(h1.z, g1.z, x1.z);
-                const float n7 = fmaf(h1.w, g1.w, x1.w);
-                xb_f4[x_idx + 1U] = make_float4(n4, n5, n6, n7);
-                y1 = pack_bf16x4(
-                    mish_f32(fmaf(n4, ns1.x, nb1.x)),
-                    mish_f32(fmaf(n5, ns1.y, nb1.y)),
-                    mish_f32(fmaf(n6, ns1.z, nb1.z)),
-                    mish_f32(fmaf(n7, ns1.w, nb1.w))
-                );
-            }
-            s_h[l][u_glob] = make_uint4(y0.x, y0.y, y1.x, y1.y);
         }
-    }
-    __syncthreads();
-
-    // Emit 128-bit coalesced 3-tap im2col for this CTA's channel slice directly from SMEM s_h!
-    const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
-    for (int l = l_start; l < kLen; l += l_step) {
-        const Sz row_u4 = (static_cast<Sz>(b) * kLen + static_cast<Sz>(l)) * 96U;
-        col_u4[row_u4 + static_cast<Sz>(u_glob)] = (l > 0) ? s_h[l - 1][u_glob] : z4;
-        col_u4[row_u4 + 32U + static_cast<Sz>(u_glob)] = s_h[l][u_glob];
-        col_u4[row_u4 + 64U + static_cast<Sz>(u_glob)] = (l + 1 < kLen) ? s_h[l + 1][u_glob] : z4;
+        __syncthreads();
+        for (int row_p = 0; row_p < 2; ++row_p) {
+            const int l = warp + row_p * 17;
+            const Sz row_f4 = (static_cast<Sz>(b) * kLen + static_cast<Sz>(l)) * 192U;
+            for (int half_c = 0; half_c < 2; ++half_c) {
+                const int u_glob = half_c * 32 + lane;
+                col_f4[row_f4 + static_cast<Sz>(u_glob)] = (l > 0) ? s_h[l - 1][u_glob] : z4;
+                col_f4[row_f4 + 64U + static_cast<Sz>(u_glob)] = s_h[l][u_glob];
+                col_f4[row_f4 + 128U + static_cast<Sz>(u_glob)] =
+                    (l + 1 < kLen) ? s_h[l + 1][u_glob] : z4;
+            }
+        }
+    } else {
+        const int f4_per_sp = 64 / a.c_splits;
+        const int f4_off = sp * f4_per_sp;
+        const int u_loc = tid & (f4_per_sp - 1);
+        const int u_glob = f4_off + u_loc;
+        const int l_start = tid / f4_per_sp;
+        const int l_step = 544 / f4_per_sp;
+        if (l_start < kLen) {
+            const float4 g = gate_f4[u_glob];
+            const float4 ns = __ldg(ns_f4 + u_glob);
+            const float4 nb = __ldg(nb_f4 + u_glob);
+            for (int l = l_start; l < kLen; l += l_step) {
+                const float4 hv = s_h[l][u_glob];
+                const Sz x_idx = static_cast<Sz>(l) * 64U + static_cast<Sz>(u_glob);
+                const float4 xv = xb_f4[x_idx];
+                const float n0 = fmaf(hv.x, g.x, xv.x);
+                const float n1 = fmaf(hv.y, g.y, xv.y);
+                const float n2 = fmaf(hv.z, g.z, xv.z);
+                const float n3 = fmaf(hv.w, g.w, xv.w);
+                xb_f4[x_idx] = make_float4(n0, n1, n2, n3);
+                s_h[l][u_glob] = make_float4(
+                    mish_f32(fmaf(n0, ns.x, nb.x)),
+                    mish_f32(fmaf(n1, ns.y, nb.y)),
+                    mish_f32(fmaf(n2, ns.z, nb.z)),
+                    mish_f32(fmaf(n3, ns.w, nb.w))
+                );
+            }
+        }
+        __syncthreads();
+        for (int l = l_start; l < kLen; l += l_step) {
+            const Sz row_f4 = (static_cast<Sz>(b) * kLen + static_cast<Sz>(l)) * 192U;
+            col_f4[row_f4 + static_cast<Sz>(u_glob)] = (l > 0) ? s_h[l - 1][u_glob] : z4;
+            col_f4[row_f4 + 64U + static_cast<Sz>(u_glob)] = s_h[l][u_glob];
+            col_f4[row_f4 + 128U + static_cast<Sz>(u_glob)] =
+                (l + 1 < kLen) ? s_h[l + 1][u_glob] : z4;
+        }
     }
 }
 
@@ -1199,15 +1541,20 @@ MortalLtDiskCache& mortal_lt_disk_cache() {
 }
 
 bool mortal_lt_autotune_disabled() noexcept {
-    const char* env = std::getenv("HYDRA3_DISABLE_LT_AUTOTUNE");
-    return env != nullptr && env[0] == '1';
+    const char* const env_dis = std::getenv("HYDRA3_DISABLE_LT_AUTOTUNE");
+    if (env_dis != nullptr && env_dis[0] == '1') {
+        return true;
+    }
+    const char* const env_fast = std::getenv("HYDRA3_CUBLAS_FAST_PROBE");
+    return env_fast != nullptr && env_fast[0] == '1';
 }
 
 int mortal_lt_max_canonical_n(const LtShapeKey& k) noexcept {
     if (k.m == kDqnOut && k.k == kFcDim) {
         return 65535;
     }
-    return (k.m == kFcDim && k.k == kFlatDim) ? kHopperMaxChunkVal : (kHopperMaxChunkVal * kLen);
+    const int max_chunk = (k.out_bf16 <= 1) ? kHopperMaxChunkBf16 : kHopperMaxChunkF32;
+    return (k.m == kFcDim && k.k == kFlatDim) ? max_chunk : (max_chunk * kLen);
 }
 
 int mortal_lt_batch_tier(const LtShapeKey& k) noexcept {
@@ -1216,8 +1563,8 @@ int mortal_lt_batch_tier(const LtShapeKey& k) noexcept {
     if (k.m == kDqnOut && k.k == kFcDim) {
         return 0;
     }
-    // Tier 0: tiny-batch / Pass-2 (B <= 32) -> small-N / tall-M Hopper WGMMA tile.
-    // Tier 1: large-batch / Pass-1 (B >= 64, up to B = 512) -> wide L2-resident Hopper WGMMA tile.
+    // Tier 0: tiny-batch / Pass-2 (B <= 32) -> small-N / tall-M Hopper tile.
+    // Tier 1: large-batch / Pass-1 (B >= 64, up to 384 BF16 / 256 FP32) -> L2-resident Hopper tile.
     // HeadFC uses n == B (m == kFcDim, k == kFlatDim); Stem/Conv0-1/HeadConv use n == B * kLen.
     const int n_small_max = (k.m == kFcDim && k.k == kFlatDim) ? 32 : (32 * kLen);
     return (k.n <= n_small_max) ? 0 : 1;
@@ -1330,8 +1677,8 @@ void mortal_lt_load_disk_locked(MortalLtDiskCache& c) {
         }
         if (ok) {
             c.algos[mortal_lt_cache_key(sig, k)] = algo;
-            // Ignore stale B > kHopperMaxChunkVal (e.g. legacy B=1024) entries for canonical Tier-1
-            // selection so B=512 L2-resident tiles tune fresh; within a tier, prefer largest n.
+            // Ignore stale B > max_chunk (e.g. legacy B=512/1024) entries for canonical Tier-1
+            // selection so 50 MB L2-resident chunks tune fresh; within a tier, prefer largest n.
             if (k.n <= mortal_lt_max_canonical_n(k)) {
                 const std::string mk_key = mortal_lt_canonical_mk_key(sig, k);
                 const auto nit = c.canonical_mk_best_n.find(mk_key);
@@ -1537,10 +1884,11 @@ struct MortalNetWorkspace {
     static constexpr int kNumBuckets = 14;
     static constexpr int kBuckets[kNumBuckets] =
         {16, 32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096};
-    // Hopper GH200 (132 SMs, 96 GB HBM3, 60 MiB L2): chunk_cap=512 keeps active working set
-    // (x_nlc + h_nlc_bf16 + col_bf16 = ~51 MiB < 60 MiB L2) L2-resident (+14% faster conv0/1 vs
-    // B=1024), while intermediate buckets {192, 384} eliminate 26% Pass-1 tail padding waste.
-    static constexpr int kHopperMaxChunk = kHopperMaxChunkVal;
+    // Hopper GH200 (132 SMs, 96 GB HBM3, 50 MB L2):
+    //   - BF16 chunk_cap=384: x_nlc (13.4 MB) + h_nlc_bf16 (6.7 MB) + col_bf16 (20.1 MB) = 40.1 MB
+    //     active activations (< 50 MB L2 with ~10 MB headroom for weights/prefetch).
+    //   - FP32/TF32 chunk_cap=256: x_nlc (8.9 MB) + h_nlc (8.9 MB) + col_f32 (26.7 MB) = 44.6 MB
+    //     active activations (< 50 MB L2, avoiding the 89.1 MB L2 blowout at B=512).
     static constexpr int kNumHopperBuckets = 10;
     static constexpr int kHopperBuckets[kNumHopperBuckets] =
         {4, 8, 16, 32, 64, 128, 192, 256, 384, 512};
@@ -1592,7 +1940,9 @@ struct MortalNetWorkspace {
         max_b = max_batch;
         prec = p;
         is_hopper = query_is_hopper_device();
-        chunk_cap = is_hopper ? std::min(max_b, kHopperMaxChunk) : max_b;
+        const int hopper_max_chunk =
+            (prec == MortalPrecision::Bf16) ? kHopperMaxChunkBf16 : kHopperMaxChunkF32;
+        chunk_cap = is_hopper ? std::min(max_b, hopper_max_chunk) : max_b;
 
         ck_bl(cublasCreate(&cublas), "mortal cublasCreate");
         // Hopper requires >=32 MiB cuBLAS workspace to unlock all sm_90a WGMMA / Stream-K kernels;
@@ -1755,13 +2105,13 @@ struct MortalNetWorkspace {
             // 1. Enforce CUBLASLT_REDUCTION_SCHEME_NONE (zero split-K non-associativity & zero
             //    splitKreduce_kernel launch tax on small batches!).
             // 2. Maintain TWO canonical (m, k, out_bf16, tier) algo sets: tier 0 (B <= 32 Pass-2 /
-            //    tail small-N WGMMA tile) and tier 1 (B >= 64..1024 wide WGMMA tile).
-            // 3. When HYDRA_GH200_LT_CACHE is set, autotune once per tier with 5-iter median + RAII
-            //    events and persist under mortal_v3; else rank-0 heuristic for that tier.
+            //    tail small-N WGMMA tile) and tier 1 (B >= 64..384 L2-resident wide WGMMA tile).
+            // 3. Autotune once per tier on Hopper (unless HYDRA3_DISABLE_LT_AUTOTUNE/FAST_PROBE=1)
+            //    with 5-iter median + RAII events and persist under mortal_v3 when cache env is set.
             const MortalDeviceSig sig = query_mortal_dev_sig();
             auto algo_is_valid_nosplitk = [&](const cublasLtMatmulAlgo_t& cand) -> bool {
-                std::int32_t splitk = 1;
                 std::size_t sz_out = 0U;
+                std::int32_t splitk = 1;
                 if (cublasLtMatmulAlgoConfigGetAttribute(
                         &cand,
                         CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
@@ -1858,7 +2208,7 @@ struct MortalNetWorkspace {
                 if (hst == CUBLAS_STATUS_SUCCESS && n_found > 0) {
                     const float alpha = 1.0F;
                     const float beta = 0.0F;
-                    const bool skip_tune = !has_disk_cache_env || mortal_lt_autotune_disabled();
+                    const bool skip_tune = mortal_lt_autotune_disabled();
                     bool tuned_for_disk = false;
                     if (skip_tune || n_found == 1) {
                         for (int i = 0; i < n_found; ++i) {
@@ -1867,7 +2217,7 @@ struct MortalNetWorkspace {
                                 algo_is_valid_nosplitk(heur[i].algo)) {
                                 p.algo = heur[i].algo;
                                 p.has_algo = true;
-                                tuned_for_disk = !skip_tune;
+                                tuned_for_disk = has_disk_cache_env && !skip_tune;
                                 break;
                             }
                         }
@@ -1942,7 +2292,7 @@ struct MortalNetWorkspace {
                                 best_ms = med_ms;
                                 p.algo = heur[i].algo;
                                 p.has_algo = true;
-                                tuned_for_disk = true;
+                                tuned_for_disk = has_disk_cache_env;
                             }
                         }
                     }
@@ -2033,14 +2383,19 @@ struct MortalNetWorkspace {
         const float* a_f32,
         float* c_f32,
         bool use_tf32,
+        bool allow_splitk,
         cudaStream_t stream
     ) {
         if (cublas_lt == nullptr) {
             return false;
         }
-        // Encode mode in LtShapeKey::out_bf16 as 2 (FP32 pedantic) or 3 (TF32) so disk and memory
-        // caches stay 100% disjoint from BF16 plans (0 = BF16->FP32, 1 = BF16->BF16).
-        const int mode_id = use_tf32 ? 3 : 2;
+        // Encode mode in LtShapeKey::out_bf16 so disk and memory caches stay 100% disjoint:
+        //   0 = BF16->FP32, 1 = BF16->BF16, 2 = non-Hopper FP32 pedantic nosplitK,
+        //   3 = TF32 nosplitK, 4 = Hopper strict FP32 nosplitK,
+        //   5 = Hopper strict IEEE FP32 FMA w/ workspace splitK, 6 = Hopper TF32 w/ splitK.
+        const bool hopper_strict_f32 = is_hopper && !use_tf32;
+        const int mode_id =
+            allow_splitk ? (use_tf32 ? 6 : 5) : (use_tf32 ? 3 : (hopper_strict_f32 ? 4 : 2));
         const LtShapeKey key{m_out, n_rows, k_in, mode_id};
         auto it = lt_plans.find(key);
         if (it == lt_plans.end()) {
@@ -2053,8 +2408,9 @@ struct MortalNetWorkspace {
             }
             LtPlanGuard plan_guard{};
             LtPlanEntry& p = plan_guard.plan;
-            const cublasComputeType_t ct =
-                use_tf32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F_PEDANTIC;
+            const cublasComputeType_t ct = use_tf32
+                ? CUBLAS_COMPUTE_32F_FAST_TF32
+                : (hopper_strict_f32 ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC);
             const cublasOperation_t op_a = CUBLAS_OP_T;
             const cublasOperation_t op_b = CUBLAS_OP_N;
             ck_bl(cublasLtMatmulDescCreate(&p.op_desc, ct, CUDA_R_32F), "m lt f32 op");
@@ -2093,30 +2449,51 @@ struct MortalNetWorkspace {
                 cublasLtMatrixLayoutCreate(&p.c_desc, CUDA_R_32F, m_u64, n_u64, m_i64),
                 "m lt f32 layout c"
             );
+            // Strict IEEE FP32 guard: forbid Tensor Cores, TF32, FP16/BF16 down-conversion, and
+            // Gaussian 3M paths so Hopper FP32 runs exclusively on IEEE-754 FP32 FFMA hardware.
+            constexpr std::uint64_t kStrictFp32ForbiddenImpl =
+                CUBLASLT_NUMERICAL_IMPL_FLAGS_TENSOR_OP_MASK |
+                CUBLASLT_NUMERICAL_IMPL_FLAGS_INPUT_16F | CUBLASLT_NUMERICAL_IMPL_FLAGS_INPUT_16BF |
+                CUBLASLT_NUMERICAL_IMPL_FLAGS_INPUT_TF32 | CUBLASLT_NUMERICAL_IMPL_FLAGS_GAUSSIAN;
             const MortalDeviceSig sig = query_mortal_dev_sig();
             auto algo_is_valid_nosplitk = [&](const cublasLtMatmulAlgo_t& cand) -> bool {
-                std::int32_t splitk = 1;
                 std::size_t sz_out = 0U;
-                if (cublasLtMatmulAlgoConfigGetAttribute(
-                        &cand,
-                        CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
-                        &splitk,
-                        sizeof(splitk),
-                        &sz_out
-                    ) == CUBLAS_STATUS_SUCCESS &&
-                    splitk > 1) {
-                    return false;
+                if (!allow_splitk) {
+                    std::int32_t splitk = 1;
+                    if (cublasLtMatmulAlgoConfigGetAttribute(
+                            &cand,
+                            CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                            &splitk,
+                            sizeof(splitk),
+                            &sz_out
+                        ) == CUBLAS_STATUS_SUCCESS &&
+                        splitk > 1) {
+                        return false;
+                    }
+                    std::uint32_t red = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
+                    if (cublasLtMatmulAlgoConfigGetAttribute(
+                            &cand,
+                            CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                            &red,
+                            sizeof(red),
+                            &sz_out
+                        ) == CUBLAS_STATUS_SUCCESS &&
+                        red != static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE)) {
+                        return false;
+                    }
                 }
-                std::uint32_t red = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
-                if (cublasLtMatmulAlgoConfigGetAttribute(
-                        &cand,
-                        CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
-                        &red,
-                        sizeof(red),
-                        &sz_out
-                    ) == CUBLAS_STATUS_SUCCESS &&
-                    red != static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE)) {
-                    return false;
+                if (!use_tf32) {
+                    std::uint64_t impl_flags = 0ULL;
+                    if (cublasLtMatmulAlgoCapGetAttribute(
+                            &cand,
+                            CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS,
+                            &impl_flags,
+                            sizeof(impl_flags),
+                            &sz_out
+                        ) == CUBLAS_STATUS_SUCCESS &&
+                        (impl_flags & kStrictFp32ForbiddenImpl) != 0ULL) {
+                        return false;
+                    }
                 }
                 cublasLtMatmulHeuristicResult_t chk{};
                 return cublasLtMatmulAlgoCheck(
@@ -2164,7 +2541,9 @@ struct MortalNetWorkspace {
                     ),
                     "m lt f32 pref ws"
                 );
-                const std::uint32_t red_mask = CUBLASLT_REDUCTION_SCHEME_NONE;
+                const std::uint32_t red_mask = allow_splitk
+                    ? static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_MASK)
+                    : static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
                 ck_bl(
                     cublasLtMatmulPreferenceSetAttribute(
                         pref_guard.pref,
@@ -2174,10 +2553,22 @@ struct MortalNetWorkspace {
                     ),
                     "m lt f32 pref red"
                 );
-                constexpr int kMaxCand = 32;
+                if (!use_tf32) {
+                    const std::uint64_t impl_mask = ~kStrictFp32ForbiddenImpl;
+                    ck_bl(
+                        cublasLtMatmulPreferenceSetAttribute(
+                            pref_guard.pref,
+                            CUBLASLT_MATMUL_PREF_IMPL_MASK,
+                            &impl_mask,
+                            sizeof(impl_mask)
+                        ),
+                        "m lt f32 pref impl"
+                    );
+                }
+                constexpr int kMaxCand = 64;
                 cublasLtMatmulHeuristicResult_t heur[kMaxCand]{};
                 int n_found = 0;
-                const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+                cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
                     cublas_lt,
                     p.op_desc,
                     p.a_desc,
@@ -2189,11 +2580,32 @@ struct MortalNetWorkspace {
                     heur,
                     &n_found
                 );
+                if (!use_tf32 && (hst != CUBLAS_STATUS_SUCCESS || n_found == 0)) {
+                    const std::uint64_t all_impl = ~std::uint64_t{0};
+                    (void)cublasLtMatmulPreferenceSetAttribute(
+                        pref_guard.pref,
+                        CUBLASLT_MATMUL_PREF_IMPL_MASK,
+                        &all_impl,
+                        sizeof(all_impl)
+                    );
+                    n_found = 0;
+                    hst = cublasLtMatmulAlgoGetHeuristic(
+                        cublas_lt,
+                        p.op_desc,
+                        p.a_desc,
+                        p.b_desc,
+                        p.c_desc,
+                        p.c_desc,
+                        pref_guard.pref,
+                        kMaxCand,
+                        heur,
+                        &n_found
+                    );
+                }
                 if (hst == CUBLAS_STATUS_SUCCESS && n_found > 0) {
                     const float alpha = 1.0F;
                     const float beta = 0.0F;
-                    const bool skip_tune =
-                        !is_hopper || !has_disk_cache_env || mortal_lt_autotune_disabled();
+                    const bool skip_tune = !is_hopper || mortal_lt_autotune_disabled();
                     bool tuned_for_disk = false;
                     if (skip_tune || n_found == 1) {
                         for (int i = 0; i < n_found; ++i) {
@@ -2202,7 +2614,7 @@ struct MortalNetWorkspace {
                                 algo_is_valid_nosplitk(heur[i].algo)) {
                                 p.algo = heur[i].algo;
                                 p.has_algo = true;
-                                tuned_for_disk = is_hopper && !skip_tune;
+                                tuned_for_disk = is_hopper && has_disk_cache_env && !skip_tune;
                                 break;
                             }
                         }
@@ -2277,7 +2689,7 @@ struct MortalNetWorkspace {
                                 best_ms = med_ms;
                                 p.algo = heur[i].algo;
                                 p.has_algo = true;
-                                tuned_for_disk = true;
+                                tuned_for_disk = has_disk_cache_env;
                             }
                         }
                     }
@@ -2364,7 +2776,8 @@ struct MortalNetWorkspace {
             );
         } else {
             const bool use_tf32 = (prec == MortalPrecision::Tf32);
-            if (force_lt_nosplitk &&
+            const bool allow_splitk = is_hopper && !force_lt_nosplitk;
+            if ((is_hopper || force_lt_nosplitk) &&
                 try_gemm_lt_f32_nosplitk(
                     m_out,
                     n_rows,
@@ -2373,6 +2786,7 @@ struct MortalNetWorkspace {
                     a_f32,
                     c_f32,
                     use_tf32,
+                    allow_splitk,
                     stream
                 )) {
                 return;
@@ -2457,6 +2871,8 @@ void run_mortal_net_forward_eager(
     const int hopper_bn_smem_rows = std::min(kLen, hopper_bn_step + 2);
     const unsigned int hopper_bn_smem_bytes = static_cast<unsigned int>(hopper_bn_smem_rows) * 32U *
         static_cast<unsigned int>(sizeof(uint4));
+    const unsigned int hopper_bn_f32_smem_bytes = static_cast<unsigned int>(hopper_bn_smem_rows) *
+        64U * static_cast<unsigned int>(sizeof(float4));
     const int hopper_ca_splits = (B <= 16) ? 8 : ((B <= 32) ? 4 : ((B <= 64) ? 2 : 1));
     auto launch_bn_mish = [&](const float* xf, const Bf16* xb, const float* sc, const float* sh) {
         if (ws.is_hopper && is_bf16) {
@@ -2465,6 +2881,12 @@ void run_mortal_net_forward_eager(
                 128U,
                 hopper_bn_smem_bytes,
                 stream>>>({xf, xb, sc, sh, ws.col_bf16, B, hopper_bn_chunks});
+        } else if (ws.is_hopper) {
+            mortal_bn_mish_im2col_hopper_f32_kernel<<<
+                static_cast<unsigned int>(B * hopper_bn_chunks),
+                128U,
+                hopper_bn_f32_smem_bytes,
+                stream>>>({xf, sc, sh, ws.col_f32, B, hopper_bn_chunks});
         } else {
             mortal_bn_mish_im2col_kernel<<<static_cast<unsigned int>(B * 2), 256U, 0U, stream>>>(
                 {xf, xb, sc, sh, ws.col_f32, ws.col_bf16, B}
@@ -2511,10 +2933,7 @@ void run_mortal_net_forward_eager(
                 ws.h_nlc,
                 stream
             );
-            mortal_bn_mish_im2col_kernel<<<static_cast<unsigned int>(B * 2), 256U, 0U, stream>>>(
-                {ws.h_nlc, nullptr, bw.bn1_s, bw.bn1_b, ws.col_f32, nullptr, B}
-            );
-            ck(cudaGetLastError(), "mortal bn1_mish im2col launch");
+            launch_bn_mish(ws.h_nlc, nullptr, bw.bn1_s, bw.bn1_b);
             ws.gemm_tn(
                 kC,
                 n_tok,
@@ -2548,6 +2967,25 @@ void run_mortal_net_forward_eager(
                 static_cast<unsigned int>(hopper_ca_splits)
             );
             mortal_ca_resadd_hopper_kernel<<<ca_grid, 544U, 0U, stream>>>(ca_h_args);
+        } else if (ws.is_hopper) {
+            const CaResAddHopperF32Args ca_f32_args{
+                ws.x_nlc,
+                ws.h_nlc,
+                bw.ca_fc0_w,
+                bw.ca_fc0_b,
+                bw.ca_fc1_w,
+                bw.ca_fc1_b,
+                n_s,
+                n_b,
+                ws.col_f32,
+                B,
+                hopper_ca_splits
+            };
+            const dim3 ca_grid(
+                static_cast<unsigned int>(B),
+                static_cast<unsigned int>(hopper_ca_splits)
+            );
+            mortal_ca_resadd_hopper_f32_kernel<<<ca_grid, 544U, 0U, stream>>>(ca_f32_args);
         } else {
             const CaResAddFusedArgs ca_args{
                 ws.x_nlc,
@@ -2712,8 +3150,8 @@ void run_mortal_net_forward(
     if (B > ws.max_b) {
         throw std::invalid_argument("run_mortal_net_forward: B exceeds max_batch");
     }
-    // Hopper sm_90a isolated path: up to B=512 L2-resident chunks + two-tier autotuned cublasLt
-    // WGMMA + cached CUDA Graphs for BOTH Pass-1 slices and Pass-2 Riichi/Kan batches!
+    // Hopper sm_90a isolated path: L2-resident chunks (384 BF16 / 256 FP32 < 50 MB GH200 L2) +
+    // two-tier autotuned cublasLt + cached CUDA Graphs for Pass-1 slices and Pass-2 batches!
     if (ws.is_hopper) {
         for (int off = 0; off < B; off += ws.chunk_cap) {
             const int cur_b = std::min(ws.chunk_cap, B - off);

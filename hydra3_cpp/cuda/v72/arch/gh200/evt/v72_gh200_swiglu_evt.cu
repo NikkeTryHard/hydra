@@ -207,7 +207,9 @@ struct V72Gh200SwiGluDgateOp<cutlass::Array<T, N>> {
     return (parsed >= lo && parsed <= hi) ? parsed : def_val;
 }
 
-// 0=off (default: cuBLASLt w_gate_up/w_down + vec8 SwiGLU beat PingPong EVT by 1.7x-2.0x on gh065),
+// 0=off (default: cuBLASLt w_gate_up/w_down + vec8 SwiGLU beat PingPong EVT by 1.7x-2.0x on gh065,
+// and Job 3802812 A/B proved EVT=0 beats EVT=2/MASK=2 by +31 ms/gen steady on GH200 because
+// BwdCoop256_2x1's 4 TMA epilogue buffers drop the mainloop to 3 stages),
 // 1=PingPong 128x128 2x1/1x1, 2=Coop 256x128 2x1/1x1, 3=PingPong 128x128 1x1, 4=Coop 128x128.
 [[nodiscard]] inline int resolve_evt_mode() noexcept {
     static const int kMode = parse_env_int("HYDRA3_GH200_SWIGLU_EVT", 0, 0, 4);
@@ -909,7 +911,7 @@ using BwdCoop256_1x1 = WdownDxSwigluBwdEvtKernel<
 namespace hydra3::v72::gh200 {
 
 bool v72_gh200_evt_available() noexcept {
-    return detail::query_cur_is_hopper() && (evt_detail::resolve_evt_mode() != 0);
+    return (evt_detail::resolve_evt_mode() != 0) && detail::query_cur_is_hopper();
 }
 
 bool try_launch_v72_gateup_swiglu_fwd_evt_gh200(
@@ -918,11 +920,8 @@ bool try_launch_v72_gateup_swiglu_fwd_evt_gh200(
     cudaStream_t stream
 ) {
     using namespace evt_detail;
-    if (!detail::query_cur_is_hopper()) {
-        return false;
-    }
     const int mode = resolve_evt_mode();
-    if (mode == 0 || ((resolve_evt_mask() & 1) == 0)) {
+    if (mode == 0 || ((resolve_evt_mask() & 1) == 0) || !detail::query_cur_is_hopper()) {
         return false;
     }
     if (cfg.rows <= 0 || cfg.ff <= 0 || cfg.width <= 0 || ((cfg.ff & 7) != 0) ||
@@ -1006,11 +1005,8 @@ bool try_launch_v72_wdown_dx_swiglu_bwd_evt_gh200(
     cudaStream_t stream
 ) {
     using namespace evt_detail;
-    if (!detail::query_cur_is_hopper()) {
-        return false;
-    }
     const int mode = resolve_evt_mode();
-    if (mode == 0 || ((resolve_evt_mask() & 2) == 0)) {
+    if (mode == 0 || ((resolve_evt_mask() & 2) == 0) || !detail::query_cur_is_hopper()) {
         return false;
     }
     if (cfg.rows <= 0 || cfg.ff <= 0 || cfg.width <= 0 || ((cfg.ff & 7) != 0) ||

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -30,19 +31,26 @@ constexpr int kLoMicroWaveSlots = 96;  // <=96 cur_sh<=2 slots/wave (~25-35% L2 
 constexpr unsigned int kHiWorkersPerSm = 6U;  // caps concurrent warps/slot (kills thundering herd)
 constexpr unsigned int kLoWorkersPerSm = 12U;  // full SM saturation on independent cur_sh<=2 tasks
 
-// Hopper / datacenter (>=100 SMs or sm_90a) L2-resident unified persistent schedule constants:
-// - Cache is segmented into up to 24 independent 128K-entry (29.5 MiB) L2-resident sub-tables so
-//   the active working set at every instant stays << 60 MiB GH200 L2 (kills 990 MiB global + 510 MiB
-//   priv-cache HBM3 thrash, zero barriers, zero races, O(1) launch_gen++ reset).
-// - HI (cur_sh==3, 24 slots/sub-table) and LO (cur_sh<=2, candidate-level tasks with cand 0 warming
-//   each sub-table before cand 1..13) run in ONE unified persistent work-stealing launch (zero HI->LO
-//   tail barrier, zero 1-warp cur_sh==2 straggler, zero g0_c0 tail cap, 16 warps/SM occupancy).
-constexpr std::size_t kHopperSubCacheSlots = 1ULL << 17U;
+// Hopper / datacenter (sm_90a, 132 SMs, 50 MB L2, 96 GB HBM3e) L2-resident unified schedule:
+// - Cache is segmented into up to 96 independent 64K-entry (14.75 MiB = 15.47 MB) L2-resident
+//   sub-tables (1.38 GiB max out of 96 GB HBM3e) so 1-3 active sub-tables stay inside GH200's
+//   50 MB L2 while giving 16,384 entries/slot for HI (4 slots/sub-table), 1,024/slot for sh==2
+//   (64 slots/sub-table), and 256/slot for sh==1 (256 slots/sub-table).
+// - Dynamic per-tier sub-table budgeting guarantees strictly disjoint sub_id ranges with zero
+//   modulo wrap-around collision for any batch size B <= 65535 and any shanten mix.
+// - Seed-first worklist (A0 HI t_idx=0 -> B0 sh2 ci=0 -> C1 sh1 ci=0 -> C2 sh0 all -> A1 HI
+//   cand-0 k>=1 -> C3 sh1 ci>=1 -> A2 HI ci>=1 L2-hot groups -> D sh2 ci>=1 L2-hot groups)
+//   eliminates cold-cache thundering herds while keeping active L2 span <= 1-2 sub-tables.
+// - Default 16 persistent warps/SM (2,112 warps on GH200; live sweep 3803141: 4->78.2, 8->89.5,
+//   12->92.3, 16->93.2 g/s) maximizes shanten-LUT latency hiding (override:
+//   HYDRA3_MORTAL_HOPPER_WORKERS_PER_SM).
+constexpr std::size_t kHopperSubCacheSlots = 1ULL << 16U;
 constexpr u32 kHopperSubCacheMask = static_cast<u32>(kHopperSubCacheSlots - 1ULL);
-constexpr std::size_t kHopperMaxSubTables = 24U;
-constexpr int kHopperHiGroupSlots = 24;
-constexpr int kHopperSh2GroupSlots = 192;
-constexpr int kHopperSh1GroupSlots = 512;
+constexpr std::size_t kHopperMaxSubTables = 96U;
+constexpr int kHopperHiGroupSlots = 4;
+constexpr int kHopperSh2GroupSlots = 64;
+constexpr int kHopperSh1GroupSlots = 256;
+constexpr int kBuildHiChunkSlots = 32;
 constexpr int kBuildMaxK = 37;
 constexpr int kBuildPairs = kMaxCandsPerSlot * kBuildMaxK;
 constexpr int kBuildSegs = (kBuildPairs + 31) / 32;
@@ -1402,6 +1410,31 @@ __device__ __forceinline__ void rebuild_wall_from_drawn_warp_hopper(
     __syncwarp();
 }
 
+__device__ __forceinline__ u32 mortal_swar_honor_sum_hopper(u32 hz) noexcept {
+    const u32 z0 = hz & 0x001FFFFFU;
+    const u32 z1 = (z0 & 0x001C71C7U) + ((z0 >> 3U) & 0x000071C7U);
+    const u32 z2 = (z1 + (z1 >> 6U)) & 0x0003F03FU;
+    return (z2 + (z2 >> 12U)) & 0x3FU;
+}
+
+__device__ __forceinline__ bool mortal_sh_d0_is_zero(u32 w, u32 k) noexcept {
+    return (w & ((1U << (2U * k)) - 1U)) == 0U;
+}
+
+__device__ __forceinline__ bool mortal_sh_d1_is_zero(u32 w, u32 k) noexcept {
+    return (w & (((1U << (2U * (k + 1U))) - 1U) << 8U)) == 0U;
+}
+
+__device__ __forceinline__ bool mortal_sh_d0_is_one(u32 w, u32 k) noexcept {
+    const u32 x = w & ((1U << (2U * k)) - 1U);
+    return ((x & 0xAAU) == 0U) && (x != 0U) && ((x & (x - 1U)) == 0U);
+}
+
+__device__ __forceinline__ bool mortal_sh_d1_is_one(u32 w, u32 k) noexcept {
+    const u32 x = (w >> 8U) & ((1U << (2U * (k + 1U))) - 1U);
+    return ((x & 0x2AAU) == 0U) && (x != 0U) && ((x & (x - 1U)) == 0U);
+}
+
 __device__ __forceinline__ void populate_draw_frame_hopper(
     const MortalExtractedState& e,
     const Tables& tables,
@@ -1411,33 +1444,162 @@ __device__ __forceinline__ void populate_draw_frame_hopper(
 ) noexcept {
     rebuild_wall_from_drawn_warp_hopper(sm, fr.drawn_key, lane);
     const int len_div3 = static_cast<int>(e.len_div3);
-    const int target_sh = static_cast<int>(fr.sh) - 1;
-    mortal_shanten_base_init_warp_hopper(
-        tables,
-        fr.hm,
-        fr.hp,
-        fr.hs,
-        fr.hz,
-        len_div3,
-        lane,
-        sm.sh_base
-    );
-
     const int w0 = static_cast<int>(sm.cur_wall[lane]);
+    const int w1 = (lane < 2) ? static_cast<int>(sm.cur_wall[32 + lane]) : 0;
     bool imp0 = false;
-    if (w0 > 0) {
-        const int c0 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, lane);
-        if (c0 < 4) {
-            imp0 =
-                (mortal_shanten_inc_1tile_hopper(tables, sm.sh_base, lane, c0, 1, len_div3) ==
-                 target_sh);
-        }
-    }
-    int w1 = 0;
     bool imp1 = false;
-    if (lane < 2) {
-        w1 = static_cast<int>(sm.cur_wall[32 + lane]);
-        if (w1 > 0) {
+
+    const u32 sc0 = fr.hm >> 27U;
+    const u32 sc1 = fr.hp >> 27U;
+    const u32 sc2 = fr.hs >> 27U;
+    const u32 sc3 = mortal_swar_honor_sum_hopper(fr.hz);
+
+    // Exact mod-3 sh==0 tenpai fast path (bit-exact with CPU ext_mortal_tpu.hpp): skips Phase 1/2
+    // excl-suit DP merges and restricts shanten table loads to mod-3 winning suits & active tiles.
+    if (fr.sh == 0U && len_div3 >= 0 && len_div3 <= 4 &&
+        (sc0 + sc1 + sc2 + sc3 == static_cast<u32>(3 * len_div3 + 1))) {
+        int my_code = 0;
+        u32 my_w = 0U;
+        if (lane < 4) {
+            if (lane == 0) {
+                my_code = mortal_suit_code9(fr.hm);
+            } else if (lane == 1) {
+                my_code = mortal_suit_code9(fr.hp);
+            } else if (lane == 2) {
+                my_code = mortal_suit_code9(fr.hs);
+            } else {
+                my_code = mortal_honor_code7(fr.hz);
+            }
+            // Required by sp_leaf_yaku_tsumo_hopper (reads sm.sh_base.code[0..2]).
+            sm.sh_base.code[lane] = my_code;
+            my_w = mahcu::swar::table_ldg(tables.shanten + my_code);
+        }
+        const u32 sw0 = __shfl_sync(kFullMask, my_w, 0);
+        const u32 sw1 = __shfl_sync(kFullMask, my_w, 1);
+        const u32 sw2 = __shfl_sync(kFullMask, my_w, 2);
+        const u32 sw3 = __shfl_sync(kFullMask, my_w, 3);
+        const int s0 = (lane < 9) ? 0 : ((lane < 18) ? 1 : ((lane < 27) ? 2 : 3));
+        const int code_s0 = __shfl_sync(kFullMask, my_code, s0);
+        const int code_3 = __shfl_sync(kFullMask, my_code, 3);
+
+        const u32 k0 = sc0 / 3U;
+        const u32 k1 = sc1 / 3U;
+        const u32 k2 = sc2 / 3U;
+        const u32 k3 = sc3 / 3U;
+        const u32 m0 = sc0 - 3U * k0;
+        const u32 m1 = sc1 - 3U * k1;
+        const u32 m2 = sc2 - 3U * k2;
+        const u32 m3 = sc3 - 3U * k3;
+        const u32 mask1 = ((m0 == 1U) ? 1U : 0U) | ((m1 == 1U) ? 2U : 0U) | ((m2 == 1U) ? 4U : 0U) |
+            ((m3 == 1U) ? 8U : 0U);
+        const u32 mask2 = ((m0 == 2U) ? 1U : 0U) | ((m1 == 2U) ? 2U : 0U) | ((m2 == 2U) ? 4U : 0U) |
+            ((m3 == 2U) ? 8U : 0U);
+        const int n1 = __popc(mask1);
+        const int n2 = __popc(mask2);
+        const u32 d0_zero_mask = (mortal_sh_d0_is_zero(sw0, k0) ? 1U : 0U) |
+            (mortal_sh_d0_is_zero(sw1, k1) ? 2U : 0U) | (mortal_sh_d0_is_zero(sw2, k2) ? 4U : 0U) |
+            (mortal_sh_d0_is_zero(sw3, k3) ? 8U : 0U);
+
+        u32 std_win_suit_mask = 0U;
+        const bool is_case_a = (n1 == 1 && n2 == 0);
+        if (is_case_a) {
+            if ((d0_zero_mask | mask1) == 0xFU) {
+                std_win_suit_mask = mask1;
+            }
+        } else if (n1 == 0 && n2 == 2 && (d0_zero_mask | mask2) == 0xFU) {
+            const int sA = __ffs(static_cast<int>(mask2)) - 1;
+            const int sB = __ffs(static_cast<int>(mask2 & (mask2 - 1U))) - 1;
+            const u32 wA = (sA == 0) ? sw0 : ((sA == 1) ? sw1 : ((sA == 2) ? sw2 : sw3));
+            const u32 wB = (sB == 0) ? sw0 : ((sB == 1) ? sw1 : ((sB == 2) ? sw2 : sw3));
+            const u32 kA = (sA == 0) ? k0 : ((sA == 1) ? k1 : ((sA == 2) ? k2 : k3));
+            const u32 kB = (sB == 0) ? k0 : ((sB == 1) ? k1 : ((sB == 2) ? k2 : k3));
+            if (mortal_sh_d1_is_zero(wB, kB)) {
+                std_win_suit_mask |= (1U << static_cast<u32>(sA));
+            }
+            if (mortal_sh_d1_is_zero(wA, kA)) {
+                std_win_suit_mask |= (1U << static_cast<u32>(sB));
+            }
+        }
+
+        const int c0 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, lane);
+        const int c1 = (lane < 2) ? mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, 32 + lane) : 0;
+
+        bool chiitoi_tenpai = false;
+        bool koku13 = false;
+        bool koku12 = false;
+        if (len_div3 == 4) {
+            const bool is_o0 = mortal_is_orphan_face(lane);
+            int pairs = __popc(__ballot_sync(kFullMask, c0 >= 2));
+            int kinds = __popc(__ballot_sync(kFullMask, c0 > 0));
+            int opairs = __popc(__ballot_sync(kFullMask, is_o0 && c0 >= 2));
+            int okinds = __popc(__ballot_sync(kFullMask, is_o0 && c0 > 0));
+            const int c32 = static_cast<int>((fr.hz >> 15U) & 7U);
+            const int c33 = static_cast<int>((fr.hz >> 18U) & 7U);
+            pairs += ((c32 >= 2) ? 1 : 0) + ((c33 >= 2) ? 1 : 0);
+            kinds += ((c32 > 0) ? 1 : 0) + ((c33 > 0) ? 1 : 0);
+            opairs += ((c32 >= 2) ? 1 : 0) + ((c33 >= 2) ? 1 : 0);
+            okinds += ((c32 > 0) ? 1 : 0) + ((c33 > 0) ? 1 : 0);
+            chiitoi_tenpai = (pairs == 6 && kinds >= 7);
+            koku13 = (okinds == 13);
+            koku12 = (okinds == 12 && opairs > 0);
+        }
+
+        if (w0 > 0 && c0 < 4) {
+            const bool is_o0 = mortal_is_orphan_face(lane);
+            if ((chiitoi_tenpai && c0 == 1) || (is_o0 && (koku13 || (koku12 && c0 == 0)))) {
+                imp0 = true;
+            } else if (((std_win_suit_mask >> static_cast<u32>(s0)) & 1U) != 0U) {
+                bool cand_ok = false;
+                if (s0 < 3) {
+                    const u32 hw = (s0 == 0) ? fr.hm : ((s0 == 1) ? fr.hp : fr.hs);
+                    const int r0 = lane - s0 * 9;
+                    const u32 nz = (hw | (hw >> 1U) | (hw >> 2U)) & 0x01249249U;
+                    const u32 act = (nz | (nz << 3U) | (nz >> 3U)) & 0x01249249U;
+                    cand_ok = (((act >> static_cast<u32>(r0 * 3)) & 1U) != 0U);
+                } else {
+                    cand_ok = (c0 == 1 || c0 == 2);
+                }
+                if (cand_ok) {
+                    const u32 ks = (s0 == 0) ? k0 : ((s0 == 1) ? k1 : ((s0 == 2) ? k2 : k3));
+                    const u32 win_mask = ((1U << (2U * (ks + 1U))) - 1U) << (is_case_a ? 8U : 0U);
+                    const int new_code = code_s0 + mahcu::v71_detail::shanten_group_delta(lane);
+                    const u32 new_w = mahcu::swar::table_ldg(tables.shanten + new_code);
+                    imp0 = ((new_w & win_mask) == 0U);
+                }
+            }
+        }
+        if (lane < 2 && w1 > 0 && c1 < 4) {
+            if ((chiitoi_tenpai && c1 == 1) || koku13 || (koku12 && c1 == 0)) {
+                imp1 = true;
+            } else if ((std_win_suit_mask & 8U) != 0U && (c1 == 1 || c1 == 2)) {
+                const u32 win_mask = ((1U << (2U * (k3 + 1U))) - 1U) << (is_case_a ? 8U : 0U);
+                const int new_code = code_3 + mahcu::v71_detail::shanten_group_delta(32 + lane);
+                const u32 new_w = mahcu::swar::table_ldg(tables.shanten + new_code);
+                imp1 = ((new_w & win_mask) == 0U);
+            }
+        }
+        __syncwarp();
+    } else {
+        const int target_sh = static_cast<int>(fr.sh) - 1;
+        mortal_shanten_base_init_warp_hopper(
+            tables,
+            fr.hm,
+            fr.hp,
+            fr.hs,
+            fr.hz,
+            len_div3,
+            lane,
+            sm.sh_base
+        );
+        if (w0 > 0) {
+            const int c0 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, lane);
+            if (c0 < 4) {
+                imp0 =
+                    (mortal_shanten_inc_1tile_hopper(tables, sm.sh_base, lane, c0, 1, len_div3) ==
+                     target_sh);
+            }
+        }
+        if (lane < 2 && w1 > 0) {
             const int c1 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, 32 + lane);
             if (c1 < 4) {
                 imp1 =
@@ -1503,6 +1665,7 @@ __device__ __forceinline__ void populate_draw_frame_hopper(
     __syncwarp();
 }
 
+template <bool kAllowSh0Fast = true>
 __device__ __forceinline__ void populate_discard_frame_hopper(
     const MortalExtractedState& e,
     const Tables& tables,
@@ -1512,32 +1675,224 @@ __device__ __forceinline__ void populate_discard_frame_hopper(
 ) noexcept {
     const int len_div3 = static_cast<int>(e.len_div3);
     const int cur_sh = static_cast<int>(fr.sh);
-    mortal_shanten_base_init_warp_hopper(
-        tables,
-        fr.hm,
-        fr.hp,
-        fr.hs,
-        fr.hz,
-        len_div3,
-        lane,
-        sm.sh_base
-    );
-    bool keep0 = false;
     const int c0 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, lane);
-    if (c0 > 0) {
-        keep0 =
-            (mortal_shanten_inc_1tile_hopper(tables, sm.sh_base, lane, c0, -1, len_div3) == cur_sh);
-    }
-    const u32 mask_lo = __ballot_sync(kFullMask, keep0);
+    const int c1 = (lane < 2) ? mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, 32 + lane) : 0;
+    bool keep0 = false;
     bool keep1 = false;
-    if (lane < 2) {
-        const int c1 = mortal_swar_cnt(fr.hm, fr.hp, fr.hs, fr.hz, 32 + lane);
-        if (c1 > 0) {
+
+    bool fast_done = false;
+    // Exact mod-3 sh==0 discard fast path (bit-exact with CPU ext_mortal_tpu.hpp): skips Phase 1/2
+    // excl-suit DP merges and tests only mod-3 tenpai-preserving suits (+ chiitoi/kokushi).
+    if constexpr (kAllowSh0Fast) {
+        const u32 sc0 = fr.hm >> 27U;
+        const u32 sc1 = fr.hp >> 27U;
+        const u32 sc2 = fr.hs >> 27U;
+        const u32 sc3 = mortal_swar_honor_sum_hopper(fr.hz);
+        if (cur_sh == 0 && len_div3 >= 0 && len_div3 <= 4 &&
+            (sc0 + sc1 + sc2 + sc3 == static_cast<u32>(3 * len_div3 + 2))) {
+            int my_code = 0;
+            u32 my_w = 0U;
+            if (lane < 4) {
+                if (lane == 0) {
+                    my_code = mortal_suit_code9(fr.hm);
+                } else if (lane == 1) {
+                    my_code = mortal_suit_code9(fr.hp);
+                } else if (lane == 2) {
+                    my_code = mortal_suit_code9(fr.hs);
+                } else {
+                    my_code = mortal_honor_code7(fr.hz);
+                }
+                my_w = mahcu::swar::table_ldg(tables.shanten + my_code);
+            }
+            const u32 sw0 = __shfl_sync(kFullMask, my_w, 0);
+            const u32 sw1 = __shfl_sync(kFullMask, my_w, 1);
+            const u32 sw2 = __shfl_sync(kFullMask, my_w, 2);
+            const u32 sw3 = __shfl_sync(kFullMask, my_w, 3);
+            const int s0 = (lane < 9) ? 0 : ((lane < 18) ? 1 : ((lane < 27) ? 2 : 3));
+            const int code_s0 = __shfl_sync(kFullMask, my_code, s0);
+            const int code_3 = __shfl_sync(kFullMask, my_code, 3);
+
+            const u32 k0 = sc0 / 3U;
+            const u32 k1 = sc1 / 3U;
+            const u32 k2 = sc2 / 3U;
+            const u32 k3 = sc3 / 3U;
+            const u32 m0 = sc0 - 3U * k0;
+            const u32 m1 = sc1 - 3U * k1;
+            const u32 m2 = sc2 - 3U * k2;
+            const u32 m3 = sc3 - 3U * k3;
+            const u32 mask1 = ((m0 == 1U) ? 1U : 0U) | ((m1 == 1U) ? 2U : 0U) |
+                ((m2 == 1U) ? 4U : 0U) | ((m3 == 1U) ? 8U : 0U);
+            const u32 mask2 = ((m0 == 2U) ? 1U : 0U) | ((m1 == 2U) ? 2U : 0U) |
+                ((m2 == 2U) ? 4U : 0U) | ((m3 == 2U) ? 8U : 0U);
+            const int n1 = __popc(mask1);
+            const int n2 = __popc(mask2);
+            const u32 d0_zero_mask = (mortal_sh_d0_is_zero(sw0, k0) ? 1U : 0U) |
+                (mortal_sh_d0_is_zero(sw1, k1) ? 2U : 0U) |
+                (mortal_sh_d0_is_zero(sw2, k2) ? 4U : 0U) |
+                (mortal_sh_d0_is_zero(sw3, k3) ? 8U : 0U);
+
+            u32 std_mode_packed = 0U;
+            if (n1 == 2 && n2 == 0) {
+                if ((d0_zero_mask | mask1) == 0xFU) {
+                    const int sA = __ffs(static_cast<int>(mask1)) - 1;
+                    const int sB = __ffs(static_cast<int>(mask1 & (mask1 - 1U))) - 1;
+                    const u32 wA = (sA == 0) ? sw0 : ((sA == 1) ? sw1 : ((sA == 2) ? sw2 : sw3));
+                    const u32 wB = (sB == 0) ? sw0 : ((sB == 1) ? sw1 : ((sB == 2) ? sw2 : sw3));
+                    const u32 kA = (sA == 0) ? k0 : ((sA == 1) ? k1 : ((sA == 2) ? k2 : k3));
+                    const u32 kB = (sB == 0) ? k0 : ((sB == 1) ? k1 : ((sB == 2) ? k2 : k3));
+                    if (mortal_sh_d1_is_one(wB, kB)) {
+                        std_mode_packed |= (1U << static_cast<u32>(sA * 4));
+                    }
+                    if (mortal_sh_d1_is_one(wA, kA)) {
+                        std_mode_packed |= (1U << static_cast<u32>(sB * 4));
+                    }
+                }
+            } else if (n1 == 1 && n2 == 2) {
+                if ((d0_zero_mask | mask1 | mask2) == 0xFU) {
+                    const int s1 = __ffs(static_cast<int>(mask1)) - 1;
+                    const int sA = __ffs(static_cast<int>(mask2)) - 1;
+                    const int sB = __ffs(static_cast<int>(mask2 & (mask2 - 1U))) - 1;
+                    const u32 wA = (sA == 0) ? sw0 : ((sA == 1) ? sw1 : ((sA == 2) ? sw2 : sw3));
+                    const u32 wB = (sB == 0) ? sw0 : ((sB == 1) ? sw1 : ((sB == 2) ? sw2 : sw3));
+                    const u32 kA = (sA == 0) ? k0 : ((sA == 1) ? k1 : ((sA == 2) ? k2 : k3));
+                    const u32 kB = (sB == 0) ? k0 : ((sB == 1) ? k1 : ((sB == 2) ? k2 : k3));
+                    if ((mortal_sh_d1_is_zero(wA, kA) && mortal_sh_d0_is_one(wB, kB + 1U)) ||
+                        (mortal_sh_d1_is_zero(wB, kB) && mortal_sh_d0_is_one(wA, kA + 1U))) {
+                        std_mode_packed |= (1U << static_cast<u32>(s1 * 4));
+                    }
+                }
+            } else if (n1 == 0 && n2 == 1) {
+                const int s2 = __ffs(static_cast<int>(mask2)) - 1;
+                const u32 bad_g_mask = (~d0_zero_mask) & (~mask2) & 0xFU;
+                const int n_bad_g = __popc(bad_g_mask);
+                if (n_bad_g == 0) {
+                    std_mode_packed |= (2U << static_cast<u32>(s2 * 4));
+                }
+                const u32 k_s2 = (s2 == 0) ? k0 : ((s2 == 1) ? k1 : ((s2 == 2) ? k2 : k3));
+                if (n_bad_g <= 1 && k_s2 < 4U) {
+                    const u32 w_s2 = (s2 == 0) ? sw0 : ((s2 == 1) ? sw1 : ((s2 == 2) ? sw2 : sw3));
+                    const bool s2_d1_0 = mortal_sh_d1_is_zero(w_s2, k_s2);
+                    const bool s2_d0_1 = mortal_sh_d0_is_one(w_s2, k_s2 + 1U);
+                    const u32 g_mode =
+                        (s2_d1_0 && s2_d0_1) ? 5U : (s2_d1_0 ? 3U : (s2_d0_1 ? 4U : 0U));
+                    if (g_mode != 0U) {
+                        const u32 k_gt0 = ((k0 > 0U) ? 1U : 0U) | ((k1 > 0U) ? 2U : 0U) |
+                            ((k2 > 0U) ? 4U : 0U) | ((k3 > 0U) ? 8U : 0U);
+                        const u32 elig = ((n_bad_g == 0) ? ((~mask2) & 0xFU) : bad_g_mask) & k_gt0;
+                        if ((elig & 1U) != 0U) {
+                            std_mode_packed |= g_mode;
+                        }
+                        if ((elig & 2U) != 0U) {
+                            std_mode_packed |= (g_mode << 4U);
+                        }
+                        if ((elig & 4U) != 0U) {
+                            std_mode_packed |= (g_mode << 8U);
+                        }
+                        if ((elig & 8U) != 0U) {
+                            std_mode_packed |= (g_mode << 12U);
+                        }
+                    }
+                }
+            }
+
+            int base_pairs = 0;
+            int base_kinds = 0;
+            int base_opairs = 0;
+            int base_okinds = 0;
+            bool need_chiitoi = false;
+            bool need_koku = false;
+            bool koku_non_o_ok = false;
+            if (len_div3 == 4) {
+                const bool is_o0 = mortal_is_orphan_face(lane);
+                base_pairs = __popc(__ballot_sync(kFullMask, c0 >= 2));
+                base_kinds = __popc(__ballot_sync(kFullMask, c0 > 0));
+                base_opairs = __popc(__ballot_sync(kFullMask, is_o0 && c0 >= 2));
+                base_okinds = __popc(__ballot_sync(kFullMask, is_o0 && c0 > 0));
+                const int c32 = static_cast<int>((fr.hz >> 15U) & 7U);
+                const int c33 = static_cast<int>((fr.hz >> 18U) & 7U);
+                base_pairs += ((c32 >= 2) ? 1 : 0) + ((c33 >= 2) ? 1 : 0);
+                base_kinds += ((c32 > 0) ? 1 : 0) + ((c33 > 0) ? 1 : 0);
+                base_opairs += ((c32 >= 2) ? 1 : 0) + ((c33 >= 2) ? 1 : 0);
+                base_okinds += ((c32 > 0) ? 1 : 0) + ((c33 > 0) ? 1 : 0);
+                need_chiitoi = (base_pairs >= 6 && base_kinds >= 7);
+                need_koku = (base_okinds >= 12);
+                koku_non_o_ok =
+                    need_koku && (base_okinds == 13 || (base_okinds == 12 && base_opairs > 0));
+            }
+
+            auto check_disc0 = [&](int f, int s, int c, int code_s, u32 ks) noexcept -> bool {
+                if (need_chiitoi) {
+                    const int new_p = base_pairs - ((c == 2) ? 1 : 0);
+                    const int new_k = base_kinds - ((c == 1) ? 1 : 0);
+                    if (new_p == 6 && new_k >= 7) {
+                        return true;
+                    }
+                }
+                if (need_koku) {
+                    if (mortal_is_orphan_face(f)) {
+                        const int new_ok = base_okinds - ((c == 1) ? 1 : 0);
+                        const int new_op = base_opairs - ((c == 2) ? 1 : 0);
+                        if (new_ok + ((new_op > 0) ? 1 : 0) == 13) {
+                            return true;
+                        }
+                    } else if (koku_non_o_ok) {
+                        return true;
+                    }
+                }
+                const u32 smode = (std_mode_packed >> static_cast<u32>(s * 4)) & 0xFU;
+                if (smode == 0U) {
+                    return false;
+                }
+                const int new_code = code_s - mahcu::v71_detail::shanten_group_delta(f);
+                const u32 new_w = mahcu::swar::table_ldg(tables.shanten + new_code);
+                if (smode == 1U) {
+                    return mortal_sh_d0_is_zero(new_w, ks);
+                }
+                if (smode == 2U) {
+                    return mortal_sh_d1_is_one(new_w, ks);
+                }
+                if (smode == 3U) {
+                    return mortal_sh_d0_is_one(new_w, ks);
+                }
+                if (smode == 4U) {
+                    return mortal_sh_d1_is_zero(new_w, ks - 1U);
+                }
+                return mortal_sh_d0_is_one(new_w, ks) || mortal_sh_d1_is_zero(new_w, ks - 1U);
+            };
+
+            if (c0 > 0) {
+                const u32 ks0 = (s0 == 0) ? k0 : ((s0 == 1) ? k1 : ((s0 == 2) ? k2 : k3));
+                keep0 = check_disc0(lane, s0, c0, code_s0, ks0);
+            }
+            if (lane < 2 && c1 > 0) {
+                keep1 = check_disc0(32 + lane, 3, c1, code_3, k3);
+            }
+            fast_done = true;
+        }
+    }
+    if (!fast_done) {
+        mortal_shanten_base_init_warp_hopper(
+            tables,
+            fr.hm,
+            fr.hp,
+            fr.hs,
+            fr.hz,
+            len_div3,
+            lane,
+            sm.sh_base
+        );
+        if (c0 > 0) {
+            keep0 =
+                (mortal_shanten_inc_1tile_hopper(tables, sm.sh_base, lane, c0, -1, len_div3) ==
+                 cur_sh);
+        }
+        if (lane < 2 && c1 > 0) {
             keep1 =
                 (mortal_shanten_inc_1tile_hopper(tables, sm.sh_base, 32 + lane, c1, -1, len_div3) ==
                  cur_sh);
         }
     }
+    const u32 mask_lo = __ballot_sync(kFullMask, keep0);
     const u32 mask_hi = __ballot_sync(kFullMask, keep1) & 3U;
 
     if (lane < kMaxSpTurns) {
@@ -1649,7 +2004,8 @@ __device__ __forceinline__ void eval_draw_iterative_hopper(
     if (start_kind == 0U) {
         populate_draw_frame_hopper(e, tables, sm, sm.stack[0], lane);
     } else {
-        populate_discard_frame_hopper(e, tables, sm, sm.stack[0], lane);
+        // start_kind == 1U is always HI depth-1 DISCARD(2); sh == 0 is impossible here.
+        populate_discard_frame_hopper<false>(e, tables, sm, sm.stack[0], lane);
     }
 
     while (sp >= 0) {
@@ -2501,6 +2857,7 @@ struct SpHopperBuildUnifiedArgs {
     u32* wave_task_idx;
     u32* d_wave_total;
     u32* d_work_cursor;
+    u32* d_hi_group_slots;
     u32 num_sub_tables;
 };
 
@@ -2536,7 +2893,7 @@ struct SpHopperUnifiedWorkerArgs {
     SpCacheVal* wave_res;
     SpCacheKey* cache_keys;
     SpCacheVal* cache_vals;
-    u32 num_sub_tables;
+    const u32* d_hi_group_slots;
     u32 launch_gen;
 };
 
@@ -3180,17 +3537,25 @@ __global__ void __launch_bounds__(32, 8) mortal_sp_hi_reduce_kernel(SpHiReduceAr
     ss.cands[ci].ev[lane] = s_ev;
 }
 
-// Hopper Stage 2A (8 warps, zero host sync): builds a single unified HI+LO worklist:
-// - Tier A: HI (cur_sh==3) 24-slot groups ordered (group, cand_idx, d1_idx, w_in_group), each
-//   group bound to its own 128K-entry (29.5 MiB) L2-resident sub-table.
-// - Tier B: LO cur_sh==2 cand 0 ONLY (1 warp/slot warms each 192-slot 29.5 MiB L2 sub-table!).
-// - Tier C: LO cur_sh==1 cand 0 -> cur_sh==0 all cands (zero cache) -> cur_sh==1 cand 1..13.
-// - Tier D: LO cur_sh==2 cand 1..13 (cand-major per 192-slot group, hitting warm L2 sub-tables!).
+// Hopper Stage 2A (8 warps, zero host sync): builds a single unified HI+LO worklist with
+// dynamic zero-wrap sub-table budgeting and seed-first cold-cache herd elimination:
+// - Tier A0: HI (cur_sh==3) t_idx==0 seed wave (1 warp/HI-slot, zero herd!).
+// - Tier B0: LO cur_sh==2 ci==0 seed wave (1 warp/sh2-slot warms each 64-slot 14.75 MiB sub-table).
+// - Tier C1: LO cur_sh==1 ci==0 seed wave.
+// - Tier C2: LO cur_sh==0 all candidates (zero cache traffic, overlaps A0/B0/C1 warming).
+// - Tier A1: HI cur_sh==3 remaining cand-0 depth-1 draws (t_idx in [1, a1_end)), k-major across
+//   256-slot chunks (finishes full ci==0 DP cache population with <=2-4 warps/slot).
+// - Tier C3: LO cur_sh==1 ci==1..13 (hits warm sh1 sub-tables, buffers A1->A2 drain).
+// - Tier A2: HI cur_sh==3 remaining tasks (ci>=1, t_idx>=a1_end) in L2-hot hi_grp groups.
+// - Tier D:  LO cur_sh==2 ci==1..13 in L2-hot sh2_grp groups (smooths final warp drain).
 __global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_unified_kernel(
     SpHopperBuildUnifiedArgs a
 ) {
-    static_assert(kHopperHiGroupSlots <= 32, "single u32 ballot covers kHopperHiGroupSlots");
-    static_assert(kHopperSh2GroupSlots <= 256, "single 256-thread chunk covers sh2 group");
+    static_assert(kBuildHiChunkSlots <= 32, "single u32 ballot covers kBuildHiChunkSlots");
+    static_assert(kHopperSh2GroupSlots <= 256, "single 256-thread chunk covers nominal sh2 group");
+    static_assert(kHopperMaxSubTables <= 2048U, "11-bit LO sub_id covers kHopperMaxSubTables");
+    static_assert(kMaxCandsPerSlot <= 16, "4-bit LO cand_idx covers kMaxCandsPerSlot");
+    static_assert(kMaxHiTasksPerSlot <= 4096, "12-bit HI t_idx covers kMaxHiTasksPerSlot");
     static_assert(kBuildSegs <= 32, "single warp scans kBuildSegs");
 
     const int n_hi = static_cast<int>(*a.d_cnt_hi_slots);
@@ -3202,6 +3567,7 @@ __global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_unified_kernel(
         if (tid == 0) {
             *a.d_wave_total = 0U;
             *a.d_work_cursor = 0U;
+            *a.d_hi_group_slots = static_cast<u32>(kHopperHiGroupSlots);
         }
         return;
     }
@@ -3210,8 +3576,73 @@ __global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_unified_kernel(
     const int lane = tid & 31;
     const u32 lane_lt_mask = (1U << static_cast<u32>(lane)) - 1U;
 
-    __shared__ u16 s_off[kHopperHiGroupSlots][kMaxCandsPerSlot + 1];
-    __shared__ u8 s_nc[kHopperHiGroupSlots];
+    // Dynamic zero-wrap sub-table budgeting across the 3 cached tiers (HI, sh2, sh1).
+    // allocate() guarantees n_sub >= (# non-empty cached tiers) for every max_batch in [1, 65535],
+    // so hi_budget + sh2_budget + sh1_budget <= n_sub holds with zero modulo wrap-around!
+    const u32 n_sub = (a.num_sub_tables > 0U) ? a.num_sub_tables : 1U;
+    const u32 want_hi =
+        (n_hi > 0) ? static_cast<u32>((n_hi + kHopperHiGroupSlots - 1) / kHopperHiGroupSlots) : 0U;
+    const u32 want_sh2 = (n_sh2 > 0)
+        ? static_cast<u32>((n_sh2 + kHopperSh2GroupSlots - 1) / kHopperSh2GroupSlots)
+        : 0U;
+    const u32 want_sh1 = (n_sh1 > 0)
+        ? static_cast<u32>((n_sh1 + kHopperSh1GroupSlots - 1) / kHopperSh1GroupSlots)
+        : 0U;
+
+    u32 hi_budget = want_hi;
+    u32 sh2_budget = want_sh2;
+    u32 sh1_budget = want_sh1;
+    if (want_hi + want_sh2 + want_sh1 > n_sub) {
+        const u32 min_hi = (n_hi > 0) ? 1U : 0U;
+        const u32 min_sh2 = (n_sh2 > 0) ? 1U : 0U;
+        const u32 min_sh1 = (n_sh1 > 0) ? 1U : 0U;
+
+        const u32 sh1_cap = (n_sub >= min_hi + min_sh2) ? (n_sub - min_hi - min_sh2) : 0U;
+        const u32 sh1_target = (n_sub / 16U > min_sh1) ? (n_sub / 16U) : min_sh1;
+        sh1_budget = (want_sh1 < sh1_target) ? want_sh1 : sh1_target;
+        if (sh1_budget > sh1_cap) {
+            sh1_budget = sh1_cap;
+        }
+
+        const u32 rem_after_sh1 = n_sub - sh1_budget;
+        const u32 sh2_cap = (rem_after_sh1 >= min_hi) ? (rem_after_sh1 - min_hi) : 0U;
+        const u32 sh2_target = (n_hi > 0)
+            ? ((rem_after_sh1 / 4U > min_sh2) ? (rem_after_sh1 / 4U) : min_sh2)
+            : sh2_cap;
+        sh2_budget = (want_sh2 < sh2_target) ? want_sh2 : sh2_target;
+        if (sh2_budget > sh2_cap) {
+            sh2_budget = sh2_cap;
+        }
+
+        const u32 rem_for_hi = n_sub - sh1_budget - sh2_budget;
+        hi_budget = (want_hi < rem_for_hi) ? want_hi : rem_for_hi;
+        u32 spare = n_sub - hi_budget - sh2_budget - sh1_budget;
+        if (spare > 0U && sh2_budget < want_sh2) {
+            const u32 add2 = (want_sh2 - sh2_budget < spare) ? (want_sh2 - sh2_budget) : spare;
+            sh2_budget += add2;
+            spare -= add2;
+        }
+        if (spare > 0U && sh1_budget < want_sh1) {
+            const u32 add1 = (want_sh1 - sh1_budget < spare) ? (want_sh1 - sh1_budget) : spare;
+            sh1_budget += add1;
+        }
+    }
+
+    const int hi_b = (hi_budget > 0U) ? static_cast<int>(hi_budget) : 1;
+    const int sh2_b = (sh2_budget > 0U) ? static_cast<int>(sh2_budget) : 1;
+    const int sh1_b = (sh1_budget > 0U) ? static_cast<int>(sh1_budget) : 1;
+    const int hi_grp_dyn = (n_hi > 0) ? ((n_hi + hi_b - 1) / hi_b) : kHopperHiGroupSlots;
+    const int sh2_grp_dyn = (n_sh2 > 0) ? ((n_sh2 + sh2_b - 1) / sh2_b) : kHopperSh2GroupSlots;
+    const int sh1_grp_dyn = (n_sh1 > 0) ? ((n_sh1 + sh1_b - 1) / sh1_b) : kHopperSh1GroupSlots;
+    const int hi_grp = (hi_grp_dyn > kHopperHiGroupSlots) ? hi_grp_dyn : kHopperHiGroupSlots;
+    const int sh2_grp = (sh2_grp_dyn > kHopperSh2GroupSlots) ? sh2_grp_dyn : kHopperSh2GroupSlots;
+    const int sh1_grp = (sh1_grp_dyn > kHopperSh1GroupSlots) ? sh1_grp_dyn : kHopperSh1GroupSlots;
+    const u32 sh2_sub_base = hi_budget;
+    const u32 sh1_sub_base = hi_budget + sh2_budget;
+
+    __shared__ u16 s_off[kBuildHiChunkSlots][kMaxCandsPerSlot + 1];
+    __shared__ u8 s_nc[kBuildHiChunkSlots];
+    __shared__ u8 s_a1_end[kBuildHiChunkSlots];
     __shared__ u32 s_m0[kBuildPairs];
     __shared__ u32 s_cnt[kBuildPairs];
     __shared__ u32 s_poff[kBuildPairs + 1];
@@ -3222,160 +3653,30 @@ __global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_unified_kernel(
     __shared__ u32 s_lo_tot;
     __shared__ int s_max_nc;
     __shared__ int s_max_k;
+    __shared__ int s_max_a1;
 
     u32 out_base = 0U;
 
-    // Tier A: HI cur_sh == 3 in 24-slot L2-hot groups.
-    for (int g_beg = 0; g_beg < n_hi; g_beg += kHopperHiGroupSlots) {
-        const int rem = n_hi - g_beg;
-        const int gw = (rem < kHopperHiGroupSlots) ? rem : kHopperHiGroupSlots;
-        if (tid < gw) {
-            const int slot = static_cast<int>(a.hi_slots[g_beg + tid]);
-            s_nc[tid] = a.slots[slot].n_cands;
-        }
-        if (tid == 0) {
-            s_max_nc = 0;
-            s_max_k = 0;
-        }
-        __syncthreads();
-
-        const int n_off_elems = gw * (kMaxCandsPerSlot + 1);
-        for (int idx = tid; idx < n_off_elems; idx += 256) {
-            const int wl = idx / (kMaxCandsPerSlot + 1);
-            const int c = idx - wl * (kMaxCandsPerSlot + 1);
-            if (c <= static_cast<int>(s_nc[wl])) {
-                const int slot = static_cast<int>(a.hi_slots[g_beg + wl]);
-                s_off[wl][c] = a.slots[slot].cand_task_off[c];
-            } else {
-                s_off[wl][c] = 0U;
-            }
-        }
-        __syncthreads();
-
-        int local_max_nc = 0;
-        int local_max_k = 0;
-        if (tid < gw) {
-            const int nc = static_cast<int>(s_nc[tid]);
-            local_max_nc = nc;
-            for (int c = 0; c < nc; ++c) {
-                const int d = static_cast<int>(s_off[tid][c + 1]) - static_cast<int>(s_off[tid][c]);
-                if (d > local_max_k) {
-                    local_max_k = d;
-                }
-            }
-        }
-        if (wid == 0) {
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                const int o_nc = __shfl_xor_sync(kFullMask, local_max_nc, off);
-                const int o_k = __shfl_xor_sync(kFullMask, local_max_k, off);
-                if (o_nc > local_max_nc) {
-                    local_max_nc = o_nc;
-                }
-                if (o_k > local_max_k) {
-                    local_max_k = o_k;
-                }
-            }
-            if (lane == 0) {
-                s_max_nc = local_max_nc;
-                s_max_k = (local_max_k > kBuildMaxK) ? kBuildMaxK : local_max_k;
-            }
-        }
-        __syncthreads();
-
-        const int max_nc = s_max_nc;
-        const int max_k = s_max_k;
-        const int n_pairs = max_nc * max_k;
-        if (n_pairs <= 0) {
-            continue;
-        }
-        const int n_segs = (n_pairs + 31) / 32;
-
-        for (int p = wid; p < n_pairs; p += 8) {
-            const int ci = p / max_k;
-            const int k = p - ci * max_k;
-            bool has_t = false;
-            if (lane < gw && ci < static_cast<int>(s_nc[lane])) {
-                const int cnt =
-                    static_cast<int>(s_off[lane][ci + 1]) - static_cast<int>(s_off[lane][ci]);
-                has_t = (k < cnt);
-            }
-            const u32 m0 = __ballot_sync(kFullMask, has_t);
-            if (lane == 0) {
-                s_m0[p] = m0;
-                s_cnt[p] = static_cast<u32>(__popc(m0));
-            }
-        }
-        __syncthreads();
-
-        for (int seg = wid; seg < n_segs; seg += 8) {
-            const int idx = seg * 32 + lane;
-            const u32 c = (idx < n_pairs) ? s_cnt[idx] : 0U;
-            const u32 inc = warp_inclusive_scan_u32(c, lane);
-            if (idx < n_pairs) {
-                s_poff[idx] = inc - c;
-            }
-            if (lane == 31) {
-                s_warp_tot[seg] = inc;
-            }
-        }
-        __syncthreads();
-
-        if (wid == 0) {
-            const u32 t = (lane < n_segs) ? s_warp_tot[lane] : 0U;
-            const u32 inc = warp_inclusive_scan_u32(t, lane);
-            if (lane < n_segs) {
-                s_warp_tot[lane] = inc - t;
-            }
-            if (lane == n_segs - 1) {
-                s_poff[n_pairs] = inc;
-            }
-        }
-        __syncthreads();
-
-        for (int idx = tid; idx < n_pairs; idx += 256) {
-            s_poff[idx] += s_warp_tot[idx >> 5];
-        }
-        __syncthreads();
-
-        for (int p = wid; p < n_pairs; p += 8) {
-            if (s_cnt[p] == 0U) {
-                continue;
-            }
-            const int ci = p / max_k;
-            const int k = p - ci * max_k;
-            const u32 base = out_base + s_poff[p];
-            const u32 m0 = s_m0[p];
-            if (((m0 >> static_cast<u32>(lane)) & 1U) != 0U) {
-                const u32 pos = base + static_cast<u32>(__popc(m0 & lane_lt_mask));
-                const u32 t_idx = static_cast<u32>(s_off[lane][ci]) + static_cast<u32>(k);
-                a.wave_task_idx[pos] =
-                    0x80000000U | (static_cast<u32>(g_beg + lane) << 12U) | t_idx;
-            }
-        }
-        out_base += s_poff[n_pairs];
-        __syncthreads();
+    // Tier A0: HI cur_sh == 3 seed wave (t_idx == 0 for every HI slot -> 1 warp/slot, zero herd!).
+    for (int i = tid; i < n_hi; i += 256) {
+        a.wave_task_idx[out_base + static_cast<u32>(i)] =
+            0x80000000U | (static_cast<u32>(i) << 12U);
     }
+    out_base += static_cast<u32>(n_hi);
 
-    const u32 n_sub = a.num_sub_tables;
-    const u32 sh2_sub_base =
-        static_cast<u32>((n_hi + kHopperHiGroupSlots - 1) / kHopperHiGroupSlots);
-    const u32 sh1_sub_base =
-        sh2_sub_base + static_cast<u32>((n_sh2 + kHopperSh2GroupSlots - 1) / kHopperSh2GroupSlots);
-
-    // Tier B: LO cur_sh == 2, cand 0 ONLY (1 warp per slot warms L2 sub-tables without herd!).
+    // Tier B0: LO cur_sh == 2 seed wave (ci == 0 only -> 1 warp/slot warms sh2 sub-tables).
     for (int i = tid; i < n_sh2; i += 256) {
         const u32 slot = static_cast<u32>(a.lo_sh2_slots[i]);
-        const u32 sub_id = (sh2_sub_base + static_cast<u32>(i / kHopperSh2GroupSlots)) % n_sub;
-        a.wave_task_idx[out_base + static_cast<u32>(i)] = (sub_id << 26U) | (slot << 10U);
+        const u32 sub_id = sh2_sub_base + static_cast<u32>(i / sh2_grp);
+        a.wave_task_idx[out_base + static_cast<u32>(i)] = (sub_id << 20U) | (slot << 4U);
     }
     out_base += static_cast<u32>(n_sh2);
 
-    // Tier C1: LO cur_sh == 1, cand 0 ONLY.
+    // Tier C1: LO cur_sh == 1 seed wave (ci == 0 only).
     for (int i = tid; i < n_sh1; i += 256) {
         const u32 slot = static_cast<u32>(a.lo_sh1_slots[i]);
-        const u32 sub_id = (sh1_sub_base + static_cast<u32>(i / kHopperSh1GroupSlots)) % n_sub;
-        a.wave_task_idx[out_base + static_cast<u32>(i)] = (sub_id << 26U) | (slot << 10U);
+        const u32 sub_id = sh1_sub_base + static_cast<u32>(i / sh1_grp);
+        a.wave_task_idx[out_base + static_cast<u32>(i)] = (sub_id << 20U) | (slot << 4U);
     }
     out_base += static_cast<u32>(n_sh1);
     __syncthreads();
@@ -3419,9 +3720,9 @@ __global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_unified_kernel(
                     const u32 pos =
                         out_base + s_lo_wcnt[wid] + static_cast<u32>(__popc(wm & lane_lt_mask));
                     const u32 sub_id =
-                        use_sub ? ((sub_base + static_cast<u32>((g0 + tid) / grp_sz)) % n_sub) : 0U;
-                    a.wave_task_idx[pos] = (sub_id << 26U) |
-                        (static_cast<u32>(s_lo_slot[tid]) << 10U) | static_cast<u32>(ci);
+                        use_sub ? (sub_base + static_cast<u32>((g0 + tid) / grp_sz)) : 0U;
+                    a.wave_task_idx[pos] = (sub_id << 20U) |
+                        (static_cast<u32>(s_lo_slot[tid]) << 4U) | static_cast<u32>(ci);
                 }
                 out_base += s_lo_tot;
                 __syncthreads();
@@ -3429,40 +3730,244 @@ __global__ void __launch_bounds__(256, 1) mortal_sp_hopper_build_unified_kernel(
         }
     };
 
-    // Tier C2: LO cur_sh == 0, all candidates (zero cache traffic, overlaps Tier B warming!).
+    // Tier C2: LO cur_sh == 0, all candidates (zero cache traffic, overlaps A0/B0/C1 warming!).
     emit_lo_cands(a.lo_sh0_slots, n_sh0, 0, kMaxCandsPerSlot, 256, 0U, 1, false);
-    // Tier C3: LO cur_sh == 1, cand 1..13 (hits warm sh1 sub-table).
-    emit_lo_cands(
-        a.lo_sh1_slots,
-        n_sh1,
-        1,
-        kMaxCandsPerSlot,
-        256,
-        sh1_sub_base,
-        kHopperSh1GroupSlots,
-        true
-    );
-    // Tier D: LO cur_sh == 2, cand 1..13 per 192-slot group (hits warm L2 sub-tables!).
+
+    // Tier A1: HI cur_sh == 3 remaining cand-0 depth-1 draws (t_idx in [1, a1_end)), k-major
+    // across 256-slot chunks (finishes full ci==0 DP cache warming without cand-level herd!).
+    for (int g0 = 0; g0 < n_hi; g0 += 256) {
+        const int rem = n_hi - g0;
+        const int gw = (rem < 256) ? rem : 256;
+        int my_a1 = 1;
+        if (tid < gw) {
+            const int slot = static_cast<int>(a.hi_slots[g0 + tid]);
+            const u16 off1 = a.slots[slot].cand_task_off[1];
+            my_a1 = (off1 > 0U) ? static_cast<int>(off1) : 1;
+            s_lo_nc[tid] = static_cast<u8>(my_a1);
+        }
+        int wmax = my_a1;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const int o = __shfl_xor_sync(kFullMask, wmax, off);
+            if (o > wmax) {
+                wmax = o;
+            }
+        }
+        if (lane == 0) {
+            s_lo_wcnt[wid] = static_cast<u32>(wmax);
+        }
+        __syncthreads();
+        if (wid == 0) {
+            int bmax = (lane < 8) ? static_cast<int>(s_lo_wcnt[lane]) : 1;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const int o = __shfl_xor_sync(kFullMask, bmax, off);
+                if (o > bmax) {
+                    bmax = o;
+                }
+            }
+            if (lane == 0) {
+                s_max_a1 = bmax;
+            }
+        }
+        __syncthreads();
+
+        const int max_a1 = s_max_a1;
+        for (int t = 1; t < max_a1; ++t) {
+            const bool has = (tid < gw) && (t < static_cast<int>(s_lo_nc[tid]));
+            const u32 wm = __ballot_sync(kFullMask, has);
+            if (lane == 0) {
+                s_lo_wcnt[wid] = static_cast<u32>(__popc(wm));
+            }
+            __syncthreads();
+            if (wid == 0) {
+                const u32 wc = (lane < 8) ? s_lo_wcnt[lane] : 0U;
+                const u32 inc = warp_inclusive_scan_u32(wc, lane);
+                if (lane < 8) {
+                    s_lo_wcnt[lane] = inc - wc;
+                }
+                if (lane == 7) {
+                    s_lo_tot = inc;
+                }
+            }
+            __syncthreads();
+            if (has) {
+                const u32 pos =
+                    out_base + s_lo_wcnt[wid] + static_cast<u32>(__popc(wm & lane_lt_mask));
+                a.wave_task_idx[pos] =
+                    0x80000000U | (static_cast<u32>(g0 + tid) << 12U) | static_cast<u32>(t);
+            }
+            out_base += s_lo_tot;
+            __syncthreads();
+        }
+    }
+
+    // Tier C3: LO cur_sh == 1, cand 1..13 (hits warm sh1 sub-tables, buffers A1->A2 transition).
+    emit_lo_cands(a.lo_sh1_slots, n_sh1, 1, kMaxCandsPerSlot, 256, sh1_sub_base, sh1_grp, true);
+
+    // Tier A2: HI cur_sh == 3 remaining tasks (ci >= 1, t_idx >= a1_end) in L2-hot hi_grp groups.
+    for (int g_beg = 0; g_beg < n_hi; g_beg += hi_grp) {
+        const int g_end = (g_beg + hi_grp < n_hi) ? (g_beg + hi_grp) : n_hi;
+        for (int c_beg = g_beg; c_beg < g_end; c_beg += kBuildHiChunkSlots) {
+            const int rem = g_end - c_beg;
+            const int gw = (rem < kBuildHiChunkSlots) ? rem : kBuildHiChunkSlots;
+            if (tid < gw) {
+                const int slot = static_cast<int>(a.hi_slots[c_beg + tid]);
+                s_nc[tid] = a.slots[slot].n_cands;
+            }
+            if (tid == 0) {
+                s_max_nc = 0;
+                s_max_k = 0;
+            }
+            __syncthreads();
+
+            const int n_off_elems = gw * (kMaxCandsPerSlot + 1);
+            for (int idx = tid; idx < n_off_elems; idx += 256) {
+                const int wl = idx / (kMaxCandsPerSlot + 1);
+                const int c = idx - wl * (kMaxCandsPerSlot + 1);
+                if (c <= static_cast<int>(s_nc[wl])) {
+                    const int slot = static_cast<int>(a.hi_slots[c_beg + wl]);
+                    s_off[wl][c] = a.slots[slot].cand_task_off[c];
+                } else {
+                    s_off[wl][c] = 0U;
+                }
+            }
+            __syncthreads();
+
+            int local_max_nc = 0;
+            int local_max_k = 0;
+            if (tid < gw) {
+                const int nc = static_cast<int>(s_nc[tid]);
+                const u16 off1 = s_off[tid][1];
+                s_a1_end[tid] = (off1 > 0U) ? static_cast<u8>(off1) : static_cast<u8>(1U);
+                local_max_nc = nc;
+                for (int c = 1; c < nc; ++c) {
+                    const int d =
+                        static_cast<int>(s_off[tid][c + 1]) - static_cast<int>(s_off[tid][c]);
+                    if (d > local_max_k) {
+                        local_max_k = d;
+                    }
+                }
+            }
+            if (wid == 0) {
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const int o_nc = __shfl_xor_sync(kFullMask, local_max_nc, off);
+                    const int o_k = __shfl_xor_sync(kFullMask, local_max_k, off);
+                    if (o_nc > local_max_nc) {
+                        local_max_nc = o_nc;
+                    }
+                    if (o_k > local_max_k) {
+                        local_max_k = o_k;
+                    }
+                }
+                if (lane == 0) {
+                    s_max_nc = local_max_nc;
+                    s_max_k = (local_max_k > kBuildMaxK) ? kBuildMaxK : local_max_k;
+                }
+            }
+            __syncthreads();
+
+            const int max_nc = s_max_nc;
+            const int max_k = s_max_k;
+            const int n_ci = (max_nc > 1) ? (max_nc - 1) : 0;
+            const int n_pairs = n_ci * max_k;
+            if (n_pairs <= 0) {
+                __syncthreads();
+                continue;
+            }
+            const int n_segs = (n_pairs + 31) / 32;
+
+            for (int p = wid; p < n_pairs; p += 8) {
+                const int ci = 1 + (p / max_k);
+                const int k = p - (ci - 1) * max_k;
+                bool has_t = false;
+                if (lane < gw && ci < static_cast<int>(s_nc[lane])) {
+                    const int beg_c = static_cast<int>(s_off[lane][ci]);
+                    const int cnt = static_cast<int>(s_off[lane][ci + 1]) - beg_c;
+                    has_t = (k < cnt) && ((beg_c + k) >= static_cast<int>(s_a1_end[lane]));
+                }
+                const u32 m0 = __ballot_sync(kFullMask, has_t);
+                if (lane == 0) {
+                    s_m0[p] = m0;
+                    s_cnt[p] = static_cast<u32>(__popc(m0));
+                }
+            }
+            __syncthreads();
+
+            for (int seg = wid; seg < n_segs; seg += 8) {
+                const int idx = seg * 32 + lane;
+                const u32 c = (idx < n_pairs) ? s_cnt[idx] : 0U;
+                const u32 inc = warp_inclusive_scan_u32(c, lane);
+                if (idx < n_pairs) {
+                    s_poff[idx] = inc - c;
+                }
+                if (lane == 31) {
+                    s_warp_tot[seg] = inc;
+                }
+            }
+            __syncthreads();
+
+            if (wid == 0) {
+                const u32 t = (lane < n_segs) ? s_warp_tot[lane] : 0U;
+                const u32 inc = warp_inclusive_scan_u32(t, lane);
+                if (lane < n_segs) {
+                    s_warp_tot[lane] = inc - t;
+                }
+                if (lane == n_segs - 1) {
+                    s_poff[n_pairs] = inc;
+                }
+            }
+            __syncthreads();
+
+            for (int idx = tid; idx < n_pairs; idx += 256) {
+                s_poff[idx] += s_warp_tot[idx >> 5];
+            }
+            __syncthreads();
+
+            for (int p = wid; p < n_pairs; p += 8) {
+                if (s_cnt[p] == 0U) {
+                    continue;
+                }
+                const int ci = 1 + (p / max_k);
+                const int k = p - (ci - 1) * max_k;
+                const u32 base = out_base + s_poff[p];
+                const u32 m0 = s_m0[p];
+                if (((m0 >> static_cast<u32>(lane)) & 1U) != 0U) {
+                    const u32 pos = base + static_cast<u32>(__popc(m0 & lane_lt_mask));
+                    const u32 t_idx = static_cast<u32>(s_off[lane][ci]) + static_cast<u32>(k);
+                    a.wave_task_idx[pos] =
+                        0x80000000U | (static_cast<u32>(c_beg + lane) << 12U) | t_idx;
+                }
+            }
+            out_base += s_poff[n_pairs];
+            __syncthreads();
+        }
+    }
+
+    // Tier D: LO cur_sh == 2, cand 1..13 in L2-hot sh2_grp groups (hits warm sh2 sub-tables!).
+    const int sh2_chunk = (sh2_grp < 256) ? sh2_grp : 256;
     emit_lo_cands(
         a.lo_sh2_slots,
         n_sh2,
         1,
         kMaxCandsPerSlot,
-        kHopperSh2GroupSlots,
+        sh2_chunk,
         sh2_sub_base,
-        kHopperSh2GroupSlots,
+        sh2_grp,
         true
     );
 
     if (tid == 0) {
         *a.d_wave_total = out_base;
         *a.d_work_cursor = 0U;
+        *a.d_hi_group_slots = static_cast<u32>(hi_grp);
     }
 }
 
-// Hopper Stage 2B (unified HI + LO persistent work-stealing kernel, >=16 warps/SM, STACK: 0!):
-// Eliminates HI->LO tail barrier, cur_sh==2 1-warp straggler, g0_c0 tail cap, 990 MiB global
-// HBM3 cache thrash, and 510 MiB private cache blowout in one L2-resident persistent launch.
+// Hopper Stage 2B (unified HI + LO persistent work-stealing kernel, <=128 regs, STACK: 0!):
+// Launched with 4 warps/SM default (528 warps on GH200 -> ~22% SM regfile, leaving ~78% free for
+// concurrent Hydra v7.2 WGMMA graphs) while retaining __launch_bounds__(32, 16) register discipline.
 __global__ void __launch_bounds__(32, 16) mortal_sp_hopper_unified_worker_kernel(
     SpHopperUnifiedWorkerArgs a
 ) {
@@ -3471,6 +3976,7 @@ __global__ void __launch_bounds__(32, 16) mortal_sp_hopper_unified_worker_kernel
         return;
     }
 
+    const u32 hi_grp = *a.d_hi_group_slots;
     const int lane = static_cast<int>(threadIdx.x);
     __shared__ SpWorkerSmemHopper sm;
     int cached_slot = -1;
@@ -3497,13 +4003,15 @@ __global__ void __launch_bounds__(32, 16) mortal_sp_hopper_unified_worker_kernel
             w_hi = static_cast<int>((packed >> 12U) & 0x7FFFFU);
             t_idx = static_cast<int>(packed & 0xFFFU);
             slot = static_cast<int>(a.hi_slots[w_hi]);
-            sub_id = static_cast<u32>(w_hi / kHopperHiGroupSlots) % a.num_sub_tables;
+            sub_id = (hi_grp == static_cast<u32>(kHopperHiGroupSlots))
+                ? (static_cast<u32>(w_hi) >> 2U)
+                : (static_cast<u32>(w_hi) / hi_grp);
             tk = a.tasks_hi
                      [static_cast<std::size_t>(slot) * kMaxHiTasksPerSlot +
                       static_cast<std::size_t>(t_idx)];
         } else {
-            sub_id = (packed >> 26U) & 0x1FU;
-            slot = static_cast<int>((packed >> 10U) & 0xFFFFU);
+            sub_id = (packed >> 20U) & 0x7FFU;
+            slot = static_cast<int>((packed >> 4U) & 0xFFFFU);
             ci = static_cast<int>(packed & 0xFU);
             tk = a.tasks_lo
                      [static_cast<std::size_t>(slot) * kMaxCandsPerSlot +
@@ -3752,7 +4260,7 @@ struct MortalSpWorkspace {
     SpCacheVal* d_wave_res = nullptr;
     u32* d_wave_task_idx = nullptr;
     // [0]=n_hi, [1]=n_lo(sh==0 on Hopper), [2]=wave_total, [3]=work_cursor,
-    // [4]=n_lo_sh2 (Hopper), [5]=n_lo_sh1 (Hopper)
+    // [4]=n_lo_sh2 (Hopper), [5]=n_lo_sh1 (Hopper), [6]=hi_group_slots (Hopper)
     u32* d_cnts = nullptr;
     u32* h_cnts = nullptr;  // pinned [2], non-Hopper only
     u32 host_launch_gen = 0U;
@@ -3810,13 +4318,25 @@ struct MortalSpWorkspace {
         };
 
         if (is_hopper) {
-            num_sub_tables = std::min<std::size_t>(
-                kHopperMaxSubTables,
-                std::max<std::size_t>(1U, (b + 63U) / 64U)
-            );
+            // Guarantees num_sub_tables >= (# active cached tiers) for every max_batch in
+            // [1, 65535], and full 96 sub-tables (1.38 GiB on 96 GB GH200) for B >= 377.
+            const std::size_t hi_grp_sz = static_cast<std::size_t>(kHopperHiGroupSlots);
+            const std::size_t want_subs =
+                std::min<std::size_t>(b, (b + hi_grp_sz - 1U) / hi_grp_sz + 2U);
+            num_sub_tables =
+                std::min<std::size_t>(kHopperMaxSubTables, std::max<std::size_t>(1U, want_subs));
             cache_slots = num_sub_tables * kHopperSubCacheSlots;
             cache_mask = kHopperSubCacheMask;
-            unified_workers = sm_count_u * kHopperUnifiedWorkersPerSm;
+            unsigned int hopper_wps = kHopperUnifiedWorkersPerSm;
+            if (const char* env_wps = std::getenv("HYDRA3_MORTAL_HOPPER_WORKERS_PER_SM");
+                env_wps != nullptr && env_wps[0] != '\0') {
+                char* end = nullptr;
+                const long parsed = std::strtol(env_wps, &end, 10);
+                if (end != env_wps && *end == '\0' && parsed >= 1L && parsed <= 32L) {
+                    hopper_wps = static_cast<unsigned int>(parsed);
+                }
+            }
+            unified_workers = sm_count_u * hopper_wps;
 
             mal(d_cache_keys, cache_slots, true);
             mal(d_cache_vals, cache_slots, false);
@@ -3829,7 +4349,7 @@ struct MortalSpWorkspace {
             mal(d_lo_sh1_slots, b, false);
             mal(d_wave_res, b * kMaxHiTasksPerSlot, false);
             mal(d_wave_task_idx, b * kMaxHiTasksPerSlot, false);
-            mal(d_cnts, 6U, true);
+            mal(d_cnts, 7U, true);
             h_cnts = nullptr;
         } else {
             hi_workers = sm_count_u * kHiWorkersPerSm;
@@ -3940,7 +4460,7 @@ void launch_mortal_sp_tables(
 
     if (sp_ws.is_hopper) {
         ck_sp(
-            cudaMemsetAsync(sp_ws.d_cnts, 0, 6U * sizeof(u32), stream),
+            cudaMemsetAsync(sp_ws.d_cnts, 0, 7U * sizeof(u32), stream),
             "mortal sp zero hopper cnts"
         );
         mortal_sp_prep_kernel<<<static_cast<unsigned int>(active_count), 32U, 0U, stream>>>(
@@ -3977,6 +4497,7 @@ void launch_mortal_sp_tables(
              sp_ws.d_wave_task_idx,
              sp_ws.d_cnts + 2,
              sp_ws.d_cnts + 3,
+             sp_ws.d_cnts + 6,
              static_cast<u32>(sp_ws.num_sub_tables)}
         );
         ck_sp(cudaGetLastError(), "mortal sp hopper build unified");
@@ -3994,7 +4515,7 @@ void launch_mortal_sp_tables(
              sp_ws.d_wave_res,
              sp_ws.d_cache_keys,
              sp_ws.d_cache_vals,
-             static_cast<u32>(sp_ws.num_sub_tables),
+             sp_ws.d_cnts + 6,
              sp_ws.host_launch_gen}
         );
         ck_sp(cudaGetLastError(), "mortal sp hopper unified worker");
