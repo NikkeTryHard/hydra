@@ -17,12 +17,15 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, Popen, SubprocessError, run
 from tempfile import TemporaryDirectory
+from types import FrameType
+from typing import Any
 
 DEFAULT_CUDA_CACHE_MAXSIZE = "4294967296"
 DEFAULT_CUBLASLT_HEURISTICS_CACHE_CAPACITY = "1024"
@@ -87,6 +90,46 @@ def _run_out(
     return -1, ""
 
 
+@contextmanager
+def defer_termination_signals() -> Iterator[None]:
+    """Process-wide deferral for `SIGINT`/`SIGTERM` on the main thread during critical teardown.
+
+    Unlike `pthread_sigmask` (which only masks the calling thread and can be bypassed in
+    multi-threaded processes when the OS delivers a signal to a background thread), installing
+    a process-wide Python signal handler guarantees teardown finishes uninterrupted before
+    replaying any deferred signal through the previously installed handler.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    deferred: list[tuple[int, FrameType | None]] = []
+    prev_handlers: dict[int, Any] = {}
+
+    def _record(sig: int, frame: FrameType | None) -> None:
+        deferred.append((sig, frame))
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with suppress(ValueError, OSError):
+            prev_handlers[sig] = signal.signal(sig, _record)
+    try:
+        yield
+    finally:
+        for sig, prev in prev_handlers.items():
+            with suppress(ValueError, OSError):
+                signal.signal(sig, prev)
+        seen: set[int] = set()
+        for sig, frame in deferred:
+            if sig in seen:
+                continue
+            seen.add(sig)
+            prev = prev_handlers.get(sig)
+            if callable(prev):
+                prev(sig, frame)
+            elif prev == signal.SIG_DFL:
+                os.kill(os.getpid(), sig)
+
+
 def apply_fast_cuda_env(env: dict[str, str] | os._Environ[str]) -> None:
     """Set lossless CUDA 13.5 runtime defaults if not already overridden by the caller."""
     env.setdefault("CUDA_MODULE_LOADING", "LAZY")
@@ -133,6 +176,12 @@ def active_gpu_selector(env: Mapping[str, str] | None = None) -> int | str:
     if tok.isascii() and tok.isdigit():
         return int(tok)
     if tok.startswith(("GPU-", "MIG-")) and tok not in _BARE_UUID_PREFIXES:
+        _, all_uuids = _enumerate_gpu_uuids()
+        if tok in all_uuids:
+            return tok
+        matches = [u for u in all_uuids if u.startswith(tok)]
+        if len(matches) == 1:
+            return matches[0]
         return tok
     return 0
 
@@ -552,11 +601,13 @@ def _supports_mps_v3(ctrl: str) -> bool:
     return _binary_supports_mps_v3(ctrl)
 
 
-def _proto_matches_requested(proto: int) -> bool:
+def _proto_matches_requested(proto: int, ctrl: str | None = None) -> bool:
     req = os.environ.get("HYDRA3_MPS_PROTOCOL", "").strip()
     if req == "2":
         return proto == 2
     if req == "3":
+        if ctrl is not None and not _supports_mps_v3(ctrl):
+            return proto == 2
         return proto == 3
     return True
 
@@ -893,11 +944,10 @@ def _stop_persistent_mps_locked(root: str, ctrl: str | None, *, default_unit: st
     ctrl_pipe = str(st.get("ctrl_pipe_dir") or os.path.join(root, "pipe"))
     proto, unit = _infer_proto_and_unit(root, st, ctrl_pipe, default_unit=default_unit)
     if ctrl and os.path.isdir(ctrl_pipe):
-        env = _mps_ctrl_env(ctrl_pipe, proto)
         if proto == 3 and _binary_supports_mps_v3(ctrl):
-            _run_q([ctrl, "-p", "3", "-q"], env=env)
+            _run_q([ctrl, "-p", "3", "-q"], env=_mps_ctrl_env(ctrl_pipe, 3))
         else:
-            _run_q(_mps_ctrl_cmd(ctrl, 2), env=env, inp=b"quit\n")
+            _run_q(_mps_ctrl_cmd(ctrl, 2), env=_mps_ctrl_env(ctrl_pipe, 2), inp=b"quit\n")
     if unit and (sctl := shutil.which("systemctl")):
         _run_q([sctl, "--user", "stop", unit])
         _run_q([sctl, "--user", "reset-failed", unit])
@@ -1161,9 +1211,10 @@ def _ephemeral_mps_session(ctrl: str, pinned_mem_limit_mb: float | None = None) 
             if stopped:
                 return
             stopped = True
-            if ok:
-                _run_q(cmd2, env=_mps_ctrl_env(mps[_PIPE_K], 2), inp=b"quit\n")
-            _terminate_mps_daemons(mps[_PIPE_K], grace_s=0.5)
+            with defer_termination_signals():
+                if ok:
+                    _run_q(cmd2, env=_mps_ctrl_env(mps[_PIPE_K], 2), inp=b"quit\n")
+                _terminate_mps_daemons(mps[_PIPE_K], grace_s=0.5)
 
         atexit.register(_stop_mps)
         prev_sig = signal.getsignal(signal.SIGTERM)
@@ -1173,10 +1224,13 @@ def _ephemeral_mps_session(ctrl: str, pinned_mem_limit_mb: float | None = None) 
             yield
         finally:
             try:
-                atexit.unregister(_stop_mps)
-                _stop_mps()
-                for k, old_v in prev.items():
-                    ev.pop(k, None) if old_v is None else ev.__setitem__(k, old_v)
+                with defer_termination_signals():
+                    atexit.unregister(_stop_mps)
+                    try:
+                        _stop_mps()
+                    finally:
+                        for k, old_v in prev.items():
+                            ev.pop(k, None) if old_v is None else ev.__setitem__(k, old_v)
             finally:
                 with suppress(ValueError, OSError):
                     signal.signal(signal.SIGTERM, prev_sig)
@@ -1232,7 +1286,7 @@ def mps_session(
             proto, _ = _infer_proto_and_unit(root, st, cp, default_unit=mps_unit)
             if (
                 st
-                and _proto_matches_requested(proto)
+                and _proto_matches_requested(proto, ctrl)
                 and _state_matches_scope(st, scope_tag, norm_cvd, resolved_uuids)
                 and _mps_is_healthy(ctrl, cp, cli_p, proto)
             ):
@@ -1256,7 +1310,7 @@ def mps_session(
                         cp = str(st.get("ctrl_pipe_dir") or os.path.join(root, "pipe"))
                         cli_p = str(st.get("client_pipe_dir") or cp)
                         proto, _ = _infer_proto_and_unit(root, st, cp, default_unit=mps_unit)
-                        if _proto_matches_requested(proto) and _mps_is_healthy(
+                        if _proto_matches_requested(proto, ctrl) and _mps_is_healthy(
                             ctrl, cp, cli_p, proto
                         ):
                             state = st
@@ -1336,10 +1390,13 @@ def mps_session(
         yield
     finally:
         try:
-            atexit.unregister(_release_lease)
-            _release_lease()
-            for k, old_v in prev.items():
-                ev.pop(k, None) if old_v is None else ev.__setitem__(k, old_v)
+            with defer_termination_signals():
+                atexit.unregister(_release_lease)
+                try:
+                    _release_lease()
+                finally:
+                    for k, old_v in prev.items():
+                        ev.pop(k, None) if old_v is None else ev.__setitem__(k, old_v)
         finally:
             with suppress(ValueError, OSError):
                 signal.signal(signal.SIGTERM, prev_sig)

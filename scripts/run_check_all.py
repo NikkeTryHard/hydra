@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 
@@ -40,7 +40,13 @@ from run_gpu_sanitizers import (
 
 TPU_EXT_TARGET = "_mahcu_tpu_ext"
 _TPU_EXT_REQUIRED_TESTS = frozenset(
-    (*TPU_CPU_EXT_TESTS, "hydra3_tpu/tests/test_wave9_vr1_bet12.py")
+    (
+        *TPU_CPU_EXT_TESTS,
+        "hydra3_tpu/tests/test_wave8_pipeline.py",
+        "hydra3_tpu/tests/test_wave85_trainer_eval.py",
+        "hydra3_tpu/tests/test_wave9_vr1_bet12.py",
+        "hydra3_tpu/tests/test_edit_scorer_vmem.py",
+    )
 )
 _TPU_CPP_SRC_EXTS = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl")
 
@@ -137,6 +143,27 @@ def _resolve_memcheck_build_dir(bdir: str) -> tuple[str | None, bool]:
     ):
         return cand, False
     return None, False
+
+
+def _build_child_env(
+    base_env: Mapping[str, str],
+    *,
+    dirty_diff_mismatch: bool,
+    strip_memcheck_dir: bool,
+) -> dict[str, str]:
+    """Build authoritative child env for test-fast & gpu-sanitizers.
+
+    Unconditionally strips `HYDRA3_AFFECTED` so explicit CLI `aff_flags` is the sole authority
+    (preventing `HYDRA3_AFFECTED=1` from leaking into full-suite child runs), and strips an
+    incompatible `HYDRA3_MEMCHECK_BUILD_DIR` when rejected by `_resolve_memcheck_build_dir`.
+    """
+    child_env = dict(base_env)
+    child_env.pop("HYDRA3_AFFECTED", None)
+    if strip_memcheck_dir:
+        child_env.pop("HYDRA3_MEMCHECK_BUILD_DIR", None)
+    if dirty_diff_mismatch:
+        child_env["HYDRA3_AFFECTED_NO_COMMENT_SKIP"] = "1"
+    return child_env
 
 
 def _tpu_build_dir_candidates(repo: str) -> list[str]:
@@ -598,7 +625,7 @@ def _prebuild(bdir: str, affected_ref: str | None, build_jobs: int) -> tuple[int
     plan = resolve_affected_ctests(
         repo,
         bdir,
-        raw_ref if force_full else eff_ref,
+        raw_ref,
         auto_rebuild_rust=True,
     )
     run_all = force_full or plan.run_all
@@ -679,7 +706,7 @@ def _prebuild_memcheck(
         return subprocess.run(
             ["ninja", "-C", mc_bdir, "-j", str(build_jobs), *mc_bins], check=False
         ).returncode
-    plan = resolve_affected_binaries(repo, mc_bdir, mc_bins, mc_eff_ref, auto_rebuild_rust=False)
+    plan = resolve_affected_binaries(repo, mc_bdir, mc_bins, raw_ref, auto_rebuild_rust=False)
     targets = mc_bins if plan.run_all else sorted(plan.affected_bins)
     if not targets:
         print(
@@ -746,15 +773,20 @@ def _resolve_non_ctest_scope(
         return True, tuple(sorted((*TPU_CPU_CORE_TESTS, *TPU_CPU_EXT_TESTS))), TPU_HOST_TEST_BINS
     changed, _lbl, err = detect_changed_files(repo, eff_ref)
     if err:
-        return True, TPU_CPU_CORE_TESTS, TPU_HOST_TEST_BINS
+        return True, tuple(sorted((*TPU_CPU_CORE_TESTS, *TPU_CPU_EXT_TESTS))), TPU_HOST_TEST_BINS
     if any(_global_trigger_reason(rel) is not None for rel in changed):
         run_scripts, tpu_py_tests, _ = resolve_affected_non_ctest(changed, run_all=True)
         return run_scripts, tpu_py_tests, resolve_affected_tpu_host_bins(changed, run_all=True)
+    run_scripts_dir, direct_tpu_tests, _ = resolve_affected_non_ctest(changed)
     if os.path.isfile(os.path.join(bdir, "build.ninja")):
-        plan = resolve_affected_ctests(repo, bdir, eff_ref, auto_rebuild_rust=False)
-        return plan.affected_script_tests, plan.affected_tpu_tests, plan.affected_tpu_host_bins
-    run_scripts, tpu_py_tests, _ = resolve_affected_non_ctest(changed)
-    return run_scripts, tpu_py_tests, resolve_affected_tpu_host_bins(changed)
+        plan = resolve_affected_ctests(repo, bdir, ref, auto_rebuild_rust=False)
+        tpu_tests = (
+            tuple(sorted(set(plan.affected_tpu_tests) | set(direct_tpu_tests)))
+            if plan.run_all
+            else plan.affected_tpu_tests
+        )
+        return plan.affected_script_tests, tpu_tests, plan.affected_tpu_host_bins
+    return run_scripts_dir, direct_tpu_tests, resolve_affected_tpu_host_bins(changed)
 
 
 def main() -> int:
@@ -880,13 +912,20 @@ def main() -> int:
         return 1 if failures else 0
 
     mc_bdir, mc_is_explicit = _resolve_memcheck_build_dir(bdir)
+    mc_env_raw = os.environ.get("HYDRA3_MEMCHECK_BUILD_DIR", "").strip()
+    mc_env_rejected = (
+        mc_bdir is None
+        and bool(mc_env_raw)
+        and mc_env_raw.lower() not in ("0", "off", "no", "false")
+        and os.path.realpath(os.path.abspath(mc_env_raw)) != os.path.realpath(bdir)
+    )
     built_tpu_bdir = None
     built_tpu_targets = frozenset()
     dirty_diff_mismatch = False
     if a.build:
         print("[check-all] Phase 0: build targets", flush=True)
         rc_build, prebuild_ran_full, dirty_diff_mismatch = _prebuild(
-            bdir, eff_affected_ref, build_jobs
+            bdir, None if force_full_affected else affected_ref, build_jobs
         )
         report("build", rc_build, time.monotonic() - t0)
         if rc_build != 0:
@@ -906,7 +945,7 @@ def main() -> int:
                 mc_bdir,
                 a.assets_dir,
                 full=a.full,
-                affected_ref=None if force_full_affected else eff_affected_ref,
+                affected_ref=None if force_full_affected else affected_ref,
                 build_jobs=build_jobs,
             )
             report("memcheck-build", rc_mc, time.monotonic() - t_mc)
@@ -932,8 +971,10 @@ def main() -> int:
             aff_flags = ["--affected"]
         else:
             aff_flags = ["--affected", eff_affected_ref]
-    child_env = (
-        {**os.environ, "HYDRA3_AFFECTED_NO_COMMENT_SKIP": "1"} if dirty_diff_mismatch else None
+    child_env = _build_child_env(
+        os.environ,
+        dirty_diff_mismatch=dirty_diff_mismatch,
+        strip_memcheck_dir=mc_env_rejected,
     )
     static_cmd = [
         "cmake",

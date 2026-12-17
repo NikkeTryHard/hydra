@@ -415,14 +415,16 @@ def compute_effective_affected_ref(
     Returns `(effective_ref, force_full, reason)`.
     - Explicit refs pass through unchanged: `(ref, False, "")`.
     - Auto mode (`None` / `""` / `"auto"`): inspects `build_info_gen.cpp`:
-      - Lags `HEAD` (ancestor): returns `built_full` when worktree is dirty (`built_full..WORKTREE`)
-        or `f"{built_full}..HEAD"` when clean.
+      - Lags `HEAD` with `kGitDirty=true`: returns `(None, True, reason)` because reverted or
+        discarded dirty edits from an older commit cannot be recovered from `built_full..HEAD`.
+      - Lags `HEAD` (clean ancestor): returns `built_full` when worktree is dirty
+        (`built_full..WORKTREE`) or `f"{built_full}..HEAD"` when clean.
       - Corrupt / unreachable / non-ancestor SHA: returns `(None, True, reason)`.
       - `built_sha == HEAD` with `kGitDirty=true` while tracked worktree is now clean (reverted
         dirty build): returns `(None, True, reason)`; dirty iterative loops stay fast (`False`).
     """
     ref = (git_ref or "").strip()
-    if ref not in ("", "1", "true", "yes", "auto"):
+    if ref.lower() not in ("", "1", "true", "yes", "auto"):
         return ref, False, ""
     repo_real = os.path.realpath(repo_dir)
     bdir_real = os.path.realpath(build_dir)
@@ -460,6 +462,16 @@ def compute_effective_affected_ref(
                     ),
                 )
         return None, False, ""
+
+    if built_dirty:
+        return (
+            None,
+            True,
+            (
+                f"built_info_gen.cpp recorded dirty build at older commit "
+                f"{built_full[:8]} != {head_full[:8]} -> running full suite"
+            ),
+        )
 
     anc_p = subprocess.run(
         ["git", "-C", repo_real, "merge-base", "--is-ancestor", built_full, "HEAD"],
@@ -538,6 +550,17 @@ def _apply_built_sha_drift(
             return changed, diff_label, None, dirty_mismatch
         return changed, diff_label, None, False
 
+    if built_dirty:
+        return (
+            changed,
+            diff_label,
+            (
+                f"built_info_gen.cpp recorded dirty build at older commit "
+                f"{built_full[:8]} != {head_full[:8]} -> running full suite"
+            ),
+            True,
+        )
+
     anc_p = subprocess.run(
         ["git", "-C", repo_dir, "merge-base", "--is-ancestor", built_full, "HEAD"],
         capture_output=True,
@@ -564,10 +587,10 @@ def _apply_built_sha_drift(
         if rc_wt != 0:
             return changed, diff_label, f"git diff {built_full[:12]} failed", False
         merged = sorted(set(changed) | set(committed) | set(wt_vs_built))
-        return merged, f"{built_full}..WORKTREE", None, built_dirty
+        return merged, f"{built_full}..WORKTREE", None, False
 
     merged = sorted(set(changed) | set(committed))
-    return merged, f"{built_full}..HEAD", None, built_dirty
+    return merged, f"{built_full}..HEAD", None, False
 
 
 def _git_z_paths(repo_dir: str, args: list[str]) -> tuple[list[str], int]:
@@ -611,7 +634,7 @@ def detect_changed_files(
 ) -> tuple[list[str], str, str | None]:
     """Return `(changed_files, diff_label, error_reason)` for working tree or explicit git ref."""
     ref = (base_ref or "").strip()
-    if ref in ("", "1", "true", "yes", "auto"):
+    if ref.lower() in ("", "1", "true", "yes", "auto"):
         p = subprocess.run(
             ["git", "-C", repo_dir, "status", "--porcelain=v1", "-z", "--untracked-files=all"],
             capture_output=True,
@@ -1507,7 +1530,7 @@ def resolve_affected_binaries(
     changed, diff_label, err = detect_changed_files(repo_real, base_ref)
     orig_worktree_changed: frozenset[str] = frozenset()
     dirty_diff_mismatch = False
-    is_auto_ref = (base_ref or "").strip() in ("", "1", "true", "yes", "auto")
+    is_auto_ref = (base_ref or "").strip().lower() in ("", "1", "true", "yes", "auto")
     if not err and is_auto_ref and diff_label in ("working-tree", "HEAD~1..HEAD", "HEAD(root)"):
         if diff_label == "working-tree":
             orig_worktree_changed = frozenset(changed)
@@ -1877,6 +1900,22 @@ def _extract_ctest_bin(cmd: Sequence[str], bdir_real: str) -> str | None:
     return None
 
 
+def _fallback_all_tpu_tests(
+    repo_real: str, bdir_real: str, base_ref: str | None
+) -> tuple[str, ...]:
+    """Return conservative TPU Python test scope (preserving ext triggers) on CTest fallback."""
+    try:
+        changed, diff_label, err = detect_changed_files(repo_real, base_ref)
+        is_auto_ref = (base_ref or "").strip().lower() in ("", "1", "true", "yes", "auto")
+        if not err and is_auto_ref and diff_label in ("working-tree", "HEAD~1..HEAD", "HEAD(root)"):
+            changed, _, err, _ = _apply_built_sha_drift(repo_real, bdir_real, changed, diff_label)
+    except (OSError, TypeError):
+        return tuple(sorted((*TPU_CPU_CORE_TESTS, *TPU_CPU_EXT_TESTS)))
+    if err:
+        return tuple(sorted((*TPU_CPU_CORE_TESTS, *TPU_CPU_EXT_TESTS)))
+    return _run_all_tpu_tests(changed)
+
+
 def resolve_affected_ctests(
     repo_dir: str,
     build_dir: str,
@@ -1905,7 +1944,7 @@ def resolve_affected_ctests(
             (),
             frozenset(),
             affected_script_tests=True,
-            affected_tpu_tests=TPU_CPU_CORE_TESTS,
+            affected_tpu_tests=_fallback_all_tpu_tests(repo_real, bdir_real, base_ref),
             affected_tpu_host=True,
             affected_tpu_host_bins=TPU_HOST_TEST_BINS,
         )
@@ -1919,7 +1958,7 @@ def resolve_affected_ctests(
             (),
             frozenset(),
             affected_script_tests=True,
-            affected_tpu_tests=TPU_CPU_CORE_TESTS,
+            affected_tpu_tests=_fallback_all_tpu_tests(repo_real, bdir_real, base_ref),
             affected_tpu_host=True,
             affected_tpu_host_bins=TPU_HOST_TEST_BINS,
         )
@@ -1944,7 +1983,7 @@ def resolve_affected_ctests(
                 (),
                 len(tests),
                 affected_script_tests=True,
-                affected_tpu_tests=TPU_CPU_CORE_TESTS,
+                affected_tpu_tests=_fallback_all_tpu_tests(repo_real, bdir_real, base_ref),
                 affected_tpu_host=True,
                 affected_tpu_host_bins=TPU_HOST_TEST_BINS,
             )

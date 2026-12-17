@@ -76,6 +76,7 @@ from _mps import (
     active_gpu_selector,
     apply_fast_cuda_env,
     apply_mps_mem_limit,
+    defer_termination_signals,
     mps_session,
     mps_terminate_client_tree,
     strip_mps_env,
@@ -120,6 +121,7 @@ EXT_WEIGHTS_BINS = frozenset({"hydra3_gtest_ext_parity", "hydra3_gtest_v72_eval"
 _RUNNER_CONTROL_ENV_KEYS = frozenset(
     {
         "HYDRA3_AFFECTED",
+        "HYDRA3_AFFECTED_NO_COMMENT_SKIP",
         "HYDRA3_AUTO_REBUILD_RUST",
         "HYDRA3_SANITIZER_BIN",
         "HYDRA3_SANITIZER_JOBS",
@@ -1182,16 +1184,12 @@ def _build_san_cmd(
 def _kill_proc_group(
     proc: subprocess.Popen[str], *, use_mps: bool = False, reap_timeout_s: float = 0.0
 ) -> None:
-    prev_mask: set[int] | None = None
-    sigs = {signal.SIGINT, signal.SIGTERM}
-    with suppress(AttributeError, ValueError, OSError):
-        prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
-    try:
-        if use_mps:
-            with suppress(OSError, ValueError):
-                mps_terminate_client_tree(proc.pid)
-    finally:
+    with defer_termination_signals():
         try:
+            if use_mps:
+                with suppress(OSError, ValueError):
+                    mps_terminate_client_tree(proc.pid)
+        finally:
             with suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
             with suppress(OSError):
@@ -1199,10 +1197,6 @@ def _kill_proc_group(
             if reap_timeout_s > 0.0:
                 with suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=reap_timeout_s)
-        finally:
-            if prev_mask is not None:
-                with suppress(AttributeError, ValueError, OSError):
-                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
 
 
 def run_shard(
@@ -1277,9 +1271,7 @@ def run_shard(
             active_procs.add(proc)
     try:
         if cancel_ev is not None and cancel_ev.is_set():
-            _kill_proc_group(proc, use_mps=not disable_mps)
-            with suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=5.0)
+            _kill_proc_group(proc, use_mps=not disable_mps, reap_timeout_s=5.0)
             return shard, 130, time.monotonic() - t0, "CANCELLED: shutdown requested\n", 0, 0
         if nvml_mon is not None:
             nvml_mon.register_job(proc.pid, f"{shard.tool}:{shard.label}", fast_poll=True)
@@ -1309,9 +1301,7 @@ def run_shard(
         msg = f"{raw_out}\nTIMEOUT: shard exceeded {shard_timeout_s:.0f}s limit\n"
         return shard, 124, time.monotonic() - t0, msg, peak_ram, peak_vram
     except BaseException:
-        _kill_proc_group(proc, use_mps=not disable_mps)
-        with suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=5.0)
+        _kill_proc_group(proc, use_mps=not disable_mps, reap_timeout_s=5.0)
         if nvml_mon is not None and registered_nvml:
             nvml_mon.unregister_job(proc.pid)
             registered_nvml = False
@@ -1674,10 +1664,10 @@ def _run_phase(
     warned_low_headroom = False
     retry_queue: list[tuple[ShardJob, int, float, str, bool]] = []
     nvml_mon = NvmlMonitor(active_gpu_selector())
-    nvml_mon.start()
-    tot_vram_mb, init_free_vram_mb, _ = nvml_mon.poll_once()
+    tot_vram_mb = 0
+    init_free_vram_mb = 0
     vram_reserve_mb = 1280
-    vram_known_mb = max(init_free_vram_mb, tot_vram_mb)
+    vram_known_mb = 0
     mps_cap_mb = 0
 
     def _shard_res_key(sh: ShardJob) -> str:
@@ -1719,12 +1709,8 @@ def _run_phase(
 
     def kill_all_active(*, mps_live: bool = False) -> None:
         cancel_ev.set()
-        prev_mask: set[int] | None = None
-        sigs = {signal.SIGINT, signal.SIGTERM}
-        with suppress(AttributeError, ValueError, OSError):
-            prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
         deferred_exc: BaseException | None = None
-        try:
+        with defer_termination_signals():
             with proc_lock:
                 procs = list(active_procs)
             for p in procs:
@@ -1739,10 +1725,6 @@ def _run_phase(
                         p.kill()
                     with suppress(OSError, subprocess.TimeoutExpired):
                         p.wait(timeout=5.0)
-        finally:
-            if prev_mask is not None:
-                with suppress(AttributeError, ValueError, OSError):
-                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
         if deferred_exc is not None:
             raise deferred_exc
 
@@ -1900,6 +1882,9 @@ def _run_phase(
         sigterm_installed = True
 
     try:
+        nvml_mon.start()
+        tot_vram_mb, init_free_vram_mb, _ = nvml_mon.poll_once()
+        vram_known_mb = max(init_free_vram_mb, tot_vram_mb)
         phase_ctx = mps_session() if req_mps else nullcontext()
         with phase_ctx:
             mps_active = req_mps and bool(os.environ.get("CUDA_MPS_PIPE_DIRECTORY"))
@@ -2089,8 +2074,10 @@ def _run_phase(
             raise
     finally:
         try:
-            kill_all_active(mps_live=False)
-            nvml_mon.close()
+            try:
+                kill_all_active(mps_live=False)
+            finally:
+                nvml_mon.close()
             with suppress(OSError):
                 save_timings(timings_path, timings)
             if res_db is not None:
@@ -2373,7 +2360,7 @@ def main() -> int:
             repo,
             bdir,
             all_rel_bins,
-            raw_ref if force_full else eff_ref,
+            raw_ref,
             auto_rebuild_rust=a.build,
         )
         run_all = force_full or plan.run_all

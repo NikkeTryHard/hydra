@@ -179,6 +179,27 @@ def _link_or_copy_atomic(src: Path, dst: Path) -> None:
         raise
 
 
+def _should_run_inline_eval(
+    gen: int, *, eval_every: int, target_gens: int, preempt_requested: bool
+) -> bool:
+    """Return True when inline TPU H2H eval should run (skipped on preemption to flush immediately)."""
+    return (
+        (not preempt_requested) and eval_every > 0 and (gen % eval_every == 0 or gen == target_gens)
+    )
+
+
+def _should_flush_periodic_bundle(
+    gen: int, *, save_every: int, target_gens: int, best_improved: bool
+) -> bool:
+    """Return True when periodic or milestone checkpoint bundle flush should run at `gen`."""
+    return (save_every > 0 and gen % save_every == 0) or gen == target_gens or best_improved
+
+
+def _needs_preempt_flush(gen: int, *, preempt_requested: bool, last_saved_gen: int) -> bool:
+    """Return True when preemption requires flushing a bundle not already flushed at `gen`."""
+    return preempt_requested and last_saved_gen != gen
+
+
 def _parse_float4(
     spec: str, *, allow_empty: bool = False
 ) -> tuple[float, float, float, float] | None:
@@ -1846,6 +1867,7 @@ def main() -> None:
 
     alert_hist: list[dict[str, float]] = []
     xprof_active = False
+    last_saved_gen = start_gen - 1
     try:
         for gen in range(start_gen, args.gens + 1):
             if args.xprof_dir and not xprof_active and gen == int(args.xprof_start_gen):
@@ -1979,8 +2001,14 @@ def main() -> None:
 
             # Fast duplicate-deal bidirectional TPU H2H mid-eval vs S1 anchor (VR-1A indep_dir_seeds!)
             # P1 #11: Run evaluation BEFORE _flush_checkpoint_bundle so updated best_s1_pl120 is saved!
+            # Skip inline eval when preempt_requested so checkpoint flush runs immediately before SIGKILL.
             best_improved = False
-            if args.eval_every > 0 and (gen % args.eval_every == 0 or gen == args.gens):
+            if _should_run_inline_eval(
+                gen,
+                eval_every=args.eval_every,
+                target_gens=args.gens,
+                preempt_requested=preempt_requested,
+            ):
                 tag = f"gen{gen:04d}"
                 eval_actor_p = trainer.get_eval_actor(state)
                 a_eval_np = params_to_numpy_f32(eval_actor_p)
@@ -2054,19 +2082,34 @@ def main() -> None:
                     )
 
             # Periodic & milestone preemption-proof atomic saves (after eval so best_s1_pl120 is persisted!)
-            if (
-                (args.save_every > 0 and gen % args.save_every == 0)
-                or gen == args.gens
-                or best_improved
+            if _should_flush_periodic_bundle(
+                gen,
+                save_every=args.save_every,
+                target_gens=args.gens,
+                best_improved=best_improved,
             ):
-                _flush_checkpoint_bundle(gen, synchronous=(gen == args.gens))
+                _flush_checkpoint_bundle(gen, synchronous=(gen == args.gens or preempt_requested))
+                last_saved_gen = gen
 
             if preempt_requested:
-                print(
-                    f"[PREEMPT] Flushing synchronous preemption-proof resume_bundle at gen={gen}...",
-                    flush=True,
-                )
-                _flush_checkpoint_bundle(gen, synchronous=True)
+                if _needs_preempt_flush(
+                    gen, preempt_requested=preempt_requested, last_saved_gen=last_saved_gen
+                ):
+                    print(
+                        f"[PREEMPT] Flushing synchronous preemption-proof resume_bundle at gen={gen}...",
+                        flush=True,
+                    )
+                    _flush_checkpoint_bundle(gen, synchronous=True)
+                    last_saved_gen = gen
+                else:
+                    if pending_save is not None:
+                        pending_save.result()
+                        pending_save = None
+                    print(
+                        f"[PREEMPT] resume_bundle already flushed at gen={gen}; "
+                        "skipping duplicate preempt flush to preserve resume_bundle.prev.",
+                        flush=True,
+                    )
                 break
     finally:
         if xprof_active:

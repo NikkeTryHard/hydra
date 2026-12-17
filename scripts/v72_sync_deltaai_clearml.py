@@ -45,9 +45,39 @@ def _is_clean_preemption(exit_code: int | None, preempted: bool) -> bool:
     return preempted and exit_code in (0, 75)
 
 
+def _is_run_exit_superseded(re_path: Path, grace_s: float = 15.0) -> bool:
+    """Return True when run_exit.json predates a resumed run's metrics.jsonl or launcher run_manifest.json."""
+    try:
+        re_mtime = float(re_path.stat().st_mtime)
+    except OSError:
+        return False
+    run_dir = re_path.parent
+    metrics_p = run_dir / "metrics.jsonl"
+    try:
+        if metrics_p.exists() and float(metrics_p.stat().st_mtime) > re_mtime + grace_s:
+            return True
+    except OSError:
+        pass
+    manifest_p = run_dir / "run_manifest.json"
+    try:
+        if manifest_p.exists() and float(manifest_p.stat().st_mtime) > re_mtime + grace_s:
+            try:
+                mdoc = json.loads(manifest_p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(mdoc, dict) and bool(mdoc.get("synthesized_by_tailer", False)):
+                    return False
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def _check_final_run_exit(re_path: Path) -> tuple[bool, int | None]:
-    """Return (is_final_exit, exit_code), ignoring corrupt/partial or clean-preemption files."""
+    """Return (is_final_exit, exit_code), ignoring corrupt/partial, clean-preemption, or superseded files."""
     if not re_path.exists():
+        return False, None
+    if _is_run_exit_superseded(re_path):
         return False, None
     re_exit_code, re_preempted, _ = _read_run_exit(re_path)
     if re_exit_code is None or _is_clean_preemption(re_exit_code, re_preempted):
@@ -222,6 +252,8 @@ def _run_sync(args: argparse.Namespace, local_dir: Path) -> int:
         subprocess.run(cmd, env=env, check=True)
         return 0
 
+    cmd.extend(["--watch-pid", str(os.getpid())])
+
     stop = False
 
     def _on_sig(_s: int, _f: object) -> None:
@@ -247,7 +279,7 @@ def _run_sync(args: argparse.Namespace, local_dir: Path) -> int:
                     flush=True,
                 )
             re_path = local_dir / "run_exit.json"
-            if re_path.exists():
+            if re_path.exists() and not _is_run_exit_superseded(re_path):
                 re_exit_code, re_preempted, re_sig = _read_run_exit(re_path)
                 if re_exit_code is None:
                     print(

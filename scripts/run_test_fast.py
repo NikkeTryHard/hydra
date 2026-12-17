@@ -28,7 +28,12 @@ from _affected_tests import (
 )
 from _gpu_sched import CompletedJob, format_resource_hog_summary, read_cgroup_memory_peak_mb
 from _mem_guard import ensure_mem_guarded_scope
-from _mps import apply_fast_cuda_env, mps_session, mps_terminate_client_tree
+from _mps import (
+    apply_fast_cuda_env,
+    defer_termination_signals,
+    mps_session,
+    mps_terminate_client_tree,
+)
 
 _COST_EMA_MAX_N = 5
 
@@ -180,39 +185,39 @@ def _terminate_proc_group(
 ) -> None:
     """Terminate an entire ctest process group cleanly before releasing any MPS lease."""
     pgid = proc.pid
-    with suppress(ProcessLookupError, PermissionError, OSError):
-        os.killpg(pgid, signal.SIGTERM)
-    deadline = time.monotonic() + max(0.0, grace_s)
-    with suppress(KeyboardInterrupt, SystemExit):
+    caught_sig: BaseException | None = None
+    try:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pgid, signal.SIGTERM)
+        deadline = time.monotonic() + max(0.0, grace_s)
         while time.monotonic() < deadline:
             if proc.poll() is not None and not _pgid_has_live_procs(pgid):
                 return
             time.sleep(0.05)
-
-    def _force_kill_and_reap() -> None:
-        if proc.poll() is None or _pgid_has_live_procs(pgid):
-            with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pgid, signal.SIGKILL)
-            with suppress(OSError):
-                proc.kill()
-        with suppress(OSError, subprocess.TimeoutExpired):
-            proc.wait(timeout=5.0)
-
-    prev_mask: set[int] | None = None
-    sigs = {signal.SIGINT, signal.SIGTERM}
-    with suppress(AttributeError, ValueError, OSError):
-        prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
-    try:
-        if (proc.poll() is None or _pgid_has_live_procs(pgid)) and use_mps:
-            with suppress(OSError, ValueError):
-                mps_terminate_client_tree(pgid)
+    except (KeyboardInterrupt, SystemExit) as exc:
+        caught_sig = exc
     finally:
-        try:
-            _force_kill_and_reap()
-        finally:
-            if prev_mask is not None:
-                with suppress(AttributeError, ValueError, OSError):
-                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+        with defer_termination_signals():
+            if proc.poll() is None or _pgid_has_live_procs(pgid):
+                try:
+                    if use_mps:
+                        with suppress(OSError, ValueError):
+                            mps_terminate_client_tree(pgid)
+                finally:
+                    if proc.poll() is None or _pgid_has_live_procs(pgid):
+                        with suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(pgid, signal.SIGKILL)
+                        with suppress(OSError):
+                            proc.kill()
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        proc.wait(timeout=5.0)
+                    # Wait briefly for kernel teardown of reparented SIGKILL'd grandchildren
+                    # before returning and releasing any active MPS lease.
+                    kill_deadline = time.monotonic() + 1.0
+                    while _pgid_has_live_procs(pgid) and time.monotonic() < kill_deadline:
+                        time.sleep(0.01)
+    if caught_sig is not None:
+        raise caught_sig
 
 
 def _run_ctest_in_group(cmd: list[str], *, cwd: str) -> int:
@@ -274,7 +279,7 @@ def main() -> int:
         plan = resolve_affected_ctests(
             repo,
             bdir,
-            raw_ref if force_full else eff_ref,
+            raw_ref,
             auto_rebuild_rust=args.build,
         )
         run_all = force_full or plan.run_all
