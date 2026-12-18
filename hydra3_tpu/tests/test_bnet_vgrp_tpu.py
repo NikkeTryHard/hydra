@@ -496,9 +496,13 @@ def test_bnet_v73_hard_riichi_wait_masking() -> None:
                 )
                 if not (b == 3 and z == 2):
                     for f in range(34):
-                        if gb[b, z, f] or ex[b, f]:
+                        if gb[b, z, f]:
                             assert not bool(v_np[b, z, f])
                             assert lp_np[b, z, f] == -np.inf
+                        elif ex[b, f]:
+                            # P1-10: Hero-seen exhausted tiles (e.g. Jigoku Tanki) stay valid!
+                            assert bool(v_np[b, z, f])
+                            assert math.isfinite(float(lp_np[b, z, f]))
 
     samp = bnet_v73_sample_worlds(
         params,
@@ -520,7 +524,7 @@ def test_bnet_v73_hard_riichi_wait_masking() -> None:
                 assert int(np.sum(u[b, :, z] == BNET_NOT_TENPAI)) == 0
                 if not (b == 3 and z == 2):
                     for f in range(34):
-                        if gb[b, z, f] or ex[b, f]:
+                        if gb[b, z, f]:
                             assert int(np.sum(u[b, :, z] == f)) == 0
 
 

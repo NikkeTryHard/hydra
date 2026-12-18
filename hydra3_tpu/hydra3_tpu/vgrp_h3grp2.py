@@ -43,6 +43,8 @@ H3GRP2_PARAM_COUNT: int = (
     + H3GRP2_OUT_DIM
 )  # 22,936 floats
 H3GRP2_BIN_BYTES: int = H3GRP2_HEADER_BYTES + H3GRP2_PARAM_COUNT * 4  # 91,772 bytes
+H3GRP2_SUDDEN_DEATH_ROUNDS: int = 4  # mahcu::kSuddenDeathRounds == kPlayers
+H3GRP2_TARGET_SCORE: float = 30000.0  # mahcu::kTargetScore * 100
 
 # Lexicographic permutations of (0, 1, 2, 3): K_PERMS_24[perm][rank0] = iw_seat.
 # Matches hydra3_cpp/src/v71_grp_markov.cpp:33-39 bit-for-bit.
@@ -83,6 +85,7 @@ def _build_perm24_matrix() -> np.ndarray:
 
 
 _PERM24_MAT_4X4_NP: np.ndarray = _build_perm24_matrix()
+_K_PERMS_24_NP: np.ndarray = np.asarray(K_PERMS_24, dtype=np.int32)
 _H3GRP2_SPEC: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("w1", (H3GRP2_H1, H3GRP2_IN_DIM)),
     ("b1", (H3GRP2_H1,)),
@@ -207,6 +210,103 @@ def encode_h3grp2_features(
     )
 
 
+h3grp2_featurize = encode_h3grp2_features
+
+
+def scores_to_ranks4(
+    scores: jax.Array | np.ndarray,
+    init_wind: jax.Array | np.ndarray | None = None,
+) -> jax.Array:
+    """Compute exact 0..3 placement per physical seat matching C++ `agari_compute_rank`."""
+    sc = jnp.asarray(scores, dtype=jnp.float32)
+    lead = sc.shape[:-1]
+    iw = (
+        jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32), lead + (4,))
+        if init_wind is None
+        else jnp.broadcast_to(jnp.asarray(init_wind, dtype=jnp.int32) & 3, lead + (4,))
+    )
+    q_idx = jnp.arange(4, dtype=jnp.int32)[:, None]
+    p_idx = jnp.arange(4, dtype=jnp.int32)[None, :]
+    s_q, s_p = sc[..., :, None], sc[..., None, :]
+    w_q, w_p = iw[..., :, None], iw[..., None, :]
+    tie_break = (w_q < w_p) | ((w_q == w_p) & (q_idx < p_idx))
+    q_beats_p = (q_idx != p_idx) & ((s_q > s_p) | ((s_q == s_p) & tie_break))
+    return jnp.sum(q_beats_p.astype(jnp.int32), axis=-2)
+
+
+def agari_game_ends_jax(
+    scores: jax.Array | np.ndarray,
+    round_num: jax.Array | np.ndarray | int,
+    *,
+    init_wind: jax.Array | np.ndarray | None = None,
+    dealer: jax.Array | np.ndarray | int | None = None,
+    dealer_continues: jax.Array | np.ndarray | bool = False,
+    round_limit: int = 7,
+    west_round_enabled: bool = True,
+    agariyame_enabled: bool = True,
+    tobi_enabled: bool = True,
+    target_score: float = H3GRP2_TARGET_SCORE,
+) -> jax.Array:
+    """Exact vectorized Layer-0 `agari_game_ends` matching `mahcu/agari_order_certified.hpp:115-143`."""
+    sc = jnp.asarray(scores, dtype=jnp.float32)
+    lead = sc.shape[:-1]
+    rnd = jnp.broadcast_to(jnp.asarray(round_num, dtype=jnp.int32), lead)
+    dc = jnp.broadcast_to(jnp.asarray(dealer_continues, dtype=jnp.bool_), lead)
+    tobi_end = jnp.any(sc < 0.0, axis=-1) if tobi_enabled else jnp.zeros(lead, dtype=jnp.bool_)
+
+    ranks4 = scores_to_ranks4(sc, init_wind=init_wind)
+    if dealer is not None:
+        dlr = jnp.broadcast_to(jnp.asarray(dealer, dtype=jnp.int32) & 3, lead)
+        dlr_is_top = jnp.take_along_axis(ranks4, dlr[..., None], axis=-1)[..., 0] == 0
+    else:
+        iw = (
+            jnp.broadcast_to(jnp.arange(4, dtype=jnp.int32), lead + (4,))
+            if init_wind is None
+            else jnp.broadcast_to(jnp.asarray(init_wind, dtype=jnp.int32) & 3, lead + (4,))
+        )
+        dlr_is_top = jnp.any((iw == (rnd & 3)[..., None]) & (ranks4 == 0), axis=-1)
+
+    deal_passes = (~dc) | (dlr_is_top if agariyame_enabled else jnp.zeros(lead, dtype=jnp.bool_))
+    final_round = rnd >= jnp.int32(round_limit)
+    last_extra = rnd >= jnp.int32(int(round_limit) + H3GRP2_SUDDEN_DEATH_ROUNDS)
+    best_sc = jnp.max(sc, axis=-1)
+    if west_round_enabled:
+        round_end = (last_extra & (~dc)) | (
+            final_round & deal_passes & (best_sc >= jnp.float32(target_score))
+        )
+    else:
+        round_end = final_round & deal_passes
+    return tobi_end | round_end
+
+
+def h3grp2_plackett_luce_probs24(
+    grand_kyoku: jax.Array | np.ndarray | float,
+    scores: jax.Array | np.ndarray,
+    init_wind: jax.Array | np.ndarray | None = None,
+) -> jax.Array:
+    """Analytical Plackett-Luce 24-perm baseline matching C++ unloaded `H3Grp2Mlp::eval_mlp_only`."""
+    sc = jnp.asarray(scores, dtype=jnp.float32)
+    lead = sc.shape[:-1]
+    gk_f = jnp.broadcast_to(jnp.asarray(grand_kyoku, dtype=jnp.float32), lead)
+    if init_wind is None:
+        iw_scores = sc
+    else:
+        iw = jnp.broadcast_to(jnp.asarray(init_wind, dtype=jnp.int32) & 3, lead + (4,))
+        iw_scores = jnp.einsum("...p,...ps->...s", sc, jax.nn.one_hot(iw, 4, dtype=jnp.float32))
+    rem_k = jnp.maximum(1.0, 8.0 - gk_f)
+    inv_t = 1.0 / (4500.0 * jnp.sqrt(rem_k))
+    s_sc = (iw_scores - 25000.0) * inv_t[..., None]
+    perms = jnp.asarray(_K_PERMS_24_NP, dtype=jnp.int32)
+    p_sc = s_sc[..., perms]  # [..., 24, 4]
+    log_p = jnp.zeros(lead + (H3GRP2_OUT_DIM,), dtype=jnp.float32)
+    for rk in range(3):
+        rem_s = p_sc[..., rk:]
+        mx = jnp.max(rem_s, axis=-1, keepdims=True)
+        lse = mx[..., 0] + jnp.log(jnp.maximum(jnp.sum(jnp.exp(rem_s - mx), axis=-1), 1.0e-30))
+        log_p = log_p + (p_sc[..., rk] - lse)
+    return jax.nn.softmax(log_p, axis=-1)
+
+
 def init_h3grp2_params(seed: int = 42) -> H3Grp2Params:
     """Initialize FP32 H3GRP2 MLP parameters (near-uniform output head)."""
     rng = np.random.default_rng(int(seed))
@@ -284,24 +384,118 @@ def h3grp2_predict(
     *,
     round_limit: int = 7,
     west_round_enabled: bool = True,
+    agariyame_enabled: bool = True,
+    tobi_enabled: bool = True,
+    target_score: float = H3GRP2_TARGET_SCORE,
+    terminated: jax.Array | np.ndarray | bool | None = None,
+    post_kyoku: bool = False,
+    dealer: jax.Array | np.ndarray | int | None = None,
+    dealer_continues: jax.Array | np.ndarray | bool = False,
+    apply_layer0: bool = True,
     mode: UtilityMode = "arena",
     lambda_4th: float = 8.5,
     u4: jax.Array | np.ndarray | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """End-to-end H3GRP2 inference returning `(probs24, marginals_4x4, utility_4)`."""
+    """End-to-end H3GRP2 inference returning `(probs24, marginals_4x4, utility_4)`.
+
+    P2-15: applies exact Layer-0 deterministic terminal ranking matching C++ `H3Grp2Mlp`:
+    - When `post_kyoku=True` (or `dealer is not None`), evaluates `agari_game_ends_jax`
+      (tobi, South-4/West termination, agariyame, West-4 cap) and advances `grand_kyoku`
+      when `!dealer_continues` before MLP evaluation, matching `H3Grp2Mlp::eval_post_kyoku`.
+    - Otherwise, checks `terminated`, `tobi` (`any(scores < 0)`), and round overflow past
+      the maximum round, matching `H3Grp2Mlp::eval_state`.
+    """
+    sc = jnp.asarray(scores, dtype=jnp.float32)
+    lead = sc.shape[:-1]
+    gk_i = jnp.broadcast_to(jnp.asarray(grand_kyoku, dtype=jnp.int32), lead)
+    dc = jnp.broadcast_to(jnp.asarray(dealer_continues, dtype=jnp.bool_), lead)
+    is_post = bool(post_kyoku or (dealer is not None))
+
+    if is_post:
+        is_ended = agari_game_ends_jax(
+            sc,
+            gk_i,
+            init_wind=init_wind,
+            dealer=dealer,
+            dealer_continues=dc,
+            round_limit=round_limit,
+            west_round_enabled=west_round_enabled,
+            agariyame_enabled=agariyame_enabled,
+            tobi_enabled=tobi_enabled,
+            target_score=target_score,
+        )
+        gk_eval = jnp.where(dc, gk_i, gk_i + jnp.int32(1))
+    else:
+        tobi_end = jnp.any(sc < 0.0, axis=-1) if tobi_enabled else jnp.zeros(lead, dtype=jnp.bool_)
+        max_gk = int(round_limit) + (H3GRP2_SUDDEN_DEATH_ROUNDS if west_round_enabled else 0)
+        is_ended = tobi_end | (gk_i > jnp.int32(max_gk))
+        gk_eval = gk_i
+
+    if terminated is not None:
+        is_ended = is_ended | jnp.broadcast_to(jnp.asarray(terminated, dtype=jnp.bool_), lead)
+
     x25 = encode_h3grp2_features(
-        grand_kyoku,
+        gk_eval,
         honba,
         kyotaku,
-        scores,
+        sc,
         init_wind=init_wind,
         round_limit=round_limit,
         west_round_enabled=west_round_enabled,
     )
-    probs24 = h3grp2_probs24(params, x25)
+    mlp_probs24 = h3grp2_probs24(params, x25)
+    if apply_layer0:
+        ranks4 = scores_to_ranks4(sc, init_wind=init_wind)
+        term_perm = ranks4_to_perm_index(ranks4, init_wind=init_wind)
+        term_p24 = jax.nn.one_hot(term_perm, H3GRP2_OUT_DIM, dtype=jnp.float32)
+        probs24 = jnp.where(is_ended[..., None], term_p24, mlp_probs24)
+    else:
+        probs24 = mlp_probs24
     marg = perms24_to_marginals4x4(probs24, init_wind=init_wind)
     util = reprice_marginals4x4(marg, u4=u4, mode=mode, lambda_4th=lambda_4th)
     return probs24, marg, util
+
+
+def h3grp2_predict_post_kyoku(
+    params: H3Grp2Params,
+    round_num: jax.Array | np.ndarray | int,
+    next_honba: jax.Array | np.ndarray | int,
+    next_kyotaku: jax.Array | np.ndarray | int,
+    scores: jax.Array | np.ndarray,
+    init_wind: jax.Array | np.ndarray | None = None,
+    *,
+    dealer: jax.Array | np.ndarray | int | None = None,
+    dealer_continues: jax.Array | np.ndarray | bool = False,
+    round_limit: int = 7,
+    west_round_enabled: bool = True,
+    agariyame_enabled: bool = True,
+    tobi_enabled: bool = True,
+    target_score: float = H3GRP2_TARGET_SCORE,
+    mode: UtilityMode = "arena",
+    lambda_4th: float = 8.5,
+    u4: jax.Array | np.ndarray | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Post-kyoku H3GRP2 evaluation matching C++ `H3Grp2Mlp::eval_post_kyoku` bit-for-bit."""
+    return h3grp2_predict(
+        params,
+        round_num,
+        next_honba,
+        next_kyotaku,
+        scores,
+        init_wind=init_wind,
+        round_limit=round_limit,
+        west_round_enabled=west_round_enabled,
+        agariyame_enabled=agariyame_enabled,
+        tobi_enabled=tobi_enabled,
+        target_score=target_score,
+        post_kyoku=True,
+        dealer=dealer,
+        dealer_continues=dealer_continues,
+        apply_layer0=True,
+        mode=mode,
+        lambda_4th=lambda_4th,
+        u4=u4,
+    )
 
 
 def h3grp2_train_step(

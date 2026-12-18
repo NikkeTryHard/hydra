@@ -34,7 +34,12 @@ from _common.safetensors_io import (  # noqa: E402
 )
 
 INCOMPATIBLE_FORMATS: frozenset[str] = frozenset({"hydra3.policy.v71"})
-COMPAT_META_KEYS: tuple[str, ...] = ("arch", "privq_factorization_a")
+COMPAT_META_KEYS: tuple[str, ...] = (
+    "arch",
+    "privq_factorization_a",
+    "wire_version",
+    "wire_features_v2",
+)
 PRESERVE_META_KEYS: tuple[str, ...] = (
     "arch",
     "backend",
@@ -44,6 +49,8 @@ PRESERVE_META_KEYS: tuple[str, ...] = (
     "opt_mode",
     "privq_factorization_a",
     "use_muon",
+    "wire_version",
+    "wire_features_v2",
 )
 STRIP_META_KEYS: frozenset[str] = frozenset({"canary_logit_hash"})
 

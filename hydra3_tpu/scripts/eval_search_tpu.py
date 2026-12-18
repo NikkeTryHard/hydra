@@ -10,6 +10,8 @@ against Mortal-0308 (FP32), Epsilon-Prism v760 (TF32), Hydra 7.1.1 (BF16), or Hy
 from __future__ import annotations
 
 import argparse
+import functools
+import math
 import os
 import subprocess
 import sys
@@ -21,6 +23,195 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import numpy as np
 
 SearchMode = Literal["0ply", "stage1_privq", "design_c_2stage"]
+_ORPHAN_FACES: tuple[int, ...] = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
+_DESC_COL_KIND: int = 1
+_DESC_COL_PRIMARY_FACE: int = 3
+_KIND_DISCARD: int = 1
+_KIND_TSUMOGIRI: int = 2
+_DEFENSIVE_WORLD_TEMP: float = 1.35
+_DEFENSIVE_WAIT_TEMP: float = 1.15
+_FURITEN_RIICHI_LL_PENALTY: float = -2.5
+
+
+def _tok_to_f32_np(tok: np.ndarray) -> np.ndarray:
+    """Decode uint16-bitcast BF16 (or float) public tokens to float32 on host."""
+    arr = np.asarray(tok)
+    if arr.dtype == np.uint16:
+        return (arr.astype(np.uint32) << 16).view(np.float32)
+    return arr.astype(np.float32)
+
+
+def _extract_genbutsu_np(tok_pub_128: np.ndarray) -> np.ndarray:
+    """Extract strictly public `[B, 3, 34]` bool genbutsu mask from v7.2 public tokens."""
+    tok_f = _tok_to_f32_np(tok_pub_128)
+    gb_base = np.stack([tok_f[:, 0:34, 28], tok_f[:, 0:34, 34], tok_f[:, 0:34, 40]], axis=1) > 0.5
+    gb_pass = np.swapaxes(tok_f[:, 0:34, 96:99], 1, 2) > 0.5
+    return gb_base | gb_pass
+
+
+def _sigmoid_np(x: np.ndarray) -> np.ndarray:
+    xc = np.clip(np.asarray(x, dtype=np.float32), -40.0, 40.0)
+    return (1.0 / (1.0 + np.exp(-xc))).astype(np.float32)
+
+
+@functools.lru_cache(maxsize=65536)
+def _suit_can_all_melds_9(counts: tuple[int, ...]) -> bool:
+    for i, ci in enumerate(counts):
+        if ci == 0:
+            continue
+        if ci >= 3:
+            nxt = counts[:i] + (ci - 3,) + counts[i + 1 :]
+            if _suit_can_all_melds_9(nxt):
+                return True
+        if i <= 6 and counts[i + 1] > 0 and counts[i + 2] > 0:
+            nxt = counts[:i] + (ci - 1, counts[i + 1] - 1, counts[i + 2] - 1) + counts[i + 3 :]
+            if _suit_can_all_melds_9(nxt):
+                return True
+        return False
+    return True
+
+
+@functools.lru_cache(maxsize=65536)
+def _suit_can_meld_9(counts: tuple[int, ...]) -> tuple[bool, bool]:
+    rem = sum(counts) % 3
+    if rem == 1:
+        return False, False
+    if rem == 0:
+        return _suit_can_all_melds_9(counts), False
+    for i, ci in enumerate(counts):
+        if ci >= 2:
+            nxt = counts[:i] + (ci - 2,) + counts[i + 1 :]
+            if _suit_can_all_melds_9(nxt):
+                return False, True
+    return False, False
+
+
+def _is_agari_34(c: list[int], meld_count: int) -> bool:
+    h_bad = False
+    h_pairs = 0
+    for f in range(27, 34):
+        cf = c[f]
+        if cf == 2:
+            h_pairs += 1
+        elif cf not in (0, 3):
+            h_bad = True
+            break
+    if not h_bad and h_pairs <= 1:
+        m0, p0 = _suit_can_meld_9(tuple(c[0:9]))
+        m1, p1 = _suit_can_meld_9(tuple(c[9:18]))
+        m2, p2 = _suit_can_meld_9(tuple(c[18:27]))
+        if (h_pairs == 1 and m0 and m1 and m2) or (
+            h_pairs == 0 and ((p0 and m1 and m2) or (m0 and p1 and m2) or (m0 and m1 and p2))
+        ):
+            return True
+    if meld_count == 0:
+        if sum(1 for x in c if x == 2) == 7:
+            return True
+        if sum(c[f] for f in _ORPHAN_FACES) == 14 and all(c[f] >= 1 for f in _ORPHAN_FACES):
+            return True
+    return False
+
+
+def _hand_wait_mask_34(hand37: np.ndarray) -> int:
+    """Exact 34-bit formal tenpai wait mask for a 37-face concealed hand (karaten-excluded)."""
+    c = [int(hand37[f]) for f in range(34)]
+    c[4] += int(hand37[34])
+    c[13] += int(hand37[35])
+    c[22] += int(hand37[36])
+    tot = sum(c)
+    if tot not in (1, 4, 7, 10, 13):
+        return 0
+    mc = (13 - tot) // 3
+    koku_cand = mc == 0 and sum(c[f] for f in _ORPHAN_FACES) == 13
+    wmask = 0
+    for f in range(34):
+        if c[f] >= 4:
+            continue
+        if not koku_cand:
+            if f < 27:
+                s0 = (f // 9) * 9
+                lo, hi = max(s0, f - 2), min(s0 + 8, f + 2)
+                if not any(c[j] > 0 for j in range(lo, hi + 1)):
+                    continue
+            elif c[f] == 0:
+                continue
+        c[f] += 1
+        if _is_agari_34(c, mc):
+            wmask |= 1 << f
+        c[f] -= 1
+    return wmask
+
+
+def _apply_riichi_checks_to_worlds(
+    w_u8: np.ndarray,
+    wv_u8: np.ndarray,
+    ll_k: np.ndarray,
+    riichi_mask: int,
+    genbutsu_3x34: np.ndarray | None,
+    *,
+    check_tenpai: bool,
+) -> None:
+    """Validate Riichi tenpai (`world_valid`) and apply furiten-only Residual Bayes penalty."""
+    if riichi_mask == 0:
+        return
+    gb_bits = [0, 0, 0]
+    if genbutsu_3x34 is not None:
+        for z in range(3):
+            mask_z = 0
+            for f in np.flatnonzero(genbutsu_3x34[z]):
+                mask_z |= 1 << int(f)
+            gb_bits[z] = mask_z
+    for kw in range(int(w_u8.shape[0])):
+        if wv_u8[kw] == 0:
+            continue
+        for z in range(3):
+            if ((riichi_mask >> z) & 1) == 0:
+                continue
+            wm = _hand_wait_mask_34(w_u8[kw, z])
+            if check_tenpai and wm == 0:
+                wv_u8[kw] = 0
+                ll_k[kw] = 0.0
+                break
+            if wm != 0 and genbutsu_3x34 is not None and (wm & ~gb_bits[z]) == 0:
+                ll_k[kw] += _FURITEN_RIICHI_LL_PENALTY
+
+
+def _compute_b1_residual_bayes_ll(
+    w_u8: np.ndarray,
+    wv_u8: np.ndarray,
+    b1_probs: np.ndarray | None,
+    zone_sz: np.ndarray,
+    *,
+    def_count: int,
+    def_temp: float,
+    riichi_mask: int,
+    genbutsu_3x34: np.ndarray | None,
+) -> np.ndarray:
+    """Lightweight public Residual Bayes `log_lik_delta [K]` for Actor B1/B2 worlds."""
+    k_w = int(w_u8.shape[0])
+    ll = np.zeros((k_w,), dtype=np.float32)
+    valid = wv_u8 > 0
+    if not bool(np.any(valid)):
+        return ll
+    if b1_probs is not None:
+        rc = np.maximum(np.asarray(zone_sz, dtype=np.float32), 1.0)[:, None]
+        log_b1 = np.log(np.maximum(np.asarray(b1_probs, dtype=np.float32) / rc, 1.0e-5))
+        s_b1 = np.einsum("kzt,zt->k", w_u8.astype(np.float32), log_b1)
+        k_main = max(0, k_w - max(0, int(def_count)))
+        main_v = valid.copy()
+        main_v[k_main:] = False
+        ref_v = main_v if bool(np.any(main_v)) else valid
+        ref_mean = float(np.mean(s_b1[ref_v]))
+        if def_count > 0 and k_main < k_w and def_temp > 1.0:
+            inv_gap = 1.0 - (1.0 / float(def_temp))
+            ll[k_main:] += inv_gap * (s_b1[k_main:] - ref_mean)
+        if riichi_mask != 0:
+            # Post-SWAR-repair B1 consistency reweighting on Riichi-repaired worlds.
+            ll += 0.25 * (s_b1 - float(np.mean(s_b1[valid])))
+    _apply_riichi_checks_to_worlds(w_u8, wv_u8, ll, riichi_mask, genbutsu_3x34, check_tenpai=False)
+    ll = np.where(wv_u8 > 0, np.clip(ll, -12.0, 12.0), 0.0).astype(np.float32)
+    return ll
+
 
 _OPP_TYPE_TO_EXT: dict[str, str] = {
     "mortal0308": "mortal0308",
@@ -66,6 +257,10 @@ class SearchEvalConfig:
     margin_thr: float = 1.40
     margin_delta: float = 0.035
     target_ess_ratio: float = 0.45
+    opd_defensive_anchor_frac: float = 0.15
+    apply_cert_bottom_0ply: bool = True
+    obscuro_topk: int = 0
+    obscuro_min_prob: float = 0.05
     kernel_backend: str = "tier2"
     num_threads: int = 0
     max_ticks: int = 0
@@ -99,6 +294,10 @@ class SearchEvalConfig:
             raise ValueError("shortlist_m must be in 1..32 and rollout_depth >= 0")
         if float(self.tau) < 0.0 or float(self.beta_mag) < 0.0:
             raise ValueError("tau and beta_mag must be non-negative")
+        if not (0.0 <= float(self.opd_defensive_anchor_frac) < 1.0):
+            raise ValueError("opd_defensive_anchor_frac must be in [0.0, 1.0)")
+        if int(self.obscuro_topk) < 0 or not (0.0 <= float(self.obscuro_min_prob) <= 1.0):
+            raise ValueError("obscuro_topk must be >= 0 and obscuro_min_prob in [0.0, 1.0]")
 
 
 @dataclass
@@ -201,11 +400,19 @@ class DesignCSearchCoordinator:
         self.telemetry = SearchTelemetryAccumulator()
 
     def _build_shortlist_mask(
-        self, lg_arr: np.ndarray, q0: np.ndarray, lcs: np.ndarray, cb: np.ndarray
+        self,
+        lg_arr: np.ndarray,
+        q0: np.ndarray,
+        lcs: np.ndarray,
+        cb: np.ndarray,
+        *,
+        desc_arr: np.ndarray | None = None,
+        deal_in_prob: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Select top-`m` Stage-2 shortlist per root, always keeping prior_best."""
+        """Select top-`m` Stage-2 shortlist per root (prior_best + defensive anchor + top Q)."""
         g_sz, k_max = q0.shape
         m, tau = int(self.cfg.shortlist_m), float(self.cfg.tau)
+        def_frac = float(self.cfg.opd_defensive_anchor_frac)
         mask = np.zeros((g_sz, k_max), dtype=np.bool_)
         for i in range(g_sz):
             lc = int(lcs[i])
@@ -217,9 +424,33 @@ class DesignCSearchCoordinator:
             mx = float(np.max(lg))
             log_pi = lg - (mx + float(np.log(np.sum(np.exp(np.maximum(lg - mx, -80.0))))))
             score = np.where(ok, q0[i] + tau * log_pi, -1.0e30)
+            cap = min(m, int(np.sum(ok)))
             picks = [int(np.argmax(lg))]
+            if (
+                def_frac > 0.0
+                and cap >= 2
+                and desc_arr is not None
+                and deal_in_prob is not None
+                and float(np.max(deal_in_prob[i])) > 0.02
+            ):
+                def_slots = min(cap - 1, max(1, round(m * def_frac)))
+                def_cands: list[tuple[float, float, int]] = []
+                for a_idx in range(lc):
+                    if not ok[a_idx] or a_idx in picks:
+                        continue
+                    kind_a = int(desc_arr[i, a_idx, _DESC_COL_KIND])
+                    face_a = int(desc_arr[i, a_idx, _DESC_COL_PRIMARY_FACE])
+                    if kind_a in (_KIND_DISCARD, _KIND_TSUMOGIRI) and 0 <= face_a < 34:
+                        def_cands.append(
+                            (float(deal_in_prob[i, face_a]), -float(score[a_idx]), a_idx)
+                        )
+                def_cands.sort()
+                for _, _, a_idx in def_cands[:def_slots]:
+                    if len(picks) >= cap:
+                        break
+                    picks.append(a_idx)
             for idx in np.argsort(-score):
-                if len(picks) >= min(m, int(np.sum(ok))):
+                if len(picks) >= cap:
                     break
                 if ok[int(idx)] and int(idx) not in picks:
                     picks.append(int(idx))
@@ -242,6 +473,7 @@ class DesignCSearchCoordinator:
             compute_hard_turn_mask,
             compute_purified_search_target,
             extract_public_turn_flags,
+            purify_hard_topk_support,
             select_stage2_escalation,
         )
 
@@ -265,22 +497,32 @@ class DesignCSearchCoordinator:
         )
         lg_np = np.asarray(lg_j, dtype=np.float32)
         cb_np = np.asarray(flags.cert_bottom_mask, dtype=np.bool_)
+        ct_np = np.asarray(flags.cert_top_mask, dtype=np.bool_)
         rii_np = np.asarray(flags.is_riichi_node, dtype=np.bool_)
         oo_np = np.asarray(flags.is_oorasu, dtype=np.bool_)
         lc_np = np.asarray(legal_counts, dtype=np.int32)
 
         valid_np = np.arange(lg_np.shape[-1], dtype=np.int32)[None, :] < lc_np[:, None]
-        raw_prior = np.argmax(np.where(valid_np, lg_np, -1.0e30), axis=-1)
+        raw_prior = np.argmax(np.where(valid_np, lg_np, -1.0e30), axis=-1).astype(np.int32)
         safe_ok = np.where(
             np.any(valid_np & (~cb_np), axis=-1, keepdims=True), valid_np & (~cb_np), valid_np
         )
-        chosen = np.argmax(np.where(safe_ok, lg_np, -1.0e30), axis=-1).astype(np.int32)
+        safe_prior = np.argmax(np.where(safe_ok, lg_np, -1.0e30), axis=-1).astype(np.int32)
+        has_ct = np.any(ct_np, axis=-1)
+        ct_act = np.argmax(ct_np.astype(np.int32), axis=-1).astype(np.int32)
+        chosen = np.where(has_ct, ct_act, safe_prior).astype(np.int32)
 
         if self.cfg.search_mode == "0ply":
+            if not self.cfg.apply_cert_bottom_0ply:
+                self.telemetry.record_stage0(
+                    lc_ge2_count=int(np.sum(lc_np >= 2)), hard_count=0, cert_count=0
+                )
+                return raw_prior
+            cert_fired = (np.any(cb_np, axis=-1) | has_ct) & (chosen != raw_prior)
             self.telemetry.record_stage0(
                 lc_ge2_count=int(np.sum(lc_np >= 2)),
                 hard_count=0,
-                cert_count=int(np.sum(np.any(cb_np, axis=-1) & (chosen != raw_prior))),
+                cert_count=int(np.sum(cert_fired)),
             )
             return chosen
 
@@ -293,18 +535,29 @@ class DesignCSearchCoordinator:
         self.telemetry.record_stage0(
             lc_ge2_count=int(np.sum(lc_np >= 2)),
             hard_count=int(hard_ids.size),
-            cert_count=int(np.sum((~hard_np) & np.any(cb_np, axis=-1))),
+            cert_count=int(np.sum((~hard_np) & (np.any(cb_np, axis=-1) | has_ct))),
         )
         if hard_ids.size == 0:
             return chosen
 
         k_w = int(self.cfg.k_worlds)
         g_wave = max(1, int(self.cfg.wave_size) // k_w)
-        b1_all, b2w_all, b2d_all = (
-            a_out.get("b1_probs"),
-            a_out.get("b2_wait_logits"),
-            a_out.get("b2_danger_logits"),
+        def_count = (
+            max(0, min(k_w - 1, round(k_w * float(self.cfg.opd_defensive_anchor_frac))))
+            if k_w >= 2
+            else 0
         )
+        obscuro_k = int(self.cfg.obscuro_topk)
+        obscuro_min_p = float(self.cfg.obscuro_min_prob)
+        b1_all = a_out.get("b1_probs")
+        b2w_logits_all = a_out.get("b2_wait_logits")
+        b2w_probs_all = a_out.get("b2_wait_probs")
+        b2d_all = a_out.get("b2_danger_logits")
+        enc_all = a_out.get("encoded")
+        b1_np = None if b1_all is None else np.asarray(b1_all)
+        b2w_l_np = None if b2w_logits_all is None else np.asarray(b2w_logits_all)
+        b2w_p_np = None if b2w_probs_all is None else np.asarray(b2w_probs_all)
+        b2d_np = None if b2d_all is None else np.asarray(b2d_all)
         for start in range(0, int(hard_ids.size), g_wave):
             chunk = hard_ids[start : start + g_wave]
             n_real = int(chunk.size)
@@ -316,9 +569,14 @@ class DesignCSearchCoordinator:
             ws = self.search_pool.sample_worlds(
                 g_idx[w_ids],
                 k_w,
-                b1_probs=None if b1_all is None else np.asarray(b1_all)[w_ids],
-                b2_wait_logits=None if b2w_all is None else np.asarray(b2w_all)[w_ids],
-                b2_danger_logits=None if b2d_all is None else np.asarray(b2d_all)[w_ids],
+                n_real=n_real,
+                defensive_count=def_count,
+                tok_pub_128=tok_pub_128[w_ids],
+                encoded=None if enc_all is None else enc_all[w_ids],
+                b1_probs=None if b1_np is None else b1_np[w_ids],
+                b2_wait_logits=None if b2w_l_np is None else b2w_l_np[w_ids],
+                b2_wait_probs=None if b2w_p_np is None else b2w_p_np[w_ids],
+                b2_danger_logits=None if b2d_np is None else b2d_np[w_ids],
             )
             q_priv = jnp.asarray(
                 self.stage1_privq_fn(
@@ -334,21 +592,24 @@ class DesignCSearchCoordinator:
             )[:n_real]
 
             w_val = np.asarray(ws["world_valid"])[:n_real]
+            deal_in_raw = ws.get("deal_in_prob")
+            deal_in_r = None if deal_in_raw is None else np.asarray(deal_in_raw)[:n_real]
             w_norm, ess_j, vfrac_j = compute_ess_bayes_weights(
                 jnp.asarray(ws["log_lik_delta"], jnp.float32)[:n_real],
                 jnp.asarray(w_val),
                 float(self.cfg.target_ess_ratio),
             )
             q_bar_0 = jnp.einsum("gk,gka->ga", w_norm, q_priv)
-            lg_r, lc_r, cb_r = (
+            lg_r, lc_r, cb_r, ct_r = (
                 jnp.asarray(lg_np[chunk], jnp.float32),
                 jnp.asarray(lc_np[chunk], jnp.int32),
                 jnp.asarray(cb_np[chunk], jnp.bool_),
+                jnp.asarray(ct_np[chunk], jnp.bool_),
             )
             tau_r = jnp.asarray(
                 np.where(oo_np[chunk], self.cfg.oorasu_tau, self.cfg.tau), jnp.float32
             )
-            if self.cfg.search_mode == "design_c_2stage":
+            if self.cfg.search_mode == "design_c_2stage" and int(self.cfg.rollout_depth) > 0:
                 esc_np = np.asarray(
                     select_stage2_escalation(
                         lg_r,
@@ -371,21 +632,37 @@ class DesignCSearchCoordinator:
                 ess_j,
                 vfrac_j,
                 cert_bottom_mask=cb_r,
+                cert_top_mask=ct_r,
                 tau_opd=tau_r,
                 beta_eq=float(self.cfg.beta_mag),
                 c_q=1.0,
             )
-            best_c = np.array(s1.best_idx, dtype=np.int32, copy=True)
-            ov_c = np.array(s1.override_mask, dtype=np.bool_, copy=True)
+            if obscuro_k > 0:
+                sig_s1 = purify_hard_topk_support(
+                    s1.sigma_star, s1.q_completed, lc_r, top_k=obscuro_k, min_prob=obscuro_min_p
+                )
+                v_r = jnp.arange(sig_s1.shape[-1], dtype=jnp.int32)[None, :] < lc_r[:, None]
+                best_c = np.asarray(
+                    jnp.argmax(jnp.where(v_r, sig_s1, -1.0), axis=-1), dtype=np.int32
+                )
+                ov_c = (lc_np[chunk] >= 2) & (best_c != safe_prior[chunk])
+            else:
+                best_c = np.array(s1.best_idx, dtype=np.int32, copy=True)
+                ov_c = np.array(s1.override_mask, dtype=np.bool_, copy=True)
             jen_c = np.array(s1.delta_jensen, dtype=np.float32, copy=True)
             pur_c = np.array(s1.gamma_purif, dtype=np.float32, copy=True)
-            cert_c = np.any(cb_np[chunk], axis=-1).copy()
+            cert_c = (np.any(cb_np[chunk], axis=-1) | np.any(ct_np[chunk], axis=-1)).copy()
 
             esc_loc = np.flatnonzero(esc_np)
-            if esc_loc.size > 0:
+            if int(self.cfg.rollout_depth) > 0 and esc_loc.size > 0:
                 esc_g = chunk[esc_loc]
                 sl_m = self._build_shortlist_mask(
-                    lg_np[esc_g], np.asarray(q_bar_0)[esc_loc], lc_np[esc_g], cb_np[esc_g]
+                    lg_np[esc_g],
+                    np.asarray(q_bar_0)[esc_loc],
+                    lc_np[esc_g],
+                    cb_np[esc_g],
+                    desc_arr=desc_bk[esc_g],
+                    deal_in_prob=None if deal_in_r is None else deal_in_r[esc_loc],
                 )
                 r2 = self.search_pool.rollout_shortlist(
                     g_idx[esc_g],
@@ -395,6 +672,11 @@ class DesignCSearchCoordinator:
                     vgrp_oracle=self.vgrp_oracle,
                 )
                 ct_raw, q1_raw = r2.get("cert_top_mask"), r2.get("q_1ply")
+                ct_s2 = (
+                    ct_r[esc_loc]
+                    if ct_raw is None
+                    else (ct_r[esc_loc] | jnp.asarray(ct_raw, jnp.bool_))
+                )
                 s2 = compute_purified_search_target(
                     lg_r[esc_loc],
                     lc_r[esc_loc],
@@ -404,15 +686,33 @@ class DesignCSearchCoordinator:
                     vfrac_j[esc_loc],
                     shortlist_mask=jnp.asarray(sl_m, jnp.bool_),
                     u_leaf=jnp.asarray(r2["u_leaf"], jnp.float32),
-                    q_1ply=q_priv[esc_loc] if q1_raw is None else jnp.asarray(q1_raw, jnp.float32),
+                    q_1ply=None if q1_raw is None else jnp.asarray(q1_raw, jnp.float32),
                     cert_bottom_mask=cb_r[esc_loc],
-                    cert_top_mask=None if ct_raw is None else jnp.asarray(ct_raw, jnp.bool_),
+                    cert_top_mask=ct_s2,
                     tau_opd=tau_r[esc_loc],
                     beta_eq=float(self.cfg.beta_mag),
                     c_q=1.0,
                 )
-                best_c[esc_loc] = np.asarray(s2.best_idx, dtype=np.int32)
-                ov_c[esc_loc] = np.asarray(s2.override_mask, dtype=np.bool_)
+                if obscuro_k > 0:
+                    sig_s2 = purify_hard_topk_support(
+                        s2.sigma_star,
+                        s2.q_completed,
+                        lc_r[esc_loc],
+                        top_k=obscuro_k,
+                        min_prob=obscuro_min_p,
+                    )
+                    v_s2 = (
+                        jnp.arange(sig_s2.shape[-1], dtype=jnp.int32)[None, :]
+                        < lc_r[esc_loc][:, None]
+                    )
+                    b_s2 = np.asarray(
+                        jnp.argmax(jnp.where(v_s2, sig_s2, -1.0), axis=-1), dtype=np.int32
+                    )
+                    best_c[esc_loc] = b_s2
+                    ov_c[esc_loc] = (lc_np[esc_g] >= 2) & (b_s2 != safe_prior[esc_g])
+                else:
+                    best_c[esc_loc] = np.asarray(s2.best_idx, dtype=np.int32)
+                    ov_c[esc_loc] = np.asarray(s2.override_mask, dtype=np.bool_)
                 jen_c[esc_loc] = np.asarray(s2.delta_jensen, dtype=np.float32)
                 pur_c[esc_loc] = np.asarray(s2.gamma_purif, dtype=np.float32)
                 if ct_raw is not None:
@@ -446,6 +746,10 @@ def attach_search_telemetry(
         "tau",
         "oorasu_tau",
         "beta_mag",
+        "opd_defensive_anchor_frac",
+        "apply_cert_bottom_0ply",
+        "obscuro_topk",
+        "obscuro_min_prob",
         "privq_ckpt",
         "bnet_ckpt",
         "vgrp_ckpt",
@@ -471,6 +775,9 @@ class NativeBeliefSearchAdapter:
         sharding: Any,
         s2_cap: int = 512,
         seed: int = 91000,
+        bnet_sample_fn: Callable[..., Any] | None = None,
+        bnet_params: Any = None,
+        defensive_temp: float = _DEFENSIVE_WORLD_TEMP,
     ) -> None:
         self.mext = mext
         self.eval_pool = eval_pool
@@ -483,6 +790,9 @@ class NativeBeliefSearchAdapter:
         self.sharding = sharding
         self.s2_cap = int(s2_cap)
         self.seed = int(seed)
+        self.bnet_sample_fn = bnet_sample_fn
+        self.bnet_params = bnet_params
+        self.defensive_temp = float(defensive_temp)
         self.active_cohort: int = 0
         self._call_seq: int = 0
         self._last_worlds: dict[int, tuple[bytes, np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -492,37 +802,157 @@ class NativeBeliefSearchAdapter:
     ) -> dict[str, np.ndarray]:
         slots = np.asarray(game_indices, dtype=np.int32).reshape(-1)
         g_cnt = int(slots.size)
+        n_real = max(0, min(int(kwargs.get("n_real", g_cnt)), g_cnt))
+        def_count = (
+            max(0, min(k_worlds - 1, int(kwargs.get("defensive_count", 0)))) if k_worlds >= 2 else 0
+        )
         sb_list, act_ids_32 = self.eval_pool.get_hero_state_bytes_and_actions(
             self.active_cohort, slots
         )
         act_ids_np = np.asarray(act_ids_32, dtype=np.int32)
         b1_p = kwargs.get("b1_probs")
-        b2_w = kwargs.get("b2_wait_logits")
+        b2_w_logits = kwargs.get("b2_wait_logits")
+        b2_w_probs = kwargs.get("b2_wait_probs")
+        tok_pub = kwargs.get("tok_pub_128")
+        enc_dev = kwargs.get("encoded")
+        gb_all = None if tok_pub is None else _extract_genbutsu_np(tok_pub)
         priv_out = np.zeros((g_cnt, k_worlds, 39, 16), dtype=np.uint16)
         wvalid_out = np.zeros((g_cnt, k_worlds), dtype=np.uint8)
         ll_out = np.zeros((g_cnt, k_worlds), dtype=np.float32)
+        dealin_out = np.zeros((g_cnt, 34), dtype=np.float32)
         self._call_seq += 1
         base_s = (self.seed ^ (self._call_seq * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
-        for i in range(g_cnt):
-            sb = bytes(sb_list[i])
-            r_seed = (base_s + i * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
-            b1_i = None if b1_p is None else np.ascontiguousarray(b1_p[i], dtype=np.float32)
-            b2_i = None if b2_w is None else np.ascontiguousarray(b2_w[i], dtype=np.float32)
-            sw = self.mext.sample_conserved_worlds_b1_b2(
-                self.sp, sb, b1_probs=b1_i, b2_wait_probs=b2_i, K=k_worlds, seed=r_seed
+
+        use_bnet = (
+            self.bnet_sample_fn is not None
+            and self.bnet_params is not None
+            and enc_dev is not None
+            and tok_pub is not None
+        )
+        if use_bnet and n_real > 0:
+            import jax
+
+            row_sums = np.zeros((g_cnt, 4), dtype=np.int32)
+            col_sums = np.zeros((g_cnt, 37), dtype=np.int32)
+            rii_masks = np.zeros((g_cnt,), dtype=np.int32)
+            sb_real: list[bytes] = []
+            for i in range(n_real):
+                sb = bytes(sb_list[i])
+                sb_real.append(sb)
+                sw0 = self.mext.sample_conserved_worlds_b1_b2(
+                    self.sp, sb, K=0, seed=(base_s + i * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+                )
+                row_sums[i] = np.asarray(sw0["zone_sz"], dtype=np.int32)
+                col_sums[i] = np.asarray(sw0["unseen_37"], dtype=np.int32)
+                rii_masks[i] = int(sw0["riichi_mask"])
+            for i in range(n_real, g_cnt):
+                row_sums[i] = row_sums[n_real - 1]
+                col_sums[i] = col_sums[n_real - 1]
+
+            b2w_in = (
+                np.zeros((g_cnt, 3, 34), dtype=np.float32)
+                if b2_w_logits is None
+                else np.ascontiguousarray(b2_w_logits, dtype=np.float32)
             )
-            w_u8 = np.asarray(sw["worlds_4x37"], dtype=np.uint8)
-            wv_u8 = np.asarray(sw["world_valid"], dtype=np.uint8)
-            inj = self.mext.inject_worlds_priv_extra_and_dealin(
-                self.sp, sb, w_u8, wv_u8, seed=r_seed ^ 0x517CC1B727220A95, payoff=self.payoff
+            rng_key = jax.random.PRNGKey(int(base_s & 0xFFFFFFFF))
+            enc_in = (
+                enc_dev
+                if isinstance(enc_dev, jax.Array)
+                else jax.device_put(np.asarray(enc_dev), self.sharding)
             )
-            priv_out[i] = np.asarray(inj["priv_extra_u16"], dtype=np.uint16)
-            wvalid_out[i] = wv_u8
-            self._last_worlds[int(slots[i])] = (sb, w_u8, wv_u8, act_ids_np[i].copy())
+            w_dev, ll_dev = self.bnet_sample_fn(
+                self.bnet_params,
+                rng_key,
+                enc_in,
+                jax.device_put(np.asarray(tok_pub), self.sharding),
+                jax.device_put(row_sums, self.sharding),
+                jax.device_put(col_sums, self.sharding),
+                jax.device_put(b2w_in, self.sharding),
+            )
+            w_all = np.asarray(jax.device_get(w_dev), dtype=np.uint8)
+            ll_all = np.asarray(jax.device_get(ll_dev), dtype=np.float32)
+            for i in range(n_real):
+                sb = sb_real[i]
+                r_seed = (base_s + i * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+                w_u8 = np.ascontiguousarray(w_all[i], dtype=np.uint8)
+                wv_u8 = np.ones((k_worlds,), dtype=np.uint8)
+                ll_i = np.array(ll_all[i], dtype=np.float32, copy=True)
+                _apply_riichi_checks_to_worlds(
+                    w_u8,
+                    wv_u8,
+                    ll_i,
+                    int(rii_masks[i]),
+                    None if gb_all is None else gb_all[i],
+                    check_tenpai=True,
+                )
+                inj = self.mext.inject_worlds_priv_extra_and_dealin(
+                    self.sp, sb, w_u8, wv_u8, seed=r_seed ^ 0x517CC1B727220A95, payoff=self.payoff
+                )
+                priv_out[i] = np.asarray(inj["priv_extra_u16"], dtype=np.uint16)
+                wvalid_out[i] = wv_u8
+                ll_out[i] = np.where(wv_u8 > 0, np.clip(ll_i, -12.0, 12.0), 0.0)
+                dealin_out[i] = np.asarray(inj["deal_in_prob"], dtype=np.float32)
+                # P1-13: only write _last_worlds for real slots (never padded dummy indices!).
+                self._last_worlds[int(slots[i])] = (sb, w_u8, wv_u8, act_ids_np[i].copy())
+            for i in range(n_real, g_cnt):
+                priv_out[i] = priv_out[n_real - 1]
+                wvalid_out[i] = wvalid_out[n_real - 1]
+                ll_out[i] = ll_out[n_real - 1]
+                dealin_out[i] = dealin_out[n_real - 1]
+        else:
+            for i in range(n_real):
+                sb = bytes(sb_list[i])
+                r_seed = (base_s + i * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+                b1_i = None if b1_p is None else np.ascontiguousarray(b1_p[i], dtype=np.float32)
+                # P0-08: always pass sigmoid probabilities (never raw logits) as b2_wait_probs!
+                if b2_w_probs is not None:
+                    b2_i = np.ascontiguousarray(b2_w_probs[i], dtype=np.float32)
+                elif b2_w_logits is not None:
+                    b2_i = np.ascontiguousarray(_sigmoid_np(b2_w_logits[i]), dtype=np.float32)
+                else:
+                    b2_i = None
+                sw = self.mext.sample_conserved_worlds_b1_b2(
+                    self.sp,
+                    sb,
+                    b1_probs=b1_i,
+                    b2_wait_probs=b2_i,
+                    K=k_worlds,
+                    seed=r_seed,
+                    defensive_temp=self.defensive_temp,
+                    defensive_count=def_count,
+                )
+                w_u8 = np.asarray(sw["worlds_4x37"], dtype=np.uint8)
+                wv_u8 = np.asarray(sw["world_valid"], dtype=np.uint8)
+                ll_i = _compute_b1_residual_bayes_ll(
+                    w_u8,
+                    wv_u8,
+                    b1_i,
+                    np.asarray(sw["zone_sz"], dtype=np.int32),
+                    def_count=def_count,
+                    def_temp=self.defensive_temp,
+                    riichi_mask=int(sw["riichi_mask"]),
+                    genbutsu_3x34=None if gb_all is None else gb_all[i],
+                )
+                inj = self.mext.inject_worlds_priv_extra_and_dealin(
+                    self.sp, sb, w_u8, wv_u8, seed=r_seed ^ 0x517CC1B727220A95, payoff=self.payoff
+                )
+                priv_out[i] = np.asarray(inj["priv_extra_u16"], dtype=np.uint16)
+                wvalid_out[i] = wv_u8
+                ll_out[i] = ll_i
+                dealin_out[i] = np.asarray(inj["deal_in_prob"], dtype=np.float32)
+                # P1-13: strictly gate _last_worlds writes on i < n_real.
+                self._last_worlds[int(slots[i])] = (sb, w_u8, wv_u8, act_ids_np[i].copy())
+            if n_real > 0:
+                for i in range(n_real, g_cnt):
+                    priv_out[i] = priv_out[n_real - 1]
+                    wvalid_out[i] = wvalid_out[n_real - 1]
+                    ll_out[i] = ll_out[n_real - 1]
+                    dealin_out[i] = dealin_out[n_real - 1]
         return {
             "priv_extra": priv_out,
             "log_lik_delta": ll_out,
             "world_valid": wvalid_out,
+            "deal_in_prob": dealin_out,
         }
 
     def rollout_shortlist(
@@ -606,6 +1036,12 @@ class NativeBeliefSearchAdapter:
             leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
             open_f = np.asarray(sv_f["active"][:n_lanes]) > 0
             if bool(np.any(open_f)):
+                # P0-04: PrivQ rank4_logits axis-1 is actor-relative (0=actor..3=kami);
+                # pass rel_hero = (root_seat - actor_seat) & 3 so 100% of open leaves read Hero!
+                rel_hero = (
+                    np.asarray(sv_f["root_seat"][:s2_cap], dtype=np.int32)
+                    - np.asarray(sv_f["actor_seat"][:s2_cap], dtype=np.int32)
+                ) & 3
                 boot_full = np.asarray(
                     jax.device_get(
                         self.stage2_boot_fn(
@@ -619,10 +1055,7 @@ class NativeBeliefSearchAdapter:
                                 np.asarray(sv_f["event_lens"][:s2_cap], dtype=np.int32),
                                 self.sharding,
                             ),
-                            jax.device_put(
-                                np.asarray(sv_f["root_seat"][:s2_cap], dtype=np.int32),
-                                self.sharding,
-                            ),
+                            jax.device_put(rel_hero, self.sharding),
                         )
                     ),
                     dtype=np.float32,
@@ -671,14 +1104,6 @@ def evaluate_search_tpu(
         if hasattr(cfg, f.name) and f.name not in ("opp_type", "json_out")
     }
     ext_cfg = ExtEvalConfig(opp_type=cfg.ext_opp_type(), json_out="", **ext_kw)
-    if cfg.search_mode == "0ply":
-        summary = attach_search_telemetry(
-            evaluate_ext_tpu(ext_cfg, pool=eval_pool), cfg, SearchTelemetryAccumulator()
-        )
-        if cfg.json_out:
-            atomic_write_json(cfg.json_out, summary)
-        return summary
-
     dev = jax.devices()[0]
     sh = jax.sharding.SingleDeviceSharding(dev)
     is_cpu = dev.platform == "cpu"
@@ -686,7 +1111,94 @@ def evaluate_search_tpu(
     _, rkops = make_kernel_ops("xla" if is_cpu else kcfg.backend)
 
     hero_cfg = V72ModelConfig.from_preset(cfg.cand_arch, is_priv_qcritic=False)
+    if cfg.search_mode == "0ply":
+        print(
+            f"[eval-search-tpu] 0ply mode: apply_cert_bottom_0ply={bool(cfg.apply_cert_bottom_0ply)}",
+            flush=True,
+        )
+        if not cfg.apply_cert_bottom_0ply:
+            summary = attach_search_telemetry(
+                evaluate_ext_tpu(ext_cfg, pool=eval_pool, device=dev),
+                cfg,
+                SearchTelemetryAccumulator(),
+            )
+            if cfg.json_out:
+                atomic_write_json(cfg.json_out, summary)
+            return summary
+        hero_p_0 = jax.device_put(load_safetensors_params(cfg.cand_ckpt, hero_cfg, strict=True), sh)
+        hero_inf_0 = pack_eval_infer_params(hero_p_0, hero_cfg, None)
+
+        @jax.jit
+        def _hero_0ply_jit(
+            h_inf: Any,
+            tok_u16: jax.Array,
+            ev: jax.Array,
+            el: jax.Array,
+            db: jax.Array,
+            lc: jax.Array,
+        ) -> dict[str, jax.Array]:
+            out = forward_model(
+                eval_infer_params_to_dict(h_inf),
+                hero_cfg,
+                lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+                events_u32=ev,
+                event_lens=el,
+                desc_bk=db,
+                legal_counts=lc,
+                return_dense_bk=True,
+                skip_value_head=True,
+                skip_belief_heads=True,
+                kernel_ops=rkops,
+            )
+            assert out.action_logits is not None
+            return {"action_logits": out.action_logits.astype(jnp.float32)}
+
+        def _actor_0ply_wrapper(
+            tok: np.ndarray, ev: np.ndarray, el: np.ndarray, db: np.ndarray, lc: np.ndarray
+        ) -> dict[str, Any]:
+            return _hero_0ply_jit(
+                hero_inf_0,
+                jax.device_put(tok, sh),
+                jax.device_put(ev, sh),
+                jax.device_put(el, sh),
+                jax.device_put(db, sh),
+                jax.device_put(lc, sh),
+            )
+
+        coord_0 = DesignCSearchCoordinator(cfg, actor_forward_fn=_actor_0ply_wrapper)
+
+        def _hero_0ply_selector(_cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
+            n_hero = int(prep.get("n_hero", 0))
+            lc_hero = np.array(prep["hero_legal_counts"], dtype=np.int32, copy=True)
+            if n_hero < lc_hero.shape[0]:
+                lc_hero[n_hero:] = 0
+            chosen = coord_0.select_actions(
+                np.asarray(prep["hero_tok_pad128_u16"]),
+                np.asarray(prep["hero_events_u32"]),
+                np.asarray(prep["hero_event_lens"], dtype=np.int32),
+                np.asarray(prep["hero_desc_bk"]),
+                lc_hero,
+                game_indices=np.arange(int(lc_hero.shape[0]), dtype=np.int32),
+            )
+            return np.asarray(chosen[:n_hero], dtype=np.int32)
+
+        summary = attach_search_telemetry(
+            evaluate_ext_tpu(
+                ext_cfg,
+                pool=eval_pool,
+                device=dev,
+                hero_params_override=hero_p_0,
+                hero_action_selector=_hero_0ply_selector,
+            ),
+            cfg,
+            coord_0.telemetry,
+        )
+        if cfg.json_out:
+            atomic_write_json(cfg.json_out, summary)
+        return summary
+
     privq_cfg = V72ModelConfig.from_preset(cfg.resolved_privq_arch(), is_priv_qcritic=True)
+    # P0-08: keep full hero_p (including belief.* params!) for Actor B1/B2 & B-Net encoding.
     hero_p = jax.device_put(load_safetensors_params(cfg.cand_ckpt, hero_cfg, strict=True), sh)
     privq_p = jax.device_put(load_safetensors_params(cfg.privq_ckpt, privq_cfg, strict=True), sh)
     hero_inf = pack_eval_infer_params(hero_p, hero_cfg, None)
@@ -695,25 +1207,208 @@ def evaluate_search_tpu(
     u4_np = np.asarray(payoff_vector(cfg.utility_mode, cfg.uma_lambda), dtype=np.float32)
     u4_d = jax.device_put(jnp.asarray(u4_np, dtype=jnp.float32), sh)
 
+    use_bnet = bool(cfg.bnet_ckpt.strip())
+    bnet_params: Any = None
+    bnet_sample_jit: Any = None
+    if use_bnet:
+        from hydra3_tpu.bnet_tpu import (
+            bnet_v73_log_prob,
+            bnet_v73_sample_worlds,
+            load_bnet_v73_safetensors,
+        )
+
+        bnet_p_raw, bnet_cfg, _ = load_bnet_v73_safetensors(cfg.bnet_ckpt.strip(), strict=True)
+        if bnet_cfg.enc_dim != hero_cfg.width:
+            raise ValueError(f"B-Net enc_dim={bnet_cfg.enc_dim} != Actor width={hero_cfg.width}")
+        bnet_params = jax.device_put(bnet_p_raw, sh)
+        k_w_static = int(cfg.k_worlds)
+        def_n_static = (
+            max(
+                0,
+                min(k_w_static - 1, round(k_w_static * float(cfg.opd_defensive_anchor_frac))),
+            )
+            if k_w_static >= 2
+            else 0
+        )
+        k_main_static = k_w_static - def_n_static
+
+        @jax.jit
+        def _bnet_sample_jit(
+            bn_p: Any,
+            rng_key: jax.Array,
+            enc_final: jax.Array,
+            tok_u16: jax.Array,
+            row_sums: jax.Array,
+            col_sums: jax.Array,
+            b2w_logits: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            g_sz = enc_final.shape[0]
+            tok_f = (
+                lax.bitcast_convert_type(tok_u16, jnp.bfloat16).astype(jnp.float32)
+                if tok_u16.dtype == jnp.uint16
+                else tok_u16.astype(jnp.float32)
+            )
+            opp_rii = tok_f[:, 35:38, 94] > 0.5
+            gb_base = (
+                jnp.stack([tok_f[:, 0:34, 28], tok_f[:, 0:34, 34], tok_f[:, 0:34, 40]], axis=1)
+                > 0.5
+            )
+            gb_pass = jnp.swapaxes(tok_f[:, 0:34, 96:99], 1, 2) > 0.5
+            gb = gb_base | gb_pass
+            ex = tok_f[:, 0:34, 12] > 0.5
+            if def_n_static <= 0:
+                s_all = bnet_v73_sample_worlds(
+                    bn_p,
+                    bnet_cfg,
+                    rng_key,
+                    enc_final,
+                    row_sums,
+                    col_sums,
+                    num_worlds_per_state=k_w_static,
+                    b2_wait_logits=b2w_logits,
+                    opp_riichi=opp_rii,
+                    genbutsu_mask=gb,
+                    exhausted_mask=ex,
+                    temperature=1.0,
+                    wait_temperature=1.0,
+                )
+                return (
+                    s_all.worlds.reshape(g_sz, k_w_static, 4, 37),
+                    jnp.zeros((g_sz, k_w_static), dtype=jnp.float32),
+                )
+
+            k1, k2 = jax.random.split(rng_key, 2)
+            s_main = bnet_v73_sample_worlds(
+                bn_p,
+                bnet_cfg,
+                k1,
+                enc_final,
+                row_sums,
+                col_sums,
+                num_worlds_per_state=k_main_static,
+                b2_wait_logits=b2w_logits,
+                opp_riichi=opp_rii,
+                genbutsu_mask=gb,
+                exhausted_mask=ex,
+                temperature=1.0,
+                wait_temperature=1.0,
+            )
+            s_def = bnet_v73_sample_worlds(
+                bn_p,
+                bnet_cfg,
+                k2,
+                enc_final,
+                row_sums,
+                col_sums,
+                num_worlds_per_state=def_n_static,
+                b2_wait_logits=b2w_logits,
+                opp_riichi=opp_rii,
+                genbutsu_mask=gb,
+                exhausted_mask=ex,
+                temperature=_DEFENSIVE_WORLD_TEMP,
+                wait_temperature=_DEFENSIVE_WAIT_TEMP,
+            )
+            lp_m_def = bnet_v73_log_prob(
+                bn_p,
+                bnet_cfg,
+                jnp.repeat(enc_final, k_main_static, axis=0),
+                s_main.worlds,
+                s_main.wait_u,
+                jnp.repeat(row_sums, k_main_static, axis=0),
+                jnp.repeat(col_sums, k_main_static, axis=0),
+                b2_wait_logits=jnp.repeat(b2w_logits, k_main_static, axis=0),
+                opp_riichi=jnp.repeat(opp_rii, k_main_static, axis=0),
+                genbutsu_mask=jnp.repeat(gb, k_main_static, axis=0),
+                exhausted_mask=jnp.repeat(ex, k_main_static, axis=0),
+                temperature=_DEFENSIVE_WORLD_TEMP,
+                wait_temperature=_DEFENSIVE_WAIT_TEMP,
+            ).log_prob
+            lp_d_tgt = bnet_v73_log_prob(
+                bn_p,
+                bnet_cfg,
+                jnp.repeat(enc_final, def_n_static, axis=0),
+                s_def.worlds,
+                s_def.wait_u,
+                jnp.repeat(row_sums, def_n_static, axis=0),
+                jnp.repeat(col_sums, def_n_static, axis=0),
+                b2_wait_logits=jnp.repeat(b2w_logits, def_n_static, axis=0),
+                opp_riichi=jnp.repeat(opp_rii, def_n_static, axis=0),
+                genbutsu_mask=jnp.repeat(gb, def_n_static, axis=0),
+                exhausted_mask=jnp.repeat(ex, def_n_static, axis=0),
+                temperature=1.0,
+                wait_temperature=1.0,
+            ).log_prob
+            worlds = jnp.concatenate(
+                [
+                    s_main.worlds.reshape(g_sz, k_main_static, 4, 37),
+                    s_def.worlds.reshape(g_sz, def_n_static, 4, 37),
+                ],
+                axis=1,
+            )
+            lp_tgt = jnp.concatenate(
+                [
+                    s_main.log_prob.reshape(g_sz, k_main_static),
+                    lp_d_tgt.reshape(g_sz, def_n_static),
+                ],
+                axis=1,
+            )
+            lp_def = jnp.concatenate(
+                [
+                    lp_m_def.reshape(g_sz, k_main_static),
+                    s_def.log_prob.reshape(g_sz, def_n_static),
+                ],
+                axis=1,
+            )
+            log_1mr = jnp.float32(math.log(float(k_main_static) / float(k_w_static)))
+            log_r = jnp.float32(math.log(float(def_n_static) / float(k_w_static)))
+            log_q_mix = jnp.logaddexp(log_1mr + lp_tgt, log_r + lp_def)
+            ll_is = jnp.where(jnp.isfinite(lp_tgt - log_q_mix), lp_tgt - log_q_mix, 0.0)
+            return worlds, ll_is
+
+        bnet_sample_jit = _bnet_sample_jit
+
+    hero_ops = {**rkops, "use_tiled_enc_sb": False}
+
     @jax.jit
     def _hero_fwd_jit(
-        h_inf: Any, tok_u16: jax.Array, ev: jax.Array, el: jax.Array, db: jax.Array, lc: jax.Array
+        h_params: Any,
+        tok_u16: jax.Array,
+        ev: jax.Array,
+        el: jax.Array,
+        db: jax.Array,
+        lc: jax.Array,
     ) -> dict[str, jax.Array]:
+        tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
+        b_sz = tok_bf.shape[0]
         out = forward_model(
-            eval_infer_params_to_dict(h_inf),
+            h_params,
             hero_cfg,
-            lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+            tok_bf,
             events_u32=ev,
             event_lens=el,
             desc_bk=db,
             legal_counts=lc,
             return_dense_bk=True,
             skip_value_head=True,
-            skip_belief_heads=True,
-            kernel_ops=rkops,
+            skip_belief_heads=False,
+            kernel_ops=hero_ops,
         )
         assert out.action_logits is not None
-        return {"action_logits": out.action_logits.astype(jnp.float32)}
+        res: dict[str, jax.Array] = {"action_logits": out.action_logits.astype(jnp.float32)}
+        if out.b1_logits is not None:
+            res["b1_probs"] = jax.nn.softmax(out.b1_logits.astype(jnp.float32), axis=-2)
+        if out.b2_wait_logits is not None:
+            b2w_f = out.b2_wait_logits.astype(jnp.float32)
+            res["b2_wait_logits"] = b2w_f
+            res["b2_wait_probs"] = jax.nn.sigmoid(b2w_f)
+        if out.b2_danger_logits is not None:
+            res["b2_danger_logits"] = out.b2_danger_logits.astype(jnp.float32)
+        if use_bnet:
+            enc_out = out.encoded
+            if enc_out.shape[1] != 39:
+                enc_out = enc_out[:, :117, :].reshape(-1, 39, enc_out.shape[-1])[:b_sz]
+            res["encoded"] = enc_out
+        return res
 
     @jax.jit
     def _s2_actor_jit(
@@ -745,7 +1440,7 @@ def evaluate_search_tpu(
         priv_u16: jax.Array,
         ev: jax.Array,
         el: jax.Array,
-        seat: jax.Array,
+        rel_hero: jax.Array,
     ) -> jax.Array:
         out = forward_model(
             boot_val_infer_params_to_dict(qb_inf),
@@ -759,14 +1454,14 @@ def evaluate_search_tpu(
         )
         assert out.rank4_logits is not None
         rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
-        idx = jnp.arange(seat.shape[0], dtype=jnp.int32)
-        return jnp.einsum("nr,r->n", rp[idx, seat & 3], u4_d)
+        idx = jnp.arange(rel_hero.shape[0], dtype=jnp.int32)
+        return jnp.einsum("nr,r->n", rp[idx, rel_hero & 3], u4_d)
 
     def _actor_fwd_wrapper(
         tok: np.ndarray, ev: np.ndarray, el: np.ndarray, db: np.ndarray, lc: np.ndarray
     ) -> dict[str, Any]:
         return _hero_fwd_jit(
-            hero_inf,
+            hero_p,
             jax.device_put(tok, sh),
             jax.device_put(ev, sh),
             jax.device_put(el, sh),
@@ -784,11 +1479,9 @@ def evaluate_search_tpu(
 
         if getattr(mext, "BeliefSearchPool", None) is None:
             raise RuntimeError("`_mahcu_tpu_ext.BeliefSearchPool` missing in this build.")
-        s2_cap = (
-            int(cfg.wave_size)
-            if (not is_cpu)
-            else min(int(cfg.wave_size), max(16, int(cfg.k_worlds) * int(cfg.shortlist_m)))
-        )
+        # P2-11: size s2_cap >= k_worlds * shortlist_m so large k*m configs never fail wave load.
+        min_s2_lanes = max(16, int(cfg.k_worlds) * int(cfg.shortlist_m))
+        s2_cap = max(int(cfg.wave_size), min_s2_lanes) if (not is_cpu) else min_s2_lanes
         n_thr = (
             int(cfg.num_threads)
             if int(cfg.num_threads) > 0
@@ -811,6 +1504,8 @@ def evaluate_search_tpu(
             sharding=sh,
             s2_cap=s2_cap,
             seed=int(cfg.seed),
+            bnet_sample_fn=bnet_sample_jit,
+            bnet_params=bnet_params,
         )
 
     coord = DesignCSearchCoordinator(
@@ -869,7 +1564,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         if f.name == "tables_dir":
             continue
         flag, choices = f"--{f.name.replace('_', '-')}", choices_map.get(f.name)
-        if f.name in ("cand_ckpt", "opp_type"):
+        if f.name == "opd_defensive_anchor_frac":
+            ap.add_argument(
+                flag,
+                "--defensive-anchor-frac",
+                dest="opd_defensive_anchor_frac",
+                type=float,
+                default=f.default,
+            )
+        elif f.name in ("cand_ckpt", "opp_type"):
             ap.add_argument(flag, required=True, **({"choices": choices} if choices else {}))
         elif f.name == "opp_fp32":
             ap.add_argument(flag, action="store_true")

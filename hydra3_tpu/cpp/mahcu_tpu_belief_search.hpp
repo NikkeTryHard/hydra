@@ -195,7 +195,48 @@ public:
         sanitize_iw(init_wind, iw);
         float p24[24];
         if (!loaded_) {
-            std::fill_n(p24, 24, 1.0F / 24.0F);
+            // P0-03 FIX: smooth analytical Plackett-Luce 24-perm score evaluator (never score-blind 1/24!)
+            float sc_iw[4] = {};
+            for (int seat = 0; seat < 4; ++seat) {
+                sc_iw[iw[seat] & 3U] = static_cast<float>(sc_pts[seat]);
+            }
+            const float rem_k = std::max(1.0F, 8.0F - static_cast<float>(gk));
+            const float inv_t = 1.0F / (4500.0F * std::sqrt(rem_k));
+            float s_sc[4];
+            for (int p = 0; p < 4; ++p) {
+                s_sc[p] = (sc_iw[p] - 25000.0F) * inv_t;
+            }
+            float log_p[24];
+            float mx = -1.0e30F;
+            for (int pi = 0; pi < 24; ++pi) {
+                const float v0 = s_sc[kPerms24[pi][0]];
+                const float v1 = s_sc[kPerms24[pi][1]];
+                const float v2 = s_sc[kPerms24[pi][2]];
+                const float v3 = s_sc[kPerms24[pi][3]];
+                const float m2 = std::max(v2, v3);
+                const float m1 = std::max(v1, m2);
+                const float m0 = std::max(v0, m1);
+                const float lse0 = m0 +
+                    std::log(std::exp(v0 - m0) + std::exp(v1 - m0) + std::exp(v2 - m0) +
+                             std::exp(v3 - m0));
+                const float lse1 =
+                    m1 + std::log(std::exp(v1 - m1) + std::exp(v2 - m1) + std::exp(v3 - m1));
+                const float lse2 = m2 + std::log(std::exp(v2 - m2) + std::exp(v3 - m2));
+                const float lp = (v0 - lse0) + (v1 - lse1) + (v2 - lse2);
+                log_p[pi] = lp;
+                if (lp > mx) {
+                    mx = lp;
+                }
+            }
+            float sum = 0.0F;
+            for (int pi = 0; pi < 24; ++pi) {
+                p24[pi] = std::exp(log_p[pi] - mx);
+                sum += p24[pi];
+            }
+            const float inv = (sum > 0.0F) ? (1.0F / sum) : (1.0F / 24.0F);
+            for (int pi = 0; pi < 24; ++pi) {
+                p24[pi] *= inv;
+            }
         } else {
             float x[25], h1[128], h2[128], lg[24];
             encode_features(sc_pts, iw, gk, honba, kyo, r, x);
@@ -1116,6 +1157,54 @@ inline void inject_world_into_state_cpu(
         if (nt >= 0 && nt < 37 && s.players.can_win[left_p][to_tile_type(nt)]) {
             set_yk(left_p, kWinNextDraw, nt, false);
         }
+    } else if (kan_decl && !post_ron && tot_kan < kMaxKansPerRound) {
+        // P1-09: Rebuild kan declarer's kWinNextDraw against THIS world's injected Rinshan tile
+        // and post-pass kan-dora/ura-dora flips (matching rules.hpp kan()/pass()/draw_rinshan()).
+        const int rix = kRinshanIndex + tot_kan;
+        const int rt =
+            (rix >= 0 && rix < kPhysicalTiles) ? static_cast<int>(s.round.deck[rix]) : -1;
+        const bool rin_cw = (rt >= 0 && rt < kTileTypesWithRed) &&
+            ((last_p != hero) ? s.players.can_win[last_p][to_tile_type(rt)]
+                              : hand_can_ron(tables, s.players.hand_with_red[last_p], rt));
+        if (rin_cw) {
+            i8 dora[kTileTypes];
+            select_dora(drows, s.players.riichi[last_p], dora);
+            if (rules.enable_kan_dora) {
+                const int n_kd = static_cast<int>(s.round.n_kan_doras);
+                const int extra_kd = ((n_kd < tot_kan) ? 1 : 0) + (is_ankan ? 1 : 0);
+                for (int step = 1; step <= extra_kd; ++step) {
+                    const int dk = n_kd + step;
+                    if (dk < kMaxDoraIndicators) {
+                        const int kdix = kFirstDoraIndicatorIndex - 2 * dk;
+                        if (kdix >= 1 && kdix < kPhysicalTiles) {
+                            const int kind = static_cast<int>(s.round.deck[kdix]);
+                            if (kind >= 0 && kind < kTileTypesWithRed) {
+                                dora[dora_of_indicator(to_tile_type(kind))] += 1;
+                            }
+                            if (s.players.riichi[last_p] && rules.enable_ura_dora) {
+                                const int kura = static_cast<int>(s.round.deck[kdix - 1]);
+                                if (kura >= 0 && kura < kTileTypesWithRed) {
+                                    dora[dora_of_indicator(to_tile_type(kura))] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            const YakuValue yv = belief_detail::eval_seat_yaku(
+                tables,
+                rules,
+                s,
+                last_p,
+                s.players.hand_with_red[last_p],
+                rt,
+                false,
+                dora
+            );
+            s.players.has_yaku[last_p][kWinNextDraw] = yv.has_yaku;
+            s.players.fan[last_p][kWinNextDraw] = yv.fan;
+            s.players.fu[last_p][kWinNextDraw] = yv.fu;
+        }
     }
 }
 
@@ -1189,6 +1278,7 @@ inline WorldsPrivAndDealInResult inject_worlds_priv_extra_and_dealin(
         i8 ind[kMaxDoraIndicators], ura[kMaxDoraIndicators], drows[2][kTileTypes] = {};
         dora_indicators_for_state(st, ind, ura);
         dora_rows(rules, ind, ura, drows);
+        const bool is_houtei = root.round.is_haitei || live_wall_is_empty(root);
         u64 rm[3] = {};
         i32 p100[3][34] = {}, p100r[3][3] = {};
         for (int o = 0; o < 3; ++o) {
@@ -1214,12 +1304,12 @@ inline WorldsPrivAndDealInResult inject_worlds_priv_extra_and_dealin(
                     true,
                     dora
                 );
-                if (!yv.has_yaku && !root.round.is_haitei) {
+                if (!yv.has_yaku && !is_houtei) {
                     continue;
                 }
                 const bool yak = (yv.has_yaku && yv.fu == 0);
                 const i32 fu = yak ? 0 : ((yv.fu > 0) ? yv.fu : 30);
-                const i32 fan = yv.fan + (yak ? 0 : (ipp + dr + root.round.is_haitei));
+                const i32 fan = yv.fan + (yak ? 0 : (ipp + dr + (is_houtei ? 1 : 0)));
                 p100[o][t] = win_score(yaku_score(fan, fu, rules.enable_kiriage_mangan), op_dlr);
                 rm[o] |= 1ULL << static_cast<u32>(t);
                 oc[t][o] += 1.0F;
@@ -1238,7 +1328,8 @@ inline WorldsPrivAndDealInResult inject_worlds_priv_extra_and_dealin(
             for (int p = 0; p < 4; ++p) {
                 sc[p] = root.round.score[p] * 100;
             }
-            if (nw >= 3 && rules.enable_special_abortive_draw && rules.enable_triple_ron_abort) {
+            if (nw >= 3 && rules.allow_double_ron && rules.enable_special_abortive_draw &&
+                rules.enable_triple_ron_abort) {
                 paid = 0.0F;
                 du = vgrp_opt
                     ? (vgrp_opt->eval_mlp_only(sc, iw, rnd, hb + 1, kyo, payoff, cr).util[hero] -
@@ -1572,7 +1663,12 @@ private:
             bk.active.ptr[lu] = 0U;
             bk.latched.ptr[lu] = 1U;
             bk.latched_term.ptr[lu] = s.terminated ? 1U : 0U;
-            const GrpEvalResult ev = vgrp_.eval_state(s, pf, cert_rules_);
+            const AgariCertRuleParams lane_cr = agari_cert_rules_from_rule_config(
+                rules_,
+                static_cast<int>(s.round.round_limit),
+                kTargetScore * 100
+            );
+            const GrpEvalResult ev = vgrp_.eval_state(s, pf, lane_cr);
             bk.leaf_util.ptr[lu] = ev.util[hero & 3];
             std::memcpy(bk.leaf_rank4.ptr + lu * 4U, ev.probs[hero & 3], 4U * sizeof(float));
             clear_lane_pub(bk, lane);

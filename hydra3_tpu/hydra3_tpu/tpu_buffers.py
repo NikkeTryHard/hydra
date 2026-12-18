@@ -879,6 +879,9 @@ class TerminalVerifiedRing:
                     self._v_dirty_count = 0
                     self._v_dirty_start = 0
                     return False
+            u4_f32 = np.asarray(self.u4, dtype=np.float32).reshape(4)
+            repriced_v = 0
+            repriced_u = 0
             if vf > 0:
                 self.v_tok_pub[:vf] = z["v_tok_pub"][:vf]
                 self.v_priv_ex[:vf] = z["v_priv_ex"][:vf]
@@ -887,6 +890,20 @@ class TerminalVerifiedRing:
                 self.v_ch_desc[:vf] = z["v_ch_desc"][:vf]
                 self.v_ret[:vf] = z["v_ret"][:vf]
                 self.v_rk4[:vf] = z["v_rk4"][:vf]
+                v_rk0 = self.v_rk4[:vf, 0, :]
+                v_valid = np.all(np.isfinite(v_rk0), axis=-1) & (
+                    np.abs(v_rk0.sum(axis=-1) - np.float32(1.0)) < np.float32(1e-3)
+                )
+                if bool(np.any(v_valid)):
+                    new_v_ret = np.asarray(v_rk0 @ u4_f32, dtype=np.float32)
+                    changed_v = v_valid & (
+                        ~np.isclose(self.v_ret[:vf], new_v_ret, rtol=0.0, atol=1e-6)
+                    )
+                    if bool(np.any(changed_v)):
+                        repriced_v = int(np.count_nonzero(changed_v))
+                        self.v_ret[:vf] = np.where(v_valid, new_v_ret, self.v_ret[:vf]).astype(
+                            np.float32, copy=False
+                        )
             if uf > 0:
                 self.u_tok_pub[:uf] = z["u_tok_pub"][:uf]
                 self.u_priv_ex[:uf] = z["u_priv_ex"][:uf]
@@ -895,6 +912,26 @@ class TerminalVerifiedRing:
                 self.u_ch_desc[:uf] = z["u_ch_desc"][:uf]
                 self.u_ret[:uf] = z["u_ret"][:uf]
                 self.u_rk4[:uf] = z["u_rk4"][:uf]
+                u_rk0 = self.u_rk4[:uf, 0, :]
+                u_valid = np.all(np.isfinite(u_rk0), axis=-1) & (
+                    np.abs(u_rk0.sum(axis=-1) - np.float32(1.0)) < np.float32(1e-3)
+                )
+                if bool(np.any(u_valid)):
+                    new_u_ret = np.asarray(u_rk0 @ u4_f32, dtype=np.float32)
+                    changed_u = u_valid & (
+                        ~np.isclose(self.u_ret[:uf], new_u_ret, rtol=0.0, atol=1e-6)
+                    )
+                    if bool(np.any(changed_u)):
+                        repriced_u = int(np.count_nonzero(changed_u))
+                        self.u_ret[:uf] = np.where(u_valid, new_u_ret, self.u_ret[:uf]).astype(
+                            np.float32, copy=False
+                        )
+            if repriced_v > 0 or repriced_u > 0:
+                print(
+                    f"[TV-RING] Repriced {repriced_v}/{vf} train and {repriced_u}/{uf} calib "
+                    f"returns from rk4[:, 0, :] @ u4={u4_f32.tolist()} on load of {path}.",
+                    flush=True,
+                )
             self.v_fill = vf
             self.v_ptr = int(meta[1]) % self.cap
             self.v_committed_total = int(meta[2])

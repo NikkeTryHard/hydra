@@ -320,24 +320,17 @@ def _compute_sf_residual(params: ParamsDict, cfg: BNetV73Config, enc_bf16: jax.A
 def _riichi_wait_valid_mask(
     opp_riichi_z: jax.Array, genbutsu_z: jax.Array | None, exhausted: jax.Array | None
 ) -> jax.Array:
-    """Return `[B, 35]` bool mask: for Riichi seats, hard-forbids `34` + genbutsu + exhausted."""
+    """Return `[B, 35]` bool mask: for Riichi seats, hard-forbids `34` + genbutsu only (P1-10: keep Jigoku Tanki)."""
+    del exhausted
     B = opp_riichi_z.shape[0]
     gb = (
         jnp.zeros((B, 34), dtype=jnp.bool_)
         if genbutsu_z is None
         else jnp.asarray(genbutsu_z, dtype=jnp.bool_)
     )
-    ex = (
-        jnp.zeros((B, 34), dtype=jnp.bool_)
-        if exhausted is None
-        else jnp.asarray(exhausted, dtype=jnp.bool_)
-    )
-    primary = ~(gb | ex)
     fb1 = ~gb
     valid34 = jnp.where(
-        jnp.any(primary, axis=-1, keepdims=True),
-        primary,
-        jnp.where(jnp.any(fb1, axis=-1, keepdims=True), fb1, jnp.ones((B, 34), dtype=jnp.bool_)),
+        jnp.any(fb1, axis=-1, keepdims=True), fb1, jnp.ones((B, 34), dtype=jnp.bool_)
     )
     riichi_35 = jnp.concatenate([valid34, jnp.zeros((B, 1), dtype=jnp.bool_)], axis=-1)
     return jnp.where(

@@ -1856,9 +1856,7 @@ TEST(V72Rl, CriticOptStepsInvariantToRolloutAccum) {
         cfg.arch = "fast12m";
         cfg.critic_arch = "fast12m";
         cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-        cfg.out_dir = std::string(
-            (std::filesystem::temp_directory_path() / ("hydra3_v72_accum_decouple_" + tag)).string()
-        );
+        cfg.out_dir = hydra3::v72::test_util::tmp_path("hydra3_v72_accum_decouple_" + tag);
         std::filesystem::remove_all(cfg.out_dir);
         cfg.games = 16;
         cfg.horizon = 4;
@@ -1988,8 +1986,7 @@ TEST(V72Rl, CounterfactualForkCoverageExceeds32RandomizedMultiStepAndUnifStratSp
     cfg.arch = "fast12m";
     cfg.critic_arch = "fast12m";
     cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    cfg.out_dir =
-        std::string((std::filesystem::temp_directory_path() / "hydra3_v72_fork64_smoke").string());
+    cfg.out_dir = hydra3::v72::test_util::tmp_path("hydra3_v72_fork64_smoke");
     std::filesystem::remove_all(cfg.out_dir);
     cfg.games = 128;
     cfg.horizon = 8;
@@ -2303,9 +2300,7 @@ TEST(V72Rl, FrontierRegretHeadAndTerminalVerifiedCriticExactMathAndSmoke) {
         cfg.arch = "fast12m";
         cfg.critic_arch = "fast12m";
         cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-        cfg.out_dir = std::string(
-            (std::filesystem::temp_directory_path() / "hydra3_v72_g1_dr_tv_smoke").string()
-        );
+        cfg.out_dir = hydra3::v72::test_util::tmp_path("hydra3_v72_g1_dr_tv_smoke");
         std::filesystem::remove_all(cfg.out_dir);
         cfg.games = 64;
         cfg.horizon = 16;
@@ -2943,8 +2938,7 @@ TEST(V72Rl, CriticWarmupOwnLrClockAndSplitMetrics) {
     cfg.arch = "fast12m";
     cfg.critic_arch = "fast12m";
     cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
-    cfg.out_dir =
-        (std::filesystem::temp_directory_path() / "hydra3_v72_r25_critic_warmup_clock").string();
+    cfg.out_dir = hydra3::v72::test_util::tmp_path("hydra3_v72_r25_critic_warmup_clock");
     std::filesystem::remove_all(cfg.out_dir);
     cfg.games = 64;
     cfg.horizon = 16;
@@ -3525,7 +3519,7 @@ TEST(V72Rl, QBoost4SeatAllPlyAndCompatCkptAndFixQmseJacobian) {
     V72ModelParams leg_q;
     leg_q.allocate_and_init(qcfg, 72801ULL, false, false);
     const std::string ckpt_path =
-        (std::filesystem::temp_directory_path() / "hydra3_vr_qboost4_compat.safetensors").string();
+        hydra3::v72::test_util::tmp_path("hydra3_vr_qboost4_compat.safetensors");
     leg_q.save_safetensors(ckpt_path, false);
 
     V72ModelParams qb4_q;

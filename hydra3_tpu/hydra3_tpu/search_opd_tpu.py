@@ -38,7 +38,7 @@ KIND_RON, KIND_TSUMO = 9, 10
 TOK_OPP_SEAT_SLICE = slice(35, 38)
 TOK_SEAT_COL_RIICHI, TOK_MATCH_ROW = 94, 38
 TOK_MATCH_COL_WEST_CONT, TOK_MATCH_COL_OPP_RIICHI_ANY = 97, 102
-TOK_MATCH_COL_OORASU, TOK_MATCH_COL_CERT_BOTTOM = 107, 114
+TOK_MATCH_COL_OORASU, TOK_MATCH_COL_CERT_BOTTOM, TOK_MATCH_COL_CERT_TOP = 107, 114, 115
 
 
 def _tokens_to_f32(tok: jax.Array) -> jax.Array:
@@ -74,6 +74,7 @@ class PublicTurnFlags(NamedTuple):
     is_opp_riichi: jax.Array
     has_meld_call: jax.Array
     cert_bottom_mask: jax.Array
+    cert_top_mask: jax.Array
 
 
 def extract_public_turn_flags(
@@ -96,7 +97,9 @@ def extract_public_turn_flags(
     )
     is_cb = tok_f[:, TOK_MATCH_ROW, TOK_MATCH_COL_CERT_BOTTOM] > 0.5
     cb_mask = valid & (kind == KIND_TSUMO) & is_cb[:, None] & (lc[:, None] >= 2)
-    return PublicTurnFlags(is_rii, is_oorasu, is_opp_rii, has_meld, cb_mask)
+    is_ct = tok_f[:, TOK_MATCH_ROW, TOK_MATCH_COL_CERT_TOP] > 0.5
+    ct_mask = valid & ((kind == KIND_RON) | (kind == KIND_TSUMO)) & is_ct[:, None]
+    return PublicTurnFlags(is_rii, is_oorasu, is_opp_rii, has_meld, cb_mask, ct_mask)
 
 
 def compute_hard_turn_mask(
@@ -402,7 +405,14 @@ def compute_purified_search_target(
         has_s = jnp.any(in_s, axis=-1, keepdims=True)
         q_completed = jnp.where(valid, jnp.where(has_s, jnp.where(in_s, q_cv, q_unr), q_bar_0), 0.0)
         q_w_jensen = jnp.where(in_s[:, None, :], q0_f + cv_diff, q0_f)
-        q_w_pair = jnp.where(in_s[:, None, :], q_bar_0[:, None, :] + cv_diff, q0_f)
+        # P1-12: when Stage-1 and Stage-2 share the same K worlds (q_1ply is None), keep full
+        # paired world-sampling variance Var_k(u_leaf_k(a) - u_leaf_k(b)) in se_d instead of
+        # subtracting out q0_f variance; use q_bar_0 + cv_diff only when K_1 >> K_2 (q_1ply != None).
+        q_w_pair = (
+            q_w_jensen
+            if q_1ply is None
+            else jnp.where(in_s[:, None, :], q_bar_0[:, None, :] + cv_diff, q0_f)
+        )
     else:
         q_completed, q_w_jensen, q_w_pair = q_bar_0, q0_f, q0_f
 
@@ -483,6 +493,75 @@ def compute_purified_search_target(
     )
 
 
+def purify_hard_topk_support(
+    sigma_star: jax.Array,
+    q_completed: jax.Array,
+    legal_counts: jax.Array,
+    *,
+    top_k: int = 3,
+    min_prob: float = 0.05,
+) -> jax.Array:
+    """True hard top-`k` Obscuro test-time support purification.
+
+    Retains at most `top_k` legal actions per state (always keeping `argmax(sigma_star)` plus
+    any additional action within the top-`k` whose probability is `>= min_prob`) and renormalizes
+    cleanly onto the legal simplex. Falls back to `softmax(q_completed)` if `sigma_star` is zero.
+    """
+    k_max = int(sigma_star.shape[-1])
+    lc = legal_counts.astype(jnp.int32)
+    valid = _valid_mask(lc, k_max)
+    sig = jnp.where(valid, jnp.maximum(sigma_star.astype(jnp.float32), 0.0), 0.0)
+    q_f = jnp.where(valid, q_completed.astype(jnp.float32), jnp.float32(_NEG_INF_MASK))
+    has_valid = jnp.any(valid, axis=-1, keepdims=True)
+    has_sig = jnp.sum(sig, axis=-1, keepdims=True) > 1.0e-30
+    _, q_soft = _masked_log_softmax_probs(q_f, valid)
+    base_p = jnp.where(has_sig, sig, q_soft)
+    if int(top_k) <= 0:
+        z0 = jnp.sum(base_p, axis=-1, keepdims=True)
+        return jnp.where(has_valid & (z0 > 1.0e-30), base_p / jnp.maximum(z0, 1.0e-30), 0.0)
+
+    k_eff = max(1, min(int(top_k), k_max))
+    rank_score = jnp.where(valid, base_p, jnp.float32(-1.0))
+    _, top_idx = lax.top_k(rank_score, k_eff)
+    best_idx = top_idx[..., 0]
+    is_best = jax.nn.one_hot(best_idx, k_max, dtype=jnp.bool_) & valid
+    in_topk = jnp.any(jax.nn.one_hot(top_idx, k_max, dtype=jnp.bool_), axis=-2) & valid
+    keep = valid & (is_best | (in_topk & (base_p >= jnp.float32(min_prob))))
+    kept = jnp.where(keep, base_p, 0.0)
+    z = jnp.sum(kept, axis=-1, keepdims=True)
+    fallback = jax.nn.one_hot(best_idx, k_max, dtype=jnp.float32)
+    return jnp.where(
+        has_valid,
+        jnp.where(z > 1.0e-30, kept / jnp.maximum(z, 1.0e-30), fallback),
+        0.0,
+    )
+
+
+def grpd_advantage_gate(
+    per_row: jax.Array,
+    grpd_adv: jax.Array,
+    *,
+    adv_thresh: float = 0.0,
+    neg_scale: float = 0.0,
+    smooth_temp: float = 0.0,
+) -> tuple[jax.Array, jax.Array]:
+    """GRPD advantage-sign gate scaling per-row OPD loss by `stop_gradient(grpd_adv)`.
+
+    Rows with `grpd_adv > adv_thresh` keep weight `1.0`; rows with `grpd_adv <= adv_thresh`
+    are attenuated down to `neg_scale` (hard step when `smooth_temp <= 0`, else smooth sigmoid).
+    Returns `(gated_per_row, gate_weights)`.
+    """
+    adv = lax.stop_gradient(grpd_adv.astype(jnp.float32))
+    ns = jnp.float32(min(max(float(neg_scale), 0.0), 1.0))
+    shifted = adv - jnp.float32(adv_thresh)
+    if float(smooth_temp) > 0.0:
+        gate = ns + (jnp.float32(1.0) - ns) * jax.nn.sigmoid(shifted / jnp.float32(smooth_temp))
+    else:
+        gate = jnp.where(shifted > 0.0, jnp.float32(1.0), ns)
+    gate = jnp.where(jnp.isfinite(adv), gate, ns)
+    return per_row * gate, gate
+
+
 def opd_skew_kl_per_row(
     actor_logits: jax.Array,
     sigma_star: jax.Array,
@@ -492,9 +571,14 @@ def opd_skew_kl_per_row(
     srkl_weight: float = 0.85,
     skl_weight: float = 0.15,
     clip_log_ratio: float = 3.0,
+    ts_override_fkl: bool = False,
+    ts_pi_thresh: float = 0.15,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Per-row analytical `srkl_w * SRKL(alpha) + skl_w * SKL(alpha)` for `[B, K]` dense logits.
 
+    When `ts_override_fkl=True`, rows where search discovers a low-probability action
+    (`tgt_t1 != act_t1` and `q[row, tgt_t1] < ts_pi_thresh`) are routed to clipped forward KL
+    `1.0 * KL(p || q)` so reverse-KL vanishing gradients cannot stall discovery revival.
     Returns `(per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1)` with `stop_gradient(sigma_star)`
     and 100% NaN-safe finite masking on padded invalid action slots.
     """
@@ -526,6 +610,17 @@ def opd_skew_kl_per_row(
 
     act_t1 = jnp.argmax(masked_lg, axis=-1).astype(jnp.int32)
     tgt_t1 = jnp.argmax(jnp.where(valid, p, -1.0), axis=-1).astype(jnp.int32)
+
+    if ts_override_fkl:
+        # TS-OPD discovery override: route low-prob discovered overrides to clipped forward KL
+        # with straight-through log-ratio gradient (exact bounded `q - p` grad, preventing
+        # sign-inverted clip-dead gradients when `q[tgt_t1] < p[tgt_t1] * exp(-c_lim)`).
+        q_at_tgt = lax.stop_gradient(jnp.take_along_axis(q, tgt_t1[..., None], axis=-1)[..., 0])
+        is_disc = row_ok & (tgt_t1 != act_t1) & (q_at_tgt < jnp.float32(ts_pi_thresh))
+        lr_fwd_raw = jnp.where(p_pos, log_p_s - log_q, 0.0)
+        lr_fwd = lr_fwd_raw + lax.stop_gradient(jnp.clip(lr_fwd_raw, -c_lim, c_lim) - lr_fwd_raw)
+        fkl_row = jnp.sum(jnp.where(p_pos, p * lr_fwd, 0.0), axis=-1)
+        per_row = jnp.where(is_disc, fkl_row, per_row)
     return per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1
 
 
@@ -542,11 +637,18 @@ def opd_skew_kl_loss(
     prior_logits: jax.Array | None = None,
     delta_jensen: jax.Array | None = None,
     gamma_purif: jax.Array | None = None,
+    ts_override_fkl: bool = False,
+    ts_pi_thresh: float = 0.15,
+    grpd_adv: jax.Array | None = None,
+    grpd_adv_thresh: float = 0.0,
+    grpd_neg_scale: float = 0.0,
+    grpd_smooth_temp: float = 0.0,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Full-support 32-action analytical `0.85 SRKL(0.10) + 0.15 SKL(0.10)` OPD loss.
 
     Applies Reopold `clip(log_ratio, -3.0, +3.0)`, stops gradient on `sigma_star`, and stays
-    100% NaN-safe on padded invalid slots via finite `-1e30` masked logits.
+    100% NaN-safe on padded invalid slots via finite `-1e30` masked logits. Optionally enables
+    TS-OPD discovery forward-KL routing (`ts_override_fkl`) and GRPD advantage gating (`grpd_adv`).
     """
     lc = legal_counts.astype(jnp.int32)
     valid = _valid_mask(lc, actor_logits.shape[-1])
@@ -558,7 +660,18 @@ def opd_skew_kl_loss(
         srkl_weight=srkl_weight,
         skl_weight=skl_weight,
         clip_log_ratio=clip_log_ratio,
+        ts_override_fkl=ts_override_fkl,
+        ts_pi_thresh=ts_pi_thresh,
     )
+    adv_gate: jax.Array | None = None
+    if grpd_adv is not None:
+        per_row, adv_gate = grpd_advantage_gate(
+            per_row,
+            grpd_adv,
+            adv_thresh=grpd_adv_thresh,
+            neg_scale=grpd_neg_scale,
+            smooth_temp=grpd_smooth_temp,
+        )
 
     w = (
         row_ok.astype(jnp.float32)
@@ -593,6 +706,16 @@ def opd_skew_kl_loss(
         "opd_purif_gamma": g_mean,
         "opd_active_weight": w_sum,
     }
+    if ts_override_fkl:
+        masked_lg = jnp.where(valid, actor_logits.astype(jnp.float32), jnp.float32(_NEG_INF_MASK))
+        q_prob = jnp.where(valid, jax.nn.softmax(masked_lg, axis=-1), 0.0)
+        q_at_tgt = lax.stop_gradient(
+            jnp.take_along_axis(q_prob, tgt_t1[..., None], axis=-1)[..., 0]
+        )
+        is_disc = row_ok & (tgt_t1 != act_t1) & (q_at_tgt < jnp.float32(ts_pi_thresh))
+        telemetry["opd_ts_fkl_rate"] = jnp.sum(w * is_disc.astype(jnp.float32)) * inv_w
+    if adv_gate is not None:
+        telemetry["opd_grpd_gate_mean"] = jnp.sum(w * adv_gate) * inv_w
     return loss, telemetry
 
 

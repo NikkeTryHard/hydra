@@ -240,6 +240,7 @@ def bce_with_logits_mean(
 # Exact 4-seat Semi-MDP GAE & Fan-Farina Q-Boosting (v72_rl_ops.cu:540-762)
 
 _GRP_MAGIC: bytes = b"H3GRP1\x00\x00"
+_GRP2_MAGIC: bytes = b"H3GRP2\x00\x00"
 _GRP_PERMS24: np.ndarray = np.array(
     [
         (0, 1, 2, 3),
@@ -289,12 +290,24 @@ class H3GrpOracle:
         self.layers: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         self.head_w: np.ndarray | None = None
         self.head_b: np.ndarray | None = None
+        self._h3grp2_params: dict[str, Any] | None = None
         if ckpt_path:
-            self._load_h3grp1(Path(ckpt_path))
+            self._load_vgrp(Path(ckpt_path))
 
     @property
     def has_neural_model(self) -> bool:
-        return self.head_w is not None and self.head_b is not None and len(self.layers) > 0
+        return self._h3grp2_params is not None or (
+            self.head_w is not None and self.head_b is not None and len(self.layers) > 0
+        )
+
+    def _load_vgrp(self, path: Path) -> None:
+        raw = path.read_bytes()
+        if len(raw) >= 8 and raw[:8] == _GRP2_MAGIC:
+            from .vgrp_h3grp2 import load_h3grp2_bin
+
+            self._h3grp2_params = load_h3grp2_bin(path)
+            return
+        self._load_h3grp1(path)
 
     def _load_h3grp1(self, path: Path) -> None:
         raw = path.read_bytes()
@@ -375,6 +388,20 @@ class H3GrpOracle:
         n_ar = np.arange(N, dtype=np.int32)[:, None]
         phys_for_iw = (idlr[:, None] + np.arange(4, dtype=np.int32)[None, :]) & 3  # [N, 4]
         iw_scores = sc[n_ar, phys_for_iw]  # [N, 4]
+
+        if self._h3grp2_params is not None:
+            from .vgrp_h3grp2 import h3grp2_predict
+
+            iw_for_phys_g2 = (np.arange(4, dtype=np.int32)[None, :] - idlr[:, None]) & 3
+            _, marg_g2, _ = h3grp2_predict(
+                self._h3grp2_params,
+                rnd.astype(np.int32),
+                hnb.astype(np.int32),
+                kyo.astype(np.int32),
+                sc,
+                init_wind=iw_for_phys_g2,
+            )
+            return np.asarray(marg_g2, dtype=np.float32)
 
         if not self.has_neural_model:
             # Smooth analytical Plackett-Luce fallback scaled by remaining kyokus
@@ -1313,6 +1340,7 @@ def actor_minibatch_loss(
                 srkl_weight=rl_cfg.opd_srkl_weight,
                 skl_weight=rl_cfg.opd_skl_weight,
                 clip_log_ratio=3.0,
+                ts_override_fkl=bool(rl_cfg.opd_ts_override_fkl),
             )
         )
         hard_raw = (
@@ -1331,11 +1359,13 @@ def actor_minibatch_loss(
         pg_opd_scale = jnp.where(active_b, jnp.float32(1.0) - opd_lam * opd_hard_f, 0.0)
         l_pg = jnp.sum(pg_opd_scale * pg_per_b) / n_hero
         adv_spread_keep_frac = jnp.float32(1.0)
-        opd_row_w = jnp.where(opd_hard_b, opd_lam * surp_b, 0.0)
-        l_opd = jnp.sum(opd_row_w * opd_per_row) / n_hero
-
+        # P1-14 FIX: normalize OPD loss by active hard-turn weight (avoiding 256x dilution when
+        # hybrid_4ply samples a bounded opd_max_roots subset out of 65,536 rollout decisions).
+        opd_row_w = jnp.where(opd_hard_b, surp_b, 0.0)
         n_opd_w = jnp.sum(opd_row_w)
         inv_opd_w = jnp.where(n_opd_w > 0.0, 1.0 / jnp.maximum(n_opd_w, 1.0e-30), 0.0)
+        l_opd = opd_lam * jnp.sum(opd_row_w * opd_per_row) * inv_opd_w
+
         pri_t1 = jnp.argmax(jnp.where(valid_bk, old_lp_bk, -1.0e30), axis=-1).astype(jnp.int32)
         opd_aux_extra = {
             "loss_opd": l_opd,
@@ -1439,6 +1469,11 @@ def actor_minibatch_loss(
         if rl_cfg.kl_ema_beta > 0.0
         else jnp.float32(0.0)
     )
+    mean_kl_unif_fwd = (
+        jnp.sum(jnp.where(active_b & (~has_win), kl_unif_fwd_b, 0.0)) / n_act
+        if use_fwd_unif
+        else jnp.float32(0.0)
+    )
     clip_frac = (
         jnp.sum(
             jnp.where(active_b, ((ch_ratio < r_lo) | (ch_ratio > r_hi)).astype(jnp.float32), 0.0)
@@ -1463,6 +1498,7 @@ def actor_minibatch_loss(
         "ent_meld": ent_meld,
         "ent_other": ent_other,
         "kl_ema": mean_kl_ema,
+        **({"kl_unif_fwd": mean_kl_unif_fwd} if use_fwd_unif else {}),
         "approx_kl": approx_kl,
         "clip_frac": clip_frac,
         "dual_clip_frac": dual_clip_frac,

@@ -573,6 +573,7 @@ def test_actor_minibatch_loss_opd_hook_parity_and_1ply_trainer() -> None:
         critic_warmup_gens=0,
         opt_mode="adamw",
         opd_mode="1ply",
+        allow_biased_1ply_opd=True,
         opd_lambda=0.70,
         opd_tau=0.10,
         opd_beta_eq=0.02,
@@ -690,6 +691,27 @@ def test_actor_minibatch_loss_opd_hook_parity_and_1ply_trainer() -> None:
         pool.reset_cohort(c, True)
     qparams = init_model_params(qcfg, seed=22)
     st = make_initial_train_state(params, qparams, cfg, qcfg, seed=99, use_muon=False)
+    rl_blocked = V72RlConfig(
+        gens=4,
+        batch_per_cohort=4,
+        num_cohorts=2,
+        horizon=4,
+        opd_mode="1ply",
+        allow_biased_1ply_opd=False,
+    )
+    try:
+        Hydra3TpuTrainer(
+            cfg,
+            qcfg,
+            rl_blocked,
+            pack_steps=2,
+            seed=99,
+            auto_warmup_compile=False,
+            tables_dir=str(tables_dir),
+        )
+        raise AssertionError("P0-07: expected ValueError for opd_mode='1ply' without opt-in")
+    except ValueError:
+        pass
     trainer = Hydra3TpuTrainer(
         cfg,
         qcfg,

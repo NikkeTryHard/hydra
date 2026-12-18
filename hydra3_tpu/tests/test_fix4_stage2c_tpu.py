@@ -590,8 +590,10 @@ def test_open_win_bonus_gating() -> None:
         pool_off.views(0)["actor_seat"][:] = 0
         pool_on.views(0)["actor_seat"][:] = 0
 
-        # Direct sweep check via StepOutcome.open_win4 to inspect exact per-lane return deltas
+        # P1-03: open_win_bonus is zero-sum (+b winner, -b/3 others) on Actor GAE advantage ONLY;
+        # PrivQ placement targets (`out[6].returns`) remain 100% untainted (diff == 0.0).
         captured_ret: dict[str, np.ndarray] = {}
+        captured_adv: dict[str, np.ndarray] = {}
         orig_sweep_off = tr_off._sweep_and_gae_no_ema
         orig_sweep_on = tr_on._sweep_and_gae_no_ema
 
@@ -608,6 +610,7 @@ def test_open_win_bonus_gating() -> None:
                     expected_t0[0, 0] = True
                     assert np.array_equal(ow[0], expected_t0), f"Bad open_win4 mask: {ow[0]}"
                 captured_ret[tag] = np.asarray(out[6].returns).reshape(2, 4).copy()
+                captured_adv[tag] = np.asarray(out[2]).reshape(2, 4).copy()
                 return out
 
             return _wrapped
@@ -617,9 +620,17 @@ def test_open_win_bonus_gating() -> None:
         tr_off.run_generation(st_off, pool_off, gen=1)
         tr_on.run_generation(st_on, pool_on, gen=1)
 
-        diff = captured_ret["on"][0] - captured_ret["off"][0]
-        assert abs(float(diff[0]) - 0.08) < 1e-5, f"Expected +0.08 on open win lane 0, got {diff}"
-        assert np.allclose(diff[1:], 0.0, atol=1e-6), f"Expected 0.0 on non-open-win lanes: {diff}"
+        ret_diff = captured_ret["on"][0] - captured_ret["off"][0]
+        assert np.allclose(ret_diff, 0.0, atol=1e-6), (
+            f"P1-03: PrivQ returns must stay pure placement, got {ret_diff}"
+        )
+        adv_diff = captured_adv["on"][0] - captured_adv["off"][0]
+        assert abs(float(adv_diff[0]) - 0.08) < 1e-5, (
+            f"Expected +0.08 zero-sum actor advantage on open-win lane 0, got {adv_diff}"
+        )
+        assert np.allclose(adv_diff[1:], 0.0, atol=1e-6), (
+            f"Expected 0.0 on non-open-win lanes: {adv_diff}"
+        )
     finally:
         tr_off.close()
         tr_on.close()

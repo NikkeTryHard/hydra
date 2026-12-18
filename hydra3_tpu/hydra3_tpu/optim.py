@@ -751,9 +751,18 @@ def scheduled_lr(
         g0 = max(1, int(warmup))
         ratio = (float(g0) / float(max(int(step), g0))) ** float(power)
         return max(base_lr * mr, base_lr * ratio)
+    if schedule_mode == "wsd":
+        # Warmup-Stable-Decay (arXiv:2602.06797): hold peak LR through 82%, then decay to min_ratio.
+        eff_span = max(1, int(total) - int(warmup))
+        decay_start = int(warmup) + round(0.82 * float(eff_span))
+        if int(step) <= decay_start:
+            return base_lr
+        decay_len = max(1, int(total) - decay_start)
+        tau_d = min(1.0, float(int(step) - decay_start) / float(decay_len))
+        return base_lr * (mr + (1.0 - mr) * 0.5 * (1.0 + math.cos(math.pi * tau_d)))
     if schedule_mode != "cosine":
         raise ValueError(
-            f"Unknown schedule_mode {schedule_mode!r}; expected 'cosine' or 'powerlaw'"
+            f"Unknown schedule_mode {schedule_mode!r}; expected 'cosine', 'powerlaw', or 'wsd'"
         )
     tau = min(1.0, float(max(0, step - warmup)) / float(max(1, total - warmup)))
     return base_lr * (mr + (1.0 - mr) * 0.5 * (1.0 + math.cos(math.pi * tau)))
@@ -777,9 +786,13 @@ def scheduled_kl_unif(
         ke = max(0.0, float(kl_end))
         ratio = (float(g0) / float(max(int(step), g0))) ** float(power)
         return max(ke, ks * ratio)
+    if schedule_mode == "wsd":
+        tau_e = min(1.0, float(max(0, step - 1)) / float(max(1, total - 1)))
+        cos_e = 0.5 * (1.0 + math.cos(math.pi * tau_e))
+        return kl_end + (kl_start - kl_end) * cos_e
     if schedule_mode != "cosine":
         raise ValueError(
-            f"Unknown schedule_mode {schedule_mode!r}; expected 'cosine' or 'powerlaw'"
+            f"Unknown schedule_mode {schedule_mode!r}; expected 'cosine', 'powerlaw', or 'wsd'"
         )
     tau_e = min(1.0, float(max(0, step - 1)) / float(max(1, total - 1)))
     cos_e = 0.5 * (1.0 + math.cos(math.pi * tau_e))

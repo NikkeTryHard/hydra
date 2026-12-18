@@ -180,8 +180,21 @@ def compute_gate2_metrics(
     cdf_t = np.cumsum(hist_t / max(float(np.sum(hist_t)), 1.0))
     opp_shanten_emd = float(np.sum(np.abs(cdf_s - cdf_t)))
 
-    p_flat = np.clip(np.asarray(wait_probs_3x35[:, :, :34], dtype=np.float64).reshape(-1), 0.0, 1.0)
-    y_flat = (np.asarray(b2_wait_mask_3x34, dtype=np.float64).reshape(-1) > 0.5).astype(np.float64)
+    # P1-11 FIX: evaluate ECE on top-1 predicted wait probability vs whether that face is an actual wait
+    # (avoids irreducible single-label softmax vs multi-hot sum~2.2 calibration bias).
+    wp_34 = np.clip(np.asarray(wait_probs_3x35[:, :, :34], dtype=np.float64), 0.0, 1.0)
+    p_tenpai = np.clip(1.0 - np.asarray(wait_probs_3x35[:, :, 34], dtype=np.float64), 0.0, 1.0)
+    top_f = np.argmax(wp_34, axis=-1)
+    b_ar = np.arange(wp_34.shape[0])[:, None]
+    z_ar = np.arange(wp_34.shape[1])[None, :]
+    p_flat = np.concatenate([wp_34[b_ar, z_ar, top_f].reshape(-1), p_tenpai.reshape(-1)])
+    y_hit = (np.asarray(b2_wait_mask_3x34, dtype=np.float64)[b_ar, z_ar, top_f] > 0.5).astype(
+        np.float64
+    )
+    y_tenpai = (np.sum(np.asarray(b2_wait_mask_3x34, dtype=np.float64) > 0.5, axis=-1) > 0).astype(
+        np.float64
+    )
+    y_flat = np.concatenate([y_hit.reshape(-1), y_tenpai.reshape(-1)])
     edges = np.linspace(0.0, 1.0, ece_bins + 1)
     ece, n_tot = 0.0, max(len(p_flat), 1)
     for bi in range(ece_bins):
@@ -342,6 +355,8 @@ def _make_rollout_and_eval_fns(
         rng_key: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
+        b_sz = tok_bf.shape[0]
+        enc_ops = {**kernel_ops, "use_tiled_enc_sb": False}
         out_tgt = forward_model(
             target_actor_params,
             actor_cfg,
@@ -353,7 +368,7 @@ def _make_rollout_and_eval_fns(
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=False,
-            kernel_ops=kernel_ops,
+            kernel_ops=enc_ops,
         )
         out_beh = forward_model(
             behavior_actor_params,
@@ -366,9 +381,12 @@ def _make_rollout_and_eval_fns(
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
-            kernel_ops=kernel_ops,
+            kernel_ops=enc_ops,
         )
         assert out_beh.action_logits is not None and out_tgt.b2_wait_logits is not None
+        enc_out = out_tgt.encoded
+        if enc_out.shape[1] != 39:
+            enc_out = enc_out[:, :117, :].reshape(-1, 39, enc_out.shape[-1])[:b_sz]
         k_act, k_eps, k_uni = jax.random.split(rng_key, 3)
         ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
             k_act, out_beh.action_logits, None, legal_counts, temperature=rollout_temp
@@ -384,7 +402,7 @@ def _make_rollout_and_eval_fns(
             chosen_local = jnp.where(do_ood, ch_rand, ch_pol)
         else:
             chosen_local = ch_pol
-        return out_tgt.encoded, out_tgt.b2_wait_logits, chosen_local
+        return enc_out, out_tgt.b2_wait_logits, chosen_local
 
     @jax.jit
     def encode_only_fn(
@@ -397,6 +415,8 @@ def _make_rollout_and_eval_fns(
         rng_key: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
+        b_sz = tok_bf.shape[0]
+        enc_ops = {**kernel_ops, "use_tiled_enc_sb": False}
         out_tgt = forward_model(
             target_actor_params,
             actor_cfg,
@@ -408,13 +428,16 @@ def _make_rollout_and_eval_fns(
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=False,
-            kernel_ops=kernel_ops,
+            kernel_ops=enc_ops,
         )
         assert out_tgt.action_logits is not None and out_tgt.b2_wait_logits is not None
+        enc_out = out_tgt.encoded
+        if enc_out.shape[1] != 39:
+            enc_out = enc_out[:, :117, :].reshape(-1, 39, enc_out.shape[-1])[:b_sz]
         ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
             rng_key, out_tgt.action_logits, None, legal_counts, temperature=rollout_temp
         )
-        return out_tgt.encoded, out_tgt.b2_wait_logits, ch_pol
+        return enc_out, out_tgt.b2_wait_logits, ch_pol
 
     @jax.jit
     def train_step_jit(
@@ -609,7 +632,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         riichi_loss_weight=float(args.riichi_loss_weight),
     )
     tpu_cfg = detect_tpu_kernel_config(backend=args.kernel_backend)
-    kernel_ops = make_kernel_ops(tpu_cfg, actor_cfg)
+    _, kernel_ops = make_kernel_ops(tpu_cfg.backend)
     target_actor = load_safetensors_params(args.actor_ckpt, actor_cfg, strict=True)
 
     league_actors: list[ParamsDict] = [target_actor]
@@ -689,16 +712,46 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     with ThreadPoolExecutor(max_workers=2) as pool_exec:
+        # P1-11 FIX: staggered burn-in & fixed stationary validation bank so best_nll never drifts on turn depth
+        for _bi in range(24):
+            _, rng_key, val_cursor = _collect_mega_batch(
+                val_pool,
+                val_views,
+                num_cohorts=1,
+                ticks_per_step=1,
+                step_fn=enc_only_fn,
+                target_actor_params=target_actor,
+                behavior_actor_params=None,
+                executor=pool_exec,
+                pending=pending_val,
+                rng_key=rng_key,
+                cohort_cursor=val_cursor,
+            )
+        val_bank, rng_key, val_cursor = _collect_mega_batch(
+            val_pool,
+            val_views,
+            num_cohorts=1,
+            ticks_per_step=val_ticks,
+            step_fn=enc_only_fn,
+            target_actor_params=target_actor,
+            behavior_actor_params=None,
+            executor=pool_exec,
+            pending=pending_val,
+            rng_key=rng_key,
+            cohort_cursor=val_cursor,
+        )
         for step in range(1, total_steps + 1):
             beh_actor = league_actors[(step - 1) % len(league_actors)]
+            # P2-13 FIX: skip redundant second Actor forward pass when beh_actor is target_actor (~50% faster!)
+            same_actor = (beh_actor is target_actor) and (float(args.ood_eps) <= 0.0)
             batch, rng_key, cohort_cursor = _collect_mega_batch(
                 train_pool,
                 train_views,
                 num_cohorts=num_cohorts,
                 ticks_per_step=ticks_per_step,
-                step_fn=enc_act_fn,
+                step_fn=enc_only_fn if same_actor else enc_act_fn,
                 target_actor_params=target_actor,
-                behavior_actor_params=beh_actor,
+                behavior_actor_params=None if same_actor else beh_actor,
                 executor=pool_exec,
                 pending=pending_train,
                 rng_key=rng_key,
@@ -742,19 +795,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     **aux_h,
                 }
                 if do_val:
-                    v_batch, rng_key, val_cursor = _collect_mega_batch(
-                        val_pool,
-                        val_views,
-                        num_cohorts=1,
-                        ticks_per_step=val_ticks,
-                        step_fn=enc_only_fn,
-                        target_actor_params=target_actor,
-                        behavior_actor_params=None,
-                        executor=pool_exec,
-                        pending=pending_val,
-                        rng_key=rng_key,
-                        cohort_cursor=val_cursor,
-                    )
+                    v_batch = val_bank
                     rng_key, k_val = jax.random.split(rng_key)
                     s_w, w_p, b2_m, o_rii, o_mc, val_nll = val_probe_jit(
                         state.ema_params,

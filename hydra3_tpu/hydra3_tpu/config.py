@@ -396,7 +396,7 @@ class V72RlConfig:
     fork_asi_ppi: bool = False
     fork_asi_cand_cap: int = 1024
     fork_asi_unif_frac: float = 0.25
-    schedule_mode: str = "cosine"  # "cosine" or "powerlaw"
+    schedule_mode: str = "cosine"  # "cosine", "powerlaw", or "wsd"
     lr_power: float = 0.5
     kl_unif_power: float = 0.3
     adv_spread_filter_q: float = (
@@ -415,6 +415,10 @@ class V72RlConfig:
 
     # Phase 4C Online K=1 On-Policy Distillation (OPD) — 0 overhead when opd_mode == "off"
     opd_mode: str = "off"  # "off", "1ply", or "hybrid_4ply"
+    allow_biased_1ply_opd: bool = (
+        False  # P0-07: opt-in guard for biased 1ply OPD (tests/debug only)
+    )
+    opd_ts_override_fkl: bool = True  # Optional TS-OPD override Forward-KL knob
     opd_lambda: float = 0.70  # Hard-turn blend: (1-lam)*DR-PPO + lam*w_surp*(0.85 SRKL + 0.15 SKL)
     opd_tau: float = 0.10  # Dual-KL God Equation tau_opd
     opd_beta_eq: float = 0.02  # Dual-KL equilibrium anchor beta_eq

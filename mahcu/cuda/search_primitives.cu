@@ -55,6 +55,7 @@ struct EnablePerSeatArgs {
 struct InjectArgs {
     BeliefWorldInjectViews v{};
     bool use_red_fives = true;
+    bool enable_kan_dora = true;
     bool enable_ura_dora = true;
     bool enable_single_double_yakuman = false;
     bool enable_kokushi_ankan_chankan = true;
@@ -899,10 +900,11 @@ __global__ void __launch_bounds__(
 
 #pragma unroll 1
     for (int pass = 0; pass < 5; ++pass) {
-        const int seat = (pass < kPlayers) ? ((hero + pass) & 3) : left_p;
+        const int seat = (pass < kPlayers) ? ((hero + pass) & 3) : (kan_decl ? last_p : left_p);
         bool do_eval = false;
         bool is_ron = true;
         int win_tile = tgt;
+        int extra_kan_doras = 0;
         u32 opp_c = 0U;
         const bool seat_rii = (seat >= 0 && seat < kPlayers)
             ? (((flags0 >> static_cast<u32>(seat)) & 1U) != 0U)
@@ -915,8 +917,10 @@ __global__ void __launch_bounds__(
                 do_eval = (win_tile >= 0 && win_tile < kTileTypesWithRed);
             }
         } else if (pass == 4) {
-            // Rebuild cm_h.{has_yaku,fan,fu}[left_p][1] (kWinNextDraw) from THIS world's shuffled
-            // deck and ura-dora using the single shared yaku_evaluate call site (STACK: 0).
+            // Rebuild cm_h.{has_yaku,fan,fu}[seat][1] (kWinNextDraw) from THIS world's shuffled
+            // deck and ura-dora using the single shared yaku_evaluate call site (STACK: 0):
+            //   - ordinary discard (!kan_decl): left_p's next live-wall draw
+            //   - Chankan window (kan_decl):    last_p's dead-wall Rinshan draw + post-pass dora
             if (has_tgt && !kan_decl && !post_ron && left_p >= 0 && next_ix_c >= last_ix_c) {
                 const u8* const dk_l = batch.deck + static_cast<std::size_t>(k) * fast::kDeckStride;
                 const int dealer_l = static_cast<int>((flags1 >> 10U) & 3U);
@@ -940,6 +944,32 @@ __global__ void __launch_bounds__(
                         is_ron = false;
                         win_tile = next_tile;
                         do_eval = true;
+                    }
+                }
+            } else if (
+                has_tgt && kan_decl && !post_ron && last_p >= 0 && last_p < kPlayers &&
+                total_kans < kMaxKansPerRound
+            ) {
+                const u8* const dk_l = batch.deck + static_cast<std::size_t>(k) * fast::kDeckStride;
+                const int rin_tile = static_cast<int>(dk_l[kRinshanIndex + total_kans]);
+                const int rin_type =
+                    (rin_tile >= 0 && rin_tile < kTileTypesWithRed) ? to_tile_type(rin_tile) : -1;
+                if (rin_type >= 0) {
+                    const u32 cw_lo =
+                        batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kCanWinLo0 + last_p)];
+                    const u32 cw_hi = (hi_word >> static_cast<u32>(last_p * 2)) & 3U;
+                    const bool rin_cw = (rin_type < 32)
+                        ? (((cw_lo >> static_cast<u32>(rin_type)) & 1U) != 0U)
+                        : (((cw_hi >> static_cast<u32>(rin_type - 32)) & 1U) != 0U);
+                    if (rin_cw) {
+                        is_ron = false;
+                        win_tile = rin_tile;
+                        do_eval = true;
+                        if (args.enable_kan_dora) {
+                            const int n_kd = static_cast<int>((rp_c >> 24U) & 7U);
+                            extra_kan_doras =
+                                ((n_kd < total_kans) ? 1 : 0) + (is_ankan_chankan ? 1 : 0);
+                        }
                     }
                 }
             }
@@ -1037,6 +1067,28 @@ __global__ void __launch_bounds__(
                     }
                 }
             }
+            if (extra_kan_doras > 0) {
+                const u8* const dk_d = batch.deck + static_cast<std::size_t>(k) * fast::kDeckStride;
+                const int n_kd = static_cast<int>((rp_c >> 24U) & 7U);
+                for (int step = 1; step <= extra_kan_doras; ++step) {
+                    const int dk = n_kd + step;
+                    if (dk < kMaxDoraIndicators) {
+                        const int kdix = kFirstDoraIndicatorIndex - 2 * dk;
+                        if (kdix >= 1 && kdix < kPhysicalTiles) {
+                            const int kind = static_cast<int>(dk_d[kdix]);
+                            if (kind >= 0 && kind < kTileTypesWithRed) {
+                                dora[dora_of_indicator(to_tile_type(kind))] += 1;
+                            }
+                            if (seat_rii && args.enable_ura_dora) {
+                                const int kura = static_cast<int>(dk_d[kdix - 1]);
+                                if (kura >= 0 && kura < kTileTypesWithRed) {
+                                    dora[dora_of_indicator(to_tile_type(kura))] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             const u32 hm = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandM0 + seat)];
             const u32 hp = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandP0 + seat)];
             const u32 hs = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHandS0 + seat)];
@@ -1114,7 +1166,10 @@ __global__ void __launch_bounds__(
     const u32 f1 = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kFlags1)];
     const u32 hi_word = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kHiMasksAndYaku)];
     const int dealer = static_cast<int>((f1 >> 10U) & 3U);
-    const bool is_haitei = ((f1 >> 30U) & 1U) != 0U;
+    const u32 rp_di = batch.hot[fast::aosoa_idx(k, fast::kHotWords, fast::kRoundPack)];
+    const int next_ix_di = static_cast<int>(static_cast<i8>(rp_di & 0xFFU));
+    const int last_ix_di = static_cast<int>(static_cast<i8>((rp_di >> 8U) & 0xFFU));
+    const bool is_haitei = (((f1 >> 30U) & 1U) != 0U) || (next_ix_di < last_ix_di);
     const int prev_wind = static_cast<int>(cm.round) / kPlayers;
 
     // Build omote (slot 0) and omote+ura (slot 1) dora tables in shared memory.
@@ -1265,7 +1320,8 @@ __global__ void __launch_bounds__(
         const bool r1 = (opp_ron_mask1 & bit) != 0ULL;
         const bool r2 = (opp_ron_mask2 & bit) != 0ULL;
         const int n_win = (r0 ? 1 : 0) + (r1 ? 1 : 0) + (r2 ? 1 : 0);
-        if (n_win >= 3 && args.enable_special_abortive_draw && args.enable_triple_ron_abort) {
+        if (n_win >= 3 && args.allow_double_ron && args.enable_special_abortive_draw &&
+            args.enable_triple_ron_abort) {
             // Sanchahou (triple-ron abortive draw): scores unchanged, dealer repeats (non-terminal).
             ends_out = false;
             tu_out = di_rank_payoff(di_compute_rank_s4(base_sc, iw_pack, hero), args);
@@ -1870,6 +1926,7 @@ void launch_inject_belief_worlds(
         tables,
         {views,
          rules.use_red_fives,
+         rules.enable_kan_dora,
          rules.enable_ura_dora,
          rules.enable_single_double_yakuman,
          rules.enable_kokushi_ankan_chankan,

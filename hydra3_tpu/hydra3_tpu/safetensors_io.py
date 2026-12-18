@@ -273,6 +273,7 @@ def _expand_legacy_stem_w(
     expected_shape: tuple[int, ...],
     *,
     is_priv_qcritic: bool,
+    ckpt_is_actor: bool = False,
 ) -> np.ndarray | None:
     """Zero-init expand legacy stem.w (v4 [W,96]/[W,104] & v5 [W,112]/[W,128] -> [W,128]/[W,144])."""
     if arr.ndim != 2 or len(expected_shape) != 2 or arr.shape[0] != expected_shape[0]:
@@ -289,7 +290,7 @@ def _expand_legacy_stem_w(
             out[:, :LEGACY_PUBLIC_WIRE_WIDTH] = arr
             return out
         return None
-    if is_priv_qcritic and d_tgt == PRIV_WIRE_WIDTH:
+    if is_priv_qcritic and (not ckpt_is_actor) and d_tgt == PRIV_WIRE_WIDTH:
         if d_ckpt == LEGACY_V5_PRIV_WIRE_WIDTH:
             out = np.zeros(expected_shape, dtype=np.float32)
             out[:, :LEGACY_V5_PUBLIC_WIRE_WIDTH] = arr[:, :LEGACY_V5_PUBLIC_WIRE_WIDTH]
@@ -395,6 +396,7 @@ def load_safetensors_params(
 ) -> ParamsDict:
     """Load F32 CUDA safetensors checkpoint into a JAX FP32 master parameter dict."""
     raw = st_load_numpy(str(path))
+    ckpt_is_actor = "belief.w_b1_seat" in raw
     specs = expected_param_specs(cfg)
     missing = [k for k in specs if k not in raw]
     extra = [k for k in raw if k not in specs]
@@ -426,7 +428,12 @@ def load_safetensors_params(
             raise ValueError(f"Dtype mismatch for {key}: got {arr.dtype}, expected float32")
         if tuple(arr.shape) != expected_shape:
             expanded = (
-                _expand_legacy_stem_w(arr, expected_shape, is_priv_qcritic=cfg.is_priv_qcritic)
+                _expand_legacy_stem_w(
+                    arr,
+                    expected_shape,
+                    is_priv_qcritic=cfg.is_priv_qcritic,
+                    ckpt_is_actor=ckpt_is_actor,
+                )
                 if key == "stem.w"
                 else None
             )
@@ -656,6 +663,9 @@ def load_opt_state_safetensors(
     from .optim import OptState, init_opt_state
 
     raw = st_load_numpy(str(path))
+    ckpt_is_actor = ("belief.w_b1_seat" in raw) or any(
+        f"{pref}.belief.w_b1_seat" in raw for pref in ("muon_m", "adam_m", "adam_v")
+    )
     template = init_opt_state(params, cfg, use_muon=use_muon)
     if "__opt__.step" in raw:
         step_val = int(np.asarray(raw["__opt__.step"]).reshape(-1)[0])
@@ -687,6 +697,7 @@ def load_opt_state_safetensors(
                         arr,
                         tuple(int(d) for d in v_tmpl.shape),
                         is_priv_qcritic=cfg.is_priv_qcritic,
+                        ckpt_is_actor=ckpt_is_actor,
                     )
                     if k == "stem.w"
                     else None

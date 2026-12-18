@@ -55,6 +55,7 @@ from hydra3_tpu.config import (
     V72ModelConfig,
     V72RlConfig,
     detect_tpu_kernel_config,
+    payoff_vector,
 )
 from hydra3_tpu.eval_tpu import evaluate_h2h_tpu
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
@@ -1039,7 +1040,7 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--fork-asi-cand-cap", type=int, default=1024)
     p.add_argument("--fork-asi-unif-frac", type=float, default=0.25)
-    p.add_argument("--schedule-mode", default="cosine", choices=("cosine", "powerlaw"))
+    p.add_argument("--schedule-mode", default="cosine", choices=("cosine", "powerlaw", "wsd"))
     p.add_argument("--lr-power", type=float, default=0.5)
     p.add_argument("--kl-unif-power", type=float, default=0.3)
     p.add_argument("--adv-spread-filter-q", type=float, default=0.0)
@@ -1051,6 +1052,12 @@ def parse_args() -> argparse.Namespace:
         default="off",
         choices=("off", "1ply", "hybrid_4ply"),
         help="Phase-4C online K=1 OPD mode (off | 1ply | hybrid_4ply)",
+    )
+    p.add_argument(
+        "--allow-biased-1ply-opd",
+        action="store_true",
+        default=False,
+        help="P0-07: opt-in override allowing biased --opd-mode 1ply strictly for unit tests/debugging",
     )
     p.add_argument("--opd-lambda", type=float, default=0.70)
     p.add_argument("--opd-tau", type=float, default=0.10)
@@ -1107,6 +1114,18 @@ def parse_args() -> argparse.Namespace:
         raise ValueError(
             "--adv-spread-filter-q > 0 violates Strategy Fusion (Theorem G6/CF1): "
             "hidden-world Q-spread filtering biases the public-state policy gradient and is disabled."
+        )
+    if str(args.opd_mode).strip().lower() == "1ply" and not args.allow_biased_1ply_opd:
+        raise ValueError(
+            "--opd-mode 1ply has provable Clairvoyance / Strategy-Fusion bias (P0-07); "
+            "use --opd-mode hybrid_4ply or pass --allow-biased-1ply-opd strictly for unit "
+            "tests/debugging."
+        )
+    if args.utility_mode != "tenhou" and abs(float(args.lambda_4th) - 8.5) > 1.0e-6:
+        raise ValueError(
+            f"--lambda-4th={args.lambda_4th} has no effect when "
+            f"--utility-mode={args.utility_mode!r} (P1-01); pass --utility-mode tenhou to "
+            "customize the 4th-place penalty or keep default --lambda-4th 8.5."
         )
     if args.wave9_vr_pack:
         args.aivat_in_rl = True
@@ -1453,6 +1472,7 @@ def main() -> None:
     resumed_trainer_state: dict[str, Any] | None = None
     resumed_tv_npz: Path | None = None
     resumed_eval_ref_path: Path | None = None
+    resumed_eval_ref_label: str = ""
     resumed_league_paths: list[str] = []
     resumed_league_slot_pl_sum: list[float] = []
     resumed_league_slot_eff_n: list[float] = []
@@ -1483,6 +1503,7 @@ def main() -> None:
         resumed_verified_paths = verified_paths
         if ts_d:
             best_s1_pl120 = float(ts_d.get("best_s1_pl120", best_s1_pl120))
+            resumed_eval_ref_label = str(ts_d.get("eval_ref_label", "") or "").strip()
             resumed_trainer_state = ts_d.get("trainer_state")
             resumed_league_paths = list(ts_d.get("league_ckpt_paths", []))
             resumed_league_slot_pl_sum = [float(x) for x in ts_d.get("league_slot_pl_sum", [])]
@@ -1649,6 +1670,7 @@ def main() -> None:
         aivat_ema_beta=args.aivat_ema_beta,
         fork_per_seat_draw_queues=args.fork_per_seat_draw_queues,
         opd_mode=str(args.opd_mode),
+        allow_biased_1ply_opd=bool(args.allow_biased_1ply_opd),
         opd_lambda=float(args.opd_lambda),
         opd_tau=float(args.opd_tau),
         opd_beta_eq=float(args.opd_beta_eq),
@@ -1663,8 +1685,11 @@ def main() -> None:
         bnet_ckpt=str(args.bnet_ckpt),
     )
     resolved_opt = resolve_opt_mode(rl_cfg)
+    resolved_u4 = payoff_vector(rl_cfg.utility_mode, rl_cfg.lambda_4th)
+    u4_str = "[" + ", ".join(f"{float(x):+.4f}" for x in resolved_u4) + "]"
     print(
         f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "
+        f"utility={rl_cfg.utility_mode}(u4={u4_str}) "
         f"cautious={rl_cfg.cautious_adam_mask}/{rl_cfg.cautious_wd} beta2={rl_cfg.adam_beta2} "
         f"bf16_ns={rl_cfg.muon_bf16_ns} hyperball={rl_cfg.enable_hyperball} "
         f"fwd_kl={rl_cfg.kl_ema_forward} crn_group={rl_cfg.crn_group} "
@@ -1782,7 +1807,9 @@ def main() -> None:
         save_safetensors_numpy(eval_ref_root_path, params_to_numpy_f32(ap), metadata=eval_ref_meta)
     eval_ref_label = args.eval_ref_label.strip()
     if not eval_ref_label:
-        if eval_ref_is_gen0_random:
+        if (not args.eval_ref_ckpt) and resumed_eval_ref_label:
+            eval_ref_label = resumed_eval_ref_label
+        elif eval_ref_is_gen0_random:
             eval_ref_label = "gen0_ref_h2h"
         elif args.eval_ref_ckpt or (from_scratch and resumed_eval_ref_path is not None):
             eval_ref_label = "champ_h2h"
@@ -1811,12 +1838,13 @@ def main() -> None:
         if float(args.league_anchor_weight) >= 0.0
         else (0.65 if n_pinned_anchors >= 2 else 0.35)
     )
+    eff_league_max_pool = max(int(args.league_max_pool), n_pinned_anchors + 1)
     if league_enabled and resumed_league_paths:
         resume_iter = (
             resumed_league_paths[n_pinned_anchors:] if pin_init_anchor else resumed_league_paths
         )
         for lp_str in resume_iter:
-            if not lp_str or len(league_pool) >= args.league_max_pool:
+            if not lp_str or len(league_pool) >= eff_league_max_pool:
                 continue
             lp_raw = Path(lp_str)
             lp_key = f"league/{lp_raw.name}"
@@ -2125,6 +2153,7 @@ def main() -> None:
             "gen": int(cur_gen),
             "total_decisions": int(total_decs),
             "best_s1_pl120": float(best_s1_pl120),
+            "eval_ref_label": str(eval_ref_label),
             "from_scratch": bool(from_scratch),
             "jax_rng_key_u32": rng_u32,
             "league_ckpt_paths": list(league_ckpt_paths),
@@ -2310,7 +2339,7 @@ def main() -> None:
                 league_slot_pl_sum.append(0.0)
                 league_slot_eff_n.append(0.0)
                 league_slot_games.append(0)
-                if len(league_pool) > max(args.league_max_pool, n_pinned_anchors + 1):
+                if len(league_pool) > eff_league_max_pool:
                     # Keep all pinned external/style anchors 0..n_pinned_anchors-1; evict oldest snap
                     evict_idx = n_pinned_anchors if pin_init_anchor else 0
                     league_pool.pop(evict_idx)
