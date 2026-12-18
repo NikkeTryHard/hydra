@@ -330,6 +330,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--log-every", type=int, default=50, help="Metrics log cadence in steps.")
     ap.add_argument("--seed", type=int, default=73000)
     ap.add_argument("--kernel-backend", default="tier2", choices=("xla", "tier15", "tier2"))
+    ap.add_argument(
+        "--profile-xprof-dir",
+        default="",
+        help="Optional XProf trace directory (traces steps 10..28 for TPU SOL audit).",
+    )
     return ap
 
 
@@ -404,7 +409,7 @@ def _make_rollout_and_eval_fns(
             chosen_local = ch_pol
         return enc_out, out_tgt.b2_wait_logits, chosen_local
 
-    @jax.jit
+    @functools.partial(jax.jit, static_argnames=("apply_ood",))
     def encode_only_fn(
         target_actor_params: ParamsDict,
         tok_u16: jax.Array,
@@ -413,6 +418,8 @@ def _make_rollout_and_eval_fns(
         desc_bk: jax.Array,
         legal_counts: jax.Array,
         rng_key: jax.Array,
+        *,
+        apply_ood: bool = False,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
         b_sz = tok_bf.shape[0]
@@ -434,10 +441,24 @@ def _make_rollout_and_eval_fns(
         enc_out = out_tgt.encoded
         if enc_out.shape[1] != 39:
             enc_out = enc_out[:, :117, :].reshape(-1, 39, enc_out.shape[-1])[:b_sz]
-        ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
-            rng_key, out_tgt.action_logits, None, legal_counts, temperature=rollout_temp
-        )
-        return enc_out, out_tgt.b2_wait_logits, ch_pol
+        if apply_ood and ood_eps > 0.0:
+            k_act, k_eps, k_uni = jax.random.split(rng_key, 3)
+            ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
+                k_act, out_tgt.action_logits, None, legal_counts, temperature=rollout_temp
+            )
+            lc = jnp.maximum(legal_counts.astype(jnp.int32), 1)
+            ch_rand = jnp.floor(
+                jax.random.uniform(k_uni, shape=lc.shape, dtype=jnp.float32)
+                * lc.astype(jnp.float32)
+            ).astype(jnp.int32)
+            ch_rand = jnp.minimum(ch_rand, lc - 1)
+            do_ood = jax.random.bernoulli(k_eps, p=float(ood_eps), shape=lc.shape)
+            chosen_local = jnp.where(do_ood, ch_rand, ch_pol)
+        else:
+            chosen_local, _, _, _ = sample_gumbel_actions_dense_bk(
+                rng_key, out_tgt.action_logits, None, legal_counts, temperature=rollout_temp
+            )
+        return enc_out, out_tgt.b2_wait_logits, chosen_local
 
     @jax.jit
     def train_step_jit(
@@ -554,6 +575,7 @@ def _collect_mega_batch(
     pending: list[Future[Any] | None],
     rng_key: jax.Array,
     cohort_cursor: int,
+    apply_ood: bool = False,
 ) -> tuple[
     tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
     jax.Array,
@@ -579,7 +601,14 @@ def _collect_mega_batch(
         rng_key, k_step = jax.random.split(rng_key)
         if behavior_actor_params is None:
             enc, b2w_l, ch_local = step_fn(
-                target_actor_params, tok_u16, ev_u32, ev_len, desc_bk, lc, k_step
+                target_actor_params,
+                tok_u16,
+                ev_u32,
+                ev_len,
+                desc_bk,
+                lc,
+                k_step,
+                apply_ood=apply_ood,
             )
         else:
             enc, b2w_l, ch_local = step_fn(
@@ -711,7 +740,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         flush=True,
     )
 
-    with ThreadPoolExecutor(max_workers=2) as pool_exec:
+    # WorkPool::parallel_for_dynamic is strictly non-reentrant across concurrent callers:
+    # max_workers=1 serializes C++ host steps while still overlapping CPU cohort c with TPU cohort 1-c.
+    xprof_dir = str(getattr(args, "profile_xprof_dir", "") or "").strip()
+    xprof_active = False
+    with ThreadPoolExecutor(max_workers=1) as pool_exec:
         # P1-11 FIX: staggered burn-in & fixed stationary validation bank so best_nll never drifts on turn depth
         for _bi in range(24):
             _, rng_key, val_cursor = _collect_mega_batch(
@@ -741,9 +774,12 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             cohort_cursor=val_cursor,
         )
         for step in range(1, total_steps + 1):
+            if xprof_dir and step == 10 and not xprof_active:
+                jax.profiler.start_trace(xprof_dir)
+                xprof_active = True
             beh_actor = league_actors[(step - 1) % len(league_actors)]
-            # P2-13 FIX: skip redundant second Actor forward pass when beh_actor is target_actor (~50% faster!)
-            same_actor = (beh_actor is target_actor) and (float(args.ood_eps) <= 0.0)
+            # Single-pass Actor encode+act whenever behavior == target (even with ood_eps > 0).
+            same_actor = beh_actor is target_actor
             batch, rng_key, cohort_cursor = _collect_mega_batch(
                 train_pool,
                 train_views,
@@ -756,6 +792,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 pending=pending_train,
                 rng_key=rng_key,
                 cohort_cursor=cohort_cursor,
+                apply_ood=bool(float(args.ood_eps) > 0.0),
             )
             lr_val = cosine_lr_schedule(
                 step,
@@ -875,8 +912,17 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         bnet_nll_per_tile=last_gate2.get("bnet_nll_per_tile"),
                         extra_metadata=meta_extra,
                     )
+            if xprof_active and (step == 28 or step == total_steps or preempt["requested"]):
+                jax.block_until_ready(state.step)
+                jax.profiler.stop_trace()
+                xprof_active = False
             if preempt["requested"]:
                 break
+
+        if xprof_active:
+            jax.block_until_ready(state.step)
+            jax.profiler.stop_trace()
+            xprof_active = False
 
         for fut in pending_train + pending_val:
             if fut is not None:

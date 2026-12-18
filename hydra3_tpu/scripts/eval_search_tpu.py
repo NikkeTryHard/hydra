@@ -1516,7 +1516,15 @@ def evaluate_search_tpu(
         search_pool=adapter,
     )
 
+    xprof_dir = str(cfg.profile_xprof_dir or "").strip()
+    xprof_state = {"tick": 0, "active": False}
+
     def _hero_selector(cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
+        xprof_state["tick"] += 1
+        tick = xprof_state["tick"]
+        if xprof_dir and tick == 12 and not xprof_state["active"]:
+            jax.profiler.start_trace(xprof_dir)
+            xprof_state["active"] = True
         n_hero = int(prep.get("n_hero", 0))
         if isinstance(adapter, NativeBeliefSearchAdapter):
             adapter.active_cohort = int(cohort_idx)
@@ -1531,16 +1539,26 @@ def evaluate_search_tpu(
             lc_hero,
             game_indices=np.arange(int(lc_hero.shape[0]), dtype=np.int32),
         )
+        if xprof_state["active"] and tick == 32:
+            jax.profiler.stop_trace()
+            xprof_state["active"] = False
         return np.asarray(chosen[:n_hero], dtype=np.int32)
 
-    summary = attach_search_telemetry(
-        evaluate_ext_tpu(
+    try:
+        raw_eval = evaluate_ext_tpu(
             ext_cfg,
             pool=pool_obj,
             device=dev,
             hero_params_override=hero_p,
             hero_action_selector=_hero_selector,
-        ),
+        )
+    finally:
+        if xprof_state["active"]:
+            jax.profiler.stop_trace()
+            xprof_state["active"] = False
+
+    summary = attach_search_telemetry(
+        raw_eval,
         cfg,
         coord.telemetry,
     )
