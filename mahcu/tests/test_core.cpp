@@ -1071,9 +1071,9 @@ int main(int argc, char** argv) {
 
         // 11) Stage 2B (wire_version=6, 128-wide public / 144-wide priv) contract checks.
         {
-            check(mahcu::kWireVersionV72 == 6, "Stage2B kWireVersionV72 == 6");
-            check(mahcu::kTokenWidthV72 == 128, "Stage2B kTokenWidthV72 == 128");
-            check(mahcu::kPrivTokenWidthV72 == 144, "Stage2B kPrivTokenWidthV72 == 144");
+            static_assert(mahcu::kWireVersionV72 == 6, "Stage2B kWireVersionV72 == 6");
+            static_assert(mahcu::kTokenWidthV72 == 128, "Stage2B kTokenWidthV72 == 128");
+            static_assert(mahcu::kPrivTokenWidthV72 == 144, "Stage2B kPrivTokenWidthV72 == 144");
 
             const mahcu::RuleConfig rules = mahcu::RuleConfig::tenhou_houou();
             const mahcu::V72EncodeMeta meta{};

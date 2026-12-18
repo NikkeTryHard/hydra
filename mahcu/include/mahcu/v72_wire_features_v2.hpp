@@ -62,7 +62,13 @@ MAHCU_HD inline float v72_clamp_f32(float x, float lo, float hi) noexcept {
     return (x < lo) ? lo : ((x > hi) ? hi : x);
 }
 
-MAHCU_HD inline OfferedWinV72Out compute_v72_offered_win_features(
+#if defined(__CUDACC__)
+#define MAHCU_STAGE2B_INLINE __forceinline__
+#else
+#define MAHCU_STAGE2B_INLINE inline
+#endif
+
+MAHCU_HD MAHCU_STAGE2B_INLINE OfferedWinV72Out compute_v72_offered_win_features(
     const OfferedWinV72In& in,
     const int unseen_face34[34],
     const int hero_full_face34[34]
@@ -229,7 +235,7 @@ MAHCU_HD inline OfferedWinV72Out compute_v72_offered_win_features(
     return out;
 }
 
-MAHCU_HD inline DamaWaitV72Out compute_v72_dama_yaku_for_waits(
+MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
     const Tables& tables,
     const i8 hand37_13[kTileTypesWithRed],
     const u16* melds,

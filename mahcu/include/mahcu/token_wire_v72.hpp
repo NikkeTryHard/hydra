@@ -410,8 +410,9 @@ MAHCU_HD inline int seat_rank_exact(
         if (q == seat) {
             continue;
         }
-        if (score[q] > s_me ||
-            (score[q] == s_me && (init_wind[q] < w_me || (init_wind[q] == w_me && q < seat)))) {
+        const i32 s_q = score[q];
+        const i8 w_q = init_wind[q];
+        if (s_q > s_me || (s_q == s_me && (w_q < w_me || (w_q == w_me && q < seat)))) {
             ++r;
         }
     }
