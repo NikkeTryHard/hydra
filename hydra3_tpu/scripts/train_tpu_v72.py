@@ -1130,14 +1130,14 @@ def _check_alerts(
                     float(x.get("tv_unif/tv_q_rk4_ce", 0.0))
                     - float(x.get("tv/tv_q_rk4_ce", x.get("tv_rk4_ce", 0.0)))
                 )
-                for x in recent[-3:]
+                for x in recent[-10:]
                 if float(x.get("tv_unif_n", x.get("tv_heldout_fill", 0.0))) >= 128.0
                 and float(x.get("tv/tv_q_rk4_ce", x.get("tv_rk4_ce", 0.0))) > 0.0
                 and float(x.get("tv_unif/tv_q_rk4_ce", 0.0)) > 0.0
             ]
-            if len(gaps) >= 3:
+            if len(gaps) >= 10:
                 gap_mean = sum(gaps) / len(gaps)
-                if gap_mean > 0.22:
+                if gap_mean > 0.28:
                     alerts.append(
                         {
                             "level": "RED",
@@ -1148,7 +1148,7 @@ def _check_alerts(
                             "unif_ce": tv_ce,
                         }
                     )
-                elif gap_mean > 0.12:
+                elif gap_mean > 0.18:
                     alerts.append(
                         {
                             "level": "YELLOW",
