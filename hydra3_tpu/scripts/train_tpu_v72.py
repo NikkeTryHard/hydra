@@ -195,6 +195,22 @@ def _should_flush_periodic_bundle(
     return (save_every > 0 and gen % save_every == 0) or gen == target_gens or best_improved
 
 
+def _should_save_soup_snapshot(
+    gen: int,
+    *,
+    soup_save_every: int,
+    soup_start_frac: float,
+    target_gens: int,
+    ran_inline_eval: bool,
+    preempt_requested: bool,
+) -> bool:
+    """Return True when a lightweight actor-only endgame snapshot should be saved for model soup."""
+    if ran_inline_eval or preempt_requested or soup_save_every <= 0 or target_gens <= 0:
+        return False
+    start_gen = max(1, round(float(target_gens) * float(soup_start_frac)))
+    return gen >= start_gen and (gen % soup_save_every == 0 or gen == target_gens)
+
+
 def _needs_preempt_flush(gen: int, *, preempt_requested: bool, last_saved_gen: int) -> bool:
     """Return True when preemption requires flushing a bundle not already flushed at `gen`."""
     return preempt_requested and last_saved_gen != gen
@@ -756,6 +772,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval-seed", type=int, default=81000)
     p.add_argument("--indep-dir-seeds", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--save-every", type=int, default=160)
+    p.add_argument(
+        "--soup-save-every",
+        type=int,
+        default=0,
+        help="Optional endgame actor-only snapshot cadence in gens for model soup (0 disables)",
+    )
+    p.add_argument(
+        "--soup-start-frac",
+        type=float,
+        default=0.75,
+        help="Fraction of --gens at which --soup-save-every begins saving endgame actor snapshots",
+    )
     p.add_argument("--cpu-threads", type=int, default=22)
     p.add_argument("--seed", type=int, default=301000)
     p.add_argument("--scoped-vmem-kib", type=int, default=_DEFAULT_SCOPED_VMEM_KIB)
@@ -870,6 +898,10 @@ def parse_args() -> argparse.Namespace:
     args.cautious_wd = bool(args.cautious_wd) if args.cautious_wd is not None else False
     if int(args.ref_reset_every) < 0:
         raise ValueError(f"--ref-reset-every must be >= 0, got {args.ref_reset_every}")
+    if int(args.soup_save_every) < 0:
+        raise ValueError(f"--soup-save-every must be >= 0, got {args.soup_save_every}")
+    if not (0.0 <= float(args.soup_start_frac) <= 1.0):
+        raise ValueError(f"--soup-start-frac must be in [0, 1], got {args.soup_start_frac}")
     if args.no_muon:
         args.opt_mode = "adamw"
     if args.qboost_4seat:
@@ -2004,12 +2036,13 @@ def main() -> None:
             # P1 #11: Run evaluation BEFORE _flush_checkpoint_bundle so updated best_s1_pl120 is saved!
             # Skip inline eval when preempt_requested so checkpoint flush runs immediately before SIGKILL.
             best_improved = False
-            if _should_run_inline_eval(
+            ran_inline_eval = _should_run_inline_eval(
                 gen,
                 eval_every=args.eval_every,
                 target_gens=args.gens,
                 preempt_requested=preempt_requested,
-            ):
+            )
+            if ran_inline_eval:
                 tag = f"gen{gen:04d}"
                 eval_actor_p = trainer.get_eval_actor(state)
                 a_eval_np = params_to_numpy_f32(eval_actor_p)
@@ -2081,6 +2114,37 @@ def main() -> None:
                             (out_dir / "privq.ema.best.safetensors", q_ema_np, eval_meta_q),
                         ]
                     )
+            elif _should_save_soup_snapshot(
+                gen,
+                soup_save_every=args.soup_save_every,
+                soup_start_frac=args.soup_start_frac,
+                target_gens=args.gens,
+                ran_inline_eval=ran_inline_eval,
+                preempt_requested=preempt_requested,
+            ):
+                tag = f"gen{gen:04d}"
+                soup_actor_p = trainer.get_eval_actor(state)
+                a_soup_np = params_to_numpy_f32(soup_actor_p)
+                soup_meta_a = _build_ckpt_metadata(
+                    git_sha=git_sha,
+                    preset=args.preset,
+                    backend=backend,
+                    is_ema=True,
+                    ema_kind="eval_ema" if rl_cfg.eval_ema_beta > 0.0 else "train_ema",
+                    gen=gen,
+                    total_decisions=total_decs,
+                    opt_mode=resolved_opt,
+                    use_muon=use_muon,
+                    privq_factorization_a=bool(args.privq_factorization_a),
+                    canary_hash=compute_canary_logit_hash(soup_actor_p, actor_cfg),
+                )
+                _submit_async_save(
+                    [(out_dir / f"actor.ema.{tag}.safetensors", a_soup_np, soup_meta_a)]
+                )
+                print(
+                    f"  [SOUP] Queued endgame actor snapshot actor.ema.{tag}.safetensors",
+                    flush=True,
+                )
 
             # Periodic & milestone preemption-proof atomic saves (after eval so best_s1_pl120 is persisted!)
             if _should_flush_periodic_bundle(
