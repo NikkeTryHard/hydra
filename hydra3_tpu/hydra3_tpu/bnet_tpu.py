@@ -29,6 +29,7 @@ import numpy as np
 from jax import lax
 from safetensors.numpy import load_file as st_load_numpy
 
+from .kernels.bnet_s12_block_vmem import bnet_ffn_residual_selremat, bnet_s12_causal_attn
 from .safetensors_io import (
     ParamsDict,
     get_git_sha,
@@ -174,6 +175,20 @@ _BLOCK_PREFIX_MASK_NP: np.ndarray = (
     np.arange(BNET_FACES37, dtype=np.int32)[None, :]
     < np.asarray(BLOCK_STARTS, dtype=np.int32)[:, None]
 )
+
+
+def _build_sb_mean_zone_15x128() -> np.ndarray:
+    """Build exact `{0, 1}` `[15, 128]` matrix extracting 3 game sums + 12 zone rows from `enc_sb`."""
+    mat = np.zeros((15, 128), dtype=np.float32)
+    for g in range(3):
+        base = g * 39
+        mat[g, base : base + 39] = 1.0
+        for z in range(4):
+            mat[3 + g * 4 + z, base + 35 + z] = 1.0
+    return mat
+
+
+_SB_MEAN_ZONE_15X128_NP: np.ndarray = _build_sb_mean_zone_15x128()
 
 
 @dataclass(frozen=True)
@@ -337,6 +352,86 @@ def _rmsnorm_bwd(
 _rmsnorm.defvjp(_rmsnorm_fwd, _rmsnorm_bwd)
 
 
+@partial(jax.custom_vjp, nondiff_argnums=(3,))
+def _rmsnorm_linear_bf16_f32(x: jax.Array, gamma: jax.Array, w: jax.Array, eps: float) -> jax.Array:
+    """Fused RMSNorm + BF16 MXU linear -> f32 recomputing `h_bf` in BWD (zero saved `h_bf` VMEM/HBM)."""
+    xf = _f32(_bf16(x))
+    rstd = lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(eps))
+    h_bf = _bf16(xf * rstd * _f32(gamma))
+    return lax.dot_general(
+        h_bf,
+        _bf16(w),
+        dimension_numbers=(((h_bf.ndim - 1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+
+
+def _rmsnorm_linear_bf16_f32_fwd(
+    x: jax.Array, gamma: jax.Array, w: jax.Array, eps: float
+) -> tuple[
+    jax.Array,
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+]:
+    x_bf = _bf16(x)
+    w_bf = _bf16(w)
+    xf = _f32(x_bf)
+    rstd = lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(eps))
+    h_bf = _bf16(xf * rstd * _f32(gamma))
+    y = lax.dot_general(
+        h_bf,
+        w_bf,
+        dimension_numbers=(((h_bf.ndim - 1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    return y, (
+        x_bf,
+        rstd,
+        gamma,
+        w_bf,
+        jnp.empty((0,), dtype=x.dtype),
+        jnp.empty((0,), dtype=gamma.dtype),
+        jnp.empty((0,), dtype=w.dtype),
+    )
+
+
+def _rmsnorm_linear_bf16_f32_bwd(
+    eps: float,
+    res: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    g_out: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    del eps
+    x_bf, rstd, gamma, w_bf, x_dt, g_dt, w_dt = res
+    g_bf = _bf16(g_out)
+    xf = _f32(x_bf)
+    gf = _f32(gamma)
+    h_bf = _bf16(xf * rstd * gf)
+    dh_f = lax.dot_general(
+        g_bf,
+        w_bf,
+        dimension_numbers=(((g_bf.ndim - 1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    lead_axes = tuple(range(x_bf.ndim - 1))
+    dw = lax.dot_general(
+        g_bf,
+        h_bf,
+        dimension_numbers=((lead_axes, lead_axes), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    u = dh_f * gf
+    dgamma = jnp.sum(dh_f * xf * rstd, axis=lead_axes)
+    dx_f = rstd * (u - xf * (rstd * rstd * jnp.mean(u * xf, axis=-1, keepdims=True)))
+    return dx_f.astype(x_dt.dtype), dgamma.astype(g_dt.dtype), dw.astype(w_dt.dtype)
+
+
+_rmsnorm_linear_bf16_f32.defvjp(_rmsnorm_linear_bf16_f32_fwd, _rmsnorm_linear_bf16_f32_bwd)
+
+
+def _rmsnorm_linear_bf16(x: jax.Array, gamma: jax.Array, w: jax.Array, eps: float) -> jax.Array:
+    """Fused RMSNorm + BF16 MXU linear -> bf16 without saving intermediate `h_bf`."""
+    return _bf16(_rmsnorm_linear_bf16_f32(x, gamma, w, eps))
+
+
 @jax.custom_vjp
 def _swiglu_bf16(gate: jax.Array, up: jax.Array) -> jax.Array:
     """BF16-saved SwiGLU (`silu(gate) * up`) eliminating FP32 `[B, 12, 1536]` VMEM spills."""
@@ -423,120 +518,6 @@ def _masked_softmax_bf16_bwd(
 
 
 _masked_softmax_bf16.defvjp(_masked_softmax_bf16_fwd, _masked_softmax_bf16_bwd)
-
-
-@jax.custom_vjp
-def _attn_qk_bminor_bf16_to_f32(q: jax.Array, k: jax.Array) -> jax.Array:
-    """`B`-minor `[H, Q, D, B] x [H, K, D, B] -> [H, Q, K, B]` f32 with pure BF16 MXU VJP."""
-    scores_hbqk = lax.dot_general(
-        _bf16(q),
-        _bf16(k),
-        dimension_numbers=(((2,), (2,)), ((0, 3), (0, 3))),
-        preferred_element_type=jnp.float32,
-    )
-    return jnp.transpose(scores_hbqk, (0, 2, 3, 1))
-
-
-def _attn_qk_bminor_bf16_to_f32_fwd(
-    q: jax.Array, k: jax.Array
-) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
-    q_bf = _bf16(q)
-    k_bf = _bf16(k)
-    scores_hbqk = lax.dot_general(
-        q_bf,
-        k_bf,
-        dimension_numbers=(((2,), (2,)), ((0, 3), (0, 3))),
-        preferred_element_type=jnp.float32,
-    )
-    return jnp.transpose(scores_hbqk, (0, 2, 3, 1)), (
-        q_bf,
-        k_bf,
-        jnp.empty((0,), dtype=q.dtype),
-        jnp.empty((0,), dtype=k.dtype),
-    )
-
-
-def _attn_qk_bminor_bf16_to_f32_bwd(
-    res: tuple[jax.Array, jax.Array, jax.Array, jax.Array], g_out: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    q_bf, k_bf, q_dt, k_dt = res
-    g_bf = _bf16(g_out)
-    dq_hbqd = lax.dot_general(
-        g_bf,
-        k_bf,
-        dimension_numbers=(((2,), (1,)), ((0, 3), (0, 3))),
-        preferred_element_type=jnp.float32,
-    )
-    dk_hbkd = lax.dot_general(
-        g_bf,
-        q_bf,
-        dimension_numbers=(((1,), (1,)), ((0, 3), (0, 3))),
-        preferred_element_type=jnp.float32,
-    )
-    return (
-        jnp.transpose(dq_hbqd, (0, 2, 3, 1)).astype(q_dt.dtype),
-        jnp.transpose(dk_hbkd, (0, 2, 3, 1)).astype(k_dt.dtype),
-    )
-
-
-_attn_qk_bminor_bf16_to_f32.defvjp(_attn_qk_bminor_bf16_to_f32_fwd, _attn_qk_bminor_bf16_to_f32_bwd)
-
-
-@jax.custom_vjp
-def _attn_pv_bminor_bf16(probs: jax.Array, v: jax.Array) -> jax.Array:
-    """`B`-minor `[H, Q, K, B] x [H, K, D, B] -> [H, Q, D, B]` bf16 with pure BF16 MXU VJP."""
-    out_hbqd = lax.dot_general(
-        _bf16(probs),
-        _bf16(v),
-        dimension_numbers=(((2,), (1,)), ((0, 3), (0, 3))),
-        preferred_element_type=jnp.float32,
-    )
-    return _bf16(jnp.transpose(out_hbqd, (0, 2, 3, 1)))
-
-
-def _attn_pv_bminor_bf16_fwd(
-    probs: jax.Array, v: jax.Array
-) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
-    p_bf = _bf16(probs)
-    v_bf = _bf16(v)
-    out_hbqd = lax.dot_general(
-        p_bf,
-        v_bf,
-        dimension_numbers=(((2,), (1,)), ((0, 3), (0, 3))),
-        preferred_element_type=jnp.float32,
-    )
-    return _bf16(jnp.transpose(out_hbqd, (0, 2, 3, 1))), (
-        p_bf,
-        v_bf,
-        jnp.empty((0,), dtype=probs.dtype),
-        jnp.empty((0,), dtype=v.dtype),
-    )
-
-
-def _attn_pv_bminor_bf16_bwd(
-    res: tuple[jax.Array, jax.Array, jax.Array, jax.Array], g_out: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    p_bf, v_bf, p_dt, v_dt = res
-    g_bf = _bf16(g_out)
-    dp_hbqk = lax.dot_general(
-        g_bf,
-        v_bf,
-        dimension_numbers=(((2,), (2,)), ((0, 3), (0, 3))),
-        preferred_element_type=jnp.float32,
-    )
-    dv_hbkd = lax.dot_general(
-        p_bf,
-        g_bf,
-        dimension_numbers=(((1,), (1,)), ((0, 3), (0, 3))),
-        preferred_element_type=jnp.float32,
-    )
-    return (
-        jnp.transpose(dp_hbqk, (0, 2, 3, 1)).astype(p_dt.dtype),
-        jnp.transpose(dv_hbkd, (0, 2, 3, 1)).astype(v_dt.dtype),
-    )
-
-
-_attn_pv_bminor_bf16.defvjp(_attn_pv_bminor_bf16_fwd, _attn_pv_bminor_bf16_bwd)
 
 
 def expected_bnet_v73_specs(cfg: BNetV73Config) -> dict[str, tuple[int, ...]]:
@@ -629,8 +610,65 @@ def _apply_cond_dropout(
     if (not is_training) or drop_p <= 0.0 or rng_key is None:
         return enc
     keep_p = 1.0 - float(drop_p)
-    mask = jax.random.bernoulli(rng_key, p=keep_p, shape=enc.shape)
+    if keep_p <= 0.0:
+        return jnp.zeros_like(enc)
+    # Use XLA hardware RBG u16 compare (single fused VPU op on TPU vs software threefry while loop).
+    seed_u32 = jax.random.bits(rng_key, shape=(), dtype=jnp.uint32)
+    rbg_key = jax.random.key(seed_u32, impl="rbg")
+    thresh = min(65535, max(1, round(keep_p * 65536.0)))
+    mask = jax.random.bits(rbg_key, shape=enc.shape, dtype=jnp.uint16) < jnp.uint16(thresh)
     return jnp.where(mask, enc * jnp.bfloat16(1.0 / keep_p), jnp.bfloat16(0.0))
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _project_tiles_sb_f32(enc_sb: jax.Array, w_t: jax.Array, batch_b: int) -> jax.Array:
+    """Zero-unpack BF16 MXU tile projection `enc_sb [n_sb, 128, E] @ w_t^T -> [B, 34, C]` f32."""
+    tiles_sb = lax.dot_general(
+        _bf16(enc_sb),
+        _bf16(w_t),
+        dimension_numbers=(((2,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    t_3g = jnp.stack(
+        [tiles_sb[:, 0:34, :], tiles_sb[:, 39:73, :], tiles_sb[:, 78:112, :]], axis=1
+    ).reshape(enc_sb.shape[0] * 3, 34, w_t.shape[0])
+    return t_3g if t_3g.shape[0] == batch_b else t_3g[:batch_b]
+
+
+def _project_tiles_sb_f32_fwd(
+    enc_sb: jax.Array, w_t: jax.Array, batch_b: int
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+    enc_bf = _bf16(enc_sb)
+    out = _project_tiles_sb_f32(enc_bf, w_t, batch_b)
+    return out, (enc_bf, jnp.empty((0,), dtype=w_t.dtype))
+
+
+def _project_tiles_sb_f32_bwd(
+    batch_b: int, res: tuple[jax.Array, jax.Array], g_out: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    enc_bf, w_dt = res
+    n_sb = enc_bf.shape[0]
+    c_dim = g_out.shape[-1]
+    g_bf = _bf16(g_out)
+    pad_b = n_sb * 3 - batch_b
+    if pad_b > 0:
+        g_bf = jnp.concatenate([g_bf, jnp.zeros((pad_b, 34, c_dim), dtype=jnp.bfloat16)], axis=0)
+    g_3g = g_bf.reshape(n_sb, 3, 34, c_dim)
+    z5 = jnp.zeros((n_sb, 5, c_dim), dtype=jnp.bfloat16)
+    z16 = jnp.zeros((n_sb, 16, c_dim), dtype=jnp.bfloat16)
+    g_sb = jnp.concatenate(
+        [g_3g[:, 0, :, :], z5, g_3g[:, 1, :, :], z5, g_3g[:, 2, :, :], z16], axis=1
+    )
+    dw = lax.dot_general(
+        g_sb,
+        enc_bf,
+        dimension_numbers=(((0, 1), (0, 1)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    return jnp.zeros_like(enc_bf), dw.astype(w_dt.dtype)
+
+
+_project_tiles_sb_f32.defvjp(_project_tiles_sb_f32_fwd, _project_tiles_sb_f32_bwd)
 
 
 def _compute_sf_residual(params: ParamsDict, cfg: BNetV73Config, enc_bf16: jax.Array) -> jax.Array:
@@ -645,24 +683,126 @@ def _compute_sf_residual(params: ParamsDict, cfg: BNetV73Config, enc_bf16: jax.A
     return dot * jnp.float32(0.25) + bred37[None, :, :]
 
 
+def _encode_bnet_conditioning(
+    params: ParamsDict,
+    cfg: BNetV73Config,
+    enc_final: jax.Array,
+    batch_b: int,
+    b2_wait_logits: jax.Array | None,
+    rng_key: jax.Array | None,
+    is_training: bool,
+) -> tuple[jax.Array, jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+    """Compute `(cond [B,D], sf_res [B,4,37], wait_cond)` from `[B,39,E]` or 3-game `enc_sb [n_sb,128,E]`."""
+    r_w = cfg.wait_rank
+    is_sb = enc_final.shape[1] == 128
+    if is_sb:
+        n_sb_use = (batch_b + 2) // 3
+        if enc_final.shape[0] < n_sb_use:
+            raise ValueError(
+                f"enc_sb has {enc_final.shape[0]} superblocks, need >= {n_sb_use} for B={batch_b}"
+            )
+        enc_src = enc_final[:n_sb_use]
+        enc_sb = _apply_cond_dropout(enc_src, cfg.cond_dropout, rng_key, is_training)
+        g15 = jnp.asarray(_SB_MEAN_ZONE_15X128_NP, dtype=jnp.bfloat16)
+        mz_15 = lax.dot_general(
+            g15,
+            enc_sb,
+            dimension_numbers=(((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        e_dim = enc_sb.shape[-1]
+        enc_sum = jnp.swapaxes(mz_15[0:3], 0, 1).reshape(n_sb_use * 3, e_dim)
+        enc_mean_bf = _bf16(
+            (enc_sum if n_sb_use * 3 == batch_b else enc_sum[:batch_b]) * jnp.float32(1.0 / 39.0)
+        )
+        zones_all = _bf16(jnp.swapaxes(mz_15[3:15], 0, 1)).reshape(n_sb_use * 3, BNET_ZONES, e_dim)
+        enc_zones = zones_all if n_sb_use * 3 == batch_b else zones_all[:batch_b]
+    else:
+        enc_bf = _apply_cond_dropout(enc_final, cfg.cond_dropout, rng_key, is_training)
+        enc_mean_bf = _bf16(jnp.mean(enc_bf, axis=1, dtype=jnp.float32))
+        enc_zones = enc_bf[:, 35:39, :]
+        enc_sb = enc_bf
+
+    cond = _linear_bf16(enc_mean_bf, params["bnet.enc_proj"])
+    if cfg.enable_seat_face_res:
+        w_tile_all = jnp.concatenate([params["bnet.wait.w_tile"], params["bnet.sf_wt"]], axis=0)
+        t_all = (
+            _project_tiles_sb_f32(enc_sb, w_tile_all, batch_b)
+            if is_sb
+            else _linear_bf16_f32(enc_sb[:, 0:34, :], w_tile_all)
+        )
+        tile_q = t_all[:, :, :r_w]
+        tile_p = t_all[:, :, r_w:][:, _FACE37_TO_TOK34_NP, :]
+        w_zone_all = jnp.concatenate([params["bnet.wait.w_zone"], params["bnet.sf_ws"]], axis=0)
+        z_all = _linear_bf16_f32(enc_zones, w_zone_all)
+        zone_q = z_all[:, 0:3, :r_w]
+        seat_p = z_all[:, :, r_w:]
+        dot = jnp.einsum("bzr,bfr->bzf", seat_p, tile_p)
+        bred37 = _f32(params["bnet.sf_bred"]).reshape(BNET_ZONES, 2)[:, _FACE37_IS_RED_NP]
+        sf_res = dot * jnp.float32(0.25) + bred37[None, :, :]
+    else:
+        tile_q = (
+            _project_tiles_sb_f32(enc_sb, params["bnet.wait.w_tile"], batch_b)
+            if is_sb
+            else _linear_bf16_f32(enc_sb[:, 0:34, :], params["bnet.wait.w_tile"])
+        )
+        zone_q = _linear_bf16_f32(enc_zones[:, 0:3, :], params["bnet.wait.w_zone"])
+        sf_res = jnp.zeros((batch_b, BNET_ZONES, BNET_FACES37), dtype=jnp.float32)
+
+    nt_base = (
+        jnp.einsum("bze,ze->bz", _f32(enc_zones[:, 0:3, :]), _f32(params["bnet.wait.w_not_tenpai"]))
+        + _f32(params["bnet.wait.b_not_tenpai"])[None, :]
+    )
+    b2_term = (
+        jnp.zeros((batch_b, 3, 34), dtype=jnp.float32)
+        if b2_wait_logits is None
+        else lax.stop_gradient(_f32(b2_wait_logits))
+        * _f32(params["bnet.wait.b2_alpha"])[None, :, None]
+    )
+    return cond, sf_res, (tile_q, zone_q, nt_base, b2_term)
+
+
 def _riichi_wait_valid_mask(
     opp_riichi_z: jax.Array, genbutsu_z: jax.Array | None, exhausted: jax.Array | None
 ) -> jax.Array:
     """Return `[B, 35]` bool mask: for Riichi seats, hard-forbids `34` + genbutsu only (P1-10: keep Jigoku Tanki)."""
     del exhausted
     B = opp_riichi_z.shape[0]
-    gb = (
-        jnp.zeros((B, 34), dtype=jnp.bool_)
+    gb_bm = (
+        jnp.zeros((34, B), dtype=jnp.bool_)
         if genbutsu_z is None
-        else jnp.asarray(genbutsu_z, dtype=jnp.bool_)
+        else jnp.transpose(jnp.asarray(genbutsu_z, dtype=jnp.bool_), (1, 0))
     )
-    fb1 = ~gb
-    valid34 = jnp.where(
-        jnp.any(fb1, axis=-1, keepdims=True), fb1, jnp.ones((B, 34), dtype=jnp.bool_)
+    fb1 = ~gb_bm
+    valid34_bm = jnp.where(
+        jnp.any(fb1, axis=0, keepdims=True), fb1, jnp.ones((34, B), dtype=jnp.bool_)
     )
-    riichi_35 = jnp.concatenate([valid34, jnp.zeros((B, 1), dtype=jnp.bool_)], axis=-1)
+    riichi_35_bm = jnp.concatenate([valid34_bm, jnp.zeros((1, B), dtype=jnp.bool_)], axis=0)
+    out_bm = jnp.where(
+        opp_riichi_z[None, :], riichi_35_bm, jnp.ones((BNET_WAIT_CLASSES, B), dtype=jnp.bool_)
+    )
+    return jnp.transpose(out_bm, (1, 0))
+
+
+def _riichi_wait_valid_mask_3_bminor(
+    opp_riichi_bm: jax.Array, genbutsu_mask: jax.Array | None
+) -> jax.Array:
+    """Batched `B`-minor `[3, 35, B]` bool valid mask for all 3 opponent seats (128-lane VPU ops)."""
+    B = opp_riichi_bm.shape[1]
+    gb_bm = (
+        jnp.zeros((3, 34, B), dtype=jnp.bool_)
+        if genbutsu_mask is None
+        else jnp.transpose(jnp.asarray(genbutsu_mask, dtype=jnp.bool_), (1, 2, 0))
+    )
+    fb1 = ~gb_bm
+    valid34_bm = jnp.where(
+        jnp.any(fb1, axis=1, keepdims=True), fb1, jnp.ones((3, 34, B), dtype=jnp.bool_)
+    )
+    riichi_35_bm = jnp.concatenate([valid34_bm, jnp.zeros((3, 1, B), dtype=jnp.bool_)], axis=1)
     return jnp.where(
-        opp_riichi_z[:, None], riichi_35, jnp.ones((B, BNET_WAIT_CLASSES), dtype=jnp.bool_)
+        opp_riichi_bm[:, None, :],
+        riichi_35_bm,
+        jnp.ones((3, BNET_WAIT_CLASSES, B), dtype=jnp.bool_),
     )
 
 
@@ -687,18 +827,15 @@ def _prepare_wait_cond(
     return tile_q, zone_q, nt_base, b2_term
 
 
-def _wait_seat_logits(
+def _wait_seat_raw35(
     params: ParamsDict,
     cfg: BNetV73Config,
     seat_z: int,
     wait_cond: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
     u0: jax.Array | None,
     u1: jax.Array | None,
-    opp_riichi: jax.Array,
-    genbutsu_mask: jax.Array | None,
-    exhausted_mask: jax.Array | None,
     inv_temp: float = 1.0,
-) -> tuple[jax.Array, jax.Array]:
+) -> jax.Array:
     tile_q, zone_q, nt_base, b2_term = wait_cond
     inv_sqrt_r = jnp.float32(1.0 / math.sqrt(float(cfg.wait_rank)))
     prev_emb = _f32(params["bnet.wait.prev_emb"])
@@ -727,10 +864,52 @@ def _wait_seat_logits(
         + _f32(params["bnet.wait.b_face"])[seat_z][None, :]
         + b2_term[:, seat_z, :]
     )
-    raw35 = (jnp.concatenate([face_l, nt], axis=-1) + pair_add) * jnp.float32(inv_temp)
-    gb_z = None if genbutsu_mask is None else genbutsu_mask[:, seat_z, :]
-    valid35 = _riichi_wait_valid_mask(opp_riichi[:, seat_z], gb_z, exhausted_mask)
-    return _masked_log_softmax(raw35, valid35), valid35
+    return (jnp.concatenate([face_l, nt], axis=-1) + pair_add) * jnp.float32(inv_temp)
+
+
+def _wait_seat_logits(
+    params: ParamsDict,
+    cfg: BNetV73Config,
+    seat_z: int,
+    wait_cond: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    u0: jax.Array | None,
+    u1: jax.Array | None,
+    opp_riichi: jax.Array,
+    genbutsu_mask: jax.Array | None,
+    exhausted_mask: jax.Array | None,
+    inv_temp: float = 1.0,
+    valid35_bm_z: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    raw35 = _wait_seat_raw35(params, cfg, seat_z, wait_cond, u0, u1, inv_temp)
+    raw35_bm = jnp.transpose(raw35, (1, 0))
+    if valid35_bm_z is None:
+        gb_z = None if genbutsu_mask is None else genbutsu_mask[:, seat_z, :]
+        valid35_bm = jnp.transpose(
+            _riichi_wait_valid_mask(opp_riichi[:, seat_z], gb_z, exhausted_mask), (1, 0)
+        )
+    else:
+        valid35_bm = valid35_bm_z
+    lp_bm = _masked_log_softmax(raw35_bm, valid35_bm, axis=0)
+    return jnp.transpose(lp_bm, (1, 0)), jnp.transpose(valid35_bm, (1, 0))
+
+
+def _wait_log_probs_from_cond_bminor(
+    params: ParamsDict,
+    cfg: BNetV73Config,
+    wcond: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    u_i: jax.Array,
+    opp_riichi_bm: jax.Array,
+    genbutsu_mask: jax.Array | None,
+    inv_t: float = 1.0,
+) -> tuple[jax.Array, jax.Array]:
+    """Return `B`-minor `(lp35_bm [3, 35, B], valid35_bm [3, 35, B])` with 128-lane VPU reductions."""
+    valid35_bm = _riichi_wait_valid_mask_3_bminor(opp_riichi_bm, genbutsu_mask)
+    r0 = jnp.transpose(_wait_seat_raw35(params, cfg, 0, wcond, None, None, inv_t), (1, 0))
+    r1 = jnp.transpose(_wait_seat_raw35(params, cfg, 1, wcond, u_i[:, 0], None, inv_t), (1, 0))
+    r2 = jnp.transpose(_wait_seat_raw35(params, cfg, 2, wcond, u_i[:, 0], u_i[:, 1], inv_t), (1, 0))
+    raw_bm = jnp.stack([r0, r1, r2], axis=0)
+    lp35_bm = _masked_log_softmax(raw_bm, valid35_bm, axis=1)
+    return lp35_bm, valid35_bm
 
 
 def bnet_v73_wait_log_probs(
@@ -746,25 +925,20 @@ def bnet_v73_wait_log_probs(
     temperature: float = 1.0,
 ) -> tuple[jax.Array, jax.Array]:
     """Teacher-forced Step-0 wait log-probs `[B, 3, 35]` and valid masks `[B, 3, 35]`."""
+    del exhausted_mask
     B = enc_bf16.shape[0]
-    rii = (
-        jnp.zeros((B, 3), dtype=jnp.bool_)
+    rii_bm = (
+        jnp.zeros((3, B), dtype=jnp.bool_)
         if opp_riichi is None
-        else jnp.asarray(opp_riichi, dtype=jnp.bool_)
+        else jnp.transpose(jnp.asarray(opp_riichi, dtype=jnp.bool_), (1, 0))
     )
     u = jnp.clip(jnp.asarray(wait_u, dtype=jnp.int32), 0, BNET_NOT_TENPAI)
     inv_t = 1.0 / max(float(temperature), 1.0e-4)
     wcond = _prepare_wait_cond(params, enc_bf16, b2_wait_logits)
-    lp0, v0 = _wait_seat_logits(
-        params, cfg, 0, wcond, None, None, rii, genbutsu_mask, exhausted_mask, inv_t
+    lp35_bm, valid35_bm = _wait_log_probs_from_cond_bminor(
+        params, cfg, wcond, u, rii_bm, genbutsu_mask, inv_t
     )
-    lp1, v1 = _wait_seat_logits(
-        params, cfg, 1, wcond, u[:, 0], None, rii, genbutsu_mask, exhausted_mask, inv_t
-    )
-    lp2, v2 = _wait_seat_logits(
-        params, cfg, 2, wcond, u[:, 0], u[:, 1], rii, genbutsu_mask, exhausted_mask, inv_t
-    )
-    return jnp.stack([lp0, lp1, lp2], axis=1), jnp.stack([v0, v1, v2], axis=1)
+    return jnp.transpose(lp35_bm, (2, 0, 1)), jnp.transpose(valid35_bm, (2, 0, 1))
 
 
 def _ffn_residual(params: ParamsDict, pre: str, x: jax.Array, eps: float) -> jax.Array:
@@ -778,28 +952,33 @@ def _transformer_parallel(
     params: ParamsDict, cfg: BNetV73Config, cond_bf16: jax.Array, ctx_in_bf16: jax.Array
 ) -> jax.Array:
     B, D, H, HD = cond_bf16.shape[0], cfg.d_model, cfg.n_heads, cfg.head_dim
-    scale = jnp.float32(1.0 / math.sqrt(float(HD)))
-    causal = jnp.tril(jnp.ones((BNET_BLOCKS, BNET_BLOCKS), dtype=jnp.bool_))[None, :, :, None]
-    ctx_p = _linear_bf16(ctx_in_bf16, params["bnet.ctx_proj"])
-    x = _bf16(
-        _f32(cond_bf16)[:, None, :] + _f32(ctx_p) + _f32(_bf16(params["bnet.blk_pos"]))[None, :, :]
+    n_tok = B * BNET_BLOCKS
+    scale = 1.0 / math.sqrt(float(HD))
+    ctx_p = _linear_bf16(ctx_in_bf16.reshape(n_tok, BNET_CTX_DIM), params["bnet.ctx_proj"]).reshape(
+        B, BNET_BLOCKS, D
     )
+    # Keep activations in zero-padding 2D `[B*12, D]` (`1.00x` TPU tiling); 3D reshapes for Pallas cancel.
+    x_2d = _bf16(
+        _f32(cond_bf16)[:, None, :] + _f32(ctx_p) + _f32(_bf16(params["bnet.blk_pos"]))[None, :, :]
+    ).reshape(n_tok, D)
     for l in range(cfg.n_layers):
         pre = f"bnet.l{l}."
-        h = _rmsnorm(x, params[pre + "ln1_g"], cfg.rms_eps)
-        qkv = _linear_bf16(h, params[pre + "wqkv"]).reshape(B, BNET_BLOCKS, 3, H, HD)
-        # Keep B minor-most (`[H, 12, HD, B]` / `[H, 12, 12, B]`) to avoid T(8,128) padding bloat.
-        qkv_bminor = jnp.transpose(qkv, (2, 3, 1, 4, 0))
-        q_b, k_b, v_b = qkv_bminor[0], qkv_bminor[1], qkv_bminor[2]
-        scores = _attn_qk_bminor_bf16_to_f32(q_b, k_b) * scale
-        probs_bf = _masked_softmax_bf16(scores, causal, axis=2)
-        attn_hqdb = _attn_pv_bminor_bf16(probs_bf, v_b)
-        attn = jnp.transpose(attn_hqdb, (3, 1, 0, 2)).reshape(B, BNET_BLOCKS, D)
-        x = _ffn_residual(
-            params, pre, _bf16(_f32(x) + _linear_bf16_f32(attn, params[pre + "wo"])), cfg.rms_eps
+        qkv_2d = _rmsnorm_linear_bf16(
+            x_2d, params[pre + "ln1_g"], params[pre + "wqkv"], cfg.rms_eps
         )
-    xf = _rmsnorm(x, params["bnet.lnf_g"], cfg.rms_eps)
-    return _linear_bf16_f32(xf, params["bnet.wout"]) + _f32(params["bnet.bout"])[None, None, :]
+        ctx_2d = bnet_s12_causal_attn(
+            qkv_2d.reshape(B, BNET_BLOCKS, 3 * D), n_heads=H, scale=scale
+        ).reshape(n_tok, D)
+        x_2d = _bf16(_f32(x_2d) + _linear_bf16_f32(ctx_2d, params[pre + "wo"]))
+        x_2d = bnet_ffn_residual_selremat(
+            x_2d.reshape(B, BNET_BLOCKS, D),
+            params[pre + "ln2_g"],
+            params[pre + "wup"],
+            params[pre + "wdown"],
+            eps=cfg.rms_eps,
+        ).reshape(n_tok, D)
+    out_2d = _rmsnorm_linear_bf16_f32(x_2d, params["bnet.lnf_g"], params["bnet.wout"], cfg.rms_eps)
+    return out_2d.reshape(B, BNET_BLOCKS, 16) + _f32(params["bnet.bout"])[None, None, :]
 
 
 def _transformer_step_kv(
@@ -1241,29 +1420,29 @@ def bnet_v73_log_prob(
     wait_temperature: float = 1.0,
 ) -> BNetLogProbOutput:
     """Compute exact normalized `log q_phi(w, u | enc)` matching `bnet_v73_sample_worlds` 1:1."""
-    enc_bf = lax.stop_gradient(_bf16(enc_final))
+    del exhausted_mask
+    B = world_4x37.shape[0]
     w_i = jnp.asarray(world_4x37, dtype=jnp.int32)
     r_i = jnp.rint(_f32(row_sums)).astype(jnp.int32)
     c_i = jnp.rint(_f32(col_sums)).astype(jnp.int32)
     u_i = jnp.clip(jnp.asarray(wait_u, dtype=jnp.int32), 0, BNET_NOT_TENPAI)
-
-    wait_lp35, _ = bnet_v73_wait_log_probs(
-        params,
-        cfg,
-        enc_bf,
-        u_i,
-        b2_wait_logits=b2_wait_logits,
-        opp_riichi=opp_riichi,
-        genbutsu_mask=genbutsu_mask,
-        exhausted_mask=exhausted_mask,
-        temperature=wait_temperature,
+    rii_bm = (
+        jnp.zeros((3, B), dtype=jnp.bool_)
+        if opp_riichi is None
+        else jnp.transpose(jnp.asarray(opp_riichi, dtype=jnp.bool_), (1, 0))
     )
-    u_oh = jax.nn.one_hot(u_i, BNET_WAIT_CLASSES, dtype=jnp.bool_)
-    lp_wait = jnp.sum(jnp.where(u_oh, wait_lp35, jnp.float32(0.0)), axis=(-2, -1))
 
-    cond = _linear_bf16(_bf16(jnp.mean(enc_bf, axis=1, dtype=jnp.float32)), params["bnet.enc_proj"])
+    cond, sf_res, wcond = _encode_bnet_conditioning(
+        params, cfg, enc_final, B, b2_wait_logits, None, False
+    )
+    inv_wt = 1.0 / max(float(wait_temperature), 1.0e-4)
+    wait_lp35_bm, _ = _wait_log_probs_from_cond_bminor(
+        params, cfg, wcond, u_i, rii_bm, genbutsu_mask, inv_wt
+    )
+    u_oh_bm = jax.nn.one_hot(jnp.transpose(u_i, (1, 0)), BNET_WAIT_CLASSES, axis=1, dtype=jnp.bool_)
+    lp_wait = jnp.sum(jnp.where(u_oh_bm, wait_lp35_bm, jnp.float32(0.0)), axis=(0, 1))
+
     block_logits = _transformer_parallel(params, cfg, cond, _build_teacher_ctx_in(w_i, r_i, u_i))
-    sf_res = _compute_sf_residual(params, cfg, enc_bf)
     inv_t = jnp.float32(1.0 / max(float(temperature), 1.0e-4))
     logits_4x37 = (_block_logits_to_4x37(block_logits) + sf_res) * inv_t
 
@@ -1327,11 +1506,18 @@ def bnet_v73_sample_worlds(
     inv_wt = 1.0 / max(float(wait_temperature), 1.0e-4)
     inv_t = jnp.float32(1.0 / max(float(temperature), 1.0e-4))
 
-    lp0, _ = _wait_seat_logits(params, cfg, 0, wcond, None, None, rii, gb, ex, inv_wt)
+    valid35_bm = _riichi_wait_valid_mask_3_bminor(jnp.transpose(rii, (1, 0)), gb)
+    lp0, _ = _wait_seat_logits(
+        params, cfg, 0, wcond, None, None, rii, gb, ex, inv_wt, valid35_bm_z=valid35_bm[0]
+    )
     u0 = jax.random.categorical(k_w0, lp0, axis=-1).astype(jnp.int32)
-    lp1, _ = _wait_seat_logits(params, cfg, 1, wcond, u0, None, rii, gb, ex, inv_wt)
+    lp1, _ = _wait_seat_logits(
+        params, cfg, 1, wcond, u0, None, rii, gb, ex, inv_wt, valid35_bm_z=valid35_bm[1]
+    )
     u1 = jax.random.categorical(k_w1, lp1, axis=-1).astype(jnp.int32)
-    lp2, _ = _wait_seat_logits(params, cfg, 2, wcond, u0, u1, rii, gb, ex, inv_wt)
+    lp2, _ = _wait_seat_logits(
+        params, cfg, 2, wcond, u0, u1, rii, gb, ex, inv_wt, valid35_bm_z=valid35_bm[2]
+    )
     u2 = jax.random.categorical(k_w2, lp2, axis=-1).astype(jnp.int32)
     wait_u = jnp.stack([u0, u1, u2], axis=-1)
     lp_wait = (
@@ -1453,49 +1639,45 @@ def bnet_v73_loss(
     is_training: bool = True,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Exact copy-conserved tile NLL + `2x` Riichi state upweight + `lambda_wait * L_CE(u_{0:2})`."""
-    B = enc_final.shape[0]
-    enc_bf = _apply_cond_dropout(enc_final, cfg.cond_dropout, rng_key, is_training)
+    del exhausted_mask
+    B = target_counts_4x37.shape[0]
     tgt_i = jnp.rint(_f32(target_counts_4x37)).astype(jnp.int32)
     r_i = jnp.rint(_f32(row_sums)).astype(jnp.int32)
     c_i = jnp.rint(_f32(col_sums)).astype(jnp.int32)
     u_i = jnp.clip(jnp.asarray(wait_targets, dtype=jnp.int32), 0, BNET_NOT_TENPAI)
-    rii = (
-        jnp.zeros((B, 3), dtype=jnp.bool_)
+    rii_bm = (
+        jnp.zeros((3, B), dtype=jnp.bool_)
         if opp_riichi is None
-        else jnp.asarray(opp_riichi, dtype=jnp.bool_)
+        else jnp.transpose(jnp.asarray(opp_riichi, dtype=jnp.bool_), (1, 0))
     )
-    any_rii = jnp.any(rii, axis=-1)
+    any_rii = jnp.any(rii_bm, axis=0)
     state_w = jnp.where(any_rii, jnp.float32(cfg.riichi_loss_weight), jnp.float32(1.0))
 
-    wait_lp35, wait_valid35 = bnet_v73_wait_log_probs(
-        params,
-        cfg,
-        enc_bf,
-        u_i,
-        b2_wait_logits=b2_wait_logits,
-        opp_riichi=rii,
-        genbutsu_mask=genbutsu_mask,
-        exhausted_mask=exhausted_mask,
+    cond, sf_res, wcond = _encode_bnet_conditioning(
+        params, cfg, enc_final, B, b2_wait_logits, rng_key, is_training
     )
-    safe_wlp = jnp.where(wait_valid35, wait_lp35, jnp.float32(0.0))
-    u_oh = jax.nn.one_hot(u_i, BNET_WAIT_CLASSES, dtype=jnp.bool_)
-    u_valid = jnp.any(wait_valid35 & u_oh, axis=-1)
-    u_lp = jnp.sum(jnp.where(u_oh & wait_valid35, safe_wlp, jnp.float32(0.0)), axis=-1)
-    wait_w = state_w[:, None] * u_valid.astype(jnp.float32)
-    loss_wait = -jnp.sum(u_lp * wait_w) / jnp.maximum(jnp.sum(wait_w), jnp.float32(1.0))
+    wait_lp35_bm, wait_valid35_bm = _wait_log_probs_from_cond_bminor(
+        params, cfg, wcond, u_i, rii_bm, genbutsu_mask, 1.0
+    )
+    safe_wlp_bm = jnp.where(wait_valid35_bm, wait_lp35_bm, jnp.float32(0.0))
+    u_bm = jnp.transpose(u_i, (1, 0))
+    u_oh_bm = jax.nn.one_hot(u_bm, BNET_WAIT_CLASSES, axis=1, dtype=jnp.bool_)
+    u_valid_bm = jnp.any(wait_valid35_bm & u_oh_bm, axis=1)
+    u_lp_bm = jnp.sum(jnp.where(u_oh_bm & wait_valid35_bm, safe_wlp_bm, jnp.float32(0.0)), axis=1)
+    wait_w_bm = state_w[None, :] * u_valid_bm.astype(jnp.float32)
+    loss_wait = -jnp.sum(u_lp_bm * wait_w_bm) / jnp.maximum(jnp.sum(wait_w_bm), jnp.float32(1.0))
 
-    pred_u = jnp.argmax(wait_lp35, axis=-1)
-    wait_acc = jnp.sum(((pred_u == u_i) & u_valid).astype(jnp.float32)) / jnp.maximum(
-        jnp.sum(u_valid.astype(jnp.float32)), 1.0
+    pred_u_bm = jnp.argmax(wait_lp35_bm, axis=1)
+    wait_acc = jnp.sum(((pred_u_bm == u_bm) & u_valid_bm).astype(jnp.float32)) / jnp.maximum(
+        jnp.sum(u_valid_bm.astype(jnp.float32)), 1.0
     )
-    rii_u_val = rii & u_valid
-    wait_rii_acc = jnp.sum(((pred_u == u_i) & rii_u_val).astype(jnp.float32)) / jnp.maximum(
-        jnp.sum(rii_u_val.astype(jnp.float32)), 1.0
+    rii_u_val_bm = rii_bm & u_valid_bm
+    wait_rii_acc = jnp.sum(((pred_u_bm == u_bm) & rii_u_val_bm).astype(jnp.float32)) / jnp.maximum(
+        jnp.sum(rii_u_val_bm.astype(jnp.float32)), 1.0
     )
 
-    cond = _linear_bf16(_bf16(jnp.mean(enc_bf, axis=1, dtype=jnp.float32)), params["bnet.enc_proj"])
     block_logits = _transformer_parallel(params, cfg, cond, _build_teacher_ctx_in(tgt_i, r_i, u_i))
-    logits_4x37 = _block_logits_to_4x37(block_logits) + _compute_sf_residual(params, cfg, enc_bf)
+    logits_4x37 = _block_logits_to_4x37(block_logits) + sf_res
     rem_before_4x37 = r_i[:, :, None] - (jnp.cumsum(tgt_i, axis=-1) - tgt_i)
     targ_lp, targ_ok = _face_target_log_probs_70(
         logits_4x37, rem_before_4x37, c_i, tgt_i, None, None

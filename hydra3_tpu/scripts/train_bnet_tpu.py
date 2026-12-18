@@ -310,17 +310,58 @@ def compute_gate2_metrics(
     }
 
 
+_PUB_TILE_COLS: tuple[int, ...] = (28, 34, 40, 96, 97, 98, 12)
+_PUB_ZONE_COLS: tuple[int, ...] = (94, 93)
+
+
+def _make_col_selector_np(k_dim: int, cols: tuple[int, ...]) -> np.ndarray:
+    """Build exact `{0, 1}` `[k_dim, len(cols)]` selector matrix for single-pass BF16 MXU gather."""
+    mat = np.zeros((k_dim, len(cols)), dtype=np.float32)
+    for j, c in enumerate(cols):
+        mat[c, j] = 1.0
+    return mat
+
+
+_PUB_TILE_SEL_128X7_NP: np.ndarray = _make_col_selector_np(128, _PUB_TILE_COLS)
+_PUB_ZONE_SEL_128X2_NP: np.ndarray = _make_col_selector_np(128, _PUB_ZONE_COLS)
+
+
 def extract_bnet_public_masks(
     tok_pub_bf16: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Extract `(opp_riichi [B,3], genbutsu [B,3,34], exhausted [B,34], opp_melds [B,3])` from v7.2 wire."""
-    tok_f = tok_pub_bf16.astype(jnp.float32)
-    opp_riichi = tok_f[:, 35:38, 94] > 0.5
-    gb_base = jnp.stack([tok_f[:, 0:34, 28], tok_f[:, 0:34, 34], tok_f[:, 0:34, 40]], axis=1) > 0.5
-    gb_pass = jnp.swapaxes(tok_f[:, 0:34, 96:99], 1, 2) > 0.5
-    genbutsu = gb_base | gb_pass
-    exhausted = tok_f[:, 0:34, 12] > 0.5
-    opp_melds = jnp.rint(tok_f[:, 35:38, 93] * 4.0).astype(jnp.int32)
+    tok_bf = tok_pub_bf16.astype(jnp.bfloat16)
+    k_dim = int(tok_bf.shape[-1])
+    if k_dim == 128:
+        s_tile_np = _PUB_TILE_SEL_128X7_NP
+        s_zone_np = _PUB_ZONE_SEL_128X2_NP
+    else:
+        s_tile_np = _make_col_selector_np(k_dim, _PUB_TILE_COLS)
+        s_zone_np = _make_col_selector_np(k_dim, _PUB_ZONE_COLS)
+
+    # Select only needed columns via BF16 MXU (avoids 81.8 MB f32 cast + minor-dim=1 T(8,128) bloat)
+    # and run boolean ops in B-minor `[..., B]` layout (cancels transpose inside `bnet_tpu`).
+    sel_t = lax.dot_general(
+        tok_bf[:, 0:34, :],
+        jnp.asarray(s_tile_np, dtype=jnp.bfloat16),
+        dimension_numbers=(((2,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    sel_t_bm = jnp.transpose(sel_t.astype(jnp.bfloat16), (2, 1, 0))
+    t_hi = sel_t_bm > jnp.bfloat16(0.5)
+    gb_bm = t_hi[0:3] | t_hi[3:6]
+    genbutsu = jnp.transpose(gb_bm, (2, 0, 1))
+    exhausted = jnp.transpose(t_hi[6], (1, 0))
+
+    sel_z = lax.dot_general(
+        tok_bf[:, 35:38, :],
+        jnp.asarray(s_zone_np, dtype=jnp.bfloat16),
+        dimension_numbers=(((2,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    sel_z_bm = jnp.transpose(sel_z, (2, 1, 0))
+    opp_riichi = jnp.transpose(sel_z_bm[0] > jnp.float32(0.5), (1, 0))
+    opp_melds = jnp.transpose(jnp.rint(sel_z_bm[1] * jnp.float32(4.0)).astype(jnp.int32), (1, 0))
     return opp_riichi, genbutsu, exhausted, opp_melds
 
 
@@ -548,9 +589,14 @@ PendingAux = tuple[int, int, float, dict[str, jax.Array], float]
 
 
 def _unpack_encoded_b39(enc: jax.Array, b_sz: int) -> jax.Array:
-    """Unpack 3-game tiled `enc_sb [n_sb, 128, W]` into `[b_sz, 39, W]` when `use_tiled_enc_sb` is active."""
+    """Unpack 3-game tiled `enc_sb [n_sb, 128, W]` into `[b_sz, 39, W]` in 1 fused pass."""
     if enc.shape[1] != 39:
-        return enc[:, :117, :].reshape(-1, 39, enc.shape[-1])[:b_sz]
+        n_use = (b_sz + 2) // 3
+        e = enc[:n_use]
+        out = jnp.stack([e[:, 0:39, :], e[:, 39:78, :], e[:, 78:117, :]], axis=1).reshape(
+            n_use * 3, 39, enc.shape[-1]
+        )
+        return out if n_use * 3 == b_sz else out[:b_sz]
     return enc
 
 
@@ -750,7 +796,6 @@ def _make_rollout_and_eval_fns(
         b1_u8 = _concat_ticks(b1s)
         b2_wait_u32 = _concat_ticks(b2ws)
         tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
-        b_sz = tok_bf.shape[0]
         # Run target Actor ONCE at full mega-batch B=eff_batch, skipping EditScorer completely.
         out_tgt = forward_model(
             target_actor_params,
@@ -765,10 +810,11 @@ def _make_rollout_and_eval_fns(
             kernel_ops=kernel_ops,
         )
         assert out_tgt.b2_wait_logits is not None
-        enc_final = _unpack_encoded_b39(out_tgt.encoded, b_sz)
+        # Pass `out_tgt.encoded` directly (`enc_sb [n_sb, 128, W]` or `[B, 39, W]`):
+        # `bnet_v73_loss` consumes 3-game `enc_sb` zero-unpack (eliminates 370 MB HBM unpack).
         return _run_bnet_train_core(
             state,
-            enc_final,
+            out_tgt.encoded,
             out_tgt.b2_wait_logits,
             tok_u16,
             b1_u8,
