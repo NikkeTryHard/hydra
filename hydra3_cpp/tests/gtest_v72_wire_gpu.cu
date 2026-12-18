@@ -191,6 +191,7 @@ TEST(V72WireGpu, BitExactPublicEventsPrivAndB1Conservation) {
     d_tok71.copy_from(h_tok71);
 
     mahcu::cuda_detail::PacketV72Config cfg{kGames, rules, meta};
+    cfg.tables = dev_tables;
     mahcu::cuda_detail::PacketV72PublicViews pviews{
         d_tok71.ptr,
         d_tok72.ptr,
@@ -696,12 +697,13 @@ TEST(V72WireGpu, Batch1OppDoraCol101AndKakanPublicEventOrder) {
         std::memcpy(&out, &bits, sizeof(out));
         return out;
     };
-    const float col116 = bf16_f(gpu_priv[35U * mahcu::kPrivTokenWidthV72 + 116U]);
-    const float col117 = bf16_f(gpu_priv[35U * mahcu::kPrivTokenWidthV72 + 117U]);
-    const float col123 = bf16_f(gpu_priv[35U * mahcu::kPrivTokenWidthV72 + 123U]);
-    EXPECT_NEAR(col116, 0.0F, 1.0e-4F);
-    EXPECT_NEAR(col117, 3.0F / 8.0F, 1.0e-2F);
-    EXPECT_NEAR(col123, 3.0F / 8.0F, 1.0e-2F);
+    constexpr std::size_t kPrivBase = static_cast<std::size_t>(mahcu::kTokenWidthV72);
+    const float col_red = bf16_f(gpu_priv[35U * mahcu::kPrivTokenWidthV72 + kPrivBase + 4U]);
+    const float col_dora = bf16_f(gpu_priv[35U * mahcu::kPrivTokenWidthV72 + kPrivBase + 5U]);
+    const float col_dr = bf16_f(gpu_priv[35U * mahcu::kPrivTokenWidthV72 + kPrivBase + 11U]);
+    EXPECT_NEAR(col_red, 0.0F, 1.0e-4F);
+    EXPECT_NEAR(col_dora, 3.0F / 8.0F, 1.0e-2F);
+    EXPECT_NEAR(col_dr, 3.0F / 8.0F, 1.0e-2F);
 }
 
 TEST(V72WireGpu, ScoreLadderExactUnitChecks) {
@@ -935,12 +937,13 @@ TEST(V72WireGpu, ExpandedWire112And128DomainFeaturesAndFastParity) {
     EXPECT_FLOAT_EQ(pub_at(38, 108), 1.0F);
     EXPECT_FLOAT_EQ(pub_at(38, 109), 1.0F);
     EXPECT_FLOAT_EQ(pub_at(38, 110), 1.0F);
-    // Privileged cols 120..127: opp1 (p=2) is riichi waiting on 9s (26) -> tile col 125 == 1.0!
-    // opp2 (p=3, row 37) is 1-shanten -> opp col 121 == 1.0, Hero col 121 == 1/3, Match col 124 == 1/3!
-    EXPECT_FLOAT_EQ(priv_at(26, 125), 1.0F);
-    EXPECT_FLOAT_EQ(priv_at(37, 121), 1.0F);
-    EXPECT_NEAR(priv_at(34, 121), 1.0F / 3.0F, 1.0e-2F);
-    EXPECT_NEAR(priv_at(38, 124), 1.0F / 3.0F, 1.0e-2F);
+    // Privileged cols kTokenWidthV72 + 8..15: opp1 (p=2) is riichi waiting on 9s (26) -> tile col +13 == 1.0!
+    // opp2 (p=3, row 37) is 1-shanten -> opp col +9 == 1.0, Hero col +9 == 1/3, Match col +12 == 1/3!
+    constexpr int kPrivBase = mahcu::kTokenWidthV72;
+    EXPECT_FLOAT_EQ(priv_at(26, kPrivBase + 13), 1.0F);
+    EXPECT_FLOAT_EQ(priv_at(37, kPrivBase + 9), 1.0F);
+    EXPECT_NEAR(priv_at(34, kPrivBase + 9), 1.0F / 3.0F, 1.0e-2F);
+    EXPECT_NEAR(priv_at(38, kPrivBase + 12), 1.0F / 3.0F, 1.0e-2F);
 
     // Verify bit-exact GPU Fast parity on this edge-case state!
     mahcu::EngineConfig ecfg{};

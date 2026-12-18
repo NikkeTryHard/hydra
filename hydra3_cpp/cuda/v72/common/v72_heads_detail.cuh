@@ -82,3 +82,38 @@ inline void check_cuda(cudaError_t err, const char* tag) {
 }
 
 }  // namespace hydra3::v72::heads_detail
+
+namespace hydra3::v72 {
+
+// Architecture-neutral deterministic multi-CTA loss backward launchers (selected by runtime
+// dispatch on large-SM targets so sm_120/sm_80 single-CTA reduction paths remain isolated).
+void launch_v72_rank4_ce_loss_bwd_multi_cta(
+    const Rank4CeV72Config& cfg,
+    const float* logits_f32,
+    const std::uint8_t* targets_u8,
+    float* d_logits_out,
+    float* d_loss_sum_out,
+    cudaStream_t stream,
+    const float* soft_targets_f32 = nullptr
+);
+
+void launch_v72_bce_logits_loss_bwd_multi_cta(
+    const BceLogitsV72Config& cfg,
+    const float* logits_f32,
+    const float* targets_f32,
+    float* d_logits_out,
+    float* d_loss_sum_out,
+    cudaStream_t stream
+);
+
+void launch_v72_cand_mse_loss_bwd_multi_cta(
+    const CandMseV72Config& cfg,
+    const float* q_pred_f32,
+    const float* q_target_f32,
+    const float* mask_opt,
+    float* d_q_pred_out,
+    float* d_loss_sum_out,
+    cudaStream_t stream
+);
+
+}  // namespace hydra3::v72

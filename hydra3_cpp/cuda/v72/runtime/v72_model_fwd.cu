@@ -531,6 +531,9 @@ template <int kN>
     const SmallOutProjFwdArgs& a,
     cudaStream_t stream
 ) {
+    if (!gh200::v72_use_gh200_opt()) {
+        return false;
+    }
     if (a.rows <= 0) {
         return true;
     }
@@ -620,6 +623,9 @@ __global__ void __launch_bounds__(128, 4) v72_b2_fused_fwd_kernel(B2FusedFwdArgs
 }
 
 [[nodiscard]] bool try_launch_b2_fused_fwd(const B2FusedFwdArgs& a, cudaStream_t stream) {
+    if (!gh200::v72_use_gh200_opt()) {
+        return false;
+    }
     if (a.batch <= 0) {
         return true;
     }

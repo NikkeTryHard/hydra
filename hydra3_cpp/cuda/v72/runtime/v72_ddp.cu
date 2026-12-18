@@ -1941,6 +1941,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         detail::V72TerminalCriticRing tv_ring;
         V72OptState opt_a_muon, opt_q_muon;
         std::uint8_t *opp_seat_model = nullptr, *hero_mask = nullptr, *opp_ch_tmp = nullptr;
+        U32 *hero_cnt_t_dev = nullptr, *h_hero_cnt_t = nullptr;
+        cudaEvent_t hero_cnt_ev = nullptr;
         std::int32_t* opp_actions_tmp = nullptr;
         float *opp_lp_tmp = nullptr, *beh_lp = nullptr;
         // Optional per-rank counterfactual fork buffers (allocated iff num_forks > 0)
@@ -2219,6 +2221,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             fr(game4);
             fr(opp_seat_model);
             fr(hero_mask);
+            fr(hero_cnt_t_dev);
             fr(opp_actions_tmp);
             fr(opp_ch_tmp);
             fr(opp_lp_tmp);
@@ -2283,7 +2286,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             de(gh_fork_ev);
             de(gh_tv_ev);
             de(gh_ep0_ev);
+            de(hero_cnt_ev);
             fh(gh_ep0_pin);
+            fh(h_hero_cnt_t);
             fh(gh_tv_pin);
             fh(gh_tv_loss_pin);
             fh(gh_fork_u8_pin);
@@ -2697,6 +2702,10 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 mal(rk.opp_lp_tmp, cc);
                 mal(rk.beh_lp, t_sz * cc);
                 mal(rk.hero_mask, t_sz * b);
+                mal(rk.hero_cnt_t_dev, t_sz);
+                ck(cudaMallocHost(&rk.h_hero_cnt_t, t_sz * sizeof(U32)), "ddp rl pin hero_cnt");
+                ck(cudaEventCreateWithFlags(&rk.hero_cnt_ev, cudaEventDisableTiming),
+                   "ddp hero_cnt_ev");
                 const std::vector<std::uint8_t> h_osm = v72_build_league_seat_table(
                     B,
                     static_cast<int>(rk.league_models.size()),
@@ -3475,6 +3484,10 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 if (tc <= 0) {
                     ck(cudaMemsetAsync(rk.valid_step + tu * b, 0, b, rk.stream),
                        "ddp zero valid tc0");
+                    if (has_league) {
+                        ck(cudaMemsetAsync(rk.hero_mask + tu * b, 0, b, rk.stream),
+                           "ddp zero hmask tc0");
+                    }
                     rk.batch->reset_with_epoch_async(rk.next_epoch_seed(), rk.stream);
                     if (cfg.aivat_in_rl) {
                         mahcu::aivat_rl_sync_reset_lanes_async(
@@ -3731,6 +3744,18 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                  cap_cands},
                 rk.stream
             );
+            if (has_league) {
+                launch_v72_count_hero_per_tick(rk.hero_mask, T, B, rk.hero_cnt_t_dev, rk.stream);
+                ck(cudaMemcpyAsync(
+                       rk.h_hero_cnt_t,
+                       rk.hero_cnt_t_dev,
+                       t_sz * sizeof(U32),
+                       cudaMemcpyDeviceToHost,
+                       rk.stream
+                   ),
+                   "ddp d2h hero_cnt");
+                ck(cudaEventRecord(rk.hero_cnt_ev, rk.stream), "ddp rec hero_cnt_ev");
+            }
 
             // Model-grouped post-rollout L2 sweeps (privq_ema -> actor_ema -> optional actor_bc)
             // Keeps each 27 MB model's BF16 weights hot inside GH200's 50 MB L2 across all T steps!
@@ -5244,6 +5269,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     launch_v72_accum_decoupled_cstar(dca, rk.stream);
                 }
             }
+            if (!critic_only && has_league) {
+                ck(cudaEventSynchronize(rk.hero_cnt_ev), "ddp sync hero_cnt_ev");
+            }
         });
         for (int ep = 0; !critic_only && ep < cfg.ppo_epochs; ++ep) {
             for (int t0 = 0; t0 < T; t0 += actor_mb_t) {
@@ -5335,7 +5363,15 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         fin_a.skip_value_head = cfg.skip_actor_value_head;
                         V72ForwardOutput fout_a{};
                         v72_model_forward(rk.actor, rk.ws_a, fin_a, fout_a, true, rk.stream);
-                        const float ds = inv_mb_w / static_cast<float>(B);
+                        // P1-20: normalize league PG & KL by max(n_hero, 1) matching B1/B2 & TPU rl_loss.py
+                        // (preserves bit-exact self-play inv_mb_w / B when !has_league).
+                        const float ds = has_league
+                            ? ((inv_mb_w * w_mult) /
+                               static_cast<float>(std::max<U32>(
+                                   1U,
+                                   rk.h_hero_cnt_t[tu] + (pair2 ? rk.h_hero_cnt_t[tu + 1U] : 0U)
+                               )))
+                            : (inv_mb_w / static_cast<float>(B));
                         const std::uint8_t* hmask_ptr =
                             has_league ? (rk.hero_mask + tu * b) : nullptr;
                         AllActionsQPrivConfig qpcfg{};
@@ -6166,7 +6202,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         V72OptConfig ocfg{};
                         ocfg.lr_muon = cur_critic_lr * cfg.muon_lr_ratio;
                         ocfg.lr_adamw = cur_critic_lr;
-                        ocfg.muon_wd = cfg.muon_wd;
+                        ocfg.muon_wd =
+                            (cfg.critic_muon_wd >= 0.0F) ? cfg.critic_muon_wd : cfg.muon_wd;
                         ocfg.adam_wd = cfg.critic_wd;
                         ocfg.max_grad_norm = cfg.max_grad_norm;
                         ocfg.step_idx = q_step;
@@ -6409,7 +6446,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         V72OptConfig ocfg{};
                         ocfg.lr_muon = cur_critic_lr * cfg.muon_lr_ratio;
                         ocfg.lr_adamw = cur_critic_lr;
-                        ocfg.muon_wd = cfg.muon_wd;
+                        ocfg.muon_wd =
+                            (cfg.critic_muon_wd >= 0.0F) ? cfg.critic_muon_wd : cfg.muon_wd;
                         ocfg.adam_wd = cfg.critic_wd;
                         ocfg.max_grad_norm = cfg.max_grad_norm;
                         ocfg.step_idx = q_step;

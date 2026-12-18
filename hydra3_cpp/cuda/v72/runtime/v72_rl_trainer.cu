@@ -553,8 +553,8 @@ __global__ void __launch_bounds__(256, 4) v72_rl_reward_delta4_kernel(RewardDelt
 // Stage-2C: Stamps discrete multi-lambda conditioning into Match token (row 38, cols 81..86)
 // matching mahcu/include/mahcu/token_wire_v72.hpp bit-for-bit.
 struct StampLambdaArgs {
-    std::uint16_t* tok_pub = nullptr;  // optional [games, 39, 112]
-    std::uint16_t* tok_priv = nullptr;  // optional [games, 39, 128]
+    std::uint16_t* tok_pub = nullptr;  // optional [games, 39, 128]
+    std::uint16_t* tok_priv = nullptr;  // optional [games, 39, 144]
     const std::uint8_t* lane_lid = nullptr;  // [B] in 0..4
     const float* lane_lambda = nullptr;  // [B] in {2.5, 7.4, 8.5, 10.0, 12.0}
     int games = 0;  // B (or 2*num_forks for counterfactual fork obs)
@@ -1246,8 +1246,8 @@ struct RlRolloutArena {
     mahcu::LaneRolloutMeta* meta_post = nullptr;
 
     // [T, ...] rollout trajectory storage
-    std::uint16_t* tok_pub = nullptr;  // [T, B, 39, 112]
-    std::uint16_t* tok_priv = nullptr;  // [T, B, 39, 128]
+    std::uint16_t* tok_pub = nullptr;  // [T, B, 39, 128]
+    std::uint16_t* tok_priv = nullptr;  // [T, B, 39, 144]
     U32* events_u32 = nullptr;  // [T, B, 72]
     std::int32_t* event_lens = nullptr;  // [T, B]
     std::int8_t* desc_compact = nullptr;  // [T, cap_cands, 16]
@@ -1355,6 +1355,9 @@ struct RlRolloutArena {
     float* opp_logp_tmp = nullptr;  // [cap_cands] (allocated iff has_league)
     float* beh_logp = nullptr;  // [T, cap_cands] actual behavior logp (allocated iff has_league)
     std::uint8_t* hero_mask = nullptr;  // [T, B]
+    U32* hero_cnt_t_dev = nullptr;  // [T] (allocated iff has_league)
+    U32* h_hero_cnt_t = nullptr;  // [T] pinned host copy (allocated iff has_league)
+    cudaEvent_t hero_cnt_ev = nullptr;
     float* voi_tmp = nullptr;  // [B]
     float* voi_stats3 = nullptr;  // [3]
     U32* sd_count = nullptr;  // [1]
@@ -1393,8 +1396,8 @@ struct RlRolloutArena {
     U32* h_kd_cnt_pinned = nullptr;  // [1] pinned host copy
     std::uint16_t* imag_tok71 = nullptr;  // [imag_cap, 39, 64]
     std::int8_t* imag_desc_dense = nullptr;  // [imag_cap, 125, 16]
-    std::uint16_t* imag_tok_pub = nullptr;  // [imag_cap, 39, 112]
-    std::uint16_t* imag_tok_priv = nullptr;  // [imag_cap, 39, 128]
+    std::uint16_t* imag_tok_pub = nullptr;  // [imag_cap, 39, 128]
+    std::uint16_t* imag_tok_priv = nullptr;  // [imag_cap, 39, 144]
     float* imag_v_real = nullptr;  // [imag_cap, 4]
     float* imag_v_sum = nullptr;  // [imag_cap, 4]
 
@@ -1526,6 +1529,9 @@ struct RlRolloutArena {
         mal(opp_chosen_idx_tmp, b);
         mal(opp_logp_tmp, cc);
         mal(beh_logp, t * cc);
+        mal(hero_cnt_t_dev, t);
+        ck(cudaMallocHost(&h_hero_cnt_t, t * sizeof(U32)), "rl league pin hero_cnt");
+        ck(cudaEventCreateWithFlags(&hero_cnt_ev, cudaEventDisableTiming), "rl hero_cnt_ev");
     }
 
     void allocate_vr(bool qboost4, bool unify_trunc, bool adaptive_cstar, int tv_batch_sz) {
@@ -1784,6 +1790,15 @@ struct RlRolloutArena {
         fr(opp_logp_tmp);
         fr(beh_logp);
         fr(hero_mask);
+        fr(hero_cnt_t_dev);
+        if (h_hero_cnt_t != nullptr) {
+            (void)cudaFreeHost(h_hero_cnt_t);
+            h_hero_cnt_t = nullptr;
+        }
+        if (hero_cnt_ev != nullptr) {
+            (void)cudaEventDestroy(hero_cnt_ev);
+            hero_cnt_ev = nullptr;
+        }
         fr(voi_tmp);
         fr(voi_stats3);
         fr(sd_count);
@@ -3054,13 +3069,28 @@ V72RlSummary run_v72_grad_snr_bench(const V72RlConfig& cfg) {
         // Pure Actor Policy Gradient backward pass (all trainable actor params, aux weights=0!)
         actor.zero_grad(stream);
         ck(cudaMemsetAsync(rb.reg_metrics6, 0, 6U * sizeof(float), stream), "snr zero regm6");
-        const float dec_scale = 1.0F / static_cast<float>(T * B_half);
+        if (has_league) {
+            launch_v72_count_hero_per_tick(rb.hero_mask, T, B_half, rb.hero_cnt_t_dev, stream);
+            ck(cudaMemcpyAsync(
+                   rb.h_hero_cnt_t,
+                   rb.hero_cnt_t_dev,
+                   static_cast<Sz>(T) * sizeof(U32),
+                   cudaMemcpyDeviceToHost,
+                   stream
+               ),
+               "snr d2h hero_cnt");
+            ck(cudaStreamSynchronize(stream), "snr sync hero_cnt");
+        }
+        const float inv_t_snr = 1.0F / static_cast<float>(T);
         for (int t = 0; t < T; ++t) {
             const Sz tu = static_cast<Sz>(t);
             const int tc = tc_per_t[tu];
             if (tc <= 0) {
                 continue;
             }
+            const float dec_scale = has_league
+                ? (inv_t_snr / static_cast<float>(std::max<U32>(1U, rb.h_hero_cnt_t[tu])))
+                : (1.0F / static_cast<float>(T * B_half));
             const int max_ev = ev_per_t[tu];
             V72ForwardInput fin_a{};
             fin_a.batch = B_half;
@@ -4389,6 +4419,9 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
 
             if (tc <= 0) {
                 ck(cudaMemsetAsync(rb.valid_step + tu * bu, 0, bu, stream), "rl zero valid tc0");
+                if (has_league) {
+                    ck(cudaMemsetAsync(rb.hero_mask + tu * bu, 0, bu, stream), "rl zero hmask tc0");
+                }
                 batch.reset_with_epoch_async(next_epoch_seed(), stream);
                 if (cfg.aivat_in_rl) {
                     mahcu::aivat_rl_sync_reset_lanes_async(batch, rb.aivat_states, nullptr, stream);
@@ -4645,6 +4678,18 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
              rb.cap_cands},
             stream
         );
+        if (has_league) {
+            launch_v72_count_hero_per_tick(rb.hero_mask, T, B, rb.hero_cnt_t_dev, stream);
+            ck(cudaMemcpyAsync(
+                   rb.h_hero_cnt_t,
+                   rb.hero_cnt_t_dev,
+                   static_cast<Sz>(T) * sizeof(U32),
+                   cudaMemcpyDeviceToHost,
+                   stream
+               ),
+               "rl d2h hero_cnt");
+            ck(cudaEventRecord(rb.hero_cnt_ev, stream), "rl rec hero_cnt_ev");
+        }
 
         bool gh200_fork_pending = false;
         bool gh200_fork_has_regret = false;
@@ -6063,6 +6108,8 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
             for (int k = 0; k < 56; ++k) {
                 rb.h_metrics_pinned[k] = 0.0F;
             }
+        } else if (has_league) {
+            ck(cudaEventSynchronize(rb.hero_cnt_ev), "rl sync hero_cnt_ev");
         }
         for (int ep = 0; !critic_only && ep < cfg.ppo_epochs; ++ep) {
             for (int t0 = 0; t0 < T; t0 += actor_mb_t) {
@@ -6162,7 +6209,15 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     V72ForwardOutput fout_a{};
                     v72_model_forward(actor, ws_actor, fin_a, fout_a, true, stream);
 
-                    const float dec_scale = inv_mb / static_cast<float>(B);
+                    // P1-20: normalize league PG & KL by max(n_hero, 1) matching B1/B2 & TPU rl_loss.py
+                    // (preserves bit-exact self-play inv_mb / B when !has_league).
+                    const float dec_scale = has_league
+                        ? ((inv_mb * w_mult) /
+                           static_cast<float>(std::max<U32>(
+                               1U,
+                               rb.h_hero_cnt_t[tu] + (pair2 ? rb.h_hero_cnt_t[tu + 1U] : 0U)
+                           )))
+                        : (inv_mb / static_cast<float>(B));
                     const std::uint8_t* hmask_ptr = has_league ? (rb.hero_mask + tu * bu) : nullptr;
                     AllActionsQPrivConfig qpcfg{};
                     qpcfg.batch = b_eff;
@@ -7051,7 +7106,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     V72OptConfig ocfg{};
                     ocfg.lr_muon = cur_critic_lr * cfg.muon_lr_ratio;
                     ocfg.lr_adamw = cur_critic_lr;
-                    ocfg.muon_wd = cfg.muon_wd;
+                    ocfg.muon_wd = (cfg.critic_muon_wd >= 0.0F) ? cfg.critic_muon_wd : cfg.muon_wd;
                     ocfg.adam_wd = cfg.critic_wd;
                     ocfg.max_grad_norm = cfg.max_grad_norm;
                     ocfg.step_idx = privq_opt_step;
@@ -7271,7 +7326,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                     V72OptConfig ocfg{};
                     ocfg.lr_muon = cur_critic_lr * cfg.muon_lr_ratio;
                     ocfg.lr_adamw = cur_critic_lr;
-                    ocfg.muon_wd = cfg.muon_wd;
+                    ocfg.muon_wd = (cfg.critic_muon_wd >= 0.0F) ? cfg.critic_muon_wd : cfg.muon_wd;
                     ocfg.adam_wd = cfg.critic_wd;
                     ocfg.max_grad_norm = cfg.max_grad_norm;
                     ocfg.step_idx = privq_opt_step;

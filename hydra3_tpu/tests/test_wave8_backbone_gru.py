@@ -35,7 +35,7 @@ if _REPO_TPU_ROOT not in sys.path:
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hydra3_tpu.config import V72ModelConfig, build_edge_type_39x39
+from hydra3_tpu.config import PUBLIC_WIRE_WIDTH, V72ModelConfig, build_edge_type_39x39
 from hydra3_tpu.kernels.backbone_vert_train import (
     StackedBackboneStage01Weights,
     backbone_vert_train,
@@ -420,7 +420,9 @@ def test_rollout_mega_6l_wave8_parity_and_mlir() -> None:
         )
 
     # End-to-end model.backbone_forward integration check with `_stacked_rollout_w`
-    tok = jnp.asarray(rng.normal(0.0, 0.4, (12, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(
+        rng.normal(0.0, 0.4, (12, 39, PUBLIC_WIRE_WIDTH)).astype(np.float32), dtype=jnp.bfloat16
+    )
     ev = _make_rich_events(rng, 12)
     el = jnp.asarray(rng.integers(0, 73, size=(12,), dtype=np.int32))
     y_e2e_ref = backbone_forward(params, cfg, tok, ev, el)

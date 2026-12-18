@@ -1230,6 +1230,8 @@ def _build_ckpt_metadata(
         "opt_mode": opt_mode,
         "use_muon": "true" if use_muon else "false",
         "privq_factorization_a": "true" if privq_factorization_a else "false",
+        "wire_version": "6",
+        "wire_features_v2": "true",
         "b1_norm_unseen": "true",
         "b1_norm_90": "exact_n_unseen",
     }

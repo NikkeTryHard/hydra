@@ -2,7 +2,7 @@
 
 Run strictly with JAX_PLATFORMS=cpu so local RTX 5070 GPU is never touched.
 Verifies:
-1. Exact 1:1 loading of real CUDA zero_rl_s1_14m checkpoints (13,677,120 Actor / 13,433,472 PrivQ).
+1. Exact 1:1 loading of real CUDA zero_rl_s1_14m checkpoints (13,689,218 Actor / 13,448,684 PrivQ at 128/144 wire).
 2. Exact 39x39 graph edge histogram & Block-AttnRes source schedule.
 3. Exact B1_CD1 log-Sinkhorn marginal conservation (<1e-5) + finite-diff check of 4x4 Schur VJP.
 4. Exact analytical vs autodiff gradient parity for Coupled-Clipping DR/VRPO + DAPO + Reg.
@@ -22,6 +22,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hydra3_tpu.config import (
+    PRIV_WIRE_WIDTH,
+    PUBLIC_WIRE_WIDTH,
     V72ModelConfig,
     V72RlConfig,
     attnres_source_slots,
@@ -88,16 +90,20 @@ def test_real_cuda_checkpoint_load_and_forward() -> None:
 
     n_a = count_params(ap)
     n_q = count_params(qp)
-    # Exact unpadded logical element counts of real zero_rl_s1_14m safetensors
+    # Exact unpadded logical element counts at 128-wide Actor / 144-wide PrivQ
     # (CUDA flat buffer adds 32-elem alignment padding between small tensors).
-    assert n_a == 13_683_074, f"Actor param count mismatch: {n_a}"
-    assert n_q == 13_442_540, f"PrivQ param count mismatch: {n_q}"
+    assert n_a == 13_689_218, f"Actor param count mismatch: {n_a}"
+    assert n_q == 13_448_684, f"PrivQ param count mismatch: {n_q}"
 
     # Verify forward pass shapes & finiteness on synthetic batch B=4, max_TC=64
-    rng = np.random.default_rng(7)
+    rng = np.random.default_rng(8)
     B, M = 4, 64
-    tok_pub = jnp.asarray(rng.normal(0, 0.5, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
-    tok_priv = jnp.asarray(rng.normal(0, 0.5, (B, 39, 128)).astype(np.float32), dtype=jnp.bfloat16)
+    tok_pub = jnp.asarray(
+        rng.normal(0, 0.5, (B, 39, PUBLIC_WIRE_WIDTH)).astype(np.float32), dtype=jnp.bfloat16
+    )
+    tok_priv = jnp.asarray(
+        rng.normal(0, 0.5, (B, 39, PRIV_WIRE_WIDTH)).astype(np.float32), dtype=jnp.bfloat16
+    )
     ev = jnp.asarray(rng.integers(0, 1 << 20, size=(B, 72), dtype=np.uint32))
     el = jnp.asarray([10, 25, 0, 72], dtype=jnp.int32)
     desc = np.full((M, 16), -1, dtype=np.int8)
@@ -505,7 +511,9 @@ def test_edit_scorer_dense_and_chosen_parity() -> None:
 
     # 3. End-to-end actor_minibatch_loss zero-segment_sum [B, 32] vs ragged fallback
     rl_cfg = V72RlConfig()
-    tok = jnp.asarray(rng.normal(0, 0.3, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(
+        rng.normal(0, 0.3, (B, 39, PUBLIC_WIRE_WIDTH)).astype(np.float32), dtype=jnp.bfloat16
+    )
     ev = jnp.zeros((B, 72), dtype=jnp.uint32)
     el = jnp.zeros((B,), dtype=jnp.int32)
     old_lp, _ = segment_log_softmax(

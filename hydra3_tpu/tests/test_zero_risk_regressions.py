@@ -18,7 +18,7 @@ from pathlib import Path
 
 import jax.numpy as jnp
 import numpy as np
-from hydra3_tpu.config import V72ModelConfig, V72RlConfig
+from hydra3_tpu.config import PUBLIC_WIRE_WIDTH, V72ModelConfig, V72RlConfig
 from hydra3_tpu.optim import (
     _cautious_adamw_tensor,
     init_opt_state,
@@ -202,9 +202,9 @@ class _SingleCohortMockPool:
                 desc_bk[b, k, 1] = 1
                 desc_bk[b, k, 3] = k
                 aids[idx] = k
-        tok_pub = rng.integers(0x3C00, 0x3E00, size=(B, 39, 112), dtype=np.uint16)
+        tok_pub = rng.integers(0x3C00, 0x3E00, size=(B, 39, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
         tok_pad = np.zeros((B, 39, 128), dtype=np.uint16)
-        tok_pad[:, :, :112] = tok_pub
+        tok_pad[:, :, :PUBLIC_WIRE_WIDTH] = tok_pub
         b1 = np.zeros((B, 4, 37), dtype=np.uint8)
         b1[:, :, 0:4] = 1
         term = np.zeros((B,), dtype=np.uint8)
@@ -356,7 +356,9 @@ def test_wip_new_bug_5_kl_ema_logged_zero_when_beta_zero() -> None:
     n_cands = 4
     TC = B * n_cands
 
-    tok = jnp.asarray(rng.normal(0.0, 0.3, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(
+        rng.normal(0.0, 0.3, (B, 39, PUBLIC_WIRE_WIDTH)).astype(np.float32), dtype=jnp.bfloat16
+    )
     ev = jnp.zeros((B, 72), dtype=jnp.uint32)
     el = jnp.ones((B,), dtype=jnp.int32)
     lcs = jnp.full((B,), n_cands, dtype=jnp.int32)

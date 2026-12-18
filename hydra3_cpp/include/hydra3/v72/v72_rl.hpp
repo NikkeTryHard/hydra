@@ -539,7 +539,7 @@ void launch_v72_blend_f32(const RlBlendF32Args& a, cudaStream_t stream);
 // (`--tv-critic-slots`): zero per-lane truncation bias, physically split train/calib rings.
 
 struct RlTvCaptureArgs {
-    const std::uint16_t* tok_priv_b = nullptr;  // [B, 39, 128]
+    const std::uint16_t* tok_priv_b = nullptr;  // [B, 39, 144]
     const std::uint32_t* events_b = nullptr;  // optional [B, 72]
     const std::int32_t* event_lens_b = nullptr;  // optional [B]
     const std::int8_t* desc_compact_c = nullptr;  // [cap_cands, 16]
@@ -551,7 +551,7 @@ struct RlTvCaptureArgs {
     const float* q_priv_c = nullptr;  // optional [cap_cands] for actor-critic disagreement bonus
     const mahcu::LaneRolloutMeta* meta_pre_b = nullptr;  // [B]
     const float* lane_lambda_b = nullptr;  // optional [B] R-01 per-lane uma_lambda
-    std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39, 128]
+    std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39, 144]
     std::uint32_t* pend_events = nullptr;  // optional [pend_cap, 72]
     std::int32_t* pend_event_lens = nullptr;  // optional [pend_cap]
     std::int8_t* pend_desc16 = nullptr;  // [pend_cap, 16]
@@ -579,7 +579,7 @@ struct RlTvCaptureArgs {
 struct RlTvCommitArgs {
     const std::uint8_t* term_done_b = nullptr;  // [B] 1 iff hanchan completed on this step
     const std::uint8_t* term_rank4_abs_b = nullptr;  // [B, 4] exact abs-seat final ranks 0..3
-    const std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39, 128]
+    const std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39, 144]
     const std::uint32_t* pend_events = nullptr;  // optional [pend_cap, 72]
     const std::int32_t* pend_event_lens = nullptr;  // optional [pend_cap]
     const std::int8_t* pend_desc16 = nullptr;  // [pend_cap, 16]
@@ -591,7 +591,7 @@ struct RlTvCommitArgs {
     int* d_free_top = nullptr;  // [1] atomicAdd
     int* calib_free_stack = nullptr;  // optional [calib_pend_cap] freed held-out slots pushed back
     int* d_calib_free_top = nullptr;  // optional [1] atomicAdd for held-out stack
-    std::uint16_t* ring_tok_priv = nullptr;  // [ring_cap, 39, 128] training ring ((g&7)!=0)
+    std::uint16_t* ring_tok_priv = nullptr;  // [ring_cap, 39, 144] training ring ((g&7)!=0)
     std::uint32_t* ring_events = nullptr;  // optional [ring_cap, 72]
     std::int32_t* ring_event_lens = nullptr;  // optional [ring_cap]
     std::int8_t* ring_desc16 = nullptr;  // [ring_cap, 16]
@@ -599,7 +599,7 @@ struct RlTvCommitArgs {
     float* ring_hero_u = nullptr;  // [ring_cap] exact payoff[final_rank[actor_seat]]
     float* ring_lambda = nullptr;  // optional [ring_cap]
     std::uint32_t* ring_write_cursor = nullptr;  // [1] atomicAdd
-    std::uint16_t* calib_tok_priv = nullptr;  // [calib_cap, 39, 128] held-out ring ((g&7)==0)
+    std::uint16_t* calib_tok_priv = nullptr;  // [calib_cap, 39, 144] held-out ring ((g&7)==0)
     std::uint32_t* calib_events = nullptr;  // optional [calib_cap, 72]
     std::int32_t* calib_event_lens = nullptr;  // optional [calib_cap]
     std::int8_t* calib_desc16 = nullptr;  // [calib_cap, 16]
@@ -619,14 +619,14 @@ struct RlTvCommitArgs {
 };
 
 struct RlTvGatherArgs {
-    const std::uint16_t* ring_tok_priv = nullptr;  // [cap, 39, 128]
+    const std::uint16_t* ring_tok_priv = nullptr;  // [cap, 39, 144]
     const std::uint32_t* ring_events = nullptr;  // optional [cap, 72]
     const std::int32_t* ring_event_lens = nullptr;  // optional [cap]
     const std::int8_t* ring_desc16 = nullptr;  // [cap, 16]
     const std::uint8_t* ring_rank4_rel = nullptr;  // [cap, 4]
     const float* ring_hero_u = nullptr;  // [cap]
     const float* ring_lambda = nullptr;  // optional [cap]
-    std::uint16_t* out_tok_priv = nullptr;  // [B_tv, 39, 128]
+    std::uint16_t* out_tok_priv = nullptr;  // [B_tv, 39, 144]
     std::uint32_t* out_events = nullptr;  // optional [B_tv, 72]
     std::int32_t* out_event_lens = nullptr;  // optional [B_tv]
     std::int8_t* out_desc16 = nullptr;  // [B_tv, 16]
@@ -741,7 +741,7 @@ float v72_solve_aivat_ridge_20(
 );
 
 struct RlImagDealStampLambdaArgs {
-    std::uint16_t* tok_priv_bf16 = nullptr;  // [count, 39, 128]
+    std::uint16_t* tok_priv_bf16 = nullptr;  // [count, 39, 144]
     const int* kd_g = nullptr;  // [count] source game lane in [0..B-1]
     const std::uint8_t* lane_lid_b = nullptr;  // [B]
     const float* lane_lambda_b = nullptr;  // [B]
@@ -821,6 +821,16 @@ struct RlMaskNonHeroActorAuxArgs {
 };
 
 void launch_v72_mask_nonhero_actor_aux(const RlMaskNonHeroActorAuxArgs& a, cudaStream_t stream);
+
+// Counts active hero turns per rollout tick (`hero_cnt_t_out[t] = sum_g (hero_mask_tb[t,g] != 0)`)
+// so league PG and KL normalize by max(n_hero, 1) matching B1/B2 and TPU rl_loss.py (P1-20).
+void launch_v72_count_hero_per_tick(
+    const std::uint8_t* hero_mask_tb,
+    int horizon,
+    int games,
+    std::uint32_t* hero_cnt_t_out,
+    cudaStream_t stream
+);
 
 // Decoupled-DR-c*: accumulates on-policy c* covariance numerator using action-independent V_state
 // (u_est = -(R_t - V_state)(e_A - pi)) and denominator ||v||^2 into cstar_stats8_out[0..7],
@@ -933,6 +943,8 @@ struct V72CkptMetaInfo {
         {"utility_mode", info.utility_mode.empty() ? std::string("tenhou") : info.utility_mode},
         {"privq_factorization_a", info.privq_factorization_a ? "1" : "0"},
         {"wire_cols", std::to_string(info.wire_cols)},
+        {"wire_version", "6"},
+        {"wire_features_v2", "true"},
     };
 }
 
@@ -1011,6 +1023,7 @@ struct V72RlConfig {
     float q_mse_weight = 1.50F;  // dist-q-rank4 Expected-SARSA scalar utility MSE weight
     float muon_lr_ratio = 3.0F;  // lr_muon = lr * muon_lr_ratio when use_muon is active
     float muon_wd = 0.01F;  // cautious weight decay for Muon 2D matrices
+    float critic_muon_wd = -1.0F;  // <0 => inherit muon_wd; >=0 => dedicated PrivQ Muon WD
     int ref_reset_every =
         0;  // NashPG periodic hard ref snapshot cadence in RL gens (0 => cont EMA)
     float b1_weight = 0.10F;

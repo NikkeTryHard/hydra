@@ -3080,13 +3080,20 @@ TEST(V72Rl, PrivQFactorizationAZeroLeakageCpuAndGpu) {
         }
     }
     EXPECT_GT(leg_diffs, 0);
-    // Verify ura cols (tile col 119 & opp col 118) are exact zero in Factorization-A!
+    // Verify ura cols (tile priv col +7 & opp priv col +6) are exact zero in Factorization-A!
     for (int f = 0; f < mahcu::kTileTypes; ++f) {
-        EXPECT_EQ(cpu_fa0[static_cast<std::size_t>(f * mahcu::kPrivTokenWidthV72 + 119)], 0U);
+        EXPECT_EQ(
+            cpu_fa0[static_cast<std::size_t>(
+                f * mahcu::kPrivTokenWidthV72 + mahcu::kTokenWidthV72 + 7
+            )],
+            0U
+        );
     }
     for (int o = 0; o < 3; ++o) {
         EXPECT_EQ(
-            cpu_fa0[static_cast<std::size_t>((35 + o) * mahcu::kPrivTokenWidthV72 + 118)],
+            cpu_fa0[static_cast<std::size_t>(
+                (35 + o) * mahcu::kPrivTokenWidthV72 + mahcu::kTokenWidthV72 + 6
+            )],
             0U
         );
     }
@@ -5612,7 +5619,9 @@ TEST(V72Rl, CkptMetadataInitEmaOptStateResumeAndTelemetryKeys) {
     EXPECT_EQ(meta_map.at("total_decisions"), "12345");
     EXPECT_EQ(meta_map.at("utility_mode"), "arena");
     EXPECT_EQ(meta_map.at("privq_factorization_a"), "1");
-    EXPECT_EQ(meta_map.at("wire_cols"), "128");
+    EXPECT_EQ(meta_map.at("wire_cols"), "144");
+    EXPECT_EQ(meta_map.at("wire_version"), "6");
+    EXPECT_EQ(meta_map.at("wire_features_v2"), "true");
 
     // 2. 2-gen run verifying __metadata__, opt_state.bin, eval_ema, and new telemetry keys
     const std::string out_dir = hydra3::v72::test_util::tmp_path("test_v72_rl_wp34_resume");
@@ -5683,11 +5692,13 @@ TEST(V72Rl, CkptMetadataInitEmaOptStateResumeAndTelemetryKeys) {
     EXPECT_NE(act_lat_hdr.find("\"gen\":\"2\""), std::string::npos);
     EXPECT_NE(act_lat_hdr.find("\"utility_mode\":\"tenhou\""), std::string::npos);
     EXPECT_NE(act_lat_hdr.find("\"privq_factorization_a\":\"1\""), std::string::npos);
-    EXPECT_NE(act_lat_hdr.find("\"wire_cols\":\"112\""), std::string::npos);
+    EXPECT_NE(act_lat_hdr.find("\"wire_cols\":\"128\""), std::string::npos);
+    EXPECT_NE(act_lat_hdr.find("\"wire_version\":\"6\""), std::string::npos);
+    EXPECT_NE(act_lat_hdr.find("\"wire_features_v2\":\"true\""), std::string::npos);
     EXPECT_NE(act_ema_hdr.find("\"is_ema\":\"1\""), std::string::npos);
-    EXPECT_NE(act_ema_hdr.find("\"wire_cols\":\"112\""), std::string::npos);
+    EXPECT_NE(act_ema_hdr.find("\"wire_cols\":\"128\""), std::string::npos);
     EXPECT_NE(prq_ema_hdr.find("\"is_ema\":\"1\""), std::string::npos);
-    EXPECT_NE(prq_ema_hdr.find("\"wire_cols\":\"128\""), std::string::npos);
+    EXPECT_NE(prq_ema_hdr.find("\"wire_cols\":\"144\""), std::string::npos);
 
     {
         std::ifstream mf(out_dir + "/metrics.jsonl");
@@ -5745,6 +5756,57 @@ TEST(V72Rl, CkptMetadataInitEmaOptStateResumeAndTelemetryKeys) {
     EXPECT_THROW(static_cast<void>(run_v72_stage2a_ppo(bad_opt)), std::runtime_error);
 
     std::filesystem::remove_all(out_dir, rm_ec);
+}
+
+TEST(V72Rl, CountHeroPerTickAndCriticMuonWdDefaults) {
+    using namespace hydra3::v72;
+    const V72RlConfig def_cfg{};
+    EXPECT_LT(def_cfg.critic_muon_wd, 0.0F);
+
+    constexpr int kT = 4;
+    constexpr int kB = 300;
+    std::vector<std::uint8_t> h_mask(static_cast<std::size_t>(kT * kB), 0U);
+    std::uint32_t exp_cnt[kT] = {0U, 0U, 0U, 0U};
+    for (int t = 0; t < kT; ++t) {
+        for (int g = 0; g < kB; ++g) {
+            const bool is_h = (t == 0) ? false
+                : (t == 1)             ? true
+                : (t == 2)             ? ((g % 3) == 0)
+                                       : ((g & 3) == 1);
+            if (is_h) {
+                h_mask[static_cast<std::size_t>(t * kB + g)] = 1U;
+                ++exp_cnt[t];
+            }
+        }
+    }
+    std::uint8_t* d_mask = nullptr;
+    std::uint32_t* d_cnt = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_mask, h_mask.size()), cudaSuccess);
+    ASSERT_EQ(
+        cudaMalloc(&d_cnt, static_cast<std::size_t>(kT) * sizeof(std::uint32_t)),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_mask, h_mask.data(), h_mask.size(), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    launch_v72_count_hero_per_tick(d_mask, kT, kB, d_cnt, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::uint32_t got_cnt[kT] = {99U, 99U, 99U, 99U};
+    ASSERT_EQ(
+        cudaMemcpy(
+            got_cnt,
+            d_cnt,
+            static_cast<std::size_t>(kT) * sizeof(std::uint32_t),
+            cudaMemcpyDeviceToHost
+        ),
+        cudaSuccess
+    );
+    for (int t = 0; t < kT; ++t) {
+        EXPECT_EQ(got_cnt[t], exp_cnt[t]) << "t=" << t;
+    }
+    static_cast<void>(cudaFree(d_mask));
+    static_cast<void>(cudaFree(d_cnt));
 }
 
 }  // namespace

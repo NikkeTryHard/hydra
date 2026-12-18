@@ -2816,6 +2816,35 @@ __global__ void __launch_bounds__(256, 4) v72_mask_nonhero_actor_aux_kernel(
     }
 }
 
+struct CountHeroPerTickArgs {
+    const std::uint8_t* hero_mask_tb = nullptr;  // [T, B]
+    U32* hero_cnt_t_out = nullptr;  // [T]
+    int games = 0;
+};
+
+__global__ void __launch_bounds__(256, 4) v72_count_hero_per_tick_kernel(CountHeroPerTickArgs a) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::uint8_t* row = a.hero_mask_tb + static_cast<Sz>(t) * static_cast<Sz>(a.games);
+    U32 cnt = 0U;
+    for (int g = tid; g < a.games; g += 256) {
+        cnt += (row[g] != 0U) ? 1U : 0U;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        cnt += __shfl_down_sync(kFullMask, cnt, off);
+    }
+    __shared__ U32 s_warp[8];
+    if ((tid & 31) == 0) {
+        s_warp[tid >> 5] = cnt;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        a.hero_cnt_t_out[t] = s_warp[0] + s_warp[1] + s_warp[2] + s_warp[3] + s_warp[4] +
+            s_warp[5] + s_warp[6] + s_warp[7];
+    }
+}
+
 __global__ void __launch_bounds__(kThreads, 4) v72_accum_decoupled_cstar_kernel(
     RlDecoupledCstarArgs a
 ) {
@@ -3509,6 +3538,22 @@ void launch_v72_mask_nonhero_actor_aux(const RlMaskNonHeroActorAuxArgs& a, cudaS
         0U,
         stream>>>(a);
     ck_launch(cudaGetLastError(), "v72_mask_nonhero_actor_aux");
+}
+
+void launch_v72_count_hero_per_tick(
+    const std::uint8_t* hero_mask_tb,
+    int horizon,
+    int games,
+    std::uint32_t* hero_cnt_t_out,
+    cudaStream_t stream
+) {
+    if (horizon <= 0 || games <= 0 || hero_mask_tb == nullptr || hero_cnt_t_out == nullptr) {
+        return;
+    }
+    v72_count_hero_per_tick_kernel<<<static_cast<unsigned int>(horizon), 256U, 0U, stream>>>(
+        {hero_mask_tb, hero_cnt_t_out, games}
+    );
+    ck_launch(cudaGetLastError(), "v72_count_hero_per_tick");
 }
 
 void launch_v72_accum_decoupled_cstar(const RlDecoupledCstarArgs& a, cudaStream_t stream) {

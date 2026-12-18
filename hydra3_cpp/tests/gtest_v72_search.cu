@@ -358,11 +358,22 @@ TEST(V72SearchAndBNet, Rung0Rung1Rung2RealMahcuStateAndZeroConservationErrors) {
             float ura_sum = 0.0F;
             float wall_sum = 0.0F;
             for (int f = 0; f < 34; ++f) {
-                ura_sum += __bfloat162float(tp[f * hydra3::v72::kV72PrivWireWidth + 119]) * 4.0F;
-                wall_sum += __bfloat162float(tp[f * hydra3::v72::kV72PrivWireWidth + 115]) * 4.0F;
+                ura_sum += __bfloat162float(
+                               tp[f * hydra3::v72::kV72PrivWireWidth +
+                                  hydra3::v72::kV72PublicWireWidth + 7]
+                           ) *
+                    4.0F;
+                wall_sum += __bfloat162float(
+                                tp[f * hydra3::v72::kV72PrivWireWidth +
+                                   hydra3::v72::kV72PublicWireWidth + 3]
+                            ) *
+                    4.0F;
             }
             const float g_wall_rem =
-                __bfloat162float(tp[38 * hydra3::v72::kV72PrivWireWidth + 114]) * 70.0F;
+                __bfloat162float(
+                    tp[38 * hydra3::v72::kV72PrivWireWidth + hydra3::v72::kV72PublicWireWidth + 2]
+                ) *
+                70.0F;
             if (ura_sum >= 0.9F) {
                 ++ura_nonzero_worlds;
             }
@@ -637,7 +648,7 @@ TEST(V72SearchAndBNet, OpponentDoraFeatureParityAndDeclaredRiichiTenpaiLegality)
             if (is_tenpai_cpu(w + 1 * 37)) {
                 ++tenpai_ok1;
             }
-            // Verify col 117 == clamp01(opp_dora * 0.125F) (exact omote dora, NOT red_cnt!)
+            // Verify priv col +5 == clamp01(opp_dora * 0.125F) (exact omote dora, NOT red_cnt!)
             for (int z = 0; z < 3; ++z) {
                 int opp_dora = 0;
                 for (int f = 0; f < 34; ++f) {
@@ -654,7 +665,7 @@ TEST(V72SearchAndBNet, OpponentDoraFeatureParityAndDeclaredRiichiTenpaiLegality)
                     hpriv
                         [(static_cast<std::size_t>(k) * 39U + 35U + static_cast<std::size_t>(z)) *
                              static_cast<std::size_t>(hydra3::v72::kV72PrivWireWidth) +
-                         117U]
+                         static_cast<std::size_t>(hydra3::v72::kV72PublicWireWidth) + 5U]
                 ));
                 if (std::fabs(got_v - exp_v) > 1.0e-2F) {
                     ++dora_mismatch;
@@ -1323,12 +1334,24 @@ TEST(V72SearchAndBNet, ValidCntZeroGracefulPriorFallbackAndFactorizationA) {
             static_cast<std::size_t>(k) * static_cast<std::size_t>(hydra3::v72::kV72PrivWireFloats);
         float wall_sum = 0.0F;
         for (int f = 0; f < 34; ++f) {
-            EXPECT_FLOAT_EQ(__bfloat162float(tp[f * hydra3::v72::kV72PrivWireWidth + 119]), 0.0F);
-            wall_sum += __bfloat162float(tp[f * hydra3::v72::kV72PrivWireWidth + 115]) * 4.0F;
+            EXPECT_FLOAT_EQ(
+                __bfloat162float(
+                    tp[f * hydra3::v72::kV72PrivWireWidth + hydra3::v72::kV72PublicWireWidth + 7]
+                ),
+                0.0F
+            );
+            wall_sum +=
+                __bfloat162float(
+                    tp[f * hydra3::v72::kV72PrivWireWidth + hydra3::v72::kV72PublicWireWidth + 3]
+                ) *
+                4.0F;
         }
         for (int z = 0; z < 3; ++z) {
             EXPECT_FLOAT_EQ(
-                __bfloat162float(tp[(35 + z) * hydra3::v72::kV72PrivWireWidth + 118]),
+                __bfloat162float(
+                    tp[(35 + z) * hydra3::v72::kV72PrivWireWidth +
+                       hydra3::v72::kV72PublicWireWidth + 6]
+                ),
                 0.0F
             );
         }

@@ -1,5 +1,5 @@
-// Warp-cooperative zero-spill GPU launchers for Hydra3 v7.2 [39, 112] public wire,
-// strictly public 4-byte PublicEventV72[<=72] event stream, stem-privileged [39, 128]
+// Warp-cooperative zero-spill GPU launchers for Hydra3 v7.2 [39, 128] public wire,
+// strictly public 4-byte PublicEventV72[<=72] event stream, stem-privileged [39, 144]
 // critic wire (order-invariant unordered wall bag), and [4, 37] B1_CD1 true ownership targets.
 // Strictly isolated from v7.1: extends v7.1 [39, 64] tokens without modifying any v7.1 kernel.
 #pragma once
@@ -19,14 +19,14 @@ namespace mahcu::cuda_detail {
 
 struct PacketV72PublicViews {
     const u16* tok_v71_bf16 = nullptr;  // [B, 39, 64] input from v7.1 packet core
-    u16* out_tok72_bf16 = nullptr;  // [B, 39, 112] output lossless v7.2 public tokens
+    u16* out_tok72_bf16 = nullptr;  // [B, 39, 128] output lossless v7.2 public tokens
     u32* out_events_u32 = nullptr;  // optional [B, 72] packed PublicEventV72
     i32* out_event_lens = nullptr;  // optional [B] valid event counts [0..72]
 };
 
 struct PacketV72PrivViews {
-    const u16* tok_v72_bf16 = nullptr;  // [B, 39, 112] input public tokens
-    u16* out_priv72_bf16 = nullptr;  // [B, 39, 128] output stem-privileged tokens
+    const u16* tok_v72_bf16 = nullptr;  // [B, 39, 128] input public tokens
+    u16* out_priv72_bf16 = nullptr;  // [B, 39, 144] output stem-privileged tokens
     // Optional unified [4, 37] B1_CD1 belief targets {Opp1, Opp2, Opp3, WallBag}:
     float* out_b1_cd1_4x37 = nullptr;  // optional [B, 4, 37] exact hidden tile counts
     float* out_b1_row_sums_4 = nullptr;  // optional [B, 4] hidden tile totals per zone
@@ -39,6 +39,8 @@ struct PacketV72Config {
     V72EncodeMeta meta{};
     // ADR-V72-038 (VR-1B): strip face-down ura-dora & unify live+dead wall into unseen pool U.
     bool privq_factorization_a = false;
+    // Stage 2B (wire_version=6): device Tables required by v72_tenpai_dama_yaku_kernel.
+    Tables tables{};
 };
 
 // Thread-local scoped override so CudaBatch::encode_packet_v72_dense_async honors VR-1B

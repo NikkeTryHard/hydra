@@ -29,6 +29,8 @@ from .config import (
     HL_GAUSS_BINS,
     LEGACY_PRIV_WIRE_WIDTH,
     LEGACY_PUBLIC_WIRE_WIDTH,
+    LEGACY_V5_PRIV_WIRE_WIDTH,
+    LEGACY_V5_PUBLIC_WIRE_WIDTH,
     PMA_SEEDS,
     PRIV_WIRE_WIDTH,
     PUBLIC_WIRE_WIDTH,
@@ -272,24 +274,41 @@ def _expand_legacy_stem_w(
     *,
     is_priv_qcritic: bool,
 ) -> np.ndarray | None:
-    """Zero-init expand legacy stem.w ([W, 96] -> [W, 112], [W, 104] -> [W, 128]) bit-exact."""
+    """Zero-init expand legacy stem.w (v4 [W,96]/[W,104] & v5 [W,112]/[W,128] -> [W,128]/[W,144])."""
     if arr.ndim != 2 or len(expected_shape) != 2 or arr.shape[0] != expected_shape[0]:
         return None
     d_ckpt = int(arr.shape[1])
     d_tgt = int(expected_shape[1])
-    if (not is_priv_qcritic) and d_ckpt == LEGACY_PUBLIC_WIRE_WIDTH and d_tgt == PUBLIC_WIRE_WIDTH:
-        out = np.zeros(expected_shape, dtype=np.float32)
-        out[:, :LEGACY_PUBLIC_WIRE_WIDTH] = arr
-        return out
-    if is_priv_qcritic and d_ckpt == LEGACY_PRIV_WIRE_WIDTH and d_tgt == PRIV_WIRE_WIDTH:
-        out = np.zeros(expected_shape, dtype=np.float32)
-        out[:, :LEGACY_PUBLIC_WIRE_WIDTH] = arr[:, :LEGACY_PUBLIC_WIRE_WIDTH]
-        out[
-            :,
-            PUBLIC_WIRE_WIDTH : PUBLIC_WIRE_WIDTH
-            + (LEGACY_PRIV_WIRE_WIDTH - LEGACY_PUBLIC_WIRE_WIDTH),
-        ] = arr[:, LEGACY_PUBLIC_WIRE_WIDTH:LEGACY_PRIV_WIRE_WIDTH]
-        return out
+    if (not is_priv_qcritic) and d_tgt == PUBLIC_WIRE_WIDTH:
+        if d_ckpt == LEGACY_V5_PUBLIC_WIRE_WIDTH:
+            out = np.zeros(expected_shape, dtype=np.float32)
+            out[:, :LEGACY_V5_PUBLIC_WIRE_WIDTH] = arr
+            return out
+        if d_ckpt == LEGACY_PUBLIC_WIRE_WIDTH:
+            out = np.zeros(expected_shape, dtype=np.float32)
+            out[:, :LEGACY_PUBLIC_WIRE_WIDTH] = arr
+            return out
+        return None
+    if is_priv_qcritic and d_tgt == PRIV_WIRE_WIDTH:
+        if d_ckpt == LEGACY_V5_PRIV_WIRE_WIDTH:
+            out = np.zeros(expected_shape, dtype=np.float32)
+            out[:, :LEGACY_V5_PUBLIC_WIRE_WIDTH] = arr[:, :LEGACY_V5_PUBLIC_WIRE_WIDTH]
+            out[
+                :,
+                PUBLIC_WIRE_WIDTH : PUBLIC_WIRE_WIDTH
+                + (LEGACY_V5_PRIV_WIRE_WIDTH - LEGACY_V5_PUBLIC_WIRE_WIDTH),
+            ] = arr[:, LEGACY_V5_PUBLIC_WIRE_WIDTH:LEGACY_V5_PRIV_WIRE_WIDTH]
+            return out
+        if d_ckpt == LEGACY_PRIV_WIRE_WIDTH:
+            out = np.zeros(expected_shape, dtype=np.float32)
+            out[:, :LEGACY_PUBLIC_WIRE_WIDTH] = arr[:, :LEGACY_PUBLIC_WIRE_WIDTH]
+            out[
+                :,
+                PUBLIC_WIRE_WIDTH : PUBLIC_WIRE_WIDTH
+                + (LEGACY_PRIV_WIRE_WIDTH - LEGACY_PUBLIC_WIRE_WIDTH),
+            ] = arr[:, LEGACY_PUBLIC_WIRE_WIDTH:LEGACY_PRIV_WIRE_WIDTH]
+            return out
+        return None
     return None
 
 
@@ -299,7 +318,7 @@ def init_privq_from_actor(
     *,
     seed: int = 42,
 ) -> ParamsDict:
-    """Warm-start PrivQCritic from Actor params with zero-init priv stem cols (112..127) and Q heads."""
+    """Warm-start PrivQCritic from Actor params with zero-init priv stem cols (128..143) and Q heads."""
     if not privq_cfg.is_priv_qcritic:
         raise ValueError("init_privq_from_actor requires privq_cfg.is_priv_qcritic=True")
     dst = init_model_params(privq_cfg, seed=seed)
@@ -633,7 +652,7 @@ def load_opt_state_safetensors(
     strict: bool = True,
     device: jax.Device | None = None,
 ) -> Any:
-    """Load `OptState` from `opt_state.safetensors`, verifying exact keys, shapes, and finiteness."""
+    """Load `OptState` from `opt_state.safetensors`, verifying keys/finiteness and expanding legacy `stem.w`."""
     from .optim import OptState, init_opt_state
 
     raw = st_load_numpy(str(path))

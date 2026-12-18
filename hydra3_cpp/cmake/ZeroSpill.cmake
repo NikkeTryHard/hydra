@@ -143,6 +143,7 @@ set_tests_properties(hydra3_v72_phase0_zero_spill PROPERTIES LABELS "cpu;spill;v
 add_test(NAME hydra3_v72_wire_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_mahcu_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_wire_gpu>
         v72_wire_extend_public_kernel
+        v72_tenpai_dama_yaku_kernel
         v72_wire_extend_priv_kernel
 )
 set_tests_properties(hydra3_v72_wire_zero_spill PROPERTIES LABELS "cpu;spill;v72")
@@ -196,9 +197,15 @@ add_test(NAME hydra3_v72_heads_zero_spill
         v72_pma4_pool_bwd_kernel
         v72_extract_slices_kernel
         v72_scatter_add_slices_kernel
+        v72_rank4_ce_count_active_kernel
         v72_rank4_ce_loss_bwd_kernel
+        v72_rank4_ce_loss_bwd_bs0_kernel
+        v72_bce_count_active_kernel
         v72_bce_logits_loss_bwd_kernel
+        v72_bce_logits_loss_bwd_idx0_kernel
+        v72_cand_mse_count_active_kernel
         v72_cand_mse_loss_bwd_kernel
+        v72_cand_mse_loss_bwd_idx0_kernel
 )
 set_tests_properties(hydra3_v72_heads_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 
@@ -233,6 +240,7 @@ add_test(NAME hydra3_v72_model_zero_spill
         v72_small_out_proj_bwd_kernel
         v72_b1_regather_tokens_kernel
         v72_dist_q_active_scales_kernel
+        v72_dist_q_finalize_scales_kernel
         v72_dist_q_rank4_loss_bwd_kernel
         v72_dist_q_rank4_opp_ce_bwd_kernel
         v72_add_f32_inplace_kernel
@@ -299,6 +307,7 @@ add_test(NAME hydra3_v72_rl_zero_spill
         v72_ema_update_f32_kernel
         v72_mask_tv_heldout_critic_targets_kernel
         v72_mask_nonhero_actor_aux_kernel
+        v72_count_hero_per_tick_kernel
         v72_accum_decoupled_cstar_kernel
         v72_accum_hero_style_stats_kernel
         v72_critic_ev_stats_kernel

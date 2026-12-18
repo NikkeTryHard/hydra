@@ -1633,14 +1633,18 @@ struct ImagDealBatch {
     AlignedSlab<i32> game_ids;  // [n_imag]
     AlignedSlab<i32> seat_ids;  // [n_imag] opening dealer / actor seat (0..3)
     AlignedSlab<i32> draw_idx;  // [n_imag] 0 = real (if include_real), 1..M = imaginary reshuffle
-    AlignedSlab<u16> tok_pub_u16;  // [n_imag, 39, 112]
-    AlignedSlab<u16> tok_pub_pad128_u16;  // [n_imag, 39, 128]
+    AlignedSlab<u16> tok_pub_u16;  // [n_imag, 39, 128]
+    AlignedSlab<u16> tok_pub_pad128_u16;  // [n_imag, 39, 128] (aliases tok_pub_u16)
     AlignedSlab<u16> priv_extra_u16;  // [n_imag, 39, 16]
     AlignedSlab<u32> events_u32;  // [n_imag, 72]
     AlignedSlab<i32> event_lens;  // [n_imag]
     std::vector<State> states;  // populated only when store_states=true (unit tests)
 
     void ensure(int n_rows) {
+        static_assert(
+            kTpuTokenWidthV72 == 128 && kTpuTokenFloatsV72 == 39 * 128,
+            "ImagDealBatch expects 128-wide v7.2 public wire"
+        );
         const int need = std::max(1, n_rows);
         if (cap_rows >= need && tok_pub_u16.ptr != nullptr) {
             return;
@@ -1653,7 +1657,7 @@ struct ImagDealBatch {
         seat_ids.allocate(nu);
         draw_idx.allocate(nu);
         tok_pub_u16.allocate(nu * static_cast<std::size_t>(kTpuTokenFloatsV72));
-        tok_pub_pad128_u16.allocate(nu * 39U * 128U);
+        tok_pub_pad128_u16.alias(tok_pub_u16.owner, tok_pub_u16.ptr, nu * 39U * 128U);
         priv_extra_u16.allocate(
             nu * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72)
         );
@@ -1673,9 +1677,9 @@ struct CohortBuffers {
     // (512-byte aligned per slice) so pure self-play uploads once with 0.000 ms pack copy!
     FlatRawKLayout raw1_layout{};
     AlignedSlab<u32> raw1_u32;  // [raw1_layout.total_words]
-    AlignedSlab<u16> tok_pub;  // [B, 39, 112] BF16 raw uint16 bits
+    AlignedSlab<u16> tok_pub;  // [B, 39, 128] BF16 raw uint16 bits (aliases tok_pub_pad128)
     AlignedSlab<u16>
-        tok_pub_pad128;  // [B, 39, 128] BF16 raw uint16 bits (aliased into raw1_u32, cols 112..127 = 0)
+        tok_pub_pad128;  // [B, 39, 128] BF16 raw uint16 bits (aliased into raw1_u32, full 128 cols)
     AlignedSlab<u16> priv_extra;  // [B, 39, 16]  BF16 raw uint16 bits
     AlignedSlab<u32> events_u32;  // [B, 72]
     AlignedSlab<i32> event_lens;  // [B]
@@ -1765,7 +1769,7 @@ struct CohortBuffers {
         int n_min = 0;
         bool fits = true;
 
-        AlignedSlab<u16> maj_tok_u16;  // [b_maj, 39, 112]
+        AlignedSlab<u16> maj_tok_u16;  // [b_maj, 39, 128] (aliases maj_tok_pad128_u16)
         AlignedSlab<u16> maj_tok_pad128_u16;  // [b_maj, 39, 128]
         AlignedSlab<u32> maj_events_u32;  // [b_maj, 72]
         AlignedSlab<i32> maj_event_lens;  // [b_maj]
@@ -1774,7 +1778,7 @@ struct CohortBuffers {
         AlignedSlab<i32> maj_cand_offsets;  // [b_maj]
         AlignedSlab<i32> maj_idx;  // [b_maj] (game id in 0..B-1, or B sentinel)
 
-        AlignedSlab<u16> min_tok_u16;  // [b_min, 39, 112]
+        AlignedSlab<u16> min_tok_u16;  // [b_min, 39, 128] (aliases min_tok_pad128_u16)
         AlignedSlab<u16> min_tok_pad128_u16;  // [b_min, 39, 128]
         AlignedSlab<u32> min_events_u32;  // [b_min, 72]
         AlignedSlab<i32> min_event_lens;  // [b_min]
@@ -1787,6 +1791,10 @@ struct CohortBuffers {
         AlignedSlab<u8> use_minor_u8;  // [B] exact 0/1 partition mask
 
         void ensure(int b_total, int bm, int bn) {
+            static_assert(
+                kTpuTokenWidthV72 == 128 && kTpuTokenFloatsV72 == 39 * 128,
+                "PartitionBuffers expects 128-wide v7.2 public wire"
+            );
             if (bm < 0 || bn < 0) {
                 throw std::invalid_argument(
                     "pack_partitioned_step: b_maj and b_min must be non-negative"
@@ -1797,10 +1805,12 @@ struct CohortBuffers {
             }
             b_maj = bm;
             b_min = bn;
-            maj_tok_u16.allocate(
+            maj_tok_pad128_u16.allocate(static_cast<std::size_t>(bm) * 39U * 128U);
+            maj_tok_u16.alias(
+                maj_tok_pad128_u16.owner,
+                maj_tok_pad128_u16.ptr,
                 static_cast<std::size_t>(bm) * static_cast<std::size_t>(kTpuTokenFloatsV72)
             );
-            maj_tok_pad128_u16.allocate(static_cast<std::size_t>(bm) * 39U * 128U);
             maj_events_u32.allocate(static_cast<std::size_t>(bm) * 72U);
             maj_event_lens.allocate(static_cast<std::size_t>(bm));
             maj_desc_bk.allocate(static_cast<std::size_t>(bm) * 32U * 16U);
@@ -1808,10 +1818,12 @@ struct CohortBuffers {
             maj_cand_offsets.allocate(static_cast<std::size_t>(bm));
             maj_idx.allocate(static_cast<std::size_t>(bm));
 
-            min_tok_u16.allocate(
+            min_tok_pad128_u16.allocate(static_cast<std::size_t>(bn) * 39U * 128U);
+            min_tok_u16.alias(
+                min_tok_pad128_u16.owner,
+                min_tok_pad128_u16.ptr,
                 static_cast<std::size_t>(bn) * static_cast<std::size_t>(kTpuTokenFloatsV72)
             );
-            min_tok_pad128_u16.allocate(static_cast<std::size_t>(bn) * 39U * 128U);
             min_events_u32.allocate(static_cast<std::size_t>(bn) * 72U);
             min_event_lens.allocate(static_cast<std::size_t>(bn));
             min_desc_bk.allocate(static_cast<std::size_t>(bn) * 32U * 16U);
@@ -1827,10 +1839,13 @@ struct CohortBuffers {
     PartitionBuffers part;
 
     void init(int b, int tc_mult = 16, bool enable_aivat_vr2 = false) {
+        static_assert(
+            kTpuTokenWidthV72 == 128 && kTpuTokenFloatsV72 == 39 * 128,
+            "CohortBuffers expects 128-wide v7.2 public wire"
+        );
         batch = b;
         max_tc = b * tc_mult;
         const std::size_t bu = static_cast<std::size_t>(b);
-        tok_pub.allocate(bu * static_cast<std::size_t>(kTpuTokenFloatsV72));
 
         // Back all 10 rollout/training fields directly in ONE 4 KiB-aligned raw1_u32 slab
         // (exact flat_raw_k_slices(1, b) layout, 512-byte aligned per slice -> 0 pack memcpy!).
@@ -1845,6 +1860,11 @@ struct CohortBuffers {
             );
         };
         bind_raw1(tok_pub_pad128, raw1_layout.tok_pub_pad128_u16, bu * 39U * 128U);
+        tok_pub.alias(
+            tok_pub_pad128.owner,
+            tok_pub_pad128.ptr,
+            bu * static_cast<std::size_t>(kTpuTokenFloatsV72)
+        );
         bind_raw1(
             priv_extra,
             raw1_layout.priv_extra_u16,
@@ -3026,7 +3046,7 @@ public:
     // Reshuffles every newly-started kyoku in `cohort` (kyoku_done != 0 && term_done == 0, or all
     // valid opening-deal lanes when only_kyoku_done=false) into `imag_deal_m` i.i.d. Philox-4x32-10
     // 136-tile opening deals (plus the real opening deal as draw_idx=0 when include_real=true) and
-    // encodes [N_imag, 39, 112], [N_imag, 39, 128] (pad128), [N_imag, 39, 16] (priv_extra),
+    // encodes [N_imag, 39, 128] (tok_pub / pad128 alias), [N_imag, 39, 16] (priv_extra),
     // [N_imag, 72] events_u32, and [N_imag] event_lens in parallel.
     void materialize_imag_deals_into(
         int cohort,
@@ -3260,8 +3280,8 @@ public:
     }
 
     // Wave-8 Host-side maj/min partition pack (AVX-512 memcpy in ~30us vs 235us/step TPU gather_fusion!).
-    // Partitions cohort games into contiguous pre-padded [b_maj, ...] and [b_min, ...] slabs with both
-    // [39, 112] (optional via `include_tok96`) and 128-aligned [39, 128] tokens + dense [32, 16] desc_bk.
+    // Partitions cohort games into contiguous pre-padded [b_maj, ...] and [b_min, ...] slabs with
+    // full 128-wide [39, 128] tokens (tok_u16 aliases tok_pad128_u16) + dense [32, 16] desc_bk.
     bool pack_partitioned_step(
         int cohort,
         const u8* use_minor,
@@ -3269,6 +3289,7 @@ public:
         int b_min,
         bool include_tok96 = true
     ) {
+        (void)include_tok96;
         check_cohort(cohort);
         if (use_minor == nullptr) {
             throw std::invalid_argument("pack_partitioned_step: use_minor must not be null");
@@ -3318,14 +3339,6 @@ public:
                     const std::size_t ju = static_cast<std::size_t>(j);
                     if (j < n_maj) {
                         const std::size_t gu = static_cast<std::size_t>(pt.maj_idx.ptr[j]);
-                        if (include_tok96) {
-                            std::memcpy(
-                                pt.maj_tok_u16.ptr +
-                                    ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
-                                bf.tok_pub.ptr + gu * static_cast<std::size_t>(kTpuTokenFloatsV72),
-                                static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
-                            );
-                        }
                         std::memcpy(
                             pt.maj_tok_pad128_u16.ptr + ju * 39U * 128U,
                             bf.tok_pub_pad128.ptr + gu * 39U * 128U,
@@ -3345,14 +3358,6 @@ public:
                         pt.maj_legal_counts.ptr[j] = bf.legal_counts.ptr[gu];
                         pt.maj_cand_offsets.ptr[j] = bf.cand_offsets.ptr[gu];
                     } else {
-                        if (include_tok96) {
-                            std::memset(
-                                pt.maj_tok_u16.ptr +
-                                    ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
-                                0,
-                                static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
-                            );
-                        }
                         std::memset(
                             pt.maj_tok_pad128_u16.ptr + ju * 39U * 128U,
                             0,
@@ -3369,14 +3374,6 @@ public:
                     const std::size_t ju = static_cast<std::size_t>(j);
                     if (j < n_min) {
                         const std::size_t gu = static_cast<std::size_t>(pt.min_idx.ptr[j]);
-                        if (include_tok96) {
-                            std::memcpy(
-                                pt.min_tok_u16.ptr +
-                                    ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
-                                bf.tok_pub.ptr + gu * static_cast<std::size_t>(kTpuTokenFloatsV72),
-                                static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
-                            );
-                        }
                         std::memcpy(
                             pt.min_tok_pad128_u16.ptr + ju * 39U * 128U,
                             bf.tok_pub_pad128.ptr + gu * 39U * 128U,
@@ -3396,14 +3393,6 @@ public:
                         pt.min_legal_counts.ptr[j] = bf.legal_counts.ptr[gu];
                         pt.min_cand_offsets.ptr[j] = bf.cand_offsets.ptr[gu];
                     } else {
-                        if (include_tok96) {
-                            std::memset(
-                                pt.min_tok_u16.ptr +
-                                    ju * static_cast<std::size_t>(kTpuTokenFloatsV72),
-                                0,
-                                static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
-                            );
-                        }
                         std::memset(
                             pt.min_tok_pad128_u16.ptr + ju * 39U * 128U,
                             0,
@@ -3797,17 +3786,11 @@ private:
         u16* pub_dst = out.tok_pub_u16.ptr + ru * static_cast<std::size_t>(kTpuTokenFloatsV72);
         encode_actor_tokens_v72_fast(tables_, s, rules_, meta_, false, pub_dst, nullptr);
         u16* pad_dst = out.tok_pub_pad128_u16.ptr + ru * 39U * 128U;
-        for (int r = 0; r < 39; ++r) {
-            u16* row_dst = pad_dst + static_cast<std::size_t>(r) * 128U;
+        if (pad_dst != pub_dst) {
             std::memcpy(
-                row_dst,
-                pub_dst + static_cast<std::size_t>(r) * static_cast<std::size_t>(kTpuTokenWidthV72),
-                static_cast<std::size_t>(kTpuTokenWidthV72) * sizeof(u16)
-            );
-            std::memset(
-                row_dst + static_cast<std::size_t>(kTpuTokenWidthV72),
-                0,
-                static_cast<std::size_t>(128 - kTpuTokenWidthV72) * sizeof(u16)
+                pad_dst,
+                pub_dst,
+                static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
             );
         }
         encode_priv_extra_v72(
@@ -4069,17 +4052,11 @@ private:
         u16* pub_dst = bf.tok_pub.ptr + gu * static_cast<std::size_t>(kTpuTokenFloatsV72);
         encode_actor_tokens_v72_fast(tables_, s, rules_, meta_, true, pub_dst, nullptr);
         u16* pad_dst = bf.tok_pub_pad128.ptr + gu * 39U * 128U;
-        for (int r = 0; r < 39; ++r) {
-            u16* row_dst = pad_dst + static_cast<std::size_t>(r) * 128U;
+        if (pad_dst != pub_dst) {
             std::memcpy(
-                row_dst,
-                pub_dst + static_cast<std::size_t>(r) * static_cast<std::size_t>(kTpuTokenWidthV72),
-                static_cast<std::size_t>(kTpuTokenWidthV72) * sizeof(u16)
-            );
-            std::memset(
-                row_dst + static_cast<std::size_t>(kTpuTokenWidthV72),
-                0,
-                static_cast<std::size_t>(128 - kTpuTokenWidthV72) * sizeof(u16)
+                pad_dst,
+                pub_dst,
+                static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
             );
         }
 
@@ -4124,19 +4101,13 @@ private:
         u16* pub_dst = bf.tok_pub.ptr +
             static_cast<std::size_t>(g) * static_cast<std::size_t>(kTpuTokenFloatsV72);
         encode_actor_tokens_v72_fast(tables_, s, rules_, meta_, false, pub_dst, &sh);
-        // Mirror public tokens into 128-aligned [B, 39, 128] slab (cols 112..127 = 0)
+        // Full 128-wide public wire aliases directly into raw1_u32 (tok_pub_pad128 == tok_pub).
         u16* pad_dst = bf.tok_pub_pad128.ptr + static_cast<std::size_t>(g) * 39U * 128U;
-        for (int r = 0; r < 39; ++r) {
-            u16* row_dst = pad_dst + static_cast<std::size_t>(r) * 128U;
+        if (pad_dst != pub_dst) {
             std::memcpy(
-                row_dst,
-                pub_dst + static_cast<std::size_t>(r) * static_cast<std::size_t>(kTpuTokenWidthV72),
-                static_cast<std::size_t>(kTpuTokenWidthV72) * sizeof(u16)
-            );
-            std::memset(
-                row_dst + static_cast<std::size_t>(kTpuTokenWidthV72),
-                0,
-                static_cast<std::size_t>(128 - kTpuTokenWidthV72) * sizeof(u16)
+                pad_dst,
+                pub_dst,
+                static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
             );
         }
 
@@ -4266,6 +4237,9 @@ private:
         int dst_g,
         bool encode_priv
     ) noexcept {
+        if (src_g == dst_g) {
+            return;
+        }
         const std::size_t su = static_cast<std::size_t>(src_g);
         const std::size_t du = static_cast<std::size_t>(dst_g);
 
@@ -4278,15 +4252,17 @@ private:
         bf.init_dealer.ptr[du] = bf.init_dealer.ptr[su];
         bf.kyotaku.ptr[du] = bf.kyotaku.ptr[su];
         std::memcpy(
-            bf.tok_pub.ptr + du * static_cast<std::size_t>(kTpuTokenFloatsV72),
-            bf.tok_pub.ptr + su * static_cast<std::size_t>(kTpuTokenFloatsV72),
-            static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
-        );
-        std::memcpy(
             bf.tok_pub_pad128.ptr + du * 39U * 128U,
             bf.tok_pub_pad128.ptr + su * 39U * 128U,
             39U * 128U * sizeof(u16)
         );
+        if (bf.tok_pub.ptr != bf.tok_pub_pad128.ptr) {
+            std::memcpy(
+                bf.tok_pub.ptr + du * static_cast<std::size_t>(kTpuTokenFloatsV72),
+                bf.tok_pub.ptr + su * static_cast<std::size_t>(kTpuTokenFloatsV72),
+                static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
+            );
+        }
         if (encode_priv) {
             std::memcpy(
                 bf.priv_extra.ptr +

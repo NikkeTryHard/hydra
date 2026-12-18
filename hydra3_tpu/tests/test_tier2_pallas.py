@@ -14,7 +14,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hydra3_tpu.config import V72ModelConfig, build_edge_type_39x39
+from hydra3_tpu.config import PUBLIC_WIRE_WIDTH, V72ModelConfig, build_edge_type_39x39
 from hydra3_tpu.kernels.attn_s39_packed import (
     make_attn3_fused_ar_op,
     make_attn_s39_packed_op,
@@ -351,7 +351,9 @@ def test_event_gru_and_rollout_mega() -> None:
     edge_np = build_edge_type_39x39()
     rng = np.random.default_rng(19)
     B = 8
-    tok = jnp.asarray(rng.normal(0, 0.5, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(
+        rng.normal(0, 0.5, (B, 39, PUBLIC_WIRE_WIDTH)).astype(np.float32), dtype=jnp.bfloat16
+    )
     ev = jnp.asarray(rng.integers(0, 1 << 20, size=(B, 72), dtype=np.uint32))
     el = jnp.asarray([0, 1, 7, 8, 9, 35, 71, 72], dtype=jnp.int32)
     dy = jnp.asarray(rng.normal(0, 0.2, (B, 39, 384)).astype(np.float32), dtype=jnp.bfloat16)
@@ -420,7 +422,9 @@ def test_full_6l_wave56_backbone_and_split_stem() -> None:
     # 1. Full 6-layer Actor backbone Fwd + Bwd with Wave-5/6 fused train_ops vs XLA reference
     a_cfg = V72ModelConfig.from_preset("14m", is_priv_qcritic=False)
     ap = init_model_params(a_cfg, seed=17)
-    tok = jnp.asarray(rng.normal(0, 0.4, (B, 39, 112)).astype(np.float32), dtype=jnp.bfloat16)
+    tok = jnp.asarray(
+        rng.normal(0, 0.4, (B, 39, PUBLIC_WIRE_WIDTH)).astype(np.float32), dtype=jnp.bfloat16
+    )
     ev = jnp.asarray(rng.integers(0, 1 << 20, size=(B, 72), dtype=np.uint32))
     el = jnp.asarray([0, 3, 8, 17, 45, 72], dtype=jnp.int32)
     dy = jnp.asarray(rng.normal(0, 0.2, (B, 39, 384)).astype(np.float32), dtype=jnp.bfloat16)
@@ -446,7 +450,7 @@ def test_full_6l_wave56_backbone_and_split_stem() -> None:
     bb_grad_rel = max(_rel(gr[k], gw[k]) for k in bb_keys)
     assert bb_grad_rel < 3.5e-2, f"Full 6L Wave-5/6 backbone grad rel={bb_grad_rel}"
 
-    # 2. Split-stem PrivQ parity vs concatenated [B, 39, 128] (Fwd + Bwd)
+    # 2. Split-stem PrivQ parity vs concatenated [B, 39, 144] (Fwd + Bwd)
     q_cfg = V72ModelConfig.from_preset("14m", is_priv_qcritic=True)
     qp = init_model_params(q_cfg, seed=29)
     priv_ex = jnp.asarray(rng.normal(0, 0.4, (B, 39, 16)).astype(np.float32), dtype=jnp.bfloat16)

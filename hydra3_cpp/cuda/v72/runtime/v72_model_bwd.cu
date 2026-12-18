@@ -11,6 +11,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "../common/v72_heads_detail.cuh"
 #include "hydra3/kernels/v8_attn.cuh"
 #include "hydra3/kernels/v8_belief_cd1.cuh"
 #include "hydra3/kernels/v8_heads_opt.cuh"
@@ -1629,6 +1630,9 @@ template <int kN, int kVec>
     const SmallOutProjBwdArgs& a,
     cudaStream_t stream
 ) {
+    if (!gh200::v72_use_gh200_opt()) {
+        return false;
+    }
     if (a.rows <= 0) {
         return true;
     }
@@ -1664,7 +1668,14 @@ struct B2ProjBwdScatterArgs {
 
 // Single-pass fused B2a wait + B2b danger backward (untranspose + dB + dW + dX + scatter-add into
 // d_encoded_f32): cuts HBM traffic 2.8x and kills 4 N=3 Turing cutlass_75_align1 GEMMs (STACK: 0).
-__global__ void __launch_bounds__(128, 6) v72_b2_proj_bwd_scatter_kernel(B2ProjBwdScatterArgs a) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
+constexpr int kB2ProjBwdMinBlocks = 6;
+#else
+constexpr int kB2ProjBwdMinBlocks = 4;
+#endif
+__global__ void __launch_bounds__(128, kB2ProjBwdMinBlocks) v72_b2_proj_bwd_scatter_kernel(
+    B2ProjBwdScatterArgs a
+) {
     alignas(16) __shared__ Bf16 s_w[6][128];
     alignas(16) __shared__ float s_dw[4][128];
     __shared__ float s_db[4][6];
@@ -1851,6 +1862,9 @@ __global__ void __launch_bounds__(128, 6) v72_b2_proj_bwd_scatter_kernel(B2ProjB
     const B2ProjBwdScatterArgs& a,
     cudaStream_t stream
 ) {
+    if (!gh200::v72_use_gh200_opt()) {
+        return false;
+    }
     if (a.batch <= 0 || (a.d_wait_b3_34 == nullptr && a.d_danger_b3_34 == nullptr)) {
         return true;
     }
@@ -2184,7 +2198,7 @@ void v72_model_backward_and_loss(
                 sa.opp_ce_weight = has_q_rk4_opp ? tgt.q_rank4_weight : 0.0F;
                 const unsigned int raw_sblk = static_cast<unsigned int>((TC + 255) / 256);
                 const unsigned int sblk = (raw_sblk < 256U) ? raw_sblk : 256U;
-                if (sblk > 1U) {
+                if (use_gh200 && sblk > 1U) {
                     detail::ck_cuda(
                         cudaMemsetAsync(ws.bwd_scalar_scratch, 0, 3U * sizeof(float), stream),
                         "v72 zero dist_q active sums"
@@ -2430,7 +2444,7 @@ void v72_model_backward_and_loss(
                     stream
                 );
             } else if (has_q_loss) {
-                launch_v72_cand_mse_loss_bwd(
+                (use_gh200 ? launch_v72_cand_mse_loss_bwd_multi_cta : launch_v72_cand_mse_loss_bwd)(
                     {TC, tgt.q_weight},
                     ws.logits_out,
                     tgt.q_targets,
@@ -2818,7 +2832,7 @@ void v72_model_backward_and_loss(
             "v72 zero d_cr_h2"
         );
         if (has_rk4) {
-            launch_v72_rank4_ce_loss_bwd(
+            (use_gh200 ? launch_v72_rank4_ce_loss_bwd_multi_cta : launch_v72_rank4_ce_loss_bwd)(
                 {B, tgt.rank4_weight},
                 ws.rank4_logits,
                 tgt.rank4_targets,
@@ -3163,7 +3177,7 @@ void v72_model_backward_and_loss(
         const bool has_b2_danger =
             (tgt.b2_danger_targets != nullptr && tgt.b2_danger_weight > 0.0F);
         if (has_b2_wait) {
-            launch_v72_bce_logits_loss_bwd(
+            (use_gh200 ? launch_v72_bce_logits_loss_bwd_multi_cta : launch_v72_bce_logits_loss_bwd)(
                 {B * 102, tgt.b2_wait_weight},
                 ws.b2_wait_logits,
                 tgt.b2_wait_targets,
@@ -3173,7 +3187,7 @@ void v72_model_backward_and_loss(
             );
         }
         if (has_b2_danger) {
-            launch_v72_bce_logits_loss_bwd(
+            (use_gh200 ? launch_v72_bce_logits_loss_bwd_multi_cta : launch_v72_bce_logits_loss_bwd)(
                 {B * 102, tgt.b2_danger_weight},
                 ws.b2_danger_logits,
                 tgt.b2_danger_targets,

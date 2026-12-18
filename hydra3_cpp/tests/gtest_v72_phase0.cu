@@ -101,7 +101,7 @@ TEST(V72Phase0, ConfigParamBudgetsAndWireContracts) {
     EXPECT_TRUE(q21.is_priv_qcritic);
     EXPECT_EQ(q54.width, 640);
     EXPECT_EQ(sizeof(mahcu::PublicEventV72), 4U);
-    EXPECT_EQ(mahcu::kWireVersionV72, 5);
+    EXPECT_EQ(mahcu::kWireVersionV72, 6);
 }
 
 TEST(V72Phase0, EstimateParamCountMatchesAllocatedSlices) {
@@ -1168,7 +1168,8 @@ TEST(V72Phase0, P0WireHasAka5MeldAndGpuKokushiPrivQParity) {
     DevBuf<mahcu::u16> d_t71(h_tok71.size()), d_t72(ref_tok72.size()), d_p72(ref_priv72.size());
     d_st.copy_from({st});
     d_t71.copy_from(h_tok71);
-    const mahcu::cuda_detail::PacketV72Config pcfg{1, rules, meta};
+    mahcu::cuda_detail::PacketV72Config pcfg{1, rules, meta};
+    pcfg.tables = dev_tables;
     mahcu::cuda_detail::launch_packet_v72_public_state(
         d_st.ptr,
         pcfg,
@@ -1186,25 +1187,50 @@ TEST(V72Phase0, P0WireHasAka5MeldAndGpuKokushiPrivQParity) {
     EXPECT_EQ(d_t72.copy_to(), ref_tok72);
     EXPECT_EQ(d_p72.copy_to(), ref_priv72);
 
-    // Check Kokushi waits & tenpai flags directly on priv72 (shifted to cols 112..127):
-    EXPECT_EQ(ref_priv72[35U * mahcu::kPrivTokenWidthV72 + 114U], bf1);  // seat 1 tenpai == 1
-    EXPECT_EQ(ref_priv72[36U * mahcu::kPrivTokenWidthV72 + 114U], bf1);  // seat 2 tenpai == 1
-    EXPECT_EQ(ref_priv72[35U * mahcu::kPrivTokenWidthV72 + 122U], bf1);  // seat 1 dama tenpai == 1
-    EXPECT_EQ(ref_priv72[36U * mahcu::kPrivTokenWidthV72 + 122U], bf1);  // seat 2 dama tenpai == 1
-    EXPECT_EQ(ref_priv72[0U * mahcu::kPrivTokenWidthV72 + 116U], bf1);  // seat 1 waits on 1m
-    EXPECT_EQ(ref_priv72[33U * mahcu::kPrivTokenWidthV72 + 116U], bf1);  // seat 1 waits on Chun
+    // Check Kokushi waits & tenpai flags directly on priv72 (shifted to cols 128..143):
+    constexpr std::size_t kPrivBase = static_cast<std::size_t>(mahcu::kTokenWidthV72);
     EXPECT_EQ(
-        ref_priv72[0U * mahcu::kPrivTokenWidthV72 + 120U],
+        ref_priv72[35U * mahcu::kPrivTokenWidthV72 + kPrivBase + 2U],
+        bf1
+    );  // seat 1 tenpai == 1
+    EXPECT_EQ(
+        ref_priv72[36U * mahcu::kPrivTokenWidthV72 + kPrivBase + 2U],
+        bf1
+    );  // seat 2 tenpai == 1
+    EXPECT_EQ(
+        ref_priv72[35U * mahcu::kPrivTokenWidthV72 + kPrivBase + 10U],
+        bf1
+    );  // seat 1 dama tenpai == 1
+    EXPECT_EQ(
+        ref_priv72[36U * mahcu::kPrivTokenWidthV72 + kPrivBase + 10U],
+        bf1
+    );  // seat 2 dama tenpai == 1
+    EXPECT_EQ(
+        ref_priv72[0U * mahcu::kPrivTokenWidthV72 + kPrivBase + 4U],
+        bf1
+    );  // seat 1 waits on 1m
+    EXPECT_EQ(
+        ref_priv72[33U * mahcu::kPrivTokenWidthV72 + kPrivBase + 4U],
+        bf1
+    );  // seat 1 waits on Chun
+    EXPECT_EQ(
+        ref_priv72[0U * mahcu::kPrivTokenWidthV72 + kPrivBase + 8U],
         bf1
     );  // seat 1 nonfuriten danger 1m
-    EXPECT_EQ(ref_priv72[0U * mahcu::kPrivTokenWidthV72 + 126U], bf1);  // dama wait on 1m
-    EXPECT_EQ(ref_priv72[8U * mahcu::kPrivTokenWidthV72 + 117U], bf1);  // seat 2 waits on 9m
     EXPECT_EQ(
-        ref_priv72[0U * mahcu::kPrivTokenWidthV72 + 117U],
+        ref_priv72[0U * mahcu::kPrivTokenWidthV72 + kPrivBase + 14U],
+        bf1
+    );  // dama wait on 1m
+    EXPECT_EQ(
+        ref_priv72[8U * mahcu::kPrivTokenWidthV72 + kPrivBase + 5U],
+        bf1
+    );  // seat 2 waits on 9m
+    EXPECT_EQ(
+        ref_priv72[0U * mahcu::kPrivTokenWidthV72 + kPrivBase + 5U],
         bf0
     );  // seat 2 does NOT wait on 1m
     EXPECT_EQ(
-        ref_priv72[38U * mahcu::kPrivTokenWidthV72 + 123U],
+        ref_priv72[38U * mahcu::kPrivTokenWidthV72 + kPrivBase + 11U],
         mahcu::token_wire_detail::float_to_bfloat16_bits(2.0F / 3.0F)
     );
 

@@ -814,11 +814,11 @@ __global__ void __launch_bounds__(256, 4) v72_r4_pick_actions_kernel(R4PickArgs 
 // Kernel 5b: Latch newly kyoku-settled rollout lanes (done != 0 || round/honba changed) or all
 // remaining lanes at D_max (`force_all != 0`) into preallocated leaf buffers (1 warp/lane, STACK: 0).
 struct R4LatchArgs {
-    const std::uint16_t* roll_priv = nullptr;  // [lanes, 39 * 128]
+    const std::uint16_t* roll_priv = nullptr;  // [lanes, 39 * 144]
     const mahcu::LaneRolloutMeta* roll_meta = nullptr;  // [lanes]
     const U32* roll_ev = nullptr;  // optional [lanes, 72]
     const std::int32_t* roll_evl = nullptr;  // optional [lanes]
-    std::uint16_t* latched_priv = nullptr;  // [lanes, 39 * 128]
+    std::uint16_t* latched_priv = nullptr;  // [lanes, 39 * 144]
     mahcu::LaneRolloutMeta* latched_meta = nullptr;  // [lanes]
     U32* latched_ev = nullptr;  // optional [lanes, 72]
     std::int32_t* latched_evl = nullptr;  // optional [lanes]
@@ -843,7 +843,7 @@ __global__ void __launch_bounds__(128, 4) v72_r4_latch_kyoku_end_kernel(R4LatchA
     if (!settled) {
         return;
     }
-    // 39 * 128 * sizeof(uint16_t) = 9984 bytes = 624 exact 16-byte uint4 vectors per lane.
+    // 39 * 144 * sizeof(uint16_t) = 11232 bytes = 702 exact 16-byte uint4 vectors per lane.
     constexpr int kPrivVec4 = (kV72PrivWireFloats * 2) / 16;
     const auto* src_u4 = reinterpret_cast<const uint4*>(
         a.roll_priv + static_cast<Sz>(g) * static_cast<Sz>(kV72PrivWireFloats)
@@ -2696,7 +2696,7 @@ V72SearchR34Result V72SearchR34Engine::search_state(
         }
     }
 
-    // 2. Encode root public [39, 112] wire + legal descriptors + public events on GPU (B=1)
+    // 2. Encode root public [39, 128] wire + legal descriptors + public events on GPU (B=1)
     batch_root1_->upload_state_broadcast_async(root_state, 1, stream);
     mahcu::PacketV72DenseViews pv{};
     pv.tok_v71_bf16 = d_root_tok71_;

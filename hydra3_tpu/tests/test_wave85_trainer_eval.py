@@ -62,7 +62,7 @@ import _mahcu_tpu_ext as mext  # type: ignore[import-not-found]
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hydra3_tpu.config import V72ModelConfig, V72RlConfig
+from hydra3_tpu.config import PUBLIC_WIRE_WIDTH, V72ModelConfig, V72RlConfig
 from hydra3_tpu.eval_tpu import (
     _EVAL_WARMED_KEYS,
     _get_dual_greedy_step_part_packed_fn,
@@ -485,7 +485,7 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
     _s = sh["_s"]
     n_grp_total, n_grp_mb, B_micro = 32, 16, 2048
     crit_slab_s = CriticReplayGroup(
-        tok_pub_bf16=_s((4 * n_grp_total, B_micro, 39, 112), jnp.bfloat16),
+        tok_pub_bf16=_s((4 * n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
         priv_extra_bf16=_s((4 * n_grp_total, B_micro, 39, 16), jnp.bfloat16),
         events_u32=_s((4 * n_grp_total, B_micro, 72), jnp.uint32),
         event_lens=_s((4 * n_grp_total, B_micro), jnp.int32),
@@ -496,7 +496,7 @@ def test_1_critic_mb_step_zero_copy_tv_parity_and_hlo() -> None:
         hlgauss_mask=_s((4 * n_grp_total, B_micro), jnp.float32),
     )
     tv_ring_s = (
-        _s((16384, 39, 112), jnp.bfloat16),
+        _s((16384, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
         _s((16384, 39, 16), jnp.bfloat16),
         _s((16384, 72), jnp.uint32),
         _s((16384,), jnp.int32),
@@ -783,7 +783,7 @@ def test_2_sweep_and_gae_static_ema_parity_and_hlo() -> None:
     _s = sh["_s"]
     ng, Bm, Bc_p = 32, 2048, 512
     pkts_all_s = PackedRolloutGroup(
-        tok_pub_bf16=_s((ng, Bm, 39, 112), jnp.bfloat16),
+        tok_pub_bf16=_s((ng, Bm, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
         priv_extra_bf16=_s((ng, Bm, 39, 16), jnp.bfloat16),
         events_u32=_s((ng, Bm, 72), jnp.uint32),
         event_lens=_s((ng, Bm), jnp.int32),

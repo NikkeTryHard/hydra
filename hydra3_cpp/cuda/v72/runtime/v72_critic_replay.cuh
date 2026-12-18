@@ -29,7 +29,7 @@ struct V72CriticReplayRing {
     int write_wave = 0;
     int filled_waves = 0;
 
-    std::uint16_t* tok_priv = nullptr;  // [cap_ticks, B, 39, 128]
+    std::uint16_t* tok_priv = nullptr;  // [cap_ticks, B, 39, 144]
     U32* events_u32 = nullptr;  // [cap_ticks, B, 72] (if has_eg)
     std::int32_t* event_lens = nullptr;  // [cap_ticks, B] (if has_eg)
     std::int8_t* desc_compact = nullptr;  // [cap_ticks, cap_cands, 16]

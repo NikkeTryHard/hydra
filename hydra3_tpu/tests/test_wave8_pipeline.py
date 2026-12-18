@@ -2,7 +2,7 @@
 
 Verifies every Slice C integration deliverable strictly on CPU (`JAX_PLATFORMS=cpu`, zero GPU):
 1. `dispatch.py`: Wave-8 Option-A VMEM EditScorer default in `tier2` + `HYDRA3_TPU_LEGACY_EDIT_SC=1` fallback.
-2. `model.py`: Raw `u16` bitcast + `[B, 39, 128] -> [B, 39, 96]` slice + `desc_bk [B, 32, 16]` parity.
+2. `model.py`: Raw `u16` bitcast + `[B, 39, 128]` wire + `desc_bk [B, 32, 16]` parity.
 3. `trainer.py` hoisted `stack_backbone_weights_stage01`/`unstack_backbone_dweights_stage01` + unified
    `lax.fori_loop` Replay+G1-TV + co-accumulated `_fork_grad_fn` gradient & optimizer update parity on
    `14m` `tier2` (`interpret=True`, `detect_races=True`).
@@ -46,7 +46,7 @@ import _mahcu_tpu_ext as mext  # type: ignore[import-not-found]
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hydra3_tpu.config import V72ModelConfig, V72RlConfig, payoff_vector
+from hydra3_tpu.config import PUBLIC_WIRE_WIDTH, V72ModelConfig, V72RlConfig, payoff_vector
 from hydra3_tpu.eval_tpu import (
     _get_dual_greedy_step_full_fn,
     _get_dual_greedy_step_part_fn,
@@ -1071,7 +1071,7 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
     B_hero, B_opp, P = 432, 180, 256
 
     pkts_all_s = PackedRolloutGroup(
-        tok_pub_bf16=_s((n_grp_total, B_micro, 39, 112), jnp.bfloat16),
+        tok_pub_bf16=_s((n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
         priv_extra_bf16=_s((n_grp_total, B_micro, 39, 16), jnp.bfloat16),
         events_u32=_s((n_grp_total, B_micro, 72), jnp.uint32),
         event_lens=_s((n_grp_total, B_micro), jnp.int32),
@@ -1083,7 +1083,7 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         actor_seat=_s((n_grp_total, B_micro), jnp.int32),
     )
     crit_slab_s = CriticReplayGroup(
-        tok_pub_bf16=_s((4 * n_grp_total, B_micro, 39, 112), jnp.bfloat16),
+        tok_pub_bf16=_s((4 * n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
         priv_extra_bf16=_s((4 * n_grp_total, B_micro, 39, 16), jnp.bfloat16),
         events_u32=_s((4 * n_grp_total, B_micro, 72), jnp.uint32),
         event_lens=_s((4 * n_grp_total, B_micro), jnp.int32),
@@ -1094,7 +1094,7 @@ def test_offline_tpu_v6e_stablehlo_audit() -> None:
         hlgauss_mask=_s((4 * n_grp_total, B_micro), jnp.float32),
     )
     tv_ring_s = (
-        _s((16384, 39, 112), jnp.bfloat16),
+        _s((16384, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
         _s((16384, 39, 16), jnp.bfloat16),
         _s((16384, 72), jnp.uint32),
         _s((16384,), jnp.int32),

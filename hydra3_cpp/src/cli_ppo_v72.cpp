@@ -89,6 +89,8 @@ void print_ppo_v72_usage() {
         "  --muon-lr-ratio <F>       Muon 2D LR multiplier when --use-muon is active (default: "
         "3.0)\n"
         "  --muon-wd <F>             Cautious weight decay for Muon 2D matrices (default: 0.01)\n"
+        "  --critic-muon-wd <F>      Dedicated PrivQ Muon 2D weight decay (<0 = inherit "
+        "--muon-wd)\n"
         "  --bf16-ns / --no-bf16-ns  Run Muon NS in BF16 or FP32 (default: FP32 --no-bf16-ns)\n"
         "  --ns-mode <polar5|pion|pion32|pion23> Muon NS schedule (default: pion)\n"
         "  --enable-hyperball        Enable Frobenius-sphere Hyperball + Muown on w_sb1/2\n"
@@ -358,6 +360,8 @@ bool parse_ppo_frontier_opt(
         cfg.muon_lr_ratio = std::stof(need());
     } else if (a == "--muon-wd") {
         cfg.muon_wd = std::stof(need());
+    } else if (a == "--critic-muon-wd") {
+        cfg.critic_muon_wd = std::stof(need());
     } else if (a == "--bf16-ns") {
         cfg.bf16_ns = true;
     } else if (a == "--no-bf16-ns") {

@@ -922,6 +922,10 @@ NB_MODULE(_mahcu_tpu_ext, m) {
     m.attr("MORTAL_PACKED_BIN_CH") = nb::int_(hydra3::tpu_ext::kMortalPackedBinCh);
     m.attr("MORTAL_PACKED_BIN_WORDS") = nb::int_(hydra3::tpu_ext::kMortalPackedBinWords);
     m.attr("MORTAL_PACKED_CONT_CH") = nb::int_(hydra3::tpu_ext::kMortalPackedContCh);
+    m.attr("WIRE_VERSION_V72") = nb::int_(mahcu::kWireVersionV72);
+    m.attr("PUBLIC_WIRE_WIDTH") = nb::int_(hydra3::tpu_host::kTpuTokenWidthV72);
+    m.attr("PRIV_EXTRA_COLS") = nb::int_(hydra3::tpu_host::kTpuPrivExtraColsV72);
+    m.attr("PRIV_WIRE_WIDTH") = nb::int_(hydra3::tpu_host::kTpuPrivTokenWidthV72);
 
     m.def(
         "aivat_rl_chan_scale",

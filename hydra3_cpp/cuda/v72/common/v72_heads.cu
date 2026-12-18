@@ -849,6 +849,30 @@ void launch_v72_rank4_ce_loss_bwd(
     if (cfg.batch <= 0) {
         return;
     }
+    v72_rank4_ce_loss_bwd_kernel<<<1U, 256U, 0U, stream>>>(
+        cfg,
+        logits_f32,
+        targets_u8,
+        soft_targets_f32,
+        d_logits_out,
+        d_loss_sum_out,
+        nullptr
+    );
+    check_cuda(cudaGetLastError(), "v72_rank4_ce_loss_bwd");
+}
+
+void launch_v72_rank4_ce_loss_bwd_multi_cta(
+    const Rank4CeV72Config& cfg,
+    const float* logits_f32,
+    const std::uint8_t* targets_u8,
+    float* d_logits_out,
+    float* d_loss_sum_out,
+    cudaStream_t stream,
+    const float* soft_targets_f32
+) {
+    if (cfg.batch <= 0) {
+        return;
+    }
     const int total = cfg.batch * 4;
     const bool use_multi_cta =
         (total >= 1024) && (d_logits_out != logits_f32) && (d_logits_out != soft_targets_f32);
@@ -894,10 +918,32 @@ void launch_v72_rank4_ce_loss_bwd(
             nullptr
         );
     }
-    check_cuda(cudaGetLastError(), "v72_rank4_ce_loss_bwd");
+    check_cuda(cudaGetLastError(), "v72_rank4_ce_loss_bwd_multi_cta");
 }
 
 void launch_v72_bce_logits_loss_bwd(
+    const BceLogitsV72Config& cfg,
+    const float* logits_f32,
+    const float* targets_f32,
+    float* d_logits_out,
+    float* d_loss_sum_out,
+    cudaStream_t stream
+) {
+    if (cfg.numel <= 0) {
+        return;
+    }
+    v72_bce_logits_loss_bwd_kernel<<<1U, 256U, 0U, stream>>>(
+        cfg,
+        logits_f32,
+        targets_f32,
+        d_logits_out,
+        d_loss_sum_out,
+        nullptr
+    );
+    check_cuda(cudaGetLastError(), "v72_bce_logits_loss_bwd");
+}
+
+void launch_v72_bce_logits_loss_bwd_multi_cta(
     const BceLogitsV72Config& cfg,
     const float* logits_f32,
     const float* targets_f32,
@@ -944,10 +990,48 @@ void launch_v72_bce_logits_loss_bwd(
             nullptr
         );
     }
-    check_cuda(cudaGetLastError(), "v72_bce_logits_loss_bwd");
+    check_cuda(cudaGetLastError(), "v72_bce_logits_loss_bwd_multi_cta");
 }
 
 void launch_v72_cand_mse_loss_bwd(
+    const CandMseV72Config& cfg,
+    const float* q_pred_f32,
+    const float* q_target_f32,
+    const float* mask_opt,
+    float* d_q_pred_out,
+    float* d_loss_sum_out,
+    cudaStream_t stream
+) {
+    if (cfg.total_cands <= 0) {
+        return;
+    }
+    const unsigned int raw_blk = static_cast<unsigned int>((cfg.total_cands + 255) / 256);
+    const unsigned int blocks = (raw_blk < 256U) ? raw_blk : 256U;
+    if (mask_opt == nullptr) {
+        v72_cand_mse_loss_bwd_kernel<<<blocks, 256U, 0U, stream>>>(
+            cfg,
+            q_pred_f32,
+            q_target_f32,
+            nullptr,
+            d_q_pred_out,
+            d_loss_sum_out,
+            nullptr
+        );
+    } else {
+        v72_cand_mse_loss_bwd_kernel<<<1U, 256U, 0U, stream>>>(
+            cfg,
+            q_pred_f32,
+            q_target_f32,
+            mask_opt,
+            d_q_pred_out,
+            d_loss_sum_out,
+            nullptr
+        );
+    }
+    check_cuda(cudaGetLastError(), "v72_cand_mse_loss_bwd");
+}
+
+void launch_v72_cand_mse_loss_bwd_multi_cta(
     const CandMseV72Config& cfg,
     const float* q_pred_f32,
     const float* q_target_f32,
@@ -1012,7 +1096,7 @@ void launch_v72_cand_mse_loss_bwd(
             nullptr
         );
     }
-    check_cuda(cudaGetLastError(), "v72_cand_mse_loss_bwd");
+    check_cuda(cudaGetLastError(), "v72_cand_mse_loss_bwd_multi_cta");
 }
 
 }  // namespace hydra3::v72

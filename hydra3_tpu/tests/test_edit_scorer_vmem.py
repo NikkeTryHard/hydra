@@ -37,7 +37,7 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hydra3_tpu.config import V72ModelConfig
+from hydra3_tpu.config import PUBLIC_WIRE_WIDTH, V72ModelConfig
 from hydra3_tpu.kernels import edit_scorer_vmem as esv
 from hydra3_tpu.kernels import pl
 from hydra3_tpu.kernels.edit_scorer_vmem import (
@@ -1083,9 +1083,10 @@ def test_cpp_host_desc_bk_and_partition_parity() -> None:
         assert v["desc_bk"].ctypes.data % 4096 == 0
         assert v["tok_pub_pad128_u16"].ctypes.data % 4096 == 0
 
-        # 1. Bit-for-bit tok_pub_pad128_u16 parity + exact zero cols 112..127
-        assert np.array_equal(v["tok_pub_pad128_u16"][:, :, :112], v["tok_pub_u16"])
-        assert np.all(v["tok_pub_pad128_u16"][:, :, 112:] == 0)
+        # 1. Bit-for-bit tok_pub_pad128_u16 parity (+ zero tail cols if wire < 128)
+        assert np.array_equal(v["tok_pub_pad128_u16"][:, :, :PUBLIC_WIRE_WIDTH], v["tok_pub_u16"])
+        if PUBLIC_WIRE_WIDTH < 128:
+            assert np.all(v["tok_pub_pad128_u16"][:, :, PUBLIC_WIRE_WIDTH:] == 0)
 
         # 2. Bit-for-bit desc_bk vs desc_compact[cand_offsets + k] + exact zero invalid slots!
         desc_c = v["desc_compact"]

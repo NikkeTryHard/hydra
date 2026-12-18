@@ -35,7 +35,12 @@ if _REPO_TPU_ROOT not in sys.path:
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hydra3_tpu.config import V72ModelConfig, attnres_source_slots, build_edge_type_39x39
+from hydra3_tpu.config import (
+    PUBLIC_WIRE_WIDTH,
+    V72ModelConfig,
+    attnres_source_slots,
+    build_edge_type_39x39,
+)
 from hydra3_tpu.kernels.attn_s39_packed import unpack_games_3_3d
 from hydra3_tpu.kernels.backbone_vert_train import (
     StackedBackboneStage01Weights,
@@ -480,7 +485,7 @@ def test_wave85_mosaic_mlir_and_vmem_audit_b2048() -> None:
 
     # 0. Verify stem_pack_3g_vmem defaults to align_sb=8 -> n_sb=688 at B=2048 (ZERO 684<->688 pad!)
     p_s = {k: jax.ShapeDtypeStruct(v.shape, v.dtype) for k, v in params.items()}
-    tok_s = jax.ShapeDtypeStruct((2048, 39, 112), jnp.bfloat16)
+    tok_s = jax.ShapeDtypeStruct((2048, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16)
     eg_s = jax.ShapeDtypeStruct((2048, 40, 384), jnp.bfloat16)
     r0_sb_shape = jax.eval_shape(
         lambda p, t, e: stem_pack_3g_vmem(p, cfg, t, e)[0], p_s, tok_s, eg_s
@@ -638,7 +643,8 @@ def test_pass35_align8_padding_and_assertions() -> None:
     pq = init_model_params(cfg_q, seed=35)
     for B_t, B_eg in ((26, 26), (26, 64), (36, 36)):
         tok = jnp.asarray(
-            rng.normal(0.0, 0.3, (B_t, 39, 112)).astype(np.float32), dtype=jnp.bfloat16
+            rng.normal(0.0, 0.3, (B_t, 39, PUBLIC_WIRE_WIDTH)).astype(np.float32),
+            dtype=jnp.bfloat16,
         )
         priv = jnp.asarray(
             rng.normal(0.0, 0.3, (B_t, 39, 16)).astype(np.float32), dtype=jnp.bfloat16
@@ -660,8 +666,8 @@ def test_pass35_align8_padding_and_assertions() -> None:
 
         def _stem_ref(p, e40, _tok=tok, _priv=priv, _b=B_t):
             sp = _bf16(
-                _gemm_bf16_to_f32(_tok, p["stem.w"][:, :112])
-                + _gemm_bf16_to_f32(_priv, p["stem.w"][:, 112:])
+                _gemm_bf16_to_f32(_tok, p["stem.w"][:, :PUBLIC_WIRE_WIDTH])
+                + _gemm_bf16_to_f32(_priv, p["stem.w"][:, PUBLIC_WIRE_WIDTH:])
             )
             pre = _bf16(_f32(sp) + _f32(_bf16(p["stem.pos_emb"]))[None] + _f32(e40[:_b, :39, :]))
             return _rmsnorm_bf16(pre, p["stem.gamma"], cfg_q.rms_eps)

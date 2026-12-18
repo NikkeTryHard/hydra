@@ -1292,13 +1292,24 @@ void V72ModelParams::save_safetensors(
         }
     }
 
+    std::map<std::string, std::string> merged_meta;
+    if (metadata != nullptr) {
+        merged_meta = *metadata;
+    }
+    const bool is_v6_wire = (!cfg.is_priv_qcritic && cfg.wire_width == kV72PublicWireWidth) ||
+        (cfg.is_priv_qcritic && cfg.wire_width == kV72PrivWireWidth);
+    if (is_v6_wire) {
+        merged_meta.try_emplace("wire_version", "6");
+        merged_meta.try_emplace("wire_features_v2", "true");
+    }
+
     std::ostringstream hdr;
     hdr << "{";
     bool first_entry = true;
-    if (metadata != nullptr && !metadata->empty()) {
+    if (!merged_meta.empty()) {
         hdr << "\"__metadata__\":{";
         bool first_meta = true;
-        for (const auto& [k, v] : *metadata) {
+        for (const auto& [k, v] : merged_meta) {
             if (!first_meta) {
                 hdr << ",";
             }
@@ -1489,13 +1500,24 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
             );
         }
         if (ent.shape != s.shape) {
-            const bool is_leg_pub = s.name == "stem.w" && s.shape.size() == 2U &&
-                ent.shape.size() == 2U && ent.shape[0] == s.shape[0] && ent.shape[1] == 96U &&
-                s.shape[1] == 112U;
-            const bool is_leg_priv = s.name == "stem.w" && s.shape.size() == 2U &&
-                ent.shape.size() == 2U && ent.shape[0] == s.shape[0] && ent.shape[1] == 104U &&
-                s.shape[1] == 128U;
-            if (!is_leg_pub && !is_leg_priv) {
+            const bool ckpt_is_actor = (entries.find("belief.w_b1_seat") != entries.end());
+            const bool is_stem2d =
+                (s.name == "stem.w" && s.shape.size() == 2U && ent.shape.size() == 2U &&
+                 ent.shape[0] == s.shape[0]);
+            // Zero-init backward-compatible stem.w expansion:
+            //   v4 pub:  96  -> 112 or 128 (cols 0..95 copied verbatim, new cols exact 0.0F)
+            //   v5 pub:  112 -> 128        (cols 0..111 copied verbatim, cols 112..127 exact 0.0F)
+            //   v4 priv: 104 -> 128 or 144 (0..95 copied, priv 96..103 -> 112..119 or 128..135)
+            //   v5 priv: 128 -> 144        (0..111 copied, priv 112..127 -> 128..143, 112..127 = 0)
+            const bool is_leg_pub_v4 = is_stem2d && !cfg.is_priv_qcritic && ent.shape[1] == 96U &&
+                (s.shape[1] == 112U || s.shape[1] == 128U);
+            const bool is_leg_pub_v5 =
+                is_stem2d && !cfg.is_priv_qcritic && ent.shape[1] == 112U && s.shape[1] == 128U;
+            const bool is_leg_priv_v4 = is_stem2d && cfg.is_priv_qcritic && !ckpt_is_actor &&
+                ent.shape[1] == 104U && (s.shape[1] == 128U || s.shape[1] == 144U);
+            const bool is_leg_priv_v5 = is_stem2d && cfg.is_priv_qcritic && !ckpt_is_actor &&
+                ent.shape[1] == 128U && s.shape[1] == 144U;
+            if (!is_leg_pub_v4 && !is_leg_pub_v5 && !is_leg_priv_v4 && !is_leg_priv_v5) {
                 throw std::runtime_error(
                     "v72 load_safetensors: shape mismatch on " + s.name + " (expected " +
                     format_shape(s.shape) + ", got " + format_shape(ent.shape) + ")"
@@ -1525,12 +1547,16 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
                 h.begin() + static_cast<std::ptrdiff_t>(s.offset + s.numel),
                 0.0F
             );
+            const Sz pub_copy_cols = (is_leg_pub_v5 || is_leg_priv_v5) ? 112U : 96U;
+            const Sz priv_dst_off = (dst_cols == 144U) ? 128U : 112U;
             for (Sz r = 0U; r < rows; ++r) {
                 float* dst_row = h.data() + s.offset + r * dst_cols;
                 const float* src_row = leg.data() + r * src_cols;
-                std::memcpy(dst_row, src_row, 96U * sizeof(float));
-                if (is_leg_priv) {
-                    std::memcpy(dst_row + 112U, src_row + 96U, 8U * sizeof(float));
+                std::memcpy(dst_row, src_row, pub_copy_cols * sizeof(float));
+                if (is_leg_priv_v4) {
+                    std::memcpy(dst_row + priv_dst_off, src_row + 96U, 8U * sizeof(float));
+                } else if (is_leg_priv_v5) {
+                    std::memcpy(dst_row + priv_dst_off, src_row + 112U, 16U * sizeof(float));
                 }
             }
             verify_finite_slice(s);
@@ -2216,6 +2242,7 @@ void v72_model_optimizer_step(
         mcfg.max_grad_norm = 0.0F;
         mcfg.cautious_wd = ocfg.cautious_wd;
         mcfg.bf16_ns = ocfg.bf16_ns;
+        mcfg.allow_tf32 = false;  // P2-04: exact IEEE FP32 NS parity with TPU Precision.HIGHEST
         mcfg.enable_hyperball = ocfg.enable_hyperball;
         mcfg.row_tangent_proj = ocfg.enable_hyperball && sp.is_row_sphere;
         mcfg.step = static_cast<std::uint32_t>(std::max(1, ocfg.step_idx));

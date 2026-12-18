@@ -473,22 +473,20 @@ inline void encode_v72_single_slot(
     std::int32_t* cand_actions_dst,
     mahcu::i32* legal_count_dst
 ) noexcept {
-    mahcu::u16 pub_tmp[kTpuTokenFloatsV72];
+    static_assert(
+        kTpuTokenWidthV72 == 128 && kTpuTokenFloatsV72 == 39 * 128,
+        "encode_v72_single_slot expects 128-wide v7.2 public wire"
+    );
     mahcu::ShantenOutV71 sh{};
-    hydra3::tpu_host::encode_actor_tokens_v72_fast(tables, st, rules, meta, false, pub_tmp, &sh);
-    for (int r = 0; r < 39; ++r) {
-        mahcu::u16* row_dst = tok_pad128_dst + static_cast<std::size_t>(r) * 128U;
-        std::memcpy(
-            row_dst,
-            pub_tmp + static_cast<std::size_t>(r) * static_cast<std::size_t>(kTpuTokenWidthV72),
-            static_cast<std::size_t>(kTpuTokenWidthV72) * sizeof(mahcu::u16)
-        );
-        std::memset(
-            row_dst + static_cast<std::size_t>(kTpuTokenWidthV72),
-            0,
-            static_cast<std::size_t>(128 - kTpuTokenWidthV72) * sizeof(mahcu::u16)
-        );
-    }
+    hydra3::tpu_host::encode_actor_tokens_v72_fast(
+        tables,
+        st,
+        rules,
+        meta,
+        false,
+        tok_pad128_dst,
+        &sh
+    );
 
     mahcu::PublicEventV72 ev_tmp[mahcu::kMaxEventsV72];
     const int ev_len = mahcu::encode_public_events_v72(st, ev_tmp);

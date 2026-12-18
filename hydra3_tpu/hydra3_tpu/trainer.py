@@ -712,7 +712,7 @@ class PartitionedLeagueStep(NamedTuple):
 class PackedRolloutGroup(NamedTuple):
     """Compact `[B_micro, ...]` packed rollout group resident on TPU HBM."""
 
-    tok_pub_bf16: jax.Array  # [B_micro, 39, 112] bf16
+    tok_pub_bf16: jax.Array  # [B_micro, 39, 128] bf16
     priv_extra_bf16: jax.Array  # [B_micro, 39, 16] bf16
     events_u32: jax.Array  # [B_micro, 72] u32
     event_lens: jax.Array  # [B_micro] i32
@@ -2126,7 +2126,7 @@ class Hydra3TpuTrainer:
             flat_old: tuple[jax.Array, ...],
             flat_hero: tuple[jax.Array, ...],
         ) -> tuple[PackedRolloutGroup, jax.Array, jax.Array, jax.Array]:
-            """Stack all N_steps lean raw packets and bitcast/slice 128->112 ONCE in ONE fused JIT."""
+            """Stack all N_steps lean raw packets and bitcast ONCE in ONE fused JIT."""
             pkt_ns = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *flat_pkts)
             tok_bf = lax.bitcast_convert_type(
                 pkt_ns.tok_pub_pad128_u16[:, :, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16
@@ -2182,7 +2182,7 @@ class Hydra3TpuTrainer:
             flat_old: tuple[jax.Array, ...],
             flat_hero: tuple[jax.Array, ...],
         ) -> tuple[PackedRolloutGroup, jax.Array, jax.Array, jax.Array]:
-            """Fused unpartition + 128->112 slice + bitcast + pack across all N_steps in ONE JIT!"""
+            """Fused unpartition + bitcast + pack across all N_steps in ONE JIT!"""
             pkt_ns = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *flat_pkts)
 
             def _unpart_one(p: PartitionedLeagueStep):
@@ -6292,7 +6292,7 @@ class Hydra3TpuTrainer:
                 term_done_512, term_val_512, boot_v, P
             )
 
-        # Single zero-bitcast transfer (u16 -> bf16 & 128 -> 112 handled inside _fork_grad_fn!)
+        # Single zero-bitcast transfer (u16 -> bf16 handled inside _fork_grad_fn!)
         base_np: tuple[Any, ...] = (
             root_tok_p128,
             root_priv_ex,

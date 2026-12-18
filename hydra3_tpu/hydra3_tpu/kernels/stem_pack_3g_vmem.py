@@ -1,6 +1,6 @@
 """Kernel 1A (Wave-8.5C SOL): Fused VMEM Stem + Event-GRU Add + RMSNorm + 3-Game SB Pack.
 
-Reads `tok_pub_bf16 [B, 39, 112|128]`, optional `priv_extra_bf16 [B, 39, 16]`, and optional
+Reads `tok_pub_bf16 [B, 39, 128]` (or legacy `[B, 39, 112]`), optional `priv_extra_bf16 [B, 39, 16]`, and optional
 `eg_proj_40 [B_pad, 40, W]` (or `[B, 39, W]`) directly from HBM into VMEM without any outer
 HBM slice/pad/concat copies, executes the exact Hydra3 v7.2 Stem GEMM (Pure-NT BF16 MXU at
 full `m_tile = 512` for `B >= 12`), adds `stem.pos_emb` + `eg_proj`, applies BF16 RMSNorm,
@@ -915,7 +915,7 @@ def _as_u16_tokens(x: jax.Array) -> jax.Array:
 def stem_pack_3g_vmem(
     params: dict[str, jax.Array],
     cfg: V72ModelConfig,
-    tokens_bf16: jax.Array,  # [B, 39, 112] or [B, 39, 128] bf16/u16
+    tokens_bf16: jax.Array,  # [B, 39, 128] (or [B, 39, 144] concat) bf16/u16
     eg_proj_40: jax.Array | None = None,  # [B_pad, 40, W] bf16 (or [B, 39, W] bf16)
     *,
     tokens_priv_extra_bf16: jax.Array | None = None,  # [B, 39, 16] bf16/u16 or None

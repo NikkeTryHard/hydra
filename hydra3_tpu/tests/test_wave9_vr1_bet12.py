@@ -36,7 +36,7 @@ import _mahcu_tpu_ext as mext  # type: ignore[import-not-found]
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hydra3_tpu.config import V72ModelConfig, V72RlConfig
+from hydra3_tpu.config import PUBLIC_WIRE_WIDTH, V72ModelConfig, V72RlConfig
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
 from hydra3_tpu.optim import init_opt_state
 from hydra3_tpu.safetensors_io import init_model_params
@@ -295,7 +295,7 @@ def test_2_tiny_end_to_end_wave9_and_cli() -> None:
 
     ng_t, Bm_t, Bc_t = 8, 64, 32
     pkts_t = PackedRolloutGroup(
-        tok_pub_bf16=_s((ng_t, Bm_t, 39, 112), jnp.bfloat16),
+        tok_pub_bf16=_s((ng_t, Bm_t, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
         priv_extra_bf16=_s((ng_t, Bm_t, 39, 16), jnp.bfloat16),
         events_u32=_s((ng_t, Bm_t, 72), jnp.uint32),
         event_lens=_s((ng_t, Bm_t), jnp.int32),
@@ -503,7 +503,7 @@ def test_3_offline_tpu_v6e_hlo_hygiene(*, full_export: bool = False) -> None:
         si32, sbool = _s((), jnp.int32), _s((), jnp.bool_)
         ng, Bm, Bc = 32, 2048, 512
         pkts_all_s = PackedRolloutGroup(
-            tok_pub_bf16=_s((ng, Bm, 39, 112), jnp.bfloat16),
+            tok_pub_bf16=_s((ng, Bm, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
             priv_extra_bf16=_s((ng, Bm, 39, 16), jnp.bfloat16),
             events_u32=_s((ng, Bm, 72), jnp.uint32),
             event_lens=_s((ng, Bm), jnp.int32),

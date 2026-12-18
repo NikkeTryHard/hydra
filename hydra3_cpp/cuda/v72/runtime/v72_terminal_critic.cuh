@@ -43,7 +43,7 @@ struct V72TerminalCriticRing {
     mahcu::LaneRolloutMeta* meta_pre_tb = nullptr;  // [T * B]
 
     // Lock-free flat global pending pool [pend_cap, ...] + per-lane linked list
-    std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39 * 128]
+    std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39 * 144]
     U32* pend_events = nullptr;  // [pend_cap, 72] (if has_eg)
     std::int32_t* pend_event_lens = nullptr;  // [pend_cap] (if has_eg)
     std::int8_t* pend_desc16 = nullptr;  // [pend_cap, 16]
@@ -58,7 +58,7 @@ struct V72TerminalCriticRing {
     U32* d_pend_overflow = nullptr;  // [1] overflow alert counter
 
     // Split verified training ring [cap, ...] (strictly training lanes (g&7)!=0)
-    std::uint16_t* ring_tok_priv = nullptr;  // [cap, 39 * 128]
+    std::uint16_t* ring_tok_priv = nullptr;  // [cap, 39 * 144]
     U32* ring_events = nullptr;  // [cap, 72] (if has_eg)
     std::int32_t* ring_event_lens = nullptr;  // [cap] (if has_eg)
     std::int8_t* ring_desc16 = nullptr;  // [cap, 16]
@@ -69,7 +69,7 @@ struct V72TerminalCriticRing {
     U32* d_gen_verified = nullptr;  // [1] per-gen train+calib verified count
 
     // Split verified held-out calibration ring [calib_cap, ...] (strictly (g&7)==0; 0% leakage!)
-    std::uint16_t* calib_tok_priv = nullptr;  // [calib_cap, 39 * 128]
+    std::uint16_t* calib_tok_priv = nullptr;  // [calib_cap, 39 * 144]
     U32* calib_events = nullptr;  // [calib_cap, 72] (if has_eg)
     std::int32_t* calib_event_lens = nullptr;  // [calib_cap] (if has_eg)
     std::int8_t* calib_desc16 = nullptr;  // [calib_cap, 16]
@@ -79,7 +79,7 @@ struct V72TerminalCriticRing {
     U32* d_calib_cursor = nullptr;  // [1] calib_ring atomic cursor
 
     // Contiguous gathered lc=1 minibatch scratch [batch_tv, ...]
-    std::uint16_t* mb_tok_priv = nullptr;  // [batch_tv, 39 * 128]
+    std::uint16_t* mb_tok_priv = nullptr;  // [batch_tv, 39 * 144]
     U32* mb_events = nullptr;  // [batch_tv, 72] (if has_eg)
     std::int32_t* mb_event_lens = nullptr;  // [batch_tv] (if has_eg)
     std::int8_t* mb_desc16 = nullptr;  // [batch_tv, 16]
