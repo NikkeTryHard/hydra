@@ -622,6 +622,8 @@ def parse_args() -> argparse.Namespace:
         help="VRPO v2 two-timescale critic LR exponent (0.5 => T^-0.5)",
     )
     p.add_argument("--lr-min-ratio", type=float, default=0.20)
+    p.add_argument("--muon-lr-ratio", type=float, default=3.0)
+    p.add_argument("--privq-ema-beta", type=float, default=0.95)
     p.add_argument("--clip-lo", type=float, default=0.04)
     p.add_argument("--clip-hi", type=float, default=0.06)
     p.add_argument("--decay-clip", action=argparse.BooleanOptionalAction, default=False)
@@ -747,7 +749,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--critic-replay-passes", type=int, default=3)
     p.add_argument("--fork-max-count", type=int, default=256)
     p.add_argument("--fork-horizon", type=int, default=16)
-    p.add_argument("--fork-pair-weight", type=float, default=1.0)
+    p.add_argument("--fork-pair-weight", type=float, default=0.25)
     p.add_argument("--tv-critic-slots", type=int, default=4)
     p.add_argument("--tv-critic-cap", type=int, default=16384)
     p.add_argument("--tv-batch-size", type=int, default=2048)
@@ -1359,6 +1361,8 @@ def main() -> None:
         critic_lr=args.critic_lr,
         critic_lr_exp=args.critic_lr_exp,
         lr_min_ratio=args.lr_min_ratio,
+        muon_lr_ratio=args.muon_lr_ratio,
+        privq_ema_beta=args.privq_ema_beta,
         clip_lo=args.clip_lo,
         clip_hi=args.clip_hi,
         decay_clip=args.decay_clip,
