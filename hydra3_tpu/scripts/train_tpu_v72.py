@@ -298,22 +298,27 @@ def _compute_pfsp_weights(
     anchor_weight: float = 0.35,
     *,
     has_anchor: bool = True,
+    n_anchors: int = 1,
 ) -> np.ndarray:
-    """Balanced multi-tier PFSP weights: optional anchor + recency-tilted historical snapshots."""
+    """Balanced multi-tier PFSP weights: 1+ pinned style anchors + recency-tilted snapshots."""
     if n_pool <= 1:
         return np.ones((max(1, n_pool),), dtype=np.float64)
-    if not has_anchor:
+    k_anc = min(n_pool, max(0, int(n_anchors))) if has_anchor else 0
+    if k_anc <= 0:
         # From-scratch dynamic self-play pool: NEVER pin index 0 forever at 35%!
         idx = np.arange(n_pool, dtype=np.float64)
         sub = 0.5 + 0.5 * (idx / float(max(1, n_pool - 1)))
         return sub / float(np.sum(sub))
+    if k_anc >= n_pool:
+        return np.full((n_pool,), 1.0 / float(n_pool), dtype=np.float64)
     w = np.zeros((n_pool,), dtype=np.float64)
-    w[0] = anchor_weight
-    rem = 1.0 - anchor_weight
-    # Mild recency tilt among snapshots 1..n_pool-1 so latest strong peers get frequent play
-    idx = np.arange(1, n_pool, dtype=np.float64)
-    sub = 0.5 + 0.5 * (idx / float(n_pool - 1))
-    w[1:] = rem * (sub / float(np.sum(sub)))
+    aw = max(0.0, min(1.0, float(anchor_weight)))
+    w[:k_anc] = aw / float(k_anc)
+    rem = 1.0 - aw
+    n_snaps = n_pool - k_anc
+    idx = np.arange(1, n_snaps + 1, dtype=np.float64)
+    sub = 0.5 + 0.5 * (idx / float(max(1, n_snaps)))
+    w[k_anc:] = rem * (sub / float(np.sum(sub)))
     return w
 
 
@@ -569,6 +574,17 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--league-ckpt", default="", help="Frozen anchor opponent safetensors (e.g. zero_rl_s1_14m)"
+    )
+    p.add_argument(
+        "--league-ckpts",
+        default="",
+        help="Optional comma-separated multi-anchor style opponent safetensors list",
+    )
+    p.add_argument(
+        "--league-anchor-weight",
+        type=float,
+        default=-1.0,
+        help="Total PFSP probability mass for pinned anchors (<0 => 0.70 if >=2 anchors else 0.35)",
     )
     p.add_argument(
         "--eval-ref-ckpt",
@@ -1523,7 +1539,14 @@ def main() -> None:
     # On --from-scratch without external --league-ckpt, persist immutable Gen-0 initial weights at
     # `out_dir/eval_ref.safetensors` (copied into `resume_bundle/` on atomic save; avoids pre-creating
     # empty `resume_bundle/` before Save #1!) and reload it on resume — NEVER overwrite s1_ref with trained ap!
-    has_external_anchor = bool(args.league_ckpt)
+    extra_anchor_paths = [tok.strip() for tok in str(args.league_ckpts).split(",") if tok.strip()]
+    all_external_anchors: list[str] = []
+    if args.league_ckpt:
+        all_external_anchors.append(str(args.league_ckpt).strip())
+    for p_anc in extra_anchor_paths:
+        if p_anc not in all_external_anchors:
+            all_external_anchors.append(p_anc)
+    has_external_anchor = bool(all_external_anchors)
     eval_ref_root_path = out_dir / "eval_ref.safetensors"
     eval_ref_is_gen0_random = False
     if args.eval_ref_ckpt:
@@ -1547,8 +1570,8 @@ def main() -> None:
         )
         if resumed_eval_ref_path.resolve() != eval_ref_root_path.resolve():
             _link_or_copy_atomic(resumed_eval_ref_path, eval_ref_root_path)
-    elif args.league_ckpt:
-        s1_ref_raw = load_safetensors_params(args.league_ckpt, actor_cfg, strict=True)
+    elif all_external_anchors:
+        s1_ref_raw = load_safetensors_params(all_external_anchors[0], actor_cfg, strict=True)
     elif args.resume_dir:
         raise FileNotFoundError(
             "[RESUME] Refusing to overwrite s1_ref with resumed trained actor.latest weights: "
@@ -1581,19 +1604,32 @@ def main() -> None:
         else:
             eval_ref_label = "s1_h2h"
     s1_ref = jax.device_put(s1_ref_raw, dev)
-    league_anchor_ref = (
-        jax.device_put(load_safetensors_params(args.league_ckpt, actor_cfg, strict=True), dev)
-        if args.league_ckpt
-        else s1_ref
-    )
     league_enabled = (args.frozen_league_frac > 0.0) or (
         league_mix is not None and (league_mix[1] + league_mix[2] + league_mix[3]) > 0.0
     )
     pin_init_anchor = league_enabled and (has_external_anchor or (not from_scratch))
-    league_pool: list[dict[str, jax.Array]] = [league_anchor_ref] if pin_init_anchor else []
-    league_ckpt_paths: list[str] = [args.league_ckpt] if pin_init_anchor else []
+    league_pool: list[dict[str, jax.Array]] = []
+    league_ckpt_paths: list[str] = []
+    if pin_init_anchor:
+        if all_external_anchors:
+            for anc_p in all_external_anchors:
+                league_pool.append(
+                    jax.device_put(load_safetensors_params(anc_p, actor_cfg, strict=True), dev)
+                )
+                league_ckpt_paths.append(anc_p)
+        else:
+            league_pool.append(s1_ref)
+            league_ckpt_paths.append("")
+    n_pinned_anchors = len(league_pool)
+    eff_anchor_weight = (
+        float(args.league_anchor_weight)
+        if float(args.league_anchor_weight) >= 0.0
+        else (0.70 if n_pinned_anchors >= 2 else 0.35)
+    )
     if league_enabled and resumed_league_paths:
-        resume_iter = resumed_league_paths[1:] if pin_init_anchor else resumed_league_paths
+        resume_iter = (
+            resumed_league_paths[n_pinned_anchors:] if pin_init_anchor else resumed_league_paths
+        )
         for lp_str in resume_iter:
             if not lp_str or len(league_pool) >= args.league_max_pool:
                 continue
@@ -1958,7 +1994,12 @@ def main() -> None:
                     f"[XPROF] Started live TPU trace -> {args.xprof_dir} at gen {gen}", flush=True
                 )
             pfsp_w = (
-                _compute_pfsp_weights(len(league_pool), has_anchor=pin_init_anchor)
+                _compute_pfsp_weights(
+                    len(league_pool),
+                    anchor_weight=eff_anchor_weight,
+                    has_anchor=pin_init_anchor,
+                    n_anchors=n_pinned_anchors,
+                )
                 if league_pool
                 else None
             )
@@ -2047,9 +2088,9 @@ def main() -> None:
                 except ValueError:
                     rel_snap = str(snap_path)
                 league_ckpt_paths.append(rel_snap)
-                if len(league_pool) > args.league_max_pool:
-                    # Keep index 0 ONLY when an external/S1 anchor is pinned; else evict oldest snap
-                    evict_idx = 1 if pin_init_anchor else 0
+                if len(league_pool) > max(args.league_max_pool, n_pinned_anchors + 1):
+                    # Keep all pinned external/style anchors 0..n_pinned_anchors-1; evict oldest snap
+                    evict_idx = n_pinned_anchors if pin_init_anchor else 0
                     league_pool.pop(evict_idx)
                     evicted_rel = league_ckpt_paths.pop(evict_idx)
                     trainer.on_league_evict(evict_idx, len(league_pool))
