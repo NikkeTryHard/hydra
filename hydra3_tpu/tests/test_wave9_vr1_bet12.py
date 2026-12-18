@@ -201,6 +201,7 @@ def test_2_tiny_end_to_end_wave9_and_cli() -> None:
         fork_delta_u_weight=0.5,
         fork_triangle_k3=True,
         fork_stop_at_kyoku=True,
+        vgrp_for_forks=True,
         fork_asi_ppi=True,
         fork_asi_cand_cap=128,
         fork_asi_unif_frac=0.25,
@@ -413,6 +414,7 @@ def test_3_offline_tpu_v6e_hlo_hygiene(*, full_export: bool = False) -> None:
         fork_delta_p=True,
         fork_triangle_k3=True,
         fork_stop_at_kyoku=True,
+        vgrp_for_forks=True,
         fork_asi_ppi=True,
         adv_spread_filter_q=0.0,
     )

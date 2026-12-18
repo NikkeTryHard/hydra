@@ -612,15 +612,17 @@ def compute_semimdp_gae(
         kres = jnp.where(is_kyoku, True, kres)
         if use_vgrp and (vgrp_rp_t is not None):
             kd_only = (kdone_t & (~tdone_t))[:, None]  # [B, 1]
-            vgrp_u = jnp.sum(vgrp_rp_t.astype(jnp.float32) * u4_f[None, None, :], axis=-1)  # [B, 4]
-            gae = jnp.where(kd_only, (1.0 - vgrp_b) * gae, gae)
-            nv = jnp.where(kd_only, (1.0 - vgrp_b) * nv + vgrp_b * vgrp_u, nv)
+            vgrp_rp_f = vgrp_rp_t.astype(jnp.float32)
+            kd_vgrp = kd_only & (jnp.sum(vgrp_rp_f, axis=(-1, -2)) > 0.5)[:, None]
+            vgrp_u = jnp.sum(vgrp_rp_f * u4_f[None, None, :], axis=-1)  # [B, 4]
+            gae = jnp.where(kd_vgrp, (1.0 - vgrp_b) * gae, gae)
+            nv = jnp.where(kd_vgrp, (1.0 - vgrp_b) * nv + vgrp_b * vgrp_u, nv)
             # P0-08: scale accumulated un-visited future rewards `ar` alongside gae/nv/rp so
             # `< 4`-turn terminal kyokus never double-count `term_u + vgrp_u` (2.16x return bug!).
-            ar = jnp.where(kd_only, (1.0 - vgrp_b) * ar, ar)
+            ar = jnp.where(kd_vgrp, (1.0 - vgrp_b) * ar, ar)
             rp = jnp.where(
-                kd_only[:, :, None],
-                (1.0 - vgrp_b) * rp + vgrp_b * vgrp_rp_t.astype(jnp.float32),
+                kd_vgrp[:, :, None],
+                (1.0 - vgrp_b) * rp + vgrp_b * vgrp_rp_f,
                 rp,
             )
 
@@ -711,6 +713,7 @@ def compute_vr2_trace_and_gram(
     cstar_cat: jax.Array | None = None,
     use_vgrp: bool = False,
     vgrp_blend: float = 0.0,
+    kyoku_vgrp_rp_abs: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Exact 1:1 CUDA VR-2 backward 21-ch Semi-MDP trace, lagged CV subtraction, and score-weighted Gram.
 
@@ -724,6 +727,7 @@ def compute_vr2_trace_and_gram(
     K_dim = delta_ch_tb.shape[-1]
     decay = jnp.float32(gamma * gae_lambda)
     vgrp_active = bool(use_vgrp and (float(vgrp_blend) > 0.0))
+    vgrp_has_rp = vgrp_active and (kyoku_vgrp_rp_abs is not None)
     vgrp_keep = jnp.float32(1.0 - min(max(float(vgrp_blend), 0.0), 1.0))
 
     init_carry = (
@@ -733,17 +737,28 @@ def compute_vr2_trace_and_gram(
 
     def _rev_step(carry, xs):
         tr, ar = carry
-        s_t, td_t, kd_t, d_t = xs
+        if vgrp_has_rp:
+            s_t, td_t, kd_t, d_t, vgrp_rp_t = xs
+        else:
+            s_t, td_t, kd_t, d_t = xs
+            vgrp_rp_t = None
         td_b = td_t[:, None, None]
         tr = jnp.where(td_b, 0.0, tr)
         ar = jnp.where(td_b, 0.0, ar)
         if vgrp_active:
-            kd_only = (kd_t & (~td_t))[:, None, None]
-            tr = jnp.where(kd_only, vgrp_keep * tr, tr)
-            ar = jnp.where(kd_only, vgrp_keep * ar, ar)
+            kd_only = (kd_t & (~td_t))[:, None]
+            if vgrp_rp_t is not None:
+                kd_vgrp = (
+                    kd_only & (jnp.sum(vgrp_rp_t.astype(jnp.float32), axis=(-1, -2)) > 0.5)[:, None]
+                )
+            else:
+                kd_vgrp = kd_only
+            kd_vgrp_3 = kd_vgrp[:, :, None]
+            tr = jnp.where(kd_vgrp_3, vgrp_keep * tr, tr)
+            ar = jnp.where(kd_vgrp_3, vgrp_keep * ar, ar)
             if K_dim > 20:
                 d_t = d_t.at[:, :, 20].set(
-                    jnp.where(kd_only[..., 0], vgrp_keep * d_t[:, :, 20], d_t[:, :, 20])
+                    jnp.where(kd_vgrp, vgrp_keep * d_t[:, :, 20], d_t[:, :, 20])
                 )
         ar = ar + d_t.astype(jnp.float32)
         seat_oh = jax.nn.one_hot(s_t.astype(jnp.int32) & 3, 4, dtype=jnp.float32)  # [B, 4]
@@ -755,10 +770,15 @@ def compute_vr2_trace_and_gram(
         ar = jnp.where(seat_m, 0.0, ar)
         return (tr, ar), x_t
 
+    scan_xs = (
+        (actor_seat_tb, term_done_tb, kyoku_done_tb, delta_ch_tb, kyoku_vgrp_rp_abs)
+        if vgrp_has_rp
+        else (actor_seat_tb, term_done_tb, kyoku_done_tb, delta_ch_tb)
+    )
     _, x_tb = lax.scan(
         _rev_step,
         init_carry,
-        (actor_seat_tb, term_done_tb, kyoku_done_tb, delta_ch_tb),
+        scan_xs,
         reverse=True,
     )
     cv_trace_tb = jnp.einsum(
@@ -2030,6 +2050,7 @@ def privq_fork_pair_loss(
     sign_ok = ((pred_d * targ_d) > 0.0).astype(jnp.float32)
     if pw is not None:
         cal_w = w01
+        nz_targ = (cal_w > 0.0).astype(jnp.float32) * nz_mask
         nz_cal = cal_w * nz_mask
         nz_cal_den = jnp.sum(nz_cal)
         sign_acc = jnp.where(
@@ -2074,6 +2095,7 @@ def privq_fork_pair_loss(
         "fork_dp_l1": fork_dp_l1,
         "fork_valid_n": jnp.sum(vp),
         "fork_unif_valid": jnp.sum(um),
+        "fork_unif_nz": jnp.sum(nz_targ),
         "fork_strat_valid": jnp.sum(sm),
     }
     return loss_fork, aux

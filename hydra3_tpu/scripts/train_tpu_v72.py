@@ -293,17 +293,117 @@ def create_mahcu_tpu_pool(
     )
 
 
+def _normalize_pfsp_tier(scores: np.ndarray, mass: float, min_slot_weight: float) -> np.ndarray:
+    """Normalize positive tier scores to exact `mass` while enforcing a per-slot floor."""
+    m = int(scores.size)
+    if m <= 0 or mass <= 0.0:
+        return np.zeros((max(0, m),), dtype=np.float64)
+    floor_each = min(max(0.0, float(min_slot_weight)), float(mass) / float(m))
+    rem_mass = max(0.0, float(mass) - float(m) * floor_each)
+    s_sum = float(np.sum(scores))
+    probs = (scores / s_sum) if s_sum > 0.0 else np.full((m,), 1.0 / float(m), dtype=np.float64)
+    return floor_each + rem_mass * probs
+
+
+def _update_league_slot_stats(
+    slot_pl_sum: list[float],
+    slot_eff_n: list[float],
+    slot_games: list[int],
+    last_stats: dict[int, tuple[float, int]],
+    *,
+    max_eff_n: float = 800.0,
+) -> None:
+    """Accumulate per-gen online 1v3-equiv PL120 stats with responsive trailing-window cap."""
+    n_slots = len(slot_pl_sum)
+    cap_n = float(max_eff_n)
+    for s_id, (pl_sum_g, cnt_g) in last_stats.items():
+        if 0 <= s_id < n_slots and cnt_g > 0:
+            new_sum = float(slot_pl_sum[s_id]) + float(pl_sum_g)
+            new_eff = float(slot_eff_n[s_id]) + float(cnt_g)
+            if cap_n > 0.0 and new_eff > cap_n:
+                scale = cap_n / new_eff
+                new_sum *= scale
+                new_eff = cap_n
+            slot_pl_sum[s_id] = new_sum
+            slot_eff_n[s_id] = new_eff
+            slot_games[s_id] = int(slot_games[s_id]) + int(cnt_g)
+
+
+def _evict_league_slot_stats(
+    slot_pl_sum: list[float],
+    slot_eff_n: list[float],
+    slot_games: list[int],
+    evict_idx: int,
+) -> None:
+    """Keep per-slot adaptive PFSP accumulators strictly aligned with `league_pool.pop(evict_idx)`."""
+    ei = int(evict_idx)
+    if 0 <= ei < len(slot_pl_sum):
+        slot_pl_sum.pop(ei)
+    if 0 <= ei < len(slot_eff_n):
+        slot_eff_n.pop(ei)
+    if 0 <= ei < len(slot_games):
+        slot_games.pop(ei)
+
+
 def _compute_pfsp_weights(
     n_pool: int,
     anchor_weight: float = 0.35,
     *,
     has_anchor: bool = True,
     n_anchors: int = 1,
+    slot_pl_sum: list[float] | np.ndarray | None = None,
+    slot_games: list[int] | list[float] | np.ndarray | None = None,
+    mode: str = "static",
+    eb_prior_n: float = 200.0,
+    pl_scale: float = 30.0,
+    min_slot_weight: float = 0.04,
+    anchor_relax_pl: float = 25.0,
+    anchor_relax_span: float = 25.0,
+    anchor_weight_floor: float = 0.40,
 ) -> np.ndarray:
-    """Balanced multi-tier PFSP weights: 1+ pinned style anchors + recency-tilted snapshots."""
+    """Balanced multi-tier PFSP weights: static recency-tilted or adaptive EB-shrunk hard-first."""
     if n_pool <= 1:
         return np.ones((max(1, n_pool),), dtype=np.float64)
     k_anc = min(n_pool, max(0, int(n_anchors))) if has_anchor else 0
+
+    if str(mode).strip().lower() == "adaptive":
+        sums = np.zeros((n_pool,), dtype=np.float64)
+        games = np.zeros((n_pool,), dtype=np.float64)
+        if slot_pl_sum is not None:
+            s_arr = np.asarray(slot_pl_sum, dtype=np.float64).reshape(-1)
+            take = min(n_pool, int(s_arr.size))
+            if take > 0:
+                sums[:take] = s_arr[:take]
+        if slot_games is not None:
+            g_arr = np.maximum(np.asarray(slot_games, dtype=np.float64).reshape(-1), 0.0)
+            take = min(n_pool, int(g_arr.size))
+            if take > 0:
+                games[:take] = g_arr[:take]
+
+        prior_n = max(float(eb_prior_n), 1.0e-6)
+        pl_hat = sums / (games + prior_n)
+        z = np.clip(pl_hat / max(float(pl_scale), 1.0e-6), -30.0, 30.0)
+        p_win = 1.0 / (1.0 + np.exp(-z))
+        raw_pfsp = (1.0 - p_win) ** 2
+        floor_eff = min(max(0.0, float(min_slot_weight)), 1.0 / float(n_pool))
+
+        if k_anc <= 0 or k_anc >= n_pool:
+            w = _normalize_pfsp_tier(raw_pfsp, 1.0, floor_eff)
+        else:
+            aw_base = max(0.0, min(1.0, float(anchor_weight)))
+            min_anc_pl = float(np.min(pl_hat[:k_anc]))
+            aw = aw_base
+            if (min_anc_pl > float(anchor_relax_pl)) and (aw_base > float(anchor_weight_floor)):
+                frac = min(
+                    1.0,
+                    (min_anc_pl - float(anchor_relax_pl)) / max(float(anchor_relax_span), 1.0e-6),
+                )
+                aw = aw_base - frac * (aw_base - float(anchor_weight_floor))
+            w = np.zeros((n_pool,), dtype=np.float64)
+            w[:k_anc] = _normalize_pfsp_tier(raw_pfsp[:k_anc], aw, floor_eff)
+            w[k_anc:] = _normalize_pfsp_tier(raw_pfsp[k_anc:], 1.0 - aw, floor_eff)
+        return w / float(np.sum(w))
+
     if k_anc <= 0:
         # From-scratch dynamic self-play pool: NEVER pin index 0 forever at 35%!
         idx = np.arange(n_pool, dtype=np.float64)
@@ -584,7 +684,7 @@ def parse_args() -> argparse.Namespace:
         "--league-anchor-weight",
         type=float,
         default=-1.0,
-        help="Total PFSP probability mass for pinned anchors (<0 => 0.70 if >=2 anchors else 0.35)",
+        help="Total PFSP probability mass for pinned anchors (<0 => 0.65 if >=2 anchors else 0.35)",
     )
     p.add_argument(
         "--eval-ref-ckpt",
@@ -602,7 +702,13 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="4self,3v1,2v2,1v3 mix (empty => respect --frozen-league-frac; never silently override 0.0)",
     )
-    p.add_argument("--league-rotate-gens", type=int, default=16)
+    p.add_argument("--league-rotate-gens", type=int, default=64)
+    p.add_argument(
+        "--league-pfsp-mode",
+        default="adaptive",
+        choices=("adaptive", "static"),
+        help="PFSP opponent weighting mode: adaptive EB-shrunk PL120 hard-first or static recency",
+    )
     p.add_argument("--league-snapshot-every", type=int, default=160)
     p.add_argument("--league-max-pool", type=int, default=8)
     p.add_argument(
@@ -706,6 +812,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--utility-mode", default="arena", choices=("arena", "tenhou", "mean_rank"))
     p.add_argument("--lambda-4th", type=float, default=8.5)
     p.add_argument("--score-shaping-weight", type=float, default=0.0)
+    p.add_argument(
+        "--open-win-bonus",
+        type=float,
+        default=0.0,
+        help="Per-kyoku bonus for open (fuuro) agari (0.0 => disabled; Speed-Fuuro exploiter)",
+    )
     p.add_argument("--critic-muon-wd", type=float, default=-1.0)
     # Optimizer & Regularization (Clean Pure Zero-RL v7.2-Clean)
     p.add_argument(
@@ -771,6 +883,17 @@ def parse_args() -> argparse.Namespace:
         "--use-vgrp", action="store_true", help="Enable stationary kyoku-end V_GRP Markov valuation"
     )
     p.add_argument(
+        "--vgrp-for-forks",
+        action="store_true",
+        help="Enable leak-free V_GRP valuation on kyoku-stop fork leaves without changing online GAE/VR-2",
+    )
+    p.add_argument(
+        "--vgrp-min-round",
+        type=int,
+        default=0,
+        help="Minimum grand_kyoku round (0..15) for online GAE V_GRP truncation (e.g. 7 => South-4 only)",
+    )
+    p.add_argument(
         "--vgrp-ckpt", default="", help="Path to grp_v71.bin (empty => auto-detect repo asset)"
     )
     p.add_argument("--vgrp-blend", type=float, default=1.0)
@@ -779,6 +902,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--critic-replay-passes", type=int, default=3)
     p.add_argument("--fork-max-count", type=int, default=256)
     p.add_argument("--fork-horizon", type=int, default=16)
+    p.add_argument(
+        "--fork-waves",
+        type=int,
+        default=8,
+        help="Number of rollout waves across horizon to sample CRN fork roots (e.g. 9 for P=72)",
+    )
     p.add_argument("--fork-pair-weight", type=float, default=0.25)
     p.add_argument("--tv-critic-slots", type=int, default=4)
     p.add_argument("--tv-critic-cap", type=int, default=16384)
@@ -945,6 +1074,15 @@ def parse_args() -> argparse.Namespace:
         raise ValueError(
             f"Forbidden training seed {args.seed}: 81000 and 91000 are reserved strictly for "
             "held-out evaluation! Pass a non-eval training seed (e.g. --seed 301000)."
+        )
+    if int(args.fork_waves) < 1:
+        raise ValueError(f"--fork-waves must be >= 1, got {args.fork_waves}")
+    if int(args.vgrp_min_round) < 0:
+        raise ValueError(f"--vgrp-min-round must be >= 0, got {args.vgrp_min_round}")
+    if args.fork_stop_at_kyoku and not (args.use_vgrp or args.vgrp_for_forks):
+        raise ValueError(
+            "--fork-stop-at-kyoku requires --use-vgrp or --vgrp-for-forks (P1-16): "
+            "scrubbed kyoku-stop fork leaves must be valued by public V_GRP, not PrivQ."
         )
     if args.adv_spread_filter_q > 0.0:
         raise ValueError(
@@ -1119,30 +1257,33 @@ def _check_alerts(
         and g >= min_fork_gen
         and len(recent) >= 5
         and m.get("fork_unif_valid", 0.0) >= 16.0
+        and m.get("fork_unif_nz", 1.0) > 0.0
         and "fork_sign_acc" in m
     ):
-        fsa_mean = sum(x.get("fork_sign_acc", 0.5) for x in recent) / len(recent)
-        fsl_mean = sum(x.get("fork_gap_slope", 0.0) for x in recent) / len(recent)
-        if fsa_mean < 0.40 and fsl_mean < 0.0:
-            alerts.append(
-                {
-                    "level": "RED",
-                    "rule": "fork_sign_inverted",
-                    "gen": g,
-                    "val": fsa_mean,
-                    "slope": fsl_mean,
-                }
-            )
-        elif fsa_mean < 0.46:
-            alerts.append(
-                {
-                    "level": "YELLOW",
-                    "rule": "fork_sign_low",
-                    "gen": g,
-                    "val": fsa_mean,
-                    "slope": fsl_mean,
-                }
-            )
+        nz_recent = [x for x in recent if x.get("fork_unif_nz", 1.0) > 0.0]
+        if len(nz_recent) >= 5:
+            fsa_mean = sum(x.get("fork_sign_acc", 0.5) for x in nz_recent) / len(nz_recent)
+            fsl_mean = sum(x.get("fork_gap_slope", 0.0) for x in nz_recent) / len(nz_recent)
+            if fsa_mean < 0.40 and fsl_mean < 0.0:
+                alerts.append(
+                    {
+                        "level": "RED",
+                        "rule": "fork_sign_inverted",
+                        "gen": g,
+                        "val": fsa_mean,
+                        "slope": fsl_mean,
+                    }
+                )
+            elif fsa_mean < 0.46:
+                alerts.append(
+                    {
+                        "level": "YELLOW",
+                        "rule": "fork_sign_low",
+                        "gen": g,
+                        "val": fsa_mean,
+                        "slope": fsl_mean,
+                    }
+                )
 
     ent5_vals = [
         float(x["actor/entropy"])
@@ -1294,6 +1435,9 @@ def main() -> None:
     resumed_tv_npz: Path | None = None
     resumed_eval_ref_path: Path | None = None
     resumed_league_paths: list[str] = []
+    resumed_league_slot_pl_sum: list[float] = []
+    resumed_league_slot_eff_n: list[float] = []
+    resumed_league_slot_games: list[int] = []
 
     init_actor_path = args.init_actor
     init_privq_path = args.init_privq
@@ -1322,6 +1466,9 @@ def main() -> None:
             best_s1_pl120 = float(ts_d.get("best_s1_pl120", best_s1_pl120))
             resumed_trainer_state = ts_d.get("trainer_state")
             resumed_league_paths = list(ts_d.get("league_ckpt_paths", []))
+            resumed_league_slot_pl_sum = [float(x) for x in ts_d.get("league_slot_pl_sum", [])]
+            resumed_league_slot_eff_n = [float(x) for x in ts_d.get("league_slot_eff_n", [])]
+            resumed_league_slot_games = [int(x) for x in ts_d.get("league_slot_games", [])]
             if "jax_rng_key_u32" in ts_d and len(ts_d["jax_rng_key_u32"]) == 2:
                 raw_k = jnp.asarray(ts_d["jax_rng_key_u32"], dtype=jnp.uint32)
                 if hasattr(jax.random, "wrap_key_data"):
@@ -1362,7 +1509,7 @@ def main() -> None:
             "(no proximal BC anchor subtraction yet, and ignored under Muon/Pion); "
             "pass --actor-anchor-wd 0.0 and use --adam-wd instead."
         )
-    if args.use_vgrp and not args.vgrp_ckpt:
+    if (args.use_vgrp or args.vgrp_for_forks) and not args.vgrp_ckpt:
         repo_vgrp = Path(__file__).resolve().parents[2] / "v7" / "v7.1" / "assets" / "grp_v71.bin"
         if repo_vgrp.exists():
             args.vgrp_ckpt = str(repo_vgrp)
@@ -1386,6 +1533,7 @@ def main() -> None:
         utility_mode=args.utility_mode,
         lambda_4th=float(args.lambda_4th),
         score_shaping_weight=float(args.score_shaping_weight),
+        open_win_bonus=float(args.open_win_bonus),
         ppo_epochs=args.ppo_epochs,
         critic_epochs=args.critic_epochs,
         num_minibatches=args.num_minibatches,
@@ -1436,13 +1584,17 @@ def main() -> None:
         frozen_league_frac=args.frozen_league_frac,
         league_table_mix=league_mix,
         league_rotate_gens=args.league_rotate_gens,
+        league_pfsp_mode=args.league_pfsp_mode,
         crn_group=args.crn_group,
         crn_loo_shrink=not args.no_crn_loo_shrink,
         use_vgrp=args.use_vgrp,
+        vgrp_for_forks=args.vgrp_for_forks,
+        vgrp_min_round=int(args.vgrp_min_round),
         vgrp_ckpt=args.vgrp_ckpt,
         vgrp_blend=args.vgrp_blend,
         fork_max_count=args.fork_max_count,
         fork_horizon=args.fork_horizon,
+        fork_waves=int(args.fork_waves),
         fork_pair_weight=args.fork_pair_weight,
         tv_critic_slots=args.tv_critic_slots,
         tv_critic_cap=args.tv_critic_cap,
@@ -1483,7 +1635,8 @@ def main() -> None:
         f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "
         f"cautious={rl_cfg.cautious_adam_mask}/{rl_cfg.cautious_wd} beta2={rl_cfg.adam_beta2} "
         f"bf16_ns={rl_cfg.muon_bf16_ns} hyperball={rl_cfg.enable_hyperball} "
-        f"fwd_kl={rl_cfg.kl_ema_forward} crn_group={rl_cfg.crn_group} vgrp={rl_cfg.use_vgrp} "
+        f"fwd_kl={rl_cfg.kl_ema_forward} crn_group={rl_cfg.crn_group} "
+        f"vgrp={rl_cfg.use_vgrp}/fk={rl_cfg.vgrp_for_forks}(r>={rl_cfg.vgrp_min_round}) "
         f"vr2={rl_cfg.aivat_in_rl}(m={rl_cfg.imag_deal_m}) psq={rl_cfg.fork_per_seat_draw_queues} "
         f"mb={rl_cfg.num_minibatches} accum={rl_cfg.actor_accum_gens} git={git_sha}",
         flush=True,
@@ -1624,7 +1777,7 @@ def main() -> None:
     eff_anchor_weight = (
         float(args.league_anchor_weight)
         if float(args.league_anchor_weight) >= 0.0
-        else (0.70 if n_pinned_anchors >= 2 else 0.35)
+        else (0.65 if n_pinned_anchors >= 2 else 0.35)
     )
     if league_enabled and resumed_league_paths:
         resume_iter = (
@@ -1660,6 +1813,20 @@ def main() -> None:
             except ValueError:
                 rel_lp = f"league/{dst_lp.name}"
             league_ckpt_paths.append(rel_lp)
+
+    n_lp_init = len(league_pool)
+    if len(resumed_league_slot_pl_sum) == n_lp_init and len(resumed_league_slot_games) == n_lp_init:
+        league_slot_pl_sum: list[float] = [float(x) for x in resumed_league_slot_pl_sum]
+        league_slot_games: list[int] = [int(x) for x in resumed_league_slot_games]
+        league_slot_eff_n: list[float] = (
+            [float(x) for x in resumed_league_slot_eff_n]
+            if len(resumed_league_slot_eff_n) == n_lp_init
+            else [float(g) for g in league_slot_games]
+        )
+    else:
+        league_slot_pl_sum = [0.0] * n_lp_init
+        league_slot_eff_n = [0.0] * n_lp_init
+        league_slot_games = [0] * n_lp_init
 
     # Salt pool seed on resume so resumed runs NEVER replay gen-1 walls!
     pool_seed = derive_pool_seed(args.seed, start_gen)
@@ -1928,6 +2095,9 @@ def main() -> None:
             "from_scratch": bool(from_scratch),
             "jax_rng_key_u32": rng_u32,
             "league_ckpt_paths": list(league_ckpt_paths),
+            "league_slot_pl_sum": [float(x) for x in league_slot_pl_sum],
+            "league_slot_eff_n": [float(x) for x in league_slot_eff_n],
+            "league_slot_games": [int(x) for x in league_slot_games],
             "trainer_state": trainer.export_trainer_state(),
             "ts": time.time(),
         }
@@ -1999,6 +2169,9 @@ def main() -> None:
                     anchor_weight=eff_anchor_weight,
                     has_anchor=pin_init_anchor,
                     n_anchors=n_pinned_anchors,
+                    slot_pl_sum=league_slot_pl_sum,
+                    slot_games=league_slot_eff_n,
+                    mode=args.league_pfsp_mode,
                 )
                 if league_pool
                 else None
@@ -2022,6 +2195,19 @@ def main() -> None:
             m["total_decisions"] = float(total_decs)
             m["wall_s"] = time.perf_counter() - t_run0
             m["league_pool_size"] = float(len(league_pool))
+            if league_pool:
+                _update_league_slot_stats(
+                    league_slot_pl_sum,
+                    league_slot_eff_n,
+                    league_slot_games,
+                    trainer.last_league_slot_stats,
+                )
+                assert pfsp_w is not None
+                for slot_i in range(len(league_pool)):
+                    pl_hat_i = league_slot_pl_sum[slot_i] / (league_slot_eff_n[slot_i] + 200.0)
+                    m[f"league_slot_{slot_i}_pl120"] = float(pl_hat_i)
+                    m[f"league_slot_{slot_i}_w"] = float(pfsp_w[slot_i])
+                    m[f"league_slot_{slot_i}_games"] = float(league_slot_games[slot_i])
 
             alerts = _check_alerts(m, alert_hist)
             alert_hist.append(m)
@@ -2088,11 +2274,17 @@ def main() -> None:
                 except ValueError:
                     rel_snap = str(snap_path)
                 league_ckpt_paths.append(rel_snap)
+                league_slot_pl_sum.append(0.0)
+                league_slot_eff_n.append(0.0)
+                league_slot_games.append(0)
                 if len(league_pool) > max(args.league_max_pool, n_pinned_anchors + 1):
                     # Keep all pinned external/style anchors 0..n_pinned_anchors-1; evict oldest snap
                     evict_idx = n_pinned_anchors if pin_init_anchor else 0
                     league_pool.pop(evict_idx)
                     evicted_rel = league_ckpt_paths.pop(evict_idx)
+                    _evict_league_slot_stats(
+                        league_slot_pl_sum, league_slot_eff_n, league_slot_games, evict_idx
+                    )
                     trainer.on_league_evict(evict_idx, len(league_pool))
                     if evicted_rel:
                         if pending_save is not None:

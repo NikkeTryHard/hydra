@@ -58,6 +58,11 @@ target_include_directories(test_ext_epsilon_host PRIVATE "${CMAKE_CURRENT_SOURCE
 target_link_libraries(test_ext_epsilon_host PRIVATE mahcu_rules pthread)
 target_compile_options(test_ext_epsilon_host PRIVATE -O3 -Wall -Wextra -Werror)
 
+add_executable(test_belief_search_host test_belief_search_host.cpp)
+target_include_directories(test_belief_search_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_belief_search_host PRIVATE mahcu_rules pthread)
+target_compile_options(test_belief_search_host PRIVATE -O3 -Wall -Wextra -Werror)
+
 option(HYDRA3_TPU_BUILD_PYTHON "Build nanobind Python extension _mahcu_tpu_ext" ON)
 if(HYDRA3_TPU_BUILD_PYTHON)
     find_package(Python 3.10 COMPONENTS Interpreter Development.Module QUIET)

@@ -318,11 +318,18 @@ class V72RlConfig:
     gae_lambda: float = 0.95
     use_q_boost: bool = True
     score_shaping_weight: float = 0.0
+    open_win_bonus: float = (
+        0.0  # Per-kyoku bonus for open (fuuro) agari (0.0 => off, zero overhead)
+    )
     crn_group: int = 1  # 1 = independent games; 4 = 4-lane CRN quads with exact LOO subtraction
     crn_loo_shrink: bool = (
         True  # True = optimal clipped cov/var shrinkage in [0, 1]; False = exact 1.0 LOO
     )
     use_vgrp: bool = False  # Stationary kyoku-end V_GRP bootstrap for GAE & leak-free kyoku forks
+    vgrp_for_forks: bool = (
+        False  # Decoupled fork-leaf V_GRP valuation (keeps online rollout GAE/VR-2 pure)
+    )
+    vgrp_min_round: int = 0  # Minimum grand_kyoku round (0..15) for online GAE V_GRP truncation
     vgrp_ckpt: str = ""  # Optional path to H3GRP1 binary (e.g. v7/v7.1/assets/grp_v71.bin)
     vgrp_blend: float = (
         1.0  # Blend weight for kyoku-end V_GRP (1.0 = full stationary kyoku truncation)
@@ -357,8 +364,9 @@ class V72RlConfig:
         None  # (4x-self, 3v1, 2v2, 1v3) hanchan mix
     )
     league_rotate_gens: int = (
-        16  # Gens between PFSP cohort opponent slot draws (drains at term_done)
+        64  # Gens between drain-gated PFSP cohort opponent slot draws (drains at term_done)
     )
+    league_pfsp_mode: str = "adaptive"  # "adaptive" (EB-shrunk PL120 hard-first) or "static"
     fork_max_count: int = 0  # 0 = off; 256 = rollout-wide cross-kyoku CRN paired forks (Commit-B+E)
     fork_horizon: int = 16  # Continuation steps per fork branch
     fork_waves: int = 8  # Number of rollout waves across horizon to sample fork roots

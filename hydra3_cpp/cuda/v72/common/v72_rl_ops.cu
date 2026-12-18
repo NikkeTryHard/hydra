@@ -1642,7 +1642,8 @@ __global__ void __launch_bounds__(256, 1) v72_fork_select_wave_kernel(RlForkSele
 
     for (int g = tid; g < a.games; g += 256) {
         const bool is_hero = (a.hero_mask == nullptr) || (a.hero_mask[g] != 0U);
-        const bool elig = (a.meta_pre[g].done == 0U && a.lc[g] >= 2U && is_hero);
+        const bool is_tv_ho = a.mask_tv_heldout && rl_tv_is_heldout_lane(g, a.games);
+        const bool elig = (!is_tv_ho && a.meta_pre[g].done == 0U && a.lc[g] >= 2U && is_hero);
         a.scratch_keys_b[g] = elig
             ? philox_uniform_open(0U, static_cast<U32>(g), a.rng_step, a.rng_stream_id, a.rng_seed)
             : 1.0e30F;

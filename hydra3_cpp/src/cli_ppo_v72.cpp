@@ -527,6 +527,8 @@ int cmd_ppo_v72(const std::vector<std::string>& args) {
     V72RlConfig cfg{};
     std::string gpu_target;
     bool saw_regret_blend = false;
+    bool saw_fork_max_count = false;
+    bool saw_fork_audit_prob = false;
     for (std::size_t i = 1U; i < args.size(); ++i) {
         const std::string& a = args[i];
         if (a == "-h" || a == "--help") {
@@ -542,6 +544,10 @@ int cmd_ppo_v72(const std::vector<std::string>& args) {
         }
         if (a == "--regret-dr-blend") {
             saw_regret_blend = true;
+        } else if (a == "--fork-max-count") {
+            saw_fork_max_count = true;
+        } else if (a == "--fork-audit-prob") {
+            saw_fork_audit_prob = true;
         }
         if (!parse_ppo_core_opt(a, args, i, cfg) && !parse_ppo_frontier_opt(a, args, i, cfg) &&
             !parse_ppo_vr_opt(a, args, i, cfg)) {
@@ -550,6 +556,17 @@ int cmd_ppo_v72(const std::vector<std::string>& args) {
     }
     if (cfg.regret_use_for_dr && !saw_regret_blend && cfg.regret_dr_blend <= 0.0F) {
         cfg.regret_dr_blend = 1.0F;
+    }
+    if (saw_fork_max_count && cfg.fork_max_count > 0 && !saw_fork_audit_prob &&
+        cfg.fork_audit_prob <= 0.0F) {
+        cfg.fork_audit_prob = 0.004F;
+        std::println(
+            stderr,
+            "[ppo-v72] --fork-max-count={} specified without --fork-audit-prob; "
+            "defaulting fork_audit_prob={:.4f}",
+            cfg.fork_max_count,
+            cfg.fork_audit_prob
+        );
     }
     v72_select_gpu_target_by_name(gpu_target);
     const auto s = (cfg.bench_grad_snr > 0)

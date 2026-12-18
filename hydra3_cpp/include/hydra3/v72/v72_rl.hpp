@@ -365,6 +365,7 @@ struct RlForkSelectWaveArgs {
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
     const std::uint8_t* hero_mask = nullptr;  // optional [B] restrict forks strictly to hero turns
+    bool mask_tv_heldout = false;  // exclude 1/8 TV-heldout lanes when TV ring is enabled
 };
 
 struct RlForkSampleAltArgs {

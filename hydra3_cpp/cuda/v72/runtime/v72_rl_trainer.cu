@@ -4550,6 +4550,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                 fwa.rng_step = rng_tick;
                 fwa.rng_stream_id = make_v72_rng_stream(V72RngDomain::ForkAlt, 0, 1);
                 fwa.hero_mask = has_league ? (rb.hero_mask + tu * bu) : nullptr;
+                fwa.mask_tv_heldout = tv_ring.enabled();
                 launch_v72_fork_select_wave(fwa, stream);
                 const U64 fork_pair_seed_base = mahcu::mix_u64(
                     cfg.seed ^ (static_cast<U64>(gen) * static_cast<U64>(0x9E3779B97F4A7C15ULL)) ^
@@ -6901,7 +6902,7 @@ V72RlSummary run_v72_stage2a_ppo(const V72RlConfig& cfg) {
                         stream
                     );
 
-                    const bool use_fork_pair = fork_ran_this_gen &&
+                    const bool use_fork_pair = (ep == 0) && fork_ran_this_gen &&
                         (step_has_fork[tu] || (pair2 && step_has_fork[tu + 1U]));
                     if (use_fork_pair) {
                         ck(cudaMemsetAsync(

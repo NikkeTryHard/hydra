@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "ext_eval_pool_tpu.hpp"
+#include "mahcu_tpu_belief_search.hpp"
 #include "mahcu_tpu_pool.hpp"
 
 namespace nb = nanobind;
@@ -31,16 +32,26 @@ using hydra3::tpu_ext::ExtEvalPool;
 using hydra3::tpu_ext::ExtHarvestResult;
 using hydra3::tpu_ext::ExtOppKind;
 using hydra3::tpu_ext::ExtParityHelper;
+using hydra3::tpu_host::BeliefSearchPool;
 using hydra3::tpu_host::CohortBuffers;
 using hydra3::tpu_host::compute_flat_part_layout;
 using hydra3::tpu_host::compute_flat_raw_k_layout;
 using hydra3::tpu_host::FlatPartBuffer;
 using hydra3::tpu_host::FlatPartLayout;
 using hydra3::tpu_host::FlatRawKLayout;
+using hydra3::tpu_host::GrpEvalResult;
+using hydra3::tpu_host::H3Grp2Mlp;
 using hydra3::tpu_host::ImagDealBatch;
+using hydra3::tpu_host::inject_worlds_priv_extra_and_dealin;
+using hydra3::tpu_host::kDefaultPayoffPl120;
 using hydra3::tpu_host::MahCuTpuPool;
 using hydra3::tpu_host::RawKFlatBuffer;
+using hydra3::tpu_host::sample_conserved_worlds_b1_b2;
+using hydra3::tpu_host::SampledWorldsResult;
+using hydra3::tpu_host::SearchSlotBank;
 using hydra3::tpu_host::SliceU32;
+using hydra3::tpu_host::Stage2WaveInput;
+using hydra3::tpu_host::WorldsPrivAndDealInResult;
 
 namespace {
 
@@ -909,6 +920,119 @@ nb::dict sampled_batch_to_dict(const ExtParityHelper::SampledBatch& sb, bool inc
     return d;
 }
 
+inline mahcu::State state_from_bytes(const nb::bytes& raw, const char* fn) {
+    if (raw.size() != sizeof(mahcu::State)) {
+        throw std::invalid_argument(
+            std::string(fn) + ": state_bytes size mismatch (got " + std::to_string(raw.size()) +
+            ", expected " + std::to_string(sizeof(mahcu::State)) + ")"
+        );
+    }
+    mahcu::State st{};
+    std::memcpy(&st, raw.c_str(), sizeof(mahcu::State));
+    return st;
+}
+
+inline void parse_payoff4(const nb::object& obj, float out[4]) {
+    if (obj.is_none()) {
+        std::memcpy(out, kDefaultPayoffPl120, 4U * sizeof(float));
+        return;
+    }
+    auto arr = nb::cast<nb::ndarray<const float, nb::shape<4>, nb::c_contig, nb::device::cpu>>(obj);
+    std::memcpy(out, arr.data(), 4U * sizeof(float));
+}
+
+inline const float* parse_opt_f32_flat(
+    const nb::object& obj,
+    std::size_t expected_elems,
+    const char* name,
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+    const auto dt = hold.dtype();
+    if (dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Float) || dt.bits != 32U) {
+        throw std::invalid_argument(std::string(name) + " must be contiguous float32");
+    }
+    std::size_t tot = 1U;
+    for (std::size_t d = 0U; d < hold.ndim(); ++d) {
+        tot *= static_cast<std::size_t>(hold.shape(d));
+    }
+    if (tot != expected_elems) {
+        throw std::invalid_argument(
+            std::string(name) + " element count mismatch (got " + std::to_string(tot) +
+            ", expected " + std::to_string(expected_elems) + ")"
+        );
+    }
+    return static_cast<const float*>(hold.data());
+}
+
+inline nb::dict grp_eval_to_dict(const GrpEvalResult& r) {
+    nb::dict d;
+    d["probs"] = copy_ptr_nd(&r.probs[0][0], 16U, {4U, 4U});
+    d["util"] = copy_ptr_nd(r.util, 4U, {4U});
+    d["ended"] = nb::bool_(r.ended);
+    return d;
+}
+
+inline nb::dict sampled_worlds_to_dict(const SampledWorldsResult& r) {
+    const auto ku = static_cast<std::size_t>(r.K);
+    nb::dict d;
+    d["worlds_4x37"] = copy_ptr_nd(r.worlds_4x37.data(), r.worlds_4x37.size(), {ku, 4U, 37U});
+    d["world_valid"] = copy_ptr_nd(r.world_valid.data(), r.world_valid.size(), {ku});
+    d["sampled_waits"] = copy_ptr_nd(r.sampled_waits.data(), r.sampled_waits.size(), {ku, 3U});
+    std::int32_t u37[37];
+    std::int32_t z4[4];
+    for (int i = 0; i < 37; ++i) {
+        u37[i] = static_cast<std::int32_t>(r.unseen_37[i]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        z4[i] = static_cast<std::int32_t>(r.zone_sz[i]);
+    }
+    d["unseen_37"] = copy_ptr_nd(u37, 37U, {37U});
+    d["zone_sz"] = copy_ptr_nd(z4, 4U, {4U});
+    d["riichi_mask"] = nb::int_(r.riichi_mask);
+    return d;
+}
+
+inline nb::dict priv_and_dealin_to_dict(const WorldsPrivAndDealInResult& r) {
+    const auto ku = static_cast<std::size_t>(r.K);
+    nb::dict d;
+    d["priv_extra_u16"] = view_nd(r.priv_extra_u16, {ku, 39U, 16U});
+    d["deal_in_prob"] = copy_ptr_nd(r.deal_in_prob, 34U, {34U});
+    d["expected_ron_pts"] = copy_ptr_nd(r.expected_ron_pts, 34U, {34U});
+    d["expected_ron_pts_red5"] = copy_ptr_nd(r.expected_ron_pts_red5, 3U, {3U});
+    d["opp_ron_prob"] = copy_ptr_nd(&r.opp_ron_prob[0][0], 102U, {34U, 3U});
+    d["ron_util_delta"] = copy_ptr_nd(r.ron_util_delta, 34U, {34U});
+    d["ron_util_delta_red5"] = copy_ptr_nd(r.ron_util_delta_red5, 3U, {3U});
+    d["valid_worlds"] = nb::int_(r.valid_worlds);
+    return d;
+}
+
+inline nb::dict search_slot_views_to_dict(SearchSlotBank& bk) {
+    const auto bu = static_cast<std::size_t>(bk.capacity);
+    nb::dict d;
+    d["flat_pub_u32"] = view_nd(bk.flat_pub.flat_u32, {bk.flat_pub.layout.total_words});
+    d["tok_pub_u16"] = view_nd(bk.tok_pub_u16, {bu, 39U, 128U});
+    d["priv_extra_u16"] = view_nd(bk.priv_extra_u16, {bu, 39U, 16U});
+    d["events_u32"] = view_nd(bk.events_u32, {bu, 72U});
+    d["event_lens"] = view_nd(bk.event_lens, {bu});
+    d["desc_bk"] = view_nd(bk.desc_bk, {bu, 32U, 16U});
+    d["legal_counts"] = view_nd(bk.legal_counts, {bu});
+    d["cand_action_id_bk"] = view_nd(bk.cand_action_id_bk, {bu, 32U});
+    d["root_seat"] = view_nd(bk.root_seat, {bu});
+    d["actor_seat"] = view_nd(bk.actor_seat, {bu});
+    d["active"] = view_nd(bk.active, {bu});
+    d["latched"] = view_nd(bk.latched, {bu});
+    d["latched_term"] = view_nd(bk.latched_term, {bu});
+    d["leaf_util"] = view_nd(bk.leaf_util, {bu});
+    d["leaf_rank4"] = view_nd(bk.leaf_rank4, {bu, 4U});
+    d["n_lanes"] = nb::int_(bk.n_lanes);
+    d["n_active"] = nb::int_(bk.n_active);
+    return d;
+}
+
 }  // namespace
 
 NB_MODULE(_mahcu_tpu_ext, m) {
@@ -926,6 +1050,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
     m.attr("PUBLIC_WIRE_WIDTH") = nb::int_(hydra3::tpu_host::kTpuTokenWidthV72);
     m.attr("PRIV_EXTRA_COLS") = nb::int_(hydra3::tpu_host::kTpuPrivExtraColsV72);
     m.attr("PRIV_WIRE_WIDTH") = nb::int_(hydra3::tpu_host::kTpuPrivTokenWidthV72);
+    m.attr("H3GRP2_HEADER_BYTES") = nb::int_(hydra3::tpu_host::kH3Grp2HeaderBytes);
+    m.attr("H3GRP2_PAYLOAD_FLOATS") = nb::int_(hydra3::tpu_host::kH3Grp2PayloadFloats);
+    m.attr("H3GRP2_TOTAL_BYTES") = nb::int_(hydra3::tpu_host::kH3Grp2TotalBytes);
 
     m.def(
         "aivat_rl_chan_scale",
@@ -1457,6 +1584,15 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             },
             nb::arg("buf_slot")
         )
+        .def(
+            "get_state_bytes",
+            [](const MahCuTpuPool& pool, int cohort, int game_idx) {
+                const mahcu::State& st = pool.state(cohort, game_idx);
+                return nb::bytes(reinterpret_cast<const char*>(&st), sizeof(mahcu::State));
+            },
+            nb::arg("cohort"),
+            nb::arg("game_idx")
+        )
         .def_prop_ro("batch_per_cohort", &MahCuTpuPool::batch_per_cohort)
         .def_prop_ro("num_cohorts", &MahCuTpuPool::num_cohorts)
         .def_prop_ro("num_threads", &MahCuTpuPool::num_threads)
@@ -1903,4 +2039,626 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("mask46"),
             nb::arg("enable_agari_guard") = true
         );
+
+    nb::class_<H3Grp2Mlp>(m, "H3Grp2Mlp")
+        .def(nb::init<>())
+        .def("load_file", &H3Grp2Mlp::load_file, nb::arg("path"))
+        .def(
+            "load_bytes",
+            [](H3Grp2Mlp& self, const nb::bytes& data) {
+                self.load_bytes(reinterpret_cast<const std::uint8_t*>(data.c_str()), data.size());
+            },
+            nb::arg("data")
+        )
+        .def(
+            "save_bytes",
+            [](const H3Grp2Mlp& self) {
+                const auto b = self.save_bytes();
+                return nb::bytes(reinterpret_cast<const char*>(b.data()), b.size());
+            }
+        )
+        .def("save_file", &H3Grp2Mlp::save_file, nb::arg("path"))
+        .def(
+            "set_flat_weights",
+            [](H3Grp2Mlp& self,
+               nb::ndarray<const float, nb::shape<22936>, nb::c_contig, nb::device::cpu> w) {
+                self.set_flat_weights(w.data(), 22936U);
+            },
+            nb::arg("weights")
+        )
+        .def(
+            "set_weights",
+            [](H3Grp2Mlp& self,
+               nb::ndarray<const float, nb::shape<128, 25>, nb::c_contig, nb::device::cpu> w1,
+               nb::ndarray<const float, nb::shape<128>, nb::c_contig, nb::device::cpu> b1,
+               nb::ndarray<const float, nb::shape<128, 128>, nb::c_contig, nb::device::cpu> w2,
+               nb::ndarray<const float, nb::shape<128>, nb::c_contig, nb::device::cpu> b2,
+               nb::ndarray<const float, nb::shape<24, 128>, nb::c_contig, nb::device::cpu> w3,
+               nb::ndarray<const float, nb::shape<24>, nb::c_contig, nb::device::cpu> b3) {
+                self.set_weights(w1.data(), b1.data(), w2.data(), b2.data(), w3.data(), b3.data());
+            },
+            nb::arg("w1"),
+            nb::arg("b1"),
+            nb::arg("w2"),
+            nb::arg("b2"),
+            nb::arg("w3"),
+            nb::arg("b3")
+        )
+        .def_static(
+            "encode_features",
+            [](nb::ndarray<const std::int32_t, nb::shape<4>, nb::c_contig, nb::device::cpu> sc,
+               nb::ndarray<const std::uint8_t, nb::shape<4>, nb::c_contig, nb::device::cpu> iw,
+               int grand_kyoku,
+               int honba,
+               int kyotaku,
+               bool west_round_enabled,
+               int round_limit) {
+                mahcu::AgariCertRuleParams cr{};
+                cr.west_round_enabled = west_round_enabled;
+                cr.round_limit = round_limit;
+                float x[25];
+                H3Grp2Mlp::encode_features(
+                    sc.data(),
+                    iw.data(),
+                    grand_kyoku,
+                    honba,
+                    kyotaku,
+                    cr,
+                    x
+                );
+                return copy_ptr_nd(x, 25U, {25U});
+            },
+            nb::arg("scores_pts"),
+            nb::arg("init_wind"),
+            nb::arg("grand_kyoku"),
+            nb::arg("honba"),
+            nb::arg("kyotaku"),
+            nb::arg("west_round_enabled") = true,
+            nb::arg("round_limit") = 7
+        )
+        .def(
+            "eval_mlp_only",
+            [](const H3Grp2Mlp& self,
+               nb::ndarray<const std::int32_t, nb::shape<4>, nb::c_contig, nb::device::cpu> sc,
+               nb::ndarray<const std::uint8_t, nb::shape<4>, nb::c_contig, nb::device::cpu> iw,
+               int grand_kyoku,
+               int honba,
+               int kyotaku,
+               const nb::object& payoff,
+               bool west_round_enabled,
+               int round_limit) {
+                float pf[4];
+                parse_payoff4(payoff, pf);
+                mahcu::AgariCertRuleParams cr{};
+                cr.west_round_enabled = west_round_enabled;
+                cr.round_limit = round_limit;
+                return grp_eval_to_dict(
+                    self.eval_mlp_only(sc.data(), iw.data(), grand_kyoku, honba, kyotaku, pf, cr)
+                );
+            },
+            nb::arg("scores_pts"),
+            nb::arg("init_wind"),
+            nb::arg("grand_kyoku"),
+            nb::arg("honba"),
+            nb::arg("kyotaku"),
+            nb::arg("payoff") = nb::none(),
+            nb::arg("west_round_enabled") = true,
+            nb::arg("round_limit") = 7
+        )
+        .def(
+            "eval_post_kyoku",
+            [](const H3Grp2Mlp& self,
+               nb::ndarray<const std::int32_t, nb::shape<4>, nb::c_contig, nb::device::cpu> sc,
+               nb::ndarray<const std::uint8_t, nb::shape<4>, nb::c_contig, nb::device::cpu> iw,
+               int dealer,
+               int round_num,
+               bool dealer_continues,
+               int next_honba,
+               int next_kyotaku,
+               const nb::object& payoff,
+               bool west_round_enabled,
+               bool agariyame_enabled,
+               bool tobi_enabled,
+               int round_limit,
+               int target_score) {
+                float pf[4];
+                parse_payoff4(payoff, pf);
+                mahcu::AgariCertRuleParams cr{};
+                cr.west_round_enabled = west_round_enabled;
+                cr.agariyame_enabled = agariyame_enabled;
+                cr.tobi_enabled = tobi_enabled;
+                cr.round_limit = round_limit;
+                cr.target_score = target_score;
+                return grp_eval_to_dict(self.eval_post_kyoku(
+                    sc.data(),
+                    iw.data(),
+                    dealer,
+                    round_num,
+                    dealer_continues,
+                    next_honba,
+                    next_kyotaku,
+                    pf,
+                    cr
+                ));
+            },
+            nb::arg("scores_pts"),
+            nb::arg("init_wind"),
+            nb::arg("dealer"),
+            nb::arg("round_num"),
+            nb::arg("dealer_continues"),
+            nb::arg("next_honba"),
+            nb::arg("next_kyotaku"),
+            nb::arg("payoff") = nb::none(),
+            nb::arg("west_round_enabled") = true,
+            nb::arg("agariyame_enabled") = true,
+            nb::arg("tobi_enabled") = true,
+            nb::arg("round_limit") = 7,
+            nb::arg("target_score") = 30000
+        )
+        .def(
+            "eval_state_bytes",
+            [](const H3Grp2Mlp& self,
+               const nb::bytes& raw_state,
+               const nb::object& payoff,
+               bool tobi_enabled,
+               bool west_round_enabled,
+               int round_limit) {
+                const mahcu::State st = state_from_bytes(raw_state, "H3Grp2Mlp::eval_state_bytes");
+                float pf[4];
+                parse_payoff4(payoff, pf);
+                mahcu::AgariCertRuleParams cr{};
+                cr.tobi_enabled = tobi_enabled;
+                cr.west_round_enabled = west_round_enabled;
+                cr.round_limit = round_limit;
+                return grp_eval_to_dict(self.eval_state(st, pf, cr));
+            },
+            nb::arg("state_bytes"),
+            nb::arg("payoff") = nb::none(),
+            nb::arg("tobi_enabled") = true,
+            nb::arg("west_round_enabled") = true,
+            nb::arg("round_limit") = 7
+        )
+        .def_prop_ro("is_loaded", &H3Grp2Mlp::is_loaded);
+
+    nb::class_<BeliefSearchPool>(m, "BeliefSearchPool")
+        .def(
+            nb::init<const std::string&, int, int>(),
+            nb::arg("tables_dir"),
+            nb::arg("batch_size") = 512,
+            nb::arg("num_threads") = 0
+        )
+        .def("load_vgrp", &BeliefSearchPool::load_vgrp, nb::arg("path"))
+        .def("set_vgrp", &BeliefSearchPool::set_vgrp, nb::arg("vgrp"))
+        .def(
+            "load_stage2_wave",
+            [](BeliefSearchPool& self,
+               int slot,
+               const nb::list& state_bytes_list,
+               nb::ndarray<
+                   const std::uint8_t,
+                   nb::shape<-1, -1, 4, 37>,
+                   nb::c_contig,
+                   nb::device::cpu> worlds,
+               nb::ndarray<const std::int32_t, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu>
+                   cand_actions,
+               const nb::object& world_valid,
+               const nb::object& src_kw,
+               const nb::object& copy_idx,
+               std::uint64_t wave_seed,
+               const nb::object& payoff) {
+                const int G = static_cast<int>(state_bytes_list.size());
+                const int K = static_cast<int>(worlds.shape(1));
+                const int m = static_cast<int>(cand_actions.shape(1));
+                if (static_cast<int>(worlds.shape(0)) != G ||
+                    static_cast<int>(cand_actions.shape(0)) != G) {
+                    throw std::invalid_argument(
+                        "load_stage2_wave: G mismatch across state_bytes, worlds, cand_actions"
+                    );
+                }
+                std::vector<mahcu::State> roots(static_cast<std::size_t>(G));
+                for (int g = 0; g < G; ++g) {
+                    roots[static_cast<std::size_t>(g)] = state_from_bytes(
+                        nb::cast<nb::bytes>(state_bytes_list[static_cast<std::size_t>(g)]),
+                        "BeliefSearchPool::load_stage2_wave"
+                    );
+                }
+                nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu> wv_hold;
+                const std::uint8_t* wv_ptr = nullptr;
+                if (!world_valid.is_none()) {
+                    wv_hold =
+                        nb::cast<nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu>>(
+                            world_valid
+                        );
+                    if (static_cast<int>(wv_hold.size()) != G * K) {
+                        throw std::invalid_argument("world_valid must have G*K elements");
+                    }
+                    wv_ptr = wv_hold.data();
+                }
+                nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu> sk_hold, ci_hold;
+                const std::int32_t* sk_ptr = nullptr;
+                const std::int32_t* ci_ptr = nullptr;
+                if (!src_kw.is_none()) {
+                    sk_hold =
+                        nb::cast<nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu>>(
+                            src_kw
+                        );
+                    if (static_cast<int>(sk_hold.size()) != G * K) {
+                        throw std::invalid_argument("src_kw must have G*K elements");
+                    }
+                    sk_ptr = sk_hold.data();
+                }
+                if (!copy_idx.is_none()) {
+                    ci_hold =
+                        nb::cast<nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu>>(
+                            copy_idx
+                        );
+                    if (static_cast<int>(ci_hold.size()) != G * K) {
+                        throw std::invalid_argument("copy_idx must have G*K elements");
+                    }
+                    ci_ptr = ci_hold.data();
+                }
+                float pf[4];
+                parse_payoff4(payoff, pf);
+                Stage2WaveInput in{};
+                in.root_states = roots.data();
+                in.G = G;
+                in.m = m;
+                in.K = K;
+                in.worlds_g_k_4x37 = worlds.data();
+                in.cand_actions_g_m = cand_actions.data();
+                in.world_valid_g_k = wv_ptr;
+                in.src_kw_g_k = sk_ptr;
+                in.copy_idx_g_k = ci_ptr;
+                in.wave_seed = wave_seed;
+                in.payoff = pf;
+                nb::gil_scoped_release release;
+                return self.load_stage2_wave(slot, in);
+            },
+            nb::arg("slot"),
+            nb::arg("state_bytes_list"),
+            nb::arg("worlds"),
+            nb::arg("cand_actions"),
+            nb::arg("world_valid") = nb::none(),
+            nb::arg("src_kw") = nb::none(),
+            nb::arg("copy_idx") = nb::none(),
+            nb::arg("wave_seed") = 1ULL,
+            nb::arg("payoff") = nb::none()
+        )
+        .def(
+            "load_stage2_wave_from_pool",
+            [](BeliefSearchPool& self,
+               int slot,
+               const MahCuTpuPool& pool,
+               int cohort,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   game_ids,
+               nb::ndarray<
+                   const std::uint8_t,
+                   nb::shape<-1, -1, 4, 37>,
+                   nb::c_contig,
+                   nb::device::cpu> worlds,
+               nb::ndarray<const std::int32_t, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu>
+                   cand_actions,
+               const nb::object& world_valid,
+               const nb::object& src_kw,
+               const nb::object& copy_idx,
+               std::uint64_t wave_seed,
+               const nb::object& payoff) {
+                const int G = static_cast<int>(game_ids.shape(0));
+                const int K = static_cast<int>(worlds.shape(1));
+                const int m = static_cast<int>(cand_actions.shape(1));
+                if (static_cast<int>(worlds.shape(0)) != G ||
+                    static_cast<int>(cand_actions.shape(0)) != G) {
+                    throw std::invalid_argument(
+                        "load_stage2_wave_from_pool: G mismatch across game_ids, worlds, "
+                        "cand_actions"
+                    );
+                }
+                std::vector<mahcu::State> roots(static_cast<std::size_t>(G));
+                for (int g = 0; g < G; ++g) {
+                    roots[static_cast<std::size_t>(g)] = pool.state(cohort, game_ids.data()[g]);
+                }
+                nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu> wv_hold;
+                const std::uint8_t* wv_ptr = nullptr;
+                if (!world_valid.is_none()) {
+                    wv_hold =
+                        nb::cast<nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu>>(
+                            world_valid
+                        );
+                    if (static_cast<int>(wv_hold.size()) != G * K) {
+                        throw std::invalid_argument("world_valid must have G*K elements");
+                    }
+                    wv_ptr = wv_hold.data();
+                }
+                nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu> sk_hold, ci_hold;
+                const std::int32_t* sk_ptr = nullptr;
+                const std::int32_t* ci_ptr = nullptr;
+                if (!src_kw.is_none()) {
+                    sk_hold =
+                        nb::cast<nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu>>(
+                            src_kw
+                        );
+                    if (static_cast<int>(sk_hold.size()) != G * K) {
+                        throw std::invalid_argument("src_kw must have G*K elements");
+                    }
+                    sk_ptr = sk_hold.data();
+                }
+                if (!copy_idx.is_none()) {
+                    ci_hold =
+                        nb::cast<nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu>>(
+                            copy_idx
+                        );
+                    if (static_cast<int>(ci_hold.size()) != G * K) {
+                        throw std::invalid_argument("copy_idx must have G*K elements");
+                    }
+                    ci_ptr = ci_hold.data();
+                }
+                float pf[4];
+                parse_payoff4(payoff, pf);
+                Stage2WaveInput in{};
+                in.root_states = roots.data();
+                in.G = G;
+                in.m = m;
+                in.K = K;
+                in.worlds_g_k_4x37 = worlds.data();
+                in.cand_actions_g_m = cand_actions.data();
+                in.world_valid_g_k = wv_ptr;
+                in.src_kw_g_k = sk_ptr;
+                in.copy_idx_g_k = ci_ptr;
+                in.wave_seed = wave_seed;
+                in.payoff = pf;
+                nb::gil_scoped_release release;
+                return self.load_stage2_wave(slot, in);
+            },
+            nb::arg("slot"),
+            nb::arg("pool"),
+            nb::arg("cohort"),
+            nb::arg("game_ids"),
+            nb::arg("worlds"),
+            nb::arg("cand_actions"),
+            nb::arg("world_valid") = nb::none(),
+            nb::arg("src_kw") = nb::none(),
+            nb::arg("copy_idx") = nb::none(),
+            nb::arg("wave_seed") = 1ULL,
+            nb::arg("payoff") = nb::none()
+        )
+        .def(
+            "step_wave",
+            [](BeliefSearchPool& self,
+               int slot,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> acts,
+               bool actions_are_cand_idx,
+               const nb::object& payoff) {
+                if (static_cast<int>(acts.shape(0)) < self.slot_bank(slot).n_lanes) {
+                    throw std::invalid_argument("step_wave: actions length < n_lanes");
+                }
+                float pf[4];
+                parse_payoff4(payoff, pf);
+                nb::gil_scoped_release release;
+                return self.step_wave(slot, acts.data(), actions_are_cand_idx, pf);
+            },
+            nb::arg("slot"),
+            nb::arg("actions"),
+            nb::arg("actions_are_cand_idx") = true,
+            nb::arg("payoff") = nb::none()
+        )
+        .def(
+            "encode_open_leaves_priv",
+            [](BeliefSearchPool& self, int slot) {
+                nb::gil_scoped_release release;
+                self.encode_open_leaves_priv(slot);
+            },
+            nb::arg("slot")
+        )
+        .def(
+            "get_slot_views",
+            [](BeliefSearchPool& self, int slot) {
+                return search_slot_views_to_dict(self.slot_bank(slot));
+            },
+            nb::arg("slot")
+        )
+        .def(
+            "get_state_bytes",
+            [](BeliefSearchPool& self, int slot, int lane) {
+                const auto& bk = self.slot_bank(slot);
+                if (lane < 0 || lane >= bk.capacity) {
+                    throw std::out_of_range("get_state_bytes: lane out of range");
+                }
+                const mahcu::State& st = bk.states[static_cast<std::size_t>(lane)];
+                return nb::bytes(reinterpret_cast<const char*>(&st), sizeof(mahcu::State));
+            },
+            nb::arg("slot"),
+            nb::arg("lane")
+        )
+        .def_prop_ro("batch_size", &BeliefSearchPool::batch_size)
+        .def_prop_ro("num_threads", &BeliefSearchPool::num_threads);
+
+    m.def(
+        "sample_conserved_worlds_b1_b2",
+        [](const MahCuTpuPool& pool,
+           int cohort,
+           int game_idx,
+           const nb::object& b1_probs,
+           const nb::object& b2_wait_probs,
+           int K,
+           std::uint64_t seed,
+           float defensive_temp,
+           int defensive_count) {
+            nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2;
+            const float* p_b1 = parse_opt_f32_flat(b1_probs, 148U, "b1_probs", h_b1);
+            const float* p_b2 = parse_opt_f32_flat(b2_wait_probs, 102U, "b2_wait_probs", h_b2);
+            const mahcu::State& st = pool.state(cohort, game_idx);
+            SampledWorldsResult res;
+            {
+                nb::gil_scoped_release release;
+                res = sample_conserved_worlds_b1_b2(
+                    pool.tables(),
+                    st,
+                    p_b1,
+                    p_b2,
+                    K,
+                    seed,
+                    defensive_temp,
+                    defensive_count,
+                    pool.rules()
+                );
+            }
+            return sampled_worlds_to_dict(res);
+        },
+        nb::arg("pool"),
+        nb::arg("cohort"),
+        nb::arg("game_idx"),
+        nb::arg("b1_probs") = nb::none(),
+        nb::arg("b2_wait_probs") = nb::none(),
+        nb::arg("K") = 32,
+        nb::arg("seed") = 1ULL,
+        nb::arg("defensive_temp") = 1.35F,
+        nb::arg("defensive_count") = 0
+    );
+
+    m.def(
+        "sample_conserved_worlds_b1_b2",
+        [](const BeliefSearchPool& sp,
+           const nb::bytes& raw_state,
+           const nb::object& b1_probs,
+           const nb::object& b2_wait_probs,
+           int K,
+           std::uint64_t seed,
+           float defensive_temp,
+           int defensive_count) {
+            const mahcu::State st = state_from_bytes(raw_state, "sample_conserved_worlds_b1_b2");
+            nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2;
+            const float* p_b1 = parse_opt_f32_flat(b1_probs, 148U, "b1_probs", h_b1);
+            const float* p_b2 = parse_opt_f32_flat(b2_wait_probs, 102U, "b2_wait_probs", h_b2);
+            SampledWorldsResult res;
+            {
+                nb::gil_scoped_release release;
+                res = sample_conserved_worlds_b1_b2(
+                    sp.tables(),
+                    st,
+                    p_b1,
+                    p_b2,
+                    K,
+                    seed,
+                    defensive_temp,
+                    defensive_count,
+                    sp.rules()
+                );
+            }
+            return sampled_worlds_to_dict(res);
+        },
+        nb::arg("search_pool"),
+        nb::arg("state_bytes"),
+        nb::arg("b1_probs") = nb::none(),
+        nb::arg("b2_wait_probs") = nb::none(),
+        nb::arg("K") = 32,
+        nb::arg("seed") = 1ULL,
+        nb::arg("defensive_temp") = 1.35F,
+        nb::arg("defensive_count") = 0
+    );
+
+    m.def(
+        "inject_worlds_priv_extra_and_dealin",
+        [](const MahCuTpuPool& pool,
+           int cohort,
+           int game_idx,
+           nb::ndarray<const std::uint8_t, nb::shape<-1, 4, 37>, nb::c_contig, nb::device::cpu>
+               worlds,
+           const nb::object& world_valid,
+           std::uint64_t seed,
+           const H3Grp2Mlp* vgrp,
+           const nb::object& payoff) {
+            const int K = static_cast<int>(worlds.shape(0));
+            nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu> wv_hold;
+            const std::uint8_t* wv_ptr = nullptr;
+            if (!world_valid.is_none()) {
+                wv_hold = nb::cast<nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu>>(
+                    world_valid
+                );
+                if (static_cast<int>(wv_hold.size()) != K) {
+                    throw std::invalid_argument("world_valid length must equal K");
+                }
+                wv_ptr = wv_hold.data();
+            }
+            float pf[4];
+            parse_payoff4(payoff, pf);
+            const mahcu::State& st = pool.state(cohort, game_idx);
+            WorldsPrivAndDealInResult res;
+            {
+                nb::gil_scoped_release release;
+                res = inject_worlds_priv_extra_and_dealin(
+                    pool.tables(),
+                    st,
+                    pool.rules(),
+                    worlds.data(),
+                    wv_ptr,
+                    K,
+                    seed,
+                    vgrp,
+                    pf
+                );
+            }
+            return priv_and_dealin_to_dict(res);
+        },
+        nb::arg("pool"),
+        nb::arg("cohort"),
+        nb::arg("game_idx"),
+        nb::arg("worlds_4x37"),
+        nb::arg("world_valid") = nb::none(),
+        nb::arg("seed") = 1ULL,
+        nb::arg("vgrp").none() = nb::none(),
+        nb::arg("payoff") = nb::none()
+    );
+
+    m.def(
+        "inject_worlds_priv_extra_and_dealin",
+        [](const BeliefSearchPool& sp,
+           const nb::bytes& raw_state,
+           nb::ndarray<const std::uint8_t, nb::shape<-1, 4, 37>, nb::c_contig, nb::device::cpu>
+               worlds,
+           const nb::object& world_valid,
+           std::uint64_t seed,
+           const H3Grp2Mlp* vgrp,
+           const nb::object& payoff) {
+            const mahcu::State st =
+                state_from_bytes(raw_state, "inject_worlds_priv_extra_and_dealin");
+            const int K = static_cast<int>(worlds.shape(0));
+            nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu> wv_hold;
+            const std::uint8_t* wv_ptr = nullptr;
+            if (!world_valid.is_none()) {
+                wv_hold = nb::cast<nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu>>(
+                    world_valid
+                );
+                if (static_cast<int>(wv_hold.size()) != K) {
+                    throw std::invalid_argument("world_valid length must equal K");
+                }
+                wv_ptr = wv_hold.data();
+            }
+            float pf[4];
+            parse_payoff4(payoff, pf);
+            WorldsPrivAndDealInResult res;
+            {
+                nb::gil_scoped_release release;
+                res = inject_worlds_priv_extra_and_dealin(
+                    sp.tables(),
+                    st,
+                    sp.rules(),
+                    worlds.data(),
+                    wv_ptr,
+                    K,
+                    seed,
+                    vgrp,
+                    pf
+                );
+            }
+            return priv_and_dealin_to_dict(res);
+        },
+        nb::arg("search_pool"),
+        nb::arg("state_bytes"),
+        nb::arg("worlds_4x37"),
+        nb::arg("world_valid") = nb::none(),
+        nb::arg("seed") = 1ULL,
+        nb::arg("vgrp").none() = nb::none(),
+        nb::arg("payoff") = nb::none()
+    );
 }
