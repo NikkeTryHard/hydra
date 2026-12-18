@@ -65,6 +65,7 @@ from hydra3_tpu.safetensors_io import (
     get_git_sha,
     init_model_params,
     load_opt_state_safetensors,
+    load_safetensors_metadata,
     load_safetensors_params,
     opt_state_to_numpy,
     params_to_numpy_f32,
@@ -573,6 +574,11 @@ def parse_args() -> argparse.Namespace:
         "--eval-ref-ckpt",
         default="",
         help="Explicit pinned evaluation reference safetensors (excluded from league_pool)",
+    )
+    p.add_argument(
+        "--eval-ref-label",
+        default="",
+        help="Optional ClearML opp_type label for inline H2H eval (empty => auto: champ_h2h / gen0_ref_h2h / s1_h2h)",
     )
     p.add_argument("--frozen-league-frac", type=float, default=0.375)
     p.add_argument(
@@ -1504,6 +1510,7 @@ def main() -> None:
     # empty `resume_bundle/` before Save #1!) and reload it on resume — NEVER overwrite s1_ref with trained ap!
     has_external_anchor = bool(args.league_ckpt)
     eval_ref_root_path = out_dir / "eval_ref.safetensors"
+    eval_ref_is_gen0_random = False
     if args.eval_ref_ckpt:
         # Explicit --eval-ref-ckpt is strictly for evaluation and excluded from league_pool.
         eval_ref_src_p = Path(args.eval_ref_ckpt)
@@ -1512,6 +1519,9 @@ def main() -> None:
             _link_or_copy_atomic(eval_ref_src_p, eval_ref_root_path)
     elif resumed_eval_ref_path is not None:
         s1_ref_raw = load_safetensors_params(resumed_eval_ref_path, actor_cfg, strict=True)
+        eval_ref_is_gen0_random = from_scratch and (
+            str(load_safetensors_metadata(resumed_eval_ref_path).get("gen", "")) == "0"
+        )
         if resumed_eval_ref_path.resolve() != eval_ref_root_path.resolve():
             _link_or_copy_atomic(resumed_eval_ref_path, eval_ref_root_path)
     elif args.league_ckpt:
@@ -1523,6 +1533,7 @@ def main() -> None:
             "--league-ckpt was provided."
         )
     else:
+        eval_ref_is_gen0_random = from_scratch
         s1_ref_raw = jax.tree.map(jnp.copy, ap)
         eval_ref_meta = _build_ckpt_metadata(
             git_sha=git_sha,
@@ -1538,6 +1549,14 @@ def main() -> None:
             canary_hash=compute_canary_logit_hash(ap, actor_cfg),
         )
         save_safetensors_numpy(eval_ref_root_path, params_to_numpy_f32(ap), metadata=eval_ref_meta)
+    eval_ref_label = args.eval_ref_label.strip()
+    if not eval_ref_label:
+        if eval_ref_is_gen0_random:
+            eval_ref_label = "gen0_ref_h2h"
+        elif from_scratch and (args.eval_ref_ckpt or resumed_eval_ref_path is not None):
+            eval_ref_label = "champ_h2h"
+        else:
+            eval_ref_label = "s1_h2h"
     s1_ref = jax.device_put(s1_ref_raw, dev)
     league_anchor_ref = (
         jax.device_put(load_safetensors_params(args.league_ckpt, actor_cfg, strict=True), dev)
@@ -2096,12 +2115,12 @@ def main() -> None:
                     device=dev,
                 )
                 ev_res["gen"] = int(gen)
-                ev_res["opp_type"] = "s1_h2h"
-                ev_res["opponent"] = "s1_h2h"
-                ev_path = eval_dir / f"{tag}_vs_s1_h2h.json"
+                ev_res["opp_type"] = eval_ref_label
+                ev_res["opponent"] = eval_ref_label
+                ev_path = eval_dir / f"{tag}_vs_{eval_ref_label}.json"
                 _atomic_write_text(ev_path, json.dumps(ev_res, indent=2))
                 print(
-                    f"  [EVAL {tag} vs S1] {ev_res['games']}g ({ev_res['games_per_sec']:.1f} g/s, {ev_res['wall_s']:.1f}s) | "
+                    f"  [EVAL {tag} vs {eval_ref_label}] {ev_res['games']}g ({ev_res['games_per_sec']:.1f} g/s, {ev_res['wall_s']:.1f}s) | "
                     f"PL120={ev_res['arena_pl120']:+.2f}±{ev_res['arena_pl120_se']:.2f} "
                     f"[{ev_res['arena_pl120_ci95_lo']:+.2f}, {ev_res['arena_pl120_ci95_hi']:+.2f}] | "
                     f"pt7d={ev_res['pt7d']:+.2f} MR={ev_res['mean_rank']:.4f} "
