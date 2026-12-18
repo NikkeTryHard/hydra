@@ -14,12 +14,14 @@
 //   20. B-2c strictly public Ryuuiisou guard v72_s3_full_perm_allowed (zero hidden-hand leak).
 //   21. TPU-DEF-3 WorkPool::busy_ fail-fast nested & concurrent reentrancy guard.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -1500,7 +1502,7 @@ int main(int argc, char** argv) try {
                 return 1;
             }
             for (int r = 0; r < 39; ++r) {
-                const int zero_c0 = (r < 34) ? 115 : ((r == 34) ? 116 : ((r < 38) ? 112 : 118));
+                const int zero_c0 = (r < 34) ? 126 : ((r == 34) ? 128 : ((r < 38) ? 115 : 126));
                 for (int c = zero_c0; c < 128; ++c) {
                     if (t128[static_cast<std::size_t>(r) * 128U + static_cast<std::size_t>(c)] !=
                         0U) {
@@ -3494,7 +3496,7 @@ int main(int argc, char** argv) try {
             }
             for (int r = 0; r < 39; ++r) {
                 const int zero_c0 =
-                    pub_view ? 112 : ((r < 34) ? 115 : ((r == 34) ? 116 : ((r < 38) ? 112 : 118)));
+                    pub_view ? 112 : ((r < 34) ? 126 : ((r == 34) ? 128 : ((r < 38) ? 115 : 126)));
                 for (int c = zero_c0; c < 128; ++c) {
                     if (out_tpu[static_cast<std::size_t>(r * kTpuTokenWidthV72 + c)] != 0U) {
                         std::fprintf(
@@ -3734,6 +3736,206 @@ int main(int argc, char** argv) try {
         std::printf(
             "[TEST 23] Stage 2B 128-Wide Wire OK: 39x128 parity + CertBottom/CertTop + "
             "0%% ura leakage + Pinfu/Tanyao/Yakuhai/No-Yaku/Claim4 dama-yaku!\n"
+        );
+    }
+
+    // 24. Stage 2B+ (wire_version=6, zero-ABI free slots): 100% bit-exact 39x128 CPU vs TPU host
+    //     parity across seeded claim nodes, tenpai discard nodes, and South-4 Ryukyoku nodes.
+    {
+        auto set_hand24 = [](State& s, int p, const std::vector<int>& tiles37) {
+            std::memset(s.players.hand[p], 0, sizeof(s.players.hand[p]));
+            std::memset(s.players.hand_with_red[p], 0, sizeof(s.players.hand_with_red[p]));
+            for (int t : tiles37) {
+                ++s.players.hand_with_red[p][t];
+                ++s.players.hand[p][to_tile_type(t)];
+            }
+        };
+        auto check_parity24 =
+            [&](const State& s, bool pub_view, std::vector<u16>& out_tpu, const char* tag) -> bool {
+            std::vector<u16> out_ref(static_cast<std::size_t>(kTokenFloatsV72), 0U);
+            out_tpu.assign(static_cast<std::size_t>(kTpuTokenFloatsV72), 0U);
+            encode_actor_tokens_v72(
+                pool.tables(),
+                s,
+                pool.rules(),
+                pool.meta(),
+                pub_view,
+                out_ref.data()
+            );
+            encode_actor_tokens_v72_fast(
+                pool.tables(),
+                s,
+                pool.rules(),
+                pool.meta(),
+                pub_view,
+                out_tpu.data()
+            );
+            int mismatches = 0;
+            for (int i = 0; i < kTpuTokenFloatsV72; ++i) {
+                if (out_ref[static_cast<std::size_t>(i)] != out_tpu[static_cast<std::size_t>(i)]) {
+                    if (mismatches < 4) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL: TEST 24 (%s) mismatch r=%d c=%d ref=0x%04x tpu=0x%04x\n",
+                            tag,
+                            i / kTpuTokenWidthV72,
+                            i % kTpuTokenWidthV72,
+                            static_cast<unsigned int>(out_ref[static_cast<std::size_t>(i)]),
+                            static_cast<unsigned int>(out_tpu[static_cast<std::size_t>(i)])
+                        );
+                    }
+                    ++mismatches;
+                }
+            }
+            if (mismatches > 0) {
+                return false;
+            }
+            if (pub_view) {
+                for (int r = 0; r < kTpuTokenCountV72; ++r) {
+                    for (int c = 112; c < kTpuTokenWidthV72; ++c) {
+                        if (out_tpu[static_cast<std::size_t>(r * kTpuTokenWidthV72 + c)] != 0U) {
+                            std::fprintf(
+                                stderr,
+                                "FAIL: TEST 24 (%s) public_view non-zero r=%d c=%d\n",
+                                tag,
+                                r,
+                                c
+                            );
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+        auto at24 = [](const std::vector<u16>& tok, int r, int c) -> float {
+            return v72_detail::bf16_bits_to_float(
+                tok[static_cast<std::size_t>(r * kTpuTokenWidthV72 + c)]
+            );
+        };
+
+        // 24a. Seeded rollout parity across 48 games hitting real Pon/Chi claims, tenpai, South-4.
+        std::mt19937 rng24(20261218U);
+        int claim_nodes_seen = 0;
+        int tenpai_nodes_seen = 0;
+        int ryuk_s4_nodes_seen = 0;
+        const EngineConfig ecfg24{};
+        for (int g = 0; g < 48; ++g) {
+            u8 deck_order[kPhysicalTiles];
+            for (int i = 0; i < kPhysicalTiles; ++i) {
+                deck_order[i] = static_cast<u8>(i);
+            }
+            std::shuffle(deck_order, deck_order + kPhysicalTiles, rng24);
+            PreparedRound prep{};
+            prepare_round_assets(pool.tables(), pool.rules(), deck_order, prep);
+            State st{};
+            reset_with_dealer(pool.tables(), st, g & 3, prep, ecfg24);
+            st.round.round = static_cast<i8>((g % 3 == 0) ? 7 : (g % 8));
+            st.round.round_limit = 7;
+            st.round.honba = g % 3;
+            st.round.kyotaku = static_cast<i8>(g % 2);
+            for (int p = 0; p < kPlayers; ++p) {
+                st.round.score[p] = 220 + ((g * 29 + p * 53) % 160);
+            }
+            const int max_steps = 40 + (g % 45);
+            for (int s = 0; s < max_steps && !st.terminated && !st.round.terminated_round; ++s) {
+                const bool is_claim = (st.legal_action_mask[kActionPon] != 0U) ||
+                    (st.legal_action_mask[kActionPonRed] != 0U) ||
+                    (st.legal_action_mask[kActionChiL] != 0U) ||
+                    (st.legal_action_mask[kActionChiLRed] != 0U) ||
+                    (st.legal_action_mask[kActionChiM] != 0U) ||
+                    (st.legal_action_mask[kActionChiMRed] != 0U) ||
+                    (st.legal_action_mask[kActionChiR] != 0U) ||
+                    (st.legal_action_mask[kActionChiRRed] != 0U);
+                const bool sample_step = is_claim || (s == max_steps - 1) || ((s % 13) == 0);
+                if (sample_step) {
+                    std::vector<u16> tok;
+                    if (!check_parity24(st, false, tok, "24a-rollout")) {
+                        return 1;
+                    }
+                    if (is_claim) {
+                        ++claim_nodes_seen;
+                        std::vector<u16> tok_pub;
+                        if (!check_parity24(st, true, tok_pub, "24a-claim-pub")) {
+                            return 1;
+                        }
+                    }
+                    if (st.round.round >= 7) {
+                        ++ryuk_s4_nodes_seen;
+                    }
+                    for (int f = 0; f < kTileTypes; ++f) {
+                        if (at24(tok, f, 121) > 0.0F) {
+                            ++tenpai_nodes_seen;
+                            break;
+                        }
+                    }
+                }
+                std::vector<int> leg;
+                for (int a = 0; a < kMaxActions; ++a) {
+                    if (st.legal_action_mask[a] != 0U) {
+                        leg.push_back(a);
+                    }
+                }
+                if (leg.empty()) {
+                    break;
+                }
+                int chosen = leg[rng24() % leg.size()];
+                if (is_claim && (g & 1) == 0 && st.legal_action_mask[kActionPass] != 0U) {
+                    chosen = kActionPass;
+                }
+                step(pool.tables(), st, chosen, prep, ecfg24);
+            }
+        }
+        if (claim_nodes_seen == 0 || ryuk_s4_nodes_seen == 0) {
+            std::fprintf(
+                stderr,
+                "FAIL: TEST 24a insufficient node coverage (claims=%d tenpai=%d s4=%d)\n",
+                claim_nodes_seen,
+                tenpai_nodes_seen,
+                ryuk_s4_nodes_seen
+            );
+            return 1;
+        }
+
+        // 24b. Explicit deterministic claim + tenpai + South-4 Ryukyoku sanity & bit-exact parity.
+        {
+            State sc{};
+            reset_state(sc);
+            sc.current_player = 0;
+            sc.round.dealer = 3;
+            sc.round.round = 7;
+            sc.round.round_limit = 7;
+            sc.round.last_player = 3;
+            sc.round.target = 1;  // 2m
+            sc.round.dora_indicators[0] = 27;
+            sc.round.score[0] = 360;  // Safe 1st -> noten_locks_1st_ends == 1.0!
+            sc.round.score[1] = 310;
+            sc.round.score[2] = 200;
+            sc.round.score[3] = 130;  // Dealer in South-4 -> opp2 renchan risk == 1.0!
+            set_hand24(sc, 0, {2, 3, 4, 10, 11, 12, 13, 14, 20, 21, 23, 24, 24});
+            sc.players.river[3][0] = river_pack_discard(1, false, false);
+            sc.players.discard_counts[3] = 1;
+            sc.legal_action_mask[kActionChiL] = 1;
+            sc.legal_action_mask[kActionPass] = 1;
+            std::vector<u16> tok;
+            std::vector<u16> tok_pub;
+            if (!check_parity24(sc, false, tok, "24b-chi-ryuk") ||
+                !check_parity24(sc, true, tok_pub, "24b-chi-ryuk-pub")) {
+                return 1;
+            }
+            if (at24(tok, 38, 125) != 1.0F || at24(tok, 37, 114) != 1.0F ||
+                std::fabs(at24(tok, 34, 121) - 0.6F) > 1e-2F || at24(tok, 4, 124) != 0.0F) {
+                std::fprintf(stderr, "FAIL: TEST 24b deterministic Stage 2B+ values mismatch!\n");
+                return 1;
+            }
+        }
+
+        std::printf(
+            "[TEST 24] Stage 2B+ Zero-ABI 39x128 Parity OK (claims=%d tenpai=%d s4=%d, "
+            "0 mismatches, public_view 112..127 strictly zero)!\n",
+            claim_nodes_seen,
+            tenpai_nodes_seen,
+            ryuk_s4_nodes_seen
         );
     }
 

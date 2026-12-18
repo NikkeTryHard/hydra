@@ -374,7 +374,9 @@ def collect_hanchan_dataset(
     rand_target = round(float(target_hanchans) * max(0.0, min(1.0, float(random_hanchan_frac))))
     use_actor_now = bool(actor_infs)
 
-    with ThreadPoolExecutor(max_workers=max(1, min(2, n_c))) as ex:
+    # Single worker serializes C++ MahCuTpuPool WorkPool::parallel_for_dynamic while overlapping
+    # cohort c stepping on CPU with cohort (1-c) inference on TPU.
+    with ThreadPoolExecutor(max_workers=1) as ex:
         while hanchans_done < int(target_hanchans) and tick < eff_max_ticks:
             c = tick % n_c
             tick += 1

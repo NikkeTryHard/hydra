@@ -209,6 +209,8 @@ struct alignas(16) PubWarpScratch {
     u8 kan_declared;
     u8 can_after_kan;
     u8 hero_is_tenpai_now;
+    u8 round_limit;
+    u8 active_nonpub;
 };
 
 template <bool kFromFast>
@@ -263,6 +265,9 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
             ws.kan_declared = static_cast<u8>((f1 >> 28U) & 1U);
             ws.can_after_kan = static_cast<u8>((f1 >> 29U) & 1U);
             ws.round = static_cast<int>(cm.round);
+            ws.round_limit = static_cast<u8>(cm.round_limit >= 0 ? cm.round_limit : 0);
+            ws.active_nonpub =
+                (src71[38 * kTokenWidthV71 + 63] == 0U && (((rp >> 28U) & 3U) == 0U)) ? 1U : 0U;
             ws.kyotaku = static_cast<int>(cm.kyotaku);
             ws.honba = cm.honba;
             const int nd = static_cast<int>(static_cast<i8>(rp & 0xFFU));
@@ -310,6 +315,11 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
             ws.kan_declared = st.round.kan_declared ? 1U : 0U;
             ws.can_after_kan = st.round.can_after_kan ? 1U : 0U;
             ws.round = static_cast<int>(st.round.round);
+            ws.round_limit = static_cast<u8>(st.round.round_limit >= 0 ? st.round.round_limit : 0);
+            ws.active_nonpub =
+                (src71[38 * kTokenWidthV71 + 63] == 0U && st.terminated == 0 && st.truncated == 0)
+                ? 1U
+                : 0U;
             ws.kyotaku = static_cast<int>(st.round.kyotaku);
             ws.honba = st.round.honba;
             ws.wall_rem = clamp_int(
@@ -1479,7 +1489,7 @@ __global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_ke
 }
 
 // Per-block SMEM staging for v72_tenpai_dama_yaku_kernel (18,432 B/block, 4 blocks/SM = 72 KiB).
-// Keeps every dynamically indexed face34/hand37/omote_dora array in SMEM so STACK == 0 on all archs.
+// Keeps every dynamically indexed face34/hand37/omote_dora/claim array in SMEM so STACK == 0.
 struct alignas(16) Stage2BShared {
     int live_or_unseen[kV72Stage2BBlock][kV72Stage2BIntStride];
     u16 melds[kV72Stage2BBlock][kMaxMelds];
@@ -1490,16 +1500,19 @@ struct alignas(16) Stage2BShared {
         struct {
             i8 hand37[kV72Stage2BBlock][kV72Stage2BHandStride];
             i8 omote_dora[kV72Stage2BBlock][kV72Stage2BDoraStride];
+            u16 claim_melds[kV72Stage2BBlock][kMaxMelds];
+            u8 claim_tile_uke[kV72Stage2BBlock][kV72Stage2BDoraStride];
         } dama;
     } u;
 };
 
 static_assert(sizeof(Stage2BShared) == 18432U, "Stage2BShared must fit 4 blocks/SM cleanly");
 
-// Gated 1-thread/game Stage 2B kernel (wire_version=6, cols 112..127):
+// Gated 1-thread/game Stage 2B / 2B+ kernel (wire_version=6, cols 112..127):
 //   - Offered-win value/post-rank/CertBottom/CertTop (Seat[34] 112..115, Match[38] 112..116)
-//   - Exact per-discard / 13-tile-claim dama-yaku features (Tile[0..33] 112..114, Match[38] 117)
-// Early-exits in 1 cache-line read when public_view, terminal, or neither win nor tenpai.
+//   - Exact per-discard / 13-tile-claim Dama-vs-Riichi yaku & utility (Tile 112..122, Match 117)
+//   - 13-tile post-call Pon/Chi lookahead (Seat[34] 116..127, Tile 123..125)
+// Early-exits in 1 cache-line read when public_view, terminal, or none of win/tenpai/claim.
 template <bool kFromFast>
 __global__ void __launch_bounds__(kV72Stage2BBlock, 4) v72_tenpai_dama_yaku_kernel(
     fast::DeviceBatch batch,
@@ -1521,6 +1534,15 @@ __global__ void __launch_bounds__(kV72Stage2BBlock, 4) v72_tenpai_dama_yaku_kern
 
     bool can_tsumo = false;
     bool can_ron = false;
+    bool can_pon = false;
+    bool can_pon_red = false;
+    bool can_chi_l = false;
+    bool can_chi_l_red = false;
+    bool can_chi_m = false;
+    bool can_chi_m_red = false;
+    bool can_chi_r = false;
+    bool can_chi_r_red = false;
+    int claim_target = -1;
     int actor = 0;
     bool actor_rii = false;
     u32 f0 = 0U;
@@ -1535,9 +1557,18 @@ __global__ void __launch_bounds__(kV72Stage2BBlock, 4) v72_tenpai_dama_yaku_kern
         const u32 m2 = batch.hot[fast::aosoa_idx(game, fast::kHotWords, fast::kEnvMask2)];
         can_tsumo = ((m2 >> static_cast<u32>(kActionTsumo - 64)) & 1U) != 0U;
         can_ron = ((m2 >> static_cast<u32>(kActionRon - 64)) & 1U) != 0U;
+        can_pon = ((m2 >> static_cast<u32>(kActionPon - 64)) & 1U) != 0U;
+        can_pon_red = ((m2 >> static_cast<u32>(kActionPonRed - 64)) & 1U) != 0U;
+        can_chi_l = ((m2 >> static_cast<u32>(kActionChiL - 64)) & 1U) != 0U;
+        can_chi_l_red = ((m2 >> static_cast<u32>(kActionChiLRed - 64)) & 1U) != 0U;
+        can_chi_m = ((m2 >> static_cast<u32>(kActionChiM - 64)) & 1U) != 0U;
+        can_chi_m_red = ((m2 >> static_cast<u32>(kActionChiMRed - 64)) & 1U) != 0U;
+        can_chi_r = ((m2 >> static_cast<u32>(kActionChiR - 64)) & 1U) != 0U;
+        can_chi_r_red = ((m2 >> static_cast<u32>(kActionChiRRed - 64)) & 1U) != 0U;
         f0 = batch.hot[fast::aosoa_idx(game, fast::kHotWords, fast::kFlags0)];
         f1 = batch.hot[fast::aosoa_idx(game, fast::kHotWords, fast::kFlags1)];
         actor = static_cast<int>((f1 >> 8U) & 3U);
+        claim_target = static_cast<int>((f1 >> 21U) & 0x3FU) - 1;
         actor_rii = ((f0 >> static_cast<u32>(actor)) & 1U) != 0U;
     } else {
         (void)batch;
@@ -1547,11 +1578,25 @@ __global__ void __launch_bounds__(kV72Stage2BBlock, 4) v72_tenpai_dama_yaku_kern
         }
         can_tsumo = (st_g.legal_action_mask[kActionTsumo] != 0U);
         can_ron = (st_g.legal_action_mask[kActionRon] != 0U);
+        can_pon = (st_g.legal_action_mask[kActionPon] != 0U);
+        can_pon_red = (st_g.legal_action_mask[kActionPonRed] != 0U);
+        can_chi_l = (st_g.legal_action_mask[kActionChiL] != 0U);
+        can_chi_l_red = (st_g.legal_action_mask[kActionChiLRed] != 0U);
+        can_chi_m = (st_g.legal_action_mask[kActionChiM] != 0U);
+        can_chi_m_red = (st_g.legal_action_mask[kActionChiMRed] != 0U);
+        can_chi_r = (st_g.legal_action_mask[kActionChiR] != 0U);
+        can_chi_r_red = (st_g.legal_action_mask[kActionChiRRed] != 0U);
+        claim_target = static_cast<int>(st_g.round.target);
         actor = static_cast<int>(st_g.current_player) & 3;
         actor_rii = (st_g.players.riichi[actor] != 0);
     }
 
     const bool need_win = can_ron || can_tsumo;
+    const bool any_claim = can_pon || can_pon_red || can_chi_l || can_chi_l_red || can_chi_m ||
+        can_chi_m_red || can_chi_r || can_chi_r_red;
+    const bool need_claim =
+        any_claim && claim_target >= 0 && claim_target < kTileTypesWithRed && cfg.tables.valid();
+
     u64 tenpai_disc_mask = 0ULL;
     u64 own_wait_mask = 0ULL;
     if (!actor_rii && cfg.tables.valid()) {
@@ -1568,19 +1613,81 @@ __global__ void __launch_bounds__(kV72Stage2BBlock, 4) v72_tenpai_dama_yaku_kern
             }
         }
     }
+    u16* const dst72 = views.out_tok72_bf16 + static_cast<std::size_t>(game) * kTokenFloatsV72;
+    {
+        // Stage 2B+ Ryukyoku Tenpai-vs-Noten placement swing (runs for all active !public_view
+        // games inside the high-register Stage 2B+ kernel so v72_wire_extend_public stays STACK:0).
+        RyukyokuV72In ry_in{};
+        int ry_rlim = 7;
+        if constexpr (kFromFast) {
+            const fast::ColdMeta& cm = batch.cold[game];
+            ry_in.scores_pts[0] = static_cast<std::int32_t>(cm.score[0]) * 100;
+            ry_in.scores_pts[1] = static_cast<std::int32_t>(cm.score[1]) * 100;
+            ry_in.scores_pts[2] = static_cast<std::int32_t>(cm.score[2]) * 100;
+            ry_in.scores_pts[3] = static_cast<std::int32_t>(cm.score[3]) * 100;
+            ry_in.init_wind[0] = static_cast<std::uint8_t>(cm.init_wind[0] & 3);
+            ry_in.init_wind[1] = static_cast<std::uint8_t>(cm.init_wind[1] & 3);
+            ry_in.init_wind[2] = static_cast<std::uint8_t>(cm.init_wind[2] & 3);
+            ry_in.init_wind[3] = static_cast<std::uint8_t>(cm.init_wind[3] & 3);
+            ry_in.dealer = static_cast<int>((f1 >> 10U) & 3U);
+            ry_in.round_num = static_cast<int>(cm.round);
+            ry_rlim = static_cast<int>(cm.round_limit);
+        } else {
+            const State& st_g = states[game];
+            ry_in.scores_pts[0] = static_cast<std::int32_t>(st_g.round.score[0]) * 100;
+            ry_in.scores_pts[1] = static_cast<std::int32_t>(st_g.round.score[1]) * 100;
+            ry_in.scores_pts[2] = static_cast<std::int32_t>(st_g.round.score[2]) * 100;
+            ry_in.scores_pts[3] = static_cast<std::int32_t>(st_g.round.score[3]) * 100;
+            ry_in.init_wind[0] = static_cast<std::uint8_t>(st_g.round.init_wind[0] & 3);
+            ry_in.init_wind[1] = static_cast<std::uint8_t>(st_g.round.init_wind[1] & 3);
+            ry_in.init_wind[2] = static_cast<std::uint8_t>(st_g.round.init_wind[2] & 3);
+            ry_in.init_wind[3] = static_cast<std::uint8_t>(st_g.round.init_wind[3] & 3);
+            ry_in.dealer = static_cast<int>(st_g.round.dealer) & 3;
+            ry_in.round_num = static_cast<int>(st_g.round.round);
+            ry_rlim = static_cast<int>(st_g.round.round_limit);
+        }
+        ry_in.actor = actor;
+        ry_in.cert_rules =
+            agari_cert_rules_from_rule_config(cfg.rules, ry_rlim, kTargetScore * 100);
+        const RyukyokuV72Out ry = compute_v72_ryukyoku_swing(ry_in);
+        u16* const r38 = dst72 + 38 * kTokenWidthV72;
+        r38[118] = f2bf(ry.match38_118_tenpai_1v3_gain);
+        r38[119] = f2bf(ry.match38_119_tenpai_2v2_gain);
+        r38[120] = f2bf(ry.match38_120_tenpai_3v1_gain);
+        r38[121] = f2bf(ry.match38_121_noten_1v3_loss);
+        r38[122] = f2bf(ry.match38_122_noten_2v2_loss);
+        r38[123] = f2bf(ry.match38_123_noten_3v1_loss);
+        r38[124] = f2bf(ry.match38_124_noten_ends_4th);
+        r38[125] = f2bf(ry.match38_125_noten_locks_1st_ends);
+        u16* const r35 = dst72 + 35 * kTokenWidthV72;
+        r35[112] = f2bf(ry.opp0_noten_drops_below_hero);
+        r35[113] = f2bf(ry.opp0_tenpai_passes_hero);
+        r35[114] = f2bf(ry.opp0_is_dealer_renchan_risk);
+        u16* const r36 = dst72 + 36 * kTokenWidthV72;
+        r36[112] = f2bf(ry.opp1_noten_drops_below_hero);
+        r36[113] = f2bf(ry.opp1_tenpai_passes_hero);
+        r36[114] = f2bf(ry.opp1_is_dealer_renchan_risk);
+        u16* const r37 = dst72 + 37 * kTokenWidthV72;
+        r37[112] = f2bf(ry.opp2_noten_drops_below_hero);
+        r37[113] = f2bf(ry.opp2_tenpai_passes_hero);
+        r37[114] = f2bf(ry.opp2_is_dealer_renchan_risk);
+    }
+
     const bool need_dama = (tenpai_disc_mask != 0ULL) || (own_wait_mask != 0ULL);
-    if (!need_win && !need_dama) {
+    if (!need_win && !need_dama && !need_claim) {
         return;
     }
 
     __shared__ Stage2BShared sh;
-    u16* const dst72 = views.out_tok72_bf16 + static_cast<std::size_t>(game) * kTokenFloatsV72;
     int* const live_unseen = sh.live_or_unseen[tid];
+    int unseen_total = 0;
     for (int f = 0; f < kTileTypes; ++f) {
         const int sf = static_cast<int>(
             v72_detail::bf16_bits_to_float(src71[f * kTokenWidthV71 + 4]) * 4.0F + 0.5F
         );
-        live_unseen[f] = clamp_int(4 - sf, 0, 4);
+        const int lv = clamp_int(4 - sf, 0, 4);
+        live_unseen[f] = lv;
+        unseen_total += lv;
     }
 
     u16* const melds = sh.melds[tid];
@@ -1763,7 +1870,8 @@ __global__ void __launch_bounds__(kV72Stage2BBlock, 4) v72_tenpai_dama_yaku_kern
         r38[116] = f2bf(ow.match38_116_still_4th_ends);
     }
 
-    if (need_dama) {
+    const bool run_claim = need_claim && (actor_mc < kMaxMelds);
+    if (need_dama || run_claim) {
         i8* const h37 = sh.u.dama.hand37[tid];
         i8* const omote_dora = sh.u.dama.omote_dora[tid];
         for (int f = 0; f < kTileTypes; ++f) {
@@ -1816,73 +1924,186 @@ __global__ void __launch_bounds__(kV72Stage2BBlock, 4) v72_tenpai_dama_yaku_kern
         }
 
         const int round_wind = (round_idx / 4) & 3;
-        float best_dama_han = 0.0F;
-        if (tenpai_disc_mask != 0ULL) {
-            u64 rem = tenpai_disc_mask;
-            while (rem != 0ULL) {
-                const int d = __ffsll(static_cast<long long>(rem)) - 1;
-                rem &= (rem - 1ULL);
-                const int rm_idx = (is_five_type(d) && h37[d] <= 0) ? to_red(d) : d;
-                if (h37[rm_idx] <= 0) {
-                    continue;
+        if (need_dama) {
+            DamaScoreCtxV72 sctx{};
+            int nd_d = 0;
+            int ld_d = 0;
+            int rl_d = 7;
+            if constexpr (kFromFast) {
+                const fast::ColdMeta& cm = batch.cold[game];
+#pragma unroll
+                for (int p = 0; p < kPlayers; ++p) {
+                    sctx.scores_pts[p] = static_cast<std::int32_t>(cm.score[p]) * 100;
+                    sctx.init_wind[p] = static_cast<std::uint8_t>(cm.init_wind[p] & 3);
                 }
-                h37[rm_idx] = static_cast<i8>(h37[rm_idx] - 1);
-                const u64 wm = v72_detail::v72_wait_mask_13(cfg.tables, h37, actor_mc);
-                const DamaWaitV72Out dw = compute_v72_dama_yaku_for_waits(
-                    cfg.tables,
-                    h37,
-                    melds,
-                    actor_mc,
-                    actor_concealed,
-                    wm,
-                    live_unseen,
-                    round_wind,
-                    actor_sw,
-                    omote_dora,
-                    cfg.rules.use_red_fives,
-                    cfg.rules.enable_single_double_yakuman
-                );
-                h37[rm_idx] = static_cast<i8>(h37[rm_idx] + 1);
-                u16* const rd = dst72 + d * kTokenWidthV72;
-                rd[112] = f2bf(dw.dama_yaku_live_frac);
-                rd[113] = f2bf(dw.dama_han_live_avg);
-                rd[114] = f2bf(dw.riichi_han_live_avg);
-                if (dw.dama_han_live_avg > best_dama_han) {
-                    best_dama_han = dw.dama_han_live_avg;
+                sctx.dealer = static_cast<int>((f1 >> 10U) & 3U);
+                sctx.honba = static_cast<int>(cm.honba);
+                sctx.kyotaku = static_cast<int>(cm.kyotaku);
+                nd_d = static_cast<int>(static_cast<i8>(rp & 0xFFU));
+                ld_d = static_cast<int>(static_cast<i8>((rp >> 8U) & 0xFFU));
+                rl_d = static_cast<int>(cm.round_limit);
+            } else {
+                const State& st_g = states[game];
+#pragma unroll
+                for (int p = 0; p < kPlayers; ++p) {
+                    sctx.scores_pts[p] = static_cast<std::int32_t>(st_g.round.score[p]) * 100;
+                    sctx.init_wind[p] = static_cast<std::uint8_t>(st_g.round.init_wind[p] & 3);
+                }
+                sctx.dealer = static_cast<int>(st_g.round.dealer);
+                sctx.honba = static_cast<int>(st_g.round.honba);
+                sctx.kyotaku = static_cast<int>(st_g.round.kyotaku);
+                nd_d = static_cast<int>(st_g.round.next_deck_ix);
+                ld_d = static_cast<int>(st_g.round.last_deck_ix);
+                rl_d = static_cast<int>(st_g.round.round_limit);
+            }
+            sctx.actor = actor;
+            sctx.round_num = round_idx;
+            sctx.live_wall = clamp_int(nd_d - ld_d + 1, 0, 70);
+            sctx.unseen_total = unseen_total;
+            sctx.cert_rules =
+                agari_cert_rules_from_rule_config(cfg.rules, rl_d, kTargetScore * 100);
+
+            auto write_dama_row = [&](int row_idx, const DamaWaitV72Out& dw) {
+                u16* const rw = dst72 + row_idx * kTokenWidthV72;
+                rw[112] = f2bf(dw.dama_yaku_live_frac);
+                rw[113] = f2bf(dw.dama_han_live_avg);
+                rw[114] = f2bf(dw.riichi_han_live_avg);
+                rw[115] = f2bf(dw.dama_ron_avg_rank_gain);
+                rw[116] = f2bf(dw.dama_tsumo_avg_rank_gain);
+                rw[117] = f2bf(dw.riichi_minus_dama_rank_gain);
+                rw[118] = f2bf(dw.dama_win_ends_game_frac);
+                rw[119] = f2bf(dw.dama_win_still_4th_ends_frac);
+                rw[120] = f2bf(dw.riichi_stick_rank_risk);
+                rw[121] = f2bf(dw.hit_within_1_draw);
+                rw[122] = f2bf(dw.hit_within_3_draws);
+            };
+
+            float best_dama_han = 0.0F;
+            if (tenpai_disc_mask != 0ULL) {
+                u64 rem = tenpai_disc_mask;
+                while (rem != 0ULL) {
+                    const int d = __ffsll(static_cast<long long>(rem)) - 1;
+                    rem &= (rem - 1ULL);
+                    const int rm_idx = (is_five_type(d) && h37[d] <= 0) ? to_red(d) : d;
+                    if (h37[rm_idx] <= 0) {
+                        continue;
+                    }
+                    h37[rm_idx] = static_cast<i8>(h37[rm_idx] - 1);
+                    const u64 wm = v72_detail::v72_wait_mask_13(cfg.tables, h37, actor_mc);
+                    const DamaWaitV72Out dw = compute_v72_dama_yaku_for_waits(
+                        cfg.tables,
+                        h37,
+                        melds,
+                        actor_mc,
+                        actor_concealed,
+                        wm,
+                        live_unseen,
+                        round_wind,
+                        actor_sw,
+                        omote_dora,
+                        cfg.rules.use_red_fives,
+                        cfg.rules.enable_single_double_yakuman,
+                        &sctx
+                    );
+                    h37[rm_idx] = static_cast<i8>(h37[rm_idx] + 1);
+                    write_dama_row(d, dw);
+                    if (dw.dama_han_live_avg > best_dama_han) {
+                        best_dama_han = dw.dama_han_live_avg;
+                    }
+                }
+            } else {
+                u64 rem = own_wait_mask;
+                while (rem != 0ULL) {
+                    const int w = __ffsll(static_cast<long long>(rem)) - 1;
+                    rem &= (rem - 1ULL);
+                    const DamaWaitV72Out dw = compute_v72_dama_yaku_for_waits(
+                        cfg.tables,
+                        h37,
+                        melds,
+                        actor_mc,
+                        actor_concealed,
+                        1ULL << static_cast<u32>(w),
+                        nullptr,
+                        round_wind,
+                        actor_sw,
+                        omote_dora,
+                        cfg.rules.use_red_fives,
+                        cfg.rules.enable_single_double_yakuman,
+                        &sctx
+                    );
+                    write_dama_row(w, dw);
+                    if (dw.dama_han_live_avg > best_dama_han) {
+                        best_dama_han = dw.dama_han_live_avg;
+                    }
                 }
             }
-        } else {
+            dst72[38 * kTokenWidthV72 + 117] = f2bf(best_dama_han);
+        }
+
+        if (run_claim) {
+            ClaimLookaheadV72In cl_in{};
+            cl_in.actor = actor;
+            if constexpr (kFromFast) {
+                cl_in.last_player = static_cast<int>((f1 >> 12U) & 7U) - 1;
+            } else {
+                cl_in.last_player = static_cast<int>(states[game].round.last_player);
+            }
+            cl_in.target = claim_target;
+            cl_in.actor_mc = actor_mc;
+            cl_in.round_wind = round_wind;
+            cl_in.seat_wind = actor_sw;
+            cl_in.use_red_fives = cfg.rules.use_red_fives;
+            cl_in.single_double_yakuman = cfg.rules.enable_single_double_yakuman;
+            cl_in.can_pon = can_pon;
+            cl_in.can_pon_red = can_pon_red;
+            cl_in.can_chi_l = can_chi_l;
+            cl_in.can_chi_l_red = can_chi_l_red;
+            cl_in.can_chi_m = can_chi_m;
+            cl_in.can_chi_m_red = can_chi_m_red;
+            cl_in.can_chi_r = can_chi_r;
+            cl_in.can_chi_r_red = can_chi_r_red;
+
+            u16* const cl_melds = sh.u.dama.claim_melds[tid];
+            u8* const cl_tile_uke = sh.u.dama.claim_tile_uke[tid];
+            const ClaimLookaheadV72Out cl = compute_v72_claim_lookahead(
+                cfg.tables,
+                cl_in,
+                h37,
+                melds,
+                cl_melds,
+                live_unseen,
+                omote_dora,
+                cl_tile_uke
+            );
+            u16* const r34 = dst72 + 34 * kTokenWidthV72;
+            r34[116] = f2bf(cl.slot0.shanten_gain);
+            r34[117] = f2bf(cl.slot0.best_ukeire_norm);
+            r34[118] = f2bf(cl.slot0.yaku_ready);
+            r34[119] = f2bf(cl.slot1.shanten_gain);
+            r34[120] = f2bf(cl.slot1.best_ukeire_norm);
+            r34[121] = f2bf(cl.slot1.yaku_ready);
+            r34[122] = f2bf(cl.slot2.shanten_gain);
+            r34[123] = f2bf(cl.slot2.best_ukeire_norm);
+            r34[124] = f2bf(cl.slot2.yaku_ready);
+            r34[125] = f2bf(cl.slot3.shanten_gain);
+            r34[126] = f2bf(cl.slot3.best_ukeire_norm);
+            r34[127] = f2bf(cl.slot3.yaku_ready);
+            if (cl.best_pon_d >= 0 && cl.best_pon_d < kTileTypes) {
+                dst72[cl.best_pon_d * kTokenWidthV72 + 123] = f2bf(1.0F);
+            }
+            if (cl.best_chi_d >= 0 && cl.best_chi_d < kTileTypes) {
+                dst72[cl.best_chi_d * kTokenWidthV72 + 124] = f2bf(1.0F);
+            }
             for (int f = 0; f < kTileTypes; ++f) {
-                live_unseen[f] = 1;
-            }
-            u64 rem = own_wait_mask;
-            while (rem != 0ULL) {
-                const int w = __ffsll(static_cast<long long>(rem)) - 1;
-                rem &= (rem - 1ULL);
-                const DamaWaitV72Out dw = compute_v72_dama_yaku_for_waits(
-                    cfg.tables,
-                    h37,
-                    melds,
-                    actor_mc,
-                    actor_concealed,
-                    1ULL << static_cast<u32>(w),
-                    live_unseen,
-                    round_wind,
-                    actor_sw,
-                    omote_dora,
-                    cfg.rules.use_red_fives,
-                    cfg.rules.enable_single_double_yakuman
-                );
-                u16* const rw_row = dst72 + w * kTokenWidthV72;
-                rw_row[112] = f2bf(dw.dama_yaku_live_frac);
-                rw_row[113] = f2bf(dw.dama_han_live_avg);
-                rw_row[114] = f2bf(dw.riichi_han_live_avg);
-                if (dw.dama_han_live_avg > best_dama_han) {
-                    best_dama_han = dw.dama_han_live_avg;
+                if (cl_tile_uke[f] > 0U) {
+                    dst72[f * kTokenWidthV72 + 125] = f2bf(v72_clamp_f32(
+                        __fmul_rn(static_cast<float>(cl_tile_uke[f]), 1.0F / 32.0F),
+                        0.0F,
+                        2.0F
+                    ));
                 }
             }
         }
-        dst72[38 * kTokenWidthV72 + 117] = f2bf(best_dama_han);
     }
 }
 

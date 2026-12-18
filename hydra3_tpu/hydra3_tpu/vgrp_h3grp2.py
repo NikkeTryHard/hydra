@@ -335,9 +335,10 @@ def init_h3grp2_state(seed: int = 42) -> H3Grp2TrainState:
 def h3grp2_logits(params: H3Grp2Params, x25: jax.Array) -> jax.Array:
     """Exact FP32 forward pass `Linear(25,128)->SiLU->Linear(128,128)->SiLU->Linear(128,24)`."""
     x = jnp.asarray(x25, dtype=jnp.float32)
-    h1 = jax.nn.silu(jnp.matmul(x, params.w1.T) + params.b1)
-    h2 = jax.nn.silu(jnp.matmul(h1, params.w2.T) + params.b2)
-    return jnp.matmul(h2, params.w3.T) + params.b3
+    hi = jax.lax.Precision.HIGHEST
+    h1 = jax.nn.silu(jnp.matmul(x, params.w1.T, precision=hi) + params.b1)
+    h2 = jax.nn.silu(jnp.matmul(h1, params.w2.T, precision=hi) + params.b2)
+    return jnp.matmul(h2, params.w3.T, precision=hi) + params.b3
 
 
 def h3grp2_probs24(params: H3Grp2Params, x25: jax.Array) -> jax.Array:
@@ -351,7 +352,12 @@ def perms24_to_marginals4x4(
 ) -> jax.Array:
     """Project `probs24 [..., 24]` onto exact doubly-stochastic `[..., 4, 4]` placement matrix."""
     p = jnp.asarray(probs24, dtype=jnp.float32)
-    marg_iw = jnp.einsum("...p,psr->...sr", p, jnp.asarray(_PERM24_MAT_4X4_NP, dtype=jnp.float32))
+    marg_iw = jnp.einsum(
+        "...p,psr->...sr",
+        p,
+        jnp.asarray(_PERM24_MAT_4X4_NP, dtype=jnp.float32),
+        precision=jax.lax.Precision.HIGHEST,
+    )
     if init_wind is None:
         return marg_iw
     iw = jnp.broadcast_to(jnp.asarray(init_wind, dtype=jnp.int32), p.shape[:-1] + (4,))
