@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -48,6 +49,7 @@ BNET_CTX_DIM: int = BNET_PREFIX_DIM + BNET_WAIT_OH_DIM  # 257
 BNET_INV_MAX_REM: float = 1.0 / 84.0
 BNET_MAX_REM: int = 136
 BNET_MAX_COMPS: int = 35  # C(4 + 3, 3) = 35 count compositions for copies <= 4
+BNET_TOTAL_COMPS: int = 70  # 1 + 4 + 10 + 20 + 35 total valid compositions for copies in 0..4
 
 # Exact 12 Suit-Rank Blocks matching v72_bnet.cu:58-87.
 BLOCK_STARTS: tuple[int, ...] = (0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 31, 34)
@@ -93,6 +95,39 @@ def _build_static_tables() -> tuple[np.ndarray, ...]:
     sub14 = np.array(
         [[(m >> z) & 1 for z in range(BNET_ZONES)] for m in range(1, 15)], dtype=np.int32
     )
+
+    # Zero-gather MXU incidence / count / Hall-subset tables for 70-comp & 5x35=175-comp layouts.
+    comp70_inc_t = np.zeros((BNET_TOTAL_COMPS, BNET_ZONES * 5), dtype=np.float32)
+    comp70_k_t = np.zeros((BNET_TOTAL_COMPS, BNET_ZONES), dtype=np.float32)
+    comp70_total = np.zeros((BNET_TOTAL_COMPS,), dtype=np.int32)
+    comp70_sub14 = np.zeros((BNET_TOTAL_COMPS, 14), dtype=np.float32)
+    comp175_inc_t = np.zeros((5 * BNET_MAX_COMPS, BNET_ZONES * 5), dtype=np.float32)
+    comp175_k_t = np.zeros((5 * BNET_MAX_COMPS, BNET_ZONES), dtype=np.float32)
+    flat70 = 0
+    for total in range(5):
+        for m in range(BNET_MAX_COMPS):
+            if not comp_valid[total, m]:
+                continue
+            ks = comp_table[total, m]
+            row175 = total * BNET_MAX_COMPS + m
+            for z in range(BNET_ZONES):
+                kz = int(ks[z])
+                comp70_inc_t[flat70, z * 5 + kz] = 1.0
+                comp70_k_t[flat70, z] = float(kz)
+                comp175_inc_t[row175, z * 5 + kz] = 1.0
+                comp175_k_t[row175, z] = float(kz)
+            comp70_total[flat70] = total
+            comp70_sub14[flat70] = sub14 @ ks
+            flat70 += 1
+    assert flat70 == BNET_TOTAL_COMPS
+    comp175_sub14_flat = (
+        np.einsum("cmz,qz->cmq", comp_table, sub14)
+        .astype(np.float32)
+        .transpose(1, 2, 0)
+        .reshape(BNET_MAX_COMPS * 14, 5)
+    )
+    comp_valid_t = comp_valid.T.astype(np.float32)
+
     return (
         blk_face_ids,
         blk_slot_valid,
@@ -103,6 +138,14 @@ def _build_static_tables() -> tuple[np.ndarray, ...]:
         comp_idx_lut,
         log_comb,
         sub14,
+        comp70_inc_t,
+        comp70_k_t,
+        comp70_total,
+        comp70_sub14,
+        comp175_inc_t,
+        comp175_k_t,
+        comp175_sub14_flat,
+        comp_valid_t,
     )
 
 
@@ -116,6 +159,14 @@ def _build_static_tables() -> tuple[np.ndarray, ...]:
     _COMP_IDX_LUT_NP,
     _LOG_COMB_NP,
     _SUBSET_MASK_14_NP,
+    _COMP70_INC_T_NP,
+    _COMP70_K_T_NP,
+    _COMP70_TOTAL_NP,
+    _COMP70_SUB14_NP,
+    _COMP175_INC_T_NP,
+    _COMP175_K_T_NP,
+    _COMP175_SUB14_FLAT_NP,
+    _COMP_VALID_T_NP,
 ) = _build_static_tables()
 _FACE37_TO_TOK34_NP: np.ndarray = np.asarray(FACE37_TO_TOK34, dtype=np.int32)
 _FACE37_IS_RED_NP: np.ndarray = (np.arange(BNET_FACES37, dtype=np.int32) >= 34).astype(np.int32)
@@ -187,28 +238,305 @@ def _f32(x: jax.Array) -> jax.Array:
     return x.astype(jnp.float32)
 
 
+@jax.custom_vjp
 def _linear_bf16_f32(x: jax.Array, w: jax.Array) -> jax.Array:
+    """BF16 MXU linear `x @ w^T -> f32` with pure BF16 MXU VJP (zero F32xBF16 matmuls)."""
     return lax.dot_general(
-        _bf16(x), _bf16(w), (((x.ndim - 1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        _bf16(x),
+        _bf16(w),
+        dimension_numbers=(((x.ndim - 1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
     )
 
 
+def _linear_bf16_f32_fwd(
+    x: jax.Array, w: jax.Array
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+    x_bf = _bf16(x)
+    w_bf = _bf16(w)
+    y = lax.dot_general(
+        x_bf,
+        w_bf,
+        dimension_numbers=(((x_bf.ndim - 1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    return y, (x_bf, w_bf, jnp.empty((0,), dtype=x.dtype), jnp.empty((0,), dtype=w.dtype))
+
+
+def _linear_bf16_f32_bwd(
+    res: tuple[jax.Array, jax.Array, jax.Array, jax.Array], g_out: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    x_bf, w_bf, x_dt, w_dt = res
+    g_bf = _bf16(g_out)
+    dx = lax.dot_general(
+        g_bf,
+        w_bf,
+        dimension_numbers=(((g_bf.ndim - 1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    lead_axes = tuple(range(g_bf.ndim - 1))
+    dw = lax.dot_general(
+        g_bf,
+        x_bf,
+        dimension_numbers=((lead_axes, lead_axes), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    return dx.astype(x_dt.dtype), dw.astype(w_dt.dtype)
+
+
+_linear_bf16_f32.defvjp(_linear_bf16_f32_fwd, _linear_bf16_f32_bwd)
+
+
+def _linear_bf16(x: jax.Array, w: jax.Array) -> jax.Array:
+    """BF16 MXU linear `bf16(x_bf16 @ w_bf16^T)` with pure BF16 MXU VJP."""
+    return _bf16(_linear_bf16_f32(x, w))
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2,))
 def _rmsnorm(x: jax.Array, gamma: jax.Array, eps: float) -> jax.Array:
-    xf = _f32(x)
+    """FP32-accum RMSNorm -> BF16 saving BF16 `x` (halves saved activation HBM/VMEM)."""
+    xf = _f32(_bf16(x))
     return _bf16(
         xf * lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(eps)) * _f32(gamma)
     )
 
 
-def _masked_log_softmax(logits: jax.Array, valid_mask: jax.Array) -> jax.Array:
+def _rmsnorm_fwd(
+    x: jax.Array, gamma: jax.Array, eps: float
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]]:
+    x_bf = _bf16(x)
+    xf = _f32(x_bf)
+    rstd = lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(eps))
+    y = _bf16(xf * rstd * _f32(gamma))
+    return y, (
+        x_bf,
+        rstd,
+        gamma,
+        jnp.empty((0,), dtype=x.dtype),
+        jnp.empty((0,), dtype=gamma.dtype),
+    )
+
+
+def _rmsnorm_bwd(
+    eps: float,
+    res: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    g_out: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    del eps
+    x_bf, rstd, gamma, x_dt, g_dt = res
+    xf = _f32(x_bf)
+    gf = _f32(gamma)
+    dy_f = _f32(g_out)
+    u = dy_f * gf
+    lead_axes = tuple(range(x_bf.ndim - 1))
+    dgamma = jnp.sum(dy_f * xf * rstd, axis=lead_axes)
+    dx_f = rstd * (u - xf * (rstd * rstd * jnp.mean(u * xf, axis=-1, keepdims=True)))
+    return dx_f.astype(x_dt.dtype), dgamma.astype(g_dt.dtype)
+
+
+_rmsnorm.defvjp(_rmsnorm_fwd, _rmsnorm_bwd)
+
+
+@jax.custom_vjp
+def _swiglu_bf16(gate: jax.Array, up: jax.Array) -> jax.Array:
+    """BF16-saved SwiGLU (`silu(gate) * up`) eliminating FP32 `[B, 12, 1536]` VMEM spills."""
+    g_f = _f32(_bf16(gate))
+    return _bf16(g_f * jax.nn.sigmoid(g_f) * _f32(_bf16(up)))
+
+
+def _swiglu_bf16_fwd(
+    gate: jax.Array, up: jax.Array
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+    g_bf = _bf16(gate)
+    u_bf = _bf16(up)
+    g_f = _f32(g_bf)
+    out = _bf16(g_f * jax.nn.sigmoid(g_f) * _f32(u_bf))
+    return out, (g_bf, u_bf, jnp.empty((0,), dtype=gate.dtype), jnp.empty((0,), dtype=up.dtype))
+
+
+def _swiglu_bf16_bwd(
+    res: tuple[jax.Array, jax.Array, jax.Array, jax.Array], g_out: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    g_bf, u_bf, g_dt, u_dt = res
+    g_f = _f32(g_bf)
+    u_f = _f32(u_bf)
+    dy_f = _f32(g_out)
+    sig = jax.nn.sigmoid(g_f)
+    silu_g = g_f * sig
+    dsilu = sig + silu_g * (jnp.float32(1.0) - sig)
+    dg = (dy_f * u_f * dsilu).astype(g_dt.dtype)
+    du = (dy_f * silu_g).astype(u_dt.dtype)
+    return dg, du
+
+
+_swiglu_bf16.defvjp(_swiglu_bf16_fwd, _swiglu_bf16_bwd)
+
+
+def _masked_log_softmax(logits: jax.Array, valid_mask: jax.Array, axis: int = -1) -> jax.Array:
     """Zero-NaN-gradient masked log-softmax returning `-inf` on invalid entries."""
     safe_in = jnp.where(valid_mask, logits, jnp.float32(-1.0e30))
-    mx = jnp.max(safe_in, axis=-1, keepdims=True)
+    mx = jnp.max(safe_in, axis=axis, keepdims=True)
     exp_v = jnp.where(
         valid_mask, jnp.exp(jnp.where(valid_mask, logits - mx, jnp.float32(-1.0e30))), 0.0
     )
-    log_z = mx + jnp.log(jnp.maximum(jnp.sum(exp_v, axis=-1, keepdims=True), jnp.float32(1.0e-30)))
+    log_z = mx + jnp.log(
+        jnp.maximum(jnp.sum(exp_v, axis=axis, keepdims=True), jnp.float32(1.0e-30))
+    )
     return jnp.where(valid_mask, logits - log_z, jnp.float32(-jnp.inf))
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _masked_softmax_bf16(scores: jax.Array, valid_mask: jax.Array, axis: int = -1) -> jax.Array:
+    """Strictly FP32 masked softmax returning BF16 probs, saving only BF16 probs for VJP."""
+    safe_in = jnp.where(valid_mask, scores, jnp.float32(-1.0e30))
+    mx = jnp.max(safe_in, axis=axis, keepdims=True)
+    exp_v = jnp.where(
+        valid_mask, jnp.exp(jnp.where(valid_mask, scores - mx, jnp.float32(-1.0e30))), 0.0
+    )
+    return _bf16(
+        exp_v / jnp.maximum(jnp.sum(exp_v, axis=axis, keepdims=True), jnp.float32(1.0e-30))
+    )
+
+
+def _masked_softmax_bf16_fwd(
+    scores: jax.Array, valid_mask: jax.Array, axis: int
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
+    safe_in = jnp.where(valid_mask, scores, jnp.float32(-1.0e30))
+    mx = jnp.max(safe_in, axis=axis, keepdims=True)
+    exp_v = jnp.where(
+        valid_mask, jnp.exp(jnp.where(valid_mask, scores - mx, jnp.float32(-1.0e30))), 0.0
+    )
+    probs_bf = _bf16(
+        exp_v / jnp.maximum(jnp.sum(exp_v, axis=axis, keepdims=True), jnp.float32(1.0e-30))
+    )
+    return probs_bf, (probs_bf, jnp.empty((0,), dtype=scores.dtype))
+
+
+def _masked_softmax_bf16_bwd(
+    axis: int, res: tuple[jax.Array, jax.Array], g_out: jax.Array
+) -> tuple[jax.Array, None]:
+    probs_bf, scores_dt = res
+    p_f = _f32(probs_bf)
+    gp = _f32(g_out) * p_f
+    d_scores = gp - p_f * jnp.sum(gp, axis=axis, keepdims=True)
+    return d_scores.astype(scores_dt.dtype), None
+
+
+_masked_softmax_bf16.defvjp(_masked_softmax_bf16_fwd, _masked_softmax_bf16_bwd)
+
+
+@jax.custom_vjp
+def _attn_qk_bminor_bf16_to_f32(q: jax.Array, k: jax.Array) -> jax.Array:
+    """`B`-minor `[H, Q, D, B] x [H, K, D, B] -> [H, Q, K, B]` f32 with pure BF16 MXU VJP."""
+    scores_hbqk = lax.dot_general(
+        _bf16(q),
+        _bf16(k),
+        dimension_numbers=(((2,), (2,)), ((0, 3), (0, 3))),
+        preferred_element_type=jnp.float32,
+    )
+    return jnp.transpose(scores_hbqk, (0, 2, 3, 1))
+
+
+def _attn_qk_bminor_bf16_to_f32_fwd(
+    q: jax.Array, k: jax.Array
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+    q_bf = _bf16(q)
+    k_bf = _bf16(k)
+    scores_hbqk = lax.dot_general(
+        q_bf,
+        k_bf,
+        dimension_numbers=(((2,), (2,)), ((0, 3), (0, 3))),
+        preferred_element_type=jnp.float32,
+    )
+    return jnp.transpose(scores_hbqk, (0, 2, 3, 1)), (
+        q_bf,
+        k_bf,
+        jnp.empty((0,), dtype=q.dtype),
+        jnp.empty((0,), dtype=k.dtype),
+    )
+
+
+def _attn_qk_bminor_bf16_to_f32_bwd(
+    res: tuple[jax.Array, jax.Array, jax.Array, jax.Array], g_out: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    q_bf, k_bf, q_dt, k_dt = res
+    g_bf = _bf16(g_out)
+    dq_hbqd = lax.dot_general(
+        g_bf,
+        k_bf,
+        dimension_numbers=(((2,), (1,)), ((0, 3), (0, 3))),
+        preferred_element_type=jnp.float32,
+    )
+    dk_hbkd = lax.dot_general(
+        g_bf,
+        q_bf,
+        dimension_numbers=(((1,), (1,)), ((0, 3), (0, 3))),
+        preferred_element_type=jnp.float32,
+    )
+    return (
+        jnp.transpose(dq_hbqd, (0, 2, 3, 1)).astype(q_dt.dtype),
+        jnp.transpose(dk_hbkd, (0, 2, 3, 1)).astype(k_dt.dtype),
+    )
+
+
+_attn_qk_bminor_bf16_to_f32.defvjp(_attn_qk_bminor_bf16_to_f32_fwd, _attn_qk_bminor_bf16_to_f32_bwd)
+
+
+@jax.custom_vjp
+def _attn_pv_bminor_bf16(probs: jax.Array, v: jax.Array) -> jax.Array:
+    """`B`-minor `[H, Q, K, B] x [H, K, D, B] -> [H, Q, D, B]` bf16 with pure BF16 MXU VJP."""
+    out_hbqd = lax.dot_general(
+        _bf16(probs),
+        _bf16(v),
+        dimension_numbers=(((2,), (1,)), ((0, 3), (0, 3))),
+        preferred_element_type=jnp.float32,
+    )
+    return _bf16(jnp.transpose(out_hbqd, (0, 2, 3, 1)))
+
+
+def _attn_pv_bminor_bf16_fwd(
+    probs: jax.Array, v: jax.Array
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array]]:
+    p_bf = _bf16(probs)
+    v_bf = _bf16(v)
+    out_hbqd = lax.dot_general(
+        p_bf,
+        v_bf,
+        dimension_numbers=(((2,), (1,)), ((0, 3), (0, 3))),
+        preferred_element_type=jnp.float32,
+    )
+    return _bf16(jnp.transpose(out_hbqd, (0, 2, 3, 1))), (
+        p_bf,
+        v_bf,
+        jnp.empty((0,), dtype=probs.dtype),
+        jnp.empty((0,), dtype=v.dtype),
+    )
+
+
+def _attn_pv_bminor_bf16_bwd(
+    res: tuple[jax.Array, jax.Array, jax.Array, jax.Array], g_out: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    p_bf, v_bf, p_dt, v_dt = res
+    g_bf = _bf16(g_out)
+    dp_hbqk = lax.dot_general(
+        g_bf,
+        v_bf,
+        dimension_numbers=(((2,), (2,)), ((0, 3), (0, 3))),
+        preferred_element_type=jnp.float32,
+    )
+    dv_hbkd = lax.dot_general(
+        p_bf,
+        g_bf,
+        dimension_numbers=(((1,), (1,)), ((0, 3), (0, 3))),
+        preferred_element_type=jnp.float32,
+    )
+    return (
+        jnp.transpose(dp_hbqk, (0, 2, 3, 1)).astype(p_dt.dtype),
+        jnp.transpose(dv_hbkd, (0, 2, 3, 1)).astype(v_dt.dtype),
+    )
+
+
+_attn_pv_bminor_bf16.defvjp(_attn_pv_bminor_bf16_fwd, _attn_pv_bminor_bf16_bwd)
 
 
 def expected_bnet_v73_specs(cfg: BNetV73Config) -> dict[str, tuple[int, ...]]:
@@ -302,7 +630,7 @@ def _apply_cond_dropout(
         return enc
     keep_p = 1.0 - float(drop_p)
     mask = jax.random.bernoulli(rng_key, p=keep_p, shape=enc.shape)
-    return _bf16(jnp.where(mask, _f32(enc) * jnp.float32(1.0 / keep_p), jnp.float32(0.0)))
+    return jnp.where(mask, enc * jnp.bfloat16(1.0 / keep_p), jnp.bfloat16(0.0))
 
 
 def _compute_sf_residual(params: ParamsDict, cfg: BNetV73Config, enc_bf16: jax.Array) -> jax.Array:
@@ -441,8 +769,9 @@ def bnet_v73_wait_log_probs(
 
 def _ffn_residual(params: ParamsDict, pre: str, x: jax.Array, eps: float) -> jax.Array:
     h2 = _rmsnorm(x, params[pre + "ln2_g"], eps)
-    gate, up = jnp.split(_linear_bf16_f32(h2, params[pre + "wup"]), 2, axis=-1)
-    return _bf16(_f32(x) + _linear_bf16_f32(_bf16(jax.nn.silu(gate) * up), params[pre + "wdown"]))
+    gate, up = jnp.split(_linear_bf16(h2, params[pre + "wup"]), 2, axis=-1)
+    act = _swiglu_bf16(gate, up)
+    return _bf16(_f32(x) + _linear_bf16_f32(act, params[pre + "wdown"]))
 
 
 def _transformer_parallel(
@@ -450,20 +779,22 @@ def _transformer_parallel(
 ) -> jax.Array:
     B, D, H, HD = cond_bf16.shape[0], cfg.d_model, cfg.n_heads, cfg.head_dim
     scale = jnp.float32(1.0 / math.sqrt(float(HD)))
-    causal = jnp.tril(jnp.ones((BNET_BLOCKS, BNET_BLOCKS), dtype=jnp.bool_))[None, None, :, :]
-    ctx_p = _bf16(_linear_bf16_f32(ctx_in_bf16, params["bnet.ctx_proj"]))
+    causal = jnp.tril(jnp.ones((BNET_BLOCKS, BNET_BLOCKS), dtype=jnp.bool_))[None, :, :, None]
+    ctx_p = _linear_bf16(ctx_in_bf16, params["bnet.ctx_proj"])
     x = _bf16(
         _f32(cond_bf16)[:, None, :] + _f32(ctx_p) + _f32(_bf16(params["bnet.blk_pos"]))[None, :, :]
     )
     for l in range(cfg.n_layers):
         pre = f"bnet.l{l}."
         h = _rmsnorm(x, params[pre + "ln1_g"], cfg.rms_eps)
-        qkv = _bf16(_linear_bf16_f32(h, params[pre + "wqkv"])).reshape(B, BNET_BLOCKS, 3, H, HD)
-        scores = jnp.einsum("bqhd,bkhd->bhqk", _f32(qkv[:, :, 0]), _f32(qkv[:, :, 1])) * scale
-        probs = jnp.exp(_masked_log_softmax(scores, causal))
-        attn = _bf16(
-            jnp.einsum("bhqk,bkhd->bqhd", probs, _f32(qkv[:, :, 2])).reshape(B, BNET_BLOCKS, D)
-        )
+        qkv = _linear_bf16(h, params[pre + "wqkv"]).reshape(B, BNET_BLOCKS, 3, H, HD)
+        # Keep B minor-most (`[H, 12, HD, B]` / `[H, 12, 12, B]`) to avoid T(8,128) padding bloat.
+        qkv_bminor = jnp.transpose(qkv, (2, 3, 1, 4, 0))
+        q_b, k_b, v_b = qkv_bminor[0], qkv_bminor[1], qkv_bminor[2]
+        scores = _attn_qk_bminor_bf16_to_f32(q_b, k_b) * scale
+        probs_bf = _masked_softmax_bf16(scores, causal, axis=2)
+        attn_hqdb = _attn_pv_bminor_bf16(probs_bf, v_b)
+        attn = jnp.transpose(attn_hqdb, (3, 1, 0, 2)).reshape(B, BNET_BLOCKS, D)
         x = _ffn_residual(
             params, pre, _bf16(_f32(x) + _linear_bf16_f32(attn, params[pre + "wo"])), cfg.rms_eps
         )
@@ -482,18 +813,33 @@ def _transformer_step_kv(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     K, D, H, HD = cond_bf16.shape[0], cfg.d_model, cfg.n_heads, cfg.head_dim
     scale = jnp.float32(1.0 / math.sqrt(float(HD)))
-    valid_t = (jnp.arange(BNET_BLOCKS, dtype=jnp.int32) <= step_s)[None, None, :]
-    ctx_p = _bf16(_linear_bf16_f32(ctx_s_bf16, params["bnet.ctx_proj"]))
+    valid_t = (jnp.arange(BNET_BLOCKS, dtype=jnp.int32) <= step_s)[None, :, None]
+    ctx_p = _linear_bf16(ctx_s_bf16, params["bnet.ctx_proj"])
     x = _bf16(_f32(cond_bf16) + _f32(ctx_p) + _f32(_bf16(params["bnet.blk_pos"])[step_s])[None, :])
     for l in range(cfg.n_layers):
         pre = f"bnet.l{l}."
         h = _rmsnorm(x, params[pre + "ln1_g"], cfg.rms_eps)
-        qkv = _bf16(_linear_bf16_f32(h, params[pre + "wqkv"])).reshape(K, 3, H, HD)
-        kv_k = kv_k.at[l, :, step_s, :, :].set(qkv[:, 1])
-        kv_v = kv_v.at[l, :, step_s, :, :].set(qkv[:, 2])
-        scores = jnp.einsum("bhd,bthd->bht", _f32(qkv[:, 0]), _f32(kv_k[l])) * scale
-        probs = jnp.exp(_masked_log_softmax(scores, valid_t))
-        attn = _bf16(jnp.einsum("bht,bthd->bhd", probs, _f32(kv_v[l])).reshape(K, D))
+        qkv = _linear_bf16(h, params[pre + "wqkv"]).reshape(K, 3, H, HD)
+        # Mirror `_transformer_parallel` precision and K-minor layout (`[H, T, HD, K]`).
+        qkv_kminor = jnp.transpose(qkv, (1, 2, 3, 0))
+        q_hdk, k_hdk, v_hdk = qkv_kminor[0], qkv_kminor[1], qkv_kminor[2]
+        kv_k = kv_k.at[l, :, step_s, :, :].set(k_hdk)
+        kv_v = kv_v.at[l, :, step_s, :, :].set(v_hdk)
+        scores_hkt = lax.dot_general(
+            q_hdk,
+            kv_k[l],
+            dimension_numbers=(((1,), (2,)), ((0, 2), (0, 3))),
+            preferred_element_type=jnp.float32,
+        )
+        scores = jnp.transpose(scores_hkt, (0, 2, 1)) * scale
+        probs_bf = _masked_softmax_bf16(scores, valid_t, axis=1)
+        attn_hkd = lax.dot_general(
+            probs_bf,
+            kv_v[l],
+            dimension_numbers=(((1,), (1,)), ((0, 2), (0, 3))),
+            preferred_element_type=jnp.float32,
+        )
+        attn = _bf16(jnp.transpose(attn_hkd, (1, 0, 2)).reshape(K, D))
         x = _ffn_residual(
             params, pre, _bf16(_f32(x) + _linear_bf16_f32(attn, params[pre + "wo"])), cfg.rms_eps
         )
@@ -517,6 +863,208 @@ def _compute_future_supply_14(col_sums: jax.Array, forbid_4x37: jax.Array | None
     return jnp.cumsum(sup[:, ::-1, :], axis=1)[:, ::-1, :] - sup
 
 
+def _analytical_log_comb_20n(rem_4n: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Return `(log_comb_safe [20, N] f32, k_le_rem [4, 5, N] bool)` with ZERO gathers."""
+    r_c = jnp.clip(rem_4n, 0, BNET_MAX_REM).astype(jnp.float32)
+    k0 = jnp.zeros_like(r_c)
+    k1 = jnp.log(jnp.maximum(r_c, jnp.float32(1.0)))
+    c2 = r_c * (r_c - jnp.float32(1.0)) * jnp.float32(0.5)
+    k2 = jnp.log(jnp.maximum(c2, jnp.float32(1.0)))
+    c3_num = r_c * (r_c - jnp.float32(1.0)) * (r_c - jnp.float32(2.0))
+    k3 = jnp.log(jnp.maximum(c3_num, jnp.float32(1.0))) - jnp.float32(math.log(6.0))
+    c2b = (r_c - jnp.float32(2.0)) * (r_c - jnp.float32(3.0)) * jnp.float32(0.5)
+    k4 = k2 + jnp.log(jnp.maximum(c2b, jnp.float32(1.0))) - jnp.float32(math.log(6.0))
+    lc_4x5xn = jnp.stack([k0, k1, k2, k3, k4], axis=1)
+    k_vals = jnp.arange(5, dtype=jnp.int32)[None, :, None]
+    k_le_rem = k_vals <= rem_4n[:, None, :]
+    lc_safe = jnp.where(k_le_rem, lc_4x5xn, jnp.float32(0.0)).reshape(
+        BNET_ZONES * 5, rem_4n.shape[1]
+    )
+    return lc_safe, k_le_rem
+
+
+def _target_log_comb_n(rem_4n: jax.Array, tgt_4n: jax.Array) -> jax.Array:
+    """Exact `sum_z log_comb(clip(rem_z, 0, 136), tgt_z)` for `[4, N]` with ZERO gathers."""
+    lc_20n, _ = _analytical_log_comb_20n(rem_4n)
+    lc_4x5xn = lc_20n.reshape(BNET_ZONES, 5, rem_4n.shape[1])
+    t_oh = jax.nn.one_hot(tgt_4n, 5, axis=1, dtype=jnp.float32)
+    return jnp.sum(lc_4x5xn * t_oh, axis=(0, 1))
+
+
+def _face_log_z_70_impl(
+    logits_4n: jax.Array, rem_4n: jax.Array, c_n: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    lc_20n, k_le_rem = _analytical_log_comb_20n(rem_4n)
+    inv_20n = (~k_le_rem).reshape(BNET_ZONES * 5, rem_4n.shape[1]).astype(jnp.bfloat16)
+    inc70_f32 = jnp.asarray(_COMP70_INC_T_NP, dtype=jnp.float32)
+    inc70_bf16 = jnp.asarray(_COMP70_INC_T_NP, dtype=jnp.bfloat16)
+    k70_f32 = jnp.asarray(_COMP70_K_T_NP, dtype=jnp.float32)
+
+    lc70 = lax.dot_general(
+        inc70_f32,
+        lc_20n,
+        (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+        precision=lax.Precision.HIGHEST,
+    )
+    dot70 = lax.dot_general(
+        k70_f32,
+        logits_4n,
+        (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+        precision=lax.Precision.HIGHEST,
+    )
+    inv70 = lax.dot_general(
+        inc70_bf16, inv_20n, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+    )
+    c_clamped = jnp.clip(c_n, 0, 4)
+    c_match70 = c_clamped[None, :] == jnp.asarray(_COMP70_TOTAL_NP, dtype=jnp.int32)[:, None]
+    ok70 = c_match70 & (inv70 < jnp.float32(0.5))
+
+    log_w70 = lc70 + dot70
+    safe_lw = jnp.where(ok70, log_w70, jnp.float32(-1.0e30))
+    mx = jnp.max(safe_lw, axis=0, keepdims=True)
+    exp_v = jnp.where(
+        ok70, jnp.exp(jnp.where(ok70, log_w70 - mx, jnp.float32(-1.0e30))), jnp.float32(0.0)
+    )
+    sum_exp = jnp.maximum(jnp.sum(exp_v, axis=0, keepdims=True), jnp.float32(1.0e-30))
+    log_z = (mx + jnp.log(sum_exp))[0]
+    probs70 = exp_v / sum_exp
+    expected_k = lax.dot_general(
+        k70_f32,
+        probs70,
+        (((0,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+        precision=lax.Precision.HIGHEST,
+    )
+    return log_z, expected_k
+
+
+@jax.custom_vjp
+def _face_log_z_70(logits_4n: jax.Array, rem_4n: jax.Array, c_n: jax.Array) -> jax.Array:
+    """Exact Fisher-hypergeometric `log Z [N]` via 70-comp MXU matmul; saves only `[4, N]`."""
+    log_z, _ = _face_log_z_70_impl(logits_4n, rem_4n, c_n)
+    return log_z
+
+
+def _face_log_z_70_fwd(
+    logits_4n: jax.Array, rem_4n: jax.Array, c_n: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    return _face_log_z_70_impl(logits_4n, rem_4n, c_n)
+
+
+def _face_log_z_70_bwd(expected_k: jax.Array, g_log_z: jax.Array) -> tuple[jax.Array, None, None]:
+    return expected_k * g_log_z[None, :], None, None
+
+
+_face_log_z_70.defvjp(_face_log_z_70_fwd, _face_log_z_70_bwd)
+
+
+def _face_target_log_probs_70(
+    logits_4x37: jax.Array,
+    rem_4x37: jax.Array,
+    c_37: jax.Array,
+    tgt_4x37: jax.Array,
+    forb_4x37: jax.Array | None,
+    fut_sup_37x14: jax.Array | None,
+) -> tuple[jax.Array, jax.Array]:
+    """Zero-gather exact target face log-probs `[B, 37]` and valid mask `[B, 37]`."""
+    B = c_37.shape[0]
+    N = BNET_FACES37 * B
+    # Keep B minor-most (`N = 37 * B`) for 1.00x TPU tiling and lane-parallel VPU reductions.
+    logits_4n = jnp.transpose(logits_4x37, (1, 2, 0)).reshape(BNET_ZONES, N)
+    rem_4n = jnp.transpose(rem_4x37, (1, 2, 0)).reshape(BNET_ZONES, N)
+    c_n = jnp.transpose(c_37, (1, 0)).reshape(N)
+    tgt_4n = jnp.transpose(jnp.clip(tgt_4x37, 0, 4), (1, 2, 0)).reshape(BNET_ZONES, N)
+    c_clamped = jnp.clip(c_n, 0, 4)
+
+    targ_lc = lax.stop_gradient(_target_log_comb_n(rem_4n, tgt_4n))
+    targ_dot = jnp.sum(tgt_4n.astype(jnp.float32) * logits_4n, axis=0)
+    targ_base_ok = (jnp.sum(tgt_4n, axis=0) == c_clamped) & jnp.all(tgt_4n <= rem_4n, axis=0)
+
+    if forb_4x37 is None or fut_sup_37x14 is None:
+        log_z = _face_log_z_70(logits_4n, rem_4n, c_n)
+        targ_ok = targ_base_ok
+    else:
+        lc_20n, k_le_rem = _analytical_log_comb_20n(rem_4n)
+        inv_20n = (~k_le_rem).reshape(BNET_ZONES * 5, N).astype(jnp.bfloat16)
+        inc70_f32 = jnp.asarray(_COMP70_INC_T_NP, dtype=jnp.float32)
+        inc70_bf16 = jnp.asarray(_COMP70_INC_T_NP, dtype=jnp.bfloat16)
+        k70_f32 = jnp.asarray(_COMP70_K_T_NP, dtype=jnp.float32)
+        lc70 = lax.dot_general(
+            inc70_f32,
+            lax.stop_gradient(lc_20n),
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+            precision=lax.Precision.HIGHEST,
+        )
+        dot70 = lax.dot_general(
+            k70_f32,
+            logits_4n,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+            precision=lax.Precision.HIGHEST,
+        )
+        inv70 = lax.dot_general(
+            inc70_bf16, inv_20n, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        c_match70 = c_clamped[None, :] == jnp.asarray(_COMP70_TOTAL_NP, dtype=jnp.int32)[:, None]
+        base_ok70 = c_match70 & (inv70 < jnp.float32(0.5))
+
+        forb_4n = jnp.transpose(forb_4x37, (1, 2, 0)).reshape(BNET_ZONES, N)
+        fut_14n = jnp.transpose(fut_sup_37x14, (2, 1, 0)).reshape(14, N)
+        k_pos = jnp.arange(5, dtype=jnp.int32)[None, :, None] > 0
+        forb_inv_20n = (forb_4n[:, None, :] & k_pos).reshape(BNET_ZONES * 5, N).astype(jnp.bfloat16)
+        forb_ok70 = lax.dot_general(
+            inc70_bf16,
+            forb_inv_20n,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ) < jnp.float32(0.5)
+        sub14_f32 = jnp.asarray(_SUBSET_MASK_14_NP, dtype=jnp.float32)
+        rem_sub14 = lax.dot_general(
+            sub14_f32,
+            rem_4n.astype(jnp.float32),
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+            precision=lax.Precision.HIGHEST,
+        )
+        deficit14 = rem_sub14 - fut_14n.astype(jnp.float32)
+        comp70_sub14 = jnp.asarray(_COMP70_SUB14_NP, dtype=jnp.float32)[:, :, None]
+        hall_ok70 = jnp.all(deficit14[None, :, :] <= comp70_sub14 + jnp.float32(0.25), axis=1)
+        strict_ok70 = base_ok70 & forb_ok70 & hall_ok70
+        any_strict = jnp.any(strict_ok70, axis=0)
+        ok70 = jnp.where(any_strict[None, :], strict_ok70, base_ok70)
+
+        log_w70 = lc70 + dot70
+        safe_lw = jnp.where(ok70, log_w70, jnp.float32(-1.0e30))
+        mx = jnp.max(safe_lw, axis=0, keepdims=True)
+        exp_v = jnp.where(
+            ok70, jnp.exp(jnp.where(ok70, log_w70 - mx, jnp.float32(-1.0e30))), jnp.float32(0.0)
+        )
+        log_z = (
+            mx + jnp.log(jnp.maximum(jnp.sum(exp_v, axis=0, keepdims=True), jnp.float32(1.0e-30)))
+        )[0]
+
+        targ_forb_ok = jnp.all((tgt_4n == 0) | (~forb_4n), axis=0)
+        targ_sub14 = lax.dot_general(
+            sub14_f32,
+            tgt_4n.astype(jnp.float32),
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+            precision=lax.Precision.HIGHEST,
+        )
+        targ_hall_ok = jnp.all(deficit14 <= targ_sub14 + jnp.float32(0.25), axis=0)
+        targ_strict_ok = targ_base_ok & targ_forb_ok & targ_hall_ok
+        targ_ok = jnp.where(any_strict, targ_strict_ok, targ_base_ok)
+
+    targ_lp = (targ_lc + targ_dot) - log_z
+    return (
+        targ_lp.reshape(BNET_FACES37, B).T,
+        targ_ok.reshape(BNET_FACES37, B).T,
+    )
+
+
 def _face_composition_log_probs(
     logits4: jax.Array,
     rem4: jax.Array,
@@ -524,28 +1072,105 @@ def _face_composition_log_probs(
     forbid4: jax.Array | None,
     fut_supply14: jax.Array | None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Exact Fisher-hypergeometric log-probs `[..., 35]` and valid mask `[..., 35]`."""
-    c_clamped = jnp.clip(copies, 0, 4)
-    comps = jnp.asarray(_COMP_TABLE_NP, dtype=jnp.int32)[c_clamped]
-    valid_c = jnp.asarray(_COMP_VALID_NP, dtype=jnp.bool_)[c_clamped]
-    rem_after = rem4[..., None, :] - comps
-    base_ok = valid_c & jnp.all(rem_after >= 0, axis=-1)
-    if forbid4 is not None and fut_supply14 is not None:
-        forb_ok = jnp.all((comps == 0) | (~forbid4[..., None, :]), axis=-1)
-        sub_sums = jnp.einsum(
-            "...cz,mz->...cm",
-            jnp.maximum(rem_after, 0),
-            jnp.asarray(_SUBSET_MASK_14_NP, dtype=jnp.int32),
+    """Zero-gather exact Fisher-hypergeometric log-probs `[..., 35]` and valid mask `[..., 35]`."""
+    lead_shape = copies.shape
+    n_lead = len(lead_shape)
+    if n_lead == 0:
+        lp, ok = _face_composition_log_probs(
+            logits4[None, :],
+            rem4[None, :],
+            copies[None],
+            None if forbid4 is None else forbid4[None, :],
+            None if fut_supply14 is None else fut_supply14[None, :],
         )
-        strict_ok = base_ok & forb_ok & jnp.all(sub_sums <= fut_supply14[..., None, :], axis=-1)
-        ok = jnp.where(jnp.any(strict_ok, axis=-1, keepdims=True), strict_ok, base_ok)
+        return lp[0], ok[0]
+
+    N = math.prod(lead_shape)
+    perm_lead = tuple(range(1, n_lead)) + (0,)
+    bminor_shape = lead_shape[1:] + (lead_shape[0],)
+    inv_perm = (n_lead,) + perm_lead
+
+    logits_4n = jnp.transpose(logits4, inv_perm).reshape(BNET_ZONES, N)
+    rem_4n = jnp.transpose(rem4, inv_perm).reshape(BNET_ZONES, N)
+    c_n = jnp.transpose(copies, perm_lead).reshape(N)
+
+    lc_20n, k_le_rem = _analytical_log_comb_20n(rem_4n)
+    inv_20n = (~k_le_rem).reshape(BNET_ZONES * 5, N).astype(jnp.bfloat16)
+    inc175_f32 = jnp.asarray(_COMP175_INC_T_NP, dtype=jnp.float32)
+    inc175_bf16 = jnp.asarray(_COMP175_INC_T_NP, dtype=jnp.bfloat16)
+    k175_f32 = jnp.asarray(_COMP175_K_T_NP, dtype=jnp.float32)
+
+    lc_5x35xn = lax.dot_general(
+        inc175_f32,
+        lax.stop_gradient(lc_20n),
+        (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+        precision=lax.Precision.HIGHEST,
+    ).reshape(5, BNET_MAX_COMPS, N)
+    dot_5x35xn = lax.dot_general(
+        k175_f32,
+        logits_4n,
+        (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+        precision=lax.Precision.HIGHEST,
+    ).reshape(5, BNET_MAX_COMPS, N)
+    inv_5x35xn = lax.dot_general(
+        inc175_bf16, inv_20n, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+    ).reshape(5, BNET_MAX_COMPS, N)
+
+    c_clamped = jnp.clip(c_n, 0, 4)
+    c_oh_f32 = jax.nn.one_hot(c_clamped, 5, axis=0, dtype=jnp.float32)
+    c_oh_bf16 = c_oh_f32.astype(jnp.bfloat16)
+
+    log_w_35n = jnp.sum((lc_5x35xn + dot_5x35xn) * c_oh_f32[:, None, :], axis=0)
+    inv_35n = jnp.sum(inv_5x35xn * c_oh_f32[:, None, :], axis=0)
+    valid_c_35n = lax.dot_general(
+        jnp.asarray(_COMP_VALID_T_NP, dtype=jnp.bfloat16),
+        c_oh_bf16,
+        (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    ) > jnp.float32(0.5)
+    base_ok_35n = valid_c_35n & (inv_35n < jnp.float32(0.5))
+
+    if forbid4 is not None and fut_supply14 is not None:
+        forb_4n = jnp.transpose(forbid4, inv_perm).reshape(BNET_ZONES, N)
+        fut_14n = jnp.transpose(fut_supply14, inv_perm).reshape(14, N)
+        k_pos = jnp.arange(5, dtype=jnp.int32)[None, :, None] > 0
+        forb_inv_20n = (forb_4n[:, None, :] & k_pos).reshape(BNET_ZONES * 5, N).astype(jnp.bfloat16)
+        forb_inv_5x35xn = lax.dot_general(
+            inc175_bf16, forb_inv_20n, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+        ).reshape(5, BNET_MAX_COMPS, N)
+        forb_ok_35n = jnp.sum(forb_inv_5x35xn * c_oh_f32[:, None, :], axis=0) < jnp.float32(0.5)
+
+        sub14_f32 = jnp.asarray(_SUBSET_MASK_14_NP, dtype=jnp.float32)
+        rem_sub14 = lax.dot_general(
+            sub14_f32,
+            rem_4n.astype(jnp.float32),
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+            precision=lax.Precision.HIGHEST,
+        )
+        deficit14 = rem_sub14 - fut_14n.astype(jnp.float32)
+        comp_sub14_35x14xn = lax.dot_general(
+            jnp.asarray(_COMP175_SUB14_FLAT_NP, dtype=jnp.bfloat16),
+            c_oh_bf16,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).reshape(BNET_MAX_COMPS, 14, N)
+        hall_ok_35n = jnp.all(
+            deficit14[None, :, :] <= comp_sub14_35x14xn + jnp.float32(0.25), axis=1
+        )
+        strict_ok_35n = base_ok_35n & forb_ok_35n & hall_ok_35n
+        ok_35n = jnp.where(
+            jnp.any(strict_ok_35n, axis=0, keepdims=True), strict_ok_35n, base_ok_35n
+        )
     else:
-        ok = base_ok
-    lc = jnp.asarray(_LOG_COMB_NP, dtype=jnp.float32)[
-        jnp.clip(rem4, 0, BNET_MAX_REM)[..., None, :], comps
-    ]
-    log_w = jnp.sum(lc + comps.astype(jnp.float32) * logits4[..., None, :], axis=-1)
-    return _masked_log_softmax(log_w, ok), ok
+        ok_35n = base_ok_35n
+
+    lp_35n = _masked_log_softmax(log_w_35n, ok_35n, axis=0)
+    lp_out = jnp.transpose(lp_35n.reshape((BNET_MAX_COMPS,) + bminor_shape), inv_perm)
+    ok_out = jnp.transpose(ok_35n.reshape((BNET_MAX_COMPS,) + bminor_shape), inv_perm)
+    return lp_out, ok_out
 
 
 def _build_teacher_ctx_in(
@@ -633,30 +1258,22 @@ def bnet_v73_log_prob(
         exhausted_mask=exhausted_mask,
         temperature=wait_temperature,
     )
-    lp_wait = jnp.sum(jnp.take_along_axis(wait_lp35, u_i[..., None], axis=-1)[..., 0], axis=-1)
+    u_oh = jax.nn.one_hot(u_i, BNET_WAIT_CLASSES, dtype=jnp.bool_)
+    lp_wait = jnp.sum(jnp.where(u_oh, wait_lp35, jnp.float32(0.0)), axis=(-2, -1))
 
-    cond = _bf16(_linear_bf16_f32(_bf16(jnp.mean(_f32(enc_bf), axis=1)), params["bnet.enc_proj"]))
+    cond = _linear_bf16(_bf16(jnp.mean(enc_bf, axis=1, dtype=jnp.float32)), params["bnet.enc_proj"])
     block_logits = _transformer_parallel(params, cfg, cond, _build_teacher_ctx_in(w_i, r_i, u_i))
     sf_res = _compute_sf_residual(params, cfg, enc_bf)
     inv_t = jnp.float32(1.0 / max(float(temperature), 1.0e-4))
-    logits_f4 = jnp.swapaxes(_block_logits_to_4x37(block_logits) + sf_res, 1, 2) * inv_t
+    logits_4x37 = (_block_logits_to_4x37(block_logits) + sf_res) * inv_t
 
-    rem_before = jnp.swapaxes(r_i[:, :, None] - (jnp.cumsum(w_i, axis=-1) - w_i), 1, 2)
-    forb_f4 = (
-        None
-        if forbid_4x37 is None
-        else jnp.swapaxes(jnp.asarray(forbid_4x37, dtype=jnp.bool_), 1, 2)
-    )
+    rem_before_4x37 = r_i[:, :, None] - (jnp.cumsum(w_i, axis=-1) - w_i)
+    forb_b = None if forbid_4x37 is None else jnp.asarray(forbid_4x37, dtype=jnp.bool_)
     fut_sup = None if forbid_4x37 is None else _compute_future_supply_14(c_i, forbid_4x37)
-    face_lp35, _ = _face_composition_log_probs(logits_f4, rem_before, c_i, forb_f4, fut_sup)
-
-    wc = jnp.clip(w_i, 0, 4)
-    comp_idx = jnp.asarray(_COMP_IDX_LUT_NP, dtype=jnp.int32)[
-        wc[:, 0], wc[:, 1], wc[:, 2], wc[:, 3]
-    ]
-    lp_tiles = jnp.sum(
-        jnp.take_along_axis(face_lp35, comp_idx[..., None], axis=-1)[..., 0], axis=-1
+    targ_lp, targ_ok = _face_target_log_probs_70(
+        logits_4x37, rem_before_4x37, c_i, w_i, forb_b, fut_sup
     )
+    lp_tiles = jnp.sum(jnp.where(targ_ok, targ_lp, jnp.float32(-jnp.inf)), axis=-1)
     return BNetLogProbOutput(
         log_prob=lp_wait + lp_tiles, log_prob_wait=lp_wait, log_prob_tiles=lp_tiles
     )
@@ -688,7 +1305,7 @@ def bnet_v73_sample_worlds(
         return arr if K_per == 1 else jnp.repeat(arr, K_per, axis=0)
 
     cond = _rep(
-        _bf16(_linear_bf16_f32(_bf16(jnp.mean(_f32(enc_bf), axis=1)), params["bnet.enc_proj"]))
+        _linear_bf16(_bf16(jnp.mean(enc_bf, axis=1, dtype=jnp.float32)), params["bnet.enc_proj"])
     )
     sf_res = _rep(_compute_sf_residual(params, cfg, enc_bf))
     wcond_in = _prepare_wait_cond(params, enc_bf, b2_wait_logits)
@@ -709,7 +1326,6 @@ def bnet_v73_sample_worlds(
     k_w0, k_w1, k_w2, k_blk = jax.random.split(rng_key, 4)
     inv_wt = 1.0 / max(float(wait_temperature), 1.0e-4)
     inv_t = jnp.float32(1.0 / max(float(temperature), 1.0e-4))
-    ar_k = jnp.arange(K, dtype=jnp.int32)
 
     lp0, _ = _wait_seat_logits(params, cfg, 0, wcond, None, None, rii, gb, ex, inv_wt)
     u0 = jax.random.categorical(k_w0, lp0, axis=-1).astype(jnp.int32)
@@ -718,16 +1334,35 @@ def bnet_v73_sample_worlds(
     lp2, _ = _wait_seat_logits(params, cfg, 2, wcond, u0, u1, rii, gb, ex, inv_wt)
     u2 = jax.random.categorical(k_w2, lp2, axis=-1).astype(jnp.int32)
     wait_u = jnp.stack([u0, u1, u2], axis=-1)
-    lp_wait = lp0[ar_k, u0] + lp1[ar_k, u1] + lp2[ar_k, u2]
+    lp_wait = (
+        jnp.sum(
+            jnp.where(
+                jax.nn.one_hot(u0, BNET_WAIT_CLASSES, dtype=jnp.bool_), lp0, jnp.float32(0.0)
+            ),
+            axis=-1,
+        )
+        + jnp.sum(
+            jnp.where(
+                jax.nn.one_hot(u1, BNET_WAIT_CLASSES, dtype=jnp.bool_), lp1, jnp.float32(0.0)
+            ),
+            axis=-1,
+        )
+        + jnp.sum(
+            jnp.where(
+                jax.nn.one_hot(u2, BNET_WAIT_CLASSES, dtype=jnp.bool_), lp2, jnp.float32(0.0)
+            ),
+            axis=-1,
+        )
+    )
 
     wait_oh = jax.nn.one_hot(wait_u, BNET_WAIT_CLASSES, dtype=jnp.float32).reshape(
         K, BNET_WAIT_OH_DIM
     )
     blk_fids = jnp.asarray(_BLK_FACE_IDS_NP, dtype=jnp.int32)
     blk_sval = jnp.asarray(_BLK_SLOT_VALID_NP, dtype=jnp.bool_)
-    comp_tbl = jnp.asarray(_COMP_TABLE_NP, dtype=jnp.int32)
+    comp175_k_bf16 = jnp.asarray(_COMP175_K_T_NP, dtype=jnp.bfloat16)
 
-    kv0 = jnp.zeros((cfg.n_layers, K, BNET_BLOCKS, cfg.n_heads, cfg.head_dim), dtype=jnp.bfloat16)
+    kv0 = jnp.zeros((cfg.n_layers, cfg.n_heads, BNET_BLOCKS, cfg.head_dim, K), dtype=jnp.bfloat16)
     init_carry = (
         jnp.zeros((K, BNET_ZONES, BNET_FACES37), dtype=jnp.int32),
         jnp.zeros((K, BNET_ZONES, BNET_FACES37), dtype=jnp.float32),
@@ -764,13 +1399,27 @@ def bnet_v73_sample_worlds(
                 None if fut_sup is None else fut_sup[:, f_idx, :],
             )
             pick_k = jax.random.categorical(slot_keys[i], face_lp35, axis=-1).astype(jnp.int32)
-            picked_c = comp_tbl[jnp.clip(c_f, 0, 4), pick_k]
+            flat_oh = jax.nn.one_hot(
+                jnp.clip(c_f, 0, 4) * BNET_MAX_COMPS + pick_k,
+                5 * BNET_MAX_COMPS,
+                dtype=jnp.bfloat16,
+            )
+            picked_c = jnp.rint(
+                lax.dot_general(
+                    flat_oh,
+                    comp175_k_bf16,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+            ).astype(jnp.int32)
+            pick_oh = jax.nn.one_hot(pick_k, BNET_MAX_COMPS, dtype=jnp.bool_)
+            picked_lp = jnp.sum(jnp.where(pick_oh, face_lp35, jnp.float32(0.0)), axis=-1)
             worlds = jnp.where(s_val, worlds.at[:, :, f_idx].set(picked_c), worlds)
             pref = jnp.where(
                 s_val, pref.at[:, :, f_idx].set(_f32(picked_c) * jnp.float32(0.25)), pref
             )
             rem = jnp.where(s_val, rem - picked_c, rem)
-            lp_acc = jnp.where(s_val, lp_acc + face_lp35[ar_k, pick_k], lp_acc)
+            lp_acc = jnp.where(s_val, lp_acc + picked_lp, lp_acc)
         return (worlds, pref, rem, kv_k, kv_v, lp_acc), None
 
     (worlds, _, _, _, _, lp_tiles), _ = lax.scan(
@@ -829,10 +1478,9 @@ def bnet_v73_loss(
         exhausted_mask=exhausted_mask,
     )
     safe_wlp = jnp.where(wait_valid35, wait_lp35, jnp.float32(0.0))
-    u_valid = jnp.take_along_axis(wait_valid35, u_i[..., None], axis=-1)[..., 0]
-    u_lp = jnp.where(
-        u_valid, jnp.take_along_axis(safe_wlp, u_i[..., None], axis=-1)[..., 0], jnp.float32(0.0)
-    )
+    u_oh = jax.nn.one_hot(u_i, BNET_WAIT_CLASSES, dtype=jnp.bool_)
+    u_valid = jnp.any(wait_valid35 & u_oh, axis=-1)
+    u_lp = jnp.sum(jnp.where(u_oh & wait_valid35, safe_wlp, jnp.float32(0.0)), axis=-1)
     wait_w = state_w[:, None] * u_valid.astype(jnp.float32)
     loss_wait = -jnp.sum(u_lp * wait_w) / jnp.maximum(jnp.sum(wait_w), jnp.float32(1.0))
 
@@ -845,23 +1493,15 @@ def bnet_v73_loss(
         jnp.sum(rii_u_val.astype(jnp.float32)), 1.0
     )
 
-    cond = _bf16(_linear_bf16_f32(_bf16(jnp.mean(_f32(enc_bf), axis=1)), params["bnet.enc_proj"]))
+    cond = _linear_bf16(_bf16(jnp.mean(enc_bf, axis=1, dtype=jnp.float32)), params["bnet.enc_proj"])
     block_logits = _transformer_parallel(params, cfg, cond, _build_teacher_ctx_in(tgt_i, r_i, u_i))
-    logits_f4 = jnp.swapaxes(
-        _block_logits_to_4x37(block_logits) + _compute_sf_residual(params, cfg, enc_bf), 1, 2
+    logits_4x37 = _block_logits_to_4x37(block_logits) + _compute_sf_residual(params, cfg, enc_bf)
+    rem_before_4x37 = r_i[:, :, None] - (jnp.cumsum(tgt_i, axis=-1) - tgt_i)
+    targ_lp, targ_ok = _face_target_log_probs_70(
+        logits_4x37, rem_before_4x37, c_i, tgt_i, None, None
     )
-    rem_before = jnp.swapaxes(r_i[:, :, None] - (jnp.cumsum(tgt_i, axis=-1) - tgt_i), 1, 2)
-    face_lp35, face_valid35 = _face_composition_log_probs(logits_f4, rem_before, c_i, None, None)
-
-    tc = jnp.clip(tgt_i, 0, 4)
-    comp_idx = jnp.asarray(_COMP_IDX_LUT_NP, dtype=jnp.int32)[
-        tc[:, 0], tc[:, 1], tc[:, 2], tc[:, 3]
-    ]
-    safe_flp = jnp.where(face_valid35, face_lp35, jnp.float32(0.0))
-    f_ok = jnp.take_along_axis(face_valid35, comp_idx[..., None], axis=-1)[..., 0] & (c_i > 0)
-    f_lp = jnp.where(
-        f_ok, jnp.take_along_axis(safe_flp, comp_idx[..., None], axis=-1)[..., 0], jnp.float32(0.0)
-    )
+    f_ok = targ_ok & (c_i > 0)
+    f_lp = jnp.where(f_ok, targ_lp, jnp.float32(0.0))
     nll_state = -jnp.sum(f_lp, axis=-1)
     tiles_state = jnp.sum(jnp.where(f_ok, c_i, 0), axis=-1).astype(jnp.float32)
     loss_tiles = jnp.sum(nll_state * state_w) / jnp.maximum(jnp.sum(tiles_state * state_w), 1.0)

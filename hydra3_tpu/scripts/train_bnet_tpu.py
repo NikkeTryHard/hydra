@@ -49,82 +49,157 @@ _ORPHAN_FACES: tuple[int, ...] = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 3
 @functools.lru_cache(maxsize=65536)
 def _suit_dp_9(counts: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Exact minimum added tiles `(w0[0..4], w1[0..4])` for 0..4 melds + {0,1} pair in one suit."""
-    dp: dict[tuple[int, int, int, int], int] = {(0, 0, 0, 0): 0}
+    # Pack (s_used, p_used, c1, c2) into a 10-bit int key to avoid tuple churn on cache misses.
+    dp: dict[int, int] = {0: 0}
     for i in range(9):
         ci = counts[i]
-        nxt: dict[tuple[int, int, int, int], int] = {}
+        nxt: dict[int, int] = {}
         max_seq_cap = 4 if i <= 6 else 0
-        for (s_used, p_used, c1, c2), cost in dp.items():
-            for ns in range(min(4 - s_used, max_seq_cap) + 1):
-                for trip in (0, 1):
-                    if s_used + ns + trip > 4:
-                        continue
-                    for pair in (0, 1):
-                        if p_used + pair > 1:
-                            continue
-                        req = c1 + ns + 3 * trip + 2 * pair
-                        if req > 4:
-                            continue
-                        ncost = cost + (req - ci if req > ci else 0)
-                        key = (s_used + ns + trip, p_used + pair, c2 + ns, ns)
-                        prev = nxt.get(key)
-                        if prev is None or ncost < prev:
-                            nxt[key] = ncost
+        for key, cost in dp.items():
+            s_used = key >> 7
+            p_used = (key >> 6) & 1
+            c1 = (key >> 3) & 7
+            c2 = key & 7
+            max_ns = min(4 - s_used, 4 - c1, max_seq_cap)
+            for ns in range(max_ns + 1):
+                c1_ns = c1 + ns
+                s_ns = s_used + ns
+                c_next = ((c2 + ns) << 3) | ns
+                ncost = cost + (c1_ns - ci if c1_ns > ci else 0)
+                nkey = (s_ns << 7) | (p_used << 6) | c_next
+                prev = nxt.get(nkey)
+                if prev is None or ncost < prev:
+                    nxt[nkey] = ncost
+                if p_used == 0 and c1_ns <= 2:
+                    req = c1_ns + 2
+                    ncost = cost + (req - ci if req > ci else 0)
+                    nkey = (s_ns << 7) | 64 | c_next
+                    prev = nxt.get(nkey)
+                    if prev is None or ncost < prev:
+                        nxt[nkey] = ncost
+                if s_ns < 4 and c1_ns <= 1:
+                    req = c1_ns + 3
+                    ncost = cost + (req - ci if req > ci else 0)
+                    nkey = ((s_ns + 1) << 7) | (p_used << 6) | c_next
+                    prev = nxt.get(nkey)
+                    if prev is None or ncost < prev:
+                        nxt[nkey] = ncost
         dp = nxt
-    w0 = [99] * 5
-    w1 = [99] * 5
-    for (s_used, p_used, c1, c2), cost in dp.items():
-        if c1 == 0 and c2 == 0:
-            if p_used == 0 and cost < w0[s_used]:
-                w0[s_used] = cost
-            elif p_used == 1 and cost < w1[s_used]:
+    w0 = [99, 99, 99, 99, 99]
+    w1 = [99, 99, 99, 99, 99]
+    for key, cost in dp.items():
+        if (key & 63) == 0:
+            s_used = key >> 7
+            if (key & 64) == 0:
+                w0[s_used] = min(w0[s_used], cost)
+            elif cost < w1[s_used]:
                 w1[s_used] = cost
     return tuple(w0), tuple(w1)
+
+
+@functools.lru_cache(maxsize=16384)
+def _honors_dp_7(counts: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Exact minimum added tiles `(h0[0..4], h1[0..4])` for 0..4 triplets + {0,1} pair in honors."""
+    h0 = [0, 99, 99, 99, 99]
+    h1 = [99, 99, 99, 99, 99]
+    for cf in counts:
+        nt = 3 - cf if cf < 3 else 0
+        npair = 2 - cf if cf < 2 else 0
+        nh0 = list(h0)
+        nh1 = list(h1)
+        for s in range(5):
+            if s < 4:
+                nh0[s + 1] = min(nh0[s + 1], h0[s] + nt)
+                nh1[s + 1] = min(nh1[s + 1], h1[s] + nt)
+            nh1[s] = min(nh1[s], h0[s] + npair)
+        h0, h1 = nh0, nh1
+    return tuple(h0), tuple(h1)
 
 
 def _merge_sh_dp(
     a0: tuple[int, ...], a1: tuple[int, ...], b0: tuple[int, ...], b1: tuple[int, ...]
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    o0, o1 = [99] * 5, [99] * 5
-    for s in range(5):
-        best0, best1 = 99, 99
-        for k in range(s + 1):
-            best0 = min(best0, a0[s - k] + b0[k])
-            best1 = min(best1, a1[s - k] + b0[k], a0[s - k] + b1[k])
-        o0[s], o1[s] = best0, best1
-    return tuple(o0), tuple(o1)
+    o0 = (
+        a0[0] + b0[0],
+        min(a0[1] + b0[0], a0[0] + b0[1]),
+        min(a0[2] + b0[0], a0[1] + b0[1], a0[0] + b0[2]),
+        min(a0[3] + b0[0], a0[2] + b0[1], a0[1] + b0[2], a0[0] + b0[3]),
+        min(a0[4] + b0[0], a0[3] + b0[1], a0[2] + b0[2], a0[1] + b0[3], a0[0] + b0[4]),
+    )
+    o1 = (
+        min(a1[0] + b0[0], a0[0] + b1[0]),
+        min(a1[1] + b0[0], a0[1] + b1[0], a1[0] + b0[1], a0[0] + b1[1]),
+        min(
+            a1[2] + b0[0],
+            a0[2] + b1[0],
+            a1[1] + b0[1],
+            a0[1] + b1[1],
+            a1[0] + b0[2],
+            a0[0] + b1[2],
+        ),
+        min(
+            a1[3] + b0[0],
+            a0[3] + b1[0],
+            a1[2] + b0[1],
+            a0[2] + b1[1],
+            a1[1] + b0[2],
+            a0[1] + b1[2],
+            a1[0] + b0[3],
+            a0[0] + b1[3],
+        ),
+        min(
+            a1[4] + b0[0],
+            a0[4] + b1[0],
+            a1[3] + b0[1],
+            a0[3] + b1[1],
+            a1[2] + b0[2],
+            a0[2] + b1[2],
+            a1[1] + b0[3],
+            a0[1] + b1[3],
+            a1[0] + b0[4],
+            a0[0] + b1[4],
+        ),
+    )
+    return o0, o1
 
 
 def compute_hand_shanten_34(counts_34: np.ndarray | list[int], meld_count: int = 0) -> int:
     """Exact Riichi Mahjong shanten (`-1`=agari, `0`=tenpai, `1..6`) for a 34-face count vector."""
-    c = [int(counts_34[i]) for i in range(34)]
+    if isinstance(counts_34, np.ndarray):
+        c: list[int] = counts_34.astype(np.int32, copy=False).tolist()
+    elif isinstance(counts_34, list):
+        c = counts_34
+    else:
+        c = [int(counts_34[i]) for i in range(34)]
     mc = max(0, min(4, int(meld_count)))
     t_sets = 4 - mc
     s0 = _suit_dp_9(tuple(c[0:9]))
     s1 = _suit_dp_9(tuple(c[9:18]))
     s2 = _suit_dp_9(tuple(c[18:27]))
-    h0 = [0, 99, 99, 99, 99]
-    h1 = [99, 99, 99, 99, 99]
-    for f in range(27, 34):
-        cf = c[f]
-        nt = 3 - cf if cf < 3 else 0
-        npair = 2 - cf if cf < 2 else 0
-        nh0, nh1 = list(h0), list(h1)
-        for s in range(5):
-            if s + 1 <= 4:
-                nh0[s + 1] = min(nh0[s + 1], h0[s] + nt)
-                nh1[s + 1] = min(nh1[s + 1], h1[s] + nt)
-            nh1[s] = min(nh1[s], h0[s] + npair)
-        h0, h1 = nh0, nh1
-    m01 = _merge_sh_dp(s0[0], s0[1], s1[0], s1[1])
-    m23 = _merge_sh_dp(s2[0], s2[1], tuple(h0), tuple(h1))
-    best = _merge_sh_dp(m01[0], m01[1], m23[0], m23[1])[1][t_sets] - 1
+    h0, h1 = _honors_dp_7(tuple(c[27:34]))
+    m01_0, m01_1 = _merge_sh_dp(s0[0], s0[1], s1[0], s1[1])
+    m23_0, m23_1 = _merge_sh_dp(s2[0], s2[1], h0, h1)
+    best1 = 99
+    for k in range(t_sets + 1):
+        best1 = min(best1, m01_1[t_sets - k] + m23_0[k], m01_0[t_sets - k] + m23_1[k])
+    best = best1 - 1
     if mc == 0:
-        pairs = sum(1 for x in c if x >= 2)
-        kinds = sum(1 for x in c if x > 0)
-        sh_pairs = 6 - pairs + max(0, 7 - kinds)
-        o_kinds = sum(1 for f in _ORPHAN_FACES if c[f] > 0)
-        o_pair = 1 if any(c[f] >= 2 for f in _ORPHAN_FACES) else 0
+        pairs = 0
+        kinds = 0
+        for x in c:
+            if x > 0:
+                kinds += 1
+                if x >= 2:
+                    pairs += 1
+        sh_pairs = 6 - pairs + (7 - kinds if kinds < 7 else 0)
+        o_kinds = 0
+        o_pair = 0
+        for f in _ORPHAN_FACES:
+            cf = c[f]
+            if cf > 0:
+                o_kinds += 1
+                if cf >= 2:
+                    o_pair = 1
         best = min(best, sh_pairs, 13 - o_kinds - o_pair)
     return max(-1, min(6, int(best)))
 
@@ -163,14 +238,30 @@ def compute_gate2_metrics(
     hist_s = np.zeros((7,), dtype=np.float64)
     hist_t = np.zeros((7,), dtype=np.float64)
     rii_total, rii_tenpai = 0, 0
+    s_h34_l = s_h34.tolist()
+    t_h34_l = t_h34.tolist()
+    rii_l = rii.tolist()
+    mc_l = mc_arr.tolist()
     for b in range(B):
+        s_row = s_h34_l[b]
+        t_row = t_h34_l[b]
+        r_row = rii_l[b]
+        m_row = mc_l[b]
         for z in range(3):
-            mc = int(mc_arr[b, z])
-            sh_s = max(0, min(6, compute_hand_shanten_34(s_h34[b, z], mc)))
-            sh_t = max(0, min(6, compute_hand_shanten_34(t_h34[b, z], mc)))
+            mc = m_row[z]
+            sh_s = compute_hand_shanten_34(s_row[z], mc)
+            if sh_s < 0:
+                sh_s = 0
+            elif sh_s > 6:
+                sh_s = 6
+            sh_t = compute_hand_shanten_34(t_row[z], mc)
+            if sh_t < 0:
+                sh_t = 0
+            elif sh_t > 6:
+                sh_t = 6
             hist_s[sh_s] += 1.0
             hist_t[sh_t] += 1.0
-            if bool(rii[b, z]):
+            if r_row[z]:
                 rii_total += 1
                 if sh_s == 0:
                     rii_tenpai += 1
@@ -244,6 +335,117 @@ def cosine_lr_schedule(
     return float(min_lr) + 0.5 * (float(peak_lr) - float(min_lr)) * (1.0 + math.cos(math.pi * prog))
 
 
+def _cosine_lr_jax(
+    step_i: jax.Array,
+    *,
+    total_steps: int,
+    warmup_steps: int,
+    peak_lr: float,
+    min_lr: float,
+) -> jax.Array:
+    """In-JIT linear warmup + cosine decay matching `cosine_lr_schedule` for `step_i >= 1`."""
+    step_f = step_i.astype(jnp.float32)
+    in_warm = (step_i > jnp.int32(0)) & (step_i <= jnp.int32(warmup_steps))
+    lr_warm = jnp.float32(peak_lr) * (step_f / jnp.float32(max(1, int(warmup_steps))))
+    denom = jnp.float32(max(1, int(total_steps) - int(warmup_steps)))
+    prog = jnp.clip(
+        (step_f - jnp.float32(warmup_steps)) / denom, jnp.float32(0.0), jnp.float32(1.0)
+    )
+    lr_cos = jnp.float32(min_lr) + jnp.float32(0.5 * (peak_lr - min_lr)) * (
+        jnp.float32(1.0) + jnp.cos(jnp.float32(math.pi) * prog)
+    )
+    return jnp.where(in_warm, lr_warm, lr_cos)
+
+
+def _prefetch_d2h(arr: jax.Array) -> None:
+    """Initiate non-blocking async D2H DMA immediately after TPU kernel enqueue."""
+    fn = getattr(arr, "copy_to_host_async", None)
+    if fn is not None:
+        fn()
+
+
+def _put_stage_tuple(
+    raw: tuple[np.ndarray, ...],
+    sharding: jax.sharding.SingleDeviceSharding,
+    *,
+    is_cpu: bool,
+) -> tuple[jax.Array, ...]:
+    """Single batched H2D staging transfer (copies on CPU so C++ pool slabs never alias)."""
+    if is_cpu:
+        return jax.device_put(tuple(np.array(x, copy=True) for x in raw), sharding)
+    return jax.device_put(raw, sharding)
+
+
+def _make_actor_packer(actor_cfg: V72ModelConfig, kernel_ops: dict[str, Any]) -> Any | None:
+    """Build reusable `rollout_mega_6l.pack_weights` JIT when Tier-1.5/2 rollout is active."""
+    mega = kernel_ops.get("rollout_mega_6l")
+    can_pack = (
+        mega is not None
+        and hasattr(mega, "pack_weights")
+        and actor_cfg.depth == 6
+        and actor_cfg.rec_loops == 1
+        and actor_cfg.enable_attn_res
+        and actor_cfg.enable_graph_bias
+        and actor_cfg.heads % 2 == 0
+        and actor_cfg.width == actor_cfg.heads * 64
+    )
+    if not can_pack:
+        return None
+    return jax.jit(lambda p: mega.pack_weights(p, actor_cfg))
+
+
+def _pack_actor_on_device(
+    params: ParamsDict,
+    pack_fn: Any | None,
+    sharding: jax.sharding.SingleDeviceSharding,
+) -> ParamsDict:
+    """Place Actor parameters on device and pre-pack `_stacked_rollout_w` once at startup."""
+    p_dev: ParamsDict = jax.device_put(params, sharding)
+    if pack_fn is None:
+        return p_dev
+    packed = jax.device_put(pack_fn(p_dev), sharding)
+    return {**p_dev, "_stacked_rollout_w": packed}
+
+
+def _place_train_state(
+    state: BNetV73TrainState, sharding: jax.sharding.SingleDeviceSharding
+) -> BNetV73TrainState:
+    """Place B-Net training state on device with un-aliased leaves safe for `donate_argnums`."""
+
+    def _fresh(d: ParamsDict) -> ParamsDict:
+        return {k: jax.device_put(jnp.array(v, copy=True), sharding) for k, v in d.items()}
+
+    return BNetV73TrainState(
+        params=_fresh(state.params),
+        ema_params=_fresh(state.ema_params),
+        adam_m=_fresh(state.adam_m),
+        adam_v=_fresh(state.adam_v),
+        step=jax.device_put(jnp.array(state.step, copy=True), sharding),
+    )
+
+
+def _build_stage_tuples(
+    views: list[dict[str, Any]],
+) -> tuple[list[tuple[np.ndarray, ...]], list[np.ndarray]]:
+    """Pre-slice fixed-address cohort NumPy views once so ticks stage with 1 `device_put`."""
+    stage_tuples: list[tuple[np.ndarray, ...]] = []
+    aid_bk_views: list[np.ndarray] = []
+    for v in views:
+        stage_tuples.append(
+            (
+                v["tok_pub_u16"],
+                v["events_u32"],
+                v["event_lens"],
+                v["desc_bk"],
+                v["legal_counts"],
+                v["b1_cd1_u8"],
+                v["b2_wait_u64"].view(np.uint32).reshape(-1, 3, 2),
+            )
+        )
+        aid_bk_views.append(v["cand_action_id_bk"])
+    return stage_tuples, aid_bk_views
+
+
 def _append_jsonl(path: Path, record: dict[str, Any], *, fsync: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:
@@ -291,7 +493,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--batch-size", type=int, default=2048, help="Mega-batch size (default: 2048).")
     ap.add_argument(
-        "--cohort-batch", type=int, default=512, help="Games per ping-pong cohort (512)."
+        "--cohort-batch",
+        type=int,
+        default=512,
+        help="Games per ping-pong cohort (default: 512; 1024 for 2-tick B=2048).",
     )
     ap.add_argument("--num-cohorts", type=int, default=2, help="Ping-pong cohorts (default: 2).")
     ap.add_argument("--num-threads", type=int, default=0, help="Host C++ worker threads (0=auto).")
@@ -338,6 +543,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+PendingCh = tuple[int, jax.Array, np.ndarray]
+PendingAux = tuple[int, int, float, dict[str, jax.Array], float]
+
+
+def _unpack_encoded_b39(enc: jax.Array, b_sz: int) -> jax.Array:
+    """Unpack 3-game tiled `enc_sb [n_sb, 128, W]` into `[b_sz, 39, W]` when `use_tiled_enc_sb` is active."""
+    if enc.shape[1] != 39:
+        return enc[:, :117, :].reshape(-1, 39, enc.shape[-1])[:b_sz]
+    return enc
+
+
+def _concat_ticks(xs: tuple[jax.Array, ...]) -> jax.Array:
+    """Concatenate per-tick device tensors along batch axis (zero-op when `ticks_per_step == 1`)."""
+    return xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=0)
+
+
 def _make_rollout_and_eval_fns(
     actor_cfg: V72ModelConfig,
     bnet_cfg: BNetV73Config,
@@ -345,106 +566,29 @@ def _make_rollout_and_eval_fns(
     *,
     ood_eps: float,
     rollout_temp: float,
-) -> tuple[Any, Any, Any, Any]:
-    """Compile JIT functions for Actor encoding/stepping, B-Net training, and Gate-2 validation."""
+    total_steps: int,
+    warmup_steps: int,
+    peak_lr: float,
+    min_lr: float,
+    weight_decay: float,
+    grad_clip: float,
+    ema_decay: float,
+    donate_state: bool = False,
+) -> tuple[Any, Any, Any, Any, Any]:
+    """Compile JIT functions for Actor rollout, fused mega-batch B-Net training, and Gate-2 eval."""
+    donate_kw: dict[str, Any] = {"donate_argnums": (0,)} if donate_state else {}
 
-    @jax.jit
-    def encode_and_act_fn(
-        target_actor_params: ParamsDict,
-        behavior_actor_params: ParamsDict,
-        tok_u16: jax.Array,
-        ev_u32: jax.Array,
-        ev_len: jax.Array,
-        desc_bk: jax.Array,
-        legal_counts: jax.Array,
-        rng_key: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
-        b_sz = tok_bf.shape[0]
-        enc_ops = {**kernel_ops, "use_tiled_enc_sb": False}
-        out_tgt = forward_model(
-            target_actor_params,
-            actor_cfg,
-            tok_bf,
-            events_u32=ev_u32,
-            event_lens=ev_len,
-            desc_bk=desc_bk,
-            legal_counts=legal_counts,
-            return_dense_bk=True,
-            skip_value_head=True,
-            skip_belief_heads=False,
-            kernel_ops=enc_ops,
-        )
-        out_beh = forward_model(
-            behavior_actor_params,
-            actor_cfg,
-            tok_bf,
-            events_u32=ev_u32,
-            event_lens=ev_len,
-            desc_bk=desc_bk,
-            legal_counts=legal_counts,
-            return_dense_bk=True,
-            skip_value_head=True,
-            skip_belief_heads=True,
-            kernel_ops=enc_ops,
-        )
-        assert out_beh.action_logits is not None and out_tgt.b2_wait_logits is not None
-        enc_out = out_tgt.encoded
-        if enc_out.shape[1] != 39:
-            enc_out = enc_out[:, :117, :].reshape(-1, 39, enc_out.shape[-1])[:b_sz]
-        k_act, k_eps, k_uni = jax.random.split(rng_key, 3)
-        ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
-            k_act, out_beh.action_logits, None, legal_counts, temperature=rollout_temp
-        )
-        if ood_eps > 0.0:
-            lc = jnp.maximum(legal_counts.astype(jnp.int32), 1)
-            ch_rand = jnp.floor(
-                jax.random.uniform(k_uni, shape=lc.shape, dtype=jnp.float32)
-                * lc.astype(jnp.float32)
-            ).astype(jnp.int32)
-            ch_rand = jnp.minimum(ch_rand, lc - 1)
-            do_ood = jax.random.bernoulli(k_eps, p=float(ood_eps), shape=lc.shape)
-            chosen_local = jnp.where(do_ood, ch_rand, ch_pol)
-        else:
-            chosen_local = ch_pol
-        return enc_out, out_tgt.b2_wait_logits, chosen_local
-
-    @functools.partial(jax.jit, static_argnames=("apply_ood",))
-    def encode_only_fn(
-        target_actor_params: ParamsDict,
-        tok_u16: jax.Array,
-        ev_u32: jax.Array,
-        ev_len: jax.Array,
-        desc_bk: jax.Array,
+    def _sample_rollout_action(
+        action_logits: jax.Array,
         legal_counts: jax.Array,
         rng_key: jax.Array,
         *,
-        apply_ood: bool = False,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
-        b_sz = tok_bf.shape[0]
-        enc_ops = {**kernel_ops, "use_tiled_enc_sb": False}
-        out_tgt = forward_model(
-            target_actor_params,
-            actor_cfg,
-            tok_bf,
-            events_u32=ev_u32,
-            event_lens=ev_len,
-            desc_bk=desc_bk,
-            legal_counts=legal_counts,
-            return_dense_bk=True,
-            skip_value_head=True,
-            skip_belief_heads=False,
-            kernel_ops=enc_ops,
-        )
-        assert out_tgt.action_logits is not None and out_tgt.b2_wait_logits is not None
-        enc_out = out_tgt.encoded
-        if enc_out.shape[1] != 39:
-            enc_out = enc_out[:, :117, :].reshape(-1, 39, enc_out.shape[-1])[:b_sz]
+        apply_ood: bool,
+    ) -> tuple[jax.Array, jax.Array]:
         if apply_ood and ood_eps > 0.0:
-            k_act, k_eps, k_uni = jax.random.split(rng_key, 3)
+            next_key, k_act, k_eps, k_uni = jax.random.split(rng_key, 4)
             ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
-                k_act, out_tgt.action_logits, None, legal_counts, temperature=rollout_temp
+                k_act, action_logits, None, legal_counts, temperature=rollout_temp
             )
             lc = jnp.maximum(legal_counts.astype(jnp.int32), 1)
             ch_rand = jnp.floor(
@@ -453,15 +597,14 @@ def _make_rollout_and_eval_fns(
             ).astype(jnp.int32)
             ch_rand = jnp.minimum(ch_rand, lc - 1)
             do_ood = jax.random.bernoulli(k_eps, p=float(ood_eps), shape=lc.shape)
-            chosen_local = jnp.where(do_ood, ch_rand, ch_pol)
-        else:
-            chosen_local, _, _, _ = sample_gumbel_actions_dense_bk(
-                rng_key, out_tgt.action_logits, None, legal_counts, temperature=rollout_temp
-            )
-        return enc_out, out_tgt.b2_wait_logits, chosen_local
+            return jnp.where(do_ood, ch_rand, ch_pol), next_key
+        next_key, k_act = jax.random.split(rng_key, 2)
+        ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
+            k_act, action_logits, None, legal_counts, temperature=rollout_temp
+        )
+        return ch_pol, next_key
 
-    @jax.jit
-    def train_step_jit(
+    def _run_bnet_train_core(
         state: BNetV73TrainState,
         enc_final: jax.Array,
         b2_wait_logits: jax.Array,
@@ -469,12 +612,15 @@ def _make_rollout_and_eval_fns(
         b1_u8: jax.Array,
         b2_wait_u32: jax.Array,
         rng_key: jax.Array,
-        lr: jax.Array,
-        weight_decay: float,
-        grad_clip: float,
-        ema_decay: float,
-    ) -> tuple[BNetV73TrainState, dict[str, jax.Array]]:
-        k_w, k_drop = jax.random.split(rng_key, 2)
+    ) -> tuple[BNetV73TrainState, dict[str, jax.Array], jax.Array]:
+        next_key, k_w, k_drop = jax.random.split(rng_key, 3)
+        lr = _cosine_lr_jax(
+            state.step + jnp.int32(1),
+            total_steps=total_steps,
+            warmup_steps=warmup_steps,
+            peak_lr=peak_lr,
+            min_lr=min_lr,
+        )
         tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
         opp_rii, gb, ex, _ = extract_bnet_public_masks(tok_bf)
         tgt_4x37 = b1_u8.astype(jnp.int32)
@@ -482,7 +628,7 @@ def _make_rollout_and_eval_fns(
         col_s = jnp.sum(tgt_4x37, axis=-2)
         b2_mask = unpack_b2_bits(b2_wait_u32)
         wait_tgt = sample_wait_targets_from_mask(k_w, b2_mask, col_sums_37=col_s)
-        return bnet_v73_train_step(
+        new_state, aux = bnet_v73_train_step(
             state,
             bnet_cfg,
             enc_final=enc_final,
@@ -500,6 +646,135 @@ def _make_rollout_and_eval_fns(
             grad_clip=grad_clip,
             ema_decay=ema_decay,
         )
+        return new_state, {**aux, "lr": lr}, next_key
+
+    @functools.partial(jax.jit, static_argnames=("apply_ood",))
+    def rollout_same_tick_fn(
+        target_actor_params: ParamsDict,
+        tok_u16: jax.Array,
+        ev_u32: jax.Array,
+        ev_len: jax.Array,
+        desc_bk: jax.Array,
+        legal_counts: jax.Array,
+        rng_key: jax.Array,
+        *,
+        apply_ood: bool = False,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
+        b_sz = tok_bf.shape[0]
+        out_tgt = forward_model(
+            target_actor_params,
+            actor_cfg,
+            tok_bf,
+            events_u32=ev_u32,
+            event_lens=ev_len,
+            desc_bk=desc_bk,
+            legal_counts=legal_counts,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=False,
+            kernel_ops=kernel_ops,
+        )
+        assert out_tgt.action_logits is not None and out_tgt.b2_wait_logits is not None
+        enc_out = _unpack_encoded_b39(out_tgt.encoded, b_sz)
+        chosen_local, next_key = _sample_rollout_action(
+            out_tgt.action_logits, legal_counts, rng_key, apply_ood=apply_ood
+        )
+        return enc_out, out_tgt.b2_wait_logits, chosen_local, next_key
+
+    @functools.partial(jax.jit, static_argnames=("apply_ood",))
+    def rollout_beh_tick_fn(
+        behavior_actor_params: ParamsDict,
+        tok_u16: jax.Array,
+        ev_u32: jax.Array,
+        ev_len: jax.Array,
+        desc_bk: jax.Array,
+        legal_counts: jax.Array,
+        rng_key: jax.Array,
+        *,
+        apply_ood: bool = False,
+    ) -> tuple[jax.Array, jax.Array]:
+        tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
+        out_beh = forward_model(
+            behavior_actor_params,
+            actor_cfg,
+            tok_bf,
+            events_u32=ev_u32,
+            event_lens=ev_len,
+            desc_bk=desc_bk,
+            legal_counts=legal_counts,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=kernel_ops,
+        )
+        assert out_beh.action_logits is not None
+        return _sample_rollout_action(
+            out_beh.action_logits, legal_counts, rng_key, apply_ood=apply_ood
+        )
+
+    @functools.partial(jax.jit, **donate_kw)
+    def train_step_same_jit(
+        state: BNetV73TrainState,
+        encs: tuple[jax.Array, ...],
+        b2s: tuple[jax.Array, ...],
+        toks: tuple[jax.Array, ...],
+        b1s: tuple[jax.Array, ...],
+        b2ws: tuple[jax.Array, ...],
+        rng_key: jax.Array,
+    ) -> tuple[BNetV73TrainState, dict[str, jax.Array], jax.Array]:
+        return _run_bnet_train_core(
+            state,
+            _concat_ticks(encs),
+            _concat_ticks(b2s),
+            _concat_ticks(toks),
+            _concat_ticks(b1s),
+            _concat_ticks(b2ws),
+            rng_key,
+        )
+
+    @functools.partial(jax.jit, **donate_kw)
+    def train_step_league_jit(
+        state: BNetV73TrainState,
+        target_actor_params: ParamsDict,
+        toks: tuple[jax.Array, ...],
+        evs: tuple[jax.Array, ...],
+        ev_lens: tuple[jax.Array, ...],
+        b1s: tuple[jax.Array, ...],
+        b2ws: tuple[jax.Array, ...],
+        rng_key: jax.Array,
+    ) -> tuple[BNetV73TrainState, dict[str, jax.Array], jax.Array]:
+        tok_u16 = _concat_ticks(toks)
+        ev_u32 = _concat_ticks(evs)
+        ev_len = _concat_ticks(ev_lens)
+        b1_u8 = _concat_ticks(b1s)
+        b2_wait_u32 = _concat_ticks(b2ws)
+        tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
+        b_sz = tok_bf.shape[0]
+        # Run target Actor ONCE at full mega-batch B=eff_batch, skipping EditScorer completely.
+        out_tgt = forward_model(
+            target_actor_params,
+            actor_cfg,
+            tok_bf,
+            events_u32=ev_u32,
+            event_lens=ev_len,
+            desc_bk=None,
+            legal_counts=None,
+            skip_value_head=True,
+            skip_belief_heads=False,
+            kernel_ops=kernel_ops,
+        )
+        assert out_tgt.b2_wait_logits is not None
+        enc_final = _unpack_encoded_b39(out_tgt.encoded, b_sz)
+        return _run_bnet_train_core(
+            state,
+            enc_final,
+            out_tgt.b2_wait_logits,
+            tok_u16,
+            b1_u8,
+            b2_wait_u32,
+            rng_key,
+        )
 
     @jax.jit
     def val_probe_jit(
@@ -510,8 +785,8 @@ def _make_rollout_and_eval_fns(
         b1_u8: jax.Array,
         b2_wait_u32: jax.Array,
         rng_key: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        k_w, k_samp = jax.random.split(rng_key, 2)
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        next_key, k_w, k_samp = jax.random.split(rng_key, 3)
         tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
         opp_rii, gb, ex, opp_melds = extract_bnet_public_masks(tok_bf)
         tgt_4x37 = b1_u8.astype(jnp.int32)
@@ -557,89 +832,197 @@ def _make_rollout_and_eval_fns(
             exhausted_mask=ex,
         )
         wait_probs = jnp.where(jnp.isfinite(wait_lp), jnp.exp(wait_lp), jnp.float32(0.0))
-        return samp.worlds, wait_probs, b2_mask, opp_rii, opp_melds, aux["bnet_nll_per_tile"]
+        return (
+            samp.worlds,
+            wait_probs,
+            b2_mask,
+            opp_rii,
+            opp_melds,
+            aux["bnet_nll_per_tile"],
+            next_key,
+        )
 
-    return encode_and_act_fn, encode_only_fn, train_step_jit, val_probe_jit
+    return (
+        rollout_same_tick_fn,
+        rollout_beh_tick_fn,
+        train_step_same_jit,
+        train_step_league_jit,
+        val_probe_jit,
+    )
 
 
-def _collect_mega_batch(
+def _resolve_pending_ch(
+    pending_ch: PendingCh,
+    *,
     pool: Any,
-    views: list[dict[str, Any]],
+    executor: ThreadPoolExecutor,
+    pending_cpp: list[Future[Any] | None],
+    ar_b: np.ndarray,
+) -> None:
+    """Materialize 1-tick-delayed `ch_local` and submit C++ `step_and_encode` on `executor`."""
+    prev_c, prev_ch_dev, prev_aid_bk = pending_ch
+    ch_host = np.asarray(jax.device_get(prev_ch_dev), dtype=np.int32)
+    acts = np.ascontiguousarray(prev_aid_bk[ar_b, ch_host], dtype=np.int32)
+    pending_cpp[prev_c] = executor.submit(
+        pool.step_and_encode, prev_c, acts, True, True, True, False, False
+    )
+
+
+def _collect_rollout_ticks(
+    pool: Any,
+    stage_tuples: list[tuple[np.ndarray, ...]],
+    aid_bk_views: list[np.ndarray],
     *,
     num_cohorts: int,
     ticks_per_step: int,
     step_fn: Any,
-    target_actor_params: ParamsDict,
-    behavior_actor_params: ParamsDict | None,
+    actor_params: ParamsDict,
+    same_actor: bool,
     executor: ThreadPoolExecutor,
-    pending: list[Future[Any] | None],
+    pending_cpp: list[Future[Any] | None],
+    pending_ch: PendingCh | None,
+    sharding: jax.sharding.SingleDeviceSharding,
+    is_cpu: bool,
+    ar_b: np.ndarray,
     rng_key: jax.Array,
     cohort_cursor: int,
     apply_ood: bool = False,
+    collect_outputs: bool = True,
 ) -> tuple[
-    tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    tuple[tuple[jax.Array, ...], ...] | None,
     jax.Array,
     int,
+    PendingCh | None,
 ]:
-    """Collect `ticks_per_step * cohort_batch` live states using double-buffered host stepping."""
-    encs, b2s, toks, b1s, b2ws = [], [], [], [], []
+    """Collect `ticks_per_step` live ticks overlapping TPU execution with 1-tick-delayed D2H+C++."""
+    encs: list[jax.Array] = []
+    b2s: list[jax.Array] = []
+    toks: list[jax.Array] = []
+    evs: list[jax.Array] = []
+    ev_lens: list[jax.Array] = []
+    b1s: list[jax.Array] = []
+    b2ws: list[jax.Array] = []
+
     for _ in range(ticks_per_step):
         c = cohort_cursor % num_cohorts
         cohort_cursor += 1
-        fut = pending[c]
+        # Single-cohort (num_cohorts == 1) wraps onto the same cohort: drain before re-reading.
+        if pending_ch is not None and pending_ch[0] == c:
+            _resolve_pending_ch(
+                pending_ch, pool=pool, executor=executor, pending_cpp=pending_cpp, ar_b=ar_b
+            )
+            pending_ch = None
+        fut = pending_cpp[c]
         if fut is not None:
             fut.result()
-            pending[c] = None
-        v = views[c]
-        tok_u16 = jnp.asarray(v["tok_pub_u16"])
-        ev_u32 = jnp.asarray(v["events_u32"])
-        ev_len = jnp.asarray(v["event_lens"])
-        desc_bk = jnp.asarray(v["desc_bk"])
-        lc = jnp.asarray(v["legal_counts"])
-        b1_u8 = jnp.asarray(v["b1_cd1_u8"])
-        b2_u32 = jnp.asarray(v["b2_wait_u64"].view(np.uint32).reshape(-1, 3, 2))
-        rng_key, k_step = jax.random.split(rng_key)
-        if behavior_actor_params is None:
-            enc, b2w_l, ch_local = step_fn(
-                target_actor_params,
+            pending_cpp[c] = None
+
+        tok_u16, ev_u32, ev_len, desc_bk, lc, b1_u8, b2_u32 = _put_stage_tuple(
+            stage_tuples[c], sharding, is_cpu=is_cpu
+        )
+        if same_actor:
+            enc, b2w_l, ch_local, rng_key = step_fn(
+                actor_params,
                 tok_u16,
                 ev_u32,
                 ev_len,
                 desc_bk,
                 lc,
-                k_step,
+                rng_key,
                 apply_ood=apply_ood,
             )
+            _prefetch_d2h(ch_local)
+            if collect_outputs:
+                encs.append(enc)
+                b2s.append(b2w_l)
+                toks.append(tok_u16)
+                b1s.append(b1_u8)
+                b2ws.append(b2_u32)
         else:
-            enc, b2w_l, ch_local = step_fn(
-                target_actor_params,
-                behavior_actor_params,
+            ch_local, rng_key = step_fn(
+                actor_params,
                 tok_u16,
                 ev_u32,
                 ev_len,
                 desc_bk,
                 lc,
-                k_step,
+                rng_key,
+                apply_ood=apply_ood,
             )
-        encs.append(enc)
-        b2s.append(b2w_l)
-        toks.append(tok_u16)
-        b1s.append(b1_u8)
-        b2ws.append(b2_u32)
+            _prefetch_d2h(ch_local)
+            if collect_outputs:
+                toks.append(tok_u16)
+                evs.append(ev_u32)
+                ev_lens.append(ev_len)
+                b1s.append(b1_u8)
+                b2ws.append(b2_u32)
 
-        ch_host = np.asarray(jax.device_get(ch_local), dtype=np.int32)
-        aid_bk = v["cand_action_id_bk"]
-        acts = np.ascontiguousarray(aid_bk[np.arange(ch_host.shape[0]), ch_host], dtype=np.int32)
-        pending[c] = executor.submit(pool.step_and_encode, c, acts, True, True, True, False, False)
+        # While TPU executes cohort `c`, resolve the previous tick's finished D2H + launch C++ step.
+        if pending_ch is not None:
+            _resolve_pending_ch(
+                pending_ch, pool=pool, executor=executor, pending_cpp=pending_cpp, ar_b=ar_b
+            )
+        pending_ch = (c, ch_local, aid_bk_views[c])
 
-    batch = (
-        jnp.concatenate(encs, axis=0),
-        jnp.concatenate(b2s, axis=0),
-        jnp.concatenate(toks, axis=0),
-        jnp.concatenate(b1s, axis=0),
-        jnp.concatenate(b2ws, axis=0),
+    if not collect_outputs:
+        return None, rng_key, cohort_cursor, pending_ch
+    if same_actor:
+        return (
+            (tuple(encs), tuple(b2s), tuple(toks), tuple(b1s), tuple(b2ws)),
+            rng_key,
+            cohort_cursor,
+            pending_ch,
+        )
+    return (
+        (tuple(toks), tuple(evs), tuple(ev_lens), tuple(b1s), tuple(b2ws)),
+        rng_key,
+        cohort_cursor,
+        pending_ch,
     )
-    return batch, rng_key, cohort_cursor
+
+
+def _emit_train_log(
+    *,
+    step_i: int,
+    states_seen_i: int,
+    lr_fallback: float,
+    aux_h: dict[str, float],
+    t_mark: float,
+    t_start_val: float,
+    t_steady: float | None,
+    steady_base: int,
+    metrics_path: Path,
+    total_steps: int,
+    gate2: dict[str, float] | None = None,
+    fsync: bool = False,
+) -> dict[str, Any]:
+    """Write ordered JSONL log record and concise stdout heartbeat."""
+    lr_out = aux_h.pop("lr", lr_fallback)
+    elapsed = max(1.0e-6, t_mark - t_start_val)
+    rate = states_seen_i / elapsed
+    if t_steady is not None and states_seen_i > steady_base:
+        steady_rate = (states_seen_i - steady_base) / max(1.0e-6, t_mark - t_steady)
+    else:
+        steady_rate = rate
+    rec: dict[str, Any] = {
+        "step": step_i,
+        "states_seen": states_seen_i,
+        "states_per_sec": rate,
+        "steady_states_per_sec": steady_rate,
+        "lr": lr_out,
+        **aux_h,
+    }
+    if gate2 is not None:
+        rec["val"] = gate2
+    _append_jsonl(metrics_path, rec, fsync=fsync)
+    print(
+        f"[step {step_i}/{total_steps}] states={states_seen_i:,} "
+        f"rate={rec['states_per_sec']:,.0f}/s steady={rec['steady_states_per_sec']:,.0f}/s "
+        f"loss={rec['loss']:.4f} tile_nll={rec['bnet_nll_per_tile']:.4f} "
+        f"wait_ce={rec['loss_wait']:.4f}",
+        flush=True,
+    )
+    return rec
 
 
 def run_training(args: argparse.Namespace) -> dict[str, Any]:
@@ -660,16 +1043,32 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         lambda_wait=float(args.lambda_wait),
         riichi_loss_weight=float(args.riichi_loss_weight),
     )
+    device = jax.devices()[0]
+    sharding = jax.sharding.SingleDeviceSharding(device)
+    is_cpu = device.platform == "cpu"
+
     tpu_cfg = detect_tpu_kernel_config(backend=args.kernel_backend)
     _, kernel_ops = make_kernel_ops(tpu_cfg.backend)
-    target_actor = load_safetensors_params(args.actor_ckpt, actor_cfg, strict=True)
+    pack_actor_fn = _make_actor_packer(actor_cfg, kernel_ops)
+
+    target_actor = _pack_actor_on_device(
+        load_safetensors_params(args.actor_ckpt, actor_cfg, strict=True),
+        pack_actor_fn,
+        sharding,
+    )
 
     league_actors: list[ParamsDict] = [target_actor]
     if args.league_ckpts.strip():
         for raw_p in args.league_ckpts.split(","):
             p = raw_p.strip()
             if p:
-                league_actors.append(load_safetensors_params(p, actor_cfg, strict=True))
+                league_actors.append(
+                    _pack_actor_on_device(
+                        load_safetensors_params(p, actor_cfg, strict=True),
+                        pack_actor_fn,
+                        sharding,
+                    )
+                )
 
     state = init_bnet_v73_train_state(bnet_cfg, seed=int(args.seed))
     if args.resume_ckpt.strip():
@@ -683,6 +1082,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             adam_v=state.adam_v,
             step=state.step,
         )
+    state = _place_train_state(state, sharding)
 
     cohort_batch = int(args.cohort_batch)
     batch_size = int(args.batch_size)
@@ -707,13 +1107,30 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     val_pool.reset_cohort(0, True, True)
     train_views = [train_pool.views(c) for c in range(num_cohorts)]
     val_views = [val_pool.views(0)]
+    train_stage_tuples, train_aid_views = _build_stage_tuples(train_views)
+    val_stage_tuples, val_aid_views = _build_stage_tuples(val_views)
+    ar_cohort = np.arange(cohort_batch, dtype=np.int32)
 
-    enc_act_fn, enc_only_fn, train_step_jit, val_probe_jit = _make_rollout_and_eval_fns(
+    (
+        rollout_same_tick_fn,
+        rollout_beh_tick_fn,
+        train_step_same_jit,
+        train_step_league_jit,
+        val_probe_jit,
+    ) = _make_rollout_and_eval_fns(
         actor_cfg,
         bnet_cfg,
         kernel_ops,
         ood_eps=float(args.ood_eps),
         rollout_temp=float(args.rollout_temp),
+        total_steps=total_steps,
+        warmup_steps=int(args.warmup_steps),
+        peak_lr=float(args.lr),
+        min_lr=float(args.min_lr),
+        weight_decay=float(args.weight_decay),
+        grad_clip=float(args.grad_clip),
+        ema_decay=float(args.ema_decay),
+        donate_state=not is_cpu,
     )
 
     preempt = {"requested": False}
@@ -724,19 +1141,24 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
 
-    rng_key = jax.random.PRNGKey(int(args.seed) ^ 0xB730001)
+    rng_key = jax.device_put(jax.random.PRNGKey(int(args.seed) ^ 0xB730001), sharding)
     best_nll = float("inf")
     last_gate2: dict[str, float] = {}
     cohort_cursor = 0
     val_cursor = 0
-    t_start = time.perf_counter()
     pending_train: list[Future[Any] | None] = [None] * num_cohorts
     pending_val: list[Future[Any] | None] = [None]
+    pending_ch_train: PendingCh | None = None
+    pending_ch_val: PendingCh | None = None
+    pending_aux: PendingAux | None = None
     val_ticks = max(1, (int(args.val_states) + cohort_batch - 1) // cohort_batch)
+    use_ood = bool(float(args.ood_eps) > 0.0)
+    steady_warmup_step = 2 if len(league_actors) > 1 else 1
 
     print(
         f"[bnet_v73] params={count_params(state.params):,} eff_batch={eff_batch} "
-        f"total_steps={total_steps} league={len(league_actors)} ood_eps={args.ood_eps:.2f}",
+        f"ticks_per_step={ticks_per_step} total_steps={total_steps} "
+        f"league={len(league_actors)} ood_eps={args.ood_eps:.2f}",
         flush=True,
     )
 
@@ -745,165 +1167,229 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     xprof_dir = str(getattr(args, "profile_xprof_dir", "") or "").strip()
     xprof_active = False
     with ThreadPoolExecutor(max_workers=1) as pool_exec:
-        # P1-11 FIX: staggered burn-in & fixed stationary validation bank so best_nll never drifts on turn depth
-        for _bi in range(24):
-            _, rng_key, val_cursor = _collect_mega_batch(
+        try:
+            # P1-11 FIX: staggered burn-in & fixed stationary validation bank so best_nll never drifts on turn depth
+            _, rng_key, val_cursor, pending_ch_val = _collect_rollout_ticks(
                 val_pool,
-                val_views,
+                val_stage_tuples,
+                val_aid_views,
                 num_cohorts=1,
-                ticks_per_step=1,
-                step_fn=enc_only_fn,
-                target_actor_params=target_actor,
-                behavior_actor_params=None,
+                ticks_per_step=24,
+                step_fn=rollout_same_tick_fn,
+                actor_params=target_actor,
+                same_actor=True,
                 executor=pool_exec,
-                pending=pending_val,
+                pending_cpp=pending_val,
+                pending_ch=pending_ch_val,
+                sharding=sharding,
+                is_cpu=is_cpu,
+                ar_b=ar_cohort,
                 rng_key=rng_key,
                 cohort_cursor=val_cursor,
+                apply_ood=False,
+                collect_outputs=False,
             )
-        val_bank, rng_key, val_cursor = _collect_mega_batch(
-            val_pool,
-            val_views,
-            num_cohorts=1,
-            ticks_per_step=val_ticks,
-            step_fn=enc_only_fn,
-            target_actor_params=target_actor,
-            behavior_actor_params=None,
-            executor=pool_exec,
-            pending=pending_val,
-            rng_key=rng_key,
-            cohort_cursor=val_cursor,
-        )
-        for step in range(1, total_steps + 1):
-            if xprof_dir and step == 10 and not xprof_active:
-                jax.profiler.start_trace(xprof_dir)
-                xprof_active = True
-            beh_actor = league_actors[(step - 1) % len(league_actors)]
-            # Single-pass Actor encode+act whenever behavior == target (even with ood_eps > 0).
-            same_actor = beh_actor is target_actor
-            batch, rng_key, cohort_cursor = _collect_mega_batch(
-                train_pool,
-                train_views,
-                num_cohorts=num_cohorts,
-                ticks_per_step=ticks_per_step,
-                step_fn=enc_only_fn if same_actor else enc_act_fn,
-                target_actor_params=target_actor,
-                behavior_actor_params=None if same_actor else beh_actor,
+            val_tuples, rng_key, val_cursor, pending_ch_val = _collect_rollout_ticks(
+                val_pool,
+                val_stage_tuples,
+                val_aid_views,
+                num_cohorts=1,
+                ticks_per_step=val_ticks,
+                step_fn=rollout_same_tick_fn,
+                actor_params=target_actor,
+                same_actor=True,
                 executor=pool_exec,
-                pending=pending_train,
+                pending_cpp=pending_val,
+                pending_ch=pending_ch_val,
+                sharding=sharding,
+                is_cpu=is_cpu,
+                ar_b=ar_cohort,
                 rng_key=rng_key,
-                cohort_cursor=cohort_cursor,
-                apply_ood=bool(float(args.ood_eps) > 0.0),
+                cohort_cursor=val_cursor,
+                apply_ood=False,
+                collect_outputs=True,
             )
-            lr_val = cosine_lr_schedule(
-                step,
-                total_steps=total_steps,
-                warmup_steps=int(args.warmup_steps),
-                peak_lr=float(args.lr),
-                min_lr=float(args.min_lr),
-            )
-            rng_key, k_tr = jax.random.split(rng_key)
-            state, aux = train_step_jit(
-                state,
-                batch[0],
-                batch[1],
-                batch[2],
-                batch[3],
-                batch[4],
-                k_tr,
-                jnp.float32(lr_val),
-                float(args.weight_decay),
-                float(args.grad_clip),
-                float(args.ema_decay),
-            )
+            assert val_tuples is not None
+            val_bank = tuple(_concat_ticks(xs) for xs in val_tuples)
+            del val_tuples, pending_ch_val
+            val_target_counts_host = np.asarray(jax.device_get(val_bank[3]), dtype=np.int32)
+            for idx_v, fut_v in enumerate(pending_val):
+                if fut_v is not None:
+                    fut_v.result()
+                    pending_val[idx_v] = None
 
-            states_seen = step * eff_batch
-            do_val = (int(args.val_every) > 0 and step % int(args.val_every) == 0) or (
-                step == total_steps
-            )
-            do_log = (step % max(1, int(args.log_every)) == 0) or do_val or step == 1
-            if do_log or do_val:
-                aux_h = {k: float(v) for k, v in jax.device_get(aux).items()}
-                elapsed = max(1.0e-6, time.perf_counter() - t_start)
-                rec: dict[str, Any] = {
-                    "step": step,
-                    "states_seen": states_seen,
-                    "states_per_sec": states_seen / elapsed,
-                    "lr": lr_val,
-                    **aux_h,
-                }
-                if do_val:
-                    v_batch = val_bank
-                    rng_key, k_val = jax.random.split(rng_key)
-                    s_w, w_p, b2_m, o_rii, o_mc, val_nll = val_probe_jit(
-                        state.ema_params,
-                        v_batch[0],
-                        v_batch[1],
-                        v_batch[2],
-                        v_batch[3],
-                        v_batch[4],
-                        k_val,
+            # Reset wall-clock start AFTER val burn-in so states_per_sec reflects training only.
+            t_start = time.perf_counter()
+            t_steady_start: float | None = None
+            steady_base_states = 0
+
+            def _flush_pending_aux() -> None:
+                nonlocal pending_aux
+                if pending_aux is None:
+                    return
+                p_step, p_states, p_lr, p_aux, p_t = pending_aux
+                p_aux_h = {k: float(v) for k, v in jax.device_get(p_aux).items()}
+                _emit_train_log(
+                    step_i=p_step,
+                    states_seen_i=p_states,
+                    lr_fallback=p_lr,
+                    aux_h=p_aux_h,
+                    t_mark=p_t,
+                    t_start_val=t_start,
+                    t_steady=t_steady_start,
+                    steady_base=steady_base_states,
+                    metrics_path=metrics_path,
+                    total_steps=total_steps,
+                    fsync=False,
+                )
+                pending_aux = None
+
+            for step in range(1, total_steps + 1):
+                if xprof_dir and step == 10 and not xprof_active:
+                    jax.profiler.start_trace(xprof_dir)
+                    xprof_active = True
+                beh_actor = league_actors[(step - 1) % len(league_actors)]
+                # Single-pass Actor encode+act when behavior == target; fused B=eff_batch target
+                # encode inside train_step_league_jit (skipping EditScorer) on league steps.
+                same_actor = beh_actor is target_actor
+                ticks, rng_key, cohort_cursor, pending_ch_train = _collect_rollout_ticks(
+                    train_pool,
+                    train_stage_tuples,
+                    train_aid_views,
+                    num_cohorts=num_cohorts,
+                    ticks_per_step=ticks_per_step,
+                    step_fn=rollout_same_tick_fn if same_actor else rollout_beh_tick_fn,
+                    actor_params=target_actor if same_actor else beh_actor,
+                    same_actor=same_actor,
+                    executor=pool_exec,
+                    pending_cpp=pending_train,
+                    pending_ch=pending_ch_train,
+                    sharding=sharding,
+                    is_cpu=is_cpu,
+                    ar_b=ar_cohort,
+                    rng_key=rng_key,
+                    cohort_cursor=cohort_cursor,
+                    apply_ood=use_ood,
+                    collect_outputs=True,
+                )
+                assert ticks is not None
+                if same_actor:
+                    state, aux, rng_key = train_step_same_jit(
+                        state, ticks[0], ticks[1], ticks[2], ticks[3], ticks[4], rng_key
                     )
-                    last_gate2 = compute_gate2_metrics(
-                        sampled_worlds_4x37=np.asarray(jax.device_get(s_w), dtype=np.int32),
-                        target_counts_4x37=np.asarray(jax.device_get(v_batch[3]), dtype=np.int32),
-                        wait_probs_3x35=np.asarray(jax.device_get(w_p), dtype=np.float32),
-                        b2_wait_mask_3x34=np.asarray(jax.device_get(b2_m), dtype=np.float32),
-                        opp_riichi_3=np.asarray(jax.device_get(o_rii), dtype=np.bool_),
-                        opp_meld_counts_3=np.asarray(jax.device_get(o_mc), dtype=np.int32),
-                        nll_per_tile=float(jax.device_get(val_nll)),
+                else:
+                    state, aux, rng_key = train_step_league_jit(
+                        state,
+                        target_actor,
+                        ticks[0],
+                        ticks[1],
+                        ticks[2],
+                        ticks[3],
+                        ticks[4],
+                        rng_key,
                     )
-                    rec["val"] = last_gate2
-                    if last_gate2["bnet_nll_per_tile"] < best_nll:
-                        best_nll = last_gate2["bnet_nll_per_tile"]
-                        save_bnet_v73_safetensors(
-                            out_dir / "bnet_v73_best.safetensors",
-                            state.ema_params,
-                            bnet_cfg,
-                            raw_riichi_tenpai_rate=last_gate2["raw_riichi_tenpai_rate"],
-                            b2_wait_ece=last_gate2["b2_wait_ece"],
-                            opp_shanten_emd=last_gate2["opp_shanten_emd"],
-                            bnet_nll_per_tile=last_gate2["bnet_nll_per_tile"],
-                            extra_metadata={
-                                "step": step,
-                                "states_seen": states_seen,
-                                "actor_ckpt": str(args.actor_ckpt),
-                                "ood_eps": args.ood_eps,
-                                "git_sha": get_git_sha(),
-                            },
+                del ticks
+
+                states_seen = step * eff_batch
+                do_val = (int(args.val_every) > 0 and step % int(args.val_every) == 0) or (
+                    step == total_steps
+                )
+                do_log = (step % max(1, int(args.log_every)) == 0) or do_val or step == 1
+                force_flush = do_val or step == total_steps or preempt["requested"]
+
+                # Materialize 1-step-delayed previous aux AFTER current train_step_jit is enqueued
+                # so jax.device_get(prev_aux) never stalls the TPU pipeline.
+                _flush_pending_aux()
+
+                if t_steady_start is None and step == steady_warmup_step:
+                    t_steady_start = time.perf_counter()
+                    steady_base_states = states_seen
+
+                if do_log or do_val:
+                    lr_val = cosine_lr_schedule(
+                        step,
+                        total_steps=total_steps,
+                        warmup_steps=int(args.warmup_steps),
+                        peak_lr=float(args.lr),
+                        min_lr=float(args.min_lr),
+                    )
+                    if force_flush:
+                        aux_h = {k: float(v) for k, v in jax.device_get(aux).items()}
+                        t_log_mark = time.perf_counter()
+                        gate2_rec: dict[str, float] | None = None
+                        if do_val:
+                            s_w, w_p, b2_m, o_rii, o_mc, val_nll, rng_key = val_probe_jit(
+                                state.ema_params,
+                                val_bank[0],
+                                val_bank[1],
+                                val_bank[2],
+                                val_bank[3],
+                                val_bank[4],
+                                rng_key,
+                            )
+                            s_w_h, w_p_h, b2_m_h, o_rii_h, o_mc_h, val_nll_h = jax.device_get(
+                                (s_w, w_p, b2_m, o_rii, o_mc, val_nll)
+                            )
+                            last_gate2 = compute_gate2_metrics(
+                                sampled_worlds_4x37=np.asarray(s_w_h, dtype=np.int32),
+                                target_counts_4x37=val_target_counts_host,
+                                wait_probs_3x35=np.asarray(w_p_h, dtype=np.float32),
+                                b2_wait_mask_3x34=np.asarray(b2_m_h, dtype=np.float32),
+                                opp_riichi_3=np.asarray(o_rii_h, dtype=np.bool_),
+                                opp_meld_counts_3=np.asarray(o_mc_h, dtype=np.int32),
+                                nll_per_tile=float(val_nll_h),
+                            )
+                            gate2_rec = last_gate2
+                            if last_gate2["bnet_nll_per_tile"] < best_nll:
+                                best_nll = last_gate2["bnet_nll_per_tile"]
+                                save_bnet_v73_safetensors(
+                                    out_dir / "bnet_v73_best.safetensors",
+                                    state.ema_params,
+                                    bnet_cfg,
+                                    raw_riichi_tenpai_rate=last_gate2["raw_riichi_tenpai_rate"],
+                                    b2_wait_ece=last_gate2["b2_wait_ece"],
+                                    opp_shanten_emd=last_gate2["opp_shanten_emd"],
+                                    bnet_nll_per_tile=last_gate2["bnet_nll_per_tile"],
+                                    extra_metadata={
+                                        "step": step,
+                                        "states_seen": states_seen,
+                                        "actor_ckpt": str(args.actor_ckpt),
+                                        "ood_eps": args.ood_eps,
+                                        "git_sha": get_git_sha(),
+                                    },
+                                )
+                        _emit_train_log(
+                            step_i=step,
+                            states_seen_i=states_seen,
+                            lr_fallback=lr_val,
+                            aux_h=aux_h,
+                            t_mark=t_log_mark,
+                            t_start_val=t_start,
+                            t_steady=t_steady_start,
+                            steady_base=steady_base_states,
+                            metrics_path=metrics_path,
+                            total_steps=total_steps,
+                            gate2=gate2_rec,
+                            fsync=do_val,
                         )
-                _append_jsonl(metrics_path, rec, fsync=do_val)
-                print(
-                    f"[step {step}/{total_steps}] states={states_seen:,} "
-                    f"rate={rec['states_per_sec']:,.0f}/s loss={rec['loss']:.4f} "
-                    f"tile_nll={rec['bnet_nll_per_tile']:.4f} wait_ce={rec['loss_wait']:.4f}",
-                    flush=True,
-                )
+                    else:
+                        jax.tree_util.tree_map(_prefetch_d2h, aux)
+                        pending_aux = (step, states_seen, lr_val, aux, time.perf_counter())
 
-            do_save = (
-                (int(args.save_every) > 0 and step % int(args.save_every) == 0)
-                or step == total_steps
-                or preempt["requested"]
-            )
-            if do_save:
-                meta_extra = {
-                    "step": step,
-                    "states_seen": states_seen,
-                    "actor_ckpt": str(args.actor_ckpt),
-                    "ood_eps": args.ood_eps,
-                }
-                save_bnet_v73_safetensors(
-                    out_dir / "bnet_v73_latest.safetensors",
-                    state.ema_params,
-                    bnet_cfg,
-                    raw_riichi_tenpai_rate=last_gate2.get("raw_riichi_tenpai_rate"),
-                    b2_wait_ece=last_gate2.get("b2_wait_ece"),
-                    opp_shanten_emd=last_gate2.get("opp_shanten_emd"),
-                    bnet_nll_per_tile=last_gate2.get("bnet_nll_per_tile"),
-                    extra_metadata=meta_extra,
+                do_save = (
+                    (int(args.save_every) > 0 and step % int(args.save_every) == 0)
+                    or step == total_steps
+                    or preempt["requested"]
                 )
-                if int(args.save_every) > 0 and step % int(args.save_every) == 0:
+                if do_save:
+                    meta_extra = {
+                        "step": step,
+                        "states_seen": states_seen,
+                        "actor_ckpt": str(args.actor_ckpt),
+                        "ood_eps": args.ood_eps,
+                    }
                     save_bnet_v73_safetensors(
-                        out_dir / f"bnet_v73_step{step}.safetensors",
+                        out_dir / "bnet_v73_latest.safetensors",
                         state.ema_params,
                         bnet_cfg,
                         raw_riichi_tenpai_rate=last_gate2.get("raw_riichi_tenpai_rate"),
@@ -912,21 +1398,33 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         bnet_nll_per_tile=last_gate2.get("bnet_nll_per_tile"),
                         extra_metadata=meta_extra,
                     )
-            if xprof_active and (step == 28 or step == total_steps or preempt["requested"]):
+                    if int(args.save_every) > 0 and step % int(args.save_every) == 0:
+                        save_bnet_v73_safetensors(
+                            out_dir / f"bnet_v73_step{step}.safetensors",
+                            state.ema_params,
+                            bnet_cfg,
+                            raw_riichi_tenpai_rate=last_gate2.get("raw_riichi_tenpai_rate"),
+                            b2_wait_ece=last_gate2.get("b2_wait_ece"),
+                            opp_shanten_emd=last_gate2.get("opp_shanten_emd"),
+                            bnet_nll_per_tile=last_gate2.get("bnet_nll_per_tile"),
+                            extra_metadata=meta_extra,
+                        )
+                if xprof_active and (step == 28 or step == total_steps or preempt["requested"]):
+                    jax.block_until_ready(state.step)
+                    jax.profiler.stop_trace()
+                    xprof_active = False
+                if preempt["requested"]:
+                    break
+
+            _flush_pending_aux()
+        finally:
+            if xprof_active:
                 jax.block_until_ready(state.step)
                 jax.profiler.stop_trace()
                 xprof_active = False
-            if preempt["requested"]:
-                break
-
-        if xprof_active:
-            jax.block_until_ready(state.step)
-            jax.profiler.stop_trace()
-            xprof_active = False
-
-        for fut in pending_train + pending_val:
-            if fut is not None:
-                fut.result()
+            for fut in pending_train + pending_val:
+                if fut is not None:
+                    fut.result()
 
     return {"best_nll": best_nll, "last_gate2": last_gate2, "not_tenpai_id": BNET_NOT_TENPAI}
 
