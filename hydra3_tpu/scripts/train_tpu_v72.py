@@ -655,6 +655,11 @@ def parse_args() -> argparse.Namespace:
         help="disc,riichi,meld,other entropy weights (1:1 CUDA v72_rl.hpp:55-58 default)",
     )
     p.add_argument(
+        "--kl-unif-fwd-cat-weights",
+        default="0.0,0.0,0.0,0.0",
+        help="disc,riichi,meld,other win-masked Forward-KL KL(U||pi) weights (default off)",
+    )
+    p.add_argument(
         "--ema-beta",
         type=float,
         default=0.9606,
@@ -1261,6 +1266,7 @@ def main() -> None:
     git_sha = _resolve_git_sha()
 
     ent_cat_w = _parse_float4(args.ent_cat_weights, allow_empty=False)
+    kl_unif_fwd_cat_w = _parse_float4(args.kl_unif_fwd_cat_weights, allow_empty=False)
     assert ent_cat_w is not None
     league_mix = _parse_float4(args.league_table_mix, allow_empty=True)
     use_muon = args.opt_mode != "adamw"
@@ -1387,6 +1393,7 @@ def main() -> None:
         ent_scale_start=args.ent_scale_start,
         ent_scale_end=args.ent_scale_end,
         ent_cat_weights=ent_cat_w,
+        kl_unif_fwd_cat_weights=kl_unif_fwd_cat_w,
         ema_beta=args.ema_beta,
         eval_ema_beta=args.eval_ema_beta,
         ref_reset_every=int(args.ref_reset_every),

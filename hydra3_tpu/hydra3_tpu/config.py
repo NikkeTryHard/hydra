@@ -309,6 +309,9 @@ class V72RlConfig:
     ent_scale_start: float = 1.0
     ent_scale_end: float = 1.0
     ent_cat_weights: tuple[float, float, float, float] = (4.0e-4, 4.0e-4, 6.0e-4, 2.0e-4)
+    # Opt-in win-masked Forward-KL KL(U || pi) per category (disc, riichi, meld, other);
+    # bounded non-vanishing gradient (pi_a - 1/K) revives collapsed meld/dama actions (P2-NEW-01).
+    kl_unif_fwd_cat_weights: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
 
     # GAE / Q-Boosting / CRN Wall-Luck LOO / Stationary Kyoku-End V_GRP
     gamma: float = 1.0

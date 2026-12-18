@@ -958,6 +958,8 @@ def actor_minibatch_loss(
     inv_adv_scale = (1.0 / float(rl_cfg.adv_fixed_scale)) if rl_cfg.adv_fixed_scale > 0.0 else 1.0
     a_td = lax.stop_gradient(adv_td.astype(jnp.float32))
     cat_w_lut = jnp.asarray(rl_cfg.ent_cat_weights, dtype=jnp.float32)
+    fwd_unif_w_lut = jnp.asarray(rl_cfg.kl_unif_fwd_cat_weights, dtype=jnp.float32)
+    use_fwd_unif = any(float(w) > 0.0 for w in rl_cfg.kl_unif_fwd_cat_weights)
     # R-02 P0 FIX: disable kuba_baseline unconditionally under DR (gate to ep==0 ONLY when DR is off!)
     kuba_possible = bool(rl_cfg.kuba_baseline and (not rl_cfg.dr_control_variate))
     kuba_is_static = isinstance(is_on_policy_ep0, bool)
@@ -1099,6 +1101,13 @@ def actor_minibatch_loss(
         ch_hq = jnp.sum(jnp.where(ch_mask, h_q_bk, 0.0), axis=-1)
 
         neg_ent_b = jnp.sum(jnp.where(valid_bk, pi_bk * logp_bk, 0.0), axis=-1)
+        if use_fwd_unif:
+            n_leg_bk = jnp.maximum(jnp.sum(valid_bk.astype(jnp.float32), axis=-1), 1.0)
+            kl_unif_fwd_b = -jnp.sum(
+                jnp.where(valid_bk, logp_bk, 0.0), axis=-1
+            ) / n_leg_bk - jnp.log(n_leg_bk)
+        else:
+            kl_unif_fwd_b = jnp.zeros((B,), dtype=jnp.float32)
         if rl_cfg.kl_ema_beta > 0.0:
             if rl_cfg.kl_ema_forward:
                 # Forward-KL EMAgnet (arXiv:2606.23995): grad_z = pi - p_ema (bounded in [-1, 1], mass-covering!)
@@ -1200,6 +1209,16 @@ def actor_minibatch_loss(
         neg_ent_b = jax.ops.segment_sum(jnp.where(active_c, pi * logp, 0.0), g, num_segments=B + 1)[
             :B
         ]
+        if use_fwd_unif:
+            n_leg_r = jnp.maximum(
+                jax.ops.segment_sum(valid_c.astype(jnp.float32), g, num_segments=B + 1)[:B],
+                1.0,
+            )
+            kl_unif_fwd_b = -jax.ops.segment_sum(
+                jnp.where(active_c, logp, 0.0), g, num_segments=B + 1
+            )[:B] / n_leg_r - jnp.log(n_leg_r)
+        else:
+            kl_unif_fwd_b = jnp.zeros((B,), dtype=jnp.float32)
         if rl_cfg.kl_ema_beta > 0.0:
             if rl_cfg.kl_ema_forward:
                 p_ema_raw = jnp.where(valid_c, jnp.exp(ema_lp_sg), 0.0)
@@ -1265,8 +1284,12 @@ def actor_minibatch_loss(
 
     ku_b = rl_cfg.kl_unif_beta if kl_unif_beta is None else kl_unif_beta
     ent_w = jnp.where(has_win, 0.0, cat_w_lut[cat] * ent_scale + ku_b)
+    fwd_u_term = (
+        jnp.where(has_win, 0.0, fwd_unif_w_lut[cat]) * kl_unif_fwd_b if use_fwd_unif else 0.0
+    )
     reg_per_b = (
         ent_w * neg_ent_b
+        + fwd_u_term
         + (rl_cfg.kl_ema_beta * kl_ema_b if rl_cfg.kl_ema_beta > 0.0 else 0.0)
         + rl_cfg.kl_old_beta * kl_old_b
     )
