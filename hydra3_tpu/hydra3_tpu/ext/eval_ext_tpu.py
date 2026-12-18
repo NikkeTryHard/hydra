@@ -1665,6 +1665,8 @@ class _StagedCohort:
     hero_args: tuple[jax.Array, ...] | None = None
     opp_staged: Any = None
     opp_raw_prep: dict[str, Any] | None = None
+    hero_prep_raw: dict[str, Any] | None = None
+    cohort_idx: int = 0
 
 
 @dataclass
@@ -2445,6 +2447,7 @@ def evaluate_ext_tpu(
     device: jax.Device | None = None,
     hero_params_override: ParamsDict | None = None,
     opp_adapter_override: Any = None,
+    hero_action_selector: Callable[[int, dict[str, Any]], np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Run double-buffered ping/pong canonical external evaluation on TPU v6e-1 (or CPU tests).
 
@@ -2580,11 +2583,16 @@ def evaluate_ext_tpu(
         )
         return jax.device_put(hero_host, sh)
 
-    def _stage_prep(prep: dict[str, Any], *, defer_opp_stage: bool = False) -> _StagedCohort:
+    def _stage_prep(
+        prep: dict[str, Any], *, defer_opp_stage: bool = False, cohort_idx: int = 0
+    ) -> _StagedCohort:
         if bool(prep.get("cohort_done", False)):
-            return _StagedCohort(cohort_done=True)
+            return _StagedCohort(cohort_done=True, cohort_idx=cohort_idx)
 
-        hero_args = _stage_hero_only(prep)
+        hero_args = None if hero_action_selector is not None else _stage_hero_only(prep)
+        hero_prep_raw = (
+            prep if (hero_action_selector is not None and int(prep.get("n_hero", 0)) > 0) else None
+        )
 
         opp_staged: Any = None
         opp_raw_prep: dict[str, Any] | None = None
@@ -2598,9 +2606,17 @@ def evaluate_ext_tpu(
             hero_args=hero_args,
             opp_staged=opp_staged,
             opp_raw_prep=opp_raw_prep,
+            hero_prep_raw=hero_prep_raw,
+            cohort_idx=cohort_idx,
         )
 
-    def _launch_hero_staged(staged: _StagedCohort) -> jax.Array | None:
+    def _launch_hero_staged(staged: _StagedCohort) -> Any:
+        if hero_action_selector is not None:
+            if staged.hero_prep_raw is None:
+                return None
+            return np.asarray(
+                hero_action_selector(staged.cohort_idx, staged.hero_prep_raw), dtype=np.int32
+            )
         return hero_jit(hero_inf, *staged.hero_args) if staged.hero_args is not None else None
 
     def _launch_opp_staged(staged: _StagedCohort) -> Any:
@@ -2694,7 +2710,7 @@ def evaluate_ext_tpu(
         opp_p2: np.ndarray | None,
     ) -> _StagedCohort:
         prep = _submit_step(cohort, hero_idx, opp_act, opp_p2)
-        return _stage_prep(prep, defer_opp_stage=defer_mortal_opp_h2d)
+        return _stage_prep(prep, defer_opp_stage=defer_mortal_opp_h2d, cohort_idx=cohort)
 
     def _finish_mortal_p2_and_stage(
         cohort: int,
@@ -2704,23 +2720,27 @@ def evaluate_ext_tpu(
         p1_fut.result()
         assert _pool_step_mortal_p2 is not None
         prep = _pool_step_mortal_p2(cohort, opp_p2, buckets, buckets)
-        return _stage_prep(prep, defer_opp_stage=defer_mortal_opp_h2d)
+        return _stage_prep(prep, defer_opp_stage=defer_mortal_opp_h2d, cohort_idx=cohort)
 
     def _d2h_pair(
-        pend: tuple[jax.Array | None, Any],
+        pend: tuple[Any, Any],
     ) -> tuple[np.ndarray | None, np.ndarray | None]:
         h_d, o_d = pend
+        h_is_np = isinstance(h_d, np.ndarray)
         if isinstance(o_d, tuple) and len(o_d) == 5 and o_d[0] == "split":
             _, act0_d, n0, act1_d, n1 = o_d
-            if h_d is not None:
+            if h_d is not None and (not h_is_np):
                 h_raw, a0_raw, a1_raw = jax.device_get((h_d, act0_d, act1_d))
                 h_np: np.ndarray | None = np.asarray(h_raw, dtype=np.int32)
             else:
                 a0_raw, a1_raw = jax.device_get((act0_d, act1_d))
-                h_np = None
+                h_np = h_d if h_is_np else None
             a0_np = np.asarray(a0_raw, dtype=np.int32)[: int(n0)]
             a1_np = np.asarray(a1_raw, dtype=np.int32)[: int(n1)]
             return h_np, np.concatenate((a0_np, a1_np), axis=0)
+        if h_is_np:
+            o_np = np.asarray(jax.device_get(o_d), dtype=np.int32) if o_d is not None else None
+            return h_d, o_np
         if h_d is not None and o_d is not None:
             h_raw, o_raw = jax.device_get((h_d, o_d))
             return np.asarray(h_raw, dtype=np.int32), np.asarray(o_raw, dtype=np.int32)
@@ -2815,7 +2835,9 @@ def evaluate_ext_tpu(
                 if out_w is not None:
                     out_w.block_until_ready()
 
-    ready: list[_StagedCohort | None] = [_stage_prep(p) for p in initial_preps]
+    ready: list[_StagedCohort | None] = [
+        _stage_prep(p, cohort_idx=ci) for ci, p in enumerate(initial_preps)
+    ]
     cohort_done: list[bool] = [r.cohort_done if r is not None else True for r in ready]
 
     xprof_active = False
@@ -2836,7 +2858,11 @@ def evaluate_ext_tpu(
             tpu_pending: list[tuple[jax.Array | None, Any] | None] = [None, None]
             host_future: list[Future[_StagedCohort] | None] = [None, None]
             mortal_handle: list[_MortalStagedHandle | None] = [None, None]
-            use_mortal_2stage = (opp_type == "mortal0308") and has_async_opp_stage
+            use_mortal_2stage = (
+                (hero_action_selector is None)
+                and (opp_type == "mortal0308")
+                and has_async_opp_stage
+            )
 
             with (
                 ThreadPoolExecutor(max_workers=1) as host_exec,

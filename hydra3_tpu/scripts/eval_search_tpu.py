@@ -454,6 +454,192 @@ def attach_search_telemetry(
     return {**summary, **t_dict, "search_mode": cfg.search_mode, **meta, "search_telemetry": t_dict}
 
 
+class NativeBeliefSearchAdapter:
+    """Adapter binding `_mahcu_tpu_ext.BeliefSearchPool` + `ExtEvalPool` to `DesignCSearchCoordinator`."""
+
+    def __init__(
+        self,
+        mext: Any,
+        eval_pool: Any,
+        search_pool_cpp: Any,
+        *,
+        stage2_actor_fn: Callable[..., Any],
+        stage2_boot_fn: Callable[..., Any],
+        actor_params: Any,
+        privq_boot_params: Any,
+        payoff: np.ndarray,
+        sharding: Any,
+        s2_cap: int = 512,
+        seed: int = 91000,
+    ) -> None:
+        self.mext = mext
+        self.eval_pool = eval_pool
+        self.sp = search_pool_cpp
+        self.stage2_actor_fn = stage2_actor_fn
+        self.stage2_boot_fn = stage2_boot_fn
+        self.actor_params = actor_params
+        self.privq_boot_params = privq_boot_params
+        self.payoff = np.asarray(payoff, dtype=np.float32)
+        self.sharding = sharding
+        self.s2_cap = int(s2_cap)
+        self.seed = int(seed)
+        self.active_cohort: int = 0
+        self._call_seq: int = 0
+        self._last_worlds: dict[int, tuple[bytes, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def sample_worlds(
+        self, game_indices: np.ndarray, k_worlds: int, **kwargs: Any
+    ) -> dict[str, np.ndarray]:
+        slots = np.asarray(game_indices, dtype=np.int32).reshape(-1)
+        g_cnt = int(slots.size)
+        sb_list, act_ids_32 = self.eval_pool.get_hero_state_bytes_and_actions(
+            self.active_cohort, slots
+        )
+        act_ids_np = np.asarray(act_ids_32, dtype=np.int32)
+        b1_p = kwargs.get("b1_probs")
+        b2_w = kwargs.get("b2_wait_logits")
+        priv_out = np.zeros((g_cnt, k_worlds, 39, 16), dtype=np.uint16)
+        wvalid_out = np.zeros((g_cnt, k_worlds), dtype=np.uint8)
+        ll_out = np.zeros((g_cnt, k_worlds), dtype=np.float32)
+        self._call_seq += 1
+        base_s = (self.seed ^ (self._call_seq * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
+        for i in range(g_cnt):
+            sb = bytes(sb_list[i])
+            r_seed = (base_s + i * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+            b1_i = None if b1_p is None else np.ascontiguousarray(b1_p[i], dtype=np.float32)
+            b2_i = None if b2_w is None else np.ascontiguousarray(b2_w[i], dtype=np.float32)
+            sw = self.mext.sample_conserved_worlds_b1_b2(
+                self.sp, sb, b1_probs=b1_i, b2_wait_probs=b2_i, K=k_worlds, seed=r_seed
+            )
+            w_u8 = np.asarray(sw["worlds_4x37"], dtype=np.uint8)
+            wv_u8 = np.asarray(sw["world_valid"], dtype=np.uint8)
+            inj = self.mext.inject_worlds_priv_extra_and_dealin(
+                self.sp, sb, w_u8, wv_u8, seed=r_seed ^ 0x517CC1B727220A95, payoff=self.payoff
+            )
+            priv_out[i] = np.asarray(inj["priv_extra_u16"], dtype=np.uint16)
+            wvalid_out[i] = wv_u8
+            self._last_worlds[int(slots[i])] = (sb, w_u8, wv_u8, act_ids_np[i].copy())
+        return {
+            "priv_extra": priv_out,
+            "log_lik_delta": ll_out,
+            "world_valid": wvalid_out,
+        }
+
+    def rollout_shortlist(
+        self,
+        game_indices: np.ndarray,
+        shortlist_mask: np.ndarray,
+        k_worlds: int,
+        rollout_depth: int,
+        **kwargs: Any,
+    ) -> dict[str, np.ndarray]:
+        del kwargs
+        import jax
+
+        slots = np.asarray(game_indices, dtype=np.int32).reshape(-1)
+        sl_m = np.asarray(shortlist_mask, dtype=np.bool_)
+        g_cnt = int(slots.size)
+        m_sh = max(1, int(np.max(np.sum(sl_m, axis=-1)))) if g_cnt > 0 else 1
+        u_leaf = np.zeros((g_cnt, k_worlds, 32), dtype=np.float32)
+        if g_cnt == 0 or rollout_depth <= 0:
+            return {"u_leaf": u_leaf}
+
+        s2_cap = self.s2_cap
+        g_wave = max(1, s2_cap // max(1, k_worlds * m_sh))
+        base_s = (self.seed ^ (self._call_seq * 0x517CC1B727220A95)) & ((1 << 64) - 1)
+        for off in range(0, g_cnt, g_wave):
+            sub_idx = np.arange(off, min(g_cnt, off + g_wave), dtype=np.int32)
+            gs = int(sub_idx.size)
+            cands = np.full((gs, m_sh), -1, dtype=np.int32)
+            cand_slots = np.zeros((gs, m_sh), dtype=np.int32)
+            sb_list: list[bytes] = []
+            w_sub = np.zeros((gs, k_worlds, 4, 37), dtype=np.uint8)
+            wv_sub = np.zeros((gs, k_worlds), dtype=np.uint8)
+            for li, gi in enumerate(sub_idx):
+                sb, w_u8, wv_u8, aids = self._last_worlds[int(slots[gi])]
+                sb_list.append(sb)
+                w_sub[li] = w_u8
+                wv_sub[li] = wv_u8
+                picks = np.flatnonzero(sl_m[gi])[:m_sh]
+                for si, pk in enumerate(picks):
+                    cand_slots[li, si] = int(pk)
+                    cands[li, si] = int(aids[int(pk)])
+            self.sp.load_stage2_wave(
+                0,
+                sb_list,
+                w_sub,
+                cands,
+                world_valid=wv_sub,
+                wave_seed=(base_s + off * 1315423911) & ((1 << 64) - 1),
+                payoff=self.payoff,
+            )
+            n_lanes = gs * m_sh * k_worlds
+            for _ in range(rollout_depth):
+                sv = self.sp.get_slot_views(0)
+                if int(sv["n_active"]) == 0:
+                    break
+                acts_full = np.asarray(
+                    jax.device_get(
+                        self.stage2_actor_fn(
+                            self.actor_params,
+                            jax.device_put(np.asarray(sv["tok_pub_u16"][:s2_cap]), self.sharding),
+                            jax.device_put(np.asarray(sv["events_u32"][:s2_cap]), self.sharding),
+                            jax.device_put(
+                                np.asarray(sv["event_lens"][:s2_cap], dtype=np.int32), self.sharding
+                            ),
+                            jax.device_put(np.asarray(sv["desc_bk"][:s2_cap]), self.sharding),
+                            jax.device_put(
+                                np.maximum(
+                                    np.asarray(sv["legal_counts"][:s2_cap], dtype=np.int32), 1
+                                ),
+                                self.sharding,
+                            ),
+                        )
+                    ),
+                    dtype=np.int32,
+                )
+                self.sp.step_wave(
+                    0, acts_full[:n_lanes], actions_are_cand_idx=True, payoff=self.payoff
+                )
+            self.sp.encode_open_leaves_priv(0)
+            sv_f = self.sp.get_slot_views(0)
+            leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
+            open_f = np.asarray(sv_f["active"][:n_lanes]) > 0
+            if bool(np.any(open_f)):
+                boot_full = np.asarray(
+                    jax.device_get(
+                        self.stage2_boot_fn(
+                            self.privq_boot_params,
+                            jax.device_put(np.asarray(sv_f["tok_pub_u16"][:s2_cap]), self.sharding),
+                            jax.device_put(
+                                np.asarray(sv_f["priv_extra_u16"][:s2_cap]), self.sharding
+                            ),
+                            jax.device_put(np.asarray(sv_f["events_u32"][:s2_cap]), self.sharding),
+                            jax.device_put(
+                                np.asarray(sv_f["event_lens"][:s2_cap], dtype=np.int32),
+                                self.sharding,
+                            ),
+                            jax.device_put(
+                                np.asarray(sv_f["root_seat"][:s2_cap], dtype=np.int32),
+                                self.sharding,
+                            ),
+                        )
+                    ),
+                    dtype=np.float32,
+                )
+                leaf_u = np.where(open_f, boot_full[:n_lanes], leaf_u)
+            for li, gi in enumerate(sub_idx):
+                for si in range(m_sh):
+                    if cands[li, si] < 0:
+                        continue
+                    pk = int(cand_slots[li, si])
+                    for kw in range(k_worlds):
+                        lane = (li * m_sh + si) * k_worlds + kw
+                        if lane < n_lanes:
+                            u_leaf[gi, kw, pk] = leaf_u[lane]
+        return {"u_leaf": u_leaf}
+
+
 def evaluate_search_tpu(
     cfg: SearchEvalConfig,
     *,
@@ -462,15 +648,30 @@ def evaluate_search_tpu(
 ) -> dict[str, Any]:
     """Run canonical TPU search evaluation and emit ClearML-compatible JSON with P1-25 fields."""
     cfg.validate()
-    from hydra3_tpu.ext.eval_ext_tpu import ExtEvalConfig, atomic_write_json, evaluate_ext_tpu
+    import jax
+    import jax.numpy as jnp
+    from hydra3_tpu.config import V72ModelConfig, detect_tpu_kernel_config, payoff_vector
+    from hydra3_tpu.eval_tpu import eval_infer_params_to_dict, pack_eval_infer_params
+    from hydra3_tpu.ext.eval_ext_tpu import (
+        ExtEvalConfig,
+        atomic_write_json,
+        create_ext_eval_pool,
+        evaluate_ext_tpu,
+    )
+    from hydra3_tpu.kernels.dispatch import make_kernel_ops
+    from hydra3_tpu.model import forward_model
+    from hydra3_tpu.safetensors_io import load_safetensors_params
+    from hydra3_tpu.search_opd_tpu import make_stage1_privq_broadcast_fn
+    from hydra3_tpu.trainer import boot_val_infer_params_to_dict, pack_boot_val_infer_params
+    from jax import lax
 
+    ext_kw = {
+        f.name: getattr(cfg, f.name)
+        for f in fields(ExtEvalConfig)
+        if hasattr(cfg, f.name) and f.name not in ("opp_type", "json_out")
+    }
+    ext_cfg = ExtEvalConfig(opp_type=cfg.ext_opp_type(), json_out="", **ext_kw)
     if cfg.search_mode == "0ply":
-        ext_kw = {
-            f.name: getattr(cfg, f.name)
-            for f in fields(ExtEvalConfig)
-            if hasattr(cfg, f.name) and f.name not in ("opp_type", "json_out")
-        }
-        ext_cfg = ExtEvalConfig(opp_type=cfg.ext_opp_type(), json_out="", **ext_kw)
         summary = attach_search_telemetry(
             evaluate_ext_tpu(ext_cfg, pool=eval_pool), cfg, SearchTelemetryAccumulator()
         )
@@ -478,19 +679,179 @@ def evaluate_search_tpu(
             atomic_write_json(cfg.json_out, summary)
         return summary
 
-    if search_pool is None:
-        try:
-            import _mahcu_tpu_ext as mext  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError(
-                "Requires compiled `_mahcu_tpu_ext` or injected `search_pool`."
-            ) from exc
-        if getattr(mext, "MahCuTpuSearchPool", None) is None:
-            raise RuntimeError("`_mahcu_tpu_ext.MahCuTpuSearchPool` missing in this build.")
-    raise RuntimeError(
-        "Full ping-pong `stage1_privq` / `design_c_2stage` requires native C++ "
-        "`MahCuTpuSearchPool`; use `DesignCSearchCoordinator.select_actions` for batched waves."
+    dev = jax.devices()[0]
+    sh = jax.sharding.SingleDeviceSharding(dev)
+    is_cpu = dev.platform == "cpu"
+    kcfg = detect_tpu_kernel_config("xla" if is_cpu else cfg.kernel_backend)  # type: ignore[arg-type]
+    _, rkops = make_kernel_ops("xla" if is_cpu else kcfg.backend)
+
+    hero_cfg = V72ModelConfig.from_preset(cfg.cand_arch, is_priv_qcritic=False)
+    privq_cfg = V72ModelConfig.from_preset(cfg.resolved_privq_arch(), is_priv_qcritic=True)
+    hero_p = jax.device_put(load_safetensors_params(cfg.cand_ckpt, hero_cfg, strict=True), sh)
+    privq_p = jax.device_put(load_safetensors_params(cfg.privq_ckpt, privq_cfg, strict=True), sh)
+    hero_inf = pack_eval_infer_params(hero_p, hero_cfg, None)
+    privq_inf = pack_eval_infer_params(privq_p, privq_cfg, None)
+    privq_boot = pack_boot_val_infer_params(privq_p, privq_cfg, None)
+    u4_np = np.asarray(payoff_vector(cfg.utility_mode, cfg.uma_lambda), dtype=np.float32)
+    u4_d = jax.device_put(jnp.asarray(u4_np, dtype=jnp.float32), sh)
+
+    @jax.jit
+    def _hero_fwd_jit(
+        h_inf: Any, tok_u16: jax.Array, ev: jax.Array, el: jax.Array, db: jax.Array, lc: jax.Array
+    ) -> dict[str, jax.Array]:
+        out = forward_model(
+            eval_infer_params_to_dict(h_inf),
+            hero_cfg,
+            lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+            events_u32=ev,
+            event_lens=el,
+            desc_bk=db,
+            legal_counts=lc,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=rkops,
+        )
+        assert out.action_logits is not None
+        return {"action_logits": out.action_logits.astype(jnp.float32)}
+
+    @jax.jit
+    def _s2_actor_jit(
+        h_inf: Any, tok_u16: jax.Array, ev: jax.Array, el: jax.Array, db: jax.Array, lc: jax.Array
+    ) -> jax.Array:
+        out = forward_model(
+            eval_infer_params_to_dict(h_inf),
+            hero_cfg,
+            lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+            events_u32=ev,
+            event_lens=el,
+            desc_bk=db,
+            legal_counts=lc,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=rkops,
+        )
+        assert out.action_logits is not None
+        valid = jnp.arange(32, dtype=jnp.int32)[None, :] < lc[:, None]
+        return jnp.argmax(
+            jnp.where(valid, out.action_logits.astype(jnp.float32), -1.0e30), axis=-1
+        ).astype(jnp.int32)
+
+    @jax.jit
+    def _s2_boot_jit(
+        qb_inf: Any,
+        tok_u16: jax.Array,
+        priv_u16: jax.Array,
+        ev: jax.Array,
+        el: jax.Array,
+        seat: jax.Array,
+    ) -> jax.Array:
+        out = forward_model(
+            boot_val_infer_params_to_dict(qb_inf),
+            privq_cfg,
+            lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+            tokens_priv_extra_bf16=lax.bitcast_convert_type(priv_u16, jnp.bfloat16),
+            events_u32=ev,
+            event_lens=el,
+            skip_belief_heads=True,
+            kernel_ops=rkops,
+        )
+        assert out.rank4_logits is not None
+        rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
+        idx = jnp.arange(seat.shape[0], dtype=jnp.int32)
+        return jnp.einsum("nr,r->n", rp[idx, seat & 3], u4_d)
+
+    def _actor_fwd_wrapper(
+        tok: np.ndarray, ev: np.ndarray, el: np.ndarray, db: np.ndarray, lc: np.ndarray
+    ) -> dict[str, Any]:
+        return _hero_fwd_jit(
+            hero_inf,
+            jax.device_put(tok, sh),
+            jax.device_put(ev, sh),
+            jax.device_put(el, sh),
+            jax.device_put(db, sh),
+            jax.device_put(lc, sh),
+        )
+
+    stage1_fn = make_stage1_privq_broadcast_fn(
+        privq_cfg, num_worlds=int(cfg.k_worlds), kernel_ops=rkops, u4=u4_d
     )
+    pool_obj = eval_pool if eval_pool is not None else create_ext_eval_pool(ext_cfg, is_cpu=is_cpu)
+    adapter: Any = search_pool
+    if adapter is None:
+        import _mahcu_tpu_ext as mext  # type: ignore[import-not-found]
+
+        if getattr(mext, "BeliefSearchPool", None) is None:
+            raise RuntimeError("`_mahcu_tpu_ext.BeliefSearchPool` missing in this build.")
+        s2_cap = (
+            int(cfg.wave_size)
+            if (not is_cpu)
+            else min(int(cfg.wave_size), max(16, int(cfg.k_worlds) * int(cfg.shortlist_m)))
+        )
+        n_thr = (
+            int(cfg.num_threads)
+            if int(cfg.num_threads) > 0
+            else max(4, min(32, os.cpu_count() or 8))
+        )
+        sp_cpp = mext.BeliefSearchPool(
+            cfg.tables_dir, batch_size=max(512, s2_cap), num_threads=n_thr
+        )
+        if cfg.vgrp_ckpt and hasattr(sp_cpp, "load_vgrp"):
+            sp_cpp.load_vgrp(cfg.vgrp_ckpt)
+        adapter = NativeBeliefSearchAdapter(
+            mext,
+            pool_obj,
+            sp_cpp,
+            stage2_actor_fn=_s2_actor_jit,
+            stage2_boot_fn=_s2_boot_jit,
+            actor_params=hero_inf,
+            privq_boot_params=privq_boot,
+            payoff=u4_np,
+            sharding=sh,
+            s2_cap=s2_cap,
+            seed=int(cfg.seed),
+        )
+
+    coord = DesignCSearchCoordinator(
+        cfg,
+        actor_forward_fn=_actor_fwd_wrapper,
+        stage1_privq_fn=stage1_fn,
+        privq_params=privq_inf,
+        search_pool=adapter,
+    )
+
+    def _hero_selector(cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
+        n_hero = int(prep.get("n_hero", 0))
+        if isinstance(adapter, NativeBeliefSearchAdapter):
+            adapter.active_cohort = int(cohort_idx)
+        lc_hero = np.array(prep["hero_legal_counts"], dtype=np.int32, copy=True)
+        if n_hero < lc_hero.shape[0]:
+            lc_hero[n_hero:] = 0
+        chosen = coord.select_actions(
+            np.asarray(prep["hero_tok_pad128_u16"]),
+            np.asarray(prep["hero_events_u32"]),
+            np.asarray(prep["hero_event_lens"], dtype=np.int32),
+            np.asarray(prep["hero_desc_bk"]),
+            lc_hero,
+            game_indices=np.arange(int(lc_hero.shape[0]), dtype=np.int32),
+        )
+        return np.asarray(chosen[:n_hero], dtype=np.int32)
+
+    summary = attach_search_telemetry(
+        evaluate_ext_tpu(
+            ext_cfg,
+            pool=pool_obj,
+            device=dev,
+            hero_params_override=hero_p,
+            hero_action_selector=_hero_selector,
+        ),
+        cfg,
+        coord.telemetry,
+    )
+    if cfg.json_out:
+        atomic_write_json(cfg.json_out, summary)
+    return summary
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

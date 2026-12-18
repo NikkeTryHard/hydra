@@ -931,6 +931,12 @@ def actor_minibatch_loss(
     is_on_policy_ep0: bool | jax.Array = True,
     v_state: jax.Array | None = None,  # optional [B] f32 action-independent PrivQ ValueHead for c*
     skip_actor_value_head: bool = True,  # skip dead unread Actor ValueHead when PrivQCritic is active
+    opd_sigma_star: jax.Array | None = None,  # optional [B, 32] f32 Phase-4C purified search target
+    opd_hard_mask: jax.Array | None = None,  # optional [B] bool strictly public VoI hard-turn mask
+    opd_surp_w: jax.Array | None = None,  # optional [B] f32 KataGo surprise weight w_surp
+    opd_delta_jensen: jax.Array | None = None,  # optional [B] f32 Theorem-G4 Jensen gap telemetry
+    opd_gamma_purif: jax.Array
+    | None = None,  # optional [B] f32 Obscuro purification gamma telemetry
     kernel_ops: dict | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Exact single-tick Actor Coupled-Clipping DR/VRPO + Forward-KL EMAgnet + Aux loss."""
@@ -999,6 +1005,9 @@ def actor_minibatch_loss(
         ]
         | None
     ) = None
+    logits_bk: jax.Array | None = None
+    valid_bk: jax.Array | None = None
+    old_lp_bk: jax.Array | None = None
 
     if use_dense_bk:
         # Zero-segment_sum dense [B, 32] actor loss (eliminates 11 VPU scatter reductions!)
@@ -1281,8 +1290,77 @@ def actor_minibatch_loss(
 
     n_act = jnp.maximum(jnp.sum(active_b.astype(jnp.float32)), 1.0)
     n_hero = jnp.maximum(jnp.sum(hero_f), jnp.float32(1.0))
-    w_pg: jax.Array | None = None
-    if want_spread_mask:
+    use_opd = (opd_sigma_star is not None) and (float(rl_cfg.opd_lambda) > 0.0)
+    opd_aux_extra: dict[str, jax.Array] = {}
+    l_opd = jnp.float32(0.0)
+    if use_opd:
+        if not use_dense_bk:
+            raise ValueError("Phase-4C online OPD requires dense [B, 32] action_logits (desc_bk)")
+        from .search_opd_tpu import opd_skew_kl_per_row
+
+        assert (
+            opd_sigma_star is not None
+            and logits_bk is not None
+            and valid_bk is not None
+            and old_lp_bk is not None
+        )
+        opd_per_row, opd_srkl_row, opd_skl_row, opd_row_ok, opd_act_t1, opd_tgt_t1 = (
+            opd_skew_kl_per_row(
+                logits_bk,
+                opd_sigma_star,
+                legal_counts,
+                alpha=rl_cfg.opd_skew_alpha,
+                srkl_weight=rl_cfg.opd_srkl_weight,
+                skl_weight=rl_cfg.opd_skl_weight,
+                clip_log_ratio=3.0,
+            )
+        )
+        hard_raw = (
+            opd_hard_mask.astype(jnp.bool_)
+            if opd_hard_mask is not None
+            else jnp.ones((B,), dtype=jnp.bool_)
+        )
+        opd_hard_b = active_b & hard_raw & opd_row_ok
+        opd_hard_f = opd_hard_b.astype(jnp.float32)
+        opd_lam = jnp.float32(min(max(float(rl_cfg.opd_lambda), 0.0), 1.0))
+        surp_b = (
+            lax.stop_gradient(jnp.maximum(opd_surp_w.astype(jnp.float32), 0.0))
+            if opd_surp_w is not None
+            else jnp.ones((B,), dtype=jnp.float32)
+        )
+        pg_opd_scale = jnp.where(active_b, jnp.float32(1.0) - opd_lam * opd_hard_f, 0.0)
+        l_pg = jnp.sum(pg_opd_scale * pg_per_b) / n_hero
+        adv_spread_keep_frac = jnp.float32(1.0)
+        opd_row_w = jnp.where(opd_hard_b, opd_lam * surp_b, 0.0)
+        l_opd = jnp.sum(opd_row_w * opd_per_row) / n_hero
+
+        n_opd_w = jnp.sum(opd_row_w)
+        inv_opd_w = jnp.where(n_opd_w > 0.0, 1.0 / jnp.maximum(n_opd_w, 1.0e-30), 0.0)
+        pri_t1 = jnp.argmax(jnp.where(valid_bk, old_lp_bk, -1.0e30), axis=-1).astype(jnp.int32)
+        opd_aux_extra = {
+            "loss_opd": l_opd,
+            "opd_kl_rev": jnp.sum(opd_row_w * opd_srkl_row) * inv_opd_w,
+            "opd_kl_fwd": jnp.sum(opd_row_w * opd_skl_row) * inv_opd_w,
+            "opd_top1_overlap": jnp.sum(opd_row_w * (opd_act_t1 == opd_tgt_t1).astype(jnp.float32))
+            * inv_opd_w,
+            "opd_override_rate": jnp.sum(opd_row_w * (pri_t1 != opd_tgt_t1).astype(jnp.float32))
+            * inv_opd_w,
+            "opd_hard_frac": jnp.sum(opd_hard_f) / n_act,
+            "opd_jensen_gap": (
+                jnp.sum(opd_row_w * lax.stop_gradient(opd_delta_jensen.astype(jnp.float32)))
+                * inv_opd_w
+                if opd_delta_jensen is not None
+                else jnp.float32(0.0)
+            ),
+            "opd_purif_gamma": (
+                jnp.sum(opd_row_w * lax.stop_gradient(opd_gamma_purif.astype(jnp.float32)))
+                * inv_opd_w
+                if opd_gamma_purif is not None
+                else jnp.float32(1.0)
+            ),
+        }
+        w_pg: jax.Array | None = None
+    elif want_spread_mask:
         assert s_spread is not None
         thr_f = jnp.maximum(
             lax.stop_gradient(jnp.asarray(adv_spread_thr, dtype=jnp.float32)),
@@ -1299,6 +1377,7 @@ def actor_minibatch_loss(
             jnp.sum(jnp.where(active_b, keep_pg.astype(jnp.float32), 0.0)) / n_act
         )
     else:
+        w_pg = None
         l_pg = jnp.sum(jnp.where(active_b, pg_per_b, 0.0)) / n_hero
         adv_spread_keep_frac = jnp.float32(1.0)
 
@@ -1332,6 +1411,7 @@ def actor_minibatch_loss(
 
     total_loss = (
         l_pg
+        + (l_opd if use_opd else 0.0)
         + l_reg
         + (0.0 if skip_vh else rl_cfg.rank4_weight * l_rk4 + rl_cfg.hlgauss_weight * l_hlg)
         + rl_cfg.b1_weight * l_b1
@@ -1371,6 +1451,7 @@ def actor_minibatch_loss(
     aux = {
         "loss_total": total_loss,
         "loss_pg": l_pg,
+        **opd_aux_extra,
         "loss_rk4": l_rk4,
         "loss_hlg": l_hlg,
         "loss_b1": l_b1,

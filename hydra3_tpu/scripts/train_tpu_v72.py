@@ -1045,6 +1045,25 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--adv-spread-filter-q", type=float, default=0.0)
     p.add_argument("--adv-spread-filter-floor", type=float, default=0.0)
     p.add_argument("--adv-spread-min", type=float, default=0.0)
+    # Phase 4C Online K=1 On-Policy Distillation (OPD) — 0 overhead when --opd-mode off
+    p.add_argument(
+        "--opd-mode",
+        default="off",
+        choices=("off", "1ply", "hybrid_4ply"),
+        help="Phase-4C online K=1 OPD mode (off | 1ply | hybrid_4ply)",
+    )
+    p.add_argument("--opd-lambda", type=float, default=0.70)
+    p.add_argument("--opd-tau", type=float, default=0.10)
+    p.add_argument("--opd-beta-eq", type=float, default=0.02)
+    p.add_argument("--opd-c-q", type=float, default=0.45)
+    p.add_argument("--opd-hard-margin-thr", type=float, default=1.40)
+    p.add_argument("--opd-k-worlds", type=int, default=32)
+    p.add_argument("--opd-shortlist-m", type=int, default=4)
+    p.add_argument("--opd-rollout-depth", type=int, default=4)
+    p.add_argument("--opd-purif-z0", type=float, default=1.25)
+    p.add_argument("--opd-max-roots", type=int, default=256)
+    p.add_argument("--opd-defensive-anchor-frac", type=float, default=0.15)
+    p.add_argument("--bnet-ckpt", default="", help="Optional B-Net v7.3 checkpoint for hybrid_4ply")
     p.add_argument("--xprof-dir", default="", help="Optional JAX XProf trace output directory")
     p.add_argument("--xprof-start-gen", type=int, default=22)
     p.add_argument("--xprof-end-gen", type=int, default=24)
@@ -1629,6 +1648,19 @@ def main() -> None:
         aivat_ridge=args.aivat_ridge,
         aivat_ema_beta=args.aivat_ema_beta,
         fork_per_seat_draw_queues=args.fork_per_seat_draw_queues,
+        opd_mode=str(args.opd_mode),
+        opd_lambda=float(args.opd_lambda),
+        opd_tau=float(args.opd_tau),
+        opd_beta_eq=float(args.opd_beta_eq),
+        opd_c_q=float(args.opd_c_q),
+        opd_hard_margin_thr=float(args.opd_hard_margin_thr),
+        opd_k_worlds=int(args.opd_k_worlds),
+        opd_shortlist_m=int(args.opd_shortlist_m),
+        opd_rollout_depth=int(args.opd_rollout_depth),
+        opd_purif_z0=float(args.opd_purif_z0),
+        opd_max_roots=int(args.opd_max_roots),
+        opd_defensive_anchor_frac=float(args.opd_defensive_anchor_frac),
+        bnet_ckpt=str(args.bnet_ckpt),
     )
     resolved_opt = resolve_opt_mode(rl_cfg)
     print(
@@ -1874,6 +1906,7 @@ def main() -> None:
         rollout_kernel_ops=ro_ops,
         device=dev,
         seed=pool_seed,
+        tables_dir=args.tables_dir,
     )
     if ap_eval_ema is not None:
         trainer.set_eval_actor(ap_eval_ema)

@@ -413,7 +413,31 @@ class V72RlConfig:
     aivat_max_abs_w: float = 4.0  # Exact CUDA v72_solve_vr2_ridge_corr weight clamp
     fork_per_seat_draw_queues: bool = True  # Call-resilient per-seat draw queues on CRN forks
 
+    # Phase 4C Online K=1 On-Policy Distillation (OPD) — 0 overhead when opd_mode == "off"
+    opd_mode: str = "off"  # "off", "1ply", or "hybrid_4ply"
+    opd_lambda: float = 0.70  # Hard-turn blend: (1-lam)*DR-PPO + lam*w_surp*(0.85 SRKL + 0.15 SKL)
+    opd_tau: float = 0.10  # Dual-KL God Equation tau_opd
+    opd_beta_eq: float = 0.02  # Dual-KL equilibrium anchor beta_eq
+    opd_c_q: float = 0.45  # Dual-KL God Equation c_q multiplier
+    opd_hard_margin_thr: float = 1.40  # Strictly public VoI top-2 logit margin threshold
+    opd_k_worlds: int = 32  # Belief-sampled worlds per hard root in hybrid_4ply
+    opd_shortlist_m: int = 4  # Stage-2 shortlist width in hybrid_4ply
+    opd_rollout_depth: int = 4  # Stage-2 paired-CRN rollout depth in hybrid_4ply
+    opd_purif_z0: float = 1.25  # Obscuro soft margin purification welch_z0
+    opd_max_roots: int = 256  # Hard-root cap per generation in hybrid_4ply
+    opd_defensive_anchor_frac: float = 0.15  # Minimum defensive anchor fraction during OPD
+    opd_srkl_weight: float = 0.85  # Skew Reverse KL weight
+    opd_skl_weight: float = 0.15  # Skew Forward KL weight
+    opd_skew_alpha: float = 0.10  # Skew KL mixture alpha
+    bnet_ckpt: str = ""  # Optional B-Net v7.3 checkpoint path for hybrid_4ply
+
     def __post_init__(self) -> None:
+        opd_m = str(self.opd_mode).strip().lower()
+        if opd_m not in ("off", "1ply", "hybrid_4ply"):
+            raise ValueError(
+                f"Unsupported opd_mode={self.opd_mode!r}; expected off|1ply|hybrid_4ply"
+            )
+        object.__setattr__(self, "opd_mode", opd_m)
         mode = str(self.opt_mode).strip().lower()
         if mode == "clean_adamw":
             object.__setattr__(self, "opt_mode", "adamw")

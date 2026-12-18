@@ -440,7 +440,9 @@ def compute_purified_search_target(
     j_exc = jnp.maximum(0.0, jnp.maximum(delta_jensen, 0.0) - jensen_thresh)
     j_pen = jnp.exp(-j_exc / max(jensen_scale, 1.0e-6))
     z2 = jnp.maximum(z_crn, 0.0) ** 2
-    gamma_purif = valid_ok * ess_ok * j_pen * (z2 / (z2 + welch_z0 * welch_z0))
+    z0_f = float(welch_z0)
+    z_gate = jnp.ones_like(z2) if z0_f <= 0.0 else (z2 / (z2 + z0_f * z0_f))
+    gamma_purif = valid_ok * ess_ok * j_pen * z_gate
 
     # 5. Dual-KL God Equation sigma* (floor -60 keeps sigma* > 0 on all act_ok) + KataGo w_surp
     q_center = q_completed - jnp.sum(pi * q_completed, axis=-1, keepdims=True)
@@ -481,24 +483,20 @@ def compute_purified_search_target(
     )
 
 
-def opd_skew_kl_loss(
+def opd_skew_kl_per_row(
     actor_logits: jax.Array,
     sigma_star: jax.Array,
     legal_counts: jax.Array,
-    sample_weights: jax.Array | None = None,
     *,
     alpha: float = 0.10,
     srkl_weight: float = 0.85,
     skl_weight: float = 0.15,
     clip_log_ratio: float = 3.0,
-    prior_logits: jax.Array | None = None,
-    delta_jensen: jax.Array | None = None,
-    gamma_purif: jax.Array | None = None,
-) -> tuple[jax.Array, dict[str, jax.Array]]:
-    """Full-support 32-action analytical `0.85 SRKL(0.10) + 0.15 SKL(0.10)` OPD loss.
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Per-row analytical `srkl_w * SRKL(alpha) + skl_w * SKL(alpha)` for `[B, K]` dense logits.
 
-    Applies Reopold `clip(log_ratio, -3.0, +3.0)`, stops gradient on `sigma_star`, and stays
-    100% NaN-safe on padded invalid slots via finite `-1e30` masked logits.
+    Returns `(per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1)` with `stop_gradient(sigma_star)`
+    and 100% NaN-safe finite masking on padded invalid action slots.
     """
     lc = legal_counts.astype(jnp.int32)
     valid = _valid_mask(lc, actor_logits.shape[-1])
@@ -526,6 +524,42 @@ def opd_skew_kl_loss(
     skl_row = jnp.sum(jnp.where(p_pos, p * jnp.clip(log_p_s - log_mf_s, -c_lim, c_lim), 0.0), -1)
     per_row = jnp.float32(srkl_weight) * srkl_row + jnp.float32(skl_weight) * skl_row
 
+    act_t1 = jnp.argmax(masked_lg, axis=-1).astype(jnp.int32)
+    tgt_t1 = jnp.argmax(jnp.where(valid, p, -1.0), axis=-1).astype(jnp.int32)
+    return per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1
+
+
+def opd_skew_kl_loss(
+    actor_logits: jax.Array,
+    sigma_star: jax.Array,
+    legal_counts: jax.Array,
+    sample_weights: jax.Array | None = None,
+    *,
+    alpha: float = 0.10,
+    srkl_weight: float = 0.85,
+    skl_weight: float = 0.15,
+    clip_log_ratio: float = 3.0,
+    prior_logits: jax.Array | None = None,
+    delta_jensen: jax.Array | None = None,
+    gamma_purif: jax.Array | None = None,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Full-support 32-action analytical `0.85 SRKL(0.10) + 0.15 SKL(0.10)` OPD loss.
+
+    Applies Reopold `clip(log_ratio, -3.0, +3.0)`, stops gradient on `sigma_star`, and stays
+    100% NaN-safe on padded invalid slots via finite `-1e30` masked logits.
+    """
+    lc = legal_counts.astype(jnp.int32)
+    valid = _valid_mask(lc, actor_logits.shape[-1])
+    per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1 = opd_skew_kl_per_row(
+        actor_logits,
+        sigma_star,
+        lc,
+        alpha=alpha,
+        srkl_weight=srkl_weight,
+        skl_weight=skl_weight,
+        clip_log_ratio=clip_log_ratio,
+    )
+
     w = (
         row_ok.astype(jnp.float32)
         if sample_weights is None
@@ -535,8 +569,6 @@ def opd_skew_kl_loss(
     inv_w = jnp.where(w_sum > 0.0, 1.0 / jnp.maximum(w_sum, 1.0e-30), 0.0)
     loss = jnp.sum(w * per_row) * inv_w
 
-    act_t1 = jnp.argmax(masked_lg, axis=-1).astype(jnp.int32)
-    tgt_t1 = jnp.argmax(jnp.where(valid, p, -1.0), axis=-1).astype(jnp.int32)
     if prior_logits is None:
         pri_t1 = act_t1
     else:

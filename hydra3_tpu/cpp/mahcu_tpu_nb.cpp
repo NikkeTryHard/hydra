@@ -1955,6 +1955,50 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             },
             nb::arg("cohort")
         )
+        .def(
+            "get_hero_state_bytes_and_actions",
+            [](const ExtEvalPool& self,
+               int cohort,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   hero_slots) {
+                const ExtCohort& coh = self.cohort(cohort);
+                const int g_cnt = static_cast<int>(hero_slots.shape(0));
+                const int n_hero = static_cast<int>(coh.hero_nn_lanes.size());
+                nb::list sb_list;
+                std::vector<std::int32_t> act_out(
+                    static_cast<std::size_t>(std::max(1, g_cnt)) * 32U,
+                    -1
+                );
+                for (int i = 0; i < g_cnt; ++i) {
+                    const int hs = hero_slots.data()[i];
+                    if (hs < 0 || hs >= n_hero) {
+                        throw std::out_of_range(
+                            "get_hero_state_bytes_and_actions: hero_slot out of range"
+                        );
+                    }
+                    const int lane = coh.hero_nn_lanes[static_cast<std::size_t>(hs)];
+                    const mahcu::State& st = coh.states[static_cast<std::size_t>(lane)];
+                    sb_list.append(
+                        nb::bytes(reinterpret_cast<const char*>(&st), sizeof(mahcu::State))
+                    );
+                    const std::size_t src_off = static_cast<std::size_t>(hs) * 32U;
+                    if (src_off + 32U <= coh.hero_cand_actions.size()) {
+                        std::memcpy(
+                            act_out.data() + static_cast<std::size_t>(i) * 32U,
+                            coh.hero_cand_actions.data() + src_off,
+                            32U * sizeof(std::int32_t)
+                        );
+                    }
+                }
+                const auto gu = static_cast<std::size_t>(g_cnt);
+                return nb::make_tuple(
+                    std::move(sb_list),
+                    copy_ptr_nd(act_out.data(), gu * 32U, {gu, 32U})
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("hero_slots")
+        )
         .def_prop_ro("batch_per_cohort", &ExtEvalPool::batch_per_cohort)
         .def_prop_ro("num_cohorts", &ExtEvalPool::num_cohorts)
         .def_prop_ro("num_threads", &ExtEvalPool::num_threads)
