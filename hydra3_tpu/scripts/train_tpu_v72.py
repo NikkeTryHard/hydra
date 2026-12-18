@@ -678,11 +678,14 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="Fixed physical advantage divisor (e.g. 0.24; 0 => off)",
     )
-    p.add_argument("--alpha-q-start", type=float, default=0.5)
+    p.add_argument("--alpha-q-start", type=float, default=0.0)
     p.add_argument("--alpha-q-end", type=float, default=1.0)
     p.add_argument("--alpha-q-warmup-gens", type=int, default=40)
     p.add_argument("--gae-lambda", type=float, default=0.98)
     p.add_argument("--utility-mode", default="arena", choices=("arena", "tenhou", "mean_rank"))
+    p.add_argument("--lambda-4th", type=float, default=8.5)
+    p.add_argument("--score-shaping-weight", type=float, default=0.0)
+    p.add_argument("--critic-muon-wd", type=float, default=-1.0)
     # Optimizer & Regularization (Clean Pure Zero-RL v7.2-Clean)
     p.add_argument(
         "--opt-mode",
@@ -1357,6 +1360,8 @@ def main() -> None:
         horizon=args.horizon,
         tc_mult=16,
         utility_mode=args.utility_mode,
+        lambda_4th=float(args.lambda_4th),
+        score_shaping_weight=float(args.score_shaping_weight),
         ppo_epochs=args.ppo_epochs,
         critic_epochs=args.critic_epochs,
         num_minibatches=args.num_minibatches,
@@ -1400,6 +1405,7 @@ def main() -> None:
         actor_anchor_wd=eff_actor_anchor_wd,
         region_b_wd=args.adam_wd,
         critic_wd=args.critic_wd,
+        critic_muon_wd=float(args.critic_muon_wd),
         critic_replay_gens=args.critic_replay_gens,
         critic_replay_passes=args.critic_replay_passes,
         frozen_league_frac=args.frozen_league_frac,
@@ -1514,6 +1520,14 @@ def main() -> None:
     if args.eval_ref_ckpt:
         # Explicit --eval-ref-ckpt is strictly for evaluation and excluded from league_pool.
         eval_ref_src_p = Path(args.eval_ref_ckpt)
+        if args.resume_dir:
+            same_ref = (
+                resumed_eval_ref_path is not None
+                and resumed_eval_ref_path.is_file()
+                and _sha256_file(eval_ref_src_p) == _sha256_file(resumed_eval_ref_path)
+            )
+            if not same_ref:
+                best_s1_pl120 = -1.0e9
         s1_ref_raw = load_safetensors_params(args.eval_ref_ckpt, actor_cfg, strict=True)
         if eval_ref_src_p.resolve() != eval_ref_root_path.resolve():
             _link_or_copy_atomic(eval_ref_src_p, eval_ref_root_path)
@@ -1553,7 +1567,7 @@ def main() -> None:
     if not eval_ref_label:
         if eval_ref_is_gen0_random:
             eval_ref_label = "gen0_ref_h2h"
-        elif from_scratch and (args.eval_ref_ckpt or resumed_eval_ref_path is not None):
+        elif args.eval_ref_ckpt or (from_scratch and resumed_eval_ref_path is not None):
             eval_ref_label = "champ_h2h"
         else:
             eval_ref_label = "s1_h2h"

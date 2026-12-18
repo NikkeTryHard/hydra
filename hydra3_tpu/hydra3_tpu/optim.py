@@ -511,6 +511,7 @@ def optimizer_step(
     lr: jax.Array,
     region_b_wd: float,
     rl_cfg: V72RlConfig,
+    muon_wd: float | None = None,
 ) -> tuple[ParamsDict, OptState, OptMetrics]:
     """Execute one complete Hydra3 v7.2 optimizer step (Global Clip -> MuonV72 -> SimBaV2 L2 -> Cautious-AdamW)."""
     slices_map = muon_slice_map(cfg)
@@ -648,12 +649,13 @@ def optimizer_step(
             W_b = jnp.concatenate(w_list, axis=0)
             G_b = jnp.concatenate(g_list, axis=0)
             M_b = jnp.concatenate(m_list, axis=0)
+            eff_muon_wd = float(rl_cfg.muon_wd) if muon_wd is None else float(muon_wd)
             W_out, M_out = _muon_step_slices_batch(
                 W_b,
                 G_b,
                 M_b,
                 lr_muon=lr_muon,
-                muon_wd=rl_cfg.muon_wd,
+                muon_wd=eff_muon_wd,
                 beta1=rl_cfg.muon_beta1,
                 ns_iters=rl_cfg.muon_ns_iters,
                 rms_scale=rl_cfg.muon_rms_scale,

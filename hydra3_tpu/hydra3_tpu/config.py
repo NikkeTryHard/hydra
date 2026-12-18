@@ -267,6 +267,7 @@ class V72RlConfig:
     critic_warmup_lr: float = 0.0
     muon_lr_ratio: float = 3.0
     muon_wd: float = 0.01
+    critic_muon_wd: float = -1.0  # <0 => inherit muon_wd; >=0 => PrivQ Region-A WD
     muon_beta1: float = 0.95
     muon_ns_iters: int = 5
     muon_rms_scale: float = 0.2

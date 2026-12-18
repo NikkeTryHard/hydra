@@ -3632,6 +3632,11 @@ class Hydra3TpuTrainer:
                     extra_grads,
                 )
 
+            eff_critic_muon_wd = (
+                float(rl_cfg.critic_muon_wd)
+                if float(rl_cfg.critic_muon_wd) >= 0.0
+                else float(rl_cfg.muon_wd)
+            )
             new_p, new_opt, om = optimizer_step(
                 privq_params,
                 g_acc_flat,
@@ -3640,6 +3645,7 @@ class Hydra3TpuTrainer:
                 lr=lr,
                 region_b_wd=rl_cfg.critic_wd,
                 rl_cfg=rl_cfg,
+                muon_wd=eff_critic_muon_wd,
             )
             return (
                 new_p,
@@ -4969,15 +4975,15 @@ class Hydra3TpuTrainer:
                         ),
                     )
                 )
-            else:
-                lowered_jobs.append(
-                    (
-                        "rollout_league_full",
-                        self._rollout_step_league_full_w8.lower(
-                            a_ro_sds, a_ro_sds, raw_pkt_sds, rk_sds, _sds((Bc,), jnp.bool_)
-                        ),
-                    )
+            # Always pre-compile full league fallback so multi-slot overflow never stalls mid-run (P1-NEW-07)
+            lowered_jobs.append(
+                (
+                    "rollout_league_full",
+                    self._rollout_step_league_full_w8.lower(
+                        a_ro_sds, a_ro_sds, raw_pkt_sds, rk_sds, _sds((Bc,), jnp.bool_)
+                    ),
                 )
+            )
         elif flat_rollout_selfplay_on:
             assert raw1_slices_wu is not None
             n_bf16_r1_wu = s_tail_r1_wu * 2
