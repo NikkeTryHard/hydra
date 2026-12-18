@@ -1241,6 +1241,7 @@ def actor_minibatch_loss(
         pg_per_b = -(1.0 - alpha_q) * h_dapo - alpha_q * sum_pold_hq
 
     n_act = jnp.maximum(jnp.sum(active_b.astype(jnp.float32)), 1.0)
+    n_hero = jnp.maximum(jnp.sum(hero_f), jnp.float32(1.0))
     w_pg: jax.Array | None = None
     if want_spread_mask:
         assert s_spread is not None
@@ -1253,13 +1254,13 @@ def actor_minibatch_loss(
             jnp.where(keep_pg, 1.0, float(rl_cfg.adv_spread_filter_floor)).astype(jnp.float32)
         )
         w_pg_act = jnp.where(active_b, w_pg, 0.0)
-        # P0 FIX: normalize by float(B) (matching l_reg) so PG-vs-KL ratio never blows up 2.5x-5x!
-        l_pg = jnp.sum(w_pg_act * pg_per_b) / float(B)
+        # Normalize both PG and KL by n_hero (== B in self-play) so league never inflates B1/B2 by 1/hero_frac.
+        l_pg = jnp.sum(w_pg_act * pg_per_b) / n_hero
         adv_spread_keep_frac = (
             jnp.sum(jnp.where(active_b, keep_pg.astype(jnp.float32), 0.0)) / n_act
         )
     else:
-        l_pg = jnp.sum(jnp.where(active_b, pg_per_b, 0.0)) / float(B)
+        l_pg = jnp.sum(jnp.where(active_b, pg_per_b, 0.0)) / n_hero
         adv_spread_keep_frac = jnp.float32(1.0)
 
     ku_b = rl_cfg.kl_unif_beta if kl_unif_beta is None else kl_unif_beta
@@ -1269,7 +1270,7 @@ def actor_minibatch_loss(
         + (rl_cfg.kl_ema_beta * kl_ema_b if rl_cfg.kl_ema_beta > 0.0 else 0.0)
         + rl_cfg.kl_old_beta * kl_old_b
     )
-    l_reg = jnp.sum(jnp.where(active_b, reg_per_b, 0.0)) / float(B)
+    l_reg = jnp.sum(jnp.where(active_b, reg_per_b, 0.0)) / n_hero
 
     # Auxiliary losses (hero-masked B1_CD1 + B2a/b; skip dead unread Actor ValueHead by default)
     if skip_vh:

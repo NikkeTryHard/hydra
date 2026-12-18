@@ -6425,14 +6425,26 @@ class Hydra3TpuTrainer:
         do_forks = (rl_cfg.fork_max_count > 0) and (pool.num_cohorts >= 3)
 
         # Auto parallel-compile warmup on live TPU before Gen 1 (8 workers; skipped on CPU!)
+        want_league_warm = use_league or (self._league_eff_opp_frac > 0.0)
+        use_flat_rollout_warm = use_flat_rollout_any or (want_league_warm and has_flat_rollout)
+        use_flat_raw_k_warm = use_flat_raw_k or (
+            want_league_warm
+            and has_host_part
+            and (T % K == 0)
+            and (frk_fn is not None)
+            and hasattr(pool, "stage_raw_tick")
+            and hasattr(pool, "get_raw_k_flat_u32")
+        )
         if self.auto_warmup_compile and (not self._warmed_up) and self.device.platform == "tpu":
             self.warmup_compile(
                 state,
-                league_opp=opp_list[0] if use_league else None,
+                league_opp=(
+                    opp_list[0] if use_league else (state.actor if want_league_warm else None)
+                ),
                 use_host_partition=has_host_part,
                 use_2cohort_forks=(pool.num_cohorts >= 4),
-                use_flat_rollout=use_flat_rollout_any,
-                use_flat_raw_k=use_flat_raw_k,
+                use_flat_rollout=use_flat_rollout_warm,
+                use_flat_raw_k=use_flat_raw_k_warm,
                 flat_part_slices_fn=fps_fn,
                 flat_raw_k_slices_fn=frk_fn,
             )
