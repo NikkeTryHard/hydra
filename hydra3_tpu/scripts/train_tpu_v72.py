@@ -819,6 +819,12 @@ def parse_args() -> argparse.Namespace:
         default=0.0,
         help="Per-kyoku bonus for open (fuuro) agari (0.0 => disabled; Speed-Fuuro exploiter)",
     )
+    p.add_argument(
+        "--riichi-penalty",
+        type=float,
+        default=0.0,
+        help="Zero-sum actor-only penalty per Riichi declaration (0.0 => disabled; Dama-Sniper exploiter)",
+    )
     p.add_argument("--critic-muon-wd", type=float, default=-1.0)
     # Optimizer & Regularization (Clean Pure Zero-RL v7.2-Clean)
     p.add_argument(
@@ -1022,6 +1028,11 @@ def parse_args() -> argparse.Namespace:
         "--fork-delta-p",
         action="store_true",
         help="Bet #1: 4D zero-sum delta-p CRN fork supervision",
+    )
+    p.add_argument(
+        "--fork-prism-regime-splits",
+        action="store_true",
+        help="Stage 2C PRISM 4-regime forced bifurcation splits (Call/Pass, Riichi/Dama, Kan/NoKan)",
     )
     p.add_argument("--fork-delta-p-weight", type=float, default=1.0)
     p.add_argument("--fork-delta-u-weight", type=float, default=0.5)
@@ -1574,6 +1585,7 @@ def main() -> None:
         lambda_4th=float(args.lambda_4th),
         score_shaping_weight=float(args.score_shaping_weight),
         open_win_bonus=float(args.open_win_bonus),
+        riichi_penalty=float(args.riichi_penalty),
         ppo_epochs=args.ppo_epochs,
         critic_epochs=args.critic_epochs,
         num_minibatches=args.num_minibatches,
@@ -1651,6 +1663,7 @@ def main() -> None:
         fix_qmse_jacobian=args.fix_qmse_jacobian,
         unify_trunc_head=args.unify_trunc_head,
         fork_delta_p=args.fork_delta_p,
+        fork_prism_regime_splits=bool(args.fork_prism_regime_splits),
         fork_delta_p_weight=args.fork_delta_p_weight,
         fork_delta_u_weight=args.fork_delta_u_weight,
         fork_triangle_k3=args.fork_triangle_k3,
@@ -1687,6 +1700,14 @@ def main() -> None:
     resolved_opt = resolve_opt_mode(rl_cfg)
     resolved_u4 = payoff_vector(rl_cfg.utility_mode, rl_cfg.lambda_4th)
     u4_str = "[" + ", ".join(f"{float(x):+.4f}" for x in resolved_u4) + "]"
+    extra_flags: list[str] = []
+    if rl_cfg.open_win_bonus != 0.0:
+        extra_flags.append(f"open_win_bonus={rl_cfg.open_win_bonus}")
+    if rl_cfg.riichi_penalty != 0.0:
+        extra_flags.append(f"riichi_penalty={rl_cfg.riichi_penalty}")
+    if rl_cfg.fork_prism_regime_splits:
+        extra_flags.append("fork_prism_splits=True")
+    extra_str = (" " + " ".join(extra_flags)) if extra_flags else ""
     print(
         f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "
         f"utility={rl_cfg.utility_mode}(u4={u4_str}) "
@@ -1695,7 +1716,7 @@ def main() -> None:
         f"fwd_kl={rl_cfg.kl_ema_forward} crn_group={rl_cfg.crn_group} "
         f"vgrp={rl_cfg.use_vgrp}/fk={rl_cfg.vgrp_for_forks}(r>={rl_cfg.vgrp_min_round}) "
         f"vr2={rl_cfg.aivat_in_rl}(m={rl_cfg.imag_deal_m}) psq={rl_cfg.fork_per_seat_draw_queues} "
-        f"mb={rl_cfg.num_minibatches} accum={rl_cfg.actor_accum_gens} git={git_sha}",
+        f"mb={rl_cfg.num_minibatches} accum={rl_cfg.actor_accum_gens}{extra_str} git={git_sha}",
         flush=True,
     )
 

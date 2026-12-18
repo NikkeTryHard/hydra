@@ -776,6 +776,7 @@ class StepOutcome(NamedTuple):
     kyoku_vgrp_rp_abs: jax.Array | None = None  # optional [n_steps, Bc, 4, 4] f32 (use_vgrp)
     crn_beta_lag: jax.Array | None = None  # optional [] f32 strictly lagged F_{g-1} beta in [-3, 1]
     open_win4: jax.Array | None = None  # optional [n_steps, Bc, 4] bool (open_win_bonus != 0.0)
+    riichi_decl4: jax.Array | None = None  # optional [n_steps, Bc, 4] bool (riichi_penalty != 0.0)
 
 
 class TrainState(NamedTuple):
@@ -951,6 +952,90 @@ def _extract_call_riichi_opp(v: dict[str, Any], Bc: int) -> tuple[np.ndarray, np
     if rg.size:
         riichi_opp[rg] = 1
     return call_opp, riichi_opp
+
+
+_DESC_COL_KIND: int = 1
+_DESC_COL_DECLARE_RIICHI: int = 6
+_KIND_PASS: int = 0
+_KIND_DISCARD: int = 1
+_KIND_TSUMOGIRI: int = 2
+_KIND_RIICHI_DISCARD: int = 3
+_KIND_CHI: int = 4
+_KIND_PON: int = 5
+_KIND_DAIMINKAN: int = 6
+_KIND_ANKAN: int = 7
+_KIND_KAKAN: int = 8
+
+
+def _select_prism_bifurcation_slots(
+    logits0: np.ndarray,  # [P, K] f32
+    lcs_root: np.ndarray,  # [P] i32
+    desc_bk_root: np.ndarray,  # [P, K, 16] i8
+    base_k0: np.ndarray,  # [P] i32
+    base_k1: np.ndarray,  # [P] i32
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stage 2C PRISM 4-regime forced counterfactual bifurcation slot selector.
+
+    Applies strict 4-regime priority on each fork root with `lc >= 2`:
+    1. Call vs Pass: legal CHI/PON/DAIMINKAN and legal PASS -> compare best_call vs pass_slot.
+    2. Riichi vs Dama: legal Riichi (`kind==3 | decl_rii>0`) and legal non-Riichi discard
+       (`kind in {1,2} & decl_rii==0`) -> compare best_riichi vs best_dama.
+    3. Kan vs NoKan: legal ANKAN/KAKAN and legal non-Kan -> compare best_kan vs best_non_kan.
+    4. Regular Discard: fall back cleanly to `(base_k0, base_k1)`.
+
+    Preserves `base_k0` orientation whenever `base_k0` is one of the forced pair slots, and
+    guarantees `k0_out != k1_out` on every forced root regardless of collapsed actor probabilities.
+    """
+    P = int(logits0.shape[0])
+    if P == 0:
+        return (
+            np.asarray(base_k0, dtype=np.int32).copy(),
+            np.asarray(base_k1, dtype=np.int32).copy(),
+            np.zeros((0,), dtype=np.bool_),
+        )
+    K = int(logits0.shape[1])
+    p_ar = np.arange(P, dtype=np.int32)
+    slot_k = np.arange(K, dtype=np.int32)[None, :]
+    valid_bk = slot_k < lcs_root[:, None]
+    ge2 = lcs_root >= 2
+
+    kind = desc_bk_root[:, :, _DESC_COL_KIND].astype(np.int32)
+    decl_rii = desc_bk_root[:, :, _DESC_COL_DECLARE_RIICHI].astype(np.int32)
+
+    # Regime 1 (Call vs Pass)
+    is_call = valid_bk & ((kind == _KIND_CHI) | (kind == _KIND_PON) | (kind == _KIND_DAIMINKAN))
+    is_pass = valid_bk & (kind == _KIND_PASS)
+    r1 = ge2 & np.any(is_call, axis=1) & np.any(is_pass, axis=1)
+    best_call = np.argmax(np.where(is_call, logits0, -np.inf), axis=1).astype(np.int32)
+    best_pass = np.argmax(np.where(is_pass, logits0, -np.inf), axis=1).astype(np.int32)
+
+    # Regime 2 (Riichi vs Dama)
+    is_riichi = valid_bk & ((kind == _KIND_RIICHI_DISCARD) | (decl_rii > 0))
+    is_dama = valid_bk & ((kind == _KIND_DISCARD) | (kind == _KIND_TSUMOGIRI)) & (decl_rii == 0)
+    r2 = (~r1) & ge2 & np.any(is_riichi, axis=1) & np.any(is_dama, axis=1)
+    best_riichi = np.argmax(np.where(is_riichi, logits0, -np.inf), axis=1).astype(np.int32)
+    best_dama = np.argmax(np.where(is_dama, logits0, -np.inf), axis=1).astype(np.int32)
+
+    # Regime 3 (Kan vs NoKan)
+    is_kan = valid_bk & ((kind == _KIND_ANKAN) | (kind == _KIND_KAKAN))
+    is_non_kan = valid_bk & (~is_kan)
+    r3 = (~r1) & (~r2) & ge2 & np.any(is_kan, axis=1) & np.any(is_non_kan, axis=1)
+    best_kan = np.argmax(np.where(is_kan, logits0, -np.inf), axis=1).astype(np.int32)
+    best_non_kan = np.argmax(np.where(is_non_kan, logits0, -np.inf), axis=1).astype(np.int32)
+
+    forced = r1 | r2 | r3
+    p_a = np.where(r1, best_call, np.where(r2, best_riichi, best_kan))
+    p_b = np.where(r1, best_pass, np.where(r2, best_dama, best_non_kan))
+
+    logit_a = logits0[p_ar, p_a]
+    logit_b = logits0[p_ar, p_b]
+    prefer_b_first = (base_k0 == p_b) | ((base_k0 != p_a) & (logit_b > logit_a))
+    f_k0 = np.where(prefer_b_first, p_b, p_a)
+    f_k1 = np.where(prefer_b_first, p_a, p_b)
+
+    k0_out = np.where(forced, f_k0, base_k0).astype(np.int32)
+    k1_out = np.where(forced, f_k1, base_k1).astype(np.int32)
+    return k0_out, k1_out, forced
 
 
 def _put_one(arr: np.ndarray, device: jax.Device | jax.sharding.Sharding) -> jax.Array:
@@ -1390,6 +1475,7 @@ class Hydra3TpuTrainer:
         self.critic_opt_steps = 0
         self.tv_opt_steps = 0
         self.total_fork_pairs = 0
+        self._last_fork_prism_forced_frac: float = 0.0
         self.total_decisions = 0
         self.hanchans_total = 0
         self.kyokus_total = 0
@@ -2899,18 +2985,38 @@ class Hydra3TpuTrainer:
                 )
 
                 adv_tb_raw = gae_out.adv_td
-                if (rl_cfg.open_win_bonus != 0.0) and (outcomes_tb.open_win4 is not None):
-                    # P1-03: Zero-sum (+b on winning seat, -b/3 on the other 3 seats) shaping
-                    # applied strictly to the actor GAE advantage trace, keeping rewards4_tb and
+                use_ow_shape = (rl_cfg.open_win_bonus != 0.0) and (
+                    outcomes_tb.open_win4 is not None
+                )
+                use_rii_shape = (rl_cfg.riichi_penalty != 0.0) and (
+                    outcomes_tb.riichi_decl4 is not None
+                )
+                if use_ow_shape or use_rii_shape:
+                    # P1-03 / R2: Zero-sum actor-only shaping (+b winner / -b/3 others for
+                    # open_win_bonus; -p declarer / +p/3 others for riichi_penalty) applied
+                    # strictly to the actor GAE advantage trace, keeping rewards4_tb and
                     # PrivQ/TV/placement returns 100% untainted.
-                    open_win_tb = _merge_c(
-                        outcomes_tb.open_win4.reshape(num_cohorts, T, Bc, 4)
-                    ).astype(jnp.float32)
-                    b_ow = jnp.float32(rl_cfg.open_win_bonus)
-                    n_ow = jnp.sum(open_win_tb, axis=-1, keepdims=True)
-                    bonus4_tb = b_ow * (
-                        jnp.float32(4.0 / 3.0) * open_win_tb - jnp.float32(1.0 / 3.0) * n_ow
-                    )
+                    bonus4_tb = jnp.zeros((T, B_tot, 4), dtype=jnp.float32)
+                    if use_ow_shape:
+                        assert outcomes_tb.open_win4 is not None
+                        open_win_tb = _merge_c(
+                            outcomes_tb.open_win4.reshape(num_cohorts, T, Bc, 4)
+                        ).astype(jnp.float32)
+                        b_ow = jnp.float32(rl_cfg.open_win_bonus)
+                        n_ow = jnp.sum(open_win_tb, axis=-1, keepdims=True)
+                        bonus4_tb = bonus4_tb + b_ow * (
+                            jnp.float32(4.0 / 3.0) * open_win_tb - jnp.float32(1.0 / 3.0) * n_ow
+                        )
+                    if use_rii_shape:
+                        assert outcomes_tb.riichi_decl4 is not None
+                        rii_tb = _merge_c(
+                            outcomes_tb.riichi_decl4.reshape(num_cohorts, T, Bc, 4)
+                        ).astype(jnp.float32)
+                        p_rii = jnp.float32(rl_cfg.riichi_penalty)
+                        n_rii = jnp.sum(rii_tb, axis=-1, keepdims=True)
+                        bonus4_tb = bonus4_tb - p_rii * (
+                            jnp.float32(4.0 / 3.0) * rii_tb - jnp.float32(1.0 / 3.0) * n_rii
+                        )
                     use_vgrp_ow = (vgrp_rp_tb is not None) and (float(rl_cfg.vgrp_blend) > 0.0)
                     vgrp_b_ow = float(min(max(rl_cfg.vgrp_blend, 0.0), 1.0))
                     b_idx_ow = jnp.arange(B_tot, dtype=jnp.int32)
@@ -5264,6 +5370,9 @@ class Hydra3TpuTrainer:
             open_win4=(
                 _sds((n_steps, Bc, 4), jnp.bool_) if float(rl_cfg.open_win_bonus) != 0.0 else None
             ),
+            riichi_decl4=(
+                _sds((n_steps, Bc, 4), jnp.bool_) if float(rl_cfg.riichi_penalty) != 0.0 else None
+            ),
         )
         if rl_cfg.unify_trunc_head:
             boot_pkt_sds = BootRawPacket(
@@ -5996,7 +6105,9 @@ class Hydra3TpuTrainer:
         desc_bk_root: np.ndarray,  # [P, 32, 16] i8
         rng: np.random.Generator,
         ref_action_ids_np: np.ndarray | None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        *,
+        prism_regime_splits: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """100% vectorized NumPy root selection (50% actor / 25% critic / 25% unif != k_ch)."""
         P = int(lcs_root.shape[0])
         p_ar = np.arange(P, dtype=np.int32)
@@ -6031,6 +6142,13 @@ class Hydra3TpuTrainer:
         k_alt_raw = np.where(u_mix < 0.50, alt_a, np.where(u_mix < 0.75, alt_q, alt_u))
         k_alt = np.where(lcs_root >= 2, k_alt_raw, k_ch)
 
+        if prism_regime_splits:
+            k_ch, k_alt, forced_mask = _select_prism_bifurcation_slots(
+                logits0, lcs_root, desc_bk_root, k_ch, k_alt
+            )
+        else:
+            forced_mask = np.zeros((P,), dtype=np.bool_)
+
         has_legal = lcs_root > 0
         valid_p = (lcs_root >= 2) & (k_alt != k_ch)
         aid_ch = np.where(has_legal, aids_root[p_ar, k_ch], 0).astype(np.int32)
@@ -6039,7 +6157,7 @@ class Hydra3TpuTrainer:
         desc_alt = np.where(has_legal[:, None], desc_bk_root[p_ar, k_alt], np.int8(0)).astype(
             np.int8
         )
-        return aid_ch, aid_alt, desc_ch, desc_alt, valid_p
+        return aid_ch, aid_alt, desc_ch, desc_alt, valid_p, forced_mask
 
     @staticmethod
     def _select_fork_root_actions_k3_vec(
@@ -6050,7 +6168,10 @@ class Hydra3TpuTrainer:
         desc_bk_root: np.ndarray,  # [P, 32, 16] i8
         rng: np.random.Generator,
         ref_action_ids_np: np.ndarray | None,
+        *,
+        prism_regime_splits: bool = False,
     ) -> tuple[
+        np.ndarray,
         np.ndarray,
         np.ndarray,
         np.ndarray,
@@ -6095,8 +6216,16 @@ class Hydra3TpuTrainer:
         k_1_raw = np.where(rng.random(P) < 0.50, best_a_no0, best_q_no0)
         k_1 = np.where(lcs_root >= 2, k_1_raw, k_0)
 
+        if prism_regime_splits:
+            k_0, k_1, forced_mask = _select_prism_bifurcation_slots(
+                logits0, lcs_root, desc_bk_root, k_0, k_1
+            )
+        else:
+            forced_mask = np.zeros((P,), dtype=np.bool_)
+
         # a_2 != {a_0, a_1}: distinct critic top (50%) or uniform distinct alt (50%) when lc >= 3
-        q_no01 = q_no0.copy()
+        q_no01 = q_m.copy()
+        q_no01[p_ar, k_0] = -2.0e30
         q_no01[p_ar, k_1] = -2.0e30
         best_q_no01 = np.argmax(q_no01, axis=1).astype(np.int32)
 
@@ -6117,7 +6246,7 @@ class Hydra3TpuTrainer:
         desc_0 = np.where(has_legal[:, None], desc_bk_root[p_ar, k_0], np.int8(0)).astype(np.int8)
         desc_1 = np.where(has_legal[:, None], desc_bk_root[p_ar, k_1], np.int8(0)).astype(np.int8)
         desc_2 = np.where(has_legal[:, None], desc_bk_root[p_ar, k_2], np.int8(0)).astype(np.int8)
-        return aid_0, aid_1, aid_2, desc_0, desc_1, desc_2, valid_p, valid_alt2
+        return aid_0, aid_1, aid_2, desc_0, desc_1, desc_2, valid_p, valid_alt2, forced_mask
 
     def _prepare_crn_fork_root(
         self,
@@ -6525,17 +6654,49 @@ class Hydra3TpuTrainer:
         dg_02: np.ndarray | None = None
         dg_12: np.ndarray | None = None
 
+        use_prism_splits = bool(self.rl_cfg.fork_prism_regime_splits)
         if k_br == 3:
-            aid_ch, aid_alt, aid_alt2, desc_ch, desc_alt, desc_alt2, valid_p, valid_alt2 = (
-                self._select_fork_root_actions_k3_vec(
-                    logits0, qvals0, root_lcs, aids_root, root_desc_bk, rng, ref_action_ids_np
-                )
+            (
+                aid_ch,
+                aid_alt,
+                aid_alt2,
+                desc_ch,
+                desc_alt,
+                desc_alt2,
+                valid_p,
+                valid_alt2,
+                prism_forced,
+            ) = self._select_fork_root_actions_k3_vec(
+                logits0,
+                qvals0,
+                root_lcs,
+                aids_root,
+                root_desc_bk,
+                rng,
+                ref_action_ids_np,
+                prism_regime_splits=use_prism_splits,
             )
         else:
-            aid_ch, aid_alt, desc_ch, desc_alt, valid_p = self._select_fork_root_actions_vec(
-                logits0, qvals0, root_lcs, aids_root, root_desc_bk, rng, ref_action_ids_np
+            aid_ch, aid_alt, desc_ch, desc_alt, valid_p, prism_forced = (
+                self._select_fork_root_actions_vec(
+                    logits0,
+                    qvals0,
+                    root_lcs,
+                    aids_root,
+                    root_desc_bk,
+                    rng,
+                    ref_action_ids_np,
+                    prism_regime_splits=use_prism_splits,
+                )
             )
             aid_alt2 = None
+        if use_prism_splits:
+            n_valid_f = int(np.sum(valid_p))
+            self._last_fork_prism_forced_frac = (
+                float(np.sum(prism_forced & valid_p)) / float(n_valid_f) if n_valid_f > 0 else 0.0
+            )
+        else:
+            self._last_fork_prism_forced_frac = 0.0
 
         if use_2c:
             nl2 = k_br * P0
@@ -7840,6 +8001,7 @@ class Hydra3TpuTrainer:
         ar_both = np.arange(self._b_hero + self._b_opp, dtype=np.int32)
         zeros_bc_bool = np.zeros((Bc,), dtype=np.bool_)
         use_open_win_bonus = float(rl_cfg.open_win_bonus) != 0.0
+        use_riichi_penalty = float(rl_cfg.riichi_penalty) != 0.0
         seat_bit_shifts = np.arange(4, dtype=np.uint8)[None, :] if use_open_win_bonus else None
         stage_bufs = (
             self._get_host_stage_bufs() if (use_host_staged_groups and not use_flat_raw_k) else None
@@ -7863,6 +8025,7 @@ class Hydra3TpuTrainer:
         outs_rk4 = np.empty((C, T, Bc, 4), dtype=np.int32)
         outs_ds4 = np.empty((C, T, Bc, 4), dtype=np.float32)
         outs_open_win4 = np.empty((C, T, Bc, 4), dtype=np.bool_) if use_open_win_bonus else None
+        outs_riichi_decl4 = np.empty((C, T, Bc, 4), dtype=np.bool_) if use_riichi_penalty else None
         ch_all_host = np.empty((C, T, Bc), dtype=np.int32) if use_flat_rollout_league else None
         comb_all_host = np.empty((C, T, Bc), dtype=np.int32) if use_flat_rollout_league else None
         if self._use_vr2:
@@ -8606,6 +8769,15 @@ class Hydra3TpuTrainer:
                                 )
                             )
 
+            if outs_riichi_decl4 is not None:
+                pre_seat_rii = np.asarray(v_cur["actor_seat"], dtype=np.int32) & 3
+                pre_rii_act = ((act_arr == 72) | ((act_arr >= 87) & (act_arr <= 124))) & (
+                    np.asarray(v_cur["legal_counts"], dtype=np.int32) > 0
+                )
+            else:
+                pre_seat_rii = None
+                pre_rii_act = None
+
             if use_skip_compact_rollout:
                 pool.step_and_encode(cohort_idx, act_arr, True, True, skip_compact=True)
             else:
@@ -8634,6 +8806,19 @@ class Hydra3TpuTrainer:
                     outs_open_win4[cohort_idx, t_loc] = open_bits & (ds4_np > 0.0) & wch_b
                 else:
                     outs_open_win4[cohort_idx, t_loc] = False
+            if outs_riichi_decl4 is not None:
+                assert pre_seat_rii is not None and pre_rii_act is not None
+                if "step_riichi_ch" in v_next:
+                    rii_ch_b = (
+                        np.asarray(v_next["step_riichi_ch"], dtype=np.uint8) > 0
+                    ) | pre_rii_act
+                else:
+                    rii_ch_b = pre_rii_act
+                dst_rii = outs_riichi_decl4[cohort_idx, t_loc]
+                dst_rii.fill(False)
+                if rii_ch_b.any():
+                    r_idx = np.flatnonzero(rii_ch_b)
+                    dst_rii[r_idx, pre_seat_rii[r_idx]] = True
             if self._use_vr2:
                 assert aivat_delta20_host is not None
                 np.copyto(aivat_delta20_host[cohort_idx, t_loc], v_next["aivat_step_delta"])
@@ -9225,6 +9410,8 @@ class Hydra3TpuTrainer:
             )
         if outs_open_win4 is not None:
             out_host_parts.append(outs_open_win4.reshape(N_steps, Bc, 4))
+        if outs_riichi_decl4 is not None:
+            out_host_parts.append(outs_riichi_decl4.reshape(N_steps, Bc, 4))
         if ema_compact_pair is not None and ema_target_fn is not None:
             out_host_parts.append(ema_compact_pair[0])
             out_host_parts.append(ema_compact_pair[1])
@@ -9240,6 +9427,9 @@ class Hydra3TpuTrainer:
         open_win4_d = out_dev[od_idx] if outs_open_win4 is not None else None
         if outs_open_win4 is not None:
             od_idx += 1
+        riichi_decl4_d = out_dev[od_idx] if outs_riichi_decl4 is not None else None
+        if outs_riichi_decl4 is not None:
+            od_idx += 1
         outcomes_tb = StepOutcome(
             term_done=out_dev[0],
             kyoku_done=out_dev[1],
@@ -9249,6 +9439,7 @@ class Hydra3TpuTrainer:
             kyoku_vgrp_rp_abs=vgrp_rp_d,
             crn_beta_lag=crn_beta_lag_d,
             open_win4=open_win4_d,
+            riichi_decl4=riichi_decl4_d,
         )
         boot_tuple = tuple(b for b in boot_pkts if b is not None)
         assert len(boot_tuple) == C
@@ -9518,6 +9709,7 @@ class Hydra3TpuTrainer:
 
         # 1b. Optional Rollout-Wide Cross-Kyoku CRN Counterfactual Forks (+ Wave-9 Bet #1 & Bet #2 ASI/PPI!)
         t_fk0 = time.perf_counter()
+        self._last_fork_prism_forced_frac = 0.0
         fork_batch = None
         if do_forks and actual_pairs > 0:
             sel_snap_idx_np: np.ndarray | None = None
@@ -10426,6 +10618,9 @@ class Hydra3TpuTrainer:
             metrics["fork_pairs"] = float(self.total_fork_pairs)
             metrics["valid_forks_per_mdec"] = (
                 float(self.total_fork_pairs) * 1.0e6 / float(max(self.total_decisions, 1))
+            )
+            metrics["fork_prism_forced_frac"] = (
+                float(self._last_fork_prism_forced_frac) if rl_cfg.fork_prism_regime_splits else 0.0
             )
         if use_asi_ppi:
             metrics["fork_asi_ess"] = float(fork_asi_ess)

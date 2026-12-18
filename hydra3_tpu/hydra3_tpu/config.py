@@ -321,6 +321,9 @@ class V72RlConfig:
     open_win_bonus: float = (
         0.0  # Per-kyoku bonus for open (fuuro) agari (0.0 => off, zero overhead)
     )
+    riichi_penalty: float = (
+        0.0  # Zero-sum actor-only penalty per Riichi decl (0.0 => off; Dama-Sniper exploiter)
+    )
     crn_group: int = 1  # 1 = independent games; 4 = 4-lane CRN quads with exact LOO subtraction
     crn_loo_shrink: bool = (
         True  # True = optimal clipped cov/var shrinkage in [0, 1]; False = exact 1.0 LOO
@@ -389,6 +392,7 @@ class V72RlConfig:
     fix_qmse_jacobian: bool = False
     unify_trunc_head: bool = False
     fork_delta_p: bool = False
+    fork_prism_regime_splits: bool = False
     fork_delta_p_weight: float = 1.0
     fork_delta_u_weight: float = 0.5
     fork_triangle_k3: bool = False
