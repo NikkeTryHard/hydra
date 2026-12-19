@@ -424,6 +424,9 @@ class V72RlConfig:
     )
     opd_ts_override_fkl: bool = True  # Optional TS-OPD override Forward-KL knob
     opd_lambda: float = 0.70  # Hard-turn blend: (1-lam)*DR-PPO + lam*w_surp*(0.85 SRKL + 0.15 SKL)
+    opd_loss_scale: float = (
+        0.04  # P0-02: advantage-matched OPD loss scale (||g_opd|| / ||g_pg|| in [0.3, 1.0])
+    )
     opd_tau: float = 0.10  # Dual-KL God Equation tau_opd
     opd_beta_eq: float = 0.02  # Dual-KL equilibrium anchor beta_eq
     opd_c_q: float = 0.45  # Dual-KL God Equation c_q multiplier

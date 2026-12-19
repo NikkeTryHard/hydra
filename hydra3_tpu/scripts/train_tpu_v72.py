@@ -901,7 +901,9 @@ def parse_args() -> argparse.Namespace:
         help="Minimum grand_kyoku round (0..15) for online GAE V_GRP truncation (e.g. 7 => South-4 only)",
     )
     p.add_argument(
-        "--vgrp-ckpt", default="", help="Path to grp_v71.bin (empty => auto-detect repo asset)"
+        "--vgrp-ckpt",
+        default="",
+        help="Path to vgrp_h3grp2.bin (empty => auto-detect v7/v7.2/assets/vgrp_h3grp2.bin first)",
     )
     p.add_argument("--vgrp-blend", type=float, default=1.0)
     # Production Critic Signal, Replay, & Flat-Pool Stratified Bernoulli G1-TV
@@ -1071,6 +1073,18 @@ def parse_args() -> argparse.Namespace:
         help="P0-07: opt-in override allowing biased --opd-mode 1ply strictly for unit tests/debugging",
     )
     p.add_argument("--opd-lambda", type=float, default=0.70)
+    p.add_argument(
+        "--opd-loss-scale",
+        type=float,
+        default=0.04,
+        help="P0-02: advantage-matched global OPD loss scale (default 0.04)",
+    )
+    p.add_argument(
+        "--opd-ts-override-fkl",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="P2-01: enable TS-OPD override Forward-KL weighting on search overrides (default True)",
+    )
     p.add_argument("--opd-tau", type=float, default=0.10)
     p.add_argument("--opd-beta-eq", type=float, default=0.02)
     p.add_argument("--opd-c-q", type=float, default=0.45)
@@ -1132,6 +1146,8 @@ def parse_args() -> argparse.Namespace:
             "use --opd-mode hybrid_4ply or pass --allow-biased-1ply-opd strictly for unit "
             "tests/debugging."
         )
+    if float(args.opd_loss_scale) < 0.0:
+        raise ValueError(f"--opd-loss-scale must be >= 0, got {args.opd_loss_scale}")
     if args.utility_mode != "tenhou" and abs(float(args.lambda_4th) - 8.5) > 1.0e-6:
         raise ValueError(
             f"--lambda-4th={args.lambda_4th} has no effect when "
@@ -1560,10 +1576,15 @@ def main() -> None:
             "(no proximal BC anchor subtraction yet, and ignored under Muon/Pion); "
             "pass --actor-anchor-wd 0.0 and use --adam-wd instead."
         )
-    if (args.use_vgrp or args.vgrp_for_forks) and not args.vgrp_ckpt:
-        repo_vgrp = Path(__file__).resolve().parents[2] / "v7" / "v7.1" / "assets" / "grp_v71.bin"
-        if repo_vgrp.exists():
-            args.vgrp_ckpt = str(repo_vgrp)
+    is_hybrid_opd = str(args.opd_mode).strip().lower() == "hybrid_4ply"
+    if (args.use_vgrp or args.vgrp_for_forks or is_hybrid_opd) and not args.vgrp_ckpt:
+        repo_root = Path(__file__).resolve().parents[2]
+        vgrp_h3grp2 = repo_root / "v7" / "v7.2" / "assets" / "vgrp_h3grp2.bin"
+        vgrp_h3grp1 = repo_root / "v7" / "v7.1" / "assets" / "grp_v71.bin"
+        if vgrp_h3grp2.exists():
+            args.vgrp_ckpt = str(vgrp_h3grp2)
+        elif not is_hybrid_opd and vgrp_h3grp1.exists():
+            args.vgrp_ckpt = str(vgrp_h3grp1)
     if from_scratch and args.enable_hyperball:
         print(
             "[TPU WARN] --enable-hyperball with --from-scratch locks Gen-0 scratch radii "
@@ -1684,7 +1705,9 @@ def main() -> None:
         fork_per_seat_draw_queues=args.fork_per_seat_draw_queues,
         opd_mode=str(args.opd_mode),
         allow_biased_1ply_opd=bool(args.allow_biased_1ply_opd),
+        opd_ts_override_fkl=bool(args.opd_ts_override_fkl),
         opd_lambda=float(args.opd_lambda),
+        opd_loss_scale=float(args.opd_loss_scale),
         opd_tau=float(args.opd_tau),
         opd_beta_eq=float(args.opd_beta_eq),
         opd_c_q=float(args.opd_c_q),

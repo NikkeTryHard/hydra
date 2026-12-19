@@ -43,11 +43,18 @@ using hydra3::tpu_host::GrpEvalResult;
 using hydra3::tpu_host::H3Grp2Mlp;
 using hydra3::tpu_host::ImagDealBatch;
 using hydra3::tpu_host::inject_worlds_priv_extra_and_dealin;
+using hydra3::tpu_host::inject_worlds_priv_extra_and_dealin_batch;
+using hydra3::tpu_host::InjectWorldsBatchResult;
 using hydra3::tpu_host::kDefaultPayoffPl120;
 using hydra3::tpu_host::MahCuTpuPool;
 using hydra3::tpu_host::RawKFlatBuffer;
+using hydra3::tpu_host::repair_and_validate_riichi_worlds_batch;
+using hydra3::tpu_host::RepairValidateRiichiBatchResult;
 using hydra3::tpu_host::sample_conserved_worlds_b1_b2;
+using hydra3::tpu_host::sample_conserved_worlds_b1_b2_batch;
 using hydra3::tpu_host::SampledWorldsResult;
+using hydra3::tpu_host::SampleWorldsBatchOpts;
+using hydra3::tpu_host::SampleWorldsBatchResult;
 using hydra3::tpu_host::SearchSlotBank;
 using hydra3::tpu_host::SliceU32;
 using hydra3::tpu_host::Stage2WaveInput;
@@ -932,6 +939,62 @@ inline mahcu::State state_from_bytes(const nb::bytes& raw, const char* fn) {
     return st;
 }
 
+inline std::vector<mahcu::State> parse_state_bytes_list(const nb::object& obj, const char* fn) {
+    if (nb::isinstance<nb::bytes>(obj)) {
+        throw std::invalid_argument(
+            std::string(fn) + ": state_bytes_list must be a sequence of bytes, not bytes"
+        );
+    }
+    std::vector<mahcu::State> roots;
+    for (nb::handle item : obj) {
+        roots.push_back(state_from_bytes(nb::cast<nb::bytes>(item), fn));
+    }
+    return roots;
+}
+
+inline const std::uint8_t* parse_opt_u8_flat(
+    const nb::object& obj,
+    std::size_t expected_elems,
+    const char* name,
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+    const auto dt = hold.dtype();
+    if (dt.bits != 8U ||
+        (dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool) &&
+         dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) &&
+         dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int))) {
+        throw std::invalid_argument(
+            std::string(name) + " must be contiguous 1-byte bool/uint8/int8 array"
+        );
+    }
+    std::size_t tot = 1U;
+    for (std::size_t d = 0U; d < hold.ndim(); ++d) {
+        tot *= static_cast<std::size_t>(hold.shape(d));
+    }
+    if (tot != expected_elems) {
+        throw std::invalid_argument(
+            std::string(name) + " element count mismatch (got " + std::to_string(tot) +
+            ", expected " + std::to_string(expected_elems) + ")"
+        );
+    }
+    return static_cast<const std::uint8_t*>(hold.data());
+}
+
+template <typename T, std::size_t N>
+nb::ndarray<nb::numpy, T> view_nd_or_empty(
+    const hydra3::tpu_host::AlignedSlab<T>& slab,
+    const std::size_t (&shape)[N]
+) {
+    if (slab.count == 0U || !slab.owner) {
+        return copy_ptr_nd<T>(nullptr, 0U, shape);
+    }
+    return view_nd(slab, shape);
+}
+
 inline void parse_payoff4(const nb::object& obj, float out[4]) {
     if (obj.is_none()) {
         std::memcpy(out, kDefaultPayoffPl120, 4U * sizeof(float));
@@ -1007,6 +1070,38 @@ inline nb::dict priv_and_dealin_to_dict(const WorldsPrivAndDealInResult& r) {
     d["ron_util_delta"] = copy_ptr_nd(r.ron_util_delta, 34U, {34U});
     d["ron_util_delta_red5"] = copy_ptr_nd(r.ron_util_delta_red5, 3U, {3U});
     d["valid_worlds"] = nb::int_(r.valid_worlds);
+    return d;
+}
+
+inline nb::dict repair_validate_batch_to_dict(const RepairValidateRiichiBatchResult& r) {
+    const auto gu = static_cast<std::size_t>(r.G);
+    const auto ku = static_cast<std::size_t>(r.K);
+    nb::dict d;
+    d["worlds_4x37"] = view_nd_or_empty(r.worlds_4x37, {gu, ku, 4U, 37U});
+    d["world_valid"] = view_nd_or_empty(r.world_valid, {gu, ku});
+    d["raw_riichi_invalid"] = nb::int_(r.raw_riichi_invalid);
+    d["furiten_penalty"] = view_nd_or_empty(r.furiten_penalty, {gu, ku});
+    return d;
+}
+
+inline nb::dict inject_worlds_batch_to_dict(const InjectWorldsBatchResult& r) {
+    const auto gu = static_cast<std::size_t>(r.G);
+    const auto ku = static_cast<std::size_t>(r.K);
+    nb::dict d;
+    d["priv_extra_u16"] = view_nd_or_empty(r.priv_extra_u16, {gu, ku, 39U, 16U});
+    d["deal_in_prob"] = view_nd_or_empty(r.deal_in_prob, {gu, 34U});
+    return d;
+}
+
+inline nb::dict sampled_worlds_batch_to_dict(const SampleWorldsBatchResult& r) {
+    const auto gu = static_cast<std::size_t>(r.G);
+    const auto ku = static_cast<std::size_t>(r.K);
+    nb::dict d;
+    d["worlds_4x37"] = view_nd_or_empty(r.worlds_4x37, {gu, ku, 4U, 37U});
+    d["world_valid"] = view_nd_or_empty(r.world_valid, {gu, ku});
+    d["log_lik_delta"] = view_nd_or_empty(r.log_lik_delta, {gu, ku});
+    d["riichi_mask"] = view_nd_or_empty(r.riichi_mask, {gu});
+    d["raw_riichi_invalid"] = nb::int_(r.raw_riichi_invalid);
     return d;
 }
 
@@ -2704,5 +2799,171 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("seed") = 1ULL,
         nb::arg("vgrp").none() = nb::none(),
         nb::arg("payoff") = nb::none()
+    );
+
+    m.def(
+        "repair_and_validate_riichi_worlds_batch",
+        [](BeliefSearchPool& sp,
+           const nb::object& state_bytes_list,
+           nb::ndarray<const std::uint8_t, nb::shape<-1, -1, 4, 37>, nb::c_contig, nb::device::cpu>
+               worlds_4x37,
+           const nb::object& genbutsu_3x34,
+           std::uint64_t seed) {
+            const std::vector<mahcu::State> roots =
+                parse_state_bytes_list(state_bytes_list, "repair_and_validate_riichi_worlds_batch");
+            const int G = static_cast<int>(roots.size());
+            const int K = static_cast<int>(worlds_4x37.shape(1));
+            if (static_cast<int>(worlds_4x37.shape(0)) != G) {
+                throw std::invalid_argument(
+                    "repair_and_validate_riichi_worlds_batch: G mismatch between "
+                    "state_bytes_list and worlds_4x37"
+                );
+            }
+            nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_gb;
+            const std::uint8_t* p_gb = parse_opt_u8_flat(
+                genbutsu_3x34,
+                static_cast<std::size_t>(G) * 102U,
+                "genbutsu_3x34",
+                h_gb
+            );
+            const std::uint8_t* w_ptr = worlds_4x37.data();
+            RepairValidateRiichiBatchResult res;
+            {
+                nb::gil_scoped_release release;
+                res = repair_and_validate_riichi_worlds_batch(
+                    sp,
+                    roots.data(),
+                    G,
+                    w_ptr,
+                    K,
+                    p_gb,
+                    seed
+                );
+            }
+            return repair_validate_batch_to_dict(res);
+        },
+        nb::arg("sp"),
+        nb::arg("state_bytes_list"),
+        nb::arg("worlds_4x37"),
+        nb::arg("genbutsu_3x34") = nb::none(),
+        nb::arg("seed") = 0ULL
+    );
+
+    m.def(
+        "inject_worlds_priv_extra_and_dealin_batch",
+        [](BeliefSearchPool& sp,
+           const nb::object& state_bytes_list,
+           nb::ndarray<const std::uint8_t, nb::shape<-1, -1, 4, 37>, nb::c_contig, nb::device::cpu>
+               worlds_4x37,
+           const nb::object& world_valid,
+           std::uint64_t seed,
+           const nb::object& payoff,
+           bool compute_dealin) {
+            const std::vector<mahcu::State> roots = parse_state_bytes_list(
+                state_bytes_list,
+                "inject_worlds_priv_extra_and_dealin_batch"
+            );
+            const int G = static_cast<int>(roots.size());
+            const int K = static_cast<int>(worlds_4x37.shape(1));
+            if (static_cast<int>(worlds_4x37.shape(0)) != G) {
+                throw std::invalid_argument(
+                    "inject_worlds_priv_extra_and_dealin_batch: G mismatch between "
+                    "state_bytes_list and worlds_4x37"
+                );
+            }
+            nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_wv;
+            const std::uint8_t* p_wv = parse_opt_u8_flat(
+                world_valid,
+                static_cast<std::size_t>(G) * static_cast<std::size_t>(K),
+                "world_valid",
+                h_wv
+            );
+            float pf[4];
+            parse_payoff4(payoff, pf);
+            (void)pf;
+            const std::uint8_t* w_ptr = worlds_4x37.data();
+            InjectWorldsBatchResult res;
+            {
+                nb::gil_scoped_release release;
+                res = inject_worlds_priv_extra_and_dealin_batch(
+                    sp,
+                    roots.data(),
+                    G,
+                    w_ptr,
+                    p_wv,
+                    K,
+                    seed,
+                    compute_dealin
+                );
+            }
+            return inject_worlds_batch_to_dict(res);
+        },
+        nb::arg("sp"),
+        nb::arg("state_bytes_list"),
+        nb::arg("worlds_4x37"),
+        nb::arg("world_valid") = nb::none(),
+        nb::arg("seed") = 0ULL,
+        nb::arg("payoff") = nb::none(),
+        nb::arg("compute_dealin") = true
+    );
+
+    m.def(
+        "sample_conserved_worlds_b1_b2_batch",
+        [](BeliefSearchPool& sp,
+           const nb::object& state_bytes_list,
+           const nb::object& b1_probs,
+           const nb::object& b2_wait_probs,
+           int K,
+           std::uint64_t seed,
+           float defensive_temp,
+           int defensive_count,
+           const nb::object& genbutsu_3x34) {
+            const std::vector<mahcu::State> roots =
+                parse_state_bytes_list(state_bytes_list, "sample_conserved_worlds_b1_b2_batch");
+            const int G = static_cast<int>(roots.size());
+            nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2, h_gb;
+            const float* p_b1 =
+                parse_opt_f32_flat(b1_probs, static_cast<std::size_t>(G) * 148U, "b1_probs", h_b1);
+            const float* p_b2 = parse_opt_f32_flat(
+                b2_wait_probs,
+                static_cast<std::size_t>(G) * 102U,
+                "b2_wait_probs",
+                h_b2
+            );
+            const std::uint8_t* p_gb = parse_opt_u8_flat(
+                genbutsu_3x34,
+                static_cast<std::size_t>(G) * 102U,
+                "genbutsu_3x34",
+                h_gb
+            );
+            SampleWorldsBatchOpts opts{};
+            opts.seed = seed;
+            opts.defensive_temp = defensive_temp;
+            opts.defensive_count = defensive_count;
+            SampleWorldsBatchResult res;
+            {
+                nb::gil_scoped_release release;
+                res = sample_conserved_worlds_b1_b2_batch(
+                    sp,
+                    roots.data(),
+                    G,
+                    p_b1,
+                    p_b2,
+                    K,
+                    opts,
+                    p_gb
+                );
+            }
+            return sampled_worlds_batch_to_dict(res);
+        },
+        nb::arg("sp"),
+        nb::arg("state_bytes_list"),
+        nb::arg("b1_probs") = nb::none(),
+        nb::arg("b2_wait_probs") = nb::none(),
+        nb::arg("K") = 32,
+        nb::arg("seed") = 0ULL,
+        nb::arg("defensive_temp") = 1.35F,
+        nb::arg("defensive_count") = 0,
+        nb::arg("genbutsu_3x34") = nb::none()
     );
 }

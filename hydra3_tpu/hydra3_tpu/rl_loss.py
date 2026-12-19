@@ -1004,6 +1004,9 @@ def actor_minibatch_loss(
     opd_delta_jensen: jax.Array | None = None,  # optional [B] f32 Theorem-G4 Jensen gap telemetry
     opd_gamma_purif: jax.Array
     | None = None,  # optional [B] f32 Obscuro purification gamma telemetry
+    opd_inv_global_w: jax.Array
+    | float
+    | None = None,  # P0-02: global n_grp / sum(w_surp[hard]) denominator
     kernel_ops: dict | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Exact single-tick Actor Coupled-Clipping DR/VRPO + Forward-KL EMAgnet + Aux loss."""
@@ -1391,6 +1394,7 @@ def actor_minibatch_loss(
         opd_hard_b = active_b & hard_raw & opd_row_ok
         opd_hard_f = opd_hard_b.astype(jnp.float32)
         opd_lam = jnp.float32(min(max(float(rl_cfg.opd_lambda), 0.0), 1.0))
+        opd_scale = jnp.float32(max(float(rl_cfg.opd_loss_scale), 0.0))
         surp_b = (
             lax.stop_gradient(jnp.maximum(opd_surp_w.astype(jnp.float32), 0.0))
             if opd_surp_w is not None
@@ -1399,23 +1403,34 @@ def actor_minibatch_loss(
         pg_opd_scale = jnp.where(active_b, jnp.float32(1.0) - opd_lam * opd_hard_f, 0.0)
         l_pg = jnp.sum(pg_opd_scale * pg_per_b) / n_hero
         adv_spread_keep_frac = jnp.float32(1.0)
-        # P1-14 FIX: normalize OPD loss by active hard-turn weight (avoiding 256x dilution when
-        # hybrid_4ply samples a bounded opd_max_roots subset out of 65,536 rollout decisions).
+        # P0-02 FIX: normalize OPD loss globally across all microbatch groups when opd_inv_global_w
+        # is provided (preventing 17.3x sparse-group explosion) and scale by advantage-matched
+        # opd_loss_scale. Report active row/weight counts so trainer aggregates strictly over >0 rows.
         opd_row_w = jnp.where(opd_hard_b, surp_b, 0.0)
         n_opd_w = jnp.sum(opd_row_w)
+        opd_active_rows = jnp.sum(opd_hard_f)
         inv_opd_w = jnp.where(n_opd_w > 0.0, 1.0 / jnp.maximum(n_opd_w, 1.0e-30), 0.0)
-        l_opd = opd_lam * jnp.sum(opd_row_w * opd_per_row) * inv_opd_w
+        inv_loss_w = (
+            lax.stop_gradient(jnp.asarray(opd_inv_global_w, dtype=jnp.float32))
+            if opd_inv_global_w is not None
+            else inv_opd_w
+        )
+        opd_weighted_sum = jnp.sum(opd_row_w * opd_per_row)
+        l_opd = (opd_lam * opd_scale) * opd_weighted_sum * inv_loss_w
+        loss_opd_tel = (opd_lam * opd_scale) * opd_weighted_sum * inv_opd_w
 
         pri_t1 = jnp.argmax(jnp.where(valid_bk, old_lp_bk, -1.0e30), axis=-1).astype(jnp.int32)
         opd_aux_extra = {
-            "loss_opd": l_opd,
+            "loss_opd": loss_opd_tel,
+            "opd_active_rows": opd_active_rows,
+            "opd_active_weight": n_opd_w,
             "opd_kl_rev": jnp.sum(opd_row_w * opd_srkl_row) * inv_opd_w,
             "opd_kl_fwd": jnp.sum(opd_row_w * opd_skl_row) * inv_opd_w,
             "opd_top1_overlap": jnp.sum(opd_row_w * (opd_act_t1 == opd_tgt_t1).astype(jnp.float32))
             * inv_opd_w,
             "opd_override_rate": jnp.sum(opd_row_w * (pri_t1 != opd_tgt_t1).astype(jnp.float32))
             * inv_opd_w,
-            "opd_hard_frac": jnp.sum(opd_hard_f) / n_act,
+            "opd_hard_frac": opd_active_rows / n_act,
             "opd_jensen_gap": (
                 jnp.sum(opd_row_w * lax.stop_gradient(opd_delta_jensen.astype(jnp.float32)))
                 * inv_opd_w
@@ -1451,10 +1466,24 @@ def actor_minibatch_loss(
         l_pg = jnp.sum(jnp.where(active_b, pg_per_b, 0.0)) / n_hero
         adv_spread_keep_frac = jnp.float32(1.0)
 
+    # P1-06 FIX: keep live entropy / uniform-KL exploration gradient on guaranteed-4th suicide-win
+    # turns (tok[38, 114] CertBottom Tsumo | tok[38, 116] still_4th_ends Ron+Tsumo) while keeping
+    # normal non-suicide wins 100% masked so win_take stays ~100% on normal wins.
+    if tokens_bf16.shape[-1] >= 117:
+        tok_m38 = (
+            lax.bitcast_convert_type(tokens_bf16[:, 38, 114:117], jnp.bfloat16).astype(jnp.float32)
+            if tokens_bf16.dtype == jnp.uint16
+            else tokens_bf16[:, 38, 114:117].astype(jnp.float32)
+        )
+        cb_or_still4th = (tok_m38[:, 0] > 0.5) | (tok_m38[:, 2] > 0.5)
+    else:
+        cb_or_still4th = jnp.zeros((B,), dtype=jnp.bool_)
+    mask_win_reg = has_win & (~cb_or_still4th)
+
     ku_b = rl_cfg.kl_unif_beta if kl_unif_beta is None else kl_unif_beta
-    ent_w = jnp.where(has_win, 0.0, cat_w_lut[cat] * ent_scale + ku_b)
+    ent_w = jnp.where(mask_win_reg, 0.0, cat_w_lut[cat] * ent_scale + ku_b)
     fwd_u_term = (
-        jnp.where(has_win, 0.0, fwd_unif_w_lut[cat]) * kl_unif_fwd_b if use_fwd_unif else 0.0
+        jnp.where(mask_win_reg, 0.0, fwd_unif_w_lut[cat]) * kl_unif_fwd_b if use_fwd_unif else 0.0
     )
     reg_per_b = (
         ent_w * neg_ent_b
@@ -1510,7 +1539,7 @@ def actor_minibatch_loss(
         else jnp.float32(0.0)
     )
     mean_kl_unif_fwd = (
-        jnp.sum(jnp.where(active_b & (~has_win), kl_unif_fwd_b, 0.0)) / n_act
+        jnp.sum(jnp.where(active_b & (~mask_win_reg), kl_unif_fwd_b, 0.0)) / n_act
         if use_fwd_unif
         else jnp.float32(0.0)
     )

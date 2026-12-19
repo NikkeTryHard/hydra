@@ -955,6 +955,7 @@ def _extract_call_riichi_opp(v: dict[str, Any], Bc: int) -> tuple[np.ndarray, np
 
 
 _DESC_COL_KIND: int = 1
+_DESC_COL_PRIMARY_FACE: int = 3
 _DESC_COL_DECLARE_RIICHI: int = 6
 _KIND_PASS: int = 0
 _KIND_DISCARD: int = 1
@@ -965,6 +966,8 @@ _KIND_PON: int = 5
 _KIND_DAIMINKAN: int = 6
 _KIND_ANKAN: int = 7
 _KIND_KAKAN: int = 8
+_KIND_RON: int = 9
+_KIND_TSUMO: int = 10
 
 
 def _select_prism_bifurcation_slots(
@@ -973,14 +976,19 @@ def _select_prism_bifurcation_slots(
     desc_bk_root: np.ndarray,  # [P, K, 16] i8
     base_k0: np.ndarray,  # [P] i32
     base_k1: np.ndarray,  # [P] i32
+    tok_pub_root: np.ndarray | None = None,  # optional [P, 39, >=117] u16 (bf16) or f32
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Stage 2C PRISM 4-regime forced counterfactual bifurcation slot selector.
+    """Stage 2C PRISM 5-regime forced counterfactual bifurcation slot selector.
 
-    Applies strict 4-regime priority on each fork root with `lc >= 2`:
+    Applies strict priority on each fork root with `lc >= 2`:
+    0. Suicide-Win vs NonWin: `tok[38, 114]` (`cert_bottom`) or `tok[38, 116]` (`still_4th_ends`)
+       with legal RON/TSUMO and legal non-win -> compare best_win vs best_non_win.
     1. Call vs Pass: legal CHI/PON/DAIMINKAN and legal PASS -> compare best_call vs pass_slot.
-    2. Riichi vs Dama: legal Riichi (`kind==3 | decl_rii>0`) and legal non-Riichi discard
-       (`kind in {1,2} & decl_rii==0`) -> compare best_riichi vs best_dama.
-    3. Kan vs NoKan: legal ANKAN/KAKAN and legal non-Kan -> compare best_kan vs best_non_kan.
+    2. Riichi vs Tenpai-Dama: no legal TSUMO, legal Riichi (`kind==3 | decl_rii>0`), and legal
+       tenpai-preserving non-Riichi discard (`kind in {1,2} & decl_rii==0` matching a legal
+       RiichiDiscard primary tile face) -> compare best_riichi vs best_dama.
+    3. Kan vs NoKan: no legal TSUMO, legal ANKAN/KAKAN and legal non-Kan -> compare best_kan vs
+       best_non_kan.
     4. Regular Discard: fall back cleanly to `(base_k0, base_k1)`.
 
     Preserves `base_k0` orientation whenever `base_k0` is one of the forced pair slots, and
@@ -1000,32 +1008,71 @@ def _select_prism_bifurcation_slots(
     ge2 = lcs_root >= 2
 
     kind = desc_bk_root[:, :, _DESC_COL_KIND].astype(np.int32)
+    face = desc_bk_root[:, :, _DESC_COL_PRIMARY_FACE].astype(np.int32)
     decl_rii = desc_bk_root[:, :, _DESC_COL_DECLARE_RIICHI].astype(np.int32)
+
+    if tok_pub_root is not None and tok_pub_root.ndim == 3 and tok_pub_root.shape[-1] >= 117:
+        if tok_pub_root.dtype == np.uint16:
+            m38 = (np.asarray(tok_pub_root[:, 38, 114:117], dtype=np.uint32) << np.uint32(16)).view(
+                np.float32
+            )
+        else:
+            m38 = np.asarray(tok_pub_root[:, 38, 114:117], dtype=np.float32)
+        cb_or_still4th = (m38[:, 0] > 0.5) | (m38[:, 2] > 0.5)
+    else:
+        cb_or_still4th = np.zeros((P,), dtype=np.bool_)
+
+    # Regime 0 (P1-05: Win vs NonWin on cb / still_4th_ends guaranteed-4th suicide wins)
+    is_win = valid_bk & ((kind == _KIND_RON) | (kind == _KIND_TSUMO))
+    is_tsumo = valid_bk & (kind == _KIND_TSUMO)
+    has_tsumo = np.any(is_tsumo, axis=1)
+    is_non_win = valid_bk & (~is_win)
+    r0 = ge2 & cb_or_still4th & np.any(is_win, axis=1) & np.any(is_non_win, axis=1)
+    best_win = np.argmax(np.where(is_win, logits0, -np.inf), axis=1).astype(np.int32)
+    best_non_win = np.argmax(np.where(is_non_win, logits0, -np.inf), axis=1).astype(np.int32)
 
     # Regime 1 (Call vs Pass)
     is_call = valid_bk & ((kind == _KIND_CHI) | (kind == _KIND_PON) | (kind == _KIND_DAIMINKAN))
     is_pass = valid_bk & (kind == _KIND_PASS)
-    r1 = ge2 & np.any(is_call, axis=1) & np.any(is_pass, axis=1)
+    r1 = (~r0) & ge2 & np.any(is_call, axis=1) & np.any(is_pass, axis=1)
     best_call = np.argmax(np.where(is_call, logits0, -np.inf), axis=1).astype(np.int32)
     best_pass = np.argmax(np.where(is_pass, logits0, -np.inf), axis=1).astype(np.int32)
 
-    # Regime 2 (Riichi vs Dama)
+    # Regime 2 (Riichi vs Tenpai-Preserving Dama; P1-05: skip when concealed Tsumo is legal and
+    # restrict is_dama strictly to discards matching a legal RiichiDiscard tile face)
     is_riichi = valid_bk & ((kind == _KIND_RIICHI_DISCARD) | (decl_rii > 0))
-    is_dama = valid_bk & ((kind == _KIND_DISCARD) | (kind == _KIND_TSUMOGIRI)) & (decl_rii == 0)
-    r2 = (~r1) & ge2 & np.any(is_riichi, axis=1) & np.any(is_dama, axis=1)
+    matches_riichi_face = np.any(
+        is_riichi[:, None, :] & (face[:, None, :] >= 0) & (face[:, :, None] == face[:, None, :]),
+        axis=2,
+    )
+    is_dama = (
+        valid_bk
+        & ((kind == _KIND_DISCARD) | (kind == _KIND_TSUMOGIRI))
+        & (decl_rii == 0)
+        & matches_riichi_face
+    )
+    r2 = (~r0) & (~r1) & (~has_tsumo) & ge2 & np.any(is_riichi, axis=1) & np.any(is_dama, axis=1)
     best_riichi = np.argmax(np.where(is_riichi, logits0, -np.inf), axis=1).astype(np.int32)
     best_dama = np.argmax(np.where(is_dama, logits0, -np.inf), axis=1).astype(np.int32)
 
     # Regime 3 (Kan vs NoKan)
     is_kan = valid_bk & ((kind == _KIND_ANKAN) | (kind == _KIND_KAKAN))
     is_non_kan = valid_bk & (~is_kan)
-    r3 = (~r1) & (~r2) & ge2 & np.any(is_kan, axis=1) & np.any(is_non_kan, axis=1)
+    r3 = (
+        (~r0)
+        & (~r1)
+        & (~r2)
+        & (~has_tsumo)
+        & ge2
+        & np.any(is_kan, axis=1)
+        & np.any(is_non_kan, axis=1)
+    )
     best_kan = np.argmax(np.where(is_kan, logits0, -np.inf), axis=1).astype(np.int32)
     best_non_kan = np.argmax(np.where(is_non_kan, logits0, -np.inf), axis=1).astype(np.int32)
 
-    forced = r1 | r2 | r3
-    p_a = np.where(r1, best_call, np.where(r2, best_riichi, best_kan))
-    p_b = np.where(r1, best_pass, np.where(r2, best_dama, best_non_kan))
+    forced = r0 | r1 | r2 | r3
+    p_a = np.where(r0, best_win, np.where(r1, best_call, np.where(r2, best_riichi, best_kan)))
+    p_b = np.where(r0, best_non_win, np.where(r1, best_pass, np.where(r2, best_dama, best_non_kan)))
 
     logit_a = logits0[p_ar, p_a]
     logit_b = logits0[p_ar, p_b]
@@ -1036,6 +1083,76 @@ def _select_prism_bifurcation_slots(
     k0_out = np.where(forced, f_k0, base_k0).astype(np.int32)
     k1_out = np.where(forced, f_k1, base_k1).astype(np.int32)
     return k0_out, k1_out, forced
+
+
+def _resolve_opd_defensive_count(k_worlds: int, frac: float) -> int:
+    """Resolve defensive world count snapped to `% 4` (for `K >= 8, K % 4 == 0`) for Pallas `% 32`."""
+    k_w = int(k_worlds)
+    f = float(frac)
+    if k_w < 2 or f <= 0.0:
+        return 0
+    raw = max(0, min(k_w - 1, round(k_w * f)))
+    if raw <= 0:
+        return 0
+    if k_w >= 8 and (k_w % 4) == 0:
+        snapped = round((k_w * f) / 4.0) * 4
+        return max(4, min(k_w - 4, snapped))
+    if k_w >= 4 and (k_w % 2) == 0 and raw >= 2:
+        snapped = round((k_w * f) / 2.0) * 2
+        return max(2, min(k_w - 2, snapped))
+    return raw
+
+
+def _extract_opd_genbutsu_u8(tok_arr: np.ndarray) -> np.ndarray:
+    """Extract strictly public `[G, 3, 34]` uint8 genbutsu mask from v7.2 public tokens."""
+    sel = tok_arr[:, 0:34, (28, 34, 40, 96, 97, 98)]
+    if sel.dtype == np.uint16:
+        sel_f = (np.asarray(sel, dtype=np.uint32) << np.uint32(16)).view(np.float32)
+    else:
+        sel_f = np.asarray(sel, dtype=np.float32)
+    hi = sel_f > 0.5
+    return np.ascontiguousarray(np.swapaxes(hi[:, :, 0:3] | hi[:, :, 3:6], 1, 2), dtype=np.uint8)
+
+
+def _compute_b1_mis_ll_batch_np(
+    worlds_u8: np.ndarray,
+    world_valid: np.ndarray,
+    b1_probs: np.ndarray,
+    zone_sz: np.ndarray,
+    *,
+    def_cnt: int,
+    def_temp: float = 1.35,
+) -> np.ndarray:
+    """Exact Veach-Guibas balance-heuristic MIS `log_lik_delta [G, K]` fallback for B1/B2 worlds."""
+    g_sz, k_w = int(worlds_u8.shape[0]), int(worlds_u8.shape[1])
+    ll_out = np.zeros((g_sz, k_w), dtype=np.float32)
+    d_n = max(0, min(int(def_cnt), k_w - 1))
+    if d_n <= 0 or def_temp <= 1.0 + 1.0e-6:
+        return ll_out
+    k_main = k_w - d_n
+    inv_gap = np.float32(1.0 - 1.0 / float(def_temp))
+    log_w_main = np.float32(math.log(float(k_main) / float(k_w)))
+    log_w_def = np.float32(math.log(float(d_n) / float(k_w)))
+
+    rc = np.maximum(np.asarray(zone_sz, dtype=np.float32), 1.0)[:, :, None]
+    log_b1 = np.log(np.maximum(np.asarray(b1_probs, dtype=np.float32) / rc, 1.0e-5))
+    s_b1 = np.einsum("gkzt,gzt->gk", worlds_u8.astype(np.float32), log_b1)
+    neg_delta = (-inv_gap * s_b1).astype(np.float32)
+
+    valid = world_valid > 0
+    main_v = valid.copy()
+    main_v[:, k_main:] = False
+    for gi in range(g_sz):
+        ref = main_v[gi] if bool(np.any(main_v[gi])) else valid[gi]
+        if not bool(np.any(ref)):
+            continue
+        x_ref = neg_delta[gi, ref]
+        mx = float(np.max(x_ref))
+        log_z_ratio = mx + math.log(float(np.mean(np.exp(x_ref - mx))))
+        r_k = neg_delta[gi] - np.float32(log_z_ratio)
+        ll_g = -np.logaddexp(log_w_main, log_w_def + r_k)
+        ll_out[gi] = np.where(valid[gi], np.clip(ll_g, -12.0, 12.0), 0.0).astype(np.float32)
+    return ll_out
 
 
 def _put_one(arr: np.ndarray, device: jax.Device | jax.sharding.Sharding) -> jax.Array:
@@ -1669,7 +1786,12 @@ class Hydra3TpuTrainer:
         self._opd_bnet_sample_fn: Any | None = None
         self._opd_stage1_fn: Any | None = None
         self._opd_stage2_actor_fn: Any | None = None
+        self._opd_stage2_actor_flat_fn: Any | None = None
+        self._opd_stage2_flat_cap: int = 0
         self._opd_stage2_boot_fn: Any | None = None
+        self._opd_hard_mask_fn: Any | None = None
+        self._opd_stage1_reduce_fn: Any | None = None
+        self._opd_target_reduce_fn: Any | None = None
         self._opd_rng = np.random.default_rng(self.seed + 77177)
         self._compile_fns()
 
@@ -3431,6 +3553,36 @@ class Hydra3TpuTrainer:
             opd_targets_all: OpdTargetsAll | None = None,
         ) -> tuple[ParamsDict, dict[str, jax.Array]]:
             grp_indices = jnp.arange(n_grp_mb, dtype=jnp.int32) + mb_start
+            # P0-02 FIX: precompute global OPD weight denominator across all groups BEFORE
+            # lax.scan so a sparse 1-root microbatch group never gets 17.3x inflated gradient.
+            opd_inv_global_w: jax.Array | None = None
+            if opd_targets_all is not None:
+                lc_all_i32 = pkts_all.legal_counts.astype(jnp.int32)
+                opd_valid_sig = jnp.where(
+                    jnp.arange(32, dtype=jnp.int32)[None, None, :] < lc_all_i32[:, :, None],
+                    jnp.maximum(opd_targets_all.sigma_star.astype(jnp.float32), 0.0),
+                    0.0,
+                )
+                opd_mask_all = (
+                    (lc_all_i32 >= 2)
+                    & hero_all.astype(jnp.bool_)
+                    & opd_targets_all.hard_mask.astype(jnp.bool_)
+                    & (jnp.sum(opd_valid_sig, axis=-1) > 1.0e-30)
+                )
+                opd_w_all = jnp.where(
+                    opd_mask_all,
+                    jnp.maximum(opd_targets_all.surp_w.astype(jnp.float32), 0.0),
+                    0.0,
+                )
+                opd_w_sum = jnp.sum(opd_w_all)
+                opd_global_w = jnp.maximum(opd_w_sum, jnp.float32(1.0))
+                opd_inv_global_w = lax.stop_gradient(
+                    jnp.where(
+                        opd_w_sum > 0.0,
+                        jnp.float32(n_grp_total) / opd_global_w,
+                        jnp.float32(0.0),
+                    )
+                )
 
             def _fetch_actor_grp(g_idx: jax.Array):
                 pkt_m = jax.tree.map(
@@ -3527,6 +3679,7 @@ class Hydra3TpuTrainer:
                     opd_surp_w=opd_m.surp_w if opd_m is not None else None,
                     opd_delta_jensen=opd_m.delta_jensen if opd_m is not None else None,
                     opd_gamma_purif=opd_m.gamma_purif if opd_m is not None else None,
+                    opd_inv_global_w=opd_inv_global_w,
                     kernel_ops=kops,
                 )
 
@@ -3566,7 +3719,41 @@ class Hydra3TpuTrainer:
                 g_init = jax.tree.map(jnp.zeros_like, actor_params)
                 g_acc_flat, aux_stack = lax.scan(_scan_body_plain, g_init, grp_indices)
 
-            if rl_cfg.adaptive_dr_cstar:
+            _opd_weighted_keys = (
+                "loss_opd",
+                "opd_kl_rev",
+                "opd_kl_fwd",
+                "opd_top1_overlap",
+                "opd_override_rate",
+                "opd_jensen_gap",
+                "opd_purif_gamma",
+            )
+            if "opd_active_rows" in aux_stack:
+                opd_rows_s = jnp.maximum(aux_stack["opd_active_rows"].astype(jnp.float32), 0.0)
+                opd_w_s = (
+                    jnp.maximum(aux_stack["opd_active_weight"].astype(jnp.float32), 0.0)
+                    if "opd_active_weight" in aux_stack
+                    else opd_rows_s
+                )
+                opd_grp_w = jnp.where(
+                    opd_rows_s > 0.0, jnp.where(opd_w_s > 0.0, opd_w_s, opd_rows_s), 0.0
+                )
+                opd_grp_w_sum = jnp.sum(opd_grp_w)
+                opd_inv_w_sum = jnp.where(
+                    opd_grp_w_sum > 0.0, 1.0 / jnp.maximum(opd_grp_w_sum, 1.0e-30), 0.0
+                )
+                mb_aux = {}
+                for k, v in aux_stack.items():
+                    if (rl_cfg.adaptive_dr_cstar and k in ("cstar_num4", "cstar_den4")) or k in (
+                        "opd_active_rows",
+                        "opd_active_weight",
+                    ):
+                        mb_aux[k] = jnp.sum(v, axis=0)
+                    elif k in _opd_weighted_keys:
+                        mb_aux[k] = jnp.sum(opd_grp_w * v, axis=0) * opd_inv_w_sum
+                    else:
+                        mb_aux[k] = jnp.mean(v, axis=0)
+            elif rl_cfg.adaptive_dr_cstar:
                 mb_aux = {
                     k: (
                         jnp.sum(v, axis=0)
@@ -6107,6 +6294,7 @@ class Hydra3TpuTrainer:
         ref_action_ids_np: np.ndarray | None,
         *,
         prism_regime_splits: bool = False,
+        tok_pub_root: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """100% vectorized NumPy root selection (50% actor / 25% critic / 25% unif != k_ch)."""
         P = int(lcs_root.shape[0])
@@ -6144,7 +6332,7 @@ class Hydra3TpuTrainer:
 
         if prism_regime_splits:
             k_ch, k_alt, forced_mask = _select_prism_bifurcation_slots(
-                logits0, lcs_root, desc_bk_root, k_ch, k_alt
+                logits0, lcs_root, desc_bk_root, k_ch, k_alt, tok_pub_root=tok_pub_root
             )
         else:
             forced_mask = np.zeros((P,), dtype=np.bool_)
@@ -6170,6 +6358,7 @@ class Hydra3TpuTrainer:
         ref_action_ids_np: np.ndarray | None,
         *,
         prism_regime_splits: bool = False,
+        tok_pub_root: np.ndarray | None = None,
     ) -> tuple[
         np.ndarray,
         np.ndarray,
@@ -6218,7 +6407,7 @@ class Hydra3TpuTrainer:
 
         if prism_regime_splits:
             k_0, k_1, forced_mask = _select_prism_bifurcation_slots(
-                logits0, lcs_root, desc_bk_root, k_0, k_1
+                logits0, lcs_root, desc_bk_root, k_0, k_1, tok_pub_root=tok_pub_root
             )
         else:
             forced_mask = np.zeros((P,), dtype=np.bool_)
@@ -6675,6 +6864,7 @@ class Hydra3TpuTrainer:
                 rng,
                 ref_action_ids_np,
                 prism_regime_splits=use_prism_splits,
+                tok_pub_root=root_tok_p128,
             )
         else:
             aid_ch, aid_alt, desc_ch, desc_alt, valid_p, prism_forced = (
@@ -6687,6 +6877,7 @@ class Hydra3TpuTrainer:
                     rng,
                     ref_action_ids_np,
                     prism_regime_splits=use_prism_splits,
+                    tok_pub_root=root_tok_p128,
                 )
             )
             aid_alt2 = None
@@ -7015,13 +7206,12 @@ class Hydra3TpuTrainer:
         rl_cfg = self.rl_cfg
         k_worlds = max(1, int(rl_cfg.opd_k_worlds))
         m_sh_cfg = max(1, min(32, int(rl_cfg.opd_shortlist_m)))
-        pool_bs = max(512, k_worlds * m_sh_cfg)
-        def_frac = max(0.0, min(1.0, float(rl_cfg.opd_defensive_anchor_frac)))
-        def_cnt = (
-            min(k_worlds - 1, round(def_frac * k_worlds))
-            if (def_frac > 0.0 and k_worlds >= 2)
-            else 0
+        pool_bs = max(
+            2048 if self.device.platform == "tpu" else 16,
+            k_worlds * m_sh_cfg,
         )
+        def_frac = max(0.0, min(1.0, float(rl_cfg.opd_defensive_anchor_frac)))
+        def_cnt = _resolve_opd_defensive_count(k_worlds, def_frac)
         mext = _try_import_mext()
         if mext is None or not hasattr(mext, "BeliefSearchPool"):
             raise RuntimeError(
@@ -7317,42 +7507,169 @@ class Hydra3TpuTrainer:
 
             self._opd_stage2_boot_fn = _opd_s2_boot
 
+        if self._opd_hard_mask_fn is None:
+            margin_thr_loc = float(rl_cfg.opd_hard_margin_thr)
+
+            @jax.jit
+            def _opd_hard_mask_jit(
+                old_t: jax.Array,
+                ema_t: jax.Array,
+                g_idx: jax.Array,
+                r_idx: jax.Array,
+                lc_p: jax.Array,
+                desc_p: jax.Array,
+                tok_p: jax.Array,
+            ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                old_g = old_t[g_idx, r_idx]
+                ema_g = ema_t[g_idx, r_idx]
+                hard_m = compute_hard_turn_mask(
+                    old_g, lc_p, desc_p, tok_p, margin_thr=margin_thr_loc
+                )
+                return hard_m, old_g, ema_g
+
+            self._opd_hard_mask_fn = _opd_hard_mask_jit
+
+        if self._opd_stage1_reduce_fn is None:
+            tau_s1_loc = float(rl_cfg.opd_tau)
+
+            @jax.jit
+            def _opd_stage1_reduce_jit(
+                old_p: jax.Array,
+                lc_p: jax.Array,
+                desc_p: jax.Array,
+                tok_p: jax.Array,
+                q0_p: jax.Array,
+                ll_p: jax.Array,
+                wv_p: jax.Array,
+            ) -> tuple[
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+                jax.Array,
+            ]:
+                w_norm_r, ess_r, vfrac_r = compute_ess_bayes_weights(ll_p, wv_p)
+                flags_r = extract_public_turn_flags(desc_p, lc_p, tok_p)
+                cert_top_r = _extract_cert_top_mask(flags_r, desc_p, lc_p, tok_p)
+                q_bar_r = jnp.einsum("gk,gka->ga", w_norm_r, q0_p)
+                esc_r = select_stage2_escalation(
+                    old_p,
+                    q_bar_r,
+                    lc_p,
+                    flags_r.is_riichi_node,
+                    flags_r.is_oorasu,
+                    tau=tau_s1_loc,
+                )
+                return (
+                    w_norm_r,
+                    ess_r,
+                    vfrac_r,
+                    flags_r.cert_bottom_mask,
+                    cert_top_r,
+                    flags_r.is_opp_riichi,
+                    q_bar_r,
+                    esc_r,
+                )
+
+            self._opd_stage1_reduce_fn = _opd_stage1_reduce_jit
+
+        if self._opd_target_reduce_fn is None:
+            tau_t_loc = float(rl_cfg.opd_tau)
+            beta_eq_loc = float(rl_cfg.opd_beta_eq)
+            c_q_loc = float(rl_cfg.opd_c_q)
+            z0_loc = float(rl_cfg.opd_purif_z0)
+
+            @jax.jit
+            def _opd_target_reduce_jit(
+                old_p: jax.Array,
+                ema_p: jax.Array,
+                lc_p: jax.Array,
+                q0_p: jax.Array,
+                w_norm_p: jax.Array,
+                ess_p: jax.Array,
+                vfrac_p: jax.Array,
+                sh_mask_p: jax.Array,
+                u_leaf_p: jax.Array,
+                cb_mask_p: jax.Array,
+                ct_mask_p: jax.Array,
+            ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+                tgt_r = compute_purified_search_target(
+                    old_p,
+                    lc_p,
+                    q0_p,
+                    w_norm_p,
+                    ess_p,
+                    vfrac_p,
+                    shortlist_mask=sh_mask_p,
+                    u_leaf=u_leaf_p,
+                    eq_logits=ema_p,
+                    cert_bottom_mask=cb_mask_p,
+                    cert_top_mask=ct_mask_p,
+                    tau_opd=tau_t_loc,
+                    beta_eq=beta_eq_loc,
+                    c_q=c_q_loc,
+                    welch_z0=z0_loc,
+                )
+                return tgt_r.sigma_star, tgt_r.w_surp, tgt_r.delta_jensen, tgt_r.gamma_purif
+
+            self._opd_target_reduce_fn = _opd_target_reduce_jit
+
         sp = self._opd_search_pool
+        max_roots = max(1, int(rl_cfg.opd_max_roots))
+        cap_n = max(1, max_roots * 4)
+        n_cap = len(captured_roots)
         grp_ids = np.asarray([r[0] for r in captured_roots], dtype=np.int32)
         row_ids = np.asarray([r[1] for r in captured_roots], dtype=np.int32)
-        old_g_np = np.asarray(
-            jax.device_get(old_all[jnp.asarray(grp_ids), jnp.asarray(row_ids)]), dtype=np.float32
-        )
-        ema_g_np = (
-            np.asarray(
-                jax.device_get(ema_all[jnp.asarray(grp_ids), jnp.asarray(row_ids)]),
-                dtype=np.float32,
-            )
-            if use_eq_anchor
-            else None
-        )
         tok_all = np.stack([r[3] for r in captured_roots], axis=0)
         ev_all = np.stack([r[4] for r in captured_roots], axis=0)
         el_all = np.asarray([r[5] for r in captured_roots], dtype=np.int32)
         desc_all = np.stack([r[6] for r in captured_roots], axis=0)
         lc_all = np.asarray([r[7] for r in captured_roots], dtype=np.int32)
 
-        hard_f = np.asarray(
-            compute_hard_turn_mask(
-                jnp.asarray(old_g_np),
-                jnp.asarray(lc_all),
-                jnp.asarray(desc_all),
-                jnp.asarray(tok_all),
-                margin_thr=rl_cfg.opd_hard_margin_thr,
-            ),
-            dtype=np.bool_,
+        hard_f = np.zeros((n_cap,), dtype=np.bool_)
+        old_g_np = np.zeros((n_cap, 32), dtype=np.float32)
+        ema_g_np: np.ndarray | None = (
+            np.zeros((n_cap, 32), dtype=np.float32) if use_eq_anchor else None
         )
+        ema_src_d = ema_all if use_eq_anchor else old_all
+        for off in range(0, n_cap, cap_n):
+            take = min(cap_n, n_cap - off)
+            if take == cap_n:
+                g_p = grp_ids[off : off + cap_n]
+                r_p = row_ids[off : off + cap_n]
+                lc_p = lc_all[off : off + cap_n]
+                d_p = desc_all[off : off + cap_n]
+                t_p = tok_all[off : off + cap_n]
+            else:
+                g_p = np.zeros((cap_n,), dtype=np.int32)
+                r_p = np.zeros((cap_n,), dtype=np.int32)
+                lc_p = np.zeros((cap_n,), dtype=np.int32)
+                d_p = np.zeros((cap_n, 32, 16), dtype=np.int8)
+                t_p = np.zeros((cap_n, 39, 128), dtype=np.uint16)
+                g_p[:take] = grp_ids[off : off + take]
+                r_p[:take] = row_ids[off : off + take]
+                lc_p[:take] = lc_all[off : off + take]
+                d_p[:take] = desc_all[off : off + take]
+                t_p[:take] = tok_all[off : off + take]
+            hf_d, og_d, eg_d = self._opd_hard_mask_fn(
+                old_all,
+                ema_src_d,
+                *_put_tuple((g_p, r_p, lc_p, d_p, t_p), self._sharding),
+            )
+            hf_h, og_h, eg_h = jax.device_get((hf_d, og_d, eg_d))
+            hard_f[off : off + take] = np.asarray(hf_h[:take], dtype=np.bool_)
+            old_g_np[off : off + take] = np.asarray(og_h[:take], dtype=np.float32)
+            if ema_g_np is not None:
+                ema_g_np[off : off + take] = np.asarray(eg_h[:take], dtype=np.float32)
+
         keep_idx = np.flatnonzero(hard_f)
         if keep_idx.size == 0:
             return OpdTargetsAll(
                 *_put_tuple((sigma_out, hard_out, surp_out, jensen_out, gamma_out), self._sharding)
             )
-        max_roots = max(1, int(rl_cfg.opd_max_roots))
         if keep_idx.size > max_roots:
             # P1-14: Seeded uniform sampling across all rollout ticks/minibatches (no prefix bias).
             sel_seed = (int(self.seed) ^ (int(gen) * 0x9E3779B97F4A7C15) ^ 0xA5A5A5A55A5A5A5A) & (
@@ -7362,6 +7679,7 @@ class Hydra3TpuTrainer:
             keep_idx = np.sort(sel_rng.choice(keep_idx, size=max_roots, replace=False))
         g_cnt = int(keep_idx.size)
         kept_roots = [captured_roots[int(i)] for i in keep_idx]
+        sb_all = [bytes(root[2]) for root in kept_roots]
         old_k = old_g_np[keep_idx]
         ema_k = ema_g_np[keep_idx] if ema_g_np is not None else None
         tok_k = tok_all[keep_idx]
@@ -7369,6 +7687,7 @@ class Hydra3TpuTrainer:
         el_k = el_all[keep_idx]
         desc_k = desc_all[keep_idx]
         lc_k = lc_all[keep_idx]
+        gb_np = _extract_opd_genbutsu_u8(tok_k)
 
         worlds_all = np.zeros((g_cnt, k_worlds, 4, 37), dtype=np.uint8)
         wvalid_all = np.zeros((g_cnt, k_worlds), dtype=np.uint8)
@@ -7380,6 +7699,7 @@ class Hydra3TpuTrainer:
         opd_wave_cap = max(512, k_worlds) if self.device.platform == "tpu" else max(k_worlds, 16)
         wave_g = max(1, opd_wave_cap // k_worlds)
 
+        row_sums_all: np.ndarray | None = None
         b1_probs_all: np.ndarray | None = None
         b2_wait_probs_all: np.ndarray | None = None
         use_bnet_sampler = (
@@ -7392,8 +7712,8 @@ class Hydra3TpuTrainer:
             row_sums_all = np.zeros((g_cnt, 4), dtype=np.int32)
             col_sums_all = np.zeros((g_cnt, 37), dtype=np.int32)
             rii_mask_all = np.zeros((g_cnt,), dtype=np.int32)
-            for ri, root in enumerate(kept_roots):
-                meta_sw = mext.sample_conserved_worlds_b1_b2(sp, root[2], K=0, seed=0)
+            for ri, sb in enumerate(sb_all):
+                meta_sw = mext.sample_conserved_worlds_b1_b2(sp, sb, K=0, seed=0)
                 row_sums_all[ri] = np.asarray(meta_sw["zone_sz"], dtype=np.int32)
                 col_sums_all[ri] = np.asarray(meta_sw["unseen_37"], dtype=np.int32)
                 rii_mask_all[ri] = int(meta_sw["riichi_mask"])
@@ -7444,41 +7764,155 @@ class Hydra3TpuTrainer:
                     b1_probs_all[off : off + take] = np.asarray(b1_h[:take], dtype=np.float32)
                     b2_wait_probs_all[off : off + take] = np.asarray(b2_h[:take], dtype=np.float32)
 
-        for ri, root in enumerate(kept_roots):
-            sb = root[2]
-            r_seed = (base_seed + ri * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
-            if not use_bnet_sampler:
-                b1_i = (
-                    np.ascontiguousarray(b1_probs_all[ri], dtype=np.float32)
-                    if b1_probs_all is not None
-                    else None
+        depth = max(0, int(rl_cfg.opd_rollout_depth))
+        repair_batch_fn = getattr(mext, "repair_and_validate_riichi_worlds_batch", None)
+        sample_b1b2_batch_fn = getattr(mext, "sample_conserved_worlds_b1_b2_batch", None)
+        inject_batch_fn = getattr(mext, "inject_worlds_priv_extra_and_dealin_batch", None)
+
+        if use_bnet_sampler:
+            # P0-03 FIX: SWAR-repair all Riichi seats to legal tenpai + exact partial furiten ll.
+            if repair_batch_fn is not None:
+                rep = repair_batch_fn(
+                    sp,
+                    sb_all,
+                    np.ascontiguousarray(worlds_all, dtype=np.uint8),
+                    genbutsu_3x34=gb_np,
+                    seed=base_seed,
                 )
-                b2_i = (
-                    np.ascontiguousarray(b2_wait_probs_all[ri], dtype=np.float32)
-                    if b2_wait_probs_all is not None
-                    else None
+                worlds_all[:] = np.asarray(rep["worlds_4x37"], dtype=np.uint8).reshape(
+                    g_cnt, k_worlds, 4, 37
                 )
-                sw = mext.sample_conserved_worlds_b1_b2(
+                wvalid_all &= np.asarray(rep["world_valid"], dtype=np.uint8).reshape(
+                    g_cnt, k_worlds
+                )
+                fur_pen = np.asarray(
+                    rep.get("furiten_penalty", rep.get("log_lik_delta", 0.0)), dtype=np.float32
+                )
+                ll_delta_all[:] = np.where(
+                    wvalid_all > 0, np.clip(ll_delta_all + fur_pen, -12.0, 12.0), 0.0
+                ).astype(np.float32)
+        else:
+            # P1-02 + P1-11 FIX: multi-threaded C++ B1/B2 batch sampler + balance-heuristic MIS ll.
+            if sample_b1b2_batch_fn is not None:
+                sw_b = sample_b1b2_batch_fn(
+                    sp,
+                    sb_all,
+                    (
+                        np.ascontiguousarray(b1_probs_all, dtype=np.float32)
+                        if b1_probs_all is not None
+                        else None
+                    ),
+                    (
+                        np.ascontiguousarray(b2_wait_probs_all, dtype=np.float32)
+                        if b2_wait_probs_all is not None
+                        else None
+                    ),
+                    K=k_worlds,
+                    seed=base_seed,
+                    defensive_temp=1.35,
+                    defensive_count=def_cnt,
+                    genbutsu_3x34=gb_np,
+                )
+                worlds_all[:] = np.asarray(sw_b["worlds_4x37"], dtype=np.uint8).reshape(
+                    g_cnt, k_worlds, 4, 37
+                )
+                wvalid_all[:] = np.asarray(sw_b["world_valid"], dtype=np.uint8).reshape(
+                    g_cnt, k_worlds
+                )
+                sw_ll = sw_b.get("log_lik_delta", sw_b.get("ll_delta"))
+                if sw_ll is not None:
+                    ll_delta_all[:] = np.where(
+                        wvalid_all > 0,
+                        np.clip(
+                            np.asarray(sw_ll, dtype=np.float32).reshape(g_cnt, k_worlds),
+                            -12.0,
+                            12.0,
+                        ),
+                        0.0,
+                    ).astype(np.float32)
+                elif b1_probs_all is not None and row_sums_all is not None:
+                    ll_delta_all[:] = _compute_b1_mis_ll_batch_np(
+                        worlds_all,
+                        wvalid_all,
+                        b1_probs_all,
+                        row_sums_all,
+                        def_cnt=def_cnt,
+                        def_temp=1.35,
+                    )
+            else:
+                zone_sz_fb = np.zeros((g_cnt, 4), dtype=np.int32)
+                has_cpp_ll = False
+                for ri, sb in enumerate(sb_all):
+                    r_seed = (base_seed + ri * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+                    b1_i = (
+                        np.ascontiguousarray(b1_probs_all[ri], dtype=np.float32)
+                        if b1_probs_all is not None
+                        else None
+                    )
+                    b2_i = (
+                        np.ascontiguousarray(b2_wait_probs_all[ri], dtype=np.float32)
+                        if b2_wait_probs_all is not None
+                        else None
+                    )
+                    sw = mext.sample_conserved_worlds_b1_b2(
+                        sp,
+                        sb,
+                        b1_probs=b1_i,
+                        b2_wait_probs=b2_i,
+                        K=k_worlds,
+                        seed=r_seed,
+                        defensive_temp=1.35,
+                        defensive_count=def_cnt,
+                    )
+                    worlds_all[ri] = np.asarray(sw["worlds_4x37"], dtype=np.uint8)
+                    wvalid_all[ri] = np.asarray(sw["world_valid"], dtype=np.uint8)
+                    zone_sz_fb[ri] = np.asarray(sw["zone_sz"], dtype=np.int32)
+                    sw_ll_i = sw.get("log_lik_delta", sw.get("ll_delta"))
+                    if sw_ll_i is not None:
+                        has_cpp_ll = True
+                        ll_delta_all[ri] = np.where(
+                            wvalid_all[ri] > 0,
+                            np.clip(np.asarray(sw_ll_i, dtype=np.float32), -12.0, 12.0),
+                            0.0,
+                        ).astype(np.float32)
+                if (not has_cpp_ll) and (b1_probs_all is not None):
+                    ll_delta_all[:] = _compute_b1_mis_ll_batch_np(
+                        worlds_all,
+                        wvalid_all,
+                        b1_probs_all,
+                        zone_sz_fb,
+                        def_cnt=def_cnt,
+                        def_temp=1.35,
+                    )
+
+        need_dealin = bool(depth > 0 and def_frac > 0.0)
+        if inject_batch_fn is not None:
+            inj_b = inject_batch_fn(
+                sp,
+                sb_all,
+                np.ascontiguousarray(worlds_all, dtype=np.uint8),
+                np.ascontiguousarray(wvalid_all, dtype=np.uint8),
+                seed=base_seed ^ 0x517CC1B727220A95,
+                payoff=self.u4_np,
+                compute_dealin=need_dealin,
+            )
+            priv_all[:] = np.asarray(inj_b["priv_extra_u16"], dtype=np.uint16).reshape(
+                g_cnt, k_worlds, 39, PRIV_EXTRA_COLS
+            )
+            dealin_all[:] = np.asarray(inj_b["deal_in_prob"], dtype=np.float32).reshape(g_cnt, 34)
+        else:
+            for ri, sb in enumerate(sb_all):
+                r_seed = (base_seed + ri * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+                inj = mext.inject_worlds_priv_extra_and_dealin(
                     sp,
                     sb,
-                    b1_probs=b1_i,
-                    b2_wait_probs=b2_i,
-                    K=k_worlds,
-                    seed=r_seed,
-                    defensive_count=def_cnt,
+                    worlds_all[ri],
+                    wvalid_all[ri],
+                    seed=r_seed ^ 0x517CC1B727220A95,
+                    payoff=self.u4_np,
                 )
-                worlds_all[ri] = np.asarray(sw["worlds_4x37"], dtype=np.uint8)
-                wvalid_all[ri] = np.asarray(sw["world_valid"], dtype=np.uint8)
-            inj = mext.inject_worlds_priv_extra_and_dealin(
-                sp,
-                sb,
-                worlds_all[ri],
-                wvalid_all[ri],
-                seed=r_seed ^ 0x517CC1B727220A95,
-                payoff=self.u4_np,
-            )
-            priv_all[ri] = np.asarray(inj["priv_extra_u16"], dtype=np.uint16)
-            dealin_all[ri] = np.asarray(inj["deal_in_prob"], dtype=np.float32)
+                priv_all[ri] = np.asarray(inj["priv_extra_u16"], dtype=np.uint16)
+                dealin_all[ri] = np.asarray(inj["deal_in_prob"], dtype=np.float32)
 
         q_priv_0 = np.zeros((g_cnt, k_worlds, 32), dtype=np.float32)
         for off in range(0, g_cnt, wave_g):
@@ -7509,64 +7943,120 @@ class Hydra3TpuTrainer:
                 jax.device_get(
                     self._opd_stage1_fn(
                         privq_ema_infer,
-                        _put_one(t_w, self._sharding),
-                        _put_one(e_w, self._sharding),
-                        _put_one(el_w, self._sharding),
-                        _put_one(d_w, self._sharding),
-                        _put_one(lc_w, self._sharding),
-                        _put_one(p_w, self._sharding),
+                        *_put_tuple((t_w, e_w, el_w, d_w, lc_w, p_w), self._sharding),
                     )
                 ),
                 dtype=np.float32,
             )
             q_priv_0[off : off + take] = q_wave[:take]
 
-        w_norm, ess_ratio, valid_frac = compute_ess_bayes_weights(
-            jnp.asarray(ll_delta_all), jnp.asarray(wvalid_all)
+        # P1-10 FIX: pad Stage-1 reduction to static [max_roots, ...] inside ONE @jax.jit.
+        if g_cnt == max_roots:
+            old_pad = old_k
+            lc_pad = lc_k
+            desc_pad = desc_k
+            tok_pad = tok_k
+            q0_pad = q_priv_0
+            ll_pad = ll_delta_all
+            wv_pad = wvalid_all
+        else:
+            old_pad = np.zeros((max_roots, 32), dtype=np.float32)
+            lc_pad = np.zeros((max_roots,), dtype=np.int32)
+            desc_pad = np.zeros((max_roots, 32, 16), dtype=np.int8)
+            tok_pad = np.zeros((max_roots, 39, 128), dtype=np.uint16)
+            q0_pad = np.zeros((max_roots, k_worlds, 32), dtype=np.float32)
+            ll_pad = np.zeros((max_roots, k_worlds), dtype=np.float32)
+            wv_pad = np.zeros((max_roots, k_worlds), dtype=np.uint8)
+            old_pad[:g_cnt] = old_k
+            lc_pad[:g_cnt] = lc_k
+            desc_pad[:g_cnt] = desc_k
+            tok_pad[:g_cnt] = tok_k
+            q0_pad[:g_cnt] = q_priv_0
+            ll_pad[:g_cnt] = ll_delta_all
+            wv_pad[:g_cnt] = wvalid_all
+
+        old_p_d, lc_p_d, desc_p_d, tok_p_d, q0_p_d, ll_p_d, wv_p_d = _put_tuple(
+            (old_pad, lc_pad, desc_pad, tok_pad, q0_pad, ll_pad, wv_pad), self._sharding
         )
-        desc_k_j = jnp.asarray(desc_k)
-        lc_k_j = jnp.asarray(lc_k)
-        tok_k_j = jnp.asarray(tok_k)
-        flags = extract_public_turn_flags(desc_k_j, lc_k_j, tok_k_j)
-        cert_top_k = _extract_cert_top_mask(flags, desc_k_j, lc_k_j, tok_k_j)
-        q_bar_0 = jnp.einsum("gk,gka->ga", w_norm, jnp.asarray(q_priv_0))
-        esc_mask = np.asarray(
-            select_stage2_escalation(
-                jnp.asarray(old_k),
-                q_bar_0,
-                lc_k_j,
-                flags.is_riichi_node,
-                flags.is_oorasu,
-                tau=rl_cfg.opd_tau,
-            ),
-            dtype=np.bool_,
+        (
+            w_norm_d,
+            ess_ratio_d,
+            valid_frac_d,
+            cb_mask_d,
+            cert_top_d,
+            opp_rii_d,
+            q_bar_0_d,
+            esc_mask_d,
+        ) = self._opd_stage1_reduce_fn(old_p_d, lc_p_d, desc_p_d, tok_p_d, q0_p_d, ll_p_d, wv_p_d)
+        q_bar_h, cb_h, opp_rii_h, esc_h = jax.device_get(
+            (q_bar_0_d, cb_mask_d, opp_rii_d, esc_mask_d)
         )
-        u_leaf_arr: jax.Array | None = None
-        shortlist_arr: jax.Array | None = None
-        depth = max(0, int(rl_cfg.opd_rollout_depth))
+        esc_mask = np.asarray(esc_h[:g_cnt], dtype=np.bool_)
+
+        sh_mask_pad = np.zeros((max_roots, 32), dtype=np.bool_)
+        u_leaf_pad: np.ndarray | None = None
         if depth > 0 and bool(np.any(esc_mask)):
             m_sh = m_sh_cfg
-            q_bar_np = np.asarray(q_bar_0, dtype=np.float32)
-            cb_np = np.asarray(flags.cert_bottom_mask, dtype=np.bool_)
-            opp_rii_np = np.asarray(flags.is_opp_riichi, dtype=np.bool_)
+            q_bar_np = np.asarray(q_bar_h[:g_cnt], dtype=np.float32)
+            cb_np = np.asarray(cb_h[:g_cnt], dtype=np.bool_)
+            opp_rii_np = np.asarray(opp_rii_h[:g_cnt], dtype=np.bool_)
             def_anchor_slots = (
                 max(1, round(def_frac * m_sh)) if (def_frac > 0.0 and m_sh >= 2) else 0
             )
-            sh_mask = np.zeros((g_cnt, 32), dtype=np.bool_)
-            u_leaf_np = q_priv_0.copy()
+            u_leaf_pad = q0_pad.copy()
             esc_ids = np.flatnonzero(esc_mask)
-            s2_cap = (
-                max(512, k_worlds * m_sh)
-                if self.device.platform == "tpu"
-                else max(k_worlds * m_sh, 16)
-            )
+            s2_cap = int(sp.batch_size)
             g_wave2 = max(1, s2_cap // max(1, k_worlds * m_sh))
+
+            fps_s2 = getattr(mext, "flat_part_slices", None)
+            use_flat_s2 = (fps_s2 is not None) and (s2_cap >= 16)
+            if use_flat_s2 and (
+                self._opd_stage2_actor_flat_fn is None or self._opd_stage2_flat_cap != s2_cap
+            ):
+                assert fps_s2 is not None
+                s2_flat_slices = fps_s2(s2_cap, 0)
+                s2_cap_loc = s2_cap
+                acfg_loc = self.actor_cfg
+                ro_ops_loc = self.rollout_kernel_ops
+
+                @jax.jit
+                def _opd_s2_actor_flat(
+                    actor_inf: RolloutInferParams,
+                    flat_u32: jax.Array,
+                ) -> jax.Array:
+                    t_u16, ev_u, el_i, db_i, lc_i = _unpack_flat_slice_actor_u32(
+                        flat_u32, s2_cap_loc, s2_flat_slices
+                    )
+                    lc_s = jnp.maximum(lc_i, jnp.int32(1))
+                    out = forward_model(
+                        _as_params_dict(actor_inf),
+                        acfg_loc,
+                        lax.bitcast_convert_type(t_u16, jnp.bfloat16),
+                        events_u32=ev_u,
+                        event_lens=el_i,
+                        desc_bk=db_i,
+                        legal_counts=lc_s,
+                        return_dense_bk=True,
+                        skip_value_head=True,
+                        skip_belief_heads=True,
+                        kernel_ops=ro_ops_loc,
+                    )
+                    assert out.action_logits is not None
+                    valid = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_s[:, None]
+                    return jnp.argmax(
+                        jnp.where(valid, out.action_logits.astype(jnp.float32), -1.0e30), axis=-1
+                    ).astype(jnp.int32)
+
+                self._opd_stage2_actor_flat_fn = _opd_s2_actor_flat
+                self._opd_stage2_flat_cap = s2_cap
+
+            wave_specs: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, list[bytes]]] = []
             for off in range(0, esc_ids.size, g_wave2):
                 sub = esc_ids[off : off + g_wave2]
                 gs = int(sub.size)
                 cands = np.full((gs, m_sh), -1, dtype=np.int32)
                 cand_slots = np.zeros((gs, m_sh), dtype=np.int32)
-                sb_list = [kept_roots[int(i)][2] for i in sub]
+                sb_sub = [sb_all[int(i)] for i in sub]
                 for li, ri in enumerate(sub):
                     lc_i = int(lc_k[ri])
                     ok = np.arange(32) < lc_i
@@ -7585,7 +8075,8 @@ class Hydra3TpuTrainer:
                             idx_i = int(idx)
                             k_act = int(desc_k[ri, idx_i, 1])
                             face_i = int(desc_k[ri, idx_i, 3])
-                            if k_act in (1, 2, 3) and 0 <= face_i < 34:
+                            # P2-05 FIX: exclude KIND_RIICHI_DISCARD (3) from defensive fold shortlist.
+                            if k_act in (1, 2) and 0 <= face_i < 34:
                                 disc_cands.append(
                                     (float(dealin_all[ri, face_i]), -float(sc[idx_i]), idx_i)
                                 )
@@ -7602,51 +8093,79 @@ class Hydra3TpuTrainer:
                             picks.append(int(idx))
                     act_ids_row = kept_roots[int(ri)][8]
                     for si, pk in enumerate(picks):
-                        sh_mask[ri, pk] = True
+                        sh_mask_pad[ri, pk] = True
                         cand_slots[li, si] = pk
                         cands[li, si] = int(act_ids_row[pk])
+                wave_specs.append((off, sub, cands, cand_slots, sb_sub))
+
+            def _load_s2_wave(slot_i: int, wi_idx: int) -> None:
+                w_off, w_sub, w_cands, _, w_sbs = wave_specs[wi_idx]
                 sp.load_stage2_wave(
-                    0,
-                    sb_list,
-                    worlds_all[sub],
-                    cands,
-                    world_valid=wvalid_all[sub],
-                    wave_seed=(base_seed + off * 1315423911) & ((1 << 64) - 1),
+                    slot_i,
+                    w_sbs,
+                    worlds_all[w_sub],
+                    w_cands,
+                    world_valid=wvalid_all[w_sub],
+                    wave_seed=(base_seed + w_off * 1315423911) & ((1 << 64) - 1),
                     payoff=self.u4_np,
                 )
+
+            if wave_specs:
+                _load_s2_wave(0, 0)
+            for wi, (_off, sub, cands, cand_slots, _sb_sub) in enumerate(wave_specs):
+                cur_slot = wi & 1
+                gs = int(sub.size)
                 n_lanes = gs * m_sh * k_worlds
                 for _d in range(depth):
-                    sv = sp.get_slot_views(0)
+                    sv = sp.get_slot_views(cur_slot)
                     if int(sv["n_active"]) == 0:
                         break
-                    acts_full = np.asarray(
-                        jax.device_get(
-                            self._opd_stage2_actor_fn(
-                                actor_ema_infer,
-                                _put_one(np.asarray(sv["tok_pub_u16"][:s2_cap]), self._sharding),
-                                _put_one(np.asarray(sv["events_u32"][:s2_cap]), self._sharding),
-                                _put_one(
-                                    np.asarray(sv["event_lens"][:s2_cap], dtype=np.int32),
-                                    self._sharding,
-                                ),
-                                _put_one(np.asarray(sv["desc_bk"][:s2_cap]), self._sharding),
-                                _put_one(
-                                    np.maximum(
-                                        np.asarray(sv["legal_counts"][:s2_cap], dtype=np.int32), 1
+                    if (
+                        use_flat_s2
+                        and (self._opd_stage2_actor_flat_fn is not None)
+                        and ("flat_pub_u32" in sv)
+                    ):
+                        acts_full = np.asarray(
+                            jax.device_get(
+                                self._opd_stage2_actor_flat_fn(
+                                    actor_ema_infer,
+                                    _put_one(np.asarray(sv["flat_pub_u32"]), self._sharding),
+                                )
+                            ),
+                            dtype=np.int32,
+                        )
+                    else:
+                        acts_full = np.asarray(
+                            jax.device_get(
+                                self._opd_stage2_actor_fn(
+                                    actor_ema_infer,
+                                    *_put_tuple(
+                                        (
+                                            np.asarray(sv["tok_pub_u16"][:s2_cap]),
+                                            np.asarray(sv["events_u32"][:s2_cap]),
+                                            np.asarray(sv["event_lens"][:s2_cap], dtype=np.int32),
+                                            np.asarray(sv["desc_bk"][:s2_cap]),
+                                            np.maximum(
+                                                np.asarray(
+                                                    sv["legal_counts"][:s2_cap], dtype=np.int32
+                                                ),
+                                                1,
+                                            ),
+                                        ),
+                                        self._sharding,
                                     ),
-                                    self._sharding,
-                                ),
-                            )
-                        ),
-                        dtype=np.int32,
-                    )
+                                )
+                            ),
+                            dtype=np.int32,
+                        )
                     sp.step_wave(
-                        0, acts_full[:n_lanes], actions_are_cand_idx=True, payoff=self.u4_np
+                        cur_slot, acts_full[:n_lanes], actions_are_cand_idx=True, payoff=self.u4_np
                     )
-                sp.encode_open_leaves_priv(0)
-                sv_f = sp.get_slot_views(0)
+                sp.encode_open_leaves_priv(cur_slot)
+                sv_f = sp.get_slot_views(cur_slot)
                 leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
                 open_f = np.asarray(sv_f["active"][:n_lanes]) > 0
+                boot_d: jax.Array | None = None
                 if bool(np.any(open_f)):
                     # P0-04: PrivQ rank4_logits axis-1 is actor-relative -> evaluate Hero via
                     # rel_hero = (root_seat - actor_seat) & 3 on 100% of open leaves.
@@ -7654,24 +8173,25 @@ class Hydra3TpuTrainer:
                         np.asarray(sv_f["root_seat"][:s2_cap], dtype=np.int32)
                         - np.asarray(sv_f["actor_seat"][:s2_cap], dtype=np.int32)
                     ) & 3
-                    boot_full = np.asarray(
-                        jax.device_get(
-                            self._opd_stage2_boot_fn(
-                                privq_boot_infer,
-                                _put_one(np.asarray(sv_f["tok_pub_u16"][:s2_cap]), self._sharding),
-                                _put_one(
-                                    np.asarray(sv_f["priv_extra_u16"][:s2_cap]), self._sharding
-                                ),
-                                _put_one(np.asarray(sv_f["events_u32"][:s2_cap]), self._sharding),
-                                _put_one(
-                                    np.asarray(sv_f["event_lens"][:s2_cap], dtype=np.int32),
-                                    self._sharding,
-                                ),
-                                _put_one(rel_hero_s2, self._sharding),
-                            )
+                    boot_d = self._opd_stage2_boot_fn(
+                        privq_boot_infer,
+                        *_put_tuple(
+                            (
+                                np.asarray(sv_f["tok_pub_u16"][:s2_cap]),
+                                np.asarray(sv_f["priv_extra_u16"][:s2_cap]),
+                                np.asarray(sv_f["events_u32"][:s2_cap]),
+                                np.asarray(sv_f["event_lens"][:s2_cap], dtype=np.int32),
+                                rel_hero_s2,
+                            ),
+                            self._sharding,
                         ),
-                        dtype=np.float32,
                     )
+                    _prefetch_d2h(boot_d)
+                # P1-12: overlap next wave's host load_stage2_wave on alternate slot with TPU boot!
+                if wi + 1 < len(wave_specs):
+                    _load_s2_wave(cur_slot ^ 1, wi + 1)
+                if boot_d is not None:
+                    boot_full = np.asarray(jax.device_get(boot_d), dtype=np.float32)
                     leaf_u = np.where(open_f, boot_full[:n_lanes], leaf_u)
                 for li, ri in enumerate(sub):
                     for si in range(m_sh):
@@ -7681,30 +8201,38 @@ class Hydra3TpuTrainer:
                         for kw in range(k_worlds):
                             lane = (li * m_sh + si) * k_worlds + kw
                             if lane < n_lanes:
-                                u_leaf_np[ri, kw, pk] = leaf_u[lane]
-            u_leaf_arr = jnp.asarray(u_leaf_np)
-            shortlist_arr = jnp.asarray(sh_mask)
+                                u_leaf_pad[ri, kw, pk] = leaf_u[lane]
 
-        tgt = compute_purified_search_target(
-            jnp.asarray(old_k),
-            lc_k_j,
-            jnp.asarray(q_priv_0),
-            w_norm,
-            ess_ratio,
-            valid_frac,
-            shortlist_mask=shortlist_arr,
-            u_leaf=u_leaf_arr,
-            eq_logits=(jnp.asarray(ema_k) if (use_eq_anchor and ema_k is not None) else None),
-            cert_bottom_mask=flags.cert_bottom_mask,
-            cert_top_mask=cert_top_k,
-            tau_opd=rl_cfg.opd_tau,
-            beta_eq=rl_cfg.opd_beta_eq,
-            c_q=rl_cfg.opd_c_q,
-            welch_z0=rl_cfg.opd_purif_z0,
+        if use_eq_anchor and ema_k is not None:
+            if g_cnt == max_roots:
+                ema_pad = ema_k
+            else:
+                ema_pad = np.zeros((max_roots, 32), dtype=np.float32)
+                ema_pad[:g_cnt] = ema_k
+            ema_p_d = _put_one(ema_pad, self._sharding)
+        else:
+            ema_p_d = old_p_d
+
+        if u_leaf_pad is not None:
+            sh_mask_d, u_leaf_d = _put_tuple((sh_mask_pad, u_leaf_pad), self._sharding)
+        else:
+            sh_mask_d = _put_one(sh_mask_pad, self._sharding)
+            u_leaf_d = q0_p_d
+
+        sig_d, surp_d, jen_d, gam_d = self._opd_target_reduce_fn(
+            old_p_d,
+            ema_p_d,
+            lc_p_d,
+            q0_p_d,
+            w_norm_d,
+            ess_ratio_d,
+            valid_frac_d,
+            sh_mask_d,
+            u_leaf_d,
+            cb_mask_d,
+            cert_top_d,
         )
-        sig_np, surp_np, jen_np, gam_np = jax.device_get(
-            (tgt.sigma_star, tgt.w_surp, tgt.delta_jensen, tgt.gamma_purif)
-        )
+        sig_np, surp_np, jen_np, gam_np = jax.device_get((sig_d, surp_d, jen_d, gam_d))
         for idx_k, root in enumerate(kept_roots):
             gi, ri = root[0], root[1]
             sigma_out[gi, ri] = sig_np[idx_k]
@@ -7805,9 +8333,23 @@ class Hydra3TpuTrainer:
         opd_captured_roots: list[
             tuple[int, int, bytes, np.ndarray, np.ndarray, int, np.ndarray, int, np.ndarray]
         ] = []
-        opd_cap_budget = max(1, int(rl_cfg.opd_max_roots) * 2) if do_opd_hybrid else 0
-        opd_wave_stride = max(1, N_steps // 16) if do_opd_hybrid else 1
-        opd_per_wave = max(1, (opd_cap_budget + 15) // 16) if do_opd_hybrid else 0
+        # P0-02 + P2-10 FIX: 4x capture budget fills opd_max_roots even at low entropy (0.30),
+        # and odd-coprime stride + rotating phase covers BOTH even and odd microbatch groups evenly.
+        opd_cap_budget = max(1, int(rl_cfg.opd_max_roots) * 4) if do_opd_hybrid else 0
+        if do_opd_hybrid:
+            raw_opd_stride = max(1, N_steps // 16)
+            opd_wave_stride = (
+                (raw_opd_stride - 1)
+                if (raw_opd_stride > 1 and (raw_opd_stride % 2 == 0))
+                else raw_opd_stride
+            )
+            opd_wave_phase = int(gen) % opd_wave_stride
+            n_opd_waves = max(1, (N_steps - 1 - opd_wave_phase) // opd_wave_stride + 1)
+            opd_per_wave = max(1, (opd_cap_budget + n_opd_waves - 1) // n_opd_waves)
+        else:
+            opd_wave_stride = 1
+            opd_wave_phase = 0
+            opd_per_wave = 0
 
         # Auto parallel-compile warmup on live TPU before Gen 1 (8 workers; skipped on CPU!)
         want_league_warm = use_league or (self._league_eff_opp_frac > 0.0)
@@ -8726,7 +9268,7 @@ class Hydra3TpuTrainer:
             if do_opd_hybrid and (len(opd_captured_roots) < opd_cap_budget):
                 t_loc_cur = out_tick_c[cohort_idx]
                 gt_cur = cohort_idx * T + t_loc_cur
-                if (gt_cur % opd_wave_stride) == 0:
+                if (gt_cur % opd_wave_stride) == opd_wave_phase:
                     lc_cur = np.asarray(v_cur["legal_counts"], dtype=np.int32)
                     if use_league and self._seat_hero_mask is not None:
                         seats_opd = np.asarray(v_cur["actor_seat"], dtype=np.int32) & 3
@@ -9823,7 +10365,9 @@ class Hydra3TpuTrainer:
                     gen,
                     n_grp_total,
                     B_micro,
-                    actor_belief_params=state.actor_ema,
+                    actor_belief_params=self._with_actor_ro(
+                        state.actor_ema, cache_kind="actor_ema"
+                    ),
                     use_eq_anchor=need_actor_ema,
                 )
         opd_captured_roots.clear()
@@ -10683,6 +11227,7 @@ class Hydra3TpuTrainer:
                 metrics["opd_hard_frac"] = metrics.get("actor/opd_hard_frac", 0.0)
                 metrics["opd_jensen_gap"] = metrics.get("actor/opd_jensen_gap", 0.0)
                 metrics["opd_purif_gamma"] = metrics.get("actor/opd_purif_gamma", 1.0)
+                metrics["opd_active_rows"] = metrics.get("actor/opd_active_rows", 0.0)
         if "critic/q_act_rk4_ce" in metrics:
             metrics["q_act_rk4_ce"] = metrics["critic/q_act_rk4_ce"]
             metrics["q_mse"] = metrics["critic/q_mse"]

@@ -4225,8 +4225,17 @@ private:
         if (tv_w > 8.0F) {
             tv_w = 8.0F;
         }
+        // P1-06: Preserve Oorasu tv_w (6..8) on win-legal turns where winning ends in 4th
+        // (cert_bottom = Match[38, 114] > 0.5 or still_4th_ends = Match[38, 116] > 0.5).
+        const bool oorasu_suicide_win =
+            (v72_detail::bf16_bits_to_float(pub_dst[38U * kTokW + 114U]) > 0.5F) ||
+            (v72_detail::bf16_bits_to_float(pub_dst[38U * kTokW + 116U]) > 0.5F);
         if (pub_dst[34U * kTokW + 56U] != 0U) {
-            tv_w = 1.0F;
+            if (oorasu_suicide_win) {
+                tv_w = std::max(tv_w, 6.0F);
+            } else {
+                tv_w = 1.0F;
+            }
         }
         bf.tv_weight_f32.ptr[g] = tv_w;
     }

@@ -942,7 +942,11 @@ def bnet_v73_wait_log_probs(
 
 
 def _ffn_residual(params: ParamsDict, pre: str, x: jax.Array, eps: float) -> jax.Array:
-    h2 = _rmsnorm(x, params[pre + "ln2_g"], eps)
+    # P1-01: quantize `ln2_g` to BF16 in forward to match TPU `ffn_selremat` bit-for-bit,
+    # using straight-through so FP32 gradients remain unbiased if differentiated.
+    g_f = _f32(params[pre + "ln2_g"])
+    g_q = g_f + lax.stop_gradient(_f32(_bf16(g_f)) - g_f)
+    h2 = _rmsnorm(x, g_q, eps)
     gate, up = jnp.split(_linear_bf16(h2, params[pre + "wup"]), 2, axis=-1)
     act = _swiglu_bf16(gate, up)
     return _bf16(_f32(x) + _linear_bf16_f32(act, params[pre + "wdown"]))

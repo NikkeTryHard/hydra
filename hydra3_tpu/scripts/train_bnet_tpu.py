@@ -214,6 +214,26 @@ def fold_world37_to_hand34(world_37: np.ndarray) -> np.ndarray:
     return h34
 
 
+def _compute_ece(p_vals: np.ndarray, y_vals: np.ndarray, ece_bins: int) -> float:
+    """Compute binned Expected Calibration Error over paired confidence/outcome arrays."""
+    p_flat = np.asarray(p_vals, dtype=np.float64).reshape(-1)
+    y_flat = np.asarray(y_vals, dtype=np.float64).reshape(-1)
+    n_tot = int(p_flat.size)
+    if n_tot == 0:
+        return float("nan")
+    edges = np.linspace(0.0, 1.0, ece_bins + 1)
+    ece = 0.0
+    for bi in range(ece_bins):
+        lo, hi = edges[bi], edges[bi + 1]
+        in_bin = (p_flat >= lo) & (p_flat <= hi if bi == ece_bins - 1 else p_flat < hi)
+        cnt = int(np.sum(in_bin))
+        if cnt > 0:
+            ece += (cnt / n_tot) * abs(
+                float(np.mean(p_flat[in_bin])) - float(np.mean(y_flat[in_bin]))
+            )
+    return float(ece)
+
+
 def compute_gate2_metrics(
     *,
     sampled_worlds_4x37: np.ndarray,
@@ -273,12 +293,14 @@ def compute_gate2_metrics(
 
     # P1-11 FIX: evaluate ECE on top-1 predicted wait probability vs whether that face is an actual wait
     # (avoids irreducible single-label softmax vs multi-hot sum~2.2 calibration bias).
+    # P1-07 FIX: also report `riichi_wait_ece` strictly over Riichi seats without noten dilution.
     wp_34 = np.clip(np.asarray(wait_probs_3x35[:, :, :34], dtype=np.float64), 0.0, 1.0)
     p_tenpai = np.clip(1.0 - np.asarray(wait_probs_3x35[:, :, 34], dtype=np.float64), 0.0, 1.0)
     top_f = np.argmax(wp_34, axis=-1)
     b_ar = np.arange(wp_34.shape[0])[:, None]
     z_ar = np.arange(wp_34.shape[1])[None, :]
-    p_flat = np.concatenate([wp_34[b_ar, z_ar, top_f].reshape(-1), p_tenpai.reshape(-1)])
+    wp_top = wp_34[b_ar, z_ar, top_f]
+    p_flat = np.concatenate([wp_top.reshape(-1), p_tenpai.reshape(-1)])
     y_hit = (np.asarray(b2_wait_mask_3x34, dtype=np.float64)[b_ar, z_ar, top_f] > 0.5).astype(
         np.float64
     )
@@ -286,22 +308,17 @@ def compute_gate2_metrics(
         np.float64
     )
     y_flat = np.concatenate([y_hit.reshape(-1), y_tenpai.reshape(-1)])
-    edges = np.linspace(0.0, 1.0, ece_bins + 1)
-    ece, n_tot = 0.0, max(len(p_flat), 1)
-    for bi in range(ece_bins):
-        lo, hi = edges[bi], edges[bi + 1]
-        in_bin = (p_flat >= lo) & (p_flat <= hi if bi == ece_bins - 1 else p_flat < hi)
-        cnt = int(np.sum(in_bin))
-        if cnt > 0:
-            ece += (cnt / n_tot) * abs(
-                float(np.mean(p_flat[in_bin])) - float(np.mean(y_flat[in_bin]))
-            )
+    ece = _compute_ece(p_flat, y_flat, ece_bins)
+    riichi_wait_ece = (
+        _compute_ece(wp_top[rii], y_hit[rii], ece_bins) if bool(np.any(rii)) else float("nan")
+    )
 
     row_err = int(np.max(np.abs(sampled_worlds_4x37.sum(axis=2) - target_counts_4x37.sum(axis=2))))
     col_err = int(np.max(np.abs(sampled_worlds_4x37.sum(axis=1) - target_counts_4x37.sum(axis=1))))
     return {
         "raw_riichi_tenpai_rate": raw_rii_tenpai,
-        "b2_wait_ece": float(ece),
+        "b2_wait_ece": ece,
+        "riichi_wait_ece": riichi_wait_ece,
         "opp_shanten_emd": opp_shanten_emd,
         "bnet_nll_per_tile": float(nll_per_tile),
         "riichi_seats_evaluated": float(rii_total),
@@ -1214,51 +1231,76 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     xprof_active = False
     with ThreadPoolExecutor(max_workers=1) as pool_exec:
         try:
-            # P1-11 FIX: staggered burn-in & fixed stationary validation bank so best_nll never drifts on turn depth
-            _, rng_key, val_cursor, pending_ch_val = _collect_rollout_ticks(
-                val_pool,
-                val_stage_tuples,
-                val_aid_views,
-                num_cohorts=1,
-                ticks_per_step=24,
-                step_fn=rollout_same_tick_fn,
-                actor_params=target_actor,
-                same_actor=True,
-                executor=pool_exec,
-                pending_cpp=pending_val,
-                pending_ch=pending_ch_val,
-                sharding=sharding,
-                is_cpu=is_cpu,
-                ar_b=ar_cohort,
-                rng_key=rng_key,
-                cohort_cursor=val_cursor,
-                apply_ood=False,
-                collect_outputs=False,
-            )
-            val_tuples, rng_key, val_cursor, pending_ch_val = _collect_rollout_ticks(
-                val_pool,
-                val_stage_tuples,
-                val_aid_views,
-                num_cohorts=1,
-                ticks_per_step=val_ticks,
-                step_fn=rollout_same_tick_fn,
-                actor_params=target_actor,
-                same_actor=True,
-                executor=pool_exec,
-                pending_cpp=pending_val,
-                pending_ch=pending_ch_val,
-                sharding=sharding,
-                is_cpu=is_cpu,
-                ar_b=ar_cohort,
-                rng_key=rng_key,
-                cohort_cursor=val_cursor,
-                apply_ood=False,
-                collect_outputs=True,
-            )
-            assert val_tuples is not None
-            val_bank = tuple(_concat_ticks(xs) for xs in val_tuples)
-            del val_tuples, pending_ch_val
+            # P1-07 FIX: stagger fixed val_bank across turn depths (ticks 24..144, taking 1 slice
+            # every 24 ticks instead of consecutive ticks 25..28) so val_bank reflects the true
+            # game-depth distribution (~15-20% Riichi seats instead of 3.69%).
+            val_stride = 24
+            target_val_b = val_ticks * cohort_batch
+            n_val_slices = min(max(val_ticks, 6), target_val_b)
+            base_take = target_val_b // n_val_slices
+            rem_take = target_val_b % n_val_slices
+            val_acc: tuple[list[jax.Array], ...] = ([], [], [], [], [])
+            val_depths: list[int] = []
+            for s_idx in range(n_val_slices):
+                burn_ticks = val_stride if s_idx == 0 else val_stride - 1
+                _, rng_key, val_cursor, pending_ch_val = _collect_rollout_ticks(
+                    val_pool,
+                    val_stage_tuples,
+                    val_aid_views,
+                    num_cohorts=1,
+                    ticks_per_step=burn_ticks,
+                    step_fn=rollout_same_tick_fn,
+                    actor_params=target_actor,
+                    same_actor=True,
+                    executor=pool_exec,
+                    pending_cpp=pending_val,
+                    pending_ch=pending_ch_val,
+                    sharding=sharding,
+                    is_cpu=is_cpu,
+                    ar_b=ar_cohort,
+                    rng_key=rng_key,
+                    cohort_cursor=val_cursor,
+                    apply_ood=False,
+                    collect_outputs=False,
+                )
+                slice_tuples, rng_key, val_cursor, pending_ch_val = _collect_rollout_ticks(
+                    val_pool,
+                    val_stage_tuples,
+                    val_aid_views,
+                    num_cohorts=1,
+                    ticks_per_step=1,
+                    step_fn=rollout_same_tick_fn,
+                    actor_params=target_actor,
+                    same_actor=True,
+                    executor=pool_exec,
+                    pending_cpp=pending_val,
+                    pending_ch=pending_ch_val,
+                    sharding=sharding,
+                    is_cpu=is_cpu,
+                    ar_b=ar_cohort,
+                    rng_key=rng_key,
+                    cohort_cursor=val_cursor,
+                    apply_ood=False,
+                    collect_outputs=True,
+                )
+                assert slice_tuples is not None
+                take = base_take + (1 if s_idx < rem_take else 0)
+                slack = cohort_batch - take
+                start = (s_idx * slack) // max(n_val_slices - 1, 1) if slack > 0 else 0
+                for ti in range(5):
+                    arr_t = slice_tuples[ti][0]
+                    val_acc[ti].append(
+                        arr_t if take == cohort_batch else arr_t[start : start + take]
+                    )
+                val_depths.append((s_idx + 1) * val_stride)
+            val_bank = tuple(_concat_ticks(tuple(xs)) for xs in val_acc)
+            del val_acc, pending_ch_val
             val_target_counts_host = np.asarray(jax.device_get(val_bank[3]), dtype=np.int32)
+            print(
+                f"[bnet_v73] val_bank: N={val_target_counts_host.shape[0]} "
+                f"across {n_val_slices} staggered depths={val_depths}",
+                flush=True,
+            )
             for idx_v, fut_v in enumerate(pending_val):
                 if fut_v is not None:
                     fut_v.result()
@@ -1401,6 +1443,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                                         "states_seen": states_seen,
                                         "actor_ckpt": str(args.actor_ckpt),
                                         "ood_eps": args.ood_eps,
+                                        "riichi_wait_ece": (
+                                            f"{last_gate2['riichi_wait_ece']:.6f}"
+                                            if math.isfinite(last_gate2["riichi_wait_ece"])
+                                            else "nan"
+                                        ),
                                         "git_sha": get_git_sha(),
                                     },
                                 )
@@ -1433,6 +1480,12 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         "states_seen": states_seen,
                         "actor_ckpt": str(args.actor_ckpt),
                         "ood_eps": args.ood_eps,
+                        "riichi_wait_ece": (
+                            f"{last_gate2['riichi_wait_ece']:.6f}"
+                            if "riichi_wait_ece" in last_gate2
+                            and math.isfinite(last_gate2["riichi_wait_ece"])
+                            else "nan"
+                        ),
                     }
                     save_bnet_v73_safetensors(
                         out_dir / "bnet_v73_latest.safetensors",

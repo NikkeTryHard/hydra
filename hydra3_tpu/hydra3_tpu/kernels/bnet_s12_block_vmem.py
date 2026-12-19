@@ -525,11 +525,15 @@ def _bnet_ffn_residual_xla(
     *,
     eps: float,
 ) -> jax.Array:
-    """Exact XLA fallback matching `bnet_tpu._ffn_residual` math (RMSNorm + SwiGLU + ResAdd)."""
+    """Exact XLA fallback matching `ffn_selremat` Pallas math (BF16 `norm_g` + SwiGLU + ResAdd)."""
     x_bf = x_bf16.astype(jnp.bfloat16)
     xf = x_bf.astype(jnp.float32)
     rstd = lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + jnp.float32(eps))
-    h2 = (xf * rstd * norm_g.astype(jnp.float32)).astype(jnp.bfloat16)
+    # P1-01: quantize `norm_g` to BF16 in forward to match TPU `ffn_selremat` bit-for-bit,
+    # using straight-through so FP32 training gradients remain unbiased.
+    g_f = norm_g.astype(jnp.float32)
+    g_q = g_f + lax.stop_gradient(g_f.astype(jnp.bfloat16).astype(jnp.float32) - g_f)
+    h2 = (xf * rstd * g_q).astype(jnp.bfloat16)
     gu = lax.dot_general(
         h2,
         w_gu.astype(jnp.bfloat16),

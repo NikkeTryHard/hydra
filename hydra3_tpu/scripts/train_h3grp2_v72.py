@@ -23,7 +23,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hydra3_tpu.config import V72ModelConfig, detect_tpu_kernel_config
+from hydra3_tpu.config import V72ModelConfig, detect_tpu_kernel_config, payoff_vector
 from hydra3_tpu.eval_tpu import eval_infer_params_to_dict, pack_eval_infer_params
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
 from hydra3_tpu.model import forward_model
@@ -370,9 +370,11 @@ def collect_hanchan_dataset(
     pending: list[Future[Any] | None] = [None] * n_c
     t0 = time.perf_counter()
 
-    # Optional random-play cohort ratio for extra West/Oorasu/tobi score-state diversity.
-    rand_target = round(float(target_hanchans) * max(0.0, min(1.0, float(random_hanchan_frac))))
+    # P0-01: default random_hanchan_frac=0.0 executes strictly zero random lanes when an Actor is loaded.
+    rand_frac = max(0.0, min(1.0, float(random_hanchan_frac)))
+    rand_target = round(float(target_hanchans) * rand_frac) if rand_frac > 0.0 else 0
     use_actor_now = bool(actor_infs)
+    random_ticks = 0
 
     # Single worker serializes C++ MahCuTpuPool WorkPool::parallel_for_dynamic while overlapping
     # cohort c stepping on CPU with cohort (1-c) inference on TPU.
@@ -429,8 +431,9 @@ def collect_hanchan_dataset(
             v = views[c]
             lc_np = np.maximum(np.asarray(v["legal_counts"], dtype=np.int32), 1)
             aid_bk = np.asarray(v["cand_action_id_bk"], dtype=np.int32)
-            force_rand = (not use_actor_now) or (hanchans_done < rand_target)
+            force_rand = (not use_actor_now) or (rand_target > 0 and hanchans_done < rand_target)
             if force_rand:
+                random_ticks += 1
                 ch_local = (rng_np.random(b_c) * lc_np).astype(np.int32)
                 ch_local = np.minimum(ch_local, lc_np - 1)
             else:
@@ -452,6 +455,11 @@ def collect_hanchan_dataset(
         for fut in pending:
             if fut is not None:
                 fut.result()
+
+    if use_actor_now and rand_frac == 0.0 and random_ticks != 0:
+        raise RuntimeError(
+            f"P0-01 invariant violated: random_hanchan_frac=0.0 executed {random_ticks} random ticks."
+        )
 
     if not gk_list:
         raise RuntimeError(
@@ -699,9 +707,13 @@ def train_h3grp2_model(
 
 
 def verify_saved_h3grp2(
-    out_path: Path, expected_params: H3Grp2Params, val_ds: KyokuDataset
+    out_path: Path,
+    expected_params: H3Grp2Params,
+    val_ds: KyokuDataset,
+    *,
+    enforce_physics_gate: bool = True,
 ) -> dict[str, Any]:
-    """Verify exact 91,772B reload via `load_h3grp2_bin`, C++ `H3Grp2Mlp`, and `H3GrpOracle`."""
+    """Verify exact 91,772B reload via `load_h3grp2_bin`, C++ `H3Grp2Mlp`, `H3GrpOracle`, and physics gate."""
     reloaded = load_h3grp2_bin(out_path)
     for name, a, b in zip(H3Grp2Params._fields, expected_params, reloaded):
         if not np.array_equal(np.asarray(a), np.asarray(b)):
@@ -780,11 +792,126 @@ def verify_saved_h3grp2(
             f"H3GrpOracle vs h3grp2_predict max marginal diff {oracle_max_diff:.3e} >= 1e-4"
         )
 
+    # P0-01 Physics Sanity Gate: catch S4/W4 dealer inversion or kamicha tie-break poisoning.
+    # With init_dealer=0 (init_wind=[0,1,2,3]), current dealer is (0 + gk) % 4:
+    # seat 0 in East-1 (gk=0) and seat 3 in South-4 (gk=7) & West-4 (gk=11).
+    probe_scores = np.array(
+        [
+            [25000.0, 25000.0, 25000.0, 25000.0],
+            [25000.0, 25000.0, 25000.0, 25000.0],
+            [25000.0, 25000.0, 25000.0, 25000.0],
+            [20000.0, 20000.0, 25000.0, 35000.0],
+        ],
+        dtype=np.float32,
+    )
+    probe_gks = np.array([0, 7, 11, 7], dtype=np.int32)
+    probe_zeros = np.zeros(4, dtype=np.int32)
+    probe_m = np.asarray(
+        oracle.predict_marginals_batch(
+            probe_scores, probe_gks, probe_zeros, probe_zeros, probe_zeros
+        ),
+        dtype=np.float64,
+    )
+    u_arena_vec = np.asarray(payoff_vector("arena"), dtype=np.float64)
+    probe_u = probe_m @ u_arena_vec
+
+    e1_max_p1_err = float(np.max(np.abs(probe_m[0, :, 0] - 0.25)))
+    e1_max_p4_err = float(np.max(np.abs(probe_m[0, :, 3] - 0.25)))
+    chk_e1 = (e1_max_p1_err < 0.03) and (e1_max_p4_err < 0.03)
+
+    s4_p1_d, s4_p1_s1 = float(probe_m[1, 3, 0]), float(probe_m[1, 1, 0])
+    s4_u_d, s4_u_s1 = float(probe_u[1, 3]), float(probe_u[1, 1])
+    chk_s4_eq = (s4_p1_d > s4_p1_s1) and (s4_u_d > s4_u_s1)
+
+    w4_p1_d = float(probe_m[2, 3, 0])
+    w4_u_d, w4_u_s1 = float(probe_u[2, 3]), float(probe_u[2, 1])
+    chk_w4_eq = (w4_p1_d > 0.35) and (w4_u_d > w4_u_s1)
+
+    s4_tie_u0, s4_tie_u1 = float(probe_u[3, 0]), float(probe_u[3, 1])
+    chk_s4_tie = s4_tie_u0 > s4_tie_u1
+
+    physics_lines = [
+        (
+            f"[train_h3grp2][physics] (a) East-1 25k all (gk=0, d=0): "
+            f"{'PASS' if chk_e1 else 'FAIL'} | "
+            f"max|P(1st)-0.25|={e1_max_p1_err:.4f} (<0.03), "
+            f"max|P(4th)-0.25|={e1_max_p4_err:.4f} (<0.03)"
+        ),
+        (
+            f"[train_h3grp2][physics] (b) South-4 25k all (gk=7, d=3): "
+            f"{'PASS' if chk_s4_eq else 'FAIL'} | "
+            f"P1[3]={s4_p1_d:.4f} > P1[1]={s4_p1_s1:.4f}, "
+            f"U_arena[3]={s4_u_d:+.4f} > U_arena[1]={s4_u_s1:+.4f}"
+        ),
+        (
+            f"[train_h3grp2][physics] (c) West-4 25k all (gk=11, d=3): "
+            f"{'PASS' if chk_w4_eq else 'FAIL'} | "
+            f"P1[3]={w4_p1_d:.4f} (>0.35), "
+            f"U_arena[3]={w4_u_d:+.4f} > U_arena[1]={w4_u_s1:+.4f}"
+        ),
+        (
+            f"[train_h3grp2][physics] (d) South-4 [20k,20k,25k,35k] (gk=7, d=3): "
+            f"{'PASS' if chk_s4_tie else 'FAIL'} | "
+            f"U_arena[0]={s4_tie_u0:+.4f} > U_arena[1]={s4_tie_u1:+.4f} (kamicha tie-break)"
+        ),
+    ]
+    for line in physics_lines:
+        print(line, flush=True)
+
+    failed_checks: list[str] = []
+    if not chk_e1:
+        failed_checks.append(
+            f"East-1 25k symmetry (max_p1_err={e1_max_p1_err:.4f}, max_p4_err={e1_max_p4_err:.4f})"
+        )
+    if not chk_s4_eq:
+        failed_checks.append(
+            f"South-4 25k dealer advantage (P1[3]={s4_p1_d:.4f} vs P1[1]={s4_p1_s1:.4f}, "
+            f"U[3]={s4_u_d:+.4f} vs U[1]={s4_u_s1:+.4f})"
+        )
+    if not chk_w4_eq:
+        failed_checks.append(
+            f"West-4 25k dealer advantage (P1[3]={w4_p1_d:.4f}, "
+            f"U[3]={w4_u_d:+.4f} vs U[1]={w4_u_s1:+.4f})"
+        )
+    if not chk_s4_tie:
+        failed_checks.append(
+            f"South-4 kamicha tie-break (U[0]={s4_tie_u0:+.4f} vs U[1]={s4_tie_u1:+.4f})"
+        )
+    physics_passed = len(failed_checks) == 0
+    if not physics_passed:
+        if enforce_physics_gate:
+            raise RuntimeError("H3GRP2 Physics Sanity Gate FAILED: " + "; ".join(failed_checks))
+        print(
+            "[train_h3grp2][physics] WARN: bypassed failed physics checks via "
+            "--allow-skip-physics-gate: " + "; ".join(failed_checks),
+            flush=True,
+        )
+
     return {
         "verified_bytes": int(out_path.stat().st_size),
         "cpp_max_marg_diff": cpp_max_diff,
         "oracle_max_marg_diff": oracle_max_diff,
         "oracle_has_neural_model": bool(oracle.has_neural_model),
+        "physics_gate": {
+            "passed": physics_passed,
+            "enforced": bool(enforce_physics_gate),
+            "e1_max_p1_err": e1_max_p1_err,
+            "e1_max_p4_err": e1_max_p4_err,
+            "e1_ok": chk_e1,
+            "s4_eq_p1_dealer": s4_p1_d,
+            "s4_eq_p1_seat1": s4_p1_s1,
+            "s4_eq_u_dealer": s4_u_d,
+            "s4_eq_u_seat1": s4_u_s1,
+            "s4_eq_ok": chk_s4_eq,
+            "w4_eq_p1_dealer": w4_p1_d,
+            "w4_eq_u_dealer": w4_u_d,
+            "w4_eq_u_seat1": w4_u_s1,
+            "w4_eq_ok": chk_w4_eq,
+            "s4_tie_u_seat0": s4_tie_u0,
+            "s4_tie_u_seat1": s4_tie_u1,
+            "s4_tie_ok": chk_s4_tie,
+            "failed_checks": failed_checks,
+        },
     }
 
 
@@ -818,15 +945,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--ood-eps",
         type=float,
-        default=0.05,
-        help="Random legal-action exploration rate when driving with Actor (default: 0.05).",
+        default=0.03,
+        help="Random legal-action exploration rate when driving with Actor (default: 0.03).",
     )
-    ap.add_argument("--rollout-temp", type=float, default=1.0, help="Actor rollout sampling temp.")
+    ap.add_argument(
+        "--rollout-temp",
+        type=float,
+        default=1.05,
+        help="Actor rollout sampling temperature for realistic score diversity (default: 1.05).",
+    )
     ap.add_argument(
         "--random-hanchan-frac",
         type=float,
-        default=0.10,
-        help="Fraction of hanchans collected under random legal play for extreme score diversity.",
+        default=0.0,
+        help=(
+            "Fraction of hanchans collected under random legal play (default: 0.0; P0-01: "
+            "non-zero random bots poison S4/W4 dealer and kamicha tie-break values)."
+        ),
     )
     ap.add_argument(
         "--hanchans", type=int, default=4096, help="Total completed hanchans to collect."
@@ -861,6 +996,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-every", type=int, default=5, help="Validation cadence in epochs.")
     ap.add_argument("--seed", type=int, default=72000, help="RNG seed.")
     ap.add_argument("--kernel-backend", default="tier2", choices=("xla", "tier15", "tier2"))
+    ap.add_argument(
+        "--allow-skip-physics-gate",
+        action="store_true",
+        default=False,
+        help="Bypass Physics Sanity Gate failure strictly for tiny unit tests (< 500 hanchans).",
+    )
     return ap
 
 
@@ -934,7 +1075,17 @@ def main(argv: list[str] | None = None) -> int:
             },
         )
 
-    ver = verify_saved_h3grp2(out_path, best_params, val_ds)
+    if args.allow_skip_physics_gate and ds.n_hanchans >= 500:
+        raise ValueError(
+            f"--allow-skip-physics-gate is strictly restricted to tiny unit tests with < 500 "
+            f"hanchans (got {ds.n_hanchans})."
+        )
+    ver = verify_saved_h3grp2(
+        out_path,
+        best_params,
+        val_ds,
+        enforce_physics_gate=not bool(args.allow_skip_physics_gate),
+    )
     full_report = {
         "out_bin": str(out_path),
         "dataset": {

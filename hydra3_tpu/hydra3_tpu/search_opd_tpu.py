@@ -39,6 +39,7 @@ TOK_OPP_SEAT_SLICE = slice(35, 38)
 TOK_SEAT_COL_RIICHI, TOK_MATCH_ROW = 94, 38
 TOK_MATCH_COL_WEST_CONT, TOK_MATCH_COL_OPP_RIICHI_ANY = 97, 102
 TOK_MATCH_COL_OORASU, TOK_MATCH_COL_CERT_BOTTOM, TOK_MATCH_COL_CERT_TOP = 107, 114, 115
+TOK_MATCH_COL_STILL_4TH_ENDS = 116
 
 
 def _tokens_to_f32(tok: jax.Array) -> jax.Array:
@@ -404,14 +405,17 @@ def compute_purified_search_target(
         q_unr = jnp.minimum(q_bar_0 + d_anc[:, None], v_mix[:, None])
         has_s = jnp.any(in_s, axis=-1, keepdims=True)
         q_completed = jnp.where(valid, jnp.where(has_s, jnp.where(in_s, q_cv, q_unr), q_bar_0), 0.0)
-        q_w_jensen = jnp.where(in_s[:, None, :], q0_f + cv_diff, q0_f)
+        # P1-04: shift unrolled actions by (q_completed - q_bar_0) consistently in both Jensen and
+        # paired-CRN tensors so E_w[q_w_jensen] == q_completed and danger shifts never invert z_crn.
+        q_w_unr = q0_f + (q_completed - q_bar_0)[:, None, :]
+        q_w_jensen = jnp.where(in_s[:, None, :], q0_f + cv_diff, q_w_unr)
         # P1-12: when Stage-1 and Stage-2 share the same K worlds (q_1ply is None), keep full
         # paired world-sampling variance Var_k(u_leaf_k(a) - u_leaf_k(b)) in se_d instead of
         # subtracting out q0_f variance; use q_bar_0 + cv_diff only when K_1 >> K_2 (q_1ply != None).
         q_w_pair = (
             q_w_jensen
             if q_1ply is None
-            else jnp.where(in_s[:, None, :], q_bar_0[:, None, :] + cv_diff, q0_f)
+            else jnp.where(in_s[:, None, :], q_bar_0[:, None, :] + cv_diff, q_w_unr)
         )
     else:
         q_completed, q_w_jensen, q_w_pair = q_bar_0, q0_f, q0_f
