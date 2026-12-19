@@ -112,6 +112,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--json-out", default="", help="Output path for ClearML-compatible JSON.")
     ap.add_argument(
+        "--dump-replays-out",
+        default="",
+        help="Optional JSONL path for opt-in per-hand/per-turn Hero replay traces (off when empty).",
+    )
+    ap.add_argument(
+        "--dump-replays-games",
+        type=int,
+        default=0,
+        help="Number of completed games to trace into --dump-replays-out (0=disabled, 1v3 first).",
+    )
+    ap.add_argument(
         "--profile-xprof-dir",
         default="",
         help="Optional directory for steady-state JAX/XProf trace capture.",
@@ -212,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
         num_threads=int(args.num_threads),
         max_ticks=int(args.max_ticks),
         json_out=str(args.json_out),
+        dump_replays_out=str(args.dump_replays_out),
+        dump_replays_games=int(args.dump_replays_games),
         profile_xprof_dir=str(args.profile_xprof_dir),
         profile_xprof_start_tick=int(args.profile_xprof_start_tick),
         profile_xprof_ticks=int(args.profile_xprof_ticks),

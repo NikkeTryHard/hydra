@@ -265,6 +265,8 @@ class SearchEvalConfig:
     num_threads: int = 0
     max_ticks: int = 0
     json_out: str = ""
+    dump_replays_out: str = ""
+    dump_replays_games: int = 0
     profile_xprof_dir: str = ""
 
     @classmethod
@@ -298,6 +300,8 @@ class SearchEvalConfig:
             raise ValueError("opd_defensive_anchor_frac must be in [0.0, 1.0)")
         if int(self.obscuro_topk) < 0 or not (0.0 <= float(self.obscuro_min_prob) <= 1.0):
             raise ValueError("obscuro_topk must be >= 0 and obscuro_min_prob in [0.0, 1.0]")
+        if int(self.dump_replays_games) < 0:
+            raise ValueError("dump_replays_games must be >= 0 (0=disabled)")
 
 
 @dataclass
@@ -398,6 +402,13 @@ class DesignCSearchCoordinator:
         self.search_pool = search_pool
         self.vgrp_oracle = vgrp_oracle
         self.telemetry = SearchTelemetryAccumulator()
+        self.record_debug_meta: bool = False
+        self.last_batch_debug: dict[str, np.ndarray] | None = None
+
+    def pop_last_batch_debug(self) -> dict[str, np.ndarray] | None:
+        meta = self.last_batch_debug
+        self.last_batch_debug = None
+        return meta
 
     def _build_shortlist_mask(
         self,
@@ -517,6 +528,14 @@ class DesignCSearchCoordinator:
                 self.telemetry.record_stage0(
                     lc_ge2_count=int(np.sum(lc_np >= 2)), hard_count=0, cert_count=0
                 )
+                if self.record_debug_meta:
+                    self.last_batch_debug = {
+                        "logits": lg_np,
+                        "base_action": raw_prior,
+                        "search_action": raw_prior,
+                        "hard_turn": np.zeros((bsz,), dtype=np.bool_),
+                        "stage2_used": np.zeros((bsz,), dtype=np.bool_),
+                    }
                 return raw_prior
             cert_fired = (np.any(cb_np, axis=-1) | has_ct) & (chosen != raw_prior)
             self.telemetry.record_stage0(
@@ -524,6 +543,14 @@ class DesignCSearchCoordinator:
                 hard_count=0,
                 cert_count=int(np.sum(cert_fired)),
             )
+            if self.record_debug_meta:
+                self.last_batch_debug = {
+                    "logits": lg_np,
+                    "base_action": raw_prior,
+                    "search_action": chosen,
+                    "hard_turn": np.zeros((bsz,), dtype=np.bool_),
+                    "stage2_used": np.zeros((bsz,), dtype=np.bool_),
+                }
             return chosen
 
         if self.stage1_privq_fn is None or self.search_pool is None:
@@ -538,7 +565,17 @@ class DesignCSearchCoordinator:
             cert_count=int(np.sum((~hard_np) & (np.any(cb_np, axis=-1) | has_ct))),
         )
         if hard_ids.size == 0:
+            if self.record_debug_meta:
+                self.last_batch_debug = {
+                    "logits": lg_np,
+                    "base_action": raw_prior,
+                    "search_action": chosen,
+                    "hard_turn": hard_np,
+                    "stage2_used": np.zeros((bsz,), dtype=np.bool_),
+                }
             return chosen
+
+        stage2_used_np = np.zeros((bsz,), dtype=np.bool_) if self.record_debug_meta else None
 
         k_w = int(self.cfg.k_worlds)
         g_wave = max(1, int(self.cfg.wave_size) // k_w)
@@ -656,6 +693,8 @@ class DesignCSearchCoordinator:
             esc_loc = np.flatnonzero(esc_np)
             if int(self.cfg.rollout_depth) > 0 and esc_loc.size > 0:
                 esc_g = chunk[esc_loc]
+                if stage2_used_np is not None:
+                    stage2_used_np[esc_g] = True
                 sl_m = self._build_shortlist_mask(
                     lg_np[esc_g],
                     np.asarray(q_bar_0)[esc_loc],
@@ -731,6 +770,15 @@ class DesignCSearchCoordinator:
                 purif_gamma_sum=float(np.sum(pur_c.astype(np.float64))),
                 n_cert_applied=int(np.sum(cert_c)),
             )
+        if self.record_debug_meta:
+            assert stage2_used_np is not None
+            self.last_batch_debug = {
+                "logits": lg_np,
+                "base_action": raw_prior,
+                "search_action": chosen,
+                "hard_turn": hard_np,
+                "stage2_used": stage2_used_np,
+            }
         return chosen
 
 
@@ -1166,6 +1214,8 @@ def evaluate_search_tpu(
             )
 
         coord_0 = DesignCSearchCoordinator(cfg, actor_forward_fn=_actor_0ply_wrapper)
+        replay_on = bool(str(cfg.dump_replays_out).strip()) and int(cfg.dump_replays_games) > 0
+        coord_0.record_debug_meta = replay_on
 
         def _hero_0ply_selector(_cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
             n_hero = int(prep.get("n_hero", 0))
@@ -1189,6 +1239,7 @@ def evaluate_search_tpu(
                 device=dev,
                 hero_params_override=hero_p_0,
                 hero_action_selector=_hero_0ply_selector,
+                replay_search_meta_fn=coord_0.pop_last_batch_debug if replay_on else None,
             ),
             cfg,
             coord_0.telemetry,
@@ -1515,6 +1566,8 @@ def evaluate_search_tpu(
         privq_params=privq_inf,
         search_pool=adapter,
     )
+    replay_on = bool(str(cfg.dump_replays_out).strip()) and int(cfg.dump_replays_games) > 0
+    coord.record_debug_meta = replay_on
 
     xprof_dir = str(cfg.profile_xprof_dir or "").strip()
     xprof_state = {"tick": 0, "active": False}
@@ -1551,6 +1604,7 @@ def evaluate_search_tpu(
             device=dev,
             hero_params_override=hero_p,
             hero_action_selector=_hero_selector,
+            replay_search_meta_fn=coord.pop_last_batch_debug if replay_on else None,
         )
     finally:
         if xprof_state["active"]:

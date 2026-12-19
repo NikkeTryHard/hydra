@@ -76,6 +76,7 @@ from .mortal_net import (
     MORTAL_PACKED_CONT_CH,
     MORTAL_SEQ_LEN,
 )
+from .replay_logger import ReplayLogger
 
 # Exact constants matching hydra3_cpp/src/v72_eval_stats_internal.hpp
 AIVAT_CHANNELS: int = 20
@@ -219,6 +220,8 @@ class ExtEvalConfig:
     cand_temp: float = 0.0
     opp_temp: float = 0.0
     warmup_on_cpu: bool = False
+    dump_replays_out: str = ""
+    dump_replays_games: int = 0
 
     def resolve_opp_prec(self) -> tuple[str, bool]:
         """Resolve `(opp_prec_str, opp_fp32_bool)` matching CUDA `v72_eval.cu` defaults.
@@ -314,6 +317,10 @@ class ExtEvalConfig:
             raise ValueError(f"cohort_batch must be positive, got {self.cohort_batch}")
         if int(self.max_ticks) < 0:
             raise ValueError(f"max_ticks must be >= 0 (0=auto-scale), got {self.max_ticks}")
+        if int(self.dump_replays_games) < 0:
+            raise ValueError(
+                f"dump_replays_games must be >= 0 (0=disabled), got {self.dump_replays_games}"
+            )
         um = str(self.utility_mode).strip().lower()
         if um not in ("arena", "tenhou", "mean_rank"):
             raise ValueError(
@@ -1509,6 +1516,46 @@ def _make_v72_greedy_jit(
     return _step
 
 
+def _make_v72_greedy_with_logits_jit(
+    cfg: V72ModelConfig,
+    rkops: dict[str, Any],
+) -> Callable[..., tuple[jax.Array, jax.Array]]:
+    rkops_frozen = dict(rkops)
+
+    @jax.jit
+    def _step(
+        inf: EvalInferParams,
+        tok_pad128_u16: jax.Array,
+        ev_u32: jax.Array,
+        el_i32: jax.Array,
+        desc_bk: jax.Array,
+        lcs_i32: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        tok_3d = tok_pad128_u16.reshape(-1, 39, 128) if tok_pad128_u16.ndim == 1 else tok_pad128_u16
+        p_dict = eval_infer_params_to_dict(inf)
+        logits = forward_model(
+            p_dict,
+            cfg,
+            tok_3d,
+            events_u32=ev_u32,
+            event_lens=el_i32,
+            desc_bk=desc_bk,
+            legal_counts=lcs_i32,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=rkops_frozen,
+        ).action_logits
+        assert logits is not None
+        lg_f32 = logits.astype(jnp.float32)
+        slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+        valid = slot_k < lcs_i32.astype(jnp.int32)[:, None]
+        best = jnp.argmax(jnp.where(valid, lg_f32, jnp.float32(-1.0e30)), axis=-1).astype(jnp.int32)
+        return best, lg_f32
+
+    return _step
+
+
 def _extract_best_idx(out: Any) -> jax.Array:
     """Normalize opponent forward output `(logits, best_idx)` or `logits` into `best_idx [B]`."""
     if isinstance(out, tuple):
@@ -1667,6 +1714,7 @@ class _StagedCohort:
     opp_raw_prep: dict[str, Any] | None = None
     hero_prep_raw: dict[str, Any] | None = None
     cohort_idx: int = 0
+    replay_prep: dict[str, Any] | None = None
 
 
 @dataclass
@@ -2448,6 +2496,7 @@ def evaluate_ext_tpu(
     hero_params_override: ParamsDict | None = None,
     opp_adapter_override: Any = None,
     hero_action_selector: Callable[[int, dict[str, Any]], np.ndarray] | None = None,
+    replay_search_meta_fn: Callable[[], dict[str, np.ndarray] | None] | None = None,
 ) -> dict[str, Any]:
     """Run double-buffered ping/pong canonical external evaluation on TPU v6e-1 (or CPU tests).
 
@@ -2483,7 +2532,12 @@ def evaluate_ext_tpu(
         hero_inf = jax.jit(lambda p, sw: pack_eval_infer_params(p, hero_cfg, sw))(hero_d, stacked)
     else:
         hero_cfg, hero_inf = _load_v72_infer_params(cfg.cand_ckpt, cfg.cand_arch, rkops, dev)
-    hero_jit = _make_v72_greedy_jit(hero_cfg, rkops)
+    replay_enabled = bool(str(cfg.dump_replays_out).strip()) and int(cfg.dump_replays_games) > 0
+    hero_jit: Callable[..., Any] = (
+        _make_v72_greedy_with_logits_jit(hero_cfg, rkops)
+        if (replay_enabled and hero_action_selector is None)
+        else _make_v72_greedy_jit(hero_cfg, rkops)
+    )
 
     # 2. Load Opponent TPU adapter
     opp_adapter = (
@@ -2511,6 +2565,16 @@ def evaluate_ext_tpu(
     dir_games = max(4, (int(cfg.games) + 1) // 2) if cfg.bidirectional else max(1, int(cfg.games))
     dir_quads = max(1, (dir_games + 3) // 4)
     expected_games = dir_quads * (2 if cfg.bidirectional else 1) * 4
+    replay_logger: ReplayLogger | None = (
+        ReplayLogger(
+            out_path=str(cfg.dump_replays_out).strip(),
+            max_games=int(cfg.dump_replays_games),
+            opp_type=opp_type,
+            expected_1v3_games=dir_quads * 4,
+        )
+        if replay_enabled
+        else None
+    )
     n_waves = max(1, (expected_games + cohort_b * n_cohorts - 1) // (cohort_b * n_cohorts))
     auto_max_ticks = max(16384, n_cohorts * n_waves * 4096)
     req_max_ticks = int(cfg.max_ticks)
@@ -2560,7 +2624,7 @@ def evaluate_ext_tpu(
                 ),
                 sh,
             )
-            hero_jit(hero_inf, tok_d, ev_d, el_d, desc_d, lc_d).block_until_ready()
+            jax.block_until_ready(hero_jit(hero_inf, tok_d, ev_d, el_d, desc_d, lc_d))
         opp_adapter.warmup_buckets(buckets, p2_buckets)
 
     has_async_opp_stage = hasattr(opp_adapter, "stage_to_device") and hasattr(
@@ -2608,15 +2672,26 @@ def evaluate_ext_tpu(
             opp_raw_prep=opp_raw_prep,
             hero_prep_raw=hero_prep_raw,
             cohort_idx=cohort_idx,
+            replay_prep=prep if replay_logger is not None else None,
         )
 
+    active_replay_prep: list[dict[str, Any] | None] = [None] * n_cohorts
+
     def _launch_hero_staged(staged: _StagedCohort) -> Any:
+        if replay_logger is not None:
+            active_replay_prep[staged.cohort_idx] = staged.replay_prep
         if hero_action_selector is not None:
             if staged.hero_prep_raw is None:
                 return None
-            return np.asarray(
+            h_out = np.asarray(
                 hero_action_selector(staged.cohort_idx, staged.hero_prep_raw), dtype=np.int32
             )
+            if replay_logger is not None:
+                s_meta = replay_search_meta_fn() if replay_search_meta_fn is not None else None
+                replay_logger.on_hero_actions(
+                    staged.cohort_idx, staged.replay_prep, h_out, search_meta=s_meta
+                )
+            return h_out
         return hero_jit(hero_inf, *staged.hero_args) if staged.hero_args is not None else None
 
     def _launch_opp_staged(staged: _StagedCohort) -> Any:
@@ -2643,7 +2718,7 @@ def evaluate_ext_tpu(
             return opp_adapter.put_and_launch(staged.opp_raw_prep, is_cpu)
         return None
 
-    def _launch_staged(staged: _StagedCohort) -> tuple[jax.Array | None, Any]:
+    def _launch_staged(staged: _StagedCohort) -> tuple[Any, Any]:
         return _launch_hero_staged(staged), _launch_opp_staged(staged)
 
     has_async_mortal_p2 = hasattr(opp_adapter, "launch_mortal_p2_async")
@@ -2750,11 +2825,52 @@ def evaluate_ext_tpu(
             return None, np.asarray(jax.device_get(o_d), dtype=np.int32)
         return None, None
 
+    def _d2h_with_replay_logits(
+        cohort: int,
+        pend: tuple[Any, Any],
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        assert replay_logger is not None
+        h_d, o_d = pend
+        if h_d is None:
+            replay_logger.clear_pending_hero_slots(cohort)
+            return _d2h_pair((None, o_d))
+        best_d, lg_d = h_d
+        if not replay_logger.has_pending_hero_slots(cohort):
+            return _d2h_pair((best_d, o_d))
+        if isinstance(o_d, tuple) and len(o_d) == 5 and o_d[0] == "split":
+            _, act0_d, n0, act1_d, n1 = o_d
+            h_raw, lg_raw, a0_raw, a1_raw = jax.device_get((best_d, lg_d, act0_d, act1_d))
+            h_np = np.asarray(h_raw, dtype=np.int32)
+            lg_np = np.asarray(lg_raw, dtype=np.float32)
+            o_np: np.ndarray | None = np.concatenate(
+                (
+                    np.asarray(a0_raw, dtype=np.int32)[: int(n0)],
+                    np.asarray(a1_raw, dtype=np.int32)[: int(n1)],
+                ),
+                axis=0,
+            )
+        elif o_d is not None:
+            h_raw, lg_raw, o_raw = jax.device_get((best_d, lg_d, o_d))
+            h_np = np.asarray(h_raw, dtype=np.int32)
+            lg_np = np.asarray(lg_raw, dtype=np.float32)
+            o_np = np.asarray(o_raw, dtype=np.int32)
+        else:
+            h_raw, lg_raw = jax.device_get((best_d, lg_d))
+            h_np = np.asarray(h_raw, dtype=np.int32)
+            lg_np = np.asarray(lg_raw, dtype=np.float32)
+            o_np = None
+        replay_logger.on_hero_actions(cohort, active_replay_prep[cohort], h_np, logits_np=lg_np)
+        return h_np, o_np
+
     def _d2h_and_resolve_p2(
         cohort: int,
-        pend: tuple[jax.Array | None, Any],
+        pend: tuple[Any, Any],
     ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
-        h_np, o_np = _d2h_pair(pend)
+        h_np, o_np = (
+            _d2h_with_replay_logits(cohort, pend)
+            if (replay_logger is not None and hero_action_selector is None)
+            else _d2h_pair(pend)
+        )
         p2_np: np.ndarray | None = None
         if opp_type == "mortal0308" and o_np is not None:
             p2 = eval_pool.check_mortal_pass2(cohort, o_np, p2_buckets)
@@ -2839,6 +2955,9 @@ def evaluate_ext_tpu(
         _stage_prep(p, cohort_idx=ci) for ci, p in enumerate(initial_preps)
     ]
     cohort_done: list[bool] = [r.cohort_done if r is not None else True for r in ready]
+    if replay_logger is not None:
+        for ci, p in enumerate(initial_preps):
+            replay_logger.on_cohort_prepared(ci, eval_pool, None if cohort_done[ci] else p)
 
     xprof_active = False
     xprof_dir = str(cfg.profile_xprof_dir).strip()
@@ -2855,11 +2974,12 @@ def evaluate_ext_tpu(
     ticks = 0
     try:
         if n_cohorts == 2:
-            tpu_pending: list[tuple[jax.Array | None, Any] | None] = [None, None]
+            tpu_pending: list[tuple[Any, Any] | None] = [None, None]
             host_future: list[Future[_StagedCohort] | None] = [None, None]
             mortal_handle: list[_MortalStagedHandle | None] = [None, None]
             use_mortal_2stage = (
                 (hero_action_selector is None)
+                and (replay_logger is None)
                 and (opp_type == "mortal0308")
                 and has_async_opp_stage
             )
@@ -2995,9 +3115,15 @@ def evaluate_ext_tpu(
                             host_future[cur] = None
                             cohort_done[cur] = res_cur.cohort_done
                             ready[cur] = None if cohort_done[cur] else res_cur
+                            if replay_logger is not None:
+                                replay_logger.on_cohort_prepared(
+                                    cur,
+                                    eval_pool,
+                                    None if cohort_done[cur] else res_cur.replay_prep,
+                                )
 
                         staged_cur: _StagedCohort | None = None
-                        cur_h_d: jax.Array | None = None
+                        cur_h_d: Any = None
                         launch_cur_from_handle = False
                         if (not cohort_done[cur]) and tpu_pending[cur] is None:
                             if cur_handle is not None:
@@ -3018,7 +3144,11 @@ def evaluate_ext_tpu(
                                 cur_h_d = _launch_hero_staged(staged_cur)
 
                         tpu_pending[other] = None
-                        h_np, o_np = _d2h_pair(pend_other)
+                        h_np, o_np = (
+                            _d2h_with_replay_logits(other, pend_other)
+                            if (replay_logger is not None and hero_action_selector is None)
+                            else _d2h_pair(pend_other)
+                        )
                         p2_d: jax.Array | None = None
                         p2_np: np.ndarray | None = None
                         p1_fut: Future[None] | None = None
@@ -3107,6 +3237,12 @@ def evaluate_ext_tpu(
                             host_future[cur] = None
                             cohort_done[cur] = res_cur.cohort_done
                             ready[cur] = None if cohort_done[cur] else res_cur
+                            if replay_logger is not None:
+                                replay_logger.on_cohort_prepared(
+                                    cur,
+                                    eval_pool,
+                                    None if cohort_done[cur] else res_cur.replay_prep,
+                                )
 
                         # Launch `cur` asynchronously on TPU FIRST (0 H2D wait, inputs in HBM!)
                         if (
@@ -3144,11 +3280,23 @@ def evaluate_ext_tpu(
                 nxt = _step_and_stage(0, h_np, o_np, p2_np)
                 cohort_done[0] = nxt.cohort_done
                 ready[0] = None if cohort_done[0] else nxt
+                if replay_logger is not None:
+                    replay_logger.on_cohort_prepared(
+                        0, eval_pool, None if cohort_done[0] else nxt.replay_prep
+                    )
                 ticks += 1
                 if xprof_active and ticks >= xprof_end:
                     jax.profiler.stop_trace()
                     xprof_active = False
         eval_wall_s = time.perf_counter() - t0
+    except BaseException:
+        if (
+            replay_logger is not None
+            and (not replay_logger.finalized)
+            and replay_logger.num_tracked > 0
+        ):
+            replay_logger.finalize()
+        raise
     finally:
         if xprof_active:
             jax.profiler.stop_trace()
@@ -3186,6 +3334,8 @@ def evaluate_ext_tpu(
         or games_finished_raw != expected_games
         or quad_games_completed != expected_games
     ):
+        if replay_logger is not None and not replay_logger.finalized:
+            replay_logger.finalize(harvest=harvest)
         raise RuntimeError(
             f"evaluate_ext_tpu incomplete/truncated eval after {ticks}/{eff_max_ticks} ticks: "
             f"incomplete_cohorts={incomplete_cohorts}, "
@@ -3210,6 +3360,8 @@ def evaluate_ext_tpu(
         tpu_chip=tpu_info.chip_name,
         nn_buckets=buckets,
     )
+    if replay_logger is not None:
+        replay_logger.finalize(harvest=harvest, summary=summary)
     if cfg.json_out:
         atomic_write_json(cfg.json_out, summary)
     return summary
