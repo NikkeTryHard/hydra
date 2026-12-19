@@ -1501,7 +1501,7 @@ def test_r3b_speed_defaults_and_e1_e3_safe_skip() -> None:
     assert abs(dflt.margin_delta - 0.013) < 1.0e-7
     assert abs(dflt.dedup_margin_gate - 0.65) < 1.0e-7
     assert abs(dflt.s1_disagree_z_min - 0.45) < 1.0e-7
-    assert eval_search_tpu._resolve_s2_buckets(2048) == (256, 512, 768, 1024, 1536, 2048)
+    assert eval_search_tpu._resolve_s2_buckets(2048) == (64, 128, 256, 512, 768, 1024, 1536, 2048)
 
     # Rows 0..2: E1/E2/E3 safe pure discard (lw=30 > 20, wide margin 1.5 > 0.65) -> True!
     # Row 3: E4 (col 6) -> False!
@@ -2402,10 +2402,10 @@ def test_w6c_tactical_only_and_h6_active_compaction_parity() -> None:
     lc[5] = 2
     desc[5, 0, DESC_COL_KIND], desc[5, 1, DESC_COL_KIND] = KIND_PASS, KIND_CHI
     logits[5, 0], logits[5, 1] = 0.6, 0.0
-    # Row 6: Uncontested Call (has_call & margin 2.0 >= 1.15) -> False
+    # Row 6: Uncontested Call (has_call & p_call ~ 0.01 < 0.05) -> False
     lc[6] = 2
     desc[6, 0, DESC_COL_KIND], desc[6, 1, DESC_COL_KIND] = KIND_PASS, KIND_CHI
-    logits[6, 0], logits[6, 1] = 2.0, 0.0
+    logits[6, 0], logits[6, 1] = 4.6, 0.0
     # Row 7: South-3 (round_wind=1, round_idx&3=2, p1 < 0.96) -> True
     tok[7, TOK_MATCH_ROW, TOK_MATCH_COL_ROUND_SOUTH] = 1.0
     tok[7, TOK_MATCH_ROW, TOK_MATCH_COL_ROUND_IDX2] = 1.0
@@ -2605,14 +2605,12 @@ def test_w6c_tactical_only_and_h6_active_compaction_parity() -> None:
 
     out_cmp, act_cmp, boot_cmp, ab_seen = _run_compaction_case(True, depth=5, latch_all=99)
     out_raw, act_raw, boot_raw, _ = _run_compaction_case(False, depth=5, latch_all=99)
-    assert ab_seen == [1024, 1024], (
-        f"Expected ping-pong active_bucket=[1024, 1024] passed to C++, got {ab_seen}"
+    assert ab_seen == [2048], (
+        f"Expected single 2048 wave without pointless 2x1024 split, got {ab_seen}"
     )
-    assert act_raw == [1024] * 10 and boot_raw == [1024, 1024]
-    assert act_cmp == [1024, 1024, 1024, 1024, 1024, 1024, 256, 256, 256, 256], (
-        f"Expected 1024->256 ping-pong compaction, got {act_cmp}"
-    )
-    assert boot_cmp == [256, 256], f"Expected compacted boot at [256, 256], got {boot_cmp}"
+    assert act_raw == [2048] * 5 and boot_raw == [2048]
+    assert act_cmp == [2048, 2048, 2048, 512, 512], f"Expected 2048->512 compaction, got {act_cmp}"
+    assert boot_cmp == [512], f"Expected compacted boot at [512], got {boot_cmp}"
     assert np.array_equal(out_cmp["u_leaf"], out_raw["u_leaf"]), (
         "H6 active-lane compaction must produce bit-exact identical u_leaf"
     )
@@ -2696,6 +2694,625 @@ def test_w6c_tactical_only_and_h6_active_compaction_parity() -> None:
     assert scfg.host_stage2_post is False
 
 
+def test_s1_opd_p0_1_guard_reject_reverts_sigma_star_and_w_surp() -> None:
+    """Verify OPD-P0-1: guard-rejected overrides revert sigma_star==pi & w_surp==0 (JAX & NumPy)."""
+    k_w = 16
+    w = jnp.full((3, k_w), 1.0 / k_w, dtype=jnp.float32)
+    ones = jnp.ones((3,), dtype=jnp.float32)
+    lc = np.array([3, 3, 3], dtype=np.int32)
+    desc = np.zeros((3, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc[:, :, DESC_COL_KIND] = KIND_DISCARD
+    for s_i in range(3):
+        desc[:, s_i, DESC_COL_PRIMARY_FACE] = s_i * 5
+
+    lg = np.full((3, MAX_ACTIONS_BK), -30.0, dtype=np.float32)
+    # Row 0: low-prior candidate pi=0.03 < guard_min_pi=0.08 -> guard REJECTS in both modes!
+    lg[0, :3] = [math.log(0.95), math.log(0.03), math.log(0.02)]
+    # Row 1: strong clean override pi=0.35 -> guard ACCEPTS in both modes!
+    lg[1, :3] = [math.log(0.55), math.log(0.35), math.log(0.10)]
+    # Row 2: no override (Q == 0) -> prior_best kept, not guard-rejected.
+    lg[2, :3] = [math.log(0.60), math.log(0.30), math.log(0.10)]
+
+    q0 = np.zeros((3, k_w, MAX_ACTIONS_BK), dtype=np.float32)
+    q0[0, :, 1] = 0.50
+    q0[1, :, 1] = 0.45
+
+    valid_m = np.arange(MAX_ACTIONS_BK, dtype=np.int32)[None, :] < lc[:, None]
+    _, pi_ref = eval_search_tpu._masked_log_softmax_probs_np(lg, valid_m)
+
+    for sparta_mode in (False, True):
+        tgt = compute_purified_search_target(
+            jnp.asarray(lg),
+            jnp.asarray(lc),
+            jnp.asarray(q0),
+            w,
+            ones,
+            ones,
+            eq_logits=jnp.asarray(lg),
+            desc_bk=jnp.asarray(desc),
+            tau_opd=0.035,
+            beta_eq=0.0,
+            c_q=0.90,
+            welch_z0=0.85,
+            sigma_epi=0.006,
+            enable_safety_guard=True,
+            guard_z_min=1.50,
+            guard_min_pi=0.08,
+            sparta_ev_mode=sparta_mode,
+            sparta_dq_min=0.015,
+        )
+        np_out = eval_search_tpu._run_stage2_post_np(
+            lg,
+            lc,
+            q0,
+            np.asarray(w),
+            np.asarray(ones),
+            np.asarray(ones),
+            eq_logits=lg,
+            desc_bk=desc,
+            tau_opd=0.035,
+            beta_eq=0.0,
+            c_q=0.90,
+            welch_z0=0.85,
+            sigma_epi=0.006,
+            enable_safety_guard=True,
+            guard_z_min=1.50,
+            guard_min_pi=0.08,
+            sparta_ev_mode=sparta_mode,
+            sparta_dq_min=0.015,
+        )
+        # Row 0 rejected: sigma_star == pi_act_ok, w_surp == 0.0, guard_rejected == True, override == False.
+        assert bool(tgt.guard_rejected[0]) and not bool(tgt.override_mask[0])
+        assert int(tgt.best_idx[0]) == 0
+        assert np.allclose(np.asarray(tgt.sigma_star[0]), pi_ref[0], atol=1.0e-6)
+        assert float(tgt.w_surp[0]) == 0.0 and abs(float(tgt.dq_gain[0])) < 1.0e-6
+        # Row 1 accepted: override_mask == True, guard_rejected == False, w_surp > 0, dq_gain ~ 0.45.
+        assert bool(tgt.override_mask[1]) and not bool(tgt.guard_rejected[1])
+        assert int(tgt.best_idx[1]) == 1 and float(tgt.w_surp[1]) > 0.25
+        assert abs(float(tgt.dq_gain[1]) - 0.45) < 1.0e-5
+        # Row 2 non-override: guard_rejected == False, override_mask == False.
+        assert not bool(tgt.guard_rejected[2]) and not bool(tgt.override_mask[2])
+        # Exact JAX <-> NumPy parity.
+        assert np.array_equal(np.asarray(tgt.guard_rejected), np_out["guard_rejected"])
+        assert np.array_equal(np.asarray(tgt.override_mask), np_out["override_mask"])
+        assert np.allclose(np.asarray(tgt.sigma_star), np_out["sigma_star"], atol=1.0e-6)
+        assert np.allclose(np.asarray(tgt.w_surp), np_out["w_surp"], atol=1.0e-6)
+        assert np.allclose(np.asarray(tgt.dq_gain), np_out["dq_gain"], atol=1.0e-6)
+
+
+def test_s1_shift_invariant_completed_q_and_skip_stage1() -> None:
+    """Verify shift-invariant q_unr=v_s_bar (q_center==0 outside S, +C invariance) & --skip-stage1-privq."""
+    k_w = 16
+    g_sz = 3
+    lc = np.array([5, 6, 4], dtype=np.int32)
+    lg = np.full((g_sz, MAX_ACTIONS_BK), -30.0, dtype=np.float32)
+    lg[0, :5] = [math.log(0.45), math.log(0.30), math.log(0.15), math.log(0.06), math.log(0.04)]
+    lg[1, :6] = [
+        math.log(0.50),
+        math.log(0.25),
+        math.log(0.10),
+        math.log(0.07),
+        math.log(0.05),
+        math.log(0.03),
+    ]
+    lg[2, :4] = [math.log(0.40), math.log(0.35), math.log(0.15), math.log(0.10)]
+    sl = np.zeros((g_sz, MAX_ACTIONS_BK), dtype=np.bool_)
+    sl[:, :2] = True  # Only slots 0 and 1 searched; slots 2..lc-1 unsearched!
+
+    rng = np.random.default_rng(722)
+    u_base = np.zeros((g_sz, k_w, MAX_ACTIONS_BK), dtype=np.float32)
+    u_base[:, :, :2] = rng.normal(loc=0.10, scale=0.15, size=(g_sz, k_w, 2)).astype(np.float32)
+    u_base[0, :, 1] += 0.12
+    q0_zero = np.zeros_like(u_base)
+    w = jnp.full((g_sz, k_w), 1.0 / k_w, dtype=jnp.float32)
+    ones = jnp.ones((g_sz,), dtype=jnp.float32)
+
+    valid_m = np.arange(MAX_ACTIONS_BK, dtype=np.int32)[None, :] < lc[:, None]
+    _, pi_canon = eval_search_tpu._masked_log_softmax_probs_np(lg, valid_m)
+
+    t_base = compute_purified_search_target(
+        jnp.asarray(lg),
+        jnp.asarray(lc),
+        jnp.asarray(q0_zero),
+        w,
+        ones,
+        ones,
+        shortlist_mask=jnp.asarray(sl),
+        u_leaf=jnp.asarray(u_base),
+        beta_eq=0.0,
+        tau_opd=0.035,
+        c_q=0.90,
+        mfmc_gamma_max=0.0,
+        sparta_ev_mode=True,
+        skip_stage1_privq=True,
+    )
+    np_base = eval_search_tpu._run_stage2_post_np(
+        lg,
+        lc,
+        q0_zero,
+        np.asarray(w),
+        np.asarray(ones),
+        np.asarray(ones),
+        shortlist_mask=sl,
+        u_leaf=u_base,
+        beta_eq=0.0,
+        tau_opd=0.035,
+        c_q=0.90,
+        mfmc_gamma_max=0.0,
+        sparta_ev_mode=True,
+        skip_stage1_privq=True,
+    )
+    assert np.allclose(np.asarray(t_base.sigma_star), np_base["sigma_star"], atol=1.0e-6)
+    assert float(np.min(np.asarray(t_base.delta_jensen))) >= -1.0e-6
+
+    # Check q_center(a not in S) == 0.0 identically for every legal unsearched slot!
+    q_comp = np.asarray(t_base.q_completed)
+    q_center = q_comp - np.sum(pi_canon * q_comp, axis=-1, keepdims=True)
+    unsearched = valid_m & (~sl)
+    assert float(np.max(np.abs(q_center[unsearched]))) < 1.0e-6, (
+        f"Unsearched q_center must be 0.0, got max={float(np.max(np.abs(q_center[unsearched]))):.3e}"
+    )
+
+    # Exact shift invariance across 1st..4th place (+0.85 and -1.30 shifts)!
+    for shift_c in (0.85, -1.30):
+        u_shifted = u_base + np.float32(shift_c)
+        t_sh = compute_purified_search_target(
+            jnp.asarray(lg),
+            jnp.asarray(lc),
+            jnp.asarray(q0_zero),
+            w,
+            ones,
+            ones,
+            shortlist_mask=jnp.asarray(sl),
+            u_leaf=jnp.asarray(u_shifted),
+            beta_eq=0.0,
+            tau_opd=0.035,
+            c_q=0.90,
+            mfmc_gamma_max=0.0,
+            sparta_ev_mode=True,
+            skip_stage1_privq=True,
+        )
+        np_sh = eval_search_tpu._run_stage2_post_np(
+            lg,
+            lc,
+            q0_zero,
+            np.asarray(w),
+            np.asarray(ones),
+            np.asarray(ones),
+            shortlist_mask=sl,
+            u_leaf=u_shifted,
+            beta_eq=0.0,
+            tau_opd=0.035,
+            c_q=0.90,
+            mfmc_gamma_max=0.0,
+            sparta_ev_mode=True,
+            skip_stage1_privq=True,
+        )
+        assert (
+            float(np.max(np.abs(np.asarray(t_sh.sigma_star) - np.asarray(t_base.sigma_star))))
+            < 1.0e-6
+        )
+        assert float(np.max(np.abs(np_sh["sigma_star"] - np_base["sigma_star"]))) < 1.0e-6
+        assert (
+            float(np.max(np.abs(np.asarray(t_sh.delta_jensen) - np.asarray(t_base.delta_jensen))))
+            < 1.0e-5
+        )
+
+    # Verify --skip-stage1-privq coordinator bypasses Stage-1 PrivQ (0 calls) and escalates straight to S2.
+    s1_calls = [0]
+    s2_calls = [0]
+
+    class _SkipS1Pool:
+        def sample_worlds(
+            self, game_indices: np.ndarray, k_worlds: int, **_: Any
+        ) -> dict[str, np.ndarray]:
+            gn = int(game_indices.shape[0])
+            return {
+                "priv_extra": np.zeros((gn, k_worlds, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.float32),
+                "world_valid": np.ones((gn, k_worlds), dtype=np.uint8),
+                "log_lik_delta": np.zeros((gn, k_worlds), dtype=np.float32),
+            }
+
+        def rollout_shortlist(
+            self,
+            game_indices: np.ndarray,
+            shortlist_mask: np.ndarray,
+            k_worlds: int,
+            _: int,
+            **__: Any,
+        ) -> dict[str, np.ndarray]:
+            del shortlist_mask
+            s2_calls[0] += 1
+            gn = int(game_indices.shape[0])
+            u = np.zeros((gn, k_worlds, MAX_ACTIONS_BK), dtype=np.float32)
+            u[:, :, 1] = 0.25
+            return {"u_leaf": u}
+
+    cfg_sk = eval_search_tpu.SearchEvalConfig(
+        search_mode="design_c_2stage",
+        cand_ckpt="__syn__",
+        privq_ckpt="",
+        open_leaf_mode="vpub_actor",
+        skip_stage1_privq=True,
+        beta_mag=0.0,
+        tau=0.0,
+        k1_worlds=4,
+        k_worlds=4,
+        wave_size=8,
+        guard_mode="sparta_ev",
+    )
+    cfg_sk.validate()
+    coord_sk = eval_search_tpu.DesignCSearchCoordinator(
+        cfg_sk,
+        actor_forward_fn=lambda tok_in, *_: {
+            "action_logits": np.tile(
+                np.array([[0.3, 0.1, -0.5] + [-20.0] * 29], dtype=np.float32), (tok_in.shape[0], 1)
+            )
+        },
+        stage1_privq_fn=lambda *_: s1_calls.__setitem__(0, s1_calls[0] + 1),
+        search_pool=_SkipS1Pool(),
+    )
+    tok_sk = np.zeros((2, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.float32)
+    desc_sk = np.zeros((2, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc_sk[:, :, DESC_COL_KIND] = KIND_DISCARD
+    for si in range(3):
+        desc_sk[:, si, DESC_COL_PRIMARY_FACE] = si * 4
+    acts_sk = coord_sk.select_actions(
+        tok_sk,
+        np.zeros((2, MAX_EVENTS), dtype=np.uint32),
+        np.zeros((2,), dtype=np.int32),
+        desc_sk,
+        np.array([3, 3], dtype=np.int32),
+    )
+    assert s1_calls[0] == 0 and s2_calls[0] == 1
+    assert np.array_equal(acts_sk, np.array([1, 1], dtype=np.int32))
+    assert coord_sk.telemetry.tier1_resolved_turns == 0 and coord_sk.telemetry.stage2_turns == 2
+
+
+def test_s1_pathb_p1_1_p1_2_p0_3_vpub_vgrp_infonce_and_opd_shards() -> None:
+    """Verify PathB-P1-1, P1-2, P0-3, C4 vpub_actor, vgrp_only guard, C1 InfoNCE, & S3 OPD shards."""
+    from hydra3_tpu.search_opd_tpu import TOK_MATCH_COL_MAX_OPP_MELDS
+
+    # 1. PathB-P1-1: 2+ opp melds, p_call in [0.05, 0.95], late-wall slam-dunk cap & lw==0 exempt.
+    lg, lc, desc, tok = _base_turn_batch(6)
+    for r_i in range(6):
+        desc[r_i, :, DESC_COL_PRIMARY_FACE] = np.arange(MAX_ACTIONS_BK, dtype=np.int8) % 34
+    tok[:, TOK_MATCH_ROW, TOK_MATCH_COL_LIVE_WALL] = 40.0 / 70.0
+    # Row 0: 2 opp open melds (col 100 = 0.50 > 0.375) with not_slam_dunk -> True
+    tok[0, TOK_MATCH_ROW, TOK_MATCH_COL_MAX_OPP_MELDS] = 0.50
+    # Row 1: 1 opp open meld (col 100 = 0.25 <= 0.375) quiet E1 -> False
+    tok[1, TOK_MATCH_ROW, TOK_MATCH_COL_MAX_OPP_MELDS] = 0.25
+    # Row 2: Contested call with margin 2.0 (p_call ~ 0.119 in [0.05, 0.95]) -> True!
+    lc[2] = 2
+    desc[2, 0, DESC_COL_KIND], desc[2, 1, DESC_COL_KIND] = KIND_PASS, KIND_CHI
+    lg[2, 0], lg[2, 1] = 2.0, 0.0
+    # Row 3: Late wall lw=10 with slam-dunk p1 ~ 0.99 >= 0.96 -> False (capped!)
+    lg[3, 0] = 6.0
+    tok[3, TOK_MATCH_ROW, TOK_MATCH_COL_LIVE_WALL] = 10.0 / 70.0
+    # Row 4: Exact Haitei lw==0 with slam-dunk p1 ~ 0.99 >= 0.96 -> True (exempt!)
+    lg[4, 0] = 6.0
+    tok[4, TOK_MATCH_ROW, TOK_MATCH_COL_LIVE_WALL] = 0.0
+    tok[4, TOK_MATCH_ROW, TOK_MATCH_COL_LIVE_WALL_LT4] = 1.0
+    # Row 5: 2 opp melds with slam-dunk p1 ~ 0.99 >= 0.96 -> False
+    lg[5, 0] = 6.0
+    tok[5, TOK_MATCH_ROW, TOK_MATCH_COL_MAX_OPP_MELDS] = 0.50
+
+    exp_p11 = np.array([True, False, True, False, True, False], dtype=np.bool_)
+    got_p11_j = np.asarray(
+        compute_hard_turn_mask(
+            jnp.asarray(lg),
+            jnp.asarray(lc),
+            jnp.asarray(desc),
+            jnp.asarray(tok),
+            1.15,
+            tactical_only=True,
+        )
+    )
+    got_p11_n, _, _, _, _, _ = eval_search_tpu._stage0_flags_and_hard_mask_np(
+        lg, lc, desc, tok, margin_thr=1.15, tactical_only=True
+    )
+    assert np.array_equal(got_p11_j, exp_p11), f"P1-1 JAX={got_p11_j} exp={exp_p11}"
+    assert np.array_equal(got_p11_n, exp_p11), f"P1-1 NumPy={got_p11_n} exp={exp_p11}"
+
+    # 2. PathB-P1-2: sparta_ev_mode ok_kan & hero_top2_south tighter deal-in guard (JAX == NumPy).
+    k_w = 8
+    w4 = jnp.full((4, k_w), 1.0 / k_w, dtype=jnp.float32)
+    o4 = jnp.ones((4,), dtype=jnp.float32)
+    lc4 = np.full((4,), 3, dtype=np.int32)
+    desc4 = np.zeros((4, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc4[:, :, DESC_COL_KIND] = KIND_DISCARD
+    for si in range(3):
+        desc4[:, si, DESC_COL_PRIMARY_FACE] = si * 4
+    # Row 0: Ankan with pi=0.20 < guard_kan_min_pi=0.30, dq=0.05 -> REJECT!
+    desc4[0, 1, DESC_COL_KIND] = KIND_ANKAN
+    # Row 1: Ankan with pi=0.38 >= 0.30, dq=0.020 < 2*0.015=0.030 -> REJECT!
+    desc4[1, 1, DESC_COL_KIND] = KIND_ANKAN
+    # Row 2: Discard with di_cand - di_pri = 0.015, hero_top2_south=True (> 0.01 threshold) & dq=0.020 < 0.030 -> REJECT!
+    # Row 3: Same discard with di_cand - di_pri = 0.015, hero_top2_south=False (<= 0.02 threshold) & dq=0.020 -> ACCEPT!
+    lg4 = np.full((4, MAX_ACTIONS_BK), -30.0, dtype=np.float32)
+    lg4[0, :3] = [math.log(0.75), math.log(0.20), math.log(0.05)]
+    lg4[1, :3] = [math.log(0.55), math.log(0.38), math.log(0.07)]
+    lg4[2, :3] = [math.log(0.55), math.log(0.38), math.log(0.07)]
+    lg4[3, :3] = [math.log(0.55), math.log(0.38), math.log(0.07)]
+    q4 = np.zeros((4, k_w, MAX_ACTIONS_BK), dtype=np.float32)
+    q4[0, :, 1] = 0.050
+    q4[1, :, 1] = 0.020
+    q4[2, :, 1] = 0.020
+    q4[3, :, 1] = 0.020
+    di4 = np.zeros((4, MAX_ACTIONS_BK), dtype=np.float32)
+    di4[2, 0], di4[2, 1] = 0.020, 0.035
+    di4[3, 0], di4[3, 1] = 0.020, 0.035
+    top2_4 = np.array([False, False, True, False], dtype=np.bool_)
+
+    t_p12 = compute_purified_search_target(
+        jnp.asarray(lg4),
+        jnp.asarray(lc4),
+        jnp.asarray(q4),
+        w4,
+        o4,
+        o4,
+        desc_bk=jnp.asarray(desc4),
+        dealin_probs_bk=jnp.asarray(di4),
+        hero_top2_south=jnp.asarray(top2_4),
+        tau_opd=0.02,
+        beta_eq=0.0,
+        c_q=1.0,
+        sparta_ev_mode=True,
+        sparta_dq_min=0.015,
+    )
+    n_p12 = eval_search_tpu._run_stage2_post_np(
+        lg4,
+        lc4,
+        q4,
+        np.asarray(w4),
+        np.asarray(o4),
+        np.asarray(o4),
+        desc_bk=desc4,
+        dealin_probs_bk=di4,
+        hero_top2_south=top2_4,
+        tau_opd=0.02,
+        beta_eq=0.0,
+        c_q=1.0,
+        sparta_ev_mode=True,
+        sparta_dq_min=0.015,
+    )
+    assert np.array_equal(np.asarray(t_p12.best_idx), np.array([0, 0, 0, 1], dtype=np.int32))
+    assert np.array_equal(np.asarray(t_p12.best_idx), n_p12["best_action"])
+    assert np.allclose(np.asarray(t_p12.sigma_star), n_p12["sigma_star"], atol=1.0e-6)
+
+    # 3. PathB-P0-3: _resolve_s2_buckets includes (64, 128, ...), _plan_s2_subwaves keeps 1920 as 1 wave,
+    #    shortlist_slot3_min_pi decoupled from guard_min_pi.
+    bks = eval_search_tpu._resolve_s2_buckets(2048)
+    assert bks[:2] == (64, 128) and bks[-1] == 2048
+    plan_1920 = eval_search_tpu._plan_s2_subwaves(10, 192, 2048, bks)
+    assert len(plan_1920) == 1 and plan_1920[0][1] == 2048 and int(plan_1920[0][0].size) == 10
+
+    cfg_sl3 = eval_search_tpu.SearchEvalConfig(
+        cand_ckpt="__syn__",
+        privq_ckpt="__syn__",
+        guard_min_pi=0.03,
+        shortlist_slot3_min_pi=0.10,
+        shortlist_m=3,
+        dynamic_shortlist_m=True,
+        k1_worlds=4,
+        k_worlds=4,
+        wave_size=8,
+        beta_mag=0.0,
+    )
+    coord_sl3 = eval_search_tpu.DesignCSearchCoordinator(
+        cfg_sl3, actor_forward_fn=lambda *_: {"action_logits": np.zeros((1, 32), np.float32)}
+    )
+    lg_sl3 = np.full((1, MAX_ACTIONS_BK), -30.0, dtype=np.float32)
+    lg_sl3[0, :4] = [math.log(0.70), math.log(0.20), math.log(0.06), math.log(0.04)]
+    sl3_m = coord_sl3._build_shortlist_mask(
+        lg_sl3,
+        np.zeros((1, MAX_ACTIONS_BK), dtype=np.float32),
+        np.array([4], dtype=np.int32),
+        np.zeros((1, MAX_ACTIONS_BK), dtype=np.bool_),
+    )
+    assert int(np.sum(sl3_m[0])) == 2, (
+        "pi=0.06 < shortlist_slot3_min_pi=0.10 must stay m=2 despite guard_min_pi=0.03"
+    )
+
+    # 4. PathB-P0-1 + Path C4: vgrp_only raises RuntimeError without vgrp_oracle; vpub_actor aligns
+    #    via skip_hero_turn=True and indexes exact rel_seat = (root_seat - actor_seat) & 3.
+    class _VpubMockSp:
+        def __init__(self) -> None:
+            self.batch_size = 64
+            self.skip_hero_calls = 0
+            self.vgrp_calls = 0
+            self._v = [
+                {
+                    "tok_pub_u16": np.zeros((64, 39, 128), dtype=np.uint16),
+                    "events_u32": np.zeros((64, 72), dtype=np.uint32),
+                    "event_lens": np.zeros((64,), dtype=np.int32),
+                    "desc_bk": np.zeros((64, 32, 16), dtype=np.int8),
+                    "legal_counts": np.ones((64,), dtype=np.int32),
+                    "root_seat": np.array([2, 2, 2, 2] + [0] * 60, dtype=np.int32),
+                    "actor_seat": np.array([1, 2, 0, 3] + [0] * 60, dtype=np.int32),
+                    "active": np.array([1, 1, 1, 1] + [0] * 60, dtype=np.uint8),
+                    "latched": np.zeros((64,), dtype=np.uint8),
+                    "leaf_util": np.zeros((64,), dtype=np.float32),
+                }
+            ] * 2
+
+        def load_stage2_wave(self, slot_id: int, *_: Any, **__: Any) -> int:
+            sv = self._v[slot_id]
+            sv["active"][:4] = 1
+            sv["actor_seat"][:4] = [1, 2, 0, 3]
+            return 4
+
+        def step_wave(
+            self, slot_id: int, acts: np.ndarray, *, skip_hero_turn: bool = False, **__: Any
+        ) -> int:
+            del acts
+            sv = self._v[slot_id]
+            if skip_hero_turn:
+                self.skip_hero_calls += 1
+                # Advance opponent lanes 0 & 2 to Hero seat 2; leave lane 3 on seat 3 (residual <0.5% test!).
+                sv["actor_seat"][0] = 2
+                sv["actor_seat"][2] = 2
+            return int(np.sum(sv["active"][:4]))
+
+        def eval_open_leaves_vgrp(self, slot_id: int, **_: Any) -> None:
+            self.vgrp_calls += 1
+            self._v[slot_id]["leaf_util"][:4] = 0.123
+
+        def get_slot_views(self, slot_id: int) -> dict[str, np.ndarray]:
+            return self._v[slot_id]
+
+    sp_vp = _VpubMockSp()
+    ad_vgrp_none = eval_search_tpu.NativeBeliefSearchAdapter(
+        mext=None,
+        eval_pool=None,
+        search_pool_cpp=sp_vp,
+        stage2_actor_fn=lambda _p, tok, *_: jnp.zeros((tok.shape[0],), dtype=jnp.int32),
+        actor_params={},
+        payoff=np.array([1.0, 0.5, -0.5, -1.0], dtype=np.float32),
+        sharding=None,
+        s2_cap=64,
+        s2_buckets=(64,),
+        vgrp_oracle=None,
+        open_leaf_mode="vgrp_only",
+    )
+    ad_vgrp_none._last_worlds[0] = (
+        b"sb",
+        np.zeros((2, 4, 37), dtype=np.uint8),
+        np.ones((2,), dtype=np.uint8),
+        np.arange(32, dtype=np.int32),
+    )
+    sl_1 = np.zeros((1, 32), dtype=np.bool_)
+    sl_1[0, :2] = True
+    try:
+        ad_vgrp_none.rollout_shortlist(np.array([0], dtype=np.int32), sl_1, 2, 1)
+        raise AssertionError("vgrp_only with vgrp_oracle=None must raise RuntimeError")
+    except RuntimeError:
+        pass
+    ad_vgrp_none.vgrp_oracle = object()
+    r_vgrp = ad_vgrp_none.rollout_shortlist(np.array([0], dtype=np.int32), sl_1, 2, 1)
+    assert sp_vp.vgrp_calls == 1 and np.allclose(r_vgrp["u_leaf"][0, :, :2], 0.123, atol=1.0e-5)
+
+    # Path C4 vpub_actor: u_4seats returns [0.1, 0.2, 0.3, 0.4]; lanes 0,1,2 have rel_seat=0 -> 0.1,
+    # lane 3 has root_seat=2, actor_seat=3 -> rel_seat=(2-3)&3 = 3 -> 0.4!
+    ad_vpub = eval_search_tpu.NativeBeliefSearchAdapter(
+        mext=None,
+        eval_pool=None,
+        search_pool_cpp=sp_vp,
+        stage2_actor_fn=lambda _p, tok, *_: jnp.zeros((tok.shape[0],), dtype=jnp.int32),
+        stage2_vpub_fn=lambda _p, tok, *_: jnp.broadcast_to(
+            jnp.array([[0.1, 0.2, 0.3, 0.4]], dtype=jnp.float32), (tok.shape[0], 4)
+        ),
+        actor_params={},
+        vpub_params={},
+        payoff=np.array([1.0, 0.5, -0.5, -1.0], dtype=np.float32),
+        sharding=None,
+        s2_cap=64,
+        s2_buckets=(64,),
+        open_leaf_mode="vpub_actor",
+    )
+    ad_vpub._last_worlds[0] = ad_vgrp_none._last_worlds[0]
+    r_vp = ad_vpub.rollout_shortlist(np.array([0], dtype=np.int32), sl_1, 2, 1)
+    assert sp_vp.skip_hero_calls >= 1
+    assert np.allclose(r_vp["u_leaf"][0, :, 0], [0.1, 0.1], atol=1.0e-5)
+    assert np.allclose(r_vp["u_leaf"][0, :, 1], [0.1, 0.4], atol=1.0e-5)
+
+    # 5. Path C1 InfoNCE systematic resampling + OPD-P1-8 21m vgrp auto-detect.
+    w_prop = np.arange(2 * 16 * 4 * 37, dtype=np.uint8).reshape(2, 16, 4, 37)
+    wv_prop = np.ones((2, 16), dtype=np.uint8)
+    wv_prop[0, 0] = 0  # invalid world with huge score must NEVER be selected!
+    sc_prop = np.zeros((2, 16), dtype=np.float32)
+    sc_prop[0, 0] = 999.0
+    sc_prop[0, 7] = 20.0
+    w_res, wv_res, ll_res, ess_ic = eval_search_tpu._infonce_systematic_resample_np(
+        w_prop, wv_prop, sc_prop, k_out=4, temp=1.0, seed=42
+    )
+    assert w_res.shape == (2, 4, 4, 37) and np.all(wv_res == 1) and np.all(ll_res == 0.0)
+    assert np.array_equal(w_res[0, 0], w_prop[0, 7])
+    assert 0.0 < float(ess_ic[0]) < 0.25 and abs(float(ess_ic[1]) - 1.0) < 1.0e-5
+    vgrp_21m = eval_search_tpu._resolve_vgrp_ckpt_path("", "21m")
+    if (_REPO_ROOT / "v7" / "v7.2" / "assets" / "vgrp_h3grp2_v2_21m_s1.bin").is_file():
+        assert vgrp_21m.endswith("vgrp_h3grp2_v2_21m_s1.bin")
+
+    # 6. S3 OpdShardWriter atomic .npz shard creation + exact 12-key schema & shapes.
+    with tempfile.TemporaryDirectory() as td:
+        writer = eval_search_tpu.OpdShardWriter(td, shard_size=3)
+        for batch_i in range(2):
+            n_b = 2
+            writer.append(
+                tok_pub_128=np.full((n_b, SEQ_LEN, PUBLIC_WIRE_WIDTH), float(batch_i), np.float32),
+                events_u32=np.zeros((n_b, MAX_EVENTS), dtype=np.uint32),
+                event_lens=np.full((n_b,), 5, dtype=np.int32),
+                desc_bk=np.zeros((n_b, MAX_ACTIONS_BK, 16), dtype=np.int8),
+                legal_counts=np.full((n_b,), 4, dtype=np.int32),
+                sigma_star=np.full((n_b, MAX_ACTIONS_BK), 0.25, dtype=np.float32),
+                q_completed=np.zeros((n_b, MAX_ACTIONS_BK), dtype=np.float32),
+                old_logits=np.zeros((n_b, MAX_ACTIONS_BK), dtype=np.float32),
+                override_mask=np.array([True, False], dtype=np.bool_),
+                dq_gain=np.array([0.05, 0.0], dtype=np.float32),
+                gamma_purif=np.ones((n_b,), dtype=np.float32),
+                delta_jensen=np.zeros((n_b,), dtype=np.float32),
+            )
+        writer.flush()
+        assert writer.shards_written == 2 and writer.total_written == 4
+        s0_path = Path(td) / "shard_0000.npz"
+        s1_path = Path(td) / "shard_0001.npz"
+        assert s0_path.is_file() and s1_path.is_file()
+        with np.load(s0_path) as d0, np.load(s1_path) as d1:
+            assert set(d0.files) == set(eval_search_tpu.OpdShardWriter.SHARD_KEYS)
+            assert d0["tok_pub_u16"].shape == (3, SEQ_LEN, PUBLIC_WIRE_WIDTH)
+            assert d0["tok_pub_u16"].dtype == np.uint16
+            assert d0["events_u32"].shape == (3, MAX_EVENTS)
+            assert d0["event_lens"].shape == (3,)
+            assert d0["desc_bk"].shape == (3, MAX_ACTIONS_BK, 16)
+            assert d0["legal_counts"].shape == (3,)
+            assert d0["sigma_star"].shape == (3, MAX_ACTIONS_BK)
+            assert d0["q_completed"].shape == (3, MAX_ACTIONS_BK)
+            assert d0["old_logits"].shape == (3, MAX_ACTIONS_BK)
+            assert d0["override_mask"].shape == (3,) and d0["override_mask"].dtype == np.bool_
+            assert d0["dq_gain"].shape == (3,) and d0["gamma_purif"].shape == (3,)
+            assert d0["delta_jensen"].shape == (3,)
+            assert d1["tok_pub_u16"].shape == (1, SEQ_LEN, PUBLIC_WIRE_WIDTH)
+
+    # 7. CLI parsing for all new S1 Track 2 flags.
+    parsed_s1 = eval_search_tpu.build_arg_parser().parse_args(
+        [
+            "--cand-ckpt",
+            "__syn__",
+            "--opp-type",
+            "mortal0308",
+            "--open-leaf-mode",
+            "vpub_actor",
+            "--vpub-ckpt",
+            "__vpub__",
+            "--skip-stage1-privq",
+            "--rollout-style-mode",
+            "root",
+            "--shortlist-slot3-min-pi",
+            "0.09",
+            "--infonce-rescorer-ckpt",
+            "__ic__",
+            "--k-prop",
+            "192",
+            "--infonce-temp",
+            "0.85",
+            "--dump-opd-shards-out",
+            "/tmp/opd_shards_test",
+            "--opd-shard-size",
+            "4096",
+            "--beta-mag",
+            "0.0",
+        ]
+    )
+    scfg_s1 = eval_search_tpu.SearchEvalConfig.from_namespace(parsed_s1)
+    scfg_s1.validate()
+    assert scfg_s1.open_leaf_mode == "vpub_actor" and scfg_s1.vpub_ckpt == "__vpub__"
+    assert scfg_s1.skip_stage1_privq is True and scfg_s1.rollout_style_mode == "root"
+    assert abs(scfg_s1.shortlist_slot3_min_pi - 0.09) < 1.0e-7
+    assert scfg_s1.infonce_rescorer_ckpt == "__ic__" and scfg_s1.k_prop == 192
+    assert abs(scfg_s1.infonce_temp - 0.85) < 1.0e-7
+    assert scfg_s1.dump_opd_shards_out == "/tmp/opd_shards_test" and scfg_s1.opd_shard_size == 4096
+
+
 def main() -> int:
     tests = [
         test_hard_turn_mask_public_invariance_and_triggers,
@@ -2718,6 +3335,9 @@ def main() -> int:
         test_w6c_sparta_ev_guard_vs_welch_antifilter,
         test_w6c_host_stage2_post_np_parity,
         test_w6c_tactical_only_and_h6_active_compaction_parity,
+        test_s1_opd_p0_1_guard_reject_reverts_sigma_star_and_w_surp,
+        test_s1_shift_invariant_completed_q_and_skip_stage1,
+        test_s1_pathb_p1_1_p1_2_p0_3_vpub_vgrp_infonce_and_opd_shards,
         test_actor_minibatch_loss_opd_hook_parity_and_1ply_trainer,
     ]
     for fn in tests:

@@ -42,7 +42,7 @@ TOK_MATCH_COL_ROUND_SOUTH, TOK_MATCH_COL_ROUND_WEST = 1, 2
 TOK_MATCH_COL_ROUND_IDX2, TOK_MATCH_COL_ROUND_IDX3 = 5, 6
 TOK_MATCH_COL_LIVE_WALL = 15
 TOK_MATCH_COL_LIVE_WALL_LT4, TOK_MATCH_COL_IS_HAITEI = 16, 17
-TOK_MATCH_COL_WEST_CONT, TOK_MATCH_COL_OPP_RIICHI_ANY = 97, 102
+TOK_MATCH_COL_WEST_CONT, TOK_MATCH_COL_MAX_OPP_MELDS, TOK_MATCH_COL_OPP_RIICHI_ANY = 97, 100, 102
 TOK_MATCH_COL_OORASU, TOK_MATCH_COL_SOUTH_PLUS = 107, 108
 TOK_MATCH_COL_CERT_BOTTOM, TOK_MATCH_COL_CERT_TOP = 114, 115
 TOK_MATCH_COL_STILL_4TH_ENDS = 116
@@ -174,9 +174,10 @@ def compute_hard_turn_mask(
     `[0.05, 0.95]`), opponent Riichi (`p_top1_eff < opp_riichi_pmax_thr`), South-4/West Oorasu
     (`p_top1_eff < high_conf_pmax_thr`), or unconditional `cert_bottom_mask`. When
     `tactical_only=True`, restricts selection strictly to high-leverage tactical regimes
-    (Opp-Riichi, Riichi/Dama, contested calls `has_call & (margin_dedup < margin_thr)`,
+    (Opp-Riichi, 2+ opponent open melds, Riichi/Dama, contested calls `p_call in [0.05, 0.95]`,
     South-3/South-4/West Oorasu with `p_top1_eff < high_conf_pmax_thr`, late live wall
-    `lw <= 12`, or unconditional `cert_bottom_mask`), skipping routine quiet East/early-South
+    `lw <= 12` capped by `p_top1_eff < high_conf_pmax_thr` with exact Haitei / `lw == 0`
+    exempt, or unconditional `cert_bottom_mask`), skipping routine quiet East/early-South
     discards. Physically slices `tok_pub_128[:, :, :128]`.
     """
     lc = legal_counts.astype(jnp.int32)
@@ -201,9 +202,18 @@ def compute_hard_turn_mask(
     not_slam_dunk = p_top1_eff < jnp.float32(high_conf_pmax_thr)
     riichi_hard = flags.is_riichi_node & not_slam_dunk
     has_cert_bottom = jnp.any(flags.cert_bottom_mask, axis=-1)
+    p_call = jnp.sum(jnp.where(valid & (kind >= KIND_CHI) & (kind <= KIND_KAKAN), probs, 0.0), -1)
+    contested_call = (
+        flags.has_meld_call
+        & (p_call >= jnp.float32(call_prob_lo))
+        & (p_call <= jnp.float32(call_prob_hi))
+    )
     if tactical_only:
         tok_f = _tokens_to_f32(tok_pub_128)[:, :, :PUBLIC_WIRE_WIDTH]
         m_row = tok_f[:, TOK_MATCH_ROW, :]
+        opp_2melds_hard = (
+            m_row[:, TOK_MATCH_COL_MAX_OPP_MELDS] > jnp.float32(0.375)
+        ) & not_slam_dunk
         is_south_or_west = (
             (m_row[:, TOK_MATCH_COL_ROUND_SOUTH] > 0.5)
             | (m_row[:, TOK_MATCH_COL_ROUND_WEST] > 0.5)
@@ -223,21 +233,23 @@ def compute_hard_turn_mask(
         is_south34_oorasu = is_s34_raw & not_slam_dunk
         lw_norm = m_row[:, TOK_MATCH_COL_LIVE_WALL]
         lw_est = jnp.rint(lw_norm * jnp.float32(70.0)).astype(jnp.int32)
-        is_late_wall = (m_row[:, TOK_MATCH_COL_LIVE_WALL_LT4] > 0.5) | (
+        is_exact_haitei = (m_row[:, TOK_MATCH_COL_IS_HAITEI] > 0.5) | (
+            (m_row[:, TOK_MATCH_COL_LIVE_WALL_LT4] > 0.5) & (lw_est == 0)
+        )
+        is_late_wall_raw = (m_row[:, TOK_MATCH_COL_LIVE_WALL_LT4] > 0.5) | (
             (lw_norm > 0.0) & (lw_est <= 12)
         )
-        contested_call_tact = flags.has_meld_call & close_margin
+        is_late_wall = is_exact_haitei | (is_late_wall_raw & not_slam_dunk)
         return (lc >= 2) & (
             opp_rii_hard
+            | opp_2melds_hard
             | riichi_hard
-            | contested_call_tact
+            | contested_call
             | is_south34_oorasu
             | is_late_wall
             | has_cert_bottom
         )
 
-    p_call = jnp.sum(jnp.where(valid & (kind >= KIND_CHI) & (kind <= KIND_KAKAN), probs, 0.0), -1)
-    contested_call = flags.has_meld_call & (p_call >= call_prob_lo) & (p_call <= call_prob_hi)
     oorasu_hard = flags.is_oorasu & not_slam_dunk
     return (lc >= 2) & (
         close_margin | riichi_hard | contested_call | opp_rii_hard | oorasu_hard | has_cert_bottom
@@ -488,6 +500,8 @@ class PurifiedSearchTarget(NamedTuple):
     w_surp: jax.Array
     best_idx: jax.Array
     override_mask: jax.Array
+    guard_rejected: jax.Array
+    dq_gain: jax.Array
 
 
 def _soft_value_star(
@@ -547,7 +561,7 @@ def _merge_twin_logits(
 def compute_purified_search_target(
     actor_logits: jax.Array,
     legal_counts: jax.Array,
-    q_priv_0: jax.Array,
+    q_priv_0: jax.Array | None,
     w_norm: jax.Array,
     ess_ratio: jax.Array,
     valid_frac: jax.Array,
@@ -596,6 +610,7 @@ def compute_purified_search_target(
     sparta_dq_min: float = 0.015,
     sparta_dq_min_tactical: float = 0.010,
     is_tactical_high: jax.Array | None = None,
+    skip_stage1_privq: bool = False,
 ) -> PurifiedSearchTarget:
     """Compute MFMC CV + Completed-Q + Theorem-G4 Jensen + Epistemic Obscuro + God Eq target.
 
@@ -606,9 +621,11 @@ def compute_purified_search_target(
       shrinkage and non-twin probability inflation while pinning `prior_best == argmax(lg, act_ok)`
       and preserving exact `sigma_star == pi` and `best_idx == prior_best` at `Q == 0`).
     - True nested CRN `K_1 > K_2` MFMC CV with interleaved even/odd split-half shrunk `gamma`
-      (and clean CV skip when `mfmc_gamma_max <= 0`).
-    - Epistemic-floored `se_eff = sqrt(se_d^2 + sigma_epi^2)` and 4-way override safety guard
-      with interleaved even/odd split-half world sign agreement.
+      (and clean CV skip when `mfmc_gamma_max <= 0` or `skip_stage1_privq=True`).
+    - Shift-invariant Gumbel Completed-Q (`q_unr = v_s_bar`) whenever Stage-1 `PrivQ` is skipped
+      or zeroed, guaranteeing `q_center(a not in S) == 0` and `delta_jensen >= 0`.
+    - Epistemic-floored `se_eff = sqrt(se_d^2 + sigma_epi^2)` and override safety guard that
+      reverts `sigma_star` to `pi` and zeroes `w_surp` on guard-rejected overrides (`OPD-P0-1`).
     """
     if float(beta_eq) > 0.0 and eq_logits is None and not allow_self_eq:
         raise ValueError(
@@ -617,12 +634,21 @@ def compute_purified_search_target(
             "logits, set beta_eq=0.0, or explicitly opt in via allow_self_eq=True."
         )
 
-    g_sz, k1_worlds, k_max = q_priv_0.shape
+    q0_absent_static = (q_priv_0 is None) or bool(skip_stage1_privq)
+    if q_priv_0 is None:
+        if u_leaf is None:
+            raise ValueError(
+                "compute_purified_search_target: q_priv_0 and u_leaf cannot both be None"
+            )
+        q0_f = jnp.zeros_like(u_leaf, dtype=jnp.float32)
+    else:
+        q0_f = q_priv_0.astype(jnp.float32)
+    g_sz, k1_worlds, k_max = q0_f.shape
     lc = legal_counts.astype(jnp.int32)
     valid = _valid_mask(lc, k_max)
     lg = actor_logits.astype(jnp.float32)
     eq_f = lg if eq_logits is None else eq_logits.astype(jnp.float32)
-    q0_f, w_f = q_priv_0.astype(jnp.float32), w_norm.astype(jnp.float32)
+    w_f = w_norm.astype(jnp.float32)
 
     if cert_bottom_mask is not None:
         raw_cb = cert_bottom_mask.astype(jnp.bool_) & valid & (lc[:, None] >= 2)
@@ -686,9 +712,17 @@ def compute_purified_search_target(
 
         in_s = valid if shortlist_mask is None else (shortlist_mask.astype(jnp.bool_) & valid)
         q0_s2 = q0_f[:, :k2_worlds, :]
+        q0_absent_g = (
+            jnp.ones((g_sz,), dtype=jnp.bool_)
+            if q0_absent_static
+            else (
+                jnp.max(jnp.abs(jnp.where(valid[:, None, :], q0_f, 0.0)), axis=(1, 2))
+                <= jnp.float32(1.0e-12)
+            )
+        )
         q_base = q0_s2 if q_1ply is None else q_1ply.astype(jnp.float32)
         alpha_blend = min(max(float(stage2_rollout_blend), 0.0), 1.0)
-        if alpha_blend < 1.0:
+        if alpha_blend < 1.0 and not q0_absent_static:
             a_f = jnp.float32(alpha_blend)
             u_blended = (jnp.float32(1.0) - a_f) * q_base + a_f * u_leaf_f
             if leaf_latched is not None:
@@ -699,7 +733,7 @@ def compute_purified_search_target(
             u_leaf_eff = u_leaf_f
 
         is_nested_mfmc = (k1_worlds > k2_worlds) or (q_1ply is not None)
-        g_hi_py = min(max(float(mfmc_gamma_max), 0.0), 1.0)
+        g_hi_py = 0.0 if q0_absent_static else min(max(float(mfmc_gamma_max), 0.0), 1.0)
         g_lo_py = min(max(float(mfmc_gamma_min), 0.0), g_hi_py)
         g_lo = jnp.float32(g_lo_py)
         g_hi = jnp.float32(g_hi_py)
@@ -748,24 +782,28 @@ def compute_purified_search_target(
             q_cv = q_bar_0 + jnp.einsum("gk,gka->ga", w_s2, cv_diff)
             q_w_cv = q0_s2 + cv_diff
 
-        # 2. Action-Specific Gumbel Completed-Q (q_bar_0 + delta_anchor capped by v_mix)
+        # 2. Shift-Invariant Gumbel Completed-Q (v_s_bar when Stage-1 q0 is absent/zeroed,
+        #    otherwise q_bar_0 + delta_anchor capped by v_mix).
         pi_s_r = jnp.where(in_s, pi_canon, 0.0)
         pi_s_z = jnp.sum(pi_s_r, axis=-1, keepdims=True)
         n_s = jnp.maximum(jnp.sum(in_s.astype(jnp.float32), axis=-1, keepdims=True), 1.0)
         pi_s_norm = jnp.where(pi_s_z > 1.0e-12, pi_s_r / jnp.maximum(pi_s_z, 1.0e-30), 1.0 / n_s)
         pi_s = jnp.where(in_s, pi_s_norm, 0.0)
+        v_s_bar = jnp.sum(pi_s * q_cv, axis=-1)
         d_anc = jnp.sum(pi_s * (q_cv - q_bar_0), axis=-1)
-        v_num = jnp.sum(pi_canon * q_bar_0, axis=-1) + n_ess * jnp.sum(pi_s * q_cv, axis=-1)
+        v_num = jnp.sum(pi_canon * q_bar_0, axis=-1) + n_ess * v_s_bar
         v_mix = v_num / (1.0 + n_ess)
-        q_unr = jnp.minimum(q_bar_0 + d_anc[:, None], v_mix[:, None])
+        q_unr_s1 = jnp.minimum(q_bar_0 + d_anc[:, None], v_mix[:, None])
+        q_unr = jnp.where(q0_absent_g[:, None], v_s_bar[:, None], q_unr_s1)
         has_s = jnp.any(in_s, axis=-1, keepdims=True)
         q_completed = jnp.where(valid, jnp.where(has_s, jnp.where(in_s, q_cv, q_unr), q_bar_0), 0.0)
         # Keep E_{w_s2}[q_w_jensen] == q_completed for exact Theorem-G4 Jensen gap >= 0.
-        q_w_unr = q0_s2 + (q_completed - q_bar_0)[:, None, :]
         u_bar_s2 = jnp.einsum("gk,gka->ga", w_s2, u_leaf_eff)
-        q_w_jensen = jnp.where(
-            in_s[:, None, :], u_leaf_eff + (q_cv - u_bar_s2)[:, None, :], q_w_unr
-        )
+        q_w_in_s = u_leaf_eff + (q_cv - u_bar_s2)[:, None, :]
+        v_s_w = jnp.sum(pi_s[:, None, :] * q_w_in_s, axis=-1, keepdims=True)
+        q_w_unr_s1 = q0_s2 + (q_completed - q_bar_0)[:, None, :]
+        q_w_unr = jnp.where(q0_absent_g[:, None, None], v_s_w, q_w_unr_s1)
+        q_w_jensen = jnp.where(in_s[:, None, :], q_w_in_s, q_w_unr)
         q_w_pair = (
             q_w_jensen
             if (not is_nested_mfmc or g_hi_py <= 0.0)
@@ -870,12 +908,13 @@ def compute_purified_search_target(
     best_god = jnp.where(has_q_signal | cert_top_fired, raw_best_god, prior_best)
 
     # 6. Safety Guard on non-rule overrides: SPARTA Fixed-EV Deviation OR 4-Way Welch-z + Split-Half
+    rows_g = jnp.arange(g_sz, dtype=jnp.int32)
+    is_nonrule_ov = (lc >= 2) & (best_god != prior_best) & (~cert_top_fired)
     safety_guard_on = bool(enable_safety_guard) and bool(use_safety_guard)
     if safety_guard_on and bool(sparta_ev_mode):
-        rows_g = jnp.arange(g_sz, dtype=jnp.int32)
         q_cand = q_completed[rows_g, best_god]
         q_pri = q_completed[rows_g, prior_best]
-        dq_gain = q_cand - q_pri
+        dq_gain_cand = q_cand - q_pri
         dq_thr = (
             jnp.where(
                 is_tactical_high.astype(jnp.bool_),
@@ -885,16 +924,18 @@ def compute_purified_search_target(
             if is_tactical_high is not None
             else jnp.full((g_sz,), jnp.float32(sparta_dq_min), dtype=jnp.float32)
         )
-        ok_ev = dq_gain >= dq_thr
+        ok_ev = dq_gain_cand >= dq_thr
         pi_cand = pi_canon[rows_g, best_god]
         if desc_bk is not None:
             cand_kind = desc_bk[rows_g, best_god, DESC_COL_KIND].astype(jnp.int32)
+            is_kan = (cand_kind == KIND_ANKAN) | (cand_kind == KIND_KAKAN)
             cand_is_disc = (
                 (cand_kind == KIND_DISCARD)
                 | (cand_kind == KIND_TSUMOGIRI)
                 | (cand_kind == KIND_RIICHI_DISCARD)
             )
         else:
+            is_kan = jnp.zeros((g_sz,), dtype=jnp.bool_)
             cand_is_disc = jnp.ones((g_sz,), dtype=jnp.bool_)
         if is_sashikomi is not None:
             sash_arr = is_sashikomi.astype(jnp.bool_)
@@ -908,8 +949,17 @@ def compute_purified_search_target(
             strong_di_drop = cand_is_disc & (
                 (di_pri - di_cand) >= jnp.float32(di_drop_exempt_delta)
             )
-            risky_disc = cand_is_disc & (di_cand > di_pri + jnp.float32(0.02))
-            ok_di = (~risky_disc) | (dq_gain >= jnp.float32(2.0) * dq_thr)
+            di_risk_thr = (
+                jnp.where(
+                    hero_top2_south.astype(jnp.bool_),
+                    jnp.float32(0.01),
+                    jnp.float32(0.02),
+                )
+                if hero_top2_south is not None
+                else jnp.full((g_sz,), jnp.float32(0.02), dtype=jnp.float32)
+            )
+            risky_disc = cand_is_disc & (di_cand > di_pri + di_risk_thr)
+            ok_di = (~risky_disc) | (dq_gain_cand >= jnp.float32(2.0) * dq_thr)
         else:
             strong_di_drop = jnp.zeros((g_sz,), dtype=jnp.bool_)
             ok_di = jnp.ones((g_sz,), dtype=jnp.bool_)
@@ -920,11 +970,12 @@ def compute_purified_search_target(
             jnp.float32(guard_min_pi),
         )
         ok_pi = pi_cand >= eff_min_pi
-        ov_allowed = ok_ev & ok_pi & ok_di & (gamma_purif > 0.0)
-        is_nonrule_ov = (lc >= 2) & (best_god != prior_best) & (~cert_top_fired)
+        ok_kan = (~is_kan) | (
+            (pi_cand >= jnp.float32(guard_kan_min_pi)) & (dq_gain_cand >= jnp.float32(2.0) * dq_thr)
+        )
+        ov_allowed = ok_ev & ok_pi & ok_kan & ok_di & (gamma_purif > 0.0)
         best_idx = jnp.where(is_nonrule_ov & (~ov_allowed), prior_best, best_god).astype(jnp.int32)
     elif safety_guard_on and z0_f > 0.0:
-        rows_g = jnp.arange(g_sz, dtype=jnp.int32)
         mu_ov, se_ov, d_ov = _pair_mu_se(best_god, prior_best)
         z_ov = jnp.clip(mu_ov / jnp.maximum(se_ov, 1.0e-4), -50.0, 50.0)
         if use_split_half_guard and k_eff >= 2:
@@ -999,19 +1050,24 @@ def compute_purified_search_target(
             )
             di_guard_ok = (~risky_push) | (z_ov >= jnp.float32(di_guard_z_min))
             ov_allowed = ov_allowed & di_guard_ok
-        is_nonrule_ov = (lc >= 2) & (best_god != prior_best) & (~cert_top_fired)
         best_idx = jnp.where(is_nonrule_ov & (~ov_allowed), prior_best, best_god).astype(jnp.int32)
     else:
         best_idx = best_god
 
+    # OPD-P0-1: Revert sigma_star -> pi and zero w_surp whenever the safety guard rejects an
+    # override so rejected blunders NEVER leak into OPD distillation targets.
+    guard_rejected = is_nonrule_ov & (best_idx == prior_best)
     override_mask = (lc >= 2) & (best_idx != prior_best)
+    sigma_star = jnp.where(guard_rejected[:, None], pi, sigma_star)
+    dq_gain = (q_completed[rows_g, best_idx] - q_completed[rows_g, prior_best]).astype(jnp.float32)
+
     sig_pos = act_ok & (sigma_star > 0.0)
     log_sig = jnp.log(jnp.where(sig_pos, sigma_star, 1.0))
     kl_surp = jnp.maximum(
         jnp.sum(jnp.where(sig_pos, sigma_star * (log_sig - log_pi), 0.0), -1), 0.0
     )
     w_raw = surp_floor + (1.0 - surp_floor) * (kl_surp / 0.15)
-    w_surp = jnp.where(lc >= 2, jnp.clip(w_raw, surp_floor, surp_cap), 0.0)
+    w_surp = jnp.where((lc >= 2) & (~guard_rejected), jnp.clip(w_raw, surp_floor, surp_cap), 0.0)
     return PurifiedSearchTarget(
         sigma_star,
         q_completed,
@@ -1024,6 +1080,8 @@ def compute_purified_search_target(
         w_surp,
         best_idx,
         override_mask,
+        guard_rejected,
+        dq_gain,
     )
 
 

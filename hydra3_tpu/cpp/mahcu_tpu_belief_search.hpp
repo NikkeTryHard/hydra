@@ -1101,16 +1101,21 @@ inline void refine_non_riichi_shanten_swar(
     u64 seed,
     int kw,
     bool is_def = false,
-    float b2_logit_bias = 0.0F
+    float b2_logit_bias = 0.0F,
+    const State* root = nullptr,
+    const RuleConfig* rules = nullptr
 ) noexcept {
     static constexpr float kAlphaB1 = 0.35F;
     static constexpr float kAlphaB2 = 0.65F;
     const bool use_b1 = (b1_4x37 != nullptr);
     const bool use_b2 = (b2_3x34 != nullptr);
+    const bool check_yaku = (root != nullptr && rules != nullptr);
     for (int z = 0; z < 3; ++z) {
         if (((meta.riichi_mask >> z) & 1) != 0) {
             continue;
         }
+        const int op =
+            (root != nullptr) ? ((static_cast<int>(root->current_player) + 1 + z) & 3) : -1;
         u8 h34[34];
         const int tot = fold34(w4[z], h34);
         if (tot <= 0 || tot > 13 || (tot % 3) != 1) {
@@ -1215,9 +1220,9 @@ inline void refine_non_riichi_shanten_swar(
                         --h34[of];
                         ++h34[inf];
                         cw = tenpai_mask_u8(tb, h34, mc);
-                        --h34[inf];
-                        ++h34[of];
                         if (cw == 0ULL) {
+                            --h34[inf];
+                            ++h34[of];
                             continue;
                         }
                         if ((cw & genb_z) != 0ULL) {
@@ -1238,6 +1243,38 @@ inline void refine_non_riichi_shanten_swar(
                         if (!has_unseen_live) {
                             pen += 1;
                         }
+                        if (check_yaku && live_cw != 0ULL) {
+                            static constexpr i8 kZeroDora[kTileTypes] = {};
+                            i8 cand_h37[kTileTypesWithRed] = {};
+                            for (int f = 0; f < kTileTypes; ++f) {
+                                cand_h37[f] = static_cast<i8>(h34[f]);
+                            }
+                            bool has_valid_yaku = false;
+                            int checked_waits = 0;
+                            for (u64 wm = live_cw; wm != 0ULL && checked_waits < 3;
+                                 wm &= wm - 1ULL, ++checked_waits) {
+                                const int wf = std::countr_zero(wm);
+                                if (eval_seat_yaku(
+                                        tb,
+                                        *rules,
+                                        *root,
+                                        op,
+                                        cand_h37,
+                                        wf,
+                                        true,
+                                        kZeroDora
+                                    )
+                                        .has_yaku) {
+                                    has_valid_yaku = true;
+                                    break;
+                                }
+                            }
+                            if (!has_valid_yaku) {
+                                pen += 2;
+                            }
+                        }
+                        --h34[inf];
+                        ++h34[of];
                     }
                     const int rc = sh * 8 + pen;
                     if (rc > best_rc) {
@@ -1714,7 +1751,9 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
                 seed,
                 kw,
                 is_def,
-                b2_logit_bias
+                b2_logit_bias,
+                &state,
+                &rules
             );
         }
         std::memcpy(out.worlds_4x37.data() + static_cast<std::size_t>(kw) * 148U, w4, 148U);
@@ -2459,7 +2498,8 @@ public:
         int slot,
         const i32* actions,
         bool actions_are_cand_idx = true,
-        const float payoff[4] = kDefaultPayoffPl120
+        const float payoff[4] = kDefaultPayoffPl120,
+        bool skip_hero_turn = false
     ) {
         auto& bk = slot_bank(slot);
         if (!actions) {
@@ -2471,6 +2511,10 @@ public:
             int loc = 0;
             for (int lane = lo; lane < hi; ++lane) {
                 if (bk.active.ptr[lane] == 0U) {
+                    continue;
+                }
+                if (skip_hero_turn && bk.actor_seat.ptr[lane] == bk.root_seat.ptr[lane]) {
+                    ++loc;
                     continue;
                 }
                 int act = actions[lane];
@@ -2489,6 +2533,52 @@ public:
         });
         bk.n_active = act_cnt.load(std::memory_order_relaxed);
         return bk.n_active;
+    }
+
+    [[nodiscard]] int count_nonhero_active(int slot) const {
+        const auto& bk = slot_bank(slot);
+        int cnt = 0;
+        for (int lane = 0; lane < bk.n_lanes; ++lane) {
+            if (bk.active.ptr[lane] != 0U && bk.actor_seat.ptr[lane] != bk.root_seat.ptr[lane]) {
+                ++cnt;
+            }
+        }
+        return cnt;
+    }
+
+    int eval_open_leaves_vgrp(int slot, const float payoff[4] = kDefaultPayoffPl120) {
+        if (!vgrp_.is_loaded()) {
+            throw std::runtime_error(
+                "BeliefSearchPool::eval_open_leaves_vgrp: V_GRP oracle not loaded"
+            );
+        }
+        auto& bk = slot_bank(slot);
+        const float* pf = payoff ? payoff : kDefaultPayoffPl120;
+        std::atomic<int> eval_cnt{0};
+        pool_.parallel_for_dynamic(bk.n_lanes, 16, [&](int lo, int hi) {
+            int loc = 0;
+            for (int lane = lo; lane < hi; ++lane) {
+                if (bk.active.ptr[lane] == 0U) {
+                    continue;
+                }
+                const auto lu = static_cast<std::size_t>(lane);
+                const State& s = bk.states[lu];
+                const int hero = bk.root_seat.ptr[lu] & 3;
+                const AgariCertRuleParams lane_cr = agari_cert_rules_from_rule_config(
+                    rules_,
+                    static_cast<int>(s.round.round_limit),
+                    kTargetScore * 100
+                );
+                const GrpEvalResult ev = vgrp_.eval_state(s, pf, lane_cr);
+                bk.leaf_util.ptr[lu] = ev.util[hero];
+                std::memcpy(bk.leaf_rank4.ptr + lu * 4U, ev.probs[hero], 4U * sizeof(float));
+                ++loc;
+            }
+            if (loc != 0) {
+                eval_cnt.fetch_add(loc, std::memory_order_relaxed);
+            }
+        });
+        return eval_cnt.load(std::memory_order_relaxed);
     }
 
     // Pack first `bucket` lanes of `slot` into a 1D uint32 buffer matching flat_part_slices(bucket, 0).
@@ -2574,6 +2664,12 @@ public:
         if (n_sel > 0 && lane_ids == nullptr) {
             throw std::invalid_argument("pack_slot_flat_pub_indexed_u32: null lane_ids");
         }
+        for (int i = 0; i < n_sel; ++i) {
+            const int src = lane_ids[i];
+            if (src < 0 || src >= bk.active_pub_bucket) {
+                throw std::out_of_range("pack_slot_flat_pub_indexed_u32: lane_id out of range");
+            }
+        }
         FlatPartBuffer& dst = bk.get_bucket_pub_buf(bucket);
         const auto& L = dst.layout;
         u32* base = dst.flat_u32.ptr;
@@ -2583,14 +2679,9 @@ public:
         auto* db_d = reinterpret_cast<i8*>(base + L.maj_desc_bk_i8.start);
         auto* el_d = reinterpret_cast<i32*>(base + L.meta_i32.start);
         auto* lc_d = reinterpret_cast<i32*>(base + L.meta_i32.start + bu);
-        for (int i = 0; i < n_sel; ++i) {
-            const int src = lane_ids[i];
-            if (src < 0 || src >= bk.active_pub_bucket) {
-                throw std::out_of_range("pack_slot_flat_pub_indexed_u32: lane_id out of range");
-            }
-        }
         auto copy_range = [&](int lo, int hi) {
-            for (int i = lo; i < hi; ++i) {
+            const int copy_hi = std::min(hi, n_sel);
+            for (int i = lo; i < copy_hi; ++i) {
                 const int src = lane_ids[i];
                 const auto iu = static_cast<std::size_t>(i);
                 const auto su = static_cast<std::size_t>(src);
@@ -2604,20 +2695,25 @@ public:
                 el_d[iu] = bk.event_lens.ptr[su];
                 lc_d[iu] = std::max(bk.legal_counts.ptr[su], 1);
             }
-        };
-        if (n_sel >= 64) {
-            pool_.parallel_for_dynamic(n_sel, 32, copy_range);
-        } else {
-            copy_range(0, n_sel);
-        }
-        if (n_sel < bucket) {
-            const auto rem = static_cast<std::size_t>(bucket - n_sel);
-            std::memset(db_d + static_cast<std::size_t>(n_sel) * 32U * 16U, 0, rem * 32U * 16U);
-            for (int i = n_sel; i < bucket; ++i) {
-                const auto iu = static_cast<std::size_t>(i);
-                el_d[iu] = 0;
-                lc_d[iu] = 1;
+            const int pad_lo = std::max(lo, n_sel);
+            if (pad_lo < hi) {
+                const auto plo = static_cast<std::size_t>(pad_lo);
+                const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
+                std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                std::memset(ev_d + plo * 72U, 0, pcnt * 72U * sizeof(u32));
+                std::memset(db_d + plo * 32U * 16U, 0, pcnt * 32U * 16U);
+                std::memset(el_d + plo, 0, pcnt * sizeof(i32));
+                for (int i = pad_lo; i < hi; ++i) {
+                    lc_d[static_cast<std::size_t>(i)] = 1;
+                }
             }
+        };
+        if (bucket >= 64) {
+            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 32);
+            const int chunk = std::max(16, ((raw_chunk + 15) / 16) * 16);
+            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
+        } else {
+            copy_range(0, bucket);
         }
         return dst;
     }
@@ -2783,6 +2879,13 @@ public:
     }
 
     SearchSlotBank& slot_bank(int slot) {
+        if (slot != 0 && slot != 1) {
+            throw std::out_of_range("BeliefSearchPool: slot must be 0 or 1");
+        }
+        return slots_[slot];
+    }
+
+    [[nodiscard]] const SearchSlotBank& slot_bank(int slot) const {
         if (slot != 0 && slot != 1) {
             throw std::out_of_range("BeliefSearchPool: slot must be 0 or 1");
         }
@@ -4586,7 +4689,9 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                         g_seed,
                         kw,
                         is_def,
-                        opts.b2_logit_bias
+                        opts.b2_logit_bias,
+                        &roots[g],
+                        &rules
                     );
                 }
                 float fur_pen = 0.0F;

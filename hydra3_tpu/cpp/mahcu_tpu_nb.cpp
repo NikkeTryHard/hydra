@@ -2580,21 +2580,27 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& payoff,
                bool tobi_enabled,
                bool west_round_enabled,
-               int round_limit) {
+               const nb::object& round_limit) {
                 const mahcu::State st = state_from_bytes(raw_state, "H3Grp2Mlp::eval_state_bytes");
                 float pf[4];
                 parse_payoff4(payoff, pf);
                 mahcu::AgariCertRuleParams cr{};
                 cr.tobi_enabled = tobi_enabled;
                 cr.west_round_enabled = west_round_enabled;
-                cr.round_limit = round_limit;
+                cr.round_limit = static_cast<int>(st.round.round_limit);
+                if (!round_limit.is_none()) {
+                    const int rl = nb::cast<int>(round_limit);
+                    if (rl >= 0) {
+                        cr.round_limit = rl;
+                    }
+                }
                 return grp_eval_to_dict(self.eval_state(st, pf, cr));
             },
             nb::arg("state_bytes"),
             nb::arg("payoff") = nb::none(),
             nb::arg("tobi_enabled") = true,
             nb::arg("west_round_enabled") = true,
-            nb::arg("round_limit") = 7
+            nb::arg("round_limit") = nb::none()
         )
         .def_prop_ro("is_loaded", &H3Grp2Mlp::is_loaded);
 
@@ -2810,18 +2816,32 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int slot,
                nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> acts,
                bool actions_are_cand_idx,
-               const nb::object& payoff) {
+               const nb::object& payoff,
+               bool skip_hero_turn) {
                 if (static_cast<int>(acts.shape(0)) < self.slot_bank(slot).n_lanes) {
                     throw std::invalid_argument("step_wave: actions length < n_lanes");
                 }
                 float pf[4];
                 parse_payoff4(payoff, pf);
                 nb::gil_scoped_release release;
-                return self.step_wave(slot, acts.data(), actions_are_cand_idx, pf);
+                return self.step_wave(slot, acts.data(), actions_are_cand_idx, pf, skip_hero_turn);
             },
             nb::arg("slot"),
             nb::arg("actions"),
             nb::arg("actions_are_cand_idx") = true,
+            nb::arg("payoff") = nb::none(),
+            nb::arg("skip_hero_turn") = false
+        )
+        .def("count_nonhero_active", &BeliefSearchPool::count_nonhero_active, nb::arg("slot"))
+        .def(
+            "eval_open_leaves_vgrp",
+            [](BeliefSearchPool& self, int slot, const nb::object& payoff) {
+                float pf[4];
+                parse_payoff4(payoff, pf);
+                nb::gil_scoped_release release;
+                return self.eval_open_leaves_vgrp(slot, pf);
+            },
+            nb::arg("slot"),
             nb::arg("payoff") = nb::none()
         )
         .def(
