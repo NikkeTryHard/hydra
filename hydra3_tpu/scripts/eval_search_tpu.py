@@ -679,10 +679,12 @@ class DesignCSearchCoordinator:
                     s1.sigma_star, s1.q_completed, lc_r, top_k=obscuro_k, min_prob=obscuro_min_p
                 )
                 v_r = jnp.arange(sig_s1.shape[-1], dtype=jnp.int32)[None, :] < lc_r[:, None]
-                best_c = np.asarray(
-                    jnp.argmax(jnp.where(v_r, sig_s1, -1.0), axis=-1), dtype=np.int32
+                best_c = np.array(
+                    jnp.argmax(jnp.where(v_r, sig_s1, -1.0), axis=-1), dtype=np.int32, copy=True
                 )
-                ov_c = (lc_np[chunk] >= 2) & (best_c != safe_prior[chunk])
+                ov_c = np.array(
+                    (lc_np[chunk] >= 2) & (best_c != safe_prior[chunk]), dtype=np.bool_, copy=True
+                )
             else:
                 best_c = np.array(s1.best_idx, dtype=np.int32, copy=True)
                 ov_c = np.array(s1.override_mask, dtype=np.bool_, copy=True)
