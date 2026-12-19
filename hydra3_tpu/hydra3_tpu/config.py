@@ -6,7 +6,9 @@ v8_attn_common.cuh bit-for-bit.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import jax
@@ -373,7 +375,7 @@ class V72RlConfig:
     privq_ema_beta: float = 0.95
     ref_reset_every: int = 0
     enable_edm2_ema: bool = False  # EDM2 dual power-function EMA profiles (arXiv:2312.02696)
-    edm2_sigmas: tuple[float, float] = (0.05, 0.10)
+    edm2_sigmas: tuple[float, ...] = (0.05, 0.10)
 
     # Post-Round-2.5 Production Features (Replay, Frozen League, CRN Forks, G1-TV)
     critic_replay_gens: int = 0  # 0 = off; 4..8 = on-HBM shuffled critic replay ring
@@ -505,6 +507,99 @@ class V72RlConfig:
             object.__setattr__(self, "opt_mode", "auto")
         if self.cautious_wd is None:
             object.__setattr__(self, "cautious_wd", False)
+        sigmas = tuple(float(s) for s in self.edm2_sigmas)
+        for s in sigmas:
+            if (not math.isfinite(s)) or not (0.0 < s < EDM2_MAX_SIGMA_REL):
+                raise ValueError(
+                    f"edm2_sigmas entries must be finite and in (0, sqrt(1/12)≈{EDM2_MAX_SIGMA_REL:.6f}), "
+                    f"got {self.edm2_sigmas!r}"
+                )
+        if self.enable_edm2_ema and len(sigmas) != 2:
+            raise ValueError(
+                f"enable_edm2_ema requires exactly 2 live EDM2 slots in trainer.py, got {len(sigmas)} "
+                f"({sigmas!r}); synthesize additional target sigmas post-hoc with scripts/make_edm2_v72.py"
+            )
+        object.__setattr__(self, "edm2_sigmas", sigmas)
+
+
+EDM2_MAX_SIGMA_REL: float = math.sqrt(1.0 / 12.0)
+
+
+def edm2_key_for_sigma(sigma: float) -> str:
+    """Format canonical EDM2 profile key (e.g. 0.03->edm2_003, 0.075->edm2_0075, 0.10->edm2_010)."""
+    s = float(sigma)
+    if (not math.isfinite(s)) or not (0.0 < s < EDM2_MAX_SIGMA_REL):
+        raise ValueError(
+            f"EDM2 sigma_rel must be finite and in (0, sqrt(1/12)≈{EDM2_MAX_SIGMA_REL:.6f}), got {sigma!r}"
+        )
+    scaled = s * 100.0
+    if abs(scaled - round(scaled)) < 1.0e-6:
+        return f"edm2_{round(scaled):03d}"
+    return f"edm2_{f'{s:.4f}'.rstrip('0').replace('.', '')}"
+
+
+def parse_edm2_sigmas(spec: str, *, expected_count: int | None = 2) -> tuple[float, ...]:
+    """Parse comma-separated EDM2 sigma_rel CLI string into validated tuple[float, ...]."""
+    parts = [tok.strip() for tok in str(spec).split(",") if tok.strip()]
+    if not parts:
+        raise ValueError(f"--edm2-sigmas must be a comma-separated list of floats, got {spec!r}")
+    sigmas = tuple(float(tok) for tok in parts)
+    for s in sigmas:
+        if (not math.isfinite(s)) or not (0.0 < s < EDM2_MAX_SIGMA_REL):
+            raise ValueError(
+                f"--edm2-sigmas values must be in (0, sqrt(1/12)≈{EDM2_MAX_SIGMA_REL:.6f}), got {spec!r}"
+            )
+    if len({round(s, 9) for s in sigmas}) != len(sigmas):
+        raise ValueError(f"--edm2-sigmas must contain distinct values, got {spec!r}")
+    if expected_count is not None and len(sigmas) != expected_count:
+        raise ValueError(
+            f"--edm2-sigmas currently requires exactly {expected_count} live slots for trainer.py, "
+            f"got {len(sigmas)} ({spec!r}); use scripts/make_edm2_v72.py for post-hoc synthesis"
+        )
+    return sigmas
+
+
+def resolve_default_vgrp_ckpt(
+    *,
+    preset: str,
+    opd_mode: str = "off",
+    repo_root: Path | None = None,
+    colab_assets_dir: Path | None = None,
+) -> str:
+    """Resolve default V_GRP binary for TPU training without loading H3GRP1 under hybrid_4ply.
+
+    For ``21m``, checks ``vgrp_h3grp2_v2_21m_s1.bin`` in ``/content/assets/`` and
+    ``v7/v7.2/assets/`` before falling back to legacy ``vgrp_h3grp2.bin``. Never returns
+    ``H3GRP1`` ``grp_v71.bin`` when ``opd_mode == "hybrid_4ply"``.
+    """
+    root = Path(__file__).resolve().parents[2] if repo_root is None else Path(repo_root)
+    colab_dir = Path("/content/assets") if colab_assets_dir is None else Path(colab_assets_dir)
+    v72_dir = root / "v7" / "v7.2" / "assets"
+    v71_dir = root / "v7" / "v7.1" / "assets"
+    preset_norm = str(preset).strip().lower()
+    is_hybrid_opd = str(opd_mode).strip().lower() == "hybrid_4ply"
+
+    candidates: list[Path] = []
+    if preset_norm == "21m":
+        candidates.extend(
+            [
+                colab_dir / "vgrp_h3grp2_v2_21m_s1.bin",
+                v72_dir / "vgrp_h3grp2_v2_21m_s1.bin",
+            ]
+        )
+    candidates.extend(
+        [
+            colab_dir / "vgrp_h3grp2.bin",
+            v72_dir / "vgrp_h3grp2.bin",
+        ]
+    )
+    if not is_hybrid_opd:
+        candidates.append(v71_dir / "grp_v71.bin")
+
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return ""
 
 
 def build_edge_type_39x39() -> np.ndarray:

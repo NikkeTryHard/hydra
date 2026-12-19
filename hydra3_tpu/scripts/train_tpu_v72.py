@@ -55,7 +55,10 @@ from hydra3_tpu.config import (
     V72ModelConfig,
     V72RlConfig,
     detect_tpu_kernel_config,
+    edm2_key_for_sigma,
+    parse_edm2_sigmas,
     payoff_vector,
+    resolve_default_vgrp_ckpt,
 )
 from hydra3_tpu.eval_tpu import evaluate_h2h_tpu
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
@@ -203,11 +206,16 @@ def _should_save_soup_snapshot(
     soup_save_every: int,
     soup_start_frac: float,
     target_gens: int,
-    ran_inline_eval: bool,
-    preempt_requested: bool,
+    ran_inline_eval: bool = False,
+    preempt_requested: bool = False,
 ) -> bool:
-    """Return True when a lightweight actor-only endgame snapshot should be saved for model soup."""
-    if ran_inline_eval or preempt_requested or soup_save_every <= 0 or target_gens <= 0:
+    """Return True when a raw actor.latest endgame snapshot should be saved for model soup.
+
+    Independent of ``ran_inline_eval`` because soup snapshots save raw ``actor.latest``
+    rather than ``actor.ema``, ensuring eval-grid gens are never skipped in endgame series.
+    """
+    del ran_inline_eval
+    if preempt_requested or soup_save_every <= 0 or target_gens <= 0:
         return False
     start_gen = max(1, round(float(target_gens) * float(soup_start_frac)))
     return gen >= start_gen and (gen % soup_save_every == 0 or gen == target_gens)
@@ -959,7 +967,16 @@ def parse_args() -> argparse.Namespace:
         "--enable-edm2-ema",
         action=argparse.BooleanOptionalAction,
         default=False,
-        help="Enable EDM2 dual power-function actor EMAs (sigma=0.05, 0.10) with checkpoint persistence",
+        help="Enable EDM2 power-function actor EMAs with checkpoint persistence",
+    )
+    p.add_argument(
+        "--edm2-sigmas",
+        default="0.05,0.10",
+        help=(
+            "Comma-separated EDM2 relative widths sigma_rel for live power-EMA tracking "
+            "(default '0.05,0.10'; trainer.py currently supports 2 live slots; use "
+            "scripts/make_edm2_v72.py for post-hoc synthesis of arbitrary target sigmas)"
+        ),
     )
     p.add_argument(
         "--adv-fixed-scale",
@@ -1130,7 +1147,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--vgrp-ckpt",
         default="",
-        help="Path to vgrp_h3grp2.bin (empty => auto-detect v7/v7.2/assets/vgrp_h3grp2.bin first)",
+        help=(
+            "Path to H3GRP2 binary (empty => auto-detect vgrp_h3grp2_v2_21m_s1.bin for 21m "
+            "in /content/assets and v7/v7.2/assets before vgrp_h3grp2.bin)"
+        ),
     )
     p.add_argument("--vgrp-blend", type=float, default=1.0)
     # Production Critic Signal, Replay, & Flat-Pool Stratified Bernoulli G1-TV
@@ -1197,7 +1217,10 @@ def parse_args() -> argparse.Namespace:
         "--soup-save-every",
         type=int,
         default=0,
-        help="Optional endgame actor-only snapshot cadence in gens for model soup (0 disables)",
+        help=(
+            "Optional endgame raw actor.latest.genXXXX.safetensors snapshot cadence in gens "
+            "for model soup (0 disables)"
+        ),
     )
     p.add_argument(
         "--soup-start-frac",
@@ -1376,6 +1399,7 @@ def parse_args() -> argparse.Namespace:
         raise ValueError(f"--soup-save-every must be >= 0, got {args.soup_save_every}")
     if not (0.0 <= float(args.soup_start_frac) <= 1.0):
         raise ValueError(f"--soup-start-frac must be in [0, 1], got {args.soup_start_frac}")
+    parse_edm2_sigmas(args.edm2_sigmas, expected_count=2)
     if args.no_muon:
         args.opt_mode = "adamw"
     if args.qboost_4seat:
@@ -1841,6 +1865,8 @@ def main() -> None:
     init_privq_ema_path = args.init_privq_ema
     init_eval_ema_path = args.init_eval_ema
     init_kl_ref_path = ""
+    edm2_sigmas = parse_edm2_sigmas(args.edm2_sigmas, expected_count=2)
+    edm2_sigma_by_key: dict[str, float] = {edm2_key_for_sigma(s): s for s in edm2_sigmas}
     init_edm2_paths: dict[str, str] = {}
     init_actor_opt_path = args.init_actor_opt
     init_privq_opt_path = args.init_privq_opt
@@ -1898,7 +1924,7 @@ def main() -> None:
             init_eval_ema_path = str(verified_paths["actor.eval_ema.safetensors"])
         if "actor.kl_ref.safetensors" in verified_paths:
             init_kl_ref_path = str(verified_paths["actor.kl_ref.safetensors"])
-        for edm2_k in ("edm2_005", "edm2_010"):
+        for edm2_k in edm2_sigma_by_key:
             edm2_fn = f"actor.{edm2_k}.safetensors"
             if edm2_fn in verified_paths:
                 init_edm2_paths[edm2_k] = str(verified_paths[edm2_fn])
@@ -1958,12 +1984,16 @@ def main() -> None:
     is_hybrid_opd = str(args.opd_mode).strip().lower() == "hybrid_4ply"
     if (args.use_vgrp or args.vgrp_for_forks or is_hybrid_opd) and not args.vgrp_ckpt:
         repo_root = Path(__file__).resolve().parents[2]
-        vgrp_h3grp2 = repo_root / "v7" / "v7.2" / "assets" / "vgrp_h3grp2.bin"
-        vgrp_h3grp1 = repo_root / "v7" / "v7.1" / "assets" / "grp_v71.bin"
-        if vgrp_h3grp2.exists():
-            args.vgrp_ckpt = str(vgrp_h3grp2)
-        elif not is_hybrid_opd and vgrp_h3grp1.exists():
-            args.vgrp_ckpt = str(vgrp_h3grp1)
+        args.vgrp_ckpt = resolve_default_vgrp_ckpt(
+            preset=args.preset,
+            opd_mode=args.opd_mode,
+            repo_root=repo_root,
+        )
+    if is_hybrid_opd and args.vgrp_ckpt and Path(args.vgrp_ckpt).name == "grp_v71.bin":
+        raise ValueError(
+            "--opd-mode hybrid_4ply requires an H3GRP2 binary and never loads legacy "
+            f"H3GRP1 {args.vgrp_ckpt!r}"
+        )
     if from_scratch and args.enable_hyperball and int(args.hyperball_start_gen) <= 0:
         print(
             "[TPU WARN] --enable-hyperball with --from-scratch and --hyperball-start-gen 0 "
@@ -2020,6 +2050,7 @@ def main() -> None:
         eval_ema_beta=args.eval_ema_beta,
         ref_reset_every=int(args.ref_reset_every),
         enable_edm2_ema=bool(args.enable_edm2_ema),
+        edm2_sigmas=edm2_sigmas,
         adv_fixed_scale=args.adv_fixed_scale,
         alpha_q_start=args.alpha_q_start,
         alpha_q_end=args.alpha_q_end,
@@ -2151,7 +2182,8 @@ def main() -> None:
             f"nap=({rl_cfg.nap_w_out_cap},{rl_cfg.nap_gamma_decay},{rl_cfg.nap_gamma_drift_thr})"
         )
     if rl_cfg.enable_edm2_ema:
-        extra_flags.append("edm2_ema=True")
+        sig_str = ",".join(f"{s:g}" for s in rl_cfg.edm2_sigmas)
+        extra_flags.append(f"edm2_ema=({sig_str})")
     extra_str = (" " + " ".join(extra_flags)) if extra_flags else ""
     print(
         f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "
@@ -2627,23 +2659,26 @@ def main() -> None:
             for edm2_k, edm2_p in edm2_actors.items():
                 if edm2_p is None:
                     continue
+                edm2_meta = _build_ckpt_metadata(
+                    git_sha=git_sha,
+                    preset=args.preset,
+                    backend=backend,
+                    is_ema=True,
+                    ema_kind=str(edm2_k),
+                    gen=cur_gen,
+                    total_decisions=total_decs,
+                    opt_mode=resolved_opt,
+                    use_muon=use_muon,
+                    privq_factorization_a=bool(args.privq_factorization_a),
+                    canary_hash=compute_canary_logit_hash(edm2_p, actor_cfg),
+                )
+                if edm2_k in edm2_sigma_by_key:
+                    edm2_meta["edm2_sigma_rel"] = f"{edm2_sigma_by_key[edm2_k]:.6g}"
                 m_blobs.append(
                     (
                         f"actor.{edm2_k}.safetensors",
                         params_to_numpy_f32(edm2_p),
-                        _build_ckpt_metadata(
-                            git_sha=git_sha,
-                            preset=args.preset,
-                            backend=backend,
-                            is_ema=True,
-                            ema_kind=str(edm2_k),
-                            gen=cur_gen,
-                            total_decisions=total_decs,
-                            opt_mode=resolved_opt,
-                            use_muon=use_muon,
-                            privq_factorization_a=bool(args.privq_factorization_a),
-                            canary_hash=compute_canary_logit_hash(edm2_p, actor_cfg),
-                        ),
+                        edm2_meta,
                     )
                 )
         bundle_only_blobs: list[tuple[str, dict[str, np.ndarray], dict[str, str]]] = []
@@ -3059,7 +3094,7 @@ def main() -> None:
                             (out_dir / "privq.ema.best.safetensors", q_ema_np, eval_meta_q),
                         ]
                     )
-            elif _should_save_soup_snapshot(
+            if _should_save_soup_snapshot(
                 gen,
                 soup_save_every=args.soup_save_every,
                 soup_start_frac=args.soup_start_frac,
@@ -3068,14 +3103,14 @@ def main() -> None:
                 preempt_requested=preempt_requested,
             ):
                 tag = f"gen{gen:04d}"
-                soup_actor_p = trainer.get_eval_actor(state)
+                soup_actor_p = state.actor
                 a_soup_np = params_to_numpy_f32(soup_actor_p)
                 soup_meta_a = _build_ckpt_metadata(
                     git_sha=git_sha,
                     preset=args.preset,
                     backend=backend,
-                    is_ema=True,
-                    ema_kind="eval_ema" if rl_cfg.eval_ema_beta > 0.0 else "train_ema",
+                    is_ema=False,
+                    ema_kind="latest",
                     gen=gen,
                     total_decisions=total_decs,
                     opt_mode=resolved_opt,
@@ -3084,10 +3119,10 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(soup_actor_p, actor_cfg),
                 )
                 _submit_async_save(
-                    [(out_dir / f"actor.ema.{tag}.safetensors", a_soup_np, soup_meta_a)]
+                    [(out_dir / f"actor.latest.{tag}.safetensors", a_soup_np, soup_meta_a)]
                 )
                 print(
-                    f"  [SOUP] Queued endgame actor snapshot actor.ema.{tag}.safetensors",
+                    f"  [SOUP] Queued raw endgame actor snapshot actor.latest.{tag}.safetensors",
                     flush=True,
                 )
 
