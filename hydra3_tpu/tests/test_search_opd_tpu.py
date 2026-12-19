@@ -60,9 +60,14 @@ from hydra3_tpu.search_opd_tpu import (
     TOK_HERO_SEAT_ROW,
     TOK_MATCH_COL_CERT_BOTTOM,
     TOK_MATCH_COL_IS_HAITEI,
+    TOK_MATCH_COL_LIVE_WALL,
     TOK_MATCH_COL_LIVE_WALL_LT4,
     TOK_MATCH_COL_OORASU,
     TOK_MATCH_COL_OPP_RIICHI_ANY,
+    TOK_MATCH_COL_ROUND_IDX2,
+    TOK_MATCH_COL_ROUND_IDX3,
+    TOK_MATCH_COL_ROUND_SOUTH,
+    TOK_MATCH_COL_SOUTH_PLUS,
     TOK_MATCH_COL_STILL_4TH_ENDS,
     TOK_MATCH_ROW,
     TOK_SEAT_COL_RIICHI,
@@ -2072,6 +2077,625 @@ def test_w5a_s1_disagree_z_min_and_p2_guard_exemptions_and_cli() -> None:
     assert abs(scfg.dedup_margin_gate - 0.70) < 1.0e-7
 
 
+def test_w6c_sparta_ev_guard_vs_welch_antifilter() -> None:
+    """Verify SPARTA fixed-EV guard rescues sparse +2.7 PL120 folds while rejecting +0.5 flips."""
+    k_w = 32
+    g_sz = 6
+    w = jnp.full((g_sz, k_w), 1.0 / k_w, dtype=jnp.float32)
+    ones = jnp.ones((g_sz,), dtype=jnp.float32)
+    lc = np.full((g_sz,), 3, dtype=np.int32)
+    desc = np.zeros((g_sz, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc[:, :, DESC_COL_KIND] = KIND_DISCARD
+    for s_i in range(3):
+        desc[:, s_i, DESC_COL_PRIMARY_FACE] = s_i * 5
+
+    lg = np.full((g_sz, MAX_ACTIONS_BK), -30.0, dtype=np.float32)
+    for r_i in (0, 2, 3, 4, 5):
+        lg[r_i, :3] = [math.log(0.55), math.log(0.40), math.log(0.05)]
+    # Row 1: razor-close prior so Ataraxos KL picks slot 1 even for tiny +0.005 (+0.5 PL120) gain.
+    lg[1, :3] = [math.log(0.51), math.log(0.489), math.log(0.001)]
+
+    q = np.zeros((g_sz, k_w, MAX_ACTIONS_BK), dtype=np.float32)
+    # Row 0: sparse Bernoulli deal-in fold (2/32 even worlds hit +0.432 -> mean +0.027 = +2.7 PL120,
+    # high SE so z ~ 1.37 < 1.50 AND odd-half mean = 0.0 -> Welch-z + split-half kills it!).
+    q[0, [0, 2], 1] = 0.432
+    # Row 1: +0.5 PL120 coin-flip (0.005 < 0.015) -> SPARTA must reject.
+    q[1, :, 1] = 0.005
+    # Row 2: +1.2 PL120 non-tactical (0.012 < 0.015) -> SPARTA must reject.
+    q[2, :, 1] = 0.012
+    # Row 3: +1.2 PL120 tactical South-4/Opp-Riichi (0.012 >= 0.010) -> SPARTA must pass.
+    q[3, :, 1] = 0.012
+    # Row 4: strictly riskier discard (di 0.02 -> 0.08) with +2.0 PL120 (< 2*0.015) -> reject.
+    q[4, :, 1] = 0.020
+    # Row 5: strictly riskier discard (di 0.02 -> 0.08) with +3.5 PL120 (>= 2*0.015) -> pass.
+    q[5, :, 1] = 0.035
+
+    di = np.full((g_sz, MAX_ACTIONS_BK), 0.02, dtype=np.float32)
+    di[0, 0], di[0, 1] = 0.06, 0.00  # safer fold on Row 0
+    di[4, 0], di[4, 1] = 0.02, 0.08
+    di[5, 0], di[5, 1] = 0.02, 0.08
+    tact = np.array([False, False, False, True, False, False], dtype=np.bool_)
+
+    tgt_welch = compute_purified_search_target(
+        jnp.asarray(lg),
+        jnp.asarray(lc),
+        jnp.asarray(q),
+        w,
+        ones,
+        ones,
+        eq_logits=jnp.asarray(lg),
+        desc_bk=jnp.asarray(desc),
+        dealin_probs_bk=jnp.asarray(di),
+        tau_opd=0.035,
+        beta_eq=0.010,
+        c_q=0.90,
+        welch_z0=0.85,
+        sigma_epi=0.006,
+        enable_safety_guard=True,
+        use_split_half_guard=True,
+        guard_z_min=1.50,
+        guard_min_pi=0.08,
+        sparta_ev_mode=False,
+    )
+    assert int(tgt_welch.best_idx[0]) == 0 and not bool(tgt_welch.override_mask[0]), (
+        "Welch-z + split-half must exhibit the anti-filter failure on sparse +2.7 PL120 fold"
+    )
+    assert float(tgt_welch.gamma_purif[0]) < 0.85
+
+    tgt_sparta = compute_purified_search_target(
+        jnp.asarray(lg),
+        jnp.asarray(lc),
+        jnp.asarray(q),
+        w,
+        ones,
+        ones,
+        eq_logits=jnp.asarray(lg),
+        desc_bk=jnp.asarray(desc),
+        dealin_probs_bk=jnp.asarray(di),
+        is_tactical_high=jnp.asarray(tact),
+        tau_opd=0.020,
+        beta_eq=0.0,
+        c_q=1.0,
+        welch_z0=0.85,
+        sigma_epi=0.006,
+        enable_safety_guard=True,
+        use_split_half_guard=True,
+        guard_z_min=1.50,
+        guard_min_pi=0.08,
+        sparta_ev_mode=True,
+        sparta_dq_min=0.015,
+        sparta_dq_min_tactical=0.010,
+    )
+    expected_best = np.array([1, 0, 0, 1, 0, 1], dtype=np.int32)
+    expected_ov = np.array([True, False, False, True, False, True], dtype=np.bool_)
+    assert np.array_equal(np.asarray(tgt_sparta.best_idx), expected_best), (
+        f"SPARTA best_idx={np.asarray(tgt_sparta.best_idx)} expected={expected_best}"
+    )
+    assert np.array_equal(np.asarray(tgt_sparta.override_mask), expected_ov)
+    assert np.allclose(np.asarray(tgt_sparta.gamma_purif), 1.0, atol=1.0e-6), (
+        f"SPARTA mode must disable welch_z0 shrinkage: gamma={np.asarray(tgt_sparta.gamma_purif)}"
+    )
+
+
+def test_w6c_host_stage2_post_np_parity() -> None:
+    """Verify _run_stage2_post_np matches JAX _stage2_post_jit (<1e-5) in welch_z & sparta_ev."""
+    rng = np.random.default_rng(20261219)
+    g_sz, k1, k2 = 12, 16, 8
+    lc = rng.integers(3, 10, size=(g_sz,), dtype=np.int32)
+    lg = rng.normal(scale=1.1, size=(g_sz, MAX_ACTIONS_BK)).astype(np.float32)
+    eq_lg = rng.normal(scale=1.0, size=(g_sz, MAX_ACTIONS_BK)).astype(np.float32)
+    desc = np.zeros((g_sz, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc[:, :, DESC_COL_KIND] = KIND_DISCARD
+    for g_i in range(g_sz):
+        desc[g_i, :, DESC_COL_PRIMARY_FACE] = np.arange(MAX_ACTIONS_BK, dtype=np.int8) % 34
+    # Inject same-tile (DISCARD, TSUMOGIRI) twins on rows 0..2, Ankan on row 3, CertBottom/CertTop on 4..5.
+    for g_i in range(3):
+        desc[g_i, 1, DESC_COL_KIND] = KIND_TSUMOGIRI
+        desc[g_i, 1, DESC_COL_PRIMARY_FACE] = desc[g_i, 0, DESC_COL_PRIMARY_FACE]
+    desc[3, 1, DESC_COL_KIND] = KIND_ANKAN
+    desc[4, 2, DESC_COL_KIND] = KIND_TSUMO
+    desc[5, 1, DESC_COL_KIND] = KIND_RON
+
+    q_priv = rng.normal(scale=0.18, size=(g_sz, k1, MAX_ACTIONS_BK)).astype(np.float32)
+    u_leaf = q_priv[:, :k2, :] + rng.normal(scale=0.06, size=(g_sz, k2, MAX_ACTIONS_BK)).astype(
+        np.float32
+    )
+    # Give several rows strong clear edges so both modes produce mix of overrides & holds.
+    u_leaf[0, :, 2] += 0.14
+    u_leaf[1, [0, 2], 2] += 0.28
+    u_leaf[6, :, 1] += 0.04
+    u_leaf[7, :, 1] += 0.012
+    lg[0, 0], lg[0, 2] = 0.2, 0.0
+    lg[1, 0], lg[1, 2] = 0.2, 0.0
+    lg[6, 0], lg[6, 1] = 0.3, 0.1
+    lg[7, 0], lg[7, 1] = 0.3, 0.1
+
+    ll = rng.normal(scale=0.8, size=(g_sz, k1)).astype(np.float32)
+    wv = (rng.uniform(size=(g_sz, k1)) > 0.08).astype(np.uint8)
+    wv[:, :4] = 1
+    w_norm, ess_r, v_frac = eval_search_tpu._compute_ess_bayes_weights_np(ll, wv, 0.45)
+
+    valid_m = np.arange(MAX_ACTIONS_BK, dtype=np.int32)[None, :] < lc[:, None]
+    sl_m = np.zeros((g_sz, MAX_ACTIONS_BK), dtype=np.bool_)
+    sl_m[:, :3] = True
+    sl_m &= valid_m
+    cb_m = np.zeros((g_sz, MAX_ACTIONS_BK), dtype=np.bool_)
+    cb_m[4, 2] = True
+    ct_m = np.zeros((g_sz, MAX_ACTIONS_BK), dtype=np.bool_)
+    ct_m[5, 1] = True
+    lat_m = rng.uniform(size=(g_sz, k2, MAX_ACTIONS_BK)) > 0.4
+    di_bk = (rng.uniform(0.0, 0.12, size=(g_sz, MAX_ACTIONS_BK)) * valid_m).astype(np.float32)
+    top2_s = np.array([g_i % 2 == 0 for g_i in range(g_sz)], dtype=np.bool_)
+    sash_m = np.zeros((g_sz, MAX_ACTIONS_BK), dtype=np.bool_)
+    sash_m[8, 1] = True
+    tact_h = np.array([g_i in (1, 7, 9) for g_i in range(g_sz)], dtype=np.bool_)
+    tau_arr = np.where(tact_h, np.float32(0.030), np.float32(0.035))
+
+    _, _, _, stage2_post_jit = eval_search_tpu._get_search_jits()
+    esc_pad = jnp.arange(g_sz, dtype=jnp.int32)
+
+    for sparta_mode in (False, True):
+        for blend_val, obs_k in ((1.0, 0), (0.65, 3)):
+            np_out = eval_search_tpu._run_stage2_post_np(
+                lg,
+                lc,
+                q_priv,
+                w_norm,
+                ess_r,
+                v_frac,
+                shortlist_mask=sl_m,
+                u_leaf=u_leaf,
+                q_1ply=q_priv[:, :k2, :],
+                eq_logits=eq_lg,
+                cert_bottom_mask=cb_m,
+                cert_top_mask=ct_m,
+                desc_bk=desc,
+                leaf_latched=lat_m,
+                dealin_probs_bk=di_bk,
+                hero_top2_south=top2_s,
+                is_sashikomi=sash_m,
+                is_tactical_high=tact_h,
+                tau_opd=tau_arr,
+                beta_eq=0.010,
+                c_q=0.90,
+                sigma_epi=0.006,
+                welch_z0=0.85,
+                stage2_rollout_blend=blend_val,
+                mfmc_gamma_min=0.60,
+                mfmc_gamma_max=0.90,
+                allow_self_eq=False,
+                enable_safety_guard=True,
+                use_split_half_guard=True,
+                guard_z_min=1.50,
+                guard_min_pi=0.08,
+                di_guard_delta=0.015,
+                di_guard_z_min=2.00,
+                sparta_ev_mode=sparta_mode,
+                sparta_dq_min=0.015,
+                sparta_dq_min_tactical=0.010,
+                obscuro_k=obs_k,
+                obscuro_min_p=0.05,
+            )
+            jit_out = stage2_post_jit(
+                esc_pad,
+                jnp.asarray(lg),
+                jnp.asarray(eq_lg),
+                jnp.asarray(lc),
+                jnp.asarray(desc),
+                jnp.asarray(q_priv),
+                jnp.asarray(w_norm),
+                jnp.asarray(ess_r),
+                jnp.asarray(v_frac),
+                jnp.asarray(cb_m),
+                jnp.asarray(ct_m),
+                jnp.asarray(tau_arr),
+                jnp.asarray(sl_m),
+                jnp.asarray(u_leaf),
+                jnp.asarray(lat_m),
+                None,
+                None,
+                jnp.asarray(di_bk),
+                jnp.asarray(top2_s),
+                jnp.asarray(sash_m),
+                jnp.asarray(tact_h),
+                beta_mag=0.010,
+                c_q=0.90,
+                sigma_epi=0.006,
+                welch_z0=0.85,
+                obscuro_k=obs_k,
+                obscuro_min_p=0.05,
+                stage2_rollout_blend=blend_val,
+                mfmc_gamma_max=0.90,
+                allow_self_eq=False,
+                enable_safety_guard=True,
+                use_split_half_guard=True,
+                guard_z_min=1.50,
+                guard_min_pi=0.08,
+                di_guard_delta=0.015,
+                di_guard_z_min=2.00,
+                sparta_ev_mode=sparta_mode,
+                sparta_dq_min=0.015,
+                sparta_dq_min_tactical=0.010,
+            )
+            ref_tgt = compute_purified_search_target(
+                jnp.asarray(lg),
+                jnp.asarray(lc),
+                jnp.asarray(q_priv),
+                jnp.asarray(w_norm),
+                jnp.asarray(ess_r),
+                jnp.asarray(v_frac),
+                shortlist_mask=jnp.asarray(sl_m),
+                u_leaf=jnp.asarray(u_leaf),
+                q_1ply=jnp.asarray(q_priv[:, :k2, :]),
+                eq_logits=jnp.asarray(eq_lg),
+                cert_bottom_mask=jnp.asarray(cb_m),
+                cert_top_mask=jnp.asarray(ct_m),
+                desc_bk=jnp.asarray(desc),
+                leaf_latched=jnp.asarray(lat_m),
+                dealin_probs_bk=jnp.asarray(di_bk),
+                hero_top2_south=jnp.asarray(top2_s),
+                is_sashikomi=jnp.asarray(sash_m),
+                is_tactical_high=jnp.asarray(tact_h),
+                tau_opd=jnp.asarray(tau_arr),
+                beta_eq=0.010,
+                c_q=0.90,
+                sigma_epi=0.006,
+                welch_z0=0.85,
+                stage2_rollout_blend=blend_val,
+                mfmc_gamma_min=0.60,
+                mfmc_gamma_max=0.90,
+                allow_self_eq=False,
+                enable_safety_guard=True,
+                use_split_half_guard=True,
+                guard_z_min=1.50,
+                guard_min_pi=0.08,
+                di_guard_delta=0.015,
+                di_guard_z_min=2.00,
+                sparta_ev_mode=sparta_mode,
+                sparta_dq_min=0.015,
+                sparta_dq_min_tactical=0.010,
+            )
+            j_best, j_ov, j_jen, j_gam, j_z, j_q = [np.asarray(x) for x in jit_out]
+            rows_g = np.arange(g_sz, dtype=np.int32)
+            act_ok = valid_m & (~cb_m)
+            prior_b = np.argmax(np.where(act_ok, lg, np.float32(-1.0e30)), axis=-1).astype(np.int32)
+            assert np.array_equal(np_out["best_action"], j_best), (
+                f"sparta={sparta_mode} blend={blend_val} obs={obs_k}: best mismatch"
+            )
+            assert np.array_equal(np_out["override"], j_ov)
+            assert float(np.max(np.abs(np_out["q_cand"] - j_q[rows_g, j_best]))) < 1.0e-5
+            assert float(np.max(np.abs(np_out["q_base"] - j_q[rows_g, prior_b]))) < 1.0e-5
+            assert float(np.max(np.abs(np_out["q_completed"] - j_q))) < 1.0e-5
+            assert float(np.max(np.abs(np_out["z_crn"] - j_z))) < 1.0e-5
+            assert float(np.max(np.abs(np_out["gamma"] - j_gam))) < 1.0e-5
+            assert float(np.max(np.abs(np_out["delta_jensen"] - j_jen))) < 1.0e-5
+            assert (
+                float(np.max(np.abs(np_out["sigma_star"] - np.asarray(ref_tgt.sigma_star))))
+                < 1.0e-5
+            )
+
+
+def test_w6c_tactical_only_and_h6_active_compaction_parity() -> None:
+    """Verify --tactical-only regime filter, H6 active compaction (2048->512) & boot skip, CLI."""
+    # 1. --tactical-only: 14-row matrix across quiet E1-E3/S2 vs all 6 high-leverage regimes.
+    logits, lc, desc, tok = _base_turn_batch(14)
+    for r_i in range(14):
+        desc[r_i, :, DESC_COL_PRIMARY_FACE] = np.arange(MAX_ACTIONS_BK, dtype=np.int8) % 34
+    tok[:, TOK_MATCH_ROW, TOK_MATCH_COL_LIVE_WALL] = 40.0 / 70.0  # normal mid-hand lw=40
+
+    # Row 0: Quiet East-1 close-margin discard -> False
+    tok[0, TOK_MATCH_ROW, 0], tok[0, TOK_MATCH_ROW, 3] = 1.0, 1.0
+    logits[0, 0], logits[0, 1] = 1.2, 1.0
+    # Row 1: Quiet East-3 close-margin discard -> False
+    tok[1, TOK_MATCH_ROW, 0], tok[1, TOK_MATCH_ROW, 5] = 1.0, 1.0
+    logits[1, 0], logits[1, 1] = 1.1, 1.0
+    # Row 2: Quiet South-2 close-margin discard -> False
+    tok[2, TOK_MATCH_ROW, TOK_MATCH_COL_ROUND_SOUTH] = 1.0
+    tok[2, TOK_MATCH_ROW, 4], tok[2, TOK_MATCH_ROW, TOK_MATCH_COL_SOUTH_PLUS] = 1.0, 1.0
+    logits[2, 0], logits[2, 1] = 1.1, 1.0
+    # Row 3: Opp-Riichi (p1 ~ 0.87 < 0.96) -> True
+    tok[3, TOK_MATCH_ROW, TOK_MATCH_COL_OPP_RIICHI_ANY] = 1.0
+    # Row 4: Riichi/Dama node (p1 ~ 0.87 < 0.96) -> True
+    desc[4, 1, DESC_COL_KIND] = KIND_RIICHI_DISCARD
+    desc[4, 1, DESC_COL_DECLARE_RIICHI] = 1
+    # Row 5: Contested Call (has_call & margin 0.6 < 1.15) -> True
+    lc[5] = 2
+    desc[5, 0, DESC_COL_KIND], desc[5, 1, DESC_COL_KIND] = KIND_PASS, KIND_CHI
+    logits[5, 0], logits[5, 1] = 0.6, 0.0
+    # Row 6: Uncontested Call (has_call & margin 2.0 >= 1.15) -> False
+    lc[6] = 2
+    desc[6, 0, DESC_COL_KIND], desc[6, 1, DESC_COL_KIND] = KIND_PASS, KIND_CHI
+    logits[6, 0], logits[6, 1] = 2.0, 0.0
+    # Row 7: South-3 (round_wind=1, round_idx&3=2, p1 < 0.96) -> True
+    tok[7, TOK_MATCH_ROW, TOK_MATCH_COL_ROUND_SOUTH] = 1.0
+    tok[7, TOK_MATCH_ROW, TOK_MATCH_COL_ROUND_IDX2] = 1.0
+    tok[7, TOK_MATCH_ROW, TOK_MATCH_COL_SOUTH_PLUS] = 1.0
+    # Row 8: South-4 Oorasu (p1 < 0.96) -> True
+    tok[8, TOK_MATCH_ROW, TOK_MATCH_COL_ROUND_SOUTH] = 1.0
+    tok[8, TOK_MATCH_ROW, TOK_MATCH_COL_ROUND_IDX3] = 1.0
+    tok[8, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] = 1.0
+    tok[8, TOK_MATCH_ROW, TOK_MATCH_COL_SOUTH_PLUS] = 1.0
+    # Row 9: South-4 slam-dunk (p1 ~ 0.988 >= 0.96) -> False
+    logits[9, 0] = 5.5
+    tok[9, TOK_MATCH_ROW, TOK_MATCH_COL_ROUND_SOUTH] = 1.0
+    tok[9, TOK_MATCH_ROW, TOK_MATCH_COL_ROUND_IDX3] = 1.0
+    tok[9, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] = 1.0
+    tok[9, TOK_MATCH_ROW, TOK_MATCH_COL_SOUTH_PLUS] = 1.0
+    # Row 10: East-1 late live wall (lw == 12 <= 12) -> True
+    tok[10, TOK_MATCH_ROW, 0], tok[10, TOK_MATCH_ROW, 3] = 1.0, 1.0
+    tok[10, TOK_MATCH_ROW, TOK_MATCH_COL_LIVE_WALL] = 12.0 / 70.0
+    # Row 11: East-1 lw == 13 (> 12, quiet wide margin) -> False
+    tok[11, TOK_MATCH_ROW, 0], tok[11, TOK_MATCH_ROW, 3] = 1.0, 1.0
+    tok[11, TOK_MATCH_ROW, TOK_MATCH_COL_LIVE_WALL] = 13.0 / 70.0
+    # Row 12: CertBottom Tsumo at p1 ~ 0.993 >= 0.96 -> True (unconditional!)
+    logits[12, 0] = 6.0
+    desc[12, 0, DESC_COL_KIND] = KIND_TSUMO
+    tok[12, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] = 1.0
+    tok[12, TOK_MATCH_ROW, TOK_MATCH_COL_CERT_BOTTOM] = 1.0
+    # Row 13: Forced single action lc==1 in South-4 -> False
+    lc[13] = 1
+    tok[13, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] = 1.0
+
+    expected_tact = np.array(
+        [
+            False,
+            False,
+            False,
+            True,
+            True,
+            True,
+            False,
+            True,
+            True,
+            False,
+            True,
+            False,
+            True,
+            False,
+        ],
+        dtype=np.bool_,
+    )
+    got_jax = np.asarray(
+        compute_hard_turn_mask(
+            jnp.asarray(logits),
+            jnp.asarray(lc),
+            jnp.asarray(desc),
+            jnp.asarray(tok),
+            1.15,
+            tactical_only=True,
+        )
+    )
+    got_np, _, _, _, _, _ = eval_search_tpu._stage0_flags_and_hard_mask_np(
+        logits, lc, desc, tok, margin_thr=1.15, tactical_only=True
+    )
+    assert np.array_equal(got_jax, expected_tact), f"JAX tactical_only={got_jax}"
+    assert np.array_equal(got_np, expected_tact), f"NumPy tactical_only={got_np}"
+
+    # 2. H6 Active-Lane Compaction (2048 -> 512) + n_open == 0 boot skip + deep-root isolation.
+    class _CompactionSp:
+        def __init__(self, cap: int = 2048, *, latch_all_at_ply: int = 99) -> None:
+            self.batch_size = cap
+            self.latch_all_at_ply = latch_all_at_ply
+            self._views = [self._alloc(cap), self._alloc(cap)]
+            self._n_lanes = [0, 0]
+            self._ply = [0, 0]
+            self._lane_cid = [np.zeros((cap,), dtype=np.int32), np.zeros((cap,), dtype=np.int32)]
+            self.active_buckets_seen: list[int] = []
+            self.seen_wave_shapes: list[tuple[int, int]] = []
+
+        @staticmethod
+        def _alloc(cap: int) -> dict[str, np.ndarray]:
+            return {
+                "tok_pub_u16": np.zeros((cap, 39, 128), dtype=np.uint16),
+                "priv_extra_u16": np.zeros((cap, 39, 16), dtype=np.uint16),
+                "events_u32": np.zeros((cap, 72), dtype=np.uint32),
+                "event_lens": np.zeros((cap,), dtype=np.int32),
+                "desc_bk": np.zeros((cap, 32, 16), dtype=np.int8),
+                "legal_counts": np.ones((cap,), dtype=np.int32),
+                "root_seat": np.zeros((cap,), dtype=np.int32),
+                "actor_seat": np.zeros((cap,), dtype=np.int32),
+                "active": np.zeros((cap,), dtype=np.uint8),
+                "latched": np.zeros((cap,), dtype=np.uint8),
+                "leaf_util": np.zeros((cap,), dtype=np.float32),
+            }
+
+        def load_stage2_wave(
+            self,
+            slot_id: int,
+            sb_list: list[bytes],
+            w_sub: np.ndarray,
+            cands: np.ndarray,
+            active_bucket: int = 0,
+            **_: Any,
+        ) -> int:
+            del sb_list
+            self.active_buckets_seen.append(int(active_bucket))
+            gs, m_loc = int(cands.shape[0]), int(cands.shape[1])
+            k_w = int(w_sub.shape[1])
+            self.seen_wave_shapes.append((gs, m_loc))
+            n_lanes = gs * m_loc * k_w
+            self._n_lanes[slot_id] = n_lanes
+            self._ply[slot_id] = 0
+            sv = self._views[slot_id]
+            sv["active"][:] = 0
+            sv["latched"][:] = 0
+            sv["leaf_util"][:] = 0.0
+            for li in range(gs):
+                for si in range(m_loc):
+                    cid = int(cands[li, si])
+                    for kw in range(k_w):
+                        lane = (li * m_loc + si) * k_w + kw
+                        self._lane_cid[slot_id][lane] = cid
+                        sv["tok_pub_u16"][lane, 0, 0] = np.uint16((cid + kw) & 0xFFFF)
+                        sv["priv_extra_u16"][lane, 0, 0] = np.uint16((cid + 3 * kw) & 0xFFFF)
+                        sv["legal_counts"][lane] = 4
+                        sv["active"][lane] = 1
+            return n_lanes
+
+        def step_wave(self, slot_id: int, acts: np.ndarray, **_: Any) -> int:
+            sv = self._views[slot_id]
+            n_l = self._n_lanes[slot_id]
+            self._ply[slot_id] += 1
+            p = self._ply[slot_id]
+            act_m = sv["active"][:n_l] > 0
+            sv["leaf_util"][:n_l] += np.where(
+                act_m, 0.01 * acts[:n_l].astype(np.float32) + 0.001 * float(p), 0.0
+            )
+            # After ply 3 (so entering ply >= 3), latch all lanes except 400 scattered lanes!
+            if p >= self.latch_all_at_ply:
+                sv["latched"][:n_l] = 1
+                sv["active"][:n_l] = 0
+            elif p == 3:
+                keep = (np.arange(n_l, dtype=np.int32) % 5) == 0  # 410 / 2048 -> bucket 512!
+                latch_now = act_m & (~keep)
+                sv["latched"][:n_l] = np.where(latch_now, 1, sv["latched"][:n_l])
+                sv["active"][:n_l] = np.where(latch_now, 0, sv["active"][:n_l])
+            return int(np.sum(sv["active"][:n_l]))
+
+        def get_slot_views(self, slot_id: int) -> dict[str, np.ndarray]:
+            return self._views[slot_id]
+
+        def encode_open_leaves_priv(self, slot_id: int) -> None:
+            del slot_id
+
+    def _run_compaction_case(
+        compact_flag: bool, depth: int, latch_all: int
+    ) -> tuple[dict[str, np.ndarray], list[int], list[int], list[int]]:
+        sp = _CompactionSp(cap=2048, latch_all_at_ply=latch_all)
+        actor_bs: list[int] = []
+        boot_bs: list[int] = []
+
+        def _det_actor(_p: Any, tok: jax.Array, *_: Any) -> jax.Array:
+            actor_bs.append(int(tok.shape[0]))
+            return (tok[:, 0, 0].astype(jnp.int32) % 4).astype(jnp.int32)
+
+        def _det_boot(_p: Any, tok: jax.Array, priv: jax.Array, *_: Any) -> jax.Array:
+            boot_bs.append(int(tok.shape[0]))
+            return (
+                tok[:, 0, 0].astype(jnp.float32) * 1.0e-3
+                + priv[:, 0, 0].astype(jnp.float32) * 5.0e-4
+            )
+
+        ad = eval_search_tpu.NativeBeliefSearchAdapter(
+            mext=None,
+            eval_pool=None,
+            search_pool_cpp=sp,
+            stage2_actor_fn=_det_actor,
+            stage2_boot_fn=_det_boot,
+            actor_params={},
+            privq_boot_params={},
+            payoff=np.array([1.0, 0.5, -0.5, -1.0], dtype=np.float32),
+            sharding=None,
+            s2_cap=2048,
+            s2_buckets=(256, 512, 768, 1024, 1536, 2048),
+            compact_active_lanes=compact_flag,
+        )
+        g_n, k_n = 32, 32
+        sl_2 = np.zeros((g_n, 32), dtype=np.bool_)
+        sl_2[:, [0, 3]] = True
+        for gi in range(g_n):
+            ad._last_worlds[gi] = (
+                b"sb",
+                np.zeros((k_n, 4, 37), dtype=np.uint8),
+                np.ones((k_n,), dtype=np.uint8),
+                np.arange(32, dtype=np.int32) + 50 * (gi + 1),
+            )
+        out = ad.rollout_shortlist(np.arange(g_n, dtype=np.int32), sl_2, k_n, depth)
+        return out, actor_bs, boot_bs, sp.active_buckets_seen
+
+    out_cmp, act_cmp, boot_cmp, ab_seen = _run_compaction_case(True, depth=5, latch_all=99)
+    out_raw, act_raw, boot_raw, _ = _run_compaction_case(False, depth=5, latch_all=99)
+    assert ab_seen == [1024, 1024], (
+        f"Expected ping-pong active_bucket=[1024, 1024] passed to C++, got {ab_seen}"
+    )
+    assert act_raw == [1024] * 10 and boot_raw == [1024, 1024]
+    assert act_cmp == [1024, 1024, 1024, 1024, 1024, 1024, 256, 256, 256, 256], (
+        f"Expected 1024->256 ping-pong compaction, got {act_cmp}"
+    )
+    assert boot_cmp == [256, 256], f"Expected compacted boot at [256, 256], got {boot_cmp}"
+    assert np.array_equal(out_cmp["u_leaf"], out_raw["u_leaf"]), (
+        "H6 active-lane compaction must produce bit-exact identical u_leaf"
+    )
+    assert np.array_equal(out_cmp["leaf_latched"], out_raw["leaf_latched"])
+
+    # 100% latched at depth 5 (latch_all_at_ply=5): S2_PrivQ_Boot skipped completely (0 calls!).
+    out_lat, _, boot_lat, _ = _run_compaction_case(True, depth=5, latch_all=5)
+    assert boot_lat == [], f"100%-latched wave must skip S2_PrivQ_Boot completely, got {boot_lat}"
+    assert bool(np.all(out_lat["leaf_latched"][:, :, 0]))
+
+    # Deep-root isolation: 1 deep root (oo_depth=6) + 3 normal roots (rollout_depth=4) split cleanly.
+    sp_iso = _CompactionSp(cap=512, latch_all_at_ply=99)
+    ad_iso = eval_search_tpu.NativeBeliefSearchAdapter(
+        mext=None,
+        eval_pool=None,
+        search_pool_cpp=sp_iso,
+        stage2_actor_fn=lambda _p, tok, *_: jnp.zeros((tok.shape[0],), dtype=jnp.int32),
+        stage2_boot_fn=lambda _p, tok, *_: jnp.zeros((tok.shape[0],), dtype=jnp.float32),
+        actor_params={},
+        privq_boot_params={},
+        payoff=np.array([1.0, 0.5, -0.5, -1.0], dtype=np.float32),
+        sharding=None,
+        s2_cap=512,
+        s2_buckets=(256, 512),
+    )
+    for gi in range(4):
+        ad_iso._last_worlds[gi] = (
+            b"sb",
+            np.zeros((4, 4, 37), dtype=np.uint8),
+            np.ones((4,), dtype=np.uint8),
+            np.arange(32, dtype=np.int32),
+        )
+    sl_iso = np.zeros((4, 32), dtype=np.bool_)
+    sl_iso[:, [0, 1]] = True
+    ad_iso.rollout_shortlist(
+        np.arange(4, dtype=np.int32),
+        sl_iso,
+        4,
+        4,
+        oorasu_rollout_depth=6,
+        deep_root_mask=np.array([False, True, False, False], dtype=np.bool_),
+    )
+    assert sorted(sp_iso.seen_wave_shapes) == [(1, 2), (3, 2)], (
+        f"Deep root must be isolated from normal roots, got waves={sp_iso.seen_wave_shapes}"
+    )
+
+    # 3. Verify all Wave-6 CLI flags parse cleanly.
+    parsed = eval_search_tpu.build_arg_parser().parse_args(
+        [
+            "--cand-ckpt",
+            "__syn__",
+            "--privq-ckpt",
+            "__syn__",
+            "--opp-type",
+            "mortal0308",
+            "--guard-mode",
+            "sparta_ev",
+            "--sparta-dq-min",
+            "0.018",
+            "--sparta-dq-min-tactical",
+            "0.011",
+            "--tactical-only",
+            "--open-leaf-mode",
+            "vgrp_only",
+            "--oracle-belief",
+            "--rao-blackwell-ply0-dealin",
+            "--no-compact-active-lanes",
+            "--no-host-stage2-post",
+        ]
+    )
+    scfg = eval_search_tpu.SearchEvalConfig.from_namespace(parsed)
+    scfg.validate()
+    assert scfg.guard_mode == "sparta_ev"
+    assert abs(scfg.sparta_dq_min - 0.018) < 1.0e-7
+    assert abs(scfg.sparta_dq_min_tactical - 0.011) < 1.0e-7
+    assert scfg.tactical_only is True
+    assert scfg.open_leaf_mode == "vgrp_only"
+    assert scfg.oracle_belief is True
+    assert scfg.rao_blackwell_ply0_dealin is True
+    assert scfg.compact_active_lanes is False
+    assert scfg.host_stage2_post is False
+
+
 def main() -> int:
     tests = [
         test_hard_turn_mask_public_invariance_and_triggers,
@@ -2091,6 +2715,9 @@ def main() -> int:
         test_w5a_dynamic_shortlist_and_grouped_rollout,
         test_w5a_stage0_high_conf_cap_and_cert_bottom_unconditional,
         test_w5a_s1_disagree_z_min_and_p2_guard_exemptions_and_cli,
+        test_w6c_sparta_ev_guard_vs_welch_antifilter,
+        test_w6c_host_stage2_post_np_parity,
+        test_w6c_tactical_only_and_h6_active_compaction_parity,
         test_actor_minibatch_loss_opd_hook_parity_and_1ply_trainer,
     ]
     for fn in tests:

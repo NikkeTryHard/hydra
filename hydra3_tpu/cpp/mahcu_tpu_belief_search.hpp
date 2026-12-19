@@ -2217,7 +2217,7 @@ struct FlatBootBuffer {
 };
 
 struct SearchSlotBank {
-    int capacity = 512, n_lanes = 0, n_active = 0;
+    int capacity = 512, active_pub_bucket = 512, n_lanes = 0, n_active = 0, priv_dirty_lanes = 0;
     std::vector<State> states;
     std::vector<u64> seeds;
     std::vector<u32> deals;
@@ -2231,8 +2231,53 @@ struct SearchSlotBank {
     AlignedSlab<u8> active, latched, latched_term;
     AlignedSlab<float> leaf_util, leaf_rank4;
 
+    void bind_pub_layout(int eff_bucket) {
+        if (eff_bucket <= 0 || eff_bucket > capacity) {
+            throw std::out_of_range("SearchSlotBank::bind_pub_layout: bucket out of range");
+        }
+        active_pub_bucket = eff_bucket;
+        flat_pub.layout = compute_flat_part_layout(eff_bucket, 0);
+        const auto& L = flat_pub.layout;
+        const auto bu = static_cast<std::size_t>(eff_bucket);
+        u32* base = flat_pub.flat_u32.ptr;
+        tok_pub_u16.alias(
+            flat_pub.flat_u32.owner,
+            reinterpret_cast<u16*>(base + L.maj_tok_u16.start),
+            bu * 39U * 128U
+        );
+        events_u32.alias(flat_pub.flat_u32.owner, base + L.maj_ev_u32.start, bu * 72U);
+        desc_bk.alias(
+            flat_pub.flat_u32.owner,
+            reinterpret_cast<i8*>(base + L.maj_desc_bk_i8.start),
+            bu * 32U * 16U
+        );
+        event_lens
+            .alias(flat_pub.flat_u32.owner, reinterpret_cast<i32*>(base + L.meta_i32.start), bu);
+        legal_counts.alias(
+            flat_pub.flat_u32.owner,
+            reinterpret_cast<i32*>(base + L.meta_i32.start + bu),
+            bu
+        );
+        auto zero_pad = [&](SliceU32 sl, std::size_t raw_words) noexcept {
+            if (sl.start + raw_words < sl.end) {
+                std::memset(
+                    base + sl.start + raw_words,
+                    0,
+                    (sl.end - (sl.start + raw_words)) * sizeof(u32)
+                );
+            }
+        };
+        zero_pad(L.maj_tok_u16, bu * 39U * 64U);
+        zero_pad(L.maj_ev_u32, bu * 72U);
+        zero_pad(L.maj_desc_bk_i8, bu * 32U * 4U);
+        zero_pad(L.meta_i32, 2U * bu);
+    }
+
     void init(int cap) {
         capacity = cap;
+        n_lanes = 0;
+        n_active = 0;
+        priv_dirty_lanes = 0;
         const auto cu = static_cast<std::size_t>(cap);
         states.resize(cu);
         seeds.assign(cu, 0ULL);
@@ -2240,26 +2285,7 @@ struct SearchSlotBank {
         flat_pub.init(cap, 0);
         bucket_pub_cache.clear();
         bucket_boot_cache.clear();
-        const auto& L = flat_pub.layout;
-        u32* base = flat_pub.flat_u32.ptr;
-        tok_pub_u16.alias(
-            flat_pub.flat_u32.owner,
-            reinterpret_cast<u16*>(base + L.maj_tok_u16.start),
-            cu * 39U * 128U
-        );
-        events_u32.alias(flat_pub.flat_u32.owner, base + L.maj_ev_u32.start, cu * 72U);
-        desc_bk.alias(
-            flat_pub.flat_u32.owner,
-            reinterpret_cast<i8*>(base + L.maj_desc_bk_i8.start),
-            cu * 32U * 16U
-        );
-        event_lens
-            .alias(flat_pub.flat_u32.owner, reinterpret_cast<i32*>(base + L.meta_i32.start), cu);
-        legal_counts.alias(
-            flat_pub.flat_u32.owner,
-            reinterpret_cast<i32*>(base + L.meta_i32.start + cu),
-            cu
-        );
+        bind_pub_layout(cap);
         priv_extra_u16.allocate(cu * 39U * 16U);
         cand_action_id_bk.allocate(cu * 32U);
         root_seat.allocate(cu);
@@ -2350,17 +2376,23 @@ public:
         return vgrp_;
     }
 
-    int load_stage2_wave(int slot, const Stage2WaveInput& in) {
+    int load_stage2_wave(int slot, const Stage2WaveInput& in, int active_bucket = 0) {
         auto& bk = slot_bank(slot);
         if (!in.root_states || !in.worlds_g_k_4x37 || !in.cand_actions_g_m || in.G <= 0 ||
             in.m <= 0 || in.K <= 0 || in.G * in.m * in.K > batch_size_) {
             throw std::invalid_argument("BeliefSearchPool::load_stage2_wave: invalid wave shape");
         }
         const int total = in.G * in.m * in.K;
+        int eff_bucket =
+            (active_bucket > 0 && active_bucket <= bk.capacity) ? active_bucket : bk.capacity;
+        if (eff_bucket < total) {
+            eff_bucket = bk.capacity;
+        }
+        bk.bind_pub_layout(eff_bucket);
         const float* pf = in.payoff ? in.payoff : kDefaultPayoffPl120;
         bk.n_lanes = total;
         std::atomic<int> act_cnt{0};
-        pool_.parallel_for_dynamic(batch_size_, 16, [&](int lo, int hi) {
+        pool_.parallel_for_dynamic(eff_bucket, 16, [&](int lo, int hi) {
             int loc = 0;
             for (int lane = lo; lane < hi; ++lane) {
                 bk.latched.ptr[lane] = bk.latched_term.ptr[lane] = 0U;
@@ -2368,6 +2400,7 @@ public:
                 std::memset(bk.leaf_rank4.ptr + static_cast<std::size_t>(lane) * 4U, 0, 16U);
                 if (lane >= total) {
                     bk.active.ptr[lane] = 0U;
+                    bk.root_seat.ptr[lane] = 0;
                     clear_lane_pub(bk, lane);
                     continue;
                 }
@@ -2406,6 +2439,18 @@ public:
                 act_cnt.fetch_add(loc, std::memory_order_relaxed);
             }
         });
+        if (eff_bucket < bk.capacity) {
+            const auto eb = static_cast<std::size_t>(eff_bucket);
+            const auto rem = static_cast<std::size_t>(bk.capacity - eff_bucket);
+            std::memset(bk.active.ptr + eb, 0, rem);
+            std::memset(bk.latched.ptr + eb, 0, rem);
+            std::memset(bk.latched_term.ptr + eb, 0, rem);
+            std::memset(bk.leaf_util.ptr + eb, 0, rem * sizeof(float));
+            std::memset(bk.leaf_rank4.ptr + eb * 4U, 0, rem * 4U * sizeof(float));
+            std::memset(bk.root_seat.ptr + eb, 0, rem * sizeof(i32));
+            std::memset(bk.actor_seat.ptr + eb, 0, rem * sizeof(i32));
+            std::fill_n(bk.cand_action_id_bk.ptr + eb * 32U, rem * 32U, -1);
+        }
         bk.n_active = act_cnt.load(std::memory_order_relaxed);
         return bk.n_active;
     }
@@ -2447,25 +2492,70 @@ public:
     }
 
     // Pack first `bucket` lanes of `slot` into a 1D uint32 buffer matching flat_part_slices(bucket, 0).
-    // Zero-copy when `bucket == batch_size_`; 5 sequential memcpy calls for smaller buckets
-    // (eliminates 640f0597's silent 3D-Transpose H2D fallback on {512, 1024} ping-pong subwaves!).
+    // Pack first `bucket` lanes of `slot` into a 1D uint32 buffer matching flat_part_slices(bucket, 0).
+    // Zero-copy whenever `bucket == bk.active_pub_bucket` (0 bytes copied across all Stage-2 buckets!);
+    // parallelized fallback copy via WorkPool if caller requests a different bucket.
     FlatPartBuffer& pack_slot_flat_pub_u32(int slot, int bucket) {
         auto& bk = slot_bank(slot);
         if (bucket <= 0 || bucket > bk.capacity) {
             throw std::out_of_range("pack_slot_flat_pub_u32: bucket out of range");
         }
-        if (bucket == bk.capacity) {
+        if (bucket == bk.active_pub_bucket) {
             return bk.flat_pub;
         }
         FlatPartBuffer& dst = bk.get_bucket_pub_buf(bucket);
         const auto& L = dst.layout;
         u32* base = dst.flat_u32.ptr;
         const auto bu = static_cast<std::size_t>(bucket);
-        std::memcpy(base + L.maj_tok_u16.start, bk.tok_pub_u16.ptr, bu * 39U * 128U * sizeof(u16));
-        std::memcpy(base + L.maj_ev_u32.start, bk.events_u32.ptr, bu * 72U * sizeof(u32));
-        std::memcpy(base + L.maj_desc_bk_i8.start, bk.desc_bk.ptr, bu * 32U * 16U);
-        std::memcpy(base + L.meta_i32.start, bk.event_lens.ptr, bu * sizeof(i32));
-        std::memcpy(base + L.meta_i32.start + bu, bk.legal_counts.ptr, bu * sizeof(i32));
+        auto* tok_d = reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
+        u32* ev_d = base + L.maj_ev_u32.start;
+        auto* db_d = reinterpret_cast<i8*>(base + L.maj_desc_bk_i8.start);
+        auto* el_d = reinterpret_cast<i32*>(base + L.meta_i32.start);
+        auto* lc_d = reinterpret_cast<i32*>(base + L.meta_i32.start + bu);
+        const int n_copy = std::min(bucket, bk.active_pub_bucket);
+        auto copy_range = [&](int lo, int hi) {
+            const int copy_hi = std::min(hi, n_copy);
+            if (lo < copy_hi) {
+                const auto lo_u = static_cast<std::size_t>(lo);
+                const auto cnt = static_cast<std::size_t>(copy_hi - lo);
+                std::memcpy(
+                    tok_d + lo_u * 39U * 128U,
+                    bk.tok_pub_u16.ptr + lo_u * 39U * 128U,
+                    cnt * 39U * 128U * sizeof(u16)
+                );
+                std::memcpy(
+                    ev_d + lo_u * 72U,
+                    bk.events_u32.ptr + lo_u * 72U,
+                    cnt * 72U * sizeof(u32)
+                );
+                std::memcpy(
+                    db_d + lo_u * 32U * 16U,
+                    bk.desc_bk.ptr + lo_u * 32U * 16U,
+                    cnt * 32U * 16U
+                );
+                std::memcpy(el_d + lo_u, bk.event_lens.ptr + lo_u, cnt * sizeof(i32));
+                std::memcpy(lc_d + lo_u, bk.legal_counts.ptr + lo_u, cnt * sizeof(i32));
+            }
+            const int pad_lo = std::max(lo, n_copy);
+            if (pad_lo < hi) {
+                const auto plo = static_cast<std::size_t>(pad_lo);
+                const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
+                std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                std::memset(ev_d + plo * 72U, 0, pcnt * 72U * sizeof(u32));
+                std::memset(db_d + plo * 32U * 16U, 0, pcnt * 32U * 16U);
+                std::memset(el_d + plo, 0, pcnt * sizeof(i32));
+                for (int i = pad_lo; i < hi; ++i) {
+                    lc_d[static_cast<std::size_t>(i)] = 1;
+                }
+            }
+        };
+        if (bucket >= 64) {
+            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 32);
+            const int chunk = std::max(16, ((raw_chunk + 15) / 16) * 16);
+            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
+        } else {
+            copy_range(0, bucket);
+        }
         return dst;
     }
 
@@ -2495,7 +2585,7 @@ public:
         auto* lc_d = reinterpret_cast<i32*>(base + L.meta_i32.start + bu);
         for (int i = 0; i < n_sel; ++i) {
             const int src = lane_ids[i];
-            if (src < 0 || src >= bk.capacity) {
+            if (src < 0 || src >= bk.active_pub_bucket) {
                 throw std::out_of_range("pack_slot_flat_pub_indexed_u32: lane_id out of range");
             }
         }
@@ -2533,7 +2623,7 @@ public:
     }
 
     // Pack first `bucket` lanes of `slot` (including priv_extra_u16 + rel_hero) into a single 1D
-    // uint32 buffer matching flat_boot_slices(bucket) so _s2_boot_jit NEVER uses 3D Transpose H2D!
+    // uint32 buffer matching flat_boot_slices(bucket) in parallel across `pool_`.
     FlatBootBuffer& pack_slot_flat_boot_u32(int slot, int bucket) {
         auto& bk = slot_bank(slot);
         if (bucket <= 0 || bucket > bk.capacity) {
@@ -2543,25 +2633,134 @@ public:
         const auto& L = dst.layout;
         u32* base = dst.flat_u32.ptr;
         const auto bu = static_cast<std::size_t>(bucket);
-        std::memcpy(base + L.tok_pub_u16.start, bk.tok_pub_u16.ptr, bu * 39U * 128U * sizeof(u16));
-        std::memcpy(
-            base + L.priv_extra_u16.start,
-            bk.priv_extra_u16.ptr,
-            bu * 39U * 16U * sizeof(u16)
-        );
-        std::memcpy(base + L.ev_u32.start, bk.events_u32.ptr, bu * 72U * sizeof(u32));
+        auto* tok_d = reinterpret_cast<u16*>(base + L.tok_pub_u16.start);
+        auto* priv_d = reinterpret_cast<u16*>(base + L.priv_extra_u16.start);
+        u32* ev_d = base + L.ev_u32.start;
         auto* el_d = reinterpret_cast<i32*>(base + L.meta_i32.start);
         auto* rh_d = reinterpret_cast<i32*>(base + L.meta_i32.start + bu);
-        std::memcpy(el_d, bk.event_lens.ptr, bu * sizeof(i32));
-        for (int i = 0; i < bucket; ++i) {
-            rh_d[i] = (bk.root_seat.ptr[i] - bk.actor_seat.ptr[i]) & 3;
+        const int n_pub = std::min(bucket, bk.active_pub_bucket);
+        auto copy_range = [&](int lo, int hi) {
+            const int copy_hi = std::min(hi, n_pub);
+            if (lo < copy_hi) {
+                const auto lo_u = static_cast<std::size_t>(lo);
+                const auto cnt = static_cast<std::size_t>(copy_hi - lo);
+                std::memcpy(
+                    tok_d + lo_u * 39U * 128U,
+                    bk.tok_pub_u16.ptr + lo_u * 39U * 128U,
+                    cnt * 39U * 128U * sizeof(u16)
+                );
+                std::memcpy(
+                    priv_d + lo_u * 39U * 16U,
+                    bk.priv_extra_u16.ptr + lo_u * 39U * 16U,
+                    cnt * 39U * 16U * sizeof(u16)
+                );
+                std::memcpy(
+                    ev_d + lo_u * 72U,
+                    bk.events_u32.ptr + lo_u * 72U,
+                    cnt * 72U * sizeof(u32)
+                );
+                std::memcpy(el_d + lo_u, bk.event_lens.ptr + lo_u, cnt * sizeof(i32));
+                for (int i = lo; i < copy_hi; ++i) {
+                    const auto iu = static_cast<std::size_t>(i);
+                    rh_d[iu] = (bk.root_seat.ptr[iu] - bk.actor_seat.ptr[iu]) & 3;
+                }
+            }
+            const int pad_lo = std::max(lo, n_pub);
+            if (pad_lo < hi) {
+                const auto plo = static_cast<std::size_t>(pad_lo);
+                const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
+                std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                std::memset(priv_d + plo * 39U * 16U, 0, pcnt * 39U * 16U * sizeof(u16));
+                std::memset(ev_d + plo * 72U, 0, pcnt * 72U * sizeof(u32));
+                std::memset(el_d + plo, 0, pcnt * sizeof(i32));
+                std::memset(rh_d + plo, 0, pcnt * sizeof(i32));
+            }
+        };
+        if (bucket >= 64) {
+            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 32);
+            const int chunk = std::max(16, ((raw_chunk + 15) / 16) * 16);
+            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
+        } else {
+            copy_range(0, bucket);
+        }
+        return dst;
+    }
+
+    // Pack arbitrary selected `lane_ids[0..n_sel-1]` (including priv_extra_u16 + rel_hero) into a
+    // `bucket`-sized flat_boot_slices(bucket) 1D uint32 buffer for H6 active-lane boot compaction.
+    FlatBootBuffer& pack_slot_flat_boot_indexed_u32(
+        int slot,
+        const i32* lane_ids,
+        int n_sel,
+        int bucket
+    ) {
+        auto& bk = slot_bank(slot);
+        if (bucket <= 0 || bucket > bk.capacity || n_sel < 0 || n_sel > bucket) {
+            throw std::out_of_range("pack_slot_flat_boot_indexed_u32: invalid n_sel/bucket");
+        }
+        if (n_sel > 0 && lane_ids == nullptr) {
+            throw std::invalid_argument("pack_slot_flat_boot_indexed_u32: null lane_ids");
+        }
+        for (int i = 0; i < n_sel; ++i) {
+            const int src = lane_ids[i];
+            if (src < 0 || src >= bk.active_pub_bucket) {
+                throw std::out_of_range("pack_slot_flat_boot_indexed_u32: lane_id out of range");
+            }
+        }
+        FlatBootBuffer& dst = bk.get_bucket_boot_buf(bucket);
+        const auto& L = dst.layout;
+        u32* base = dst.flat_u32.ptr;
+        const auto bu = static_cast<std::size_t>(bucket);
+        auto* tok_d = reinterpret_cast<u16*>(base + L.tok_pub_u16.start);
+        auto* priv_d = reinterpret_cast<u16*>(base + L.priv_extra_u16.start);
+        u32* ev_d = base + L.ev_u32.start;
+        auto* el_d = reinterpret_cast<i32*>(base + L.meta_i32.start);
+        auto* rh_d = reinterpret_cast<i32*>(base + L.meta_i32.start + bu);
+        auto copy_range = [&](int lo, int hi) {
+            const int copy_hi = std::min(hi, n_sel);
+            for (int i = lo; i < copy_hi; ++i) {
+                const int src = lane_ids[i];
+                const auto iu = static_cast<std::size_t>(i);
+                const auto su = static_cast<std::size_t>(src);
+                std::memcpy(
+                    tok_d + iu * 39U * 128U,
+                    bk.tok_pub_u16.ptr + su * 39U * 128U,
+                    39U * 128U * sizeof(u16)
+                );
+                std::memcpy(
+                    priv_d + iu * 39U * 16U,
+                    bk.priv_extra_u16.ptr + su * 39U * 16U,
+                    39U * 16U * sizeof(u16)
+                );
+                std::memcpy(ev_d + iu * 72U, bk.events_u32.ptr + su * 72U, 72U * sizeof(u32));
+                el_d[iu] = bk.event_lens.ptr[su];
+                rh_d[iu] = (bk.root_seat.ptr[su] - bk.actor_seat.ptr[su]) & 3;
+            }
+            const int pad_lo = std::max(lo, n_sel);
+            if (pad_lo < hi) {
+                const auto plo = static_cast<std::size_t>(pad_lo);
+                const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
+                std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                std::memset(priv_d + plo * 39U * 16U, 0, pcnt * 39U * 16U * sizeof(u16));
+                std::memset(ev_d + plo * 72U, 0, pcnt * 72U * sizeof(u32));
+                std::memset(el_d + plo, 0, pcnt * sizeof(i32));
+                std::memset(rh_d + plo, 0, pcnt * sizeof(i32));
+            }
+        };
+        if (bucket >= 64) {
+            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 32);
+            const int chunk = std::max(16, ((raw_chunk + 15) / 16) * 16);
+            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
+        } else {
+            copy_range(0, bucket);
         }
         return dst;
     }
 
     void encode_open_leaves_priv(int slot) {
         auto& bk = slot_bank(slot);
-        pool_.parallel_for_dynamic(batch_size_, 16, [&](int lo, int hi) {
+        const int lim = std::min(batch_size_, std::max(bk.active_pub_bucket, bk.priv_dirty_lanes));
+        pool_.parallel_for_dynamic(lim, 16, [&](int lo, int hi) {
             for (int lane = lo; lane < hi; ++lane) {
                 u16* dst = bk.priv_extra_u16.ptr + static_cast<std::size_t>(lane) * 39U * 16U;
                 if (lane < bk.n_lanes && bk.active.ptr[lane] != 0U) {
@@ -2580,6 +2779,7 @@ public:
                 }
             }
         });
+        bk.priv_dirty_lanes = bk.n_lanes;
     }
 
     SearchSlotBank& slot_bank(int slot) {
@@ -4505,6 +4705,86 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
         fill_ll(0, G);
     }
     return out;
+}
+
+struct ExtractTrueWorldsBatchResult {
+    int G = 0;
+    AlignedSlab<u8> worlds_4x37;  // [G, 1, 4, 37]
+    AlignedSlab<u8> world_valid;  // [G, 1]
+};
+
+// Extract each root state's exact ground-truth hidden tile counts [opp0, opp1, opp2, wall]
+// in the exact 37-tile red-separated format (0..33 regular + 34..36 red 5m/5p/5s, relative to
+// hero = root.current_player & 3), matching sample_conserved_worlds_b1_b2_batch, b1_cd1_u8,
+// and inject_world_into_state_cpu bit-for-bit.
+inline ExtractTrueWorldsBatchResult extract_true_worlds_batch(
+    const State* roots,
+    int G,
+    const RuleConfig& rules = RuleConfig::tenhou_houou()
+) {
+    if (G < 0) {
+        throw std::invalid_argument("extract_true_worlds_batch: G must be >= 0");
+    }
+    if (G > 0 && roots == nullptr) {
+        throw std::invalid_argument("extract_true_worlds_batch: null roots");
+    }
+    ExtractTrueWorldsBatchResult out{};
+    out.G = G;
+    if (G == 0) {
+        return out;
+    }
+    const auto gu_tot = static_cast<std::size_t>(G);
+    out.worlds_4x37.allocate(gu_tot * 148U);
+    out.world_valid.allocate(gu_tot);
+
+    for (int g = 0; g < G; ++g) {
+        const auto gu = static_cast<std::size_t>(g);
+        const State& s = roots[g];
+        const int hero = static_cast<int>(s.current_player) & 3;
+        int unseen[37] = {};
+        int zone_sz[4] = {};
+        u64 genb[3] = {};
+        int rmask = 0;
+        belief_detail::collect_public_unseen(s, rules, hero, unseen, zone_sz, genb, rmask);
+
+        u8 w4[4][37] = {};
+        bool ok = !s.terminated;
+        for (int o = 0; o < 3; ++o) {
+            const int op = (hero + 1 + o) & 3;
+            for (int t = 0; t < 37; ++t) {
+                const int raw = static_cast<int>(s.players.hand_with_red[op][t]);
+                if (raw < 0) {
+                    ok = false;
+                    w4[o][t] = 0U;
+                } else {
+                    w4[o][t] = static_cast<u8>(raw);
+                }
+            }
+        }
+        for (int t = 0; t < 37; ++t) {
+            const int opp_sum = static_cast<int>(w4[0][t]) + static_cast<int>(w4[1][t]) +
+                static_cast<int>(w4[2][t]);
+            if (opp_sum > unseen[t]) {
+                ok = false;
+                w4[3][t] = 0U;
+            } else {
+                w4[3][t] = static_cast<u8>(unseen[t] - opp_sum);
+            }
+        }
+        if (ok) {
+            ok = belief_detail::check_world_conserved(w4, unseen, zone_sz);
+        }
+        std::memcpy(out.worlds_4x37.ptr + gu * 148U, w4, 148U);
+        out.world_valid.ptr[gu] = ok ? 1U : 0U;
+    }
+    return out;
+}
+
+inline ExtractTrueWorldsBatchResult extract_true_worlds_batch(
+    const std::vector<State>& roots,
+    const RuleConfig& rules = RuleConfig::tenhou_houou()
+) {
+    return extract_true_worlds_batch(roots.data(), static_cast<int>(roots.size()), rules);
 }
 
 namespace lw3_detail {

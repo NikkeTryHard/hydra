@@ -3067,8 +3067,18 @@ def evaluate_ext_tpu(
 
                 # Prime Cohort 0 asynchronously on TPU (already staged in HBM!)
                 if (not cohort_done[0]) and ready[0] is not None:
-                    tpu_pending[0] = _launch_staged(ready[0])
-                    ready[0] = None
+                    if hero_action_selector is not None:
+                        # In synchronous-search mode, enqueue Cohort 0's async opponent forward
+                        # BEFORE blocking on Hero(0) search so Opponent(0) completes during
+                        # Hero(0) and tick 0 D2H of Cohort 0 incurs zero TPU stall.
+                        staged0_init = ready[0]
+                        ready[0] = None
+                        o0_d = _launch_opp_staged(staged0_init)
+                        h0_d = _launch_hero_staged(staged0_init)
+                        tpu_pending[0] = (h0_d, o0_d)
+                    else:
+                        tpu_pending[0] = _launch_staged(ready[0])
+                        ready[0] = None
 
                 cur = 1
                 while (
@@ -3088,7 +3098,101 @@ def evaluate_ext_tpu(
                     other = 1 - cur
                     pend_other = tpu_pending[other]
 
-                    if opp_type == "mortal0308" and pend_other is not None:
+                    if hero_action_selector is not None:
+                        # H2 synchronous-search pipeline inversion:
+                        # `_launch_hero_staged(staged_cur)` blocks for 100-173 ms in search mode.
+                        # Drain `fut_cur` (already finished during the prior search), finish
+                        # `pend_other` D2H + Mortal Pass-2 (if any), and submit `other`'s C++ step
+                        # + obs/SP encoding + H2D staging on `host_exec` BEFORE blocking on
+                        # `Hero(cur)`, while enqueuing `cur`'s async opponent forward ahead of
+                        # `Hero(cur)` (and behind `p2_d` when Mortal Pass-2 runs).
+                        # Thread-safety: `host_exec` mutates only `cohorts_[other]` + `ExtWorkPool`,
+                        # while `hero_action_selector(cur, ...)` reads only disjoint `cohorts_[cur]`
+                        # via `get_hero_state_bytes_and_actions` (no `ExtWorkPool`) and executes
+                        # belief search on a separate `BeliefSearchPool`.
+                        fut_cur = host_future[cur]
+                        if fut_cur is not None:
+                            res_cur = fut_cur.result()
+                            host_future[cur] = None
+                            cohort_done[cur] = res_cur.cohort_done
+                            ready[cur] = None if cohort_done[cur] else res_cur
+                            if replay_logger is not None:
+                                replay_logger.on_cohort_prepared(
+                                    cur,
+                                    eval_pool,
+                                    None if cohort_done[cur] else res_cur.replay_prep,
+                                )
+
+                        staged_cur_s: _StagedCohort | None = None
+                        if (
+                            (not cohort_done[cur])
+                            and ready[cur] is not None
+                            and tpu_pending[cur] is None
+                        ):
+                            staged_cur_s = ready[cur]
+                            ready[cur] = None
+
+                        cur_o_d_s: Any = None
+                        opp_cur_launched = False
+                        if pend_other is not None:
+                            tpu_pending[other] = None
+                            if opp_type == "mortal0308":
+                                h_np, o_np = _d2h_pair(pend_other)
+                                p2_d_s: jax.Array | None = None
+                                p2_np_s: np.ndarray | None = None
+                                p1_fut_s: Future[None] | None = None
+                                if o_np is not None:
+                                    if has_mortal_split_p2:
+                                        assert _pool_find_mortal_p2 is not None
+                                        assert _pool_encode_mortal_p2 is not None
+                                        assert _pool_step_mortal_p1 is not None
+                                        n_p2 = int(_pool_find_mortal_p2(other, o_np))
+                                        if n_p2 > 0:
+                                            p1_fut_s = host_exec.submit(
+                                                _pool_step_mortal_p1, other, h_np, o_np
+                                            )
+                                            p2 = _pool_encode_mortal_p2(other, p2_buckets)
+                                            p2_d_s = opp_adapter.launch_mortal_p2_async(p2, is_cpu)
+                                    else:
+                                        p2 = eval_pool.check_mortal_pass2(other, o_np, p2_buckets)
+                                        if int(p2.get("n_pass2", 0)) > 0:
+                                            if has_async_mortal_p2:
+                                                if has_mortal_split_step:
+                                                    assert _pool_step_mortal_p1 is not None
+                                                    p1_fut_s = host_exec.submit(
+                                                        _pool_step_mortal_p1, other, h_np, o_np
+                                                    )
+                                                p2_d_s = opp_adapter.launch_mortal_p2_async(
+                                                    p2, is_cpu
+                                                )
+                                            else:
+                                                p2_np_s = opp_adapter.launch_mortal_p2(p2, is_cpu)
+
+                                if p2_d_s is None and p1_fut_s is None:
+                                    _submit_mortal_full(other, h_np, o_np, p2_np_s)
+
+                                if staged_cur_s is not None:
+                                    cur_o_d_s = _launch_opp_staged(staged_cur_s)
+                                    opp_cur_launched = True
+
+                                if p2_d_s is not None:
+                                    p2_np_s = np.asarray(jax.device_get(p2_d_s), dtype=np.int32)
+                                    if p1_fut_s is not None:
+                                        _submit_mortal_p2_finish(other, p1_fut_s, p2_np_s)
+                                    else:
+                                        _submit_mortal_full(other, h_np, o_np, p2_np_s)
+                            else:
+                                h_np, o_np, p2_np_s = _d2h_and_resolve_p2(other, pend_other)
+                                host_future[other] = host_exec.submit(
+                                    _step_and_stage, other, h_np, o_np, p2_np_s
+                                )
+
+                        if staged_cur_s is not None:
+                            if not opp_cur_launched:
+                                cur_o_d_s = _launch_opp_staged(staged_cur_s)
+                            cur_h_d_s = _launch_hero_staged(staged_cur_s)
+                            tpu_pending[cur] = (cur_h_d_s, cur_o_d_s)
+                    elif opp_type == "mortal0308" and pend_other is not None:
                         # SOL-P10 Zero-Bubble Mortal Pipeline (2-stage Hero-first H2D + Split P2):
                         # 1. Wait ONLY `hero_ev` on `cur` (~0.45ms earlier than full opp H2D) and
                         #    enqueue `Hero(cur)` immediately while `h2d_exec` finishes `Mortal_P1`

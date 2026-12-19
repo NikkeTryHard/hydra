@@ -38,9 +38,13 @@ KIND_RON, KIND_TSUMO = 9, 10
 # Public wire indices (mahcu/include/mahcu/token_wire_v72.hpp:1295,1491-1607)
 TOK_HERO_SEAT_ROW, TOK_OPP_SEAT_SLICE = 34, slice(35, 38)
 TOK_SEAT_COL_RIICHI, TOK_MATCH_ROW = 94, 38
+TOK_MATCH_COL_ROUND_SOUTH, TOK_MATCH_COL_ROUND_WEST = 1, 2
+TOK_MATCH_COL_ROUND_IDX2, TOK_MATCH_COL_ROUND_IDX3 = 5, 6
+TOK_MATCH_COL_LIVE_WALL = 15
 TOK_MATCH_COL_LIVE_WALL_LT4, TOK_MATCH_COL_IS_HAITEI = 16, 17
 TOK_MATCH_COL_WEST_CONT, TOK_MATCH_COL_OPP_RIICHI_ANY = 97, 102
-TOK_MATCH_COL_OORASU, TOK_MATCH_COL_CERT_BOTTOM, TOK_MATCH_COL_CERT_TOP = 107, 114, 115
+TOK_MATCH_COL_OORASU, TOK_MATCH_COL_SOUTH_PLUS = 107, 108
+TOK_MATCH_COL_CERT_BOTTOM, TOK_MATCH_COL_CERT_TOP = 114, 115
 TOK_MATCH_COL_STILL_4TH_ENDS = 116
 
 
@@ -160,6 +164,7 @@ def compute_hard_turn_mask(
     call_prob_hi: float = 0.95,
     opp_riichi_pmax_thr: float = 0.96,
     high_conf_pmax_thr: float = 0.96,
+    tactical_only: bool = False,
 ) -> jax.Array:
     """Strictly public deterministic VoI hard-turn gate `[B]` bool (0% hidden-state bias).
 
@@ -167,8 +172,12 @@ def compute_hard_turn_mask(
     same-tile `DISCARD <-> TSUMOGIRI` twins with identical `(primary_face, primary_red)`),
     Riichi/Dama decision (`p_top1_eff < high_conf_pmax_thr`), contested Call/Pass (`p_call` in
     `[0.05, 0.95]`), opponent Riichi (`p_top1_eff < opp_riichi_pmax_thr`), South-4/West Oorasu
-    (`p_top1_eff < high_conf_pmax_thr`), or unconditional `cert_bottom_mask`. Physically slices
-    `tok_pub_128[:, :, :128]`.
+    (`p_top1_eff < high_conf_pmax_thr`), or unconditional `cert_bottom_mask`. When
+    `tactical_only=True`, restricts selection strictly to high-leverage tactical regimes
+    (Opp-Riichi, Riichi/Dama, contested calls `has_call & (margin_dedup < margin_thr)`,
+    South-3/South-4/West Oorasu with `p_top1_eff < high_conf_pmax_thr`, late live wall
+    `lw <= 12`, or unconditional `cert_bottom_mask`), skipping routine quiet East/early-South
+    discards. Physically slices `tok_pub_128[:, :, :128]`.
     """
     lc = legal_counts.astype(jnp.int32)
     k_max = actor_logits.shape[-1]
@@ -188,13 +197,48 @@ def compute_hard_turn_mask(
     p_top1_eff = jnp.sum(jnp.where(is_top1 | twin_of_top1, probs, 0.0), axis=-1)
     flags = extract_public_turn_flags(desc_bk, lc, tok_pub_128)
     kind = desc_bk[:, :, DESC_COL_KIND].astype(jnp.int32)
-    p_call = jnp.sum(jnp.where(valid & (kind >= KIND_CHI) & (kind <= KIND_KAKAN), probs, 0.0), -1)
-    contested_call = flags.has_meld_call & (p_call >= call_prob_lo) & (p_call <= call_prob_hi)
     opp_rii_hard = flags.is_opp_riichi & (p_top1_eff < opp_riichi_pmax_thr)
     not_slam_dunk = p_top1_eff < jnp.float32(high_conf_pmax_thr)
     riichi_hard = flags.is_riichi_node & not_slam_dunk
-    oorasu_hard = flags.is_oorasu & not_slam_dunk
     has_cert_bottom = jnp.any(flags.cert_bottom_mask, axis=-1)
+    if tactical_only:
+        tok_f = _tokens_to_f32(tok_pub_128)[:, :, :PUBLIC_WIRE_WIDTH]
+        m_row = tok_f[:, TOK_MATCH_ROW, :]
+        is_south_or_west = (
+            (m_row[:, TOK_MATCH_COL_ROUND_SOUTH] > 0.5)
+            | (m_row[:, TOK_MATCH_COL_ROUND_WEST] > 0.5)
+            | (m_row[:, TOK_MATCH_COL_SOUTH_PLUS] > 0.5)
+        )
+        is_s34_raw = (
+            flags.is_oorasu
+            | (m_row[:, TOK_MATCH_COL_ROUND_WEST] > 0.5)
+            | (
+                is_south_or_west
+                & (
+                    (m_row[:, TOK_MATCH_COL_ROUND_IDX2] > 0.5)
+                    | (m_row[:, TOK_MATCH_COL_ROUND_IDX3] > 0.5)
+                )
+            )
+        )
+        is_south34_oorasu = is_s34_raw & not_slam_dunk
+        lw_norm = m_row[:, TOK_MATCH_COL_LIVE_WALL]
+        lw_est = jnp.rint(lw_norm * jnp.float32(70.0)).astype(jnp.int32)
+        is_late_wall = (m_row[:, TOK_MATCH_COL_LIVE_WALL_LT4] > 0.5) | (
+            (lw_norm > 0.0) & (lw_est <= 12)
+        )
+        contested_call_tact = flags.has_meld_call & close_margin
+        return (lc >= 2) & (
+            opp_rii_hard
+            | riichi_hard
+            | contested_call_tact
+            | is_south34_oorasu
+            | is_late_wall
+            | has_cert_bottom
+        )
+
+    p_call = jnp.sum(jnp.where(valid & (kind >= KIND_CHI) & (kind <= KIND_KAKAN), probs, 0.0), -1)
+    contested_call = flags.has_meld_call & (p_call >= call_prob_lo) & (p_call <= call_prob_hi)
+    oorasu_hard = flags.is_oorasu & not_slam_dunk
     return (lc >= 2) & (
         close_margin | riichi_hard | contested_call | opp_rii_hard | oorasu_hard | has_cert_bottom
     )
@@ -548,6 +592,10 @@ def compute_purified_search_target(
     guard_blueprint_veto_z: float = 2.20,
     di_guard_delta: float = 0.015,
     di_guard_z_min: float = 2.00,
+    sparta_ev_mode: bool = False,
+    sparta_dq_min: float = 0.015,
+    sparta_dq_min_tactical: float = 0.010,
+    is_tactical_high: jax.Array | None = None,
 ) -> PurifiedSearchTarget:
     """Compute MFMC CV + Completed-Q + Theorem-G4 Jensen + Epistemic Obscuro + God Eq target.
 
@@ -781,7 +829,9 @@ def compute_purified_search_target(
     j_pen = jnp.exp(-j_exc / max(jensen_scale, 1.0e-6))
     z2 = jnp.maximum(z_crn, 0.0) ** 2
     z0_f = float(welch_z0)
-    z_gate = jnp.ones_like(z2) if z0_f <= 0.0 else (z2 / (z2 + z0_f * z0_f))
+    z_gate = (
+        jnp.ones_like(z2) if (bool(sparta_ev_mode) or z0_f <= 0.0) else (z2 / (z2 + z0_f * z0_f))
+    )
     gamma_purif = valid_ok * ess_ok * j_pen * z_gate
 
     # 5. Dual-KL God Equation on deduplicated canonical slots + zero-bias twin re-expansion
@@ -819,9 +869,61 @@ def compute_purified_search_target(
     has_q_signal = jnp.any(act_canon & (jnp.abs(q_scaled) > 1.0e-7), axis=-1)
     best_god = jnp.where(has_q_signal | cert_top_fired, raw_best_god, prior_best)
 
-    # 6. 4-Way Safety Guard + Interleaved Split-Half World Sign Agreement on non-rule overrides
+    # 6. Safety Guard on non-rule overrides: SPARTA Fixed-EV Deviation OR 4-Way Welch-z + Split-Half
     safety_guard_on = bool(enable_safety_guard) and bool(use_safety_guard)
-    if safety_guard_on and z0_f > 0.0:
+    if safety_guard_on and bool(sparta_ev_mode):
+        rows_g = jnp.arange(g_sz, dtype=jnp.int32)
+        q_cand = q_completed[rows_g, best_god]
+        q_pri = q_completed[rows_g, prior_best]
+        dq_gain = q_cand - q_pri
+        dq_thr = (
+            jnp.where(
+                is_tactical_high.astype(jnp.bool_),
+                jnp.float32(sparta_dq_min_tactical),
+                jnp.float32(sparta_dq_min),
+            )
+            if is_tactical_high is not None
+            else jnp.full((g_sz,), jnp.float32(sparta_dq_min), dtype=jnp.float32)
+        )
+        ok_ev = dq_gain >= dq_thr
+        pi_cand = pi_canon[rows_g, best_god]
+        if desc_bk is not None:
+            cand_kind = desc_bk[rows_g, best_god, DESC_COL_KIND].astype(jnp.int32)
+            cand_is_disc = (
+                (cand_kind == KIND_DISCARD)
+                | (cand_kind == KIND_TSUMOGIRI)
+                | (cand_kind == KIND_RIICHI_DISCARD)
+            )
+        else:
+            cand_is_disc = jnp.ones((g_sz,), dtype=jnp.bool_)
+        if is_sashikomi is not None:
+            sash_arr = is_sashikomi.astype(jnp.bool_)
+            cand_is_sash = sash_arr[rows_g, best_god] if sash_arr.ndim == 2 else sash_arr
+        else:
+            cand_is_sash = jnp.zeros((g_sz,), dtype=jnp.bool_)
+        if dealin_probs_bk is not None:
+            di_bk_f = dealin_probs_bk.astype(jnp.float32)
+            di_cand = di_bk_f[rows_g, best_god]
+            di_pri = di_bk_f[rows_g, prior_best]
+            strong_di_drop = cand_is_disc & (
+                (di_pri - di_cand) >= jnp.float32(di_drop_exempt_delta)
+            )
+            risky_disc = cand_is_disc & (di_cand > di_pri + jnp.float32(0.02))
+            ok_di = (~risky_disc) | (dq_gain >= jnp.float32(2.0) * dq_thr)
+        else:
+            strong_di_drop = jnp.zeros((g_sz,), dtype=jnp.bool_)
+            ok_di = jnp.ones((g_sz,), dtype=jnp.bool_)
+        pi_floor_exempt = cand_is_sash | strong_di_drop
+        eff_min_pi = jnp.where(
+            pi_floor_exempt,
+            jnp.minimum(jnp.float32(guard_min_pi), jnp.float32(guard_exempt_min_pi)),
+            jnp.float32(guard_min_pi),
+        )
+        ok_pi = pi_cand >= eff_min_pi
+        ov_allowed = ok_ev & ok_pi & ok_di & (gamma_purif > 0.0)
+        is_nonrule_ov = (lc >= 2) & (best_god != prior_best) & (~cert_top_fired)
+        best_idx = jnp.where(is_nonrule_ov & (~ov_allowed), prior_best, best_god).astype(jnp.int32)
+    elif safety_guard_on and z0_f > 0.0:
         rows_g = jnp.arange(g_sz, dtype=jnp.int32)
         mu_ov, se_ov, d_ov = _pair_mu_se(best_god, prior_best)
         z_ov = jnp.clip(mu_ov / jnp.maximum(se_ov, 1.0e-4), -50.0, 50.0)

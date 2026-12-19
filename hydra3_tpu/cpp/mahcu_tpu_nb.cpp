@@ -39,6 +39,8 @@ using hydra3::tpu_host::compute_flat_part4_layout;
 using hydra3::tpu_host::compute_flat_part_layout;
 using hydra3::tpu_host::compute_flat_raw_k_layout;
 using hydra3::tpu_host::eval_live_wall_le3_batch;
+using hydra3::tpu_host::extract_true_worlds_batch;
+using hydra3::tpu_host::ExtractTrueWorldsBatchResult;
 using hydra3::tpu_host::FlatBootBuffer;
 using hydra3::tpu_host::FlatBootLayout;
 using hydra3::tpu_host::FlatPart4Buffer;
@@ -1167,16 +1169,26 @@ inline nb::dict sampled_worlds_batch_to_dict(const SampleWorldsBatchResult& r) {
     return d;
 }
 
+inline nb::dict extract_true_worlds_batch_to_dict(const ExtractTrueWorldsBatchResult& r) {
+    const auto gu = static_cast<std::size_t>(r.G);
+    nb::dict d;
+    d["worlds_4x37"] = view_nd_or_empty(r.worlds_4x37, {gu, 1U, 4U, 37U});
+    d["world_valid"] = view_nd_or_empty(r.world_valid, {gu, 1U});
+    return d;
+}
+
 inline nb::dict search_slot_views_to_dict(SearchSlotBank& bk) {
     const auto bu = static_cast<std::size_t>(bk.capacity);
+    const auto pub_bu =
+        static_cast<std::size_t>(bk.active_pub_bucket > 0 ? bk.active_pub_bucket : bk.capacity);
     nb::dict d;
     d["flat_pub_u32"] = view_nd(bk.flat_pub.flat_u32, {bk.flat_pub.layout.total_words});
-    d["tok_pub_u16"] = view_nd(bk.tok_pub_u16, {bu, 39U, 128U});
+    d["tok_pub_u16"] = view_nd(bk.tok_pub_u16, {pub_bu, 39U, 128U});
     d["priv_extra_u16"] = view_nd(bk.priv_extra_u16, {bu, 39U, 16U});
-    d["events_u32"] = view_nd(bk.events_u32, {bu, 72U});
-    d["event_lens"] = view_nd(bk.event_lens, {bu});
-    d["desc_bk"] = view_nd(bk.desc_bk, {bu, 32U, 16U});
-    d["legal_counts"] = view_nd(bk.legal_counts, {bu});
+    d["events_u32"] = view_nd(bk.events_u32, {pub_bu, 72U});
+    d["event_lens"] = view_nd(bk.event_lens, {pub_bu});
+    d["desc_bk"] = view_nd(bk.desc_bk, {pub_bu, 32U, 16U});
+    d["legal_counts"] = view_nd(bk.legal_counts, {pub_bu});
     d["cand_action_id_bk"] = view_nd(bk.cand_action_id_bk, {bu, 32U});
     d["root_seat"] = view_nd(bk.root_seat, {bu});
     d["actor_seat"] = view_nd(bk.actor_seat, {bu});
@@ -1187,6 +1199,7 @@ inline nb::dict search_slot_views_to_dict(SearchSlotBank& bk) {
     d["leaf_rank4"] = view_nd(bk.leaf_rank4, {bu, 4U});
     d["n_lanes"] = nb::int_(bk.n_lanes);
     d["n_active"] = nb::int_(bk.n_active);
+    d["active_pub_bucket"] = nb::int_(bk.active_pub_bucket);
     return d;
 }
 
@@ -2610,7 +2623,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& src_kw,
                const nb::object& copy_idx,
                std::uint64_t wave_seed,
-               const nb::object& payoff) {
+               const nb::object& payoff,
+               int active_bucket) {
                 const int G = static_cast<int>(state_bytes_list.size());
                 const int K = static_cast<int>(worlds.shape(1));
                 const int m = static_cast<int>(cand_actions.shape(1));
@@ -2677,7 +2691,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 in.wave_seed = wave_seed;
                 in.payoff = pf;
                 nb::gil_scoped_release release;
-                return self.load_stage2_wave(slot, in);
+                return self.load_stage2_wave(slot, in, active_bucket);
             },
             nb::arg("slot"),
             nb::arg("state_bytes_list"),
@@ -2687,7 +2701,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("src_kw") = nb::none(),
             nb::arg("copy_idx") = nb::none(),
             nb::arg("wave_seed") = 1ULL,
-            nb::arg("payoff") = nb::none()
+            nb::arg("payoff") = nb::none(),
+            nb::arg("active_bucket") = 0
         )
         .def(
             "load_stage2_wave_from_pool",
@@ -2708,7 +2723,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& src_kw,
                const nb::object& copy_idx,
                std::uint64_t wave_seed,
-               const nb::object& payoff) {
+               const nb::object& payoff,
+               int active_bucket) {
                 const int G = static_cast<int>(game_ids.shape(0));
                 const int K = static_cast<int>(worlds.shape(1));
                 const int m = static_cast<int>(cand_actions.shape(1));
@@ -2773,7 +2789,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 in.wave_seed = wave_seed;
                 in.payoff = pf;
                 nb::gil_scoped_release release;
-                return self.load_stage2_wave(slot, in);
+                return self.load_stage2_wave(slot, in, active_bucket);
             },
             nb::arg("slot"),
             nb::arg("pool"),
@@ -2785,7 +2801,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("src_kw") = nb::none(),
             nb::arg("copy_idx") = nb::none(),
             nb::arg("wave_seed") = 1ULL,
-            nb::arg("payoff") = nb::none()
+            nb::arg("payoff") = nb::none(),
+            nb::arg("active_bucket") = 0
         )
         .def(
             "step_wave",
@@ -2859,6 +2876,32 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 return view_nd(fb_ptr->flat_u32, {fb_ptr->layout.total_words});
             },
             nb::arg("slot"),
+            nb::arg("bucket")
+        )
+        .def(
+            "pack_slot_flat_boot_indexed_u32",
+            [](BeliefSearchPool& self, int slot, const nb::object& lane_ids, int bucket) {
+                if (lane_ids.is_none()) {
+                    throw std::invalid_argument(
+                        "pack_slot_flat_boot_indexed_u32: lane_ids must not be None"
+                    );
+                }
+                OptionalInt32Arg idx_arg;
+                idx_arg.parse(lane_ids, "lane_ids");
+                FlatBootBuffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr = &self.pack_slot_flat_boot_indexed_u32(
+                        slot,
+                        idx_arg.ptr,
+                        idx_arg.len,
+                        bucket
+                    );
+                }
+                return view_nd(fb_ptr->flat_u32, {fb_ptr->layout.total_words});
+            },
+            nb::arg("slot"),
+            nb::arg("lane_ids"),
             nb::arg("bucket")
         )
         .def(
@@ -3321,5 +3364,25 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("defensive_anchor_frac") = 0.15F,
         nb::arg("enable_non_riichi_shanten_match") = true,
         nb::arg("b2_logit_bias") = 0.0F
+    );
+
+    m.def(
+        "extract_true_worlds_batch",
+        [](const nb::object& state_bytes_list, bool use_red_fives) {
+            const std::vector<mahcu::State> roots =
+                parse_state_bytes_list(state_bytes_list, "extract_true_worlds_batch");
+            mahcu::RuleConfig rules = mahcu::RuleConfig::tenhou_houou();
+            rules.use_red_fives = use_red_fives;
+            ExtractTrueWorldsBatchResult res;
+            {
+                nb::gil_scoped_release release;
+                res = extract_true_worlds_batch(roots, rules);
+            }
+            return extract_true_worlds_batch_to_dict(res);
+        },
+        nb::arg("state_bytes_list"),
+        nb::arg("use_red_fives") = true,
+        "Extract exact ground-truth hidden tile counts [G, 1, 4, 37] (opp0, opp1, opp2, wall) and "
+        "conservation validity [G, 1] from raw MahCu State bytes."
     );
 }
