@@ -30,7 +30,8 @@ RolloutInferParams = EvalInferParams
 
 MAX_ACTIONS_BK, _NEG_INF_MASK = 32, -1.0e30
 # Descriptor columns & native action kinds (mahcu/include/mahcu/token_wire.hpp:73-100)
-DESC_COL_ACTION_ID, DESC_COL_KIND, DESC_COL_DECLARE_RIICHI = 0, 1, 6
+DESC_COL_ACTION_ID, DESC_COL_KIND = 0, 1
+DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED, DESC_COL_DECLARE_RIICHI = 3, 4, 6
 KIND_PASS, KIND_DISCARD, KIND_TSUMOGIRI, KIND_RIICHI_DISCARD = 0, 1, 2, 3
 KIND_CHI, KIND_PON, KIND_DAIMINKAN, KIND_ANKAN, KIND_KAKAN = 4, 5, 6, 7, 8
 KIND_RON, KIND_TSUMO = 9, 10
@@ -103,6 +104,23 @@ def extract_public_turn_flags(
     return PublicTurnFlags(is_rii, is_oorasu, is_opp_rii, has_meld, cb_mask, ct_mask)
 
 
+def _same_tile_discard_twin_mask(
+    desc_bk: jax.Array, ref_idx: jax.Array, valid: jax.Array
+) -> jax.Array:
+    """Boolean `[B, K]` mask of legal `(DISCARD <-> TSUMOGIRI)` twins matching `ref_idx`'s tile."""
+    rows = jnp.arange(desc_bk.shape[0], dtype=jnp.int32)
+    kind = desc_bk[:, :, DESC_COL_KIND].astype(jnp.int32)
+    face = desc_bk[:, :, DESC_COL_PRIMARY_FACE].astype(jnp.int32)
+    red = desc_bk[:, :, DESC_COL_PRIMARY_RED].astype(jnp.int32)
+    k_ref = kind[rows, ref_idx][:, None]
+    f_ref = face[rows, ref_idx][:, None]
+    r_ref = red[rows, ref_idx][:, None]
+    opp_discard_kind = ((kind == KIND_DISCARD) & (k_ref == KIND_TSUMOGIRI)) | (
+        (kind == KIND_TSUMOGIRI) & (k_ref == KIND_DISCARD)
+    )
+    return valid & opp_discard_kind & (face == f_ref) & (red == r_ref) & (face >= 0)
+
+
 def compute_hard_turn_mask(
     actor_logits: jax.Array,
     legal_counts: jax.Array,
@@ -116,22 +134,32 @@ def compute_hard_turn_mask(
 ) -> jax.Array:
     """Strictly public deterministic VoI hard-turn gate `[B]` bool (0% hidden-state bias).
 
-    Selects `lc >= 2` turns with: top-2 margin `< margin_thr`, Riichi/Dama decision, contested
-    Call/Pass (`p_call` in `[0.05, 0.95]`), opponent Riichi (`p_max < 0.96`), or South-4/West
-    Oorasu. Physically slices `tok_pub_128[:, :, :128]`.
+    Selects `lc >= 2` turns with: top-1 vs best distinct-tile margin `< margin_thr` (collapsing
+    same-tile `DISCARD <-> TSUMOGIRI` twins with identical `(primary_face, primary_red)`),
+    Riichi/Dama decision, contested Call/Pass (`p_call` in `[0.05, 0.95]`), opponent Riichi
+    (`p_top1_eff < 0.96`), or South-4/West Oorasu. Physically slices `tok_pub_128[:, :, :128]`.
     """
     lc = legal_counts.astype(jnp.int32)
-    valid = _valid_mask(lc, actor_logits.shape[-1])
+    k_max = actor_logits.shape[-1]
+    valid = _valid_mask(lc, k_max)
     lg = actor_logits.astype(jnp.float32)
-    top2, _ = lax.top_k(jnp.where(valid, lg, jnp.float32(_NEG_INF_MASK)), 2)
-    close_margin = (top2[:, 0] - top2[:, 1]) < jnp.float32(margin_thr)
+    masked = jnp.where(valid, lg, jnp.float32(_NEG_INF_MASK))
+    top1_idx = jnp.argmax(masked, axis=-1).astype(jnp.int32)
+    top1_val = jnp.max(masked, axis=-1)
+    twin_of_top1 = _same_tile_discard_twin_mask(desc_bk, top1_idx, valid)
+    is_top1 = jnp.arange(k_max, dtype=jnp.int32)[None, :] == top1_idx[:, None]
+    distinct_other = valid & (~is_top1) & (~twin_of_top1)
+    has_distinct = jnp.any(distinct_other, axis=-1)
+    best_distinct = jnp.max(jnp.where(distinct_other, lg, jnp.float32(_NEG_INF_MASK)), axis=-1)
+    close_margin = has_distinct & ((top1_val - best_distinct) < jnp.float32(margin_thr))
 
     _, probs = _masked_log_softmax_probs(lg, valid)
+    p_top1_eff = jnp.sum(jnp.where(is_top1 | twin_of_top1, probs, 0.0), axis=-1)
     flags = extract_public_turn_flags(desc_bk, lc, tok_pub_128)
     kind = desc_bk[:, :, DESC_COL_KIND].astype(jnp.int32)
     p_call = jnp.sum(jnp.where(valid & (kind >= KIND_CHI) & (kind <= KIND_KAKAN), probs, 0.0), -1)
     contested_call = flags.has_meld_call & (p_call >= call_prob_lo) & (p_call <= call_prob_hi)
-    opp_rii_hard = flags.is_opp_riichi & (jnp.max(probs, axis=-1) < opp_riichi_pmax_thr)
+    opp_rii_hard = flags.is_opp_riichi & (p_top1_eff < opp_riichi_pmax_thr)
     return (lc >= 2) & (
         close_margin | flags.is_riichi_node | contested_call | opp_rii_hard | flags.is_oorasu
     )
@@ -145,28 +173,45 @@ def select_stage2_escalation(
     is_oorasu: jax.Array,
     tau: float = 0.03,
     margin_delta: float = 0.035,
+    *,
+    desc_bk: jax.Array | None = None,
 ) -> jax.Array:
     """Tier-1 -> Stage-2 escalation gate `[B]` bool.
 
-    Escalates Stage-1 disagreements with Actor (`argmax != prior_best`), razor-close utility
-    margin (`< margin_delta`), Riichi/Dama nodes, or South-4/West Oorasu.
+    Escalates Stage-1 disagreements with Actor (`argmax != prior_best`, ignoring same-tile
+    `DISCARD <-> TSUMOGIRI` twins when `desc_bk` is provided), razor-close utility margin
+    against the best distinct action (`< margin_delta`), Riichi/Dama nodes, or South-4/West Oorasu.
     """
     lc = legal_counts.astype(jnp.int32)
-    valid = _valid_mask(lc, actor_logits.shape[-1])
+    k_max = actor_logits.shape[-1]
+    valid = _valid_mask(lc, k_max)
     lg = actor_logits.astype(jnp.float32)
     log_pi, _ = _masked_log_softmax_probs(lg, valid)
-    prior_best = jnp.argmax(jnp.where(valid, lg, jnp.float32(_NEG_INF_MASK)), axis=-1)
+    prior_best = jnp.argmax(jnp.where(valid, lg, jnp.float32(_NEG_INF_MASK)), axis=-1).astype(
+        jnp.int32
+    )
 
     s1_u = q_bar_0.astype(jnp.float32) + jnp.float32(max(float(tau), 0.0)) * log_pi
     s1_m = jnp.where(valid, s1_u, jnp.float32(_NEG_INF_MASK))
-    s1_best = jnp.argmax(s1_m, axis=-1)
-    top2_u, _ = lax.top_k(s1_m, 2)
-    razor_close = (top2_u[:, 0] - top2_u[:, 1]) < jnp.float32(margin_delta)
+    s1_best = jnp.argmax(s1_m, axis=-1).astype(jnp.int32)
+    if desc_bk is not None:
+        rows = jnp.arange(actor_logits.shape[0], dtype=jnp.int32)
+        twin_of_s1 = _same_tile_discard_twin_mask(desc_bk, s1_best, valid)
+        is_s1 = jnp.arange(k_max, dtype=jnp.int32)[None, :] == s1_best[:, None]
+        distinct_other = valid & (~is_s1) & (~twin_of_s1)
+        has_distinct = jnp.any(distinct_other, axis=-1)
+        s1_best_val = jnp.max(s1_m, axis=-1)
+        best_distinct_u = jnp.max(
+            jnp.where(distinct_other, s1_u, jnp.float32(_NEG_INF_MASK)), axis=-1
+        )
+        razor_close = has_distinct & ((s1_best_val - best_distinct_u) < jnp.float32(margin_delta))
+        disagree = (s1_best != prior_best) & (~twin_of_s1[rows, prior_best])
+    else:
+        top2_u, _ = lax.top_k(s1_m, 2)
+        razor_close = (top2_u[:, 0] - top2_u[:, 1]) < jnp.float32(margin_delta)
+        disagree = s1_best != prior_best
     return (lc >= 2) & (
-        (s1_best != prior_best)
-        | razor_close
-        | is_riichi_node.astype(jnp.bool_)
-        | is_oorasu.astype(jnp.bool_)
+        disagree | razor_close | is_riichi_node.astype(jnp.bool_) | is_oorasu.astype(jnp.bool_)
     )
 
 
@@ -362,6 +407,7 @@ def compute_purified_search_target(
     welch_z0: float = 1.25,
     surp_floor: float = 0.25,
     surp_cap: float = 3.0,
+    stage2_rollout_blend: float = 1.0,
 ) -> PurifiedSearchTarget:
     """Compute CV + Action-Specific Completed-Q + Theorem-G4 Jensen + Obscuro + God Eq target."""
     g_sz, k_worlds, k_max = q_priv_0.shape
@@ -391,7 +437,14 @@ def compute_purified_search_target(
     if u_leaf is not None:
         in_s = valid if shortlist_mask is None else (shortlist_mask.astype(jnp.bool_) & valid)
         q_base = q0_f if q_1ply is None else q_1ply.astype(jnp.float32)
-        cv_diff = u_leaf.astype(jnp.float32) - q_base
+        u_leaf_f = u_leaf.astype(jnp.float32)
+        alpha_blend = min(max(float(stage2_rollout_blend), 0.0), 1.0)
+        if alpha_blend < 1.0:
+            a_f = jnp.float32(alpha_blend)
+            u_leaf_eff = (jnp.float32(1.0) - a_f) * q_base + a_f * u_leaf_f
+        else:
+            u_leaf_eff = u_leaf_f
+        cv_diff = u_leaf_eff - q_base
         q_cv = q_bar_0 + jnp.einsum("gk,gka->ga", w_f, cv_diff)
         # 2. Action-Specific Gumbel Completed-Q (q_bar_0 + delta_anchor capped by v_mix)
         pi_s_r = jnp.where(in_s, pi, 0.0)
