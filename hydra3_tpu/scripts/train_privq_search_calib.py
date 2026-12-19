@@ -2479,21 +2479,24 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
         nonlocal tick_seq, cohort_cursor, rng_key, total_hanchans
         c = cohort_cursor
         cohort_cursor = (cohort_cursor + 1) % num_cohorts
-        fut_c = pending_step[c]
-        if fut_c is not None:
-            fut_c.result()
-            pending_step[c] = None
-            v_post = train_pool.views(c)
-            done_h = collector.on_post_step(
-                c,
-                v_post["ds4_pts"],
-                v_post["kyoku_done"],
-                v_post["term_done"],
-                v_post["term_rank4"],
-            )
-            for recs_h, trk_h in done_h:
-                ring.append_hanchan(recs_h, trk_h, u4_np)
-                total_hanchans += 1
+        # MahCuTpuPool shares one C++ WorkPool across cohorts; drain any in-flight
+        # step_and_encode before calling pack_rollout_step_flat_3opp_u32.
+        for k in range(num_cohorts):
+            fut_k = pending_step[k]
+            if fut_k is not None:
+                fut_k.result()
+                pending_step[k] = None
+                v_post = train_pool.views(k)
+                done_h = collector.on_post_step(
+                    k,
+                    v_post["ds4_pts"],
+                    v_post["kyoku_done"],
+                    v_post["term_done"],
+                    v_post["term_rank4"],
+                )
+                for recs_h, trk_h in done_h:
+                    ring.append_hanchan(recs_h, trk_h, u4_np)
+                    total_hanchans += 1
 
         view = train_pool.views(c)
         chosen_local, hero_gids, b1_h, b2_h, rng_key = actor_runner.step_actions(
