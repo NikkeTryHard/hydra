@@ -107,6 +107,7 @@ def _make_tiny_calib_batch(batch_size: int = 4, seed: int = 17) -> dict[str, jax
 
     chosen_desc = np.full((batch_size, 16), -1, dtype=np.int8)
     fatal_desc = np.full((batch_size, 16), -1, dtype=np.int8)
+    safe_desc = np.full((batch_size, 16), -1, dtype=np.int8)
     for b in range(batch_size):
         # Safe discard on tile face b
         chosen_desc[b, 0] = b
@@ -120,6 +121,12 @@ def _make_tiny_calib_batch(batch_size: int = 4, seed: int = 17) -> dict[str, jax
         fatal_desc[b, 3] = 10 + b
         fatal_desc[b, 4] = 0
         fatal_desc[b, 7] = 10 + b
+        # Distinct safe non-chosen discard on tile face 20 + b
+        safe_desc[b, 0] = 20 + b
+        safe_desc[b, 1] = calib.KIND_DISCARD
+        safe_desc[b, 3] = 20 + b
+        safe_desc[b, 4] = 0
+        safe_desc[b, 7] = 20 + b
 
     u4_np = payoff_vector("arena")
     term_rel_rank4 = np.tile(np.array([0, 1, 2, 3], dtype=np.int8), (batch_size, 1))
@@ -133,6 +140,8 @@ def _make_tiny_calib_batch(batch_size: int = 4, seed: int = 17) -> dict[str, jax
         "chosen_desc_i8": jnp.asarray(chosen_desc),
         "fatal_desc_i8": jnp.asarray(fatal_desc),
         "has_fatal_ron": jnp.ones((batch_size,), dtype=jnp.bool_),
+        "safe_desc_i8": jnp.asarray(safe_desc),
+        "has_safe_nc": jnp.ones((batch_size,), dtype=jnp.bool_),
         "is_belief": jnp.array([True, False, True, False][:batch_size], dtype=jnp.bool_),
         "u_ron_cf": jnp.full((batch_size,), -1.05, dtype=jnp.float32),
         "p_base4": jnp.asarray(p_base4),
@@ -399,12 +408,270 @@ def test_4_stable_rank_and_hanchan_backfill() -> None:
     assert abs(float(ring.term_ret_u[0]) - 1.0) < 1.0e-6
 
 
+def test_5_safe_anchor_south4_greedy_riichi_belief_and_cli_defaults() -> None:
+    """Verify L_safe_anchor, South-4 greedy gating, opp_riichi belief probs, ring, and r4 CLI."""
+    cfg = V72ModelConfig(
+        preset="tiny_calib_test",
+        width=128,
+        depth=1,
+        heads=2,
+        ff_dim=128,
+        is_priv_qcritic=True,
+        enable_dist_q_rank4=True,
+    )
+    u4 = jnp.asarray(payoff_vector("arena"), dtype=jnp.float32)
+    params_base = init_model_params(cfg, seed=202)
+    batch = _make_tiny_calib_batch(batch_size=4, seed=29)
+
+    # 5a. Exact zero L_safe_anchor at params == params_base, and exact zero when has_safe_nc=False.
+    loss_eq, aux_eq = calib.privq_calib_loss(
+        params_base,
+        cfg,
+        batch,
+        u4,
+        params_base=params_base,
+        ron_cf_weight=0.25,
+        safe_anchor_weight=0.15,
+        kernel_ops={},
+    )
+    assert math.isfinite(float(loss_eq))
+    assert math.isfinite(float(aux_eq["l_safe_anchor"]))
+    assert float(aux_eq["l_safe_anchor"]) < 1.0e-10
+    assert abs(float(aux_eq["safe_nc_frac"]) - 1.0) < 1.0e-6
+
+    rng = np.random.default_rng(303)
+    params_pert = {k: jnp.array(v, copy=True) for k, v in params_base.items()}
+    w_q = params_pert["scorer.w_q_rank4"]
+    noise = jnp.asarray(rng.normal(0.0, 0.25, size=w_q.shape), dtype=w_q.dtype)
+    params_pert["scorer.w_q_rank4"] = w_q + noise
+
+    batch_no_safe = {**batch, "has_safe_nc": jnp.zeros((4,), dtype=jnp.bool_)}
+    (loss_off, aux_off), grads_off = jax.value_and_grad(
+        lambda p: calib.privq_calib_loss(
+            p,
+            cfg,
+            batch_no_safe,
+            u4,
+            params_base=params_base,
+            ron_cf_weight=0.25,
+            safe_anchor_weight=1.0,
+            kernel_ops={},
+        ),
+        has_aux=True,
+    )(params_pert)
+    assert math.isfinite(float(loss_off))
+    assert float(aux_off["l_safe_anchor"]) == 0.0
+    assert all(bool(jnp.all(jnp.isfinite(g))) for g in grads_off.values())
+
+    loss_pert, aux_pert = calib.privq_calib_loss(
+        params_pert,
+        cfg,
+        batch,
+        u4,
+        params_base=params_base,
+        ron_cf_weight=0.25,
+        safe_anchor_weight=1.0,
+        kernel_ops={},
+    )
+    anc_before = float(aux_pert["l_safe_anchor"])
+    assert math.isfinite(float(loss_pert)) and math.isfinite(anc_before)
+    assert anc_before > 1.0e-5, (
+        f"Expected perturbed scorer to have positive l_safe_anchor, got {anc_before}"
+    )
+
+    # 5b. With safe_anchor_weight > 0, relative gap (q_safe - q_chosen) stays strictly tighter.
+    p_unanc = {k: jnp.array(v, copy=True) for k, v in params_pert.items()}
+    p_anc = {k: jnp.array(v, copy=True) for k, v in params_pert.items()}
+    opt_unanc = calib.init_calib_opt_state(p_unanc)
+    opt_anc = calib.init_calib_opt_state(p_anc)
+    lr = jnp.float32(5.0e-3)
+    for _ in range(5):
+        p_unanc, opt_unanc, _ = calib.calib_train_step(
+            p_unanc,
+            opt_unanc,
+            params_base,
+            cfg,
+            batch,
+            u4,
+            lr=lr,
+            ron_cf_weight=0.25,
+            safe_anchor_weight=0.0,
+            l2_anchor=0.0,
+            max_grad_norm=0.5,
+            kernel_ops={},
+        )
+        p_anc, opt_anc, step_m = calib.calib_train_step(
+            p_anc,
+            opt_anc,
+            params_base,
+            cfg,
+            batch,
+            u4,
+            lr=lr,
+            ron_cf_weight=0.25,
+            safe_anchor_weight=2.0,
+            l2_anchor=0.0,
+            max_grad_norm=0.5,
+            kernel_ops={},
+        )
+        assert float(step_m["nonfinite"]) == 0.0
+        assert math.isfinite(float(step_m["l_safe_anchor"]))
+
+    _, aux_unanc_end = calib.privq_calib_loss(
+        p_unanc,
+        cfg,
+        batch,
+        u4,
+        params_base=params_base,
+        ron_cf_weight=0.25,
+        safe_anchor_weight=1.0,
+        kernel_ops={},
+    )
+    _, aux_anc_end = calib.privq_calib_loss(
+        p_anc,
+        cfg,
+        batch,
+        u4,
+        params_base=params_base,
+        ron_cf_weight=0.25,
+        safe_anchor_weight=1.0,
+        kernel_ops={},
+    )
+    anc_unanc = float(aux_unanc_end["l_safe_anchor"])
+    anc_anchored = float(aux_anc_end["l_safe_anchor"])
+    assert anc_anchored < anc_before, (
+        f"Expected L_safe_anchor to pull safe gap toward base: "
+        f"{anc_before:.6f} -> {anc_anchored:.6f}"
+    )
+    assert anc_anchored < anc_unanc, (
+        f"Expected anchored safe gap ({anc_anchored:.6f}) < unanchored ({anc_unanc:.6f})"
+    )
+
+    # 5c. no_explore_south4=True forces greedy selection on South-4/Oorasu & West-cont turns.
+    tok_f32 = np.zeros((8, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.float32)
+    tok_f32[0:2, calib._TOK_MATCH_ROW, calib._TOK_MATCH_COL_OORASU] = 1.0
+    tok_f32[2:4, calib._TOK_MATCH_ROW, calib._TOK_MATCH_COL_WEST_CONT] = 1.0
+    tok_u16 = jax.lax.bitcast_convert_type(jnp.asarray(tok_f32, dtype=jnp.bfloat16), jnp.uint16)
+    s4_jax = calib.extract_is_south4_jax(tok_u16)
+    s4_np = (calib.extract_slice_flags_np(np.asarray(tok_u16)) & calib.SLICE_BIT_SOUTH4) != 0
+    assert np.array_equal(np.asarray(s4_jax, dtype=np.bool_), s4_np)
+    assert list(s4_np) == [True, True, True, True, False, False, False, False]
+
+    logits = jnp.zeros((8, 32), dtype=jnp.float32).at[:, 0].set(jnp.float32(1.0e-3))
+    lc = jnp.full((8,), 10, dtype=jnp.int32)
+    key = jax.random.PRNGKey(404)
+    non_s4_explored = False
+    for _ in range(16):
+        ch, key = calib._select_hero_actions(
+            logits,
+            lc,
+            key,
+            temp_explore=5.0,
+            temp_explore_frac=1.0,
+            explore=True,
+            force_greedy_mask=s4_jax,
+        )
+        ch_np = np.asarray(ch, dtype=np.int32)
+        assert np.all(ch_np[:4] == 0), f"South-4 rows must stay strictly greedy, got {ch_np[:4]}"
+        if bool(np.any(ch_np[4:] != 0)):
+            non_s4_explored = True
+    assert non_s4_explored, "Expected non-South-4 turns to explore when explore=True"
+
+    s4_explored_when_unmasked = False
+    for _ in range(16):
+        ch, key = calib._select_hero_actions(
+            logits,
+            lc,
+            key,
+            temp_explore=5.0,
+            temp_explore_frac=1.0,
+            explore=True,
+            force_greedy_mask=None,
+        )
+        if bool(np.any(np.asarray(ch, dtype=np.int32)[:4] != 0)):
+            s4_explored_when_unmasked = True
+            break
+    assert s4_explored_when_unmasked, "Expected South-4 turns to explore when mask is disabled"
+
+    # 5d. opp_riichi belief priority sampling, safe mask picker, ring storage, and r4 CLI defaults.
+    sf = np.array(
+        [calib.SLICE_BIT_OPP_RIICHI] * 6
+        + [calib.SLICE_BIT_OPP_RIICHI | calib.SLICE_BIT_OPP_MELD] * 6
+        + [calib.SLICE_BIT_OPP_MELD] * 20
+        + [calib.SLICE_BIT_SOUTH4] * 15
+        + [0] * 53,
+        dtype=np.uint8,
+    )
+    p_bel = calib.compute_belief_sample_probs(sf, belief_mix_frac=0.35, belief_p_riichi=0.60)
+    assert np.allclose(p_bel[:12], 0.60, atol=1.0e-9)
+    assert np.allclose(p_bel[12:47], 0.45, atol=1.0e-9)
+    assert 0.0 < float(p_bel[47]) < 0.45
+    assert abs(float(np.mean(p_bel)) - 0.35) < 1.0e-9
+    assert np.all(calib.compute_belief_sample_probs(sf, belief_mix_frac=0.0) == 0.0)
+    assert np.all(calib.compute_belief_sample_probs(sf, belief_mix_frac=1.0) == 1.0)
+    p_low = calib.compute_belief_sample_probs(sf, belief_mix_frac=0.10, belief_p_riichi=0.60)
+    assert abs(float(np.mean(p_low)) - 0.10) < 1.0e-9
+    assert float(p_low[0]) > float(p_low[12]) > float(p_low[47]) == 0.0
+
+    safe_mask = np.zeros((2, 8), dtype=np.bool_)
+    safe_mask[0, 2] = True
+    safe_mask[0, 5] = True
+    has_any, picked = calib.pick_random_safe_nonchosen_from_mask(safe_mask, rng)
+    assert bool(has_any[0]) and int(picked[0]) in (2, 5)
+    assert not bool(has_any[1])
+
+    ring = calib.CalibRingBuffer(capacity=4)
+    safe_d = np.full((16,), 7, dtype=np.int8)
+    z_d = np.zeros((16,), dtype=np.int8)
+    rec = calib._PendingTransition(
+        actor_seat=0,
+        ds_prefix_at_t=0.0,
+        tok_pub_u16=np.zeros((SEQ_LEN, 128), dtype=np.uint16),
+        priv_extra_u16=np.zeros((SEQ_LEN, 16), dtype=np.uint16),
+        events_u32=np.zeros((MAX_EVENTS,), dtype=np.uint32),
+        event_lens=0,
+        chosen_desc_i8=z_d,
+        fatal_desc_i8=z_d,
+        has_fatal_ron=False,
+        safe_desc_i8=safe_d,
+        has_safe_nc=True,
+        is_belief=False,
+        u_ron_cf=0.0,
+        p_base4=np.zeros((4,), dtype=np.float32),
+    )
+    ring.append_hanchan([rec], np.array([0, 1, 2, 3], dtype=np.int8), payoff_vector("arena"))
+    sb = ring.sample_batch(rng, 2)
+    assert np.all(sb["has_safe_nc"])
+    assert np.array_equal(sb["safe_desc_i8"][0], safe_d)
+
+    base_argv = ["--actor-ckpt", "a", "--privq-ckpt", "p", "--vgrp-ckpt", "v", "--out-dir", "o"]
+    ap = calib.build_arg_parser()
+    args_def = ap.parse_args(base_argv)
+    assert args_def.no_explore_south4 is True
+    assert args_def.temp_explore == 0.20
+    assert args_def.temp_explore_frac == 0.10
+    assert args_def.gens == 120
+    assert args_def.updates_per_gen == 8
+    assert args_def.lr == 1.5e-5
+    assert args_def.min_lr == 2.0e-6
+    assert args_def.warmup_gens == 8
+    assert args_def.l2_anchor == 0.50
+    assert args_def.ema_beta == 0.90
+    assert args_def.belief_mix_frac == 0.35
+    assert args_def.belief_p_riichi == 0.60
+    assert args_def.ron_cf_weight == 0.25
+    assert args_def.safe_anchor_weight == 0.15
+    assert ap.parse_args([*base_argv, "--no-explore-south4"]).no_explore_south4 is True
+    assert ap.parse_args([*base_argv, "--explore-south4"]).no_explore_south4 is False
+
+
 def main() -> int:
     for fn in (
         test_1_exp_tilt_rank4_exactness_monotonicity_and_clamps,
         test_2_single_step_loss_ron_cf_l2_anchor_and_simbav2_proj,
         test_3_action_id_to_discard_tile_red5_and_fatal_ron_finder,
         test_4_stable_rank_and_hanchan_backfill,
+        test_5_safe_anchor_south4_greedy_riichi_belief_and_cli_defaults,
     ):
         fn()
         print(f"PASS: {fn.__name__}", flush=True)

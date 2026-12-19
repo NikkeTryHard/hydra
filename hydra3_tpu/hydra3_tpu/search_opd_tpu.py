@@ -139,6 +139,16 @@ def _same_tile_discard_twin_mask(
     return valid & opp_discard_kind & (face == f_ref) & (red == r_ref) & (face >= 0)
 
 
+def _weighted_pair_var(
+    d_gk: jax.Array, w_gk: jax.Array, sum_w2: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Compute weighted mean and Kish-Bessel variance of `E_w[d]` over axis 1."""
+    mu = jnp.einsum("gk,gk->g", w_gk, d_gk)
+    var_pop = jnp.einsum("gk,gk->g", w_gk, (d_gk - mu[:, None]) ** 2)
+    bessel = jnp.where(sum_w2 < 1.0 - 1.0e-5, 1.0 / jnp.maximum(1.0 - sum_w2, 1.0e-5), 1.0)
+    return mu, jnp.maximum(var_pop * bessel * sum_w2, 0.0)
+
+
 def compute_hard_turn_mask(
     actor_logits: jax.Array,
     legal_counts: jax.Array,
@@ -149,13 +159,16 @@ def compute_hard_turn_mask(
     call_prob_lo: float = 0.05,
     call_prob_hi: float = 0.95,
     opp_riichi_pmax_thr: float = 0.96,
+    high_conf_pmax_thr: float = 0.96,
 ) -> jax.Array:
     """Strictly public deterministic VoI hard-turn gate `[B]` bool (0% hidden-state bias).
 
     Selects `lc >= 2` turns with: top-1 vs best distinct-tile margin `< margin_thr` (collapsing
     same-tile `DISCARD <-> TSUMOGIRI` twins with identical `(primary_face, primary_red)`),
-    Riichi/Dama decision, contested Call/Pass (`p_call` in `[0.05, 0.95]`), opponent Riichi
-    (`p_top1_eff < 0.96`), or South-4/West Oorasu. Physically slices `tok_pub_128[:, :, :128]`.
+    Riichi/Dama decision (`p_top1_eff < high_conf_pmax_thr`), contested Call/Pass (`p_call` in
+    `[0.05, 0.95]`), opponent Riichi (`p_top1_eff < opp_riichi_pmax_thr`), South-4/West Oorasu
+    (`p_top1_eff < high_conf_pmax_thr`), or unconditional `cert_bottom_mask`. Physically slices
+    `tok_pub_128[:, :, :128]`.
     """
     lc = legal_counts.astype(jnp.int32)
     k_max = actor_logits.shape[-1]
@@ -178,8 +191,12 @@ def compute_hard_turn_mask(
     p_call = jnp.sum(jnp.where(valid & (kind >= KIND_CHI) & (kind <= KIND_KAKAN), probs, 0.0), -1)
     contested_call = flags.has_meld_call & (p_call >= call_prob_lo) & (p_call <= call_prob_hi)
     opp_rii_hard = flags.is_opp_riichi & (p_top1_eff < opp_riichi_pmax_thr)
+    not_slam_dunk = p_top1_eff < jnp.float32(high_conf_pmax_thr)
+    riichi_hard = flags.is_riichi_node & not_slam_dunk
+    oorasu_hard = flags.is_oorasu & not_slam_dunk
+    has_cert_bottom = jnp.any(flags.cert_bottom_mask, axis=-1)
     return (lc >= 2) & (
-        close_margin | flags.is_riichi_node | contested_call | opp_rii_hard | flags.is_oorasu
+        close_margin | riichi_hard | contested_call | opp_rii_hard | oorasu_hard | has_cert_bottom
     )
 
 
@@ -194,6 +211,11 @@ def select_stage2_escalation(
     *,
     desc_bk: jax.Array | None = None,
     dedup_margin_gate: float | None = None,
+    s1_disagree_z_min: float = 0.0,
+    z_s1: jax.Array | None = None,
+    q_priv_0: jax.Array | None = None,
+    w_norm: jax.Array | None = None,
+    sigma_epi: float = 0.008,
 ) -> jax.Array:
     """Tier-1 -> Stage-2 escalation gate `[B]` bool.
 
@@ -201,7 +223,10 @@ def select_stage2_escalation(
     `DISCARD <-> TSUMOGIRI` twins when `desc_bk` is provided), razor-close utility margin
     against the best distinct action (`< margin_delta`), Riichi/Dama nodes, or South-4/West Oorasu.
     When `dedup_margin_gate` is set, Riichi/Oorasu nodes additionally require a contested prior
-    margin (`dedup_margin < dedup_margin_gate`) or Stage-1 disagreement.
+    margin (`dedup_margin < dedup_margin_gate`) or Stage-1 disagreement. When
+    `s1_disagree_z_min > 0` and either `z_s1` or `(q_priv_0, w_norm)` is provided, Stage-1
+    disagreements must satisfy `z_s1 >= s1_disagree_z_min` (filtering zero-signal Stage-1 noise
+    while preserving `razor_close` and contested `special_node` escalations).
     """
     lc = legal_counts.astype(jnp.int32)
     k_max = actor_logits.shape[-1]
@@ -238,6 +263,28 @@ def select_stage2_escalation(
         disagree = s1_best != prior_best
         top2_lg, _ = lax.top_k(masked_lg, 2)
         dedup_margin = top2_lg[:, 0] - top2_lg[:, 1]
+
+    if float(s1_disagree_z_min) > 0.0:
+        z_thr = jnp.float32(s1_disagree_z_min)
+        if z_s1 is not None:
+            disagree = disagree & (z_s1.astype(jnp.float32) >= z_thr)
+        elif q_priv_0 is not None and w_norm is not None:
+            q0_f = q_priv_0.astype(jnp.float32)
+            w_f = w_norm.astype(jnp.float32)
+            g_sz, k1_w = int(q0_f.shape[0]), int(q0_f.shape[1])
+            has_w = jnp.sum(w_f, axis=-1) > 0.5
+            sum_w2 = jnp.sum(w_f * w_f, axis=-1)
+            n_ess = jnp.where(has_w & (sum_w2 > 1.0e-30), 1.0 / jnp.maximum(sum_w2, 1.0e-30), 0.0)
+            g_ar = jnp.arange(g_sz, dtype=jnp.int32)[:, None]
+            k_ar = jnp.arange(k1_w, dtype=jnp.int32)[None, :]
+            d_sp = q0_f[g_ar, k_ar, s1_best[:, None]] - q0_f[g_ar, k_ar, prior_best[:, None]]
+            mu_sp, var_sp = _weighted_pair_var(d_sp, w_f, sum_w2)
+            se_sp = jnp.sqrt(
+                jnp.maximum(var_sp, 0.0) + jnp.float32(max(float(sigma_epi), 0.0) ** 2)
+            )
+            z_raw = jnp.clip(mu_sp / jnp.maximum(se_sp, 1.0e-4), -50.0, 50.0)
+            z_sp = jnp.where(has_w & (lc >= 2) & (n_ess > 1.0), z_raw, 0.0)
+            disagree = disagree & (z_sp >= z_thr)
 
     special_node = is_riichi_node.astype(jnp.bool_) | is_oorasu.astype(jnp.bool_)
     if dedup_margin_gate is not None:
@@ -453,16 +500,6 @@ def _merge_twin_logits(
     return jnp.where(has_dup, jnp.logaddexp(logits, safe_dup), logits)
 
 
-def _weighted_pair_var(
-    d_gk: jax.Array, w_gk: jax.Array, sum_w2: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    """Compute weighted mean and Kish-Bessel variance of `E_w[d]` over axis 1."""
-    mu = jnp.einsum("gk,gk->g", w_gk, d_gk)
-    var_pop = jnp.einsum("gk,gk->g", w_gk, (d_gk - mu[:, None]) ** 2)
-    bessel = jnp.where(sum_w2 < 1.0 - 1.0e-5, 1.0 / jnp.maximum(1.0 - sum_w2, 1.0e-5), 1.0)
-    return mu, jnp.maximum(var_pop * bessel * sum_w2, 0.0)
-
-
 def compute_purified_search_target(
     actor_logits: jax.Array,
     legal_counts: jax.Array,
@@ -482,6 +519,7 @@ def compute_purified_search_target(
     w_norm_s2: jax.Array | None = None,
     dealin_probs_bk: jax.Array | None = None,
     hero_top2_south: jax.Array | None = None,
+    is_sashikomi: jax.Array | None = None,
     tau_opd: float | jax.Array = 0.10,
     beta_eq: float = 0.02,
     c_q: float = 0.45,
@@ -502,6 +540,8 @@ def compute_purified_search_target(
     use_split_half_guard: bool = True,
     guard_z_min: float = 1.50,
     guard_min_pi: float = 0.08,
+    guard_exempt_min_pi: float = 0.01,
+    di_drop_exempt_delta: float = 0.04,
     guard_kan_min_pi: float = 0.30,
     guard_kan_z_min: float = 2.0,
     guard_blueprint_veto_pi: float = 0.85,
@@ -807,10 +847,38 @@ def compute_purified_search_target(
         if desc_bk is not None:
             cand_kind = desc_bk[rows_g, best_god, DESC_COL_KIND].astype(jnp.int32)
             is_kan = (cand_kind == KIND_ANKAN) | (cand_kind == KIND_KAKAN)
+            cand_is_disc = (
+                (cand_kind == KIND_DISCARD)
+                | (cand_kind == KIND_TSUMOGIRI)
+                | (cand_kind == KIND_RIICHI_DISCARD)
+            )
         else:
             is_kan = jnp.zeros((g_sz,), dtype=jnp.bool_)
+            cand_is_disc = jnp.ones((g_sz,), dtype=jnp.bool_)
+        if is_sashikomi is not None:
+            sash_arr = is_sashikomi.astype(jnp.bool_)
+            cand_is_sash = sash_arr[rows_g, best_god] if sash_arr.ndim == 2 else sash_arr
+        else:
+            cand_is_sash = jnp.zeros((g_sz,), dtype=jnp.bool_)
+        if dealin_probs_bk is not None:
+            di_bk_f = dealin_probs_bk.astype(jnp.float32)
+            di_cand = di_bk_f[rows_g, best_god]
+            di_pri = di_bk_f[rows_g, prior_best]
+            strong_di_drop = cand_is_disc & (
+                (di_pri - di_cand) >= jnp.float32(di_drop_exempt_delta)
+            )
+        else:
+            di_cand = None
+            di_pri = None
+            strong_di_drop = jnp.zeros((g_sz,), dtype=jnp.bool_)
+        pi_floor_exempt = cand_is_sash | strong_di_drop
+        eff_min_pi = jnp.where(
+            pi_floor_exempt,
+            jnp.minimum(jnp.float32(guard_min_pi), jnp.float32(guard_exempt_min_pi)),
+            jnp.float32(guard_min_pi),
+        )
         ok_z = z_ov >= jnp.float32(guard_z_min)
-        ok_pi = pi_cand >= jnp.float32(guard_min_pi)
+        ok_pi = pi_cand >= eff_min_pi
         ok_kan = (~is_kan) | (
             (pi_cand >= jnp.float32(guard_kan_min_pi)) & (z_ov >= jnp.float32(guard_kan_z_min))
         )
@@ -819,13 +887,11 @@ def compute_purified_search_target(
         )
         ov_allowed = ok_z & ok_pi & ok_kan & ok_bp & split_ok
         if (
-            dealin_probs_bk is not None
+            di_cand is not None
+            and di_pri is not None
             and hero_top2_south is not None
             and float(di_guard_z_min) > 0.0
         ):
-            di_bk_f = dealin_probs_bk.astype(jnp.float32)
-            di_cand = di_bk_f[rows_g, best_god]
-            di_pri = di_bk_f[rows_g, prior_best]
             risky_push = hero_top2_south.astype(jnp.bool_) & (
                 (di_cand - di_pri) > jnp.float32(di_guard_delta)
             )

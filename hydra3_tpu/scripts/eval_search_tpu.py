@@ -380,6 +380,7 @@ def _stage0_flags_and_hard_mask_np(
     call_prob_lo: float = 0.05,
     call_prob_hi: float = 0.95,
     opp_riichi_pmax_thr: float = 0.96,
+    high_conf_pmax_thr: float = 0.96,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Pure-NumPy Stage-0 public turn flags + VoI hard mask (0 TPU launches, bit-exact with search_opd_tpu)."""
     from hydra3_tpu.search_opd_tpu import (
@@ -493,7 +494,11 @@ def _stage0_flags_and_hard_mask_np(
     )
     contested_call = has_meld & (p_call >= call_prob_lo) & (p_call <= call_prob_hi)
     opp_rii_hard = is_opp_rii & (p_top1_eff < opp_riichi_pmax_thr)
-    hard = (lc >= 2) & (close_margin | is_rii | contested_call | opp_rii_hard | is_oorasu)
+    not_slam_dunk = p_top1_eff < np.float32(high_conf_pmax_thr)
+    rii_hard = is_rii & not_slam_dunk
+    oo_hard = is_oorasu & not_slam_dunk
+    has_cb = np.any(cb_mask, axis=-1)
+    hard = (lc >= 2) & (close_margin | rii_hard | contested_call | opp_rii_hard | oo_hard | has_cb)
     return hard, cb_mask, ct_mask, is_rii, is_oorasu, valid
 
 
@@ -761,9 +766,9 @@ def _flat_slice_start(slices: dict[str, Any], key: str) -> int:
 
 
 def _resolve_s2_buckets(max_s2_cap: int) -> tuple[int, ...]:
-    """Static Stage-2 batch buckets `(256, 512, 1024, 2048)` bounded by `<= max_s2_cap`."""
+    """Static Stage-2 batch buckets `(256, 512, 768, 1024, 1536, 2048)` bounded by `<= max_s2_cap`."""
     cap = max(1, int(max_s2_cap))
-    b = [x for x in (256, 512, 1024, 2048) if x <= cap]
+    b = [x for x in (256, 512, 768, 1024, 1536, 2048) if x <= cap]
     if cap not in b:
         b.append(cap)
     return tuple(sorted(set(b)))
@@ -890,6 +895,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             "oorasu_tau",
             "margin_delta",
             "dedup_margin_gate",
+            "s1_disagree_z_min",
             "beta_mag",
             "c_q",
             "sigma_epi",
@@ -899,6 +905,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             "obscuro_min_p",
             "allow_self_eq",
             "enable_safety_guard",
+            "use_split_half_guard",
             "guard_z_min",
             "guard_min_pi",
             "guard_kan_min_pi",
@@ -925,6 +932,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
         oorasu_tau: float,
         margin_delta: float,
         dedup_margin_gate: float | None,
+        s1_disagree_z_min: float = 0.0,
         beta_mag: float,
         c_q: float,
         sigma_epi: float,
@@ -934,6 +942,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
         obscuro_min_p: float,
         allow_self_eq: bool,
         enable_safety_guard: bool,
+        use_split_half_guard: bool = True,
         guard_z_min: float = 1.50,
         guard_min_pi: float = 0.08,
         guard_kan_min_pi: float = 0.30,
@@ -972,6 +981,10 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
                 margin_delta,
                 desc_bk=desc_w,
                 dedup_margin_gate=dedup_margin_gate,
+                s1_disagree_z_min=s1_disagree_z_min,
+                q_priv_0=q_priv_f,
+                w_norm=w_norm,
+                sigma_epi=sigma_epi,
             )
         else:
             esc_w = jnp.zeros((lg_w.shape[0],), dtype=jnp.bool_)
@@ -993,6 +1006,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             welch_z0=welch_z0,
             allow_self_eq=allow_self_eq,
             enable_safety_guard=enable_safety_guard,
+            use_split_half_guard=use_split_half_guard,
             guard_z_min=guard_z_min,
             guard_min_pi=guard_min_pi,
             guard_kan_min_pi=guard_kan_min_pi,
@@ -1039,6 +1053,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             "mfmc_gamma_max",
             "allow_self_eq",
             "enable_safety_guard",
+            "use_split_half_guard",
             "guard_z_min",
             "guard_min_pi",
             "guard_kan_min_pi",
@@ -1069,6 +1084,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
         q1_raw_pad: jax.Array | None,
         dealin_bk_pad: jax.Array | None = None,
         hero_top2_south_pad: jax.Array | None = None,
+        sashikomi_mask_pad: jax.Array | None = None,
         *,
         beta_mag: float,
         c_q: float,
@@ -1080,6 +1096,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
         mfmc_gamma_max: float = 0.90,
         allow_self_eq: bool = False,
         enable_safety_guard: bool = True,
+        use_split_half_guard: bool = True,
         guard_z_min: float = 1.50,
         guard_min_pi: float = 0.08,
         guard_kan_min_pi: float = 0.30,
@@ -1126,6 +1143,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             leaf_latched=leaf_latched_pad,
             dealin_probs_bk=dealin_bk_pad,
             hero_top2_south=hero_top2_south_pad,
+            is_sashikomi=sashikomi_mask_pad,
             tau_opd=tau_s2,
             beta_eq=beta_mag,
             c_q=c_q,
@@ -1136,6 +1154,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             mfmc_gamma_max=float(mfmc_gamma_max),
             allow_self_eq=allow_self_eq,
             enable_safety_guard=enable_safety_guard,
+            use_split_half_guard=use_split_half_guard,
             guard_z_min=guard_z_min,
             guard_min_pi=guard_min_pi,
             guard_kan_min_pi=guard_kan_min_pi,
@@ -1213,6 +1232,7 @@ class SearchEvalConfig:
     k1_worlds: int = 32
     k_worlds: int = 32
     shortlist_m: int = 4
+    dynamic_shortlist_m: bool = True
     rollout_depth: int = 8
     oorasu_rollout_depth: int = 12
     wave_size: int = 2048
@@ -1222,8 +1242,9 @@ class SearchEvalConfig:
     beta_mag: float = 0.010
     b2_logit_bias: float = 0.0
     margin_thr: float = 1.15
-    margin_delta: float = 0.020
-    dedup_margin_gate: float = 0.85
+    margin_delta: float = 0.013
+    dedup_margin_gate: float = 0.65
+    s1_disagree_z_min: float = 0.45
     stage2_rollout_blend: float = 1.00
     sigma_epi_s1: float = 0.008
     sigma_epi_s2: float = 0.006
@@ -1239,6 +1260,7 @@ class SearchEvalConfig:
     lw_exact_max: int = 0
     skip_safe_early_s2: bool = True
     enable_safety_guard: bool = True
+    use_split_half_guard: bool = True
     enable_sashikomi_shortlist: bool = True
     enable_live_wall_le3_solver: bool = True
     target_ess_ratio: float = 0.45
@@ -1336,6 +1358,8 @@ class SearchEvalConfig:
             raise ValueError("opd_defensive_anchor_frac must be in [0.0, 1.0)")
         if int(self.obscuro_topk) < 0 or not (0.0 <= float(self.obscuro_min_prob) <= 1.0):
             raise ValueError("obscuro_topk must be >= 0 and obscuro_min_prob in [0.0, 1.0]")
+        if float(self.s1_disagree_z_min) < 0.0:
+            raise ValueError("s1_disagree_z_min must be >= 0.0")
         if int(self.lw_exact_max) < -1 or int(self.lw_exact_max) > 3:
             raise ValueError("lw_exact_max must be in [-1, 3]")
         if (
@@ -1576,12 +1600,123 @@ class DesignCSearchCoordinator:
         se_d = np.maximum(np.sum(ex_d, axis=-1, keepdims=True), np.float32(1.0e-30))
         pi_eff = np.where(ok_dedup, ex_d / se_d, np.float32(0.0))
 
-        cap = np.minimum(m, np.sum(ok_dedup, axis=-1))
+        use_dynamic_m = bool(self.cfg.dynamic_shortlist_m) and (m >= 3)
+        m_eff = min(m, 3) if use_dynamic_m else m
+        cap = np.minimum(m_eff, np.sum(ok_dedup, axis=-1))
         log_pi = np.where(ok_dedup, np.log(np.maximum(pi_eff, np.float32(1.0e-30))), neg_inf)
         score = np.where(ok_dedup, np.asarray(q0, dtype=np.float32) + tau * log_pi, neg_inf)
 
         mask[rows[has_any], prior_best[has_any]] = True
 
+        if use_dynamic_m:
+            # S2 Dynamic Shortlist m in {2, 3}: always keep prior_best + #2 canonical candidate
+            # whenever n_avail >= 2, then add a 3rd slot ONLY if (a) Sashikomi triggered,
+            # (b) defensive anchor triggered, or (c) #3 canonical has pi_canon >= guard_min_pi.
+            rem_after_pri = ok_dedup & (~mask)
+            need_slot2 = has_any & (cap >= 2) & np.any(rem_after_pri, axis=-1)
+            if bool(np.any(need_slot2)):
+                s2_key = np.where(rem_after_pri, -score, np.float32(1.0e30))
+                slot2_idx = np.argmin(s2_key, axis=-1).astype(np.int32)
+                mask[rows[need_slot2], slot2_idx[need_slot2]] = True
+
+            is_prior = np.arange(k_max, dtype=np.int32)[None, :] == prior_best[:, None]
+            if (
+                self.cfg.enable_sashikomi_shortlist
+                and desc_arr is not None
+                and kind is not None
+                and face is not None
+                and red is not None
+                and ron_util_delta is not None
+                and is_oorasu is not None
+            ):
+                not_4th = (
+                    np.ones((g_sz,), dtype=np.bool_)
+                    if hero_rank is None
+                    else (np.asarray(hero_rank, dtype=np.int32) <= 3)
+                )
+                oo_b = np.asarray(is_oorasu, dtype=np.bool_) & not_4th & has_any & (cap >= 2)
+                if bool(np.any(oo_b)):
+                    rud_arr = np.asarray(ron_util_delta, dtype=np.float32)
+                    rud_r5 = (
+                        None
+                        if ron_util_delta_red5 is None
+                        else np.asarray(ron_util_delta_red5, dtype=np.float32)
+                    )
+                    is_disc_s = (
+                        ((kind == _KIND_DISCARD) | (kind == _KIND_TSUMOGIRI))
+                        & (face >= 0)
+                        & (face < 34)
+                    )
+                    sash_cand = ok_dedup & (~is_prior) & is_disc_s & oo_b[:, None]
+                    safe_f = np.where(is_disc_s, face, 0)
+                    cand_rud = rud_arr[rows[:, None], safe_f]
+                    if rud_r5 is not None:
+                        for suit_i, f5 in enumerate((4, 13, 22)):
+                            is_r5_slot = is_disc_s & (face == f5) & (red > 0)
+                            cand_rud = np.where(
+                                is_r5_slot, rud_r5[:, suit_i : suit_i + 1], cand_rud
+                            )
+                    rud_masked = np.where(sash_cand, cand_rud, neg_inf)
+                    best_sash = np.argmax(rud_masked, axis=-1).astype(np.int32)
+                    best_rud_val = rud_masked[rows, best_sash]
+                    take_sash = oo_b & (best_rud_val > np.float32(0.015))
+                    if bool(np.any(take_sash)):
+                        add_sash = take_sash & (cap >= 3) & (~mask[rows, best_sash])
+                        if bool(np.any(add_sash)):
+                            mask[rows[add_sash], best_sash[add_sash]] = True
+                        in_mask_sash = take_sash & mask[rows, best_sash]
+                        self._last_sashikomi_count = int(np.sum(in_mask_sash))
+                        self._last_sashikomi_slot = np.where(in_mask_sash, best_sash, -1).astype(
+                            np.int32
+                        )
+
+            if (
+                def_frac > 0.0
+                and desc_arr is not None
+                and kind is not None
+                and face is not None
+                and deal_in_prob is not None
+            ):
+                di_arr = np.asarray(deal_in_prob, dtype=np.float32)
+                used_now = np.sum(mask, axis=-1)
+                row_def_on = (
+                    has_any & (cap > used_now) & (np.max(di_arr, axis=-1) > np.float32(0.02))
+                )
+                if bool(np.any(row_def_on)):
+                    is_disc = (
+                        ((kind == _KIND_DISCARD) | (kind == _KIND_TSUMOGIRI))
+                        & (face >= 0)
+                        & (face < 34)
+                    )
+                    def_cand = ok_dedup & (~is_prior) & is_disc & row_def_on[:, None]
+                    has_def = np.any(def_cand, axis=-1)
+                    if bool(np.any(has_def)):
+                        safe_face = np.where(is_disc, face, 0)
+                        cand_di = di_arr[rows[:, None], safe_face]
+                        pos_inf = np.float32(1.0e30)
+                        key_di = np.where(def_cand, cand_di, pos_inf)
+                        key_ns = np.where(def_cand, -score, pos_inf)
+                        ord1 = np.argsort(key_ns, axis=-1, kind="stable")
+                        di_by_ord1 = np.take_along_axis(key_di, ord1, axis=-1)
+                        ord2 = np.argsort(di_by_ord1, axis=-1, kind="stable")
+                        best_def = np.take_along_axis(ord1, ord2, axis=-1)[:, 0].astype(np.int32)
+                        add_def = has_def & (~mask[rows, best_def])
+                        if bool(np.any(add_def)):
+                            mask[rows[add_def], best_def[add_def]] = True
+
+            used_now = np.sum(mask, axis=-1)
+            need_slot3 = has_any & (cap > used_now)
+            if bool(np.any(need_slot3)):
+                pi_thr = np.float32(self.cfg.guard_min_pi)
+                rem_cand3 = ok_dedup & (~mask) & (pi_eff >= pi_thr) & need_slot3[:, None]
+                has_slot3 = np.any(rem_cand3, axis=-1)
+                if bool(np.any(has_slot3)):
+                    s3_key = np.where(rem_cand3, -score, np.float32(1.0e30))
+                    slot3_idx = np.argmin(s3_key, axis=-1).astype(np.int32)
+                    mask[rows[has_slot3], slot3_idx[has_slot3]] = True
+            return mask
+
+        # Fixed shortlist_m path (used when --no-dynamic-shortlist-m or shortlist_m <= 2).
         # Weapon 2: Oorasu Sashikomi shortlist slot (non-4th hero_rank <= 3 and ron_util_delta > 0.015).
         if (
             self.cfg.enable_sashikomi_shortlist
@@ -2197,6 +2332,7 @@ class DesignCSearchCoordinator:
                     oorasu_tau=oo_tau,
                     margin_delta=float(self.cfg.margin_delta),
                     dedup_margin_gate=dedup_gate,
+                    s1_disagree_z_min=float(self.cfg.s1_disagree_z_min),
                     beta_mag=float(self.cfg.beta_mag),
                     c_q=float(self.cfg.c_q),
                     sigma_epi=float(self.cfg.sigma_epi_s1),
@@ -2206,6 +2342,7 @@ class DesignCSearchCoordinator:
                     obscuro_min_p=obscuro_min_p,
                     allow_self_eq=bool(self.cfg.allow_self_eq),
                     enable_safety_guard=bool(self.cfg.enable_safety_guard),
+                    use_split_half_guard=bool(self.cfg.use_split_half_guard),
                     **guard_kw,
                 )
                 w_norm_w, _ess_w_d, vfrac_w_d, tau_w_d = dev_s1_state
@@ -2430,6 +2567,7 @@ class DesignCSearchCoordinator:
             *,
             dealin_bk_arr: np.ndarray | None = None,
             hero_top2_arr: np.ndarray | None = None,
+            sashikomi_mask_arr: np.ndarray | None = None,
             sigma_epi_val: float,
             mfmc_gamma_max_val: float,
         ) -> None:
@@ -2481,6 +2619,13 @@ class DesignCSearchCoordinator:
                         np.asarray(hero_top2_arr[s_off:e_off], dtype=np.bool_), g_wave
                     )
                 )
+                sash_sub = (
+                    None
+                    if sashikomi_mask_arr is None
+                    else _pad_to_gwave(
+                        np.asarray(sashikomi_mask_arr[s_off:e_off], dtype=np.bool_), g_wave
+                    )
+                )
                 (
                     esc_pad_d,
                     lg_s2_d,
@@ -2501,6 +2646,7 @@ class DesignCSearchCoordinator:
                     q1_raw_s2_d,
                     di_s2_d,
                     top2_s2_d,
+                    sash_s2_d,
                 ) = _device_put_tuple(
                     (
                         esc_id_pad,
@@ -2524,6 +2670,7 @@ class DesignCSearchCoordinator:
                         q1_sub,
                         di_sub,
                         top2_sub,
+                        sash_sub,
                     ),
                     self.sharding,
                 )
@@ -2548,6 +2695,7 @@ class DesignCSearchCoordinator:
                         q1_raw_s2_d,
                         di_s2_d,
                         top2_s2_d,
+                        sash_s2_d,
                         beta_mag=float(self.cfg.beta_mag),
                         c_q=float(self.cfg.c_q),
                         sigma_epi=float(sigma_epi_val),
@@ -2558,6 +2706,7 @@ class DesignCSearchCoordinator:
                         mfmc_gamma_max=float(mfmc_gamma_max_val),
                         allow_self_eq=bool(self.cfg.allow_self_eq),
                         enable_safety_guard=bool(self.cfg.enable_safety_guard),
+                        use_split_half_guard=bool(self.cfg.use_split_half_guard),
                         di_guard_delta=float(self.cfg.di_guard_delta),
                         di_guard_z_min=float(self.cfg.di_guard_z_min),
                         **guard_kw,
@@ -2660,6 +2809,10 @@ class DesignCSearchCoordinator:
                 hero_rank=hero_rank_esc,
             )
             n_sash_batch = int(self._last_sashikomi_count)
+            sash_mask_esc = np.zeros((n_esc_tot, 32), dtype=np.bool_)
+            if n_sash_batch > 0:
+                s_rows = np.flatnonzero(self._last_sashikomi_slot >= 0)
+                sash_mask_esc[s_rows, self._last_sashikomi_slot[s_rows]] = True
             if sash_slot_hard is not None:
                 sash_slot_hard[esc_h_arr] = self._last_sashikomi_slot
             dealin_bk_esc: np.ndarray | None = None
@@ -2700,6 +2853,7 @@ class DesignCSearchCoordinator:
                 q1_raw,
                 dealin_bk_arr=dealin_bk_esc,
                 hero_top2_arr=hero_top2_esc,
+                sashikomi_mask_arr=sash_mask_esc,
                 sigma_epi_val=float(self.cfg.sigma_epi_s2),
                 mfmc_gamma_max_val=0.90,
             )
@@ -2760,6 +2914,7 @@ def attach_search_telemetry(
         "k1_worlds",
         "k_worlds",
         "shortlist_m",
+        "dynamic_shortlist_m",
         "rollout_depth",
         "oorasu_rollout_depth",
         "c_q",
@@ -2769,6 +2924,7 @@ def attach_search_telemetry(
         "margin_thr",
         "margin_delta",
         "dedup_margin_gate",
+        "s1_disagree_z_min",
         "stage2_rollout_blend",
         "sigma_epi_s1",
         "sigma_epi_s2",
@@ -2786,6 +2942,7 @@ def attach_search_telemetry(
         "allow_stage1_override",
         "allow_self_eq",
         "enable_safety_guard",
+        "use_split_half_guard",
         "enable_sashikomi_shortlist",
         "enable_live_wall_le3_solver",
         "opd_defensive_anchor_frac",
@@ -3485,7 +3642,6 @@ class NativeBeliefSearchAdapter:
         slots = np.asarray(game_indices, dtype=np.int32).reshape(-1)
         sl_m = np.asarray(shortlist_mask, dtype=np.bool_)
         g_cnt = int(slots.size)
-        m_sh = max(1, int(np.max(np.sum(sl_m, axis=-1)))) if g_cnt > 0 else 1
         u_leaf = np.zeros((g_cnt, k_worlds, 32), dtype=np.float32)
         leaf_latched = np.zeros((g_cnt, k_worlds, 32), dtype=np.bool_)
         if g_cnt == 0 or (rollout_depth <= 0 and oo_depth <= 0):
@@ -3517,15 +3673,31 @@ class NativeBeliefSearchAdapter:
                 )
                 dama_slot_mask = has_rii_r[:, None] & is_non_rii_disc & matches_rii_f
 
+        # S2 Grouped Dynamic Shortlist: group roots by exact m_i = sum(sl_m[i]) so every subwave
+        # runs with its own exact m_sh (zero -1 dead padding lanes) and scatters directly back
+        # into original root order across a single unified 2-slot ping-pong queue.
         self._call_seq += 1
         base_s = (self.seed ^ (self._call_seq * 0x517CC1B727220A95)) & ((1 << 64) - 1)
-        planned_raw = _plan_s2_subwaves(g_cnt, k_worlds * m_sh, self.s2_cap, self.s2_buckets)
-        if deep_mask is not None and int(deep_mask.shape[0]) == g_cnt and oo_depth != rollout_depth:
-            root_order = np.argsort(deep_mask.astype(np.int8), kind="stable").astype(np.int32)
-            planned = [(root_order[sub_idx], bucket) for sub_idx, bucket in planned_raw]
-        else:
-            planned = planned_raw
-        pending_waves: deque[tuple[np.ndarray, int]] = deque(planned)
+        m_per_root = np.sum(sl_m, axis=-1).astype(np.int32)
+        distinct_m = sorted({int(x) for x in m_per_root.tolist() if int(x) > 0})
+        if not distinct_m:
+            return {"u_leaf": u_leaf, "leaf_latched": leaf_latched}
+        planned: list[tuple[np.ndarray, int, int]] = []
+        use_deep_sort = (
+            deep_mask is not None and int(deep_mask.shape[0]) == g_cnt and oo_depth != rollout_depth
+        )
+        for m_g in distinct_m:
+            grp_idx = np.flatnonzero(m_per_root == m_g).astype(np.int32)
+            if use_deep_sort:
+                assert deep_mask is not None
+                grp_order = np.argsort(deep_mask[grp_idx].astype(np.int8), kind="stable")
+                grp_idx = grp_idx[grp_order]
+            grp_waves = _plan_s2_subwaves(
+                int(grp_idx.size), k_worlds * m_g, self.s2_cap, self.s2_buckets
+            )
+            for sub_loc, bucket in grp_waves:
+                planned.append((grp_idx[sub_loc], bucket, m_g))
+        pending_waves: deque[tuple[np.ndarray, int, int]] = deque(planned)
         active_slots: list[dict[str, Any] | None] = [None, None]
         in_flight: deque[int] = deque()
 
@@ -3537,10 +3709,11 @@ class NativeBeliefSearchAdapter:
 
         def _scatter_leaf(st: dict[str, Any], leaf_u: np.ndarray, lat_f: np.ndarray) -> None:
             sub_idx = st["sub_idx"]
+            m_loc = int(st["m_sh"])
             cands = st["cands"]
             cand_slots = st["cand_slots"]
-            leaf_3d = leaf_u.reshape(int(sub_idx.size), m_sh, k_worlds)
-            lat_3d = lat_f.reshape(int(sub_idx.size), m_sh, k_worlds)
+            leaf_3d = leaf_u.reshape(int(sub_idx.size), m_loc, k_worlds)
+            lat_3d = lat_f.reshape(int(sub_idx.size), m_loc, k_worlds)
             v_li, v_si = np.nonzero(cands >= 0)
             if v_li.size > 0:
                 u_leaf[sub_idx[v_li], :, cand_slots[v_li, v_si]] = leaf_3d[v_li, v_si, :]
@@ -3717,11 +3890,13 @@ class NativeBeliefSearchAdapter:
             st["lat_f"] = lat_f
             return True
 
-        def _start_subwave(slot_id: int, sub_idx: np.ndarray, bucket: int) -> dict[str, Any] | None:
+        def _start_subwave(
+            slot_id: int, sub_idx: np.ndarray, bucket: int, m_loc: int
+        ) -> dict[str, Any] | None:
             gs = int(sub_idx.size)
-            cands = np.full((gs, m_sh), -1, dtype=np.int32)
-            cand_slots = np.zeros((gs, m_sh), dtype=np.int32)
-            dama_cand = np.zeros((gs, m_sh), dtype=np.bool_)
+            cands = np.full((gs, m_loc), -1, dtype=np.int32)
+            cand_slots = np.zeros((gs, m_loc), dtype=np.int32)
+            dama_cand = np.zeros((gs, m_loc), dtype=np.bool_)
             sb_list: list[bytes] = []
             w_sub = np.zeros((gs, k_worlds, 4, 37), dtype=np.uint8)
             wv_sub = np.zeros((gs, k_worlds), dtype=np.uint8)
@@ -3730,7 +3905,7 @@ class NativeBeliefSearchAdapter:
                 sb_list.append(sb)
                 w_sub[li] = w_u8[:k_worlds]
                 wv_sub[li] = wv_u8[:k_worlds]
-                picks = np.flatnonzero(sl_m[gi])[:m_sh]
+                picks = np.flatnonzero(sl_m[gi])[:m_loc]
                 for si, pk in enumerate(picks):
                     pk_i = int(pk)
                     cand_slots[li, si] = pk_i
@@ -3748,9 +3923,11 @@ class NativeBeliefSearchAdapter:
                     payoff=self.payoff,
                 )
             )
-            n_lanes = gs * m_sh * k_worlds
+            n_lanes = gs * m_loc * k_worlds
             dama_lane = (
-                np.broadcast_to(dama_cand[:, :, None], (gs, m_sh, k_worlds)).reshape(n_lanes).copy()
+                np.broadcast_to(dama_cand[:, :, None], (gs, m_loc, k_worlds))
+                .reshape(n_lanes)
+                .copy()
             )
             has_deep = (
                 deep_mask is not None
@@ -3762,6 +3939,7 @@ class NativeBeliefSearchAdapter:
             st: dict[str, Any] = {
                 "sub_idx": sub_idx,
                 "bucket": bucket,
+                "m_sh": m_loc,
                 "cands": cands,
                 "cand_slots": cand_slots,
                 "dama_lane": dama_lane,
@@ -3785,8 +3963,8 @@ class NativeBeliefSearchAdapter:
             while len(in_flight) < 2 and pending_waves:
                 free_s = 0 if active_slots[0] is None else 1
                 assert active_slots[free_s] is None
-                sub_idx_n, bucket_n = pending_waves.popleft()
-                st_n = _start_subwave(free_s, sub_idx_n, bucket_n)
+                sub_idx_n, bucket_n, m_loc_n = pending_waves.popleft()
+                st_n = _start_subwave(free_s, sub_idx_n, bucket_n, m_loc_n)
                 if st_n is not None:
                     active_slots[free_s] = st_n
                     in_flight.append(free_s)
@@ -4632,6 +4810,7 @@ def evaluate_search_tpu(
             oorasu_tau=oo_tau_wu,
             margin_delta=float(cfg.margin_delta),
             dedup_margin_gate=dedup_gate_wu,
+            s1_disagree_z_min=float(cfg.s1_disagree_z_min),
             beta_mag=float(cfg.beta_mag),
             c_q=float(cfg.c_q),
             sigma_epi=float(cfg.sigma_epi_s1),
@@ -4641,6 +4820,7 @@ def evaluate_search_tpu(
             obscuro_min_p=float(cfg.obscuro_min_prob),
             allow_self_eq=bool(cfg.allow_self_eq),
             enable_safety_guard=bool(cfg.enable_safety_guard),
+            use_split_half_guard=bool(cfg.use_split_half_guard),
             **guard_wu_kw,
         )
         jax.block_until_ready(s1_host_wu)
@@ -4712,6 +4892,7 @@ def evaluate_search_tpu(
                     np.zeros((g_wave_wu, k2_w_cfg, 32), dtype=np.bool_),
                     np.zeros((g_wave_wu, 32), dtype=np.float32) if need_dealin_wu else None,
                     np.zeros((g_wave_wu,), dtype=np.bool_) if need_dealin_wu else None,
+                    np.zeros((g_wave_wu, 32), dtype=np.bool_),
                 ),
                 sh,
             )
@@ -4737,6 +4918,7 @@ def evaluate_search_tpu(
                         None,
                         s2_p_in[4],
                         s2_p_in[5],
+                        s2_p_in[6],
                         beta_mag=float(cfg.beta_mag),
                         c_q=float(cfg.c_q),
                         sigma_epi=float(cfg.sigma_epi_s2),
@@ -4747,6 +4929,7 @@ def evaluate_search_tpu(
                         mfmc_gamma_max=0.90,
                         allow_self_eq=bool(cfg.allow_self_eq),
                         enable_safety_guard=bool(cfg.enable_safety_guard),
+                        use_split_half_guard=bool(cfg.use_split_half_guard),
                         di_guard_delta=float(cfg.di_guard_delta),
                         di_guard_z_min=float(cfg.di_guard_z_min),
                         **guard_wu_kw,
@@ -4774,6 +4957,7 @@ def evaluate_search_tpu(
                         None,
                         None,
                         None,
+                        None,
                         beta_mag=float(cfg.beta_mag),
                         c_q=float(cfg.c_q),
                         sigma_epi=0.005,
@@ -4784,6 +4968,7 @@ def evaluate_search_tpu(
                         mfmc_gamma_max=0.0,
                         allow_self_eq=bool(cfg.allow_self_eq),
                         enable_safety_guard=bool(cfg.enable_safety_guard),
+                        use_split_half_guard=bool(cfg.use_split_half_guard),
                         di_guard_delta=float(cfg.di_guard_delta),
                         di_guard_z_min=float(cfg.di_guard_z_min),
                         **guard_wu_kw,

@@ -239,6 +239,99 @@ def extract_slice_flags_np(tok_pub_128: np.ndarray) -> np.ndarray:
     return flags
 
 
+def extract_is_south4_jax(tok_pub: jax.Array) -> jax.Array:
+    """Extract `[B]` bool South-4/Oorasu/West-continuation mask from public tokens."""
+    tok_bf16 = (
+        lax.bitcast_convert_type(tok_pub, jnp.bfloat16)
+        if tok_pub.dtype == jnp.uint16
+        else tok_pub.astype(jnp.bfloat16)
+    )
+    oorasu = tok_bf16[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_OORASU].astype(jnp.float32) > jnp.float32(
+        0.5
+    )
+    west = tok_bf16[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_WEST_CONT].astype(jnp.float32) > jnp.float32(
+        0.5
+    )
+    return oorasu | west
+
+
+def compute_belief_sample_probs(
+    slice_flags: np.ndarray,
+    *,
+    belief_mix_frac: float,
+    belief_p_riichi: float = 0.60,
+    belief_p_hard: float = 0.45,
+) -> np.ndarray:
+    """Compute per-row belief sampling probabilities prioritizing `opp_riichi`, then `meld|s4`.
+
+    Assigns `p_rii = belief_p_riichi` on `opp_riichi` (`slice_flags & 2 != 0`),
+    `p_hard = belief_p_hard` on `(opp_meld | south4)` without `opp_riichi`, and solves `p_quiet`
+    on quiet rows (`slice_flags == 0`) so expected batch belief fraction matches `belief_mix_frac`.
+    """
+    sf = np.asarray(slice_flags, dtype=np.uint8)
+    n = int(sf.shape[0])
+    if n == 0:
+        return np.zeros((0,), dtype=np.float64)
+    target = float(belief_mix_frac)
+    if target <= 0.0:
+        return np.zeros((n,), dtype=np.float64)
+    if target >= 1.0:
+        return np.ones((n,), dtype=np.float64)
+
+    is_rii = (sf & np.uint8(SLICE_BIT_OPP_RIICHI)) != 0
+    is_hard = (~is_rii) & (sf != 0)
+    is_quiet = sf == 0
+
+    f_rii = float(np.mean(is_rii))
+    f_hard = float(np.mean(is_hard))
+    f_quiet = float(np.mean(is_quiet))
+
+    p_rii = min(1.0, max(0.0, float(belief_p_riichi)))
+    p_hard = min(1.0, max(0.0, float(belief_p_hard)))
+    hard_mass = f_rii * p_rii + f_hard * p_hard
+
+    if hard_mass > target and hard_mass > 0.0:
+        scale = target / hard_mass
+        p_rii *= scale
+        p_hard *= scale
+        p_quiet = 0.0
+    else:
+        p_quiet_cap = min(p_rii, p_hard)
+        mass_at_cap = hard_mass + f_quiet * p_quiet_cap
+        if f_quiet > 0.0 and target <= mass_at_cap:
+            p_quiet = max(0.0, (target - hard_mass) / f_quiet)
+        else:
+            p_quiet = p_quiet_cap if f_quiet > 0.0 else 0.0
+            base_mass = hard_mass + f_quiet * p_quiet
+            rem_need = target - base_mass
+            rem_cap = 1.0 - base_mass
+            if rem_cap > 0.0 and rem_need > 0.0:
+                alpha = min(1.0, rem_need / rem_cap)
+                p_rii = p_rii + alpha * (1.0 - p_rii)
+                p_hard = p_hard + alpha * (1.0 - p_hard)
+                p_quiet = p_quiet + alpha * (1.0 - p_quiet)
+
+    p_bel = np.full((n,), p_quiet, dtype=np.float64)
+    p_bel = np.where(is_hard, p_hard, p_bel)
+    p_bel = np.where(is_rii, p_rii, p_bel)
+    return np.clip(p_bel, 0.0, 1.0)
+
+
+def pick_random_safe_nonchosen_from_mask(
+    safe_mask_bk: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pick one uniform random True slot per row from a `[N, K]` boolean mask."""
+    mask = np.asarray(safe_mask_bk, dtype=np.bool_)
+    n, k_max = mask.shape
+    if n == 0:
+        return np.zeros((0,), dtype=np.bool_), np.zeros((0,), dtype=np.int32)
+    has_any = np.any(mask, axis=-1)
+    scores = np.where(mask, rng.random((n, k_max)), -1.0)
+    picked = np.argmax(scores, axis=-1).astype(np.int32)
+    return has_any, picked
+
+
 def find_worst_fatal_ron(
     cand_action_ids: np.ndarray,
     desc_k: np.ndarray,
@@ -413,10 +506,12 @@ def privq_calib_loss(
     batch: dict[str, jax.Array],
     u4: jax.Array,
     *,
-    ron_cf_weight: float = 0.35,
+    params_base: ParamsDict | None = None,
+    ron_cf_weight: float = 0.25,
+    safe_anchor_weight: float = 0.15,
     kernel_ops: dict[str, Any] | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
-    """Single-backbone PrivQ-Search calibration loss with zero-backbone counterfactual `L_ron_cf`."""
+    """Single-backbone PrivQ-Search calibration loss with zero-backbone `L_ron_cf` & `L_safe_anchor`."""
     tok_pub = batch["tok_pub_u16"]
     if tok_pub.dtype == jnp.uint16:
         tok_pub_bf16 = lax.bitcast_convert_type(tok_pub, jnp.bfloat16)
@@ -511,12 +606,72 @@ def privq_calib_loss(
         jnp.float32(0.0),
     )
 
+    has_safe_nc = (
+        batch["has_safe_nc"].astype(jnp.bool_)
+        if "has_safe_nc" in batch
+        else jnp.zeros((orig_b,), dtype=jnp.bool_)
+    )
+    if (
+        params_base is not None
+        and safe_anchor_weight > 0.0
+        and "safe_desc_i8" in batch
+        and "has_safe_nc" in batch
+    ):
+        # Zero-backbone-cost safe non-chosen relative-Q anchor reusing `out.encoded`.
+        safe_desc = batch["safe_desc_i8"]
+        enc_sg = lax.stop_gradient(out.encoded)
+        q_u_safe, _, _ = _score_chosen_from_encoded(
+            params,
+            cfg,
+            out.encoded,
+            safe_desc,
+            orig_b=orig_b,
+            u4=u4_f,
+            kernel_ops=kernel_ops,
+            fix_qmse_jacobian=True,
+        )
+        q_u_safe_ref, _, _ = _score_chosen_from_encoded(
+            params_base,
+            cfg,
+            enc_sg,
+            safe_desc,
+            orig_b=orig_b,
+            u4=u4_f,
+            kernel_ops=kernel_ops,
+            fix_qmse_jacobian=False,
+        )
+        q_u_ch_ref, _, _ = _score_chosen_from_encoded(
+            params_base,
+            cfg,
+            enc_sg,
+            chosen_desc,
+            orig_b=orig_b,
+            u4=u4_f,
+            kernel_ops=kernel_ops,
+            fix_qmse_jacobian=False,
+        )
+        delta_cur = q_u_safe.astype(jnp.float32) - lax.stop_gradient(q_u_chosen)
+        delta_ref = lax.stop_gradient(
+            q_u_safe_ref.astype(jnp.float32) - q_u_ch_ref.astype(jnp.float32)
+        )
+        safe_sq = (delta_cur - delta_ref) ** 2
+        n_safe_nc = jnp.sum(has_safe_nc.astype(jnp.float32))
+        l_safe_anchor = jnp.where(
+            n_safe_nc > jnp.float32(0.0),
+            jnp.sum(jnp.where(has_safe_nc, safe_sq, jnp.float32(0.0)))
+            / jnp.maximum(n_safe_nc, jnp.float32(1.0)),
+            jnp.float32(0.0),
+        )
+    else:
+        l_safe_anchor = jnp.float32(0.0)
+
     total_loss = (
         l_v_rk4
         + l_q_rk4
         + jnp.float32(0.50) * l_q_mse
         + jnp.float32(0.25) * l_v_hlg
         + jnp.float32(ron_cf_weight) * l_ron_cf
+        + jnp.float32(safe_anchor_weight) * l_safe_anchor
     )
     is_belief = batch.get("is_belief")
     belief_frac = (
@@ -529,7 +684,9 @@ def privq_calib_loss(
         "l_q_mse": l_q_mse,
         "l_v_hlg": l_v_hlg,
         "l_ron_cf": l_ron_cf,
+        "l_safe_anchor": l_safe_anchor,
         "fatal_ron_frac": jnp.mean(has_fatal.astype(jnp.float32)),
+        "safe_nc_frac": jnp.mean(has_safe_nc.astype(jnp.float32)),
         "belief_frac": belief_frac,
         "q_u_fatal_mean": jnp.where(
             n_fatal > jnp.float32(0.0),
@@ -549,7 +706,7 @@ def calib_optimizer_step(
     cfg: V72ModelConfig,
     *,
     lr: jax.Array,
-    l2_anchor: float = 0.005,
+    l2_anchor: float = 0.50,
     max_grad_norm: float = 0.5,
     beta1: float = 0.9,
     beta2: float = 0.95,
@@ -636,15 +793,23 @@ def calib_train_step(
     u4: jax.Array,
     *,
     lr: jax.Array,
-    ron_cf_weight: float = 0.35,
-    l2_anchor: float = 0.005,
+    ron_cf_weight: float = 0.25,
+    safe_anchor_weight: float = 0.15,
+    l2_anchor: float = 0.50,
     max_grad_norm: float = 0.5,
     kernel_ops: dict[str, Any] | None = None,
 ) -> tuple[ParamsDict, CalibOptState, dict[str, jax.Array]]:
     """Compute calibration loss/grads and execute one anchored Clean AdamW + SimBaV2 step."""
     (_, aux), grads = jax.value_and_grad(
         lambda p: privq_calib_loss(
-            p, cfg, batch, u4, ron_cf_weight=ron_cf_weight, kernel_ops=kernel_ops
+            p,
+            cfg,
+            batch,
+            u4,
+            params_base=params_base,
+            ron_cf_weight=ron_cf_weight,
+            safe_anchor_weight=safe_anchor_weight,
+            kernel_ops=kernel_ops,
         ),
         has_aux=True,
     )(params)
@@ -691,12 +856,14 @@ class _PendingTransition:
         "events_u32",
         "fatal_desc_i8",
         "has_fatal_ron",
+        "has_safe_nc",
         "hlgauss_mask",
         "hlgauss_tgt",
         "is_belief",
         "legal_counts",
         "p_base4",
         "priv_extra_u16",
+        "safe_desc_i8",
         "slice_flags",
         "state_bytes",
         "tok_pub_u16",
@@ -718,6 +885,8 @@ class _PendingTransition:
         is_belief: bool,
         u_ron_cf: float,
         p_base4: np.ndarray,
+        safe_desc_i8: np.ndarray | None = None,
+        has_safe_nc: bool = False,
         slice_flags: int = 0,
         desc_bk: np.ndarray | None = None,
         cand_action_id_bk: np.ndarray | None = None,
@@ -737,6 +906,8 @@ class _PendingTransition:
         self.chosen_desc_i8 = chosen_desc_i8
         self.fatal_desc_i8 = fatal_desc_i8
         self.has_fatal_ron = bool(has_fatal_ron)
+        self.safe_desc_i8 = chosen_desc_i8 if safe_desc_i8 is None else safe_desc_i8
+        self.has_safe_nc = bool(has_safe_nc)
         self.is_belief = bool(is_belief)
         self.u_ron_cf = float(u_ron_cf)
         self.p_base4 = p_base4
@@ -768,6 +939,8 @@ class CalibRingBuffer:
         self.chosen_desc_i8 = np.empty((cap, 16), dtype=np.int8)
         self.fatal_desc_i8 = np.empty((cap, 16), dtype=np.int8)
         self.has_fatal_ron = np.empty((cap,), dtype=np.bool_)
+        self.safe_desc_i8 = np.empty((cap, 16), dtype=np.int8)
+        self.has_safe_nc = np.empty((cap,), dtype=np.bool_)
         self.is_belief = np.empty((cap,), dtype=np.bool_)
         self.u_ron_cf = np.empty((cap,), dtype=np.float32)
         self.p_base4 = np.empty((cap, 4), dtype=np.float32)
@@ -800,6 +973,8 @@ class CalibRingBuffer:
             self.chosen_desc_i8[idx] = rec.chosen_desc_i8
             self.fatal_desc_i8[idx] = rec.fatal_desc_i8
             self.has_fatal_ron[idx] = rec.has_fatal_ron
+            self.safe_desc_i8[idx] = rec.safe_desc_i8
+            self.has_safe_nc[idx] = rec.has_safe_nc
             self.is_belief[idx] = rec.is_belief
             self.u_ron_cf[idx] = rec.u_ron_cf
             self.p_base4[idx] = rec.p_base4
@@ -828,6 +1003,8 @@ class CalibRingBuffer:
             "chosen_desc_i8": np.ascontiguousarray(self.chosen_desc_i8[idx]),
             "fatal_desc_i8": np.ascontiguousarray(self.fatal_desc_i8[idx]),
             "has_fatal_ron": np.ascontiguousarray(self.has_fatal_ron[idx]),
+            "safe_desc_i8": np.ascontiguousarray(self.safe_desc_i8[idx]),
+            "has_safe_nc": np.ascontiguousarray(self.has_safe_nc[idx]),
             "is_belief": np.ascontiguousarray(self.is_belief[idx]),
             "u_ron_cf": np.ascontiguousarray(self.u_ron_cf[idx]),
             "p_base4": np.ascontiguousarray(self.p_base4[idx]),
@@ -1001,6 +1178,7 @@ def _select_hero_actions(
     temp_explore: float,
     temp_explore_frac: float,
     explore: bool,
+    force_greedy_mask: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     lc_safe = jnp.maximum(legal_counts.astype(jnp.int32), jnp.int32(1))
     valid = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_safe[:, None]
@@ -1015,6 +1193,8 @@ def _select_hero_actions(
     do_exp = (legal_counts.astype(jnp.int32) >= jnp.int32(2)) & jax.random.bernoulli(
         k_ber, p=float(temp_explore_frac), shape=lc_safe.shape
     )
+    if force_greedy_mask is not None:
+        do_exp = do_exp & (~force_greedy_mask.astype(jnp.bool_))
     return jnp.where(do_exp, ch_exp, ch_greedy), next_key
 
 
@@ -1035,6 +1215,7 @@ class _RolloutActorRunner:
         temp_explore_frac: float,
         sharding: jax.sharding.SingleDeviceSharding,
         is_cpu: bool,
+        no_explore_south4: bool = True,
     ) -> None:
         self.mext = mext
         self.actor_cfg = actor_cfg
@@ -1045,6 +1226,7 @@ class _RolloutActorRunner:
         self.bc = int(batch_per_cohort)
         self.sharding = sharding
         self.is_cpu = bool(is_cpu)
+        self.no_explore_south4 = bool(no_explore_south4)
         self.hero_seat_mixed = np.arange(self.bc, dtype=np.int32) & 3
         self.is_mixed_lane = np.arange(self.bc, dtype=np.int32) >= (self.bc // 2)
 
@@ -1061,7 +1243,7 @@ class _RolloutActorRunner:
             self.fp4_slices = mext.flat_part4_slices(self.b_h, self.b_o, self.b_o, self.b_o)
             bs4 = (self.b_h, self.b_o, self.b_o, self.b_o)
 
-            @functools.partial(jax.jit, static_argnames=("explore",))
+            @functools.partial(jax.jit, static_argnames=("explore", "no_explore_south4"))
             def _mixed_flat4_jit(
                 h_params: ParamsDict,
                 o0_inf: Any,
@@ -1071,6 +1253,7 @@ class _RolloutActorRunner:
                 rng_key: jax.Array,
                 *,
                 explore: bool,
+                no_explore_south4: bool = True,
             ) -> tuple[
                 jax.Array,
                 jax.Array,
@@ -1083,10 +1266,11 @@ class _RolloutActorRunner:
                 b0, b1, b2, b3 = _unpack_flat_part4(flat_u32, bs4, self.fp4_slices)
                 tok_h, ev_h, el_h, desc_h, lc_h = b0
                 lc_h_safe = jnp.maximum(lc_h, jnp.int32(1))
+                tok_h_bf16 = lax.bitcast_convert_type(tok_h, jnp.bfloat16)
                 out_h = forward_model(
                     h_params,
                     actor_cfg,
-                    lax.bitcast_convert_type(tok_h, jnp.bfloat16),
+                    tok_h_bf16,
                     events_u32=ev_h,
                     event_lens=el_h,
                     desc_bk=desc_h,
@@ -1099,6 +1283,9 @@ class _RolloutActorRunner:
                 assert out_h.action_logits is not None
                 assert out_h.b1_logits is not None
                 assert out_h.b2_wait_logits is not None
+                s4_mask = (
+                    extract_is_south4_jax(tok_h_bf16) if (explore and no_explore_south4) else None
+                )
                 ch_h, next_key = _select_hero_actions(
                     out_h.action_logits,
                     lc_h,
@@ -1106,6 +1293,7 @@ class _RolloutActorRunner:
                     temp_explore=temp_explore,
                     temp_explore_frac=temp_explore_frac,
                     explore=explore,
+                    force_greedy_mask=s4_mask,
                 )
                 b1_p = jax.nn.softmax(out_h.b1_logits.astype(jnp.float32), axis=-2)
                 b2_p = jax.nn.sigmoid(out_h.b2_wait_logits.astype(jnp.float32))
@@ -1176,7 +1364,7 @@ class _RolloutActorRunner:
 
             self._opp_full_jit = _opp_full_jit
 
-        @functools.partial(jax.jit, static_argnames=("explore",))
+        @functools.partial(jax.jit, static_argnames=("explore", "no_explore_south4"))
         def _selfplay_jit(
             h_params: ParamsDict,
             tok_u16: jax.Array,
@@ -1187,12 +1375,14 @@ class _RolloutActorRunner:
             rng_key: jax.Array,
             *,
             explore: bool,
+            no_explore_south4: bool = True,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             lc_safe = jnp.maximum(lc_i32, jnp.int32(1))
+            tok_bf16 = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
             out = forward_model(
                 h_params,
                 actor_cfg,
-                lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+                tok_bf16,
                 events_u32=ev_u32,
                 event_lens=el_i32,
                 desc_bk=desc_bk,
@@ -1205,6 +1395,7 @@ class _RolloutActorRunner:
             assert out.action_logits is not None
             assert out.b1_logits is not None
             assert out.b2_wait_logits is not None
+            s4_mask = extract_is_south4_jax(tok_bf16) if (explore and no_explore_south4) else None
             ch, next_key = _select_hero_actions(
                 out.action_logits,
                 lc_i32,
@@ -1212,6 +1403,7 @@ class _RolloutActorRunner:
                 temp_explore=temp_explore,
                 temp_explore_frac=temp_explore_frac,
                 explore=explore,
+                force_greedy_mask=s4_mask,
             )
             b1_p = jax.nn.softmax(out.b1_logits.astype(jnp.float32), axis=-2)
             b2_p = jax.nn.sigmoid(out.b2_wait_logits.astype(jnp.float32))
@@ -1227,8 +1419,12 @@ class _RolloutActorRunner:
         rng_key: jax.Array,
         *,
         explore: bool,
+        no_explore_south4: bool | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, jax.Array]:
         """Run Hero (+ optional 3 exploiters) forward -> `(chosen_local, hero_gids, b1_h, b2_h, key)`."""
+        no_exp_s4 = bool(
+            (self.no_explore_south4 if no_explore_south4 is None else no_explore_south4) and explore
+        )
         if not self.has_league:
             raw = (
                 view["tok_pub_pad128_u16"],
@@ -1241,7 +1437,15 @@ class _RolloutActorRunner:
                 raw = tuple(np.array(x, copy=True) for x in raw)
             tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(raw, self.sharding)
             ch_d, b1_d, b2_d, rng_key = self._selfplay_jit(
-                self.hero_params, tok_d, ev_d, el_d, db_d, lc_d, rng_key, explore=explore
+                self.hero_params,
+                tok_d,
+                ev_d,
+                el_d,
+                db_d,
+                lc_d,
+                rng_key,
+                explore=explore,
+                no_explore_south4=no_exp_s4,
             )
             ch_h, b1_h, b2_h = jax.device_get((ch_d, b1_d, b2_d))
             return (
@@ -1271,6 +1475,7 @@ class _RolloutActorRunner:
                 flat_d,
                 rng_key,
                 explore=explore,
+                no_explore_south4=no_exp_s4,
             )
             ch_h, b1_h, b2_h, ch_o0, ch_o1, ch_o2 = jax.device_get(
                 (ch_h_d, b1_d, b2_d, ch_o0_d, ch_o1_d, ch_o2_d)
@@ -1312,7 +1517,15 @@ class _RolloutActorRunner:
             raw = tuple(np.array(x, copy=True) for x in raw)
         tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(raw, self.sharding)
         ch_h_d, b1_d, b2_d, rng_key = self._selfplay_jit(
-            self.hero_params, tok_d, ev_d, el_d, db_d, lc_d, rng_key, explore=explore
+            self.hero_params,
+            tok_d,
+            ev_d,
+            el_d,
+            db_d,
+            lc_d,
+            rng_key,
+            explore=explore,
+            no_explore_south4=no_exp_s4,
         )
         ch_full = np.asarray(jax.device_get(ch_h_d), dtype=np.int32)
         b1_full = np.asarray(jax.device_get(b1_d), dtype=np.float32)
@@ -1355,13 +1568,14 @@ def _process_train_hero_tick(
     u4_np: np.ndarray,
     rng: np.random.Generator,
     belief_mix_frac: float,
+    belief_p_riichi: float = 0.60,
     defensive_frac: float,
     defensive_temp: float,
     b2_logit_bias: float,
     true_ron_subsample: float,
     tick_seq: int,
 ) -> tuple[int, int, int]:
-    """Build training transitions (30% belief-world + analytical live-Ron) for Hero `lc>=2` turns."""
+    """Build training transitions (belief-world + live-Ron + safe non-chosen anchor) for Hero `lc>=2`."""
     if hero_gids.size == 0:
         return 0, 0, 0
     lc_all = np.asarray(view["legal_counts"], dtype=np.int32)
@@ -1388,14 +1602,18 @@ def _process_train_hero_tick(
     chosen_desc = np.array(desc_sel[ar_sel, ch_sel], dtype=np.int8, copy=True)
 
     slice_flags = extract_slice_flags_np(tok_pub)
-    scale = float(belief_mix_frac) / 0.30 if belief_mix_frac > 0.0 else 0.0
-    p_hard = min(1.0, max(0.0, 0.45 * scale))
-    p_quiet = min(1.0, max(0.0, 0.22 * scale))
-    p_bel = np.where(slice_flags != 0, p_hard, p_quiet)
+    p_bel = compute_belief_sample_probs(
+        slice_flags,
+        belief_mix_frac=belief_mix_frac,
+        belief_p_riichi=belief_p_riichi,
+        belief_p_hard=0.45,
+    )
     is_bel = rng.random(n_sel) < p_bel
 
     fatal_desc = chosen_desc.copy()
     has_fatal = np.zeros((n_sel,), dtype=np.bool_)
+    safe_desc = chosen_desc.copy()
+    has_safe_nc = np.zeros((n_sel,), dtype=np.bool_)
     u_ron_cf = np.zeros((n_sel,), dtype=np.float32)
     p_base4 = np.zeros((n_sel, 4), dtype=np.float32)
     u_lo = float(np.min(u4_np)) + 1.0e-4
@@ -1457,10 +1675,22 @@ def _process_train_hero_tick(
             else:
                 is_bel[i_pos] = False
                 continue
+            lc_i = int(lc_sel[i_pos])
+            ch_i = int(ch_sel[i_pos])
+            safe_slots = [
+                k
+                for k in range(lc_i)
+                if k != ch_i
+                and is_action_safe_ron(int(aid_sel[i_pos, k]), desc_sel[i_pos, k], di_bel[j])
+            ]
+            if safe_slots:
+                k_safe = safe_slots[int(rng.integers(0, len(safe_slots)))]
+                has_safe_nc[i_pos] = True
+                safe_desc[i_pos] = desc_sel[i_pos, k_safe]
             found, f_slot, f_rud = find_worst_fatal_ron(
                 aid_sel[i_pos],
                 desc_sel[i_pos],
-                int(lc_sel[i_pos]),
+                lc_i,
                 di_bel[j],
                 rud_bel[j],
                 rud5_bel[j],
@@ -1474,73 +1704,78 @@ def _process_train_hero_tick(
                 u_ron_cf[i_pos] = float(np.clip(base_u + f_rud, u_lo, u_hi))
                 p_base4[i_pos] = np.asarray(v_out["probs"][hero_s], dtype=np.float32)
 
-    # Fast O(1) true-world Ron check via opponent wait bitmask intersection with legal discards.
+    # Fast O(1) true-world wait check for both safe non-chosen sampling and live-Ron hits.
     true_idx = np.flatnonzero(~is_bel)
     if true_idx.size > 0:
         b2_u64 = np.asarray(view["b2_wait_u64"][sel_gids[true_idx]], dtype=np.uint64)
         any_wait = b2_u64[:, 0] | b2_u64[:, 1] | b2_u64[:, 2]
-        nz_loc = np.flatnonzero(any_wait != np.uint64(0))
-        if nz_loc.size > 0:
-            cand_pos = true_idx[nz_loc]
-            w_masks = any_wait[nz_loc]
-            d_sub = desc_sel[cand_pos]
-            lc_sub = lc_sel[cand_pos]
-            slot_ok = np.arange(32, dtype=np.int32)[None, :] < lc_sub[:, None]
-            kinds = d_sub[:, :, DESC_COL_KIND].astype(np.int32)
-            faces = d_sub[:, :, DESC_COL_PRIMARY_FACE].astype(np.int32)
-            is_disc = (
-                slot_ok
-                & (
-                    (kinds == KIND_DISCARD)
-                    | (kinds == KIND_TSUMOGIRI)
-                    | (kinds == KIND_RIICHI_DISCARD)
-                )
-                & (faces >= 0)
-                & (faces < 34)
+        d_true = desc_sel[true_idx]
+        lc_true = lc_sel[true_idx]
+        ch_true = ch_sel[true_idx]
+        slot_k_all = np.arange(32, dtype=np.int32)[None, :]
+        slot_ok_t = slot_k_all < lc_true[:, None]
+        kinds_t = d_true[:, :, DESC_COL_KIND].astype(np.int32)
+        faces_t = d_true[:, :, DESC_COL_PRIMARY_FACE].astype(np.int32)
+        is_disc_t = (
+            slot_ok_t
+            & (
+                (kinds_t == KIND_DISCARD)
+                | (kinds_t == KIND_TSUMOGIRI)
+                | (kinds_t == KIND_RIICHI_DISCARD)
             )
-            safe_f = np.clip(faces, 0, 33).astype(np.uint64)
-            hits_bit = ((w_masks[:, None] >> safe_f) & np.uint64(1)) != np.uint64(0)
-            ron_hit_loc = np.flatnonzero(np.any(is_disc & hits_bit, axis=-1))
+            & (faces_t >= 0)
+            & (faces_t < 34)
+        )
+        safe_f_t = np.clip(faces_t, 0, 33).astype(np.uint64)
+        hits_wait_t = is_disc_t & (((any_wait[:, None] >> safe_f_t) & np.uint64(1)) != np.uint64(0))
+        safe_nc_mask_t = slot_ok_t & (slot_k_all != ch_true[:, None]) & (~hits_wait_t)
+        has_safe_t, picked_safe_t = pick_random_safe_nonchosen_from_mask(safe_nc_mask_t, rng)
+        has_safe_nc[true_idx] = has_safe_t
+        if bool(np.any(has_safe_t)):
+            hit_t = np.flatnonzero(has_safe_t)
+            safe_desc[true_idx[hit_t]] = d_true[hit_t, picked_safe_t[hit_t]]
+
+        ron_hit_loc = np.flatnonzero(np.any(hits_wait_t, axis=-1))
+        if ron_hit_loc.size > 0:
+            if true_ron_subsample < 1.0:
+                ron_hit_loc = ron_hit_loc[rng.random(ron_hit_loc.size) < true_ron_subsample]
             if ron_hit_loc.size > 0:
-                if true_ron_subsample < 1.0:
-                    ron_hit_loc = ron_hit_loc[rng.random(ron_hit_loc.size) < true_ron_subsample]
-                if ron_hit_loc.size > 0:
-                    ron_pos = cand_pos[ron_hit_loc]
-                    ron_gids = sel_gids[ron_pos]
-                    sb_ron = [pool.get_state_bytes(cohort, int(g)) for g in ron_gids.tolist()]
-                    w_true = np.ascontiguousarray(
-                        view["b1_cd1_u8"][ron_gids, None, :, :], dtype=np.uint8
+                ron_pos = true_idx[ron_hit_loc]
+                ron_gids = sel_gids[ron_pos]
+                sb_ron = [pool.get_state_bytes(cohort, int(g)) for g in ron_gids.tolist()]
+                w_true = np.ascontiguousarray(
+                    view["b1_cd1_u8"][ron_gids, None, :, :], dtype=np.uint8
+                )
+                inj_t = mext.inject_worlds_priv_extra_and_dealin_batch(
+                    sp,
+                    sb_ron,
+                    w_true,
+                    seed=(base_seed ^ 0x94D049BB133111EB) & ((1 << 64) - 1),
+                    payoff=u4_np,
+                    compute_dealin=True,
+                    compute_ron_util=True,
+                    encode_priv_extra=False,
+                )
+                di_t = np.asarray(inj_t["deal_in_prob"], dtype=np.float32)
+                rud_t = np.asarray(inj_t["ron_util_delta"], dtype=np.float32)
+                rud5_t = np.asarray(inj_t["ron_util_delta_red5"], dtype=np.float32)
+                for j, i_pos in enumerate(ron_pos.tolist()):
+                    found, f_slot, f_rud = find_worst_fatal_ron(
+                        aid_sel[i_pos],
+                        desc_sel[i_pos],
+                        int(lc_sel[i_pos]),
+                        di_t[j],
+                        rud_t[j],
+                        rud5_t[j],
                     )
-                    inj_t = mext.inject_worlds_priv_extra_and_dealin_batch(
-                        sp,
-                        sb_ron,
-                        w_true,
-                        seed=(base_seed ^ 0x94D049BB133111EB) & ((1 << 64) - 1),
-                        payoff=u4_np,
-                        compute_dealin=True,
-                        compute_ron_util=True,
-                        encode_priv_extra=False,
-                    )
-                    di_t = np.asarray(inj_t["deal_in_prob"], dtype=np.float32)
-                    rud_t = np.asarray(inj_t["ron_util_delta"], dtype=np.float32)
-                    rud5_t = np.asarray(inj_t["ron_util_delta_red5"], dtype=np.float32)
-                    for j, i_pos in enumerate(ron_pos.tolist()):
-                        found, f_slot, f_rud = find_worst_fatal_ron(
-                            aid_sel[i_pos],
-                            desc_sel[i_pos],
-                            int(lc_sel[i_pos]),
-                            di_t[j],
-                            rud_t[j],
-                            rud5_t[j],
-                        )
-                        if found:
-                            v_out = vgrp.eval_state_bytes(sb_ron[j], payoff=u4_np)
-                            hero_s = int(seat_sel[i_pos]) & 3
-                            base_u = float(v_out["util"][hero_s])
-                            has_fatal[i_pos] = True
-                            fatal_desc[i_pos] = desc_sel[i_pos, f_slot]
-                            u_ron_cf[i_pos] = float(np.clip(base_u + f_rud, u_lo, u_hi))
-                            p_base4[i_pos] = np.asarray(v_out["probs"][hero_s], dtype=np.float32)
+                    if found:
+                        v_out = vgrp.eval_state_bytes(sb_ron[j], payoff=u4_np)
+                        hero_s = int(seat_sel[i_pos]) & 3
+                        base_u = float(v_out["util"][hero_s])
+                        has_fatal[i_pos] = True
+                        fatal_desc[i_pos] = desc_sel[i_pos, f_slot]
+                        u_ron_cf[i_pos] = float(np.clip(base_u + f_rud, u_lo, u_hi))
+                        p_base4[i_pos] = np.asarray(v_out["probs"][hero_s], dtype=np.float32)
 
     for i_pos in range(n_sel):
         g = int(sel_gids[i_pos])
@@ -1555,6 +1790,8 @@ def _process_train_hero_tick(
             chosen_desc_i8=chosen_desc[i_pos],
             fatal_desc_i8=fatal_desc[i_pos],
             has_fatal_ron=bool(has_fatal[i_pos]),
+            safe_desc_i8=safe_desc[i_pos],
+            has_safe_nc=bool(has_safe_nc[i_pos]),
             is_belief=bool(is_bel[i_pos]),
             u_ron_cf=float(u_ron_cf[i_pos]),
             p_base4=p_base4[i_pos],
@@ -2242,31 +2479,57 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("21m", "14m", "auto"),
         help="Model architecture preset (`21m`, `14m`, or `auto` from ckpt).",
     )
-    ap.add_argument("--gens", type=int, default=140)
+    ap.add_argument("--gens", type=int, default=120)
     ap.add_argument("--batch-per-cohort", type=int, default=512)
     ap.add_argument("--num-cohorts", type=int, default=2)
     ap.add_argument("--num-threads", type=int, default=0)
     ap.add_argument("--mb-size", type=int, default=2048)
     ap.add_argument("--decisions-per-gen", type=int, default=65536)
-    ap.add_argument("--updates-per-gen", type=int, default=0, help="0 => decisions_per_gen//mb.")
+    ap.add_argument("--updates-per-gen", type=int, default=8, help="0 => decisions_per_gen//mb.")
     ap.add_argument("--ring-capacity", type=int, default=262144)
-    ap.add_argument("--belief-mix-frac", type=float, default=0.30)
+    ap.add_argument("--belief-mix-frac", type=float, default=0.35)
+    ap.add_argument(
+        "--belief-p-riichi",
+        type=float,
+        default=0.60,
+        help="Target belief-world sampling probability on opp_riichi turns.",
+    )
     ap.add_argument("--defensive-frac", type=float, default=0.15)
     ap.add_argument("--defensive-temp", type=float, default=1.35)
     ap.add_argument("--b2-logit-bias", type=float, default=-math.log(4.0))
     ap.add_argument("--true-ron-subsample", type=float, default=1.0)
-    ap.add_argument("--ron-cf-weight", type=float, default=0.35)
-    ap.add_argument("--l2-anchor", type=float, default=0.005)
-    ap.add_argument("--lr", type=float, default=3.0e-5)
-    ap.add_argument("--min-lr", type=float, default=5.0e-6)
-    ap.add_argument("--warmup-gens", type=int, default=10)
-    ap.add_argument("--ema-beta", type=float, default=0.95)
+    ap.add_argument("--ron-cf-weight", type=float, default=0.25)
+    ap.add_argument(
+        "--safe-anchor-weight",
+        type=float,
+        default=0.15,
+        help="Weight on zero-backbone safe non-chosen relative-Q anchor loss L_safe_anchor.",
+    )
+    ap.add_argument("--l2-anchor", type=float, default=0.50)
+    ap.add_argument("--lr", type=float, default=1.5e-5)
+    ap.add_argument("--min-lr", type=float, default=2.0e-6)
+    ap.add_argument("--warmup-gens", type=int, default=8)
+    ap.add_argument("--ema-beta", type=float, default=0.90)
     ap.add_argument("--seed", type=int, default=72101)
     ap.add_argument("--val-hanchans", type=int, default=256)
     ap.add_argument("--val-k-worlds", type=int, default=16)
     ap.add_argument("--max-val-states", type=int, default=4096)
-    ap.add_argument("--temp-explore", type=float, default=0.35)
-    ap.add_argument("--temp-explore-frac", type=float, default=0.25)
+    ap.add_argument("--temp-explore", type=float, default=0.20)
+    ap.add_argument("--temp-explore-frac", type=float, default=0.10)
+    s4_exp = ap.add_mutually_exclusive_group()
+    s4_exp.add_argument(
+        "--no-explore-south4",
+        dest="no_explore_south4",
+        action="store_true",
+        default=True,
+        help="Force greedy Hero actions on South-4/Oorasu turns during rollouts (default: True).",
+    )
+    s4_exp.add_argument(
+        "--explore-south4",
+        dest="no_explore_south4",
+        action="store_false",
+        help="Allow temperature exploration on South-4/Oorasu turns during rollouts.",
+    )
     ap.add_argument(
         "--use-tier2-pallas",
         action=argparse.BooleanOptionalAction,
@@ -2361,6 +2624,7 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
         temp_explore_frac=float(args.temp_explore_frac),
         sharding=sharding,
         is_cpu=is_cpu,
+        no_explore_south4=bool(args.no_explore_south4),
     )
 
     privq_packer = _make_rollout_packer(privq_cfg, rollout_ops)
@@ -2374,7 +2638,9 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
         f"privq_params={count_params(params):,} backend={tpu_info.backend} "
         f"device={tpu_info.chip_name} league_opps={len(opp_paths)} "
         f"gens={args.gens} mb={mb_size} bel_mix={args.belief_mix_frac:.2f} "
-        f"ron_w={args.ron_cf_weight:.2f} l2_anchor={args.l2_anchor:.4f}",
+        f"bel_rii={args.belief_p_riichi:.2f} ron_w={args.ron_cf_weight:.2f} "
+        f"safe_w={args.safe_anchor_weight:.2f} l2_anchor={args.l2_anchor:.4f} "
+        f"no_exp_s4={args.no_explore_south4} temp={args.temp_explore:.2f}@{args.temp_explore_frac:.2f}",
         flush=True,
     )
 
@@ -2429,6 +2695,7 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
             u4_d,
             lr=lr_j,
             ron_cf_weight=float(args.ron_cf_weight),
+            safe_anchor_weight=float(args.safe_anchor_weight),
             l2_anchor=float(args.l2_anchor),
             max_grad_norm=0.5,
             kernel_ops=train_ops,
@@ -2500,7 +2767,12 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
 
         view = train_pool.views(c)
         chosen_local, hero_gids, b1_h, b2_h, rng_key = actor_runner.step_actions(
-            train_pool, c, view, rng_key, explore=True
+            train_pool,
+            c,
+            view,
+            rng_key,
+            explore=True,
+            no_explore_south4=bool(args.no_explore_south4),
         )
         n_hero_rec, _, _ = _process_train_hero_tick(
             mext=mext,
@@ -2517,6 +2789,7 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
             u4_np=u4_np,
             rng=np_rng,
             belief_mix_frac=float(args.belief_mix_frac),
+            belief_p_riichi=float(args.belief_p_riichi),
             defensive_frac=float(args.defensive_frac),
             defensive_temp=float(args.defensive_temp),
             b2_logit_bias=float(args.b2_logit_bias),
@@ -2566,7 +2839,9 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
                     "l_q_mse": 0.0,
                     "l_v_hlg": 0.0,
                     "l_ron_cf": 0.0,
+                    "l_safe_anchor": 0.0,
                     "fatal_ron_frac": 0.0,
+                    "safe_nc_frac": 0.0,
                     "belief_frac": 0.0,
                     "grad_norm": 0.0,
                 }
@@ -2607,7 +2882,9 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
                     "l_q_mse": aux_acc["l_q_mse"],
                     "l_v_hlg": aux_acc["l_v_hlg"],
                     "l_ron_cf": aux_acc["l_ron_cf"],
+                    "l_safe_anchor": aux_acc["l_safe_anchor"],
                     "fatal_ron_frac": aux_acc["fatal_ron_frac"],
+                    "safe_nc_frac": aux_acc["safe_nc_frac"],
                     "belief_frac": aux_acc["belief_frac"],
                     "grad_norm": aux_acc["grad_norm"],
                     "nonfinite": nf_cnt,
@@ -2624,9 +2901,9 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
                         f"[privq_calib] gen={gen:3d}/{args.gens} dec={total_decisions:,} "
                         f"dec/s={dec_per_sec:,.0f} lr={lr_val:.2e} "
                         f"loss={aux_acc['loss_total']:.4f} ron_cf={aux_acc['l_ron_cf']:.4f} "
-                        f"fat={aux_acc['fatal_ron_frac']:.3f} bel={aux_acc['belief_frac']:.3f} "
-                        f"gn={aux_acc['grad_norm']:.3f} nf={nf_cnt} "
-                        f"srank={l5_srank:.1f} drift={param_drift:.5f}",
+                        f"safe={aux_acc['l_safe_anchor']:.5f} fat={aux_acc['fatal_ron_frac']:.3f} "
+                        f"bel={aux_acc['belief_frac']:.3f} gn={aux_acc['grad_norm']:.3f} "
+                        f"nf={nf_cnt} srank={l5_srank:.1f} drift={param_drift:.5f}",
                         flush=True,
                     )
         finally:
@@ -2660,11 +2937,16 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
             "privq_search_calib": "true",
             "arch": privq_arch,
             "belief_mix_frac": f"{float(args.belief_mix_frac):.4f}",
+            "belief_p_riichi": f"{float(args.belief_p_riichi):.4f}",
             "defensive_frac": f"{float(args.defensive_frac):.4f}",
             "defensive_temp": f"{float(args.defensive_temp):.4f}",
             "b2_logit_bias": f"{float(args.b2_logit_bias):.8f}",
             "ron_cf_weight": f"{float(args.ron_cf_weight):.4f}",
+            "safe_anchor_weight": f"{float(args.safe_anchor_weight):.4f}",
             "l2_anchor": f"{float(args.l2_anchor):.6f}",
+            "no_explore_south4": "true" if bool(args.no_explore_south4) else "false",
+            "temp_explore": f"{float(args.temp_explore):.4f}",
+            "temp_explore_frac": f"{float(args.temp_explore_frac):.4f}",
             "gate_passed": "true" if gate_after["gate_passed"] else "false",
             "gate_passed_soft": "true" if gate_after["gate_passed_soft"] else "false",
             "parent_privq_path": str(args.privq_ckpt),

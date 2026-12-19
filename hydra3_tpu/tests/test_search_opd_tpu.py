@@ -1484,14 +1484,19 @@ def test_r3b_replay_logger_11_search_fields_and_dir_split() -> None:
 
 
 def test_r3b_speed_defaults_and_e1_e3_safe_skip() -> None:
-    """Verify Round-3B speed CLI defaults and E1-E3 safe early Stage-2 skip encoding."""
+    """Verify Wave-5/Round-3B speed CLI defaults and E1-E3 safe early Stage-2 skip encoding."""
     dflt = eval_search_tpu.SearchEvalConfig()
+    assert dflt.cohort_batch == 1024
     assert dflt.k1_worlds == 32 and dflt.k_worlds == 32
     assert dflt.rollout_depth == 8 and dflt.oorasu_rollout_depth == 12
     assert dflt.lw_exact_max == 0
+    assert dflt.dynamic_shortlist_m is True
+    assert dflt.use_split_half_guard is True
     assert abs(dflt.margin_thr - 1.15) < 1.0e-7
-    assert abs(dflt.margin_delta - 0.020) < 1.0e-7
-    assert abs(dflt.dedup_margin_gate - 0.85) < 1.0e-7
+    assert abs(dflt.margin_delta - 0.013) < 1.0e-7
+    assert abs(dflt.dedup_margin_gate - 0.65) < 1.0e-7
+    assert abs(dflt.s1_disagree_z_min - 0.45) < 1.0e-7
+    assert eval_search_tpu._resolve_s2_buckets(2048) == (256, 512, 768, 1024, 1536, 2048)
 
     # Rows 0..2: E1/E2/E3 safe pure discard (lw=30 > 20, wide margin 1.5 > 0.65) -> True!
     # Row 3: E4 (col 6) -> False!
@@ -1518,6 +1523,555 @@ def test_r3b_speed_defaults_and_e1_e3_safe_skip() -> None:
     assert np.array_equal(skip, expected), f"E1-E3 skip got={skip} expected={expected}"
 
 
+def test_w5a_dynamic_shortlist_and_grouped_rollout() -> None:
+    """Verify S2 dynamic shortlist m in {2, 3} and zero-dead-lane grouped rollout_shortlist."""
+    cfg_dyn = eval_search_tpu.SearchEvalConfig(
+        search_mode="design_c_2stage",
+        cand_ckpt="__syn__",
+        privq_ckpt="__syn__",
+        shortlist_m=4,
+        dynamic_shortlist_m=True,
+        guard_min_pi=0.08,
+        k1_worlds=8,
+        k_worlds=4,
+        wave_size=16,
+        allow_self_eq=True,
+    )
+    coord = eval_search_tpu.DesignCSearchCoordinator(
+        cfg_dyn, actor_forward_fn=lambda *_: {"action_logits": np.zeros((1, 32), np.float32)}
+    )
+    # Row 0: lc==2 -> m=2 (no dead 3rd/4th slots).
+    # Row 1: lc==4, p3=0.05 < 0.08, no def/sash -> m=2.
+    # Row 2: lc==4, p3=0.14 >= 0.08, no def/sash -> m=3 (capped at 3, not 4).
+    # Row 3: lc==4, p3=0.05 < 0.08, Oorasu Sashikomi fires on slot 3 -> m=3 with slot 3.
+    # Row 4: lc==4, p3=0.05 < 0.08, def anchor fires on slot 3 (di=0.0 vs max=0.12) -> m=3.
+    lg = np.full((5, MAX_ACTIONS_BK), -30.0, dtype=np.float32)
+    lg[0, :2] = [math.log(0.60), math.log(0.40)]
+    for r_i in (1, 3, 4):
+        lg[r_i, :4] = [math.log(0.70), math.log(0.22), math.log(0.05), math.log(0.03)]
+    lg[2, :4] = [math.log(0.50), math.log(0.30), math.log(0.14), math.log(0.06)]
+    lc = np.array([2, 4, 4, 4, 4], dtype=np.int32)
+    desc = np.zeros((5, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc[:, :, DESC_COL_KIND] = KIND_DISCARD
+    for s_i in range(4):
+        desc[:, s_i, DESC_COL_PRIMARY_FACE] = s_i * 5
+    q0 = np.zeros((5, MAX_ACTIONS_BK), dtype=np.float32)
+    cb = np.zeros((5, MAX_ACTIONS_BK), dtype=np.bool_)
+    rud = np.zeros((5, 34), dtype=np.float32)
+    rud[3, 15] = 0.20  # slot 3 face=15
+    di = np.zeros((5, 34), dtype=np.float32)
+    di[4, 0], di[4, 5], di[4, 10], di[4, 15] = 0.12, 0.08, 0.05, 0.00
+    sl = coord._build_shortlist_mask(
+        lg,
+        q0,
+        lc,
+        cb,
+        desc_arr=desc,
+        deal_in_prob=di,
+        ron_util_delta=rud,
+        is_oorasu=np.array([False, False, False, True, False], dtype=np.bool_),
+        hero_rank=np.array([1, 1, 1, 2, 1], dtype=np.int32),
+    )
+    assert np.array_equal(np.sum(sl, axis=-1), np.array([2, 2, 3, 3, 3])), (
+        f"Unexpected dynamic shortlist counts: {np.sum(sl, axis=-1)}"
+    )
+    assert bool(sl[3, 3]) and int(coord._last_sashikomi_slot[3]) == 3
+    assert bool(sl[4, 3]) and not bool(sl[1, 2]) and bool(sl[2, 2])
+
+    # Fixed --no-dynamic-shortlist-m with shortlist_m=4 still emits 4 slots on lc==4,
+    # and --shortlist-m 2 stays 2.
+    cfg_fix4 = eval_search_tpu.SearchEvalConfig(
+        search_mode="design_c_2stage",
+        cand_ckpt="__syn__",
+        privq_ckpt="__syn__",
+        shortlist_m=4,
+        dynamic_shortlist_m=False,
+        k1_worlds=8,
+        k_worlds=4,
+        wave_size=16,
+        allow_self_eq=True,
+    )
+    coord_fix4 = eval_search_tpu.DesignCSearchCoordinator(
+        cfg_fix4, actor_forward_fn=lambda *_: {"action_logits": np.zeros((1, 32), np.float32)}
+    )
+    sl_fix4 = coord_fix4._build_shortlist_mask(lg, q0, lc, cb, desc_arr=desc)
+    assert np.array_equal(np.sum(sl_fix4, axis=-1), np.array([2, 4, 4, 4, 4]))
+
+    cfg_m2 = eval_search_tpu.SearchEvalConfig(
+        search_mode="design_c_2stage",
+        cand_ckpt="__syn__",
+        privq_ckpt="__syn__",
+        shortlist_m=2,
+        k1_worlds=8,
+        k_worlds=4,
+        wave_size=16,
+        allow_self_eq=True,
+    )
+    coord_m2 = eval_search_tpu.DesignCSearchCoordinator(
+        cfg_m2, actor_forward_fn=lambda *_: {"action_logits": np.zeros((1, 32), np.float32)}
+    )
+    sl_m2 = coord_m2._build_shortlist_mask(lg, q0, lc, cb, desc_arr=desc)
+    assert np.array_equal(np.sum(sl_m2, axis=-1), np.array([2, 2, 2, 2, 2]))
+
+    # Grouped rollout_shortlist: verify zero -1 dead lanes and exact root-order reassembly across
+    # G==0, all-m==2, all-m==3, and interleaved mixed m==2 / m==3 roots.
+    class _FakeSp:
+        def __init__(self, cap: int) -> None:
+            self.batch_size = cap
+            self.seen_cands: list[np.ndarray] = []
+            self._views: list[dict[str, np.ndarray]] = [self._alloc(cap), self._alloc(cap)]
+            self._n_lanes = [0, 0]
+
+        @staticmethod
+        def _alloc(cap: int) -> dict[str, np.ndarray]:
+            return {
+                "tok_pub_u16": np.zeros((cap, 39, 128), dtype=np.uint16),
+                "priv_extra_u16": np.zeros((cap, 39, 16), dtype=np.uint16),
+                "events_u32": np.zeros((cap, 72), dtype=np.uint32),
+                "event_lens": np.zeros((cap,), dtype=np.int32),
+                "desc_bk": np.zeros((cap, 32, 16), dtype=np.int8),
+                "legal_counts": np.ones((cap,), dtype=np.int32),
+                "root_seat": np.zeros((cap,), dtype=np.int32),
+                "actor_seat": np.zeros((cap,), dtype=np.int32),
+                "active": np.zeros((cap,), dtype=np.uint8),
+                "latched": np.zeros((cap,), dtype=np.uint8),
+                "leaf_util": np.zeros((cap,), dtype=np.float32),
+            }
+
+        def load_stage2_wave(
+            self,
+            slot_id: int,
+            sb_list: list[bytes],
+            w_sub: np.ndarray,
+            cands: np.ndarray,
+            **_: Any,
+        ) -> int:
+            del sb_list
+            self.seen_cands.append(np.array(cands, dtype=np.int32, copy=True))
+            gs, m_loc = int(cands.shape[0]), int(cands.shape[1])
+            k_w = int(w_sub.shape[1])
+            n_lanes = gs * m_loc * k_w
+            self._n_lanes[slot_id] = n_lanes
+            sv = self._views[slot_id]
+            sv["active"][:] = 0
+            sv["latched"][:] = 0
+            sv["leaf_util"][:] = 0.0
+            for li in range(gs):
+                for si in range(m_loc):
+                    cid = int(cands[li, si])
+                    for kw in range(k_w):
+                        lane = (li * m_loc + si) * k_w + kw
+                        sv["leaf_util"][lane] = float(cid) + 0.01 * float(kw)
+                        if (kw & 1) == 0:
+                            sv["latched"][lane] = 1
+                        else:
+                            sv["active"][lane] = 1
+            return int(np.sum(sv["active"][:n_lanes]))
+
+        def step_wave(self, slot_id: int, acts: np.ndarray, **_: Any) -> int:
+            del acts
+            sv = self._views[slot_id]
+            n_l = self._n_lanes[slot_id]
+            sv["latched"][:n_l] = 1
+            sv["active"][:n_l] = 0
+            return 0
+
+        def get_slot_views(self, slot_id: int) -> dict[str, np.ndarray]:
+            return self._views[slot_id]
+
+        def encode_open_leaves_priv(self, slot_id: int) -> None:
+            del slot_id
+
+    sp_fake = _FakeSp(cap=32)
+    adapter = eval_search_tpu.NativeBeliefSearchAdapter(
+        mext=None,
+        eval_pool=None,
+        search_pool_cpp=sp_fake,
+        stage2_actor_fn=lambda _p, tok, *_: jnp.zeros((tok.shape[0],), dtype=jnp.int32),
+        stage2_boot_fn=lambda _p, tok, *_: jnp.zeros((tok.shape[0],), dtype=jnp.float32),
+        actor_params={},
+        privq_boot_params={},
+        payoff=np.array([1.0, 0.5, -0.5, -1.0], dtype=np.float32),
+        sharding=None,
+        s2_cap=32,
+        s2_buckets=(16, 32),
+    )
+    k_test = 4
+    n_roots = 5
+    for g_i in range(n_roots):
+        aids = np.arange(32, dtype=np.int32) + 100 * (g_i + 1)
+        adapter._last_worlds[g_i] = (
+            b"sb",
+            np.zeros((k_test, 4, 37), dtype=np.uint8),
+            np.ones((k_test,), dtype=np.uint8),
+            aids,
+        )
+
+    # Edge case 1: G == 0
+    r_empty = adapter.rollout_shortlist(
+        np.zeros((0,), dtype=np.int32), np.zeros((0, 32), dtype=np.bool_), k_test, 2
+    )
+    assert r_empty["u_leaf"].shape == (0, k_test, 32) and len(sp_fake.seen_cands) == 0
+
+    # Edge case 2: Mixed interleaved m = [2, 3, 2, 3, 2]
+    sl_mix = np.zeros((n_roots, 32), dtype=np.bool_)
+    picks_expected = [[0, 2], [0, 1, 4], [1, 3], [0, 2, 5], [0, 6]]
+    for g_i, pks in enumerate(picks_expected):
+        sl_mix[g_i, pks] = True
+    r_mix = adapter.rollout_shortlist(np.arange(n_roots, dtype=np.int32), sl_mix, k_test, 2)
+    widths = sorted({int(c.shape[1]) for c in sp_fake.seen_cands})
+    assert widths == [2, 3], f"Expected separate m=2 and m=3 waves, got widths={widths}"
+    assert all(bool(np.all(c >= 0)) for c in sp_fake.seen_cands), (
+        f"Found dead -1 padding lanes in grouped rollout_shortlist: {sp_fake.seen_cands}"
+    )
+    u_mix = r_mix["u_leaf"]
+    lat_mix = r_mix["leaf_latched"]
+    assert u_mix.shape == (n_roots, k_test, 32) and lat_mix.shape == (n_roots, k_test, 32)
+    for g_i, pks in enumerate(picks_expected):
+        for a_i in range(32):
+            if a_i in pks:
+                expected_u = np.array(
+                    [float(100 * (g_i + 1) + a_i) + 0.01 * kw for kw in range(k_test)],
+                    dtype=np.float32,
+                )
+                assert np.allclose(u_mix[g_i, :, a_i], expected_u, atol=1.0e-5)
+                assert bool(np.all(lat_mix[g_i, :, a_i]))
+            else:
+                assert np.allclose(u_mix[g_i, :, a_i], 0.0)
+                assert not bool(np.any(lat_mix[g_i, :, a_i]))
+
+    # Edge case 3 & 4: All-m==2 and All-m==3 batches
+    sp_fake.seen_cands.clear()
+    sl_all2 = np.zeros((3, 32), dtype=np.bool_)
+    sl_all2[:, [0, 1]] = True
+    adapter.rollout_shortlist(np.arange(3, dtype=np.int32), sl_all2, k_test, 2)
+    assert [int(c.shape[1]) for c in sp_fake.seen_cands] == [2] * len(sp_fake.seen_cands)
+    assert all(bool(np.all(c >= 0)) for c in sp_fake.seen_cands)
+
+    sp_fake.seen_cands.clear()
+    sl_all3 = np.zeros((3, 32), dtype=np.bool_)
+    sl_all3[:, [0, 1, 2]] = True
+    adapter.rollout_shortlist(np.arange(3, dtype=np.int32), sl_all3, k_test, 2)
+    assert [int(c.shape[1]) for c in sp_fake.seen_cands] == [3] * len(sp_fake.seen_cands)
+    assert all(bool(np.all(c >= 0)) for c in sp_fake.seen_cands)
+
+
+def test_w5a_stage0_high_conf_cap_and_cert_bottom_unconditional() -> None:
+    """Verify S3 p1 >= 0.96 cap on Oorasu/Riichi while CertBottom fires unconditionally at 0.99."""
+    logits, lc, desc, tok = _base_turn_batch(7)
+    for r_i in range(7):
+        desc[r_i, :, DESC_COL_PRIMARY_FACE] = np.arange(MAX_ACTIONS_BK, dtype=np.int8) % 34
+
+    # Row 0: Oorasu, p1 ~ 0.988 >= 0.96 -> False
+    logits[0, 0] = 5.5
+    tok[0, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] = 1.0
+    # Row 1: Oorasu, p1 ~ 0.870 < 0.96 -> True
+    logits[1, 0] = 3.0
+    tok[1, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] = 1.0
+    # Row 2: Riichi node, p1 ~ 0.988 >= 0.96 -> False
+    logits[2, 0] = 5.5
+    desc[2, 1, DESC_COL_KIND] = KIND_RIICHI_DISCARD
+    desc[2, 1, DESC_COL_DECLARE_RIICHI] = 1
+    # Row 3: Riichi node, p1 ~ 0.870 < 0.96 -> True
+    logits[3, 0] = 3.0
+    desc[3, 1, DESC_COL_KIND] = KIND_RIICHI_DISCARD
+    desc[3, 1, DESC_COL_DECLARE_RIICHI] = 1
+    # Row 4: Oorasu CertBottom Tsumo at p1 ~ 0.993 >= 0.96 -> True (unconditional!)
+    logits[4, 0] = 6.0
+    desc[4, 0, DESC_COL_KIND] = KIND_TSUMO
+    tok[4, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] = 1.0
+    tok[4, TOK_MATCH_ROW, TOK_MATCH_COL_CERT_BOTTOM] = 1.0
+    # Row 5: Oorasu non-Riichi non-Haitei CertBottom Ron at p1 ~ 0.993 >= 0.96 -> True!
+    logits[5, 0] = 6.0
+    desc[5, 0, DESC_COL_KIND] = KIND_RON
+    tok[5, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] = 1.0
+    tok[5, TOK_MATCH_ROW, TOK_MATCH_COL_STILL_4TH_ENDS] = 1.0
+    # Row 6: Oorasu twin-merged p1_eff = 0.50 + 0.48 = 0.98 >= 0.96 -> False
+    lc[6] = 3
+    logits[6, :3] = [math.log(0.50), math.log(0.48), math.log(0.02)]
+    desc[6, 0, DESC_COL_KIND], desc[6, 0, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 0
+    desc[6, 1, DESC_COL_KIND], desc[6, 1, DESC_COL_PRIMARY_FACE] = KIND_TSUMOGIRI, 0
+    desc[6, 2, DESC_COL_KIND], desc[6, 2, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 9
+    tok[6, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] = 1.0
+
+    got_jax = np.asarray(
+        compute_hard_turn_mask(
+            jnp.asarray(logits), jnp.asarray(lc), jnp.asarray(desc), jnp.asarray(tok), 1.40
+        )
+    )
+    got_np, cb_np, _, _, _, _ = eval_search_tpu._stage0_flags_and_hard_mask_np(
+        logits, lc, desc, tok, margin_thr=1.40
+    )
+    expected = np.array([False, True, False, True, True, True, False], dtype=np.bool_)
+    assert np.array_equal(got_jax, expected), f"JAX got={got_jax} expected={expected}"
+    assert np.array_equal(got_np, expected), f"NumPy got={got_np} expected={expected}"
+    assert bool(cb_np[4, 0]) and bool(cb_np[5, 0])
+
+
+def test_w5a_s1_disagree_z_min_and_p2_guard_exemptions_and_cli() -> None:
+    """Verify S4 s1_disagree_z_min filter, P2 guard_min_pi exemptions, and CLI knob exposure."""
+    # 1. S4: s1_disagree_z_min filters noisy Stage-1 disagreements while keeping razor_close & Oorasu.
+    k1 = 16
+    lg = np.full((4, MAX_ACTIONS_BK), -10.0, dtype=np.float32)
+    lg[0, :3] = [1.0, 0.0, -5.0]  # wide prior margin; noisy s1_disagree (z ~ 0.23 < 0.45)
+    lg[1, :3] = [1.0, 0.0, -5.0]  # wide prior margin; clean s1_disagree (z ~ 7.5 >= 0.45)
+    lg[2, :3] = [0.1, 0.0, -5.0]  # razor_close (s1_u gap 0.0035 < 0.013) -> keep!
+    lg[3, :3] = [0.5, 0.0, -5.0]  # Oorasu with dedup_margin 0.5 < 0.65 -> keep!
+    lc = np.full((4,), 3, dtype=np.int32)
+    desc = np.zeros((4, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc[:, :, DESC_COL_KIND] = KIND_DISCARD
+    for s_i in range(3):
+        desc[:, s_i, DESC_COL_PRIMARY_FACE] = s_i * 4
+
+    q_priv = np.zeros((4, k1, MAX_ACTIONS_BK), dtype=np.float32)
+    q_priv[0, 0::2, 1] = 1.06
+    q_priv[0, 1::2, 1] = -0.94  # mu=0.06, se~0.258 -> z~0.23 < 0.45
+    q_priv[1, :, 1] = 0.06  # mu=0.06, se=sigma_epi=0.008 -> z=7.5 >= 0.45
+    w_u = jnp.full((4, k1), 1.0 / k1, dtype=jnp.float32)
+    q_bar = jnp.einsum("gk,gka->ga", w_u, jnp.asarray(q_priv))
+    is_rii = jnp.zeros((4,), dtype=jnp.bool_)
+    is_oo = jnp.array([False, False, False, True], dtype=jnp.bool_)
+
+    esc_filt = np.asarray(
+        select_stage2_escalation(
+            jnp.asarray(lg),
+            q_bar,
+            jnp.asarray(lc),
+            is_rii,
+            is_oo,
+            tau=0.035,
+            margin_delta=0.013,
+            desc_bk=jnp.asarray(desc),
+            dedup_margin_gate=0.65,
+            s1_disagree_z_min=0.45,
+            q_priv_0=jnp.asarray(q_priv),
+            w_norm=w_u,
+            sigma_epi=0.008,
+        )
+    )
+    assert np.array_equal(esc_filt, np.array([False, True, True, True], dtype=np.bool_)), (
+        f"Expected [False, True, True, True], got {esc_filt}"
+    )
+    esc_explicit_z = np.asarray(
+        select_stage2_escalation(
+            jnp.asarray(lg),
+            q_bar,
+            jnp.asarray(lc),
+            is_rii,
+            is_oo,
+            tau=0.035,
+            margin_delta=0.013,
+            desc_bk=jnp.asarray(desc),
+            dedup_margin_gate=0.65,
+            s1_disagree_z_min=0.45,
+            z_s1=jnp.array([0.20, 0.80, 0.0, 0.0], dtype=jnp.float32),
+        )
+    )
+    assert np.array_equal(esc_explicit_z, np.array([False, True, True, True], dtype=np.bool_))
+    esc_legacy = np.asarray(
+        select_stage2_escalation(
+            jnp.asarray(lg),
+            q_bar,
+            jnp.asarray(lc),
+            is_rii,
+            is_oo,
+            tau=0.035,
+            margin_delta=0.013,
+            desc_bk=jnp.asarray(desc),
+            dedup_margin_gate=0.65,
+            s1_disagree_z_min=0.0,
+        )
+    )
+    assert np.array_equal(esc_legacy, np.array([True, True, True, True], dtype=np.bool_))
+
+    # 2. P2: Strong deal-in drop (>= 0.04) and explicit is_sashikomi exempt from guard_min_pi
+    #    when pi_cand >= 0.01 and z >= guard_z_min; sub-0.01 junk and low-z remain vetoed.
+    k_w = 16
+    w5 = jnp.full((5, k_w), 1.0 / k_w, dtype=jnp.float32)
+    ones5 = jnp.ones((5,), dtype=jnp.float32)
+    lc5 = np.full((5,), 3, dtype=np.int32)
+    desc5 = np.zeros((5, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc5[:, :, DESC_COL_KIND] = KIND_DISCARD
+    for s_i in range(3):
+        desc5[:, s_i, DESC_COL_PRIMARY_FACE] = s_i * 5
+
+    lg5 = np.full((5, MAX_ACTIONS_BK), -30.0, dtype=np.float32)
+    # Row 0: normal low-prior (pi=0.03 < 0.08), no drop, no sash -> VETO
+    lg5[0, :3] = [math.log(0.95), math.log(0.03), math.log(0.02)]
+    # Row 1: strong deal-in drop (0.10 -> 0.02, drop=0.08 >= 0.04), pi=0.03 >= 0.01 -> ALLOW
+    lg5[1, :3] = [math.log(0.95), math.log(0.03), math.log(0.02)]
+    # Row 2: strong deal-in drop, sub-floor junk pi=0.005 < 0.01 -> VETO
+    lg5[2, :3] = [math.log(0.975), math.log(0.005), math.log(0.02)]
+    # Row 3: explicit is_sashikomi on slot 1, pi=0.025 >= 0.01 -> ALLOW
+    lg5[3, :3] = [math.log(0.955), math.log(0.025), math.log(0.02)]
+    # Row 4: split-half disagreeing candidate (tested with use_split_half_guard True vs False)
+    lg5[4, :3] = [math.log(0.55), math.log(0.40), math.log(0.05)]
+
+    q5 = np.zeros((5, k_w, MAX_ACTIONS_BK), dtype=np.float32)
+    q5[0, :, 1] = 0.40
+    q5[1, :, 1] = 0.40
+    q5[2, :, 1] = 0.60
+    q5[3, :, 1] = 0.45
+    q5[4, 0::2, 1] = 0.50
+    q5[4, 1::2, 1] = -0.05
+
+    di5 = np.zeros((5, MAX_ACTIONS_BK), dtype=np.float32)
+    di5[0, :3] = [0.02, 0.02, 0.02]
+    di5[1, :3] = [0.10, 0.02, 0.05]
+    di5[2, :3] = [0.10, 0.02, 0.05]
+    di5[3, :3] = [0.02, 0.02, 0.02]
+    di5[4, :3] = [0.02, 0.02, 0.02]
+
+    sash5 = np.zeros((5, MAX_ACTIONS_BK), dtype=np.bool_)
+    sash5[3, 1] = True
+
+    tgt_sh_on = compute_purified_search_target(
+        jnp.asarray(lg5),
+        jnp.asarray(lc5),
+        jnp.asarray(q5),
+        w5,
+        ones5,
+        ones5,
+        eq_logits=jnp.asarray(lg5),
+        desc_bk=jnp.asarray(desc5),
+        dealin_probs_bk=jnp.asarray(di5),
+        is_sashikomi=jnp.asarray(sash5),
+        tau_opd=0.035,
+        beta_eq=0.01,
+        c_q=0.90,
+        welch_z0=0.85,
+        sigma_epi=0.006,
+        enable_safety_guard=True,
+        use_split_half_guard=True,
+        guard_z_min=1.50,
+        guard_min_pi=0.08,
+    )
+    assert np.array_equal(np.asarray(tgt_sh_on.best_idx), np.array([0, 1, 0, 1, 0])), (
+        f"Unexpected best_idx with split-half ON: {np.asarray(tgt_sh_on.best_idx)}"
+    )
+    assert np.array_equal(
+        np.asarray(tgt_sh_on.override_mask), np.array([False, True, False, True, False])
+    )
+
+    tgt_sh_off = compute_purified_search_target(
+        jnp.asarray(lg5),
+        jnp.asarray(lc5),
+        jnp.asarray(q5),
+        w5,
+        ones5,
+        ones5,
+        eq_logits=jnp.asarray(lg5),
+        desc_bk=jnp.asarray(desc5),
+        dealin_probs_bk=jnp.asarray(di5),
+        is_sashikomi=jnp.asarray(sash5),
+        tau_opd=0.035,
+        beta_eq=0.01,
+        c_q=0.90,
+        welch_z0=0.85,
+        sigma_epi=0.006,
+        enable_safety_guard=True,
+        use_split_half_guard=False,
+        guard_z_min=1.50,
+        guard_min_pi=0.08,
+    )
+    assert int(tgt_sh_off.best_idx[4]) == 1 and bool(tgt_sh_off.override_mask[4]), (
+        "Disabling use_split_half_guard must unlock row 4"
+    )
+
+    # Exempted Sashikomi candidate with z < guard_z_min must still be vetoed (isolating ok_z).
+    lg_lz = np.full((1, MAX_ACTIONS_BK), -30.0, dtype=np.float32)
+    lg_lz[0, :3] = [math.log(0.80), math.log(0.04), math.log(0.16)]
+    q_lz = np.zeros((1, k_w, MAX_ACTIONS_BK), dtype=np.float32)
+    q_lz[0, :, 1] = 0.25
+    tgt_low_z = compute_purified_search_target(
+        jnp.asarray(lg_lz),
+        jnp.asarray(lc5[3:4]),
+        jnp.asarray(q_lz),
+        w5[3:4],
+        ones5[3:4],
+        ones5[3:4],
+        eq_logits=jnp.asarray(lg_lz),
+        desc_bk=jnp.asarray(desc5[3:4]),
+        is_sashikomi=jnp.asarray(sash5[3:4]),
+        tau_opd=0.035,
+        beta_eq=0.01,
+        c_q=0.90,
+        welch_z0=0.85,
+        sigma_epi=0.20,  # z = 0.25 / 0.20 = 1.25 < guard_z_min=1.50
+        enable_safety_guard=True,
+        guard_z_min=1.50,
+        guard_min_pi=0.08,
+    )
+    assert int(tgt_low_z.best_idx[0]) == 0 and not bool(tgt_low_z.override_mask[0])
+    tgt_low_z_ok = compute_purified_search_target(
+        jnp.asarray(lg_lz),
+        jnp.asarray(lc5[3:4]),
+        jnp.asarray(q_lz),
+        w5[3:4],
+        ones5[3:4],
+        ones5[3:4],
+        eq_logits=jnp.asarray(lg_lz),
+        desc_bk=jnp.asarray(desc5[3:4]),
+        is_sashikomi=jnp.asarray(sash5[3:4]),
+        tau_opd=0.035,
+        beta_eq=0.01,
+        c_q=0.90,
+        welch_z0=0.85,
+        sigma_epi=0.20,
+        enable_safety_guard=True,
+        guard_z_min=1.00,
+        guard_min_pi=0.08,
+    )
+    assert int(tgt_low_z_ok.best_idx[0]) == 1 and bool(tgt_low_z_ok.override_mask[0])
+
+    # 3. Verify all S2-S4 & P2 CLI knobs parse cleanly in eval_search_tpu.build_arg_parser().
+    parsed = eval_search_tpu.build_arg_parser().parse_args(
+        [
+            "--cand-ckpt",
+            "__syn__",
+            "--privq-ckpt",
+            "__syn__",
+            "--opp-type",
+            "mortal0308",
+            "--no-dynamic-shortlist-m",
+            "--no-use-split-half-guard",
+            "--s1-disagree-z-min",
+            "0.55",
+            "--welch-z0",
+            "0.60",
+            "--sigma-epi-s2",
+            "0.004",
+            "--guard-z-min",
+            "1.20",
+            "--guard-min-pi",
+            "0.05",
+            "--guard-blueprint-veto-pi",
+            "0.90",
+            "--guard-blueprint-veto-z",
+            "1.90",
+            "--oorasu-tau",
+            "0.025",
+            "--margin-delta",
+            "0.015",
+            "--dedup-margin-gate",
+            "0.70",
+        ]
+    )
+    scfg = eval_search_tpu.SearchEvalConfig.from_namespace(parsed)
+    assert scfg.dynamic_shortlist_m is False
+    assert scfg.use_split_half_guard is False
+    assert abs(scfg.s1_disagree_z_min - 0.55) < 1.0e-7
+    assert abs(scfg.welch_z0 - 0.60) < 1.0e-7
+    assert abs(scfg.sigma_epi_s2 - 0.004) < 1.0e-7
+    assert abs(scfg.guard_z_min - 1.20) < 1.0e-7
+    assert abs(scfg.guard_min_pi - 0.05) < 1.0e-7
+    assert abs(scfg.guard_blueprint_veto_pi - 0.90) < 1.0e-7
+    assert abs(scfg.guard_blueprint_veto_z - 1.90) < 1.0e-7
+    assert abs(scfg.resolved_oorasu_tau() - 0.025) < 1.0e-7
+    assert abs(scfg.margin_delta - 0.015) < 1.0e-7
+    assert abs(scfg.dedup_margin_gate - 0.70) < 1.0e-7
+
+
 def main() -> int:
     tests = [
         test_hard_turn_mask_public_invariance_and_triggers,
@@ -1534,6 +2088,9 @@ def main() -> int:
         test_r3b_twin_logaddexp_mass_conservation_and_prior_pinning,
         test_r3b_replay_logger_11_search_fields_and_dir_split,
         test_r3b_speed_defaults_and_e1_e3_safe_skip,
+        test_w5a_dynamic_shortlist_and_grouped_rollout,
+        test_w5a_stage0_high_conf_cap_and_cert_bottom_unconditional,
+        test_w5a_s1_disagree_z_min_and_p2_guard_exemptions_and_cli,
         test_actor_minibatch_loss_opd_hook_parity_and_1ply_trainer,
     ]
     for fn in tests:
