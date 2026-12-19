@@ -1151,7 +1151,7 @@ def evaluate_search_tpu(
     ext_kw = {
         f.name: getattr(cfg, f.name)
         for f in fields(ExtEvalConfig)
-        if hasattr(cfg, f.name) and f.name not in ("opp_type", "json_out")
+        if hasattr(cfg, f.name) and f.name not in ("opp_type", "json_out", "profile_xprof_dir")
     }
     ext_cfg = ExtEvalConfig(opp_type=cfg.ext_opp_type(), json_out="", **ext_kw)
     dev = jax.devices()[0]
