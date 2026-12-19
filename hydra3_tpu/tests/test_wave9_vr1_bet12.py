@@ -228,7 +228,7 @@ def test_2_tiny_end_to_end_wave9_and_cli() -> None:
 
     last_m: dict[str, float] = {}
     cstar_hist: list[list[float]] = []
-    for gen in range(1, 4):
+    for gen in range(1, 5):
         state, m = trainer.run_generation(state, pool, gen=gen, league_opp=opp)
         last_m = m
         assert m["nonfinite"] == 0.0, f"Gen {gen} nonfinite!"
@@ -354,6 +354,7 @@ def test_2_tiny_end_to_end_wave9_and_cli() -> None:
             "--wave9-vr-pack",
             "--privq-factorization-a",
             "--fork-stop-at-kyoku",
+            "--vgrp-for-forks",
             "--schedule-mode",
             "powerlaw",
         ]

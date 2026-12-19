@@ -19,12 +19,13 @@ from .safetensors_io import ParamsDict, muon_slice_map
 
 
 class OptState(NamedTuple):
-    """Combined optimizer state for Region-A MuonV72 and Region-B Cautious-AdamW."""
+    """Combined optimizer state for Region-A MuonV72/Pion and Region-B Clean/Cautious-AdamW."""
 
     step: jax.Array  # scalar int32
     muon_m: ParamsDict  # FP32 momentum buffers for Region-A keys
-    adam_m: ParamsDict  # FP32 first moment buffers for Region-B keys
-    adam_v: ParamsDict  # FP32 second moment buffers for Region-B keys
+    adam_m: ParamsDict  # FP32 first moment buffers for Region-B (or full-AdamW) keys
+    adam_v: ParamsDict  # FP32 second moment buffers for Region-B (or full-AdamW) keys
+    hyperball_r: ParamsDict | None = None  # Per-Region-A-key snapshotted Soft-Hyperball slice radii
 
 
 class OptMetrics(NamedTuple):
@@ -55,12 +56,58 @@ def param_allows_wd(key: str) -> bool:
     return leaf not in ("dw1_b", "dw2_b", "gru_bx", "gru_bh", "b1_bias", "alpha_sb1", "alpha_sb2")
 
 
-def init_opt_state(params: ParamsDict, cfg: V72ModelConfig, *, use_muon: bool = True) -> OptState:
+def region_a_slice_counts(cfg: V72ModelConfig, *, opt_mode: str = "muon") -> dict[str, int]:
+    """Return per-Region-A-key slice counts matching exact Pion(2,3)/Pion(3,2) or MuonV72 slicing."""
+    slices = muon_slice_map(cfg)
+    if str(opt_mode).strip().lower() != "pion":
+        return slices
+    H = cfg.heads
+    out: dict[str, int] = {}
+    for k, n_sl in slices.items():
+        if k.endswith(".w_qgkv"):
+            out[k] = 4 * H
+        elif k.endswith(".w_o"):
+            out[k] = H
+        else:
+            out[k] = n_sl
+    return out
+
+
+def init_opt_state(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    *,
+    use_muon: bool = True,
+    enable_hyperball: bool = False,
+    opt_mode: str = "muon",
+    pion_warmup_adam: bool = False,
+) -> OptState:
     slices = muon_slice_map(cfg) if use_muon else {}
     muon_m = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items() if k in slices}
-    adam_m = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items() if k not in slices}
-    adam_v = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items() if k not in slices}
-    return OptState(step=jnp.int32(0), muon_m=muon_m, adam_m=adam_m, adam_v=adam_v)
+    all_adam = (not use_muon) or bool(pion_warmup_adam)
+    adam_m = {
+        k: jnp.zeros_like(v, dtype=jnp.float32)
+        for k, v in params.items()
+        if (all_adam or (k not in slices))
+    }
+    adam_v = {
+        k: jnp.zeros_like(v, dtype=jnp.float32)
+        for k, v in params.items()
+        if (all_adam or (k not in slices))
+    }
+    hyperball_r: ParamsDict | None = None
+    if use_muon and enable_hyperball:
+        sl_counts = region_a_slice_counts(cfg, opt_mode=opt_mode)
+        hyperball_r = {
+            k: jnp.zeros((n_sl,), dtype=jnp.float32) for k, n_sl in sl_counts.items() if k in params
+        }
+    return OptState(
+        step=jnp.int32(0),
+        muon_m=muon_m,
+        adam_m=adam_m,
+        adam_v=adam_v,
+        hyperball_r=hyperball_r,
+    )
 
 
 def resolve_opt_mode(rl_cfg: V72RlConfig) -> str:
@@ -154,17 +201,24 @@ def _muon_step_slices_batch(
     enable_hyperball: bool = False,
     hyperball_lr_scale: float = 1.0,
     is_simbav2_row_unit: bool = False,
-) -> tuple[jax.Array, jax.Array]:
+    R_batch: jax.Array
+    | None = None,  # [S] f32 snapshotted Soft-Hyperball radii (0 => capture once)
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Batched vmapped MuonV72 / Pion High-Pass NS (+ optional Soft-Hyperball) over S slices of shape (m, n)."""
     del (
         hyperball_lr_scale
     )  # P0-04: unified CUDA Soft-Hyperball step scale = 1.0 (no 0.2*sqrt(n) skew)
-    _, m, n = W_batch.shape
+    S, m, n = W_batch.shape
     tall = m > n
     eff_rms_scale = float(rms_scale) * math.sqrt(float(max(m, n)))
     kappa = 1.01 if (ns_mode == "pion" or ns_iters >= 5) else 1.0
+    R_in = (
+        R_batch.astype(jnp.float32) if R_batch is not None else jnp.zeros((S,), dtype=jnp.float32)
+    )
 
-    def _one_slice(W: jax.Array, G: jax.Array, M: jax.Array) -> tuple[jax.Array, jax.Array]:
+    def _one_slice(
+        W: jax.Array, G: jax.Array, M: jax.Array, R_stored: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         # EMA-weighted Nesterov momentum (opt_muon_v72.cu:144-146)
         M_new = beta1 * M + (1.0 - beta1) * G
         x0_raw = beta1 * M_new + (1.0 - beta1) * G
@@ -196,23 +250,28 @@ def _muon_step_slices_batch(
                 pion_ks=pion_ks,
             )
         if enable_hyperball and (not is_simbav2_row_unit):
-            # P0-04 Soft-Hyperball (floor = 1.0, unified CUDA step scale = 1.0, wd = 0.0):
-            # Preserves 100% of rank >= 1 signals while keeping Pion's ~300x pure-noise rejection.
-            R = jnp.sqrt(jnp.maximum(jnp.sum(W * W), 1.0e-12))
+            # v7.2.1 Soft-Hyperball (floor = 1.0, wd = 0.0, snapshotted non-drifting R_l):
+            # Capture R_l ONCE on the first active Hyperball step (never Gen 0 when delayed)
+            # and reuse R_stored verbatim on every subsequent step so FP32 rounding never drifts.
+            cur_r = jnp.sqrt(jnp.maximum(jnp.sum(W * W), 1.0e-12))
+            R = jnp.where(R_stored > 0.0, R_stored, cur_r)
             u_frob = jnp.sqrt(jnp.maximum(jnp.sum(X5 * X5), 0.0))
             u_hat = jnp.where(has_grad & (u_frob > 1.0e-12), X5 / jnp.maximum(u_frob, 1.0), 0.0)
             W_tilde = W - (lr_muon * R) * u_hat
             wt_norm = jnp.sqrt(jnp.maximum(jnp.sum(W_tilde * W_tilde), 1.0e-12))
             W_upd = jnp.where(has_grad, W_tilde * (R / wt_norm), W)
+            R_new = jnp.where(skip_nf, R_stored, R)
         elif enable_hyperball and is_simbav2_row_unit:
             # Row-wise tangent projection on SimBaV2 unit-sphere rows (Muown, exact / ||W[r]||^2)
-            # unified with Soft-Hyperball floor = 1.0 and step scale = 1.0 (zero WD).
+            # unified with Soft-Hyperball floor = 1.0, snapshotted R_l, and zero WD.
             w_row_sq = jnp.maximum(jnp.sum(W * W, axis=-1, keepdims=True), 1.0e-12)
             x_tan = X5 - (jnp.sum(X5 * W, axis=-1, keepdims=True) / w_row_sq) * W
-            R = jnp.sqrt(jnp.maximum(jnp.sum(W * W), 1.0e-12))
+            cur_r = jnp.sqrt(jnp.maximum(jnp.sum(W * W), 1.0e-12))
+            R = jnp.where(R_stored > 0.0, R_stored, cur_r)
             u_frob = jnp.sqrt(jnp.maximum(jnp.sum(x_tan * x_tan), 0.0))
             u_hat = jnp.where(has_grad & (u_frob > 1.0e-12), x_tan / jnp.maximum(u_frob, 1.0), 0.0)
             W_upd = jnp.where(has_grad, W - (lr_muon * R) * u_hat, W)
+            R_new = jnp.where(skip_nf, R_stored, R)
         else:
             u = jnp.where(has_grad, X5 * eff_rms_scale, 0.0)
             if (not is_simbav2_row_unit) and (muon_wd > 0.0):
@@ -221,12 +280,14 @@ def _muon_step_slices_batch(
             else:
                 wd_term = 0.0
             W_upd = W - lr_muon * u - wd_term
+            R_new = R_stored
         return (
             jnp.where(skip_nf, W, W_upd),
             jnp.where(skip_nf, M, M_new),
+            R_new,
         )
 
-    return jax.vmap(_one_slice)(W_batch, G_batch, M_batch)
+    return jax.vmap(_one_slice)(W_batch, G_batch, M_batch, R_in)
 
 
 _ADAMW_PACK_MAX_ELEMS: int = 4096
@@ -314,6 +375,7 @@ def _cautious_adamw_packed(
     skip_nf: jax.Array | None = None,
     cautious_mask: bool = False,
     cautious_wd: bool = False,
+    key_lr_mults: dict[str, float] | None = None,
 ) -> tuple[ParamsDict, ParamsDict, ParamsDict]:
     """Pack tiny (<4096-elem) AdamW tensors into ONE 128-lane 2D buffer `[G, 128]` (100% bit-exact!).
 
@@ -324,12 +386,16 @@ def _cautious_adamw_packed(
     if not keys:
         return {}, {}, {}
 
+    has_lr_mult = bool(
+        key_lr_mults and any(abs(float(key_lr_mults.get(k, 1.0)) - 1.0) > 1.0e-7 for k in keys)
+    )
     w_parts: list[jax.Array] = []
     g_parts: list[jax.Array] = []
     m_parts: list[jax.Array] = []
     v_parts: list[jax.Array] = []
     grp_valid_parts: list[np.ndarray] = []
     wd_mask_parts: list[np.ndarray] = []
+    lr_mult_parts: list[np.ndarray] = []
     meta: list[tuple[str, int, int, tuple[int, ...], jnp.dtype]] = []
     offset = 0
 
@@ -358,6 +424,10 @@ def _cautious_adamw_packed(
         wm = np.full((n_pad,), allow_wd, dtype=np.bool_)
         if pad > 0:
             wm[n:] = False
+        if has_lr_mult and key_lr_mults is not None:
+            lr_mult_parts.append(
+                np.full((n_pad,), float(key_lr_mults.get(k, 1.0)), dtype=np.float32)
+            )
         w_parts.append(wf)
         g_parts.append(gf)
         m_parts.append(mf)
@@ -386,15 +456,20 @@ def _cautious_adamw_packed(
     else:
         U = U_raw
 
+    lr_eff: jax.Array = (
+        lr * jnp.asarray(np.concatenate(lr_mult_parts, axis=0), dtype=jnp.float32).reshape(-1, 128)
+        if has_lr_mult
+        else lr
+    )
     if wd > 0.0:
         wd_mask = jnp.asarray(np.concatenate(wd_mask_parts, axis=0), dtype=jnp.bool_).reshape(
             -1, 128
         )
         wd_active = (wd_mask & ((U * W) > 0.0)) if cautious_wd else wd_mask
-        wd_term = jnp.where(wd_active, lr * wd * W, 0.0)
+        wd_term = jnp.where(wd_active, lr_eff * wd * W, 0.0)
     else:
         wd_term = 0.0
-    W_new = W - lr * U - wd_term
+    W_new = W - lr_eff * U - wd_term
 
     if skip_nf is not None:
         W_out = jnp.where(skip_nf, W, W_new).reshape(-1)
@@ -430,6 +505,7 @@ def _cautious_adamw_update(
     skip_nf: jax.Array | None = None,
     cautious_mask: bool = False,
     cautious_wd: bool = False,
+    key_lr_mults: dict[str, float] | None = None,
 ) -> tuple[ParamsDict, ParamsDict, ParamsDict]:
     """Hybrid bit-exact AdamW: native per-leaf on large (>=4096) matrices, packed on tiny (<4096) leaves.
 
@@ -449,12 +525,14 @@ def _cautious_adamw_update(
     upd_v: ParamsDict = {}
     for k in large_keys:
         wd_k = wd if param_allows_wd(k) else 0.0
+        m_k = float(key_lr_mults.get(k, 1.0)) if key_lr_mults is not None else 1.0
+        lr_k = lr * jnp.float32(m_k) if abs(m_k - 1.0) > 1.0e-7 else lr
         w_o, m_o, v_o = _cautious_adamw_tensor(
             params[k],
             grads[k],
             adam_m[k],
             adam_v[k],
-            lr=lr,
+            lr=lr_k,
             wd=wd_k,
             beta1=beta1,
             beta2=beta2,
@@ -486,6 +564,7 @@ def _cautious_adamw_update(
             skip_nf=skip_nf,
             cautious_mask=cautious_mask,
             cautious_wd=cautious_wd,
+            key_lr_mults=key_lr_mults,
         )
         upd_p.update(sp)
         upd_m.update(sm)
@@ -512,8 +591,13 @@ def optimizer_step(
     region_b_wd: float,
     rl_cfg: V72RlConfig,
     muon_wd: float | None = None,
+    gen: int | None = None,
+    pion_active_override: bool | None = None,
+    hb_active_override: bool | None = None,
+    region_a_lr_mult: jax.Array | float | None = None,
+    reset_muon_m: jax.Array | bool | None = None,
 ) -> tuple[ParamsDict, OptState, OptMetrics]:
-    """Execute one complete Hydra3 v7.2 optimizer step (Global Clip -> MuonV72 -> SimBaV2 L2 -> Cautious-AdamW)."""
+    """Execute one complete Hydra3 v7.2.1 optimizer step (Global Clip -> Pion/MuonV72/AdamW -> SimBaV2 L2)."""
     slices_map = muon_slice_map(cfg)
 
     # 1. Exact global L2 norm + nonfinite scan across Region A + B
@@ -552,6 +636,7 @@ def optimizer_step(
     new_muon_m: ParamsDict = {}
     new_adam_m: ParamsDict = {}
     new_adam_v: ParamsDict = {}
+    new_hyperball_r: ParamsDict | None = opt_state.hyperball_r
 
     step_cand = opt_state.step + jnp.int32(1)
     step_new = jnp.where(has_nf, opt_state.step, step_cand)
@@ -560,9 +645,71 @@ def optimizer_step(
     bc2_inv = 1.0 / (1.0 - (rl_cfg.adam_beta2**t_f))
 
     eff_mode = resolve_opt_mode(rl_cfg)
-    use_cautious_mask = bool(getattr(rl_cfg, "cautious_adam_mask", False))
-    use_cautious_wd = bool(getattr(rl_cfg, "cautious_wd", False))
+    stage_start = int(getattr(rl_cfg, "stage_start_gen", 0))
+    eff_gen = (
+        (max(1, int(gen) - stage_start) if stage_start > 0 else int(gen))
+        if gen is not None
+        else None
+    )
+    pion_start = int(getattr(rl_cfg, "pion_start_gen", 0))
+    hb_start = int(getattr(rl_cfg, "hyperball_start_gen", 0))
+
     if eff_mode == "adamw":
+        use_adamw_phase = True
+        in_pion_warmup = False
+    elif pion_active_override is not None:
+        use_adamw_phase = not bool(pion_active_override)
+        in_pion_warmup = use_adamw_phase and (eff_mode == "pion")
+    elif eff_mode == "pion" and pion_start > 0 and eff_gen is not None:
+        use_adamw_phase = eff_gen <= pion_start
+        in_pion_warmup = use_adamw_phase
+    else:
+        use_adamw_phase = False
+        in_pion_warmup = False
+
+    if use_adamw_phase:
+        hb_active = False
+    elif hb_active_override is not None:
+        hb_active = bool(hb_active_override)
+    elif bool(rl_cfg.enable_hyperball):
+        hb_active = True if (hb_start <= 0 or eff_gen is None) else (eff_gen > hb_start)
+    else:
+        hb_active = False
+
+    if reset_muon_m is not None:
+        eff_reset_muon_m: jax.Array | None = jnp.asarray(reset_muon_m, dtype=jnp.bool_)
+    elif (
+        (not use_adamw_phase)
+        and eff_mode == "pion"
+        and pion_start > 0
+        and eff_gen is not None
+        and eff_gen == (pion_start + 1)
+    ):
+        eff_reset_muon_m = jnp.bool_(True)
+    else:
+        eff_reset_muon_m = None
+
+    if region_a_lr_mult is not None:
+        eff_ra_ramp: jax.Array = jnp.asarray(region_a_lr_mult, dtype=jnp.float32)
+    elif (not use_adamw_phase) and eff_mode == "pion" and pion_start > 0 and eff_gen is not None:
+        eff_ra_ramp = jnp.float32(min(1.0, float(eff_gen - pion_start) / 20.0))
+    else:
+        eff_ra_ramp = jnp.float32(1.0)
+
+    dw_lr_mult = float(getattr(rl_cfg, "event_gru_dw_lr_mult", 1.0))
+    dw_lr_mults: dict[str, float] | None = (
+        {"event_gru.dw1_w": dw_lr_mult, "event_gru.dw2_w": dw_lr_mult}
+        if abs(dw_lr_mult - 1.0) > 1.0e-7
+        else None
+    )
+
+    # During pion_start_gen AdamW warmup, enforce Clean decoupled AdamW (cautious=False).
+    use_cautious_mask = (
+        False if in_pion_warmup else bool(getattr(rl_cfg, "cautious_adam_mask", False))
+    )
+    use_cautious_wd = False if in_pion_warmup else bool(getattr(rl_cfg, "cautious_wd", False))
+
+    if use_adamw_phase:
         # Full-network Clean AdamW across BOTH Region A and Region B (zero norm/bias WD, NaN-safe)
         all_keys = list(params.keys())
         missing_adam = [
@@ -570,8 +717,9 @@ def optimizer_step(
         ]
         if missing_adam:
             raise ValueError(
-                "optimizer_step with opt_mode='adamw' / use_muon=False requires OptState initialized with "
-                f"use_muon=False (missing {len(missing_adam)} keys in adam_m/adam_v, e.g. {missing_adam[:3]})"
+                "optimizer_step in AdamW / pion_start_gen warmup phase requires OptState initialized "
+                "with use_muon=False or pion_warmup_adam=True "
+                f"(missing {len(missing_adam)} keys in adam_m/adam_v, e.g. {missing_adam[:3]})"
             )
         all_p, all_m, all_v = _cautious_adamw_update(
             params,
@@ -589,6 +737,7 @@ def optimizer_step(
             skip_nf=has_nf,
             cautious_mask=use_cautious_mask,
             cautious_wd=use_cautious_wd,
+            key_lr_mults=dw_lr_mults,
         )
         new_params.update(all_p)
         new_adam_m.update(all_m)
@@ -605,11 +754,19 @@ def optimizer_step(
                 )
     else:
         # 2. Region A — Stacked vmapped Pion High-Pass NS (Per-Head Pion(2,3) + Whole-Matrix Pion(3,2))
-        #    or Polar Express-5 MuonV72 (+ optional Hyperball).
+        #    or Polar Express-5 MuonV72 (+ optional Soft-Hyperball with snapshotted R_l).
         is_pion = eff_mode == "pion"
         H = cfg.heads
         d_head = cfg.head_dim
-        lr_muon = lr * jnp.float32(rl_cfg.muon_lr_ratio)
+        eff_ra_ratio = (
+            float(getattr(rl_cfg, "hyperball_muon_lr_ratio", rl_cfg.muon_lr_ratio))
+            if hb_active
+            else float(rl_cfg.muon_lr_ratio)
+        )
+        lr_muon = lr * jnp.float32(eff_ra_ratio) * eff_ra_ramp
+        eff_muon_wd = (
+            0.0 if hb_active else (float(rl_cfg.muon_wd) if muon_wd is None else float(muon_wd))
+        )
         # Group key: (m, n, ns_mode, kp, ks, col_sliced, is_simbav2)
         groups: dict[tuple[int, int, str, int, int, bool, bool], list[tuple[str, int]]] = {}
         for k, n_sl in slices_map.items():
@@ -632,8 +789,9 @@ def optimizer_step(
                 g_key = (rows // n_sl, cols, "polar_express", 0, 0, False, is_sb)
                 groups.setdefault(g_key, []).append((k, n_sl))
 
+        hb_r_out: ParamsDict | None = {} if hb_active else None
         for (m, n, ns_m, kp, ks, col_sl, is_sb), entries in groups.items():
-            w_list, g_list, m_list = [], [], []
+            w_list, g_list, m_list, r_list = [], [], [], []
             counts: list[tuple[str, int, tuple[int, int]]] = []
             for k, n_sl in entries:
                 orig_shape = params[k].shape
@@ -645,12 +803,23 @@ def optimizer_step(
                     w_list.append(params[k].reshape(n_sl, m, n))
                     g_list.append(clipped_grads[k].reshape(n_sl, m, n))
                     m_list.append(opt_state.muon_m[k].reshape(n_sl, m, n))
+                if hb_active:
+                    if (
+                        opt_state.hyperball_r is not None
+                        and k in opt_state.hyperball_r
+                        and opt_state.hyperball_r[k].shape == (n_sl,)
+                    ):
+                        r_list.append(opt_state.hyperball_r[k].astype(jnp.float32))
+                    else:
+                        r_list.append(jnp.zeros((n_sl,), dtype=jnp.float32))
                 counts.append((k, n_sl, orig_shape))
             W_b = jnp.concatenate(w_list, axis=0)
             G_b = jnp.concatenate(g_list, axis=0)
             M_b = jnp.concatenate(m_list, axis=0)
-            eff_muon_wd = float(rl_cfg.muon_wd) if muon_wd is None else float(muon_wd)
-            W_out, M_out = _muon_step_slices_batch(
+            if eff_reset_muon_m is not None:
+                M_b = jnp.where(eff_reset_muon_m, jnp.float32(0.0), M_b)
+            R_b = jnp.concatenate(r_list, axis=0) if hb_active else None
+            W_out, M_out, R_out = _muon_step_slices_batch(
                 W_b,
                 G_b,
                 M_b,
@@ -665,8 +834,9 @@ def optimizer_step(
                 ns_mode=ns_m,
                 pion_kp=kp,
                 pion_ks=ks,
-                enable_hyperball=rl_cfg.enable_hyperball,
+                enable_hyperball=hb_active,
                 is_simbav2_row_unit=is_sb,
+                R_batch=R_b,
             )
             offset = 0
             for k, n_sl, orig_shape in counts:
@@ -678,7 +848,11 @@ def optimizer_step(
                 else:
                     new_params[k] = w_sl.reshape(orig_shape)
                     new_muon_m[k] = m_sl.reshape(orig_shape)
+                if hb_r_out is not None:
+                    hb_r_out[k] = R_out[offset : offset + n_sl]
                 offset += n_sl
+        if hb_r_out is not None:
+            new_hyperball_r = hb_r_out
 
         # 3. SimBaV2 per-row unit-sphere L2 projection on critic.w_sb1 and critic.w_sb2
         for sb_key in ("critic.w_sb1", "critic.w_sb2"):
@@ -707,12 +881,47 @@ def optimizer_step(
             skip_nf=has_nf,
             cautious_mask=use_cautious_mask,
             cautious_wd=use_cautious_wd,
+            key_lr_mults=dw_lr_mults,
         )
         new_params.update(rb_p)
         new_adam_m.update(rb_m)
         new_adam_v.update(rb_v)
+        # Preserve any Region-A adam_m/adam_v buffers (from pion_start_gen warmup) for PyTree invariance.
+        for k in opt_state.adam_m:
+            if k not in new_adam_m:
+                new_adam_m[k] = opt_state.adam_m[k]
+                new_adam_v[k] = opt_state.adam_v[k]
 
-    new_opt = OptState(step=step_new, muon_m=new_muon_m, adam_m=new_adam_m, adam_v=new_adam_v)
+    # 5. SwiGLU-safe NaP (Normalize-and-Project): actor scorer.w_out L2 cap + soft RMSNorm gamma decay
+    w_cap_base = float(getattr(rl_cfg, "nap_w_out_cap", 0.0))
+    if (w_cap_base > 0.0) and (not cfg.is_priv_qcritic) and ("scorer.w_out" in new_params):
+        r_cap = jnp.float32(w_cap_base * math.sqrt(float(cfg.width) / 384.0))
+        w_new = new_params["scorer.w_out"]
+        w_norm = jnp.sqrt(jnp.sum(w_new * w_new) + jnp.float32(1.0e-12))
+        w_capped = jnp.where(w_norm > r_cap, w_new * (r_cap / w_norm), w_new)
+        new_params["scorer.w_out"] = jnp.where(has_nf, params["scorer.w_out"], w_capped)
+
+    g_dec = float(getattr(rl_cfg, "nap_gamma_decay", 0.0))
+    g_thr = float(getattr(rl_cfg, "nap_gamma_drift_thr", 0.03))
+    if g_dec > 0.0:
+        a_f = jnp.float32(g_dec)
+        one_m_a = jnp.float32(1.0 - g_dec)
+        thr_f = jnp.float32(g_thr)
+        for k in list(new_params.keys()):
+            leaf = k.rsplit(".", 1)[-1]
+            if leaf == "gamma" or leaf.startswith("gamma_"):
+                g_cur = new_params[k]
+                drift = jnp.sqrt(jnp.mean((g_cur - jnp.float32(1.0)) ** 2))
+                g_soft = jnp.where(drift > thr_f, one_m_a * g_cur + a_f, g_cur)
+                new_params[k] = jnp.where(has_nf, params[k], g_soft)
+
+    new_opt = OptState(
+        step=step_new,
+        muon_m=new_muon_m,
+        adam_m=new_adam_m,
+        adam_v=new_adam_v,
+        hyperball_r=new_hyperball_r,
+    )
     metrics = OptMetrics(
         grad_norm_total=gn_total,
         grad_norm_region_a=jnp.sqrt(jnp.maximum(sum_sq_a, 0.0)),
@@ -722,10 +931,46 @@ def optimizer_step(
     return new_params, new_opt, metrics
 
 
-def update_ema(ema_params: ParamsDict, master_params: ParamsDict, beta: float) -> ParamsDict:
+def edm2_sigma_rel_to_gamma(sigma_rel: float) -> float:
+    """Solve EDM2 power-EMA exponent gamma > 0 from relative width sigma_rel (arXiv:2312.02696).
+
+    Solves sigma_rel^2 = (gamma + 1) / ((gamma + 2)^2 * (gamma + 3)) via 64-iteration bisection
+    on [0.0, 1e6]. The RHS decreases strictly from 1/12 at gamma = 0 toward 0.
+    """
+    s = float(sigma_rel)
+    if s <= 0.0:
+        raise ValueError(f"sigma_rel must be > 0.0, got {sigma_rel!r}")
+    target = s * s
+    if s >= math.sqrt(1.0 / 12.0) or target >= (1.0 / 12.0):
+        return 0.0
+    lo = 0.0
+    hi = 1.0e6
+    for _ in range(64):
+        mid = 0.5 * (lo + hi)
+        val = (mid + 1.0) / (((mid + 2.0) ** 2) * (mid + 3.0))
+        if val > target:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def edm2_power_ema_beta(step: int, gamma: float) -> float:
+    """Return EDM2 power-function EMA decay beta_t = (1 - 1/t)^(gamma + 1) (arXiv:2312.02696)."""
+    t = max(1, int(step))
+    if t <= 1:
+        return 0.0
+    return float((1.0 - 1.0 / float(t)) ** (float(gamma) + 1.0))
+
+
+def update_ema(
+    ema_params: ParamsDict,
+    master_params: ParamsDict,
+    beta: float | jax.Array,
+) -> ParamsDict:
     """Exact FP32 EMA update: theta_ema <- beta * theta_ema + (1 - beta) * theta_master."""
-    b = jnp.float32(beta)
-    one_m = jnp.float32(1.0 - beta)
+    b = jnp.asarray(beta, dtype=jnp.float32)
+    one_m = jnp.float32(1.0) - b
     return jax.tree.map(lambda e, m: b * e + one_m * m, ema_params, master_params)
 
 
@@ -741,6 +986,7 @@ def scheduled_lr(
     *,
     schedule_mode: str = "cosine",
     power: float = 0.5,
+    wsd_stable_frac: float = 0.82,
 ) -> float:
     if warmup > 0 and step <= warmup:
         return base_lr * (float(step) / float(warmup))
@@ -752,9 +998,10 @@ def scheduled_lr(
         ratio = (float(g0) / float(max(int(step), g0))) ** float(power)
         return max(base_lr * mr, base_lr * ratio)
     if schedule_mode == "wsd":
-        # Warmup-Stable-Decay (arXiv:2602.06797): hold peak LR through 82%, then decay to min_ratio.
+        # Stage-relative Warmup-Stable-Decay (P2-08, arXiv:2602.06797): hold peak LR through wsd_stable_frac.
         eff_span = max(1, int(total) - int(warmup))
-        decay_start = int(warmup) + round(0.82 * float(eff_span))
+        sf = min(1.0, max(0.0, float(wsd_stable_frac)))
+        decay_start = int(warmup) + round(sf * float(eff_span))
         if int(step) <= decay_start:
             return base_lr
         decay_len = max(1, int(total) - decay_start)
@@ -800,11 +1047,17 @@ def scheduled_kl_unif(
 
 
 def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool | int]:
-    """Exact 1-indexed generation schedule including Commit-E independent critic warmup clock."""
+    """Exact 1-indexed stage-relative generation schedule (P2-08 WSD + Commit-E critic warmup + anneals)."""
+    stage_start = int(getattr(rl_cfg, "stage_start_gen", 0))
+    stage_target = int(getattr(rl_cfg, "stage_target_gens", 0))
+    eff_gen = max(1, int(gen) - stage_start) if stage_start > 0 else int(gen)
+    eff_total = stage_target if stage_target > 0 else max(1, int(rl_cfg.gens) - stage_start)
+    wsd_sf = float(getattr(rl_cfg, "wsd_stable_frac", 0.82))
+
     g_cw = rl_cfg.critic_warmup_gens
-    critic_only = gen <= g_cw
-    rl_gen = max(1, gen - g_cw)
-    g_rl = max(1, rl_cfg.gens - g_cw)
+    critic_only = eff_gen <= g_cw
+    rl_gen = max(1, eff_gen - g_cw)
+    g_rl = max(1, eff_total - g_cw)
     sched_mode = rl_cfg.schedule_mode
 
     actor_lr = scheduled_lr(
@@ -815,6 +1068,7 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         g_rl,
         schedule_mode=sched_mode,
         power=rl_cfg.lr_power,
+        wsd_stable_frac=wsd_sf,
     )
 
     # Commit-E independent critic warmup clock + continuous VRPO v2 two-timescale critic LR
@@ -831,16 +1085,17 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         critic_base_sched = scheduled_lr(
             rl_cfg.critic_lr,
             rl_cfg.lr_min_ratio,
-            gen,
+            eff_gen,
             w_crit,
-            rl_cfg.gens,
+            eff_total,
             schedule_mode=sched_mode,
             power=rl_cfg.lr_power,
+            wsd_stable_frac=wsd_sf,
         )
         if (
             rl_cfg.critic_lr_exp > 0.0
             and abs(float(rl_cfg.critic_lr_exp) - 1.0) > 1.0e-4
-            and gen > w_crit
+            and eff_gen > w_crit
             and rl_cfg.critic_lr > 0.0
         ):
             critic_ratio = min(1.0, max(1.0e-6, critic_base_sched / rl_cfg.critic_lr))
@@ -855,7 +1110,7 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         eff_clip_lo = float(rl_cfg.clip_lo)
         eff_clip_hi = float(rl_cfg.clip_hi)
 
-    # Entropy scale (cosine) & kl_unif (cosine or Ataraxos §2.4 power-law)
+    # Entropy scale (cosine), kl_unif (cosine or power-law), and optional kl_ema cosine anneal
     tau_e = min(1.0, float(max(0, rl_gen - 1)) / float(max(1, g_rl - 1)))
     cos_e = 0.5 * (1.0 + math.cos(math.pi * tau_e))
     if rl_cfg.ent_scale_end < 0.0:
@@ -873,6 +1128,34 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         power=rl_cfg.kl_unif_power,
     )
 
+    kl_ema_end = float(getattr(rl_cfg, "kl_ema_end", -1.0))
+    if kl_ema_end >= 0.0:
+        kl_ema_cur = max(0.0, kl_ema_end + (float(rl_cfg.kl_ema_beta) - kl_ema_end) * cos_e)
+    else:
+        kl_ema_cur = max(0.0, float(rl_cfg.kl_ema_beta))
+
+    # VC-PPO Decoupled-GAE inter-kyoku lambda linear anneal (clamped <= gae_lambda so c_inter <= 1)
+    lam_intra = float(rl_cfg.gae_lambda)
+    lam_inter_s = min(lam_intra, float(getattr(rl_cfg, "gae_lam_inter_start", lam_intra)))
+    lam_inter_e = min(lam_intra, float(getattr(rl_cfg, "gae_lam_inter_end", lam_intra)))
+    anneal_li = int(getattr(rl_cfg, "gae_lam_inter_anneal_gens", 320))
+    if abs(lam_inter_s - lam_inter_e) <= 1.0e-7 or anneal_li <= 0:
+        gae_lam_inter = lam_inter_e
+    else:
+        frac_li = min(1.0, float(max(0, eff_gen - 1)) / float(max(1, anneal_li - 1)))
+        gae_lam_inter = lam_inter_s + frac_li * (lam_inter_e - lam_inter_s)
+
+    # Pion warmup handoff & delayed Soft-Hyperball phase flags
+    eff_mode = resolve_opt_mode(rl_cfg)
+    pion_start = int(getattr(rl_cfg, "pion_start_gen", 0))
+    hb_start = int(getattr(rl_cfg, "hyperball_start_gen", 0))
+    pion_active = (eff_mode == "pion") and (eff_gen > pion_start)
+    if eff_mode == "pion" and pion_start > 0 and eff_gen > pion_start:
+        pion_ramp = min(1.0, float(eff_gen - pion_start) / 20.0)
+    else:
+        pion_ramp = 1.0
+    hb_active = bool(rl_cfg.enable_hyperball) and (eff_gen > hb_start)
+
     # alpha_q linear ramp
     if critic_only:
         alpha_q = 0.0
@@ -888,10 +1171,16 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
     return {
         "critic_only": critic_only,
         "rl_gen": rl_gen,
+        "stage_gen": eff_gen,
         "actor_lr": actor_lr,
         "critic_lr": critic_lr,
         "ent_scale": ent_scale,
         "kl_unif": kl_unif,
+        "kl_ema_beta": kl_ema_cur,
+        "gae_lam_inter": gae_lam_inter,
+        "pion_active": pion_active,
+        "pion_ramp": pion_ramp,
+        "hb_active": hb_active,
         "alpha_q": alpha_q,
         "eff_privq_ema": eff_privq_ema,
         "clip_lo": eff_clip_lo,

@@ -256,12 +256,15 @@ class V72RlConfig:
     cautious_adam_mask: bool = False
     cautious_wd: bool | None = None
     skip_actor_value_head: bool = True
+    pion_start_gen: int = 0  # >0 => Clean AdamW warmup for gens 1..pion_start_gen, then Pion
     enable_hyperball: bool = False
+    hyperball_start_gen: int = 0  # >0 => snapshot target R_l once after hyperball_start_gen
+    hyperball_muon_lr_ratio: float = 4.2  # Region-A Pion LR ratio when Soft-Hyperball is active
     hyperball_lr_scale: float = 0.2
     actor_lr: float = 1.0e-4
     critic_lr: float = 1.0e-4
     critic_lr_exp: float = (
-        0.0  # 0.0 => legacy schedule; 0.5 => VRPO v2 two-timescale (actor_ratio^0.5)
+        1.0  # 1.0 => matched critic decay (v7.2.1); 0.5 => legacy two-timescale (actor_ratio^0.5)
     )
     lr_min_ratio: float = 0.25
     lr_warmup_gens: int = 40
@@ -269,7 +272,7 @@ class V72RlConfig:
     critic_warmup_lr: float = 0.0
     muon_lr_ratio: float = 3.0
     muon_wd: float = 0.01
-    critic_muon_wd: float = -1.0  # <0 => inherit muon_wd; >=0 => PrivQ Region-A WD
+    critic_muon_wd: float = 0.03  # <0 => inherit muon_wd; >=0 => PrivQ Region-A WD
     muon_beta1: float = 0.95
     muon_ns_iters: int = 5
     muon_rms_scale: float = 0.2
@@ -277,17 +280,21 @@ class V72RlConfig:
     adam_beta1: float = 0.9
     adam_beta2: float = 0.95
     adam_eps: float = 1.0e-8
+    event_gru_dw_lr_mult: float = 5.0  # Fan-in-matched Region-B AdamW LR mult on dw1_w/dw2_w
     actor_anchor_wd: float = 0.0  # Pure Zero-RL anchor decay (--from-scratch => 0.0)
     region_b_wd: float = 0.01  # Decoupled Actor Region-B / full-AdamW WD (--adam-wd)
     critic_wd: float = 0.03
     max_grad_norm: float = 0.5
+    nap_w_out_cap: float = 0.0  # >0 => SwiGLU-safe NaP 1-sided L2 ball cap on actor scorer.w_out
+    nap_gamma_decay: float = 0.0  # >0 => soft RMSNorm gamma_* decay toward 1.0 past drift thr
+    nap_gamma_drift_thr: float = 0.03  # RMS drift threshold before NaP gamma decay triggers
 
     # PPO / Coupled-Clipping DR / VRPO
-    ppo_epochs: int = 2
+    ppo_epochs: int = 1
     critic_epochs: int = (
         0  # 0 => match ppo_epochs; >0 => independent critic epoch count (CUDA parity)
     )
-    num_minibatches: int = 2
+    num_minibatches: int = 1
     rollout_accum_gens: int = 1
     actor_accum_gens: int = 1  # >1 => accumulate exact 1-step on-policy actor grads across K gens
     clip_lo: float = 0.20
@@ -300,7 +307,8 @@ class V72RlConfig:
     alpha_q_start: float = 0.0
     alpha_q_end: float = 1.0
     alpha_q_warmup_gens: int = 40
-    kl_ema_beta: float = 0.04
+    kl_ema_beta: float = 0.005
+    kl_ema_end: float = -1.0  # >= 0.0 => cosine-anneal kl_ema_beta -> kl_ema_end over stage gens
     kl_ema_forward: bool = True  # Forward-KL EMAgnet (arXiv:2606.23995); False => legacy Reverse-KL
     kl_bc_beta: float = 0.0  # Pure Zero-RL
     kl_old_beta: float = 0.0
@@ -312,15 +320,22 @@ class V72RlConfig:
     # Opt-in win-masked Forward-KL KL(U || pi) per category (disc, riichi, meld, other);
     # bounded non-vanishing gradient (pi_a - 1/K) revives collapsed meld/dama actions (P2-NEW-01).
     kl_unif_fwd_cat_weights: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    # Conditional log-space binary Tenpai-Dama-vs-Riichi FKL (exact 0.0 grad on junk folds/wins)
+    kl_riichi_dama_beta: float = 0.0
+    p_dama_target: float = 0.25
 
     # GAE / Q-Boosting / CRN Wall-Luck LOO / Stationary Kyoku-End V_GRP
     gamma: float = 1.0
     gae_lambda: float = 0.95
+    gae_lam_inter_start: float = 0.98
+    gae_lam_inter_end: float = 0.98
+    gae_lam_inter_anneal_gens: int = 320
     use_q_boost: bool = True
     score_shaping_weight: float = 0.0
     open_win_bonus: float = (
         0.0  # Per-kyoku bonus for open (fuuro) agari (0.0 => off, zero overhead)
     )
+    dama_win_bonus: float = 0.0  # Per-kyoku bonus for closed non-riichi (dama) agari
     riichi_penalty: float = (
         0.0  # Zero-sum actor-only penalty per Riichi decl (0.0 => off; Dama-Sniper exploiter)
     )
@@ -341,6 +356,7 @@ class V72RlConfig:
     # Auxiliary & PrivQCritic loss weights
     b1_weight: float = 0.10
     b2_weight: float = 0.05
+    b2_pos_weight: float = 4.0  # Positive-class BCE weight for sparse b2_wait/b2_danger targets
     rank4_weight: float = 0.25
     hlgauss_weight: float = 0.15
     q_rk4_weight: float = 0.25
@@ -356,10 +372,12 @@ class V72RlConfig:
     eval_ema_beta: float = 0.0  # >0.0 (e.g. 0.996) => decoupled slow eval/checkpoint EMA
     privq_ema_beta: float = 0.95
     ref_reset_every: int = 0
+    enable_edm2_ema: bool = False  # EDM2 dual power-function EMA profiles (arXiv:2312.02696)
+    edm2_sigmas: tuple[float, float] = (0.05, 0.10)
 
     # Post-Round-2.5 Production Features (Replay, Frozen League, CRN Forks, G1-TV)
     critic_replay_gens: int = 0  # 0 = off; 4..8 = on-HBM shuffled critic replay ring
-    critic_replay_passes: int = 0  # 0 = off; 3 = replay passes per gen
+    critic_replay_passes: int = 1  # Active iff critic_replay_gens > 0 (v7.2.1 1/1 critic)
     frozen_league_frac: float = (
         0.0  # 0.0 = pure self-play; 0.25 = 1/4 frozen opponent seat (Commit-A)
     )
@@ -370,9 +388,24 @@ class V72RlConfig:
         64  # Gens between drain-gated PFSP cohort opponent slot draws (drains at term_done)
     )
     league_pfsp_mode: str = "adaptive"  # "adaptive" (EB-shrunk PL120 hard-first) or "static"
+    league_mixed_table_frac: float = 0.50
+    league_pfsp_prior_n: float = 50.0
+    league_pfsp_eff_n_cap: float = 600.0
+    league_pfsp_t_pl: float = 5.5
+    league_pfsp_power: float = 3.0
+    league_pfsp_c_ucb: float = 0.25
+    league_pfsp_lam_shor_start: float = 0.80
+    league_pfsp_lam_shor_end: float = 0.55
+    league_min_anchor_weight: float = 0.04
+    league_min_dynamic_weight: float = 0.02
+    league_deficit_draw_prob: float = 0.50
     fork_max_count: int = 0  # 0 = off; 256 = rollout-wide cross-kyoku CRN paired forks (Commit-B+E)
     fork_horizon: int = 16  # Continuation steps per fork branch
     fork_waves: int = 8  # Number of rollout waves across horizon to sample fork roots
+    fork_start_gen: int = 0
+    fork_ramp_gens: int = 0
+    fork_min_critic_ev: float = 0.0
+    fork_ban_rii_dama: bool = True
     tv_critic_slots: int = 0  # 0 = off; 4 = G1-TV pending snapshots/lane (1 unif + 3 priority)
     tv_critic_cap: int = 16384  # Verified terminal ring capacity in host RAM
     tv_batch_size: int = 2048  # Fixed TV microbatch size, strictly decoupled from pack_steps!
@@ -401,6 +434,9 @@ class V72RlConfig:
     fork_asi_cand_cap: int = 1024
     fork_asi_unif_frac: float = 0.25
     schedule_mode: str = "cosine"  # "cosine", "powerlaw", or "wsd"
+    stage_start_gen: int = 0  # Stage-relative WSD clock start gen (P2-08)
+    stage_target_gens: int = 0  # Stage-relative WSD duration (0 => fall back to gens)
+    wsd_stable_frac: float = 0.82  # Fraction of post-warmup WSD stage held at peak LR
     lr_power: float = 0.5
     kl_unif_power: float = 0.3
     adv_spread_filter_q: float = (

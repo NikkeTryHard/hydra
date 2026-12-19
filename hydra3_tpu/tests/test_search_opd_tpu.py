@@ -7,6 +7,7 @@ Run strictly on CPU so the local RTX 5070 GPU is never touched:
 from __future__ import annotations
 
 # ruff: noqa: E402
+import math
 import os
 import sys
 from pathlib import Path
@@ -44,19 +45,29 @@ from hydra3_tpu.safetensors_io import init_model_params
 from hydra3_tpu.search_opd_tpu import (
     DESC_COL_DECLARE_RIICHI,
     DESC_COL_KIND,
+    DESC_COL_PRIMARY_FACE,
+    KIND_ANKAN,
     KIND_CHI,
     KIND_DISCARD,
     KIND_PASS,
     KIND_RIICHI_DISCARD,
+    KIND_RON,
     KIND_TSUMO,
+    KIND_TSUMOGIRI,
     MAX_ACTIONS_BK,
+    TOK_HERO_SEAT_ROW,
     TOK_MATCH_COL_CERT_BOTTOM,
+    TOK_MATCH_COL_IS_HAITEI,
+    TOK_MATCH_COL_LIVE_WALL_LT4,
     TOK_MATCH_COL_OORASU,
     TOK_MATCH_COL_OPP_RIICHI_ANY,
+    TOK_MATCH_COL_STILL_4TH_ENDS,
     TOK_MATCH_ROW,
+    TOK_SEAT_COL_RIICHI,
     compute_ess_bayes_weights,
     compute_hard_turn_mask,
     compute_purified_search_target,
+    extract_public_turn_flags,
     make_stage1_privq_broadcast_fn,
     opd_override_calibration_slope,
     opd_skew_kl_loss,
@@ -205,7 +216,13 @@ def test_theorem_g4_jensen_gap_nonneg_and_strict_on_disagreement() -> None:
     w_norm, ess_r, v_frac = compute_ess_bayes_weights(jnp.asarray(ll), jnp.asarray(valid))
 
     tgt = compute_purified_search_target(
-        jnp.asarray(logits), jnp.asarray(lc), jnp.asarray(q_priv), w_norm, ess_r, v_frac
+        jnp.asarray(logits),
+        jnp.asarray(lc),
+        jnp.asarray(q_priv),
+        w_norm,
+        ess_r,
+        v_frac,
+        eq_logits=jnp.asarray(logits),
     )
     dj = np.asarray(tgt.delta_jensen)
     assert np.all(np.isfinite(dj)) and float(np.min(dj)) >= -1.0e-6
@@ -218,13 +235,15 @@ def test_theorem_g4_jensen_gap_nonneg_and_strict_on_disagreement() -> None:
     q2[1, : k_w // 2, 0], q2[1, : k_w // 2, 1] = 1.0, -1.0
     q2[1, k_w // 2 :, 0], q2[1, k_w // 2 :, 1] = -1.0, 1.0
     w_unif = jnp.full((2, k_w), 1.0 / k_w, dtype=jnp.float32)
+    z_lg2 = jnp.zeros((2, MAX_ACTIONS_BK), dtype=jnp.float32)
     t2 = compute_purified_search_target(
-        jnp.zeros((2, MAX_ACTIONS_BK), dtype=jnp.float32),
+        z_lg2,
         jnp.array([4, 4], dtype=jnp.int32),
         jnp.asarray(q2),
         w_unif,
         jnp.ones((2,), dtype=jnp.float32),
         jnp.ones((2,), dtype=jnp.float32),
+        eq_logits=z_lg2,
         tau_opd=0.10,
         beta_eq=0.02,
     )
@@ -275,6 +294,7 @@ def test_completed_q_positive_support_and_cert_bottom_mask() -> None:
         jnp.ones((g_sz,), dtype=jnp.float32),
         shortlist_mask=jnp.asarray(shortlist),
         u_leaf=jnp.asarray(u_leaf),
+        eq_logits=jnp.asarray(logits),
         cert_bottom_mask=jnp.asarray(cert_bot),
     )
     sig = np.asarray(tgt.sigma_star)
@@ -446,12 +466,16 @@ def test_stage1_privq_broadcast_exact_parity_and_eval_cli() -> None:
             "__synthetic__",
             "--privq-ckpt",
             "__synthetic__",
+            "--eq-ckpt",
+            "__synthetic__",
             "--opp-type",
             "hydra711",
             "--games",
             "16",
             "--seed",
             "91000",
+            "--k1-worlds",
+            "4",
             "--k-worlds",
             "4",
             "--wave-size",
@@ -459,13 +483,17 @@ def test_stage1_privq_broadcast_exact_parity_and_eval_cli() -> None:
             "--rollout-depth",
             "6",
             "--tau",
-            "0.03",
+            "0.07",
             "--beta-mag",
-            "0.002",
+            "0.02",
         ]
     )
     scfg = eval_search_tpu.SearchEvalConfig.from_namespace(parsed)
     assert scfg.ext_opp_type() == "v71"
+    assert abs(scfg.resolved_oorasu_tau() - 0.07) < 1.0e-7
+    assert abs(scfg.c_q - 0.90) < 1.0e-7
+    assert abs(scfg.stage2_rollout_blend - 0.80) < 1.0e-7
+    assert not scfg.allow_stage1_override
 
     class _MockSearchPool:
         def sample_worlds(
@@ -497,9 +525,16 @@ def test_stage1_privq_broadcast_exact_parity_and_eval_cli() -> None:
     def _mock_actor(tok_in: np.ndarray, *_: Any) -> dict[str, np.ndarray]:
         b = int(tok_in.shape[0])
         lg = np.zeros((b, MAX_ACTIONS_BK), dtype=np.float32)
-        lg[:, 0] = 3.0  # row 0 easy; row 1 close margin; row 2 Oorasu + CertBottom on slot 2
+        lg[:, 0] = 3.0  # row 0 easy; row 1 close margin; row 2 Oorasu + CertBottom top-1 on slot 2
         lg[1, 0], lg[1, 1] = 0.4, 0.2
+        lg[2, 2] = 5.0
         return {"action_logits": lg}
+
+    def _mock_eq(tok_in: Any, *_: Any) -> np.ndarray:
+        b = int(tok_in.shape[0])
+        lg = np.zeros((b, MAX_ACTIONS_BK), dtype=np.float32)
+        lg[:, 0] = 1.5
+        return lg
 
     tok_e = np.zeros((3, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.float32)
     tok_e[2, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] = 1.0
@@ -512,6 +547,7 @@ def test_stage1_privq_broadcast_exact_parity_and_eval_cli() -> None:
     coord = eval_search_tpu.DesignCSearchCoordinator(
         scfg,
         actor_forward_fn=_mock_actor,
+        eq_forward_fn=_mock_eq,
         stage1_privq_fn=bcast_fn,
         privq_params=inf_params,
         search_pool=_MockSearchPool(),
@@ -776,6 +812,413 @@ def test_actor_minibatch_loss_opd_hook_parity_and_1ply_trainer() -> None:
         trainer_h.close()
 
 
+def test_s0c_eq_logits_fail_fast_and_stage1_ban() -> None:
+    """Verify G0..G3 eq_logits=None fail-fast and raw Stage-1 standalone override ban."""
+    lg = jnp.zeros((2, MAX_ACTIONS_BK), dtype=jnp.float32)
+    lc = jnp.array([4, 4], dtype=jnp.int32)
+    q0 = jnp.zeros((2, 8, MAX_ACTIONS_BK), dtype=jnp.float32)
+    w = jnp.full((2, 8), 1.0 / 8.0, dtype=jnp.float32)
+    ones = jnp.ones((2,), dtype=jnp.float32)
+
+    # beta_eq > 0 with eq_logits=None must fail-fast by default!
+    try:
+        compute_purified_search_target(lg, lc, q0, w, ones, ones, beta_eq=0.02, eq_logits=None)
+        raise AssertionError("Expected ValueError when beta_eq > 0 and eq_logits is None")
+    except ValueError:
+        pass
+
+    # Explicit opt-in via allow_self_eq=True or beta_eq=0.0 succeeds cleanly.
+    t_zero = compute_purified_search_target(lg, lc, q0, w, ones, ones, beta_eq=0.0, eq_logits=None)
+    t_self = compute_purified_search_target(
+        lg, lc, q0, w, ones, ones, beta_eq=0.02, eq_logits=None, allow_self_eq=True
+    )
+    assert bool(jnp.all(jnp.isfinite(t_zero.sigma_star)))
+    assert bool(jnp.all(jnp.isfinite(t_self.sigma_star)))
+
+    # Raw Stage-1 standalone mode must fail-fast unless allow_stage1_override=True.
+    bad_s1 = eval_search_tpu.SearchEvalConfig(
+        search_mode="stage1_privq",
+        cand_ckpt="__syn__",
+        privq_ckpt="__syn__",
+        allow_stage1_override=False,
+    )
+    try:
+        bad_s1.validate()
+        raise AssertionError("Expected ValueError for stage1_privq without allow_stage1_override")
+    except ValueError:
+        pass
+
+    # Coordinator with beta_mag > 0 and no eq_forward_fn must fail-fast unless allow_self_eq=True.
+    cfg_no_eq = eval_search_tpu.SearchEvalConfig(
+        search_mode="design_c_2stage",
+        cand_ckpt="__syn__",
+        privq_ckpt="__syn__",
+        k1_worlds=8,
+        k_worlds=4,
+        wave_size=16,
+        beta_mag=0.02,
+        allow_self_eq=False,
+    )
+    try:
+        eval_search_tpu.DesignCSearchCoordinator(
+            cfg_no_eq, actor_forward_fn=lambda *_: {"action_logits": np.zeros((1, 32), np.float32)}
+        )
+        raise AssertionError("Expected ValueError when beta_mag > 0 without eq_forward_fn")
+    except ValueError:
+        pass
+
+
+def test_s0c_twin_mass_merge_shortlist_dedup_and_sashikomi() -> None:
+    """Verify RC-4 twin mass merge (Replay #01 fix), shortlist dedup, and Oorasu Sashikomi slot."""
+    # Replay #01 scenario: safe 1m split 44.7% (DISCARD) + 40.9% (TSUMOGIRI) vs live 6s 14.4%.
+    p_d1, p_t1, p_6s = 0.447, 0.409, 0.144
+    lg = np.full((1, MAX_ACTIONS_BK), -30.0, dtype=np.float32)
+    lg[0, 0] = math.log(p_d1)
+    lg[0, 1] = math.log(p_t1)
+    lg[0, 2] = math.log(p_6s)
+    desc = np.zeros((1, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc[0, 0, DESC_COL_KIND], desc[0, 0, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 0
+    desc[0, 1, DESC_COL_KIND], desc[0, 1, DESC_COL_PRIMARY_FACE] = KIND_TSUMOGIRI, 0
+    desc[0, 2, DESC_COL_KIND], desc[0, 2, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 23
+    lc = np.array([3], dtype=np.int32)
+
+    # Mild Q edge for 6s (+0.10) would beat unmerged 44.7% (-ln(2) handicap), but NOT merged 85.6%!
+    k_w = 16
+    q0 = np.zeros((1, k_w, MAX_ACTIONS_BK), dtype=np.float32)
+    q0[0, :, 2] = 0.10
+    w = jnp.full((1, k_w), 1.0 / k_w, dtype=jnp.float32)
+    ones = jnp.ones((1,), dtype=jnp.float32)
+
+    tgt = compute_purified_search_target(
+        jnp.asarray(lg),
+        jnp.asarray(lc),
+        jnp.asarray(q0),
+        w,
+        ones,
+        ones,
+        eq_logits=jnp.asarray(lg),
+        desc_bk=jnp.asarray(desc),
+        tau_opd=0.07,
+        beta_eq=0.02,
+        c_q=0.45,
+        welch_z0=0.0,
+    )
+    sig = np.asarray(tgt.sigma_star[0])
+    assert int(tgt.best_idx[0]) == 0, (
+        f"Merged 85.6% twin 1m must stay #1, got {int(tgt.best_idx[0])}"
+    )
+    assert not bool(tgt.override_mask[0])
+    assert abs(float(np.sum(sig[:3])) - 1.0) < 1.0e-5
+    assert float(sig[0] + sig[1]) > float(sig[2])
+
+    # Verify exact zero-bias sigma* == pi at Q == 0 with twin merge.
+    tgt_zero = compute_purified_search_target(
+        jnp.asarray(lg),
+        jnp.asarray(lc),
+        jnp.zeros_like(jnp.asarray(q0)),
+        w,
+        ones,
+        ones,
+        eq_logits=jnp.asarray(lg),
+        desc_bk=jnp.asarray(desc),
+        tau_opd=0.07,
+        beta_eq=0.02,
+        welch_z0=0.0,
+    )
+    assert np.allclose(np.asarray(tgt_zero.sigma_star[0, :3]), [p_d1, p_t1, p_6s], atol=1.0e-5)
+
+    # Shortlist deduplication + Oorasu Sashikomi slot test:
+    # 5 legal actions: slots 0 & 1 are twins of face 0; slot 2 face 5; slot 3 face 10 (Sashikomi!);
+    # slot 4 face 15. With m=3, slot 1 (dup twin) must NEVER be selected, and slot 3 MUST be picked!
+    cfg = eval_search_tpu.SearchEvalConfig(
+        search_mode="design_c_2stage",
+        cand_ckpt="__syn__",
+        privq_ckpt="__syn__",
+        shortlist_m=3,
+        k1_worlds=8,
+        k_worlds=4,
+        wave_size=16,
+        allow_self_eq=True,
+    )
+    coord = eval_search_tpu.DesignCSearchCoordinator(
+        cfg, actor_forward_fn=lambda *_: {"action_logits": np.zeros((1, 32), np.float32)}
+    )
+    lg_sl = np.full((1, MAX_ACTIONS_BK), -10.0, dtype=np.float32)
+    lg_sl[0, :5] = [2.0, 1.9, 1.0, -1.0, 0.5]
+    q_sl = np.zeros((1, MAX_ACTIONS_BK), dtype=np.float32)
+    desc_sl = np.zeros((1, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc_sl[0, 0, DESC_COL_KIND], desc_sl[0, 0, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 0
+    desc_sl[0, 1, DESC_COL_KIND], desc_sl[0, 1, DESC_COL_PRIMARY_FACE] = KIND_TSUMOGIRI, 0
+    desc_sl[0, 2, DESC_COL_KIND], desc_sl[0, 2, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 5
+    desc_sl[0, 3, DESC_COL_KIND], desc_sl[0, 3, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 10
+    desc_sl[0, 4, DESC_COL_KIND], desc_sl[0, 4, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 15
+    rud = np.zeros((1, 34), dtype=np.float32)
+    rud[0, 10] = 0.22  # positive Sashikomi utility delta on face 10 (slot 3)!
+    sl_m = coord._build_shortlist_mask(
+        lg_sl,
+        q_sl,
+        np.array([5], dtype=np.int32),
+        np.zeros((1, MAX_ACTIONS_BK), dtype=np.bool_),
+        desc_arr=desc_sl,
+        ron_util_delta=rud,
+        is_oorasu=np.array([True], dtype=np.bool_),
+    )
+    assert bool(sl_m[0, 0]) and not bool(sl_m[0, 1]), "Duplicate twin slot 1 must be deduplicated"
+    assert bool(sl_m[0, 3]), (
+        "Oorasu Sashikomi candidate slot 3 (ron_util_delta > 0) must be included"
+    )
+    assert int(np.sum(sl_m[0])) == 3
+
+
+def test_s0c_epistemic_floor_and_4way_safety_guard() -> None:
+    """Verify RC-2 se_eff epistemic floor, 4-way safety guard, and split-half sign agreement."""
+    k_w = 16
+    w = jnp.full((5, k_w), 1.0 / k_w, dtype=jnp.float32)
+    ones = jnp.ones((5,), dtype=jnp.float32)
+    lc = np.full((5,), 3, dtype=np.int32)
+    lg = np.full((5, MAX_ACTIONS_BK), -20.0, dtype=np.float32)
+    desc = np.zeros((5, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc[:, :, DESC_COL_KIND] = KIND_DISCARD
+    desc[:, 0, DESC_COL_PRIMARY_FACE] = 0
+    desc[:, 1, DESC_COL_PRIMARY_FACE] = 5
+    desc[:, 2, DESC_COL_PRIMARY_FACE] = 10
+
+    # Row 0: tiny mu=0.015 with 0 sampling variance -> epistemic floor sigma_epi=0.015 caps z=1.0 < 2.0 -> VETO!
+    lg[0, :3] = [0.2, 0.0, -5.0]
+    # Row 1: low prior candidate pi(1) ~ 0.05 < 0.12 even with huge Q -> VETO!
+    lg[1, :3] = [2.9, 0.0, -5.0]
+    # Row 2: Ankan candidate with pi(1) ~ 0.22 (< 0.30 Ankan floor) -> VETO!
+    lg[2, :3] = [1.26, 0.0, -5.0]
+    desc[2, 1, DESC_COL_KIND] = KIND_ANKAN
+    # Row 3: split-half sign disagreement (even worlds: +0.50, odd worlds: -0.05) -> VETO!
+    lg[3, :3] = [0.2, 0.0, -5.0]
+    # Row 4: clean strong override (pi(1) ~ 0.35 >= 0.08, both halves +0.45, z >> 2.5) -> ALLOW!
+    lg[4, :3] = [0.6, 0.0, -5.0]
+
+    q0 = np.zeros((5, k_w, MAX_ACTIONS_BK), dtype=np.float32)
+    q0[0, :, 1] = 0.015
+    q0[1, :, 1] = 0.80
+    q0[2, :, 1] = 0.60
+    q0[3, 0::2, 1] = 0.50
+    q0[3, 1::2, 1] = -0.05
+    q0[4, :, 1] = 0.45
+
+    tgt = compute_purified_search_target(
+        jnp.asarray(lg),
+        jnp.asarray(lc),
+        jnp.asarray(q0),
+        w,
+        ones,
+        ones,
+        eq_logits=jnp.asarray(lg),
+        desc_bk=jnp.asarray(desc),
+        tau_opd=0.07,
+        beta_eq=0.02,
+        c_q=0.45,
+        welch_z0=1.50,
+        sigma_epi=0.015,
+        enable_safety_guard=True,
+    )
+    best = np.asarray(tgt.best_idx)
+    ov = np.asarray(tgt.override_mask)
+    assert float(tgt.z_crn[0]) < 1.5, f"Epistemic floor failed on row 0: z={float(tgt.z_crn[0])}"
+    assert int(best[0]) == 0 and not bool(ov[0]), "Row 0 (z < 2.0 under sigma_epi) must veto"
+    assert int(best[1]) == 0 and not bool(ov[1]), "Row 1 (pi_cand < 0.12) must veto"
+    assert int(best[2]) == 0 and not bool(ov[2]), "Row 2 (Ankan pi_cand < 0.30) must veto"
+    assert int(best[3]) == 0 and not bool(ov[3]), "Row 3 (split-half sign clash) must veto"
+    assert int(best[4]) == 1 and bool(ov[4]), "Row 4 (clean strong override) must pass guard"
+
+
+def test_s0c_k1_gt_k2_mfmc_cv_variance_reduction_and_latched_blend() -> None:
+    """Verify nested CRN K1=128 > K2=32 MFMC CV reduces estimator MSE vs plain K2 average."""
+    rng = np.random.default_rng(2026)
+    n_trials, k1, k2 = 64, 128, 32
+    true_u = np.array([0.10, 0.25, -0.05], dtype=np.float32)
+
+    # Correlated Stage-1 PrivQ (q0) and Stage-2 rollout (u_leaf) sharing nested K2 worlds.
+    z_world = rng.normal(0.0, 0.40, size=(n_trials, k1, 3)).astype(np.float32)
+    q0 = np.zeros((n_trials, k1, MAX_ACTIONS_BK), dtype=np.float32)
+    q0[:, :, :3] = true_u[None, None, :] + z_world
+    u_leaf = np.zeros((n_trials, k2, MAX_ACTIONS_BK), dtype=np.float32)
+    eps_s2 = rng.normal(0.0, 0.12, size=(n_trials, k2, 3)).astype(np.float32)
+    u_leaf[:, :, :3] = true_u[None, None, :] + 0.90 * z_world[:, :k2, :] + eps_s2
+
+    lc = jnp.full((n_trials,), 3, dtype=jnp.int32)
+    lg = jnp.zeros((n_trials, MAX_ACTIONS_BK), dtype=jnp.float32)
+    w1 = jnp.full((n_trials, k1), 1.0 / k1, dtype=jnp.float32)
+    ones = jnp.ones((n_trials,), dtype=jnp.float32)
+    sl = np.zeros((n_trials, MAX_ACTIONS_BK), dtype=np.bool_)
+    sl[:, :3] = True
+
+    tgt_mfmc = compute_purified_search_target(
+        lg,
+        lc,
+        jnp.asarray(q0),
+        w1,
+        ones,
+        ones,
+        shortlist_mask=jnp.asarray(sl),
+        u_leaf=jnp.asarray(u_leaf),
+        q_1ply=jnp.asarray(q0[:, :k2, :]),
+        eq_logits=lg,
+        stage2_rollout_blend=1.0,
+    )
+    q_mfmc = np.asarray(tgt_mfmc.q_completed[:, :3])
+    q_plain = np.mean(u_leaf[:, :, :3], axis=1)
+    mse_mfmc = float(np.mean((q_mfmc - true_u[None, :]) ** 2))
+    mse_plain = float(np.mean((q_plain - true_u[None, :]) ** 2))
+    assert mse_mfmc < 0.65 * mse_plain, (
+        f"Nested K1>K2 MFMC CV must cut variance strongly: mse_mfmc={mse_mfmc:.5f} vs plain={mse_plain:.5f}"
+    )
+
+    # Verify leaf_latched-aware stage2_rollout_blend: 0.50 on open leaves, 1.0 on latched leaves.
+    q0_b = np.zeros((1, 4, MAX_ACTIONS_BK), dtype=np.float32)
+    u_b = np.zeros((1, 4, MAX_ACTIONS_BK), dtype=np.float32)
+    u_b[0, :, 0] = 1.0  # latched -> keeps 1.0
+    u_b[0, :, 1] = 1.0  # open -> blended 0.50 * 0.0 + 0.50 * 1.0 = 0.50
+    lat_b = np.zeros((1, 4, MAX_ACTIONS_BK), dtype=np.bool_)
+    lat_b[0, :, 0] = True
+    sl_b = np.zeros((1, MAX_ACTIONS_BK), dtype=np.bool_)
+    sl_b[0, :2] = True
+    tgt_b = compute_purified_search_target(
+        jnp.zeros((1, MAX_ACTIONS_BK), dtype=jnp.float32),
+        jnp.array([2], dtype=jnp.int32),
+        jnp.asarray(q0_b),
+        jnp.full((1, 4), 0.25, dtype=jnp.float32),
+        jnp.ones((1,), dtype=jnp.float32),
+        jnp.ones((1,), dtype=jnp.float32),
+        shortlist_mask=jnp.asarray(sl_b),
+        u_leaf=jnp.asarray(u_b),
+        leaf_latched=jnp.asarray(lat_b),
+        eq_logits=jnp.zeros((1, MAX_ACTIONS_BK), dtype=jnp.float32),
+        stage2_rollout_blend=0.50,
+    )
+    assert abs(float(tgt_b.q_completed[0, 0]) - 1.0) < 1.0e-5
+    assert abs(float(tgt_b.q_completed[0, 1]) - 0.5) < 1.0e-5
+
+    # Verify stratified K1->K2 defensive nesting keeps exact defensive ratio in prefix 0..K2-1.
+    perm = eval_search_tpu._stratified_k1_to_k2_perm(128, 32, 20)
+    assert perm is not None and perm.shape == (128,) and np.unique(perm).size == 128
+    n_def_prefix = int(np.sum(perm[:32] >= 108))
+    assert n_def_prefix == 5, f"Expected 5/32 defensive worlds matching 20/128, got {n_def_prefix}"
+
+
+def test_s0c_ura_certified_certbottom_and_lw3_keiten_routing() -> None:
+    """Verify RC-7 unified CertBottom preserves Riichi Ron and liveWall<=3 Keiten routing."""
+    # Row 0: Tsumo with col 114=1 -> SUPPRESSED in both search_opd_tpu & eval_search_tpu.
+    # Row 1: Riichi Ron with col 116=1, hero_riichi=1 -> MUST NOT BE SUPPRESSED (ura escape!).
+    # Row 2: Non-Riichi Ron with col 116=1, hero_riichi=0, haitei=0 -> SUPPRESSED (0 ura!).
+    # Row 3: Non-Riichi Houtei Ron with col 116=1, haitei=1 -> NOT suppressed (live_wall==0).
+    logits, lc, desc, tok = _base_turn_batch(4)
+    lc[:] = 2
+    desc[0, 0, DESC_COL_KIND], desc[0, 1, DESC_COL_KIND] = KIND_TSUMO, KIND_DISCARD
+    tok[0, TOK_MATCH_ROW, TOK_MATCH_COL_CERT_BOTTOM] = 1.0
+
+    desc[1, 0, DESC_COL_KIND], desc[1, 1, DESC_COL_KIND] = KIND_RON, KIND_PASS
+    tok[1, TOK_MATCH_ROW, TOK_MATCH_COL_STILL_4TH_ENDS] = 1.0
+    tok[1, TOK_HERO_SEAT_ROW, TOK_SEAT_COL_RIICHI] = 1.0
+
+    desc[2, 0, DESC_COL_KIND], desc[2, 1, DESC_COL_KIND] = KIND_RON, KIND_PASS
+    tok[2, TOK_MATCH_ROW, TOK_MATCH_COL_STILL_4TH_ENDS] = 1.0
+
+    desc[3, 0, DESC_COL_KIND], desc[3, 1, DESC_COL_KIND] = KIND_RON, KIND_PASS
+    tok[3, TOK_MATCH_ROW, TOK_MATCH_COL_STILL_4TH_ENDS] = 1.0
+    tok[3, TOK_MATCH_ROW, TOK_MATCH_COL_IS_HAITEI] = 1.0
+
+    flags_j = extract_public_turn_flags(jnp.asarray(desc), jnp.asarray(lc), jnp.asarray(tok))
+    _, cb_np, _, _, _, _ = eval_search_tpu._stage0_flags_and_hard_mask_np(
+        logits, lc, desc, tok, margin_thr=1.40
+    )
+    cb_j = np.asarray(flags_j.cert_bottom_mask)
+    assert np.array_equal(cb_j, cb_np), "search_opd_tpu and eval_search_tpu CertBottom diverged!"
+    assert bool(cb_np[0, 0]), "Row 0 ura-certified Tsumo must be suppressed"
+    assert not bool(cb_np[1, 0]), "Row 1 Riichi Ron must NOT be suppressed on pre-ura col 116!"
+    assert bool(cb_np[2, 0]), "Row 2 non-Riichi non-Haitei Ron must be suppressed"
+    assert not bool(cb_np[3, 0]), "Row 3 Houtei Ron (live_wall==0) must not be blindly suppressed"
+
+    # Verify Pluribus multi-style world assignment (50% blueprint + 25% style1 + 25% style2).
+    smap2 = eval_search_tpu._build_world_style_map(32, 2)
+    assert int(np.sum(smap2 == 0)) == 16
+    assert int(np.sum(smap2 == 1)) == 8
+    assert int(np.sum(smap2 == 2)) == 8
+
+    # Verify liveWall <= 3 routing in DesignCSearchCoordinator bypasses Stage-2 rollout!
+    class _Lw3MockPool:
+        def __init__(self) -> None:
+            self.lw3_calls = 0
+            self.rollout_calls = 0
+
+        def sample_worlds(
+            self, game_indices: np.ndarray, k_worlds: int, **_: Any
+        ) -> dict[str, np.ndarray]:
+            gn = int(game_indices.shape[0])
+            return {
+                "priv_extra": np.zeros((gn, k_worlds, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.float32),
+                "world_valid": np.ones((gn, k_worlds), dtype=np.uint8),
+                "log_lik_delta": np.zeros((gn, k_worlds), dtype=np.float32),
+            }
+
+        def eval_live_wall_le3(
+            self, game_indices: np.ndarray, k_worlds: int
+        ) -> dict[str, np.ndarray]:
+            self.lw3_calls += 1
+            gn = int(game_indices.shape[0])
+            u = np.zeros((gn, k_worlds, MAX_ACTIONS_BK), dtype=np.float32)
+            u[:, :, 1] = 0.50  # Keiten tenpai discard slot 1 strongly beats noten slot 0
+            return {"is_active": np.ones((gn,), dtype=np.uint8), "action_util": u}
+
+        def rollout_shortlist(
+            self,
+            game_indices: np.ndarray,
+            shortlist_mask: np.ndarray,
+            k_worlds: int,
+            _: int,
+            **__: Any,
+        ) -> dict[str, np.ndarray]:
+            del shortlist_mask
+            self.rollout_calls += 1
+            return {"u_leaf": np.zeros((int(game_indices.shape[0]), k_worlds, 32), np.float32)}
+
+    cfg_lw3 = eval_search_tpu.SearchEvalConfig(
+        search_mode="design_c_2stage",
+        cand_ckpt="__syn__",
+        privq_ckpt="__syn__",
+        k1_worlds=8,
+        k_worlds=4,
+        wave_size=8,
+        allow_self_eq=True,
+    )
+    pool_lw3 = _Lw3MockPool()
+    coord_lw3 = eval_search_tpu.DesignCSearchCoordinator(
+        cfg_lw3,
+        actor_forward_fn=lambda tok_in, *_: {
+            "action_logits": np.tile(
+                np.array([[0.3, 0.1] + [-10.0] * 30], dtype=np.float32), (tok_in.shape[0], 1)
+            )
+        },
+        stage1_privq_fn=lambda _p, tok_g, *_: jnp.zeros(
+            (tok_g.shape[0], 8, MAX_ACTIONS_BK), dtype=jnp.float32
+        ),
+        privq_params={},
+        search_pool=pool_lw3,
+    )
+    tok_lw3 = np.zeros((1, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.float32)
+    tok_lw3[0, TOK_MATCH_ROW, TOK_MATCH_COL_LIVE_WALL_LT4] = 1.0
+    desc_lw3 = np.zeros((1, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc_lw3[0, 0, DESC_COL_KIND], desc_lw3[0, 0, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 0
+    desc_lw3[0, 1, DESC_COL_KIND], desc_lw3[0, 1, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 5
+    acts_lw3 = coord_lw3.select_actions(
+        tok_lw3,
+        np.zeros((1, MAX_EVENTS), dtype=np.uint32),
+        np.zeros((1,), dtype=np.int32),
+        desc_lw3,
+        np.array([2], dtype=np.int32),
+    )
+    assert pool_lw3.lw3_calls == 1 and pool_lw3.rollout_calls == 0
+    assert int(acts_lw3[0]) == 1, f"Expected Keiten override to slot 1, got {int(acts_lw3[0])}"
+    assert coord_lw3.telemetry.live_wall_le3_turns == 1
+
+
 def main() -> int:
     tests = [
         test_hard_turn_mask_public_invariance_and_triggers,
@@ -784,6 +1227,11 @@ def main() -> int:
         test_completed_q_positive_support_and_cert_bottom_mask,
         test_opd_skew_kl_loss_grad_finite_diff_padded_and_revival,
         test_stage1_privq_broadcast_exact_parity_and_eval_cli,
+        test_s0c_eq_logits_fail_fast_and_stage1_ban,
+        test_s0c_twin_mass_merge_shortlist_dedup_and_sashikomi,
+        test_s0c_epistemic_floor_and_4way_safety_guard,
+        test_s0c_k1_gt_k2_mfmc_cv_variance_reduction_and_latched_blend,
+        test_s0c_ura_certified_certbottom_and_lw3_keiten_routing,
         test_actor_minibatch_loss_opd_hook_parity_and_1ply_trainer,
     ]
     for fn in tests:

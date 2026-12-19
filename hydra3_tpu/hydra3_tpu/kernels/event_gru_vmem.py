@@ -617,15 +617,16 @@ def make_event_gru_vmem_op(*, interpret: bool = False, lp_scheduler: bool | None
 
 
 def _choose_fused_bt(B: int, W: int, *, fp32_matmul: bool = False) -> tuple[int, int]:
-    """Choose 128-lane-aligned batch tile `bt in {128, 256}` fitting `< 64 MiB` explicit VMEM.
+    """Choose 128-lane-aligned batch tile `bt in {128, 256}` fitting VMEM budget cleanly.
 
     `bt` MUST be a multiple of 128 so `ev_tb = swapaxes(ev_bt, 0, 1)` of shape `(128, bt)`
     is 100% native Mosaic TPU `(8, 128)` tile-aligned for EVERY `B >= 1`.
-    For `W <= 384`, `B > 128` (including rollout `B=192`, where `b_pad` is already `256`!) and
-    `not fp32_matmul`, uses `bt = 256` (100% 256-row MXU fill, `~33 MiB` Fwd / `~61 MiB` Bwd).
-    For `B <= 128`, `W > 384`, or pure-FP32 tests, uses `bt = 128`.
+    For `W <= 512`, `B > 128` (including rollout `B=192`, where `b_pad` is already `256`!) and
+    `not fp32_matmul`, uses `bt = 256` (100% 256-row MXU fill; `~33/61 MiB` at `W=384`,
+    `~38.12/66.28 MiB` at `W=512`, both cleanly inside `vmem_limit_mib=92`).
+    For `B <= 128`, `W > 512`, or pure-FP32 tests, uses `bt = 128`.
     """
-    bt = 256 if (B > 128 and W <= 384 and not fp32_matmul) else 128
+    bt = 256 if (B > 128 and W <= 512 and not fp32_matmul) else 128
     b_pad = ((B + bt - 1) // bt) * bt
     return bt, b_pad
 

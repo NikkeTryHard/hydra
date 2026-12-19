@@ -335,12 +335,17 @@ def test_muon_simbav2_and_schedules() -> None:
     for k, w in params.items():
         if k in slices_map:
             continue
+        lr_k = (
+            jnp.float32(1e-4) * jnp.float32(rl_cfg.event_gru_dw_lr_mult)
+            if k in ("event_gru.dw1_w", "event_gru.dw2_w")
+            else jnp.float32(1e-4)
+        )
         w_ref, m_ref, v_ref = _cautious_adamw_tensor(
             w,
             r_grads[k] * clip_s,
             r_opt.adam_m[k],
             r_opt.adam_v[k],
-            lr=jnp.float32(1e-4),
+            lr=lr_k,
             wd=0.03 if param_allows_wd(k) else 0.0,
             beta1=rl_cfg.adam_beta1,
             beta2=rl_cfg.adam_beta2,

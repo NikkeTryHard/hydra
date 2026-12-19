@@ -34,8 +34,15 @@ using hydra3::tpu_ext::ExtOppKind;
 using hydra3::tpu_ext::ExtParityHelper;
 using hydra3::tpu_host::BeliefSearchPool;
 using hydra3::tpu_host::CohortBuffers;
+using hydra3::tpu_host::compute_flat_boot_layout;
+using hydra3::tpu_host::compute_flat_part4_layout;
 using hydra3::tpu_host::compute_flat_part_layout;
 using hydra3::tpu_host::compute_flat_raw_k_layout;
+using hydra3::tpu_host::eval_live_wall_le3_batch;
+using hydra3::tpu_host::FlatBootBuffer;
+using hydra3::tpu_host::FlatBootLayout;
+using hydra3::tpu_host::FlatPart4Buffer;
+using hydra3::tpu_host::FlatPart4Layout;
 using hydra3::tpu_host::FlatPartBuffer;
 using hydra3::tpu_host::FlatPartLayout;
 using hydra3::tpu_host::FlatRawKLayout;
@@ -46,6 +53,7 @@ using hydra3::tpu_host::inject_worlds_priv_extra_and_dealin;
 using hydra3::tpu_host::inject_worlds_priv_extra_and_dealin_batch;
 using hydra3::tpu_host::InjectWorldsBatchResult;
 using hydra3::tpu_host::kDefaultPayoffPl120;
+using hydra3::tpu_host::LiveWallLe3BatchResult;
 using hydra3::tpu_host::MahCuTpuPool;
 using hydra3::tpu_host::RawKFlatBuffer;
 using hydra3::tpu_host::repair_and_validate_riichi_worlds_batch;
@@ -211,6 +219,37 @@ nb::dict flat_part_slices_py(int b_maj, int b_min) {
     return d;
 }
 
+nb::dict flat_part4_slices_py(int b_h, int b_o0, int b_o1, int b_o2) {
+    const FlatPart4Layout L = compute_flat_part4_layout(b_h, b_o0, b_o1, b_o2);
+    nb::dict d;
+    d["h_tok"] = slice_tuple(L.tok_u16[0]);
+    d["h_ev"] = slice_tuple(L.ev_u32[0]);
+    d["h_desc"] = slice_tuple(L.desc_bk_i8[0]);
+    d["o0_tok"] = slice_tuple(L.tok_u16[1]);
+    d["o0_ev"] = slice_tuple(L.ev_u32[1]);
+    d["o0_desc"] = slice_tuple(L.desc_bk_i8[1]);
+    d["o1_tok"] = slice_tuple(L.tok_u16[2]);
+    d["o1_ev"] = slice_tuple(L.ev_u32[2]);
+    d["o1_desc"] = slice_tuple(L.desc_bk_i8[2]);
+    d["o2_tok"] = slice_tuple(L.tok_u16[3]);
+    d["o2_ev"] = slice_tuple(L.ev_u32[3]);
+    d["o2_desc"] = slice_tuple(L.desc_bk_i8[3]);
+    d["meta"] = slice_tuple(L.meta_i32);
+    d["total_u32"] = nb::int_(L.total_words);
+    return d;
+}
+
+nb::dict flat_boot_slices_py(int bsz) {
+    const FlatBootLayout L = compute_flat_boot_layout(bsz);
+    nb::dict d;
+    d["tok_pub_u16"] = slice_tuple(L.tok_pub_u16);
+    d["priv_extra_u16"] = slice_tuple(L.priv_extra_u16);
+    d["ev_u32"] = slice_tuple(L.ev_u32);
+    d["meta_i32"] = slice_tuple(L.meta_i32);
+    d["total_words"] = nb::make_tuple(nb::int_(0), nb::int_(L.total_words));
+    return d;
+}
+
 nb::dict flat_raw_k_slices_py(int k_steps, int bc) {
     const FlatRawKLayout L = compute_flat_raw_k_layout(k_steps, bc);
     nb::dict d;
@@ -259,6 +298,8 @@ nb::dict get_cohort_views(MahCuTpuPool& pool, int cohort) {
     d["term_done"] = view_nd(bf.term_done, {B});
     d["kyoku_done"] = view_nd(bf.kyoku_done, {B});
     d["kyoku_open_mask"] = view_nd(bf.kyoku_open_mask, {B});
+    d["kyoku_dama_win_mask"] = view_nd(bf.kyoku_dama_win_mask, {B, 4U});
+    d["kyoku_open_win_mask"] = view_nd(bf.kyoku_open_win_mask, {B, 4U});
     d["term_rank4"] = view_nd(bf.term_rank4, {B, 4U});
     d["ds4_pts"] = view_nd(bf.ds4_pts, {B, 4U});
     d["scores4"] = view_nd(bf.scores4, {B, 4U});
@@ -1090,6 +1131,24 @@ inline nb::dict inject_worlds_batch_to_dict(const InjectWorldsBatchResult& r) {
     nb::dict d;
     d["priv_extra_u16"] = view_nd_or_empty(r.priv_extra_u16, {gu, ku, 39U, 16U});
     d["deal_in_prob"] = view_nd_or_empty(r.deal_in_prob, {gu, 34U});
+    d["expected_ron_pts"] = view_nd_or_empty(r.expected_ron_pts, {gu, 34U});
+    d["ron_util_delta"] = view_nd_or_empty(r.ron_util_delta, {gu, 34U});
+    d["ron_util_delta_red5"] = view_nd_or_empty(r.ron_util_delta_red5, {gu, 3U});
+    d["oorasu_ron_ev"] = view_nd_or_empty(r.oorasu_ron_ev, {gu, 34U});
+    return d;
+}
+
+inline nb::dict live_wall_le3_batch_to_dict(const LiveWallLe3BatchResult& r) {
+    const auto gu = static_cast<std::size_t>(r.G);
+    const auto ku = static_cast<std::size_t>(r.K);
+    nb::dict d;
+    d["is_active"] = view_nd_or_empty(r.is_active, {gu});
+    d["live_wall"] = view_nd_or_empty(r.live_wall, {gu});
+    d["action_util"] = view_nd_or_empty(r.action_util, {gu, ku, 32U});
+    d["mean_util"] = view_nd_or_empty(r.mean_util, {gu, 32U});
+    d["action_delta"] = view_nd_or_empty(r.action_delta, {gu, 32U});
+    d["best_cand_idx"] = view_nd_or_empty(r.best_cand_idx, {gu});
+    d["keiten_tenpai_mask"] = view_nd_or_empty(r.keiten_tenpai_mask, {gu, 32U});
     return d;
 }
 
@@ -1101,6 +1160,8 @@ inline nb::dict sampled_worlds_batch_to_dict(const SampleWorldsBatchResult& r) {
     d["world_valid"] = view_nd_or_empty(r.world_valid, {gu, ku});
     d["log_lik_delta"] = view_nd_or_empty(r.log_lik_delta, {gu, ku});
     d["riichi_mask"] = view_nd_or_empty(r.riichi_mask, {gu});
+    d["zone_sz"] = view_nd_or_empty(r.zone_sz, {gu, 4U});
+    d["unseen_37"] = view_nd_or_empty(r.unseen_37, {gu, 37U});
     d["raw_riichi_invalid"] = nb::int_(r.raw_riichi_invalid);
     return d;
 }
@@ -1170,6 +1231,22 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("b_maj"),
         nb::arg("b_min"),
         "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 partition H2D."
+    );
+    m.def(
+        "flat_part4_slices",
+        &flat_part4_slices_py,
+        nb::arg("b_h"),
+        nb::arg("b_o0"),
+        nb::arg("b_o1"),
+        nb::arg("b_o2"),
+        "Compute exact 128-u32-aligned (start_u32, end_u32) slices for 4-bucket flat 1D u32 H2D."
+    );
+    m.def(
+        "flat_boot_slices",
+        &flat_boot_slices_py,
+        nb::arg("bsz"),
+        "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 Stage-2 boot "
+        "H2D."
     );
     m.def(
         "flat_raw_k_slices",
@@ -1254,6 +1331,118 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("skip_compact") = false,
             nb::arg("swap_seats") = false,
             nb::arg("indep_dir_seeds") = true
+        )
+        .def(
+            "reset_cohort_from_kyoku_specs",
+            [](MahCuTpuPool& self,
+               int cohort,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   round_idx,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> honba,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   riichi_sticks,
+               nb::ndarray<const std::int32_t, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>
+                   scores_4,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   init_dealer,
+               nb::ndarray<const std::uint64_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> seeds,
+               bool encode_priv,
+               bool skip_compact,
+               bool scores_in_pts) {
+                const int b = self.batch_per_cohort();
+                if (static_cast<int>(round_idx.shape(0)) != b ||
+                    static_cast<int>(honba.shape(0)) != b ||
+                    static_cast<int>(riichi_sticks.shape(0)) != b ||
+                    static_cast<int>(scores_4.shape(0)) != b ||
+                    static_cast<int>(init_dealer.shape(0)) != b ||
+                    static_cast<int>(seeds.shape(0)) != b) {
+                    throw std::invalid_argument(
+                        "reset_cohort_from_kyoku_specs: all spec arrays must have length "
+                        "batch_per_cohort"
+                    );
+                }
+                MahCuTpuPool::KyokuSpecArrays specs{};
+                specs.round_idx = round_idx.data();
+                specs.honba = honba.data();
+                specs.riichi_sticks = riichi_sticks.data();
+                specs.scores_4 = scores_4.data();
+                specs.init_dealer = init_dealer.data();
+                specs.seeds = seeds.data();
+                specs.scores_in_pts = scores_in_pts;
+                nb::gil_scoped_release release;
+                self.reset_cohort_from_kyoku_specs(cohort, specs, encode_priv, skip_compact);
+            },
+            nb::arg("cohort"),
+            nb::arg("round_idx"),
+            nb::arg("honba"),
+            nb::arg("riichi_sticks"),
+            nb::arg("scores_4"),
+            nb::arg("init_dealer"),
+            nb::arg("seeds"),
+            nb::arg("encode_priv") = false,
+            nb::arg("skip_compact") = true,
+            nb::arg("scores_in_pts") = false
+        )
+        .def(
+            "reset_lanes_from_kyoku_specs",
+            [](MahCuTpuPool& self,
+               int cohort,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   lane_ids,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   round_idx,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> honba,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   riichi_sticks,
+               nb::ndarray<const std::int32_t, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>
+                   scores_4,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   init_dealer,
+               nb::ndarray<const std::uint64_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> seeds,
+               bool encode_priv,
+               bool skip_compact,
+               bool scores_in_pts) {
+                const int n = static_cast<int>(lane_ids.shape(0));
+                if (static_cast<int>(round_idx.shape(0)) != n ||
+                    static_cast<int>(honba.shape(0)) != n ||
+                    static_cast<int>(riichi_sticks.shape(0)) != n ||
+                    static_cast<int>(scores_4.shape(0)) != n ||
+                    static_cast<int>(init_dealer.shape(0)) != n ||
+                    static_cast<int>(seeds.shape(0)) != n) {
+                    throw std::invalid_argument(
+                        "reset_lanes_from_kyoku_specs: all spec arrays must match lane_ids length"
+                    );
+                }
+                MahCuTpuPool::KyokuSpecArrays specs{};
+                specs.round_idx = round_idx.data();
+                specs.honba = honba.data();
+                specs.riichi_sticks = riichi_sticks.data();
+                specs.scores_4 = scores_4.data();
+                specs.init_dealer = init_dealer.data();
+                specs.seeds = seeds.data();
+                specs.scores_in_pts = scores_in_pts;
+                const auto* lid_ptr = lane_ids.data();
+                nb::gil_scoped_release release;
+                self.reset_lanes_from_kyoku_specs(
+                    cohort,
+                    lid_ptr,
+                    n,
+                    specs,
+                    encode_priv,
+                    skip_compact
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("lane_ids"),
+            nb::arg("round_idx"),
+            nb::arg("honba"),
+            nb::arg("riichi_sticks"),
+            nb::arg("scores_4"),
+            nb::arg("init_dealer"),
+            nb::arg("seeds"),
+            nb::arg("encode_priv") = false,
+            nb::arg("skip_compact") = true,
+            nb::arg("scores_in_pts") = false
         )
         .def(
             "step_and_encode",
@@ -1586,6 +1775,42 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("use_minor"),
             nb::arg("b_maj"),
             nb::arg("b_min")
+        )
+        .def(
+            "pack_rollout_step_flat_3opp_u32",
+            [](MahCuTpuPool& pool,
+               int cohort,
+               nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> bucket_id_u8,
+               int b_h,
+               int b_o0,
+               int b_o1,
+               int b_o2) {
+                const auto* ptr =
+                    require_u8_mask(bucket_id_u8, pool.batch_per_cohort(), "bucket_id_u8");
+                FlatPart4Buffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr =
+                        &pool.pack_rollout_step_flat_3opp_u32(cohort, ptr, b_h, b_o0, b_o1, b_o2);
+                }
+                auto& fb = *fb_ptr;
+                const std::size_t tw = fb.layout.total_words;
+                return nb::make_tuple(
+                    view_nd_or_empty(fb.flat_u32, {tw}),
+                    view_nd(fb.counts, {4U}),
+                    nb::bool_(fb.last_overflow),
+                    view_nd_or_empty(fb.gids[0], {static_cast<std::size_t>(b_h)}),
+                    view_nd_or_empty(fb.gids[1], {static_cast<std::size_t>(b_o0)}),
+                    view_nd_or_empty(fb.gids[2], {static_cast<std::size_t>(b_o1)}),
+                    view_nd_or_empty(fb.gids[3], {static_cast<std::size_t>(b_o2)})
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("bucket_id_u8"),
+            nb::arg("b_h"),
+            nb::arg("b_o0"),
+            nb::arg("b_o1"),
+            nb::arg("b_o2")
         )
         .def(
             "pack_eval_step_flat_u32",
@@ -2590,6 +2815,52 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("slot")
         )
         .def(
+            "pack_slot_flat_pub_u32",
+            [](BeliefSearchPool& self, int slot, int bucket) {
+                FlatPartBuffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr = &self.pack_slot_flat_pub_u32(slot, bucket);
+                }
+                return view_nd(fb_ptr->flat_u32, {fb_ptr->layout.total_words});
+            },
+            nb::arg("slot"),
+            nb::arg("bucket")
+        )
+        .def(
+            "pack_slot_flat_pub_indexed_u32",
+            [](BeliefSearchPool& self,
+               int slot,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   lane_ids,
+               int bucket) {
+                const int n_sel = static_cast<int>(lane_ids.shape(0));
+                const auto* ptr = lane_ids.data();
+                FlatPartBuffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr = &self.pack_slot_flat_pub_indexed_u32(slot, ptr, n_sel, bucket);
+                }
+                return view_nd(fb_ptr->flat_u32, {fb_ptr->layout.total_words});
+            },
+            nb::arg("slot"),
+            nb::arg("lane_ids"),
+            nb::arg("bucket")
+        )
+        .def(
+            "pack_slot_flat_boot_u32",
+            [](BeliefSearchPool& self, int slot, int bucket) {
+                FlatBootBuffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr = &self.pack_slot_flat_boot_u32(slot, bucket);
+                }
+                return view_nd(fb_ptr->flat_u32, {fb_ptr->layout.total_words});
+            },
+            nb::arg("slot"),
+            nb::arg("bucket")
+        )
+        .def(
             "get_slot_views",
             [](BeliefSearchPool& self, int slot) {
                 return search_slot_views_to_dict(self.slot_bank(slot));
@@ -2622,7 +2893,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            int K,
            std::uint64_t seed,
            float defensive_temp,
-           int defensive_count) {
+           int defensive_count,
+           bool enable_non_riichi_shanten_match) {
             nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2;
             const float* p_b1 = parse_opt_f32_flat(b1_probs, 148U, "b1_probs", h_b1);
             const float* p_b2 = parse_opt_f32_flat(b2_wait_probs, 102U, "b2_wait_probs", h_b2);
@@ -2639,7 +2911,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     seed,
                     defensive_temp,
                     defensive_count,
-                    pool.rules()
+                    pool.rules(),
+                    enable_non_riichi_shanten_match
                 );
             }
             return sampled_worlds_to_dict(res);
@@ -2652,7 +2925,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("K") = 32,
         nb::arg("seed") = 1ULL,
         nb::arg("defensive_temp") = 1.35F,
-        nb::arg("defensive_count") = 0
+        nb::arg("defensive_count") = 0,
+        nb::arg("enable_non_riichi_shanten_match") = true
     );
 
     m.def(
@@ -2664,7 +2938,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            int K,
            std::uint64_t seed,
            float defensive_temp,
-           int defensive_count) {
+           int defensive_count,
+           bool enable_non_riichi_shanten_match) {
             const mahcu::State st = state_from_bytes(raw_state, "sample_conserved_worlds_b1_b2");
             nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2;
             const float* p_b1 = parse_opt_f32_flat(b1_probs, 148U, "b1_probs", h_b1);
@@ -2681,7 +2956,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     seed,
                     defensive_temp,
                     defensive_count,
-                    sp.rules()
+                    sp.rules(),
+                    enable_non_riichi_shanten_match
                 );
             }
             return sampled_worlds_to_dict(res);
@@ -2693,7 +2969,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("K") = 32,
         nb::arg("seed") = 1ULL,
         nb::arg("defensive_temp") = 1.35F,
-        nb::arg("defensive_count") = 0
+        nb::arg("defensive_count") = 0,
+        nb::arg("enable_non_riichi_shanten_match") = true
     );
 
     m.def(
@@ -2808,7 +3085,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            nb::ndarray<const std::uint8_t, nb::shape<-1, -1, 4, 37>, nb::c_contig, nb::device::cpu>
                worlds_4x37,
            const nb::object& genbutsu_3x34,
-           std::uint64_t seed) {
+           std::uint64_t seed,
+           const nb::object& b1_probs,
+           const nb::object& b2_wait_probs) {
             const std::vector<mahcu::State> roots =
                 parse_state_bytes_list(state_bytes_list, "repair_and_validate_riichi_worlds_batch");
             const int G = static_cast<int>(roots.size());
@@ -2819,12 +3098,20 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     "state_bytes_list and worlds_4x37"
                 );
             }
-            nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_gb;
+            nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_gb, h_b1, h_b2;
             const std::uint8_t* p_gb = parse_opt_u8_flat(
                 genbutsu_3x34,
                 static_cast<std::size_t>(G) * 102U,
                 "genbutsu_3x34",
                 h_gb
+            );
+            const float* p_b1 =
+                parse_opt_f32_flat(b1_probs, static_cast<std::size_t>(G) * 148U, "b1_probs", h_b1);
+            const float* p_b2 = parse_opt_f32_flat(
+                b2_wait_probs,
+                static_cast<std::size_t>(G) * 102U,
+                "b2_wait_probs",
+                h_b2
             );
             const std::uint8_t* w_ptr = worlds_4x37.data();
             RepairValidateRiichiBatchResult res;
@@ -2837,7 +3124,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     w_ptr,
                     K,
                     p_gb,
-                    seed
+                    seed,
+                    p_b1,
+                    p_b2
                 );
             }
             return repair_validate_batch_to_dict(res);
@@ -2846,7 +3135,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("state_bytes_list"),
         nb::arg("worlds_4x37"),
         nb::arg("genbutsu_3x34") = nb::none(),
-        nb::arg("seed") = 0ULL
+        nb::arg("seed") = 0ULL,
+        nb::arg("b1_probs") = nb::none(),
+        nb::arg("b2_wait_probs") = nb::none()
     );
 
     m.def(
@@ -2858,7 +3149,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            const nb::object& world_valid,
            std::uint64_t seed,
            const nb::object& payoff,
-           bool compute_dealin) {
+           bool compute_dealin,
+           bool compute_ron_util) {
             const std::vector<mahcu::State> roots = parse_state_bytes_list(
                 state_bytes_list,
                 "inject_worlds_priv_extra_and_dealin_batch"
@@ -2880,7 +3172,6 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             );
             float pf[4];
             parse_payoff4(payoff, pf);
-            (void)pf;
             const std::uint8_t* w_ptr = worlds_4x37.data();
             InjectWorldsBatchResult res;
             {
@@ -2893,7 +3184,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     p_wv,
                     K,
                     seed,
-                    compute_dealin
+                    compute_dealin,
+                    pf,
+                    compute_ron_util
                 );
             }
             return inject_worlds_batch_to_dict(res);
@@ -2904,7 +3197,51 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("world_valid") = nb::none(),
         nb::arg("seed") = 0ULL,
         nb::arg("payoff") = nb::none(),
-        nb::arg("compute_dealin") = true
+        nb::arg("compute_dealin") = true,
+        nb::arg("compute_ron_util") = true
+    );
+
+    m.def(
+        "eval_live_wall_le3_batch",
+        [](BeliefSearchPool& sp,
+           const nb::object& state_bytes_list,
+           nb::ndarray<const std::uint8_t, nb::shape<-1, -1, 4, 37>, nb::c_contig, nb::device::cpu>
+               worlds_4x37,
+           const nb::object& world_valid,
+           std::uint64_t seed,
+           const nb::object& payoff) {
+            const std::vector<mahcu::State> roots =
+                parse_state_bytes_list(state_bytes_list, "eval_live_wall_le3_batch");
+            const int G = static_cast<int>(roots.size());
+            const int K = static_cast<int>(worlds_4x37.shape(1));
+            if (static_cast<int>(worlds_4x37.shape(0)) != G) {
+                throw std::invalid_argument(
+                    "eval_live_wall_le3_batch: G mismatch between state_bytes_list and worlds_4x37"
+                );
+            }
+            nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_wv;
+            const std::uint8_t* p_wv = parse_opt_u8_flat(
+                world_valid,
+                static_cast<std::size_t>(G) * static_cast<std::size_t>(K),
+                "world_valid",
+                h_wv
+            );
+            float pf[4];
+            parse_payoff4(payoff, pf);
+            const std::uint8_t* w_ptr = worlds_4x37.data();
+            LiveWallLe3BatchResult res;
+            {
+                nb::gil_scoped_release release;
+                res = eval_live_wall_le3_batch(sp, roots.data(), G, w_ptr, p_wv, K, seed, pf);
+            }
+            return live_wall_le3_batch_to_dict(res);
+        },
+        nb::arg("sp"),
+        nb::arg("state_bytes_list"),
+        nb::arg("worlds_4x37"),
+        nb::arg("world_valid") = nb::none(),
+        nb::arg("seed") = 0ULL,
+        nb::arg("payoff") = nb::none()
     );
 
     m.def(
@@ -2917,7 +3254,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            std::uint64_t seed,
            float defensive_temp,
            int defensive_count,
-           const nb::object& genbutsu_3x34) {
+           const nb::object& genbutsu_3x34,
+           float defensive_anchor_frac,
+           bool enable_non_riichi_shanten_match) {
             const std::vector<mahcu::State> roots =
                 parse_state_bytes_list(state_bytes_list, "sample_conserved_worlds_b1_b2_batch");
             const int G = static_cast<int>(roots.size());
@@ -2940,6 +3279,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             opts.seed = seed;
             opts.defensive_temp = defensive_temp;
             opts.defensive_count = defensive_count;
+            opts.defensive_anchor_frac = defensive_anchor_frac;
+            opts.enable_non_riichi_shanten_match = enable_non_riichi_shanten_match;
             SampleWorldsBatchResult res;
             {
                 nb::gil_scoped_release release;
@@ -2964,6 +3305,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("seed") = 0ULL,
         nb::arg("defensive_temp") = 1.35F,
         nb::arg("defensive_count") = 0,
-        nb::arg("genbutsu_3x34") = nb::none()
+        nb::arg("genbutsu_3x34") = nb::none(),
+        nb::arg("defensive_anchor_frac") = 0.15F,
+        nb::arg("enable_non_riichi_shanten_match") = true
     );
 }

@@ -210,9 +210,10 @@ def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
         elif key in ("critic.alpha_sb1", "critic.alpha_sb2"):
             arr = np.full(shape, 0.1, dtype=np.float32)
         elif key in ("event_gru.dw1_w", "event_gru.dw2_w"):
-            # Kaiming fan_in = kernel_size (5), fixing 100x Event-GRU scratch attenuation
-            std = math.sqrt(2.0 / float(EVENT_CONV_KERNEL))
-            arr = rng.normal(0.0, std, size=shape).astype(np.float32)
+            # Causal-Dirac init (v7.2.1): N(0, 0.08) across k=0..4 plus +sqrt(2) on newest tap k=4.
+            # Breaks Kaiming sqrt(2/5)'s 99.3% AdamW freeze while avoiding double-SiLU attenuation.
+            arr = rng.normal(0.0, 0.08, size=shape).astype(np.float32)
+            arr[EVENT_CONV_KERNEL - 1, :] += np.float32(math.sqrt(2.0))
         elif key in ("event_gru.gru_wx", "event_gru.gru_wh"):
             # True fan_in = EVENT_DIM (128), not fan_out (384)
             std = 1.0 / math.sqrt(float(EVENT_DIM))
@@ -602,6 +603,8 @@ def opt_state_to_numpy(opt_state: Any) -> dict[str, np.ndarray]:
     host_muon = jax.device_get(opt_state.muon_m)
     host_am = jax.device_get(opt_state.adam_m)
     host_av = jax.device_get(opt_state.adam_v)
+    raw_hb = getattr(opt_state, "hyperball_r", None)
+    host_hb = jax.device_get(raw_hb) if raw_hb is not None else None
     out: dict[str, np.ndarray] = {"__opt__.step": np.array([step_i], dtype=np.int64)}
     for k, v in host_muon.items():
         arr = np.ascontiguousarray(v, dtype=np.float32)
@@ -618,6 +621,12 @@ def opt_state_to_numpy(opt_state: Any) -> dict[str, np.ndarray]:
         if not bool(np.all(np.isfinite(arr))):
             raise ValueError(f"Non-finite value in opt_state.adam_v[{k!r}]")
         out[f"adam_v.{k}"] = arr
+    if host_hb is not None:
+        for k, v in host_hb.items():
+            arr = np.ascontiguousarray(v, dtype=np.float32)
+            if not bool(np.all(np.isfinite(arr))):
+                raise ValueError(f"Non-finite value in opt_state.hyperball_r[{k!r}]")
+            out[f"hyperball_r.{k}"] = arr
     return out
 
 
@@ -658,6 +667,9 @@ def load_opt_state_safetensors(
     use_muon: bool = True,
     strict: bool = True,
     device: jax.Device | None = None,
+    enable_hyperball: bool | None = None,
+    opt_mode: str = "muon",
+    pion_warmup_adam: bool | None = None,
 ) -> Any:
     """Load `OptState` from `opt_state.safetensors`, verifying keys/finiteness and expanding legacy `stem.w`."""
     from .optim import OptState, init_opt_state
@@ -666,7 +678,19 @@ def load_opt_state_safetensors(
     ckpt_is_actor = ("belief.w_b1_seat" in raw) or any(
         f"{pref}.belief.w_b1_seat" in raw for pref in ("muon_m", "adam_m", "adam_v")
     )
-    template = init_opt_state(params, cfg, use_muon=use_muon)
+    slices_cfg = muon_slice_map(cfg)
+    has_hb_raw = any(k.startswith("hyperball_r.") for k in raw)
+    has_ra_adam_raw = bool(use_muon and any(f"adam_m.{k}" in raw for k in slices_cfg))
+    eff_hb = has_hb_raw if enable_hyperball is None else bool(enable_hyperball)
+    eff_pw = has_ra_adam_raw if pion_warmup_adam is None else bool(pion_warmup_adam)
+    template = init_opt_state(
+        params,
+        cfg,
+        use_muon=use_muon,
+        enable_hyperball=eff_hb,
+        opt_mode=opt_mode,
+        pion_warmup_adam=eff_pw,
+    )
     if "__opt__.step" in raw:
         step_val = int(np.asarray(raw["__opt__.step"]).reshape(-1)[0])
     else:
@@ -674,7 +698,9 @@ def load_opt_state_safetensors(
             raise KeyError(f"Missing '__opt__.step' in {path}")
         step_val = 0
 
-    def _load_bucket(prefix: str, tmpl: ParamsDict) -> ParamsDict:
+    def _load_bucket(
+        prefix: str, tmpl: ParamsDict, *, allow_missing_ra: bool = False
+    ) -> ParamsDict:
         res: ParamsDict = {}
         for k, v_tmpl in tmpl.items():
             rk = f"{prefix}.{k}"
@@ -684,6 +710,9 @@ def load_opt_state_safetensors(
                     and cfg.enable_qboost_4seat
                     and k in _OPTIONAL_QBOOST_4SEAT_KEYS
                 ):
+                    res[k] = v_tmpl
+                    continue
+                if allow_missing_ra and (k in slices_cfg):
                     res[k] = v_tmpl
                     continue
                 if strict:
@@ -712,10 +741,37 @@ def load_opt_state_safetensors(
             res[k] = jnp.asarray(np.ascontiguousarray(arr, dtype=np.float32), dtype=jnp.float32)
         return res
 
+    hb_loaded: ParamsDict | None = None
+    if template.hyperball_r is not None:
+        hb_loaded = {}
+        for k, v_tmpl in template.hyperball_r.items():
+            rk = f"hyperball_r.{k}"
+            if rk not in raw:
+                hb_loaded[k] = v_tmpl
+                continue
+            arr = raw[rk]
+            if tuple(arr.shape) != tuple(v_tmpl.shape):
+                if strict:
+                    raise ValueError(
+                        f"Shape mismatch for {rk!r}: got {arr.shape}, expected {v_tmpl.shape}"
+                    )
+                hb_loaded[k] = v_tmpl
+                continue
+            if not bool(np.all(np.isfinite(arr))):
+                raise ValueError(f"Non-finite optimizer tensor {rk!r} in {path}")
+            hb_loaded[k] = jnp.asarray(
+                np.ascontiguousarray(arr, dtype=np.float32), dtype=jnp.float32
+            )
+
     opt = OptState(
         step=jnp.int32(step_val),
         muon_m=_load_bucket("muon_m", template.muon_m),
-        adam_m=_load_bucket("adam_m", template.adam_m),
-        adam_v=_load_bucket("adam_v", template.adam_v),
+        adam_m=_load_bucket(
+            "adam_m", template.adam_m, allow_missing_ra=(eff_pw and not has_ra_adam_raw)
+        ),
+        adam_v=_load_bucket(
+            "adam_v", template.adam_v, allow_missing_ra=(eff_pw and not has_ra_adam_raw)
+        ),
+        hyperball_r=hb_loaded,
     )
     return jax.device_put(opt, device) if device is not None else opt

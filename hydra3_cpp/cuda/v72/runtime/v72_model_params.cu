@@ -644,6 +644,175 @@ __global__ void __launch_bounds__(256, 4) v72_scale_grads_kernel(
     }
 }
 
+__device__ __forceinline__ float v72_warp_sum_f32(float v) noexcept {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xFFFFFFFFU, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float v72_region_b_wd_term(
+    float w,
+    float u_step,
+    float lr,
+    float wd,
+    bool cautious_wd
+) noexcept {
+    if (wd <= 0.0F) {
+        return 0.0F;
+    }
+    const float gate = (!cautious_wd || (u_step * w > 0.0F)) ? 1.0F : 0.0F;
+    return lr * wd * gate * w;
+}
+
+struct V72RegionBAdamWArgs {
+    float* param_f32 = nullptr;
+    Bf16* param_bf16_opt = nullptr;
+    float* m_f32 = nullptr;
+    float* v_f32 = nullptr;
+    const float* grad_f32 = nullptr;
+    const std::uint32_t* nonfinite_dev_opt = nullptr;
+    const std::uint8_t* live_mask4_opt = nullptr;
+    const std::uint8_t* wd_mask4_opt = nullptr;
+    Sz n4 = 0U;
+    Sz dw1_n4_beg = 0U;
+    Sz dw1_n4_end = 0U;
+    Sz dw2_n4_beg = 0U;
+    Sz dw2_n4_end = 0U;
+    float lr = 0.0F;
+    float dw_lr_mult = 5.0F;
+    float beta1 = 0.9F;
+    float beta2 = 0.95F;
+    float eps = 1.0e-8F;
+    float weight_decay = 0.01F;
+    float bc1_inv = 1.0F;
+    float bc2_inv = 1.0F;
+    bool cautious_wd = false;
+    bool cautious_mask = false;
+};
+
+// Region-B fused float4 AdamW matching v8_cautious_adamw_vec4_kernel with a dedicated 5x
+// fan-in-matched LR multiplier exclusively on event_gru.dw1_w and event_gru.dw2_w.
+__global__ void __launch_bounds__(256, 4) v72_region_b_adamw_vec4_kernel(V72RegionBAdamWArgs a) {
+    if (a.nonfinite_dev_opt != nullptr && *a.nonfinite_dev_opt != 0U) {
+        return;
+    }
+    const Sz tid =
+        static_cast<Sz>(blockIdx.x) * static_cast<Sz>(blockDim.x) + static_cast<Sz>(threadIdx.x);
+    const Sz stride = static_cast<Sz>(gridDim.x) * static_cast<Sz>(blockDim.x);
+
+    auto* p4 = reinterpret_cast<float4*>(a.param_f32);
+    auto* m4 = reinterpret_cast<float4*>(a.m_f32);
+    auto* v4 = reinterpret_cast<float4*>(a.v_f32);
+    const auto* g4 = reinterpret_cast<const float4*>(a.grad_f32);
+    auto* bf2 = (a.param_bf16_opt != nullptr) ? reinterpret_cast<__nv_bfloat162*>(a.param_bf16_opt)
+                                              : nullptr;
+    const float one_m_b1 = 1.0F - a.beta1;
+    const float one_m_b2 = 1.0F - a.beta2;
+    const Sz n4_ceil = ((a.n4 + 31U) / 32U) * 32U;
+
+    for (Sz i = tid; i < n4_ceil; i += stride) {
+        const bool valid = (i < a.n4);
+        const unsigned int lmask = (valid && a.live_mask4_opt != nullptr)
+            ? (static_cast<unsigned int>(a.live_mask4_opt[i]) & 0xFU)
+            : (valid ? 0xFU : 0U);
+        const unsigned int wdmask = (valid && a.wd_mask4_opt != nullptr)
+            ? (static_cast<unsigned int>(a.wd_mask4_opt[i]) & 0xFU)
+            : (valid ? 0xFU : 0U);
+        float4 w{};
+        float u0 = 0.0F;
+        float u1 = 0.0F;
+        float u2 = 0.0F;
+        float u3 = 0.0F;
+        unsigned int a_mask = 0U;
+
+        if (valid && lmask != 0U) {
+            w = p4[i];
+            const float4 m = m4[i];
+            const float4 v = v4[i];
+            const float4 gr = g4[i];
+
+            const float g0 = ((lmask & 1U) != 0U) ? gr.x : 0.0F;
+            const float g1 = ((lmask & 2U) != 0U) ? gr.y : 0.0F;
+            const float g2 = ((lmask & 4U) != 0U) ? gr.z : 0.0F;
+            const float g3 = ((lmask & 8U) != 0U) ? gr.w : 0.0F;
+
+            const float nm0 = ((lmask & 1U) != 0U) ? (a.beta1 * m.x + one_m_b1 * g0) : m.x;
+            const float nm1 = ((lmask & 2U) != 0U) ? (a.beta1 * m.y + one_m_b1 * g1) : m.y;
+            const float nm2 = ((lmask & 4U) != 0U) ? (a.beta1 * m.z + one_m_b1 * g2) : m.z;
+            const float nm3 = ((lmask & 8U) != 0U) ? (a.beta1 * m.w + one_m_b1 * g3) : m.w;
+
+            const float nv0 = ((lmask & 1U) != 0U) ? (a.beta2 * v.x + one_m_b2 * g0 * g0) : v.x;
+            const float nv1 = ((lmask & 2U) != 0U) ? (a.beta2 * v.y + one_m_b2 * g1 * g1) : v.y;
+            const float nv2 = ((lmask & 4U) != 0U) ? (a.beta2 * v.z + one_m_b2 * g2 * g2) : v.z;
+            const float nv3 = ((lmask & 8U) != 0U) ? (a.beta2 * v.w + one_m_b2 * g3 * g3) : v.w;
+
+            m4[i] = make_float4(nm0, nm1, nm2, nm3);
+            v4[i] = make_float4(nv0, nv1, nv2, nv3);
+
+            const float mh0 = nm0 * a.bc1_inv;
+            const float mh1 = nm1 * a.bc1_inv;
+            const float mh2 = nm2 * a.bc1_inv;
+            const float mh3 = nm3 * a.bc1_inv;
+
+            u0 = ((lmask & 1U) != 0U) ? (mh0 / (sqrtf(nv0 * a.bc2_inv) + a.eps)) : 0.0F;
+            u1 = ((lmask & 2U) != 0U) ? (mh1 / (sqrtf(nv1 * a.bc2_inv) + a.eps)) : 0.0F;
+            u2 = ((lmask & 4U) != 0U) ? (mh2 / (sqrtf(nv2 * a.bc2_inv) + a.eps)) : 0.0F;
+            u3 = ((lmask & 8U) != 0U) ? (mh3 / (sqrtf(nv3 * a.bc2_inv) + a.eps)) : 0.0F;
+
+            if (a.cautious_mask) {
+                a_mask = ((((lmask & 1U) != 0U) && (mh0 * g0 > 0.0F)) ? 1U : 0U) |
+                    ((((lmask & 2U) != 0U) && (mh1 * g1 > 0.0F)) ? 2U : 0U) |
+                    ((((lmask & 4U) != 0U) && (mh2 * g2 > 0.0F)) ? 4U : 0U) |
+                    ((((lmask & 8U) != 0U) && (mh3 * g3 > 0.0F)) ? 8U : 0U);
+            }
+        }
+
+        if (a.cautious_mask) {
+            a_mask &= lmask;
+            const float lane_act = static_cast<float>(__popc(a_mask));
+            const float lane_live = static_cast<float>(__popc(lmask));
+            const float warp_act = v72_warp_sum_f32(lane_act);
+            const float warp_live = v72_warp_sum_f32(lane_live);
+            const float phi =
+                (warp_live > 0.0F) ? fminf(4.0F, warp_live / fmaxf(warp_act, 1.0F)) : 1.0F;
+            u0 = ((a_mask & 1U) != 0U) ? (phi * u0) : 0.0F;
+            u1 = ((a_mask & 2U) != 0U) ? (phi * u1) : 0.0F;
+            u2 = ((a_mask & 4U) != 0U) ? (phi * u2) : 0.0F;
+            u3 = ((a_mask & 8U) != 0U) ? (phi * u3) : 0.0F;
+        }
+
+        if (valid && lmask != 0U) {
+            const bool is_eg_dw =
+                (i >= a.dw1_n4_beg && i < a.dw1_n4_end) || (i >= a.dw2_n4_beg && i < a.dw2_n4_end);
+            const float lr_i = is_eg_dw ? (a.lr * a.dw_lr_mult) : a.lr;
+            const float wd0 = ((wdmask & 1U) != 0U) ? a.weight_decay : 0.0F;
+            const float wd1 = ((wdmask & 2U) != 0U) ? a.weight_decay : 0.0F;
+            const float wd2 = ((wdmask & 4U) != 0U) ? a.weight_decay : 0.0F;
+            const float wd3 = ((wdmask & 8U) != 0U) ? a.weight_decay : 0.0F;
+            const float nw0 = ((lmask & 1U) != 0U)
+                ? (w.x - lr_i * u0 - v72_region_b_wd_term(w.x, u0, lr_i, wd0, a.cautious_wd))
+                : w.x;
+            const float nw1 = ((lmask & 2U) != 0U)
+                ? (w.y - lr_i * u1 - v72_region_b_wd_term(w.y, u1, lr_i, wd1, a.cautious_wd))
+                : w.y;
+            const float nw2 = ((lmask & 4U) != 0U)
+                ? (w.z - lr_i * u2 - v72_region_b_wd_term(w.z, u2, lr_i, wd2, a.cautious_wd))
+                : w.z;
+            const float nw3 = ((lmask & 8U) != 0U)
+                ? (w.w - lr_i * u3 - v72_region_b_wd_term(w.w, u3, lr_i, wd3, a.cautious_wd))
+                : w.w;
+
+            p4[i] = make_float4(nw0, nw1, nw2, nw3);
+            if (bf2 != nullptr) {
+                bf2[i * 2U + 0U] = __floats2bfloat162_rn(nw0, nw1);
+                bf2[i * 2U + 1U] = __floats2bfloat162_rn(nw2, nw3);
+            }
+        }
+    }
+}
+
 struct LayoutBuilder {
     std::vector<V72TensorSlice> slices;
     std::vector<V72MuonMatrixSpec> muon_specs;
@@ -1144,9 +1313,16 @@ void V72ModelParams::allocate_and_init(
         ) {
             // Zero-init privileged Q-head output vector / distributional 4-rank head per v7.2 spec
         } else if (s.name == "event_gru.dw1_w" || s.name == "event_gru.dw2_w") {
-            // Depthwise 1D causal conv fan-in is kernel size K=5 (shape[0]), not channels D_e=128.
-            const float fan_k = static_cast<float>(std::max<Sz>(1U, s.shape[0]));
-            fill_norm(s.offset, s.numel, std::sqrt(2.0F / fan_k));
+            // Causal-Dirac init: N(0, 0.08) across k = 0..K-1 plus +sqrt(2) on newest causal tap
+            // k = K - 1 (k = 4 for K = 5), preventing SiLU attenuation and AdamW freeze.
+            fill_norm(s.offset, s.numel, 0.08F);
+            if (s.shape.size() == 2U && s.shape[0] > 0U && s.shape[1] > 0U) {
+                constexpr float kSqrt2 = 1.4142135623730950488F;
+                const Sz tap_off = s.offset + (s.shape[0] - 1U) * s.shape[1];
+                for (Sz c = 0U; c < s.shape[1]; ++c) {
+                    h[tap_off + c] += kSqrt2;
+                }
+            }
         } else if (s.name == "event_gru.gru_wx" || s.name == "event_gru.gru_wh") {
             // GRU weights are stored [D_e, 3*D_e] (row-major fan_in x fan_out): use fan_in=D_e.
             const float fan_in = static_cast<float>(std::max<Sz>(1U, s.shape[0]));
@@ -2326,33 +2502,66 @@ void v72_model_optimizer_step(
         opt.nonfinite_dev
     );
 
-    // 4. Region B: Single fused Cautious-AdamW pass across all 1D/emb/stem/GRU/head params.
+    // 4. Region B: Single fused AdamW pass across all 1D/emb/stem/GRU/head params, applying
+    //    a fan-in-matched 5.0x LR multiplier exclusively to event_gru.dw1_w and event_gru.dw2_w.
     if (params.adamw_numel > 0U) {
-        const int step = std::max(1, ocfg.step_idx);
-        const float bc1_inv = 1.0F / (1.0F - std::pow(ocfg.adam_beta1, static_cast<float>(step)));
-        const float bc2_inv = 1.0F / (1.0F - std::pow(ocfg.adam_beta2, static_cast<float>(step)));
-        hydra3::kernels::v8::CautiousAdamWConfig acfg{};
-        acfg.padded_numel = params.adamw_numel;
-        acfg.lr = ocfg.lr_adamw;
-        acfg.beta1 = ocfg.adam_beta1;
-        acfg.beta2 = ocfg.adam_beta2;
-        acfg.eps = 1.0e-8F;
-        acfg.weight_decay = ocfg.adam_wd;
-        acfg.max_grad_norm = 0.0F;  // already globally clipped above
-        acfg.cautious_wd = ocfg.cautious_wd;
-        acfg.cautious_mask = ocfg.cautious_mask;
-        hydra3::kernels::v8::CautiousAdamWViews av{};
-        av.param_f32 = params.master_f32 + params.muon_numel;
-        av.param_bf16_opt = params.weight_bf16 + params.muon_numel;
-        av.m_f32 = opt.adam_m_f32;
-        av.v_f32 = opt.adam_v_f32;
-        av.grad_f32 = params.grad_f32 + params.muon_numel;
-        av.bc1_inv = bc1_inv;
-        av.bc2_inv = bc2_inv;
-        av.nonfinite_dev_opt = opt.nonfinite_dev;
-        av.live_mask4_opt = params.adam_live_lane_mask4;
-        av.wd_mask4_opt = params.adam_wd_lane_mask4;
-        hydra3::kernels::v8::launch_v8_cautious_adamw_vec4(acfg, av, stream);
+        const Sz n4 = params.adamw_numel / 4U;
+        if (n4 > 0U) {
+            const int step = std::max(1, ocfg.step_idx);
+            const float bc1_inv =
+                1.0F / (1.0F - std::pow(ocfg.adam_beta1, static_cast<float>(step)));
+            const float bc2_inv =
+                1.0F / (1.0F - std::pow(ocfg.adam_beta2, static_cast<float>(step)));
+            Sz dw1_n4_beg = 0U;
+            Sz dw1_n4_end = 0U;
+            Sz dw2_n4_beg = 0U;
+            Sz dw2_n4_end = 0U;
+            if (params.cfg.enable_event_gru) {
+                for (const auto& sl : params.slices) {
+                    if (sl.offset < params.muon_numel) {
+                        continue;
+                    }
+                    if (sl.name == "event_gru.dw1_w") {
+                        const Sz rel = sl.offset - params.muon_numel;
+                        dw1_n4_beg = rel >> 2U;
+                        dw1_n4_end = (rel + sl.numel + 3U) >> 2U;
+                    } else if (sl.name == "event_gru.dw2_w") {
+                        const Sz rel = sl.offset - params.muon_numel;
+                        dw2_n4_beg = rel >> 2U;
+                        dw2_n4_end = (rel + sl.numel + 3U) >> 2U;
+                    }
+                }
+            }
+            V72RegionBAdamWArgs a{};
+            a.param_f32 = params.master_f32 + params.muon_numel;
+            a.param_bf16_opt = params.weight_bf16 + params.muon_numel;
+            a.m_f32 = opt.adam_m_f32;
+            a.v_f32 = opt.adam_v_f32;
+            a.grad_f32 = params.grad_f32 + params.muon_numel;
+            a.nonfinite_dev_opt = opt.nonfinite_dev;
+            a.live_mask4_opt = params.adam_live_lane_mask4;
+            a.wd_mask4_opt = params.adam_wd_lane_mask4;
+            a.n4 = n4;
+            a.dw1_n4_beg = dw1_n4_beg;
+            a.dw1_n4_end = dw1_n4_end;
+            a.dw2_n4_beg = dw2_n4_beg;
+            a.dw2_n4_end = dw2_n4_end;
+            a.lr = ocfg.lr_adamw;
+            a.dw_lr_mult = 5.0F;
+            a.beta1 = ocfg.adam_beta1;
+            a.beta2 = ocfg.adam_beta2;
+            a.eps = 1.0e-8F;
+            a.weight_decay = ocfg.adam_wd;
+            a.bc1_inv = bc1_inv;
+            a.bc2_inv = bc2_inv;
+            a.cautious_wd = ocfg.cautious_wd;
+            a.cautious_mask = ocfg.cautious_mask;
+            const Sz blks_need = (n4 + 255U) / 256U;
+            const unsigned int grid =
+                static_cast<unsigned int>(blks_need < 256U ? blks_need : 256U);
+            v72_region_b_adamw_vec4_kernel<<<grid, 256U, 0U, stream>>>(a);
+            ck(cudaGetLastError(), "v72 region-b adamw");
+        }
     }
 }
 

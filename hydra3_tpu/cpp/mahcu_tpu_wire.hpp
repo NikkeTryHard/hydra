@@ -1880,13 +1880,14 @@ inline void encode_actor_tokens_v72_fast(
                             actor_mc,
                             actor_concealed,
                             1ULL << static_cast<u32>(w),
-                            nullptr,
+                            live_or_unseen,
                             round_wind,
                             sw_actor,
                             omote_dora,
                             rules.use_red_fives,
                             rules.enable_single_double_yakuman,
-                            &sctx
+                            &sctx,
+                            true
                         );
                         emit_dama_row(w, dw);
                         if (dw.dama_han_live_avg > best_dama_han) {

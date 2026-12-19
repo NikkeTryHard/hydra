@@ -484,9 +484,11 @@ class TerminalVerifiedRing:
         tv_weight: np.ndarray | None = None,  # optional [Bc] f32 precomputed in C++ L1 cache
         win_legal: np.ndarray | None = None,  # optional [Bc] bool/u8
         opp_threat: np.ndarray | None = None,  # optional [Bc] bool/u8 (opp_riichi || opp_open2)
-        round_id: np.ndarray | None = None,  # optional [Bc] i32 (0..7)
+        round_id: np.ndarray | None = None,  # optional [Bc] i32 (0..11)
         scores4: np.ndarray | None = None,  # optional [Bc, 4] i32 (100-pt units)
         actor_seat: np.ndarray | None = None,  # optional [Bc] i32 (0..3)
+        cb_or_still4th: np.ndarray
+        | None = None,  # optional [Bc] bool (Match[38,114] | Match[38,116])
     ) -> np.ndarray:
         """Fast O(Bc) horizon-independent stratified Bernoulli draw matching CUDA v72_rl_ops.cu:2135-2171."""
         ho_mask = self._heldout_mask_cohort(cohort)
@@ -561,7 +563,16 @@ class TerminalVerifiedRing:
                     w_t += np.where(tight, np.float32(3.0), np.float32(0.0))
         w_t = np.minimum(w_t, np.float32(8.0))
         if win_legal is not None:
-            w_t = np.where(np.asarray(win_legal, dtype=np.bool_), np.float32(1.0), w_t)
+            wl_b = np.asarray(win_legal, dtype=np.bool_)
+            if cb_or_still4th is not None:
+                cb_b = np.asarray(cb_or_still4th, dtype=np.bool_)
+                w_t = np.where(
+                    wl_b,
+                    np.where(cb_b, np.maximum(w_t, np.float32(6.0)), np.float32(1.0)),
+                    w_t,
+                )
+            else:
+                w_t = np.where(wl_b, np.float32(1.0), w_t)
         p_train = np.minimum(1.0, self.c_tv * w_t)
         p_t = np.where(ho_mask, np.float32(self.p_calib), p_train)
         u_draw = self.rng.random(self.Bc)

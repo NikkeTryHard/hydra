@@ -1536,6 +1536,50 @@ inline FlatPartLayout compute_flat_part_layout(int b_maj, int b_min) {
     return L;
 }
 
+struct FlatPart4Layout {
+    int b[4] = {0, 0, 0, 0};
+    SliceU32 tok_u16[4];
+    SliceU32 ev_u32[4];
+    SliceU32 desc_bk_i8[4];
+    SliceU32 meta_i32;
+    std::size_t total_words = 0;
+};
+
+inline FlatPart4Layout compute_flat_part4_layout(int b_h, int b_o0, int b_o1, int b_o2) {
+    if (b_h < 0 || b_o0 < 0 || b_o1 < 0 || b_o2 < 0) {
+        throw std::invalid_argument("flat_part4_slices: bucket sizes must be non-negative");
+    }
+    FlatPart4Layout L{};
+    L.b[0] = b_h;
+    L.b[1] = b_o0;
+    L.b[2] = b_o1;
+    L.b[3] = b_o2;
+    std::size_t cur = 0;
+    auto take = [&](std::size_t raw_words) -> SliceU32 {
+        const std::size_t s = cur;
+        const std::size_t e = cur + align128_u32(raw_words);
+        cur = e;
+        return SliceU32{s, e};
+    };
+    std::size_t b_sum = 0;
+    for (int k = 0; k < 4; ++k) {
+        const auto bk = static_cast<std::size_t>(L.b[k]);
+        L.tok_u16[k] = take(bk * 39U * 64U);
+        b_sum += bk;
+    }
+    for (int k = 0; k < 4; ++k) {
+        const auto bk = static_cast<std::size_t>(L.b[k]);
+        L.ev_u32[k] = take(bk * 72U);
+    }
+    for (int k = 0; k < 4; ++k) {
+        const auto bk = static_cast<std::size_t>(L.b[k]);
+        L.desc_bk_i8[k] = take(bk * 32U * 4U);
+    }
+    L.meta_i32 = take(2U * b_sum);
+    L.total_words = cur;
+    return L;
+}
+
 struct FlatRawKLayout {
     int k_steps = 0;
     int bc = 0;
@@ -1602,6 +1646,34 @@ struct FlatPartBuffer {
         dirty_min = 0;
         last_n_maj = 0;
         last_n_min = 0;
+        last_n_alive = 0;
+        last_overflow = false;
+    }
+};
+
+struct FlatPart4Buffer {
+    FlatPart4Layout layout{};
+    AlignedSlab<u32> flat_u32;
+    AlignedSlab<i32> gids[4];
+    AlignedSlab<i32> counts;
+    int dirty[4] = {0, 0, 0, 0};
+    int last_counts[4] = {0, 0, 0, 0};
+    int last_n_alive = 0;
+    bool last_overflow = false;
+
+    void init(int b_h, int b_o0, int b_o1, int b_o2) {
+        layout = compute_flat_part4_layout(b_h, b_o0, b_o1, b_o2);
+        flat_u32.allocate(layout.total_words);
+        counts.allocate(4U);
+        for (int k = 0; k < 4; ++k) {
+            const auto bk = static_cast<std::size_t>(layout.b[k]);
+            gids[k].allocate(bk);
+            if (bk > 0U) {
+                std::fill_n(gids[k].ptr, bk, -1);
+            }
+            dirty[k] = 0;
+            last_counts[k] = 0;
+        }
         last_n_alive = 0;
         last_overflow = false;
     }
@@ -1702,6 +1774,10 @@ struct CohortBuffers {
     AlignedSlab<u8> kyoku_done;  // [B] 1 if kyoku ended on step
     AlignedSlab<u8>
         kyoku_open_mask;  // [B] 4-bit mask (1<<p) of !is_hand_concealed[p] on kyoku_done
+    AlignedSlab<u8>
+        kyoku_dama_win_mask;  // [B, 4] 1 iff seat p won concealed non-riichi on kyoku_done
+    AlignedSlab<u8>
+        kyoku_open_win_mask;  // [B, 4] 1 iff seat p won with open hand (!is_hand_concealed) on kyoku_done
     AlignedSlab<i8> term_rank4;  // [B, 4] final placement 0..3 per abs seat when term_done=1
     AlignedSlab<float> rewards4;  // [B, 4] terminal placement utility (arena PL) per abs seat
     AlignedSlab<float>
@@ -1758,6 +1834,22 @@ struct CohortBuffers {
         buf->init(b_maj, b_min);
         FlatPartBuffer& ref = *buf;
         flat_part_cache.push_back(std::move(buf));
+        return ref;
+    }
+
+    std::vector<std::unique_ptr<FlatPart4Buffer>> flat_part4_cache;
+
+    FlatPart4Buffer& get_flat_part4_buf(int b_h, int b_o0, int b_o1, int b_o2) {
+        for (auto& entry : flat_part4_cache) {
+            if (entry->layout.b[0] == b_h && entry->layout.b[1] == b_o0 &&
+                entry->layout.b[2] == b_o1 && entry->layout.b[3] == b_o2) {
+                return *entry;
+            }
+        }
+        auto buf = std::make_unique<FlatPart4Buffer>();
+        buf->init(b_h, b_o0, b_o1, b_o2);
+        FlatPart4Buffer& ref = *buf;
+        flat_part4_cache.push_back(std::move(buf));
         return ref;
     }
 
@@ -1889,6 +1981,8 @@ struct CohortBuffers {
         term_done.allocate(static_cast<std::size_t>(b));
         kyoku_done.allocate(static_cast<std::size_t>(b));
         kyoku_open_mask.allocate(static_cast<std::size_t>(b));
+        kyoku_dama_win_mask.allocate(static_cast<std::size_t>(b) * 4U);
+        kyoku_open_win_mask.allocate(static_cast<std::size_t>(b) * 4U);
         term_rank4.allocate(static_cast<std::size_t>(b) * 4U);
         rewards4.allocate(static_cast<std::size_t>(b) * 4U);
         ds4_pts.allocate(static_cast<std::size_t>(b) * 4U);
@@ -2144,6 +2238,8 @@ public:
                 bf.step_ron.ptr[g] = 0U;
                 bf.step_tsumo.ptr[g] = 0U;
                 for (int p = 0; p < 4; ++p) {
+                    bf.kyoku_dama_win_mask.ptr[g * 4 + p] = 0U;
+                    bf.kyoku_open_win_mask.ptr[g * 4 + p] = 0U;
                     bf.term_rank4.ptr[g * 4 + p] = 0;
                     bf.rewards4.ptr[g * 4 + p] = 0.0F;
                     bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
@@ -2215,6 +2311,8 @@ public:
                 bf.step_ron.ptr[g] = 0U;
                 bf.step_tsumo.ptr[g] = 0U;
                 for (int p = 0; p < 4; ++p) {
+                    bf.kyoku_dama_win_mask.ptr[g * 4 + p] = 0U;
+                    bf.kyoku_open_win_mask.ptr[g * 4 + p] = 0U;
                     bf.term_rank4.ptr[g * 4 + p] = 0;
                     bf.rewards4.ptr[g * 4 + p] = 0.0F;
                     bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
@@ -2231,6 +2329,92 @@ public:
             compact_descriptors(cohort);
         } else {
             bf.actual_tc = total_tc.load(std::memory_order_relaxed);
+            bf.overflow_count = 0;
+        }
+    }
+
+    struct KyokuSpecArrays {
+        const i32* round_idx = nullptr;  // [N] grand kyoku 0..11
+        const i32* honba = nullptr;  // [N] >= 0
+        const i32* riichi_sticks = nullptr;  // [N] kyotaku sticks >= 0
+        const i32* scores_4 = nullptr;  // [N, 4] 100-pt MahCu units (or 1-pt if scores_in_pts)
+        const i32* init_dealer = nullptr;  // [N] East-1 initial dealer seat 0..3
+        const u64* seeds = nullptr;  // [N] per-lane fresh wall RNG seeds
+        bool scores_in_pts = false;
+    };
+
+    // Reset every lane in `cohort` to the exact start of the specified kyoku with a fresh
+    // shuffled wall for H3GRP2 v2 Stage-2 Markov Fresh-Wall Branching.
+    void reset_cohort_from_kyoku_specs(
+        int cohort,
+        const KyokuSpecArrays& specs,
+        bool encode_priv = false,
+        bool skip_compact = true
+    ) {
+        check_cohort(cohort);
+        validate_kyoku_specs(specs);
+        auto& bf = bufs_[cohort];
+        std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+        std::atomic<int> total_tc{0};
+        pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
+            int chunk_tc = 0;
+            for (int g = lo; g < hi; ++g) {
+                reset_single_lane_from_kyoku_spec(cohort, g, g, specs, encode_priv);
+                chunk_tc += bf.legal_counts.ptr[g];
+            }
+            total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
+        });
+        if (!skip_compact) {
+            compact_descriptors(cohort);
+        } else {
+            bf.actual_tc = total_tc.load(std::memory_order_relaxed);
+            bf.overflow_count = 0;
+        }
+    }
+
+    // Reset a subset of lanes `lane_ids[0..n_specs-1]` in `cohort` to fresh kyoku specs so
+    // finished Stage-2 Markov branches immediately refill with 100% lane utilization.
+    void reset_lanes_from_kyoku_specs(
+        int cohort,
+        const i32* lane_ids,
+        int n_specs,
+        const KyokuSpecArrays& specs,
+        bool encode_priv = false,
+        bool skip_compact = true
+    ) {
+        check_cohort(cohort);
+        if (n_specs <= 0) {
+            return;
+        }
+        if (lane_ids == nullptr) {
+            throw std::invalid_argument("reset_lanes_from_kyoku_specs: lane_ids must not be null");
+        }
+        validate_kyoku_specs(specs);
+        for (int i = 0; i < n_specs; ++i) {
+            const int g = lane_ids[i];
+            if (g < 0 || g >= batch_) {
+                throw std::out_of_range("reset_lanes_from_kyoku_specs: lane_id out of range");
+            }
+        }
+        auto& bf = bufs_[cohort];
+        auto run_range = [&](int lo, int hi) {
+            for (int i = lo; i < hi; ++i) {
+                reset_single_lane_from_kyoku_spec(cohort, lane_ids[i], i, specs, encode_priv);
+            }
+        };
+        if (n_specs >= 16) {
+            pool_.parallel_for_dynamic(n_specs, 4, run_range);
+        } else {
+            run_range(0, n_specs);
+        }
+        if (!skip_compact) {
+            compact_descriptors(cohort);
+        } else {
+            int tot = 0;
+            for (int g = 0; g < batch_; ++g) {
+                tot += bf.legal_counts.ptr[g];
+            }
+            bf.actual_tc = tot;
             bf.overflow_count = 0;
         }
     }
@@ -2293,6 +2477,8 @@ public:
                     bf.step_tsumo.ptr[g] = 0U;
                     bf.legal_counts.ptr[g] = 0;
                     for (int p = 0; p < 4; ++p) {
+                        bf.kyoku_dama_win_mask.ptr[g * 4 + p] = 0U;
+                        bf.kyoku_open_win_mask.ptr[g * 4 + p] = 0U;
                         bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                     }
                     if (enable_aivat_vr2_) {
@@ -2319,6 +2505,8 @@ public:
                     bf.step_ron.ptr[g] = 0U;
                     bf.step_tsumo.ptr[g] = 0U;
                     for (int p = 0; p < 4; ++p) {
+                        bf.kyoku_dama_win_mask.ptr[g * 4 + p] = 0U;
+                        bf.kyoku_open_win_mask.ptr[g * 4 + p] = 0U;
                         bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                     }
                     if (enable_aivat_vr2_) {
@@ -2339,11 +2527,23 @@ public:
                 const int pre_live_wall = vr2_detail::compute_live_wall(s);
                 int pre_scores[4];
                 u8 pre_open_mask = 0U;
+                u8 pre_conc_mask = 0U;
+                u8 pre_rii_mask = 0U;
+                u8 pre_pend_mask = 0U;
                 for (int p = 0; p < 4; ++p) {
+                    const u8 bit = static_cast<u8>(1U << static_cast<unsigned int>(p));
                     pre_scores[p] = s.round.score[p];
-                    if (!s.players.is_hand_concealed[p]) {
-                        pre_open_mask =
-                            static_cast<u8>(pre_open_mask | (1U << static_cast<unsigned int>(p)));
+                    const bool is_conc = s.players.is_hand_concealed[p];
+                    if (!is_conc) {
+                        pre_open_mask = static_cast<u8>(pre_open_mask | bit);
+                    } else {
+                        pre_conc_mask = static_cast<u8>(pre_conc_mask | bit);
+                    }
+                    if (s.players.riichi[p] || s.players.riichi_declared[p]) {
+                        pre_rii_mask = static_cast<u8>(pre_rii_mask | bit);
+                    }
+                    if (s.pending_winners[p]) {
+                        pre_pend_mask = static_cast<u8>(pre_pend_mask | bit);
                     }
                 }
 
@@ -2405,6 +2605,17 @@ public:
                 for (int p = 0; p < 4; ++p) {
                     bf.ds4_pts.ptr[g * 4 + p] =
                         static_cast<float>(s.round.score[p] - pre_scores[p]);
+                    const u8 bit = static_cast<u8>(1U << static_cast<unsigned int>(p));
+                    const bool is_winner = kd &&
+                        (((pre_pend_mask & bit) != 0U) ||
+                         (p == pre_actor && (act == kActionRon || act == kActionTsumo))) &&
+                        (s.round.score[p] > pre_scores[p]);
+                    bf.kyoku_dama_win_mask.ptr[g * 4 + p] =
+                        (is_winner && ((pre_conc_mask & bit) != 0U) && ((pre_rii_mask & bit) == 0U))
+                        ? 1U
+                        : 0U;
+                    bf.kyoku_open_win_mask.ptr[g * 4 + p] =
+                        (is_winner && ((pre_open_mask & bit) != 0U)) ? 1U : 0U;
                 }
 
                 if (do_aivat) {
@@ -2658,6 +2869,12 @@ public:
                 bf.kyoku_done.ptr[d1] = 0U;
                 bf.kyoku_open_mask.ptr[d0] = 0U;
                 bf.kyoku_open_mask.ptr[d1] = 0U;
+                for (int seat = 0; seat < 4; ++seat) {
+                    bf.kyoku_dama_win_mask.ptr[d0 * 4 + seat] = 0U;
+                    bf.kyoku_dama_win_mask.ptr[d1 * 4 + seat] = 0U;
+                    bf.kyoku_open_win_mask.ptr[d0 * 4 + seat] = 0U;
+                    bf.kyoku_open_win_mask.ptr[d1 * 4 + seat] = 0U;
+                }
                 if (enable_aivat_vr2_) {
                     reset_aivat_lane(dst_cohort, d0);
                     reset_aivat_lane(dst_cohort, d1);
@@ -2686,6 +2903,8 @@ public:
             bf.step_ron.ptr[g] = 0U;
             bf.step_tsumo.ptr[g] = 0U;
             for (int p = 0; p < 4; ++p) {
+                bf.kyoku_dama_win_mask.ptr[g * 4 + p] = 0U;
+                bf.kyoku_open_win_mask.ptr[g * 4 + p] = 0U;
                 bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
             }
             std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
@@ -2850,6 +3069,12 @@ public:
                 bf.kyoku_done.ptr[d1] = 0U;
                 bf.kyoku_open_mask.ptr[d0] = 0U;
                 bf.kyoku_open_mask.ptr[d1] = 0U;
+                for (int seat = 0; seat < 4; ++seat) {
+                    bf.kyoku_dama_win_mask.ptr[d0 * 4 + seat] = 0U;
+                    bf.kyoku_dama_win_mask.ptr[d1 * 4 + seat] = 0U;
+                    bf.kyoku_open_win_mask.ptr[d0 * 4 + seat] = 0U;
+                    bf.kyoku_open_win_mask.ptr[d1 * 4 + seat] = 0U;
+                }
                 if (enable_aivat_vr2_) {
                     reset_aivat_lane(dst_cohort, d0);
                     reset_aivat_lane(dst_cohort, d1);
@@ -2877,6 +3102,8 @@ public:
             bf.step_ron.ptr[g] = 0U;
             bf.step_tsumo.ptr[g] = 0U;
             for (int p = 0; p < 4; ++p) {
+                bf.kyoku_dama_win_mask.ptr[g * 4 + p] = 0U;
+                bf.kyoku_open_win_mask.ptr[g * 4 + p] = 0U;
                 bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
             }
             std::memset(bf.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U, 0, 32U * 16U);
@@ -2984,6 +3211,8 @@ public:
                     bf.step_ron.ptr[lane] = 0U;
                     bf.step_tsumo.ptr[lane] = 0U;
                     for (int p = 0; p < 4; ++p) {
+                        bf.kyoku_dama_win_mask.ptr[lane * 4 + p] = 0U;
+                        bf.kyoku_open_win_mask.ptr[lane * 4 + p] = 0U;
                         bf.term_rank4.ptr[lane * 4 + p] = 0;
                         bf.rewards4.ptr[lane * 4 + p] = 0.0F;
                         bf.ds4_pts.ptr[lane * 4 + p] = 0.0F;
@@ -3020,6 +3249,8 @@ public:
             bf.step_ron.ptr[g] = 0U;
             bf.step_tsumo.ptr[g] = 0U;
             for (int p = 0; p < 4; ++p) {
+                bf.kyoku_dama_win_mask.ptr[g * 4 + p] = 0U;
+                bf.kyoku_open_win_mask.ptr[g * 4 + p] = 0U;
                 bf.term_rank4.ptr[g * 4 + p] = 0;
                 bf.rewards4.ptr[g * 4 + p] = 0.0F;
                 bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
@@ -3450,6 +3681,57 @@ public:
         return fb;
     }
 
+    // 4-bucket flat 1D uint32 zero-transpose H2D rollout packer for [Bc, 4] mixed-opponent tables.
+    // bucket_id_u8[g] in {0=hero, 1=o0, 2=o1, 3=o2, 255=skip/straggler}; padded gids are -1.
+    FlatPart4Buffer& pack_rollout_step_flat_3opp_u32(
+        int cohort,
+        const u8* bucket_id_u8,
+        int b_h,
+        int b_o0,
+        int b_o1,
+        int b_o2
+    ) {
+        check_cohort(cohort);
+        auto& bf = bufs_[cohort];
+        auto& fb = bf.get_flat_part4_buf(b_h, b_o0, b_o1, b_o2);
+
+        int n[4] = {0, 0, 0, 0};
+        int n_alive = 0;
+        for (int g = 0; g < batch_; ++g) {
+            const u8 bid = bucket_id_u8[g];
+            if (bid == 255U) {
+                continue;
+            }
+            if (bid >= 4U) {
+                throw std::invalid_argument(
+                    "pack_rollout_step_flat_3opp_u32: bucket_id_u8 must be in {0, 1, 2, 3, 255}"
+                );
+            }
+            ++n_alive;
+            const int k = static_cast<int>(bid);
+            const int j = n[k]++;
+            if (j < fb.layout.b[k]) {
+                fb.gids[k].ptr[j] = g;
+            }
+        }
+        const bool overflow = (n[0] > b_h) || (n[1] > b_o0) || (n[2] > b_o1) || (n[3] > b_o2);
+        for (int k = 0; k < 4; ++k) {
+            fb.last_counts[k] = n[k];
+            fb.counts.ptr[k] = static_cast<i32>(n[k]);
+            const int fill_from = std::min(n[k], fb.layout.b[k]);
+            for (int j = fill_from; j < fb.layout.b[k]; ++j) {
+                fb.gids[k].ptr[j] = -1;
+            }
+        }
+        fb.last_n_alive = n_alive;
+        fb.last_overflow = overflow;
+        if (overflow) {
+            return fb;
+        }
+        pack_flat_part4_payload(bf, fb, n);
+        return fb;
+    }
+
     // Wave-8.5C Method 2: Flat 1D uint32 zero-transpose H2D eval partitioner with dead-game skipping.
     // Skips games where `done_mask[g] != 0 || legal_counts[g] <= 0`. Returns immediately with
     // `overflow = true` (zero OOB writes) if `n_maj > b_maj || n_min > b_min`.
@@ -3844,6 +4126,90 @@ private:
         }
     }
 
+    static void validate_kyoku_specs(const KyokuSpecArrays& specs) {
+        if (specs.round_idx == nullptr || specs.honba == nullptr ||
+            specs.riichi_sticks == nullptr || specs.scores_4 == nullptr ||
+            specs.init_dealer == nullptr || specs.seeds == nullptr) {
+            throw std::invalid_argument("reset_cohort_from_kyoku_specs: null spec pointer");
+        }
+    }
+
+    void reset_single_lane_from_kyoku_spec(
+        int cohort,
+        int g,
+        int spec_idx,
+        const KyokuSpecArrays& specs,
+        bool encode_priv
+    ) noexcept {
+        auto& st = states_[cohort];
+        auto& sd = seeds_[cohort];
+        auto& dl = deals_[cohort];
+        auto& gg = game_gen_[cohort];
+        auto& bf = bufs_[cohort];
+
+        const int max_rk = static_cast<int>(ecfg_.round_limit) +
+            (ecfg_.rules.enable_west_round ? kSuddenDeathRounds : 0);
+        const int rk = clamp_int(specs.round_idx[spec_idx], 0, max_rk);
+        const int hb = std::max(0, specs.honba[spec_idx]);
+        const int ky = clamp_int(specs.riichi_sticks[spec_idx], 0, 127);
+        const int init_d = specs.init_dealer[spec_idx] & 3;
+        const int cur_d = (init_d + rk) & 3;
+
+        gg[g] += 1ULL;
+        sd[g] = specs.seeds[spec_idx];
+        dl[g] = 0U;
+        WallSlot slot;
+        const u32 wall_key = ecfg_.crn_round_wall_key ? crn_wall_key(rk, hb) : dl[g];
+        prepare_next_wall(tables_, ecfg_.rules, sd[g], wall_key, slot);
+        ++dl[g];
+
+        State& s = st[g];
+        reset_state(s);
+        s.current_player = static_cast<i8>(cur_d);
+        s.round.dealer = static_cast<i8>(cur_d);
+        s.round.round = static_cast<i8>(rk);
+        s.round.round_limit = ecfg_.round_limit;
+        s.round.honba = hb;
+        s.round.kyotaku = static_cast<i8>(ky);
+        s.round.per_seat_queues = ecfg_.per_seat_draw_queues ? 1U : 0U;
+        calc_wind(init_d, s.round.init_wind);
+        calc_wind(cur_d, s.round.seat_wind);
+        const i32* sc_src = specs.scores_4 + static_cast<std::size_t>(spec_idx) * 4U;
+        for (int p = 0; p < kPlayers; ++p) {
+            const i32 raw = sc_src[p];
+            s.round.score[p] =
+                specs.scores_in_pts ? ((raw >= 0) ? ((raw + 50) / 100) : ((raw - 50) / 100)) : raw;
+        }
+        init_round_from_prepared<false>(tables_, s, slot.round, ecfg_.rules);
+
+        bf.prev_actor_seat.ptr[g] = static_cast<i32>(s.current_player);
+        bf.term_done.ptr[g] = 0U;
+        bf.kyoku_done.ptr[g] = 0U;
+        bf.kyoku_open_mask.ptr[g] = 0U;
+        bf.is_terminated.ptr[g] = 0U;
+        bf.dead_cleared.ptr[g] = 0U;
+        bf.fork_frozen.ptr[g] = 0U;
+        bf.step_call_opp.ptr[g] = 0U;
+        bf.step_call_chosen.ptr[g] = 0U;
+        bf.step_riichi_opp.ptr[g] = 0U;
+        bf.step_riichi_ch.ptr[g] = 0U;
+        bf.step_win_legal.ptr[g] = 0U;
+        bf.step_win_chosen.ptr[g] = 0U;
+        bf.step_ron.ptr[g] = 0U;
+        bf.step_tsumo.ptr[g] = 0U;
+        for (int p = 0; p < 4; ++p) {
+            bf.kyoku_dama_win_mask.ptr[g * 4 + p] = 0U;
+            bf.kyoku_open_win_mask.ptr[g * 4 + p] = 0U;
+            bf.term_rank4.ptr[g * 4 + p] = 0;
+            bf.rewards4.ptr[g * 4 + p] = 0.0F;
+            bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
+        }
+        if (enable_aivat_vr2_) {
+            reset_aivat_lane(cohort, g);
+        }
+        encode_game_into_scratch(cohort, g, encode_priv);
+    }
+
     void pack_flat_part_payload(const CohortBuffers& bf, FlatPartBuffer& fb, int n_maj, int n_min) {
         const auto& L = fb.layout;
         const int b_maj = L.b_maj;
@@ -3963,6 +4329,87 @@ private:
 
         fb.dirty_maj = n_maj;
         fb.dirty_min = n_min;
+    }
+
+    void pack_flat_part4_payload(const CohortBuffers& bf, FlatPart4Buffer& fb, const int n[4]) {
+        const auto& L = fb.layout;
+        u32* flat = fb.flat_u32.ptr;
+        if (flat == nullptr) {
+            for (int k = 0; k < 4; ++k) {
+                fb.dirty[k] = 0;
+            }
+            return;
+        }
+
+        int work[4] = {};
+        int off[4] = {};
+        int total_work = 0;
+        for (int k = 0; k < 4; ++k) {
+            work[k] = std::max(n[k], fb.dirty[k]);
+            off[k] = total_work;
+            total_work += work[k];
+        }
+
+        u32* meta = flat + L.meta_i32.start;
+        u32* el_ptr[4] = {};
+        u32* lc_ptr[4] = {};
+        std::size_t moff = 0;
+        for (int k = 0; k < 4; ++k) {
+            const auto bk = static_cast<std::size_t>(L.b[k]);
+            el_ptr[k] = meta + moff;
+            lc_ptr[k] = meta + moff + bk;
+            moff += 2U * bk;
+        }
+
+        if (total_work > 0) {
+            pool_.parallel_for_dynamic(total_work, 32, [&](int lo, int hi) {
+                for (int slot = lo; slot < hi; ++slot) {
+                    int k = 0;
+                    while (k < 3 && slot >= off[k + 1]) {
+                        ++k;
+                    }
+                    const int j = slot - off[k];
+                    const std::size_t ju = static_cast<std::size_t>(j);
+                    if (j < n[k]) {
+                        const std::size_t gu = static_cast<std::size_t>(fb.gids[k].ptr[j]);
+                        std::memcpy(
+                            flat + L.tok_u16[k].start + ju * 39U * 64U,
+                            bf.tok_pub_pad128.ptr + gu * 39U * 128U,
+                            39U * 128U * sizeof(u16)
+                        );
+                        std::memcpy(
+                            flat + L.ev_u32[k].start + ju * 72U,
+                            bf.events_u32.ptr + gu * 72U,
+                            72U * sizeof(u32)
+                        );
+                        std::memcpy(
+                            flat + L.desc_bk_i8[k].start + ju * 32U * 4U,
+                            bf.desc_bk.ptr + gu * 32U * 16U,
+                            32U * 16U
+                        );
+                        el_ptr[k][ju] = static_cast<u32>(bf.event_lens.ptr[gu]);
+                        lc_ptr[k][ju] = static_cast<u32>(bf.legal_counts.ptr[gu]);
+                    } else {
+                        std::memset(
+                            flat + L.tok_u16[k].start + ju * 39U * 64U,
+                            0,
+                            39U * 128U * sizeof(u16)
+                        );
+                        std::memset(flat + L.ev_u32[k].start + ju * 72U, 0, 72U * sizeof(u32));
+                        std::memset(flat + L.desc_bk_i8[k].start + ju * 32U * 4U, 0, 32U * 16U);
+                    }
+                }
+            });
+        }
+
+        for (int k = 0; k < 4; ++k) {
+            for (int j = n[k]; j < L.b[k]; ++j) {
+                const std::size_t ju = static_cast<std::size_t>(j);
+                el_ptr[k][ju] = 0U;
+                lc_ptr[k][ju] = 1U;
+            }
+            fb.dirty[k] = n[k];
+        }
     }
 
     static int validate_positive(const char* name, int val) {

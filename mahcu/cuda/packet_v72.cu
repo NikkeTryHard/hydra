@@ -2023,13 +2023,14 @@ __global__ void __launch_bounds__(kV72Stage2BBlock, 4) v72_tenpai_dama_yaku_kern
                         actor_mc,
                         actor_concealed,
                         1ULL << static_cast<u32>(w),
-                        nullptr,
+                        live_unseen,
                         round_wind,
                         actor_sw,
                         omote_dora,
                         cfg.rules.use_red_fives,
                         cfg.rules.enable_single_double_yakuman,
-                        &sctx
+                        &sctx,
+                        true
                     );
                     write_dama_row(w, dw);
                     if (dw.dama_han_live_avg > best_dama_han) {

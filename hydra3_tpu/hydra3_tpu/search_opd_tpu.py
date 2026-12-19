@@ -16,7 +16,7 @@ Plugs into the 14m Dual-512 Pallas forward API (`forward_model`, `RolloutInferPa
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -36,8 +36,9 @@ KIND_PASS, KIND_DISCARD, KIND_TSUMOGIRI, KIND_RIICHI_DISCARD = 0, 1, 2, 3
 KIND_CHI, KIND_PON, KIND_DAIMINKAN, KIND_ANKAN, KIND_KAKAN = 4, 5, 6, 7, 8
 KIND_RON, KIND_TSUMO = 9, 10
 # Public wire indices (mahcu/include/mahcu/token_wire_v72.hpp:1295,1491-1607)
-TOK_OPP_SEAT_SLICE = slice(35, 38)
+TOK_HERO_SEAT_ROW, TOK_OPP_SEAT_SLICE = 34, slice(35, 38)
 TOK_SEAT_COL_RIICHI, TOK_MATCH_ROW = 94, 38
+TOK_MATCH_COL_LIVE_WALL_LT4, TOK_MATCH_COL_IS_HAITEI = 16, 17
 TOK_MATCH_COL_WEST_CONT, TOK_MATCH_COL_OPP_RIICHI_ANY = 97, 102
 TOK_MATCH_COL_OORASU, TOK_MATCH_COL_CERT_BOTTOM, TOK_MATCH_COL_CERT_TOP = 107, 114, 115
 TOK_MATCH_COL_STILL_4TH_ENDS = 116
@@ -97,8 +98,25 @@ def extract_public_turn_flags(
     is_oorasu = (tok_f[:, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU] > 0.5) | (
         tok_f[:, TOK_MATCH_ROW, TOK_MATCH_COL_WEST_CONT] > 0.5
     )
-    is_cb = tok_f[:, TOK_MATCH_ROW, TOK_MATCH_COL_CERT_BOTTOM] > 0.5
-    cb_mask = valid & (kind == KIND_TSUMO) & is_cb[:, None] & (lc[:, None] >= 2)
+    # RC-7 unified ura-certified CertBottom: Tsumo uses col 114 (exact combinatorial ura DP +
+    # live_wall > 0); Ron uses col 116 strictly when non-Riichi (0 ura reachable) & non-Haitei.
+    # NEVER suppress Riichi Ron on pre-ura col 116 alone!
+    is_cb_tsumo = tok_f[:, TOK_MATCH_ROW, TOK_MATCH_COL_CERT_BOTTOM] > 0.5
+    hero_riichi = tok_f[:, TOK_HERO_SEAT_ROW, TOK_SEAT_COL_RIICHI] > 0.5
+    is_haitei_end = tok_f[:, TOK_MATCH_ROW, TOK_MATCH_COL_IS_HAITEI] > 0.5
+    is_cb_ron = (
+        (tok_f[:, TOK_MATCH_ROW, TOK_MATCH_COL_STILL_4TH_ENDS] > 0.5)
+        & (~hero_riichi)
+        & (~is_haitei_end)
+    )
+    cb_mask = (
+        valid
+        & (lc[:, None] >= 2)
+        & (
+            ((kind == KIND_TSUMO) & is_cb_tsumo[:, None])
+            | ((kind == KIND_RON) & is_cb_ron[:, None])
+        )
+    )
     is_ct = tok_f[:, TOK_MATCH_ROW, TOK_MATCH_COL_CERT_TOP] > 0.5
     ct_mask = valid & ((kind == KIND_RON) | (kind == KIND_TSUMO)) & is_ct[:, None]
     return PublicTurnFlags(is_rii, is_oorasu, is_opp_rii, has_meld, cb_mask, ct_mask)
@@ -171,25 +189,27 @@ def select_stage2_escalation(
     legal_counts: jax.Array,
     is_riichi_node: jax.Array,
     is_oorasu: jax.Array,
-    tau: float = 0.03,
-    margin_delta: float = 0.035,
+    tau: float = 0.07,
+    margin_delta: float = 0.025,
     *,
     desc_bk: jax.Array | None = None,
+    dedup_margin_gate: float | None = None,
 ) -> jax.Array:
     """Tier-1 -> Stage-2 escalation gate `[B]` bool.
 
     Escalates Stage-1 disagreements with Actor (`argmax != prior_best`, ignoring same-tile
     `DISCARD <-> TSUMOGIRI` twins when `desc_bk` is provided), razor-close utility margin
     against the best distinct action (`< margin_delta`), Riichi/Dama nodes, or South-4/West Oorasu.
+    When `dedup_margin_gate` is set, Riichi/Oorasu nodes additionally require a contested prior
+    margin (`dedup_margin < dedup_margin_gate`) or Stage-1 disagreement.
     """
     lc = legal_counts.astype(jnp.int32)
     k_max = actor_logits.shape[-1]
     valid = _valid_mask(lc, k_max)
     lg = actor_logits.astype(jnp.float32)
     log_pi, _ = _masked_log_softmax_probs(lg, valid)
-    prior_best = jnp.argmax(jnp.where(valid, lg, jnp.float32(_NEG_INF_MASK)), axis=-1).astype(
-        jnp.int32
-    )
+    masked_lg = jnp.where(valid, lg, jnp.float32(_NEG_INF_MASK))
+    prior_best = jnp.argmax(masked_lg, axis=-1).astype(jnp.int32)
 
     s1_u = q_bar_0.astype(jnp.float32) + jnp.float32(max(float(tau), 0.0)) * log_pi
     s1_m = jnp.where(valid, s1_u, jnp.float32(_NEG_INF_MASK))
@@ -206,13 +226,23 @@ def select_stage2_escalation(
         )
         razor_close = has_distinct & ((s1_best_val - best_distinct_u) < jnp.float32(margin_delta))
         disagree = (s1_best != prior_best) & (~twin_of_s1[rows, prior_best])
+        twin_of_pri = _same_tile_discard_twin_mask(desc_bk, prior_best, valid)
+        is_pri = jnp.arange(k_max, dtype=jnp.int32)[None, :] == prior_best[:, None]
+        pri_other = valid & (~is_pri) & (~twin_of_pri)
+        pri_top1 = jnp.max(masked_lg, axis=-1)
+        pri_other_max = jnp.max(jnp.where(pri_other, lg, jnp.float32(_NEG_INF_MASK)), axis=-1)
+        dedup_margin = jnp.where(jnp.any(pri_other, axis=-1), pri_top1 - pri_other_max, 1.0e6)
     else:
         top2_u, _ = lax.top_k(s1_m, 2)
         razor_close = (top2_u[:, 0] - top2_u[:, 1]) < jnp.float32(margin_delta)
         disagree = s1_best != prior_best
-    return (lc >= 2) & (
-        disagree | razor_close | is_riichi_node.astype(jnp.bool_) | is_oorasu.astype(jnp.bool_)
-    )
+        top2_lg, _ = lax.top_k(masked_lg, 2)
+        dedup_margin = top2_lg[:, 0] - top2_lg[:, 1]
+
+    special_node = is_riichi_node.astype(jnp.bool_) | is_oorasu.astype(jnp.bool_)
+    if dedup_margin_gate is not None:
+        special_node = special_node & ((dedup_margin < jnp.float32(dedup_margin_gate)) | disagree)
+    return (lc >= 2) & (disagree | razor_close | special_node)
 
 
 def make_stage1_privq_broadcast_fn(
@@ -383,6 +413,41 @@ def _soft_value_star(
     )
 
 
+def _pairwise_discard_twins(
+    desc_bk: jax.Array, act_ok: jax.Array, lg: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Return `(is_twin_ij [G, K, K], is_dup_twin [G, K])` collapsing `(DISCARD, TSUMOGIRI)` twins."""
+    k_max = int(act_ok.shape[-1])
+    kind = desc_bk[:, :, DESC_COL_KIND].astype(jnp.int32)
+    face = desc_bk[:, :, DESC_COL_PRIMARY_FACE].astype(jnp.int32)
+    red = desc_bk[:, :, DESC_COL_PRIMARY_RED].astype(jnp.int32)
+    opp_kind = ((kind[:, :, None] == KIND_DISCARD) & (kind[:, None, :] == KIND_TSUMOGIRI)) | (
+        (kind[:, :, None] == KIND_TSUMOGIRI) & (kind[:, None, :] == KIND_DISCARD)
+    )
+    same_tile = (
+        (face[:, :, None] >= 0)
+        & (face[:, :, None] == face[:, None, :])
+        & (red[:, :, None] == red[:, None, :])
+    )
+    is_twin_ij = act_ok[:, :, None] & act_ok[:, None, :] & opp_kind & same_tile
+    idx_k = jnp.arange(k_max, dtype=jnp.int32)
+    other_beats = (lg[:, None, :] > lg[:, :, None]) | (
+        (lg[:, None, :] == lg[:, :, None]) & (idx_k[None, None, :] < idx_k[None, :, None])
+    )
+    is_dup_twin = jnp.any(is_twin_ij & other_beats, axis=-1)
+    return is_twin_ij, is_dup_twin
+
+
+def _weighted_pair_var(
+    d_gk: jax.Array, w_gk: jax.Array, sum_w2: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Compute weighted mean and Kish-Bessel variance of `E_w[d]` over axis 1."""
+    mu = jnp.einsum("gk,gk->g", w_gk, d_gk)
+    var_pop = jnp.einsum("gk,gk->g", w_gk, (d_gk - mu[:, None]) ** 2)
+    bessel = jnp.where(sum_w2 < 1.0 - 1.0e-5, 1.0 / jnp.maximum(1.0 - sum_w2, 1.0e-5), 1.0)
+    return mu, jnp.maximum(var_pop * bessel * sum_w2, 0.0)
+
+
 def compute_purified_search_target(
     actor_logits: jax.Array,
     legal_counts: jax.Array,
@@ -397,6 +462,9 @@ def compute_purified_search_target(
     eq_logits: jax.Array | None = None,
     cert_bottom_mask: jax.Array | None = None,
     cert_top_mask: jax.Array | None = None,
+    desc_bk: jax.Array | None = None,
+    leaf_latched: jax.Array | None = None,
+    w_norm_s2: jax.Array | None = None,
     tau_opd: float | jax.Array = 0.10,
     beta_eq: float = 0.02,
     c_q: float = 0.45,
@@ -404,13 +472,44 @@ def compute_purified_search_target(
     ess_min_ratio: float = 0.25,
     jensen_thresh: float = 0.15,
     jensen_scale: float = 0.20,
-    welch_z0: float = 1.25,
+    welch_z0: float = 1.50,
+    sigma_epi: float = 0.015,
     surp_floor: float = 0.25,
     surp_cap: float = 3.0,
     stage2_rollout_blend: float = 1.0,
+    mfmc_gamma_min: float = 0.60,
+    mfmc_gamma_max: float = 0.90,
+    allow_self_eq: bool = False,
+    enable_safety_guard: bool = True,
+    use_safety_guard: bool = True,
+    use_split_half_guard: bool = True,
+    guard_z_min: float = 1.50,
+    guard_min_pi: float = 0.08,
+    guard_kan_min_pi: float = 0.30,
+    guard_kan_z_min: float = 2.0,
+    guard_blueprint_veto_pi: float = 0.85,
+    guard_blueprint_veto_z: float = 2.20,
 ) -> PurifiedSearchTarget:
-    """Compute CV + Action-Specific Completed-Q + Theorem-G4 Jensen + Obscuro + God Eq target."""
-    g_sz, k_worlds, k_max = q_priv_0.shape
+    """Compute MFMC CV + Completed-Q + Theorem-G4 Jensen + Epistemic Obscuro + God Eq target.
+
+    Enforces:
+    - Fail-fast `ValueError` when `beta_eq > 0` and `eq_logits is None` (unless `allow_self_eq`).
+    - Exact same-tile `(DISCARD, TSUMOGIRI)` canonical twin deduplication (dropping the lower-logit
+      twin without summing probs, preserving exact `prior_best == argmax(lg, act_ok)` and
+      `sigma_star == pi` at `Q == 0`) when `desc_bk` is passed.
+    - True nested CRN `K_1 > K_2` MFMC CV with interleaved even/odd split-half shrunk `gamma`
+      (and clean CV skip when `mfmc_gamma_max <= 0`).
+    - Epistemic-floored `se_eff = sqrt(se_d^2 + sigma_epi^2)` and 4-way override safety guard
+      with interleaved even/odd split-half world sign agreement.
+    """
+    if float(beta_eq) > 0.0 and eq_logits is None and not allow_self_eq:
+        raise ValueError(
+            "compute_purified_search_target: beta_eq > 0 requires explicit eq_logits "
+            "(eq_logits=None silently collapses prior_mix === log_pi). Pass equilibrium anchor "
+            "logits, set beta_eq=0.0, or explicitly opt in via allow_self_eq=True."
+        )
+
+    g_sz, k1_worlds, k_max = q_priv_0.shape
     lc = legal_counts.astype(jnp.int32)
     valid = _valid_mask(lc, k_max)
     lg = actor_logits.astype(jnp.float32)
@@ -425,27 +524,122 @@ def compute_purified_search_target(
     act_ok = valid & (~suppress_cb)
 
     log_pi, pi = _masked_log_softmax_probs(lg, act_ok)
-    log_eq, _ = _masked_log_softmax_probs(eq_f, act_ok)
-    prior_best = jnp.argmax(jnp.where(act_ok, lg, jnp.float32(_NEG_INF_MASK)), axis=-1)
 
-    # 1. Stage-1 belief-averaged PrivQ & Rao-Blackwellized Control Variate on shortlist S
+    if desc_bk is not None:
+        is_twin_ij, is_dup_twin = _pairwise_discard_twins(desc_bk, act_ok, lg)
+        act_canon = act_ok & (~is_dup_twin)
+        log_pi_c, pi_canon = _masked_log_softmax_probs(lg, act_canon)
+        log_eq_c, _ = (
+            _masked_log_softmax_probs(eq_f, act_canon)
+            if eq_logits is not None
+            else (log_pi_c, pi_canon)
+        )
+        prior_best = jnp.argmax(
+            jnp.where(act_canon, lg, jnp.float32(_NEG_INF_MASK)), axis=-1
+        ).astype(jnp.int32)
+    else:
+        is_twin_ij = None
+        is_dup_twin = None
+        act_canon = act_ok
+        log_pi_c, pi_canon = log_pi, pi
+        log_eq_c, _ = (
+            _masked_log_softmax_probs(eq_f, act_canon)
+            if eq_logits is not None
+            else (log_pi_c, pi_canon)
+        )
+        prior_best = jnp.argmax(jnp.where(act_ok, lg, jnp.float32(_NEG_INF_MASK)), axis=-1).astype(
+            jnp.int32
+        )
+
+    # 1. Stage-1 belief-averaged PrivQ & Nested CRN MFMC Control Variate on shortlist S
     q_bar_0 = jnp.where(valid, jnp.einsum("gk,gka->ga", w_f, q0_f), 0.0)
-    has_worlds = jnp.sum(w_f, axis=-1) > 0.5
-    sum_w2 = jnp.sum(w_f * w_f, axis=-1)
-    n_ess = jnp.where(has_worlds & (sum_w2 > 1.0e-30), 1.0 / jnp.maximum(sum_w2, 1.0e-30), 0.0)
+    has_worlds_s1 = jnp.sum(w_f, axis=-1) > 0.5
+    sum_w2_s1 = jnp.sum(w_f * w_f, axis=-1)
+
+    use_mfmc_s1_var = False
+    gamma_mfmc_ga = jnp.ones((g_sz, k_max), dtype=jnp.float32)
 
     if u_leaf is not None:
-        in_s = valid if shortlist_mask is None else (shortlist_mask.astype(jnp.bool_) & valid)
-        q_base = q0_f if q_1ply is None else q_1ply.astype(jnp.float32)
         u_leaf_f = u_leaf.astype(jnp.float32)
+        k2_worlds = int(u_leaf_f.shape[1])
+        if k2_worlds > k1_worlds:
+            raise ValueError(f"u_leaf K_2={k2_worlds} exceeds q_priv_0 K_1={k1_worlds}")
+        if w_norm_s2 is not None:
+            w_s2 = w_norm_s2.astype(jnp.float32)
+        elif k2_worlds == k1_worlds:
+            w_s2 = w_f
+        else:
+            w_sub = w_f[:, :k2_worlds]
+            ws = jnp.sum(w_sub, axis=-1, keepdims=True)
+            w_s2 = jnp.where(ws > 1.0e-30, w_sub / jnp.maximum(ws, 1.0e-30), 0.0)
+        has_worlds = jnp.sum(w_s2, axis=-1) > 0.5
+        sum_w2 = jnp.sum(w_s2 * w_s2, axis=-1)
+        n_ess = jnp.where(has_worlds & (sum_w2 > 1.0e-30), 1.0 / jnp.maximum(sum_w2, 1.0e-30), 0.0)
+
+        in_s = valid if shortlist_mask is None else (shortlist_mask.astype(jnp.bool_) & valid)
+        q0_s2 = q0_f[:, :k2_worlds, :]
+        q_base = q0_s2 if q_1ply is None else q_1ply.astype(jnp.float32)
         alpha_blend = min(max(float(stage2_rollout_blend), 0.0), 1.0)
         if alpha_blend < 1.0:
             a_f = jnp.float32(alpha_blend)
-            u_leaf_eff = (jnp.float32(1.0) - a_f) * q_base + a_f * u_leaf_f
+            u_blended = (jnp.float32(1.0) - a_f) * q_base + a_f * u_leaf_f
+            if leaf_latched is not None:
+                u_leaf_eff = jnp.where(leaf_latched.astype(jnp.bool_), u_leaf_f, u_blended)
+            else:
+                u_leaf_eff = u_blended
         else:
             u_leaf_eff = u_leaf_f
-        cv_diff = u_leaf_eff - q_base
-        q_cv = q_bar_0 + jnp.einsum("gk,gka->ga", w_f, cv_diff)
+
+        is_nested_mfmc = (k1_worlds > k2_worlds) or (q_1ply is not None)
+        g_hi_py = min(max(float(mfmc_gamma_max), 0.0), 1.0)
+        g_lo_py = min(max(float(mfmc_gamma_min), 0.0), g_hi_py)
+        g_lo = jnp.float32(g_lo_py)
+        g_hi = jnp.float32(g_hi_py)
+        g_mid = jnp.float32(0.5) * (g_lo + g_hi)
+        if g_hi_py <= 0.0:
+            gamma_mfmc_ga = jnp.zeros((g_sz, k_max), dtype=jnp.float32)
+            q_w_cv = u_leaf_eff
+            q_cv = jnp.einsum("gk,gka->ga", w_s2, u_leaf_eff)
+        elif is_nested_mfmc:
+            use_mfmc_s1_var = k1_worlds > k2_worlds
+            if k2_worlds >= 4:
+                k_ar2 = jnp.arange(k2_worlds, dtype=jnp.int32)
+                k_valid2 = w_s2 > 0.0
+                m0 = (((k_ar2 & 1) == 0)[None, :] & k_valid2).astype(jnp.float32)
+                m1 = (((k_ar2 & 1) == 1)[None, :] & k_valid2).astype(jnp.float32)
+
+                def _split_gamma(h_mask: jax.Array) -> jax.Array:
+                    wh = w_s2 * h_mask
+                    wh_s = jnp.sum(wh, axis=-1, keepdims=True)
+                    wn = jnp.where(wh_s > 1.0e-30, wh / jnp.maximum(wh_s, 1.0e-30), 0.0)
+                    mu_u = jnp.einsum("gk,gka->ga", wn, u_leaf_eff)
+                    mu_q = jnp.einsum("gk,gka->ga", wn, q_base)
+                    du = u_leaf_eff - mu_u[:, None, :]
+                    dq = q_base - mu_q[:, None, :]
+                    cov_uq = jnp.einsum("gk,gka->ga", wn, du * dq)
+                    var_q = jnp.einsum("gk,gka->ga", wn, dq * dq)
+                    raw_g = jnp.where(
+                        (wh_s > 1.0e-12) & (var_q > 1.0e-6),
+                        cov_uq / jnp.maximum(var_q, 1.0e-6),
+                        g_mid,
+                    )
+                    return jnp.clip(raw_g, g_lo, g_hi)
+
+                g_for_h0 = _split_gamma(m1)
+                g_for_h1 = _split_gamma(m0)
+                gamma_gka = jnp.where(
+                    ((k_ar2 & 1) == 0)[None, :, None], g_for_h0[:, None, :], g_for_h1[:, None, :]
+                )
+            else:
+                gamma_gka = jnp.full((g_sz, k2_worlds, k_max), g_mid, dtype=jnp.float32)
+            gamma_mfmc_ga = jnp.einsum("gk,gka->ga", w_s2, gamma_gka)
+            q_w_cv = u_leaf_eff + gamma_gka * (q_bar_0[:, None, :] - q_base)
+            q_cv = jnp.einsum("gk,gka->ga", w_s2, q_w_cv)
+        else:
+            cv_diff = u_leaf_eff - q_base
+            q_cv = q_bar_0 + jnp.einsum("gk,gka->ga", w_s2, cv_diff)
+            q_w_cv = q0_s2 + cv_diff
+
         # 2. Action-Specific Gumbel Completed-Q (q_bar_0 + delta_anchor capped by v_mix)
         pi_s_r = jnp.where(in_s, pi, 0.0)
         pi_s_z = jnp.sum(pi_s_r, axis=-1, keepdims=True)
@@ -458,47 +652,66 @@ def compute_purified_search_target(
         q_unr = jnp.minimum(q_bar_0 + d_anc[:, None], v_mix[:, None])
         has_s = jnp.any(in_s, axis=-1, keepdims=True)
         q_completed = jnp.where(valid, jnp.where(has_s, jnp.where(in_s, q_cv, q_unr), q_bar_0), 0.0)
-        # P1-04: shift unrolled actions by (q_completed - q_bar_0) consistently in both Jensen and
-        # paired-CRN tensors so E_w[q_w_jensen] == q_completed and danger shifts never invert z_crn.
-        q_w_unr = q0_f + (q_completed - q_bar_0)[:, None, :]
-        q_w_jensen = jnp.where(in_s[:, None, :], q0_f + cv_diff, q_w_unr)
-        # P1-12: when Stage-1 and Stage-2 share the same K worlds (q_1ply is None), keep full
-        # paired world-sampling variance Var_k(u_leaf_k(a) - u_leaf_k(b)) in se_d instead of
-        # subtracting out q0_f variance; use q_bar_0 + cv_diff only when K_1 >> K_2 (q_1ply != None).
+        # Keep E_{w_s2}[q_w_jensen] == q_completed for exact Theorem-G4 Jensen gap >= 0.
+        q_w_unr = q0_s2 + (q_completed - q_bar_0)[:, None, :]
+        u_bar_s2 = jnp.einsum("gk,gka->ga", w_s2, u_leaf_eff)
+        q_w_jensen = jnp.where(
+            in_s[:, None, :], u_leaf_eff + (q_cv - u_bar_s2)[:, None, :], q_w_unr
+        )
         q_w_pair = (
             q_w_jensen
-            if q_1ply is None
-            else jnp.where(in_s[:, None, :], q_bar_0[:, None, :] + cv_diff, q_w_unr)
+            if (not is_nested_mfmc or g_hi_py <= 0.0)
+            else jnp.where(in_s[:, None, :], q_w_cv, q_w_unr)
         )
+        w_eff = w_s2
+        k_eff = k2_worlds
     else:
+        has_worlds = has_worlds_s1
+        sum_w2 = sum_w2_s1
+        n_ess = jnp.where(has_worlds & (sum_w2 > 1.0e-30), 1.0 / jnp.maximum(sum_w2, 1.0e-30), 0.0)
         q_completed, q_w_jensen, q_w_pair = q_bar_0, q0_f, q0_f
+        w_eff = w_f
+        k_eff = k1_worlds
 
     # 3. Exact Theorem-G4 Clairvoyance Jensen Gap: E_w[V*(Q_w)] - V*(E_w[Q_w]) >= 0
     tau_g = jnp.broadcast_to(jnp.asarray(tau_opd, dtype=jnp.float32), (g_sz,))
     beta_g = jnp.full((g_sz,), max(float(beta_eq), 0.0), dtype=jnp.float32)
     tb_g = jnp.maximum(tau_g + beta_g, 1.0e-6)
-    prior_mix = (tau_g / tb_g)[:, None] * log_pi + (beta_g / tb_g)[:, None] * log_eq
+    prior_mix = (tau_g / tb_g)[:, None] * log_pi_c + (beta_g / tb_g)[:, None] * log_eq_c
 
-    q_bar_j = jnp.einsum("gk,gka->ga", w_f, q_w_jensen)
-    v_god = _soft_value_star(q_bar_j, prior_mix, act_ok, tb_g[:, None])
-    v_pw = _soft_value_star(q_w_jensen, prior_mix[:, None], act_ok[:, None], tb_g[:, None, None])
-    v_clair = jnp.where(has_worlds, jnp.einsum("gk,gk->g", w_f, v_pw), v_god)
+    q_bar_j = jnp.einsum("gk,gka->ga", w_eff, q_w_jensen)
+    v_god = _soft_value_star(q_bar_j, prior_mix, act_canon, tb_g[:, None])
+    v_pw = _soft_value_star(q_w_jensen, prior_mix[:, None], act_canon[:, None], tb_g[:, None, None])
+    v_clair = jnp.where(has_worlds, jnp.einsum("gk,gk->g", w_eff, v_pw), v_god)
     delta_jensen = jnp.where(has_worlds, v_clair - v_god, 0.0)
 
-    # 4. Kish-ESS Paired-CRN Welch z_crn & Obscuro Soft Margin Purification
-    q_best = jnp.argmax(jnp.where(act_ok, q_completed, _NEG_INF_MASK), axis=-1)
-    not_best = act_ok & (jnp.arange(k_max, dtype=jnp.int32)[None, :] != q_best[:, None])
-    second_best = jnp.argmax(jnp.where(not_best, q_completed, _NEG_INF_MASK), axis=-1)
+    # 4. Kish-ESS Paired-CRN Epistemic-Floored Welch z_eff & Obscuro Soft Margin Purification
+    q_best = jnp.argmax(jnp.where(act_canon, q_completed, _NEG_INF_MASK), axis=-1).astype(jnp.int32)
+    not_best = act_canon & (jnp.arange(k_max, dtype=jnp.int32)[None, :] != q_best[:, None])
+    second_best = jnp.argmax(jnp.where(not_best, q_completed, _NEG_INF_MASK), axis=-1).astype(
+        jnp.int32
+    )
     has_sec = jnp.any(not_best, axis=-1)
     ref_idx = jnp.where(q_best != prior_best, prior_best, jnp.where(has_sec, second_best, q_best))
 
     g_ar = jnp.arange(g_sz, dtype=jnp.int32)[:, None]
-    k_ar = jnp.arange(k_worlds, dtype=jnp.int32)[None, :]
-    d_gk = q_w_pair[g_ar, k_ar, q_best[:, None]] - q_w_pair[g_ar, k_ar, ref_idx[:, None]]
-    mu_d = jnp.einsum("gk,gk->g", w_f, d_gk)
-    var_pop = jnp.einsum("gk,gk->g", w_f, (d_gk - mu_d[:, None]) ** 2)
-    bessel = jnp.where(sum_w2 < 1.0 - 1.0e-5, 1.0 / jnp.maximum(1.0 - sum_w2, 1.0e-5), 1.0)
-    se_d = jnp.sqrt(jnp.maximum(var_pop * bessel * sum_w2, 0.0))
+    k_ar_eff = jnp.arange(k_eff, dtype=jnp.int32)[None, :]
+    epi_var = jnp.float32(max(float(sigma_epi), 0.0) ** 2)
+
+    def _pair_mu_se(idx_a: jax.Array, idx_b: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        d_ab = q_w_pair[g_ar, k_ar_eff, idx_a[:, None]] - q_w_pair[g_ar, k_ar_eff, idx_b[:, None]]
+        mu_ab, var_ab = _weighted_pair_var(d_ab, w_eff, sum_w2)
+        if use_mfmc_s1_var:
+            k_ar1 = jnp.arange(k1_worlds, dtype=jnp.int32)[None, :]
+            rows1 = jnp.arange(g_sz, dtype=jnp.int32)
+            ga_pair = 0.5 * (gamma_mfmc_ga[rows1, idx_a] + gamma_mfmc_ga[rows1, idx_b])
+            d_s1 = q0_f[g_ar, k_ar1, idx_a[:, None]] - q0_f[g_ar, k_ar1, idx_b[:, None]]
+            _, var_s1 = _weighted_pair_var(d_s1, w_f, sum_w2_s1)
+            var_ab = var_ab + (ga_pair * ga_pair) * var_s1
+        se_eff = jnp.sqrt(jnp.maximum(var_ab, 0.0) + epi_var)
+        return mu_ab, se_eff, d_ab
+
+    mu_d, se_d, _ = _pair_mu_se(q_best, ref_idx)
     z_raw = jnp.clip(mu_d / jnp.maximum(se_d, 1.0e-4), -50.0, 50.0)
     z_crn = jnp.where(has_worlds & (lc >= 2) & (n_ess > 1.0) & has_sec, z_raw, 0.0)
 
@@ -511,22 +724,83 @@ def compute_purified_search_target(
     z_gate = jnp.ones_like(z2) if z0_f <= 0.0 else (z2 / (z2 + z0_f * z0_f))
     gamma_purif = valid_ok * ess_ok * j_pen * z_gate
 
-    # 5. Dual-KL God Equation sigma* (floor -60 keeps sigma* > 0 on all act_ok) + KataGo w_surp
-    q_center = q_completed - jnp.sum(pi * q_completed, axis=-1, keepdims=True)
+    # 5. Dual-KL God Equation on deduplicated canonical slots + zero-bias twin re-expansion
+    q_center = q_completed - jnp.sum(pi_canon * q_completed, axis=-1, keepdims=True)
     q_scaled = ((c_q * gamma_purif)[:, None] * q_center) / tb_g[:, None]
-    god_sc = jnp.where(act_ok, prior_mix + q_scaled, _NEG_INF_MASK)
-    ex_g = jnp.where(
-        act_ok, jnp.exp(jnp.maximum(god_sc - jnp.max(god_sc, -1, keepdims=True), -60.0)), 0.0
-    )
-    se_g = jnp.maximum(jnp.sum(ex_g, -1, keepdims=True), 1.0e-30)
-    sigma_star = jnp.where(act_ok, ex_g / se_g, 0.0)
+    god_sc = jnp.where(act_canon, prior_mix + q_scaled, _NEG_INF_MASK)
+    log_sig_dedup, sigma_dedup = _masked_log_softmax_probs(god_sc, act_canon)
 
+    if is_twin_ij is not None and is_dup_twin is not None:
+        canon_match = is_twin_ij & act_canon[:, None, :]
+        has_canon_twin = jnp.any(canon_match, axis=-1)
+        canon_twin_idx = jnp.argmax(canon_match.astype(jnp.int32), axis=-1)
+        canon_of_slot = jnp.where(
+            is_dup_twin & has_canon_twin,
+            canon_twin_idx,
+            jnp.arange(k_max, dtype=jnp.int32)[None, :],
+        )
+        delta_c = jnp.where(act_canon, log_sig_dedup - log_pi_c, 0.0)
+        delta_slot = jnp.take_along_axis(delta_c, canon_of_slot, axis=-1)
+        _, sigma_star = _masked_log_softmax_probs(log_pi + delta_slot, act_ok)
+    else:
+        sigma_star = sigma_dedup
+
+    cert_top_fired = jnp.zeros((g_sz,), dtype=jnp.bool_)
     if cert_top_mask is not None:
         ct_ok = cert_top_mask.astype(jnp.bool_) & valid
+        cert_top_fired = jnp.any(ct_ok, axis=-1)
         ct_oh = jax.nn.one_hot(jnp.argmax(ct_ok.astype(jnp.int32), -1), k_max, dtype=jnp.float32)
-        sigma_star = jnp.where(jnp.any(ct_ok, -1, keepdims=True), ct_oh, sigma_star)
+        sigma_star = jnp.where(cert_top_fired[:, None], ct_oh, sigma_star)
+        sigma_dedup = jnp.where(cert_top_fired[:, None], ct_oh, sigma_dedup)
 
-    best_idx = jnp.argmax(jnp.where(valid, sigma_star, -1.0), axis=-1).astype(jnp.int32)
+    best_god = jnp.argmax(
+        jnp.where(act_canon | cert_top_fired[:, None], sigma_dedup, jnp.float32(-1.0)), axis=-1
+    ).astype(jnp.int32)
+
+    # 6. 4-Way Safety Guard + Interleaved Split-Half World Sign Agreement on non-rule overrides
+    safety_guard_on = bool(enable_safety_guard) and bool(use_safety_guard)
+    if safety_guard_on and z0_f > 0.0:
+        rows_g = jnp.arange(g_sz, dtype=jnp.int32)
+        mu_ov, se_ov, d_ov = _pair_mu_se(best_god, prior_best)
+        z_ov = jnp.clip(mu_ov / jnp.maximum(se_ov, 1.0e-4), -50.0, 50.0)
+        if use_split_half_guard and k_eff >= 2:
+            k_valid_e = w_eff > 0.0
+            m0_e = (((k_ar_eff & 1) == 0) & k_valid_e).astype(jnp.float32)
+            m1_e = (((k_ar_eff & 1) == 1) & k_valid_e).astype(jnp.float32)
+            w0_s = jnp.sum(w_eff * m0_e, axis=-1)
+            w1_s = jnp.sum(w_eff * m1_e, axis=-1)
+            mu_h0 = jnp.sum(w_eff * m0_e * d_ov, axis=-1) / jnp.maximum(w0_s, 1.0e-30)
+            mu_h1 = jnp.sum(w_eff * m1_e * d_ov, axis=-1) / jnp.maximum(w1_s, 1.0e-30)
+            split_ok = jnp.where(
+                (w0_s > 1.0e-12) & (w1_s > 1.0e-12),
+                (mu_h0 > 0.0) & (mu_h1 > 0.0),
+                mu_ov > 0.0,
+            )
+        elif use_split_half_guard:
+            split_ok = mu_ov > 0.0
+        else:
+            split_ok = jnp.ones((g_sz,), dtype=jnp.bool_)
+        pi_cand = pi_canon[rows_g, best_god]
+        pi_pri = pi_canon[rows_g, prior_best]
+        if desc_bk is not None:
+            cand_kind = desc_bk[rows_g, best_god, DESC_COL_KIND].astype(jnp.int32)
+            is_kan = (cand_kind == KIND_ANKAN) | (cand_kind == KIND_KAKAN)
+        else:
+            is_kan = jnp.zeros((g_sz,), dtype=jnp.bool_)
+        ok_z = z_ov >= jnp.float32(guard_z_min)
+        ok_pi = pi_cand >= jnp.float32(guard_min_pi)
+        ok_kan = (~is_kan) | (
+            (pi_cand >= jnp.float32(guard_kan_min_pi)) & (z_ov >= jnp.float32(guard_kan_z_min))
+        )
+        ok_bp = (pi_pri <= jnp.float32(guard_blueprint_veto_pi)) | (
+            z_ov >= jnp.float32(guard_blueprint_veto_z)
+        )
+        ov_allowed = ok_z & ok_pi & ok_kan & ok_bp & split_ok
+        is_nonrule_ov = (lc >= 2) & (best_god != prior_best) & (~cert_top_fired)
+        best_idx = jnp.where(is_nonrule_ov & (~ov_allowed), prior_best, best_god).astype(jnp.int32)
+    else:
+        best_idx = best_god
+
     override_mask = (lc >= 2) & (best_idx != prior_best)
     sig_pos = act_ok & (sigma_star > 0.0)
     log_sig = jnp.log(jnp.where(sig_pos, sigma_star, 1.0))
@@ -619,6 +893,7 @@ def grpd_advantage_gate(
     return per_row * gate, gate
 
 
+@overload
 def opd_skew_kl_per_row(
     actor_logits: jax.Array,
     sigma_star: jax.Array,
@@ -630,14 +905,50 @@ def opd_skew_kl_per_row(
     clip_log_ratio: float = 3.0,
     ts_override_fkl: bool = False,
     ts_pi_thresh: float = 0.15,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    return_disc: Literal[False] = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]: ...
+
+
+@overload
+def opd_skew_kl_per_row(
+    actor_logits: jax.Array,
+    sigma_star: jax.Array,
+    legal_counts: jax.Array,
+    *,
+    alpha: float = 0.10,
+    srkl_weight: float = 0.85,
+    skl_weight: float = 0.15,
+    clip_log_ratio: float = 3.0,
+    ts_override_fkl: bool = False,
+    ts_pi_thresh: float = 0.15,
+    return_disc: Literal[True],
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]: ...
+
+
+def opd_skew_kl_per_row(
+    actor_logits: jax.Array,
+    sigma_star: jax.Array,
+    legal_counts: jax.Array,
+    *,
+    alpha: float = 0.10,
+    srkl_weight: float = 0.85,
+    skl_weight: float = 0.15,
+    clip_log_ratio: float = 3.0,
+    ts_override_fkl: bool = False,
+    ts_pi_thresh: float = 0.15,
+    return_disc: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
+    | tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
+):
     """Per-row analytical `srkl_w * SRKL(alpha) + skl_w * SKL(alpha)` for `[B, K]` dense logits.
 
     When `ts_override_fkl=True`, rows where search discovers a low-probability action
     (`tgt_t1 != act_t1` and `q[row, tgt_t1] < ts_pi_thresh`) are routed to clipped forward KL
     `1.0 * KL(p || q)` so reverse-KL vanishing gradients cannot stall discovery revival.
-    Returns `(per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1)` with `stop_gradient(sigma_star)`
-    and 100% NaN-safe finite masking on padded invalid action slots.
+    Returns `(per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1)` (plus `is_disc_f32` when
+    `return_disc=True`) with `stop_gradient(sigma_star)` and 100% NaN-safe finite masking on
+    padded invalid action slots.
     """
     lc = legal_counts.astype(jnp.int32)
     valid = _valid_mask(lc, actor_logits.shape[-1])
@@ -678,6 +989,11 @@ def opd_skew_kl_per_row(
         lr_fwd = lr_fwd_raw + lax.stop_gradient(jnp.clip(lr_fwd_raw, -c_lim, c_lim) - lr_fwd_raw)
         fkl_row = jnp.sum(jnp.where(p_pos, p * lr_fwd, 0.0), axis=-1)
         per_row = jnp.where(is_disc, fkl_row, per_row)
+        is_disc_f32 = is_disc.astype(jnp.float32)
+    else:
+        is_disc_f32 = jnp.zeros_like(per_row, dtype=jnp.float32)
+    if return_disc:
+        return per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1, is_disc_f32
     return per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1
 
 
@@ -709,7 +1025,7 @@ def opd_skew_kl_loss(
     """
     lc = legal_counts.astype(jnp.int32)
     valid = _valid_mask(lc, actor_logits.shape[-1])
-    per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1 = opd_skew_kl_per_row(
+    per_row, srkl_row, skl_row, row_ok, act_t1, tgt_t1, is_disc_f32 = opd_skew_kl_per_row(
         actor_logits,
         sigma_star,
         lc,
@@ -719,6 +1035,7 @@ def opd_skew_kl_loss(
         clip_log_ratio=clip_log_ratio,
         ts_override_fkl=ts_override_fkl,
         ts_pi_thresh=ts_pi_thresh,
+        return_disc=True,
     )
     adv_gate: jax.Array | None = None
     if grpd_adv is not None:
@@ -764,13 +1081,7 @@ def opd_skew_kl_loss(
         "opd_active_weight": w_sum,
     }
     if ts_override_fkl:
-        masked_lg = jnp.where(valid, actor_logits.astype(jnp.float32), jnp.float32(_NEG_INF_MASK))
-        q_prob = jnp.where(valid, jax.nn.softmax(masked_lg, axis=-1), 0.0)
-        q_at_tgt = lax.stop_gradient(
-            jnp.take_along_axis(q_prob, tgt_t1[..., None], axis=-1)[..., 0]
-        )
-        is_disc = row_ok & (tgt_t1 != act_t1) & (q_at_tgt < jnp.float32(ts_pi_thresh))
-        telemetry["opd_ts_fkl_rate"] = jnp.sum(w * is_disc.astype(jnp.float32)) * inv_w
+        telemetry["opd_ts_fkl_rate"] = jnp.sum(w * is_disc_f32) * inv_w
     if adv_gate is not None:
         telemetry["opd_grpd_gate_mean"] = jnp.sum(w * adv_gate) * inv_w
     return loss, telemetry

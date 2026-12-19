@@ -82,6 +82,16 @@ def _load_train_bnet_module():
     return mod
 
 
+def _load_train_h3grp2_module():
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "train_h3grp2_v72.py"
+    spec = importlib.util.spec_from_file_location("train_h3grp2_v72_mod", str(script_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _make_synthetic_hidden_batch(
     batch_size: int, seed: int = 123
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -689,12 +699,199 @@ def test_bnet_v73_safetensors_metadata_and_gate2_helpers() -> None:
     )
 
 
+def test_h3grp2_v2_markov_specs_grouped_split_and_5check_physics_gate() -> None:
+    """Verify H3GRP2 v2 Markov spec generator, source_hanchan_id split, hybrid weights & 5-Check Gate."""
+    mod = _load_train_h3grp2_module()
+
+    # 1. Auto Markov branch counts at 50k natural -> (+20k W4, +15k W1-3, +15k S4); tiny -> (0,0,0).
+    assert mod.resolve_markov_counts(50000, -1, -1, -1) == (20000, 15000, 15000)
+    assert mod.resolve_markov_counts(256, -1, -1, -1) == (0, 0, 0)
+    assert mod.resolve_markov_counts(256, 12, 8, 10) == (12, 8, 10)
+
+    # 2. Default CLI parser has --loss-mode hybrid, --markov-sample-weight 0.35, --hanchans 50000.
+    ns = mod.build_arg_parser().parse_args([])
+    assert ns.loss_mode == "hybrid"
+    assert math.isclose(ns.markov_sample_weight, 0.35, abs_tol=1.0e-6)
+    assert ns.hanchans == 50000
+    assert (
+        ns.markov_w4_hanchans == -1 and ns.markov_w13_hanchans == -1 and ns.markov_s4_hanchans == -1
+    )
+
+    # 3. Synthetic natural dataset + Stage-2 Markov kyoku specs -> exact conservation & sub-30k West.
+    n_nat = 40
+    rng = np.random.default_rng(721)
+    gk_nat = np.full((n_nat,), 7, dtype=np.int32)
+    hb_nat = np.zeros((n_nat,), dtype=np.int32)
+    ky_nat = np.zeros((n_nat,), dtype=np.int32)
+    sc_nat = np.tile(np.array([[28000.0, 26000.0, 24000.0, 22000.0]], dtype=np.float32), (n_nat, 1))
+    iw_nat = np.tile(np.array([[0, 1, 2, 3]], dtype=np.int32), (n_nat, 1))
+    x_nat = np.asarray(
+        encode_h3grp2_features(gk_nat, hb_nat, ky_nat, sc_nat, init_wind=iw_nat), dtype=np.float32
+    )
+    hid_nat = np.arange(n_nat, dtype=np.int32)
+    nat_ds = mod.KyokuDataset(
+        x_cur=x_nat,
+        x_next=x_nat,
+        is_last_kyoku=np.ones((n_nat,), dtype=np.bool_),
+        term_perm=rng.integers(0, 24, size=(n_nat,), dtype=np.int32),
+        hanchan_id=hid_nat,
+        grand_kyoku=gk_nat,
+        honba=hb_nat,
+        kyotaku=ky_nat,
+        scores_pts=sc_nat,
+        init_wind=iw_nat,
+        n_hanchans=n_nat,
+        n_west_hanchans=0,
+        n_oorasu_states=n_nat,
+        n_low_score_states=0,
+        source_hanchan_id=hid_nat.copy(),
+        sample_weight=np.ones((n_nat,), dtype=np.float32),
+        n_markov_hanchans=0,
+    )
+
+    specs = mod.generate_markov_kyoku_specs(nat_ds, n_w4=30, n_w13=24, n_s4=24, seed=721)
+    assert specs.round_idx.shape == (78,)
+    assert int(np.sum(specs.round_idx == 11)) == 30
+    assert int(np.sum((specs.round_idx >= 8) & (specs.round_idx <= 10))) == 24
+    assert int(np.sum(specs.round_idx == 7)) == 24
+    # Exact 100,000-pt conservation (`sum(scores_100) + 10*kyotaku == 1000`) & sub-30k on West rounds.
+    tot_100 = np.sum(specs.scores_100, axis=-1) + 10 * specs.riichi_sticks
+    assert np.all(tot_100 == 1000), f"Score conservation violated: {tot_100[:10]}"
+    assert np.all(np.min(specs.scores_100, axis=-1) >= 0)
+    west_m = specs.round_idx >= 8
+    assert np.all(np.max(specs.scores_100[west_m], axis=-1) < 300), "West specs must be <30k"
+
+    # 4. Grouped train/val split by source_hanchan_id prevents parent-child branch leakage.
+    mk_hid = np.arange(n_nat, n_nat + 20, dtype=np.int32)
+    mk_src = np.arange(0, 20, dtype=np.int32)  # branches derived from natural hanchans 0..19!
+    mk_ds = mod.KyokuDataset(
+        x_cur=x_nat[:20],
+        x_next=x_nat[:20],
+        is_last_kyoku=np.ones((20,), dtype=np.bool_),
+        term_perm=rng.integers(0, 24, size=(20,), dtype=np.int32),
+        hanchan_id=mk_hid,
+        grand_kyoku=np.full((20,), 11, dtype=np.int32),
+        honba=np.zeros((20,), dtype=np.int32),
+        kyotaku=np.zeros((20,), dtype=np.int32),
+        scores_pts=sc_nat[:20],
+        init_wind=iw_nat[:20],
+        n_hanchans=20,
+        n_west_hanchans=20,
+        n_oorasu_states=20,
+        n_low_score_states=0,
+        source_hanchan_id=mk_src,
+        sample_weight=np.full((20,), 0.35, dtype=np.float32),
+        n_markov_hanchans=20,
+    )
+    comb = mod.KyokuDataset.concat([nat_ds, mk_ds])
+    tr_ds, va_ds = mod.split_by_hanchan_id(comb, val_frac=0.20, seed=721)
+    assert set(tr_ds.resolved_source_ids().tolist()).isdisjoint(
+        set(va_ds.resolved_source_ids().tolist())
+    ), "source_hanchan_id leakage detected across train/val split!"
+
+    # 5. Sample-weighted hybrid step runs finite and respects 0.35 Markov weights.
+    st0 = init_h3grp2_state(seed=721)
+    st1, aux1 = mod._h3grp2_weighted_train_step(
+        st0,
+        x_cur=jnp.asarray(comb.x_cur[:16]),
+        x_next=jnp.asarray(comb.x_next[:16]),
+        is_last_kyoku=jnp.array([False] * 8 + [True] * 8, dtype=jnp.bool_),
+        term_perm_idx=jnp.asarray(comb.term_perm[:16]),
+        row_weight=jnp.array([1.0] * 8 + [0.35] * 8, dtype=jnp.float32),
+        mc_mix_nonterm=0.5,
+        lr=jnp.float32(1.0e-3),
+        weight_decay=1.0e-4,
+        ema_decay=0.99,
+        grad_clip=1.0,
+    )
+    assert math.isfinite(float(aux1["loss"])) and float(aux1["nonfinite"]) == 0.0
+    assert int(st1.step) == 1
+
+    # 6. 5-Check Physics Gate: passes on physically consistent oracle, catches W4 dealer inversion!
+    class _GoodOracle:
+        def predict_marginals_batch(
+            self,
+            scores_pts: np.ndarray,
+            grand_kyoku: np.ndarray,
+            honba: np.ndarray,
+            kyotaku: np.ndarray,
+            init_dealers: np.ndarray,
+        ) -> np.ndarray:
+            del honba, kyotaku, init_dealers
+            n = int(scores_pts.shape[0])
+            out = np.zeros((n, 4, 4), dtype=np.float32)
+            for i in range(n):
+                gk = int(grand_kyoku[i])
+                sc = scores_pts[i].astype(np.float64)
+                if gk == 0:
+                    out[i] = np.full((4, 4), 0.25, dtype=np.float32)
+                    continue
+                # Score + dealer renchan advantage + kamicha exact tie-break!
+                dlr = gk % 4
+                strength = (sc - 25000.0) / 5000.0
+                strength[dlr] += 0.65
+                strength += np.array([0.12, 0.04, -0.04, -0.12])
+                # Softmax over 24 perms -> exact doubly-stochastic marginals.
+                lp = np.zeros((24,), dtype=np.float64)
+                for pi, perm in enumerate(K_PERMS_24):
+                    lp[pi] = (
+                        3.0 * strength[perm[0]]
+                        + 1.0 * strength[perm[1]]
+                        - 1.0 * strength[perm[2]]
+                        - 3.0 * strength[perm[3]]
+                    )
+                lp -= np.max(lp)
+                p24 = np.exp(lp)
+                p24 /= np.sum(p24)
+                for pi, perm in enumerate(K_PERMS_24):
+                    for rk, s_id in enumerate(perm):
+                        out[i, s_id, rk] += float(p24[pi])
+            return out
+
+    good_gate = mod.run_h3grp2_physics_gate(
+        _GoodOracle(), val_ece=0.0008, oracle_max_diff=1.0e-6, cpp_max_diff=2.0e-6, verbose=False
+    )
+    assert good_gate["passed"], (
+        f"Expected 5-Check Physics Gate PASS, got {good_gate['failed_checks']}"
+    )
+    assert all(good_gate["checks"].values())
+
+    # Inject W4 dealer inversion & high ECE -> Check 2 and Check 4 MUST FAIL!
+    class _InvertedW4Oracle(_GoodOracle):
+        def predict_marginals_batch(
+            self,
+            scores_pts: np.ndarray,
+            grand_kyoku: np.ndarray,
+            honba: np.ndarray,
+            kyotaku: np.ndarray,
+            init_dealers: np.ndarray,
+        ) -> np.ndarray:
+            m = super().predict_marginals_batch(
+                scores_pts, grand_kyoku, honba, kyotaku, init_dealers
+            )
+            for i in range(int(scores_pts.shape[0])):
+                if int(grand_kyoku[i]) == 11:
+                    # Swap seat 3 (W4 dealer) and seat 2 -> reproduces live v1 W4 dealer inversion!
+                    tmp = m[i, 3].copy()
+                    m[i, 3] = m[i, 2]
+                    m[i, 2] = tmp
+            return m
+
+    bad_gate = mod.run_h3grp2_physics_gate(
+        _InvertedW4Oracle(), val_ece=0.0045, oracle_max_diff=1.0e-6, verbose=False
+    )
+    assert not bad_gate["passed"]
+    assert not bad_gate["checks"]["check2_close24_w4_dealer"]
+    assert not bad_gate["checks"]["check4_val_ece"]
+
+
 def main() -> int:
     tests = [
         test_h3grp2_perms_and_features,
         test_h3grp2_binary_abi_and_safetensors_roundtrip,
         test_h3grp2_doubly_stochastic_and_repricing,
         test_h3grp2_td0_and_terminal_convergence,
+        test_h3grp2_v2_markov_specs_grouped_split_and_5check_physics_gate,
         test_bnet_v73_param_count_and_suit_blocks,
         test_bnet_v73_forward_loss_grad_and_riichi_weight,
         test_bnet_v73_exact_conservation_and_hall_forbid,

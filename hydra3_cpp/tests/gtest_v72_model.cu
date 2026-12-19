@@ -1615,15 +1615,37 @@ TEST(V72Model, P0B1Norm90FdGradcheckEventGruInitAdamWMaskNonfiniteAndAtomicCkpt)
         return std::sqrt(var / static_cast<double>(v.size()));
     };
 
-    // 1. Event-GRU scratch init: dw1/dw2 ~ sqrt(2/5) ≈ 0.632, gru_wx/wh ~ 1/sqrt(128) ≈ 0.0884.
-    const double dw1_std = vec_std(download_slice("event_gru.dw1_w", m.master_f32));
-    const double dw2_std = vec_std(download_slice("event_gru.dw2_w", m.master_f32));
+    // 1. Event-GRU scratch init: Causal-Dirac dw1/dw2 (k=0..3 ~ N(0, 0.08), newest tap k=4 ~
+    //    +sqrt(2) + N(0, 0.08)) and gru_wx/wh ~ 1/sqrt(128) ≈ 0.0884.
+    auto check_dw_causal_dirac = [&](const std::string& name) {
+        const auto w = download_slice(name, m.master_f32);
+        const Sz k_taps = static_cast<Sz>(cfg.event_conv_k);
+        const Sz d_e = static_cast<Sz>(cfg.event_dim);
+        ASSERT_EQ(w.size(), k_taps * d_e) << name;
+        const Sz hist_n = (k_taps - 1U) * d_e;
+        std::vector<float> hist(w.begin(), w.begin() + static_cast<std::ptrdiff_t>(hist_n));
+        std::vector<float> tap_last(w.begin() + static_cast<std::ptrdiff_t>(hist_n), w.end());
+        double hist_mean = 0.0;
+        for (float x : hist) {
+            hist_mean += static_cast<double>(x);
+        }
+        hist_mean /= static_cast<double>(hist.size());
+        double tap_mean = 0.0;
+        for (float x : tap_last) {
+            tap_mean += static_cast<double>(x);
+        }
+        tap_mean /= static_cast<double>(tap_last.size());
+        EXPECT_NEAR(hist_mean, 0.0, 0.03) << name;
+        EXPECT_GT(vec_std(hist), 0.055) << name;
+        EXPECT_LT(vec_std(hist), 0.105) << name;
+        EXPECT_NEAR(tap_mean, std::sqrt(2.0), 0.05) << name;
+        EXPECT_GT(vec_std(tap_last), 0.055) << name;
+        EXPECT_LT(vec_std(tap_last), 0.105) << name;
+    };
+    check_dw_causal_dirac("event_gru.dw1_w");
+    check_dw_causal_dirac("event_gru.dw2_w");
     const double wx_std = vec_std(download_slice("event_gru.gru_wx", m.master_f32));
     const double wh_std = vec_std(download_slice("event_gru.gru_wh", m.master_f32));
-    EXPECT_GT(dw1_std, 0.50);
-    EXPECT_LT(dw1_std, 0.78);
-    EXPECT_GT(dw2_std, 0.50);
-    EXPECT_LT(dw2_std, 0.78);
     EXPECT_GT(wx_std, 0.080);
     EXPECT_LT(wx_std, 0.097);
     EXPECT_GT(wh_std, 0.080);
@@ -1923,6 +1945,68 @@ TEST(V72Model, P0B1Norm90FdGradcheckEventGruInitAdamWMaskNonfiniteAndAtomicCkpt)
         check_mask("scorer.b_out", false);
         check_mask("belief.b1_bias", false);
         check_mask("belief.w_b1_seat", true);
+
+        // Verify Region-B AdamW applies 5.0x LR multiplier exclusively to event_gru.dw1_w & dw2_w.
+        V72ModelParams m_dw;
+        m_dw.allocate_and_init(cfg, 72919ULL, false);
+        V72OptState opt_dw;
+        opt_dw.allocate(m_dw);
+        ASSERT_EQ(cudaMemset(m_dw.master_f32, 0, m_dw.total_numel * sizeof(float)), cudaSuccess);
+        ASSERT_EQ(cudaMemset(m_dw.grad_f32, 0, m_dw.total_numel * sizeof(float)), cudaSuccess);
+        auto slice_off = [&](const std::string& name) -> Sz {
+            for (const auto& sl : m_dw.slices) {
+                if (sl.name == name) {
+                    return sl.offset;
+                }
+            }
+            ADD_FAILURE() << "missing slice " << name;
+            return 0U;
+        };
+        const Sz off_dw1w = slice_off("event_gru.dw1_w");
+        const Sz off_dw2w = slice_off("event_gru.dw2_w");
+        const Sz off_dw1b = slice_off("event_gru.dw1_b");
+        const Sz off_dw2b = slice_off("event_gru.dw2_b");
+        const Sz off_gru_wx = slice_off("event_gru.gru_wx");
+        const Sz off_stem_w = slice_off("stem.w");
+        const float init_val = 2.0F;
+        const float grad_val = 1.0F;
+        for (Sz off : {off_dw1w, off_dw2w, off_dw1b, off_dw2b, off_gru_wx, off_stem_w}) {
+            ASSERT_EQ(
+                cudaMemcpy(m_dw.master_f32 + off, &init_val, sizeof(float), cudaMemcpyHostToDevice),
+                cudaSuccess
+            );
+            ASSERT_EQ(
+                cudaMemcpy(m_dw.grad_f32 + off, &grad_val, sizeof(float), cudaMemcpyHostToDevice),
+                cudaSuccess
+            );
+        }
+        V72OptConfig oc_dw{};
+        oc_dw.lr_muon = 1.0e-3F;
+        oc_dw.lr_adamw = 1.0e-3F;
+        oc_dw.adam_wd = 0.1F;
+        oc_dw.max_grad_norm = 0.0F;
+        oc_dw.cautious_wd = false;
+        oc_dw.cautious_mask = false;
+        oc_dw.step_idx = 1;
+        v72_model_optimizer_step(m_dw, opt_dw, ws, oc_dw, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        auto read_f32 = [&](Sz off) -> float {
+            float v = 0.0F;
+            EXPECT_EQ(
+                cudaMemcpy(&v, m_dw.master_f32 + off, sizeof(float), cudaMemcpyDeviceToHost),
+                cudaSuccess
+            );
+            return v;
+        };
+        // dw1_w & dw2_w: lr=5e-3, wd=0.1 => 2.0 - 5e-3*1.0 - 5e-3*0.1*2.0 = 1.994.
+        EXPECT_NEAR(read_f32(off_dw1w), 1.994F, 1.0e-5F);
+        EXPECT_NEAR(read_f32(off_dw2w), 1.994F, 1.0e-5F);
+        // stem.w & gru_wx: lr=1e-3, wd=0.1 => 2.0 - 1e-3*1.0 - 1e-3*0.1*2.0 = 1.9988.
+        EXPECT_NEAR(read_f32(off_stem_w), 1.9988F, 1.0e-5F);
+        EXPECT_NEAR(read_f32(off_gru_wx), 1.9988F, 1.0e-5F);
+        // dw1_b & dw2_b: lr=1e-3, wd=0.0 => 2.0 - 1e-3*1.0 = 1.999.
+        EXPECT_NEAR(read_f32(off_dw1b), 1.999F, 1.0e-5F);
+        EXPECT_NEAR(read_f32(off_dw2b), 1.999F, 1.0e-5F);
     }
 
     // 4. Atomic checkpointing + __metadata__ + exact shape & dtype validation!

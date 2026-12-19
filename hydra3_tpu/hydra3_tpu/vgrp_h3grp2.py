@@ -283,6 +283,9 @@ def h3grp2_plackett_luce_probs24(
     grand_kyoku: jax.Array | np.ndarray | float,
     scores: jax.Array | np.ndarray,
     init_wind: jax.Array | np.ndarray | None = None,
+    *,
+    round_limit: int = 7,
+    west_round_enabled: bool = True,
 ) -> jax.Array:
     """Analytical Plackett-Luce 24-perm baseline matching C++ unloaded `H3Grp2Mlp::eval_mlp_only`."""
     sc = jnp.asarray(scores, dtype=jnp.float32)
@@ -293,7 +296,14 @@ def h3grp2_plackett_luce_probs24(
     else:
         iw = jnp.broadcast_to(jnp.asarray(init_wind, dtype=jnp.int32) & 3, lead + (4,))
         iw_scores = jnp.einsum("...p,...ps->...s", sc, jax.nn.one_hot(iw, 4, dtype=jnp.float32))
-    rem_k = jnp.maximum(1.0, 8.0 - gk_f)
+    rl_i = int(round_limit)
+    reg_end = float(rl_i + 1)
+    max_end = float(rl_i + 1 + (H3GRP2_SUDDEN_DEATH_ROUNDS if west_round_enabled else 0))
+    rem_k = jnp.where(
+        gk_f <= float(rl_i),
+        jnp.maximum(1.0, reg_end - gk_f),
+        jnp.maximum(1.0, max_end - gk_f),
+    )
     inv_t = 1.0 / (4500.0 * jnp.sqrt(rem_k))
     s_sc = (iw_scores - 25000.0) * inv_t[..., None]
     perms = jnp.asarray(_K_PERMS_24_NP, dtype=jnp.int32)

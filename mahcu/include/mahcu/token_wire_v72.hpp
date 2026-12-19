@@ -1754,8 +1754,8 @@ inline void encode_actor_tokens_v72(
                         }
                     }
                 } else {
-                    // 13-tile claim/non-discard node: evaluate each wait `w` with unit weight so
-                    // even a 4th-copy Ron offer (seen[w] == 4) yields exact 1/0 yaku and han.
+                    // 13-tile claim/non-discard node: unit yaku weight preserves 4th-copy Ron yaku
+                    // (seen[w] == 4) while live_or_unseen drives true 0/u..4/u draw probabilities.
                     u64 rem = own_wait_mask;
                     while (rem != 0ULL) {
                         const int w = __builtin_ctzll(rem);
@@ -1767,13 +1767,14 @@ inline void encode_actor_tokens_v72(
                             actor_mc,
                             actor_concealed,
                             1ULL << static_cast<u32>(w),
-                            nullptr,
+                            live_or_unseen,
                             round_wind,
                             actor_sw,
                             omote_dora,
                             rules.use_red_fives,
                             rules.enable_single_double_yakuman,
-                            &sctx
+                            &sctx,
+                            true
                         );
                         emit_dama_row(w, dw);
                         if (dw.dama_han_live_avg > best_dama_han) {

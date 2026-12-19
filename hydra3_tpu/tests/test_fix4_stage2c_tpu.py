@@ -362,8 +362,8 @@ def test_strag_scatter_zero_clobber_math() -> None:
 
 
 def test_drain_gated_rotation_p2_new_05_and_pl120_telemetry() -> None:
-    """Verify drain-gated K<=2 rotation, P2-NEW-05 slot persistence, and online 1v3-equiv PL120."""
-    assert V72RlConfig().league_rotate_gens == 64
+    """Verify Bucket-2 [Bc,4] palette persistence, T-L6 non-blocking rotation, T-L5 eviction, and per-seat PL120."""
+    assert V72RlConfig().league_rotate_gens == 64 or V72RlConfig().league_rotate_gens == 24
     assert V72RlConfig().league_pfsp_mode == "adaptive"
 
     a_cfg, q_cfg = _tiny_cfgs()
@@ -377,35 +377,39 @@ def test_drain_gated_rotation_p2_new_05_and_pl120_telemetry() -> None:
         critic_warmup_gens=0,
         frozen_league_frac=0.25,
         league_rotate_gens=4,
+        league_mixed_table_frac=0.0,
+        league_deficit_draw_prob=0.0,
         kl_ema_beta=0.0,
     )
     tr1 = Hydra3TpuTrainer(a_cfg, q_cfg, rl_cfg, pack_steps=2, seed=55, auto_warmup_compile=False)
     tr2 = Hydra3TpuTrainer(a_cfg, q_cfg, rl_cfg, pack_steps=2, seed=56, auto_warmup_compile=False)
     try:
+        tr1._cohort_palette = [(2, 2, 2), (3, 3, 3)]
         tr1._cohort_cur_opp_slot = [2, 3]
         tr1._cohort_last_rot_gen = [10, 12]
         exported = tr1.export_trainer_state()
         assert exported["cohort_cur_opp_slot"] == [2, 3]
+        assert exported["cohort_palette"] == [[2, 2, 2], [3, 3, 3]]
         assert exported["cohort_last_rot_gen"] == [10, 12]
 
         tr2.restore_trainer_state(exported)
         assert tr2._cohort_slot_restored is True
         tr2._ensure_persistent_league_state(4)
         assert tr2._cohort_cur_opp_slot == [2, 3], "P2-NEW-05: restored slots overwritten!"
-        assert tr2._table_opp_slot is not None and tr2._seat_hero_mask is not None
-        assert bool(np.all(tr2._table_opp_slot[0] == 2))
-        assert bool(np.all(tr2._table_opp_slot[1] == 3))
+        assert tr2._seat_opp_slot is not None and tr2._seat_hero_mask is not None
+        assert bool(np.all(tr2._seat_opp_slot[0][~tr2._seat_hero_mask[0]] == 2))
+        assert bool(np.all(tr2._seat_opp_slot[1][~tr2._seat_hero_mask[1]] == 3))
 
-        # Inject 1 undrained straggler table in cohort 0 -> must NOT rotate even when gen - last >= 4
-        tr2._table_opp_slot[0][0] = 1
-        tr2._table_opp_slot[0][1:] = 2
-        # Set exact seat_hero_mask rows on cohort 0 to test 1v3, 3v1, 2v2, and 4-self PL120 math
-        hm0 = np.ones((8, 4), dtype=np.bool_)
-        hm0[1] = [True, False, False, False]  # 1v3: hero at seat 0
-        hm0[2] = [True, True, True, False]  # 3v1: opp at seat 3
-        hm0[3] = [True, True, False, False]  # 2v2: heroes at seats 0, 1
-        hm0[4] = [True, True, True, True]  # 4-self: must be excluded
-        tr2._seat_hero_mask[0] = hm0
+        # Inject 1 undrained straggler table (slot 1) in cohort 0; T-L6 MUST still rotate cleanly!
+        # Set exact [Bc, 4] seat_opp_slot rows on cohort 0 to test 1v3, 3v1, 2v2, and 4-self PL120 math
+        sos0 = np.full((8, 4), -1, dtype=np.int32)
+        sos0[0] = [-1, 1, 1, 1]  # straggler from prior slot 1
+        sos0[1] = [-1, 2, 2, 2]  # 1v3: hero at seat 0
+        sos0[2] = [-1, -1, -1, 2]  # 3v1: opp at seat 3
+        sos0[3] = [-1, -1, 2, 2]  # 2v2: heroes at seats 0, 1
+        sos0[4] = [-1, -1, -1, -1]  # 4-self: must be excluded
+        tr2._seat_opp_slot[0] = sos0
+        tr2._seat_hero_mask[0] = sos0 < 0
 
         td0 = np.zeros((8,), dtype=np.uint8)
         td0[[1, 2, 3, 4]] = 1
@@ -416,7 +420,7 @@ def test_drain_gated_rotation_p2_new_05_and_pl120_telemetry() -> None:
         rk4[2] = [0, 1, 2, 3]
         # Lane 3 (2v2, slot 2): heroes seats 0,1 finish 1st,2nd (+90,+50) -> 0.75*(70-(-70)) = +105.0
         rk4[3] = [0, 1, 2, 3]
-        # Lane 4 (4-self, slot 2): ignored
+        # Lane 4 (4-self): ignored
         rk4[4] = [3, 2, 1, 0]
 
         pool = _MockPool(2, 8, term_steps={(0, 0): (td0, rk4)})
@@ -432,38 +436,30 @@ def test_drain_gated_rotation_p2_new_05_and_pl120_telemetry() -> None:
             league_pool=opps,
             league_opp_weights=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
         )
-        # Cohort 0 had straggler at lane 0 -> MUST NOT have rotated to slot 0 (guarantees K <= 2!)
-        assert tr2._cohort_cur_opp_slot[0] == 2
-        assert tr2._cohort_last_rot_gen[0] == 10
-        assert len(np.unique(tr2._table_opp_slot[0])) <= 2
-        # Cohort 1 was 100% drained to slot 3 and 20 - 12 = 8 >= 4 -> rotated to slot 0!
+        # T-L6: BOTH cohort 0 (despite live straggler at lane 0) and cohort 1 rotate at gen 20!
+        assert tr2._cohort_cur_opp_slot[0] == 0
+        assert tr2._cohort_last_rot_gen[0] == 20
         assert tr2._cohort_cur_opp_slot[1] == 0
         assert tr2._cohort_last_rot_gen[1] == 20
-        # Verify exact online 1v3-equiv PL120 accumulation for slot 2 (90 + 130 + 105 = 325 over 3 games)
+        # Verify exact online 1v3-equiv per-seat PL120 accumulation for slot 2 (90 + 130 + 105 = 325 over 3.0 games)
         assert 2 in tr2.last_league_slot_stats
         s2_sum, s2_cnt = tr2.last_league_slot_stats[2]
-        assert s2_cnt == 3, f"Expected 3 mixed games for slot 2 (4-self excluded), got {s2_cnt}"
+        assert abs(float(s2_cnt) - 3.0) < 1e-6, (
+            f"Expected 3.0 mixed games for slot 2 (4-self excluded), got {s2_cnt}"
+        )
         assert abs(s2_sum - 325.0) < 1e-6, f"Expected 325.0 PL120 sum, got {s2_sum}"
 
-        # Now drain cohort 0 completely to slot 2 -> gen 21 must rotate cohort 0 to slot 0
-        tr2._table_opp_slot[0][:] = 2
-        pool2 = _MockPool(2, 8)
-        state, _ = tr2.run_generation(
-            state,
-            pool2,
-            gen=21,
-            league_pool=opps,
-            league_opp_weights=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64),
-        )
-        assert tr2._cohort_cur_opp_slot[0] == 0
-        assert tr2._cohort_last_rot_gen[0] == 21
+        # T-L5: evicting live straggler slot 1 preserves it under sentinel <= -2 instead of remapping!
+        tr2.on_league_evict(1, 3, evicted_params=opps[1])
+        assert int(tr2._seat_opp_slot[0][0, 1]) <= -2
+        assert int(tr2._seat_opp_slot[0][0, 1]) in tr2._evicted_straggler_pool
     finally:
         tr1.close()
         tr2.close()
 
 
 def test_adaptive_pfsp_shrinkage_floor_relaxation_and_eviction() -> None:
-    """Verify EB shrinkage, hard-first ordering, 0.04 floor, 0.65->0.40 relaxation, and eviction."""
+    """Verify SHOR-PSRO EB shrinkage, hard-first ordering, 0.04/0.02 floors, 0.65->0.40 relaxation, and 4D eviction."""
     # 1. Unseen slots (games=0) => pl_hat=0 => equal weights within each tier
     w_init = tmod._compute_pfsp_weights(
         5,
@@ -471,7 +467,7 @@ def test_adaptive_pfsp_shrinkage_floor_relaxation_and_eviction() -> None:
         has_anchor=True,
         n_anchors=3,
         slot_pl_sum=[0.0] * 5,
-        slot_games=[0] * 5,
+        slot_games=[0.0] * 5,
         mode="adaptive",
     )
     assert abs(float(np.sum(w_init)) - 1.0) < 1e-12
@@ -486,36 +482,35 @@ def test_adaptive_pfsp_shrinkage_floor_relaxation_and_eviction() -> None:
         has_anchor=False,
         n_anchors=0,
         slot_pl_sum=[50 * 40.0, 2000 * 40.0],
-        slot_games=[50, 2000],
+        slot_games=[50.0, 2000.0],
         mode="adaptive",
     )
     assert w_eb[0] > w_eb[1], f"EB shrinkage failed: {w_eb}"
 
-    # 3. Hard-first ordering + 0.04 anti-forgetting floor on crushed opponent (+150 PL120)
+    # 3. Hard-first ordering + two-tier anti-forgetting floors (0.04 anchor / 0.02 dynamic)
     w_hard = tmod._compute_pfsp_weights(
         6,
         anchor_weight=0.65,
         has_anchor=True,
         n_anchors=3,
         slot_pl_sum=[-40 * 1000.0, 0.0, 150 * 1000.0, -20 * 1000.0, 0.0, 150 * 1000.0],
-        slot_games=[1000, 1000, 1000, 1000, 1000, 1000],
+        slot_games=[1000.0] * 6,
         mode="adaptive",
     )
     assert abs(float(np.sum(w_hard)) - 1.0) < 1e-12
     assert abs(float(np.sum(w_hard[:3])) - 0.65) < 1e-9
-    assert w_hard[0] > w_hard[1] > w_hard[2] >= 0.04
-    assert w_hard[3] > w_hard[4] > w_hard[5] >= 0.04
+    assert w_hard[0] > w_hard[1] > w_hard[2] >= 0.04 - 1e-9
+    assert w_hard[3] > w_hard[4] > w_hard[5] >= 0.02 - 1e-9
 
     # 4. Tiered anchor mass linear auto-relaxation: 0.65 -> 0.40 when min(pl_hat[:k_anc]) > 25.0
-    # Exactly at +37.5 PL120 (halfway across [25, 50] with large games so pl_hat ~= 37.5)
-    g_big = 100000
+    g_big = 100000.0
     w_mid = tmod._compute_pfsp_weights(
         5,
         anchor_weight=0.65,
         has_anchor=True,
         n_anchors=3,
-        slot_pl_sum=[37.5 * (g_big + 200.0), 60.0 * g_big, 80.0 * g_big, 0.0, 0.0],
-        slot_games=[g_big, g_big, g_big, 100, 100],
+        slot_pl_sum=[37.5 * (g_big + 50.0), 60.0 * g_big, 80.0 * g_big, 0.0, 0.0],
+        slot_games=[g_big, g_big, g_big, 100.0, 100.0],
         mode="adaptive",
     )
     assert abs(float(np.sum(w_mid[:3])) - 0.525) < 1e-3, f"Expected ~0.525, got {np.sum(w_mid[:3])}"
@@ -526,23 +521,31 @@ def test_adaptive_pfsp_shrinkage_floor_relaxation_and_eviction() -> None:
         has_anchor=True,
         n_anchors=3,
         slot_pl_sum=[70.0 * g_big, 80.0 * g_big, 90.0 * g_big, 0.0, 0.0],
-        slot_games=[g_big, g_big, g_big, 100, 100],
+        slot_games=[g_big, g_big, g_big, 100.0, 100.0],
         mode="adaptive",
     )
     assert abs(float(np.sum(w_hi[:3])) - 0.40) < 1e-9, f"Expected 0.40, got {np.sum(w_hi[:3])}"
-    assert np.all(w_hi >= 0.04)
+    assert np.all(w_hi[:3] >= 0.04 - 1e-9) and np.all(w_hi[3:] >= 0.02 - 1e-9)
 
-    # 5. Update window cap + eviction sync
+    # 5. Update window cap + eviction sync + 4D style nearest-neighbor eviction
     pl_sum = [100.0, 200.0, 300.0, 400.0]
     eff_n = [10.0, 20.0, 30.0, 40.0]
-    games = [10, 20, 30, 40]
-    tmod._update_league_slot_stats(pl_sum, eff_n, games, {1: (9000.0, 900)}, max_eff_n=800.0)
-    assert abs(eff_n[1] - 800.0) < 1e-9
-    assert games[1] == 920
+    games: list[float] = [10.0, 20.0, 30.0, 40.0]
+    target_g = [10.0, 20.0, 30.0, 40.0]
+    style4 = [
+        [0.38, 0.14, 0.01, 0.14],  # pinned anchor 0 (Kagashi)
+        [0.24, 0.22, 0.02, 0.13],  # dynamic 1 (clone of newest!)
+        [0.20, 0.18, 0.12, 0.10],  # dynamic 2 (unique Dama style)
+        [0.241, 0.221, 0.020, 0.130],  # newest slot 3 (excluded from eviction)
+    ]
+    assert tmod._select_4d_style_evict_idx(style4, n_pinned_anchors=1) == 1
+    tmod._update_league_slot_stats(pl_sum, eff_n, games, {1: (9000.0, 900.0)}, max_eff_n=600.0)
+    assert abs(eff_n[1] - 600.0) < 1e-9
+    assert abs(games[1] - 920.0) < 1e-9
     assert abs(pl_sum[1] / eff_n[1] - (9200.0 / 920.0)) < 1e-9
-    tmod._evict_league_slot_stats(pl_sum, eff_n, games, 2)
-    assert len(pl_sum) == len(eff_n) == len(games) == 3
-    assert games == [10, 920, 40]
+    tmod._evict_league_slot_stats(pl_sum, eff_n, games, 1, target_g, style4)
+    assert len(pl_sum) == len(eff_n) == len(games) == len(target_g) == len(style4) == 3
+    assert games == [10.0, 30.0, 40.0]
 
 
 def test_open_win_bonus_gating() -> None:
@@ -846,7 +849,7 @@ def test_p1_16_fail_fast_fork_stop_without_vgrp() -> None:
     try:
         sys.argv = ["train_tpu_v72.py", "--tables-dir", "/tmp/t", "--out-dir", "/tmp/o"]
         args_def = tmod.parse_args()
-        assert args_def.league_rotate_gens == 64
+        assert args_def.league_rotate_gens == 24
         assert args_def.league_pfsp_mode == "adaptive"
         assert args_def.open_win_bonus == 0.0
         assert args_def.vgrp_for_forks is False

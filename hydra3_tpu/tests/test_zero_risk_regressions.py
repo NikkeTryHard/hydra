@@ -147,12 +147,17 @@ def test_tpu2_optim_nonfinite_preserves_region_b_moments() -> None:
     bc1_inv = 1.0 / (1.0 - (rl_cfg.adam_beta1**t_f))
     bc2_inv = 1.0 / (1.0 - (rl_cfg.adam_beta2**t_f))
     for k in region_b_keys:
+        lr_k = (
+            lr * jnp.float32(rl_cfg.event_gru_dw_lr_mult)
+            if k in ("event_gru.dw1_w", "event_gru.dw2_w")
+            else lr
+        )
         ref_p, ref_m, ref_v = _cautious_adamw_tensor(
             params[k],
             finite_grads[k] * clip_s,
             seeded_opt.adam_m[k],
             seeded_opt.adam_v[k],
-            lr=lr,
+            lr=lr_k,
             wd=wd if param_allows_wd(k) else 0.0,
             beta1=rl_cfg.adam_beta1,
             beta2=rl_cfg.adam_beta2,

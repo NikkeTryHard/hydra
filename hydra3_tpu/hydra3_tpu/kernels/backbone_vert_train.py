@@ -35,7 +35,7 @@ import numpy as np
 from jax import lax
 
 from ..config import V72ModelConfig, build_edge_type_39x39
-from . import make_tpu_compiler_params, pl, pltpu
+from . import _active_scoped_vmem_mib, make_tpu_compiler_params, pl, pltpu
 from .attn_s39_packed import (
     _LOG2E,
     _build_packed_128_tables,
@@ -668,13 +668,14 @@ def _ar_rmsnorm_recomp_tile(
         uncached_lk: dict[int, list[jax.Array]] = {}
         for k in range(M):
             if cache_ids[k] is None:
+                src_k = src_refs[k]
                 sq_acc8 = [jnp.zeros((8, 128), dtype=jnp.float32) for _ in range(sb_c)]
                 dot_acc8 = [jnp.zeros((8, 128), dtype=jnp.float32) for _ in range(sb_c)]
                 for c0 in range(0, W, 32):
                     qh = qar_t_r[q_read_slot, c0 : c0 + 32, :].astype(jnp.float32)
                     for sb in range(sb_c):
                         s0 = sb * 128
-                        xh = src_refs[k][c0 : c0 + 32, s0 : s0 + 128].astype(jnp.float32)
+                        xh = src_k[c0 : c0 + 32, s0 : s0 + 128].astype(jnp.float32)
                         sq_acc8[sb] = sq_acc8[sb] + _sum8_32(xh * xh)
                         dot_acc8[sb] = dot_acc8[sb] + _sum8_32(xh * qh)
                 rk_list = []
@@ -876,24 +877,54 @@ def _ar_rmsnorm_bwd_accum_tile(
     sb_grp = 2 if (M >= 4 and sb_c > 2) else sb_c
     for sb_base in range(0, sb_c, sb_grp):
         n_g = min(sb_grp, sb_c - sb_base)
-        da_raw = [[jnp.zeros((8, 128), dtype=jnp.float32) for _ in range(M)] for _ in range(n_g)]
-        for c0 in range(0, W, 32):
-            gh = (
-                g_t_ref[c0 : c0 + 32, :].astype(jnp.float32)
-                if g_slot is None
-                else g_t_ref[g_slot, c0 : c0 + 32, :].astype(jnp.float32)
-            )
-            for gi in range(n_g):
-                s_abs = (sb_base + gi) * 128
-                rpa1 = meta_t_buf[0, 0:1, s_abs : s_abs + 128]
-                rpa2_dot = meta_t_buf[rpa2_slot, 0:1, s_abs : s_abs + 128]
-                dx = (dln_t_buf[c0 : c0 + 32, s_abs : s_abs + 128] * gh) * rpa1 - (
-                    xin_t_buf[c0 : c0 + 32, s_abs : s_abs + 128] * rpa2_dot
+        if W >= 512 and M >= 4:
+            da_init = tuple(jnp.zeros((8, 128), dtype=jnp.float32) for _ in range(n_g * M))
+
+            def _p2_body(ci, da_c, _sb_base=sb_base, _n_g=n_g):
+                cs = pl.ds(ci * 32, 32)
+                gh = (
+                    g_t_ref[cs, :].astype(jnp.float32)
+                    if g_slot is None
+                    else g_t_ref[g_slot, cs, :].astype(jnp.float32)
                 )
-                dln_t_buf[c0 : c0 + 32, s_abs : s_abs + 128] = dx
-                for k in range(M):
-                    xk = src_refs[k][c0 : c0 + 32, s_abs : s_abs + 128].astype(jnp.float32)
-                    da_raw[gi][k] = da_raw[gi][k] + _sum8_32(dx * xk)
+                da_next = []
+                for gi in range(_n_g):
+                    s_abs = (_sb_base + gi) * 128
+                    rpa1 = meta_t_buf[0, 0:1, s_abs : s_abs + 128]
+                    rpa2_dot = meta_t_buf[rpa2_slot, 0:1, s_abs : s_abs + 128]
+                    dx = (dln_t_buf[cs, s_abs : s_abs + 128] * gh) * rpa1 - (
+                        xin_t_buf[cs, s_abs : s_abs + 128] * rpa2_dot
+                    )
+                    dln_t_buf[cs, s_abs : s_abs + 128] = dx
+                    base_idx = gi * M
+                    for k in range(M):
+                        xk = src_refs[k][cs, s_abs : s_abs + 128].astype(jnp.float32)
+                        da_next.append(da_c[base_idx + k] + _sum8_32(dx * xk))
+                return tuple(da_next)
+
+            da_flat = lax.fori_loop(0, W // 32, _p2_body, da_init)
+            da_raw = [list(da_flat[gi * M : (gi + 1) * M]) for gi in range(n_g)]
+        else:
+            da_raw = [
+                [jnp.zeros((8, 128), dtype=jnp.float32) for _ in range(M)] for _ in range(n_g)
+            ]
+            for c0 in range(0, W, 32):
+                gh = (
+                    g_t_ref[c0 : c0 + 32, :].astype(jnp.float32)
+                    if g_slot is None
+                    else g_t_ref[g_slot, c0 : c0 + 32, :].astype(jnp.float32)
+                )
+                for gi in range(n_g):
+                    s_abs = (sb_base + gi) * 128
+                    rpa1 = meta_t_buf[0, 0:1, s_abs : s_abs + 128]
+                    rpa2_dot = meta_t_buf[rpa2_slot, 0:1, s_abs : s_abs + 128]
+                    dx = (dln_t_buf[c0 : c0 + 32, s_abs : s_abs + 128] * gh) * rpa1 - (
+                        xin_t_buf[c0 : c0 + 32, s_abs : s_abs + 128] * rpa2_dot
+                    )
+                    dln_t_buf[c0 : c0 + 32, s_abs : s_abs + 128] = dx
+                    for k in range(M):
+                        xk = src_refs[k][c0 : c0 + 32, s_abs : s_abs + 128].astype(jnp.float32)
+                        da_raw[gi][k] = da_raw[gi][k] + _sum8_32(dx * xk)
 
         for gi in range(n_g):
             s_abs = (sb_base + gi) * 128
@@ -910,31 +941,65 @@ def _ar_rmsnorm_bwd_accum_tile(
                 )
 
     # Pass 3 (M > 1, `c0` outer, step 32): reads in-place `dx` from `dln_t_buf`, hoists `qh` 16x!
-    for c0 in range(0, W, 32):
-        dq_acc = jnp.zeros((32, 128), dtype=jnp.float32)
-        qh = qar_t_r[q_read_slot, c0 : c0 + 32, :].astype(jnp.float32)
-        for sb in range(sb_c):
-            s_abs = sb * 128
-            dx = dln_t_buf[c0 : c0 + 32, s_abs : s_abs + 128]
-            for k in range(M):
-                dst_ref, init_src, out_bf16 = d_dsts[k]
-                ak = meta_t_buf[1 + 2 * M + k, 0:1, s_abs : s_abs + 128]
-                dl_rk = meta_t_buf[1 + k, 0:1, s_abs : s_abs + 128]
-                ck = meta_t_buf[1 + M + k, 0:1, s_abs : s_abs + 128]
-                xk = src_refs[k][c0 : c0 + 32, s_abs : s_abs + 128].astype(jnp.float32)
-                dq_acc = dq_acc + xk * dl_rk
-                d_s = dx * ak - xk * ck
-                if not isinstance(init_src, str):
-                    if init_src is None:
-                        d_s = dst_ref[c0 : c0 + 32, s_abs : s_abs + 128] + d_s
+    if W >= 512 and M >= 4:
+
+        def _p3_body(ci, _):
+            cs = pl.ds(ci * 32, 32)
+            dq_acc = jnp.zeros((32, 128), dtype=jnp.float32)
+            qh = qar_t_r[q_read_slot, cs, :].astype(jnp.float32)
+            for sb in range(sb_c):
+                s_abs = sb * 128
+                dx = dln_t_buf[cs, s_abs : s_abs + 128]
+                for k in range(M):
+                    dst_ref, init_src, out_bf16 = d_dsts[k]
+                    ak = meta_t_buf[1 + 2 * M + k, 0:1, s_abs : s_abs + 128]
+                    dl_rk = meta_t_buf[1 + k, 0:1, s_abs : s_abs + 128]
+                    ck = meta_t_buf[1 + M + k, 0:1, s_abs : s_abs + 128]
+                    xk = src_refs[k][cs, s_abs : s_abs + 128].astype(jnp.float32)
+                    dq_acc = dq_acc + xk * dl_rk
+                    d_s = dx * ak - xk * ck
+                    if not isinstance(init_src, str):
+                        if init_src is None:
+                            d_s = dst_ref[cs, s_abs : s_abs + 128] + d_s
+                        else:
+                            d_s = init_src[cs, s_abs : s_abs + 128].astype(jnp.float32) + d_s
+                    res = d_s + qh * dl_rk
+                    if out_bf16 is not None:
+                        out_bf16[cs, s_abs : s_abs + 128] = res.astype(jnp.bfloat16)
                     else:
-                        d_s = init_src[c0 : c0 + 32, s_abs : s_abs + 128].astype(jnp.float32) + d_s
-                res = d_s + qh * dl_rk
-                if out_bf16 is not None:
-                    out_bf16[c0 : c0 + 32, s_abs : s_abs + 128] = res.astype(jnp.bfloat16)
-                else:
-                    dst_ref[c0 : c0 + 32, s_abs : s_abs + 128] = res
-        dqar_t_acc[dq_slot, c0 : c0 + 32, :] = dqar_t_acc[dq_slot, c0 : c0 + 32, :] + dq_acc
+                        dst_ref[cs, s_abs : s_abs + 128] = res
+            dqar_t_acc[dq_slot, cs, :] = dqar_t_acc[dq_slot, cs, :] + dq_acc
+
+        lax.fori_loop(0, W // 32, _p3_body, None)
+    else:
+        for c0 in range(0, W, 32):
+            dq_acc = jnp.zeros((32, 128), dtype=jnp.float32)
+            qh = qar_t_r[q_read_slot, c0 : c0 + 32, :].astype(jnp.float32)
+            for sb in range(sb_c):
+                s_abs = sb * 128
+                dx = dln_t_buf[c0 : c0 + 32, s_abs : s_abs + 128]
+                for k in range(M):
+                    dst_ref, init_src, out_bf16 = d_dsts[k]
+                    ak = meta_t_buf[1 + 2 * M + k, 0:1, s_abs : s_abs + 128]
+                    dl_rk = meta_t_buf[1 + k, 0:1, s_abs : s_abs + 128]
+                    ck = meta_t_buf[1 + M + k, 0:1, s_abs : s_abs + 128]
+                    xk = src_refs[k][c0 : c0 + 32, s_abs : s_abs + 128].astype(jnp.float32)
+                    dq_acc = dq_acc + xk * dl_rk
+                    d_s = dx * ak - xk * ck
+                    if not isinstance(init_src, str):
+                        if init_src is None:
+                            d_s = dst_ref[c0 : c0 + 32, s_abs : s_abs + 128] + d_s
+                        else:
+                            d_s = (
+                                init_src[c0 : c0 + 32, s_abs : s_abs + 128].astype(jnp.float32)
+                                + d_s
+                            )
+                    res = d_s + qh * dl_rk
+                    if out_bf16 is not None:
+                        out_bf16[c0 : c0 + 32, s_abs : s_abs + 128] = res.astype(jnp.bfloat16)
+                    else:
+                        dst_ref[c0 : c0 + 32, s_abs : s_abs + 128] = res
+            dqar_t_acc[dq_slot, c0 : c0 + 32, :] = dqar_t_acc[dq_slot, c0 : c0 + 32, :] + dq_acc
 
 
 def _swiglu_bwd_cohort(gu_t_buf, dact_t_buf, act_t_buf, dgu_t_buf, *, F: int, sb_c: int) -> None:
@@ -1448,6 +1513,49 @@ def _attn_bwd_sublayer_tile(
         _p_ds(2, 0)
         _p_dqdk(0)
         _p_qknb(2, 0)
+    elif n_pairs == 4:
+        _p_qk(0, 0)
+        _p_qkt(0)
+        _p_qk(1, 1)
+        _p_qkt(1)
+        _p_softv(0, 0)
+        _p_pv(0)
+        _p_softv(1, 1)
+        _p_pv(1)
+        _p_gate(0, 0)
+        _p_dvdp(0)
+        _p_gate(1, 1)
+        _p_dvdp(1)
+        _p_ds(0, 0)
+        _p_dqdk(0)
+        _p_ds(1, 1)
+        _p_dqdk(1)
+        _p_qknb(0, 0)
+        _p_qk(2, 0)
+        _p_qkt(0)
+        _p_qknb(1, 1)
+        _p_qk(3, 1)
+        _p_qkt(1)
+        _p_softv(2, 0)
+        _p_pv(0)
+        _p_softv(3, 1)
+        _p_pv(1)
+        _p_gate(2, 0)
+        _p_dvdp(0)
+        _p_gate(3, 1)
+        dwo_acc[l_loc, :, :] = dwo_acc[l_loc, :, :] + lax.dot_general(
+            dy_t_buf[...],
+            act_t_buf[0:W, :],
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        _p_dvdp(1)
+        _p_ds(2, 0)
+        _p_dqdk(0)
+        _p_ds(3, 1)
+        _p_dqdk(1)
+        _p_qknb(2, 0)
+        _p_qknb(3, 1)
     else:
         for p in range(n_pairs):
             _p_qk(p, 0)
@@ -2737,15 +2845,20 @@ def _pack_games_3_typed(x_b39w: jax.Array, align_sb: int) -> tuple[jax.Array, in
     return x_sb, n_sb, B
 
 
+def _allow_dual_512(W: int) -> bool:
+    """Allow Dual-512 FWD + Single-512 BWD when W <= 384 or (W <= 512 under >= 90 MiB scoped VMEM)."""
+    return W <= 384 or (W <= 512 and (_active_scoped_vmem_mib() or 0) >= 90)
+
+
 def _resolve_tiling(n_sb_orig: int, W: int = 384) -> tuple[bool, int, int, int, int]:
     """Return `(dual, sb_c, sb_per_tile, pad_sb, n_sb_pad)` for input `(n_sb_orig, W)`.
 
-    Gates Dual-512 (`m_tile=1024`, `sb_c=4`) strictly on `W <= 384` so `14m` (`W=384`) keeps
-    Pass-3.5 `3x2L` Dual-512 FWD + `3x2L` Single-512 BWD (`57.94 MiB <= 72 MiB`) unchanged,
-    while `21m` (`W=512`) routes to VMEM-safe non-dual `sb_c=2` (`63.79 MiB <= 72 MiB`,
-    eliminating `78.32 MiB > 72 MiB` hard OOM on `hydra_bvt_s2_bwd`/`s1_bwd`).
+    Keeps `14m` (`W=384`) on Pass-3.5 `3x2L` Dual-512 FWD + `3x2L` Single-512 BWD unchanged,
+    unlocks Dual-512 FWD (`52.98 MiB`) + Single-512 BWD (`78.32 MiB <= 92 MiB`) for `21m`
+    (`W=512`) whenever `--xla_tpu_scoped_vmem_limit_kib` provides >= 90 MiB scoped VMEM, and
+    routes wider or un-scoped configs safely to non-dual `sb_c=2` (`63.79 MiB <= 72 MiB`).
     """
-    if W > 384:
+    if not _allow_dual_512(W):
         return False, 2, 2, 0, n_sb_orig
     if n_sb_orig >= 8:
         pad_sb = (8 - (n_sb_orig % 8)) % 8
@@ -3233,7 +3346,7 @@ def make_backbone_vert_train_op(
     ) -> jax.Array:
         B, S, W = res_0.shape
         assert S == 39
-        align_sb = 2 if W > 384 else (8 if B >= 24 else (4 if B >= 12 else 2))
+        align_sb = (8 if B >= 24 else (4 if B >= 12 else 2)) if _allow_dual_512(W) else 2
         r0_sb, n_sb, _ = _pack_games_3_typed(res_0, align_sb=align_sb)
         enc_sb = _run_prestacked_sb(stacked_w, cfg, r0_sb)
         return unpack_games_3_3d(enc_sb, n_sb, B)

@@ -701,7 +701,8 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
     const i8 omote_dora[kTileTypes],
     bool use_red_fives,
     bool single_double_yakuman,
-    const DamaScoreCtxV72* sctx = nullptr
+    const DamaScoreCtxV72* sctx = nullptr,
+    bool unit_yaku_weight = false
 ) noexcept {
     DamaWaitV72Out out{};
     if (wait_mask_34 == 0ULL) {
@@ -709,6 +710,7 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
     }
 
     float sum_lw_all = 0.0F;
+    float sum_lw_draw = 0.0F;
     float sum_lw_yaku = 0.0F;
     float sum_dama_han_w = 0.0F;
     float sum_riichi_han_w = 0.0F;
@@ -744,11 +746,14 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
     while (rem != 0ULL) {
         const int w = stage2b_detail::ctz64(rem);
         rem &= (rem - 1ULL);
-        const int lw_i = (live_cnt != nullptr) ? live_cnt[w] : 1;
+        const int raw_lw_i = (live_cnt != nullptr) ? live_cnt[w] : 1;
+        const int lw_i = unit_yaku_weight ? 1 : raw_lw_i;
         if (lw_i <= 0) {
             continue;
         }
         const float lw = static_cast<float>(lw_i);
+        const int draw_lw_i = (raw_lw_i > 0) ? raw_lw_i : 0;
+        sum_lw_draw = stage2b_detail::fadd_rn(sum_lw_draw, static_cast<float>(draw_lw_i));
         const YakuValue yv = yaku_evaluate(
             tables,
             hand37_13,
@@ -807,8 +812,7 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
             bool d_still_4th = false;
             if (dama_tsumo_valid) {
                 const int t_han = is_yk ? yv.fan : (yv.fan + (is_concealed ? 1 : 0));
-                const int t_fu =
-                    is_yk ? 0 : ((is_concealed && yv.fu == 30 && !yv.has_yaku) ? 20 : safe_fu);
+                const int t_fu = is_yk ? 0 : ((is_concealed && yv.fu == 30) ? 20 : safe_fu);
                 const int dt_bp = is_yk ? (8000 * t_han) : yaku_score(t_han, t_fu, kiriage);
                 stage2b_detail::tsumo_eval(
                     b0,
@@ -860,7 +864,7 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
                     r_kyo_pts
                 );
                 const int rt_han = is_yk ? yv.fan : (yv.fan + 2);
-                const int rt_fu = is_yk ? 0 : ((yv.fu == 30 && !yv.has_yaku) ? 20 : safe_fu);
+                const int rt_fu = is_yk ? 0 : ((yv.fu == 30) ? 20 : safe_fu);
                 const int rt_bp = is_yk ? (8000 * rt_han) : yaku_score(rt_han, rt_fu, kiriage);
                 float r_tsumo_gain = 0.0F;
                 bool r_ends_unused = false;
@@ -940,22 +944,25 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
                 v72_clamp_f32(stage2b_detail::fdiv_rn(sum_d_ends, sum_lw_all), 0.0F, 1.0F);
             out.dama_win_still_4th_ends_frac =
                 v72_clamp_f32(stage2b_detail::fdiv_rn(sum_d_still_4th, sum_lw_all), 0.0F, 1.0F);
-            const int denom_u = (sctx->unseen_total > 1) ? sctx->unseen_total : 1;
-            const float p1 = v72_clamp_f32(
-                stage2b_detail::fdiv_rn(sum_lw_all, static_cast<float>(denom_u)),
-                0.0F,
-                1.0F
-            );
-            out.hit_within_1_draw = p1;
-            const int k_draws = clamp_int((sctx->live_wall + 3) / 4, 1, 3);
-            const float q = v72_clamp_f32(stage2b_detail::fsub_rn(1.0F, p1), 0.0F, 1.0F);
-            float qk = q;
-            if (k_draws == 2) {
-                qk = stage2b_detail::fmul_rn(q, q);
-            } else if (k_draws >= 3) {
-                qk = stage2b_detail::fmul_rn(stage2b_detail::fmul_rn(q, q), q);
+            if (sctx->live_wall > 0 && sum_lw_draw > 0.0F) {
+                const int denom_u = (sctx->unseen_total > 1) ? sctx->unseen_total : 1;
+                const float p1 = v72_clamp_f32(
+                    stage2b_detail::fdiv_rn(sum_lw_draw, static_cast<float>(denom_u)),
+                    0.0F,
+                    1.0F
+                );
+                out.hit_within_1_draw = p1;
+                const int k_draws = clamp_int((sctx->live_wall + 3) / 4, 1, 3);
+                const float q = v72_clamp_f32(stage2b_detail::fsub_rn(1.0F, p1), 0.0F, 1.0F);
+                float qk = q;
+                if (k_draws == 2) {
+                    qk = stage2b_detail::fmul_rn(q, q);
+                } else if (k_draws >= 3) {
+                    qk = stage2b_detail::fmul_rn(stage2b_detail::fmul_rn(q, q), q);
+                }
+                out.hit_within_3_draws =
+                    v72_clamp_f32(stage2b_detail::fsub_rn(1.0F, qk), 0.0F, 1.0F);
             }
-            out.hit_within_3_draws = v72_clamp_f32(stage2b_detail::fsub_rn(1.0F, qk), 0.0F, 1.0F);
         }
     }
     return out;
@@ -1157,6 +1164,32 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
     int best_chi_sh = 99;
     int best_chi_uke = -1;
     float best_chi_yaku = -1.0F;
+    // Register-only 4-bit-per-tile best post-call shanten (0xF = unset) guarding col 125 so
+    // worse-shanten Chi never overwrites better-shanten Pon (ZERO local arrays -> STACK: 0).
+    u64 best_tile_sh_lo = ~0ULL;
+    u64 best_tile_sh_mid = ~0ULL;
+    u32 best_tile_sh_hi = 0xFFU;
+    auto get_tile_sh = [&](int d) noexcept -> u32 {
+        if (d < 16) {
+            return static_cast<u32>((best_tile_sh_lo >> static_cast<u32>(d * 4)) & 0xFU);
+        }
+        if (d < 32) {
+            return static_cast<u32>((best_tile_sh_mid >> static_cast<u32>((d - 16) * 4)) & 0xFU);
+        }
+        return (best_tile_sh_hi >> static_cast<u32>((d - 32) * 4)) & 0xFU;
+    };
+    auto set_tile_sh = [&](int d, u32 v4) noexcept {
+        if (d < 16) {
+            const u32 sh = static_cast<u32>(d * 4);
+            best_tile_sh_lo = (best_tile_sh_lo & ~(0xFULL << sh)) | (static_cast<u64>(v4) << sh);
+        } else if (d < 32) {
+            const u32 sh = static_cast<u32>((d - 16) * 4);
+            best_tile_sh_mid = (best_tile_sh_mid & ~(0xFULL << sh)) | (static_cast<u64>(v4) << sh);
+        } else {
+            const u32 sh = static_cast<u32>((d - 32) * 4);
+            best_tile_sh_hi = (best_tile_sh_hi & ~(0xFU << sh)) | (v4 << sh);
+        }
+    };
 
     for (int slot = 0; slot < 4; ++slot) {
         int act = -1;
@@ -1306,7 +1339,8 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
         // Pass 2: exact live ukeire ONLY for discards achieving min_post_sh.
         int best_d = -1;
         int best_uke = -1;
-        u64 best_wm = 0ULL;
+        u64 best_uke_mask = 0ULL;
+        const u32 slot_sh_u4 = static_cast<u32>(clamp_int(min_post_sh + 1, 0, 14));
         u64 d_rem = min_sh_mask;
         while (d_rem != 0ULL) {
             const int d = stage2b_detail::ctz64(d_rem);
@@ -1318,9 +1352,8 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
             hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] - 1);
 
             int d_uke = 0;
-            u64 d_wm = 0ULL;
             if (min_post_sh <= 0) {
-                d_wm = stage2b_detail::open_wait_mask_13(tables, hand37_scratch);
+                const u64 d_wm = stage2b_detail::open_wait_mask_13(tables, hand37_scratch);
                 u64 wrem = d_wm & ((1ULL << 34U) - 1ULL);
                 while (wrem != 0ULL) {
                     const int w = stage2b_detail::ctz64(wrem);
@@ -1380,49 +1413,70 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
 
             hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] + 1);
             const u8 uke_u8 = static_cast<u8>(clamp_int(d_uke, 0, 255));
-            if (uke_u8 > out_tile_uke34[d]) {
+            const u32 prev_sh = get_tile_sh(d);
+            if (slot_sh_u4 < prev_sh || (slot_sh_u4 == prev_sh && uke_u8 > out_tile_uke34[d])) {
+                set_tile_sh(d, slot_sh_u4);
                 out_tile_uke34[d] = uke_u8;
             }
             if (best_d < 0 || d_uke > best_uke) {
                 best_d = d;
                 best_uke = d_uke;
-                best_wm = d_wm;
+                best_uke_mask = 1ULL << static_cast<u32>(d);
+            } else if (d_uke == best_uke) {
+                best_uke_mask |= 1ULL << static_cast<u32>(d);
             }
         }
 
-        // Pass 3: exact or structural open-yaku readiness for best_d.
+        // Pass 3: exact or structural open-yaku readiness with equal-ukeire yaku_ready tie-break.
         if (best_d >= 0) {
-            const int d_rm =
-                (is_five_type(best_d) && hand37_scratch[best_d] <= 0) ? to_red(best_d) : best_d;
-            hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] - 1);
-            float yaku_ready = 0.0F;
-            if (min_post_sh <= 0) {
-                const DamaWaitV72Out dw = compute_v72_dama_yaku_for_waits(
-                    tables,
-                    hand37_scratch,
-                    melds_scratch,
-                    new_mc,
-                    false,
-                    best_wm,
-                    live_cnt,
-                    in.round_wind,
-                    in.seat_wind,
-                    omote_dora,
-                    in.use_red_fives,
-                    in.single_double_yakuman,
-                    nullptr
-                );
-                yaku_ready = dw.dama_yaku_live_frac;
-            } else {
-                yaku_ready = stage2b_detail::open_yaku_readiness_non_tenpai(
-                    hand37_scratch,
-                    melds_scratch,
-                    new_mc,
-                    in.round_wind,
-                    in.seat_wind
-                );
+            float yaku_ready = -1.0F;
+            u64 tie_rem = best_uke_mask;
+            while (tie_rem != 0ULL) {
+                const int cand_d = stage2b_detail::ctz64(tie_rem);
+                tie_rem &= (tie_rem - 1ULL);
+                const int d_rm =
+                    (is_five_type(cand_d) && hand37_scratch[cand_d] <= 0) ? to_red(cand_d) : cand_d;
+                if (hand37_scratch[d_rm] <= 0) {
+                    continue;
+                }
+                hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] - 1);
+                float d_yaku = 0.0F;
+                if (min_post_sh <= 0) {
+                    const u64 cand_wm = stage2b_detail::open_wait_mask_13(tables, hand37_scratch);
+                    const DamaWaitV72Out dw = compute_v72_dama_yaku_for_waits(
+                        tables,
+                        hand37_scratch,
+                        melds_scratch,
+                        new_mc,
+                        false,
+                        cand_wm,
+                        live_cnt,
+                        in.round_wind,
+                        in.seat_wind,
+                        omote_dora,
+                        in.use_red_fives,
+                        in.single_double_yakuman,
+                        nullptr
+                    );
+                    d_yaku = dw.dama_yaku_live_frac;
+                } else {
+                    d_yaku = stage2b_detail::open_yaku_readiness_non_tenpai(
+                        hand37_scratch,
+                        melds_scratch,
+                        new_mc,
+                        in.round_wind,
+                        in.seat_wind
+                    );
+                }
+                hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] + 1);
+                if (d_yaku > yaku_ready) {
+                    yaku_ready = d_yaku;
+                    best_d = cand_d;
+                }
             }
-            hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] + 1);
+            if (yaku_ready < 0.0F) {
+                yaku_ready = 0.0F;
+            }
 
             ClaimSlotV72Out so{};
             so.shanten_gain = v72_clamp_f32(

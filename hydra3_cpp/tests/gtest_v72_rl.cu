@@ -5755,7 +5755,7 @@ TEST(V72Rl, CkptMetadataInitEmaOptStateResumeAndTelemetryKeys) {
 TEST(V72Rl, CountHeroPerTickAndCriticMuonWdDefaults) {
     using namespace hydra3::v72;
     const V72RlConfig def_cfg{};
-    EXPECT_LT(def_cfg.critic_muon_wd, 0.0F);
+    EXPECT_FLOAT_EQ(def_cfg.critic_muon_wd, 0.03F);
 
     constexpr int kT = 4;
     constexpr int kB = 300;
