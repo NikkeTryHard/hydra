@@ -549,6 +549,59 @@ def _map_dealin_to_bk_np(
     return np.where(is_disc, di[rows, safe_face], np.float32(0.0)).astype(np.float32)
 
 
+def _extract_hero_rank_np(tok_pub_128: np.ndarray) -> np.ndarray:
+    """Extract 1-indexed Hero rank (`1..4`) from `Seat[34]` cols `20..23` (default `1` if unset)."""
+    from hydra3_tpu.search_opd_tpu import TOK_HERO_SEAT_ROW
+
+    arr = np.asarray(tok_pub_128)
+    if int(arr.shape[0]) == 0:
+        return np.zeros((0,), dtype=np.int32)
+    r_cols = _tok_to_f32_np(arr[:, TOK_HERO_SEAT_ROW, 20:24])
+    has_oh = np.max(r_cols, axis=-1) > 0.5
+    return np.where(has_oh, np.argmax(r_cols, axis=-1) + 1, 1).astype(np.int32)
+
+
+def _compute_ess_bayes_weights_np(
+    log_lik_delta: np.ndarray, world_valid: np.ndarray, target_ess_ratio: float = 0.45
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy 12-step bisection Kish-ESS Bayes weights (bit-exact with search_opd_tpu)."""
+    ll = np.asarray(log_lik_delta, dtype=np.float32)
+    valid = (np.asarray(world_valid) > 0) & np.isfinite(ll)
+    n_valid = np.sum(valid.astype(np.float32), axis=-1)
+    valid_frac = (n_valid / max(float(ll.shape[-1]), 1.0)).astype(np.float32)
+    has_valid = n_valid > 0.0
+    floor_r = np.float32(min(max(float(target_ess_ratio), 1.0e-4), 1.0))
+
+    lmax = np.max(np.where(valid, ll, np.float32(-1.0e30)), axis=-1, keepdims=True)
+    delta = np.where(valid, ll - lmax, np.float32(0.0))
+
+    def _eval_ess(beta_col: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        ex = np.where(
+            valid, np.exp(np.maximum(np.float32(-80.0), beta_col * delta)), np.float32(0.0)
+        )
+        se = np.sum(ex, axis=-1)
+        se2 = np.sum(ex * ex, axis=-1)
+        ess = np.where(se2 > 1.0e-30, (se * se) / np.maximum(se2, 1.0e-30), n_valid)
+        return np.where(has_valid, ess / np.maximum(n_valid, 1.0), np.float32(0.0)), ex, se
+
+    ones_g = np.ones_like(n_valid, dtype=np.float32)
+    ess_1, _, _ = _eval_ess(ones_g[..., None])
+    lo, hi = np.zeros_like(n_valid, dtype=np.float32), ones_g
+    for _ in range(12):
+        mid = np.float32(0.5) * (lo + hi)
+        ok = _eval_ess(mid[..., None])[0] >= floor_r
+        lo, hi = np.where(ok, mid, lo), np.where(ok, hi, mid)
+
+    beta_star = np.where(has_valid, np.where(ess_1 >= floor_r, ones_g, lo), np.float32(0.0))
+    ess_ratio, e_star, se_star = _eval_ess(beta_star[..., None])
+    w_norm = np.where(
+        valid & has_valid[..., None],
+        e_star / np.maximum(se_star[..., None], np.float32(1.0e-30)),
+        np.float32(0.0),
+    )
+    return w_norm.astype(np.float32), ess_ratio.astype(np.float32), valid_frac.astype(np.float32)
+
+
 def _extract_hero_top2_south_np(tok_pub_128: np.ndarray) -> np.ndarray:
     """Extract `[B]` bool: True when round >= South-1 (round_idx >= 4) AND Hero is 1st or 2nd."""
     from hydra3_tpu.search_opd_tpu import TOK_HERO_SEAT_ROW, TOK_MATCH_ROW
@@ -575,7 +628,7 @@ def _compute_safe_early_s2_skip_mask_np(
     *,
     margin_thr: float = 0.65,
 ) -> np.ndarray:
-    """Return `[B]` bool mask of early East-1/2 safe non-call non-Riichi turns to skip Stage-2."""
+    """Return `[B]` bool mask of early East-1/2/3 safe non-call non-Riichi turns to skip Stage-2."""
     from hydra3_tpu.search_opd_tpu import (
         DESC_COL_PRIMARY_RED,
         TOK_MATCH_COL_OPP_RIICHI_ANY,
@@ -612,18 +665,22 @@ def _compute_safe_early_s2_skip_mask_np(
         (~valid_np) | (kind == _KIND_DISCARD) | (kind == _KIND_TSUMOGIRI), axis=-1
     )
     tok_arr = np.asarray(tok_pub_128)
+    # Match[38]: col 0=East wind, cols 3/4/5=E1/E2/E3 (round_idx 0/1/2), col 100=max_opp_melds*0.25,
+    # col 102=opp_riichi_any, col 108=(round_idx >= 4).
     m_cols = _tok_to_f32_np(
-        tok_arr[:, TOK_MATCH_ROW, (0, 3, 4, 100, TOK_MATCH_COL_OPP_RIICHI_ANY, 108)]
+        tok_arr[:, TOK_MATCH_ROW, (0, 3, 4, 5, 100, TOK_MATCH_COL_OPP_RIICHI_ANY, 108)]
     )
-    is_east_1_2 = (
-        (m_cols[:, 0] > 0.5) & ((m_cols[:, 1] > 0.5) | (m_cols[:, 2] > 0.5)) & (m_cols[:, 5] <= 0.5)
+    is_east_1_3 = (
+        (m_cols[:, 0] > 0.5)
+        & ((m_cols[:, 1] > 0.5) | (m_cols[:, 2] > 0.5) | (m_cols[:, 3] > 0.5))
+        & (m_cols[:, 6] <= 0.5)
     )
     opp_rii_cols = _tok_to_f32_np(tok_arr[:, TOK_OPP_SEAT_SLICE, (27, TOK_SEAT_COL_RIICHI)])
-    opp_rii_any = (m_cols[:, 4] > 0.5) | np.any(opp_rii_cols > 0.5, axis=(1, 2))
+    opp_rii_any = (m_cols[:, 5] > 0.5) | np.any(opp_rii_cols > 0.5, axis=(1, 2))
     opp_meld_col = _tok_to_f32_np(tok_arr[:, TOK_OPP_SEAT_SLICE, 93])
-    opp_2melds = (m_cols[:, 3] > 0.375) | np.any(opp_meld_col > 0.375, axis=-1)
+    opp_2melds = (m_cols[:, 4] > 0.375) | np.any(opp_meld_col > 0.375, axis=-1)
     return (
-        is_east_1_2
+        is_east_1_3
         & (~oo_np)
         & (lw_est_np > 20)
         & all_pure_discard
@@ -1153,20 +1210,20 @@ class SearchEvalConfig:
     use_aivat: bool = True
     utility_mode: str = "arena"
     uma_lambda: float = 8.5
-    k1_worlds: int = 64
+    k1_worlds: int = 32
     k_worlds: int = 32
     shortlist_m: int = 4
-    rollout_depth: int = 10
-    oorasu_rollout_depth: int = 16
+    rollout_depth: int = 8
+    oorasu_rollout_depth: int = 12
     wave_size: int = 2048
     c_q: float = 0.90
     tau: float = 0.035
     oorasu_tau: float = -1.0  # < 0 => equals tau (Round-2 calibrated default: 0.035)
     beta_mag: float = 0.010
     b2_logit_bias: float = 0.0
-    margin_thr: float = 1.40
-    margin_delta: float = 0.025
-    dedup_margin_gate: float = 1.00
+    margin_thr: float = 1.15
+    margin_delta: float = 0.020
+    dedup_margin_gate: float = 0.85
     stage2_rollout_blend: float = 1.00
     sigma_epi_s1: float = 0.008
     sigma_epi_s2: float = 0.006
@@ -1179,7 +1236,7 @@ class SearchEvalConfig:
     guard_blueprint_veto_z: float = 2.20
     di_guard_delta: float = 0.015
     di_guard_z_min: float = 2.00
-    lw_exact_max: int = 3
+    lw_exact_max: int = 0
     skip_safe_early_s2: bool = True
     enable_safety_guard: bool = True
     enable_sashikomi_shortlist: bool = True
@@ -1451,6 +1508,7 @@ class DesignCSearchCoordinator:
         ron_util_delta: np.ndarray | None = None,
         ron_util_delta_red5: np.ndarray | None = None,
         is_oorasu: np.ndarray | None = None,
+        hero_rank: np.ndarray | None = None,
     ) -> np.ndarray:
         """Select top-`m` deduplicated Stage-2 shortlist (prior + Sashikomi + def anchor + top Q)."""
         g_sz, k_max = int(q0.shape[0]), int(q0.shape[1])
@@ -1471,11 +1529,14 @@ class DesignCSearchCoordinator:
 
         neg_inf = np.float32(-1.0e30)
         lg = np.where(ok, np.asarray(lg_arr, dtype=np.float32), neg_inf)
+        # Pin prior_best strictly to true 0-ply argmax BEFORE twin mass merging.
+        rows = np.arange(g_sz, dtype=np.int32)
+        prior_best = np.argmax(lg, axis=-1).astype(np.int32)
 
-        # Deduplicate same-tile (DISCARD, TSUMOGIRI) twins by masking out the lower-logit twin
-        # slot (`ok_dedup`) and taking masked softmax over `logits` on `ok_dedup` (NEVER add
-        # `probs + twin_sum`, which can flip `prior_best` away from 0-ply `raw_prior`!).
+        # Deduplicate same-tile (DISCARD, TSUMOGIRI) twins onto their higher-logit canonical slot,
+        # preserving exact total tile mass via logaddexp(lg[keep], lg[drop]) before softmax.
         ok_dedup = ok.copy()
+        lg_merged = lg
         kind: np.ndarray | None = None
         face: np.ndarray | None = None
         red: np.ndarray | None = None
@@ -1500,8 +1561,14 @@ class DesignCSearchCoordinator:
             )
             is_dup = np.any(twin_ij & other_beats, axis=-1)
             ok_dedup = ok & (~is_dup)
+            dup_match = twin_ij & ok_dedup[:, :, None] & is_dup[:, None, :]
+            has_dup = np.any(dup_match, axis=-1)
+            dup_idx = np.argmax(dup_match.astype(np.int32), axis=-1)
+            dup_lg = np.take_along_axis(lg, dup_idx, axis=-1)
+            safe_dup = np.where(has_dup, dup_lg, neg_inf)
+            lg_merged = np.where(has_dup, np.logaddexp(lg, safe_dup), lg)
 
-        lg_dedup = np.where(ok_dedup, lg, neg_inf)
+        lg_dedup = np.where(ok_dedup, lg_merged, neg_inf)
         mx_d = np.max(lg_dedup, axis=-1, keepdims=True)
         ex_d = np.where(
             ok_dedup, np.exp(np.maximum(lg_dedup - mx_d, np.float32(-80.0))), np.float32(0.0)
@@ -1513,11 +1580,9 @@ class DesignCSearchCoordinator:
         log_pi = np.where(ok_dedup, np.log(np.maximum(pi_eff, np.float32(1.0e-30))), neg_inf)
         score = np.where(ok_dedup, np.asarray(q0, dtype=np.float32) + tau * log_pi, neg_inf)
 
-        rows = np.arange(g_sz, dtype=np.int32)
-        prior_best = np.argmax(np.where(ok_dedup, pi_eff, np.float32(-1.0)), axis=-1)
         mask[rows[has_any], prior_best[has_any]] = True
 
-        # Weapon 2: Oorasu Sashikomi shortlist slot (max(ron_util_delta > 0) in South-4 / West).
+        # Weapon 2: Oorasu Sashikomi shortlist slot (non-4th hero_rank <= 3 and ron_util_delta > 0.015).
         if (
             self.cfg.enable_sashikomi_shortlist
             and m >= 2
@@ -1528,7 +1593,12 @@ class DesignCSearchCoordinator:
             and ron_util_delta is not None
             and is_oorasu is not None
         ):
-            oo_b = np.asarray(is_oorasu, dtype=np.bool_) & has_any & (cap >= 2)
+            not_4th = (
+                np.ones((g_sz,), dtype=np.bool_)
+                if hero_rank is None
+                else (np.asarray(hero_rank, dtype=np.int32) <= 3)
+            )
+            oo_b = np.asarray(is_oorasu, dtype=np.bool_) & not_4th & has_any & (cap >= 2)
             if bool(np.any(oo_b)):
                 rud_arr = np.asarray(ron_util_delta, dtype=np.float32)
                 rud_r5 = (
@@ -1551,7 +1621,7 @@ class DesignCSearchCoordinator:
                 rud_masked = np.where(sash_cand, cand_rud, neg_inf)
                 best_sash = np.argmax(rud_masked, axis=-1)
                 best_rud_val = rud_masked[rows, best_sash]
-                take_sash = oo_b & (best_rud_val > np.float32(1.0e-4))
+                take_sash = oo_b & (best_rud_val > np.float32(0.015))
                 if bool(np.any(take_sash)):
                     mask[rows[take_sash], best_sash[take_sash]] = True
                     self._last_sashikomi_count = int(np.sum(take_sash))
@@ -1862,7 +1932,18 @@ class DesignCSearchCoordinator:
         p2_records: dict[int, tuple[np.ndarray, np.ndarray, float, float, float]] = {}
         fallback_di: dict[int, tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]] = {}
 
-        starts = list(range(0, n_hard, g_wave))
+        # Bypass Stage-1 PrivQ on lw == 0 analytical roots (mfmc_gamma_max == 0 discards Stage-1).
+        lw0_bypass_np = (
+            lw_exact_np & (lw_est_np == 0)
+            if (lw3_fn is not None and lw_exact_max >= 0 and self.cfg.enable_live_wall_le3_solver)
+            else np.zeros((bsz,), dtype=np.bool_)
+        )
+        s1_h_ids = np.flatnonzero(~lw0_bypass_np[hard_ids]).astype(np.int32)
+        lw0_h_ids = np.flatnonzero(lw0_bypass_np[hard_ids]).astype(np.int32)
+        n_s1 = int(s1_h_ids.size)
+        n_lw0 = int(lw0_h_ids.size)
+
+        starts = list(range(0, n_s1, g_wave))
         n_waves = len(starts)
         can_async_prefetch = (
             (n_waves > 1)
@@ -1876,6 +1957,7 @@ class DesignCSearchCoordinator:
             start_i: int,
         ) -> tuple[
             np.ndarray,
+            np.ndarray,
             int,
             np.ndarray,
             np.ndarray,
@@ -1887,7 +1969,8 @@ class DesignCSearchCoordinator:
             np.ndarray | None,
             int,
         ]:
-            chunk_i = hard_ids[start_i : start_i + g_wave]
+            h_chunk_i = s1_h_ids[start_i : start_i + g_wave]
+            chunk_i = hard_ids[h_chunk_i]
             n_real_i = int(chunk_i.size)
             w_ids_i = (
                 np.concatenate([chunk_i, np.repeat(chunk_i[-1:], g_wave - n_real_i)])
@@ -1918,6 +2001,7 @@ class DesignCSearchCoordinator:
                 )
                 b2w_l_w = None if b2w_l_np is None else np.ascontiguousarray(b2w_l_np[w_ids_i])
             return (
+                h_chunk_i,
                 chunk_i,
                 n_real_i,
                 w_ids_i,
@@ -1964,6 +2048,7 @@ class DesignCSearchCoordinator:
         next_prep: (
             tuple[
                 np.ndarray,
+                np.ndarray,
                 int,
                 np.ndarray,
                 np.ndarray,
@@ -1983,15 +2068,15 @@ class DesignCSearchCoordinator:
                     if w_i == 0:
                         cur_prep = _prep_cpu_wave(start)
                         ws = _run_sample_worlds(
-                            cur_prep[3],
-                            cur_prep[1],
                             cur_prep[4],
+                            cur_prep[2],
                             cur_prep[5],
                             cur_prep[6],
                             cur_prep[7],
                             cur_prep[8],
                             cur_prep[9],
                             cur_prep[10],
+                            cur_prep[11],
                         )
                     else:
                         assert pending_fut is not None and next_prep is not None
@@ -2007,31 +2092,37 @@ class DesignCSearchCoordinator:
                             )
                         pending_fut = self._prefetch_pool.submit(
                             _run_sample_worlds,
-                            next_prep[3],
-                            next_prep[1],
                             next_prep[4],
+                            next_prep[2],
                             next_prep[5],
                             next_prep[6],
                             next_prep[7],
                             next_prep[8],
                             next_prep[9],
                             next_prep[10],
+                            next_prep[11],
                         )
                 else:
                     cur_prep = _prep_cpu_wave(start)
                     ws = _run_sample_worlds(
-                        cur_prep[3],
-                        cur_prep[1],
                         cur_prep[4],
+                        cur_prep[2],
                         cur_prep[5],
                         cur_prep[6],
                         cur_prep[7],
                         cur_prep[8],
                         cur_prep[9],
                         cur_prep[10],
+                        cur_prep[11],
                     )
 
-                chunk, n_real, w_ids, tok_w_h = cur_prep[0], cur_prep[1], cur_prep[2], cur_prep[4]
+                h_chunk, chunk, n_real, w_ids, tok_w_h = (
+                    cur_prep[0],
+                    cur_prep[1],
+                    cur_prep[2],
+                    cur_prep[3],
+                    cur_prep[5],
+                )
                 w_val_full = (np.asarray(ws["world_valid"]) > 0).astype(np.uint8)
                 w_val = w_val_full[:n_real]
                 riichi_inv_tot += int(np.sum(w_val <= 0))
@@ -2042,9 +2133,7 @@ class DesignCSearchCoordinator:
                 desc_w_h = np.ascontiguousarray(desc_np[w_ids], dtype=np.int8)
                 lc_w_h = np.ascontiguousarray(lc_np[w_ids], dtype=np.int32)
                 eq_w_h = (
-                    None
-                    if eq_lg_hard_np is None
-                    else _pad_to_gwave(eq_lg_hard_np[start : start + n_real], g_wave)
+                    None if eq_lg_hard_np is None else _pad_to_gwave(eq_lg_hard_np[h_chunk], g_wave)
                 )
 
                 (
@@ -2124,21 +2213,20 @@ class DesignCSearchCoordinator:
                     host_s1_dev
                 )
 
-                sl_h = slice(start, start + n_real)
                 if self.cfg.allow_stage1_override:
                     best_c = np.array(best_h[:n_real], dtype=np.int32, copy=True)
-                    best_hard[sl_h] = best_c
+                    best_hard[h_chunk] = best_c
                     if obscuro_k > 0:
-                        ov_hard[sl_h] = (lc_np[chunk] >= 2) & (best_c != safe_prior[chunk])
+                        ov_hard[h_chunk] = (lc_np[chunk] >= 2) & (best_c != safe_prior[chunk])
                     else:
-                        ov_hard[sl_h] = np.asarray(ov_h[:n_real], dtype=np.bool_)
-                jen_hard[sl_h] = np.asarray(jen_h[:n_real], dtype=np.float32)
-                pur_hard[sl_h] = np.asarray(pur_h[:n_real], dtype=np.float32)
+                        ov_hard[h_chunk] = np.asarray(ov_h[:n_real], dtype=np.bool_)
+                jen_hard[h_chunk] = np.asarray(jen_h[:n_real], dtype=np.float32)
+                pur_hard[h_chunk] = np.asarray(pur_h[:n_real], dtype=np.float32)
                 ess_c = np.asarray(ess_h[:n_real], dtype=np.float32)
-                ess_hard[sl_h] = ess_c
-                q_bar_0_hard[sl_h] = np.asarray(q_bar_0_h[:n_real], dtype=np.float32)
+                ess_hard[h_chunk] = ess_c
+                q_bar_0_hard[h_chunk] = np.asarray(q_bar_0_h[:n_real], dtype=np.float32)
                 if z_hard is not None:
-                    z_hard[sl_h] = np.asarray(z_s1_h[:n_real], dtype=np.float32)
+                    z_hard[h_chunk] = np.asarray(z_s1_h[:n_real], dtype=np.float32)
 
                 is_lw_c = (
                     lw_exact_np[chunk]
@@ -2165,7 +2253,7 @@ class DesignCSearchCoordinator:
                     rud_raw = ws.get("ron_util_delta") if compute_dealin_fn is None else None
                     rud5_raw = ws.get("ron_util_delta_red5") if compute_dealin_fn is None else None
                     for loc_i in p2_loc.tolist():
-                        h_i = start + loc_i
+                        h_i = int(h_chunk[loc_i])
                         p2_records[h_i] = (
                             q_priv_np[loc_i].copy(),
                             w_norm_np[loc_i].copy(),
@@ -2186,6 +2274,151 @@ class DesignCSearchCoordinator:
         finally:
             if pending_fut is not None:
                 wait_futures((pending_fut,))
+
+        # Pass 1c: Sample worlds directly for lw == 0 analytical roots (skip Stage-1 PrivQ).
+        n_lw0_worlds = 0
+        if n_lw0 > 0:
+            has_bnet_sp = getattr(search_pool, "bnet_sample_fn", None) is not None
+            lw0_g_all = hard_ids[lw0_h_ids]
+            if has_bnet_sp:
+                for lw_off in range(0, n_lw0, g_wave):
+                    h_sub_lw = lw0_h_ids[lw_off : lw_off + g_wave]
+                    g_sub_lw = hard_ids[h_sub_lw]
+                    nr_lw = int(g_sub_lw.size)
+                    w_ids_lw = (
+                        np.concatenate([g_sub_lw, np.repeat(g_sub_lw[-1:], g_wave - nr_lw)])
+                        if nr_lw < g_wave
+                        else g_sub_lw
+                    ).astype(np.int32)
+                    self._s1_wave_seq += 1
+                    lw_seed = (int(self.cfg.seed) ^ (self._s1_wave_seq * 0x9E3779B97F4A7C15)) & (
+                        (1 << 64) - 1
+                    )
+                    if enc_on_dev:
+                        assert enc_all is not None
+                        dev_sh = self.sharding if self.sharding is not None else enc_all.sharding
+                        (w_ids_d,) = _device_put_tuple((w_ids_lw,), dev_sh)
+                        if b2w_l_on_dev:
+                            enc_lw, b2w_l_lw = gather_enc_b2w_jit(enc_all, b2w_logits_all, w_ids_d)
+                        else:
+                            enc_lw = gather_enc_jit(enc_all, w_ids_d)
+                            b2w_l_lw = (
+                                None
+                                if b2w_l_np is None
+                                else np.ascontiguousarray(b2w_l_np[w_ids_lw])
+                            )
+                    else:
+                        enc_lw = (
+                            None
+                            if enc_all is None
+                            else np.ascontiguousarray(np.asarray(enc_all)[w_ids_lw])
+                        )
+                        b2w_l_lw = (
+                            None if b2w_l_np is None else np.ascontiguousarray(b2w_l_np[w_ids_lw])
+                        )
+                    ws_lw = search_pool.sample_worlds(
+                        np.ascontiguousarray(g_idx[w_ids_lw], dtype=np.int32),
+                        k1_w,
+                        n_real=nr_lw,
+                        k2_worlds=k2_w,
+                        defensive_count=def_count,
+                        compute_dealin=False,
+                        compute_ron_util=False,
+                        encode_priv_extra=False,
+                        b2_logit_bias=b2_bias,
+                        seed=lw_seed,
+                        tok_pub_128=np.ascontiguousarray(tok_pub_128[w_ids_lw]),
+                        encoded=enc_lw,
+                        b1_probs=None if b1_np is None else np.ascontiguousarray(b1_np[w_ids_lw]),
+                        b2_wait_logits=b2w_l_lw,
+                        b2_wait_probs=(
+                            None if b2w_p_np is None else np.ascontiguousarray(b2w_p_np[w_ids_lw])
+                        ),
+                        b2_danger_logits=(
+                            None if b2d_np is None else np.ascontiguousarray(b2d_np[w_ids_lw])
+                        ),
+                    )
+                    wv_lw_all = (np.asarray(ws_lw["world_valid"])[:nr_lw] > 0).astype(np.uint8)
+                    riichi_inv_tot += int(np.sum(wv_lw_all <= 0))
+                    n_lw0_worlds += nr_lw * int(wv_lw_all.shape[1])
+                    wv_lw_k2 = wv_lw_all[:, :k2_w]
+                    ll_lw_k2 = np.ascontiguousarray(
+                        ws_lw["log_lik_delta"][:nr_lw, :k2_w], dtype=np.float32
+                    )
+                    wn_lw, ess_lw, vf_lw = _compute_ess_bayes_weights_np(
+                        ll_lw_k2, wv_lw_k2, float(self.cfg.target_ess_ratio)
+                    )
+                    ess_hard[h_sub_lw] = ess_lw
+                    for loc_i in range(nr_lw):
+                        h_i = int(h_sub_lw[loc_i])
+                        g_i = int(g_sub_lw[loc_i])
+                        wn_pad = np.zeros((k1_w,), dtype=np.float32)
+                        wn_pad[:k2_w] = wn_lw[loc_i]
+                        tau_i = float(oo_tau) if bool(oo_np[g_i]) else float(self.cfg.tau)
+                        p2_records[h_i] = (
+                            np.zeros((k1_w, 32), dtype=np.float32),
+                            wn_pad,
+                            float(ess_lw[loc_i]),
+                            float(vf_lw[loc_i]),
+                            tau_i,
+                        )
+                        lw_h_list.append(h_i)
+            else:
+                self._s1_wave_seq += 1
+                lw_seed = (int(self.cfg.seed) ^ (self._s1_wave_seq * 0x9E3779B97F4A7C15)) & (
+                    (1 << 64) - 1
+                )
+                def_count_k2 = _resolve_defensive_count(
+                    k2_w, float(self.cfg.opd_defensive_anchor_frac)
+                )
+                ws_lw = search_pool.sample_worlds(
+                    np.ascontiguousarray(g_idx[lw0_g_all], dtype=np.int32),
+                    k2_w,
+                    n_real=n_lw0,
+                    k2_worlds=k2_w,
+                    defensive_count=def_count_k2,
+                    compute_dealin=False,
+                    compute_ron_util=False,
+                    encode_priv_extra=False,
+                    b2_logit_bias=b2_bias,
+                    seed=lw_seed,
+                    tok_pub_128=np.ascontiguousarray(tok_pub_128[lw0_g_all]),
+                    encoded=None,
+                    b1_probs=None if b1_np is None else np.ascontiguousarray(b1_np[lw0_g_all]),
+                    b2_wait_logits=(
+                        None if b2w_l_np is None else np.ascontiguousarray(b2w_l_np[lw0_g_all])
+                    ),
+                    b2_wait_probs=(
+                        None if b2w_p_np is None else np.ascontiguousarray(b2w_p_np[lw0_g_all])
+                    ),
+                    b2_danger_logits=(
+                        None if b2d_np is None else np.ascontiguousarray(b2d_np[lw0_g_all])
+                    ),
+                )
+                wv_lw_k2 = (np.asarray(ws_lw["world_valid"])[:n_lw0, :k2_w] > 0).astype(np.uint8)
+                ll_lw_k2 = np.ascontiguousarray(
+                    ws_lw["log_lik_delta"][:n_lw0, :k2_w], dtype=np.float32
+                )
+                riichi_inv_tot += int(np.sum(wv_lw_k2 <= 0))
+                n_lw0_worlds += n_lw0 * k2_w
+                wn_lw, ess_lw, vf_lw = _compute_ess_bayes_weights_np(
+                    ll_lw_k2, wv_lw_k2, float(self.cfg.target_ess_ratio)
+                )
+                ess_hard[lw0_h_ids] = ess_lw
+                for loc_i in range(n_lw0):
+                    h_i = int(lw0_h_ids[loc_i])
+                    g_i = int(lw0_g_all[loc_i])
+                    wn_pad = np.zeros((k1_w,), dtype=np.float32)
+                    wn_pad[:k2_w] = wn_lw[loc_i]
+                    tau_i = float(oo_tau) if bool(oo_np[g_i]) else float(self.cfg.tau)
+                    p2_records[h_i] = (
+                        np.zeros((k1_w, 32), dtype=np.float32),
+                        wn_pad,
+                        float(ess_lw[loc_i]),
+                        float(vf_lw[loc_i]),
+                        tau_i,
+                    )
+                    lw_h_list.append(h_i)
 
         def _run_stage2_post_chunked(
             h_ids_arr: np.ndarray,
@@ -2392,11 +2625,15 @@ class DesignCSearchCoordinator:
             if stage2_used_np is not None:
                 stage2_used_np[esc_g_ids] = True
 
+            hero_rank_esc = _extract_hero_rank_np(tok_pub_128[esc_g_ids])
             deal_in_esc: np.ndarray | None = None
             rud_esc: np.ndarray | None = None
             rud5_esc: np.ndarray | None = None
             if need_dealin and compute_dealin_fn is not None:
-                need_rud = bool(self.cfg.enable_sashikomi_shortlist and np.any(oo_np[esc_g_ids]))
+                need_rud = bool(
+                    self.cfg.enable_sashikomi_shortlist
+                    and np.any(oo_np[esc_g_ids] & (hero_rank_esc <= 3))
+                )
                 di_res = compute_dealin_fn(g_idx[esc_g_ids], k2_w, compute_ron_util=need_rud)
                 deal_in_esc = di_res.get("deal_in_prob")
                 rud_esc = di_res.get("ron_util_delta")
@@ -2420,6 +2657,7 @@ class DesignCSearchCoordinator:
                 ron_util_delta=rud_esc,
                 ron_util_delta_red5=rud5_esc,
                 is_oorasu=oo_np[esc_g_ids],
+                hero_rank=hero_rank_esc,
             )
             n_sash_batch = int(self._last_sashikomi_count)
             if sash_slot_hard is not None:
@@ -2433,7 +2671,7 @@ class DesignCSearchCoordinator:
                 hero_top2_esc = _extract_hero_top2_south_np(tok_pub_128[esc_g_ids])
                 if di_bk_hard is not None:
                     di_bk_hard[esc_h_arr] = dealin_bk_esc
-            deep_esc_mask = oo_np[esc_g_ids] | (lw_est_np[esc_g_ids] <= 20)
+            deep_esc_mask = oo_np[esc_g_ids] | (lw_est_np[esc_g_ids] <= 12)
             r2 = self.search_pool.rollout_shortlist(
                 g_idx[esc_g_ids],
                 sl_m,
@@ -2478,7 +2716,7 @@ class DesignCSearchCoordinator:
             n_sashikomi=n_sash_batch,
             n_overrides=int(np.sum(ov_hard)),
             n_riichi_invalid=riichi_inv_tot,
-            n_worlds_total=n_hard * k1_w,
+            n_worlds_total=n_s1 * k1_w + n_lw0_worlds,
             ess_ratio_sum=float(np.sum(ess_hard.astype(np.float64))),
             jensen_gap_sum=float(np.sum(jen_hard.astype(np.float64))),
             purif_gamma_sum=float(np.sum(pur_hard.astype(np.float64))),
@@ -2642,6 +2880,7 @@ class NativeBeliefSearchAdapter:
         )
         compute_dealin = bool(kwargs.get("compute_dealin", True))
         compute_ron_util = bool(kwargs.get("compute_ron_util", compute_dealin))
+        encode_priv_extra = bool(kwargs.get("encode_priv_extra", True))
         b2_logit_bias = float(kwargs.get("b2_logit_bias", 0.0))
         sb_list, act_ids_32 = self.eval_pool.get_hero_state_bytes_and_actions(
             self.active_cohort, slots
@@ -2823,7 +3062,15 @@ class NativeBeliefSearchAdapter:
 
             wvalid_out[:n_real] = wv_real
             ll_out[:n_real] = ll_real
-            if inject_batch_fn is not None:
+            if not encode_priv_extra and not compute_dealin and not compute_ron_util:
+                for i in range(n_real):
+                    self._last_worlds[int(slots[i])] = (
+                        sb_real[i],
+                        np.ascontiguousarray(w_real[i, :k2_store], dtype=np.uint8),
+                        np.ascontiguousarray(wv_real[i, :k2_store], dtype=np.uint8),
+                        act_ids_np[i].copy(),
+                    )
+            elif inject_batch_fn is not None:
                 try:
                     inj_b = inject_batch_fn(
                         self.sp,
@@ -3006,7 +3253,15 @@ class NativeBeliefSearchAdapter:
 
             wvalid_out[:n_real] = wv_real
             ll_out[:n_real] = ll_real
-            if inject_batch_fn is not None:
+            if not encode_priv_extra and not compute_dealin and not compute_ron_util:
+                for i in range(n_real):
+                    self._last_worlds[int(slots[i])] = (
+                        sb_real[i],
+                        np.ascontiguousarray(w_real[i, :k2_store], dtype=np.uint8),
+                        np.ascontiguousarray(wv_real[i, :k2_store], dtype=np.uint8),
+                        act_ids_np[i].copy(),
+                    )
+            elif inject_batch_fn is not None:
                 try:
                     inj_b = inject_batch_fn(
                         self.sp,

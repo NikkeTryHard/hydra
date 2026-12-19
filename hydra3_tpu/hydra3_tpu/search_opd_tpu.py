@@ -438,6 +438,21 @@ def _pairwise_discard_twins(
     return is_twin_ij, is_dup_twin
 
 
+def _merge_twin_logits(
+    logits: jax.Array,
+    is_twin_ij: jax.Array,
+    act_canon: jax.Array,
+    is_dup_twin: jax.Array,
+) -> jax.Array:
+    """Merge each dropped `(DISCARD, TSUMOGIRI)` twin's logit mass onto its surviving slot."""
+    dup_match = is_twin_ij & act_canon[:, :, None] & is_dup_twin[:, None, :]
+    has_dup = jnp.any(dup_match, axis=-1)
+    dup_idx = jnp.argmax(dup_match.astype(jnp.int32), axis=-1)
+    dup_lg = jnp.take_along_axis(logits, dup_idx, axis=-1)
+    safe_dup = jnp.where(has_dup, dup_lg, jnp.float32(_NEG_INF_MASK))
+    return jnp.where(has_dup, jnp.logaddexp(logits, safe_dup), logits)
+
+
 def _weighted_pair_var(
     d_gk: jax.Array, w_gk: jax.Array, sum_w2: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
@@ -498,9 +513,10 @@ def compute_purified_search_target(
 
     Enforces:
     - Fail-fast `ValueError` when `beta_eq > 0` and `eq_logits is None` (unless `allow_self_eq`).
-    - Exact same-tile `(DISCARD, TSUMOGIRI)` canonical twin deduplication (dropping the lower-logit
-      twin without summing probs, preserving exact `prior_best == argmax(lg, act_ok)` and
-      `sigma_star == pi` at `Q == 0`) when `desc_bk` is passed.
+    - Exact same-tile `(DISCARD, TSUMOGIRI)` canonical twin mass conservation via
+      `jnp.logaddexp(lg[keep], lg[drop])` before canonical softmax (eliminating `-ln(2)` twin
+      shrinkage and non-twin probability inflation while pinning `prior_best == argmax(lg, act_ok)`
+      and preserving exact `sigma_star == pi` and `best_idx == prior_best` at `Q == 0`).
     - True nested CRN `K_1 > K_2` MFMC CV with interleaved even/odd split-half shrunk `gamma`
       (and clean CV skip when `mfmc_gamma_max <= 0`).
     - Epistemic-floored `se_eff = sqrt(se_d^2 + sigma_epi^2)` and 4-way override safety guard
@@ -528,19 +544,22 @@ def compute_purified_search_target(
     act_ok = valid & (~suppress_cb)
 
     log_pi, pi = _masked_log_softmax_probs(lg, act_ok)
+    # Pin prior_best strictly to true 0-ply argmax BEFORE twin mass merging so Q == 0 / c_q == 0
+    # can NEVER flip prior_best even if a merged twin pair's summed mass exceeds top-1.
+    prior_best = jnp.argmax(jnp.where(act_ok, lg, jnp.float32(_NEG_INF_MASK)), axis=-1).astype(
+        jnp.int32
+    )
 
     if desc_bk is not None:
         is_twin_ij, is_dup_twin = _pairwise_discard_twins(desc_bk, act_ok, lg)
         act_canon = act_ok & (~is_dup_twin)
-        log_pi_c, pi_canon = _masked_log_softmax_probs(lg, act_canon)
-        log_eq_c, _ = (
-            _masked_log_softmax_probs(eq_f, act_canon)
-            if eq_logits is not None
-            else (log_pi_c, pi_canon)
-        )
-        prior_best = jnp.argmax(
-            jnp.where(act_canon, lg, jnp.float32(_NEG_INF_MASK)), axis=-1
-        ).astype(jnp.int32)
+        lg_merged = _merge_twin_logits(lg, is_twin_ij, act_canon, is_dup_twin)
+        log_pi_c, pi_canon = _masked_log_softmax_probs(lg_merged, act_canon)
+        if eq_logits is not None:
+            eq_merged = _merge_twin_logits(eq_f, is_twin_ij, act_canon, is_dup_twin)
+            log_eq_c, _ = _masked_log_softmax_probs(eq_merged, act_canon)
+        else:
+            log_eq_c = log_pi_c
     else:
         is_twin_ij = None
         is_dup_twin = None
@@ -550,9 +569,6 @@ def compute_purified_search_target(
             _masked_log_softmax_probs(eq_f, act_canon)
             if eq_logits is not None
             else (log_pi_c, pi_canon)
-        )
-        prior_best = jnp.argmax(jnp.where(act_ok, lg, jnp.float32(_NEG_INF_MASK)), axis=-1).astype(
-            jnp.int32
         )
 
     # 1. Stage-1 belief-averaged PrivQ & Nested CRN MFMC Control Variate on shortlist S
@@ -757,9 +773,11 @@ def compute_purified_search_target(
         sigma_star = jnp.where(cert_top_fired[:, None], ct_oh, sigma_star)
         sigma_dedup = jnp.where(cert_top_fired[:, None], ct_oh, sigma_dedup)
 
-    best_god = jnp.argmax(
+    raw_best_god = jnp.argmax(
         jnp.where(act_canon | cert_top_fired[:, None], sigma_dedup, jnp.float32(-1.0)), axis=-1
     ).astype(jnp.int32)
+    has_q_signal = jnp.any(act_canon & (jnp.abs(q_scaled) > 1.0e-7), axis=-1)
+    best_god = jnp.where(has_q_signal | cert_top_fired, raw_best_god, prior_best)
 
     # 6. 4-Way Safety Guard + Interleaved Split-Half World Sign Agreement on non-rule overrides
     safety_guard_on = bool(enable_safety_guard) and bool(use_safety_guard)

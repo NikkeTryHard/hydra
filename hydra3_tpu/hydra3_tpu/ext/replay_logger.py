@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,6 +39,18 @@ _DSPECS = (
     (119, 1.0, 1e-3, "dama_still_4th_ends", 3),
     (120, 1.0, 1e-3, "rii_stick_risk", 3),
 )
+_SEARCH_FLOAT_FIELDS: tuple[str, ...] = (
+    "q_s1_base",
+    "q_s1_cand",
+    "q_s2_base",
+    "q_s2_cand",
+    "z_crn",
+    "gamma",
+    "latched_frac",
+    "di_base",
+    "di_cand",
+)
+_SEARCH_BOOL_FIELDS: tuple[str, ...] = ("is_lw", "is_sashikomi")
 GameKey = tuple[int, int, int]  # (dir_id: 0=1v3 / 1=3v1, quad_id, seat_id)
 
 
@@ -189,12 +202,29 @@ class ReplayLogger:
         opp_type: str,
         *,
         expected_1v3_games: int | None = None,
+        expected_3v1_games: int | None = None,
     ) -> None:
         self.out_path, self.max_games = Path(out_path), max(0, int(max_games))
         self.opp_type, self.finalized = str(opp_type), False
-        e1 = self.max_games if expected_1v3_games is None else max(0, int(expected_1v3_games))
-        self._q1 = min(self.max_games, e1)
-        self._q3 = self.max_games if expected_1v3_games is None else max(0, self.max_games - e1)
+        half_1v3 = 1 if self.max_games == 1 else self.max_games // 2
+        half_3v1 = self.max_games - half_1v3
+        if expected_1v3_games is None and expected_3v1_games is None:
+            self._q1, self._q3 = half_1v3, half_3v1
+        elif expected_3v1_games is None:
+            e1 = max(0, int(expected_1v3_games))
+            self._q1 = min(half_1v3, e1)
+            self._q3 = self.max_games - self._q1
+        else:
+            e1 = self.max_games if expected_1v3_games is None else max(0, int(expected_1v3_games))
+            e3 = max(0, int(expected_3v1_games))
+            q1, q3 = min(half_1v3, e1), min(half_3v1, e3)
+            rem = self.max_games - (q1 + q3)
+            if rem > 0:
+                add1 = min(rem, max(0, e1 - q1))
+                q1, rem = q1 + add1, rem - add1
+            if rem > 0:
+                q3 += min(rem, max(0, e3 - q3))
+            self._q1, self._q3 = q1, q3
         self._c1 = self._c3 = 0
         self._games: dict[GameKey, _GameTrace] = {}
         self._completed: set[GameKey] = set()
@@ -275,6 +305,16 @@ class ReplayLogger:
         lg_arr = logits_np if logits_np is not None else sm.get("logits")
         b_arr, s_arr = sm.get("base_action"), sm.get("search_action")
         h_arr, s2_arr = sm.get("hard_turn"), sm.get("stage2_used")
+        sm_floats = [
+            (k, np.asarray(arr).reshape(-1))
+            for k in _SEARCH_FLOAT_FIELDS
+            if (arr := sm.get(k)) is not None
+        ]
+        sm_bools = [
+            (k, np.asarray(arr).reshape(-1))
+            for k in _SEARCH_BOOL_FIELDS
+            if (arr := sm.get(k)) is not None
+        ]
         for slot, key in pending:
             if slot >= int(chosen.shape[0]) or (lc := int(lc_all[slot])) < 2:
                 continue
@@ -311,14 +351,31 @@ class ReplayLogger:
             if b_arr is not None and s_arr is not None and slot < int(b_arr.shape[0]):
                 bi, si = int(b_arr[slot]), int(s_arr[slot])
                 if bi != si:
-                    rec["search"] = {
+                    s_rec: dict[str, Any] = {
                         "base_action": decode_action_desc(dk[bi]) if 0 <= bi < lc else f"idx_{bi}",
                         "search_action": decode_action_desc(dk[si])
                         if 0 <= si < lc
                         else f"idx_{si}",
-                        "hard_turn": bool(h_arr[slot]) if h_arr is not None else False,
-                        "stage2_used": bool(s2_arr[slot]) if s2_arr is not None else False,
+                        "hard_turn": (
+                            bool(h_arr[slot])
+                            if (h_arr is not None and slot < int(h_arr.shape[0]))
+                            else False
+                        ),
+                        "stage2_used": (
+                            bool(s2_arr[slot])
+                            if (s2_arr is not None and slot < int(s2_arr.shape[0]))
+                            else False
+                        ),
                     }
+                    for fk, farr in sm_floats:
+                        if slot < int(farr.shape[0]) and (raw_v := farr[slot]) is not None:
+                            val = float(raw_v)
+                            if math.isfinite(val):
+                                s_rec[fk] = round(val, 4)
+                    for bk, barr in sm_bools:
+                        if slot < int(barr.shape[0]) and (raw_b := barr[slot]) is not None:
+                            s_rec[bk] = bool(raw_b)
+                    rec["search"] = s_rec
                     c[6] += 1
             c[0], c[1] = c[0] + 1, c[1] + int(4 <= ck <= 8)
             c[2] += int(ck == 3 or int(dk[ci, 6]) > 0)

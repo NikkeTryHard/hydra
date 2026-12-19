@@ -2571,6 +2571,7 @@ def evaluate_ext_tpu(
             max_games=int(cfg.dump_replays_games),
             opp_type=opp_type,
             expected_1v3_games=dir_quads * 4,
+            expected_3v1_games=(dir_quads * 4 if cfg.bidirectional else 0),
         )
         if replay_enabled
         else None
