@@ -492,7 +492,7 @@ def test_stage1_privq_broadcast_exact_parity_and_eval_cli() -> None:
     assert scfg.ext_opp_type() == "v71"
     assert abs(scfg.resolved_oorasu_tau() - 0.07) < 1.0e-7
     assert abs(scfg.c_q - 0.90) < 1.0e-7
-    assert abs(scfg.stage2_rollout_blend - 0.80) < 1.0e-7
+    assert abs(scfg.stage2_rollout_blend - 1.00) < 1.0e-7
     assert not scfg.allow_stage1_override
 
     class _MockSearchPool:

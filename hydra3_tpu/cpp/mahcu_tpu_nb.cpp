@@ -1128,8 +1128,9 @@ inline nb::dict repair_validate_batch_to_dict(const RepairValidateRiichiBatchRes
 inline nb::dict inject_worlds_batch_to_dict(const InjectWorldsBatchResult& r) {
     const auto gu = static_cast<std::size_t>(r.G);
     const auto ku = static_cast<std::size_t>(r.K);
+    const std::size_t pe_k = (r.priv_extra_u16.count > 0U) ? ku : 0U;
     nb::dict d;
-    d["priv_extra_u16"] = view_nd_or_empty(r.priv_extra_u16, {gu, ku, 39U, 16U});
+    d["priv_extra_u16"] = view_nd_or_empty(r.priv_extra_u16, {gu, pe_k, 39U, 16U});
     d["deal_in_prob"] = view_nd_or_empty(r.deal_in_prob, {gu, 34U});
     d["expected_ron_pts"] = view_nd_or_empty(r.expected_ron_pts, {gu, 34U});
     d["ron_util_delta"] = view_nd_or_empty(r.ron_util_delta, {gu, 34U});
@@ -2894,7 +2895,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            std::uint64_t seed,
            float defensive_temp,
            int defensive_count,
-           bool enable_non_riichi_shanten_match) {
+           bool enable_non_riichi_shanten_match,
+           float b2_logit_bias) {
             nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2;
             const float* p_b1 = parse_opt_f32_flat(b1_probs, 148U, "b1_probs", h_b1);
             const float* p_b2 = parse_opt_f32_flat(b2_wait_probs, 102U, "b2_wait_probs", h_b2);
@@ -2912,7 +2914,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     defensive_temp,
                     defensive_count,
                     pool.rules(),
-                    enable_non_riichi_shanten_match
+                    enable_non_riichi_shanten_match,
+                    b2_logit_bias
                 );
             }
             return sampled_worlds_to_dict(res);
@@ -2926,7 +2929,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("seed") = 1ULL,
         nb::arg("defensive_temp") = 1.35F,
         nb::arg("defensive_count") = 0,
-        nb::arg("enable_non_riichi_shanten_match") = true
+        nb::arg("enable_non_riichi_shanten_match") = true,
+        nb::arg("b2_logit_bias") = 0.0F
     );
 
     m.def(
@@ -2939,7 +2943,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            std::uint64_t seed,
            float defensive_temp,
            int defensive_count,
-           bool enable_non_riichi_shanten_match) {
+           bool enable_non_riichi_shanten_match,
+           float b2_logit_bias) {
             const mahcu::State st = state_from_bytes(raw_state, "sample_conserved_worlds_b1_b2");
             nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2;
             const float* p_b1 = parse_opt_f32_flat(b1_probs, 148U, "b1_probs", h_b1);
@@ -2957,7 +2962,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     defensive_temp,
                     defensive_count,
                     sp.rules(),
-                    enable_non_riichi_shanten_match
+                    enable_non_riichi_shanten_match,
+                    b2_logit_bias
                 );
             }
             return sampled_worlds_to_dict(res);
@@ -2970,7 +2976,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("seed") = 1ULL,
         nb::arg("defensive_temp") = 1.35F,
         nb::arg("defensive_count") = 0,
-        nb::arg("enable_non_riichi_shanten_match") = true
+        nb::arg("enable_non_riichi_shanten_match") = true,
+        nb::arg("b2_logit_bias") = 0.0F
     );
 
     m.def(
@@ -3150,7 +3157,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            std::uint64_t seed,
            const nb::object& payoff,
            bool compute_dealin,
-           bool compute_ron_util) {
+           bool compute_ron_util,
+           bool encode_priv_extra) {
             const std::vector<mahcu::State> roots = parse_state_bytes_list(
                 state_bytes_list,
                 "inject_worlds_priv_extra_and_dealin_batch"
@@ -3186,7 +3194,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     seed,
                     compute_dealin,
                     pf,
-                    compute_ron_util
+                    compute_ron_util,
+                    encode_priv_extra
                 );
             }
             return inject_worlds_batch_to_dict(res);
@@ -3198,7 +3207,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("seed") = 0ULL,
         nb::arg("payoff") = nb::none(),
         nb::arg("compute_dealin") = true,
-        nb::arg("compute_ron_util") = true
+        nb::arg("compute_ron_util") = true,
+        nb::arg("encode_priv_extra") = true
     );
 
     m.def(
@@ -3256,7 +3266,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            int defensive_count,
            const nb::object& genbutsu_3x34,
            float defensive_anchor_frac,
-           bool enable_non_riichi_shanten_match) {
+           bool enable_non_riichi_shanten_match,
+           float b2_logit_bias) {
             const std::vector<mahcu::State> roots =
                 parse_state_bytes_list(state_bytes_list, "sample_conserved_worlds_b1_b2_batch");
             const int G = static_cast<int>(roots.size());
@@ -3281,6 +3292,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             opts.defensive_count = defensive_count;
             opts.defensive_anchor_frac = defensive_anchor_frac;
             opts.enable_non_riichi_shanten_match = enable_non_riichi_shanten_match;
+            opts.b2_logit_bias = b2_logit_bias;
             SampleWorldsBatchResult res;
             {
                 nb::gil_scoped_release release;
@@ -3307,6 +3319,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("defensive_count") = 0,
         nb::arg("genbutsu_3x34") = nb::none(),
         nb::arg("defensive_anchor_frac") = 0.15F,
-        nb::arg("enable_non_riichi_shanten_match") = true
+        nb::arg("enable_non_riichi_shanten_match") = true,
+        nb::arg("b2_logit_bias") = 0.0F
     );
 }

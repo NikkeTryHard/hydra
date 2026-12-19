@@ -465,6 +465,8 @@ def compute_purified_search_target(
     desc_bk: jax.Array | None = None,
     leaf_latched: jax.Array | None = None,
     w_norm_s2: jax.Array | None = None,
+    dealin_probs_bk: jax.Array | None = None,
+    hero_top2_south: jax.Array | None = None,
     tau_opd: float | jax.Array = 0.10,
     beta_eq: float = 0.02,
     c_q: float = 0.45,
@@ -489,6 +491,8 @@ def compute_purified_search_target(
     guard_kan_z_min: float = 2.0,
     guard_blueprint_veto_pi: float = 0.85,
     guard_blueprint_veto_z: float = 2.20,
+    di_guard_delta: float = 0.015,
+    di_guard_z_min: float = 2.00,
 ) -> PurifiedSearchTarget:
     """Compute MFMC CV + Completed-Q + Theorem-G4 Jensen + Epistemic Obscuro + God Eq target.
 
@@ -641,13 +645,13 @@ def compute_purified_search_target(
             q_w_cv = q0_s2 + cv_diff
 
         # 2. Action-Specific Gumbel Completed-Q (q_bar_0 + delta_anchor capped by v_mix)
-        pi_s_r = jnp.where(in_s, pi, 0.0)
+        pi_s_r = jnp.where(in_s, pi_canon, 0.0)
         pi_s_z = jnp.sum(pi_s_r, axis=-1, keepdims=True)
         n_s = jnp.maximum(jnp.sum(in_s.astype(jnp.float32), axis=-1, keepdims=True), 1.0)
         pi_s_norm = jnp.where(pi_s_z > 1.0e-12, pi_s_r / jnp.maximum(pi_s_z, 1.0e-30), 1.0 / n_s)
         pi_s = jnp.where(in_s, pi_s_norm, 0.0)
         d_anc = jnp.sum(pi_s * (q_cv - q_bar_0), axis=-1)
-        v_num = jnp.sum(pi * q_bar_0, axis=-1) + n_ess * jnp.sum(pi_s * q_cv, axis=-1)
+        v_num = jnp.sum(pi_canon * q_bar_0, axis=-1) + n_ess * jnp.sum(pi_s * q_cv, axis=-1)
         v_mix = v_num / (1.0 + n_ess)
         q_unr = jnp.minimum(q_bar_0 + d_anc[:, None], v_mix[:, None])
         has_s = jnp.any(in_s, axis=-1, keepdims=True)
@@ -796,6 +800,19 @@ def compute_purified_search_target(
             z_ov >= jnp.float32(guard_blueprint_veto_z)
         )
         ov_allowed = ok_z & ok_pi & ok_kan & ok_bp & split_ok
+        if (
+            dealin_probs_bk is not None
+            and hero_top2_south is not None
+            and float(di_guard_z_min) > 0.0
+        ):
+            di_bk_f = dealin_probs_bk.astype(jnp.float32)
+            di_cand = di_bk_f[rows_g, best_god]
+            di_pri = di_bk_f[rows_g, prior_best]
+            risky_push = hero_top2_south.astype(jnp.bool_) & (
+                (di_cand - di_pri) > jnp.float32(di_guard_delta)
+            )
+            di_guard_ok = (~risky_push) | (z_ov >= jnp.float32(di_guard_z_min))
+            ov_allowed = ov_allowed & di_guard_ok
         is_nonrule_ov = (lc >= 2) & (best_god != prior_best) & (~cert_top_fired)
         best_idx = jnp.where(is_nonrule_ov & (~ov_allowed), prior_best, best_god).astype(jnp.int32)
     else:
