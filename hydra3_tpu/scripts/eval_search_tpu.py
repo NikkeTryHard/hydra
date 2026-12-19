@@ -15,6 +15,7 @@ import math
 import os
 import subprocess
 import sys
+import time
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -567,6 +568,7 @@ def _stage0_flags_and_hard_mask_np(
     opp_riichi_pmax_thr: float = 0.96,
     high_conf_pmax_thr: float = 0.96,
     tactical_only: bool = False,
+    tactical_contest_gate: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Pure-NumPy Stage-0 public turn flags + VoI hard mask (0 TPU launches, bit-exact with search_opd_tpu)."""
     from hydra3_tpu.search_opd_tpu import (
@@ -702,7 +704,14 @@ def _stage0_flags_and_hard_mask_np(
         has_meld & (p_call >= np.float32(call_prob_lo)) & (p_call <= np.float32(call_prob_hi))
     )
     if tactical_only:
-        opp_2melds_hard = (match_cols[:, 14] > np.float32(0.375)) & not_slam_dunk
+        if tactical_contest_gate:
+            opp_rii_hard = is_opp_rii & (p_top1_eff < np.float32(0.92))
+            rii_hard = is_rii & (p_top1_eff < np.float32(0.92))
+            contested_call = has_meld & (p_call >= np.float32(0.08)) & (p_call <= np.float32(0.92))
+            tact_gate = close_margin
+        else:
+            tact_gate = not_slam_dunk
+        opp_2melds_hard = (match_cols[:, 14] > np.float32(0.375)) & tact_gate
         is_south_or_west = (
             (match_cols[:, 7] > 0.5) | (match_cols[:, 8] > 0.5) | (match_cols[:, 13] > 0.5)
         )
@@ -711,12 +720,12 @@ def _stage0_flags_and_hard_mask_np(
             | (match_cols[:, 8] > 0.5)
             | (is_south_or_west & ((match_cols[:, 9] > 0.5) | (match_cols[:, 10] > 0.5)))
         )
-        is_south34_oorasu = is_s34_raw & not_slam_dunk
+        is_south34_oorasu = is_s34_raw & tact_gate
         lw_norm = match_cols[:, 11]
         lw_est = np.rint(lw_norm * np.float32(70.0)).astype(np.int32)
         is_exact_haitei = is_haitei_end | ((match_cols[:, 12] > 0.5) & (lw_est == 0))
         is_late_wall_raw = (match_cols[:, 12] > 0.5) | ((lw_norm > 0.0) & (lw_est <= 12))
-        is_late_wall = is_exact_haitei | (is_late_wall_raw & not_slam_dunk)
+        is_late_wall = is_exact_haitei | (is_late_wall_raw & tact_gate)
         hard = (lc >= 2) & (
             opp_rii_hard
             | opp_2melds_hard
@@ -2237,6 +2246,7 @@ class SearchEvalConfig:
     rollout_style_ckpts: str = ""
     rollout_style_arch: str = ""
     rollout_style_mode: str = "root"
+    rollout_style_all_seats: bool = False
     bnet_ckpt: str = ""
     vgrp_ckpt: str = ""
     vpub_ckpt: str = ""
@@ -2290,6 +2300,7 @@ class SearchEvalConfig:
     sparta_dq_min: float = 0.015
     sparta_dq_min_tactical: float = 0.010
     tactical_only: bool = False
+    tactical_contest_gate: bool = False
     skip_stage1_privq: bool = False
     open_leaf_mode: str = "privq"
     oracle_belief: bool = False
@@ -2979,6 +2990,7 @@ class DesignCSearchCoordinator:
             tok_pub_128,
             margin_thr=float(self.cfg.margin_thr),
             tactical_only=bool(self.cfg.tactical_only),
+            tactical_contest_gate=bool(self.cfg.tactical_contest_gate),
         )
         opp_rii_np = _extract_opp_riichi_np(tok_pub_128)
         tok_arr_0 = np.asarray(tok_pub_128)
@@ -4489,6 +4501,7 @@ def attach_search_telemetry(
         "skip_stage1_privq",
         "open_leaf_mode",
         "rollout_style_mode",
+        "rollout_style_all_seats",
         "oracle_belief",
         "rao_blackwell_ply0_dealin",
         "compact_active_lanes",
@@ -4548,6 +4561,7 @@ class NativeBeliefSearchAdapter:
         vpub_params: Any = None,
         style_actor_params: list[Any] | None = None,
         rollout_style_mode: str = "root",
+        rollout_style_all_seats: bool = False,
         seed: int = 91000,
         bnet_sample_fn: Callable[..., Any] | None = None,
         bnet_params: Any = None,
@@ -4582,6 +4596,7 @@ class NativeBeliefSearchAdapter:
         self.actor_params = actor_params
         self.style_actor_params: list[Any] = list(style_actor_params or [])
         self.rollout_style_mode: str = str(rollout_style_mode)
+        self.rollout_style_all_seats: bool = bool(rollout_style_all_seats)
         self.privq_boot_params = privq_boot_params
         self.payoff = np.asarray(payoff, dtype=np.float32)
         self.sharding = sharding
@@ -5451,6 +5466,12 @@ class NativeBeliefSearchAdapter:
             _prefetch_d2h(fut)
             return fut
 
+        use_all_seats_root_style = (
+            (kw_style_map is None)
+            and bool(getattr(self, "rollout_style_all_seats", False))
+            and (len(self.style_actor_params) > 0)
+        )
+
         def _launch_actor(
             slot_id: int,
             bucket: int,
@@ -5462,7 +5483,10 @@ class NativeBeliefSearchAdapter:
             style_id: int = 0,
         ) -> Any:
             has_dama = bool(np.any(dama_lane))
-            if kw_style_map is None and style_id == 0:
+            if kw_style_map is None and (style_id == 0 or use_all_seats_root_style):
+                single_p = (
+                    self.actor_params if style_id == 0 else self.style_actor_params[style_id - 1]
+                )
                 # H6: Active-lane compaction for ply >= 3 whenever open lanes fit a smaller bucket.
                 if compact_active_lanes and ply >= 3:
                     if n_active == 0:
@@ -5490,7 +5514,7 @@ class NativeBeliefSearchAdapter:
                                     _launch_single_style_actor(
                                         slot_id,
                                         b_new,
-                                        self.actor_params,
+                                        single_p,
                                         active_idx,
                                         ban_rii=ban_sub,
                                     ),
@@ -5506,9 +5530,7 @@ class NativeBeliefSearchAdapter:
                     ban_full = np.zeros((bucket,), dtype=np.bool_)
                 return (
                     "single",
-                    _launch_single_style_actor(
-                        slot_id, bucket, self.actor_params, ban_rii=ban_full
-                    ),
+                    _launch_single_style_actor(slot_id, bucket, single_p, ban_rii=ban_full),
                 )
             if kw_style_map is None and style_id > 0:
                 # PathB-P0-3 root-style mode (style_id > 0): Hero uses actor_params, Opponents use
@@ -5677,9 +5699,9 @@ class NativeBeliefSearchAdapter:
                 return False
 
             if open_leaf_mode == "vpub_actor":
-                # Path C4: up to 4 tiny compacted Hero-turn alignment plies via skip_hero_turn=True.
+                # Path C4: up to 3 tiny compacted Hero-turn alignment plies via skip_hero_turn=True.
                 count_nonhero_fn = getattr(self.sp, "count_nonhero_active", None)
-                max_cleanup_plies = 4
+                max_cleanup_plies = 3
                 sub_opp_p = st.get("subwave_opp_params", self.actor_params)
                 for _ in range(max_cleanup_plies):
                     if count_nonhero_fn is not None and int(count_nonhero_fn(slot_id)) == 0:
@@ -6852,6 +6874,7 @@ def evaluate_search_tpu(
             actor_params=hero_inf,
             style_actor_params=style_infs,
             rollout_style_mode=cfg.rollout_style_mode,
+            rollout_style_all_seats=bool(cfg.rollout_style_all_seats),
             privq_boot_params=privq_boot,
             payoff=u4_np,
             sharding=sh,
@@ -7289,7 +7312,7 @@ def evaluate_search_tpu(
     coord.record_debug_meta = replay_on
 
     xprof_dir = str(cfg.profile_xprof_dir or "").strip()
-    xprof_state = {"tick": 0, "active": False}
+    xprof_state = {"tick": 0, "active": False, "t0": time.monotonic()}
 
     def _hero_selector(cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
         xprof_state["tick"] += 1
@@ -7314,6 +7337,21 @@ def evaluate_search_tpu(
         if xprof_state["active"] and tick == 21:
             jax.profiler.stop_trace()
             xprof_state["active"] = False
+        if tick == 1 or (tick % 50) == 0:
+            t_el = max(time.monotonic() - float(xprof_state["t0"]), 1.0e-3)
+            tel = coord.telemetry
+            dec_n = max(int(tel.decisions_lc_ge2), 1)
+            hard_n = int(tel.hard_turns)
+            s2_n = int(tel.stage2_roots)
+            ov_n = int(tel.search_overrides)
+            print(
+                f"[eval-search-tpu] progress tick={tick} elapsed={t_el:.1f}s "
+                f"dec={dec_n} hard={100.0 * hard_n / dec_n:.1f}% "
+                f"s2={s2_n} ({100.0 * s2_n / dec_n:.1f}%) "
+                f"ov={ov_n} ({100.0 * ov_n / max(hard_n, 1):.2f}% of hard) "
+                f"ms/tick={1000.0 * t_el / tick:.1f}",
+                flush=True,
+            )
         return np.asarray(chosen[:n_hero], dtype=np.int32)
 
     try:
