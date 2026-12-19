@@ -906,6 +906,140 @@ def backbone_forward(
     return _rmsnorm_bf16(fin_in, params["final_norm.gamma"], eps)
 
 
+def privq_tql_attn_entropy_probe(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    tokens_bf16: jax.Array,  # [B_sub, 39, 128] bf16 or u16
+    tokens_priv_extra_bf16: jax.Array | None = None,  # [B_sub, 39, 16] bf16 or u16
+    events_u32: jax.Array | None = None,  # [B_sub, 72] u32
+    event_lens: jax.Array | None = None,  # [B_sub] i32
+) -> tuple[jax.Array, jax.Array]:
+    """Differentiable normalized attention entropy H_l / ln(39) per layer [D] and min-head [D].
+
+    Pure-JAX TQL probe (arXiv:2602.01439v1) evaluated on a small subsample batch (`B_sub = 64`)
+    without touching Pallas VMEM kernels, preserving full differentiability to `L0..L{D-1}`
+    attention parameters (`w_qgkv`, `gamma_q`, `gamma_k`, `b_graph`).
+    """
+    if tokens_bf16.dtype == jnp.uint16:
+        tokens_bf16 = lax.bitcast_convert_type(tokens_bf16, jnp.bfloat16)
+    if tokens_priv_extra_bf16 is not None and tokens_priv_extra_bf16.dtype == jnp.uint16:
+        tokens_priv_extra_bf16 = lax.bitcast_convert_type(tokens_priv_extra_bf16, jnp.bfloat16)
+    B, S, _ = tokens_bf16.shape
+    assert S == SEQ_LEN
+    W = cfg.width
+    H = cfg.heads
+    F = cfg.ff_dim
+    eps = cfg.rms_eps
+    edge_idx = jnp.asarray(_EDGE_TYPE_39X39, dtype=jnp.int32)
+    inv_sqrt_dh = 1.0 / math.sqrt(float(cfg.head_dim))
+    inv_ln_seq = jnp.float32(1.0 / math.log(float(SEQ_LEN)))
+
+    eg_proj = None
+    if cfg.enable_event_gru and events_u32 is not None and event_lens is not None:
+        eg_proj = event_gru_forward(params, events_u32, event_lens)
+
+    stem_w = params["stem.w"]
+    if tokens_priv_extra_bf16 is not None:
+        k_priv = tokens_priv_extra_bf16.shape[-1]
+        k_pub = stem_w.shape[1] - k_priv
+        tok_pub = tokens_bf16[:, :, :k_pub] if tokens_bf16.shape[-1] > k_pub else tokens_bf16
+        stem_spatial = _bf16(
+            _gemm_bf16_to_f32(tok_pub, stem_w[:, :k_pub])
+            + _gemm_bf16_to_f32(tokens_priv_extra_bf16, stem_w[:, k_pub:])
+        )
+    else:
+        k_in = stem_w.shape[1]
+        tok_in = tokens_bf16[:, :, :k_in] if tokens_bf16.shape[-1] > k_in else tokens_bf16
+        stem_spatial = _gemm_bf16(tok_in, stem_w)
+    stem_sum = _f32(stem_spatial) + _f32(_bf16(params["stem.pos_emb"]))[None, :, :]
+    if eg_proj is not None:
+        stem_sum = stem_sum + _f32(eg_proj)
+    res_0 = _rmsnorm_bf16(_bf16(stem_sum), params["stem.gamma"], eps)
+
+    eff_d = cfg.eff_depth
+    res_hist: list[jax.Array] = [res_0]
+    mean_ents: list[jax.Array] = []
+    min_head_ents: list[jax.Array] = []
+
+    for exec_l in range(eff_d):
+        pl = cfg.phys_layer_for_exec(exec_l)
+        sub_a = 2 * exec_l
+        sub_f = 2 * exec_l + 1
+
+        if cfg.enable_attn_res:
+            src_slots = attnres_source_slots(sub_a, eff_d)
+            attn_in = _block_attnres(
+                [res_hist[s] for s in src_slots], params[f"attnres.q.{sub_a}"], eps
+            )
+        else:
+            attn_in = res_hist[sub_a]
+
+        if cfg.is_loop_pass_entry(exec_l):
+            lp = cfg.loop_pass_for_exec(exec_l)
+            attn_in = _bf16(
+                _f32(attn_in) + _f32(_bf16(params[f"rec.loop_emb.{lp}"])[None, None, :])
+            )
+
+        ln_attn = _rmsnorm_bf16(attn_in, params[f"layers.{pl}.gamma_pre_attn"], eps)
+        qgkv = _gemm_bf16(ln_attn, params[f"layers.{pl}.w_qgkv"])  # [B, 39, 4W] bf16
+        q_raw = qgkv[:, :, 0:W].reshape(B, SEQ_LEN, H, HEAD_DIM)
+        k_raw = qgkv[:, :, 2 * W : 3 * W].reshape(B, SEQ_LEN, H, HEAD_DIM)
+
+        gq = params[f"layers.{pl}.gamma_q"].reshape(H, HEAD_DIM)
+        gk = params[f"layers.{pl}.gamma_k"].reshape(H, HEAD_DIM)
+        q_n = _rmsnorm_bf16(q_raw, gq, eps)
+        k_n = _rmsnorm_bf16(k_raw, gk, eps)
+
+        scores = inv_sqrt_dh * jnp.einsum(
+            "brhd,bchd->bhrc", q_n, k_n, preferred_element_type=jnp.float32
+        )
+        if cfg.enable_graph_bias:
+            b_full = _f32(_bf16(params[f"layers.{pl}.b_graph"]))[:, edge_idx]
+            scores = scores + b_full[None, :, :, :]
+
+        log_p = jax.nn.log_softmax(scores, axis=-1)  # [B, H, 39, 39] f32
+        probs_f32 = jnp.exp(log_p)  # [B, H, 39, 39] f32
+        ent_bhq = -jnp.sum(probs_f32 * log_p, axis=-1)  # [B, H, 39] f32
+        h_bh = jnp.mean(ent_bhq, axis=-1) * inv_ln_seq  # [B, H] f32
+        mean_ents.append(jnp.mean(h_bh))
+        min_head_ents.append(jnp.min(jnp.mean(h_bh, axis=0)))
+
+        if exec_l == eff_d - 1:
+            break
+
+        g_gate = qgkv[:, :, W : 2 * W].reshape(B, SEQ_LEN, H, HEAD_DIM)
+        v_val = qgkv[:, :, 3 * W : 4 * W].reshape(B, SEQ_LEN, H, HEAD_DIM)
+        o_raw = jnp.einsum(
+            "bhrc,bchd->brhd", _bf16(probs_f32), v_val, preferred_element_type=jnp.float32
+        )
+        attn_gated = _bf16(o_raw * jax.nn.sigmoid(_f32(g_gate))).reshape(B, SEQ_LEN, W)
+        delta_attn = _gemm_bf16(attn_gated, params[f"layers.{pl}.w_o"])
+
+        if cfg.enable_attn_res and (sub_a % 4 == 0):
+            res_next_a = delta_attn
+        else:
+            res_next_a = _bf16(_f32(res_hist[sub_a]) + _f32(delta_attn))
+        res_hist.append(res_next_a)
+
+        if cfg.enable_attn_res:
+            src_slots_f = attnres_source_slots(sub_f, eff_d)
+            ffn_in = _block_attnres(
+                [res_hist[s] for s in src_slots_f], params[f"attnres.q.{sub_f}"], eps
+            )
+        else:
+            ffn_in = res_hist[sub_f]
+
+        ln_ffn = _rmsnorm_bf16(ffn_in, params[f"layers.{pl}.gamma_pre_ffn"], eps)
+        ffn_gu = _gemm_bf16(ln_ffn, params[f"layers.{pl}.w_gate_up"])
+        ffn_act = _bf16(jax.nn.silu(_f32(ffn_gu[:, :, 0:F])) * _f32(ffn_gu[:, :, F : 2 * F]))
+        delta_ffn = _gemm_bf16(ffn_act, params[f"layers.{pl}.w_down"])
+
+        res_next_f = _bf16(_f32(res_hist[sub_f]) + _f32(delta_ffn))
+        res_hist.append(res_next_f)
+
+    return jnp.stack(mean_ents, axis=0), jnp.stack(min_head_ents, axis=0)
+
+
 def _decode_edit_desc(
     r: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -2059,6 +2193,97 @@ def belief_heads_forward_sb(
     b2_wait = b2_wait_raw + _f32(params["belief.b_b2_wait"])[None, :, None]
     b2_danger = b2_danger_raw + _f32(params["belief.b_b2_danger"])[None, :, None]
     return b1_logits, b1_probs, b2_wait, b2_danger
+
+
+def reading_target_heads_forward(
+    params: ParamsDict,
+    encoded: jax.Array,  # [B, 39, W] bf16/f32
+) -> tuple[jax.Array, jax.Array]:
+    """Actor zero-init ReadingTarget aux heads -> (opp_seat_out [B, 3, 8], tile_dpts_out [B, 34, 3]) f32.
+
+    Reads opponent seat tokens 35..37 and tile tokens 0..33 with pure BF16 MXU VJP and zero
+    inference cost (invoked only during training when `reading_target_weight > 0`).
+    """
+    opp_seats = encoded[:, 35:38, :]  # [B, 3, W]
+    tiles = encoded[:, 0:34, :]  # [B, 34, W]
+    opp_seat_out = (
+        _gemm_bf16_to_f32(opp_seats, params["reading.w_opp_seat"])
+        + _f32(params["reading.b_opp_seat"])[None, None, :]
+    )
+    tile_dpts_out = (
+        _gemm_bf16_to_f32(tiles, params["reading.w_tile_dpts"])
+        + _f32(params["reading.b_tile_dpts"])[None, None, :]
+    )
+    return opp_seat_out, tile_dpts_out
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(1,))
+def _unpack_reading_sb(
+    proj_sb: jax.Array,  # [n_sb, 128, 11] f32
+    orig_B: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Unpack 3-game `[n_sb, 128, 11]` projected ReadingTarget outputs with single-concat VJP."""
+    n_sb = proj_sb.shape[0]
+    opp_raw = jnp.stack(
+        [proj_sb[:, 35:38, :8], proj_sb[:, 74:77, :8], proj_sb[:, 113:116, :8]], axis=1
+    ).reshape(n_sb * 3, 3, 8)[:orig_B]
+    tile_raw = jnp.stack(
+        [proj_sb[:, 0:34, 8:11], proj_sb[:, 39:73, 8:11], proj_sb[:, 78:112, 8:11]], axis=1
+    ).reshape(n_sb * 3, 34, 3)[:orig_B]
+    return opp_raw, tile_raw
+
+
+def _unpack_reading_sb_fwd(proj_sb: jax.Array, orig_B: int):
+    outs = _unpack_reading_sb(proj_sb, orig_B)
+    return outs, (proj_sb.shape[0], jnp.empty((0,), dtype=proj_sb.dtype))
+
+
+def _unpack_reading_sb_bwd(
+    orig_B: int, res: tuple[int, jax.Array], g_outs: tuple[jax.Array, jax.Array]
+):
+    n_sb, dt_carrier = res
+    d_opp_f = _f32(g_outs[0])
+    d_tile_f = _f32(g_outs[1])
+    pad_b = n_sb * 3 - orig_B
+    if pad_b > 0:
+        d_opp_f = jnp.concatenate([d_opp_f, jnp.zeros((pad_b, 3, 8), dtype=jnp.float32)], axis=0)
+        d_tile_f = jnp.concatenate([d_tile_f, jnp.zeros((pad_b, 34, 3), dtype=jnp.float32)], axis=0)
+    d_opp_3g = d_opp_f.reshape(n_sb, 3, 3, 8)
+    d_tile_3g = d_tile_f.reshape(n_sb, 3, 34, 3)
+
+    z_34_8 = jnp.zeros((n_sb, 34, 8), dtype=jnp.float32)
+    z_3_3 = jnp.zeros((n_sb, 3, 3), dtype=jnp.float32)
+    z_1_11 = jnp.zeros((n_sb, 1, 11), dtype=jnp.float32)
+    z_11_11 = jnp.zeros((n_sb, 11, 11), dtype=jnp.float32)
+
+    parts: list[jax.Array] = []
+    for g in range(3):
+        t_blk = jnp.concatenate([z_34_8, d_tile_3g[:, g, :, :]], axis=-1)
+        o_blk = jnp.concatenate([d_opp_3g[:, g, :, :], z_3_3], axis=-1)
+        parts.extend([t_blk, z_1_11, o_blk, z_1_11])
+    parts.append(z_11_11)
+    d_proj_sb = jnp.concatenate(parts, axis=1)
+    return (d_proj_sb.astype(dt_carrier.dtype),)
+
+
+_unpack_reading_sb.defvjp(_unpack_reading_sb_fwd, _unpack_reading_sb_bwd)
+
+
+def reading_target_heads_forward_sb(
+    params: ParamsDict,
+    enc_sb: jax.Array,  # [n_sb, 128, W] bf16/f32 (3-game packed!)
+    orig_B: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Zero-unpack 3-game `enc_sb [n_sb, 128, W]` ReadingTarget aux heads (bit-exact to unpacked)."""
+    assert enc_sb.ndim == 3 and enc_sb.shape[1] == 128, (
+        f"Expected enc_sb [n_sb, 128, W], got {enc_sb.shape}"
+    )
+    w_read = jnp.concatenate([params["reading.w_opp_seat"], params["reading.w_tile_dpts"]], axis=0)
+    proj_sb = _gemm_bf16_to_f32(enc_sb, w_read)  # [n_sb, 128, 11] f32
+    opp_raw, tile_raw = _unpack_reading_sb(proj_sb, orig_B)
+    opp_seat_out = opp_raw + _f32(params["reading.b_opp_seat"])[None, None, :]
+    tile_dpts_out = tile_raw + _f32(params["reading.b_tile_dpts"])[None, None, :]
+    return opp_seat_out, tile_dpts_out
 
 
 def _fn_accepts_kwarg(fn: Any, name: str) -> bool:

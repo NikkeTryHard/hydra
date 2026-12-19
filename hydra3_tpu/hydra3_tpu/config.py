@@ -290,6 +290,9 @@ class V72RlConfig:
     nap_w_out_cap: float = 0.0  # >0 => SwiGLU-safe NaP 1-sided L2 ball cap on actor scorer.w_out
     nap_gamma_decay: float = 0.0  # >0 => soft RMSNorm gamma_* decay toward 1.0 past drift thr
     nap_gamma_drift_thr: float = 0.03  # RMS drift threshold before NaP gamma decay triggers
+    pion_s1_guard_beta: float = (
+        0.0  # >0 => 2-step power-iter leading-singular-value guard on w_o/w_down
+    )
 
     # PPO / Coupled-Clipping DR / VRPO
     ppo_epochs: int = 1
@@ -325,6 +328,15 @@ class V72RlConfig:
     # Conditional log-space binary Tenpai-Dama-vs-Riichi FKL (exact 0.0 grad on junk folds/wins)
     kl_riichi_dama_beta: float = 0.0
     p_dama_target: float = 0.25
+    kl_riichi_dama_one_sided: bool = (
+        False  # True => gate on dama_yaku_live_frac >= 0.5 + one-sided relu(log(p_t) - log_p_d)
+    )
+    dr_p_gate_p0: float = (
+        0.0  # >0 (e.g. 0.05) => symmetric per-action DR weight min(1, p_old_bk / dr_p_gate_p0)
+    )
+    q_beh_commit_floor: float = (
+        0.0  # >0 (e.g. 0.025) => decoupled off-policy q_beh commitment-gate exploration floor
+    )
 
     # GAE / Q-Boosting / CRN Wall-Luck LOO / Stationary Kyoku-End V_GRP
     gamma: float = 1.0
@@ -368,6 +380,14 @@ class V72RlConfig:
     regret_weight: float = 1.0
     regret_huber_delta: float = 1.0
     regret_gauge_weight: float = 0.05
+    privq_tql_attn_ent_beta: float = (
+        0.0  # TQL attention-entropy control weight on PrivQ L2..L5 (arXiv:2602.01439v1)
+    )
+    privq_tql_attn_ent_target: float = 0.45  # Target normalized attention entropy H_l / ln(39)
+    privq_tql_batch_size: int = 64  # Subsample batch size for pure-JAX PrivQ TQL probe
+    reading_target_weight: float = (
+        0.0  # Actor ReadingTarget aux head loss weight (zero inference cost)
+    )
 
     # EMA
     ema_beta: float = 0.995
@@ -479,6 +499,15 @@ class V72RlConfig:
     opd_skl_weight: float = 0.15  # Skew Forward KL weight
     opd_skew_alpha: float = 0.10  # Skew KL mixture alpha
     bnet_ckpt: str = ""  # Optional B-Net v7.3 checkpoint path for hybrid_4ply
+
+    # Stage S3 Periodic-Refresh Semi-Online Buffer-OPD consumer knobs (0 overhead when dir == "")
+    opd_buffer_dir: str = ""
+    opd_buffer_batch_size: int = 512
+    opd_buffer_override_frac: float = 0.50
+    opd_buffer_max_passes: float = 5.5
+    opd_buffer_anchor_weight: float = 0.35
+    opd_buffer_grad_ratio_target: float = 0.35
+    opd_buffer_lr_scale: float = 1.0
 
     def __post_init__(self) -> None:
         opd_m = str(self.opd_mode).strip().lower()

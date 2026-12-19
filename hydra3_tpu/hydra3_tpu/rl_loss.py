@@ -37,6 +37,9 @@ from .model import (
     backbone_forward,
     edit_scorer_chosen_forward,
     forward_model,
+    privq_tql_attn_entropy_probe,
+    reading_target_heads_forward,
+    reading_target_heads_forward_sb,
     softmax_rank4_st,
 )
 
@@ -664,11 +667,14 @@ def compute_semimdp_gae(
     kyoku_vgrp_rp_abs: jax.Array
     | None = None,  # optional [T, B, 4, 4] f32 stationary kyoku-end V_GRP
     vgrp_blend: float = 1.0,
+    q_beh_is_ratio: jax.Array
+    | None = None,  # optional [T, B] f32 per-step p_old(a_t) / q_beh(a_t) V-trace cut
 ) -> GaeOutputs:
     """Exact reverse-time 4-seat Semi-MDP VC-PPO Decoupled-GAE & Q-Boosting (arXiv:2503.01491)."""
     B = actor_seat.shape[1]
     u4_f = u4.astype(jnp.float32)
     use_vgrp = (kyoku_vgrp_rp_abs is not None) and (float(vgrp_blend) > 0.0)
+    use_is_trace = q_beh_is_ratio is not None
     vgrp_b = float(min(max(vgrp_blend, 0.0), 1.0))
     use_c_inter = (not use_vgrp) and (gae_lam_inter is not None)
     c_inter: jax.Array | None = (
@@ -688,18 +694,25 @@ def compute_semimdp_gae(
         boot_rp_abs.astype(jnp.float32),  # rp[B, 4, 4]
         jnp.zeros((B, 4), dtype=jnp.float32),  # kp[B, 4]
         jnp.zeros((B, 4), dtype=jnp.bool_),  # kres_mask[B, 4]
+        jnp.ones((B, 4), dtype=jnp.float32),  # c_next[B, 4] (V-trace cut for next step of seat)
     )
 
     b_idx = jnp.arange(B, dtype=jnp.int32)
     rel_offs = jnp.arange(4, dtype=jnp.int32)[None, :]  # [1, 4]
 
     def _rev_step(carry, xs):
-        gae_a, gae_c, nv, ar, rp, kp, kres = carry
+        gae_a, gae_c, nv, ar, rp, kp, kres, c_next = carry
+        s_t, rew_t, ds_t, tdone_t, kdone_t, trk_t, v_t, q_t = xs[:8]
+        xs_idx = 8
         if use_vgrp:
-            s_t, rew_t, ds_t, tdone_t, kdone_t, trk_t, v_t, q_t, vgrp_rp_t = xs
+            vgrp_rp_t = xs[xs_idx]
+            xs_idx += 1
         else:
-            s_t, rew_t, ds_t, tdone_t, kdone_t, trk_t, v_t, q_t = xs
             vgrp_rp_t = None
+        if use_is_trace:
+            is_rat_t = xs[xs_idx]
+        else:
+            is_rat_t = None
 
         # 1. Terminal hanchan reset
         td_b = tdone_t[:, None]  # [B, 1]
@@ -707,6 +720,8 @@ def compute_semimdp_gae(
         gae_c = jnp.where(td_b, 0.0, gae_c)
         nv = jnp.where(td_b, 0.0, nv)
         ar = jnp.where(td_b, 0.0, ar)
+        if use_is_trace:
+            c_next = jnp.where(td_b, jnp.float32(1.0), c_next)
         term_oh = jax.nn.one_hot(jnp.clip(trk_t, 0, 3), 4, dtype=jnp.float32)  # [B, 4, 4]
         rp = jnp.where(td_b[:, :, None], term_oh, rp)
 
@@ -740,22 +755,29 @@ def compute_semimdp_gae(
         ar = ar + rew_t
         kp = kp + ds_t
 
-        # 4. Acting seat s_t Decoupled-GAE / Q-Boosting update
+        # 4. Acting seat s_t Decoupled-GAE / Q-Boosting update (+ V-trace cut when q_beh_is_ratio set)
         ar_s = ar[b_idx, s_t]
         nv_s = nv[b_idx, s_t]
         gae_a_s = gae_a[b_idx, s_t]
         gae_c_s = gae_c[b_idx, s_t]
+        if use_is_trace:
+            c_next_s = c_next[b_idx, s_t]
+            gae_a_eff = c_next_s * gae_a_s
+            gae_c_eff = c_next_s * gae_c_s
+        else:
+            gae_a_eff = gae_a_s
+            gae_c_eff = gae_c_s
 
         if use_q_boost:
             delta_plus = ar_s + gamma * nv_s - q_t
-            trace_a = delta_plus + (gamma * gae_lambda) * gae_a_s
-            trace_c = delta_plus + (gamma * gae_lambda_critic) * gae_c_s
+            trace_a = delta_plus + (gamma * gae_lambda) * gae_a_eff
+            trace_c = delta_plus + (gamma * gae_lambda_critic) * gae_c_eff
             adv_t = (q_t - v_t) + trace_a
             ret_t = q_t + trace_c
         else:
             delta = ar_s + gamma * nv_s - v_t
-            trace_a = delta + (gamma * gae_lambda) * gae_a_s
-            trace_c = delta + (gamma * gae_lambda_critic) * gae_c_s
+            trace_a = delta + (gamma * gae_lambda) * gae_a_eff
+            trace_c = delta + (gamma * gae_lambda_critic) * gae_c_eff
             adv_t = trace_a
             ret_t = trace_c + v_t
 
@@ -765,6 +787,11 @@ def compute_semimdp_gae(
         gae_c = jnp.where(seat_mask, trace_c[:, None], gae_c)
         ar = jnp.where(seat_mask, 0.0, ar)
         nv = jnp.where(seat_mask, v_t[:, None], nv)
+        if use_is_trace and (is_rat_t is not None):
+            c_t = jnp.minimum(
+                jnp.float32(1.0), jnp.maximum(is_rat_t.astype(jnp.float32), jnp.float32(0.0))
+            )
+            c_next = jnp.where(seat_mask, c_t[:, None], c_next)
 
         # 6. Rotate rp from absolute seats to actor-relative seats [B, 4, 4]
         abs_for_rel = (s_t[:, None] + rel_offs) & 3  # [B, 4]
@@ -772,23 +799,31 @@ def compute_semimdp_gae(
         hlg_tgt = kp[b_idx, s_t]
         hlg_mask = kres[b_idx, s_t].astype(jnp.float32)
 
-        return (gae_a, gae_c, nv, ar, rp, kp, kres), (adv_t, ret_t, rk4_rel, hlg_tgt, hlg_mask)
-
-    scan_xs = (
-        (
-            actor_seat,
-            rewards4,
-            ds4_pts,
-            term_done,
-            kyoku_done,
-            term_rank4_abs,
-            v_exp,
-            q_chosen,
-            kyoku_vgrp_rp_abs,
+        return (gae_a, gae_c, nv, ar, rp, kp, kres, c_next), (
+            adv_t,
+            ret_t,
+            rk4_rel,
+            hlg_tgt,
+            hlg_mask,
         )
-        if use_vgrp
-        else (actor_seat, rewards4, ds4_pts, term_done, kyoku_done, term_rank4_abs, v_exp, q_chosen)
-    )
+
+    scan_xs_list: list[jax.Array] = [
+        actor_seat,
+        rewards4,
+        ds4_pts,
+        term_done,
+        kyoku_done,
+        term_rank4_abs,
+        v_exp,
+        q_chosen,
+    ]
+    if use_vgrp:
+        assert kyoku_vgrp_rp_abs is not None
+        scan_xs_list.append(kyoku_vgrp_rp_abs)
+    if use_is_trace:
+        assert q_beh_is_ratio is not None
+        scan_xs_list.append(q_beh_is_ratio)
+    scan_xs = tuple(scan_xs_list)
     _, (adv_td, returns, rank4_soft_tgt, hlgauss_tgt, hlgauss_mask) = lax.scan(
         _rev_step,
         init_carry,
@@ -829,6 +864,8 @@ def compute_vr2_trace_and_gram(
     use_vgrp: bool = False,
     vgrp_blend: float = 0.0,
     kyoku_vgrp_rp_abs: jax.Array | None = None,
+    dr_phi_ch: jax.Array | None = None,
+    dr_p_gate_p0: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Exact 1:1 CUDA VR-2 backward 21-ch Semi-MDP trace, lagged CV subtraction, and score-weighted Gram.
 
@@ -938,6 +975,14 @@ def compute_vr2_trace_and_gram(
         a_q_ch = q_ch - v_exp
         if adv_clip > 0.0:
             a_q_ch = jnp.clip(a_q_ch, -float(adv_clip), float(adv_clip))
+        if dr_phi_ch is not None:
+            a_q_ch = a_q_ch * lax.stop_gradient(dr_phi_ch.astype(jnp.float32))
+        elif float(dr_p_gate_p0) > 0.0:
+            p_old_ch = jnp.sum(jnp.where(ch_mask, p_old, 0.0), axis=-1)
+            phi_ch = lax.stop_gradient(
+                jnp.minimum(jnp.float32(1.0), p_old_ch / jnp.float32(dr_p_gate_p0))
+            )
+            a_q_ch = a_q_ch * phi_ch
         aq_f = jnp.asarray(alpha_q, dtype=jnp.float32)
         if adaptive_dr_cstar and (cstar_cat is not None):
             kind_bk = desc_bk_tb[:, :, :, 1].astype(jnp.int32)
@@ -1018,6 +1063,156 @@ def _eval_ppo_surr(
     return eff, grad_on
 
 
+def _huber_loss(diff: jax.Array, delta: float) -> jax.Array:
+    abs_d = jnp.abs(diff)
+    return jnp.where(abs_d <= delta, 0.5 * diff * diff, delta * (abs_d - 0.5 * delta))
+
+
+def _bce_elem_with_logits(x: jax.Array, y: jax.Array, pos_weight: float = 1.0) -> jax.Array:
+    x_f = x.astype(jnp.float32)
+    y_f = y.astype(jnp.float32)
+    log1p_exp = jnp.log1p(jnp.exp(-jnp.abs(x_f)))
+    pw = float(pos_weight)
+    if abs(pw - 1.0) <= 1.0e-7:
+        return jnp.maximum(x_f, 0.0) - x_f * y_f + log1p_exp
+    neg_log_p = jnp.maximum(-x_f, 0.0) + log1p_exp
+    neg_log_1mp = jnp.maximum(x_f, 0.0) + log1p_exp
+    return (jnp.float32(pw) * y_f) * neg_log_p + (jnp.float32(1.0) - y_f) * neg_log_1mp
+
+
+def reading_target_aux_loss(
+    opp_seat_out: jax.Array,  # [B, 3, 8] f32
+    tile_dpts_out: jax.Array,  # [B, 34, 3] f32
+    priv_extra_bf16: jax.Array,  # [B, 39, 16] bf16 or u16
+    hero_mask: jax.Array,  # [B] bool or f32
+    *,
+    huber_delta: float = 0.25,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Actor ReadingTarget auxiliary loss decoded directly from `priv_extra_bf16` `[B, 39, 16]`.
+
+    Matches `mahcu_tpu_wire.hpp:2200-2263`:
+      - Opp rows `35..37`: tenpai BCE (col 2), 4-class shanten CE (col 0 * 7 -> 0..3),
+        dama-tenpai BCE (col 10), opp dora+red Huber (col 11), opp non-furiten live waits Huber (col 12).
+      - Tile rows `0..33`: 4x danger-weighted max-dora-wait Huber (col 12, danger=col 11),
+        4x pos-weighted any-riichi-wait BCE (col 13), 4x pos-weighted any-dama-wait BCE (col 14).
+    """
+    priv = lax.stop_gradient(
+        lax.bitcast_convert_type(priv_extra_bf16, jnp.bfloat16).astype(jnp.float32)
+        if priv_extra_bf16.dtype == jnp.uint16
+        else priv_extra_bf16.astype(jnp.float32)
+    )
+    w = jnp.maximum(hero_mask.astype(jnp.float32), 0.0)
+    w_tot = jnp.sum(w)
+    inv_w = jnp.where(w_tot > 0.0, 1.0 / jnp.maximum(w_tot, 1.0e-30), 0.0)
+
+    opp_out = opp_seat_out.astype(jnp.float32)
+    priv_opp = priv[:, 35:38, :]
+    tenpai_tgt = (priv_opp[:, :, 2] > 0.5).astype(jnp.float32)
+    l_tenpai = (
+        jnp.sum(_bce_elem_with_logits(opp_out[:, :, 0], tenpai_tgt) * w[:, None])
+        * inv_w
+        * jnp.float32(1.0 / 3.0)
+    )
+
+    shanten_int = jnp.clip(jnp.rint(priv_opp[:, :, 0] * 7.0).astype(jnp.int32), 0, 3)
+    sh_oh = jax.nn.one_hot(shanten_int, 4, dtype=jnp.float32)
+    sh_logp = jax.nn.log_softmax(opp_out[:, :, 1:5], axis=-1)
+    sh_ce = -jnp.sum(sh_oh * sh_logp, axis=-1)
+    l_shanten = jnp.sum(sh_ce * w[:, None]) * inv_w * jnp.float32(1.0 / 3.0)
+
+    dama_tenpai_tgt = (priv_opp[:, :, 10] > 0.5).astype(jnp.float32)
+    l_dama_tenpai = (
+        jnp.sum(_bce_elem_with_logits(opp_out[:, :, 5], dama_tenpai_tgt) * w[:, None])
+        * inv_w
+        * jnp.float32(1.0 / 3.0)
+    )
+
+    opp_dora_tgt = priv_opp[:, :, 11]
+    l_opp_dora = (
+        jnp.sum(_huber_loss(opp_out[:, :, 6] - opp_dora_tgt, huber_delta) * w[:, None])
+        * inv_w
+        * jnp.float32(1.0 / 3.0)
+    )
+
+    opp_live_w_tgt = priv_opp[:, :, 12]
+    l_opp_live_w = (
+        jnp.sum(_huber_loss(opp_out[:, :, 7] - opp_live_w_tgt, huber_delta) * w[:, None])
+        * inv_w
+        * jnp.float32(1.0 / 3.0)
+    )
+
+    tile_out = tile_dpts_out.astype(jnp.float32)
+    priv_tile = priv[:, 0:34, :]
+    w_dpts = jnp.where(priv_tile[:, :, 11] > 0.5, jnp.float32(4.0), jnp.float32(1.0))
+    max_dora_wait_tgt = priv_tile[:, :, 12]
+    l_dpts_huber = (
+        jnp.sum(
+            _huber_loss(tile_out[:, :, 0] - max_dora_wait_tgt, huber_delta) * w_dpts * w[:, None]
+        )
+        * inv_w
+        * jnp.float32(1.0 / 34.0)
+    )
+
+    any_rii_wait_tgt = (priv_tile[:, :, 13] > 0.5).astype(jnp.float32)
+    l_rii_wait = (
+        jnp.sum(
+            _bce_elem_with_logits(tile_out[:, :, 1], any_rii_wait_tgt, pos_weight=4.0) * w[:, None]
+        )
+        * inv_w
+        * jnp.float32(1.0 / 34.0)
+    )
+
+    any_dama_wait_tgt = (priv_tile[:, :, 14] > 0.5).astype(jnp.float32)
+    l_dama_wait = (
+        jnp.sum(
+            _bce_elem_with_logits(tile_out[:, :, 2], any_dama_wait_tgt, pos_weight=4.0) * w[:, None]
+        )
+        * inv_w
+        * jnp.float32(1.0 / 34.0)
+    )
+
+    total_reading_loss = (
+        l_tenpai
+        + l_shanten
+        + l_dama_tenpai
+        + l_opp_dora
+        + l_opp_live_w
+        + l_dpts_huber
+        + l_rii_wait
+        + l_dama_wait
+    )
+    aux = {
+        "loss_reading": total_reading_loss,
+        "reading_tenpai_bce": l_tenpai,
+        "reading_shanten_ce": l_shanten,
+        "reading_dpts_huber": l_dpts_huber,
+    }
+    return total_reading_loss, aux
+
+
+def privq_tql_attn_entropy_loss(
+    mean_ent_by_layer: jax.Array,  # [D] f32 normalized attention entropy H^l / ln(39)
+    target: float = 0.45,
+    start_layer: int = 2,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """TQL per-layer PrivQ attention-entropy floor penalty (arXiv:2602.01439v1).
+
+    Penalizes `mean(relu(target - mean_ent_by_layer[start_layer:]) ** 2)` and logs per-layer
+    scalars `privq_attn_ent_l0..l{D-1}` plus `loss_privq_tql_ent`.
+    """
+    ent_f = mean_ent_by_layer.astype(jnp.float32).reshape(-1)
+    n_layers = int(ent_f.shape[0])
+    s_idx = min(max(int(start_layer), 0), n_layers)
+    if s_idx < n_layers:
+        deficit = jax.nn.relu(jnp.float32(target) - ent_f[s_idx:])
+        l_tql = jnp.mean(deficit * deficit)
+    else:
+        l_tql = jnp.float32(0.0)
+    aux: dict[str, jax.Array] = {f"privq_attn_ent_l{i}": ent_f[i] for i in range(n_layers)}
+    aux["loss_privq_tql_ent"] = l_tql
+    return l_tql, aux
+
+
 def _conditional_riichi_dama_fkl_dense(
     logits_bk: jax.Array,  # [B, 32] f32
     valid_bk: jax.Array,  # [B, 32] bool
@@ -1026,6 +1221,9 @@ def _conditional_riichi_dama_fkl_dense(
     decl_rii_bk: jax.Array,  # [B, 32] i32
     has_win: jax.Array,  # [B] bool
     p_dama_target: float,
+    *,
+    dama_yaku_live_34: jax.Array | None = None,  # [B, 34] f32 from tokens_bf16[:, 0:34, 112]
+    one_sided: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Conditional log-space binary Tenpai-Dama-vs-Riichi FKL (exact 0.0 grad on junk folds & wins)."""
     s_r = valid_bk & ((kind_bk == 3) | (decl_rii_bk > 0))
@@ -1034,6 +1232,13 @@ def _conditional_riichi_dama_fkl_dense(
         axis=-1,
     )
     s_d = valid_bk & ((kind_bk == 1) | (kind_bk == 2)) & (decl_rii_bk == 0) & matches_riichi_face
+    if one_sided and (dama_yaku_live_34 is not None):
+        face_clip = jnp.clip(face_bk, 0, 33)
+        b_ar = jnp.arange(logits_bk.shape[0], dtype=jnp.int32)[:, None]
+        has_dama_yaku = (face_bk >= 0) & (
+            dama_yaku_live_34.astype(jnp.float32)[b_ar, face_clip] >= jnp.float32(0.5)
+        )
+        s_d = s_d & has_dama_yaku
     rd_active = (~has_win) & jnp.any(s_r, axis=-1) & jnp.any(s_d, axis=-1)
     z = logits_bk.astype(jnp.float32)
 
@@ -1053,7 +1258,10 @@ def _conditional_riichi_dama_fkl_dense(
     log_p_d = z_d - z_dr
     log_p_r = z_r - z_dr
     p_t = jnp.float32(min(max(float(p_dama_target), 0.0), 1.0))
-    loss_b = -(p_t * log_p_d + (jnp.float32(1.0) - p_t) * log_p_r)
+    if one_sided:
+        loss_b = jax.nn.relu(jnp.log(jnp.maximum(p_t, jnp.float32(1.0e-6))) - log_p_d)
+    else:
+        loss_b = -(p_t * log_p_d + (jnp.float32(1.0) - p_t) * log_p_r)
     return jnp.where(rd_active, loss_b, jnp.float32(0.0)), rd_active
 
 
@@ -1066,6 +1274,9 @@ def _conditional_riichi_dama_fkl_ragged(
     has_win: jax.Array,  # [B] bool
     batch_size: int,
     p_dama_target: float,
+    *,
+    dama_yaku_live_34: jax.Array | None = None,  # [B, 34] f32 from tokens_bf16[:, 0:34, 112]
+    one_sided: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Ragged-candidate parity implementation of conditional log-space Tenpai-Dama-vs-Riichi FKL."""
     B = batch_size
@@ -1082,6 +1293,11 @@ def _conditional_riichi_dama_fkl_ragged(
     rii_face_b = jax.ops.segment_sum(rii_face_oh, g, num_segments=B + 1)[:B]  # [B, 34]
     matches_riichi_face = (face_c >= 0) & (rii_face_b[g_safe, face_clip] > 0)
     s_d = valid_c & ((kind_c == 1) | (kind_c == 2)) & (decl_rii_c == 0) & matches_riichi_face
+    if one_sided and (dama_yaku_live_34 is not None):
+        has_dama_yaku_c = (face_c >= 0) & (
+            dama_yaku_live_34.astype(jnp.float32)[g_safe, face_clip] >= jnp.float32(0.5)
+        )
+        s_d = s_d & has_dama_yaku_c
     has_r = jax.ops.segment_sum(s_r.astype(jnp.int32), g, num_segments=B + 1)[:B] > 0
     has_d = jax.ops.segment_sum(s_d.astype(jnp.int32), g, num_segments=B + 1)[:B] > 0
     rd_active = (~has_win) & has_r & has_d
@@ -1106,7 +1322,10 @@ def _conditional_riichi_dama_fkl_ragged(
     log_p_d = z_d - z_dr
     log_p_r = z_r - z_dr
     p_t = jnp.float32(min(max(float(p_dama_target), 0.0), 1.0))
-    loss_b = -(p_t * log_p_d + (jnp.float32(1.0) - p_t) * log_p_r)
+    if one_sided:
+        loss_b = jax.nn.relu(jnp.log(jnp.maximum(p_t, jnp.float32(1.0e-6))) - log_p_d)
+    else:
+        loss_b = -(p_t * log_p_d + (jnp.float32(1.0) - p_t) * log_p_r)
     return jnp.where(rd_active, loss_b, jnp.float32(0.0)), rd_active
 
 
@@ -1158,6 +1377,16 @@ def actor_minibatch_loss(
     opd_inv_global_w: jax.Array
     | float
     | None = None,  # P0-02: global n_grp / sum(w_surp[hard]) denominator
+    opd_q_completed_bk: jax.Array
+    | None = None,  # OPD-P0-6: optional [B, 32] f32 search completed Q for override calibration
+    opd_override_mask: jax.Array
+    | None = None,  # OPD-P1-9: optional [B] bool/u8 SPARTA-accepted override mask
+    opd_dq_gain: jax.Array
+    | None = None,  # OPD-P1-9: optional [B] f32 EV gain for override FKL weighting
+    q_beh_bk: jax.Array
+    | None = None,  # Wave-3: optional [B, 32] (or [max_TC]) f32 behavior sampling probs
+    tokens_priv_extra_bf16: jax.Array
+    | None = None,  # optional [B, 39, 16] bf16/u16 for Actor ReadingTarget aux loss
     kernel_ops: dict | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Exact single-tick Actor Coupled-Clipping DR/VRPO + Forward-KL EMAgnet + Aux loss."""
@@ -1218,6 +1447,15 @@ def actor_minibatch_loss(
     rd_beta = float(getattr(rl_cfg, "kl_riichi_dama_beta", 0.0))
     use_rd_fkl = rd_beta > 0.0
     p_dama_tgt = float(getattr(rl_cfg, "p_dama_target", 0.25))
+    rd_one_sided = bool(getattr(rl_cfg, "kl_riichi_dama_one_sided", False))
+    dama_yaku_live_34: jax.Array | None = None
+    if use_rd_fkl and rd_one_sided and (tokens_bf16.shape[-1] >= 113):
+        dama_yaku_live_34 = (
+            lax.bitcast_convert_type(tokens_bf16[:, 0:34, 112], jnp.bfloat16).astype(jnp.float32)
+            if tokens_bf16.dtype == jnp.uint16
+            else tokens_bf16[:, 0:34, 112].astype(jnp.float32)
+        )
+    dr_p_gate_p0 = float(getattr(rl_cfg, "dr_p_gate_p0", 0.0))
     # R-02 P0 FIX: disable kuba_baseline unconditionally under DR (gate to ep==0 ONLY when DR is off!)
     kuba_possible = bool(rl_cfg.kuba_baseline and (not rl_cfg.dr_control_variate))
     kuba_is_static = isinstance(is_on_policy_ep0, bool)
@@ -1231,11 +1469,13 @@ def actor_minibatch_loss(
     _cstar_dense: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
     _cstar_ragged: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array] | None = None
     logits_bk: jax.Array | None = None
+    logp_bk: jax.Array | None = None
     valid_bk: jax.Array | None = None
     old_lp_bk: jax.Array | None = None
     p_old_bk: jax.Array | None = None
     q_sg_bk: jax.Array | None = None
     a_q_bk: jax.Array | None = None
+    w_q_bk: jax.Array | None = None
     ch_mask: jax.Array | None = None
     ch_local: jax.Array | None = None
     kl_rd_b: jax.Array = jnp.zeros((B,), dtype=jnp.float32)
@@ -1248,7 +1488,13 @@ def actor_minibatch_loss(
         lc_i32 = legal_counts.astype(jnp.int32)[:, None]
         valid_bk = slot_k < lc_i32
         flat_src = None
-        if desc_bk is None or old_logp.ndim != 2 or ema_logp.ndim != 2 or q_priv.ndim != 2:
+        if (
+            desc_bk is None
+            or old_logp.ndim != 2
+            or ema_logp.ndim != 2
+            or q_priv.ndim != 2
+            or (q_beh_bk is not None and q_beh_bk.ndim != 2)
+        ):
             assert desc_i8 is not None and cand_offsets is not None
             TC = desc_i8.shape[0]
             offs_i32 = cand_offsets.astype(jnp.int32)[:, None]
@@ -1304,7 +1550,15 @@ def actor_minibatch_loss(
         cat = jnp.where(has_riichi, 1, jnp.where(has_meld, 2, jnp.where(has_disc, 0, 3)))
         if use_rd_fkl:
             kl_rd_b, rd_active_b = _conditional_riichi_dama_fkl_dense(
-                logits_bk, valid_bk, kind_bk, face_bk, decl_rii_bk, has_win, p_dama_tgt
+                logits_bk,
+                valid_bk,
+                kind_bk,
+                face_bk,
+                decl_rii_bk,
+                has_win,
+                p_dama_tgt,
+                dama_yaku_live_34=dama_yaku_live_34,
+                one_sided=rd_one_sided,
             )
 
         if use_vr_baseline:
@@ -1341,6 +1595,13 @@ def actor_minibatch_loss(
             if use_cstar_w
             else alpha_q
         )
+        phi_bk = (
+            lax.stop_gradient(jnp.minimum(jnp.float32(1.0), p_old_bk / jnp.float32(dr_p_gate_p0)))
+            if dr_p_gate_p0 > 0.0
+            else jnp.ones_like(p_old_bk)
+        )
+        w_q_b_arr = lax.stop_gradient(jnp.asarray(w_q_b, dtype=jnp.float32))
+        w_q_bk = (w_q_b_arr[:, None] if w_q_b_arr.ndim == 1 else w_q_b_arr) * phi_bk
 
         ratio_bk = jnp.exp(jnp.clip(logp_bk - old_lp_bk, -20.0, 20.0))
         ratio_clip_bk = jnp.clip(ratio_bk, r_lo, r_hi)
@@ -1353,6 +1614,7 @@ def actor_minibatch_loss(
             a_q_bk = jnp.where(alpha_q > 0.0, a_q_raw_bk, 0.0)
         h_q_bk, _ = _eval_ppo_surr(ratio_bk, ratio_clip_bk, a_q_bk, rl_cfg.dual_clip)
         sum_pold_hq = jnp.sum(jnp.where(valid_bk, p_old_bk * h_q_bk, 0.0), axis=-1)
+        sum_pold_w_hq = jnp.sum(jnp.where(valid_bk, p_old_bk * w_q_bk * h_q_bk, 0.0), axis=-1)
 
         if chosen_local is not None:
             ch_local = jnp.clip(chosen_local.astype(jnp.int32), 0, K_MAX - 1)
@@ -1367,7 +1629,20 @@ def actor_minibatch_loss(
         ch_mask = jnp.arange(K_MAX, dtype=jnp.int32)[None, :] == ch_local[:, None]
         ch_ratio = jnp.sum(jnp.where(ch_mask, ratio_bk, 0.0), axis=-1)
         ch_ratio_clip = jnp.sum(jnp.where(ch_mask, ratio_clip_bk, 0.0), axis=-1)
-        ch_hq = jnp.sum(jnp.where(ch_mask, h_q_bk, 0.0), axis=-1)
+        ch_w_hq = jnp.sum(jnp.where(ch_mask, w_q_bk * h_q_bk, 0.0), axis=-1)
+        if q_beh_bk is not None:
+            q_beh_f = (
+                lax.stop_gradient(q_beh_bk.astype(jnp.float32))
+                if q_beh_bk.ndim == 2
+                else lax.stop_gradient(q_beh_bk.astype(jnp.float32))[flat_src]
+            )
+            ch_p_old = jnp.sum(jnp.where(ch_mask, p_old_bk, 0.0), axis=-1)
+            ch_q_beh = jnp.sum(jnp.where(ch_mask, q_beh_f, 0.0), axis=-1)
+            rho_off_ch = lax.stop_gradient(
+                jnp.clip(ch_p_old / jnp.maximum(ch_q_beh, jnp.float32(1.0e-6)), 0.0, 2.0)
+            )
+        else:
+            rho_off_ch = jnp.ones((B,), dtype=jnp.float32)
 
         neg_ent_b = jnp.sum(jnp.where(valid_bk, pi_bk * logp_bk, 0.0), axis=-1)
         if use_fwd_unif:
@@ -1398,6 +1673,8 @@ def actor_minibatch_loss(
         a_q_onpol_bk = jnp.clip(
             (q_sg_bk - v_exp_old[:, None]) * inv_adv_scale, -rl_cfg.adv_clip, rl_cfg.adv_clip
         )
+        if dr_p_gate_p0 > 0.0:
+            a_q_onpol_bk = a_q_onpol_bk * phi_bk
         _cstar_dense = (ch_mask, valid_bk, a_q_onpol_bk, p_old_bk)
     else:
         assert desc_i8 is not None and cand_game_id is not None and chosen_flat is not None
@@ -1423,7 +1700,16 @@ def actor_minibatch_loss(
         has_win, cat = _classify_decisions(desc_i8, g, B)
         if use_rd_fkl:
             kl_rd_b, rd_active_b = _conditional_riichi_dama_fkl_ragged(
-                out.action_logits, valid_c, g, g_safe, desc_i8, has_win, B, p_dama_tgt
+                out.action_logits,
+                valid_c,
+                g,
+                g_safe,
+                desc_i8,
+                has_win,
+                B,
+                p_dama_tgt,
+                dama_yaku_live_34=dama_yaku_live_34,
+                one_sided=rd_one_sided,
             )
 
         if use_vr_baseline:
@@ -1462,6 +1748,13 @@ def actor_minibatch_loss(
             if use_cstar_w
             else alpha_q
         )
+        phi_c = (
+            lax.stop_gradient(jnp.minimum(jnp.float32(1.0), p_old / jnp.float32(dr_p_gate_p0)))
+            if dr_p_gate_p0 > 0.0
+            else jnp.ones_like(p_old)
+        )
+        w_q_b_arr = lax.stop_gradient(jnp.asarray(w_q_b, dtype=jnp.float32))
+        w_q_c = (w_q_b_arr[g_safe] if w_q_b_arr.ndim == 1 else w_q_b_arr) * phi_c
 
         ratio = jnp.exp(jnp.clip(logp - old_lp, -20.0, 20.0))
         ratio_clip = jnp.clip(ratio, r_lo, r_hi)
@@ -1477,10 +1770,22 @@ def actor_minibatch_loss(
         sum_pold_hq = jax.ops.segment_sum(
             jnp.where(active_c, p_old * h_q, 0.0), g, num_segments=B + 1
         )[:B]
+        sum_pold_w_hq = jax.ops.segment_sum(
+            jnp.where(active_c, p_old * w_q_c * h_q, 0.0), g, num_segments=B + 1
+        )[:B]
 
         ch_ratio = ratio[chosen_flat]
         ch_ratio_clip = ratio_clip[chosen_flat]
-        ch_hq = h_q[chosen_flat]
+        ch_w_hq = (w_q_c * h_q)[chosen_flat]
+        if q_beh_bk is not None:
+            q_beh_c = lax.stop_gradient(q_beh_bk.astype(jnp.float32))
+            ch_p_old = p_old[chosen_flat]
+            ch_q_beh = q_beh_c[chosen_flat]
+            rho_off_ch = lax.stop_gradient(
+                jnp.clip(ch_p_old / jnp.maximum(ch_q_beh, jnp.float32(1.0e-6)), 0.0, 2.0)
+            )
+        else:
+            rho_off_ch = jnp.ones((B,), dtype=jnp.float32)
 
         neg_ent_b = jax.ops.segment_sum(jnp.where(active_c, pi * logp, 0.0), g, num_segments=B + 1)[
             :B
@@ -1523,6 +1828,8 @@ def actor_minibatch_loss(
         a_q_onpol = jnp.clip(
             (q_sg - v_exp_old[g_safe]) * inv_adv_scale, -rl_cfg.adv_clip, rl_cfg.adv_clip
         )
+        if dr_p_gate_p0 > 0.0:
+            a_q_onpol = a_q_onpol * phi_c
         _cstar_ragged = (valid_c, g_safe, a_q_onpol, p_old, g)
 
     m_uc = jnp.minimum(ch_ratio * adv_eff, ch_ratio_clip * adv_eff)
@@ -1533,16 +1840,19 @@ def actor_minibatch_loss(
         dual_clipped = jnp.zeros_like(active_b)
         h_dapo = m_uc
 
+    # Wave-3 Decoupled Off-Policy PPO IS: rho_off_ch stays strictly OUTSIDE h_DAPO & h_Q
+    # (never plug pi/q_beh inside h_DAPO!) so epoch-0 rare actions stay 100% unbiased.
     if rl_cfg.dr_control_variate:
-        pg_per_b = -h_dapo + w_q_b * (ch_hq - sum_pold_hq)
+        pg_per_b = -rho_off_ch * h_dapo + rho_off_ch * ch_w_hq - sum_pold_w_hq
     else:
-        pg_per_b = -(1.0 - alpha_q) * h_dapo - alpha_q * sum_pold_hq
+        pg_per_b = -(1.0 - alpha_q) * rho_off_ch * h_dapo - alpha_q * sum_pold_hq
 
     n_act = jnp.maximum(jnp.sum(active_b.astype(jnp.float32)), 1.0)
     n_hero = jnp.maximum(jnp.sum(hero_f), jnp.float32(1.0))
     use_opd = (opd_sigma_star is not None) and (float(rl_cfg.opd_lambda) > 0.0)
     opd_aux_extra: dict[str, jax.Array] = {}
     l_opd = jnp.float32(0.0)
+    kl_ema_opd_scale: jax.Array | float = 1.0
     if use_opd:
         if not use_dense_bk:
             raise ValueError("Phase-4C online OPD requires dense [B, 32] action_logits (desc_bk)")
@@ -1551,11 +1861,13 @@ def actor_minibatch_loss(
         assert (
             opd_sigma_star is not None
             and logits_bk is not None
+            and logp_bk is not None
             and valid_bk is not None
             and old_lp_bk is not None
             and p_old_bk is not None
             and q_sg_bk is not None
             and a_q_bk is not None
+            and w_q_bk is not None
             and ch_mask is not None
             and ch_local is not None
         )
@@ -1592,7 +1904,44 @@ def actor_minibatch_loss(
             if opd_surp_w is not None
             else jnp.ones((B,), dtype=jnp.float32)
         )
-        pg_opd_scale = jnp.where(active_b, jnp.float32(1.0) - opd_lam * opd_hard_f, 0.0)
+        # OPD-P1-9: route 100% of SPARTA-accepted overrides to EV-gain-weighted straight-through FKL
+        ov_b: jax.Array | None = None
+        p_ov_sg: jax.Array | None = None
+        p_pos_ov: jax.Array | None = None
+        log_p_ov: jax.Array | None = None
+        if opd_override_mask is not None:
+            ov_b = opd_hard_b & (opd_override_mask.astype(jnp.float32) > 0.5)
+            p_raw_ov = lax.stop_gradient(
+                jnp.where(valid_bk, jnp.maximum(opd_sigma_star.astype(jnp.float32), 0.0), 0.0)
+            )
+            p_sum_ov = jnp.sum(p_raw_ov, axis=-1, keepdims=True)
+            p_ov_sg = jnp.where(
+                valid_bk & opd_row_ok[:, None],
+                p_raw_ov / jnp.maximum(p_sum_ov, 1.0e-30),
+                0.0,
+            )
+            p_pos_ov = valid_bk & (p_ov_sg > 0.0)
+            log_p_ov = jnp.log(jnp.where(p_pos_ov, p_ov_sg, 1.0))
+            lr_ov_raw = jnp.where(p_pos_ov, log_p_ov - logp_bk, 0.0)
+            lr_ov_st = lr_ov_raw + lax.stop_gradient(jnp.clip(lr_ov_raw, -3.0, 3.0) - lr_ov_raw)
+            fkl_ov_row = jnp.sum(jnp.where(p_pos_ov, p_ov_sg * lr_ov_st, 0.0), axis=-1)
+            opd_per_row = jnp.where(ov_b, fkl_ov_row, opd_per_row)
+            opd_is_disc_f32 = jnp.where(ov_b, jnp.float32(1.0), opd_is_disc_f32)
+            if opd_dq_gain is not None:
+                dq_b = lax.stop_gradient(opd_dq_gain.astype(jnp.float32))
+                gam_b = (
+                    lax.stop_gradient(jnp.maximum(opd_gamma_purif.astype(jnp.float32), 0.0))
+                    if opd_gamma_purif is not None
+                    else jnp.ones((B,), dtype=jnp.float32)
+                )
+                w_ov_b = (
+                    jnp.clip(dq_b / jnp.float32(0.02), jnp.float32(0.5), jnp.float32(4.0)) * gam_b
+                )
+                surp_b = jnp.where(ov_b, w_ov_b, surp_b)
+
+        # OPD-P1-6: mask kl_ema_b by (1 - opd_lam * opd_hard_f) so actor_ema does not fight search
+        kl_ema_opd_scale = jnp.float32(1.0) - opd_lam * opd_hard_f
+        pg_opd_scale = jnp.where(active_b, kl_ema_opd_scale, 0.0)
         l_pg = jnp.sum(pg_opd_scale * pg_per_b) / n_hero
         adv_spread_keep_frac = jnp.float32(1.0)
         # P0-02 FIX: normalize OPD loss globally across all microbatch groups when opd_inv_global_w
@@ -1611,11 +1960,12 @@ def actor_minibatch_loss(
         l_opd = (opd_lam * opd_scale) * opd_weighted_sum * inv_loss_w
         loss_opd_tel = (opd_lam * opd_scale) * opd_weighted_sum * inv_opd_w
 
-        # Phase 4C Gap #7 telemetry: exact [B, 32] logit-space ||g_opd|| / ||g_pg|| ratio
+        # Phase 4C Gap #7 + OPD-P1-7 telemetry: exact [B, 32] logit-space ||g_opd||^2 & ||g_pg||^2
         # (zero extra backbone pass; all inputs detached via stop_gradient).
         logits_sg = lax.stop_gradient(logits_bk)
         adv_eff_sg = lax.stop_gradient(adv_eff)
-        w_q_sg = lax.stop_gradient(w_q_b)
+        w_q_bk_sg = lax.stop_gradient(w_q_bk)
+        rho_off_sg = lax.stop_gradient(rho_off_ch)
         alpha_q_sg = lax.stop_gradient(alpha_q)
         a_q_sg = lax.stop_gradient(a_q_bk)
         p_old_sg = lax.stop_gradient(p_old_bk)
@@ -1637,6 +1987,18 @@ def actor_minibatch_loss(
                 clip_log_ratio=3.0,
                 ts_override_fkl=bool(rl_cfg.opd_ts_override_fkl),
             )
+            if (
+                (ov_b is not None)
+                and (p_ov_sg is not None)
+                and (p_pos_ov is not None)
+                and (log_p_ov is not None)
+            ):
+                m_z = jnp.where(valid_bk, z_bk, -1.0e30)
+                lp_z = jnp.where(valid_bk, jax.nn.log_softmax(m_z, axis=-1), -1.0e30)
+                lr_z_raw = jnp.where(p_pos_ov, log_p_ov - lp_z, 0.0)
+                lr_z_st = lr_z_raw + lax.stop_gradient(jnp.clip(lr_z_raw, -3.0, 3.0) - lr_z_raw)
+                fkl_z = jnp.sum(jnp.where(p_pos_ov, p_ov_sg * lr_z_st, 0.0), axis=-1)
+                per_r = jnp.where(ov_b, fkl_z, per_r)
             return (opd_lam * opd_scale) * jnp.sum(opd_row_w_sg * per_r) * inv_loss_w_sg
 
         def _pg_logits_loss(z_bk: jax.Array) -> jax.Array:
@@ -1645,10 +2007,8 @@ def actor_minibatch_loss(
             rat_z = jnp.exp(jnp.clip(lp_z - old_lp_bk, -20.0, 20.0))
             rat_c_z = jnp.clip(rat_z, r_lo_sg, r_hi_sg)
             hq_z, _ = _eval_ppo_surr(rat_z, rat_c_z, a_q_sg, rl_cfg.dual_clip)
-            sum_pold_hq_z = jnp.sum(jnp.where(valid_bk, p_old_sg * hq_z, 0.0), axis=-1)
             ch_rat_z = jnp.sum(jnp.where(ch_mask, rat_z, 0.0), axis=-1)
             ch_rat_c_z = jnp.sum(jnp.where(ch_mask, rat_c_z, 0.0), axis=-1)
-            ch_hq_z = jnp.sum(jnp.where(ch_mask, hq_z, 0.0), axis=-1)
             m_uc_z = jnp.minimum(ch_rat_z * adv_eff_sg, ch_rat_c_z * adv_eff_sg)
             if rl_cfg.dual_clip > 1.0:
                 h_dapo_z = jnp.where(
@@ -1657,15 +2017,22 @@ def actor_minibatch_loss(
             else:
                 h_dapo_z = m_uc_z
             if rl_cfg.dr_control_variate:
-                pg_b_z = -h_dapo_z + w_q_sg * (ch_hq_z - sum_pold_hq_z)
+                sum_pold_w_hq_z = jnp.sum(
+                    jnp.where(valid_bk, p_old_sg * w_q_bk_sg * hq_z, 0.0), axis=-1
+                )
+                ch_w_hq_z = jnp.sum(jnp.where(ch_mask, w_q_bk_sg * hq_z, 0.0), axis=-1)
+                pg_b_z = -rho_off_sg * h_dapo_z + rho_off_sg * ch_w_hq_z - sum_pold_w_hq_z
             else:
-                pg_b_z = -(1.0 - alpha_q_sg) * h_dapo_z - alpha_q_sg * sum_pold_hq_z
+                sum_pold_hq_z = jnp.sum(jnp.where(valid_bk, p_old_sg * hq_z, 0.0), axis=-1)
+                pg_b_z = -(1.0 - alpha_q_sg) * rho_off_sg * h_dapo_z - alpha_q_sg * sum_pold_hq_z
             return jnp.sum(pg_scale_sg * pg_b_z) / n_hero_sg
 
         g_opd_bk = jax.grad(_opd_logits_loss)(logits_sg)
         g_pg_bk = jax.grad(_pg_logits_loss)(logits_sg)
-        g_opd_norm = jnp.sqrt(jnp.maximum(jnp.sum(g_opd_bk * g_opd_bk), jnp.float32(0.0)))
-        g_pg_norm = jnp.sqrt(jnp.maximum(jnp.sum(g_pg_bk * g_pg_bk), jnp.float32(0.0)))
+        opd_g_opd_sq = lax.stop_gradient(jnp.sum(g_opd_bk * g_opd_bk))
+        opd_g_pg_sq = lax.stop_gradient(jnp.sum(g_pg_bk * g_pg_bk))
+        g_opd_norm = jnp.sqrt(jnp.maximum(opd_g_opd_sq, jnp.float32(0.0)))
+        g_pg_norm = jnp.sqrt(jnp.maximum(opd_g_pg_sq, jnp.float32(0.0)))
         opd_grad_ratio = lax.stop_gradient(
             jnp.where(
                 n_opd_w > 0.0,
@@ -1675,12 +2042,18 @@ def actor_minibatch_loss(
         )
 
         # Override calibration OLS + additive sufficient statistics for exact cross-group pooling.
+        # OPD-P0-6: use multi-ply search q_completed when provided instead of 1-ply rollout q_sg_bk.
         pri_t1 = jnp.argmax(jnp.where(valid_bk, old_lp_bk, -1.0e30), axis=-1).astype(jnp.int32)
         slot_k_opd = jnp.arange(32, dtype=jnp.int32)[None, :]
         tgt_mask_opd = slot_k_opd == opd_tgt_t1[:, None]
         pri_mask_opd = slot_k_opd == pri_t1[:, None]
-        q_tgt_b = jnp.sum(jnp.where(tgt_mask_opd, q_sg_bk, 0.0), axis=-1)
-        q_pri_b = jnp.sum(jnp.where(pri_mask_opd, q_sg_bk, 0.0), axis=-1)
+        q_cal_bk = (
+            lax.stop_gradient(opd_q_completed_bk.astype(jnp.float32))
+            if opd_q_completed_bk is not None
+            else q_sg_bk
+        )
+        q_tgt_b = jnp.sum(jnp.where(tgt_mask_opd, q_cal_bk, 0.0), axis=-1)
+        q_pri_b = jnp.sum(jnp.where(pri_mask_opd, q_cal_bk, 0.0), axis=-1)
         p_tgt_b = jnp.sum(jnp.where(tgt_mask_opd, p_old_sg, 0.0), axis=-1)
         p_pri_b = jnp.sum(jnp.where(pri_mask_opd, p_old_sg, 0.0), axis=-1)
         p_pair_b = p_tgt_b + p_pri_b
@@ -1735,6 +2108,8 @@ def actor_minibatch_loss(
             ),
             "opd_ts_fkl_rate": lax.stop_gradient(jnp.sum(opd_row_w * opd_is_disc_f32) * inv_opd_w),
             "opd_grad_ratio": opd_grad_ratio,
+            "opd_g_opd_sq": opd_g_opd_sq,
+            "opd_g_pg_sq": opd_g_pg_sq,
             "opd_override_calibration_slope": lax.stop_gradient(opd_cal_slope),
             "opd_cal_n": lax.stop_gradient(opd_cal_n),
             "opd_cal_sx": lax.stop_gradient(opd_cal_sx),
@@ -1788,12 +2163,12 @@ def actor_minibatch_loss(
         ent_w * neg_ent_b
         + fwd_u_term
         + rd_term
-        + (ke_b * kl_ema_b if use_kl_ema else 0.0)
+        + (ke_b * kl_ema_opd_scale * kl_ema_b if use_kl_ema else 0.0)
         + rl_cfg.kl_old_beta * kl_old_b
     )
     l_reg = jnp.sum(jnp.where(active_b, reg_per_b, 0.0)) / n_hero
 
-    # Auxiliary losses (hero-masked B1_CD1 + B2a/b; skip dead unread Actor ValueHead by default)
+    # Auxiliary losses (hero-masked B1_CD1 + B2a/b + optional ReadingTarget; skip dead Actor ValueHead by default)
     if skip_vh:
         l_rk4 = jnp.float32(0.0)
         l_hlg = jnp.float32(0.0)
@@ -1812,6 +2187,25 @@ def actor_minibatch_loss(
     l_b2b = bce_with_logits_mean(
         out.b2_danger_logits, unpack_b2_bits(b2_danger_u64), mask=hero_f, pos_weight=b2_pw
     )
+    reading_w = float(getattr(rl_cfg, "reading_target_weight", 0.0))
+    use_reading = bool(
+        (reading_w > 0.0)
+        and (tokens_priv_extra_bf16 is not None)
+        and ("reading.w_opp_seat" in actor_params)
+    )
+    reading_aux_extra: dict[str, jax.Array] = {}
+    l_reading = jnp.float32(0.0)
+    if use_reading:
+        assert tokens_priv_extra_bf16 is not None
+        if out.encoded.shape[1] != SEQ_LEN:
+            opp_seat_out, tile_dpts_out = reading_target_heads_forward_sb(
+                actor_params, out.encoded, B
+            )
+        else:
+            opp_seat_out, tile_dpts_out = reading_target_heads_forward(actor_params, out.encoded)
+        l_reading, reading_aux_extra = reading_target_aux_loss(
+            opp_seat_out, tile_dpts_out, tokens_priv_extra_bf16, hero_f
+        )
 
     total_loss = (
         l_pg
@@ -1821,6 +2215,7 @@ def actor_minibatch_loss(
         + rl_cfg.b1_weight * l_b1
         + rl_cfg.b2_weight * l_b2a
         + rl_cfg.b2_weight * l_b2b
+        + (jnp.float32(reading_w) * l_reading if use_reading else 0.0)
     )
 
     approx_kl = jnp.sum(jnp.where(active_b, kl_old_b, 0.0)) / n_act
@@ -1866,6 +2261,7 @@ def actor_minibatch_loss(
         "loss_total": total_loss,
         "loss_pg": l_pg,
         **opd_aux_extra,
+        **reading_aux_extra,
         "loss_rk4": l_rk4,
         "loss_hlg": l_hlg,
         "loss_b1": l_b1,
@@ -1946,6 +2342,181 @@ def actor_minibatch_loss(
             aux["cstar_den4"] = jnp.zeros((4,), dtype=jnp.float32)
 
     return total_loss, aux
+
+
+def opd_buffer_minibatch_loss(
+    actor_params: ParamsDict,
+    cfg: V72ModelConfig,
+    rl_cfg: V72RlConfig,
+    *,
+    tok_pub_u16: jax.Array,  # [B_opd, 39, 128] u16 (or bf16)
+    events_u32: jax.Array,  # [B_opd, 72] u32
+    event_lens: jax.Array,  # [B_opd] i32
+    desc_bk: jax.Array,  # [B_opd, 32, 16] i8
+    legal_counts: jax.Array,  # [B_opd] i32
+    sigma_star: jax.Array,  # [B_opd, 32] f32 (guard-clean!)
+    q_completed: jax.Array,  # [B_opd, 32] f32
+    old_logits: jax.Array,  # [B_opd, 32] f32
+    override_mask: jax.Array,  # [B_opd] bool/u8
+    dq_gain: jax.Array,  # [B_opd] f32
+    gamma_purif: jax.Array,  # [B_opd] f32
+    valid_row_mask: jax.Array | None = None,
+    kernel_ops: dict[str, Any] | None = None,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Stage-S3 dense Buffer-OPD loss over offloaded tactical search shards.
+
+    - Override rows (`override_mask > 0.5`): EV-gain-weighted straight-through FKL with
+      `w_ov = clip(dq_gain / 0.02, 0.5, 4.0) * gamma_purif` and exact bounded gradient `pi - sigma*`.
+    - Matched non-override anchor rows (`override_mask <= 0.5`):
+      `anchor_weight * (0.85 * SRKL(0.10) + 0.15 * SKL(0.10))` weighted by `gamma_purif`.
+    - Emits staleness drift `opd_buf_kl_drift = mean(KL(pi_theta || pi_old))`,
+      `opd_buf_ov_retention`, and exact logit gradient norm squared `opd_buf_g_sq`.
+    """
+    from .search_opd_tpu import opd_skew_kl_per_row
+
+    out = forward_model(
+        actor_params,
+        cfg,
+        tok_pub_u16,
+        events_u32=events_u32,
+        event_lens=event_lens,
+        desc_bk=desc_bk,
+        legal_counts=legal_counts,
+        return_dense_bk=True,
+        skip_value_head=True,
+        skip_belief_heads=True,
+        kernel_ops=kernel_ops,
+    )
+    assert out.action_logits is not None
+    logits_bk = out.action_logits.astype(jnp.float32)  # [B_opd, 32]
+    k_max = int(logits_bk.shape[-1])
+    lc = legal_counts.astype(jnp.int32)
+    slot_k = jnp.arange(k_max, dtype=jnp.int32)[None, :]
+    valid_bk = slot_k < lc[:, None]
+
+    masked_logits = jnp.where(valid_bk, logits_bk, jnp.float32(-1.0e30))
+    log_pi_bk = jnp.where(valid_bk, jax.nn.log_softmax(masked_logits, axis=-1), jnp.float32(0.0))
+    pi_bk = jnp.where(valid_bk, jax.nn.softmax(masked_logits, axis=-1), jnp.float32(0.0))
+
+    sig_raw = lax.stop_gradient(
+        jnp.where(valid_bk, jnp.maximum(sigma_star.astype(jnp.float32), 0.0), 0.0)
+    )
+    sig_sum = jnp.sum(sig_raw, axis=-1, keepdims=True)
+    row_ok = (lc >= 2) & (sig_sum[:, 0] > 1.0e-30)
+    if valid_row_mask is not None:
+        row_ok = row_ok & (valid_row_mask.astype(jnp.float32) > 0.5)
+    p_tgt = jnp.where(valid_bk & row_ok[:, None], sig_raw / jnp.maximum(sig_sum, 1.0e-30), 0.0)
+    p_pos = valid_bk & (p_tgt > 0.0)
+    log_p_s = jnp.log(jnp.where(p_pos, p_tgt, jnp.float32(1.0)))
+
+    ov_b = row_ok & (override_mask.astype(jnp.float32) > 0.5)
+    anc_b = row_ok & (~ov_b)
+    gam_b = lax.stop_gradient(jnp.maximum(gamma_purif.astype(jnp.float32), 0.0))
+    dq_b = lax.stop_gradient(dq_gain.astype(jnp.float32))
+    anchor_w = float(getattr(rl_cfg, "opd_buffer_anchor_weight", 0.35))
+    skew_alpha = float(getattr(rl_cfg, "opd_skew_alpha", 0.10))
+    srkl_w = float(getattr(rl_cfg, "opd_srkl_weight", 0.85))
+    skl_w = float(getattr(rl_cfg, "opd_skl_weight", 0.15))
+
+    w_ov = jnp.clip(dq_b / jnp.float32(0.02), jnp.float32(0.5), jnp.float32(4.0)) * gam_b
+    w_anc = jnp.float32(anchor_w) * gam_b
+    row_w = jnp.where(ov_b, w_ov, jnp.where(anc_b, w_anc, jnp.float32(0.0)))
+
+    # Straight-through FKL on overrides: exact gradient `pi_theta - sigma_star` (identical to
+    # `-sum(sigma_star * log_pi_theta)`), zero dead-zone clip, and 0.0 loss at `pi_theta == sigma*`.
+    lr_fwd_raw = jnp.where(p_pos, log_p_s - log_pi_bk, jnp.float32(0.0))
+    lr_fwd_st = lr_fwd_raw + lax.stop_gradient(jnp.clip(lr_fwd_raw, -3.0, 3.0) - lr_fwd_raw)
+    fkl_ov_row = jnp.sum(jnp.where(p_pos, p_tgt * lr_fwd_st, jnp.float32(0.0)), axis=-1)
+
+    anc_per_row, srkl_row, skl_row, _, act_t1, tgt_t1 = opd_skew_kl_per_row(
+        logits_bk,
+        p_tgt,
+        lc,
+        alpha=skew_alpha,
+        srkl_weight=srkl_w,
+        skl_weight=skl_w,
+        clip_log_ratio=3.0,
+        ts_override_fkl=False,
+    )
+
+    n_valid = jnp.sum(row_ok.astype(jnp.float32))
+    inv_n = jnp.where(n_valid > 0.0, 1.0 / jnp.maximum(n_valid, 1.0e-30), jnp.float32(0.0))
+    n_ov = jnp.sum(ov_b.astype(jnp.float32))
+    inv_ov = jnp.where(n_ov > 0.0, 1.0 / jnp.maximum(n_ov, 1.0e-30), jnp.float32(0.0))
+    n_anc = jnp.sum(anc_b.astype(jnp.float32))
+    inv_anc = jnp.where(n_anc > 0.0, 1.0 / jnp.maximum(n_anc, 1.0e-30), jnp.float32(0.0))
+
+    per_row = jnp.where(ov_b, fkl_ov_row, jnp.where(anc_b, anc_per_row, jnp.float32(0.0)))
+    loss = jnp.sum(row_w * per_row) * inv_n
+
+    # Exact logit-space gradient norm squared ||dL/dlogits||^2 for global RMS scaling in trainer.py
+    logits_sg = lax.stop_gradient(logits_bk)
+    row_w_sg = lax.stop_gradient(row_w)
+    inv_n_sg = lax.stop_gradient(inv_n)
+
+    def _buf_logits_loss(z_bk: jax.Array) -> jax.Array:
+        m_z = jnp.where(valid_bk, z_bk, jnp.float32(-1.0e30))
+        lp_z = jnp.where(valid_bk, jax.nn.log_softmax(m_z, axis=-1), jnp.float32(0.0))
+        lr_z_raw = jnp.where(p_pos, log_p_s - lp_z, jnp.float32(0.0))
+        lr_z_st = lr_z_raw + lax.stop_gradient(jnp.clip(lr_z_raw, -3.0, 3.0) - lr_z_raw)
+        fkl_z = jnp.sum(jnp.where(p_pos, p_tgt * lr_z_st, jnp.float32(0.0)), axis=-1)
+        anc_z, *_ = opd_skew_kl_per_row(
+            z_bk,
+            p_tgt,
+            lc,
+            alpha=skew_alpha,
+            srkl_weight=srkl_w,
+            skl_weight=skl_w,
+            clip_log_ratio=3.0,
+            ts_override_fkl=False,
+        )
+        pr_z = jnp.where(ov_b, fkl_z, jnp.where(anc_b, anc_z, jnp.float32(0.0)))
+        return jnp.sum(row_w_sg * pr_z) * inv_n_sg
+
+    g_buf_bk = jax.grad(_buf_logits_loss)(logits_sg)
+    opd_buf_g_sq = lax.stop_gradient(jnp.sum(g_buf_bk * g_buf_bk))
+
+    # Staleness telemetry KL(pi_theta || pi_old), override retention, and search Q EV lift
+    old_masked = jnp.where(
+        valid_bk, lax.stop_gradient(old_logits.astype(jnp.float32)), jnp.float32(-1.0e30)
+    )
+    log_pi_old = jnp.where(valid_bk, jax.nn.log_softmax(old_masked, axis=-1), jnp.float32(0.0))
+    pi_old = jnp.where(valid_bk, jax.nn.softmax(old_masked, axis=-1), jnp.float32(0.0))
+    kl_drift_row = jnp.sum(
+        jnp.where(valid_bk, pi_bk * (log_pi_bk - log_pi_old), jnp.float32(0.0)), axis=-1
+    )
+    opd_buf_kl_drift = lax.stop_gradient(
+        jnp.sum(jnp.where(row_ok, kl_drift_row, jnp.float32(0.0))) * inv_n
+    )
+    opd_buf_ov_retention = lax.stop_gradient(
+        jnp.sum(jnp.where(ov_b, (act_t1 == tgt_t1).astype(jnp.float32), jnp.float32(0.0))) * inv_ov
+    )
+    opd_buf_top1_overlap = lax.stop_gradient(
+        jnp.sum(jnp.where(row_ok, (act_t1 == tgt_t1).astype(jnp.float32), jnp.float32(0.0))) * inv_n
+    )
+    q_comp_f = lax.stop_gradient(
+        jnp.where(valid_bk, q_completed.astype(jnp.float32), jnp.float32(0.0))
+    )
+    ev_lift_row = jnp.sum(jnp.where(valid_bk, (pi_bk - pi_old) * q_comp_f, 0.0), axis=-1)
+    opd_buf_q_ev_lift = lax.stop_gradient(jnp.sum(jnp.where(row_ok, ev_lift_row, 0.0)) * inv_n)
+
+    aux = {
+        "loss_opd_buf": loss,
+        "opd_buf_fkl_ov": lax.stop_gradient(jnp.sum(jnp.where(ov_b, fkl_ov_row, 0.0)) * inv_ov),
+        "opd_buf_kl_anc": lax.stop_gradient(jnp.sum(jnp.where(anc_b, anc_per_row, 0.0)) * inv_anc),
+        "opd_buf_kl_rev": lax.stop_gradient(jnp.sum(jnp.where(anc_b, srkl_row, 0.0)) * inv_anc),
+        "opd_buf_kl_fwd": lax.stop_gradient(jnp.sum(jnp.where(anc_b, skl_row, 0.0)) * inv_anc),
+        "opd_buf_kl_drift": opd_buf_kl_drift,
+        "opd_buf_ov_retention": opd_buf_ov_retention,
+        "opd_buf_top1_overlap": opd_buf_top1_overlap,
+        "opd_buf_g_sq": opd_buf_g_sq,
+        "opd_buf_q_ev_lift": opd_buf_q_ev_lift,
+        "opd_buf_active_rows": lax.stop_gradient(n_valid),
+        "opd_buf_ov_rows": lax.stop_gradient(n_ov),
+        "opd_buf_anc_rows": lax.stop_gradient(n_anc),
+        "opd_buf_purif_gamma": lax.stop_gradient(jnp.sum(jnp.where(row_ok, gam_b, 0.0)) * inv_n),
+    }
+    return loss, aux
 
 
 def _chosen_q_rank4_opp_ce_loss(
@@ -2055,6 +2626,8 @@ def privq_minibatch_loss(
     hlgauss_tgt: jax.Array,  # [B] f32
     hlgauss_mask: jax.Array,  # [B] f32
     u4: jax.Array,  # [4] f32
+    tql_sub_batch: tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+    | None = None,  # optional (tok_sub, priv_sub, ev_sub, el_sub) for TQL attn-entropy control
     kernel_ops: dict | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Exact single-tick PrivQCritic DistQ-Rank4 + MSE + ValueHead loss (v72_rl_trainer.cu:3279-3392)."""
@@ -2174,6 +2747,21 @@ def privq_minibatch_loss(
         aux["loss_critic"] = total_loss
         aux["regret_loss"] = l_reg_total
 
+    tql_beta = float(getattr(rl_cfg, "privq_tql_attn_ent_beta", 0.0))
+    if (tql_beta > 0.0) and (tql_sub_batch is not None):
+        tok_sub, priv_sub, ev_sub, el_sub = tql_sub_batch
+        mean_ent_by_layer, min_head_ent_by_layer = privq_tql_attn_entropy_probe(
+            privq_params, cfg, tok_sub, priv_sub, ev_sub, el_sub
+        )
+        tql_target = float(getattr(rl_cfg, "privq_tql_attn_ent_target", 0.45))
+        l_tql, tql_aux = privq_tql_attn_entropy_loss(
+            mean_ent_by_layer, target=tql_target, start_layer=2
+        )
+        total_loss = total_loss + jnp.float32(tql_beta) * l_tql
+        aux["loss_critic"] = total_loss
+        aux.update(tql_aux)
+        aux["privq_attn_ent_min"] = jnp.min(min_head_ent_by_layer.astype(jnp.float32))
+
     return total_loss, aux
 
 
@@ -2246,11 +2834,6 @@ def privq_tv_loss(
         "tv_v_rk4_ce": l_v_rk4,
     }
     return total_loss, aux
-
-
-def _huber_loss(diff: jax.Array, delta: float) -> jax.Array:
-    abs_d = jnp.abs(diff)
-    return jnp.where(abs_d <= delta, 0.5 * diff * diff, delta * (abs_d - 0.5 * delta))
 
 
 def privq_fork_pair_loss(

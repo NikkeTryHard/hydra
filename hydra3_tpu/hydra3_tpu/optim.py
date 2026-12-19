@@ -581,6 +581,56 @@ def _simbav2_row_l2_proj(w: jax.Array, eps: float = 1.0e-6) -> jax.Array:
     return w * lax.rsqrt(jnp.sum(w * w, axis=-1, keepdims=True) + eps)
 
 
+def _pion_s1_spectral_guard_batch(
+    W_batch: jax.Array,  # [K, m, n] f32
+    *,
+    lr_eff: jax.Array,
+    beta: float,
+) -> jax.Array:
+    """Stateless 2-step power-iteration leading-singular-value shrinkage toward isotropic spectrum.
+
+    Contracts only the excess leading singular value `max(sigma_1 - sigma_rms, 0)` along the rank-1
+    top singular subspace `u @ v^T`, strictly shrinking `s_1` on spiky matrices while leaving all
+    bulk singular values (`sigma_2..sigma_r`) and `eRank` intact, with zero extra optimizer state.
+    """
+    _, m, n = W_batch.shape
+    inv_sqrt_r = jnp.float32(1.0 / math.sqrt(float(min(m, n))))
+    step_scale = jnp.minimum(lr_eff.astype(jnp.float32) * jnp.float32(beta), jnp.float32(0.5))
+
+    def _norm_vec(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        nrm = jnp.sqrt(jnp.maximum(jnp.sum(x * x), 0.0))
+        safe = jnp.maximum(nrm, jnp.float32(1.0e-12))
+        return jnp.where(nrm > 1.0e-12, x / safe, jnp.float32(0.0)), nrm
+
+    def _one_mat(W: jax.Array) -> jax.Array:
+        wf = W.astype(jnp.float32)
+        # Initialize deterministically from the maximum-L2-norm column so symmetric/zero-sum
+        # leading singular vectors never cancel out on step 0.
+        col_sq = jnp.sum(wf * wf, axis=0)
+        j_max = jnp.argmax(col_sq)
+        u, _ = _norm_vec(wf[:, j_max])
+
+        v, _ = _norm_vec(
+            lax.dot_general(wf, u, (((0,), (0,)), ((), ())), precision=lax.Precision.HIGHEST)
+        )
+        u, _ = _norm_vec(
+            lax.dot_general(wf, v, (((1,), (0,)), ((), ())), precision=lax.Precision.HIGHEST)
+        )
+        v, _ = _norm_vec(
+            lax.dot_general(wf, u, (((0,), (0,)), ((), ())), precision=lax.Precision.HIGHEST)
+        )
+        u, sigma_1 = _norm_vec(
+            lax.dot_general(wf, v, (((1,), (0,)), ((), ())), precision=lax.Precision.HIGHEST)
+        )
+
+        frob = jnp.sqrt(jnp.maximum(jnp.sum(wf * wf), 0.0))
+        sigma_rms = frob * inv_sqrt_r
+        excess = jnp.maximum(sigma_1 - sigma_rms, jnp.float32(0.0))
+        return wf - (step_scale * excess) * jnp.outer(u, v)
+
+    return jax.vmap(_one_mat)(W_batch)
+
+
 def optimizer_step(
     params: ParamsDict,
     grads: ParamsDict,
@@ -853,6 +903,19 @@ def optimizer_step(
                 offset += n_sl
         if hb_r_out is not None:
             new_hyperball_r = hb_r_out
+
+        # 2b. Mild stateless s_1 spectral guard on Region-A w_o and w_down matrices (0.0 => exact no-op)
+        s1_beta = float(getattr(rl_cfg, "pion_s1_guard_beta", 0.0))
+        if (s1_beta > 0.0) and (not hb_active):
+            s1_groups: dict[tuple[int, int], list[str]] = {}
+            for k in slices_map:
+                if k.endswith((".w_o", ".w_down")) and (k in new_params):
+                    s1_groups.setdefault(tuple(int(d) for d in new_params[k].shape), []).append(k)
+            for s1_keys in s1_groups.values():
+                w_stack = jnp.stack([new_params[k] for k in s1_keys], axis=0)
+                w_guarded = _pion_s1_spectral_guard_batch(w_stack, lr_eff=lr_muon, beta=s1_beta)
+                for idx_k, k in enumerate(s1_keys):
+                    new_params[k] = jnp.where(has_nf, params[k], w_guarded[idx_k])
 
         # 3. SimBaV2 per-row unit-sphere L2 projection on critic.w_sb1 and critic.w_sb2
         for sb_key in ("critic.w_sb1", "critic.w_sb2"):

@@ -42,7 +42,33 @@ from .config import (
 ParamsDict = dict[str, jax.Array]
 
 
-def expected_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
+READING_HEAD_KEYS: tuple[str, ...] = (
+    "reading.w_opp_seat",
+    "reading.b_opp_seat",
+    "reading.w_tile_dpts",
+    "reading.b_tile_dpts",
+)
+_OPTIONAL_READING_HEAD_KEYS: frozenset[str] = frozenset(READING_HEAD_KEYS)
+
+
+def reading_head_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
+    """Return ordered {safetensors_key: shape} for Actor zero-init ReadingTarget aux heads."""
+    if cfg.is_priv_qcritic:
+        return {}
+    W = cfg.width
+    return {
+        "reading.w_opp_seat": (8, W),
+        "reading.b_opp_seat": (8,),
+        "reading.w_tile_dpts": (3, W),
+        "reading.b_tile_dpts": (3,),
+    }
+
+
+def expected_param_specs(
+    cfg: V72ModelConfig,
+    *,
+    include_reading_heads: bool = False,
+) -> dict[str, tuple[int, ...]]:
     """Return ordered {safetensors_key: shape} matching build_layout in v72_model_params.cu."""
     W = cfg.width
     H = cfg.heads
@@ -138,6 +164,8 @@ def expected_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
         specs["belief.b_b2_wait"] = (3,)
         specs["belief.w_b2_danger"] = (3, W)
         specs["belief.b_b2_danger"] = (3,)
+        if include_reading_heads:
+            specs.update(reading_head_param_specs(cfg))
 
     return specs
 
@@ -168,10 +196,15 @@ def count_params(params: dict[str, Any]) -> int:
     return int(sum(int(np.prod(v.shape)) for v in params.values()))
 
 
-def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
+def init_model_params(
+    cfg: V72ModelConfig,
+    seed: int = 42,
+    *,
+    include_reading_heads: bool = False,
+) -> ParamsDict:
     """Initialize FP32 master parameters matching allocate_and_init in v72_model_params.cu:481-527."""
     rng = np.random.default_rng(seed)
-    specs = expected_param_specs(cfg)
+    specs = expected_param_specs(cfg, include_reading_heads=include_reading_heads)
     eff_d = cfg.eff_depth
     W = cfg.width
     F = cfg.ff_dim
@@ -204,6 +237,7 @@ def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
             )
             or key.startswith(("attnres.q.", "rec.loop_emb."))
             or key in ("scorer.w_q_rank4", "scorer.w_q_rank4_opp")
+            or key in _OPTIONAL_READING_HEAD_KEYS
             or (key == "scorer.w_out" and cfg.is_priv_qcritic)
         ):
             arr = np.zeros(shape, dtype=np.float32)
@@ -251,6 +285,29 @@ def init_model_params(cfg: V72ModelConfig, seed: int = 42) -> ParamsDict:
             out[sb_key] = (w_sb * row_inv).astype(np.float32)
 
     return {k: jnp.asarray(v, dtype=jnp.float32) for k, v in out.items()}
+
+
+def ensure_reading_head_params(params: ParamsDict, cfg: V72ModelConfig) -> ParamsDict:
+    """Return a shallow copy of Actor params with exact zero-init `reading.*` heads ensured.
+
+    Existing `reading.*` tensors (e.g. from a resumed 119-key checkpoint) are shape-verified and
+    preserved untouched; missing `reading.*` tensors are initialized to exact float32 zeros so
+    `max|Delta policy_logit| == 0.0` at Gen 0.
+    """
+    if cfg.is_priv_qcritic:
+        raise ValueError(
+            "ensure_reading_head_params requires an Actor config (is_priv_qcritic=False)"
+        )
+    out: ParamsDict = dict(params)
+    for key, expected_shape in reading_head_param_specs(cfg).items():
+        if key in out:
+            if tuple(out[key].shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for {key}: got {out[key].shape}, expected {expected_shape}"
+                )
+        else:
+            out[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
+    return out
 
 
 _OPTIONAL_QBOOST_4SEAT_KEYS: frozenset[str] = frozenset(
@@ -394,11 +451,27 @@ def load_safetensors_params(
     cfg: V72ModelConfig,
     *,
     strict: bool = True,
+    include_reading_heads: bool | None = None,
 ) -> ParamsDict:
-    """Load F32 CUDA safetensors checkpoint into a JAX FP32 master parameter dict."""
+    """Load F32 CUDA safetensors checkpoint into a JAX FP32 master parameter dict.
+
+    For Actor checkpoints (`cfg.is_priv_qcritic=False`), seamlessly supports both legacy 115-key
+    checkpoints (without `reading.*`) and 119-key checkpoints (with `reading.*`):
+    - `include_reading_heads=None` (default): loads 115 keys if absent in file, or all 119 keys
+      if present in file (preserving trained `reading.*` weights across resumes).
+    - `include_reading_heads=True`: always returns 119 keys, zero-initializing `reading.*` when
+      loading a legacy 115-key checkpoint.
+    - `include_reading_heads=False`: always returns 115 keys, ignoring `reading.*` if present.
+    """
     raw = st_load_numpy(str(path))
     ckpt_is_actor = "belief.w_b1_seat" in raw
-    specs = expected_param_specs(cfg)
+    reading_specs = reading_head_param_specs(cfg)
+    has_any_reading = (not cfg.is_priv_qcritic) and any(k in raw for k in reading_specs)
+    if include_reading_heads is None:
+        want_reading = has_any_reading
+    else:
+        want_reading = bool(include_reading_heads) and (not cfg.is_priv_qcritic)
+    specs = expected_param_specs(cfg, include_reading_heads=want_reading)
     missing = [k for k in specs if k not in raw]
     extra = [k for k in raw if k not in specs]
     # Symmetric CUDA parity (v72_model_params.cu:1368-1376):
@@ -409,6 +482,10 @@ def load_safetensors_params(
             missing = [k for k in missing if k not in _OPTIONAL_QBOOST_4SEAT_KEYS]
         else:
             extra = [k for k in extra if k not in _OPTIONAL_QBOOST_4SEAT_KEYS]
+    elif include_reading_heads is True:
+        missing = [k for k in missing if k not in _OPTIONAL_READING_HEAD_KEYS]
+    elif include_reading_heads is False:
+        extra = [k for k in extra if k not in _OPTIONAL_READING_HEAD_KEYS]
     if strict and (missing or extra):
         raise KeyError(
             f"Safetensors key mismatch for {path}: missing={missing[:8]} ({len(missing)}), "
@@ -421,6 +498,10 @@ def load_safetensors_params(
                 cfg.is_priv_qcritic
                 and cfg.enable_qboost_4seat
                 and key in _OPTIONAL_QBOOST_4SEAT_KEYS
+            ) or (
+                (not cfg.is_priv_qcritic)
+                and (include_reading_heads is True)
+                and key in _OPTIONAL_READING_HEAD_KEYS
             ):
                 params[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
             continue
@@ -710,6 +791,9 @@ def load_opt_state_safetensors(
                     and cfg.enable_qboost_4seat
                     and k in _OPTIONAL_QBOOST_4SEAT_KEYS
                 ):
+                    res[k] = v_tmpl
+                    continue
+                if (not cfg.is_priv_qcritic) and (k in _OPTIONAL_READING_HEAD_KEYS):
                     res[k] = v_tmpl
                     continue
                 if allow_missing_ra and (k in slices_cfg):

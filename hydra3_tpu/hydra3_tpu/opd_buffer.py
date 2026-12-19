@@ -1,0 +1,315 @@
+"""Stage S3 Periodic-Refresh Semi-Online Buffer-OPD `.npz` shard watcher & sampler.
+
+Watches a directory populated atomically by `eval_search_tpu.py`'s `OpdShardWriter`
+(`shard_0000.npz`, ...), enforces a per-shard `max_passes` staleness cap, and yields
+static-shape dense override-stratified microbatches (`valid_row_mask` padded when a
+stratum is smaller than `batch_size`) for `opd_buffer_minibatch_loss`.
+"""
+
+from __future__ import annotations
+
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+OPD_SHARD_KEYS: tuple[str, ...] = (
+    "tok_pub_u16",
+    "events_u32",
+    "event_lens",
+    "desc_bk",
+    "legal_counts",
+    "sigma_star",
+    "q_completed",
+    "old_logits",
+    "override_mask",
+    "dq_gain",
+    "gamma_purif",
+    "delta_jensen",
+)
+
+_SHARD_SPECS: dict[str, tuple[tuple[int, ...], np.dtype[Any]]] = {
+    "tok_pub_u16": ((39, 128), np.dtype(np.uint16)),
+    "events_u32": ((72,), np.dtype(np.uint32)),
+    "event_lens": ((), np.dtype(np.int32)),
+    "desc_bk": ((32, 16), np.dtype(np.int8)),
+    "legal_counts": ((), np.dtype(np.int32)),
+    "sigma_star": ((32,), np.dtype(np.float32)),
+    "q_completed": ((32,), np.dtype(np.float32)),
+    "old_logits": ((32,), np.dtype(np.float32)),
+    "override_mask": ((), np.dtype(np.bool_)),
+    "dq_gain": ((), np.dtype(np.float32)),
+    "gamma_purif": ((), np.dtype(np.float32)),
+    "delta_jensen": ((), np.dtype(np.float32)),
+}
+
+
+@dataclass
+class _LoadedShard:
+    name: str
+    path: Path
+    size: int
+    data: dict[str, np.ndarray]
+    ov_idx: np.ndarray
+    non_idx: np.ndarray
+    samples_drawn: int = 0
+
+    @property
+    def passes(self) -> float:
+        return float(self.samples_drawn) / float(max(self.size, 1))
+
+
+def _is_valid_shard_file(path: Path) -> bool:
+    name = path.name
+    if not name.startswith("shard_") or not name.endswith(".npz"):
+        return False
+    if ".tmp" in name:
+        return False
+    return path.is_file()
+
+
+def _load_shard_npz(path: Path) -> _LoadedShard | None:
+    """Atomically load and validate one `OpdShardWriter` `.npz` shard."""
+    try:
+        with np.load(path, allow_pickle=False) as zf:
+            missing = [k for k in OPD_SHARD_KEYS if k not in zf.files]
+            if missing:
+                raise ValueError(f"OPD shard {path} missing required keys: {missing}")
+            data: dict[str, np.ndarray] = {}
+            n_rows: int | None = None
+            for k in OPD_SHARD_KEYS:
+                tail_shape, target_dtype = _SHARD_SPECS[k]
+                arr = np.ascontiguousarray(zf[k], dtype=target_dtype)
+                if arr.ndim != 1 + len(tail_shape) or arr.shape[1:] != tail_shape:
+                    raise ValueError(
+                        f"OPD shard {path} key {k!r} has shape {arr.shape}, "
+                        f"expected (N, *{tail_shape})"
+                    )
+                if n_rows is None:
+                    n_rows = int(arr.shape[0])
+                elif int(arr.shape[0]) != n_rows:
+                    raise ValueError(
+                        f"OPD shard {path} row count mismatch on {k!r}: {arr.shape[0]} != {n_rows}"
+                    )
+                data[k] = arr
+    except (OSError, EOFError, zipfile.BadZipFile):
+        return None
+
+    if n_rows is None or n_rows <= 0:
+        return None
+
+    ov_mask = data["override_mask"]
+    ov_idx = np.flatnonzero(ov_mask).astype(np.int32)
+    non_idx = np.flatnonzero(~ov_mask).astype(np.int32)
+    return _LoadedShard(
+        name=path.name,
+        path=path,
+        size=n_rows,
+        data=data,
+        ov_idx=ov_idx,
+        non_idx=non_idx,
+        samples_drawn=0,
+    )
+
+
+class OpdShardBuffer:
+    """Hot-reloading, staleness-capped, override-stratified `.npz` shard consumer."""
+
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        *,
+        max_passes: float = 5.5,
+        override_frac: float = 0.50,
+        seed: int = 0,
+    ) -> None:
+        if float(max_passes) <= 0.0:
+            raise ValueError(f"max_passes must be > 0, got {max_passes}")
+        if not (0.0 <= float(override_frac) <= 1.0):
+            raise ValueError(f"override_frac must be in [0, 1], got {override_frac}")
+        self.shard_dir = Path(shard_dir)
+        self.max_passes = float(max_passes)
+        self.override_frac = float(override_frac)
+        self.seed = int(seed)
+        self._rng = np.random.default_rng(self.seed)
+        self._shards: list[_LoadedShard] = []
+        self._loaded_names: set[str] = set()
+        self._retired_names: set[str] = set()
+        self._restored_draws: dict[str, int] = {}
+        self.poll()
+
+    def poll(self) -> int:
+        """Scan `shard_dir` for newly materialized `shard_*.npz` files; return count loaded."""
+        self._retire_expired()
+        if not self.shard_dir.is_dir():
+            return 0
+        loaded_now = 0
+        candidates = sorted(p for p in self.shard_dir.iterdir() if _is_valid_shard_file(p))
+        for path in candidates:
+            name = path.name
+            if name in self._loaded_names or name in self._retired_names:
+                continue
+            shard = _load_shard_npz(path)
+            if shard is None:
+                continue
+            prior_draws = self._restored_draws.pop(name, 0)
+            if prior_draws > 0:
+                shard.samples_drawn = int(prior_draws)
+            if shard.passes >= self.max_passes:
+                self._retired_names.add(name)
+                continue
+            self._shards.append(shard)
+            self._loaded_names.add(name)
+            loaded_now += 1
+        return loaded_now
+
+    def _retire_expired(self) -> int:
+        if not self._shards:
+            return 0
+        kept: list[_LoadedShard] = []
+        retired_now = 0
+        for sh in self._shards:
+            if sh.passes >= self.max_passes:
+                self._loaded_names.discard(sh.name)
+                self._retired_names.add(sh.name)
+                retired_now += 1
+            else:
+                kept.append(sh)
+        if retired_now > 0:
+            self._shards = kept
+        return retired_now
+
+    def sample_batch(self, batch_size: int = 512) -> dict[str, np.ndarray] | None:
+        """Sample a dense `[batch_size, ...]` override-stratified microbatch or `None` if empty.
+
+        Draws `round(batch_size * override_frac)` override rows (`override_mask == True`) and
+        `batch_size - n_ov` non-override anchor rows (`override_mask == False`) without
+        replacement across all active shards. When an active stratum has fewer rows than its
+        target quota, pads remaining slots with zeros and sets `valid_row_mask[i] = False` so
+        the consumer maintains a fixed static batch shape with zero XLA recompilation.
+        """
+        bsz = int(batch_size)
+        if bsz <= 0:
+            raise ValueError(f"batch_size must be > 0, got {batch_size}")
+        self.poll()
+        if not self._shards:
+            return None
+
+        ov_counts = np.array([int(sh.ov_idx.size) for sh in self._shards], dtype=np.int64)
+        non_counts = np.array([int(sh.non_idx.size) for sh in self._shards], dtype=np.int64)
+        tot_ov = int(np.sum(ov_counts))
+        tot_non = int(np.sum(non_counts))
+        if (tot_ov + tot_non) <= 0:
+            return None
+
+        n_ov_target = round(float(bsz) * self.override_frac)
+        n_ov_target = min(bsz, max(0, n_ov_target))
+        n_non_target = bsz - n_ov_target
+
+        n_ov = min(n_ov_target, tot_ov)
+        n_non = min(n_non_target, tot_non)
+        n_valid = n_ov + n_non
+        if n_valid <= 0:
+            return None
+
+        ov_sel = self._draw_stratum(ov_counts, n_ov, is_override=True)
+        non_sel = self._draw_stratum(non_counts, n_non, is_override=False)
+
+        pairs_sh = np.concatenate([ov_sel[0], non_sel[0]], axis=0)
+        pairs_row = np.concatenate([ov_sel[1], non_sel[1]], axis=0)
+        if n_valid > 1:
+            perm = self._rng.permutation(n_valid)
+            pairs_sh = pairs_sh[perm]
+            pairs_row = pairs_row[perm]
+
+        batch: dict[str, np.ndarray] = {}
+        for k in OPD_SHARD_KEYS:
+            tail_shape, target_dtype = _SHARD_SPECS[k]
+            batch[k] = np.zeros((bsz, *tail_shape), dtype=target_dtype)
+        valid_row_mask = np.zeros((bsz,), dtype=np.bool_)
+        valid_row_mask[:n_valid] = True
+
+        # Vectorized per-shard gather keeps sampling under ~0.5 ms at B=512.
+        for s_i, sh in enumerate(self._shards):
+            m = pairs_sh == s_i
+            if not bool(np.any(m)):
+                continue
+            dst_pos = np.flatnonzero(m)
+            src_rows = pairs_row[dst_pos]
+            for k in OPD_SHARD_KEYS:
+                batch[k][dst_pos] = sh.data[k][src_rows]
+            sh.samples_drawn += int(dst_pos.size)
+
+        batch["valid_row_mask"] = valid_row_mask
+        self._retire_expired()
+        return batch
+
+    def _draw_stratum(
+        self, counts: np.ndarray, n_draw: int, *, is_override: bool
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if n_draw <= 0:
+            z = np.empty((0,), dtype=np.int32)
+            return z, z
+        total = int(np.sum(counts))
+        flat_picks = self._rng.choice(total, size=n_draw, replace=False)
+        cum = np.cumsum(counts)
+        sh_ids = np.searchsorted(cum, flat_picks, side="right").astype(np.int32)
+        starts = np.zeros_like(cum)
+        if cum.size > 1:
+            starts[1:] = cum[:-1]
+        in_stratum = (flat_picks - starts[sh_ids]).astype(np.int32)
+        row_ids = np.empty((n_draw,), dtype=np.int32)
+        for s_i in np.unique(sh_ids).tolist():
+            si = int(s_i)
+            m = sh_ids == si
+            pool = self._shards[si].ov_idx if is_override else self._shards[si].non_idx
+            row_ids[m] = pool[in_stratum[m]]
+        return sh_ids, row_ids
+
+    def telemetry(self) -> dict[str, float | int]:
+        """Return active shard, root, override, pass-count, and retirement telemetry."""
+        n_active = len(self._shards)
+        total_roots = int(sum(sh.size for sh in self._shards))
+        ov_roots = int(sum(int(sh.ov_idx.size) for sh in self._shards))
+        if total_roots > 0:
+            mean_passes = float(sum(sh.samples_drawn for sh in self._shards)) / float(total_roots)
+        else:
+            mean_passes = 0.0
+        return {
+            "active_shards": n_active,
+            "total_active_roots": total_roots,
+            "override_roots": ov_roots,
+            "mean_passes": mean_passes,
+            "retired_shards": len(self._retired_names),
+        }
+
+    def export_state(self) -> dict[str, Any]:
+        """Serialize pass consumption and retired shard names for preemption-proof resume."""
+        draws = {sh.name: int(sh.samples_drawn) for sh in self._shards}
+        for k, v in self._restored_draws.items():
+            draws.setdefault(k, int(v))
+        return {
+            "retired_names": sorted(self._retired_names),
+            "samples_drawn": draws,
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        """Restore pass consumption and retired shard names from `resume_bundle` JSON."""
+        retired = state.get("retired_names", [])
+        if isinstance(retired, list):
+            for name in retired:
+                if isinstance(name, str):
+                    self._retired_names.add(name)
+        draws = state.get("samples_drawn", {})
+        if isinstance(draws, dict):
+            for name, cnt in draws.items():
+                if isinstance(name, str):
+                    self._restored_draws[name] = max(0, int(cnt))
+        for sh in self._shards:
+            if sh.name in self._retired_names:
+                sh.samples_drawn = max(sh.samples_drawn, int(np.ceil(self.max_passes * sh.size)))
+            elif sh.name in self._restored_draws:
+                sh.samples_drawn = max(sh.samples_drawn, self._restored_draws.pop(sh.name))
+        self._retire_expired()

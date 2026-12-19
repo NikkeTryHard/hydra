@@ -66,6 +66,7 @@ from hydra3_tpu.optim import resolve_opt_mode
 from hydra3_tpu.safetensors_io import (
     compute_canary_logit_hash,
     count_params,
+    ensure_reading_head_params,
     get_git_sha,
     init_model_params,
     load_opt_state_safetensors,
@@ -316,25 +317,83 @@ def _normalize_pfsp_tier(scores: np.ndarray, mass: float, min_slot_weight: float
 
 _DEFAULT_STYLE4: tuple[float, float, float, float] = (0.25, 0.20, 0.02, 0.13)
 _STYLE4_SCALES: tuple[float, float, float, float] = (0.10, 0.08, 0.05, 0.04)
+_STYLE4_VERSION: str = "hero_1p_v2"
+
+
+def _sanitize_style4(
+    vals: list[float] | tuple[float, ...],
+    *,
+    style4_version: str = "",
+) -> list[float]:
+    """Sanitize a 4D style vector into canonical 1-player per-kyoku Hero rates (Algo-BUG-1).
+
+    Canonical units: `[hero_call_rate, hero_riichi_rate, hero_dama_win_share, hero_dealin_per_kyoku]`.
+    Legacy `v1` metadata/resume vectors that mixed per-opp `riichi_rate` (`> 0.55`) or 4-player
+    table `dealin_per_kyoku` (`> 0.30`) are converted/sanitized so anchors and dynamic snapshots
+    always occupy the same unit space.
+    """
+    if len(vals) != 4:
+        return list(_DEFAULT_STYLE4)
+    out = [
+        float(v) if (isinstance(v, (int, float)) and np.isfinite(float(v))) else _DEFAULT_STYLE4[i]
+        for i, v in enumerate(vals)
+    ]
+    if style4_version != _STYLE4_VERSION:
+        # Detect legacy per-opp call/riichi (e.g. [0.125, 0.900, 0.02, 0.511]) vs 1-player rates.
+        if out[1] > 0.55:
+            out[0] = _DEFAULT_STYLE4[0]
+            out[1] = _DEFAULT_STYLE4[1]
+        if out[3] > 0.30:
+            out[3] = out[3] * 0.25
+    return [min(1.0, max(0.0, float(v))) for v in out]
 
 
 def _extract_style4_from_metrics(m: dict[str, Any]) -> list[float]:
-    """Extract 4D style vector `[call, riichi, dama, dealin]` from generation metrics."""
-    return [
-        float(m.get("call_rate", _DEFAULT_STYLE4[0])),
-        float(m.get("riichi_rate", _DEFAULT_STYLE4[1])),
-        float(
-            m.get(
-                "dama_rate",
-                m.get("dama_win_rate", m.get("dama_per_kyoku", _DEFAULT_STYLE4[2])),
-            )
-        ),
-        float(m.get("dealin_per_kyoku", m.get("dealin_rate", _DEFAULT_STYLE4[3]))),
-    ]
+    """Extract unified 1-player per-kyoku Hero 4D style vector from generation metrics (Algo-BUG-1).
+
+    Order: `[hero_call_rate, hero_riichi_rate, hero_dama_win_share, hero_dealin_per_kyoku]`.
+    Never mixes per-opp call/riichi rates or unscaled 4-player table Ron rates.
+    """
+    if "hero_call_rate" in m and np.isfinite(float(m["hero_call_rate"])):
+        h_call = float(m["hero_call_rate"])
+    else:
+        raw_r = float(m.get("riichi_rate", 0.0))
+        h_call = (
+            float(m["call_rate"])
+            if ("call_rate" in m and np.isfinite(float(m["call_rate"])) and raw_r <= 0.55)
+            else _DEFAULT_STYLE4[0]
+        )
+
+    if "hero_riichi_rate" in m and np.isfinite(float(m["hero_riichi_rate"])):
+        h_rii = float(m["hero_riichi_rate"])
+    else:
+        raw_r = float(m.get("riichi_rate", -1.0))
+        h_rii = raw_r if (0.0 <= raw_r <= 0.55 and np.isfinite(raw_r)) else _DEFAULT_STYLE4[1]
+
+    h_dama = _DEFAULT_STYLE4[2]
+    for k_dama in ("hero_dama_win_share", "dama_win_share", "dama_rate", "dama_win_rate"):
+        if k_dama in m and np.isfinite(float(m[k_dama])):
+            h_dama = float(m[k_dama])
+            break
+
+    if "hero_dealin_per_kyoku" in m and np.isfinite(float(m["hero_dealin_per_kyoku"])):
+        h_dealin = float(m["hero_dealin_per_kyoku"])
+    elif "table_ron_per_kyoku" in m and np.isfinite(float(m["table_ron_per_kyoku"])):
+        h_dealin = float(m["table_ron_per_kyoku"]) * 0.25
+    elif "dealin_per_kyoku" in m and np.isfinite(float(m["dealin_per_kyoku"])):
+        raw_dl = float(m["dealin_per_kyoku"])
+        h_dealin = (raw_dl * 0.25) if raw_dl > 0.30 else raw_dl
+    elif "dealin_rate" in m and np.isfinite(float(m["dealin_rate"])):
+        raw_dl = float(m["dealin_rate"])
+        h_dealin = (raw_dl * 0.25) if raw_dl > 0.30 else raw_dl
+    else:
+        h_dealin = _DEFAULT_STYLE4[3]
+
+    return _sanitize_style4([h_call, h_rii, h_dama, h_dealin], style4_version=_STYLE4_VERSION)
 
 
 def _extract_style4_from_metadata(path: str | Path | None) -> list[float]:
-    """Extract 4D style vector `[call, riichi, dama, dealin]` from checkpoint metadata if present."""
+    """Extract & sanitize 1-player Hero 4D style vector from checkpoint metadata (Algo-BUG-1)."""
     if not path:
         return list(_DEFAULT_STYLE4)
     p = Path(path)
@@ -344,20 +403,21 @@ def _extract_style4_from_metadata(path: str | Path | None) -> list[float]:
         meta = load_safetensors_metadata(p)
     except (OSError, ValueError, RuntimeError):
         return list(_DEFAULT_STYLE4)
-    raw_s4 = meta.get("style4", "").strip()
+    s4_ver = str(meta.get("style4_version", "") or "").strip()
+    raw_s4 = str(meta.get("style4", "") or "").strip()
     if raw_s4:
         try:
             parsed = json.loads(raw_s4) if raw_s4.startswith("[") else raw_s4.split(",")
             vals = [float(x) for x in parsed]
             if len(vals) == 4 and all(np.isfinite(vals)):
-                return vals
+                return _sanitize_style4(vals, style4_version=s4_ver)
         except (ValueError, TypeError):
             pass
     keys = (
-        ("call_rate", "style_call"),
-        ("riichi_rate", "style_riichi"),
-        ("dama_rate", "dama_per_kyoku", "style_dama"),
-        ("dealin_per_kyoku", "dealin_rate", "style_dealin"),
+        ("hero_call_rate", "style_call", "call_rate"),
+        ("hero_riichi_rate", "style_riichi", "riichi_rate"),
+        ("hero_dama_win_share", "dama_win_share", "dama_rate", "dama_per_kyoku", "style_dama"),
+        ("hero_dealin_per_kyoku", "style_dealin", "dealin_per_kyoku", "dealin_rate"),
     )
     out = list(_DEFAULT_STYLE4)
     for idx, cands in enumerate(keys):
@@ -368,7 +428,7 @@ def _extract_style4_from_metadata(path: str | Path | None) -> list[float]:
                     if np.isfinite(v):
                         out[idx] = v
                         break
-    return out
+    return _sanitize_style4(out, style4_version=s4_ver)
 
 
 def _select_4d_style_evict_idx(slot_style4: list[list[float]], n_pinned_anchors: int) -> int:
@@ -940,6 +1000,54 @@ def parse_args() -> argparse.Namespace:
         help="Target conditional Dama probability in Tenpai-Dama-vs-Riichi FKL (default 0.25)",
     )
     p.add_argument(
+        "--kl-riichi-dama-one-sided",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Algo-BUG-2: gate kl_riichi_dama on dama_yaku_live_frac >= 0.5 and use one-sided floor",
+    )
+    p.add_argument(
+        "--dr-p-gate-p0",
+        type=float,
+        default=0.0,
+        help="Stage S2 symmetric per-action DR p-gate threshold p0 (e.g. 0.05; 0.0 => off)",
+    )
+    p.add_argument(
+        "--q-beh-commit-floor",
+        type=float,
+        default=0.0,
+        help="Stage S2 decoupled off-policy commitment-gate exploration floor (e.g. 0.025; 0.0 => off)",
+    )
+    p.add_argument(
+        "--privq-tql-attn-ent-beta",
+        type=float,
+        default=0.0,
+        help="Stage S2 TQL PrivQ L2..L5 attention-entropy regularization weight (0.0 => off)",
+    )
+    p.add_argument(
+        "--privq-tql-attn-ent-target",
+        type=float,
+        default=0.45,
+        help="Stage S2 TQL target normalized PrivQ attention entropy H^l / ln(39) (default 0.45)",
+    )
+    p.add_argument(
+        "--privq-tql-batch-size",
+        type=int,
+        default=64,
+        help="Stage S2 TQL sub-batch size sliced from PrivQ minibatch (default 64)",
+    )
+    p.add_argument(
+        "--reading-target-weight",
+        type=float,
+        default=0.0,
+        help="Stage S2 zero-inference-cost Actor ReadingTarget aux head loss weight (0.0 => off)",
+    )
+    p.add_argument(
+        "--pion-s1-guard-beta",
+        type=float,
+        default=0.0,
+        help="Stage S2 mild spectral-norm s_1 guard beta on w_o / w_down under Pion (0.0 => off)",
+    )
+    p.add_argument(
         "--b2-pos-weight",
         type=float,
         default=4.0,
@@ -1381,6 +1489,48 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--opd-max-roots", type=int, default=256)
     p.add_argument("--opd-defensive-anchor-frac", type=float, default=0.15)
     p.add_argument("--bnet-ckpt", default="", help="Optional B-Net v7.3 checkpoint for hybrid_4ply")
+    # Stage S3 Periodic-Refresh Semi-Online Buffer-OPD consumer (0 overhead when --opd-buffer-dir "")
+    p.add_argument(
+        "--opd-buffer-dir",
+        default="",
+        help="Stage S3 directory containing atomic OpdShardWriter shard_*.npz files (empty => off)",
+    )
+    p.add_argument(
+        "--opd-buffer-batch-size",
+        type=int,
+        default=512,
+        help="Stage S3 Buffer-OPD dense microbatch size per generation (default 512)",
+    )
+    p.add_argument(
+        "--opd-buffer-override-frac",
+        type=float,
+        default=0.50,
+        help="Stage S3 Buffer-OPD override stratification fraction (default 0.50)",
+    )
+    p.add_argument(
+        "--opd-buffer-max-passes",
+        type=float,
+        default=5.5,
+        help="Stage S3 Buffer-OPD per-shard pass retirement cap (default 5.5)",
+    )
+    p.add_argument(
+        "--opd-buffer-anchor-weight",
+        type=float,
+        default=0.35,
+        help="Stage S3 Buffer-OPD non-override anchor SRKL/SKL weight (default 0.35)",
+    )
+    p.add_argument(
+        "--opd-buffer-grad-ratio-target",
+        type=float,
+        default=0.35,
+        help="Stage S3 Buffer-OPD target global RMS ||g_opd|| / ||g_pg|| inside [0.25, 0.50]",
+    )
+    p.add_argument(
+        "--opd-buffer-lr-scale",
+        type=float,
+        default=1.0,
+        help="Stage S3 Buffer-OPD actor LR scale multiplier (default 1.0)",
+    )
     p.add_argument("--xprof-dir", default="", help="Optional JAX XProf trace output directory")
     p.add_argument("--xprof-start-gen", type=int, default=22)
     p.add_argument("--xprof-end-gen", type=int, default=24)
@@ -1500,6 +1650,42 @@ def parse_args() -> argparse.Namespace:
         )
     if float(args.opd_loss_scale) < 0.0:
         raise ValueError(f"--opd-loss-scale must be >= 0, got {args.opd_loss_scale}")
+    if float(args.dr_p_gate_p0) < 0.0 or float(args.dr_p_gate_p0) > 1.0:
+        raise ValueError(f"--dr-p-gate-p0 must be in [0, 1], got {args.dr_p_gate_p0}")
+    if float(args.q_beh_commit_floor) < 0.0 or float(args.q_beh_commit_floor) > 0.5:
+        raise ValueError(f"--q-beh-commit-floor must be in [0, 0.5], got {args.q_beh_commit_floor}")
+    if float(args.privq_tql_attn_ent_beta) < 0.0:
+        raise ValueError(
+            f"--privq-tql-attn-ent-beta must be >= 0, got {args.privq_tql_attn_ent_beta}"
+        )
+    if not (0.0 < float(args.privq_tql_attn_ent_target) <= 1.0):
+        raise ValueError(
+            f"--privq-tql-attn-ent-target must be in (0, 1], got {args.privq_tql_attn_ent_target}"
+        )
+    if int(args.privq_tql_batch_size) < 1:
+        raise ValueError(f"--privq-tql-batch-size must be >= 1, got {args.privq_tql_batch_size}")
+    if float(args.reading_target_weight) < 0.0:
+        raise ValueError(f"--reading-target-weight must be >= 0, got {args.reading_target_weight}")
+    if float(args.pion_s1_guard_beta) < 0.0:
+        raise ValueError(f"--pion-s1-guard-beta must be >= 0, got {args.pion_s1_guard_beta}")
+    if int(args.opd_buffer_batch_size) < 1:
+        raise ValueError(f"--opd-buffer-batch-size must be >= 1, got {args.opd_buffer_batch_size}")
+    if not (0.0 <= float(args.opd_buffer_override_frac) <= 1.0):
+        raise ValueError(
+            f"--opd-buffer-override-frac must be in [0, 1], got {args.opd_buffer_override_frac}"
+        )
+    if float(args.opd_buffer_max_passes) <= 0.0:
+        raise ValueError(f"--opd-buffer-max-passes must be > 0, got {args.opd_buffer_max_passes}")
+    if float(args.opd_buffer_anchor_weight) < 0.0:
+        raise ValueError(
+            f"--opd-buffer-anchor-weight must be >= 0, got {args.opd_buffer_anchor_weight}"
+        )
+    if float(args.opd_buffer_grad_ratio_target) <= 0.0:
+        raise ValueError(
+            f"--opd-buffer-grad-ratio-target must be > 0, got {args.opd_buffer_grad_ratio_target}"
+        )
+    if float(args.opd_buffer_lr_scale) < 0.0:
+        raise ValueError(f"--opd-buffer-lr-scale must be >= 0, got {args.opd_buffer_lr_scale}")
     if args.utility_mode != "tenhou" and abs(float(args.lambda_4th) - 8.5) > 1.0e-6:
         raise ValueError(
             f"--lambda-4th={args.lambda_4th} has no effect when "
@@ -1723,15 +1909,44 @@ def _check_alerts(
         and style_guard_active
         and kyoku_ok
         and len(recent5) >= 5
-        and "dealin_per_kyoku" in m
+        and ("hero_dealin_per_kyoku" in m or "table_ron_per_kyoku" in m or "dealin_per_kyoku" in m)
     ):
-        dl_mean = sum(float(x.get("dealin_per_kyoku", 0.4)) for x in recent5) / len(recent5)
-        dl_hi_red = 0.72 if from_scratch else 0.54
-        if dl_mean > dl_hi_red:
-            alerts.append({"level": "RED", "rule": "dealin_spike", "gen": g, "val": dl_mean})
-        elif dl_mean > 0.48:
+        has_hero_dl = "hero_dealin_per_kyoku" in m and all(
+            "hero_dealin_per_kyoku" in x for x in recent5
+        )
+        hdl_mean = (
+            sum(float(x.get("hero_dealin_per_kyoku", 0.13)) for x in recent5) / len(recent5)
+            if has_hero_dl
+            else None
+        )
+        tdl_mean = sum(
+            float(x.get("table_ron_per_kyoku", x.get("dealin_per_kyoku", 0.4))) for x in recent5
+        ) / len(recent5)
+        hdl_hi_red = 0.26 if from_scratch else 0.22
+        tdl_hi_red = 0.72 if from_scratch else 0.64
+        if (hdl_mean is not None and hdl_mean > hdl_hi_red) or (tdl_mean > tdl_hi_red):
             alerts.append(
-                {"level": "YELLOW", "rule": "dealin_drift_warn", "gen": g, "val": dl_mean}
+                {
+                    "level": "RED",
+                    "rule": "dealin_spike",
+                    "gen": g,
+                    "val": hdl_mean
+                    if (hdl_mean is not None and hdl_mean > hdl_hi_red)
+                    else tdl_mean,
+                    **({"hero_dealin_per_kyoku": hdl_mean} if hdl_mean is not None else {}),
+                    "table_ron_per_kyoku": tdl_mean,
+                }
+            )
+        elif (hdl_mean is not None and hdl_mean > 0.18) or (tdl_mean > 0.58):
+            alerts.append(
+                {
+                    "level": "YELLOW",
+                    "rule": "dealin_drift_warn",
+                    "gen": g,
+                    "val": hdl_mean if (hdl_mean is not None and hdl_mean > 0.18) else tdl_mean,
+                    **({"hero_dealin_per_kyoku": hdl_mean} if hdl_mean is not None else {}),
+                    "table_ron_per_kyoku": tdl_mean,
+                }
             )
 
     if g >= 50 and float(m.get("critic/q_act_rk4_ce", 0.0)) > 1.45:
@@ -1797,6 +2012,7 @@ def _build_ckpt_metadata(
     use_muon: bool,
     privq_factorization_a: bool = False,
     canary_hash: str = "",
+    style4: list[float] | tuple[float, ...] | None = None,
 ) -> dict[str, str]:
     meta = {
         "git_sha": git_sha,
@@ -1816,6 +2032,10 @@ def _build_ckpt_metadata(
     }
     if canary_hash:
         meta["canary_logit_hash"] = canary_hash
+    if style4 is not None and len(style4) == 4:
+        clean_s4 = _sanitize_style4(style4, style4_version=_STYLE4_VERSION)
+        meta["style4"] = json.dumps([round(float(v), 6) for v in clean_s4])
+        meta["style4_version"] = _STYLE4_VERSION
     return meta
 
 
@@ -1901,9 +2121,10 @@ def main() -> None:
             resumed_league_slot_games = [float(x) for x in ts_d.get("league_slot_games", [])]
             resumed_league_slot_target_g = [float(x) for x in ts_d.get("league_slot_target_g", [])]
             raw_s4_list = ts_d.get("league_slot_style4", [])
+            resumed_s4_ver = str(ts_d.get("league_slot_style4_version", "") or "").strip()
             if isinstance(raw_s4_list, list):
                 resumed_league_slot_style4 = [
-                    [float(v) for v in row]
+                    _sanitize_style4([float(v) for v in row], style4_version=resumed_s4_ver)
                     for row in raw_s4_list
                     if isinstance(row, (list, tuple)) and len(row) == 4
                 ]
@@ -2045,6 +2266,14 @@ def main() -> None:
         kl_unif_fwd_cat_weights=kl_unif_fwd_cat_w,
         kl_riichi_dama_beta=float(args.kl_riichi_dama_beta),
         p_dama_target=float(args.p_dama_target),
+        kl_riichi_dama_one_sided=bool(args.kl_riichi_dama_one_sided),
+        dr_p_gate_p0=float(args.dr_p_gate_p0),
+        q_beh_commit_floor=float(args.q_beh_commit_floor),
+        privq_tql_attn_ent_beta=float(args.privq_tql_attn_ent_beta),
+        privq_tql_attn_ent_target=float(args.privq_tql_attn_ent_target),
+        privq_tql_batch_size=int(args.privq_tql_batch_size),
+        reading_target_weight=float(args.reading_target_weight),
+        pion_s1_guard_beta=float(args.pion_s1_guard_beta),
         b2_pos_weight=float(args.b2_pos_weight),
         ema_beta=args.ema_beta,
         eval_ema_beta=args.eval_ema_beta,
@@ -2164,6 +2393,13 @@ def main() -> None:
         opd_max_roots=int(args.opd_max_roots),
         opd_defensive_anchor_frac=float(args.opd_defensive_anchor_frac),
         bnet_ckpt=str(args.bnet_ckpt),
+        opd_buffer_dir=str(args.opd_buffer_dir),
+        opd_buffer_batch_size=int(args.opd_buffer_batch_size),
+        opd_buffer_override_frac=float(args.opd_buffer_override_frac),
+        opd_buffer_max_passes=float(args.opd_buffer_max_passes),
+        opd_buffer_anchor_weight=float(args.opd_buffer_anchor_weight),
+        opd_buffer_grad_ratio_target=float(args.opd_buffer_grad_ratio_target),
+        opd_buffer_lr_scale=float(args.opd_buffer_lr_scale),
     )
     resolved_opt = resolve_opt_mode(rl_cfg)
     resolved_u4 = payoff_vector(rl_cfg.utility_mode, rl_cfg.lambda_4th)
@@ -2184,6 +2420,25 @@ def main() -> None:
     if rl_cfg.enable_edm2_ema:
         sig_str = ",".join(f"{s:g}" for s in rl_cfg.edm2_sigmas)
         extra_flags.append(f"edm2_ema=({sig_str})")
+    if rl_cfg.dr_p_gate_p0 > 0.0:
+        extra_flags.append(f"dr_p0={rl_cfg.dr_p_gate_p0:g}")
+    if rl_cfg.q_beh_commit_floor > 0.0:
+        extra_flags.append(f"q_beh={rl_cfg.q_beh_commit_floor:g}")
+    if rl_cfg.kl_riichi_dama_one_sided:
+        extra_flags.append("kl_rd_1s=True")
+    if rl_cfg.privq_tql_attn_ent_beta > 0.0:
+        extra_flags.append(
+            f"tql=({rl_cfg.privq_tql_attn_ent_beta:g},{rl_cfg.privq_tql_attn_ent_target:g})"
+        )
+    if rl_cfg.reading_target_weight > 0.0:
+        extra_flags.append(f"reading_w={rl_cfg.reading_target_weight:g}")
+    if rl_cfg.pion_s1_guard_beta > 0.0:
+        extra_flags.append(f"s1_guard={rl_cfg.pion_s1_guard_beta:g}")
+    if rl_cfg.opd_buffer_dir:
+        extra_flags.append(
+            f"opd_buf=(B={rl_cfg.opd_buffer_batch_size},ov={rl_cfg.opd_buffer_override_frac:g},"
+            f"p={rl_cfg.opd_buffer_max_passes:g})"
+        )
     extra_str = (" " + " ".join(extra_flags)) if extra_flags else ""
     print(
         f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "
@@ -2197,10 +2452,16 @@ def main() -> None:
         flush=True,
     )
 
+    want_reading_heads = bool(rl_cfg.reading_target_weight > 0.0)
     ap = (
-        load_safetensors_params(init_actor_path, actor_cfg, strict=True)
+        load_safetensors_params(
+            init_actor_path,
+            actor_cfg,
+            strict=True,
+            include_reading_heads=True if want_reading_heads else None,
+        )
         if init_actor_path
-        else init_model_params(actor_cfg, seed=args.seed)
+        else init_model_params(actor_cfg, seed=args.seed, include_reading_heads=want_reading_heads)
     )
     qp = (
         load_safetensors_params(init_privq_path, privq_cfg, strict=True)
@@ -2208,7 +2469,12 @@ def main() -> None:
         else init_model_params(privq_cfg, seed=args.seed + 1)
     )
     ap_ema = (
-        load_safetensors_params(init_actor_ema_path, actor_cfg, strict=True)
+        load_safetensors_params(
+            init_actor_ema_path,
+            actor_cfg,
+            strict=True,
+            include_reading_heads=True if want_reading_heads else None,
+        )
         if init_actor_ema_path
         else None
     )
@@ -2218,19 +2484,43 @@ def main() -> None:
         else None
     )
     ap_eval_ema = (
-        load_safetensors_params(init_eval_ema_path, actor_cfg, strict=True)
+        load_safetensors_params(
+            init_eval_ema_path,
+            actor_cfg,
+            strict=True,
+            include_reading_heads=True if want_reading_heads else None,
+        )
         if init_eval_ema_path
         else None
     )
     ap_kl_ref = (
-        load_safetensors_params(init_kl_ref_path, actor_cfg, strict=True)
+        load_safetensors_params(
+            init_kl_ref_path,
+            actor_cfg,
+            strict=True,
+            include_reading_heads=True if want_reading_heads else None,
+        )
         if init_kl_ref_path
         else None
     )
     ap_edm2: dict[str, dict[str, jax.Array]] = {
-        edm2_k: load_safetensors_params(edm2_p, actor_cfg, strict=True)
+        edm2_k: load_safetensors_params(
+            edm2_p,
+            actor_cfg,
+            strict=True,
+            include_reading_heads=True if want_reading_heads else None,
+        )
         for edm2_k, edm2_p in init_edm2_paths.items()
     }
+    if want_reading_heads:
+        ap = ensure_reading_head_params(ap, actor_cfg)
+        if ap_ema is not None:
+            ap_ema = ensure_reading_head_params(ap_ema, actor_cfg)
+        if ap_eval_ema is not None:
+            ap_eval_ema = ensure_reading_head_params(ap_eval_ema, actor_cfg)
+        if ap_kl_ref is not None:
+            ap_kl_ref = ensure_reading_head_params(ap_kl_ref, actor_cfg)
+        ap_edm2 = {k: ensure_reading_head_params(v, actor_cfg) for k, v in ap_edm2.items()}
     pion_warmup_adam = bool(resolved_opt == "pion" and int(rl_cfg.pion_start_gen) > 0)
     a_opt_loaded = (
         load_opt_state_safetensors(
@@ -2455,6 +2745,7 @@ def main() -> None:
         privq_ema=qp_ema,
         actor_opt=a_opt_loaded,
         privq_opt=q_opt_loaded,
+        ensure_reading_heads=want_reading_heads,
     )
     if resumed_rng_key is not None:
         state = state._replace(rng_key=resumed_rng_key)
@@ -2540,6 +2831,10 @@ def main() -> None:
         else:
             pending_save = save_executor.submit(_write_standalone)
 
+    latest_style4: list[float] = (
+        _extract_style4_from_metadata(init_actor_path) if init_actor_path else list(_DEFAULT_STYLE4)
+    )
+
     def _flush_checkpoint_bundle(cur_gen: int, *, synchronous: bool = False) -> None:
         nonlocal pending_save
         if pending_save is not None:
@@ -2582,6 +2877,7 @@ def main() -> None:
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=canary_ema,
+                    style4=latest_style4,
                 ),
             ),
             (
@@ -2615,6 +2911,7 @@ def main() -> None:
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=canary_lat,
+                    style4=latest_style4,
                 ),
             ),
             (
@@ -2651,6 +2948,7 @@ def main() -> None:
                         use_muon=use_muon,
                         privq_factorization_a=bool(args.privq_factorization_a),
                         canary_hash=canary_eval,
+                        style4=latest_style4,
                     ),
                 )
             )
@@ -2671,6 +2969,7 @@ def main() -> None:
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=compute_canary_logit_hash(edm2_p, actor_cfg),
+                    style4=latest_style4,
                 )
                 if edm2_k in edm2_sigma_by_key:
                     edm2_meta["edm2_sigma_rel"] = f"{edm2_sigma_by_key[edm2_k]:.6g}"
@@ -2698,6 +2997,7 @@ def main() -> None:
                         opt_mode=resolved_opt,
                         use_muon=use_muon,
                         privq_factorization_a=bool(args.privq_factorization_a),
+                        style4=latest_style4,
                     ),
                 )
             )
@@ -2738,6 +3038,7 @@ def main() -> None:
             "league_slot_games": [float(x) for x in league_slot_games],
             "league_slot_target_g": [float(x) for x in league_slot_target_g],
             "league_slot_style4": [[float(v) for v in row] for row in league_slot_style4],
+            "league_slot_style4_version": _STYLE4_VERSION,
             "trainer_state": trainer.export_trainer_state(),
             "ts": time.time(),
         }
@@ -2866,6 +3167,8 @@ def main() -> None:
             m["total_decisions"] = float(total_decs)
             m["wall_s"] = time.perf_counter() - t_run0
             m["league_pool_size"] = float(len(league_pool))
+            if float(m.get("hero_kyokus_done", m.get("kyokus_done", 0.0))) > 0.0:
+                latest_style4 = _extract_style4_from_metrics(m)
             if league_pool:
                 gen_total_opp_games = float(
                     sum(
@@ -2916,15 +3219,24 @@ def main() -> None:
                 if rl_cfg.aivat_in_rl
                 else ""
             )
+            opd_buf_log = (
+                f" opd_buf(l={m.get('opd_buf_loss', 0.0):.3f} r={m.get('opd_buf_grad_ratio', 0.0):.2f} "
+                f"kl={m.get('opd_buf_kl_drift', 0.0):.3f} ov={m.get('opd_buf_ov_retention', 0.0):.2f} "
+                f"n={int(m.get('opd_buf_active_roots', 0.0))})"
+                if rl_cfg.opd_buffer_dir
+                else ""
+            )
             print(
                 f"[gen {gen:4d}/{args.gens}] {m['decisions_per_sec']:7,.0f} dec/s | "
                 f"gen={m['gen_s']:.2f}s (r={m['rollout_s']:.2f} sw={m['sweep_gae_s']:.2f} "
                 f"fk={m['fork_s']:.2f} a={m['actor_upd_s']:.2f} c={m['critic_upd_s']:.2f}) | "
                 f"ent={m.get('actor/entropy', 0.0):.3f} b1={m.get('actor/loss_b1', 0.0):.3f} "
                 f"q_ce={m.get('critic/q_act_rk4_ce', 0.0):.3f} ev={m.get('critic_ev', 0.0):.3f} "
-                f"tv_ce={m.get('tv_unif/tv_q_rk4_ce', 0.0):.3f} dealin={m.get('dealin_per_kyoku', 0.0):.3f} "
+                f"tv_ce={m.get('tv_unif/tv_q_rk4_ce', 0.0):.3f} "
+                f"hdl={m.get('hero_dealin_per_kyoku', 0.0):.3f} "
+                f"tron={m.get('table_ron_per_kyoku', m.get('dealin_per_kyoku', 0.0)):.3f} "
                 f"gn={m['actor_grad_norm']:.2f}/{m['critic_grad_norm']:.2f} "
-                f"nf={int(m['nonfinite'])} al={len(alerts)}{vr2_log}",
+                f"nf={int(m['nonfinite'])} al={len(alerts)}{vr2_log}{opd_buf_log}",
                 flush=True,
             )
 
@@ -2956,8 +3268,8 @@ def main() -> None:
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=compute_canary_logit_hash(snap_actor, actor_cfg),
+                    style4=snap_style4,
                 )
-                snap_meta["style4"] = json.dumps(snap_style4)
                 save_safetensors_numpy(snap_path, snap_np, metadata=snap_meta)
                 league_pool.append(jax.device_put(jax.tree.map(jnp.copy, snap_actor), dev))
                 try:
@@ -3039,6 +3351,7 @@ def main() -> None:
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=compute_canary_logit_hash(eval_actor_p, actor_cfg),
+                    style4=latest_style4,
                 )
                 eval_meta_q = _build_ckpt_metadata(
                     git_sha=git_sha,
@@ -3117,6 +3430,7 @@ def main() -> None:
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=compute_canary_logit_hash(soup_actor_p, actor_cfg),
+                    style4=latest_style4,
                 )
                 _submit_async_save(
                     [(out_dir / f"actor.latest.{tag}.safetensors", a_soup_np, soup_meta_a)]
