@@ -68,6 +68,7 @@ using hydra3::tpu_host::SampleWorldsBatchResult;
 using hydra3::tpu_host::SearchSlotBank;
 using hydra3::tpu_host::SliceU32;
 using hydra3::tpu_host::Stage2WaveInput;
+using hydra3::tpu_host::Stage2WaveRaggedInput;
 using hydra3::tpu_host::WorldsPrivAndDealInResult;
 
 namespace {
@@ -1192,6 +1193,8 @@ inline nb::dict search_slot_views_to_dict(SearchSlotBank& bk) {
     d["cand_action_id_bk"] = view_nd(bk.cand_action_id_bk, {bu, 32U});
     d["root_seat"] = view_nd(bk.root_seat, {bu});
     d["actor_seat"] = view_nd(bk.actor_seat, {bu});
+    d["max_ply"] = view_nd(bk.max_ply, {bu});
+    d["ply_done"] = view_nd(bk.ply_done, {bu});
     d["active"] = view_nd(bk.active, {bu});
     d["latched"] = view_nd(bk.latched, {bu});
     d["latched_term"] = view_nd(bk.latched_term, {bu});
@@ -2711,6 +2714,124 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("active_bucket") = 0
         )
         .def(
+            "load_stage2_wave_ragged",
+            [](BeliefSearchPool& self,
+               int slot,
+               const nb::object& state_bytes_list,
+               nb::ndarray<
+                   const std::uint8_t,
+                   nb::shape<-1, -1, 4, 37>,
+                   nb::c_contig,
+                   nb::device::cpu> worlds,
+               const nb::object& pair_root_idx,
+               const nb::object& pair_cand_actions,
+               const nb::object& world_valid,
+               const nb::object& pair_max_ply,
+               const nb::object& src_kw,
+               const nb::object& copy_idx,
+               std::uint64_t wave_seed,
+               const nb::object& payoff,
+               int active_bucket) {
+                const std::vector<mahcu::State> roots = parse_state_bytes_list(
+                    state_bytes_list,
+                    "BeliefSearchPool::load_stage2_wave_ragged"
+                );
+                const int G = static_cast<int>(roots.size());
+                const int K = static_cast<int>(worlds.shape(1));
+                if (static_cast<int>(worlds.shape(0)) != G) {
+                    throw std::invalid_argument(
+                        "load_stage2_wave_ragged: G mismatch between state_bytes_list and worlds"
+                    );
+                }
+                if (pair_root_idx.is_none() || pair_cand_actions.is_none()) {
+                    throw std::invalid_argument(
+                        "load_stage2_wave_ragged: pair_root_idx and pair_cand_actions must not be "
+                        "None"
+                    );
+                }
+                OptionalInt32Arg root_idx_arg, cand_act_arg, max_ply_arg;
+                root_idx_arg.parse(pair_root_idx, "pair_root_idx");
+                cand_act_arg.parse(pair_cand_actions, "pair_cand_actions");
+                const int n_pairs = root_idx_arg.len;
+                if (cand_act_arg.len != n_pairs) {
+                    throw std::invalid_argument(
+                        "load_stage2_wave_ragged: length mismatch between pair_root_idx and "
+                        "pair_cand_actions"
+                    );
+                }
+                nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> wv_hold;
+                const std::uint8_t* wv_ptr = parse_opt_u8_flat(
+                    world_valid,
+                    static_cast<std::size_t>(G) * static_cast<std::size_t>(K),
+                    "world_valid",
+                    wv_hold
+                );
+                const std::int32_t* mp_ptr = nullptr;
+                if (!pair_max_ply.is_none()) {
+                    max_ply_arg.parse(pair_max_ply, "pair_max_ply");
+                    if (max_ply_arg.len != n_pairs) {
+                        throw std::invalid_argument(
+                            "load_stage2_wave_ragged: pair_max_ply length must equal n_pairs"
+                        );
+                    }
+                    mp_ptr = max_ply_arg.ptr;
+                }
+                nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu> sk_hold, ci_hold;
+                const std::int32_t* sk_ptr = nullptr;
+                const std::int32_t* ci_ptr = nullptr;
+                if (!src_kw.is_none()) {
+                    sk_hold =
+                        nb::cast<nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu>>(
+                            src_kw
+                        );
+                    if (static_cast<int>(sk_hold.size()) != G * K) {
+                        throw std::invalid_argument("src_kw must have G*K elements");
+                    }
+                    sk_ptr = sk_hold.data();
+                }
+                if (!copy_idx.is_none()) {
+                    ci_hold =
+                        nb::cast<nb::ndarray<const std::int32_t, nb::c_contig, nb::device::cpu>>(
+                            copy_idx
+                        );
+                    if (static_cast<int>(ci_hold.size()) != G * K) {
+                        throw std::invalid_argument("copy_idx must have G*K elements");
+                    }
+                    ci_ptr = ci_hold.data();
+                }
+                float pf[4];
+                parse_payoff4(payoff, pf);
+                Stage2WaveRaggedInput in{};
+                in.root_states = roots.data();
+                in.G = G;
+                in.K = K;
+                in.n_pairs = n_pairs;
+                in.worlds_g_k_4x37 = worlds.data();
+                in.pair_root_idx = root_idx_arg.ptr;
+                in.pair_cand_actions = cand_act_arg.ptr;
+                in.world_valid_g_k = wv_ptr;
+                in.pair_max_ply = mp_ptr;
+                in.src_kw_g_k = sk_ptr;
+                in.copy_idx_g_k = ci_ptr;
+                in.wave_seed = wave_seed;
+                in.payoff = pf;
+                nb::gil_scoped_release release;
+                return self.load_stage2_wave_ragged(slot, in, active_bucket);
+            },
+            nb::arg("slot"),
+            nb::arg("state_bytes_list"),
+            nb::arg("worlds"),
+            nb::arg("pair_root_idx"),
+            nb::arg("pair_cand_actions"),
+            nb::arg("world_valid") = nb::none(),
+            nb::arg("pair_max_ply") = nb::none(),
+            nb::arg("src_kw") = nb::none(),
+            nb::arg("copy_idx") = nb::none(),
+            nb::arg("wave_seed") = 1ULL,
+            nb::arg("payoff") = nb::none(),
+            nb::arg("active_bucket") = 0
+        )
+        .def(
             "load_stage2_wave_from_pool",
             [](BeliefSearchPool& self,
                int slot,
@@ -2833,6 +2954,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("skip_hero_turn") = false
         )
         .def("count_nonhero_active", &BeliefSearchPool::count_nonhero_active, nb::arg("slot"))
+        .def("count_steppable_active", &BeliefSearchPool::count_steppable_active, nb::arg("slot"))
         .def(
             "eval_open_leaves_vgrp",
             [](BeliefSearchPool& self, int slot, const nb::object& payoff) {

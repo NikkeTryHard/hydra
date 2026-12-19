@@ -6,19 +6,20 @@
 //   - Cross-kyoku CRN fork cloning (Commit-E P0.1: identical pair_seed_base per pair).
 //   - 2-cohort ping-pong slabs (page-aligned, compact 8,909 B/game Arch-1B layout,
 //     static max_TC = 16 * B_cohort with zero silent truncation).
-//   - Dynamic chunk=8 work-stealing across persistent C++20 std::barrier workers.
+//   - Dynamic work-stealing across persistent adaptive spin-then-park atomic generation workers.
 
 #include <algorithm>
 #include <atomic>
-#include <barrier>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2030,19 +2031,16 @@ struct CohortBuffers {
 
 class WorkPool {
 public:
-    explicit WorkPool(int n_threads) : n_(std::max(1, n_threads)), start_b_(n_), done_b_(n_) {
+    explicit WorkPool(int n_threads)
+        : n_(std::max(1, n_threads)),
+          slots_(
+              n_ > 1 ? std::make_unique<WorkerSlot[]>(static_cast<std::size_t>(n_ - 1)) : nullptr
+          ) {
         if (n_ > 1) {
             workers_.reserve(static_cast<std::size_t>(n_ - 1));
-            for (int t = 1; t < n_; ++t) {
-                workers_.emplace_back([this] {
-                    while (true) {
-                        start_b_.arrive_and_wait();
-                        if (stop_.load(std::memory_order_acquire)) {
-                            break;
-                        }
-                        run_loop();
-                        done_b_.arrive_and_wait();
-                    }
+            for (int w = 0; w < n_ - 1; ++w) {
+                workers_.emplace_back([this, w] {
+                    worker_main(w);
                 });
             }
         }
@@ -2051,9 +2049,18 @@ public:
     ~WorkPool() {
         if (n_ > 1) {
             stop_.store(true, std::memory_order_release);
-            start_b_.arrive_and_wait();
+            const std::uint64_t gen = job_gen_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+            for (int w = 0; w < n_ - 1; ++w) {
+                WorkerSlot& slot = slots_[static_cast<std::size_t>(w)];
+                slot.wake_gen.store(gen, std::memory_order_seq_cst);
+                if (slot.parked.load(std::memory_order_seq_cst)) {
+                    slot.wake_gen.notify_one();
+                }
+            }
             for (auto& w : workers_) {
-                w.join();
+                if (w.joinable()) {
+                    w.join();
+                }
             }
         }
     }
@@ -2061,7 +2068,8 @@ public:
     WorkPool(const WorkPool&) = delete;
     WorkPool& operator=(const WorkPool&) = delete;
 
-    void parallel_for_dynamic(int total, int chunk, const std::function<void(int, int)>& fn) {
+    template <typename Fn>
+    void parallel_for_dynamic(int total, int chunk, const Fn& fn) {
         struct BusyGuard {
             std::atomic<bool>& flag;
 
@@ -2088,17 +2096,62 @@ public:
         };
 
         const BusyGuard busy_guard(busy_);
-        if (n_ <= 1 || total <= chunk) {
+        if (total <= 0) {
+            return;
+        }
+        const int eff_chunk = std::max(1, chunk);
+        const int max_workers = n_ - 1;
+        const std::int64_t n_chunks =
+            (static_cast<std::int64_t>(total) + static_cast<std::int64_t>(eff_chunk) - 1) /
+            static_cast<std::int64_t>(eff_chunk);
+        const int want_workers =
+            static_cast<int>(std::clamp<std::int64_t>(n_chunks - 1, 0, max_workers));
+        if (want_workers == 0) {
             fn(0, total);
             return;
         }
-        fn_ = &fn;
+
+        job_ctx_ = static_cast<const void*>(&fn);
+        job_trampoline_ = [](const void* ctx, int lo, int hi) {
+            (*static_cast<const Fn*>(ctx))(lo, hi);
+        };
         total_ = total;
-        chunk_ = std::max(1, chunk);
+        chunk_ = eff_chunk;
+        first_exc_ = nullptr;
         next_.store(0, std::memory_order_relaxed);
-        start_b_.arrive_and_wait();
+        active_workers_.store(want_workers, std::memory_order_relaxed);
+        done_count_.store(0, std::memory_order_relaxed);
+
+        const std::uint64_t gen = job_gen_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        for (int w = 0; w < want_workers; ++w) {
+            WorkerSlot& slot = slots_[static_cast<std::size_t>(w)];
+            slot.wake_gen.store(gen, std::memory_order_seq_cst);
+            if (slot.parked.load(std::memory_order_seq_cst)) {
+                slot.wake_gen.notify_one();
+            }
+        }
+
         run_loop();
-        done_b_.arrive_and_wait();
+
+        int done = done_count_.load(std::memory_order_acquire);
+        if (done < want_workers) {
+            for (int spin = 0; spin < kMainSpinPauseIters && done < want_workers; ++spin) {
+                cpu_pause();
+                done = done_count_.load(std::memory_order_acquire);
+            }
+            if (done < want_workers) {
+                main_parked_.store(true, std::memory_order_seq_cst);
+                while ((done = done_count_.load(std::memory_order_seq_cst)) < want_workers) {
+                    done_count_.wait(done, std::memory_order_acquire);
+                }
+                main_parked_.store(false, std::memory_order_relaxed);
+            }
+        }
+        if (first_exc_) {
+            std::exception_ptr ex = first_exc_;
+            first_exc_ = nullptr;
+            std::rethrow_exception(ex);
+        }
     }
 
     [[nodiscard]] int num_threads() const noexcept {
@@ -2106,27 +2159,100 @@ public:
     }
 
 private:
-    void run_loop() {
+    struct alignas(64) WorkerSlot {
+        std::atomic<std::uint64_t> wake_gen{0ULL};
+        std::atomic<bool> parked{false};
+    };
+
+    static constexpr int kWorkerSpinPauseIters = 8000;
+    static constexpr int kWorkerSpinYieldIters = 16;
+    static constexpr int kMainSpinPauseIters = 4096;
+
+    static void cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+        __asm__ __volatile__("yield" ::: "memory");
+#else
+        std::this_thread::yield();
+#endif
+    }
+
+    void worker_main(int w) {
+        WorkerSlot& slot = slots_[static_cast<std::size_t>(w)];
+        std::uint64_t seen_gen = 0ULL;
         while (true) {
-            const int lo = next_.fetch_add(chunk_, std::memory_order_relaxed);
-            if (lo >= total_) {
+            std::uint64_t cur = slot.wake_gen.load(std::memory_order_acquire);
+            if (cur == seen_gen) {
+                for (int spin = 0; spin < kWorkerSpinPauseIters && cur == seen_gen; ++spin) {
+                    cpu_pause();
+                    cur = slot.wake_gen.load(std::memory_order_acquire);
+                }
+                for (int y = 0; y < kWorkerSpinYieldIters && cur == seen_gen; ++y) {
+                    std::this_thread::yield();
+                    cur = slot.wake_gen.load(std::memory_order_acquire);
+                }
+                if (cur == seen_gen) {
+                    slot.parked.store(true, std::memory_order_seq_cst);
+                    while ((cur = slot.wake_gen.load(std::memory_order_seq_cst)) == seen_gen) {
+                        slot.wake_gen.wait(seen_gen, std::memory_order_acquire);
+                    }
+                    slot.parked.store(false, std::memory_order_relaxed);
+                }
+            }
+            seen_gen = cur;
+            if (stop_.load(std::memory_order_acquire)) {
                 break;
             }
-            const int hi = std::min(lo + chunk_, total_);
-            (*fn_)(lo, hi);
+            const int target = active_workers_.load(std::memory_order_relaxed);
+            run_loop();
+            if (done_count_.fetch_add(1, std::memory_order_seq_cst) + 1 == target) {
+                if (main_parked_.load(std::memory_order_seq_cst)) {
+                    done_count_.notify_one();
+                }
+            }
+        }
+    }
+
+    void run_loop() noexcept {
+        const int tot = total_;
+        const int ch = chunk_;
+        const void* ctx = job_ctx_;
+        auto tramp = job_trampoline_;
+        try {
+            while (true) {
+                const int lo = next_.fetch_add(ch, std::memory_order_relaxed);
+                if (lo >= tot) {
+                    break;
+                }
+                const int hi = std::min(lo + ch, tot);
+                tramp(ctx, lo, hi);
+            }
+        } catch (...) {
+            next_.store(tot, std::memory_order_relaxed);
+            const std::lock_guard<std::mutex> lock(exc_mu_);
+            if (!first_exc_) {
+                first_exc_ = std::current_exception();
+            }
         }
     }
 
     int n_ = 1;
-    std::barrier<> start_b_;
-    std::barrier<> done_b_;
+    std::unique_ptr<WorkerSlot[]> slots_;
     std::vector<std::thread> workers_;
+    alignas(64) std::atomic<std::uint64_t> job_gen_{0ULL};
+    alignas(64) std::atomic<int> active_workers_{0};
+    alignas(64) std::atomic<int> done_count_{0};
+    alignas(64) std::atomic<bool> main_parked_{false};
+    alignas(64) std::atomic<int> next_{0};
     std::atomic<bool> stop_{false};
     std::atomic<bool> busy_{false};
-    std::atomic<int> next_{0};
+    std::mutex exc_mu_;
+    std::exception_ptr first_exc_{};
     int total_ = 0;
     int chunk_ = 8;
-    const std::function<void(int, int)>* fn_ = nullptr;
+    const void* job_ctx_ = nullptr;
+    void (*job_trampoline_)(const void*, int, int) = nullptr;
 };
 
 class MahCuTpuPool {

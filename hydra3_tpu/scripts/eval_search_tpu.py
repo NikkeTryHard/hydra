@@ -1074,6 +1074,81 @@ def _pick_s2_bucket(n_lanes: int, buckets: tuple[int, ...]) -> int:
     return buckets[-1]
 
 
+def _pick_infonce_g_bucket(n_roots: int) -> int:
+    """Pick smallest static InfoNCE root bucket in `_INFONCE_G_BUCKETS = (16, 32, 64, 128)`."""
+    return _pick_s2_bucket(max(1, int(n_roots)), _INFONCE_G_BUCKETS)
+
+
+def _plan_s2_ragged_waves(
+    pair_g_global: np.ndarray,
+    pair_cand_slots: np.ndarray,
+    pair_max_ply: np.ndarray,
+    pair_style_id: np.ndarray,
+    k_worlds: int,
+    s2_cap: int,
+    buckets: tuple[int, ...],
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, int, int]]:
+    """Plan balanced ragged `(pair_g, pair_cand_slots, pair_max_ply, bucket, style_id)` waves.
+
+    Groups ONLY by `style_id` (and keeps zero-depth pairs isolated from positive-depth pairs
+    since C++ `max_ply == 0` means unlimited), NEVER splitting by candidate count `m_g` or mixed
+    positive rollout depths. Balances a lone large wave into 2 ping-pong waves when splitting
+    does not increase total padded lanes.
+    """
+    n_tot = int(pair_g_global.size)
+    if n_tot <= 0:
+        return []
+    kw = max(1, int(k_worlds))
+    max_pairs = max(1, int(s2_cap) // kw)
+    planned: list[tuple[np.ndarray, np.ndarray, np.ndarray, int, int]] = []
+    distinct_styles = sorted({int(x) for x in pair_style_id.tolist()})
+    for s_id in distinct_styles:
+        s_mask = pair_style_id == s_id
+        zero_m = s_mask & (pair_max_ply <= 0)
+        pos_m = s_mask & (pair_max_ply > 0)
+        sub_masks = (pos_m, zero_m) if (bool(np.any(pos_m)) and bool(np.any(zero_m))) else (s_mask,)
+        for sm in sub_masks:
+            idx = np.flatnonzero(sm)
+            n_p = int(idx.size)
+            if n_p == 0:
+                continue
+            # Cluster shorter-depth pairs first so multi-chunk waves avoid dragging deep tails.
+            order = np.argsort(pair_max_ply[idx], kind="stable")
+            idx = idx[order]
+            n_chunks = (n_p + max_pairs - 1) // max_pairs
+            base_sz, rem = divmod(n_p, n_chunks)
+            off = 0
+            for c_i in range(n_chunks):
+                sz = base_sz + (1 if c_i < rem else 0)
+                sub = idx[off : off + sz]
+                off += sz
+                b_w = _pick_s2_bucket(sz * kw, buckets)
+                planned.append(
+                    (
+                        pair_g_global[sub],
+                        pair_cand_slots[sub],
+                        pair_max_ply[sub],
+                        b_w,
+                        int(s_id),
+                    )
+                )
+    if len(planned) == 1:
+        pg, pcs, pmp, b_single, s_id = planned[0]
+        n_p = int(pg.size)
+        if n_p >= 2 and int(s2_cap) >= 512:
+            mid = (n_p + 1) // 2
+            b_hi = _pick_s2_bucket(mid * kw, buckets)
+            b_lo = _pick_s2_bucket((n_p - mid) * kw, buckets)
+            if b_hi >= 256 and (b_hi + b_lo) <= b_single:
+                planned = [
+                    (pg[:mid], pcs[:mid], pmp[:mid], b_hi, s_id),
+                    (pg[mid:], pcs[mid:], pmp[mid:], b_lo, s_id),
+                ]
+    elif len(planned) > 2:
+        planned.sort(key=lambda w: -int(w[3]))
+    return planned
+
+
 def _plan_s2_subwaves(
     g_cnt: int,
     lanes_per_root: int,
@@ -3234,6 +3309,8 @@ class DesignCSearchCoordinator:
         search_pool = self.search_pool
         assert search_pool is not None
 
+        has_bnet_sp_all = getattr(search_pool, "bnet_sample_fn", None) is not None
+        has_infonce_sp_all = getattr(search_pool, "infonce_score_fn", None) is not None
         if skip_s1:
             # PathB-P0-2: Completely bypass Stage-1 PrivQ and tier1_resolved filtering.
             # Sample Stage-2 worlds directly with encode_priv_extra=False and escalate all hard turns.
@@ -3245,8 +3322,8 @@ class DesignCSearchCoordinator:
                     k_sample_skip, float(self.cfg.opd_defensive_anchor_frac)
                 )
             )
-            has_bnet_sp = getattr(search_pool, "bnet_sample_fn", None) is not None
-            has_infonce_sp = getattr(search_pool, "infonce_score_fn", None) is not None
+            has_bnet_sp = has_bnet_sp_all
+            has_infonce_sp = has_infonce_sp_all
             chunk_sz_skip = (
                 g_wave
                 if has_bnet_sp
@@ -3260,6 +3337,15 @@ class DesignCSearchCoordinator:
                     w_ids_sub = np.concatenate(
                         [g_sub, np.repeat(g_sub[-1:], g_wave - nr_sub)]
                     ).astype(np.int32)
+                elif has_infonce_sp and (not has_bnet_sp):
+                    b_ic = _pick_infonce_g_bucket(nr_sub)
+                    w_ids_sub = (
+                        np.concatenate([g_sub, np.repeat(g_sub[-1:], b_ic - nr_sub)]).astype(
+                            np.int32
+                        )
+                        if nr_sub < b_ic
+                        else g_sub.astype(np.int32)
+                    )
                 else:
                     w_ids_sub = g_sub.astype(np.int32)
                 self._s1_wave_seq += 1
@@ -3394,7 +3480,23 @@ class DesignCSearchCoordinator:
             if enc_on_dev:
                 assert enc_all is not None
                 dev_sh = self.sharding if self.sharding is not None else enc_all.sharding
-                (w_ids_d,) = _device_put_tuple((w_ids_i,), dev_sh)
+                if (
+                    has_infonce_sp_all
+                    and (not has_bnet_sp_all)
+                    and (not b2w_l_on_dev)
+                    and n_real_i <= _INFONCE_G_BUCKETS[-1]
+                ):
+                    b_ic_i = _pick_infonce_g_bucket(n_real_i)
+                    w_ids_enc_i = (
+                        np.concatenate(
+                            [chunk_i, np.repeat(chunk_i[-1:], b_ic_i - n_real_i)]
+                        ).astype(np.int32)
+                        if n_real_i < b_ic_i
+                        else chunk_i.astype(np.int32)
+                    )
+                else:
+                    w_ids_enc_i = w_ids_i
+                (w_ids_d,) = _device_put_tuple((w_ids_enc_i,), dev_sh)
                 if b2w_l_on_dev:
                     enc_w, b2w_l_w = gather_enc_b2w_jit(enc_all, b2w_logits_all, w_ids_d)
                 else:
@@ -4633,9 +4735,20 @@ class NativeBeliefSearchAdapter:
             self._is_cpu_platform = bool(is_cpu_platform)
         self._load_wave_supports_active_bucket: bool | None = None
         self._step_wave_supports_skip_hero: bool | None = None
+        self._zeros_ban_dev: dict[int, Any] = {}
         self.active_cohort: int = 0
         self._call_seq: int = 0
         self._last_worlds: dict[int, tuple[bytes, np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def _get_zeros_ban_dev(self, bucket: int) -> Any:
+        """Return pre-allocated device-resident all-False `ban_rii` mask of length `bucket`."""
+        arr = self._zeros_ban_dev.get(bucket)
+        if arr is None:
+            import jax
+
+            arr = jax.device_put(np.zeros((bucket,), dtype=np.bool_), self.sharding)
+            self._zeros_ban_dev[bucket] = arr
+        return arr
 
     def _score_worlds_infonce(
         self, enc_dev: Any, worlds_prop: np.ndarray, n_real: int
@@ -4654,19 +4767,22 @@ class NativeBeliefSearchAdapter:
         for off in range(0, n_real, max_b):
             end = min(n_real, off + max_b)
             m_n = end - off
-            b_ic = _pick_s2_bucket(m_n, _INFONCE_G_BUCKETS)
+            b_ic = _pick_infonce_g_bucket(m_n)
             w_sub = np.ascontiguousarray(worlds_prop[off:end], dtype=np.uint8)
             w_pad = _pad_to_gwave(w_sub, b_ic)
             if enc_is_dev:
-                e_sub = enc_dev[off:end]
-                if m_n < b_ic:
-                    import jax.numpy as jnp
-
-                    e_pad = jnp.concatenate(
-                        [e_sub, jnp.repeat(e_sub[:1], b_ic - m_n, axis=0)], axis=0
-                    )
+                if off == 0 and end == n_real and int(enc_dev.shape[0]) == b_ic:
+                    e_pad = enc_dev
                 else:
-                    e_pad = e_sub
+                    e_sub = enc_dev[off:end]
+                    if m_n < b_ic:
+                        import jax.numpy as jnp
+
+                        e_pad = jnp.concatenate(
+                            [e_sub, jnp.repeat(e_sub[:1], b_ic - m_n, axis=0)], axis=0
+                        )
+                    else:
+                        e_pad = e_sub
                 (w_d,) = _device_put_tuple((w_pad,), self.sharding)
                 sc_d = self.infonce_score_fn(self.infonce_params, e_pad, w_d)
             else:
@@ -5330,8 +5446,9 @@ class NativeBeliefSearchAdapter:
                 )
                 dama_slot_mask = has_rii_r[:, None] & is_non_rii_disc & matches_rii_f
 
-        # H6 + S2 + PathB-P0-3: Group roots by exact `(m_g, is_deep, style_id)` so deep roots
-        # never drag normal roots, zero -1 dead lanes occur, and root-mode styles stay 100% H1 zero-copy.
+        # H6 + S2 + PathB-P0-3 + SOL-Fix #2: When BeliefSearchPool exposes load_stage2_wave_ragged,
+        # pack ragged (root, cand_action, max_ply) pairs grouped ONLY by style_id (never splitting
+        # by m_g or mixed positive depths); fall back cleanly to rectangular waves for legacy mocks.
         self._call_seq += 1
         base_s = (self.seed ^ (self._call_seq * 0x517CC1B727220A95)) & ((1 << 64) - 1)
         m_per_root = np.sum(sl_m, axis=-1).astype(np.int32)
@@ -5348,35 +5465,80 @@ class NativeBeliefSearchAdapter:
             if use_root_styles
             else np.zeros((g_cnt,), dtype=np.int32)
         )
-
-        planned: list[tuple[np.ndarray, int, int, int]] = []
         use_deep_split = (
             deep_mask is not None and int(deep_mask.shape[0]) == g_cnt and oo_depth != rollout_depth
         )
-        for m_g in distinct_m:
-            grp_idx = np.flatnonzero(m_per_root == m_g).astype(np.int32)
-            if use_deep_split:
-                assert deep_mask is not None
-                is_d = deep_mask[grp_idx]
-                sub_groups: tuple[np.ndarray, ...] = (grp_idx[~is_d], grp_idx[is_d])
-            else:
-                sub_groups = (grp_idx,)
-            for sg_idx in sub_groups:
-                if sg_idx.size == 0:
+        has_ragged_load = hasattr(self.sp, "load_stage2_wave_ragged")
+        count_steppable_fn = getattr(self.sp, "count_steppable_active", None)
+        count_nonhero_fn = getattr(self.sp, "count_nonhero_active", None)
+
+        pending_rect: deque[tuple[np.ndarray, int, int, int]] = deque()
+        pending_ragged: deque[tuple[np.ndarray, np.ndarray, np.ndarray, int, int]] = deque()
+        if has_ragged_load:
+            p_g_l: list[int] = []
+            p_cs_l: list[int] = []
+            p_mp_l: list[int] = []
+            p_st_l: list[int] = []
+            for gi in range(g_cnt):
+                picks = np.flatnonzero(sl_m[gi])
+                if picks.size == 0:
                     continue
-                style_iter = range(n_all_styles) if use_root_styles else (0,)
-                for s_id in style_iter:
-                    st_idx = sg_idx[root_style_ids[sg_idx] == s_id] if use_root_styles else sg_idx
-                    if st_idx.size == 0:
-                        continue
-                    grp_waves = _plan_s2_subwaves(
-                        int(st_idx.size), k_worlds * m_g, self.s2_cap, self.s2_buckets
+                mp_g = (
+                    oo_depth
+                    if (
+                        deep_mask is not None
+                        and int(deep_mask.shape[0]) == g_cnt
+                        and bool(deep_mask[gi])
                     )
-                    for sub_loc, bucket in grp_waves:
-                        planned.append((st_idx[sub_loc], bucket, m_g, int(s_id)))
-        pending_waves: deque[tuple[np.ndarray, int, int, int]] = deque(planned)
+                    else int(rollout_depth)
+                )
+                st_g = int(root_style_ids[gi]) if use_root_styles else 0
+                for pk in picks.tolist():
+                    p_g_l.append(gi)
+                    p_cs_l.append(int(pk))
+                    p_mp_l.append(mp_g)
+                    p_st_l.append(st_g)
+            if p_g_l:
+                ragged_waves = _plan_s2_ragged_waves(
+                    np.asarray(p_g_l, dtype=np.int32),
+                    np.asarray(p_cs_l, dtype=np.int32),
+                    np.asarray(p_mp_l, dtype=np.int32),
+                    np.asarray(p_st_l, dtype=np.int32),
+                    k_worlds,
+                    self.s2_cap,
+                    self.s2_buckets,
+                )
+                pending_ragged.extend(ragged_waves)
+        else:
+            planned: list[tuple[np.ndarray, int, int, int]] = []
+            for m_g in distinct_m:
+                grp_idx = np.flatnonzero(m_per_root == m_g).astype(np.int32)
+                if use_deep_split:
+                    assert deep_mask is not None
+                    is_d = deep_mask[grp_idx]
+                    sub_groups: tuple[np.ndarray, ...] = (grp_idx[~is_d], grp_idx[is_d])
+                else:
+                    sub_groups = (grp_idx,)
+                for sg_idx in sub_groups:
+                    if sg_idx.size == 0:
+                        continue
+                    style_iter = range(n_all_styles) if use_root_styles else (0,)
+                    for s_id in style_iter:
+                        st_idx = (
+                            sg_idx[root_style_ids[sg_idx] == s_id] if use_root_styles else sg_idx
+                        )
+                        if st_idx.size == 0:
+                            continue
+                        grp_waves = _plan_s2_subwaves(
+                            int(st_idx.size), k_worlds * m_g, self.s2_cap, self.s2_buckets
+                        )
+                        for sub_loc, bucket in grp_waves:
+                            planned.append((st_idx[sub_loc], bucket, m_g, int(s_id)))
+            pending_rect.extend(planned)
+
         active_slots: list[dict[str, Any] | None] = [None, None]
         in_flight: deque[int] = deque()
+        ragged_wave_seq = 0
 
         has_pack_pub = hasattr(self.sp, "pack_slot_flat_pub_u32")
         has_pack_pub_idx = hasattr(self.sp, "pack_slot_flat_pub_indexed_u32")
@@ -5384,6 +5546,14 @@ class NativeBeliefSearchAdapter:
         has_pack_boot_idx = getattr(self.sp, "pack_slot_flat_boot_indexed_u32", None) is not None
 
         def _scatter_leaf(st: dict[str, Any], leaf_u: np.ndarray, lat_f: np.ndarray) -> None:
+            if st.get("is_ragged"):
+                pair_g = st["pair_g_global"]
+                pair_cs = st["pair_cand_slots"]
+                n_p = int(pair_g.size)
+                if n_p > 0:
+                    u_leaf[pair_g, :, pair_cs] = leaf_u.reshape(n_p, k_worlds)
+                    leaf_latched[pair_g, :, pair_cs] = lat_f.reshape(n_p, k_worlds)
+                return
             sub_idx = st["sub_idx"]
             m_loc = int(st["m_sh"])
             cands = st["cands"]
@@ -5405,16 +5575,18 @@ class NativeBeliefSearchAdapter:
             copy_buf: bool = False,
         ) -> Any:
             flat_fn = self.stage2_actor_flat_jits.get(bucket)
-            ban_arr = (
-                np.zeros((bucket,), dtype=np.bool_)
-                if ban_rii is None
-                else np.ascontiguousarray(ban_rii, dtype=np.bool_)
-            )
             if lane_idx is not None:
                 if flat_fn is not None and has_pack_pub_idx:
                     flat_u32 = self.sp.pack_slot_flat_pub_indexed_u32(slot_id, lane_idx, bucket)
                     flat_np = np.array(flat_u32, copy=True) if copy_buf else np.asarray(flat_u32)
-                    flat_d, ban_d = jax.device_put((flat_np, ban_arr), self.sharding)
+                    if ban_rii is None:
+                        flat_d = jax.device_put(flat_np, self.sharding)
+                        ban_d = self._get_zeros_ban_dev(bucket)
+                    else:
+                        flat_d, ban_d = jax.device_put(
+                            (flat_np, np.ascontiguousarray(ban_rii, dtype=np.bool_)),
+                            self.sharding,
+                        )
                     fut = flat_fn(params_obj, flat_d, ban_d)
                 else:
                     sv = self.sp.get_slot_views(slot_id)
@@ -5424,44 +5596,89 @@ class NativeBeliefSearchAdapter:
                         if n_s < bucket
                         else lane_idx
                     )
-                    tok_d, ev_d, el_d, db_d, lc_d, ban_d = jax.device_put(
-                        (
-                            np.asarray(sv["tok_pub_u16"])[pad_idx],
-                            np.asarray(sv["events_u32"])[pad_idx],
-                            np.asarray(sv["event_lens"], dtype=np.int32)[pad_idx],
-                            np.asarray(sv["desc_bk"])[pad_idx],
-                            np.maximum(np.asarray(sv["legal_counts"], dtype=np.int32)[pad_idx], 1),
-                            ban_arr,
-                        ),
-                        self.sharding,
-                    )
+                    if ban_rii is None:
+                        tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(
+                            (
+                                np.asarray(sv["tok_pub_u16"])[pad_idx],
+                                np.asarray(sv["events_u32"])[pad_idx],
+                                np.asarray(sv["event_lens"], dtype=np.int32)[pad_idx],
+                                np.asarray(sv["desc_bk"])[pad_idx],
+                                np.maximum(
+                                    np.asarray(sv["legal_counts"], dtype=np.int32)[pad_idx], 1
+                                ),
+                            ),
+                            self.sharding,
+                        )
+                        ban_d = self._get_zeros_ban_dev(bucket)
+                    else:
+                        tok_d, ev_d, el_d, db_d, lc_d, ban_d = jax.device_put(
+                            (
+                                np.asarray(sv["tok_pub_u16"])[pad_idx],
+                                np.asarray(sv["events_u32"])[pad_idx],
+                                np.asarray(sv["event_lens"], dtype=np.int32)[pad_idx],
+                                np.asarray(sv["desc_bk"])[pad_idx],
+                                np.maximum(
+                                    np.asarray(sv["legal_counts"], dtype=np.int32)[pad_idx], 1
+                                ),
+                                np.ascontiguousarray(ban_rii, dtype=np.bool_),
+                            ),
+                            self.sharding,
+                        )
                     fut = self.stage2_actor_fn(params_obj, tok_d, ev_d, el_d, db_d, lc_d, ban_d)
                 _prefetch_d2h(fut)
                 return fut
 
             if flat_fn is not None and has_pack_pub:
                 flat_u32 = self.sp.pack_slot_flat_pub_u32(slot_id, bucket)
-                flat_d, ban_d = jax.device_put((np.asarray(flat_u32), ban_arr), self.sharding)
+                if ban_rii is None:
+                    flat_d = jax.device_put(np.asarray(flat_u32), self.sharding)
+                    ban_d = self._get_zeros_ban_dev(bucket)
+                else:
+                    flat_d, ban_d = jax.device_put(
+                        (np.asarray(flat_u32), np.ascontiguousarray(ban_rii, dtype=np.bool_)),
+                        self.sharding,
+                    )
                 fut = flat_fn(params_obj, flat_d, ban_d)
             else:
                 sv = self.sp.get_slot_views(slot_id)
                 if flat_fn is not None and bucket == self.sp_batch_size and "flat_pub_u32" in sv:
-                    flat_d, ban_d = jax.device_put(
-                        (np.asarray(sv["flat_pub_u32"]), ban_arr), self.sharding
-                    )
+                    if ban_rii is None:
+                        flat_d = jax.device_put(np.asarray(sv["flat_pub_u32"]), self.sharding)
+                        ban_d = self._get_zeros_ban_dev(bucket)
+                    else:
+                        flat_d, ban_d = jax.device_put(
+                            (
+                                np.asarray(sv["flat_pub_u32"]),
+                                np.ascontiguousarray(ban_rii, dtype=np.bool_),
+                            ),
+                            self.sharding,
+                        )
                     fut = flat_fn(params_obj, flat_d, ban_d)
                 else:
-                    tok_d, ev_d, el_d, db_d, lc_d, ban_d = jax.device_put(
-                        (
-                            np.asarray(sv["tok_pub_u16"][:bucket]),
-                            np.asarray(sv["events_u32"][:bucket]),
-                            np.asarray(sv["event_lens"][:bucket], dtype=np.int32),
-                            np.asarray(sv["desc_bk"][:bucket]),
-                            np.asarray(sv["legal_counts"][:bucket], dtype=np.int32),
-                            ban_arr,
-                        ),
-                        self.sharding,
-                    )
+                    if ban_rii is None:
+                        tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(
+                            (
+                                np.asarray(sv["tok_pub_u16"][:bucket]),
+                                np.asarray(sv["events_u32"][:bucket]),
+                                np.asarray(sv["event_lens"][:bucket], dtype=np.int32),
+                                np.asarray(sv["desc_bk"][:bucket]),
+                                np.asarray(sv["legal_counts"][:bucket], dtype=np.int32),
+                            ),
+                            self.sharding,
+                        )
+                        ban_d = self._get_zeros_ban_dev(bucket)
+                    else:
+                        tok_d, ev_d, el_d, db_d, lc_d, ban_d = jax.device_put(
+                            (
+                                np.asarray(sv["tok_pub_u16"][:bucket]),
+                                np.asarray(sv["events_u32"][:bucket]),
+                                np.asarray(sv["event_lens"][:bucket], dtype=np.int32),
+                                np.asarray(sv["desc_bk"][:bucket]),
+                                np.asarray(sv["legal_counts"][:bucket], dtype=np.int32),
+                                np.ascontiguousarray(ban_rii, dtype=np.bool_),
+                            ),
+                            self.sharding,
+                        )
                     fut = self.stage2_actor_fn(params_obj, tok_d, ev_d, el_d, db_d, lc_d, ban_d)
             _prefetch_d2h(fut)
             return fut
@@ -5472,6 +5689,16 @@ class NativeBeliefSearchAdapter:
             and (len(self.style_actor_params) > 0)
         )
 
+        def _get_steppable_mask(
+            sv: dict[str, Any], n_lanes: int, filter_paused: bool
+        ) -> np.ndarray:
+            act_m = np.asarray(sv["active"][:n_lanes]) > 0
+            if filter_paused and "max_ply" in sv and "ply_done" in sv:
+                mp_a = np.asarray(sv["max_ply"][:n_lanes], dtype=np.int32)
+                pd_a = np.asarray(sv["ply_done"][:n_lanes], dtype=np.int32)
+                act_m = act_m & ((mp_a <= 0) | (pd_a < mp_a))
+            return act_m
+
         def _launch_actor(
             slot_id: int,
             bucket: int,
@@ -5481,32 +5708,36 @@ class NativeBeliefSearchAdapter:
             ply: int = 0,
             n_active: int = -1,
             style_id: int = 0,
+            filter_paused: bool = False,
         ) -> Any:
             has_dama = bool(np.any(dama_lane))
             if kw_style_map is None and (style_id == 0 or use_all_seats_root_style):
                 single_p = (
                     self.actor_params if style_id == 0 else self.style_actor_params[style_id - 1]
                 )
-                # H6: Active-lane compaction for ply >= 3 whenever open lanes fit a smaller bucket.
-                if compact_active_lanes and ply >= 3:
+                # H6 + Fix #2: Compact active lanes for ply >= 3 when open lanes fit a smaller
+                # bucket, and always filter out paused lanes (ply_done >= max_ply) when mixed
+                # depths are active so normal roots are never redundantly fed to the actor.
+                if filter_paused or (compact_active_lanes and ply >= 3):
                     if n_active == 0:
                         return ("empty", np.zeros((n_lanes,), dtype=np.int32))
                     b_cand = _pick_s2_bucket(n_active, self.s2_buckets) if n_active > 0 else bucket
-                    if b_cand < bucket:
+                    if filter_paused or b_cand < bucket:
                         sv = self.sp.get_slot_views(slot_id)
-                        act_m = np.asarray(sv["active"][:n_lanes]) > 0
+                        act_m = _get_steppable_mask(sv, n_lanes, filter_paused)
                         active_idx = np.flatnonzero(act_m).astype(np.int32)
                         if active_idx.size == 0:
                             return ("empty", np.zeros((n_lanes,), dtype=np.int32))
                         b_new = _pick_s2_bucket(int(active_idx.size), self.s2_buckets)
-                        if b_new < bucket:
-                            ban_sub = np.zeros((b_new,), dtype=np.bool_)
+                        if (filter_paused and int(active_idx.size) < n_lanes) or b_new < bucket:
+                            ban_sub: np.ndarray | None = None
                             if has_dama:
                                 r_seat = np.asarray(sv["root_seat"], dtype=np.int32)[active_idx]
                                 a_seat = np.asarray(sv["actor_seat"], dtype=np.int32)[active_idx]
-                                ban_sub[: int(active_idx.size)] = dama_lane[active_idx] & (
-                                    a_seat == r_seat
-                                )
+                                m_ban = dama_lane[active_idx] & (a_seat == r_seat)
+                                if bool(np.any(m_ban)):
+                                    ban_sub = np.zeros((b_new,), dtype=np.bool_)
+                                    ban_sub[: int(active_idx.size)] = m_ban
                             return (
                                 "indexed",
                                 (
@@ -5520,14 +5751,15 @@ class NativeBeliefSearchAdapter:
                                     ),
                                 ),
                             )
+                ban_full: np.ndarray | None = None
                 if has_dama:
                     sv = self.sp.get_slot_views(slot_id)
                     r_seat = np.asarray(sv["root_seat"][:n_lanes], dtype=np.int32)
                     a_seat = np.asarray(sv["actor_seat"][:n_lanes], dtype=np.int32)
-                    ban_full = np.zeros((bucket,), dtype=np.bool_)
-                    ban_full[:n_lanes] = dama_lane & (a_seat == r_seat)
-                else:
-                    ban_full = np.zeros((bucket,), dtype=np.bool_)
+                    m_ban = dama_lane & (a_seat == r_seat)
+                    if bool(np.any(m_ban)):
+                        ban_full = np.zeros((bucket,), dtype=np.bool_)
+                        ban_full[:n_lanes] = m_ban
                 return (
                     "single",
                     _launch_single_style_actor(slot_id, bucket, single_p, ban_rii=ban_full),
@@ -5537,7 +5769,7 @@ class NativeBeliefSearchAdapter:
                 # single style_actor_params[style_id - 1] (at most 2 compact buckets + bundled D2H).
                 opp_params = self.style_actor_params[style_id - 1]
                 sv = self.sp.get_slot_views(slot_id)
-                act_m = np.asarray(sv["active"][:n_lanes]) > 0
+                act_m = _get_steppable_mask(sv, n_lanes, filter_paused)
                 act_lanes = np.flatnonzero(act_m).astype(np.int32)
                 if act_lanes.size == 0:
                     return ("empty", np.zeros((n_lanes,), dtype=np.int32))
@@ -5560,15 +5792,16 @@ class NativeBeliefSearchAdapter:
                             slot_id,
                             bucket,
                             opp_params,
-                            ban_rii=np.zeros((bucket,), dtype=np.bool_),
+                            ban_rii=None,
                         ),
                     )
                 jobs_r: list[tuple[np.ndarray, Any]] = []
                 need_copy = self._is_cpu_platform and (hero_l.size > 0) and (opp_l.size > 0)
                 if hero_l.size > 0:
                     b_h = _pick_s2_bucket(int(hero_l.size), self.s2_buckets)
-                    ban_h = np.zeros((b_h,), dtype=np.bool_)
-                    if has_dama:
+                    ban_h: np.ndarray | None = None
+                    if has_dama and bool(np.any(dama_lane[hero_l])):
+                        ban_h = np.zeros((b_h,), dtype=np.bool_)
                         ban_h[: int(hero_l.size)] = dama_lane[hero_l]
                     jobs_r.append(
                         (
@@ -5593,7 +5826,7 @@ class NativeBeliefSearchAdapter:
                                 b_o,
                                 opp_params,
                                 opp_l,
-                                ban_rii=np.zeros((b_o,), dtype=np.bool_),
+                                ban_rii=None,
                                 copy_buf=need_copy,
                             ),
                         )
@@ -5602,7 +5835,7 @@ class NativeBeliefSearchAdapter:
 
             assert kw_style_map is not None
             sv = self.sp.get_slot_views(slot_id)
-            act_m = np.asarray(sv["active"][:n_lanes]) > 0
+            act_m = _get_steppable_mask(sv, n_lanes, filter_paused)
             act_lanes = np.flatnonzero(act_m).astype(np.int32)
             if act_lanes.size == 0:
                 return ("empty", np.zeros((n_lanes,), dtype=np.int32))
@@ -5619,9 +5852,10 @@ class NativeBeliefSearchAdapter:
                 if sub_l.size == 0:
                     continue
                 b_s = _pick_s2_bucket(int(sub_l.size), self.s2_buckets)
-                ban_sub = np.zeros((b_s,), dtype=np.bool_)
-                if ban_act is not None and s_id == 0:
-                    ban_sub[: int(sub_l.size)] = ban_act[sel_m]
+                ban_ws: np.ndarray | None = None
+                if ban_act is not None and s_id == 0 and bool(np.any(ban_act[sel_m])):
+                    ban_ws = np.zeros((b_s,), dtype=np.bool_)
+                    ban_ws[: int(sub_l.size)] = ban_act[sel_m]
                 jobs.append(
                     (
                         sub_l,
@@ -5630,7 +5864,7 @@ class NativeBeliefSearchAdapter:
                             b_s,
                             p_obj,
                             sub_l,
-                            ban_rii=ban_sub,
+                            ban_rii=ban_ws,
                             copy_buf=self._is_cpu_platform,
                         ),
                     )
@@ -5655,6 +5889,110 @@ class NativeBeliefSearchAdapter:
                 for (sub_l, _), got in zip(payload, got_list):
                     acts[sub_l] = np.asarray(got, dtype=np.int32)[: int(sub_l.size)]
             return acts
+
+        def _launch_vpub_cleanup_or_eval(slot_id: int, st: dict[str, Any]) -> bool:
+            """Non-blocking Path C4 / SOL-Fix #4 cleanup ply or final V_pub leaf launch."""
+            n_lanes = int(st["n_lanes"])
+            cleanup_ply = int(st.get("cleanup_ply", 0))
+            if (
+                cleanup_ply < 3
+                and self._step_wave_supports_skip_hero is not False
+                and (count_nonhero_fn is None or int(count_nonhero_fn(slot_id)) > 0)
+            ):
+                sv_c = self.sp.get_slot_views(slot_id)
+                act_c = np.asarray(sv_c["active"][:n_lanes]) > 0
+                r_seat_c = np.asarray(sv_c["root_seat"][:n_lanes], dtype=np.int32)
+                a_seat_c = np.asarray(sv_c["actor_seat"][:n_lanes], dtype=np.int32)
+                nonhero_idx = np.flatnonzero(act_c & (a_seat_c != r_seat_c)).astype(np.int32)
+                if nonhero_idx.size > 0:
+                    if kw_style_map is not None:
+                        lane_style_c = kw_style_map[nonhero_idx % k_worlds]
+                        all_params_c = [self.actor_params, *self.style_actor_params]
+                        jobs_c: list[tuple[np.ndarray, Any]] = []
+                        for s_id_c, p_obj_c in enumerate(all_params_c):
+                            sub_c = nonhero_idx[lane_style_c == s_id_c]
+                            if sub_c.size == 0:
+                                continue
+                            b_cs = _pick_s2_bucket(int(sub_c.size), self.s2_buckets)
+                            jobs_c.append(
+                                (
+                                    sub_c,
+                                    _launch_single_style_actor(
+                                        slot_id,
+                                        b_cs,
+                                        p_obj_c,
+                                        sub_c,
+                                        ban_rii=None,
+                                        copy_buf=self._is_cpu_platform,
+                                    ),
+                                )
+                            )
+                        st["phase"] = "cleanup"
+                        st["cleanup_nonhero_idx"] = nonhero_idx
+                        st["fut"] = ("multi", jobs_c)
+                        return True
+                    sub_opp_p = st.get("subwave_opp_params", self.actor_params)
+                    b_c = _pick_s2_bucket(int(nonhero_idx.size), self.s2_buckets)
+                    fut_c = _launch_single_style_actor(
+                        slot_id,
+                        b_c,
+                        sub_opp_p,
+                        nonhero_idx,
+                        ban_rii=None,
+                    )
+                    st["phase"] = "cleanup"
+                    st["cleanup_nonhero_idx"] = nonhero_idx
+                    st["fut"] = ("indexed", (nonhero_idx, fut_c))
+                    return True
+
+            sv_f = self.sp.get_slot_views(slot_id)
+            leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
+            open_f = (np.asarray(sv_f["active"][:n_lanes]) > 0).copy()
+            lat_f = (np.asarray(sv_f["latched"][:n_lanes]) > 0).copy()
+            open_idx = np.flatnonzero(open_f).astype(np.int32)
+            if open_idx.size == 0:
+                _scatter_leaf(st, leaf_u, lat_f)
+                return False
+
+            b_vp = _pick_s2_bucket(int(open_idx.size), self.s2_buckets)
+            r_seat_vp = np.asarray(sv_f["root_seat"], dtype=np.int32)[open_idx]
+            a_seat_vp = np.asarray(sv_f["actor_seat"], dtype=np.int32)[open_idx]
+            rel_seat_vp = ((r_seat_vp - a_seat_vp) & 3).astype(np.int32)
+            vpub_flat_fn = self.stage2_vpub_flat_jits.get(b_vp)
+            if vpub_flat_fn is not None and has_pack_pub_idx:
+                flat_vp = self.sp.pack_slot_flat_pub_indexed_u32(slot_id, open_idx, b_vp)
+                vpub_fut = vpub_flat_fn(
+                    self.vpub_params, jax.device_put(np.asarray(flat_vp), self.sharding)
+                )
+            elif self.stage2_vpub_fn is not None:
+                n_o = int(open_idx.size)
+                pad_idx = (
+                    np.concatenate([open_idx, np.zeros((b_vp - n_o,), dtype=np.int32)])
+                    if n_o < b_vp
+                    else open_idx
+                )
+                tok_d, ev_d, el_d = jax.device_put(
+                    (
+                        np.asarray(sv_f["tok_pub_u16"])[pad_idx],
+                        np.asarray(sv_f["events_u32"])[pad_idx],
+                        np.asarray(sv_f["event_lens"], dtype=np.int32)[pad_idx],
+                    ),
+                    self.sharding,
+                )
+                vpub_fut = self.stage2_vpub_fn(self.vpub_params, tok_d, ev_d, el_d)
+            else:
+                raise RuntimeError(
+                    "open_leaf_mode='vpub_actor' requires stage2_vpub_flat_jits or stage2_vpub_fn"
+                )
+            _prefetch_d2h(vpub_fut)
+            st["phase"] = "vpub"
+            st["fut"] = vpub_fut
+            st["boot_open_idx"] = open_idx
+            st["vpub_rel_seat"] = rel_seat_vp
+            st["leaf_u"] = leaf_u
+            st["open_f"] = open_f
+            st["lat_f"] = lat_f
+            return True
 
         def _finish_to_boot_or_write(slot_id: int, st: dict[str, Any]) -> bool:
             n_lanes = int(st["n_lanes"])
@@ -5699,123 +6037,8 @@ class NativeBeliefSearchAdapter:
                 return False
 
             if open_leaf_mode == "vpub_actor":
-                # Path C4: up to 3 tiny compacted Hero-turn alignment plies via skip_hero_turn=True.
-                count_nonhero_fn = getattr(self.sp, "count_nonhero_active", None)
-                max_cleanup_plies = 3
-                sub_opp_p = st.get("subwave_opp_params", self.actor_params)
-                for _ in range(max_cleanup_plies):
-                    if count_nonhero_fn is not None and int(count_nonhero_fn(slot_id)) == 0:
-                        break
-                    sv_c = self.sp.get_slot_views(slot_id)
-                    act_c = np.asarray(sv_c["active"][:n_lanes]) > 0
-                    r_seat_c = np.asarray(sv_c["root_seat"][:n_lanes], dtype=np.int32)
-                    a_seat_c = np.asarray(sv_c["actor_seat"][:n_lanes], dtype=np.int32)
-                    nonhero_idx = np.flatnonzero(act_c & (a_seat_c != r_seat_c)).astype(np.int32)
-                    if nonhero_idx.size == 0:
-                        break
-                    if kw_style_map is not None:
-                        lane_style_c = kw_style_map[nonhero_idx % k_worlds]
-                        all_params_c = [self.actor_params, *self.style_actor_params]
-                        jobs_c: list[tuple[np.ndarray, Any]] = []
-                        for s_id_c, p_obj_c in enumerate(all_params_c):
-                            sub_c = nonhero_idx[lane_style_c == s_id_c]
-                            if sub_c.size == 0:
-                                continue
-                            b_cs = _pick_s2_bucket(int(sub_c.size), self.s2_buckets)
-                            jobs_c.append(
-                                (
-                                    sub_c,
-                                    _launch_single_style_actor(
-                                        slot_id,
-                                        b_cs,
-                                        p_obj_c,
-                                        sub_c,
-                                        ban_rii=np.zeros((b_cs,), dtype=np.bool_),
-                                        copy_buf=self._is_cpu_platform,
-                                    ),
-                                )
-                            )
-                        acts_c = np.zeros((n_lanes,), dtype=np.int32)
-                        if jobs_c:
-                            got_c_list = jax.device_get([f_s for _, f_s in jobs_c])
-                            for (sub_c, _), got_c in zip(jobs_c, got_c_list):
-                                acts_c[sub_c] = np.asarray(got_c, dtype=np.int32)[: int(sub_c.size)]
-                    else:
-                        b_c = _pick_s2_bucket(int(nonhero_idx.size), self.s2_buckets)
-                        fut_c = _launch_single_style_actor(
-                            slot_id,
-                            b_c,
-                            sub_opp_p,
-                            nonhero_idx,
-                            ban_rii=np.zeros((b_c,), dtype=np.bool_),
-                        )
-                        acts_c = np.zeros((n_lanes,), dtype=np.int32)
-                        got_c = np.asarray(jax.device_get(fut_c), dtype=np.int32)
-                        acts_c[nonhero_idx] = got_c[: int(nonhero_idx.size)]
-                    if self._step_wave_supports_skip_hero is not False:
-                        try:
-                            self.sp.step_wave(
-                                slot_id,
-                                acts_c,
-                                actions_are_cand_idx=True,
-                                payoff=self.payoff,
-                                skip_hero_turn=True,
-                            )
-                            self._step_wave_supports_skip_hero = True
-                        except TypeError:
-                            self._step_wave_supports_skip_hero = False
-                            break
-                    else:
-                        break
-
-                sv_f = self.sp.get_slot_views(slot_id)
-                leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
-                open_f = (np.asarray(sv_f["active"][:n_lanes]) > 0).copy()
-                lat_f = (np.asarray(sv_f["latched"][:n_lanes]) > 0).copy()
-                open_idx = np.flatnonzero(open_f).astype(np.int32)
-                if open_idx.size == 0:
-                    _scatter_leaf(st, leaf_u, lat_f)
-                    return False
-
-                b_vp = _pick_s2_bucket(int(open_idx.size), self.s2_buckets)
-                r_seat_vp = np.asarray(sv_f["root_seat"], dtype=np.int32)[open_idx]
-                a_seat_vp = np.asarray(sv_f["actor_seat"], dtype=np.int32)[open_idx]
-                rel_seat_vp = ((r_seat_vp - a_seat_vp) & 3).astype(np.int32)
-                vpub_flat_fn = self.stage2_vpub_flat_jits.get(b_vp)
-                if vpub_flat_fn is not None and has_pack_pub_idx:
-                    flat_vp = self.sp.pack_slot_flat_pub_indexed_u32(slot_id, open_idx, b_vp)
-                    vpub_fut = vpub_flat_fn(
-                        self.vpub_params, jax.device_put(np.asarray(flat_vp), self.sharding)
-                    )
-                elif self.stage2_vpub_fn is not None:
-                    n_o = int(open_idx.size)
-                    pad_idx = (
-                        np.concatenate([open_idx, np.zeros((b_vp - n_o,), dtype=np.int32)])
-                        if n_o < b_vp
-                        else open_idx
-                    )
-                    tok_d, ev_d, el_d = jax.device_put(
-                        (
-                            np.asarray(sv_f["tok_pub_u16"])[pad_idx],
-                            np.asarray(sv_f["events_u32"])[pad_idx],
-                            np.asarray(sv_f["event_lens"], dtype=np.int32)[pad_idx],
-                        ),
-                        self.sharding,
-                    )
-                    vpub_fut = self.stage2_vpub_fn(self.vpub_params, tok_d, ev_d, el_d)
-                else:
-                    raise RuntimeError(
-                        "open_leaf_mode='vpub_actor' requires stage2_vpub_flat_jits or stage2_vpub_fn"
-                    )
-                _prefetch_d2h(vpub_fut)
-                st["phase"] = "vpub"
-                st["fut"] = vpub_fut
-                st["boot_open_idx"] = open_idx
-                st["vpub_rel_seat"] = rel_seat_vp
-                st["leaf_u"] = leaf_u
-                st["open_f"] = open_f
-                st["lat_f"] = lat_f
-                return True
+                st["cleanup_ply"] = 0
+                return _launch_vpub_cleanup_or_eval(slot_id, st)
 
             if self.stage2_boot_fn is None and not self.stage2_boot_flat_jits:
                 raise RuntimeError(
@@ -5905,6 +6128,105 @@ class NativeBeliefSearchAdapter:
             st["lat_f"] = lat_f
             return True
 
+        def _start_ragged_subwave(
+            slot_id: int,
+            pair_g_global: np.ndarray,
+            pair_cand_slots: np.ndarray,
+            pair_max_ply: np.ndarray,
+            bucket: int,
+            style_id: int = 0,
+        ) -> dict[str, Any] | None:
+            nonlocal ragged_wave_seq
+            ragged_wave_seq += 1
+            uniq_g, inv_root = np.unique(pair_g_global, return_inverse=True)
+            g_sub = int(uniq_g.size)
+            pair_root_idx = np.ascontiguousarray(inv_root, dtype=np.int32)
+            sb_list: list[bytes] = []
+            w_sub = np.zeros((g_sub, k_worlds, 4, 37), dtype=np.uint8)
+            wv_sub = np.zeros((g_sub, k_worlds), dtype=np.uint8)
+            aids_sub = np.zeros((g_sub, 32), dtype=np.int32)
+            for li, gi in enumerate(uniq_g.tolist()):
+                sb, w_u8, wv_u8, aids = self._last_worlds[int(slots[gi])]
+                sb_list.append(sb)
+                if int(w_u8.shape[0]) == 1 and k_worlds > 1:
+                    w_sub[li] = np.broadcast_to(w_u8, (k_worlds, 4, 37))
+                    wv_sub[li] = np.broadcast_to(wv_u8, (k_worlds,))
+                else:
+                    w_sub[li] = w_u8[:k_worlds]
+                    wv_sub[li] = wv_u8[:k_worlds]
+                aids_sub[li] = aids
+            pair_cand_actions = np.ascontiguousarray(
+                aids_sub[pair_root_idx, pair_cand_slots], dtype=np.int32
+            )
+            min_mp = int(np.min(pair_max_ply))
+            depth_eff = int(np.max(pair_max_ply))
+            has_mixed_depth = min_mp < depth_eff
+            wave_seed = (
+                base_s + int(uniq_g[0]) * 1315423911 + ragged_wave_seq * 0x9E3779B97F4A7C15
+            ) & ((1 << 64) - 1)
+            n_active = int(
+                self.sp.load_stage2_wave_ragged(
+                    slot_id,
+                    sb_list,
+                    w_sub,
+                    pair_root_idx,
+                    pair_cand_actions,
+                    world_valid=wv_sub,
+                    pair_max_ply=(
+                        np.ascontiguousarray(pair_max_ply, dtype=np.int32) if min_mp > 0 else None
+                    ),
+                    wave_seed=wave_seed,
+                    payoff=self.payoff,
+                    active_bucket=bucket,
+                )
+            )
+            n_pairs = int(pair_g_global.size)
+            n_lanes = n_pairs * k_worlds
+            dama_pair = dama_slot_mask[pair_g_global, pair_cand_slots]
+            dama_lane = np.repeat(dama_pair, k_worlds).astype(np.bool_, copy=False)
+            sub_opp_p = (
+                self.actor_params if style_id == 0 else self.style_actor_params[style_id - 1]
+            )
+            st: dict[str, Any] = {
+                "is_ragged": True,
+                "pair_g_global": pair_g_global,
+                "pair_cand_slots": pair_cand_slots,
+                "bucket": bucket,
+                "style_id": int(style_id),
+                "subwave_opp_params": sub_opp_p,
+                "dama_lane": dama_lane,
+                "n_lanes": n_lanes,
+                "n_active": n_active,
+                "min_depth": min_mp,
+                "depth_eff": depth_eff,
+                "has_mixed_depth": has_mixed_depth,
+                "ply": 0,
+                "cleanup_ply": 0,
+                "cleanup_nonhero_idx": None,
+                "phase": "actor",
+                "fut": None,
+                "boot_open_idx": None,
+                "vpub_rel_seat": None,
+                "leaf_u": None,
+                "open_f": None,
+                "lat_f": None,
+            }
+            if n_active == 0 or depth_eff <= 0:
+                if _finish_to_boot_or_write(slot_id, st):
+                    return st
+                return None
+            st["fut"] = _launch_actor(
+                slot_id,
+                bucket,
+                n_lanes,
+                dama_lane,
+                ply=0,
+                n_active=n_active,
+                style_id=style_id,
+                filter_paused=False,
+            )
+            return st
+
         def _start_subwave(
             slot_id: int, sub_idx: np.ndarray, bucket: int, m_loc: int, style_id: int = 0
         ) -> dict[str, Any] | None:
@@ -5973,6 +6295,7 @@ class NativeBeliefSearchAdapter:
                 self.actor_params if style_id == 0 else self.style_actor_params[style_id - 1]
             )
             st: dict[str, Any] = {
+                "is_ragged": False,
                 "sub_idx": sub_idx,
                 "bucket": bucket,
                 "m_sh": m_loc,
@@ -5983,8 +6306,12 @@ class NativeBeliefSearchAdapter:
                 "dama_lane": dama_lane,
                 "n_lanes": n_lanes,
                 "n_active": n_active,
+                "min_depth": depth_eff,
                 "depth_eff": depth_eff,
+                "has_mixed_depth": False,
                 "ply": 0,
+                "cleanup_ply": 0,
+                "cleanup_nonhero_idx": None,
                 "phase": "actor",
                 "fut": None,
                 "boot_open_idx": None,
@@ -6003,11 +6330,15 @@ class NativeBeliefSearchAdapter:
             return st
 
         def _refill_slots() -> None:
-            while len(in_flight) < 2 and pending_waves:
+            while len(in_flight) < 2 and (pending_ragged or pending_rect):
                 free_s = 0 if active_slots[0] is None else 1
                 assert active_slots[free_s] is None
-                sub_idx_n, bucket_n, m_loc_n, style_id_n = pending_waves.popleft()
-                st_n = _start_subwave(free_s, sub_idx_n, bucket_n, m_loc_n, style_id_n)
+                if pending_ragged:
+                    pg_n, pcs_n, pmp_n, bucket_n, style_id_n = pending_ragged.popleft()
+                    st_n = _start_ragged_subwave(free_s, pg_n, pcs_n, pmp_n, bucket_n, style_id_n)
+                else:
+                    sub_idx_n, bucket_n, m_loc_n, style_id_n = pending_rect.popleft()
+                    st_n = _start_subwave(free_s, sub_idx_n, bucket_n, m_loc_n, style_id_n)
                 if st_n is not None:
                     active_slots[free_s] = st_n
                     in_flight.append(free_s)
@@ -6030,19 +6361,54 @@ class NativeBeliefSearchAdapter:
                     )
                 )
                 st["n_active"] = n_active
-                st["ply"] = int(st["ply"]) + 1
-                if int(st["ply"]) < int(st["depth_eff"]) and n_active > 0:
+                next_ply = int(st["ply"]) + 1
+                st["ply"] = next_ply
+                has_mixed = bool(st.get("has_mixed_depth", False))
+                filter_paused = has_mixed and (next_ply >= int(st.get("min_depth", 0)))
+                if filter_paused:
+                    if count_steppable_fn is not None:
+                        n_steppable = int(count_steppable_fn(slot_id))
+                    else:
+                        sv_s = self.sp.get_slot_views(slot_id)
+                        n_steppable = int(np.sum(_get_steppable_mask(sv_s, n_lanes, True)))
+                else:
+                    n_steppable = n_active
+                if next_ply < int(st["depth_eff"]) and n_steppable > 0:
                     st["fut"] = _launch_actor(
                         slot_id,
                         int(st["bucket"]),
                         n_lanes,
                         st["dama_lane"],
-                        ply=int(st["ply"]),
-                        n_active=n_active,
+                        ply=next_ply,
+                        n_active=n_steppable,
                         style_id=int(st["style_id"]),
+                        filter_paused=filter_paused,
                     )
                     in_flight.append(slot_id)
                 elif _finish_to_boot_or_write(slot_id, st):
+                    in_flight.append(slot_id)
+                else:
+                    active_slots[slot_id] = None
+                    _refill_slots()
+            elif st["phase"] == "cleanup":
+                n_lanes = int(st["n_lanes"])
+                acts_c = _collect_actor_acts(st["fut"], n_lanes)
+                st["fut"] = None
+                st["cleanup_nonhero_idx"] = None
+                if self._step_wave_supports_skip_hero is not False:
+                    try:
+                        self.sp.step_wave(
+                            slot_id,
+                            acts_c,
+                            actions_are_cand_idx=True,
+                            payoff=self.payoff,
+                            skip_hero_turn=True,
+                        )
+                        self._step_wave_supports_skip_hero = True
+                    except TypeError:
+                        self._step_wave_supports_skip_hero = False
+                st["cleanup_ply"] = int(st.get("cleanup_ply", 0)) + 1
+                if _launch_vpub_cleanup_or_eval(slot_id, st):
                     in_flight.append(slot_id)
                 else:
                     active_slots[slot_id] = None
@@ -7117,6 +7483,8 @@ def evaluate_search_tpu(
             warm_s2_vpub = cfg.open_leaf_mode == "vpub_actor"
             for b_wu in s2_buckets_wu:
                 ban_wu = jax.device_put(np.zeros((b_wu,), dtype=np.bool_), sh)
+                if isinstance(adapter, NativeBeliefSearchAdapter):
+                    adapter._zeros_ban_dev[b_wu] = ban_wu
                 afn = a_flat_map.get(b_wu)
                 if afn is not None and s2_actor_flat_words.get(b_wu, 0) > 0:
                     flat_wu = jax.device_put(

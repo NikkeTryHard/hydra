@@ -2267,6 +2267,7 @@ struct SearchSlotBank {
     AlignedSlab<u32> events_u32;
     AlignedSlab<i8> desc_bk;
     AlignedSlab<i32> event_lens, legal_counts, cand_action_id_bk, root_seat, actor_seat;
+    AlignedSlab<i32> max_ply, ply_done;
     AlignedSlab<u8> active, latched, latched_term;
     AlignedSlab<float> leaf_util, leaf_rank4;
 
@@ -2329,6 +2330,8 @@ struct SearchSlotBank {
         cand_action_id_bk.allocate(cu * 32U);
         root_seat.allocate(cu);
         actor_seat.allocate(cu);
+        max_ply.allocate(cu);
+        ply_done.allocate(cu);
         active.allocate(cu);
         latched.allocate(cu);
         latched_term.allocate(cu);
@@ -2369,6 +2372,22 @@ struct Stage2WaveInput {
     const u8* worlds_g_k_4x37 = nullptr;
     const i32* cand_actions_g_m = nullptr;
     const u8* world_valid_g_k = nullptr;
+    const i32* src_kw_g_k = nullptr;
+    const i32* copy_idx_g_k = nullptr;
+    u64 wave_seed = 1ULL;
+    const float* payoff = kDefaultPayoffPl120;
+};
+
+struct Stage2WaveRaggedInput {
+    const State* root_states = nullptr;
+    int G = 0;
+    int K = 0;
+    int n_pairs = 0;
+    const u8* worlds_g_k_4x37 = nullptr;
+    const i32* pair_root_idx = nullptr;
+    const i32* pair_cand_actions = nullptr;
+    const u8* world_valid_g_k = nullptr;
+    const i32* pair_max_ply = nullptr;
     const i32* src_kw_g_k = nullptr;
     const i32* copy_idx_g_k = nullptr;
     u64 wave_seed = 1ULL;
@@ -2436,6 +2455,8 @@ public:
             for (int lane = lo; lane < hi; ++lane) {
                 bk.latched.ptr[lane] = bk.latched_term.ptr[lane] = 0U;
                 bk.leaf_util.ptr[lane] = 0.0F;
+                bk.max_ply.ptr[lane] = 0;
+                bk.ply_done.ptr[lane] = 0;
                 std::memset(bk.leaf_rank4.ptr + static_cast<std::size_t>(lane) * 4U, 0, 16U);
                 if (lane >= total) {
                     bk.active.ptr[lane] = 0U;
@@ -2488,6 +2509,109 @@ public:
             std::memset(bk.leaf_rank4.ptr + eb * 4U, 0, rem * 4U * sizeof(float));
             std::memset(bk.root_seat.ptr + eb, 0, rem * sizeof(i32));
             std::memset(bk.actor_seat.ptr + eb, 0, rem * sizeof(i32));
+            std::memset(bk.max_ply.ptr + eb, 0, rem * sizeof(i32));
+            std::memset(bk.ply_done.ptr + eb, 0, rem * sizeof(i32));
+            std::fill_n(bk.cand_action_id_bk.ptr + eb * 32U, rem * 32U, -1);
+        }
+        bk.n_active = act_cnt.load(std::memory_order_relaxed);
+        return bk.n_active;
+    }
+
+    int load_stage2_wave_ragged(int slot, const Stage2WaveRaggedInput& in, int active_bucket = 0) {
+        auto& bk = slot_bank(slot);
+        if (!in.root_states || !in.worlds_g_k_4x37 || !in.pair_root_idx || !in.pair_cand_actions ||
+            in.G <= 0 || in.K <= 0 || in.n_pairs <= 0 ||
+            static_cast<std::int64_t>(in.n_pairs) * static_cast<std::int64_t>(in.K) >
+                static_cast<std::int64_t>(batch_size_)) {
+            throw std::invalid_argument(
+                "BeliefSearchPool::load_stage2_wave_ragged: invalid wave shape"
+            );
+        }
+        for (int p = 0; p < in.n_pairs; ++p) {
+            const int r = in.pair_root_idx[p];
+            if (r < 0 || r >= in.G) {
+                throw std::out_of_range(
+                    "BeliefSearchPool::load_stage2_wave_ragged: pair_root_idx out of range"
+                );
+            }
+        }
+        const int total = in.n_pairs * in.K;
+        int eff_bucket =
+            (active_bucket > 0 && active_bucket <= bk.capacity) ? active_bucket : bk.capacity;
+        if (eff_bucket < total) {
+            eff_bucket = bk.capacity;
+        }
+        bk.bind_pub_layout(eff_bucket);
+        const float* pf = in.payoff ? in.payoff : kDefaultPayoffPl120;
+        bk.n_lanes = total;
+        std::atomic<int> act_cnt{0};
+        pool_.parallel_for_dynamic(eff_bucket, 16, [&](int lo, int hi) {
+            int loc = 0;
+            for (int lane = lo; lane < hi; ++lane) {
+                bk.latched.ptr[lane] = bk.latched_term.ptr[lane] = 0U;
+                bk.leaf_util.ptr[lane] = 0.0F;
+                bk.max_ply.ptr[lane] = 0;
+                bk.ply_done.ptr[lane] = 0;
+                std::memset(bk.leaf_rank4.ptr + static_cast<std::size_t>(lane) * 4U, 0, 16U);
+                if (lane >= total) {
+                    bk.active.ptr[lane] = 0U;
+                    bk.root_seat.ptr[lane] = 0;
+                    clear_lane_pub(bk, lane);
+                    continue;
+                }
+                const int k = lane % in.K;
+                const int p = lane / in.K;
+                const int g = in.pair_root_idx[p];
+                const int gk = g * in.K + k;
+                const int hero = in.root_states[g].current_player & 3;
+                const i32 act = in.pair_cand_actions[p];
+                const i32 mp =
+                    (in.pair_max_ply != nullptr && in.pair_max_ply[p] > 0) ? in.pair_max_ply[p] : 0;
+                bk.root_seat.ptr[lane] = hero;
+                bk.max_ply.ptr[lane] = mp;
+                if ((in.world_valid_g_k && in.world_valid_g_k[gk] == 0U) || act < 0) {
+                    bk.active.ptr[lane] = 0U;
+                    clear_lane_pub(bk, lane);
+                    continue;
+                }
+                const int skw = in.src_kw_g_k ? in.src_kw_g_k[gk] : k;
+                const int cix = in.copy_idx_g_k ? in.copy_idx_g_k[gk] : 0;
+                const u64 salt = (static_cast<u64>(g) << 32U) ^
+                    (static_cast<u64>(static_cast<u32>(skw)) << 16U) ^
+                    static_cast<u64>(static_cast<u32>(cix));
+                const u64 wseed = splitmix64(in.wave_seed ^ splitmix64(salt ^ 0x574F524C44ULL));
+                const u64 cseed = splitmix64(in.wave_seed ^ splitmix64(salt ^ 0xC0271E5EEDULL));
+                State& s = bk.states[static_cast<std::size_t>(lane)];
+                s = in.root_states[g];
+                bk.seeds[static_cast<std::size_t>(lane)] = cseed;
+                bk.deals[static_cast<std::size_t>(lane)] = 1U;
+                inject_world_into_state_cpu(
+                    tables_,
+                    rules_,
+                    s,
+                    hero,
+                    in.worlds_g_k_4x37 + static_cast<std::size_t>(gk) * 148U,
+                    wseed,
+                    true
+                );
+                loc += step_and_check_latch(bk, lane, act, hero, pf) ? 1 : 0;
+            }
+            if (loc != 0) {
+                act_cnt.fetch_add(loc, std::memory_order_relaxed);
+            }
+        });
+        if (eff_bucket < bk.capacity) {
+            const auto eb = static_cast<std::size_t>(eff_bucket);
+            const auto rem = static_cast<std::size_t>(bk.capacity - eff_bucket);
+            std::memset(bk.active.ptr + eb, 0, rem);
+            std::memset(bk.latched.ptr + eb, 0, rem);
+            std::memset(bk.latched_term.ptr + eb, 0, rem);
+            std::memset(bk.leaf_util.ptr + eb, 0, rem * sizeof(float));
+            std::memset(bk.leaf_rank4.ptr + eb * 4U, 0, rem * 4U * sizeof(float));
+            std::memset(bk.root_seat.ptr + eb, 0, rem * sizeof(i32));
+            std::memset(bk.actor_seat.ptr + eb, 0, rem * sizeof(i32));
+            std::memset(bk.max_ply.ptr + eb, 0, rem * sizeof(i32));
+            std::memset(bk.ply_done.ptr + eb, 0, rem * sizeof(i32));
             std::fill_n(bk.cand_action_id_bk.ptr + eb * 32U, rem * 32U, -1);
         }
         bk.n_active = act_cnt.load(std::memory_order_relaxed);
@@ -2513,7 +2637,14 @@ public:
                 if (bk.active.ptr[lane] == 0U) {
                     continue;
                 }
-                if (skip_hero_turn && bk.actor_seat.ptr[lane] == bk.root_seat.ptr[lane]) {
+                if (skip_hero_turn) {
+                    if (bk.actor_seat.ptr[lane] == bk.root_seat.ptr[lane]) {
+                        ++loc;
+                        continue;
+                    }
+                } else if (
+                    bk.max_ply.ptr[lane] > 0 && bk.ply_done.ptr[lane] >= bk.max_ply.ptr[lane]
+                ) {
                     ++loc;
                     continue;
                 }
@@ -2525,7 +2656,10 @@ public:
                     act =
                         (act >= 0 && act < lc && act < 32 && aids[act] >= 0) ? aids[act] : aids[0];
                 }
-                loc += step_and_check_latch(bk, lane, act, bk.root_seat.ptr[lane], pf) ? 1 : 0;
+                const bool still_active =
+                    step_and_check_latch(bk, lane, act, bk.root_seat.ptr[lane], pf);
+                bk.ply_done.ptr[lane] += 1;
+                loc += still_active ? 1 : 0;
             }
             if (loc != 0) {
                 act_cnt.fetch_add(loc, std::memory_order_relaxed);
@@ -2533,6 +2667,18 @@ public:
         });
         bk.n_active = act_cnt.load(std::memory_order_relaxed);
         return bk.n_active;
+    }
+
+    [[nodiscard]] int count_steppable_active(int slot) const {
+        const auto& bk = slot_bank(slot);
+        int cnt = 0;
+        for (int lane = 0; lane < bk.n_lanes; ++lane) {
+            if (bk.active.ptr[lane] != 0U &&
+                (bk.max_ply.ptr[lane] <= 0 || bk.ply_done.ptr[lane] < bk.max_ply.ptr[lane])) {
+                ++cnt;
+            }
+        }
+        return cnt;
     }
 
     [[nodiscard]] int count_nonhero_active(int slot) const {
@@ -2639,12 +2785,12 @@ public:
                 }
             }
         };
-        if (bucket >= 64) {
-            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 32);
-            const int chunk = std::max(16, ((raw_chunk + 15) / 16) * 16);
-            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
-        } else {
+        if (bucket <= 128) {
             copy_range(0, bucket);
+        } else {
+            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 64);
+            const int chunk = std::max(64, ((raw_chunk + 15) / 16) * 16);
+            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
         }
         return dst;
     }
@@ -2708,12 +2854,12 @@ public:
                 }
             }
         };
-        if (bucket >= 64) {
-            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 32);
-            const int chunk = std::max(16, ((raw_chunk + 15) / 16) * 16);
-            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
-        } else {
+        if (bucket <= 128) {
             copy_range(0, bucket);
+        } else {
+            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 64);
+            const int chunk = std::max(64, ((raw_chunk + 15) / 16) * 16);
+            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
         }
         return dst;
     }
@@ -2772,12 +2918,12 @@ public:
                 std::memset(rh_d + plo, 0, pcnt * sizeof(i32));
             }
         };
-        if (bucket >= 64) {
-            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 32);
-            const int chunk = std::max(16, ((raw_chunk + 15) / 16) * 16);
-            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
-        } else {
+        if (bucket <= 128) {
             copy_range(0, bucket);
+        } else {
+            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 64);
+            const int chunk = std::max(64, ((raw_chunk + 15) / 16) * 16);
+            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
         }
         return dst;
     }
@@ -2843,12 +2989,12 @@ public:
                 std::memset(rh_d + plo, 0, pcnt * sizeof(i32));
             }
         };
-        if (bucket >= 64) {
-            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 32);
-            const int chunk = std::max(16, ((raw_chunk + 15) / 16) * 16);
-            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
-        } else {
+        if (bucket <= 128) {
             copy_range(0, bucket);
+        } else {
+            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 64);
+            const int chunk = std::max(64, ((raw_chunk + 15) / 16) * 16);
+            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
         }
         return dst;
     }
