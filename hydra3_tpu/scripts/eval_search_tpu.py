@@ -7340,9 +7340,9 @@ def evaluate_search_tpu(
         if tick == 1 or (tick % 50) == 0:
             t_el = max(time.monotonic() - float(xprof_state["t0"]), 1.0e-3)
             tel = coord.telemetry
-            dec_n = max(int(tel.decisions_lc_ge2), 1)
+            dec_n = max(int(tel.decision_turns), 1)
             hard_n = int(tel.hard_turns)
-            s2_n = int(tel.stage2_roots)
+            s2_n = int(tel.stage2_turns)
             ov_n = int(tel.search_overrides)
             print(
                 f"[eval-search-tpu] progress tick={tick} elapsed={t_el:.1f}s "
