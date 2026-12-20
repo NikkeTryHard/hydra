@@ -2451,7 +2451,19 @@ class Hydra3TpuTrainer:
             min(float(rl_cfg.gae_lam_inter_start), float(rl_cfg.gae_lam_inter_end))
             < float(rl_cfg.gae_lambda) - 1.0e-6
         )
-        self._use_dynamic_kl_ema: bool = float(rl_cfg.kl_ema_end) >= 0.0
+        self._use_dynamic_clip: bool = bool(
+            rl_cfg.decay_clip or float(getattr(rl_cfg, "clip_power", 0.0)) > 0.0
+        )
+        kl_ema_pow = float(getattr(rl_cfg, "kl_ema_power", 0.0))
+        self._use_dynamic_kl_ema: bool = bool(
+            (float(rl_cfg.kl_ema_beta) > 0.0)
+            if kl_ema_pow > 0.0
+            else (float(rl_cfg.kl_ema_end) >= 0.0)
+        )
+        self._use_dynamic_fwd_kl_scale: bool = bool(
+            any(float(w) > 0.0 for w in rl_cfg.kl_unif_fwd_cat_weights)
+            and abs(float(getattr(rl_cfg, "kl_unif_fwd_scale_end", 1.0)) - 1.0) > 1.0e-12
+        )
         self._resolved_opt_mode: str = resolve_opt_mode(rl_cfg)
         self._use_pion_warmup: bool = (
             self._resolved_opt_mode == "pion" and int(rl_cfg.pion_start_gen) > 0
@@ -5111,6 +5123,7 @@ class Hydra3TpuTrainer:
             opd_targets_all: OpdTargetsAll | None = None,
             kl_ema_cur: jax.Array | None = None,
             reading_w_cur: jax.Array | None = None,
+            kl_unif_fwd_scale: jax.Array | None = None,
         ) -> tuple[ParamsDict, dict[str, jax.Array]]:
             grp_indices = jnp.arange(n_grp_mb, dtype=jnp.int32) + mb_start
             # P0-02 FIX: precompute global OPD weight denominator across all groups BEFORE
@@ -5246,6 +5259,7 @@ class Hydra3TpuTrainer:
                     kl_unif_beta=kl_unif,
                     kl_ema_beta=kl_ema_cur,
                     reading_target_weight=reading_w_cur,
+                    kl_unif_fwd_scale=kl_unif_fwd_scale,
                     cstar_cat=cstar_cat,
                     adv_spread_thr=adv_spread_thr,
                     clip_lo_override=clip_lo,
@@ -5418,6 +5432,7 @@ class Hydra3TpuTrainer:
                 opd_targets_all: OpdTargetsAll | None = None,
                 kl_ema_cur: jax.Array | None = None,
                 reading_w_cur: jax.Array | None = None,
+                kl_unif_fwd_scale: jax.Array | None = None,
                 region_a_lr_mult: jax.Array | None = None,
                 reset_muon_m: jax.Array | None = None,
                 v73_new_layer_lr_mult: jax.Array | None = None,
@@ -5448,6 +5463,7 @@ class Hydra3TpuTrainer:
                     opd_targets_all=opd_targets_all,
                     kl_ema_cur=kl_ema_cur,
                     reading_w_cur=reading_w_cur,
+                    kl_unif_fwd_scale=kl_unif_fwd_scale,
                 )
                 new_p, new_opt, om = optimizer_step(
                     actor_params,
@@ -5504,6 +5520,7 @@ class Hydra3TpuTrainer:
             opd_targets_all: OpdTargetsAll | None = None,
             kl_ema_cur: jax.Array | None = None,
             reading_w_cur: jax.Array | None = None,
+            kl_unif_fwd_scale: jax.Array | None = None,
         ):
             """Pure 1-step on-policy actor gradient accumulation helper for actor_accum_gens > 1."""
             return _actor_accum_grads_impl(
@@ -5531,6 +5548,7 @@ class Hydra3TpuTrainer:
                 opd_targets_all=opd_targets_all,
                 kl_ema_cur=kl_ema_cur,
                 reading_w_cur=reading_w_cur,
+                kl_unif_fwd_scale=kl_unif_fwd_scale,
             )
 
         def _make_actor_apply_accum_opt_fn(
@@ -8180,7 +8198,10 @@ class Hydra3TpuTrainer:
 
         needs_ema_ever = (
             (rl_cfg.kl_ema_beta > 0.0)
-            or (float(rl_cfg.kl_ema_end) > 0.0)
+            or (
+                float(rl_cfg.kl_ema_end) > 0.0
+                and float(getattr(rl_cfg, "kl_ema_power", 0.0)) <= 0.0
+            )
             or (self._has_opd and rl_cfg.opd_beta_eq > 0.0)
         )
         if needs_ema_ever:
@@ -8266,11 +8287,12 @@ class Hydra3TpuTrainer:
         use_actor_extra = bool(
             rl_cfg.adaptive_dr_cstar
             or (rl_cfg.adv_spread_filter_q > 0.0)
-            or rl_cfg.decay_clip
+            or self._use_dynamic_clip
             or (rl_cfg.kuba_baseline and not rl_cfg.dr_control_variate)
             or self._has_opd
             or self._use_dynamic_kl_ema
             or self._use_dynamic_reading_w
+            or self._use_dynamic_fwd_kl_scale
             or self._use_pion_warmup
             or self._use_v73_lr_mult
         )
@@ -8298,13 +8320,14 @@ class Hydra3TpuTrainer:
             (
                 _sds((4,), jnp.float32) if rl_cfg.adaptive_dr_cstar else None,
                 s_f32 if rl_cfg.adv_spread_filter_q > 0.0 else None,
-                s_f32 if rl_cfg.decay_clip else None,
-                s_f32 if rl_cfg.decay_clip else None,
+                s_f32 if self._use_dynamic_clip else None,
+                s_f32 if self._use_dynamic_clip else None,
                 s_bool if (rl_cfg.kuba_baseline and not rl_cfg.dr_control_variate) else None,
                 _sds((n_grp_total, B_micro), jnp.float32) if rl_cfg.adaptive_dr_cstar else None,
                 opd_targets_sds,
                 s_f32 if self._use_dynamic_kl_ema else None,
                 s_f32 if self._use_dynamic_reading_w else None,
+                s_f32 if self._use_dynamic_fwd_kl_scale else None,
             )
             if use_actor_extra
             else ()
@@ -13549,7 +13572,10 @@ class Hydra3TpuTrainer:
         need_actor_ema = (not sched["critic_only"]) and (
             float(sched["kl_ema_beta"]) > 0.0
             or float(rl_cfg.kl_ema_beta) > 0.0
-            or float(rl_cfg.kl_ema_end) > 0.0
+            or (
+                float(rl_cfg.kl_ema_end) > 0.0
+                and float(getattr(rl_cfg, "kl_ema_power", 0.0)) <= 0.0
+            )
             or (self._has_opd and rl_cfg.opd_beta_eq > 0.0)
         )
         use_sp_ema_bucket = (not use_league) or (self._league_eff_opp_frac < 0.20)
@@ -14099,11 +14125,12 @@ class Hydra3TpuTrainer:
             use_actor_extra = bool(
                 rl_cfg.adaptive_dr_cstar
                 or (rl_cfg.adv_spread_filter_q > 0.0)
-                or rl_cfg.decay_clip
+                or self._use_dynamic_clip
                 or need_kuba_ep0
                 or self._has_opd
                 or self._use_dynamic_kl_ema
                 or self._use_dynamic_reading_w
+                or self._use_dynamic_fwd_kl_scale
                 or self._use_pion_warmup
                 or self._use_v73_lr_mult
             )
@@ -14116,12 +14143,24 @@ class Hydra3TpuTrainer:
                 np.float32(sched["clip_hi"]),
                 np.float32(sched["kl_ema_beta"]),
                 np.float32(sched["reading_target_weight"]),
+                np.float32(sched["kl_unif_fwd_scale"]),
             )
             if rl_cfg.adaptive_dr_cstar:
                 a_put = _put_tuple(a_scalars_np + (self._cstar_cat_np.copy(),), self._sharding)
-                a_lr, a_aq, a_es, a_ku, clip_lo_d, clip_hi_d, a_ke, a_rw, cstar_cat_d = a_put
+                (
+                    a_lr,
+                    a_aq,
+                    a_es,
+                    a_ku,
+                    clip_lo_d,
+                    clip_hi_d,
+                    a_ke,
+                    a_rw,
+                    a_fks,
+                    cstar_cat_d,
+                ) = a_put
             else:
-                a_lr, a_aq, a_es, a_ku, clip_lo_d, clip_hi_d, a_ke, a_rw = _put_tuple(
+                a_lr, a_aq, a_es, a_ku, clip_lo_d, clip_hi_d, a_ke, a_rw, a_fks = _put_tuple(
                     a_scalars_np, self._sharding
                 )
                 cstar_cat_d = None
@@ -14132,13 +14171,14 @@ class Hydra3TpuTrainer:
                     (
                         cstar_cat_d,
                         adv_spread_thr_d,
-                        clip_lo_d if rl_cfg.decay_clip else None,
-                        clip_hi_d if rl_cfg.decay_clip else None,
+                        clip_lo_d if self._use_dynamic_clip else None,
+                        clip_hi_d if self._use_dynamic_clip else None,
                         self._true_d if need_kuba_ep0 else None,
                         v_state_all,
                         opd_targets_all,
                         a_ke if self._use_dynamic_kl_ema else None,
                         a_rw if self._use_dynamic_reading_w else None,
+                        a_fks if self._use_dynamic_fwd_kl_scale else None,
                     )
                     if use_actor_extra
                     else ()
@@ -14233,13 +14273,14 @@ class Hydra3TpuTrainer:
                             (
                                 cstar_cat_d,
                                 adv_spread_thr_d,
-                                clip_lo_d if rl_cfg.decay_clip else None,
-                                clip_hi_d if rl_cfg.decay_clip else None,
+                                clip_lo_d if self._use_dynamic_clip else None,
+                                clip_hi_d if self._use_dynamic_clip else None,
                                 ep0_flag,
                                 v_state_all,
                                 opd_targets_all,
                                 a_ke if self._use_dynamic_kl_ema else None,
                                 a_rw if self._use_dynamic_reading_w else None,
+                                a_fks if self._use_dynamic_fwd_kl_scale else None,
                             )
                             + _make_opt_tail(a_reset_m)
                             if use_actor_extra
@@ -14956,6 +14997,7 @@ class Hydra3TpuTrainer:
             "alpha_q": float(sched["alpha_q"]),
             "ent_scale": float(sched["ent_scale"]),
             "kl_unif": float(sched["kl_unif"]),
+            "kl_unif_fwd_scale": float(sched["kl_unif_fwd_scale"]),
             "kl_ema_beta": float(sched["kl_ema_beta"]),
             "reading_target_weight": float(sched["reading_target_weight"]),
             "kl_old_beta": float(rl_cfg.kl_old_beta),

@@ -20,7 +20,7 @@ Upgrades Wave-8 Rank 2 (`edit_scorer_vmem.py`) to close all 4 MLIR/XProf-proven 
 from __future__ import annotations
 
 from functools import partial
-from typing import Any
+from typing import Any, Literal, overload
 
 import jax
 import jax.numpy as jnp
@@ -85,6 +85,7 @@ _SHARED_ROWS = 35
 _SHARED_ROWS_V73 = 38  # +3 chi_geom_emb rows at 35..37 inside already-padded shared_40!
 _SHARED_PAD = 40  # 40 % 8 == 0; 40 + 32 (seats) + 8 (glob) + 8 (hero) + 40 (pad) = 128
 _HEAD_CH_PAD = 8  # row 0 = w_out, rows 1..4 = w_q_rank4, rows 5..7 = zero pad
+_HEAD_CH_PAD_QB4 = 24  # row 0 = w_out, 1..4 = w_q_rank4, 5..16 = w_q_rank4_opp, 17..23 = zero pad
 _CAND_FEAT_COLS = 16
 
 
@@ -177,6 +178,31 @@ def _pack_w_head_8(
         w_q4 = jnp.zeros((4, W), dtype=mat_dtype)
     z3 = jnp.zeros((3, W), dtype=mat_dtype)
     return jnp.concatenate([w_out, w_q4, z3], axis=0)  # [8, W]
+
+
+def _pack_w_head_24(
+    params: ParamsDict,
+    *,
+    use_q_rank4: bool,
+    fp32_matmul: bool,
+    w_q_rank4_opp: jax.Array | None = None,
+) -> jax.Array:
+    """Pack `[w_out(1); w_q_rank4(4); w_q_rank4_opp(12); zeros(7)]` into `[24, W]` (8-sublane aligned)."""
+    mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
+    W = params["scorer.w_out"].shape[0]
+    w_out = params["scorer.w_out"].astype(mat_dtype)[None, :]  # [1, W]
+    if use_q_rank4 and ("scorer.w_q_rank4" in params):
+        w_q4 = params["scorer.w_q_rank4"].astype(mat_dtype)  # [4, W]
+    else:
+        w_q4 = jnp.zeros((4, W), dtype=mat_dtype)
+    w_opp_src = w_q_rank4_opp if w_q_rank4_opp is not None else params.get("scorer.w_q_rank4_opp")
+    if w_opp_src is not None:
+        assert w_opp_src.shape == (12, W), f"w_q_rank4_opp shape {w_opp_src.shape} != {(12, W)}"
+        w_opp = w_opp_src.astype(mat_dtype)  # [12, W]
+    else:
+        w_opp = jnp.zeros((12, W), dtype=mat_dtype)
+    z7 = jnp.zeros((7, W), dtype=mat_dtype)
+    return jnp.concatenate([w_out, w_q4, w_opp, z7], axis=0)  # [24, W]
 
 
 def _pack_desc_4words_u32(
@@ -327,6 +353,24 @@ def _unpack_head_out_all_k(
         b_pad, _K_MAX, 4
     )[:B, :, :]
     return raw_out, q_rk4
+
+
+def _unpack_head_out_all_k_qb4(
+    out_24xn: jax.Array, B: int, *, n_sb: int = _SB_PER_TILE_K
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Unpack `[n_tiles, 24, n_sb*256]` f32 -> `(raw_out [B, 32], q_rk4 [B, 32, 4], q_opp [B, 32, 3, 4])`."""
+    n_tiles = out_24xn.shape[0]
+    bg = n_sb * _G_SUB
+    b_pad = n_tiles * bg
+    trimmed = out_24xn.reshape(n_tiles, _HEAD_CH_PAD_QB4, n_sb, 256)[:, :, :, : _G_SUB * _K_MAX]
+    raw_out = trimmed[:, 0, :, :].reshape(b_pad, _K_MAX)[:B, :]
+    q_rk4 = jnp.moveaxis(trimmed[:, 1:5, :, :].reshape(n_tiles, 4, bg, _K_MAX), 1, -1).reshape(
+        b_pad, _K_MAX, 4
+    )[:B, :, :]
+    q_opp_rk4 = jnp.moveaxis(
+        trimmed[:, 5:17, :, :].reshape(n_tiles, 12, bg, _K_MAX), 1, -1
+    ).reshape(b_pad, _K_MAX, 3, 4)[:B, :, :, :]
+    return raw_out, q_rk4, q_opp_rk4
 
 
 def _pack_dy_all_k(
@@ -900,7 +944,7 @@ def _edit_scorer_all_k_fwd_pallas(
     w_mid: jax.Array,  # [W, W] mat_dtype
     b_mid_8: jax.Array,  # [8, W] f32
     shared_40: jax.Array,  # [40, W] mat_dtype
-    w_head_8: jax.Array,  # [8, W] mat_dtype
+    w_head_8: jax.Array,  # [head_ch_pad, W] mat_dtype (8 default, 24 for qboost4)
     *,
     n_sb: int = _SB_PER_TILE_K,
     fp32_matmul: bool = False,
@@ -909,9 +953,16 @@ def _edit_scorer_all_k_fwd_pallas(
     cand_feat_pad: jax.Array | None = None,  # [n_tiles, n_sb*256, 16] mat_dtype (v7.3)
     w_hero: jax.Array | None = None,  # [W, W] mat_dtype (v7.3)
     w_cf_t: jax.Array | None = None,  # [16, W] mat_dtype (v7.3)
+    head_ch_pad: int = _HEAD_CH_PAD,
 ) -> jax.Array:
     n_tiles, N, W = tiles_pad.shape
     assert N == n_sb * 256, f"Expected N={n_sb * 256}, got {N}"
+    assert head_ch_pad in (_HEAD_CH_PAD, _HEAD_CH_PAD_QB4), (
+        f"Expected head_ch_pad in ({_HEAD_CH_PAD}, {_HEAD_CH_PAD_QB4}), got {head_ch_pad}"
+    )
+    assert w_head_8.shape == (head_ch_pad, W), (
+        f"w_head shape {w_head_8.shape} != {(head_ch_pad, W)}"
+    )
     has_v73 = hero_pad is not None
     r_desc = 2 * n_sb
     n_seats = n_sb * 32
@@ -1144,7 +1195,7 @@ def _edit_scorer_all_k_fwd_pallas(
             pl.BlockSpec((W, W), lambda bi: (0, 0)),
             pl.BlockSpec((8, W), lambda bi: (0, 0)),
             pl.BlockSpec((_SHARED_PAD, W), lambda bi: (0, 0)),
-            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+            pl.BlockSpec((head_ch_pad, W), lambda bi: (0, 0)),
         ]
     )
     in_args.extend([w_mid, b_mid_8, shared_40, w_head_8])
@@ -1169,18 +1220,23 @@ def _edit_scorer_all_k_fwd_pallas(
         ]
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
+    k_name = (
+        "edit_scorer_all_k_vmem_fwd"
+        if head_ch_pad == _HEAD_CH_PAD
+        else "edit_scorer_all_k_qb4_vmem_fwd"
+    )
     return pl.pallas_call(
         _fwd_kernel,
-        out_shape=jax.ShapeDtypeStruct((n_tiles, _HEAD_CH_PAD, N), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct((n_tiles, head_ch_pad, N), jnp.float32),
         grid=(n_tiles,),
         in_specs=in_specs,
-        out_specs=pl.BlockSpec((None, _HEAD_CH_PAD, N), lambda bi: (bi, 0, 0)),
+        out_specs=pl.BlockSpec((None, head_ch_pad, N), lambda bi: (bi, 0, 0)),
         scratch_shapes=tuple(scratch_list),
         compiler_params=make_tpu_compiler_params(
             ("parallel",), vmem_limit_mib=92, fuse_transposed_lhs=False, interpret=interpret
         ),
         interpret=interpret_arg,
-        name="edit_scorer_all_k_vmem_fwd",
+        name=k_name,
     )(*in_args)
 
 
@@ -2176,6 +2232,23 @@ def _unpack_head_out_all_k_sb(
     return raw_out, q_rk4
 
 
+def _unpack_head_out_all_k_sb_qb4(
+    out_24xn: jax.Array, orig_B: int, *, n_sub: int
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Unpack `[n_tiles, 24, N_out]` f32 -> `(raw_out [orig_B, 32], q_rk4 [orig_B, 32, 4], q_opp [orig_B, 32, 3, 4])`."""
+    n_tiles = out_24xn.shape[0]
+    bg = n_sub * _G_SUB_SB
+    n_cand = bg * _K_MAX
+    b_pad = n_tiles * bg
+    trimmed = out_24xn[:, :, :n_cand].reshape(n_tiles, _HEAD_CH_PAD_QB4, bg, _K_MAX)
+    raw_out = trimmed[:, 0, :, :].reshape(b_pad, _K_MAX)[:orig_B, :]
+    q_rk4 = jnp.moveaxis(trimmed[:, 1:5, :, :], 1, -1).reshape(b_pad, _K_MAX, 4)[:orig_B, :, :]
+    q_opp_rk4 = jnp.moveaxis(trimmed[:, 5:17, :, :], 1, -1).reshape(b_pad, _K_MAX, 3, 4)[
+        :orig_B, :, :, :
+    ]
+    return raw_out, q_rk4, q_opp_rk4
+
+
 def _pack_dy_all_k_sb(
     d_raw_out: jax.Array,  # [orig_B, 32] f32
     d_q_rk4: jax.Array,  # [orig_B, 32, 4] f32
@@ -2649,18 +2722,25 @@ def _edit_scorer_all_k_sb_fwd_pallas(
     w_mid: jax.Array,  # [W, W] mat_dtype
     b_mid_8: jax.Array,  # [8, W] f32
     shared_128: jax.Array,  # [128, W] mat_dtype
-    w_head_8: jax.Array,  # [8, W] mat_dtype
+    w_head_8: jax.Array,  # [head_ch_pad, W] mat_dtype (8 default, 24 for qboost4)
     *,
     n_sub: int,
     fp32_matmul: bool = False,
     interpret: bool = False,
     cand_feat_pad: jax.Array | None = None,  # [n_tiles, n_cand, 16] mat_dtype (v7.3)
     w_cf_t: jax.Array | None = None,  # [16, W] mat_dtype (v7.3)
+    head_ch_pad: int = _HEAD_CH_PAD,
 ) -> jax.Array:
     n_sb, s_sb, W = enc_sb.shape
     sb_tile = 2 * n_sub
     assert s_sb == 128 and (n_sb % sb_tile == 0), (
         f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
+    )
+    assert head_ch_pad in (_HEAD_CH_PAD, _HEAD_CH_PAD_QB4), (
+        f"Expected head_ch_pad in ({_HEAD_CH_PAD}, {_HEAD_CH_PAD_QB4}), got {head_ch_pad}"
+    )
+    assert w_head_8.shape == (head_ch_pad, W), (
+        f"w_head shape {w_head_8.shape} != {(head_ch_pad, W)}"
     )
     has_v73 = cand_feat_pad is not None
     w_sg_rows = 3 * W if has_v73 else 2 * W
@@ -2884,7 +2964,7 @@ def _edit_scorer_all_k_sb_fwd_pallas(
             pl.BlockSpec((W, W), lambda bi: (0, 0)),
             pl.BlockSpec((8, W), lambda bi: (0, 0)),
             pl.BlockSpec((128, W), lambda bi: (0, 0)),
-            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+            pl.BlockSpec((head_ch_pad, W), lambda bi: (0, 0)),
         ]
     )
     in_args.extend([w_mid, b_mid_8, shared_128, w_head_8])
@@ -2900,18 +2980,23 @@ def _edit_scorer_all_k_sb_fwd_pallas(
         pltpu.VMEM((n_cand, W), mat_dtype),  # h1_buf (also staging sg_proj!)
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
+    k_name = (
+        "edit_scorer_all_k_sb_vmem_fwd"
+        if head_ch_pad == _HEAD_CH_PAD
+        else "edit_scorer_all_k_sb_qb4_vmem_fwd"
+    )
     return pl.pallas_call(
         _fwd_kernel,
-        out_shape=jax.ShapeDtypeStruct((n_tiles, _HEAD_CH_PAD, n_out), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct((n_tiles, head_ch_pad, n_out), jnp.float32),
         grid=(n_tiles,),
         in_specs=in_specs,
-        out_specs=pl.BlockSpec((None, _HEAD_CH_PAD, n_out), lambda bi: (bi, 0, 0)),
+        out_specs=pl.BlockSpec((None, head_ch_pad, n_out), lambda bi: (bi, 0, 0)),
         scratch_shapes=scratch,
         compiler_params=make_tpu_compiler_params(
             ("parallel",), vmem_limit_mib=92, fuse_transposed_lhs=False, interpret=interpret
         ),
         interpret=interpret_arg,
-        name="edit_scorer_all_k_sb_vmem_fwd",
+        name=k_name,
     )(*in_args)
 
 
@@ -3830,6 +3915,209 @@ def _get_all_k_sb_core_op(*, fp32_matmul: bool, interpret: bool, n_sub: int, has
     return op
 
 
+def _run_all_k_qb4_fwd(
+    encoded: jax.Array,
+    desc_bk: jax.Array,
+    valid_bk: jax.Array,
+    params: ParamsDict,
+    shared_40: jax.Array,
+    w_head_24: jax.Array,
+    *,
+    n_sb: int,
+    fp32_matmul: bool,
+    interpret: bool,
+    has_v73: bool,
+    cand_feat_bk: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Forward-only 24-ch 7-game VMEM All-K dispatch (1+4+12+7 head channels, +144 KiB VMEM)."""
+    B, _, W = encoded.shape
+    mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
+    bg = n_sb * _G_SUB
+    n_tiles = (B + bg - 1) // bg
+    tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
+    desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
+    bm_src = _f32(params["scorer.b_mid"]) if fp32_matmul else _f32(_bf16(params["scorer.b_mid"]))
+    b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
+    w_tpe_m = jnp.concatenate(
+        [
+            params["scorer.w_tile_prim"].astype(mat_dtype),
+            params["scorer.w_tile_edit"].astype(mat_dtype),
+        ],
+        axis=0,
+    )
+    hero_p: jax.Array | None = None
+    cf_p: jax.Array | None = None
+    w_hero_m: jax.Array | None = None
+    w_cf_t_m: jax.Array | None = None
+    if has_v73:
+        assert cand_feat_bk is not None
+        hero_p = _pack_hero_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
+        cf_p = _pack_cand_feat_all_k(cand_feat_bk, valid_bk, n_tiles, mat_dtype, n_sb=n_sb)
+        w_hero_m = params["scorer.w_hero_seat"].astype(mat_dtype)
+        w_cf_t_m = jnp.swapaxes(params["scorer.w_cand_feat"].astype(mat_dtype), 0, 1)
+    out_24 = _edit_scorer_all_k_fwd_pallas(
+        tiles_p,
+        seats_p,
+        glob_p,
+        desc_w4,
+        w_tpe_m,
+        params["scorer.w_seat"].astype(mat_dtype),
+        params["scorer.w_glob"].astype(mat_dtype),
+        params["scorer.w_mid"].astype(mat_dtype),
+        b_mid_8,
+        shared_40.astype(mat_dtype),
+        w_head_24.astype(mat_dtype),
+        n_sb=n_sb,
+        fp32_matmul=fp32_matmul,
+        interpret=interpret,
+        hero_pad=hero_p,
+        cand_feat_pad=cf_p,
+        w_hero=w_hero_m,
+        w_cf_t=w_cf_t_m,
+        head_ch_pad=_HEAD_CH_PAD_QB4,
+    )
+    return _unpack_head_out_all_k_qb4(out_24, B, n_sb=n_sb)
+
+
+def _run_all_k_sb_qb4_fwd(
+    enc_sb: jax.Array,
+    desc_bk: jax.Array,
+    valid_bk: jax.Array,
+    params: ParamsDict,
+    shared_40: jax.Array,
+    w_head_24: jax.Array,
+    *,
+    n_sub: int,
+    fp32_matmul: bool,
+    interpret: bool,
+    has_v73: bool,
+    cand_feat_bk: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Forward-only 24-ch zero-copy `enc_sb` VMEM All-K dispatch (1+4+12+7 head channels)."""
+    n_sb, _, W = enc_sb.shape
+    orig_B = valid_bk.shape[0]
+    sb_tile = 2 * n_sub
+    n_tiles = n_sb // sb_tile
+    mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
+    enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
+    desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
+    bm_src = _f32(params["scorer.b_mid"]) if fp32_matmul else _f32(_bf16(params["scorer.b_mid"]))
+    b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
+    w_tpe_m = jnp.concatenate(
+        [
+            params["scorer.w_tile_prim"].astype(mat_dtype),
+            params["scorer.w_tile_edit"].astype(mat_dtype),
+        ],
+        axis=0,
+    )
+    if has_v73:
+        assert cand_feat_bk is not None
+        cf_p: jax.Array | None = _pack_cand_feat_all_k_sb(
+            cand_feat_bk, valid_bk, n_tiles, mat_dtype, n_sub=n_sub
+        )
+        w_sg_m = jnp.concatenate(
+            [
+                params["scorer.w_seat"].astype(mat_dtype),
+                params["scorer.w_glob"].astype(mat_dtype),
+                params["scorer.w_hero_seat"].astype(mat_dtype),
+            ],
+            axis=0,
+        )
+        w_cf_t_m: jax.Array | None = jnp.swapaxes(
+            params["scorer.w_cand_feat"].astype(mat_dtype), 0, 1
+        )
+    else:
+        cf_p = None
+        w_sg_m = jnp.concatenate(
+            [
+                params["scorer.w_seat"].astype(mat_dtype),
+                params["scorer.w_glob"].astype(mat_dtype),
+            ],
+            axis=0,
+        )
+        w_cf_t_m = None
+    sh_128 = jnp.pad(
+        shared_40.astype(mat_dtype),
+        ((0, 128 - _SHARED_PAD), (0, 0)),
+        constant_values=jnp.asarray(0.0, dtype=mat_dtype),
+    )
+    out_24 = _edit_scorer_all_k_sb_fwd_pallas(
+        enc_m,
+        desc_w4,
+        w_tpe_m,
+        w_sg_m,
+        params["scorer.w_mid"].astype(mat_dtype),
+        b_mid_8,
+        sh_128,
+        w_head_24.astype(mat_dtype),
+        n_sub=n_sub,
+        fp32_matmul=fp32_matmul,
+        interpret=interpret,
+        cand_feat_pad=cf_p,
+        w_cf_t=w_cf_t_m,
+        head_ch_pad=_HEAD_CH_PAD_QB4,
+    )
+    return _unpack_head_out_all_k_sb_qb4(out_24, orig_B, n_sub=n_sub)
+
+
+@overload
+def edit_scorer_all_k_vmem(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    encoded: jax.Array | None = None,
+    desc_i8: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    *,
+    desc_bk: jax.Array | None = None,
+    cand_feat_bf16: jax.Array | None = None,
+    cand_offsets: jax.Array | None = None,
+    legal_counts: jax.Array | None = None,
+    legal_mask: jax.Array | None = None,
+    return_dense_bk: bool = False,
+    u4: jax.Array | None = None,
+    emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
+    return_q_rank4: bool | None = None,
+    return_q_opp_rank4: Literal[False] = False,
+    w_q_rank4_opp: jax.Array | None = None,
+    b_q_rank4_opp: jax.Array | None = None,
+    fp32_matmul: bool = False,
+    interpret: bool = False,
+    sb_per_tile: int | None = None,
+    enc_sb: jax.Array | None = None,
+    orig_B: int | None = None,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]: ...
+
+
+@overload
+def edit_scorer_all_k_vmem(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    encoded: jax.Array | None = None,
+    desc_i8: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    *,
+    desc_bk: jax.Array | None = None,
+    cand_feat_bf16: jax.Array | None = None,
+    cand_offsets: jax.Array | None = None,
+    legal_counts: jax.Array | None = None,
+    legal_mask: jax.Array | None = None,
+    return_dense_bk: bool = False,
+    u4: jax.Array | None = None,
+    emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
+    return_q_rank4: bool | None = None,
+    return_q_opp_rank4: Literal[True],
+    w_q_rank4_opp: jax.Array | None = None,
+    b_q_rank4_opp: jax.Array | None = None,
+    fp32_matmul: bool = False,
+    interpret: bool = False,
+    sb_per_tile: int | None = None,
+    enc_sb: jax.Array | None = None,
+    orig_B: int | None = None,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]: ...
+
+
 def edit_scorer_all_k_vmem(
     params: ParamsDict,
     cfg: V72ModelConfig,
@@ -3848,20 +4136,39 @@ def edit_scorer_all_k_vmem(
     emit_regret_head: bool = False,
     fix_qmse_jacobian: bool = False,
     return_q_rank4: bool | None = None,
+    return_q_opp_rank4: bool = False,
+    w_q_rank4_opp: jax.Array | None = None,  # optional [12, W] override for 4-seat qboost
+    b_q_rank4_opp: jax.Array | None = None,  # optional [12] override for 4-seat qboost
     fp32_matmul: bool = False,
     interpret: bool = False,
     sb_per_tile: int | None = None,
     enc_sb: jax.Array
     | None = None,  # [n_sb, 128, W] 3-game packed backbone output (ZERO HBM copy!)
     orig_B: int | None = None,  # Original unpadded batch size B <= n_sb * 3
-) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+) -> (
+    tuple[jax.Array, jax.Array | None, jax.Array | None]
+    | tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]
+):
     """Wave-8.5C / Stage S4 v7.3 SOL VMEM Pallas All-K EditScorer (drop-in for `edit_scorer_forward`).
 
     When `enc_sb [n_sb, 128, W]` is provided, consumes 3-game backbone superblocks directly in
     `6`-game (`2`-SB = `[256, W]`) sub-blocks with ZERO outer HBM reshape/pad/slice/concat on
     `enc_sb` or `d_enc_sb`. When `scorer.w_hero_seat` is absent (`wire_version == 6`), runs the
     unmodified `v7.2` path with zero extra VMEM/FLOPs.
+
+    When `return_q_opp_rank4=True` and 4-seat opponent rank-4 weights are active (either via
+    `cfg.enable_qboost_4seat=True` with `scorer.w_q_rank4_opp` in `params`, or explicit
+    `w_q_rank4_opp`), dispatches the forward-only 24-ch (`_HEAD_CH_PAD_QB4 = 24`) VMEM kernel
+    and returns a 4-tuple appending `q_opp_rank4_logits` (`[B, 32, 3, 4]` dense or `[TC, 3, 4]`
+    compact f32, masked to `0.0` on illegal slots). When `return_q_opp_rank4=False` (default),
+    the `_HEAD_CH_PAD = 8` kernel and 3-tuple return are completely untouched.
     """
+    if (w_q_rank4_opp is not None or b_q_rank4_opp is not None) and (not return_q_opp_rank4):
+        raise ValueError(
+            "Passing w_q_rank4_opp or b_q_rank4_opp to edit_scorer_all_k_vmem requires "
+            "return_q_opp_rank4=True (or call edit_scorer_all_k_qboost4_vmem)."
+        )
+
     if enc_sb is not None:
         if orig_B is not None:
             B = int(orig_B)
@@ -3888,12 +4195,34 @@ def edit_scorer_all_k_vmem(
                 else encoded
             )
             assert enc_fallback is not None
+            if return_q_opp_rank4:
+                p_fb = params
+                if w_q_rank4_opp is not None or b_q_rank4_opp is not None:
+                    p_fb = dict(params)
+                    if w_q_rank4_opp is not None:
+                        p_fb["scorer.w_q_rank4_opp"] = w_q_rank4_opp
+                    if b_q_rank4_opp is not None:
+                        p_fb["scorer.b_q_rank4_opp"] = b_q_rank4_opp
+                return edit_scorer_forward(
+                    p_fb,
+                    cfg,
+                    enc_fallback,
+                    desc_i8,
+                    cand_game_id,
+                    cand_feat_bf16=cand_feat_bf16,
+                    return_dense_bk=return_dense_bk,
+                    u4=u4,
+                    emit_regret_head=emit_regret_head,
+                    fix_qmse_jacobian=fix_qmse_jacobian,
+                    return_q_opp_rank4=True,
+                )
             return edit_scorer_forward(
                 params,
                 cfg,
                 enc_fallback,
                 desc_i8,
                 cand_game_id,
+                cand_feat_bf16=cand_feat_bf16,
                 return_dense_bk=return_dense_bk,
                 u4=u4,
                 emit_regret_head=emit_regret_head,
@@ -3917,6 +4246,21 @@ def edit_scorer_all_k_vmem(
     else:
         use_q_rank4 = bool(return_q_rank4) and has_q_rank4_w
 
+    w_opp_eff: jax.Array | None = None
+    b_opp_eff: jax.Array | None = None
+    if return_q_opp_rank4:
+        if w_q_rank4_opp is not None:
+            w_opp_eff = w_q_rank4_opp
+            b_opp_eff = (
+                b_q_rank4_opp if b_q_rank4_opp is not None else params.get("scorer.b_q_rank4_opp")
+            )
+        elif use_q_rank4 and cfg.enable_qboost_4seat and ("scorer.w_q_rank4_opp" in params):
+            w_opp_eff = params["scorer.w_q_rank4_opp"]
+            b_opp_eff = (
+                b_q_rank4_opp if b_q_rank4_opp is not None else params.get("scorer.b_q_rank4_opp")
+            )
+    use_q_opp_rank4 = w_opp_eff is not None
+
     has_v73 = "scorer.w_hero_seat" in params
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     cf_use: jax.Array | None = None
@@ -3933,94 +4277,146 @@ def edit_scorer_all_k_vmem(
             cf_use = cand_feat_bf16
 
     shared_40 = _pack_shared_table_40(params, fp32_matmul=fp32_matmul)
-    w_head_8 = _pack_w_head_8(params, use_q_rank4=use_q_rank4, fp32_matmul=fp32_matmul)
+    q_opp_rk4_raw_bk: jax.Array | None = None
 
-    if enc_sb is not None:
-        assert desc_bk_use.shape[0] == B and valid_bk.shape[0] == B, (
-            f"orig_B={B} mismatch with desc_bk {desc_bk_use.shape} / valid_bk {valid_bk.shape}"
+    if use_q_opp_rank4:
+        w_head_24 = _pack_w_head_24(
+            params,
+            use_q_rank4=use_q_rank4,
+            fp32_matmul=fp32_matmul,
+            w_q_rank4_opp=w_opp_eff,
         )
-        n_sb_in = int(enc_sb.shape[0])
-        assert n_sb_in % 2 == 0, f"enc_sb requires even n_sb, got {enc_sb.shape}"
-        n_sub = _choose_n_sub_6g_all_k(n_sb_in) if sb_per_tile is None else int(sb_per_tile)
-        assert n_sub in (1, 2, 3, 4, 6, 8, 9) and (n_sb_in % (2 * n_sub) == 0), (
-            f"sb_per_tile={n_sub} invalid for n_sb={n_sb_in}"
-        )
-        core_sb_op = _get_all_k_sb_core_op(
-            fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub, has_v73=has_v73
-        )
-        if has_v73:
-            assert cf_use is not None
-            raw_out_bk, q_rk4_raw_bk = core_sb_op(
+        if enc_sb is not None:
+            assert desc_bk_use.shape[0] == B and valid_bk.shape[0] == B, (
+                f"orig_B={B} mismatch with desc_bk {desc_bk_use.shape} / valid_bk {valid_bk.shape}"
+            )
+            n_sb_in = int(enc_sb.shape[0])
+            assert n_sb_in % 2 == 0, f"enc_sb requires even n_sb, got {enc_sb.shape}"
+            n_sub = _choose_n_sub_6g_all_k(n_sb_in) if sb_per_tile is None else int(sb_per_tile)
+            assert n_sub in (1, 2, 3, 4, 6, 8, 9) and (n_sb_in % (2 * n_sub) == 0), (
+                f"sb_per_tile={n_sub} invalid for n_sb={n_sb_in}"
+            )
+            raw_out_bk, q_rk4_raw_bk, q_opp_rk4_raw_bk = _run_all_k_sb_qb4_fwd(
                 enc_sb,
                 desc_bk_use,
                 valid_bk,
-                cf_use,
-                params["scorer.w_tile_prim"],
-                params["scorer.w_tile_edit"],
-                params["scorer.w_seat"],
-                params["scorer.w_glob"],
-                params["scorer.w_hero_seat"],
-                params["scorer.w_cand_feat"],
-                params["scorer.w_mid"],
-                params["scorer.b_mid"],
+                params,
                 shared_40,
-                w_head_8,
+                w_head_24,
+                n_sub=n_sub,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+                has_v73=has_v73,
+                cand_feat_bk=cf_use,
             )
         else:
-            raw_out_bk, q_rk4_raw_bk = core_sb_op(
-                enc_sb,
+            assert encoded is not None
+            n_sb = _choose_sb_per_tile_all_k(B) if sb_per_tile is None else int(sb_per_tile)
+            assert n_sb in (_SB_PER_TILE_K, _SB_PER_TILE_K_LARGE), (
+                f"sb_per_tile must be 4 or 8, got {n_sb}"
+            )
+            raw_out_bk, q_rk4_raw_bk, q_opp_rk4_raw_bk = _run_all_k_qb4_fwd(
+                encoded,
                 desc_bk_use,
                 valid_bk,
-                params["scorer.w_tile_prim"],
-                params["scorer.w_tile_edit"],
-                params["scorer.w_seat"],
-                params["scorer.w_glob"],
-                params["scorer.w_mid"],
-                params["scorer.b_mid"],
+                params,
                 shared_40,
-                w_head_8,
+                w_head_24,
+                n_sb=n_sb,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+                has_v73=has_v73,
+                cand_feat_bk=cf_use,
             )
     else:
-        assert encoded is not None
-        n_sb = _choose_sb_per_tile_all_k(B) if sb_per_tile is None else int(sb_per_tile)
-        assert n_sb in (_SB_PER_TILE_K, _SB_PER_TILE_K_LARGE), (
-            f"sb_per_tile must be 4 or 8, got {n_sb}"
-        )
-        core_op = _get_all_k_core_op(
-            fp32_matmul=fp32_matmul, interpret=interpret, n_sb=n_sb, has_v73=has_v73
-        )
-        if has_v73:
-            assert cf_use is not None
-            raw_out_bk, q_rk4_raw_bk = core_op(
-                encoded,
-                desc_bk_use,
-                valid_bk,
-                cf_use,
-                params["scorer.w_tile_prim"],
-                params["scorer.w_tile_edit"],
-                params["scorer.w_seat"],
-                params["scorer.w_glob"],
-                params["scorer.w_hero_seat"],
-                params["scorer.w_cand_feat"],
-                params["scorer.w_mid"],
-                params["scorer.b_mid"],
-                shared_40,
-                w_head_8,
+        w_head_8 = _pack_w_head_8(params, use_q_rank4=use_q_rank4, fp32_matmul=fp32_matmul)
+
+        if enc_sb is not None:
+            assert desc_bk_use.shape[0] == B and valid_bk.shape[0] == B, (
+                f"orig_B={B} mismatch with desc_bk {desc_bk_use.shape} / valid_bk {valid_bk.shape}"
             )
+            n_sb_in = int(enc_sb.shape[0])
+            assert n_sb_in % 2 == 0, f"enc_sb requires even n_sb, got {enc_sb.shape}"
+            n_sub = _choose_n_sub_6g_all_k(n_sb_in) if sb_per_tile is None else int(sb_per_tile)
+            assert n_sub in (1, 2, 3, 4, 6, 8, 9) and (n_sb_in % (2 * n_sub) == 0), (
+                f"sb_per_tile={n_sub} invalid for n_sb={n_sb_in}"
+            )
+            core_sb_op = _get_all_k_sb_core_op(
+                fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub, has_v73=has_v73
+            )
+            if has_v73:
+                assert cf_use is not None
+                raw_out_bk, q_rk4_raw_bk = core_sb_op(
+                    enc_sb,
+                    desc_bk_use,
+                    valid_bk,
+                    cf_use,
+                    params["scorer.w_tile_prim"],
+                    params["scorer.w_tile_edit"],
+                    params["scorer.w_seat"],
+                    params["scorer.w_glob"],
+                    params["scorer.w_hero_seat"],
+                    params["scorer.w_cand_feat"],
+                    params["scorer.w_mid"],
+                    params["scorer.b_mid"],
+                    shared_40,
+                    w_head_8,
+                )
+            else:
+                raw_out_bk, q_rk4_raw_bk = core_sb_op(
+                    enc_sb,
+                    desc_bk_use,
+                    valid_bk,
+                    params["scorer.w_tile_prim"],
+                    params["scorer.w_tile_edit"],
+                    params["scorer.w_seat"],
+                    params["scorer.w_glob"],
+                    params["scorer.w_mid"],
+                    params["scorer.b_mid"],
+                    shared_40,
+                    w_head_8,
+                )
         else:
-            raw_out_bk, q_rk4_raw_bk = core_op(
-                encoded,
-                desc_bk_use,
-                valid_bk,
-                params["scorer.w_tile_prim"],
-                params["scorer.w_tile_edit"],
-                params["scorer.w_seat"],
-                params["scorer.w_glob"],
-                params["scorer.w_mid"],
-                params["scorer.b_mid"],
-                shared_40,
-                w_head_8,
+            assert encoded is not None
+            n_sb = _choose_sb_per_tile_all_k(B) if sb_per_tile is None else int(sb_per_tile)
+            assert n_sb in (_SB_PER_TILE_K, _SB_PER_TILE_K_LARGE), (
+                f"sb_per_tile must be 4 or 8, got {n_sb}"
             )
+            core_op = _get_all_k_core_op(
+                fp32_matmul=fp32_matmul, interpret=interpret, n_sb=n_sb, has_v73=has_v73
+            )
+            if has_v73:
+                assert cf_use is not None
+                raw_out_bk, q_rk4_raw_bk = core_op(
+                    encoded,
+                    desc_bk_use,
+                    valid_bk,
+                    cf_use,
+                    params["scorer.w_tile_prim"],
+                    params["scorer.w_tile_edit"],
+                    params["scorer.w_seat"],
+                    params["scorer.w_glob"],
+                    params["scorer.w_hero_seat"],
+                    params["scorer.w_cand_feat"],
+                    params["scorer.w_mid"],
+                    params["scorer.b_mid"],
+                    shared_40,
+                    w_head_8,
+                )
+            else:
+                raw_out_bk, q_rk4_raw_bk = core_op(
+                    encoded,
+                    desc_bk_use,
+                    valid_bk,
+                    params["scorer.w_tile_prim"],
+                    params["scorer.w_tile_edit"],
+                    params["scorer.w_seat"],
+                    params["scorer.w_glob"],
+                    params["scorer.w_mid"],
+                    params["scorer.b_mid"],
+                    shared_40,
+                    w_head_8,
+                )
 
     vf = valid_bk.astype(jnp.float32)
     if use_q_rank4:
@@ -4041,7 +4437,19 @@ def edit_scorer_all_k_vmem(
         q_rk4_bk = None
         regret_bk = None
 
+    q_opp_rk4_bk: jax.Array | None = None
+    if use_q_opp_rank4:
+        assert q_opp_rk4_raw_bk is not None
+        b_opp_vec = (
+            _f32(b_opp_eff).reshape(1, 1, 3, 4)
+            if b_opp_eff is not None
+            else jnp.zeros((1, 1, 3, 4), dtype=jnp.float32)
+        )
+        q_opp_rk4_bk = (q_opp_rk4_raw_bk + b_opp_vec) * vf[..., None, None]
+
     if return_dense_bk or (desc_i8 is None) or (cand_offsets is None):
+        if return_q_opp_rank4:
+            return logits_bk, q_rk4_bk, regret_bk, q_opp_rk4_bk
         return logits_bk, q_rk4_bk, regret_bk
 
     TC = desc_i8.shape[0]
@@ -4054,7 +4462,67 @@ def edit_scorer_all_k_vmem(
     regret_logits = None
     if regret_bk is not None:
         regret_logits = jnp.zeros((TC + 1,), dtype=jnp.float32).at[flat_dst].add(regret_bk)[:TC]
+    if return_q_opp_rank4:
+        q_opp_rk4: jax.Array | None = None
+        if q_opp_rk4_bk is not None:
+            q_opp_rk4 = (
+                jnp.zeros((TC + 1, 3, 4), dtype=jnp.float32).at[flat_dst].add(q_opp_rk4_bk)[:TC]
+            )
+        return action_logits, q_rk4, regret_logits, q_opp_rk4
     return action_logits, q_rk4, regret_logits
+
+
+def edit_scorer_all_k_qboost4_vmem(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    encoded: jax.Array | None = None,
+    desc_i8: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    *,
+    desc_bk: jax.Array | None = None,
+    cand_feat_bf16: jax.Array | None = None,
+    cand_offsets: jax.Array | None = None,
+    legal_counts: jax.Array | None = None,
+    legal_mask: jax.Array | None = None,
+    return_dense_bk: bool = False,
+    u4: jax.Array | None = None,
+    emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
+    return_q_rank4: bool | None = None,
+    w_q_rank4_opp: jax.Array | None = None,
+    b_q_rank4_opp: jax.Array | None = None,
+    fp32_matmul: bool = False,
+    interpret: bool = False,
+    sb_per_tile: int | None = None,
+    enc_sb: jax.Array | None = None,
+    orig_B: int | None = None,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]:
+    """Forward-only 24-ch (`_HEAD_CH_PAD_QB4 = 24`) VMEM Pallas All-K helper for 4-seat QBoost sweeps."""
+    return edit_scorer_all_k_vmem(
+        params,
+        cfg,
+        encoded,
+        desc_i8,
+        cand_game_id,
+        desc_bk=desc_bk,
+        cand_feat_bf16=cand_feat_bf16,
+        cand_offsets=cand_offsets,
+        legal_counts=legal_counts,
+        legal_mask=legal_mask,
+        return_dense_bk=return_dense_bk,
+        u4=u4,
+        emit_regret_head=emit_regret_head,
+        fix_qmse_jacobian=fix_qmse_jacobian,
+        return_q_rank4=return_q_rank4,
+        return_q_opp_rank4=True,
+        w_q_rank4_opp=w_q_rank4_opp,
+        b_q_rank4_opp=b_q_rank4_opp,
+        fp32_matmul=fp32_matmul,
+        interpret=interpret,
+        sb_per_tile=sb_per_tile,
+        enc_sb=enc_sb,
+        orig_B=orig_B,
+    )
 
 
 # Kernel 2: 7-Game-Packed VMEM Chosen-Action EditScorer (PrivQCritic)
@@ -7050,6 +7518,7 @@ def make_edit_scorer_vmem_ops(
 
 
 __all__ = [
+    "edit_scorer_all_k_qboost4_vmem",
     "edit_scorer_all_k_vmem",
     "edit_scorer_chosen_vmem",
     "gather_desc_bk",

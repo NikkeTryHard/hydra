@@ -1364,10 +1364,13 @@ def actor_minibatch_loss(
     alpha_q: jax.Array,  # scalar f32
     ent_scale: jax.Array,  # scalar f32
     kl_unif_beta: jax.Array | None = None,  # optional scheduled scalar f32
-    kl_ema_beta: jax.Array | None = None,  # optional scheduled scalar f32 (cosine anneal)
+    kl_ema_beta: jax.Array | None = None,  # optional scheduled scalar f32 (cosine/powerlaw anneal)
     reading_target_weight: jax.Array
     | float
     | None = None,  # optional scheduled scalar f32 (cosine anneal)
+    kl_unif_fwd_scale: jax.Array
+    | float
+    | None = 1.0,  # optional scheduled scalar f32 (Ataraxos fwd-KL anneal)
     cand_offsets: jax.Array | None = None,  # [B] i32 (enables zero-scatter dense MXU EditScorer)
     cstar_cat: jax.Array | None = None,  # optional [4] f32 lagged-EMA c*_kappa (VR-1D)
     adv_spread_thr: jax.Array
@@ -1450,7 +1453,10 @@ def actor_minibatch_loss(
     use_fwd_unif = any(float(w) > 0.0 for w in rl_cfg.kl_unif_fwd_cat_weights)
     use_kl_ema = bool(
         (float(rl_cfg.kl_ema_beta) > 0.0)
-        or (float(getattr(rl_cfg, "kl_ema_end", -1.0)) > 0.0)
+        or (
+            float(getattr(rl_cfg, "kl_ema_end", -1.0)) > 0.0
+            and float(getattr(rl_cfg, "kl_ema_power", 0.0)) <= 0.0
+        )
         or (kl_ema_beta is not None)
     )
     ke_b: jax.Array | float = (
@@ -2167,9 +2173,17 @@ def actor_minibatch_loss(
 
     ku_b = rl_cfg.kl_unif_beta if kl_unif_beta is None else kl_unif_beta
     ent_w = jnp.where(mask_win_reg, 0.0, cat_w_lut[cat] * ent_scale + ku_b)
-    fwd_u_term = (
-        jnp.where(mask_win_reg, 0.0, fwd_unif_w_lut[cat]) * kl_unif_fwd_b if use_fwd_unif else 0.0
-    )
+    if use_fwd_unif:
+        fwd_w_eff = jnp.where(mask_win_reg, 0.0, fwd_unif_w_lut[cat])
+        if kl_unif_fwd_scale is not None:
+            if isinstance(kl_unif_fwd_scale, (int, float)):
+                if abs(float(kl_unif_fwd_scale) - 1.0) > 1.0e-12:
+                    fwd_w_eff = fwd_w_eff * jnp.float32(kl_unif_fwd_scale)
+            else:
+                fwd_w_eff = fwd_w_eff * kl_unif_fwd_scale.astype(jnp.float32)
+        fwd_u_term = fwd_w_eff * kl_unif_fwd_b
+    else:
+        fwd_u_term = 0.0
     rd_term = jnp.float32(rd_beta) * kl_rd_b if use_rd_fkl else 0.0
     reg_per_b = (
         ent_w * neg_ent_b

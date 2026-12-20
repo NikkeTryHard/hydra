@@ -990,12 +990,30 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--clip-lo", type=float, default=0.04)
     p.add_argument("--clip-hi", type=float, default=0.06)
     p.add_argument("--decay-clip", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument(
+        "--clip-power",
+        type=float,
+        default=0.0,
+        help="> 0.0 => Ataraxos post-warmup power-law clip decay (0.0 => legacy constant/decay-clip)",
+    )
+    p.add_argument(
+        "--clip-min",
+        type=float,
+        default=0.015,
+        help="Minimum clip floor for --decay-clip / --clip-power (default 0.015)",
+    )
     p.add_argument("--kl-ema-beta", type=float, default=0.005)
     p.add_argument(
         "--kl-ema-end",
         type=float,
         default=-1.0,
         help=">= 0.0 => cosine-anneal kl_ema_beta -> kl_ema_end over stage gens (-1.0 => constant)",
+    )
+    p.add_argument(
+        "--kl-ema-power",
+        type=float,
+        default=0.0,
+        help="> 0.0 => Ataraxos post-warmup power-law kl_ema decay floored at kl_ema_end (0.0 => legacy)",
     )
     p.add_argument(
         "--kl-ema-forward",
@@ -1021,6 +1039,12 @@ def parse_args() -> argparse.Namespace:
         "--kl-unif-fwd-cat-weights",
         default="0.0,0.0,0.0,0.0",
         help="disc,riichi,meld,other win-masked Forward-KL KL(U||pi) weights (default off)",
+    )
+    p.add_argument(
+        "--kl-unif-fwd-scale-end",
+        type=float,
+        default=1.0,
+        help="!= 1.0 => anneal Forward-KL category weight multiplier from 1.0 to this end value",
     )
     p.add_argument(
         "--kl-riichi-dama-beta",
@@ -1715,6 +1739,18 @@ def parse_args() -> argparse.Namespace:
         raise ValueError(f"--privq-tql-batch-size must be >= 1, got {args.privq_tql_batch_size}")
     if float(args.reading_target_weight) < 0.0:
         raise ValueError(f"--reading-target-weight must be >= 0, got {args.reading_target_weight}")
+    if (not np.isfinite(float(args.clip_power))) or float(args.clip_power) < 0.0:
+        raise ValueError(f"--clip-power must be finite and >= 0, got {args.clip_power}")
+    if (not np.isfinite(float(args.clip_min))) or float(args.clip_min) < 0.0:
+        raise ValueError(f"--clip-min must be finite and >= 0, got {args.clip_min}")
+    if (not np.isfinite(float(args.kl_ema_power))) or float(args.kl_ema_power) < 0.0:
+        raise ValueError(f"--kl-ema-power must be finite and >= 0, got {args.kl_ema_power}")
+    if (not np.isfinite(float(args.kl_unif_fwd_scale_end))) or float(
+        args.kl_unif_fwd_scale_end
+    ) < 0.0:
+        raise ValueError(
+            f"--kl-unif-fwd-scale-end must be finite and >= 0, got {args.kl_unif_fwd_scale_end}"
+        )
     if float(args.pion_s1_guard_beta) < 0.0:
         raise ValueError(f"--pion-s1-guard-beta must be >= 0, got {args.pion_s1_guard_beta}")
     if int(args.opd_buffer_batch_size) < 1:
@@ -2342,8 +2378,11 @@ def main() -> None:
         clip_lo=args.clip_lo,
         clip_hi=args.clip_hi,
         decay_clip=args.decay_clip,
+        clip_power=float(args.clip_power),
+        clip_min=float(args.clip_min),
         kl_ema_beta=args.kl_ema_beta,
         kl_ema_end=float(args.kl_ema_end),
+        kl_ema_power=float(args.kl_ema_power),
         kl_ema_forward=args.kl_ema_forward,
         kl_old_beta=args.kl_old_beta,
         kl_unif_beta=args.kl_unif_beta,
@@ -2352,6 +2391,7 @@ def main() -> None:
         ent_scale_end=args.ent_scale_end,
         ent_cat_weights=ent_cat_w,
         kl_unif_fwd_cat_weights=kl_unif_fwd_cat_w,
+        kl_unif_fwd_scale_end=float(args.kl_unif_fwd_scale_end),
         kl_riichi_dama_beta=float(args.kl_riichi_dama_beta),
         p_dama_target=float(args.p_dama_target),
         kl_riichi_dama_one_sided=bool(args.kl_riichi_dama_one_sided),
@@ -2531,6 +2571,12 @@ def main() -> None:
             extra_flags.append(f"reading_w={rl_cfg.reading_target_weight:g}")
     if rl_cfg.pion_s1_guard_beta > 0.0:
         extra_flags.append(f"s1_guard={rl_cfg.pion_s1_guard_beta:g}")
+    if rl_cfg.clip_power > 0.0 or abs(rl_cfg.clip_min - 0.015) > 1.0e-12:
+        extra_flags.append(f"clip_pow={rl_cfg.clip_power:g}(min={rl_cfg.clip_min:g})")
+    if rl_cfg.kl_ema_power > 0.0:
+        extra_flags.append(f"kl_ema_pow={rl_cfg.kl_ema_power:g}")
+    if abs(rl_cfg.kl_unif_fwd_scale_end - 1.0) > 1.0e-12:
+        extra_flags.append(f"fwd_kl_scale=1->{rl_cfg.kl_unif_fwd_scale_end:g}")
     if rl_cfg.opd_buffer_dir:
         extra_flags.append(
             f"opd_buf=(B={rl_cfg.opd_buffer_batch_size},ov={rl_cfg.opd_buffer_override_frac:g},"

@@ -336,6 +336,8 @@ class V72RlConfig:
     clip_lo: float = 0.20
     clip_hi: float = 0.28
     decay_clip: bool = False  # VRPO v2 decaying clip proportional to actor_lr / base_actor_lr
+    clip_power: float = 0.0  # >0 => Ataraxos independent post-warmup power-law clip decay
+    clip_min: float = 0.015  # Minimum clip floor for decay_clip / clip_power (legacy default 0.015)
     dual_clip: float = 2.0
     adv_clip: float = 5.0
     adv_fixed_scale: float = 0.0  # >0.0 (e.g. 0.24) => divide adv_td & a_q by fixed physical scale
@@ -345,6 +347,9 @@ class V72RlConfig:
     alpha_q_warmup_gens: int = 40
     kl_ema_beta: float = 0.005
     kl_ema_end: float = -1.0  # >= 0.0 => cosine-anneal kl_ema_beta -> kl_ema_end over stage gens
+    kl_ema_power: float = (
+        0.0  # >0 => Ataraxos post-warmup power-law kl_ema decay (floored at kl_ema_end)
+    )
     kl_ema_forward: bool = True  # Forward-KL EMAgnet (arXiv:2606.23995); False => legacy Reverse-KL
     kl_bc_beta: float = 0.0  # Pure Zero-RL
     kl_old_beta: float = 0.0
@@ -356,6 +361,9 @@ class V72RlConfig:
     # Opt-in win-masked Forward-KL KL(U || pi) per category (disc, riichi, meld, other);
     # bounded non-vanishing gradient (pi_a - 1/K) revives collapsed meld/dama actions (P2-NEW-01).
     kl_unif_fwd_cat_weights: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    kl_unif_fwd_scale_end: float = (
+        1.0  # != 1.0 => anneal Forward-KL category multiplier 1.0 -> kl_unif_fwd_scale_end
+    )
     # Conditional log-space binary Tenpai-Dama-vs-Riichi FKL (exact 0.0 grad on junk folds/wins)
     kl_riichi_dama_beta: float = 0.0
     p_dama_target: float = 0.25
@@ -566,6 +574,12 @@ class V72RlConfig:
             raise ValueError(
                 f"v73_new_layer_warmup_gens must be >= 0, got {self.v73_new_layer_warmup_gens!r}"
             )
+        for _fname in ("clip_power", "clip_min", "kl_ema_power", "kl_unif_fwd_scale_end"):
+            _fval = float(getattr(self, _fname))
+            if (not math.isfinite(_fval)) or _fval < 0.0:
+                raise ValueError(
+                    f"{_fname} must be finite and >= 0.0, got {getattr(self, _fname)!r}"
+                )
         opd_m = str(self.opd_mode).strip().lower()
         if opd_m not in ("off", "1ply", "hybrid_4ply"):
             raise ValueError(

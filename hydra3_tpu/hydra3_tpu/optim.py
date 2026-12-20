@@ -1261,14 +1261,24 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         else:
             critic_lr = critic_base_sched
 
-    if rl_cfg.decay_clip and (not critic_only) and (rl_gen > rl_cfg.lr_warmup_gens):
-        eff_clip_lo = max(0.015, float(rl_cfg.clip_lo) * actor_lr_ratio)
-        eff_clip_hi = max(0.015, float(rl_cfg.clip_hi) * actor_lr_ratio)
+    w_ref = max(1, int(rl_cfg.lr_warmup_gens))
+    clip_power = float(getattr(rl_cfg, "clip_power", 0.0))
+    clip_min = float(getattr(rl_cfg, "clip_min", 0.015))
+    if clip_power > 0.0:
+        if (not critic_only) and (rl_gen > w_ref):
+            clip_ratio = min(1.0, max(0.0, (float(w_ref) / float(rl_gen)) ** clip_power))
+        else:
+            clip_ratio = 1.0
+        eff_clip_lo = max(clip_min, float(rl_cfg.clip_lo) * clip_ratio)
+        eff_clip_hi = max(clip_min, float(rl_cfg.clip_hi) * clip_ratio)
+    elif rl_cfg.decay_clip and (not critic_only) and (rl_gen > rl_cfg.lr_warmup_gens):
+        eff_clip_lo = max(clip_min, float(rl_cfg.clip_lo) * actor_lr_ratio)
+        eff_clip_hi = max(clip_min, float(rl_cfg.clip_hi) * actor_lr_ratio)
     else:
         eff_clip_lo = float(rl_cfg.clip_lo)
         eff_clip_hi = float(rl_cfg.clip_hi)
 
-    # Entropy scale (cosine), kl_unif (cosine or power-law), and optional kl_ema cosine anneal
+    # Entropy scale (cosine), kl_unif (cosine or power-law), and optional kl_ema / fwd-KL anneals
     tau_e = min(1.0, float(max(0, rl_gen - 1)) / float(max(1, g_rl - 1)))
     cos_e = 0.5 * (1.0 + math.cos(math.pi * tau_e))
     if rl_cfg.ent_scale_end < 0.0:
@@ -1286,8 +1296,33 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         power=rl_cfg.kl_unif_power,
     )
 
+    fwd_scale_end = float(getattr(rl_cfg, "kl_unif_fwd_scale_end", 1.0))
+    if abs(fwd_scale_end - 1.0) <= 1.0e-12:
+        kl_unif_fwd_scale = 1.0
+    elif float(rl_cfg.kl_unif_power) > 0.0 and fwd_scale_end < 1.0:
+        r_fwd = (
+            (float(w_ref) / float(rl_gen)) ** float(rl_cfg.kl_unif_power)
+            if (not critic_only) and (rl_gen > w_ref)
+            else 1.0
+        )
+        kl_unif_fwd_scale = max(fwd_scale_end, r_fwd)
+    else:
+        kl_unif_fwd_scale = max(0.0, fwd_scale_end + (1.0 - fwd_scale_end) * cos_e)
+
     kl_ema_end = float(getattr(rl_cfg, "kl_ema_end", -1.0))
-    if kl_ema_end >= 0.0:
+    kl_ema_power = float(getattr(rl_cfg, "kl_ema_power", 0.0))
+    if kl_ema_power > 0.0:
+        kl_ema_start = float(rl_cfg.kl_ema_beta)
+        if kl_ema_start <= 0.0:
+            kl_ema_cur = 0.0
+        else:
+            r_ema = (
+                (float(w_ref) / float(rl_gen)) ** kl_ema_power
+                if (not critic_only) and (rl_gen > w_ref)
+                else 1.0
+            )
+            kl_ema_cur = max(max(0.0, kl_ema_end), kl_ema_start * r_ema)
+    elif kl_ema_end >= 0.0:
         kl_ema_cur = max(0.0, kl_ema_end + (float(rl_cfg.kl_ema_beta) - kl_ema_end) * cos_e)
     else:
         kl_ema_cur = max(0.0, float(rl_cfg.kl_ema_beta))
@@ -1342,6 +1377,7 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         "critic_lr": critic_lr,
         "ent_scale": ent_scale,
         "kl_unif": kl_unif,
+        "kl_unif_fwd_scale": kl_unif_fwd_scale,
         "kl_ema_beta": kl_ema_cur,
         "reading_target_weight": reading_w_cur,
         "gae_lam_inter": gae_lam_inter,

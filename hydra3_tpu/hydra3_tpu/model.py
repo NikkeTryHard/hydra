@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import math
 from functools import partial
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -42,15 +42,18 @@ class ModelOutputs(NamedTuple):
     """Unified forward outputs for Actor or PrivQCritic."""
 
     encoded: jax.Array  # [B, 39, W] bf16
-    action_logits: jax.Array | None  # [TC] f32 (Actor softcapped logits or PrivQ Q_u)
-    q_rank4_logits: jax.Array | None  # [TC, 4] f32 (PrivQ dist_q_rank4 only)
-    regret_logits: jax.Array | None  # [TC] f32 (PrivQ regret head only)
+    action_logits: jax.Array | None  # [TC] or [B, 32] f32 (Actor softcapped logits or PrivQ Q_u)
+    q_rank4_logits: jax.Array | None  # [TC, 4] or [B, 32, 4] f32 (PrivQ dist_q_rank4 only)
+    regret_logits: jax.Array | None  # [TC] or [B, 32] f32 (PrivQ regret head only)
     rank4_logits: jax.Array | None  # [B, 4, 4] f32
     hlgauss_logits: jax.Array | None  # [B, 21] f32
     b1_logits: jax.Array | None  # [B, 4, 37] f32 (Actor only)
     b1_probs: jax.Array | None  # [B, 4, 37] f32 (Actor only, if row/col sums passed)
     b2_wait_logits: jax.Array | None  # [B, 3, 34] f32 (Actor only)
     b2_danger_logits: jax.Array | None  # [B, 3, 34] f32 (Actor only)
+    q_opp_rank4_logits: jax.Array | None = (
+        None  # [TC, 3, 4] or [B, 32, 3, 4] f32 (PrivQ qboost_4seat only)
+    )
 
 
 def _bf16(x: jax.Array) -> jax.Array:
@@ -137,6 +140,67 @@ def reprice_q_rank4_st(q_rk4: jax.Array, u4: jax.Array, eta: float = 0.25) -> ja
     `(1 - eta, eta)` mixture of exact softmax and uniform straight-through Jacobians in backward.
     """
     return _reprice_q_rank4_st_impl(q_rk4, u4, float(eta))
+
+
+def reprice_q4_rel_from_rank4(
+    q_rank4_logits: jax.Array,
+    q_opp_rank4_logits: jax.Array,
+    rank4_weights: jax.Array,
+    *,
+    valid_mask: jax.Array | None = None,
+) -> jax.Array:
+    """Reprice acting-seat and 3-opponent rank-4 logits into 4-seat relative utilities `[..., 4]` f32.
+
+    Matches CUDA `v72_dist_q_rank4_reprice_all4_kernel` (`v72_model_fwd.cu:285-315`) bit-for-bit:
+    - `q4_rel[..., 0] = sum(softmax(q_rank4_logits) * rank4_weights)` (acting seat, relative 0)
+    - `q4_rel[..., 1 + o] = sum(softmax(q_opp_rank4_logits[..., o, :]) * rank4_weights)` for
+      `o in (0, 1, 2)` (relative opponent seats +1 shimocha, +2 toimen, +3 kamicha).
+
+    Accepts `q_opp_rank4_logits` in either canonical `[..., 3, 4]` or flat `[..., 12]` layout.
+    When `valid_mask` (`[...]` bool/float) is supplied, illegal slots are masked to `0.0`.
+    """
+    q_act = _f32(q_rank4_logits)
+    if q_act.shape[-1] != 4:
+        raise ValueError(f"q_rank4_logits last dim must be 4, got shape {q_rank4_logits.shape}")
+    lead_shape = q_act.shape[:-1]
+    q_opp = _f32(q_opp_rank4_logits)
+    if q_opp.shape == lead_shape + (12,):
+        q_opp = q_opp.reshape(lead_shape + (3, 4))
+    elif q_opp.shape != lead_shape + (3, 4):
+        raise ValueError(
+            f"q_opp_rank4_logits shape {q_opp_rank4_logits.shape} incompatible with "
+            f"q_rank4_logits shape {q_rank4_logits.shape}; expected "
+            f"{lead_shape + (3, 4)} or {lead_shape + (12,)}"
+        )
+    w = _f32(rank4_weights)
+    if w.shape[-1] != 4:
+        raise ValueError(f"rank4_weights last dim must be 4, got shape {rank4_weights.shape}")
+    q_all = jnp.concatenate([q_act[..., None, :], q_opp], axis=-2)  # [..., 4_rel_seat, 4_rank]
+    probs = jax.nn.softmax(q_all, axis=-1)
+    if w.ndim == 1:
+        w_b = w
+    elif w.ndim == q_act.ndim:
+        w_b = w[..., None, :]
+    elif w.ndim < q_act.ndim and w.shape[:-1] == lead_shape[: w.ndim - 1]:
+        n_ins = (q_act.ndim - w.ndim) + 1
+        w_b = w.reshape(w.shape[:-1] + (1,) * n_ins + (4,))
+    else:
+        w_b = w
+    q4_rel = jnp.sum(probs * w_b, axis=-1)  # [..., 4] f32
+    if valid_mask is not None:
+        q4_rel = q4_rel * _f32(valid_mask)[..., None]
+    return q4_rel
+
+
+def _has_qboost_4seat_head(params: ParamsDict, cfg: V72ModelConfig) -> bool:
+    """Return True iff PrivQ 4-seat opponent rank-4 head is enabled and present in `params`."""
+    return bool(
+        cfg.is_priv_qcritic
+        and cfg.enable_dist_q_rank4
+        and cfg.enable_qboost_4seat
+        and ("scorer.w_q_rank4_opp" in params)
+        and ("scorer.b_q_rank4_opp" in params)
+    )
 
 
 @jax.custom_vjp
@@ -1174,6 +1238,7 @@ def _pack_shared_scorer_table(params: ParamsDict) -> jax.Array:
     )  # [35, W] bf16
 
 
+@overload
 def _edit_scorer_mlp_tail(
     params: ParamsDict,
     cfg: V72ModelConfig,
@@ -1182,7 +1247,36 @@ def _edit_scorer_mlp_tail(
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
     fix_qmse_jacobian: bool = False,
-) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    return_q_opp_rank4: Literal[False] = False,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]: ...
+
+
+@overload
+def _edit_scorer_mlp_tail(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    a_c: jax.Array,
+    *,
+    u4: jax.Array | None = None,
+    emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
+    return_q_opp_rank4: Literal[True],
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]: ...
+
+
+def _edit_scorer_mlp_tail(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    a_c: jax.Array,
+    *,
+    u4: jax.Array | None = None,
+    emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
+    return_q_opp_rank4: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array | None, jax.Array | None]
+    | tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]
+):
     """Shared EditScorer Layer-1 SiLU -> Layer-2 pre-act residual SiLU -> output head."""
     sc_hact = _bf16(jax.nn.silu(a_c))  # [..., W] bf16
 
@@ -1191,7 +1285,7 @@ def _edit_scorer_mlp_tail(
     v_c = _f32(mid_mm) + _f32(_bf16(params["scorer.b_mid"])) + _f32(sc_hact)
     sc_mid_act = _bf16(jax.nn.silu(v_c))  # [..., W] bf16
 
-    # Output Branch B: Distributional PrivQCritic + optional Regret head
+    # Output Branch B: Distributional PrivQCritic + optional Regret / 4-seat Opp-Rank4 heads
     if cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params):
         q_rk4 = _gemm_bf16_to_f32(sc_mid_act, params["scorer.w_q_rank4"]) + _f32(
             params["scorer.b_q_rank4"]
@@ -1211,7 +1305,15 @@ def _edit_scorer_mlp_tail(
             regret_logits = (
                 _gemm_bf16_to_f32(sc_mid_act, w_out)[..., 0] + _f32(params["scorer.b_out"])[0]
             )
-        return action_logits, q_rk4, regret_logits
+        if not return_q_opp_rank4:
+            return action_logits, q_rk4, regret_logits
+        q_opp_rk4: jax.Array | None = None
+        if _has_qboost_4seat_head(params, cfg):
+            q_opp_flat = _gemm_bf16_to_f32(sc_mid_act, params["scorer.w_q_rank4_opp"]) + _f32(
+                params["scorer.b_q_rank4_opp"]
+            )
+            q_opp_rk4 = q_opp_flat.reshape(sc_mid_act.shape[:-1] + (3, 4))
+        return action_logits, q_rk4, regret_logits, q_opp_rk4
 
     # Output Branch A: Actor policy logits (softcap=18.0) or linear scalar PrivQ
     w_out = _bf16(params["scorer.w_out"])[None, :]  # [1, W]
@@ -1221,6 +1323,8 @@ def _edit_scorer_mlp_tail(
         action_logits = cap * jnp.tanh(logits_raw / cap)
     else:
         action_logits = logits_raw
+    if return_q_opp_rank4:
+        return action_logits, None, None, None
     return action_logits, None, None
 
 
@@ -1235,6 +1339,36 @@ def _apply_chi_geom_emb(chi_oh: jax.Array, chi_geom_emb: jax.Array) -> jax.Array
     )
 
 
+@overload
+def edit_scorer_chosen_forward(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    encoded: jax.Array,
+    chosen_desc_i8: jax.Array,
+    *,
+    chosen_cand_feat_bf16: jax.Array | None = None,
+    u4: jax.Array | None = None,
+    emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
+    return_q_opp_rank4: Literal[False] = False,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]: ...
+
+
+@overload
+def edit_scorer_chosen_forward(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    encoded: jax.Array,
+    chosen_desc_i8: jax.Array,
+    *,
+    chosen_cand_feat_bf16: jax.Array | None = None,
+    u4: jax.Array | None = None,
+    emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
+    return_q_opp_rank4: Literal[True],
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]: ...
+
+
 def edit_scorer_chosen_forward(
     params: ParamsDict,
     cfg: V72ModelConfig,
@@ -1245,7 +1379,11 @@ def edit_scorer_chosen_forward(
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
     fix_qmse_jacobian: bool = False,
-) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    return_q_opp_rank4: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array | None, jax.Array | None]
+    | tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]
+):
     """Zero-scatter exact chosen-action EditScorer for PrivQCritic training (~25x less work).
 
     Instead of projecting all 34 tiles and scoring all TC candidates only to discard
@@ -1304,6 +1442,16 @@ def edit_scorer_chosen_forward(
             else _bf16(chosen_cand_feat_bf16)
         )
         a_c = a_c + _gemm_bf16_to_f32(ch_cf, params["scorer.w_cand_feat"])
+    if return_q_opp_rank4:
+        return _edit_scorer_mlp_tail(
+            params,
+            cfg,
+            a_c,
+            u4=u4,
+            emit_regret_head=emit_regret_head,
+            fix_qmse_jacobian=fix_qmse_jacobian,
+            return_q_opp_rank4=True,
+        )
     return _edit_scorer_mlp_tail(
         params,
         cfg,
@@ -1312,6 +1460,48 @@ def edit_scorer_chosen_forward(
         emit_regret_head=emit_regret_head,
         fix_qmse_jacobian=fix_qmse_jacobian,
     )
+
+
+@overload
+def edit_scorer_forward(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    encoded: jax.Array,
+    desc_i8: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    *,
+    desc_bk: jax.Array | None = None,
+    cand_feat_bf16: jax.Array | None = None,
+    cand_offsets: jax.Array | None = None,
+    legal_counts: jax.Array | None = None,
+    return_dense_bk: bool = False,
+    u4: jax.Array | None = None,
+    emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
+    return_q_opp_rank4: Literal[False] = False,
+    custom_gather_fn: Any = None,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]: ...
+
+
+@overload
+def edit_scorer_forward(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    encoded: jax.Array,
+    desc_i8: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    *,
+    desc_bk: jax.Array | None = None,
+    cand_feat_bf16: jax.Array | None = None,
+    cand_offsets: jax.Array | None = None,
+    legal_counts: jax.Array | None = None,
+    return_dense_bk: bool = False,
+    u4: jax.Array | None = None,
+    emit_regret_head: bool = False,
+    fix_qmse_jacobian: bool = False,
+    return_q_opp_rank4: Literal[True],
+    custom_gather_fn: Any = None,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]: ...
 
 
 def edit_scorer_forward(
@@ -1329,14 +1519,22 @@ def edit_scorer_forward(
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
     fix_qmse_jacobian: bool = False,
+    return_q_opp_rank4: bool = False,
     custom_gather_fn: Any = None,
-) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+) -> (
+    tuple[jax.Array, jax.Array | None, jax.Array | None]
+    | tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]
+):
     """Exact Hydra3 v7.2/v7.3 EditScorer (desc_i8/desc_bk decode + pre-act residual inside SiLU).
 
     When `desc_bk` (or `cand_offsets` and `legal_counts`) are provided, executes the zero-scatter
     dense MXU [B, 32] path (guaranteed >= 30 mathematical max legal actions in Riichi
     Mahjong), eliminating 163k-row VPU scatter-add bottlenecks in backward (~10x faster
     on TPU v6e while remaining 100% bit-faithful to CUDA).
+
+    When `return_q_opp_rank4=True`, returns a 4-tuple appending `q_opp_rank4_logits`
+    (`[B, 32, 3, 4]` dense or `[TC, 3, 4]` compact f32, masked to `0.0` on illegal slots) when
+    `cfg.enable_qboost_4seat` is enabled and `scorer.w_q_rank4_opp` is present, else `None`.
     """
     B = encoded.shape[0]
     W_dim = encoded.shape[-1]
@@ -1424,10 +1622,11 @@ def edit_scorer_forward(
             chi_oh_bk = _decode_chi_geom_onehot(r_bk) * vf_f32[..., None]
             a_bk = a_bk + _apply_chi_geom_emb(chi_oh_bk, params["scorer.chi_geom_emb"])
         if cand_feat_bf16 is not None and ("scorer.w_cand_feat" in params):
-            cf_bk = (
-                cand_feat_bf16
-                if cand_feat_bf16.ndim == 3
-                else cand_feat_bf16[
+            if cand_feat_bf16.ndim == 3:
+                cf_bk = cand_feat_bf16
+            else:
+                assert cand_offsets is not None
+                cf_bk = cand_feat_bf16[
                     jnp.where(
                         valid_bk,
                         jnp.minimum(
@@ -1437,23 +1636,38 @@ def edit_scorer_forward(
                         0,
                     )
                 ]
-            )
             a_bk = a_bk + _gemm_bf16_to_f32(_bf16(cf_bk) * vf_bf, params["scorer.w_cand_feat"])
 
-        logits_bk, q_rk4_bk, regret_bk = _edit_scorer_mlp_tail(
-            params,
-            cfg,
-            a_bk,
-            u4=u4,
-            emit_regret_head=emit_regret_head,
-            fix_qmse_jacobian=fix_qmse_jacobian,
-        )
-        if return_dense_bk or desc_i8 is None or cand_offsets is None:
-            return (
-                logits_bk * vf_f32,
-                (q_rk4_bk * vf_f32[..., None]) if q_rk4_bk is not None else None,
-                (regret_bk * vf_f32) if regret_bk is not None else None,
+        q_opp_rk4_bk: jax.Array | None = None
+        if return_q_opp_rank4:
+            logits_bk, q_rk4_bk, regret_bk, q_opp_rk4_bk = _edit_scorer_mlp_tail(
+                params,
+                cfg,
+                a_bk,
+                u4=u4,
+                emit_regret_head=emit_regret_head,
+                fix_qmse_jacobian=fix_qmse_jacobian,
+                return_q_opp_rank4=True,
             )
+        else:
+            logits_bk, q_rk4_bk, regret_bk = _edit_scorer_mlp_tail(
+                params,
+                cfg,
+                a_bk,
+                u4=u4,
+                emit_regret_head=emit_regret_head,
+                fix_qmse_jacobian=fix_qmse_jacobian,
+            )
+        if return_dense_bk or desc_i8 is None or cand_offsets is None:
+            out_logits = logits_bk * vf_f32
+            out_q4 = (q_rk4_bk * vf_f32[..., None]) if q_rk4_bk is not None else None
+            out_reg = (regret_bk * vf_f32) if regret_bk is not None else None
+            if return_q_opp_rank4:
+                out_q_opp = (
+                    (q_opp_rk4_bk * vf_f32[..., None, None]) if q_opp_rk4_bk is not None else None
+                )
+                return out_logits, out_q4, out_reg, out_q_opp
+            return out_logits, out_q4, out_reg
         TC = desc_i8.shape[0]
         offs_i32 = cand_offsets.astype(jnp.int32)[:, None]
         flat_dst = jnp.where(valid_bk, offs_i32 + slot_k, TC)  # [B, 32] -> dummy TC slot
@@ -1473,10 +1687,20 @@ def edit_scorer_forward(
             regret_logits = (
                 jnp.zeros((TC + 1,), dtype=jnp.float32).at[flat_dst].add(regret_bk * vf_f32)[:TC]
             )
+        if return_q_opp_rank4:
+            q_opp_rk4: jax.Array | None = None
+            if q_opp_rk4_bk is not None:
+                q_opp_rk4 = (
+                    jnp.zeros((TC + 1, 3, 4), dtype=jnp.float32)
+                    .at[flat_dst]
+                    .add(q_opp_rk4_bk * vf_f32[..., None, None])[:TC]
+                )
+            return action_logits, q_rk4, regret_logits, q_opp_rk4
         return action_logits, q_rk4, regret_logits
 
     assert desc_i8 is not None and cand_game_id is not None
     TC = desc_i8.shape[0]
+    valid_g = cand_game_id.astype(jnp.int32) < B
 
     if custom_gather_fn is not None:
         sc_hact = custom_gather_fn(
@@ -1502,11 +1726,22 @@ def edit_scorer_forward(
                 regret_logits = (
                     _gemm_bf16_to_f32(sc_mid_act, w_out)[:, 0] + _f32(params["scorer.b_out"])[0]
                 )
-            return action_logits, q_rk4, regret_logits
+            if not return_q_opp_rank4:
+                return action_logits, q_rk4, regret_logits
+            q_opp_cg: jax.Array | None = None
+            if _has_qboost_4seat_head(params, cfg):
+                q_opp_cg = (
+                    _gemm_bf16_to_f32(sc_mid_act, params["scorer.w_q_rank4_opp"])
+                    + _f32(params["scorer.b_q_rank4_opp"])[None, :]
+                ).reshape(TC, 3, 4) * valid_g[:, None, None].astype(jnp.float32)
+            return action_logits, q_rk4, regret_logits, q_opp_cg
         w_out = _bf16(params["scorer.w_out"])[None, :]
         logits_raw = _gemm_bf16_to_f32(sc_mid_act, w_out)[:, 0] + _f32(params["scorer.b_out"])[0]
         cap = 0.0 if cfg.is_priv_qcritic else cfg.logit_softcap
-        return (cap * jnp.tanh(logits_raw / cap) if cap > 0.0 else logits_raw), None, None
+        out_l = cap * jnp.tanh(logits_raw / cap) if cap > 0.0 else logits_raw
+        if return_q_opp_rank4:
+            return out_l, None, None, None
+        return out_l, None, None
 
     # Fallback ragged gather path (when cand_offsets/legal_counts are omitted)
     r = desc_i8.astype(jnp.int32)  # [TC, 16]
@@ -1528,7 +1763,6 @@ def edit_scorer_forward(
     state_flat = state_74.reshape(B * 74, W_dim)
 
     tc_idx = jnp.arange(TC, dtype=jnp.int32)
-    valid_g = cand_game_id.astype(jnp.int32) < B
     sent_g = jnp.where(valid_g, g, tc_idx % jnp.int32(B))
     sentinel = sent_g * jnp.int32(74) + jnp.int32(73)
     base = g * jnp.int32(74)
@@ -1554,6 +1788,19 @@ def edit_scorer_forward(
     if cand_feat_bf16 is not None and ("scorer.w_cand_feat" in params):
         cf_c = _bf16(cand_feat_bf16) * valid_g[:, None].astype(jnp.bfloat16)
         a_c = a_c + _gemm_bf16_to_f32(cf_c, params["scorer.w_cand_feat"])
+    if return_q_opp_rank4:
+        out_l, out_q4, out_reg, out_q_opp = _edit_scorer_mlp_tail(
+            params,
+            cfg,
+            a_c,
+            u4=u4,
+            emit_regret_head=emit_regret_head,
+            fix_qmse_jacobian=fix_qmse_jacobian,
+            return_q_opp_rank4=True,
+        )
+        if out_q_opp is not None:
+            out_q_opp = out_q_opp * valid_g[:, None, None].astype(jnp.float32)
+        return out_l, out_q4, out_reg, out_q_opp
     return _edit_scorer_mlp_tail(
         params,
         cfg,
@@ -2567,9 +2814,11 @@ def forward_model(
             return enc_b39_cache
 
         # 4. Zero-copy enc_sb EditScorer (ZERO [B, 39, W] materialization!)
+        want_q_opp = _has_qboost_4seat_head(params, cfg)
         action_logits = None
         q_rank4_logits = None
         regret_logits = None
+        q_opp_rank4_logits: jax.Array | None = None
         if chosen_desc_i8 is not None:
             chosen_fn = ops.get("edit_scorer_chosen")
             chosen_supports_v73 = (chosen_fn is not None) and _fn_accepts_kwarg(
@@ -2634,8 +2883,13 @@ def forward_model(
             all_k_supports_v73 = (all_k_fn is not None) and _fn_accepts_kwarg(
                 all_k_fn, "cand_feat_bf16"
             )
-            use_all_k_kernel = (all_k_fn is not None) and (
-                (not (has_v73_scorer or cf_bf is not None)) or all_k_supports_v73
+            all_k_supports_qb4 = (all_k_fn is not None) and _fn_accepts_kwarg(
+                all_k_fn, "return_q_opp_rank4"
+            )
+            use_all_k_kernel = (
+                (all_k_fn is not None)
+                and ((not (has_v73_scorer or cf_bf is not None)) or all_k_supports_v73)
+                and ((not want_q_opp) or all_k_supports_qb4)
             )
             if use_all_k_kernel and all_k_fn is not None and _fn_accepts_kwarg(all_k_fn, "enc_sb"):
                 kw_f = (
@@ -2645,22 +2899,41 @@ def forward_model(
                 )
                 if all_k_supports_v73 and cf_bf is not None:
                     kw_f["cand_feat_bf16"] = cf_bf
-                action_logits, q_rank4_logits, regret_logits = all_k_fn(
-                    params,
-                    cfg,
-                    None,
-                    desc_i8,
-                    cand_game_id,
-                    desc_bk=desc_bk,
-                    cand_offsets=cand_offsets,
-                    legal_counts=legal_counts,
-                    return_dense_bk=return_dense_bk,
-                    u4=u4,
-                    emit_regret_head=emit_regret_head,
-                    enc_sb=enc_sb,
-                    orig_B=orig_B,
-                    **kw_f,
-                )
+                if want_q_opp:
+                    action_logits, q_rank4_logits, regret_logits, q_opp_rank4_logits = all_k_fn(
+                        params,
+                        cfg,
+                        None,
+                        desc_i8,
+                        cand_game_id,
+                        desc_bk=desc_bk,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        return_q_opp_rank4=True,
+                        enc_sb=enc_sb,
+                        orig_B=orig_B,
+                        **kw_f,
+                    )
+                else:
+                    action_logits, q_rank4_logits, regret_logits = all_k_fn(
+                        params,
+                        cfg,
+                        None,
+                        desc_i8,
+                        cand_game_id,
+                        desc_bk=desc_bk,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        enc_sb=enc_sb,
+                        orig_B=orig_B,
+                        **kw_f,
+                    )
             elif (
                 use_all_k_kernel and all_k_fn is not None and _fn_accepts_kwarg(all_k_fn, "desc_bk")
             ):
@@ -2671,37 +2944,75 @@ def forward_model(
                 )
                 if all_k_supports_v73 and cf_bf is not None:
                     kw_f["cand_feat_bf16"] = cf_bf
-                action_logits, q_rank4_logits, regret_logits = all_k_fn(
-                    params,
-                    cfg,
-                    _get_enc_b39(),
-                    desc_i8,
-                    cand_game_id,
-                    desc_bk=desc_bk,
-                    cand_offsets=cand_offsets,
-                    legal_counts=legal_counts,
-                    return_dense_bk=return_dense_bk,
-                    u4=u4,
-                    emit_regret_head=emit_regret_head,
-                    **kw_f,
-                )
+                if want_q_opp:
+                    action_logits, q_rank4_logits, regret_logits, q_opp_rank4_logits = all_k_fn(
+                        params,
+                        cfg,
+                        _get_enc_b39(),
+                        desc_i8,
+                        cand_game_id,
+                        desc_bk=desc_bk,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        return_q_opp_rank4=True,
+                        **kw_f,
+                    )
+                else:
+                    action_logits, q_rank4_logits, regret_logits = all_k_fn(
+                        params,
+                        cfg,
+                        _get_enc_b39(),
+                        desc_i8,
+                        cand_game_id,
+                        desc_bk=desc_bk,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        **kw_f,
+                    )
             else:
-                action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
-                    params,
-                    cfg,
-                    _get_enc_b39(),
-                    desc_i8,
-                    cand_game_id,
-                    desc_bk=desc_bk,
-                    cand_feat_bf16=cf_bf,
-                    cand_offsets=cand_offsets,
-                    legal_counts=legal_counts,
-                    return_dense_bk=return_dense_bk,
-                    u4=u4,
-                    emit_regret_head=emit_regret_head,
-                    fix_qmse_jacobian=fix_qmse_jacobian,
-                    custom_gather_fn=ops.get("edit_scorer_gather"),
-                )
+                if want_q_opp:
+                    action_logits, q_rank4_logits, regret_logits, q_opp_rank4_logits = (
+                        edit_scorer_forward(
+                            params,
+                            cfg,
+                            _get_enc_b39(),
+                            desc_i8,
+                            cand_game_id,
+                            desc_bk=desc_bk,
+                            cand_feat_bf16=cf_bf,
+                            cand_offsets=cand_offsets,
+                            legal_counts=legal_counts,
+                            return_dense_bk=return_dense_bk,
+                            u4=u4,
+                            emit_regret_head=emit_regret_head,
+                            fix_qmse_jacobian=fix_qmse_jacobian,
+                            return_q_opp_rank4=True,
+                            custom_gather_fn=ops.get("edit_scorer_gather"),
+                        )
+                    )
+                else:
+                    action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
+                        params,
+                        cfg,
+                        _get_enc_b39(),
+                        desc_i8,
+                        cand_game_id,
+                        desc_bk=desc_bk,
+                        cand_feat_bf16=cf_bf,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        fix_qmse_jacobian=fix_qmse_jacobian,
+                        custom_gather_fn=ops.get("edit_scorer_gather"),
+                    )
 
         # 5. Zero-copy enc_sb ValueHead (XLA batched PMA-4 + single-dot K=16 VJP; beats Pallas on v6e!)
         rank4_logits = None
@@ -2740,6 +3051,7 @@ def forward_model(
             b1_probs=b1_probs,
             b2_wait_logits=b2_wait_logits,
             b2_danger_logits=b2_danger_logits,
+            q_opp_rank4_logits=q_opp_rank4_logits,
         )
 
     encoded = backbone_forward(
@@ -2755,9 +3067,11 @@ def forward_model(
     )
 
     ops = kernel_ops or {}
+    want_q_opp = _has_qboost_4seat_head(params, cfg)
     action_logits = None
     q_rank4_logits = None
     regret_logits = None
+    q_opp_rank4_logits = None
     if chosen_desc_i8 is not None:
         chosen_fn = ops.get("edit_scorer_chosen")
         chosen_supports_v73 = (chosen_fn is not None) and _fn_accepts_kwarg(
@@ -2799,8 +3113,13 @@ def forward_model(
         all_k_supports_v73 = (all_k_fn is not None) and _fn_accepts_kwarg(
             all_k_fn, "cand_feat_bf16"
         )
-        use_all_k_kernel = (all_k_fn is not None) and (
-            (not (has_v73_scorer or cand_feat_bf16 is not None)) or all_k_supports_v73
+        all_k_supports_qb4 = (all_k_fn is not None) and _fn_accepts_kwarg(
+            all_k_fn, "return_q_opp_rank4"
+        )
+        use_all_k_kernel = (
+            (all_k_fn is not None)
+            and ((not (has_v73_scorer or cand_feat_bf16 is not None)) or all_k_supports_v73)
+            and ((not want_q_opp) or all_k_supports_qb4)
         )
         if use_all_k_kernel and all_k_fn is not None:
             fn_target = getattr(all_k_fn, "func", all_k_fn)
@@ -2814,33 +3133,125 @@ def forward_model(
             if all_k_supports_v73 and cand_feat_bf16 is not None:
                 kw_f["cand_feat_bf16"] = cand_feat_bf16
             if accepts_desc_bk:
-                action_logits, q_rank4_logits, regret_logits = all_k_fn(
-                    params,
-                    cfg,
-                    encoded,
-                    desc_i8,
-                    cand_game_id,
-                    desc_bk=desc_bk,
-                    cand_offsets=cand_offsets,
-                    legal_counts=legal_counts,
-                    return_dense_bk=return_dense_bk,
-                    u4=u4,
-                    emit_regret_head=emit_regret_head,
-                    **kw_f,
-                )
+                if want_q_opp:
+                    action_logits, q_rank4_logits, regret_logits, q_opp_rank4_logits = all_k_fn(
+                        params,
+                        cfg,
+                        encoded,
+                        desc_i8,
+                        cand_game_id,
+                        desc_bk=desc_bk,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        return_q_opp_rank4=True,
+                        **kw_f,
+                    )
+                else:
+                    action_logits, q_rank4_logits, regret_logits = all_k_fn(
+                        params,
+                        cfg,
+                        encoded,
+                        desc_i8,
+                        cand_game_id,
+                        desc_bk=desc_bk,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        **kw_f,
+                    )
             elif desc_i8 is not None and cand_game_id is not None:
-                action_logits, q_rank4_logits, regret_logits = all_k_fn(
-                    params,
-                    cfg,
-                    encoded,
-                    desc_i8,
-                    cand_game_id,
-                    cand_offsets=cand_offsets,
-                    legal_counts=legal_counts,
-                    return_dense_bk=return_dense_bk,
-                    u4=u4,
-                    emit_regret_head=emit_regret_head,
-                    **kw_f,
+                if want_q_opp:
+                    action_logits, q_rank4_logits, regret_logits, q_opp_rank4_logits = all_k_fn(
+                        params,
+                        cfg,
+                        encoded,
+                        desc_i8,
+                        cand_game_id,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        return_q_opp_rank4=True,
+                        **kw_f,
+                    )
+                else:
+                    action_logits, q_rank4_logits, regret_logits = all_k_fn(
+                        params,
+                        cfg,
+                        encoded,
+                        desc_i8,
+                        cand_game_id,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        **kw_f,
+                    )
+            else:
+                if want_q_opp:
+                    action_logits, q_rank4_logits, regret_logits, q_opp_rank4_logits = (
+                        edit_scorer_forward(
+                            params,
+                            cfg,
+                            encoded,
+                            desc_i8,
+                            cand_game_id,
+                            desc_bk=desc_bk,
+                            cand_feat_bf16=cand_feat_bf16,
+                            cand_offsets=cand_offsets,
+                            legal_counts=legal_counts,
+                            return_dense_bk=return_dense_bk,
+                            u4=u4,
+                            emit_regret_head=emit_regret_head,
+                            fix_qmse_jacobian=fix_qmse_jacobian,
+                            return_q_opp_rank4=True,
+                            custom_gather_fn=ops.get("edit_scorer_gather"),
+                        )
+                    )
+                else:
+                    action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
+                        params,
+                        cfg,
+                        encoded,
+                        desc_i8,
+                        cand_game_id,
+                        desc_bk=desc_bk,
+                        cand_feat_bf16=cand_feat_bf16,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        fix_qmse_jacobian=fix_qmse_jacobian,
+                        custom_gather_fn=ops.get("edit_scorer_gather"),
+                    )
+        else:
+            if want_q_opp:
+                action_logits, q_rank4_logits, regret_logits, q_opp_rank4_logits = (
+                    edit_scorer_forward(
+                        params,
+                        cfg,
+                        encoded,
+                        desc_i8,
+                        cand_game_id,
+                        desc_bk=desc_bk,
+                        cand_feat_bf16=cand_feat_bf16,
+                        cand_offsets=cand_offsets,
+                        legal_counts=legal_counts,
+                        return_dense_bk=return_dense_bk,
+                        u4=u4,
+                        emit_regret_head=emit_regret_head,
+                        fix_qmse_jacobian=fix_qmse_jacobian,
+                        return_q_opp_rank4=True,
+                        custom_gather_fn=ops.get("edit_scorer_gather"),
+                    )
                 )
             else:
                 action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
@@ -2859,23 +3270,6 @@ def forward_model(
                     fix_qmse_jacobian=fix_qmse_jacobian,
                     custom_gather_fn=ops.get("edit_scorer_gather"),
                 )
-        else:
-            action_logits, q_rank4_logits, regret_logits = edit_scorer_forward(
-                params,
-                cfg,
-                encoded,
-                desc_i8,
-                cand_game_id,
-                desc_bk=desc_bk,
-                cand_feat_bf16=cand_feat_bf16,
-                cand_offsets=cand_offsets,
-                legal_counts=legal_counts,
-                return_dense_bk=return_dense_bk,
-                u4=u4,
-                emit_regret_head=emit_regret_head,
-                fix_qmse_jacobian=fix_qmse_jacobian,
-                custom_gather_fn=ops.get("edit_scorer_gather"),
-            )
 
     rank4_logits = None
     hlgauss_logits = None
@@ -2905,4 +3299,5 @@ def forward_model(
         b1_probs=b1_probs,
         b2_wait_logits=b2_wait_logits,
         b2_danger_logits=b2_danger_logits,
+        q_opp_rank4_logits=q_opp_rank4_logits,
     )
