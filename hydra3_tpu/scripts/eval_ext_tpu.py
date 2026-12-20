@@ -1,10 +1,10 @@
 """Canonical 8,192g Double-Buffered TPU External Evaluator CLI (ADR-V72-054).
 
-Runs Hero Hydra3 v7.2 against Mortal-0308 (FP32), Epsilon-Prism v760 (TF32), Hydra 7.1.1 (BF16),
-or Hydra 7.2 (BF16) natively on TPU v6e-1 with 100% CUDA-compatible mirror-quad seeding
-(`seed 91000` / `81000`), bidirectional `1v3`/`3v1`, K=8 cross-fitted 20-ch AIVAT ridge,
-Student-t 95% CIs, Hotelling T^2, Hausman z, pure 1v3 combat telemetry, optional XProf capture,
-and ClearML-compatible JSON output.
+Runs Hero Hydra3 v7.2/v7.3 against Mortal-0308 (FP32), Epsilon-Prism v760 (TF32),
+Hydra 7.1.1 (BF16), or Hydra 7.2/v7.3 (BF16) natively on TPU v6e-1 with 100% CUDA-compatible
+mirror-quad seeding (`seed 91000` / `81000`), bidirectional `1v3`/`3v1`, K=8 cross-fitted
+20-ch AIVAT ridge, Student-t 95% CIs, Hotelling T^2, Hausman z, pure 1v3 combat telemetry,
+optional XProf capture, and ClearML-compatible JSON output.
 """
 
 from __future__ import annotations
@@ -28,9 +28,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Native TPU v6e-1 canonical external evaluator (Mortal / Epsilon / v71 / v72)."
     )
-    ap.add_argument("--cand-ckpt", required=True, help="Hero Hydra3 v7.2 safetensors checkpoint.")
-    ap.add_argument("--cand-arch", default="14m", help="Hero v7.2 preset (default: 14m).")
+    ap.add_argument(
+        "--cand-ckpt", required=True, help="Hero Hydra3 v7.2/v7.3 safetensors checkpoint."
+    )
+    ap.add_argument("--cand-arch", default="14m", help="Hero v7.2/v7.3 preset (default: 14m).")
     ap.add_argument("--cand-prec", default="bf16", choices=("bf16", "tf32", "fp32"))
+    ap.add_argument(
+        "--wire-version",
+        type=int,
+        default=6,
+        choices=(6, 7),
+        help="Hero wire version (6=Hydra 7.2 default, 7=Hydra 7.3 opt-in).",
+    )
     ap.add_argument(
         "--opp-type",
         required=True,
@@ -38,7 +47,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Opponent engine family.",
     )
     ap.add_argument("--opp-ckpt", required=True, help="Opponent checkpoint / weights path.")
-    ap.add_argument("--opp-arch", default="14m", help="Opponent v7.2 preset (when --opp-type v72).")
+    ap.add_argument(
+        "--opp-arch", default="14m", help="Opponent v7.2/v7.3 preset (when --opp-type v72)."
+    )
+    ap.add_argument(
+        "--opp-wire-version",
+        type=int,
+        default=6,
+        choices=(6, 7),
+        help="Opponent wire version when --opp-type v72 (6=Hydra 7.2 default, 7=Hydra 7.3 opt-in).",
+    )
     ap.add_argument(
         "--opp-prec",
         default="auto",
@@ -144,8 +162,11 @@ def _print_summary(rec: dict[str, Any]) -> None:
     ci_hi = 120.0 * float(rec["arena_pl_raw_ci95_hi"])
     cs_lo = float(rec["arena_pl120_cs95_lo"])
     cs_hi = float(rec["arena_pl120_cs95_hi"])
+    wire_v = int(rec.get("wire_version", rec.get("cand_wire_version", 6)))
+    opp_wire_v = int(rec.get("opp_wire_version", 6))
+    wire_tag = f" wire=v{wire_v}/v{opp_wire_v}" if (wire_v >= 7 or opp_wire_v >= 7) else ""
     print(
-        f"[eval-ext-tpu] opp={rec['opp_type']}({rec['opp_prec']}) "
+        f"[eval-ext-tpu] opp={rec['opp_type']}({rec['opp_prec']}){wire_tag} "
         f"games={rec['games_completed']} quads={rec['quads_completed']} "
         f"seed={rec['seed']} bidir={rec['bidirectional']} "
         f"speed={rec['games_per_sec']:.2f} g/s wall={rec['eval_wall_s']:.2f}s"
@@ -197,17 +218,25 @@ def main(argv: list[str] | None = None) -> int:
     if str(tpu_pkg_root) not in sys.path:
         sys.path.insert(0, str(tpu_pkg_root))
 
-    from hydra3_tpu.ext.eval_ext_tpu import ExtEvalConfig, evaluate_ext_tpu
+    from hydra3_tpu.ext.eval_ext_tpu import (
+        ExtEvalConfig,
+        atomic_write_json,
+        evaluate_ext_tpu,
+    )
 
+    wire_v = int(args.wire_version)
+    opp_wire_v = int(args.opp_wire_version)
     cfg = ExtEvalConfig(
         cand_ckpt=str(args.cand_ckpt),
         cand_arch=str(args.cand_arch),
         cand_prec=str(args.cand_prec),
+        cand_wire_version=wire_v,
         opp_type=str(args.opp_type),
         opp_ckpt=str(args.opp_ckpt),
         opp_arch=str(args.opp_arch),
         opp_prec=str(args.opp_prec),
         opp_fp32=bool(args.opp_fp32),
+        opp_wire_version=opp_wire_v,
         tables_dir=str(args.tables_dir),
         games=int(args.games),
         cohort_batch=int(args.cohort_batch),
@@ -222,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         kernel_backend=args.kernel_backend,
         num_threads=int(args.num_threads),
         max_ticks=int(args.max_ticks),
-        json_out=str(args.json_out),
+        json_out="",
         dump_replays_out=str(args.dump_replays_out),
         dump_replays_games=int(args.dump_replays_games),
         profile_xprof_dir=str(args.profile_xprof_dir),
@@ -231,6 +260,10 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     summary = evaluate_ext_tpu(cfg)
+    summary["wire_version"] = wire_v
+    summary["opp_wire_version"] = opp_wire_v
+    if args.json_out:
+        atomic_write_json(args.json_out, summary)
     _print_summary(summary)
 
     if args.clearml_log:

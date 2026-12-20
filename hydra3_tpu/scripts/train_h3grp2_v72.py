@@ -1,7 +1,7 @@
 """Train and verify the 25D Markov 24-Perm H3GRP2 V_GRP Model from Live MahCu Hanchans.
 
 Collects real hanchan `(kyoku_start_state -> final_hanchan_24perm_rank)` trajectories from
-`MahCuTpuPool` driven by a v7.2 Actor checkpoint (or random/actor exploration mix for full
+`MahCuTpuPool` driven by a v7.2/v7.3 Actor checkpoint (or random/actor exploration mix for full
 East/South/West/Oorasu/tobi score-state coverage), splits strictly by `hanchan_id` (zero
 leakage), trains `H3GRP2` via `h3grp2_train_step` (AdamW + cosine LR + EMA + best-val-NLL
 checkpointing), benchmarks against the smooth Plackett-Luce baseline (NLL, Brier, ECE), and
@@ -23,7 +23,13 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
-from hydra3_tpu.config import V72ModelConfig, detect_tpu_kernel_config, payoff_vector
+from hydra3_tpu.config import (
+    WIRE_VERSION_V72,
+    WIRE_VERSION_V73,
+    V72ModelConfig,
+    detect_tpu_kernel_config,
+    payoff_vector,
+)
 from hydra3_tpu.eval_tpu import eval_infer_params_to_dict, pack_eval_infer_params
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
 from hydra3_tpu.model import forward_model
@@ -77,6 +83,7 @@ class KyokuDataset:
     source_hanchan_id: np.ndarray | None = None  # [N] i32 parent group id for leak-free splits
     sample_weight: np.ndarray | None = None  # [N] f32 (1.0 natural, 0.35 Markov branches)
     n_markov_hanchans: int = 0
+    wire_version: int = WIRE_VERSION_V72
 
     def resolved_source_ids(self) -> np.ndarray:
         if self.source_hanchan_id is not None:
@@ -116,6 +123,7 @@ class KyokuDataset:
             source_hanchan_id=src_ids,
             sample_weight=sw,
             n_markov_hanchans=markov_h,
+            wire_version=int(self.wire_version),
         )
 
     @classmethod
@@ -125,6 +133,12 @@ class KyokuDataset:
             raise ValueError("KyokuDataset.concat requires at least one non-empty dataset")
         if len(non_empty) == 1:
             return non_empty[0]
+        wvs = {int(p.wire_version) for p in non_empty}
+        if len(wvs) > 1:
+            raise ValueError(
+                f"KyokuDataset.concat requires matching wire_version across parts, got {sorted(wvs)}"
+            )
+        wv = next(iter(wvs))
         h_ids = np.concatenate([p.hanchan_id for p in non_empty], axis=0)
         src_ids = np.concatenate([p.resolved_source_ids() for p in non_empty], axis=0)
         sw = np.concatenate([p.resolved_sample_weights() for p in non_empty], axis=0)
@@ -148,6 +162,7 @@ class KyokuDataset:
             source_hanchan_id=src_ids,
             sample_weight=sw,
             n_markov_hanchans=int(np.unique(h_ids[sw < 0.99]).size),
+            wire_version=wv,
         )
 
     def save_npz(self, path: str | Path) -> None:
@@ -167,6 +182,7 @@ class KyokuDataset:
             kyotaku=self.kyotaku,
             scores_pts=self.scores_pts,
             init_wind=self.init_wind,
+            wire_version=np.asarray(int(self.wire_version), dtype=np.int32),
         )
 
     @classmethod
@@ -185,6 +201,11 @@ class KyokuDataset:
         )
         gk = np.asarray(d["grand_kyoku"], dtype=np.int32)
         sc = np.asarray(d["scores_pts"], dtype=np.float32)
+        wv = _validate_wire_version(
+            int(np.asarray(d["wire_version"]).reshape(-1)[0])
+            if "wire_version" in d
+            else WIRE_VERSION_V72
+        )
         return cls(
             x_cur=np.asarray(d["x_cur"], dtype=np.float32),
             x_next=np.asarray(d["x_next"], dtype=np.float32),
@@ -203,6 +224,7 @@ class KyokuDataset:
             source_hanchan_id=src_ids,
             sample_weight=sw,
             n_markov_hanchans=int(np.unique(h_ids[sw < 0.99]).size) if h_ids.size > 0 else 0,
+            wire_version=wv,
         )
 
 
@@ -304,6 +326,131 @@ def _import_mahcu_tpu_ext() -> Any:
     return mext
 
 
+def _validate_wire_version(wire_version: int) -> int:
+    wv = int(wire_version)
+    if wv not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+        raise ValueError(
+            f"Unsupported wire_version={wire_version!r}; expected "
+            f"{WIRE_VERSION_V72} (v7.2) or {WIRE_VERSION_V73} (v7.3)."
+        )
+    return wv
+
+
+def _make_tpu_pool(
+    mext: Any,
+    tables_dir: str,
+    batch_per_cohort: int,
+    num_cohorts: int,
+    num_threads: int,
+    seed: int,
+    *,
+    wire_version: int = WIRE_VERSION_V72,
+) -> Any:
+    """Construct `MahCuTpuPool`, omitting `wire_version` on v6 for older `.so` compatibility."""
+    wv = _validate_wire_version(wire_version)
+    if wv >= WIRE_VERSION_V73:
+        try:
+            pool = mext.MahCuTpuPool(
+                str(tables_dir),
+                int(batch_per_cohort),
+                int(num_cohorts),
+                int(num_threads),
+                int(seed),
+                0,
+                16,
+                wire_version=wv,
+            )
+        except TypeError as exc:
+            raise RuntimeError(
+                f"wire_version={wv} requires a `_mahcu_tpu_ext.MahCuTpuPool` build supporting "
+                "`wire_version`; rebuild `hydra3_tpu/cpp` before running with `--wire-version 7`."
+            ) from exc
+        pool_wv = getattr(pool, "wire_version", None)
+        if pool_wv is not None and int(pool_wv) != wv:
+            raise RuntimeError(
+                f"Requested MahCuTpuPool wire_version={wv}, got pool.wire_version={pool_wv}."
+            )
+        return pool
+    return mext.MahCuTpuPool(
+        str(tables_dir),
+        int(batch_per_cohort),
+        int(num_cohorts),
+        int(num_threads),
+        int(seed),
+        0,
+        16,
+    )
+
+
+def _validate_v73_views(views: list[dict[str, Any]], wire_version: int) -> None:
+    if int(wire_version) < WIRE_VERSION_V73:
+        return
+    for c, v in enumerate(views):
+        missing = [k for k in ("tok_ext_u16", "cand_feat_u16") if v.get(k) is None]
+        if missing:
+            raise RuntimeError(
+                f"wire_version={wire_version} requires {missing} in MahCuTpuPool.views({c}); "
+                "rebuild `hydra3_tpu/cpp` with Hydra 7.3 wire support."
+            )
+
+
+def _extract_v73_view_inputs(
+    view: dict[str, Any],
+    sharding: Any,
+    *,
+    wire_version: int,
+) -> tuple[jax.Array | None, jax.Array | None]:
+    if int(wire_version) < WIRE_VERSION_V73:
+        return None, None
+    tok_ext = view.get("tok_ext_u16")
+    cand_feat = view.get("cand_feat_u16")
+    if tok_ext is None or cand_feat is None:
+        missing = [k for k in ("tok_ext_u16", "cand_feat_u16") if view.get(k) is None]
+        raise RuntimeError(
+            f"wire_version={wire_version} requires {missing} in MahCuTpuPool view; "
+            "rebuild `hydra3_tpu/cpp` with Hydra 7.3 wire support."
+        )
+    return (
+        jax.device_put(np.asarray(tok_ext), sharding),
+        jax.device_put(np.asarray(cand_feat), sharding),
+    )
+
+
+def _load_actor_rollout_state(
+    actor_ckpts: list[str],
+    actor_arch: str,
+    *,
+    wire_version: int,
+    sharding: Any,
+    kernel_ops: dict[str, Any],
+    ood_eps: float,
+    rollout_temp: float,
+) -> tuple[list[Any], Any]:
+    wv = _validate_wire_version(wire_version)
+    is_v73 = wv >= WIRE_VERSION_V73
+    actor_infs: list[Any] = []
+    act_step_fn: Any = None
+    if actor_ckpts:
+        actor_cfg = V72ModelConfig.from_preset(actor_arch, is_priv_qcritic=False, wire_version=wv)
+        for ckpt in actor_ckpts:
+            p = jax.device_put(load_safetensors_params(ckpt, actor_cfg, strict=True), sharding)
+            inf = pack_eval_infer_params(p, actor_cfg, None)
+            if is_v73 and (
+                inf.stem_w_ext is None
+                or inf.scorer_w_hero_seat is None
+                or inf.scorer_chi_geom_emb is None
+                or inf.scorer_w_cand_feat is None
+            ):
+                raise RuntimeError(
+                    f"wire_version={wv} EvalInferParams missing Hydra 7.3 weights for {ckpt!r}."
+                )
+            actor_infs.append(inf)
+        act_step_fn = _make_actor_step_fn(
+            actor_cfg, kernel_ops, ood_eps=float(ood_eps), rollout_temp=float(rollout_temp)
+        )
+    return actor_infs, act_step_fn
+
+
 def _make_actor_step_fn(
     actor_cfg: V72ModelConfig,
     kernel_ops: dict[str, Any],
@@ -311,6 +458,8 @@ def _make_actor_step_fn(
     ood_eps: float,
     rollout_temp: float,
 ) -> Any:
+    is_v73 = int(actor_cfg.wire_version) >= WIRE_VERSION_V73
+
     @jax.jit
     def _act_fn(
         actor_inf: Any,
@@ -320,14 +469,37 @@ def _make_actor_step_fn(
         desc_bk: jax.Array,
         legal_counts: jax.Array,
         rng_key: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
+        cand_feat_u16: jax.Array | None = None,
     ) -> jax.Array:
+        if is_v73 and (tok_ext_u16 is None or cand_feat_u16 is None):
+            raise RuntimeError(
+                f"wire_version={actor_cfg.wire_version} requires both `tok_ext_u16` and "
+                "`cand_feat_u16` for actor rollout inference."
+            )
+        tok_ext_bf16: jax.Array | None = None
+        cand_feat_bf16: jax.Array | None = None
+        if is_v73:
+            assert tok_ext_u16 is not None and cand_feat_u16 is not None
+            tok_ext_bf16 = (
+                lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
+                if tok_ext_u16.dtype == jnp.uint16
+                else tok_ext_u16
+            )
+            cand_feat_bf16 = (
+                lax.bitcast_convert_type(cand_feat_u16, jnp.bfloat16)
+                if cand_feat_u16.dtype == jnp.uint16
+                else cand_feat_u16
+            )
         out = forward_model(
             eval_infer_params_to_dict(actor_inf),
             actor_cfg,
             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+            tokens_ext_bf16=tok_ext_bf16,
             events_u32=ev_u32,
             event_lens=ev_len,
             desc_bk=desc_bk,
+            cand_feat_bf16=cand_feat_bf16,
             legal_counts=legal_counts,
             return_dense_bk=True,
             skip_value_head=True,
@@ -386,8 +558,10 @@ def collect_hanchan_dataset(
     random_hanchan_frac: float,
     kernel_backend: str,
     max_ticks: int = 0,
+    wire_version: int = WIRE_VERSION_V72,
 ) -> KyokuDataset:
     """Collect real hanchan kyoku-start trajectories from `MahCuTpuPool`."""
+    wv = _validate_wire_version(wire_version)
     mext = _import_mahcu_tpu_ext()
     n_c = max(1, int(num_cohorts))
     b_c = max(1, int(cohort_batch))
@@ -399,21 +573,21 @@ def collect_hanchan_dataset(
     tpu_cfg = detect_tpu_kernel_config("xla" if is_cpu else kernel_backend)  # type: ignore[arg-type]
     _, rkops = make_kernel_ops("xla" if is_cpu else tpu_cfg.backend)
 
-    actor_infs: list[Any] = []
-    act_step_fn: Any = None
-    if actor_ckpts:
-        actor_cfg = V72ModelConfig.from_preset(actor_arch, is_priv_qcritic=False)
-        for ckpt in actor_ckpts:
-            p = jax.device_put(load_safetensors_params(ckpt, actor_cfg, strict=True), sh)
-            actor_infs.append(pack_eval_infer_params(p, actor_cfg, None))
-        act_step_fn = _make_actor_step_fn(
-            actor_cfg, rkops, ood_eps=float(ood_eps), rollout_temp=float(rollout_temp)
-        )
+    actor_infs, act_step_fn = _load_actor_rollout_state(
+        actor_ckpts,
+        actor_arch,
+        wire_version=wv,
+        sharding=sh,
+        kernel_ops=rkops,
+        ood_eps=float(ood_eps),
+        rollout_temp=float(rollout_temp),
+    )
 
-    pool = mext.MahCuTpuPool(str(tables_dir), b_c, n_c, n_thr, int(seed), 0, 16)
+    pool = _make_tpu_pool(mext, str(tables_dir), b_c, n_c, n_thr, int(seed), wire_version=wv)
     for c in range(n_c):
         pool.reset_cohort(c, False, True)
     views = [pool.views(c) for c in range(n_c)]
+    _validate_v73_views(views, wv)
 
     lane_bufs: list[list[list[tuple[int, int, int, np.ndarray, int]]]] = [
         [[_snapshot_kyoku_start(views[c], g)] for g in range(b_c)] for c in range(n_c)
@@ -510,6 +684,7 @@ def collect_hanchan_dataset(
             else:
                 actor_inf = actor_infs[(tick - 1) % len(actor_infs)]
                 rng_key, k_step = jax.random.split(rng_key)
+                tok_ext_dev, cand_feat_dev = _extract_v73_view_inputs(v, sh, wire_version=wv)
                 ch_dev = act_step_fn(
                     actor_inf,
                     jax.device_put(np.asarray(v["tok_pub_u16"]), sh),
@@ -518,6 +693,8 @@ def collect_hanchan_dataset(
                     jax.device_put(np.asarray(v["desc_bk"]), sh),
                     jax.device_put(lc_np, sh),
                     k_step,
+                    tok_ext_dev,
+                    cand_feat_dev,
                 )
                 ch_local = np.asarray(jax.device_get(ch_dev), dtype=np.int32)
             acts = np.ascontiguousarray(aid_bk[np.arange(b_c), ch_local], dtype=np.int32)
@@ -555,7 +732,7 @@ def collect_hanchan_dataset(
     )
     elapsed = max(1.0e-6, time.perf_counter() - t0)
     print(
-        f"[train_h3grp2] collected hanchans={hanchans_done} kyoku_states={gk_arr.shape[0]} "
+        f"[train_h3grp2] collected wire_v={wv} hanchans={hanchans_done} kyoku_states={gk_arr.shape[0]} "
         f"west_hanchans={west_hanchans} oorasu_states={int(np.sum(gk_arr >= 7))} "
         f"low_sc_states={int(np.sum(np.min(sc_arr, axis=-1) < 5000.0))} "
         f"({hanchans_done / elapsed:.1f} hanchan/s)",
@@ -580,6 +757,7 @@ def collect_hanchan_dataset(
         source_hanchan_id=hid_arr.copy(),
         sample_weight=np.ones((int(gk_arr.shape[0]),), dtype=np.float32),
         n_markov_hanchans=0,
+        wire_version=wv,
     )
 
 
@@ -848,8 +1026,10 @@ def collect_markov_branched_dataset(
     sample_weight: float = 0.35,
     hanchan_id_offset: int = 0,
     max_ticks: int = 0,
+    wire_version: int = WIRE_VERSION_V72,
 ) -> KyokuDataset:
     """Roll out exact Markov fresh-wall branched kyoku specs to termination under league actors."""
+    wv = _validate_wire_version(wire_version)
     n_target = int(specs.round_idx.shape[0])
     if n_target <= 0:
         raise ValueError("collect_markov_branched_dataset requires >= 1 spec")
@@ -869,18 +1049,19 @@ def collect_markov_branched_dataset(
     tpu_cfg = detect_tpu_kernel_config("xla" if is_cpu else kernel_backend)  # type: ignore[arg-type]
     _, rkops = make_kernel_ops("xla" if is_cpu else tpu_cfg.backend)
 
-    actor_infs: list[Any] = []
-    act_step_fn: Any = None
-    if actor_ckpts:
-        actor_cfg = V72ModelConfig.from_preset(actor_arch, is_priv_qcritic=False)
-        for ckpt in actor_ckpts:
-            p = jax.device_put(load_safetensors_params(ckpt, actor_cfg, strict=True), sh)
-            actor_infs.append(pack_eval_infer_params(p, actor_cfg, None))
-        act_step_fn = _make_actor_step_fn(
-            actor_cfg, rkops, ood_eps=float(ood_eps), rollout_temp=float(rollout_temp)
-        )
+    actor_infs, act_step_fn = _load_actor_rollout_state(
+        actor_ckpts,
+        actor_arch,
+        wire_version=wv,
+        sharding=sh,
+        kernel_ops=rkops,
+        ood_eps=float(ood_eps),
+        rollout_temp=float(rollout_temp),
+    )
 
-    pool = mext.MahCuTpuPool(str(tables_dir), b_c, n_c, n_thr, int(seed) ^ 0x5632, 0, 16)
+    pool = _make_tpu_pool(
+        mext, str(tables_dir), b_c, n_c, n_thr, int(seed) ^ 0x5632, wire_version=wv
+    )
     has_lane_refill = hasattr(pool, "reset_lanes_from_kyoku_specs")
     next_spec = 0
     lane_spec_id: list[np.ndarray] = [np.full((b_c,), -1, dtype=np.int32) for _ in range(n_c)]
@@ -907,6 +1088,7 @@ def collect_markov_branched_dataset(
             False,
         )
     views = [pool.views(c) for c in range(n_c)]
+    _validate_v73_views(views, wv)
     lane_bufs: list[list[list[tuple[int, int, int, np.ndarray, int]]]] = [
         [[_snapshot_kyoku_start(views[c], g)] for g in range(b_c)] for c in range(n_c)
     ]
@@ -1054,6 +1236,7 @@ def collect_markov_branched_dataset(
             else:
                 actor_inf = actor_infs[(tick - 1) % len(actor_infs)]
                 rng_key, k_step = jax.random.split(rng_key)
+                tok_ext_dev, cand_feat_dev = _extract_v73_view_inputs(v, sh, wire_version=wv)
                 ch_dev = act_step_fn(
                     actor_inf,
                     jax.device_put(np.asarray(v["tok_pub_u16"]), sh),
@@ -1062,6 +1245,8 @@ def collect_markov_branched_dataset(
                     jax.device_put(np.asarray(v["desc_bk"]), sh),
                     jax.device_put(lc_np, sh),
                     k_step,
+                    tok_ext_dev,
+                    cand_feat_dev,
                 )
                 ch_local = np.asarray(jax.device_get(ch_dev), dtype=np.int32)
             acts = np.ascontiguousarray(aid_bk[np.arange(b_c), ch_local], dtype=np.int32)
@@ -1093,7 +1278,7 @@ def collect_markov_branched_dataset(
     )
     elapsed = max(1.0e-6, time.perf_counter() - t0)
     print(
-        f"[train_h3grp2][markov] collected branches={hanchans_done} states={gk_arr.shape[0]} "
+        f"[train_h3grp2][markov] collected wire_v={wv} branches={hanchans_done} states={gk_arr.shape[0]} "
         f"w4_states={int(np.sum(gk_arr == 11))} w13_states={int(np.sum((gk_arr >= 8) & (gk_arr <= 10)))} "
         f"s4_states={int(np.sum(gk_arr == 7))} ({hanchans_done / elapsed:.1f} branch/s)",
         flush=True,
@@ -1116,6 +1301,7 @@ def collect_markov_branched_dataset(
         source_hanchan_id=np.asarray(src_hid_list, dtype=np.int32),
         sample_weight=np.full((int(gk_arr.shape[0]),), float(sample_weight), dtype=np.float32),
         n_markov_hanchans=hanchans_done,
+        wire_version=wv,
     )
 
 
@@ -1403,6 +1589,7 @@ def train_h3grp2_model(
         "best_epoch": int(best_epoch),
         "best_source": best_source,
         "loss_mode": str(loss_mode),
+        "wire_version": int(train_ds.wire_version),
         "train_hanchans": int(train_ds.n_hanchans),
         "train_states": int(train_ds.x_cur.shape[0]),
         "train_markov_hanchans": int(train_ds.n_markov_hanchans),
@@ -1816,10 +2003,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--actor-ckpt",
         default="",
-        help="Optional v7.2 Actor safetensors ckpt driving MahCuTpuPool (empty = fast random rollouts).",
+        help="Optional v7.2/v7.3 Actor safetensors ckpt driving MahCuTpuPool (empty = fast random rollouts).",
     )
     ap.add_argument(
         "--actor-arch", default="14m", help="Actor V72ModelConfig preset (default: 14m)."
+    )
+    ap.add_argument(
+        "--wire-version",
+        type=int,
+        default=WIRE_VERSION_V72,
+        choices=(WIRE_VERSION_V72, WIRE_VERSION_V73),
+        help=(
+            "MahCu observation/event wire version: 6 (Hydra 7.2 default, 72 events) or "
+            "7 (Hydra 7.3, 96 events + tok_ext_u16/cand_feat_u16)."
+        ),
     )
     ap.add_argument(
         "--league-ckpts",
@@ -1918,11 +2115,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    wire_version = _validate_wire_version(int(args.wire_version))
     if args.load_dataset.strip():
         ds = KyokuDataset.load_npz(args.load_dataset.strip())
         print(
             f"[train_h3grp2] loaded dataset {args.load_dataset}: "
-            f"hanchans={ds.n_hanchans} markov={ds.n_markov_hanchans} states={ds.x_cur.shape[0]}",
+            f"wire_v={ds.wire_version} hanchans={ds.n_hanchans} "
+            f"markov={ds.n_markov_hanchans} states={ds.x_cur.shape[0]}",
             flush=True,
         )
     else:
@@ -1945,6 +2144,7 @@ def main(argv: list[str] | None = None) -> int:
             random_hanchan_frac=float(args.random_hanchan_frac),
             kernel_backend=str(args.kernel_backend),
             max_ticks=int(args.max_ticks),
+            wire_version=wire_version,
         )
         n_w4, n_w13, n_s4 = resolve_markov_counts(
             int(args.hanchans),
@@ -1971,6 +2171,7 @@ def main(argv: list[str] | None = None) -> int:
                 sample_weight=float(args.markov_sample_weight),
                 hanchan_id_offset=int(nat_ds.n_hanchans),
                 max_ticks=int(args.max_ticks),
+                wire_version=wire_version,
             )
             ds = KyokuDataset.concat([nat_ds, mk_ds])
         else:
@@ -1979,6 +2180,7 @@ def main(argv: list[str] | None = None) -> int:
             ds.save_npz(args.save_dataset.strip())
             print(f"[train_h3grp2] saved dataset cache -> {args.save_dataset}", flush=True)
 
+    effective_wire_version = int(ds.wire_version)
     train_ds, val_ds = split_by_hanchan_id(ds, val_frac=float(args.val_frac), seed=int(args.seed))
     best_params, report = train_h3grp2_model(
         train_ds,
@@ -2013,6 +2215,7 @@ def main(argv: list[str] | None = None) -> int:
                 "train_hanchans": str(report["train_hanchans"]),
                 "val_hanchans": str(report["val_hanchans"]),
                 "loss_mode": str(args.loss_mode),
+                "wire_version": str(effective_wire_version),
             },
         )
 
@@ -2031,6 +2234,7 @@ def main(argv: list[str] | None = None) -> int:
     full_report = {
         "out_bin": str(out_path),
         "dataset": {
+            "wire_version": int(effective_wire_version),
             "total_hanchans": int(ds.n_hanchans),
             "markov_hanchans": int(ds.n_markov_hanchans),
             "total_states": int(ds.x_cur.shape[0]),
