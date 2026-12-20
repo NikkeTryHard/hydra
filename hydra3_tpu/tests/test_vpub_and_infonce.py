@@ -8,6 +8,7 @@ from __future__ import annotations
 
 # ruff: noqa: E402
 import importlib
+import json
 import math
 import os
 import signal
@@ -39,6 +40,7 @@ for _ext_dir in (_REPO_ROOT / "build" / "hydra3-tpu", _TPU_PKG_ROOT / "cpp" / "b
     if _ext_dir.is_dir() and str(_ext_dir) not in sys.path:
         sys.path.append(str(_ext_dir))
 
+import eval_search_tpu  # type: ignore[import-not-found]
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -58,8 +60,12 @@ from hydra3_tpu.config import (
     payoff_vector,
 )
 from hydra3_tpu.infonce_rescorer import (
+    RESCORER_VERSION,
+    WORLD_FEAT_DIM,
     InfoNCERescorerConfig,
+    _build_world_seat_features,
     _sdpa_bf16,
+    _unpack_world_physics_u32,
     detect_duplicate_negatives,
     expected_infonce_rescorer_specs,
     infonce_loss_and_metrics,
@@ -78,6 +84,8 @@ from hydra3_tpu.safetensors_io import (
     init_model_params,
     load_safetensors_metadata,
     load_safetensors_params,
+    params_to_numpy_f32,
+    save_safetensors_numpy,
     save_safetensors_params,
 )
 from safetensors import safe_open as st_safe_open
@@ -1098,6 +1106,622 @@ def test_infonce_v73_e2e_save_load_metadata_and_tok_ext_sensitivity(
             _run(Path(td))
 
 
+def test_rank1_physics_augmented_infonce_e2e_and_serve(
+    tmp_path: Path | None = None,
+) -> None:
+    """Verify Rank #1 SWAR physics unpack, features, metadata, C++ ABI, training, & serving."""
+
+    def _pack_phys_word(
+        can_win_bits: list[int],
+        legal_ron_bits: list[int],
+        *,
+        is_tenpai: int,
+        is_furiten: int,
+        has_ron_yaku: int,
+        is_riichi_opp: int,
+        shanten: int,
+        wait_live: int,
+        dora_plus_red: int,
+        word3: int = 0,
+    ) -> tuple[int, int, int, int]:
+        w0 = 0
+        w1 = 0
+        w2 = 0
+        for b in can_win_bits:
+            if b < 32:
+                w0 |= 1 << b
+            else:
+                w2 |= 1 << (b - 32)
+        for b in legal_ron_bits:
+            if b < 32:
+                w1 |= 1 << b
+            else:
+                w2 |= 1 << (2 + (b - 32))
+        w2 |= (is_tenpai & 1) << 4
+        w2 |= (is_furiten & 1) << 5
+        w2 |= (has_ron_yaku & 1) << 6
+        w2 |= (is_riichi_opp & 1) << 7
+        w2 |= (shanten & 0xFF) << 8
+        w2 |= (wait_live & 0xFF) << 16
+        w2 |= (dora_plus_red & 0xFF) << 24
+        return (w0, w1, w2, word3)
+
+    def _run(root: Path) -> None:
+        # 1. Bit-for-bit verification of `_unpack_world_physics_u32` across all bitfields & clamps.
+        g_syn, k_syn = 2, 3
+        phys_np = np.zeros((g_syn, k_syn, 3, 4), dtype=np.uint32)
+        exp_cw = np.zeros((g_syn, k_syn, 3, 34), dtype=np.float32)
+        exp_lr = np.zeros((g_syn, k_syn, 3, 34), dtype=np.float32)
+        exp_sc = np.zeros((g_syn, k_syn, 3, 6), dtype=np.float32)
+        exp_sh_div7 = np.zeros((g_syn, k_syn, 3), dtype=np.float32)
+
+        def _set_case(
+            g: int,
+            k: int,
+            o: int,
+            cw_bits: list[int],
+            lr_bits: list[int],
+            *,
+            is_tenpai: int,
+            is_furiten: int,
+            has_ron_yaku: int,
+            is_riichi_opp: int,
+            shanten: int,
+            wait_live: int,
+            dora_plus_red: int,
+            word3: int = 0,
+        ) -> None:
+            w0, w1, w2, w3 = _pack_phys_word(
+                cw_bits,
+                lr_bits,
+                is_tenpai=is_tenpai,
+                is_furiten=is_furiten,
+                has_ron_yaku=has_ron_yaku,
+                is_riichi_opp=is_riichi_opp,
+                shanten=shanten,
+                wait_live=wait_live,
+                dora_plus_red=dora_plus_red,
+                word3=word3,
+            )
+            phys_np[g, k, o] = np.array([w0, w1, w2, w3], dtype=np.uint32)
+            for b in cw_bits:
+                exp_cw[g, k, o, b] = 1.0
+            for b in lr_bits:
+                exp_lr[g, k, o, b] = 1.0
+            exp_sc[g, k, o, 0] = np.float32(min(shanten, 7)) * np.float32(1.0 / 7.0)
+            exp_sh_div7[g, k, o] = np.float32(float(min(shanten, 7)) / 7.0)
+            exp_sc[g, k, o, 1] = np.float32(is_tenpai)
+            exp_sc[g, k, o, 2] = np.float32(is_furiten)
+            exp_sc[g, k, o, 3] = np.float32(min(wait_live, 32)) * np.float32(1.0 / 32.0)
+            exp_sc[g, k, o, 4] = np.float32(has_ron_yaku)
+            exp_sc[g, k, o, 5] = np.float32(min(dora_plus_red, 8)) * np.float32(1.0 / 8.0)
+
+        _set_case(
+            0,
+            0,
+            0,
+            [],
+            [],
+            is_tenpai=0,
+            is_furiten=0,
+            has_ron_yaku=0,
+            is_riichi_opp=0,
+            shanten=0,
+            wait_live=0,
+            dora_plus_red=0,
+        )
+        _set_case(
+            0,
+            0,
+            1,
+            [0, 1, 15, 31, 32],
+            [0, 16, 31, 33],
+            is_tenpai=1,
+            is_furiten=0,
+            has_ron_yaku=1,
+            is_riichi_opp=0,
+            shanten=0,
+            wait_live=11,
+            dora_plus_red=5,
+        )
+        _set_case(
+            0,
+            0,
+            2,
+            [33],
+            [32],
+            is_tenpai=1,
+            is_furiten=1,
+            has_ron_yaku=0,
+            is_riichi_opp=1,
+            shanten=3,
+            wait_live=32,
+            dora_plus_red=8,
+            word3=0xDEADBEEF,
+        )
+        _set_case(
+            0,
+            1,
+            0,
+            list(range(0, 32, 2)) + [32],
+            list(range(1, 32, 2)) + [33],
+            is_tenpai=1,
+            is_furiten=0,
+            has_ron_yaku=1,
+            is_riichi_opp=1,
+            shanten=8,
+            wait_live=45,
+            dora_plus_red=13,
+        )
+        _set_case(
+            0,
+            1,
+            1,
+            list(range(1, 32, 2)) + [33],
+            list(range(0, 32, 2)) + [32],
+            is_tenpai=0,
+            is_furiten=1,
+            has_ron_yaku=1,
+            is_riichi_opp=0,
+            shanten=7,
+            wait_live=1,
+            dora_plus_red=1,
+        )
+        _set_case(
+            0,
+            1,
+            2,
+            list(range(34)),
+            list(range(34)),
+            is_tenpai=1,
+            is_furiten=1,
+            has_ron_yaku=1,
+            is_riichi_opp=1,
+            shanten=6,
+            wait_live=27,
+            dora_plus_red=16,
+        )
+
+        rng = np.random.default_rng(7400)
+        for g in range(g_syn):
+            for k in range(k_syn):
+                if g == 0 and k < 2:
+                    continue
+                for o in range(3):
+                    cw_b = [b for b in range(34) if int(rng.integers(0, 2)) == 1]
+                    lr_b = [b for b in range(34) if int(rng.integers(0, 2)) == 1]
+                    _set_case(
+                        g,
+                        k,
+                        o,
+                        cw_b,
+                        lr_b,
+                        is_tenpai=int(rng.integers(0, 2)),
+                        is_furiten=int(rng.integers(0, 2)),
+                        has_ron_yaku=int(rng.integers(0, 2)),
+                        is_riichi_opp=int(rng.integers(0, 2)),
+                        shanten=int(rng.integers(0, 11)),
+                        wait_live=int(rng.integers(0, 41)),
+                        dora_plus_red=int(rng.integers(0, 17)),
+                    )
+
+        phys_j = jnp.asarray(phys_np, dtype=jnp.uint32)
+        cw_j, lr_j, sc_j = _unpack_world_physics_u32(phys_j)
+        assert cw_j.shape == (g_syn, k_syn, 3, 34) and cw_j.dtype == jnp.float32
+        assert lr_j.shape == (g_syn, k_syn, 3, 34) and lr_j.dtype == jnp.float32
+        assert sc_j.shape == (g_syn, k_syn, 3, 6) and sc_j.dtype == jnp.float32
+        assert np.array_equal(np.asarray(cw_j), exp_cw), "can_win_34 bit mismatch"
+        assert np.array_equal(np.asarray(lr_j), exp_lr), "legal_ron_34 bit mismatch"
+        sc_np = np.asarray(sc_j)
+        assert np.array_equal(sc_np[..., 1:], exp_sc[..., 1:]), "physics flags/ratios bit mismatch"
+        assert np.allclose(sc_np[..., 0], exp_sc[..., 0], atol=1.0e-7, rtol=0.0)
+        assert np.allclose(sc_np[..., 0], exp_sh_div7, atol=1.0e-6, rtol=0.0)
+        assert float(sc_np[0, 1, 0, 3]) == 1.0, "wait_live > 32 must clamp to 1.0"
+        assert float(sc_np[0, 1, 0, 5]) == 1.0, "dora_plus_red > 8 must clamp to 1.0"
+        _assert_raises(
+            ValueError,
+            "world_phys_u32",
+            lambda: _unpack_world_physics_u32(jnp.zeros((g_syn, k_syn, 3, 3), dtype=jnp.uint32)),
+        )
+
+        # 2. `_build_world_seat_features(..., use_physics_feats=True)` shape, fail-closed, & delta.
+        worlds_syn = jnp.asarray(rng.integers(0, 3, size=(g_syn, k_syn, 4, 37)), dtype=jnp.uint8)
+        _assert_raises(
+            ValueError,
+            "world_phys_u32",
+            lambda: _build_world_seat_features(worlds_syn, None, use_physics_feats=True),
+        )
+        _assert_raises(
+            ValueError,
+            "world_phys_u32",
+            lambda: _build_world_seat_features(
+                worlds_syn,
+                jnp.zeros((g_syn, k_syn + 1, 3, 4), dtype=jnp.uint32),
+                use_physics_feats=True,
+            ),
+        )
+        feats_a = _build_world_seat_features(worlds_syn, phys_j, use_physics_feats=True)
+        assert feats_a.shape == (g_syn, k_syn, 3, WORLD_FEAT_DIM)
+        assert feats_a.dtype == jnp.bfloat16
+        assert bool(jnp.all(jnp.isfinite(feats_a)))
+
+        phys_b_np = phys_np.copy()
+        phys_b_np[:, :, :, 0] ^= np.uint32(0x00FF00FF)
+        phys_b_np[:, :, :, 1] ^= np.uint32(0x0F0F0F0F)
+        phys_b_np[:, :, :, 2] ^= np.uint32((1 << 4) | (1 << 5) | (1 << 6) | (2 << 24))
+        phys_b_j = jnp.asarray(phys_b_np, dtype=jnp.uint32)
+        feats_b = _build_world_seat_features(worlds_syn, phys_b_j, use_physics_feats=True)
+        assert feats_b.shape == (g_syn, k_syn, 3, WORLD_FEAT_DIM)
+        assert feats_b.dtype == jnp.bfloat16
+        assert bool(jnp.all(jnp.isfinite(feats_b)))
+
+        fa_f32 = np.asarray(feats_a, dtype=np.float32)
+        fb_f32 = np.asarray(feats_b, dtype=np.float32)
+        assert np.array_equal(fa_f32[..., :37], fb_f32[..., :37])
+        assert np.array_equal(fa_f32[..., 111:], fb_f32[..., 111:])
+        assert not np.array_equal(fa_f32[..., 37:111], fb_f32[..., 37:111])
+        assert float(np.max(np.abs(fa_f32 - fb_f32))) > 0.1
+
+        cfg_phys = InfoNCERescorerConfig(
+            actor_width=64,
+            width=64,
+            depth=1,
+            heads=2,
+            ff_dim=128,
+            dropout=0.2,
+            use_physics_feats=True,
+        )
+        params_phys = init_infonce_rescorer_params(cfg_phys, jax.random.PRNGKey(7401))
+        enc_syn = jnp.asarray(
+            rng.normal(0.0, 0.3, (g_syn, SEQ_LEN, 64)).astype(np.float32), dtype=jnp.bfloat16
+        )
+        _assert_raises(
+            ValueError,
+            "world_phys_u32",
+            lambda: score_worlds(params_phys, cfg_phys, enc_syn, worlds_syn, None),
+        )
+        sc_phys_a = score_worlds(params_phys, cfg_phys, enc_syn, worlds_syn, phys_j)
+        sc_phys_b = score_worlds(params_phys, cfg_phys, enc_syn, worlds_syn, phys_b_j)
+        assert sc_phys_a.shape == (g_syn, k_syn) and sc_phys_b.shape == (g_syn, k_syn)
+        assert bool(jnp.all(jnp.isfinite(sc_phys_a))) and bool(jnp.all(jnp.isfinite(sc_phys_b)))
+        assert float(np.max(np.abs(np.asarray(sc_phys_a) - np.asarray(sc_phys_b)))) > 1.0e-4
+
+        # 3. `save_infonce_rescorer` / `load_infonce_rescorer` round-trip & legacy default.
+        cfg_nophys = InfoNCERescorerConfig(
+            actor_width=64,
+            width=64,
+            depth=1,
+            heads=2,
+            ff_dim=128,
+            dropout=0.2,
+            use_physics_feats=False,
+        )
+        ckpt_phys1 = root / "rescorer_phys1.safetensors"
+        save_infonce_rescorer(ckpt_phys1, params_phys, cfg_phys, wire_version=WIRE_VERSION_V73)
+        lp1, lc1, lm1 = load_infonce_rescorer(ckpt_phys1)
+        assert lm1["use_physics_feats"] == "1"
+        assert lm1["wire_version"] == "7"
+        assert lc1.use_physics_feats is True
+        assert lc1 == cfg_phys
+        for k in params_phys:
+            assert np.array_equal(np.asarray(params_phys[k]), np.asarray(lp1[k]))
+
+        ckpt_phys0 = root / "rescorer_phys0.safetensors"
+        save_infonce_rescorer(ckpt_phys0, params_phys, cfg_nophys, wire_version=WIRE_VERSION_V73)
+        lp0, lc0, lm0 = load_infonce_rescorer(ckpt_phys0)
+        assert lm0["use_physics_feats"] == "0"
+        assert lc0.use_physics_feats is False
+        assert lc0 == cfg_nophys
+        for k in params_phys:
+            assert np.array_equal(np.asarray(params_phys[k]), np.asarray(lp0[k]))
+
+        ckpt_legacy = root / "rescorer_legacy_no_phys_key.safetensors"
+        save_safetensors_numpy(
+            ckpt_legacy,
+            params_to_numpy_f32(params_phys),
+            metadata={
+                "rescorer_version": RESCORER_VERSION,
+                "actor_width": "64",
+                "width": "64",
+                "depth": "1",
+                "heads": "2",
+                "ff_dim": "128",
+                "dropout": "0.200000",
+                "rms_eps": "1e-06",
+                "wire_version": "7",
+                "max_events": "96",
+            },
+        )
+        assert "use_physics_feats" not in load_safetensors_metadata(ckpt_legacy)
+        lp_leg, lc_leg, lm_leg = load_infonce_rescorer(ckpt_legacy)
+        assert "use_physics_feats" not in lm_leg
+        assert lc_leg.use_physics_feats is False
+        assert lc_leg == cfg_nophys
+        for k in params_phys:
+            assert np.array_equal(np.asarray(params_phys[k]), np.asarray(lp_leg[k]))
+
+        # 4. C++ `mext.compute_world_physics_batch` ABI, contiguity, & zeroing on invalid worlds.
+        mext = _import_mahcu_tpu_ext()
+        g_cpp, k_cpp = 4, 3
+        pool = mext.MahCuTpuPool(
+            _TABLES_DIR,
+            batch_per_cohort=g_cpp,
+            num_cohorts=1,
+            num_threads=2,
+            seed=7411,
+            privq_factorization_a=True,
+            wire_version=WIRE_VERSION_V73,
+        )
+        bpool = mext.BeliefSearchPool(
+            _TABLES_DIR,
+            batch_size=8,
+            num_threads=2,
+            wire_version=WIRE_VERSION_V73,
+        )
+        pool.reset_cohort(0, True, True)
+        ar_cpp = np.arange(g_cpp, dtype=np.int32)
+        for _ in range(12):
+            v_step = pool.views(0)
+            acts_step = np.ascontiguousarray(v_step["cand_action_id_bk"][ar_cpp, 0], dtype=np.int32)
+            pool.step_and_encode(
+                0, acts_step, encode_priv=False, auto_reset=True, skip_compact=True
+            )
+
+        state_bytes_list = [pool.get_state_bytes(0, g) for g in range(g_cpp)]
+        tw = mext.extract_true_worlds_batch(state_bytes_list)
+        w_true = np.ascontiguousarray(tw["worlds_4x37"], dtype=np.uint8)
+        wv_true = np.ascontiguousarray(tw["world_valid"], dtype=np.uint8)
+        assert w_true.shape == (g_cpp, 1, 4, 37)
+        assert bool(np.all(wv_true == 1))
+
+        worlds_4x37 = np.ascontiguousarray(np.repeat(w_true, k_cpp, axis=1), dtype=np.uint8)
+        world_valid = np.array(
+            [[1, 0, 1], [0, 1, 0], [1, 1, 0], [0, 0, 1]],
+            dtype=np.uint8,
+        )
+        phys_cpp = mext.compute_world_physics_batch(
+            bpool, state_bytes_list, worlds_4x37, world_valid, True
+        )
+        assert isinstance(phys_cpp, np.ndarray)
+        assert phys_cpp.dtype == np.uint32
+        assert phys_cpp.shape == (g_cpp, k_cpp, 3, 4)
+        assert bool(phys_cpp.flags["C_CONTIGUOUS"])
+        invalid_mask = world_valid == 0
+        assert np.array_equal(
+            phys_cpp[invalid_mask],
+            np.zeros((int(np.sum(invalid_mask)), 3, 4), dtype=np.uint32),
+        ), "Invalid worlds (world_valid == 0) must be exact zero"
+        assert bool(np.all(phys_cpp[..., 3] == 0)), "Reserved word3 must be zero"
+        assert bool(np.any(phys_cpp[world_valid == 1] != 0)), (
+            "Expected non-zero physics on valid mid-kyoku worlds"
+        )
+        assert np.array_equal(phys_cpp[0, 0], phys_cpp[0, 2])
+        assert np.array_equal(phys_cpp[2, 0], phys_cpp[2, 1])
+
+        feats_cpp = _build_world_seat_features(
+            jnp.asarray(worlds_4x37), jnp.asarray(phys_cpp), use_physics_feats=True
+        )
+        assert feats_cpp.shape == (g_cpp, k_cpp, 3, WORLD_FEAT_DIM)
+        assert feats_cpp.dtype == jnp.bfloat16
+        assert bool(jnp.all(jnp.isfinite(feats_cpp)))
+
+        # 5. E2E 2-gen training (`--wire-version 7 --use-physics-feats`) + live Path-B serving.
+        with _patch_tiny_preset_for_cli():
+            cfg_v7 = V72ModelConfig.from_preset(
+                "tiny", is_priv_qcritic=False, wire_version=WIRE_VERSION_V73
+            )
+            hero_params = _init_v73_actor_with_nonzero_wire_keys(
+                cfg_v7, seed=7431, wire_seed=74310, scale=0.25
+            )
+            opp_v7_params = _init_v73_actor_with_nonzero_wire_keys(
+                cfg_v7, seed=7432, wire_seed=74320, scale=0.25
+            )
+            hero_ckpt = root / "phys_hero_v7.safetensors"
+            opp_v7_ckpt = root / "phys_opp_v7.safetensors"
+            out_ckpt = root / "phys_infonce_v7.safetensors"
+            out_dir = root / "phys_infonce_v7_logs"
+
+            save_safetensors_params(hero_ckpt, hero_params, cfg=cfg_v7)
+            save_safetensors_params(opp_v7_ckpt, opp_v7_params, cfg=cfg_v7)
+
+            infonce_args = infonce_cli.build_arg_parser().parse_args(
+                [
+                    "--actor-ckpt",
+                    str(hero_ckpt),
+                    "--opp-ckpts",
+                    str(opp_v7_ckpt),
+                    "--tables-dir",
+                    _TABLES_DIR,
+                    "--out-ckpt",
+                    str(out_ckpt),
+                    "--out-dir",
+                    str(out_dir),
+                    "--wire-version",
+                    "7",
+                    "--use-physics-feats",
+                    "--width",
+                    "64",
+                    "--depth",
+                    "1",
+                    "--heads",
+                    "2",
+                    "--ff-dim",
+                    "128",
+                    "--dropout",
+                    "0.2",
+                    "--k-neg",
+                    "7",
+                    "--val-k-prop",
+                    "8",
+                    "--gens",
+                    "2",
+                    "--roots-per-gen",
+                    "16",
+                    "--ring-capacity",
+                    "32",
+                    "--mb-roots",
+                    "8",
+                    "--updates-per-gen",
+                    "2",
+                    "--encode-chunk-size",
+                    "8",
+                    "--batch-per-cohort",
+                    "8",
+                    "--num-cohorts",
+                    "1",
+                    "--num-threads",
+                    "2",
+                    "--mixed-table-frac",
+                    "0.75",
+                    "--val-roots",
+                    "16",
+                    "--val-mb",
+                    "8",
+                    "--eval-every",
+                    "1",
+                    "--seed",
+                    "450741",
+                    "--val-seed",
+                    "460741",
+                    "--no-use-tier2-pallas",
+                ]
+            )
+            summary = infonce_cli.run_infonce_training(infonce_args)
+            assert summary["wire_version"] == WIRE_VERSION_V73
+            assert summary["max_events"] == MAX_EVENTS_V73
+            assert summary["use_physics_feats"] is True
+            assert summary["gens_completed"] == 2
+            assert out_ckpt.is_file()
+
+            metrics_lines = (
+                (out_dir / "infonce_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+            )
+            assert len(metrics_lines) == 2
+            for line in metrics_lines:
+                row = json.loads(line)
+                assert int(row["nonfinite"]) == 0, f"Non-finite step in training row: {row}"
+                assert math.isfinite(float(row["nce_loss"]))
+                assert math.isfinite(float(row["grad_norm"]))
+                assert math.isfinite(float(row["val_nce_loss"]))
+            for split_key in ("val_before", "val_best", "val_final"):
+                for m_name, m_val in summary[split_key].items():
+                    assert math.isfinite(float(m_val)), f"Non-finite {split_key}.{m_name}={m_val!r}"
+
+            trained_p, trained_cfg, trained_meta = load_infonce_rescorer(out_ckpt)
+            assert trained_meta["wire_version"] == "7"
+            assert trained_meta["max_events"] == "96"
+            assert trained_meta["use_physics_feats"] == "1"
+            assert trained_cfg.use_physics_feats is True
+            assert trained_cfg.actor_width == cfg_v7.width
+            for k, arr in trained_p.items():
+                assert bool(jnp.all(jnp.isfinite(arr))), f"Non-finite trained weight {k!r}"
+
+            eval_parsed = eval_search_tpu.build_arg_parser().parse_args(
+                [
+                    "--search-mode",
+                    "path_b",
+                    "--wire-version",
+                    "7",
+                    "--opp-wire-version",
+                    "7",
+                    "--cand-ckpt",
+                    str(hero_ckpt),
+                    "--cand-arch",
+                    "tiny",
+                    "--vpub-ckpt",
+                    str(hero_ckpt),
+                    "--infonce-rescorer-ckpt",
+                    str(out_ckpt),
+                    "--opp-type",
+                    "v72",
+                    "--opp-ckpt",
+                    str(opp_v7_ckpt),
+                    "--opp-arch",
+                    "tiny",
+                    "--tables",
+                    _TABLES_DIR,
+                    "--games",
+                    "2",
+                    "--cohort-batch",
+                    "4",
+                    "--no-bidirectional",
+                    "--no-use-aivat",
+                    "--seed",
+                    "470741",
+                    "--k-prop",
+                    "8",
+                    "--k1-worlds",
+                    "4",
+                    "--k-worlds",
+                    "4",
+                    "--wave-size",
+                    "8",
+                    "--shortlist-m",
+                    "2",
+                    "--rollout-depth",
+                    "1",
+                    "--oorasu-rollout-depth",
+                    "1",
+                    "--beta-mag",
+                    "0.0",
+                    "--guard-mode",
+                    "sparta_ev",
+                    "--tactical-only",
+                    "--kernel-backend",
+                    "xla",
+                    "--num-threads",
+                    "2",
+                ]
+            )
+            eval_cfg = eval_search_tpu.SearchEvalConfig.from_namespace(eval_parsed)
+            eval_cfg.validate()
+
+            observed: dict[str, Any] = {"infonce_use_physics": False, "infonce_calls": 0}
+            base_adapter_cls = eval_search_tpu.NativeBeliefSearchAdapter
+
+            class _PhysicsObservingAdapter(base_adapter_cls):  # type: ignore[valid-type, misc]
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    observed["infonce_use_physics"] = bool(kwargs.get("infonce_use_physics", False))
+                    raw_ic = kwargs.get("infonce_score_fn")
+                    if raw_ic is not None:
+
+                        def _wrapped_ic(*a: Any, **kw: Any) -> Any:
+                            observed["infonce_calls"] += 1
+                            assert len(a) == 4, (
+                                f"Expected 4 args (params, enc, worlds, phys), got {len(a)}"
+                            )
+                            assert tuple(int(d) for d in a[3].shape[1:]) == (8, 3, 4)
+                            assert a[3].dtype == jnp.uint32
+                            out_sc = raw_ic(*a, **kw)
+                            assert bool(jnp.all(jnp.isfinite(out_sc)))
+                            return out_sc
+
+                        kwargs["infonce_score_fn"] = _wrapped_ic
+                    super().__init__(*args, **kwargs)
+
+            with mock.patch.object(
+                eval_search_tpu, "NativeBeliefSearchAdapter", _PhysicsObservingAdapter
+            ):
+                eval_summary = eval_search_tpu.evaluate_search_tpu(eval_cfg)
+
+            assert eval_summary["search_infonce_use_physics"] is True
+            assert eval_summary["infonce_use_physics"] is True
+            assert int(eval_summary["search_wire_version"]) == WIRE_VERSION_V73
+            assert eval_summary["search_open_leaf_mode"] == "vpub_actor"
+            assert eval_summary["search_skip_stage1_privq"] is True
+            assert int(eval_summary["games_completed"]) >= 2
+            assert int(eval_summary["search_stage2_turns"]) > 0
+            assert observed["infonce_use_physics"] is True
+            assert int(observed["infonce_calls"]) > 0
+            assert 0.0 < float(eval_summary["infonce_ess_frac"]) <= 1.0
+
+    if tmp_path is not None:
+        _run(tmp_path)
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            _run(Path(td))
+
+
 def main() -> int:
     for fn in (
         test_infonce_param_count_shape_determinism_dropout_and_grads,
@@ -1107,6 +1731,7 @@ def main() -> int:
         test_forbidden_eval_seeds_rejected,
         test_vpub_v73_e2e_selfplay_mixed_opp_and_tok_ext_sensitivity,
         test_infonce_v73_e2e_save_load_metadata_and_tok_ext_sensitivity,
+        test_rank1_physics_augmented_infonce_e2e_and_serve,
     ):
         fn()
         print(f"PASS: {fn.__name__}", flush=True)

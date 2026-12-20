@@ -38,6 +38,7 @@ using hydra3::tpu_host::compute_flat_boot_layout;
 using hydra3::tpu_host::compute_flat_part4_layout;
 using hydra3::tpu_host::compute_flat_part_layout;
 using hydra3::tpu_host::compute_flat_raw_k_layout;
+using hydra3::tpu_host::compute_world_physics_batch;
 using hydra3::tpu_host::eval_live_wall_le3_batch;
 using hydra3::tpu_host::extract_true_worlds_batch;
 using hydra3::tpu_host::ExtractTrueWorldsBatchResult;
@@ -69,6 +70,7 @@ using hydra3::tpu_host::SearchSlotBank;
 using hydra3::tpu_host::SliceU32;
 using hydra3::tpu_host::Stage2WaveInput;
 using hydra3::tpu_host::Stage2WaveRaggedInput;
+using hydra3::tpu_host::WorldPhysicsBatchResult;
 using hydra3::tpu_host::WorldsPrivAndDealInResult;
 
 namespace {
@@ -3649,5 +3651,52 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("use_red_fives") = true,
         "Extract exact ground-truth hidden tile counts [G, 1, 4, 37] (opp0, opp1, opp2, wall) and "
         "conservation validity [G, 1] from raw MahCu State bytes."
+    );
+
+    m.def(
+        "compute_world_physics_batch",
+        [](BeliefSearchPool& sp,
+           const nb::object& state_bytes_list,
+           nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu> worlds_4x37,
+           const nb::object& world_valid,
+           bool use_red_fives) {
+            const std::vector<mahcu::State> roots =
+                parse_state_bytes_list(state_bytes_list, "compute_world_physics_batch");
+            const int G = static_cast<int>(roots.size());
+            if (worlds_4x37.ndim() != 4U || static_cast<int>(worlds_4x37.shape(0)) != G ||
+                worlds_4x37.shape(2) != 4U || worlds_4x37.shape(3) != 37U) {
+                throw std::invalid_argument(
+                    "compute_world_physics_batch: worlds_4x37 must have shape (G, K, 4, 37)"
+                );
+            }
+            const int K = static_cast<int>(worlds_4x37.shape(1));
+            const auto gu = static_cast<std::size_t>(G);
+            const auto ku = static_cast<std::size_t>(K);
+            nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_wv;
+            const std::uint8_t* p_wv = parse_opt_u8_flat(world_valid, gu * ku, "world_valid", h_wv);
+            if (!world_valid.is_none() &&
+                (h_wv.ndim() != 2U || static_cast<int>(h_wv.shape(0)) != G ||
+                 static_cast<int>(h_wv.shape(1)) != K)) {
+                throw std::invalid_argument(
+                    "compute_world_physics_batch: world_valid must have shape (G, K)"
+                );
+            }
+            mahcu::RuleConfig rules = sp.rules();
+            rules.use_red_fives = use_red_fives;
+            const std::uint8_t* w_ptr = worlds_4x37.data();
+            WorldPhysicsBatchResult res;
+            {
+                nb::gil_scoped_release release;
+                res = compute_world_physics_batch(sp, roots.data(), G, w_ptr, K, p_wv, rules);
+            }
+            return view_nd_or_empty(res.phys_u32, {gu, ku, 3U, 4U});
+        },
+        nb::arg("sp"),
+        nb::arg("state_bytes_list"),
+        nb::arg("worlds_4x37"),
+        nb::arg("world_valid") = nb::none(),
+        nb::arg("use_red_fives") = true,
+        "Compute zero-copy SWAR opponent physics [G, K, 3, 4] uint32 (can_win_34, legal_ron_34, "
+        "flags/shanten/wait_live/dora+red) across sampled or ground-truth worlds."
     );
 }

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2687,6 +2688,452 @@ bool test_workpool_spin_wakeup_correctness() {
     return true;
 }
 
+struct UnpackedWorldPhys {
+    u64 can_win_34 = 0ULL;
+    u64 legal_ron_34 = 0ULL;
+    bool is_tenpai = false;
+    bool is_furiten = false;
+    bool has_ron_yaku = false;
+    bool is_riichi = false;
+    int shanten = 0;
+    int wait_live = 0;
+    int dora_plus_red = 0;
+    u32 w3 = 0U;
+};
+
+UnpackedWorldPhys unpack_world_phys(const u32* w) noexcept {
+    UnpackedWorldPhys p{};
+    p.can_win_34 = static_cast<u64>(w[0]) | (static_cast<u64>(w[2] & 1U) << 32U) |
+        (static_cast<u64>((w[2] >> 1U) & 1U) << 33U);
+    p.legal_ron_34 = static_cast<u64>(w[1]) | (static_cast<u64>((w[2] >> 2U) & 1U) << 32U) |
+        (static_cast<u64>((w[2] >> 3U) & 1U) << 33U);
+    p.is_tenpai = ((w[2] >> 4U) & 1U) != 0U;
+    p.is_furiten = ((w[2] >> 5U) & 1U) != 0U;
+    p.has_ron_yaku = ((w[2] >> 6U) & 1U) != 0U;
+    p.is_riichi = ((w[2] >> 7U) & 1U) != 0U;
+    p.shanten = static_cast<int>((w[2] >> 8U) & 0xFFU);
+    p.wait_live = static_cast<int>((w[2] >> 16U) & 0xFFU);
+    p.dora_plus_red = static_cast<int>((w[2] >> 24U) & 0xFFU);
+    p.w3 = w[3];
+    return p;
+}
+
+bool test_compute_world_physics_batch(const std::string& tables_dir) {
+    BeliefSearchPool sp(tables_dir, 64, 4);
+    const RuleConfig& rules = sp.rules();
+
+    // Empty edge cases (G == 0 and K == 0).
+    const WorldPhysicsBatchResult empty_g =
+        compute_world_physics_batch(sp, nullptr, 0, nullptr, 4, nullptr, rules);
+    if (empty_g.G != 0 || empty_g.K != 4 || empty_g.phys_u32.count != 0U) {
+        std::fprintf(stderr, "FAIL[14]: G==0 edge case mismatch\n");
+        return false;
+    }
+
+    // Build synthetic root state (Hero = 0, East-1, dora indicator = 3m -> dora face = 4m (3)).
+    State syn{};
+    reset_state(syn);
+    std::fill_n(syn.round.deck, kPhysicalTiles, static_cast<i8>(-1));
+    syn.current_player = 0;
+    syn.round.round = 0;
+    for (int p = 0; p < 4; ++p) {
+        syn.round.seat_wind[p] = static_cast<i8>(p);
+    }
+    syn.round.dora_indicators[0] = 2;  // 3m -> dora = 4m (face 3)
+
+    // Opp 0 (seat 1, South): closed, non-riichi, clean river.
+    syn.players.riichi[1] = false;
+    syn.players.is_hand_concealed[1] = true;
+    syn.players.meld_counts[1] = 0;
+
+    // Opp 1 (seat 2, West): closed, Riichi, river contains 2m (face 1) -> discard furiten.
+    syn.players.riichi[2] = true;
+    syn.players.is_hand_concealed[2] = true;
+    syn.players.meld_counts[2] = 0;
+    syn.players.river[2][0] = 1U;
+    syn.players.discard_counts[2] = 1;
+
+    // Opp 2 (seat 3, North): open Pon of 6s (face 23) -> allows Kuitan (open Tanyao), blocks Menzen.
+    syn.players.melds[3][0] = meld_make(kActionPon, 23, 1);
+    syn.players.meld_counts[3] = 1;
+    syn.players.is_hand_concealed[3] = false;
+    syn.players.riichi[3] = false;
+
+    const WorldPhysicsBatchResult empty_k =
+        compute_world_physics_batch(sp, &syn, 1, nullptr, 0, nullptr, rules);
+    if (empty_k.G != 1 || empty_k.K != 0 || empty_k.phys_u32.count != 0U) {
+        std::fprintf(stderr, "FAIL[14]: K==0 edge case mismatch\n");
+        return false;
+    }
+
+    // 3 worlds for synthetic root:
+    //   k=0 (valid=1): Opp0 Hatsu/Chun shanpon (tests bits 32..33, dora+red=2, wait_live=3),
+    //                  Opp1 Riichi 2m/5m furiten (can_win={1,4}, legal_ron=0, wait_live=4),
+    //                  Opp2 open kata-agari 1p/4p (can_win={9,12}, legal_ron={12}, dora+red=2).
+    //   k=1 (valid=0): same tiles as k=0, must output all 12 u32 words == 0U.
+    //   k=2 (valid=1): Opp0 non-tenpai, Opp1 furiten, Opp2 open yakuless 3m wait (has_ron_yaku=0).
+    constexpr int K_syn = 3;
+    std::vector<u8> w_syn(static_cast<std::size_t>(K_syn) * 148U, 0U);
+    auto set_hand = [&](int k, int z, std::initializer_list<int> tiles) {
+        u8* dst =
+            w_syn.data() + static_cast<std::size_t>(k) * 148U + static_cast<std::size_t>(z) * 37U;
+        for (int t : tiles) {
+            ++dst[t];
+        }
+    };
+
+    // World 0:
+    // Opp 0 (13 tiles): 234m (1,2,3) + 0p6p7p (35,14,15) + 456s (21,22,23) + Hatsu x2 + Chun x2.
+    set_hand(0, 0, {1, 2, 3, 35, 14, 15, 21, 22, 23, 32, 32, 33, 33});
+    // Opp 1 (13 tiles): 34m (2,3) + 678m (5,6,7) + 234p (10,11,12) + 789s (24,25,26) + South x2.
+    set_hand(0, 1, {2, 3, 5, 6, 7, 10, 11, 12, 24, 25, 26, 28, 28});
+    // Opp 2 (10 tiles + Pon 6s): 23p (10,11) + 456m (3,4,5) + 340s (20,21,36) + 77p (15,15).
+    set_hand(0, 2, {10, 11, 3, 4, 5, 20, 21, 36, 15, 15});
+    // Wall bag for World 0: 2x Hatsu (32), 1x Chun (33), 2x 2m (1), 1x 5m (4), 1x 0m (34),
+    //                       3x 1p (9), 2x 4p (12).
+    set_hand(0, 3, {32, 32, 33, 1, 1, 4, 34, 9, 9, 9, 12, 12});
+
+    // World 1: exact copy of World 0, marked invalid.
+    std::memcpy(w_syn.data() + 148U, w_syn.data(), 148U);
+
+    // World 2:
+    // Opp 0: non-tenpai scattered 13-tile hand.
+    set_hand(2, 0, {0, 3, 6, 10, 13, 16, 20, 23, 26, 27, 28, 29, 30});
+    // Opp 1: same furiten hand as world 0.
+    set_hand(2, 1, {2, 3, 5, 6, 7, 10, 11, 12, 24, 25, 26, 28, 28});
+    // Opp 2 (10 tiles + Pon 6s): 12m (0,1) + 123p (9,10,11) + 789s (24,25,26) + South x2 (28,28).
+    // Waits on 3m (face 2) only; open hand with 1m/1p/9s/666s/South pair has zero yaku.
+    set_hand(2, 2, {0, 1, 9, 10, 11, 24, 25, 26, 28, 28});
+    set_hand(2, 3, {2, 2});
+
+    const u8 valid_syn[K_syn] = {1U, 0U, 1U};
+    const WorldPhysicsBatchResult syn_res =
+        compute_world_physics_batch(sp, &syn, 1, w_syn.data(), K_syn, valid_syn, rules);
+    if (syn_res.G != 1 || syn_res.K != K_syn ||
+        syn_res.phys_u32.count != static_cast<std::size_t>(K_syn) * 12U) {
+        std::fprintf(stderr, "FAIL[14]: synthetic result shape mismatch\n");
+        return false;
+    }
+
+    // Check World 0, Opp 0: tenpai non-furiten with Yakuhai on faces 32 (Hatsu) and 33 (Chun).
+    const u32* w0 = syn_res.phys_u32.ptr;
+    const UnpackedWorldPhys p00 = unpack_world_phys(w0 + 0U);
+    const u64 exp_cw0 = (1ULL << 32U) | (1ULL << 33U);
+    if (p00.can_win_34 != exp_cw0 || p00.legal_ron_34 != exp_cw0 || !p00.is_tenpai ||
+        p00.is_furiten || !p00.has_ron_yaku || p00.is_riichi || p00.shanten != 0 ||
+        p00.wait_live != 3 || p00.dora_plus_red != 2 || p00.w3 != 0U) {
+        std::fprintf(
+            stderr,
+            "FAIL[14]: World0 Opp0 mismatch cw=%llx lr=%llx ten=%d fur=%d yk=%d rii=%d sh=%d "
+            "wl=%d dr=%d w3=%u\n",
+            static_cast<unsigned long long>(p00.can_win_34),
+            static_cast<unsigned long long>(p00.legal_ron_34),
+            p00.is_tenpai ? 1 : 0,
+            p00.is_furiten ? 1 : 0,
+            p00.has_ron_yaku ? 1 : 0,
+            p00.is_riichi ? 1 : 0,
+            p00.shanten,
+            p00.wait_live,
+            p00.dora_plus_red,
+            p00.w3
+        );
+        return false;
+    }
+
+    // Check World 0, Opp 1: furiten Riichi tenpai (2m in river) -> legal_ron_34 == 0 across all 34.
+    const UnpackedWorldPhys p01 = unpack_world_phys(w0 + 4U);
+    const u64 exp_cw1 = (1ULL << 1U) | (1ULL << 4U);
+    if (p01.can_win_34 != exp_cw1 || p01.legal_ron_34 != 0ULL || !p01.is_tenpai ||
+        !p01.is_furiten || !p01.has_ron_yaku || !p01.is_riichi || p01.shanten != 0 ||
+        p01.wait_live != 4 || p01.dora_plus_red != 1 || p01.w3 != 0U) {
+        std::fprintf(
+            stderr,
+            "FAIL[14]: World0 Opp1 furiten mismatch cw=%llx lr=%llx ten=%d fur=%d yk=%d rii=%d "
+            "sh=%d wl=%d dr=%d\n",
+            static_cast<unsigned long long>(p01.can_win_34),
+            static_cast<unsigned long long>(p01.legal_ron_34),
+            p01.is_tenpai ? 1 : 0,
+            p01.is_furiten ? 1 : 0,
+            p01.has_ron_yaku ? 1 : 0,
+            p01.is_riichi ? 1 : 0,
+            p01.shanten,
+            p01.wait_live,
+            p01.dora_plus_red
+        );
+        return false;
+    }
+
+    // Check World 0, Opp 2: open kata-agari 1p/4p -> can_win={1p,4p}, legal_ron={4p} only!
+    const UnpackedWorldPhys p02 = unpack_world_phys(w0 + 8U);
+    const u64 exp_cw2 = (1ULL << 9U) | (1ULL << 12U);
+    const u64 exp_lr2 = (1ULL << 12U);
+    if (p02.can_win_34 != exp_cw2 || p02.legal_ron_34 != exp_lr2 || !p02.is_tenpai ||
+        p02.is_furiten || !p02.has_ron_yaku || p02.is_riichi || p02.shanten != 0 ||
+        p02.wait_live != 5 || p02.dora_plus_red != 2 || p02.w3 != 0U) {
+        std::fprintf(
+            stderr,
+            "FAIL[14]: World0 Opp2 kata-agari mismatch cw=%llx lr=%llx ten=%d fur=%d yk=%d "
+            "sh=%d wl=%d dr=%d\n",
+            static_cast<unsigned long long>(p02.can_win_34),
+            static_cast<unsigned long long>(p02.legal_ron_34),
+            p02.is_tenpai ? 1 : 0,
+            p02.is_furiten ? 1 : 0,
+            p02.has_ron_yaku ? 1 : 0,
+            p02.shanten,
+            p02.wait_live,
+            p02.dora_plus_red
+        );
+        return false;
+    }
+
+    // Check World 1 (invalid): all 3*4 = 12 u32 words must be exact 0U.
+    const u32* w1 = syn_res.phys_u32.ptr + 12U;
+    for (int i = 0; i < 12; ++i) {
+        if (w1[i] != 0U) {
+            std::fprintf(
+                stderr,
+                "FAIL[14]: invalid World1 non-zero word[%d]=%u\n",
+                i,
+                static_cast<unsigned>(w1[i])
+            );
+            return false;
+        }
+    }
+
+    // Check World 2: Opp 0 non-tenpai, Opp 2 open yakuless tenpai (has_ron_yaku == 0).
+    const u32* w2 = syn_res.phys_u32.ptr + 24U;
+    const UnpackedWorldPhys p20 = unpack_world_phys(w2 + 0U);
+    if (p20.can_win_34 != 0ULL || p20.legal_ron_34 != 0ULL || p20.is_tenpai || p20.is_furiten ||
+        p20.has_ron_yaku || p20.shanten <= 0 || p20.wait_live != 0 || p20.w3 != 0U) {
+        std::fprintf(stderr, "FAIL[14]: World2 Opp0 non-tenpai mismatch (sh=%d)\n", p20.shanten);
+        return false;
+    }
+    const UnpackedWorldPhys p22 = unpack_world_phys(w2 + 8U);
+    if (p22.can_win_34 != (1ULL << 2U) || p22.legal_ron_34 != 0ULL || !p22.is_tenpai ||
+        p22.is_furiten || p22.has_ron_yaku || p22.shanten != 0 || p22.wait_live != 2 ||
+        p22.w3 != 0U) {
+        std::fprintf(
+            stderr,
+            "FAIL[14]: World2 Opp2 yakuless tenpai mismatch cw=%llx lr=%llx yk=%d sh=%d wl=%d\n",
+            static_cast<unsigned long long>(p22.can_win_34),
+            static_cast<unsigned long long>(p22.legal_ron_34),
+            p22.has_ron_yaku ? 1 : 0,
+            p22.shanten,
+            p22.wait_live
+        );
+        return false;
+    }
+
+    // Real sampled worlds from sample_conserved_worlds_b1_b2_batch (G=12 >= 8 parallel path, K=16).
+    MahCuTpuPool pool(tables_dir, 32, 1, 4, 20261220ULL, 0, 16, true);
+    pool.reset_cohort(0, false, true);
+    std::vector<i32> step_acts(32, 0);
+    for (int s = 0; s < 24; ++s) {
+        const auto& bf = pool.buffers(0);
+        for (int g = 0; g < 32; ++g) {
+            const int lc = bf.legal_counts.ptr[g];
+            const i32* aids = bf.cand_action_id_bk.ptr + static_cast<std::size_t>(g) * 32U;
+            i32 pick = (lc > 0) ? aids[(s + g) % lc] : 0;
+            for (int i = 0; i < lc && i < 32; ++i) {
+                if (is_fused_riichi_action(aids[i])) {
+                    pick = aids[i];
+                    break;
+                }
+            }
+            step_acts[static_cast<std::size_t>(g)] = pick;
+        }
+        pool.step_and_encode(0, step_acts.data(), false, true, true);
+    }
+
+    constexpr int G_real = 12;
+    constexpr int K_real = 16;
+    std::vector<State> roots(G_real);
+    for (int g = 0; g < G_real; ++g) {
+        roots[static_cast<std::size_t>(g)] = pool.state(0, g);
+    }
+    SampleWorldsBatchOpts opts{};
+    opts.seed = 0x51A7BEEFULL;
+    opts.defensive_count = 2;
+    const SampleWorldsBatchResult sw = sample_conserved_worlds_b1_b2_batch(
+        sp,
+        roots.data(),
+        G_real,
+        nullptr,
+        nullptr,
+        K_real,
+        opts
+    );
+    const WorldPhysicsBatchResult real_res = compute_world_physics_batch(
+        sp,
+        roots.data(),
+        G_real,
+        sw.worlds_4x37.ptr,
+        K_real,
+        sw.world_valid.ptr,
+        rules
+    );
+
+    int checked_valid = 0;
+    int checked_tenpai = 0;
+    for (int g = 0; g < G_real; ++g) {
+        const State& root = roots[static_cast<std::size_t>(g)];
+        const int hero = root.current_player & 3;
+        for (int k = 0; k < K_real; ++k) {
+            const std::size_t idx = static_cast<std::size_t>(g) * static_cast<std::size_t>(K_real) +
+                static_cast<std::size_t>(k);
+            const u32* base_w = real_res.phys_u32.ptr + idx * 12U;
+            if (sw.world_valid.ptr[idx] == 0U) {
+                for (int i = 0; i < 12; ++i) {
+                    if (base_w[i] != 0U) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL[14]: real invalid world (%d,%d) non-zero word[%d]\n",
+                            g,
+                            k,
+                            i
+                        );
+                        return false;
+                    }
+                }
+                continue;
+            }
+            ++checked_valid;
+            const u8* w4 = sw.worlds_4x37.ptr + idx * 148U;
+            for (int o = 0; o < 3; ++o) {
+                const int op = (hero + 1 + o) & 3;
+                const UnpackedWorldPhys p =
+                    unpack_world_phys(base_w + static_cast<std::size_t>(o) * 4U);
+                if (p.w3 != 0U) {
+                    std::fprintf(stderr, "FAIL[14]: real (%d,%d,o=%d) w3 != 0\n", g, k, o);
+                    return false;
+                }
+                const u8* src = w4 + static_cast<std::size_t>(o) * 37U;
+                i8 h37[kTileTypesWithRed];
+                i8 h34[kTileTypes] = {};
+                for (int t = 0; t < kTileTypesWithRed; ++t) {
+                    h37[t] = static_cast<i8>(src[t]);
+                }
+                for (int f = 0; f < kTileTypes; ++f) {
+                    const int rf = belief_detail::red_slot(f);
+                    h34[f] = static_cast<i8>(
+                        static_cast<int>(src[f]) + ((rf >= 0) ? static_cast<int>(src[rf]) : 0)
+                    );
+                }
+                bool cw_ref[kTileTypes] = {};
+                hand_can_win_all(sp.tables(), h37, cw_ref);
+                u64 exp_cw = 0ULL;
+                for (int f = 0; f < kTileTypes; ++f) {
+                    if (cw_ref[f]) {
+                        exp_cw |= 1ULL << static_cast<u32>(f);
+                    }
+                }
+                const int exp_sh = std::clamp(
+                    vr2_detail::shanten_counts34_fast(
+                        sp.tables(),
+                        h34,
+                        static_cast<int>(root.players.meld_counts[op])
+                    ),
+                    0,
+                    8
+                );
+                const bool exp_ten = (exp_cw != 0ULL);
+                const bool exp_rii = (root.players.riichi[op] != 0);
+                if (p.can_win_34 != exp_cw || p.shanten != exp_sh || p.is_tenpai != exp_ten ||
+                    p.is_riichi != exp_rii || ((p.legal_ron_34 & ~p.can_win_34) != 0ULL)) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[14]: real (%d,%d,o=%d) invariant mismatch cw=(%llx vs %llx) "
+                        "sh=(%d vs %d) ten=(%d vs %d) rii=(%d vs %d)\n",
+                        g,
+                        k,
+                        o,
+                        static_cast<unsigned long long>(p.can_win_34),
+                        static_cast<unsigned long long>(exp_cw),
+                        p.shanten,
+                        exp_sh,
+                        p.is_tenpai ? 1 : 0,
+                        exp_ten ? 1 : 0,
+                        p.is_riichi ? 1 : 0,
+                        exp_rii ? 1 : 0
+                    );
+                    return false;
+                }
+                if (!p.is_tenpai) {
+                    if (p.is_furiten || p.has_ron_yaku || p.legal_ron_34 != 0ULL ||
+                        p.wait_live != 0) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL[14]: real (%d,%d,o=%d) non-tenpai dirty flags\n",
+                            g,
+                            k,
+                            o
+                        );
+                        return false;
+                    }
+                } else {
+                    ++checked_tenpai;
+                    if (p.shanten != 0) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL[14]: real (%d,%d,o=%d) tenpai with shanten=%d\n",
+                            g,
+                            k,
+                            o,
+                            p.shanten
+                        );
+                        return false;
+                    }
+                    if (p.is_furiten && p.legal_ron_34 != 0ULL) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL[14]: real (%d,%d,o=%d) furiten with non-zero legal_ron\n",
+                            g,
+                            k,
+                            o
+                        );
+                        return false;
+                    }
+                    if (!p.is_furiten && ((p.legal_ron_34 != 0ULL) != p.has_ron_yaku)) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL[14]: real (%d,%d,o=%d) non-furiten has_ron_yaku mismatch\n",
+                            g,
+                            k,
+                            o
+                        );
+                        return false;
+                    }
+                    if (p.is_riichi) {
+                        const u64 exp_lr = p.is_furiten ? 0ULL : p.can_win_34;
+                        if (!p.has_ron_yaku || p.legal_ron_34 != exp_lr) {
+                            std::fprintf(
+                                stderr,
+                                "FAIL[14]: real (%d,%d,o=%d) riichi legal_ron mismatch\n",
+                                g,
+                                k,
+                                o
+                            );
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (checked_valid == 0) {
+        std::fprintf(stderr, "FAIL[14]: no valid sampled worlds checked\n");
+        return false;
+    }
+
+    std::printf(
+        "[TEST 14] compute_world_physics_batch (synthetic Hatsu/Chun + furiten + kata-agari + "
+        "yakuless + invalid + %d real sampled worlds / %d tenpai) OK\n",
+        checked_valid,
+        checked_tenpai
+    );
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -2699,7 +3146,7 @@ int main(int argc, char** argv) try {
         !test_pack_slot_flat_pub_indexed_zero_tail(tables_dir) ||
         !test_refine_non_riichi_yaku_penalty(tables_dir) ||
         !test_load_stage2_wave_ragged_parity_and_per_lane_max_ply(tables_dir) ||
-        !test_workpool_spin_wakeup_correctness()) {
+        !test_workpool_spin_wakeup_correctness() || !test_compute_world_physics_batch(tables_dir)) {
         return 1;
     }
     std::printf("ALL BELIEF/SEARCH HOST TESTS PASSED\n");

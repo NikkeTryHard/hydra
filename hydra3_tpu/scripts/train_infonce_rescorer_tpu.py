@@ -907,17 +907,28 @@ class _BeliefRolloutRunner:
 class InfoNCERingBuffer:
     """Compact BF16-encoded-hero + uint8-worlds host ring buffer for InfoNCE training."""
 
-    def __init__(self, capacity: int, actor_width: int, k_all: int) -> None:
+    def __init__(
+        self,
+        capacity: int,
+        actor_width: int,
+        k_all: int,
+        *,
+        use_physics_feats: bool = False,
+    ) -> None:
         cap = max(1, int(capacity))
         self.capacity = cap
         self.actor_width = int(actor_width)
         self.k_all = int(k_all)
+        self.use_physics_feats = bool(use_physics_feats)
         self.size = 0
         self.write_ptr = 0
         self.encoded_hero_u16 = np.empty((cap, SEQ_LEN, self.actor_width), dtype=np.uint16)
         self.worlds_all_u8 = np.empty((cap, self.k_all, 4, 37), dtype=np.uint8)
         self.world_valid_u8 = np.empty((cap, self.k_all), dtype=np.uint8)
         self.tact_flags_u8 = np.empty((cap,), dtype=np.uint8)
+        self.world_phys_u32: np.ndarray | None = (
+            np.empty((cap, self.k_all, 3, 4), dtype=np.uint32) if self.use_physics_feats else None
+        )
 
     def append_batch(
         self,
@@ -925,22 +936,30 @@ class InfoNCERingBuffer:
         worlds_all_u8: np.ndarray,
         world_valid_u8: np.ndarray,
         tact_flags_u8: np.ndarray,
+        world_phys_u32: np.ndarray | None = None,
     ) -> int:
         n = int(encoded_hero_u16.shape[0])
         if n == 0:
             return 0
+        if self.world_phys_u32 is not None and world_phys_u32 is None:
+            raise ValueError(
+                "InfoNCERingBuffer with use_physics_feats=True requires world_phys_u32"
+            )
         for i in range(n):
             idx = self.write_ptr
             self.encoded_hero_u16[idx] = encoded_hero_u16[i]
             self.worlds_all_u8[idx] = worlds_all_u8[i]
             self.world_valid_u8[idx] = world_valid_u8[i]
             self.tact_flags_u8[idx] = tact_flags_u8[i]
+            if self.world_phys_u32 is not None:
+                assert world_phys_u32 is not None
+                self.world_phys_u32[idx] = world_phys_u32[i]
             self.write_ptr = (idx + 1) % self.capacity
             if self.size < self.capacity:
                 self.size += 1
         return n
 
-    def sample_batch(self, rng: np.random.Generator, mb_roots: int) -> dict[str, np.ndarray]:
+    def sample_batch(self, rng: np.random.Generator, mb_roots: int) -> dict[str, Any]:
         if self.size <= 0:
             raise RuntimeError("InfoNCERingBuffer is empty")
         idx = rng.integers(0, self.size, size=int(mb_roots))
@@ -948,6 +967,11 @@ class InfoNCERingBuffer:
             "encoded_hero_u16": np.ascontiguousarray(self.encoded_hero_u16[idx]),
             "worlds_all_u8": np.ascontiguousarray(self.worlds_all_u8[idx]),
             "world_valid_u8": np.ascontiguousarray(self.world_valid_u8[idx]),
+            "world_phys_u32": (
+                np.ascontiguousarray(self.world_phys_u32[idx])
+                if self.world_phys_u32 is not None
+                else None
+            ),
         }
 
 
@@ -959,6 +983,32 @@ class InfoNCEValDataset:
     worlds_all_u8: np.ndarray
     world_valid_u8: np.ndarray
     tact_flags_u8: np.ndarray
+    world_phys_u32: np.ndarray | None = None
+
+
+def _extract_world_physics_batch_np(
+    mext: Any,
+    sp: Any,
+    state_bytes_list: list[bytes],
+    worlds_4x37: np.ndarray,
+    world_valid: np.ndarray,
+) -> np.ndarray:
+    """Run C++ SWAR `compute_world_physics_batch` -> contiguous `uint32 [G, K, 3, 4]`."""
+    raw = mext.compute_world_physics_batch(
+        sp,
+        state_bytes_list,
+        np.ascontiguousarray(worlds_4x37, dtype=np.uint8),
+        np.ascontiguousarray(world_valid, dtype=np.uint8),
+        True,
+    )
+    arr = raw["world_phys_u32"] if isinstance(raw, dict) else raw
+    phys = np.ascontiguousarray(arr, dtype=np.uint32)
+    expected = (int(worlds_4x37.shape[0]), int(worlds_4x37.shape[1]), 3, 4)
+    if phys.shape != expected:
+        raise ValueError(
+            f"compute_world_physics_batch returned shape {phys.shape}, expected {expected}"
+        )
+    return phys
 
 
 def _pad_chunk_np(arr: np.ndarray, target_b: int) -> np.ndarray:
@@ -990,7 +1040,8 @@ def _finalize_root_chunk(
     b2_logit_bias: float,
     seed: int,
     tok_ext_list: list[np.ndarray] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    use_physics_feats: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Extract `w_true`, propose `K_neg` valid negatives, and run frozen Actor encode."""
     g_n = len(sb_list)
     if g_n == 0:
@@ -1040,9 +1091,17 @@ def _finalize_root_chunk(
             np.zeros((0, 1 + k_neg, 4, 37), dtype=np.uint8),
             np.zeros((0, 1 + k_neg), dtype=np.uint8),
             np.zeros((0,), dtype=np.uint8),
+            np.zeros((0, 1 + k_neg, 3, 4), dtype=np.uint32) if use_physics_feats else None,
         )
 
     keep_idx = np.flatnonzero(keep)
+    worlds_keep = np.ascontiguousarray(worlds_all[keep_idx], dtype=np.uint8)
+    wv_keep = np.ascontiguousarray(world_valid[keep_idx], dtype=np.uint8)
+    phys_keep: np.ndarray | None = None
+    if use_physics_feats:
+        states_keep = [sb_list[int(i)] for i in keep_idx.tolist()]
+        phys_keep = _extract_world_physics_batch_np(mext, sp, states_keep, worlds_keep, wv_keep)
+
     tok_k = tok_arr[keep_idx]
     ev_k = ev_arr[keep_idx]
     el_k = el_arr[keep_idx]
@@ -1085,9 +1144,10 @@ def _finalize_root_chunk(
     enc_u16 = np.ascontiguousarray(np.concatenate(enc_chunks, axis=0), dtype=np.uint16)
     return (
         enc_u16,
-        np.ascontiguousarray(worlds_all[keep_idx], dtype=np.uint8),
-        np.ascontiguousarray(world_valid[keep_idx], dtype=np.uint8),
+        worlds_keep,
+        wv_keep,
         np.ascontiguousarray(tf_arr[keep_idx], dtype=np.uint8),
+        phys_keep,
     )
 
 
@@ -1115,7 +1175,8 @@ def collect_infonce_roots(
     tick_offset: int = 0,
     max_ticks: int = 20000,
     wire_version: int = WIRE_VERSION_V72,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, jax.Array, int]:
+    use_physics_feats: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, jax.Array, int]:
     """Synchronously collect `target_roots` mid-kyoku roots with tactical oversampling."""
     is_v73 = int(wire_version) >= WIRE_VERSION_V73
     tok_buf: list[np.ndarray] = []
@@ -1131,6 +1192,7 @@ def collect_infonce_roots(
     w_out: list[np.ndarray] = []
     wv_out: list[np.ndarray] = []
     tf_out: list[np.ndarray] = []
+    phys_out: list[np.ndarray] = []
     collected = 0
     ticks = 0
     ar_bc = np.arange(int(batch_per_cohort), dtype=np.int32)
@@ -1140,7 +1202,7 @@ def collect_infonce_roots(
         nonlocal collected
         if not sb_buf:
             return
-        e_c, w_c, wv_c, tf_c = _finalize_root_chunk(
+        e_c, w_c, wv_c, tf_c, phys_c = _finalize_root_chunk(
             mext=mext,
             sp=sp,
             encode_chunk_jit=encode_chunk_jit,
@@ -1160,6 +1222,7 @@ def collect_infonce_roots(
             b2_logit_bias=b2_logit_bias,
             seed=flush_seed,
             tok_ext_list=(tok_ext_buf if is_v73 else None),
+            use_physics_feats=use_physics_feats,
         )
         tok_buf.clear()
         tok_ext_buf.clear()
@@ -1174,6 +1237,9 @@ def collect_infonce_roots(
             w_out.append(w_c)
             wv_out.append(wv_c)
             tf_out.append(tf_c)
+            if use_physics_feats:
+                assert phys_c is not None
+                phys_out.append(phys_c)
             collected += int(e_c.shape[0])
 
     while collected < int(target_roots) and ticks < int(max_ticks):
@@ -1240,7 +1306,10 @@ def collect_infonce_roots(
     w_all = np.concatenate(w_out, axis=0)[: int(target_roots)]
     wv_all = np.concatenate(wv_out, axis=0)[: int(target_roots)]
     tf_all = np.concatenate(tf_out, axis=0)[: int(target_roots)]
-    return enc_all, w_all, wv_all, tf_all, rng_key, ticks
+    phys_all: np.ndarray | None = (
+        np.concatenate(phys_out, axis=0)[: int(target_roots)] if use_physics_feats else None
+    )
+    return enc_all, w_all, wv_all, tf_all, phys_all, rng_key, ticks
 
 
 def evaluate_infonce_val(
@@ -1273,15 +1342,27 @@ def evaluate_infonce_val(
         if n_c < mb:
             # Zero-mask padded rows so they contribute 0.0 to active-row sums!
             wv_pad[n_c:, :] = 0
-        enc_d, w_d, wv_d = jax.device_put(
-            (
-                _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
-                _pad_chunk_np(val_data.worlds_all_u8[off:end], mb),
-                wv_pad,
-            ),
-            sharding,
-        )
-        m_d = eval_jit(params, enc_d, w_d, wv_d)
+        if val_data.world_phys_u32 is not None:
+            enc_d, w_d, wv_d, phys_d = jax.device_put(
+                (
+                    _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
+                    _pad_chunk_np(val_data.worlds_all_u8[off:end], mb),
+                    wv_pad,
+                    _pad_chunk_np(val_data.world_phys_u32[off:end], mb),
+                ),
+                sharding,
+            )
+            m_d = eval_jit(params, enc_d, w_d, wv_d, phys_d)
+        else:
+            enc_d, w_d, wv_d = jax.device_put(
+                (
+                    _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
+                    _pad_chunk_np(val_data.worlds_all_u8[off:end], mb),
+                    wv_pad,
+                ),
+                sharding,
+            )
+            m_d = eval_jit(params, enc_d, w_d, wv_d, None)
         m_h = {k: float(v) for k, v in jax.device_get(m_d).items()}
         act = m_h["active_rows"]
         if act > 0.0:
@@ -1327,8 +1408,10 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
         )
         return None
     tags = [t.strip() for t in str(args.clearml_tags).split(",") if t.strip()]
+    use_phys_meta = bool(meta_cfg.get("use_physics_feats", False))
+    phys_tag = "_phys" if use_phys_meta else ""
     task_name = str(args.clearml_name).strip() or (
-        f"v722_infonce_{meta_cfg['arch']}_k{args.k_neg}_do{args.dropout:.2f}_s{args.seed}"
+        f"v722_infonce_{meta_cfg['arch']}{phys_tag}_k{args.k_neg}_do{args.dropout:.2f}_s{args.seed}"
     )
     try:
         task = Task.init(
@@ -1349,6 +1432,7 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
         task.set_comment(
             f"Path C1 InfoNCE World-Plausibility Rescorer ({meta_cfg['rescorer_params']:,} params, "
             f"wire_version={wv_meta}, max_events={max_ev_meta}, "
+            f"use_physics_feats={use_phys_meta}, "
             f"dropout={args.dropout:.2f}, K_neg={args.k_neg}, val_K_prop={args.val_k_prop}, "
             f"b2_pos_weight={args.b2_pos_weight:.2f}, b2_logit_bias={meta_cfg['b2_logit_bias']:.4f}, "
             f"git_sha={meta_cfg['git_sha']}). Frozen actor={args.actor_ckpt}, "
@@ -1360,6 +1444,7 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
             arch=str(meta_cfg["arch"]),
             wire_version=str(wv_meta),
             max_events=str(max_ev_meta),
+            use_physics_feats=str(use_phys_meta),
             rescorer_params=str(meta_cfg["rescorer_params"]),
             dropout=f"{float(args.dropout):.3f}",
             k_neg=str(args.k_neg),
@@ -1452,6 +1537,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--heads", type=int, default=4)
     ap.add_argument("--ff-dim", type=int, default=768)
     ap.add_argument("--dropout", type=float, default=0.2)
+    ap.add_argument(
+        "--use-physics-feats",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable Rank #1 SWAR Mahjong physics features (can_win_34, legal_ron_34, "
+            "shanten/tenpai/furiten/wait_live/has_ron_yaku/dora_plus_red) in the 128-wide "
+            "per-seat descriptor (opt-in; default False preserves legacy checkpoints)."
+        ),
+    )
     ap.add_argument("--label-smoothing", type=float, default=0.02)
     ap.add_argument("--k-neg", type=int, default=63, help="Proposed negatives per training root.")
     ap.add_argument(
@@ -1557,6 +1652,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     actor_packer = _make_rollout_packer(actor_cfg, rollout_ops)
     frozen_actor_dev = _pack_model_for_rollout(base_actor_host, actor_packer, sharding)
 
+    use_physics_feats = bool(getattr(args, "use_physics_feats", False))
+
     rescorer_cfg = InfoNCERescorerConfig(
         actor_width=actor_cfg.width,
         width=int(args.width),
@@ -1564,6 +1661,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         heads=int(args.heads),
         ff_dim=int(args.ff_dim),
         dropout=float(args.dropout),
+        use_physics_feats=use_physics_feats,
     )
 
     rng_key = jax.device_put(jax.random.PRNGKey(int(args.seed) ^ 0xC1000001), sharding)
@@ -1604,6 +1702,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "arch": actor_arch,
         "wire_version": wire_version,
         "max_events": max_events,
+        "use_physics_feats": use_physics_feats,
         "rescorer_params": rescorer_param_cnt,
         "b2_logit_bias": b2_logit_bias,
         "backend": tpu_info.backend,
@@ -1670,9 +1769,18 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         enc_u16: jax.Array,
         worlds_u8: jax.Array,
         wv_u8: jax.Array,
+        world_phys_u32: jax.Array | None = None,
     ) -> dict[str, jax.Array]:
         enc_bf16 = lax.bitcast_convert_type(enc_u16, jnp.bfloat16)
-        sc = score_worlds(p_eval, rescorer_cfg, enc_bf16, worlds_u8, dropout_rate=0.0, rng=None)
+        sc = score_worlds(
+            p_eval,
+            rescorer_cfg,
+            enc_bf16,
+            worlds_u8,
+            world_phys_u32=world_phys_u32,
+            dropout_rate=0.0,
+            rng=None,
+        )
         dup_neg = detect_duplicate_negatives(worlds_u8)
         _, metrics = infonce_loss_and_metrics(
             sc,
@@ -1693,6 +1801,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         wv_u8: jax.Array,
         lr_j: jax.Array,
         drop_rng: jax.Array,
+        world_phys_u32: jax.Array | None = None,
     ) -> tuple[ParamsDict, InfoNCEOptState, dict[str, jax.Array]]:
         enc_bf16 = lax.bitcast_convert_type(enc_u16, jnp.bfloat16)
         return infonce_train_step(
@@ -1701,6 +1810,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             rescorer_cfg,
             enc_bf16,
             worlds_u8,
+            world_phys_u32=world_phys_u32,
             world_valid=wv_u8 > 0,
             lr=lr_j,
             rng=drop_rng,
@@ -1714,9 +1824,11 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
 
     print(
         f"[train_infonce] arch={actor_arch} wire_v={wire_version} max_ev={max_events} "
+        f"use_physics_feats={use_physics_feats} "
         f"rescorer_params={rescorer_param_cnt:,} "
         f"cfg=(W={rescorer_cfg.width},D={rescorer_cfg.depth},H={rescorer_cfg.heads},"
-        f"F={rescorer_cfg.ff_dim},do={rescorer_cfg.dropout:.2f}) backend={tpu_info.backend} "
+        f"F={rescorer_cfg.ff_dim},do={rescorer_cfg.dropout:.2f},"
+        f"phys={int(rescorer_cfg.use_physics_feats)}) backend={tpu_info.backend} "
         f"device={tpu_info.chip_name} opps={len(opp_paths)} K_neg={args.k_neg} "
         f"val_K_prop={args.val_k_prop} b2_bias={b2_logit_bias:.4f} "
         f"seed={args.seed} val_seed={args.val_seed}",
@@ -1748,7 +1860,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         acts_w = np.ascontiguousarray(v_w["cand_action_id_bk"][ar_val, ch_w], dtype=np.int32)
         val_pool.step_and_encode(0, acts_w, encode_priv=False, auto_reset=True, skip_compact=True)
 
-    v_enc, v_w, v_wv, v_tf, rng_key, _ = collect_infonce_roots(
+    v_enc, v_w, v_wv, v_tf, v_phys, rng_key, _ = collect_infonce_roots(
         mext=mext,
         pool=val_pool,
         sp=sp,
@@ -1769,12 +1881,14 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         batch_per_cohort=bc,
         seed_salt=int(args.val_seed) ^ 0x56414C92,
         wire_version=wire_version,
+        use_physics_feats=use_physics_feats,
     )
     val_data = InfoNCEValDataset(
         encoded_hero_u16=v_enc,
         worlds_all_u8=v_w,
         world_valid_u8=v_wv,
         tact_flags_u8=v_tf,
+        world_phys_u32=v_phys,
     )
     print(
         f"[train_infonce] held-out val ready: roots={v_enc.shape[0]:,} K_prop={args.val_k_prop} "
@@ -1817,7 +1931,12 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         train_pool.reset_cohort(c, True, True)
 
     k_all_train = 1 + int(args.k_neg)
-    ring = InfoNCERingBuffer(int(args.ring_capacity), actor_cfg.width, k_all_train)
+    ring = InfoNCERingBuffer(
+        int(args.ring_capacity),
+        actor_cfg.width,
+        k_all_train,
+        use_physics_feats=use_physics_feats,
+    )
     np_rng = np.random.default_rng(int(args.seed))
 
     preempt = {"requested": False}
@@ -1834,7 +1953,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         int(args.ring_capacity), max(int(args.mb_roots) * 8, int(args.roots_per_gen) * 4)
     )
     t_prime = time.perf_counter()
-    p_enc, p_w, p_wv, p_tf, rng_key, p_ticks = collect_infonce_roots(
+    p_enc, p_w, p_wv, p_tf, p_phys, rng_key, p_ticks = collect_infonce_roots(
         mext=mext,
         pool=train_pool,
         sp=sp,
@@ -1856,8 +1975,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         seed_salt=int(args.seed) ^ 0x5052494D,
         tick_offset=tick_total,
         wire_version=wire_version,
+        use_physics_feats=use_physics_feats,
     )
-    ring.append_batch(p_enc, p_w, p_wv, p_tf)
+    ring.append_batch(p_enc, p_w, p_wv, p_tf, p_phys)
     tick_total += p_ticks
     roots_collected_total += int(p_enc.shape[0])
     print(
@@ -1885,7 +2005,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         t_gen = time.perf_counter()
 
         # Refresh ring buffer with fresh tactical roots + freshly sampled K_neg negatives.
-        g_enc, g_w, g_wv, g_tf, rng_key, g_ticks = collect_infonce_roots(
+        g_enc, g_w, g_wv, g_tf, g_phys, rng_key, g_ticks = collect_infonce_roots(
             mext=mext,
             pool=train_pool,
             sp=sp,
@@ -1907,8 +2027,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             seed_salt=(int(args.seed) ^ (gen * 0xD1B54A32D192ED03)) & ((1 << 64) - 1),
             tick_offset=tick_total,
             wire_version=wire_version,
+            use_physics_feats=use_physics_feats,
         )
-        ring.append_batch(g_enc, g_w, g_wv, g_tf)
+        ring.append_batch(g_enc, g_w, g_wv, g_tf, g_phys)
         tick_total += g_ticks
         roots_collected_total += int(g_enc.shape[0])
 
@@ -1935,18 +2056,34 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
                 min_lr=float(args.min_lr),
             )
             mb_np = ring.sample_batch(np_rng, mb_roots)
-            enc_d, w_d, wv_d, lr_d = jax.device_put(
-                (
-                    mb_np["encoded_hero_u16"],
-                    mb_np["worlds_all_u8"],
-                    mb_np["world_valid_u8"],
-                    jnp.float32(lr_val),
-                ),
-                sharding,
-            )
+            if use_physics_feats:
+                mb_phys = mb_np["world_phys_u32"]
+                if mb_phys is None:
+                    raise RuntimeError("Missing world_phys_u32 in ring batch")
+                enc_d, w_d, wv_d, phys_d, lr_d = jax.device_put(
+                    (
+                        mb_np["encoded_hero_u16"],
+                        mb_np["worlds_all_u8"],
+                        mb_np["world_valid_u8"],
+                        mb_phys,
+                        jnp.float32(lr_val),
+                    ),
+                    sharding,
+                )
+            else:
+                enc_d, w_d, wv_d, lr_d = jax.device_put(
+                    (
+                        mb_np["encoded_hero_u16"],
+                        mb_np["worlds_all_u8"],
+                        mb_np["world_valid_u8"],
+                        jnp.float32(lr_val),
+                    ),
+                    sharding,
+                )
+                phys_d = None
             rng_key, drop_key = jax.random.split(rng_key)
             params, opt_state, aux_d = _train_step_jit(
-                params, opt_state, enc_d, w_d, wv_d, lr_d, drop_key
+                params, opt_state, enc_d, w_d, wv_d, lr_d, drop_key, phys_d
             )
             aux_h = {k: float(v) for k, v in jax.device_get(aux_d).items()}
             if aux_h["nonfinite"] > 0.5:
@@ -2066,6 +2203,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "arch": actor_arch,
         "wire_version": wire_version,
         "max_events": max_events,
+        "use_physics_feats": use_physics_feats,
         "rescorer_params": rescorer_param_cnt,
         "b2_logit_bias": b2_logit_bias,
         "best_gen": best_gen,

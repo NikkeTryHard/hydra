@@ -4852,7 +4852,11 @@ class DesignCSearchCoordinator:
 
 
 def attach_search_telemetry(
-    summary: dict[str, Any], cfg: SearchEvalConfig, telemetry: SearchTelemetryAccumulator
+    summary: dict[str, Any],
+    cfg: SearchEvalConfig,
+    telemetry: SearchTelemetryAccumulator,
+    *,
+    infonce_use_physics: bool = False,
 ) -> dict[str, Any]:
     """Merge P1-25 search telemetry & run metadata into a ClearML-compatible eval JSON dict."""
     t_dict = telemetry.to_dict()
@@ -4930,6 +4934,8 @@ def attach_search_telemetry(
     meta = {f"search_{k}": getattr(cfg, k) for k in keys}
     meta["search_oorasu_tau"] = cfg.resolved_oorasu_tau()
     meta["search_resolved_b2_logit_bias"] = cfg.resolved_b2_logit_bias()
+    meta["search_infonce_use_physics"] = bool(infonce_use_physics)
+    meta["infonce_use_physics"] = bool(infonce_use_physics)
     return {**summary, **t_dict, "search_mode": cfg.search_mode, **meta, "search_telemetry": t_dict}
 
 
@@ -4968,6 +4974,7 @@ class NativeBeliefSearchAdapter:
         infonce_temp: float = 1.0,
         infonce_unique_pps: bool = False,
         infonce_min_ess_frac: float = 0.0,
+        infonce_use_physics: bool = False,
         defensive_temp: float = _DEFENSIVE_WORLD_TEMP,
         vgrp_oracle: Any = None,
         open_leaf_mode: str = "privq",
@@ -5020,6 +5027,7 @@ class NativeBeliefSearchAdapter:
         self.infonce_temp = float(infonce_temp)
         self.infonce_unique_pps = bool(infonce_unique_pps)
         self.infonce_min_ess_frac = float(infonce_min_ess_frac)
+        self.infonce_use_physics = bool(infonce_use_physics)
         self.defensive_temp = float(defensive_temp)
         self.vgrp_oracle = vgrp_oracle
         self.open_leaf_mode = str(open_leaf_mode)
@@ -5050,7 +5058,11 @@ class NativeBeliefSearchAdapter:
         return arr
 
     def _score_worlds_infonce(
-        self, enc_dev: Any, worlds_prop: np.ndarray, n_real: int
+        self,
+        enc_dev: Any,
+        worlds_prop: np.ndarray,
+        n_real: int,
+        world_phys_u32: np.ndarray | None = None,
     ) -> np.ndarray:
         """Score `[n_real, k_prop, 4, 37]` proposal worlds via static-bucketed InfoNCE JIT."""
         import jax
@@ -5060,6 +5072,19 @@ class NativeBeliefSearchAdapter:
         scores_out = np.zeros((n_real, k_p), dtype=np.float32)
         if n_real <= 0:
             return scores_out
+        use_phys = bool(self.infonce_use_physics)
+        if use_phys:
+            if world_phys_u32 is None:
+                raise ValueError("world_phys_u32 must be provided when infonce_use_physics=True")
+            if (
+                world_phys_u32.ndim != 4
+                or int(world_phys_u32.shape[0]) < n_real
+                or world_phys_u32.shape[1:] != (k_p, 3, 4)
+            ):
+                raise ValueError(
+                    f"Expected world_phys_u32 shape ({n_real}, {k_p}, 3, 4), "
+                    f"got {world_phys_u32.shape}"
+                )
         enc_is_dev = isinstance(enc_dev, jax.Array)
         enc_host_full = None if enc_is_dev else np.asarray(enc_dev)
         max_b = _INFONCE_G_BUCKETS[-1]
@@ -5069,6 +5094,15 @@ class NativeBeliefSearchAdapter:
             b_ic = _pick_infonce_g_bucket(m_n)
             w_sub = np.ascontiguousarray(worlds_prop[off:end], dtype=np.uint8)
             w_pad = _pad_to_gwave(w_sub, b_ic)
+            phys_pad: np.ndarray | None = None
+            if use_phys:
+                assert world_phys_u32 is not None
+                phys_sub = np.ascontiguousarray(world_phys_u32[off:end], dtype=np.uint32)
+                if m_n < b_ic:
+                    phys_pad = np.zeros((b_ic, k_p, 3, 4), dtype=np.uint32)
+                    phys_pad[:m_n] = phys_sub
+                else:
+                    phys_pad = phys_sub
             if enc_is_dev:
                 if off == 0 and end == n_real and int(enc_dev.shape[0]) == b_ic:
                     e_pad = enc_dev
@@ -5082,13 +5116,23 @@ class NativeBeliefSearchAdapter:
                         )
                     else:
                         e_pad = e_sub
-                (w_d,) = _device_put_tuple((w_pad,), self.sharding)
-                sc_d = self.infonce_score_fn(self.infonce_params, e_pad, w_d)
+                if use_phys:
+                    assert phys_pad is not None
+                    w_d, p_d = _device_put_tuple((w_pad, phys_pad), self.sharding)
+                    sc_d = self.infonce_score_fn(self.infonce_params, e_pad, w_d, p_d)
+                else:
+                    (w_d,) = _device_put_tuple((w_pad,), self.sharding)
+                    sc_d = self.infonce_score_fn(self.infonce_params, e_pad, w_d)
             else:
                 assert enc_host_full is not None
                 e_pad_h = _pad_to_gwave(np.ascontiguousarray(enc_host_full[off:end]), b_ic)
-                e_d, w_d = _device_put_tuple((e_pad_h, w_pad), self.sharding)
-                sc_d = self.infonce_score_fn(self.infonce_params, e_d, w_d)
+                if use_phys:
+                    assert phys_pad is not None
+                    e_d, w_d, p_d = _device_put_tuple((e_pad_h, w_pad, phys_pad), self.sharding)
+                    sc_d = self.infonce_score_fn(self.infonce_params, e_d, w_d, p_d)
+                else:
+                    e_d, w_d = _device_put_tuple((e_pad_h, w_pad), self.sharding)
+                    sc_d = self.infonce_score_fn(self.infonce_params, e_d, w_d)
             scores_out[off:end] = np.asarray(jax.device_get(sc_d), dtype=np.float32)[:m_n]
         return scores_out
 
@@ -5450,7 +5494,22 @@ class NativeBeliefSearchAdapter:
                         ll_real[i] = ll_i
 
                 if use_infonce:
-                    scores_ic = self._score_worlds_infonce(enc_dev, w_real, n_real)
+                    if self.infonce_use_physics:
+                        phys_fn = getattr(self.mext, "compute_world_physics_batch", None)
+                        if phys_fn is None:
+                            raise RuntimeError(
+                                "`_mahcu_tpu_ext.compute_world_physics_batch` missing in this "
+                                "build (required by physics-augmented InfoNCE rescorer)."
+                            )
+                        phys_np = np.ascontiguousarray(
+                            phys_fn(self.sp, sb_real, w_real, wv_real, True),
+                            dtype=np.uint32,
+                        )
+                        scores_ic = self._score_worlds_infonce(
+                            enc_dev, w_real, n_real, world_phys_u32=phys_np
+                        )
+                    else:
+                        scores_ic = self._score_worlds_infonce(enc_dev, w_real, n_real)
                     w_real, wv_real, ll_real, infonce_ess_out = _infonce_systematic_resample_np(
                         w_real,
                         wv_real,
@@ -7313,6 +7372,7 @@ def evaluate_search_tpu(
     use_infonce = bool(infonce_ckpt_str) and (int(cfg.k_prop) > int(cfg.k_worlds))
     infonce_params: Any = None
     infonce_score_jit: Any = None
+    ic_use_physics: bool = False
     if infonce_ckpt_str:
         from hydra3_tpu.infonce_rescorer import load_infonce_rescorer, score_worlds
 
@@ -7328,20 +7388,55 @@ def evaluate_search_tpu(
                 f"infonce_rescorer_ckpt wire_version mismatch: {infonce_ckpt_str} has "
                 f"wire_version={ic_wire_v}, expected wire_version={wire_v}"
             )
+        ic_use_physics = bool(getattr(ic_cfg, "use_physics_feats", False))
+        if ic_use_physics and search_pool is None:
+            import _mahcu_tpu_ext as mext_ic_chk  # type: ignore[import-not-found]
+
+            if not hasattr(mext_ic_chk, "compute_world_physics_batch"):
+                raise RuntimeError(
+                    f"infonce_rescorer_ckpt={infonce_ckpt_str!r} requires physics features "
+                    "(use_physics_feats=True), but `_mahcu_tpu_ext.compute_world_physics_batch` "
+                    "is missing in this build."
+                )
         infonce_params = jax.device_put(ic_p_raw, sh)
         print(
             f"[eval-search-tpu] loaded Path C1 InfoNCE rescorer: {infonce_ckpt_str} "
-            f"(k_prop={int(cfg.k_prop)} -> k2={int(cfg.k_worlds)}, temp={float(cfg.infonce_temp):.3f})",
+            f"(k_prop={int(cfg.k_prop)} -> k2={int(cfg.k_worlds)}, "
+            f"temp={float(cfg.infonce_temp):.3f}, physics={int(ic_use_physics)})",
             flush=True,
         )
 
-        @jax.jit
-        def _infonce_score_jit(ic_p: Any, enc_hero: jax.Array, worlds_4x37: jax.Array) -> jax.Array:
-            return score_worlds(
-                ic_p, ic_cfg, enc_hero, worlds_4x37, dropout_rate=0.0, rng=None
-            ).astype(jnp.float32)
+        if ic_use_physics:
 
-        infonce_score_jit = _infonce_score_jit
+            @jax.jit
+            def _infonce_score_phys_jit(
+                ic_p: Any,
+                enc_hero: jax.Array,
+                worlds_4x37: jax.Array,
+                world_phys_u32: jax.Array,
+            ) -> jax.Array:
+                return score_worlds(
+                    ic_p,
+                    ic_cfg,
+                    enc_hero,
+                    worlds_4x37,
+                    world_phys_u32=world_phys_u32,
+                    dropout_rate=0.0,
+                    rng=None,
+                ).astype(jnp.float32)
+
+            infonce_score_jit = _infonce_score_phys_jit
+        else:
+
+            @jax.jit
+            def _infonce_score_jit(
+                ic_p: Any, enc_hero: jax.Array, worlds_4x37: jax.Array
+            ) -> jax.Array:
+                return score_worlds(
+                    ic_p, ic_cfg, enc_hero, worlds_4x37, dropout_rate=0.0, rng=None
+                ).astype(jnp.float32)
+
+            infonce_score_jit = _infonce_score_jit
 
     @jax.jit
     def _hero_fwd_jit(
@@ -7854,6 +7949,7 @@ def evaluate_search_tpu(
             infonce_temp=float(cfg.infonce_temp),
             infonce_unique_pps=bool(cfg.infonce_unique_pps),
             infonce_min_ess_frac=float(cfg.infonce_min_ess_frac),
+            infonce_use_physics=ic_use_physics if use_infonce else False,
             vgrp_oracle=vgrp_mlp,
             open_leaf_mode=cfg.open_leaf_mode,
             oracle_belief=bool(cfg.oracle_belief),
@@ -7912,15 +8008,27 @@ def evaluate_search_tpu(
             else:
                 jax.block_until_ready(h_res["action_logits"])
         if use_infonce and infonce_score_jit is not None and infonce_params is not None:
+            k_prop_ic = int(cfg.k_prop)
             for g_ic in _INFONCE_G_BUCKETS:
-                e_ic_d, w_ic_d = jax.device_put(
-                    (
-                        jnp.zeros((g_ic, 39, hero_cfg.width), dtype=jnp.bfloat16),
-                        np.zeros((g_ic, int(cfg.k_prop), 4, 37), dtype=np.uint8),
-                    ),
-                    sh,
-                )
-                jax.block_until_ready(infonce_score_jit(infonce_params, e_ic_d, w_ic_d))
+                if ic_use_physics:
+                    e_ic_d, w_ic_d, p_ic_d = jax.device_put(
+                        (
+                            jnp.zeros((g_ic, 39, hero_cfg.width), dtype=jnp.bfloat16),
+                            np.zeros((g_ic, k_prop_ic, 4, 37), dtype=np.uint8),
+                            jnp.zeros((g_ic, k_prop_ic, 3, 4), dtype=jnp.uint32),
+                        ),
+                        sh,
+                    )
+                    jax.block_until_ready(infonce_score_jit(infonce_params, e_ic_d, w_ic_d, p_ic_d))
+                else:
+                    e_ic_d, w_ic_d = jax.device_put(
+                        (
+                            jnp.zeros((g_ic, 39, hero_cfg.width), dtype=jnp.bfloat16),
+                            np.zeros((g_ic, k_prop_ic, 4, 37), dtype=np.uint8),
+                        ),
+                        sh,
+                    )
+                    jax.block_until_ready(infonce_score_jit(infonce_params, e_ic_d, w_ic_d))
         if use_bnet and bnet_sample_jit is not None and bnet_params is not None:
             for g_b in s1_g_buckets:
                 if g_b not in enc_wu_map:
@@ -8388,6 +8496,7 @@ def evaluate_search_tpu(
         raw_eval,
         cfg,
         coord.telemetry,
+        infonce_use_physics=ic_use_physics,
     )
     if cfg.json_out:
         atomic_write_json(cfg.json_out, summary)

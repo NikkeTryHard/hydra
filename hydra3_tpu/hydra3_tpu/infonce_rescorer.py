@@ -62,6 +62,7 @@ class InfoNCERescorerConfig:
     ff_dim: int = 768
     dropout: float = 0.2
     rms_eps: float = 1.0e-6
+    use_physics_feats: bool = False
 
     def __post_init__(self) -> None:
         if self.width <= 0 or self.heads <= 0 or (self.width % self.heads) != 0:
@@ -227,14 +228,80 @@ def _apply_dropout(
     return jnp.where(keep, x * scale, jnp.zeros_like(x))
 
 
-def _build_world_seat_features(worlds_4x37: jax.Array) -> jax.Array:
-    """Build MXU-aligned `[G, K, 3, 128]` BF16 opponent+wall+structural descriptors."""
+def _unpack_world_physics_u32(
+    world_phys_u32: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Unpack packed SWAR `world_phys_u32 [G, K, 3, 4]` into dense float32 physics tensors.
+
+    Bit layout (exact ABI match to C++ `compute_world_physics_batch`):
+    - `word0`: bits 0..31 -> `can_win_34[0..31]`
+    - `word1`: bits 0..31 -> `legal_ron_34[0..31]`
+    - `word2`:
+      - bit 0..1: `can_win_34[32..33]`
+      - bit 2..3: `legal_ron_34[32..33]`
+      - bit 4: `is_tenpai`, bit 5: `is_furiten`, bit 6: `has_ron_yaku`, bit 7: `is_riichi_opp`
+      - bits 8..15: `shanten`, bits 16..23: `wait_live`, bits 24..31: `dora_plus_red`
+    - `word3`: reserved (0).
+
+    Returns `(can_win_34 [G, K, 3, 34], legal_ron_34 [G, K, 3, 34], phys_scalars [G, K, 3, 6])`.
+    """
+    if world_phys_u32.ndim != 4 or world_phys_u32.shape[2:] != (NUM_OPP_SEATS, 4):
+        raise ValueError(
+            f"Expected world_phys_u32 [G, K, {NUM_OPP_SEATS}, 4], got {world_phys_u32.shape}"
+        )
+    u = world_phys_u32.astype(jnp.uint32)
+    word0 = u[..., 0]
+    word1 = u[..., 1]
+    word2 = u[..., 2]
+
+    shifts32 = jnp.arange(32, dtype=jnp.uint32)
+    one = jnp.uint32(1)
+    mask8 = jnp.uint32(0xFF)
+
+    can_win_lo = ((word0[..., None] >> shifts32) & one).astype(jnp.float32)
+    can_win_hi = ((word2[..., None] >> jnp.asarray((0, 1), dtype=jnp.uint32)) & one).astype(
+        jnp.float32
+    )
+    can_win_34 = jnp.concatenate([can_win_lo, can_win_hi], axis=-1)
+
+    legal_ron_lo = ((word1[..., None] >> shifts32) & one).astype(jnp.float32)
+    legal_ron_hi = ((word2[..., None] >> jnp.asarray((2, 3), dtype=jnp.uint32)) & one).astype(
+        jnp.float32
+    )
+    legal_ron_34 = jnp.concatenate([legal_ron_lo, legal_ron_hi], axis=-1)
+
+    is_tenpai = (word2 >> jnp.uint32(4)) & one
+    is_furiten = (word2 >> jnp.uint32(5)) & one
+    has_ron_yaku = (word2 >> jnp.uint32(6)) & one
+    shanten = (word2 >> jnp.uint32(8)) & mask8
+    wait_live = (word2 >> jnp.uint32(16)) & mask8
+    dora_plus_red = (word2 >> jnp.uint32(24)) & mask8
+
+    phys_scalars = jnp.stack(
+        [
+            jnp.minimum(shanten.astype(jnp.float32), jnp.float32(7.0)) * jnp.float32(1.0 / 7.0),
+            is_tenpai.astype(jnp.float32),
+            is_furiten.astype(jnp.float32),
+            jnp.minimum(wait_live.astype(jnp.float32), jnp.float32(32.0)) * jnp.float32(1.0 / 32.0),
+            has_ron_yaku.astype(jnp.float32),
+            jnp.minimum(dora_plus_red.astype(jnp.float32), jnp.float32(8.0))
+            * jnp.float32(1.0 / 8.0),
+        ],
+        axis=-1,
+    )
+    return can_win_34, legal_ron_34, phys_scalars
+
+
+def _build_world_seat_features(
+    worlds_4x37: jax.Array,
+    world_phys_u32: jax.Array | None = None,
+    *,
+    use_physics_feats: bool = False,
+) -> jax.Array:
+    """Build MXU-aligned `[G, K, 3, 128]` BF16 opponent+structural/physics descriptors."""
     w = worlds_4x37.astype(jnp.float32)
     opp = w[:, :, :3, :]  # [G, K, 3, 37]
     wall = w[:, :, 3:4, :]  # [G, K, 1, 37]
-    opp_total = jnp.sum(opp, axis=2, keepdims=True)  # [G, K, 1, 37]
-    other_opp = opp_total - opp  # [G, K, 3, 37]
-    wall_bcast = jnp.broadcast_to(wall, opp.shape)  # [G, K, 3, 37]
 
     # Fold red-5 copies (34, 35, 36) into standard faces (4, 13, 22) for shape features.
     c34 = jnp.concatenate(
@@ -297,28 +364,61 @@ def _build_world_seat_features(worlds_4x37: jax.Array) -> jax.Array:
     ) * jnp.float32(1.0 / 7.0)
 
     inv4 = jnp.float32(0.25)
+    scalar_feats = (
+        hand_cnt,
+        wall_cnt,
+        man_cnt,
+        pin_cnt,
+        sou_cnt,
+        hon_cnt,
+        term_hon_cnt,
+        simple_cnt,
+        pair_cnt,
+        trip_cnt,
+        quad_cnt,
+        distinct_cnt,
+        red5_cnt,
+        adj_conn,
+        gap1_conn,
+        hon_pairs,
+        hon_singles,
+    )
+    if use_physics_feats:
+        if world_phys_u32 is None:
+            raise ValueError("use_physics_feats=True requires world_phys_u32 [G, K, 3, 4] uint32")
+        if world_phys_u32.ndim != 4 or world_phys_u32.shape != (
+            worlds_4x37.shape[0],
+            worlds_4x37.shape[1],
+            NUM_OPP_SEATS,
+            4,
+        ):
+            raise ValueError(
+                "Expected world_phys_u32 "
+                f"{(worlds_4x37.shape[0], worlds_4x37.shape[1], NUM_OPP_SEATS, 4)}, "
+                f"got {world_phys_u32.shape}"
+            )
+        can_win_34, legal_ron_34, phys_scalars = _unpack_world_physics_u32(world_phys_u32)
+        feats = jnp.concatenate(
+            [
+                opp * inv4,  # 37
+                can_win_34,  # 34
+                legal_ron_34,  # 34
+                phys_scalars,  # 6
+                *scalar_feats,  # 17
+            ],
+            axis=-1,
+        )
+        return _bf16(feats)
+
+    opp_total = jnp.sum(opp, axis=2, keepdims=True)  # [G, K, 1, 37]
+    other_opp = opp_total - opp  # [G, K, 3, 37]
+    wall_bcast = jnp.broadcast_to(wall, opp.shape)  # [G, K, 3, 37]
     feats = jnp.concatenate(
         [
             opp * inv4,  # 37
             wall_bcast * inv4,  # 37
             other_opp * inv4,  # 37
-            hand_cnt,
-            wall_cnt,
-            man_cnt,
-            pin_cnt,
-            sou_cnt,
-            hon_cnt,
-            term_hon_cnt,
-            simple_cnt,
-            pair_cnt,
-            trip_cnt,
-            quad_cnt,
-            distinct_cnt,
-            red5_cnt,
-            adj_conn,
-            gap1_conn,
-            hon_pairs,
-            hon_singles,
+            *scalar_feats,  # 17
         ],
         axis=-1,
     )
@@ -352,6 +452,7 @@ def score_worlds(
     cfg: InfoNCERescorerConfig,
     encoded_hero: jax.Array,  # [G, 39, actor_width] bf16/f32
     worlds_4x37: jax.Array,  # [G, K, 4, 37] uint8 (0..2 = opp hands, 3 = wall)
+    world_phys_u32: jax.Array | None = None,  # [G, K, 3, 4] uint32 (if cfg.use_physics_feats)
     *,
     dropout_rate: float = 0.0,
     rng: jax.Array | None = None,
@@ -396,8 +497,12 @@ def score_worlds(
     # 1. Encode public context ONCE per root G (NOT repeated K times).
     ctx = _encode_public_context(params, cfg, encoded_hero)  # [G, 39, W] bf16
 
-    # 2. Encode each proposed world's 3 opponent hands + wall + complement + summaries -> [G, K*3, W]
-    seat_feats = _build_world_seat_features(worlds_4x37)  # [G, K, 3, 128] bf16
+    # 2. Encode each proposed world's 3 opponent hands + wall/physics + summaries -> [G, K*3, W]
+    seat_feats = _build_world_seat_features(
+        worlds_4x37,
+        world_phys_u32,
+        use_physics_feats=cfg.use_physics_feats,
+    )  # [G, K, 3, 128] bf16
     h0 = jax.nn.silu(
         _gemm_bf16_to_f32(seat_feats, params["world.w_in"])
         + _f32(params["world.b_in"])[None, None, None, :]
@@ -589,6 +694,7 @@ def infonce_train_step(
     cfg: InfoNCERescorerConfig,
     encoded_hero: jax.Array,
     worlds_all: jax.Array,
+    world_phys_u32: jax.Array | None = None,
     *,
     world_valid: jax.Array | None = None,
     lr: jax.Array,
@@ -606,7 +712,15 @@ def infonce_train_step(
     dup_neg = detect_duplicate_negatives(worlds_all)
 
     def _loss_fn(p: ParamsDict) -> tuple[jax.Array, dict[str, jax.Array]]:
-        sc = score_worlds(p, cfg, encoded_hero, worlds_all, dropout_rate=dr, rng=rng)
+        sc = score_worlds(
+            p,
+            cfg,
+            encoded_hero,
+            worlds_all,
+            world_phys_u32=world_phys_u32,
+            dropout_rate=dr,
+            rng=rng,
+        )
         return infonce_loss_and_metrics(
             sc,
             world_valid=world_valid,
@@ -707,11 +821,13 @@ def save_infonce_rescorer(
         "ff_dim": str(cfg.ff_dim),
         "dropout": f"{float(cfg.dropout):.6f}",
         "rms_eps": f"{float(cfg.rms_eps):.12g}",
+        "use_physics_feats": "1" if cfg.use_physics_feats else "0",
         "param_count": str(count_params(np_dict)),
         "git_sha": get_git_sha(),
     }
     if meta:
         full_meta.update({str(k): str(v) for k, v in meta.items()})
+    full_meta["use_physics_feats"] = "1" if cfg.use_physics_feats else "0"
     full_meta["wire_version"] = str(wv)
     full_meta["max_events"] = str(MAX_EVENTS_V73 if wv >= WIRE_VERSION_V73 else MAX_EVENTS_V72)
     save_safetensors_numpy(path, np_dict, metadata=full_meta)
@@ -735,6 +851,7 @@ def load_infonce_rescorer(
         ff_dim=int(meta.get("ff_dim", 768)),
         dropout=float(meta.get("dropout", 0.2)),
         rms_eps=float(meta.get("rms_eps", 1.0e-6)),
+        use_physics_feats=bool(int(meta.get("use_physics_feats", "0"))),
     )
     raw = st_load_numpy(str(path))
     specs = expected_infonce_rescorer_specs(cfg)
