@@ -211,18 +211,36 @@ def _build_s3_tables() -> tuple[
     _S3_GREEN_MASK_34_NP,
 ) = _build_s3_tables()
 
-S3_PERMS: jax.Array = jnp.asarray(_S3_PERMS_NP, dtype=jnp.int32)
-S3_INV_PERMS: jax.Array = jnp.asarray(_S3_INV_PERMS_NP, dtype=jnp.int32)
-S3_INV_PERM_IDS: jax.Array = jnp.asarray(_S3_INV_PERM_IDS_NP, dtype=jnp.int32)
-S3_COMPOSE: jax.Array = jnp.asarray(_S3_COMPOSE_NP, dtype=jnp.int32)
-S3_TOKEN39_GATHER: jax.Array = jnp.asarray(_S3_TOKEN39_GATHER_NP, dtype=jnp.int32)
-S3_TILE37_GATHER: jax.Array = jnp.asarray(_S3_TILE37_GATHER_NP, dtype=jnp.int32)
-S3_TILE37_LUT: jax.Array = jnp.asarray(_S3_TILE37_LUT_NP, dtype=jnp.uint32)
-S3_DESC_FACE_LUT: jax.Array = jnp.asarray(_S3_DESC_FACE_LUT_NP, dtype=jnp.int32)
-S3_ACTION_ID_LUT: jax.Array = jnp.asarray(_S3_ACTION_ID_LUT_NP, dtype=jnp.int32)
-S3_MELD_SUIT_IDX_LUT: jax.Array = jnp.asarray(_S3_MELD_SUIT_IDX_LUT_NP, dtype=jnp.int32)
-S3_MELD_SUIT_LUT: jax.Array = jnp.asarray(_S3_MELD_SUIT_LUT_NP, dtype=jnp.float32)
-S3_GREEN_MASK_34: jax.Array = jnp.asarray(_S3_GREEN_MASK_34_NP, dtype=jnp.float32)
+# Keep exported lookup tables as read-only NumPy arrays so importing this module never
+# eagerly initializes JAX/libtpu before CLI scripts configure LIBTPU_INIT_ARGS.
+for _tbl in (
+    _S3_PERMS_NP,
+    _S3_INV_PERMS_NP,
+    _S3_INV_PERM_IDS_NP,
+    _S3_COMPOSE_NP,
+    _S3_TOKEN39_GATHER_NP,
+    _S3_TILE37_GATHER_NP,
+    _S3_TILE37_LUT_NP,
+    _S3_DESC_FACE_LUT_NP,
+    _S3_ACTION_ID_LUT_NP,
+    _S3_MELD_SUIT_IDX_LUT_NP,
+    _S3_MELD_SUIT_LUT_NP,
+    _S3_GREEN_MASK_34_NP,
+):
+    _tbl.flags.writeable = False
+
+S3_PERMS: np.ndarray = _S3_PERMS_NP
+S3_INV_PERMS: np.ndarray = _S3_INV_PERMS_NP
+S3_INV_PERM_IDS: np.ndarray = _S3_INV_PERM_IDS_NP
+S3_COMPOSE: np.ndarray = _S3_COMPOSE_NP
+S3_TOKEN39_GATHER: np.ndarray = _S3_TOKEN39_GATHER_NP
+S3_TILE37_GATHER: np.ndarray = _S3_TILE37_GATHER_NP
+S3_TILE37_LUT: np.ndarray = _S3_TILE37_LUT_NP
+S3_DESC_FACE_LUT: np.ndarray = _S3_DESC_FACE_LUT_NP
+S3_ACTION_ID_LUT: np.ndarray = _S3_ACTION_ID_LUT_NP
+S3_MELD_SUIT_IDX_LUT: np.ndarray = _S3_MELD_SUIT_IDX_LUT_NP
+S3_MELD_SUIT_LUT: np.ndarray = _S3_MELD_SUIT_LUT_NP
+S3_GREEN_MASK_34: np.ndarray = _S3_GREEN_MASK_34_NP
 
 
 def invert_perm_id(perm_id: PermId) -> jax.Array:
