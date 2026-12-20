@@ -235,6 +235,7 @@ def init_model_params(
     seed: int = 42,
     *,
     include_reading_heads: bool = False,
+    zero_init_v73: bool = True,
 ) -> ParamsDict:
     """Initialize FP32 master parameters matching allocate_and_init in v72_model_params.cu:481-527."""
     rng = np.random.default_rng(seed)
@@ -272,10 +273,21 @@ def init_model_params(
             or key.startswith(("attnres.q.", "rec.loop_emb."))
             or key in ("scorer.w_q_rank4", "scorer.w_q_rank4_opp")
             or key in _OPTIONAL_READING_HEAD_KEYS
-            or key in _OPTIONAL_V73_WIRE_KEYS
+            or (zero_init_v73 and key in _OPTIONAL_V73_WIRE_KEYS)
             or (key == "scorer.w_out" and cfg.is_priv_qcritic)
         ):
             arr = np.zeros(shape, dtype=np.float32)
+        elif key == "stem.w_ext":
+            # Native Gen-0 scratch init matching concatenated stem.w variance (1 / sqrt(wire + ext)).
+            std = 1.0 / math.sqrt(float(cfg.wire_width + cfg.tok_ext_cols))
+            arr = rng.normal(0.0, std, size=shape).astype(np.float32)
+        elif key == "scorer.chi_geom_emb":
+            # Native Gen-0 scratch init matching scorer.kind_emb / edit_cnt_emb (std = 0.02).
+            arr = rng.normal(0.0, 0.02, size=shape).astype(np.float32)
+        elif key == "scorer.w_cand_feat":
+            # Native Gen-0 scratch init balanced against O(1) 16-col cand_feat inputs (0.25 / sqrt(16)).
+            std = 0.25 / math.sqrt(float(cfg.cand_feat_cols))
+            arr = rng.normal(0.0, std, size=shape).astype(np.float32)
         elif key in ("critic.alpha_sb1", "critic.alpha_sb2"):
             arr = np.full(shape, 0.1, dtype=np.float32)
         elif key in ("event_gru.dw1_w", "event_gru.dw2_w"):

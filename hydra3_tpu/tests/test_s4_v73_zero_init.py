@@ -963,6 +963,19 @@ def test_buffers_opd_shards_and_trainer_v7_upgrade() -> None:
     assert count_params(st7.actor) > count_params(st6.actor)
 
 
+def test_v73_scratch_init_opt_in() -> None:
+    """Verify zero_init_v73=True preserves exact zeros while zero_init_v73=False uses native Gen-0 scales."""
+    cfg_a = _tiny_cfg(wire_version=WIRE_VERSION_V73, is_priv_qcritic=False)
+    p_zero = init_model_params(cfg_a, seed=31, zero_init_v73=True)
+    p_scratch = init_model_params(cfg_a, seed=31, zero_init_v73=False)
+    for k in V73_WIRE_KEYS:
+        assert float(np.max(np.abs(np.asarray(p_zero[k])))) == 0.0, f"{k} must stay zero by default"
+        arr = np.asarray(p_scratch[k], dtype=np.float32)
+        assert np.all(np.isfinite(arr))
+        rms = float(np.sqrt(np.mean(arr * arr)))
+        assert 0.005 < rms < 0.25, f"unexpected scratch init RMS for {k}: {rms}"
+
+
 def main() -> int:
     tests = (
         test_config_param_delta_and_hyperball_guard,
@@ -970,6 +983,7 @@ def main() -> int:
         test_one_step_symmetry_breaking_and_lr_mult,
         test_privq_allk_chosen_parity_and_chi_geom,
         test_buffers_opd_shards_and_trainer_v7_upgrade,
+        test_v73_scratch_init_opt_in,
     )
     for fn in tests:
         fn()

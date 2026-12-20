@@ -856,6 +856,12 @@ def parse_args() -> argparse.Namespace:
         default=320,
         help="Stage generations over which --v73-new-layer-lr-mult linearly decays to 1.0",
     )
+    p.add_argument(
+        "--v73-scratch-init",
+        action="store_true",
+        default=False,
+        help="Use native non-zero scratch init (instead of warm-start zero-init) for the 4 v7.3 layers on --from-scratch runs",
+    )
     p.add_argument("--backend", default="tier2", choices=("xla", "tier15", "tier2"))
     p.add_argument("--tables-dir", required=True, help="Path to mahcu/assets")
     p.add_argument(
@@ -2514,12 +2520,21 @@ def main() -> None:
             include_reading_heads=True if want_reading_heads else None,
         )
         if init_actor_path
-        else init_model_params(actor_cfg, seed=args.seed, include_reading_heads=want_reading_heads)
+        else init_model_params(
+            actor_cfg,
+            seed=args.seed,
+            include_reading_heads=want_reading_heads,
+            zero_init_v73=not bool(args.v73_scratch_init),
+        )
     )
     qp = (
         load_safetensors_params(init_privq_path, privq_cfg, strict=True)
         if init_privq_path
-        else init_model_params(privq_cfg, seed=args.seed + 1)
+        else init_model_params(
+            privq_cfg,
+            seed=args.seed + 1,
+            zero_init_v73=not bool(args.v73_scratch_init),
+        )
     )
     ap_ema = (
         load_safetensors_params(
