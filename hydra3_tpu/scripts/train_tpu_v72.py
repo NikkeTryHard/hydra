@@ -1329,6 +1329,11 @@ def parse_args() -> argparse.Namespace:
     # Production Critic Signal, Replay, & Flat-Pool Stratified Bernoulli G1-TV
     p.add_argument("--critic-replay-gens", type=int, default=4)
     p.add_argument("--critic-replay-passes", type=int, default=1)
+    p.add_argument(
+        "--s3-privq-replay",
+        action="store_true",
+        help="Option S3-B: multi-view online S_3 suit symmetry on PrivQ training/replay passes",
+    )
     p.add_argument("--fork-max-count", type=int, default=256)
     p.add_argument("--fork-horizon", type=int, default=16)
     p.add_argument(
@@ -1623,11 +1628,6 @@ def parse_args() -> argparse.Namespace:
     parse_edm2_sigmas(args.edm2_sigmas, expected_count=2)
     if args.no_muon:
         args.opt_mode = "adamw"
-    if args.qboost_4seat:
-        raise ValueError(
-            "--qboost-4seat is disabled on TPU until compute_semimdp_gae consumes opponent-seat "
-            "QBoost control variates (prevents dead w_q_rank4_opp compute)."
-        )
     if int(args.seed) in (81000, 91000):
         raise ValueError(
             f"Forbidden training seed {args.seed}: 81000 and 91000 are reserved strictly for "
@@ -2439,6 +2439,7 @@ def main() -> None:
         nap_gamma_drift_thr=float(args.nap_gamma_drift_thr),
         critic_replay_gens=args.critic_replay_gens,
         critic_replay_passes=args.critic_replay_passes,
+        s3_privq_replay=bool(args.s3_privq_replay),
         frozen_league_frac=args.frozen_league_frac,
         league_table_mix=league_mix,
         league_rotate_gens=int(args.league_rotate_gens),
@@ -2588,6 +2589,10 @@ def main() -> None:
             extra_flags.append(
                 f"v73_lr_mult=({rl_cfg.v73_new_layer_lr_mult:g},{rl_cfg.v73_new_layer_warmup_gens}g)"
             )
+    if privq_cfg.enable_qboost_4seat:
+        extra_flags.append("qboost4=1")
+    if rl_cfg.s3_privq_replay:
+        extra_flags.append("s3_privq_replay=1")
     extra_str = (" " + " ".join(extra_flags)) if extra_flags else ""
     print(
         f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "

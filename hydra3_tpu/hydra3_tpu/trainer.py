@@ -75,11 +75,10 @@ from .eval_tpu import (
     _try_import_mext,
     compact_partition_sizes,
     eval_infer_params_to_dict,
-    pack_eval_infer_params,
     unpack_flat_part_u32,
     unpack_flat_part_v73_u32,
 )
-from .model import ParamsDict, event_gru_forward, forward_model
+from .model import ParamsDict, event_gru_forward, forward_model, reprice_q4_rel_from_rank4
 from .opd_buffer import OpdShardBuffer
 from .optim import (
     OptState,
@@ -104,6 +103,7 @@ from .rl_loss import (
     privq_tv_loss,
     sample_gumbel_actions_dense_bk,
 )
+from .s3_symmetry import permute_privq_batch
 from .safetensors_io import (
     READING_HEAD_KEYS,
     V73_WIRE_KEYS,
@@ -142,10 +142,128 @@ _BACKBONE_S01_KEYS: frozenset[str] = frozenset(
     + ["final_norm.gamma"]
 )
 
-# Slim 34-leaf Actor / 36-leaf PrivQ rollout inference PyTree (alias of EvalInferParams)
-RolloutInferParams = EvalInferParams
-pack_rollout_infer_params = pack_eval_infer_params
-rollout_infer_params_to_dict = eval_infer_params_to_dict
+
+class RolloutInferParams(NamedTuple):
+    """Slim 34-leaf Actor / 36-leaf PrivQ rollout inference PyTree (+2 optional qboost4 leaves)."""
+
+    stacked_w: Any
+    raw_backbone: ParamsDict | None
+    stem_w: jax.Array
+    stem_pos_emb: jax.Array
+    stem_gamma: jax.Array
+    event_gru: tuple[jax.Array, ...] | None
+    scorer_w_tile_prim: jax.Array
+    scorer_w_tile_edit: jax.Array
+    scorer_w_seat: jax.Array
+    scorer_w_glob: jax.Array
+    scorer_w_mid: jax.Array
+    scorer_b_mid: jax.Array
+    scorer_w_out: jax.Array
+    scorer_b_out: jax.Array
+    scorer_shared_35: jax.Array
+    scorer_w_q_rank4: jax.Array | None = None
+    scorer_b_q_rank4: jax.Array | None = None
+    stem_w_ext: jax.Array | None = None
+    scorer_w_hero_seat: jax.Array | None = None
+    scorer_chi_geom_emb: jax.Array | None = None
+    scorer_w_cand_feat: jax.Array | None = None
+    scorer_w_q_rank4_opp: jax.Array | None = None
+    scorer_b_q_rank4_opp: jax.Array | None = None
+
+
+def _has_qboost4_params(params: ParamsDict, cfg: V72ModelConfig) -> bool:
+    return bool(
+        cfg.is_priv_qcritic
+        and cfg.enable_dist_q_rank4
+        and cfg.enable_qboost_4seat
+        and ("scorer.w_q_rank4_opp" in params)
+        and ("scorer.b_q_rank4_opp" in params)
+    )
+
+
+def pack_rollout_infer_params(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    stacked_w: Any = None,
+) -> RolloutInferParams:
+    """Build slim `RolloutInferParams` (preserves optional `w_q_rank4_opp` iff `enable_qboost_4seat`)."""
+    return _build_rollout_infer_from_packed(params, cfg, stacked_w, _pack_scorer_shared_35(params))
+
+
+def rollout_infer_params_to_dict(inf: RolloutInferParams | EvalInferParams) -> ParamsDict:
+    """Zero-runtime-cost trace-time view of `RolloutInferParams` as a `ParamsDict`."""
+    if isinstance(inf, EvalInferParams):
+        return eval_infer_params_to_dict(inf)
+    d: ParamsDict = {}
+    if inf.raw_backbone is not None:
+        d.update(inf.raw_backbone)
+    if inf.stacked_w is not None:
+        d["_stacked_rollout_w"] = inf.stacked_w
+    d["stem.w"] = inf.stem_w
+    d["stem.pos_emb"] = inf.stem_pos_emb
+    d["stem.gamma"] = inf.stem_gamma
+    if inf.stem_w_ext is not None:
+        d["stem.w_ext"] = inf.stem_w_ext
+    if inf.event_gru is not None:
+        for k, arr in zip(_EVENT_GRU_KEYS, inf.event_gru):
+            d[k] = arr
+    d["scorer.w_tile_prim"] = inf.scorer_w_tile_prim
+    d["scorer.w_tile_edit"] = inf.scorer_w_tile_edit
+    d["scorer.w_seat"] = inf.scorer_w_seat
+    d["scorer.w_glob"] = inf.scorer_w_glob
+    if inf.scorer_w_hero_seat is not None:
+        d["scorer.w_hero_seat"] = inf.scorer_w_hero_seat
+    d["scorer.w_mid"] = inf.scorer_w_mid
+    d["scorer.b_mid"] = inf.scorer_b_mid
+    d["scorer.w_out"] = inf.scorer_w_out
+    d["scorer.b_out"] = inf.scorer_b_out
+    s35 = inf.scorer_shared_35
+    d["scorer.b"] = s35[0]
+    d["scorer.null_prim"] = s35[1]
+    d["scorer.null_seat"] = s35[2]
+    d["scorer.kind_emb"] = s35[3:16]
+    d["scorer.scal_emb"] = s35[16:30]
+    d["scorer.edit_cnt_emb"] = s35[30:34]
+    d["scorer.edit_red_emb"] = s35[34]
+    if inf.scorer_chi_geom_emb is not None:
+        d["scorer.chi_geom_emb"] = inf.scorer_chi_geom_emb
+    if inf.scorer_w_cand_feat is not None:
+        d["scorer.w_cand_feat"] = inf.scorer_w_cand_feat
+    if inf.scorer_w_q_rank4 is not None and inf.scorer_b_q_rank4 is not None:
+        d["scorer.w_q_rank4"] = inf.scorer_w_q_rank4
+        d["scorer.b_q_rank4"] = inf.scorer_b_q_rank4
+    if inf.scorer_w_q_rank4_opp is not None and inf.scorer_b_q_rank4_opp is not None:
+        d["scorer.w_q_rank4_opp"] = inf.scorer_w_q_rank4_opp
+        d["scorer.b_q_rank4_opp"] = inf.scorer_b_q_rank4_opp
+    return d
+
+
+def _rollout_to_eval_infer(inf: RolloutInferParams) -> EvalInferParams:
+    """Zero-copy view of `RolloutInferParams` as `EvalInferParams` for external `search_opd_tpu`."""
+    return EvalInferParams(
+        stacked_w=inf.stacked_w,
+        raw_backbone=inf.raw_backbone,
+        stem_w=inf.stem_w,
+        stem_pos_emb=inf.stem_pos_emb,
+        stem_gamma=inf.stem_gamma,
+        event_gru=inf.event_gru,
+        scorer_w_tile_prim=inf.scorer_w_tile_prim,
+        scorer_w_tile_edit=inf.scorer_w_tile_edit,
+        scorer_w_seat=inf.scorer_w_seat,
+        scorer_w_glob=inf.scorer_w_glob,
+        scorer_w_mid=inf.scorer_w_mid,
+        scorer_b_mid=inf.scorer_b_mid,
+        scorer_w_out=inf.scorer_w_out,
+        scorer_b_out=inf.scorer_b_out,
+        scorer_shared_35=inf.scorer_shared_35,
+        scorer_w_q_rank4=inf.scorer_w_q_rank4,
+        scorer_b_q_rank4=inf.scorer_b_q_rank4,
+        stem_w_ext=inf.stem_w_ext,
+        scorer_w_hero_seat=inf.scorer_w_hero_seat,
+        scorer_chi_geom_emb=inf.scorer_chi_geom_emb,
+        scorer_w_cand_feat=inf.scorer_w_cand_feat,
+    )
+
 
 _CRITIC_HEAD_KEYS: tuple[str, ...] = (
     "critic.pma_seeds",
@@ -229,8 +347,10 @@ def boot_val_infer_params_to_dict(inf: BootValInferParams) -> ParamsDict:
     return d
 
 
-def _as_params_dict(p: RolloutInferParams | BootValInferParams | ParamsDict) -> ParamsDict:
-    if isinstance(p, RolloutInferParams):
+def _as_params_dict(
+    p: RolloutInferParams | EvalInferParams | BootValInferParams | ParamsDict,
+) -> ParamsDict:
+    if isinstance(p, (RolloutInferParams, EvalInferParams)):
         return rollout_infer_params_to_dict(p)
     if isinstance(p, BootValInferParams):
         return boot_val_infer_params_to_dict(p)
@@ -276,6 +396,7 @@ def _build_rollout_infer_from_packed(
         else None
     )
     has_q4 = cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params)
+    has_q4_opp = _has_qboost4_params(params, cfg)
     return RolloutInferParams(
         stacked_w=sw,
         raw_backbone=raw_bb,
@@ -298,6 +419,8 @@ def _build_rollout_infer_from_packed(
         scorer_w_hero_seat=params.get("scorer.w_hero_seat"),
         scorer_chi_geom_emb=params.get("scorer.chi_geom_emb"),
         scorer_w_cand_feat=params.get("scorer.w_cand_feat"),
+        scorer_w_q_rank4_opp=params["scorer.w_q_rank4_opp"] if has_q4_opp else None,
+        scorer_b_q_rank4_opp=params["scorer.b_q_rank4_opp"] if has_q4_opp else None,
     )
 
 
@@ -1048,6 +1171,9 @@ class StepOutcome(NamedTuple):
     riichi_decl4: jax.Array | None = None  # optional [n_steps, Bc, 4] bool (riichi_penalty != 0.0)
     gae_lam_inter: jax.Array | None = None  # optional scalar f32 dynamic Decoupled-GAE lam_inter
     dama_win4: jax.Array | None = None  # optional [n_steps, Bc, 4] bool (dama_win_bonus != 0.0)
+    opp_cv_scale: jax.Array | None = (
+        None  # optional scalar f32 (alpha_q_cur when enable_qboost_4seat)
+    )
 
 
 class TrainState(NamedTuple):
@@ -2518,6 +2644,11 @@ class Hydra3TpuTrainer:
         self._has_opd: bool = self._opd_mode != "off"
         self._q_beh_commit_floor: float = float(getattr(rl_cfg, "q_beh_commit_floor", 0.0))
         self._use_q_beh: bool = self._q_beh_commit_floor > 0.0
+        self._use_qboost_4seat: bool = bool(
+            privq_cfg.is_priv_qcritic
+            and privq_cfg.enable_dist_q_rank4
+            and privq_cfg.enable_qboost_4seat
+        )
         self._use_reading_target: bool = (
             float(getattr(rl_cfg, "reading_target_weight", 0.0)) > 0.0
             or float(getattr(rl_cfg, "reading_target_end", -1.0)) > 0.0
@@ -4278,6 +4409,8 @@ class Hydra3TpuTrainer:
             sweep_out_list.extend([None, None, None, None])
         sweep_out_s = tuple(sweep_out_list)
 
+        use_qb4 = self._use_qboost_4seat
+
         def _make_sweep_and_gae_fn(*, run_actor_ema: bool, ema_compact_groups: int = 0):
             use_ema_bucket = run_actor_ema and (ema_compact_groups > 0)
 
@@ -4390,6 +4523,7 @@ class Hydra3TpuTrainer:
                 if need_v_state:
                     assert v_state_m is not None
                     out_t = out_t + (v_state_m,)
+                q_beh_m: jax.Array | None = None
                 if use_q_beh:
                     q_beh_m, p_old_norm_q = build_commitment_gate_q_beh_bk(
                         old_m,
@@ -4407,6 +4541,31 @@ class Hydra3TpuTrainer:
                         jnp.float32(1.0),
                     )
                     out_t = out_t + (q_beh_is_m,)
+                if use_qb4:
+                    assert q_out.q_rank4_logits is not None and q_out.q_opp_rank4_logits is not None
+                    q4_rel = reprice_q4_rel_from_rank4(
+                        q_out.q_rank4_logits,
+                        q_out.q_opp_rank4_logits,
+                        u4,
+                        valid_mask=valid_bk,
+                    )
+                    if q_beh_m is not None:
+                        p_beh_bk = q_beh_m
+                    else:
+                        p_beh_bk = jnp.where(
+                            valid_bk,
+                            jnp.where(
+                                z_old[:, None] > 1.0e-7,
+                                p_old_bk / jnp.maximum(z_old[:, None], 1.0e-30),
+                                p_old_bk,
+                            ),
+                            0.0,
+                        )
+                    v_exp4_rel_m = jnp.sum(p_beh_bk[..., None] * q4_rel, axis=1)
+                    q_ch4_rel_m = jnp.sum(
+                        jnp.where(ch_mask[:, :, None], q4_rel, jnp.float32(0.0)), axis=1
+                    )
+                    out_t = out_t + (v_exp4_rel_m, q_ch4_rel_m)
                 return out_t
 
             def _sweep_post_gae(
@@ -4424,6 +4583,8 @@ class Hydra3TpuTrainer:
                 v_state_g: jax.Array | None,
                 q_beh_is_g: jax.Array | None = None,
                 chosen_cf_all: jax.Array | None = None,
+                v_exp4_rel_g: jax.Array | None = None,
+                q_ch4_rel_g: jax.Array | None = None,
             ):
                 num_cohorts = rl_cfg.num_cohorts
                 T = rl_cfg.horizon
@@ -4590,6 +4751,21 @@ class Hydra3TpuTrainer:
                     if q_beh_is_g is not None
                     else None
                 )
+                v_exp4_rel_tb = (
+                    _merge_c(v_exp4_rel_g.reshape(n_steps, Bc, 4).reshape(num_cohorts, T, Bc, 4))
+                    if v_exp4_rel_g is not None
+                    else None
+                )
+                q_ch4_rel_tb = (
+                    _merge_c(q_ch4_rel_g.reshape(n_steps, Bc, 4).reshape(num_cohorts, T, Bc, 4))
+                    if q_ch4_rel_g is not None
+                    else None
+                )
+                opp_cv_scale_in: jax.Array | float = (
+                    outcomes_tb.opp_cv_scale
+                    if outcomes_tb.opp_cv_scale is not None
+                    else jnp.float32(1.0)
+                )
                 gae_out = compute_semimdp_gae(
                     actor_seat=actor_seat_tb,
                     rewards4=rewards4_tb,
@@ -4609,6 +4785,9 @@ class Hydra3TpuTrainer:
                     kyoku_vgrp_rp_abs=vgrp_rp_tb,
                     vgrp_blend=rl_cfg.vgrp_blend,
                     q_beh_is_ratio=q_beh_is_tb,
+                    v_exp4_rel=v_exp4_rel_tb,
+                    q_chosen4_rel=q_ch4_rel_tb,
+                    opp_cv_scale=opp_cv_scale_in,
                 )
 
                 adv_tb_raw = gae_out.adv_td
@@ -4941,7 +5120,16 @@ class Hydra3TpuTrainer:
                     if rl_cfg.adaptive_dr_cstar:
                         v_state_g = q_scan_out[q_pos]
                         q_pos += 1
-                    q_beh_is_g: jax.Array | None = q_scan_out[q_pos] if use_q_beh else None
+                    q_beh_is_g: jax.Array | None = None
+                    if use_q_beh:
+                        q_beh_is_g = q_scan_out[q_pos]
+                        q_pos += 1
+                    v_exp4_rel_g: jax.Array | None = None
+                    q_ch4_rel_g: jax.Array | None = None
+                    if use_qb4:
+                        v_exp4_rel_g = q_scan_out[q_pos]
+                        q_ch4_rel_g = q_scan_out[q_pos + 1]
+                        q_pos += 2
 
                     tok_flat = pkts_all.tok_pub_bf16.reshape(n_tot_rows, 39, PUBLIC_WIRE_WIDTH)
                     tok_ext_flat = (
@@ -5011,6 +5199,8 @@ class Hydra3TpuTrainer:
                         v_state_g,
                         q_beh_is_g,
                         chosen_cf_all=chosen_cf_all,
+                        v_exp4_rel_g=v_exp4_rel_g,
+                        q_ch4_rel_g=q_ch4_rel_g,
                     )
 
                 return _sweep_and_gae_ema_compact_impl
@@ -5051,7 +5241,16 @@ class Hydra3TpuTrainer:
                 if rl_cfg.adaptive_dr_cstar:
                     v_state_g = scan_out[s_pos]
                     s_pos += 1
-                q_beh_is_g: jax.Array | None = scan_out[s_pos] if use_q_beh else None
+                q_beh_is_g: jax.Array | None = None
+                if use_q_beh:
+                    q_beh_is_g = scan_out[s_pos]
+                    s_pos += 1
+                v_exp4_rel_g: jax.Array | None = None
+                q_ch4_rel_g: jax.Array | None = None
+                if use_qb4:
+                    v_exp4_rel_g = scan_out[s_pos]
+                    q_ch4_rel_g = scan_out[s_pos + 1]
+                    s_pos += 2
 
                 return _sweep_post_gae(
                     privq_ema,
@@ -5068,6 +5267,8 @@ class Hydra3TpuTrainer:
                     v_state_g,
                     q_beh_is_g,
                     chosen_cf_all=chosen_cf_all,
+                    v_exp4_rel_g=v_exp4_rel_g,
+                    q_ch4_rel_g=q_ch4_rel_g,
                 )
 
             return _sweep_and_gae_impl
@@ -5764,6 +5965,7 @@ class Hydra3TpuTrainer:
         self._has_extra_grad_input = has_extra_grad_input
 
         use_privq_tql = self._use_privq_tql
+        use_s3_privq_replay = bool(rl_cfg.s3_privq_replay)
         can_hoist_crit_eff = can_hoist_privq_bb and (not use_privq_tql)
         b_tql = min(B_micro, max(1, int(getattr(rl_cfg, "privq_tql_batch_size", 64))))
         tql_stride = max(1, B_micro // b_tql)
@@ -5842,6 +6044,51 @@ class Hydra3TpuTrainer:
                         cg.hlgauss_mask,
                         cg.tok_ext_bf16,
                         cg.chosen_cand_feat_bf16,
+                    )
+
+                def _maybe_s3_permute_batch(batch_t, step_idx: jax.Array):
+                    if not use_s3_privq_replay:
+                        return batch_t
+                    (
+                        tok_p,
+                        priv_ex,
+                        ev,
+                        el,
+                        ch_desc,
+                        ret,
+                        rk4,
+                        hlg,
+                        hlgm,
+                        tok_ext,
+                        ch_cf,
+                    ) = batch_t
+                    s3_key = jax.random.fold_in(
+                        jax.random.fold_in(tv_rng_key, jnp.int32(0x5333)),
+                        step_idx.astype(jnp.int32),
+                    )
+                    perm_ids = jax.random.randint(s3_key, (tok_p.shape[0],), 0, 6, dtype=jnp.int32)
+                    perm_d = permute_privq_batch(
+                        {
+                            "tok_pub_bf16": tok_p,
+                            "priv_extra_bf16": priv_ex,
+                            "tok_ext_bf16": tok_ext,
+                            "events_u32": ev,
+                            "chosen_desc_i8": ch_desc,
+                        },
+                        perm_ids,
+                    )
+                    return (
+                        perm_d["tok_pub_bf16"],
+                        perm_d["priv_extra_bf16"],
+                        perm_d["events_u32"],
+                        el,
+                        perm_d["chosen_desc_i8"],
+                        ret,
+                        rk4,
+                        hlg,
+                        hlgm,
+                        perm_d["tok_ext_bf16"],
+                        ch_cf,
                     )
 
                 def _eval_crit_loss(p_eff, batch_t):
@@ -5969,8 +6216,11 @@ class Hydra3TpuTrainer:
                             rep_batch = _fetch_replay_batch(
                                 jnp.minimum(i, jnp.int32(n_crit_mb - 1))
                             )
-                            batch_t = jax.tree.map(
-                                lambda t, r: jnp.where(is_tv, t, r), tv_batch, rep_batch
+                            batch_t = _maybe_s3_permute_batch(
+                                jax.tree.map(
+                                    lambda t, r: jnp.where(is_tv, t, r), tv_batch, rep_batch
+                                ),
+                                i,
                             )
 
                             def _loss_fn(sw_arg, nbb_arg):
@@ -6015,8 +6265,11 @@ class Hydra3TpuTrainer:
                             rep_batch = _fetch_replay_batch(
                                 jnp.minimum(i, jnp.int32(n_crit_mb - 1))
                             )
-                            batch_t = jax.tree.map(
-                                lambda t, r: jnp.where(is_tv, t, r), tv_batch, rep_batch
+                            batch_t = _maybe_s3_permute_batch(
+                                jax.tree.map(
+                                    lambda t, r: jnp.where(is_tv, t, r), tv_batch, rep_batch
+                                ),
+                                i,
                             )
                             (_, aux), grads = jax.value_and_grad(
                                 lambda p: _eval_crit_loss(p, batch_t), has_aux=True
@@ -6057,7 +6310,7 @@ class Hydra3TpuTrainer:
                         }
 
                         def _scan_body_hoisted(g_acc, idx_i: jax.Array):
-                            batch_t = _fetch_replay_batch(idx_i)
+                            batch_t = _maybe_s3_permute_batch(_fetch_replay_batch(idx_i), idx_i)
 
                             def _loss_fn(sw_arg, nbb_arg):
                                 return _eval_crit_loss(
@@ -6084,7 +6337,7 @@ class Hydra3TpuTrainer:
                     else:
 
                         def _scan_body_plain(g_acc, idx_i: jax.Array):
-                            batch_t = _fetch_replay_batch(idx_i)
+                            batch_t = _maybe_s3_permute_batch(_fetch_replay_batch(idx_i), idx_i)
                             (_, aux), grads = jax.value_and_grad(
                                 lambda p: _eval_crit_loss(p, batch_t), has_aux=True
                             )(privq_params)
@@ -6218,18 +6471,41 @@ class Hydra3TpuTrainer:
                 idx = jax.random.randint(
                     k_p, shape=(tv_bs,), minval=0, maxval=jnp.maximum(tv_fill, 1), dtype=jnp.int32
                 )
+                tv_tok = tv_ring[0][idx]
+                tv_priv = tv_ring[1][idx]
+                tv_ext = tv_ring[7][idx] if has_tv_v73 else None
+                tv_ev = tv_ring[2][idx]
+                tv_desc = tv_ring[4][idx]
+                if use_s3_privq_replay:
+                    s3_tv_key = jax.random.fold_in(k_p, jnp.int32(0x5333))
+                    s3_tv_perm = jax.random.randint(s3_tv_key, (tv_bs,), 0, 6, dtype=jnp.int32)
+                    tv_perm_d = permute_privq_batch(
+                        {
+                            "tok_pub_bf16": tv_tok,
+                            "priv_extra_bf16": tv_priv,
+                            "tok_ext_bf16": tv_ext,
+                            "events_u32": tv_ev,
+                            "chosen_desc_i8": tv_desc,
+                        },
+                        s3_tv_perm,
+                    )
+                    tv_tok = tv_perm_d["tok_pub_bf16"]
+                    tv_priv = tv_perm_d["priv_extra_bf16"]
+                    tv_ext = tv_perm_d["tok_ext_bf16"]
+                    tv_ev = tv_perm_d["events_u32"]
+                    tv_desc = tv_perm_d["chosen_desc_i8"]
 
                 def _tv_l(p):
                     return privq_tv_loss(
                         p,
                         privq_cfg,
                         rl_cfg,
-                        tokens_priv_bf16=tv_ring[0][idx],
-                        tokens_priv_extra_bf16=tv_ring[1][idx],
-                        tokens_ext_bf16=(tv_ring[7][idx] if has_tv_v73 else None),
-                        events_u32=tv_ring[2][idx],
+                        tokens_priv_bf16=tv_tok,
+                        tokens_priv_extra_bf16=tv_priv,
+                        tokens_ext_bf16=tv_ext,
+                        events_u32=tv_ev,
                         event_lens=tv_ring[3][idx],
-                        chosen_desc_i8=tv_ring[4][idx],
+                        chosen_desc_i8=tv_desc,
                         chosen_cand_feat_bf16=(tv_ring[8][idx] if has_tv_v73 else None),
                         term_returns=tv_ring[5][idx],
                         term_rank4_onehot=tv_ring[6][idx],
@@ -7825,6 +8101,7 @@ class Hydra3TpuTrainer:
                 if float(getattr(rl_cfg, "dama_win_bonus", 0.0)) != 0.0
                 else None
             ),
+            opp_cv_scale=s_f32 if self._use_qboost_4seat else None,
         )
         if rl_cfg.unify_trunc_head:
             boot_pkt_sds = BootRawPacket(
@@ -10816,7 +11093,14 @@ class Hydra3TpuTrainer:
             s1_raw: tuple[Any, ...] = (t_w, e_w, el_w, d_w, lc_w, p_w)
             if self._is_v73 and ext_w is not None and cf_w is not None:
                 s1_raw = s1_raw + (ext_w, cf_w)
-            q_w_d = self._opd_stage1_fn(privq_ema_infer, *_put_tuple(s1_raw, self._sharding))
+            q_w_d = self._opd_stage1_fn(
+                (
+                    _rollout_to_eval_infer(privq_ema_infer)
+                    if ((not self._is_v73) and isinstance(privq_ema_infer, RolloutInferParams))
+                    else privq_ema_infer
+                ),
+                *_put_tuple(s1_raw, self._sharding),
+            )
             _prefetch_d2h(q_w_d)
             q_wave_futs.append((off, take, q_w_d))
         if q_wave_futs:
@@ -13622,6 +13906,8 @@ class Hydra3TpuTrainer:
             out_host_parts.append(outs_riichi_decl4.reshape(N_steps, Bc, 4))
         if self._use_decoupled_gae_inter:
             out_host_parts.append(np.float32(sched["gae_lam_inter"]))
+        if self._use_qboost_4seat:
+            out_host_parts.append(np.float32(sched["alpha_q"]))
         if ema_compact_pair is not None and ema_target_fn is not None:
             out_host_parts.append(ema_compact_pair[0])
             out_host_parts.append(ema_compact_pair[1])
@@ -13646,6 +13932,9 @@ class Hydra3TpuTrainer:
         gae_lam_inter_d = out_dev[od_idx] if self._use_decoupled_gae_inter else None
         if self._use_decoupled_gae_inter:
             od_idx += 1
+        opp_cv_scale_d = out_dev[od_idx] if self._use_qboost_4seat else None
+        if self._use_qboost_4seat:
+            od_idx += 1
         outcomes_tb = StepOutcome(
             term_done=out_dev[0],
             kyoku_done=out_dev[1],
@@ -13658,6 +13947,7 @@ class Hydra3TpuTrainer:
             riichi_decl4=riichi_decl4_d,
             gae_lam_inter=gae_lam_inter_d,
             dama_win4=dama_win4_d,
+            opp_cv_scale=opp_cv_scale_d,
         )
         boot_tuple = tuple(b for b in boot_pkts if b is not None)
         assert len(boot_tuple) == C
@@ -14521,7 +14811,7 @@ class Hydra3TpuTrainer:
                     and (mb == 0)
                 )
                 has_tv_here = tv_active and (ep == eff_critic_epochs - 1) and (mb == n_mb - 1)
-                if has_tv_here:
+                if has_tv_here or rl_cfg.s3_privq_replay:
                     rng_key, tv_key = jax.random.split(rng_key)
                 else:
                     tv_key = rng_key
@@ -14611,6 +14901,10 @@ class Hydra3TpuTrainer:
                     extra_g_rp = zero_extra_grads if self._has_extra_grad_input else None
                     extra_flag_rp = false_d
                 c_rp_extra = _make_opt_tail(false_d)
+                if rl_cfg.s3_privq_replay:
+                    rng_key, rp_rng_key = jax.random.split(rng_key)
+                else:
+                    rp_rng_key = rng_key
                 (
                     privq_p,
                     privq_opt,
@@ -14629,7 +14923,7 @@ class Hydra3TpuTrainer:
                     tv_ring_dev if self._use_unified_tv else None,
                     tv_fill_d,
                     false_d,
-                    rng_key,
+                    rp_rng_key,
                     tv_np_rep_d,
                     tv_w_d,
                     extra_g_rp if self._has_extra_grad_input else None,
@@ -15207,6 +15501,8 @@ class Hydra3TpuTrainer:
                     )
         if "critic/q_act_rk4_ce" in metrics:
             metrics["q_act_rk4_ce"] = metrics["critic/q_act_rk4_ce"]
+            if "critic/q_opp_rk4_ce" in metrics:
+                metrics["q_opp_rk4_ce"] = metrics["critic/q_opp_rk4_ce"]
             metrics["q_mse"] = metrics["critic/q_mse"]
             metrics["critic_ev"] = metrics.get("critic/critic_ev", 0.0)
             if math.isfinite(metrics["critic_ev"]):

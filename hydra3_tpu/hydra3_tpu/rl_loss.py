@@ -671,12 +671,19 @@ def compute_semimdp_gae(
     vgrp_blend: float = 1.0,
     q_beh_is_ratio: jax.Array
     | None = None,  # optional [T, B] f32 per-step p_old(a_t) / q_beh(a_t) V-trace cut
+    v_exp4_rel: jax.Array
+    | None = None,  # optional [T, B, 4] f32 (VR-1C 4-seat QBoost E_{beh}[Q^(r)])
+    q_chosen4_rel: jax.Array
+    | None = None,  # optional [T, B, 4] f32 (VR-1C 4-seat QBoost Q^(r)(a_ch))
+    opp_cv_scale: float | jax.Array = 1.0,  # smooth scale (e.g. alpha_q_cur) for opponent CVs
 ) -> GaeOutputs:
     """Exact reverse-time 4-seat Semi-MDP VC-PPO Decoupled-GAE & Q-Boosting (arXiv:2503.01491)."""
     B = actor_seat.shape[1]
     u4_f = u4.astype(jnp.float32)
     use_vgrp = (kyoku_vgrp_rp_abs is not None) and (float(vgrp_blend) > 0.0)
     use_is_trace = q_beh_is_ratio is not None
+    use_qb4 = (v_exp4_rel is not None) and (q_chosen4_rel is not None)
+    opp_cv_s: jax.Array | None = jnp.asarray(opp_cv_scale, dtype=jnp.float32) if use_qb4 else None
     vgrp_b = float(min(max(vgrp_blend, 0.0), 1.0))
     use_c_inter = (not use_vgrp) and (gae_lam_inter is not None)
     c_inter: jax.Array | None = (
@@ -713,8 +720,15 @@ def compute_semimdp_gae(
             vgrp_rp_t = None
         if use_is_trace:
             is_rat_t = xs[xs_idx]
+            xs_idx += 1
         else:
             is_rat_t = None
+        if use_qb4:
+            ve4_t = xs[xs_idx]
+            qc4_t = xs[xs_idx + 1]
+        else:
+            ve4_t = None
+            qc4_t = None
 
         # 1. Terminal hanchan reset
         td_b = tdone_t[:, None]  # [B, 1]
@@ -795,6 +809,20 @@ def compute_semimdp_gae(
             )
             c_next = jnp.where(seat_mask, c_t[:, None], c_next)
 
+        if use_qb4 and (ve4_t is not None) and (qc4_t is not None) and (opp_cv_s is not None):
+            # VR-1C Full 4-Seat All-Ply Q-Boosting (Fan & Farina arXiv:2605.19235):
+            # Subtract exact zero-mean opponent action-sampling CV for the 3 non-acting
+            # relative seats r in (1, 2, 3) into ar[:, (s_t + r) & 3] strictly AFTER the
+            # acting seat s_t reads and resets its own ar (matches v72_rl_ops.cu:1164-1183).
+            valid_seat = (s_t >= 0) & (s_t < 4)
+            s_safe = jnp.where(valid_seat, s_t & 3, 0)
+            opp_mask4 = jnp.asarray((0.0, 1.0, 1.0, 1.0), dtype=jnp.float32)[None, :]
+            d_rel4 = opp_cv_s * (qc4_t.astype(jnp.float32) - ve4_t.astype(jnp.float32)) * opp_mask4
+            d_rel4 = jnp.where(valid_seat[:, None], d_rel4, jnp.float32(0.0))
+            rel_for_abs = (rel_offs - s_safe[:, None]) & 3  # [B, 4]
+            d_abs4 = d_rel4[b_idx[:, None], rel_for_abs]  # [B, 4]
+            ar = ar - d_abs4
+
         # 6. Rotate rp from absolute seats to actor-relative seats [B, 4, 4]
         abs_for_rel = (s_t[:, None] + rel_offs) & 3  # [B, 4]
         rk4_rel = rp[b_idx[:, None], abs_for_rel]  # [B, 4, 4]
@@ -825,6 +853,10 @@ def compute_semimdp_gae(
     if use_is_trace:
         assert q_beh_is_ratio is not None
         scan_xs_list.append(q_beh_is_ratio)
+    if use_qb4:
+        assert v_exp4_rel is not None and q_chosen4_rel is not None
+        scan_xs_list.append(v_exp4_rel)
+        scan_xs_list.append(q_chosen4_rel)
     scan_xs = tuple(scan_xs_list)
     _, (adv_td, returns, rank4_soft_tgt, hlgauss_tgt, hlgauss_mask) = lax.scan(
         _rev_step,

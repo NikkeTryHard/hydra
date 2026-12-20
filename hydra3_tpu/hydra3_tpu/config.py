@@ -442,6 +442,9 @@ class V72RlConfig:
     # Post-Round-2.5 Production Features (Replay, Frozen League, CRN Forks, G1-TV)
     critic_replay_gens: int = 0  # 0 = off; 4..8 = on-HBM shuffled critic replay ring
     critic_replay_passes: int = 1  # Active iff critic_replay_gens > 0 (v7.2.1 1/1 critic)
+    s3_privq_replay: bool = (
+        False  # Option S3-B: multi-view online S_3 suit symmetry on PrivQ pass/replay
+    )
     frozen_league_frac: float = (
         0.0  # 0.0 = pure self-play; 0.25 = 1/4 frozen opponent seat (Commit-A)
     )
