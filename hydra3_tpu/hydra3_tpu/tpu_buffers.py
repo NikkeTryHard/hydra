@@ -23,11 +23,16 @@ from jax import lax
 from jax.experimental.layout import Format, Layout
 
 from .config import (
+    CAND_FEAT_COLS_V73,
+    MAX_EVENTS_V72,
+    MAX_EVENTS_V73,
     PRIV_EXTRA_COLS,
     PUBLIC_WIRE_WIDTH,
     SEQ_LEN,
+    TOK_EXT_COLS_V73,
     VR2_AIVAT_CHANNELS,
     VR2_RIDGE_DIM,
+    WIRE_VERSION_V73,
 )
 
 _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
@@ -45,7 +50,11 @@ def tpu_tok_bf16_format(device: jax.Device | jax.sharding.Sharding) -> Format:
     return Format(Layout(major_to_minor=(0, 1, 2, 3), tiling=((8, 128), (2, 1))), sh)
 
 
-def crit_slab_out_shardings(device: jax.Device | jax.sharding.Sharding) -> CriticReplayGroup:
+def crit_slab_out_shardings(
+    device: jax.Device | jax.sharding.Sharding,
+    *,
+    has_v73_ext: bool = False,
+) -> CriticReplayGroup:
     """Output layout spec pinning 4D BF16 token slabs to `{3,2,1,0:T(8,128)(2,1)}`."""
     tok_fmt = tpu_tok_bf16_format(device)
     return CriticReplayGroup(
@@ -58,15 +67,18 @@ def crit_slab_out_shardings(device: jax.Device | jax.sharding.Sharding) -> Criti
         rank4_soft_tgt=None,  # type: ignore[arg-type]
         hlgauss_tgt=None,  # type: ignore[arg-type]
         hlgauss_mask=None,  # type: ignore[arg-type]
+        tok_ext_bf16=tok_fmt if has_v73_ext else None,  # type: ignore[arg-type]
+        chosen_cand_feat_bf16=None,  # type: ignore[arg-type]
     )
 
 
-def get_slab_update_slot_jit(device: jax.Device) -> Any:
-    """Return layout-preserving donated `_slab_update_slot_jit` cached per device."""
-    fn = _SLAB_UPDATE_JIT_CACHE.get(device)
+def get_slab_update_slot_jit(device: jax.Device, *, has_v73_ext: bool = False) -> Any:
+    """Return layout-preserving donated `_slab_update_slot_jit` cached per (device, has_v73_ext)."""
+    key = (device, bool(has_v73_ext))
+    fn = _SLAB_UPDATE_JIT_CACHE.get(key)
     if fn is not None:
         return fn
-    out_s = crit_slab_out_shardings(device)
+    out_s = crit_slab_out_shardings(device, has_v73_ext=has_v73_ext)
 
     @jax.jit(donate_argnums=(0,), out_shardings=out_s)
     def _slab_update_slot_jit(
@@ -81,7 +93,7 @@ def get_slab_update_slot_jit(device: jax.Device) -> Any:
             gen_slab,
         )
 
-    _SLAB_UPDATE_JIT_CACHE[device] = _slab_update_slot_jit
+    _SLAB_UPDATE_JIT_CACHE[key] = _slab_update_slot_jit
     return _slab_update_slot_jit
 
 
@@ -106,7 +118,7 @@ def _tv_ring_update_chunk_jit(
     start_idx: jax.Array,
 ) -> tuple[jax.Array, ...]:
     """In-place donated HBM delta update of one fixed-size chunk into [cap, ...] TV ring."""
-    c_items = (
+    c_items: tuple[jax.Array, ...] = (
         lax.bitcast_convert_type(chunk_raw[0], jnp.bfloat16),
         lax.bitcast_convert_type(chunk_raw[1], jnp.bfloat16),
         chunk_raw[2],
@@ -115,6 +127,11 @@ def _tv_ring_update_chunk_jit(
         chunk_raw[5],
         chunk_raw[6],
     )
+    if len(chunk_raw) >= 9:
+        c_items = c_items + (
+            lax.bitcast_convert_type(chunk_raw[7], jnp.bfloat16),
+            lax.bitcast_convert_type(chunk_raw[8], jnp.bfloat16),
+        )
     return tuple(
         lax.dynamic_update_slice_in_dim(r, c, start_idx, axis=0) for r, c in zip(ring, c_items)
     )
@@ -123,15 +140,17 @@ def _tv_ring_update_chunk_jit(
 class CriticReplayGroup(NamedTuple):
     """Compact critic-only microbatch group kept resident in TPU HBM."""
 
-    tok_pub_bf16: jax.Array  # [B_micro, 39, 112] bf16
+    tok_pub_bf16: jax.Array  # [B_micro, 39, 128] bf16
     priv_extra_bf16: jax.Array  # [B_micro, 39, 16] bf16
-    events_u32: jax.Array  # [B_micro, 72] u32
+    events_u32: jax.Array  # [B_micro, max_events] u32 (72 for v6, 96 for v7)
     event_lens: jax.Array  # [B_micro] i32
     chosen_desc_i8: jax.Array  # [B_micro, 16] i8
     returns: jax.Array  # [B_micro] f32
     rank4_soft_tgt: jax.Array  # [B_micro, 4, 4] f32
     hlgauss_tgt: jax.Array  # [B_micro] f32
     hlgauss_mask: jax.Array  # [B_micro] f32
+    tok_ext_bf16: jax.Array | None = None  # [B_micro, 39, 16] bf16 (v7.3 only)
+    chosen_cand_feat_bf16: jax.Array | None = None  # [B_micro, 16] bf16 (v7.3 only)
 
 
 class CriticReplayRing:
@@ -238,7 +257,8 @@ class ContiguousCriticReplayRing:
                     f"{self.max_hbm_bytes / (1024**3):.2f} GiB"
                 )
             leaf_specs = jax.tree.map(lambda x: ((total,) + x.shape[1:], x.dtype), gen_slab)
-            out_s = crit_slab_out_shardings(device)
+            has_v73_ext = gen_slab.tok_ext_bf16 is not None
+            out_s = crit_slab_out_shardings(device, has_v73_ext=has_v73_ext)
 
             @jax.jit(out_shardings=out_s)
             def _alloc_slab_jit() -> CriticReplayGroup:
@@ -262,7 +282,7 @@ class ContiguousCriticReplayRing:
         slot = self._write_idx
         assert self._slot_starts_d is not None
         start_g = self._slot_starts_d[slot]
-        upd_fn = get_slab_update_slot_jit(device)
+        upd_fn = get_slab_update_slot_jit(device, has_v73_ext=(gen_slab.tok_ext_bf16 is not None))
         self._slab = upd_fn(self._slab, gen_slab, start_g)
         self._last_written_slot = slot
         self._write_idx = (slot + 1) % self.max_gens
@@ -314,6 +334,7 @@ class TerminalVerifiedRing:
         p_calib: float = 0.0075,
         c_tv: float = 0.0012,
         crn_group: int = 1,
+        wire_version: int = 6,
     ) -> None:
         self.C = int(num_cohorts)
         self.Bc = int(batch_per_cohort)
@@ -326,16 +347,29 @@ class TerminalVerifiedRing:
         self.p_calib = float(min(max(p_calib, 0.0), 1.0))
         self.c_tv = float(max(c_tv, 0.0))
         self.crn_group = int(crn_group)
+        self.wire_version = int(wire_version)
+        self.has_v73_wire = self.wire_version >= WIRE_VERSION_V73
+        self.max_events = MAX_EVENTS_V73 if self.has_v73_wire else MAX_EVENTS_V72
 
         # Dynamic growable flat pending slab pool (zero per-lane cap truncation, zero overflow!)
         init_pool = max(8 * self.L, 512)
         self._pool_cap = init_pool
         self._pool_tok_pub = np.zeros((init_pool, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
         self._pool_priv_ex = np.zeros((init_pool, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
-        self._pool_events = np.zeros((init_pool, 72), dtype=np.uint32)
+        self._pool_events = np.zeros((init_pool, self.max_events), dtype=np.uint32)
         self._pool_ev_lens = np.zeros((init_pool,), dtype=np.int32)
         self._pool_ch_desc = np.zeros((init_pool, 16), dtype=np.int8)
         self._pool_seat = np.zeros((init_pool,), dtype=np.int8)
+        self._pool_tok_ext: np.ndarray | None = (
+            np.zeros((init_pool, SEQ_LEN, TOK_EXT_COLS_V73), dtype=np.uint16)
+            if self.has_v73_wire
+            else None
+        )
+        self._pool_ch_cf: np.ndarray | None = (
+            np.zeros((init_pool, CAND_FEAT_COLS_V73), dtype=np.uint16)
+            if self.has_v73_wire
+            else None
+        )
         self._free_slots: list[int] = list(range(init_pool - 1, -1, -1))
         self._pend_by_lane: list[list[int]] = [[] for _ in range(self.L)]
         self.pend_overflow_count: int = 0
@@ -343,11 +377,19 @@ class TerminalVerifiedRing:
         # Verified training ring (`train_ring`, v_* ONLY; strictly non-heldout lanes!)
         self.v_tok_pub = np.zeros((self.cap, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
         self.v_priv_ex = np.zeros((self.cap, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
-        self.v_events = np.zeros((self.cap, 72), dtype=np.uint32)
+        self.v_events = np.zeros((self.cap, self.max_events), dtype=np.uint32)
         self.v_ev_lens = np.zeros((self.cap,), dtype=np.int32)
         self.v_ch_desc = np.zeros((self.cap, 16), dtype=np.int8)
         self.v_ret = np.zeros((self.cap,), dtype=np.float32)
         self.v_rk4 = np.zeros((self.cap, 4, 4), dtype=np.float32)
+        self.v_tok_ext: np.ndarray | None = (
+            np.zeros((self.cap, SEQ_LEN, TOK_EXT_COLS_V73), dtype=np.uint16)
+            if self.has_v73_wire
+            else None
+        )
+        self.v_ch_cf: np.ndarray | None = (
+            np.zeros((self.cap, CAND_FEAT_COLS_V73), dtype=np.uint16) if self.has_v73_wire else None
+        )
         self.v_fill = 0
         self.v_ptr = 0
         self.v_committed_total = 0
@@ -357,17 +399,27 @@ class TerminalVerifiedRing:
         # Dedicated strictly held-out uniform calibration ring (`calib_ring`, u_* ONLY; 0.00% leakage!)
         self.u_tok_pub = np.zeros((self.unif_cap, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
         self.u_priv_ex = np.zeros((self.unif_cap, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
-        self.u_events = np.zeros((self.unif_cap, 72), dtype=np.uint32)
+        self.u_events = np.zeros((self.unif_cap, self.max_events), dtype=np.uint32)
         self.u_ev_lens = np.zeros((self.unif_cap,), dtype=np.int32)
         self.u_ch_desc = np.zeros((self.unif_cap, 16), dtype=np.int8)
         self.u_ret = np.zeros((self.unif_cap,), dtype=np.float32)
         self.u_rk4 = np.zeros((self.unif_cap, 4, 4), dtype=np.float32)
+        self.u_tok_ext: np.ndarray | None = (
+            np.zeros((self.unif_cap, SEQ_LEN, TOK_EXT_COLS_V73), dtype=np.uint16)
+            if self.has_v73_wire
+            else None
+        )
+        self.u_ch_cf: np.ndarray | None = (
+            np.zeros((self.unif_cap, CAND_FEAT_COLS_V73), dtype=np.uint16)
+            if self.has_v73_wire
+            else None
+        )
         self.u_fill = 0
         self.u_ptr = 0
         self._rel4 = np.arange(4, dtype=np.int32)
         self._eye4 = np.eye(4, dtype=np.float32)
 
-        for arr in (
+        prefault_arrs: list[np.ndarray] = [
             self._pool_tok_pub,
             self._pool_priv_ex,
             self._pool_events,
@@ -388,7 +440,27 @@ class TerminalVerifiedRing:
             self.u_ch_desc,
             self.u_ret,
             self.u_rk4,
-        ):
+        ]
+        if self.has_v73_wire:
+            assert (
+                self._pool_tok_ext is not None
+                and self._pool_ch_cf is not None
+                and self.v_tok_ext is not None
+                and self.v_ch_cf is not None
+                and self.u_tok_ext is not None
+                and self.u_ch_cf is not None
+            )
+            prefault_arrs.extend(
+                [
+                    self._pool_tok_ext,
+                    self._pool_ch_cf,
+                    self.v_tok_ext,
+                    self.v_ch_cf,
+                    self.u_tok_ext,
+                    self.u_ch_cf,
+                ]
+            )
+        for arr in prefault_arrs:
             _prefault_zero(arr)
 
         self._dev_cache: tuple[jax.Array, ...] | None = None
@@ -435,6 +507,10 @@ class TerminalVerifiedRing:
         self._pool_ev_lens = _extend(self._pool_ev_lens)
         self._pool_ch_desc = _extend(self._pool_ch_desc)
         self._pool_seat = _extend(self._pool_seat)
+        if self.has_v73_wire:
+            assert self._pool_tok_ext is not None and self._pool_ch_cf is not None
+            self._pool_tok_ext = _extend(self._pool_tok_ext)
+            self._pool_ch_cf = _extend(self._pool_ch_cf)
         self._free_slots.extend(range(new_cap - 1, old_cap - 1, -1))
         self._pool_cap = new_cap
 
@@ -585,12 +661,14 @@ class TerminalVerifiedRing:
         self,
         cohort: int,
         idx: np.ndarray,  # [n_take] i32
-        tok_sub: np.ndarray,  # [n_take, 39, 112] u16
+        tok_sub: np.ndarray,  # [n_take, 39, 128] u16
         priv_sub: np.ndarray,  # [n_take, 39, 16] u16
-        ev_sub: np.ndarray,  # [n_take, 72] u32
+        ev_sub: np.ndarray,  # [n_take, max_events] u32
         el_sub: np.ndarray,  # [n_take] i32
         ch_desc_sub: np.ndarray,  # [n_take, 16] i8
         seat_sub: np.ndarray,  # [n_take] i8/i32
+        tok_ext_sub: np.ndarray | None = None,  # [n_take, 39, 16] u16 (v7.3)
+        ch_cand_feat_sub: np.ndarray | None = None,  # [n_take, 16] u16 (v7.3)
     ) -> None:
         """Insert pre-sliced rows into flat pending pool (safe to run on dedicated FIFO worker thread)."""
         n_take = int(idx.size)
@@ -612,13 +690,23 @@ class TerminalVerifiedRing:
         self._pool_ev_lens[slots] = el_sub
         self._pool_ch_desc[slots] = ch_desc_sub
         self._pool_seat[slots] = seat_sub.astype(np.int8, copy=False)
+        if self.has_v73_wire:
+            assert self._pool_tok_ext is not None and self._pool_ch_cf is not None
+            if tok_ext_sub is not None:
+                self._pool_tok_ext[slots] = tok_ext_sub
+            else:
+                self._pool_tok_ext[slots] = 0
+            if ch_cand_feat_sub is not None:
+                self._pool_ch_cf[slots] = ch_cand_feat_sub
+            else:
+                self._pool_ch_cf[slots] = 0
 
     def capture_step(
         self,
         cohort: int,
-        tok_pub_u16: np.ndarray,  # [Bc, 39, 112]
+        tok_pub_u16: np.ndarray,  # [Bc, 39, 128]
         priv_extra_u16: np.ndarray,  # [Bc, 39, 16]
-        events_u32: np.ndarray,  # [Bc, 72]
+        events_u32: np.ndarray,  # [Bc, max_events]
         event_lens: np.ndarray,  # [Bc]
         chosen_desc_i8: np.ndarray,  # [Bc, 16]
         actor_seat: np.ndarray,  # [Bc]
@@ -626,6 +714,9 @@ class TerminalVerifiedRing:
         call_opp: np.ndarray,  # [Bc] u8
         riichi_opp: np.ndarray,  # [Bc] u8
         hero_mask: np.ndarray | None = None,  # optional [Bc] bool
+        *,
+        tok_ext_u16: np.ndarray | None = None,  # optional [Bc, 39, 16] u16 (v7.3)
+        chosen_cand_feat_u16: np.ndarray | None = None,  # optional [Bc, 16] u16 (v7.3)
     ) -> None:
         """Horizon-independent stratified Bernoulli capture into zero-cap flat pending pool."""
         idx = self.select_capture_indices(
@@ -642,6 +733,8 @@ class TerminalVerifiedRing:
             event_lens[idx],
             chosen_desc_i8[idx],
             actor_seat[idx],
+            tok_ext_u16[idx] if tok_ext_u16 is not None else None,
+            chosen_cand_feat_u16[idx] if chosen_cand_feat_u16 is not None else None,
         )
 
     def _write_ring_batch(
@@ -658,6 +751,8 @@ class TerminalVerifiedRing:
         cur_ptr: int,
         cur_fill: int,
         ring_cap: int,
+        dst_tok_ext: np.ndarray | None = None,
+        dst_ch_cf: np.ndarray | None = None,
     ) -> tuple[int, int, int]:
         n_all = int(pool_slots.size)
         if n_all == 0:
@@ -688,6 +783,15 @@ class TerminalVerifiedRing:
             dst_desc[sl] = self._pool_ch_desc[eff_slots]
             dst_ret[sl] = ret
             dst_rk4[sl] = rel_oh
+            if self.has_v73_wire:
+                assert (
+                    dst_tok_ext is not None
+                    and dst_ch_cf is not None
+                    and self._pool_tok_ext is not None
+                    and self._pool_ch_cf is not None
+                )
+                dst_tok_ext[sl] = self._pool_tok_ext[eff_slots]
+                dst_ch_cf[sl] = self._pool_ch_cf[eff_slots]
         else:
             n1 = ring_cap - wp_eff
             n2 = n_eff - n1
@@ -708,6 +812,17 @@ class TerminalVerifiedRing:
             dst_desc[s2] = self._pool_ch_desc[f2]
             dst_ret[s2] = ret[n1:]
             dst_rk4[s2] = rel_oh[n1:]
+            if self.has_v73_wire:
+                assert (
+                    dst_tok_ext is not None
+                    and dst_ch_cf is not None
+                    and self._pool_tok_ext is not None
+                    and self._pool_ch_cf is not None
+                )
+                dst_tok_ext[s1] = self._pool_tok_ext[f1]
+                dst_ch_cf[s1] = self._pool_ch_cf[f1]
+                dst_tok_ext[s2] = self._pool_tok_ext[f2]
+                dst_ch_cf[s2] = self._pool_ch_cf[f2]
 
         new_ptr = (cur_ptr + n_all) % ring_cap
         new_fill = min(cur_fill + n_all, ring_cap)
@@ -757,6 +872,8 @@ class TerminalVerifiedRing:
                 self.u_ptr,
                 self.u_fill,
                 self.unif_cap,
+                self.u_tok_ext,
+                self.u_ch_cf,
             )
             self.u_committed_total += n_u
             committed += n_u
@@ -778,6 +895,8 @@ class TerminalVerifiedRing:
                 self.v_ptr,
                 self.v_fill,
                 self.cap,
+                self.v_tok_ext,
+                self.v_ch_cf,
             )
             if self._v_dirty_count == 0:
                 self._v_dirty_start = wp_before
@@ -800,23 +919,22 @@ class TerminalVerifiedRing:
         uf = int(self.u_fill)
         try:
             with tmp.open("wb") as fh:
-                np.savez_compressed(
-                    fh,
-                    v_tok_pub=self.v_tok_pub[:vf],
-                    v_priv_ex=self.v_priv_ex[:vf],
-                    v_events=self.v_events[:vf],
-                    v_ev_lens=self.v_ev_lens[:vf],
-                    v_ch_desc=self.v_ch_desc[:vf],
-                    v_ret=self.v_ret[:vf],
-                    v_rk4=self.v_rk4[:vf],
-                    u_tok_pub=self.u_tok_pub[:uf],
-                    u_priv_ex=self.u_priv_ex[:uf],
-                    u_events=self.u_events[:uf],
-                    u_ev_lens=self.u_ev_lens[:uf],
-                    u_ch_desc=self.u_ch_desc[:uf],
-                    u_ret=self.u_ret[:uf],
-                    u_rk4=self.u_rk4[:uf],
-                    meta=np.array(
+                save_kw: dict[str, np.ndarray] = {
+                    "v_tok_pub": self.v_tok_pub[:vf],
+                    "v_priv_ex": self.v_priv_ex[:vf],
+                    "v_events": self.v_events[:vf],
+                    "v_ev_lens": self.v_ev_lens[:vf],
+                    "v_ch_desc": self.v_ch_desc[:vf],
+                    "v_ret": self.v_ret[:vf],
+                    "v_rk4": self.v_rk4[:vf],
+                    "u_tok_pub": self.u_tok_pub[:uf],
+                    "u_priv_ex": self.u_priv_ex[:uf],
+                    "u_events": self.u_events[:uf],
+                    "u_ev_lens": self.u_ev_lens[:uf],
+                    "u_ch_desc": self.u_ch_desc[:uf],
+                    "u_ret": self.u_ret[:uf],
+                    "u_rk4": self.u_rk4[:uf],
+                    "meta": np.array(
                         [
                             self.v_fill,
                             self.v_ptr,
@@ -825,10 +943,23 @@ class TerminalVerifiedRing:
                             self.u_ptr,
                             self.u_committed_total,
                             self.verified_total,
+                            self.wire_version,
                         ],
                         dtype=np.int64,
                     ),
-                )
+                }
+                if self.has_v73_wire:
+                    assert (
+                        self.v_tok_ext is not None
+                        and self.v_ch_cf is not None
+                        and self.u_tok_ext is not None
+                        and self.u_ch_cf is not None
+                    )
+                    save_kw["v_tok_ext"] = self.v_tok_ext[:vf]
+                    save_kw["v_ch_cf"] = self.v_ch_cf[:vf]
+                    save_kw["u_tok_ext"] = self.u_tok_ext[:uf]
+                    save_kw["u_ch_cf"] = self.u_ch_cf[:uf]
+                np.savez_compressed(fh, **save_kw)
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, dst)
@@ -859,7 +990,7 @@ class TerminalVerifiedRing:
             meta = z["meta"]
             vf = min(int(meta[0]), self.cap, int(z["v_ret"].shape[0]))
             uf = min(int(meta[3]), self.unif_cap, int(z["u_ret"].shape[0]))
-            exp_checks = (
+            exp_checks: list[tuple[str, tuple[int, ...], bool]] = [
                 ("v_tok_pub", self.v_tok_pub.shape[1:], vf > 0),
                 ("v_priv_ex", self.v_priv_ex.shape[1:], vf > 0),
                 ("v_events", self.v_events.shape[1:], vf > 0),
@@ -870,15 +1001,44 @@ class TerminalVerifiedRing:
                 ("u_events", self.u_events.shape[1:], uf > 0),
                 ("u_ch_desc", self.u_ch_desc.shape[1:], uf > 0),
                 ("u_rk4", self.u_rk4.shape[1:], uf > 0),
-            )
+            ]
+            if self.has_v73_wire:
+                assert (
+                    self.v_tok_ext is not None
+                    and self.v_ch_cf is not None
+                    and self.u_tok_ext is not None
+                    and self.u_ch_cf is not None
+                )
+                exp_checks.extend(
+                    [
+                        ("v_tok_ext", self.v_tok_ext.shape[1:], vf > 0),
+                        ("v_ch_cf", self.v_ch_cf.shape[1:], vf > 0),
+                        ("u_tok_ext", self.u_tok_ext.shape[1:], uf > 0),
+                        ("u_ch_cf", self.u_ch_cf.shape[1:], uf > 0),
+                    ]
+                )
             for key_name, exp_tail, need_check in exp_checks:
                 if not need_check:
                     continue
+                if key_name not in z.files:
+                    print(
+                        f"[TV-RING WARN] Skipping incompatible {path} (missing {key_name!r} "
+                        f"for wire_version={self.wire_version}); resetting TV rings cleanly.",
+                        flush=True,
+                    )
+                    self.v_fill = 0
+                    self.v_ptr = 0
+                    self.u_fill = 0
+                    self.u_ptr = 0
+                    self._dev_cache = None
+                    self._v_dirty_count = 0
+                    self._v_dirty_start = 0
+                    return False
                 got_tail = tuple(int(d) for d in z[key_name].shape[1:])
                 if got_tail != exp_tail:
                     print(
                         f"[TV-RING WARN] Skipping incompatible {path} ({key_name} tail "
-                        f"{got_tail} != expected {exp_tail}, e.g. 96->112 wire upgrade); "
+                        f"{got_tail} != expected {exp_tail}, e.g. 96->112 or v6->v7 wire upgrade); "
                         "resetting TV rings cleanly.",
                         flush=True,
                     )
@@ -901,6 +1061,10 @@ class TerminalVerifiedRing:
                 self.v_ch_desc[:vf] = z["v_ch_desc"][:vf]
                 self.v_ret[:vf] = z["v_ret"][:vf]
                 self.v_rk4[:vf] = z["v_rk4"][:vf]
+                if self.has_v73_wire:
+                    assert self.v_tok_ext is not None and self.v_ch_cf is not None
+                    self.v_tok_ext[:vf] = z["v_tok_ext"][:vf]
+                    self.v_ch_cf[:vf] = z["v_ch_cf"][:vf]
                 v_rk0 = self.v_rk4[:vf, 0, :]
                 v_valid = np.all(np.isfinite(v_rk0), axis=-1) & (
                     np.abs(v_rk0.sum(axis=-1) - np.float32(1.0)) < np.float32(1e-3)
@@ -923,6 +1087,10 @@ class TerminalVerifiedRing:
                 self.u_ch_desc[:uf] = z["u_ch_desc"][:uf]
                 self.u_ret[:uf] = z["u_ret"][:uf]
                 self.u_rk4[:uf] = z["u_rk4"][:uf]
+                if self.has_v73_wire:
+                    assert self.u_tok_ext is not None and self.u_ch_cf is not None
+                    self.u_tok_ext[:uf] = z["u_tok_ext"][:uf]
+                    self.u_ch_cf[:uf] = z["u_ch_cf"][:uf]
                 u_rk0 = self.u_rk4[:uf, 0, :]
                 u_valid = np.all(np.isfinite(u_rk0), axis=-1) & (
                     np.abs(u_rk0.sum(axis=-1) - np.float32(1.0)) < np.float32(1e-3)
@@ -966,19 +1134,21 @@ class TerminalVerifiedRing:
         ret_arr: np.ndarray,
         rk4_arr: np.ndarray,
         device: jax.Device,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-        d = jax.device_put(
-            (
-                tok_pub_arr[idx],
-                priv_ex_arr[idx],
-                ev_arr[idx],
-                evl_arr[idx],
-                desc_arr[idx],
-                ret_arr[idx],
-                rk4_arr[idx],
-            ),
-            device,
+        tok_ext_arr: np.ndarray | None = None,
+        ch_cf_arr: np.ndarray | None = None,
+    ) -> tuple[jax.Array, ...]:
+        items: tuple[np.ndarray, ...] = (
+            tok_pub_arr[idx],
+            priv_ex_arr[idx],
+            ev_arr[idx],
+            evl_arr[idx],
+            desc_arr[idx],
+            ret_arr[idx],
+            rk4_arr[idx],
         )
+        if self.has_v73_wire and tok_ext_arr is not None and ch_cf_arr is not None:
+            items = items + (tok_ext_arr[idx], ch_cf_arr[idx])
+        d = jax.device_put(items, device)
         tok_priv = jnp.concatenate(
             [
                 jax.lax.bitcast_convert_type(d[0], jnp.bfloat16),
@@ -986,6 +1156,17 @@ class TerminalVerifiedRing:
             ],
             axis=-1,
         )
+        if self.has_v73_wire and len(d) >= 9:
+            return (
+                tok_priv,
+                d[2],
+                d[3],
+                d[4],
+                d[5],
+                d[6],
+                jax.lax.bitcast_convert_type(d[7], jnp.bfloat16),
+                jax.lax.bitcast_convert_type(d[8], jnp.bfloat16),
+            )
         return tok_priv, d[2], d[3], d[4], d[5], d[6]
 
     def _put_indices_split(
@@ -999,21 +1180,26 @@ class TerminalVerifiedRing:
         ret_arr: np.ndarray,
         rk4_arr: np.ndarray,
         device: jax.Device,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        tok_ext_arr: np.ndarray | None = None,
+        ch_cf_arr: np.ndarray | None = None,
+    ) -> tuple[jax.Array, ...]:
         """Transfer split-stem (tok_pub_bf16, priv_ex_bf16, ...) directly as bf16 (zero bitcast launches!)."""
-        d = jax.device_put(
-            (
-                tok_pub_arr[idx].view(_BF16_NP_DTYPE),
-                priv_ex_arr[idx].view(_BF16_NP_DTYPE),
-                ev_arr[idx],
-                evl_arr[idx],
-                desc_arr[idx],
-                ret_arr[idx],
-                rk4_arr[idx],
-            ),
-            device,
+        items: tuple[np.ndarray, ...] = (
+            tok_pub_arr[idx].view(_BF16_NP_DTYPE),
+            priv_ex_arr[idx].view(_BF16_NP_DTYPE),
+            ev_arr[idx],
+            evl_arr[idx],
+            desc_arr[idx],
+            ret_arr[idx],
+            rk4_arr[idx],
         )
-        return (d[0], d[1], d[2], d[3], d[4], d[5], d[6])
+        if self.has_v73_wire and tok_ext_arr is not None and ch_cf_arr is not None:
+            items = items + (
+                tok_ext_arr[idx].view(_BF16_NP_DTYPE),
+                ch_cf_arr[idx].view(_BF16_NP_DTYPE),
+            )
+        d = jax.device_put(items, device)
+        return tuple(d)
 
     def sync_verified_to_device(self, device: jax.Device) -> tuple[jax.Array, ...]:
         """Keep fixed-shape `[cap, ...]` verified training ring (`v_*` ONLY) resident in TPU HBM.
@@ -1037,18 +1223,23 @@ class TerminalVerifiedRing:
             or self._dev_cache_device != device
             or self._v_dirty_count >= self.cap
         ):
-            d = _put_safe(
-                (
-                    self.v_tok_pub.view(_BF16_NP_DTYPE),
-                    self.v_priv_ex.view(_BF16_NP_DTYPE),
-                    self.v_events,
-                    self.v_ev_lens,
-                    self.v_ch_desc,
-                    self.v_ret,
-                    self.v_rk4,
-                )
+            full_vals: tuple[Any, ...] = (
+                self.v_tok_pub.view(_BF16_NP_DTYPE),
+                self.v_priv_ex.view(_BF16_NP_DTYPE),
+                self.v_events,
+                self.v_ev_lens,
+                self.v_ch_desc,
+                self.v_ret,
+                self.v_rk4,
             )
-            self._dev_cache = (d[0], d[1], d[2], d[3], d[4], d[5], d[6])
+            if self.has_v73_wire:
+                assert self.v_tok_ext is not None and self.v_ch_cf is not None
+                full_vals = full_vals + (
+                    self.v_tok_ext.view(_BF16_NP_DTYPE),
+                    self.v_ch_cf.view(_BF16_NP_DTYPE),
+                )
+            d = _put_safe(full_vals)
+            self._dev_cache = tuple(d)
             self._dev_cache_ver = self.v_committed_total
             self._dev_cache_device = device
             self._v_dirty_count = 0
@@ -1073,24 +1264,26 @@ class TerminalVerifiedRing:
                 spans.append((0, rem))
 
         ring = self._dev_cache
+        n_fields = 9 if self.has_v73_wire else 7
         for s_lo, s_hi in spans:
             cur = s_lo
             while cur < s_hi:
                 p = min(cur, self.cap - chunk)
                 sl = slice(p, p + chunk)
-                c_raw_p = _put_safe(
-                    (
-                        self.v_tok_pub[sl],
-                        self.v_priv_ex[sl],
-                        self.v_events[sl],
-                        self.v_ev_lens[sl],
-                        self.v_ch_desc[sl],
-                        self.v_ret[sl],
-                        self.v_rk4[sl],
-                        np.int32(p),
-                    )
+                chunk_vals: tuple[Any, ...] = (
+                    self.v_tok_pub[sl],
+                    self.v_priv_ex[sl],
+                    self.v_events[sl],
+                    self.v_ev_lens[sl],
+                    self.v_ch_desc[sl],
+                    self.v_ret[sl],
+                    self.v_rk4[sl],
                 )
-                ring = _tv_ring_update_chunk_jit(ring, c_raw_p[:7], c_raw_p[7])
+                if self.has_v73_wire:
+                    assert self.v_tok_ext is not None and self.v_ch_cf is not None
+                    chunk_vals = chunk_vals + (self.v_tok_ext[sl], self.v_ch_cf[sl])
+                c_raw_p = _put_safe(chunk_vals + (np.int32(p),))
+                ring = _tv_ring_update_chunk_jit(ring, c_raw_p[:n_fields], c_raw_p[n_fields])
                 self._sync_delta_chunks += 1
                 cur = p + chunk
 
@@ -1112,6 +1305,8 @@ class TerminalVerifiedRing:
             self.v_ret,
             self.v_rk4,
             device,
+            self.v_tok_ext,
+            self.v_ch_cf,
         )
 
     def sample_train_batch_split(self, batch_size: int, device: jax.Device):
@@ -1127,6 +1322,8 @@ class TerminalVerifiedRing:
             self.v_ret,
             self.v_rk4,
             device,
+            self.v_tok_ext,
+            self.v_ch_cf,
         )
 
     def sample_uniform_eval_batch(self, batch_size: int, device: jax.Device):
@@ -1142,6 +1339,8 @@ class TerminalVerifiedRing:
             self.u_ret,
             self.u_rk4,
             device,
+            self.u_tok_ext,
+            self.u_ch_cf,
         )
 
     def sample_uniform_eval_batch_split(self, batch_size: int, device: jax.Device):
@@ -1158,6 +1357,8 @@ class TerminalVerifiedRing:
             self.u_ret,
             self.u_rk4,
             device,
+            self.u_tok_ext,
+            self.u_ch_cf,
         )
 
 

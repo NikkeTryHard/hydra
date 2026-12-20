@@ -30,6 +30,10 @@ inline constexpr int kPrivExtraColsV72 = 16;
 inline constexpr int kPrivTokenWidthV72 = kTokenWidthV72 + kPrivExtraColsV72;  // 144
 inline constexpr int kPrivTokenFloatsV72 = kTokenCountV72 * kPrivTokenWidthV72;
 inline constexpr int kMaxEventsV72 = 72;
+inline constexpr int kWireVersionV73 = 7;
+inline constexpr int kMaxEventsV73 = 96;
+inline constexpr int kTokExtColsV73 = 16;
+inline constexpr int kCandFeatColsV73 = 16;
 inline constexpr int kLambdaChoicesV72 = 5;
 
 inline constexpr float kLambdaGridV72[kLambdaChoicesV72] = {2.5F, 7.4F, 8.5F, 10.0F, 12.0F};
@@ -1850,24 +1854,27 @@ inline void encode_actor_tokens_v72(
     }
 }
 
-// Extracts strictly public compact event stream PublicEventV72[<=72] from state.
+// Extracts strictly public compact event stream PublicEventV72[<=kMaxEv] from state.
 // Reconstructed in deterministic round-turn order from rivers, melds, and kan-dora reveals.
-// NEVER emits PASS_call events. Returns event count in [0, kMaxEventsV72].
-MAHCU_HD inline int encode_public_events_v72(
+// Preserves index 0 (initial dora indicator) and slides 1..kMaxEv-1 on overflow.
+// NEVER emits PASS_call events. Returns event count in [0, kMaxEv].
+template <int kMaxEv>
+MAHCU_HD inline int encode_public_events_impl(
     const State& state,
-    PublicEventV72 out_events[kMaxEventsV72]
+    PublicEventV72* out_events
 ) noexcept {
-    std::memset(out_events, 0, sizeof(PublicEventV72) * static_cast<std::size_t>(kMaxEventsV72));
+    static_assert(kMaxEv > 1, "kMaxEv must be > 1");
+    std::memset(out_events, 0, sizeof(PublicEventV72) * static_cast<std::size_t>(kMaxEv));
     const int actor = static_cast<int>(state.current_player);
     int n_ev = 0;
     auto push = [&](PublicEventV72 ev) {
-        if (n_ev < kMaxEventsV72) {
+        if (n_ev < kMaxEv) {
             out_events[n_ev++] = ev;
         } else {
-            for (int k = 1; k + 1 < kMaxEventsV72; ++k) {
+            for (int k = 1; k + 1 < kMaxEv; ++k) {
                 out_events[k] = out_events[k + 1];
             }
-            out_events[kMaxEventsV72 - 1] = ev;
+            out_events[kMaxEv - 1] = ev;
         }
     };
 
@@ -2106,6 +2113,20 @@ MAHCU_HD inline int encode_public_events_v72(
         }
     }
     return n_ev;
+}
+
+MAHCU_HD inline int encode_public_events_v72(
+    const State& state,
+    PublicEventV72 out_events[kMaxEventsV72]
+) noexcept {
+    return encode_public_events_impl<kMaxEventsV72>(state, out_events);
+}
+
+MAHCU_HD inline int encode_public_events_v73(
+    const State& state,
+    PublicEventV72 out_events[kMaxEventsV73]
+) noexcept {
+    return encode_public_events_impl<kMaxEventsV73>(state, out_events);
 }
 
 // Encodes stem-privileged [39, 144] tokens = [39, 128] public + 16 privileged columns (cols 128..143).

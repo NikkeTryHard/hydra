@@ -41,7 +41,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..config import KernelBackend, V72ModelConfig, detect_tpu_kernel_config
+from ..config import (
+    CAND_FEAT_COLS_V73,
+    TOK_EXT_COLS_V73,
+    WIRE_VERSION_V72,
+    WIRE_VERSION_V73,
+    KernelBackend,
+    V72ModelConfig,
+    detect_tpu_kernel_config,
+)
 from ..eval_tpu import (
     EvalInferParams,
     eval_infer_params_to_dict,
@@ -49,7 +57,7 @@ from ..eval_tpu import (
 )
 from ..kernels.dispatch import make_kernel_ops
 from ..model import ParamsDict, forward_model
-from ..safetensors_io import init_model_params, load_safetensors_params
+from ..safetensors_io import ensure_v73_wire_params, init_model_params, load_safetensors_params
 from .hydra711_net import (
     V71_ACTION_WIDTH,
     V71_MAX_LEGAL_CANDS,
@@ -130,6 +138,8 @@ class ExtEvalPool(Protocol):
         indep_dir_seeds: bool = True,
         use_aivat: bool = True,
         opp_type: str = "mortal0308",
+        hero_wire_version: int | None = None,
+        opp_wire_version: int | None = None,
     ) -> None: ...
 
     def prepare_cohort_initial(
@@ -219,6 +229,8 @@ class ExtEvalConfig:
     profile_xprof_ticks: int = 40
     cand_temp: float = 0.0
     opp_temp: float = 0.0
+    cand_wire_version: int = WIRE_VERSION_V72
+    opp_wire_version: int = WIRE_VERSION_V72
     warmup_on_cpu: bool = False
     dump_replays_out: str = ""
     dump_replays_games: int = 0
@@ -320,6 +332,16 @@ class ExtEvalConfig:
         if int(self.dump_replays_games) < 0:
             raise ValueError(
                 f"dump_replays_games must be >= 0 (0=disabled), got {self.dump_replays_games}"
+            )
+        if int(self.cand_wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+            raise ValueError(
+                f"cand_wire_version must be {WIRE_VERSION_V72} or {WIRE_VERSION_V73}, "
+                f"got {self.cand_wire_version}"
+            )
+        if int(self.opp_wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+            raise ValueError(
+                f"opp_wire_version must be {WIRE_VERSION_V72} or {WIRE_VERSION_V73}, "
+                f"got {self.opp_wire_version}"
             )
         um = str(self.utility_mode).strip().lower()
         if um not in ("arena", "tenhou", "mean_rank"):
@@ -1291,11 +1313,13 @@ def build_eval_json_summary(
         "cand_arch": str(cfg.cand_arch),
         "cand_prec": str(cfg.cand_prec),
         "cand_temp": float(cfg.cand_temp),
+        "cand_wire_version": int(cfg.cand_wire_version),
         "cand_ckpt": str(cfg.cand_ckpt),
         "opp_type": str(cfg.opp_type),
         "opp_prec": str(opp_prec_out),
         "opp_fp32": bool(opp_fp32_out),
         "opp_temp": float(cfg.opp_temp),
+        "opp_wire_version": int(cfg.opp_wire_version),
         "opp_ckpt": str(cfg.opp_ckpt),
         "continuous_refill": True,
         "eff_batch_games": int(eff_batch_games or cfg.cohort_batch * 2),
@@ -1456,8 +1480,9 @@ def _load_v72_infer_params(
     device: jax.Device,
     *,
     seed: int = 42,
+    wire_version: int = WIRE_VERSION_V72,
 ) -> tuple[V72ModelConfig, EvalInferParams]:
-    cfg = V72ModelConfig.from_preset(arch)
+    cfg = V72ModelConfig.from_preset(arch, wire_version=int(wire_version))
     if ckpt_path == "__synthetic__":
         params: ParamsDict = init_model_params(cfg, seed=seed)
     else:
@@ -1492,16 +1517,38 @@ def _make_v72_greedy_jit(
         el_i32: jax.Array,
         desc_bk: jax.Array,
         lcs_i32: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
+        cand_feat_u16: jax.Array | None = None,
     ) -> jax.Array:
         tok_3d = tok_pad128_u16.reshape(-1, 39, 128) if tok_pad128_u16.ndim == 1 else tok_pad128_u16
+        tok_ext_3d = (
+            (
+                tok_ext_u16.reshape(-1, 39, TOK_EXT_COLS_V73)
+                if tok_ext_u16.ndim == 1
+                else tok_ext_u16
+            )
+            if tok_ext_u16 is not None
+            else None
+        )
+        cf_3d = (
+            (
+                cand_feat_u16.reshape(-1, 32, CAND_FEAT_COLS_V73)
+                if cand_feat_u16.ndim == 1
+                else cand_feat_u16
+            )
+            if cand_feat_u16 is not None
+            else None
+        )
         p_dict = eval_infer_params_to_dict(inf)
         logits = forward_model(
             p_dict,
             cfg,
             tok_3d,
+            tokens_ext_bf16=tok_ext_3d,
             events_u32=ev_u32,
             event_lens=el_i32,
             desc_bk=desc_bk,
+            cand_feat_bf16=cf_3d,
             legal_counts=lcs_i32,
             return_dense_bk=True,
             skip_value_head=True,
@@ -1530,16 +1577,38 @@ def _make_v72_greedy_with_logits_jit(
         el_i32: jax.Array,
         desc_bk: jax.Array,
         lcs_i32: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
+        cand_feat_u16: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array]:
         tok_3d = tok_pad128_u16.reshape(-1, 39, 128) if tok_pad128_u16.ndim == 1 else tok_pad128_u16
+        tok_ext_3d = (
+            (
+                tok_ext_u16.reshape(-1, 39, TOK_EXT_COLS_V73)
+                if tok_ext_u16.ndim == 1
+                else tok_ext_u16
+            )
+            if tok_ext_u16 is not None
+            else None
+        )
+        cf_3d = (
+            (
+                cand_feat_u16.reshape(-1, 32, CAND_FEAT_COLS_V73)
+                if cand_feat_u16.ndim == 1
+                else cand_feat_u16
+            )
+            if cand_feat_u16 is not None
+            else None
+        )
         p_dict = eval_infer_params_to_dict(inf)
         logits = forward_model(
             p_dict,
             cfg,
             tok_3d,
+            tokens_ext_bf16=tok_ext_3d,
             events_u32=ev_u32,
             event_lens=el_i32,
             desc_bk=desc_bk,
+            cand_feat_bf16=cf_3d,
             legal_counts=lcs_i32,
             return_dense_bk=True,
             skip_value_head=True,
@@ -1745,9 +1814,12 @@ class _OpponentAdapter:
         *,
         use_packed_mortal: bool = True,
         use_pallas: bool | None = None,
+        opp_wire_version: int = WIRE_VERSION_V72,
     ) -> None:
         self.opp_type = opp_type
         self.opp_prec = opp_prec
+        self.opp_wire_version = int(opp_wire_version)
+        self.opp_v72_cfg: V72ModelConfig | None = None
         self.device = device
         self.sharding = jax.sharding.SingleDeviceSharding(device)
         self.use_packed_mortal = bool(use_packed_mortal)
@@ -1926,7 +1998,10 @@ class _OpponentAdapter:
             return
 
         if ot == "v72":
-            opp_cfg, opp_inf = _load_v72_infer_params(opp_ckpt, opp_arch, rkops, self.device)
+            opp_cfg, opp_inf = _load_v72_infer_params(
+                opp_ckpt, opp_arch, rkops, self.device, wire_version=self.opp_wire_version
+            )
+            self.opp_v72_cfg = opp_cfg
             self.params = opp_inf
             self.jit_fn = _make_v72_greedy_jit(opp_cfg, rkops)
             return
@@ -2255,13 +2330,22 @@ class _OpponentAdapter:
             )
             return ("raw", jax.device_put(host_v71, self.sharding))
 
-        host_v72 = (
+        host_v72: tuple[np.ndarray, ...] = (
             self._prep_host_arr(prep["opp_tok_pad128_u16"], is_cpu, flatten=True),
             self._prep_host_arr(prep["opp_events_u32"], is_cpu),
             self._prep_host_arr(prep["opp_event_lens"], is_cpu),
             self._prep_host_arr(prep["opp_desc_bk"], is_cpu),
             self._prep_host_arr(prep["opp_legal_counts"], is_cpu),
         )
+        if (
+            self.opp_wire_version >= WIRE_VERSION_V73
+            and ("opp_tok_ext_u16" in prep)
+            and ("opp_cand_feat_u16" in prep)
+        ):
+            host_v72 = host_v72 + (
+                self._prep_host_arr(prep["opp_tok_ext_u16"], is_cpu, flatten=True),
+                self._prep_host_arr(prep["opp_cand_feat_u16"], is_cpu, flatten=True),
+            )
         return jax.device_put(host_v72, self.sharding)
 
     def launch_staged(self, staged: Any) -> Any:
@@ -2325,8 +2409,7 @@ class _OpponentAdapter:
                 self.params, self.vmem_weights, self.v71_scorer_weights, tok_d, cands_d, n_leg_d
             )
 
-        tok_d, ev_d, el_d, desc_d, lc_d = staged
-        return self.jit_fn(self.params, tok_d, ev_d, el_d, desc_d, lc_d)
+        return self.jit_fn(self.params, *staged)
 
     def put_and_launch(self, prep: dict[str, Any], is_cpu: bool) -> Any:
         return self.launch_staged(self.stage_to_device(prep, is_cpu))
@@ -2423,17 +2506,21 @@ class _OpponentAdapter:
                         n_leg_d,
                     ).block_until_ready()
             elif ot == "v72":
-                tok_d, ev_d, el_d, desc_d, lc_d = jax.device_put(
-                    (
-                        np.zeros((bi * 39 * 128,), dtype=np.uint16),
-                        np.zeros((bi, 72), dtype=np.uint32),
-                        np.zeros((bi,), dtype=np.int32),
-                        np.full((bi, 32, 16), -1, dtype=np.int8),
-                        np.ones((bi,), dtype=np.int32),
-                    ),
-                    self.sharding,
+                opp_max_ev = self.opp_v72_cfg.max_events if self.opp_v72_cfg is not None else 72
+                opp_w_raw: tuple[np.ndarray, ...] = (
+                    np.zeros((bi * 39 * 128,), dtype=np.uint16),
+                    np.zeros((bi, opp_max_ev), dtype=np.uint32),
+                    np.zeros((bi,), dtype=np.int32),
+                    np.full((bi, 32, 16), -1, dtype=np.int8),
+                    np.ones((bi,), dtype=np.int32),
                 )
-                self.jit_fn(self.params, tok_d, ev_d, el_d, desc_d, lc_d).block_until_ready()
+                if self.opp_wire_version >= WIRE_VERSION_V73:
+                    opp_w_raw = opp_w_raw + (
+                        np.zeros((bi * 39 * TOK_EXT_COLS_V73,), dtype=np.uint16),
+                        np.zeros((bi * 32 * CAND_FEAT_COLS_V73,), dtype=np.uint16),
+                    )
+                opp_w_dev = jax.device_put(opp_w_raw, self.sharding)
+                self.jit_fn(self.params, *opp_w_dev).block_until_ready()
             # Note: epsilon760 warmup is performed on the first live prepared batch schema
             # because its exact bucket triple `(max_ev, max_tr, max_act)` is driven by C++.
         if ot == "mortal0308":
@@ -2475,16 +2562,37 @@ def create_ext_eval_pool(cfg: ExtEvalConfig, *, is_cpu: bool = False) -> ExtEval
         "num_threads": req_threads,
         "opp_type": str(cfg.opp_type),
     }
+    wv_kw: dict[str, Any] = {
+        "hero_wire_version": int(cfg.cand_wire_version),
+        "opp_wire_version": int(cfg.opp_wire_version),
+    }
+    need_v73 = (
+        int(cfg.cand_wire_version) >= WIRE_VERSION_V73
+        or int(cfg.opp_wire_version) >= WIRE_VERSION_V73
+    )
     if opp_norm == "mortal0308":
         try:
-            return pool_cls(**base_kw, packed_mortal=True)
+            return pool_cls(**base_kw, **wv_kw, packed_mortal=True)
         except TypeError:
-            pass
+            if not need_v73:
+                try:
+                    return pool_cls(**base_kw, packed_mortal=True)
+                except TypeError:
+                    pass
     if opp_norm == "epsilon760":
         try:
-            return pool_cls(**base_kw, epsilon_rel_attr=True)
+            return pool_cls(**base_kw, **wv_kw, epsilon_rel_attr=True)
         except TypeError:
-            pass
+            if not need_v73:
+                try:
+                    return pool_cls(**base_kw, epsilon_rel_attr=True)
+                except TypeError:
+                    pass
+    try:
+        return pool_cls(**base_kw, **wv_kw)
+    except TypeError:
+        if need_v73:
+            raise
     return pool_cls(**base_kw)
 
 
@@ -2515,10 +2623,15 @@ def evaluate_ext_tpu(
     eff_backend: KernelBackend = "xla" if is_cpu else cfg.kernel_backend
     _, rkops = make_kernel_ops(eff_backend)
 
-    # 1. Load Hero v7.2 Actor EMA (slim 34-leaf EvalInferParams + 6L stacked rollout weights)
+    # 1. Load Hero v7.2/v7.3 Actor EMA (slim EvalInferParams + 6L stacked rollout weights)
     if hero_params_override is not None:
-        hero_cfg = V72ModelConfig.from_preset(cfg.cand_arch)
-        hero_d = jax.device_put(hero_params_override, sh)
+        hero_cfg = V72ModelConfig.from_preset(cfg.cand_arch, wire_version=cfg.cand_wire_version)
+        hero_src = (
+            ensure_v73_wire_params(hero_params_override, hero_cfg)
+            if hero_cfg.is_v73_wire
+            else hero_params_override
+        )
+        hero_d = jax.device_put(hero_src, sh)
         mega = rkops.get("rollout_mega_6l")
         use_mega = (
             mega is not None
@@ -2531,7 +2644,13 @@ def evaluate_ext_tpu(
         stacked = jax.jit(lambda p: mega.pack_weights(p, hero_cfg))(hero_d) if use_mega else None
         hero_inf = jax.jit(lambda p, sw: pack_eval_infer_params(p, hero_cfg, sw))(hero_d, stacked)
     else:
-        hero_cfg, hero_inf = _load_v72_infer_params(cfg.cand_ckpt, cfg.cand_arch, rkops, dev)
+        hero_cfg, hero_inf = _load_v72_infer_params(
+            cfg.cand_ckpt,
+            cfg.cand_arch,
+            rkops,
+            dev,
+            wire_version=cfg.cand_wire_version,
+        )
     replay_enabled = bool(str(cfg.dump_replays_out).strip()) and int(cfg.dump_replays_games) > 0
     hero_jit: Callable[..., Any] = (
         _make_v72_greedy_with_logits_jit(hero_cfg, rkops)
@@ -2551,6 +2670,7 @@ def evaluate_ext_tpu(
             rkops,
             dev,
             use_pallas=(eff_backend != "xla"),
+            opp_wire_version=cfg.opp_wire_version,
         )
     )
 
@@ -2602,30 +2722,59 @@ def evaluate_ext_tpu(
     if isinstance(opp_adapter, _OpponentAdapter):
         opp_adapter.use_packed_mortal = use_packed_mortal
 
-    eval_pool.reset_ext_eval(
-        seed=int(cfg.seed),
-        total_games=int(cfg.games),
-        bidirectional=bool(cfg.bidirectional),
-        indep_dir_seeds=bool(cfg.indep_dir_seeds),
-        use_aivat=bool(cfg.use_aivat),
-        opp_type=opp_type,
+    reset_need_v73 = (
+        int(cfg.cand_wire_version) >= WIRE_VERSION_V73
+        or int(cfg.opp_wire_version) >= WIRE_VERSION_V73
     )
+    if reset_need_v73:
+        try:
+            eval_pool.reset_ext_eval(
+                seed=int(cfg.seed),
+                total_games=int(cfg.games),
+                bidirectional=bool(cfg.bidirectional),
+                indep_dir_seeds=bool(cfg.indep_dir_seeds),
+                use_aivat=bool(cfg.use_aivat),
+                opp_type=opp_type,
+                hero_wire_version=int(cfg.cand_wire_version),
+                opp_wire_version=int(cfg.opp_wire_version),
+            )
+        except TypeError:
+            eval_pool.reset_ext_eval(
+                seed=int(cfg.seed),
+                total_games=int(cfg.games),
+                bidirectional=bool(cfg.bidirectional),
+                indep_dir_seeds=bool(cfg.indep_dir_seeds),
+                use_aivat=bool(cfg.use_aivat),
+                opp_type=opp_type,
+            )
+    else:
+        eval_pool.reset_ext_eval(
+            seed=int(cfg.seed),
+            total_games=int(cfg.games),
+            bidirectional=bool(cfg.bidirectional),
+            indep_dir_seeds=bool(cfg.indep_dir_seeds),
+            use_aivat=bool(cfg.use_aivat),
+            opp_type=opp_type,
+        )
 
     # 4. Warm up all static buckets BEFORE starting the eval wall clock (ZERO mid-eval compiles!)
     if (not is_cpu) or cfg.warmup_on_cpu:
         for b in buckets:
             bi = int(b)
-            tok_d, ev_d, el_d, desc_d, lc_d = jax.device_put(
-                (
-                    np.zeros((bi * 39 * 128,), dtype=np.uint16),
-                    np.zeros((bi, 72), dtype=np.uint32),
-                    np.zeros((bi,), dtype=np.int32),
-                    np.full((bi, 32, 16), -1, dtype=np.int8),
-                    np.ones((bi,), dtype=np.int32),
-                ),
-                sh,
+            hero_w_raw: tuple[np.ndarray, ...] = (
+                np.zeros((bi * 39 * 128,), dtype=np.uint16),
+                np.zeros((bi, hero_cfg.max_events), dtype=np.uint32),
+                np.zeros((bi,), dtype=np.int32),
+                np.full((bi, 32, 16), -1, dtype=np.int8),
+                np.ones((bi,), dtype=np.int32),
             )
-            jax.block_until_ready(hero_jit(hero_inf, tok_d, ev_d, el_d, desc_d, lc_d))
+            if hero_cfg.is_v73_wire:
+                hero_w_raw = hero_w_raw + (
+                    np.zeros((bi * 39 * TOK_EXT_COLS_V73,), dtype=np.uint16),
+                    np.zeros((bi * 32 * CAND_FEAT_COLS_V73,), dtype=np.uint16),
+                )
+            hero_w_dev = jax.device_put(hero_w_raw, sh)
+            jax.block_until_ready(hero_jit(hero_inf, *hero_w_dev))
         opp_adapter.warmup_buckets(buckets, p2_buckets)
 
     has_async_opp_stage = hasattr(opp_adapter, "stage_to_device") and hasattr(
@@ -2639,13 +2788,18 @@ def evaluate_ext_tpu(
     def _stage_hero_only(prep: dict[str, Any]) -> tuple[jax.Array, ...] | None:
         if int(prep.get("n_hero", 0)) <= 0:
             return None
-        hero_host = (
+        hero_host: tuple[np.ndarray, ...] = (
             _copy_if_cpu(prep["hero_tok_pad128_u16"], flatten=True),
             _copy_if_cpu(prep["hero_events_u32"]),
             _copy_if_cpu(prep["hero_event_lens"]),
             _copy_if_cpu(prep["hero_desc_bk"]),
             _copy_if_cpu(prep["hero_legal_counts"]),
         )
+        if hero_cfg.is_v73_wire and ("hero_tok_ext_u16" in prep) and ("hero_cand_feat_u16" in prep):
+            hero_host = hero_host + (
+                _copy_if_cpu(prep["hero_tok_ext_u16"], flatten=True),
+                _copy_if_cpu(prep["hero_cand_feat_u16"], flatten=True),
+            )
         return jax.device_put(hero_host, sh)
 
     def _stage_prep(

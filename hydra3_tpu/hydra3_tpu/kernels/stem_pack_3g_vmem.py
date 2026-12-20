@@ -1,8 +1,9 @@
-"""Kernel 1A (Wave-8.5C SOL): Fused VMEM Stem + Event-GRU Add + RMSNorm + 3-Game SB Pack.
+"""Kernel 1A (Wave-8.5C / S4 v7.3 SOL): Fused VMEM Split-Stem + Event-GRU Add + RMSNorm + 3-Game SB Pack.
 
-Reads `tok_pub_bf16 [B, 39, 128]` (or legacy `[B, 39, 112]`), optional `priv_extra_bf16 [B, 39, 16]`, and optional
-`eg_proj_40 [B_pad, 40, W]` (or `[B, 39, W]`) directly from HBM into VMEM without any outer
-HBM slice/pad/concat copies, executes the exact Hydra3 v7.2 Stem GEMM (Pure-NT BF16 MXU at
+Reads `tok_pub_bf16 [B, 39, 128]` (or legacy `[B, 39, 112]`), optional `priv_extra_bf16 [B, 39, 16]`,
+optional `tokens_ext_bf16 [B, 39, 16]` (Stage S4 v7.3 zero-init split-stem `stem.w_ext [W, 16]`), and
+optional `eg_proj_40 [B_pad, 40, W]` (or `[B, 39, W]`) directly from HBM into VMEM without any outer
+HBM slice/pad/concat copies, executes the exact Hydra3 Stem GEMM (Pure-NT BF16 MXU at
 full `m_tile = 512` for `B >= 12`), adds `stem.pos_emb` + `eg_proj`, applies BF16 RMSNorm,
 and emits 3-game packed `r0_sb [n_sb, 128, W]` BF16 (`117` real rows + `11` zero rows per
 superblock, padded to `align_sb`) directly for zero-copy ingestion by `backbone_vert_train`
@@ -15,11 +16,12 @@ Custom VJP Backward (`hydra_stem_pack_3g_bwd`):
 - Computes exact FP32 RMSNorm backward + `d_pos_emb` + `d_gamma` (in `(64, 128)` VREG-safe
   chunks, peak <= 22 VREGs, zero spills) + `d_eg_proj_40 [B_pad, 40, W]` with row 39 zeroed
   directly inside VMEM (eliminating `pad.32.dout_ref.13` / `40<->39` slice copies).
-- Computes `d_w_stem` (`d_w_pub`, plus `d_w_priv` for Split-Stem PrivQ) strictly via pure
-  BF16 x BF16 -> FP32 MXU matmuls (zero mixed F32 x BF16 6-pass emulated matmuls) and flushes
-  all FP32 weight gradients via overlapped `make_async_copy` DMAs (`SemaphoreType.DMA((N,))`).
-- Explicit VMEM budget < 4.5 MiB inside `vmem_limit_mib=92`, `0` `scf.for`, `0` `late_unroll`,
-  `0` `transpose_lhs_hint = true`.
+- Computes `d_w_stem` (`d_w_pub`, plus `d_w_priv` for PrivQ and `d_w_ext` for v7.3 Split-Stem)
+  strictly via pure BF16 x BF16 -> FP32 MXU matmuls (zero mixed F32 x BF16 6-pass emulated
+  matmuls) and flushes all FP32 weight gradients via overlapped `make_async_copy` DMAs
+  (`SemaphoreType.DMA((N,))`).
+- Explicit VMEM budget <= 5.184 MiB logical / 6.258 MiB physical inside `vmem_limit_mib=92`,
+  `0` `scf.for`, `0` `late_unroll`, `0` `transpose_lhs_hint = true`.
 """
 
 from __future__ import annotations
@@ -63,6 +65,8 @@ def _pack_tokens_to_sb(
     tok_sb,
     priv_r,
     priv_sb,
+    ext_r,
+    ext_sb,
     pid,
     *,
     sb_per_tile: int,
@@ -71,16 +75,20 @@ def _pack_tokens_to_sb(
     K_tok: int,
     k_pub: int,
     k_priv: int,
+    k_ext: int,
     has_priv: bool,
+    has_ext: bool,
     need_b_mask: bool,
 ) -> None:
-    """Pack `bg = 3 * sb_per_tile` games `[bg, 39, K]` into `[m_tile, K]` VMEM superblocks."""
+    """Pack `bg = 3 * sb_per_tile` games `[bg, 39, K]` (+ optional priv/ext splits) into `[m_tile, K]` SBs."""
     mask_k_pad = K_tok > k_pub
     k_mask = (jnp.arange(K_tok, dtype=jnp.int32)[None, :] < k_pub) if mask_k_pad else None
     z_tok_g = jnp.zeros((SEQ_LEN, K_tok), dtype=jnp.bfloat16)
     z11_tok = jnp.zeros((11, K_tok), dtype=jnp.bfloat16)
     z_priv_g = jnp.zeros((SEQ_LEN, k_priv), dtype=jnp.bfloat16) if has_priv else None
     z11_priv = jnp.zeros((11, k_priv), dtype=jnp.bfloat16) if has_priv else None
+    z_ext_g = jnp.zeros((SEQ_LEN, k_ext), dtype=jnp.bfloat16) if has_ext else None
+    z11_ext = jnp.zeros((11, k_ext), dtype=jnp.bfloat16) if has_ext else None
 
     for sb in range(sb_per_tile):
         g0 = sb * 3
@@ -108,6 +116,17 @@ def _pack_tokens_to_sb(
             parts_p.append(z11_priv)
             priv_sb[s0 : s0 + 128, :] = jnp.concatenate(parts_p, axis=0)
 
+        if has_ext:
+            parts_e = []
+            for go in range(3):
+                gi = g0 + go
+                eg = ext_r[gi, :, :]
+                if need_b_mask:
+                    eg = jnp.where((pid * bg + gi) < B, eg, z_ext_g)
+                parts_e.append(eg)
+            parts_e.append(z11_ext)
+            ext_sb[s0 : s0 + 128, :] = jnp.concatenate(parts_e, axis=0)
+
 
 def _load_eg_sb_chunk(
     eg_r, g0: int, c0: int, pid, *, bg: int, B: int, S_eg: int, need_b_mask: bool
@@ -130,9 +149,11 @@ def _load_eg_sb_chunk(
 def _stem_pack_3g_fwd_pallas(
     tok_bf16: jax.Array,  # [B, 39, K_tok] bf16
     priv_bf16: jax.Array | None,  # [B, 39, k_priv] bf16 or None
+    ext_bf16: jax.Array | None,  # [B, 39, k_ext] bf16 or None
     eg_in: jax.Array | None,  # [B_eg_eff, S_eg, W] bf16 or None
     w_pub_t: jax.Array,  # [K_tok, W] bf16
     w_priv_t: jax.Array | None,  # [k_priv, W] bf16 or None
+    w_ext_t: jax.Array | None,  # [k_ext, W] bf16 or None
     pos_sb: jax.Array,  # [128, W] bf16
     gam_8: jax.Array,  # [8, W] bf16
     *,
@@ -143,13 +164,15 @@ def _stem_pack_3g_fwd_pallas(
     K_tok: int,
     k_pub: int,
     k_priv: int,
+    k_ext: int,
     S_eg: int,
     eps: float,
     interpret: bool = False,
     lp_scheduler: bool | None = None,
 ) -> jax.Array:
-    """Forward Pallas kernel: `[B, 39, K] (+ priv + eg40) -> r0_sb [n_tiles, sb_per_tile, 128, W]` bf16."""
+    """Forward Pallas kernel: `[B, 39, K] (+ priv + ext + eg40) -> r0_sb [n_tiles, sb_per_tile, 128, W]` bf16."""
     has_priv = priv_bf16 is not None
+    has_ext = ext_bf16 is not None
     has_eg = eg_in is not None
     bg = sb_per_tile * 3
     m_tile = sb_per_tile * 128
@@ -168,6 +191,9 @@ def _stem_pack_3g_fwd_pallas(
         priv_r = refs[idx] if has_priv else None
         if has_priv:
             idx += 1
+        ext_r = refs[idx] if has_ext else None
+        if has_ext:
+            idx += 1
         eg_r = refs[idx] if has_eg else None
         if has_eg:
             idx += 1
@@ -175,6 +201,9 @@ def _stem_pack_3g_fwd_pallas(
         idx += 1
         wpr_t_r = refs[idx] if has_priv else None
         if has_priv:
+            idx += 1
+        wext_t_r = refs[idx] if has_ext else None
+        if has_ext:
             idx += 1
         pos_r = refs[idx]
         idx += 1
@@ -187,17 +216,22 @@ def _stem_pack_3g_fwd_pallas(
         priv_sb = refs[idx] if has_priv else None
         if has_priv:
             idx += 1
+        ext_sb = refs[idx] if has_ext else None
+        if has_ext:
+            idx += 1
         pre_buf = refs[idx]
 
         pid = pl.program_id(0)
 
         def _run_valid_tile() -> None:
-            # 1. Pack 3-game SBs into VMEM [m_tile, K_tok] (+ [m_tile, k_priv])
+            # 1. Pack 3-game SBs into VMEM [m_tile, K_tok] (+ optional priv/ext splits)
             _pack_tokens_to_sb(
                 tok_r,
                 tok_sb,
                 priv_r,
                 priv_sb,
+                ext_r,
+                ext_sb,
                 pid,
                 sb_per_tile=sb_per_tile,
                 bg=bg,
@@ -205,11 +239,13 @@ def _stem_pack_3g_fwd_pallas(
                 K_tok=K_tok,
                 k_pub=k_pub,
                 k_priv=k_priv,
+                k_ext=k_ext,
                 has_priv=has_priv,
+                has_ext=has_ext,
                 need_b_mask=need_b_mask,
             )
 
-            # 2. Full m_tile Pure-NT BF16 MXU Stem GEMM (matches model.py:396-403 bit-exact!)
+            # 2. Full m_tile Pure-NT BF16 MXU Stem GEMM (matches model.py bit-exact!)
             sp_f32 = lax.dot_general(
                 tok_sb[...],
                 wp_t_r[...],
@@ -220,6 +256,13 @@ def _stem_pack_3g_fwd_pallas(
                 sp_f32 = sp_f32 + lax.dot_general(
                     priv_sb[...],
                     wpr_t_r[...],
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+            if has_ext:
+                sp_f32 = sp_f32 + lax.dot_general(
+                    ext_sb[...],
+                    wext_t_r[...],
                     (((1,), (0,)), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
@@ -296,6 +339,9 @@ def _stem_pack_3g_fwd_pallas(
     if has_priv:
         in_specs.append(pl.BlockSpec((bg, SEQ_LEN, k_priv), b_idx_map))
         in_args.append(priv_bf16)
+    if has_ext:
+        in_specs.append(pl.BlockSpec((bg, SEQ_LEN, k_ext), b_idx_map))
+        in_args.append(ext_bf16)
     if has_eg:
         in_specs.append(pl.BlockSpec((bg, S_eg, W), b_idx_map))
         in_args.append(eg_in)
@@ -304,6 +350,9 @@ def _stem_pack_3g_fwd_pallas(
     if has_priv:
         in_specs.append(pl.BlockSpec((k_priv, W), lambda i: (0, 0)))
         in_args.append(w_priv_t)
+    if has_ext:
+        in_specs.append(pl.BlockSpec((k_ext, W), lambda i: (0, 0)))
+        in_args.append(w_ext_t)
     in_specs.append(pl.BlockSpec((128, W), lambda i: (0, 0)))
     in_args.append(pos_sb)
     in_specs.append(pl.BlockSpec((8, W), lambda i: (0, 0)))
@@ -312,6 +361,8 @@ def _stem_pack_3g_fwd_pallas(
     scratch_shapes: list[Any] = [pltpu.VMEM((m_tile, K_tok), jnp.bfloat16)]
     if has_priv:
         scratch_shapes.append(pltpu.VMEM((m_tile, k_priv), jnp.bfloat16))
+    if has_ext:
+        scratch_shapes.append(pltpu.VMEM((m_tile, k_ext), jnp.bfloat16))
     scratch_shapes.append(pltpu.VMEM((m_tile, W), jnp.bfloat16))
 
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
@@ -338,10 +389,12 @@ def _stem_pack_3g_fwd_pallas(
 def _stem_pack_3g_bwd_pallas(
     tok_bf16: jax.Array,  # [B, 39, K_tok] bf16
     priv_bf16: jax.Array | None,  # [B, 39, k_priv] bf16 or None
+    ext_bf16: jax.Array | None,  # [B, 39, k_ext] bf16 or None
     eg_in: jax.Array | None,  # [B_eg_eff, S_eg, W] bf16 or None
     d_r0_tiled: jax.Array,  # [n_tiles, sb_per_tile, 128, W] bf16
     w_pub_t: jax.Array,  # [K_tok, W] bf16
     w_priv_t: jax.Array | None,  # [k_priv, W] bf16 or None
+    w_ext_t: jax.Array | None,  # [k_ext, W] bf16 or None
     pos_sb: jax.Array,  # [128, W] bf16
     gam_8: jax.Array,  # [8, W] bf16
     *,
@@ -353,13 +406,15 @@ def _stem_pack_3g_bwd_pallas(
     K_tok: int,
     k_pub: int,
     k_priv: int,
+    k_ext: int,
     S_eg: int,
     eps: float,
     interpret: bool = False,
     lp_scheduler: bool | None = None,
 ):
-    """Backward Pallas kernel: pure BF16 MXU dW_stem + FP32 d_pos/d_gamma + fused zero-row-39 d_eg_40."""
+    """Backward Pallas kernel: pure BF16 MXU dW_stem (+ dW_priv + dW_ext) + FP32 d_pos/d_gamma + d_eg_40."""
     has_priv = priv_bf16 is not None
+    has_ext = ext_bf16 is not None
     has_eg = eg_in is not None
     bg = sb_per_tile * 3
     m_tile = sb_per_tile * 128
@@ -369,7 +424,7 @@ def _stem_pack_3g_bwd_pallas(
     need_b_mask = (B % bg) != 0
     eg_divisible = (not has_eg) or (B_eg_eff >= n_valid_tiles * bg)
     disable_bc = (not need_b_mask) and eg_divisible
-    n_dw_outs = 4 if has_priv else 3  # dw_pub, [dw_priv], dpos_sb, dgam_8
+    n_dw_outs = 3 + int(has_priv) + int(has_ext)  # dw_pub, [dw_priv], [dw_ext], dpos_sb, dgam_8
 
     def _bwd_kernel(*refs):
         idx = 0
@@ -377,6 +432,9 @@ def _stem_pack_3g_bwd_pallas(
         idx += 1
         priv_r = refs[idx] if has_priv else None
         if has_priv:
+            idx += 1
+        ext_r = refs[idx] if has_ext else None
+        if has_ext:
             idx += 1
         eg_r = refs[idx] if has_eg else None
         if has_eg:
@@ -387,6 +445,9 @@ def _stem_pack_3g_bwd_pallas(
         idx += 1
         wpr_t_r = refs[idx] if has_priv else None
         if has_priv:
+            idx += 1
+        wext_t_r = refs[idx] if has_ext else None
+        if has_ext:
             idx += 1
         pos_r = refs[idx]
         idx += 1
@@ -401,6 +462,9 @@ def _stem_pack_3g_bwd_pallas(
         dw_priv_out = refs[idx] if has_priv else None
         if has_priv:
             idx += 1
+        dw_ext_out = refs[idx] if has_ext else None
+        if has_ext:
+            idx += 1
         dpos_sb_out = refs[idx]
         idx += 1
         dgam_8_out = refs[idx]
@@ -411,6 +475,9 @@ def _stem_pack_3g_bwd_pallas(
         dw_priv_acc = refs[idx] if has_priv else None
         if has_priv:
             idx += 1
+        dw_ext_acc = refs[idx] if has_ext else None
+        if has_ext:
+            idx += 1
         dpos_sb_acc = refs[idx]
         idx += 1
         dgam_8_acc = refs[idx]
@@ -419,6 +486,9 @@ def _stem_pack_3g_bwd_pallas(
         idx += 1
         priv_sb = refs[idx] if has_priv else None
         if has_priv:
+            idx += 1
+        ext_sb = refs[idx] if has_ext else None
+        if has_ext:
             idx += 1
         pre_buf = refs[idx]
         idx += 1
@@ -433,15 +503,19 @@ def _stem_pack_3g_bwd_pallas(
             dw_pub_acc[...] = jnp.zeros((W, K_tok), dtype=jnp.float32)
             if has_priv:
                 dw_priv_acc[...] = jnp.zeros((W, k_priv), dtype=jnp.float32)
+            if has_ext:
+                dw_ext_acc[...] = jnp.zeros((W, k_ext), dtype=jnp.float32)
             dpos_sb_acc[...] = jnp.zeros((128, W), dtype=jnp.float32)
             dgam_8_acc[...] = jnp.zeros((8, W), dtype=jnp.float32)
 
-        # 1. Pack 3-game SBs into VMEM [m_tile, K_tok] (+ [m_tile, k_priv])
+        # 1. Pack 3-game SBs into VMEM [m_tile, K_tok] (+ optional priv/ext splits)
         _pack_tokens_to_sb(
             tok_r,
             tok_sb,
             priv_r,
             priv_sb,
+            ext_r,
+            ext_sb,
             pid,
             sb_per_tile=sb_per_tile,
             bg=bg,
@@ -449,11 +523,13 @@ def _stem_pack_3g_bwd_pallas(
             K_tok=K_tok,
             k_pub=k_pub,
             k_priv=k_priv,
+            k_ext=k_ext,
             has_priv=has_priv,
+            has_ext=has_ext,
             need_b_mask=need_b_mask,
         )
 
-        # 2. Remat stem_spatial in ONE full-m_tile Pure-NT BF16 MXU GEMM (+ priv split)
+        # 2. Remat stem_spatial in ONE full-m_tile Pure-NT BF16 MXU GEMM (+ priv/ext splits)
         sp_f32 = lax.dot_general(
             tok_sb[...], wp_t_r[...], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
         )
@@ -461,6 +537,13 @@ def _stem_pack_3g_bwd_pallas(
             sp_f32 = sp_f32 + lax.dot_general(
                 priv_sb[...],
                 wpr_t_r[...],
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+        if has_ext:
+            sp_f32 = sp_f32 + lax.dot_general(
+                ext_sb[...],
+                wext_t_r[...],
                 (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )
@@ -563,12 +646,21 @@ def _stem_pack_3g_bwd_pallas(
                 (((0,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
             )
+        if has_ext:
+            dw_ext_acc[...] = dw_ext_acc[...] + lax.dot_general(
+                dpre_buf[...],
+                ext_sb[...],
+                (((0,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
 
         @pl.when(pid == n_valid_tiles - 1)
         def _flush():
             pairs = [(dw_pub_acc, dw_pub_out)]
             if has_priv:
                 pairs.append((dw_priv_acc, dw_priv_out))
+            if has_ext:
+                pairs.append((dw_ext_acc, dw_ext_out))
             pairs.append((dpos_sb_acc, dpos_sb_out))
             pairs.append((dgam_8_acc, dgam_8_out))
             copies = [
@@ -585,6 +677,9 @@ def _stem_pack_3g_bwd_pallas(
     if has_priv:
         in_specs.append(pl.BlockSpec((bg, SEQ_LEN, k_priv), lambda i: (i, 0, 0)))
         in_args.append(priv_bf16)
+    if has_ext:
+        in_specs.append(pl.BlockSpec((bg, SEQ_LEN, k_ext), lambda i: (i, 0, 0)))
+        in_args.append(ext_bf16)
     if has_eg:
         in_specs.append(pl.BlockSpec((bg, S_eg, W), lambda i: (i, 0, 0)))
         in_args.append(eg_in)
@@ -595,6 +690,9 @@ def _stem_pack_3g_bwd_pallas(
     if has_priv:
         in_specs.append(pl.BlockSpec((k_priv, W), lambda i: (0, 0)))
         in_args.append(w_priv_t)
+    if has_ext:
+        in_specs.append(pl.BlockSpec((k_ext, W), lambda i: (0, 0)))
+        in_args.append(w_ext_t)
     in_specs.append(pl.BlockSpec((128, W), lambda i: (0, 0)))
     in_args.append(pos_sb)
     in_specs.append(pl.BlockSpec((8, W), lambda i: (0, 0)))
@@ -610,6 +708,9 @@ def _stem_pack_3g_bwd_pallas(
     if has_priv:
         out_shapes.append(jax.ShapeDtypeStruct((W, k_priv), jnp.float32))
         out_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
+    if has_ext:
+        out_shapes.append(jax.ShapeDtypeStruct((W, k_ext), jnp.float32))
+        out_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
     out_shapes.append(jax.ShapeDtypeStruct((128, W), jnp.float32))
     out_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
     out_shapes.append(jax.ShapeDtypeStruct((8, W), jnp.float32))
@@ -618,6 +719,8 @@ def _stem_pack_3g_bwd_pallas(
     scratch_shapes: list[Any] = [pltpu.VMEM((W, K_tok), jnp.float32)]
     if has_priv:
         scratch_shapes.append(pltpu.VMEM((W, k_priv), jnp.float32))
+    if has_ext:
+        scratch_shapes.append(pltpu.VMEM((W, k_ext), jnp.float32))
     scratch_shapes.extend(
         [
             pltpu.VMEM((128, W), jnp.float32),
@@ -627,6 +730,8 @@ def _stem_pack_3g_bwd_pallas(
     )
     if has_priv:
         scratch_shapes.append(pltpu.VMEM((m_tile, k_priv), jnp.bfloat16))
+    if has_ext:
+        scratch_shapes.append(pltpu.VMEM((m_tile, k_ext), jnp.bfloat16))
     scratch_shapes.extend(
         [
             pltpu.VMEM((m_tile, W), jnp.bfloat16),
@@ -658,49 +763,56 @@ def _stem_pack_3g_bwd_pallas(
 
 def _prep_stem_weights_and_tables(
     stem_w: jax.Array,
+    w_ext: jax.Array | None,
     pos_emb: jax.Array,
     gamma: jax.Array,
     *,
     K_tok: int,
     k_pub: int,
     has_priv: bool,
-) -> tuple[jax.Array, jax.Array | None, jax.Array, jax.Array]:
-    """Prepare tiny VMEM-ready stem weights/pos/gamma tables ONCE per call (<= 200 KiB total)."""
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array, jax.Array]:
+    """Prepare tiny VMEM-ready stem weights/pos/gamma tables ONCE per call (<= 220 KiB total)."""
     W = stem_w.shape[0]
     w_pub_t = jnp.swapaxes(stem_w[:, :k_pub].astype(jnp.bfloat16), 0, 1)  # [k_pub, W]
     if K_tok > k_pub:
         w_pub_t = jnp.pad(w_pub_t, ((0, K_tok - k_pub), (0, 0)), constant_values=jnp.bfloat16(0.0))
     w_priv_t = jnp.swapaxes(stem_w[:, k_pub:].astype(jnp.bfloat16), 0, 1) if has_priv else None
+    w_ext_t = jnp.swapaxes(w_ext.astype(jnp.bfloat16), 0, 1) if w_ext is not None else None
     pos_bf = pos_emb.astype(jnp.bfloat16)  # [39, W]
     pos_sb = jnp.concatenate(
         [pos_bf, pos_bf, pos_bf, jnp.zeros((11, W), dtype=jnp.bfloat16)], axis=0
     )  # [128, W] bf16
     gam_8 = jnp.broadcast_to(gamma.astype(jnp.bfloat16)[None, :], (8, W))  # [8, W] bf16
-    return w_pub_t, w_priv_t, pos_sb, gam_8
+    return w_pub_t, w_priv_t, w_ext_t, pos_sb, gam_8
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(6, 7, 8, 9, 10, 11, 12, 13))
+@partial(jax.custom_vjp, nondiff_argnums=(8, 9, 10, 11, 12, 13, 14, 15, 16))
 def _stem_pack_3g_op(
     stem_w: jax.Array,
     pos_emb: jax.Array,
     gamma: jax.Array,
     eg_proj_40: jax.Array | None,
+    w_ext: jax.Array | None,
     tok_u16: jax.Array,
     priv_u16: jax.Array | None,
+    ext_u16: jax.Array | None,
     n_sb: int,
     sb_per_tile: int,
     W: int,
     k_pub: int,
     k_priv: int,
+    k_ext: int,
     eps: float,
     interpret: bool,
     lp_scheduler: bool | None,
 ) -> jax.Array:
     B, _, K_tok = tok_u16.shape
     has_priv = priv_u16 is not None
+    has_ext = (ext_u16 is not None) and (w_ext is not None)
     has_eg = eg_proj_40 is not None
     tok_bf16 = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
     priv_bf16 = lax.bitcast_convert_type(priv_u16, jnp.bfloat16) if has_priv else None
+    ext_bf16 = lax.bitcast_convert_type(ext_u16, jnp.bfloat16) if has_ext else None
     bg = sb_per_tile * 3
     b_valid_pad = ((B + bg - 1) // bg) * bg
     if has_eg:
@@ -711,15 +823,23 @@ def _stem_pack_3g_op(
         S_eg = 0
         eg_in = None
 
-    w_pub_t, w_priv_t, pos_sb, gam_8 = _prep_stem_weights_and_tables(
-        stem_w, pos_emb, gamma, K_tok=K_tok, k_pub=k_pub, has_priv=has_priv
+    w_pub_t, w_priv_t, w_ext_t, pos_sb, gam_8 = _prep_stem_weights_and_tables(
+        stem_w,
+        w_ext if has_ext else None,
+        pos_emb,
+        gamma,
+        K_tok=K_tok,
+        k_pub=k_pub,
+        has_priv=has_priv,
     )
     r0_tiled = _stem_pack_3g_fwd_pallas(
         tok_bf16,
         priv_bf16,
+        ext_bf16,
         eg_in,
         w_pub_t,
         w_priv_t,
+        w_ext_t,
         pos_sb,
         gam_8,
         B=B,
@@ -729,6 +849,7 @@ def _stem_pack_3g_op(
         K_tok=K_tok,
         k_pub=k_pub,
         k_priv=k_priv,
+        k_ext=k_ext,
         S_eg=S_eg,
         eps=eps,
         interpret=interpret,
@@ -742,22 +863,27 @@ def _stem_pack_3g_fwd(
     pos_emb,
     gamma,
     eg_proj_40,
+    w_ext,
     tok_u16,
     priv_u16,
+    ext_u16,
     n_sb,
     sb_per_tile,
     W,
     k_pub,
     k_priv,
+    k_ext,
     eps,
     interpret,
     lp_scheduler,
 ):
     B, _, K_tok = tok_u16.shape
     has_priv = priv_u16 is not None
+    has_ext = (ext_u16 is not None) and (w_ext is not None)
     has_eg = eg_proj_40 is not None
     tok_bf16 = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
     priv_bf16 = lax.bitcast_convert_type(priv_u16, jnp.bfloat16) if has_priv else None
+    ext_bf16 = lax.bitcast_convert_type(ext_u16, jnp.bfloat16) if has_ext else None
     bg = sb_per_tile * 3
     b_valid_pad = ((B + bg - 1) // bg) * bg
     if has_eg:
@@ -771,15 +897,23 @@ def _stem_pack_3g_fwd(
         eg_in = None
         dt_eg = None
 
-    w_pub_t, w_priv_t, pos_sb, gam_8 = _prep_stem_weights_and_tables(
-        stem_w, pos_emb, gamma, K_tok=K_tok, k_pub=k_pub, has_priv=has_priv
+    w_pub_t, w_priv_t, w_ext_t, pos_sb, gam_8 = _prep_stem_weights_and_tables(
+        stem_w,
+        w_ext if has_ext else None,
+        pos_emb,
+        gamma,
+        K_tok=K_tok,
+        k_pub=k_pub,
+        has_priv=has_priv,
     )
     r0_tiled = _stem_pack_3g_fwd_pallas(
         tok_bf16,
         priv_bf16,
+        ext_bf16,
         eg_in,
         w_pub_t,
         w_priv_t,
+        w_ext_t,
         pos_sb,
         gam_8,
         B=B,
@@ -789,6 +923,7 @@ def _stem_pack_3g_fwd(
         K_tok=K_tok,
         k_pub=k_pub,
         k_priv=k_priv,
+        k_ext=k_ext,
         S_eg=S_eg,
         eps=eps,
         interpret=interpret,
@@ -797,18 +932,22 @@ def _stem_pack_3g_fwd(
     dt_w = jnp.empty((0,), dtype=stem_w.dtype)
     dt_pos = jnp.empty((0,), dtype=pos_emb.dtype)
     dt_gam = jnp.empty((0,), dtype=gamma.dtype)
+    dt_wext = jnp.empty((0,), dtype=w_ext.dtype) if has_ext else None
     res = (
         tok_u16,
         priv_u16,
+        ext_u16 if has_ext else None,
         eg_in,
         w_pub_t,
         w_priv_t,
+        w_ext_t,
         pos_sb,
         gam_8,
         dt_w,
         dt_pos,
         dt_gam,
         dt_eg,
+        dt_wext,
         B_eg_orig,
         S_eg,
     )
@@ -816,41 +955,48 @@ def _stem_pack_3g_fwd(
 
 
 def _stem_pack_3g_bwd(
-    n_sb, sb_per_tile, W, k_pub, k_priv, eps, interpret, lp_scheduler, res, d_r0_sb
+    n_sb, sb_per_tile, W, k_pub, k_priv, k_ext, eps, interpret, lp_scheduler, res, d_r0_sb
 ):
     (
         tok_u16,
         priv_u16,
+        ext_u16,
         eg_in,
         w_pub_t,
         w_priv_t,
+        w_ext_t,
         pos_sb,
         gam_8,
         dt_w,
         dt_pos,
         dt_gam,
         dt_eg,
+        dt_wext,
         B_eg_orig,
         S_eg,
     ) = res
     B, _, K_tok = tok_u16.shape
     has_priv = priv_u16 is not None
+    has_ext = ext_u16 is not None
     has_eg = eg_in is not None
     n_tiles = n_sb // sb_per_tile
     B_eg_eff = eg_in.shape[0] if has_eg else 0
 
     tok_bf16 = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
     priv_bf16 = lax.bitcast_convert_type(priv_u16, jnp.bfloat16) if has_priv else None
+    ext_bf16 = lax.bitcast_convert_type(ext_u16, jnp.bfloat16) if has_ext else None
     d_r0_bf = d_r0_sb if d_r0_sb.dtype == jnp.bfloat16 else d_r0_sb.astype(jnp.bfloat16)
     d_r0_tiled = d_r0_bf.reshape(n_tiles, sb_per_tile, 128, W)
 
     outs = _stem_pack_3g_bwd_pallas(
         tok_bf16,
         priv_bf16,
+        ext_bf16,
         eg_in,
         d_r0_tiled,
         w_pub_t,
         w_priv_t,
+        w_ext_t,
         pos_sb,
         gam_8,
         B=B,
@@ -861,6 +1007,7 @@ def _stem_pack_3g_bwd(
         K_tok=K_tok,
         k_pub=k_pub,
         k_priv=k_priv,
+        k_ext=k_ext,
         S_eg=S_eg,
         eps=eps,
         interpret=interpret,
@@ -875,6 +1022,9 @@ def _stem_pack_3g_bwd(
     dw_priv_raw = outs[o_i] if has_priv else None
     if has_priv:
         o_i += 1
+    dw_ext_raw = outs[o_i] if has_ext else None
+    if has_ext:
+        o_i += 1
     dpos_sb = outs[o_i]
     o_i += 1
     dgam_8 = outs[o_i]
@@ -884,6 +1034,7 @@ def _stem_pack_3g_bwd(
         d_stem_w = jnp.concatenate([dw_pub, dw_priv_raw], axis=1).astype(dt_w.dtype)
     else:
         d_stem_w = dw_pub.astype(dt_w.dtype)
+    d_w_ext = dw_ext_raw.astype(dt_wext.dtype) if (has_ext and dt_wext is not None) else None
     d_pos_emb = (dpos_sb[0:39, :] + dpos_sb[39:78, :] + dpos_sb[78:117, :]).astype(dt_pos.dtype)
     d_gamma = jnp.sum(dgam_8, axis=0).astype(dt_gam.dtype)
 
@@ -898,7 +1049,7 @@ def _stem_pack_3g_bwd(
     else:
         d_eg_out = None
 
-    return (d_stem_w, d_pos_emb, d_gamma, d_eg_out, None, None)
+    return (d_stem_w, d_pos_emb, d_gamma, d_eg_out, d_w_ext, None, None, None)
 
 
 _stem_pack_3g_op.defvjp(_stem_pack_3g_fwd, _stem_pack_3g_bwd)
@@ -919,11 +1070,12 @@ def stem_pack_3g_vmem(
     eg_proj_40: jax.Array | None = None,  # [B_pad, 40, W] bf16 (or [B, 39, W] bf16)
     *,
     tokens_priv_extra_bf16: jax.Array | None = None,  # [B, 39, 16] bf16/u16 or None
+    tokens_ext_bf16: jax.Array | None = None,  # [B, 39, 16] bf16/u16 or None (v7.3 split-stem)
     align_sb: int | None = None,  # default: 8 if B >= 24 else (4 if B >= 12 else 2)
     interpret: bool = False,
     lp_scheduler: bool | None = None,
 ) -> tuple[jax.Array, int, int]:
-    """Fused VMEM Stem + Event-GRU Add + RMSNorm + 3-game SB Pack -> `(r0_sb [n_sb, 128, W], n_sb, B)`."""
+    """Fused VMEM Split-Stem + Event-GRU Add + RMSNorm + 3-game SB Pack -> `(r0_sb [n_sb, 128, W], n_sb, B)`."""
     B, S, K_tok = tokens_bf16.shape
     assert S == SEQ_LEN, f"Expected S={SEQ_LEN}, got {S}"
     W = cfg.width
@@ -944,6 +1096,17 @@ def stem_pack_3g_vmem(
         k_pub = stem_w.shape[1]
         assert K_tok >= k_pub, f"tokens_bf16 K={K_tok} < k_in={k_pub}"
         priv_u16 = None
+
+    if tokens_ext_bf16 is not None and ("stem.w_ext" in params):
+        assert tokens_ext_bf16.shape[0] == B and tokens_ext_bf16.shape[1] == SEQ_LEN
+        k_ext = tokens_ext_bf16.shape[2]
+        w_ext = params["stem.w_ext"]
+        assert w_ext.shape == (W, k_ext), f"stem.w_ext shape {w_ext.shape} != {(W, k_ext)}"
+        ext_u16 = _as_u16_tokens(tokens_ext_bf16)
+    else:
+        k_ext = 0
+        w_ext = None
+        ext_u16 = None
 
     if eg_proj_40 is not None:
         assert (
@@ -968,13 +1131,16 @@ def stem_pack_3g_vmem(
         pos_emb,
         gamma,
         eg_proj_40,
+        w_ext,
         tok_u16,
         priv_u16,
+        ext_u16,
         n_sb,
         sb_per_tile,
         W,
         k_pub,
         k_priv,
+        k_ext,
         float(cfg.rms_eps),
         bool(interpret),
         lp_scheduler,

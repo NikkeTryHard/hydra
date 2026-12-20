@@ -15,6 +15,17 @@ from typing import Any
 
 import numpy as np
 
+from .config import (
+    CAND_FEAT_COLS_V73,
+    MAX_EVENTS_V72,
+    MAX_EVENTS_V73,
+    PUBLIC_WIRE_WIDTH,
+    SEQ_LEN,
+    TOK_EXT_COLS_V73,
+    WIRE_VERSION_V72,
+    WIRE_VERSION_V73,
+)
+
 OPD_SHARD_KEYS: tuple[str, ...] = (
     "tok_pub_u16",
     "events_u32",
@@ -30,20 +41,45 @@ OPD_SHARD_KEYS: tuple[str, ...] = (
     "delta_jensen",
 )
 
-_SHARD_SPECS: dict[str, tuple[tuple[int, ...], np.dtype[Any]]] = {
-    "tok_pub_u16": ((39, 128), np.dtype(np.uint16)),
-    "events_u32": ((72,), np.dtype(np.uint32)),
-    "event_lens": ((), np.dtype(np.int32)),
-    "desc_bk": ((32, 16), np.dtype(np.int8)),
-    "legal_counts": ((), np.dtype(np.int32)),
-    "sigma_star": ((32,), np.dtype(np.float32)),
-    "q_completed": ((32,), np.dtype(np.float32)),
-    "old_logits": ((32,), np.dtype(np.float32)),
-    "override_mask": ((), np.dtype(np.bool_)),
-    "dq_gain": ((), np.dtype(np.float32)),
-    "gamma_purif": ((), np.dtype(np.float32)),
-    "delta_jensen": ((), np.dtype(np.float32)),
-}
+OPD_SHARD_V73_EXTRA_KEYS: tuple[str, ...] = (
+    "tok_ext_u16",
+    "cand_feat_u16",
+)
+OPD_SHARD_V73_KEYS: tuple[str, ...] = OPD_SHARD_KEYS + OPD_SHARD_V73_EXTRA_KEYS
+
+
+def opd_shard_specs(
+    wire_version: int = WIRE_VERSION_V72,
+) -> tuple[tuple[str, ...], dict[str, tuple[tuple[int, ...], np.dtype[Any]]]]:
+    """Return `(keys, specs)` for OPD `.npz` shards matching `wire_version` (`6` or `7`)."""
+    wv = int(wire_version)
+    if wv not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+        raise ValueError(f"Unsupported wire_version={wire_version!r}; expected 6 or 7")
+    max_ev = MAX_EVENTS_V73 if wv >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+    specs: dict[str, tuple[tuple[int, ...], np.dtype[Any]]] = {
+        "tok_pub_u16": ((SEQ_LEN, PUBLIC_WIRE_WIDTH), np.dtype(np.uint16)),
+        "events_u32": ((max_ev,), np.dtype(np.uint32)),
+        "event_lens": ((), np.dtype(np.int32)),
+        "desc_bk": ((32, 16), np.dtype(np.int8)),
+        "legal_counts": ((), np.dtype(np.int32)),
+        "sigma_star": ((32,), np.dtype(np.float32)),
+        "q_completed": ((32,), np.dtype(np.float32)),
+        "old_logits": ((32,), np.dtype(np.float32)),
+        "override_mask": ((), np.dtype(np.bool_)),
+        "dq_gain": ((), np.dtype(np.float32)),
+        "gamma_purif": ((), np.dtype(np.float32)),
+        "delta_jensen": ((), np.dtype(np.float32)),
+    }
+    if wv >= WIRE_VERSION_V73:
+        specs["tok_ext_u16"] = ((SEQ_LEN, TOK_EXT_COLS_V73), np.dtype(np.uint16))
+        specs["cand_feat_u16"] = ((32, CAND_FEAT_COLS_V73), np.dtype(np.uint16))
+        return OPD_SHARD_V73_KEYS, specs
+    return OPD_SHARD_KEYS, specs
+
+
+_SHARD_SPECS: dict[str, tuple[tuple[int, ...], np.dtype[Any]]] = opd_shard_specs(WIRE_VERSION_V72)[
+    1
+]
 
 
 @dataclass
@@ -70,17 +106,18 @@ def _is_valid_shard_file(path: Path) -> bool:
     return path.is_file()
 
 
-def _load_shard_npz(path: Path) -> _LoadedShard | None:
+def _load_shard_npz(path: Path, *, wire_version: int = WIRE_VERSION_V72) -> _LoadedShard | None:
     """Atomically load and validate one `OpdShardWriter` `.npz` shard."""
+    shard_keys, shard_specs = opd_shard_specs(wire_version)
     try:
         with np.load(path, allow_pickle=False) as zf:
-            missing = [k for k in OPD_SHARD_KEYS if k not in zf.files]
+            missing = [k for k in shard_keys if k not in zf.files]
             if missing:
                 raise ValueError(f"OPD shard {path} missing required keys: {missing}")
             data: dict[str, np.ndarray] = {}
             n_rows: int | None = None
-            for k in OPD_SHARD_KEYS:
-                tail_shape, target_dtype = _SHARD_SPECS[k]
+            for k in shard_keys:
+                tail_shape, target_dtype = shard_specs[k]
                 arr = np.ascontiguousarray(zf[k], dtype=target_dtype)
                 if arr.ndim != 1 + len(tail_shape) or arr.shape[1:] != tail_shape:
                     raise ValueError(
@@ -124,11 +161,17 @@ class OpdShardBuffer:
         max_passes: float = 5.5,
         override_frac: float = 0.50,
         seed: int = 0,
+        wire_version: int = WIRE_VERSION_V72,
     ) -> None:
         if float(max_passes) <= 0.0:
             raise ValueError(f"max_passes must be > 0, got {max_passes}")
         if not (0.0 <= float(override_frac) <= 1.0):
             raise ValueError(f"override_frac must be in [0, 1], got {override_frac}")
+        self.wire_version = int(wire_version)
+        self._shard_keys, self._shard_specs = opd_shard_specs(self.wire_version)
+        self.max_events = (
+            MAX_EVENTS_V73 if self.wire_version >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+        )
         self.shard_dir = Path(shard_dir)
         self.max_passes = float(max_passes)
         self.override_frac = float(override_frac)
@@ -151,7 +194,7 @@ class OpdShardBuffer:
             name = path.name
             if name in self._loaded_names or name in self._retired_names:
                 continue
-            shard = _load_shard_npz(path)
+            shard = _load_shard_npz(path, wire_version=self.wire_version)
             if shard is None:
                 continue
             prior_draws = self._restored_draws.pop(name, 0)
@@ -225,8 +268,8 @@ class OpdShardBuffer:
             pairs_row = pairs_row[perm]
 
         batch: dict[str, np.ndarray] = {}
-        for k in OPD_SHARD_KEYS:
-            tail_shape, target_dtype = _SHARD_SPECS[k]
+        for k in self._shard_keys:
+            tail_shape, target_dtype = self._shard_specs[k]
             batch[k] = np.zeros((bsz, *tail_shape), dtype=target_dtype)
         valid_row_mask = np.zeros((bsz,), dtype=np.bool_)
         valid_row_mask[:n_valid] = True
@@ -238,7 +281,7 @@ class OpdShardBuffer:
                 continue
             dst_pos = np.flatnonzero(m)
             src_rows = pairs_row[dst_pos]
-            for k in OPD_SHARD_KEYS:
+            for k in self._shard_keys:
                 batch[k][dst_pos] = sh.data[k][src_rows]
             sh.samples_drawn += int(dst_pos.size)
 

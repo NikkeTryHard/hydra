@@ -14,8 +14,35 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from .config import PION_PROMO, PION_SUPP, POLAR_EXPRESS_5, V72ModelConfig, V72RlConfig
-from .safetensors_io import ParamsDict, muon_slice_map
+from .config import (
+    PION_PROMO,
+    PION_SUPP,
+    POLAR_EXPRESS_5,
+    WIRE_VERSION_V73,
+    V72ModelConfig,
+    V72RlConfig,
+)
+from .safetensors_io import V73_WIRE_KEYS, ParamsDict, muon_slice_map
+
+_V73_REGION_B_KEYS: tuple[str, ...] = (
+    "stem.w_ext",
+    "scorer.chi_geom_emb",
+    "scorer.w_cand_feat",
+)
+
+
+def v73_new_layer_lr_mult_for_gen(stage_gen: int | None, rl_cfg: V72RlConfig) -> float:
+    """Linear warmup decay `v73_new_layer_lr_mult -> 1.0` over `stage_gen in [1..warmup_gens]`."""
+    base_mult = float(getattr(rl_cfg, "v73_new_layer_lr_mult", 1.0))
+    if abs(base_mult - 1.0) <= 1.0e-7:
+        return 1.0
+    warmup_g = int(getattr(rl_cfg, "v73_new_layer_warmup_gens", 320))
+    if stage_gen is None or warmup_g <= 0:
+        return base_mult
+    if int(stage_gen) > warmup_g:
+        return 1.0
+    frac = min(1.0, float(max(0, int(stage_gen) - 1)) / float(max(1, warmup_g)))
+    return base_mult + frac * (1.0 - base_mult)
 
 
 class OptState(NamedTuple):
@@ -203,6 +230,7 @@ def _muon_step_slices_batch(
     is_simbav2_row_unit: bool = False,
     R_batch: jax.Array
     | None = None,  # [S] f32 snapshotted Soft-Hyperball radii (0 => capture once)
+    lr_mult_batch: jax.Array | None = None,  # optional [S] f32 per-slice LR multiplier
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Batched vmapped MuonV72 / Pion High-Pass NS (+ optional Soft-Hyperball) over S slices of shape (m, n)."""
     del (
@@ -215,10 +243,20 @@ def _muon_step_slices_batch(
     R_in = (
         R_batch.astype(jnp.float32) if R_batch is not None else jnp.zeros((S,), dtype=jnp.float32)
     )
+    lr_m_in = (
+        lr_mult_batch.astype(jnp.float32)
+        if lr_mult_batch is not None
+        else jnp.ones((S,), dtype=jnp.float32)
+    )
 
     def _one_slice(
-        W: jax.Array, G: jax.Array, M: jax.Array, R_stored: jax.Array
+        W: jax.Array,
+        G: jax.Array,
+        M: jax.Array,
+        R_stored: jax.Array,
+        lr_mult_s: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        lr_s = lr_muon * lr_mult_s
         # EMA-weighted Nesterov momentum (opt_muon_v72.cu:144-146)
         M_new = beta1 * M + (1.0 - beta1) * G
         x0_raw = beta1 * M_new + (1.0 - beta1) * G
@@ -257,7 +295,7 @@ def _muon_step_slices_batch(
             R = jnp.where(R_stored > 0.0, R_stored, cur_r)
             u_frob = jnp.sqrt(jnp.maximum(jnp.sum(X5 * X5), 0.0))
             u_hat = jnp.where(has_grad & (u_frob > 1.0e-12), X5 / jnp.maximum(u_frob, 1.0), 0.0)
-            W_tilde = W - (lr_muon * R) * u_hat
+            W_tilde = W - (lr_s * R) * u_hat
             wt_norm = jnp.sqrt(jnp.maximum(jnp.sum(W_tilde * W_tilde), 1.0e-12))
             W_upd = jnp.where(has_grad, W_tilde * (R / wt_norm), W)
             R_new = jnp.where(skip_nf, R_stored, R)
@@ -270,16 +308,16 @@ def _muon_step_slices_batch(
             R = jnp.where(R_stored > 0.0, R_stored, cur_r)
             u_frob = jnp.sqrt(jnp.maximum(jnp.sum(x_tan * x_tan), 0.0))
             u_hat = jnp.where(has_grad & (u_frob > 1.0e-12), x_tan / jnp.maximum(u_frob, 1.0), 0.0)
-            W_upd = jnp.where(has_grad, W - (lr_muon * R) * u_hat, W)
+            W_upd = jnp.where(has_grad, W - (lr_s * R) * u_hat, W)
             R_new = jnp.where(skip_nf, R_stored, R)
         else:
             u = jnp.where(has_grad, X5 * eff_rms_scale, 0.0)
             if (not is_simbav2_row_unit) and (muon_wd > 0.0):
                 wd_cond = (u * W > 0.0) if cautious_wd else has_grad
-                wd_term = jnp.where(wd_cond, lr_muon * muon_wd * W, 0.0)
+                wd_term = jnp.where(wd_cond, lr_s * muon_wd * W, 0.0)
             else:
                 wd_term = 0.0
-            W_upd = W - lr_muon * u - wd_term
+            W_upd = W - lr_s * u - wd_term
             R_new = R_stored
         return (
             jnp.where(skip_nf, W, W_upd),
@@ -287,7 +325,7 @@ def _muon_step_slices_batch(
             R_new,
         )
 
-    return jax.vmap(_one_slice)(W_batch, G_batch, M_batch, R_in)
+    return jax.vmap(_one_slice)(W_batch, G_batch, M_batch, R_in, lr_m_in)
 
 
 _ADAMW_PACK_MAX_ELEMS: int = 4096
@@ -375,7 +413,7 @@ def _cautious_adamw_packed(
     skip_nf: jax.Array | None = None,
     cautious_mask: bool = False,
     cautious_wd: bool = False,
-    key_lr_mults: dict[str, float] | None = None,
+    key_lr_mults: dict[str, float | jax.Array] | None = None,
 ) -> tuple[ParamsDict, ParamsDict, ParamsDict]:
     """Pack tiny (<4096-elem) AdamW tensors into ONE 128-lane 2D buffer `[G, 128]` (100% bit-exact!).
 
@@ -386,7 +424,10 @@ def _cautious_adamw_packed(
     if not keys:
         return {}, {}, {}
 
-    has_lr_mult = bool(
+    has_dynamic_mult = bool(
+        key_lr_mults and any(isinstance(key_lr_mults.get(k, 1.0), jax.Array) for k in keys)
+    )
+    has_lr_mult = has_dynamic_mult or bool(
         key_lr_mults and any(abs(float(key_lr_mults.get(k, 1.0)) - 1.0) > 1.0e-7 for k in keys)
     )
     w_parts: list[jax.Array] = []
@@ -395,7 +436,8 @@ def _cautious_adamw_packed(
     v_parts: list[jax.Array] = []
     grp_valid_parts: list[np.ndarray] = []
     wd_mask_parts: list[np.ndarray] = []
-    lr_mult_parts: list[np.ndarray] = []
+    lr_mult_np_parts: list[np.ndarray] = []
+    lr_mult_jax_parts: list[jax.Array] = []
     meta: list[tuple[str, int, int, tuple[int, ...], jnp.dtype]] = []
     offset = 0
 
@@ -425,9 +467,11 @@ def _cautious_adamw_packed(
         if pad > 0:
             wm[n:] = False
         if has_lr_mult and key_lr_mults is not None:
-            lr_mult_parts.append(
-                np.full((n_pad,), float(key_lr_mults.get(k, 1.0)), dtype=np.float32)
-            )
+            m_val = key_lr_mults.get(k, 1.0)
+            if has_dynamic_mult:
+                lr_mult_jax_parts.append(jnp.full((n_pad,), jnp.asarray(m_val, dtype=jnp.float32)))
+            else:
+                lr_mult_np_parts.append(np.full((n_pad,), float(m_val), dtype=np.float32))
         w_parts.append(wf)
         g_parts.append(gf)
         m_parts.append(mf)
@@ -456,11 +500,17 @@ def _cautious_adamw_packed(
     else:
         U = U_raw
 
-    lr_eff: jax.Array = (
-        lr * jnp.asarray(np.concatenate(lr_mult_parts, axis=0), dtype=jnp.float32).reshape(-1, 128)
-        if has_lr_mult
-        else lr
-    )
+    if has_lr_mult:
+        lr_mult_2d = (
+            jnp.concatenate(lr_mult_jax_parts, axis=0).reshape(-1, 128)
+            if has_dynamic_mult
+            else jnp.asarray(np.concatenate(lr_mult_np_parts, axis=0), dtype=jnp.float32).reshape(
+                -1, 128
+            )
+        )
+        lr_eff: jax.Array = lr * lr_mult_2d
+    else:
+        lr_eff = lr
     if wd > 0.0:
         wd_mask = jnp.asarray(np.concatenate(wd_mask_parts, axis=0), dtype=jnp.bool_).reshape(
             -1, 128
@@ -505,7 +555,7 @@ def _cautious_adamw_update(
     skip_nf: jax.Array | None = None,
     cautious_mask: bool = False,
     cautious_wd: bool = False,
-    key_lr_mults: dict[str, float] | None = None,
+    key_lr_mults: dict[str, float | jax.Array] | None = None,
 ) -> tuple[ParamsDict, ParamsDict, ParamsDict]:
     """Hybrid bit-exact AdamW: native per-leaf on large (>=4096) matrices, packed on tiny (<4096) leaves.
 
@@ -525,8 +575,13 @@ def _cautious_adamw_update(
     upd_v: ParamsDict = {}
     for k in large_keys:
         wd_k = wd if param_allows_wd(k) else 0.0
-        m_k = float(key_lr_mults.get(k, 1.0)) if key_lr_mults is not None else 1.0
-        lr_k = lr * jnp.float32(m_k) if abs(m_k - 1.0) > 1.0e-7 else lr
+        m_k: float | jax.Array = key_lr_mults.get(k, 1.0) if key_lr_mults is not None else 1.0
+        if isinstance(m_k, jax.Array):
+            lr_k = lr * m_k.astype(jnp.float32)
+        elif abs(float(m_k) - 1.0) > 1.0e-7:
+            lr_k = lr * jnp.float32(m_k)
+        else:
+            lr_k = lr
         w_o, m_o, v_o = _cautious_adamw_tensor(
             params[k],
             grads[k],
@@ -646,8 +701,16 @@ def optimizer_step(
     hb_active_override: bool | None = None,
     region_a_lr_mult: jax.Array | float | None = None,
     reset_muon_m: jax.Array | bool | None = None,
+    v73_new_layer_lr_mult: jax.Array | float | None = None,
 ) -> tuple[ParamsDict, OptState, OptMetrics]:
-    """Execute one complete Hydra3 v7.2.1 optimizer step (Global Clip -> Pion/MuonV72/AdamW -> SimBaV2 L2)."""
+    """Execute one complete Hydra3 v7.2.1/v7.3 optimizer step (Global Clip -> Pion/MuonV72/AdamW -> SimBaV2 L2)."""
+    if (
+        rl_cfg.enable_hyperball or bool(hb_active_override)
+    ) and cfg.wire_version >= WIRE_VERSION_V73:
+        raise ValueError(
+            "enable_hyperball=True is incompatible with wire_version >= 7: Soft-Hyperball "
+            "snapshots R = 1e-6 on zero-init scorer.w_hero_seat and freezes it permanently."
+        )
     slices_map = muon_slice_map(cfg)
 
     # 1. Exact global L2 norm + nonfinite scan across Region A + B
@@ -747,11 +810,31 @@ def optimizer_step(
         eff_ra_ramp = jnp.float32(1.0)
 
     dw_lr_mult = float(getattr(rl_cfg, "event_gru_dw_lr_mult", 1.0))
-    dw_lr_mults: dict[str, float] | None = (
-        {"event_gru.dw1_w": dw_lr_mult, "event_gru.dw2_w": dw_lr_mult}
-        if abs(dw_lr_mult - 1.0) > 1.0e-7
-        else None
+    eff_v73_mult: float | jax.Array
+    if v73_new_layer_lr_mult is not None:
+        eff_v73_mult = v73_new_layer_lr_mult
+    elif cfg.wire_version >= WIRE_VERSION_V73 or any(k in params for k in V73_WIRE_KEYS):
+        eff_v73_mult = v73_new_layer_lr_mult_for_gen(eff_gen, rl_cfg)
+    else:
+        eff_v73_mult = 1.0
+    v73_mult_active = isinstance(eff_v73_mult, jax.Array) or (
+        abs(float(eff_v73_mult) - 1.0) > 1.0e-7
     )
+
+    rb_lr_mults: dict[str, float | jax.Array] = {}
+    if abs(dw_lr_mult - 1.0) > 1.0e-7:
+        rb_lr_mults["event_gru.dw1_w"] = dw_lr_mult
+        rb_lr_mults["event_gru.dw2_w"] = dw_lr_mult
+    if v73_mult_active:
+        for k_v73 in _V73_REGION_B_KEYS:
+            if k_v73 in params:
+                rb_lr_mults[k_v73] = eff_v73_mult
+    all_adam_lr_mults: dict[str, float | jax.Array] | None = dict(rb_lr_mults)
+    if v73_mult_active and ("scorer.w_hero_seat" in params):
+        all_adam_lr_mults["scorer.w_hero_seat"] = eff_v73_mult
+    if not all_adam_lr_mults:
+        all_adam_lr_mults = None
+    dw_lr_mults: dict[str, float | jax.Array] | None = rb_lr_mults if rb_lr_mults else None
 
     # During pion_start_gen AdamW warmup, enforce Clean decoupled AdamW (cautious=False).
     use_cautious_mask = (
@@ -787,7 +870,7 @@ def optimizer_step(
             skip_nf=has_nf,
             cautious_mask=use_cautious_mask,
             cautious_wd=use_cautious_wd,
-            key_lr_mults=dw_lr_mults,
+            key_lr_mults=all_adam_lr_mults,
         )
         new_params.update(all_p)
         new_adam_m.update(all_m)
@@ -841,8 +924,11 @@ def optimizer_step(
 
         hb_r_out: ParamsDict | None = {} if hb_active else None
         for (m, n, ns_m, kp, ks, col_sl, is_sb), entries in groups.items():
-            w_list, g_list, m_list, r_list = [], [], [], []
+            w_list, g_list, m_list, r_list, lm_list = [], [], [], [], []
             counts: list[tuple[str, int, tuple[int, int]]] = []
+            has_hero_in_group = v73_mult_active and any(
+                k == "scorer.w_hero_seat" for k, _ in entries
+            )
             for k, n_sl in entries:
                 orig_shape = params[k].shape
                 if col_sl:
@@ -862,6 +948,13 @@ def optimizer_step(
                         r_list.append(opt_state.hyperball_r[k].astype(jnp.float32))
                     else:
                         r_list.append(jnp.zeros((n_sl,), dtype=jnp.float32))
+                if has_hero_in_group:
+                    if k == "scorer.w_hero_seat":
+                        lm_list.append(
+                            jnp.full((n_sl,), jnp.asarray(eff_v73_mult, dtype=jnp.float32))
+                        )
+                    else:
+                        lm_list.append(jnp.ones((n_sl,), dtype=jnp.float32))
                 counts.append((k, n_sl, orig_shape))
             W_b = jnp.concatenate(w_list, axis=0)
             G_b = jnp.concatenate(g_list, axis=0)
@@ -869,6 +962,7 @@ def optimizer_step(
             if eff_reset_muon_m is not None:
                 M_b = jnp.where(eff_reset_muon_m, jnp.float32(0.0), M_b)
             R_b = jnp.concatenate(r_list, axis=0) if hb_active else None
+            LM_b = jnp.concatenate(lm_list, axis=0) if has_hero_in_group else None
             W_out, M_out, R_out = _muon_step_slices_batch(
                 W_b,
                 G_b,
@@ -887,6 +981,7 @@ def optimizer_step(
                 enable_hyperball=hb_active,
                 is_simbav2_row_unit=is_sb,
                 R_batch=R_b,
+                lr_mult_batch=LM_b,
             )
             offset = 0
             for k, n_sl, orig_shape in counts:
@@ -1231,6 +1326,7 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         alpha_q = rl_cfg.alpha_q_start + f_a * (rl_cfg.alpha_q_end - rl_cfg.alpha_q_start)
 
     eff_privq_ema = min(rl_cfg.privq_ema_beta, 0.90) if critic_only else rl_cfg.privq_ema_beta
+    v73_lr_mult_cur = v73_new_layer_lr_mult_for_gen(eff_gen, rl_cfg)
     return {
         "critic_only": critic_only,
         "rl_gen": rl_gen,
@@ -1248,4 +1344,5 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         "eff_privq_ema": eff_privq_ema,
         "clip_lo": eff_clip_lo,
         "clip_hi": eff_clip_hi,
+        "v73_new_layer_lr_mult": v73_lr_mult_cur,
     }

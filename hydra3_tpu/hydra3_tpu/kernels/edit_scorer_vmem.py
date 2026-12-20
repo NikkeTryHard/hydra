@@ -31,7 +31,6 @@ from ..model import (
     ParamsDict,
     _bf16,
     _f32,
-    _pack_shared_scorer_table,
     edit_scorer_forward,
     reprice_q_rank4_st,
 )
@@ -83,8 +82,41 @@ _SB_PER_TILE_CH = 16  # bg = 16 * 7 = 112 games -> 16 * 8 = 128 chosen rows = 12
 _BG_CHOSEN = _SB_PER_TILE_CH * _G_SUB  # 112
 
 _SHARED_ROWS = 35
-_SHARED_PAD = 40  # 40 % 8 == 0; 40 + 32 (seats) + 8 (glob) + 48 (pad) = 128
+_SHARED_ROWS_V73 = 38  # +3 chi_geom_emb rows at 35..37 inside already-padded shared_40!
+_SHARED_PAD = 40  # 40 % 8 == 0; 40 + 32 (seats) + 8 (glob) + 8 (hero) + 40 (pad) = 128
 _HEAD_CH_PAD = 8  # row 0 = w_out, rows 1..4 = w_q_rank4, rows 5..7 = zero pad
+_CAND_FEAT_COLS = 16
+
+
+def _as_cand_feat_mat(cand_feat: jax.Array, mat_dtype: Any) -> jax.Array:
+    """Convert BF16/U16/F32 candidate features into `mat_dtype` (zero-copy bitcast for `uint16`)."""
+    raw = (
+        lax.bitcast_convert_type(cand_feat, jnp.bfloat16)
+        if cand_feat.dtype == jnp.uint16
+        else cand_feat
+    )
+    return raw if raw.dtype == mat_dtype else raw.astype(mat_dtype)
+
+
+def _chi_geom_p1_u32(
+    valid: jax.Array,
+    kind: jax.Array,
+    pri_ok: jax.Array,
+    ro0: jax.Array,
+    ro1: jax.Array,
+    raw_pri: jax.Array,
+    rf0: jax.Array,
+    rf1: jax.Array,
+) -> jax.Array:
+    """Decode `chi_geom + 1 in {0=none, 1=L, 2=M, 3=R}` purely from `(valid, kind==4, pri, rf0, rf1)`."""
+    u32 = jnp.uint32
+    is_chi = valid & (kind == 4) & pri_ok & ro0 & ro1
+    lo_r = jnp.minimum(rf0, rf1)
+    hi_r = jnp.maximum(rf0, rf1)
+    chi_l = is_chi & (lo_r == raw_pri + 1) & (hi_r == raw_pri + 2)
+    chi_m = is_chi & (lo_r == raw_pri - 1) & (hi_r == raw_pri + 1)
+    chi_r = is_chi & (lo_r == raw_pri - 2) & (hi_r == raw_pri - 1)
+    return jnp.where(chi_l, u32(1), jnp.where(chi_m, u32(2), jnp.where(chi_r, u32(3), u32(0))))
 
 
 # Public Helper: Compact -> Dense [B, 32, 16] Descriptor Fallback
@@ -111,27 +143,22 @@ def gather_desc_bk(
 
 
 def _pack_shared_table_40(params: ParamsDict, *, fp32_matmul: bool) -> jax.Array:
-    """Pack all 35 shared scorer embeddings into `[40, W]` (8-sublane aligned)."""
-    if fp32_matmul:
-        tbl35 = jnp.concatenate(
-            [
-                _f32(params["scorer.b"])[None, :],
-                _f32(params["scorer.null_prim"])[None, :],
-                _f32(params["scorer.null_seat"])[None, :],
-                _f32(params["scorer.kind_emb"]),
-                _f32(params["scorer.scal_emb"]),
-                _f32(params["scorer.edit_cnt_emb"]),
-                _f32(params["scorer.edit_red_emb"])[None, :],
-            ],
-            axis=0,
-        )
-        return jnp.pad(
-            tbl35, ((0, _SHARED_PAD - _SHARED_ROWS), (0, 0)), constant_values=jnp.float32(0.0)
-        )
-    tbl35 = _pack_shared_scorer_table(params)
-    return jnp.pad(
-        tbl35, ((0, _SHARED_PAD - _SHARED_ROWS), (0, 0)), constant_values=jnp.bfloat16(0.0)
-    )
+    """Pack 35 (v7.2) or 38 (v7.3 with `chi_geom_emb` at rows 35..37) shared embeddings into `[40, W]`."""
+    cast = _f32 if fp32_matmul else _bf16
+    zero = jnp.float32(0.0) if fp32_matmul else jnp.bfloat16(0.0)
+    parts = [
+        cast(params["scorer.b"])[None, :],
+        cast(params["scorer.null_prim"])[None, :],
+        cast(params["scorer.null_seat"])[None, :],
+        cast(params["scorer.kind_emb"]),
+        cast(params["scorer.scal_emb"]),
+        cast(params["scorer.edit_cnt_emb"]),
+        cast(params["scorer.edit_red_emb"])[None, :],
+    ]
+    if "scorer.chi_geom_emb" in params:
+        parts.append(cast(params["scorer.chi_geom_emb"]))
+    tbl = jnp.concatenate(parts, axis=0)
+    return jnp.pad(tbl, ((0, _SHARED_PAD - tbl.shape[0]), (0, 0)), constant_values=zero)
 
 
 def _pack_w_head_8(
@@ -209,6 +236,43 @@ def _pack_encoded_all_k(
     return tiles, seats, glob
 
 
+def _pack_hero_all_k(
+    encoded: jax.Array, n_tiles: int, mat_dtype: Any, *, n_sb: int = _SB_PER_TILE_K
+) -> jax.Array:
+    """Pack Hero `Seat[34]` `[B, 1, W]` -> `[n_tiles, n_sb*8, W]` matching `glob_pad` layout."""
+    B, _, W = encoded.shape
+    bg = n_sb * _G_SUB
+    b_pad = n_tiles * bg
+    zero_m = jnp.float32(0.0) if mat_dtype == jnp.float32 else jnp.bfloat16(0.0)
+    hero = encoded[:, 34:35, :].astype(mat_dtype)
+    if b_pad > B:
+        hero = jnp.pad(hero, ((0, b_pad - B), (0, 0), (0, 0)), constant_values=zero_m)
+    hero = hero.reshape(n_tiles, n_sb, _G_SUB, W)
+    hero = jnp.pad(hero, ((0, 0), (0, 0), (0, 8 - _G_SUB), (0, 0)), constant_values=zero_m)
+    return hero.reshape(n_tiles, n_sb * 8, W)
+
+
+def _pack_cand_feat_all_k(
+    cand_feat: jax.Array,  # [B, 32, 16] mat_dtype
+    valid_bk: jax.Array,  # [B, 32] bool
+    n_tiles: int,
+    mat_dtype: Any,
+    *,
+    n_sb: int = _SB_PER_TILE_K,
+) -> jax.Array:
+    """Pack `cand_feat * valid_bk[..., None]` -> `[n_tiles, n_sb*256, 16]` `mat_dtype`."""
+    B = cand_feat.shape[0]
+    bg = n_sb * _G_SUB
+    b_pad = n_tiles * bg
+    zero_m = jnp.float32(0.0) if mat_dtype == jnp.float32 else jnp.bfloat16(0.0)
+    cf = _as_cand_feat_mat(cand_feat, mat_dtype) * valid_bk[..., None].astype(mat_dtype)
+    if b_pad > B:
+        cf = jnp.pad(cf, ((0, b_pad - B), (0, 0), (0, 0)), constant_values=zero_m)
+    cf = cf.reshape(n_tiles, n_sb, _G_SUB * _K_MAX, _CAND_FEAT_COLS)
+    cf = jnp.pad(cf, ((0, 0), (0, 0), (0, 256 - _G_SUB * _K_MAX), (0, 0)), constant_values=zero_m)
+    return cf.reshape(n_tiles, n_sb * 256, _CAND_FEAT_COLS)
+
+
 def _unpack_d_encoded_all_k(
     d_tiles: jax.Array,  # [n_tiles, n_sb*256, W]
     d_seats: jax.Array,  # [n_tiles, n_sb*32, W]
@@ -216,12 +280,16 @@ def _unpack_d_encoded_all_k(
     B: int,
     *,
     n_sb: int = _SB_PER_TILE_K,
+    d_hero: jax.Array | None = None,  # [n_tiles, n_sb*8, W]
 ) -> jax.Array:
-    """Inverse of `_pack_encoded_all_k`: reconstruct `[B, 39, W]` gradient."""
+    """Inverse of `_pack_encoded_all_k`: reconstruct `[B, 39, W]` gradient (adding optional `d_hero` to Seat 0)."""
     n_tiles, _, W = d_tiles.shape
     b_pad = n_tiles * n_sb * _G_SUB
     dt = d_tiles.reshape(n_tiles, n_sb, 256, W)[:, :, : _G_SUB * 34, :].reshape(b_pad, 34, W)[:B]
     ds = d_seats.reshape(n_tiles, n_sb, 32, W)[:, :, : _G_SUB * 4, :].reshape(b_pad, 4, W)[:B]
+    if d_hero is not None:
+        dh = d_hero.reshape(n_tiles, n_sb, 8, W)[:, :, :_G_SUB, :].reshape(b_pad, 1, W)[:B]
+        ds = jnp.concatenate([ds[:, 0:1, :] + dh, ds[:, 1:4, :]], axis=1)
     dg = d_glob.reshape(n_tiles, n_sb, 8, W)[:, :, :_G_SUB, :].reshape(b_pad, 1, W)[:B]
     return jnp.concatenate([dt, ds, dg], axis=1)
 
@@ -300,6 +368,7 @@ def _decode_chunk_2d(
     *,
     include_seat_glob_in_msh: bool,
     mat_dtype: Any,
+    include_chi_geom: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Decode `R` candidate descriptors strictly on `(R, 128)` tiles (ZERO `i1` reshapes, <= 18 VREGs).
 
@@ -428,6 +497,12 @@ def _decode_chunk_2d(
     m_sh_i = m_sh_i + (cols128 == c2_col).astype(jnp.int32)
     m_sh_i = m_sh_i + (cols128 == c3_col).astype(jnp.int32)
     m_sh_i = m_sh_i + jnp.where(cols128 == 34, red_sum, 0)
+    if include_chi_geom:
+        chi_p1 = _chi_geom_p1_u32(valid, kind, pri_ok, ro0, ro1, raw_pri, rf0, rf1).astype(
+            jnp.int32
+        )
+        chi_col = jnp.where(chi_p1 > 0, 34 + chi_p1, -1)
+        m_sh_i = m_sh_i + (cols128 == chi_col).astype(jnp.int32)
     if include_seat_glob_in_msh:
         seat_col_msh = jnp.where(valid & src_ok, _SHARED_PAD + g_local * 4 + raw_src, -1)
         glob_col_msh = jnp.where(valid, (_SHARED_PAD + 32) + g_local, -1)
@@ -451,6 +526,7 @@ def _decode_all_k_compact(
     meta_buf,  # VMEM [3, 2*n_sb, 128] u32 (0=fb, 1=cnt_pack, 2=idx_pack)
     *,
     n_sb: int,
+    include_chi_geom: bool = False,
 ) -> None:
     """Decode ALL `n_sb * 256` candidates ONCE directly on `(2*n_sb, 128)` (128x less VPU work, 0 `w2d_buf`).
 
@@ -602,7 +678,11 @@ def _decode_all_k_compact(
     pri_p1 = jnp.where(valid & pri_ok, (g_tile + raw_pri + 1).astype(u32), u32(0))
     ed0_p1 = jnp.where(v_if0, (g_tile + rf0 + 1).astype(u32), u32(0))
     ed1_p1 = jnp.where(v_if1, (g_tile + rf1 + 1).astype(u32), u32(0))
-    meta_buf[2, :, :] = pri_p1 | (ed0_p1 << u32(8)) | (ed1_p1 << u32(16))
+    idx_pack = pri_p1 | (ed0_p1 << u32(8)) | (ed1_p1 << u32(16))
+    if include_chi_geom:
+        chi_p1 = _chi_geom_p1_u32(valid, kind, pri_ok, ro0, ro1, raw_pri, rf0, rf1)
+        idx_pack = idx_pack | (chi_p1 << u32(24))
+    meta_buf[2, :, :] = idx_pack
 
 
 def _expand_all_k_subblock(
@@ -618,6 +698,7 @@ def _expand_all_k_subblock(
     dst_slot: int,  # destination sub-block slot
     *,
     mat_dtype: Any,
+    has_v73: bool = False,
 ) -> None:
     """Expand one 256-candidate sub-block from compact `(8, 128)` metadata via `(128, 128)` XLU transpose.
 
@@ -651,20 +732,28 @@ def _expand_all_k_subblock(
             row_off = h * 128 + tr_off
             g_col = (_SHARED_PAD + 32 + h * 4 + q * 2) + hi_half
 
-            # 1. Assemble M_sh [64, 128] (cols 0..29 from fb, 30..34 + seat from cnt_pack, glob from bit 0)
+            # 1. Assemble M_sh [64, 128] (cols 0..29 from fb, 30..34 + seat from cnt_pack, glob/hero from bit 0)
             fb_64 = tr_buf[tr_slot, 0, tr_off : tr_off + 64, :]
+            val_i = (fb_64 & u32(1)).astype(jnp.int32)
             m_i = ((fb_64 >> sh_amt) & u32(1)).astype(jnp.int32)
-            m_i = m_i + jnp.where(cols128 == g_col, (fb_64 & u32(1)).astype(jnp.int32), 0)
+            m_i = m_i + jnp.where(cols128 == g_col, val_i, 0)
+            if has_v73:
+                m_i = m_i + jnp.where(cols128 == (g_col + 8), val_i, 0)
 
             cnt_64 = tr_buf[tr_slot, 1, tr_off : tr_off + 64, :]
             m_i = m_i + ((cnt_64 >> cnt_shift) & u32(0xF)).astype(jnp.int32)
             src_p1 = ((cnt_64 >> u32(20)) & u32(0x1F)).astype(jnp.int32)
             seat_col = jnp.where(src_p1 > 0, (_SHARED_PAD - 1) + src_p1, -1)
             m_i = m_i + (cols128 == seat_col).astype(jnp.int32)
+
+            idx_64 = tr_buf[tr_slot, 2, tr_off : tr_off + 64, :]
+            if has_v73:
+                chi_p1 = ((idx_64 >> u32(24)) & u32(3)).astype(jnp.int32)
+                chi_col = jnp.where(chi_p1 > 0, 34 + chi_p1, -1)
+                m_i = m_i + (cols128 == chi_col).astype(jnp.int32)
             msh_buf[dst_slot, row_off : row_off + 64, :] = m_i.astype(mat_dtype)
 
             # 2. Assemble M_pri & M_ed [64, 256] in two (64, 128) halves (<= 16 VREGs; ed0/ed1 disjoint!)
-            idx_64 = tr_buf[tr_slot, 2, tr_off : tr_off + 64, :]
             pri_p1 = (idx_64 & u32(0xFF)).astype(jnp.int32)
             mpri_buf[dst_slot, row_off : row_off + 64, 0:128] = (cols128_p1 == pri_p1).astype(
                 mat_dtype
@@ -816,9 +905,14 @@ def _edit_scorer_all_k_fwd_pallas(
     n_sb: int = _SB_PER_TILE_K,
     fp32_matmul: bool = False,
     interpret: bool = False,
+    hero_pad: jax.Array | None = None,  # [n_tiles, n_sb*8, W] mat_dtype (v7.3)
+    cand_feat_pad: jax.Array | None = None,  # [n_tiles, n_sb*256, 16] mat_dtype (v7.3)
+    w_hero: jax.Array | None = None,  # [W, W] mat_dtype (v7.3)
+    w_cf_t: jax.Array | None = None,  # [16, W] mat_dtype (v7.3)
 ) -> jax.Array:
     n_tiles, N, W = tiles_pad.shape
     assert N == n_sb * 256, f"Expected N={n_sb * 256}, got {N}"
+    has_v73 = hero_pad is not None
     r_desc = 2 * n_sb
     n_seats = n_sb * 32
     n_glob = n_sb * 8
@@ -836,50 +930,99 @@ def _edit_scorer_all_k_fwd_pallas(
     w_mid = w_mid.astype(mat_dtype)
     shared_40 = shared_40.astype(mat_dtype)
     w_head_8 = w_head_8.astype(mat_dtype)
+    if has_v73:
+        assert cand_feat_pad is not None and w_hero is not None and w_cf_t is not None
+        hero_pad = hero_pad.astype(mat_dtype)
+        cand_feat_pad = cand_feat_pad.astype(mat_dtype)
+        w_hero = w_hero.astype(mat_dtype)
+        w_cf_t = w_cf_t.astype(mat_dtype)
 
-    def _fwd_kernel(
-        tiles_ref,
-        seats_ref,
-        glob_ref,
-        desc_ref,
-        wtpe_ref,
-        wseat_ref,
-        wglob_ref,
-        wmid_ref,
-        bmid_ref,
-        sh_ref,
-        whead_ref,
-        out_ref,
-        meta_buf,
-        tr_buf,
-        mpri_sub,
-        med_sub,
-        msh_sub,
-        s128_buf,
-        tpe_buf,
-        sp_buf,
-        gp_buf,
-        a_sub_buf,
-        h1_buf,
-    ):
+    def _fwd_kernel(*refs):
+        idx = 0
+        tiles_ref = refs[idx]
+        idx += 1
+        seats_ref = refs[idx]
+        idx += 1
+        glob_ref = refs[idx]
+        idx += 1
+        hero_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        cf_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        desc_ref = refs[idx]
+        idx += 1
+        wtpe_ref = refs[idx]
+        idx += 1
+        wseat_ref = refs[idx]
+        idx += 1
+        wglob_ref = refs[idx]
+        idx += 1
+        whero_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wcf_t_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wmid_ref = refs[idx]
+        idx += 1
+        bmid_ref = refs[idx]
+        idx += 1
+        sh_ref = refs[idx]
+        idx += 1
+        whead_ref = refs[idx]
+        idx += 1
+        out_ref = refs[idx]
+        idx += 1
+        meta_buf = refs[idx]
+        idx += 1
+        tr_buf = refs[idx]
+        idx += 1
+        mpri_sub = refs[idx]
+        idx += 1
+        med_sub = refs[idx]
+        idx += 1
+        msh_sub = refs[idx]
+        idx += 1
+        s128_buf = refs[idx]
+        idx += 1
+        tpe_buf = refs[idx]
+        idx += 1
+        sp_buf = refs[idx]
+        idx += 1
+        gp_buf = refs[idx]
+        idx += 1
+        hp_buf = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        a_sub_buf = refs[idx]
+        idx += 1
+        h1_buf = refs[idx]
+
         # 1. Fused [N, W] @ [2*W, W]^T tile projection (100% MXU width fill!) || 1-shot compact decode
         tpe_buf[...] = lax.dot_general(
             tiles_ref[...], wtpe_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
-        _decode_all_k_compact(desc_ref, meta_buf, n_sb=n_sb)
+        _decode_all_k_compact(desc_ref, meta_buf, n_sb=n_sb, include_chi_geom=has_v73)
         sp_buf[...] = lax.dot_general(
             seats_ref[...], wseat_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
         gp_buf[...] = lax.dot_general(
             glob_ref[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
+        if has_v73:
+            hp_buf[...] = lax.dot_general(
+                hero_ref[...], whero_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+            ).astype(mat_dtype)
 
-        # Pre-populate invariant rows of ping-pong s128_buf ([0:40]=shared, [80:128]=0) ONCE per tile
+        # Pre-populate invariant rows of ping-pong s128_buf ([0:40]=shared, [80/88:128]=0) ONCE per tile
         sh40 = sh_ref[...]
-        z48 = jnp.zeros((128 - _SHARED_PAD - 32 - 8, W), dtype=mat_dtype)
+        z_off = _SHARED_PAD + (48 if has_v73 else 40)
+        z_tail = jnp.zeros((128 - z_off, W), dtype=mat_dtype)
         for slot_i in range(2):
             s128_buf[slot_i, 0:_SHARED_PAD, :] = sh40
-            s128_buf[slot_i, _SHARED_PAD + 40 : 128, :] = z48
+            s128_buf[slot_i, z_off:128, :] = z_tail
 
         # 2. Software-pipelined Python-unrolled sub-blocks (ZERO scf.for fences, 100% VPU/XLU || MXU!)
         meta_fb_8 = meta_buf[0, 0:8, :]
@@ -897,6 +1040,7 @@ def _edit_scorer_all_k_fwd_pallas(
             msh_sub,
             0,
             mat_dtype=mat_dtype,
+            has_v73=has_v73,
         )
 
         for s in range(n_sb):
@@ -904,6 +1048,10 @@ def _edit_scorer_all_k_fwd_pallas(
             r0 = s * 256
             s128_buf[slot, _SHARED_PAD : _SHARED_PAD + 32, :] = sp_buf[s * 32 : s * 32 + 32, :]
             s128_buf[slot, _SHARED_PAD + 32 : _SHARED_PAD + 40, :] = gp_buf[s * 8 : s * 8 + 8, :]
+            if has_v73:
+                s128_buf[slot, _SHARED_PAD + 40 : _SHARED_PAD + 48, :] = hp_buf[
+                    s * 8 : s * 8 + 8, :
+                ]
 
             a_s = lax.dot_general(
                 mpri_sub[slot, :, :],
@@ -920,6 +1068,13 @@ def _edit_scorer_all_k_fwd_pallas(
             a_s = a_s + lax.dot_general(
                 msh_sub[slot, :, :], s128_buf[slot, :, :], (((1,), (0,)), ((), ())), **dot_kw
             )
+            if has_v73:
+                a_s = a_s + lax.dot_general(
+                    cf_ref[r0 : r0 + 256, :],
+                    wcf_t_ref[...],
+                    (((1,), (0,)), ((), ())),
+                    **dot_kw,
+                )
             a_sub_buf[slot, :, :] = a_s
 
             # Overlap sub-block s+1 selector expansion (XLU/VPU) with sub-block s MXU matmuls!
@@ -942,6 +1097,7 @@ def _edit_scorer_all_k_fwd_pallas(
                     msh_sub,
                     ns_slot,
                     mat_dtype=mat_dtype,
+                    has_v73=has_v73,
                 )
 
             _silu_l1_fwd_sb_64(a_sub_buf, slot, h1_buf, r0, W=W, mat_dtype=mat_dtype)
@@ -960,7 +1116,40 @@ def _edit_scorer_all_k_fwd_pallas(
             whead_v, tpe_buf[:, W : 2 * W], (((1,), (1,)), ((), ())), **dot_kw
         )
 
-    scratch = (
+    in_specs: list[Any] = [
+        pl.BlockSpec((None, N, W), lambda bi: (bi, 0, 0)),
+        pl.BlockSpec((None, n_seats, W), lambda bi: (bi, 0, 0)),
+        pl.BlockSpec((None, n_glob, W), lambda bi: (bi, 0, 0)),
+    ]
+    in_args: list[Any] = [tiles_pad, seats_pad, glob_pad]
+    if has_v73:
+        in_specs.append(pl.BlockSpec((None, n_glob, W), lambda bi: (bi, 0, 0)))
+        in_specs.append(pl.BlockSpec((None, N, _CAND_FEAT_COLS), lambda bi: (bi, 0, 0)))
+        in_args.extend([hero_pad, cand_feat_pad])
+    in_specs.extend(
+        [
+            pl.BlockSpec((None, 4, r_desc, 128), lambda bi: (bi, 0, 0, 0)),
+            pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([desc_w4, w_tpe, w_seat, w_glob])
+    if has_v73:
+        in_specs.append(pl.BlockSpec((W, W), lambda bi: (0, 0)))
+        in_specs.append(pl.BlockSpec((_CAND_FEAT_COLS, W), lambda bi: (0, 0)))
+        in_args.extend([w_hero, w_cf_t])
+    in_specs.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_SHARED_PAD, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([w_mid, b_mid_8, shared_40, w_head_8])
+
+    scratch_list: list[Any] = [
         pltpu.VMEM((3, r_desc, 128), jnp.uint32),  # meta_buf (12-24 KiB)
         pltpu.VMEM((2, 3, 128, 128), jnp.uint32),  # tr_buf (0.375 MiB ping-pong)
         pltpu.VMEM((2, 256, 256), mat_dtype),  # mpri_sub (0.25 MiB ping-pong)
@@ -970,47 +1159,29 @@ def _edit_scorer_all_k_fwd_pallas(
         pltpu.VMEM((N, 2 * W), mat_dtype),  # tpe_buf -> reused for [mid | h2]!
         pltpu.VMEM((n_seats, W), mat_dtype),  # sp_buf
         pltpu.VMEM((n_glob, W), mat_dtype),  # gp_buf
-        pltpu.VMEM((2, 256, W), jnp.float32),  # a_sub_buf (0.75 MiB ping-pong)
-        pltpu.VMEM((N, W), mat_dtype),  # h1_buf
+    ]
+    if has_v73:
+        scratch_list.append(pltpu.VMEM((n_glob, W), mat_dtype))  # hp_buf
+    scratch_list.extend(
+        [
+            pltpu.VMEM((2, 256, W), jnp.float32),  # a_sub_buf (0.75 MiB ping-pong)
+            pltpu.VMEM((N, W), mat_dtype),  # h1_buf
+        ]
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
         _fwd_kernel,
         out_shape=jax.ShapeDtypeStruct((n_tiles, _HEAD_CH_PAD, N), jnp.float32),
         grid=(n_tiles,),
-        in_specs=[
-            pl.BlockSpec((None, N, W), lambda bi: (bi, 0, 0)),
-            pl.BlockSpec((None, n_seats, W), lambda bi: (bi, 0, 0)),
-            pl.BlockSpec((None, n_glob, W), lambda bi: (bi, 0, 0)),
-            pl.BlockSpec((None, 4, r_desc, 128), lambda bi: (bi, 0, 0, 0)),
-            pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((8, W), lambda bi: (0, 0)),
-            pl.BlockSpec((_SHARED_PAD, W), lambda bi: (0, 0)),
-            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
-        ],
+        in_specs=in_specs,
         out_specs=pl.BlockSpec((None, _HEAD_CH_PAD, N), lambda bi: (bi, 0, 0)),
-        scratch_shapes=scratch,
+        scratch_shapes=tuple(scratch_list),
         compiler_params=make_tpu_compiler_params(
             ("parallel",), vmem_limit_mib=92, fuse_transposed_lhs=False, interpret=interpret
         ),
         interpret=interpret_arg,
         name="edit_scorer_all_k_vmem_fwd",
-    )(
-        tiles_pad,
-        seats_pad,
-        glob_pad,
-        desc_w4,
-        w_tpe,
-        w_seat,
-        w_glob,
-        w_mid,
-        b_mid_8,
-        shared_40,
-        w_head_8,
-    )
+    )(*in_args)
 
 
 def _edit_scorer_all_k_bwd_pallas(
@@ -1030,9 +1201,14 @@ def _edit_scorer_all_k_bwd_pallas(
     n_sb: int = _SB_PER_TILE_K,
     fp32_matmul: bool = False,
     interpret: bool = False,
+    hero_pad: jax.Array | None = None,  # [n_tiles, n_sb*8, W] mat_dtype (v7.3)
+    cand_feat_pad: jax.Array | None = None,  # [n_tiles, n_sb*256, 16] mat_dtype (v7.3)
+    w_hero: jax.Array | None = None,  # [W, W] mat_dtype (v7.3)
+    w_cf_t: jax.Array | None = None,  # [16, W] mat_dtype (v7.3)
 ):
     n_tiles, N, W = tiles_pad.shape
     assert N == n_sb * 256, f"Expected N={n_sb * 256}, got {N}"
+    has_v73 = hero_pad is not None
     r_desc = 2 * n_sb
     n_seats = n_sb * 32
     n_glob = n_sb * 8
@@ -1050,56 +1226,137 @@ def _edit_scorer_all_k_bwd_pallas(
     w_mid = w_mid.astype(mat_dtype)
     shared_40 = shared_40.astype(mat_dtype)
     w_head_8 = w_head_8.astype(mat_dtype)
+    if has_v73:
+        assert cand_feat_pad is not None and w_hero is not None and w_cf_t is not None
+        hero_pad = hero_pad.astype(mat_dtype)
+        cand_feat_pad = cand_feat_pad.astype(mat_dtype)
+        w_hero = w_hero.astype(mat_dtype)
+        w_cf_t = w_cf_t.astype(mat_dtype)
 
-    def _bwd_kernel(
-        tiles_ref,
-        seats_ref,
-        glob_ref,
-        desc_ref,
-        dy_ref,
-        wtpe_ref,
-        wseat_ref,
-        wglob_ref,
-        wmid_ref,
-        bmid_ref,
-        sh_ref,
-        whead_ref,
-        dtiles_out,
-        dseats_out,
-        dglob_out,
-        dwtpe_out,
-        dwseat_out,
-        dwglob_out,
-        dwmid_out,
-        dbmid_out,
-        dsh_out,
-        dwhead_out,
-        # Global FP32 dW accumulators (~2.89 MiB)
-        dwtpe_acc,
-        dwseat_acc,
-        dwglob_acc,
-        dwmid_acc,
-        dbmid_acc,
-        dsh_acc,
-        dwhead_acc,
+    def _bwd_kernel(*refs):
+        idx = 0
+        tiles_ref = refs[idx]
+        idx += 1
+        seats_ref = refs[idx]
+        idx += 1
+        glob_ref = refs[idx]
+        idx += 1
+        hero_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        cf_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        desc_ref = refs[idx]
+        idx += 1
+        dy_ref = refs[idx]
+        idx += 1
+        wtpe_ref = refs[idx]
+        idx += 1
+        wseat_ref = refs[idx]
+        idx += 1
+        wglob_ref = refs[idx]
+        idx += 1
+        whero_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wcf_t_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wmid_ref = refs[idx]
+        idx += 1
+        bmid_ref = refs[idx]
+        idx += 1
+        sh_ref = refs[idx]
+        idx += 1
+        whead_ref = refs[idx]
+        idx += 1
+
+        dtiles_out = refs[idx]
+        idx += 1
+        dseats_out = refs[idx]
+        idx += 1
+        dglob_out = refs[idx]
+        idx += 1
+        dhero_out = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwtpe_out = refs[idx]
+        idx += 1
+        dwseat_out = refs[idx]
+        idx += 1
+        dwglob_out = refs[idx]
+        idx += 1
+        dwhero_out = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwcf_out = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwmid_out = refs[idx]
+        idx += 1
+        dbmid_out = refs[idx]
+        idx += 1
+        dsh_out = refs[idx]
+        idx += 1
+        dwhead_out = refs[idx]
+        idx += 1
+
+        # Global FP32 dW accumulators
+        dwtpe_acc = refs[idx]
+        idx += 1
+        dwseat_acc = refs[idx]
+        idx += 1
+        dwglob_acc = refs[idx]
+        idx += 1
+        dwhero_acc = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwcf_acc = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwmid_acc = refs[idx]
+        idx += 1
+        dbmid_acc = refs[idx]
+        idx += 1
+        dsh_acc = refs[idx]
+        idx += 1
+        dwhead_acc = refs[idx]
+        idx += 1
+
         # Per-tile VMEM working buffers
-        meta_buf,
-        tr_buf,
-        mpri_buf,
-        med_buf,
-        msh_buf,
-        s128_buf,
-        s128_f_buf,
-        tpe_buf,
-        sp_buf,
-        gp_buf,
-        a_all_buf,
-        h1_buf,
-        mid_buf,
-        h2_buf,
-        dv_f_buf,
-        dh1_mm_buf,
-    ):
+        meta_buf = refs[idx]
+        idx += 1
+        tr_buf = refs[idx]
+        idx += 1
+        mpri_buf = refs[idx]
+        idx += 1
+        med_buf = refs[idx]
+        idx += 1
+        msh_buf = refs[idx]
+        idx += 1
+        s128_buf = refs[idx]
+        idx += 1
+        s128_f_buf = refs[idx]
+        idx += 1
+        tpe_buf = refs[idx]
+        idx += 1
+        sp_buf = refs[idx]
+        idx += 1
+        gp_buf = refs[idx]
+        idx += 1
+        a_all_buf = refs[idx]
+        idx += 1
+        h1_buf = refs[idx]
+        idx += 1
+        mid_buf = refs[idx]
+        idx += 1
+        h2_buf = refs[idx]
+        idx += 1
+        dv_f_buf = refs[idx]
+        idx += 1
+        dh1_mm_buf = refs[idx]
+
         bi = pl.program_id(0)
 
         @pl.when(bi == 0)
@@ -1108,6 +1365,9 @@ def _edit_scorer_all_k_bwd_pallas(
             dwtpe_acc[...] = jnp.zeros((2 * W, W), dtype=jnp.float32)
             dwseat_acc[...] = z_ww
             dwglob_acc[...] = z_ww
+            if has_v73:
+                dwhero_acc[...] = z_ww
+                dwcf_acc[...] = jnp.zeros((W, _CAND_FEAT_COLS), dtype=jnp.float32)
             dwmid_acc[...] = z_ww
             dbmid_acc[...] = jnp.zeros((8, W), dtype=jnp.float32)
             dsh_acc[...] = jnp.zeros((_SHARED_PAD, W), dtype=jnp.float32)
@@ -1117,19 +1377,25 @@ def _edit_scorer_all_k_bwd_pallas(
         tpe_buf[...] = lax.dot_general(
             tiles_ref[...], wtpe_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
-        _decode_all_k_compact(desc_ref, meta_buf, n_sb=n_sb)
+        _decode_all_k_compact(desc_ref, meta_buf, n_sb=n_sb, include_chi_geom=has_v73)
         sp_buf[...] = lax.dot_general(
             seats_ref[...], wseat_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
         gp_buf[...] = lax.dot_general(
             glob_ref[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
+        if has_v73:
+            # Stage hero_proj in dead mid_buf[0:n_glob, :] (0 extra scratch VMEM!)
+            mid_buf[0:n_glob, :] = lax.dot_general(
+                hero_ref[...], whero_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+            ).astype(mat_dtype)
 
         sh40 = sh_ref[...]
-        z48 = jnp.zeros((128 - _SHARED_PAD - 32 - 8, W), dtype=mat_dtype)
+        z_off = _SHARED_PAD + (48 if has_v73 else 40)
+        z_tail = jnp.zeros((128 - z_off, W), dtype=mat_dtype)
         for slot_i in range(2):
             s128_buf[slot_i, 0:_SHARED_PAD, :] = sh40
-            s128_buf[slot_i, _SHARED_PAD + 40 : 128, :] = z48
+            s128_buf[slot_i, z_off:128, :] = z_tail
 
         meta_fb_8 = meta_buf[0, 0:8, :]
         meta_cnt_8 = meta_buf[1, 0:8, :]
@@ -1146,6 +1412,7 @@ def _edit_scorer_all_k_bwd_pallas(
             msh_buf,
             0,
             mat_dtype=mat_dtype,
+            has_v73=has_v73,
         )
 
         for s in range(n_sb):
@@ -1153,6 +1420,10 @@ def _edit_scorer_all_k_bwd_pallas(
             r0 = s * 256
             s128_buf[slot, _SHARED_PAD : _SHARED_PAD + 32, :] = sp_buf[s * 32 : s * 32 + 32, :]
             s128_buf[slot, _SHARED_PAD + 32 : _SHARED_PAD + 40, :] = gp_buf[s * 8 : s * 8 + 8, :]
+            if has_v73:
+                s128_buf[slot, _SHARED_PAD + 40 : _SHARED_PAD + 48, :] = mid_buf[
+                    s * 8 : s * 8 + 8, :
+                ]
 
             a_s = lax.dot_general(
                 mpri_buf[s, :, :], tpe_buf[r0 : r0 + 256, 0:W], (((1,), (0,)), ((), ())), **dot_kw
@@ -1166,6 +1437,13 @@ def _edit_scorer_all_k_bwd_pallas(
             a_s = a_s + lax.dot_general(
                 msh_buf[s, :, :], s128_buf[slot, :, :], (((1,), (0,)), ((), ())), **dot_kw
             )
+            if has_v73:
+                a_s = a_s + lax.dot_general(
+                    cf_ref[r0 : r0 + 256, :],
+                    wcf_t_ref[...],
+                    (((1,), (0,)), ((), ())),
+                    **dot_kw,
+                )
             a_all_buf[r0 : r0 + 256, :] = a_s
 
             if s + 1 < n_sb:
@@ -1186,6 +1464,7 @@ def _edit_scorer_all_k_bwd_pallas(
                     msh_buf,
                     ns,
                     mat_dtype=mat_dtype,
+                    has_v73=has_v73,
                 )
 
             _silu_l1_fwd_sb_64(
@@ -1256,6 +1535,11 @@ def _edit_scorer_all_k_bwd_pallas(
             gp_buf[s * 8 : s * 8 + 8, :] = s128_f_buf[
                 _SHARED_PAD + 32 : _SHARED_PAD + 40, :
             ].astype(mat_dtype)
+            if has_v73:
+                # Stage d_hero_proj in dead h2_buf[0:n_glob, :] (0 extra scratch VMEM!)
+                h2_buf[s * 8 : s * 8 + 8, :] = s128_f_buf[
+                    _SHARED_PAD + 40 : _SHARED_PAD + 48, :
+                ].astype(mat_dtype)
 
             # Overlap sub-block s+1 L1 SiLU Bwd (VPU) with sub-block s Scatter-Add (MXU)!
             if s + 1 < n_sb:
@@ -1269,6 +1553,11 @@ def _edit_scorer_all_k_bwd_pallas(
                     mat_dtype=mat_dtype,
                 )
 
+        if has_v73:
+            dwcf_acc[...] = dwcf_acc[...] + lax.dot_general(
+                mid_buf[...], cf_ref[...], (((0,), (0,)), ((), ())), **dot_kw
+            )
+
         # 5. Backprop Token Projections: FUSED [2*W, N] @ [N, W] dwtpe + ONE-GEMM [N, 2*W] @ [2*W, W] dtiles!
         dwtpe_acc[...] = dwtpe_acc[...] + lax.dot_general(
             tpe_buf[...], tiles_ref[...], (((0,), (0,)), ((), ())), **dot_kw
@@ -1279,6 +1568,10 @@ def _edit_scorer_all_k_bwd_pallas(
         dwglob_acc[...] = dwglob_acc[...] + lax.dot_general(
             gp_buf[...], glob_ref[...], (((0,), (0,)), ((), ())), **dot_kw
         )
+        if has_v73:
+            dwhero_acc[...] = dwhero_acc[...] + lax.dot_general(
+                h2_buf[0:n_glob, :], hero_ref[...], (((0,), (0,)), ((), ())), **dot_kw
+            )
 
         dtiles_out[...] = lax.dot_general(
             tpe_buf[...], wtpe_ref[...], (((1,), (0,)), ((), ())), **dot_kw
@@ -1289,126 +1582,353 @@ def _edit_scorer_all_k_bwd_pallas(
         dglob_out[...] = lax.dot_general(
             gp_buf[...], wglob_ref[...], (((1,), (0,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
+        if has_v73:
+            dhero_out[...] = lax.dot_general(
+                h2_buf[0:n_glob, :], whero_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+            ).astype(mat_dtype)
 
         @pl.when(bi == n_tiles - 1)
         def _flush():
             dwtpe_out[...] = dwtpe_acc[...]
             dwseat_out[...] = dwseat_acc[...]
             dwglob_out[...] = dwglob_acc[...]
+            if has_v73:
+                dwhero_out[...] = dwhero_acc[...]
+                dwcf_out[...] = dwcf_acc[...]
             dwmid_out[...] = dwmid_acc[...]
             dbmid_out[...] = dbmid_acc[...]
             dsh_out[...] = dsh_acc[...]
             dwhead_out[...] = dwhead_acc[...]
 
-    out_shape = (
+    in_specs: list[Any] = [
+        pl.BlockSpec((None, N, W), lambda bi: (bi, 0, 0)),
+        pl.BlockSpec((None, n_seats, W), lambda bi: (bi, 0, 0)),
+        pl.BlockSpec((None, n_glob, W), lambda bi: (bi, 0, 0)),
+    ]
+    in_args: list[Any] = [tiles_pad, seats_pad, glob_pad]
+    if has_v73:
+        in_specs.append(pl.BlockSpec((None, n_glob, W), lambda bi: (bi, 0, 0)))
+        in_specs.append(pl.BlockSpec((None, N, _CAND_FEAT_COLS), lambda bi: (bi, 0, 0)))
+        in_args.extend([hero_pad, cand_feat_pad])
+    in_specs.extend(
+        [
+            pl.BlockSpec((None, 4, r_desc, 128), lambda bi: (bi, 0, 0, 0)),
+            pl.BlockSpec((None, _HEAD_CH_PAD, N), lambda bi: (bi, 0, 0)),
+            pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([desc_w4, dy_8xn, w_tpe, w_seat, w_glob])
+    if has_v73:
+        in_specs.append(pl.BlockSpec((W, W), lambda bi: (0, 0)))
+        in_specs.append(pl.BlockSpec((_CAND_FEAT_COLS, W), lambda bi: (0, 0)))
+        in_args.extend([w_hero, w_cf_t])
+    in_specs.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_SHARED_PAD, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([w_mid, b_mid_8, shared_40, w_head_8])
+
+    out_shape_list: list[Any] = [
         jax.ShapeDtypeStruct((n_tiles, N, W), mat_dtype),
         jax.ShapeDtypeStruct((n_tiles, n_seats, W), mat_dtype),
         jax.ShapeDtypeStruct((n_tiles, n_glob, W), mat_dtype),
-        jax.ShapeDtypeStruct((2 * W, W), jnp.float32),
-        jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((8, W), jnp.float32),
-        jax.ShapeDtypeStruct((_SHARED_PAD, W), jnp.float32),
-        jax.ShapeDtypeStruct((_HEAD_CH_PAD, W), jnp.float32),
-    )
-    in_specs = [
-        pl.BlockSpec((None, N, W), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((None, n_seats, W), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((None, n_glob, W), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((None, 4, r_desc, 128), lambda bi: (bi, 0, 0, 0)),
-        pl.BlockSpec((None, _HEAD_CH_PAD, N), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((8, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_SHARED_PAD, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
     ]
-    out_specs = (
+    out_specs_list: list[Any] = [
         pl.BlockSpec((None, N, W), lambda bi: (bi, 0, 0)),
         pl.BlockSpec((None, n_seats, W), lambda bi: (bi, 0, 0)),
         pl.BlockSpec((None, n_glob, W), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((8, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_SHARED_PAD, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+    ]
+    if has_v73:
+        out_shape_list.append(jax.ShapeDtypeStruct((n_tiles, n_glob, W), mat_dtype))
+        out_specs_list.append(pl.BlockSpec((None, n_glob, W), lambda bi: (bi, 0, 0)))
+    out_shape_list.extend(
+        [
+            jax.ShapeDtypeStruct((2 * W, W), jnp.float32),
+            jax.ShapeDtypeStruct((W, W), jnp.float32),
+            jax.ShapeDtypeStruct((W, W), jnp.float32),
+        ]
     )
-    scratch = (
-        # Global FP32 dW accumulators (~2.89 MiB)
+    out_specs_list.extend(
+        [
+            pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+        ]
+    )
+    if has_v73:
+        out_shape_list.extend(
+            [
+                jax.ShapeDtypeStruct((W, W), jnp.float32),
+                jax.ShapeDtypeStruct((W, _CAND_FEAT_COLS), jnp.float32),
+            ]
+        )
+        out_specs_list.extend(
+            [
+                pl.BlockSpec((W, W), lambda bi: (0, 0)),
+                pl.BlockSpec((W, _CAND_FEAT_COLS), lambda bi: (0, 0)),
+            ]
+        )
+    out_shape_list.extend(
+        [
+            jax.ShapeDtypeStruct((W, W), jnp.float32),
+            jax.ShapeDtypeStruct((8, W), jnp.float32),
+            jax.ShapeDtypeStruct((_SHARED_PAD, W), jnp.float32),
+            jax.ShapeDtypeStruct((_HEAD_CH_PAD, W), jnp.float32),
+        ]
+    )
+    out_specs_list.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_SHARED_PAD, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+
+    scratch_list: list[Any] = [
         pltpu.VMEM((2 * W, W), jnp.float32),
         pltpu.VMEM((W, W), jnp.float32),
         pltpu.VMEM((W, W), jnp.float32),
-        pltpu.VMEM((W, W), jnp.float32),
-        pltpu.VMEM((8, W), jnp.float32),
-        pltpu.VMEM((_SHARED_PAD, W), jnp.float32),
-        pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),
-        # Per-tile VMEM working buffers
-        pltpu.VMEM((3, r_desc, 128), jnp.uint32),  # meta_buf (12-24 KiB)
-        pltpu.VMEM((2, 3, 128, 128), jnp.uint32),  # tr_buf (0.375 MiB ping-pong)
-        pltpu.VMEM((n_sb, 256, 256), mat_dtype),  # mpri_buf
-        pltpu.VMEM((n_sb, 256, 256), mat_dtype),  # med_buf
-        pltpu.VMEM((n_sb, 256, 128), mat_dtype),  # msh_buf
-        pltpu.VMEM((2, 128, W), mat_dtype),  # s128_buf (0.19 MiB ping-pong)
-        pltpu.VMEM((128, W), jnp.float32),  # s128_f_buf (0.19 MiB)
-        pltpu.VMEM((N, 2 * W), mat_dtype),  # tpe_buf ([tp|te] -> [dtp|dte])
-        pltpu.VMEM((n_seats, W), mat_dtype),  # sp_buf
-        pltpu.VMEM((n_glob, W), mat_dtype),  # gp_buf
-        pltpu.VMEM((N, W), jnp.float32),  # a_all_buf
-        pltpu.VMEM((N, W), mat_dtype),  # h1_buf
-        pltpu.VMEM((N, W), mat_dtype),  # mid_buf (-> da)
-        pltpu.VMEM((N, W), mat_dtype),  # h2_buf (-> dv_m)
-        pltpu.VMEM((N, W), jnp.float32),  # dv_f_buf (dh2 -> dv_f)
-        pltpu.VMEM((N, W), jnp.float32),  # dh1_mm_buf
+    ]
+    if has_v73:
+        scratch_list.extend(
+            [
+                pltpu.VMEM((W, W), jnp.float32),  # dwhero_acc
+                pltpu.VMEM((W, _CAND_FEAT_COLS), jnp.float32),  # dwcf_acc
+            ]
+        )
+    scratch_list.extend(
+        [
+            pltpu.VMEM((W, W), jnp.float32),
+            pltpu.VMEM((8, W), jnp.float32),
+            pltpu.VMEM((_SHARED_PAD, W), jnp.float32),
+            pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),
+            pltpu.VMEM((3, r_desc, 128), jnp.uint32),  # meta_buf (12-24 KiB)
+            pltpu.VMEM((2, 3, 128, 128), jnp.uint32),  # tr_buf (0.375 MiB ping-pong)
+            pltpu.VMEM((n_sb, 256, 256), mat_dtype),  # mpri_buf
+            pltpu.VMEM((n_sb, 256, 256), mat_dtype),  # med_buf
+            pltpu.VMEM((n_sb, 256, 128), mat_dtype),  # msh_buf
+            pltpu.VMEM((2, 128, W), mat_dtype),  # s128_buf (0.19 MiB ping-pong)
+            pltpu.VMEM((128, W), jnp.float32),  # s128_f_buf (0.19 MiB)
+            pltpu.VMEM((N, 2 * W), mat_dtype),  # tpe_buf ([tp|te] -> [dtp|dte])
+            pltpu.VMEM((n_seats, W), mat_dtype),  # sp_buf
+            pltpu.VMEM((n_glob, W), mat_dtype),  # gp_buf
+            pltpu.VMEM((N, W), jnp.float32),  # a_all_buf
+            pltpu.VMEM((N, W), mat_dtype),  # h1_buf
+            pltpu.VMEM((N, W), mat_dtype),  # mid_buf (-> da)
+            pltpu.VMEM((N, W), mat_dtype),  # h2_buf (-> dv_m -> dhp)
+            pltpu.VMEM((N, W), jnp.float32),  # dv_f_buf (dh2 -> dv_f)
+            pltpu.VMEM((N, W), jnp.float32),  # dh1_mm_buf
+        ]
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
         _bwd_kernel,
-        out_shape=out_shape,
+        out_shape=tuple(out_shape_list),
         grid=(n_tiles,),
         in_specs=in_specs,
-        out_specs=out_specs,
-        scratch_shapes=scratch,
+        out_specs=tuple(out_specs_list),
+        scratch_shapes=tuple(scratch_list),
         compiler_params=make_tpu_compiler_params(
             ("arbitrary",), vmem_limit_mib=92, fuse_transposed_lhs=True, interpret=interpret
         ),
         interpret=interpret_arg,
         name="edit_scorer_all_k_vmem_bwd",
-    )(
-        tiles_pad,
-        seats_pad,
-        glob_pad,
-        desc_w4,
-        dy_8xn,
-        w_tpe,
-        w_seat,
-        w_glob,
-        w_mid,
-        b_mid_8,
-        shared_40,
-        w_head_8,
-    )
+    )(*in_args)
 
 
 def _make_all_k_core_op(
-    *, fp32_matmul: bool = False, interpret: bool = False, n_sb: int = _SB_PER_TILE_K
+    *,
+    fp32_matmul: bool = False,
+    interpret: bool = False,
+    n_sb: int = _SB_PER_TILE_K,
+    has_v73: bool = False,
 ):
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     bg = n_sb * _G_SUB
 
+    if not has_v73:
+
+        @jax.custom_vjp
+        def _core_op(
+            encoded: jax.Array,  # [B, 39, W]
+            desc_bk: jax.Array,  # [B, 32, 16] i8
+            valid_bk: jax.Array,  # [B, 32] bool
+            w_tp: jax.Array,  # [W, W]
+            w_te: jax.Array,  # [W, W]
+            w_seat: jax.Array,  # [W, W]
+            w_glob: jax.Array,  # [W, W]
+            w_mid: jax.Array,  # [W, W]
+            b_mid: jax.Array,  # [W]
+            shared_40: jax.Array,  # [40, W]
+            w_head_8: jax.Array,  # [8, W]
+        ) -> tuple[jax.Array, jax.Array]:
+            B = encoded.shape[0]
+            W = encoded.shape[2]
+            n_tiles = (B + bg - 1) // bg
+            tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
+            desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
+            bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
+            b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
+            w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
+            out_8 = _edit_scorer_all_k_fwd_pallas(
+                tiles_p,
+                seats_p,
+                glob_p,
+                desc_w4,
+                w_tpe_m,
+                w_seat.astype(mat_dtype),
+                w_glob.astype(mat_dtype),
+                w_mid.astype(mat_dtype),
+                b_mid_8,
+                shared_40.astype(mat_dtype),
+                w_head_8.astype(mat_dtype),
+                n_sb=n_sb,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            return _unpack_head_out_all_k(out_8, B, n_sb=n_sb)
+
+        def _fwd(
+            encoded,
+            desc_bk,
+            valid_bk,
+            w_tp,
+            w_te,
+            w_seat,
+            w_glob,
+            w_mid,
+            b_mid,
+            shared_40,
+            w_head_8,
+        ):
+            B = encoded.shape[0]
+            W = encoded.shape[2]
+            n_tiles = (B + bg - 1) // bg
+            tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
+            desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
+            bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
+            b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
+            w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
+            w_seat_m = w_seat.astype(mat_dtype)
+            w_glob_m = w_glob.astype(mat_dtype)
+            w_mid_m = w_mid.astype(mat_dtype)
+            sh_m = shared_40.astype(mat_dtype)
+            wh_m = w_head_8.astype(mat_dtype)
+            out_8 = _edit_scorer_all_k_fwd_pallas(
+                tiles_p,
+                seats_p,
+                glob_p,
+                desc_w4,
+                w_tpe_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_m,
+                wh_m,
+                n_sb=n_sb,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            dt_carriers = tuple(
+                jnp.empty((0,), dtype=a.dtype)
+                for a in (encoded, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
+            )
+            res = (
+                tiles_p,
+                seats_p,
+                glob_p,
+                desc_w4,
+                valid_bk,
+                w_tpe_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_m,
+                wh_m,
+                dt_carriers,
+            )
+            return _unpack_head_out_all_k(out_8, B, n_sb=n_sb), res
+
+        def _bwd(res, g_outs):
+            (
+                tiles_p,
+                seats_p,
+                glob_p,
+                desc_w4,
+                valid_bk,
+                w_tpe_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_m,
+                wh_m,
+                dt_carriers,
+            ) = res
+            d_raw_out, d_q_rk4 = g_outs
+            B = valid_bk.shape[0]
+            n_tiles, _, W = tiles_p.shape
+            dy_8 = _pack_dy_all_k(d_raw_out, d_q_rk4, valid_bk, n_tiles, n_sb=n_sb)
+            (
+                d_tiles_p,
+                d_seats_p,
+                d_glob_p,
+                dw_tpe,
+                dw_seat,
+                dw_glob,
+                dw_mid,
+                db_mid_8,
+                d_sh40,
+                dw_head8,
+            ) = _edit_scorer_all_k_bwd_pallas(
+                tiles_p,
+                seats_p,
+                glob_p,
+                desc_w4,
+                dy_8,
+                w_tpe_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_m,
+                wh_m,
+                n_sb=n_sb,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            d_enc = _unpack_d_encoded_all_k(d_tiles_p, d_seats_p, d_glob_p, B, n_sb=n_sb)
+            dw_tp = dw_tpe[0:W, :]
+            dw_te = dw_tpe[W : 2 * W, :]
+            db_mid = jnp.sum(db_mid_8, axis=0)
+            raw_grads = (d_enc, dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid, d_sh40, dw_head8)
+            typed = tuple(g.astype(c.dtype) for g, c in zip(raw_grads, dt_carriers))
+            return (typed[0], None, None, *typed[1:])
+
+        _core_op.defvjp(_fwd, _bwd)
+        return _core_op
+
     @jax.custom_vjp
-    def _core_op(
+    def _core_op_v73(
         encoded: jax.Array,  # [B, 39, W]
         desc_bk: jax.Array,  # [B, 32, 16] i8
         valid_bk: jax.Array,  # [B, 32] bool
+        cand_feat_bk: jax.Array,  # [B, 32, 16] bf16/u16/f32
         w_tp: jax.Array,  # [W, W]
         w_te: jax.Array,  # [W, W]
         w_seat: jax.Array,  # [W, W]
         w_glob: jax.Array,  # [W, W]
+        w_hero: jax.Array,  # [W, W]
+        w_cand_feat: jax.Array,  # [W, 16]
         w_mid: jax.Array,  # [W, W]
         b_mid: jax.Array,  # [W]
         shared_40: jax.Array,  # [40, W]
@@ -1418,10 +1938,13 @@ def _make_all_k_core_op(
         W = encoded.shape[2]
         n_tiles = (B + bg - 1) // bg
         tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
+        hero_p = _pack_hero_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
+        cf_p = _pack_cand_feat_all_k(cand_feat_bk, valid_bk, n_tiles, mat_dtype, n_sb=n_sb)
         desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
         w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
+        w_cf_t_m = jnp.swapaxes(w_cand_feat.astype(mat_dtype), 0, 1)
         out_8 = _edit_scorer_all_k_fwd_pallas(
             tiles_p,
             seats_p,
@@ -1437,22 +1960,43 @@ def _make_all_k_core_op(
             n_sb=n_sb,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            hero_pad=hero_p,
+            cand_feat_pad=cf_p,
+            w_hero=w_hero.astype(mat_dtype),
+            w_cf_t=w_cf_t_m,
         )
         return _unpack_head_out_all_k(out_8, B, n_sb=n_sb)
 
-    def _fwd(
-        encoded, desc_bk, valid_bk, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8
+    def _fwd_v73(
+        encoded,
+        desc_bk,
+        valid_bk,
+        cand_feat_bk,
+        w_tp,
+        w_te,
+        w_seat,
+        w_glob,
+        w_hero,
+        w_cand_feat,
+        w_mid,
+        b_mid,
+        shared_40,
+        w_head_8,
     ):
         B = encoded.shape[0]
         W = encoded.shape[2]
         n_tiles = (B + bg - 1) // bg
         tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
+        hero_p = _pack_hero_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
+        cf_p = _pack_cand_feat_all_k(cand_feat_bk, valid_bk, n_tiles, mat_dtype, n_sb=n_sb)
         desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
         w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
         w_seat_m = w_seat.astype(mat_dtype)
         w_glob_m = w_glob.astype(mat_dtype)
+        w_hero_m = w_hero.astype(mat_dtype)
+        w_cf_t_m = jnp.swapaxes(w_cand_feat.astype(mat_dtype), 0, 1)
         w_mid_m = w_mid.astype(mat_dtype)
         sh_m = shared_40.astype(mat_dtype)
         wh_m = w_head_8.astype(mat_dtype)
@@ -1471,20 +2015,40 @@ def _make_all_k_core_op(
             n_sb=n_sb,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            hero_pad=hero_p,
+            cand_feat_pad=cf_p,
+            w_hero=w_hero_m,
+            w_cf_t=w_cf_t_m,
         )
         dt_carriers = tuple(
             jnp.empty((0,), dtype=a.dtype)
-            for a in (encoded, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
+            for a in (
+                encoded,
+                w_tp,
+                w_te,
+                w_seat,
+                w_glob,
+                w_hero,
+                w_cand_feat,
+                w_mid,
+                b_mid,
+                shared_40,
+                w_head_8,
+            )
         )
         res = (
             tiles_p,
             seats_p,
             glob_p,
+            hero_p,
+            cf_p,
             desc_w4,
             valid_bk,
             w_tpe_m,
             w_seat_m,
             w_glob_m,
+            w_hero_m,
+            w_cf_t_m,
             w_mid_m,
             b_mid_8,
             sh_m,
@@ -1493,16 +2057,20 @@ def _make_all_k_core_op(
         )
         return _unpack_head_out_all_k(out_8, B, n_sb=n_sb), res
 
-    def _bwd(res, g_outs):
+    def _bwd_v73(res, g_outs):
         (
             tiles_p,
             seats_p,
             glob_p,
+            hero_p,
+            cf_p,
             desc_w4,
             valid_bk,
             w_tpe_m,
             w_seat_m,
             w_glob_m,
+            w_hero_m,
+            w_cf_t_m,
             w_mid_m,
             b_mid_8,
             sh_m,
@@ -1517,9 +2085,12 @@ def _make_all_k_core_op(
             d_tiles_p,
             d_seats_p,
             d_glob_p,
+            d_hero_p,
             dw_tpe,
             dw_seat,
             dw_glob,
+            dw_hero,
+            dw_cf,
             dw_mid,
             db_mid_8,
             d_sh40,
@@ -1540,17 +2111,35 @@ def _make_all_k_core_op(
             n_sb=n_sb,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            hero_pad=hero_p,
+            cand_feat_pad=cf_p,
+            w_hero=w_hero_m,
+            w_cf_t=w_cf_t_m,
         )
-        d_enc = _unpack_d_encoded_all_k(d_tiles_p, d_seats_p, d_glob_p, B, n_sb=n_sb)
+        d_enc = _unpack_d_encoded_all_k(
+            d_tiles_p, d_seats_p, d_glob_p, B, n_sb=n_sb, d_hero=d_hero_p
+        )
         dw_tp = dw_tpe[0:W, :]
         dw_te = dw_tpe[W : 2 * W, :]
         db_mid = jnp.sum(db_mid_8, axis=0)
-        raw_grads = (d_enc, dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid, d_sh40, dw_head8)
+        raw_grads = (
+            d_enc,
+            dw_tp,
+            dw_te,
+            dw_seat,
+            dw_glob,
+            dw_hero,
+            dw_cf,
+            dw_mid,
+            db_mid,
+            d_sh40,
+            dw_head8,
+        )
         typed = tuple(g.astype(c.dtype) for g, c in zip(raw_grads, dt_carriers))
-        return (typed[0], None, None, *typed[1:])
+        return (typed[0], None, None, None, *typed[1:])
 
-    _core_op.defvjp(_fwd, _bwd)
-    return _core_op
+    _core_op_v73.defvjp(_fwd_v73, _bwd_v73)
+    return _core_op_v73
 
 
 def _pack_desc_all_k_sb(
@@ -1716,12 +2305,33 @@ def _silu_l1_bwd_sb_192(
             da_ref[r_abs : r_abs + 64, c : c + 128] = da_c.astype(mat_dtype)
 
 
+def _pack_cand_feat_all_k_sb(
+    cand_feat: jax.Array,  # [orig_B, 32, 16] bf16/u16/f32
+    valid_bk: jax.Array,  # [orig_B, 32] bool
+    n_tiles: int,
+    mat_dtype: Any,
+    *,
+    n_sub: int,
+) -> jax.Array:
+    """Contiguously pack `cand_feat * valid_bk[..., None]` -> `[n_tiles, n_cand, 16]` `mat_dtype`."""
+    orig_B = cand_feat.shape[0]
+    bg = n_sub * _G_SUB_SB
+    n_cand = bg * _K_MAX
+    b_pad = n_tiles * bg
+    zero_m = jnp.float32(0.0) if mat_dtype == jnp.float32 else jnp.bfloat16(0.0)
+    cf = _as_cand_feat_mat(cand_feat, mat_dtype) * valid_bk[..., None].astype(mat_dtype)
+    if b_pad > orig_B:
+        cf = jnp.pad(cf, ((0, b_pad - orig_B), (0, 0), (0, 0)), constant_values=zero_m)
+    return cf.reshape(n_tiles, n_cand, _CAND_FEAT_COLS)
+
+
 def _decode_all_k_compact_sb(
     desc_ref,  # VMEM [4, r_desc_pad, 128] u32
     meta_buf,  # VMEM [2, r_desc_pad, 128] u32 (0=sh_pack, 1=idx_pack)
     *,
     n_cand: int,
     r_desc_pad: int,
+    include_chi_geom: bool = False,
 ) -> None:
     """Decode ALL `n_cand` candidates ONCE into 2 compact `u32` words (50% fewer XLU transposes than 3-word!).
 
@@ -1867,17 +2477,27 @@ def _decode_all_k_compact_sb(
     ed0_p1 = jnp.where(v_if0, (g_base_sb + rf0 + 1).astype(u32), u32(0))
     ed1_p1 = jnp.where(v_if1, (g_base_sb + rf1 + 1).astype(u32), u32(0))
     src_p1 = jnp.where(valid & src_ok, (g_base_sb + 34 + raw_src + 1).astype(u32), u32(0))
-    meta_buf[1, :, :] = (
+    idx_pack = (
         pri_p1
         | (ed0_p1 << u32(7))
         | (ed1_p1 << u32(14))
         | (src_p1 << u32(21))
         | (valid.astype(u32) << u32(28))
     )
+    if include_chi_geom:
+        chi_p1 = _chi_geom_p1_u32(valid, kind, pri_ok, ro0, ro1, raw_pri, rf0, rf1)
+        idx_pack = idx_pack | (chi_p1 << u32(29))
+    meta_buf[1, :, :] = idx_pack
 
 
 def _make_sb_expand_consts() -> tuple[
-    jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, jax.Array, jax.Array]
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    tuple[jax.Array, jax.Array, jax.Array],
+    tuple[jax.Array, jax.Array, jax.Array],
 ]:
     """Build `(64, 128)` integer lookup tables via `broadcasted_iota` (hoisted outside `for s`, zero captured consts)."""
     u32 = jnp.uint32
@@ -1897,12 +2517,18 @@ def _make_sb_expand_consts() -> tuple[
     ).astype(u32)
     cnt_mask = jnp.where((cols == 30) | (cols == 34), 7, jnp.where(cols == 31, 3, 0)).astype(u32)
     cols128_m2 = jnp.where((cols >= 3) & (cols <= 15), cols - 2, -1)
+    cols128_m34 = jnp.where((cols >= 35) & (cols <= 37), cols - 34, -1)
     glob_qs = (
         jnp.where(row64 < 32, 39, 78),
         jnp.where(row64 < 32, 117, 39),
         jnp.where(row64 < 32, 78, 117),
     )
-    return flag_shift, cnt_shift, cnt_mask, cols128_m2, glob_qs
+    hero_qs = (
+        jnp.where(row64 < 32, 35, 74),
+        jnp.where(row64 < 32, 113, 35),
+        jnp.where(row64 < 32, 74, 113),
+    )
+    return flag_shift, cnt_shift, cnt_mask, cols128_m2, cols128_m34, glob_qs, hero_qs
 
 
 def _expand_all_k_sb_192(
@@ -1914,14 +2540,21 @@ def _expand_all_k_sb_192(
     dst_slot: int | None,
     meta_cache: list[Any],  # [blk_loaded, m_sh_8, m_idx_8]
     consts: tuple[
-        jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, jax.Array, jax.Array]
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        tuple[jax.Array, jax.Array, jax.Array],
+        tuple[jax.Array, jax.Array, jax.Array],
     ],
     *,
     mat_dtype: Any,
+    has_v73: bool = False,
 ) -> None:
     """Expand 192 candidates (2 SBs = 6 games) into fused `M_both [192, 256]` + `M_sh [192, 128]` (`<= 18` VREGs)."""
     u32 = jnp.uint32
-    flag_shift, cnt_shift, cnt_mask, cols128_m2, glob_qs = consts
+    flag_shift, cnt_shift, cnt_mask, cols128_m2, cols128_m34, glob_qs, hero_qs = consts
     cols128_p1 = lax.broadcasted_iota(jnp.int32, (64, 128), 1) + 1
     row_base = 0 if dst_slot is not None else (s * 192)
 
@@ -1949,12 +2582,16 @@ def _expand_all_k_sb_192(
         m_i = m_i + ((sh_64 >> cnt_shift) & cnt_mask).astype(jnp.int32)
         kind_p1 = ((sh_64 >> u32(19)) & u32(0xF)).astype(jnp.int32)
         m_i = m_i + (cols128_m2 == kind_p1).astype(jnp.int32)
+
+        idx_64 = tr_buf[1, tr_off : tr_off + 64, :]
+        if has_v73:
+            chi_p1 = ((idx_64 >> u32(29)) & u32(3)).astype(jnp.int32)
+            m_i = m_i + (cols128_m34 == chi_p1).astype(jnp.int32)
         if dst_slot is not None:
             msh_dst[dst_slot, r_dst : r_dst + 64, :] = m_i.astype(mat_dtype)
         else:
             msh_dst[r_dst : r_dst + 64, :] = m_i.astype(mat_dtype)
 
-        idx_64 = tr_buf[1, tr_off : tr_off + 64, :]
         pri_p1 = (idx_64 & u32(0x7F)).astype(jnp.int32)
         src_p1 = ((idx_64 >> u32(21)) & u32(0x7F)).astype(jnp.int32)
         is_val = ((idx_64 >> u32(28)) & u32(1)) != u32(0)
@@ -1965,7 +2602,11 @@ def _expand_all_k_sb_192(
 
         ed0_p1 = ((idx_64 >> u32(7)) & u32(0x7F)).astype(jnp.int32)
         ed1_p1 = ((idx_64 >> u32(14)) & u32(0x7F)).astype(jnp.int32)
-        m_right = ((cols128_p1 == ed0_p1) | (cols128_p1 == ed1_p1)).astype(mat_dtype)
+        r_mask = (cols128_p1 == ed0_p1) | (cols128_p1 == ed1_p1)
+        if has_v73:
+            hero_p1 = jnp.where(is_val, hero_qs[q], -1)
+            r_mask = r_mask | (cols128_p1 == hero_p1)
+        m_right = r_mask.astype(mat_dtype)
 
         if dst_slot is not None:
             mboth_dst[dst_slot, r_dst : r_dst + 64, 0:128] = m_left
@@ -1976,9 +2617,11 @@ def _expand_all_k_sb_192(
 
 
 def _make_sg_block_masks_8() -> tuple[
-    tuple[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]
+    tuple[jax.Array, jax.Array, jax.Array],
+    tuple[jax.Array, jax.Array, jax.Array],
+    tuple[jax.Array, jax.Array, jax.Array],
 ]:
-    """Build native `(8, 128)` seat/glob predicates for the 3 aligned 8-row blocks `[32:40], [72:80], [112:120]`."""
+    """Build native `(8, 128)` seat/glob/hero predicates for aligned 8-row blocks `[32:40], [72:80], [112:120]`."""
     r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
     m_seat = (
         (r8 >= 2) & (r8 <= 5),
@@ -1990,14 +2633,19 @@ def _make_sg_block_masks_8() -> tuple[
         r8 == 5,
         r8 == 4,
     )
-    return m_seat, m_glob
+    m_hero = (
+        r8 == 2,
+        r8 == 1,
+        r8 == 0,
+    )
+    return m_seat, m_glob, m_hero
 
 
 def _edit_scorer_all_k_sb_fwd_pallas(
     enc_sb: jax.Array,  # [n_sb, 128, W] mat_dtype (ZERO outer reshape/pad/slice/concat!)
     desc_w4: jax.Array,  # [n_tiles, 4, r_desc_pad, 128] u32
     w_tpe: jax.Array,  # [2*W, W] mat_dtype ([w_tp; w_te])
-    w_sg: jax.Array,  # [2*W, W] mat_dtype ([w_seat; w_glob])
+    w_sg: jax.Array,  # [2*W, W] (v7.2) or [3*W, W] ([w_seat; w_glob; w_hero_seat], v7.3)
     w_mid: jax.Array,  # [W, W] mat_dtype
     b_mid_8: jax.Array,  # [8, W] f32
     shared_128: jax.Array,  # [128, W] mat_dtype
@@ -2006,12 +2654,17 @@ def _edit_scorer_all_k_sb_fwd_pallas(
     n_sub: int,
     fp32_matmul: bool = False,
     interpret: bool = False,
+    cand_feat_pad: jax.Array | None = None,  # [n_tiles, n_cand, 16] mat_dtype (v7.3)
+    w_cf_t: jax.Array | None = None,  # [16, W] mat_dtype (v7.3)
 ) -> jax.Array:
     n_sb, s_sb, W = enc_sb.shape
     sb_tile = 2 * n_sub
     assert s_sb == 128 and (n_sb % sb_tile == 0), (
         f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
     )
+    has_v73 = cand_feat_pad is not None
+    w_sg_rows = 3 * W if has_v73 else 2 * W
+    assert w_sg.shape == (w_sg_rows, W), f"w_sg {w_sg.shape} != {(w_sg_rows, W)}"
     n_tiles = n_sb // sb_tile
     n_tok = sb_tile * 128
     n_cand = sb_tile * 96
@@ -2031,31 +2684,60 @@ def _edit_scorer_all_k_sb_fwd_pallas(
     w_mid = w_mid.astype(mat_dtype)
     shared_128 = shared_128.astype(mat_dtype)
     w_head_8 = w_head_8.astype(mat_dtype)
+    if has_v73:
+        assert w_cf_t is not None
+        cand_feat_pad = cand_feat_pad.astype(mat_dtype)
+        w_cf_t = w_cf_t.astype(mat_dtype)
 
-    def _fwd_kernel(
-        enc_ref,
-        desc_ref,
-        wtpe_ref,
-        wsg_ref,
-        wmid_ref,
-        bmid_ref,
-        sh_ref,
-        whead_ref,
-        out_ref,
-        meta_buf,
-        tr_buf,
-        mboth_sub,
-        msh_sub,
-        tpe_buf,
-        sg_raw_buf,
-        a_sub_buf,
-        h1_buf,
-    ):
-        # 1. Fused [N_tok, W] @ [2*W, W]^T || 2-word compact decode || zero-gsg 8-row-block seat+glob projection!
+    def _fwd_kernel(*refs):
+        idx = 0
+        enc_ref = refs[idx]
+        idx += 1
+        desc_ref = refs[idx]
+        idx += 1
+        cf_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wtpe_ref = refs[idx]
+        idx += 1
+        wsg_ref = refs[idx]
+        idx += 1
+        wcf_t_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wmid_ref = refs[idx]
+        idx += 1
+        bmid_ref = refs[idx]
+        idx += 1
+        sh_ref = refs[idx]
+        idx += 1
+        whead_ref = refs[idx]
+        idx += 1
+        out_ref = refs[idx]
+        idx += 1
+        meta_buf = refs[idx]
+        idx += 1
+        tr_buf = refs[idx]
+        idx += 1
+        mboth_sub = refs[idx]
+        idx += 1
+        msh_sub = refs[idx]
+        idx += 1
+        tpe_buf = refs[idx]
+        idx += 1
+        sg_raw_buf = refs[idx]
+        idx += 1
+        a_sub_buf = refs[idx]
+        idx += 1
+        h1_buf = refs[idx]
+
+        # 1. Fused [N_tok, W] @ [2*W, W]^T || 2-word compact decode || zero-gsg 8-row-block seat+glob(+hero) projection!
         tpe_buf[...] = lax.dot_general(
             enc_ref[...].reshape(n_tok, W), wtpe_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
-        _decode_all_k_compact_sb(desc_ref, meta_buf, n_cand=n_cand, r_desc_pad=r_desc_pad)
+        _decode_all_k_compact_sb(
+            desc_ref, meta_buf, n_cand=n_cand, r_desc_pad=r_desc_pad, include_chi_geom=has_v73
+        )
 
         for b in range(sb_tile):
             o = b * 24
@@ -2063,20 +2745,23 @@ def _edit_scorer_all_k_sb_fwd_pallas(
             sg_raw_buf[o + 8 : o + 16, :] = enc_ref[b, 72:80, :]
             sg_raw_buf[o + 16 : o + 24, :] = enc_ref[b, 112:120, :]
 
-        # Fused [N_sg, W] @ [2*W, W]^T -> reuse dead h1_buf[0:2*N_sg] (2*N_sg = N_cand/2!) and blend into tp!
+        # Fused [N_sg, W] @ [2*W or 3*W, W]^T -> stage in dead h1_buf (3*N_sg = 72*sb_tile <= 96*sb_tile = N_cand!)
         sg_proj = lax.dot_general(
             sg_raw_buf[...], wsg_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
         h1_buf[0:n_sg, :] = sg_proj[:, 0:W]
         h1_buf[n_sg : 2 * n_sg, :] = sg_proj[:, W : 2 * W]
+        if has_v73:
+            h1_buf[2 * n_sg : 3 * n_sg, :] = sg_proj[:, 2 * W : 3 * W]
 
-        m_seat_8, m_glob_8 = _make_sg_block_masks_8()
+        m_seat_8, m_glob_8, m_hero_8 = _make_sg_block_masks_8()
         for b in range(sb_tile):
             r_sb = b * 128
             o = b * 24
             for blk, off_sb in ((0, 32), (1, 72), (2, 112)):
                 ms = m_seat_8[blk]
                 mg = m_glob_8[blk]
+                mh = m_hero_8[blk]
                 for c in range(0, W, 128):
                     cur = tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, c : c + 128]
                     sp_v = h1_buf[o + blk * 8 : o + blk * 8 + 8, c : c + 128]
@@ -2084,13 +2769,30 @@ def _edit_scorer_all_k_sb_fwd_pallas(
                     tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, c : c + 128] = jnp.where(
                         ms, sp_v, jnp.where(mg, gp_v, cur)
                     )
+                    if has_v73:
+                        cur_r = tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, W + c : W + c + 128]
+                        hp_v = h1_buf[
+                            2 * n_sg + o + blk * 8 : 2 * n_sg + o + blk * 8 + 8, c : c + 128
+                        ]
+                        tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, W + c : W + c + 128] = jnp.where(
+                            mh, hp_v, cur_r
+                        )
 
-        # 2. Software-pipelined 1-SB fused M_both [96, 256] @ T_both [256, W] + shared [192, 128] @ sh128!
+        # 2. Software-pipelined 1-SB fused M_both [96, 256] @ T_both [256, W] + shared [192, 128] @ sh128 (+ cf)!
         exp_consts = _make_sb_expand_consts()
         meta_cache: list[Any] = [-1, None, None]
         sh128 = sh_ref[...]
         _expand_all_k_sb_192(
-            meta_buf, tr_buf, mboth_sub, msh_sub, 0, 0, meta_cache, exp_consts, mat_dtype=mat_dtype
+            meta_buf,
+            tr_buf,
+            mboth_sub,
+            msh_sub,
+            0,
+            0,
+            meta_cache,
+            exp_consts,
+            mat_dtype=mat_dtype,
+            has_v73=has_v73,
         )
 
         for s in range(n_sub):
@@ -2115,8 +2817,18 @@ def _edit_scorer_all_k_sb_fwd_pallas(
             a0 = lax.dot_general(mboth_sub[slot, 0:96, :], t0, (((1,), (0,)), ((), ())), **dot_kw)
             a1 = lax.dot_general(mboth_sub[slot, 96:192, :], t1, (((1,), (0,)), ((), ())), **dot_kw)
             a_sh = lax.dot_general(msh_sub[slot, :, :], sh128, (((1,), (0,)), ((), ())), **dot_kw)
-            a_sub_buf[slot, 0:96, :] = a0 + a_sh[0:96, :]
-            a_sub_buf[slot, 96:192, :] = a1 + a_sh[96:192, :]
+            if has_v73:
+                a_cf = lax.dot_general(
+                    cf_ref[r0_c : r0_c + 192, :],
+                    wcf_t_ref[...],
+                    (((1,), (0,)), ((), ())),
+                    **dot_kw,
+                )
+                a_sub_buf[slot, 0:96, :] = a0 + a_sh[0:96, :] + a_cf[0:96, :]
+                a_sub_buf[slot, 96:192, :] = a1 + a_sh[96:192, :] + a_cf[96:192, :]
+            else:
+                a_sub_buf[slot, 0:96, :] = a0 + a_sh[0:96, :]
+                a_sub_buf[slot, 96:192, :] = a1 + a_sh[96:192, :]
 
             if s + 1 < n_sub:
                 ns = s + 1
@@ -2130,6 +2842,7 @@ def _edit_scorer_all_k_sb_fwd_pallas(
                     meta_cache,
                     exp_consts,
                     mat_dtype=mat_dtype,
+                    has_v73=has_v73,
                 )
 
             _silu_l1_fwd_sb_192(a_sub_buf, slot, h1_buf, r0_c, W=W, mat_dtype=mat_dtype)
@@ -2148,6 +2861,34 @@ def _edit_scorer_all_k_sb_fwd_pallas(
             whead_v, tpe_buf[0:n_out, W : 2 * W], (((1,), (1,)), ((), ())), **dot_kw
         )
 
+    in_specs: list[Any] = [
+        pl.BlockSpec((sb_tile, 128, W), lambda bi: (bi, 0, 0)),
+        pl.BlockSpec((None, 4, r_desc_pad, 128), lambda bi: (bi, 0, 0, 0)),
+    ]
+    in_args: list[Any] = [enc_sb, desc_w4]
+    if has_v73:
+        in_specs.append(pl.BlockSpec((None, n_cand, _CAND_FEAT_COLS), lambda bi: (bi, 0, 0)))
+        in_args.append(cand_feat_pad)
+    in_specs.extend(
+        [
+            pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((w_sg_rows, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([w_tpe, w_sg])
+    if has_v73:
+        in_specs.append(pl.BlockSpec((_CAND_FEAT_COLS, W), lambda bi: (0, 0)))
+        in_args.append(w_cf_t)
+    in_specs.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((128, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([w_mid, b_mid_8, shared_128, w_head_8])
+
     scratch = (
         pltpu.VMEM((2, r_desc_pad, 128), jnp.uint32),  # meta_buf (2 words!)
         pltpu.VMEM((2, 128, 128), jnp.uint32),  # tr_buf (0.125 MiB!)
@@ -2163,16 +2904,7 @@ def _edit_scorer_all_k_sb_fwd_pallas(
         _fwd_kernel,
         out_shape=jax.ShapeDtypeStruct((n_tiles, _HEAD_CH_PAD, n_out), jnp.float32),
         grid=(n_tiles,),
-        in_specs=[
-            pl.BlockSpec((sb_tile, 128, W), lambda bi: (bi, 0, 0)),
-            pl.BlockSpec((None, 4, r_desc_pad, 128), lambda bi: (bi, 0, 0, 0)),
-            pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((8, W), lambda bi: (0, 0)),
-            pl.BlockSpec((128, W), lambda bi: (0, 0)),
-            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
-        ],
+        in_specs=in_specs,
         out_specs=pl.BlockSpec((None, _HEAD_CH_PAD, n_out), lambda bi: (bi, 0, 0)),
         scratch_shapes=scratch,
         compiler_params=make_tpu_compiler_params(
@@ -2180,16 +2912,7 @@ def _edit_scorer_all_k_sb_fwd_pallas(
         ),
         interpret=interpret_arg,
         name="edit_scorer_all_k_sb_vmem_fwd",
-    )(
-        enc_sb,
-        desc_w4,
-        w_tpe,
-        w_sg,
-        w_mid,
-        b_mid_8,
-        shared_128,
-        w_head_8,
-    )
+    )(*in_args)
 
 
 def _edit_scorer_all_k_sb_bwd_pallas(
@@ -2197,7 +2920,7 @@ def _edit_scorer_all_k_sb_bwd_pallas(
     desc_w4: jax.Array,  # [n_tiles, 4, r_desc_pad, 128] u32
     dy_8xn: jax.Array,  # [n_tiles, 8, N_out] f32
     w_tpe: jax.Array,  # [2*W, W] mat_dtype ([w_tp; w_te])
-    w_sg: jax.Array,  # [2*W, W] mat_dtype ([w_seat; w_glob])
+    w_sg: jax.Array,  # [2*W, W] (v7.2) or [3*W, W] ([w_seat; w_glob; w_hero_seat], v7.3)
     w_mid: jax.Array,  # [W, W] mat_dtype
     b_mid_8: jax.Array,  # [8, W] f32
     shared_128: jax.Array,  # [128, W] mat_dtype
@@ -2206,12 +2929,17 @@ def _edit_scorer_all_k_sb_bwd_pallas(
     n_sub: int,
     fp32_matmul: bool = False,
     interpret: bool = False,
+    cand_feat_pad: jax.Array | None = None,  # [n_tiles, n_cand, 16] mat_dtype (v7.3)
+    w_cf_t: jax.Array | None = None,  # [16, W] mat_dtype (v7.3)
 ):
     n_sb, s_sb, W = enc_sb.shape
     sb_tile = 2 * n_sub
     assert s_sb == 128 and (n_sb % sb_tile == 0), (
         f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
     )
+    has_v73 = cand_feat_pad is not None
+    w_sg_rows = 3 * W if has_v73 else 2 * W
+    assert w_sg.shape == (w_sg_rows, W), f"w_sg {w_sg.shape} != {(w_sg_rows, W)}"
     n_tiles = n_sb // sb_tile
     n_tok = sb_tile * 128
     n_cand = sb_tile * 96
@@ -2231,62 +2959,118 @@ def _edit_scorer_all_k_sb_bwd_pallas(
     w_mid = w_mid.astype(mat_dtype)
     shared_128 = shared_128.astype(mat_dtype)
     w_head_8 = w_head_8.astype(mat_dtype)
+    if has_v73:
+        assert w_cf_t is not None
+        cand_feat_pad = cand_feat_pad.astype(mat_dtype)
+        w_cf_t = w_cf_t.astype(mat_dtype)
 
-    def _bwd_kernel(
-        enc_ref,
-        desc_ref,
-        dy_ref,
-        wtpe_ref,
-        wsg_ref,
-        wmid_ref,
-        bmid_ref,
-        sh_ref,
-        whead_ref,
-        denc_out,
-        dwtpe_out,
-        dwsg_out,
-        dwmid_out,
-        dbmid_out,
-        dsh_out,
-        dwhead_out,
-        # Global FP32 dW accumulators (fused dwsg -> 1 GEMM + 1 RMW per tile!)
-        dwtpe_acc,
-        dwsg_acc,
-        dwmid_acc,
-        dbmid_acc,
-        dsh_acc,
-        dwhead_acc,
-        # Per-tile VMEM working buffers (< 28 MiB double-buffered even at n_sub=9!)
-        meta_buf,
-        tr_buf,
-        mboth_buf,
-        msh_buf,
-        tpe_buf,
-        sg_raw_buf,
-        a_sub_buf,
-        h1_buf,
-        h2_buf,
-        dsilu_a_buf,
-        dsilu_v_buf,
-        f32_tmp_buf,
-    ):
+    def _bwd_kernel(*refs):
+        idx = 0
+        enc_ref = refs[idx]
+        idx += 1
+        desc_ref = refs[idx]
+        idx += 1
+        cf_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dy_ref = refs[idx]
+        idx += 1
+        wtpe_ref = refs[idx]
+        idx += 1
+        wsg_ref = refs[idx]
+        idx += 1
+        wcf_t_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wmid_ref = refs[idx]
+        idx += 1
+        bmid_ref = refs[idx]
+        idx += 1
+        sh_ref = refs[idx]
+        idx += 1
+        whead_ref = refs[idx]
+        idx += 1
+
+        denc_out = refs[idx]
+        idx += 1
+        dwtpe_out = refs[idx]
+        idx += 1
+        dwsg_out = refs[idx]
+        idx += 1
+        dwcf_out = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwmid_out = refs[idx]
+        idx += 1
+        dbmid_out = refs[idx]
+        idx += 1
+        dsh_out = refs[idx]
+        idx += 1
+        dwhead_out = refs[idx]
+        idx += 1
+
+        # Global FP32 dW accumulators
+        dwtpe_acc = refs[idx]
+        idx += 1
+        dwsg_acc = refs[idx]
+        idx += 1
+        dwcf_acc = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwmid_acc = refs[idx]
+        idx += 1
+        dbmid_acc = refs[idx]
+        idx += 1
+        dsh_acc = refs[idx]
+        idx += 1
+        dwhead_acc = refs[idx]
+        idx += 1
+
+        # Per-tile VMEM working buffers
+        meta_buf = refs[idx]
+        idx += 1
+        tr_buf = refs[idx]
+        idx += 1
+        mboth_buf = refs[idx]
+        idx += 1
+        msh_buf = refs[idx]
+        idx += 1
+        tpe_buf = refs[idx]
+        idx += 1
+        sg_raw_buf = refs[idx]
+        idx += 1
+        a_sub_buf = refs[idx]
+        idx += 1
+        h1_buf = refs[idx]
+        idx += 1
+        h2_buf = refs[idx]
+        idx += 1
+        dsilu_a_buf = refs[idx]
+        idx += 1
+        dsilu_v_buf = refs[idx]
+        idx += 1
+        f32_tmp_buf = refs[idx]
+
         bi = pl.program_id(0)
 
         @pl.when(bi == 0)
         def _zero_accs():
-            z_2ww = jnp.zeros((2 * W, W), dtype=jnp.float32)
-            dwtpe_acc[...] = z_2ww
-            dwsg_acc[...] = z_2ww
+            dwtpe_acc[...] = jnp.zeros((2 * W, W), dtype=jnp.float32)
+            dwsg_acc[...] = jnp.zeros((w_sg_rows, W), dtype=jnp.float32)
+            if has_v73:
+                dwcf_acc[...] = jnp.zeros((W, _CAND_FEAT_COLS), dtype=jnp.float32)
             dwmid_acc[...] = jnp.zeros((W, W), dtype=jnp.float32)
             dbmid_acc[...] = jnp.zeros((8, W), dtype=jnp.float32)
             dsh_acc[...] = jnp.zeros((_SHARED_PAD, W), dtype=jnp.float32)
             dwhead_acc[...] = jnp.zeros((_HEAD_CH_PAD, W), dtype=jnp.float32)
 
-        # 1. Selective VMEM Remat: fused wtpe + 2-word decode + zero-gsg wsg + 1-SB M_both!
+        # 1. Selective VMEM Remat: fused wtpe + 2-word decode + zero-gsg wsg (+hero) + 1-SB M_both!
         tpe_buf[...] = lax.dot_general(
             enc_ref[...].reshape(n_tok, W), wtpe_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
-        _decode_all_k_compact_sb(desc_ref, meta_buf, n_cand=n_cand, r_desc_pad=r_desc_pad)
+        _decode_all_k_compact_sb(
+            desc_ref, meta_buf, n_cand=n_cand, r_desc_pad=r_desc_pad, include_chi_geom=has_v73
+        )
 
         for b in range(sb_tile):
             o = b * 24
@@ -2299,14 +3083,17 @@ def _edit_scorer_all_k_sb_bwd_pallas(
         ).astype(mat_dtype)
         h1_buf[0:n_sg, :] = sg_proj[:, 0:W]
         h1_buf[n_sg : 2 * n_sg, :] = sg_proj[:, W : 2 * W]
+        if has_v73:
+            h1_buf[2 * n_sg : 3 * n_sg, :] = sg_proj[:, 2 * W : 3 * W]
 
-        m_seat_8, m_glob_8 = _make_sg_block_masks_8()
+        m_seat_8, m_glob_8, m_hero_8 = _make_sg_block_masks_8()
         for b in range(sb_tile):
             r_sb = b * 128
             o = b * 24
             for blk, off_sb in ((0, 32), (1, 72), (2, 112)):
                 ms = m_seat_8[blk]
                 mg = m_glob_8[blk]
+                mh = m_hero_8[blk]
                 for c in range(0, W, 128):
                     cur = tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, c : c + 128]
                     sp_v = h1_buf[o + blk * 8 : o + blk * 8 + 8, c : c + 128]
@@ -2314,6 +3101,14 @@ def _edit_scorer_all_k_sb_bwd_pallas(
                     tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, c : c + 128] = jnp.where(
                         ms, sp_v, jnp.where(mg, gp_v, cur)
                     )
+                    if has_v73:
+                        cur_r = tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, W + c : W + c + 128]
+                        hp_v = h1_buf[
+                            2 * n_sg + o + blk * 8 : 2 * n_sg + o + blk * 8 + 8, c : c + 128
+                        ]
+                        tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, W + c : W + c + 128] = jnp.where(
+                            mh, hp_v, cur_r
+                        )
 
         exp_consts = _make_sb_expand_consts()
         meta_cache: list[Any] = [-1, None, None]
@@ -2328,6 +3123,7 @@ def _edit_scorer_all_k_sb_bwd_pallas(
             meta_cache,
             exp_consts,
             mat_dtype=mat_dtype,
+            has_v73=has_v73,
         )
 
         for s in range(n_sub):
@@ -2358,8 +3154,18 @@ def _edit_scorer_all_k_sb_bwd_pallas(
             a_sh = lax.dot_general(
                 msh_buf[r0_c : r0_c + 192, :], sh128, (((1,), (0,)), ((), ())), **dot_kw
             )
-            a_sub_buf[slot, 0:96, :] = a0 + a_sh[0:96, :]
-            a_sub_buf[slot, 96:192, :] = a1 + a_sh[96:192, :]
+            if has_v73:
+                a_cf = lax.dot_general(
+                    cf_ref[r0_c : r0_c + 192, :],
+                    wcf_t_ref[...],
+                    (((1,), (0,)), ((), ())),
+                    **dot_kw,
+                )
+                a_sub_buf[slot, 0:96, :] = a0 + a_sh[0:96, :] + a_cf[0:96, :]
+                a_sub_buf[slot, 96:192, :] = a1 + a_sh[96:192, :] + a_cf[96:192, :]
+            else:
+                a_sub_buf[slot, 0:96, :] = a0 + a_sh[0:96, :]
+                a_sub_buf[slot, 96:192, :] = a1 + a_sh[96:192, :]
 
             if s + 1 < n_sub:
                 _expand_all_k_sb_192(
@@ -2372,6 +3178,7 @@ def _edit_scorer_all_k_sb_bwd_pallas(
                     meta_cache,
                     exp_consts,
                     mat_dtype=mat_dtype,
+                    has_v73=has_v73,
                 )
 
             _silu_l1_fwd_sb_192(
@@ -2449,14 +3256,18 @@ def _edit_scorer_all_k_sb_bwd_pallas(
                     mat_dtype=mat_dtype,
                 )
 
-        # Single batched shared-table gradient GEMM + ONE dsh_acc VMEM RMW per tile (zero inner-loop VMEM_RAW_WAIT!)
+        # Single batched shared-table gradient GEMM (+ cand_feat GEMM in v7.3)
         dsh_128 = lax.dot_general(
             msh_buf[...], h1_buf[0:n_cand, :], (((0,), (0,)), ((), ())), **dot_kw
         )
         dsh_acc[...] = dsh_acc[...] + dsh_128[0:_SHARED_PAD, :]
+        if has_v73:
+            dwcf_acc[...] = dwcf_acc[...] + lax.dot_general(
+                h1_buf[0:n_cand, :], cf_ref[...], (((0,), (0,)), ((), ())), **dot_kw
+            )
 
-        # 5. Split seat & glob grads out of tpe_buf[:, 0:W] into dead h1_buf[0:N_sg] & h2_buf[0:N_sg]
-        #    and zero seat/glob rows in tpe_buf[:, 0:W] so dwtpe_acc and denc_out have exact 0 seat/glob leakage!
+        # 5. Split seat & glob (and hero from T_right in v7.3) grads into dead h1/h2/dsilu_a
+        #    and zero seat/glob/hero rows in tpe_buf so dwtpe_acc and denc_out have exact 0 leakage!
         z8_128 = jnp.zeros((8, 128), dtype=mat_dtype)
         for b in range(sb_tile):
             r_sb = b * 128
@@ -2465,6 +3276,7 @@ def _edit_scorer_all_k_sb_bwd_pallas(
                 ms = m_seat_8[blk]
                 mg = m_glob_8[blk]
                 msg = ms | mg
+                mh = m_hero_8[blk]
                 for c in range(0, W, 128):
                     v = tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, c : c + 128]
                     h1_buf[o + blk * 8 : o + blk * 8 + 8, c : c + 128] = jnp.where(ms, v, z8_128)
@@ -2472,12 +3284,25 @@ def _edit_scorer_all_k_sb_bwd_pallas(
                     tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, c : c + 128] = jnp.where(
                         msg, z8_128, v
                     )
+                    if has_v73:
+                        v_r = tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, W + c : W + c + 128]
+                        dsilu_a_buf[o + blk * 8 : o + blk * 8 + 8, c : c + 128] = jnp.where(
+                            mh, v_r, z8_128
+                        )
+                        tpe_buf[r_sb + off_sb : r_sb + off_sb + 8, W + c : W + c + 128] = jnp.where(
+                            mh, z8_128, v_r
+                        )
 
         # Backprop token projections (ONE fused dwtpe + ONE fused dwsg) + direct write to denc_out!
         dwtpe_acc[...] = dwtpe_acc[...] + lax.dot_general(
             tpe_buf[...], enc_ref[...].reshape(n_tok, W), (((0,), (0,)), ((), ())), **dot_kw
         )
-        dsg_all = jnp.concatenate([h1_buf[0:n_sg, :], h2_buf[0:n_sg, :]], axis=1)
+        if has_v73:
+            dsg_all = jnp.concatenate(
+                [h1_buf[0:n_sg, :], h2_buf[0:n_sg, :], dsilu_a_buf[0:n_sg, :]], axis=1
+            )
+        else:
+            dsg_all = jnp.concatenate([h1_buf[0:n_sg, :], h2_buf[0:n_sg, :]], axis=1)
         dwsg_acc[...] = dwsg_acc[...] + lax.dot_general(
             dsg_all, sg_raw_buf[...], (((0,), (0,)), ((), ())), **dot_kw
         )
@@ -2491,7 +3316,7 @@ def _edit_scorer_all_k_sb_bwd_pallas(
             dsg_all, wsg_ref[...], (((1,), (0,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
 
-        # Merge disjoint seat+glob grads directly into ONLY the 3 aligned 8-row blocks per SB (pure BF16 select!)
+        # Merge disjoint seat+glob(+hero on m_hero subset of m_seat) grads directly into 3 aligned blocks per SB!
         for b in range(sb_tile):
             o = b * 24
             for blk, off_sb in ((0, 32), (1, 72), (2, 112)):
@@ -2505,99 +3330,283 @@ def _edit_scorer_all_k_sb_bwd_pallas(
         def _flush():
             dwtpe_out[...] = dwtpe_acc[...]
             dwsg_out[...] = dwsg_acc[...]
+            if has_v73:
+                dwcf_out[...] = dwcf_acc[...]
             dwmid_out[...] = dwmid_acc[...]
             dbmid_out[...] = dbmid_acc[...]
             dsh_out[...] = dsh_acc[...]
             dwhead_out[...] = dwhead_acc[...]
 
-    out_shape = (
-        jax.ShapeDtypeStruct((n_sb, 128, W), mat_dtype),
-        jax.ShapeDtypeStruct((2 * W, W), jnp.float32),
-        jax.ShapeDtypeStruct((2 * W, W), jnp.float32),
-        jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((8, W), jnp.float32),
-        jax.ShapeDtypeStruct((_SHARED_PAD, W), jnp.float32),
-        jax.ShapeDtypeStruct((_HEAD_CH_PAD, W), jnp.float32),
-    )
-    in_specs = [
+    in_specs: list[Any] = [
         pl.BlockSpec((sb_tile, 128, W), lambda bi: (bi, 0, 0)),
         pl.BlockSpec((None, 4, r_desc_pad, 128), lambda bi: (bi, 0, 0, 0)),
-        pl.BlockSpec((None, _HEAD_CH_PAD, n_out), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((8, W), lambda bi: (0, 0)),
-        pl.BlockSpec((128, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
     ]
-    out_specs = (
+    in_args: list[Any] = [enc_sb, desc_w4]
+    if has_v73:
+        in_specs.append(pl.BlockSpec((None, n_cand, _CAND_FEAT_COLS), lambda bi: (bi, 0, 0)))
+        in_args.append(cand_feat_pad)
+    in_specs.extend(
+        [
+            pl.BlockSpec((None, _HEAD_CH_PAD, n_out), lambda bi: (bi, 0, 0)),
+            pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((w_sg_rows, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([dy_8xn, w_tpe, w_sg])
+    if has_v73:
+        in_specs.append(pl.BlockSpec((_CAND_FEAT_COLS, W), lambda bi: (0, 0)))
+        in_args.append(w_cf_t)
+    in_specs.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((128, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([w_mid, b_mid_8, shared_128, w_head_8])
+
+    out_shape_list: list[Any] = [
+        jax.ShapeDtypeStruct((n_sb, 128, W), mat_dtype),
+        jax.ShapeDtypeStruct((2 * W, W), jnp.float32),
+        jax.ShapeDtypeStruct((w_sg_rows, W), jnp.float32),
+    ]
+    out_specs_list: list[Any] = [
         pl.BlockSpec((sb_tile, 128, W), lambda bi: (bi, 0, 0)),
         pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((2 * W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((8, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_SHARED_PAD, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        pl.BlockSpec((w_sg_rows, W), lambda bi: (0, 0)),
+    ]
+    if has_v73:
+        out_shape_list.append(jax.ShapeDtypeStruct((W, _CAND_FEAT_COLS), jnp.float32))
+        out_specs_list.append(pl.BlockSpec((W, _CAND_FEAT_COLS), lambda bi: (0, 0)))
+    out_shape_list.extend(
+        [
+            jax.ShapeDtypeStruct((W, W), jnp.float32),
+            jax.ShapeDtypeStruct((8, W), jnp.float32),
+            jax.ShapeDtypeStruct((_SHARED_PAD, W), jnp.float32),
+            jax.ShapeDtypeStruct((_HEAD_CH_PAD, W), jnp.float32),
+        ]
     )
-    scratch = (
+    out_specs_list.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_SHARED_PAD, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+
+    scratch_list: list[Any] = [
         pltpu.VMEM((2 * W, W), jnp.float32),  # dwtpe_acc
-        pltpu.VMEM((2 * W, W), jnp.float32),  # dwsg_acc
-        pltpu.VMEM((W, W), jnp.float32),  # dwmid_acc
-        pltpu.VMEM((8, W), jnp.float32),  # dbmid_acc
-        pltpu.VMEM((_SHARED_PAD, W), jnp.float32),  # dsh_acc
-        pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),  # dwhead_acc
-        pltpu.VMEM((2, r_desc_pad, 128), jnp.uint32),  # meta_buf
-        pltpu.VMEM((2, 128, 128), jnp.uint32),  # tr_buf
-        pltpu.VMEM((n_cand, 256), mat_dtype),  # mboth_buf
-        pltpu.VMEM((n_cand, 128), mat_dtype),  # msh_buf
-        pltpu.VMEM((n_tok, 2 * W), mat_dtype),  # tpe_buf (-> mid -> dtpe)
-        pltpu.VMEM((n_sg, W), mat_dtype),  # sg_raw_buf
-        pltpu.VMEM((2, 192, W), jnp.float32),  # a_sub_buf
-        pltpu.VMEM((n_cand, W), mat_dtype),  # h1_buf (-> da -> dsp -> d_sg_raw)
-        pltpu.VMEM((n_out, W), mat_dtype),  # h2_buf (-> dv_m -> dgp)
-        pltpu.VMEM((n_cand, W), mat_dtype),  # dsilu_a_buf
-        pltpu.VMEM((n_cand, W), mat_dtype),  # dsilu_v_buf
-        pltpu.VMEM((n_out, W), jnp.float32),  # f32_tmp_buf (dh2_f -> dh1_mm)
+        pltpu.VMEM((w_sg_rows, W), jnp.float32),  # dwsg_acc
+    ]
+    if has_v73:
+        scratch_list.append(pltpu.VMEM((W, _CAND_FEAT_COLS), jnp.float32))  # dwcf_acc
+    scratch_list.extend(
+        [
+            pltpu.VMEM((W, W), jnp.float32),  # dwmid_acc
+            pltpu.VMEM((8, W), jnp.float32),  # dbmid_acc
+            pltpu.VMEM((_SHARED_PAD, W), jnp.float32),  # dsh_acc
+            pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),  # dwhead_acc
+            pltpu.VMEM((2, r_desc_pad, 128), jnp.uint32),  # meta_buf
+            pltpu.VMEM((2, 128, 128), jnp.uint32),  # tr_buf
+            pltpu.VMEM((n_cand, 256), mat_dtype),  # mboth_buf
+            pltpu.VMEM((n_cand, 128), mat_dtype),  # msh_buf
+            pltpu.VMEM((n_tok, 2 * W), mat_dtype),  # tpe_buf (-> mid -> dtpe)
+            pltpu.VMEM((n_sg, W), mat_dtype),  # sg_raw_buf
+            pltpu.VMEM((2, 192, W), jnp.float32),  # a_sub_buf
+            pltpu.VMEM((n_cand, W), mat_dtype),  # h1_buf (-> da -> dsp -> d_sg_raw)
+            pltpu.VMEM((n_out, W), mat_dtype),  # h2_buf (-> dv_m -> dgp)
+            pltpu.VMEM((n_cand, W), mat_dtype),  # dsilu_a_buf (-> d_hero in v7.3)
+            pltpu.VMEM((n_cand, W), mat_dtype),  # dsilu_v_buf
+            pltpu.VMEM((n_out, W), jnp.float32),  # f32_tmp_buf (dh2_f -> dh1_mm)
+        ]
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
         _bwd_kernel,
-        out_shape=out_shape,
+        out_shape=tuple(out_shape_list),
         grid=(n_tiles,),
         in_specs=in_specs,
-        out_specs=out_specs,
-        scratch_shapes=scratch,
+        out_specs=tuple(out_specs_list),
+        scratch_shapes=tuple(scratch_list),
         compiler_params=make_tpu_compiler_params(
             ("arbitrary",), vmem_limit_mib=92, fuse_transposed_lhs=True, interpret=interpret
         ),
         interpret=interpret_arg,
         name="edit_scorer_all_k_sb_vmem_bwd",
-    )(
-        enc_sb,
-        desc_w4,
-        dy_8xn,
-        w_tpe,
-        w_sg,
-        w_mid,
-        b_mid_8,
-        shared_128,
-        w_head_8,
-    )
+    )(*in_args)
 
 
-def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False, n_sub: int = 9):
+def _make_all_k_sb_core_op(
+    *, fp32_matmul: bool = False, interpret: bool = False, n_sub: int = 9, has_v73: bool = False
+):
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     sb_tile = 2 * n_sub
 
+    if not has_v73:
+
+        @jax.custom_vjp
+        def _core_op(
+            enc_sb: jax.Array,  # [n_sb, 128, W] (ZERO outer reshape/pad/slice/concat!)
+            desc_bk: jax.Array,  # [orig_B, 32, 16] i8
+            valid_bk: jax.Array,  # [orig_B, 32] bool
+            w_tp: jax.Array,
+            w_te: jax.Array,
+            w_seat: jax.Array,
+            w_glob: jax.Array,
+            w_mid: jax.Array,
+            b_mid: jax.Array,
+            shared_40: jax.Array,
+            w_head_8: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            n_sb, _, W = enc_sb.shape
+            orig_B = valid_bk.shape[0]
+            n_tiles = n_sb // sb_tile
+            enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
+            desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
+            bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
+            b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
+            w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
+            w_sg_m = jnp.concatenate([w_seat.astype(mat_dtype), w_glob.astype(mat_dtype)], axis=0)
+            sh_128 = jnp.pad(
+                shared_40.astype(mat_dtype),
+                ((0, 128 - _SHARED_PAD), (0, 0)),
+                constant_values=jnp.asarray(0.0, dtype=mat_dtype),
+            )
+            out_8 = _edit_scorer_all_k_sb_fwd_pallas(
+                enc_m,
+                desc_w4,
+                w_tpe_m,
+                w_sg_m,
+                w_mid.astype(mat_dtype),
+                b_mid_8,
+                sh_128,
+                w_head_8.astype(mat_dtype),
+                n_sub=n_sub,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            return _unpack_head_out_all_k_sb(out_8, orig_B, n_sub=n_sub)
+
+        def _fwd(
+            enc_sb, desc_bk, valid_bk, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8
+        ):
+            n_sb, _, W = enc_sb.shape
+            orig_B = valid_bk.shape[0]
+            n_tiles = n_sb // sb_tile
+            enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
+            desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
+            bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
+            b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
+            w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
+            w_sg_m = jnp.concatenate([w_seat.astype(mat_dtype), w_glob.astype(mat_dtype)], axis=0)
+            w_mid_m = w_mid.astype(mat_dtype)
+            sh_128 = jnp.pad(
+                shared_40.astype(mat_dtype),
+                ((0, 128 - _SHARED_PAD), (0, 0)),
+                constant_values=jnp.asarray(0.0, dtype=mat_dtype),
+            )
+            wh_m = w_head_8.astype(mat_dtype)
+            out_8 = _edit_scorer_all_k_sb_fwd_pallas(
+                enc_m,
+                desc_w4,
+                w_tpe_m,
+                w_sg_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                n_sub=n_sub,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            dt_carriers = tuple(
+                jnp.empty((0,), dtype=a.dtype)
+                for a in (enc_sb, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
+            )
+            res = (
+                enc_m,
+                desc_w4,
+                valid_bk,
+                w_tpe_m,
+                w_sg_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                dt_carriers,
+            )
+            return _unpack_head_out_all_k_sb(out_8, orig_B, n_sub=n_sub), res
+
+        def _bwd(res, g_outs):
+            (
+                enc_m,
+                desc_w4,
+                valid_bk,
+                w_tpe_m,
+                w_sg_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                dt_carriers,
+            ) = res
+            d_raw_out, d_q_rk4 = g_outs
+            n_sb, _, W = enc_m.shape
+            n_tiles = n_sb // sb_tile
+            dy_8 = _pack_dy_all_k_sb(d_raw_out, d_q_rk4, valid_bk, n_tiles, n_sub=n_sub)
+            (
+                d_enc_sb,
+                dw_tpe,
+                dw_sg,
+                dw_mid,
+                db_mid_8,
+                d_sh40,
+                dw_head8,
+            ) = _edit_scorer_all_k_sb_bwd_pallas(
+                enc_m,
+                desc_w4,
+                dy_8,
+                w_tpe_m,
+                w_sg_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                n_sub=n_sub,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            dw_tp = dw_tpe[0:W, :]
+            dw_te = dw_tpe[W : 2 * W, :]
+            dw_seat = dw_sg[0:W, :]
+            dw_glob = dw_sg[W : 2 * W, :]
+            db_mid = jnp.sum(db_mid_8, axis=0)
+            d_enc_out = (
+                d_enc_sb
+                if d_enc_sb.dtype == dt_carriers[0].dtype
+                else d_enc_sb.astype(dt_carriers[0].dtype)
+            )
+            raw_w_grads = (dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid, d_sh40, dw_head8)
+            typed_w = tuple(g.astype(c.dtype) for g, c in zip(raw_w_grads, dt_carriers[1:]))
+            return (d_enc_out, None, None, *typed_w)
+
+        _core_op.defvjp(_fwd, _bwd)
+        return _core_op
+
     @jax.custom_vjp
-    def _core_op(
-        enc_sb: jax.Array,  # [n_sb, 128, W] (ZERO outer reshape/pad/slice/concat!)
+    def _core_op_v73(
+        enc_sb: jax.Array,  # [n_sb, 128, W]
         desc_bk: jax.Array,  # [orig_B, 32, 16] i8
         valid_bk: jax.Array,  # [orig_B, 32] bool
+        cand_feat_bk: jax.Array,  # [orig_B, 32, 16] bf16/u16/f32
         w_tp: jax.Array,
         w_te: jax.Array,
         w_seat: jax.Array,
         w_glob: jax.Array,
+        w_hero: jax.Array,
+        w_cand_feat: jax.Array,
         w_mid: jax.Array,
         b_mid: jax.Array,
         shared_40: jax.Array,
@@ -2608,10 +3617,14 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
         n_tiles = n_sb // sb_tile
         enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
         desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
+        cf_p = _pack_cand_feat_all_k_sb(cand_feat_bk, valid_bk, n_tiles, mat_dtype, n_sub=n_sub)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
         w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
-        w_sg_m = jnp.concatenate([w_seat.astype(mat_dtype), w_glob.astype(mat_dtype)], axis=0)
+        w_sgh_m = jnp.concatenate(
+            [w_seat.astype(mat_dtype), w_glob.astype(mat_dtype), w_hero.astype(mat_dtype)], axis=0
+        )
+        w_cf_t_m = jnp.swapaxes(w_cand_feat.astype(mat_dtype), 0, 1)
         sh_128 = jnp.pad(
             shared_40.astype(mat_dtype),
             ((0, 128 - _SHARED_PAD), (0, 0)),
@@ -2621,7 +3634,7 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
             enc_m,
             desc_w4,
             w_tpe_m,
-            w_sg_m,
+            w_sgh_m,
             w_mid.astype(mat_dtype),
             b_mid_8,
             sh_128,
@@ -2629,21 +3642,40 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
             n_sub=n_sub,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            cand_feat_pad=cf_p,
+            w_cf_t=w_cf_t_m,
         )
         return _unpack_head_out_all_k_sb(out_8, orig_B, n_sub=n_sub)
 
-    def _fwd(
-        enc_sb, desc_bk, valid_bk, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8
+    def _fwd_v73(
+        enc_sb,
+        desc_bk,
+        valid_bk,
+        cand_feat_bk,
+        w_tp,
+        w_te,
+        w_seat,
+        w_glob,
+        w_hero,
+        w_cand_feat,
+        w_mid,
+        b_mid,
+        shared_40,
+        w_head_8,
     ):
         n_sb, _, W = enc_sb.shape
         orig_B = valid_bk.shape[0]
         n_tiles = n_sb // sb_tile
         enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
         desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
+        cf_p = _pack_cand_feat_all_k_sb(cand_feat_bk, valid_bk, n_tiles, mat_dtype, n_sub=n_sub)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
         w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
-        w_sg_m = jnp.concatenate([w_seat.astype(mat_dtype), w_glob.astype(mat_dtype)], axis=0)
+        w_sgh_m = jnp.concatenate(
+            [w_seat.astype(mat_dtype), w_glob.astype(mat_dtype), w_hero.astype(mat_dtype)], axis=0
+        )
+        w_cf_t_m = jnp.swapaxes(w_cand_feat.astype(mat_dtype), 0, 1)
         w_mid_m = w_mid.astype(mat_dtype)
         sh_128 = jnp.pad(
             shared_40.astype(mat_dtype),
@@ -2655,7 +3687,7 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
             enc_m,
             desc_w4,
             w_tpe_m,
-            w_sg_m,
+            w_sgh_m,
             w_mid_m,
             b_mid_8,
             sh_128,
@@ -2663,17 +3695,33 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
             n_sub=n_sub,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            cand_feat_pad=cf_p,
+            w_cf_t=w_cf_t_m,
         )
         dt_carriers = tuple(
             jnp.empty((0,), dtype=a.dtype)
-            for a in (enc_sb, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
+            for a in (
+                enc_sb,
+                w_tp,
+                w_te,
+                w_seat,
+                w_glob,
+                w_hero,
+                w_cand_feat,
+                w_mid,
+                b_mid,
+                shared_40,
+                w_head_8,
+            )
         )
         res = (
             enc_m,
             desc_w4,
+            cf_p,
             valid_bk,
             w_tpe_m,
-            w_sg_m,
+            w_sgh_m,
+            w_cf_t_m,
             w_mid_m,
             b_mid_8,
             sh_128,
@@ -2682,13 +3730,15 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
         )
         return _unpack_head_out_all_k_sb(out_8, orig_B, n_sub=n_sub), res
 
-    def _bwd(res, g_outs):
+    def _bwd_v73(res, g_outs):
         (
             enc_m,
             desc_w4,
+            cf_p,
             valid_bk,
             w_tpe_m,
-            w_sg_m,
+            w_sgh_m,
+            w_cf_t_m,
             w_mid_m,
             b_mid_8,
             sh_128,
@@ -2702,7 +3752,8 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
         (
             d_enc_sb,
             dw_tpe,
-            dw_sg,
+            dw_sgh,
+            dw_cf,
             dw_mid,
             db_mid_8,
             d_sh40,
@@ -2712,7 +3763,7 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
             desc_w4,
             dy_8,
             w_tpe_m,
-            w_sg_m,
+            w_sgh_m,
             w_mid_m,
             b_mid_8,
             sh_128,
@@ -2720,43 +3771,61 @@ def _make_all_k_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False
             n_sub=n_sub,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            cand_feat_pad=cf_p,
+            w_cf_t=w_cf_t_m,
         )
         dw_tp = dw_tpe[0:W, :]
         dw_te = dw_tpe[W : 2 * W, :]
-        dw_seat = dw_sg[0:W, :]
-        dw_glob = dw_sg[W : 2 * W, :]
+        dw_seat = dw_sgh[0:W, :]
+        dw_glob = dw_sgh[W : 2 * W, :]
+        dw_hero = dw_sgh[2 * W : 3 * W, :]
         db_mid = jnp.sum(db_mid_8, axis=0)
         d_enc_out = (
             d_enc_sb
             if d_enc_sb.dtype == dt_carriers[0].dtype
             else d_enc_sb.astype(dt_carriers[0].dtype)
         )
-        raw_w_grads = (dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid, d_sh40, dw_head8)
+        raw_w_grads = (
+            dw_tp,
+            dw_te,
+            dw_seat,
+            dw_glob,
+            dw_hero,
+            dw_cf,
+            dw_mid,
+            db_mid,
+            d_sh40,
+            dw_head8,
+        )
         typed_w = tuple(g.astype(c.dtype) for g, c in zip(raw_w_grads, dt_carriers[1:]))
-        return (d_enc_out, None, None, *typed_w)
+        return (d_enc_out, None, None, None, *typed_w)
 
-    _core_op.defvjp(_fwd, _bwd)
-    return _core_op
-
-
-_ALL_K_CORE_CACHE: dict[tuple[bool, bool, int], Any] = {}
-_ALL_K_SB_CORE_CACHE: dict[tuple[bool, bool, int], Any] = {}
+    _core_op_v73.defvjp(_fwd_v73, _bwd_v73)
+    return _core_op_v73
 
 
-def _get_all_k_core_op(*, fp32_matmul: bool, interpret: bool, n_sb: int):
-    key = (bool(fp32_matmul), bool(interpret), int(n_sb))
+_ALL_K_CORE_CACHE: dict[tuple[bool, bool, int, bool], Any] = {}
+_ALL_K_SB_CORE_CACHE: dict[tuple[bool, bool, int, bool], Any] = {}
+
+
+def _get_all_k_core_op(*, fp32_matmul: bool, interpret: bool, n_sb: int, has_v73: bool = False):
+    key = (bool(fp32_matmul), bool(interpret), int(n_sb), bool(has_v73))
     op = _ALL_K_CORE_CACHE.get(key)
     if op is None:
-        op = _make_all_k_core_op(fp32_matmul=fp32_matmul, interpret=interpret, n_sb=n_sb)
+        op = _make_all_k_core_op(
+            fp32_matmul=fp32_matmul, interpret=interpret, n_sb=n_sb, has_v73=has_v73
+        )
         _ALL_K_CORE_CACHE[key] = op
     return op
 
 
-def _get_all_k_sb_core_op(*, fp32_matmul: bool, interpret: bool, n_sub: int):
-    key = (bool(fp32_matmul), bool(interpret), int(n_sub))
+def _get_all_k_sb_core_op(*, fp32_matmul: bool, interpret: bool, n_sub: int, has_v73: bool = False):
+    key = (bool(fp32_matmul), bool(interpret), int(n_sub), bool(has_v73))
     op = _ALL_K_SB_CORE_CACHE.get(key)
     if op is None:
-        op = _make_all_k_sb_core_op(fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub)
+        op = _make_all_k_sb_core_op(
+            fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub, has_v73=has_v73
+        )
         _ALL_K_SB_CORE_CACHE[key] = op
     return op
 
@@ -2770,6 +3839,7 @@ def edit_scorer_all_k_vmem(
     cand_game_id: jax.Array | None = None,  # [TC] i32 (only used if falling back to ragged)
     *,
     desc_bk: jax.Array | None = None,  # [B, 32, 16] i8 (Wave-8 host-preformatted fast path!)
+    cand_feat_bf16: jax.Array | None = None,  # [B, 32, 16] bf16/u16 (Stage S4 v7.3 cand features)
     cand_offsets: jax.Array | None = None,  # [B] i32
     legal_counts: jax.Array | None = None,  # [B] i32
     legal_mask: jax.Array | None = None,  # [B, 32] bool (optional alternative to legal_counts)
@@ -2785,11 +3855,12 @@ def edit_scorer_all_k_vmem(
     | None = None,  # [n_sb, 128, W] 3-game packed backbone output (ZERO HBM copy!)
     orig_B: int | None = None,  # Original unpadded batch size B <= n_sb * 3
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-    """Wave-8.5C SOL VMEM Pallas All-K EditScorer (drop-in for `edit_scorer_forward`).
+    """Wave-8.5C / Stage S4 v7.3 SOL VMEM Pallas All-K EditScorer (drop-in for `edit_scorer_forward`).
 
     When `enc_sb [n_sb, 128, W]` is provided, consumes 3-game backbone superblocks directly in
     `6`-game (`2`-SB = `[256, W]`) sub-blocks with ZERO outer HBM reshape/pad/slice/concat on
-    `enc_sb` or `d_enc_sb`. Otherwise preserves the 7-game `[B, 39, W]` path 100% unchanged.
+    `enc_sb` or `d_enc_sb`. When `scorer.w_hero_seat` is absent (`wire_version == 6`), runs the
+    unmodified `v7.2` path with zero extra VMEM/FLOPs.
     """
     if enc_sb is not None:
         if orig_B is not None:
@@ -2846,6 +3917,21 @@ def edit_scorer_all_k_vmem(
     else:
         use_q_rank4 = bool(return_q_rank4) and has_q_rank4_w
 
+    has_v73 = "scorer.w_hero_seat" in params
+    mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
+    cf_use: jax.Array | None = None
+    if has_v73:
+        assert "scorer.chi_geom_emb" in params and "scorer.w_cand_feat" in params, (
+            "v7.3 EditScorer requires scorer.w_hero_seat, scorer.chi_geom_emb, and scorer.w_cand_feat"
+        )
+        if cand_feat_bf16 is None:
+            cf_use = jnp.zeros((B, _K_MAX, _CAND_FEAT_COLS), dtype=mat_dtype)
+        else:
+            assert cand_feat_bf16.shape == (B, _K_MAX, _CAND_FEAT_COLS), (
+                f"cand_feat_bf16 shape {cand_feat_bf16.shape} != {(B, _K_MAX, _CAND_FEAT_COLS)}"
+            )
+            cf_use = cand_feat_bf16
+
     shared_40 = _pack_shared_table_40(params, fp32_matmul=fp32_matmul)
     w_head_8 = _pack_w_head_8(params, use_q_rank4=use_q_rank4, fp32_matmul=fp32_matmul)
 
@@ -2860,41 +3946,81 @@ def edit_scorer_all_k_vmem(
             f"sb_per_tile={n_sub} invalid for n_sb={n_sb_in}"
         )
         core_sb_op = _get_all_k_sb_core_op(
-            fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub
+            fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub, has_v73=has_v73
         )
-        raw_out_bk, q_rk4_raw_bk = core_sb_op(
-            enc_sb,
-            desc_bk_use,
-            valid_bk,
-            params["scorer.w_tile_prim"],
-            params["scorer.w_tile_edit"],
-            params["scorer.w_seat"],
-            params["scorer.w_glob"],
-            params["scorer.w_mid"],
-            params["scorer.b_mid"],
-            shared_40,
-            w_head_8,
-        )
+        if has_v73:
+            assert cf_use is not None
+            raw_out_bk, q_rk4_raw_bk = core_sb_op(
+                enc_sb,
+                desc_bk_use,
+                valid_bk,
+                cf_use,
+                params["scorer.w_tile_prim"],
+                params["scorer.w_tile_edit"],
+                params["scorer.w_seat"],
+                params["scorer.w_glob"],
+                params["scorer.w_hero_seat"],
+                params["scorer.w_cand_feat"],
+                params["scorer.w_mid"],
+                params["scorer.b_mid"],
+                shared_40,
+                w_head_8,
+            )
+        else:
+            raw_out_bk, q_rk4_raw_bk = core_sb_op(
+                enc_sb,
+                desc_bk_use,
+                valid_bk,
+                params["scorer.w_tile_prim"],
+                params["scorer.w_tile_edit"],
+                params["scorer.w_seat"],
+                params["scorer.w_glob"],
+                params["scorer.w_mid"],
+                params["scorer.b_mid"],
+                shared_40,
+                w_head_8,
+            )
     else:
         assert encoded is not None
         n_sb = _choose_sb_per_tile_all_k(B) if sb_per_tile is None else int(sb_per_tile)
         assert n_sb in (_SB_PER_TILE_K, _SB_PER_TILE_K_LARGE), (
             f"sb_per_tile must be 4 or 8, got {n_sb}"
         )
-        core_op = _get_all_k_core_op(fp32_matmul=fp32_matmul, interpret=interpret, n_sb=n_sb)
-        raw_out_bk, q_rk4_raw_bk = core_op(
-            encoded,
-            desc_bk_use,
-            valid_bk,
-            params["scorer.w_tile_prim"],
-            params["scorer.w_tile_edit"],
-            params["scorer.w_seat"],
-            params["scorer.w_glob"],
-            params["scorer.w_mid"],
-            params["scorer.b_mid"],
-            shared_40,
-            w_head_8,
+        core_op = _get_all_k_core_op(
+            fp32_matmul=fp32_matmul, interpret=interpret, n_sb=n_sb, has_v73=has_v73
         )
+        if has_v73:
+            assert cf_use is not None
+            raw_out_bk, q_rk4_raw_bk = core_op(
+                encoded,
+                desc_bk_use,
+                valid_bk,
+                cf_use,
+                params["scorer.w_tile_prim"],
+                params["scorer.w_tile_edit"],
+                params["scorer.w_seat"],
+                params["scorer.w_glob"],
+                params["scorer.w_hero_seat"],
+                params["scorer.w_cand_feat"],
+                params["scorer.w_mid"],
+                params["scorer.b_mid"],
+                shared_40,
+                w_head_8,
+            )
+        else:
+            raw_out_bk, q_rk4_raw_bk = core_op(
+                encoded,
+                desc_bk_use,
+                valid_bk,
+                params["scorer.w_tile_prim"],
+                params["scorer.w_tile_edit"],
+                params["scorer.w_seat"],
+                params["scorer.w_glob"],
+                params["scorer.w_mid"],
+                params["scorer.b_mid"],
+                shared_40,
+                w_head_8,
+            )
 
     vf = valid_bk.astype(jnp.float32)
     if use_q_rank4:
@@ -2965,16 +4091,49 @@ def _pack_encoded_chosen(
     return tiles, seats, glob
 
 
+def _pack_hero_chosen(encoded: jax.Array, n_tiles: int, mat_dtype: Any) -> jax.Array:
+    """Pack Hero `Seat[34]` `[B, 1, W]` -> `[n_tiles, 128, W]` matching `glob_pad` layout."""
+    B, _, W = encoded.shape
+    b_pad = n_tiles * _BG_CHOSEN
+    zero_m = jnp.float32(0.0) if mat_dtype == jnp.float32 else jnp.bfloat16(0.0)
+    hero = encoded[:, 34:35, :].astype(mat_dtype)
+    if b_pad > B:
+        hero = jnp.pad(hero, ((0, b_pad - B), (0, 0), (0, 0)), constant_values=zero_m)
+    hero = hero.reshape(n_tiles, _SB_PER_TILE_CH, _G_SUB, W)
+    hero = jnp.pad(hero, ((0, 0), (0, 0), (0, 8 - _G_SUB), (0, 0)), constant_values=zero_m)
+    return hero.reshape(n_tiles, _SB_PER_TILE_CH * 8, W)
+
+
+def _pack_cand_feat_chosen(chosen_cf: jax.Array, n_tiles: int, mat_dtype: Any) -> jax.Array:
+    """Pack `chosen_cf [B, 16]` -> `[n_tiles, 128, 16]` `mat_dtype` (zeros on row 7 & `b >= B`)."""
+    B = chosen_cf.shape[0]
+    b_pad = n_tiles * _BG_CHOSEN
+    zero_m = jnp.float32(0.0) if mat_dtype == jnp.float32 else jnp.bfloat16(0.0)
+    cf = _as_cand_feat_mat(chosen_cf, mat_dtype)
+    if b_pad > B:
+        cf = jnp.pad(cf, ((0, b_pad - B), (0, 0)), constant_values=zero_m)
+    cf = cf.reshape(n_tiles, _SB_PER_TILE_CH, _G_SUB, _CAND_FEAT_COLS)
+    cf = jnp.pad(cf, ((0, 0), (0, 0), (0, 8 - _G_SUB), (0, 0)), constant_values=zero_m)
+    return cf.reshape(n_tiles, _SB_PER_TILE_CH * 8, _CAND_FEAT_COLS)
+
+
 def _unpack_d_encoded_chosen(
     d_tiles: jax.Array,  # [n_tiles, 16, 256, W]
     d_seats: jax.Array,  # [n_tiles, 2, 256, W]
     d_glob: jax.Array,  # [n_tiles, 128, W]
     B: int,
+    *,
+    d_hero: jax.Array | None = None,  # [n_tiles, 128, W]
 ) -> jax.Array:
     n_tiles, _, _, W = d_tiles.shape
     b_pad = n_tiles * _BG_CHOSEN
     dt = d_tiles[:, :, : _G_SUB * 34, :].reshape(b_pad, 34, W)[:B]
     ds = d_seats[:, :, : 8 * _G_SUB * 4, :].reshape(b_pad, 4, W)[:B]
+    if d_hero is not None:
+        dh = d_hero.reshape(n_tiles, _SB_PER_TILE_CH, 8, W)[:, :, :_G_SUB, :].reshape(b_pad, 1, W)[
+            :B
+        ]
+        ds = jnp.concatenate([ds[:, 0:1, :] + dh, ds[:, 1:4, :]], axis=1)
     dg = d_glob.reshape(n_tiles, _SB_PER_TILE_CH, 8, W)[:, :, :_G_SUB, :].reshape(b_pad, 1, W)[:B]
     return jnp.concatenate([dt, ds, dg], axis=1)
 
@@ -3035,6 +4194,7 @@ def _build_chosen_selectors(
     mask4_buf,  # VMEM [4, 128, 128] f32 (valid masks: 0=pri, 1=ed0, 2=ed1, 3=src)
     *,
     mat_dtype: Any,
+    include_chi_geom: bool = False,
 ) -> None:
     """Decode 112 chosen actions into `m3_buf`, `msrc_buf`, `wsh_buf`, `mask4_buf` (<= 16 VREGs)."""
     g_loc8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
@@ -3048,7 +4208,14 @@ def _build_chosen_selectors(
         w2 = desc_ref[2, pl.ds(r0, 8), :]
         w3 = desc_ref[3, pl.ds(r0, 8), :]
         m_sh8, pri_c, ed0_c, ed1_c, src_rel, m_pri, m_ed0, m_ed1 = _decode_chunk_2d(
-            w0, w1, w2, w3, g_loc8, include_seat_glob_in_msh=False, mat_dtype=mat_dtype
+            w0,
+            w1,
+            w2,
+            w3,
+            g_loc8,
+            include_seat_glob_in_msh=False,
+            mat_dtype=mat_dtype,
+            include_chi_geom=include_chi_geom,
         )
         wsh_buf[pl.ds(r0, 8), :] = m_sh8
         mask4_buf[0, pl.ds(r0, 8), :] = m_pri.astype(jnp.float32)
@@ -3087,8 +4254,13 @@ def _edit_scorer_chosen_fwd_pallas(
     *,
     fp32_matmul: bool = False,
     interpret: bool = False,
+    hero_pad: jax.Array | None = None,  # [n_tiles, 128, W] mat_dtype (v7.3)
+    cand_feat_pad: jax.Array | None = None,  # [n_tiles, 128, 16] mat_dtype (v7.3)
+    w_hero: jax.Array | None = None,  # [W, W] mat_dtype (v7.3)
+    w_cf_t: jax.Array | None = None,  # [16, W] mat_dtype (v7.3)
 ) -> jax.Array:
     n_tiles, _, _, W = tiles_pad.shape
+    has_v73 = hero_pad is not None
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
         {"precision": lax.Precision.HIGHEST}
@@ -3104,32 +4276,80 @@ def _edit_scorer_chosen_fwd_pallas(
     w_mid = w_mid.astype(mat_dtype)
     shared_128 = shared_128.astype(mat_dtype)
     w_head_8 = w_head_8.astype(mat_dtype)
+    if has_v73:
+        assert cand_feat_pad is not None and w_hero is not None and w_cf_t is not None
+        hero_pad = hero_pad.astype(mat_dtype)
+        cand_feat_pad = cand_feat_pad.astype(mat_dtype)
+        w_hero = w_hero.astype(mat_dtype)
+        w_cf_t = w_cf_t.astype(mat_dtype)
 
-    def _fwd_kernel(
-        tiles_ref,
-        seats_ref,
-        glob_ref,
-        desc_ref,
-        wtp_ref,
-        wte_ref,
-        wseat_ref,
-        wglob_ref,
-        wmid_ref,
-        bmid_ref,
-        sh_ref,
-        whead_ref,
-        out_ref,
-        m3_buf,
-        msrc_buf,
-        wsh_buf,
-        mask4_buf,
-        tpri_buf,
-        ted01_buf,
-        ssrc_buf,
-        h1_buf,
-        psh_buf,
-    ):
-        _build_chosen_selectors(desc_ref, m3_buf, msrc_buf, wsh_buf, mask4_buf, mat_dtype=mat_dtype)
+    def _fwd_kernel(*refs):
+        idx = 0
+        tiles_ref = refs[idx]
+        idx += 1
+        seats_ref = refs[idx]
+        idx += 1
+        glob_ref = refs[idx]
+        idx += 1
+        hero_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        cf_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        desc_ref = refs[idx]
+        idx += 1
+        wtp_ref = refs[idx]
+        idx += 1
+        wte_ref = refs[idx]
+        idx += 1
+        wseat_ref = refs[idx]
+        idx += 1
+        wglob_ref = refs[idx]
+        idx += 1
+        whero_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wcf_t_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wmid_ref = refs[idx]
+        idx += 1
+        bmid_ref = refs[idx]
+        idx += 1
+        sh_ref = refs[idx]
+        idx += 1
+        whead_ref = refs[idx]
+        idx += 1
+        out_ref = refs[idx]
+        idx += 1
+        m3_buf = refs[idx]
+        idx += 1
+        msrc_buf = refs[idx]
+        idx += 1
+        wsh_buf = refs[idx]
+        idx += 1
+        mask4_buf = refs[idx]
+        idx += 1
+        tpri_buf = refs[idx]
+        idx += 1
+        ted01_buf = refs[idx]
+        idx += 1
+        ssrc_buf = refs[idx]
+        idx += 1
+        h1_buf = refs[idx]
+        idx += 1
+        psh_buf = refs[idx]
+
+        _build_chosen_selectors(
+            desc_ref,
+            m3_buf,
+            msrc_buf,
+            wsh_buf,
+            mask4_buf,
+            mat_dtype=mat_dtype,
+            include_chi_geom=has_v73,
+        )
 
         # 1. Gather ONLY chosen tiles via ONE [32, 256] @ [256, W] MXU matmul per 7-game sub-block!
         def _gather_sb(s, _):
@@ -3151,7 +4371,7 @@ def _edit_scorer_chosen_fwd_pallas(
             msrc_buf[1, :, :], seats_ref[1, :, :], (((1,), (0,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
 
-        # 3. Compact [128, W] / [256, W] projections (exact BF16 rounding match to model.py:764-785!)
+        # 3. Compact [128, W] / [256, W] projections (exact BF16 rounding match to model.py!)
         tpri_buf[...] = lax.dot_general(
             tpri_buf[...], wtp_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
@@ -3164,11 +4384,20 @@ def _edit_scorer_chosen_fwd_pallas(
         h1_buf[...] = lax.dot_general(
             glob_ref[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
-        psh_buf[...] = lax.dot_general(
+        p_sh_acc = lax.dot_general(
             wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw
         )  # [128, W] f32
+        if has_v73:
+            p_hero = (
+                lax.dot_general(hero_ref[...], whero_ref[...], (((1,), (1,)), ((), ())), **dot_kw)
+                .astype(mat_dtype)
+                .astype(jnp.float32)
+            )
+            p_cf = lax.dot_general(cf_ref[...], wcf_t_ref[...], (((1,), (0,)), ((), ())), **dot_kw)
+            p_sh_acc = p_sh_acc + p_hero + p_cf
+        psh_buf[...] = p_sh_acc
 
-        # 4. Zero-spill (64, 128) Sum 5 terms + Layer-1 SiLU (<= 20 VREGs!)
+        # 4. Zero-spill (64, 128) Sum terms + Layer-1 SiLU (<= 20 VREGs!)
         for r in range(0, 128, 64):
             for c in range(0, W, 128):
                 a_c = (
@@ -3194,6 +4423,40 @@ def _edit_scorer_chosen_fwd_pallas(
         whead_v = whead_ref[...].astype(mat_dtype)
         out_ref[...] = lax.dot_general(whead_v, ssrc_buf[...], (((1,), (1,)), ((), ())), **dot_kw)
 
+    in_specs: list[Any] = [
+        pl.BlockSpec((None, _SB_PER_TILE_CH, 256, W), lambda bi: (bi, 0, 0, 0)),
+        pl.BlockSpec((None, 2, 256, W), lambda bi: (bi, 0, 0, 0)),
+        pl.BlockSpec((None, 128, W), lambda bi: (bi, 0, 0)),
+    ]
+    in_args: list[Any] = [tiles_pad, seats_pad, glob_pad]
+    if has_v73:
+        in_specs.append(pl.BlockSpec((None, 128, W), lambda bi: (bi, 0, 0)))
+        in_specs.append(pl.BlockSpec((None, 128, _CAND_FEAT_COLS), lambda bi: (bi, 0, 0)))
+        in_args.extend([hero_pad, cand_feat_pad])
+    in_specs.extend(
+        [
+            pl.BlockSpec((None, 4, 128, 128), lambda bi: (bi, 0, 0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([desc_w4, w_tp, w_te, w_seat, w_glob])
+    if has_v73:
+        in_specs.append(pl.BlockSpec((W, W), lambda bi: (0, 0)))
+        in_specs.append(pl.BlockSpec((_CAND_FEAT_COLS, W), lambda bi: (0, 0)))
+        in_args.extend([w_hero, w_cf_t])
+    in_specs.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((128, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([w_mid, b_mid_8, shared_128, w_head_8])
+
     scratch = (
         pltpu.VMEM((_SB_PER_TILE_CH, 32, 256), mat_dtype),  # m3_buf (0.25 MiB)
         pltpu.VMEM((2, 64, 256), mat_dtype),  # msrc_buf (0.06 MiB)
@@ -3210,20 +4473,7 @@ def _edit_scorer_chosen_fwd_pallas(
         _fwd_kernel,
         out_shape=jax.ShapeDtypeStruct((n_tiles, _HEAD_CH_PAD, 128), jnp.float32),
         grid=(n_tiles,),
-        in_specs=[
-            pl.BlockSpec((None, _SB_PER_TILE_CH, 256, W), lambda bi: (bi, 0, 0, 0)),
-            pl.BlockSpec((None, 2, 256, W), lambda bi: (bi, 0, 0, 0)),
-            pl.BlockSpec((None, 128, W), lambda bi: (bi, 0, 0)),
-            pl.BlockSpec((None, 4, 128, 128), lambda bi: (bi, 0, 0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((8, W), lambda bi: (0, 0)),
-            pl.BlockSpec((128, W), lambda bi: (0, 0)),
-            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
-        ],
+        in_specs=in_specs,
         out_specs=pl.BlockSpec((None, _HEAD_CH_PAD, 128), lambda bi: (bi, 0, 0)),
         scratch_shapes=scratch,
         compiler_params=make_tpu_compiler_params(
@@ -3231,20 +4481,7 @@ def _edit_scorer_chosen_fwd_pallas(
         ),
         interpret=interpret_arg,
         name="edit_scorer_chosen_vmem_fwd",
-    )(
-        tiles_pad,
-        seats_pad,
-        glob_pad,
-        desc_w4,
-        w_tp,
-        w_te,
-        w_seat,
-        w_glob,
-        w_mid,
-        b_mid_8,
-        shared_128,
-        w_head_8,
-    )
+    )(*in_args)
 
 
 def _edit_scorer_chosen_bwd_pallas(
@@ -3264,8 +4501,13 @@ def _edit_scorer_chosen_bwd_pallas(
     *,
     fp32_matmul: bool = False,
     interpret: bool = False,
+    hero_pad: jax.Array | None = None,  # [n_tiles, 128, W] mat_dtype (v7.3)
+    cand_feat_pad: jax.Array | None = None,  # [n_tiles, 128, 16] mat_dtype (v7.3)
+    w_hero: jax.Array | None = None,  # [W, W] mat_dtype (v7.3)
+    w_cf_t: jax.Array | None = None,  # [16, W] mat_dtype (v7.3)
 ):
     n_tiles, _, _, W = tiles_pad.shape
+    has_v73 = hero_pad is not None
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
         {"precision": lax.Precision.HIGHEST}
@@ -3281,56 +4523,139 @@ def _edit_scorer_chosen_bwd_pallas(
     w_mid = w_mid.astype(mat_dtype)
     shared_128 = shared_128.astype(mat_dtype)
     w_head_8 = w_head_8.astype(mat_dtype)
+    if has_v73:
+        assert cand_feat_pad is not None and w_hero is not None and w_cf_t is not None
+        hero_pad = hero_pad.astype(mat_dtype)
+        cand_feat_pad = cand_feat_pad.astype(mat_dtype)
+        w_hero = w_hero.astype(mat_dtype)
+        w_cf_t = w_cf_t.astype(mat_dtype)
 
-    def _bwd_kernel(
-        tiles_ref,
-        seats_ref,
-        glob_ref,
-        desc_ref,
-        dy_ref,
-        wtp_ref,
-        wte_ref,
-        wseat_ref,
-        wglob_ref,
-        wmid_ref,
-        bmid_ref,
-        sh_ref,
-        whead_ref,
-        dtiles_out,
-        dseats_out,
-        dglob_out,
-        dwtp_out,
-        dwte_out,
-        dwseat_out,
-        dwglob_out,
-        dwmid_out,
-        dbmid_out,
-        dsh_out,
-        dwhead_out,
-        dwtp_acc,
-        dwte_acc,
-        dwseat_acc,
-        dwglob_acc,
-        dwmid_acc,
-        dbmid_acc,
-        dsh_acc,
-        dwhead_acc,
-        m3_buf,
-        msrc_buf,
-        wsh_buf,
-        mask4_buf,
-        tpri_buf,
-        ted01_buf,
-        ssrc_buf,
-        a_buf,
-        h1_buf,
-        mid_buf,
-        h2_buf,
-        dv_f_buf,
-        dh1_f_buf,
-        dtpri_buf,
-        dted01_buf,
-    ):
+    def _bwd_kernel(*refs):
+        idx = 0
+        tiles_ref = refs[idx]
+        idx += 1
+        seats_ref = refs[idx]
+        idx += 1
+        glob_ref = refs[idx]
+        idx += 1
+        hero_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        cf_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        desc_ref = refs[idx]
+        idx += 1
+        dy_ref = refs[idx]
+        idx += 1
+        wtp_ref = refs[idx]
+        idx += 1
+        wte_ref = refs[idx]
+        idx += 1
+        wseat_ref = refs[idx]
+        idx += 1
+        wglob_ref = refs[idx]
+        idx += 1
+        whero_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wcf_t_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wmid_ref = refs[idx]
+        idx += 1
+        bmid_ref = refs[idx]
+        idx += 1
+        sh_ref = refs[idx]
+        idx += 1
+        whead_ref = refs[idx]
+        idx += 1
+
+        dtiles_out = refs[idx]
+        idx += 1
+        dseats_out = refs[idx]
+        idx += 1
+        dglob_out = refs[idx]
+        idx += 1
+        dhero_out = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwtp_out = refs[idx]
+        idx += 1
+        dwte_out = refs[idx]
+        idx += 1
+        dwseat_out = refs[idx]
+        idx += 1
+        dwglob_out = refs[idx]
+        idx += 1
+        dwhero_out = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwcf_out = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwmid_out = refs[idx]
+        idx += 1
+        dbmid_out = refs[idx]
+        idx += 1
+        dsh_out = refs[idx]
+        idx += 1
+        dwhead_out = refs[idx]
+        idx += 1
+
+        dwtp_acc = refs[idx]
+        idx += 1
+        dwte_acc = refs[idx]
+        idx += 1
+        dwseat_acc = refs[idx]
+        idx += 1
+        dwglob_acc = refs[idx]
+        idx += 1
+        dwhero_acc = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwcf_acc = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwmid_acc = refs[idx]
+        idx += 1
+        dbmid_acc = refs[idx]
+        idx += 1
+        dsh_acc = refs[idx]
+        idx += 1
+        dwhead_acc = refs[idx]
+        idx += 1
+
+        m3_buf = refs[idx]
+        idx += 1
+        msrc_buf = refs[idx]
+        idx += 1
+        wsh_buf = refs[idx]
+        idx += 1
+        mask4_buf = refs[idx]
+        idx += 1
+        tpri_buf = refs[idx]
+        idx += 1
+        ted01_buf = refs[idx]
+        idx += 1
+        ssrc_buf = refs[idx]
+        idx += 1
+        a_buf = refs[idx]
+        idx += 1
+        h1_buf = refs[idx]
+        idx += 1
+        mid_buf = refs[idx]
+        idx += 1
+        h2_buf = refs[idx]
+        idx += 1
+        dv_f_buf = refs[idx]
+        idx += 1
+        dh1_f_buf = refs[idx]
+        idx += 1
+        dtpri_buf = refs[idx]
+        idx += 1
+        dted01_buf = refs[idx]
+
         bi = pl.program_id(0)
 
         @pl.when(bi == 0)
@@ -3340,12 +4665,23 @@ def _edit_scorer_chosen_bwd_pallas(
             dwte_acc[...] = z_ww
             dwseat_acc[...] = z_ww
             dwglob_acc[...] = z_ww
+            if has_v73:
+                dwhero_acc[...] = z_ww
+                dwcf_acc[...] = jnp.zeros((W, _CAND_FEAT_COLS), dtype=jnp.float32)
             dwmid_acc[...] = z_ww
             dbmid_acc[...] = jnp.zeros((8, W), dtype=jnp.float32)
             dsh_acc[...] = jnp.zeros((128, W), dtype=jnp.float32)
             dwhead_acc[...] = jnp.zeros((_HEAD_CH_PAD, W), dtype=jnp.float32)
 
-        _build_chosen_selectors(desc_ref, m3_buf, msrc_buf, wsh_buf, mask4_buf, mat_dtype=mat_dtype)
+        _build_chosen_selectors(
+            desc_ref,
+            m3_buf,
+            msrc_buf,
+            wsh_buf,
+            mask4_buf,
+            mat_dtype=mat_dtype,
+            include_chi_geom=has_v73,
+        )
 
         # 1. Selective VMEM Remat
         def _gather_sb(s, _):
@@ -3379,9 +4715,16 @@ def _edit_scorer_chosen_bwd_pallas(
         h2_buf[...] = lax.dot_general(
             glob_ref[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
-        dv_f_buf[...] = lax.dot_general(
-            wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw
-        )
+        p_sh_acc = lax.dot_general(wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw)
+        if has_v73:
+            p_hero = (
+                lax.dot_general(hero_ref[...], whero_ref[...], (((1,), (1,)), ((), ())), **dot_kw)
+                .astype(mat_dtype)
+                .astype(jnp.float32)
+            )
+            p_cf = lax.dot_general(cf_ref[...], wcf_t_ref[...], (((1,), (0,)), ((), ())), **dot_kw)
+            p_sh_acc = p_sh_acc + p_hero + p_cf
+        dv_f_buf[...] = p_sh_acc
 
         for r in range(0, 128, 64):
             for c in range(0, W, 128):
@@ -3456,7 +4799,7 @@ def _edit_scorer_chosen_bwd_pallas(
                     mat_dtype
                 )
 
-        # 4. Backprop Projections + Shared Table
+        # 4. Backprop Projections + Shared Table (+ Hero & cand_feat in v7.3)
         dsh_acc[...] = dsh_acc[...] + lax.dot_general(
             wsh_buf[...], mid_buf[...], (((0,), (0,)), ((), ())), **dot_kw
         )
@@ -3472,6 +4815,13 @@ def _edit_scorer_chosen_bwd_pallas(
         dwglob_acc[...] = dwglob_acc[...] + lax.dot_general(
             mid_buf[...], glob_ref[...], (((0,), (0,)), ((), ())), **dot_kw
         )
+        if has_v73:
+            dwhero_acc[...] = dwhero_acc[...] + lax.dot_general(
+                mid_buf[...], hero_ref[...], (((0,), (0,)), ((), ())), **dot_kw
+            )
+            dwcf_acc[...] = dwcf_acc[...] + lax.dot_general(
+                mid_buf[...], cf_ref[...], (((0,), (0,)), ((), ())), **dot_kw
+            )
 
         # Compute d_ssrc BEFORE overwriting dtpri_buf (which currently holds dp_src!)
         d_ssrc = lax.dot_general(
@@ -3486,6 +4836,10 @@ def _edit_scorer_chosen_bwd_pallas(
         dglob_out[...] = lax.dot_general(
             mid_buf[...], wglob_ref[...], (((1,), (0,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
+        if has_v73:
+            dhero_out[...] = lax.dot_general(
+                mid_buf[...], whero_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+            ).astype(mat_dtype)
 
         # 5. Zero-HBM-Scatter MXU Scatter-Add back into d_tiles & d_seats!
         z8_w = jnp.zeros((8, W), dtype=mat_dtype)
@@ -3520,120 +4874,334 @@ def _edit_scorer_chosen_bwd_pallas(
             dwte_out[...] = dwte_acc[...]
             dwseat_out[...] = dwseat_acc[...]
             dwglob_out[...] = dwglob_acc[...]
+            if has_v73:
+                dwhero_out[...] = dwhero_acc[...]
+                dwcf_out[...] = dwcf_acc[...]
             dwmid_out[...] = dwmid_acc[...]
             dbmid_out[...] = dbmid_acc[...]
             dsh_out[...] = dsh_acc[...]
             dwhead_out[...] = dwhead_acc[...]
 
-    out_shape = (
+    in_specs: list[Any] = [
+        pl.BlockSpec((None, _SB_PER_TILE_CH, 256, W), lambda bi: (bi, 0, 0, 0)),
+        pl.BlockSpec((None, 2, 256, W), lambda bi: (bi, 0, 0, 0)),
+        pl.BlockSpec((None, 128, W), lambda bi: (bi, 0, 0)),
+    ]
+    in_args: list[Any] = [tiles_pad, seats_pad, glob_pad]
+    if has_v73:
+        in_specs.append(pl.BlockSpec((None, 128, W), lambda bi: (bi, 0, 0)))
+        in_specs.append(pl.BlockSpec((None, 128, _CAND_FEAT_COLS), lambda bi: (bi, 0, 0)))
+        in_args.extend([hero_pad, cand_feat_pad])
+    in_specs.extend(
+        [
+            pl.BlockSpec((None, 4, 128, 128), lambda bi: (bi, 0, 0, 0)),
+            pl.BlockSpec((None, _HEAD_CH_PAD, 128), lambda bi: (bi, 0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([desc_w4, dy_8x128, w_tp, w_te, w_seat, w_glob])
+    if has_v73:
+        in_specs.append(pl.BlockSpec((W, W), lambda bi: (0, 0)))
+        in_specs.append(pl.BlockSpec((_CAND_FEAT_COLS, W), lambda bi: (0, 0)))
+        in_args.extend([w_hero, w_cf_t])
+    in_specs.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((128, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([w_mid, b_mid_8, shared_128, w_head_8])
+
+    out_shape_list: list[Any] = [
         jax.ShapeDtypeStruct((n_tiles, _SB_PER_TILE_CH, 256, W), mat_dtype),
         jax.ShapeDtypeStruct((n_tiles, 2, 256, W), mat_dtype),
         jax.ShapeDtypeStruct((n_tiles, 128, W), mat_dtype),
-        jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((8, W), jnp.float32),
-        jax.ShapeDtypeStruct((128, W), jnp.float32),
-        jax.ShapeDtypeStruct((_HEAD_CH_PAD, W), jnp.float32),
-    )
-    in_specs = [
-        pl.BlockSpec((None, _SB_PER_TILE_CH, 256, W), lambda bi: (bi, 0, 0, 0)),
-        pl.BlockSpec((None, 2, 256, W), lambda bi: (bi, 0, 0, 0)),
-        pl.BlockSpec((None, 128, W), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((None, 4, 128, 128), lambda bi: (bi, 0, 0, 0)),
-        pl.BlockSpec((None, _HEAD_CH_PAD, 128), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((8, W), lambda bi: (0, 0)),
-        pl.BlockSpec((128, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
     ]
-    out_specs = (
+    out_specs_list: list[Any] = [
         pl.BlockSpec((None, _SB_PER_TILE_CH, 256, W), lambda bi: (bi, 0, 0, 0)),
         pl.BlockSpec((None, 2, 256, W), lambda bi: (bi, 0, 0, 0)),
         pl.BlockSpec((None, 128, W), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((8, W), lambda bi: (0, 0)),
-        pl.BlockSpec((128, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+    ]
+    if has_v73:
+        out_shape_list.append(jax.ShapeDtypeStruct((n_tiles, 128, W), mat_dtype))
+        out_specs_list.append(pl.BlockSpec((None, 128, W), lambda bi: (bi, 0, 0)))
+    out_shape_list.extend(
+        [
+            jax.ShapeDtypeStruct((W, W), jnp.float32),
+            jax.ShapeDtypeStruct((W, W), jnp.float32),
+            jax.ShapeDtypeStruct((W, W), jnp.float32),
+            jax.ShapeDtypeStruct((W, W), jnp.float32),
+        ]
     )
-    scratch = (
-        # Global FP32 dW accumulators (~3.0 MiB)
+    out_specs_list.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+        ]
+    )
+    if has_v73:
+        out_shape_list.extend(
+            [
+                jax.ShapeDtypeStruct((W, W), jnp.float32),
+                jax.ShapeDtypeStruct((W, _CAND_FEAT_COLS), jnp.float32),
+            ]
+        )
+        out_specs_list.extend(
+            [
+                pl.BlockSpec((W, W), lambda bi: (0, 0)),
+                pl.BlockSpec((W, _CAND_FEAT_COLS), lambda bi: (0, 0)),
+            ]
+        )
+    out_shape_list.extend(
+        [
+            jax.ShapeDtypeStruct((W, W), jnp.float32),
+            jax.ShapeDtypeStruct((8, W), jnp.float32),
+            jax.ShapeDtypeStruct((128, W), jnp.float32),
+            jax.ShapeDtypeStruct((_HEAD_CH_PAD, W), jnp.float32),
+        ]
+    )
+    out_specs_list.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((128, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+
+    scratch_list: list[Any] = [
         pltpu.VMEM((W, W), jnp.float32),
         pltpu.VMEM((W, W), jnp.float32),
         pltpu.VMEM((W, W), jnp.float32),
         pltpu.VMEM((W, W), jnp.float32),
-        pltpu.VMEM((W, W), jnp.float32),
-        pltpu.VMEM((8, W), jnp.float32),
-        pltpu.VMEM((128, W), jnp.float32),
-        pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),
-        # Per-tile VMEM working buffers (~2.2 MiB)
-        pltpu.VMEM((_SB_PER_TILE_CH, 32, 256), mat_dtype),  # m3_buf
-        pltpu.VMEM((2, 64, 256), mat_dtype),  # msrc_buf
-        pltpu.VMEM((128, 128), mat_dtype),  # wsh_buf
-        pltpu.VMEM((4, 128, 128), jnp.float32),  # mask4_buf
-        pltpu.VMEM((128, W), mat_dtype),  # tpri_buf
-        pltpu.VMEM((256, W), mat_dtype),  # ted01_buf
-        pltpu.VMEM((128, W), mat_dtype),  # ssrc_buf
-        pltpu.VMEM((128, W), jnp.float32),  # a_buf
-        pltpu.VMEM((128, W), mat_dtype),  # h1_buf
-        pltpu.VMEM((128, W), mat_dtype),  # mid_buf (-> da_m)
-        pltpu.VMEM((128, W), mat_dtype),  # h2_buf (-> dv_m -> dp_pri)
-        pltpu.VMEM((128, W), jnp.float32),  # dv_f_buf (p_sh -> dh2 -> dv_f)
-        pltpu.VMEM((128, W), jnp.float32),  # dh1_f_buf
-        pltpu.VMEM((128, W), mat_dtype),  # dtpri_buf (p_src -> dp_src -> dtpri)
-        pltpu.VMEM((256, W), mat_dtype),  # dted01_buf (p_ed01 -> dp_ed01 -> dted01)
+    ]
+    if has_v73:
+        scratch_list.extend(
+            [
+                pltpu.VMEM((W, W), jnp.float32),  # dwhero_acc
+                pltpu.VMEM((W, _CAND_FEAT_COLS), jnp.float32),  # dwcf_acc
+            ]
+        )
+    scratch_list.extend(
+        [
+            pltpu.VMEM((W, W), jnp.float32),
+            pltpu.VMEM((8, W), jnp.float32),
+            pltpu.VMEM((128, W), jnp.float32),
+            pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),
+            pltpu.VMEM((_SB_PER_TILE_CH, 32, 256), mat_dtype),  # m3_buf
+            pltpu.VMEM((2, 64, 256), mat_dtype),  # msrc_buf
+            pltpu.VMEM((128, 128), mat_dtype),  # wsh_buf
+            pltpu.VMEM((4, 128, 128), jnp.float32),  # mask4_buf
+            pltpu.VMEM((128, W), mat_dtype),  # tpri_buf
+            pltpu.VMEM((256, W), mat_dtype),  # ted01_buf
+            pltpu.VMEM((128, W), mat_dtype),  # ssrc_buf
+            pltpu.VMEM((128, W), jnp.float32),  # a_buf
+            pltpu.VMEM((128, W), mat_dtype),  # h1_buf
+            pltpu.VMEM((128, W), mat_dtype),  # mid_buf (-> da_m)
+            pltpu.VMEM((128, W), mat_dtype),  # h2_buf (-> dv_m -> dp_pri)
+            pltpu.VMEM((128, W), jnp.float32),  # dv_f_buf (p_sh -> dh2 -> dv_f)
+            pltpu.VMEM((128, W), jnp.float32),  # dh1_f_buf
+            pltpu.VMEM((128, W), mat_dtype),  # dtpri_buf (p_src -> dp_src -> dtpri)
+            pltpu.VMEM((256, W), mat_dtype),  # dted01_buf (p_ed01 -> dp_ed01 -> dted01)
+        ]
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
         _bwd_kernel,
-        out_shape=out_shape,
+        out_shape=tuple(out_shape_list),
         grid=(n_tiles,),
         in_specs=in_specs,
-        out_specs=out_specs,
-        scratch_shapes=scratch,
+        out_specs=tuple(out_specs_list),
+        scratch_shapes=tuple(scratch_list),
         compiler_params=make_tpu_compiler_params(
             ("arbitrary",), vmem_limit_mib=92, fuse_transposed_lhs=True, interpret=interpret
         ),
         interpret=interpret_arg,
         name="edit_scorer_chosen_vmem_bwd",
-    )(
-        tiles_pad,
-        seats_pad,
-        glob_pad,
-        desc_w4,
-        dy_8x128,
-        w_tp,
-        w_te,
-        w_seat,
-        w_glob,
-        w_mid,
-        b_mid_8,
-        shared_128,
-        w_head_8,
-    )
+    )(*in_args)
 
 
-def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
+def _make_chosen_core_op(
+    *, fp32_matmul: bool = False, interpret: bool = False, has_v73: bool = False
+):
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
 
+    if not has_v73:
+
+        @jax.custom_vjp
+        def _core_op(
+            encoded: jax.Array,  # [B, 39, W]
+            chosen_desc_2d: jax.Array,  # [B, 16] i8
+            w_tp: jax.Array,
+            w_te: jax.Array,
+            w_seat: jax.Array,
+            w_glob: jax.Array,
+            w_mid: jax.Array,
+            b_mid: jax.Array,
+            shared_40: jax.Array,  # [40, W]
+            w_head_8: jax.Array,  # [8, W]
+        ) -> tuple[jax.Array, jax.Array]:
+            B = encoded.shape[0]
+            W = encoded.shape[2]
+            n_tiles = (B + _BG_CHOSEN - 1) // _BG_CHOSEN
+            tiles_p, seats_p, glob_p = _pack_encoded_chosen(encoded, n_tiles, mat_dtype)
+            desc_w4 = _pack_desc_chosen(chosen_desc_2d, n_tiles)
+            bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
+            b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
+            sh_128 = jnp.pad(
+                shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
+            )
+            out_8 = _edit_scorer_chosen_fwd_pallas(
+                tiles_p,
+                seats_p,
+                glob_p,
+                desc_w4,
+                w_tp.astype(mat_dtype),
+                w_te.astype(mat_dtype),
+                w_seat.astype(mat_dtype),
+                w_glob.astype(mat_dtype),
+                w_mid.astype(mat_dtype),
+                b_mid_8,
+                sh_128,
+                w_head_8.astype(mat_dtype),
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            return _unpack_head_out_chosen(out_8, B)
+
+        def _fwd(
+            encoded, chosen_desc_2d, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8
+        ):
+            B = encoded.shape[0]
+            W = encoded.shape[2]
+            n_tiles = (B + _BG_CHOSEN - 1) // _BG_CHOSEN
+            tiles_p, seats_p, glob_p = _pack_encoded_chosen(encoded, n_tiles, mat_dtype)
+            desc_w4 = _pack_desc_chosen(chosen_desc_2d, n_tiles)
+            bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
+            b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
+            w_tp_m = w_tp.astype(mat_dtype)
+            w_te_m = w_te.astype(mat_dtype)
+            w_seat_m = w_seat.astype(mat_dtype)
+            w_glob_m = w_glob.astype(mat_dtype)
+            w_mid_m = w_mid.astype(mat_dtype)
+            sh_128 = jnp.pad(
+                shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
+            )
+            wh_m = w_head_8.astype(mat_dtype)
+            out_8 = _edit_scorer_chosen_fwd_pallas(
+                tiles_p,
+                seats_p,
+                glob_p,
+                desc_w4,
+                w_tp_m,
+                w_te_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            dt_carriers = tuple(
+                jnp.empty((0,), dtype=a.dtype)
+                for a in (encoded, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
+            )
+            res = (
+                tiles_p,
+                seats_p,
+                glob_p,
+                desc_w4,
+                w_tp_m,
+                w_te_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                dt_carriers,
+            )
+            return _unpack_head_out_chosen(out_8, B), res
+
+        def _bwd(res, g_outs):
+            (
+                tiles_p,
+                seats_p,
+                glob_p,
+                desc_w4,
+                w_tp_m,
+                w_te_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                dt_carriers,
+            ) = res
+            d_raw_out, d_q_rk4 = g_outs
+            B = d_raw_out.shape[0]
+            n_tiles = tiles_p.shape[0]
+            dy_8 = _pack_dy_chosen(d_raw_out, d_q_rk4, n_tiles)
+            (
+                d_tiles_p,
+                d_seats_p,
+                d_glob_p,
+                dw_tp,
+                dw_te,
+                dw_seat,
+                dw_glob,
+                dw_mid,
+                db_mid_8,
+                d_sh128,
+                dw_head8,
+            ) = _edit_scorer_chosen_bwd_pallas(
+                tiles_p,
+                seats_p,
+                glob_p,
+                desc_w4,
+                dy_8,
+                w_tp_m,
+                w_te_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            d_enc = _unpack_d_encoded_chosen(d_tiles_p, d_seats_p, d_glob_p, B)
+            db_mid = jnp.sum(db_mid_8, axis=0)
+            d_sh40 = d_sh128[:_SHARED_PAD, :]
+            raw_grads = (d_enc, dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid, d_sh40, dw_head8)
+            typed = tuple(g.astype(c.dtype) for g, c in zip(raw_grads, dt_carriers))
+            return (typed[0], None, *typed[1:])
+
+        _core_op.defvjp(_fwd, _bwd)
+        return _core_op
+
     @jax.custom_vjp
-    def _core_op(
+    def _core_op_v73(
         encoded: jax.Array,  # [B, 39, W]
         chosen_desc_2d: jax.Array,  # [B, 16] i8
+        chosen_cf_2d: jax.Array,  # [B, 16] bf16/u16/f32
         w_tp: jax.Array,
         w_te: jax.Array,
         w_seat: jax.Array,
         w_glob: jax.Array,
+        w_hero: jax.Array,
+        w_cand_feat: jax.Array,
         w_mid: jax.Array,
         b_mid: jax.Array,
         shared_40: jax.Array,  # [40, W]
@@ -3643,12 +5211,15 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
         W = encoded.shape[2]
         n_tiles = (B + _BG_CHOSEN - 1) // _BG_CHOSEN
         tiles_p, seats_p, glob_p = _pack_encoded_chosen(encoded, n_tiles, mat_dtype)
+        hero_p = _pack_hero_chosen(encoded, n_tiles, mat_dtype)
+        cf_p = _pack_cand_feat_chosen(chosen_cf_2d, n_tiles, mat_dtype)
         desc_w4 = _pack_desc_chosen(chosen_desc_2d, n_tiles)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
         sh_128 = jnp.pad(
             shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
         )
+        w_cf_t_m = jnp.swapaxes(w_cand_feat.astype(mat_dtype), 0, 1)
         out_8 = _edit_scorer_chosen_fwd_pallas(
             tiles_p,
             seats_p,
@@ -3664,16 +5235,34 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
             w_head_8.astype(mat_dtype),
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            hero_pad=hero_p,
+            cand_feat_pad=cf_p,
+            w_hero=w_hero.astype(mat_dtype),
+            w_cf_t=w_cf_t_m,
         )
         return _unpack_head_out_chosen(out_8, B)
 
-    def _fwd(
-        encoded, chosen_desc_2d, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8
+    def _fwd_v73(
+        encoded,
+        chosen_desc_2d,
+        chosen_cf_2d,
+        w_tp,
+        w_te,
+        w_seat,
+        w_glob,
+        w_hero,
+        w_cand_feat,
+        w_mid,
+        b_mid,
+        shared_40,
+        w_head_8,
     ):
         B = encoded.shape[0]
         W = encoded.shape[2]
         n_tiles = (B + _BG_CHOSEN - 1) // _BG_CHOSEN
         tiles_p, seats_p, glob_p = _pack_encoded_chosen(encoded, n_tiles, mat_dtype)
+        hero_p = _pack_hero_chosen(encoded, n_tiles, mat_dtype)
+        cf_p = _pack_cand_feat_chosen(chosen_cf_2d, n_tiles, mat_dtype)
         desc_w4 = _pack_desc_chosen(chosen_desc_2d, n_tiles)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
@@ -3681,6 +5270,8 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
         w_te_m = w_te.astype(mat_dtype)
         w_seat_m = w_seat.astype(mat_dtype)
         w_glob_m = w_glob.astype(mat_dtype)
+        w_hero_m = w_hero.astype(mat_dtype)
+        w_cf_t_m = jnp.swapaxes(w_cand_feat.astype(mat_dtype), 0, 1)
         w_mid_m = w_mid.astype(mat_dtype)
         sh_128 = jnp.pad(
             shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
@@ -3701,20 +5292,40 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
             wh_m,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            hero_pad=hero_p,
+            cand_feat_pad=cf_p,
+            w_hero=w_hero_m,
+            w_cf_t=w_cf_t_m,
         )
         dt_carriers = tuple(
             jnp.empty((0,), dtype=a.dtype)
-            for a in (encoded, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
+            for a in (
+                encoded,
+                w_tp,
+                w_te,
+                w_seat,
+                w_glob,
+                w_hero,
+                w_cand_feat,
+                w_mid,
+                b_mid,
+                shared_40,
+                w_head_8,
+            )
         )
         res = (
             tiles_p,
             seats_p,
             glob_p,
+            hero_p,
+            cf_p,
             desc_w4,
             w_tp_m,
             w_te_m,
             w_seat_m,
             w_glob_m,
+            w_hero_m,
+            w_cf_t_m,
             w_mid_m,
             b_mid_8,
             sh_128,
@@ -3723,16 +5334,20 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
         )
         return _unpack_head_out_chosen(out_8, B), res
 
-    def _bwd(res, g_outs):
+    def _bwd_v73(res, g_outs):
         (
             tiles_p,
             seats_p,
             glob_p,
+            hero_p,
+            cf_p,
             desc_w4,
             w_tp_m,
             w_te_m,
             w_seat_m,
             w_glob_m,
+            w_hero_m,
+            w_cf_t_m,
             w_mid_m,
             b_mid_8,
             sh_128,
@@ -3747,10 +5362,13 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
             d_tiles_p,
             d_seats_p,
             d_glob_p,
+            d_hero_p,
             dw_tp,
             dw_te,
             dw_seat,
             dw_glob,
+            dw_hero,
+            dw_cf,
             dw_mid,
             db_mid_8,
             d_sh128,
@@ -3771,16 +5389,32 @@ def _make_chosen_core_op(*, fp32_matmul: bool = False, interpret: bool = False):
             wh_m,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            hero_pad=hero_p,
+            cand_feat_pad=cf_p,
+            w_hero=w_hero_m,
+            w_cf_t=w_cf_t_m,
         )
-        d_enc = _unpack_d_encoded_chosen(d_tiles_p, d_seats_p, d_glob_p, B)
+        d_enc = _unpack_d_encoded_chosen(d_tiles_p, d_seats_p, d_glob_p, B, d_hero=d_hero_p)
         db_mid = jnp.sum(db_mid_8, axis=0)
         d_sh40 = d_sh128[:_SHARED_PAD, :]
-        raw_grads = (d_enc, dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid, d_sh40, dw_head8)
+        raw_grads = (
+            d_enc,
+            dw_tp,
+            dw_te,
+            dw_seat,
+            dw_glob,
+            dw_hero,
+            dw_cf,
+            dw_mid,
+            db_mid,
+            d_sh40,
+            dw_head8,
+        )
         typed = tuple(g.astype(c.dtype) for g, c in zip(raw_grads, dt_carriers))
-        return (typed[0], None, *typed[1:])
+        return (typed[0], None, None, *typed[1:])
 
-    _core_op.defvjp(_fwd, _bwd)
-    return _core_op
+    _core_op_v73.defvjp(_fwd_v73, _bwd_v73)
+    return _core_op_v73
 
 
 def _pack_desc_chosen_sb(chosen_desc_2d: jax.Array, n_tiles: int, *, n_sub: int) -> jax.Array:
@@ -3844,9 +5478,28 @@ def _pack_dy_chosen_sb(
     return dy8
 
 
+def _pack_cand_feat_chosen_sb(
+    chosen_cf: jax.Array, n_tiles: int, mat_dtype: Any, *, n_sub: int
+) -> jax.Array:
+    """Pack `chosen_cf [orig_B, 16]` -> `[n_tiles, m_ch, 16]` `mat_dtype` (zeros on rows 6..7 & `b >= orig_B`)."""
+    orig_B = chosen_cf.shape[0]
+    bg = n_sub * _G_SUB_SB
+    m_ch = n_sub * 8
+    b_pad = n_tiles * bg
+    zero_m = jnp.float32(0.0) if mat_dtype == jnp.float32 else jnp.bfloat16(0.0)
+    cf = _as_cand_feat_mat(chosen_cf, mat_dtype)
+    if b_pad > orig_B:
+        cf = jnp.pad(cf, ((0, b_pad - orig_B), (0, 0)), constant_values=zero_m)
+    cf = cf.reshape(n_tiles, n_sub, _G_SUB_SB, _CAND_FEAT_COLS)
+    cf = jnp.pad(cf, ((0, 0), (0, 0), (0, 8 - _G_SUB_SB), (0, 0)), constant_values=zero_m)
+    return cf.reshape(n_tiles, m_ch, _CAND_FEAT_COLS)
+
+
 def _decode_chosen_compact_sb(
     desc_ref,  # VMEM [4, 8, 128] u32
     meta_buf,  # VMEM [4, 8, 128] u32 (0=fb, 1=cnt_mask, 2=idx_tile, 3=idx_sg)
+    *,
+    has_v73: bool = False,
 ) -> None:
     """Decode ALL `<= 144` chosen actions ONCE on `(8, 128)` (128x less VPU work, ZERO scf.for!)."""
     u32 = jnp.uint32
@@ -3977,7 +5630,12 @@ def _decode_chosen_compact_sb(
     src_p1 = jnp.where(v_src, (g_base + 34 + raw_src + 1).astype(u32), u32(0))
     glob_p1 = jnp.where(valid, (g_base + 38 + 1).astype(u32), u32(0))
     meta_buf[2, :, :] = pri_p1 | (ed0_p1 << u32(8)) | (ed1_p1 << u32(16))
-    meta_buf[3, :, :] = src_p1 | (glob_p1 << u32(8))
+    idx_sg = src_p1 | (glob_p1 << u32(8))
+    if has_v73:
+        hero_p1 = jnp.where(valid, (g_base + 34 + 1).astype(u32), u32(0))
+        chi_p1 = _chi_geom_p1_u32(valid, kind, pri_ok, ro0, ro1, raw_pri, rf0, rf1)
+        idx_sg = idx_sg | (hero_p1 << u32(16)) | (chi_p1 << u32(24))
+    meta_buf[3, :, :] = idx_sg
 
 
 def _transpose_chosen_meta_row(meta_buf, tr_buf, row_i: int) -> None:
@@ -3997,8 +5655,9 @@ def _expand_chosen_subblock_sb(
     r0: int,  # s * 8
     *,
     mat_dtype: Any,
+    has_v73: bool = False,
 ) -> jax.Array:
-    """Expand 6 chosen actions (8 aligned rows) -> writes `wsh_buf`/`mask4_buf`, returns unified `m5 [40, 256]`."""
+    """Expand 6 chosen actions (8 aligned rows) -> writes `wsh_buf`/`mask4_buf`, returns `m5 [40, 256]` or `m6 [48, 256]`."""
     u32 = jnp.uint32
     cols8 = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
     cols8_p1 = cols8 + 1
@@ -4014,6 +5673,10 @@ def _expand_chosen_subblock_sb(
     m_i = ((fb_8 >> sh_amt8) & u32(1)).astype(jnp.int32) + (
         (cnt_8 >> cnt_shift8) & u32(0xF)
     ).astype(jnp.int32)
+    if has_v73:
+        chi_p1 = ((idx_sg_8 >> u32(24)) & u32(3)).astype(jnp.int32)
+        chi_col = jnp.where(chi_p1 > 0, 34 + chi_p1, -1)
+        m_i = m_i + (cols8 == chi_col).astype(jnp.int32)
     wsh_buf[r0 : r0 + 8, :] = m_i.astype(mat_dtype)
 
     mask4_buf[0, r0 : r0 + 8, :] = ((cnt_8 >> u32(20)) & u32(1)).astype(jnp.float32)
@@ -4033,6 +5696,9 @@ def _expand_chosen_subblock_sb(
     m_ed1 = _oh8((idx_t_8 >> u32(16)) & u32(0xFF))
     m_src = _oh8(idx_sg_8 & u32(0xFF))
     m_glb = _oh8((idx_sg_8 >> u32(8)) & u32(0xFF))
+    if has_v73:
+        m_hero = _oh8((idx_sg_8 >> u32(16)) & u32(0xFF))
+        return jnp.concatenate([m_pri, m_ed0, m_ed1, m_src, m_glb, m_hero], axis=0)  # [48, 256]
     return jnp.concatenate([m_pri, m_ed0, m_ed1, m_src, m_glb], axis=0)  # [40, 256] mat_dtype
 
 
@@ -4051,12 +5717,16 @@ def _edit_scorer_chosen_sb_fwd_pallas(
     n_sub: int,
     fp32_matmul: bool = False,
     interpret: bool = False,
+    cand_feat_pad: jax.Array | None = None,  # [n_tiles, m_ch, 16] mat_dtype (v7.3)
+    w_hero: jax.Array | None = None,  # [W, W] mat_dtype (v7.3)
+    w_cf_t: jax.Array | None = None,  # [16, W] mat_dtype (v7.3)
 ) -> jax.Array:
     n_sb, s_sb, W = enc_sb.shape
     sb_tile = 2 * n_sub
     assert s_sb == 128 and (n_sb % sb_tile == 0), (
         f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
     )
+    has_v73 = cand_feat_pad is not None
     n_tiles = n_sb // sb_tile
     m_ch = n_sub * 8
     m_pad128 = ((m_ch + 127) // 128) * 128
@@ -4075,51 +5745,92 @@ def _edit_scorer_chosen_sb_fwd_pallas(
     w_mid = w_mid.astype(mat_dtype)
     shared_128 = shared_128.astype(mat_dtype)
     w_head_8 = w_head_8.astype(mat_dtype)
+    if has_v73:
+        assert w_hero is not None and w_cf_t is not None
+        cand_feat_pad = cand_feat_pad.astype(mat_dtype)
+        w_hero = w_hero.astype(mat_dtype)
+        w_cf_t = w_cf_t.astype(mat_dtype)
 
-    def _fwd_kernel(
-        enc_ref,
-        desc_ref,
-        wtp_ref,
-        wte_ref,
-        wseat_ref,
-        wglob_ref,
-        wmid_ref,
-        bmid_ref,
-        sh_ref,
-        whead_ref,
-        out_ref,
-        meta_buf,
-        tr_buf,
-        wsh_buf,
-        mask4_buf,
-        tpri_buf,
-        ted01_buf,
-        ssrc_buf,
-        glob_buf,
-        h1_buf,
-        h2_buf,
-        psh_buf,
-    ):
-        _decode_chosen_compact_sb(desc_ref, meta_buf)
+    def _fwd_kernel(*refs):
+        idx = 0
+        enc_ref = refs[idx]
+        idx += 1
+        desc_ref = refs[idx]
+        idx += 1
+        cf_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wtp_ref = refs[idx]
+        idx += 1
+        wte_ref = refs[idx]
+        idx += 1
+        wseat_ref = refs[idx]
+        idx += 1
+        wglob_ref = refs[idx]
+        idx += 1
+        whero_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wcf_t_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wmid_ref = refs[idx]
+        idx += 1
+        bmid_ref = refs[idx]
+        idx += 1
+        sh_ref = refs[idx]
+        idx += 1
+        whead_ref = refs[idx]
+        idx += 1
+        out_ref = refs[idx]
+        idx += 1
+        meta_buf = refs[idx]
+        idx += 1
+        tr_buf = refs[idx]
+        idx += 1
+        wsh_buf = refs[idx]
+        idx += 1
+        mask4_buf = refs[idx]
+        idx += 1
+        tpri_buf = refs[idx]
+        idx += 1
+        ted01_buf = refs[idx]
+        idx += 1
+        ssrc_buf = refs[idx]
+        idx += 1
+        glob_buf = refs[idx]
+        idx += 1
+        hero_buf = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        h1_buf = refs[idx]
+        idx += 1
+        h2_buf = refs[idx]
+        idx += 1
+        psh_buf = refs[idx]
+
+        _decode_chosen_compact_sb(desc_ref, meta_buf, has_v73=has_v73)
         _transpose_chosen_meta_row(meta_buf, tr_buf, 0)
 
-        # 1. Python-unrolled unified [40, 256] @ [256, W] gather of all 5 tokens (pri, ed0, ed1, seat, glob)!
+        # 1. Python-unrolled unified [40 or 48, 256] @ [256, W] gather of pri, ed0, ed1, seat, glob (+ hero)!
         for s in range(n_sub):
             if s == 16:
                 _transpose_chosen_meta_row(meta_buf, tr_buf, 1)
             r0 = s * 8
-            m5_40 = _expand_chosen_subblock_sb(
-                tr_buf, (s & 15) * 8, wsh_buf, mask4_buf, r0, mat_dtype=mat_dtype
+            m_gather = _expand_chosen_subblock_sb(
+                tr_buf, (s & 15) * 8, wsh_buf, mask4_buf, r0, mat_dtype=mat_dtype, has_v73=has_v73
             )
             enc_s = enc_ref[2 * s : 2 * s + 2, :, :].reshape(256, W)
-            t40 = lax.dot_general(m5_40, enc_s, (((1,), (0,)), ((), ())), **dot_kw).astype(
+            t_g = lax.dot_general(m_gather, enc_s, (((1,), (0,)), ((), ())), **dot_kw).astype(
                 mat_dtype
             )
-            tpri_buf[r0 : r0 + 8, :] = t40[0:8, :]
-            ted01_buf[r0 : r0 + 8, :] = t40[8:16, :]
-            ted01_buf[m_ch + r0 : m_ch + r0 + 8, :] = t40[16:24, :]
-            ssrc_buf[r0 : r0 + 8, :] = t40[24:32, :]
-            glob_buf[r0 : r0 + 8, :] = t40[32:40, :]
+            tpri_buf[r0 : r0 + 8, :] = t_g[0:8, :]
+            ted01_buf[r0 : r0 + 8, :] = t_g[8:16, :]
+            ted01_buf[m_ch + r0 : m_ch + r0 + 8, :] = t_g[16:24, :]
+            ssrc_buf[r0 : r0 + 8, :] = t_g[24:32, :]
+            glob_buf[r0 : r0 + 8, :] = t_g[32:40, :]
+            if has_v73:
+                hero_buf[r0 : r0 + 8, :] = t_g[40:48, :]
 
         # 2. Compact [M_ch, W] / [2*M_ch, W] projections (exact BF16 rounding parity with model.py!)
         tpri_buf[...] = lax.dot_general(
@@ -4134,11 +5845,17 @@ def _edit_scorer_chosen_sb_fwd_pallas(
         h1_buf[...] = lax.dot_general(
             glob_buf[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
-        psh_buf[...] = lax.dot_general(
-            wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw
-        )
+        p_sh_acc = lax.dot_general(wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw)
+        if has_v73:
+            hero_buf[...] = lax.dot_general(
+                hero_buf[...], whero_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+            ).astype(mat_dtype)
+            p_sh_acc = p_sh_acc + lax.dot_general(
+                cf_ref[...], wcf_t_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+            )
+        psh_buf[...] = p_sh_acc
 
-        # 3. Zero-spill (r_step <= 64, 128) Sum 5 terms + Layer-1 SiLU
+        # 3. Zero-spill (r_step <= 64, 128) Sum terms + Layer-1 SiLU
         for r in range(0, m_ch, r_step):
             for c in range(0, W, 128):
                 a_c = (
@@ -4153,6 +5870,8 @@ def _edit_scorer_chosen_sb_fwd_pallas(
                     * mask4_buf[3, r : r + r_step, :]
                     + psh_buf[r : r + r_step, c : c + 128]
                 )
+                if has_v73:
+                    a_c = a_c + hero_buf[r : r + r_step, c : c + 128].astype(jnp.float32)
                 h1_buf[r : r + r_step, c : c + 128] = jax.nn.silu(a_c).astype(mat_dtype)
 
         # 4. Layer-2 pre-act residual INSIDE SiLU + pure mat_dtype Head Projection
@@ -4168,7 +5887,38 @@ def _edit_scorer_chosen_sb_fwd_pallas(
         whead_v = whead_ref[...].astype(mat_dtype)
         out_ref[...] = lax.dot_general(whead_v, h2_buf[...], (((1,), (1,)), ((), ())), **dot_kw)
 
-    scratch = (
+    in_specs: list[Any] = [
+        pl.BlockSpec((sb_tile, 128, W), lambda bi: (bi, 0, 0)),
+        pl.BlockSpec((None, 4, 8, 128), lambda bi: (bi, 0, 0, 0)),
+    ]
+    in_args: list[Any] = [enc_sb, desc_w4]
+    if has_v73:
+        in_specs.append(pl.BlockSpec((None, m_ch, _CAND_FEAT_COLS), lambda bi: (bi, 0, 0)))
+        in_args.append(cand_feat_pad)
+    in_specs.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([w_tp, w_te, w_seat, w_glob])
+    if has_v73:
+        in_specs.append(pl.BlockSpec((W, W), lambda bi: (0, 0)))
+        in_specs.append(pl.BlockSpec((_CAND_FEAT_COLS, W), lambda bi: (0, 0)))
+        in_args.extend([w_hero, w_cf_t])
+    in_specs.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((128, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([w_mid, b_mid_8, shared_128, w_head_8])
+
+    scratch_list: list[Any] = [
         pltpu.VMEM((4, 8, 128), jnp.uint32),
         pltpu.VMEM((4, 128, 128), jnp.uint32),
         pltpu.VMEM((m_ch, 128), mat_dtype),
@@ -4177,46 +5927,30 @@ def _edit_scorer_chosen_sb_fwd_pallas(
         pltpu.VMEM((2 * m_ch, W), mat_dtype),
         pltpu.VMEM((m_ch, W), mat_dtype),
         pltpu.VMEM((m_ch, W), mat_dtype),
-        pltpu.VMEM((m_ch, W), mat_dtype),
-        pltpu.VMEM((m_pad128, W), mat_dtype),
-        pltpu.VMEM((m_ch, W), jnp.float32),
+    ]
+    if has_v73:
+        scratch_list.append(pltpu.VMEM((m_ch, W), mat_dtype))  # hero_buf
+    scratch_list.extend(
+        [
+            pltpu.VMEM((m_ch, W), mat_dtype),
+            pltpu.VMEM((m_pad128, W), mat_dtype),
+            pltpu.VMEM((m_ch, W), jnp.float32),
+        ]
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
         _fwd_kernel,
         out_shape=jax.ShapeDtypeStruct((n_tiles, _HEAD_CH_PAD, m_pad128), jnp.float32),
         grid=(n_tiles,),
-        in_specs=[
-            pl.BlockSpec((sb_tile, 128, W), lambda bi: (bi, 0, 0)),
-            pl.BlockSpec((None, 4, 8, 128), lambda bi: (bi, 0, 0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((W, W), lambda bi: (0, 0)),
-            pl.BlockSpec((8, W), lambda bi: (0, 0)),
-            pl.BlockSpec((128, W), lambda bi: (0, 0)),
-            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
-        ],
+        in_specs=in_specs,
         out_specs=pl.BlockSpec((None, _HEAD_CH_PAD, m_pad128), lambda bi: (bi, 0, 0)),
-        scratch_shapes=scratch,
+        scratch_shapes=tuple(scratch_list),
         compiler_params=make_tpu_compiler_params(
             ("parallel",), vmem_limit_mib=92, fuse_transposed_lhs=False, interpret=interpret
         ),
         interpret=interpret_arg,
         name="edit_scorer_chosen_sb_vmem_fwd",
-    )(
-        enc_sb,
-        desc_w4,
-        w_tp,
-        w_te,
-        w_seat,
-        w_glob,
-        w_mid,
-        b_mid_8,
-        shared_128,
-        w_head_8,
-    )
+    )(*in_args)
 
 
 def _edit_scorer_chosen_sb_bwd_pallas(
@@ -4235,12 +5969,17 @@ def _edit_scorer_chosen_sb_bwd_pallas(
     n_sub: int,
     fp32_matmul: bool = False,
     interpret: bool = False,
+    cand_feat_pad: jax.Array | None = None,  # [n_tiles, m_ch, 16] mat_dtype (v7.3)
+    w_hero: jax.Array | None = None,  # [W, W] mat_dtype (v7.3)
+    w_cf_t: jax.Array | None = None,  # [16, W] mat_dtype (v7.3)
 ):
     n_sb, s_sb, W = enc_sb.shape
     sb_tile = 2 * n_sub
     assert s_sb == 128 and (n_sb % sb_tile == 0), (
         f"enc_sb {enc_sb.shape} incompatible with sb_tile={sb_tile}"
     )
+    has_v73 = cand_feat_pad is not None
+    m_rows = 48 if has_v73 else 40
     n_tiles = n_sb // sb_tile
     m_ch = n_sub * 8
     m_pad128 = ((m_ch + 127) // 128) * 128
@@ -4259,54 +5998,131 @@ def _edit_scorer_chosen_sb_bwd_pallas(
     w_mid = w_mid.astype(mat_dtype)
     shared_128 = shared_128.astype(mat_dtype)
     w_head_8 = w_head_8.astype(mat_dtype)
+    if has_v73:
+        assert w_hero is not None and w_cf_t is not None
+        cand_feat_pad = cand_feat_pad.astype(mat_dtype)
+        w_hero = w_hero.astype(mat_dtype)
+        w_cf_t = w_cf_t.astype(mat_dtype)
 
-    def _bwd_kernel(
-        enc_ref,
-        desc_ref,
-        dy_ref,
-        wtp_ref,
-        wte_ref,
-        wseat_ref,
-        wglob_ref,
-        wmid_ref,
-        bmid_ref,
-        sh_ref,
-        whead_ref,
-        denc_out,
-        dwtp_out,
-        dwte_out,
-        dwseat_out,
-        dwglob_out,
-        dwmid_out,
-        dbmid_out,
-        dsh_out,
-        dwhead_out,
-        dwtp_acc,
-        dwte_acc,
-        dwseat_acc,
-        dwglob_acc,
-        dwmid_acc,
-        dbmid_acc,
-        dsh_acc,
-        dwhead_acc,
-        meta_buf,
-        tr_buf,
-        m5_buf,
-        wsh_buf,
-        mask4_buf,
-        tpri_buf,
-        ted01_buf,
-        ssrc_buf,
-        glob_buf,
-        a_buf,
-        h1_buf,
-        mid_buf,
-        h2_buf,
-        dv_f_buf,
-        dh1_f_buf,
-        dtpri_buf,
-        dted01_buf,
-    ):
+    def _bwd_kernel(*refs):
+        idx = 0
+        enc_ref = refs[idx]
+        idx += 1
+        desc_ref = refs[idx]
+        idx += 1
+        cf_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dy_ref = refs[idx]
+        idx += 1
+        wtp_ref = refs[idx]
+        idx += 1
+        wte_ref = refs[idx]
+        idx += 1
+        wseat_ref = refs[idx]
+        idx += 1
+        wglob_ref = refs[idx]
+        idx += 1
+        whero_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wcf_t_ref = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        wmid_ref = refs[idx]
+        idx += 1
+        bmid_ref = refs[idx]
+        idx += 1
+        sh_ref = refs[idx]
+        idx += 1
+        whead_ref = refs[idx]
+        idx += 1
+
+        denc_out = refs[idx]
+        idx += 1
+        dwtp_out = refs[idx]
+        idx += 1
+        dwte_out = refs[idx]
+        idx += 1
+        dwseat_out = refs[idx]
+        idx += 1
+        dwglob_out = refs[idx]
+        idx += 1
+        dwhero_out = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwcf_out = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwmid_out = refs[idx]
+        idx += 1
+        dbmid_out = refs[idx]
+        idx += 1
+        dsh_out = refs[idx]
+        idx += 1
+        dwhead_out = refs[idx]
+        idx += 1
+
+        dwtp_acc = refs[idx]
+        idx += 1
+        dwte_acc = refs[idx]
+        idx += 1
+        dwseat_acc = refs[idx]
+        idx += 1
+        dwglob_acc = refs[idx]
+        idx += 1
+        dwhero_acc = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwcf_acc = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        dwmid_acc = refs[idx]
+        idx += 1
+        dbmid_acc = refs[idx]
+        idx += 1
+        dsh_acc = refs[idx]
+        idx += 1
+        dwhead_acc = refs[idx]
+        idx += 1
+
+        meta_buf = refs[idx]
+        idx += 1
+        tr_buf = refs[idx]
+        idx += 1
+        m_gather_buf = refs[idx]
+        idx += 1
+        wsh_buf = refs[idx]
+        idx += 1
+        mask4_buf = refs[idx]
+        idx += 1
+        tpri_buf = refs[idx]
+        idx += 1
+        ted01_buf = refs[idx]
+        idx += 1
+        ssrc_buf = refs[idx]
+        idx += 1
+        glob_buf = refs[idx]
+        idx += 1
+        hero_buf = refs[idx] if has_v73 else None
+        if has_v73:
+            idx += 1
+        a_buf = refs[idx]
+        idx += 1
+        h1_buf = refs[idx]
+        idx += 1
+        mid_buf = refs[idx]
+        idx += 1
+        h2_buf = refs[idx]
+        idx += 1
+        dv_f_buf = refs[idx]
+        idx += 1
+        dh1_f_buf = refs[idx]
+        idx += 1
+        dtpri_buf = refs[idx]
+        idx += 1
+        dted01_buf = refs[idx]
+
         bi = pl.program_id(0)
 
         @pl.when(bi == 0)
@@ -4316,34 +6132,37 @@ def _edit_scorer_chosen_sb_bwd_pallas(
             dwte_acc[...] = z_ww
             dwseat_acc[...] = z_ww
             dwglob_acc[...] = z_ww
+            if has_v73:
+                dwhero_acc[...] = z_ww
+                dwcf_acc[...] = jnp.zeros((W, _CAND_FEAT_COLS), dtype=jnp.float32)
             dwmid_acc[...] = z_ww
             dbmid_acc[...] = jnp.zeros((8, W), dtype=jnp.float32)
             dsh_acc[...] = jnp.zeros((128, W), dtype=jnp.float32)
             dwhead_acc[...] = jnp.zeros((_HEAD_CH_PAD, W), dtype=jnp.float32)
 
-        _decode_chosen_compact_sb(desc_ref, meta_buf)
+        _decode_chosen_compact_sb(desc_ref, meta_buf, has_v73=has_v73)
         _transpose_chosen_meta_row(meta_buf, tr_buf, 0)
 
-        # 1. Selective VMEM Remat: unified [40, 256] @ [256, W] gather (ZERO scf.for!)
+        # 1. Selective VMEM Remat: unified [40 or 48, 256] @ [256, W] gather (ZERO scf.for!)
         for s in range(n_sub):
             if s == 16:
                 _transpose_chosen_meta_row(meta_buf, tr_buf, 1)
             r0 = s * 8
-            m5_40 = _expand_chosen_subblock_sb(
-                tr_buf, (s & 15) * 8, wsh_buf, mask4_buf, r0, mat_dtype=mat_dtype
+            m_g = _expand_chosen_subblock_sb(
+                tr_buf, (s & 15) * 8, wsh_buf, mask4_buf, r0, mat_dtype=mat_dtype, has_v73=has_v73
             )
-            m5_buf[s, :, :] = m5_40
+            m_gather_buf[s, :, :] = m_g
             enc_s = enc_ref[2 * s : 2 * s + 2, :, :].reshape(256, W)
-            t40 = lax.dot_general(m5_40, enc_s, (((1,), (0,)), ((), ())), **dot_kw).astype(
-                mat_dtype
-            )
-            tpri_buf[r0 : r0 + 8, :] = t40[0:8, :]
-            ted01_buf[r0 : r0 + 8, :] = t40[8:16, :]
-            ted01_buf[m_ch + r0 : m_ch + r0 + 8, :] = t40[16:24, :]
-            ssrc_buf[r0 : r0 + 8, :] = t40[24:32, :]
-            glob_buf[r0 : r0 + 8, :] = t40[32:40, :]
+            t_g = lax.dot_general(m_g, enc_s, (((1,), (0,)), ((), ())), **dot_kw).astype(mat_dtype)
+            tpri_buf[r0 : r0 + 8, :] = t_g[0:8, :]
+            ted01_buf[r0 : r0 + 8, :] = t_g[8:16, :]
+            ted01_buf[m_ch + r0 : m_ch + r0 + 8, :] = t_g[16:24, :]
+            ssrc_buf[r0 : r0 + 8, :] = t_g[24:32, :]
+            glob_buf[r0 : r0 + 8, :] = t_g[32:40, :]
+            if has_v73:
+                hero_buf[r0 : r0 + 8, :] = t_g[40:48, :]
 
-        # Store projections in temporary scratch (tpri/ted01/ssrc/glob preserved for Step 4 dW!)
+        # Store projections in temporary scratch (tpri/ted01/ssrc/glob/hero preserved for Step 4 dW!)
         mid_buf[...] = lax.dot_general(
             tpri_buf[...], wtp_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
@@ -4356,9 +6175,16 @@ def _edit_scorer_chosen_sb_bwd_pallas(
         h1_buf[...] = lax.dot_general(
             glob_buf[...], wglob_ref[...], (((1,), (1,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
-        dh1_f_buf[...] = lax.dot_general(
-            wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw
-        )
+        p_sh_acc = lax.dot_general(wsh_buf[...], sh_ref[...], (((1,), (0,)), ((), ())), **dot_kw)
+        if has_v73:
+            # Stage p_hero in dead h2_buf[0:m_ch, :] (0 extra scratch VMEM!)
+            h2_buf[0:m_ch, :] = lax.dot_general(
+                hero_buf[...], whero_ref[...], (((1,), (1,)), ((), ())), **dot_kw
+            ).astype(mat_dtype)
+            p_sh_acc = p_sh_acc + lax.dot_general(
+                cf_ref[...], wcf_t_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+            )
+        dh1_f_buf[...] = p_sh_acc
 
         for r in range(0, m_ch, r_step):
             for c in range(0, W, 128):
@@ -4374,6 +6200,8 @@ def _edit_scorer_chosen_sb_bwd_pallas(
                     * mask4_buf[3, r : r + r_step, :]
                     + dh1_f_buf[r : r + r_step, c : c + 128]
                 )
+                if has_v73:
+                    a_c = a_c + h2_buf[r : r + r_step, c : c + 128].astype(jnp.float32)
                 sig_a = jax.nn.sigmoid(a_c)
                 h1_buf[r : r + r_step, c : c + 128] = (a_c * sig_a).astype(mat_dtype)
                 a_buf[r : r + r_step, c : c + 128] = sig_a * (1.0 + a_c * (1.0 - sig_a))
@@ -4435,7 +6263,7 @@ def _edit_scorer_chosen_sb_bwd_pallas(
                     da_c * mask4_buf[3, r : r + r_step, :]
                 ).astype(mat_dtype)
 
-        # 4. Backprop Projections + Shared Table
+        # 4. Backprop Projections + Shared Table (+ Hero & cand_feat in v7.3)
         dsh_acc[...] = dsh_acc[...] + lax.dot_general(
             wsh_buf[...], mid_buf[...], (((0,), (0,)), ((), ())), **dot_kw
         )
@@ -4451,6 +6279,13 @@ def _edit_scorer_chosen_sb_bwd_pallas(
         dwglob_acc[...] = dwglob_acc[...] + lax.dot_general(
             mid_buf[...], glob_buf[...], (((0,), (0,)), ((), ())), **dot_kw
         )
+        if has_v73:
+            dwhero_acc[...] = dwhero_acc[...] + lax.dot_general(
+                mid_buf[...], hero_buf[...], (((0,), (0,)), ((), ())), **dot_kw
+            )
+            dwcf_acc[...] = dwcf_acc[...] + lax.dot_general(
+                mid_buf[...], cf_ref[...], (((0,), (0,)), ((), ())), **dot_kw
+            )
 
         # Compute d_ssrc BEFORE overwriting dtpri_buf (which currently holds dp_src!)
         ssrc_buf[...] = lax.dot_general(
@@ -4465,22 +6300,26 @@ def _edit_scorer_chosen_sb_bwd_pallas(
         glob_buf[...] = lax.dot_general(
             mid_buf[...], wglob_ref[...], (((1,), (0,)), ((), ())), **dot_kw
         ).astype(mat_dtype)
+        if has_v73:
+            hero_buf[...] = lax.dot_general(
+                mid_buf[...], whero_ref[...], (((1,), (0,)), ((), ())), **dot_kw
+            ).astype(mat_dtype)
 
-        # 5. Python-unrolled unified [256, 40] @ [40, W] MXU Scatter-Add directly into denc_out!
+        # 5. Python-unrolled unified [256, 40 or 48] @ [40 or 48, W] MXU Scatter-Add into denc_out!
         for s in range(n_sub):
             r0 = s * 8
-            dt40 = jnp.concatenate(
-                [
-                    dtpri_buf[r0 : r0 + 8, :],
-                    dted01_buf[r0 : r0 + 8, :],
-                    dted01_buf[m_ch + r0 : m_ch + r0 + 8, :],
-                    ssrc_buf[r0 : r0 + 8, :],
-                    glob_buf[r0 : r0 + 8, :],
-                ],
-                axis=0,
-            )  # [40, W] mat_dtype
+            dt_parts = [
+                dtpri_buf[r0 : r0 + 8, :],
+                dted01_buf[r0 : r0 + 8, :],
+                dted01_buf[m_ch + r0 : m_ch + r0 + 8, :],
+                ssrc_buf[r0 : r0 + 8, :],
+                glob_buf[r0 : r0 + 8, :],
+            ]
+            if has_v73:
+                dt_parts.append(hero_buf[r0 : r0 + 8, :])
+            dt_all = jnp.concatenate(dt_parts, axis=0)  # [40 or 48, W] mat_dtype
             denc_256 = lax.dot_general(
-                m5_buf[s, :, :], dt40, (((0,), (0,)), ((), ())), **dot_kw
+                m_gather_buf[s, :, :], dt_all, (((0,), (0,)), ((), ())), **dot_kw
             ).astype(mat_dtype)
             denc_out[2 * s : 2 * s + 2, :, :] = denc_256.reshape(2, 128, W)
 
@@ -4490,113 +6329,320 @@ def _edit_scorer_chosen_sb_bwd_pallas(
             dwte_out[...] = dwte_acc[...]
             dwseat_out[...] = dwseat_acc[...]
             dwglob_out[...] = dwglob_acc[...]
+            if has_v73:
+                dwhero_out[...] = dwhero_acc[...]
+                dwcf_out[...] = dwcf_acc[...]
             dwmid_out[...] = dwmid_acc[...]
             dbmid_out[...] = dbmid_acc[...]
             dsh_out[...] = dsh_acc[...]
             dwhead_out[...] = dwhead_acc[...]
 
-    out_shape = (
+    in_specs: list[Any] = [
+        pl.BlockSpec((sb_tile, 128, W), lambda bi: (bi, 0, 0)),
+        pl.BlockSpec((None, 4, 8, 128), lambda bi: (bi, 0, 0, 0)),
+    ]
+    in_args: list[Any] = [enc_sb, desc_w4]
+    if has_v73:
+        in_specs.append(pl.BlockSpec((None, m_ch, _CAND_FEAT_COLS), lambda bi: (bi, 0, 0)))
+        in_args.append(cand_feat_pad)
+    in_specs.extend(
+        [
+            pl.BlockSpec((None, _HEAD_CH_PAD, m_pad128), lambda bi: (bi, 0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([dy_8xm, w_tp, w_te, w_seat, w_glob])
+    if has_v73:
+        in_specs.append(pl.BlockSpec((W, W), lambda bi: (0, 0)))
+        in_specs.append(pl.BlockSpec((_CAND_FEAT_COLS, W), lambda bi: (0, 0)))
+        in_args.extend([w_hero, w_cf_t])
+    in_specs.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((128, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+    in_args.extend([w_mid, b_mid_8, shared_128, w_head_8])
+
+    out_shape_list: list[Any] = [
         jax.ShapeDtypeStruct((n_sb, 128, W), mat_dtype),
         jax.ShapeDtypeStruct((W, W), jnp.float32),
         jax.ShapeDtypeStruct((W, W), jnp.float32),
         jax.ShapeDtypeStruct((W, W), jnp.float32),
         jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((W, W), jnp.float32),
-        jax.ShapeDtypeStruct((8, W), jnp.float32),
-        jax.ShapeDtypeStruct((128, W), jnp.float32),
-        jax.ShapeDtypeStruct((_HEAD_CH_PAD, W), jnp.float32),
-    )
-    in_specs = [
-        pl.BlockSpec((sb_tile, 128, W), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((None, 4, 8, 128), lambda bi: (bi, 0, 0, 0)),
-        pl.BlockSpec((None, _HEAD_CH_PAD, m_pad128), lambda bi: (bi, 0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((8, W), lambda bi: (0, 0)),
-        pl.BlockSpec((128, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
     ]
-    out_specs = (
+    out_specs_list: list[Any] = [
         pl.BlockSpec((sb_tile, 128, W), lambda bi: (bi, 0, 0)),
         pl.BlockSpec((W, W), lambda bi: (0, 0)),
         pl.BlockSpec((W, W), lambda bi: (0, 0)),
         pl.BlockSpec((W, W), lambda bi: (0, 0)),
         pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((W, W), lambda bi: (0, 0)),
-        pl.BlockSpec((8, W), lambda bi: (0, 0)),
-        pl.BlockSpec((128, W), lambda bi: (0, 0)),
-        pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+    ]
+    if has_v73:
+        out_shape_list.extend(
+            [
+                jax.ShapeDtypeStruct((W, W), jnp.float32),
+                jax.ShapeDtypeStruct((W, _CAND_FEAT_COLS), jnp.float32),
+            ]
+        )
+        out_specs_list.extend(
+            [
+                pl.BlockSpec((W, W), lambda bi: (0, 0)),
+                pl.BlockSpec((W, _CAND_FEAT_COLS), lambda bi: (0, 0)),
+            ]
+        )
+    out_shape_list.extend(
+        [
+            jax.ShapeDtypeStruct((W, W), jnp.float32),
+            jax.ShapeDtypeStruct((8, W), jnp.float32),
+            jax.ShapeDtypeStruct((128, W), jnp.float32),
+            jax.ShapeDtypeStruct((_HEAD_CH_PAD, W), jnp.float32),
+        ]
     )
-    scratch = (
+    out_specs_list.extend(
+        [
+            pl.BlockSpec((W, W), lambda bi: (0, 0)),
+            pl.BlockSpec((8, W), lambda bi: (0, 0)),
+            pl.BlockSpec((128, W), lambda bi: (0, 0)),
+            pl.BlockSpec((_HEAD_CH_PAD, W), lambda bi: (0, 0)),
+        ]
+    )
+
+    scratch_list: list[Any] = [
         pltpu.VMEM((W, W), jnp.float32),
         pltpu.VMEM((W, W), jnp.float32),
         pltpu.VMEM((W, W), jnp.float32),
         pltpu.VMEM((W, W), jnp.float32),
-        pltpu.VMEM((W, W), jnp.float32),
-        pltpu.VMEM((8, W), jnp.float32),
-        pltpu.VMEM((128, W), jnp.float32),
-        pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),
-        pltpu.VMEM((4, 8, 128), jnp.uint32),
-        pltpu.VMEM((4, 128, 128), jnp.uint32),
-        pltpu.VMEM((n_sub, 40, 256), mat_dtype),
-        pltpu.VMEM((m_ch, 128), mat_dtype),
-        pltpu.VMEM((4, m_ch, 128), jnp.float32),
-        pltpu.VMEM((m_ch, W), mat_dtype),
-        pltpu.VMEM((2 * m_ch, W), mat_dtype),
-        pltpu.VMEM((m_ch, W), mat_dtype),
-        pltpu.VMEM((m_ch, W), mat_dtype),
-        pltpu.VMEM((m_ch, W), jnp.float32),
-        pltpu.VMEM((m_ch, W), mat_dtype),
-        pltpu.VMEM((m_ch, W), mat_dtype),
-        pltpu.VMEM((m_pad128, W), mat_dtype),
-        pltpu.VMEM((m_pad128, W), jnp.float32),
-        pltpu.VMEM((m_ch, W), jnp.float32),
-        pltpu.VMEM((m_ch, W), mat_dtype),
-        pltpu.VMEM((2 * m_ch, W), mat_dtype),
+    ]
+    if has_v73:
+        scratch_list.extend(
+            [
+                pltpu.VMEM((W, W), jnp.float32),  # dwhero_acc
+                pltpu.VMEM((W, _CAND_FEAT_COLS), jnp.float32),  # dwcf_acc
+            ]
+        )
+    scratch_list.extend(
+        [
+            pltpu.VMEM((W, W), jnp.float32),
+            pltpu.VMEM((8, W), jnp.float32),
+            pltpu.VMEM((128, W), jnp.float32),
+            pltpu.VMEM((_HEAD_CH_PAD, W), jnp.float32),
+            pltpu.VMEM((4, 8, 128), jnp.uint32),
+            pltpu.VMEM((4, 128, 128), jnp.uint32),
+            pltpu.VMEM((n_sub, m_rows, 256), mat_dtype),  # m5/m6_buf
+            pltpu.VMEM((m_ch, 128), mat_dtype),
+            pltpu.VMEM((4, m_ch, 128), jnp.float32),
+            pltpu.VMEM((m_ch, W), mat_dtype),
+            pltpu.VMEM((2 * m_ch, W), mat_dtype),
+            pltpu.VMEM((m_ch, W), mat_dtype),
+            pltpu.VMEM((m_ch, W), mat_dtype),
+        ]
+    )
+    if has_v73:
+        scratch_list.append(pltpu.VMEM((m_ch, W), mat_dtype))  # hero_buf
+    scratch_list.extend(
+        [
+            pltpu.VMEM((m_ch, W), jnp.float32),
+            pltpu.VMEM((m_ch, W), mat_dtype),
+            pltpu.VMEM((m_ch, W), mat_dtype),
+            pltpu.VMEM((m_pad128, W), mat_dtype),
+            pltpu.VMEM((m_pad128, W), jnp.float32),
+            pltpu.VMEM((m_ch, W), jnp.float32),
+            pltpu.VMEM((m_ch, W), mat_dtype),
+            pltpu.VMEM((2 * m_ch, W), mat_dtype),
+        ]
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
         _bwd_kernel,
-        out_shape=out_shape,
+        out_shape=tuple(out_shape_list),
         grid=(n_tiles,),
         in_specs=in_specs,
-        out_specs=out_specs,
-        scratch_shapes=scratch,
+        out_specs=tuple(out_specs_list),
+        scratch_shapes=tuple(scratch_list),
         compiler_params=make_tpu_compiler_params(
             ("arbitrary",), vmem_limit_mib=92, fuse_transposed_lhs=True, interpret=interpret
         ),
         interpret=interpret_arg,
         name="edit_scorer_chosen_sb_vmem_bwd",
-    )(
-        enc_sb,
-        desc_w4,
-        dy_8xm,
-        w_tp,
-        w_te,
-        w_seat,
-        w_glob,
-        w_mid,
-        b_mid_8,
-        shared_128,
-        w_head_8,
-    )
+    )(*in_args)
 
 
-def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = False, n_sub: int = 18):
+def _make_chosen_sb_core_op(
+    *, fp32_matmul: bool = False, interpret: bool = False, n_sub: int = 18, has_v73: bool = False
+):
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     sb_tile = 2 * n_sub
 
+    if not has_v73:
+
+        @jax.custom_vjp
+        def _core_op(
+            enc_sb: jax.Array,  # [n_sb, 128, W] (ZERO outer reshape/pad/slice/concat!)
+            chosen_desc_2d: jax.Array,  # [orig_B, 16] i8
+            w_tp: jax.Array,
+            w_te: jax.Array,
+            w_seat: jax.Array,
+            w_glob: jax.Array,
+            w_mid: jax.Array,
+            b_mid: jax.Array,
+            shared_40: jax.Array,
+            w_head_8: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            n_sb, _, W = enc_sb.shape
+            orig_B = chosen_desc_2d.shape[0]
+            n_tiles = n_sb // sb_tile
+            enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
+            desc_w4 = _pack_desc_chosen_sb(chosen_desc_2d, n_tiles, n_sub=n_sub)
+            bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
+            b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
+            sh_128 = jnp.pad(
+                shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
+            )
+            out_8 = _edit_scorer_chosen_sb_fwd_pallas(
+                enc_m,
+                desc_w4,
+                w_tp.astype(mat_dtype),
+                w_te.astype(mat_dtype),
+                w_seat.astype(mat_dtype),
+                w_glob.astype(mat_dtype),
+                w_mid.astype(mat_dtype),
+                b_mid_8,
+                sh_128,
+                w_head_8.astype(mat_dtype),
+                n_sub=n_sub,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            return _unpack_head_out_chosen_sb(out_8, orig_B, n_sub=n_sub)
+
+        def _fwd(
+            enc_sb, chosen_desc_2d, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8
+        ):
+            n_sb, _, W = enc_sb.shape
+            orig_B = chosen_desc_2d.shape[0]
+            n_tiles = n_sb // sb_tile
+            enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
+            desc_w4 = _pack_desc_chosen_sb(chosen_desc_2d, n_tiles, n_sub=n_sub)
+            bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
+            b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
+            w_tp_m = w_tp.astype(mat_dtype)
+            w_te_m = w_te.astype(mat_dtype)
+            w_seat_m = w_seat.astype(mat_dtype)
+            w_glob_m = w_glob.astype(mat_dtype)
+            w_mid_m = w_mid.astype(mat_dtype)
+            sh_128 = jnp.pad(
+                shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
+            )
+            wh_m = w_head_8.astype(mat_dtype)
+            out_8 = _edit_scorer_chosen_sb_fwd_pallas(
+                enc_m,
+                desc_w4,
+                w_tp_m,
+                w_te_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                n_sub=n_sub,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            dt_carriers = tuple(
+                jnp.empty((0,), dtype=a.dtype)
+                for a in (enc_sb, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
+            )
+            res = (
+                enc_m,
+                desc_w4,
+                w_tp_m,
+                w_te_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                dt_carriers,
+            )
+            return _unpack_head_out_chosen_sb(out_8, orig_B, n_sub=n_sub), res
+
+        def _bwd(res, g_outs):
+            (
+                enc_m,
+                desc_w4,
+                w_tp_m,
+                w_te_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                dt_carriers,
+            ) = res
+            d_raw_out, d_q_rk4 = g_outs
+            n_sb = enc_m.shape[0]
+            n_tiles = n_sb // sb_tile
+            dy_8 = _pack_dy_chosen_sb(d_raw_out, d_q_rk4, n_tiles, n_sub=n_sub)
+            (
+                d_enc_sb,
+                dw_tp,
+                dw_te,
+                dw_seat,
+                dw_glob,
+                dw_mid,
+                db_mid_8,
+                d_sh128,
+                dw_head8,
+            ) = _edit_scorer_chosen_sb_bwd_pallas(
+                enc_m,
+                desc_w4,
+                dy_8,
+                w_tp_m,
+                w_te_m,
+                w_seat_m,
+                w_glob_m,
+                w_mid_m,
+                b_mid_8,
+                sh_128,
+                wh_m,
+                n_sub=n_sub,
+                fp32_matmul=fp32_matmul,
+                interpret=interpret,
+            )
+            db_mid = jnp.sum(db_mid_8, axis=0)
+            d_sh40 = d_sh128[:_SHARED_PAD, :]
+            d_enc_out = (
+                d_enc_sb
+                if d_enc_sb.dtype == dt_carriers[0].dtype
+                else d_enc_sb.astype(dt_carriers[0].dtype)
+            )
+            raw_w_grads = (dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid, d_sh40, dw_head8)
+            typed_w = tuple(g.astype(c.dtype) for g, c in zip(raw_w_grads, dt_carriers[1:]))
+            return (d_enc_out, None, *typed_w)
+
+        _core_op.defvjp(_fwd, _bwd)
+        return _core_op
+
     @jax.custom_vjp
-    def _core_op(
-        enc_sb: jax.Array,  # [n_sb, 128, W] (ZERO outer reshape/pad/slice/concat!)
+    def _core_op_v73(
+        enc_sb: jax.Array,  # [n_sb, 128, W]
         chosen_desc_2d: jax.Array,  # [orig_B, 16] i8
+        chosen_cf_2d: jax.Array,  # [orig_B, 16] bf16/u16/f32
         w_tp: jax.Array,
         w_te: jax.Array,
         w_seat: jax.Array,
         w_glob: jax.Array,
+        w_hero: jax.Array,
+        w_cand_feat: jax.Array,
         w_mid: jax.Array,
         b_mid: jax.Array,
         shared_40: jax.Array,
@@ -4607,11 +6653,13 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
         n_tiles = n_sb // sb_tile
         enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
         desc_w4 = _pack_desc_chosen_sb(chosen_desc_2d, n_tiles, n_sub=n_sub)
+        cf_p = _pack_cand_feat_chosen_sb(chosen_cf_2d, n_tiles, mat_dtype, n_sub=n_sub)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
         sh_128 = jnp.pad(
             shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
         )
+        w_cf_t_m = jnp.swapaxes(w_cand_feat.astype(mat_dtype), 0, 1)
         out_8 = _edit_scorer_chosen_sb_fwd_pallas(
             enc_m,
             desc_w4,
@@ -4626,21 +6674,41 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
             n_sub=n_sub,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            cand_feat_pad=cf_p,
+            w_hero=w_hero.astype(mat_dtype),
+            w_cf_t=w_cf_t_m,
         )
         return _unpack_head_out_chosen_sb(out_8, orig_B, n_sub=n_sub)
 
-    def _fwd(enc_sb, chosen_desc_2d, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8):
+    def _fwd_v73(
+        enc_sb,
+        chosen_desc_2d,
+        chosen_cf_2d,
+        w_tp,
+        w_te,
+        w_seat,
+        w_glob,
+        w_hero,
+        w_cand_feat,
+        w_mid,
+        b_mid,
+        shared_40,
+        w_head_8,
+    ):
         n_sb, _, W = enc_sb.shape
         orig_B = chosen_desc_2d.shape[0]
         n_tiles = n_sb // sb_tile
         enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
         desc_w4 = _pack_desc_chosen_sb(chosen_desc_2d, n_tiles, n_sub=n_sub)
+        cf_p = _pack_cand_feat_chosen_sb(chosen_cf_2d, n_tiles, mat_dtype, n_sub=n_sub)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
         w_tp_m = w_tp.astype(mat_dtype)
         w_te_m = w_te.astype(mat_dtype)
         w_seat_m = w_seat.astype(mat_dtype)
         w_glob_m = w_glob.astype(mat_dtype)
+        w_hero_m = w_hero.astype(mat_dtype)
+        w_cf_t_m = jnp.swapaxes(w_cand_feat.astype(mat_dtype), 0, 1)
         w_mid_m = w_mid.astype(mat_dtype)
         sh_128 = jnp.pad(
             shared_40.astype(mat_dtype), ((0, 128 - _SHARED_PAD), (0, 0)), constant_values=0.0
@@ -4660,18 +6728,36 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
             n_sub=n_sub,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            cand_feat_pad=cf_p,
+            w_hero=w_hero_m,
+            w_cf_t=w_cf_t_m,
         )
         dt_carriers = tuple(
             jnp.empty((0,), dtype=a.dtype)
-            for a in (enc_sb, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_head_8)
+            for a in (
+                enc_sb,
+                w_tp,
+                w_te,
+                w_seat,
+                w_glob,
+                w_hero,
+                w_cand_feat,
+                w_mid,
+                b_mid,
+                shared_40,
+                w_head_8,
+            )
         )
         res = (
             enc_m,
             desc_w4,
+            cf_p,
             w_tp_m,
             w_te_m,
             w_seat_m,
             w_glob_m,
+            w_hero_m,
+            w_cf_t_m,
             w_mid_m,
             b_mid_8,
             sh_128,
@@ -4680,14 +6766,17 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
         )
         return _unpack_head_out_chosen_sb(out_8, orig_B, n_sub=n_sub), res
 
-    def _bwd(res, g_outs):
+    def _bwd_v73(res, g_outs):
         (
             enc_m,
             desc_w4,
+            cf_p,
             w_tp_m,
             w_te_m,
             w_seat_m,
             w_glob_m,
+            w_hero_m,
+            w_cf_t_m,
             w_mid_m,
             b_mid_8,
             sh_128,
@@ -4704,6 +6793,8 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
             dw_te,
             dw_seat,
             dw_glob,
+            dw_hero,
+            dw_cf,
             dw_mid,
             db_mid_8,
             d_sh128,
@@ -4723,6 +6814,9 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
             n_sub=n_sub,
             fp32_matmul=fp32_matmul,
             interpret=interpret,
+            cand_feat_pad=cf_p,
+            w_hero=w_hero_m,
+            w_cf_t=w_cf_t_m,
         )
         db_mid = jnp.sum(db_mid_8, axis=0)
         d_sh40 = d_sh128[:_SHARED_PAD, :]
@@ -4731,32 +6825,47 @@ def _make_chosen_sb_core_op(*, fp32_matmul: bool = False, interpret: bool = Fals
             if d_enc_sb.dtype == dt_carriers[0].dtype
             else d_enc_sb.astype(dt_carriers[0].dtype)
         )
-        raw_w_grads = (dw_tp, dw_te, dw_seat, dw_glob, dw_mid, db_mid, d_sh40, dw_head8)
+        raw_w_grads = (
+            dw_tp,
+            dw_te,
+            dw_seat,
+            dw_glob,
+            dw_hero,
+            dw_cf,
+            dw_mid,
+            db_mid,
+            d_sh40,
+            dw_head8,
+        )
         typed_w = tuple(g.astype(c.dtype) for g, c in zip(raw_w_grads, dt_carriers[1:]))
-        return (d_enc_out, None, *typed_w)
+        return (d_enc_out, None, None, *typed_w)
 
-    _core_op.defvjp(_fwd, _bwd)
-    return _core_op
-
-
-_CHOSEN_CORE_CACHE: dict[tuple[bool, bool], Any] = {}
-_CHOSEN_SB_CORE_CACHE: dict[tuple[bool, bool, int], Any] = {}
+    _core_op_v73.defvjp(_fwd_v73, _bwd_v73)
+    return _core_op_v73
 
 
-def _get_chosen_core_op(*, fp32_matmul: bool, interpret: bool):
-    key = (bool(fp32_matmul), bool(interpret))
+_CHOSEN_CORE_CACHE: dict[tuple[bool, bool, bool], Any] = {}
+_CHOSEN_SB_CORE_CACHE: dict[tuple[bool, bool, int, bool], Any] = {}
+
+
+def _get_chosen_core_op(*, fp32_matmul: bool, interpret: bool, has_v73: bool = False):
+    key = (bool(fp32_matmul), bool(interpret), bool(has_v73))
     op = _CHOSEN_CORE_CACHE.get(key)
     if op is None:
-        op = _make_chosen_core_op(fp32_matmul=fp32_matmul, interpret=interpret)
+        op = _make_chosen_core_op(fp32_matmul=fp32_matmul, interpret=interpret, has_v73=has_v73)
         _CHOSEN_CORE_CACHE[key] = op
     return op
 
 
-def _get_chosen_sb_core_op(*, fp32_matmul: bool, interpret: bool, n_sub: int):
-    key = (bool(fp32_matmul), bool(interpret), int(n_sub))
+def _get_chosen_sb_core_op(
+    *, fp32_matmul: bool, interpret: bool, n_sub: int, has_v73: bool = False
+):
+    key = (bool(fp32_matmul), bool(interpret), int(n_sub), bool(has_v73))
     op = _CHOSEN_SB_CORE_CACHE.get(key)
     if op is None:
-        op = _make_chosen_sb_core_op(fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub)
+        op = _make_chosen_sb_core_op(
+            fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub, has_v73=has_v73
+        )
         _CHOSEN_SB_CORE_CACHE[key] = op
     return op
 
@@ -4767,6 +6876,7 @@ def edit_scorer_chosen_vmem(
     encoded: jax.Array | None = None,  # [B, 39, W] bf16/f32 (optional when enc_sb given)
     chosen_desc_i8: jax.Array | None = None,  # [B, 16] or [B, 1, 16] i8
     *,
+    chosen_cand_feat_bf16: jax.Array | None = None,  # [B, 16] or [B, 1, 16] bf16/u16 (v7.3)
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
     fix_qmse_jacobian: bool = False,
@@ -4778,11 +6888,12 @@ def edit_scorer_chosen_vmem(
     | None = None,  # [n_sb, 128, W] 3-game packed backbone output (ZERO HBM copy!)
     orig_B: int | None = None,  # Original unpadded batch size B <= n_sb * 3
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-    """Wave-8.5C SOL VMEM Chosen-Action EditScorer (drop-in for `edit_scorer_chosen_forward`).
+    """Wave-8.5C / Stage S4 v7.3 SOL VMEM Chosen-Action EditScorer (drop-in for `edit_scorer_chosen_forward`).
 
     When `enc_sb [n_sb, 128, W]` is provided, consumes 3-game backbone superblocks directly in
     `6`-game (`2`-SB = `[256, W]`) sub-blocks with ZERO outer HBM reshape/pad/slice/concat on
-    `enc_sb` or `d_enc_sb` and ZERO `scf.for` loops. Otherwise preserves the 7-game path unchanged.
+    `enc_sb` or `d_enc_sb` and ZERO `scf.for` loops. When `scorer.w_hero_seat` is absent
+    (`wire_version == 6`), runs the unmodified `v7.2` path with zero extra VMEM/FLOPs.
     """
     assert chosen_desc_i8 is not None, "edit_scorer_chosen_vmem requires `chosen_desc_i8`."
     squeeze_out = (chosen_desc_i8.ndim == 2) and (not keepdims)
@@ -4791,6 +6902,7 @@ def edit_scorer_chosen_vmem(
         desc_2d = chosen_desc_i8[:, 0, :]
     else:
         desc_2d = chosen_desc_i8
+    B = int(desc_2d.shape[0])
 
     has_q_rank4_w = "scorer.w_q_rank4" in params
     if return_q_rank4 is None:
@@ -4798,47 +6910,101 @@ def edit_scorer_chosen_vmem(
     else:
         use_q_rank4 = bool(return_q_rank4) and has_q_rank4_w
 
+    has_v73 = "scorer.w_hero_seat" in params
+    mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
+    cf_2d: jax.Array | None = None
+    if has_v73:
+        assert "scorer.chi_geom_emb" in params and "scorer.w_cand_feat" in params, (
+            "v7.3 EditScorer requires scorer.w_hero_seat, scorer.chi_geom_emb, and scorer.w_cand_feat"
+        )
+        if chosen_cand_feat_bf16 is None:
+            cf_2d = jnp.zeros((B, _CAND_FEAT_COLS), dtype=mat_dtype)
+        elif chosen_cand_feat_bf16.ndim == 3:
+            assert chosen_cand_feat_bf16.shape == (B, 1, _CAND_FEAT_COLS), (
+                f"chosen_cand_feat_bf16 shape {chosen_cand_feat_bf16.shape} != {(B, 1, _CAND_FEAT_COLS)}"
+            )
+            cf_2d = chosen_cand_feat_bf16[:, 0, :]
+        else:
+            assert chosen_cand_feat_bf16.shape == (B, _CAND_FEAT_COLS), (
+                f"chosen_cand_feat_bf16 shape {chosen_cand_feat_bf16.shape} != {(B, _CAND_FEAT_COLS)}"
+            )
+            cf_2d = chosen_cand_feat_bf16
+
     shared_40 = _pack_shared_table_40(params, fp32_matmul=fp32_matmul)
     w_head_8 = _pack_w_head_8(params, use_q_rank4=use_q_rank4, fp32_matmul=fp32_matmul)
 
     if enc_sb is not None:
         if orig_B is not None:
-            assert int(orig_B) == int(desc_2d.shape[0]), (
-                f"orig_B={orig_B} mismatch with chosen_desc_i8 {desc_2d.shape}"
-            )
+            assert int(orig_B) == B, f"orig_B={orig_B} mismatch with chosen_desc_i8 {desc_2d.shape}"
         n_sb_in = int(enc_sb.shape[0])
         assert n_sb_in % 2 == 0, f"enc_sb requires even n_sb, got {enc_sb.shape}"
         n_sub = _choose_n_sub_6g_chosen(n_sb_in)
         core_sb_op = _get_chosen_sb_core_op(
-            fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub
+            fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub, has_v73=has_v73
         )
-        raw_out, q_rk4_raw = core_sb_op(
-            enc_sb,
-            desc_2d,
-            params["scorer.w_tile_prim"],
-            params["scorer.w_tile_edit"],
-            params["scorer.w_seat"],
-            params["scorer.w_glob"],
-            params["scorer.w_mid"],
-            params["scorer.b_mid"],
-            shared_40,
-            w_head_8,
-        )
+        if has_v73:
+            assert cf_2d is not None
+            raw_out, q_rk4_raw = core_sb_op(
+                enc_sb,
+                desc_2d,
+                cf_2d,
+                params["scorer.w_tile_prim"],
+                params["scorer.w_tile_edit"],
+                params["scorer.w_seat"],
+                params["scorer.w_glob"],
+                params["scorer.w_hero_seat"],
+                params["scorer.w_cand_feat"],
+                params["scorer.w_mid"],
+                params["scorer.b_mid"],
+                shared_40,
+                w_head_8,
+            )
+        else:
+            raw_out, q_rk4_raw = core_sb_op(
+                enc_sb,
+                desc_2d,
+                params["scorer.w_tile_prim"],
+                params["scorer.w_tile_edit"],
+                params["scorer.w_seat"],
+                params["scorer.w_glob"],
+                params["scorer.w_mid"],
+                params["scorer.b_mid"],
+                shared_40,
+                w_head_8,
+            )
     else:
         assert encoded is not None, "edit_scorer_chosen_vmem requires either `encoded` or `enc_sb`."
-        core_op = _get_chosen_core_op(fp32_matmul=fp32_matmul, interpret=interpret)
-        raw_out, q_rk4_raw = core_op(
-            encoded,
-            desc_2d,
-            params["scorer.w_tile_prim"],
-            params["scorer.w_tile_edit"],
-            params["scorer.w_seat"],
-            params["scorer.w_glob"],
-            params["scorer.w_mid"],
-            params["scorer.b_mid"],
-            shared_40,
-            w_head_8,
-        )
+        core_op = _get_chosen_core_op(fp32_matmul=fp32_matmul, interpret=interpret, has_v73=has_v73)
+        if has_v73:
+            assert cf_2d is not None
+            raw_out, q_rk4_raw = core_op(
+                encoded,
+                desc_2d,
+                cf_2d,
+                params["scorer.w_tile_prim"],
+                params["scorer.w_tile_edit"],
+                params["scorer.w_seat"],
+                params["scorer.w_glob"],
+                params["scorer.w_hero_seat"],
+                params["scorer.w_cand_feat"],
+                params["scorer.w_mid"],
+                params["scorer.b_mid"],
+                shared_40,
+                w_head_8,
+            )
+        else:
+            raw_out, q_rk4_raw = core_op(
+                encoded,
+                desc_2d,
+                params["scorer.w_tile_prim"],
+                params["scorer.w_tile_edit"],
+                params["scorer.w_seat"],
+                params["scorer.w_glob"],
+                params["scorer.w_mid"],
+                params["scorer.b_mid"],
+                shared_40,
+                w_head_8,
+            )
 
     if use_q_rank4:
         q_rk4 = q_rk4_raw + _f32(params["scorer.b_q_rank4"])[None, :]

@@ -31,11 +31,15 @@ from .config import (
     LEGACY_PUBLIC_WIRE_WIDTH,
     LEGACY_V5_PRIV_WIRE_WIDTH,
     LEGACY_V5_PUBLIC_WIRE_WIDTH,
+    MAX_EVENTS_V72,
+    MAX_EVENTS_V73,
     PMA_SEEDS,
     PRIV_WIRE_WIDTH,
     PUBLIC_WIRE_WIDTH,
     SCALAR_FLAG_COUNT,
     SEQ_LEN,
+    WIRE_VERSION_V72,
+    WIRE_VERSION_V73,
     V72ModelConfig,
 )
 
@@ -49,6 +53,27 @@ READING_HEAD_KEYS: tuple[str, ...] = (
     "reading.b_tile_dpts",
 )
 _OPTIONAL_READING_HEAD_KEYS: frozenset[str] = frozenset(READING_HEAD_KEYS)
+
+V73_WIRE_KEYS: tuple[str, ...] = (
+    "stem.w_ext",
+    "scorer.w_hero_seat",
+    "scorer.chi_geom_emb",
+    "scorer.w_cand_feat",
+)
+_OPTIONAL_V73_WIRE_KEYS: frozenset[str] = frozenset(V73_WIRE_KEYS)
+
+
+def v73_wire_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
+    """Return ordered {safetensors_key: shape} for Stage S4 Zero-Init v7.3 parameters (Actor & PrivQ)."""
+    if cfg.wire_version < WIRE_VERSION_V73:
+        return {}
+    W = cfg.width
+    return {
+        "stem.w_ext": (W, cfg.tok_ext_cols),
+        "scorer.w_hero_seat": (W, W),
+        "scorer.chi_geom_emb": (3, W),
+        "scorer.w_cand_feat": (W, cfg.cand_feat_cols),
+    }
 
 
 def reading_head_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
@@ -86,6 +111,8 @@ def expected_param_specs(
     specs["scorer.w_tile_edit"] = (W, W)
     specs["scorer.w_seat"] = (W, W)
     specs["scorer.w_glob"] = (W, W)
+    if cfg.wire_version >= WIRE_VERSION_V73:
+        specs["scorer.w_hero_seat"] = (W, W)
     specs["scorer.w_mid"] = (W, W)
     specs["critic.w_in"] = (W, 4 * W)
     specs["critic.w_sb1"] = (W, W)
@@ -93,6 +120,8 @@ def expected_param_specs(
 
     # Region B — Stem, Event-GRU, Norms, AttnRes, Scorer/Critic/Belief heads
     specs["stem.w"] = (W, cfg.wire_width)
+    if cfg.wire_version >= WIRE_VERSION_V73:
+        specs["stem.w_ext"] = (W, cfg.tok_ext_cols)
     specs["stem.pos_emb"] = (SEQ_LEN, W)
     specs["stem.gamma"] = (W,)
 
@@ -133,6 +162,9 @@ def expected_param_specs(
     specs["scorer.null_seat"] = (W,)
     specs["scorer.edit_cnt_emb"] = (4, W)
     specs["scorer.edit_red_emb"] = (W,)
+    if cfg.wire_version >= WIRE_VERSION_V73:
+        specs["scorer.chi_geom_emb"] = (3, W)
+        specs["scorer.w_cand_feat"] = (W, cfg.cand_feat_cols)
     specs["scorer.b"] = (W,)
     specs["scorer.b_mid"] = (W,)
     specs["scorer.w_out"] = (W,)
@@ -189,6 +221,8 @@ def muon_slice_map(cfg: V72ModelConfig) -> dict[str, int]:
         "critic.w_sb2",
     ):
         slices[k] = 1
+    if cfg.wire_version >= WIRE_VERSION_V73:
+        slices["scorer.w_hero_seat"] = 1
     return slices
 
 
@@ -238,6 +272,7 @@ def init_model_params(
             or key.startswith(("attnres.q.", "rec.loop_emb."))
             or key in ("scorer.w_q_rank4", "scorer.w_q_rank4_opp")
             or key in _OPTIONAL_READING_HEAD_KEYS
+            or key in _OPTIONAL_V73_WIRE_KEYS
             or (key == "scorer.w_out" and cfg.is_priv_qcritic)
         ):
             arr = np.zeros(shape, dtype=np.float32)
@@ -300,6 +335,26 @@ def ensure_reading_head_params(params: ParamsDict, cfg: V72ModelConfig) -> Param
         )
     out: ParamsDict = dict(params)
     for key, expected_shape in reading_head_param_specs(cfg).items():
+        if key in out:
+            if tuple(out[key].shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for {key}: got {out[key].shape}, expected {expected_shape}"
+                )
+        else:
+            out[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
+    return out
+
+
+def ensure_v73_wire_params(params: ParamsDict, cfg: V72ModelConfig) -> ParamsDict:
+    """Return a shallow copy of Actor or PrivQ params with exact zero-init v7.3 wire tensors ensured.
+
+    Existing v7.3 tensors (`stem.w_ext`, `scorer.w_hero_seat`, `scorer.chi_geom_emb`,
+    `scorer.w_cand_feat`) are shape-verified and preserved untouched; missing tensors are
+    initialized to exact float32 zeros so upgrading a `wire_v6` checkpoint gives exact
+    `max|Delta logit| == 0.0` at Gen 0. No-op when `cfg.wire_version < 7`.
+    """
+    out: ParamsDict = dict(params)
+    for key, expected_shape in v73_wire_param_specs(cfg).items():
         if key in out:
             if tuple(out[key].shape) != expected_shape:
                 raise ValueError(
@@ -486,6 +541,8 @@ def load_safetensors_params(
         missing = [k for k in missing if k not in _OPTIONAL_READING_HEAD_KEYS]
     elif include_reading_heads is False:
         extra = [k for k in extra if k not in _OPTIONAL_READING_HEAD_KEYS]
+    if cfg.wire_version >= WIRE_VERSION_V73:
+        missing = [k for k in missing if k not in _OPTIONAL_V73_WIRE_KEYS]
     if strict and (missing or extra):
         raise KeyError(
             f"Safetensors key mismatch for {path}: missing={missing[:8]} ({len(missing)}), "
@@ -495,13 +552,17 @@ def load_safetensors_params(
     for key, expected_shape in specs.items():
         if key not in raw:
             if (
-                cfg.is_priv_qcritic
-                and cfg.enable_qboost_4seat
-                and key in _OPTIONAL_QBOOST_4SEAT_KEYS
-            ) or (
-                (not cfg.is_priv_qcritic)
-                and (include_reading_heads is True)
-                and key in _OPTIONAL_READING_HEAD_KEYS
+                (
+                    cfg.is_priv_qcritic
+                    and cfg.enable_qboost_4seat
+                    and key in _OPTIONAL_QBOOST_4SEAT_KEYS
+                )
+                or (
+                    (not cfg.is_priv_qcritic)
+                    and (include_reading_heads is True)
+                    and key in _OPTIONAL_READING_HEAD_KEYS
+                )
+                or (cfg.wire_version >= WIRE_VERSION_V73 and key in _OPTIONAL_V73_WIRE_KEYS)
             ):
                 params[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
             continue
@@ -593,12 +654,19 @@ def save_safetensors_numpy(
     *,
     metadata: dict[str, str] | None = None,
     privq_factorization_a: bool | None = None,
+    cfg: V72ModelConfig | None = None,
 ) -> None:
     """Atomically write C-contiguous finite F32 arrays to safetensors (`*.tmp.<pid>` + `fsync` + `os.replace`)."""
     c_dict = verify_numpy_params_for_save(np_dict)
-    meta_out = dict(metadata) if metadata is not None else None
+    meta_out: dict[str, str] = dict(metadata) if metadata is not None else {}
+    if cfg is not None:
+        meta_out["wire_version"] = str(int(cfg.wire_version))
+        meta_out["max_events"] = str(int(cfg.max_events))
+    else:
+        has_v73 = any(k in c_dict for k in _OPTIONAL_V73_WIRE_KEYS)
+        meta_out.setdefault("wire_version", str(WIRE_VERSION_V73 if has_v73 else WIRE_VERSION_V72))
+        meta_out.setdefault("max_events", str(MAX_EVENTS_V73 if has_v73 else MAX_EVENTS_V72))
     if privq_factorization_a is not None:
-        meta_out = {} if meta_out is None else meta_out
         meta_out["privq_factorization_a"] = "true" if privq_factorization_a else "false"
     _atomic_save_safetensors(path, c_dict, metadata=meta_out)
 
@@ -609,6 +677,7 @@ def save_safetensors_params(
     *,
     metadata: dict[str, str] | None = None,
     privq_factorization_a: bool | None = None,
+    cfg: V72ModelConfig | None = None,
 ) -> None:
     """Save JAX FP32 master parameters as an atomic CUDA-compatible F32 safetensors checkpoint."""
     save_safetensors_numpy(
@@ -616,6 +685,7 @@ def save_safetensors_params(
         params_to_numpy_f32(params),
         metadata=metadata,
         privq_factorization_a=privq_factorization_a,
+        cfg=cfg,
     )
 
 
@@ -627,6 +697,8 @@ def compute_canary_logit_hash(
 
     Uses a fixed synthetic B=1 state containing a kPubEvChi (kind=3) event and 4 legal actions,
     verifies finite outputs, and hashes rounded FP32 action logits + value logits into a 16-hex digest.
+    For `wire_version >= 7`, generates fixed `tok_ext` and `cand_feat` inputs after `tok` so a
+    zero-init upgraded `wire_v6` checkpoint produces the exact same canary hash as under `wire_v6`.
     """
     from .model import forward_model
 
@@ -634,7 +706,18 @@ def compute_canary_logit_hash(
     tok = jnp.asarray(
         rng.normal(0.0, 0.25, (1, SEQ_LEN, cfg.wire_width)).astype(np.float32), dtype=jnp.bfloat16
     )
-    ev = np.zeros((1, 72), dtype=np.uint32)
+    tok_ext: jax.Array | None = None
+    cand_feat: jax.Array | None = None
+    if cfg.wire_version >= WIRE_VERSION_V73:
+        tok_ext = jnp.asarray(
+            rng.normal(0.0, 0.25, (1, SEQ_LEN, cfg.tok_ext_cols)).astype(np.float32),
+            dtype=jnp.bfloat16,
+        )
+        cand_feat = jnp.asarray(
+            rng.normal(0.0, 0.25, (1, 32, cfg.cand_feat_cols)).astype(np.float32),
+            dtype=jnp.bfloat16,
+        )
+    ev = np.zeros((1, cfg.max_events), dtype=np.uint32)
     # Include a discard (kind=1) and a kPubEvChi (kind=3, tile=4, meld_lo=3) so Event-GRU Chi is exercised!
     ev[0, 0] = np.uint32((0 & 3) | (1 << 2) | (4 << 6) | (0 << 12) | (1 << 13) | (0 << 16))
     ev[0, 1] = np.uint32((1 & 3) | (3 << 2) | (4 << 6) | (0 << 12) | (2 << 13) | (3 << 16))
@@ -659,9 +742,11 @@ def compute_canary_logit_hash(
         p_jax,
         cfg,
         tok,
+        tokens_ext_bf16=tok_ext,
         events_u32=jnp.asarray(ev),
         event_lens=el,
         desc_bk=jnp.asarray(desc_bk),
+        cand_feat_bf16=cand_feat,
         legal_counts=lcs,
         return_dense_bk=True,
         skip_value_head=False,
@@ -794,6 +879,9 @@ def load_opt_state_safetensors(
                     res[k] = v_tmpl
                     continue
                 if (not cfg.is_priv_qcritic) and (k in _OPTIONAL_READING_HEAD_KEYS):
+                    res[k] = v_tmpl
+                    continue
+                if cfg.wire_version >= WIRE_VERSION_V73 and (k in _OPTIONAL_V73_WIRE_KEYS):
                     res[k] = v_tmpl
                     continue
                 if allow_missing_ra and (k in slices_cfg):

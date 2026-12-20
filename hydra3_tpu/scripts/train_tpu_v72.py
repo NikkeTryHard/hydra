@@ -272,16 +272,24 @@ def create_mahcu_tpu_pool(
     crn_group: int = 1,
     fork_per_seat_draw_queues: bool = True,
     enable_aivat_vr2: bool = False,
+    wire_version: int = 6,
 ) -> Any:
-    """Construct `MahCuTpuPool` with graceful backward compat for older `.so` when VR-2 is off."""
+    """Construct `MahCuTpuPool` with graceful backward compat for older `.so` when VR-2/v7.3 is off."""
     supports_aivat = _pool_cls_supports_kwarg(pool_cls, "enable_aivat_vr2", "enable_aivat_vr2")
     supports_psq = _pool_cls_supports_kwarg(
         pool_cls, "fork_per_seat_draw_queues", "fork_per_seat_draw_queues"
     )
+    supports_wv = _pool_cls_supports_kwarg(pool_cls, "wire_version", "wire_version")
+    wv_i = int(wire_version)
     if enable_aivat_vr2 and (not supports_aivat):
         raise RuntimeError(
             "aivat_in_rl=True requires a _mahcu_tpu_ext build supporting enable_aivat_vr2; "
             "rebuild hydra3_tpu/cpp before running with --aivat-in-rl."
+        )
+    if wv_i >= 7 and (not supports_wv):
+        raise RuntimeError(
+            f"wire_version={wv_i} requires a _mahcu_tpu_ext build supporting wire_version; "
+            "rebuild hydra3_tpu/cpp before running with --wire-version 7."
         )
     kwargs: dict[str, Any] = {
         "privq_factorization_a": bool(privq_factorization_a),
@@ -291,6 +299,8 @@ def create_mahcu_tpu_pool(
         kwargs["fork_per_seat_draw_queues"] = bool(fork_per_seat_draw_queues)
     if supports_aivat:
         kwargs["enable_aivat_vr2"] = bool(enable_aivat_vr2)
+    if supports_wv:
+        kwargs["wire_version"] = wv_i
     return pool_cls(
         tables_dir,
         batch_per_cohort,
@@ -826,6 +836,25 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Hydra3 v7.2-Clean Pure Zero-RL TPU Trainer")
     p.add_argument(
         "--preset", default="14m", choices=("14m", "14m_rec", "18m", "21m", "27m", "54m", "fast12m")
+    )
+    p.add_argument(
+        "--wire-version",
+        type=int,
+        default=6,
+        choices=(6, 7),
+        help="Observation/event wire version: 6=v7.2 (72 events) or 7=v7.3 zero-init (96 events + tok_ext/cand_feat)",
+    )
+    p.add_argument(
+        "--v73-new-layer-lr-mult",
+        type=float,
+        default=1.0,
+        help="Initial LR multiplier for the 4 v7.3 zero-init tensors (linearly decays to 1.0 over warmup gens)",
+    )
+    p.add_argument(
+        "--v73-new-layer-warmup-gens",
+        type=int,
+        default=320,
+        help="Stage generations over which --v73-new-layer-lr-mult linearly decays to 1.0",
     )
     p.add_argument("--backend", default="tier2", choices=("xla", "tier15", "tier2"))
     p.add_argument("--tables-dir", required=True, help="Path to mahcu/assets")
@@ -2013,7 +2042,10 @@ def _build_ckpt_metadata(
     privq_factorization_a: bool = False,
     canary_hash: str = "",
     style4: list[float] | tuple[float, ...] | None = None,
+    wire_version: int = 6,
 ) -> dict[str, str]:
+    wv_i = int(wire_version)
+    max_ev_i = 96 if wv_i >= 7 else 72
     meta = {
         "git_sha": git_sha,
         "arch": preset,
@@ -2025,7 +2057,8 @@ def _build_ckpt_metadata(
         "opt_mode": opt_mode,
         "use_muon": "true" if use_muon else "false",
         "privq_factorization_a": "true" if privq_factorization_a else "false",
-        "wire_version": "6",
+        "wire_version": str(wv_i),
+        "max_events": str(max_ev_i),
         "wire_features_v2": "true",
         "b1_norm_unseen": "true",
         "b1_norm_90": "exact_n_unseen",
@@ -2215,6 +2248,12 @@ def main() -> None:
             "--opd-mode hybrid_4ply requires an H3GRP2 binary and never loads legacy "
             f"H3GRP1 {args.vgrp_ckpt!r}"
         )
+    wire_version = int(args.wire_version)
+    if args.enable_hyperball and wire_version >= 7:
+        raise ValueError(
+            "--enable-hyperball is forbidden with --wire-version >= 7 (v7.3 zero-init "
+            "new layers have ||W_0|| = 0 and cannot be normalized onto a non-zero hypersphere)."
+        )
     if from_scratch and args.enable_hyperball and int(args.hyperball_start_gen) <= 0:
         print(
             "[TPU WARN] --enable-hyperball with --from-scratch and --hyperball-start-gen 0 "
@@ -2222,9 +2261,14 @@ def main() -> None:
             flush=True,
         )
 
-    actor_cfg = V72ModelConfig.from_preset(args.preset, is_priv_qcritic=False)
+    actor_cfg = V72ModelConfig.from_preset(
+        args.preset, is_priv_qcritic=False, wire_version=wire_version
+    )
     privq_cfg = V72ModelConfig.from_preset(
-        args.preset, is_priv_qcritic=True, enable_qboost_4seat=bool(args.qboost_4seat)
+        args.preset,
+        is_priv_qcritic=True,
+        enable_qboost_4seat=bool(args.qboost_4seat),
+        wire_version=wire_version,
     )
     rl_cfg = V72RlConfig(
         gens=args.gens,
@@ -2400,6 +2444,9 @@ def main() -> None:
         opd_buffer_anchor_weight=float(args.opd_buffer_anchor_weight),
         opd_buffer_grad_ratio_target=float(args.opd_buffer_grad_ratio_target),
         opd_buffer_lr_scale=float(args.opd_buffer_lr_scale),
+        wire_version=wire_version,
+        v73_new_layer_lr_mult=float(args.v73_new_layer_lr_mult),
+        v73_new_layer_warmup_gens=int(args.v73_new_layer_warmup_gens),
     )
     resolved_opt = resolve_opt_mode(rl_cfg)
     resolved_u4 = payoff_vector(rl_cfg.utility_mode, rl_cfg.lambda_4th)
@@ -2439,6 +2486,12 @@ def main() -> None:
             f"opd_buf=(B={rl_cfg.opd_buffer_batch_size},ov={rl_cfg.opd_buffer_override_frac:g},"
             f"p={rl_cfg.opd_buffer_max_passes:g})"
         )
+    if actor_cfg.is_v73_wire:
+        extra_flags.append(f"wire=v{actor_cfg.wire_version}(ev={actor_cfg.max_events})")
+        if abs(float(rl_cfg.v73_new_layer_lr_mult) - 1.0) > 1.0e-7:
+            extra_flags.append(
+                f"v73_lr_mult=({rl_cfg.v73_new_layer_lr_mult:g},{rl_cfg.v73_new_layer_warmup_gens}g)"
+            )
     extra_str = (" " + " ".join(extra_flags)) if extra_flags else ""
     print(
         f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "
@@ -2610,6 +2663,7 @@ def main() -> None:
             use_muon=use_muon,
             privq_factorization_a=bool(args.privq_factorization_a),
             canary_hash=compute_canary_logit_hash(ap, actor_cfg),
+            wire_version=wire_version,
         )
         save_safetensors_numpy(eval_ref_root_path, params_to_numpy_f32(ap), metadata=eval_ref_meta)
     eval_ref_label = args.eval_ref_label.strip()
@@ -2725,6 +2779,7 @@ def main() -> None:
         crn_group=args.crn_group,
         fork_per_seat_draw_queues=rl_cfg.fork_per_seat_draw_queues,
         enable_aivat_vr2=rl_cfg.aivat_in_rl,
+        wire_version=wire_version,
     )
     for c in range(args.num_cohorts):
         pool.reset_cohort(c, True)
@@ -2878,6 +2933,7 @@ def main() -> None:
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=canary_ema,
                     style4=latest_style4,
+                    wire_version=wire_version,
                 ),
             ),
             (
@@ -2894,6 +2950,7 @@ def main() -> None:
                     opt_mode=resolved_opt,
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
+                    wire_version=wire_version,
                 ),
             ),
             (
@@ -2912,6 +2969,7 @@ def main() -> None:
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=canary_lat,
                     style4=latest_style4,
+                    wire_version=wire_version,
                 ),
             ),
             (
@@ -2928,6 +2986,7 @@ def main() -> None:
                     opt_mode=resolved_opt,
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
+                    wire_version=wire_version,
                 ),
             ),
         ]
@@ -2949,6 +3008,7 @@ def main() -> None:
                         privq_factorization_a=bool(args.privq_factorization_a),
                         canary_hash=canary_eval,
                         style4=latest_style4,
+                        wire_version=wire_version,
                     ),
                 )
             )
@@ -2970,6 +3030,7 @@ def main() -> None:
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=compute_canary_logit_hash(edm2_p, actor_cfg),
                     style4=latest_style4,
+                    wire_version=wire_version,
                 )
                 if edm2_k in edm2_sigma_by_key:
                     edm2_meta["edm2_sigma_rel"] = f"{edm2_sigma_by_key[edm2_k]:.6g}"
@@ -2998,6 +3059,7 @@ def main() -> None:
                         use_muon=use_muon,
                         privq_factorization_a=bool(args.privq_factorization_a),
                         style4=latest_style4,
+                        wire_version=wire_version,
                     ),
                 )
             )
@@ -3008,6 +3070,8 @@ def main() -> None:
             "opt_mode": resolved_opt,
             "use_muon": "true" if use_muon else "false",
             "privq_factorization_a": "true" if args.privq_factorization_a else "false",
+            "wire_version": str(wire_version),
+            "max_events": str(int(actor_cfg.max_events)),
         }
         o_blobs = [
             ("actor_opt.safetensors", a_opt_np, opt_meta),
@@ -3051,6 +3115,8 @@ def main() -> None:
             "opt_mode": resolved_opt,
             "use_muon": use_muon,
             "privq_factorization_a": bool(args.privq_factorization_a),
+            "wire_version": int(wire_version),
+            "max_events": int(actor_cfg.max_events),
             "from_scratch": bool(from_scratch),
             "b1_norm_unseen": True,
             "canary_logit_hash_ema": canary_ema,
@@ -3269,6 +3335,7 @@ def main() -> None:
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=compute_canary_logit_hash(snap_actor, actor_cfg),
                     style4=snap_style4,
+                    wire_version=wire_version,
                 )
                 save_safetensors_numpy(snap_path, snap_np, metadata=snap_meta)
                 league_pool.append(jax.device_put(jax.tree.map(jnp.copy, snap_actor), dev))
@@ -3352,6 +3419,7 @@ def main() -> None:
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=compute_canary_logit_hash(eval_actor_p, actor_cfg),
                     style4=latest_style4,
+                    wire_version=wire_version,
                 )
                 eval_meta_q = _build_ckpt_metadata(
                     git_sha=git_sha,
@@ -3364,6 +3432,7 @@ def main() -> None:
                     opt_mode=resolved_opt,
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
+                    wire_version=wire_version,
                 )
                 _submit_async_save(
                     [
@@ -3431,6 +3500,7 @@ def main() -> None:
                     privq_factorization_a=bool(args.privq_factorization_a),
                     canary_hash=compute_canary_logit_hash(soup_actor_p, actor_cfg),
                     style4=latest_style4,
+                    wire_version=wire_version,
                 )
                 _submit_async_save(
                     [(out_dir / f"actor.latest.{tag}.safetensors", a_soup_np, soup_meta_a)]

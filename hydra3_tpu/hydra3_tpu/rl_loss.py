@@ -28,6 +28,8 @@ from .config import (
 )
 from .model import (
     ParamsDict,
+    _apply_chi_geom_emb,
+    _decode_chi_geom_onehot,
     _decode_edit_desc,
     _fn_accepts_kwarg,
     _gemm_bf16,
@@ -1335,11 +1337,13 @@ def actor_minibatch_loss(
     rl_cfg: V72RlConfig,
     *,
     tokens_bf16: jax.Array,  # [B, 39, 112] or [B, 39, 128] bf16/u16
-    events_u32: jax.Array,  # [B, 72] u32
+    tokens_ext_bf16: jax.Array | None = None,  # [B, 39, 16] bf16/u16 (v7.3)
+    events_u32: jax.Array,  # [B, max_events] u32 (72 or 96)
     event_lens: jax.Array,  # [B] i32
     desc_i8: jax.Array | None = None,  # [max_TC, 16] i8 (legacy compact path)
     cand_game_id: jax.Array | None = None,  # [max_TC] i32 (legacy compact path)
     desc_bk: jax.Array | None = None,  # [B, 32, 16] i8 (Wave-8 host-preformatted fast path!)
+    cand_feat_bf16: jax.Array | None = None,  # [B, 32, 16] bf16/u16 (v7.3)
     legal_counts: jax.Array,  # [B] u8/i32
     chosen_flat: jax.Array | None = None,  # [B] i32 (legacy)
     chosen_local: jax.Array | None = None,  # [B] i32 in 0..31 (Wave-8 dense path)
@@ -1411,11 +1415,13 @@ def actor_minibatch_loss(
         actor_params,
         cfg,
         tokens_bf16,
+        tokens_ext_bf16=tokens_ext_bf16,
         events_u32=events_u32,
         event_lens=event_lens,
         desc_i8=desc_i8,
         cand_game_id=cand_game_id,
         desc_bk=desc_bk,
+        cand_feat_bf16=cand_feat_bf16,
         cand_offsets=cand_offsets,
         legal_counts=legal_counts,
         return_dense_bk=use_dense_bk,
@@ -2350,7 +2356,7 @@ def opd_buffer_minibatch_loss(
     rl_cfg: V72RlConfig,
     *,
     tok_pub_u16: jax.Array,  # [B_opd, 39, 128] u16 (or bf16)
-    events_u32: jax.Array,  # [B_opd, 72] u32
+    events_u32: jax.Array,  # [B_opd, max_events] u32 (72 or 96)
     event_lens: jax.Array,  # [B_opd] i32
     desc_bk: jax.Array,  # [B_opd, 32, 16] i8
     legal_counts: jax.Array,  # [B_opd] i32
@@ -2360,6 +2366,8 @@ def opd_buffer_minibatch_loss(
     override_mask: jax.Array,  # [B_opd] bool/u8
     dq_gain: jax.Array,  # [B_opd] f32
     gamma_purif: jax.Array,  # [B_opd] f32
+    tok_ext_u16: jax.Array | None = None,  # [B_opd, 39, 16] u16/bf16 (v7.3)
+    cand_feat_u16: jax.Array | None = None,  # [B_opd, 32, 16] u16/bf16 (v7.3)
     valid_row_mask: jax.Array | None = None,
     kernel_ops: dict[str, Any] | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
@@ -2378,9 +2386,11 @@ def opd_buffer_minibatch_loss(
         actor_params,
         cfg,
         tok_pub_u16,
+        tokens_ext_bf16=tok_ext_u16,
         events_u32=events_u32,
         event_lens=event_lens,
         desc_bk=desc_bk,
+        cand_feat_bf16=cand_feat_u16,
         legal_counts=legal_counts,
         return_dense_bk=True,
         skip_value_head=True,
@@ -2526,6 +2536,7 @@ def _chosen_q_rank4_opp_ce_loss(
     opp_rank4_tgt: jax.Array,  # [B, 3, 4] f32 (relative seats 1..3)
     active_b: jax.Array,  # [B] bool
     n_act: jax.Array,  # scalar f32 >= 1
+    chosen_cand_feat_bf16: jax.Array | None = None,
 ) -> jax.Array:
     """Exact 3-opponent DistQ-Rank4 CE scaled by 1/3 (matches CUDA v72_model_bwd.cu:1351)."""
     B = chosen_desc.shape[0]
@@ -2583,6 +2594,20 @@ def _chosen_q_rank4_opp_ce_loss(
         preferred_element_type=jnp.float32,
     )
     a_c = p_glob + p_pri + p_ed + p_src + p_shared
+    if "scorer.w_hero_seat" in privq_params:
+        a_c = a_c + _gemm_bf16(enc_b39[:, 34, :], privq_params["scorer.w_hero_seat"]).astype(
+            jnp.float32
+        )
+    if "scorer.chi_geom_emb" in privq_params:
+        chi_oh = _decode_chi_geom_onehot(r)
+        a_c = a_c + _apply_chi_geom_emb(chi_oh, privq_params["scorer.chi_geom_emb"])
+    if chosen_cand_feat_bf16 is not None and ("scorer.w_cand_feat" in privq_params):
+        ch_cf = (
+            lax.bitcast_convert_type(chosen_cand_feat_bf16, jnp.bfloat16)
+            if chosen_cand_feat_bf16.dtype == jnp.uint16
+            else chosen_cand_feat_bf16.astype(jnp.bfloat16)
+        )
+        a_c = a_c + _gemm_bf16_to_f32(ch_cf, privq_params["scorer.w_cand_feat"])
     sc_hact = jax.nn.silu(a_c).astype(jnp.bfloat16)
     mid_mm = _gemm_bf16(sc_hact, privq_params["scorer.w_mid"])
     v_c = (
@@ -2615,19 +2640,21 @@ def privq_minibatch_loss(
     tokens_priv_bf16: jax.Array,  # [B, 39, 128] bf16 OR [B, 39, 112] when tokens_priv_extra_bf16 is given
     tokens_priv_extra_bf16: jax.Array
     | None = None,  # optional [B, 39, 16] bf16 split-stem fast path
-    events_u32: jax.Array,  # [B, 72] u32
+    tokens_ext_bf16: jax.Array | None = None,  # optional [B, 39, 16] bf16/u16 (v7.3)
+    events_u32: jax.Array,  # [B, max_events] u32 (72 or 96)
     event_lens: jax.Array,  # [B] i32
     desc_i8: jax.Array | None = None,  # [max_TC, 16] i8
     cand_game_id: jax.Array | None = None,  # [max_TC] i32
     chosen_flat: jax.Array | None = None,  # [B] i32
     chosen_desc_i8: jax.Array | None = None,  # [B, 16] i8 (direct compact replay input!)
+    chosen_cand_feat_bf16: jax.Array | None = None,  # optional [B, 16] bf16/u16 (v7.3)
     returns: jax.Array,  # [B] f32
     rank4_soft_tgt: jax.Array,  # [B, 4, 4] f32
     hlgauss_tgt: jax.Array,  # [B] f32
     hlgauss_mask: jax.Array,  # [B] f32
     u4: jax.Array,  # [4] f32
-    tql_sub_batch: tuple[jax.Array, jax.Array, jax.Array, jax.Array]
-    | None = None,  # optional (tok_sub, priv_sub, ev_sub, el_sub) for TQL attn-entropy control
+    tql_sub_batch: tuple[jax.Array, ...]
+    | None = None,  # optional (tok, priv, ev, el[, ext]) for TQL attn-entropy control
     kernel_ops: dict | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Exact single-tick PrivQCritic DistQ-Rank4 + MSE + ValueHead loss (v72_rl_trainer.cu:3279-3392)."""
@@ -2642,9 +2669,11 @@ def privq_minibatch_loss(
         cfg,
         tokens_priv_bf16,
         tokens_priv_extra_bf16=tokens_priv_extra_bf16,
+        tokens_ext_bf16=tokens_ext_bf16,
         events_u32=events_u32,
         event_lens=event_lens,
         chosen_desc_i8=chosen_desc,
+        chosen_cand_feat_bf16=chosen_cand_feat_bf16,
         u4=u4,
         skip_belief_heads=True,
         emit_regret_head=rl_cfg.regret_head,
@@ -2717,6 +2746,7 @@ def privq_minibatch_loss(
             rank4_soft_tgt[:, 1:4, :],
             active_b,
             n_act,
+            chosen_cand_feat_bf16=chosen_cand_feat_bf16,
         )
         total_loss = total_loss + rl_cfg.q_rk4_weight * l_q_opp_ce
         aux["loss_critic"] = total_loss
@@ -2749,9 +2779,10 @@ def privq_minibatch_loss(
 
     tql_beta = float(getattr(rl_cfg, "privq_tql_attn_ent_beta", 0.0))
     if (tql_beta > 0.0) and (tql_sub_batch is not None):
-        tok_sub, priv_sub, ev_sub, el_sub = tql_sub_batch
+        tok_sub, priv_sub, ev_sub, el_sub = tql_sub_batch[:4]
+        ext_sub = tql_sub_batch[4] if len(tql_sub_batch) > 4 else None
         mean_ent_by_layer, min_head_ent_by_layer = privq_tql_attn_entropy_probe(
-            privq_params, cfg, tok_sub, priv_sub, ev_sub, el_sub
+            privq_params, cfg, tok_sub, priv_sub, ev_sub, el_sub, tokens_ext_bf16=ext_sub
         )
         tql_target = float(getattr(rl_cfg, "privq_tql_attn_ent_target", 0.45))
         l_tql, tql_aux = privq_tql_attn_entropy_loss(
@@ -2773,9 +2804,11 @@ def privq_tv_loss(
     tokens_priv_bf16: jax.Array,  # [B, 39, 128] bf16 OR [B, 39, 112] when tokens_priv_extra_bf16 is given
     tokens_priv_extra_bf16: jax.Array
     | None = None,  # optional [B, 39, 16] bf16 split-stem fast path
-    events_u32: jax.Array,  # [B, 72] u32
+    tokens_ext_bf16: jax.Array | None = None,  # optional [B, 39, 16] bf16/u16 (v7.3)
+    events_u32: jax.Array,  # [B, max_events] u32 (72 or 96)
     event_lens: jax.Array,  # [B] i32
     chosen_desc_i8: jax.Array,  # [B, 16] i8
+    chosen_cand_feat_bf16: jax.Array | None = None,  # optional [B, 16] bf16/u16 (v7.3)
     term_returns: jax.Array,  # [B] f32 (exact terminal u4[rank_rel0])
     term_rank4_onehot: jax.Array,  # [B, 4, 4] f32 (exact terminal 1-hot per relative seat)
     u4: jax.Array,  # [4] f32
@@ -2787,9 +2820,11 @@ def privq_tv_loss(
         cfg,
         tokens_priv_bf16,
         tokens_priv_extra_bf16=tokens_priv_extra_bf16,
+        tokens_ext_bf16=tokens_ext_bf16,
         events_u32=events_u32,
         event_lens=event_lens,
         chosen_desc_i8=chosen_desc_i8,
+        chosen_cand_feat_bf16=chosen_cand_feat_bf16,
         u4=u4,
         skip_belief_heads=True,
         emit_regret_head=False,
@@ -2826,6 +2861,7 @@ def privq_tv_loss(
             term_rank4_onehot[:, 1:4, :],
             all_act,
             jnp.float32(max(B_tv, 1)),
+            chosen_cand_feat_bf16=chosen_cand_feat_bf16,
         )
         total_loss = total_loss + rl_cfg.q_rk4_weight * l_q_opp_ce
     aux = {
@@ -2844,10 +2880,13 @@ def privq_fork_pair_loss(
     tokens_priv_bf16: jax.Array,  # [P, 39, 128] bf16 OR [P, 39, 112/128] when tokens_priv_extra_bf16 is given
     tokens_priv_extra_bf16: jax.Array
     | None = None,  # optional [P, 39, 16] bf16 split-stem fast path
-    events_u32: jax.Array,  # [P, 72] u32
+    tokens_ext_bf16: jax.Array | None = None,  # optional [P, 39, 16] bf16/u16 (v7.3)
+    events_u32: jax.Array,  # [P, max_events] u32 (72 or 96)
     event_lens: jax.Array,  # [P] i32
     desc_ch_i8: jax.Array,  # [P, 16] i8 (action 0)
     desc_alt_i8: jax.Array,  # [P, 16] i8 (action 1)
+    cand_feat_ch_bf16: jax.Array | None = None,  # optional [P, 16] bf16/u16 (v7.3)
+    cand_feat_alt_bf16: jax.Array | None = None,  # optional [P, 16] bf16/u16 (v7.3)
     dg_target: jax.Array,  # [P] f32 (G_alt - G_ch from paired CRN continuation)
     valid_pair: jax.Array,  # [P] bool (lc >= 2 & alt != ch)
     unif_mask: jax.Array,  # [P] bool (unbiased calibration subset)
@@ -2856,6 +2895,7 @@ def privq_fork_pair_loss(
     target_dp: jax.Array | None = None,  # optional [P, 4] f32 (Bet #1 4D p_alt - p_ch)
     pair_weights: jax.Array | None = None,  # optional [P] f32 (Bet #2 IPW weights)
     desc_alt2: jax.Array | None = None,  # optional [P, 16] i8 (Triangle K=3 action 2)
+    cand_feat_alt2_bf16: jax.Array | None = None,  # optional [P, 16] bf16/u16 (v7.3)
     target_dp_02: jax.Array | None = None,  # optional [P, 4] f32 (p_alt2 - p_ch)
     target_dp_12: jax.Array | None = None,  # optional [P, 4] f32 (p_alt2 - p_alt)
     dg_target_02: jax.Array | None = None,  # optional [P] f32 (G_alt2 - G_ch)
@@ -2867,10 +2907,25 @@ def privq_fork_pair_loss(
     ops = kernel_ops or {}
     backbone_vert = ops.get("backbone_vert_train") or ops.get("backbone_vert_fn")
     stem_pack_3g = ops.get("stem_pack_3g")
-    chosen_fn: Any = ops.get("edit_scorer_chosen") or edit_scorer_chosen_forward
+    raw_chosen_fn: Any = ops.get("edit_scorer_chosen") or edit_scorer_chosen_forward
+    needs_v73_stem = (tokens_ext_bf16 is not None) and ("stem.w_ext" in privq_params)
+    has_v73_scorer = (
+        ("scorer.w_hero_seat" in privq_params)
+        or ("scorer.chi_geom_emb" in privq_params)
+        or ("scorer.w_cand_feat" in privq_params)
+        or (cand_feat_ch_bf16 is not None)
+        or (cand_feat_alt_bf16 is not None)
+    )
+    chosen_supports_v73 = _fn_accepts_kwarg(raw_chosen_fn, "chosen_cand_feat_bf16")
+    chosen_fn: Any = (
+        raw_chosen_fn
+        if ((not has_v73_scorer) or chosen_supports_v73)
+        else edit_scorer_chosen_forward
+    )
     can_tiled_sb = (
         bool(use_tiled_enc_sb)
         and (stem_pack_3g is not None)
+        and ((not needs_v73_stem) or _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"))
         and (backbone_vert is not None)
         and hasattr(backbone_vert, "prestacked_sb")
         and _fn_accepts_kwarg(chosen_fn, "enc_sb")
@@ -2880,6 +2935,7 @@ def privq_fork_pair_loss(
         and cfg.enable_graph_bias
     )
     accepts_fix_jac = _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian")
+    accepts_ch_cf = _fn_accepts_kwarg(chosen_fn, "chosen_cand_feat_bf16")
 
     if can_tiled_sb:
         use_interpret = bool(ops.get("_interpret", False))
@@ -2892,6 +2948,11 @@ def privq_fork_pair_loss(
             lax.bitcast_convert_type(tokens_priv_extra_bf16, jnp.bfloat16)
             if (tokens_priv_extra_bf16 is not None and tokens_priv_extra_bf16.dtype == jnp.uint16)
             else tokens_priv_extra_bf16
+        )
+        tok_ext = (
+            lax.bitcast_convert_type(tokens_ext_bf16, jnp.bfloat16)
+            if (tokens_ext_bf16 is not None and tokens_ext_bf16.dtype == jnp.uint16)
+            else tokens_ext_bf16
         )
         eg_40 = None
         if cfg.enable_event_gru and events_u32 is not None and event_lens is not None:
@@ -2927,6 +2988,8 @@ def privq_fork_pair_loss(
                     return_padded_40=True,
                 )
         stem_kw: dict[str, Any] = {"tokens_priv_extra_bf16": tok_priv}
+        if tok_ext is not None and _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"):
+            stem_kw["tokens_ext_bf16"] = tok_ext
         if _fn_accepts_kwarg(stem_pack_3g, "interpret") and (
             "interpret" not in getattr(stem_pack_3g, "keywords", {})
         ):
@@ -2943,7 +3006,7 @@ def privq_fork_pair_loss(
             sw_b = backbone_vert.stack_weights(privq_params)
         enc_sb = backbone_vert.prestacked_sb(sw_b, cfg, r0_sb)
 
-        def _score_one(desc_arr: jax.Array):
+        def _score_one(desc_arr: jax.Array, cf_arr: jax.Array | None = None):
             kw_s: dict[str, Any] = {
                 "u4": u4,
                 "enc_sb": enc_sb,
@@ -2952,6 +3015,8 @@ def privq_fork_pair_loss(
             }
             if accepts_fix_jac:
                 kw_s["fix_qmse_jacobian"] = rl_cfg.fix_qmse_jacobian
+            if accepts_ch_cf and cf_arr is not None:
+                kw_s["chosen_cand_feat_bf16"] = cf_arr
             return chosen_fn(privq_params, cfg, None, desc_arr, **kw_s)
     else:
         enc = backbone_forward(
@@ -2961,17 +3026,20 @@ def privq_fork_pair_loss(
             events_u32=events_u32,
             event_lens=event_lens,
             tokens_priv_extra_bf16=tokens_priv_extra_bf16,
+            tokens_ext_bf16=tokens_ext_bf16,
             kernel_ops=kernel_ops,
         )
 
-        def _score_one(desc_arr: jax.Array):
+        def _score_one(desc_arr: jax.Array, cf_arr: jax.Array | None = None):
             kw_s: dict[str, Any] = {"u4": u4, "emit_regret_head": rl_cfg.regret_head}
             if accepts_fix_jac:
                 kw_s["fix_qmse_jacobian"] = rl_cfg.fix_qmse_jacobian
+            if accepts_ch_cf and cf_arr is not None:
+                kw_s["chosen_cand_feat_bf16"] = cf_arr
             return chosen_fn(privq_params, cfg, enc, desc_arr, **kw_s)
 
-    q_ch, q_rk4_0, reg_ch = _score_one(desc_ch_i8)
-    q_alt, q_rk4_1, reg_alt = _score_one(desc_alt_i8)
+    q_ch, q_rk4_0, reg_ch = _score_one(desc_ch_i8, cand_feat_ch_bf16)
+    q_alt, q_rk4_1, reg_alt = _score_one(desc_alt_i8, cand_feat_alt_bf16)
 
     u4_f = u4.astype(jnp.float32)
     use_dp = bool(
@@ -3021,7 +3089,7 @@ def privq_fork_pair_loss(
     )
     if use_tri:
         assert desc_alt2 is not None
-        q_alt2, q_rk4_2, _ = _score_one(desc_alt2)
+        q_alt2, q_rk4_2, _ = _score_one(desc_alt2, cand_feat_alt2_bf16)
         v2 = jnp.maximum(valid_alt2.astype(jnp.float32), 0.0) if valid_alt2 is not None else vp
         v02 = vp * v2
         w02 = (v02 * pw) if pw is not None else v02

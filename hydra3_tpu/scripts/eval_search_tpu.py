@@ -135,8 +135,19 @@ def _infonce_systematic_resample_np(
     return w_out, wv_out, ll_out, ess_frac
 
 
+def _f32_to_bf16_u16_any_np(arr: np.ndarray) -> np.ndarray:
+    """Convert any float/uint16 array into contiguous uint16-bitcast BF16."""
+    src = np.asarray(arr)
+    if src.dtype == np.uint16:
+        return np.ascontiguousarray(src, dtype=np.uint16)
+    f32 = np.ascontiguousarray(src, dtype=np.float32)
+    u32 = f32.view(np.uint32)
+    rounding_bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    return np.ascontiguousarray(((u32 + rounding_bias) >> np.uint32(16)).astype(np.uint16))
+
+
 class OpdShardWriter:
-    """Atomic S3 Buffer-OPD `.npz` shard producer for Stage-2 searched roots."""
+    """Atomic S3/S4 Buffer-OPD `.npz` shard producer for Stage-2 searched roots."""
 
     SHARD_KEYS: tuple[str, ...] = (
         "tok_pub_u16",
@@ -152,11 +163,25 @@ class OpdShardWriter:
         "gamma_purif",
         "delta_jensen",
     )
+    V73_EXTRA_KEYS: tuple[str, ...] = ("tok_ext_u16", "cand_feat_u16")
 
-    def __init__(self, out_dir: str | Path, shard_size: int = 8192) -> None:
+    def __init__(
+        self,
+        out_dir: str | Path,
+        shard_size: int = 8192,
+        *,
+        wire_version: int = 6,
+    ) -> None:
         self.out_dir = Path(out_dir)
         self.shard_size = max(1, int(shard_size))
-        self._buf: dict[str, list[np.ndarray]] = {k: [] for k in self.SHARD_KEYS}
+        self.wire_version = int(wire_version)
+        if self.wire_version not in (6, 7):
+            raise ValueError(f"OpdShardWriter wire_version must be 6 or 7, got {self.wire_version}")
+        self.max_events = 96 if self.wire_version >= 7 else 72
+        self.shard_keys: tuple[str, ...] = (
+            self.SHARD_KEYS + self.V73_EXTRA_KEYS if self.wire_version >= 7 else self.SHARD_KEYS
+        )
+        self._buf: dict[str, list[np.ndarray]] = {k: [] for k in self.shard_keys}
         self._buffered: int = 0
         self.shards_written: int = 0
         self.total_written: int = 0
@@ -176,13 +201,21 @@ class OpdShardWriter:
         dq_gain: np.ndarray,
         gamma_purif: np.ndarray,
         delta_jensen: np.ndarray,
+        tok_ext_u16: np.ndarray | None = None,
+        cand_feat_u16: np.ndarray | None = None,
     ) -> None:
         n_rows = int(np.asarray(legal_counts).shape[0])
         if n_rows <= 0:
             return
+        ev_arr = np.ascontiguousarray(events_u32, dtype=np.uint32)
+        if ev_arr.ndim != 2 or ev_arr.shape[1] != self.max_events:
+            raise ValueError(
+                f"OpdShardWriter(wire_version={self.wire_version}) expected events_u32 "
+                f"shape (N, {self.max_events}), got {ev_arr.shape}"
+            )
         row_map: dict[str, np.ndarray] = {
             "tok_pub_u16": _f32_to_bf16_u16_np(tok_pub_128),
-            "events_u32": np.ascontiguousarray(events_u32, dtype=np.uint32),
+            "events_u32": ev_arr,
             "event_lens": np.ascontiguousarray(event_lens, dtype=np.int32),
             "desc_bk": np.ascontiguousarray(desc_bk, dtype=np.int8),
             "legal_counts": np.ascontiguousarray(legal_counts, dtype=np.int32),
@@ -194,6 +227,13 @@ class OpdShardWriter:
             "gamma_purif": np.ascontiguousarray(gamma_purif, dtype=np.float32),
             "delta_jensen": np.ascontiguousarray(delta_jensen, dtype=np.float32),
         }
+        if self.wire_version >= 7:
+            if tok_ext_u16 is None or cand_feat_u16 is None:
+                raise ValueError(
+                    "OpdShardWriter(wire_version=7) requires tok_ext_u16 and cand_feat_u16"
+                )
+            row_map["tok_ext_u16"] = _f32_to_bf16_u16_any_np(tok_ext_u16)
+            row_map["cand_feat_u16"] = _f32_to_bf16_u16_any_np(cand_feat_u16)
         for k, arr in row_map.items():
             self._buf[k].append(arr)
         self._buffered += n_rows
@@ -212,7 +252,7 @@ class OpdShardWriter:
         if rem > 0:
             self._buf = {k: [np.ascontiguousarray(arr[n_take:])] for k, arr in merged.items()}
         else:
-            self._buf = {k: [] for k in self.SHARD_KEYS}
+            self._buf = {k: [] for k in self.shard_keys}
         self._buffered = rem
 
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -2333,6 +2373,8 @@ class SearchEvalConfig:
     opp_arch: str = "14m"
     opp_prec: str = "auto"
     opp_fp32: bool = False
+    wire_version: int = 6
+    opp_wire_version: int = 6
     tables_dir: str = "mahcu/assets"
     games: int = 8192
     cohort_batch: int = 1024
@@ -2486,6 +2528,10 @@ class SearchEvalConfig:
             raise ValueError("c_q must be positive")
         if float(self.tau) < 0.0 or float(self.beta_mag) < 0.0:
             raise ValueError("tau and beta_mag must be non-negative")
+        if int(self.wire_version) not in (6, 7):
+            raise ValueError(f"wire_version must be 6 or 7, got {self.wire_version}")
+        if int(self.opp_wire_version) not in (6, 7):
+            raise ValueError(f"opp_wire_version must be 6 or 7, got {self.opp_wire_version}")
         if not (0.0 < float(self.stage2_rollout_blend) <= 1.0):
             raise ValueError("stage2_rollout_blend must be in (0.0, 1.0]")
         if not (0.0 <= float(self.opd_defensive_anchor_frac) < 1.0):
@@ -2663,7 +2709,11 @@ class DesignCSearchCoordinator:
             opd_shard_writer
             if opd_shard_writer is not None
             else (
-                OpdShardWriter(cfg.dump_opd_shards_out.strip(), int(cfg.opd_shard_size))
+                OpdShardWriter(
+                    cfg.dump_opd_shards_out.strip(),
+                    int(cfg.opd_shard_size),
+                    wire_version=int(cfg.wire_version),
+                )
                 if str(cfg.dump_opd_shards_out or "").strip()
                 else None
             )
@@ -2998,6 +3048,9 @@ class DesignCSearchCoordinator:
         desc_bk: np.ndarray,
         legal_counts: np.ndarray,
         game_indices: np.ndarray | None = None,
+        *,
+        tok_ext_u16: np.ndarray | None = None,
+        cand_feat_u16: np.ndarray | None = None,
     ) -> np.ndarray:
         """Select Hero action indices `[B]` int32 across Stage 0 -> Stage 1 -> Stage 2."""
         import jax
@@ -3014,7 +3067,21 @@ class DesignCSearchCoordinator:
             if game_indices is None
             else np.asarray(game_indices, dtype=np.int32)
         )
-        a_out = self.actor_forward_fn(tok_pub_128, events_u32, event_lens, desc_bk, legal_counts)
+        has_v73_in = (tok_ext_u16 is not None) and (cand_feat_u16 is not None)
+        if has_v73_in:
+            a_out = self.actor_forward_fn(
+                tok_pub_128,
+                events_u32,
+                event_lens,
+                desc_bk,
+                legal_counts,
+                tok_ext_u16,
+                cand_feat_u16,
+            )
+        else:
+            a_out = self.actor_forward_fn(
+                tok_pub_128, events_u32, event_lens, desc_bk, legal_counts
+            )
         enc_all = a_out.get("encoded")
         b2w_logits_all = a_out.get("b2_wait_logits")
         b1_all = a_out.get("b1_probs")
@@ -3230,21 +3297,21 @@ class DesignCSearchCoordinator:
                 c_ids = hard_ids[off : off + max_eq_b]
                 c_sz = int(c_ids.size)
                 b_eq = _pick_s2_bucket(c_sz, _EQ_BUCKETS)
-                tok_eq_d, ev_eq_d, el_eq_d, desc_eq_d, lc_eq_d = _device_put_tuple(
-                    (
-                        _pad_to_gwave(np.ascontiguousarray(tok_pub_128[c_ids]), b_eq),
-                        _pad_to_gwave(
-                            np.ascontiguousarray(events_u32[c_ids], dtype=np.uint32), b_eq
-                        ),
-                        _pad_to_gwave(
-                            np.ascontiguousarray(event_lens[c_ids], dtype=np.int32), b_eq
-                        ),
-                        _pad_to_gwave(np.ascontiguousarray(desc_np[c_ids], dtype=np.int8), b_eq),
-                        _pad_to_gwave(np.ascontiguousarray(lc_np[c_ids], dtype=np.int32), b_eq),
-                    ),
-                    self.sharding,
+                eq_raw_in: tuple[np.ndarray, ...] = (
+                    _pad_to_gwave(np.ascontiguousarray(tok_pub_128[c_ids]), b_eq),
+                    _pad_to_gwave(np.ascontiguousarray(events_u32[c_ids], dtype=np.uint32), b_eq),
+                    _pad_to_gwave(np.ascontiguousarray(event_lens[c_ids], dtype=np.int32), b_eq),
+                    _pad_to_gwave(np.ascontiguousarray(desc_np[c_ids], dtype=np.int8), b_eq),
+                    _pad_to_gwave(np.ascontiguousarray(lc_np[c_ids], dtype=np.int32), b_eq),
                 )
-                eq_raw = self.eq_forward_fn(tok_eq_d, ev_eq_d, el_eq_d, desc_eq_d, lc_eq_d)
+                if has_v73_in:
+                    assert tok_ext_u16 is not None and cand_feat_u16 is not None
+                    eq_raw_in = eq_raw_in + (
+                        _pad_to_gwave(np.ascontiguousarray(tok_ext_u16[c_ids]), b_eq),
+                        _pad_to_gwave(np.ascontiguousarray(cand_feat_u16[c_ids]), b_eq),
+                    )
+                eq_dev_in = _device_put_tuple(eq_raw_in, self.sharding)
+                eq_raw = self.eq_forward_fn(*eq_dev_in)
                 eq_val = eq_raw["action_logits"] if isinstance(eq_raw, dict) else eq_raw
                 eq_h = np.asarray(
                     jax.device_get(eq_val) if isinstance(eq_val, jax.Array) else eq_val,
@@ -3593,6 +3660,30 @@ class DesignCSearchCoordinator:
             lc_w_h = np.ascontiguousarray(lc_np[w_ids], dtype=np.int32)
             eq_w_h = None if eq_lg_hard_np is None else _pad_to_gwave(eq_lg_hard_np[h_chunk], g_cur)
 
+            s1_put_raw: tuple[Any, ...] = (
+                tok_w_h,
+                ev_w_h,
+                el_w_h,
+                desc_w_h,
+                lc_w_h,
+                np.ascontiguousarray(ws_i["priv_extra"]),
+                ll_full,
+                w_val_full,
+                np.ascontiguousarray(lg_np[w_ids], dtype=np.float32),
+                eq_w_h,
+                np.ascontiguousarray(cb_np[w_ids], dtype=np.bool_),
+                np.ascontiguousarray(ct_np[w_ids], dtype=np.bool_),
+                np.ascontiguousarray(rii_np[w_ids], dtype=np.bool_),
+                np.ascontiguousarray(oo_np[w_ids], dtype=np.bool_),
+                np.ascontiguousarray(tact_high_np[w_ids], dtype=np.bool_),
+            )
+            if has_v73_in:
+                assert tok_ext_u16 is not None and cand_feat_u16 is not None
+                s1_put_raw = s1_put_raw + (
+                    np.ascontiguousarray(tok_ext_u16[w_ids]),
+                    np.ascontiguousarray(cand_feat_u16[w_ids]),
+                )
+            s1_put_dev = _device_put_tuple(s1_put_raw, self.sharding)
             (
                 tok_w_d,
                 ev_w_d,
@@ -3609,37 +3700,31 @@ class DesignCSearchCoordinator:
                 rii_w_d,
                 oo_w_d,
                 tact_w_d,
-            ) = _device_put_tuple(
-                (
-                    tok_w_h,
-                    ev_w_h,
-                    el_w_h,
-                    desc_w_h,
-                    lc_w_h,
-                    np.ascontiguousarray(ws_i["priv_extra"]),
-                    ll_full,
-                    w_val_full,
-                    np.ascontiguousarray(lg_np[w_ids], dtype=np.float32),
-                    eq_w_h,
-                    np.ascontiguousarray(cb_np[w_ids], dtype=np.bool_),
-                    np.ascontiguousarray(ct_np[w_ids], dtype=np.bool_),
-                    np.ascontiguousarray(rii_np[w_ids], dtype=np.bool_),
-                    np.ascontiguousarray(oo_np[w_ids], dtype=np.bool_),
-                    np.ascontiguousarray(tact_high_np[w_ids], dtype=np.bool_),
-                ),
-                self.sharding,
-            )
+            ) = s1_put_dev[:15]
 
             assert self.stage1_privq_fn is not None
-            q_priv_w = self.stage1_privq_fn(
-                self.privq_params,
-                tok_w_d,
-                ev_w_d,
-                el_w_d,
-                desc_w_d,
-                lc_w_d,
-                priv_w_d,
-            )
+            if has_v73_in:
+                q_priv_w = self.stage1_privq_fn(
+                    self.privq_params,
+                    tok_w_d,
+                    ev_w_d,
+                    el_w_d,
+                    desc_w_d,
+                    lc_w_d,
+                    priv_w_d,
+                    s1_put_dev[15],
+                    s1_put_dev[16],
+                )
+            else:
+                q_priv_w = self.stage1_privq_fn(
+                    self.privq_params,
+                    tok_w_d,
+                    ev_w_d,
+                    el_w_d,
+                    desc_w_d,
+                    lc_w_d,
+                    priv_w_d,
+                )
             # PathB-P2-2: Oracle belief runs Stage-1 PrivQ at K=1 (64x faster), then tiles K=1->2
             # on device so stage1_post_jit sees n_ess=2>1 with identical var=0, se=sigma_epi.
             if oracle_s1_k1 and int(q_priv_w.shape[1]) == 1:
@@ -4109,6 +4194,8 @@ class DesignCSearchCoordinator:
                         dq_gain=s2_np["dq_gain"],
                         gamma_purif=s2_np["gamma"],
                         delta_jensen=s2_np["delta_jensen"],
+                        tok_ext_u16=(tok_ext_u16[g_all] if tok_ext_u16 is not None else None),
+                        cand_feat_u16=(cand_feat_u16[g_all] if cand_feat_u16 is not None else None),
                     )
                     self.telemetry.opd_roots_dumped = self.opd_shard_writer.total_written
                     self.telemetry.opd_shards_written = self.opd_shard_writer.shards_written
@@ -4297,6 +4384,8 @@ class DesignCSearchCoordinator:
                         dq_gain=np.asarray(s2_host[7][:m_n], dtype=np.float32),
                         gamma_purif=pur_sub,
                         delta_jensen=jen_sub,
+                        tok_ext_u16=(tok_ext_u16[g_sub] if tok_ext_u16 is not None else None),
+                        cand_feat_u16=(cand_feat_u16[g_sub] if cand_feat_u16 is not None else None),
                     )
                     self.telemetry.opd_roots_dumped = self.opd_shard_writer.total_written
                     self.telemetry.opd_shards_written = self.opd_shard_writer.shards_written
@@ -5596,35 +5685,45 @@ class NativeBeliefSearchAdapter:
                         if n_s < bucket
                         else lane_idx
                     )
+                    has_sv_v73 = ("tok_ext_u16" in sv) and ("cand_feat_u16" in sv)
                     if ban_rii is None:
-                        tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(
-                            (
-                                np.asarray(sv["tok_pub_u16"])[pad_idx],
-                                np.asarray(sv["events_u32"])[pad_idx],
-                                np.asarray(sv["event_lens"], dtype=np.int32)[pad_idx],
-                                np.asarray(sv["desc_bk"])[pad_idx],
-                                np.maximum(
-                                    np.asarray(sv["legal_counts"], dtype=np.int32)[pad_idx], 1
-                                ),
-                            ),
-                            self.sharding,
+                        s2_raw_i: tuple[np.ndarray, ...] = (
+                            np.asarray(sv["tok_pub_u16"])[pad_idx],
+                            np.asarray(sv["events_u32"])[pad_idx],
+                            np.asarray(sv["event_lens"], dtype=np.int32)[pad_idx],
+                            np.asarray(sv["desc_bk"])[pad_idx],
+                            np.maximum(np.asarray(sv["legal_counts"], dtype=np.int32)[pad_idx], 1),
                         )
+                        if has_sv_v73:
+                            s2_raw_i = s2_raw_i + (
+                                np.asarray(sv["tok_ext_u16"])[pad_idx],
+                                np.asarray(sv["cand_feat_u16"])[pad_idx],
+                            )
+                        s2_dev_i = jax.device_put(s2_raw_i, self.sharding)
                         ban_d = self._get_zeros_ban_dev(bucket)
-                    else:
-                        tok_d, ev_d, el_d, db_d, lc_d, ban_d = jax.device_put(
-                            (
-                                np.asarray(sv["tok_pub_u16"])[pad_idx],
-                                np.asarray(sv["events_u32"])[pad_idx],
-                                np.asarray(sv["event_lens"], dtype=np.int32)[pad_idx],
-                                np.asarray(sv["desc_bk"])[pad_idx],
-                                np.maximum(
-                                    np.asarray(sv["legal_counts"], dtype=np.int32)[pad_idx], 1
-                                ),
-                                np.ascontiguousarray(ban_rii, dtype=np.bool_),
-                            ),
-                            self.sharding,
+                        fut = (
+                            self.stage2_actor_fn(
+                                params_obj, *s2_dev_i[:5], ban_d, s2_dev_i[5], s2_dev_i[6]
+                            )
+                            if has_sv_v73
+                            else self.stage2_actor_fn(params_obj, *s2_dev_i, ban_d)
                         )
-                    fut = self.stage2_actor_fn(params_obj, tok_d, ev_d, el_d, db_d, lc_d, ban_d)
+                    else:
+                        s2_raw_ib: tuple[np.ndarray, ...] = (
+                            np.asarray(sv["tok_pub_u16"])[pad_idx],
+                            np.asarray(sv["events_u32"])[pad_idx],
+                            np.asarray(sv["event_lens"], dtype=np.int32)[pad_idx],
+                            np.asarray(sv["desc_bk"])[pad_idx],
+                            np.maximum(np.asarray(sv["legal_counts"], dtype=np.int32)[pad_idx], 1),
+                            np.ascontiguousarray(ban_rii, dtype=np.bool_),
+                        )
+                        if has_sv_v73:
+                            s2_raw_ib = s2_raw_ib + (
+                                np.asarray(sv["tok_ext_u16"])[pad_idx],
+                                np.asarray(sv["cand_feat_u16"])[pad_idx],
+                            )
+                        s2_dev_ib = jax.device_put(s2_raw_ib, self.sharding)
+                        fut = self.stage2_actor_fn(params_obj, *s2_dev_ib)
                 _prefetch_d2h(fut)
                 return fut
 
@@ -5655,31 +5754,45 @@ class NativeBeliefSearchAdapter:
                         )
                     fut = flat_fn(params_obj, flat_d, ban_d)
                 else:
+                    has_sv_v73 = ("tok_ext_u16" in sv) and ("cand_feat_u16" in sv)
                     if ban_rii is None:
-                        tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(
-                            (
-                                np.asarray(sv["tok_pub_u16"][:bucket]),
-                                np.asarray(sv["events_u32"][:bucket]),
-                                np.asarray(sv["event_lens"][:bucket], dtype=np.int32),
-                                np.asarray(sv["desc_bk"][:bucket]),
-                                np.asarray(sv["legal_counts"][:bucket], dtype=np.int32),
-                            ),
-                            self.sharding,
+                        s2_raw_c: tuple[np.ndarray, ...] = (
+                            np.asarray(sv["tok_pub_u16"][:bucket]),
+                            np.asarray(sv["events_u32"][:bucket]),
+                            np.asarray(sv["event_lens"][:bucket], dtype=np.int32),
+                            np.asarray(sv["desc_bk"][:bucket]),
+                            np.asarray(sv["legal_counts"][:bucket], dtype=np.int32),
                         )
+                        if has_sv_v73:
+                            s2_raw_c = s2_raw_c + (
+                                np.asarray(sv["tok_ext_u16"][:bucket]),
+                                np.asarray(sv["cand_feat_u16"][:bucket]),
+                            )
+                        s2_dev_c = jax.device_put(s2_raw_c, self.sharding)
                         ban_d = self._get_zeros_ban_dev(bucket)
-                    else:
-                        tok_d, ev_d, el_d, db_d, lc_d, ban_d = jax.device_put(
-                            (
-                                np.asarray(sv["tok_pub_u16"][:bucket]),
-                                np.asarray(sv["events_u32"][:bucket]),
-                                np.asarray(sv["event_lens"][:bucket], dtype=np.int32),
-                                np.asarray(sv["desc_bk"][:bucket]),
-                                np.asarray(sv["legal_counts"][:bucket], dtype=np.int32),
-                                np.ascontiguousarray(ban_rii, dtype=np.bool_),
-                            ),
-                            self.sharding,
+                        fut = (
+                            self.stage2_actor_fn(
+                                params_obj, *s2_dev_c[:5], ban_d, s2_dev_c[5], s2_dev_c[6]
+                            )
+                            if has_sv_v73
+                            else self.stage2_actor_fn(params_obj, *s2_dev_c, ban_d)
                         )
-                    fut = self.stage2_actor_fn(params_obj, tok_d, ev_d, el_d, db_d, lc_d, ban_d)
+                    else:
+                        s2_raw_cb: tuple[np.ndarray, ...] = (
+                            np.asarray(sv["tok_pub_u16"][:bucket]),
+                            np.asarray(sv["events_u32"][:bucket]),
+                            np.asarray(sv["event_lens"][:bucket], dtype=np.int32),
+                            np.asarray(sv["desc_bk"][:bucket]),
+                            np.asarray(sv["legal_counts"][:bucket], dtype=np.int32),
+                            np.ascontiguousarray(ban_rii, dtype=np.bool_),
+                        )
+                        if has_sv_v73:
+                            s2_raw_cb = s2_raw_cb + (
+                                np.asarray(sv["tok_ext_u16"][:bucket]),
+                                np.asarray(sv["cand_feat_u16"][:bucket]),
+                            )
+                        s2_dev_cb = jax.device_put(s2_raw_cb, self.sharding)
+                        fut = self.stage2_actor_fn(params_obj, *s2_dev_cb)
             _prefetch_d2h(fut)
             return fut
 
@@ -5971,15 +6084,15 @@ class NativeBeliefSearchAdapter:
                     if n_o < b_vp
                     else open_idx
                 )
-                tok_d, ev_d, el_d = jax.device_put(
-                    (
-                        np.asarray(sv_f["tok_pub_u16"])[pad_idx],
-                        np.asarray(sv_f["events_u32"])[pad_idx],
-                        np.asarray(sv_f["event_lens"], dtype=np.int32)[pad_idx],
-                    ),
-                    self.sharding,
+                vp_raw: tuple[np.ndarray, ...] = (
+                    np.asarray(sv_f["tok_pub_u16"])[pad_idx],
+                    np.asarray(sv_f["events_u32"])[pad_idx],
+                    np.asarray(sv_f["event_lens"], dtype=np.int32)[pad_idx],
                 )
-                vpub_fut = self.stage2_vpub_fn(self.vpub_params, tok_d, ev_d, el_d)
+                if "tok_ext_u16" in sv_f:
+                    vp_raw = vp_raw + (np.asarray(sv_f["tok_ext_u16"])[pad_idx],)
+                vp_dev = jax.device_put(vp_raw, self.sharding)
+                vpub_fut = self.stage2_vpub_fn(self.vpub_params, *vp_dev)
             else:
                 raise RuntimeError(
                     "open_leaf_mode='vpub_actor' requires stage2_vpub_flat_jits or stage2_vpub_fn"
@@ -6076,19 +6189,17 @@ class NativeBeliefSearchAdapter:
                         np.asarray(sv_f["root_seat"], dtype=np.int32)[pad_idx]
                         - np.asarray(sv_f["actor_seat"], dtype=np.int32)[pad_idx]
                     ) & 3
-                    tok_d, priv_d, ev_d, el_d, rh_d = jax.device_put(
-                        (
-                            np.asarray(sv_f["tok_pub_u16"])[pad_idx],
-                            np.asarray(sv_f["priv_extra_u16"])[pad_idx],
-                            np.asarray(sv_f["events_u32"])[pad_idx],
-                            np.asarray(sv_f["event_lens"], dtype=np.int32)[pad_idx],
-                            rel_hero,
-                        ),
-                        self.sharding,
+                    boot_raw_c: tuple[np.ndarray, ...] = (
+                        np.asarray(sv_f["tok_pub_u16"])[pad_idx],
+                        np.asarray(sv_f["priv_extra_u16"])[pad_idx],
+                        np.asarray(sv_f["events_u32"])[pad_idx],
+                        np.asarray(sv_f["event_lens"], dtype=np.int32)[pad_idx],
+                        rel_hero,
                     )
-                    boot_fut = self.stage2_boot_fn(
-                        self.privq_boot_params, tok_d, priv_d, ev_d, el_d, rh_d
-                    )
+                    if "tok_ext_u16" in sv_f:
+                        boot_raw_c = boot_raw_c + (np.asarray(sv_f["tok_ext_u16"])[pad_idx],)
+                    boot_dev_c = jax.device_put(boot_raw_c, self.sharding)
+                    boot_fut = self.stage2_boot_fn(self.privq_boot_params, *boot_dev_c)
                     boot_open_idx = open_idx
                 else:
                     use_compacted_boot = False
@@ -6106,19 +6217,17 @@ class NativeBeliefSearchAdapter:
                         np.asarray(sv_f["root_seat"][:orig_bucket], dtype=np.int32)
                         - np.asarray(sv_f["actor_seat"][:orig_bucket], dtype=np.int32)
                     ) & 3
-                    tok_d, priv_d, ev_d, el_d, rh_d = jax.device_put(
-                        (
-                            np.asarray(sv_f["tok_pub_u16"][:orig_bucket]),
-                            np.asarray(sv_f["priv_extra_u16"][:orig_bucket]),
-                            np.asarray(sv_f["events_u32"][:orig_bucket]),
-                            np.asarray(sv_f["event_lens"][:orig_bucket], dtype=np.int32),
-                            rel_hero,
-                        ),
-                        self.sharding,
+                    boot_raw_f: tuple[np.ndarray, ...] = (
+                        np.asarray(sv_f["tok_pub_u16"][:orig_bucket]),
+                        np.asarray(sv_f["priv_extra_u16"][:orig_bucket]),
+                        np.asarray(sv_f["events_u32"][:orig_bucket]),
+                        np.asarray(sv_f["event_lens"][:orig_bucket], dtype=np.int32),
+                        rel_hero,
                     )
-                    boot_fut = self.stage2_boot_fn(
-                        self.privq_boot_params, tok_d, priv_d, ev_d, el_d, rh_d
-                    )
+                    if "tok_ext_u16" in sv_f:
+                        boot_raw_f = boot_raw_f + (np.asarray(sv_f["tok_ext_u16"][:orig_bucket]),)
+                    boot_dev_f = jax.device_put(boot_raw_f, self.sharding)
+                    boot_fut = self.stage2_boot_fn(self.privq_boot_params, *boot_dev_f)
             _prefetch_d2h(boot_fut)
             st["phase"] = "boot"
             st["fut"] = boot_fut
@@ -6449,8 +6558,23 @@ def evaluate_search_tpu(
     cfg.validate()
     import jax
     import jax.numpy as jnp
-    from hydra3_tpu.config import V72ModelConfig, detect_tpu_kernel_config, payoff_vector
-    from hydra3_tpu.eval_tpu import eval_infer_params_to_dict, pack_eval_infer_params
+    from hydra3_tpu.config import (
+        CAND_FEAT_COLS_V73,
+        PRIV_EXTRA_COLS,
+        PUBLIC_WIRE_WIDTH,
+        SEQ_LEN,
+        TOK_EXT_COLS_V73,
+        V72ModelConfig,
+        detect_tpu_kernel_config,
+        payoff_vector,
+    )
+    from hydra3_tpu.eval_tpu import (
+        _EVENT_GRU_KEYS,
+        _call_slices_fn,
+        _flat_slice_span,
+        eval_infer_params_to_dict,
+        pack_eval_infer_params,
+    )
     from hydra3_tpu.ext.eval_ext_tpu import (
         ExtEvalConfig,
         atomic_write_json,
@@ -6458,28 +6582,48 @@ def evaluate_search_tpu(
         evaluate_ext_tpu,
     )
     from hydra3_tpu.kernels.dispatch import make_kernel_ops
-    from hydra3_tpu.model import forward_model
+    from hydra3_tpu.model import event_gru_forward, forward_model
     from hydra3_tpu.safetensors_io import load_safetensors_params
     from hydra3_tpu.search_opd_tpu import make_stage1_privq_broadcast_fn
     from hydra3_tpu.trainer import boot_val_infer_params_to_dict, pack_boot_val_infer_params
     from jax import lax
 
+    wire_v = int(cfg.wire_version)
+    opp_wire_v = int(cfg.opp_wire_version)
+    is_v73 = wire_v >= 7
+    max_ev = 96 if is_v73 else 72
+
     ext_kw = {
         f.name: getattr(cfg, f.name)
         for f in fields(ExtEvalConfig)
-        if hasattr(cfg, f.name) and f.name not in ("opp_type", "json_out", "profile_xprof_dir")
+        if hasattr(cfg, f.name)
+        and f.name
+        not in (
+            "opp_type",
+            "json_out",
+            "profile_xprof_dir",
+            "cand_wire_version",
+            "opp_wire_version",
+        )
     }
-    ext_cfg = ExtEvalConfig(opp_type=cfg.ext_opp_type(), json_out="", **ext_kw)
+    ext_cfg = ExtEvalConfig(
+        opp_type=cfg.ext_opp_type(),
+        json_out="",
+        cand_wire_version=wire_v,
+        opp_wire_version=opp_wire_v,
+        **ext_kw,
+    )
     dev = jax.devices()[0]
     sh = jax.sharding.SingleDeviceSharding(dev)
     is_cpu = dev.platform == "cpu"
     kcfg = detect_tpu_kernel_config("xla" if is_cpu else cfg.kernel_backend)  # type: ignore[arg-type]
     _, rkops = make_kernel_ops("xla" if is_cpu else kcfg.backend)
 
-    hero_cfg = V72ModelConfig.from_preset(cfg.cand_arch, is_priv_qcritic=False)
+    hero_cfg = V72ModelConfig.from_preset(cfg.cand_arch, is_priv_qcritic=False, wire_version=wire_v)
     if cfg.search_mode == "0ply":
         print(
-            f"[eval-search-tpu] 0ply mode: apply_cert_bottom_0ply={bool(cfg.apply_cert_bottom_0ply)}",
+            f"[eval-search-tpu] 0ply mode: apply_cert_bottom_0ply={bool(cfg.apply_cert_bottom_0ply)} "
+            f"wire_version={wire_v}",
             flush=True,
         )
         if not cfg.apply_cert_bottom_0ply:
@@ -6508,14 +6652,26 @@ def evaluate_search_tpu(
             el: jax.Array,
             db: jax.Array,
             lc: jax.Array,
+            tok_ext_u16: jax.Array | None = None,
+            cand_feat_u16: jax.Array | None = None,
         ) -> dict[str, jax.Array]:
             out = forward_model(
                 eval_infer_params_to_dict(h_inf),
                 hero_cfg,
                 lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+                tokens_ext_bf16=(
+                    lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
+                    if tok_ext_u16 is not None
+                    else None
+                ),
                 events_u32=ev,
                 event_lens=el,
                 desc_bk=db,
+                cand_feat_bf16=(
+                    lax.bitcast_convert_type(cand_feat_u16, jnp.bfloat16)
+                    if cand_feat_u16 is not None
+                    else None
+                ),
                 legal_counts=lc,
                 return_dense_bk=True,
                 skip_value_head=True,
@@ -6526,23 +6682,35 @@ def evaluate_search_tpu(
             return {"action_logits": out.action_logits.astype(jnp.float32)}
 
         def _actor_0ply_wrapper(
-            tok: np.ndarray, ev: np.ndarray, el: np.ndarray, db: np.ndarray, lc: np.ndarray
+            tok: np.ndarray,
+            ev: np.ndarray,
+            el: np.ndarray,
+            db: np.ndarray,
+            lc: np.ndarray,
+            tok_ext: np.ndarray | None = None,
+            cand_feat: np.ndarray | None = None,
         ) -> dict[str, Any]:
+            if tok_ext is not None and cand_feat is not None:
+                args_d = jax.device_put((tok, ev, el, db, lc, tok_ext, cand_feat), sh)
+                return _hero_0ply_jit(hero_inf_0, *args_d)
             tok_d, ev_d, el_d, db_d, lc_d = jax.device_put((tok, ev, el, db, lc), sh)
             return _hero_0ply_jit(hero_inf_0, tok_d, ev_d, el_d, db_d, lc_d)
 
         if not is_cpu:
             for bi in ext_cfg.resolve_buckets(cfg.cohort_batch):
-                w_args = jax.device_put(
-                    (
-                        np.zeros((bi, 39, 128), dtype=np.uint16),
-                        np.zeros((bi, 72), dtype=np.uint32),
-                        np.zeros((bi,), dtype=np.int32),
-                        np.full((bi, 32, 16), -1, dtype=np.int8),
-                        np.ones((bi,), dtype=np.int32),
-                    ),
-                    sh,
+                w_raw: tuple[np.ndarray, ...] = (
+                    np.zeros((bi, 39, 128), dtype=np.uint16),
+                    np.zeros((bi, max_ev), dtype=np.uint32),
+                    np.zeros((bi,), dtype=np.int32),
+                    np.full((bi, 32, 16), -1, dtype=np.int8),
+                    np.ones((bi,), dtype=np.int32),
                 )
+                if is_v73:
+                    w_raw = w_raw + (
+                        np.zeros((bi, 39, TOK_EXT_COLS_V73), dtype=np.uint16),
+                        np.zeros((bi, 32, CAND_FEAT_COLS_V73), dtype=np.uint16),
+                    )
+                w_args = jax.device_put(w_raw, sh)
                 jax.block_until_ready(_hero_0ply_jit(hero_inf_0, *w_args))
 
         coord_0 = DesignCSearchCoordinator(cfg, actor_forward_fn=_actor_0ply_wrapper, sharding=sh)
@@ -6561,6 +6729,12 @@ def evaluate_search_tpu(
                 np.asarray(prep["hero_desc_bk"]),
                 lc_hero,
                 game_indices=np.arange(int(lc_hero.shape[0]), dtype=np.int32),
+                tok_ext_u16=(
+                    np.asarray(prep["hero_tok_ext_u16"]) if "hero_tok_ext_u16" in prep else None
+                ),
+                cand_feat_u16=(
+                    np.asarray(prep["hero_cand_feat_u16"]) if "hero_cand_feat_u16" in prep else None
+                ),
             )
             return np.asarray(chosen[:n_hero], dtype=np.int32)
 
@@ -6583,7 +6757,9 @@ def evaluate_search_tpu(
     skip_s1_eval = bool(cfg.skip_stage1_privq) and (cfg.search_mode == "design_c_2stage")
     need_privq_boot = cfg.open_leaf_mode in ("privq", "privq_boot")
     need_privq_model = (not skip_s1_eval) or need_privq_boot
-    privq_cfg = V72ModelConfig.from_preset(cfg.resolved_privq_arch(), is_priv_qcritic=True)
+    privq_cfg = V72ModelConfig.from_preset(
+        cfg.resolved_privq_arch(), is_priv_qcritic=True, wire_version=wire_v
+    )
     # P0-08: keep full hero_p_raw (including belief.* params!) for Actor B1/B2 & B-Net encoding.
     hero_p_raw = jax.device_put(load_safetensors_params(cfg.cand_ckpt, hero_cfg, strict=True), sh)
     hero_packer = _make_rollout_packer(hero_cfg, rkops)
@@ -6655,7 +6831,9 @@ def evaluate_search_tpu(
             "--allow-self-eq / --beta-mag 0.0) to prevent silent G0..G3 eq_logits=None collapse."
         )
     if float(cfg.beta_mag) > 0.0 and eq_ckpt_str and eq_ckpt_str.lower() != "self":
-        eq_cfg = V72ModelConfig.from_preset(cfg.resolved_eq_arch(), is_priv_qcritic=False)
+        eq_cfg = V72ModelConfig.from_preset(
+            cfg.resolved_eq_arch(), is_priv_qcritic=False, wire_version=wire_v
+        )
         eq_p_raw = jax.device_put(load_safetensors_params(eq_ckpt_str, eq_cfg, strict=True), sh)
         eq_packer = _make_rollout_packer(eq_cfg, rkops)
         eq_sw = jax.device_put(eq_packer(eq_p_raw), sh) if eq_packer is not None else None
@@ -6673,14 +6851,26 @@ def evaluate_search_tpu(
             el: jax.Array,
             db: jax.Array,
             lc: jax.Array,
+            tok_ext_u16: jax.Array | None = None,
+            cand_feat_u16: jax.Array | None = None,
         ) -> jax.Array:
             out = forward_model(
                 eval_infer_params_to_dict(e_inf),
                 eq_cfg,
                 lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+                tokens_ext_bf16=(
+                    lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
+                    if tok_ext_u16 is not None
+                    else None
+                ),
                 events_u32=ev,
                 event_lens=el,
                 desc_bk=db,
+                cand_feat_bf16=(
+                    lax.bitcast_convert_type(cand_feat_u16, jnp.bfloat16)
+                    if cand_feat_u16 is not None
+                    else None
+                ),
                 legal_counts=lc,
                 return_dense_bk=True,
                 skip_value_head=True,
@@ -6698,7 +6888,11 @@ def evaluate_search_tpu(
             el_d: jax.Array,
             db_d: jax.Array,
             lc_d: jax.Array,
+            tok_ext_d: jax.Array | None = None,
+            cand_feat_d: jax.Array | None = None,
         ) -> jax.Array:
+            if tok_ext_d is not None and cand_feat_d is not None:
+                return _eq_fwd_jit(eq_inf, tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d)
             return _eq_fwd_jit(eq_inf, tok_d, ev_d, el_d, db_d, lc_d)
 
         eq_forward_wrapper = _eq_wrapper
@@ -6707,7 +6901,9 @@ def evaluate_search_tpu(
     style_infs: list[Any] = []
     style_ckpts = cfg.parsed_style_ckpts()
     if style_ckpts:
-        style_cfg = V72ModelConfig.from_preset(cfg.resolved_style_arch(), is_priv_qcritic=False)
+        style_cfg = V72ModelConfig.from_preset(
+            cfg.resolved_style_arch(), is_priv_qcritic=False, wire_version=wire_v
+        )
         if style_cfg != hero_cfg:
             raise ValueError(
                 f"rollout_style_arch={cfg.resolved_style_arch()!r} must match cand_arch="
@@ -6920,6 +7116,8 @@ def evaluate_search_tpu(
         el: jax.Array,
         db: jax.Array,
         lc: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
+        cand_feat_u16: jax.Array | None = None,
     ) -> dict[str, jax.Array]:
         tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
         b_sz = tok_bf.shape[0]
@@ -6927,9 +7125,19 @@ def evaluate_search_tpu(
             h_params,
             hero_cfg,
             tok_bf,
+            tokens_ext_bf16=(
+                lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
+                if tok_ext_u16 is not None
+                else None
+            ),
             events_u32=ev,
             event_lens=el,
             desc_bk=db,
+            cand_feat_bf16=(
+                lax.bitcast_convert_type(cand_feat_u16, jnp.bfloat16)
+                if cand_feat_u16 is not None
+                else None
+            ),
             legal_counts=lc,
             return_dense_bk=True,
             skip_value_head=True,
@@ -6960,15 +7168,27 @@ def evaluate_search_tpu(
         db: jax.Array,
         lc: jax.Array,
         ban_rii: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
+        cand_feat_u16: jax.Array | None = None,
     ) -> jax.Array:
         lc_safe = jnp.maximum(lc.astype(jnp.int32), jnp.int32(1))
         out = forward_model(
             eval_infer_params_to_dict(h_inf),
             hero_cfg,
             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+            tokens_ext_bf16=(
+                lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
+                if tok_ext_u16 is not None
+                else None
+            ),
             events_u32=ev,
             event_lens=el,
             desc_bk=db,
+            cand_feat_bf16=(
+                lax.bitcast_convert_type(cand_feat_u16, jnp.bfloat16)
+                if cand_feat_u16 is not None
+                else None
+            ),
             legal_counts=lc_safe,
             return_dense_bk=True,
             skip_value_head=True,
@@ -6995,12 +7215,18 @@ def evaluate_search_tpu(
         ev: jax.Array,
         el: jax.Array,
         rel_hero: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
     ) -> jax.Array:
         out = forward_model(
             boot_val_infer_params_to_dict(qb_inf),
             privq_cfg,
             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
             tokens_priv_extra_bf16=lax.bitcast_convert_type(priv_u16, jnp.bfloat16),
+            tokens_ext_bf16=(
+                lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
+                if tok_ext_u16 is not None
+                else None
+            ),
             events_u32=ev,
             event_lens=el,
             skip_belief_heads=True,
@@ -7017,11 +7243,17 @@ def evaluate_search_tpu(
         tok_u16: jax.Array,
         ev: jax.Array,
         el: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
     ) -> jax.Array:
         out = forward_model(
             boot_val_infer_params_to_dict(vp_inf),
             hero_cfg,
             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+            tokens_ext_bf16=(
+                lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
+                if tok_ext_u16 is not None
+                else None
+            ),
             events_u32=ev,
             event_lens=el,
             skip_value_head=False,
@@ -7033,21 +7265,98 @@ def evaluate_search_tpu(
         return jnp.einsum("nsr,r->ns", rp, u4_d)
 
     def _actor_fwd_wrapper(
-        tok: np.ndarray, ev: np.ndarray, el: np.ndarray, db: np.ndarray, lc: np.ndarray
+        tok: np.ndarray,
+        ev: np.ndarray,
+        el: np.ndarray,
+        db: np.ndarray,
+        lc: np.ndarray,
+        tok_ext: np.ndarray | None = None,
+        cand_feat: np.ndarray | None = None,
     ) -> dict[str, Any]:
+        if tok_ext is not None and cand_feat is not None:
+            args_d = jax.device_put((tok, ev, el, db, lc, tok_ext, cand_feat), sh)
+            return _hero_fwd_jit(hero_fwd_p, *args_d)
         tok_d, ev_d, el_d, db_d, lc_d = jax.device_put((tok, ev, el, db, lc), sh)
         return _hero_fwd_jit(hero_fwd_p, tok_d, ev_d, el_d, db_d, lc_d)
 
     k1_w_cfg = cfg.resolved_k1_worlds()
     k2_w_cfg = int(cfg.k_worlds)
     k1_s1_cfg = 1 if (cfg.oracle_belief and not skip_s1_eval) else k1_w_cfg
-    stage1_fn = (
-        None
-        if skip_s1_eval
-        else make_stage1_privq_broadcast_fn(
+    if skip_s1_eval:
+        stage1_fn: Callable[..., Any] | None = None
+    elif is_v73:
+        ro_ops_s1 = dict(rkops)
+
+        @jax.jit
+        def _stage1_privq_v73_fn(
+            q_inf: Any,
+            tok_pub_g: jax.Array,
+            ev_g: jax.Array,
+            el_g: jax.Array,
+            desc_g: jax.Array,
+            lc_g: jax.Array,
+            priv_wave: jax.Array,
+            tok_ext_g: jax.Array | None = None,
+            cand_feat_g: jax.Array | None = None,
+        ) -> jax.Array:
+            p_dict = eval_infer_params_to_dict(q_inf) if not isinstance(q_inf, dict) else q_inf
+            g_roots = int(tok_pub_g.shape[0])
+            priv_flat = priv_wave.reshape(g_roots * k1_s1_cfg, SEQ_LEN, PRIV_EXTRA_COLS)
+            ops_bcast = dict(ro_ops_s1)
+            ev_pass: jax.Array | None = None
+            el_pass: jax.Array | None = None
+            if privq_cfg.enable_event_gru:
+                eg_args = (ev_g, el_g) + tuple(p_dict[k] for k in _EVENT_GRU_KEYS)
+                eg_f = ro_ops_s1.get("event_gru_fused")
+                if "event_gru_fused_40" in ro_ops_s1:
+                    eg_g_40 = ro_ops_s1["event_gru_fused_40"](*eg_args)[:g_roots]
+                elif eg_f is not None and hasattr(eg_f, "padded_40"):
+                    eg_g_40 = eg_f.padded_40(*eg_args)[:g_roots]
+                else:
+                    eg_g_39 = event_gru_forward(
+                        p_dict,
+                        ev_g,
+                        el_g,
+                        custom_gru_fn=ro_ops_s1.get("event_gru_recurrence"),
+                        custom_gru_tb_fn=ro_ops_s1.get("event_gru_tb"),
+                        custom_gru_fused_fn=eg_f,
+                    )
+                    z0 = jnp.zeros((), dtype=eg_g_39.dtype)
+                    eg_g_40 = jnp.pad(eg_g_39, ((0, 0), (0, 1), (0, 0)), constant_values=z0)
+                eg_wave_40 = jnp.repeat(eg_g_40, k1_s1_cfg, axis=0)
+                eg_wave_39 = eg_wave_40[:, :SEQ_LEN, :]
+                ops_bcast["event_gru_fused_40"] = lambda *_a: eg_wave_40
+                ops_bcast["event_gru_fused"] = lambda *_a: eg_wave_39
+                ev_pass, el_pass = ev_g, el_g
+            out = forward_model(
+                p_dict,
+                privq_cfg,
+                jnp.repeat(tok_pub_g[:, :, :PUBLIC_WIRE_WIDTH], k1_s1_cfg, axis=0),
+                tokens_priv_extra_bf16=priv_flat,
+                tokens_ext_bf16=(
+                    jnp.repeat(tok_ext_g, k1_s1_cfg, axis=0) if tok_ext_g is not None else None
+                ),
+                events_u32=ev_pass,
+                event_lens=el_pass,
+                desc_bk=jnp.repeat(desc_g, k1_s1_cfg, axis=0),
+                cand_feat_bf16=(
+                    jnp.repeat(cand_feat_g, k1_s1_cfg, axis=0) if cand_feat_g is not None else None
+                ),
+                legal_counts=jnp.repeat(lc_g, k1_s1_cfg, axis=0),
+                return_dense_bk=True,
+                u4=u4_d,
+                skip_value_head=True,
+                skip_belief_heads=True,
+                kernel_ops=ops_bcast,
+            )
+            assert out.action_logits is not None
+            return out.action_logits.astype(jnp.float32).reshape(g_roots, k1_s1_cfg, 32)
+
+        stage1_fn = _stage1_privq_v73_fn
+    else:
+        stage1_fn = make_stage1_privq_broadcast_fn(
             privq_cfg, num_worlds=k1_s1_cfg, kernel_ops=rkops, u4=u4_d
         )
-    )
     pool_obj = eval_pool if eval_pool is not None else create_ext_eval_pool(ext_cfg, is_cpu=is_cpu)
     min_s2_lanes = max(16, k2_w_cfg * int(cfg.shortlist_m))
     s2_cap = max(int(cfg.wave_size), min_s2_lanes) if (not is_cpu) else min_s2_lanes
@@ -7065,9 +7374,14 @@ def evaluate_search_tpu(
             if int(cfg.num_threads) > 0
             else max(4, min(32, os.cpu_count() or 8))
         )
-        sp_cpp = mext.BeliefSearchPool(
-            cfg.tables_dir, batch_size=max(512, s2_cap), num_threads=n_thr
-        )
+        if is_v73:
+            sp_cpp = mext.BeliefSearchPool(
+                cfg.tables_dir, batch_size=max(512, s2_cap), num_threads=n_thr, wire_version=wire_v
+            )
+        else:
+            sp_cpp = mext.BeliefSearchPool(
+                cfg.tables_dir, batch_size=max(512, s2_cap), num_threads=n_thr
+            )
         vgrp_path = _resolve_vgrp_ckpt_path(cfg.vgrp_ckpt, cfg.cand_arch)
         vgrp_mlp: Any = None
         if vgrp_path:
@@ -7093,22 +7407,46 @@ def evaluate_search_tpu(
             for b_sz in s2_buckets:
                 if b_sz < 16:
                     continue
-                b_slices = fps_fn(b_sz, 0)
+                b_slices = _call_slices_fn(fps_fn, b_sz, 0, wire_version=wire_v)
                 s2_actor_flat_words[b_sz] = int(b_slices["total_words"][1])
                 s_mt = _flat_slice_start(b_slices, "maj_tok_u16")
+                n_ext_s2 = (b_sz * 39 * TOK_EXT_COLS_V73) // 2
+                n_cf_s2 = (b_sz * 32 * CAND_FEAT_COLS_V73) // 2
+                s_mext = (
+                    _flat_slice_start(b_slices, "maj_tok_ext_u16")
+                    if (is_v73 and _flat_slice_span(b_slices, "maj_tok_ext_u16") >= n_ext_s2)
+                    else -1
+                )
+                s_mcf = (
+                    _flat_slice_start(b_slices, "maj_cand_feat_u16")
+                    if (is_v73 and _flat_slice_span(b_slices, "maj_cand_feat_u16") >= n_cf_s2)
+                    else -1
+                )
                 s_me = _flat_slice_start(b_slices, "maj_ev_u32")
                 s_md = _flat_slice_start(b_slices, "maj_desc_bk_i8")
                 s_meta = _flat_slice_start(b_slices, "meta_i32")
 
                 def _make_actor_flat_b(
-                    b_loc: int, mt: int, me: int, md: int, meta: int
+                    b_loc: int, mt: int, mext_s: int, mcf_s: int, me: int, md: int, meta: int
                 ) -> Callable[..., Any]:
                     @jax.jit
                     def _fn(h_inf: Any, flat_u32: jax.Array, ban_rii: jax.Array) -> jax.Array:
                         tok_u16 = lax.bitcast_convert_type(
                             flat_u32[mt : mt + (b_loc * 39 * 128) // 2], jnp.uint16
                         ).reshape(b_loc, 39, 128)
-                        ev_u = flat_u32[me : me + b_loc * 72].reshape(b_loc, 72)
+                        ext_bf: jax.Array | None = None
+                        if mext_s >= 0:
+                            ext_bf = lax.bitcast_convert_type(
+                                flat_u32[mext_s : mext_s + (b_loc * 39 * TOK_EXT_COLS_V73) // 2],
+                                jnp.bfloat16,
+                            ).reshape(b_loc, 39, TOK_EXT_COLS_V73)
+                        cf_bf: jax.Array | None = None
+                        if mcf_s >= 0:
+                            cf_bf = lax.bitcast_convert_type(
+                                flat_u32[mcf_s : mcf_s + (b_loc * 32 * CAND_FEAT_COLS_V73) // 2],
+                                jnp.bfloat16,
+                            ).reshape(b_loc, 32, CAND_FEAT_COLS_V73)
+                        ev_u = flat_u32[me : me + b_loc * max_ev].reshape(b_loc, max_ev)
                         db_i = lax.bitcast_convert_type(
                             flat_u32[md : md + (b_loc * 32 * 16) // 4], jnp.int8
                         ).reshape(b_loc, 32, 16)
@@ -7121,9 +7459,11 @@ def evaluate_search_tpu(
                             eval_infer_params_to_dict(h_inf),
                             hero_cfg,
                             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+                            tokens_ext_bf16=ext_bf,
                             events_u32=ev_u,
                             event_lens=el_i,
                             desc_bk=db_i,
+                            cand_feat_bf16=cf_bf,
                             legal_counts=lc_safe,
                             return_dense_bk=True,
                             skip_value_head=True,
@@ -7145,19 +7485,29 @@ def evaluate_search_tpu(
 
                     return _fn
 
-                s2_actor_flat_jits[b_sz] = _make_actor_flat_b(b_sz, s_mt, s_me, s_md, s_meta)
+                s2_actor_flat_jits[b_sz] = _make_actor_flat_b(
+                    b_sz, s_mt, s_mext, s_mcf, s_me, s_md, s_meta
+                )
 
                 if cfg.open_leaf_mode == "vpub_actor":
 
                     def _make_vpub_flat_b(
-                        b_loc: int, mt: int, me: int, meta: int
+                        b_loc: int, mt: int, mext_s: int, me: int, meta: int
                     ) -> Callable[..., Any]:
                         @jax.jit
                         def _fn(vp_inf: Any, flat_u32: jax.Array) -> jax.Array:
                             tok_u16 = lax.bitcast_convert_type(
                                 flat_u32[mt : mt + (b_loc * 39 * 128) // 2], jnp.uint16
                             ).reshape(b_loc, 39, 128)
-                            ev_u = flat_u32[me : me + b_loc * 72].reshape(b_loc, 72)
+                            ext_bf: jax.Array | None = None
+                            if mext_s >= 0:
+                                ext_bf = lax.bitcast_convert_type(
+                                    flat_u32[
+                                        mext_s : mext_s + (b_loc * 39 * TOK_EXT_COLS_V73) // 2
+                                    ],
+                                    jnp.bfloat16,
+                                ).reshape(b_loc, 39, TOK_EXT_COLS_V73)
+                            ev_u = flat_u32[me : me + b_loc * max_ev].reshape(b_loc, max_ev)
                             el_i = lax.bitcast_convert_type(
                                 flat_u32[meta : meta + b_loc], jnp.int32
                             )
@@ -7165,6 +7515,7 @@ def evaluate_search_tpu(
                                 boot_val_infer_params_to_dict(vp_inf),
                                 hero_cfg,
                                 lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+                                tokens_ext_bf16=ext_bf,
                                 events_u32=ev_u,
                                 event_lens=el_i,
                                 skip_value_head=False,
@@ -7177,21 +7528,27 @@ def evaluate_search_tpu(
 
                         return _fn
 
-                    s2_vpub_flat_jits[b_sz] = _make_vpub_flat_b(b_sz, s_mt, s_me, s_meta)
+                    s2_vpub_flat_jits[b_sz] = _make_vpub_flat_b(b_sz, s_mt, s_mext, s_me, s_meta)
 
         if fbs_fn is not None and need_privq_boot:
             for b_sz in s2_buckets:
                 if b_sz < 16:
                     continue
-                b_slices = fbs_fn(b_sz)
+                b_slices = _call_slices_fn(fbs_fn, b_sz, wire_version=wire_v)
                 s2_boot_flat_words[b_sz] = int(b_slices["total_words"][1])
                 s_tp = _flat_slice_start(b_slices, "tok_pub_u16")
                 s_pe = _flat_slice_start(b_slices, "priv_extra_u16")
+                n_ext_b = (b_sz * 39 * TOK_EXT_COLS_V73) // 2
+                s_bext = (
+                    _flat_slice_start(b_slices, "tok_ext_u16")
+                    if (is_v73 and _flat_slice_span(b_slices, "tok_ext_u16") >= n_ext_b)
+                    else -1
+                )
                 s_ev = _flat_slice_start(b_slices, "ev_u32")
                 s_mt = _flat_slice_start(b_slices, "meta_i32")
 
                 def _make_boot_flat_b(
-                    b_loc: int, tp: int, pe: int, ev: int, meta: int
+                    b_loc: int, tp: int, pe: int, bext_s: int, ev: int, meta: int
                 ) -> Callable[..., Any]:
                     @jax.jit
                     def _fn(qb_inf: Any, flat_u32: jax.Array) -> jax.Array:
@@ -7201,7 +7558,13 @@ def evaluate_search_tpu(
                         priv_u16 = lax.bitcast_convert_type(
                             flat_u32[pe : pe + (b_loc * 39 * 16) // 2], jnp.uint16
                         ).reshape(b_loc, 39, 16)
-                        ev_u = flat_u32[ev : ev + b_loc * 72].reshape(b_loc, 72)
+                        ext_bf: jax.Array | None = None
+                        if bext_s >= 0:
+                            ext_bf = lax.bitcast_convert_type(
+                                flat_u32[bext_s : bext_s + (b_loc * 39 * TOK_EXT_COLS_V73) // 2],
+                                jnp.bfloat16,
+                            ).reshape(b_loc, 39, TOK_EXT_COLS_V73)
+                        ev_u = flat_u32[ev : ev + b_loc * max_ev].reshape(b_loc, max_ev)
                         meta_i = lax.bitcast_convert_type(
                             flat_u32[meta : meta + 2 * b_loc], jnp.int32
                         )
@@ -7212,6 +7575,7 @@ def evaluate_search_tpu(
                             privq_cfg,
                             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
                             tokens_priv_extra_bf16=lax.bitcast_convert_type(priv_u16, jnp.bfloat16),
+                            tokens_ext_bf16=ext_bf,
                             events_u32=ev_u,
                             event_lens=el_i,
                             skip_belief_heads=True,
@@ -7224,7 +7588,7 @@ def evaluate_search_tpu(
 
                     return _fn
 
-                s2_boot_flat_jits[b_sz] = _make_boot_flat_b(b_sz, s_tp, s_pe, s_ev, s_mt)
+                s2_boot_flat_jits[b_sz] = _make_boot_flat_b(b_sz, s_tp, s_pe, s_bext, s_ev, s_mt)
 
         adapter = NativeBeliefSearchAdapter(
             mext,
@@ -7282,16 +7646,19 @@ def evaluate_search_tpu(
         gather_enc_jit_wu, gather_enc_b2w_jit, stage1_post_jit, stage2_post_jit = _get_search_jits()
         enc_wu_map: dict[int, tuple[Any, Any]] = {}
         for bi in ext_cfg.resolve_buckets(cfg.cohort_batch):
-            w_args = jax.device_put(
-                (
-                    np.zeros((bi, 39, 128), dtype=np.uint16),
-                    np.zeros((bi, 72), dtype=np.uint32),
-                    np.zeros((bi,), dtype=np.int32),
-                    np.full((bi, 32, 16), -1, dtype=np.int8),
-                    np.ones((bi,), dtype=np.int32),
-                ),
-                sh,
+            w_raw_h: tuple[np.ndarray, ...] = (
+                np.zeros((bi, 39, 128), dtype=np.uint16),
+                np.zeros((bi, max_ev), dtype=np.uint32),
+                np.zeros((bi,), dtype=np.int32),
+                np.full((bi, 32, 16), -1, dtype=np.int8),
+                np.ones((bi,), dtype=np.int32),
             )
+            if is_v73:
+                w_raw_h = w_raw_h + (
+                    np.zeros((bi, 39, TOK_EXT_COLS_V73), dtype=np.uint16),
+                    np.zeros((bi, 32, CAND_FEAT_COLS_V73), dtype=np.uint16),
+                )
+            w_args = jax.device_put(w_raw_h, sh)
             h_res = _hero_fwd_jit(hero_fwd_p, *w_args)
             if use_bnet and "encoded" in h_res and "b2_wait_logits" in h_res:
                 for g_b in s1_g_buckets:
@@ -7350,16 +7717,19 @@ def evaluate_search_tpu(
                 )
         if float(cfg.beta_mag) > 0.0 and eq_fwd_jit is not None and eq_inf is not None:
             for b_eq in _EQ_BUCKETS:
-                eq_in_b = jax.device_put(
-                    (
-                        np.zeros((b_eq, 39, 128), dtype=np.uint16),
-                        np.zeros((b_eq, 72), dtype=np.uint32),
-                        np.zeros((b_eq,), dtype=np.int32),
-                        np.full((b_eq, 32, 16), -1, dtype=np.int8),
-                        np.ones((b_eq,), dtype=np.int32),
-                    ),
-                    sh,
+                eq_raw_wu: tuple[np.ndarray, ...] = (
+                    np.zeros((b_eq, 39, 128), dtype=np.uint16),
+                    np.zeros((b_eq, max_ev), dtype=np.uint32),
+                    np.zeros((b_eq,), dtype=np.int32),
+                    np.full((b_eq, 32, 16), -1, dtype=np.int8),
+                    np.ones((b_eq,), dtype=np.int32),
                 )
+                if is_v73:
+                    eq_raw_wu = eq_raw_wu + (
+                        np.zeros((b_eq, 39, TOK_EXT_COLS_V73), dtype=np.uint16),
+                        np.zeros((b_eq, 32, CAND_FEAT_COLS_V73), dtype=np.uint16),
+                    )
+                eq_in_b = jax.device_put(eq_raw_wu, sh)
                 jax.block_until_ready(eq_fwd_jit(eq_inf, *eq_in_b))
         has_eq_wu = float(cfg.beta_mag) > 0.0 and (
             (eq_fwd_jit is not None and eq_inf is not None)
@@ -7388,35 +7758,51 @@ def evaluate_search_tpu(
         if not skip_s1_eval:
             assert stage1_fn is not None
             for g_b in s1_g_buckets:
-                s1_in_b = jax.device_put(
-                    (
-                        np.zeros((g_b, 39, 128), dtype=np.uint16),
-                        np.zeros((g_b, 72), dtype=np.uint32),
-                        np.zeros((g_b,), dtype=np.int32),
-                        np.full((g_b, 32, 16), -1, dtype=np.int8),
-                        np.ones((g_b,), dtype=np.int32),
-                        np.zeros((g_b, k1_s1_cfg, 39, 16), dtype=np.uint16),
-                        np.zeros((g_b, k1_s1_cfg), dtype=np.float32),
-                        np.ones((g_b, k1_s1_cfg), dtype=np.uint8),
-                        np.zeros((g_b, 32), dtype=np.float32),
-                        np.zeros((g_b, 32), dtype=np.bool_),
-                        np.zeros((g_b, 32), dtype=np.bool_),
-                        np.zeros((g_b,), dtype=np.bool_),
-                        np.zeros((g_b,), dtype=np.bool_),
-                        np.zeros((g_b,), dtype=np.bool_),
-                    ),
-                    sh,
+                s1_raw_wu: tuple[np.ndarray, ...] = (
+                    np.zeros((g_b, 39, 128), dtype=np.uint16),
+                    np.zeros((g_b, max_ev), dtype=np.uint32),
+                    np.zeros((g_b,), dtype=np.int32),
+                    np.full((g_b, 32, 16), -1, dtype=np.int8),
+                    np.ones((g_b,), dtype=np.int32),
+                    np.zeros((g_b, k1_s1_cfg, 39, 16), dtype=np.uint16),
+                    np.zeros((g_b, k1_s1_cfg), dtype=np.float32),
+                    np.ones((g_b, k1_s1_cfg), dtype=np.uint8),
+                    np.zeros((g_b, 32), dtype=np.float32),
+                    np.zeros((g_b, 32), dtype=np.bool_),
+                    np.zeros((g_b, 32), dtype=np.bool_),
+                    np.zeros((g_b,), dtype=np.bool_),
+                    np.zeros((g_b,), dtype=np.bool_),
+                    np.zeros((g_b,), dtype=np.bool_),
                 )
+                if is_v73:
+                    s1_raw_wu = s1_raw_wu + (
+                        np.zeros((g_b, 39, TOK_EXT_COLS_V73), dtype=np.uint16),
+                        np.zeros((g_b, 32, CAND_FEAT_COLS_V73), dtype=np.uint16),
+                    )
+                s1_in_b = jax.device_put(s1_raw_wu, sh)
                 eq_lg_b = s1_in_b[8] if has_eq_wu else None
-                q_wu_b = stage1_fn(
-                    privq_inf,
-                    s1_in_b[0],
-                    s1_in_b[1],
-                    s1_in_b[2],
-                    s1_in_b[3],
-                    s1_in_b[4],
-                    s1_in_b[5],
-                )
+                if is_v73:
+                    q_wu_b = stage1_fn(
+                        privq_inf,
+                        s1_in_b[0],
+                        s1_in_b[1],
+                        s1_in_b[2],
+                        s1_in_b[3],
+                        s1_in_b[4],
+                        s1_in_b[5],
+                        s1_in_b[14],
+                        s1_in_b[15],
+                    )
+                else:
+                    q_wu_b = stage1_fn(
+                        privq_inf,
+                        s1_in_b[0],
+                        s1_in_b[1],
+                        s1_in_b[2],
+                        s1_in_b[3],
+                        s1_in_b[4],
+                        s1_in_b[5],
+                    )
                 if oracle_s1_k1_wu and k1_s1_cfg == 1:
                     q_post_wu = jnp.repeat(q_wu_b, 2, axis=1)
                     ll_post_wu = jnp.repeat(s1_in_b[6], 2, axis=1)
@@ -7492,17 +7878,28 @@ def evaluate_search_tpu(
                     )
                     jax.block_until_ready(afn(hero_inf, flat_wu, ban_wu))
                 else:
-                    s2_a_in = jax.device_put(
-                        (
-                            np.zeros((b_wu, 39, 128), dtype=np.uint16),
-                            np.zeros((b_wu, 72), dtype=np.uint32),
-                            np.zeros((b_wu,), dtype=np.int32),
-                            np.full((b_wu, 32, 16), -1, dtype=np.int8),
-                            np.ones((b_wu,), dtype=np.int32),
-                        ),
-                        sh,
+                    s2_a_raw: tuple[np.ndarray, ...] = (
+                        np.zeros((b_wu, 39, 128), dtype=np.uint16),
+                        np.zeros((b_wu, max_ev), dtype=np.uint32),
+                        np.zeros((b_wu,), dtype=np.int32),
+                        np.full((b_wu, 32, 16), -1, dtype=np.int8),
+                        np.ones((b_wu,), dtype=np.int32),
                     )
-                    jax.block_until_ready(_s2_actor_jit(hero_inf, *s2_a_in, ban_wu))
+                    if is_v73:
+                        s2_a_in = jax.device_put(
+                            s2_a_raw
+                            + (
+                                np.zeros((b_wu, 39, TOK_EXT_COLS_V73), dtype=np.uint16),
+                                np.zeros((b_wu, 32, CAND_FEAT_COLS_V73), dtype=np.uint16),
+                            ),
+                            sh,
+                        )
+                        jax.block_until_ready(
+                            _s2_actor_jit(hero_inf, *s2_a_in[:5], ban_wu, s2_a_in[5], s2_a_in[6])
+                        )
+                    else:
+                        s2_a_in = jax.device_put(s2_a_raw, sh)
+                        jax.block_until_ready(_s2_actor_jit(hero_inf, *s2_a_in, ban_wu))
                 if warm_s2_vpub and vpub_boot is not None:
                     vfn = vp_flat_map.get(b_wu)
                     if vfn is not None and s2_actor_flat_words.get(b_wu, 0) > 0:
@@ -7511,14 +7908,16 @@ def evaluate_search_tpu(
                         )
                         jax.block_until_ready(vfn(vpub_boot, flat_vp_wu))
                     else:
-                        s2_vp_in = jax.device_put(
-                            (
-                                np.zeros((b_wu, 39, 128), dtype=np.uint16),
-                                np.zeros((b_wu, 72), dtype=np.uint32),
-                                np.zeros((b_wu,), dtype=np.int32),
-                            ),
-                            sh,
+                        s2_vp_raw: tuple[np.ndarray, ...] = (
+                            np.zeros((b_wu, 39, 128), dtype=np.uint16),
+                            np.zeros((b_wu, max_ev), dtype=np.uint32),
+                            np.zeros((b_wu,), dtype=np.int32),
                         )
+                        if is_v73:
+                            s2_vp_raw = s2_vp_raw + (
+                                np.zeros((b_wu, 39, TOK_EXT_COLS_V73), dtype=np.uint16),
+                            )
+                        s2_vp_in = jax.device_put(s2_vp_raw, sh)
                         jax.block_until_ready(_s2_vpub_jit(vpub_boot, *s2_vp_in))
                 if warm_s2_boot and privq_boot is not None:
                     bfn = b_flat_map.get(b_wu)
@@ -7528,16 +7927,18 @@ def evaluate_search_tpu(
                         )
                         jax.block_until_ready(bfn(privq_boot, flat_b_wu))
                     else:
-                        s2_b_in = jax.device_put(
-                            (
-                                np.zeros((b_wu, 39, 128), dtype=np.uint16),
-                                np.zeros((b_wu, 39, 16), dtype=np.uint16),
-                                np.zeros((b_wu, 72), dtype=np.uint32),
-                                np.zeros((b_wu,), dtype=np.int32),
-                                np.zeros((b_wu,), dtype=np.int32),
-                            ),
-                            sh,
+                        s2_b_raw: tuple[np.ndarray, ...] = (
+                            np.zeros((b_wu, 39, 128), dtype=np.uint16),
+                            np.zeros((b_wu, 39, 16), dtype=np.uint16),
+                            np.zeros((b_wu, max_ev), dtype=np.uint32),
+                            np.zeros((b_wu,), dtype=np.int32),
+                            np.zeros((b_wu,), dtype=np.int32),
                         )
+                        if is_v73:
+                            s2_b_raw = s2_b_raw + (
+                                np.zeros((b_wu, 39, TOK_EXT_COLS_V73), dtype=np.uint16),
+                            )
+                        s2_b_in = jax.device_put(s2_b_raw, sh)
                         jax.block_until_ready(_s2_boot_jit(privq_boot, *s2_b_in))
         if (
             (not cfg.host_stage2_post)
@@ -7701,6 +8102,12 @@ def evaluate_search_tpu(
             np.asarray(prep["hero_desc_bk"]),
             lc_hero,
             game_indices=np.arange(int(lc_hero.shape[0]), dtype=np.int32),
+            tok_ext_u16=(
+                np.asarray(prep["hero_tok_ext_u16"]) if "hero_tok_ext_u16" in prep else None
+            ),
+            cand_feat_u16=(
+                np.asarray(prep["hero_cand_feat_u16"]) if "hero_cand_feat_u16" in prep else None
+            ),
         )
         if xprof_state["active"] and tick == 21:
             jax.profiler.stop_trace()

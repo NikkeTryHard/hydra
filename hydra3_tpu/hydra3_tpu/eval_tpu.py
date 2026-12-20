@@ -18,8 +18,16 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from .config import V72ModelConfig
+from .config import (
+    CAND_FEAT_COLS_V73,
+    MAX_EVENTS_V72,
+    MAX_EVENTS_V73,
+    TOK_EXT_COLS_V73,
+    WIRE_VERSION_V73,
+    V72ModelConfig,
+)
 from .model import ParamsDict, forward_model
+from .safetensors_io import ensure_v73_wire_params
 
 # Exact integer payouts (match eval-v72 / clearml_v72_tailer.py!)
 _PL120_U = np.array([90.0, 50.0, -10.0, -130.0], dtype=np.float64)
@@ -67,6 +75,7 @@ _NON_BACKBONE_PREFIXES: tuple[str, ...] = (
     "scorer.",
     "critic.",
     "belief.",
+    "reading.",
     "_",
 )
 
@@ -98,6 +107,10 @@ class EvalInferParams(NamedTuple):
     scorer_shared_35: jax.Array  # [35, W] f32 packing 7 shared EditScorer embeddings
     scorer_w_q_rank4: jax.Array | None = None
     scorer_b_q_rank4: jax.Array | None = None
+    stem_w_ext: jax.Array | None = None
+    scorer_w_hero_seat: jax.Array | None = None
+    scorer_chi_geom_emb: jax.Array | None = None
+    scorer_w_cand_feat: jax.Array | None = None
 
 
 def pack_eval_infer_params(
@@ -105,7 +118,7 @@ def pack_eval_infer_params(
     cfg: V72ModelConfig,
     stacked_w: Any = None,
 ) -> EvalInferParams:
-    """Build slim `EvalInferParams` (34 Actor / 36 PrivQ leaves when `stacked_w` is active)."""
+    """Build slim `EvalInferParams` (34 Actor / 36 PrivQ leaves on v6; +4 leaves on v7.3)."""
     sw = stacked_w if stacked_w is not None else params.get("_stacked_rollout_w")
     raw_bb: ParamsDict | None = (
         None
@@ -148,6 +161,10 @@ def pack_eval_infer_params(
         scorer_shared_35=shared_35,
         scorer_w_q_rank4=params["scorer.w_q_rank4"] if has_q4 else None,
         scorer_b_q_rank4=params["scorer.b_q_rank4"] if has_q4 else None,
+        stem_w_ext=params.get("stem.w_ext"),
+        scorer_w_hero_seat=params.get("scorer.w_hero_seat"),
+        scorer_chi_geom_emb=params.get("scorer.chi_geom_emb"),
+        scorer_w_cand_feat=params.get("scorer.w_cand_feat"),
     )
 
 
@@ -161,6 +178,8 @@ def eval_infer_params_to_dict(inf: EvalInferParams) -> ParamsDict:
     d["stem.w"] = inf.stem_w
     d["stem.pos_emb"] = inf.stem_pos_emb
     d["stem.gamma"] = inf.stem_gamma
+    if inf.stem_w_ext is not None:
+        d["stem.w_ext"] = inf.stem_w_ext
     if inf.event_gru is not None:
         for k, arr in zip(_EVENT_GRU_KEYS, inf.event_gru):
             d[k] = arr
@@ -168,6 +187,8 @@ def eval_infer_params_to_dict(inf: EvalInferParams) -> ParamsDict:
     d["scorer.w_tile_edit"] = inf.scorer_w_tile_edit
     d["scorer.w_seat"] = inf.scorer_w_seat
     d["scorer.w_glob"] = inf.scorer_w_glob
+    if inf.scorer_w_hero_seat is not None:
+        d["scorer.w_hero_seat"] = inf.scorer_w_hero_seat
     d["scorer.w_mid"] = inf.scorer_w_mid
     d["scorer.b_mid"] = inf.scorer_b_mid
     d["scorer.w_out"] = inf.scorer_w_out
@@ -180,6 +201,10 @@ def eval_infer_params_to_dict(inf: EvalInferParams) -> ParamsDict:
     d["scorer.scal_emb"] = s35[16:30]
     d["scorer.edit_cnt_emb"] = s35[30:34]
     d["scorer.edit_red_emb"] = s35[34]
+    if inf.scorer_chi_geom_emb is not None:
+        d["scorer.chi_geom_emb"] = inf.scorer_chi_geom_emb
+    if inf.scorer_w_cand_feat is not None:
+        d["scorer.w_cand_feat"] = inf.scorer_w_cand_feat
     if inf.scorer_w_q_rank4 is not None and inf.scorer_b_q_rank4 is not None:
         d["scorer.w_q_rank4"] = inf.scorer_w_q_rank4
         d["scorer.b_q_rank4"] = inf.scorer_b_q_rank4
@@ -224,11 +249,39 @@ def _flat_slices_cache_key(slices: dict[str, Any]) -> tuple[tuple[str, Any], ...
     return tuple(out)
 
 
+def _call_slices_fn(fn: Any, *args: Any, wire_version: int = 6) -> dict[str, Any]:
+    """Call C++ `flat_*_slices` helper with `wire_version` when supported (backward-compat for v6)."""
+    wv = int(wire_version)
+    if wv >= WIRE_VERSION_V73:
+        return fn(*args, wire_version=wv)
+    try:
+        return fn(*args, wire_version=wv)
+    except TypeError:
+        return fn(*args)
+
+
+def _flat_slice_span(slices: dict[str, Any], key: str) -> int:
+    if key not in slices:
+        return 0
+    v = slices[key]
+    return (int(v[1]) - int(v[0])) if isinstance(v, (tuple, list)) and len(v) >= 2 else 0
+
+
+def _flat_slice_max_events(slices: dict[str, Any], wire_version: int = 6) -> int:
+    if "max_events" in slices:
+        return int(slices["max_events"])
+    if "wire_version" in slices:
+        return MAX_EVENTS_V73 if int(slices["wire_version"]) >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+    return MAX_EVENTS_V73 if int(wire_version) >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+
+
 def unpack_flat_part_u32(
     flat_u32: jax.Array,
     b_maj: int,
     b_min: int,
     slices: dict[str, Any],
+    *,
+    wire_version: int = 6,
 ) -> tuple[
     jax.Array,
     jax.Array,
@@ -248,6 +301,7 @@ def unpack_flat_part_u32(
     """
     BM = int(b_maj)
     BN = int(b_min)
+    max_ev = _flat_slice_max_events(slices, wire_version)
 
     s_mt = _flat_slice_start(slices, "maj_tok_u16")
     n_mt = (BM * 39 * 128) // 2
@@ -262,10 +316,10 @@ def unpack_flat_part_u32(
     )
 
     s_me = _flat_slice_start(slices, "maj_ev_u32")
-    maj_ev = flat_u32[s_me : s_me + BM * 72].reshape(BM, 72)
+    maj_ev = flat_u32[s_me : s_me + BM * max_ev].reshape(BM, max_ev)
 
     s_ne = _flat_slice_start(slices, "min_ev_u32")
-    min_ev = flat_u32[s_ne : s_ne + BN * 72].reshape(BN, 72)
+    min_ev = flat_u32[s_ne : s_ne + BN * max_ev].reshape(BN, max_ev)
 
     s_md = _flat_slice_start(slices, "maj_desc_bk_i8")
     n_md = (BM * 32 * 16) // 4
@@ -294,6 +348,47 @@ def unpack_flat_part_u32(
         min_desc,
         min_lc,
     )
+
+
+def unpack_flat_part_v73_u32(
+    flat_u32: jax.Array,
+    b_maj: int,
+    b_min: int,
+    slices: dict[str, Any],
+) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None]:
+    """Unpack optional v7.3 `(maj_tok_ext, min_tok_ext, maj_cand_feat, min_cand_feat)` from flat_part."""
+    BM = int(b_maj)
+    BN = int(b_min)
+    n_m_ext = (BM * 39 * TOK_EXT_COLS_V73) // 2
+    n_n_ext = (BN * 39 * TOK_EXT_COLS_V73) // 2
+    n_m_cf = (BM * 32 * CAND_FEAT_COLS_V73) // 2
+    n_n_cf = (BN * 32 * CAND_FEAT_COLS_V73) // 2
+
+    maj_ext: jax.Array | None = None
+    if BM > 0 and _flat_slice_span(slices, "maj_tok_ext_u16") >= n_m_ext:
+        s = _flat_slice_start(slices, "maj_tok_ext_u16")
+        maj_ext = lax.bitcast_convert_type(flat_u32[s : s + n_m_ext], jnp.uint16).reshape(
+            BM, 39, TOK_EXT_COLS_V73
+        )
+    min_ext: jax.Array | None = None
+    if BN > 0 and _flat_slice_span(slices, "min_tok_ext_u16") >= n_n_ext:
+        s = _flat_slice_start(slices, "min_tok_ext_u16")
+        min_ext = lax.bitcast_convert_type(flat_u32[s : s + n_n_ext], jnp.uint16).reshape(
+            BN, 39, TOK_EXT_COLS_V73
+        )
+    maj_cf: jax.Array | None = None
+    if BM > 0 and _flat_slice_span(slices, "maj_cand_feat_u16") >= n_m_cf:
+        s = _flat_slice_start(slices, "maj_cand_feat_u16")
+        maj_cf = lax.bitcast_convert_type(flat_u32[s : s + n_m_cf], jnp.uint16).reshape(
+            BM, 32, CAND_FEAT_COLS_V73
+        )
+    min_cf: jax.Array | None = None
+    if BN > 0 and _flat_slice_span(slices, "min_cand_feat_u16") >= n_n_cf:
+        s = _flat_slice_start(slices, "min_cand_feat_u16")
+        min_cf = lax.bitcast_convert_type(flat_u32[s : s + n_n_cf], jnp.uint16).reshape(
+            BN, 32, CAND_FEAT_COLS_V73
+        )
+    return maj_ext, min_ext, maj_cf, min_cf
 
 
 def _supports_skip_compact(pool: Any) -> bool:
@@ -672,7 +767,14 @@ def _get_dual_greedy_step_flat_u32_fn(
             min_el,
             min_desc,
             min_lc,
-        ) = unpack_flat_part_u32(flat_u32, BM, BN, slices_frozen)
+        ) = unpack_flat_part_u32(
+            flat_u32, BM, BN, slices_frozen, wire_version=actor_cfg.wire_version
+        )
+        maj_ext, min_ext, maj_cf, min_cf = (
+            unpack_flat_part_v73_u32(flat_u32, BM, BN, slices_frozen)
+            if actor_cfg.is_v73_wire
+            else (None, None, None, None)
+        )
         major_p = eval_infer_params_to_dict(major_inf)
         minor_p = eval_infer_params_to_dict(minor_inf)
 
@@ -680,9 +782,11 @@ def _get_dual_greedy_step_flat_u32_fn(
             major_p,
             actor_cfg,
             maj_tok,
+            tokens_ext_bf16=maj_ext,
             events_u32=maj_ev,
             event_lens=maj_el,
             desc_bk=maj_desc,
+            cand_feat_bf16=maj_cf,
             legal_counts=maj_lc,
             return_dense_bk=True,
             skip_value_head=True,
@@ -693,9 +797,11 @@ def _get_dual_greedy_step_flat_u32_fn(
             minor_p,
             actor_cfg,
             min_tok,
+            tokens_ext_bf16=min_ext,
             events_u32=min_ev,
             event_lens=min_el,
             desc_bk=min_desc,
+            cand_feat_bf16=min_cf,
             legal_counts=min_lc,
             return_dense_bk=True,
             skip_value_head=True,
@@ -804,7 +910,7 @@ def warmup_eval_jits(
                 inf_shape,
             )
 
-        full_slices = fps_fn(B_maj, B_min)
+        full_slices = _call_slices_fn(fps_fn, B_maj, B_min, wire_version=actor_cfg.wire_version)
         fn_full_f = _get_dual_greedy_step_flat_u32_fn(
             actor_cfg, B_maj, B_min, full_slices, rkops, dev.platform
         )
@@ -819,7 +925,9 @@ def warmup_eval_jits(
             )
         )
         if B_tail > 0:
-            tail_slices = fps_fn(B_tail_maj, B_tail_min)
+            tail_slices = _call_slices_fn(
+                fps_fn, B_tail_maj, B_tail_min, wire_version=actor_cfg.wire_version
+            )
             fn_tail_f = _get_dual_greedy_step_flat_u32_fn(
                 actor_cfg, B_tail_maj, B_tail_min, tail_slices, rkops, dev.platform
             )
@@ -835,6 +943,7 @@ def warmup_eval_jits(
             )
     else:
         assert not isinstance(sample_ro_params, EvalInferParams)
+        max_ev = actor_cfg.max_events
         p_sds = jax.tree.map(
             lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh), sample_ro_params
         )
@@ -848,10 +957,10 @@ def warmup_eval_jits(
                     p_sds,
                     p_sds,
                     _sds((B_maj, 39, 128), jnp.uint16),
-                    _sds((B_maj, 72), jnp.uint32),
+                    _sds((B_maj, max_ev), jnp.uint32),
                     _sds((B_maj, 32, 16), jnp.int8),
                     _sds((B_min, 39, 128), jnp.uint16),
-                    _sds((B_min, 72), jnp.uint32),
+                    _sds((B_min, max_ev), jnp.uint32),
                     _sds((B_min, 32, 16), jnp.int8),
                     _sds((2 * B_maj + 2 * B_min + 2 * B,), jnp.int32),
                 ),
@@ -869,7 +978,7 @@ def warmup_eval_jits(
                         p_sds,
                         p_sds,
                         _sds((bt_tot, 39, 128), jnp.uint16),
-                        _sds((bt_tot, 72), jnp.uint32),
+                        _sds((bt_tot, max_ev), jnp.uint32),
                         _sds((bt_tot, 32, 16), jnp.int8),
                         _sds((2 * B_tail_maj + 2 * B_tail_min + 2 * B_tail,), jnp.int32),
                     ),
@@ -922,14 +1031,18 @@ def _get_dual_greedy_step_full_fn(
             desc_bk: jax.Array,
             lcs: jax.Array,
             use_minor: jax.Array,
+            tok_ext_u16: jax.Array | None = None,
+            cand_feat_u16: jax.Array | None = None,
         ) -> jax.Array:
             ma_o = forward_model(
                 major_p,
                 actor_cfg,
                 tok_pad128_u16,
+                tokens_ext_bf16=tok_ext_u16,
                 events_u32=ev,
                 event_lens=el,
                 desc_bk=desc_bk,
+                cand_feat_bf16=cand_feat_u16,
                 legal_counts=lcs,
                 return_dense_bk=True,
                 skip_value_head=True,
@@ -940,9 +1053,11 @@ def _get_dual_greedy_step_full_fn(
                 minor_p,
                 actor_cfg,
                 tok_pad128_u16,
+                tokens_ext_bf16=tok_ext_u16,
                 events_u32=ev,
                 event_lens=el,
                 desc_bk=desc_bk,
+                cand_feat_bf16=cand_feat_u16,
                 legal_counts=lcs,
                 return_dense_bk=True,
                 skip_value_head=True,
@@ -1046,13 +1161,19 @@ def evaluate_h2h_tpu(
     rkops = rollout_kernel_ops or {}
 
     # Commit both param dicts to `dev` so 1v3 (opp, hero) and 3v1 (hero, opp) share ONE executable!
+    # Auto zero-init upgrade `wire_v6` checkpoints (e.g. s1_ref) when evaluating under `wire_v7`.
+    if actor_cfg.is_v73_wire:
+        hero_params = ensure_v73_wire_params(hero_params, actor_cfg)
+        opp_params = ensure_v73_wire_params(opp_params, actor_cfg)
     hero_p = jax.device_put(hero_params, sh)
     opp_p = jax.device_put(opp_params, sh)
 
     mega = rkops.get("rollout_mega_6l")
     fps_fn = _get_flat_part_slices_fn(pool)
     has_flat_eval = (fps_fn is not None) and hasattr(pool, "pack_eval_step_flat_u32") and (B >= 64)
-    has_host_part = has_flat_eval or (hasattr(pool, "pack_partitioned_step") and (B >= 64))
+    has_host_part = has_flat_eval or (
+        (not actor_cfg.is_v73_wire) and hasattr(pool, "pack_partitioned_step") and (B >= 64)
+    )
 
     hero_inf: EvalInferParams | None = None
     opp_inf: EvalInferParams | None = None
@@ -1097,14 +1218,24 @@ def evaluate_h2h_tpu(
 
     _dual_greedy_full_flat = (
         _get_dual_greedy_step_flat_u32_fn(
-            actor_cfg, B_maj, B_min, fps_fn(B_maj, B_min), rkops, dev.platform
+            actor_cfg,
+            B_maj,
+            B_min,
+            _call_slices_fn(fps_fn, B_maj, B_min, wire_version=actor_cfg.wire_version),
+            rkops,
+            dev.platform,
         )
         if has_flat_eval
         else None
     )
     _dual_greedy_tail_flat = (
         _get_dual_greedy_step_flat_u32_fn(
-            actor_cfg, B_tail_maj, B_tail_min, fps_fn(B_tail_maj, B_tail_min), rkops, dev.platform
+            actor_cfg,
+            B_tail_maj,
+            B_tail_min,
+            _call_slices_fn(fps_fn, B_tail_maj, B_tail_min, wire_version=actor_cfg.wire_version),
+            rkops,
+            dev.platform,
         )
         if (has_flat_eval and use_tail_compact)
         else None
@@ -1200,10 +1331,11 @@ def evaluate_h2h_tpu(
         if (has_host_part and not has_flat_eval)
         else []
     )
+    max_ev_eval = actor_cfg.max_events
     if use_tail_compact and not has_flat_eval:
         bt_tot = B_tail_maj + B_tail_min
         slot_tail_tok = [np.zeros((bt_tot, 39, 128), dtype=np.uint16) for _ in range(n_slots)]
-        slot_tail_ev = [np.zeros((bt_tot, 72), dtype=np.uint32) for _ in range(n_slots)]
+        slot_tail_ev = [np.zeros((bt_tot, max_ev_eval), dtype=np.uint32) for _ in range(n_slots)]
         slot_tail_desc = [np.zeros((bt_tot, 32, 16), dtype=np.int8) for _ in range(n_slots)]
         slot_tail_meta = [
             np.zeros((2 * B_tail_maj + 2 * B_tail_min + 2 * B_tail,), dtype=np.int32)
@@ -1380,15 +1512,18 @@ def evaluate_h2h_tpu(
                 return "part_packed", major_p, minor_p, _put_tuple(raw_in), is_hero, None
 
         if ("desc_bk" in v) and ("tok_pub_pad128_u16" in v):
-            raw_in = (
+            raw_in_list: list[Any] = [
                 v["tok_pub_pad128_u16"],
                 v["events_u32"],
                 np.asarray(v["event_lens"], dtype=np.int32),
                 v["desc_bk"],
                 np.asarray(v["legal_counts"], dtype=np.int32),
                 use_minor,
-            )
-            return "full_bk", major_p, minor_p, _put_tuple(raw_in), is_hero, None
+            ]
+            if actor_cfg.is_v73_wire and ("tok_ext_u16" in v or "cand_feat_u16" in v):
+                raw_in_list.append(v.get("tok_ext_u16"))
+                raw_in_list.append(v.get("cand_feat_u16"))
+            return "full_bk", major_p, minor_p, _put_tuple(tuple(raw_in_list)), is_hero, None
 
         raw_in = (
             v["tok_pub_u16"],

@@ -26,6 +26,12 @@ LEGACY_PUBLIC_WIRE_WIDTH: int = 96
 LEGACY_PRIV_EXTRA_COLS: int = 8
 LEGACY_PRIV_WIRE_WIDTH: int = LEGACY_PUBLIC_WIRE_WIDTH + LEGACY_PRIV_EXTRA_COLS  # 104
 MAX_EVENTS: int = 72
+WIRE_VERSION_V72: int = 6
+WIRE_VERSION_V73: int = 7
+MAX_EVENTS_V72: int = 72
+MAX_EVENTS_V73: int = 96
+TOK_EXT_COLS_V73: int = 16
+CAND_FEAT_COLS_V73: int = 16
 EVENT_DIM: int = 128
 EVENT_CONV_KERNEL: int = 5
 EVENT_EMB_ROWS: int = 66
@@ -95,10 +101,33 @@ class V72ModelConfig:
     rec_loops: int = 1
     logit_softcap: float = 18.0
     rms_eps: float = 1.0e-6
+    wire_version: int = 6
+
+    def __post_init__(self) -> None:
+        if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+            raise ValueError(
+                f"Unsupported wire_version={self.wire_version!r}; expected 6 (v7.2) or 7 (v7.3)"
+            )
 
     @property
     def wire_width(self) -> int:
         return PRIV_WIRE_WIDTH if self.is_priv_qcritic else PUBLIC_WIRE_WIDTH
+
+    @property
+    def max_events(self) -> int:
+        return MAX_EVENTS_V73 if self.wire_version >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+
+    @property
+    def tok_ext_cols(self) -> int:
+        return TOK_EXT_COLS_V73 if self.wire_version >= WIRE_VERSION_V73 else 0
+
+    @property
+    def cand_feat_cols(self) -> int:
+        return CAND_FEAT_COLS_V73 if self.wire_version >= WIRE_VERSION_V73 else 0
+
+    @property
+    def is_v73_wire(self) -> bool:
+        return self.wire_version >= WIRE_VERSION_V73
 
     @property
     def head_dim(self) -> int:
@@ -145,6 +174,7 @@ class V72ModelConfig:
         is_priv_qcritic: bool = False,
         enable_qboost_4seat: bool = False,
         enable_graph_bias: bool = True,
+        wire_version: int = 6,
     ) -> V72ModelConfig:
         presets: dict[str, dict] = {
             "14m": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
@@ -177,6 +207,7 @@ class V72ModelConfig:
             is_priv_qcritic=is_priv_qcritic,
             enable_qboost_4seat=enable_qboost_4seat,
             enable_graph_bias=enable_graph_bias,
+            wire_version=int(wire_version),
             **presets[name],
         )
 
@@ -509,7 +540,29 @@ class V72RlConfig:
     opd_buffer_grad_ratio_target: float = 0.35
     opd_buffer_lr_scale: float = 1.0
 
+    # Stage S4 Zero-Init v7.3 wire & new-layer LR warmup knobs (0 overhead when wire_version == 6)
+    wire_version: int = 6
+    v73_new_layer_lr_mult: float = 1.0
+    v73_new_layer_warmup_gens: int = 320
+
     def __post_init__(self) -> None:
+        if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+            raise ValueError(
+                f"Unsupported wire_version={self.wire_version!r}; expected 6 (v7.2) or 7 (v7.3)"
+            )
+        if self.enable_hyperball and int(self.wire_version) >= WIRE_VERSION_V73:
+            raise ValueError(
+                "enable_hyperball=True is incompatible with wire_version >= 7: Soft-Hyperball "
+                "snapshots R = 1e-6 on zero-init scorer.w_hero_seat and freezes it permanently."
+            )
+        if float(self.v73_new_layer_lr_mult) <= 0.0:
+            raise ValueError(
+                f"v73_new_layer_lr_mult must be > 0.0, got {self.v73_new_layer_lr_mult!r}"
+            )
+        if int(self.v73_new_layer_warmup_gens) < 0:
+            raise ValueError(
+                f"v73_new_layer_warmup_gens must be >= 0, got {self.v73_new_layer_warmup_gens!r}"
+            )
         opd_m = str(self.opd_mode).strip().lower()
         if opd_m not in ("off", "1ply", "hybrid_4ply"):
             raise ValueError(

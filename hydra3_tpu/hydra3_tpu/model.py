@@ -403,8 +403,8 @@ def event_gru_forward(
     bx = _f32(params["event_gru.gru_bx"])
     bh = _f32(params["event_gru.gru_bh"])
 
-    # Native time-major [72, B, ...] Wave-5/6 SOL fast path: transposes ONLY events_u32 (0.5 MB)
-    # and eliminates ALL 4x [B, 72, 384/128] swapaxes (~375 MB HBM copies)!
+    # Native time-major [T, B, ...] Wave-5/6 SOL fast path (T=72 or 96): transposes ONLY events_u32
+    # and eliminates ALL 4x [B, T, 384/128] swapaxes!
     if custom_gru_tb_fn is not None and (not gru_fp32_matmul):
         packed_tb = jnp.swapaxes(events_u32.astype(jnp.uint32), 0, 1)  # [T, B] u32
         rel_seat = (packed_tb & jnp.uint32(3)).astype(jnp.int32)
@@ -544,7 +544,7 @@ def event_gru_forward(
     t_active = t_idx < lens[:, None]  # [B, T]
     c2 = jnp.where(t_active[..., None], jax.nn.silu(p2), 0.0)
 
-    # 4. 72-step GRU recurrence (gru_wx/gru_wh are [128, 384] NO TRANSPOSE!)
+    # 4. T-step GRU recurrence (T=72 v7.2 or T=96 v7.3; gru_wx/gru_wh are [128, 384] NO TRANSPOSE!)
     if gru_fp32_matmul:
         x_gates = lax.dot_general(
             c2, wx, (((2,), (0,)), ((), ())), precision=lax.Precision.HIGHEST
@@ -632,15 +632,18 @@ def backbone_forward(
     event_lens: jax.Array | None = None,
     *,
     tokens_priv_extra_bf16: jax.Array | None = None,
+    tokens_ext_bf16: jax.Array | None = None,
     gru_fp32_matmul: bool = False,
     kernel_ops: dict[str, Any] | None = None,
 ) -> jax.Array:
-    """Exact Hydra3 v7.2 Spatial+Temporal Stem + Block-AttnRes Transformer -> encoded [B, 39, W] BF16."""
+    """Exact Hydra3 v7.2/v7.3 Spatial+Temporal Stem + Block-AttnRes Transformer -> encoded [B, 39, W] BF16."""
     ops = kernel_ops or {}
     if tokens_bf16.dtype == jnp.uint16:
         tokens_bf16 = lax.bitcast_convert_type(tokens_bf16, jnp.bfloat16)
     if tokens_priv_extra_bf16 is not None and tokens_priv_extra_bf16.dtype == jnp.uint16:
         tokens_priv_extra_bf16 = lax.bitcast_convert_type(tokens_priv_extra_bf16, jnp.bfloat16)
+    if tokens_ext_bf16 is not None and tokens_ext_bf16.dtype == jnp.uint16:
+        tokens_ext_bf16 = lax.bitcast_convert_type(tokens_ext_bf16, jnp.bfloat16)
     B, S, _ = tokens_bf16.shape
     assert S == SEQ_LEN
     W = cfg.width
@@ -662,15 +665,28 @@ def backbone_forward(
             custom_gru_fused_fn=ops.get("event_gru_fused"),
         )
 
-    # 2. Stem: spatial proj (supports 128-aligned [B, 39, 128] public tokens & zero-concat Split-Stem PrivQ)
+    # 2. Stem: spatial proj (supports 128-aligned [B, 39, 128] public tokens, Split-Stem PrivQ,
+    #    and Stage S4 zero-init Split-Stem tokens_ext_bf16 [B, 39, 16] via stem.w_ext [W, 16]).
     stem_w = params["stem.w"]
+    has_ext = (tokens_ext_bf16 is not None) and ("stem.w_ext" in params)
     if tokens_priv_extra_bf16 is not None:
         k_priv = tokens_priv_extra_bf16.shape[-1]
         k_pub = stem_w.shape[1] - k_priv
         tok_pub = tokens_bf16[:, :, :k_pub] if tokens_bf16.shape[-1] > k_pub else tokens_bf16
+        stem_f32 = _gemm_bf16_to_f32(tok_pub, stem_w[:, :k_pub]) + _gemm_bf16_to_f32(
+            tokens_priv_extra_bf16, stem_w[:, k_pub:]
+        )
+        if has_ext:
+            assert tokens_ext_bf16 is not None
+            stem_f32 = stem_f32 + _gemm_bf16_to_f32(tokens_ext_bf16, params["stem.w_ext"])
+        stem_spatial = _bf16(stem_f32)
+    elif has_ext:
+        assert tokens_ext_bf16 is not None
+        k_in = stem_w.shape[1]
+        tok_in = tokens_bf16[:, :, :k_in] if tokens_bf16.shape[-1] > k_in else tokens_bf16
         stem_spatial = _bf16(
-            _gemm_bf16_to_f32(tok_pub, stem_w[:, :k_pub])
-            + _gemm_bf16_to_f32(tokens_priv_extra_bf16, stem_w[:, k_pub:])
+            _gemm_bf16_to_f32(tok_in, stem_w)
+            + _gemm_bf16_to_f32(tokens_ext_bf16, params["stem.w_ext"])
         )
     else:
         k_in = stem_w.shape[1]
@@ -911,8 +927,10 @@ def privq_tql_attn_entropy_probe(
     cfg: V72ModelConfig,
     tokens_bf16: jax.Array,  # [B_sub, 39, 128] bf16 or u16
     tokens_priv_extra_bf16: jax.Array | None = None,  # [B_sub, 39, 16] bf16 or u16
-    events_u32: jax.Array | None = None,  # [B_sub, 72] u32
+    events_u32: jax.Array | None = None,  # [B_sub, T] u32 (T=72 or 96)
     event_lens: jax.Array | None = None,  # [B_sub] i32
+    *,
+    tokens_ext_bf16: jax.Array | None = None,  # [B_sub, 39, 16] bf16 or u16
 ) -> tuple[jax.Array, jax.Array]:
     """Differentiable normalized attention entropy H_l / ln(39) per layer [D] and min-head [D].
 
@@ -924,6 +942,8 @@ def privq_tql_attn_entropy_probe(
         tokens_bf16 = lax.bitcast_convert_type(tokens_bf16, jnp.bfloat16)
     if tokens_priv_extra_bf16 is not None and tokens_priv_extra_bf16.dtype == jnp.uint16:
         tokens_priv_extra_bf16 = lax.bitcast_convert_type(tokens_priv_extra_bf16, jnp.bfloat16)
+    if tokens_ext_bf16 is not None and tokens_ext_bf16.dtype == jnp.uint16:
+        tokens_ext_bf16 = lax.bitcast_convert_type(tokens_ext_bf16, jnp.bfloat16)
     B, S, _ = tokens_bf16.shape
     assert S == SEQ_LEN
     W = cfg.width
@@ -939,13 +959,25 @@ def privq_tql_attn_entropy_probe(
         eg_proj = event_gru_forward(params, events_u32, event_lens)
 
     stem_w = params["stem.w"]
+    has_ext = (tokens_ext_bf16 is not None) and ("stem.w_ext" in params)
     if tokens_priv_extra_bf16 is not None:
         k_priv = tokens_priv_extra_bf16.shape[-1]
         k_pub = stem_w.shape[1] - k_priv
         tok_pub = tokens_bf16[:, :, :k_pub] if tokens_bf16.shape[-1] > k_pub else tokens_bf16
+        stem_f32 = _gemm_bf16_to_f32(tok_pub, stem_w[:, :k_pub]) + _gemm_bf16_to_f32(
+            tokens_priv_extra_bf16, stem_w[:, k_pub:]
+        )
+        if has_ext:
+            assert tokens_ext_bf16 is not None
+            stem_f32 = stem_f32 + _gemm_bf16_to_f32(tokens_ext_bf16, params["stem.w_ext"])
+        stem_spatial = _bf16(stem_f32)
+    elif has_ext:
+        assert tokens_ext_bf16 is not None
+        k_in = stem_w.shape[1]
+        tok_in = tokens_bf16[:, :, :k_in] if tokens_bf16.shape[-1] > k_in else tokens_bf16
         stem_spatial = _bf16(
-            _gemm_bf16_to_f32(tok_pub, stem_w[:, :k_pub])
-            + _gemm_bf16_to_f32(tokens_priv_extra_bf16, stem_w[:, k_pub:])
+            _gemm_bf16_to_f32(tok_in, stem_w)
+            + _gemm_bf16_to_f32(tokens_ext_bf16, params["stem.w_ext"])
         )
     else:
         k_in = stem_w.shape[1]
@@ -1108,6 +1140,24 @@ def _decode_edit_desc(
     return w_shared, pri_safe, pri_ok, src_safe, src_ok, rem_f_safe, is_first, rem_ok
 
 
+def _decode_chi_geom_onehot(r: jax.Array) -> jax.Array:
+    """Decode pure-descriptor Chi-L/M/R one-hot [..., 3] from (kind==4, pri, rf0, rf1)."""
+    kind = jnp.clip(r[..., 1], 0, 12)
+    pri = r[..., 3]
+    pri_ok = (pri >= 0) & (pri < 34)
+    rf0 = r[..., 7]
+    rf1 = r[..., 8]
+    ro0 = (rf0 >= 0) & (rf0 < 34)
+    ro1 = (rf1 >= 0) & (rf1 < 34)
+    is_chi = (kind == 4) & pri_ok & ro0 & ro1
+    lo_r = jnp.minimum(rf0, rf1)
+    hi_r = jnp.maximum(rf0, rf1)
+    chi_l = is_chi & (lo_r == pri + 1) & (hi_r == pri + 2)
+    chi_m = is_chi & (lo_r == pri - 1) & (hi_r == pri + 1)
+    chi_r = is_chi & (lo_r == pri - 2) & (hi_r == pri - 1)
+    return jnp.stack([chi_l, chi_m, chi_r], axis=-1).astype(jnp.float32)
+
+
 def _pack_shared_scorer_table(params: ParamsDict) -> jax.Array:
     """Pack all 35 shared scorer embeddings into one [35, W] BF16 table for single-GEMM lookup."""
     return jnp.concatenate(
@@ -1174,12 +1224,24 @@ def _edit_scorer_mlp_tail(
     return action_logits, None, None
 
 
+def _apply_chi_geom_emb(chi_oh: jax.Array, chi_geom_emb: jax.Array) -> jax.Array:
+    """Apply `[..., 3]` Chi-L/M/R one-hot against `[3, W]` embedding without swapaxes/DotThunk."""
+    emb_f32 = _f32(chi_geom_emb)
+    oh_f32 = chi_oh.astype(jnp.float32)
+    return (
+        oh_f32[..., 0:1] * emb_f32[0]
+        + oh_f32[..., 1:2] * emb_f32[1]
+        + oh_f32[..., 2:3] * emb_f32[2]
+    )
+
+
 def edit_scorer_chosen_forward(
     params: ParamsDict,
     cfg: V72ModelConfig,
     encoded: jax.Array,  # [B, 39, W] bf16
     chosen_desc_i8: jax.Array,  # [B, 16] i8 (one chosen action per game!)
     *,
+    chosen_cand_feat_bf16: jax.Array | None = None,  # [B, 16] bf16/u16 (v7.3)
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
     fix_qmse_jacobian: bool = False,
@@ -1230,6 +1292,18 @@ def edit_scorer_chosen_forward(
     )
 
     a_c = p_glob + p_pri + p_ed + p_src + p_shared  # [B, W] f32
+    if "scorer.w_hero_seat" in params:
+        a_c = a_c + _f32(_gemm_bf16(encoded[:, 34, :], params["scorer.w_hero_seat"]))
+    if "scorer.chi_geom_emb" in params:
+        chi_oh = _decode_chi_geom_onehot(r)
+        a_c = a_c + _apply_chi_geom_emb(chi_oh, params["scorer.chi_geom_emb"])
+    if chosen_cand_feat_bf16 is not None and ("scorer.w_cand_feat" in params):
+        ch_cf = (
+            lax.bitcast_convert_type(chosen_cand_feat_bf16, jnp.bfloat16)
+            if chosen_cand_feat_bf16.dtype == jnp.uint16
+            else _bf16(chosen_cand_feat_bf16)
+        )
+        a_c = a_c + _gemm_bf16_to_f32(ch_cf, params["scorer.w_cand_feat"])
     return _edit_scorer_mlp_tail(
         params,
         cfg,
@@ -1248,6 +1322,7 @@ def edit_scorer_forward(
     cand_game_id: jax.Array | None = None,
     *,
     desc_bk: jax.Array | None = None,
+    cand_feat_bf16: jax.Array | None = None,  # [B, 32, 16] or [TC, 16] bf16/u16 (v7.3)
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
     return_dense_bk: bool = False,
@@ -1256,7 +1331,7 @@ def edit_scorer_forward(
     fix_qmse_jacobian: bool = False,
     custom_gather_fn: Any = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-    """Exact Hydra3 v7.2 EditScorer (desc_i8/desc_bk decode + pre-act residual inside SiLU).
+    """Exact Hydra3 v7.2/v7.3 EditScorer (desc_i8/desc_bk decode + pre-act residual inside SiLU).
 
     When `desc_bk` (or `cand_offsets` and `legal_counts`) are provided, executes the zero-scatter
     dense MXU [B, 32] path (guaranteed >= 30 mathematical max legal actions in Riichi
@@ -1268,6 +1343,8 @@ def edit_scorer_forward(
     tiles = encoded[:, 0:34, :]  # [B, 34, W]
     seats = encoded[:, 34:38, :]  # [B, 4, W]
     glob = encoded[:, 38, :]  # [B, W]
+    if cand_feat_bf16 is not None and cand_feat_bf16.dtype == jnp.uint16:
+        cand_feat_bf16 = lax.bitcast_convert_type(cand_feat_bf16, jnp.bfloat16)
 
     # Fuse w_tile_prim + w_tile_edit into ONE [2W, W] GEMM on tiles [B, 34, W]
     w_tile_pe = jnp.concatenate(
@@ -1278,6 +1355,11 @@ def edit_scorer_forward(
     tile_edit = tile_pe[:, :, W_dim:]  # [B, 34, W] bf16
     seat_proj = _gemm_bf16(seats, params["scorer.w_seat"])  # [B, 4, W] bf16
     glob_proj = _gemm_bf16(glob, params["scorer.w_glob"])  # [B, W] bf16
+    hero_proj = (
+        _gemm_bf16(encoded[:, 34, :], params["scorer.w_hero_seat"])
+        if "scorer.w_hero_seat" in params
+        else None
+    )
 
     if custom_gather_fn is None and (
         desc_bk is not None or (cand_offsets is not None and legal_counts is not None)
@@ -1306,6 +1388,7 @@ def edit_scorer_forward(
         shared_tbl = _pack_shared_scorer_table(params)
 
         vf_bf = valid_bk[..., None].astype(jnp.bfloat16)
+        vf_f32 = valid_bk.astype(jnp.float32)
         m_pri = jax.nn.one_hot(pri_safe, 34, dtype=jnp.bfloat16) * (valid_bk & pri_ok)[
             ..., None
         ].astype(jnp.bfloat16)
@@ -1335,6 +1418,27 @@ def edit_scorer_forward(
             preferred_element_type=jnp.float32,
         )
         a_bk = s_state + s_shared
+        if hero_proj is not None:
+            a_bk = a_bk + _f32(hero_proj)[:, None, :] * vf_f32[..., None]
+        if "scorer.chi_geom_emb" in params:
+            chi_oh_bk = _decode_chi_geom_onehot(r_bk) * vf_f32[..., None]
+            a_bk = a_bk + _apply_chi_geom_emb(chi_oh_bk, params["scorer.chi_geom_emb"])
+        if cand_feat_bf16 is not None and ("scorer.w_cand_feat" in params):
+            cf_bk = (
+                cand_feat_bf16
+                if cand_feat_bf16.ndim == 3
+                else cand_feat_bf16[
+                    jnp.where(
+                        valid_bk,
+                        jnp.minimum(
+                            cand_offsets.astype(jnp.int32)[:, None] + slot_k,
+                            cand_feat_bf16.shape[0] - 1,
+                        ),
+                        0,
+                    )
+                ]
+            )
+            a_bk = a_bk + _gemm_bf16_to_f32(_bf16(cf_bk) * vf_bf, params["scorer.w_cand_feat"])
 
         logits_bk, q_rk4_bk, regret_bk = _edit_scorer_mlp_tail(
             params,
@@ -1344,7 +1448,6 @@ def edit_scorer_forward(
             emit_regret_head=emit_regret_head,
             fix_qmse_jacobian=fix_qmse_jacobian,
         )
-        vf_f32 = valid_bk.astype(jnp.float32)
         if return_dense_bk or desc_i8 is None or cand_offsets is None:
             return (
                 logits_bk * vf_f32,
@@ -1443,6 +1546,14 @@ def edit_scorer_forward(
     a_c = state_sum + lax.dot_general(
         _bf16(w_shared), shared_tbl, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
     )
+    if hero_proj is not None:
+        a_c = a_c + _f32(hero_proj)[g] * valid_g[:, None].astype(jnp.float32)
+    if "scorer.chi_geom_emb" in params:
+        chi_oh_c = _decode_chi_geom_onehot(r) * valid_g[:, None].astype(jnp.float32)
+        a_c = a_c + _apply_chi_geom_emb(chi_oh_c, params["scorer.chi_geom_emb"])
+    if cand_feat_bf16 is not None and ("scorer.w_cand_feat" in params):
+        cf_c = _bf16(cand_feat_bf16) * valid_g[:, None].astype(jnp.bfloat16)
+        a_c = a_c + _gemm_bf16_to_f32(cf_c, params["scorer.w_cand_feat"])
     return _edit_scorer_mlp_tail(
         params,
         cfg,
@@ -2300,15 +2411,18 @@ def forward_model(
     tokens_bf16: jax.Array,
     *,
     tokens_priv_extra_bf16: jax.Array | None = None,
+    tokens_ext_bf16: jax.Array | None = None,
     events_u32: jax.Array | None = None,
     event_lens: jax.Array | None = None,
     desc_i8: jax.Array | None = None,
     cand_game_id: jax.Array | None = None,
     desc_bk: jax.Array | None = None,
+    cand_feat_bf16: jax.Array | None = None,
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
     return_dense_bk: bool = False,
     chosen_desc_i8: jax.Array | None = None,
+    chosen_cand_feat_bf16: jax.Array | None = None,
     cd1_row_sums: jax.Array | None = None,
     cd1_col_sums: jax.Array | None = None,
     u4: jax.Array | None = None,
@@ -2319,14 +2433,21 @@ def forward_model(
     gru_fp32_matmul: bool = False,
     kernel_ops: dict[str, Any] | None = None,
 ) -> ModelOutputs:
-    """Full Hydra3 v7.2 forward pass (Actor or PrivQCritic)."""
+    """Full Hydra3 v7.2/v7.3 forward pass (Actor or PrivQCritic)."""
     ops = kernel_ops or {}
     rollout_mega = ops.get("rollout_mega_6l")
     backbone_vert = ops.get("backbone_vert_train") or ops.get("backbone_vert_fn")
     stem_pack_3g = ops.get("stem_pack_3g")
+    needs_v73_stem = (tokens_ext_bf16 is not None) and ("stem.w_ext" in params)
+    has_v73_scorer = (
+        ("scorer.w_hero_seat" in params)
+        or ("scorer.chi_geom_emb" in params)
+        or ("scorer.w_cand_feat" in params)
+    )
     can_tiled_sb = (
         bool(ops.get("use_tiled_enc_sb"))
         and (stem_pack_3g is not None)
+        and ((not needs_v73_stem) or _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"))
         and cfg.depth == 6
         and cfg.rec_loops == 1
         and cfg.enable_attn_res
@@ -2347,6 +2468,21 @@ def forward_model(
             lax.bitcast_convert_type(tokens_priv_extra_bf16, jnp.bfloat16)
             if (tokens_priv_extra_bf16 is not None and tokens_priv_extra_bf16.dtype == jnp.uint16)
             else tokens_priv_extra_bf16
+        )
+        tok_ext = (
+            lax.bitcast_convert_type(tokens_ext_bf16, jnp.bfloat16)
+            if (tokens_ext_bf16 is not None and tokens_ext_bf16.dtype == jnp.uint16)
+            else tokens_ext_bf16
+        )
+        cf_bf = (
+            lax.bitcast_convert_type(cand_feat_bf16, jnp.bfloat16)
+            if (cand_feat_bf16 is not None and cand_feat_bf16.dtype == jnp.uint16)
+            else cand_feat_bf16
+        )
+        ch_cf_bf = (
+            lax.bitcast_convert_type(chosen_cand_feat_bf16, jnp.bfloat16)
+            if (chosen_cand_feat_bf16 is not None and chosen_cand_feat_bf16.dtype == jnp.uint16)
+            else chosen_cand_feat_bf16
         )
 
         # 1. Event-GRU directly in [B_pad, 40, W] (ZERO 40->39 slice in Fwd, ZERO 39->40 pad in Bwd!)
@@ -2389,6 +2525,8 @@ def forward_model(
         # 2. Fused Stem + 3-Game Pack -> r0_sb [n_sb, 128, W]
         use_interpret = bool(ops.get("_interpret", False))
         stem_kw: dict[str, Any] = {"tokens_priv_extra_bf16": tok_priv}
+        if tok_ext is not None and _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"):
+            stem_kw["tokens_ext_bf16"] = tok_ext
         if _fn_accepts_kwarg(stem_pack_3g, "interpret") and (
             "interpret" not in getattr(stem_pack_3g, "keywords", {})
         ):
@@ -2434,12 +2572,24 @@ def forward_model(
         regret_logits = None
         if chosen_desc_i8 is not None:
             chosen_fn = ops.get("edit_scorer_chosen")
-            if chosen_fn is not None and _fn_accepts_kwarg(chosen_fn, "enc_sb"):
-                kw_f = (
+            chosen_supports_v73 = (chosen_fn is not None) and _fn_accepts_kwarg(
+                chosen_fn, "chosen_cand_feat_bf16"
+            )
+            use_chosen_kernel = (chosen_fn is not None) and (
+                (not (has_v73_scorer or ch_cf_bf is not None)) or chosen_supports_v73
+            )
+            if (
+                use_chosen_kernel
+                and chosen_fn is not None
+                and _fn_accepts_kwarg(chosen_fn, "enc_sb")
+            ):
+                kw_f: dict[str, Any] = (
                     {"fix_qmse_jacobian": fix_qmse_jacobian}
                     if _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian")
                     else {}
                 )
+                if chosen_supports_v73 and ch_cf_bf is not None:
+                    kw_f["chosen_cand_feat_bf16"] = ch_cf_bf
                 action_logits, q_rank4_logits, regret_logits = chosen_fn(
                     params,
                     cfg,
@@ -2451,12 +2601,14 @@ def forward_model(
                     orig_B=orig_B,
                     **kw_f,
                 )
-            elif chosen_fn is not None:
+            elif use_chosen_kernel and chosen_fn is not None:
                 kw_f = (
                     {"fix_qmse_jacobian": fix_qmse_jacobian}
                     if _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian")
                     else {}
                 )
+                if chosen_supports_v73 and ch_cf_bf is not None:
+                    kw_f["chosen_cand_feat_bf16"] = ch_cf_bf
                 action_logits, q_rank4_logits, regret_logits = chosen_fn(
                     params,
                     cfg,
@@ -2472,18 +2624,27 @@ def forward_model(
                     cfg,
                     _get_enc_b39(),
                     chosen_desc_i8,
+                    chosen_cand_feat_bf16=ch_cf_bf,
                     u4=u4,
                     emit_regret_head=emit_regret_head,
                     fix_qmse_jacobian=fix_qmse_jacobian,
                 )
         elif desc_bk is not None or (desc_i8 is not None and cand_game_id is not None):
             all_k_fn = ops.get("edit_scorer_all_k")
-            if all_k_fn is not None and _fn_accepts_kwarg(all_k_fn, "enc_sb"):
+            all_k_supports_v73 = (all_k_fn is not None) and _fn_accepts_kwarg(
+                all_k_fn, "cand_feat_bf16"
+            )
+            use_all_k_kernel = (all_k_fn is not None) and (
+                (not (has_v73_scorer or cf_bf is not None)) or all_k_supports_v73
+            )
+            if use_all_k_kernel and all_k_fn is not None and _fn_accepts_kwarg(all_k_fn, "enc_sb"):
                 kw_f = (
                     {"fix_qmse_jacobian": fix_qmse_jacobian}
                     if _fn_accepts_kwarg(all_k_fn, "fix_qmse_jacobian")
                     else {}
                 )
+                if all_k_supports_v73 and cf_bf is not None:
+                    kw_f["cand_feat_bf16"] = cf_bf
                 action_logits, q_rank4_logits, regret_logits = all_k_fn(
                     params,
                     cfg,
@@ -2500,12 +2661,16 @@ def forward_model(
                     orig_B=orig_B,
                     **kw_f,
                 )
-            elif all_k_fn is not None and _fn_accepts_kwarg(all_k_fn, "desc_bk"):
+            elif (
+                use_all_k_kernel and all_k_fn is not None and _fn_accepts_kwarg(all_k_fn, "desc_bk")
+            ):
                 kw_f = (
                     {"fix_qmse_jacobian": fix_qmse_jacobian}
                     if _fn_accepts_kwarg(all_k_fn, "fix_qmse_jacobian")
                     else {}
                 )
+                if all_k_supports_v73 and cf_bf is not None:
+                    kw_f["cand_feat_bf16"] = cf_bf
                 action_logits, q_rank4_logits, regret_logits = all_k_fn(
                     params,
                     cfg,
@@ -2528,6 +2693,7 @@ def forward_model(
                     desc_i8,
                     cand_game_id,
                     desc_bk=desc_bk,
+                    cand_feat_bf16=cf_bf,
                     cand_offsets=cand_offsets,
                     legal_counts=legal_counts,
                     return_dense_bk=return_dense_bk,
@@ -2583,6 +2749,7 @@ def forward_model(
         events_u32=events_u32,
         event_lens=event_lens,
         tokens_priv_extra_bf16=tokens_priv_extra_bf16,
+        tokens_ext_bf16=tokens_ext_bf16,
         gru_fp32_matmul=gru_fp32_matmul,
         kernel_ops=kernel_ops,
     )
@@ -2593,12 +2760,20 @@ def forward_model(
     regret_logits = None
     if chosen_desc_i8 is not None:
         chosen_fn = ops.get("edit_scorer_chosen")
-        if chosen_fn is not None:
+        chosen_supports_v73 = (chosen_fn is not None) and _fn_accepts_kwarg(
+            chosen_fn, "chosen_cand_feat_bf16"
+        )
+        use_chosen_kernel = (chosen_fn is not None) and (
+            (not (has_v73_scorer or chosen_cand_feat_bf16 is not None)) or chosen_supports_v73
+        )
+        if use_chosen_kernel and chosen_fn is not None:
             kw_f = (
                 {"fix_qmse_jacobian": fix_qmse_jacobian}
                 if _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian")
                 else {}
             )
+            if chosen_supports_v73 and chosen_cand_feat_bf16 is not None:
+                kw_f["chosen_cand_feat_bf16"] = chosen_cand_feat_bf16
             action_logits, q_rank4_logits, regret_logits = chosen_fn(
                 params,
                 cfg,
@@ -2614,13 +2789,20 @@ def forward_model(
                 cfg,
                 encoded,
                 chosen_desc_i8,
+                chosen_cand_feat_bf16=chosen_cand_feat_bf16,
                 u4=u4,
                 emit_regret_head=emit_regret_head,
                 fix_qmse_jacobian=fix_qmse_jacobian,
             )
     elif desc_bk is not None or (desc_i8 is not None and cand_game_id is not None):
         all_k_fn = ops.get("edit_scorer_all_k")
-        if all_k_fn is not None:
+        all_k_supports_v73 = (all_k_fn is not None) and _fn_accepts_kwarg(
+            all_k_fn, "cand_feat_bf16"
+        )
+        use_all_k_kernel = (all_k_fn is not None) and (
+            (not (has_v73_scorer or cand_feat_bf16 is not None)) or all_k_supports_v73
+        )
+        if use_all_k_kernel and all_k_fn is not None:
             fn_target = getattr(all_k_fn, "func", all_k_fn)
             code_obj = getattr(fn_target, "__code__", None)
             accepts_desc_bk = (code_obj is not None) and ("desc_bk" in code_obj.co_varnames)
@@ -2629,6 +2811,8 @@ def forward_model(
                 if _fn_accepts_kwarg(all_k_fn, "fix_qmse_jacobian")
                 else {}
             )
+            if all_k_supports_v73 and cand_feat_bf16 is not None:
+                kw_f["cand_feat_bf16"] = cand_feat_bf16
             if accepts_desc_bk:
                 action_logits, q_rank4_logits, regret_logits = all_k_fn(
                     params,
@@ -2666,6 +2850,7 @@ def forward_model(
                     desc_i8,
                     cand_game_id,
                     desc_bk=desc_bk,
+                    cand_feat_bf16=cand_feat_bf16,
                     cand_offsets=cand_offsets,
                     legal_counts=legal_counts,
                     return_dense_bk=return_dense_bk,
@@ -2682,6 +2867,7 @@ def forward_model(
                 desc_i8,
                 cand_game_id,
                 desc_bk=desc_bk,
+                cand_feat_bf16=cand_feat_bf16,
                 cand_offsets=cand_offsets,
                 legal_counts=legal_counts,
                 return_dense_bk=return_dense_bk,

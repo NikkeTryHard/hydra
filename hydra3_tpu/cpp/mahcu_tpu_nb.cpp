@@ -139,7 +139,11 @@ nb::dict imag_deal_batch_to_dict(const ImagDealBatch& ib) {
         ib.priv_extra_u16,
         {N, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)}
     );
-    d["events_u32"] = view_nd(ib.events_u32, {N, 72U});
+    if (ib.wire_version >= mahcu::kWireVersionV73) {
+        d["tok_ext_u16"] =
+            view_nd(ib.tok_ext_u16, {N, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+    }
+    d["events_u32"] = view_nd(ib.events_u32, {N, static_cast<std::size_t>(ib.max_events)});
     d["event_lens"] = view_nd(ib.event_lens, {N});
     return d;
 }
@@ -208,11 +212,17 @@ nb::dict eps_2d_pack_to_dict(const Eps2DPack& p2d) {
     return d;
 }
 
-nb::dict flat_part_slices_py(int b_maj, int b_min) {
-    const FlatPartLayout L = compute_flat_part_layout(b_maj, b_min);
+nb::dict flat_part_slices_py(int b_maj, int b_min, int wire_version) {
+    const FlatPartLayout L = compute_flat_part_layout(b_maj, b_min, wire_version);
     nb::dict d;
     d["maj_tok_u16"] = slice_tuple(L.maj_tok_u16);
     d["min_tok_u16"] = slice_tuple(L.min_tok_u16);
+    if (L.wire_version >= mahcu::kWireVersionV73) {
+        d["maj_tok_ext_u16"] = slice_tuple(L.maj_tok_ext_u16);
+        d["min_tok_ext_u16"] = slice_tuple(L.min_tok_ext_u16);
+        d["maj_cand_feat_u16"] = slice_tuple(L.maj_cand_feat_u16);
+        d["min_cand_feat_u16"] = slice_tuple(L.min_cand_feat_u16);
+    }
     d["maj_ev_u32"] = slice_tuple(L.maj_ev_u32);
     d["min_ev_u32"] = slice_tuple(L.min_ev_u32);
     d["maj_desc_bk_i8"] = slice_tuple(L.maj_desc_bk_i8);
@@ -222,8 +232,8 @@ nb::dict flat_part_slices_py(int b_maj, int b_min) {
     return d;
 }
 
-nb::dict flat_part4_slices_py(int b_h, int b_o0, int b_o1, int b_o2) {
-    const FlatPart4Layout L = compute_flat_part4_layout(b_h, b_o0, b_o1, b_o2);
+nb::dict flat_part4_slices_py(int b_h, int b_o0, int b_o1, int b_o2, int wire_version) {
+    const FlatPart4Layout L = compute_flat_part4_layout(b_h, b_o0, b_o1, b_o2, wire_version);
     nb::dict d;
     d["h_tok"] = slice_tuple(L.tok_u16[0]);
     d["h_ev"] = slice_tuple(L.ev_u32[0]);
@@ -237,27 +247,44 @@ nb::dict flat_part4_slices_py(int b_h, int b_o0, int b_o1, int b_o2) {
     d["o2_tok"] = slice_tuple(L.tok_u16[3]);
     d["o2_ev"] = slice_tuple(L.ev_u32[3]);
     d["o2_desc"] = slice_tuple(L.desc_bk_i8[3]);
+    if (L.wire_version >= mahcu::kWireVersionV73) {
+        d["h_tok_ext"] = slice_tuple(L.tok_ext_u16[0]);
+        d["o0_tok_ext"] = slice_tuple(L.tok_ext_u16[1]);
+        d["o1_tok_ext"] = slice_tuple(L.tok_ext_u16[2]);
+        d["o2_tok_ext"] = slice_tuple(L.tok_ext_u16[3]);
+        d["h_cand_feat"] = slice_tuple(L.cand_feat_u16[0]);
+        d["o0_cand_feat"] = slice_tuple(L.cand_feat_u16[1]);
+        d["o1_cand_feat"] = slice_tuple(L.cand_feat_u16[2]);
+        d["o2_cand_feat"] = slice_tuple(L.cand_feat_u16[3]);
+    }
     d["meta"] = slice_tuple(L.meta_i32);
     d["total_u32"] = nb::int_(L.total_words);
     return d;
 }
 
-nb::dict flat_boot_slices_py(int bsz) {
-    const FlatBootLayout L = compute_flat_boot_layout(bsz);
+nb::dict flat_boot_slices_py(int bsz, int wire_version) {
+    const FlatBootLayout L = compute_flat_boot_layout(bsz, wire_version);
     nb::dict d;
     d["tok_pub_u16"] = slice_tuple(L.tok_pub_u16);
     d["priv_extra_u16"] = slice_tuple(L.priv_extra_u16);
+    if (L.wire_version >= mahcu::kWireVersionV73) {
+        d["tok_ext_u16"] = slice_tuple(L.tok_ext_u16);
+    }
     d["ev_u32"] = slice_tuple(L.ev_u32);
     d["meta_i32"] = slice_tuple(L.meta_i32);
     d["total_words"] = nb::make_tuple(nb::int_(0), nb::int_(L.total_words));
     return d;
 }
 
-nb::dict flat_raw_k_slices_py(int k_steps, int bc) {
-    const FlatRawKLayout L = compute_flat_raw_k_layout(k_steps, bc);
+nb::dict flat_raw_k_slices_py(int k_steps, int bc, int wire_version) {
+    const FlatRawKLayout L = compute_flat_raw_k_layout(k_steps, bc, wire_version);
     nb::dict d;
     d["tok_pub_pad128_u16"] = slice_tuple(L.tok_pub_pad128_u16);
     d["priv_extra_u16"] = slice_tuple(L.priv_extra_u16);
+    if (L.wire_version >= mahcu::kWireVersionV73) {
+        d["tok_ext_u16"] = slice_tuple(L.tok_ext_u16);
+        d["cand_feat_u16"] = slice_tuple(L.cand_feat_u16);
+    }
     d["events_u32"] = slice_tuple(L.events_u32);
     d["event_lens"] = slice_tuple(L.event_lens);
     d["desc_bk"] = slice_tuple(L.desc_bk);
@@ -284,7 +311,13 @@ nb::dict get_cohort_views(MahCuTpuPool& pool, int cohort) {
         bf.priv_extra,
         {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)}
     );
-    d["events_u32"] = view_nd(bf.events_u32, {B, 72U});
+    if (bf.wire_version >= mahcu::kWireVersionV73) {
+        d["tok_ext_u16"] =
+            view_nd(bf.tok_ext, {B, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+        d["cand_feat_u16"] =
+            view_nd(bf.cand_feat, {B, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)});
+    }
+    d["events_u32"] = view_nd(bf.events_u32, {B, static_cast<std::size_t>(bf.max_events)});
     d["event_lens"] = view_nd(bf.event_lens, {B});
     d["desc_compact"] = view_nd(bf.desc_compact, {M, 16U});
     d["desc_bk"] = view_nd(bf.desc_bk, {B, 32U, 16U});
@@ -344,13 +377,22 @@ nb::dict get_partition_views(MahCuTpuPool& pool, int cohort) {
     const std::size_t B = static_cast<std::size_t>(bf.batch);
     const std::size_t BM = static_cast<std::size_t>(pt.b_maj);
     const std::size_t BN = static_cast<std::size_t>(pt.b_min);
+    const std::size_t EV = static_cast<std::size_t>(pt.max_events);
     nb::dict d;
     d["maj_tok_u16"] = view_nd(
         pt.maj_tok_u16,
         {BM, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
     );
     d["maj_tok_pad128_u16"] = view_nd(pt.maj_tok_pad128_u16, {BM, 39U, 128U});
-    d["maj_events_u32"] = view_nd(pt.maj_events_u32, {BM, 72U});
+    if (pt.wire_version >= mahcu::kWireVersionV73) {
+        d["maj_tok_ext_u16"] =
+            view_nd(pt.maj_tok_ext_u16, {BM, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+        d["maj_cand_feat_u16"] = view_nd(
+            pt.maj_cand_feat_u16,
+            {BM, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
+        );
+    }
+    d["maj_events_u32"] = view_nd(pt.maj_events_u32, {BM, EV});
     d["maj_event_lens"] = view_nd(pt.maj_event_lens, {BM});
     d["maj_desc_bk"] = view_nd(pt.maj_desc_bk, {BM, 32U, 16U});
     d["maj_legal_counts"] = view_nd(pt.maj_legal_counts, {BM});
@@ -362,7 +404,15 @@ nb::dict get_partition_views(MahCuTpuPool& pool, int cohort) {
         {BN, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
     );
     d["min_tok_pad128_u16"] = view_nd(pt.min_tok_pad128_u16, {BN, 39U, 128U});
-    d["min_events_u32"] = view_nd(pt.min_events_u32, {BN, 72U});
+    if (pt.wire_version >= mahcu::kWireVersionV73) {
+        d["min_tok_ext_u16"] =
+            view_nd(pt.min_tok_ext_u16, {BN, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+        d["min_cand_feat_u16"] = view_nd(
+            pt.min_cand_feat_u16,
+            {BN, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
+        );
+    }
+    d["min_events_u32"] = view_nd(pt.min_events_u32, {BN, EV});
     d["min_event_lens"] = view_nd(pt.min_event_lens, {BN});
     d["min_desc_bk"] = view_nd(pt.min_desc_bk, {BN, 32U, 16U});
     d["min_legal_counts"] = view_nd(pt.min_legal_counts, {BN});
@@ -639,7 +689,18 @@ nb::dict ext_cohort_prep_to_dict(const ExtEvalPool& pool, int cohort_idx) {
     if (coh.n_hero > 0 && coh.b_hero > 0) {
         const auto bh = static_cast<std::size_t>(coh.b_hero);
         d["hero_tok_pad128_u16"] = view_nd(coh.hero_tok_pad128, {bh, 39U, 128U});
-        d["hero_events_u32"] = view_nd(coh.hero_events_u32, {bh, 72U});
+        if (coh.hero_wire_version >= mahcu::kWireVersionV73) {
+            d["hero_tok_ext_u16"] = view_nd(
+                coh.hero_tok_ext,
+                {bh, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)}
+            );
+            d["hero_cand_feat_u16"] = view_nd(
+                coh.hero_cand_feat,
+                {bh, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
+            );
+        }
+        d["hero_events_u32"] =
+            view_nd(coh.hero_events_u32, {bh, static_cast<std::size_t>(coh.hero_max_events)});
         d["hero_event_lens"] = view_nd(coh.hero_event_lens, {bh});
         d["hero_desc_bk"] = view_nd(coh.hero_desc_bk, {bh, 32U, 16U});
         d["hero_legal_counts"] = view_nd(coh.hero_legal_counts, {bh});
@@ -729,7 +790,18 @@ nb::dict ext_cohort_prep_to_dict(const ExtEvalPool& pool, int cohort_idx) {
             d["opp_n_legal"] = view_nd(coh.v71_n_legal, {bo});
         } else {
             d["opp_tok_pad128_u16"] = view_nd(coh.opp_v72_tok_pad128, {bo, 39U, 128U});
-            d["opp_events_u32"] = view_nd(coh.opp_v72_events_u32, {bo, 72U});
+            if (coh.opp_wire_version >= mahcu::kWireVersionV73) {
+                d["opp_tok_ext_u16"] = view_nd(
+                    coh.opp_v72_tok_ext,
+                    {bo, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)}
+                );
+                d["opp_cand_feat_u16"] = view_nd(
+                    coh.opp_v72_cand_feat,
+                    {bo, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
+                );
+            }
+            d["opp_events_u32"] =
+                view_nd(coh.opp_v72_events_u32, {bo, static_cast<std::size_t>(coh.opp_max_events)});
             d["opp_event_lens"] = view_nd(coh.opp_v72_event_lens, {bo});
             d["opp_desc_bk"] = view_nd(coh.opp_v72_desc_bk, {bo, 32U, 16U});
             d["opp_legal_counts"] = view_nd(coh.opp_v72_legal_counts, {bo});
@@ -1186,7 +1258,15 @@ inline nb::dict search_slot_views_to_dict(SearchSlotBank& bk) {
     d["flat_pub_u32"] = view_nd(bk.flat_pub.flat_u32, {bk.flat_pub.layout.total_words});
     d["tok_pub_u16"] = view_nd(bk.tok_pub_u16, {pub_bu, 39U, 128U});
     d["priv_extra_u16"] = view_nd(bk.priv_extra_u16, {bu, 39U, 16U});
-    d["events_u32"] = view_nd(bk.events_u32, {pub_bu, 72U});
+    if (bk.wire_version >= mahcu::kWireVersionV73) {
+        d["tok_ext_u16"] =
+            view_nd(bk.tok_ext_u16, {pub_bu, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+        d["cand_feat_u16"] = view_nd(
+            bk.cand_feat_u16,
+            {pub_bu, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
+        );
+    }
+    d["events_u32"] = view_nd(bk.events_u32, {pub_bu, static_cast<std::size_t>(bk.max_events)});
     d["event_lens"] = view_nd(bk.event_lens, {pub_bu});
     d["desc_bk"] = view_nd(bk.desc_bk, {pub_bu, 32U, 16U});
     d["legal_counts"] = view_nd(bk.legal_counts, {pub_bu});
@@ -1220,6 +1300,11 @@ NB_MODULE(_mahcu_tpu_ext, m) {
     m.attr("MORTAL_PACKED_BIN_WORDS") = nb::int_(hydra3::tpu_ext::kMortalPackedBinWords);
     m.attr("MORTAL_PACKED_CONT_CH") = nb::int_(hydra3::tpu_ext::kMortalPackedContCh);
     m.attr("WIRE_VERSION_V72") = nb::int_(mahcu::kWireVersionV72);
+    m.attr("MAX_EVENTS_V72") = nb::int_(mahcu::kMaxEventsV72);
+    m.attr("WIRE_VERSION_V73") = nb::int_(mahcu::kWireVersionV73);
+    m.attr("MAX_EVENTS_V73") = nb::int_(mahcu::kMaxEventsV73);
+    m.attr("TOK_EXT_COLS_V73") = nb::int_(mahcu::kTokExtColsV73);
+    m.attr("CAND_FEAT_COLS_V73") = nb::int_(mahcu::kCandFeatColsV73);
     m.attr("PUBLIC_WIRE_WIDTH") = nb::int_(hydra3::tpu_host::kTpuTokenWidthV72);
     m.attr("PRIV_EXTRA_COLS") = nb::int_(hydra3::tpu_host::kTpuPrivExtraColsV72);
     m.attr("PRIV_WIRE_WIDTH") = nb::int_(hydra3::tpu_host::kTpuPrivTokenWidthV72);
@@ -1247,6 +1332,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         &flat_part_slices_py,
         nb::arg("b_maj"),
         nb::arg("b_min"),
+        nb::arg("wire_version") = mahcu::kWireVersionV72,
         "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 partition H2D."
     );
     m.def(
@@ -1256,12 +1342,14 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("b_o0"),
         nb::arg("b_o1"),
         nb::arg("b_o2"),
+        nb::arg("wire_version") = mahcu::kWireVersionV72,
         "Compute exact 128-u32-aligned (start_u32, end_u32) slices for 4-bucket flat 1D u32 H2D."
     );
     m.def(
         "flat_boot_slices",
         &flat_boot_slices_py,
         nb::arg("bsz"),
+        nb::arg("wire_version") = mahcu::kWireVersionV72,
         "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 Stage-2 boot "
         "H2D."
     );
@@ -1270,6 +1358,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         &flat_raw_k_slices_py,
         nb::arg("K"),
         nb::arg("Bc"),
+        nb::arg("wire_version") = mahcu::kWireVersionV72,
         "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 K-step "
         "RolloutRawStep H2D."
     );
@@ -1297,7 +1386,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 bool,
                 int,
                 bool,
-                bool>(),
+                bool,
+                int>(),
             nb::arg("tables_dir"),
             nb::arg("batch_per_cohort"),
             nb::arg("num_cohorts") = 2,
@@ -1308,7 +1398,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("privq_factorization_a") = false,
             nb::arg("crn_group") = 1,
             nb::arg("fork_per_seat_draw_queues") = true,
-            nb::arg("enable_aivat_vr2") = false
+            nb::arg("enable_aivat_vr2") = false,
+            nb::arg("wire_version") = mahcu::kWireVersionV72
         )
         .def(
             "reset_cohort",
@@ -1937,19 +2028,23 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         .def_prop_ro("crn_group", &MahCuTpuPool::crn_group)
         .def_prop_ro("fork_per_seat_draw_queues", &MahCuTpuPool::fork_per_seat_draw_queues)
         .def_prop_ro("enable_aivat_vr2", &MahCuTpuPool::enable_aivat_vr2)
+        .def_prop_ro("wire_version", &MahCuTpuPool::wire_version)
+        .def_prop_ro("max_events", &MahCuTpuPool::max_events)
         .def_prop_ro("fork_snap_count", &MahCuTpuPool::fork_snap_count)
         .def_prop_ro("imag_deal_snap_count", &MahCuTpuPool::imag_deal_snap_count);
 
     nb::class_<ExtEvalPool>(m, "ExtEvalPool")
         .def(
-            nb::init<const std::string&, int, int, int, const std::string&, bool, bool>(),
+            nb::init<const std::string&, int, int, int, const std::string&, bool, bool, int, int>(),
             nb::arg("tables_dir"),
             nb::arg("batch_per_cohort"),
             nb::arg("num_cohorts") = 2,
             nb::arg("num_threads") = 0,
             nb::arg("opp_type") = "mortal0308",
             nb::arg("packed_mortal") = false,
-            nb::arg("epsilon_rel_attr") = false
+            nb::arg("epsilon_rel_attr") = false,
+            nb::arg("hero_wire_version") = mahcu::kWireVersionV72,
+            nb::arg("opp_wire_version") = mahcu::kWireVersionV72
         )
         .def(
             "reset_ext_eval",
@@ -1961,9 +2056,15 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                bool use_aivat,
                const std::string& opp_type,
                const nb::object& packed_mortal,
-               const nb::object& epsilon_rel_attr) {
+               const nb::object& epsilon_rel_attr,
+               const nb::object& hero_wire_version,
+               const nb::object& opp_wire_version) {
                 const int pm_mode = parse_optional_tri_bool(packed_mortal, "packed_mortal");
                 const int era_mode = parse_optional_tri_bool(epsilon_rel_attr, "epsilon_rel_attr");
+                const int hwv_ov =
+                    hero_wire_version.is_none() ? -1 : nb::cast<int>(hero_wire_version);
+                const int owv_ov =
+                    opp_wire_version.is_none() ? -1 : nb::cast<int>(opp_wire_version);
                 nb::gil_scoped_release release;
                 self.reset_ext_eval(
                     seed,
@@ -1973,7 +2074,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     use_aivat,
                     opp_type,
                     pm_mode,
-                    era_mode
+                    era_mode,
+                    hwv_ov,
+                    owv_ov
                 );
             },
             nb::arg("seed"),
@@ -1983,7 +2086,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("use_aivat") = true,
             nb::arg("opp_type") = "mortal0308",
             nb::arg("packed_mortal") = nb::none(),
-            nb::arg("epsilon_rel_attr") = nb::none()
+            nb::arg("epsilon_rel_attr") = nb::none(),
+            nb::arg("hero_wire_version") = nb::none(),
+            nb::arg("opp_wire_version") = nb::none()
         )
         .def(
             "prepare_cohort_initial",
@@ -2339,6 +2444,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         .def_prop_ro("batch_per_cohort", &ExtEvalPool::batch_per_cohort)
         .def_prop_ro("num_cohorts", &ExtEvalPool::num_cohorts)
         .def_prop_ro("num_threads", &ExtEvalPool::num_threads)
+        .def_prop_ro("hero_wire_version", &ExtEvalPool::hero_wire_version)
+        .def_prop_ro("opp_wire_version", &ExtEvalPool::opp_wire_version)
         .def_prop_ro("opp_type", &ExtEvalPool::opp_type)
         .def_prop_rw(
             "enable_agari_guard",
@@ -2609,10 +2716,24 @@ NB_MODULE(_mahcu_tpu_ext, m) {
 
     nb::class_<BeliefSearchPool>(m, "BeliefSearchPool")
         .def(
-            nb::init<const std::string&, int, int>(),
+            "__init__",
+            [](BeliefSearchPool* self,
+               const std::string& tables_dir,
+               int batch_size,
+               int num_threads,
+               int wire_version) {
+                new (self) BeliefSearchPool(
+                    tables_dir,
+                    batch_size,
+                    num_threads,
+                    mahcu::RuleConfig::tenhou_houou(),
+                    wire_version
+                );
+            },
             nb::arg("tables_dir"),
             nb::arg("batch_size") = 512,
-            nb::arg("num_threads") = 0
+            nb::arg("num_threads") = 0,
+            nb::arg("wire_version") = mahcu::kWireVersionV72
         )
         .def("load_vgrp", &BeliefSearchPool::load_vgrp, nb::arg("path"))
         .def("set_vgrp", &BeliefSearchPool::set_vgrp, nb::arg("vgrp"))
@@ -3067,7 +3188,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("lane")
         )
         .def_prop_ro("batch_size", &BeliefSearchPool::batch_size)
-        .def_prop_ro("num_threads", &BeliefSearchPool::num_threads);
+        .def_prop_ro("num_threads", &BeliefSearchPool::num_threads)
+        .def_prop_ro("wire_version", &BeliefSearchPool::wire_version)
+        .def_prop_ro("max_events", &BeliefSearchPool::max_events);
 
     m.def(
         "sample_conserved_worlds_b1_b2",
