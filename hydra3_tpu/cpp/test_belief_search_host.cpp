@@ -2924,6 +2924,173 @@ bool test_compute_world_physics_batch(const std::string& tables_dir) {
         return false;
     }
 
+    // P1-2 (Houtei): open yakuless tenpai (World 2 Opp 2) gains Ron yaku on is_haitei OR empty
+    // live wall -> has_ron_yaku == 1 and legal_ron_34 == can_win_34.
+    const u8* w2_ptr = w_syn.data() + 2U * 148U;
+    for (int mode = 0; mode < 2; ++mode) {
+        State syn_houtei = syn;
+        if (mode == 0) {
+            syn_houtei.round.is_haitei = true;
+        } else {
+            syn_houtei.round.is_haitei = false;
+            syn_houtei.round.next_deck_ix = syn_houtei.round.last_deck_ix - 1;
+        }
+        const WorldPhysicsBatchResult ht_res =
+            compute_world_physics_batch(sp, &syn_houtei, 1, w2_ptr, 1, nullptr, rules);
+        const UnpackedWorldPhys pht2 = unpack_world_phys(ht_res.phys_u32.ptr + 8U);
+        if (pht2.can_win_34 != (1ULL << 2U) || pht2.legal_ron_34 != pht2.can_win_34 ||
+            !pht2.is_tenpai || pht2.is_furiten || !pht2.has_ron_yaku || pht2.is_riichi ||
+            pht2.shanten != 0 || pht2.w3 != 0U) {
+            std::fprintf(
+                stderr,
+                "FAIL[14]: Houtei mode=%d Opp2 mismatch cw=%llx lr=%llx yk=%d rii=%d\n",
+                mode,
+                static_cast<unsigned long long>(pht2.can_win_34),
+                static_cast<unsigned long long>(pht2.legal_ron_34),
+                pht2.has_ron_yaku ? 1 : 0,
+                pht2.is_riichi ? 1 : 0
+            );
+            return false;
+        }
+    }
+
+    // P1-2 (riichi_declared claim turn) + encode_priv_extra_from_world_fast parity guard:
+    // Opp 0 (seat 1, South, East round) holds closed nomi-riichi kanchan 2s (face 19):
+    // 123m (0,1,2) + 456p (12,13,14) + 13s (18,20) + 789s (24,25,26) + West x2 (29,29).
+    std::vector<u8> w_rdecl(148U, 0U);
+    for (int t : {0, 1, 2, 12, 13, 14, 18, 20, 24, 25, 26, 29, 29}) {
+        ++w_rdecl[static_cast<std::size_t>(t)];
+    }
+    for (int t : {2, 3, 5, 6, 7, 10, 11, 12, 24, 25, 26, 28, 28}) {
+        ++w_rdecl[37U + static_cast<std::size_t>(t)];
+    }
+    for (int t : {0, 1, 9, 10, 11, 24, 25, 26, 28, 28}) {
+        ++w_rdecl[74U + static_cast<std::size_t>(t)];
+    }
+    w_rdecl[111U + 19U] = 2U;
+    const WorldPhysicsBatchResult nomi_base_res =
+        compute_world_physics_batch(sp, &syn, 1, w_rdecl.data(), 1, nullptr, rules);
+    const UnpackedWorldPhys p_nomi_base = unpack_world_phys(nomi_base_res.phys_u32.ptr + 0U);
+    if (p_nomi_base.can_win_34 != (1ULL << 19U) || p_nomi_base.legal_ron_34 != 0ULL ||
+        !p_nomi_base.is_tenpai || p_nomi_base.has_ron_yaku || p_nomi_base.is_riichi) {
+        std::fprintf(
+            stderr,
+            "FAIL[14]: nomi-riichi baseline unexpected yaku cw=%llx lr=%llx yk=%d rii=%d\n",
+            static_cast<unsigned long long>(p_nomi_base.can_win_34),
+            static_cast<unsigned long long>(p_nomi_base.legal_ron_34),
+            p_nomi_base.has_ron_yaku ? 1 : 0,
+            p_nomi_base.is_riichi ? 1 : 0
+        );
+        return false;
+    }
+    State syn_rdecl = syn;
+    syn_rdecl.players.riichi[1] = false;
+    syn_rdecl.players.riichi_declared[1] = true;
+    const WorldPhysicsBatchResult rdecl_res =
+        compute_world_physics_batch(sp, &syn_rdecl, 1, w_rdecl.data(), 1, nullptr, rules);
+    const UnpackedWorldPhys p_rdecl = unpack_world_phys(rdecl_res.phys_u32.ptr + 0U);
+    if (p_rdecl.can_win_34 != (1ULL << 19U) || p_rdecl.legal_ron_34 != p_rdecl.can_win_34 ||
+        !p_rdecl.is_tenpai || p_rdecl.is_furiten || !p_rdecl.has_ron_yaku || !p_rdecl.is_riichi ||
+        p_rdecl.wait_live != 2 || p_rdecl.w3 != 0U) {
+        std::fprintf(
+            stderr,
+            "FAIL[14]: riichi_declared Opp0 mismatch cw=%llx lr=%llx yk=%d rii=%d wl=%d\n",
+            static_cast<unsigned long long>(p_rdecl.can_win_34),
+            static_cast<unsigned long long>(p_rdecl.legal_ron_34),
+            p_rdecl.has_ron_yaku ? 1 : 0,
+            p_rdecl.is_riichi ? 1 : 0,
+            p_rdecl.wait_live
+        );
+        return false;
+    }
+    // Critical parity guard: encode_priv_extra_from_world_fast must keep opp_riichi[0]==false
+    // and match encode_priv_extra_v72 bit-for-bit on a riichi_declared state.
+    belief_detail::FastPrivExtraRootCtx rdecl_ctx{};
+    belief_detail::build_fast_priv_extra_root_ctx(syn_rdecl, rules, rdecl_ctx);
+    if (rdecl_ctx.opp_riichi[0] || !rdecl_ctx.opp_riichi_eff[0]) {
+        std::fprintf(stderr, "FAIL[14]: FastPrivExtraRootCtx opp_riichi parity guard violated\n");
+        return false;
+    }
+    u16 priv_fast[kTpuTokenCountV72 * kTpuPrivExtraColsV72] = {};
+    u16 priv_ref[kTpuTokenCountV72 * kTpuPrivExtraColsV72] = {};
+    belief_detail::encode_priv_extra_from_world_fast(
+        sp.tables(),
+        rules,
+        syn_rdecl,
+        rdecl_ctx,
+        w_rdecl.data(),
+        priv_fast
+    );
+    State st_rdecl_ref = syn_rdecl;
+    inject_world_into_state_cpu(
+        sp.tables(),
+        rules,
+        st_rdecl_ref,
+        0,
+        w_rdecl.data(),
+        0x12345678ULL,
+        false
+    );
+    encode_priv_extra_v72(
+        sp.tables(),
+        st_rdecl_ref,
+        priv_ref,
+        nullptr,
+        nullptr,
+        nullptr,
+        &rules,
+        true
+    );
+    if (std::memcmp(priv_fast, priv_ref, sizeof(priv_fast)) != 0) {
+        std::fprintf(
+            stderr,
+            "FAIL[14]: encode_priv_extra_from_world_fast drifted from encode_priv_extra_v72 on "
+            "riichi_declared\n"
+        );
+        return false;
+    }
+
+    // P2-1: Out-of-range invalid tile counts (src[0]=200, red overflow) with world_valid=nullptr
+    // must be safely clamped to [0, 4] with zero pow5 table OOB, crash, or UB.
+    std::vector<u8> w_oob(148U, 0U);
+    w_oob[0] = 200U;
+    w_oob[37U + 4U] = 4U;
+    w_oob[37U + 34U] = 200U;
+    w_oob[74U + 27U] = 255U;
+    const WorldPhysicsBatchResult oob_res =
+        compute_world_physics_batch(sp, &syn, 1, w_oob.data(), 1, nullptr, rules);
+    if (oob_res.G != 1 || oob_res.K != 1 || oob_res.phys_u32.count != 12U) {
+        std::fprintf(stderr, "FAIL[14]: OOB clamp result shape mismatch\n");
+        return false;
+    }
+    for (int o = 0; o < 3; ++o) {
+        const UnpackedWorldPhys po =
+            unpack_world_phys(oob_res.phys_u32.ptr + static_cast<std::size_t>(o) * 4U);
+        if (po.w3 != 0U || po.can_win_34 != 0ULL || po.is_tenpai || po.shanten < 0 ||
+            po.shanten > 8 || po.wait_live != 0 || po.dora_plus_red < 0 || po.dora_plus_red > 16) {
+            std::fprintf(
+                stderr,
+                "FAIL[14]: OOB clamp o=%d invariant violation cw=%llx sh=%d wl=%d dr=%d w3=%u\n",
+                o,
+                static_cast<unsigned long long>(po.can_win_34),
+                po.shanten,
+                po.wait_live,
+                po.dora_plus_red,
+                po.w3
+            );
+            return false;
+        }
+    }
+    const UnpackedWorldPhys p_oob1 = unpack_world_phys(oob_res.phys_u32.ptr + 4U);
+    if (p_oob1.dora_plus_red != 1) {
+        std::fprintf(
+            stderr,
+            "FAIL[14]: OOB clamp Opp1 red-5 count expected 1 got %d\n",
+            p_oob1.dora_plus_red
+        );
+        return false;
+    }
+
     // Real sampled worlds from sample_conserved_worlds_b1_b2_batch (G=12 >= 8 parallel path, K=16).
     MahCuTpuPool pool(tables_dir, 32, 1, 4, 20261220ULL, 0, 16, true);
     pool.reset_cohort(0, false, true);
@@ -3037,7 +3204,7 @@ bool test_compute_world_physics_batch(const std::string& tables_dir) {
                     8
                 );
                 const bool exp_ten = (exp_cw != 0ULL);
-                const bool exp_rii = (root.players.riichi[op] != 0);
+                const bool exp_rii = root.players.riichi[op] || root.players.riichi_declared[op];
                 if (p.can_win_34 != exp_cw || p.shanten != exp_sh || p.is_tenpai != exp_ten ||
                     p.is_riichi != exp_rii || ((p.legal_ron_34 & ~p.can_win_34) != 0ULL)) {
                     std::fprintf(
@@ -3127,7 +3294,8 @@ bool test_compute_world_physics_batch(const std::string& tables_dir) {
 
     std::printf(
         "[TEST 14] compute_world_physics_batch (synthetic Hatsu/Chun + furiten + kata-agari + "
-        "yakuless + invalid + %d real sampled worlds / %d tenpai) OK\n",
+        "yakuless + Houtei + riichi_declared + OOB clamp + invalid + %d real sampled worlds / "
+        "%d tenpai) OK\n",
         checked_valid,
         checked_tenpai
     );

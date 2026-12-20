@@ -209,6 +209,101 @@ def test_opd_shard_buffer_lifecycle() -> None:
         assert abs(float(tel_r["mean_passes"]) - (18.0 / 24.0)) < 1.0e-6
 
 
+def test_opd_shard_buffer_max_ov_passes_and_state_compat() -> None:
+    """Verify per-stratum `max_ov_passes` cap, fallback, retirement, telemetry, and state compat."""
+    with tempfile.TemporaryDirectory(prefix="hydra3_opd_ovcap_") as td:
+        sdir = Path(td)
+        # 4% override stratum (4 overrides, 96 non-overrides) that would otherwise get 20x+ passes.
+        _write_mock_opd_shard(sdir, 0, n_rows=100, n_override=4, seed=201)
+        buf = OpdShardBuffer(sdir, max_passes=5.5, max_ov_passes=4.0, override_frac=0.50, seed=31)
+        assert abs(float(buf.telemetry()["opd_buf_mean_ov_passes"]) - 0.0) < 1.0e-6
+
+        # First 4 batches (target 8 ov + 8 non) draw all 4 overrides + 8 non-overrides each.
+        for step_i in range(1, 5):
+            b = buf.sample_batch(16)
+            assert b is not None
+            vm = b["valid_row_mask"]
+            assert int(np.sum(vm)) == 12
+            assert int(np.sum(b["override_mask"][vm])) == 4
+            assert int(np.sum(~b["override_mask"][vm])) == 8
+            tel = buf.telemetry()
+            assert abs(float(tel["opd_buf_mean_ov_passes"]) - float(step_i)) < 1.0e-6
+            assert tel["active_shards"] == 1
+
+        # Once ov_passes >= 4.0 while overall passes < 5.5, stop drawing overrides and fall back
+        # to non-override rows without incrementing ov_passes any further.
+        for _ in range(2):
+            b_fb = buf.sample_batch(16)
+            assert b_fb is not None
+            vm_fb = b_fb["valid_row_mask"]
+            assert int(np.sum(vm_fb)) == 16
+            assert int(np.sum(b_fb["override_mask"][vm_fb])) == 0
+            assert int(np.sum(~b_fb["override_mask"][vm_fb])) == 16
+            tel_fb = buf.telemetry()
+            assert abs(float(tel_fb["opd_buf_mean_ov_passes"]) - 4.0) < 1.0e-6
+            assert tel_fb["active_shards"] == 1
+
+        # State export/restore round-trip preserves ov_samples_drawn & non_samples_drawn.
+        st = buf.export_state()
+        assert st["samples_drawn"]["shard_0000.npz"] == 80
+        assert st["ov_samples_drawn"]["shard_0000.npz"] == 16
+        assert st["non_samples_drawn"]["shard_0000.npz"] == 64
+
+        buf_rt = OpdShardBuffer(
+            sdir, max_passes=5.5, max_ov_passes=4.0, override_frac=0.50, seed=32
+        )
+        buf_rt.restore_state(st)
+        tel_rt = buf_rt.telemetry()
+        assert abs(float(tel_rt["mean_passes"]) - 0.80) < 1.0e-6
+        assert abs(float(tel_rt["opd_buf_mean_ov_passes"]) - 4.0) < 1.0e-6
+        b_rt = buf_rt.sample_batch(16)
+        assert b_rt is not None
+        vm_rt = b_rt["valid_row_mask"]
+        assert int(np.sum(vm_rt)) == 16
+        assert int(np.sum(b_rt["override_mask"][vm_rt])) == 0
+        assert abs(float(buf_rt.telemetry()["opd_buf_mean_ov_passes"]) - 4.0) < 1.0e-6
+
+        # Backward-compat restore of legacy state lacking ov_samples_drawn / non_samples_drawn.
+        legacy_state = {"retired_names": [], "samples_drawn": {"shard_0000.npz": 50}}
+        buf_leg = OpdShardBuffer(
+            sdir, max_passes=5.5, max_ov_passes=4.0, override_frac=0.50, seed=33
+        )
+        buf_leg.restore_state(legacy_state)
+        tel_leg = buf_leg.telemetry()
+        assert abs(float(tel_leg["mean_passes"]) - 0.50) < 1.0e-6
+        assert abs(float(tel_leg["opd_buf_mean_ov_passes"]) - 0.0) < 1.0e-6
+        b_leg = buf_leg.sample_batch(16)
+        assert b_leg is not None
+        assert int(np.sum(b_leg["override_mask"][b_leg["valid_row_mask"]])) == 4
+        assert abs(float(buf_leg.telemetry()["opd_buf_mean_ov_passes"]) - 1.0) < 1.0e-6
+
+        # max_ov_passes <= 0.0 disables the per-stratum cap.
+        buf_uncapped = OpdShardBuffer(
+            sdir, max_passes=5.5, max_ov_passes=0.0, override_frac=0.50, seed=34
+        )
+        for _ in range(6):
+            b_u = buf_uncapped.sample_batch(16)
+            assert b_u is not None
+            assert int(np.sum(b_u["override_mask"][b_u["valid_row_mask"]])) == 4
+        assert abs(float(buf_uncapped.telemetry()["opd_buf_mean_ov_passes"]) - 6.0) < 1.0e-6
+
+    # All-override shard (len(non_idx) == 0) retires immediately once ov_passes >= max_ov_passes.
+    with tempfile.TemporaryDirectory(prefix="hydra3_opd_ovonly_") as td_ov:
+        sdir_ov = Path(td_ov)
+        _write_mock_opd_shard(sdir_ov, 0, n_rows=8, n_override=8, seed=202)
+        buf_ov = OpdShardBuffer(
+            sdir_ov, max_passes=10.0, max_ov_passes=4.0, override_frac=0.50, seed=35
+        )
+        for _ in range(8):
+            b_ov = buf_ov.sample_batch(8)
+            assert b_ov is not None
+            assert int(np.sum(b_ov["override_mask"][b_ov["valid_row_mask"]])) == 4
+        tel_done = buf_ov.telemetry()
+        assert tel_done["active_shards"] == 0
+        assert tel_done["retired_shards"] == 1
+        assert buf_ov.sample_batch(8) is None
+
+
 def test_algo_bug1_style4_unification_and_metadata() -> None:
     """Verify unified 1-player Hero style4 extraction, legacy sanitation, and actor ckpt stamping."""
     tmod = _load_script_module("train_tpu_v72_bug1", _TPU_PKG_ROOT / "scripts" / "train_tpu_v72.py")
@@ -786,6 +881,7 @@ def test_cli_flags_and_tiny_trainer_s2_s3_end_to_end() -> None:
 def main() -> None:
     tests = [
         test_opd_shard_buffer_lifecycle,
+        test_opd_shard_buffer_max_ov_passes_and_state_compat,
         test_algo_bug1_style4_unification_and_metadata,
         test_algo_bug3_prism_unif_bypass_yaku_gate_and_k3,
         test_algo_bug4_hero_dealin_and_alerts,

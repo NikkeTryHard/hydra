@@ -174,9 +174,12 @@ def _infonce_systematic_resample_np(
 
         s_v = sc_in[g, valid_idx].astype(np.float64)
         p_v, ess_r = _softmax_and_ess_f64(s_v, t_base)
-        if min_ess_f > 0.0 and n_v > k_o and ess_r < min_ess_f:
+        if min_ess_f > 0.0 and n_v > 1 and ess_r < min_ess_f:
             lo = t_base
             hi = max(t_base * 64.0, 64.0)
+            while hi < 1.0e4 and _softmax_and_ess_f64(s_v, hi)[1] < min_ess_f:
+                lo = hi
+                hi = min(hi * 2.0, 1.0e4)
             for _ in range(10):
                 mid = 0.5 * (lo + hi)
                 _, ess_mid = _softmax_and_ess_f64(s_v, mid)
@@ -891,12 +894,13 @@ def _stage0_flags_and_hard_mask_np(
         is_south_or_west = (
             (match_cols[:, 7] > 0.5) | (match_cols[:, 8] > 0.5) | (match_cols[:, 13] > 0.5)
         )
-        is_s34_raw = (
-            is_oorasu
-            | (match_cols[:, 8] > 0.5)
-            | (is_south_or_west & ((match_cols[:, 9] > 0.5) | (match_cols[:, 10] > 0.5)))
+        is_oorasu_round = (
+            is_oorasu | (match_cols[:, 8] > 0.5) | (is_south_or_west & (match_cols[:, 10] > 0.5))
         )
-        is_south34_oorasu = is_s34_raw & tact_gate
+        is_south3_raw = is_south_or_west & (match_cols[:, 9] > 0.5)
+        # Exempt Oorasu (round >= 7 / South-4+ / West) from close_margin under
+        # tactical_contest_gate so confident 0-ply placement traps & Sashikomi shortlists run.
+        is_south34_oorasu = (is_oorasu_round & not_slam_dunk) | (is_south3_raw & tact_gate)
         lw_norm = match_cols[:, 11]
         lw_est = np.rint(lw_norm * np.float32(70.0)).astype(np.int32)
         is_exact_haitei = is_haitei_end | ((match_cols[:, 12] > 0.5) & (lw_est == 0))
@@ -1036,15 +1040,23 @@ def _extract_hero_rank_np(tok_pub_128: np.ndarray) -> np.ndarray:
 
 
 def _compute_ess_bayes_weights_np(
-    log_lik_delta: np.ndarray, world_valid: np.ndarray, target_ess_ratio: float = 0.45
+    log_lik_delta: np.ndarray,
+    world_valid: np.ndarray,
+    target_ess_ratio: float = 0.45,
+    *,
+    bypass_ess_temper: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Pure-NumPy 12-step bisection Kish-ESS Bayes weights (bit-exact with search_opd_tpu)."""
+    """Pure-NumPy 12-step bisection Kish-ESS Bayes weights (bit-exact with search_opd_tpu).
+
+    When `bypass_ess_temper=True` (or `target_ess_ratio <= 0.0`), normalizes `log_lik_delta`
+    directly at `beta = 1.0` over valid worlds without power-law ESS re-tempering (preserving
+    exact Horvitz-Thompson weights `w_j = p_j / pi_j` from Unique-PPS InfoNCE).
+    """
     ll = np.asarray(log_lik_delta, dtype=np.float32)
     valid = (np.asarray(world_valid) > 0) & np.isfinite(ll)
     n_valid = np.sum(valid.astype(np.float32), axis=-1)
     valid_frac = (n_valid / max(float(ll.shape[-1]), 1.0)).astype(np.float32)
     has_valid = n_valid > 0.0
-    floor_r = np.float32(min(max(float(target_ess_ratio), 1.0e-4), 1.0))
 
     lmax = np.max(np.where(valid, ll, np.float32(-1.0e30)), axis=-1, keepdims=True)
     delta = np.where(valid, ll - lmax, np.float32(0.0))
@@ -1059,15 +1071,19 @@ def _compute_ess_bayes_weights_np(
         return np.where(has_valid, ess / np.maximum(n_valid, 1.0), np.float32(0.0)), ex, se
 
     ones_g = np.ones_like(n_valid, dtype=np.float32)
-    ess_1, _, _ = _eval_ess(ones_g[..., None])
-    lo, hi = np.zeros_like(n_valid, dtype=np.float32), ones_g
-    for _ in range(12):
-        mid = np.float32(0.5) * (lo + hi)
-        ok = _eval_ess(mid[..., None])[0] >= floor_r
-        lo, hi = np.where(ok, mid, lo), np.where(ok, hi, mid)
+    ess_1, e_1, se_1 = _eval_ess(ones_g[..., None])
+    if bool(bypass_ess_temper) or float(target_ess_ratio) <= 0.0:
+        ess_ratio, e_star, se_star = ess_1, e_1, se_1
+    else:
+        floor_r = np.float32(min(max(float(target_ess_ratio), 1.0e-4), 1.0))
+        lo, hi = np.zeros_like(n_valid, dtype=np.float32), ones_g
+        for _ in range(12):
+            mid = np.float32(0.5) * (lo + hi)
+            ok = _eval_ess(mid[..., None])[0] >= floor_r
+            lo, hi = np.where(ok, mid, lo), np.where(ok, hi, mid)
 
-    beta_star = np.where(has_valid, np.where(ess_1 >= floor_r, ones_g, lo), np.float32(0.0))
-    ess_ratio, e_star, se_star = _eval_ess(beta_star[..., None])
+        beta_star = np.where(has_valid, np.where(ess_1 >= floor_r, ones_g, lo), np.float32(0.0))
+        ess_ratio, e_star, se_star = _eval_ess(beta_star[..., None])
     w_norm = np.where(
         valid & has_valid[..., None],
         e_star / np.maximum(se_star[..., None], np.float32(1.0e-30)),
@@ -1963,6 +1979,18 @@ def _run_stage2_post_np(
             cand_is_sash = sash_arr[rows_g, best_god] if sash_arr.ndim == 2 else sash_arr
         else:
             cand_is_sash = np.zeros((g_sz,), dtype=np.bool_)
+        if float(sparta_z_min) > 0.0 or float(sparta_risky_di_z_min) > 0.0:
+            mu_ov, se_ov, _ = _pair_mu_se_np(best_god, prior_best)
+            z_ov_raw = np.clip(
+                mu_ov / np.maximum(se_ov, np.float32(1.0e-4)),
+                np.float32(-50.0),
+                np.float32(50.0),
+            )
+            z_ov = np.where(
+                has_worlds & (lc >= 2) & (n_ess > np.float32(1.0)), z_ov_raw, np.float32(0.0)
+            ).astype(np.float32)
+        else:
+            z_ov = z_crn
         if dealin_probs_bk is not None:
             di_bk_f = np.asarray(dealin_probs_bk, dtype=np.float32)
             di_cand = di_bk_f[rows_g, best_god]
@@ -1985,7 +2013,7 @@ def _run_stage2_post_np(
             )
             ok_di_ev = dq_gain_cand >= risky_dq_thr
             if float(sparta_risky_di_z_min) > 0.0:
-                ok_di_ev = ok_di_ev & (z_crn >= np.float32(sparta_risky_di_z_min))
+                ok_di_ev = ok_di_ev & (z_ov >= np.float32(sparta_risky_di_z_min))
             ok_di = (~risky_disc) | ok_di_ev
         else:
             strong_di_drop = np.zeros((g_sz,), dtype=np.bool_)
@@ -2001,7 +2029,7 @@ def _run_stage2_post_np(
             (pi_cand >= np.float32(guard_kan_min_pi)) & (dq_gain_cand >= np.float32(2.0) * dq_thr)
         )
         ok_z = (
-            (z_crn >= np.float32(sparta_z_min)) | strong_di_drop
+            (z_ov >= np.float32(sparta_z_min)) | strong_di_drop
             if float(sparta_z_min) > 0.0
             else np.ones((g_sz,), dtype=np.bool_)
         )
@@ -2156,6 +2184,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
         jax.jit,
         static_argnames=(
             "target_ess_ratio",
+            "bypass_ess_temper",
             "tau",
             "oorasu_tau",
             "margin_delta",
@@ -2200,6 +2229,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
         is_tactical_high_w: jax.Array | None = None,
         *,
         target_ess_ratio: float,
+        bypass_ess_temper: bool = False,
         tau: float,
         oorasu_tau: float,
         margin_delta: float,
@@ -2245,6 +2275,7 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             log_lik_delta.astype(jnp.float32),
             world_valid,
             target_ess_ratio,
+            bypass_ess_temper=bypass_ess_temper,
         )
         q_bar_0 = jnp.einsum("gk,gka->ga", w_norm, q_priv_f)
         tau_w = jnp.where(oo_w, jnp.float32(oorasu_tau), jnp.float32(tau))
@@ -3577,6 +3608,9 @@ class DesignCSearchCoordinator:
 
         has_bnet_sp_all = getattr(search_pool, "bnet_sample_fn", None) is not None
         has_infonce_sp_all = getattr(search_pool, "infonce_score_fn", None) is not None
+        use_unique_pps_sp = bool(
+            getattr(search_pool, "infonce_unique_pps", self.cfg.infonce_unique_pps)
+        )
         if skip_s1:
             # PathB-P0-2: Completely bypass Stage-1 PrivQ and tier1_resolved filtering.
             # Sample Stage-2 worlds directly with encode_priv_extra=False and escalate all hard turns.
@@ -3662,6 +3696,7 @@ class DesignCSearchCoordinator:
                         None if b2d_np is None else np.ascontiguousarray(b2d_np[w_ids_sub])
                     ),
                 )
+                use_ht_sk = use_unique_pps_sp and ("infonce_ess_frac" in ws_sk)
                 if "infonce_ess_frac" in ws_sk:
                     self.telemetry.record_infonce(np.asarray(ws_sk["infonce_ess_frac"])[:nr_sub])
                 wv_sk_all = (np.asarray(ws_sk["world_valid"])[:nr_sub] > 0).astype(np.uint8)
@@ -3672,7 +3707,10 @@ class DesignCSearchCoordinator:
                     ws_sk["log_lik_delta"][:nr_sub, :k2_w], dtype=np.float32
                 )
                 wn_sk, ess_sk, vf_sk = _compute_ess_bayes_weights_np(
-                    ll_sk_k2, wv_sk_k2, float(self.cfg.target_ess_ratio)
+                    ll_sk_k2,
+                    wv_sk_k2,
+                    float(self.cfg.target_ess_ratio),
+                    bypass_ess_temper=use_ht_sk,
                 )
                 ess_hard[h_sub] = ess_sk
                 di_raw_sk = ws_sk.get("deal_in_prob") if compute_dealin_fn is None else None
@@ -3932,6 +3970,7 @@ class DesignCSearchCoordinator:
                 wv_post = jnp.repeat(wv_w_d, 2, axis=1)
             else:
                 q_priv_post, ll_post, wv_post = q_priv_w, ll_w_d, wv_w_d
+            use_ht_s1 = use_unique_pps_sp and ("infonce_ess_frac" in ws_i)
             host_s1_dev, dev_s1_state = stage1_post_jit(
                 q_priv_post,
                 ll_post,
@@ -3946,6 +3985,7 @@ class DesignCSearchCoordinator:
                 oo_w_d,
                 tact_w_d,
                 target_ess_ratio=float(self.cfg.target_ess_ratio),
+                bypass_ess_temper=use_ht_s1,
                 tau=float(self.cfg.tau),
                 oorasu_tau=oo_tau,
                 margin_delta=float(self.cfg.margin_delta),
@@ -4137,18 +4177,44 @@ class DesignCSearchCoordinator:
         # Pass 1c: Sample worlds directly for lw == 0 analytical roots (skip Stage-1 PrivQ).
         n_lw0_worlds = 0
         if n_lw0 > 0:
-            has_bnet_sp = getattr(search_pool, "bnet_sample_fn", None) is not None
+            has_bnet_sp = has_bnet_sp_all
+            has_infonce_sp = has_infonce_sp_all
+            has_enc_belief_sp = has_bnet_sp or has_infonce_sp
             lw0_g_all = hard_ids[lw0_h_ids]
-            if has_bnet_sp:
-                for lw_off in range(0, n_lw0, g_wave):
-                    h_sub_lw = lw0_h_ids[lw_off : lw_off + g_wave]
+            k_rec_lw = k2_w if oracle_s1_k1 else k1_w
+            if has_enc_belief_sp:
+                chunk_sz_lw = g_wave if has_bnet_sp else _INFONCE_G_BUCKETS[-1]
+                k_sample_lw = k1_w if has_bnet_sp else k2_w
+                def_count_lw = (
+                    def_count
+                    if has_bnet_sp
+                    else (
+                        0
+                        if self.cfg.oracle_belief
+                        else _resolve_defensive_count(
+                            k2_w, float(self.cfg.opd_defensive_anchor_frac)
+                        )
+                    )
+                )
+                for lw_off in range(0, n_lw0, chunk_sz_lw):
+                    h_sub_lw = lw0_h_ids[lw_off : lw_off + chunk_sz_lw]
                     g_sub_lw = hard_ids[h_sub_lw]
                     nr_lw = int(g_sub_lw.size)
-                    w_ids_lw = (
-                        np.concatenate([g_sub_lw, np.repeat(g_sub_lw[-1:], g_wave - nr_lw)])
-                        if nr_lw < g_wave
-                        else g_sub_lw
-                    ).astype(np.int32)
+                    if has_bnet_sp and nr_lw < g_wave:
+                        w_ids_lw = np.concatenate(
+                            [g_sub_lw, np.repeat(g_sub_lw[-1:], g_wave - nr_lw)]
+                        ).astype(np.int32)
+                    elif has_infonce_sp and (not has_bnet_sp):
+                        b_ic_lw = _pick_infonce_g_bucket(nr_lw)
+                        w_ids_lw = (
+                            np.concatenate(
+                                [g_sub_lw, np.repeat(g_sub_lw[-1:], b_ic_lw - nr_lw)]
+                            ).astype(np.int32)
+                            if nr_lw < b_ic_lw
+                            else g_sub_lw.astype(np.int32)
+                        )
+                    else:
+                        w_ids_lw = g_sub_lw.astype(np.int32)
                     self._s1_wave_seq += 1
                     lw_seed = (int(self.cfg.seed) ^ (self._s1_wave_seq * 0x9E3779B97F4A7C15)) & (
                         (1 << 64) - 1
@@ -4177,10 +4243,10 @@ class DesignCSearchCoordinator:
                         )
                     ws_lw = search_pool.sample_worlds(
                         np.ascontiguousarray(g_idx[w_ids_lw], dtype=np.int32),
-                        k1_w,
+                        k_sample_lw,
                         n_real=nr_lw,
                         k2_worlds=k2_w,
-                        defensive_count=def_count,
+                        defensive_count=def_count_lw,
                         compute_dealin=False,
                         compute_ron_util=False,
                         encode_priv_extra=False,
@@ -4198,6 +4264,7 @@ class DesignCSearchCoordinator:
                             None if b2d_np is None else np.ascontiguousarray(b2d_np[w_ids_lw])
                         ),
                     )
+                    use_ht_lw = use_unique_pps_sp and ("infonce_ess_frac" in ws_lw)
                     if "infonce_ess_frac" in ws_lw:
                         self.telemetry.record_infonce(np.asarray(ws_lw["infonce_ess_frac"])[:nr_lw])
                     wv_lw_all = (np.asarray(ws_lw["world_valid"])[:nr_lw] > 0).astype(np.uint8)
@@ -4208,17 +4275,20 @@ class DesignCSearchCoordinator:
                         ws_lw["log_lik_delta"][:nr_lw, :k2_w], dtype=np.float32
                     )
                     wn_lw, ess_lw, vf_lw = _compute_ess_bayes_weights_np(
-                        ll_lw_k2, wv_lw_k2, float(self.cfg.target_ess_ratio)
+                        ll_lw_k2,
+                        wv_lw_k2,
+                        float(self.cfg.target_ess_ratio),
+                        bypass_ess_temper=use_ht_lw,
                     )
                     ess_hard[h_sub_lw] = ess_lw
                     for loc_i in range(nr_lw):
                         h_i = int(h_sub_lw[loc_i])
                         g_i = int(g_sub_lw[loc_i])
-                        wn_pad = np.zeros((k1_w,), dtype=np.float32)
+                        wn_pad = np.zeros((k_rec_lw,), dtype=np.float32)
                         wn_pad[:k2_w] = wn_lw[loc_i]
                         tau_i = float(oo_tau) if bool(oo_np[g_i]) else float(self.cfg.tau)
                         p2_records[h_i] = (
-                            np.zeros((k1_w, 32), dtype=np.float32),
+                            np.zeros((k_rec_lw, 32), dtype=np.float32),
                             wn_pad,
                             float(ess_lw[loc_i]),
                             float(vf_lw[loc_i]),
@@ -4260,6 +4330,7 @@ class DesignCSearchCoordinator:
                         None if b2d_np is None else np.ascontiguousarray(b2d_np[lw0_g_all])
                     ),
                 )
+                use_ht_lw = use_unique_pps_sp and ("infonce_ess_frac" in ws_lw)
                 if "infonce_ess_frac" in ws_lw:
                     self.telemetry.record_infonce(np.asarray(ws_lw["infonce_ess_frac"])[:n_lw0])
                 wv_lw_k2 = (np.asarray(ws_lw["world_valid"])[:n_lw0, :k2_w] > 0).astype(np.uint8)
@@ -4269,10 +4340,12 @@ class DesignCSearchCoordinator:
                 riichi_inv_tot += int(np.sum(wv_lw_k2 <= 0))
                 n_lw0_worlds += n_lw0 * k2_w
                 wn_lw, ess_lw, vf_lw = _compute_ess_bayes_weights_np(
-                    ll_lw_k2, wv_lw_k2, float(self.cfg.target_ess_ratio)
+                    ll_lw_k2,
+                    wv_lw_k2,
+                    float(self.cfg.target_ess_ratio),
+                    bypass_ess_temper=use_ht_lw,
                 )
                 ess_hard[lw0_h_ids] = ess_lw
-                k_rec_lw = k2_w if oracle_s1_k1 else k1_w
                 for loc_i in range(n_lw0):
                     h_i = int(lw0_h_ids[loc_i])
                     g_i = int(lw0_g_all[loc_i])
@@ -8157,6 +8230,13 @@ def evaluate_search_tpu(
                     wv_post_wu = jnp.repeat(s1_in_b[7], 2, axis=1)
                 else:
                     q_post_wu, ll_post_wu, wv_post_wu = q_wu_b, s1_in_b[6], s1_in_b[7]
+                use_ht_s1_wu = (
+                    bool(cfg.infonce_unique_pps)
+                    and bool(use_infonce)
+                    and (not bool(cfg.oracle_belief))
+                    and (not bool(use_bnet))
+                    and (int(cfg.k_prop) > k1_s1_cfg)
+                )
                 s1_host_b, s1_dev_b = stage1_post_jit(
                     q_post_wu,
                     ll_post_wu,
@@ -8171,6 +8251,7 @@ def evaluate_search_tpu(
                     s1_in_b[12],
                     s1_in_b[13],
                     target_ess_ratio=float(cfg.target_ess_ratio),
+                    bypass_ess_temper=use_ht_s1_wu,
                     tau=float(cfg.tau),
                     oorasu_tau=oo_tau_wu,
                     margin_delta=float(cfg.margin_delta),

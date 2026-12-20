@@ -91,10 +91,18 @@ class _LoadedShard:
     ov_idx: np.ndarray
     non_idx: np.ndarray
     samples_drawn: int = 0
+    ov_samples_drawn: int = 0
+    non_samples_drawn: int = 0
 
     @property
     def passes(self) -> float:
         return float(self.samples_drawn) / float(max(self.size, 1))
+
+    @property
+    def ov_passes(self) -> float:
+        if len(self.ov_idx) <= 0:
+            return 0.0
+        return float(self.ov_samples_drawn) / float(max(len(self.ov_idx), 1))
 
 
 def _is_valid_shard_file(path: Path) -> bool:
@@ -159,6 +167,7 @@ class OpdShardBuffer:
         shard_dir: str | Path,
         *,
         max_passes: float = 5.5,
+        max_ov_passes: float = 8.0,
         override_frac: float = 0.50,
         seed: int = 0,
         wire_version: int = WIRE_VERSION_V72,
@@ -174,6 +183,7 @@ class OpdShardBuffer:
         )
         self.shard_dir = Path(shard_dir)
         self.max_passes = float(max_passes)
+        self.max_ov_passes = float(max_ov_passes)
         self.override_frac = float(override_frac)
         self.seed = int(seed)
         self._rng = np.random.default_rng(self.seed)
@@ -181,7 +191,23 @@ class OpdShardBuffer:
         self._loaded_names: set[str] = set()
         self._retired_names: set[str] = set()
         self._restored_draws: dict[str, int] = {}
+        self._restored_ov_draws: dict[str, int] = {}
+        self._restored_non_draws: dict[str, int] = {}
         self.poll()
+
+    def _ov_exhausted(self, sh: _LoadedShard) -> bool:
+        return (
+            self.max_ov_passes > 0.0
+            and int(sh.ov_idx.size) > 0
+            and sh.ov_passes >= self.max_ov_passes
+        )
+
+    def _is_expired(self, sh: _LoadedShard) -> bool:
+        return (
+            sh.name in self._retired_names
+            or sh.passes >= self.max_passes
+            or (self._ov_exhausted(sh) and int(sh.non_idx.size) == 0)
+        )
 
     def poll(self) -> int:
         """Scan `shard_dir` for newly materialized `shard_*.npz` files; return count loaded."""
@@ -200,7 +226,13 @@ class OpdShardBuffer:
             prior_draws = self._restored_draws.pop(name, 0)
             if prior_draws > 0:
                 shard.samples_drawn = int(prior_draws)
-            if shard.passes >= self.max_passes:
+            prior_ov_draws = self._restored_ov_draws.pop(name, 0)
+            if prior_ov_draws > 0:
+                shard.ov_samples_drawn = int(prior_ov_draws)
+            prior_non_draws = self._restored_non_draws.pop(name, 0)
+            if prior_non_draws > 0:
+                shard.non_samples_drawn = int(prior_non_draws)
+            if self._is_expired(shard):
                 self._retired_names.add(name)
                 continue
             self._shards.append(shard)
@@ -214,7 +246,7 @@ class OpdShardBuffer:
         kept: list[_LoadedShard] = []
         retired_now = 0
         for sh in self._shards:
-            if sh.passes >= self.max_passes:
+            if self._is_expired(sh):
                 self._loaded_names.discard(sh.name)
                 self._retired_names.add(sh.name)
                 retired_now += 1
@@ -227,11 +259,14 @@ class OpdShardBuffer:
     def sample_batch(self, batch_size: int = 512) -> dict[str, np.ndarray] | None:
         """Sample a dense `[batch_size, ...]` override-stratified microbatch or `None` if empty.
 
-        Draws `round(batch_size * override_frac)` override rows (`override_mask == True`) and
+        Draws `round(batch_size * override_frac)` override rows (`override_mask == True`) from
+        shards whose `ov_passes < max_ov_passes` (when `max_ov_passes > 0`) and
         `batch_size - n_ov` non-override anchor rows (`override_mask == False`) without
-        replacement across all active shards. When an active stratum has fewer rows than its
-        target quota, pads remaining slots with zeros and sets `valid_row_mask[i] = False` so
-        the consumer maintains a fixed static batch shape with zero XLA recompilation.
+        replacement across all active shards. When all active shards have exhausted their
+        override pass budget while remaining below `max_passes` overall, falls back to drawing
+        non-override rows so shards keep draining cleanly. When an active stratum has fewer rows
+        than its target quota, pads remaining slots with zeros and sets `valid_row_mask[i] = False`
+        so the consumer maintains a fixed static batch shape with zero XLA recompilation.
         """
         bsz = int(batch_size)
         if bsz <= 0:
@@ -240,7 +275,10 @@ class OpdShardBuffer:
         if not self._shards:
             return None
 
-        ov_counts = np.array([int(sh.ov_idx.size) for sh in self._shards], dtype=np.int64)
+        ov_counts = np.array(
+            [0 if self._ov_exhausted(sh) else int(sh.ov_idx.size) for sh in self._shards],
+            dtype=np.int64,
+        )
         non_counts = np.array([int(sh.non_idx.size) for sh in self._shards], dtype=np.int64)
         tot_ov = int(np.sum(ov_counts))
         tot_non = int(np.sum(non_counts))
@@ -251,8 +289,15 @@ class OpdShardBuffer:
         n_ov_target = min(bsz, max(0, n_ov_target))
         n_non_target = bsz - n_ov_target
 
-        n_ov = min(n_ov_target, tot_ov)
-        n_non = min(n_non_target, tot_non)
+        if tot_ov > 0:
+            n_ov = min(n_ov_target, tot_ov)
+            n_non = min(n_non_target, tot_non)
+        else:
+            # All active shards exhausted their override budget (or contain no overrides):
+            # fall back to non-override rows until shards hit overall `max_passes`.
+            n_ov = 0
+            n_non = min(bsz, tot_non)
+
         n_valid = n_ov + n_non
         if n_valid <= 0:
             return None
@@ -262,10 +307,13 @@ class OpdShardBuffer:
 
         pairs_sh = np.concatenate([ov_sel[0], non_sel[0]], axis=0)
         pairs_row = np.concatenate([ov_sel[1], non_sel[1]], axis=0)
+        pairs_is_ov = np.zeros((n_valid,), dtype=np.bool_)
+        pairs_is_ov[:n_ov] = True
         if n_valid > 1:
             perm = self._rng.permutation(n_valid)
             pairs_sh = pairs_sh[perm]
             pairs_row = pairs_row[perm]
+            pairs_is_ov = pairs_is_ov[perm]
 
         batch: dict[str, np.ndarray] = {}
         for k in self._shard_keys:
@@ -283,7 +331,11 @@ class OpdShardBuffer:
             src_rows = pairs_row[dst_pos]
             for k in self._shard_keys:
                 batch[k][dst_pos] = sh.data[k][src_rows]
-            sh.samples_drawn += int(dst_pos.size)
+            n_drawn = int(dst_pos.size)
+            n_ov_drawn = int(np.count_nonzero(pairs_is_ov[dst_pos]))
+            sh.samples_drawn += n_drawn
+            sh.ov_samples_drawn += n_ov_drawn
+            sh.non_samples_drawn += n_drawn - n_ov_drawn
 
         batch["valid_row_mask"] = valid_row_mask
         self._retire_expired()
@@ -320,22 +372,37 @@ class OpdShardBuffer:
             mean_passes = float(sum(sh.samples_drawn for sh in self._shards)) / float(total_roots)
         else:
             mean_passes = 0.0
+        if ov_roots > 0:
+            mean_ov_passes = float(sum(sh.ov_samples_drawn for sh in self._shards)) / float(
+                ov_roots
+            )
+        else:
+            mean_ov_passes = 0.0
         return {
             "active_shards": n_active,
             "total_active_roots": total_roots,
             "override_roots": ov_roots,
             "mean_passes": mean_passes,
+            "opd_buf_mean_ov_passes": mean_ov_passes,
             "retired_shards": len(self._retired_names),
         }
 
     def export_state(self) -> dict[str, Any]:
         """Serialize pass consumption and retired shard names for preemption-proof resume."""
         draws = {sh.name: int(sh.samples_drawn) for sh in self._shards}
+        ov_draws = {sh.name: int(sh.ov_samples_drawn) for sh in self._shards}
+        non_draws = {sh.name: int(sh.non_samples_drawn) for sh in self._shards}
         for k, v in self._restored_draws.items():
             draws.setdefault(k, int(v))
+        for k, v in self._restored_ov_draws.items():
+            ov_draws.setdefault(k, int(v))
+        for k, v in self._restored_non_draws.items():
+            non_draws.setdefault(k, int(v))
         return {
             "retired_names": sorted(self._retired_names),
             "samples_drawn": draws,
+            "ov_samples_drawn": ov_draws,
+            "non_samples_drawn": non_draws,
         }
 
     def restore_state(self, state: dict[str, Any]) -> None:
@@ -350,9 +417,31 @@ class OpdShardBuffer:
             for name, cnt in draws.items():
                 if isinstance(name, str):
                     self._restored_draws[name] = max(0, int(cnt))
+        ov_draws = state.get("ov_samples_drawn", {})
+        if isinstance(ov_draws, dict):
+            for name, cnt in ov_draws.items():
+                if isinstance(name, str):
+                    self._restored_ov_draws[name] = max(0, int(cnt))
+        non_draws = state.get("non_samples_drawn", {})
+        if isinstance(non_draws, dict):
+            for name, cnt in non_draws.items():
+                if isinstance(name, str):
+                    self._restored_non_draws[name] = max(0, int(cnt))
         for sh in self._shards:
             if sh.name in self._retired_names:
                 sh.samples_drawn = max(sh.samples_drawn, int(np.ceil(self.max_passes * sh.size)))
-            elif sh.name in self._restored_draws:
-                sh.samples_drawn = max(sh.samples_drawn, self._restored_draws.pop(sh.name))
+                self._restored_draws.pop(sh.name, None)
+                self._restored_ov_draws.pop(sh.name, None)
+                self._restored_non_draws.pop(sh.name, None)
+            else:
+                if sh.name in self._restored_draws:
+                    sh.samples_drawn = max(sh.samples_drawn, self._restored_draws.pop(sh.name))
+                if sh.name in self._restored_ov_draws:
+                    sh.ov_samples_drawn = max(
+                        sh.ov_samples_drawn, self._restored_ov_draws.pop(sh.name)
+                    )
+                if sh.name in self._restored_non_draws:
+                    sh.non_samples_drawn = max(
+                        sh.non_samples_drawn, self._restored_non_draws.pop(sh.name)
+                    )
         self._retire_expired()

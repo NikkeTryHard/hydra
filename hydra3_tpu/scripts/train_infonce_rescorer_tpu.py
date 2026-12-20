@@ -106,7 +106,7 @@ def extract_tactical_flags_and_weights(
     tok_pub_128: np.ndarray,
     *,
     late_wall_thr: int = 20,
-    min_live_wall: int = 4,
+    min_live_wall: int = 0,
     max_live_wall: int = 66,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Classify mid-kyoku roots and assign tactical oversampling probabilities.
@@ -1176,6 +1176,7 @@ def collect_infonce_roots(
     max_ticks: int = 20000,
     wire_version: int = WIRE_VERSION_V72,
     use_physics_feats: bool = False,
+    min_live_wall: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, jax.Array, int]:
     """Synchronously collect `target_roots` mid-kyoku roots with tactical oversampling."""
     is_v73 = int(wire_version) >= WIRE_VERSION_V73
@@ -1260,7 +1261,9 @@ def collect_infonce_roots(
                 cand_pos = np.flatnonzero(lc_ok)
                 cand_gids = hero_gids[cand_pos]
                 tok_cand = view["tok_pub_pad128_u16"][cand_gids]
-                _, t_flags, p_sel = extract_tactical_flags_and_weights(tok_cand)
+                _, t_flags, p_sel = extract_tactical_flags_and_weights(
+                    tok_cand, min_live_wall=int(min_live_wall)
+                )
                 picked_loc = np.flatnonzero(np_rng.random(cand_gids.size) < p_sel)
                 if picked_loc.size > 0:
                     need_left = max(1, int(target_roots) - collected - len(sb_buf))
@@ -1569,6 +1572,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--defensive-frac", type=float, default=0.15)
     ap.add_argument("--defensive-temp", type=float, default=1.35)
+    ap.add_argument(
+        "--min-live-wall",
+        type=int,
+        default=0,
+        help=(
+            "Minimum live_wall tiles remaining for InfoNCE root eligibility "
+            "(default 0 so lw in 0..3 endgame turns are covered)."
+        ),
+    )
     ap.add_argument("--gens", type=int, default=200)
     ap.add_argument("--roots-per-gen", type=int, default=1024)
     ap.add_argument("--ring-capacity", type=int, default=32768)
@@ -1627,6 +1639,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             f"{WIRE_VERSION_V72} or {WIRE_VERSION_V73}"
         )
     max_events = MAX_EVENTS_V73 if wire_version >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+    min_live_wall = int(getattr(args, "min_live_wall", 0))
+    if min_live_wall < 0:
+        raise ValueError(f"min_live_wall must be >= 0, got {min_live_wall}")
 
     b2_logit_bias = resolve_b2_logit_bias(float(args.b2_pos_weight), args.b2_logit_bias)
     mext = _import_mahcu_tpu_ext()
@@ -1702,6 +1717,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "arch": actor_arch,
         "wire_version": wire_version,
         "max_events": max_events,
+        "min_live_wall": min_live_wall,
         "use_physics_feats": use_physics_feats,
         "rescorer_params": rescorer_param_cnt,
         "b2_logit_bias": b2_logit_bias,
@@ -1831,7 +1847,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         f"phys={int(rescorer_cfg.use_physics_feats)}) backend={tpu_info.backend} "
         f"device={tpu_info.chip_name} opps={len(opp_paths)} K_neg={args.k_neg} "
         f"val_K_prop={args.val_k_prop} b2_bias={b2_logit_bias:.4f} "
-        f"seed={args.seed} val_seed={args.val_seed}",
+        f"min_live_wall={min_live_wall} seed={args.seed} val_seed={args.val_seed}",
         flush=True,
     )
 
@@ -1882,6 +1898,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         seed_salt=int(args.val_seed) ^ 0x56414C92,
         wire_version=wire_version,
         use_physics_feats=use_physics_feats,
+        min_live_wall=min_live_wall,
     )
     val_data = InfoNCEValDataset(
         encoded_hero_u16=v_enc,
@@ -1976,6 +1993,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         tick_offset=tick_total,
         wire_version=wire_version,
         use_physics_feats=use_physics_feats,
+        min_live_wall=min_live_wall,
     )
     ring.append_batch(p_enc, p_w, p_wv, p_tf, p_phys)
     tick_total += p_ticks
@@ -2028,6 +2046,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             tick_offset=tick_total,
             wire_version=wire_version,
             use_physics_feats=use_physics_feats,
+            min_live_wall=min_live_wall,
         )
         ring.append_batch(g_enc, g_w, g_wv, g_tf, g_phys)
         tick_total += g_ticks
@@ -2182,6 +2201,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "b2_logit_bias": f"{b2_logit_bias:.8f}",
             "k_neg": str(args.k_neg),
             "val_k_prop": str(args.val_k_prop),
+            "min_live_wall": str(min_live_wall),
             "label_smoothing": f"{float(args.label_smoothing):.4f}",
             "best_gen": str(best_gen),
             "gens_completed": str(gens_completed),

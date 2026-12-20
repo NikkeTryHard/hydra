@@ -1849,6 +1849,7 @@ def run_vpub_training(args: argparse.Namespace) -> dict[str, Any]:
     ]
     ring = VPubRingBuffer(int(args.ring_capacity), wire_version=wire_version)
     ar_bc = np.arange(bc, dtype=np.int32)
+    train_seat_per_lane = runner.hero_seat_mixed
 
     preempt = {"requested": False}
 
@@ -1882,7 +1883,12 @@ def run_vpub_training(args: argparse.Namespace) -> dict[str, Any]:
         lc_all = np.asarray(view["legal_counts"], dtype=np.int32)
         seat_all = np.asarray(view["actor_seat"], dtype=np.int32)
         if hero_gids.size > 0:
-            keep = lc_all[hero_gids] >= int(args.min_legal_count)
+            # Filter mirror lanes to 1 deterministic seat per lane (`g & 3`, matching
+            # `runner.hero_seat_mixed` and `collect_vpub_val_dataset`) so mirror and mixed
+            # lanes record at exact 1:1 parity instead of a 4:1 mirror-vs-mixed train skew.
+            keep = (lc_all[hero_gids] >= int(args.min_legal_count)) & (
+                seat_all[hero_gids] == train_seat_per_lane[hero_gids]
+            )
             if bool(np.any(keep)):
                 sel_gids = hero_gids[np.flatnonzero(keep)]
                 tok_sub = np.array(view["tok_pub_pad128_u16"][sel_gids], dtype=np.uint16, copy=True)

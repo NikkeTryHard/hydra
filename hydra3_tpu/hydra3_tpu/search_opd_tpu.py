@@ -448,9 +448,17 @@ def make_stage1_privq_broadcast_fn(
 
 
 def compute_ess_bayes_weights(
-    log_lik_delta: jax.Array, world_valid: jax.Array, target_ess_ratio: float = 0.45
+    log_lik_delta: jax.Array,
+    world_valid: jax.Array,
+    target_ess_ratio: float = 0.45,
+    *,
+    bypass_ess_temper: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Exact 12-step bisection for `beta*` in `[0, 1]` over valid worlds only (zero resampling).
+
+    When `bypass_ess_temper=True` (or `target_ess_ratio <= 0.0`), normalizes `log_lik_delta`
+    directly at `beta = 1.0` over valid worlds without power-law ESS re-tempering (preserving
+    exact Horvitz-Thompson weights `w_j = p_j / pi_j` from Unique-PPS InfoNCE).
 
     Returns `(w_norm [G, K], ess_ratio [G], valid_frac [G])`.
     """
@@ -459,7 +467,6 @@ def compute_ess_bayes_weights(
     n_valid = jnp.sum(valid.astype(jnp.float32), axis=-1)
     valid_frac = n_valid / max(float(ll.shape[-1]), 1.0)
     has_valid = n_valid > 0.0
-    floor_r = jnp.float32(min(max(float(target_ess_ratio), 1.0e-4), 1.0))
 
     lmax = jnp.max(jnp.where(valid, ll, jnp.float32(_NEG_INF_MASK)), axis=-1, keepdims=True)
     delta = jnp.where(valid, ll - lmax, 0.0)
@@ -471,15 +478,19 @@ def compute_ess_bayes_weights(
         return jnp.where(has_valid, ess / jnp.maximum(n_valid, 1.0), 0.0), ex, se
 
     ones_g = jnp.ones_like(n_valid)
-    ess_1, _, _ = _eval_ess(ones_g[..., None])
-    lo, hi = jnp.zeros_like(n_valid), ones_g
-    for _ in range(12):
-        mid = 0.5 * (lo + hi)
-        ok = _eval_ess(mid[..., None])[0] >= floor_r
-        lo, hi = jnp.where(ok, mid, lo), jnp.where(ok, hi, mid)
+    ess_1, e_1, se_1 = _eval_ess(ones_g[..., None])
+    if bool(bypass_ess_temper) or float(target_ess_ratio) <= 0.0:
+        ess_ratio, e_star, se_star = ess_1, e_1, se_1
+    else:
+        floor_r = jnp.float32(min(max(float(target_ess_ratio), 1.0e-4), 1.0))
+        lo, hi = jnp.zeros_like(n_valid), ones_g
+        for _ in range(12):
+            mid = 0.5 * (lo + hi)
+            ok = _eval_ess(mid[..., None])[0] >= floor_r
+            lo, hi = jnp.where(ok, mid, lo), jnp.where(ok, hi, mid)
 
-    beta_star = jnp.where(has_valid, jnp.where(ess_1 >= floor_r, ones_g, lo), 0.0)
-    ess_ratio, e_star, se_star = _eval_ess(beta_star[..., None])
+        beta_star = jnp.where(has_valid, jnp.where(ess_1 >= floor_r, ones_g, lo), 0.0)
+        ess_ratio, e_star, se_star = _eval_ess(beta_star[..., None])
     w_norm = jnp.where(
         valid & has_valid[..., None], e_star / jnp.maximum(se_star[..., None], 1.0e-30), 0.0
     )
@@ -945,6 +956,12 @@ def compute_purified_search_target(
             cand_is_sash = sash_arr[rows_g, best_god] if sash_arr.ndim == 2 else sash_arr
         else:
             cand_is_sash = jnp.zeros((g_sz,), dtype=jnp.bool_)
+        if float(sparta_z_min) > 0.0 or float(sparta_risky_di_z_min) > 0.0:
+            mu_ov, se_ov, _ = _pair_mu_se(best_god, prior_best)
+            z_ov_raw = jnp.clip(mu_ov / jnp.maximum(se_ov, 1.0e-4), -50.0, 50.0)
+            z_ov = jnp.where(has_worlds & (lc >= 2) & (n_ess > 1.0), z_ov_raw, 0.0)
+        else:
+            z_ov = z_crn
         if dealin_probs_bk is not None:
             di_bk_f = dealin_probs_bk.astype(jnp.float32)
             di_cand = di_bk_f[rows_g, best_god]
@@ -969,7 +986,7 @@ def compute_purified_search_target(
             )
             ok_di_ev = dq_gain_cand >= risky_dq_thr
             if float(sparta_risky_di_z_min) > 0.0:
-                ok_di_ev = ok_di_ev & (z_crn >= jnp.float32(sparta_risky_di_z_min))
+                ok_di_ev = ok_di_ev & (z_ov >= jnp.float32(sparta_risky_di_z_min))
             ok_di = (~risky_disc) | ok_di_ev
         else:
             strong_di_drop = jnp.zeros((g_sz,), dtype=jnp.bool_)
@@ -985,7 +1002,7 @@ def compute_purified_search_target(
             (pi_cand >= jnp.float32(guard_kan_min_pi)) & (dq_gain_cand >= jnp.float32(2.0) * dq_thr)
         )
         ok_z = (
-            (z_crn >= jnp.float32(sparta_z_min)) | strong_di_drop
+            (z_ov >= jnp.float32(sparta_z_min)) | strong_di_drop
             if float(sparta_z_min) > 0.0
             else jnp.ones((g_sz,), dtype=jnp.bool_)
         )

@@ -3507,6 +3507,7 @@ struct FastPrivExtraRootCtx {
     int opp_meld_red[3] = {};
     u64 opp_base_fur_mask[3] = {};
     bool opp_riichi[3] = {};
+    bool opp_riichi_eff[3] = {};
     bool opp_conc[3] = {};
     bool has_claim_fur_check[3] = {};
     bool claim_ron_open[3] = {};
@@ -3610,6 +3611,7 @@ inline void build_fast_priv_extra_root_ctx(
         const int op_mc = static_cast<int>(root.players.meld_counts[op]);
         ctx.opp_mc[o] = op_mc;
         ctx.opp_riichi[o] = root.players.riichi[op];
+        ctx.opp_riichi_eff[o] = root.players.riichi[op] || root.players.riichi_declared[op];
         ctx.any_opp_riichi |= ctx.opp_riichi[o];
         ctx.opp_conc[o] = root.players.is_hand_concealed[op];
         int meld_dora = 0;
@@ -4257,18 +4259,21 @@ inline void compute_world_physics_one(
         const u8* src = w4x37 + static_cast<std::size_t>(o) * 37U;
         i8 h37[kTileTypesWithRed];
         for (int t = 0; t < kTileTypesWithRed; ++t) {
-            h37[t] = static_cast<i8>(src[t]);
+            const int lim = (t >= kTileTypes) ? 1 : 4;
+            h37[t] = static_cast<i8>(std::clamp(static_cast<int>(src[t]), 0, lim));
         }
         i8 opp_h34[kTileTypes] = {};
         int opp_dora = ctx.opp_meld_dora[o];
         for (int f = 0; f < kTileTypes; ++f) {
             const int rf = red_slot(f);
-            const int cnt = static_cast<int>(src[f]) + ((rf >= 0) ? static_cast<int>(src[rf]) : 0);
+            const int red = (rf >= 0) ? static_cast<int>(h37[rf]) : 0;
+            const int cnt = std::clamp(static_cast<int>(h37[f]) + red, 0, 4);
+            h37[f] = static_cast<i8>(cnt - red);
             opp_h34[f] = static_cast<i8>(cnt);
             opp_dora += cnt * ctx.dora_mult[f];
         }
-        const int red_cnt = ctx.opp_meld_red[o] + static_cast<int>(src[34]) +
-            static_cast<int>(src[35]) + static_cast<int>(src[36]);
+        const int red_cnt = ctx.opp_meld_red[o] + static_cast<int>(h37[34]) +
+            static_cast<int>(h37[35]) + static_cast<int>(h37[36]);
 
         u64 wmask = 0ULL;
         u32 hm = 0U;
@@ -4334,7 +4339,7 @@ inline void compute_world_physics_one(
 
         u64 ron_yaku_wmask = 0ULL;
         if (tenpai) {
-            if (ctx.opp_riichi[o]) {
+            if (ctx.opp_riichi_eff[o] || ctx.is_houtei) {
                 ron_yaku_wmask = wmask;
             } else {
                 for (u64 m = wmask; m != 0ULL; m &= m - 1ULL) {
@@ -4357,7 +4362,7 @@ inline void compute_world_physics_one(
             (static_cast<u32>((legal_ron_wmask >> 32U) & 1ULL) << 2U) |
             (static_cast<u32>((legal_ron_wmask >> 33U) & 1ULL) << 3U) | (tenpai ? (1U << 4U) : 0U) |
             (fur ? (1U << 5U) : 0U) | ((ron_yaku_wmask != 0ULL) ? (1U << 6U) : 0U) |
-            (ctx.opp_riichi[o] ? (1U << 7U) : 0U) |
+            (ctx.opp_riichi_eff[o] ? (1U << 7U) : 0U) |
             (static_cast<u32>(std::clamp(opp_sh, 0, 8)) << 8U) |
             (static_cast<u32>(std::clamp(opp_wait_live, 0, 32)) << 16U) |
             (static_cast<u32>(std::clamp(opp_dora + red_cnt, 0, 16)) << 24U);
