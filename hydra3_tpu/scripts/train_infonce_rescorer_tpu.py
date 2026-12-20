@@ -33,7 +33,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hydra3_tpu.config import (
+    CAND_FEAT_COLS_V73,
+    MAX_EVENTS_V72,
+    MAX_EVENTS_V73,
     SEQ_LEN,
+    TOK_EXT_COLS_V73,
+    WIRE_VERSION_V72,
+    WIRE_VERSION_V73,
     V72ModelConfig,
     detect_tpu_kernel_config,
 )
@@ -317,6 +323,62 @@ def _pack_model_for_rollout(
     return {**p_dev, "_stacked_rollout_w": packed}
 
 
+def _call_flat_part4_slices(
+    mext: Any,
+    b_h: int,
+    b_o0: int,
+    b_o1: int,
+    b_o2: int,
+    wire_version: int = WIRE_VERSION_V72,
+) -> dict[str, Any]:
+    wv = int(wire_version)
+    if wv >= WIRE_VERSION_V73:
+        return mext.flat_part4_slices(b_h, b_o0, b_o1, b_o2, wire_version=wv)
+    return mext.flat_part4_slices(b_h, b_o0, b_o1, b_o2)
+
+
+def _make_tpu_pool(
+    mext: Any,
+    tables_dir: str,
+    *,
+    batch_per_cohort: int,
+    num_cohorts: int,
+    num_threads: int,
+    seed: int,
+    privq_factorization_a: bool = True,
+    wire_version: int = WIRE_VERSION_V72,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "batch_per_cohort": int(batch_per_cohort),
+        "num_cohorts": int(num_cohorts),
+        "num_threads": int(num_threads),
+        "seed": int(seed),
+        "privq_factorization_a": bool(privq_factorization_a),
+    }
+    wv = int(wire_version)
+    if wv >= WIRE_VERSION_V73:
+        kwargs["wire_version"] = wv
+    return mext.MahCuTpuPool(str(tables_dir), **kwargs)
+
+
+def _make_belief_pool(
+    mext: Any,
+    tables_dir: str,
+    *,
+    batch_size: int,
+    num_threads: int,
+    wire_version: int = WIRE_VERSION_V72,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "batch_size": int(batch_size),
+        "num_threads": int(num_threads),
+    }
+    wv = int(wire_version)
+    if wv >= WIRE_VERSION_V73:
+        kwargs["wire_version"] = wv
+    return mext.BeliefSearchPool(str(tables_dir), **kwargs)
+
+
 def _flat_slice_start(slices: dict[str, Any], key: str) -> int:
     v = slices[key]
     return int(v[0]) if isinstance(v, (tuple, list)) else int(v)
@@ -326,11 +388,36 @@ def _unpack_flat_part4(
     flat_u32: jax.Array,
     bs: tuple[int, int, int, int],
     slices: dict[str, Any],
-) -> tuple[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array], ...]:
+    wire_version: int = WIRE_VERSION_V72,
+) -> tuple[
+    tuple[
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array | None,
+        jax.Array | None,
+    ],
+    ...,
+]:
+    wv = int(wire_version)
+    is_v73 = wv >= WIRE_VERSION_V73
+    max_ev = MAX_EVENTS_V73 if is_v73 else MAX_EVENTS_V72
     prefixes = ("h", "o0", "o1", "o2")
     s_meta = _flat_slice_start(slices, "meta")
     meta = lax.bitcast_convert_type(flat_u32[s_meta : s_meta + 2 * sum(bs)], jnp.int32)
-    out: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]] = []
+    out: list[
+        tuple[
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array | None,
+            jax.Array | None,
+        ]
+    ] = []
     moff = 0
     for b_k, pfx in zip(bs, prefixes):
         s_t = _flat_slice_start(slices, f"{pfx}_tok")
@@ -338,15 +425,26 @@ def _unpack_flat_part4(
             flat_u32[s_t : s_t + (b_k * SEQ_LEN * 128) // 2], jnp.uint16
         ).reshape(b_k, SEQ_LEN, 128)
         s_e = _flat_slice_start(slices, f"{pfx}_ev")
-        ev_k = flat_u32[s_e : s_e + b_k * 72].reshape(b_k, 72)
+        ev_k = flat_u32[s_e : s_e + b_k * max_ev].reshape(b_k, max_ev)
         s_d = _flat_slice_start(slices, f"{pfx}_desc")
         desc_k = lax.bitcast_convert_type(
             flat_u32[s_d : s_d + (b_k * 32 * 16) // 4], jnp.int8
         ).reshape(b_k, 32, 16)
+        tok_ext_k: jax.Array | None = None
+        cand_feat_k: jax.Array | None = None
+        if is_v73:
+            s_te = _flat_slice_start(slices, f"{pfx}_tok_ext")
+            tok_ext_k = lax.bitcast_convert_type(
+                flat_u32[s_te : s_te + (b_k * SEQ_LEN * TOK_EXT_COLS_V73) // 2], jnp.uint16
+            ).reshape(b_k, SEQ_LEN, TOK_EXT_COLS_V73)
+            s_cf = _flat_slice_start(slices, f"{pfx}_cand_feat")
+            cand_feat_k = lax.bitcast_convert_type(
+                flat_u32[s_cf : s_cf + (b_k * 32 * CAND_FEAT_COLS_V73) // 2], jnp.uint16
+            ).reshape(b_k, 32, CAND_FEAT_COLS_V73)
         el_k = meta[moff : moff + b_k]
         lc_k = meta[moff + b_k : moff + 2 * b_k]
         moff += 2 * b_k
-        out.append((tok_k, ev_k, el_k, desc_k, lc_k))
+        out.append((tok_k, ev_k, el_k, desc_k, lc_k, tok_ext_k, cand_feat_k))
     return tuple(out)
 
 
@@ -396,6 +494,7 @@ class _BeliefRolloutRunner:
     ) -> None:
         self.mext = mext
         self.actor_cfg = actor_cfg
+        self.wire_version = int(actor_cfg.wire_version)
         self.hero_params = hero_params_dev
         self.opp_cfgs = opp_cfgs
         self.opp_inf_list = opp_inf_list
@@ -409,8 +508,10 @@ class _BeliefRolloutRunner:
         self.hero_seat_mixed = np.arange(self.bc, dtype=np.int32) & 3
         n_mirror = round(self.bc * max(0.0, min(1.0, 1.0 - float(mixed_table_frac))))
         self.is_mixed_lane = np.arange(self.bc, dtype=np.int32) >= n_mirror
-        self._triples_jit_cache: dict[tuple[str, str, str], Any] = {}
-        self._opp_full_jit_cache: dict[str, Any] = {}
+        self._triples_jit_cache: dict[
+            tuple[tuple[str, int], tuple[str, int], tuple[str, int]], Any
+        ] = {}
+        self._opp_full_jit_cache: dict[tuple[str, int], Any] = {}
 
         if self.has_opps:
             self.b_h = min(self.bc, max(64, ((int(self.bc * 0.75) + 63) // 64) * 64))
@@ -418,7 +519,9 @@ class _BeliefRolloutRunner:
             if self.bc < 64:
                 self.b_h = self.bc
                 self.b_o = self.bc
-            self.fp4_slices = mext.flat_part4_slices(self.b_h, self.b_o, self.b_o, self.b_o)
+            self.fp4_slices = _call_flat_part4_slices(
+                mext, self.b_h, self.b_o, self.b_o, self.b_o, self.wire_version
+            )
             self.bs4 = (self.b_h, self.b_o, self.b_o, self.b_o)
 
         @functools.partial(jax.jit, static_argnames=("explore",))
@@ -430,6 +533,8 @@ class _BeliefRolloutRunner:
             desc_bk: jax.Array,
             lc_i32: jax.Array,
             rng_key: jax.Array,
+            tok_ext_u16: jax.Array | None = None,
+            cand_feat_u16: jax.Array | None = None,
             *,
             explore: bool,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -438,9 +543,19 @@ class _BeliefRolloutRunner:
                 h_params,
                 actor_cfg,
                 lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+                tokens_ext_bf16=(
+                    lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
+                    if tok_ext_u16 is not None
+                    else None
+                ),
                 events_u32=ev_u32,
                 event_lens=el_i32,
                 desc_bk=desc_bk,
+                cand_feat_bf16=(
+                    lax.bitcast_convert_type(cand_feat_u16, jnp.bfloat16)
+                    if cand_feat_u16 is not None
+                    else None
+                ),
                 legal_counts=lc_safe,
                 return_dense_bk=True,
                 skip_value_head=True,
@@ -465,11 +580,16 @@ class _BeliefRolloutRunner:
         self._selfplay_jit = _selfplay_jit
 
     def _get_mixed_jit(self, o_cfgs: tuple[V72ModelConfig, V72ModelConfig, V72ModelConfig]) -> Any:
-        key = (o_cfgs[0].preset, o_cfgs[1].preset, o_cfgs[2].preset)
+        key = (
+            (o_cfgs[0].preset, int(o_cfgs[0].wire_version)),
+            (o_cfgs[1].preset, int(o_cfgs[1].wire_version)),
+            (o_cfgs[2].preset, int(o_cfgs[2].wire_version)),
+        )
         fn = self._triples_jit_cache.get(key)
         if fn is not None:
             return fn
         actor_cfg = self.actor_cfg
+        wire_version = self.wire_version
         rollout_ops = self.rollout_ops
         bs4 = self.bs4
         fp4_slices = self.fp4_slices
@@ -495,16 +615,28 @@ class _BeliefRolloutRunner:
             jax.Array,
             jax.Array,
         ]:
-            b0, b1, b2, b3 = _unpack_flat_part4(flat_u32, bs4, fp4_slices)
-            tok_h, ev_h, el_h, desc_h, lc_h = b0
+            b0, b1, b2, b3 = _unpack_flat_part4(
+                flat_u32, bs4, fp4_slices, wire_version=wire_version
+            )
+            tok_h, ev_h, el_h, desc_h, lc_h, tok_ext_h, cand_feat_h = b0
             lc_h_safe = jnp.maximum(lc_h, jnp.int32(1))
             out_h = forward_model(
                 h_params,
                 actor_cfg,
                 lax.bitcast_convert_type(tok_h, jnp.bfloat16),
+                tokens_ext_bf16=(
+                    lax.bitcast_convert_type(tok_ext_h, jnp.bfloat16)
+                    if tok_ext_h is not None
+                    else None
+                ),
                 events_u32=ev_h,
                 event_lens=el_h,
                 desc_bk=desc_h,
+                cand_feat_bf16=(
+                    lax.bitcast_convert_type(cand_feat_h, jnp.bfloat16)
+                    if cand_feat_h is not None
+                    else None
+                ),
                 legal_counts=lc_h_safe,
                 return_dense_bk=True,
                 skip_value_head=True,
@@ -526,15 +658,25 @@ class _BeliefRolloutRunner:
             b2_p = jax.nn.sigmoid(out_h.b2_wait_logits.astype(jnp.float32))
             opp_chs: list[jax.Array] = []
             for o_inf, o_cfg, bk in zip((o0_inf, o1_inf, o2_inf), o_cfgs, (b1, b2, b3)):
-                tok_o, ev_o, el_o, desc_o, lc_o = bk
+                tok_o, ev_o, el_o, desc_o, lc_o, tok_ext_o, cand_feat_o = bk
                 lc_o_safe = jnp.maximum(lc_o, jnp.int32(1))
                 out_o = forward_model(
                     eval_infer_params_to_dict(o_inf),
                     o_cfg,
                     lax.bitcast_convert_type(tok_o, jnp.bfloat16),
+                    tokens_ext_bf16=(
+                        lax.bitcast_convert_type(tok_ext_o, jnp.bfloat16)
+                        if (tok_ext_o is not None and o_cfg.is_v73_wire)
+                        else None
+                    ),
                     events_u32=ev_o,
                     event_lens=el_o,
                     desc_bk=desc_o,
+                    cand_feat_bf16=(
+                        lax.bitcast_convert_type(cand_feat_o, jnp.bfloat16)
+                        if (cand_feat_o is not None and o_cfg.is_v73_wire)
+                        else None
+                    ),
                     legal_counts=lc_o_safe,
                     return_dense_bk=True,
                     skip_value_head=True,
@@ -556,7 +698,8 @@ class _BeliefRolloutRunner:
         return _mixed_flat4_jit
 
     def _get_opp_full_jit(self, o_cfg: V72ModelConfig) -> Any:
-        fn = self._opp_full_jit_cache.get(o_cfg.preset)
+        key = (o_cfg.preset, int(o_cfg.wire_version))
+        fn = self._opp_full_jit_cache.get(key)
         if fn is not None:
             return fn
         rollout_ops = self.rollout_ops
@@ -569,15 +712,27 @@ class _BeliefRolloutRunner:
             el_i32: jax.Array,
             desc_bk: jax.Array,
             lc_i32: jax.Array,
+            tok_ext_u16: jax.Array | None = None,
+            cand_feat_u16: jax.Array | None = None,
         ) -> jax.Array:
             lc_s = jnp.maximum(lc_i32, jnp.int32(1))
             out_o = forward_model(
                 eval_infer_params_to_dict(o_inf),
                 o_cfg,
                 lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+                tokens_ext_bf16=(
+                    lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
+                    if (tok_ext_u16 is not None and o_cfg.is_v73_wire)
+                    else None
+                ),
                 events_u32=ev_u32,
                 event_lens=el_i32,
                 desc_bk=desc_bk,
+                cand_feat_bf16=(
+                    lax.bitcast_convert_type(cand_feat_u16, jnp.bfloat16)
+                    if (cand_feat_u16 is not None and o_cfg.is_v73_wire)
+                    else None
+                ),
                 legal_counts=lc_s,
                 return_dense_bk=True,
                 skip_value_head=True,
@@ -591,8 +746,39 @@ class _BeliefRolloutRunner:
                 axis=-1,
             ).astype(jnp.int32)
 
-        self._opp_full_jit_cache[o_cfg.preset] = _opp_full_jit
+        self._opp_full_jit_cache[key] = _opp_full_jit
         return _opp_full_jit
+
+    def _put_full_view(
+        self, view: dict[str, Any]
+    ) -> tuple[
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array | None,
+        jax.Array | None,
+    ]:
+        is_v73 = self.wire_version >= WIRE_VERSION_V73
+        raw: tuple[Any, ...] = (
+            view["tok_pub_pad128_u16"],
+            view["events_u32"],
+            view["event_lens"],
+            view["desc_bk"],
+            view["legal_counts"],
+        )
+        if is_v73:
+            raw = (*raw, view["tok_ext_u16"], view["cand_feat_u16"])
+        if self.is_cpu:
+            raw = tuple(np.array(x, copy=True) for x in raw)
+        if is_v73:
+            tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d = jax.device_put(
+                raw, self.sharding
+            )
+            return tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d
+        tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(raw, self.sharding)
+        return tok_d, ev_d, el_d, db_d, lc_d, None, None
 
     def step_actions(
         self,
@@ -606,18 +792,18 @@ class _BeliefRolloutRunner:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, jax.Array]:
         """Run Hero (+ rotating opponents) -> `(chosen_local, hero_gids, b1_h, b2_h, key)`."""
         if not self.has_opps:
-            raw = (
-                view["tok_pub_pad128_u16"],
-                view["events_u32"],
-                view["event_lens"],
-                view["desc_bk"],
-                view["legal_counts"],
-            )
-            if self.is_cpu:
-                raw = tuple(np.array(x, copy=True) for x in raw)
-            tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(raw, self.sharding)
+            tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d = self._put_full_view(view)
             ch_d, b1_d, b2_d, rng_key = self._selfplay_jit(
-                self.hero_params, tok_d, ev_d, el_d, db_d, lc_d, rng_key, explore=explore
+                self.hero_params,
+                tok_d,
+                ev_d,
+                el_d,
+                db_d,
+                lc_d,
+                rng_key,
+                tok_ext_d,
+                cand_feat_d,
+                explore=explore,
             )
             ch_h, b1_h, b2_h = jax.device_get((ch_d, b1_d, b2_d))
             return (
@@ -678,18 +864,18 @@ class _BeliefRolloutRunner:
                 rng_key,
             )
 
-        raw = (
-            view["tok_pub_pad128_u16"],
-            view["events_u32"],
-            view["event_lens"],
-            view["desc_bk"],
-            view["legal_counts"],
-        )
-        if self.is_cpu:
-            raw = tuple(np.array(x, copy=True) for x in raw)
-        tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(raw, self.sharding)
+        tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d = self._put_full_view(view)
         ch_h_d, b1_d, b2_d, rng_key = self._selfplay_jit(
-            self.hero_params, tok_d, ev_d, el_d, db_d, lc_d, rng_key, explore=explore
+            self.hero_params,
+            tok_d,
+            ev_d,
+            el_d,
+            db_d,
+            lc_d,
+            rng_key,
+            tok_ext_d,
+            cand_feat_d,
+            explore=explore,
         )
         ch_full = np.asarray(jax.device_get(ch_h_d), dtype=np.int32)
         b1_full = np.asarray(jax.device_get(b1_d), dtype=np.float32)
@@ -699,7 +885,18 @@ class _BeliefRolloutRunner:
             if bool(np.any(mask_o)):
                 opp_fn = self._get_opp_full_jit(o_cfgs[o_idx])
                 ch_o_all = np.asarray(
-                    jax.device_get(opp_fn(o_infs[o_idx], tok_d, ev_d, el_d, db_d, lc_d)),
+                    jax.device_get(
+                        opp_fn(
+                            o_infs[o_idx],
+                            tok_d,
+                            ev_d,
+                            el_d,
+                            db_d,
+                            lc_d,
+                            tok_ext_d,
+                            cand_feat_d,
+                        )
+                    ),
                     dtype=np.int32,
                 )
                 ch_full[mask_o] = ch_o_all[mask_o]
@@ -792,6 +989,7 @@ def _finalize_root_chunk(
     defensive_frac: float,
     b2_logit_bias: float,
     seed: int,
+    tok_ext_list: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Extract `w_true`, propose `K_neg` valid negatives, and run frozen Actor encode."""
     g_n = len(sb_list)
@@ -803,6 +1001,11 @@ def _finalize_root_chunk(
     b1_arr = np.stack(b1_list, axis=0)
     b2_arr = np.stack(b2_list, axis=0)
     tf_arr = np.array(tf_list, dtype=np.uint8)
+    tok_ext_arr: np.ndarray | None = None
+    if tok_ext_list:
+        if len(tok_ext_list) != g_n:
+            raise ValueError(f"tok_ext_list length mismatch: {len(tok_ext_list)} != {g_n}")
+        tok_ext_arr = np.ascontiguousarray(np.stack(tok_ext_list, axis=0), dtype=np.uint16)
 
     tw = mext.extract_true_worlds_batch(sb_list)
     w_true = np.ascontiguousarray(tw["worlds_4x37"], dtype=np.uint8)  # [G, 1, 4, 37]
@@ -843,21 +1046,40 @@ def _finalize_root_chunk(
     tok_k = tok_arr[keep_idx]
     ev_k = ev_arr[keep_idx]
     el_k = el_arr[keep_idx]
+    tok_ext_k = tok_ext_arr[keep_idx] if tok_ext_arr is not None else None
     n_keep = int(keep_idx.size)
     mb_enc = max(1, int(encode_chunk_size))
     enc_chunks: list[np.ndarray] = []
     for off in range(0, n_keep, mb_enc):
         end = min(n_keep, off + mb_enc)
         n_c = end - off
-        t_d, e_d, l_d = jax.device_put(
-            (
-                _pad_chunk_np(tok_k[off:end], mb_enc),
-                _pad_chunk_np(ev_k[off:end], mb_enc),
-                _pad_chunk_np(el_k[off:end], mb_enc),
-            ),
-            sharding,
-        )
-        enc_u16_d = encode_chunk_jit(frozen_actor_dev, t_d, e_d, l_d)
+        if tok_ext_k is not None:
+            te_slice = np.ascontiguousarray(tok_ext_k[off:end], dtype=np.uint16)
+            if n_c < mb_enc:
+                te_pad = np.zeros((mb_enc, *te_slice.shape[1:]), dtype=np.uint16)
+                te_pad[:n_c] = te_slice
+            else:
+                te_pad = te_slice
+            t_d, e_d, l_d, te_d = jax.device_put(
+                (
+                    _pad_chunk_np(tok_k[off:end], mb_enc),
+                    _pad_chunk_np(ev_k[off:end], mb_enc),
+                    _pad_chunk_np(el_k[off:end], mb_enc),
+                    te_pad,
+                ),
+                sharding,
+            )
+            enc_u16_d = encode_chunk_jit(frozen_actor_dev, t_d, e_d, l_d, te_d)
+        else:
+            t_d, e_d, l_d = jax.device_put(
+                (
+                    _pad_chunk_np(tok_k[off:end], mb_enc),
+                    _pad_chunk_np(ev_k[off:end], mb_enc),
+                    _pad_chunk_np(el_k[off:end], mb_enc),
+                ),
+                sharding,
+            )
+            enc_u16_d = encode_chunk_jit(frozen_actor_dev, t_d, e_d, l_d)
         enc_chunks.append(np.asarray(jax.device_get(enc_u16_d)[:n_c], dtype=np.uint16))
 
     enc_u16 = np.ascontiguousarray(np.concatenate(enc_chunks, axis=0), dtype=np.uint16)
@@ -892,9 +1114,12 @@ def collect_infonce_roots(
     seed_salt: int,
     tick_offset: int = 0,
     max_ticks: int = 20000,
+    wire_version: int = WIRE_VERSION_V72,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, jax.Array, int]:
     """Synchronously collect `target_roots` mid-kyoku roots with tactical oversampling."""
+    is_v73 = int(wire_version) >= WIRE_VERSION_V73
     tok_buf: list[np.ndarray] = []
+    tok_ext_buf: list[np.ndarray] = []
     ev_buf: list[np.ndarray] = []
     el_buf: list[int] = []
     sb_buf: list[bytes] = []
@@ -934,8 +1159,10 @@ def collect_infonce_roots(
             defensive_frac=defensive_frac,
             b2_logit_bias=b2_logit_bias,
             seed=flush_seed,
+            tok_ext_list=(tok_ext_buf if is_v73 else None),
         )
         tok_buf.clear()
+        tok_ext_buf.clear()
         ev_buf.clear()
         el_buf.clear()
         sb_buf.clear()
@@ -979,6 +1206,10 @@ def collect_infonce_roots(
                         tok_buf.append(
                             np.array(view["tok_pub_pad128_u16"][g], dtype=np.uint16, copy=True)
                         )
+                        if is_v73:
+                            tok_ext_buf.append(
+                                np.array(view["tok_ext_u16"][g], dtype=np.uint16, copy=True)
+                            )
                         ev_buf.append(np.array(view["events_u32"][g], dtype=np.uint32, copy=True))
                         el_buf.append(int(view["event_lens"][g]))
                         sb_buf.append(pool.get_state_bytes(c, g))
@@ -1108,8 +1339,16 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
             auto_connect_frameworks=False,
             auto_resource_monitoring=False,
         )
+        wv_meta = int(meta_cfg.get("wire_version", WIRE_VERSION_V72))
+        max_ev_meta = int(
+            meta_cfg.get(
+                "max_events",
+                MAX_EVENTS_V73 if wv_meta >= WIRE_VERSION_V73 else MAX_EVENTS_V72,
+            )
+        )
         task.set_comment(
             f"Path C1 InfoNCE World-Plausibility Rescorer ({meta_cfg['rescorer_params']:,} params, "
+            f"wire_version={wv_meta}, max_events={max_ev_meta}, "
             f"dropout={args.dropout:.2f}, K_neg={args.k_neg}, val_K_prop={args.val_k_prop}, "
             f"b2_pos_weight={args.b2_pos_weight:.2f}, b2_logit_bias={meta_cfg['b2_logit_bias']:.4f}, "
             f"git_sha={meta_cfg['git_sha']}). Frozen actor={args.actor_ckpt}, "
@@ -1119,6 +1358,8 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
         task.set_user_properties(
             git_sha=str(meta_cfg["git_sha"]),
             arch=str(meta_cfg["arch"]),
+            wire_version=str(wv_meta),
+            max_events=str(max_ev_meta),
             rescorer_params=str(meta_cfg["rescorer_params"]),
             dropout=f"{float(args.dropout):.3f}",
             k_neg=str(args.k_neg),
@@ -1199,6 +1440,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--out-dir", default="", help="Optional logs/metrics dir (default: out-ckpt parent)."
     )
     ap.add_argument("--arch", default="auto", choices=("21m", "14m", "auto"))
+    ap.add_argument(
+        "--wire-version",
+        type=int,
+        default=WIRE_VERSION_V72,
+        choices=(WIRE_VERSION_V72, WIRE_VERSION_V73),
+        help="Observation/wire version (6=v7.2, 7=v7.3).",
+    )
     ap.add_argument("--width", type=int, default=256)
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--heads", type=int, default=4)
@@ -1277,6 +1525,14 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             f"val_k_prop={args.val_k_prop}"
         )
 
+    wire_version = int(getattr(args, "wire_version", WIRE_VERSION_V72))
+    if wire_version not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+        raise ValueError(
+            f"Unsupported wire_version={wire_version}; expected "
+            f"{WIRE_VERSION_V72} or {WIRE_VERSION_V73}"
+        )
+    max_events = MAX_EVENTS_V73 if wire_version >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+
     b2_logit_bias = resolve_b2_logit_bias(float(args.b2_pos_weight), args.b2_logit_bias)
     mext = _import_mahcu_tpu_ext()
     out_ckpt = Path(args.out_ckpt)
@@ -1294,7 +1550,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     _, rollout_ops = make_kernel_ops(tpu_info.backend)
 
     actor_arch = resolve_arch_from_ckpt(args.actor_ckpt, args.arch)
-    actor_cfg = V72ModelConfig.from_preset(actor_arch, is_priv_qcritic=False)
+    actor_cfg = V72ModelConfig.from_preset(
+        actor_arch, is_priv_qcritic=False, wire_version=wire_version
+    )
     base_actor_host = load_safetensors_params(args.actor_ckpt, actor_cfg)
     actor_packer = _make_rollout_packer(actor_cfg, rollout_ops)
     frozen_actor_dev = _pack_model_for_rollout(base_actor_host, actor_packer, sharding)
@@ -1333,7 +1591,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     opp_inf_list: list[Any] = []
     for op_path in opp_paths:
         o_arch = resolve_arch_from_ckpt(op_path, "auto")
-        o_cfg = V72ModelConfig.from_preset(o_arch, is_priv_qcritic=False)
+        o_cfg = V72ModelConfig.from_preset(o_arch, is_priv_qcritic=False, wire_version=wire_version)
         o_p = load_safetensors_params(op_path, o_cfg)
         o_pack = _make_rollout_packer(o_cfg, rollout_ops)
         o_dev = _pack_model_for_rollout(o_p, o_pack, sharding)
@@ -1342,23 +1600,27 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
 
     git_sha = get_git_sha()
     meta_cfg = {
+        **dict(vars(args)),
         "arch": actor_arch,
+        "wire_version": wire_version,
+        "max_events": max_events,
         "rescorer_params": rescorer_param_cnt,
         "b2_logit_bias": b2_logit_bias,
         "backend": tpu_info.backend,
         "chip_name": tpu_info.chip_name,
         "git_sha": git_sha,
         "opp_count": len(opp_paths),
-        **dict(vars(args)),
     }
     cml_task = _init_clearml_task(args, meta_cfg)
 
     bc = int(args.batch_per_cohort)
     num_cohorts = max(1, int(args.num_cohorts))
-    sp = mext.BeliefSearchPool(
+    sp = _make_belief_pool(
+        mext,
         str(args.tables_dir),
         batch_size=max(bc, int(args.encode_chunk_size)),
         num_threads=int(args.num_threads),
+        wire_version=wire_version,
     )
     runner = _BeliefRolloutRunner(
         mext=mext,
@@ -1381,12 +1643,18 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         tok_u16: jax.Array,
         ev_u32: jax.Array,
         el_i32: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
     ) -> jax.Array:
         orig_b = int(tok_u16.shape[0])
         out = forward_model(
             f_actor,
             actor_cfg,
             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+            tokens_ext_bf16=(
+                lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
+                if tok_ext_u16 is not None
+                else None
+            ),
             events_u32=ev_u32,
             event_lens=el_i32,
             skip_value_head=True,
@@ -1445,7 +1713,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     ema_jit = jax.jit(lambda e, p: update_ema(e, p, float(args.ema_beta)))
 
     print(
-        f"[train_infonce] arch={actor_arch} rescorer_params={rescorer_param_cnt:,} "
+        f"[train_infonce] arch={actor_arch} wire_v={wire_version} max_ev={max_events} "
+        f"rescorer_params={rescorer_param_cnt:,} "
         f"cfg=(W={rescorer_cfg.width},D={rescorer_cfg.depth},H={rescorer_cfg.heads},"
         f"F={rescorer_cfg.ff_dim},do={rescorer_cfg.dropout:.2f}) backend={tpu_info.backend} "
         f"device={tpu_info.chip_name} opps={len(opp_paths)} K_neg={args.k_neg} "
@@ -1456,13 +1725,15 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
 
     # 1. Collect held-out validation roots scored at K_prop (default 192 = 1 true + 191 negatives).
     t_val_c = time.perf_counter()
-    val_pool = mext.MahCuTpuPool(
+    val_pool = _make_tpu_pool(
+        mext,
         str(args.tables_dir),
         batch_per_cohort=bc,
         num_cohorts=1,
         num_threads=int(args.num_threads),
         seed=int(args.val_seed),
         privq_factorization_a=True,
+        wire_version=wire_version,
     )
     val_pool.reset_cohort(0, True, True)
     val_np_rng = np.random.default_rng(int(args.val_seed))
@@ -1497,6 +1768,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         num_cohorts=1,
         batch_per_cohort=bc,
         seed_salt=int(args.val_seed) ^ 0x56414C92,
+        wire_version=wire_version,
     )
     val_data = InfoNCEValDataset(
         encoded_hero_u16=v_enc,
@@ -1531,13 +1803,15 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     # 2. Initialize training pool + ring buffer (strictly synchronized single-thread pool access).
-    train_pool = mext.MahCuTpuPool(
+    train_pool = _make_tpu_pool(
+        mext,
         str(args.tables_dir),
         batch_per_cohort=bc,
         num_cohorts=num_cohorts,
         num_threads=int(args.num_threads),
         seed=int(args.seed),
         privq_factorization_a=True,
+        wire_version=wire_version,
     )
     for c in range(num_cohorts):
         train_pool.reset_cohort(c, True, True)
@@ -1581,6 +1855,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         batch_per_cohort=bc,
         seed_salt=int(args.seed) ^ 0x5052494D,
         tick_offset=tick_total,
+        wire_version=wire_version,
     )
     ring.append_batch(p_enc, p_w, p_wv, p_tf)
     tick_total += p_ticks
@@ -1631,6 +1906,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             batch_per_cohort=bc,
             seed_salt=(int(args.seed) ^ (gen * 0xD1B54A32D192ED03)) & ((1 << 64) - 1),
             tick_offset=tick_total,
+            wire_version=wire_version,
         )
         ring.append_batch(g_enc, g_w, g_wv, g_tf)
         tick_total += g_ticks
@@ -1762,6 +2038,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         meta={
             "actor_ckpt": str(args.actor_ckpt),
             "actor_arch": actor_arch,
+            "wire_version": str(wire_version),
+            "max_events": str(max_events),
             "opp_ckpts": str(args.opp_ckpts or ""),
             "b2_pos_weight": f"{float(args.b2_pos_weight):.4f}",
             "b2_logit_bias": f"{b2_logit_bias:.8f}",
@@ -1780,11 +2058,14 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "seed": str(args.seed),
             "val_seed": str(args.val_seed),
         },
+        wire_version=wire_version,
     )
 
     summary = {
         "out_ckpt": str(out_ckpt),
         "arch": actor_arch,
+        "wire_version": wire_version,
+        "max_events": max_events,
         "rescorer_params": rescorer_param_cnt,
         "b2_logit_bias": b2_logit_bias,
         "best_gen": best_gen,

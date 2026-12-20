@@ -609,6 +609,9 @@ def compute_purified_search_target(
     sparta_ev_mode: bool = False,
     sparta_dq_min: float = 0.015,
     sparta_dq_min_tactical: float = 0.010,
+    sparta_z_min: float = 0.0,
+    sparta_risky_di_dq_min: float = 0.0,
+    sparta_risky_di_z_min: float = 0.0,
     is_tactical_high: jax.Array | None = None,
     skip_stage1_privq: bool = False,
 ) -> PurifiedSearchTarget:
@@ -959,7 +962,15 @@ def compute_purified_search_target(
                 else jnp.full((g_sz,), jnp.float32(0.02), dtype=jnp.float32)
             )
             risky_disc = cand_is_disc & (di_cand > di_pri + di_risk_thr)
-            ok_di = (~risky_disc) | (dq_gain_cand >= jnp.float32(2.0) * dq_thr)
+            risky_dq_thr = (
+                jnp.maximum(jnp.float32(2.0) * dq_thr, jnp.float32(sparta_risky_di_dq_min))
+                if float(sparta_risky_di_dq_min) > 0.0
+                else jnp.float32(2.0) * dq_thr
+            )
+            ok_di_ev = dq_gain_cand >= risky_dq_thr
+            if float(sparta_risky_di_z_min) > 0.0:
+                ok_di_ev = ok_di_ev & (z_crn >= jnp.float32(sparta_risky_di_z_min))
+            ok_di = (~risky_disc) | ok_di_ev
         else:
             strong_di_drop = jnp.zeros((g_sz,), dtype=jnp.bool_)
             ok_di = jnp.ones((g_sz,), dtype=jnp.bool_)
@@ -973,7 +984,12 @@ def compute_purified_search_target(
         ok_kan = (~is_kan) | (
             (pi_cand >= jnp.float32(guard_kan_min_pi)) & (dq_gain_cand >= jnp.float32(2.0) * dq_thr)
         )
-        ov_allowed = ok_ev & ok_pi & ok_kan & ok_di & (gamma_purif > 0.0)
+        ok_z = (
+            (z_crn >= jnp.float32(sparta_z_min)) | strong_di_drop
+            if float(sparta_z_min) > 0.0
+            else jnp.ones((g_sz,), dtype=jnp.bool_)
+        )
+        ov_allowed = ok_ev & ok_pi & ok_kan & ok_di & ok_z & (gamma_purif > 0.0)
         best_idx = jnp.where(is_nonrule_ov & (~ov_allowed), prior_best, best_god).astype(jnp.int32)
     elif safety_guard_on and z0_f > 0.0:
         mu_ov, se_ov, d_ov = _pair_mu_se(best_god, prior_best)

@@ -4086,6 +4086,600 @@ def test_sol_fix5_zeros_ban_dev_single_device_put_parity() -> None:
         jax.device_put = orig_device_put  # type: ignore[assignment]
 
 
+def test_pathb_v73_vpub_infonce_opd_shards_and_guards(tmp_path: Path | None = None) -> None:
+    """Verify Hydra 7.3 (wire_version=7) Path-B CLI normalization, E2E eval, OPD shards, & guards."""
+    from dataclasses import replace
+
+    from hydra3_tpu.config import (
+        CAND_FEAT_COLS_V73,
+        MAX_EVENTS_V73,
+        TOK_EXT_COLS_V73,
+    )
+    from hydra3_tpu.infonce_rescorer import (
+        InfoNCERescorerConfig,
+        init_infonce_rescorer_params,
+        save_infonce_rescorer,
+    )
+    from hydra3_tpu.safetensors_io import save_safetensors_params
+
+    def _expect_value_error(match: str, fn: Any) -> None:
+        try:
+            fn()
+        except ValueError as exc:
+            if match not in str(exc):
+                raise AssertionError(
+                    f"Expected ValueError containing {match!r}, got {str(exc)!r}"
+                ) from exc
+            return
+        raise AssertionError(f"Expected ValueError containing {match!r}, but none was raised")
+
+    def _run(root: Path) -> None:
+        tables_cand = [
+            Path(os.environ["MAHCU_TABLES_DIR"]) if os.environ.get("MAHCU_TABLES_DIR") else None,
+            _REPO_ROOT / "mahcu" / "assets",
+            Path("/home/cachybtw/dev/hydra3/mahcu/assets"),
+        ]
+        tables_dir = next(
+            (p for p in tables_cand if p is not None and (p / "hand_cache.bin").exists()), None
+        )
+        assert tables_dir is not None, "hand_cache.bin not found (set MAHCU_TABLES_DIR)"
+
+        tiny_v7 = V72ModelConfig(
+            preset="tiny",
+            width=64,
+            depth=1,
+            heads=1,
+            ff_dim=128,
+            is_priv_qcritic=False,
+            wire_version=7,
+        )
+        tiny_v6 = V72ModelConfig(
+            preset="tiny",
+            width=64,
+            depth=1,
+            heads=1,
+            ff_dim=128,
+            is_priv_qcritic=False,
+            wire_version=6,
+        )
+
+        actor_v7_path = root / "actor_tiny_v7.safetensors"
+        vpub_v7_path = root / "vpub_tiny_v7.safetensors"
+        vpub_v6_path = root / "vpub_tiny_v6.safetensors"
+        ic_v7_path = root / "infonce_tiny_v7.safetensors"
+        ic_v6_path = root / "infonce_tiny_v6.safetensors"
+        ic_bad_w_path = root / "infonce_bad_width_v7.safetensors"
+        opd_dir = root / "opd_shards_v7"
+
+        actor_p7 = init_model_params(tiny_v7, seed=101, zero_init_v73=False)
+        vpub_p7 = init_model_params(tiny_v7, seed=102, zero_init_v73=False)
+        vpub_p6 = init_model_params(tiny_v6, seed=103)
+        save_safetensors_params(actor_v7_path, actor_p7, cfg=tiny_v7)
+        save_safetensors_params(vpub_v7_path, vpub_p7, metadata={"wire_version": "7"}, cfg=tiny_v7)
+        save_safetensors_params(vpub_v6_path, vpub_p6, metadata={"wire_version": "6"}, cfg=tiny_v6)
+
+        ic_cfg = InfoNCERescorerConfig(
+            actor_width=64, width=32, depth=1, heads=2, ff_dim=64, dropout=0.0
+        )
+        ic_p = init_infonce_rescorer_params(ic_cfg, jax.random.PRNGKey(104))
+        save_infonce_rescorer(ic_v7_path, ic_p, ic_cfg, wire_version=7)
+        save_infonce_rescorer(ic_v6_path, ic_p, ic_cfg, wire_version=6)
+
+        ic_bad_w_cfg = InfoNCERescorerConfig(
+            actor_width=128, width=32, depth=1, heads=2, ff_dim=64, dropout=0.0
+        )
+        ic_bad_w_p = init_infonce_rescorer_params(ic_bad_w_cfg, jax.random.PRNGKey(105))
+        save_infonce_rescorer(ic_bad_w_path, ic_bad_w_p, ic_bad_w_cfg, wire_version=7)
+
+        parsed = eval_search_tpu.build_arg_parser().parse_args(
+            [
+                "--search-mode",
+                "path_b",
+                "--wire-version",
+                "7",
+                "--opp-wire-version",
+                "7",
+                "--cand-ckpt",
+                str(actor_v7_path),
+                "--cand-arch",
+                "tiny",
+                "--vpub-ckpt",
+                str(vpub_v7_path),
+                "--infonce-rescorer-ckpt",
+                str(ic_v7_path),
+                "--opp-type",
+                "v72",
+                "--opp-ckpt",
+                str(actor_v7_path),
+                "--opp-arch",
+                "tiny",
+                "--tables",
+                str(tables_dir),
+                "--games",
+                "4",
+                "--cohort-batch",
+                "4",
+                "--no-bidirectional",
+                "--no-use-aivat",
+                "--seed",
+                "12345",
+                "--k-prop",
+                "8",
+                "--k1-worlds",
+                "4",
+                "--k-worlds",
+                "4",
+                "--wave-size",
+                "8",
+                "--shortlist-m",
+                "2",
+                "--rollout-depth",
+                "1",
+                "--oorasu-rollout-depth",
+                "1",
+                "--beta-mag",
+                "0.0",
+                "--guard-mode",
+                "sparta_ev",
+                "--tactical-only",
+                "--infonce-unique-pps",
+                "--infonce-min-ess-frac",
+                "0.35",
+                "--kernel-backend",
+                "xla",
+                "--num-threads",
+                "2",
+                "--opd-dump-dir",
+                str(opd_dir),
+                "--opd-shard-size",
+                "64",
+            ]
+        )
+        cfg_v7 = eval_search_tpu.SearchEvalConfig.from_namespace(parsed)
+        cfg_v7.validate()
+        assert cfg_v7.search_mode == "design_c_2stage"
+        assert cfg_v7.skip_stage1_privq is True
+        assert cfg_v7.open_leaf_mode == "vpub_actor"
+        assert cfg_v7.dump_opd_shards_out == str(opd_dir)
+        assert cfg_v7.wire_version == 7
+        assert cfg_v7.infonce_unique_pps is True
+        assert abs(cfg_v7.infonce_min_ess_frac - 0.35) < 1.0e-7
+
+        orig_from_preset_desc = V72ModelConfig.__dict__["from_preset"]
+        orig_from_preset_bound = V72ModelConfig.from_preset
+        orig_adapter_cls = eval_search_tpu.NativeBeliefSearchAdapter
+        call_counts = {"vpub": 0, "infonce": 0}
+
+        def _tiny_from_preset(
+            cls: type[V72ModelConfig],
+            name: str,
+            *,
+            is_priv_qcritic: bool = False,
+            enable_qboost_4seat: bool = False,
+            enable_graph_bias: bool = True,
+            wire_version: int = 6,
+        ) -> V72ModelConfig:
+            if name == "tiny":
+                return cls(
+                    preset="tiny",
+                    width=64,
+                    depth=1,
+                    heads=1,
+                    ff_dim=128,
+                    is_priv_qcritic=is_priv_qcritic,
+                    enable_qboost_4seat=enable_qboost_4seat,
+                    enable_graph_bias=enable_graph_bias,
+                    wire_version=int(wire_version),
+                )
+            return orig_from_preset_bound(
+                name,
+                is_priv_qcritic=is_priv_qcritic,
+                enable_qboost_4seat=enable_qboost_4seat,
+                enable_graph_bias=enable_graph_bias,
+                wire_version=wire_version,
+            )
+
+        class _CountingAdapter(eval_search_tpu.NativeBeliefSearchAdapter):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                if kwargs.get("stage2_vpub_fn") is not None:
+                    raw_vp = kwargs["stage2_vpub_fn"]
+
+                    def _wrapped_vp(*a: Any, **kw: Any) -> Any:
+                        call_counts["vpub"] += 1
+                        return raw_vp(*a, **kw)
+
+                    kwargs["stage2_vpub_fn"] = _wrapped_vp
+                if kwargs.get("stage2_vpub_flat_jits"):
+                    wrapped_flat: dict[int, Any] = {}
+                    for bk, raw_fn in dict(kwargs["stage2_vpub_flat_jits"]).items():
+
+                        def _make_w(fn: Any) -> Any:
+                            def _w(*a: Any, **kw: Any) -> Any:
+                                call_counts["vpub"] += 1
+                                return fn(*a, **kw)
+
+                            return _w
+
+                        wrapped_flat[bk] = _make_w(raw_fn)
+                    kwargs["stage2_vpub_flat_jits"] = wrapped_flat
+                if kwargs.get("infonce_score_fn") is not None:
+                    raw_ic = kwargs["infonce_score_fn"]
+
+                    def _wrapped_ic(*a: Any, **kw: Any) -> Any:
+                        call_counts["infonce"] += 1
+                        return raw_ic(*a, **kw)
+
+                    kwargs["infonce_score_fn"] = _wrapped_ic
+                super().__init__(*args, **kwargs)
+
+        V72ModelConfig.from_preset = classmethod(_tiny_from_preset)  # type: ignore[method-assign]
+        eval_search_tpu.NativeBeliefSearchAdapter = _CountingAdapter  # type: ignore[misc]
+        try:
+            summary = eval_search_tpu.evaluate_search_tpu(cfg_v7)
+            assert int(summary["search_wire_version"]) == 7
+            assert summary["search_open_leaf_mode"] == "vpub_actor"
+            assert summary["search_skip_stage1_privq"] is True
+            assert int(summary["games_completed"]) >= 4
+            assert int(summary["search_stage2_turns"]) > 0
+            assert call_counts["vpub"] > 0, f"Expected positive V_pub calls, got {call_counts}"
+            assert call_counts["infonce"] > 0, f"Expected positive InfoNCE calls, got {call_counts}"
+            assert 0.0 < float(summary["infonce_ess_frac"]) <= 1.0
+            assert int(summary["opd_roots_dumped"]) > 0
+            assert int(summary["opd_shards_written"]) >= 1
+
+            shards = sorted(opd_dir.glob("shard_*.npz"))
+            assert shards, f"Expected >= 1 OPD shard in {opd_dir}"
+            expected_keys = set(
+                eval_search_tpu.OpdShardWriter.SHARD_KEYS
+                + eval_search_tpu.OpdShardWriter.V73_EXTRA_KEYS
+            )
+            total_rows = 0
+            for sp in shards:
+                with np.load(sp) as data:
+                    assert set(data.files) == expected_keys
+                    n_rows = int(data["legal_counts"].shape[0])
+                    assert n_rows > 0
+                    total_rows += n_rows
+                    assert data["events_u32"].shape == (n_rows, MAX_EVENTS_V73)
+                    assert data["events_u32"].dtype == np.uint32
+                    assert data["tok_ext_u16"].shape == (n_rows, SEQ_LEN, TOK_EXT_COLS_V73)
+                    assert data["tok_ext_u16"].dtype == np.uint16
+                    assert data["cand_feat_u16"].shape == (
+                        n_rows,
+                        MAX_ACTIONS_BK,
+                        CAND_FEAT_COLS_V73,
+                    )
+                    assert data["cand_feat_u16"].dtype == np.uint16
+                    assert bool(np.all(np.isfinite(data["sigma_star"])))
+                    assert bool(np.all(np.isfinite(data["q_completed"])))
+            assert total_rows == int(summary["opd_roots_dumped"])
+
+            # Fail-closed guard (a): v6 vpub_ckpt rejected under wire_version=7.
+            _expect_value_error(
+                "vpub_ckpt wire_version mismatch",
+                lambda: eval_search_tpu.evaluate_search_tpu(
+                    replace(cfg_v7, vpub_ckpt=str(vpub_v6_path), dump_opd_shards_out="")
+                ),
+            )
+            # Fail-closed guard (b): v6 infonce_rescorer_ckpt rejected under wire_version=7.
+            _expect_value_error(
+                "infonce_rescorer_ckpt wire_version mismatch",
+                lambda: eval_search_tpu.evaluate_search_tpu(
+                    replace(cfg_v7, infonce_rescorer_ckpt=str(ic_v6_path), dump_opd_shards_out="")
+                ),
+            )
+            # Fail-closed guard (c): infonce_rescorer_ckpt with k_prop <= k_worlds rejected.
+            _expect_value_error(
+                "--k-prop > --k-worlds",
+                lambda: eval_search_tpu.evaluate_search_tpu(
+                    replace(cfg_v7, k_prop=4, k_worlds=4, dump_opd_shards_out="")
+                ),
+            )
+            # Fail-closed guard (d): mismatched actor_width in infonce_rescorer_ckpt rejected.
+            _expect_value_error(
+                "actor_width mismatch",
+                lambda: eval_search_tpu.evaluate_search_tpu(
+                    replace(
+                        cfg_v7,
+                        infonce_rescorer_ckpt=str(ic_bad_w_path),
+                        dump_opd_shards_out="",
+                    )
+                ),
+            )
+            # Fail-closed guard (e): select_actions with wire_version=7 and tok_ext_u16=None.
+            coord_guard = eval_search_tpu.DesignCSearchCoordinator(
+                replace(cfg_v7, dump_opd_shards_out=""),
+                actor_forward_fn=lambda *_: {
+                    "action_logits": np.zeros((1, MAX_ACTIONS_BK), dtype=np.float32)
+                },
+            )
+            try:
+                _expect_value_error(
+                    "tok_ext_u16",
+                    lambda: coord_guard.select_actions(
+                        np.zeros((1, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16),
+                        np.zeros((1, MAX_EVENTS_V73), dtype=np.uint32),
+                        np.ones((1,), dtype=np.int32),
+                        np.zeros((1, MAX_ACTIONS_BK, 16), dtype=np.int8),
+                        np.ones((1,), dtype=np.int32),
+                        tok_ext_u16=None,
+                        cand_feat_u16=np.zeros(
+                            (1, MAX_ACTIONS_BK, CAND_FEAT_COLS_V73), dtype=np.uint16
+                        ),
+                    ),
+                )
+            finally:
+                coord_guard.close()
+        finally:
+            V72ModelConfig.from_preset = orig_from_preset_desc  # type: ignore[method-assign]
+            eval_search_tpu.NativeBeliefSearchAdapter = orig_adapter_cls  # type: ignore[misc]
+
+    if tmp_path is not None:
+        _run(tmp_path)
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            _run(Path(td))
+
+
+def test_rank2_infonce_unique_pps_ht_unbiased_and_ess_floor() -> None:
+    """Verify Rank #2 Unique-PPS InfoNCE resampling: zero dupes, ESS floor, HT unbiasedness, edge cases."""
+    rng = np.random.default_rng(20261220)
+    g_sz, k_prop, k_out = 4, 192, 32
+    w_in = np.zeros((g_sz, k_prop, 4, 37), dtype=np.uint8)
+    for g in range(g_sz):
+        w_in[g, :, 0, 0] = np.arange(k_prop, dtype=np.uint8)
+        w_in[g, :, 0, 1] = np.uint8(g)
+    wv_in = np.ones((g_sz, k_prop), dtype=np.uint8)
+    scores = rng.normal(0.0, 0.35, size=(g_sz, k_prop)).astype(np.float32)
+    # Inject skewed spikes so raw ESS << 0.35 while retaining certainty-set worlds after tempering.
+    scores[0, 0:3] = [8.2, 7.1, 6.2]
+    scores[1, 10:14] = [7.8, 7.0, 6.4, 5.8]
+    scores[2, 50:52] = [8.6, 6.8]
+    scores[3, 20:23] = [8.0, 7.2, 6.1]
+    wv_in[3, :12] = 0
+    scores[3, :12] = 500.0
+
+    # 1. Legacy mode (unique_pps=False, min_ess_frac=0.0): exact zero ll_out & bit-identity.
+    w_leg, wv_leg, ll_leg, ess_leg = eval_search_tpu._infonce_systematic_resample_np(
+        w_in, wv_in, scores, k_out=k_out, temp=1.0, seed=42, unique_pps=False, min_ess_frac=0.0
+    )
+    assert np.array_equal(ll_leg, np.zeros((g_sz, k_out), dtype=np.float32))
+    assert np.all(wv_leg == 1)
+    assert bool(np.all(ess_leg < 0.10)), f"Expected skewed raw ESS < 0.10, got {ess_leg}"
+    assert int(np.min(w_leg[3, :, 0, 0])) >= 12
+
+    # 2. Unique-PPS mode (unique_pps=True, min_ess_frac=0.35).
+    min_ess = 0.35
+    w_pps, wv_pps, ll_pps, ess_pps = eval_search_tpu._infonce_systematic_resample_np(
+        w_in, wv_in, scores, k_out=k_out, temp=1.0, seed=42, unique_pps=True, min_ess_frac=min_ess
+    )
+    assert bool(np.all(wv_pps == 1))
+    assert bool(np.all(np.isfinite(ll_pps))) and bool(np.all(np.isfinite(ess_pps)))
+    for g in range(g_sz):
+        idx_g = w_pps[g, :, 0, 0].astype(np.int64)
+        # (a) Strictly unique indices (0 duplicates) and zero invalid selections.
+        assert len(set(idx_g.tolist())) == k_out, f"Root {g}: duplicate worlds in {idx_g}"
+        if g == 3:
+            assert int(np.min(idx_g)) >= 12
+        # (b) Tempered Kish-ESS meets floor.
+        assert float(ess_pps[g]) >= 0.349, f"Root {g}: ess_frac={ess_pps[g]} < 0.349"
+        # (c) Finite, non-constant log importance weights with normalized softmax == 1.0.
+        ll_g = ll_pps[g].astype(np.float64)
+        assert float(np.ptp(ll_g)) > 1.0e-3, f"Root {g}: expected non-constant ll_out, got {ll_g}"
+        sm_g = np.exp(ll_g - float(np.max(ll_g)))
+        sm_g /= float(np.sum(sm_g))
+        assert abs(float(np.sum(sm_g)) - 1.0) < 1.0e-6
+        assert abs(float(np.sum(np.exp(ll_g))) - 1.0) < 1.0e-5
+
+    # (c) Unbiased Horvitz-Thompson expectation over 400 independent RNG draws.
+    f_vals = 0.5 * np.sin(np.arange(k_prop, dtype=np.float64) * 0.23) + 0.5 * np.cos(
+        np.arange(k_prop, dtype=np.float64) * 0.07
+    )
+    exact_exp = np.zeros((g_sz,), dtype=np.float64)
+    for g in range(g_sz):
+        valid_idx = np.flatnonzero(wv_in[g] > 0)
+        s_v = scores[g, valid_idx].astype(np.float64)
+        p_v, ess_r = eval_search_tpu._softmax_and_ess_f64(s_v, 1.0)
+        if ess_r < min_ess:
+            lo, hi = 1.0, 64.0
+            for _ in range(10):
+                mid = 0.5 * (lo + hi)
+                if eval_search_tpu._softmax_and_ess_f64(s_v, mid)[1] >= min_ess:
+                    hi = mid
+                else:
+                    lo = mid
+            p_v, ess_r = eval_search_tpu._softmax_and_ess_f64(s_v, hi)
+        assert abs(float(ess_pps[g]) - ess_r) < 1.0e-5
+        exact_exp[g] = float(np.sum(p_v * f_vals[valid_idx]))
+
+    n_draws = 400
+    ht_sum = np.zeros((g_sz,), dtype=np.float64)
+    for draw_i in range(n_draws):
+        wd, wvd, lld, _ = eval_search_tpu._infonce_systematic_resample_np(
+            w_in,
+            wv_in,
+            scores,
+            k_out=k_out,
+            temp=1.0,
+            seed=10000 + draw_i * 7919,
+            unique_pps=True,
+            min_ess_frac=min_ess,
+        )
+        assert bool(np.all(wvd == 1))
+        for g in range(g_sz):
+            idx_g = wd[g, :, 0, 0].astype(np.int64)
+            assert len(set(idx_g.tolist())) == k_out
+            ll_g = lld[g].astype(np.float64)
+            w_ht = np.exp(ll_g - float(np.max(ll_g)))
+            w_ht /= float(np.sum(w_ht))
+            ht_sum[g] += float(np.sum(w_ht * f_vals[idx_g]))
+
+    ht_mean = ht_sum / float(n_draws)
+    for g in range(g_sz):
+        err = abs(float(ht_mean[g] - exact_exp[g]))
+        assert err < 0.015, (
+            f"Root {g}: HT mean={ht_mean[g]:.5f} vs exact={exact_exp[g]:.5f} (err={err:.5f})"
+        )
+
+    # (d) Edge cases: n_valid == 0 and n_valid == 5 < K_out=32 succeed cleanly with zero NaN/Inf.
+    w_edge = w_in[:2].copy()
+    wv_edge = np.zeros((2, k_prop), dtype=np.uint8)
+    valid5 = [3, 17, 42, 99, 150]
+    wv_edge[1, valid5] = 1
+    sc_edge = scores[:2].copy()
+    sc_edge[1, valid5] = [4.0, 1.5, 0.2, -0.5, -2.0]
+
+    w_eo, wv_eo, ll_eo, ess_eo = eval_search_tpu._infonce_systematic_resample_np(
+        w_edge,
+        wv_edge,
+        sc_edge,
+        k_out=k_out,
+        temp=1.0,
+        seed=777,
+        unique_pps=True,
+        min_ess_frac=min_ess,
+    )
+    assert bool(np.all(np.isfinite(ll_eo))) and bool(np.all(np.isfinite(ess_eo)))
+    assert bool(np.all(wv_eo[0] == 0)) and float(ess_eo[0]) == 0.0
+    assert bool(np.all(wv_eo[1, :5] == 1)) and bool(np.all(wv_eo[1, 5:] == 0))
+    assert w_eo[1, :5, 0, 0].astype(np.int64).tolist() == valid5
+    assert float(ess_eo[1]) > 0.0
+    wn_e, er_e, vf_e = eval_search_tpu._compute_ess_bayes_weights_np(ll_eo, wv_eo, 0.45)
+    assert bool(np.all(np.isfinite(wn_e))) and bool(np.all(np.isfinite(er_e)))
+    assert bool(np.all(wn_e[0] == 0.0)) and float(vf_e[0]) == 0.0
+    assert abs(float(np.sum(wn_e[1, :5])) - 1.0) < 1.0e-5 and bool(np.all(wn_e[1, 5:] == 0.0))
+
+
+def test_rank3_hybrid_sparta_z_min_and_risky_di_guard_parity() -> None:
+    """Verify Rank #3 Hybrid SPARTA-EV sparta_z_min + risky-DI guard & NumPy/JAX bit-exact parity."""
+    g_sz, k_w = 4, 32
+    sigma_epi = 0.006
+    lc = np.full((g_sz,), 3, dtype=np.int32)
+    desc = np.zeros((g_sz, MAX_ACTIONS_BK, 16), dtype=np.int8)
+    desc[:, :, DESC_COL_KIND] = KIND_DISCARD
+    for s_i in range(3):
+        desc[:, s_i, DESC_COL_PRIMARY_FACE] = s_i * 5
+
+    lg = np.full((g_sz, MAX_ACTIONS_BK), -30.0, dtype=np.float32)
+    lg[:, :3] = [math.log(0.55), math.log(0.40), math.log(0.05)]
+    sl = np.zeros((g_sz, MAX_ACTIONS_BK), dtype=np.bool_)
+    sl[:, :3] = True
+    w_unif = np.full((g_sz, k_w), 1.0 / float(k_w), dtype=np.float32)
+    ones_g = np.ones((g_sz,), dtype=np.float32)
+    tact = np.ones((g_sz,), dtype=np.bool_)
+
+    # Construct exact balanced +/-s world spreads around each root's target (dq, z_crn):
+    # var(E[d]) = s^2 / (K - 1), se_eff = sqrt(s^2 / 31 + sigma_epi^2) = dq / z_target.
+    targets = (
+        (0.018, 0.70),  # Root 0: low-SNR non-dealin discard
+        (0.018, 0.70),  # Root 1: low-SNR strong deal-in drop (exempt from sparta_z_min)
+        (0.025, 1.10),  # Root 2: suicidal risky deal-in push (2*0.010=0.020 default vs 0.045/1.50)
+        (0.065, 2.40),  # Root 3: high-confidence genuine risky push (passes tightened guard)
+    )
+    u_leaf = np.zeros((g_sz, k_w, MAX_ACTIONS_BK), dtype=np.float32)
+    u_leaf[:, :, 2] = -0.20
+    for g_i, (dq_t, z_t) in enumerate(targets):
+        se_req = dq_t / z_t
+        spread = math.sqrt((k_w - 1) * (se_req * se_req - sigma_epi * sigma_epi))
+        u_leaf[g_i, : k_w // 2, 1] = np.float32(dq_t + spread)
+        u_leaf[g_i, k_w // 2 :, 1] = np.float32(dq_t - spread)
+
+    di_bk = np.zeros((g_sz, MAX_ACTIONS_BK), dtype=np.float32)
+    di_bk[0, 0], di_bk[0, 1] = 0.00, 0.00
+    di_bk[1, 0], di_bk[1, 1] = 0.20, 0.05  # strong_di_drop (0.20 - 0.05 = 0.15 >= 0.04)
+    di_bk[2, 0], di_bk[2, 1] = 0.06, 0.40  # risky_disc (0.40 > 0.06 + 0.02)
+    di_bk[3, 0], di_bk[3, 1] = 0.05, 0.14  # risky_disc (0.14 > 0.05 + 0.02)
+
+    configs = (
+        (0.0, 0.0, 0.0, [1, 1, 1, 1], [True, True, True, True]),
+        (1.25, 0.045, 1.50, [0, 1, 0, 1], [False, True, False, True]),
+        (0.0, 0.045, 1.50, [1, 1, 0, 1], [True, True, False, True]),
+    )
+    for z_min, r_dq_min, r_z_min, exp_best, exp_ov in configs:
+        np_out = eval_search_tpu._run_stage2_post_np(
+            lg,
+            lc,
+            None,
+            w_unif,
+            ones_g,
+            ones_g,
+            shortlist_mask=sl,
+            u_leaf=u_leaf,
+            desc_bk=desc,
+            dealin_probs_bk=di_bk,
+            is_tactical_high=tact,
+            tau_opd=0.020,
+            beta_eq=0.0,
+            c_q=1.0,
+            sigma_epi=sigma_epi,
+            sparta_ev_mode=True,
+            sparta_dq_min=0.015,
+            sparta_dq_min_tactical=0.010,
+            sparta_z_min=z_min,
+            sparta_risky_di_dq_min=r_dq_min,
+            sparta_risky_di_z_min=r_z_min,
+            skip_stage1_privq=True,
+        )
+        jax_out = compute_purified_search_target(
+            jnp.asarray(lg),
+            jnp.asarray(lc),
+            None,
+            jnp.asarray(w_unif),
+            jnp.asarray(ones_g),
+            jnp.asarray(ones_g),
+            shortlist_mask=jnp.asarray(sl),
+            u_leaf=jnp.asarray(u_leaf),
+            desc_bk=jnp.asarray(desc),
+            dealin_probs_bk=jnp.asarray(di_bk),
+            is_tactical_high=jnp.asarray(tact),
+            tau_opd=0.020,
+            beta_eq=0.0,
+            c_q=1.0,
+            sigma_epi=sigma_epi,
+            sparta_ev_mode=True,
+            sparta_dq_min=0.015,
+            sparta_dq_min_tactical=0.010,
+            sparta_z_min=z_min,
+            sparta_risky_di_dq_min=r_dq_min,
+            sparta_risky_di_z_min=r_z_min,
+            skip_stage1_privq=True,
+        )
+
+        # Verify exact synthetic (dq, z_crn) calibration on both implementations.
+        exp_dq = np.array([t[0] for t in targets], dtype=np.float32)
+        exp_z = np.array([t[1] for t in targets], dtype=np.float32)
+        assert np.allclose(
+            np_out["q_completed"][:, 1] - np_out["q_completed"][:, 0], exp_dq, atol=1.0e-5
+        )
+        assert np.allclose(np_out["z_crn"], exp_z, atol=1.0e-4)
+        assert np.allclose(np.asarray(jax_out.z_crn), exp_z, atol=1.0e-4)
+
+        exp_best_arr = np.array(exp_best, dtype=np.int32)
+        exp_ov_arr = np.array(exp_ov, dtype=np.bool_)
+        exp_rej_arr = ~exp_ov_arr
+        j_best = np.asarray(jax_out.best_idx, dtype=np.int32)
+        j_ov = np.asarray(jax_out.override_mask, dtype=np.bool_)
+        j_rej = np.asarray(jax_out.guard_rejected, dtype=np.bool_)
+
+        assert np.array_equal(np_out["best_action"], exp_best_arr), (
+            f"cfg=({z_min},{r_dq_min},{r_z_min}) np best={np_out['best_action']} exp={exp_best_arr}"
+        )
+        assert np.array_equal(np_out["override_mask"], exp_ov_arr)
+        assert np.array_equal(np_out["guard_rejected"], exp_rej_arr)
+        assert np.array_equal(j_best, np_out["best_action"])
+        assert np.array_equal(j_ov, np_out["override_mask"])
+        assert np.array_equal(j_rej, np_out["guard_rejected"])
+        assert float(np.max(np.abs(np_out["sigma_star"] - np.asarray(jax_out.sigma_star)))) < 1.0e-6
+        assert float(np.max(np.abs(np_out["dq_gain"] - np.asarray(jax_out.dq_gain)))) < 1.0e-6
+
+        # Rejected overrides must revert sigma_star cleanly to pi (OPD-P0-1).
+        pi_ref = np.array([0.55, 0.40, 0.05], dtype=np.float32)
+        for r_i in range(g_sz):
+            if exp_rej_arr[r_i]:
+                assert np.allclose(np_out["sigma_star"][r_i, :3], pi_ref, atol=1.0e-5)
+                assert np.allclose(np.asarray(jax_out.sigma_star)[r_i, :3], pi_ref, atol=1.0e-5)
+
+
 def main() -> int:
     tests = [
         test_hard_turn_mask_public_invariance_and_triggers,
@@ -4115,6 +4709,9 @@ def main() -> int:
         test_sol_fix2_ragged_stage2_wave_packing_and_paused_lanes,
         test_sol_fix4_async_vpub_cleanup_overlap_and_parity,
         test_sol_fix5_zeros_ban_dev_single_device_put_parity,
+        test_pathb_v73_vpub_infonce_opd_shards_and_guards,
+        test_rank2_infonce_unique_pps_ht_unbiased_and_ess_floor,
+        test_rank3_hybrid_sparta_z_min_and_risky_di_guard_parity,
         test_actor_minibatch_loss_opd_hook_parity_and_1ply_trainer,
     ]
     for fn in tests:

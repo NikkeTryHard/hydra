@@ -7,12 +7,17 @@ Run strictly on CPU so the local RTX 5070 GPU is never touched:
 from __future__ import annotations
 
 # ruff: noqa: E402
+import importlib
 import math
 import os
+import signal
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
@@ -26,9 +31,13 @@ os.environ.setdefault("JAX_COMPILATION_CACHE_MAX_SIZE", "4294967296")
 
 _TPU_PKG_ROOT = _REPO_ROOT / "hydra3_tpu"
 _TPU_SCRIPTS_DIR = _TPU_PKG_ROOT / "scripts"
+_TABLES_DIR = str(_REPO_ROOT / "mahcu" / "assets")
 for _p in (str(_TPU_PKG_ROOT), str(_TPU_SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+for _ext_dir in (_REPO_ROOT / "build" / "hydra3-tpu", _TPU_PKG_ROOT / "cpp" / "build"):
+    if _ext_dir.is_dir() and str(_ext_dir) not in sys.path:
+        sys.path.append(str(_ext_dir))
 
 import jax
 import jax.numpy as jnp
@@ -36,9 +45,15 @@ import numpy as np
 import train_infonce_rescorer_tpu as infonce_cli  # type: ignore[import-not-found]
 import train_vpub_tpu as vpub_cli  # type: ignore[import-not-found]
 from hydra3_tpu.config import (
+    CAND_FEAT_COLS_V73,
     MAX_EVENTS,
+    MAX_EVENTS_V72,
+    MAX_EVENTS_V73,
     PUBLIC_WIRE_WIDTH,
     SEQ_LEN,
+    TOK_EXT_COLS_V73,
+    WIRE_VERSION_V72,
+    WIRE_VERSION_V73,
     V72ModelConfig,
     payoff_vector,
 )
@@ -55,7 +70,17 @@ from hydra3_tpu.infonce_rescorer import (
     save_infonce_rescorer,
     score_worlds,
 )
-from hydra3_tpu.safetensors_io import count_params, expected_param_specs, init_model_params
+from hydra3_tpu.model import forward_model
+from hydra3_tpu.safetensors_io import (
+    V73_WIRE_KEYS,
+    count_params,
+    expected_param_specs,
+    init_model_params,
+    load_safetensors_metadata,
+    load_safetensors_params,
+    save_safetensors_params,
+)
+from safetensors import safe_open as st_safe_open
 
 
 def _assert_raises(exc_type: type[BaseException], match: str, fn: Callable[[], object]) -> None:
@@ -434,6 +459,645 @@ def test_forbidden_eval_seeds_rejected(tmp_path: Path | None = None) -> None:
             _run(Path(td))
 
 
+def _import_mahcu_tpu_ext() -> Any:
+    for ext_dir in (_REPO_ROOT / "build" / "hydra3-tpu", _TPU_PKG_ROOT / "cpp" / "build"):
+        if ext_dir.is_dir() and str(ext_dir) not in sys.path:
+            sys.path.append(str(ext_dir))
+    return importlib.import_module("_mahcu_tpu_ext")
+
+
+def _f32_to_bf16_u16_jax(arr: np.ndarray) -> jax.Array:
+    return jax.lax.bitcast_convert_type(jnp.asarray(arr, dtype=jnp.bfloat16), jnp.uint16)
+
+
+def _init_v73_actor_with_nonzero_wire_keys(
+    cfg: V72ModelConfig,
+    *,
+    seed: int,
+    wire_seed: int,
+    scale: float = 0.25,
+) -> dict[str, jax.Array]:
+    params = init_model_params(cfg, seed=seed, zero_init_v73=True)
+    rng = np.random.default_rng(wire_seed)
+    for k in V73_WIRE_KEYS:
+        assert k in params, f"Expected v7.3 wire key {k!r} in params"
+        shape = tuple(int(d) for d in params[k].shape)
+        arr = rng.normal(0.0, float(scale), size=shape).astype(np.float32)
+        params[k] = jnp.asarray(arr, dtype=jnp.float32)
+        assert float(np.max(np.abs(arr))) > 0.0
+    return params
+
+
+@contextmanager
+def _patch_tiny_preset_for_cli() -> Iterator[None]:
+    """Enable a fast CPU-sized `tiny` preset inside CLI trainers without touching source files."""
+    orig_from_preset = V72ModelConfig.from_preset
+    orig_vpub_resolve = vpub_cli.resolve_arch_from_ckpt
+    orig_infonce_resolve = infonce_cli.resolve_arch_from_ckpt
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _from_preset_with_tiny(
+        cls: type[V72ModelConfig],
+        name: str,
+        *,
+        is_priv_qcritic: bool = False,
+        enable_qboost_4seat: bool = False,
+        enable_graph_bias: bool = True,
+        wire_version: int = WIRE_VERSION_V72,
+    ) -> V72ModelConfig:
+        if name == "tiny":
+            return cls(
+                preset="tiny",
+                width=64,
+                depth=1,
+                heads=1,
+                ff_dim=128,
+                is_priv_qcritic=is_priv_qcritic,
+                enable_qboost_4seat=enable_qboost_4seat,
+                enable_graph_bias=enable_graph_bias,
+                wire_version=int(wire_version),
+            )
+        return orig_from_preset(
+            name,
+            is_priv_qcritic=is_priv_qcritic,
+            enable_qboost_4seat=enable_qboost_4seat,
+            enable_graph_bias=enable_graph_bias,
+            wire_version=wire_version,
+        )
+
+    def _wrap_resolve(
+        orig_fn: Callable[[str | Path, str], str],
+    ) -> Callable[[str | Path, str], str]:
+        def _resolve(ckpt_path: str | Path, requested: str = "auto") -> str:
+            with st_safe_open(str(ckpt_path), framework="numpy") as f:
+                width = int(f.get_slice("stem.w").get_shape()[0])
+            req = str(requested).strip().lower()
+            if width == 64 and req in ("auto", "tiny"):
+                return "tiny"
+            return orig_fn(ckpt_path, requested)
+
+        return _resolve
+
+    try:
+        with (
+            mock.patch.object(
+                V72ModelConfig, "from_preset", new=classmethod(_from_preset_with_tiny)
+            ),
+            mock.patch.object(vpub_cli, "resolve_arch_from_ckpt", _wrap_resolve(orig_vpub_resolve)),
+            mock.patch.object(
+                infonce_cli, "resolve_arch_from_ckpt", _wrap_resolve(orig_infonce_resolve)
+            ),
+        ):
+            yield
+    finally:
+        signal.signal(signal.SIGINT, orig_sigint)
+        signal.signal(signal.SIGTERM, orig_sigterm)
+
+
+def test_vpub_v73_e2e_selfplay_mixed_opp_and_tok_ext_sensitivity(
+    tmp_path: Path | None = None,
+) -> None:
+    """Verify Hydra 7.3 (`wire_version=7`) V_pub ring, `tok_ext` sensitivity, & mixed v7+v6 E2E."""
+
+    def _run(root: Path) -> None:
+        with _patch_tiny_preset_for_cli():
+            cfg_v7 = V72ModelConfig.from_preset(
+                "tiny", is_priv_qcritic=False, wire_version=WIRE_VERSION_V73
+            )
+            cfg_v6 = V72ModelConfig.from_preset(
+                "tiny", is_priv_qcritic=False, wire_version=WIRE_VERSION_V72
+            )
+            assert cfg_v7.wire_version == WIRE_VERSION_V73
+            assert cfg_v7.max_events == MAX_EVENTS_V73 == 96
+            assert cfg_v6.wire_version == WIRE_VERSION_V72
+            assert cfg_v6.max_events == MAX_EVENTS_V72 == 72
+
+            hero_params = _init_v73_actor_with_nonzero_wire_keys(
+                cfg_v7, seed=7301, wire_seed=73010, scale=0.25
+            )
+            opp_v7_params = _init_v73_actor_with_nonzero_wire_keys(
+                cfg_v7, seed=7302, wire_seed=73020, scale=0.25
+            )
+            opp_v6_params = init_model_params(cfg_v6, seed=7303)
+            for k in V73_WIRE_KEYS:
+                assert k not in opp_v6_params
+
+            hero_ckpt = root / "hero_v7.safetensors"
+            opp_v7_ckpt = root / "opp_v7.safetensors"
+            opp_v6_ckpt = root / "opp_v6.safetensors"
+            out_ckpt = root / "actor_vpub_v7.safetensors"
+            out_dir = root / "vpub_v7_logs"
+
+            save_safetensors_params(hero_ckpt, hero_params, cfg=cfg_v7)
+            save_safetensors_params(opp_v7_ckpt, opp_v7_params, cfg=cfg_v7)
+            save_safetensors_params(opp_v6_ckpt, opp_v6_params, cfg=cfg_v6)
+
+            opp_v6_meta = load_safetensors_metadata(opp_v6_ckpt)
+            assert opp_v6_meta["wire_version"] == "6"
+            assert opp_v6_meta["max_events"] == "72"
+            opp_v6_upgraded = load_safetensors_params(opp_v6_ckpt, cfg_v7)
+            for k in V73_WIRE_KEYS:
+                assert float(np.max(np.abs(np.asarray(opp_v6_upgraded[k])))) == 0.0
+
+            # 1. Verify VPubRingBuffer(..., wire_version=7) shapes & sample_batch tok_ext_u16.
+            rng = np.random.default_rng(7304)
+            ring7 = vpub_cli.VPubRingBuffer(capacity=16, wire_version=WIRE_VERSION_V73)
+            assert ring7.events_u32.shape == (16, MAX_EVENTS_V73)
+            assert ring7.tok_ext_u16 is not None
+            assert ring7.tok_ext_u16.shape == (16, SEQ_LEN, TOK_EXT_COLS_V73)
+
+            ring6 = vpub_cli.VPubRingBuffer(capacity=8)
+            assert ring6.events_u32.shape == (8, MAX_EVENTS_V72)
+            assert ring6.tok_ext_u16 is None
+
+            recs: list[Any] = []
+            for i in range(6):
+                tok_pub_i = np.asarray(
+                    _f32_to_bf16_u16_jax(
+                        rng.normal(0.0, 0.3, (SEQ_LEN, PUBLIC_WIRE_WIDTH)).astype(np.float32)
+                    ),
+                    dtype=np.uint16,
+                )
+                tok_ext_i = np.asarray(
+                    _f32_to_bf16_u16_jax(
+                        rng.normal(0.0, 0.5, (SEQ_LEN, TOK_EXT_COLS_V73)).astype(np.float32)
+                    ),
+                    dtype=np.uint16,
+                )
+                ev_i = np.zeros((MAX_EVENTS_V73,), dtype=np.uint32)
+                ev_i[0] = np.uint32((0 & 3) | (1 << 2) | (4 << 6) | (1 << 13))
+                recs.append(
+                    vpub_cli._PendingHeroState(
+                        actor_seat=i & 3,
+                        tok_pub_u16=tok_pub_i,
+                        events_u32=ev_i,
+                        event_lens=1,
+                        scores_at_t=np.array(
+                            [25000.0, 25000.0, 25000.0, 25000.0], dtype=np.float32
+                        ),
+                        tok_ext_u16=tok_ext_i,
+                    )
+                )
+            added = ring7.append_hanchan(
+                recs,
+                np.array([0, 1, 2, 3], dtype=np.int8),
+                np.array([34000.0, 27000.0, 22000.0, 17000.0], dtype=np.float32),
+            )
+            assert added == len(recs)
+            sampled = ring7.sample_batch(np.random.default_rng(7305), mb_size=4)
+            assert "tok_ext_u16" in sampled
+            assert sampled["tok_ext_u16"].shape == (4, SEQ_LEN, TOK_EXT_COLS_V73)
+            assert sampled["events_u32"].shape == (4, MAX_EVENTS_V73)
+            assert bool(np.any(sampled["tok_ext_u16"] != 0))
+
+            bad_rec = vpub_cli._PendingHeroState(
+                actor_seat=0,
+                tok_pub_u16=recs[0].tok_pub_u16,
+                events_u32=recs[0].events_u32,
+                event_lens=1,
+                scores_at_t=recs[0].scores_at_t,
+                tok_ext_u16=None,
+            )
+            _assert_raises(
+                ValueError,
+                "tok_ext_u16",
+                lambda: ring7.append_hanchan(
+                    [bad_rec],
+                    np.array([0, 1, 2, 3], dtype=np.int8),
+                    np.array([34000.0, 27000.0, 22000.0, 17000.0], dtype=np.float32),
+                ),
+            )
+
+            # 2. Verify vpub_encode_frozen depends numerically on tok_ext_u16 (stem.w_ext active).
+            tok_pub_j = jnp.asarray(sampled["tok_pub_u16"])
+            ev_j = jnp.asarray(sampled["events_u32"])
+            el_j = jnp.asarray(sampled["event_lens"])
+            tok_ext_nz_j = jnp.asarray(sampled["tok_ext_u16"])
+            tok_ext_zero_j = jnp.zeros_like(tok_ext_nz_j)
+
+            enc_zero, orig_b0 = vpub_cli.vpub_encode_frozen(
+                hero_params,
+                cfg_v7,
+                tok_pub_j,
+                ev_j,
+                el_j,
+                tok_ext_u16=tok_ext_zero_j,
+                kernel_ops={},
+            )
+            enc_nz, orig_b1 = vpub_cli.vpub_encode_frozen(
+                hero_params,
+                cfg_v7,
+                tok_pub_j,
+                ev_j,
+                el_j,
+                tok_ext_u16=tok_ext_nz_j,
+                kernel_ops={},
+            )
+            assert orig_b0 == orig_b1 == 4
+            assert bool(jnp.all(jnp.isfinite(enc_zero))) and bool(jnp.all(jnp.isfinite(enc_nz)))
+            enc_diff = float(
+                np.max(
+                    np.abs(
+                        np.asarray(enc_nz, dtype=np.float32)
+                        - np.asarray(enc_zero, dtype=np.float32)
+                    )
+                )
+            )
+            assert enc_diff > 1.0e-3, (
+                "Expected vpub_encode_frozen to depend on tok_ext_u16 via stem.w_ext, "
+                f"got max_diff={enc_diff:.3e}"
+            )
+
+            # 3. Run 2-gen run_vpub_training on wire_version=7 with mixed v7 + legacy v6 opponents.
+            vpub_args = vpub_cli.build_arg_parser().parse_args(
+                [
+                    "--actor-ckpt",
+                    str(hero_ckpt),
+                    "--opp-ckpts",
+                    f"{opp_v7_ckpt},{opp_v6_ckpt}",
+                    "--tables-dir",
+                    _TABLES_DIR,
+                    "--out-ckpt",
+                    str(out_ckpt),
+                    "--out-dir",
+                    str(out_dir),
+                    "--wire-version",
+                    "7",
+                    "--gens",
+                    "2",
+                    "--batch-per-cohort",
+                    "8",
+                    "--num-cohorts",
+                    "1",
+                    "--num-threads",
+                    "2",
+                    "--mb-size",
+                    "8",
+                    "--decisions-per-gen",
+                    "16",
+                    "--updates-per-gen",
+                    "2",
+                    "--ring-capacity",
+                    "256",
+                    "--mixed-table-frac",
+                    "0.75",
+                    "--val-games",
+                    "2",
+                    "--max-val-states",
+                    "16",
+                    "--eval-every",
+                    "1",
+                    "--seed",
+                    "410731",
+                    "--val-seed",
+                    "420731",
+                    "--no-use-tier2-pallas",
+                ]
+            )
+            summary = vpub_cli.run_vpub_training(vpub_args)
+            assert summary["wire_version"] == WIRE_VERSION_V73
+            assert summary["max_events"] == MAX_EVENTS_V73
+            assert summary["gens_completed"] == 2
+            assert summary["max_policy_logit_diff"] == 0.0
+            assert out_ckpt.is_file()
+
+            # 4. Assert metadata, bit-identical V73_WIRE_KEYS, and zero policy logit drift.
+            out_meta = load_safetensors_metadata(out_ckpt)
+            assert out_meta["wire_version"] == "7"
+            assert out_meta["max_events"] == "96"
+
+            loaded_out = load_safetensors_params(out_ckpt, cfg_v7)
+            for k in V73_WIRE_KEYS:
+                assert k in loaded_out
+                assert np.array_equal(np.asarray(hero_params[k]), np.asarray(loaded_out[k])), (
+                    f"Output V_pub checkpoint modified frozen v7.3 key {k!r}"
+                )
+                assert float(np.max(np.abs(np.asarray(loaded_out[k])))) > 0.0
+            assert vpub_cli.verify_policy_bit_identical(hero_params, loaded_out, cfg_v7) == 0.0
+
+    if tmp_path is not None:
+        _run(tmp_path)
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            _run(Path(td))
+
+
+def test_infonce_v73_e2e_save_load_metadata_and_tok_ext_sensitivity(
+    tmp_path: Path | None = None,
+) -> None:
+    """Verify InfoNCE v7.3 metadata, flat_part4 unpack parity, E2E training, & tok_ext flow."""
+
+    def _run(root: Path) -> None:
+        # 1. Verify save_infonce_rescorer wire_version metadata (v7, default v6, invalid 99).
+        res_cfg = InfoNCERescorerConfig(
+            actor_width=64, width=64, depth=1, heads=2, ff_dim=128, dropout=0.2
+        )
+        res_params = init_infonce_rescorer_params(res_cfg, jax.random.PRNGKey(7310))
+
+        ckpt_v7 = root / "rescorer_v7.safetensors"
+        save_infonce_rescorer(ckpt_v7, res_params, res_cfg, wire_version=WIRE_VERSION_V73)
+        loaded_p7, loaded_c7, meta7 = load_infonce_rescorer(ckpt_v7)
+        assert loaded_c7 == res_cfg
+        assert meta7["wire_version"] == "7"
+        assert meta7["max_events"] == "96"
+        for k in res_params:
+            assert np.array_equal(np.asarray(res_params[k]), np.asarray(loaded_p7[k]))
+
+        ckpt_v6_def = root / "rescorer_default.safetensors"
+        save_infonce_rescorer(ckpt_v6_def, res_params, res_cfg)
+        _, loaded_c6, meta6 = load_infonce_rescorer(ckpt_v6_def)
+        assert loaded_c6 == res_cfg
+        assert meta6["wire_version"] == "6"
+        assert meta6["max_events"] == "72"
+
+        _assert_raises(
+            ValueError,
+            "wire_version",
+            lambda: save_infonce_rescorer(
+                root / "rescorer_bad.safetensors", res_params, res_cfg, wire_version=99
+            ),
+        )
+
+        # 2. Verify _unpack_flat_part4(..., wire_version=7) bit-for-bit against MahCuTpuPool views.
+        mext = _import_mahcu_tpu_ext()
+        bc_fp4 = 8
+        pool = mext.MahCuTpuPool(
+            _TABLES_DIR,
+            batch_per_cohort=bc_fp4,
+            num_cohorts=1,
+            num_threads=2,
+            seed=7321,
+            privq_factorization_a=True,
+            wire_version=WIRE_VERSION_V73,
+        )
+        pool.reset_cohort(0, True, True)
+        ar_fp4 = np.arange(bc_fp4, dtype=np.int32)
+        for _ in range(12):
+            v_step = pool.views(0)
+            acts_step = np.ascontiguousarray(v_step["cand_action_id_bk"][ar_fp4, 0], dtype=np.int32)
+            pool.step_and_encode(
+                0, acts_step, encode_priv=False, auto_reset=True, skip_compact=True
+            )
+
+        view = pool.views(0)
+        bucket_id = np.array([0, 1, 2, 3, 0, 1, 2, 3], dtype=np.uint8)
+        bs4 = (6, 4, 4, 4)
+        slices7 = mext.flat_part4_slices(*bs4, wire_version=WIRE_VERSION_V73)
+        flat_u32, counts4, overflow, g0, g1, g2, g3 = pool.pack_rollout_step_flat_3opp_u32(
+            0, bucket_id, *bs4
+        )
+        assert not bool(overflow)
+        assert [int(c) for c in counts4] == [2, 2, 2, 2]
+
+        flat_j = jnp.asarray(np.array(flat_u32, copy=True), dtype=jnp.uint32)
+        view_tok = np.asarray(view["tok_pub_pad128_u16"], dtype=np.uint16)
+        view_ev = np.asarray(view["events_u32"], dtype=np.uint32)
+        view_el = np.asarray(view["event_lens"], dtype=np.int32)
+        view_desc = np.asarray(view["desc_bk"], dtype=np.int8)
+        view_lc = np.asarray(view["legal_counts"], dtype=np.int32)
+        view_tok_ext = np.asarray(view["tok_ext_u16"], dtype=np.uint16)
+        view_cand_feat = np.asarray(view["cand_feat_u16"], dtype=np.uint16)
+        assert view_ev.shape == (bc_fp4, MAX_EVENTS_V73)
+        assert view_tok_ext.shape == (bc_fp4, SEQ_LEN, TOK_EXT_COLS_V73)
+        assert view_cand_feat.shape == (bc_fp4, 32, CAND_FEAT_COLS_V73)
+        assert bool(np.any(view_ev != 0))
+        assert bool(np.any(view_tok_ext != 0))
+        assert bool(np.any(view_cand_feat != 0))
+
+        gids_all = (g0, g1, g2, g3)
+        for mod_name, unpack_fn in (
+            ("train_vpub_tpu", vpub_cli._unpack_flat_part4),
+            ("train_infonce_rescorer_tpu", infonce_cli._unpack_flat_part4),
+        ):
+            unpacked = unpack_fn(flat_j, bs4, slices7, wire_version=WIRE_VERSION_V73)
+            assert len(unpacked) == 4
+            for bk_idx, (bk_tuple, gids_arr) in enumerate(zip(unpacked, gids_all)):
+                tok_k, ev_k, el_k, desc_k, lc_k, tok_ext_k, cand_feat_k = bk_tuple
+                b_cap = bs4[bk_idx]
+                c_k = int(counts4[bk_idx])
+                g_sel = np.asarray(gids_arr[:c_k], dtype=np.int32)
+
+                assert tok_ext_k is not None and cand_feat_k is not None
+                assert tok_k.shape == (b_cap, SEQ_LEN, PUBLIC_WIRE_WIDTH)
+                assert ev_k.shape == (b_cap, MAX_EVENTS_V73)
+                assert tok_ext_k.shape == (b_cap, SEQ_LEN, TOK_EXT_COLS_V73)
+                assert cand_feat_k.shape == (b_cap, 32, CAND_FEAT_COLS_V73)
+
+                assert np.array_equal(np.asarray(tok_k[:c_k]), view_tok[g_sel]), (
+                    f"{mod_name} bucket {bk_idx} tok_u16 mismatch"
+                )
+                assert np.array_equal(np.asarray(ev_k[:c_k]), view_ev[g_sel]), (
+                    f"{mod_name} bucket {bk_idx} events_u32 mismatch"
+                )
+                assert np.array_equal(np.asarray(el_k[:c_k]), view_el[g_sel]), (
+                    f"{mod_name} bucket {bk_idx} event_lens mismatch"
+                )
+                assert np.array_equal(np.asarray(desc_k[:c_k]), view_desc[g_sel]), (
+                    f"{mod_name} bucket {bk_idx} desc_bk mismatch"
+                )
+                assert np.array_equal(np.asarray(lc_k[:c_k]), view_lc[g_sel]), (
+                    f"{mod_name} bucket {bk_idx} legal_counts mismatch"
+                )
+                assert np.array_equal(np.asarray(tok_ext_k[:c_k]), view_tok_ext[g_sel]), (
+                    f"{mod_name} bucket {bk_idx} tok_ext_u16 mismatch"
+                )
+                assert np.array_equal(np.asarray(cand_feat_k[:c_k]), view_cand_feat[g_sel]), (
+                    f"{mod_name} bucket {bk_idx} cand_feat_u16 mismatch"
+                )
+
+        # 3. End-to-end 2-gen run_infonce_training on wire_version=7 with tiny Hero + opp ckpt.
+        with _patch_tiny_preset_for_cli():
+            cfg_v7 = V72ModelConfig.from_preset(
+                "tiny", is_priv_qcritic=False, wire_version=WIRE_VERSION_V73
+            )
+            hero_params = _init_v73_actor_with_nonzero_wire_keys(
+                cfg_v7, seed=7331, wire_seed=73310, scale=0.25
+            )
+            opp_v7_params = _init_v73_actor_with_nonzero_wire_keys(
+                cfg_v7, seed=7332, wire_seed=73320, scale=0.25
+            )
+            hero_ckpt = root / "infonce_hero_v7.safetensors"
+            opp_v7_ckpt = root / "infonce_opp_v7.safetensors"
+            out_ckpt = root / "infonce_rescorer_v7.safetensors"
+            out_dir = root / "infonce_v7_logs"
+
+            save_safetensors_params(hero_ckpt, hero_params, cfg=cfg_v7)
+            save_safetensors_params(opp_v7_ckpt, opp_v7_params, cfg=cfg_v7)
+
+            infonce_args = infonce_cli.build_arg_parser().parse_args(
+                [
+                    "--actor-ckpt",
+                    str(hero_ckpt),
+                    "--opp-ckpts",
+                    str(opp_v7_ckpt),
+                    "--tables-dir",
+                    _TABLES_DIR,
+                    "--out-ckpt",
+                    str(out_ckpt),
+                    "--out-dir",
+                    str(out_dir),
+                    "--wire-version",
+                    "7",
+                    "--width",
+                    "64",
+                    "--depth",
+                    "1",
+                    "--heads",
+                    "2",
+                    "--ff-dim",
+                    "128",
+                    "--dropout",
+                    "0.2",
+                    "--k-neg",
+                    "7",
+                    "--val-k-prop",
+                    "8",
+                    "--gens",
+                    "2",
+                    "--roots-per-gen",
+                    "16",
+                    "--ring-capacity",
+                    "32",
+                    "--mb-roots",
+                    "8",
+                    "--updates-per-gen",
+                    "2",
+                    "--encode-chunk-size",
+                    "8",
+                    "--batch-per-cohort",
+                    "8",
+                    "--num-cohorts",
+                    "1",
+                    "--num-threads",
+                    "2",
+                    "--mixed-table-frac",
+                    "0.75",
+                    "--val-roots",
+                    "16",
+                    "--val-mb",
+                    "8",
+                    "--eval-every",
+                    "1",
+                    "--seed",
+                    "450731",
+                    "--val-seed",
+                    "460731",
+                    "--no-use-tier2-pallas",
+                ]
+            )
+            summary = infonce_cli.run_infonce_training(infonce_args)
+            assert summary["wire_version"] == WIRE_VERSION_V73
+            assert summary["max_events"] == MAX_EVENTS_V73
+            assert summary["gens_completed"] == 2
+            assert out_ckpt.is_file()
+
+            # 4. Reload saved InfoNCE checkpoint + verify metadata & forward_model tok_ext flow.
+            loaded_res_p, loaded_res_cfg, loaded_res_meta = load_infonce_rescorer(out_ckpt)
+            assert loaded_res_cfg.actor_width == cfg_v7.width
+            assert loaded_res_cfg.width == 64
+            assert loaded_res_cfg.depth == 1
+            assert loaded_res_cfg.heads == 2
+            assert loaded_res_cfg.ff_dim == 128
+            assert loaded_res_meta["wire_version"] == "7"
+            assert loaded_res_meta["max_events"] == "96"
+
+            rng_s = np.random.default_rng(7335)
+            tok_bf16 = jnp.asarray(
+                rng_s.normal(0.0, 0.3, (4, SEQ_LEN, PUBLIC_WIRE_WIDTH)).astype(np.float32),
+                dtype=jnp.bfloat16,
+            )
+            tok_ext_nz = jnp.asarray(
+                rng_s.normal(0.0, 0.5, (4, SEQ_LEN, TOK_EXT_COLS_V73)).astype(np.float32),
+                dtype=jnp.bfloat16,
+            )
+            tok_ext_zero = jnp.zeros((4, SEQ_LEN, TOK_EXT_COLS_V73), dtype=jnp.bfloat16)
+            ev_s = jnp.asarray(view_ev[:4], dtype=jnp.uint32)
+            el_s = jnp.asarray(view_el[:4], dtype=jnp.int32)
+            desc_s = jnp.asarray(view_desc[:4], dtype=jnp.int8)
+            lc_s = jnp.maximum(jnp.asarray(view_lc[:4], dtype=jnp.int32), jnp.int32(1))
+            cf_bf16 = jax.lax.bitcast_convert_type(
+                jnp.asarray(view_cand_feat[:4], dtype=jnp.uint16), jnp.bfloat16
+            )
+
+            out_zero = forward_model(
+                hero_params,
+                cfg_v7,
+                tok_bf16,
+                tokens_ext_bf16=tok_ext_zero,
+                events_u32=ev_s,
+                event_lens=el_s,
+                desc_bk=desc_s,
+                cand_feat_bf16=cf_bf16,
+                legal_counts=lc_s,
+                return_dense_bk=True,
+                skip_value_head=True,
+                skip_belief_heads=True,
+                kernel_ops={},
+            )
+            out_nz = forward_model(
+                hero_params,
+                cfg_v7,
+                tok_bf16,
+                tokens_ext_bf16=tok_ext_nz,
+                events_u32=ev_s,
+                event_lens=el_s,
+                desc_bk=desc_s,
+                cand_feat_bf16=cf_bf16,
+                legal_counts=lc_s,
+                return_dense_bk=True,
+                skip_value_head=True,
+                skip_belief_heads=True,
+                kernel_ops={},
+            )
+            assert out_zero.action_logits is not None and out_nz.action_logits is not None
+            enc_diff = float(
+                np.max(
+                    np.abs(
+                        np.asarray(out_nz.encoded, dtype=np.float32)
+                        - np.asarray(out_zero.encoded, dtype=np.float32)
+                    )
+                )
+            )
+            assert enc_diff > 1.0e-3, (
+                "Expected forward_model encoded to depend on tokens_ext_bf16, "
+                f"got max_diff={enc_diff:.3e}"
+            )
+            logit_diff = float(
+                np.max(
+                    np.abs(
+                        np.asarray(out_nz.action_logits, dtype=np.float32)
+                        - np.asarray(out_zero.action_logits, dtype=np.float32)
+                    )
+                )
+            )
+            assert logit_diff > 1.0e-4, (
+                "Expected forward_model action_logits to depend on tokens_ext_bf16, "
+                f"got max_diff={logit_diff:.3e}"
+            )
+
+            worlds_s = jnp.asarray(rng_s.integers(0, 3, size=(4, 8, 4, 37)), dtype=jnp.uint8)
+            sc_zero = score_worlds(
+                loaded_res_p, loaded_res_cfg, out_zero.encoded, worlds_s, dropout_rate=0.0
+            )
+            sc_nz = score_worlds(
+                loaded_res_p, loaded_res_cfg, out_nz.encoded, worlds_s, dropout_rate=0.0
+            )
+            assert sc_zero.shape == (4, 8) and sc_nz.shape == (4, 8)
+            assert bool(jnp.all(jnp.isfinite(sc_zero))) and bool(jnp.all(jnp.isfinite(sc_nz)))
+            sc_diff = float(np.max(np.abs(np.asarray(sc_nz) - np.asarray(sc_zero))))
+            assert sc_diff > 1.0e-5, (
+                "Expected reloaded InfoNCE rescorer scores to depend on tokens_ext_bf16, "
+                f"got max_diff={sc_diff:.3e}"
+            )
+
+    if tmp_path is not None:
+        _run(tmp_path)
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            _run(Path(td))
+
+
 def main() -> int:
     for fn in (
         test_infonce_param_count_shape_determinism_dropout_and_grads,
@@ -441,6 +1105,8 @@ def main() -> int:
         test_infonce_loss_drops_and_masks_duplicate_negatives,
         test_vpub_frozen_backbone_policy_bit_identical_and_simbav2_norms,
         test_forbidden_eval_seeds_rejected,
+        test_vpub_v73_e2e_selfplay_mixed_opp_and_tok_ext_sensitivity,
+        test_infonce_v73_e2e_save_load_metadata_and_tok_ext_sensitivity,
     ):
         fn()
         print(f"PASS: {fn.__name__}", flush=True)

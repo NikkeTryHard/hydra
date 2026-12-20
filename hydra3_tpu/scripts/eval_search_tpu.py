@@ -26,7 +26,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
 
-SearchMode = Literal["0ply", "stage1_privq", "design_c_2stage"]
+SearchMode = Literal["0ply", "stage1_privq", "design_c_2stage", "path_b"]
 _ORPHAN_FACES: tuple[int, ...] = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
 _ORPHAN_BITS: int = sum(1 << f for f in _ORPHAN_FACES)
 _GENBUTSU_COLS: tuple[int, ...] = (28, 34, 40, 96, 97, 98)
@@ -64,6 +64,22 @@ def _f32_to_bf16_u16_np(tok: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(((u32 + rounding_bias) >> np.uint32(16)).astype(np.uint16))
 
 
+def _softmax_and_ess_f64(s_v: np.ndarray, t_val: float) -> tuple[np.ndarray, float]:
+    """Compute float64 masked softmax probabilities and Kish-ESS fraction for 1 root."""
+    inv_tv = 1.0 / max(float(t_val), 1.0e-6)
+    sc_t = s_v * inv_tv
+    mx_t = float(np.max(sc_t))
+    ex_t = np.exp(np.maximum(sc_t - mx_t, -80.0))
+    se_t = float(np.sum(ex_t))
+    if se_t <= 1.0e-30:
+        p_v = np.full(s_v.shape, 1.0 / float(s_v.size), dtype=np.float64)
+    else:
+        p_v = ex_t / se_t
+    sum_p2_t = float(np.sum(p_v * p_v))
+    ess_r_t = (1.0 / max(sum_p2_t, 1.0e-30)) / float(s_v.size)
+    return p_v, ess_r_t
+
+
 def _infonce_systematic_resample_np(
     worlds_4x37: np.ndarray,
     world_valid: np.ndarray,
@@ -71,11 +87,20 @@ def _infonce_systematic_resample_np(
     k_out: int,
     temp: float,
     seed: int,
+    *,
+    unique_pps: bool = False,
+    min_ess_frac: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Rescore proposal worlds via masked softmax(scores / temp) and deterministic systematic resampling.
+    """Rescore proposal worlds via masked softmax(scores / temp) and deterministic resampling.
+
+    When `unique_pps=False` and `min_ess_frac <= 0.0`, performs bit-exact with-replacement
+    systematic resampling returning uniform zero `ll_out`. When `unique_pps=True`, applies
+    optional Kish-ESS tempering followed by Certainty-Set + Systematic-PPS without-replacement
+    Horvitz-Thompson selection, returning strictly distinct worlds and `log(max(w_j, 1e-12))`
+    importance weights in `ll_out`.
 
     Returns `(worlds_out [G, k_out, 4, 37] uint8, wv_out [G, k_out] uint8,
-    ll_out [G, k_out] float32 (uniform zeros), ess_frac [G] float32)`.
+    ll_out [G, k_out] float32, ess_frac [G] float32)`.
     """
     w_in = np.asarray(worlds_4x37, dtype=np.uint8)
     wv_in = np.asarray(world_valid, dtype=np.uint8)
@@ -89,49 +114,160 @@ def _infonce_systematic_resample_np(
     if g_sz == 0 or k_prop <= 0:
         return w_out, wv_out, ll_out, ess_frac
 
-    inv_t = np.float32(1.0 / max(float(temp), 1.0e-6))
-    valid = (wv_in > 0) & np.isfinite(sc_in)
-    n_valid = np.sum(valid, axis=-1)
-    scaled = np.where(valid, sc_in * inv_t, np.float32(-1.0e30))
-    mx = np.max(scaled, axis=-1, keepdims=True)
-    ex = np.where(valid, np.exp(np.maximum(scaled - mx, np.float32(-80.0))), np.float32(0.0))
-    se = np.sum(ex, axis=-1, keepdims=True)
-    p_w = np.where(
-        valid & (se > np.float32(1.0e-30)),
-        ex / np.maximum(se, np.float32(1.0e-30)),
-        np.float32(0.0),
-    )
-    sum_p2 = np.sum(p_w * p_w, axis=-1)
-    ess = np.where(
-        (n_valid > 0) & (sum_p2 > np.float32(1.0e-30)),
-        np.float32(1.0) / np.maximum(sum_p2, np.float32(1.0e-30)),
-        np.float32(0.0),
-    )
-    ess_frac = np.where(n_valid > 0, ess / np.maximum(n_valid.astype(np.float32), 1.0), 0.0).astype(
-        np.float32
-    )
+    min_ess_f = max(0.0, float(min_ess_frac))
+    if (not unique_pps) and (min_ess_f <= 0.0):
+        inv_t = np.float32(1.0 / max(float(temp), 1.0e-6))
+        valid = (wv_in > 0) & np.isfinite(sc_in)
+        n_valid = np.sum(valid, axis=-1)
+        scaled = np.where(valid, sc_in * inv_t, np.float32(-1.0e30))
+        mx = np.max(scaled, axis=-1, keepdims=True)
+        ex = np.where(valid, np.exp(np.maximum(scaled - mx, np.float32(-80.0))), np.float32(0.0))
+        se = np.sum(ex, axis=-1, keepdims=True)
+        p_w = np.where(
+            valid & (se > np.float32(1.0e-30)),
+            ex / np.maximum(se, np.float32(1.0e-30)),
+            np.float32(0.0),
+        )
+        sum_p2 = np.sum(p_w * p_w, axis=-1)
+        ess = np.where(
+            (n_valid > 0) & (sum_p2 > np.float32(1.0e-30)),
+            np.float32(1.0) / np.maximum(sum_p2, np.float32(1.0e-30)),
+            np.float32(0.0),
+        )
+        ess_frac = np.where(
+            n_valid > 0, ess / np.maximum(n_valid.astype(np.float32), 1.0), 0.0
+        ).astype(np.float32)
 
-    u_grid = np.arange(k_o, dtype=np.float64) / float(k_o)
+        u_grid = np.arange(k_o, dtype=np.float64) / float(k_o)
+        seed_u64 = int(seed) & ((1 << 64) - 1)
+        for g in range(g_sz):
+            if int(n_valid[g]) <= 0:
+                take = min(k_o, k_prop)
+                w_out[g, :take] = w_in[g, :take]
+                continue
+            # Deterministic SplitMix64 uniform offset u0 in [0, 1 / k_out).
+            z = (seed_u64 + ((g + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
+            z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & ((1 << 64) - 1)
+            z = z ^ (z >> 31)
+            u0 = (float(z >> 11) * (1.0 / float(1 << 53))) / float(k_o)
+            u_pts = u0 + u_grid
+            valid_idx = np.flatnonzero(valid[g])
+            last_v = int(valid_idx[-1])
+            cdf = np.cumsum(p_w[g].astype(np.float64))
+            cdf[last_v:] = 1.0
+            sel = np.clip(np.searchsorted(cdf, u_pts, side="right"), 0, last_v)
+            w_out[g] = w_in[g, sel]
+            wv_out[g] = 1
+        return w_out, wv_out, ll_out, ess_frac
+
+    valid = (wv_in > 0) & np.isfinite(sc_in)
+    t_base = max(float(temp), 1.0e-3) if min_ess_f > 0.0 else max(float(temp), 1.0e-6)
     seed_u64 = int(seed) & ((1 << 64) - 1)
     for g in range(g_sz):
-        if int(n_valid[g]) <= 0:
+        valid_idx = np.flatnonzero(valid[g])
+        n_v = int(valid_idx.size)
+        if n_v <= 0:
             take = min(k_o, k_prop)
             w_out[g, :take] = w_in[g, :take]
             continue
-        # Deterministic SplitMix64 uniform offset u0 in [0, 1 / k_out).
+
+        s_v = sc_in[g, valid_idx].astype(np.float64)
+        p_v, ess_r = _softmax_and_ess_f64(s_v, t_base)
+        if min_ess_f > 0.0 and n_v > k_o and ess_r < min_ess_f:
+            lo = t_base
+            hi = max(t_base * 64.0, 64.0)
+            for _ in range(10):
+                mid = 0.5 * (lo + hi)
+                _, ess_mid = _softmax_and_ess_f64(s_v, mid)
+                if ess_mid >= min_ess_f:
+                    hi = mid
+                else:
+                    lo = mid
+            p_v, ess_r = _softmax_and_ess_f64(s_v, hi)
+        ess_frac[g] = np.float32(ess_r)
+
+        # Deterministic SplitMix64 uniform u_unit in [0, 1).
         z = (seed_u64 + ((g + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
         z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
         z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & ((1 << 64) - 1)
         z = z ^ (z >> 31)
-        u0 = (float(z >> 11) * (1.0 / float(1 << 53))) / float(k_o)
-        u_pts = u0 + u_grid
-        valid_idx = np.flatnonzero(valid[g])
-        last_v = int(valid_idx[-1])
-        cdf = np.cumsum(p_w[g].astype(np.float64))
-        cdf[last_v:] = 1.0
-        sel = np.clip(np.searchsorted(cdf, u_pts, side="right"), 0, last_v)
-        w_out[g] = w_in[g, sel]
+        u_unit = float(z >> 11) * (1.0 / float(1 << 53))
+
+        if not unique_pps:
+            u_pts = (u_unit / float(k_o)) + (np.arange(k_o, dtype=np.float64) / float(k_o))
+            cdf = np.cumsum(p_v)
+            cdf[-1] = 1.0
+            sel_pos = np.clip(np.searchsorted(cdf, u_pts, side="right"), 0, n_v - 1)
+            w_out[g] = w_in[g, valid_idx[sel_pos]]
+            wv_out[g] = 1
+            continue
+
+        if n_v <= k_o:
+            w_out[g, :n_v] = w_in[g, valid_idx]
+            wv_out[g, :n_v] = 1
+            ll_out[g, :n_v] = np.log(np.maximum(p_v, 1.0e-12)).astype(np.float32)
+            if n_v < k_o:
+                # Pad deficit slots with valid tiles for C++ safety and mark invalid (weight 0).
+                w_out[g, n_v:] = w_in[g, valid_idx[0]]
+                wv_out[g, n_v:] = 0
+                ll_out[g, n_v:] = np.float32(np.log(1.0e-12))
+            continue
+
+        in_s = np.ones(n_v, dtype=np.bool_)
+        cert_locs: list[int] = []
+        k_rem = k_o
+        while k_rem > 0:
+            s_idx = np.flatnonzero(in_s)
+            if int(s_idx.size) <= k_rem:
+                cert_locs.extend(int(x) for x in s_idx)
+                in_s[s_idx] = False
+                k_rem -= int(s_idx.size)
+                break
+            p_s = p_v[s_idx]
+            sum_s = float(np.sum(p_s))
+            if sum_s <= 1.0e-30:
+                break
+            heavy = (p_s * float(k_rem)) >= (sum_s * (1.0 - 1.0e-12))
+            if not bool(np.any(heavy)):
+                break
+            heavy_locs = s_idx[heavy]
+            if int(heavy_locs.size) > k_rem:
+                order_h = np.argsort(-p_v[heavy_locs], kind="stable")[:k_rem]
+                heavy_locs = heavy_locs[order_h]
+            in_s[heavy_locs] = False
+            cert_locs.extend(int(x) for x in heavy_locs)
+            k_rem -= int(heavy_locs.size)
+
+        sel_locs = np.empty((k_o,), dtype=np.int64)
+        ht_weights = np.empty((k_o,), dtype=np.float64)
+        n_cert = len(cert_locs)
+        if n_cert > 0:
+            cert_arr = np.asarray(cert_locs, dtype=np.int64)
+            cert_sorted = cert_arr[np.argsort(-p_v[cert_arr], kind="stable")]
+            sel_locs[:n_cert] = cert_sorted
+            ht_weights[:n_cert] = p_v[cert_sorted]
+
+        if k_rem > 0:
+            s_idx = np.flatnonzero(in_s)
+            p_s = p_v[s_idx]
+            sum_s = float(np.sum(p_s))
+            if sum_s > 1.0e-30:
+                pi_s = (float(k_rem) / sum_s) * p_s
+                ht_w_s = sum_s / float(k_rem)
+            else:
+                pi_s = np.full(s_idx.shape, float(k_rem) / float(s_idx.size), dtype=np.float64)
+                ht_w_s = 1.0e-12
+            cdf_pi = np.cumsum(pi_s)
+            cdf_pi[-1] = float(k_rem)
+            u_pts = u_unit + np.arange(k_rem, dtype=np.float64)
+            sel_pos = np.clip(np.searchsorted(cdf_pi, u_pts, side="right"), 0, int(s_idx.size) - 1)
+            sel_locs[n_cert:] = s_idx[sel_pos]
+            ht_weights[n_cert:] = ht_w_s
+
+        w_out[g] = w_in[g, valid_idx[sel_locs]]
         wv_out[g] = 1
+        ll_out[g] = np.log(np.maximum(ht_weights, 1.0e-12)).astype(np.float32)
     return w_out, wv_out, ll_out, ess_frac
 
 
@@ -1404,6 +1540,9 @@ def _run_stage2_post_np(
     sparta_ev_mode: bool = False,
     sparta_dq_min: float = 0.015,
     sparta_dq_min_tactical: float = 0.010,
+    sparta_z_min: float = 0.0,
+    sparta_risky_di_dq_min: float = 0.0,
+    sparta_risky_di_z_min: float = 0.0,
     obscuro_k: int = 0,
     obscuro_min_p: float = 0.05,
     skip_stage1_privq: bool = False,
@@ -1839,7 +1978,15 @@ def _run_stage2_post_np(
                 else np.full((g_sz,), np.float32(0.02), dtype=np.float32)
             )
             risky_disc = cand_is_disc & (di_cand > di_pri + di_risk_thr)
-            ok_di = (~risky_disc) | (dq_gain_cand >= np.float32(2.0) * dq_thr)
+            risky_dq_thr = (
+                np.maximum(np.float32(2.0) * dq_thr, np.float32(sparta_risky_di_dq_min))
+                if float(sparta_risky_di_dq_min) > 0.0
+                else np.float32(2.0) * dq_thr
+            )
+            ok_di_ev = dq_gain_cand >= risky_dq_thr
+            if float(sparta_risky_di_z_min) > 0.0:
+                ok_di_ev = ok_di_ev & (z_crn >= np.float32(sparta_risky_di_z_min))
+            ok_di = (~risky_disc) | ok_di_ev
         else:
             strong_di_drop = np.zeros((g_sz,), dtype=np.bool_)
             ok_di = np.ones((g_sz,), dtype=np.bool_)
@@ -1853,7 +2000,12 @@ def _run_stage2_post_np(
         ok_kan = (~is_kan) | (
             (pi_cand >= np.float32(guard_kan_min_pi)) & (dq_gain_cand >= np.float32(2.0) * dq_thr)
         )
-        ov_allowed = ok_ev & ok_pi & ok_kan & ok_di & (gamma_purif > np.float32(0.0))
+        ok_z = (
+            (z_crn >= np.float32(sparta_z_min)) | strong_di_drop
+            if float(sparta_z_min) > 0.0
+            else np.ones((g_sz,), dtype=np.bool_)
+        )
+        ov_allowed = ok_ev & ok_pi & ok_kan & ok_di & ok_z & (gamma_purif > np.float32(0.0))
         best_idx = np.where(is_nonrule_ov & (~ov_allowed), prior_best, best_god).astype(np.int32)
     elif safety_guard_on and z0_f > 0.0:
         mu_ov, se_ov, d_ov = _pair_mu_se_np(best_god, prior_best)
@@ -2028,6 +2180,9 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             "sparta_ev_mode",
             "sparta_dq_min",
             "sparta_dq_min_tactical",
+            "sparta_z_min",
+            "sparta_risky_di_dq_min",
+            "sparta_risky_di_z_min",
         ),
     )
     def _stage1_post_jit(
@@ -2069,6 +2224,9 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
         sparta_ev_mode: bool = False,
         sparta_dq_min: float = 0.015,
         sparta_dq_min_tactical: float = 0.010,
+        sparta_z_min: float = 0.0,
+        sparta_risky_di_dq_min: float = 0.0,
+        sparta_risky_di_z_min: float = 0.0,
     ) -> tuple[
         tuple[
             jax.Array,
@@ -2136,6 +2294,9 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             sparta_ev_mode=sparta_ev_mode,
             sparta_dq_min=sparta_dq_min,
             sparta_dq_min_tactical=sparta_dq_min_tactical,
+            sparta_z_min=sparta_z_min,
+            sparta_risky_di_dq_min=sparta_risky_di_dq_min,
+            sparta_risky_di_z_min=sparta_risky_di_z_min,
             is_tactical_high=is_tactical_high_w,
         )
         if obscuro_k > 0:
@@ -2189,6 +2350,9 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             "sparta_ev_mode",
             "sparta_dq_min",
             "sparta_dq_min_tactical",
+            "sparta_z_min",
+            "sparta_risky_di_dq_min",
+            "sparta_risky_di_z_min",
             "skip_stage1_privq",
             "return_extra",
         ),
@@ -2238,6 +2402,9 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
         sparta_ev_mode: bool = False,
         sparta_dq_min: float = 0.015,
         sparta_dq_min_tactical: float = 0.010,
+        sparta_z_min: float = 0.0,
+        sparta_risky_di_dq_min: float = 0.0,
+        sparta_risky_di_z_min: float = 0.0,
         skip_stage1_privq: bool = False,
         return_extra: bool = False,
     ) -> tuple[jax.Array, ...]:
@@ -2302,6 +2469,9 @@ def _get_search_jits() -> tuple[Any, Any, Any, Any]:
             sparta_ev_mode=sparta_ev_mode,
             sparta_dq_min=sparta_dq_min,
             sparta_dq_min_tactical=sparta_dq_min_tactical,
+            sparta_z_min=sparta_z_min,
+            sparta_risky_di_dq_min=sparta_risky_di_dq_min,
+            sparta_risky_di_z_min=sparta_risky_di_z_min,
             skip_stage1_privq=skip_stage1_privq,
         )
         if obscuro_k > 0:
@@ -2368,6 +2538,8 @@ class SearchEvalConfig:
     infonce_rescorer_ckpt: str = ""
     k_prop: int = 0
     infonce_temp: float = 1.0
+    infonce_unique_pps: bool = False
+    infonce_min_ess_frac: float = 0.0
     opp_type: str = "mortal0308"
     opp_ckpt: str = ""
     opp_arch: str = "14m"
@@ -2416,6 +2588,9 @@ class SearchEvalConfig:
     guard_mode: str = "welch_z"
     sparta_dq_min: float = 0.015
     sparta_dq_min_tactical: float = 0.010
+    sparta_z_min: float = 0.0
+    sparta_risky_di_dq_min: float = 0.0
+    sparta_risky_di_z_min: float = 0.0
     tactical_only: bool = False
     tactical_contest_gate: bool = False
     skip_stage1_privq: bool = False
@@ -2444,6 +2619,13 @@ class SearchEvalConfig:
     dump_opd_shards_out: str = ""
     opd_shard_size: int = 8192
     profile_xprof_dir: str = ""
+
+    def __post_init__(self) -> None:
+        if str(self.search_mode) == "path_b":
+            object.__setattr__(self, "search_mode", "design_c_2stage")
+            object.__setattr__(self, "skip_stage1_privq", True)
+            if str(self.open_leaf_mode) == "privq":
+                object.__setattr__(self, "open_leaf_mode", "vpub_actor")
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> SearchEvalConfig:
@@ -2553,6 +2735,9 @@ class SearchEvalConfig:
             or float(self.di_guard_z_min) < 0.0
             or float(self.sparta_dq_min) < 0.0
             or float(self.sparta_dq_min_tactical) < 0.0
+            or float(self.sparta_z_min) < 0.0
+            or float(self.sparta_risky_di_dq_min) < 0.0
+            or float(self.sparta_risky_di_z_min) < 0.0
         ):
             raise ValueError("Invalid guard_* threshold parameters")
         if self.guard_mode not in ("welch_z", "sparta_ev"):
@@ -2563,6 +2748,10 @@ class SearchEvalConfig:
             raise ValueError(f"Unsupported rollout_style_mode={self.rollout_style_mode!r}")
         if int(self.k_prop) < 0 or float(self.infonce_temp) <= 0.0:
             raise ValueError("k_prop must be >= 0 and infonce_temp > 0.0")
+        if not (0.0 <= float(self.infonce_min_ess_frac) < 1.0):
+            raise ValueError(
+                f"infonce_min_ess_frac must be in [0.0, 1.0), got {self.infonce_min_ess_frac}"
+            )
         if int(self.opd_shard_size) < 1:
             raise ValueError("opd_shard_size must be >= 1")
         if int(self.dump_replays_games) < 0:
@@ -3068,6 +3257,13 @@ class DesignCSearchCoordinator:
             else np.asarray(game_indices, dtype=np.int32)
         )
         has_v73_in = (tok_ext_u16 is not None) and (cand_feat_u16 is not None)
+        if int(self.cfg.wire_version) >= 7 and not has_v73_in:
+            raise ValueError(
+                f"DesignCSearchCoordinator.select_actions requires tok_ext_u16 and cand_feat_u16 "
+                f"when wire_version={int(self.cfg.wire_version)} >= 7 "
+                f"(got tok_ext_u16={'present' if tok_ext_u16 is not None else 'None'}, "
+                f"cand_feat_u16={'present' if cand_feat_u16 is not None else 'None'})"
+            )
         if has_v73_in:
             a_out = self.actor_forward_fn(
                 tok_pub_128,
@@ -3242,6 +3438,9 @@ class DesignCSearchCoordinator:
             "sparta_ev_mode": sparta_ev_mode,
             "sparta_dq_min": float(self.cfg.sparta_dq_min),
             "sparta_dq_min_tactical": float(self.cfg.sparta_dq_min_tactical),
+            "sparta_z_min": float(self.cfg.sparta_z_min),
+            "sparta_risky_di_dq_min": float(self.cfg.sparta_risky_di_dq_min),
+            "sparta_risky_di_z_min": float(self.cfg.sparta_risky_di_z_min),
         }
         use_rb_ply0 = bool(self.cfg.rao_blackwell_ply0_dealin) and (k1_w > k2_w)
         def_count = (
@@ -4688,6 +4887,11 @@ def attach_search_telemetry(
         "guard_mode",
         "sparta_dq_min",
         "sparta_dq_min_tactical",
+        "sparta_z_min",
+        "sparta_risky_di_dq_min",
+        "sparta_risky_di_z_min",
+        "wire_version",
+        "opp_wire_version",
         "tactical_only",
         "skip_stage1_privq",
         "open_leaf_mode",
@@ -4718,6 +4922,8 @@ def attach_search_telemetry(
         "infonce_rescorer_ckpt",
         "k_prop",
         "infonce_temp",
+        "infonce_unique_pps",
+        "infonce_min_ess_frac",
         "dump_opd_shards_out",
         "opd_shard_size",
     )
@@ -4760,6 +4966,8 @@ class NativeBeliefSearchAdapter:
         infonce_params: Any = None,
         k_prop: int = 0,
         infonce_temp: float = 1.0,
+        infonce_unique_pps: bool = False,
+        infonce_min_ess_frac: float = 0.0,
         defensive_temp: float = _DEFENSIVE_WORLD_TEMP,
         vgrp_oracle: Any = None,
         open_leaf_mode: str = "privq",
@@ -4810,6 +5018,8 @@ class NativeBeliefSearchAdapter:
         self.infonce_params = infonce_params
         self.k_prop = int(k_prop)
         self.infonce_temp = float(infonce_temp)
+        self.infonce_unique_pps = bool(infonce_unique_pps)
+        self.infonce_min_ess_frac = float(infonce_min_ess_frac)
         self.defensive_temp = float(defensive_temp)
         self.vgrp_oracle = vgrp_oracle
         self.open_leaf_mode = str(open_leaf_mode)
@@ -5248,6 +5458,8 @@ class NativeBeliefSearchAdapter:
                         k_worlds,
                         self.infonce_temp,
                         base_s ^ 0xA0761D6478BD642F,
+                        unique_pps=self.infonce_unique_pps,
+                        min_ess_frac=self.infonce_min_ess_frac,
                     )
                     nest_perm = None
 
@@ -6583,7 +6795,7 @@ def evaluate_search_tpu(
     )
     from hydra3_tpu.kernels.dispatch import make_kernel_ops
     from hydra3_tpu.model import event_gru_forward, forward_model
-    from hydra3_tpu.safetensors_io import load_safetensors_params
+    from hydra3_tpu.safetensors_io import load_safetensors_metadata, load_safetensors_params
     from hydra3_tpu.search_opd_tpu import make_stage1_privq_broadcast_fn
     from hydra3_tpu.trainer import boot_val_infer_params_to_dict, pack_boot_val_infer_params
     from jax import lax
@@ -6801,6 +7013,13 @@ def evaluate_search_tpu(
     if cfg.open_leaf_mode == "vpub_actor":
         vpub_ckpt_str = str(cfg.vpub_ckpt or "").strip()
         if vpub_ckpt_str:
+            vpub_meta = load_safetensors_metadata(vpub_ckpt_str)
+            vpub_wire_v = int(vpub_meta.get("wire_version", 6))
+            if vpub_wire_v != wire_v:
+                raise ValueError(
+                    f"vpub_ckpt wire_version mismatch: {vpub_ckpt_str} has "
+                    f"wire_version={vpub_wire_v}, expected wire_version={wire_v}"
+                )
             vpub_p_raw = jax.device_put(
                 load_safetensors_params(vpub_ckpt_str, hero_cfg, strict=True), sh
             )
@@ -7086,13 +7305,29 @@ def evaluate_search_tpu(
 
     # Path C1 InfoNCE World Rescorer (lazily imported ONLY when --infonce-rescorer-ckpt is set).
     infonce_ckpt_str = str(cfg.infonce_rescorer_ckpt or "").strip()
+    if infonce_ckpt_str and int(cfg.k_prop) <= int(cfg.k_worlds):
+        raise ValueError(
+            f"--infonce-rescorer-ckpt={infonce_ckpt_str!r} requires --k-prop > --k-worlds "
+            f"(got k_prop={int(cfg.k_prop)}, k_worlds={int(cfg.k_worlds)})"
+        )
     use_infonce = bool(infonce_ckpt_str) and (int(cfg.k_prop) > int(cfg.k_worlds))
     infonce_params: Any = None
     infonce_score_jit: Any = None
     if infonce_ckpt_str:
         from hydra3_tpu.infonce_rescorer import load_infonce_rescorer, score_worlds
 
-        ic_p_raw, ic_cfg, _ = load_infonce_rescorer(infonce_ckpt_str)
+        ic_p_raw, ic_cfg, ic_meta = load_infonce_rescorer(infonce_ckpt_str)
+        if int(ic_cfg.actor_width) != int(hero_cfg.width):
+            raise ValueError(
+                f"infonce_rescorer_ckpt actor_width mismatch: {infonce_ckpt_str} has "
+                f"actor_width={int(ic_cfg.actor_width)}, expected hero width={int(hero_cfg.width)}"
+            )
+        ic_wire_v = int(ic_meta.get("wire_version", 6))
+        if ic_wire_v != wire_v:
+            raise ValueError(
+                f"infonce_rescorer_ckpt wire_version mismatch: {infonce_ckpt_str} has "
+                f"wire_version={ic_wire_v}, expected wire_version={wire_v}"
+            )
         infonce_params = jax.device_put(ic_p_raw, sh)
         print(
             f"[eval-search-tpu] loaded Path C1 InfoNCE rescorer: {infonce_ckpt_str} "
@@ -7617,6 +7852,8 @@ def evaluate_search_tpu(
             infonce_params=infonce_params if use_infonce else None,
             k_prop=int(cfg.k_prop),
             infonce_temp=float(cfg.infonce_temp),
+            infonce_unique_pps=bool(cfg.infonce_unique_pps),
+            infonce_min_ess_frac=float(cfg.infonce_min_ess_frac),
             vgrp_oracle=vgrp_mlp,
             open_leaf_mode=cfg.open_leaf_mode,
             oracle_belief=bool(cfg.oracle_belief),
@@ -7678,7 +7915,7 @@ def evaluate_search_tpu(
             for g_ic in _INFONCE_G_BUCKETS:
                 e_ic_d, w_ic_d = jax.device_put(
                     (
-                        np.zeros((g_ic, 39, hero_cfg.width), dtype=np.float32),
+                        jnp.zeros((g_ic, 39, hero_cfg.width), dtype=jnp.bfloat16),
                         np.zeros((g_ic, int(cfg.k_prop), 4, 37), dtype=np.uint8),
                     ),
                     sh,
@@ -7748,6 +7985,9 @@ def evaluate_search_tpu(
             "sparta_ev_mode": cfg.guard_mode == "sparta_ev",
             "sparta_dq_min": float(cfg.sparta_dq_min),
             "sparta_dq_min_tactical": float(cfg.sparta_dq_min_tactical),
+            "sparta_z_min": float(cfg.sparta_z_min),
+            "sparta_risky_di_dq_min": float(cfg.sparta_risky_di_dq_min),
+            "sparta_risky_di_z_min": float(cfg.sparta_risky_di_z_min),
         }
         do_s2_wu = cfg.search_mode == "design_c_2stage" and int(cfg.rollout_depth) > 0
         oo_tau_wu = cfg.resolved_oorasu_tau()
@@ -8159,7 +8399,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Design-C 2-stage mega-batched TPU search evaluator.")
     ap.add_argument("--tables", "--assets-dir", dest="tables_dir", default="mahcu/assets")
     choices_map: dict[str, tuple[str, ...]] = {
-        "search_mode": ("0ply", "stage1_privq", "design_c_2stage"),
+        "search_mode": ("0ply", "stage1_privq", "design_c_2stage", "path_b"),
         "opp_type": ("mortal0308", "epsilon760", "hydra711", "v72"),
         "opp_prec": ("auto", "fp32", "tf32", "bf16"),
         "utility_mode": ("arena", "tenhou", "mean_rank"),
@@ -8178,6 +8418,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                 "--defensive-anchor-frac",
                 dest="opd_defensive_anchor_frac",
                 type=float,
+                default=f.default,
+            )
+        elif f.name == "dump_opd_shards_out":
+            ap.add_argument(
+                flag,
+                "--opd-dump-dir",
+                dest="dump_opd_shards_out",
+                type=str,
                 default=f.default,
             )
         elif f.name in ("cand_ckpt", "opp_type"):

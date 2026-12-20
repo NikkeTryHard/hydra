@@ -28,7 +28,13 @@ import jax.numpy as jnp
 import numpy as np
 from safetensors.numpy import load_file as st_load_numpy
 
-from .config import SEQ_LEN
+from .config import (
+    MAX_EVENTS_V72,
+    MAX_EVENTS_V73,
+    SEQ_LEN,
+    WIRE_VERSION_V72,
+    WIRE_VERSION_V73,
+)
 from .model import _bf16, _f32, _gemm_bf16, _gemm_bf16_to_f32, _rmsnorm_bf16
 from .safetensors_io import (
     ParamsDict,
@@ -665,6 +671,7 @@ def save_infonce_rescorer(
     params: dict[str, jax.Array],
     cfg: InfoNCERescorerConfig,
     meta: dict[str, str] | None = None,
+    wire_version: int | None = None,
 ) -> None:
     """Atomically write FP32 InfoNCE rescorer safetensors with full config metadata."""
     specs = expected_infonce_rescorer_specs(cfg)
@@ -673,6 +680,16 @@ def save_infonce_rescorer(
     if missing or extra:
         raise KeyError(
             f"InfoNCE rescorer param key mismatch on save: missing={missing[:6]}, extra={extra[:6]}"
+        )
+    wv = (
+        int(wire_version)
+        if wire_version is not None
+        else int((meta or {}).get("wire_version", WIRE_VERSION_V72))
+    )
+    if wv not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+        raise ValueError(
+            f"Unsupported wire_version={wv!r} on InfoNCE rescorer save "
+            f"(expected {WIRE_VERSION_V72} or {WIRE_VERSION_V73})"
         )
     np_dict = params_to_numpy_f32(params)
     for k, shape in specs.items():
@@ -695,6 +712,8 @@ def save_infonce_rescorer(
     }
     if meta:
         full_meta.update({str(k): str(v) for k, v in meta.items()})
+    full_meta["wire_version"] = str(wv)
+    full_meta["max_events"] = str(MAX_EVENTS_V73 if wv >= WIRE_VERSION_V73 else MAX_EVENTS_V72)
     save_safetensors_numpy(path, np_dict, metadata=full_meta)
 
 
