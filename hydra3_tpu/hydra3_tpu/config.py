@@ -419,6 +419,9 @@ class V72RlConfig:
     reading_target_weight: float = (
         0.0  # Actor ReadingTarget aux head loss weight (zero inference cost)
     )
+    reading_target_end: float = (
+        -1.0  # >= 0.0 => cosine-anneal reading_target_weight -> reading_target_end over stage gens
+    )
 
     # EMA
     ema_beta: float = 0.995

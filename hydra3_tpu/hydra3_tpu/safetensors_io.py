@@ -54,6 +54,28 @@ READING_HEAD_KEYS: tuple[str, ...] = (
 )
 _OPTIONAL_READING_HEAD_KEYS: frozenset[str] = frozenset(READING_HEAD_KEYS)
 
+# Empirical logit(p_prior) / mean biases for Actor ReadingTarget aux heads so newly attached
+# heads start near marginal target frequencies while keeping w_* == 0.0 (exact 0.0 trunk/logit
+# delta at step 0, avoiding the early 3.7x global-clip crush on sparse negative targets).
+_READING_HEAD_INIT_B_OPP_SEAT: np.ndarray = np.asarray(
+    [-2.0, -2.0, -1.0, -0.5, 1.0, -3.5, 0.15, 0.01], dtype=np.float32
+)
+_READING_HEAD_INIT_B_TILE_DPTS: np.ndarray = np.asarray([0.01, -3.5, -3.5], dtype=np.float32)
+
+
+def _initial_reading_head_array(key: str, shape: tuple[int, ...]) -> np.ndarray:
+    """Return zero weights and prior-calibrated biases for Actor ReadingTarget heads."""
+    if key == "reading.b_opp_seat":
+        arr = _READING_HEAD_INIT_B_OPP_SEAT.copy()
+        assert arr.shape == shape
+        return arr
+    if key == "reading.b_tile_dpts":
+        arr = _READING_HEAD_INIT_B_TILE_DPTS.copy()
+        assert arr.shape == shape
+        return arr
+    return np.zeros(shape, dtype=np.float32)
+
+
 V73_WIRE_KEYS: tuple[str, ...] = (
     "stem.w_ext",
     "scorer.w_hero_seat",
@@ -249,6 +271,8 @@ def init_model_params(
     for key, shape in specs.items():
         if key.endswith(".gamma") or ".gamma_" in key:
             arr = np.ones(shape, dtype=np.float32)
+        elif key in _OPTIONAL_READING_HEAD_KEYS:
+            arr = _initial_reading_head_array(key, shape)
         elif (
             key.endswith(
                 (
@@ -272,7 +296,6 @@ def init_model_params(
             )
             or key.startswith(("attnres.q.", "rec.loop_emb."))
             or key in ("scorer.w_q_rank4", "scorer.w_q_rank4_opp")
-            or key in _OPTIONAL_READING_HEAD_KEYS
             or (zero_init_v73 and key in _OPTIONAL_V73_WIRE_KEYS)
             or (key == "scorer.w_out" and cfg.is_priv_qcritic)
         ):
@@ -335,11 +358,12 @@ def init_model_params(
 
 
 def ensure_reading_head_params(params: ParamsDict, cfg: V72ModelConfig) -> ParamsDict:
-    """Return a shallow copy of Actor params with exact zero-init `reading.*` heads ensured.
+    """Return a shallow copy of Actor params with ReadingTarget heads ensured.
 
     Existing `reading.*` tensors (e.g. from a resumed 119-key checkpoint) are shape-verified and
-    preserved untouched; missing `reading.*` tensors are initialized to exact float32 zeros so
-    `max|Delta policy_logit| == 0.0` at Gen 0.
+    preserved untouched; missing `reading.w_*` tensors are initialized to exact float32 zeros
+    (`max|Delta policy_logit| == 0.0` and zero initial trunk gradient at Gen 0) and missing
+    `reading.b_*` tensors are initialized to empirical `logit(p_prior)` biases.
     """
     if cfg.is_priv_qcritic:
         raise ValueError(
@@ -353,7 +377,9 @@ def ensure_reading_head_params(params: ParamsDict, cfg: V72ModelConfig) -> Param
                     f"Shape mismatch for {key}: got {out[key].shape}, expected {expected_shape}"
                 )
         else:
-            out[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
+            out[key] = jnp.asarray(
+                _initial_reading_head_array(key, expected_shape), dtype=jnp.float32
+            )
     return out
 
 
@@ -526,8 +552,8 @@ def load_safetensors_params(
     checkpoints (without `reading.*`) and 119-key checkpoints (with `reading.*`):
     - `include_reading_heads=None` (default): loads 115 keys if absent in file, or all 119 keys
       if present in file (preserving trained `reading.*` weights across resumes).
-    - `include_reading_heads=True`: always returns 119 keys, zero-initializing `reading.*` when
-      loading a legacy 115-key checkpoint.
+    - `include_reading_heads=True`: always returns 119 keys, initializing missing `reading.w_*`
+      to zeros and `reading.b_*` to prior biases when loading a legacy 115-key checkpoint.
     - `include_reading_heads=False`: always returns 115 keys, ignoring `reading.*` if present.
     """
     raw = st_load_numpy(str(path))
@@ -564,18 +590,18 @@ def load_safetensors_params(
     for key, expected_shape in specs.items():
         if key not in raw:
             if (
-                (
-                    cfg.is_priv_qcritic
-                    and cfg.enable_qboost_4seat
-                    and key in _OPTIONAL_QBOOST_4SEAT_KEYS
-                )
-                or (
-                    (not cfg.is_priv_qcritic)
-                    and (include_reading_heads is True)
-                    and key in _OPTIONAL_READING_HEAD_KEYS
-                )
-                or (cfg.wire_version >= WIRE_VERSION_V73 and key in _OPTIONAL_V73_WIRE_KEYS)
+                (not cfg.is_priv_qcritic)
+                and (include_reading_heads is True)
+                and key in _OPTIONAL_READING_HEAD_KEYS
             ):
+                params[key] = jnp.asarray(
+                    _initial_reading_head_array(key, expected_shape), dtype=jnp.float32
+                )
+            elif (
+                cfg.is_priv_qcritic
+                and cfg.enable_qboost_4seat
+                and key in _OPTIONAL_QBOOST_4SEAT_KEYS
+            ) or (cfg.wire_version >= WIRE_VERSION_V73 and key in _OPTIONAL_V73_WIRE_KEYS):
                 params[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
             continue
         arr = raw[key]

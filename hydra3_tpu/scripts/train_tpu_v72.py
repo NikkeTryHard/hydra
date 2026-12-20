@@ -1077,6 +1077,12 @@ def parse_args() -> argparse.Namespace:
         help="Stage S2 zero-inference-cost Actor ReadingTarget aux head loss weight (0.0 => off)",
     )
     p.add_argument(
+        "--reading-target-end",
+        type=float,
+        default=-1.0,
+        help=">= 0.0 => cosine-anneal reading_target_weight -> reading_target_end over stage gens (-1.0 => constant)",
+    )
+    p.add_argument(
         "--pion-s1-guard-beta",
         type=float,
         default=0.0,
@@ -1478,6 +1484,12 @@ def parse_args() -> argparse.Namespace:
         help="Fraction of post-warmup stage gens held at peak LR under WSD (default 0.82)",
     )
     p.add_argument(
+        "--stage-target-gens",
+        type=int,
+        default=0,
+        help="Stage-relative schedule duration in gens (0 => auto max(1, gens - stage_start_gen))",
+    )
+    p.add_argument(
         "--new-stage",
         action="store_true",
         help="Start a new stage (resets stage-relative WSD clock + ProRL opt/EMA reset; preemption resumes remain bit-exact)",
@@ -1665,6 +1677,8 @@ def parse_args() -> argparse.Namespace:
         raise ValueError(f"--event-gru-dw-lr-mult must be > 0, got {args.event_gru_dw_lr_mult}")
     if not (0.0 <= float(args.wsd_stable_frac) <= 1.0):
         raise ValueError(f"--wsd-stable-frac must be in [0, 1], got {args.wsd_stable_frac}")
+    if int(args.stage_target_gens) < 0:
+        raise ValueError(f"--stage-target-gens must be >= 0, got {args.stage_target_gens}")
     if int(args.vgrp_min_round) < 0:
         raise ValueError(f"--vgrp-min-round must be >= 0, got {args.vgrp_min_round}")
     if args.fork_stop_at_kyoku and not (args.use_vgrp or args.vgrp_for_forks):
@@ -2215,7 +2229,11 @@ def main() -> None:
     if do_new_stage_reset:
         cur_stage_base = max(0, int(start_gen) - 1)
         stage_start_gen = cur_stage_base
-        stage_target_gens = max(1, int(args.gens) - cur_stage_base)
+        stage_target_gens = (
+            int(args.stage_target_gens)
+            if int(args.stage_target_gens) > 0
+            else max(1, int(args.gens) - int(stage_start_gen))
+        )
         if args.init_actor:
             init_actor_path = args.init_actor
         if args.init_privq:
@@ -2232,6 +2250,26 @@ def main() -> None:
             f"[STAGE] --new-stage ProRL reset: stage_start_gen={stage_start_gen} "
             f"stage_target_gens={stage_target_gens} (opt & EMA refs reset cleanly)",
             flush=True,
+        )
+    elif same_out_dir_resume:
+        prev_stage_target_gens = int(stage_target_gens)
+        stage_target_gens = max(
+            prev_stage_target_gens,
+            int(args.stage_target_gens),
+            max(1, int(args.gens) - int(stage_start_gen)),
+        )
+        if stage_target_gens != prev_stage_target_gens:
+            print(
+                f"[STAGE] Extended same-dir resume stage_target_gens: "
+                f"{prev_stage_target_gens} -> {stage_target_gens} "
+                f"(stage_start_gen={stage_start_gen}, gens={args.gens})",
+                flush=True,
+            )
+    else:
+        stage_target_gens = (
+            int(args.stage_target_gens)
+            if int(args.stage_target_gens) > 0
+            else max(1, int(args.gens) - int(stage_start_gen))
         )
 
     eff_actor_anchor_wd = 0.0 if from_scratch else float(args.actor_anchor_wd)
@@ -2323,6 +2361,7 @@ def main() -> None:
         privq_tql_attn_ent_target=float(args.privq_tql_attn_ent_target),
         privq_tql_batch_size=int(args.privq_tql_batch_size),
         reading_target_weight=float(args.reading_target_weight),
+        reading_target_end=float(args.reading_target_end),
         pion_s1_guard_beta=float(args.pion_s1_guard_beta),
         b2_pos_weight=float(args.b2_pos_weight),
         ema_beta=args.ema_beta,
@@ -2483,8 +2522,13 @@ def main() -> None:
         extra_flags.append(
             f"tql=({rl_cfg.privq_tql_attn_ent_beta:g},{rl_cfg.privq_tql_attn_ent_target:g})"
         )
-    if rl_cfg.reading_target_weight > 0.0:
-        extra_flags.append(f"reading_w={rl_cfg.reading_target_weight:g}")
+    if rl_cfg.reading_target_weight > 0.0 or rl_cfg.reading_target_end > 0.0:
+        if rl_cfg.reading_target_end >= 0.0:
+            extra_flags.append(
+                f"reading_w={rl_cfg.reading_target_weight:g}->{rl_cfg.reading_target_end:g}"
+            )
+        else:
+            extra_flags.append(f"reading_w={rl_cfg.reading_target_weight:g}")
     if rl_cfg.pion_s1_guard_beta > 0.0:
         extra_flags.append(f"s1_guard={rl_cfg.pion_s1_guard_beta:g}")
     if rl_cfg.opd_buffer_dir:
@@ -2511,7 +2555,7 @@ def main() -> None:
         flush=True,
     )
 
-    want_reading_heads = bool(rl_cfg.reading_target_weight > 0.0)
+    want_reading_heads = bool(rl_cfg.reading_target_weight > 0.0 or rl_cfg.reading_target_end > 0.0)
     ap = (
         load_safetensors_params(
             init_actor_path,

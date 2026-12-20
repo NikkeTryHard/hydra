@@ -1292,6 +1292,13 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
     else:
         kl_ema_cur = max(0.0, float(rl_cfg.kl_ema_beta))
 
+    reading_w_start = max(0.0, float(getattr(rl_cfg, "reading_target_weight", 0.0)))
+    reading_w_end = float(getattr(rl_cfg, "reading_target_end", -1.0))
+    if reading_w_end >= 0.0:
+        reading_w_cur = max(0.0, reading_w_end + (reading_w_start - reading_w_end) * cos_e)
+    else:
+        reading_w_cur = reading_w_start
+
     # VC-PPO Decoupled-GAE inter-kyoku lambda linear anneal (clamped <= gae_lambda so c_inter <= 1)
     lam_intra = float(rl_cfg.gae_lambda)
     lam_inter_s = min(lam_intra, float(getattr(rl_cfg, "gae_lam_inter_start", lam_intra)))
@@ -1336,6 +1343,7 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         "ent_scale": ent_scale,
         "kl_unif": kl_unif,
         "kl_ema_beta": kl_ema_cur,
+        "reading_target_weight": reading_w_cur,
         "gae_lam_inter": gae_lam_inter,
         "pion_active": pion_active,
         "pion_ramp": pion_ramp,

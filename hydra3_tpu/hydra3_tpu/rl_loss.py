@@ -1073,13 +1073,12 @@ def _huber_loss(diff: jax.Array, delta: float) -> jax.Array:
 def _bce_elem_with_logits(x: jax.Array, y: jax.Array, pos_weight: float = 1.0) -> jax.Array:
     x_f = x.astype(jnp.float32)
     y_f = y.astype(jnp.float32)
-    log1p_exp = jnp.log1p(jnp.exp(-jnp.abs(x_f)))
     pw = float(pos_weight)
     if abs(pw - 1.0) <= 1.0e-7:
-        return jnp.maximum(x_f, 0.0) - x_f * y_f + log1p_exp
-    neg_log_p = jnp.maximum(-x_f, 0.0) + log1p_exp
-    neg_log_1mp = jnp.maximum(x_f, 0.0) + log1p_exp
-    return (jnp.float32(pw) * y_f) * neg_log_p + (jnp.float32(1.0) - y_f) * neg_log_1mp
+        return jax.nn.softplus(x_f) - x_f * y_f
+    return (jnp.float32(pw) * y_f) * jax.nn.softplus(-x_f) + (
+        jnp.float32(1.0) - y_f
+    ) * jax.nn.softplus(x_f)
 
 
 def reading_target_aux_loss(
@@ -1173,21 +1172,23 @@ def reading_target_aux_loss(
         * jnp.float32(1.0 / 34.0)
     )
 
-    total_reading_loss = (
-        l_tenpai
-        + l_shanten
-        + l_dama_tenpai
-        + l_opp_dora
-        + l_opp_live_w
-        + l_dpts_huber
-        + l_rii_wait
-        + l_dama_wait
+    total_reading_loss = jnp.float32(1.0 / 8.0) * (
+        jnp.float32(1.0) * l_tenpai
+        + jnp.float32(0.25) * l_shanten
+        + jnp.float32(1.0) * l_dama_tenpai
+        + jnp.float32(2.0) * l_opp_dora
+        + jnp.float32(2.0) * l_opp_live_w
+        + jnp.float32(4.0) * l_dpts_huber
+        + jnp.float32(0.5) * l_rii_wait
+        + jnp.float32(0.5) * l_dama_wait
     )
     aux = {
         "loss_reading": total_reading_loss,
         "reading_tenpai_bce": l_tenpai,
         "reading_shanten_ce": l_shanten,
+        "reading_dama_tenpai_bce": l_dama_tenpai,
         "reading_dpts_huber": l_dpts_huber,
+        "reading_rii_wait_bce": l_rii_wait,
     }
     return total_reading_loss, aux
 
@@ -1240,6 +1241,7 @@ def _conditional_riichi_dama_fkl_dense(
         has_dama_yaku = (face_bk >= 0) & (
             dama_yaku_live_34.astype(jnp.float32)[b_ar, face_clip] >= jnp.float32(0.5)
         )
+        s_r = s_r & has_dama_yaku
         s_d = s_d & has_dama_yaku
     rd_active = (~has_win) & jnp.any(s_r, axis=-1) & jnp.any(s_d, axis=-1)
     z = logits_bk.astype(jnp.float32)
@@ -1299,6 +1301,7 @@ def _conditional_riichi_dama_fkl_ragged(
         has_dama_yaku_c = (face_c >= 0) & (
             dama_yaku_live_34.astype(jnp.float32)[g_safe, face_clip] >= jnp.float32(0.5)
         )
+        s_r = s_r & has_dama_yaku_c
         s_d = s_d & has_dama_yaku_c
     has_r = jax.ops.segment_sum(s_r.astype(jnp.int32), g, num_segments=B + 1)[:B] > 0
     has_d = jax.ops.segment_sum(s_d.astype(jnp.int32), g, num_segments=B + 1)[:B] > 0
@@ -1362,6 +1365,9 @@ def actor_minibatch_loss(
     ent_scale: jax.Array,  # scalar f32
     kl_unif_beta: jax.Array | None = None,  # optional scheduled scalar f32
     kl_ema_beta: jax.Array | None = None,  # optional scheduled scalar f32 (cosine anneal)
+    reading_target_weight: jax.Array
+    | float
+    | None = None,  # optional scheduled scalar f32 (cosine anneal)
     cand_offsets: jax.Array | None = None,  # [B] i32 (enables zero-scatter dense MXU EditScorer)
     cstar_cat: jax.Array | None = None,  # optional [4] f32 lagged-EMA c*_kappa (VR-1D)
     adv_spread_thr: jax.Array
@@ -2193,9 +2199,19 @@ def actor_minibatch_loss(
     l_b2b = bce_with_logits_mean(
         out.b2_danger_logits, unpack_b2_bits(b2_danger_u64), mask=hero_f, pos_weight=b2_pw
     )
-    reading_w = float(getattr(rl_cfg, "reading_target_weight", 0.0))
+    reading_w_cfg = float(getattr(rl_cfg, "reading_target_weight", 0.0))
+    reading_end_cfg = float(getattr(rl_cfg, "reading_target_end", -1.0))
+    if reading_target_weight is None:
+        reading_w: jax.Array | float = reading_w_cfg
+        has_reading_w = (reading_w_cfg > 0.0) or (reading_end_cfg > 0.0)
+    elif isinstance(reading_target_weight, (int, float)):
+        reading_w = float(reading_target_weight)
+        has_reading_w = reading_w > 0.0
+    else:
+        reading_w = reading_target_weight.astype(jnp.float32)
+        has_reading_w = True
     use_reading = bool(
-        (reading_w > 0.0)
+        has_reading_w
         and (tokens_priv_extra_bf16 is not None)
         and ("reading.w_opp_seat" in actor_params)
     )
@@ -2221,7 +2237,7 @@ def actor_minibatch_loss(
         + rl_cfg.b1_weight * l_b1
         + rl_cfg.b2_weight * l_b2a
         + rl_cfg.b2_weight * l_b2b
-        + (jnp.float32(reading_w) * l_reading if use_reading else 0.0)
+        + (jnp.asarray(reading_w, dtype=jnp.float32) * l_reading if use_reading else 0.0)
     )
 
     approx_kl = jnp.sum(jnp.where(active_b, kl_old_b, 0.0)) / n_act

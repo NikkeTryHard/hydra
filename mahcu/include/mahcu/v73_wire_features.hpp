@@ -1041,13 +1041,12 @@ MAHCU_HD MAHCU_V73_INLINE int locked_yaku_han_v73(
     if (d.sanankou == 0U) {
         han += 2;
     }
-    if (d.junchan == 0U) {
+    if (d.honroutou == 0U) {
+        han += 2;
+    } else if (d.junchan == 0U) {
         han += is_concealed ? 3 : 2;
     } else if (d.chanta == 0U) {
         han += is_concealed ? 2 : 1;
-    }
-    if (d.honroutou == 0U) {
-        han += 2;
     }
     if (d.sanshoku == 0U) {
         han += is_concealed ? 2 : 1;
@@ -1645,7 +1644,7 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
                                                  : open_yaku_readiness_v73(yd);
             out.c4_yaku_ready_all = yr;
             if (yr > 0.0F) {
-                const int ly = locked_yaku_han_v73(yd, ctx.actor_concealed);
+                const int ly = best_likely_yaku_han_v73(yd, ctx.actor_concealed);
                 const int est_han = (ly > 0 ? ly : 1) + post_dora + post_aka;
                 out.c5_han_min = v72_clamp_f32(static_cast<float>(est_han) * 0.125F, 0.0F, 1.5F);
                 est_bp = yaku_score(est_han, 30, kiriage);
@@ -1785,7 +1784,9 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
                 1.0F
             );
             out.c10_furiten = fur_d ? 1.0F : 0.0F;
-            out.c13_reversal_tier = eff_rii ? ev.riichi_ron_rank_gain : ev.dama_ron_rank_gain;
+            out.c13_reversal_tier = (ctx.sctx.live_wall <= 12)
+                ? ctx.ryukyoku.match38_119_tenpai_2v2_gain
+                : (eff_rii ? ev.riichi_ron_rank_gain : ev.dama_ron_rank_gain);
             if (is_rii_act) {
                 out.c15_signed_dama_vs_rii_ev = ev.delta_ev_rii_minus_dama;
             } else if (
@@ -1825,7 +1826,7 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
             out.c4_yaku_ready_all = yr;
             int est_bp = 0;
             if (yr > 0.0F) {
-                const int ly = locked_yaku_han_v73(yd, ctx.actor_concealed);
+                const int ly = best_likely_yaku_han_v73(yd, ctx.actor_concealed);
                 const int est_han = (ly > 0 ? ly : 1) + post_dora + post_aka;
                 out.c5_han_min = v72_clamp_f32(static_cast<float>(est_han) * 0.125F, 0.0F, 1.5F);
                 est_bp = yaku_score(est_han, 30, kiriage);
@@ -1837,7 +1838,9 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
                 ));
                 out.c8_exp_win_pts = v72_clamp_f32(epts * (1.0F / 16000.0F), 0.0F, 3.0F);
             }
-            out.c13_reversal_tier = est_rank_swing(est_bp, false);
+            out.c13_reversal_tier = (ctx.sctx.live_wall <= 12)
+                ? ctx.ryukyoku.match38_122_noten_2v2_loss
+                : est_rank_swing(est_bp, false);
         }
         return out;
     }
@@ -2079,7 +2082,11 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
             }
         }
 
-        // Pass 2: select optimal post-call discard by max ukeire -> max yaku_ready -> max safety.
+        // Pass 2: select optimal post-call discard.
+        // In normal play (not late-wall Keishiki tenpai), rank yaku-preserving (and non-furiten
+        // tenpai) discards ahead of raw ukeire, then maximize ukeire -> yaku_ready -> safety.
+        const bool prefer_yaku = !(post_sh <= 0 && ctx.sctx.live_wall <= 12);
+        int best_tier_loc = -1;
         int best_uk_loc = -1;
         float best_yr_loc = -1.0F;
         float best_safe_loc = -1.0F;
@@ -2096,6 +2103,7 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
 
             int d_uk = 0;
             float d_yr = 0.0F;
+            bool d_fur = false;
             if (post_sh <= 0) {
                 const u64 d_wm = stage2b_detail::open_wait_mask_13(tables, hand37_scratch);
                 u64 wrem = d_wm & ((1ULL << 34U) - 1ULL);
@@ -2104,24 +2112,24 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
                     wrem &= (wrem - 1ULL);
                     d_uk += live_cnt[w];
                 }
-                if (d_uk >= best_uk_loc) {
-                    const DamaWaitV72Out dw = compute_v72_dama_yaku_for_waits(
-                        tables,
-                        hand37_scratch,
-                        melds_scratch,
-                        post_mc,
-                        false,
-                        d_wm,
-                        live_cnt,
-                        ctx.round_wind,
-                        ctx.seat_wind,
-                        omote_dora,
-                        ctx.use_red_fives,
-                        ctx.single_double_yakuman,
-                        nullptr
-                    );
-                    d_yr = dw.dama_yaku_live_frac;
-                }
+                const u64 d_river_after = ctx.own_river_mask | (1ULL << static_cast<u32>(d));
+                d_fur = ((d_wm & d_river_after) != 0ULL) || ctx.permanent_pass_furiten;
+                const DamaWaitV72Out dw = compute_v72_dama_yaku_for_waits(
+                    tables,
+                    hand37_scratch,
+                    melds_scratch,
+                    post_mc,
+                    false,
+                    d_wm,
+                    live_cnt,
+                    ctx.round_wind,
+                    ctx.seat_wind,
+                    omote_dora,
+                    ctx.use_red_fives,
+                    ctx.single_double_yakuman,
+                    nullptr
+                );
+                d_yr = dw.dama_yaku_live_frac;
             } else {
                 const int dc0 = (d < 9) ? (bc0 - pow5(d)) : bc0;
                 const int dc1 = (d >= 9 && d < 18) ? (bc1 - pow5(d - 9)) : bc1;
@@ -2171,26 +2179,29 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
                         d_uk += lu;
                     }
                 }
-                if (d_uk >= best_uk_loc) {
-                    const YakuDist16V73 yd_d = compute_yaku_dist16_v73(
-                        hand37_scratch,
-                        melds_scratch,
-                        post_mc,
-                        false,
-                        live_cnt,
-                        ctx.round_wind,
-                        ctx.seat_wind
-                    );
-                    d_yr = open_yaku_readiness_v73(yd_d);
-                }
+                const YakuDist16V73 yd_d = compute_yaku_dist16_v73(
+                    hand37_scratch,
+                    melds_scratch,
+                    post_mc,
+                    false,
+                    live_cnt,
+                    ctx.round_wind,
+                    ctx.seat_wind
+                );
+                d_yr = open_yaku_readiness_v73(yd_d);
             }
+            const int d_tier =
+                prefer_yaku ? ((d_yr > 0.0F) ? ((post_sh <= 0 && d_fur) ? 1 : 2) : 0) : 0;
             const float d_safe = safety_of(d);
-            const bool better = (best_d < 0) || (d_uk > best_uk_loc) ||
-                (d_uk == best_uk_loc && d_yr > best_yr_loc + 1.0e-5F) ||
-                (d_uk == best_uk_loc && (d_yr >= best_yr_loc - 1.0e-5F) && d_safe > best_safe_loc);
+            const bool better = (best_d < 0) || (d_tier > best_tier_loc) ||
+                (d_tier == best_tier_loc &&
+                 ((d_uk > best_uk_loc) || (d_uk == best_uk_loc && d_yr > best_yr_loc + 1.0e-5F) ||
+                  (d_uk == best_uk_loc && (d_yr >= best_yr_loc - 1.0e-5F) &&
+                   d_safe > best_safe_loc)));
             if (better) {
                 best_d = d;
                 best_d_rm = d_rm;
+                best_tier_loc = d_tier;
                 best_uk_loc = d_uk;
                 best_yr_loc = d_yr;
                 best_safe_loc = d_safe;
@@ -2312,7 +2323,9 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
                 1.0F
             );
             out.c10_furiten = is_fur ? 1.0F : 0.0F;
-            out.c13_reversal_tier = eff_rii ? ev.riichi_ron_rank_gain : ev.dama_ron_rank_gain;
+            out.c13_reversal_tier = (ctx.sctx.live_wall <= 12)
+                ? ctx.ryukyoku.match38_119_tenpai_2v2_gain
+                : (eff_rii ? ev.riichi_ron_rank_gain : ev.dama_ron_rank_gain);
         } else {
             const YakuDist16V73 yd = compute_yaku_dist16_v73(
                 hand37_scratch,
@@ -2331,7 +2344,7 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
             out.c4_yaku_ready_all = yr;
             int est_bp = 0;
             if (yr > 0.0F) {
-                const int ly = locked_yaku_han_v73(yd, post_conc);
+                const int ly = best_likely_yaku_han_v73(yd, post_conc);
                 const int est_han = (ly > 0 ? ly : 1) + post_dora + post_aka;
                 out.c5_han_min = v72_clamp_f32(static_cast<float>(est_han) * 0.125F, 0.0F, 1.5F);
                 est_bp = yaku_score(est_han, 30, kiriage);
@@ -2343,7 +2356,9 @@ MAHCU_HD MAHCU_V73_INLINE CandFeatV73Out compute_v73_cand_feat_for_action(
                 ));
                 out.c8_exp_win_pts = v72_clamp_f32(epts * (1.0F / 16000.0F), 0.0F, 3.0F);
             }
-            out.c13_reversal_tier = est_rank_swing(est_bp, false);
+            out.c13_reversal_tier = (ctx.sctx.live_wall <= 12)
+                ? ctx.ryukyoku.match38_122_noten_2v2_loss
+                : est_rank_swing(est_bp, false);
         }
     }
 
