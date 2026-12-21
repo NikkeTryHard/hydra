@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import jax
 import jax.numpy as jnp
@@ -37,6 +37,9 @@ EVENT_DIM: int = 128
 EVENT_CONV_KERNEL: int = 5
 EVENT_EMB_ROWS: int = 66
 GRAPH_EDGE_TYPES: int = 16
+GRAPH_EDGE_TYPES_DIRECTED: int = 24
+BOARDMIX_CHANNELS: int = 64
+CAND_TARGET_DIM: int = 4
 HEAD_DIM: int = 64
 BELIEF_RANK: int = 128
 PMA_SEEDS: int = 4
@@ -66,7 +69,7 @@ POLAR_EXPRESS_5: tuple[tuple[float, float, float], ...] = (
 PION_PROMO: tuple[float, float, float] = (1.875, -1.25, 0.375)
 PION_SUPP: tuple[float, float, float] = (0.0, 2.5, -1.5)
 
-UtilityMode = Literal["arena", "tenhou", "mean_rank"]
+UtilityMode = Literal["arena", "tenhou", "mean_rank", "chase1", "avoid4"]
 KernelBackend = Literal["xla", "tier15", "tier2"]
 
 
@@ -79,6 +82,10 @@ def payoff_vector(mode: UtilityMode = "arena", lambda_4th: float = 8.5) -> np.nd
         return np.array([1.0, 0.5, 0.0, -float(lambda_4th) / 6.0], dtype=np.float32)
     if mode == "mean_rank":
         return np.array([1.0, 1.0 / 3.0, -1.0 / 3.0, -1.0], dtype=np.float32)
+    if mode == "chase1":
+        return np.array([1.35, 0.35, -0.35, -1.35], dtype=np.float32)
+    if mode == "avoid4":
+        return np.array([0.85, 0.55, 0.15, -1.55], dtype=np.float32)
     raise ValueError(f"Unknown utility mode: {mode!r}")
 
 
@@ -103,12 +110,20 @@ class V72ModelConfig:
     logit_softcap: float = 18.0
     rms_eps: float = 1.0e-6
     wire_version: int = 6
+    enable_s3_equiv: bool = False
+    directed_graph_bias: bool = False
+    enable_boardmix: bool = False
+    enable_cand_direct: bool = False
 
     def __post_init__(self) -> None:
         if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
             raise ValueError(
                 f"Unsupported wire_version={self.wire_version!r}; expected 6 (v7.2) or 7 (v7.3)"
             )
+
+    @property
+    def graph_edge_types(self) -> int:
+        return GRAPH_EDGE_TYPES_DIRECTED if self.directed_graph_bias else GRAPH_EDGE_TYPES
 
     @property
     def wire_width(self) -> int:
@@ -176,6 +191,10 @@ class V72ModelConfig:
         enable_qboost_4seat: bool = False,
         enable_graph_bias: bool = True,
         wire_version: int = 6,
+        enable_s3_equiv: bool = False,
+        directed_graph_bias: bool = False,
+        enable_boardmix: bool = False,
+        enable_cand_direct: bool = False,
     ) -> V72ModelConfig:
         presets: dict[str, dict] = {
             "14m": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
@@ -245,6 +264,10 @@ class V72ModelConfig:
             enable_qboost_4seat=enable_qboost_4seat,
             enable_graph_bias=enable_graph_bias,
             wire_version=int(wire_version),
+            enable_s3_equiv=bool(enable_s3_equiv),
+            directed_graph_bias=bool(directed_graph_bias),
+            enable_boardmix=bool(enable_boardmix),
+            enable_cand_direct=bool(enable_cand_direct),
             **presets[name],
         )
 
@@ -294,15 +317,15 @@ def infer_preset_from_ckpt(
             return "14m_rec"
         return None
 
-    if (width, depth, ff_dim) == (512, 6, 1024):
+    if (width, depth, ff_dim) == (512, 6, 1024) and has_ar:
         return "21m"
-    if (width, depth, ff_dim) == (512, 8, 1024):
+    if (width, depth, ff_dim) == (512, 8, 1024) and has_ar:
         return "27m"
     if (width, depth, ff_dim) == (384, 6, 1024):
         return "14m" if has_ar else "fast12m"
-    if (width, depth, ff_dim) == (384, 8, 1024):
+    if (width, depth, ff_dim) == (384, 8, 1024) and has_ar:
         return "18m"
-    if (width, depth, ff_dim) == (640, 10, 1280):
+    if (width, depth, ff_dim) == (640, 10, 1280) and has_ar:
         return "54m"
     if (width, depth, ff_dim) == (256, 6, 512):
         return "5m" if has_ar else "5m_clean"
@@ -311,6 +334,83 @@ def infer_preset_from_ckpt(
     if (width, depth, ff_dim) == (256, 4, 512) and not has_ar:
         return "4m" if has_gru else "4m_nogru"
     return None
+
+
+def infer_model_cfg_from_ckpt(
+    keys: Collection[str],
+    shapes: Mapping[str, tuple[int, ...]],
+    *,
+    preset: str = "auto",
+    is_priv_qcritic: bool = False,
+    wire_version: int | None = None,
+    enable_s3_equiv: bool | None = None,
+    enable_qboost_4seat: bool | None = None,
+    enable_graph_bias: bool = True,
+    metadata: Mapping[str, Any] | None = None,
+) -> V72ModelConfig:
+    """Reconstruct a complete `V72ModelConfig` from checkpoint keys, tensor shapes, and metadata."""
+    key_set = set(keys)
+    preset_norm = str(preset).strip()
+    explicit_preset = preset_norm not in ("", "auto")
+    if not explicit_preset:
+        inferred = infer_preset_from_ckpt(key_set, shapes)
+        if inferred is None:
+            raise ValueError(
+                "Could not infer V72ModelConfig preset from checkpoint keys/shapes "
+                f"(stem.w={shapes.get('stem.w')!r}, layers.0.w_down={shapes.get('layers.0.w_down')!r}, "
+                f"has_ar={'attnres.q.0' in key_set}, has_gru={'event_gru.emb_table' in key_set}); "
+                "pass an explicit preset name."
+            )
+        preset_eff = inferred
+    else:
+        preset_eff = preset_norm
+
+    has_gru = "event_gru.emb_table" in key_set
+    has_ar = "attnres.q.0" in key_set
+    wire_v = (
+        int(wire_version)
+        if wire_version is not None
+        else (WIRE_VERSION_V73 if "stem.w_ext" in key_set else WIRE_VERSION_V72)
+    )
+    bg_sh = shapes.get("layers.0.b_graph")
+    directed_gb = bool(
+        bg_sh is not None and len(bg_sh) >= 2 and int(bg_sh[-1]) == GRAPH_EDGE_TYPES_DIRECTED
+    )
+    has_bm = "stem.bm_in" in key_set
+    has_cd = "scorer.w_cand_direct" in key_set
+    qb4 = (
+        bool(enable_qboost_4seat)
+        if enable_qboost_4seat is not None
+        else ("scorer.w_q_rank4_opp" in key_set)
+    )
+    if enable_s3_equiv is not None:
+        s3_eq = bool(enable_s3_equiv)
+    elif metadata is not None:
+        s3_eq = str(metadata.get("enable_s3_equiv", "")).strip().lower() in ("1", "true", "yes")
+    else:
+        s3_eq = False
+
+    base = V72ModelConfig.from_preset(
+        preset_eff,
+        is_priv_qcritic=is_priv_qcritic,
+        enable_qboost_4seat=qb4,
+        enable_graph_bias=enable_graph_bias,
+        wire_version=wire_v,
+    )
+    overrides: dict[str, Any] = {}
+    if base.enable_event_gru != has_gru:
+        overrides["enable_event_gru"] = has_gru
+    if explicit_preset and (not has_ar) and base.enable_attn_res:
+        overrides["enable_attn_res"] = False
+    if base.enable_s3_equiv != s3_eq:
+        overrides["enable_s3_equiv"] = s3_eq
+    if base.directed_graph_bias != directed_gb:
+        overrides["directed_graph_bias"] = directed_gb
+    if base.enable_boardmix != has_bm:
+        overrides["enable_boardmix"] = has_bm
+    if base.enable_cand_direct != has_cd:
+        overrides["enable_cand_direct"] = has_cd
+    return replace(base, **overrides) if overrides else base
 
 
 @dataclass(frozen=True)
@@ -513,6 +613,9 @@ class V72RlConfig:
     b2_pos_weight: float = 4.0  # Positive-class BCE weight for sparse b2_wait/b2_danger targets
     rank4_weight: float = 0.25
     hlgauss_weight: float = 0.15
+    actor_rank4_weight: float = -1.0
+    actor_hlgauss_weight: float = -1.0
+    cand_target_weight: float = 0.0
     q_rk4_weight: float = 0.25
     q_mse_weight: float = 1.50
     fork_pair_weight: float = 0.25
@@ -860,6 +963,70 @@ def build_edge_type_39x39() -> np.ndarray:
                         suited = i if i_suited else j
                         rank = suited % 9
                         e = 10 if (rank in (0, 8)) else 15
+            edge[i, j] = e
+    return edge
+
+
+def build_edge_type_39x39_directed() -> np.ndarray:
+    """Build exact 24-type directed, S_3 suit-equivariant 39x39 Mahjong graph edge matrix."""
+    edge = np.empty((SEQ_LEN, SEQ_LEN), dtype=np.int32)
+    for i in range(SEQ_LEN):
+        for j in range(SEQ_LEN):
+            if i == j:
+                e = 0
+            elif i < 27 and j < 27:
+                si, ri = divmod(i, 9)
+                sj, rj = divmod(j, 9)
+                if si == sj:
+                    diff = rj - ri
+                    if diff == 1:
+                        e = 1
+                    elif diff == -1:
+                        e = 2
+                    elif diff == 2:
+                        e = 3
+                    elif diff == -2:
+                        e = 4
+                    elif abs(diff) == 3:
+                        e = 5
+                    else:
+                        e = 6
+                else:
+                    if ri == rj:
+                        e = 7
+                    elif abs(ri - rj) == 1:
+                        e = 8
+                    elif (ri in (0, 8)) and (rj in (0, 8)):
+                        e = 9
+                    else:
+                        e = 10
+            elif 27 <= i <= 33 and 27 <= j <= 33:
+                if i <= 30 and j <= 30:
+                    e = 11
+                elif i >= 31 and j >= 31:
+                    e = 12
+                else:
+                    e = 13
+            elif i < 27 and 27 <= j <= 33:
+                e = 14 if (i % 9) in (0, 8) else 16
+            elif 27 <= i <= 33 and j < 27:
+                e = 15 if (j % 9) in (0, 8) else 16
+            elif i < 34 and j >= 34:
+                if j == 34:
+                    e = 17
+                elif j <= 37:
+                    e = 19
+                else:
+                    e = 21
+            elif i >= 34 and j < 34:
+                if i == 34:
+                    e = 18
+                elif i <= 37:
+                    e = 20
+                else:
+                    e = 22
+            else:
+                e = 23
             edge[i, j] = e
     return edge
 

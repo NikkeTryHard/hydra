@@ -38,7 +38,7 @@ from hydra3_tpu.config import (
     WIRE_VERSION_V73,
     V72ModelConfig,
     detect_tpu_kernel_config,
-    infer_preset_from_ckpt,
+    infer_model_cfg_from_ckpt,
     payoff_vector,
     supports_vertical_vmem_backbone,
 )
@@ -523,24 +523,45 @@ def verify_policy_bit_identical(
 
 
 def resolve_arch_from_ckpt(ckpt_path: str | Path, requested: str = "auto") -> str:
-    """Detect or validate V72ModelConfig preset from checkpoint tensor keys and shapes."""
+    """Detect or validate V72ModelConfig preset from checkpoint tensor keys, shapes, and metadata."""
     with st_safe_open(str(ckpt_path), framework="numpy") as f:
         ckpt_keys = list(f.keys())
         ckpt_shapes = {k: tuple(int(d) for d in f.get_slice(k).get_shape()) for k in ckpt_keys}
-    detected = infer_preset_from_ckpt(ckpt_keys, ckpt_shapes)
-    req = str(requested).strip().lower()
-    if req == "auto":
-        if detected is None:
-            stem_shape = ckpt_shapes.get("stem.w")
-            raise ValueError(
-                f"Unsupported checkpoint architecture (stem.w={stem_shape}) in {ckpt_path}"
-            )
-        return detected
-    if detected is not None and detected != req:
-        raise ValueError(
-            f"Checkpoint {ckpt_path} detected as {detected!r}, conflicting with --arch={req!r}"
-        )
-    return req
+        ckpt_meta = dict(f.metadata() or {})
+    cfg = infer_model_cfg_from_ckpt(
+        ckpt_keys,
+        ckpt_shapes,
+        preset=str(requested or "auto").strip().lower() or "auto",
+        is_priv_qcritic=("scorer.w_q_rank4" in ckpt_keys),
+        metadata=ckpt_meta,
+    )
+    return cfg.preset
+
+
+def resolve_model_cfg_from_ckpt(
+    ckpt_path: str | Path,
+    requested: str = "auto",
+    *,
+    is_priv_qcritic: bool = False,
+    wire_version: int | None = None,
+) -> V72ModelConfig:
+    """Infer full V72ModelConfig (preset + 7.4/no-event-gru flags) from safetensors header+metadata."""
+    resolved_arch = resolve_arch_from_ckpt(ckpt_path, requested)
+    if resolved_arch == "tiny":
+        wv = WIRE_VERSION_V72 if wire_version is None else int(wire_version)
+        return V72ModelConfig.from_preset("tiny", is_priv_qcritic=is_priv_qcritic, wire_version=wv)
+    with st_safe_open(str(ckpt_path), framework="numpy") as f:
+        ckpt_keys = list(f.keys())
+        ckpt_shapes = {k: tuple(int(d) for d in f.get_slice(k).get_shape()) for k in ckpt_keys}
+        ckpt_meta = dict(f.metadata() or {})
+    return infer_model_cfg_from_ckpt(
+        ckpt_keys,
+        ckpt_shapes,
+        preset=resolved_arch,
+        is_priv_qcritic=is_priv_qcritic,
+        wire_version=wire_version,
+        metadata=ckpt_meta,
+    )
 
 
 def _import_mahcu_tpu_ext() -> Any:
@@ -722,6 +743,7 @@ class _DiverseTableRunner:
         opp_cfgs: list[V72ModelConfig],
         opp_inf_list: list[Any],
         rollout_ops: dict[str, Any],
+        opp_ops_by_dir: dict[bool, dict[str, Any]] | None = None,
         batch_per_cohort: int,
         mixed_table_frac: float,
         temp_explore: float,
@@ -743,10 +765,15 @@ class _DiverseTableRunner:
         n_mirror = round(self.bc * max(0.0, min(1.0, 1.0 - float(mixed_table_frac))))
         self.is_mixed_lane = np.arange(self.bc, dtype=np.int32) >= n_mirror
         self._triples_jit_cache: dict[
-            tuple[tuple[str, int], tuple[str, int], tuple[str, int]], Any
+            tuple[V72ModelConfig, V72ModelConfig, V72ModelConfig], Any
         ] = {}
-        self._opp_full_jit_cache: dict[tuple[str, int], Any] = {}
+        self._opp_full_jit_cache: dict[V72ModelConfig, Any] = {}
         self.rollout_ops = rollout_ops
+        self.opp_ops_by_dir: dict[bool, dict[str, Any]] = (
+            dict(opp_ops_by_dir)
+            if opp_ops_by_dir is not None
+            else {bool(actor_cfg.directed_graph_bias): rollout_ops}
+        )
         self.temp_explore = float(temp_explore)
         self.temp_explore_frac = float(temp_explore_frac)
 
@@ -804,17 +831,16 @@ class _DiverseTableRunner:
         self._selfplay_jit = _selfplay_jit
 
     def _get_mixed_jit(self, o_cfgs: tuple[V72ModelConfig, V72ModelConfig, V72ModelConfig]) -> Any:
-        key = (
-            (o_cfgs[0].preset, int(o_cfgs[0].wire_version)),
-            (o_cfgs[1].preset, int(o_cfgs[1].wire_version)),
-            (o_cfgs[2].preset, int(o_cfgs[2].wire_version)),
-        )
+        key = (o_cfgs[0], o_cfgs[1], o_cfgs[2])
         fn = self._triples_jit_cache.get(key)
         if fn is not None:
             return fn
         actor_cfg = self.actor_cfg
         wire_version = self.wire_version
         rollout_ops = self.rollout_ops
+        o_ops_triple = tuple(
+            self.opp_ops_by_dir.get(bool(oc.directed_graph_bias), rollout_ops) for oc in o_cfgs
+        )
         bs4 = self.bs4
         fp4_slices = self.fp4_slices
         t_exp = self.temp_explore
@@ -861,7 +887,9 @@ class _DiverseTableRunner:
                 explore=explore,
             )
             opp_chs: list[jax.Array] = []
-            for o_inf, o_cfg, bk in zip((o0_inf, o1_inf, o2_inf), o_cfgs, (b1, b2, b3)):
+            for o_inf, o_cfg, o_ops, bk in zip(
+                (o0_inf, o1_inf, o2_inf), o_cfgs, o_ops_triple, (b1, b2, b3)
+            ):
                 tok_o, ev_o, el_o, desc_o, lc_o, tok_ext_o, cand_feat_o = bk
                 o_is_v73 = int(o_cfg.wire_version) >= WIRE_VERSION_V73
                 lc_o_safe = jnp.maximum(lc_o, jnp.int32(1))
@@ -878,7 +906,7 @@ class _DiverseTableRunner:
                     return_dense_bk=True,
                     skip_value_head=True,
                     skip_belief_heads=True,
-                    kernel_ops=rollout_ops,
+                    kernel_ops=o_ops,
                 )
                 assert out_o.action_logits is not None
                 valid_o = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_o_safe[:, None]
@@ -895,11 +923,11 @@ class _DiverseTableRunner:
         return _mixed_flat4_jit
 
     def _get_opp_full_jit(self, o_cfg: V72ModelConfig) -> Any:
-        key = (o_cfg.preset, int(o_cfg.wire_version))
+        key = o_cfg
         fn = self._opp_full_jit_cache.get(key)
         if fn is not None:
             return fn
-        rollout_ops = self.rollout_ops
+        o_ops = self.opp_ops_by_dir.get(bool(o_cfg.directed_graph_bias), self.rollout_ops)
 
         @jax.jit
         def _opp_full_jit(
@@ -926,7 +954,7 @@ class _DiverseTableRunner:
                 return_dense_bk=True,
                 skip_value_head=True,
                 skip_belief_heads=True,
-                kernel_ops=rollout_ops,
+                kernel_ops=o_ops,
             )
             assert out_o.action_logits is not None
             valid_o = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_s[:, None]
@@ -1651,14 +1679,16 @@ def run_vpub_training(args: argparse.Namespace) -> dict[str, Any]:
     if is_cpu:
         use_tier2 = False
     tpu_info = detect_tpu_kernel_config("tier2" if use_tier2 else "xla")
-    _, rollout_ops = make_kernel_ops(tpu_info.backend)
-
     wire_version = int(getattr(args, "wire_version", WIRE_VERSION_V72))
     is_v73 = wire_version >= WIRE_VERSION_V73
-    actor_arch = resolve_arch_from_ckpt(args.actor_ckpt, args.arch)
-    actor_cfg = V72ModelConfig.from_preset(
-        actor_arch, is_priv_qcritic=False, wire_version=wire_version
+    actor_cfg = resolve_model_cfg_from_ckpt(
+        args.actor_ckpt, args.arch, is_priv_qcritic=False, wire_version=wire_version
     )
+    actor_arch = actor_cfg.preset
+    _, rollout_ops = make_kernel_ops(
+        tpu_info.backend, directed_graph_bias=actor_cfg.directed_graph_bias
+    )
+    opp_ops_by_dir: dict[bool, dict[str, Any]] = {bool(actor_cfg.directed_graph_bias): rollout_ops}
     parent_meta = load_safetensors_metadata(args.actor_ckpt)
     base_actor_host = load_safetensors_params(args.actor_ckpt, actor_cfg)
 
@@ -1693,10 +1723,15 @@ def run_vpub_training(args: argparse.Namespace) -> dict[str, Any]:
     opp_cfgs: list[V72ModelConfig] = []
     opp_inf_list: list[Any] = []
     for op_path in opp_paths:
-        o_arch = resolve_arch_from_ckpt(op_path, "auto")
-        o_cfg = V72ModelConfig.from_preset(o_arch, is_priv_qcritic=False, wire_version=wire_version)
+        o_cfg = resolve_model_cfg_from_ckpt(
+            op_path, "auto", is_priv_qcritic=False, wire_version=wire_version
+        )
+        o_dir = bool(o_cfg.directed_graph_bias)
+        if o_dir not in opp_ops_by_dir:
+            _, opp_ops_by_dir[o_dir] = make_kernel_ops(tpu_info.backend, directed_graph_bias=o_dir)
+        o_ops = opp_ops_by_dir[o_dir]
         o_p = load_safetensors_params(op_path, o_cfg)
-        o_pack = _make_rollout_packer(o_cfg, rollout_ops)
+        o_pack = _make_rollout_packer(o_cfg, o_ops)
         o_dev = _pack_model_for_rollout(o_p, o_pack, sharding)
         opp_cfgs.append(o_cfg)
         opp_inf_list.append(jax.device_put(pack_eval_infer_params(o_dev, o_cfg), sharding))
@@ -1730,6 +1765,7 @@ def run_vpub_training(args: argparse.Namespace) -> dict[str, Any]:
         opp_cfgs=opp_cfgs,
         opp_inf_list=opp_inf_list,
         rollout_ops=rollout_ops,
+        opp_ops_by_dir=opp_ops_by_dir,
         batch_per_cohort=bc,
         mixed_table_frac=float(args.mixed_table_frac) if opp_paths else 0.0,
         temp_explore=float(args.temp_explore),

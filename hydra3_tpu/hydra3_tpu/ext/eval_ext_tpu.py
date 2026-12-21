@@ -33,13 +33,14 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from safetensors import safe_open as st_safe_open
 
 from ..config import (
     CAND_FEAT_COLS_V73,
@@ -49,6 +50,7 @@ from ..config import (
     KernelBackend,
     V72ModelConfig,
     detect_tpu_kernel_config,
+    infer_model_cfg_from_ckpt,
     supports_vertical_vmem_backbone,
 )
 from ..eval_tpu import (
@@ -1474,6 +1476,41 @@ def atomic_write_json(path: str | Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _inspect_safetensors_header(
+    ckpt_path: str | Path,
+) -> tuple[list[str], dict[str, tuple[int, ...]], dict[str, str]]:
+    """Read tensor keys, shapes, and `__metadata__` from a safetensors header without loading payloads."""
+    with st_safe_open(str(ckpt_path), framework="numpy") as fh:
+        keys = list(fh.keys())
+        shapes = {k: tuple(int(d) for d in fh.get_slice(k).get_shape()) for k in keys}
+        raw_meta = fh.metadata()
+        metadata = dict(raw_meta) if raw_meta else {}
+    return keys, shapes, metadata
+
+
+def _resolve_v72_cfg_from_ckpt(
+    ckpt_path: str,
+    arch: str,
+    *,
+    wire_version: int = WIRE_VERSION_V72,
+) -> V72ModelConfig:
+    """Resolve full `V72ModelConfig` (preset, Event-GRU, 24-edge, BoardMix, cand_direct, S3) from ckpt."""
+    wv_i = int(wire_version)
+    if ckpt_path == "__synthetic__":
+        eff_arch = "14m" if str(arch).strip().lower() == "auto" else str(arch)
+        return V72ModelConfig.from_preset(eff_arch, wire_version=wv_i)
+    keys, shapes, metadata = _inspect_safetensors_header(ckpt_path)
+    wv_override = wv_i if wv_i >= WIRE_VERSION_V73 else None
+    return infer_model_cfg_from_ckpt(
+        keys,
+        shapes,
+        preset=str(arch),
+        is_priv_qcritic=False,
+        wire_version=wv_override,
+        metadata=metadata,
+    )
+
+
 def _load_v72_infer_params(
     ckpt_path: str,
     arch: str,
@@ -1482,8 +1519,13 @@ def _load_v72_infer_params(
     *,
     seed: int = 42,
     wire_version: int = WIRE_VERSION_V72,
+    cfg_override: V72ModelConfig | None = None,
 ) -> tuple[V72ModelConfig, EvalInferParams]:
-    cfg = V72ModelConfig.from_preset(arch, wire_version=int(wire_version))
+    cfg = (
+        cfg_override
+        if cfg_override is not None
+        else _resolve_v72_cfg_from_ckpt(ckpt_path, arch, wire_version=int(wire_version))
+    )
     if ckpt_path == "__synthetic__":
         params: ParamsDict = init_model_params(cfg, seed=seed)
     else:
@@ -1815,11 +1857,12 @@ class _OpponentAdapter:
         use_packed_mortal: bool = True,
         use_pallas: bool | None = None,
         opp_wire_version: int = WIRE_VERSION_V72,
+        opp_v72_cfg_override: V72ModelConfig | None = None,
     ) -> None:
         self.opp_type = opp_type
         self.opp_prec = opp_prec
         self.opp_wire_version = int(opp_wire_version)
-        self.opp_v72_cfg: V72ModelConfig | None = None
+        self.opp_v72_cfg: V72ModelConfig | None = opp_v72_cfg_override
         self.device = device
         self.sharding = jax.sharding.SingleDeviceSharding(device)
         self.use_packed_mortal = bool(use_packed_mortal)
@@ -1999,9 +2042,15 @@ class _OpponentAdapter:
 
         if ot == "v72":
             opp_cfg, opp_inf = _load_v72_infer_params(
-                opp_ckpt, opp_arch, rkops, self.device, wire_version=self.opp_wire_version
+                opp_ckpt,
+                opp_arch,
+                rkops,
+                self.device,
+                wire_version=self.opp_wire_version,
+                cfg_override=self.opp_v72_cfg,
             )
             self.opp_v72_cfg = opp_cfg
+            self.opp_wire_version = int(opp_cfg.wire_version)
             self.params = opp_inf
             self.jit_fn = _make_v72_greedy_jit(opp_cfg, rkops)
             return
@@ -2602,6 +2651,7 @@ def evaluate_ext_tpu(
     *,
     device: jax.Device | None = None,
     hero_params_override: ParamsDict | None = None,
+    hero_cfg_override: V72ModelConfig | None = None,
     opp_adapter_override: Any = None,
     hero_action_selector: Callable[[int, dict[str, Any]], np.ndarray] | None = None,
     replay_search_meta_fn: Callable[[], dict[str, np.ndarray] | None] | None = None,
@@ -2621,18 +2671,45 @@ def evaluate_ext_tpu(
     is_cpu = dev.platform == "cpu"
     tpu_info = detect_tpu_kernel_config("xla" if is_cpu else cfg.kernel_backend)
     eff_backend: KernelBackend = "xla" if is_cpu else cfg.kernel_backend
-    _, rkops = make_kernel_ops(eff_backend)
+    rkops_by_directed: dict[bool, dict[str, Any]] = {}
+
+    def _get_rkops(directed: bool) -> dict[str, Any]:
+        key = bool(directed)
+        ops = rkops_by_directed.get(key)
+        if ops is None:
+            _, ops = make_kernel_ops(eff_backend, directed_graph_bias=key)
+            rkops_by_directed[key] = ops
+        return ops
 
     # 1. Load Hero v7.2/v7.3 Actor EMA (slim EvalInferParams + 6L stacked rollout weights)
     if hero_params_override is not None:
-        hero_cfg = V72ModelConfig.from_preset(cfg.cand_arch, wire_version=cfg.cand_wire_version)
+        if hero_cfg_override is not None:
+            hero_cfg = hero_cfg_override
+        else:
+            override_keys = [k for k in hero_params_override if not k.startswith("_")]
+            override_shapes = {
+                k: tuple(int(d) for d in hero_params_override[k].shape) for k in override_keys
+            }
+            cand_wv_override = (
+                int(cfg.cand_wire_version)
+                if int(cfg.cand_wire_version) >= WIRE_VERSION_V73
+                else None
+            )
+            hero_cfg = infer_model_cfg_from_ckpt(
+                override_keys,
+                override_shapes,
+                preset=str(cfg.cand_arch),
+                is_priv_qcritic=False,
+                wire_version=cand_wv_override,
+            )
+        hero_rkops = _get_rkops(hero_cfg.directed_graph_bias)
         hero_src = (
             ensure_v73_wire_params(hero_params_override, hero_cfg)
             if hero_cfg.is_v73_wire
             else hero_params_override
         )
         hero_d = jax.device_put(hero_src, sh)
-        mega = rkops.get("rollout_mega_6l")
+        mega = hero_rkops.get("rollout_mega_6l")
         use_mega = (
             mega is not None
             and hasattr(mega, "pack_weights")
@@ -2643,38 +2720,95 @@ def evaluate_ext_tpu(
         stacked = jax.jit(lambda p: mega.pack_weights(p, hero_cfg))(hero_d) if use_mega else None
         hero_inf = jax.jit(lambda p, sw: pack_eval_infer_params(p, hero_cfg, sw))(hero_d, stacked)
     else:
+        hero_cfg = _resolve_v72_cfg_from_ckpt(
+            cfg.cand_ckpt,
+            cfg.cand_arch,
+            wire_version=cfg.cand_wire_version,
+        )
+        hero_rkops = _get_rkops(hero_cfg.directed_graph_bias)
         hero_cfg, hero_inf = _load_v72_infer_params(
             cfg.cand_ckpt,
             cfg.cand_arch,
-            rkops,
+            hero_rkops,
             dev,
             wire_version=cfg.cand_wire_version,
+            cfg_override=hero_cfg,
         )
     replay_enabled = bool(str(cfg.dump_replays_out).strip()) and int(cfg.dump_replays_games) > 0
     hero_jit: Callable[..., Any] = (
-        _make_v72_greedy_with_logits_jit(hero_cfg, rkops)
+        _make_v72_greedy_with_logits_jit(hero_cfg, hero_rkops)
         if (replay_enabled and hero_action_selector is None)
-        else _make_v72_greedy_jit(hero_cfg, rkops)
+        else _make_v72_greedy_jit(hero_cfg, hero_rkops)
     )
 
-    # 2. Load Opponent TPU adapter
-    opp_adapter = (
-        opp_adapter_override
-        if opp_adapter_override is not None
-        else _OpponentAdapter(
+    # 2. Load Opponent TPU adapter (separate directed_graph_bias rollout_ops if v72 models differ)
+    if opp_adapter_override is not None:
+        opp_adapter = opp_adapter_override
+    elif opp_type == "v72":
+        opp_cfg = _resolve_v72_cfg_from_ckpt(
+            cfg.opp_ckpt,
+            cfg.opp_arch,
+            wire_version=cfg.opp_wire_version,
+        )
+        opp_rkops = _get_rkops(opp_cfg.directed_graph_bias)
+        opp_adapter = _OpponentAdapter(
             opp_type,
             cfg.opp_ckpt,
             cfg.opp_arch,
             opp_prec,
-            rkops,
+            opp_rkops,
+            dev,
+            use_pallas=(eff_backend != "xla"),
+            opp_wire_version=opp_cfg.wire_version,
+            opp_v72_cfg_override=opp_cfg,
+        )
+    else:
+        opp_adapter = _OpponentAdapter(
+            opp_type,
+            cfg.opp_ckpt,
+            cfg.opp_arch,
+            opp_prec,
+            hero_rkops,
             dev,
             use_pallas=(eff_backend != "xla"),
             opp_wire_version=cfg.opp_wire_version,
         )
+
+    eff_cand_wv = int(hero_cfg.wire_version)
+    eff_opp_wv = (
+        int(opp_adapter.opp_wire_version)
+        if (opp_type == "v72" and isinstance(opp_adapter, _OpponentAdapter))
+        else int(cfg.opp_wire_version)
+    )
+    eff_cand_arch = hero_cfg.preset
+    eff_opp_arch = (
+        opp_adapter._v72_cfg.preset
+        if (
+            opp_type == "v72"
+            and isinstance(opp_adapter, _OpponentAdapter)
+            and getattr(opp_adapter, "_v72_cfg", None) is not None
+        )
+        else cfg.opp_arch
+    )
+    eff_cfg = (
+        replace(
+            cfg,
+            cand_arch=eff_cand_arch,
+            opp_arch=eff_opp_arch,
+            cand_wire_version=eff_cand_wv,
+            opp_wire_version=eff_opp_wv,
+        )
+        if (
+            eff_cand_arch != cfg.cand_arch
+            or eff_opp_arch != cfg.opp_arch
+            or eff_cand_wv != int(cfg.cand_wire_version)
+            or eff_opp_wv != int(cfg.opp_wire_version)
+        )
+        else cfg
     )
 
     # 3. Initialize C++ ExtEvalPool & reset canonical duplicate-deal queue
-    eval_pool = pool if pool is not None else create_ext_eval_pool(cfg, is_cpu=is_cpu)
+    eval_pool = pool if pool is not None else create_ext_eval_pool(eff_cfg, is_cpu=is_cpu)
     cohort_b = int(eval_pool.batch_per_cohort)
     n_cohorts = min(2, int(eval_pool.num_cohorts))
     buckets = cfg.resolve_buckets(cohort_b)
@@ -2721,10 +2855,7 @@ def evaluate_ext_tpu(
     if isinstance(opp_adapter, _OpponentAdapter):
         opp_adapter.use_packed_mortal = use_packed_mortal
 
-    reset_need_v73 = (
-        int(cfg.cand_wire_version) >= WIRE_VERSION_V73
-        or int(cfg.opp_wire_version) >= WIRE_VERSION_V73
-    )
+    reset_need_v73 = eff_cand_wv >= WIRE_VERSION_V73 or eff_opp_wv >= WIRE_VERSION_V73
     if reset_need_v73:
         try:
             eval_pool.reset_ext_eval(
@@ -2734,8 +2865,8 @@ def evaluate_ext_tpu(
                 indep_dir_seeds=bool(cfg.indep_dir_seeds),
                 use_aivat=bool(cfg.use_aivat),
                 opp_type=opp_type,
-                hero_wire_version=int(cfg.cand_wire_version),
-                opp_wire_version=int(cfg.opp_wire_version),
+                hero_wire_version=eff_cand_wv,
+                opp_wire_version=eff_opp_wv,
             )
         except TypeError:
             eval_pool.reset_ext_eval(
@@ -3603,7 +3734,7 @@ def evaluate_ext_tpu(
         )
 
     summary = build_eval_json_summary(
-        cfg,
+        eff_cfg,
         quads_1v3_p=q1_p,
         quads_1v3_score=q1_sc,
         quads_1v3_cv=q1_cv,

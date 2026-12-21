@@ -104,10 +104,14 @@ from .rl_loss import (
     privq_tv_loss,
     sample_gumbel_actions_dense_bk,
 )
-from .s3_symmetry import permute_privq_batch
+from .s3_symmetry import permute_privq_batch, project_s3_equiv_params
 from .safetensors_io import (
+    BOARDMIX_BASE_KEYS,
+    CAND_DIRECT_KEY,
+    CAND_TARGET_KEYS,
     READING_HEAD_KEYS,
     V73_WIRE_KEYS,
+    ensure_cand_target_params,
     ensure_reading_head_params,
     ensure_v73_wire_params,
     muon_slice_map,
@@ -174,6 +178,9 @@ class RolloutInferParams(NamedTuple):
     scorer_w_cand_feat: jax.Array | None = None
     scorer_w_q_rank4_opp: jax.Array | None = None
     scorer_b_q_rank4_opp: jax.Array | None = None
+    stem_boardmix: tuple[jax.Array, ...] | None = None
+    stem_bm_ext: jax.Array | None = None
+    scorer_w_cand_direct: jax.Array | None = None
 
 
 def _has_qboost4_params(params: ParamsDict, cfg: V72ModelConfig) -> bool:
@@ -209,6 +216,11 @@ def rollout_infer_params_to_dict(inf: RolloutInferParams | EvalInferParams) -> P
     d["stem.gamma"] = inf.stem_gamma
     if inf.stem_w_ext is not None:
         d["stem.w_ext"] = inf.stem_w_ext
+    if inf.stem_boardmix is not None:
+        for k, arr in zip(BOARDMIX_BASE_KEYS, inf.stem_boardmix, strict=True):
+            d[k] = arr
+    if inf.stem_bm_ext is not None:
+        d["stem.bm_ext"] = inf.stem_bm_ext
     if inf.event_gru is not None:
         for k, arr in zip(_EVENT_GRU_KEYS, inf.event_gru):
             d[k] = arr
@@ -234,6 +246,8 @@ def rollout_infer_params_to_dict(inf: RolloutInferParams | EvalInferParams) -> P
         d["scorer.chi_geom_emb"] = inf.scorer_chi_geom_emb
     if inf.scorer_w_cand_feat is not None:
         d["scorer.w_cand_feat"] = inf.scorer_w_cand_feat
+    if inf.scorer_w_cand_direct is not None:
+        d[CAND_DIRECT_KEY] = inf.scorer_w_cand_direct
     if inf.scorer_w_q_rank4 is not None and inf.scorer_b_q_rank4 is not None:
         d["scorer.w_q_rank4"] = inf.scorer_w_q_rank4
         d["scorer.b_q_rank4"] = inf.scorer_b_q_rank4
@@ -267,6 +281,9 @@ def _rollout_to_eval_infer(inf: RolloutInferParams) -> EvalInferParams:
         scorer_w_hero_seat=inf.scorer_w_hero_seat,
         scorer_chi_geom_emb=inf.scorer_chi_geom_emb,
         scorer_w_cand_feat=inf.scorer_w_cand_feat,
+        stem_boardmix=inf.stem_boardmix,
+        stem_bm_ext=inf.stem_bm_ext,
+        scorer_w_cand_direct=inf.scorer_w_cand_direct,
     )
 
 
@@ -296,6 +313,8 @@ class BootValInferParams(NamedTuple):
     event_gru: tuple[jax.Array, ...] | None
     critic_head: tuple[jax.Array, ...]
     stem_w_ext: jax.Array | None = None
+    stem_boardmix: tuple[jax.Array, ...] | None = None
+    stem_bm_ext: jax.Array | None = None
 
 
 def pack_boot_val_infer_params(
@@ -308,16 +327,20 @@ def pack_boot_val_infer_params(
     raw_bb: ParamsDict | None = (
         None
         if sw is not None
-        else {
-            k: v
-            for k, v in params.items()
-            if not k.startswith(_NON_BACKBONE_PREFIXES + ("reading.",))
-        }
+        else {k: v for k, v in params.items() if not k.startswith(_NON_BACKBONE_PREFIXES)}
     )
     eg: tuple[jax.Array, ...] | None = (
         tuple(params[k] for k in _EVENT_GRU_KEYS)
         if (cfg.enable_event_gru and ("event_gru.emb_table" in params))
         else None
+    )
+    bm: tuple[jax.Array, ...] | None = (
+        tuple(params[k] for k in BOARDMIX_BASE_KEYS)
+        if (cfg.enable_boardmix and all(k in params for k in BOARDMIX_BASE_KEYS))
+        else None
+    )
+    bm_ext: jax.Array | None = (
+        params.get("stem.bm_ext") if (bm is not None and cfg.enable_boardmix) else None
     )
     crit_h = tuple(params[k] for k in _CRITIC_HEAD_KEYS)
     return BootValInferParams(
@@ -329,6 +352,8 @@ def pack_boot_val_infer_params(
         event_gru=eg,
         critic_head=crit_h,
         stem_w_ext=params.get("stem.w_ext"),
+        stem_boardmix=bm,
+        stem_bm_ext=bm_ext,
     )
 
 
@@ -344,6 +369,11 @@ def boot_val_infer_params_to_dict(inf: BootValInferParams) -> ParamsDict:
     d["stem.gamma"] = inf.stem_gamma
     if inf.stem_w_ext is not None:
         d["stem.w_ext"] = inf.stem_w_ext
+    if inf.stem_boardmix is not None:
+        for k, arr in zip(BOARDMIX_BASE_KEYS, inf.stem_boardmix, strict=True):
+            d[k] = arr
+    if inf.stem_bm_ext is not None:
+        d["stem.bm_ext"] = inf.stem_bm_ext
     if inf.event_gru is not None:
         for k, arr in zip(_EVENT_GRU_KEYS, inf.event_gru):
             d[k] = arr
@@ -389,11 +419,7 @@ def _build_rollout_infer_from_packed(
     raw_bb: ParamsDict | None = (
         None
         if sw is not None
-        else {
-            k: v
-            for k, v in params.items()
-            if not k.startswith(_NON_BACKBONE_PREFIXES + ("reading.",))
-        }
+        else {k: v for k, v in params.items() if not k.startswith(_NON_BACKBONE_PREFIXES)}
     )
     eg: tuple[jax.Array, ...] | None = (
         tuple(params[k] for k in _EVENT_GRU_KEYS)
@@ -402,6 +428,17 @@ def _build_rollout_infer_from_packed(
     )
     has_q4 = cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params)
     has_q4_opp = _has_qboost4_params(params, cfg)
+    bm: tuple[jax.Array, ...] | None = (
+        tuple(params[k] for k in BOARDMIX_BASE_KEYS)
+        if (cfg.enable_boardmix and all(k in params for k in BOARDMIX_BASE_KEYS))
+        else None
+    )
+    bm_ext: jax.Array | None = (
+        params.get("stem.bm_ext") if (bm is not None and cfg.enable_boardmix) else None
+    )
+    w_cand_direct: jax.Array | None = (
+        params.get(CAND_DIRECT_KEY) if (not cfg.is_priv_qcritic) else None
+    )
     return RolloutInferParams(
         stacked_w=sw,
         raw_backbone=raw_bb,
@@ -426,6 +463,9 @@ def _build_rollout_infer_from_packed(
         scorer_w_cand_feat=params.get("scorer.w_cand_feat"),
         scorer_w_q_rank4_opp=params["scorer.w_q_rank4_opp"] if has_q4_opp else None,
         scorer_b_q_rank4_opp=params["scorer.b_q_rank4_opp"] if has_q4_opp else None,
+        stem_boardmix=bm,
+        stem_bm_ext=bm_ext,
+        scorer_w_cand_direct=w_cand_direct,
     )
 
 
@@ -1204,6 +1244,19 @@ def _ensure_opt_reading_keys(opt: OptState, params: ParamsDict) -> OptState:
     return opt._replace(adam_m=am, adam_v=av)
 
 
+def _ensure_opt_cand_target_keys(opt: OptState, params: ParamsDict) -> OptState:
+    """Zero-fill missing `cand_target.*` Region-B AdamW moments when warm-starting."""
+    missing = [k for k in CAND_TARGET_KEYS if k in params and k not in opt.adam_m]
+    if not missing:
+        return opt
+    am = dict(opt.adam_m)
+    av = dict(opt.adam_v)
+    for k in missing:
+        am[k] = jnp.zeros_like(params[k], dtype=jnp.float32)
+        av[k] = jnp.zeros_like(params[k], dtype=jnp.float32)
+    return opt._replace(adam_m=am, adam_v=av)
+
+
 def _ensure_opt_v73_keys(
     opt: OptState,
     params: ParamsDict,
@@ -1251,6 +1304,7 @@ def make_initial_train_state(
     actor_opt: OptState | None = None,
     privq_opt: OptState | None = None,
     ensure_reading_heads: bool = False,
+    ensure_cand_target_head: bool = False,
 ) -> TrainState:
     """Create initial TrainState committed to `device` (supports separate EMA & opt_state resume)."""
     dev = device or jax.devices()[0]
@@ -1266,11 +1320,26 @@ def make_initial_train_state(
         actor_params = ensure_reading_head_params(actor_params, actor_cfg)
         if actor_ema is not None:
             actor_ema = ensure_reading_head_params(actor_ema, actor_cfg)
+    if ensure_cand_target_head:
+        actor_params = ensure_cand_target_params(actor_params, actor_cfg)
+        if actor_ema is not None:
+            actor_ema = ensure_cand_target_params(actor_ema, actor_cfg)
+    if actor_cfg.enable_s3_equiv:
+        actor_params = project_s3_equiv_params(actor_params)
+        if actor_ema is not None:
+            actor_ema = project_s3_equiv_params(actor_ema)
+    if privq_cfg.enable_s3_equiv:
+        privq_params = project_s3_equiv_params(privq_params)
+        if privq_ema is not None:
+            privq_ema = project_s3_equiv_params(privq_ema)
     a_ema = jax.tree.map(jnp.copy, actor_ema if actor_ema is not None else actor_params)
     q_ema = jax.tree.map(jnp.copy, privq_ema if privq_ema is not None else privq_params)
     a_opt = (
         _ensure_opt_v73_keys(
-            _ensure_opt_reading_keys(actor_opt, actor_params),
+            _ensure_opt_cand_target_keys(
+                _ensure_opt_reading_keys(actor_opt, actor_params),
+                actor_params,
+            ),
             actor_params,
             actor_cfg,
             use_muon=use_muon,
@@ -2330,6 +2399,13 @@ class Hydra3TpuTrainer:
                 f"actor_cfg.wire_version={actor_cfg.wire_version} != "
                 f"privq_cfg.wire_version={privq_cfg.wire_version}"
             )
+        if bool(actor_cfg.directed_graph_bias) != bool(privq_cfg.directed_graph_bias):
+            raise ValueError(
+                f"actor_cfg.directed_graph_bias={actor_cfg.directed_graph_bias} != "
+                f"privq_cfg.directed_graph_bias={privq_cfg.directed_graph_bias}: "
+                "Hydra3TpuTrainer shares compiled kernel_ops across Actor and PrivQ, "
+                "so both must match directed_graph_bias."
+            )
         if rl_cfg.enable_hyperball and int(actor_cfg.wire_version) >= WIRE_VERSION_V73:
             raise ValueError(
                 "enable_hyperball=True is forbidden with wire_version >= 7 (v7.3 zero-init "
@@ -2658,6 +2734,7 @@ class Hydra3TpuTrainer:
             float(getattr(rl_cfg, "reading_target_weight", 0.0)) > 0.0
             or float(getattr(rl_cfg, "reading_target_end", -1.0)) > 0.0
         )
+        self._use_cand_target: bool = float(getattr(rl_cfg, "cand_target_weight", 0.0)) > 0.0
         self._use_dynamic_reading_w: bool = bool(
             self._use_reading_target and (float(getattr(rl_cfg, "reading_target_end", -1.0)) >= 0.0)
         )
@@ -3070,9 +3147,10 @@ class Hydra3TpuTrainer:
 
     def set_eval_actor(self, params: ParamsDict) -> None:
         """Initialize or restore decoupled slow eval EMA (separate buffer from `actor_ema`)."""
+        p_in = project_s3_equiv_params(params) if self.actor_cfg.enable_s3_equiv else params
         self._actor_eval_ema = jax.tree.map(
             lambda x: jax.device_put(jnp.array(x, copy=True), self.device),
-            params,
+            p_in,
         )
 
     @staticmethod
@@ -3114,6 +3192,8 @@ class Hydra3TpuTrainer:
                 ordered = [ordered[0], ordered[0]]
             elif len(ordered) < 2:
                 return
+        if self.actor_cfg.enable_s3_equiv:
+            ordered = [project_s3_equiv_params(p) for p in ordered]
         self._actor_edm2_emas = [
             jax.tree.map(
                 lambda x: jax.device_put(jnp.array(x, copy=True), self.device),
@@ -3251,13 +3331,14 @@ class Hydra3TpuTrainer:
             self._init_dw2_d = jax.device_put(jnp.asarray(w2, dtype=jnp.float32), self._sharding)
 
     def _ensure_opt_state_compat(self, state: TrainState) -> TrainState:
-        """Ensure OptState & Actor/PrivQ params cover v7.3 wire keys, reading.*, Region-A AdamW, and hyperball_r."""
+        """Ensure OptState & Actor/PrivQ params cover v7.3 wire, reading.*, cand_target.*, Region-A AdamW, and hyperball_r."""
         rl_cfg = self.rl_cfg
         need_v73 = self._is_v73
         need_reading = self._use_reading_target
+        need_cand_target = self._use_cand_target
         need_pw = self._use_pion_warmup
         need_hb = bool(rl_cfg.enable_hyperball and self._resolved_opt_mode != "adamw")
-        if not (need_v73 or need_reading or need_pw or need_hb):
+        if not (need_v73 or need_reading or need_cand_target or need_pw or need_hb):
             return state
 
         actor_p = state.actor
@@ -3316,6 +3397,32 @@ class Hydra3TpuTrainer:
             if self._actor_edm2_emas is not None:
                 self._actor_edm2_emas = [_ensure_reading_on_dev(p) for p in self._actor_edm2_emas]
 
+        if need_cand_target:
+
+            def _ensure_cand_target_on_dev(p: ParamsDict) -> ParamsDict:
+                if all(k in p for k in CAND_TARGET_KEYS):
+                    return p
+                upgraded = ensure_cand_target_params(p, self.actor_cfg)
+                return {
+                    k: (
+                        jax.device_put(v, self._sharding)
+                        if (k in CAND_TARGET_KEYS and k not in p)
+                        else v
+                    )
+                    for k, v in upgraded.items()
+                }
+
+            actor_p = _ensure_cand_target_on_dev(actor_p)
+            actor_ema = _ensure_cand_target_on_dev(actor_ema)
+            if self._actor_eval_ema is not None:
+                self._actor_eval_ema = _ensure_cand_target_on_dev(self._actor_eval_ema)
+            if self._actor_kl_ref is not None:
+                self._actor_kl_ref = _ensure_cand_target_on_dev(self._actor_kl_ref)
+            if self._actor_edm2_emas is not None:
+                self._actor_edm2_emas = [
+                    _ensure_cand_target_on_dev(p) for p in self._actor_edm2_emas
+                ]
+
         def _upgrade_one(opt: OptState, params: ParamsDict, cfg: V72ModelConfig) -> OptState:
             changed = False
             mm = opt.muon_m
@@ -3352,6 +3459,22 @@ class Hydra3TpuTrainer:
                 am = dict(am)
                 av = dict(av)
                 for k in READING_HEAD_KEYS:
+                    if k in params and k not in am:
+                        am[k] = jax.device_put(
+                            jnp.zeros_like(params[k], dtype=jnp.float32), self._sharding
+                        )
+                        av[k] = jax.device_put(
+                            jnp.zeros_like(params[k], dtype=jnp.float32), self._sharding
+                        )
+                changed = True
+            if (
+                need_cand_target
+                and (not cfg.is_priv_qcritic)
+                and any(k in params and k not in am for k in CAND_TARGET_KEYS)
+            ):
+                am = dict(am)
+                av = dict(av)
+                for k in CAND_TARGET_KEYS:
                     if k in params and k not in am:
                         am[k] = jax.device_put(
                             jnp.zeros_like(params[k], dtype=jnp.float32), self._sharding
@@ -15455,6 +15578,8 @@ class Hydra3TpuTrainer:
             metrics["reading_dama_tenpai_bce"] = metrics.get("actor/reading_dama_tenpai_bce", 0.0)
             metrics["reading_dpts_huber"] = metrics.get("actor/reading_dpts_huber", 0.0)
             metrics["reading_rii_wait_bce"] = metrics.get("actor/reading_rii_wait_bce", 0.0)
+        if self._use_cand_target and "actor/loss_cand_target" in metrics:
+            metrics["loss_cand_target"] = metrics["actor/loss_cand_target"]
         if self._has_opd_buffer:
             metrics["opd_buf_ms"] = t_opd_buf_s * 1000.0
             metrics["opd_buf_active_shards"] = float(opd_buf_tel.get("active_shards", 0))

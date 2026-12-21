@@ -25,7 +25,12 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from ..config import V72ModelConfig, build_edge_type_39x39
+from ..config import (
+    GRAPH_EDGE_TYPES_DIRECTED,
+    V72ModelConfig,
+    build_edge_type_39x39,
+    build_edge_type_39x39_directed,
+)
 from . import make_tpu_compiler_params, pl, pltpu
 from .attn_s39_packed import (
     _LOG2E,
@@ -41,13 +46,18 @@ def _lp_kw(lp_scheduler: bool | None) -> dict[str, Any]:
 _EDGE_TABLE_CACHE: dict[bytes, tuple[np.ndarray, np.ndarray]] = {}
 
 
-def _get_edge_tables_np(edge_type_39: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+def _get_edge_tables_np(
+    edge_type_39: np.ndarray | None = None,
+    *,
+    n_edges: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Return cached `(mask_128_np, e128_oh_np)` float32 arrays (safe inside jax.jit)."""
-    et = (
-        build_edge_type_39x39()
-        if edge_type_39 is None
-        else np.asarray(edge_type_39, dtype=np.int32)
-    )
+    if edge_type_39 is not None:
+        et = np.asarray(edge_type_39, dtype=np.int32)
+    elif n_edges == GRAPH_EDGE_TYPES_DIRECTED:
+        et = build_edge_type_39x39_directed()
+    else:
+        et = build_edge_type_39x39()
     key = et.tobytes()
     cached = _EDGE_TABLE_CACHE.get(key)
     if cached is None:
@@ -96,13 +106,6 @@ def pack_mini_rollout_weights(
     assert H % 2 == 0, f"Expected even heads H for dual-head pairing, got H={H}"
     assert W == H * 64, f"Expected head_dim == 64 (W == H * 64), got W={W}, H={H}"
 
-    if e128_oh_bf16 is None or mask_128_f32 is None:
-        mask_np, e128_np = _get_edge_tables_np(edge_type_39)
-        if e128_oh_bf16 is None:
-            e128_oh_bf16 = jnp.asarray(e128_np, dtype=jnp.float32)
-        if mask_128_f32 is None:
-            mask_128_f32 = jnp.asarray(mask_np, dtype=jnp.float32)
-
     def _st128(arrs: list[jax.Array]) -> jax.Array:
         return jnp.stack(
             [jnp.broadcast_to(a.astype(jnp.bfloat16)[:, None], (W, 128)) for a in arrs], axis=0
@@ -111,9 +114,19 @@ def pack_mini_rollout_weights(
     bg_all = jnp.stack(
         [params[f"layers.{l}.b_graph"].astype(jnp.float32) for l in range(D)], axis=0
     )
+    n_edges = int(bg_all.shape[-1])
+    if (
+        e128_oh_bf16 is None
+        or mask_128_f32 is None
+        or (edge_type_39 is None and int(e128_oh_bf16.shape[0]) != n_edges)
+    ):
+        mask_np, e128_np = _get_edge_tables_np(edge_type_39, n_edges=n_edges)
+        e128_oh_bf16 = jnp.asarray(e128_np, dtype=jnp.float32)
+        mask_128_f32 = jnp.asarray(mask_np, dtype=jnp.float32)
+
     b_128 = (
         lax.dot_general(
-            bg_all.reshape(D * H, 16),
+            bg_all.reshape(D * H, n_edges),
             e128_oh_bf16.astype(jnp.float32),
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
@@ -910,8 +923,13 @@ def rollout_mini_noar_prestacked(
     """Pre-stacked `D in (4, 6), AR=OFF` rollout entrypoint (`[B, 39, W] -> [B, 39, W]`)."""
     if op is not None:
         return op.run_prestacked(stacked_w, cfg, res_0)
+    et = (
+        build_edge_type_39x39_directed()
+        if (edge_type_39 is None and cfg.directed_graph_bias)
+        else edge_type_39
+    )
     return _get_cached_mini_rollout_op(
-        edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler
+        et, interpret=interpret, lp_scheduler=lp_scheduler
     ).run_prestacked(stacked_w, cfg, res_0)
 
 
@@ -928,8 +946,13 @@ def rollout_mini_noar_prestacked_sb(
     """Zero-copy pre-stacked `D in (4, 6), AR=OFF` rollout entrypoint (`[n_sb, 128, W] -> [n_sb, 128, W]`)."""
     if op is not None:
         return op.run_prestacked_sb(stacked_w, cfg, r0_sb)
+    et = (
+        build_edge_type_39x39_directed()
+        if (edge_type_39 is None and cfg.directed_graph_bias)
+        else edge_type_39
+    )
     return _get_cached_mini_rollout_op(
-        edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler
+        et, interpret=interpret, lp_scheduler=lp_scheduler
     ).run_prestacked_sb(stacked_w, cfg, r0_sb)
 
 
@@ -946,9 +969,14 @@ def rollout_mini_noar(
     """Drop-in `D in (4, 6), AR=OFF` rollout entrypoint accepting a flat model `params` dict."""
     if op is not None:
         return op(params, cfg, res_0, None)
-    return _get_cached_mini_rollout_op(
-        edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler
-    )(params, cfg, res_0, None)
+    et = (
+        build_edge_type_39x39_directed()
+        if (edge_type_39 is None and cfg.directed_graph_bias)
+        else edge_type_39
+    )
+    return _get_cached_mini_rollout_op(et, interpret=interpret, lp_scheduler=lp_scheduler)(
+        params, cfg, res_0, None
+    )
 
 
 __all__ = [

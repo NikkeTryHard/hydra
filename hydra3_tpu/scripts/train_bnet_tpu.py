@@ -39,6 +39,7 @@ from hydra3_tpu.bnet_tpu import (
 from hydra3_tpu.config import (
     V72ModelConfig,
     detect_tpu_kernel_config,
+    infer_model_cfg_from_ckpt,
     supports_vertical_vmem_backbone,
 )
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
@@ -46,6 +47,7 @@ from hydra3_tpu.model import ParamsDict, forward_model
 from hydra3_tpu.rl_loss import sample_gumbel_actions_dense_bk, unpack_b2_bits
 from hydra3_tpu.safetensors_io import count_params, get_git_sha, load_safetensors_params
 from jax import lax
+from safetensors import safe_open as st_safe_open
 
 _ORPHAN_FACES: tuple[int, ...] = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
 
@@ -530,7 +532,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--actor-ckpt", required=True, help="Frozen deployment Actor safetensors ckpt.")
     ap.add_argument(
-        "--actor-arch", default="14m", help="Actor V72ModelConfig preset (default: 14m)."
+        "--actor-arch",
+        default="auto",
+        help="Actor V72ModelConfig preset or 'auto' to infer from checkpoint (default: auto).",
     )
     ap.add_argument(
         "--league-ckpts",
@@ -1089,13 +1093,45 @@ def _emit_train_log(
     return rec
 
 
+def resolve_model_cfg_from_ckpt(
+    ckpt_path: str | Path,
+    requested: str = "auto",
+    *,
+    is_priv_qcritic: bool = False,
+    wire_version: int | None = None,
+) -> V72ModelConfig:
+    """Infer full V72ModelConfig (preset + 7.4/no-event-gru flags) from safetensors header+metadata."""
+    req = str(requested or "auto").strip().lower() or "auto"
+    if req == "tiny":
+        wv = 6 if wire_version is None else int(wire_version)
+        return V72ModelConfig.from_preset("tiny", is_priv_qcritic=is_priv_qcritic, wire_version=wv)
+    with st_safe_open(str(ckpt_path), framework="numpy") as f:
+        ckpt_keys = list(f.keys())
+        ckpt_shapes = {k: tuple(int(d) for d in f.get_slice(k).get_shape()) for k in ckpt_keys}
+        ckpt_meta = dict(f.metadata() or {})
+    return infer_model_cfg_from_ckpt(
+        ckpt_keys,
+        ckpt_shapes,
+        preset=req,
+        is_priv_qcritic=is_priv_qcritic,
+        wire_version=wire_version,
+        metadata=ckpt_meta,
+    )
+
+
 def run_training(args: argparse.Namespace) -> dict[str, Any]:
     """Execute end-to-end pure-XLA B-Net v7.3 training loop with periodic Gate-2 probes."""
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "metrics.jsonl"
 
-    actor_cfg = V72ModelConfig.from_preset(args.actor_arch, is_priv_qcritic=False)
+    actor_cfg = resolve_model_cfg_from_ckpt(args.actor_ckpt, args.actor_arch, is_priv_qcritic=False)
+    if actor_cfg.is_v73_wire:
+        raise ValueError(
+            "train_bnet_tpu.py currently uses a wire_version=6 host pool and does not feed v7.3 "
+            "tok_ext/cand_feat/96-event streams; pass a wire_version=6 actor checkpoint or extend "
+            "the B-Net pool to wire_version=7 first."
+        )
     bnet_cfg = BNetV73Config(
         enc_dim=actor_cfg.width,
         d_model=int(args.d_model),
@@ -1112,7 +1148,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     is_cpu = device.platform == "cpu"
 
     tpu_cfg = detect_tpu_kernel_config(backend=args.kernel_backend)
-    _, kernel_ops = make_kernel_ops(tpu_cfg.backend)
+    _, kernel_ops = make_kernel_ops(
+        tpu_cfg.backend, directed_graph_bias=actor_cfg.directed_graph_bias
+    )
     pack_actor_fn = _make_actor_packer(actor_cfg, kernel_ops)
 
     target_actor = _pack_actor_on_device(

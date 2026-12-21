@@ -28,7 +28,7 @@ from .config import (
     supports_vertical_vmem_backbone,
 )
 from .model import ParamsDict, forward_model
-from .safetensors_io import ensure_v73_wire_params
+from .safetensors_io import BOARDMIX_BASE_KEYS, CAND_DIRECT_KEY, ensure_v73_wire_params
 
 # Exact integer payouts (match eval-v72 / clearml_v72_tailer.py!)
 _PL120_U = np.array([90.0, 50.0, -10.0, -130.0], dtype=np.float64)
@@ -70,6 +70,8 @@ _EVENT_GRU_KEYS: tuple[str, ...] = (
     "event_gru.w_out_proj",
 )
 
+_BOARDMIX_BASE_KEYS: tuple[str, ...] = BOARDMIX_BASE_KEYS
+
 _NON_BACKBONE_PREFIXES: tuple[str, ...] = (
     "stem.",
     "event_gru.",
@@ -77,6 +79,7 @@ _NON_BACKBONE_PREFIXES: tuple[str, ...] = (
     "critic.",
     "belief.",
     "reading.",
+    "cand_target.",
     "_",
 )
 
@@ -112,6 +115,9 @@ class EvalInferParams(NamedTuple):
     scorer_w_hero_seat: jax.Array | None = None
     scorer_chi_geom_emb: jax.Array | None = None
     scorer_w_cand_feat: jax.Array | None = None
+    stem_boardmix: tuple[jax.Array, ...] | None = None
+    stem_bm_ext: jax.Array | None = None
+    scorer_w_cand_direct: jax.Array | None = None
 
 
 def pack_eval_infer_params(
@@ -144,6 +150,17 @@ def pack_eval_infer_params(
         axis=0,
     )
     has_q4 = cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params)
+    bm: tuple[jax.Array, ...] | None = (
+        tuple(params[k] for k in _BOARDMIX_BASE_KEYS)
+        if (cfg.enable_boardmix and all(k in params for k in _BOARDMIX_BASE_KEYS))
+        else None
+    )
+    bm_ext: jax.Array | None = (
+        params.get("stem.bm_ext") if (bm is not None and cfg.enable_boardmix) else None
+    )
+    w_cand_direct: jax.Array | None = (
+        params.get(CAND_DIRECT_KEY) if (not cfg.is_priv_qcritic) else None
+    )
     return EvalInferParams(
         stacked_w=sw,
         raw_backbone=raw_bb,
@@ -166,6 +183,9 @@ def pack_eval_infer_params(
         scorer_w_hero_seat=params.get("scorer.w_hero_seat"),
         scorer_chi_geom_emb=params.get("scorer.chi_geom_emb"),
         scorer_w_cand_feat=params.get("scorer.w_cand_feat"),
+        stem_boardmix=bm,
+        stem_bm_ext=bm_ext,
+        scorer_w_cand_direct=w_cand_direct,
     )
 
 
@@ -181,6 +201,11 @@ def eval_infer_params_to_dict(inf: EvalInferParams) -> ParamsDict:
     d["stem.gamma"] = inf.stem_gamma
     if inf.stem_w_ext is not None:
         d["stem.w_ext"] = inf.stem_w_ext
+    if inf.stem_boardmix is not None:
+        for k, arr in zip(_BOARDMIX_BASE_KEYS, inf.stem_boardmix, strict=True):
+            d[k] = arr
+    if inf.stem_bm_ext is not None:
+        d["stem.bm_ext"] = inf.stem_bm_ext
     if inf.event_gru is not None:
         for k, arr in zip(_EVENT_GRU_KEYS, inf.event_gru):
             d[k] = arr
@@ -206,6 +231,8 @@ def eval_infer_params_to_dict(inf: EvalInferParams) -> ParamsDict:
         d["scorer.chi_geom_emb"] = inf.scorer_chi_geom_emb
     if inf.scorer_w_cand_feat is not None:
         d["scorer.w_cand_feat"] = inf.scorer_w_cand_feat
+    if inf.scorer_w_cand_direct is not None:
+        d[CAND_DIRECT_KEY] = inf.scorer_w_cand_direct
     if inf.scorer_w_q_rank4 is not None and inf.scorer_b_q_rank4 is not None:
         d["scorer.w_q_rank4"] = inf.scorer_w_q_rank4
         d["scorer.b_q_rank4"] = inf.scorer_b_q_rank4

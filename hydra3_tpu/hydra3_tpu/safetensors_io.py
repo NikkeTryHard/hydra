@@ -22,10 +22,11 @@ from safetensors.numpy import save_file as st_save_numpy
 from .config import (
     ACTION_KIND_COUNT,
     BELIEF_RANK,
+    BOARDMIX_CHANNELS,
+    CAND_TARGET_DIM,
     EVENT_CONV_KERNEL,
     EVENT_DIM,
     EVENT_EMB_ROWS,
-    GRAPH_EDGE_TYPES,
     HL_GAUSS_BINS,
     LEGACY_PRIV_WIRE_WIDTH,
     LEGACY_PUBLIC_WIRE_WIDTH,
@@ -42,6 +43,7 @@ from .config import (
     WIRE_VERSION_V73,
     V72ModelConfig,
 )
+from .s3_symmetry import project_s3_equiv_params
 
 ParamsDict = dict[str, jax.Array]
 
@@ -84,6 +86,56 @@ V73_WIRE_KEYS: tuple[str, ...] = (
 )
 _OPTIONAL_V73_WIRE_KEYS: frozenset[str] = frozenset(V73_WIRE_KEYS)
 
+BOARDMIX_BASE_KEYS: tuple[str, ...] = (
+    "stem.bm_in",
+    "stem.bm_dw0",
+    "stem.bm_dw1",
+    "stem.bm_dw2",
+    "stem.bm_dw3",
+    "stem.bm_pw0",
+    "stem.bm_pw1",
+    "stem.bm_pw2",
+    "stem.bm_pw3",
+    "stem.bm_g0",
+    "stem.bm_g1",
+    "stem.bm_g2",
+    "stem.bm_g3",
+    "stem.bm_gpool",
+    "stem.bm_out",
+)
+CAND_DIRECT_KEY: str = "scorer.w_cand_direct"
+CAND_TARGET_KEYS: tuple[str, ...] = ("cand_target.w", "cand_target.b")
+_OPTIONAL_CAND_TARGET_KEYS: frozenset[str] = frozenset(CAND_TARGET_KEYS)
+
+
+def boardmix_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
+    """Return ordered {safetensors_key: shape} for opt-in BoardMix stem parameters."""
+    if not cfg.enable_boardmix:
+        return {}
+    C = BOARDMIX_CHANNELS
+    W = cfg.width
+    specs: dict[str, tuple[int, ...]] = {"stem.bm_in": (C, cfg.wire_width)}
+    if cfg.wire_version >= WIRE_VERSION_V73:
+        specs["stem.bm_ext"] = (C, cfg.tok_ext_cols)
+    for i in range(4):
+        specs[f"stem.bm_dw{i}"] = (3, C)
+        specs[f"stem.bm_pw{i}"] = (C, C)
+        specs[f"stem.bm_g{i}"] = (C,)
+    specs["stem.bm_gpool"] = (C, 2 * C)
+    specs["stem.bm_out"] = (W, C)
+    return specs
+
+
+def cand_target_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
+    """Return ordered {safetensors_key: shape} for Actor zero-init CandTarget aux head."""
+    if cfg.is_priv_qcritic:
+        return {}
+    W = cfg.width
+    return {
+        "cand_target.w": (CAND_TARGET_DIM, W),
+        "cand_target.b": (CAND_TARGET_DIM,),
+    }
+
 
 def v73_wire_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
     """Return ordered {safetensors_key: shape} for Stage S4 Zero-Init v7.3 parameters (Actor & PrivQ)."""
@@ -115,6 +167,7 @@ def expected_param_specs(
     cfg: V72ModelConfig,
     *,
     include_reading_heads: bool = False,
+    include_cand_target_head: bool = False,
 ) -> dict[str, tuple[int, ...]]:
     """Return ordered {safetensors_key: shape} matching build_layout in v72_model_params.cu."""
     W = cfg.width
@@ -146,6 +199,8 @@ def expected_param_specs(
         specs["stem.w_ext"] = (W, cfg.tok_ext_cols)
     specs["stem.pos_emb"] = (SEQ_LEN, W)
     specs["stem.gamma"] = (W,)
+    if cfg.enable_boardmix:
+        specs.update(boardmix_param_specs(cfg))
 
     if cfg.enable_event_gru:
         specs["event_gru.emb_table"] = (EVENT_EMB_ROWS, EVENT_DIM)
@@ -164,7 +219,7 @@ def expected_param_specs(
         specs[f"layers.{l}.gamma_q"] = (W,)
         specs[f"layers.{l}.gamma_k"] = (W,)
         if cfg.enable_graph_bias:
-            specs[f"layers.{l}.b_graph"] = (H, GRAPH_EDGE_TYPES)
+            specs[f"layers.{l}.b_graph"] = (H, cfg.graph_edge_types)
         specs[f"layers.{l}.gamma_pre_ffn"] = (W,)
 
     if cfg.enable_attn_res:
@@ -187,6 +242,8 @@ def expected_param_specs(
     if cfg.wire_version >= WIRE_VERSION_V73:
         specs["scorer.chi_geom_emb"] = (3, W)
         specs["scorer.w_cand_feat"] = (W, cfg.cand_feat_cols)
+        if cfg.enable_cand_direct and (not cfg.is_priv_qcritic):
+            specs[CAND_DIRECT_KEY] = (ACTION_KIND_COUNT, cfg.cand_feat_cols)
     specs["scorer.b"] = (W,)
     specs["scorer.b_mid"] = (W,)
     specs["scorer.w_out"] = (W,)
@@ -220,6 +277,8 @@ def expected_param_specs(
         specs["belief.b_b2_danger"] = (3,)
         if include_reading_heads:
             specs.update(reading_head_param_specs(cfg))
+        if include_cand_target_head:
+            specs.update(cand_target_param_specs(cfg))
 
     return specs
 
@@ -257,11 +316,16 @@ def init_model_params(
     seed: int = 42,
     *,
     include_reading_heads: bool = False,
+    include_cand_target_head: bool = False,
     zero_init_v73: bool = True,
 ) -> ParamsDict:
     """Initialize FP32 master parameters matching allocate_and_init in v72_model_params.cu:481-527."""
     rng = np.random.default_rng(seed)
-    specs = expected_param_specs(cfg, include_reading_heads=include_reading_heads)
+    specs = expected_param_specs(
+        cfg,
+        include_reading_heads=include_reading_heads,
+        include_cand_target_head=include_cand_target_head,
+    )
     eff_d = cfg.eff_depth
     W = cfg.width
     F = cfg.ff_dim
@@ -269,7 +333,11 @@ def init_model_params(
 
     out: dict[str, np.ndarray] = {}
     for key, shape in specs.items():
-        if key.endswith(".gamma") or ".gamma_" in key:
+        if (
+            key.endswith(".gamma")
+            or ".gamma_" in key
+            or key in ("stem.bm_g0", "stem.bm_g1", "stem.bm_g2", "stem.bm_g3")
+        ):
             arr = np.ones(shape, dtype=np.float32)
         elif key in _OPTIONAL_READING_HEAD_KEYS:
             arr = _initial_reading_head_array(key, shape)
@@ -295,11 +363,23 @@ def init_model_params(
                 )
             )
             or key.startswith(("attnres.q.", "rec.loop_emb."))
-            or key in ("scorer.w_q_rank4", "scorer.w_q_rank4_opp")
+            or key
+            in (
+                "scorer.w_q_rank4",
+                "scorer.w_q_rank4_opp",
+                "stem.bm_ext",
+                "stem.bm_out",
+                CAND_DIRECT_KEY,
+                "cand_target.w",
+                "cand_target.b",
+            )
             or (zero_init_v73 and key in _OPTIONAL_V73_WIRE_KEYS)
             or (key == "scorer.w_out" and cfg.is_priv_qcritic)
         ):
             arr = np.zeros(shape, dtype=np.float32)
+        elif key in ("stem.bm_dw0", "stem.bm_dw1", "stem.bm_dw2", "stem.bm_dw3"):
+            arr = rng.normal(0.0, 0.1, size=shape).astype(np.float32)
+            arr[1, :] += np.float32(1.0)
         elif key == "stem.w_ext":
             # Native Gen-0 scratch init matching concatenated stem.w variance (1 / sqrt(wire + ext)).
             std = 1.0 / math.sqrt(float(cfg.wire_width + cfg.tok_ext_cols))
@@ -354,7 +434,32 @@ def init_model_params(
             row_inv = 1.0 / np.sqrt(np.sum(w_sb * w_sb, axis=-1, keepdims=True) + eps)
             out[sb_key] = (w_sb * row_inv).astype(np.float32)
 
-    return {k: jnp.asarray(v, dtype=jnp.float32) for k, v in out.items()}
+    res = {k: jnp.asarray(v, dtype=jnp.float32) for k, v in out.items()}
+    if cfg.enable_s3_equiv:
+        res = project_s3_equiv_params(res)
+    return res
+
+
+def ensure_cand_target_params(params: ParamsDict, cfg: V72ModelConfig) -> ParamsDict:
+    """Return a shallow copy of Actor params with zero-init CandTarget aux head ensured.
+
+    Existing `cand_target.*` tensors are shape-verified and preserved untouched; missing
+    tensors are initialized to exact float32 zeros (`max|Delta policy_logit| == 0.0`).
+    """
+    if cfg.is_priv_qcritic:
+        raise ValueError(
+            "ensure_cand_target_params requires an Actor config (is_priv_qcritic=False)"
+        )
+    out: ParamsDict = dict(params)
+    for key, expected_shape in cand_target_param_specs(cfg).items():
+        if key in out:
+            if tuple(out[key].shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for {key}: got {out[key].shape}, expected {expected_shape}"
+                )
+        else:
+            out[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
+    return out
 
 
 def ensure_reading_head_params(params: ParamsDict, cfg: V72ModelConfig) -> ParamsDict:
@@ -478,14 +583,14 @@ def init_privq_from_actor(
         if key in _PRIVQ_SKIP_FROM_ACTOR_KEYS or key not in actor_params:
             continue
         src_arr = actor_params[key]
-        if key == "stem.w":
+        if key in ("stem.w", "stem.bm_in"):
             if (
                 src_arr.ndim != 2
                 or src_arr.shape[0] != dst_arr.shape[0]
                 or src_arr.shape[1] > dst_arr.shape[1]
             ):
                 raise ValueError(
-                    f"init_privq_from_actor stem.w shape mismatch: actor={src_arr.shape}, privq={dst_arr.shape}"
+                    f"init_privq_from_actor {key} shape mismatch: actor={src_arr.shape}, privq={dst_arr.shape}"
                 )
             w_new = jnp.zeros(dst_arr.shape, dtype=jnp.float32)
             w_new = w_new.at[:, : src_arr.shape[1]].set(src_arr.astype(jnp.float32))
@@ -545,16 +650,15 @@ def load_safetensors_params(
     *,
     strict: bool = True,
     include_reading_heads: bool | None = None,
+    include_cand_target_head: bool | None = None,
 ) -> ParamsDict:
     """Load F32 CUDA safetensors checkpoint into a JAX FP32 master parameter dict.
 
-    For Actor checkpoints (`cfg.is_priv_qcritic=False`), seamlessly supports both legacy 115-key
-    checkpoints (without `reading.*`) and 119-key checkpoints (with `reading.*`):
-    - `include_reading_heads=None` (default): loads 115 keys if absent in file, or all 119 keys
-      if present in file (preserving trained `reading.*` weights across resumes).
-    - `include_reading_heads=True`: always returns 119 keys, initializing missing `reading.w_*`
-      to zeros and `reading.b_*` to prior biases when loading a legacy 115-key checkpoint.
-    - `include_reading_heads=False`: always returns 115 keys, ignoring `reading.*` if present.
+    For Actor checkpoints (`cfg.is_priv_qcritic=False`), seamlessly supports optional
+    `reading.*` and `cand_target.*` auxiliary heads:
+    - `include_*=None` (default): loads optional head keys if present in file, omits if absent.
+    - `include_*=True`: always includes them, initializing missing tensors to zero / prior biases.
+    - `include_*=False`: always omits them, ignoring extra keys if present in file.
     """
     raw = st_load_numpy(str(path))
     ckpt_is_actor = "belief.w_b1_seat" in raw
@@ -564,7 +668,17 @@ def load_safetensors_params(
         want_reading = has_any_reading
     else:
         want_reading = bool(include_reading_heads) and (not cfg.is_priv_qcritic)
-    specs = expected_param_specs(cfg, include_reading_heads=want_reading)
+    cand_target_specs = cand_target_param_specs(cfg)
+    has_any_cand_target = (not cfg.is_priv_qcritic) and any(k in raw for k in cand_target_specs)
+    if include_cand_target_head is None:
+        want_cand_target = has_any_cand_target
+    else:
+        want_cand_target = bool(include_cand_target_head) and (not cfg.is_priv_qcritic)
+    specs = expected_param_specs(
+        cfg,
+        include_reading_heads=want_reading,
+        include_cand_target_head=want_cand_target,
+    )
     missing = [k for k in specs if k not in raw]
     extra = [k for k in raw if k not in specs]
     # Symmetric CUDA parity (v72_model_params.cu:1368-1376):
@@ -575,10 +689,15 @@ def load_safetensors_params(
             missing = [k for k in missing if k not in _OPTIONAL_QBOOST_4SEAT_KEYS]
         else:
             extra = [k for k in extra if k not in _OPTIONAL_QBOOST_4SEAT_KEYS]
-    elif include_reading_heads is True:
-        missing = [k for k in missing if k not in _OPTIONAL_READING_HEAD_KEYS]
-    elif include_reading_heads is False:
-        extra = [k for k in extra if k not in _OPTIONAL_READING_HEAD_KEYS]
+    else:
+        if include_reading_heads is True:
+            missing = [k for k in missing if k not in _OPTIONAL_READING_HEAD_KEYS]
+        elif include_reading_heads is False:
+            extra = [k for k in extra if k not in _OPTIONAL_READING_HEAD_KEYS]
+        if include_cand_target_head is True:
+            missing = [k for k in missing if k not in _OPTIONAL_CAND_TARGET_KEYS]
+        elif include_cand_target_head is False:
+            extra = [k for k in extra if k not in _OPTIONAL_CAND_TARGET_KEYS]
     if cfg.wire_version >= WIRE_VERSION_V73:
         missing = [k for k in missing if k not in _OPTIONAL_V73_WIRE_KEYS]
     if strict and (missing or extra):
@@ -598,10 +717,18 @@ def load_safetensors_params(
                     _initial_reading_head_array(key, expected_shape), dtype=jnp.float32
                 )
             elif (
-                cfg.is_priv_qcritic
-                and cfg.enable_qboost_4seat
-                and key in _OPTIONAL_QBOOST_4SEAT_KEYS
-            ) or (cfg.wire_version >= WIRE_VERSION_V73 and key in _OPTIONAL_V73_WIRE_KEYS):
+                (
+                    (not cfg.is_priv_qcritic)
+                    and (include_cand_target_head is True)
+                    and key in _OPTIONAL_CAND_TARGET_KEYS
+                )
+                or (
+                    cfg.is_priv_qcritic
+                    and cfg.enable_qboost_4seat
+                    and key in _OPTIONAL_QBOOST_4SEAT_KEYS
+                )
+                or (cfg.wire_version >= WIRE_VERSION_V73 and key in _OPTIONAL_V73_WIRE_KEYS)
+            ):
                 params[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
             continue
         arr = raw[key]
@@ -700,6 +827,7 @@ def save_safetensors_numpy(
     if cfg is not None:
         meta_out["wire_version"] = str(int(cfg.wire_version))
         meta_out["max_events"] = str(int(cfg.max_events))
+        meta_out["enable_s3_equiv"] = "true" if cfg.enable_s3_equiv else "false"
     else:
         has_v73 = any(k in c_dict for k in _OPTIONAL_V73_WIRE_KEYS)
         meta_out.setdefault("wire_version", str(WIRE_VERSION_V73 if has_v73 else WIRE_VERSION_V72))
@@ -916,7 +1044,9 @@ def load_opt_state_safetensors(
                 ):
                     res[k] = v_tmpl
                     continue
-                if (not cfg.is_priv_qcritic) and (k in _OPTIONAL_READING_HEAD_KEYS):
+                if (not cfg.is_priv_qcritic) and (
+                    k in _OPTIONAL_READING_HEAD_KEYS or k in _OPTIONAL_CAND_TARGET_KEYS
+                ):
                     res[k] = v_tmpl
                     continue
                 if cfg.wire_version >= WIRE_VERSION_V73 and (k in _OPTIONAL_V73_WIRE_KEYS):

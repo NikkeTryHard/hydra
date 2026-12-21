@@ -26,6 +26,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -64,9 +65,11 @@ from hydra3_tpu.config import (
 from hydra3_tpu.eval_tpu import evaluate_h2h_tpu
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
 from hydra3_tpu.optim import resolve_opt_mode
+from hydra3_tpu.s3_symmetry import project_s3_equiv_params
 from hydra3_tpu.safetensors_io import (
     compute_canary_logit_hash,
     count_params,
+    ensure_cand_target_params,
     ensure_reading_head_params,
     get_git_sha,
     init_model_params,
@@ -849,7 +852,105 @@ _PRESET_CHOICES: tuple[str, ...] = (
 )
 
 
-def parse_args() -> argparse.Namespace:
+def _cli_flag_explicit(argv: Sequence[str], *flags: str) -> bool:
+    """Return True if any CLI option in `flags` was explicitly passed (exact or `--flag=val`)."""
+    for tok in argv:
+        if tok == "--":
+            break
+        for fl in flags:
+            if tok == fl or tok.startswith(f"{fl}="):
+                return True
+    return False
+
+
+def _reconcile_resume_arch_flags(
+    args: argparse.Namespace,
+    ts_d: dict[str, Any],
+    meta_d: dict[str, Any],
+    *,
+    resume_dir: str | Path,
+) -> None:
+    """Restore saved arch flags on `--resume-dir` or fail closed on explicit CLI conflict (P1-4)."""
+    explicit: frozenset[str] = frozenset(getattr(args, "_explicit_arch_flags", ()))
+
+    def _saved(key: str) -> tuple[bool, Any]:
+        if key in ts_d and ts_d[key] is not None:
+            return True, ts_d[key]
+        if key in meta_d and meta_d[key] is not None:
+            return True, meta_d[key]
+        return False, None
+
+    restored: list[str] = []
+
+    has_arch, saved_arch_raw = _saved("arch")
+    if has_arch:
+        saved_arch = str(saved_arch_raw).strip()
+        if saved_arch:
+            if "preset" in explicit and str(args.preset) != saved_arch:
+                raise ValueError(
+                    f"[RESUME] Explicit --preset={args.preset!r} conflicts with checkpoint "
+                    f"arch={saved_arch!r} in {resume_dir}"
+                )
+            if "preset" not in explicit and str(args.preset) != saved_arch:
+                args.preset = saved_arch
+                restored.append(f"preset={saved_arch}")
+
+    has_privq, saved_privq_raw = _saved("privq_arch")
+    if has_privq:
+        saved_privq = str(saved_privq_raw).strip()
+        if saved_privq:
+            eff_privq = str(args.privq_preset).strip() or str(args.preset)
+            if "privq_preset" in explicit and eff_privq != saved_privq:
+                raise ValueError(
+                    f"[RESUME] Explicit --privq-preset={args.privq_preset!r} conflicts with "
+                    f"checkpoint privq_arch={saved_privq!r} in {resume_dir}"
+                )
+            if "privq_preset" not in explicit:
+                target_privq_arg = "" if saved_privq == str(args.preset) else saved_privq
+                if str(args.privq_preset) != target_privq_arg:
+                    args.privq_preset = target_privq_arg
+                    restored.append(f"privq_preset={saved_privq}")
+
+    has_wv, saved_wv_raw = _saved("wire_version")
+    if has_wv:
+        saved_wv = int(saved_wv_raw)
+        if "wire_version" in explicit and int(args.wire_version) != saved_wv:
+            raise ValueError(
+                f"[RESUME] Explicit --wire-version={args.wire_version} conflicts with checkpoint "
+                f"wire_version={saved_wv} in {resume_dir}"
+            )
+        if "wire_version" not in explicit and int(args.wire_version) != saved_wv:
+            args.wire_version = saved_wv
+            restored.append(f"wire_version={saved_wv}")
+
+    bool_specs: tuple[tuple[str, str, str], ...] = (
+        ("no_event_gru", "no_event_gru", "--no-event-gru"),
+        ("s3_equiv", "s3_equiv", "--s3-equiv"),
+        ("directed_graph_bias", "directed_graph_bias", "--directed-graph-bias"),
+        ("enable_boardmix", "enable_boardmix", "--enable-boardmix"),
+        ("cand_direct", "cand_direct", "--cand-direct"),
+    )
+    for saved_key, attr_name, cli_flag in bool_specs:
+        has_flag, saved_raw = _saved(saved_key)
+        if not has_flag:
+            continue
+        saved_val = bool(saved_raw)
+        cur_val = bool(getattr(args, attr_name, False))
+        if attr_name in explicit and cur_val != saved_val:
+            raise ValueError(
+                f"[RESUME] Explicit {cli_flag}={cur_val} conflicts with checkpoint "
+                f"{saved_key}={saved_val} in {resume_dir}"
+            )
+        if attr_name not in explicit and cur_val != saved_val:
+            setattr(args, attr_name, saved_val)
+            restored.append(f"{attr_name}={saved_val}")
+
+    if restored:
+        print(f"[RESUME] Restored arch flags from checkpoint: {', '.join(restored)}", flush=True)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(description="Hydra3 v7.2-Clean Pure Zero-RL TPU Trainer")
     p.add_argument("--preset", default="14m", choices=_PRESET_CHOICES)
     p.add_argument(
@@ -866,6 +967,30 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Disable Event-GRU on Actor and PrivQCritic for 1-var ablations on any preset.",
+    )
+    p.add_argument(
+        "--s3-equiv",
+        action="store_true",
+        default=False,
+        help="Enable Option S3-C exact 6x suit-equivariance on Actor and PrivQCritic.",
+    )
+    p.add_argument(
+        "--directed-graph-bias",
+        action="store_true",
+        default=False,
+        help="Enable 24-edge directed S_3-equivariant attention graph bias.",
+    )
+    p.add_argument(
+        "--enable-boardmix",
+        action="store_true",
+        default=False,
+        help="Enable suit-equivariant 4-stage BoardMix(C=64) stem enhancer.",
+    )
+    p.add_argument(
+        "--cand-direct",
+        action="store_true",
+        default=False,
+        help="Enable 208-param FP32 direct cand_feat linear bypass in Actor EditScorer.",
     )
     p.add_argument(
         "--wire-version",
@@ -1137,6 +1262,24 @@ def parse_args() -> argparse.Namespace:
         help=">= 0.0 => cosine-anneal reading_target_weight -> reading_target_end over stage gens (-1.0 => constant)",
     )
     p.add_argument(
+        "--actor-rank4-weight",
+        type=float,
+        default=-1.0,
+        help="Optional decoupled Actor ValueHead Rank4 weight (< 0 inherits --rank4-weight)",
+    )
+    p.add_argument(
+        "--actor-hlgauss-weight",
+        type=float,
+        default=-1.0,
+        help="Optional decoupled Actor ValueHead HL-Gauss weight (< 0 inherits --hlgauss-weight)",
+    )
+    p.add_argument(
+        "--cand-target-weight",
+        type=float,
+        default=0.0,
+        help="Optional train-only chosen-action kyoku outcome aux head weight (0 => off)",
+    )
+    p.add_argument(
         "--pion-s1-guard-beta",
         type=float,
         default=0.0,
@@ -1209,7 +1352,11 @@ def parse_args() -> argparse.Namespace:
         default=320,
         help="Linear anneal horizon in gens for gae-lam-inter-start -> gae-lam-inter-end",
     )
-    p.add_argument("--utility-mode", default="arena", choices=("arena", "tenhou", "mean_rank"))
+    p.add_argument(
+        "--utility-mode",
+        default="arena",
+        choices=("arena", "tenhou", "mean_rank", "chase1", "avoid4"),
+    )
     p.add_argument("--lambda-4th", type=float, default=8.5)
     p.add_argument("--score-shaping-weight", type=float, default=0.0)
     p.add_argument(
@@ -1640,7 +1787,38 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--xprof-dir", default="", help="Optional JAX XProf trace output directory")
     p.add_argument("--xprof-start-gen", type=int, default=22)
     p.add_argument("--xprof-end-gen", type=int, default=24)
-    args = p.parse_args()
+    args = p.parse_args(raw_argv)
+    explicit_arch_flags: set[str] = set()
+    for attr_name, cli_flag in (
+        ("preset", "--preset"),
+        ("privq_preset", "--privq-preset"),
+        ("wire_version", "--wire-version"),
+        ("no_event_gru", "--no-event-gru"),
+        ("s3_equiv", "--s3-equiv"),
+        ("directed_graph_bias", "--directed-graph-bias"),
+        ("enable_boardmix", "--enable-boardmix"),
+        ("cand_direct", "--cand-direct"),
+    ):
+        if _cli_flag_explicit(raw_argv, cli_flag):
+            explicit_arch_flags.add(attr_name)
+    args._explicit_arch_flags = frozenset(explicit_arch_flags)
+    explicit_skip_vh = _cli_flag_explicit(
+        raw_argv, "--skip-actor-value-head", "--no-skip-actor-value-head"
+    )
+    if (float(args.actor_rank4_weight) > 0.0 or float(args.actor_hlgauss_weight) > 0.0) and bool(
+        args.skip_actor_value_head
+    ):
+        if explicit_skip_vh:
+            raise ValueError(
+                "--skip-actor-value-head conflicts with positive --actor-rank4-weight / "
+                "--actor-hlgauss-weight; pass --no-skip-actor-value-head or omit "
+                "--skip-actor-value-head."
+            )
+        args.skip_actor_value_head = False
+    if bool(args.cand_direct) and int(args.wire_version) < 7:
+        raise ValueError(
+            "--cand-direct requires --wire-version 7 (cand_feat is a wire_version=7 feature)."
+        )
     args.privq_preset = str(args.privq_preset).strip()
     if args.privq_preset and args.privq_preset not in _PRESET_CHOICES:
         raise ValueError(
@@ -1774,6 +1952,17 @@ def parse_args() -> argparse.Namespace:
         raise ValueError(f"--privq-tql-batch-size must be >= 1, got {args.privq_tql_batch_size}")
     if float(args.reading_target_weight) < 0.0:
         raise ValueError(f"--reading-target-weight must be >= 0, got {args.reading_target_weight}")
+    if (not np.isfinite(float(args.actor_rank4_weight))) or (
+        not np.isfinite(float(args.actor_hlgauss_weight))
+    ):
+        raise ValueError(
+            "--actor-rank4-weight and --actor-hlgauss-weight must be finite "
+            f"(got {args.actor_rank4_weight}, {args.actor_hlgauss_weight})"
+        )
+    if (not np.isfinite(float(args.cand_target_weight))) or float(args.cand_target_weight) < 0.0:
+        raise ValueError(
+            f"--cand-target-weight must be finite and >= 0, got {args.cand_target_weight}"
+        )
     if (not np.isfinite(float(args.clip_power))) or float(args.clip_power) < 0.0:
         raise ValueError(f"--clip-power must be finite and >= 0, got {args.clip_power}")
     if (not np.isfinite(float(args.clip_min))) or float(args.clip_min) < 0.0:
@@ -2119,6 +2308,17 @@ def _check_alerts(
     return alerts
 
 
+def _cfg_meta_flags(cfg: V72ModelConfig) -> dict[str, bool]:
+    """Extract canonical P1-1 safetensors architecture boolean flags from a `V72ModelConfig`."""
+    return {
+        "enable_event_gru": bool(cfg.enable_event_gru),
+        "enable_s3_equiv": bool(cfg.enable_s3_equiv),
+        "directed_graph_bias": bool(cfg.directed_graph_bias),
+        "enable_boardmix": bool(cfg.enable_boardmix),
+        "enable_cand_direct": bool(cfg.enable_cand_direct),
+    }
+
+
 def _build_ckpt_metadata(
     *,
     git_sha: str,
@@ -2134,6 +2334,11 @@ def _build_ckpt_metadata(
     canary_hash: str = "",
     style4: list[float] | tuple[float, ...] | None = None,
     wire_version: int = 6,
+    enable_event_gru: bool = True,
+    enable_s3_equiv: bool = False,
+    directed_graph_bias: bool = False,
+    enable_boardmix: bool = False,
+    enable_cand_direct: bool = False,
 ) -> dict[str, str]:
     wv_i = int(wire_version)
     max_ev_i = 96 if wv_i >= 7 else 72
@@ -2150,6 +2355,11 @@ def _build_ckpt_metadata(
         "privq_factorization_a": "true" if privq_factorization_a else "false",
         "wire_version": str(wv_i),
         "max_events": str(max_ev_i),
+        "enable_event_gru": "1" if enable_event_gru else "0",
+        "enable_s3_equiv": "1" if enable_s3_equiv else "0",
+        "directed_graph_bias": "1" if directed_graph_bias else "0",
+        "enable_boardmix": "1" if enable_boardmix else "0",
+        "enable_cand_direct": "1" if enable_cand_direct else "0",
         "wire_features_v2": "true",
         "b1_norm_unseen": "true",
         "b1_norm_90": "exact_n_unseen",
@@ -2230,6 +2440,8 @@ def main() -> None:
         start_gen = max(start_gen, int(bundle_info["gen"]) + 1)
         from_scratch = bool(from_scratch or bundle_info["from_scratch"])
         ts_d = bundle_info["trainer_state"]
+        meta_d = bundle_info["meta"]
+        _reconcile_resume_arch_flags(args, ts_d, meta_d, resume_dir=args.resume_dir)
         verified_paths: dict[str, Path] = bundle_info["verified_paths"]
         resumed_verified_paths = verified_paths
         if ts_d:
@@ -2378,13 +2590,23 @@ def main() -> None:
 
     privq_preset = args.privq_preset or args.preset
     actor_cfg = V72ModelConfig.from_preset(
-        args.preset, is_priv_qcritic=False, wire_version=wire_version
+        args.preset,
+        is_priv_qcritic=False,
+        wire_version=wire_version,
+        enable_s3_equiv=bool(args.s3_equiv),
+        directed_graph_bias=bool(args.directed_graph_bias),
+        enable_boardmix=bool(args.enable_boardmix),
+        enable_cand_direct=bool(args.cand_direct),
     )
     privq_cfg = V72ModelConfig.from_preset(
         privq_preset,
         is_priv_qcritic=True,
         enable_qboost_4seat=bool(args.qboost_4seat),
         wire_version=wire_version,
+        enable_s3_equiv=bool(args.s3_equiv),
+        directed_graph_bias=bool(args.directed_graph_bias),
+        enable_boardmix=bool(args.enable_boardmix),
+        enable_cand_direct=False,
     )
     if args.no_event_gru:
         actor_cfg = dataclasses.replace(actor_cfg, enable_event_gru=False)
@@ -2441,6 +2663,9 @@ def main() -> None:
         privq_tql_batch_size=int(args.privq_tql_batch_size),
         reading_target_weight=float(args.reading_target_weight),
         reading_target_end=float(args.reading_target_end),
+        actor_rank4_weight=float(args.actor_rank4_weight),
+        actor_hlgauss_weight=float(args.actor_hlgauss_weight),
+        cand_target_weight=float(args.cand_target_weight),
         pion_s1_guard_beta=float(args.pion_s1_guard_beta),
         b2_pos_weight=float(args.b2_pos_weight),
         ema_beta=args.ema_beta,
@@ -2641,6 +2866,20 @@ def main() -> None:
             extra_flags.append(
                 f"event_gru={int(actor_cfg.enable_event_gru)}/{int(privq_cfg.enable_event_gru)}"
             )
+    if actor_cfg.enable_s3_equiv:
+        extra_flags.append("s3_equiv=1")
+    if actor_cfg.directed_graph_bias:
+        extra_flags.append("dir_graph=1")
+    if actor_cfg.enable_boardmix:
+        extra_flags.append("boardmix=1")
+    if actor_cfg.enable_cand_direct:
+        extra_flags.append("cand_direct=1")
+    if rl_cfg.actor_rank4_weight >= 0.0:
+        extra_flags.append(f"actor_rk4_w={rl_cfg.actor_rank4_weight:g}")
+    if rl_cfg.actor_hlgauss_weight >= 0.0:
+        extra_flags.append(f"actor_hlg_w={rl_cfg.actor_hlgauss_weight:g}")
+    if rl_cfg.cand_target_weight > 0.0:
+        extra_flags.append(f"cand_tgt_w={rl_cfg.cand_target_weight:g}")
     extra_str = (" " + " ".join(extra_flags)) if extra_flags else ""
     print(
         f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "
@@ -2655,18 +2894,21 @@ def main() -> None:
     )
 
     want_reading_heads = bool(rl_cfg.reading_target_weight > 0.0 or rl_cfg.reading_target_end > 0.0)
+    want_cand_target = bool(rl_cfg.cand_target_weight > 0.0)
     ap = (
         load_safetensors_params(
             init_actor_path,
             actor_cfg,
             strict=True,
             include_reading_heads=True if want_reading_heads else None,
+            include_cand_target_head=True if want_cand_target else None,
         )
         if init_actor_path
         else init_model_params(
             actor_cfg,
             seed=args.seed,
             include_reading_heads=want_reading_heads,
+            include_cand_target_head=want_cand_target,
             zero_init_v73=not bool(args.v73_scratch_init),
         )
     )
@@ -2685,6 +2927,7 @@ def main() -> None:
             actor_cfg,
             strict=True,
             include_reading_heads=True if want_reading_heads else None,
+            include_cand_target_head=True if want_cand_target else None,
         )
         if init_actor_ema_path
         else None
@@ -2700,6 +2943,7 @@ def main() -> None:
             actor_cfg,
             strict=True,
             include_reading_heads=True if want_reading_heads else None,
+            include_cand_target_head=True if want_cand_target else None,
         )
         if init_eval_ema_path
         else None
@@ -2710,6 +2954,7 @@ def main() -> None:
             actor_cfg,
             strict=True,
             include_reading_heads=True if want_reading_heads else None,
+            include_cand_target_head=True if want_cand_target else None,
         )
         if init_kl_ref_path
         else None
@@ -2720,6 +2965,7 @@ def main() -> None:
             actor_cfg,
             strict=True,
             include_reading_heads=True if want_reading_heads else None,
+            include_cand_target_head=True if want_cand_target else None,
         )
         for edm2_k, edm2_p in init_edm2_paths.items()
     }
@@ -2732,6 +2978,28 @@ def main() -> None:
         if ap_kl_ref is not None:
             ap_kl_ref = ensure_reading_head_params(ap_kl_ref, actor_cfg)
         ap_edm2 = {k: ensure_reading_head_params(v, actor_cfg) for k, v in ap_edm2.items()}
+    if want_cand_target:
+        ap = ensure_cand_target_params(ap, actor_cfg)
+        if ap_ema is not None:
+            ap_ema = ensure_cand_target_params(ap_ema, actor_cfg)
+        if ap_eval_ema is not None:
+            ap_eval_ema = ensure_cand_target_params(ap_eval_ema, actor_cfg)
+        if ap_kl_ref is not None:
+            ap_kl_ref = ensure_cand_target_params(ap_kl_ref, actor_cfg)
+        ap_edm2 = {k: ensure_cand_target_params(v, actor_cfg) for k, v in ap_edm2.items()}
+    if actor_cfg.enable_s3_equiv:
+        ap = project_s3_equiv_params(ap)
+        if ap_ema is not None:
+            ap_ema = project_s3_equiv_params(ap_ema)
+        if ap_eval_ema is not None:
+            ap_eval_ema = project_s3_equiv_params(ap_eval_ema)
+        if ap_kl_ref is not None:
+            ap_kl_ref = project_s3_equiv_params(ap_kl_ref)
+        ap_edm2 = {k: project_s3_equiv_params(v) for k, v in ap_edm2.items()}
+    if privq_cfg.enable_s3_equiv:
+        qp = project_s3_equiv_params(qp)
+        if qp_ema is not None:
+            qp_ema = project_s3_equiv_params(qp_ema)
     pion_warmup_adam = bool(resolved_opt == "pion" and int(rl_cfg.pion_start_gen) > 0)
     a_opt_loaded = (
         load_opt_state_safetensors(
@@ -2822,6 +3090,7 @@ def main() -> None:
             privq_factorization_a=bool(args.privq_factorization_a),
             canary_hash=compute_canary_logit_hash(ap, actor_cfg),
             wire_version=wire_version,
+            **_cfg_meta_flags(actor_cfg),
         )
         save_safetensors_numpy(eval_ref_root_path, params_to_numpy_f32(ap), metadata=eval_ref_meta)
     eval_ref_label = args.eval_ref_label.strip()
@@ -2942,7 +3211,7 @@ def main() -> None:
     for c in range(args.num_cohorts):
         pool.reset_cohort(c, True)
 
-    tr_ops, ro_ops = make_kernel_ops(backend)
+    tr_ops, ro_ops = make_kernel_ops(backend, directed_graph_bias=actor_cfg.directed_graph_bias)
     state = make_initial_train_state(
         ap,
         qp,
@@ -2959,6 +3228,7 @@ def main() -> None:
         actor_opt=a_opt_loaded,
         privq_opt=q_opt_loaded,
         ensure_reading_heads=want_reading_heads,
+        ensure_cand_target_head=want_cand_target,
     )
     if resumed_rng_key is not None:
         state = state._replace(rng_key=resumed_rng_key)
@@ -3092,6 +3362,7 @@ def main() -> None:
                     canary_hash=canary_ema,
                     style4=latest_style4,
                     wire_version=wire_version,
+                    **_cfg_meta_flags(actor_cfg),
                 ),
             ),
             (
@@ -3109,6 +3380,7 @@ def main() -> None:
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
                     wire_version=wire_version,
+                    **_cfg_meta_flags(privq_cfg),
                 ),
             ),
             (
@@ -3128,6 +3400,7 @@ def main() -> None:
                     canary_hash=canary_lat,
                     style4=latest_style4,
                     wire_version=wire_version,
+                    **_cfg_meta_flags(actor_cfg),
                 ),
             ),
             (
@@ -3145,6 +3418,7 @@ def main() -> None:
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
                     wire_version=wire_version,
+                    **_cfg_meta_flags(privq_cfg),
                 ),
             ),
         ]
@@ -3167,6 +3441,7 @@ def main() -> None:
                         canary_hash=canary_eval,
                         style4=latest_style4,
                         wire_version=wire_version,
+                        **_cfg_meta_flags(actor_cfg),
                     ),
                 )
             )
@@ -3189,6 +3464,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(edm2_p, actor_cfg),
                     style4=latest_style4,
                     wire_version=wire_version,
+                    **_cfg_meta_flags(actor_cfg),
                 )
                 if edm2_k in edm2_sigma_by_key:
                     edm2_meta["edm2_sigma_rel"] = f"{edm2_sigma_by_key[edm2_k]:.6g}"
@@ -3218,6 +3494,7 @@ def main() -> None:
                         privq_factorization_a=bool(args.privq_factorization_a),
                         style4=latest_style4,
                         wire_version=wire_version,
+                        **_cfg_meta_flags(actor_cfg),
                     ),
                 )
             )
@@ -3249,6 +3526,13 @@ def main() -> None:
         ts_dict = {
             "gen": int(cur_gen),
             "total_decisions": int(total_decs),
+            "arch": args.preset,
+            "privq_arch": privq_preset,
+            "no_event_gru": bool(args.no_event_gru),
+            "s3_equiv": bool(args.s3_equiv),
+            "directed_graph_bias": bool(args.directed_graph_bias),
+            "enable_boardmix": bool(args.enable_boardmix),
+            "cand_direct": bool(args.cand_direct),
             "stage_start_gen": int(stage_start_gen),
             "stage_target_gens": int(stage_target_gens),
             "best_s1_pl120": float(best_s1_pl120),
@@ -3272,6 +3556,10 @@ def main() -> None:
             "arch": args.preset,
             "privq_arch": privq_preset,
             "no_event_gru": bool(args.no_event_gru),
+            "s3_equiv": bool(args.s3_equiv),
+            "directed_graph_bias": bool(args.directed_graph_bias),
+            "enable_boardmix": bool(args.enable_boardmix),
+            "cand_direct": bool(args.cand_direct),
             "backend": backend,
             "opt_mode": resolved_opt,
             "use_muon": use_muon,
@@ -3497,6 +3785,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(snap_actor, actor_cfg),
                     style4=snap_style4,
                     wire_version=wire_version,
+                    **_cfg_meta_flags(actor_cfg),
                 )
                 save_safetensors_numpy(snap_path, snap_np, metadata=snap_meta)
                 league_pool.append(jax.device_put(jax.tree.map(jnp.copy, snap_actor), dev))
@@ -3581,6 +3870,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(eval_actor_p, actor_cfg),
                     style4=latest_style4,
                     wire_version=wire_version,
+                    **_cfg_meta_flags(actor_cfg),
                 )
                 eval_meta_q = _build_ckpt_metadata(
                     git_sha=git_sha,
@@ -3594,6 +3884,7 @@ def main() -> None:
                     use_muon=use_muon,
                     privq_factorization_a=bool(args.privq_factorization_a),
                     wire_version=wire_version,
+                    **_cfg_meta_flags(privq_cfg),
                 )
                 _submit_async_save(
                     [
@@ -3662,6 +3953,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(soup_actor_p, actor_cfg),
                     style4=latest_style4,
                     wire_version=wire_version,
+                    **_cfg_meta_flags(actor_cfg),
                 )
                 _submit_async_save(
                     [(out_dir / f"actor.latest.{tag}.safetensors", a_soup_np, soup_meta_a)]

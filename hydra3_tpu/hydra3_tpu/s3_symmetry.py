@@ -579,6 +579,103 @@ def permute_privq_batch(
     return out
 
 
+def sanitize_tok_pub_s3(tok_pub: jax.Array) -> jax.Array:
+    """Sanitize all 3 suit-breaking features in `tok_pub` `[..., 39, C]` for exact S_3 equivariance.
+
+    Preserves `uint16` (bitcast <-> bf16), `bfloat16`, `float32`, and `float16`:
+    - Trap #1: zeros ONLY suited tile rows `0..26`, col `95` (`is_green_face`); leaves rows `27..38`
+      (including Hatsu row `32`) untouched.
+    - Trap #2: sorts seat rows `34..37`, cols `45..47` (per-suit discard fractions) along `axis=-1`
+      in FP32, casting back to `work.dtype`.
+    - Trap #3: replaces suited meld suit entries on seat rows `34..37`, cols `{66, 72, 78, 84}`
+      where `(meld_kind > 0.0) & (old_suit < 3)` with `0.5` in `work.dtype`, leaving empty (`0.0`)
+      and honor (`1.0`) melds untouched.
+    """
+    if tok_pub.ndim < 2 or tok_pub.shape[-2] != 39 or tok_pub.shape[-1] < 96:
+        raise ValueError(
+            f"Expected tok_pub shape [..., 39, C] with C >= 96 (112 or 128), got {tok_pub.shape}"
+        )
+
+    is_u16 = tok_pub.dtype == jnp.uint16
+    work = lax.bitcast_convert_type(tok_pub, jnp.bfloat16) if is_u16 else tok_pub
+
+    # Trap #1: zero col 95 strictly on suited tile rows 0..26 (never touch rows 27..38).
+    out = work.at[..., 0:27, GREEN_COL_IDX].set(jnp.asarray(0.0, dtype=work.dtype))
+
+    # Trap #2: sort seat rows 34..37, cols 45..47 along axis=-1 in FP32.
+    suit_disc = out[..., 34:38, SUIT_DISC_COL_START : SUIT_DISC_COL_START + 3]
+    suit_disc_sorted = jnp.sort(suit_disc.astype(jnp.float32), axis=-1).astype(work.dtype)
+    out = out.at[..., 34:38, SUIT_DISC_COL_START : SUIT_DISC_COL_START + 3].set(suit_disc_sorted)
+
+    # Trap #3: replace suited meld suit entries (meld_present & old_suit < 3) with 0.5.
+    meld_kind = out[..., 34:38, 65:89:6]
+    meld_suit = out[..., 34:38, 66:90:6]
+    meld_present = meld_kind.astype(jnp.float32) > jnp.float32(0.0)
+    old_suit = jnp.clip(
+        jnp.rint(meld_suit.astype(jnp.float32) * jnp.float32(3.0)).astype(jnp.int32), 0, 3
+    )
+    new_meld_suit = jnp.where(
+        meld_present & (old_suit < 3), jnp.asarray(0.5, dtype=work.dtype), meld_suit
+    )
+    out = out.at[..., 34:38, 66:90:6].set(new_meld_suit)
+
+    return lax.bitcast_convert_type(out, jnp.uint16) if is_u16 else out
+
+
+def _project_s3_equiv_dict(tree: Mapping[str, jax.Array]) -> dict[str, jax.Array]:
+    """Orthogonally project the 4 suit-indexed Region-B tensors onto the S_3-tied subspace."""
+    out: dict[str, jax.Array] = dict(tree)
+
+    if "stem.pos_emb" in out:
+        arr = out["stem.pos_emb"]
+        w_dim = arr.shape[-1]
+        suited = arr[0:27].astype(jnp.float32).reshape(3, 9, w_dim)
+        suited_mean = jnp.broadcast_to(jnp.mean(suited, axis=0, keepdims=True), (3, 9, w_dim))
+        out["stem.pos_emb"] = arr.at[0:27].set(suited_mean.reshape(27, w_dim).astype(arr.dtype))
+
+    if "event_gru.emb_table" in out:
+        arr = out["event_gru.emb_table"]
+        d_dim = arr.shape[-1]
+        suited = arr[14:41].astype(jnp.float32).reshape(3, 9, d_dim)
+        suited_mean = jnp.broadcast_to(jnp.mean(suited, axis=0, keepdims=True), (3, 9, d_dim))
+        red5 = arr[48:51].astype(jnp.float32)
+        red5_mean = jnp.broadcast_to(jnp.mean(red5, axis=0, keepdims=True), (3, d_dim))
+        arr = arr.at[14:41].set(suited_mean.reshape(27, d_dim).astype(arr.dtype))
+        arr = arr.at[48:51].set(red5_mean.astype(arr.dtype))
+        out["event_gru.emb_table"] = arr
+
+    if "belief.w_b1_red5" in out:
+        arr = out["belief.w_b1_red5"]
+        r_dim = arr.shape[0] // 3
+        w_dim = arr.shape[-1]
+        red5_w = arr.astype(jnp.float32).reshape(3, r_dim, w_dim)
+        red5_w_mean = jnp.broadcast_to(jnp.mean(red5_w, axis=0, keepdims=True), (3, r_dim, w_dim))
+        out["belief.w_b1_red5"] = red5_w_mean.reshape(arr.shape).astype(arr.dtype)
+
+    if "belief.b1_bias" in out:
+        arr = out["belief.b1_bias"]
+        n_zones = arr.shape[0]
+        suited_b = arr[:, 0:27].astype(jnp.float32).reshape(n_zones, 3, 9)
+        suited_b_mean = jnp.broadcast_to(jnp.mean(suited_b, axis=1, keepdims=True), (n_zones, 3, 9))
+        red5_b = arr[:, 34:37].astype(jnp.float32)
+        red5_b_mean = jnp.broadcast_to(jnp.mean(red5_b, axis=1, keepdims=True), (n_zones, 3))
+        arr = arr.at[:, 0:27].set(suited_b_mean.reshape(n_zones, 27).astype(arr.dtype))
+        arr = arr.at[:, 34:37].set(red5_b_mean.astype(arr.dtype))
+        out["belief.b1_bias"] = arr
+
+    return out
+
+
+def project_s3_equiv_params(params: Mapping[str, jax.Array]) -> dict[str, jax.Array]:
+    """Return a new parameter dict with the 4 suit-indexed Region-B tensors tied across suits."""
+    return _project_s3_equiv_dict(params)
+
+
+def project_s3_equiv_grads(grads: Mapping[str, jax.Array]) -> dict[str, jax.Array]:
+    """Return a new gradient dict with the 4 suit-indexed Region-B tensors projected across suits."""
+    return _project_s3_equiv_dict(grads)
+
+
 __all__ = [
     "GREEN_COL_IDX",
     "GREEN_FACES",
@@ -608,4 +705,7 @@ __all__ = [
     "permute_privq_batch",
     "permute_tok_ext",
     "permute_tok_pub",
+    "project_s3_equiv_grads",
+    "project_s3_equiv_params",
+    "sanitize_tok_pub_s3",
 ]

@@ -47,23 +47,25 @@ def _build_packed_128_tables(
     edge_type_39: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build static [128, 128] 3-game edge/mask + MXU one-hot tables (zero gather/scatter!)."""
-    edge_128 = np.full((128, 128), 16, dtype=np.int32)
+    et = np.asarray(edge_type_39, dtype=np.int32)
+    n_edges = int(np.max(et)) + 1
+    edge_128 = np.full((128, 128), n_edges, dtype=np.int32)
     mask_128 = np.full((128, 128), -1.0e9, dtype=np.float32)
     for g in range(3):
         o = g * 39
-        edge_128[o : o + 39, o : o + 39] = edge_type_39
+        edge_128[o : o + 39, o : o + 39] = et
         mask_128[o : o + 39, o : o + 39] = 0.0
     for r in range(117, 128):
         mask_128[r, r] = 0.0
-    # [16, 16384] exact 0/1 indicator for zero-gather MXU b_graph expansion
-    e128_oh = np.zeros((16, 128 * 128), dtype=np.float32)
+    # [E, 16384] exact 0/1 indicator for zero-gather MXU b_graph expansion
+    e128_oh = np.zeros((n_edges, 128 * 128), dtype=np.float32)
     flat_e128 = edge_128.reshape(-1)
-    for e in range(16):
+    for e in range(n_edges):
         e128_oh[e, flat_e128 == e] = 1.0
-    # [1521, 16] exact FP32 indicator for 3-block diagonal fold -> zero-scatter d_b_graph
-    e39_oh = np.zeros((39 * 39, 16), dtype=np.float32)
-    flat_e39 = edge_type_39.reshape(-1)
-    for e in range(16):
+    # [1521, E] exact FP32 indicator for 3-block diagonal fold -> zero-scatter d_b_graph
+    e39_oh = np.zeros((39 * 39, n_edges), dtype=np.float32)
+    flat_e39 = et.reshape(-1)
+    for e in range(n_edges):
         e39_oh[flat_e39 == e, e] = 1.0
     return edge_128, mask_128, e128_oh, e39_oh
 

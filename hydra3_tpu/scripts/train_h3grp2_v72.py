@@ -28,6 +28,7 @@ from hydra3_tpu.config import (
     WIRE_VERSION_V73,
     V72ModelConfig,
     detect_tpu_kernel_config,
+    infer_model_cfg_from_ckpt,
     payoff_vector,
 )
 from hydra3_tpu.eval_tpu import eval_infer_params_to_dict, pack_eval_infer_params
@@ -57,6 +58,7 @@ from hydra3_tpu.vgrp_h3grp2 import (
     save_h3grp2_safetensors,
 )
 from jax import lax
+from safetensors import safe_open as st_safe_open
 
 SCORE_UNIT_PTS: float = 100.0
 PL120_SCALE: float = 120.0
@@ -416,6 +418,26 @@ def _extract_v73_view_inputs(
     )
 
 
+def _resolve_h3grp2_actor_cfg(
+    ckpt_path: str, actor_arch: str, *, wire_version: int
+) -> V72ModelConfig:
+    req = str(actor_arch or "auto").strip().lower() or "auto"
+    if req == "tiny":
+        return V72ModelConfig.from_preset("tiny", is_priv_qcritic=False, wire_version=wire_version)
+    with st_safe_open(str(ckpt_path), framework="numpy") as f:
+        keys = list(f.keys())
+        shapes = {k: tuple(int(d) for d in f.get_slice(k).get_shape()) for k in keys}
+        meta = dict(f.metadata() or {})
+    return infer_model_cfg_from_ckpt(
+        keys,
+        shapes,
+        preset=req,
+        is_priv_qcritic=False,
+        wire_version=wire_version,
+        metadata=meta,
+    )
+
+
 def _load_actor_rollout_state(
     actor_ckpts: list[str],
     actor_arch: str,
@@ -431,8 +453,14 @@ def _load_actor_rollout_state(
     actor_infs: list[Any] = []
     act_step_fn: Any = None
     if actor_ckpts:
-        actor_cfg = V72ModelConfig.from_preset(actor_arch, is_priv_qcritic=False, wire_version=wv)
+        actor_cfg = _resolve_h3grp2_actor_cfg(actor_ckpts[0], actor_arch, wire_version=wv)
         for ckpt in actor_ckpts:
+            ckpt_cfg = _resolve_h3grp2_actor_cfg(ckpt, actor_arch, wire_version=wv)
+            if ckpt_cfg != actor_cfg:
+                raise ValueError(
+                    f"train_h3grp2_v72 requires matching actor configs across --actor-ckpt / "
+                    f"--league-ckpts; {ckpt!r} resolved to {ckpt_cfg} != {actor_cfg}."
+                )
             p = jax.device_put(load_safetensors_params(ckpt, actor_cfg, strict=True), sharding)
             inf = pack_eval_infer_params(p, actor_cfg, None)
             if is_v73 and (
@@ -571,7 +599,15 @@ def collect_hanchan_dataset(
     sh = jax.sharding.SingleDeviceSharding(dev)
     is_cpu = dev.platform == "cpu"
     tpu_cfg = detect_tpu_kernel_config("xla" if is_cpu else kernel_backend)  # type: ignore[arg-type]
-    _, rkops = make_kernel_ops("xla" if is_cpu else tpu_cfg.backend)
+    directed_gb = bool(
+        actor_ckpts
+        and _resolve_h3grp2_actor_cfg(
+            actor_ckpts[0], actor_arch, wire_version=wv
+        ).directed_graph_bias
+    )
+    _, rkops = make_kernel_ops(
+        "xla" if is_cpu else tpu_cfg.backend, directed_graph_bias=directed_gb
+    )
 
     actor_infs, act_step_fn = _load_actor_rollout_state(
         actor_ckpts,
@@ -1047,7 +1083,15 @@ def collect_markov_branched_dataset(
     sh = jax.sharding.SingleDeviceSharding(dev)
     is_cpu = dev.platform == "cpu"
     tpu_cfg = detect_tpu_kernel_config("xla" if is_cpu else kernel_backend)  # type: ignore[arg-type]
-    _, rkops = make_kernel_ops("xla" if is_cpu else tpu_cfg.backend)
+    directed_gb = bool(
+        actor_ckpts
+        and _resolve_h3grp2_actor_cfg(
+            actor_ckpts[0], actor_arch, wire_version=wv
+        ).directed_graph_bias
+    )
+    _, rkops = make_kernel_ops(
+        "xla" if is_cpu else tpu_cfg.backend, directed_graph_bias=directed_gb
+    )
 
     actor_infs, act_step_fn = _load_actor_rollout_state(
         actor_ckpts,
@@ -2006,7 +2050,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional v7.2/v7.3 Actor safetensors ckpt driving MahCuTpuPool (empty = fast random rollouts).",
     )
     ap.add_argument(
-        "--actor-arch", default="14m", help="Actor V72ModelConfig preset (default: 14m)."
+        "--actor-arch",
+        default="auto",
+        help="Actor V72ModelConfig preset or 'auto' to infer from checkpoint (default: auto).",
     )
     ap.add_argument(
         "--wire-version",

@@ -22,6 +22,7 @@ from .config import (
     V72ModelConfig,
     V72RlConfig,
 )
+from .s3_symmetry import project_s3_equiv_grads, project_s3_equiv_params
 from .safetensors_io import V73_WIRE_KEYS, ParamsDict, muon_slice_map
 
 _V73_REGION_B_KEYS: tuple[str, ...] = (
@@ -80,7 +81,19 @@ def param_allows_wd(key: str) -> bool:
         return False
     if leaf == "b" or leaf.startswith("b_"):
         return False
-    return leaf not in ("dw1_b", "dw2_b", "gru_bx", "gru_bh", "b1_bias", "alpha_sb1", "alpha_sb2")
+    return leaf not in (
+        "dw1_b",
+        "dw2_b",
+        "gru_bx",
+        "gru_bh",
+        "b1_bias",
+        "alpha_sb1",
+        "alpha_sb2",
+        "bm_g0",
+        "bm_g1",
+        "bm_g2",
+        "bm_g3",
+    )
 
 
 def region_a_slice_counts(cfg: V72ModelConfig, *, opt_mode: str = "muon") -> dict[str, int]:
@@ -744,6 +757,8 @@ def optimizer_step(
         k: jnp.where(has_nf, jnp.float32(0.0), g.astype(jnp.float32)) * clip_scale
         for k, g in grads.items()
     }
+    if cfg.enable_s3_equiv:
+        clipped_grads = project_s3_equiv_grads(clipped_grads)
 
     new_params: ParamsDict = {}
     new_muon_m: ParamsDict = {}
@@ -1086,6 +1101,8 @@ def optimizer_step(
         grad_norm_region_b=jnp.sqrt(jnp.maximum(sum_sq_b, 0.0)),
         nonfinite=has_nf,
     )
+    if cfg.enable_s3_equiv:
+        new_params = project_s3_equiv_params(new_params)
     return new_params, new_opt, metrics
 
 

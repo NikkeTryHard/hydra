@@ -27,7 +27,12 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
-from ..config import V72ModelConfig, build_edge_type_39x39
+from ..config import (
+    GRAPH_EDGE_TYPES_DIRECTED,
+    V72ModelConfig,
+    build_edge_type_39x39,
+    build_edge_type_39x39_directed,
+)
 from . import _active_scoped_vmem_mib, make_tpu_compiler_params, pl, pltpu
 from .attn_s39_packed import (
     _LOG2E,
@@ -43,13 +48,18 @@ def _lp_kw(lp_scheduler: bool | None) -> dict[str, Any]:
 _EDGE_TABLE_CACHE: dict[bytes, tuple[np.ndarray, np.ndarray]] = {}
 
 
-def _get_edge_tables_np(edge_type_39: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+def _get_edge_tables_np(
+    edge_type_39: np.ndarray | None = None,
+    *,
+    n_edges: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """Return cached `(mask_128_np, e128_oh_np)` float32 arrays (safe inside jax.jit)."""
-    et = (
-        build_edge_type_39x39()
-        if edge_type_39 is None
-        else np.asarray(edge_type_39, dtype=np.int32)
-    )
+    if edge_type_39 is not None:
+        et = np.asarray(edge_type_39, dtype=np.int32)
+    elif n_edges == GRAPH_EDGE_TYPES_DIRECTED:
+        et = build_edge_type_39x39_directed()
+    else:
+        et = build_edge_type_39x39()
     key = et.tobytes()
     cached = _EDGE_TABLE_CACHE.get(key)
     if cached is None:
@@ -60,24 +70,25 @@ def _get_edge_tables_np(edge_type_39: np.ndarray | None = None) -> tuple[np.ndar
 
 
 def _fold_b_grad_f32(g_bht: jax.Array, e128_oh_f32: jax.Array) -> jax.Array:
-    """Fold natural-log `dssum [D, H, 128_k, 128_q]` -> `d_b_graph [D, H, 16]` f32."""
+    """Fold natural-log `dssum [D, H, 128_k, 128_q]` -> `d_b_graph [D, H, E]` f32."""
     L, H = g_bht.shape[0], g_bht.shape[1]
+    n_edges = int(e128_oh_f32.shape[0])
     g_b128 = jnp.swapaxes(g_bht, 2, 3)
     return lax.dot_general(
         g_b128.reshape(L * H, 128 * 128),
         e128_oh_f32,
         (((1,), (1,)), ((), ())),
         preferred_element_type=jnp.float32,
-    ).reshape(L, H, 16)
+    ).reshape(L, H, n_edges)
 
 
 @jax.custom_vjp
 def _expand_b_T_f32(bg: jax.Array, e128_oh_f32: jax.Array, mask_128_f32: jax.Array) -> jax.Array:
-    """Expand `bg [D, H, 16]` -> `bht [D, H, 128_key, 128_query]` f32 (`* LOG2E + mask`)."""
-    L, H = bg.shape[0], bg.shape[1]
+    """Expand `bg [D, H, E]` -> `bht [D, H, 128_key, 128_query]` f32 (`* LOG2E + mask`)."""
+    L, H, n_edges = bg.shape[0], bg.shape[1], int(bg.shape[-1])
     b_128 = (
         lax.dot_general(
-            bg.reshape(L * H, 16).astype(jnp.float32),
+            bg.reshape(L * H, n_edges).astype(jnp.float32),
             e128_oh_f32,
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
@@ -132,6 +143,9 @@ def _infer_noar_depth(blocks_weights: dict[str, jax.Array], cfg: V72ModelConfig 
         assert not cfg.enable_attn_res, "backbone_mini_noar requires enable_attn_res=False"
         depth = int(cfg.depth)
     else:
+        assert "attnres.q.0" not in blocks_weights, (
+            "backbone_mini_noar requires enable_attn_res=False (found attnres.q.0)"
+        )
         depth = 0
         while f"layers.{depth}.w_qgkv" in blocks_weights:
             depth += 1
@@ -147,9 +161,6 @@ def pack_mini_backbone_train_weights(
 ) -> StackedMiniNoArBackboneWeights:
     """Stack AND pre-transpose/broadcast/expand flat `D in (4, 6)` zero-AttnRes backbone params."""
     D = _infer_noar_depth(blocks_weights, cfg)
-    mask_128_np, e128_oh_np = _get_edge_tables_np(edge_type_39)
-    mask_128_f32 = jnp.asarray(mask_128_np, dtype=jnp.float32)
-    e128_oh_f32 = jnp.asarray(e128_oh_np, dtype=jnp.float32)
 
     def _stk(prefix: str) -> jax.Array:
         return jnp.stack([blocks_weights[f"layers.{l}.{prefix}"] for l in range(D)], axis=0)
@@ -163,6 +174,10 @@ def pack_mini_backbone_train_weights(
     wd = _stk("w_down")
     gfin = blocks_weights["final_norm.gamma"]
     bg = _stk("b_graph")
+    n_edges = int(bg.shape[-1])
+    mask_128_np, e128_oh_np = _get_edge_tables_np(edge_type_39, n_edges=n_edges)
+    mask_128_f32 = jnp.asarray(mask_128_np, dtype=jnp.float32)
+    e128_oh_f32 = jnp.asarray(e128_oh_np, dtype=jnp.float32)
 
     return StackedMiniNoArBackboneWeights(
         wqgkv_all=wq,
@@ -185,11 +200,13 @@ def pack_mini_backbone_train_weights(
 def unpack_mini_backbone_train_grads(
     dw_stacked: StackedMiniNoArBackboneWeights,
     edge_type_39: np.ndarray | None = None,
+    *,
+    n_edges: int = 16,
 ) -> dict[str, jax.Array]:
     """Unstack + transpose/reduce/fold `StackedMiniNoArBackboneWeights` grads (zero AttnRes keys)."""
     D = int(dw_stacked.wqgkv_all.shape[0])
     assert D in (4, 6), f"Expected depth in (4, 6) in dw_stacked, got depth={D}"
-    _, e128_oh_np = _get_edge_tables_np(edge_type_39)
+    _, e128_oh_np = _get_edge_tables_np(edge_type_39, n_edges=n_edges)
     e128_oh_f32 = jnp.asarray(e128_oh_np, dtype=jnp.float32)
 
     dbg = _fold_b_grad_f32(dw_stacked.bht_all, e128_oh_f32)
@@ -2691,9 +2708,14 @@ def backbone_mini_noar_prestacked(
     """Pre-stacked `D in (4, 6), AR=OFF` training backbone entrypoint (`[B, 39, W] -> [B, 39, W]`)."""
     if op is not None:
         return op.prestacked(stacked_w, cfg, res_0)
-    return _get_cached_mini_bvt_op(
-        edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler
-    ).prestacked(stacked_w, cfg, res_0)
+    et = (
+        build_edge_type_39x39_directed()
+        if (edge_type_39 is None and cfg.directed_graph_bias)
+        else edge_type_39
+    )
+    return _get_cached_mini_bvt_op(et, interpret=interpret, lp_scheduler=lp_scheduler).prestacked(
+        stacked_w, cfg, res_0
+    )
 
 
 def backbone_mini_noar_prestacked_sb(
@@ -2709,8 +2731,13 @@ def backbone_mini_noar_prestacked_sb(
     """Zero-copy `[n_sb, 128, W] -> [n_sb, 128, W]` pre-stacked `D in (4, 6), AR=OFF` training backbone."""
     if op is not None:
         return op.prestacked_sb(stacked_w, cfg, r0_sb)
+    et = (
+        build_edge_type_39x39_directed()
+        if (edge_type_39 is None and cfg.directed_graph_bias)
+        else edge_type_39
+    )
     return _get_cached_mini_bvt_op(
-        edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler
+        et, interpret=interpret, lp_scheduler=lp_scheduler
     ).prestacked_sb(stacked_w, cfg, r0_sb)
 
 
@@ -2727,7 +2754,12 @@ def backbone_mini_noar(
     """Drop-in `D in (4, 6), AR=OFF` training backbone entrypoint accepting a flat `params` dict."""
     if op is not None:
         return op(params, cfg, res_0)
-    return _get_cached_mini_bvt_op(edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler)(
+    et = (
+        build_edge_type_39x39_directed()
+        if (edge_type_39 is None and cfg.directed_graph_bias)
+        else edge_type_39
+    )
+    return _get_cached_mini_bvt_op(et, interpret=interpret, lp_scheduler=lp_scheduler)(
         params, cfg, res_0
     )
 

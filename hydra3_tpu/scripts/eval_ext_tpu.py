@@ -31,7 +31,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--cand-ckpt", required=True, help="Hero Hydra3 v7.2/v7.3 safetensors checkpoint."
     )
-    ap.add_argument("--cand-arch", default="14m", help="Hero v7.2/v7.3 preset (default: 14m).")
+    ap.add_argument(
+        "--cand-arch",
+        default="auto",
+        help="Hero v7.2/v7.3 preset or 'auto' to infer from checkpoint (default: auto).",
+    )
     ap.add_argument("--cand-prec", default="bf16", choices=("bf16", "tf32", "fp32"))
     ap.add_argument(
         "--wire-version",
@@ -48,7 +52,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--opp-ckpt", required=True, help="Opponent checkpoint / weights path.")
     ap.add_argument(
-        "--opp-arch", default="14m", help="Opponent v7.2/v7.3 preset (when --opp-type v72)."
+        "--opp-arch",
+        default="auto",
+        help="Opponent v7.2/v7.3 preset or 'auto' to infer from checkpoint (when --opp-type v72; default: auto).",
     )
     ap.add_argument(
         "--opp-wire-version",
@@ -108,7 +114,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Enable K=8 cross-fitted 20-ch Tier-0++ AIVAT ridge (default: enabled).",
     )
     ap.add_argument("--uma-lambda", type=float, default=8.5)
-    ap.add_argument("--utility-mode", default="arena", choices=("arena", "tenhou", "mean_rank"))
+    ap.add_argument(
+        "--utility-mode",
+        default="arena",
+        choices=("arena", "tenhou", "mean_rank", "chase1", "avoid4"),
+    )
     ap.add_argument(
         "--kernel-backend",
         default="tier2",
@@ -269,8 +279,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.clearml_log:
         repo_root = Path(__file__).resolve().parents[2]
         log_script = repo_root / "scripts" / "v72_clearml_eval_log.py"
+        resolved_cand_arch = str(summary.get("cand_arch") or args.cand_arch)
         task_name = (
-            args.clearml_name or f"tpu_eval_{args.cand_arch}_vs_{args.opp_type}_s{args.seed}"
+            args.clearml_name or f"tpu_eval_{resolved_cand_arch}_vs_{args.opp_type}_s{args.seed}"
         )
         cmd = [
             sys.executable,

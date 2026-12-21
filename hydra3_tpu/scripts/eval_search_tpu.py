@@ -20,7 +20,7 @@ from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -2550,9 +2550,9 @@ class SearchEvalConfig:
 
     search_mode: SearchMode = "design_c_2stage"
     cand_ckpt: str = ""
-    cand_arch: str = "14m"
+    cand_arch: str = "auto"
     privq_ckpt: str = ""
-    privq_arch: str = ""
+    privq_arch: str = "auto"
     eq_ckpt: str = ""
     eq_arch: str = ""
     allow_self_eq: bool = False
@@ -2571,7 +2571,7 @@ class SearchEvalConfig:
     infonce_min_ess_frac: float = 0.0
     opp_type: str = "mortal0308"
     opp_ckpt: str = ""
-    opp_arch: str = "14m"
+    opp_arch: str = "auto"
     opp_prec: str = "auto"
     opp_fp32: bool = False
     wire_version: int = 6
@@ -2667,13 +2667,22 @@ class SearchEvalConfig:
         return _OPP_TYPE_TO_EXT[key]
 
     def resolved_privq_arch(self) -> str:
-        return str(self.privq_arch).strip() or str(self.cand_arch)
+        raw = str(self.privq_arch).strip()
+        if raw:
+            return raw
+        return "tiny" if str(self.cand_arch).strip().lower() == "tiny" else "auto"
 
     def resolved_eq_arch(self) -> str:
-        return str(self.eq_arch).strip() or str(self.cand_arch)
+        raw = str(self.eq_arch).strip()
+        if raw:
+            return raw
+        return "tiny" if str(self.cand_arch).strip().lower() == "tiny" else "auto"
 
     def resolved_style_arch(self) -> str:
-        return str(self.rollout_style_arch).strip() or str(self.cand_arch)
+        raw = str(self.rollout_style_arch).strip()
+        if raw:
+            return raw
+        return "tiny" if str(self.cand_arch).strip().lower() == "tiny" else "auto"
 
     def resolved_oorasu_tau(self) -> float:
         return float(self.tau) if float(self.oorasu_tau) < 0.0 else float(self.oorasu_tau)
@@ -6908,6 +6917,7 @@ def evaluate_search_tpu(
         TOK_EXT_COLS_V73,
         V72ModelConfig,
         detect_tpu_kernel_config,
+        infer_model_cfg_from_ckpt,
         payoff_vector,
     )
     from hydra3_tpu.eval_tpu import (
@@ -6929,11 +6939,51 @@ def evaluate_search_tpu(
     from hydra3_tpu.search_opd_tpu import make_stage1_privq_broadcast_fn
     from hydra3_tpu.trainer import boot_val_infer_params_to_dict, pack_boot_val_infer_params
     from jax import lax
+    from safetensors import safe_open as st_safe_open
 
     wire_v = int(cfg.wire_version)
     opp_wire_v = int(cfg.opp_wire_version)
     is_v73 = wire_v >= 7
     max_ev = 96 if is_v73 else 72
+
+    def _resolve_ckpt_cfg(
+        ckpt_path: str | Path,
+        requested: str,
+        *,
+        is_priv_qcritic: bool = False,
+        req_wire_v: int | None = None,
+    ) -> V72ModelConfig:
+        req = str(requested or "auto").strip().lower() or "auto"
+        if req == "tiny":
+            wv = wire_v if req_wire_v is None else int(req_wire_v)
+            return V72ModelConfig.from_preset(
+                "tiny", is_priv_qcritic=is_priv_qcritic, wire_version=wv
+            )
+        with st_safe_open(str(ckpt_path), framework="numpy") as f:
+            ckpt_keys = list(f.keys())
+            ckpt_shapes = {k: tuple(int(d) for d in f.get_slice(k).get_shape()) for k in ckpt_keys}
+            ckpt_meta = dict(f.metadata() or {})
+        return infer_model_cfg_from_ckpt(
+            ckpt_keys,
+            ckpt_shapes,
+            preset=req,
+            is_priv_qcritic=is_priv_qcritic,
+            wire_version=req_wire_v,
+            metadata=ckpt_meta,
+        )
+
+    hero_cfg = _resolve_ckpt_cfg(
+        cfg.cand_ckpt, cfg.cand_arch, is_priv_qcritic=False, req_wire_v=wire_v
+    )
+    cand_is_tiny = str(cfg.cand_arch).strip().lower() == "tiny"
+    if str(cfg.cand_arch).strip().lower() in ("", "auto"):
+        cfg = replace(cfg, cand_arch=hero_cfg.preset)
+    if cfg.ext_opp_type() == "v72" and cfg.opp_ckpt and Path(cfg.opp_ckpt).is_file():
+        opp_v72_cfg = _resolve_ckpt_cfg(
+            cfg.opp_ckpt, cfg.opp_arch, is_priv_qcritic=False, req_wire_v=opp_wire_v
+        )
+        if str(cfg.opp_arch).strip().lower() in ("", "auto"):
+            cfg = replace(cfg, opp_arch=opp_v72_cfg.preset)
 
     ext_kw = {
         f.name: getattr(cfg, f.name)
@@ -6959,9 +7009,17 @@ def evaluate_search_tpu(
     sh = jax.sharding.SingleDeviceSharding(dev)
     is_cpu = dev.platform == "cpu"
     kcfg = detect_tpu_kernel_config("xla" if is_cpu else cfg.kernel_backend)  # type: ignore[arg-type]
-    _, rkops = make_kernel_ops("xla" if is_cpu else kcfg.backend)
+    eff_backend = "xla" if is_cpu else kcfg.backend
+    _, rkops = make_kernel_ops(eff_backend, directed_graph_bias=hero_cfg.directed_graph_bias)
+    rkops_by_dir: dict[bool, dict[str, Any]] = {hero_cfg.directed_graph_bias: rkops}
 
-    hero_cfg = V72ModelConfig.from_preset(cfg.cand_arch, is_priv_qcritic=False, wire_version=wire_v)
+    def _get_rkops(dir_gb: bool) -> dict[str, Any]:
+        flag = bool(dir_gb)
+        if flag not in rkops_by_dir:
+            _, ops_d = make_kernel_ops(eff_backend, directed_graph_bias=flag)
+            rkops_by_dir[flag] = ops_d
+        return rkops_by_dir[flag]
+
     if cfg.search_mode == "0ply":
         print(
             f"[eval-search-tpu] 0ply mode: apply_cert_bottom_0ply={bool(cfg.apply_cert_bottom_0ply)} "
@@ -7099,9 +7157,18 @@ def evaluate_search_tpu(
     skip_s1_eval = bool(cfg.skip_stage1_privq) and (cfg.search_mode == "design_c_2stage")
     need_privq_boot = cfg.open_leaf_mode in ("privq", "privq_boot")
     need_privq_model = (not skip_s1_eval) or need_privq_boot
-    privq_cfg = V72ModelConfig.from_preset(
-        cfg.resolved_privq_arch(), is_priv_qcritic=True, wire_version=wire_v
-    )
+    if need_privq_model:
+        privq_req_arch = (
+            "tiny"
+            if (cand_is_tiny and str(cfg.privq_arch).strip().lower() in ("", "auto"))
+            else cfg.resolved_privq_arch()
+        )
+        privq_cfg = _resolve_ckpt_cfg(
+            cfg.privq_ckpt, privq_req_arch, is_priv_qcritic=True, req_wire_v=wire_v
+        )
+    else:
+        privq_cfg = replace(hero_cfg, is_priv_qcritic=True, enable_cand_direct=False)
+    privq_rkops = _get_rkops(privq_cfg.directed_graph_bias)
     # P0-08: keep full hero_p_raw (including belief.* params!) for Actor B1/B2 & B-Net encoding.
     hero_p_raw = jax.device_put(load_safetensors_params(cfg.cand_ckpt, hero_cfg, strict=True), sh)
     hero_packer = _make_rollout_packer(hero_cfg, rkops)
@@ -7126,7 +7193,7 @@ def evaluate_search_tpu(
         privq_p_raw = jax.device_put(
             load_safetensors_params(cfg.privq_ckpt, privq_cfg, strict=True), sh
         )
-        privq_packer = _make_rollout_packer(privq_cfg, rkops)
+        privq_packer = _make_rollout_packer(privq_cfg, privq_rkops)
         privq_sw = (
             jax.device_put(privq_packer(privq_p_raw), sh) if privq_packer is not None else None
         )
@@ -7140,6 +7207,8 @@ def evaluate_search_tpu(
             )
 
     vpub_boot: Any = None
+    vpub_cfg: V72ModelConfig = hero_cfg
+    vpub_rkops: dict[str, Any] = rkops
     if cfg.open_leaf_mode == "vpub_actor":
         vpub_ckpt_str = str(cfg.vpub_ckpt or "").strip()
         if vpub_ckpt_str:
@@ -7150,18 +7219,26 @@ def evaluate_search_tpu(
                     f"vpub_ckpt wire_version mismatch: {vpub_ckpt_str} has "
                     f"wire_version={vpub_wire_v}, expected wire_version={wire_v}"
                 )
+            vpub_cfg = _resolve_ckpt_cfg(
+                vpub_ckpt_str,
+                "tiny" if cand_is_tiny else "auto",
+                is_priv_qcritic=False,
+                req_wire_v=wire_v,
+            )
+            vpub_rkops = _get_rkops(vpub_cfg.directed_graph_bias)
+            vpub_packer = _make_rollout_packer(vpub_cfg, vpub_rkops)
             vpub_p_raw = jax.device_put(
-                load_safetensors_params(vpub_ckpt_str, hero_cfg, strict=True), sh
+                load_safetensors_params(vpub_ckpt_str, vpub_cfg, strict=True), sh
             )
             vpub_sw = (
-                jax.device_put(hero_packer(vpub_p_raw), sh) if hero_packer is not None else None
+                jax.device_put(vpub_packer(vpub_p_raw), sh) if vpub_packer is not None else None
             )
             print(
                 f"[eval-search-tpu] loaded Path C4 V_pub (--vpub-ckpt): {vpub_ckpt_str}", flush=True
             )
         else:
             vpub_p_raw, vpub_sw = hero_p_raw, hero_sw
-        vpub_boot = jax.jit(lambda p, sw: pack_boot_val_infer_params(p, hero_cfg, sw))(
+        vpub_boot = jax.jit(lambda p, sw: pack_boot_val_infer_params(p, vpub_cfg, sw))(
             vpub_p_raw, vpub_sw
         )
 
@@ -7180,11 +7257,17 @@ def evaluate_search_tpu(
             "--allow-self-eq / --beta-mag 0.0) to prevent silent G0..G3 eq_logits=None collapse."
         )
     if float(cfg.beta_mag) > 0.0 and eq_ckpt_str and eq_ckpt_str.lower() != "self":
-        eq_cfg = V72ModelConfig.from_preset(
-            cfg.resolved_eq_arch(), is_priv_qcritic=False, wire_version=wire_v
+        eq_req_arch = (
+            "tiny"
+            if (cand_is_tiny and str(cfg.eq_arch).strip().lower() in ("", "auto"))
+            else cfg.resolved_eq_arch()
         )
+        eq_cfg = _resolve_ckpt_cfg(
+            eq_ckpt_str, eq_req_arch, is_priv_qcritic=False, req_wire_v=wire_v
+        )
+        eq_rkops = _get_rkops(eq_cfg.directed_graph_bias)
         eq_p_raw = jax.device_put(load_safetensors_params(eq_ckpt_str, eq_cfg, strict=True), sh)
-        eq_packer = _make_rollout_packer(eq_cfg, rkops)
+        eq_packer = _make_rollout_packer(eq_cfg, eq_rkops)
         eq_sw = jax.device_put(eq_packer(eq_p_raw), sh) if eq_packer is not None else None
         eq_inf = jax.jit(lambda p, sw: pack_eval_infer_params(p, eq_cfg, sw))(eq_p_raw, eq_sw)
         print(
@@ -7224,7 +7307,7 @@ def evaluate_search_tpu(
                 return_dense_bk=True,
                 skip_value_head=True,
                 skip_belief_heads=True,
-                kernel_ops=rkops,
+                kernel_ops=eq_rkops,
             )
             assert out.action_logits is not None
             return out.action_logits.astype(jnp.float32)
@@ -7250,20 +7333,26 @@ def evaluate_search_tpu(
     style_infs: list[Any] = []
     style_ckpts = cfg.parsed_style_ckpts()
     if style_ckpts:
-        style_cfg = V72ModelConfig.from_preset(
-            cfg.resolved_style_arch(), is_priv_qcritic=False, wire_version=wire_v
+        style_req_arch = (
+            "tiny"
+            if (cand_is_tiny and str(cfg.rollout_style_arch).strip().lower() in ("", "auto"))
+            else cfg.resolved_style_arch()
         )
-        if style_cfg != hero_cfg:
-            raise ValueError(
-                f"rollout_style_arch={cfg.resolved_style_arch()!r} must match cand_arch="
-                f"{cfg.cand_arch!r} to reuse compiled Stage-2 actor JITs with zero shape churn."
-            )
-        style_packer = _make_rollout_packer(style_cfg, rkops)
         for s_path in style_ckpts:
+            style_cfg = _resolve_ckpt_cfg(
+                s_path, style_req_arch, is_priv_qcritic=False, req_wire_v=wire_v
+            )
+            if style_cfg != hero_cfg:
+                raise ValueError(
+                    f"rollout_style ckpt {s_path!r} resolved config {style_cfg!r} must match "
+                    f"hero config {hero_cfg!r} to reuse compiled Stage-2 actor JITs with zero shape churn."
+                )
             sp_raw = jax.device_put(load_safetensors_params(s_path, style_cfg, strict=True), sh)
-            sp_sw = jax.device_put(style_packer(sp_raw), sh) if style_packer is not None else None
+            sp_sw = jax.device_put(hero_packer(sp_raw), sh) if hero_packer is not None else None
             style_infs.append(
-                jax.jit(lambda p, sw: pack_eval_infer_params(p, style_cfg, sw))(sp_raw, sp_sw)
+                jax.jit(lambda p, sw, _sc=style_cfg: pack_eval_infer_params(p, _sc, sw))(
+                    sp_raw, sp_sw
+                )
             )
         print(
             f"[eval-search-tpu] loaded {len(style_infs)} Pluribus rollout style(s): {style_ckpts}",
@@ -7631,7 +7720,7 @@ def evaluate_search_tpu(
             events_u32=ev,
             event_lens=el,
             skip_belief_heads=True,
-            kernel_ops=rkops,
+            kernel_ops=privq_rkops,
         )
         assert out.rank4_logits is not None
         rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
@@ -7648,7 +7737,7 @@ def evaluate_search_tpu(
     ) -> jax.Array:
         out = forward_model(
             boot_val_infer_params_to_dict(vp_inf),
-            hero_cfg,
+            vpub_cfg,
             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
             tokens_ext_bf16=(
                 lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
@@ -7659,7 +7748,7 @@ def evaluate_search_tpu(
             event_lens=el,
             skip_value_head=False,
             skip_belief_heads=True,
-            kernel_ops=rkops,
+            kernel_ops=vpub_rkops,
         )
         assert out.rank4_logits is not None
         rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
@@ -7686,7 +7775,7 @@ def evaluate_search_tpu(
     if skip_s1_eval:
         stage1_fn: Callable[..., Any] | None = None
     elif is_v73:
-        ro_ops_s1 = dict(rkops)
+        ro_ops_s1 = dict(privq_rkops)
 
         @jax.jit
         def _stage1_privq_v73_fn(
@@ -7756,7 +7845,7 @@ def evaluate_search_tpu(
         stage1_fn = _stage1_privq_v73_fn
     else:
         stage1_fn = make_stage1_privq_broadcast_fn(
-            privq_cfg, num_worlds=k1_s1_cfg, kernel_ops=rkops, u4=u4_d
+            privq_cfg, num_worlds=k1_s1_cfg, kernel_ops=privq_rkops, u4=u4_d
         )
     pool_obj = eval_pool if eval_pool is not None else create_ext_eval_pool(ext_cfg, is_cpu=is_cpu)
     min_s2_lanes = max(16, k2_w_cfg * int(cfg.shortlist_m))
@@ -7783,7 +7872,7 @@ def evaluate_search_tpu(
             sp_cpp = mext.BeliefSearchPool(
                 cfg.tables_dir, batch_size=max(512, s2_cap), num_threads=n_thr
             )
-        vgrp_path = _resolve_vgrp_ckpt_path(cfg.vgrp_ckpt, cfg.cand_arch)
+        vgrp_path = _resolve_vgrp_ckpt_path(cfg.vgrp_ckpt, hero_cfg.preset)
         vgrp_mlp: Any = None
         if vgrp_path:
             if hasattr(sp_cpp, "load_vgrp"):
@@ -7914,14 +8003,14 @@ def evaluate_search_tpu(
                             )
                             out = forward_model(
                                 boot_val_infer_params_to_dict(vp_inf),
-                                hero_cfg,
+                                vpub_cfg,
                                 lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
                                 tokens_ext_bf16=ext_bf,
                                 events_u32=ev_u,
                                 event_lens=el_i,
                                 skip_value_head=False,
                                 skip_belief_heads=True,
-                                kernel_ops=rkops,
+                                kernel_ops=vpub_rkops,
                             )
                             assert out.rank4_logits is not None
                             rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
@@ -7980,7 +8069,7 @@ def evaluate_search_tpu(
                             events_u32=ev_u,
                             event_lens=el_i,
                             skip_belief_heads=True,
-                            kernel_ops=rkops,
+                            kernel_ops=privq_rkops,
                         )
                         assert out.rank4_logits is not None
                         rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
@@ -8562,6 +8651,7 @@ def evaluate_search_tpu(
             pool=pool_obj,
             device=dev,
             hero_params_override=hero_p_raw,
+            hero_cfg_override=hero_cfg,
             hero_action_selector=_hero_selector,
             replay_search_meta_fn=coord.pop_last_batch_debug if replay_on else None,
         )
@@ -8590,7 +8680,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "search_mode": ("0ply", "stage1_privq", "design_c_2stage", "path_b"),
         "opp_type": ("mortal0308", "epsilon760", "hydra711", "v72"),
         "opp_prec": ("auto", "fp32", "tf32", "bf16"),
-        "utility_mode": ("arena", "tenhou", "mean_rank"),
+        "utility_mode": ("arena", "tenhou", "mean_rank", "chase1", "avoid4"),
         "kernel_backend": ("xla", "tier15", "tier2"),
         "guard_mode": ("welch_z", "sparta_ev"),
         "open_leaf_mode": ("privq", "privq_boot", "vgrp_only", "vpub_actor"),
@@ -8678,9 +8768,10 @@ def main(argv: list[str] | None = None) -> int:
     _print_search_summary(summary)
     if args.clearml_log:
         log_script = Path(__file__).resolve().parents[2] / "scripts" / "v72_clearml_eval_log.py"
+        resolved_cand_arch = str(summary.get("cand_arch") or args.cand_arch)
         name = (
             args.clearml_name
-            or f"tpu_search_{args.search_mode}_{args.cand_arch}_vs_{args.opp_type}_s{args.seed}"
+            or f"tpu_search_{args.search_mode}_{resolved_cand_arch}_vs_{args.opp_type}_s{args.seed}"
         )
         cmd = [
             sys.executable,

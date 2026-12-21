@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from ..config import KernelBackend, build_edge_type_39x39
+from ..config import KernelBackend, build_edge_type_39x39, build_edge_type_39x39_directed
 from .attn_s39_packed import (
     make_attn3_fused_ar_op,
     make_attn_s39_packed_op,
@@ -85,6 +85,7 @@ def make_kernel_ops(
     backend: KernelBackend,
     *,
     interpret: bool = False,
+    directed_graph_bias: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return (train_kernel_ops, rollout_kernel_ops) for the requested tier.
 
@@ -102,7 +103,7 @@ def make_kernel_ops(
     """
     if backend == "xla":
         return {}, {}
-    edge_np = build_edge_type_39x39()
+    edge_np = build_edge_type_39x39_directed() if directed_graph_bias else build_edge_type_39x39()
     vert_op = make_backbone_vert_train_op(edge_np, interpret=interpret)
     train_ops: dict[str, Any] = {
         # Wave-8 Rank 1: 2x3L vertical multi-layer training backbone (m_tile=512, vmem_limit=92 MiB)

@@ -38,6 +38,7 @@ from .model import (
     _pack_shared_scorer_table,
     b1_cd1_fused_kl_loss,
     backbone_forward,
+    cand_target_head_forward,
     edit_scorer_chosen_forward,
     forward_model,
     privq_tql_attn_entropy_probe,
@@ -45,6 +46,7 @@ from .model import (
     reading_target_heads_forward_sb,
     softmax_rank4_st,
 )
+from .s3_symmetry import sanitize_tok_pub_s3
 
 # Static-shape ragged segment primitives (cand_game_id == B is padding bucket)
 
@@ -1449,9 +1451,17 @@ def actor_minibatch_loss(
     b1_row = jnp.sum(b1_tgt, axis=-1)  # [B, 4]
     b1_col = jnp.sum(b1_tgt, axis=-2)  # [B, 37]
 
-    skip_vh = bool(
-        skip_actor_value_head or (rl_cfg.rank4_weight <= 0.0 and rl_cfg.hlgauss_weight <= 0.0)
+    act_rk4_w = (
+        float(rl_cfg.actor_rank4_weight)
+        if float(getattr(rl_cfg, "actor_rank4_weight", -1.0)) >= 0.0
+        else float(rl_cfg.rank4_weight)
     )
+    act_hlg_w = (
+        float(rl_cfg.actor_hlgauss_weight)
+        if float(getattr(rl_cfg, "actor_hlgauss_weight", -1.0)) >= 0.0
+        else float(rl_cfg.hlgauss_weight)
+    )
+    skip_vh = bool(skip_actor_value_head or (act_rk4_w <= 0.0 and act_hlg_w <= 0.0))
     use_dense_bk = (desc_bk is not None) or (cand_offsets is not None)
     out = forward_model(
         actor_params,
@@ -2276,15 +2286,89 @@ def actor_minibatch_loss(
             opp_seat_out, tile_dpts_out, tokens_priv_extra_bf16, hero_f
         )
 
+    cand_tgt_w = float(getattr(rl_cfg, "cand_target_weight", 0.0))
+    use_cand_tgt = bool((cand_tgt_w > 0.0) and ("cand_target.w" in actor_params))
+    l_cand_tgt = jnp.float32(0.0)
+    if use_cand_tgt:
+        b_ar_ct = jnp.arange(B, dtype=jnp.int32)
+        if use_dense_bk:
+            assert ch_local is not None
+            if desc_bk is not None:
+                chosen_desc_b = desc_bk[b_ar_ct, ch_local]
+            else:
+                assert desc_i8 is not None and cand_offsets is not None
+                ch_f_idx = (
+                    chosen_flat.astype(jnp.int32)
+                    if chosen_flat is not None
+                    else jnp.minimum(
+                        cand_offsets.astype(jnp.int32) + ch_local, desc_i8.shape[0] - 1
+                    )
+                )
+                chosen_desc_b = desc_i8[ch_f_idx]
+            if cand_feat_bf16 is None:
+                chosen_cf_b: jax.Array | None = None
+            elif cand_feat_bf16.ndim == 3:
+                chosen_cf_b = cand_feat_bf16[b_ar_ct, ch_local]
+            else:
+                assert chosen_flat is not None or cand_offsets is not None
+                ch_cf_idx = (
+                    chosen_flat.astype(jnp.int32)
+                    if chosen_flat is not None
+                    else jnp.minimum(
+                        cand_offsets.astype(jnp.int32) + ch_local,
+                        cand_feat_bf16.shape[0] - 1,
+                    )
+                )
+                chosen_cf_b = cand_feat_bf16[ch_cf_idx]
+        else:
+            assert desc_i8 is not None and chosen_flat is not None
+            ch_f_idx = chosen_flat.astype(jnp.int32)
+            chosen_desc_b = desc_i8[ch_f_idx]
+            chosen_cf_b = cand_feat_bf16[ch_f_idx] if cand_feat_bf16 is not None else None
+
+        if out.encoded.shape[1] != SEQ_LEN:
+            from .kernels.attn_s39_packed import unpack_games_3_3d
+
+            enc_b39w = unpack_games_3_3d(out.encoded, out.encoded.shape[0], B)
+        else:
+            enc_b39w = out.encoded
+
+        ct_logits = cand_target_head_forward(
+            actor_params,
+            cfg,
+            enc_b39w,
+            chosen_desc_b,
+            chosen_cand_feat_bf16=chosen_cf_b,
+        )
+        hlg_f = lax.stop_gradient(hlgauss_tgt.astype(jnp.float32))
+        w_ct = jnp.maximum(hlgauss_mask.astype(jnp.float32), 0.0) * hero_f
+        t_gain = (hlg_f >= 1000.0).astype(jnp.float32)
+        t_bigwin = (hlg_f >= 3900.0).astype(jnp.float32)
+        t_loss = (hlg_f <= -2000.0).astype(jnp.float32)
+        t_dpts = jnp.clip(hlg_f / jnp.float32(8000.0), jnp.float32(-3.0), jnp.float32(3.0))
+        bce0 = _bce_elem_with_logits(ct_logits[:, 0], t_gain)
+        bce1 = _bce_elem_with_logits(ct_logits[:, 1], t_bigwin)
+        bce2 = _bce_elem_with_logits(ct_logits[:, 2], t_loss)
+        huber3 = _huber_loss(ct_logits[:, 3] - t_dpts, 1.0)
+        per_row_ct = jnp.float32(0.25) * (bce0 + bce1 + bce2 + huber3)
+        w_ct_sum = jnp.sum(w_ct)
+        l_cand_tgt = jnp.where(
+            w_ct_sum > 0.0,
+            jnp.sum(jnp.where(w_ct > 0.0, w_ct * per_row_ct, jnp.float32(0.0)))
+            / jnp.maximum(w_ct_sum, jnp.float32(1.0e-30)),
+            jnp.float32(0.0),
+        )
+
     total_loss = (
         l_pg
         + (l_opd if use_opd else 0.0)
         + l_reg
-        + (0.0 if skip_vh else rl_cfg.rank4_weight * l_rk4 + rl_cfg.hlgauss_weight * l_hlg)
+        + (0.0 if skip_vh else act_rk4_w * l_rk4 + act_hlg_w * l_hlg)
         + rl_cfg.b1_weight * l_b1
         + rl_cfg.b2_weight * l_b2a
         + rl_cfg.b2_weight * l_b2b
         + (jnp.asarray(reading_w, dtype=jnp.float32) * l_reading if use_reading else 0.0)
+        + (jnp.float32(cand_tgt_w) * l_cand_tgt if use_cand_tgt else 0.0)
     )
 
     approx_kl = jnp.sum(jnp.where(active_b, kl_old_b, 0.0)) / n_act
@@ -2333,6 +2417,7 @@ def actor_minibatch_loss(
         **reading_aux_extra,
         "loss_rk4": l_rk4,
         "loss_hlg": l_hlg,
+        "loss_cand_target": l_cand_tgt,
         "loss_b1": l_b1,
         "loss_b2a": l_b2a,
         "loss_b2b": l_b2b,
@@ -2985,8 +3070,10 @@ def privq_fork_pair_loss(
         if ((not has_v73_scorer) or chosen_supports_v73)
         else edit_scorer_chosen_forward
     )
+    use_boardmix_fk = bool(cfg.enable_boardmix and ("stem.bm_in" in privq_params))
     can_tiled_sb = (
         bool(use_tiled_enc_sb)
+        and (not use_boardmix_fk)
         and (stem_pack_3g is not None)
         and ((not needs_v73_stem) or _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"))
         and (backbone_vert is not None)
@@ -3006,6 +3093,8 @@ def privq_fork_pair_loss(
             if tokens_priv_bf16.dtype == jnp.uint16
             else tokens_priv_bf16
         )
+        if cfg.enable_s3_equiv:
+            tok_pub = sanitize_tok_pub_s3(tok_pub)
         tok_priv = (
             lax.bitcast_convert_type(tokens_priv_extra_bf16, jnp.bfloat16)
             if (tokens_priv_extra_bf16 is not None and tokens_priv_extra_bf16.dtype == jnp.uint16)

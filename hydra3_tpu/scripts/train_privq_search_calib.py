@@ -30,7 +30,7 @@ from hydra3_tpu.config import (
     SEQ_LEN,
     V72ModelConfig,
     detect_tpu_kernel_config,
-    infer_preset_from_ckpt,
+    infer_model_cfg_from_ckpt,
     payoff_vector,
     supports_vertical_vmem_backbone,
 )
@@ -53,6 +53,7 @@ from hydra3_tpu.rl_loss import (
     rank4_soft_ce_loss,
     sample_gumbel_actions_dense_bk,
 )
+from hydra3_tpu.s3_symmetry import project_s3_equiv_grads, project_s3_equiv_params
 from hydra3_tpu.safetensors_io import (
     count_params,
     get_git_sha,
@@ -376,25 +377,46 @@ def is_action_safe_ron(
     return float(deal_in_prob[tile_34]) <= 0.5
 
 
-def resolve_arch_from_ckpt(ckpt_path: str | Path, requested: str = "21m") -> str:
-    """Detect or validate V72ModelConfig preset from checkpoint tensor keys and shapes."""
+def resolve_arch_from_ckpt(ckpt_path: str | Path, requested: str = "auto") -> str:
+    """Detect or validate V72ModelConfig preset from checkpoint tensor keys, shapes, and metadata."""
     with st_safe_open(str(ckpt_path), framework="numpy") as f:
         ckpt_keys = list(f.keys())
         ckpt_shapes = {k: tuple(int(d) for d in f.get_slice(k).get_shape()) for k in ckpt_keys}
-    detected = infer_preset_from_ckpt(ckpt_keys, ckpt_shapes)
-    req = str(requested).strip().lower()
-    if req == "auto":
-        if detected is None:
-            stem_shape = ckpt_shapes.get("stem.w")
-            raise ValueError(
-                f"Unsupported checkpoint architecture (stem.w={stem_shape}) in {ckpt_path}"
-            )
-        return detected
-    if detected is not None and detected != req:
-        raise ValueError(
-            f"Checkpoint {ckpt_path} detected as {detected!r}, conflicting with --arch={req!r}"
-        )
-    return req
+        ckpt_meta = dict(f.metadata() or {})
+    cfg = infer_model_cfg_from_ckpt(
+        ckpt_keys,
+        ckpt_shapes,
+        preset=str(requested or "auto").strip().lower() or "auto",
+        is_priv_qcritic=("scorer.w_q_rank4" in ckpt_keys),
+        metadata=ckpt_meta,
+    )
+    return cfg.preset
+
+
+def resolve_model_cfg_from_ckpt(
+    ckpt_path: str | Path,
+    requested: str = "auto",
+    *,
+    is_priv_qcritic: bool = False,
+    wire_version: int | None = None,
+) -> V72ModelConfig:
+    """Infer full V72ModelConfig (preset + 7.4/no-event-gru flags) from safetensors header+metadata."""
+    resolved_arch = resolve_arch_from_ckpt(ckpt_path, requested)
+    if resolved_arch == "tiny":
+        wv = 6 if wire_version is None else int(wire_version)
+        return V72ModelConfig.from_preset("tiny", is_priv_qcritic=is_priv_qcritic, wire_version=wv)
+    with st_safe_open(str(ckpt_path), framework="numpy") as f:
+        ckpt_keys = list(f.keys())
+        ckpt_shapes = {k: tuple(int(d) for d in f.get_slice(k).get_shape()) for k in ckpt_keys}
+        ckpt_meta = dict(f.metadata() or {})
+    return infer_model_cfg_from_ckpt(
+        ckpt_keys,
+        ckpt_shapes,
+        preset=resolved_arch,
+        is_priv_qcritic=is_priv_qcritic,
+        wire_version=wire_version,
+        metadata=ckpt_meta,
+    )
 
 
 def resolve_defensive_count(k_worlds: int, frac: float) -> int:
@@ -740,6 +762,8 @@ def calib_optimizer_step(
         k: jnp.where(has_nf, jnp.float32(0.0), g.astype(jnp.float32)) * clip_scale
         for k, g in grads.items()
     }
+    if cfg.enable_s3_equiv:
+        clipped_grads = project_s3_equiv_grads(clipped_grads)
 
     step_cand = opt_state.step + jnp.int32(1)
     step_new = jnp.where(has_nf, opt_state.step, step_cand)
@@ -782,6 +806,8 @@ def calib_optimizer_step(
                 params[sb_key],
                 _simbav2_row_l2_proj(new_params[sb_key], eps=cfg.rms_eps),
             )
+    if cfg.enable_s3_equiv:
+        new_params = project_s3_equiv_params(new_params)
 
     new_opt = CalibOptState(step=step_new, adam_m=new_m, adam_v=new_v)
     metrics = {"grad_norm": gn_total, "nonfinite": has_nf.astype(jnp.float32)}
@@ -1211,6 +1237,7 @@ class _RolloutActorRunner:
         opp_cfgs: list[V72ModelConfig],
         opp_inf_list: list[Any],
         rollout_ops: dict[str, Any],
+        opp_ops_by_dir: dict[bool, dict[str, Any]] | None = None,
         batch_per_cohort: int,
         temp_explore: float,
         temp_explore_frac: float,
@@ -1228,6 +1255,11 @@ class _RolloutActorRunner:
         self.sharding = sharding
         self.is_cpu = bool(is_cpu)
         self.no_explore_south4 = bool(no_explore_south4)
+        self.opp_ops_by_dir: dict[bool, dict[str, Any]] = (
+            dict(opp_ops_by_dir)
+            if opp_ops_by_dir is not None
+            else {bool(actor_cfg.directed_graph_bias): rollout_ops}
+        )
         self.hero_seat_mixed = np.arange(self.bc, dtype=np.int32) & 3
         self.is_mixed_lane = np.arange(self.bc, dtype=np.int32) >= (self.bc // 2)
 
@@ -1235,6 +1267,10 @@ class _RolloutActorRunner:
             # Cycle 1..2 exploiters across all 3 opponent seats if fewer than 3 checkpoints given.
             n_o = len(opp_inf_list)
             self.opp3_cfgs = [opp_cfgs[i % n_o] for i in range(3)]
+            self.opp3_ops = [
+                self.opp_ops_by_dir.get(bool(oc.directed_graph_bias), rollout_ops)
+                for oc in self.opp3_cfgs
+            ]
             self.opp3_inf = [opp_inf_list[i % n_o] for i in range(3)]
             self.b_h = min(self.bc, max(64, ((int(self.bc * 0.75) + 63) // 64) * 64))
             self.b_o = min(self.bc, max(64, ((int(self.bc * 0.25) + 63) // 64) * 64))
@@ -1300,7 +1336,9 @@ class _RolloutActorRunner:
                 b2_p = jax.nn.sigmoid(out_h.b2_wait_logits.astype(jnp.float32))
 
                 opp_chs: list[jax.Array] = []
-                for o_inf, o_cfg, bk in zip((o0_inf, o1_inf, o2_inf), self.opp3_cfgs, (b1, b2, b3)):
+                for o_inf, o_cfg, o_ops, bk in zip(
+                    (o0_inf, o1_inf, o2_inf), self.opp3_cfgs, self.opp3_ops, (b1, b2, b3)
+                ):
                     tok_o, ev_o, el_o, desc_o, lc_o = bk
                     lc_o_safe = jnp.maximum(lc_o, jnp.int32(1))
                     out_o = forward_model(
@@ -1314,7 +1352,7 @@ class _RolloutActorRunner:
                         return_dense_bk=True,
                         skip_value_head=True,
                         skip_belief_heads=True,
-                        kernel_ops=rollout_ops,
+                        kernel_ops=o_ops,
                     )
                     assert out_o.action_logits is not None
                     valid_o = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_o_safe[:, None]
@@ -1341,6 +1379,7 @@ class _RolloutActorRunner:
                 o_cfg: V72ModelConfig,
             ) -> jax.Array:
                 lc_s = jnp.maximum(lc_i32, jnp.int32(1))
+                o_ops = self.opp_ops_by_dir.get(bool(o_cfg.directed_graph_bias), rollout_ops)
                 out_o = forward_model(
                     eval_infer_params_to_dict(o_inf),
                     o_cfg,
@@ -1352,7 +1391,7 @@ class _RolloutActorRunner:
                     return_dense_bk=True,
                     skip_value_head=True,
                     skip_belief_heads=True,
-                    kernel_ops=rollout_ops,
+                    kernel_ops=o_ops,
                 )
                 assert out_o.action_logits is not None
                 valid_o = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_s[:, None]
@@ -2476,7 +2515,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-dir", required=True, help="Output directory for ckpt, metrics, gate.")
     ap.add_argument(
         "--arch",
-        default="21m",
+        default="auto",
         choices=(
             "21m",
             "14m",
@@ -2492,7 +2531,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "4m_nogru",
             "auto",
         ),
-        help="Model architecture preset (or `auto` from ckpt).",
+        help="Model architecture preset (or `auto` from ckpt; default: auto).",
     )
     ap.add_argument("--gens", type=int, default=120)
     ap.add_argument("--batch-per-cohort", type=int, default=512)
@@ -2569,28 +2608,50 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
         use_tier2 = False
     kernel_backend = "tier2" if use_tier2 else "xla"
     tpu_info = detect_tpu_kernel_config(kernel_backend)
-    train_ops, rollout_ops = make_kernel_ops(tpu_info.backend)
 
-    privq_arch = resolve_arch_from_ckpt(args.privq_ckpt, args.arch)
-    actor_arch = resolve_arch_from_ckpt(args.actor_ckpt, "auto")
-    privq_cfg = V72ModelConfig.from_preset(privq_arch, is_priv_qcritic=True)
-    actor_cfg = V72ModelConfig.from_preset(actor_arch, is_priv_qcritic=False)
+    privq_cfg = resolve_model_cfg_from_ckpt(args.privq_ckpt, args.arch, is_priv_qcritic=True)
+    actor_cfg = resolve_model_cfg_from_ckpt(args.actor_ckpt, "auto", is_priv_qcritic=False)
+    if privq_cfg.is_v73_wire or actor_cfg.is_v73_wire:
+        raise ValueError(
+            "train_privq_search_calib.py currently uses a wire_version=6 host pool and does not "
+            "feed v7.3 tok_ext/cand_feat/96-event streams; pass wire_version=6 checkpoints or "
+            "extend the calibration pool to wire_version=7 first."
+        )
+    privq_arch = privq_cfg.preset
+    actor_arch = actor_cfg.preset
+
+    train_ops, rollout_ops = make_kernel_ops(
+        tpu_info.backend, directed_graph_bias=privq_cfg.directed_graph_bias
+    )
+    rollout_ops_by_dir: dict[bool, dict[str, Any]] = {
+        bool(privq_cfg.directed_graph_bias): rollout_ops
+    }
+    if bool(actor_cfg.directed_graph_bias) not in rollout_ops_by_dir:
+        _, rollout_ops_by_dir[bool(actor_cfg.directed_graph_bias)] = make_kernel_ops(
+            tpu_info.backend, directed_graph_bias=actor_cfg.directed_graph_bias
+        )
+    actor_rollout_ops = rollout_ops_by_dir[bool(actor_cfg.directed_graph_bias)]
 
     u4_np = np.ascontiguousarray(payoff_vector("arena"), dtype=np.float32)
     u4_d = jax.device_put(jnp.asarray(u4_np, dtype=jnp.float32), sharding)
 
     hero_params = load_safetensors_params(args.actor_ckpt, actor_cfg)
-    actor_packer = _make_rollout_packer(actor_cfg, rollout_ops)
+    actor_packer = _make_rollout_packer(actor_cfg, actor_rollout_ops)
     hero_params_dev = _pack_model_for_rollout(hero_params, actor_packer, sharding)
 
     opp_paths = [p.strip() for p in str(args.league_opp_ckpts or "").split(",") if p.strip()][:3]
     opp_cfgs: list[V72ModelConfig] = []
     opp_inf_list: list[Any] = []
     for op_path in opp_paths:
-        o_arch = resolve_arch_from_ckpt(op_path, "auto")
-        o_cfg = V72ModelConfig.from_preset(o_arch, is_priv_qcritic=False)
+        o_cfg = resolve_model_cfg_from_ckpt(op_path, "auto", is_priv_qcritic=False)
+        o_dir = bool(o_cfg.directed_graph_bias)
+        if o_dir not in rollout_ops_by_dir:
+            _, rollout_ops_by_dir[o_dir] = make_kernel_ops(
+                tpu_info.backend, directed_graph_bias=o_dir
+            )
+        o_ops = rollout_ops_by_dir[o_dir]
         o_p = load_safetensors_params(op_path, o_cfg)
-        o_pack = _make_rollout_packer(o_cfg, rollout_ops)
+        o_pack = _make_rollout_packer(o_cfg, o_ops)
         o_dev = _pack_model_for_rollout(o_p, o_pack, sharding)
         opp_cfgs.append(o_cfg)
         opp_inf_list.append(jax.device_put(pack_eval_infer_params(o_dev, o_cfg), sharding))
@@ -2633,7 +2694,8 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
         hero_params_dev=hero_params_dev,
         opp_cfgs=opp_cfgs,
         opp_inf_list=opp_inf_list,
-        rollout_ops=rollout_ops,
+        rollout_ops=actor_rollout_ops,
+        opp_ops_by_dir=rollout_ops_by_dir,
         batch_per_cohort=bc,
         temp_explore=float(args.temp_explore),
         temp_explore_frac=float(args.temp_explore_frac),
@@ -2951,6 +3013,11 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
         metadata={
             "privq_search_calib": "true",
             "arch": privq_arch,
+            "enable_event_gru": "1" if privq_cfg.enable_event_gru else "0",
+            "enable_s3_equiv": "1" if privq_cfg.enable_s3_equiv else "0",
+            "directed_graph_bias": "1" if privq_cfg.directed_graph_bias else "0",
+            "enable_boardmix": "1" if privq_cfg.enable_boardmix else "0",
+            "enable_cand_direct": "0",
             "belief_mix_frac": f"{float(args.belief_mix_frac):.4f}",
             "belief_p_riichi": f"{float(args.belief_p_riichi):.4f}",
             "defensive_frac": f"{float(args.defensive_frac):.4f}",
