@@ -36,6 +36,11 @@ from .attn_s39_packed import (
     _build_packed_128_tables,
     unpack_games_3_3d,
 )
+from .rollout_mini_noar import (
+    StackedMiniNoArRolloutWeights,
+    make_rollout_mini_noar_op,
+    pack_mini_rollout_weights,
+)
 
 
 def _lp_kw(lp_scheduler: bool | None) -> dict[str, Any]:
@@ -76,8 +81,10 @@ def pack_rollout_weights(
     cfg: V72ModelConfig,
     e128_oh_bf16: jax.Array,
     mask_128_f32: jax.Array,
-) -> StackedRolloutWeights:
+) -> StackedRolloutWeights | StackedMiniNoArRolloutWeights:
     """Stack all 6 layers' weights once outside rollout/sweep/eval loops (zero weight transposes!)."""
+    if not cfg.enable_attn_res:
+        return pack_mini_rollout_weights(params, cfg, e128_oh_bf16, mask_128_f32)
     W = cfg.width
     H = cfg.heads
     assert H % 2 == 0, f"Expected even heads H for dual-head pairing, got H={H}"
@@ -982,13 +989,20 @@ def make_rollout_mega_6l_op(
     _, mask_128_np, e128_oh_np, _ = _build_packed_128_tables(edge_type_39)
     mask_128_f32 = jnp.asarray(mask_128_np, dtype=jnp.float32)
     e128_oh_f32 = jnp.asarray(e128_oh_np, dtype=jnp.float32)
+    _mini_op = make_rollout_mini_noar_op(
+        edge_type_39, interpret=interpret, lp_scheduler=lp_scheduler
+    )
 
     def _run_with_stacked_sb(
-        sw: StackedRolloutWeights,
+        sw: StackedRolloutWeights | StackedMiniNoArRolloutWeights,
         cfg: V72ModelConfig,
         r0_sb: jax.Array,  # [n_sb, 128, W] bf16 (n_sb EVEN; >=8 unlocks Dual-512 m_tile=1024!)
     ) -> jax.Array:
         """Zero-copy `[n_sb, 128, W] -> [n_sb, 128, W]` 3x2L Dual-512 rollout."""
+        if not cfg.enable_attn_res:
+            assert isinstance(sw, StackedMiniNoArRolloutWeights)
+            return _mini_op.run_prestacked_sb(sw, cfg, r0_sb)
+        assert isinstance(sw, StackedRolloutWeights)
         assert (
             cfg.depth == 6 and cfg.rec_loops == 1 and cfg.enable_attn_res and cfg.enable_graph_bias
         )
@@ -1092,8 +1106,13 @@ def make_rollout_mega_6l_op(
         return y_sb[:n_sb_orig] if pad_sb > 0 else y_sb
 
     def _run_with_stacked(
-        sw: StackedRolloutWeights, cfg: V72ModelConfig, res_0: jax.Array
+        sw: StackedRolloutWeights | StackedMiniNoArRolloutWeights,
+        cfg: V72ModelConfig,
+        res_0: jax.Array,
     ) -> jax.Array:
+        if not cfg.enable_attn_res:
+            assert isinstance(sw, StackedMiniNoArRolloutWeights)
+            return _mini_op.run_prestacked(sw, cfg, res_0)
         B, S, _ = res_0.shape
         assert S == 39
         align_sb = 8 if B >= 24 else (4 if B >= 12 else 2)
@@ -1104,6 +1123,8 @@ def make_rollout_mega_6l_op(
     def _mega_op(
         params: dict[str, jax.Array], cfg: V72ModelConfig, res_0: jax.Array, _edge_idx
     ) -> jax.Array:
+        if not cfg.enable_attn_res:
+            return _mini_op(params, cfg, res_0, _edge_idx)
         sw = params.get("_stacked_rollout_w") if isinstance(params, dict) else None
         if not isinstance(sw, StackedRolloutWeights):
             sw = pack_rollout_weights(params, cfg, e128_oh_f32, mask_128_f32)
@@ -1140,7 +1161,7 @@ def _get_cached_rollout_op(
 
 
 def rollout_mega_6l_prestacked(
-    stacked_w: StackedRolloutWeights,
+    stacked_w: StackedRolloutWeights | StackedMiniNoArRolloutWeights,
     res_0: jax.Array,
     cfg: V72ModelConfig,
     edge_type_39: np.ndarray | None = None,
@@ -1158,7 +1179,7 @@ def rollout_mega_6l_prestacked(
 
 
 def rollout_mega_6l_prestacked_sb(
-    stacked_w: StackedRolloutWeights,
+    stacked_w: StackedRolloutWeights | StackedMiniNoArRolloutWeights,
     r0_sb: jax.Array,
     cfg: V72ModelConfig,
     edge_type_39: np.ndarray | None = None,

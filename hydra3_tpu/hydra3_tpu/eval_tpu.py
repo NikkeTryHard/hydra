@@ -25,6 +25,7 @@ from .config import (
     TOK_EXT_COLS_V73,
     WIRE_VERSION_V73,
     V72ModelConfig,
+    supports_vertical_vmem_backbone,
 )
 from .model import ParamsDict, forward_model
 from .safetensors_io import ensure_v73_wire_params
@@ -470,9 +471,8 @@ def _get_pack_eval_infer_fn(actor_cfg: V72ModelConfig, mega: Any | None, platfor
     use_mega = (
         mega is not None
         and hasattr(mega, "pack_weights")
-        and actor_cfg.depth == 6
+        and supports_vertical_vmem_backbone(actor_cfg)
         and actor_cfg.rec_loops == 1
-        and actor_cfg.enable_attn_res
         and actor_cfg.enable_graph_bias
     )
     key = (actor_cfg, id(mega) if use_mega else 0, platform)
@@ -1195,9 +1195,8 @@ def evaluate_h2h_tpu(
     elif (
         mega is not None
         and hasattr(mega, "pack_weights")
-        and actor_cfg.depth == 6
+        and supports_vertical_vmem_backbone(actor_cfg)
         and actor_cfg.rec_loops == 1
-        and actor_cfg.enable_attn_res
         and actor_cfg.enable_graph_bias
     ):
         pack_fn = _get_pack_weights_fn(actor_cfg, mega, dev.platform)

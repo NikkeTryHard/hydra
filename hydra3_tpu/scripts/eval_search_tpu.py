@@ -1391,17 +1391,15 @@ def _unpack_encoded_b39(enc: Any, b_sz: int) -> Any:
 def _make_rollout_packer(model_cfg: Any, kernel_ops: dict[str, Any]) -> Any | None:
     """Build reusable `rollout_mega_6l.pack_weights` JIT when Tier-1.5/2 rollout is active."""
     import jax
+    from hydra3_tpu.config import supports_vertical_vmem_backbone
 
     mega = kernel_ops.get("rollout_mega_6l")
     can_pack = (
         mega is not None
         and hasattr(mega, "pack_weights")
-        and model_cfg.depth == 6
+        and supports_vertical_vmem_backbone(model_cfg)
         and model_cfg.rec_loops == 1
-        and model_cfg.enable_attn_res
         and model_cfg.enable_graph_bias
-        and model_cfg.heads % 2 == 0
-        and model_cfg.width == model_cfg.heads * 64
     )
     if not can_pack:
         return None

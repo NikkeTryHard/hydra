@@ -25,6 +25,7 @@ from .config import (
     V72ModelConfig,
     V72RlConfig,
     hlgauss_bin_edges,
+    supports_vertical_vmem_backbone,
 )
 from .model import (
     ParamsDict,
@@ -2991,9 +2992,8 @@ def privq_fork_pair_loss(
         and (backbone_vert is not None)
         and hasattr(backbone_vert, "prestacked_sb")
         and _fn_accepts_kwarg(chosen_fn, "enc_sb")
-        and cfg.depth == 6
+        and supports_vertical_vmem_backbone(cfg)
         and cfg.rec_loops == 1
-        and cfg.enable_attn_res
         and cfg.enable_graph_bias
     )
     accepts_fix_jac = _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian")

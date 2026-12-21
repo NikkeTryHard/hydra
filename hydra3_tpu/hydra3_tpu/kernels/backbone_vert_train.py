@@ -41,6 +41,12 @@ from .attn_s39_packed import (
     _build_packed_128_tables,
     unpack_games_3_3d,
 )
+from .backbone_mini_noar import (
+    StackedMiniNoArBackboneWeights,
+    make_backbone_mini_noar_op,
+    pack_mini_backbone_train_weights,
+    unpack_mini_backbone_train_grads,
+)
 
 
 def _lp_kw(lp_scheduler: bool | None) -> dict[str, Any]:
@@ -150,8 +156,10 @@ class StackedBackboneStage01Weights(NamedTuple):
 def stack_backbone_weights_stage01(
     blocks_weights: dict[str, jax.Array],
     edge_type_39: np.ndarray | None = None,
-) -> StackedBackboneStage01Weights:
+) -> StackedBackboneStage01Weights | StackedMiniNoArBackboneWeights:
     """Stack AND pre-transpose/broadcast/expand flat 6L params ONCE outside `lax.scan`."""
+    if "attnres.q.0" not in blocks_weights:
+        return pack_mini_backbone_train_weights(blocks_weights, edge_type_39=edge_type_39)
     mask_128_np, e128_oh_np = _get_edge_tables_np(edge_type_39)
     mask_128_f32 = jnp.asarray(mask_128_np, dtype=jnp.float32)
     e128_oh_f32 = jnp.asarray(e128_oh_np, dtype=jnp.float32)
@@ -191,10 +199,12 @@ def stack_backbone_weights_stage01(
 
 
 def unstack_backbone_dweights_stage01(
-    dw_stacked: StackedBackboneStage01Weights,
+    dw_stacked: StackedBackboneStage01Weights | StackedMiniNoArBackboneWeights,
     edge_type_39: np.ndarray | None = None,
 ) -> dict[str, jax.Array]:
     """Unstack + transpose/reduce/fold `StackedBackboneStage01Weights` grads ONCE after `lax.scan`."""
+    if isinstance(dw_stacked, StackedMiniNoArBackboneWeights):
+        return unpack_mini_backbone_train_grads(dw_stacked, edge_type_39=edge_type_39)
     _, e128_oh_np = _get_edge_tables_np(edge_type_39)
     e128_oh_f32 = jnp.asarray(e128_oh_np, dtype=jnp.float32)
 
@@ -1556,6 +1566,31 @@ def _attn_bwd_sublayer_tile(
         _p_dqdk(1)
         _p_qknb(2, 0)
         _p_qknb(3, 1)
+    elif n_pairs == 2:
+        _p_qk(0, 0)
+        _p_qkt(0)
+        _p_qk(1, 1)
+        _p_qkt(1)
+        _p_softv(0, 0)
+        _p_pv(0)
+        _p_softv(1, 1)
+        _p_pv(1)
+        _p_gate(0, 0)
+        _p_dvdp(0)
+        _p_gate(1, 1)
+        dwo_acc[l_loc, :, :] = dwo_acc[l_loc, :, :] + lax.dot_general(
+            dy_t_buf[...],
+            act_t_buf[0:W, :],
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        _p_dvdp(1)
+        _p_ds(0, 0)
+        _p_dqdk(0)
+        _p_ds(1, 1)
+        _p_dqdk(1)
+        _p_qknb(0, 0)
+        _p_qknb(1, 1)
     else:
         for p in range(n_pairs):
             _p_qk(p, 0)
@@ -2875,6 +2910,7 @@ def make_backbone_vert_train_op(
 ):
     """Build Wave-10 Pass-3.5 Dual-512 3x2L Fwd + Single-512 3x2L Bwd vertical training backbone operator."""
     et_arr = np.asarray(edge_type_39, dtype=np.int32)
+    _mini_op = make_backbone_mini_noar_op(et_arr, interpret=interpret, lp_scheduler=lp_scheduler)
 
     def _run_fwd_stages(
         r0_sb: jax.Array,
@@ -3299,11 +3335,15 @@ def make_backbone_vert_train_op(
     _vert_6l_op.defvjp(_fwd, _bwd)
 
     def _run_prestacked_sb(
-        stacked_w: StackedBackboneStage01Weights,
+        stacked_w: StackedBackboneStage01Weights | StackedMiniNoArBackboneWeights,
         cfg: V72ModelConfig,
         r0_sb: jax.Array,  # [n_sb, 128, W] bf16 (n_sb EVEN; >=8 unlocks Dual-512 m_tile=1024!)
     ) -> jax.Array:
         """Zero-copy `[n_sb, 128, W] -> [n_sb, 128, W]` Dual-512 training backbone."""
+        if not cfg.enable_attn_res:
+            assert isinstance(stacked_w, StackedMiniNoArBackboneWeights)
+            return _mini_op.prestacked_sb(stacked_w, cfg, r0_sb)
+        assert isinstance(stacked_w, StackedBackboneStage01Weights)
         assert (
             cfg.depth == 6 and cfg.rec_loops == 1 and cfg.enable_attn_res and cfg.enable_graph_bias
         )
@@ -3340,10 +3380,13 @@ def make_backbone_vert_train_op(
         )
 
     def _run_prestacked(
-        stacked_w: StackedBackboneStage01Weights,
+        stacked_w: StackedBackboneStage01Weights | StackedMiniNoArBackboneWeights,
         cfg: V72ModelConfig,
         res_0: jax.Array,  # [B, 39, W] bf16
     ) -> jax.Array:
+        if not cfg.enable_attn_res:
+            assert isinstance(stacked_w, StackedMiniNoArBackboneWeights)
+            return _mini_op.prestacked(stacked_w, cfg, res_0)
         B, S, W = res_0.shape
         assert S == 39
         align_sb = (8 if B >= 24 else (4 if B >= 12 else 2)) if _allow_dual_512(W) else 2
@@ -3351,17 +3394,25 @@ def make_backbone_vert_train_op(
         enc_sb = _run_prestacked_sb(stacked_w, cfg, r0_sb)
         return unpack_games_3_3d(enc_sb, n_sb, B)
 
-    def _stack_bound(params: dict[str, jax.Array]) -> StackedBackboneStage01Weights:
+    def _stack_bound(
+        params: dict[str, jax.Array],
+    ) -> StackedBackboneStage01Weights | StackedMiniNoArBackboneWeights:
         return stack_backbone_weights_stage01(params, edge_type_39=et_arr)
 
-    def _unstack_bound(dw_stacked: StackedBackboneStage01Weights) -> dict[str, jax.Array]:
+    def _unstack_bound(
+        dw_stacked: StackedBackboneStage01Weights | StackedMiniNoArBackboneWeights,
+    ) -> dict[str, jax.Array]:
         return unstack_backbone_dweights_stage01(dw_stacked, edge_type_39=et_arr)
 
     def _backbone_vert_fn(
-        params: dict[str, jax.Array] | StackedBackboneStage01Weights,
+        params: dict[str, jax.Array]
+        | StackedBackboneStage01Weights
+        | StackedMiniNoArBackboneWeights,
         cfg: V72ModelConfig,
         res_0: jax.Array,
     ) -> jax.Array:
+        if not cfg.enable_attn_res:
+            return _mini_op(params, cfg, res_0)
         if isinstance(params, StackedBackboneStage01Weights):
             return _run_prestacked(params, cfg, res_0)
         pre = params.get("_stacked_backbone_w") if isinstance(params, dict) else None
@@ -3399,7 +3450,7 @@ def _get_cached_bvt_op(
 
 
 def backbone_vert_train_prestacked(
-    stacked_w: StackedBackboneStage01Weights,
+    stacked_w: StackedBackboneStage01Weights | StackedMiniNoArBackboneWeights,
     cfg: V72ModelConfig,
     res_0: jax.Array,
     edge_type_39: np.ndarray | None = None,
@@ -3417,7 +3468,7 @@ def backbone_vert_train_prestacked(
 
 
 def backbone_vert_train_prestacked_sb(
-    stacked_w: StackedBackboneStage01Weights,
+    stacked_w: StackedBackboneStage01Weights | StackedMiniNoArBackboneWeights,
     cfg: V72ModelConfig,
     r0_sb: jax.Array,
     edge_type_39: np.ndarray | None = None,

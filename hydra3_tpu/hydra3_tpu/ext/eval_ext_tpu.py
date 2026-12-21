@@ -49,6 +49,7 @@ from ..config import (
     KernelBackend,
     V72ModelConfig,
     detect_tpu_kernel_config,
+    supports_vertical_vmem_backbone,
 )
 from ..eval_tpu import (
     EvalInferParams,
@@ -1493,9 +1494,8 @@ def _load_v72_infer_params(
     use_mega = (
         mega is not None
         and hasattr(mega, "pack_weights")
-        and cfg.depth == 6
+        and supports_vertical_vmem_backbone(cfg)
         and cfg.rec_loops == 1
-        and cfg.enable_attn_res
         and cfg.enable_graph_bias
     )
     stacked = jax.jit(lambda p: mega.pack_weights(p, cfg))(params_d) if use_mega else None
@@ -2636,9 +2636,8 @@ def evaluate_ext_tpu(
         use_mega = (
             mega is not None
             and hasattr(mega, "pack_weights")
-            and hero_cfg.depth == 6
+            and supports_vertical_vmem_backbone(hero_cfg)
             and hero_cfg.rec_loops == 1
-            and hero_cfg.enable_attn_res
             and hero_cfg.enable_graph_bias
         )
         stacked = jax.jit(lambda p: mega.pack_weights(p, hero_cfg))(hero_d) if use_mega else None

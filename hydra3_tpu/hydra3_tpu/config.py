@@ -7,6 +7,7 @@ v8_attn_common.cuh bit-for-bit.
 from __future__ import annotations
 
 import math
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -199,6 +200,42 @@ class V72ModelConfig:
                 "ff_dim": 1024,
                 "enable_attn_res": False,
             },
+            "5m": {
+                "width": 256,
+                "depth": 6,
+                "heads": 4,
+                "ff_dim": 512,
+                "enable_attn_res": True,
+            },
+            "5m_clean": {
+                "width": 256,
+                "depth": 6,
+                "heads": 4,
+                "ff_dim": 512,
+                "enable_attn_res": False,
+            },
+            "6m": {
+                "width": 256,
+                "depth": 6,
+                "heads": 4,
+                "ff_dim": 768,
+                "enable_attn_res": False,
+            },
+            "4m": {
+                "width": 256,
+                "depth": 4,
+                "heads": 4,
+                "ff_dim": 512,
+                "enable_attn_res": False,
+            },
+            "4m_nogru": {
+                "width": 256,
+                "depth": 4,
+                "heads": 4,
+                "ff_dim": 512,
+                "enable_attn_res": False,
+                "enable_event_gru": False,
+            },
         }
         if name not in presets:
             raise ValueError(f"Unknown v7.2 preset {name!r}; valid={sorted(presets)}")
@@ -210,6 +247,70 @@ class V72ModelConfig:
             wire_version=int(wire_version),
             **presets[name],
         )
+
+
+def supports_vertical_vmem_backbone(cfg: V72ModelConfig) -> bool:
+    """Return True iff `cfg` matches the vertical VMEM Pallas backbone kernel contract."""
+    return bool(
+        (cfg.depth == 6 or (cfg.depth == 4 and not cfg.enable_attn_res))
+        and cfg.rec_core_len == 0
+        and cfg.width % 128 == 0
+        and cfg.ff_dim % 128 == 0
+        and cfg.heads % 2 == 0
+        and cfg.width == cfg.heads * 64
+        and cfg.ff_dim >= cfg.width
+    )
+
+
+def infer_preset_from_ckpt(
+    keys: Collection[str],
+    shapes: Mapping[str, tuple[int, ...]],
+) -> str | None:
+    """Infer a canonical V72ModelConfig preset name from checkpoint tensor keys and shapes."""
+    stem_shape = shapes.get("stem.w")
+    w_down_shape = shapes.get("layers.0.w_down")
+    if not stem_shape or w_down_shape is None or len(w_down_shape) < 2:
+        return None
+    width = int(stem_shape[0])
+    ff_dim = int(w_down_shape[1])
+
+    key_set = set(keys)
+    max_layer_idx = -1
+    for k in key_set:
+        if k.startswith("layers.") and k.endswith(".w_down"):
+            mid = k[len("layers.") : -len(".w_down")]
+            if mid.isdigit():
+                max_layer_idx = max(max_layer_idx, int(mid))
+    if max_layer_idx < 0:
+        return None
+    depth = max_layer_idx + 1
+
+    has_ar = "attnres.q.0" in key_set
+    has_gru = "event_gru.emb_table" in key_set
+    has_rec = any(k.startswith(("rec.loop_emb.", "rec_pass_emb")) for k in key_set)
+
+    if has_rec:
+        if (width, depth, ff_dim) == (384, 6, 1024) and has_ar:
+            return "14m_rec"
+        return None
+
+    if (width, depth, ff_dim) == (512, 6, 1024):
+        return "21m"
+    if (width, depth, ff_dim) == (512, 8, 1024):
+        return "27m"
+    if (width, depth, ff_dim) == (384, 6, 1024):
+        return "14m" if has_ar else "fast12m"
+    if (width, depth, ff_dim) == (384, 8, 1024):
+        return "18m"
+    if (width, depth, ff_dim) == (640, 10, 1280):
+        return "54m"
+    if (width, depth, ff_dim) == (256, 6, 512):
+        return "5m" if has_ar else "5m_clean"
+    if (width, depth, ff_dim) == (256, 6, 768) and not has_ar:
+        return "6m"
+    if (width, depth, ff_dim) == (256, 4, 512) and not has_ar:
+        return "4m" if has_gru else "4m_nogru"
+    return None
 
 
 @dataclass(frozen=True)

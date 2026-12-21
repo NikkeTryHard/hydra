@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import inspect
 import json
@@ -832,10 +833,39 @@ def load_and_verify_resume_bundle(resume_dir: str | Path) -> dict[str, Any]:
     }
 
 
+_PRESET_CHOICES: tuple[str, ...] = (
+    "14m",
+    "14m_rec",
+    "18m",
+    "21m",
+    "27m",
+    "54m",
+    "fast12m",
+    "5m",
+    "5m_clean",
+    "6m",
+    "4m",
+    "4m_nogru",
+)
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Hydra3 v7.2-Clean Pure Zero-RL TPU Trainer")
+    p.add_argument("--preset", default="14m", choices=_PRESET_CHOICES)
     p.add_argument(
-        "--preset", default="14m", choices=("14m", "14m_rec", "18m", "21m", "27m", "54m", "fast12m")
+        "--privq-preset",
+        type=str,
+        default="",
+        help=(
+            "Optional independent V72ModelConfig preset for PrivQCritic "
+            "(empty => match --preset; enables asymmetric Actor/PrivQ configs)."
+        ),
+    )
+    p.add_argument(
+        "--no-event-gru",
+        action="store_true",
+        default=False,
+        help="Disable Event-GRU on Actor and PrivQCritic for 1-var ablations on any preset.",
     )
     p.add_argument(
         "--wire-version",
@@ -1611,6 +1641,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--xprof-start-gen", type=int, default=22)
     p.add_argument("--xprof-end-gen", type=int, default=24)
     args = p.parse_args()
+    args.privq_preset = str(args.privq_preset).strip()
+    if args.privq_preset and args.privq_preset not in _PRESET_CHOICES:
+        raise ValueError(
+            f"Unknown --privq-preset={args.privq_preset!r}; valid={sorted(_PRESET_CHOICES)}"
+        )
     if args.opt_mode == "clean_adamw":
         args.opt_mode = "adamw"
     elif args.opt_mode == "cautious_adamw":
@@ -2341,15 +2376,19 @@ def main() -> None:
             flush=True,
         )
 
+    privq_preset = args.privq_preset or args.preset
     actor_cfg = V72ModelConfig.from_preset(
         args.preset, is_priv_qcritic=False, wire_version=wire_version
     )
     privq_cfg = V72ModelConfig.from_preset(
-        args.preset,
+        privq_preset,
         is_priv_qcritic=True,
         enable_qboost_4seat=bool(args.qboost_4seat),
         wire_version=wire_version,
     )
+    if args.no_event_gru:
+        actor_cfg = dataclasses.replace(actor_cfg, enable_event_gru=False)
+        privq_cfg = dataclasses.replace(privq_cfg, enable_event_gru=False)
     rl_cfg = V72RlConfig(
         gens=args.gens,
         batch_per_cohort=args.batch_per_cohort,
@@ -2593,6 +2632,15 @@ def main() -> None:
         extra_flags.append("qboost4=1")
     if rl_cfg.s3_privq_replay:
         extra_flags.append("s3_privq_replay=1")
+    if privq_preset != args.preset:
+        extra_flags.append(f"privq_preset={privq_preset}")
+    if (not actor_cfg.enable_event_gru) or (not privq_cfg.enable_event_gru):
+        if actor_cfg.enable_event_gru == privq_cfg.enable_event_gru:
+            extra_flags.append(f"event_gru={int(actor_cfg.enable_event_gru)}")
+        else:
+            extra_flags.append(
+                f"event_gru={int(actor_cfg.enable_event_gru)}/{int(privq_cfg.enable_event_gru)}"
+            )
     extra_str = (" " + " ".join(extra_flags)) if extra_flags else ""
     print(
         f"[TPU] Detected {kcfg} -> backend={backend} opt={resolved_opt} "
@@ -3051,7 +3099,7 @@ def main() -> None:
                 q_ema_np,
                 _build_ckpt_metadata(
                     git_sha=git_sha,
-                    preset=args.preset,
+                    preset=privq_preset,
                     backend=backend,
                     is_ema=True,
                     ema_kind="privq_ema",
@@ -3087,7 +3135,7 @@ def main() -> None:
                 q_lat_np,
                 _build_ckpt_metadata(
                     git_sha=git_sha,
-                    preset=args.preset,
+                    preset=privq_preset,
                     backend=backend,
                     is_ema=False,
                     ema_kind="latest",
@@ -3183,9 +3231,10 @@ def main() -> None:
             "wire_version": str(wire_version),
             "max_events": str(int(actor_cfg.max_events)),
         }
+        privq_opt_meta = {**opt_meta, "arch": privq_preset}
         o_blobs = [
             ("actor_opt.safetensors", a_opt_np, opt_meta),
-            ("privq_opt.safetensors", q_opt_np, opt_meta),
+            ("privq_opt.safetensors", q_opt_np, privq_opt_meta),
         ]
         rng_raw = (
             jax.random.key_data(state.rng_key)
@@ -3221,6 +3270,8 @@ def main() -> None:
             "total_decisions": int(total_decs),
             "git_sha": git_sha,
             "arch": args.preset,
+            "privq_arch": privq_preset,
+            "no_event_gru": bool(args.no_event_gru),
             "backend": backend,
             "opt_mode": resolved_opt,
             "use_muon": use_muon,
@@ -3533,7 +3584,7 @@ def main() -> None:
                 )
                 eval_meta_q = _build_ckpt_metadata(
                     git_sha=git_sha,
-                    preset=args.preset,
+                    preset=privq_preset,
                     backend=backend,
                     is_ema=True,
                     ema_kind="privq_ema",

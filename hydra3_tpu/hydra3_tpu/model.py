@@ -31,6 +31,7 @@ from .config import (
     V72ModelConfig,
     attnres_source_slots,
     build_edge_type_39x39,
+    supports_vertical_vmem_backbone,
 )
 
 ParamsDict = dict[str, jax.Array]
@@ -762,13 +763,12 @@ def backbone_forward(
     stem_pre = _bf16(stem_sum)
     res_0 = _rmsnorm_bf16(stem_pre, params["stem.gamma"], eps)
 
-    # Optional Tier-2 6-layer vertical rollout mega-kernel hook (inference-only fast path)
+    # Optional Tier-2 4L/6L vertical rollout mega-kernel hook (inference-only fast path)
     rollout_mega = ops.get("rollout_mega_6l")
     if (
         rollout_mega is not None
-        and cfg.depth == 6
+        and supports_vertical_vmem_backbone(cfg)
         and cfg.rec_loops == 1
-        and cfg.enable_attn_res
         and cfg.enable_graph_bias
     ):
         return rollout_mega(params, cfg, res_0, edge_idx)
@@ -777,13 +777,12 @@ def backbone_forward(
     eff_d = cfg.eff_depth
     attnres_kernel = ops.get("attnres") or _block_attnres
 
-    # Wave-7 Rank 2 Vertical 2x3L Training Backbone (5.94x HBM cut, 0 XLU in Attn, FP32 VMEM d_res accum)
+    # Vertical 2x2L / 3x2L Training Backbone (5.94x HBM cut, 0 XLU in Attn, FP32 VMEM d_res accum)
     backbone_vert = ops.get("backbone_vert_train") or ops.get("backbone_vert_fn")
     if (
         backbone_vert is not None
-        and cfg.depth == 6
+        and supports_vertical_vmem_backbone(cfg)
         and cfg.rec_loops == 1
-        and cfg.enable_attn_res
         and cfg.enable_graph_bias
     ):
         return backbone_vert(params, cfg, res_0)
@@ -2695,9 +2694,8 @@ def forward_model(
         bool(ops.get("use_tiled_enc_sb"))
         and (stem_pack_3g is not None)
         and ((not needs_v73_stem) or _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"))
-        and cfg.depth == 6
+        and supports_vertical_vmem_backbone(cfg)
         and cfg.rec_loops == 1
-        and cfg.enable_attn_res
         and cfg.enable_graph_bias
         and (
             (rollout_mega is not None and hasattr(rollout_mega, "run_prestacked_sb"))

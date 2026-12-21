@@ -36,7 +36,11 @@ from hydra3_tpu.bnet_tpu import (
     sample_wait_targets_from_mask,
     save_bnet_v73_safetensors,
 )
-from hydra3_tpu.config import V72ModelConfig, detect_tpu_kernel_config
+from hydra3_tpu.config import (
+    V72ModelConfig,
+    detect_tpu_kernel_config,
+    supports_vertical_vmem_backbone,
+)
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
 from hydra3_tpu.model import ParamsDict, forward_model
 from hydra3_tpu.rl_loss import sample_gumbel_actions_dense_bk, unpack_b2_bits
@@ -440,12 +444,9 @@ def _make_actor_packer(actor_cfg: V72ModelConfig, kernel_ops: dict[str, Any]) ->
     can_pack = (
         mega is not None
         and hasattr(mega, "pack_weights")
-        and actor_cfg.depth == 6
+        and supports_vertical_vmem_backbone(actor_cfg)
         and actor_cfg.rec_loops == 1
-        and actor_cfg.enable_attn_res
         and actor_cfg.enable_graph_bias
-        and actor_cfg.heads % 2 == 0
-        and actor_cfg.width == actor_cfg.heads * 64
     )
     if not can_pack:
         return None

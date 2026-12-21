@@ -58,6 +58,7 @@ from .config import (
     V72ModelConfig,
     V72RlConfig,
     payoff_vector,
+    supports_vertical_vmem_backbone,
 )
 from .eval_tpu import (
     _EVENT_GRU_KEYS,
@@ -121,26 +122,30 @@ from .tpu_buffers import (
     tpu_tok_bf16_format,
 )
 
-# Exact 68 parameter keys owned by `StackedBackboneStage01Weights` (depth=6, Block-AttnRes)
-_BACKBONE_S01_KEYS: frozenset[str] = frozenset(
-    [
-        f"layers.{layer}.{field}"
-        for layer in range(6)
-        for field in (
-            "w_qgkv",
-            "w_o",
-            "w_gate_up",
-            "w_down",
-            "gamma_pre_attn",
-            "gamma_q",
-            "gamma_k",
-            "gamma_pre_ffn",
-            "b_graph",
-        )
-    ]
-    + [f"attnres.q.{sub}" for sub in range(13)]
-    + ["final_norm.gamma"]
-)
+
+def _backbone_s01_keys(cfg: V72ModelConfig) -> tuple[str, ...]:
+    """Return exact parameter keys owned by `StackedBackboneStage01Weights` for `cfg`."""
+    layer_fields: tuple[str, ...] = (
+        "w_qgkv",
+        "w_o",
+        "w_gate_up",
+        "w_down",
+        "gamma_pre_attn",
+        "gamma_q",
+        "gamma_k",
+        "gamma_pre_ffn",
+    )
+    if cfg.enable_graph_bias:
+        layer_fields = (*layer_fields, "b_graph")
+    keys = [f"layers.{layer}.{field}" for layer in range(cfg.depth) for field in layer_fields]
+    if cfg.enable_attn_res:
+        keys.extend(f"attnres.q.{sub}" for sub in range(2 * cfg.depth + 1))
+    keys.append("final_norm.gamma")
+    return tuple(keys)
+
+
+# Backwards-compatible alias for the depth=6 Block-AttnRes 68-key set
+_BACKBONE_S01_KEYS: frozenset[str] = frozenset(_backbone_s01_keys(V72ModelConfig()))
 
 
 class RolloutInferParams(NamedTuple):
@@ -3777,22 +3782,20 @@ class Hydra3TpuTrainer:
         n_grp_mb = steps_per_mb // K
         inv_ngrp = jnp.float32(1.0 / float(n_grp_mb))
 
-        # Pre-stacked 6-layer rollout weight packers (eliminates 192x/gen 26.1 MiB weight stacking!)
+        # Pre-stacked 4L/6L rollout weight packers (eliminates 192x/gen weight stacking!)
         mega = rkops.get("rollout_mega_6l")
         can_pack_a = (
             mega is not None
             and hasattr(mega, "pack_weights")
-            and actor_cfg.depth == 6
+            and supports_vertical_vmem_backbone(actor_cfg)
             and actor_cfg.rec_loops == 1
-            and actor_cfg.enable_attn_res
             and actor_cfg.enable_graph_bias
         )
         can_pack_q = (
             mega is not None
             and hasattr(mega, "pack_weights")
-            and privq_cfg.depth == 6
+            and supports_vertical_vmem_backbone(privq_cfg)
             and privq_cfg.rec_loops == 1
-            and privq_cfg.enable_attn_res
             and privq_cfg.enable_graph_bias
         )
         self._mega = mega
@@ -3829,9 +3832,8 @@ class Hydra3TpuTrainer:
                 bb_vert_op is not None
                 and hasattr(bb_vert_op, "stack_weights")
                 and hasattr(bb_vert_op, "unstack_dweights")
-                and cfg.depth == 6
+                and supports_vertical_vmem_backbone(cfg)
                 and cfg.rec_loops == 1
-                and cfg.enable_attn_res
                 and cfg.enable_graph_bias
             )
 
@@ -3839,6 +3841,8 @@ class Hydra3TpuTrainer:
         can_hoist_privq_bb = _can_hoist_bb(privq_cfg)
         self._can_hoist_actor_bb = can_hoist_actor_bb
         self._can_hoist_privq_bb = can_hoist_privq_bb
+        actor_bb_keys = frozenset(_backbone_s01_keys(actor_cfg))
+        privq_bb_keys = frozenset(_backbone_s01_keys(privq_cfg))
 
         use_compact_league = Bc >= 64
         eff_opp_p = self._league_eff_opp_frac if self._league_eff_opp_frac > 0.0 else 0.25
@@ -5481,7 +5485,7 @@ class Hydra3TpuTrainer:
             if can_hoist_actor_bb:
                 assert bb_vert_op is not None
                 sw_a = bb_vert_op.stack_weights(actor_params)
-                nbb_a = {k: v for k, v in actor_params.items() if k not in _BACKBONE_S01_KEYS}
+                nbb_a = {k: v for k, v in actor_params.items() if k not in actor_bb_keys}
 
                 def _scan_body_hoisted(g_acc, g_idx: jax.Array):
                     grp_t = _fetch_actor_grp(g_idx)
@@ -5500,7 +5504,10 @@ class Hydra3TpuTrainer:
                 (g_sw_acc, g_nbb_acc), aux_stack = lax.scan(
                     _scan_body_hoisted, g_init_h, grp_indices
                 )
-                g_acc_flat = {**g_nbb_acc, **bb_vert_op.unstack_dweights(g_sw_acc)}
+                g_bb_a = bb_vert_op.unstack_dweights(g_sw_acc)
+                if len(g_bb_a) != len(actor_bb_keys):
+                    g_bb_a = {k: g_bb_a[k] for k in actor_bb_keys}
+                g_acc_flat = {**g_nbb_acc, **g_bb_a}
             else:
 
                 def _scan_body_plain(g_acc, g_idx: jax.Array):
@@ -6206,9 +6213,7 @@ class Hydra3TpuTrainer:
                     if can_hoist_crit_eff:
                         assert bb_vert_op is not None
                         sw_q = bb_vert_op.stack_weights(privq_params)
-                        nbb_q = {
-                            k: v for k, v in privq_params.items() if k not in _BACKBONE_S01_KEYS
-                        }
+                        nbb_q = {k: v for k, v in privq_params.items() if k not in privq_bb_keys}
 
                         def _fori_body_hoisted(i: jax.Array, carry):
                             g_acc, rep_s, tv_s = carry
@@ -6256,7 +6261,10 @@ class Hydra3TpuTrainer:
                             _fori_body_hoisted,
                             (g_init_h, rep_aux_init, tv_aux_init),
                         )
-                        g_acc_flat = {**g_nbb_acc, **bb_vert_op.unstack_dweights(g_sw_acc)}
+                        g_bb_q = bb_vert_op.unstack_dweights(g_sw_acc)
+                        if len(g_bb_q) != len(privq_bb_keys):
+                            g_bb_q = {k: g_bb_q[k] for k in privq_bb_keys}
+                        g_acc_flat = {**g_nbb_acc, **g_bb_q}
                     else:
 
                         def _fori_body_plain(i: jax.Array, carry):
@@ -6305,9 +6313,7 @@ class Hydra3TpuTrainer:
                     if can_hoist_crit_eff:
                         assert bb_vert_op is not None
                         sw_q = bb_vert_op.stack_weights(privq_params)
-                        nbb_q = {
-                            k: v for k, v in privq_params.items() if k not in _BACKBONE_S01_KEYS
-                        }
+                        nbb_q = {k: v for k, v in privq_params.items() if k not in privq_bb_keys}
 
                         def _scan_body_hoisted(g_acc, idx_i: jax.Array):
                             batch_t = _maybe_s3_permute_batch(_fetch_replay_batch(idx_i), idx_i)
@@ -6333,7 +6339,10 @@ class Hydra3TpuTrainer:
                         (g_sw_acc, g_nbb_acc), aux_stack = lax.scan(
                             _scan_body_hoisted, g_init_h, jnp.arange(n_crit_mb, dtype=jnp.int32)
                         )
-                        g_acc_flat = {**g_nbb_acc, **bb_vert_op.unstack_dweights(g_sw_acc)}
+                        g_bb_q = bb_vert_op.unstack_dweights(g_sw_acc)
+                        if len(g_bb_q) != len(privq_bb_keys):
+                            g_bb_q = {k: g_bb_q[k] for k in privq_bb_keys}
+                        g_acc_flat = {**g_nbb_acc, **g_bb_q}
                     else:
 
                         def _scan_body_plain(g_acc, idx_i: jax.Array):

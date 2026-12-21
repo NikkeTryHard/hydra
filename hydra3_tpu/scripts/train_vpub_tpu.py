@@ -38,7 +38,9 @@ from hydra3_tpu.config import (
     WIRE_VERSION_V73,
     V72ModelConfig,
     detect_tpu_kernel_config,
+    infer_preset_from_ckpt,
     payoff_vector,
+    supports_vertical_vmem_backbone,
 )
 from hydra3_tpu.eval_tpu import eval_infer_params_to_dict, pack_eval_infer_params
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
@@ -521,20 +523,22 @@ def verify_policy_bit_identical(
 
 
 def resolve_arch_from_ckpt(ckpt_path: str | Path, requested: str = "auto") -> str:
-    """Detect or validate `21m` / `14m` preset from checkpoint `stem.w` width."""
+    """Detect or validate V72ModelConfig preset from checkpoint tensor keys and shapes."""
     with st_safe_open(str(ckpt_path), framework="numpy") as f:
-        stem_shape = tuple(int(d) for d in f.get_slice("stem.w").get_shape())
-    width = stem_shape[0]
-    detected = {512: "21m", 384: "14m"}.get(width)
+        ckpt_keys = list(f.keys())
+        ckpt_shapes = {k: tuple(int(d) for d in f.get_slice(k).get_shape()) for k in ckpt_keys}
+    detected = infer_preset_from_ckpt(ckpt_keys, ckpt_shapes)
     req = str(requested).strip().lower()
     if req == "auto":
         if detected is None:
-            raise ValueError(f"Unsupported stem.w width={width} in {ckpt_path}")
+            stem_shape = ckpt_shapes.get("stem.w")
+            raise ValueError(
+                f"Unsupported checkpoint architecture (stem.w={stem_shape}) in {ckpt_path}"
+            )
         return detected
     if detected is not None and detected != req:
         raise ValueError(
-            f"Checkpoint {ckpt_path} has stem.w width={width} ({detected}), "
-            f"conflicting with --arch={req!r}"
+            f"Checkpoint {ckpt_path} detected as {detected!r}, conflicting with --arch={req!r}"
         )
     return req
 
@@ -554,12 +558,9 @@ def _make_rollout_packer(cfg: V72ModelConfig, kernel_ops: dict[str, Any]) -> Any
     can_pack = (
         mega is not None
         and hasattr(mega, "pack_weights")
-        and cfg.depth == 6
+        and supports_vertical_vmem_backbone(cfg)
         and cfg.rec_loops == 1
-        and cfg.enable_attn_res
         and cfg.enable_graph_bias
-        and cfg.heads % 2 == 0
-        and cfg.width == cfg.heads * 64
     )
     if not can_pack:
         return None
@@ -1563,7 +1564,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--out-dir", default="", help="Optional logs/metrics dir (default: out-ckpt parent)."
     )
-    ap.add_argument("--arch", default="auto", choices=("21m", "14m", "auto"))
+    ap.add_argument(
+        "--arch",
+        default="auto",
+        choices=(
+            "21m",
+            "14m",
+            "14m_rec",
+            "18m",
+            "27m",
+            "54m",
+            "fast12m",
+            "5m",
+            "5m_clean",
+            "6m",
+            "4m",
+            "4m_nogru",
+            "auto",
+        ),
+    )
     ap.add_argument(
         "--wire-version",
         type=int,
