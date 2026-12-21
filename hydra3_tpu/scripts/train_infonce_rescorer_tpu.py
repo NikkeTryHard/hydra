@@ -877,7 +877,7 @@ class _BeliefRolloutRunner:
             cand_feat_d,
             explore=explore,
         )
-        ch_full = np.asarray(jax.device_get(ch_h_d), dtype=np.int32)
+        ch_full = np.array(jax.device_get(ch_h_d), dtype=np.int32, copy=True)
         b1_full = np.asarray(jax.device_get(b1_d), dtype=np.float32)
         b2_full = np.asarray(jax.device_get(b2_d), dtype=np.float32)
         for o_idx in range(3):

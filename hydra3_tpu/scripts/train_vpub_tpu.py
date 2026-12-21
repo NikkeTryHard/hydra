@@ -1055,7 +1055,7 @@ class _DiverseTableRunner:
             cf_d,
             explore=explore,
         )
-        ch_full = np.asarray(jax.device_get(ch_h_d), dtype=np.int32)
+        ch_full = np.array(jax.device_get(ch_h_d), dtype=np.int32, copy=True)
         for o_idx in range(3):
             mask_o = bucket_id == (o_idx + 1)
             if bool(np.any(mask_o)):
