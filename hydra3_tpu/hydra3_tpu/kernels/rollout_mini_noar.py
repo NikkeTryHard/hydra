@@ -11,7 +11,7 @@ zero-AttnRes vertical Pallas VMEM fast path:
   `n_stages = cfg.depth // 2` 2-layer stages.
 - Plain pre-norm residual math (100% parity with XLA `model.py` when `enable_attn_res=False`):
   `h = h + attn(rmsnorm(h, g_pa))`, `h = h + ffn(rmsnorm(h, g_pf))`, and on the last stage
-  `out = rmsnorm(h, final_norm.gamma)`, using single-EUP TPU v6e `vtanh` sigmoid/SiLU.
+  `out = rmsnorm(h, final_norm.gamma)`.
 - Zero AttnRes overhead: no `q_ar` weights, no `r0/r4/r8` HBM history stack, no `xin_t`/`logits_cache`/
   `rstd_cache` VMEM scratch, and only ONE `[W, m_c]` BF16 residual tensor passed per cohort between
   adjacent multi-stage kernels.
@@ -75,16 +75,6 @@ def _sum8(v64: jax.Array) -> jax.Array:
     return ((v64[0:8] + v64[8:16]) + (v64[16:24] + v64[24:32])) + (
         (v64[32:40] + v64[40:48]) + (v64[48:56] + v64[56:64])
     )
-
-
-def _fast_sigmoid(x: jax.Array) -> jax.Array:
-    """Single-EUP-op TPU v6e hardware `vtanh` sigmoid (`<= 1e-7` err, eliminates `exp + rcp`)."""
-    return jnp.float32(0.5) * jnp.tanh(jnp.float32(0.5) * x) + jnp.float32(0.5)
-
-
-def _fast_silu(x: jax.Array) -> jax.Array:
-    """Single-EUP-op TPU v6e hardware `vtanh` SiLU (`x * _fast_sigmoid(x)`)."""
-    return x * _fast_sigmoid(x)
 
 
 class StackedMiniNoArRolloutWeights(NamedTuple):
@@ -297,14 +287,13 @@ def _rmsnorm_fwd_cohort(
 
 
 def _swiglu_cohort(big_t_buf, act_t_buf, *, F: int, sb_c: int) -> None:
-    """VREG-safe (64, 128) Python-unrolled `vtanh` SwiGLU directly on `[2F, m_c] -> [F, m_c]`."""
+    """VREG-safe (64, 128) Python-unrolled exact SwiGLU directly on `[2F, m_c] -> [F, m_c]`."""
     for sb in range(sb_c):
         s0 = sb * 128
         for f0 in range(0, F, 64):
             g_v = big_t_buf[f0 : f0 + 64, s0 : s0 + 128].astype(jnp.float32)
-            silu_g = _fast_silu(g_v)
             u_v = big_t_buf[F + f0 : F + f0 + 64, s0 : s0 + 128].astype(jnp.float32)
-            act_t_buf[f0 : f0 + 64, s0 : s0 + 128] = (silu_g * u_v).astype(jnp.bfloat16)
+            act_t_buf[f0 : f0 + 64, s0 : s0 + 128] = (jax.nn.silu(g_v) * u_v).astype(jnp.bfloat16)
 
 
 def _attn_qkv_prep_all(
@@ -416,7 +405,7 @@ def _attn_pv_all(c: _NoArRolloutCohort, *, n_slots: int) -> None:
 
 
 def _attn_gate_all(c: _NoArRolloutCohort, *, W: int, n_pairs: int, n_pairs_sb: int) -> None:
-    """VPU: all `n_pairs` output `vtanh` sigmoid gates `s_buf * sigmoid(G) -> ag_t`."""
+    """VPU: all `n_pairs` output sigmoid gates `s_buf * sigmoid(G) -> ag_t`."""
     for p in range(n_pairs):
         c0 = p * 128
         sb_base = p * n_pairs_sb
@@ -427,12 +416,12 @@ def _attn_gate_all(c: _NoArRolloutCohort, *, W: int, n_pairs: int, n_pairs_sb: i
                 s_abs = s0 + sb_off
                 o0 = c.s_buf[idx, sb_off : sb_off + 64, sb_off : sb_off + 128]
                 g0 = c.big_t[W + c0 : W + c0 + 64, s_abs : s_abs + 128].astype(jnp.float32)
-                c.ag_t[c0 : c0 + 64, s_abs : s_abs + 128] = (o0 * _fast_sigmoid(g0)).astype(
+                c.ag_t[c0 : c0 + 64, s_abs : s_abs + 128] = (o0 * jax.nn.sigmoid(g0)).astype(
                     jnp.bfloat16
                 )
                 o1 = c.s_buf[idx, sb_off + 64 : sb_off + 128, sb_off : sb_off + 128]
                 g1 = c.big_t[W + c0 + 64 : W + c0 + 128, s_abs : s_abs + 128].astype(jnp.float32)
-                c.ag_t[c0 + 64 : c0 + 128, s_abs : s_abs + 128] = (o1 * _fast_sigmoid(g1)).astype(
+                c.ag_t[c0 + 64 : c0 + 128, s_abs : s_abs + 128] = (o1 * jax.nn.sigmoid(g1)).astype(
                     jnp.bfloat16
                 )
 

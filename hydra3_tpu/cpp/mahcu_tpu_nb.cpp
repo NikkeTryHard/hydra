@@ -477,8 +477,19 @@ nb::ndarray<nb::numpy, std::int32_t> select_tv_capture_py(
         hm_arr = nb::cast<nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu>>(hero_mask_obj);
         hm_ptr = require_u8_mask(hm_arr, pool.batch_per_cohort(), "hero_mask");
     }
-    const std::vector<std::int32_t> sel =
-        pool.select_tv_capture(cohort, c_tv, p_calib, crn_group, total_lanes, step_seed, hm_ptr);
+    std::vector<std::int32_t> sel;
+    {
+        nb::gil_scoped_release release;
+        sel = pool.select_tv_capture(
+            cohort,
+            c_tv,
+            p_calib,
+            crn_group,
+            total_lanes,
+            step_seed,
+            hm_ptr
+        );
+    }
     const std::size_t n = sel.size();
     return copy_ptr_nd(sel.data(), n, {n});
 }
@@ -2622,9 +2633,14 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 mahcu::AgariCertRuleParams cr{};
                 cr.west_round_enabled = west_round_enabled;
                 cr.round_limit = round_limit;
-                return grp_eval_to_dict(
-                    self.eval_mlp_only(sc.data(), iw.data(), grand_kyoku, honba, kyotaku, pf, cr)
-                );
+                const auto* sc_ptr = sc.data();
+                const auto* iw_ptr = iw.data();
+                GrpEvalResult res{};
+                {
+                    nb::gil_scoped_release release;
+                    res = self.eval_mlp_only(sc_ptr, iw_ptr, grand_kyoku, honba, kyotaku, pf, cr);
+                }
+                return grp_eval_to_dict(res);
             },
             nb::arg("scores_pts"),
             nb::arg("init_wind"),
@@ -2659,17 +2675,24 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 cr.tobi_enabled = tobi_enabled;
                 cr.round_limit = round_limit;
                 cr.target_score = target_score;
-                return grp_eval_to_dict(self.eval_post_kyoku(
-                    sc.data(),
-                    iw.data(),
-                    dealer,
-                    round_num,
-                    dealer_continues,
-                    next_honba,
-                    next_kyotaku,
-                    pf,
-                    cr
-                ));
+                const auto* sc_ptr = sc.data();
+                const auto* iw_ptr = iw.data();
+                GrpEvalResult res{};
+                {
+                    nb::gil_scoped_release release;
+                    res = self.eval_post_kyoku(
+                        sc_ptr,
+                        iw_ptr,
+                        dealer,
+                        round_num,
+                        dealer_continues,
+                        next_honba,
+                        next_kyotaku,
+                        pf,
+                        cr
+                    );
+                }
+                return grp_eval_to_dict(res);
             },
             nb::arg("scores_pts"),
             nb::arg("init_wind"),
@@ -2706,7 +2729,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         cr.round_limit = rl;
                     }
                 }
-                return grp_eval_to_dict(self.eval_state(st, pf, cr));
+                GrpEvalResult res{};
+                {
+                    nb::gil_scoped_release release;
+                    res = self.eval_state(st, pf, cr);
+                }
+                return grp_eval_to_dict(res);
             },
             nb::arg("state_bytes"),
             nb::arg("payoff") = nb::none(),

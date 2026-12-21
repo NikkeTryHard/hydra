@@ -161,6 +161,24 @@ inline int try_single_legal_bypass(const mahcu::State& st) noexcept {
     return only_act;
 }
 
+// Single-pass legal-mask scan returning `try_single_legal_bypass(st)` plus `has_any` so Epsilon
+// trivial bypass (`!has_any || mask[kActionDummy] != 0`) avoids rescanning all 88 mask bytes.
+inline int scan_legal_bypass(const mahcu::State& st, bool& has_any) noexcept {
+    const bool has_riichi = (st.legal_action_mask[mahcu::kActionRiichi] != 0U);
+    int only_act = -1;
+    int cnt = 0;
+    for (int a = 0; a < mahcu::kMaxActions; ++a) {
+        if (st.legal_action_mask[a] != 0U) {
+            only_act = a;
+            if (++cnt >= 2) {
+                break;
+            }
+        }
+    }
+    has_any = (cnt > 0);
+    return (!has_riichi && cnt == 1) ? only_act : -1;
+}
+
 inline int first_legal_fallback(const mahcu::State& st) noexcept {
     for (int a = 0; a < mahcu::kMaxActions; ++a) {
         if (st.legal_action_mask[a] != 0U) {
@@ -899,6 +917,11 @@ struct alignas(64) WorkerSh3CacheTag {
     int last_job = -1;
 };
 
+struct MortalSh3D1Owner {
+    int job_idx = 0;
+    int cand_idx = 0;
+};
+
 struct MortalEncodeTarget {
     const int* lanes = nullptr;
     const int* dst_slots = nullptr;
@@ -1236,361 +1259,429 @@ struct Eps2DPack {
     }
 };
 
+// Pre-bound per-item 2D packer state so Main + Straggler 2D packs and parallel padded-tail
+// zeroing fuse into a single ExtWorkPool dispatch with zero redundant zero-row transposes.
+struct Eps2DPackJob {
+    bool valid = false;
+    bool sparse_tail = false;
+    Eps2DLayout L{};
+    int n_valid = 0;
+    std::int32_t* i32_ptr = nullptr;
+    float* f32_ptr = nullptr;
+    std::int16_t* i16_ptr = nullptr;
+    const std::int32_t* rc_src = nullptr;
+    const float* rs_src = nullptr;
+    const std::int32_t* sc_src = nullptr;
+    const float* ss_src = nullptr;
+    const std::int32_t* tc_src = nullptr;
+    const std::int32_t* ec_src = nullptr;
+    const float* es_src = nullptr;
+    const std::int16_t* ra_src = nullptr;
+    const std::int32_t* tcat_src = nullptr;
+    const float* tscl_src = nullptr;
+    const std::int32_t* tcod_src = nullptr;
+    const float* dex_src = nullptr;
+    const std::int32_t* acol_src = nullptr;
+    const float* aex_src = nullptr;
+    const float* prio_src = nullptr;
+    const std::int32_t* n_events_src = nullptr;
+    const std::int32_t* n_trans_src = nullptr;
+    const std::int32_t* n_actions_src = nullptr;
+
+    [[nodiscard]] int total_items() const noexcept {
+        return valid ? (L.n_tiles + L.n_super + L.n_sp4) : 0;
+    }
+
+    bool prepare(
+        const EpsilonBatchBuffers& eb,
+        int b_pad_in,
+        int n_valid_in,
+        Eps2DPack& out,
+        bool use_sparse_tail = false
+    ) {
+        if (!eb.rel_attr_only || b_pad_in <= 0 || eb.max_ev < 0 || eb.max_ev > 128 ||
+            eb.max_tr <= 0 || eb.max_tr > 128 || eb.max_act <= 0 || eb.max_act > 63) {
+            out.valid = false;
+            valid = false;
+            return false;
+        }
+        L = compute_eps_2d_layout(b_pad_in, eb.max_ev, eb.max_tr, eb.max_act);
+        out.ensure(L);
+        out.valid = true;
+        valid = true;
+        sparse_tail = use_sparse_tail;
+        n_valid = std::clamp((n_valid_in < 0) ? L.bsz : n_valid_in, 0, L.bsz);
+
+        i32_ptr = out.i32_2d.ptr;
+        f32_ptr = out.f32_2d.ptr;
+        i16_ptr = out.i16_2d.ptr;
+
+        rc_src = eb.round_cat.data();
+        rs_src = eb.round_scalar.data();
+        sc_src = eb.seat_cat.data();
+        ss_src = eb.seat_scalar.data();
+        tc_src = eb.tile_cat.data();
+        ec_src = eb.event_cat.data();
+        es_src = eb.event_scalar.data();
+        ra_src = eb.rel_attr.data();
+        tcat_src = eb.trans_cat.data();
+        tscl_src = eb.trans_scalar.data();
+        tcod_src = eb.trans_code.data();
+        dex_src = eb.discard_exact.data();
+        acol_src = eb.action_col.data();
+        aex_src = eb.action_exact.data();
+        prio_src = eb.prior.data();
+        n_events_src = eb.n_events.data();
+        n_trans_src = eb.n_trans.data();
+        n_actions_src = eb.n_actions.data();
+
+        // 6. Meta block [n_meta_rows, 256]: tiny (< 1 us), populate inline using valid prefix only.
+        std::int32_t* const meta_base = i32_ptr + static_cast<std::size_t>(L.meta_r0) * 256U;
+        std::memset(
+            meta_base,
+            0,
+            static_cast<std::size_t>(L.n_meta_rows) * 256U * sizeof(std::int32_t)
+        );
+        if (n_valid > 0) {
+            std::memcpy(
+                meta_base,
+                n_events_src,
+                static_cast<std::size_t>(n_valid) * sizeof(std::int32_t)
+            );
+            std::memcpy(
+                meta_base + static_cast<std::size_t>(L.n_b256) * 256U,
+                n_actions_src,
+                static_cast<std::size_t>(n_valid) * sizeof(std::int32_t)
+            );
+        }
+        return true;
+    }
+
+    void run_item(int idx) const noexcept {
+        const int max_ev = L.max_ev;
+        const int max_tr = L.max_tr;
+        const int max_act = L.max_act;
+        const int s_len = L.s_len;
+        const int bg = L.bg;
+        const int n_tiles = L.n_tiles;
+        const int n_t_256 = L.n_t_256;
+        const int e_slot = L.e_slot;
+        const int n_e_256 = L.n_e_256;
+        const int g_per_e256 = 2 * L.e_per_blk;
+        const int n_scl_rows = L.n_scl_rows;
+        const int n_ra_256 = L.n_ra_256;
+        const int s_chunks = L.s_chunks;
+        const int t_slot = L.t_slot;
+        const int g_pack = L.g_pack;
+        const int n_super = L.n_super;
+
+        if (idx < n_tiles) {
+            const int tile = idx;
+            const int g0 = tile * bg;
+
+            // 1. gp_cat [n_tiles, 24, 256]
+            std::int32_t* const gp =
+                i32_ptr + static_cast<std::size_t>(L.gp_cat_r0 + tile * 24) * 256U;
+            std::memset(gp, 0, 24U * 256U * sizeof(std::int32_t));
+            for (int gi = 0; gi < bg; ++gi) {
+                const int g = g0 + gi;
+                if (g >= n_valid) {
+                    break;
+                }
+                const std::int32_t* const rrow =
+                    rc_src + static_cast<std::size_t>(g) * static_cast<std::size_t>(kEpsRoundCatW);
+                for (int c = 0; c < kEpsRoundCatW; ++c) {
+                    gp[static_cast<std::size_t>(c) * 256U + static_cast<std::size_t>(gi)] = rrow[c];
+                }
+                const std::int32_t* const sbase = sc_src +
+                    static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kEpsSeatCatW);
+                const int scol0 = 144 + gi * 4;
+                for (int seat = 0; seat < 4; ++seat) {
+                    const std::int32_t* const srow = sbase +
+                        static_cast<std::size_t>(seat) * static_cast<std::size_t>(kEpsSeatCatW);
+                    const auto col = static_cast<std::size_t>(scol0 + seat);
+                    for (int c = 0; c < kEpsSeatCatW; ++c) {
+                        gp[static_cast<std::size_t>(c) * 256U + col] = srow[c];
+                    }
+                }
+            }
+
+            // 2. t_cat [n_tiles, n_t_256, 24, 256]
+            for (int tb = 0; tb < n_t_256; ++tb) {
+                std::int32_t* const tv = i32_ptr +
+                    static_cast<std::size_t>(L.t_cat_r0 + (tile * n_t_256 + tb) * 24) * 256U;
+                std::memset(tv, 0, 24U * 256U * sizeof(std::int32_t));
+                for (int half = 0; half < 2; ++half) {
+                    for (int pg = 0; pg < 2; ++pg) {
+                        const int g = g0 + tb * 4 + half * 2 + pg;
+                        if (g >= n_valid) {
+                            continue;
+                        }
+                        const std::int32_t* const tbase = tc_src +
+                            static_cast<std::size_t>(g) * 34U *
+                                static_cast<std::size_t>(kEpsTileCatW);
+                        const int col0 = half * 128 + pg * 34;
+                        for (int ti = 0; ti < 34; ++ti) {
+                            const std::int32_t* const trow = tbase +
+                                static_cast<std::size_t>(ti) *
+                                    static_cast<std::size_t>(kEpsTileCatW);
+                            const auto col = static_cast<std::size_t>(col0 + ti);
+                            for (int c = 0; c < kEpsTileCatW; ++c) {
+                                tv[static_cast<std::size_t>(c) * 256U + col] = trow[c];
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. e_cat [n_tiles, n_e_256, 16, 256]
+            if (max_ev > 0) {
+                for (int eb_i = 0; eb_i < n_e_256; ++eb_i) {
+                    std::int32_t* const ev_dst = i32_ptr +
+                        static_cast<std::size_t>(L.e_cat_r0 + (tile * n_e_256 + eb_i) * 16) * 256U;
+                    std::memset(ev_dst, 0, 16U * 256U * sizeof(std::int32_t));
+                    for (int jg = 0; jg < g_per_e256; ++jg) {
+                        const int g = g0 + eb_i * g_per_e256 + jg;
+                        if (g >= n_valid) {
+                            break;
+                        }
+                        const int ev_lim =
+                            sparse_tail ? std::clamp(n_events_src[g], 0, max_ev) : max_ev;
+                        const std::int32_t* const ebase = ec_src +
+                            static_cast<std::size_t>(g) * static_cast<std::size_t>(max_ev) *
+                                static_cast<std::size_t>(kEpsEventCatW);
+                        const int col0 = jg * e_slot;
+                        for (int e = 0; e < ev_lim; ++e) {
+                            const std::int32_t* const erow = ebase +
+                                static_cast<std::size_t>(e) *
+                                    static_cast<std::size_t>(kEpsEventCatW);
+                            const auto col = static_cast<std::size_t>(col0 + e);
+                            for (int c = 0; c < kEpsEventCatW; ++c) {
+                                ev_dst[static_cast<std::size_t>(c) * 256U + col] = erow[c];
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. scl_st [n_tiles, n_scl_rows, 256]
+            float* const scl =
+                f32_ptr + static_cast<std::size_t>(L.scl_st_r0 + tile * n_scl_rows) * 256U;
+            std::memset(scl, 0, static_cast<std::size_t>(n_scl_rows) * 256U * sizeof(float));
+            for (int gi = 0; gi < bg; ++gi) {
+                const int g = g0 + gi;
+                if (g >= n_valid) {
+                    break;
+                }
+                scl[static_cast<std::size_t>(gi)] = rs_src[g];
+                const float* const ss_g = ss_src +
+                    static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kEpsSeatScalarW);
+                const int scol0 = 144 + gi * 4;
+                for (int seat = 0; seat < 4; ++seat) {
+                    const auto col = static_cast<std::size_t>(scol0 + seat);
+                    scl[256U + col] = ss_g[seat * 2];
+                    scl[512U + col] = ss_g[seat * 2 + 1];
+                }
+            }
+            if (max_ev > 0) {
+                for (int eb_i = 0; eb_i < n_e_256; ++eb_i) {
+                    float* const row_dst = scl + static_cast<std::size_t>(8 + eb_i) * 256U;
+                    for (int jg = 0; jg < g_per_e256; ++jg) {
+                        const int g = g0 + eb_i * g_per_e256 + jg;
+                        if (g >= n_valid) {
+                            break;
+                        }
+                        const int ev_lim =
+                            sparse_tail ? std::clamp(n_events_src[g], 0, max_ev) : max_ev;
+                        if (ev_lim > 0) {
+                            std::memcpy(
+                                row_dst + static_cast<std::size_t>(jg * e_slot),
+                                es_src +
+                                    static_cast<std::size_t>(g) * static_cast<std::size_t>(max_ev),
+                                static_cast<std::size_t>(ev_lim) * sizeof(float)
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 10. ra_i16 [n_tiles, n_ra_256, 16, 256]
+            for (int rb = 0; rb < n_ra_256; ++rb) {
+                std::int16_t* const rv = i16_ptr +
+                    static_cast<std::size_t>(L.ra_i16_r0 + (tile * n_ra_256 + rb) * 16) * 256U;
+                std::memset(rv, 0, 16U * 256U * sizeof(std::int16_t));
+                if (s_chunks == 1) {
+                    for (int half = 0; half < 2; ++half) {
+                        const int g = g0 + rb * 2 + half;
+                        if (g >= n_valid) {
+                            break;
+                        }
+                        const int s_lim = sparse_tail
+                            ? std::min(kEpsFixed + std::clamp(n_events_src[g], 0, max_ev), s_len)
+                            : s_len;
+                        const std::int16_t* const rbase = ra_src +
+                            static_cast<std::size_t>(g) * static_cast<std::size_t>(s_len) *
+                                static_cast<std::size_t>(kEpsRelAttrW);
+                        const int col0 = half * 128;
+                        for (int s = 0; s < s_lim; ++s) {
+                            const std::int16_t* const srow = rbase +
+                                static_cast<std::size_t>(s) *
+                                    static_cast<std::size_t>(kEpsRelAttrW);
+                            const auto col = static_cast<std::size_t>(col0 + s);
+                            for (int c = 0; c < kEpsRelAttrW; ++c) {
+                                rv[static_cast<std::size_t>(c) * 256U + col] = srow[c];
+                            }
+                        }
+                    }
+                } else {
+                    const int g = g0 + rb;
+                    if (g < n_valid) {
+                        const int s_lim = sparse_tail
+                            ? std::min(kEpsFixed + std::clamp(n_events_src[g], 0, max_ev), s_len)
+                            : s_len;
+                        const std::int16_t* const rbase = ra_src +
+                            static_cast<std::size_t>(g) * static_cast<std::size_t>(s_len) *
+                                static_cast<std::size_t>(kEpsRelAttrW);
+                        for (int s = 0; s < s_lim; ++s) {
+                            const std::int16_t* const srow = rbase +
+                                static_cast<std::size_t>(s) *
+                                    static_cast<std::size_t>(kEpsRelAttrW);
+                            const auto col = static_cast<std::size_t>(s);
+                            for (int c = 0; c < kEpsRelAttrW; ++c) {
+                                rv[static_cast<std::size_t>(c) * 256U + col] = srow[c];
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (idx < n_tiles + n_super) {
+            const int sup = idx - n_tiles;
+            const int g0 = sup * g_pack;
+
+            // 4a. tc_st [n_super, 40, 256]
+            std::int32_t* const tc_v =
+                i32_ptr + static_cast<std::size_t>(L.tc_st_r0 + sup * 40) * 256U;
+            std::memset(tc_v, 0, 40U * 256U * sizeof(std::int32_t));
+            // 4b. cand_cat_st [n_super, 24, 256]
+            std::int32_t* const cc_v =
+                i32_ptr + static_cast<std::size_t>(L.cand_cat_st_r0 + sup * 24) * 256U;
+            std::memset(cc_v, 0, 24U * 256U * sizeof(std::int32_t));
+            // 8. cand_cont_st [n_super, 16, 256]
+            float* const cf_v =
+                f32_ptr + static_cast<std::size_t>(L.cand_cont_st_r0 + sup * 16) * 256U;
+            std::memset(cf_v, 0, 16U * 256U * sizeof(float));
+
+            for (int jg = 0; jg < g_pack; ++jg) {
+                const int g = g0 + jg;
+                if (g >= n_valid) {
+                    break;
+                }
+                const int tr_lim = sparse_tail ? std::clamp(n_trans_src[g], 0, max_tr) : max_tr;
+                const int col0 = jg * t_slot;
+                const std::int32_t* const cod_g = tcod_src +
+                    static_cast<std::size_t>(g) * static_cast<std::size_t>(max_tr) *
+                        static_cast<std::size_t>(kEpsFixed);
+                const std::int32_t* const cat_g = tcat_src +
+                    static_cast<std::size_t>(g) * static_cast<std::size_t>(max_tr) *
+                        static_cast<std::size_t>(kEpsTransCatW);
+                const float* const scl_g = tscl_src +
+                    static_cast<std::size_t>(g) * static_cast<std::size_t>(max_tr) *
+                        static_cast<std::size_t>(kEpsTransScalarW);
+                const float* const dex_g = dex_src +
+                    static_cast<std::size_t>(g) * static_cast<std::size_t>(max_tr) *
+                        static_cast<std::size_t>(kEpsDiscardExactW);
+                for (int t = 0; t < tr_lim; ++t) {
+                    const auto col = static_cast<std::size_t>(col0 + t);
+                    const std::int32_t* const cod_row =
+                        cod_g + static_cast<std::size_t>(t) * static_cast<std::size_t>(kEpsFixed);
+                    for (int c = 0; c < kEpsFixed; ++c) {
+                        tc_v[static_cast<std::size_t>(c) * 256U + col] = cod_row[c];
+                    }
+                    const std::int32_t* const cat_row = cat_g +
+                        static_cast<std::size_t>(t) * static_cast<std::size_t>(kEpsTransCatW);
+                    for (int c = 0; c < kEpsTransCatW; ++c) {
+                        cc_v[static_cast<std::size_t>(c) * 256U + col] = cat_row[c];
+                    }
+                    const float* const scl_row = scl_g +
+                        static_cast<std::size_t>(t) * static_cast<std::size_t>(kEpsTransScalarW);
+                    for (int c = 0; c < kEpsTransScalarW; ++c) {
+                        cf_v[static_cast<std::size_t>(2 + c) * 256U + col] = scl_row[c];
+                    }
+                    const float* const dex_row = dex_g +
+                        static_cast<std::size_t>(t) * static_cast<std::size_t>(kEpsDiscardExactW);
+                    for (int c = 0; c < kEpsDiscardExactW; ++c) {
+                        cf_v[static_cast<std::size_t>(8 + c) * 256U + col] = dex_row[c];
+                    }
+                }
+            }
+        } else {
+            const int sp4 = idx - n_tiles - n_super;
+            const int g0 = sp4 * 4;
+
+            // 5. ac_4g [n_sp4, 8, 256]
+            std::int32_t* const ac_v =
+                i32_ptr + static_cast<std::size_t>(L.ac_4g_r0 + sp4 * 8) * 256U;
+            std::memset(ac_v, 0, 8U * 256U * sizeof(std::int32_t));
+            // 9. ae_4g [n_sp4, 16, 256]
+            float* const ae_v = f32_ptr + static_cast<std::size_t>(L.ae_4g_r0 + sp4 * 16) * 256U;
+            std::memset(ae_v, 0, 16U * 256U * sizeof(float));
+
+            for (int jg = 0; jg < 4; ++jg) {
+                const int g = g0 + jg;
+                if (g >= n_valid) {
+                    break;
+                }
+                const int act_lim =
+                    sparse_tail ? std::clamp(n_actions_src[g], 0, max_act) : max_act;
+                const int col0 = jg * 64;
+                const std::int32_t* const ac_g = acol_src +
+                    static_cast<std::size_t>(g) * static_cast<std::size_t>(max_act) *
+                        static_cast<std::size_t>(kEpsActionColW);
+                const float* const ae_g = aex_src +
+                    static_cast<std::size_t>(g) * static_cast<std::size_t>(max_act) *
+                        static_cast<std::size_t>(kEpsActionExactW);
+                for (int a = 0; a < act_lim; ++a) {
+                    const auto col = static_cast<std::size_t>(col0 + a);
+                    const std::int32_t* const ac_row = ac_g +
+                        static_cast<std::size_t>(a) * static_cast<std::size_t>(kEpsActionColW);
+                    for (int c = 0; c < kEpsActionColW; ++c) {
+                        ac_v[static_cast<std::size_t>(c) * 256U + col] = ac_row[c];
+                    }
+                    const float* const ae_row = ae_g +
+                        static_cast<std::size_t>(a) * static_cast<std::size_t>(kEpsActionExactW);
+                    for (int c = 0; c < kEpsActionExactW; ++c) {
+                        ae_v[static_cast<std::size_t>(c) * 256U + col] = ae_row[c];
+                    }
+                }
+                if (act_lim > 0) {
+                    std::memcpy(
+                        ae_v + 10U * 256U + static_cast<std::size_t>(col0),
+                        prio_src + static_cast<std::size_t>(g) * static_cast<std::size_t>(max_act),
+                        static_cast<std::size_t>(act_lim) * sizeof(float)
+                    );
+                }
+            }
+        }
+    }
+};
+
 // Multi-threaded 100% bit-exact C++ implementation of `pack_eps_dict_to_2d` (`epsilon_vmem.py`).
 template <typename ParallelExec>
 inline void pack_epsilon_2d_with_executor(
     const EpsilonBatchBuffers& eb,
     int b_pad_in,
     Eps2DPack& out,
-    ParallelExec&& exec_fn
+    ParallelExec&& exec_fn,
+    int n_valid_in = -1,
+    bool sparse_tail = false
 ) {
-    if (!eb.rel_attr_only || b_pad_in <= 0 || eb.max_ev < 0 || eb.max_ev > 128 || eb.max_tr <= 0 ||
-        eb.max_tr > 128 || eb.max_act <= 0 || eb.max_act > 63) {
-        out.valid = false;
+    Eps2DPackJob job{};
+    if (!job.prepare(eb, b_pad_in, n_valid_in, out, sparse_tail)) {
         return;
     }
-    const Eps2DLayout L = compute_eps_2d_layout(b_pad_in, eb.max_ev, eb.max_tr, eb.max_act);
-    out.ensure(L);
-    out.valid = true;
-
-    std::int32_t* const i32_ptr = out.i32_2d.ptr;
-    float* const f32_ptr = out.f32_2d.ptr;
-    std::int16_t* const i16_ptr = out.i16_2d.ptr;
-
-    const std::int32_t* const rc_src = eb.round_cat.data();
-    const float* const rs_src = eb.round_scalar.data();
-    const std::int32_t* const sc_src = eb.seat_cat.data();
-    const float* const ss_src = eb.seat_scalar.data();
-    const std::int32_t* const tc_src = eb.tile_cat.data();
-    const std::int32_t* const ec_src = eb.event_cat.data();
-    const float* const es_src = eb.event_scalar.data();
-    const std::int16_t* const ra_src = eb.rel_attr.data();
-    const std::int32_t* const tcat_src = eb.trans_cat.data();
-    const float* const tscl_src = eb.trans_scalar.data();
-    const std::int32_t* const tcod_src = eb.trans_code.data();
-    const float* const dex_src = eb.discard_exact.data();
-    const std::int32_t* const acol_src = eb.action_col.data();
-    const float* const aex_src = eb.action_exact.data();
-    const float* const prio_src = eb.prior.data();
-
-    const int bsz = L.bsz;
-    const int max_ev = L.max_ev;
-    const int max_tr = L.max_tr;
-    const int max_act = L.max_act;
-    const int s_len = L.s_len;
-    const int bg = L.bg;
-    const int n_tiles = L.n_tiles;
-    const int n_t_256 = L.n_t_256;
-    const int e_slot = L.e_slot;
-    const int n_e_256 = L.n_e_256;
-    const int g_per_e256 = 2 * L.e_per_blk;
-    const int n_scl_rows = L.n_scl_rows;
-    const int n_ra_256 = L.n_ra_256;
-    const int s_chunks = L.s_chunks;
-    const int t_slot = L.t_slot;
-    const int g_pack = L.g_pack;
-    const int n_super = L.n_super;
-    const int n_sp4 = L.n_sp4;
-
-    // 6. Meta block [n_meta_rows, 256]: tiny (< 1 us), populate inline.
-    std::int32_t* const meta_base = i32_ptr + static_cast<std::size_t>(L.meta_r0) * 256U;
-    std::memset(
-        meta_base,
-        0,
-        static_cast<std::size_t>(L.n_meta_rows) * 256U * sizeof(std::int32_t)
-    );
-    std::memcpy(
-        meta_base,
-        eb.n_events.data(),
-        static_cast<std::size_t>(bsz) * sizeof(std::int32_t)
-    );
-    std::memcpy(
-        meta_base + static_cast<std::size_t>(L.n_b256) * 256U,
-        eb.n_actions.data(),
-        static_cast<std::size_t>(bsz) * sizeof(std::int32_t)
-    );
-
-    // Single LPT parallel dispatch over [0..n_tiles) + [..+n_super) + [..+n_sp4).
-    const int total_items = n_tiles + n_super + n_sp4;
-    exec_fn(total_items, [&](int lo, int hi) noexcept {
+    exec_fn(job.total_items(), [&](int lo, int hi) noexcept {
         for (int idx = lo; idx < hi; ++idx) {
-            if (idx < n_tiles) {
-                const int tile = idx;
-                const int g0 = tile * bg;
-
-                // 1. gp_cat [n_tiles, 24, 256]
-                std::int32_t* const gp =
-                    i32_ptr + static_cast<std::size_t>(L.gp_cat_r0 + tile * 24) * 256U;
-                std::memset(gp, 0, 24U * 256U * sizeof(std::int32_t));
-                for (int gi = 0; gi < bg; ++gi) {
-                    const int g = g0 + gi;
-                    if (g >= bsz) {
-                        break;
-                    }
-                    const std::int32_t* const rrow = rc_src +
-                        static_cast<std::size_t>(g) * static_cast<std::size_t>(kEpsRoundCatW);
-                    for (int c = 0; c < kEpsRoundCatW; ++c) {
-                        gp[static_cast<std::size_t>(c) * 256U + static_cast<std::size_t>(gi)] =
-                            rrow[c];
-                    }
-                    const std::int32_t* const sbase = sc_src +
-                        static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kEpsSeatCatW);
-                    const int scol0 = 144 + gi * 4;
-                    for (int seat = 0; seat < 4; ++seat) {
-                        const std::int32_t* const srow = sbase +
-                            static_cast<std::size_t>(seat) * static_cast<std::size_t>(kEpsSeatCatW);
-                        const auto col = static_cast<std::size_t>(scol0 + seat);
-                        for (int c = 0; c < kEpsSeatCatW; ++c) {
-                            gp[static_cast<std::size_t>(c) * 256U + col] = srow[c];
-                        }
-                    }
-                }
-
-                // 2. t_cat [n_tiles, n_t_256, 24, 256]
-                for (int tb = 0; tb < n_t_256; ++tb) {
-                    std::int32_t* const tv = i32_ptr +
-                        static_cast<std::size_t>(L.t_cat_r0 + (tile * n_t_256 + tb) * 24) * 256U;
-                    std::memset(tv, 0, 24U * 256U * sizeof(std::int32_t));
-                    for (int half = 0; half < 2; ++half) {
-                        for (int pg = 0; pg < 2; ++pg) {
-                            const int g = g0 + tb * 4 + half * 2 + pg;
-                            if (g >= bsz) {
-                                continue;
-                            }
-                            const std::int32_t* const tbase = tc_src +
-                                static_cast<std::size_t>(g) * 34U *
-                                    static_cast<std::size_t>(kEpsTileCatW);
-                            const int col0 = half * 128 + pg * 34;
-                            for (int ti = 0; ti < 34; ++ti) {
-                                const std::int32_t* const trow = tbase +
-                                    static_cast<std::size_t>(ti) *
-                                        static_cast<std::size_t>(kEpsTileCatW);
-                                const auto col = static_cast<std::size_t>(col0 + ti);
-                                for (int c = 0; c < kEpsTileCatW; ++c) {
-                                    tv[static_cast<std::size_t>(c) * 256U + col] = trow[c];
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 3. e_cat [n_tiles, n_e_256, 16, 256]
-                if (max_ev > 0) {
-                    for (int eb_i = 0; eb_i < n_e_256; ++eb_i) {
-                        std::int32_t* const ev_dst = i32_ptr +
-                            static_cast<std::size_t>(L.e_cat_r0 + (tile * n_e_256 + eb_i) * 16) *
-                                256U;
-                        std::memset(ev_dst, 0, 16U * 256U * sizeof(std::int32_t));
-                        for (int jg = 0; jg < g_per_e256; ++jg) {
-                            const int g = g0 + eb_i * g_per_e256 + jg;
-                            if (g >= bsz) {
-                                break;
-                            }
-                            const std::int32_t* const ebase = ec_src +
-                                static_cast<std::size_t>(g) * static_cast<std::size_t>(max_ev) *
-                                    static_cast<std::size_t>(kEpsEventCatW);
-                            const int col0 = jg * e_slot;
-                            for (int e = 0; e < max_ev; ++e) {
-                                const std::int32_t* const erow = ebase +
-                                    static_cast<std::size_t>(e) *
-                                        static_cast<std::size_t>(kEpsEventCatW);
-                                const auto col = static_cast<std::size_t>(col0 + e);
-                                for (int c = 0; c < kEpsEventCatW; ++c) {
-                                    ev_dst[static_cast<std::size_t>(c) * 256U + col] = erow[c];
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 7. scl_st [n_tiles, n_scl_rows, 256]
-                float* const scl =
-                    f32_ptr + static_cast<std::size_t>(L.scl_st_r0 + tile * n_scl_rows) * 256U;
-                std::memset(scl, 0, static_cast<std::size_t>(n_scl_rows) * 256U * sizeof(float));
-                for (int gi = 0; gi < bg; ++gi) {
-                    const int g = g0 + gi;
-                    if (g >= bsz) {
-                        break;
-                    }
-                    scl[static_cast<std::size_t>(gi)] = rs_src[g];
-                    const float* const ss_g = ss_src +
-                        static_cast<std::size_t>(g) * 4U *
-                            static_cast<std::size_t>(kEpsSeatScalarW);
-                    const int scol0 = 144 + gi * 4;
-                    for (int seat = 0; seat < 4; ++seat) {
-                        const auto col = static_cast<std::size_t>(scol0 + seat);
-                        scl[256U + col] = ss_g[seat * 2];
-                        scl[512U + col] = ss_g[seat * 2 + 1];
-                    }
-                }
-                if (max_ev > 0) {
-                    for (int eb_i = 0; eb_i < n_e_256; ++eb_i) {
-                        float* const row_dst = scl + static_cast<std::size_t>(8 + eb_i) * 256U;
-                        for (int jg = 0; jg < g_per_e256; ++jg) {
-                            const int g = g0 + eb_i * g_per_e256 + jg;
-                            if (g >= bsz) {
-                                break;
-                            }
-                            std::memcpy(
-                                row_dst + static_cast<std::size_t>(jg * e_slot),
-                                es_src +
-                                    static_cast<std::size_t>(g) * static_cast<std::size_t>(max_ev),
-                                static_cast<std::size_t>(max_ev) * sizeof(float)
-                            );
-                        }
-                    }
-                }
-
-                // 10. ra_i16 [n_tiles, n_ra_256, 16, 256]
-                for (int rb = 0; rb < n_ra_256; ++rb) {
-                    std::int16_t* const rv = i16_ptr +
-                        static_cast<std::size_t>(L.ra_i16_r0 + (tile * n_ra_256 + rb) * 16) * 256U;
-                    std::memset(rv, 0, 16U * 256U * sizeof(std::int16_t));
-                    if (s_chunks == 1) {
-                        for (int half = 0; half < 2; ++half) {
-                            const int g = g0 + rb * 2 + half;
-                            if (g >= bsz) {
-                                break;
-                            }
-                            const std::int16_t* const rbase = ra_src +
-                                static_cast<std::size_t>(g) * static_cast<std::size_t>(s_len) *
-                                    static_cast<std::size_t>(kEpsRelAttrW);
-                            const int col0 = half * 128;
-                            for (int s = 0; s < s_len; ++s) {
-                                const std::int16_t* const srow = rbase +
-                                    static_cast<std::size_t>(s) *
-                                        static_cast<std::size_t>(kEpsRelAttrW);
-                                const auto col = static_cast<std::size_t>(col0 + s);
-                                for (int c = 0; c < kEpsRelAttrW; ++c) {
-                                    rv[static_cast<std::size_t>(c) * 256U + col] = srow[c];
-                                }
-                            }
-                        }
-                    } else {
-                        const int g = g0 + rb;
-                        if (g < bsz) {
-                            const std::int16_t* const rbase = ra_src +
-                                static_cast<std::size_t>(g) * static_cast<std::size_t>(s_len) *
-                                    static_cast<std::size_t>(kEpsRelAttrW);
-                            for (int s = 0; s < s_len; ++s) {
-                                const std::int16_t* const srow = rbase +
-                                    static_cast<std::size_t>(s) *
-                                        static_cast<std::size_t>(kEpsRelAttrW);
-                                const auto col = static_cast<std::size_t>(s);
-                                for (int c = 0; c < kEpsRelAttrW; ++c) {
-                                    rv[static_cast<std::size_t>(c) * 256U + col] = srow[c];
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if (idx < n_tiles + n_super) {
-                const int sup = idx - n_tiles;
-                const int g0 = sup * g_pack;
-
-                // 4a. tc_st [n_super, 40, 256]
-                std::int32_t* const tc_v =
-                    i32_ptr + static_cast<std::size_t>(L.tc_st_r0 + sup * 40) * 256U;
-                std::memset(tc_v, 0, 40U * 256U * sizeof(std::int32_t));
-                // 4b. cand_cat_st [n_super, 24, 256]
-                std::int32_t* const cc_v =
-                    i32_ptr + static_cast<std::size_t>(L.cand_cat_st_r0 + sup * 24) * 256U;
-                std::memset(cc_v, 0, 24U * 256U * sizeof(std::int32_t));
-                // 8. cand_cont_st [n_super, 16, 256]
-                float* const cf_v =
-                    f32_ptr + static_cast<std::size_t>(L.cand_cont_st_r0 + sup * 16) * 256U;
-                std::memset(cf_v, 0, 16U * 256U * sizeof(float));
-
-                for (int jg = 0; jg < g_pack; ++jg) {
-                    const int g = g0 + jg;
-                    if (g >= bsz) {
-                        break;
-                    }
-                    const int col0 = jg * t_slot;
-                    const std::int32_t* const cod_g = tcod_src +
-                        static_cast<std::size_t>(g) * static_cast<std::size_t>(max_tr) *
-                            static_cast<std::size_t>(kEpsFixed);
-                    const std::int32_t* const cat_g = tcat_src +
-                        static_cast<std::size_t>(g) * static_cast<std::size_t>(max_tr) *
-                            static_cast<std::size_t>(kEpsTransCatW);
-                    const float* const scl_g = tscl_src +
-                        static_cast<std::size_t>(g) * static_cast<std::size_t>(max_tr) *
-                            static_cast<std::size_t>(kEpsTransScalarW);
-                    const float* const dex_g = dex_src +
-                        static_cast<std::size_t>(g) * static_cast<std::size_t>(max_tr) *
-                            static_cast<std::size_t>(kEpsDiscardExactW);
-                    for (int t = 0; t < max_tr; ++t) {
-                        const auto col = static_cast<std::size_t>(col0 + t);
-                        const std::int32_t* const cod_row = cod_g +
-                            static_cast<std::size_t>(t) * static_cast<std::size_t>(kEpsFixed);
-                        for (int c = 0; c < kEpsFixed; ++c) {
-                            tc_v[static_cast<std::size_t>(c) * 256U + col] = cod_row[c];
-                        }
-                        const std::int32_t* const cat_row = cat_g +
-                            static_cast<std::size_t>(t) * static_cast<std::size_t>(kEpsTransCatW);
-                        for (int c = 0; c < kEpsTransCatW; ++c) {
-                            cc_v[static_cast<std::size_t>(c) * 256U + col] = cat_row[c];
-                        }
-                        const float* const scl_row = scl_g +
-                            static_cast<std::size_t>(t) *
-                                static_cast<std::size_t>(kEpsTransScalarW);
-                        for (int c = 0; c < kEpsTransScalarW; ++c) {
-                            cf_v[static_cast<std::size_t>(2 + c) * 256U + col] = scl_row[c];
-                        }
-                        const float* const dex_row = dex_g +
-                            static_cast<std::size_t>(t) *
-                                static_cast<std::size_t>(kEpsDiscardExactW);
-                        for (int c = 0; c < kEpsDiscardExactW; ++c) {
-                            cf_v[static_cast<std::size_t>(8 + c) * 256U + col] = dex_row[c];
-                        }
-                    }
-                }
-            } else {
-                const int sp4 = idx - n_tiles - n_super;
-                const int g0 = sp4 * 4;
-
-                // 5. ac_4g [n_sp4, 8, 256]
-                std::int32_t* const ac_v =
-                    i32_ptr + static_cast<std::size_t>(L.ac_4g_r0 + sp4 * 8) * 256U;
-                std::memset(ac_v, 0, 8U * 256U * sizeof(std::int32_t));
-                // 9. ae_4g [n_sp4, 16, 256]
-                float* const ae_v =
-                    f32_ptr + static_cast<std::size_t>(L.ae_4g_r0 + sp4 * 16) * 256U;
-                std::memset(ae_v, 0, 16U * 256U * sizeof(float));
-
-                for (int jg = 0; jg < 4; ++jg) {
-                    const int g = g0 + jg;
-                    if (g >= bsz) {
-                        break;
-                    }
-                    const int col0 = jg * 64;
-                    const std::int32_t* const ac_g = acol_src +
-                        static_cast<std::size_t>(g) * static_cast<std::size_t>(max_act) *
-                            static_cast<std::size_t>(kEpsActionColW);
-                    const float* const ae_g = aex_src +
-                        static_cast<std::size_t>(g) * static_cast<std::size_t>(max_act) *
-                            static_cast<std::size_t>(kEpsActionExactW);
-                    for (int a = 0; a < max_act; ++a) {
-                        const auto col = static_cast<std::size_t>(col0 + a);
-                        const std::int32_t* const ac_row = ac_g +
-                            static_cast<std::size_t>(a) * static_cast<std::size_t>(kEpsActionColW);
-                        for (int c = 0; c < kEpsActionColW; ++c) {
-                            ac_v[static_cast<std::size_t>(c) * 256U + col] = ac_row[c];
-                        }
-                        const float* const ae_row = ae_g +
-                            static_cast<std::size_t>(a) *
-                                static_cast<std::size_t>(kEpsActionExactW);
-                        for (int c = 0; c < kEpsActionExactW; ++c) {
-                            ae_v[static_cast<std::size_t>(c) * 256U + col] = ae_row[c];
-                        }
-                    }
-                    std::memcpy(
-                        ae_v + 10U * 256U + static_cast<std::size_t>(col0),
-                        prio_src + static_cast<std::size_t>(g) * static_cast<std::size_t>(max_act),
-                        static_cast<std::size_t>(max_act) * sizeof(float)
-                    );
-                }
-            }
+            job.run_item(idx);
         }
     });
 }
@@ -1647,6 +1738,7 @@ struct ExtCohort {
     // slabs `[0..n_pre)` (zero staging copy!); Phase-2 appends ~10-30 P2 + refilled lanes at
     // `[n_pre..n)`.
     std::vector<std::uint8_t> p1_is_p2_lane;
+    std::vector<std::uint8_t> p1_lane_cls;
     std::vector<int> p1_next_quick_action;
     std::vector<int> p1_hero_slot_of_lane;
     std::vector<int> p1_opp_slot_of_lane;
@@ -1691,6 +1783,7 @@ struct ExtCohort {
     // Epsilon 3 static-shape bucket slabs ({32,48,48}, {64,64,48}, {112,96,48}) + 2D & flat 1D packs
     int eps_cap = 0;
     std::array<std::shared_ptr<EpsilonBatchBuffers>, 3> eps_bufs;
+    std::array<int, 3> eps_dirty_end{0, 0, 0};
     EpsFlatPack eps_flat_main;
     EpsFlatPack eps_flat_strag;
     Eps2DPack eps_2d_main;
@@ -1754,6 +1847,7 @@ struct ExtCohort {
         p2_opp_slot.reserve(bu);
 
         p1_is_p2_lane.assign(bu, 0U);
+        p1_lane_cls.assign(bu, 0U);
         p1_next_quick_action.assign(bu, -1);
         p1_hero_slot_of_lane.assign(bu, -1);
         p1_opp_slot_of_lane.assign(bu, -1);
@@ -1933,6 +2027,7 @@ struct ExtCohort {
         }
         for (std::size_t bi = 0U; bi < 3U; ++bi) {
             eps_bufs[bi] = std::move(fresh_bufs[bi]);
+            eps_dirty_end[bi] = 0;
         }
         eps_cap = need;
     }
@@ -2234,6 +2329,8 @@ public:
 
         if (new_kind == ExtOppKind::kMortal) {
             ensure_mortal_caches_locked();
+        } else if (new_kind == ExtOppKind::kEpsilon) {
+            ensure_eps_scratch_locked();
         }
 
         for (int c = 0; c < num_cohorts_; ++c) {
@@ -2668,19 +2765,49 @@ public:
             const int g = coh.p2_lanes[static_cast<std::size_t>(i)];
             coh.p1_is_p2_lane[static_cast<std::size_t>(g)] = 1U;
         }
-        coh.newly_done.assign(bu, 0U);
 
         for (auto& wc : worker_cb_) {
             wc.cb[0].fill(0ULL);
             wc.cb[1].fill(0ULL);
         }
+        // Fuse per-lane step + L1-hot next-tick classification (try_single_legal_bypass +
+        // mortal_try_quick_eval) into one parallel_for_indexed dispatch with zero extra barrier.
         pool_.parallel_for_indexed(b, 8, [&](int wid, int lo, int hi) {
             auto& loc_cb = worker_cb_[static_cast<std::size_t>(wid)].cb;
             for (int g = lo; g < hi; ++g) {
-                if (coh.p1_is_p2_lane[static_cast<std::size_t>(g)] != 0U) {
+                const auto gu = static_cast<std::size_t>(g);
+                coh.p1_hero_slot_of_lane[gu] = -1;
+                coh.p1_opp_slot_of_lane[gu] = -1;
+                coh.p1_next_quick_action[gu] = -1;
+                coh.p1_lane_cls[gu] = 0U;
+                if (coh.p1_is_p2_lane[gu] != 0U) {
+                    coh.newly_done[gu] = 0U;
                     continue;
                 }
                 step_single_lane_locked(coh, g, loc_cb);
+                const mahcu::State& st = coh.states[gu];
+                if (coh.lane_quad[gu] < 0 || coh.latched_done[gu] != 0U || st.terminated) {
+                    continue;
+                }
+                const int qa = ext_pool_detail::try_single_legal_bypass(st);
+                if (qa >= 0) {
+                    coh.p1_next_quick_action[gu] = qa;
+                    continue;
+                }
+                const int cur = static_cast<int>(st.current_player) & 3;
+                const int hero_seat = coh.lane_seat[gu];
+                const bool sw = (coh.lane_dir[gu] != 0);
+                const bool is_hero_turn = ((cur == hero_seat) != sw);
+                if (is_hero_turn) {
+                    coh.p1_lane_cls[gu] = 1U;
+                } else {
+                    const int mqa = mortal_try_quick_eval(st, true);
+                    if (mqa >= 0) {
+                        coh.p1_next_quick_action[gu] = mqa;
+                    } else {
+                        coh.p1_lane_cls[gu] = 2U;
+                    }
+                }
             }
         });
         coh.p1_combat[0].fill(0ULL);
@@ -2694,41 +2821,18 @@ public:
             }
         }
 
-        // Pre-classify & pre-encode all alive, non-terminated, non-P2 lanes (97-99% of host work).
+        // Deterministic ascending-lane compaction from L1-hot 1-byte class tags (< 1 us).
         coh.p1_pre_hero_lanes.clear();
         coh.p1_pre_opp_lanes.clear();
-        coh.p1_hero_slot_of_lane.assign(bu, -1);
-        coh.p1_opp_slot_of_lane.assign(bu, -1);
-        coh.p1_next_quick_action.assign(bu, -1);
         for (int g = 0; g < b; ++g) {
             const auto gu = static_cast<std::size_t>(g);
-            if (coh.p1_is_p2_lane[gu] != 0U) {
-                continue;
-            }
-            const mahcu::State& st = coh.states[gu];
-            if (coh.lane_quad[gu] < 0 || coh.latched_done[gu] != 0U || st.terminated) {
-                continue;
-            }
-            const int qa = ext_pool_detail::try_single_legal_bypass(st);
-            if (qa >= 0) {
-                coh.p1_next_quick_action[gu] = qa;
-                continue;
-            }
-            const int cur = static_cast<int>(st.current_player) & 3;
-            const int hero_seat = coh.lane_seat[gu];
-            const bool sw = (coh.lane_dir[gu] != 0);
-            const bool is_hero_turn = ((cur == hero_seat) != sw);
-            if (is_hero_turn) {
+            const std::uint8_t cls = coh.p1_lane_cls[gu];
+            if (cls == 1U) {
                 coh.p1_hero_slot_of_lane[gu] = static_cast<int>(coh.p1_pre_hero_lanes.size());
                 coh.p1_pre_hero_lanes.push_back(g);
-            } else {
-                const int mqa = mortal_try_quick_eval(st, true);
-                if (mqa >= 0) {
-                    coh.p1_next_quick_action[gu] = mqa;
-                } else {
-                    coh.p1_opp_slot_of_lane[gu] = static_cast<int>(coh.p1_pre_opp_lanes.size());
-                    coh.p1_pre_opp_lanes.push_back(g);
-                }
+            } else if (cls == 2U) {
+                coh.p1_opp_slot_of_lane[gu] = static_cast<int>(coh.p1_pre_opp_lanes.size());
+                coh.p1_pre_opp_lanes.push_back(g);
             }
         }
 
@@ -3669,30 +3773,61 @@ private:
             );
 
             int d1_needed = 0;
-            for (int j = 0; j < n_sh3; ++j) {
-                const MortalSh3Job& job = mortal_sh3_jobs_[static_cast<std::size_t>(j)];
+            for (int ord = 0; ord < n_sh3; ++ord) {
+                const int j = mortal_sh3_order_[static_cast<std::size_t>(ord)];
+                MortalSh3Job& job = mortal_sh3_jobs_[static_cast<std::size_t>(j)];
                 if (!job.fallback_only && job.n_left > 0 && job.nc > 0 && job.depth1_split) {
+                    job.depth1_cand_base = d1_needed;
                     d1_needed += job.nc;
                 }
             }
             if (mortal_sh3_d1_cands_.size() < static_cast<std::size_t>(d1_needed)) {
                 mortal_sh3_d1_cands_.resize(static_cast<std::size_t>(d1_needed));
             }
+            if (d1_needed > 0) {
+                mortal_sh3_d1_owners_.resize(static_cast<std::size_t>(d1_needed));
+                for (int ord = 0; ord < n_sh3; ++ord) {
+                    const int j = mortal_sh3_order_[static_cast<std::size_t>(ord)];
+                    const MortalSh3Job& job = mortal_sh3_jobs_[static_cast<std::size_t>(j)];
+                    if (!job.fallback_only && job.n_left > 0 && job.nc > 0 && job.depth1_split) {
+                        for (int ci = 0; ci < job.nc; ++ci) {
+                            mortal_sh3_d1_owners_[static_cast<std::size_t>(
+                                job.depth1_cand_base + ci
+                            )] = ext_pool_detail::MortalSh3D1Owner{j, ci};
+                        }
+                    }
+                }
+                // Parallelize depth-1 draw precomputation across disjoint 64B-aligned
+                // `MortalSh3Depth1Cand` & `job.cands[ci]` slots (100% DRF & deterministic).
+                auto prep_d1_range = [&](int lo, int hi) noexcept {
+                    for (int idx = lo; idx < hi; ++idx) {
+                        const ext_pool_detail::MortalSh3D1Owner& ow =
+                            mortal_sh3_d1_owners_[static_cast<std::size_t>(idx)];
+                        mortal_sh3_prep_depth1_cand(
+                            tables_,
+                            mortal_sh3_jobs_[static_cast<std::size_t>(ow.job_idx)],
+                            ow.cand_idx,
+                            mortal_sh3_d1_cands_[static_cast<std::size_t>(idx)]
+                        );
+                    }
+                };
+                if (d1_needed >= 8) {
+                    pool_.parallel_for_dynamic(d1_needed, 1, prep_d1_range);
+                } else {
+                    prep_d1_range(0, d1_needed);
+                }
+            }
 
-            int d1_cursor = 0;
             for (int ord = 0; ord < n_sh3; ++ord) {
                 const int j = mortal_sh3_order_[static_cast<std::size_t>(ord)];
-                MortalSh3Job& job = mortal_sh3_jobs_[static_cast<std::size_t>(j)];
+                const MortalSh3Job& job = mortal_sh3_jobs_[static_cast<std::size_t>(j)];
                 if (job.fallback_only || job.n_left <= 0 || job.nc <= 0) {
                     continue;
                 }
                 if (job.depth1_split) {
-                    job.depth1_cand_base = d1_cursor;
-                    d1_cursor += job.nc;
                     for (int ci = 0; ci < job.nc; ++ci) {
                         const auto d1_idx = static_cast<std::size_t>(job.depth1_cand_base + ci);
-                        MortalSh3Depth1Cand& d1 = mortal_sh3_d1_cands_[d1_idx];
-                        mortal_sh3_prep_depth1_cand(tables_, job, ci, d1);
+                        const MortalSh3Depth1Cand& d1 = mortal_sh3_d1_cands_[d1_idx];
                         for (int ii = 0; ii < d1.n_items; ++ii) {
                             mortal_sh3_tasks_.push_back(MortalSh3Task{j, ci, ii});
                         }
@@ -3849,14 +3984,27 @@ private:
         }
     }
 
-    void pack_epsilon_2d_locked(const EpsilonBatchBuffers& eb, int b_pad, Eps2DPack& out) {
-        pack_epsilon_2d_with_executor(eb, b_pad, out, [&](int total, const auto& fn) {
-            if (total <= 2) {
-                fn(0, total);
-            } else {
-                pool_.parallel_for_dynamic(total, 2, fn);
-            }
-        });
+    void pack_epsilon_2d_locked(
+        const EpsilonBatchBuffers& eb,
+        int b_pad,
+        Eps2DPack& out,
+        int n_valid = -1,
+        bool sparse_tail = false
+    ) {
+        pack_epsilon_2d_with_executor(
+            eb,
+            b_pad,
+            out,
+            [&](int total, const auto& fn) {
+                if (total <= 2) {
+                    fn(0, total);
+                } else {
+                    pool_.parallel_for_dynamic(total, 2, fn);
+                }
+            },
+            n_valid,
+            sparse_tail
+        );
     }
 
     void pack_eps_flat_locked(const EpsilonBatchBuffers& eb, int b_pad, EpsFlatPack& out) {
@@ -3986,32 +4134,110 @@ private:
         coh.eps_strag_bucket = -1;
         coh.mortal_p1_checked = false;
 
-        for (int g = 0; g < coh.batch; ++g) {
-            const auto gu = static_cast<std::size_t>(g);
-            coh.lane_action[gu] = -1;
-            const mahcu::State& st = coh.states[gu];
-            if (coh.lane_quad[gu] < 0 || coh.latched_done[gu] != 0U || st.terminated) {
-                coh.lane_alive[gu] = 0U;
-                continue;
+        const ExtOppKind ok = opp_kind_.load(std::memory_order_acquire);
+        if (ok == ExtOppKind::kEpsilon || ok == ExtOppKind::kMortal) {
+            const int b = coh.batch;
+            const auto bu = static_cast<std::size_t>(b);
+            lane_cls_scratch_.resize(bu);
+            if (ok == ExtOppKind::kEpsilon) {
+                eps_lane_ev_est_.resize(bu);
             }
-            coh.lane_alive[gu] = 1U;
-            ++coh.n_alive;
-
-            const int qa = ext_pool_detail::try_single_legal_bypass(st);
-            if (qa >= 0) {
-                coh.lane_action[gu] = qa;
-                ++coh.n_quick_bypass;
-                continue;
-            }
-
-            const int cur = static_cast<int>(st.current_player) & 3;
-            const int hero_seat = coh.lane_seat[gu];
-            const bool sw = (coh.lane_dir[gu] != 0);
-            const bool is_hero_turn = ((cur == hero_seat) != sw);
-            if (is_hero_turn) {
-                coh.hero_nn_lanes.push_back(g);
+            auto classify_range = [&](int lo, int hi) noexcept {
+                for (int g = lo; g < hi; ++g) {
+                    const auto gu = static_cast<std::size_t>(g);
+                    coh.lane_action[gu] = -1;
+                    const mahcu::State& st = coh.states[gu];
+                    if (coh.lane_quad[gu] < 0 || coh.latched_done[gu] != 0U || st.terminated) {
+                        coh.lane_alive[gu] = 0U;
+                        lane_cls_scratch_[gu] = 0U;
+                        continue;
+                    }
+                    coh.lane_alive[gu] = 1U;
+                    bool has_any = false;
+                    const int qa = ext_pool_detail::scan_legal_bypass(st, has_any);
+                    if (qa >= 0) {
+                        coh.lane_action[gu] = qa;
+                        lane_cls_scratch_[gu] = 3U;
+                        continue;
+                    }
+                    const int cur = static_cast<int>(st.current_player) & 3;
+                    const int hero_seat = coh.lane_seat[gu];
+                    const bool sw = (coh.lane_dir[gu] != 0);
+                    const bool is_hero_turn = ((cur == hero_seat) != sw);
+                    if (is_hero_turn) {
+                        lane_cls_scratch_[gu] = 1U;
+                    } else if (ok == ExtOppKind::kEpsilon) {
+                        if (!has_any || st.legal_action_mask[mahcu::kActionDummy] != 0U) {
+                            coh.lane_action[gu] = mahcu::kActionDummy;
+                            lane_cls_scratch_[gu] = 3U;
+                        } else {
+                            const int rstep =
+                                std::min(static_cast<int>(st.round.round_step), kEpsMaxEvents);
+                            const int nkd =
+                                mahcu::clamp_int(static_cast<int>(st.round.n_kan_doras), 0, 4);
+                            eps_lane_ev_est_[gu] =
+                                static_cast<std::uint8_t>(std::min(rstep + nkd, kEpsMaxEvents));
+                            lane_cls_scratch_[gu] = 2U;
+                        }
+                    } else {
+                        const int mqa = mortal_try_quick_eval(st, true);
+                        if (mqa >= 0) {
+                            coh.lane_action[gu] = mqa;
+                            lane_cls_scratch_[gu] = 3U;
+                        } else {
+                            lane_cls_scratch_[gu] = 2U;
+                        }
+                    }
+                }
+            };
+            if (b >= 64) {
+                pool_.parallel_for_dynamic(b, 16, classify_range);
             } else {
-                coh.opp_active_lanes.push_back(g);
+                classify_range(0, b);
+            }
+            for (int g = 0; g < b; ++g) {
+                const auto gu = static_cast<std::size_t>(g);
+                const std::uint8_t cls = lane_cls_scratch_[gu];
+                if (cls == 0U) {
+                    continue;
+                }
+                ++coh.n_alive;
+                if (cls == 1U) {
+                    coh.hero_nn_lanes.push_back(g);
+                } else if (cls == 2U) {
+                    coh.opp_active_lanes.push_back(g);
+                } else {
+                    ++coh.n_quick_bypass;
+                }
+            }
+        } else {
+            for (int g = 0; g < coh.batch; ++g) {
+                const auto gu = static_cast<std::size_t>(g);
+                coh.lane_action[gu] = -1;
+                const mahcu::State& st = coh.states[gu];
+                if (coh.lane_quad[gu] < 0 || coh.latched_done[gu] != 0U || st.terminated) {
+                    coh.lane_alive[gu] = 0U;
+                    continue;
+                }
+                coh.lane_alive[gu] = 1U;
+                ++coh.n_alive;
+
+                const int qa = ext_pool_detail::try_single_legal_bypass(st);
+                if (qa >= 0) {
+                    coh.lane_action[gu] = qa;
+                    ++coh.n_quick_bypass;
+                    continue;
+                }
+
+                const int cur = static_cast<int>(st.current_player) & 3;
+                const int hero_seat = coh.lane_seat[gu];
+                const bool sw = (coh.lane_dir[gu] != 0);
+                const bool is_hero_turn = ((cur == hero_seat) != sw);
+                if (is_hero_turn) {
+                    coh.hero_nn_lanes.push_back(g);
+                } else {
+                    coh.opp_active_lanes.push_back(g);
+                }
             }
         }
 
@@ -4087,28 +4313,14 @@ private:
         }
 
         const int opp_cap_hint = ext_pool_detail::select_bucket(n_opp_raw, b_opp_buckets);
-        const ExtOppKind ok = opp_kind_.load(std::memory_order_acquire);
 
         if (ok == ExtOppKind::kMortal) {
             const bool packed = packed_mortal_.load(std::memory_order_acquire);
             const bool agari_guard = enable_agari_guard_.load(std::memory_order_acquire);
-            const int n_nn = mortal_compact_and_lpt_order(
-                coh.states.data(),
-                coh.opp_active_lanes.data(),
-                n_opp_raw,
-                true,
-                coh.opp_nn_lanes.data(),
-                coh.opp_quick_actions.data(),
-                mortal_bucket_tag_,
-                mortal_work_order_
-            );
-            for (int i = 0; i < n_opp_raw; ++i) {
-                const int qa = coh.opp_quick_actions[static_cast<std::size_t>(i)];
-                if (qa >= 0) {
-                    const int g = coh.opp_active_lanes[static_cast<std::size_t>(i)];
-                    coh.lane_action[static_cast<std::size_t>(g)] = qa;
-                    ++coh.n_quick_bypass;
-                }
+            const int n_nn = n_opp_raw;
+            for (int i = 0; i < n_nn; ++i) {
+                coh.opp_nn_lanes[static_cast<std::size_t>(i)] =
+                    coh.opp_active_lanes[static_cast<std::size_t>(i)];
             }
             coh.n_opp = n_nn;
             coh.n_opp_main = n_nn;
@@ -4162,15 +4374,6 @@ private:
                 }
             }
         } else if (ok == ExtOppKind::kEpsilon) {
-            if (n_hero > 0) {
-                pool_.parallel_for_dynamic(n_hero, 4, [&](int lo, int hi) {
-                    for (int slot = lo; slot < hi; ++slot) {
-                        encode_hero_slot(slot);
-                    }
-                });
-                pad_hero_if_needed();
-            }
-
             const bool use_rel_attr = epsilon_rel_attr_.load(std::memory_order_acquire);
             auto select_strag_bucket = [&](int n_s) noexcept -> int {
                 if (n_s <= 0) {
@@ -4191,24 +4394,15 @@ private:
                 std::max(opp_cap_hint, select_strag_bucket(n_opp_raw)),
                 use_rel_attr
             );
+            ensure_eps_scratch_locked();
 
-            // Fast O(n_opp_raw) per-lane event bound & 2-way Main/Straggler partitioning so
-            // ~5-10% late-kyoku games never force the whole batch into (ev=112, tr=96).
+            // `eps_lane_ev_est_[g]` was computed in parallel during lane classification above.
             int c0 = 0;
             int c1 = 0;
             int c2 = 0;
-            eps_lane_ev_est_.resize(static_cast<std::size_t>(n_opp_raw));
             for (int i = 0; i < n_opp_raw; ++i) {
                 const int g = coh.opp_active_lanes[static_cast<std::size_t>(i)];
-                const mahcu::State& st = coh.states[static_cast<std::size_t>(g)];
-                int upper = 0;
-                if (!st.terminated) {
-                    const int rstep =
-                        std::min(static_cast<int>(st.round.round_step), kEpsMaxEvents);
-                    const int nkd = mahcu::clamp_int(static_cast<int>(st.round.n_kan_doras), 0, 4);
-                    upper = std::min(rstep + nkd, kEpsMaxEvents);
-                }
-                eps_lane_ev_est_[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(upper);
+                const int upper = static_cast<int>(eps_lane_ev_est_[static_cast<std::size_t>(g)]);
                 if (upper <= kEpsEvBuckets[0]) {
                     ++c0;
                 } else if (upper <= kEpsEvBuckets[1]) {
@@ -4253,160 +4447,182 @@ private:
                 }
             }
 
-            eps_main_lanes_.clear();
-            eps_strag_lanes_.clear();
+            eps_main_nn_lanes_.clear();
+            eps_strag_nn_lanes_.clear();
+            int strag_b_id = -1;
             if (split_ev_thr > 0) {
                 for (int i = 0; i < n_opp_raw; ++i) {
                     const int g = coh.opp_active_lanes[static_cast<std::size_t>(i)];
-                    if (static_cast<int>(eps_lane_ev_est_[static_cast<std::size_t>(i)]) <=
+                    if (static_cast<int>(eps_lane_ev_est_[static_cast<std::size_t>(g)]) <=
                         split_ev_thr) {
-                        eps_main_lanes_.push_back(g);
+                        eps_main_nn_lanes_.push_back(g);
                     } else {
-                        eps_strag_lanes_.push_back(g);
+                        eps_strag_nn_lanes_.push_back(g);
                     }
                 }
+                strag_b_id = (c2 > 0) ? 2 : 1;
             } else {
-                eps_main_lanes_.assign(coh.opp_active_lanes.begin(), coh.opp_active_lanes.end());
+                eps_main_nn_lanes_.assign(coh.opp_active_lanes.begin(), coh.opp_active_lanes.end());
             }
 
-            auto exec_fn = [&](int total, const auto& fn) {
-                pool_.parallel_for_dynamic(total, 4, fn);
-            };
-            const int n_m_in = static_cast<int>(eps_main_lanes_.size());
-            eps_main_nn_lanes_.resize(static_cast<std::size_t>(std::max(1, n_m_in)));
-            eps_quick_tmp_.resize(static_cast<std::size_t>(std::max(1, n_opp_raw)));
-            int n0 = 0;
-            if (n_m_in > 0) {
-                EpsilonBatchBuffers& eb_main = *coh.eps_bufs[static_cast<std::size_t>(main_b_id)];
-                n0 = prepare_epsilon_batch_with_executor(
-                    coh.states.data(),
-                    tables_,
-                    eps_main_lanes_.data(),
-                    n_m_in,
-                    eb_main,
-                    kEpsDefaultBuckets[static_cast<std::size_t>(main_b_id)].max_ev,
-                    kEpsDefaultBuckets[static_cast<std::size_t>(main_b_id)].max_tr,
-                    kEpsDefaultBuckets[static_cast<std::size_t>(main_b_id)].max_act,
-                    eps_main_nn_lanes_.data(),
-                    eps_quick_tmp_.data(),
-                    exec_fn,
-                    use_rel_attr
-                );
-                for (int i = 0; i < n_m_in; ++i) {
-                    const int qa = eps_quick_tmp_[static_cast<std::size_t>(i)];
-                    if (qa >= 0) {
-                        const int g = eps_main_lanes_[static_cast<std::size_t>(i)];
-                        coh.lane_action[static_cast<std::size_t>(g)] = qa;
-                        ++coh.n_quick_bypass;
-                    }
-                }
-                if (eb_main.overflow_count > 0 && main_b_id < 2) {
-                    if (use_rel_attr) {
-                        // Migrate ONLY overflowing lanes (e.g. n_trans > 48) into Group 1 via
-                        // O(overflow) swap-and-pop, avoiding full-batch Bucket 2 re-encoding.
-                        int write_n0 = n0;
-                        for (int slot = 0; slot < write_n0;) {
-                            if (eb_main.slot_overflow[static_cast<std::size_t>(slot)] != 0U) {
-                                eps_strag_lanes_.push_back(
-                                    eps_main_nn_lanes_[static_cast<std::size_t>(slot)]
-                                );
-                                --write_n0;
-                                if (slot < write_n0) {
-                                    eb_main.copy_slot(slot, write_n0);
-                                    eps_main_nn_lanes_[static_cast<std::size_t>(slot)] =
-                                        eps_main_nn_lanes_[static_cast<std::size_t>(write_n0)];
-                                    eb_main.slot_overflow[static_cast<std::size_t>(slot)] =
-                                        eb_main.slot_overflow[static_cast<std::size_t>(write_n0)];
-                                }
-                            } else {
-                                ++slot;
-                            }
+            int n0 = static_cast<int>(eps_main_nn_lanes_.size());
+            int n1 = static_cast<int>(eps_strag_nn_lanes_.size());
+            EpsilonBatchBuffers* const eb_main_init =
+                (n0 > 0) ? coh.eps_bufs[static_cast<std::size_t>(main_b_id)].get() : nullptr;
+            EpsilonBatchBuffers* const eb_strag_init =
+                (n1 > 0) ? coh.eps_bufs[static_cast<std::size_t>(strag_b_id)].get() : nullptr;
+
+            // Barrier #1 (Fused LPT Encode): Epsilon Stragglers (heaviest) + Epsilon Main + Hero
+            // v7.2 (lightest filler) in ONE parallel_for_indexed dispatch with persistent
+            // cache-line-aligned per-worker `eps_scratch_[wid]`.
+            const int total_enc = n1 + n0 + n_hero;
+            if (total_enc > 0) {
+                pool_.parallel_for_indexed(total_enc, 4, [&](int wid, int lo, int hi) noexcept {
+                    detail::ThreadScratch& ws = eps_scratch_[static_cast<std::size_t>(wid)];
+                    for (int idx = lo; idx < hi; ++idx) {
+                        if (idx < n1) {
+                            const int g = eps_strag_nn_lanes_[static_cast<std::size_t>(idx)];
+                            encode_epsilon_slot_into_batch(
+                                coh.states[static_cast<std::size_t>(g)],
+                                tables_,
+                                *eb_strag_init,
+                                idx,
+                                ws
+                            );
+                        } else if (idx < n1 + n0) {
+                            const int slot = idx - n1;
+                            const int g = eps_main_nn_lanes_[static_cast<std::size_t>(slot)];
+                            encode_epsilon_slot_into_batch(
+                                coh.states[static_cast<std::size_t>(g)],
+                                tables_,
+                                *eb_main_init,
+                                slot,
+                                ws
+                            );
+                        } else {
+                            encode_hero_slot(idx - n1 - n0);
                         }
-                        n0 = write_n0;
-                        eb_main.n_nn = n0;
-                        eb_main.overflow_count = 0;
-                    } else {
-                        main_b_id = 2;
-                        n0 = prepare_epsilon_batch_with_executor(
-                            coh.states.data(),
+                    }
+                });
+            }
+
+            if (n0 > 0) {
+                coh.eps_dirty_end[static_cast<std::size_t>(main_b_id)] =
+                    std::max(coh.eps_dirty_end[static_cast<std::size_t>(main_b_id)], n0);
+                finalize_epsilon_batch_stats(*eb_main_init, n0);
+            }
+            if (n1 > 0) {
+                coh.eps_dirty_end[static_cast<std::size_t>(strag_b_id)] =
+                    std::max(coh.eps_dirty_end[static_cast<std::size_t>(strag_b_id)], n1);
+                finalize_epsilon_batch_stats(*eb_strag_init, n1);
+            }
+
+            auto encode_eps_subset = [&](int b_id, const int* lanes, int dst_offset, int count) {
+                if (count <= 0) {
+                    return;
+                }
+                EpsilonBatchBuffers& eb = *coh.eps_bufs[static_cast<std::size_t>(b_id)];
+                auto run_range = [&](int wid, int lo, int hi) noexcept {
+                    detail::ThreadScratch& ws = eps_scratch_[static_cast<std::size_t>(wid)];
+                    for (int i = lo; i < hi; ++i) {
+                        encode_epsilon_slot_into_batch(
+                            coh.states[static_cast<std::size_t>(lanes[i])],
                             tables_,
-                            eps_main_lanes_.data(),
-                            n_m_in,
-                            *coh.eps_bufs[2],
-                            kEpsDefaultBuckets[2].max_ev,
-                            kEpsDefaultBuckets[2].max_tr,
-                            kEpsDefaultBuckets[2].max_act,
-                            eps_main_nn_lanes_.data(),
-                            eps_quick_tmp_.data(),
-                            exec_fn,
-                            false
+                            eb,
+                            dst_offset + i,
+                            ws
                         );
                     }
+                };
+                if (count >= 8) {
+                    pool_.parallel_for_indexed(count, 4, run_range);
+                } else {
+                    run_range(0, 0, count);
+                }
+                coh.eps_dirty_end[static_cast<std::size_t>(b_id)] =
+                    std::max(coh.eps_dirty_end[static_cast<std::size_t>(b_id)], dst_offset + count);
+            };
+
+            // Rare overflow handling (~1% of ticks when a lane exceeds bucket max_tr).
+            if (n0 > 0 && eb_main_init->overflow_count > 0 && main_b_id < 2) {
+                if (use_rel_attr) {
+                    eps_ovf_lanes_.clear();
+                    int write_n0 = n0;
+                    for (int slot = 0; slot < write_n0;) {
+                        if (eb_main_init->slot_overflow[static_cast<std::size_t>(slot)] != 0U) {
+                            eps_ovf_lanes_.push_back(
+                                eps_main_nn_lanes_[static_cast<std::size_t>(slot)]
+                            );
+                            --write_n0;
+                            if (slot < write_n0) {
+                                eb_main_init->copy_slot(slot, write_n0);
+                                eps_main_nn_lanes_[static_cast<std::size_t>(slot)] =
+                                    eps_main_nn_lanes_[static_cast<std::size_t>(write_n0)];
+                                eb_main_init->slot_overflow[static_cast<std::size_t>(slot)] =
+                                    eb_main_init->slot_overflow[static_cast<std::size_t>(write_n0)];
+                            }
+                        } else {
+                            ++slot;
+                        }
+                    }
+                    n0 = write_n0;
+                    finalize_epsilon_batch_stats(*eb_main_init, n0);
+
+                    const int n_ovf = static_cast<int>(eps_ovf_lanes_.size());
+                    if (n_ovf > 0) {
+                        int max_ovf_ev = 0;
+                        for (int i = 0; i < n_ovf; ++i) {
+                            const int g = eps_ovf_lanes_[static_cast<std::size_t>(i)];
+                            max_ovf_ev = std::max(
+                                max_ovf_ev,
+                                static_cast<int>(eps_lane_ev_est_[static_cast<std::size_t>(g)])
+                            );
+                        }
+                        const int old_n1 = n1;
+                        eps_strag_nn_lanes_.insert(
+                            eps_strag_nn_lanes_.end(),
+                            eps_ovf_lanes_.begin(),
+                            eps_ovf_lanes_.end()
+                        );
+                        n1 = static_cast<int>(eps_strag_nn_lanes_.size());
+                        if (old_n1 == 0) {
+                            strag_b_id = (max_ovf_ev <= kEpsEvBuckets[1]) ? 1 : 2;
+                            if (n0 > 0 && strag_b_id <= main_b_id) {
+                                strag_b_id = std::min(2, main_b_id + 1);
+                            }
+                            encode_eps_subset(strag_b_id, eps_strag_nn_lanes_.data(), 0, n1);
+                            finalize_epsilon_batch_stats(
+                                *coh.eps_bufs[static_cast<std::size_t>(strag_b_id)],
+                                n1
+                            );
+                        } else if (
+                            strag_b_id == 2 ||
+                            (max_ovf_ev <= kEpsEvBuckets[1] &&
+                             coh.eps_bufs[static_cast<std::size_t>(strag_b_id)]->overflow_count ==
+                                 0)
+                        ) {
+                            encode_eps_subset(strag_b_id, eps_ovf_lanes_.data(), old_n1, n_ovf);
+                            finalize_epsilon_batch_stats(
+                                *coh.eps_bufs[static_cast<std::size_t>(strag_b_id)],
+                                n1
+                            );
+                        } else {
+                            strag_b_id = 2;
+                            encode_eps_subset(2, eps_strag_nn_lanes_.data(), 0, n1);
+                            finalize_epsilon_batch_stats(*coh.eps_bufs[2], n1);
+                        }
+                    }
+                } else {
+                    main_b_id = 2;
+                    encode_eps_subset(2, eps_main_nn_lanes_.data(), 0, n0);
+                    finalize_epsilon_batch_stats(*coh.eps_bufs[2], n0);
                 }
             }
-
-            int n1 = 0;
-            int strag_b_id = -1;
-            const int n_s_in = static_cast<int>(eps_strag_lanes_.size());
-            if (n_s_in > 0) {
-                int max_s_ev = 0;
-                for (int i = 0; i < n_s_in; ++i) {
-                    const int g = eps_strag_lanes_[static_cast<std::size_t>(i)];
-                    const mahcu::State& st = coh.states[static_cast<std::size_t>(g)];
-                    if (!st.terminated) {
-                        const int rstep =
-                            std::min(static_cast<int>(st.round.round_step), kEpsMaxEvents);
-                        const int nkd =
-                            mahcu::clamp_int(static_cast<int>(st.round.n_kan_doras), 0, 4);
-                        max_s_ev = std::max(max_s_ev, std::min(rstep + nkd, kEpsMaxEvents));
-                    }
-                }
-                strag_b_id = (max_s_ev <= kEpsEvBuckets[1]) ? 1 : 2;
-                if (n0 > 0 && strag_b_id <= main_b_id) {
-                    strag_b_id = std::min(2, main_b_id + 1);
-                }
-                eps_strag_nn_lanes_.resize(static_cast<std::size_t>(n_s_in));
-                eps_quick_tmp_.resize(static_cast<std::size_t>(std::max(1, n_s_in)));
-                n1 = prepare_epsilon_batch_with_executor(
-                    coh.states.data(),
-                    tables_,
-                    eps_strag_lanes_.data(),
-                    n_s_in,
-                    *coh.eps_bufs[static_cast<std::size_t>(strag_b_id)],
-                    kEpsDefaultBuckets[static_cast<std::size_t>(strag_b_id)].max_ev,
-                    kEpsDefaultBuckets[static_cast<std::size_t>(strag_b_id)].max_tr,
-                    kEpsDefaultBuckets[static_cast<std::size_t>(strag_b_id)].max_act,
-                    eps_strag_nn_lanes_.data(),
-                    eps_quick_tmp_.data(),
-                    exec_fn,
-                    use_rel_attr
-                );
-                for (int i = 0; i < n_s_in; ++i) {
-                    const int qa = eps_quick_tmp_[static_cast<std::size_t>(i)];
-                    if (qa >= 0) {
-                        const int g = eps_strag_lanes_[static_cast<std::size_t>(i)];
-                        coh.lane_action[static_cast<std::size_t>(g)] = qa;
-                        ++coh.n_quick_bypass;
-                    }
-                }
-                if (coh.eps_bufs[static_cast<std::size_t>(strag_b_id)]->overflow_count > 0 &&
-                    strag_b_id < 2) {
-                    strag_b_id = 2;
-                    n1 = prepare_epsilon_batch_with_executor(
-                        coh.states.data(),
-                        tables_,
-                        eps_strag_lanes_.data(),
-                        n_s_in,
-                        *coh.eps_bufs[2],
-                        kEpsDefaultBuckets[2].max_ev,
-                        kEpsDefaultBuckets[2].max_tr,
-                        kEpsDefaultBuckets[2].max_act,
-                        eps_strag_nn_lanes_.data(),
-                        eps_quick_tmp_.data(),
-                        exec_fn,
-                        use_rel_attr
-                    );
-                }
+            if (n1 > 0 && strag_b_id >= 0 && strag_b_id < 2 &&
+                coh.eps_bufs[static_cast<std::size_t>(strag_b_id)]->overflow_count > 0) {
+                strag_b_id = 2;
+                encode_eps_subset(2, eps_strag_nn_lanes_.data(), 0, n1);
+                finalize_epsilon_batch_stats(*coh.eps_bufs[2], n1);
             }
 
             if (n0 > 0 && n1 > 0) {
@@ -4423,12 +4639,8 @@ private:
                 coh.n_opp_strag = n1;
                 coh.eps_active_bucket = main_b_id;
                 coh.eps_strag_bucket = strag_b_id;
-                const int b_o0 = ext_pool_detail::select_bucket(n0, b_opp_buckets);
-                const int b_o1 = select_strag_bucket(n1);
-                coh.b_opp = b_o0;
-                coh.b_opp_strag = b_o1;
-                coh.eps_bufs[static_cast<std::size_t>(main_b_id)]->zero_slot_range(n0, b_o0);
-                coh.eps_bufs[static_cast<std::size_t>(strag_b_id)]->zero_slot_range(n1, b_o1);
+                coh.b_opp = ext_pool_detail::select_bucket(n0, b_opp_buckets);
+                coh.b_opp_strag = select_strag_bucket(n1);
             } else if (n0 == 0 && n1 > 0) {
                 for (int i = 0; i < n1; ++i) {
                     coh.opp_nn_lanes[static_cast<std::size_t>(i)] =
@@ -4439,10 +4651,8 @@ private:
                 coh.n_opp_strag = 0;
                 coh.eps_active_bucket = strag_b_id;
                 coh.eps_strag_bucket = -1;
-                const int b_o = ext_pool_detail::select_bucket(n1, b_opp_buckets);
-                coh.b_opp = b_o;
+                coh.b_opp = ext_pool_detail::select_bucket(n1, b_opp_buckets);
                 coh.b_opp_strag = 0;
-                coh.eps_bufs[static_cast<std::size_t>(strag_b_id)]->zero_slot_range(n1, b_o);
             } else if (n0 > 0) {
                 for (int i = 0; i < n0; ++i) {
                     coh.opp_nn_lanes[static_cast<std::size_t>(i)] =
@@ -4453,44 +4663,137 @@ private:
                 coh.n_opp_strag = 0;
                 coh.eps_active_bucket = main_b_id;
                 coh.eps_strag_bucket = -1;
-                const int b_o = ext_pool_detail::select_bucket(n0, b_opp_buckets);
-                coh.b_opp = b_o;
+                coh.b_opp = ext_pool_detail::select_bucket(n0, b_opp_buckets);
                 coh.b_opp_strag = 0;
-                coh.eps_bufs[static_cast<std::size_t>(main_b_id)]->zero_slot_range(n0, b_o);
             }
+
             coh.eps_2d_main.valid = false;
             coh.eps_2d_strag.valid = false;
             coh.eps_flat_main.valid = false;
             coh.eps_flat_strag.valid = false;
             if (coh.n_opp > 0 && coh.b_opp > 0) {
                 const bool allow_2d_pack = epsilon_2d_pack_.load(std::memory_order_acquire);
-                auto pack_split =
-                    [&](const EpsilonBatchBuffers& eb, int b_pad, Eps2DPack& p2d, EpsFlatPack& pf) {
-                        const bool can_2d = allow_2d_pack && eb.rel_attr_only && eb.max_ev >= 0 &&
-                            eb.max_ev <= 128 && eb.max_tr > 0 && eb.max_tr <= 128 &&
-                            eb.max_act > 0 && eb.max_act <= 63;
-                        if (can_2d) {
-                            pack_epsilon_2d_locked(eb, b_pad, p2d);
-                            pf.valid = false;
-                        } else {
-                            p2d.valid = false;
-                            pack_eps_flat_locked(eb, b_pad, pf);
+                const auto act_bu = static_cast<std::size_t>(coh.eps_active_bucket);
+                EpsilonBatchBuffers& eb_act = *coh.eps_bufs[act_bu];
+                const int n_act_valid = coh.n_opp_main;
+                const int b_act = coh.b_opp;
+                const int z_act_lo = n_act_valid;
+                const int z_act_hi = std::min(b_act, coh.eps_dirty_end[act_bu]);
+
+                const bool has_strag =
+                    (coh.n_opp_strag > 0 && coh.b_opp_strag > 0 && coh.eps_strag_bucket >= 0);
+                const auto str_bu = has_strag ? static_cast<std::size_t>(coh.eps_strag_bucket) : 0U;
+                EpsilonBatchBuffers* const eb_str =
+                    has_strag ? coh.eps_bufs[str_bu].get() : nullptr;
+                const int n_str_valid = coh.n_opp_strag;
+                const int b_str = coh.b_opp_strag;
+                const int z_str_lo = n_str_valid;
+                const int z_str_hi = has_strag ? std::min(b_str, coh.eps_dirty_end[str_bu]) : 0;
+
+                auto can_pack_2d = [&](const EpsilonBatchBuffers& eb) noexcept -> bool {
+                    return allow_2d_pack && eb.rel_attr_only && eb.max_ev >= 0 &&
+                        eb.max_ev <= 128 && eb.max_tr > 0 && eb.max_tr <= 128 && eb.max_act > 0 &&
+                        eb.max_act <= 63;
+                };
+                const bool act_2d = can_pack_2d(eb_act);
+                const bool str_2d = has_strag && can_pack_2d(*eb_str);
+
+                if (act_2d && (!has_strag || str_2d)) {
+                    // Barrier #2 (Fused Pack + Dirty-Tail Zeroing + Hero Pad):
+                    // `job_act`/`job_str` read only `[0, n_valid)` while parallel zeroing clears
+                    // only previously-dirtied padded tail slots `[n_valid, z_hi)` (100% DRF).
+                    Eps2DPackJob job_act{};
+                    job_act.prepare(eb_act, b_act, n_act_valid, coh.eps_2d_main, true);
+                    Eps2DPackJob job_str{};
+                    if (has_strag) {
+                        job_str.prepare(*eb_str, b_str, n_str_valid, coh.eps_2d_strag, true);
+                    }
+                    const int n_act_2d = job_act.total_items();
+                    const int n_str_2d = has_strag ? job_str.total_items() : 0;
+                    constexpr int kZeroChunk = 8;
+                    const int n_z_act = (z_act_hi > z_act_lo)
+                        ? ((z_act_hi - z_act_lo + kZeroChunk - 1) / kZeroChunk)
+                        : 0;
+                    const int n_z_str = (has_strag && z_str_hi > z_str_lo)
+                        ? ((z_str_hi - z_str_lo + kZeroChunk - 1) / kZeroChunk)
+                        : 0;
+                    const int n_h_pad = (n_hero > 0 && b_h > n_hero) ? 1 : 0;
+                    const int total_pack = n_act_2d + n_str_2d + n_z_act + n_z_str + n_h_pad;
+
+                    auto run_pack = [&](int lo, int hi) noexcept {
+                        for (int idx = lo; idx < hi; ++idx) {
+                            if (idx < n_act_2d) {
+                                job_act.run_item(idx);
+                            } else if (idx < n_act_2d + n_str_2d) {
+                                job_str.run_item(idx - n_act_2d);
+                            } else if (idx < n_act_2d + n_str_2d + n_z_act) {
+                                const int ci = idx - n_act_2d - n_str_2d;
+                                const int slo = z_act_lo + ci * kZeroChunk;
+                                eb_act.zero_slot_range(slo, std::min(slo + kZeroChunk, z_act_hi));
+                            } else if (idx < n_act_2d + n_str_2d + n_z_act + n_z_str) {
+                                const int ci = idx - n_act_2d - n_str_2d - n_z_act;
+                                const int slo = z_str_lo + ci * kZeroChunk;
+                                eb_str->zero_slot_range(slo, std::min(slo + kZeroChunk, z_str_hi));
+                            } else {
+                                pad_hero_if_needed();
+                            }
                         }
                     };
-                pack_split(
-                    *coh.eps_bufs[static_cast<std::size_t>(coh.eps_active_bucket)],
-                    coh.b_opp,
-                    coh.eps_2d_main,
-                    coh.eps_flat_main
-                );
-                if (coh.n_opp_strag > 0 && coh.b_opp_strag > 0 && coh.eps_strag_bucket >= 0) {
-                    pack_split(
-                        *coh.eps_bufs[static_cast<std::size_t>(coh.eps_strag_bucket)],
-                        coh.b_opp_strag,
-                        coh.eps_2d_strag,
-                        coh.eps_flat_strag
-                    );
+                    if (total_pack <= 2) {
+                        run_pack(0, total_pack);
+                    } else {
+                        pool_.parallel_for_dynamic(total_pack, 2, run_pack);
+                    }
+                    if (z_act_hi >= coh.eps_dirty_end[act_bu]) {
+                        coh.eps_dirty_end[act_bu] = n_act_valid;
+                    }
+                    if (has_strag && z_str_hi >= coh.eps_dirty_end[str_bu]) {
+                        coh.eps_dirty_end[str_bu] = n_str_valid;
+                    }
+                } else {
+                    pad_hero_if_needed();
+                    auto zero_exec = [&](int total, const auto& fn) {
+                        pool_.parallel_for_dynamic(total, 8, fn);
+                    };
+                    if (z_act_hi > z_act_lo) {
+                        eb_act.zero_slot_range_with_executor(z_act_lo, z_act_hi, zero_exec);
+                    }
+                    if (z_act_hi >= coh.eps_dirty_end[act_bu]) {
+                        coh.eps_dirty_end[act_bu] = n_act_valid;
+                    }
+                    if (has_strag) {
+                        if (z_str_hi > z_str_lo) {
+                            eb_str->zero_slot_range_with_executor(z_str_lo, z_str_hi, zero_exec);
+                        }
+                        if (z_str_hi >= coh.eps_dirty_end[str_bu]) {
+                            coh.eps_dirty_end[str_bu] = n_str_valid;
+                        }
+                    }
+                    if (act_2d) {
+                        pack_epsilon_2d_locked(eb_act, b_act, coh.eps_2d_main, n_act_valid, true);
+                        coh.eps_flat_main.valid = false;
+                    } else {
+                        coh.eps_2d_main.valid = false;
+                        pack_eps_flat_locked(eb_act, b_act, coh.eps_flat_main);
+                    }
+                    if (has_strag) {
+                        if (str_2d) {
+                            pack_epsilon_2d_locked(
+                                *eb_str,
+                                b_str,
+                                coh.eps_2d_strag,
+                                n_str_valid,
+                                true
+                            );
+                            coh.eps_flat_strag.valid = false;
+                        } else {
+                            coh.eps_2d_strag.valid = false;
+                            pack_eps_flat_locked(*eb_str, b_str, coh.eps_flat_strag);
+                        }
+                    }
                 }
+            } else {
+                pad_hero_if_needed();
             }
         } else if (ok == ExtOppKind::kV71) {
             coh.ensure_v71_cap(opp_cap_hint);
@@ -4614,6 +4917,13 @@ private:
         }
     }
 
+    void ensure_eps_scratch_locked() {
+        if (static_cast<int>(eps_scratch_.size()) >= num_threads_) {
+            return;
+        }
+        eps_scratch_.resize(static_cast<std::size_t>(num_threads_));
+    }
+
     void ensure_mortal_caches_locked() {
         if (static_cast<int>(mortal_caches_.size()) >= num_threads_) {
             return;
@@ -4676,21 +4986,21 @@ private:
     std::vector<ext_pool_detail::WorkerCombatAccum> worker_cb_;
     std::vector<ext_pool_detail::WorkerSh3CacheTag> worker_sh3_tag_;
     std::vector<std::unique_ptr<MortalThreadCache>> mortal_caches_;
+    std::vector<detail::ThreadScratch> eps_scratch_;
+    std::vector<std::uint8_t> lane_cls_scratch_;
     std::vector<std::uint8_t> mortal_bucket_tag_;
     std::vector<std::uint16_t> mortal_sp_key_;
-    std::vector<int> mortal_work_order_;
     std::vector<int> mortal_sh3_slots_;
     std::vector<int> mortal_sh3_order_;
     std::vector<int> mortal_non_sh3_order_;
     std::vector<MortalSh3Job> mortal_sh3_jobs_;
     std::vector<MortalSh3Depth1Cand> mortal_sh3_d1_cands_;
+    std::vector<ext_pool_detail::MortalSh3D1Owner> mortal_sh3_d1_owners_;
     std::vector<MortalSh3Task> mortal_sh3_tasks_;
     std::vector<std::uint8_t> eps_lane_ev_est_;
-    std::vector<int> eps_main_lanes_;
-    std::vector<int> eps_strag_lanes_;
     std::vector<int> eps_main_nn_lanes_;
     std::vector<int> eps_strag_nn_lanes_;
-    std::vector<int> eps_quick_tmp_;
+    std::vector<int> eps_ovf_lanes_;
     std::vector<ext_pool_detail::EpsCopyChunk> eps_copy_tasks_;
     std::vector<int> p2_rem_hero_lanes_;
     std::vector<int> p2_rem_hero_dst_slots_;

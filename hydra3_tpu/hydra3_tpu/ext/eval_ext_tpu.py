@@ -2601,11 +2601,16 @@ def create_ext_eval_pool(cfg: ExtEvalConfig, *, is_cpu: bool = False) -> ExtEval
     if req_threads <= 0:
         n_cpus = os.cpu_count() or 0
         if n_cpus > 0:
-            if opp_norm in ("mortal0308", "epsilon760"):
-                # Heavy per-lane SP encoding (longer chunk work per thread): cap at 22
-                # physical Zen-4 cores on 44-vCPU Colab v6e-1 (zero hyperthread contention
-                # and free cores for PJRT H2D Transpose / concurrent Pass-2 encoding).
-                req_threads = min(n_cpus, 22, max(4, n_cpus - 2))
+            if opp_norm == "mortal0308":
+                # ExtWorkPool uses clean 256-iter spin + atomic::wait with no preemption cliff,
+                # and Mortal sh==3 tree search is cache-latency-bound where Zen-4 2-way SMT
+                # excels: 34 threads on 44-vCPU Colab v6e-1 leaves 10 vCPUs free for PJRT H2D
+                # and concurrent Pass-2 encoding.
+                req_threads = min(n_cpus, 34, max(4, n_cpus - 8))
+            elif opp_norm == "epsilon760":
+                # Epsilon-760 host SP + 2D packing benefits from Zen-4 SMT while preserving 16
+                # free vCPUs on 44-vCPU Colab v6e-1 for PJRT 2-stage H2D overlap.
+                req_threads = min(n_cpus, 28, max(4, n_cpus - 12))
             else:
                 # Lighter v71/v72 wire encoding: empirical 12-16 thread ExtWorkPool sweet
                 # spot avoids barrier/cache-line contention on large multi-core hosts.

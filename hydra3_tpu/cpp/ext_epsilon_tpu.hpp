@@ -339,52 +339,101 @@ struct EpsilonBatchBuffers {
         const std::size_t T = static_cast<std::size_t>(max_tr);
         const std::size_t A = static_cast<std::size_t>(max_act);
 
-        std::fill_n(round_cat.data() + base * kEpsRoundCatW, n * kEpsRoundCatW, 0);
-        std::fill_n(round_scalar.data() + base, n, 0.0F);
-        std::fill_n(seat_cat.data() + base * 4U * kEpsSeatCatW, n * 4U * kEpsSeatCatW, 0);
-        std::fill_n(
-            seat_scalar.data() + base * 4U * kEpsSeatScalarW,
-            n * 4U * kEpsSeatScalarW,
-            0.0F
+        std::memset(
+            round_cat.data() + base * kEpsRoundCatW,
+            0,
+            n * kEpsRoundCatW * sizeof(std::int32_t)
         );
-        std::fill_n(tile_cat.data() + base * 34U * kEpsTileCatW, n * 34U * kEpsTileCatW, 0);
+        std::memset(round_scalar.data() + base, 0, n * sizeof(float));
+        std::memset(
+            seat_cat.data() + base * 4U * kEpsSeatCatW,
+            0,
+            n * 4U * kEpsSeatCatW * sizeof(std::int32_t)
+        );
+        std::memset(
+            seat_scalar.data() + base * 4U * kEpsSeatScalarW,
+            0,
+            n * 4U * kEpsSeatScalarW * sizeof(float)
+        );
+        std::memset(
+            tile_cat.data() + base * 34U * kEpsTileCatW,
+            0,
+            n * 34U * kEpsTileCatW * sizeof(std::int32_t)
+        );
         if (E > 0U) {
-            std::fill_n(event_cat.data() + base * E * kEpsEventCatW, n * E * kEpsEventCatW, 0);
-            std::fill_n(event_scalar.data() + base * E, n * E, 0.0F);
+            std::memset(
+                event_cat.data() + base * E * kEpsEventCatW,
+                0,
+                n * E * kEpsEventCatW * sizeof(std::int32_t)
+            );
+            std::memset(event_scalar.data() + base * E, 0, n * E * sizeof(float));
         }
         if (rel_attr_only) {
-            std::fill_n(
+            std::memset(
                 rel_attr.data() + base * S * kEpsRelAttrW,
-                n * S * kEpsRelAttrW,
-                std::int16_t{0}
+                0,
+                n * S * kEpsRelAttrW * sizeof(std::int16_t)
             );
         } else {
-            std::fill_n(rel_codes.data() + base * S * S * 2U, n * S * S * 2U, std::int16_t{0});
+            std::memset(
+                rel_codes.data() + base * S * S * 2U,
+                0,
+                n * S * S * 2U * sizeof(std::int16_t)
+            );
         }
-        std::fill_n(trans_cat.data() + base * T * kEpsTransCatW, n * T * kEpsTransCatW, 0);
-        std::fill_n(
+        std::memset(
+            trans_cat.data() + base * T * kEpsTransCatW,
+            0,
+            n * T * kEpsTransCatW * sizeof(std::int32_t)
+        );
+        std::memset(
             trans_scalar.data() + base * T * kEpsTransScalarW,
-            n * T * kEpsTransScalarW,
-            0.0F
+            0,
+            n * T * kEpsTransScalarW * sizeof(float)
         );
-        std::fill_n(trans_code.data() + base * T * kEpsFixed, n * T * kEpsFixed, 0);
-        std::fill_n(
+        std::memset(
+            trans_code.data() + base * T * kEpsFixed,
+            0,
+            n * T * kEpsFixed * sizeof(std::int32_t)
+        );
+        std::memset(
             discard_exact.data() + base * T * kEpsDiscardExactW,
-            n * T * kEpsDiscardExactW,
-            0.0F
+            0,
+            n * T * kEpsDiscardExactW * sizeof(float)
         );
-        std::fill_n(action_col.data() + base * A * kEpsActionColW, n * A * kEpsActionColW, 0);
-        std::fill_n(
+        std::memset(
+            action_col.data() + base * A * kEpsActionColW,
+            0,
+            n * A * kEpsActionColW * sizeof(std::int32_t)
+        );
+        std::memset(
             action_exact.data() + base * A * kEpsActionExactW,
-            n * A * kEpsActionExactW,
-            0.0F
+            0,
+            n * A * kEpsActionExactW * sizeof(float)
         );
-        std::fill_n(prior.data() + base * A, n * A, 0.0F);
-        std::fill_n(n_events.data() + base, n, 0);
-        std::fill_n(n_trans.data() + base, n, 0);
-        std::fill_n(n_actions.data() + base, n, 0);
+        std::memset(prior.data() + base * A, 0, n * A * sizeof(float));
+        std::memset(n_events.data() + base, 0, n * sizeof(std::int32_t));
+        std::memset(n_trans.data() + base, 0, n * sizeof(std::int32_t));
+        std::memset(n_actions.data() + base, 0, n * sizeof(std::int32_t));
         std::fill_n(cand_mahcu_actions.data() + base * A, n * A, -1);
-        std::fill_n(slot_overflow.data() + base, n, std::uint8_t{0U});
+        std::memset(slot_overflow.data() + base, 0, n * sizeof(std::uint8_t));
+    }
+
+    template <typename ParallelForFn>
+    void zero_slot_range_with_executor(int start_slot, int end_slot, ParallelForFn&& parallel_for) {
+        const int lo = std::max(0, start_slot);
+        const int hi = std::min(max_batch, end_slot);
+        const int total = hi - lo;
+        if (total <= 0) {
+            return;
+        }
+        if (total < 16) {
+            zero_slot_range(lo, hi);
+            return;
+        }
+        parallel_for(total, [this, lo](int sub_lo, int sub_hi) noexcept {
+            zero_slot_range(lo + sub_lo, lo + sub_hi);
+        });
     }
 };
 
@@ -1529,7 +1578,7 @@ struct EncodeStats {
 };
 
 // Scratch workspace allocated once per worker thread / call to avoid heap churn.
-struct ThreadScratch {
+struct alignas(64) ThreadScratch {
     RawEv raw[108] = {};
     PubEv pub[kEpsMaxEvents] = {};
     i16 raw_to_pos[108] = {};
@@ -2625,6 +2674,11 @@ inline EncodeStats encode_state_into_row(
             }
         }
         if (li.kind == 6U) {
+            if (static_cast<int>(li.rep) == i) {
+                for (int k = 0; k < 6; ++k) {
+                    sc_ws.riichi_delta[i][k] = 0.0F;
+                }
+            }
             for (int j = 0; j < n_act; ++j) {
                 if (sc_ws.legal[j].kind == 0U && sc_ws.legal[j].tile == li.tile &&
                     sc_ws.legal[j].sel == li.sel) {
@@ -2731,6 +2785,11 @@ inline EncodeStats encode_state_into_row(
             eps_eval_win_facts(ps, tables, dora_i8, sc_ws.legal[i].kind == 7U, win_exact, win_cat);
             break;
         }
+    }
+
+    if (n_trans == 0) {
+        sc_ws.sh_min[0] = 0;
+        sc_ws.live_uk[0] = 0U;
     }
 
     // Step 3: Transition feature encoding (ShapeAnalysis, hitWithin, WaitProjection, TRANSITION_CODE)
@@ -3564,6 +3623,49 @@ inline bool encode_epsilon_single(
     return true;
 }
 
+// Encodes one non-trivial state into `out` at `slot` using a caller-owned per-worker
+// `detail::ThreadScratch` (eliminating per-chunk ~10 KB stack zero-initialization).
+inline void encode_epsilon_slot_into_batch(
+    const mahcu::State& state,
+    const mahcu::Tables& tables,
+    EpsilonBatchBuffers& out,
+    int slot,
+    detail::ThreadScratch& ws
+) noexcept {
+    const detail::RowWritePointers ptrs = detail::make_batch_slot_ptrs(out, slot);
+    const detail::EncodeStats st = detail::encode_state_into_row(state, tables, ptrs, ws, true);
+    const auto su = static_cast<std::size_t>(slot);
+    out.n_events[su] = st.n_events;
+    out.n_trans[su] = st.n_trans;
+    out.n_actions[su] = st.n_actions;
+    out.slot_overflow[su] = st.overflow ? 1U : 0U;
+}
+
+inline void finalize_epsilon_batch_stats(EpsilonBatchBuffers& out, int n_nn) noexcept {
+    out.n_nn = n_nn;
+    int max_e = 0;
+    int max_t = 0;
+    int max_a = 0;
+    int ovf = 0;
+    for (int slot = 0; slot < n_nn; ++slot) {
+        const std::size_t u = static_cast<std::size_t>(slot);
+        if (out.n_events[u] > max_e) {
+            max_e = out.n_events[u];
+        }
+        if (out.n_trans[u] > max_t) {
+            max_t = out.n_trans[u];
+        }
+        if (out.n_actions[u] > max_a) {
+            max_a = out.n_actions[u];
+        }
+        ovf += static_cast<int>(out.slot_overflow[u]);
+    }
+    out.actual_max_ev = max_e;
+    out.actual_max_tr = max_t;
+    out.actual_max_act = max_a;
+    out.overflow_count = ovf;
+}
+
 // Lock-free batch preparation accepting any external parallel-for executor (e.g. MahCuTpuPool's
 // persistent WorkPool). Returns compacted `n_nn` lanes written to `out` slots `[0, n_nn)`.
 template <typename ParallelForFn>
@@ -3601,23 +3703,48 @@ inline int prepare_epsilon_batch_with_executor(
     // Pass 1: Deterministic O(n_active) trivial-bypass filter -> disjoint NN slot assignment.
     std::vector<int> nn_lanes;
     nn_lanes.reserve(static_cast<std::size_t>(n_active));
-    for (int i = 0; i < n_active; ++i) {
-        const int lane = (active_lanes != nullptr) ? active_lanes[i] : i;
-        int qa = -1;
-        if (detail::check_trivial_fast(states[lane], qa)) {
-            out.quick_action[static_cast<std::size_t>(i)] = qa;
+    if (n_active >= 64) {
+        parallel_for(n_active, [&](int lo, int hi) noexcept {
+            for (int i = lo; i < hi; ++i) {
+                const int lane = (active_lanes != nullptr) ? active_lanes[i] : i;
+                int qa = -1;
+                out.quick_action[static_cast<std::size_t>(i)] =
+                    detail::check_trivial_fast(states[lane], qa) ? qa : -1;
+            }
+        });
+        for (int i = 0; i < n_active; ++i) {
+            const int qa = out.quick_action[static_cast<std::size_t>(i)];
             if (out_quick_actions != nullptr) {
                 out_quick_actions[i] = qa;
             }
-        } else {
-            out.quick_action[static_cast<std::size_t>(i)] = -1;
-            if (out_quick_actions != nullptr) {
-                out_quick_actions[i] = -1;
+            if (qa < 0) {
+                const int lane = (active_lanes != nullptr) ? active_lanes[i] : i;
+                const int slot = static_cast<int>(nn_lanes.size());
+                nn_lanes.push_back(lane);
+                if (out_nn_lanes != nullptr) {
+                    out_nn_lanes[slot] = lane;
+                }
             }
-            const int slot = static_cast<int>(nn_lanes.size());
-            nn_lanes.push_back(lane);
-            if (out_nn_lanes != nullptr) {
-                out_nn_lanes[slot] = lane;
+        }
+    } else {
+        for (int i = 0; i < n_active; ++i) {
+            const int lane = (active_lanes != nullptr) ? active_lanes[i] : i;
+            int qa = -1;
+            if (detail::check_trivial_fast(states[lane], qa)) {
+                out.quick_action[static_cast<std::size_t>(i)] = qa;
+                if (out_quick_actions != nullptr) {
+                    out_quick_actions[i] = qa;
+                }
+            } else {
+                out.quick_action[static_cast<std::size_t>(i)] = -1;
+                if (out_quick_actions != nullptr) {
+                    out_quick_actions[i] = -1;
+                }
+                const int slot = static_cast<int>(nn_lanes.size());
+                nn_lanes.push_back(lane);
+                if (out_nn_lanes != nullptr) {
+                    out_nn_lanes[slot] = lane;
+                }
             }
         }
     }
@@ -3633,41 +3760,15 @@ inline int prepare_epsilon_batch_with_executor(
     }
 
     // Per-slot summary arrays keep Pass 2 100% lock-free & atomic-free across worker threads.
-    parallel_for(n_nn, [&](int lo, int hi) {
+    parallel_for(n_nn, [&](int lo, int hi) noexcept {
         detail::ThreadScratch ws{};
         for (int slot = lo; slot < hi; ++slot) {
             const int lane = nn_lanes[static_cast<std::size_t>(slot)];
-            const detail::RowWritePointers ptrs = detail::make_batch_slot_ptrs(out, slot);
-            const detail::EncodeStats st =
-                detail::encode_state_into_row(states[lane], tables, ptrs, ws, true);
-            out.n_events[static_cast<std::size_t>(slot)] = st.n_events;
-            out.n_trans[static_cast<std::size_t>(slot)] = st.n_trans;
-            out.n_actions[static_cast<std::size_t>(slot)] = st.n_actions;
-            out.slot_overflow[static_cast<std::size_t>(slot)] = st.overflow ? 1U : 0U;
+            encode_epsilon_slot_into_batch(states[lane], tables, out, slot, ws);
         }
     });
 
-    int max_e = 0;
-    int max_t = 0;
-    int max_a = 0;
-    int ovf = 0;
-    for (int slot = 0; slot < n_nn; ++slot) {
-        const std::size_t u = static_cast<std::size_t>(slot);
-        if (out.n_events[u] > max_e) {
-            max_e = out.n_events[u];
-        }
-        if (out.n_trans[u] > max_t) {
-            max_t = out.n_trans[u];
-        }
-        if (out.n_actions[u] > max_a) {
-            max_a = out.n_actions[u];
-        }
-        ovf += static_cast<int>(out.slot_overflow[u]);
-    }
-    out.actual_max_ev = max_e;
-    out.actual_max_tr = max_t;
-    out.actual_max_act = max_a;
-    out.overflow_count = ovf;
+    finalize_epsilon_batch_stats(out, n_nn);
     return n_nn;
 }
 

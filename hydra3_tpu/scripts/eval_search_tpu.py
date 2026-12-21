@@ -5033,6 +5033,9 @@ class _FlatPubSplitSpec(NamedTuple):
     max_ev: int
     md: int
     meta: int
+    s_tail: int
+    total_words: int
+    vpub_bf16_end: int
 
 
 class _FlatBootSplitSpec(NamedTuple):
@@ -5044,56 +5047,40 @@ class _FlatBootSplitSpec(NamedTuple):
     ev: int
     max_ev: int
     meta: int
+    s_tail: int
+    total_words: int
 
 
 def _slice_flat_pub_actor_views(
     flat_u32: np.ndarray, spec: _FlatPubSplitSpec, bf16_dtype: np.dtype[Any]
-) -> tuple[np.ndarray, ...]:
-    """Slice zero-copy native-dtype Stage-2 actor views from 1D `flat_u32` (0 TPU bitcasts)."""
-    b = spec.b_loc
-    tok_bf = flat_u32[spec.mt : spec.mt + (b * 39 * 128) // 2].view(bf16_dtype)
-    ev_u = flat_u32[spec.me : spec.me + b * spec.max_ev].reshape(b, spec.max_ev)
-    el_i = flat_u32[spec.meta : spec.meta + b].view(np.int32)
-    db_i = flat_u32[spec.md : spec.md + (b * 32 * 16) // 4].view(np.int8).reshape(b, 32, 16)
-    lc_i = flat_u32[spec.meta + b : spec.meta + 2 * b].view(np.int32)
-    if spec.mext_s >= 0 and spec.mcf_s >= 0:
-        ext_bf = flat_u32[spec.mext_s : spec.mext_s + spec.n_ext_u32].view(bf16_dtype)
-        cf_bf = flat_u32[spec.mcf_s : spec.mcf_s + spec.n_cf_u32].view(bf16_dtype)
-        return (tok_bf, ev_u, el_i, db_i, lc_i, ext_bf, cf_bf)
-    if spec.mext_s >= 0:
-        ext_bf = flat_u32[spec.mext_s : spec.mext_s + spec.n_ext_u32].view(bf16_dtype)
-        return (tok_bf, ev_u, el_i, db_i, lc_i, ext_bf)
-    return (tok_bf, ev_u, el_i, db_i, lc_i)
+) -> tuple[np.ndarray, np.ndarray]:
+    """Slice 2 contiguous 1D views `(bf16_1d, tail_u32_1d)` (0 PJRT tile-pad, 0 bf16 bitcast)."""
+    return (
+        flat_u32[: spec.s_tail].view(bf16_dtype),
+        flat_u32[spec.s_tail : spec.total_words],
+    )
 
 
 def _slice_flat_pub_vpub_views(
     flat_u32: np.ndarray, spec: _FlatPubSplitSpec, bf16_dtype: np.dtype[Any]
-) -> tuple[np.ndarray, ...]:
-    """Slice zero-copy native-dtype V_pub views from 1D `flat_u32` (skips cand_feat & desc_bk)."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Slice strictly 1D V_pub views `(bf16_1d, ev_u32_1d, el_i32_1d)` (skips cand_feat & desc_bk)."""
     b = spec.b_loc
-    tok_bf = flat_u32[spec.mt : spec.mt + (b * 39 * 128) // 2].view(bf16_dtype)
-    ev_u = flat_u32[spec.me : spec.me + b * spec.max_ev].reshape(b, spec.max_ev)
-    el_i = flat_u32[spec.meta : spec.meta + b].view(np.int32)
-    if spec.mext_s >= 0:
-        ext_bf = flat_u32[spec.mext_s : spec.mext_s + spec.n_ext_u32].view(bf16_dtype)
-        return (tok_bf, ev_u, el_i, ext_bf)
-    return (tok_bf, ev_u, el_i)
+    return (
+        flat_u32[: spec.vpub_bf16_end].view(bf16_dtype),
+        flat_u32[spec.me : spec.me + b * spec.max_ev],
+        flat_u32[spec.meta : spec.meta + b].view(np.int32),
+    )
 
 
 def _slice_flat_boot_views(
     flat_u32: np.ndarray, spec: _FlatBootSplitSpec, bf16_dtype: np.dtype[Any]
-) -> tuple[np.ndarray, ...]:
-    """Slice zero-copy native-dtype PrivQ boot views from 1D `flat_u32` (0 TPU bitcasts)."""
-    b = spec.b_loc
-    tok_bf = flat_u32[spec.tp : spec.tp + (b * 39 * 128) // 2].view(bf16_dtype)
-    priv_bf = flat_u32[spec.pe : spec.pe + (b * 39 * 16) // 2].view(bf16_dtype)
-    ev_u = flat_u32[spec.ev : spec.ev + b * spec.max_ev].reshape(b, spec.max_ev)
-    el_i = flat_u32[spec.meta : spec.meta + b].view(np.int32)
-    rh_i = flat_u32[spec.meta + b : spec.meta + 2 * b].view(np.int32)
-    if spec.bext_s >= 0:
-        ext_bf = flat_u32[spec.bext_s : spec.bext_s + spec.n_ext_u32].view(bf16_dtype)
-        return (tok_bf, priv_bf, ev_u, el_i, rh_i, ext_bf)
-    return (tok_bf, priv_bf, ev_u, el_i, rh_i)
+) -> tuple[np.ndarray, np.ndarray]:
+    """Slice 2 contiguous 1D views `(bf16_1d, tail_u32_1d)` from boot `flat_u32` (0 tile-pad)."""
+    return (
+        flat_u32[: spec.s_tail].view(bf16_dtype),
+        flat_u32[spec.s_tail : spec.total_words],
+    )
 
 
 class NativeBeliefSearchAdapter:
@@ -8131,10 +8118,11 @@ def evaluate_search_tpu(
 
         if getattr(mext, "BeliefSearchPool", None) is None:
             raise RuntimeError("`_mahcu_tpu_ext.BeliefSearchPool` missing in this build.")
+        n_cpus = int(os.cpu_count() or 12)
         n_thr = (
             int(cfg.num_threads)
             if int(cfg.num_threads) > 0
-            else min(16, max(4, (os.cpu_count() or 12) // 2))
+            else (min(24, max(4, n_cpus - 8)) if n_cpus >= 24 else min(24, max(4, n_cpus)))
         )
         if is_v73:
             sp_cpp = mext.BeliefSearchPool(
@@ -8172,8 +8160,10 @@ def evaluate_search_tpu(
                 if b_sz < 16:
                     continue
                 b_slices = _call_slices_fn(fps_fn, b_sz, 0, wire_version=wire_v)
-                s2_actor_flat_words[b_sz] = int(b_slices["total_words"][1])
+                total_pub_u32 = int(b_slices["total_words"][1])
+                s2_actor_flat_words[b_sz] = total_pub_u32
                 s_mt = _flat_slice_start(b_slices, "maj_tok_u16")
+                n_tok_s2 = (b_sz * 39 * 128) // 2
                 n_ext_s2 = (b_sz * 39 * TOK_EXT_COLS_V73) // 2
                 n_cf_s2 = (b_sz * 32 * CAND_FEAT_COLS_V73) // 2
                 s_mext = (
@@ -8189,126 +8179,305 @@ def evaluate_search_tpu(
                 s_me = _flat_slice_start(b_slices, "maj_ev_u32")
                 s_md = _flat_slice_start(b_slices, "maj_desc_bk_i8")
                 s_meta = _flat_slice_start(b_slices, "meta_i32")
-                s2_pub_split_specs[b_sz] = _FlatPubSplitSpec(
-                    b_loc=b_sz,
-                    mt=s_mt,
-                    mext_s=s_mext,
-                    n_ext_u32=n_ext_s2,
-                    mcf_s=s_mcf,
-                    n_cf_u32=n_cf_s2,
-                    me=s_me,
-                    max_ev=max_ev,
-                    md=s_md,
-                    meta=s_meta,
+                s_tail_pub = min(s_me, s_md, s_meta)
+                vpub_bf16_end = (
+                    max(s_mt + n_tok_s2, s_mext + n_ext_s2) if s_mext >= 0 else (s_mt + n_tok_s2)
                 )
+                can_split_pub = (
+                    s_mt >= 0
+                    and (s_mt + n_tok_s2) <= s_tail_pub
+                    and (s_mext < 0 or (s_mext + n_ext_s2) <= s_tail_pub)
+                    and (s_mcf < 0 or (s_mcf + n_cf_s2) <= s_tail_pub)
+                    and s_tail_pub < total_pub_u32
+                    and (s_me + b_sz * max_ev) <= total_pub_u32
+                    and (s_md + (b_sz * 32 * 16) // 4) <= total_pub_u32
+                    and (s_meta + 2 * b_sz) <= total_pub_u32
+                )
+                if can_split_pub:
+                    pub_spec = _FlatPubSplitSpec(
+                        b_loc=b_sz,
+                        mt=s_mt,
+                        mext_s=s_mext,
+                        n_ext_u32=n_ext_s2,
+                        mcf_s=s_mcf,
+                        n_cf_u32=n_cf_s2,
+                        me=s_me,
+                        max_ev=max_ev,
+                        md=s_md,
+                        meta=s_meta,
+                        s_tail=s_tail_pub,
+                        total_words=total_pub_u32,
+                        vpub_bf16_end=vpub_bf16_end,
+                    )
+                    s2_pub_split_specs[b_sz] = pub_spec
 
-                def _make_actor_flat_b(
-                    b_loc: int, has_ext: bool, has_cf: bool
-                ) -> Callable[..., Any]:
-                    @jax.jit
-                    def _fn(
-                        h_inf: Any,
-                        ban_rii: jax.Array,
-                        tok_bf16_1d: jax.Array,
-                        ev_u: jax.Array,
-                        el_i: jax.Array,
-                        db_i: jax.Array,
-                        lc_i: jax.Array,
-                        ext_bf16_1d: jax.Array | None = None,
-                        cf_bf16_1d: jax.Array | None = None,
-                    ) -> jax.Array:
-                        tok_bf = tok_bf16_1d.reshape(b_loc, 39, 128)
-                        ext_bf = (
-                            ext_bf16_1d.reshape(b_loc, 39, TOK_EXT_COLS_V73)
-                            if (has_ext and ext_bf16_1d is not None)
-                            else None
-                        )
-                        cf_bf = (
-                            cf_bf16_1d.reshape(b_loc, 32, CAND_FEAT_COLS_V73)
-                            if (has_cf and cf_bf16_1d is not None)
-                            else None
-                        )
-                        lc_safe = jnp.maximum(lc_i, jnp.int32(1))
-                        out = forward_model(
-                            eval_infer_params_to_dict(h_inf),
-                            hero_cfg,
-                            tok_bf,
-                            tokens_ext_bf16=ext_bf,
-                            events_u32=ev_u,
-                            event_lens=el_i,
-                            desc_bk=db_i,
-                            cand_feat_bf16=cf_bf,
-                            legal_counts=lc_safe,
-                            return_dense_bk=True,
-                            skip_value_head=True,
-                            skip_belief_heads=True,
-                            kernel_ops=rkops,
-                        )
-                        assert out.action_logits is not None
-                        valid = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_safe[:, None]
-                        is_rii_a = (
-                            db_i[:, :, _DESC_COL_KIND] == jnp.int8(_KIND_RIICHI_DISCARD)
-                        ) | (db_i[:, :, _DESC_COL_DECLARE_RIICHI] > jnp.int8(0))
-                        non_rii_ok = valid & (~is_rii_a)
-                        apply_ban = ban_rii.astype(jnp.bool_) & jnp.any(non_rii_ok, axis=-1)
-                        eff_valid = jnp.where(apply_ban[:, None], non_rii_ok, valid)
-                        return jnp.argmax(
-                            jnp.where(
-                                eff_valid,
-                                out.action_logits.astype(jnp.float32),
-                                jnp.float32(-1.0e30),
-                            ),
-                            axis=-1,
-                        ).astype(jnp.int32)
+                    def _make_actor_split_b(spec: _FlatPubSplitSpec) -> Callable[..., Any]:
+                        b_loc = spec.b_loc
+                        ev_cols = spec.max_ev
+                        mt_bf = spec.mt * 2
+                        n_tok_bf = b_loc * 39 * 128
+                        mext_bf = spec.mext_s * 2 if spec.mext_s >= 0 else -1
+                        n_ext_bf = spec.n_ext_u32 * 2
+                        mcf_bf = spec.mcf_s * 2 if spec.mcf_s >= 0 else -1
+                        n_cf_bf = spec.n_cf_u32 * 2
+                        me_rel = spec.me - spec.s_tail
+                        md_rel = spec.md - spec.s_tail
+                        meta_rel = spec.meta - spec.s_tail
 
-                    return _fn
-
-                s2_actor_flat_jits[b_sz] = _make_actor_flat_b(b_sz, s_mext >= 0, s_mcf >= 0)
-
-                if cfg.open_leaf_mode == "vpub_actor":
-
-                    def _make_vpub_flat_b(b_loc: int, has_ext: bool) -> Callable[..., Any]:
                         @jax.jit
                         def _fn(
-                            vp_inf: Any,
-                            tok_bf16_1d: jax.Array,
-                            ev_u: jax.Array,
-                            el_i: jax.Array,
-                            ext_bf16_1d: jax.Array | None = None,
+                            h_inf: Any,
+                            ban_rii: jax.Array,
+                            bf16_1d: jax.Array,
+                            tail_u32: jax.Array,
                         ) -> jax.Array:
-                            tok_bf = tok_bf16_1d.reshape(b_loc, 39, 128)
+                            tok_bf = bf16_1d[mt_bf : mt_bf + n_tok_bf].reshape(b_loc, 39, 128)
                             ext_bf = (
-                                ext_bf16_1d.reshape(b_loc, 39, TOK_EXT_COLS_V73)
-                                if (has_ext and ext_bf16_1d is not None)
+                                bf16_1d[mext_bf : mext_bf + n_ext_bf].reshape(
+                                    b_loc, 39, TOK_EXT_COLS_V73
+                                )
+                                if mext_bf >= 0
                                 else None
                             )
+                            cf_bf = (
+                                bf16_1d[mcf_bf : mcf_bf + n_cf_bf].reshape(
+                                    b_loc, 32, CAND_FEAT_COLS_V73
+                                )
+                                if mcf_bf >= 0
+                                else None
+                            )
+                            ev_u = tail_u32[me_rel : me_rel + b_loc * ev_cols].reshape(
+                                b_loc, ev_cols
+                            )
+                            db_i = lax.bitcast_convert_type(
+                                tail_u32[md_rel : md_rel + (b_loc * 32 * 16) // 4], jnp.int8
+                            ).reshape(b_loc, 32, 16)
+                            meta_i = lax.bitcast_convert_type(
+                                tail_u32[meta_rel : meta_rel + 2 * b_loc], jnp.int32
+                            )
+                            el_i = meta_i[0:b_loc]
+                            lc_safe = jnp.maximum(meta_i[b_loc : 2 * b_loc], jnp.int32(1))
                             out = forward_model(
-                                boot_val_infer_params_to_dict(vp_inf),
-                                vpub_cfg,
+                                eval_infer_params_to_dict(h_inf),
+                                hero_cfg,
                                 tok_bf,
                                 tokens_ext_bf16=ext_bf,
                                 events_u32=ev_u,
                                 event_lens=el_i,
-                                skip_value_head=False,
+                                desc_bk=db_i,
+                                cand_feat_bf16=cf_bf,
+                                legal_counts=lc_safe,
+                                return_dense_bk=True,
+                                skip_value_head=True,
                                 skip_belief_heads=True,
-                                kernel_ops=vpub_rkops,
+                                kernel_ops=rkops,
                             )
-                            assert out.rank4_logits is not None
-                            rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
-                            return jnp.einsum("nsr,r->ns", rp, u4_d)
+                            assert out.action_logits is not None
+                            valid = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_safe[:, None]
+                            is_rii_a = (
+                                db_i[:, :, _DESC_COL_KIND] == jnp.int8(_KIND_RIICHI_DISCARD)
+                            ) | (db_i[:, :, _DESC_COL_DECLARE_RIICHI] > jnp.int8(0))
+                            non_rii_ok = valid & (~is_rii_a)
+                            apply_ban = ban_rii.astype(jnp.bool_) & jnp.any(non_rii_ok, axis=-1)
+                            eff_valid = jnp.where(apply_ban[:, None], non_rii_ok, valid)
+                            return jnp.argmax(
+                                jnp.where(
+                                    eff_valid,
+                                    out.action_logits.astype(jnp.float32),
+                                    jnp.float32(-1.0e30),
+                                ),
+                                axis=-1,
+                            ).astype(jnp.int32)
 
                         return _fn
 
-                    s2_vpub_flat_jits[b_sz] = _make_vpub_flat_b(b_sz, s_mext >= 0)
+                    s2_actor_flat_jits[b_sz] = _make_actor_split_b(pub_spec)
+
+                    if cfg.open_leaf_mode == "vpub_actor":
+
+                        def _make_vpub_split_b(spec: _FlatPubSplitSpec) -> Callable[..., Any]:
+                            b_loc = spec.b_loc
+                            ev_cols = spec.max_ev
+                            mt_bf = spec.mt * 2
+                            n_tok_bf = b_loc * 39 * 128
+                            mext_bf = spec.mext_s * 2 if spec.mext_s >= 0 else -1
+                            n_ext_bf = spec.n_ext_u32 * 2
+
+                            @jax.jit
+                            def _fn(
+                                vp_inf: Any,
+                                vpub_bf16_1d: jax.Array,
+                                ev_u32_1d: jax.Array,
+                                el_i32_1d: jax.Array,
+                            ) -> jax.Array:
+                                tok_bf = vpub_bf16_1d[mt_bf : mt_bf + n_tok_bf].reshape(
+                                    b_loc, 39, 128
+                                )
+                                ext_bf = (
+                                    vpub_bf16_1d[mext_bf : mext_bf + n_ext_bf].reshape(
+                                        b_loc, 39, TOK_EXT_COLS_V73
+                                    )
+                                    if mext_bf >= 0
+                                    else None
+                                )
+                                ev_u = ev_u32_1d.reshape(b_loc, ev_cols)
+                                out = forward_model(
+                                    boot_val_infer_params_to_dict(vp_inf),
+                                    vpub_cfg,
+                                    tok_bf,
+                                    tokens_ext_bf16=ext_bf,
+                                    events_u32=ev_u,
+                                    event_lens=el_i32_1d,
+                                    skip_value_head=False,
+                                    skip_belief_heads=True,
+                                    kernel_ops=vpub_rkops,
+                                )
+                                assert out.rank4_logits is not None
+                                rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
+                                return jnp.einsum("nsr,r->ns", rp, u4_d)
+
+                            return _fn
+
+                        s2_vpub_flat_jits[b_sz] = _make_vpub_split_b(pub_spec)
+                else:
+
+                    def _make_actor_flat_b(
+                        b_loc: int,
+                        mt: int,
+                        mext_s: int,
+                        mcf_s: int,
+                        me: int,
+                        md: int,
+                        meta: int,
+                    ) -> Callable[..., Any]:
+                        @jax.jit
+                        def _fn(h_inf: Any, flat_u32: jax.Array, ban_rii: jax.Array) -> jax.Array:
+                            tok_bf = lax.bitcast_convert_type(
+                                flat_u32[mt : mt + (b_loc * 39 * 128) // 2], jnp.bfloat16
+                            ).reshape(b_loc, 39, 128)
+                            ext_bf = (
+                                lax.bitcast_convert_type(
+                                    flat_u32[
+                                        mext_s : mext_s + (b_loc * 39 * TOK_EXT_COLS_V73) // 2
+                                    ],
+                                    jnp.bfloat16,
+                                ).reshape(b_loc, 39, TOK_EXT_COLS_V73)
+                                if mext_s >= 0
+                                else None
+                            )
+                            cf_bf = (
+                                lax.bitcast_convert_type(
+                                    flat_u32[
+                                        mcf_s : mcf_s + (b_loc * 32 * CAND_FEAT_COLS_V73) // 2
+                                    ],
+                                    jnp.bfloat16,
+                                ).reshape(b_loc, 32, CAND_FEAT_COLS_V73)
+                                if mcf_s >= 0
+                                else None
+                            )
+                            ev_u = flat_u32[me : me + b_loc * max_ev].reshape(b_loc, max_ev)
+                            db_i = lax.bitcast_convert_type(
+                                flat_u32[md : md + (b_loc * 32 * 16) // 4], jnp.int8
+                            ).reshape(b_loc, 32, 16)
+                            meta_i = lax.bitcast_convert_type(
+                                flat_u32[meta : meta + 2 * b_loc], jnp.int32
+                            )
+                            el_i = meta_i[0:b_loc]
+                            lc_safe = jnp.maximum(meta_i[b_loc : 2 * b_loc], jnp.int32(1))
+                            out = forward_model(
+                                eval_infer_params_to_dict(h_inf),
+                                hero_cfg,
+                                tok_bf,
+                                tokens_ext_bf16=ext_bf,
+                                events_u32=ev_u,
+                                event_lens=el_i,
+                                desc_bk=db_i,
+                                cand_feat_bf16=cf_bf,
+                                legal_counts=lc_safe,
+                                return_dense_bk=True,
+                                skip_value_head=True,
+                                skip_belief_heads=True,
+                                kernel_ops=rkops,
+                            )
+                            assert out.action_logits is not None
+                            valid = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_safe[:, None]
+                            is_rii_a = (
+                                db_i[:, :, _DESC_COL_KIND] == jnp.int8(_KIND_RIICHI_DISCARD)
+                            ) | (db_i[:, :, _DESC_COL_DECLARE_RIICHI] > jnp.int8(0))
+                            non_rii_ok = valid & (~is_rii_a)
+                            apply_ban = ban_rii.astype(jnp.bool_) & jnp.any(non_rii_ok, axis=-1)
+                            eff_valid = jnp.where(apply_ban[:, None], non_rii_ok, valid)
+                            return jnp.argmax(
+                                jnp.where(
+                                    eff_valid,
+                                    out.action_logits.astype(jnp.float32),
+                                    jnp.float32(-1.0e30),
+                                ),
+                                axis=-1,
+                            ).astype(jnp.int32)
+
+                        return _fn
+
+                    s2_actor_flat_jits[b_sz] = _make_actor_flat_b(
+                        b_sz, s_mt, s_mext, s_mcf, s_me, s_md, s_meta
+                    )
+
+                    if cfg.open_leaf_mode == "vpub_actor":
+
+                        def _make_vpub_flat_b(
+                            b_loc: int, mt: int, mext_s: int, me: int, meta: int
+                        ) -> Callable[..., Any]:
+                            @jax.jit
+                            def _fn(vp_inf: Any, flat_u32: jax.Array) -> jax.Array:
+                                tok_bf = lax.bitcast_convert_type(
+                                    flat_u32[mt : mt + (b_loc * 39 * 128) // 2], jnp.bfloat16
+                                ).reshape(b_loc, 39, 128)
+                                ext_bf = (
+                                    lax.bitcast_convert_type(
+                                        flat_u32[
+                                            mext_s : mext_s + (b_loc * 39 * TOK_EXT_COLS_V73) // 2
+                                        ],
+                                        jnp.bfloat16,
+                                    ).reshape(b_loc, 39, TOK_EXT_COLS_V73)
+                                    if mext_s >= 0
+                                    else None
+                                )
+                                ev_u = flat_u32[me : me + b_loc * max_ev].reshape(b_loc, max_ev)
+                                el_i = lax.bitcast_convert_type(
+                                    flat_u32[meta : meta + b_loc], jnp.int32
+                                )
+                                out = forward_model(
+                                    boot_val_infer_params_to_dict(vp_inf),
+                                    vpub_cfg,
+                                    tok_bf,
+                                    tokens_ext_bf16=ext_bf,
+                                    events_u32=ev_u,
+                                    event_lens=el_i,
+                                    skip_value_head=False,
+                                    skip_belief_heads=True,
+                                    kernel_ops=vpub_rkops,
+                                )
+                                assert out.rank4_logits is not None
+                                rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
+                                return jnp.einsum("nsr,r->ns", rp, u4_d)
+
+                            return _fn
+
+                        s2_vpub_flat_jits[b_sz] = _make_vpub_flat_b(
+                            b_sz, s_mt, s_mext, s_me, s_meta
+                        )
 
         if fbs_fn is not None and need_privq_boot:
             for b_sz in s2_buckets:
                 if b_sz < 16:
                     continue
                 b_slices = _call_slices_fn(fbs_fn, b_sz, wire_version=wire_v)
-                s2_boot_flat_words[b_sz] = int(b_slices["total_words"][1])
+                total_boot_u32 = int(b_slices["total_words"][1])
+                s2_boot_flat_words[b_sz] = total_boot_u32
                 s_tp = _flat_slice_start(b_slices, "tok_pub_u16")
                 s_pe = _flat_slice_start(b_slices, "priv_extra_u16")
+                n_tok_b = (b_sz * 39 * 128) // 2
+                n_priv_b = (b_sz * 39 * 16) // 2
                 n_ext_b = (b_sz * 39 * TOK_EXT_COLS_V73) // 2
                 s_bext = (
                     _flat_slice_start(b_slices, "tok_ext_u16")
@@ -8317,54 +8486,132 @@ def evaluate_search_tpu(
                 )
                 s_ev = _flat_slice_start(b_slices, "ev_u32")
                 s_mt = _flat_slice_start(b_slices, "meta_i32")
-                s2_boot_split_specs[b_sz] = _FlatBootSplitSpec(
-                    b_loc=b_sz,
-                    tp=s_tp,
-                    pe=s_pe,
-                    bext_s=s_bext,
-                    n_ext_u32=n_ext_b,
-                    ev=s_ev,
-                    max_ev=max_ev,
-                    meta=s_mt,
+                s_tail_boot = min(s_ev, s_mt)
+                can_split_boot = (
+                    s_tp >= 0
+                    and (s_tp + n_tok_b) <= s_tail_boot
+                    and s_pe >= 0
+                    and (s_pe + n_priv_b) <= s_tail_boot
+                    and (s_bext < 0 or (s_bext + n_ext_b) <= s_tail_boot)
+                    and s_tail_boot < total_boot_u32
+                    and (s_ev + b_sz * max_ev) <= total_boot_u32
+                    and (s_mt + 2 * b_sz) <= total_boot_u32
                 )
+                if can_split_boot:
+                    boot_spec = _FlatBootSplitSpec(
+                        b_loc=b_sz,
+                        tp=s_tp,
+                        pe=s_pe,
+                        bext_s=s_bext,
+                        n_ext_u32=n_ext_b,
+                        ev=s_ev,
+                        max_ev=max_ev,
+                        meta=s_mt,
+                        s_tail=s_tail_boot,
+                        total_words=total_boot_u32,
+                    )
+                    s2_boot_split_specs[b_sz] = boot_spec
 
-                def _make_boot_flat_b(b_loc: int, has_ext: bool) -> Callable[..., Any]:
-                    @jax.jit
-                    def _fn(
-                        qb_inf: Any,
-                        tok_bf16_1d: jax.Array,
-                        priv_bf16_1d: jax.Array,
-                        ev_u: jax.Array,
-                        el_i: jax.Array,
-                        rh_i: jax.Array,
-                        ext_bf16_1d: jax.Array | None = None,
-                    ) -> jax.Array:
-                        tok_bf = tok_bf16_1d.reshape(b_loc, 39, 128)
-                        priv_bf = priv_bf16_1d.reshape(b_loc, 39, 16)
-                        ext_bf = (
-                            ext_bf16_1d.reshape(b_loc, 39, TOK_EXT_COLS_V73)
-                            if (has_ext and ext_bf16_1d is not None)
-                            else None
-                        )
-                        out = forward_model(
-                            boot_val_infer_params_to_dict(qb_inf),
-                            privq_cfg,
-                            tok_bf,
-                            tokens_priv_extra_bf16=priv_bf,
-                            tokens_ext_bf16=ext_bf,
-                            events_u32=ev_u,
-                            event_lens=el_i,
-                            skip_belief_heads=True,
-                            kernel_ops=privq_rkops,
-                        )
-                        assert out.rank4_logits is not None
-                        rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
-                        idx = jnp.arange(b_loc, dtype=jnp.int32)
-                        return jnp.einsum("nr,r->n", rp[idx, rh_i & 3], u4_d)
+                    def _make_boot_split_b(spec: _FlatBootSplitSpec) -> Callable[..., Any]:
+                        b_loc = spec.b_loc
+                        ev_cols = spec.max_ev
+                        tp_bf = spec.tp * 2
+                        n_tok_bf = b_loc * 39 * 128
+                        pe_bf = spec.pe * 2
+                        n_priv_bf = b_loc * 39 * 16
+                        bext_bf = spec.bext_s * 2 if spec.bext_s >= 0 else -1
+                        n_ext_bf = spec.n_ext_u32 * 2
+                        ev_rel = spec.ev - spec.s_tail
+                        meta_rel = spec.meta - spec.s_tail
 
-                    return _fn
+                        @jax.jit
+                        def _fn(qb_inf: Any, bf16_1d: jax.Array, tail_u32: jax.Array) -> jax.Array:
+                            tok_bf = bf16_1d[tp_bf : tp_bf + n_tok_bf].reshape(b_loc, 39, 128)
+                            priv_bf = bf16_1d[pe_bf : pe_bf + n_priv_bf].reshape(b_loc, 39, 16)
+                            ext_bf = (
+                                bf16_1d[bext_bf : bext_bf + n_ext_bf].reshape(
+                                    b_loc, 39, TOK_EXT_COLS_V73
+                                )
+                                if bext_bf >= 0
+                                else None
+                            )
+                            ev_u = tail_u32[ev_rel : ev_rel + b_loc * ev_cols].reshape(
+                                b_loc, ev_cols
+                            )
+                            meta_i = lax.bitcast_convert_type(
+                                tail_u32[meta_rel : meta_rel + 2 * b_loc], jnp.int32
+                            )
+                            el_i = meta_i[0:b_loc]
+                            rh_i = meta_i[b_loc : 2 * b_loc]
+                            out = forward_model(
+                                boot_val_infer_params_to_dict(qb_inf),
+                                privq_cfg,
+                                tok_bf,
+                                tokens_priv_extra_bf16=priv_bf,
+                                tokens_ext_bf16=ext_bf,
+                                events_u32=ev_u,
+                                event_lens=el_i,
+                                skip_belief_heads=True,
+                                kernel_ops=privq_rkops,
+                            )
+                            assert out.rank4_logits is not None
+                            rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
+                            idx = jnp.arange(b_loc, dtype=jnp.int32)
+                            return jnp.einsum("nr,r->n", rp[idx, rh_i & 3], u4_d)
 
-                s2_boot_flat_jits[b_sz] = _make_boot_flat_b(b_sz, s_bext >= 0)
+                        return _fn
+
+                    s2_boot_flat_jits[b_sz] = _make_boot_split_b(boot_spec)
+                else:
+
+                    def _make_boot_flat_b(
+                        b_loc: int, tp: int, pe: int, bext_s: int, ev: int, meta: int
+                    ) -> Callable[..., Any]:
+                        @jax.jit
+                        def _fn(qb_inf: Any, flat_u32: jax.Array) -> jax.Array:
+                            tok_bf = lax.bitcast_convert_type(
+                                flat_u32[tp : tp + (b_loc * 39 * 128) // 2], jnp.bfloat16
+                            ).reshape(b_loc, 39, 128)
+                            priv_bf = lax.bitcast_convert_type(
+                                flat_u32[pe : pe + (b_loc * 39 * 16) // 2], jnp.bfloat16
+                            ).reshape(b_loc, 39, 16)
+                            ext_bf = (
+                                lax.bitcast_convert_type(
+                                    flat_u32[
+                                        bext_s : bext_s + (b_loc * 39 * TOK_EXT_COLS_V73) // 2
+                                    ],
+                                    jnp.bfloat16,
+                                ).reshape(b_loc, 39, TOK_EXT_COLS_V73)
+                                if bext_s >= 0
+                                else None
+                            )
+                            ev_u = flat_u32[ev : ev + b_loc * max_ev].reshape(b_loc, max_ev)
+                            meta_i = lax.bitcast_convert_type(
+                                flat_u32[meta : meta + 2 * b_loc], jnp.int32
+                            )
+                            el_i = meta_i[0:b_loc]
+                            rh_i = meta_i[b_loc : 2 * b_loc]
+                            out = forward_model(
+                                boot_val_infer_params_to_dict(qb_inf),
+                                privq_cfg,
+                                tok_bf,
+                                tokens_priv_extra_bf16=priv_bf,
+                                tokens_ext_bf16=ext_bf,
+                                events_u32=ev_u,
+                                event_lens=el_i,
+                                skip_belief_heads=True,
+                                kernel_ops=privq_rkops,
+                            )
+                            assert out.rank4_logits is not None
+                            rp = jax.nn.softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
+                            idx = jnp.arange(b_loc, dtype=jnp.int32)
+                            return jnp.einsum("nr,r->n", rp[idx, rh_i & 3], u4_d)
+
+                        return _fn
+
+                    s2_boot_flat_jits[b_sz] = _make_boot_flat_b(
+                        b_sz, s_tp, s_pe, s_bext, s_ev, s_mt
+                    )
 
         adapter = NativeBeliefSearchAdapter(
             mext,

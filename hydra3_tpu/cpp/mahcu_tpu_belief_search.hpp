@@ -1476,11 +1476,12 @@ inline int compute_chunk(int total, int num_threads, int max_chunk = 8) noexcept
 }
 
 inline int default_search_threads() noexcept {
-    const unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0U) {
+    const unsigned hw_u = std::thread::hardware_concurrency();
+    if (hw_u == 0U) {
         return 4;
     }
-    return std::min(16, std::max(1, static_cast<int>(hw / 2U)));
+    const int hw = static_cast<int>(hw_u);
+    return (hw >= 24) ? std::min(24, std::max(4, hw - 8)) : std::min(24, std::max(1, hw));
 }
 
 inline void sample_one_conserved_world_raw(
@@ -2282,6 +2283,7 @@ struct SearchSlotBank {
     std::vector<State> states;
     std::vector<u64> seeds;
     std::vector<u32> deals;
+    std::vector<int> work_gids;
     FlatPartBuffer flat_pub;
     std::vector<std::unique_ptr<FlatPartBuffer>> bucket_pub_cache;
     std::vector<std::unique_ptr<FlatBootBuffer>> bucket_boot_cache;
@@ -2369,6 +2371,7 @@ struct SearchSlotBank {
         states.resize(cu);
         seeds.assign(cu, 0ULL);
         deals.assign(cu, 0U);
+        work_gids.resize(cu);
         flat_pub.init(cap, 0, wire_version);
         bucket_pub_cache.clear();
         bucket_boot_cache.clear();
@@ -2501,7 +2504,7 @@ public:
         const int load_chunk = belief_detail::compute_chunk(
             eff_bucket,
             pool_.num_threads(),
-            (eff_bucket <= 1024) ? 8 : 16
+            (eff_bucket <= 2048) ? 8 : 16
         );
         pool_.parallel_for_dynamic(eff_bucket, load_chunk, [&](int lo, int hi) {
             int loc = 0;
@@ -2601,7 +2604,7 @@ public:
         const int load_chunk = belief_detail::compute_chunk(
             eff_bucket,
             pool_.num_threads(),
-            (eff_bucket <= 1024) ? 8 : 16
+            (eff_bucket <= 2048) ? 8 : 16
         );
         pool_.parallel_for_dynamic(eff_bucket, load_chunk, [&](int lo, int hi) {
             int loc = 0;
@@ -2688,29 +2691,49 @@ public:
             throw std::invalid_argument("BeliefSearchPool::step_wave: null actions");
         }
         const float* pf = payoff ? payoff : kDefaultPayoffPl120;
+        int n_work = 0;
+        int n_kept = 0;
+        const int n_lanes = bk.n_lanes;
+        int* wg = bk.work_gids.data();
+        const u8* act_p = bk.active.ptr;
+        if (skip_hero_turn) {
+            const i32* actor_p = bk.actor_seat.ptr;
+            const i32* root_p = bk.root_seat.ptr;
+            for (int lane = 0; lane < n_lanes; ++lane) {
+                if (act_p[lane] == 0U) {
+                    continue;
+                }
+                if (actor_p[lane] == root_p[lane]) {
+                    ++n_kept;
+                } else {
+                    wg[n_work++] = lane;
+                }
+            }
+        } else {
+            const i32* mp_p = bk.max_ply.ptr;
+            const i32* pd_p = bk.ply_done.ptr;
+            for (int lane = 0; lane < n_lanes; ++lane) {
+                if (act_p[lane] == 0U) {
+                    continue;
+                }
+                if (mp_p[lane] > 0 && pd_p[lane] >= mp_p[lane]) {
+                    ++n_kept;
+                } else {
+                    wg[n_work++] = lane;
+                }
+            }
+        }
+        if (n_work == 0) {
+            bk.n_active = n_kept;
+            return bk.n_active;
+        }
         std::atomic<int> act_cnt{0};
-        const int step_chunk = belief_detail::compute_chunk(
-            bk.n_lanes,
-            pool_.num_threads(),
-            (bk.n_active <= 1024 || bk.n_lanes <= 1024) ? 8 : 16
-        );
-        pool_.parallel_for_dynamic(bk.n_lanes, step_chunk, [&](int lo, int hi) {
+        const int step_chunk =
+            belief_detail::compute_chunk(n_work, pool_.num_threads(), (n_work <= 2048) ? 8 : 16);
+        pool_.parallel_for_dynamic(n_work, step_chunk, [&](int lo, int hi) {
             int loc = 0;
-            for (int lane = lo; lane < hi; ++lane) {
-                if (bk.active.ptr[lane] == 0U) {
-                    continue;
-                }
-                if (skip_hero_turn) {
-                    if (bk.actor_seat.ptr[lane] == bk.root_seat.ptr[lane]) {
-                        ++loc;
-                        continue;
-                    }
-                } else if (
-                    bk.max_ply.ptr[lane] > 0 && bk.ply_done.ptr[lane] >= bk.max_ply.ptr[lane]
-                ) {
-                    ++loc;
-                    continue;
-                }
+            for (int wi = lo; wi < hi; ++wi) {
+                const int lane = wg[wi];
                 int act = actions[lane];
                 if (actions_are_cand_idx) {
                     const i32* aids =
@@ -2719,16 +2742,26 @@ public:
                     act =
                         (act >= 0 && act < lc && act < 32 && aids[act] >= 0) ? aids[act] : aids[0];
                 }
-                const bool still_active =
-                    step_and_check_latch(bk, lane, act, bk.root_seat.ptr[lane], pf);
-                bk.ply_done.ptr[lane] += 1;
+                const int next_ply = bk.ply_done.ptr[lane] + 1;
+                const bool final_leaf_ply = (!skip_hero_turn) && (bk.max_ply.ptr[lane] > 0) &&
+                    (next_ply >= bk.max_ply.ptr[lane]);
+                const bool still_active = step_and_check_latch(
+                    bk,
+                    lane,
+                    act,
+                    bk.root_seat.ptr[lane],
+                    pf,
+                    final_leaf_ply,
+                    skip_hero_turn
+                );
+                bk.ply_done.ptr[lane] = next_ply;
                 loc += still_active ? 1 : 0;
             }
             if (loc != 0) {
                 act_cnt.fetch_add(loc, std::memory_order_relaxed);
             }
         });
-        bk.n_active = act_cnt.load(std::memory_order_relaxed);
+        bk.n_active = n_kept + act_cnt.load(std::memory_order_relaxed);
         return bk.n_active;
     }
 
@@ -2763,18 +2796,22 @@ public:
         }
         auto& bk = slot_bank(slot);
         const float* pf = payoff ? payoff : kDefaultPayoffPl120;
-        std::atomic<int> eval_cnt{0};
-        const int eval_chunk = belief_detail::compute_chunk(
-            bk.n_lanes,
-            pool_.num_threads(),
-            (bk.n_active <= 1024 || bk.n_lanes <= 1024) ? 8 : 16
-        );
-        pool_.parallel_for_dynamic(bk.n_lanes, eval_chunk, [&](int lo, int hi) {
-            int loc = 0;
-            for (int lane = lo; lane < hi; ++lane) {
-                if (bk.active.ptr[lane] == 0U) {
-                    continue;
-                }
+        int n_work = 0;
+        int* wg = bk.work_gids.data();
+        const u8* act_p = bk.active.ptr;
+        for (int lane = 0; lane < bk.n_lanes; ++lane) {
+            if (act_p[lane] != 0U) {
+                wg[n_work++] = lane;
+            }
+        }
+        if (n_work == 0) {
+            return 0;
+        }
+        const int eval_chunk =
+            belief_detail::compute_chunk(n_work, pool_.num_threads(), (n_work <= 2048) ? 8 : 16);
+        pool_.parallel_for_dynamic(n_work, eval_chunk, [&](int lo, int hi) {
+            for (int wi = lo; wi < hi; ++wi) {
+                const int lane = wg[wi];
                 const auto lu = static_cast<std::size_t>(lane);
                 const State& s = bk.states[lu];
                 const int hero = bk.root_seat.ptr[lu] & 3;
@@ -2786,13 +2823,9 @@ public:
                 const GrpEvalResult ev = vgrp_.eval_state(s, pf, lane_cr);
                 bk.leaf_util.ptr[lu] = ev.util[hero];
                 std::memcpy(bk.leaf_rank4.ptr + lu * 4U, ev.probs[hero], 4U * sizeof(float));
-                ++loc;
-            }
-            if (loc != 0) {
-                eval_cnt.fetch_add(loc, std::memory_order_relaxed);
             }
         });
-        return eval_cnt.load(std::memory_order_relaxed);
+        return n_work;
     }
 
     // Pack first `bucket` lanes of `slot` into a 1D uint32 buffer matching flat_part_slices(bucket, 0).
@@ -3243,7 +3276,9 @@ private:
         int lane,
         int act,
         int hero,
-        const float pf[4]
+        const float pf[4],
+        bool final_leaf_ply = false,
+        bool skip_hero_cleanup = false
     ) noexcept {
         const auto lu = static_cast<std::size_t>(lane);
         State& s = bk.states[lu];
@@ -3273,7 +3308,16 @@ private:
             return false;
         }
         bk.active.ptr[lu] = 1U;
-        encode_lane_pub(bk, lane);
+        // Hero-turn discard leaves are never fed to the Actor again (cleanup freezes Hero turns,
+        // final-ply Hero leaves go straight to V_pub/PrivQ/V_GRP), and discard nodes never write
+        // tok_ext from the candidate loop. Keep desc_bk/legal_counts on final_leaf_ply for
+        // rectangular-vs-ragged C++ parity tests while skipping O(32) v7.3 cand_feat work; during
+        // Path C4 skip_hero_turn cleanup skip both desc_bk and cand_feat on newly landed Hero turns.
+        const bool on_hero_discard =
+            ((s.current_player & 3) == (hero & 3)) && (s.round.target < 0) && !s.round.kan_declared;
+        const bool encode_desc = !(skip_hero_cleanup && on_hero_discard);
+        const bool encode_cand_feat = encode_desc && !(final_leaf_ply && on_hero_discard);
+        encode_lane_pub(bk, lane, encode_desc, encode_cand_feat);
         return true;
     }
 
@@ -3301,7 +3345,12 @@ private:
         bk.actor_seat.ptr[lu] = 0;
     }
 
-    void encode_lane_pub(SearchSlotBank& bk, int lane) const noexcept {
+    void encode_lane_pub(
+        SearchSlotBank& bk,
+        int lane,
+        bool encode_desc = true,
+        bool encode_cand_feat = true
+    ) const noexcept {
         const auto lu = static_cast<std::size_t>(lane);
         const State& s = bk.states[lu];
         bk.actor_seat.ptr[lu] = s.current_player & 3;
@@ -3322,11 +3371,12 @@ private:
         const auto evu = static_cast<std::size_t>(max_events_);
         u32* ev_dst = bk.events_u32.ptr + lu * evu;
         int el = 0;
+        static_assert(sizeof(PublicEventV72) == sizeof(u32), "PublicEventV72 must be 4 bytes");
         if (wire_version_ >= kWireVersionV73) {
             PublicEventV72 ev_tmp[kMaxEventsV73];
             el = encode_public_events_v73(s, ev_tmp);
-            for (int i = 0; i < el; ++i) {
-                std::memcpy(&ev_dst[i], &ev_tmp[i], sizeof(u32));
+            if (el > 0) {
+                std::memcpy(ev_dst, ev_tmp, static_cast<std::size_t>(el) * sizeof(u32));
             }
             if (el < kMaxEventsV73) {
                 std::memset(
@@ -3338,8 +3388,8 @@ private:
         } else {
             PublicEventV72 ev_tmp[kMaxEventsV72];
             el = encode_public_events_v72(s, ev_tmp);
-            for (int i = 0; i < el; ++i) {
-                std::memcpy(&ev_dst[i], &ev_tmp[i], sizeof(u32));
+            if (el > 0) {
+                std::memcpy(ev_dst, ev_tmp, static_cast<std::size_t>(el) * sizeof(u32));
             }
             if (el < kMaxEventsV72) {
                 std::memset(
@@ -3350,23 +3400,37 @@ private:
             }
         }
         bk.event_lens.ptr[lu] = el;
-        i8 d_tmp[125 * 16];
-        const int lcc = clamp_int(
-            encode_action_descriptors_v71(s, sh.riichi_tenpai_mask, nullptr, d_tmp),
-            0,
-            32
-        );
-        bk.legal_counts.ptr[lu] = std::max(lcc, 1);
         i8* bk_d = bk.desc_bk.ptr + lu * 32U * 16U;
-        if (lcc > 0) {
-            std::memcpy(bk_d, d_tmp, static_cast<std::size_t>(lcc) * 16U);
-        }
-        if (lcc < 32) {
-            std::memset(
-                bk_d + static_cast<std::size_t>(lcc) * 16U,
+        i32* aids = bk.cand_action_id_bk.ptr + lu * 32U;
+        int lcc = 0;
+        if (encode_desc) {
+            i8 d_tmp[125 * 16];
+            lcc = clamp_int(
+                encode_action_descriptors_v71(s, sh.riichi_tenpai_mask, nullptr, d_tmp),
                 0,
-                static_cast<std::size_t>(32 - lcc) * 16U
+                32
             );
+            bk.legal_counts.ptr[lu] = std::max(lcc, 1);
+            if (lcc > 0) {
+                std::memcpy(bk_d, d_tmp, static_cast<std::size_t>(lcc) * 16U);
+            }
+            if (lcc < 32) {
+                std::memset(
+                    bk_d + static_cast<std::size_t>(lcc) * 16U,
+                    0,
+                    static_cast<std::size_t>(32 - lcc) * 16U
+                );
+            }
+            for (int i = 0; i < lcc; ++i) {
+                aids[i] = static_cast<i32>(static_cast<u8>(d_tmp[i * 16]));
+            }
+            for (int i = lcc; i < 32; ++i) {
+                aids[i] = -1;
+            }
+        } else {
+            bk.legal_counts.ptr[lu] = 1;
+            std::memset(bk_d, 0, 32U * 16U);
+            std::fill_n(aids, 32U, -1);
         }
         if (wire_version_ >= kWireVersionV73) {
             encode_v73_ext_and_cand_feat(
@@ -3375,21 +3439,14 @@ private:
                 rules_,
                 meta_,
                 sh,
-                bk_d,
-                lcc,
+                encode_cand_feat ? bk_d : nullptr,
+                encode_cand_feat ? lcc : 0,
                 el,
                 false,
                 bk.tok_ext_u16.ptr + lu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                 bk.cand_feat_u16.ptr + lu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
                 v73_shared_ptr
             );
-        }
-        i32* aids = bk.cand_action_id_bk.ptr + lu * 32U;
-        for (int i = 0; i < lcc; ++i) {
-            aids[i] = static_cast<i32>(static_cast<u8>(d_tmp[i * 16]));
-        }
-        for (int i = lcc; i < 32; ++i) {
-            aids[i] = -1;
         }
     }
 

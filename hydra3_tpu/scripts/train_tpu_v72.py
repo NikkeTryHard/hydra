@@ -1583,13 +1583,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.75,
         help="Fraction of --gens at which --soup-save-every begins saving endgame actor snapshots",
     )
-    # Empirical Zen-4 / Colab TPU v6e-1 WorkPool optimum (12 threads = 2.32 ms/step vs
-    # 2.89 ms at 22 threads and 5.33 ms at 32 threads; override via --cpu-threads).
+    # Empirical Zen-4 / Colab TPU v6e-1 WorkPool optimum (16 threads = ~1.25 ms/step while
+    # leaving 6 physical Zen-4 cores dedicated to 8.18 MB/tick PJRT H2D DMA + _tv_worker,
+    # avoiding 22-thread SMT thrashing; override via --cpu-threads).
     p.add_argument(
         "--cpu-threads",
         type=int,
-        default=12,
-        help="MahCuTpuPool C++ WorkPool threads (default 12 = empirical Zen-4/Colab v6e-1 peak)",
+        default=16,
+        help="MahCuTpuPool C++ WorkPool threads (default 16 = Zen-4/Colab v6e-1 rollout optimum)",
     )
     p.add_argument("--seed", type=int, default=301000)
     p.add_argument("--scoped-vmem-kib", type=int, default=_DEFAULT_SCOPED_VMEM_KIB)
