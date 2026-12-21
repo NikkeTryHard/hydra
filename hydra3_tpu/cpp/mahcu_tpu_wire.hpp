@@ -2777,7 +2777,7 @@ inline void encode_v73_ext_and_cand_feat(
     u64 genbutsu_full[3] = {};
     bool opp_flush_sig[3] = {};
     int opp_n_suits[3] = {};
-    int opp_target_suit[3] = {};
+    u8 opp_target_suit_mask[3] = {};
     bool opp_has_honor_meld[3] = {};
     int n_opp_threat = 0;
     int n_opp_1m_or_r = 0;
@@ -2818,9 +2818,11 @@ inline void encode_v73_ext_and_cand_feat(
         const int dcp = static_cast<int>(state.players.discard_counts[op]);
         const int suited_discs = suit_disc_cnt[op][0] + suit_disc_cnt[op][1] + suit_disc_cnt[op][2];
         float other_suit_ratio = 0.0F;
-        int ts = 0;
+        u8 tmask = 0U;
         if (n_suits == 1) {
-            ts = ((ms_op.suit_mask & 1U) != 0U) ? 0 : (((ms_op.suit_mask & 2U) != 0U) ? 1 : 2);
+            tmask = static_cast<u8>(ms_op.suit_mask & 7U);
+            const int ts =
+                ((ms_op.suit_mask & 1U) != 0U) ? 0 : (((ms_op.suit_mask & 2U) != 0U) ? 1 : 2);
             if (dcp > 0) {
                 other_suit_ratio = fdiv_exact(
                     static_cast<float>(suited_discs - suit_disc_cnt[op][ts]),
@@ -2828,21 +2830,21 @@ inline void encode_v73_ext_and_cand_feat(
                 );
             }
         } else if (n_suits == 0) {
-            ts = 0;
-            if (suit_disc_cnt[op][1] < suit_disc_cnt[op][ts]) {
-                ts = 1;
-            }
-            if (suit_disc_cnt[op][2] < suit_disc_cnt[op][ts]) {
-                ts = 2;
-            }
+            const int min_sd = std::min(
+                suit_disc_cnt[op][0],
+                std::min(suit_disc_cnt[op][1], suit_disc_cnt[op][2])
+            );
+            tmask = static_cast<u8>(
+                ((suit_disc_cnt[op][0] == min_sd) ? 1U : 0U) |
+                ((suit_disc_cnt[op][1] == min_sd) ? 2U : 0U) |
+                ((suit_disc_cnt[op][2] == min_sd) ? 4U : 0U)
+            );
             if (dcp > 0) {
-                other_suit_ratio = fdiv_exact(
-                    static_cast<float>(suited_discs - suit_disc_cnt[op][ts]),
-                    static_cast<float>(dcp)
-                );
+                other_suit_ratio =
+                    fdiv_exact(static_cast<float>(suited_discs - min_sd), static_cast<float>(dcp));
             }
         }
-        opp_target_suit[o] = ts;
+        opp_target_suit_mask[o] = tmask;
         const bool flush_s = (omc >= 1 && n_suits <= 1 && (omc >= 2 || other_suit_ratio >= 0.65F));
         opp_flush_sig[o] = flush_s;
         const bool tanyao_s = (omc >= 1 && !ms_op.any_outside && ms_op.yakuhai_han == 0);
@@ -2929,6 +2931,7 @@ inline void encode_v73_ext_and_cand_feat(
     float max_danger_1meld[kTileTypes] = {};
     for (int f = 0; f < kTileTypes; ++f) {
         const u64 fbit = 1ULL << static_cast<u32>(f);
+        const u32 suit_bit = (f < 27) ? (1U << static_cast<u32>(f / 9)) : 0U;
         float max_d1 = 0.0F;
         float sum_d1 = 0.0F;
         float flush_d1 = 0.0F;
@@ -2944,14 +2947,17 @@ inline void encode_v73_ext_and_cand_feat(
             sum_d1 += d_o;
             if (open_mc[op] >= 1 && opp_flush_sig[o] && d_o > 0.0F) {
                 if (opp_n_suits[o] == 1) {
-                    if ((f < 27 && (f / 9) == opp_target_suit[o]) ||
+                    if ((f < 27 &&
+                         ((static_cast<u32>(opp_target_suit_mask[o]) & suit_bit) != 0U)) ||
                         (f >= 27 && opp_has_honor_meld[o])) {
                         if (d_o > flush_d1) {
                             flush_d1 = d_o;
                         }
                     }
                 } else if (opp_n_suits[o] == 0 && opp_has_honor_meld[o]) {
-                    if (f >= 27 || (f < 27 && (f / 9) == opp_target_suit[o])) {
+                    if (f >= 27 ||
+                        (f < 27 &&
+                         ((static_cast<u32>(opp_target_suit_mask[o]) & suit_bit) != 0U))) {
                         const float fd = 0.75F * d_o;
                         if (fd > flush_d1) {
                             flush_d1 = fd;
