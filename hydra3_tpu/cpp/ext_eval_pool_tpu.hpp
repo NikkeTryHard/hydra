@@ -481,6 +481,9 @@ inline void encode_v72_single_slot(
         "encode_v72_single_slot expects 128-wide v7.2 public wire"
     );
     mahcu::ShantenOutV71 sh{};
+    hydra3::tpu_host::V72SharedForV73 v73_shared{};
+    hydra3::tpu_host::V72SharedForV73* v73_shared_ptr =
+        (wire_version >= mahcu::kWireVersionV73) ? &v73_shared : nullptr;
     hydra3::tpu_host::encode_actor_tokens_v72_fast(
         tables,
         st,
@@ -488,7 +491,8 @@ inline void encode_v72_single_slot(
         meta,
         false,
         tok_pad128_dst,
-        &sh
+        &sh,
+        v73_shared_ptr
     );
 
     int ev_len = 0;
@@ -552,7 +556,8 @@ inline void encode_v72_single_slot(
             ev_len,
             false,
             tok_ext_dst,
-            cand_feat_dst
+            cand_feat_dst,
+            v73_shared_ptr
         );
     }
     for (int i = 0; i < lc; ++i) {

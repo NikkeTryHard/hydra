@@ -248,6 +248,16 @@ def _sum8_32(v32: jax.Array) -> jax.Array:
     return (v32[0:8] + v32[8:16]) + (v32[16:24] + v32[24:32])
 
 
+def _fast_sigmoid(x: jax.Array) -> jax.Array:
+    """Single-EUP-op TPU v6e hardware `vtanh` sigmoid (`<= 1e-7` err, eliminates `exp + rcp`)."""
+    return jnp.float32(0.5) * jnp.tanh(jnp.float32(0.5) * x) + jnp.float32(0.5)
+
+
+def _fast_silu(x: jax.Array) -> jax.Array:
+    """Single-EUP-op TPU v6e hardware `vtanh` SiLU (`x * _fast_sigmoid(x)`)."""
+    return x * _fast_sigmoid(x)
+
+
 def _init_paired_2sb_zeros(
     q_mat, k_mat, v_mat, do_mat, n_slots_qk: int, n_slots_vd: int | None = None
 ) -> None:
@@ -378,13 +388,14 @@ def _rmsnorm_fwd_cohort(
 
 
 def _swiglu_fwd_cohort(big_t_buf, act_t_buf, *, F: int, sb_c: int) -> None:
-    """VREG-safe (64, 128) Python-unrolled exact SwiGLU directly on `[2F, m_c] -> [F, m_c]`."""
+    """VREG-safe (64, 128) Python-unrolled `vtanh` SwiGLU directly on `[2F, m_c] -> [F, m_c]`."""
     for sb in range(sb_c):
         s0 = sb * 128
         for f0 in range(0, F, 64):
             g_v = big_t_buf[f0 : f0 + 64, s0 : s0 + 128].astype(jnp.float32)
+            silu_g = _fast_silu(g_v)
             u_v = big_t_buf[F + f0 : F + f0 + 64, s0 : s0 + 128].astype(jnp.float32)
-            act_t_buf[f0 : f0 + 64, s0 : s0 + 128] = (jax.nn.silu(g_v) * u_v).astype(jnp.bfloat16)
+            act_t_buf[f0 : f0 + 64, s0 : s0 + 128] = (silu_g * u_v).astype(jnp.bfloat16)
 
 
 def _fwd_attn_qkv_prep_all(
@@ -507,7 +518,7 @@ def _fwd_attn_pv_all(c: _NoArFwdCohort, *, n_slots: int) -> None:
 
 
 def _fwd_attn_gate_all(c: _NoArFwdCohort, *, W: int, n_pairs: int, n_pairs_sb: int) -> None:
-    """VPU: all `n_pairs` output sigmoid gates `s_buf * sigmoid(G) -> ag_t`."""
+    """VPU: all `n_pairs` output `vtanh` sigmoid gates `s_buf * sigmoid(G) -> ag_t`."""
     for p in range(n_pairs):
         c0 = p * 128
         sb_base = p * n_pairs_sb
@@ -518,12 +529,12 @@ def _fwd_attn_gate_all(c: _NoArFwdCohort, *, W: int, n_pairs: int, n_pairs_sb: i
                 s_abs = s0 + sb_off
                 o0 = c.s_buf[idx, sb_off : sb_off + 64, sb_off : sb_off + 128]
                 g0 = c.big_t[W + c0 : W + c0 + 64, s_abs : s_abs + 128].astype(jnp.float32)
-                c.ag_t[c0 : c0 + 64, s_abs : s_abs + 128] = (o0 * jax.nn.sigmoid(g0)).astype(
+                c.ag_t[c0 : c0 + 64, s_abs : s_abs + 128] = (o0 * _fast_sigmoid(g0)).astype(
                     jnp.bfloat16
                 )
                 o1 = c.s_buf[idx, sb_off + 64 : sb_off + 128, sb_off : sb_off + 128]
                 g1 = c.big_t[W + c0 + 64 : W + c0 + 128, s_abs : s_abs + 128].astype(jnp.float32)
-                c.ag_t[c0 + 64 : c0 + 128, s_abs : s_abs + 128] = (o1 * jax.nn.sigmoid(g1)).astype(
+                c.ag_t[c0 + 64 : c0 + 128, s_abs : s_abs + 128] = (o1 * _fast_sigmoid(g1)).astype(
                     jnp.bfloat16
                 )
 
@@ -580,6 +591,7 @@ def _rmsnorm_bwd_accum_tile(
     sb_c: int,
     init_src=None,
     out_bf16=None,
+    also_bf16=None,
     transpose_out=None,
 ) -> None:
     """Hoisted-`gh` register-accumulated plain RMSNorm Bwd with fused residual add & optional exit."""
@@ -671,17 +683,20 @@ def _rmsnorm_bwd_accum_tile(
                 out_bf16[c0 : c0 + 64, s_abs : s_abs + 128] = res.astype(jnp.bfloat16)
             else:
                 dh_t_acc[c0 : c0 + 64, s_abs : s_abs + 128] = res
+                if also_bf16 is not None:
+                    also_bf16[c0 : c0 + 64, s_abs : s_abs + 128] = res.astype(jnp.bfloat16)
 
 
 def _swiglu_bwd_cohort(gu_t_buf, dact_t_buf, act_t_buf, dgu_t_buf, *, F: int, sb_c: int) -> None:
-    """VREG-safe (64, 128) Python-unrolled SwiGLU Bwd on `[2F, m_c]` (peak <= 24 VREGs)."""
+    """VREG-safe (64, 128) Python-unrolled `vtanh` SwiGLU Bwd on `[2F, m_c]` (peak <= 24 VREGs)."""
+    one = jnp.float32(1.0)
     for sb in range(sb_c):
         s0 = sb * 128
         for f0 in range(0, F, 64):
             g_v = gu_t_buf[f0 : f0 + 64, s0 : s0 + 128].astype(jnp.float32)
-            sig_g = jax.nn.sigmoid(g_v)
+            sig_g = _fast_sigmoid(g_v)
             silu_g = g_v * sig_g
-            dsilu_g = sig_g * (1.0 + g_v * (1.0 - sig_g))
+            dsilu_g = silu_g * (one - sig_g) + sig_g
             u_v = gu_t_buf[F + f0 : F + f0 + 64, s0 : s0 + 128].astype(jnp.float32)
             act_t_buf[f0 : f0 + 64, s0 : s0 + 128] = (silu_g * u_v).astype(jnp.bfloat16)
             u_dsilu = u_v * dsilu_g
@@ -715,25 +730,28 @@ def _ffn_bwd_noar_tile(
     sb_c: int,
     eps: float,
     dy_src_bf16=None,
+    dy_ready: bool = False,
 ) -> None:
     """Single-512 Pure-NT FFN Sublayer Bwd (plain pre-norm residual)."""
     if dy_src_bf16 is None:
-        _copy_t_tile(dh_t_acc, dy_t_buf, W=W, sb_c=sb_c, cast_dtype=jnp.bfloat16)
+        if not dy_ready:
+            _copy_t_tile(dh_t_acc, dy_t_buf, W=W, sb_c=sb_c, cast_dtype=jnp.bfloat16)
         dy_ref = dy_t_buf
     else:
         dy_ref = dy_src_bf16
 
+    # Overlap MXU `dact_t = wdn_t @ dy` directly behind VPU `_rmsnorm_recomp_tile` (disjoint refs)
+    dact_t_buf[...] = lax.dot_general(
+        wdn_t_r[l_loc, :, :],
+        dy_ref[...],
+        (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    ).astype(jnp.bfloat16)
     _rmsnorm_recomp_tile(x_ref, gpf_t_r, l_loc, ln_t_buf, rstd_buf, W=W, sb_c=sb_c, eps=eps)
 
     big_a_buf[0 : 2 * F, :] = lax.dot_general(
         wgu_r[l_loc, :, :],
         ln_t_buf[...],
-        (((1,), (0,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    ).astype(jnp.bfloat16)
-    dact_t_buf[...] = lax.dot_general(
-        wdn_t_r[l_loc, :, :],
-        dy_ref[...],
         (((1,), (0,)), ((), ())),
         preferred_element_type=jnp.float32,
     ).astype(jnp.bfloat16)
@@ -815,6 +833,7 @@ def _attn_bwd_noar_tile(
     n_pairs_sb: int,
     eps: float,
     out_bf16=None,
+    also_bf16=None,
     transpose_out=None,
 ) -> None:
     """Single-512 2-Slot Pipelined Attention Bwd (plain pre-norm residual, H in {4, 6, 8})."""
@@ -824,17 +843,18 @@ def _attn_bwd_noar_tile(
 
     _copy_t_tile(dh_t_acc, dy_t_buf, W=W, sb_c=sb_c, cast_dtype=jnp.bfloat16)
 
+    # Overlap MXU `dog_t = wo_t @ dy` directly behind VPU `_rmsnorm_recomp_tile` (disjoint refs)
+    dact_t_buf[0:W, :] = lax.dot_general(
+        wo_t_r[l_loc, :, :],
+        dy_t_buf[...],
+        (((1,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    ).astype(jnp.bfloat16)
     _rmsnorm_recomp_tile(x_ref, gpa_t_r, l_loc, ln_t_buf, rstd_buf, W=W, sb_c=sb_c, eps=eps)
 
     big_a_buf[0 : 4 * W, :] = lax.dot_general(
         wqgkv_r[l_loc, :, :],
         ln_t_buf[...],
-        (((1,), (0,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    ).astype(jnp.bfloat16)
-    dact_t_buf[0:W, :] = lax.dot_general(
-        wo_t_r[l_loc, :, :],
-        dy_t_buf[...],
         (((1,), (0,)), ((), ())),
         preferred_element_type=jnp.float32,
     ).astype(jnp.bfloat16)
@@ -945,15 +965,16 @@ def _attn_bwd_noar_tile(
                         jnp.float32
                     )
                     dog_h = dact_t_buf[c0 + r0 : c0 + r1, s_abs : s_abs + 128].astype(jnp.float32)
-                    sig_h = jax.nn.sigmoid(g_h)
+                    sig_h = _fast_sigmoid(g_h)
                     act_t_buf[c0 + r0 : c0 + r1, s_abs : s_abs + 128] = (o_h * sig_h).astype(
                         jnp.bfloat16
                     )
                     do_raw_h = dog_h * sig_h
+                    do_o = do_raw_h * o_h
                     big_b_buf[W + c0 + r0 : W + c0 + r1, s_abs : s_abs + 128] = (
-                        do_raw_h * o_h * (1.0 - sig_h)
+                        do_o * (jnp.float32(1.0) - sig_h)
                     ).astype(jnp.bfloat16)
-                    D_h = jnp.sum(_sum8(do_raw_h * o_h), axis=0, keepdims=True)
+                    D_h = jnp.sum(_sum8(do_o), axis=0, keepdims=True)
                     d_slot = (sb_i * 2 + hi) * 8
                     D_buf[idx, d_slot : d_slot + 8, :] = jnp.broadcast_to(D_h, (8, 128))
                     do_mat[idx, sb_off + r0 : sb_off + r1, sb_off : sb_off + 128] = do_raw_h.astype(
@@ -1091,6 +1112,14 @@ def _attn_bwd_noar_tile(
                     ).astype(jnp.bfloat16)
             dgkt_acc[l_loc, c_h : c_h + 64, :] = dgkt_acc[l_loc, c_h : c_h + 64, :] + dg_acc
 
+    def _p_dwo() -> None:
+        dwo_acc[l_loc, :, :] = dwo_acc[l_loc, :, :] + lax.dot_general(
+            dy_t_buf[...],
+            act_t_buf[0:W, :],
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+
     if n_pairs == 2:
         _p_qk(0, 0)
         _p_qkt(0)
@@ -1103,18 +1132,14 @@ def _attn_bwd_noar_tile(
         _p_gate(0, 0)
         _p_dvdp(0)
         _p_gate(1, 1)
-        dwo_acc[l_loc, :, :] = dwo_acc[l_loc, :, :] + lax.dot_general(
-            dy_t_buf[...],
-            act_t_buf[0:W, :],
-            (((1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
         _p_dvdp(1)
         _p_ds(0, 0)
         _p_dqdk(0)
         _p_ds(1, 1)
         _p_dqdk(1)
         _p_qknb(0, 0)
+        # Overlap MXU `dwo_acc` behind the otherwise-exposed final VPU `_p_qknb(1, 1)`
+        _p_dwo()
         _p_qknb(1, 1)
     elif n_pairs == 3:
         _p_qk(0, 0)
@@ -1140,15 +1165,10 @@ def _attn_bwd_noar_tile(
         _p_softv(2, 0)
         _p_pv(0)
         _p_gate(2, 0)
-        dwo_acc[l_loc, :, :] = dwo_acc[l_loc, :, :] + lax.dot_general(
-            dy_t_buf[...],
-            act_t_buf[0:W, :],
-            (((1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
         _p_dvdp(0)
         _p_ds(2, 0)
         _p_dqdk(0)
+        _p_dwo()
         _p_qknb(2, 0)
     elif n_pairs == 4:
         _p_qk(0, 0)
@@ -1180,18 +1200,13 @@ def _attn_bwd_noar_tile(
         _p_gate(2, 0)
         _p_dvdp(0)
         _p_gate(3, 1)
-        dwo_acc[l_loc, :, :] = dwo_acc[l_loc, :, :] + lax.dot_general(
-            dy_t_buf[...],
-            act_t_buf[0:W, :],
-            (((1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
         _p_dvdp(1)
         _p_ds(2, 0)
         _p_dqdk(0)
         _p_ds(3, 1)
         _p_dqdk(1)
         _p_qknb(2, 0)
+        _p_dwo()
         _p_qknb(3, 1)
     else:
         for p in range(n_pairs):
@@ -1204,12 +1219,7 @@ def _attn_bwd_noar_tile(
             _p_ds(p, 0)
             _p_dqdk(0)
             _p_qknb(p, 0)
-        dwo_acc[l_loc, :, :] = dwo_acc[l_loc, :, :] + lax.dot_general(
-            dy_t_buf[...],
-            act_t_buf[0:W, :],
-            (((1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
+        _p_dwo()
 
     dln_t_buf[...] = lax.dot_general(
         wqgkv_t_r[l_loc, :, :],
@@ -1236,6 +1246,7 @@ def _attn_bwd_noar_tile(
         sb_c=sb_c,
         init_src=None,
         out_bf16=out_bf16,
+        also_bf16=also_bf16,
         transpose_out=transpose_out,
     )
 
@@ -1866,7 +1877,7 @@ def _stage_bwd_2l_noar_pallas(
                         de_bf[64:128, :].astype(jnp.float32) * tok_ok_64_f
                     )
 
-            # Step 0: final_norm backward (no residual skip -> init_src="zero")
+            # Step 0: final_norm backward (no residual skip -> init_src="zero"; fuse BF16 dy_t_buf)
             _rmsnorm_recomp_tile(h4_cur, gfin_t_r, None, None, rstd_buf, W=W, sb_c=sb_c, eps=eps)
             _rmsnorm_bwd_accum_tile(
                 h4_cur,
@@ -1879,9 +1890,10 @@ def _stage_bwd_2l_noar_pallas(
                 W=W,
                 sb_c=sb_c,
                 init_src="zero",
+                also_bf16=dy_t_buf,
             )
 
-        # Step 1: Upper layer (l_loc=1): FFN -> ATTN
+        # Step 1: Upper layer (l_loc=1): FFN -> ATTN (fuse BF16 dy_t_buf for l_loc=0 FFN)
         _ffn_bwd_noar_tile(
             h3_cur,
             dh_t_acc,
@@ -1906,6 +1918,7 @@ def _stage_bwd_2l_noar_pallas(
             sb_c=sb_c,
             eps=eps,
             dy_src_bf16=None if has_fin else dh_in_ref,
+            dy_ready=has_fin,
         )
         _attn_bwd_noar_tile(
             h2_cur,
@@ -1947,6 +1960,7 @@ def _stage_bwd_2l_noar_pallas(
             sb_c=sb_c,
             n_pairs_sb=n_pairs_sb,
             eps=eps,
+            also_bf16=dy_t_buf,
         )
 
         # Step 2: Lower layer (l_loc=0): FFN -> ATTN (fused residual add + stage exit!)
@@ -1973,6 +1987,7 @@ def _stage_bwd_2l_noar_pallas(
             F=F,
             sb_c=sb_c,
             eps=eps,
+            dy_ready=True,
         )
         _attn_bwd_noar_tile(
             h0_cur,

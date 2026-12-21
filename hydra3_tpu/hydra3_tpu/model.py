@@ -1313,18 +1313,24 @@ def _cand_direct_delta(
     cand_feat_bf16: jax.Array,
     valid_mask: jax.Array | None = None,
 ) -> jax.Array:
-    """Exact FP32 per-kind direct candidate bypass delta `sum(w_cand_direct[kind] * cand_feat)`."""
+    """Exact FP32 per-kind direct candidate bypass delta `sum(w_cand_direct[kind] * cand_feat)`.
+
+    Uses a dense `[..., 16] @ [16, 13]` projection plus one-hot selection rather
+    than `w_cd[k_idx]` indexing so TPU XLA avoids slow VPU `gather_fusion` in FWD
+    and `scatter_custom_fusion` in BWD (`-30 ms/gen` on TPU v6e).
+    """
     w_cd = _f32(params["scorer.w_cand_direct"])  # [13, 16]
     cf_f32 = _f32(
         lax.bitcast_convert_type(cand_feat_bf16, jnp.bfloat16)
         if cand_feat_bf16.dtype == jnp.uint16
         else cand_feat_bf16
     )
-    k_idx = jnp.clip(kind_i32.astype(jnp.int32), 0, 12)
-    delta = jnp.sum(w_cd[k_idx] * cf_f32, axis=-1)
     if valid_mask is not None:
-        delta = jnp.where(valid_mask.astype(jnp.bool_), delta, jnp.float32(0.0))
-    return delta
+        cf_f32 = jnp.where(valid_mask.astype(jnp.bool_)[..., None], cf_f32, jnp.float32(0.0))
+    k_idx = jnp.clip(kind_i32.astype(jnp.int32), 0, 12)
+    all_deltas = jnp.einsum("...f,kf->...k", cf_f32, w_cd, precision=lax.Precision.HIGHEST)
+    oh = jax.nn.one_hot(k_idx, 13, dtype=jnp.float32)
+    return jnp.sum(all_deltas * oh, axis=-1)
 
 
 def _edit_scorer_mid_act(params: ParamsDict, a_c: jax.Array) -> jax.Array:

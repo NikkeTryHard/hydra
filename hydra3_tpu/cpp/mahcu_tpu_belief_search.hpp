@@ -1475,6 +1475,14 @@ inline int compute_chunk(int total, int num_threads, int max_chunk = 8) noexcept
     return std::max(1, std::min(max_chunk, total / denom));
 }
 
+inline int default_search_threads() noexcept {
+    const unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0U) {
+        return 4;
+    }
+    return std::min(16, std::max(1, static_cast<int>(hw / 2U)));
+}
+
 inline void sample_one_conserved_world_raw(
     const BeliefGameMeta& meta,
     const float* b1_4x37,
@@ -2447,10 +2455,7 @@ public:
           batch_size_(batch_size > 0 ? batch_size : 512),
           wire_version_(validate_wire_version(wire_version)),
           max_events_(max_events_for_wire(wire_version_)),
-          pool_(
-              num_threads > 0 ? num_threads
-                              : std::max(1, static_cast<int>(std::thread::hardware_concurrency()))
-          ) {
+          pool_(num_threads > 0 ? num_threads : belief_detail::default_search_threads()) {
         std::string err;
         if (!load_tables(tables_dir, table_set_, err)) {
             throw std::runtime_error("BeliefSearchPool: failed to load tables: " + err);
@@ -2493,7 +2498,12 @@ public:
         const float* pf = in.payoff ? in.payoff : kDefaultPayoffPl120;
         bk.n_lanes = total;
         std::atomic<int> act_cnt{0};
-        pool_.parallel_for_dynamic(eff_bucket, 16, [&](int lo, int hi) {
+        const int load_chunk = belief_detail::compute_chunk(
+            eff_bucket,
+            pool_.num_threads(),
+            (eff_bucket <= 1024) ? 8 : 16
+        );
+        pool_.parallel_for_dynamic(eff_bucket, load_chunk, [&](int lo, int hi) {
             int loc = 0;
             for (int lane = lo; lane < hi; ++lane) {
                 bk.latched.ptr[lane] = bk.latched_term.ptr[lane] = 0U;
@@ -2588,7 +2598,12 @@ public:
         const float* pf = in.payoff ? in.payoff : kDefaultPayoffPl120;
         bk.n_lanes = total;
         std::atomic<int> act_cnt{0};
-        pool_.parallel_for_dynamic(eff_bucket, 16, [&](int lo, int hi) {
+        const int load_chunk = belief_detail::compute_chunk(
+            eff_bucket,
+            pool_.num_threads(),
+            (eff_bucket <= 1024) ? 8 : 16
+        );
+        pool_.parallel_for_dynamic(eff_bucket, load_chunk, [&](int lo, int hi) {
             int loc = 0;
             for (int lane = lo; lane < hi; ++lane) {
                 bk.latched.ptr[lane] = bk.latched_term.ptr[lane] = 0U;
@@ -2674,7 +2689,12 @@ public:
         }
         const float* pf = payoff ? payoff : kDefaultPayoffPl120;
         std::atomic<int> act_cnt{0};
-        pool_.parallel_for_dynamic(bk.n_lanes, 16, [&](int lo, int hi) {
+        const int step_chunk = belief_detail::compute_chunk(
+            bk.n_lanes,
+            pool_.num_threads(),
+            (bk.n_active <= 1024 || bk.n_lanes <= 1024) ? 8 : 16
+        );
+        pool_.parallel_for_dynamic(bk.n_lanes, step_chunk, [&](int lo, int hi) {
             int loc = 0;
             for (int lane = lo; lane < hi; ++lane) {
                 if (bk.active.ptr[lane] == 0U) {
@@ -2744,7 +2764,12 @@ public:
         auto& bk = slot_bank(slot);
         const float* pf = payoff ? payoff : kDefaultPayoffPl120;
         std::atomic<int> eval_cnt{0};
-        pool_.parallel_for_dynamic(bk.n_lanes, 16, [&](int lo, int hi) {
+        const int eval_chunk = belief_detail::compute_chunk(
+            bk.n_lanes,
+            pool_.num_threads(),
+            (bk.n_active <= 1024 || bk.n_lanes <= 1024) ? 8 : 16
+        );
+        pool_.parallel_for_dynamic(bk.n_lanes, eval_chunk, [&](int lo, int hi) {
             int loc = 0;
             for (int lane = lo; lane < hi; ++lane) {
                 if (bk.active.ptr[lane] == 0U) {
@@ -2770,7 +2795,6 @@ public:
         return eval_cnt.load(std::memory_order_relaxed);
     }
 
-    // Pack first `bucket` lanes of `slot` into a 1D uint32 buffer matching flat_part_slices(bucket, 0).
     // Pack first `bucket` lanes of `slot` into a 1D uint32 buffer matching flat_part_slices(bucket, 0).
     // Zero-copy whenever `bucket == bk.active_pub_bucket` (0 bytes copied across all Stage-2 buckets!);
     // parallelized fallback copy via WorkPool if caller requests a different bucket.
@@ -2857,11 +2881,13 @@ public:
                 }
             }
         };
-        if (bucket <= 128) {
+        if (bucket <= 64) {
             copy_range(0, bucket);
         } else {
-            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 64);
-            const int chunk = std::max(64, ((raw_chunk + 15) / 16) * 16);
+            const int max_chunk = (bucket <= 1024) ? 16 : 32;
+            const int raw_chunk =
+                belief_detail::compute_chunk(bucket, pool_.num_threads(), max_chunk);
+            const int chunk = std::max(16, (raw_chunk / 16) * 16);
             pool_.parallel_for_dynamic(bucket, chunk, copy_range);
         }
         return dst;
@@ -2954,11 +2980,13 @@ public:
                 }
             }
         };
-        if (bucket <= 128) {
+        if (bucket <= 64) {
             copy_range(0, bucket);
         } else {
-            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 64);
-            const int chunk = std::max(64, ((raw_chunk + 15) / 16) * 16);
+            const int max_chunk = (bucket <= 1024) ? 16 : 32;
+            const int raw_chunk =
+                belief_detail::compute_chunk(bucket, pool_.num_threads(), max_chunk);
+            const int chunk = std::max(16, (raw_chunk / 16) * 16);
             pool_.parallel_for_dynamic(bucket, chunk, copy_range);
         }
         return dst;
@@ -3035,11 +3063,13 @@ public:
                 std::memset(rh_d + plo, 0, pcnt * sizeof(i32));
             }
         };
-        if (bucket <= 128) {
+        if (bucket <= 64) {
             copy_range(0, bucket);
         } else {
-            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 64);
-            const int chunk = std::max(64, ((raw_chunk + 15) / 16) * 16);
+            const int max_chunk = (bucket <= 1024) ? 16 : 32;
+            const int raw_chunk =
+                belief_detail::compute_chunk(bucket, pool_.num_threads(), max_chunk);
+            const int chunk = std::max(16, (raw_chunk / 16) * 16);
             pool_.parallel_for_dynamic(bucket, chunk, copy_range);
         }
         return dst;
@@ -3123,11 +3153,13 @@ public:
                 std::memset(rh_d + plo, 0, pcnt * sizeof(i32));
             }
         };
-        if (bucket <= 128) {
+        if (bucket <= 64) {
             copy_range(0, bucket);
         } else {
-            const int raw_chunk = belief_detail::compute_chunk(bucket, pool_.num_threads(), 64);
-            const int chunk = std::max(64, ((raw_chunk + 15) / 16) * 16);
+            const int max_chunk = (bucket <= 1024) ? 16 : 32;
+            const int raw_chunk =
+                belief_detail::compute_chunk(bucket, pool_.num_threads(), max_chunk);
+            const int chunk = std::max(16, (raw_chunk / 16) * 16);
             pool_.parallel_for_dynamic(bucket, chunk, copy_range);
         }
         return dst;
@@ -3136,7 +3168,12 @@ public:
     void encode_open_leaves_priv(int slot) {
         auto& bk = slot_bank(slot);
         const int lim = std::min(batch_size_, std::max(bk.active_pub_bucket, bk.priv_dirty_lanes));
-        pool_.parallel_for_dynamic(lim, 16, [&](int lo, int hi) {
+        const int priv_chunk = belief_detail::compute_chunk(
+            lim,
+            pool_.num_threads(),
+            (bk.n_active <= 1024 || lim <= 1024) ? 8 : 16
+        );
+        pool_.parallel_for_dynamic(lim, priv_chunk, [&](int lo, int hi) {
             for (int lane = lo; lane < hi; ++lane) {
                 u16* dst = bk.priv_extra_u16.ptr + static_cast<std::size_t>(lane) * 39U * 16U;
                 if (lane < bk.n_lanes && bk.active.ptr[lane] != 0U) {
@@ -3269,6 +3306,9 @@ private:
         const State& s = bk.states[lu];
         bk.actor_seat.ptr[lu] = s.current_player & 3;
         ShantenOutV71 sh{};
+        V72SharedForV73 v73_shared{};
+        V72SharedForV73* v73_shared_ptr =
+            (wire_version_ >= kWireVersionV73) ? &v73_shared : nullptr;
         encode_actor_tokens_v72_fast(
             tables_,
             s,
@@ -3276,7 +3316,8 @@ private:
             meta_,
             false,
             bk.tok_pub_u16.ptr + lu * 39U * 128U,
-            &sh
+            &sh,
+            v73_shared_ptr
         );
         const auto evu = static_cast<std::size_t>(max_events_);
         u32* ev_dst = bk.events_u32.ptr + lu * evu;
@@ -3339,7 +3380,8 @@ private:
                 el,
                 false,
                 bk.tok_ext_u16.ptr + lu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
-                bk.cand_feat_u16.ptr + lu * static_cast<std::size_t>(kTpuCandFeatFloatsV73)
+                bk.cand_feat_u16.ptr + lu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                v73_shared_ptr
             );
         }
         i32* aids = bk.cand_action_id_bk.ptr + lu * 32U;
@@ -4078,11 +4120,13 @@ inline u64 eval_world_dealin_swar(
             i8 deck_sl[kPhysicalTiles];
             const u8* wbag = w4x37 + 111U;
             int wr = 0;
-            const int n_sl = ctx.n_sl;
+            const int n_sl = std::clamp(ctx.n_sl, 0, kPhysicalTiles);
             for (int t = 0; t < kTileTypesWithRed && wr < n_sl; ++t) {
-                for (int j = 0; j < wbag[t] && wr < n_sl; ++j) {
-                    deck_sl[wr++] = static_cast<i8>(t);
+                const int cnt = std::min(static_cast<int>(wbag[t]), n_sl - wr);
+                for (int j = 0; j < cnt; ++j) {
+                    deck_sl[wr + j] = static_cast<i8>(t);
                 }
+                wr += cnt;
             }
             WallRng rng = wall_rng_init(wseed, 0U);
             for (int i = wr - 1; i > 0; --i) {
@@ -4432,7 +4476,7 @@ inline WorldPhysicsBatchResult compute_world_physics_batch(
     const int total = G * K;
     sp.pool().parallel_for_dynamic(
         total,
-        belief_detail::compute_chunk(total, sp.num_threads(), 16),
+        belief_detail::compute_chunk(total, sp.num_threads(), (total <= 1024) ? 8 : 16),
         [&](int lo, int hi) {
             for (int idx = lo; idx < hi; ++idx) {
                 const auto idx_u = static_cast<std::size_t>(idx);
@@ -4537,7 +4581,7 @@ inline InjectWorldsBatchResult inject_worlds_priv_extra_and_dealin_batch(
         }
         sp.pool().parallel_for_dynamic(
             total,
-            belief_detail::compute_chunk(total, sp.num_threads(), 16),
+            belief_detail::compute_chunk(total, sp.num_threads(), (total <= 1024) ? 8 : 16),
             [&](int lo, int hi) {
                 for (int idx = lo; idx < hi; ++idx) {
                     const int g = idx / K;
@@ -4711,7 +4755,7 @@ inline InjectWorldsBatchResult inject_worlds_priv_extra_and_dealin_batch(
         }
         sp.pool().parallel_for_dynamic(
             total,
-            belief_detail::compute_chunk(total, sp.num_threads(), 16),
+            belief_detail::compute_chunk(total, sp.num_threads(), (total <= 1024) ? 8 : 16),
             [&](int lo, int hi) {
                 for (int idx = lo; idx < hi; ++idx) {
                     const int g = idx / K;

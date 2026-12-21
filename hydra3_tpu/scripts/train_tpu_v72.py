@@ -1583,7 +1583,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.75,
         help="Fraction of --gens at which --soup-save-every begins saving endgame actor snapshots",
     )
-    p.add_argument("--cpu-threads", type=int, default=22)
+    # Empirical Zen-4 / Colab TPU v6e-1 WorkPool optimum (12 threads = 2.32 ms/step vs
+    # 2.89 ms at 22 threads and 5.33 ms at 32 threads; override via --cpu-threads).
+    p.add_argument(
+        "--cpu-threads",
+        type=int,
+        default=12,
+        help="MahCuTpuPool C++ WorkPool threads (default 12 = empirical Zen-4/Colab v6e-1 peak)",
+    )
     p.add_argument("--seed", type=int, default=301000)
     p.add_argument("--scoped-vmem-kib", type=int, default=_DEFAULT_SCOPED_VMEM_KIB)
     # Wave-9 / VR-2 Algorithmic Flags (unablated regressions OFF by default!)

@@ -1930,6 +1930,8 @@ struct CohortBuffers {
 
     // Per-game scratch for parallel encode -> prefix-sum compact scatter
     std::vector<i8> scratch_desc;  // [B * 125 * 16]
+    AlignedSlab<i32>
+        work_gids;  // [B] compacted active lane indices for step_and_encode / encode_priv_only
 
     // Wave-8.5C reusable flat 1D u32 partition buffers keyed by (b_maj, b_min) (zero realloc on eval tail switch!)
     std::vector<std::unique_ptr<FlatPartBuffer>> flat_part_cache;
@@ -2183,6 +2185,7 @@ struct CohortBuffers {
         }
 
         scratch_desc.assign(static_cast<std::size_t>(b) * 125U * 16U, 0);
+        work_gids.allocate(bu);
     }
 };
 
@@ -2325,9 +2328,9 @@ private:
         std::atomic<bool> parked{false};
     };
 
-    static constexpr int kWorkerSpinPauseIters = 8000;
-    static constexpr int kWorkerSpinYieldIters = 16;
-    static constexpr int kMainSpinPauseIters = 4096;
+    static constexpr int kWorkerSpinPauseIters = 512;
+    static constexpr int kWorkerSpinYieldIters = 2;
+    static constexpr int kMainSpinPauseIters = 512;
 
     static void cpu_pause() noexcept {
 #if defined(__x86_64__) || defined(__i386__)
@@ -2736,16 +2739,52 @@ public:
         auto& bf = bufs_[cohort];
         const bool do_aivat = enable_aivat_vr2_ && compute_aivat;
 
+        // Fast active-lane compaction over dense u8[B] flags (~0.3 us for B=512):
+        // skips already-cleared terminated lanes (e.g. CRN fork tail [256..511]) and
+        // already-cleared fork_frozen lanes without touching 4 KiB State structs or
+        // dispatching wasted WorkPool chunks.
+        int n_work = 0;
+        int frozen_tc = 0;
+        i32* work_gids = bf.work_gids.ptr;
+        const u8* dead_clr = bf.dead_cleared.ptr;
+        const u8* is_term = bf.is_terminated.ptr;
+        const u8* f_froz = bf.fork_frozen.ptr;
+        const i32* lc_ptr = bf.legal_counts.ptr;
+        for (int g = 0; g < batch_; ++g) {
+            if (dead_clr[g] != 0U) {
+                if (is_term[g] != 0U) {
+                    continue;
+                }
+                if (stop_at_kyoku && f_froz[g] != 0U) {
+                    frozen_tc += lc_ptr[g];
+                    continue;
+                }
+            }
+            work_gids[n_work++] = g;
+        }
+        if (n_work == 0) {
+            std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+            if (!skip_compact) {
+                compact_descriptors(cohort);
+            } else {
+                bf.actual_tc = frozen_tc;
+                bf.overflow_count = 0;
+            }
+            return bf.actual_tc;
+        }
+
         std::atomic<u32> sum_stats[10];
         for (int i = 0; i < 10; ++i) {
             sum_stats[i].store(0U, std::memory_order_relaxed);
         }
-        std::atomic<int> total_tc{0};
+        std::atomic<int> total_tc{frozen_tc};
+        const int work_chunk = std::clamp(n_work / std::max(1, pool_.num_threads() * 4), 1, 8);
 
-        pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
+        pool_.parallel_for_dynamic(n_work, work_chunk, [&](int lo, int hi) {
             u32 loc_stats[10] = {};
             int chunk_tc = 0;
-            for (int g = lo; g < hi; ++g) {
+            for (int idx = lo; idx < hi; ++idx) {
+                const int g = work_gids[idx];
                 State& s = st[g];
                 // Keep already-terminated games frozen cleanly when auto_reset=false (eval/forks)
                 if (s.terminated) {
@@ -3073,8 +3112,22 @@ public:
         check_cohort(cohort);
         const auto& st = states_[cohort];
         auto& bf = bufs_[cohort];
-        pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
-            for (int g = lo; g < hi; ++g) {
+        int n_work = 0;
+        i32* work_gids = bf.work_gids.ptr;
+        const u8* is_term = bf.is_terminated.ptr;
+        for (int g = 0; g < batch_; ++g) {
+            if (is_term[g] != 0U) {
+                continue;
+            }
+            work_gids[n_work++] = g;
+        }
+        if (n_work == 0) {
+            return;
+        }
+        const int work_chunk = std::clamp(n_work / std::max(1, pool_.num_threads() * 4), 1, 8);
+        pool_.parallel_for_dynamic(n_work, work_chunk, [&](int lo, int hi) {
+            for (int idx = lo; idx < hi; ++idx) {
+                const int g = work_gids[idx];
                 if (st[g].terminated) {
                     continue;
                 }
@@ -3179,7 +3232,8 @@ public:
                     reset_aivat_lane(dst_cohort, d1);
                 }
                 encode_game_into_scratch(dst_cohort, d0, false);
-                encode_game_into_scratch(dst_cohort, d1, false);
+                copy_encoded_lane(bf, d0, d1, false);
+                bf.quad_gen.ptr[d1] = static_cast<i32>(game_gen_[dst_cohort][d1] & 0x7FFFFFFFULL);
                 chunk_tc += bf.legal_counts.ptr[d0] + bf.legal_counts.ptr[d1];
             }
             total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
@@ -3388,7 +3442,8 @@ public:
                     reset_aivat_lane(dst_cohort, d1);
                 }
                 encode_game_into_scratch(dst_cohort, d0, encode_priv);
-                encode_game_into_scratch(dst_cohort, d1, encode_priv);
+                copy_encoded_lane(bf, d0, d1, encode_priv);
+                bf.quad_gen.ptr[d1] = static_cast<i32>(game_gen_[dst_cohort][d1] & 0x7FFFFFFFULL);
                 chunk_tc += bf.legal_counts.ptr[d0] + bf.legal_counts.ptr[d1];
             }
             total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
@@ -3541,6 +3596,8 @@ public:
                         encode_game_into_scratch(dst_cohort, lane0, encode_priv);
                     } else {
                         copy_encoded_lane(bf, lane0, lane, encode_priv);
+                        bf.quad_gen.ptr[lane] =
+                            static_cast<i32>(game_gen_[dst_cohort][lane] & 0x7FFFFFFFULL);
                     }
                     chunk_tc += bf.legal_counts.ptr[lane];
                 }
@@ -4476,8 +4533,20 @@ private:
         out.draw_idx.ptr[ru] = draw_idx_val;
 
         ShantenOutV71 sh{};
+        V72SharedForV73 v73_shared{};
+        V72SharedForV73* v73_shared_ptr =
+            (out.wire_version >= kWireVersionV73) ? &v73_shared : nullptr;
         u16* pub_dst = out.tok_pub_u16.ptr + ru * static_cast<std::size_t>(kTpuTokenFloatsV72);
-        encode_actor_tokens_v72_fast(tables_, s, rules_, meta_, false, pub_dst, &sh);
+        encode_actor_tokens_v72_fast(
+            tables_,
+            s,
+            rules_,
+            meta_,
+            false,
+            pub_dst,
+            &sh,
+            v73_shared_ptr
+        );
         u16* pad_dst = out.tok_pub_pad128_u16.ptr + ru * 39U * 128U;
         if (pad_dst != pub_dst) {
             std::memcpy(
@@ -4523,7 +4592,8 @@ private:
                     ev_len,
                     false,
                     out.tok_ext_u16.ptr + ru * static_cast<std::size_t>(kTpuTokExtFloatsV73),
-                    nullptr
+                    nullptr,
+                    v73_shared_ptr
                 );
             }
         } else {
@@ -5035,8 +5105,20 @@ private:
         bf.kyotaku.ptr[g] = static_cast<i32>(s.round.kyotaku);
 
         ShantenOutV71 sh_zero{};
+        V72SharedForV73 v73_shared{};
+        V72SharedForV73* v73_shared_ptr =
+            (wire_version_ >= kWireVersionV73) ? &v73_shared : nullptr;
         u16* pub_dst = bf.tok_pub.ptr + gu * static_cast<std::size_t>(kTpuTokenFloatsV72);
-        encode_actor_tokens_v72_fast(tables_, s, rules_, meta_, true, pub_dst, &sh_zero);
+        encode_actor_tokens_v72_fast(
+            tables_,
+            s,
+            rules_,
+            meta_,
+            true,
+            pub_dst,
+            &sh_zero,
+            v73_shared_ptr
+        );
         u16* pad_dst = bf.tok_pub_pad128.ptr + gu * 39U * 128U;
         if (pad_dst != pub_dst) {
             std::memcpy(
@@ -5071,7 +5153,8 @@ private:
                 0,
                 true,
                 bf.tok_ext.ptr + gu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
-                bf.cand_feat.ptr + gu * static_cast<std::size_t>(kTpuCandFeatFloatsV73)
+                bf.cand_feat.ptr + gu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                v73_shared_ptr
             );
         }
     }
@@ -5100,9 +5183,21 @@ private:
         bf.kyotaku.ptr[g] = static_cast<i32>(s.round.kyotaku);
 
         ShantenOutV71 sh{};
+        V72SharedForV73 v73_shared{};
+        V72SharedForV73* v73_shared_ptr =
+            (wire_version_ >= kWireVersionV73) ? &v73_shared : nullptr;
         u16* pub_dst = bf.tok_pub.ptr +
             static_cast<std::size_t>(g) * static_cast<std::size_t>(kTpuTokenFloatsV72);
-        encode_actor_tokens_v72_fast(tables_, s, rules_, meta_, false, pub_dst, &sh);
+        encode_actor_tokens_v72_fast(
+            tables_,
+            s,
+            rules_,
+            meta_,
+            false,
+            pub_dst,
+            &sh,
+            v73_shared_ptr
+        );
         // Full 128-wide public wire aliases directly into raw1_u32 (tok_pub_pad128 == tok_pub).
         u16* pad_dst = bf.tok_pub_pad128.ptr + static_cast<std::size_t>(g) * 39U * 128U;
         if (pad_dst != pub_dst) {
@@ -5185,7 +5280,8 @@ private:
                 ev_len,
                 false,
                 bf.tok_ext.ptr + gu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
-                bf.cand_feat.ptr + gu * static_cast<std::size_t>(kTpuCandFeatFloatsV73)
+                bf.cand_feat.ptr + gu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                v73_shared_ptr
             );
         }
         // Wave-8.5C: populate dense [B, 32] cand_action_id_bk + pre-step opportunity flags in L1!

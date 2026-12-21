@@ -15,7 +15,7 @@ Provides:
     JSON output (`scripts/v72_clearml_eval_log.py` / `v7/v7.2/infra/clearml_v72_tailer.py`).
   - Double-buffered 2-cohort CPU||TPU ping-pong engine overlapping multi-threaded C++ host
     step/obs/SP encoding (`ThreadPoolExecutor(max_workers=1)`) with async TPU JIT execution.
-  - Fixed static `B_nn` buckets (`128 / 256 / 512 / 576|640 / 1024`) for zero XLA recompiles.
+  - Fixed static `B_nn` buckets (`128 / 256 / 384 / 512 / 576|640 / 1024`) for zero XLA recompiles.
   - Optional steady-state XProf capture (`profile_xprof_dir`).
 """
 
@@ -358,22 +358,22 @@ class ExtEvalConfig:
 
 
 def default_nn_buckets(cohort_batch: int, opp_type: str = "") -> tuple[int, ...]:
-    """Static `B_nn` buckets covering `[1, cohort_batch]` with zero 513->1024 padding cliff."""
+    """Static `B_nn` buckets covering `[1, cohort_batch]` with tight 384/576/640 steps."""
     b = max(1, int(cohort_batch))
     ot = str(opp_type).strip().lower()
     if b >= 1024:
         mid = 640 if ot == "mortal0308" else 576
-        base = [128, 256, 512, mid, 1024]
+        base = [128, 256, 384, 512, mid, 1024]
         if b > 1024:
             base.append(b)
         return tuple(base)
     if b >= 512:
         if b == 512:
-            return (128, 256, 512)
+            return (128, 256, 384, 512)
         mid = 640 if ot == "mortal0308" else 576
         if b > mid:
-            return (128, 256, 512, mid, b)
-        return (128, 256, 512, b)
+            return (128, 256, 384, 512, mid, b)
+        return (128, 256, 384, 512, b)
     if b >= 256:
         return (64, 128, 256) if b == 256 else (128, 256, b)
     return (b,)
@@ -1829,9 +1829,10 @@ class _StagedCohort:
 
 
 @dataclass
-class _MortalStagedHandle:
+class _TwoStageHandle:
     """Two-stage H2D handle signaling as soon as Hero H2D finishes so Hero(cur) launches
-    immediately while Mortal_P1 H2D completes asynchronously on a dedicated `h2d_exec`."""
+    immediately while heavy opponent H2D (`mortal0308`/`epsilon760`) completes asynchronously
+    on a dedicated `h2d_exec`."""
 
     hero_ev: threading.Event = field(default_factory=threading.Event)
     ok: bool = False
@@ -2594,16 +2595,21 @@ def create_ext_eval_pool(cfg: ExtEvalConfig, *, is_cpu: bool = False) -> ExtEval
             "`_mahcu_tpu_ext.ExtEvalPool` is not bound yet; wire `ExtEvalPool` in "
             "`hydra3_tpu/cpp/mahcu_tpu_nb.cpp` matching the protocol in `eval_ext_tpu.py`."
         )
+    del is_cpu
     opp_norm = str(cfg.opp_type).strip().lower()
     req_threads = int(cfg.num_threads)
-    if opp_norm == "mortal0308" and (not is_cpu):
-        # Leave 6 vCPUs free on large TPU hosts so PJRT H2D Transpose and concurrent Pass-2
-        # encoding never starve behind full-host C++ ExtWorkPool saturation.
+    if req_threads <= 0:
         n_cpus = os.cpu_count() or 0
-        if n_cpus >= 16:
-            max_mortal_threads = max(1, n_cpus - 6)
-            if req_threads <= 0 or req_threads > max_mortal_threads:
-                req_threads = max_mortal_threads
+        if n_cpus > 0:
+            if opp_norm in ("mortal0308", "epsilon760"):
+                # Heavy per-lane SP encoding (longer chunk work per thread): cap at 22
+                # physical Zen-4 cores on 44-vCPU Colab v6e-1 (zero hyperthread contention
+                # and free cores for PJRT H2D Transpose / concurrent Pass-2 encoding).
+                req_threads = min(n_cpus, 22, max(4, n_cpus - 2))
+            else:
+                # Lighter v71/v72 wire encoding: empirical 12-16 thread ExtWorkPool sweet
+                # spot avoids barrier/cache-line contention on large multi-core hosts.
+                req_threads = min(n_cpus, 16, max(4, n_cpus // 2))
     base_kw: dict[str, Any] = {
         "tables_dir": str(cfg.tables_dir),
         "batch_per_cohort": int(cfg.cohort_batch),
@@ -3261,11 +3267,11 @@ def evaluate_ext_tpu(
         if n_cohorts == 2:
             tpu_pending: list[tuple[Any, Any] | None] = [None, None]
             host_future: list[Future[_StagedCohort] | None] = [None, None]
-            mortal_handle: list[_MortalStagedHandle | None] = [None, None]
-            use_mortal_2stage = (
+            staged_handle: list[_TwoStageHandle | None] = [None, None]
+            use_2stage = (
                 (hero_action_selector is None)
                 and (replay_logger is None)
-                and (opp_type == "mortal0308")
+                and (opp_type in ("mortal0308", "epsilon760"))
                 and has_async_opp_stage
             )
 
@@ -3274,9 +3280,7 @@ def evaluate_ext_tpu(
                 ThreadPoolExecutor(max_workers=1) as h2d_exec,
             ):
 
-                def _publish_mortal_2stage(
-                    prep: dict[str, Any], handle: _MortalStagedHandle
-                ) -> None:
+                def _publish_2stage(prep: dict[str, Any], handle: _TwoStageHandle) -> None:
                     if bool(prep.get("cohort_done", False)):
                         handle.cohort_done = True
                         return
@@ -3287,16 +3291,16 @@ def evaluate_ext_tpu(
                     if int(prep.get("n_opp", 0)) > 0:
                         handle.opp_prep = prep
 
-                def _step_and_stage_mortal_2stage(
+                def _step_and_stage_2stage(
                     cohort: int,
                     hero_idx: np.ndarray | None,
                     opp_act: np.ndarray | None,
                     opp_p2: np.ndarray | None,
-                    handle: _MortalStagedHandle,
+                    handle: _TwoStageHandle,
                 ) -> None:
                     try:
                         prep = _submit_step(cohort, hero_idx, opp_act, opp_p2)
-                        _publish_mortal_2stage(prep, handle)
+                        _publish_2stage(prep, handle)
                         handle.ok = True
                     finally:
                         handle.hero_ev.set()
@@ -3305,28 +3309,28 @@ def evaluate_ext_tpu(
                     cohort: int,
                     p1_fut: Future[None],
                     opp_p2: np.ndarray,
-                    handle: _MortalStagedHandle,
+                    handle: _TwoStageHandle,
                 ) -> None:
                     try:
                         p1_fut.result()
                         assert _pool_step_mortal_p2 is not None
                         prep = _pool_step_mortal_p2(cohort, opp_p2, buckets, buckets)
-                        _publish_mortal_2stage(prep, handle)
+                        _publish_2stage(prep, handle)
                         handle.ok = True
                     finally:
                         handle.hero_ev.set()
 
-                def _submit_mortal_full(
+                def _submit_2stage_full(
                     cohort: int,
                     hero_idx: np.ndarray | None,
                     opp_act: np.ndarray | None,
                     opp_p2: np.ndarray | None,
                 ) -> None:
-                    if use_mortal_2stage:
-                        h = _MortalStagedHandle()
-                        mortal_handle[cohort] = h
+                    if use_2stage:
+                        h = _TwoStageHandle()
+                        staged_handle[cohort] = h
                         h.step_fut = host_exec.submit(
-                            _step_and_stage_mortal_2stage, cohort, hero_idx, opp_act, opp_p2, h
+                            _step_and_stage_2stage, cohort, hero_idx, opp_act, opp_p2, h
                         )
                     else:
                         host_future[cohort] = host_exec.submit(
@@ -3338,9 +3342,9 @@ def evaluate_ext_tpu(
                     p1_fut: Future[None],
                     opp_p2: np.ndarray,
                 ) -> None:
-                    if use_mortal_2stage:
-                        h = _MortalStagedHandle()
-                        mortal_handle[cohort] = h
+                    if use_2stage:
+                        h = _TwoStageHandle()
+                        staged_handle[cohort] = h
                         h.step_fut = host_exec.submit(
                             _finish_mortal_p2_and_stage_2stage, cohort, p1_fut, opp_p2, h
                         )
@@ -3371,8 +3375,8 @@ def evaluate_ext_tpu(
                     or (tpu_pending[1] is not None)
                     or (host_future[0] is not None)
                     or (host_future[1] is not None)
-                    or (mortal_handle[0] is not None)
-                    or (mortal_handle[1] is not None)
+                    or (staged_handle[0] is not None)
+                    or (staged_handle[1] is not None)
                 ) and ticks < eff_max_ticks:
                     if xprof_dir and (not xprof_active) and ticks == xprof_start:
                         Path(xprof_dir).mkdir(parents=True, exist_ok=True)
@@ -3453,7 +3457,7 @@ def evaluate_ext_tpu(
                                                 p2_np_s = opp_adapter.launch_mortal_p2(p2, is_cpu)
 
                                 if p2_d_s is None and p1_fut_s is None:
-                                    _submit_mortal_full(other, h_np, o_np, p2_np_s)
+                                    _submit_2stage_full(other, h_np, o_np, p2_np_s)
 
                                 if staged_cur_s is not None:
                                     cur_o_d_s = _launch_opp_staged(staged_cur_s)
@@ -3464,7 +3468,7 @@ def evaluate_ext_tpu(
                                     if p1_fut_s is not None:
                                         _submit_mortal_p2_finish(other, p1_fut_s, p2_np_s)
                                     else:
-                                        _submit_mortal_full(other, h_np, o_np, p2_np_s)
+                                        _submit_2stage_full(other, h_np, o_np, p2_np_s)
                             else:
                                 h_np, o_np, p2_np_s = _d2h_and_resolve_p2(other, pend_other)
                                 host_future[other] = host_exec.submit(
@@ -3480,7 +3484,7 @@ def evaluate_ext_tpu(
                         # SOL-P10 Zero-Bubble Mortal Pipeline (2-stage Hero-first H2D + Split P2):
                         # 1. Wait ONLY `hero_ev` on `cur` (~0.45ms earlier than full opp H2D) and
                         #    enqueue `Hero(cur)` immediately while `h2d_exec` finishes `Mortal_P1`
-                        #    H2D on `cur` behind `Hero(cur)` with 6 free vCPUs.
+                        #    H2D on `cur` behind `Hero(cur)` with free host cores.
                         # 2. D2H `other` + 20us `find_mortal_pass2_lanes`: if `n_p2 > 0`, launch
                         #    `step_mortal_phase1_nonp2` on `host_exec` IMMEDIATELY (~0.35ms earlier)
                         #    while running DRF `encode_mortal_pass2_batch` + `launch_mortal_p2_async`
@@ -3489,9 +3493,9 @@ def evaluate_ext_tpu(
                         #    `Mortal_P1(cur)` directly behind `Mortal_P2(other)` on TPU.
                         # 4. Await `p2_d` -> queue zero-copy `step_mortal_phase2_finish` on
                         #    `host_exec` right behind `p1_fut`.
-                        cur_handle = mortal_handle[cur]
+                        cur_handle = staged_handle[cur]
                         if cur_handle is not None:
-                            mortal_handle[cur] = None
+                            staged_handle[cur] = None
                             cur_handle.hero_ev.wait()
                             if not cur_handle.ok:
                                 assert cur_handle.step_fut is not None
@@ -3567,7 +3571,7 @@ def evaluate_ext_tpu(
                                         p2_np = opp_adapter.launch_mortal_p2(p2, is_cpu)
 
                         if p2_d is None and p1_fut is None:
-                            _submit_mortal_full(other, h_np, o_np, p2_np)
+                            _submit_2stage_full(other, h_np, o_np, p2_np)
 
                         if launch_cur_from_handle:
                             assert cur_handle is not None
@@ -3591,12 +3595,75 @@ def evaluate_ext_tpu(
                             if p1_fut is not None:
                                 _submit_mortal_p2_finish(other, p1_fut, p2_np)
                             else:
-                                _submit_mortal_full(other, h_np, o_np, p2_np)
+                                _submit_2stage_full(other, h_np, o_np, p2_np)
+                    elif opp_type == "epsilon760" and use_2stage and pend_other is not None:
+                        # 2-stage Hero-first H2D overlap for Epsilon-Prism v760:
+                        # 1. Wait ONLY `hero_ev` on `cur` so `Hero(cur)` launches on TPU
+                        #    immediately while `h2d_exec` stages `Epsilon(cur)` host buffers
+                        #    (`cohorts_[cur]`) asynchronously behind `Hero(cur)`.
+                        # 2. Concurrently D2H `other` and launch `other`'s C++ step+encode
+                        #    (`cohorts_[other]`, strictly memory-disjoint from `cohorts_[cur]`)
+                        #    on `host_exec`.
+                        # 3. Await `cur`'s `opp_fut` (completing all reads of `cohorts_[cur]`)
+                        #    and launch `Epsilon(cur)` right behind `Hero(cur)` on TPU.
+                        cur_handle = staged_handle[cur]
+                        if cur_handle is not None:
+                            staged_handle[cur] = None
+                            cur_handle.hero_ev.wait()
+                            if not cur_handle.ok:
+                                assert cur_handle.step_fut is not None
+                                cur_handle.step_fut.result()
+                            cohort_done[cur] = cur_handle.cohort_done
+
+                        fut_cur = host_future[cur]
+                        if fut_cur is not None:
+                            res_cur = fut_cur.result()
+                            host_future[cur] = None
+                            cohort_done[cur] = res_cur.cohort_done
+                            ready[cur] = None if cohort_done[cur] else res_cur
+
+                        cur_h_d_e: Any = None
+                        launch_cur_from_handle_e = False
+                        if (not cohort_done[cur]) and tpu_pending[cur] is None:
+                            if cur_handle is not None:
+                                launch_cur_from_handle_e = True
+                                cur_h_d_e = (
+                                    hero_jit(hero_inf, *cur_handle.hero_args)
+                                    if cur_handle.hero_args is not None
+                                    else None
+                                )
+                                if cur_handle.opp_prep is not None:
+                                    cur_handle.opp_fut = h2d_exec.submit(
+                                        opp_adapter.stage_to_device, cur_handle.opp_prep, is_cpu
+                                    )
+                                    cur_handle.opp_prep = None
+                            elif ready[cur] is not None:
+                                staged_cur_e = ready[cur]
+                                ready[cur] = None
+                                tpu_pending[cur] = _launch_staged(staged_cur_e)
+
+                        tpu_pending[other] = None
+                        h_np, o_np = _d2h_pair(pend_other)
+                        _submit_2stage_full(other, h_np, o_np, None)
+
+                        if launch_cur_from_handle_e:
+                            assert cur_handle is not None
+                            cur_opp_staged = (
+                                cur_handle.opp_fut.result()
+                                if cur_handle.opp_fut is not None
+                                else None
+                            )
+                            cur_o_d_e = (
+                                opp_adapter.launch_staged(cur_opp_staged)
+                                if cur_opp_staged is not None
+                                else None
+                            )
+                            tpu_pending[cur] = (cur_h_d_e, cur_o_d_e)
                     else:
                         # Retrieve `cur` pre-staged TPU inputs prepared in background thread
-                        cur_handle = mortal_handle[cur]
+                        cur_handle = staged_handle[cur]
                         if cur_handle is not None:
-                            mortal_handle[cur] = None
+                            staged_handle[cur] = None
                             cur_handle.hero_ev.wait()
                             if not cur_handle.ok:
                                 assert cur_handle.step_fut is not None
@@ -3604,6 +3671,27 @@ def evaluate_ext_tpu(
                             cohort_done[cur] = cur_handle.cohort_done
                             if cohort_done[cur]:
                                 ready[cur] = None
+                            elif tpu_pending[cur] is None:
+                                cur_h_d = (
+                                    hero_jit(hero_inf, *cur_handle.hero_args)
+                                    if cur_handle.hero_args is not None
+                                    else None
+                                )
+                                if cur_handle.opp_fut is not None:
+                                    cur_opp_staged = cur_handle.opp_fut.result()
+                                elif cur_handle.opp_prep is not None:
+                                    cur_opp_staged = opp_adapter.stage_to_device(
+                                        cur_handle.opp_prep, is_cpu
+                                    )
+                                    cur_handle.opp_prep = None
+                                else:
+                                    cur_opp_staged = None
+                                cur_o_d = (
+                                    opp_adapter.launch_staged(cur_opp_staged)
+                                    if cur_opp_staged is not None
+                                    else None
+                                )
+                                tpu_pending[cur] = (cur_h_d, cur_o_d)
                             else:
                                 if cur_handle.opp_fut is not None:
                                     cur_opp_staged = cur_handle.opp_fut.result()

@@ -38,6 +38,7 @@ import math
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from typing import Any, Literal, NamedTuple, overload
 
 import jax
@@ -104,7 +105,7 @@ from .rl_loss import (
     privq_tv_loss,
     sample_gumbel_actions_dense_bk,
 )
-from .s3_symmetry import permute_privq_batch, project_s3_equiv_params
+from .s3_symmetry import S3_COMPOSE, S3_NUM_PERMS, permute_privq_batch, project_s3_equiv_params
 from .safetensors_io import (
     BOARDMIX_BASE_KEYS,
     CAND_DIRECT_KEY,
@@ -2591,6 +2592,9 @@ class Hydra3TpuTrainer:
             if self._tv_ring is not None
             else None
         )
+        self._h2d_exec: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="hydra_h2d"
+        )
         self._stage_worker: ThreadPoolExecutor | None = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="hydra_stage"
         )
@@ -2822,7 +2826,10 @@ class Hydra3TpuTrainer:
         self._compile_fns()
 
     def close(self) -> None:
-        """Shut down persistent TV & rollout staging background workers cleanly."""
+        """Shut down persistent TV, rollout H2D, & staging background workers cleanly."""
+        if self._h2d_exec is not None:
+            self._h2d_exec.shutdown(wait=True)
+            self._h2d_exec = None
         if self._stage_worker is not None:
             self._stage_worker.shutdown(wait=True)
             self._stage_worker = None
@@ -6192,11 +6199,19 @@ class Hydra3TpuTrainer:
                         tok_ext,
                         ch_cf,
                     ) = batch_t
+                    # Stratified scalar S_3 perm_id per microbatch: each 6-MB block visits all 6
+                    # elements of S_3 via group left-multiplication S3_COMPOSE[r_blk, pos], giving
+                    # exact Uniform(0..5) marginal per MB and taking the fast vectorized scalar
+                    # jnp.take path in s3_symmetry.py (eliminates 104.7 ms/gen dynamic gather).
+                    step_i32 = step_idx.astype(jnp.int32)
+                    blk_idx = step_i32 // jnp.int32(S3_NUM_PERMS)
+                    pos_in_blk = step_i32 % jnp.int32(S3_NUM_PERMS)
                     s3_key = jax.random.fold_in(
                         jax.random.fold_in(tv_rng_key, jnp.int32(0x5333)),
-                        step_idx.astype(jnp.int32),
+                        blk_idx,
                     )
-                    perm_ids = jax.random.randint(s3_key, (tok_p.shape[0],), 0, 6, dtype=jnp.int32)
+                    r_blk = jax.random.randint(s3_key, (), 0, S3_NUM_PERMS, dtype=jnp.int32)
+                    perm_id = jnp.asarray(S3_COMPOSE)[r_blk, pos_in_blk]
                     perm_d = permute_privq_batch(
                         {
                             "tok_pub_bf16": tok_p,
@@ -6205,7 +6220,7 @@ class Hydra3TpuTrainer:
                             "events_u32": ev,
                             "chosen_desc_i8": ch_desc,
                         },
-                        perm_ids,
+                        perm_id,
                     )
                     return (
                         perm_d["tok_pub_bf16"],
@@ -6610,7 +6625,7 @@ class Hydra3TpuTrainer:
                 tv_desc = tv_ring[4][idx]
                 if use_s3_privq_replay:
                     s3_tv_key = jax.random.fold_in(k_p, jnp.int32(0x5333))
-                    s3_tv_perm = jax.random.randint(s3_tv_key, (tv_bs,), 0, 6, dtype=jnp.int32)
+                    s3_tv_perm = jax.random.randint(s3_tv_key, (), 0, S3_NUM_PERMS, dtype=jnp.int32)
                     tv_perm_d = permute_privq_batch(
                         {
                             "tok_pub_bf16": tv_tok,
@@ -12320,7 +12335,7 @@ class Hydra3TpuTrainer:
             else:
                 _stage_tick_bg_py(cohort_idx, g_idx, k_slot, v_c)
 
-        def _try_pack_flat_part_3opp(
+        def _try_pack_flat_part_3opp_host(
             cohort_idx: int,
             is_frz: np.ndarray,
             seat_slot_tick: np.ndarray,
@@ -12328,13 +12343,13 @@ class Hydra3TpuTrainer:
             comb_dst: np.ndarray,
         ) -> (
             tuple[
-                jax.Array,
-                tuple[tuple[int, jax.Array, jax.Array, jax.Array], ...],
+                np.ndarray,
+                tuple[tuple[int, np.ndarray, int, int], ...],
                 tuple[int, int, int],
             ]
             | None
         ):
-            """Pack hero + up to 3 opp styles via 1-H2D 4-bucket flat packer + optional straggler tail."""
+            """Host-only 4-bucket flat packer + optional straggler tail (zero H2D on main thread)."""
             if not (
                 use_flat_rollout_league
                 and (flat_rollout_3opp_fn is not None)
@@ -12476,6 +12491,29 @@ class Hydra3TpuTrainer:
                 strag_host.append((sk, flat_s_arr, write_off, ns_i))
                 write_off += ns_i
 
+            return flat_u32, tuple(strag_host), b_slots
+
+        def _try_pack_flat_part_3opp(
+            cohort_idx: int,
+            is_frz: np.ndarray,
+            seat_slot_tick: np.ndarray,
+            opp_slots_tick: np.ndarray,
+            comb_dst: np.ndarray,
+        ) -> (
+            tuple[
+                jax.Array,
+                tuple[tuple[int, jax.Array, jax.Array, jax.Array], ...],
+                tuple[int, int, int],
+            ]
+            | None
+        ):
+            """Pack hero + up to 3 opp styles via 1-H2D 4-bucket flat packer + optional straggler tail."""
+            host_res = _try_pack_flat_part_3opp_host(
+                cohort_idx, is_frz, seat_slot_tick, opp_slots_tick, comb_dst
+            )
+            if host_res is None:
+                return None
+            flat_u32, strag_host, b_slots = host_res
             flat_d = _put_one(flat_u32, self._sharding)
             strag_dev_list: list[tuple[int, jax.Array, jax.Array, jax.Array]] = []
             for sk, fs_arr, wo, ns in strag_host:
@@ -12483,14 +12521,14 @@ class Hydra3TpuTrainer:
                 strag_dev_list.append((sk, fs_d, wo_d, ns_d))
             return flat_d, tuple(strag_dev_list), b_slots
 
-        def _try_pack_flat_part_multi(
+        def _try_pack_flat_part_multi_host(
             cohort_idx: int,
             is_frz: np.ndarray,
             seat_slot_tick: np.ndarray,
             opp_slots_tick: np.ndarray,
             comb_dst: np.ndarray,
-        ) -> tuple[jax.Array, tuple[tuple[int, jax.Array, jax.Array, jax.Array], ...], int] | None:
-            """Pack dominant opp slot with hero + B_strag scatter packets for straggler slots."""
+        ) -> tuple[np.ndarray, tuple[tuple[int, np.ndarray, int, int], ...], int] | None:
+            """Host-only packer for dominant opp slot + B_strag scatter packets (zero H2D)."""
             if not (
                 use_flat_rollout_league
                 and (strag_scatter_fn is not None)
@@ -12550,6 +12588,22 @@ class Hydra3TpuTrainer:
                 flat_s_arr = np.array(flat_s, copy=True) if copy_strag else flat_s
                 strag_host.append((s_k, flat_s_arr, write_off, ns_i))
                 write_off += ns_i
+            return flat_1, tuple(strag_host), s_dom
+
+        def _try_pack_flat_part_multi(
+            cohort_idx: int,
+            is_frz: np.ndarray,
+            seat_slot_tick: np.ndarray,
+            opp_slots_tick: np.ndarray,
+            comb_dst: np.ndarray,
+        ) -> tuple[jax.Array, tuple[tuple[int, jax.Array, jax.Array, jax.Array], ...], int] | None:
+            """Pack dominant opp slot with hero + B_strag scatter packets for straggler slots."""
+            host_res = _try_pack_flat_part_multi_host(
+                cohort_idx, is_frz, seat_slot_tick, opp_slots_tick, comb_dst
+            )
+            if host_res is None:
+                return None
+            flat_1, strag_host, s_dom = host_res
             flat_1_d = _put_one(flat_1, self._sharding)
             strag_dev_list: list[tuple[int, jax.Array, jax.Array, jax.Array]] = []
             for s_k, fs_arr, wo, ns in strag_host:
@@ -12557,192 +12611,8 @@ class Hydra3TpuTrainer:
                 strag_dev_list.append((s_k, fs_d, wo_d, ns_d))
             return flat_1_d, tuple(strag_dev_list), s_dom
 
-        def _prep_rollout_input(
-            cohort_idx: int, v_c: dict[str, Any] | None = None
-        ) -> tuple[str, Any, Any]:
-            if v_c is None:
-                v_c = _get_views(cohort_idx)
-            t_pos = prep_tick_c[cohort_idx]
-            prep_tick_c[cohort_idx] = t_pos + 1
-            lc_all_host[cohort_idx, t_pos] = v_c["legal_counts"]
-            res: tuple[str, Any, Any]
-            if use_league:
-                assert self._seat_hero_mask is not None and self._seat_opp_slot is not None
-                seat_c = np.asarray(v_c["actor_seat"], dtype=np.int32)
-                seat_slot_tick = self._seat_opp_slot[cohort_idx][bc_ar, seat_c]
-                hero_tick = seat_slot_tick == -1
-                is_frz = ~hero_tick
-                hero_all_host[cohort_idx, t_pos] = hero_tick
-                opp_slots_tick = (
-                    np.unique(seat_slot_tick[is_frz])
-                    if bool(np.any(is_frz))
-                    else np.empty((0,), dtype=np.int32)
-                )
-                use_3opp_here = (
-                    use_flat_rollout_league
-                    and (flat_rollout_3opp_fn is not None)
-                    and ((len(opp_list) >= 2) or (opp_slots_tick.size > 1))
-                )
-                if use_3opp_here:
-                    assert comb_all_host is not None
-                    comb_slot = comb_all_host[cohort_idx, t_pos]
-                    packed_3 = _try_pack_flat_part_3opp(
-                        cohort_idx, is_frz, seat_slot_tick, opp_slots_tick, comb_slot
-                    )
-                    if packed_3 is not None:
-                        flat_3_d, strag_dev_3, b_slots_3 = packed_3
-                        if strag_dev_3:
-                            res = (
-                                "flat_part_3opp_multi",
-                                (flat_3_d, strag_dev_3),
-                                (comb_slot, b_slots_3),
-                            )
-                        else:
-                            res = ("flat_part_3opp", flat_3_d, (comb_slot, b_slots_3))
-                    else:
-                        packed_m = (
-                            _try_pack_flat_part_multi(
-                                cohort_idx, is_frz, seat_slot_tick, opp_slots_tick, comb_slot
-                            )
-                            if opp_slots_tick.size > 1
-                            else None
-                        )
-                        if packed_m is not None:
-                            flat_1_d, strag_dev, s_dom = packed_m
-                            res = ("flat_part_multi", (flat_1_d, strag_dev), (comb_slot, s_dom))
-                        elif opp_slots_tick.size > 1:
-                            raw_pkt = _put_raw_step(v_c, self._sharding)
-                            slot_masks_d = tuple(
-                                (
-                                    int(s_k),
-                                    _put_one(is_frz & (seat_slot_tick == s_k), self._sharding),
-                                )
-                                for s_k in opp_slots_tick
-                            )
-                            comb_all_host[cohort_idx, t_pos] = bc_ar
-                            res = ("multi_slot_ovf", raw_pkt, slot_masks_d)
-                        else:
-                            opp_slot_i = (
-                                int(opp_slots_tick[0])
-                                if opp_slots_tick.size == 1
-                                else int(self._cohort_palette[cohort_idx][0])
-                            )
-                            comb_all_host[cohort_idx, t_pos] = bc_ar
-                            raw_pkt = _put_raw_step(v_c, self._sharding)
-                            frz_d = _put_one(is_frz, self._sharding)
-                            res = ("full_league_ovf", raw_pkt, (frz_d, opp_slot_i))
-                elif opp_slots_tick.size > 1:
-                    if use_flat_rollout_league:
-                        assert comb_all_host is not None
-                        comb_slot = comb_all_host[cohort_idx, t_pos]
-                        packed_m = _try_pack_flat_part_multi(
-                            cohort_idx, is_frz, seat_slot_tick, opp_slots_tick, comb_slot
-                        )
-                        if packed_m is not None:
-                            flat_1_d, strag_dev, s_dom = packed_m
-                            res = (
-                                "flat_part_multi",
-                                (flat_1_d, strag_dev),
-                                (comb_slot, s_dom),
-                            )
-                        else:
-                            raw_pkt = _put_raw_step(v_c, self._sharding)
-                            slot_masks_d = tuple(
-                                (
-                                    int(s_k),
-                                    _put_one(is_frz & (seat_slot_tick == s_k), self._sharding),
-                                )
-                                for s_k in opp_slots_tick
-                            )
-                            comb_all_host[cohort_idx, t_pos] = bc_ar
-                            res = ("multi_slot_ovf", raw_pkt, slot_masks_d)
-                    else:
-                        raw_pkt = _put_raw_step(v_c, self._sharding)
-                        slot_masks_d = tuple(
-                            (int(s_k), _put_one(is_frz & (seat_slot_tick == s_k), self._sharding))
-                            for s_k in opp_slots_tick
-                        )
-                        frz_all_d = _put_one(is_frz, self._sharding)
-                        res = ("multi_slot_league", raw_pkt, (frz_all_d, slot_masks_d))
-                else:
-                    opp_slot_i = (
-                        int(opp_slots_tick[0])
-                        if opp_slots_tick.size == 1
-                        else int(self._cohort_palette[cohort_idx][0])
-                    )
-                    if use_flat_rollout_league:
-                        assert comb_all_host is not None
-                        flat_u32, n_maj, n_min, overflow, maj_gids, min_gids = (
-                            pool.pack_rollout_step_flat_u32(
-                                cohort_idx, is_frz, self._b_hero, self._b_opp
-                            )
-                        )
-                        if not overflow:
-                            nm_i = int(n_maj)
-                            nn_i = int(n_min)
-                            comb_slot = comb_all_host[cohort_idx, t_pos]
-                            if nm_i > 0:
-                                comb_slot[maj_gids[:nm_i]] = ar_maj[:nm_i]
-                            if nn_i > 0:
-                                comb_slot[min_gids[:nn_i]] = ar_min[:nn_i]
-                            res = (
-                                "flat_part",
-                                _put_one(flat_u32, self._sharding),
-                                (comb_slot, opp_slot_i),
-                            )
-                        else:
-                            comb_all_host[cohort_idx, t_pos] = bc_ar
-                            raw_pkt = _put_raw_step(v_c, self._sharding)
-                            frz_d = _put_one(is_frz, self._sharding)
-                            res = ("full_league_ovf", raw_pkt, (frz_d, opp_slot_i))
-                    elif use_host_part_league:
-                        part = pool.pack_partitioned_step(
-                            cohort_idx, is_frz, self._b_hero, self._b_opp
-                        )
-                        if part["fits"]:
-                            res = (
-                                "part",
-                                _put_part_league_step(
-                                    part, v_c, self._sharding, unused_tail_dev=part_unused_tail
-                                ),
-                                opp_slot_i,
-                            )
-                        else:
-                            raw_pkt = _put_raw_step(v_c, self._sharding)
-                            frz_d = _put_tuple((is_frz,), self._sharding)[0]
-                            res = ("full_league", raw_pkt, (frz_d, opp_slot_i))
-                    else:
-                        raw_pkt = _put_raw_step(v_c, self._sharding)
-                        frz_d = _put_tuple((is_frz,), self._sharding)[0]
-                        res = ("full_league", raw_pkt, (frz_d, opp_slot_i))
-            else:
-                hero_all_host[cohort_idx, t_pos] = True
-                if use_flat_rollout_selfplay:
-                    r1_pair = (
-                        raw1_host_views_c[cohort_idx]
-                        if raw1_host_views_c is not None
-                        else (
-                            v_c["raw1_u32"][:s_tail_raw1].view(bf16_np_dtype),
-                            v_c["raw1_u32"][s_tail_raw1:],
-                        )
-                    )
-                    res = (
-                        "flat_selfplay_raw1",
-                        _put_tuple(r1_pair, self._sharding),
-                        None,
-                    )
-                else:
-                    res = ("selfplay", _put_raw_step(v_c, self._sharding), None)
-            # Launch urgent rollout H2D first, then offload bulk raw-K staging to background worker!
-            if use_host_staged_groups:
-                _stage_raw_tick(cohort_idx, v_c)
-            return res
-
-        # Prep ONLY cohort 0 before entering loop so TPU starts cohort 0 immediately;
-        # cohorts 1..C-1 are prepped WHILE cohort 0 executes on TPU (~0.9 ms startup saved!).
-        cur_ready: list[tuple[str, Any, Any] | None] = [None] * C
-        cur_ready[0] = _prep_rollout_input(0)
         boot_pkts: list[BootRawPacket | None] = [None] * C
+        boot_futs: list[Any] = [None] * C
 
         pkts_c: list[list[Any]] = [[] for _ in range(C)]
         pkt_kinds_c: list[list[str]] = [[] for _ in range(C)]
@@ -12767,7 +12637,6 @@ class Hydra3TpuTrainer:
         tv_verified_this_gen = 0
 
         rng_key = state.rng_key
-        t_roll0 = time.perf_counter()
         # Instant cache-hit slim 34-leaf rollout params (pre-packed inside prior gen's eog_fn!)
         actor_inf = (
             self._with_actor_infer(state.actor, cache_kind="actor")
@@ -12794,8 +12663,470 @@ class Hydra3TpuTrainer:
                     self._get_opp_infer_any(s_i, opp_list)
                 else:
                     self._get_opp_ro_any(s_i, opp_list)
-        pending_tpu: list[tuple[str, jax.Array, np.ndarray | None] | None] = [None] * C
-        pending_tick: list[tuple[int, int] | None] = [None] * C
+
+        h2d_exec = self._h2d_exec
+        use_async_h2d = bool((C >= 2) and (h2d_exec is not None))
+        pending_fut: list[Any] = [None] * C
+        pending_sync: list[tuple[str, jax.Array, np.ndarray | None] | None] = [None] * C
+
+        def _ensure_actor_ro() -> ParamsDict:
+            nonlocal actor_ro
+            if actor_ro is None:
+                actor_ro = self._with_actor_ro(state.actor, cache_kind="actor")
+            return actor_ro
+
+        def _prep_rollout_host(cohort_idx: int, v_c: dict[str, Any]) -> tuple[str, Any, Any]:
+            """Main-thread host prep & C++ WorkPool packing (ZERO H2D; resolves cached params)."""
+            t_pos = prep_tick_c[cohort_idx]
+            prep_tick_c[cohort_idx] = t_pos + 1
+            lc_all_host[cohort_idx, t_pos] = v_c["legal_counts"]
+            if use_league:
+                assert self._seat_hero_mask is not None and self._seat_opp_slot is not None
+                seat_c = np.asarray(v_c["actor_seat"], dtype=np.int32)
+                seat_slot_tick = self._seat_opp_slot[cohort_idx][bc_ar, seat_c]
+                hero_tick = seat_slot_tick == -1
+                is_frz = ~hero_tick
+                hero_all_host[cohort_idx, t_pos] = hero_tick
+                opp_slots_tick = (
+                    np.unique(seat_slot_tick[is_frz])
+                    if bool(np.any(is_frz))
+                    else np.empty((0,), dtype=np.int32)
+                )
+                use_3opp_here = (
+                    use_flat_rollout_league
+                    and (flat_rollout_3opp_fn is not None)
+                    and ((len(opp_list) >= 2) or (opp_slots_tick.size > 1))
+                )
+                if use_3opp_here:
+                    assert comb_all_host is not None
+                    comb_slot = comb_all_host[cohort_idx, t_pos]
+                    packed_3 = _try_pack_flat_part_3opp_host(
+                        cohort_idx, is_frz, seat_slot_tick, opp_slots_tick, comb_slot
+                    )
+                    if packed_3 is not None:
+                        flat_u32, strag_host_3, (b0_s, b1_s, b2_s) = packed_3
+                        opp3_inf = (
+                            self._get_opp_infer_any(b0_s, opp_list),
+                            self._get_opp_infer_any(b1_s, opp_list),
+                            self._get_opp_infer_any(b2_s, opp_list),
+                        )
+                        if strag_host_3:
+                            strag_res_3 = tuple(
+                                (self._get_opp_infer_any(sk, opp_list), fs_arr, wo, ns)
+                                for sk, fs_arr, wo, ns in strag_host_3
+                            )
+                            return (
+                                "flat_part_3opp_multi",
+                                (flat_u32, strag_res_3),
+                                (comb_slot, opp3_inf),
+                            )
+                        return ("flat_part_3opp", flat_u32, (comb_slot, opp3_inf))
+                    packed_m = (
+                        _try_pack_flat_part_multi_host(
+                            cohort_idx, is_frz, seat_slot_tick, opp_slots_tick, comb_slot
+                        )
+                        if opp_slots_tick.size > 1
+                        else None
+                    )
+                    if packed_m is not None:
+                        flat_1, strag_host_m, s_dom = packed_m
+                        strag_res_m = tuple(
+                            (self._get_opp_infer_any(sk, opp_list), fs_arr, wo, ns)
+                            for sk, fs_arr, wo, ns in strag_host_m
+                        )
+                        return (
+                            "flat_part_multi",
+                            (flat_1, strag_res_m),
+                            (comb_slot, self._get_opp_infer_any(s_dom, opp_list)),
+                        )
+                    if opp_slots_tick.size > 1:
+                        slot_masks_h = tuple(
+                            (
+                                self._get_opp_ro_any(int(s_k), opp_list),
+                                is_frz & (seat_slot_tick == s_k),
+                            )
+                            for s_k in opp_slots_tick
+                        )
+                        comb_all_host[cohort_idx, t_pos] = bc_ar
+                        return ("multi_slot_ovf", (v_c, slot_masks_h), _ensure_actor_ro())
+                    opp_slot_i = (
+                        int(opp_slots_tick[0])
+                        if opp_slots_tick.size == 1
+                        else int(self._cohort_palette[cohort_idx][0])
+                    )
+                    comb_all_host[cohort_idx, t_pos] = bc_ar
+                    return (
+                        "full_league_ovf",
+                        (v_c, is_frz),
+                        (_ensure_actor_ro(), self._get_opp_ro_any(opp_slot_i, opp_list)),
+                    )
+                if opp_slots_tick.size > 1:
+                    if use_flat_rollout_league:
+                        assert comb_all_host is not None
+                        comb_slot = comb_all_host[cohort_idx, t_pos]
+                        packed_m = _try_pack_flat_part_multi_host(
+                            cohort_idx, is_frz, seat_slot_tick, opp_slots_tick, comb_slot
+                        )
+                        if packed_m is not None:
+                            flat_1, strag_host_m, s_dom = packed_m
+                            strag_res_m = tuple(
+                                (self._get_opp_infer_any(sk, opp_list), fs_arr, wo, ns)
+                                for sk, fs_arr, wo, ns in strag_host_m
+                            )
+                            return (
+                                "flat_part_multi",
+                                (flat_1, strag_res_m),
+                                (comb_slot, self._get_opp_infer_any(s_dom, opp_list)),
+                            )
+                        slot_masks_h = tuple(
+                            (
+                                self._get_opp_ro_any(int(s_k), opp_list),
+                                is_frz & (seat_slot_tick == s_k),
+                            )
+                            for s_k in opp_slots_tick
+                        )
+                        comb_all_host[cohort_idx, t_pos] = bc_ar
+                        return ("multi_slot_ovf", (v_c, slot_masks_h), _ensure_actor_ro())
+                    slot_masks_h = tuple(
+                        (
+                            self._get_opp_ro_any(int(s_k), opp_list),
+                            is_frz & (seat_slot_tick == s_k),
+                        )
+                        for s_k in opp_slots_tick
+                    )
+                    return ("multi_slot_league", (v_c, is_frz, slot_masks_h), _ensure_actor_ro())
+                opp_slot_i = (
+                    int(opp_slots_tick[0])
+                    if opp_slots_tick.size == 1
+                    else int(self._cohort_palette[cohort_idx][0])
+                )
+                if use_flat_rollout_league:
+                    assert comb_all_host is not None
+                    flat_u32, n_maj, n_min, overflow, maj_gids, min_gids = (
+                        pool.pack_rollout_step_flat_u32(
+                            cohort_idx, is_frz, self._b_hero, self._b_opp
+                        )
+                    )
+                    if not overflow:
+                        nm_i = int(n_maj)
+                        nn_i = int(n_min)
+                        comb_slot = comb_all_host[cohort_idx, t_pos]
+                        if nm_i > 0:
+                            comb_slot[maj_gids[:nm_i]] = ar_maj[:nm_i]
+                        if nn_i > 0:
+                            comb_slot[min_gids[:nn_i]] = ar_min[:nn_i]
+                        return (
+                            "flat_part",
+                            flat_u32,
+                            (comb_slot, self._get_opp_infer_any(opp_slot_i, opp_list)),
+                        )
+                    comb_all_host[cohort_idx, t_pos] = bc_ar
+                    return (
+                        "full_league_ovf",
+                        (v_c, is_frz),
+                        (_ensure_actor_ro(), self._get_opp_ro_any(opp_slot_i, opp_list)),
+                    )
+                if use_host_part_league:
+                    part = pool.pack_partitioned_step(cohort_idx, is_frz, self._b_hero, self._b_opp)
+                    if part["fits"]:
+                        return (
+                            "part",
+                            (part, v_c),
+                            (_ensure_actor_ro(), self._get_opp_ro_any(opp_slot_i, opp_list)),
+                        )
+                    return (
+                        "full_league",
+                        (v_c, is_frz),
+                        (_ensure_actor_ro(), self._get_opp_ro_any(opp_slot_i, opp_list)),
+                    )
+                return (
+                    "full_league",
+                    (v_c, is_frz),
+                    (_ensure_actor_ro(), self._get_opp_ro_any(opp_slot_i, opp_list)),
+                )
+            hero_all_host[cohort_idx, t_pos] = True
+            if use_flat_rollout_selfplay:
+                r1_pair = (
+                    raw1_host_views_c[cohort_idx]
+                    if raw1_host_views_c is not None
+                    else (
+                        v_c["raw1_u32"][:s_tail_raw1].view(bf16_np_dtype),
+                        v_c["raw1_u32"][s_tail_raw1:],
+                    )
+                )
+                return ("flat_selfplay_raw1", r1_pair, None)
+            return ("selfplay", v_c, _ensure_actor_ro())
+
+        def _h2d_and_dispatch(
+            cohort_idx: int, job: tuple[str, Any, Any]
+        ) -> tuple[str, jax.Array, np.ndarray | None]:
+            """Run cohort H2D DMA + TPU rollout dispatch + async D2H prefetch on `_h2d_exec`.
+
+            Runs FIFO on the single-worker `_h2d_exec` thread (overlapped with the OTHER cohort's
+            C++ `pool.step_and_encode` on main thread) so `rng_key` evolution and rollout tensors
+            stay 100% bit-exact while eliminating serial host-to-device H2D stalls.
+            """
+            nonlocal rng_key
+            mode_c, host_payload, extra_c = job
+            save_pkt = (not use_host_staged_groups) and (not use_flat_rollout_selfplay)
+
+            if mode_c == "flat_selfplay_raw1":
+                assert flat_selfplay_fn is not None and actor_inf is not None
+                bf16_d, tail_d = _put_tuple(host_payload, self._sharding)
+                rng_key, ch_local_d, old_lp_d = flat_selfplay_fn(
+                    actor_inf, bf16_d, tail_d, rng_key, self._temp_one_d
+                )
+                _prefetch_d2h(ch_local_d)
+                raw1_bf16_c[cohort_idx].append(bf16_d)
+                raw1_tail_c[cohort_idx].append(tail_d)
+                ch_local_c[cohort_idx].append(ch_local_d)
+                old_lp_c[cohort_idx].append(old_lp_d)
+                return ("legacy", ch_local_d, None)
+
+            if mode_c == "flat_part_3opp":
+                comb_slot_np, (opp0_inf, opp1_inf, opp2_inf) = extra_c
+                assert flat_rollout_3opp_fn is not None and actor_inf is not None
+                pkt_c = _put_one(host_payload, self._sharding)
+                if save_pkt:
+                    pkts_c[cohort_idx].append(pkt_c)
+                    pkt_kinds_c[cohort_idx].append(mode_c)
+                rng_key, both_ch_d, both_lp_d = flat_rollout_3opp_fn(
+                    actor_inf,
+                    opp0_inf,
+                    opp1_inf,
+                    opp2_inf,
+                    pkt_c,
+                    rng_key,
+                    self._temp_one_d,
+                )
+                _prefetch_d2h(both_ch_d)
+                both_lp_c[cohort_idx].append(both_lp_d)
+                return ("flat_part", both_ch_d, comb_slot_np)
+
+            if mode_c == "flat_part_3opp_multi":
+                flat_u32, strag_res_3 = host_payload
+                comb_slot_np, (opp0_inf, opp1_inf, opp2_inf) = extra_c
+                assert (
+                    flat_rollout_3opp_fn is not None
+                    and strag_scatter_fn is not None
+                    and actor_inf is not None
+                )
+                flat_3_d = _put_one(flat_u32, self._sharding)
+                strag_dev_3 = tuple(
+                    (opp_s_inf, *_put_tuple((fs_arr, np.int32(wo), np.int32(ns)), self._sharding))
+                    for opp_s_inf, fs_arr, wo, ns in strag_res_3
+                )
+                if save_pkt:
+                    pkts_c[cohort_idx].append((flat_3_d, strag_dev_3))
+                    pkt_kinds_c[cohort_idx].append(mode_c)
+                rng_key, both_ch_d, both_lp_d = flat_rollout_3opp_fn(
+                    actor_inf,
+                    opp0_inf,
+                    opp1_inf,
+                    opp2_inf,
+                    flat_3_d,
+                    rng_key,
+                    self._temp_one_d,
+                )
+                for opp_s_inf, flat_s_d, wo_d, ns_d in strag_dev_3:
+                    rng_key, both_ch_d, both_lp_d = strag_scatter_fn(
+                        opp_s_inf,
+                        flat_s_d,
+                        both_ch_d,
+                        both_lp_d,
+                        wo_d,
+                        ns_d,
+                        rng_key,
+                        self._temp_one_d,
+                    )
+                _prefetch_d2h(both_ch_d)
+                both_lp_c[cohort_idx].append(both_lp_d)
+                return ("flat_part", both_ch_d, comb_slot_np)
+
+            if mode_c == "flat_part":
+                comb_slot_np, opp_inf_c = extra_c
+                assert flat_rollout_fn is not None and actor_inf is not None
+                pkt_c = _put_one(host_payload, self._sharding)
+                if save_pkt:
+                    pkts_c[cohort_idx].append(pkt_c)
+                    pkt_kinds_c[cohort_idx].append(mode_c)
+                rng_key, both_ch_d, both_lp_d = flat_rollout_fn(
+                    actor_inf, opp_inf_c, pkt_c, rng_key, self._temp_one_d
+                )
+                _prefetch_d2h(both_ch_d)
+                both_lp_c[cohort_idx].append(both_lp_d)
+                return ("flat_part", both_ch_d, comb_slot_np)
+
+            if mode_c == "flat_part_multi":
+                flat_1, strag_res_m = host_payload
+                comb_slot_np, opp_dom_inf = extra_c
+                assert (
+                    flat_rollout_fn is not None
+                    and strag_scatter_fn is not None
+                    and actor_inf is not None
+                )
+                flat_1_d = _put_one(flat_1, self._sharding)
+                strag_dev_m = tuple(
+                    (opp_s_inf, *_put_tuple((fs_arr, np.int32(wo), np.int32(ns)), self._sharding))
+                    for opp_s_inf, fs_arr, wo, ns in strag_res_m
+                )
+                if save_pkt:
+                    pkts_c[cohort_idx].append((flat_1_d, strag_dev_m))
+                    pkt_kinds_c[cohort_idx].append(mode_c)
+                rng_key, both_ch_d, both_lp_d = flat_rollout_fn(
+                    actor_inf, opp_dom_inf, flat_1_d, rng_key, self._temp_one_d
+                )
+                for opp_s_inf, flat_s_d, wo_d, ns_d in strag_dev_m:
+                    rng_key, both_ch_d, both_lp_d = strag_scatter_fn(
+                        opp_s_inf,
+                        flat_s_d,
+                        both_ch_d,
+                        both_lp_d,
+                        wo_d,
+                        ns_d,
+                        rng_key,
+                        self._temp_one_d,
+                    )
+                _prefetch_d2h(both_ch_d)
+                both_lp_c[cohort_idx].append(both_lp_d)
+                return ("flat_part", both_ch_d, comb_slot_np)
+
+            if mode_c == "full_league_ovf":
+                v_c_h, is_frz_h = host_payload
+                a_ro_c, opp_ro_c = extra_c
+                pkt_c = _put_raw_step(v_c_h, self._sharding)
+                frz_d = _put_one(is_frz_h, self._sharding)
+                if save_pkt:
+                    pkts_c[cohort_idx].append(pkt_c)
+                    pkt_kinds_c[cohort_idx].append(mode_c)
+                rng_key, ch_local_d, old_lp_d, _ = self._rollout_step_league_full_w8(
+                    a_ro_c, opp_ro_c, pkt_c, rng_key, frz_d
+                )
+                _prefetch_d2h(ch_local_d)
+                pad_rows = self._flat_league_total_rows - Bc
+                both_lp_pad = (
+                    jnp.pad(old_lp_d, ((0, pad_rows), (0, 0))) if pad_rows > 0 else old_lp_d
+                )
+                both_lp_c[cohort_idx].append(both_lp_pad)
+                return ("direct_flat", ch_local_d, None)
+
+            if mode_c == "multi_slot_ovf":
+                v_c_h, slot_masks_h = host_payload
+                a_ro_c = extra_c
+                pkt_c = _put_raw_step(v_c_h, self._sharding)
+                if save_pkt:
+                    pkts_c[cohort_idx].append(pkt_c)
+                    pkt_kinds_c[cohort_idx].append(mode_c)
+                ch_acc_d: jax.Array | None = None
+                lp_acc_d: jax.Array | None = None
+                for idx_s, (opp_ro_k, mask_h) in enumerate(slot_masks_h):
+                    m_k = _put_one(mask_h, self._sharding)
+                    rng_key, ch_k, lp_k, _ = self._rollout_step_league_full_w8(
+                        a_ro_c, opp_ro_k, pkt_c, rng_key, m_k
+                    )
+                    if idx_s == 0 or ch_acc_d is None or lp_acc_d is None:
+                        ch_acc_d, lp_acc_d = ch_k, lp_k
+                    else:
+                        ch_acc_d = jnp.where(m_k, ch_k, ch_acc_d)
+                        lp_acc_d = jnp.where(m_k[:, None], lp_k, lp_acc_d)
+                assert ch_acc_d is not None and lp_acc_d is not None
+                _prefetch_d2h(ch_acc_d)
+                pad_rows = self._flat_league_total_rows - Bc
+                both_lp_pad = (
+                    jnp.pad(lp_acc_d, ((0, pad_rows), (0, 0))) if pad_rows > 0 else lp_acc_d
+                )
+                both_lp_c[cohort_idx].append(both_lp_pad)
+                return ("direct_flat", ch_acc_d, None)
+
+            if mode_c == "multi_slot_league":
+                v_c_h, is_frz_h, slot_masks_h = host_payload
+                a_ro_c = extra_c
+                pkt_c = _put_raw_step(v_c_h, self._sharding)
+                frz_all_d = _put_one(is_frz_h, self._sharding)
+                if save_pkt:
+                    pkts_c[cohort_idx].append(pkt_c)
+                    pkt_kinds_c[cohort_idx].append(mode_c)
+                ch_acc_d = None
+                lp_acc_d = None
+                for idx_s, (opp_ro_k, mask_h) in enumerate(slot_masks_h):
+                    m_k = _put_one(mask_h, self._sharding)
+                    rng_key, ch_k, lp_k, _ = self._rollout_step_league_full_w8(
+                        a_ro_c, opp_ro_k, pkt_c, rng_key, m_k
+                    )
+                    if idx_s == 0 or ch_acc_d is None or lp_acc_d is None:
+                        ch_acc_d, lp_acc_d = ch_k, lp_k
+                    else:
+                        ch_acc_d = jnp.where(m_k, ch_k, ch_acc_d)
+                        lp_acc_d = jnp.where(m_k[:, None], lp_k, lp_acc_d)
+                assert ch_acc_d is not None and lp_acc_d is not None
+                hero_d = ~frz_all_d
+                _prefetch_d2h(ch_acc_d)
+                ch_local_c[cohort_idx].append(ch_acc_d)
+                old_lp_c[cohort_idx].append(lp_acc_d)
+                hero_c[cohort_idx].append(hero_d)
+                return ("legacy", ch_acc_d, None)
+
+            if mode_c == "part":
+                part_h, v_c_h = host_payload
+                a_ro_c, opp_ro_c = extra_c
+                pkt_c = _put_part_league_step(
+                    part_h, v_c_h, self._sharding, unused_tail_dev=part_unused_tail
+                )
+                if save_pkt:
+                    pkts_c[cohort_idx].append(pkt_c)
+                    pkt_kinds_c[cohort_idx].append(mode_c)
+                rng_key, ch_local_d, old_lp_d, hero_d = self._rollout_step_league_part_compact(
+                    a_ro_c, opp_ro_c, pkt_c, rng_key
+                )
+                _prefetch_d2h(ch_local_d)
+                ch_local_c[cohort_idx].append(ch_local_d)
+                old_lp_c[cohort_idx].append(old_lp_d)
+                hero_c[cohort_idx].append(hero_d)
+                return ("legacy", ch_local_d, None)
+
+            if mode_c == "full_league":
+                v_c_h, is_frz_h = host_payload
+                a_ro_c, opp_ro_c = extra_c
+                pkt_c = _put_raw_step(v_c_h, self._sharding)
+                frz_d = _put_tuple((is_frz_h,), self._sharding)[0]
+                if save_pkt:
+                    pkts_c[cohort_idx].append(pkt_c)
+                    pkt_kinds_c[cohort_idx].append(mode_c)
+                rng_key, ch_local_d, old_lp_d, hero_d = self._rollout_step_league_full_w8(
+                    a_ro_c, opp_ro_c, pkt_c, rng_key, frz_d
+                )
+                _prefetch_d2h(ch_local_d)
+                ch_local_c[cohort_idx].append(ch_local_d)
+                old_lp_c[cohort_idx].append(old_lp_d)
+                hero_c[cohort_idx].append(hero_d)
+                return ("legacy", ch_local_d, None)
+
+            a_ro_c = extra_c
+            pkt_c = _put_raw_step(host_payload, self._sharding)
+            if save_pkt:
+                pkts_c[cohort_idx].append(pkt_c)
+                pkt_kinds_c[cohort_idx].append(mode_c)
+            rng_key, ch_local_d, old_lp_d, hero_d = self._rollout_step_w8(a_ro_c, pkt_c, rng_key)
+            _prefetch_d2h(ch_local_d)
+            ch_local_c[cohort_idx].append(ch_local_d)
+            old_lp_c[cohort_idx].append(old_lp_d)
+            hero_c[cohort_idx].append(hero_d)
+            return ("legacy", ch_local_d, None)
+
+        def _submit_rollout_tick(cohort_idx: int, v_c: dict[str, Any] | None = None) -> None:
+            """Prep cohort host buffers, enqueue async H2D+TPU first, then background raw-K stage."""
+            if v_c is None:
+                v_c = _get_views(cohort_idx)
+            job = _prep_rollout_host(cohort_idx, v_c)
+            if use_async_h2d:
+                assert h2d_exec is not None
+                pending_fut[cohort_idx] = h2d_exec.submit(_h2d_and_dispatch, cohort_idx, job)
+            else:
+                pending_sync[cohort_idx] = _h2d_and_dispatch(cohort_idx, job)
+            if use_host_staged_groups:
+                _stage_raw_tick(cohort_idx, v_c)
+
+        t_roll0 = time.perf_counter()
 
         def _eval_boot_beh_lp(cohort_idx: int, v_c: dict[str, Any]) -> jax.Array:
             """VR-1C: obtain post-horizon behavior log-probs via ALREADY-COMPILED rollout fn (0 new shapes!)."""
@@ -13523,17 +13854,24 @@ class Hydra3TpuTrainer:
 
             is_last_tick = (tick_tc is not None) and (tick_tc[0] == T - 1)
             if is_last_tick:
-                boot_lp_d = (
-                    _eval_boot_beh_lp(cohort_idx, v_next) if rl_cfg.unify_trunc_head else None
-                )
-                boot_pkts[cohort_idx] = _put_boot_packet(
-                    v_next, self._sharding, boot_beh_lp=boot_lp_d
-                )
-                cur_ready[cohort_idx] = None
+                if not rl_cfg.unify_trunc_head:
+                    if use_async_h2d:
+                        assert h2d_exec is not None
+                        boot_futs[cohort_idx] = h2d_exec.submit(
+                            _put_boot_packet, v_next, self._sharding, boot_beh_lp=None
+                        )
+                    else:
+                        boot_pkts[cohort_idx] = _put_boot_packet(
+                            v_next, self._sharding, boot_beh_lp=None
+                        )
             else:
-                cur_ready[cohort_idx] = _prep_rollout_input(cohort_idx, v_next)
+                _submit_rollout_tick(cohort_idx, v_next)
 
         try:
+            # Startup: enqueue tick 0 for all cohorts so cohort 0's H2D+TPU starts immediately
+            # and cohort 1's H2D+TPU overlaps with cohort 0's TPU + first CPU step!
+            for c_init in range(C):
+                _submit_rollout_tick(c_init)
             for t_idx in range(T):
                 for c in range(C):
                     # Capture rollout-wide fork snapshots BEFORE stepping cohort c at scheduled wave ticks!
@@ -13614,264 +13952,50 @@ class Hydra3TpuTrainer:
                             fork_sel_map[(t_idx, c)] = (w_idx, sel)
                             pool.save_fork_snaps(c, sel, w_idx * fork_n_per_wave)
 
-                    ready_c = cur_ready[c]
-                    assert ready_c is not None
-                    cur_ready[c] = None
-                    mode_c, pkt_c, extra_c = ready_c
-                    if (not use_host_staged_groups) and (not use_flat_rollout_selfplay):
-                        pkts_c[c].append(pkt_c)
-                        pkt_kinds_c[c].append(mode_c)
-
-                    if mode_c == "flat_part_3opp":
-                        comb_slot_np, (b0_s, b1_s, b2_s) = extra_c
-                        assert flat_rollout_3opp_fn is not None and actor_inf is not None
-                        rng_key, both_ch_d, both_lp_d = flat_rollout_3opp_fn(
-                            actor_inf,
-                            self._get_opp_infer_any(b0_s, opp_list),
-                            self._get_opp_infer_any(b1_s, opp_list),
-                            self._get_opp_infer_any(b2_s, opp_list),
-                            pkt_c,
-                            rng_key,
-                            self._temp_one_d,
-                        )
-                        _prefetch_d2h(both_ch_d)
-                        both_lp_c[c].append(both_lp_d)
-                        cur_pend: tuple[str, jax.Array, np.ndarray | None] = (
-                            "flat_part",
-                            both_ch_d,
-                            comb_slot_np,
-                        )
-                    elif mode_c == "flat_part_3opp_multi":
-                        flat_3_d, strag_dev_3 = pkt_c
-                        comb_slot_np, (b0_s, b1_s, b2_s) = extra_c
-                        assert (
-                            flat_rollout_3opp_fn is not None
-                            and strag_scatter_fn is not None
-                            and actor_inf is not None
-                        )
-                        rng_key, both_ch_d, both_lp_d = flat_rollout_3opp_fn(
-                            actor_inf,
-                            self._get_opp_infer_any(b0_s, opp_list),
-                            self._get_opp_infer_any(b1_s, opp_list),
-                            self._get_opp_infer_any(b2_s, opp_list),
-                            flat_3_d,
-                            rng_key,
-                            self._temp_one_d,
-                        )
-                        for s_k, flat_s_d, wo_d, ns_d in strag_dev_3:
-                            rng_key, both_ch_d, both_lp_d = strag_scatter_fn(
-                                self._get_opp_infer_any(s_k, opp_list),
-                                flat_s_d,
-                                both_ch_d,
-                                both_lp_d,
-                                wo_d,
-                                ns_d,
-                                rng_key,
-                                self._temp_one_d,
-                            )
-                        _prefetch_d2h(both_ch_d)
-                        both_lp_c[c].append(both_lp_d)
-                        cur_pend = ("flat_part", both_ch_d, comb_slot_np)
-                    elif mode_c == "flat_part":
-                        comb_slot_np, opp_slot_i = extra_c
-                        opp_inf_c = self._get_opp_infer_any(opp_slot_i, opp_list)
-                        assert flat_rollout_fn is not None and actor_inf is not None
-                        rng_key, both_ch_d, both_lp_d = flat_rollout_fn(
-                            actor_inf, opp_inf_c, pkt_c, rng_key, self._temp_one_d
-                        )
-                        _prefetch_d2h(both_ch_d)
-                        both_lp_c[c].append(both_lp_d)
-                        cur_pend = ("flat_part", both_ch_d, comb_slot_np)
-                    elif mode_c == "flat_part_multi":
-                        flat_1_d, strag_dev = pkt_c
-                        comb_slot_np, s_dom = extra_c
-                        opp_dom_inf = self._get_opp_infer_any(s_dom, opp_list)
-                        assert (
-                            flat_rollout_fn is not None
-                            and strag_scatter_fn is not None
-                            and actor_inf is not None
-                        )
-                        rng_key, both_ch_d, both_lp_d = flat_rollout_fn(
-                            actor_inf, opp_dom_inf, flat_1_d, rng_key, self._temp_one_d
-                        )
-                        for s_k, flat_s_d, wo_d, ns_d in strag_dev:
-                            opp_s_inf = self._get_opp_infer_any(s_k, opp_list)
-                            rng_key, both_ch_d, both_lp_d = strag_scatter_fn(
-                                opp_s_inf,
-                                flat_s_d,
-                                both_ch_d,
-                                both_lp_d,
-                                wo_d,
-                                ns_d,
-                                rng_key,
-                                self._temp_one_d,
-                            )
-                        _prefetch_d2h(both_ch_d)
-                        both_lp_c[c].append(both_lp_d)
-                        cur_pend = ("flat_part", both_ch_d, comb_slot_np)
-                    elif mode_c == "full_league_ovf":
-                        frz_d, opp_slot_i = extra_c
-                        if actor_ro is None:
-                            actor_ro = self._with_actor_ro(state.actor, cache_kind="actor")
-                        opp_ro_c = self._get_opp_ro_any(opp_slot_i, opp_list)
-                        rng_key, ch_local_d, old_lp_d, _ = self._rollout_step_league_full_w8(
-                            actor_ro, opp_ro_c, pkt_c, rng_key, frz_d
-                        )
-                        _prefetch_d2h(ch_local_d)
-                        pad_rows = self._flat_league_total_rows - Bc
-                        both_lp_pad = (
-                            jnp.pad(old_lp_d, ((0, pad_rows), (0, 0))) if pad_rows > 0 else old_lp_d
-                        )
-                        both_lp_c[c].append(both_lp_pad)
-                        cur_pend = ("direct_flat", ch_local_d, None)
-                    elif mode_c == "multi_slot_ovf":
-                        slot_masks_d = extra_c
-                        if actor_ro is None:
-                            actor_ro = self._with_actor_ro(state.actor, cache_kind="actor")
-                        ch_acc_d: jax.Array | None = None
-                        lp_acc_d: jax.Array | None = None
-                        for idx_s, (s_k, m_k) in enumerate(slot_masks_d):
-                            opp_ro_k = self._get_opp_ro_any(s_k, opp_list)
-                            rng_key, ch_k, lp_k, _ = self._rollout_step_league_full_w8(
-                                actor_ro, opp_ro_k, pkt_c, rng_key, m_k
-                            )
-                            if idx_s == 0 or ch_acc_d is None or lp_acc_d is None:
-                                ch_acc_d, lp_acc_d = ch_k, lp_k
-                            else:
-                                ch_acc_d = jnp.where(m_k, ch_k, ch_acc_d)
-                                lp_acc_d = jnp.where(m_k[:, None], lp_k, lp_acc_d)
-                        assert ch_acc_d is not None and lp_acc_d is not None
-                        _prefetch_d2h(ch_acc_d)
-                        pad_rows = self._flat_league_total_rows - Bc
-                        both_lp_pad = (
-                            jnp.pad(lp_acc_d, ((0, pad_rows), (0, 0))) if pad_rows > 0 else lp_acc_d
-                        )
-                        both_lp_c[c].append(both_lp_pad)
-                        cur_pend = ("direct_flat", ch_acc_d, None)
-                    elif mode_c == "multi_slot_league":
-                        frz_all_d, slot_masks_d = extra_c
-                        if actor_ro is None:
-                            actor_ro = self._with_actor_ro(state.actor, cache_kind="actor")
-                        ch_acc_d = None
-                        lp_acc_d = None
-                        for idx_s, (s_k, m_k) in enumerate(slot_masks_d):
-                            opp_ro_k = self._get_opp_ro_any(s_k, opp_list)
-                            rng_key, ch_k, lp_k, _ = self._rollout_step_league_full_w8(
-                                actor_ro, opp_ro_k, pkt_c, rng_key, m_k
-                            )
-                            if idx_s == 0 or ch_acc_d is None or lp_acc_d is None:
-                                ch_acc_d, lp_acc_d = ch_k, lp_k
-                            else:
-                                ch_acc_d = jnp.where(m_k, ch_k, ch_acc_d)
-                                lp_acc_d = jnp.where(m_k[:, None], lp_k, lp_acc_d)
-                        assert ch_acc_d is not None and lp_acc_d is not None
-                        hero_d = ~frz_all_d
-                        _prefetch_d2h(ch_acc_d)
-                        ch_local_c[c].append(ch_acc_d)
-                        old_lp_c[c].append(lp_acc_d)
-                        hero_c[c].append(hero_d)
-                        cur_pend = ("legacy", ch_acc_d, None)
-                    elif mode_c == "part":
-                        opp_slot_i = int(extra_c)
-                        opp_ro_c = self._get_opp_ro_any(opp_slot_i, opp_list)
-                        assert actor_ro is not None
-                        rng_key, ch_local_d, old_lp_d, hero_d = (
-                            self._rollout_step_league_part_compact(
-                                actor_ro, opp_ro_c, pkt_c, rng_key
-                            )
-                        )
-                        _prefetch_d2h(ch_local_d)
-                        ch_local_c[c].append(ch_local_d)
-                        old_lp_c[c].append(old_lp_d)
-                        hero_c[c].append(hero_d)
-                        cur_pend = ("legacy", ch_local_d, None)
-                    elif mode_c == "full_league":
-                        frz_d, opp_slot_i = extra_c
-                        opp_ro_c = self._get_opp_ro_any(opp_slot_i, opp_list)
-                        assert actor_ro is not None
-                        rng_key, ch_local_d, old_lp_d, hero_d = self._rollout_step_league_full_w8(
-                            actor_ro, opp_ro_c, pkt_c, rng_key, frz_d
-                        )
-                        _prefetch_d2h(ch_local_d)
-                        ch_local_c[c].append(ch_local_d)
-                        old_lp_c[c].append(old_lp_d)
-                        hero_c[c].append(hero_d)
-                        cur_pend = ("legacy", ch_local_d, None)
-                    elif mode_c == "flat_selfplay_raw1":
-                        assert flat_selfplay_fn is not None and actor_inf is not None
-                        bf16_d, tail_d = pkt_c
-                        rng_key, ch_local_d, old_lp_d = flat_selfplay_fn(
-                            actor_inf, bf16_d, tail_d, rng_key, self._temp_one_d
-                        )
-                        _prefetch_d2h(ch_local_d)
-                        raw1_bf16_c[c].append(bf16_d)
-                        raw1_tail_c[c].append(tail_d)
-                        ch_local_c[c].append(ch_local_d)
-                        old_lp_c[c].append(old_lp_d)
-                        cur_pend = ("legacy", ch_local_d, None)
+                    if use_async_h2d:
+                        fut_c = pending_fut[c]
+                        assert fut_c is not None
+                        pending_fut[c] = None
+                        cur_pend = fut_c.result()
                     else:
-                        assert actor_ro is not None
-                        rng_key, ch_local_d, old_lp_d, hero_d = self._rollout_step_w8(
-                            actor_ro, pkt_c, rng_key
-                        )
-                        _prefetch_d2h(ch_local_d)
-                        ch_local_c[c].append(ch_local_d)
-                        old_lp_c[c].append(old_lp_d)
-                        hero_c[c].append(hero_d)
-                        cur_pend = ("legacy", ch_local_d, None)
+                        cur_pend_opt = pending_sync[c]
+                        assert cur_pend_opt is not None
+                        pending_sync[c] = None
+                        cur_pend = cur_pend_opt
+                    p_mode, p_ch_d, p_comb = cur_pend
+                    raw_ch = np.asarray(p_ch_d, dtype=np.int32)
+                    cur_ch_local = (
+                        raw_ch[p_comb] if (p_mode == "flat_part" and p_comb is not None) else raw_ch
+                    )
+                    if ch_all_host is not None:
+                        ch_all_host[c, t_idx] = cur_ch_local
+                    _capture_and_step(c, cur_ch_local, (t_idx, c))
 
-                    # Prep cohorts 1..C-1 WHILE cohort 0's first rollout step executes on TPU!
-                    if t_idx == 0 and c == 0:
-                        for c_other in range(1, C):
-                            cur_ready[c_other] = _prep_rollout_input(c_other)
-
-                    if C == 1:
-                        p_mode, p_ch_d, p_comb = cur_pend
-                        raw_ch = np.asarray(p_ch_d, dtype=np.int32)
-                        cur_ch_local = (
-                            raw_ch[p_comb]
-                            if (p_mode == "flat_part" and p_comb is not None)
-                            else raw_ch
-                        )
-                        if ch_all_host is not None:
-                            ch_all_host[c, t_idx] = cur_ch_local
-                        _capture_and_step(c, cur_ch_local, (t_idx, c))
-                    else:
-                        prev_c = (c - 1) % C
-                        if pending_tpu[prev_c] is not None:
-                            p_mode, p_ch_d, p_comb = pending_tpu[prev_c]
-                            raw_ch = np.asarray(p_ch_d, dtype=np.int32)
-                            prev_ch_local = (
-                                raw_ch[p_comb]
-                                if (p_mode == "flat_part" and p_comb is not None)
-                                else raw_ch
-                            )
-                            p_tick = pending_tick[prev_c]
-                            if ch_all_host is not None and p_tick is not None:
-                                ch_all_host[prev_c, p_tick[0]] = prev_ch_local
-                            _capture_and_step(prev_c, prev_ch_local, p_tick)
-                        pending_tpu[c] = cur_pend
-                        pending_tick[c] = (t_idx, c)
-
-            if C > 1:
-                last_c = C - 1
-                assert pending_tpu[last_c] is not None
-                l_mode, l_ch_d, l_comb = pending_tpu[last_c]
-                raw_last = np.asarray(l_ch_d, dtype=np.int32)
-                last_ch_local = (
-                    raw_last[l_comb] if (l_mode == "flat_part" and l_comb is not None) else raw_last
-                )
-                l_tick = pending_tick[last_c]
-                if ch_all_host is not None and l_tick is not None:
-                    ch_all_host[last_c, l_tick[0]] = last_ch_local
-                _capture_and_step(last_c, last_ch_local, l_tick)
+            # Join async post-horizon boot H2Ds (or evaluate VR-1C boot behavior log-probs after
+            # all rollout ticks have drained `_h2d_exec`, keeping `rng_key` 100% bit-exact).
+            for c_b in range(C):
+                if boot_futs[c_b] is not None:
+                    boot_pkts[c_b] = boot_futs[c_b].result()
+                    boot_futs[c_b] = None
+                elif boot_pkts[c_b] is None:
+                    v_boot = _get_views(c_b)
+                    boot_lp_d = _eval_boot_beh_lp(c_b, v_boot) if rl_cfg.unify_trunc_head else None
+                    boot_pkts[c_b] = _put_boot_packet(v_boot, self._sharding, boot_beh_lp=boot_lp_d)
         finally:
-            # ZERO-RACE BARRIER: guarantee EVERY background raw-K staging & H2D future completes
-            # before stack_and_pack reads `raw_groups_*` or exiting on error!
+            # ZERO-RACE BARRIER: guarantee EVERY background rollout H2D/TPU, boot H2D, & raw-K
+            # staging future completes before stack_and_pack reads buffers or exiting on error!
+            drain_futs = [f for f in pending_fut if f is not None] + [
+                f for f in boot_futs if f is not None
+            ]
+            if drain_futs:
+                futures_wait(drain_futs)
             for c_j in range(C):
+                pending_fut[c_j] = None
+                boot_futs[c_j] = None
                 _join_stage_cohort(c_j)
-        pending_tpu.clear()
-        cur_ready.clear()
+        pending_fut.clear()
+        pending_sync.clear()
+        boot_futs.clear()
         self.last_league_slot_stats = {
             s_id: (league_slot_sum[s_id], league_slot_cnt[s_id]) for s_id in sorted(league_slot_cnt)
         }
@@ -13925,7 +14049,8 @@ class Hydra3TpuTrainer:
                     flat_groups, ch_all_d, flat_both_lp, comb_all_d, hero_all_d
                 )
                 del raw_groups_c, flat_groups
-            del ch_all_d, hero_all_d, comb_all_d, both_lp_c, flat_both_lp
+            del ch_all_d, hero_all_d, comb_all_d, flat_both_lp
+            both_lp_c.clear()
         elif use_host_staged_groups:
             flat_ch = tuple(x for c in range(C) for x in ch_local_c[c])
             flat_old = tuple(x for c in range(C) for x in old_lp_c[c])
@@ -13961,7 +14086,9 @@ class Hydra3TpuTrainer:
             pkts_all, ch_local_all, old_all, hero_all = pack_selfplay_raw1_fn(
                 flat_bf16_steps, flat_tail_steps, flat_ch, flat_old
             )
-            del raw1_bf16_c, raw1_tail_c, flat_bf16_steps, flat_tail_steps, flat_ch, flat_old
+            del flat_bf16_steps, flat_tail_steps, flat_ch, flat_old
+            raw1_bf16_c.clear()
+            raw1_tail_c.clear()
         else:
             flat_ch = tuple(x for c in range(C) for x in ch_local_c[c])
             flat_old = tuple(x for c in range(C) for x in old_lp_c[c])
@@ -13981,7 +14108,8 @@ class Hydra3TpuTrainer:
                     raw_flat, flat_ch, flat_old, flat_hero
                 )
             del flat_pkts_list, flat_kinds, flat_ch, flat_old, flat_hero
-        del pkts_c, pkt_kinds_c, ch_local_c, old_lp_c, hero_c
+        for _lst in (pkts_c, pkt_kinds_c, ch_local_c, old_lp_c, hero_c):
+            _lst.clear()
 
         # Static-bucket active-hero actor_ema compaction (24 chunks league / 30 chunks self-play; safe 32-chunk fallback)
         # Note: TV futures are NOT joined here — deferred until during 832 ms actor_mb_step so sweep starts with 0 gap!
