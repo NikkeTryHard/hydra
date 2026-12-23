@@ -2448,6 +2448,8 @@ def actor_minibatch_loss(
     priv_v_hlg_probs: jax.Array | None = None,  # ABC-2: optional [B, 21] from privq_ema
     actor_qpub_active: jax.Array | bool = False,  # warmup gate gen > max(critic_warmup, 40)
     loop_kd_weight: float | None = None,  # RLTT intermediate self-distillation KL(sg(pi^K)||pi^k)
+    ks_teacher_logp: jax.Array | None = None,  # optional [B, 32] f32 temp-scaled H711 log_softmax
+    ks_beta: jax.Array | float | None = None,  # optional scalar f32 online kickstarting weight
     kernel_ops: dict | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Exact single-tick Actor Coupled-Clipping DR/VRPO + Forward-KL EMAgnet + Aux loss."""
@@ -2476,6 +2478,8 @@ def actor_minibatch_loss(
     )
     skip_vh = bool(skip_actor_value_head or (act_rk4_w <= 0.0 and act_hlg_w <= 0.0))
     use_dense_bk = (desc_bk is not None) or (cand_offsets is not None)
+    if (ks_teacher_logp is not None) and (ks_beta is not None) and (not use_dense_bk):
+        raise ValueError("Online Kickstarting requires dense [B, 32] action_logits (desc_bk)")
     qpub_w_cfg = float(getattr(rl_cfg, "actor_qpub_rank4_weight", 0.0))
     want_qpub = bool((qpub_w_cfg > 0.0) and (priv_q_rank4_probs is not None))
     qpub_fwd_kw: dict[str, Any] = {}
@@ -2987,9 +2991,65 @@ def actor_minibatch_loss(
     n_act = jnp.maximum(jnp.sum(active_b.astype(jnp.float32)), 1.0)
     n_hero = jnp.maximum(jnp.sum(hero_f), jnp.float32(1.0))
     use_opd = (opd_sigma_star is not None) and (float(rl_cfg.opd_lambda) > 0.0)
+    use_ks = (ks_teacher_logp is not None) and (ks_beta is not None)
     opd_aux_extra: dict[str, jax.Array] = {}
     l_opd = jnp.float32(0.0)
     kl_ema_opd_scale: jax.Array | float = 1.0
+
+    def _pg_logits_loss(z_bk: jax.Array, pg_scale_b: jax.Array) -> jax.Array:
+        assert (
+            valid_bk is not None
+            and old_lp_bk is not None
+            and p_old_bk is not None
+            and a_q_bk is not None
+            and w_q_bk is not None
+            and ch_mask is not None
+        )
+        m_z = jnp.where(valid_bk, z_bk, -1.0e30)
+        lp_z = jnp.where(valid_bk, jax.nn.log_softmax(m_z, axis=-1), -1.0e30)
+        rat_z = jnp.exp(jnp.clip(lp_z - old_lp_bk, -20.0, 20.0))
+        r_lo_sg_l = lax.stop_gradient(r_lo)
+        r_hi_sg_l = lax.stop_gradient(r_hi)
+        rat_c_z = jnp.clip(rat_z, r_lo_sg_l, r_hi_sg_l)
+        ch_rat_z = jnp.sum(jnp.where(ch_mask, rat_z, 0.0), axis=-1)
+        ch_rat_c_z = jnp.sum(jnp.where(ch_mask, rat_c_z, 0.0), axis=-1)
+        adv_eff_sg_l = lax.stop_gradient(adv_eff)
+        w_q_bk_sg_l = lax.stop_gradient(w_q_bk)
+        rho_off_sg_l = lax.stop_gradient(rho_off_ch)
+        alpha_q_sg_l = lax.stop_gradient(alpha_q)
+        a_q_sg_l = lax.stop_gradient(a_q_bk)
+        p_old_sg_l = lax.stop_gradient(p_old_bk)
+        pg_scale_sg_l = lax.stop_gradient(pg_scale_b)
+        n_hero_sg_l = lax.stop_gradient(n_hero)
+        if use_hbspo:
+            hq_z = _eval_hbspo_surr(rat_z, a_q_sg_l, hbspo_eps_lo, hbspo_eps_hi, hbspo_r_max)
+            h_dapo_z = _eval_hbspo_surr(
+                ch_rat_z, adv_eff_sg_l, hbspo_eps_lo, hbspo_eps_hi, hbspo_r_max
+            )
+        else:
+            hq_z, _ = _eval_ppo_surr(rat_z, rat_c_z, a_q_sg_l, rl_cfg.dual_clip)
+            m_uc_z = jnp.minimum(ch_rat_z * adv_eff_sg_l, ch_rat_c_z * adv_eff_sg_l)
+            if rl_cfg.dual_clip > 1.0:
+                h_dapo_z = jnp.where(
+                    adv_eff_sg_l < 0.0,
+                    jnp.maximum(m_uc_z, rl_cfg.dual_clip * adv_eff_sg_l),
+                    m_uc_z,
+                )
+            else:
+                h_dapo_z = m_uc_z
+        if rl_cfg.dr_control_variate:
+            sum_pold_w_hq_z = jnp.sum(
+                jnp.where(valid_bk, p_old_sg_l * w_q_bk_sg_l * hq_z, 0.0), axis=-1
+            )
+            ch_w_hq_z = jnp.sum(jnp.where(ch_mask, w_q_bk_sg_l * hq_z, 0.0), axis=-1)
+            pg_b_z = -rho_off_sg_l * h_dapo_z + rho_off_sg_l * ch_w_hq_z - sum_pold_w_hq_z
+        else:
+            sum_pold_hq_z = jnp.sum(jnp.where(valid_bk, p_old_sg_l * hq_z, 0.0), axis=-1)
+            pg_b_z = -(1.0 - alpha_q_sg_l) * rho_off_sg_l * h_dapo_z - alpha_q_sg_l * sum_pold_hq_z
+        return jnp.sum(pg_scale_sg_l * pg_b_z) / n_hero_sg_l
+
+    cached_g_pg_sq: jax.Array | None = None
+    pg_row_scale: jax.Array = active_b.astype(jnp.float32)
     if use_opd:
         if not use_dense_bk:
             raise ValueError("Phase-4C online OPD requires dense [B, 32] action_logits (desc_bk)")
@@ -3100,16 +3160,7 @@ def actor_minibatch_loss(
         # Phase 4C Gap #7 + OPD-P1-7 telemetry: exact [B, 32] logit-space ||g_opd||^2 & ||g_pg||^2
         # (zero extra backbone pass; all inputs detached via stop_gradient).
         logits_sg = lax.stop_gradient(logits_bk)
-        adv_eff_sg = lax.stop_gradient(adv_eff)
-        w_q_bk_sg = lax.stop_gradient(w_q_bk)
-        rho_off_sg = lax.stop_gradient(rho_off_ch)
-        alpha_q_sg = lax.stop_gradient(alpha_q)
-        a_q_sg = lax.stop_gradient(a_q_bk)
         p_old_sg = lax.stop_gradient(p_old_bk)
-        pg_scale_sg = lax.stop_gradient(pg_opd_scale)
-        r_lo_sg = lax.stop_gradient(r_lo)
-        r_hi_sg = lax.stop_gradient(r_hi)
-        n_hero_sg = lax.stop_gradient(n_hero)
         opd_row_w_sg = lax.stop_gradient(opd_row_w)
         inv_loss_w_sg = lax.stop_gradient(inv_loss_w)
 
@@ -3138,44 +3189,12 @@ def actor_minibatch_loss(
                 per_r = jnp.where(ov_b, fkl_z, per_r)
             return (opd_lam * opd_scale) * jnp.sum(opd_row_w_sg * per_r) * inv_loss_w_sg
 
-        def _pg_logits_loss(z_bk: jax.Array) -> jax.Array:
-            m_z = jnp.where(valid_bk, z_bk, -1.0e30)
-            lp_z = jnp.where(valid_bk, jax.nn.log_softmax(m_z, axis=-1), -1.0e30)
-            rat_z = jnp.exp(jnp.clip(lp_z - old_lp_bk, -20.0, 20.0))
-            rat_c_z = jnp.clip(rat_z, r_lo_sg, r_hi_sg)
-            ch_rat_z = jnp.sum(jnp.where(ch_mask, rat_z, 0.0), axis=-1)
-            ch_rat_c_z = jnp.sum(jnp.where(ch_mask, rat_c_z, 0.0), axis=-1)
-            if use_hbspo:
-                hq_z = _eval_hbspo_surr(rat_z, a_q_sg, hbspo_eps_lo, hbspo_eps_hi, hbspo_r_max)
-                h_dapo_z = _eval_hbspo_surr(
-                    ch_rat_z, adv_eff_sg, hbspo_eps_lo, hbspo_eps_hi, hbspo_r_max
-                )
-            else:
-                hq_z, _ = _eval_ppo_surr(rat_z, rat_c_z, a_q_sg, rl_cfg.dual_clip)
-                m_uc_z = jnp.minimum(ch_rat_z * adv_eff_sg, ch_rat_c_z * adv_eff_sg)
-                if rl_cfg.dual_clip > 1.0:
-                    h_dapo_z = jnp.where(
-                        adv_eff_sg < 0.0,
-                        jnp.maximum(m_uc_z, rl_cfg.dual_clip * adv_eff_sg),
-                        m_uc_z,
-                    )
-                else:
-                    h_dapo_z = m_uc_z
-            if rl_cfg.dr_control_variate:
-                sum_pold_w_hq_z = jnp.sum(
-                    jnp.where(valid_bk, p_old_sg * w_q_bk_sg * hq_z, 0.0), axis=-1
-                )
-                ch_w_hq_z = jnp.sum(jnp.where(ch_mask, w_q_bk_sg * hq_z, 0.0), axis=-1)
-                pg_b_z = -rho_off_sg * h_dapo_z + rho_off_sg * ch_w_hq_z - sum_pold_w_hq_z
-            else:
-                sum_pold_hq_z = jnp.sum(jnp.where(valid_bk, p_old_sg * hq_z, 0.0), axis=-1)
-                pg_b_z = -(1.0 - alpha_q_sg) * rho_off_sg * h_dapo_z - alpha_q_sg * sum_pold_hq_z
-            return jnp.sum(pg_scale_sg * pg_b_z) / n_hero_sg
-
         g_opd_bk = jax.grad(_opd_logits_loss)(logits_sg)
-        g_pg_bk = jax.grad(_pg_logits_loss)(logits_sg)
+        g_pg_bk = jax.grad(lambda z: _pg_logits_loss(z, pg_opd_scale))(logits_sg)
         opd_g_opd_sq = lax.stop_gradient(jnp.sum(g_opd_bk * g_opd_bk))
         opd_g_pg_sq = lax.stop_gradient(jnp.sum(g_pg_bk * g_pg_bk))
+        cached_g_pg_sq = opd_g_pg_sq
+        pg_row_scale = pg_opd_scale
         g_opd_norm = jnp.sqrt(jnp.maximum(opd_g_opd_sq, jnp.float32(0.0)))
         g_pg_norm = jnp.sqrt(jnp.maximum(opd_g_pg_sq, jnp.float32(0.0)))
         opd_grad_ratio = lax.stop_gradient(
@@ -3274,6 +3293,7 @@ def actor_minibatch_loss(
             jnp.where(keep_pg, 1.0, float(rl_cfg.adv_spread_filter_floor)).astype(jnp.float32)
         )
         w_pg_act = jnp.where(active_b, w_pg, 0.0)
+        pg_row_scale = w_pg_act
         # Normalize both PG and KL by n_hero (== B in self-play) so league never inflates B1/B2 by 1/hero_frac.
         l_pg = jnp.sum(w_pg_act * pg_per_b) / n_hero
         adv_spread_keep_frac = (
@@ -3283,6 +3303,92 @@ def actor_minibatch_loss(
         w_pg = None
         l_pg = jnp.sum(jnp.where(active_b, pg_per_b, 0.0)) / n_hero
         adv_spread_keep_frac = jnp.float32(1.0)
+
+    ks_aux_extra: dict[str, jax.Array] = {}
+    l_ks = jnp.float32(0.0)
+    if use_ks:
+        if not use_dense_bk:
+            raise ValueError("Online Kickstarting requires dense [B, 32] action_logits (desc_bk)")
+        assert (
+            ks_teacher_logp is not None
+            and ks_beta is not None
+            and logits_bk is not None
+            and logp_bk is not None
+            and pi_bk is not None
+            and valid_bk is not None
+        )
+        # Forward-KL Kickstarting over ALL active hero turns (including win turns, not masked by
+        # mask_win_reg): exact logit gradient is (ks_beta / n_hero) * (pi_bk - p_ks_bk), no T^2.
+        ks_beta_f = lax.stop_gradient(jnp.asarray(ks_beta, dtype=jnp.float32))
+        ks_lp_sg = lax.stop_gradient(ks_teacher_logp.astype(jnp.float32))
+        p_ks_raw = jnp.where(valid_bk, jnp.exp(ks_lp_sg), jnp.float32(0.0))
+        z_ks = jnp.sum(p_ks_raw, axis=-1, keepdims=True)
+        ks_row_ok = active_b & (z_ks[:, 0] > jnp.float32(1.0e-7))
+        p_ks_bk = jnp.where(
+            valid_bk & ks_row_ok[:, None],
+            p_ks_raw / jnp.maximum(z_ks, jnp.float32(1.0e-30)),
+            jnp.float32(0.0),
+        )
+        ks_pos = valid_bk & ks_row_ok[:, None] & (p_ks_bk > jnp.float32(0.0))
+        ks_lp_safe = jnp.where(ks_pos, ks_lp_sg, jnp.float32(0.0))
+        logp_ks_safe = jnp.where(ks_pos, logp_bk, jnp.float32(0.0))
+        kl_ks_b = jnp.sum(
+            jnp.where(ks_pos, p_ks_bk * (ks_lp_safe - logp_ks_safe), jnp.float32(0.0)),
+            axis=-1,
+        )
+        l_ks = ks_beta_f * (jnp.sum(jnp.where(ks_row_ok, kl_ks_b, jnp.float32(0.0))) / n_hero)
+
+        n_ks_ok = jnp.sum(ks_row_ok.astype(jnp.float32))
+        ks_kl_fwd = lax.stop_gradient(
+            jnp.where(
+                n_ks_ok > 0.0,
+                jnp.sum(jnp.where(ks_row_ok, kl_ks_b, jnp.float32(0.0)))
+                / jnp.maximum(n_ks_ok, jnp.float32(1.0)),
+                jnp.float32(0.0),
+            )
+        )
+        s_top1_ks = jnp.argmax(jnp.where(valid_bk, logits_bk, jnp.float32(-1.0e30)), axis=-1)
+        t_top1_ks = jnp.argmax(jnp.where(valid_bk, ks_lp_sg, jnp.float32(-1.0e30)), axis=-1)
+        ks_top1_agree = lax.stop_gradient(
+            jnp.where(
+                n_ks_ok > 0.0,
+                jnp.sum(jnp.where(ks_row_ok, (s_top1_ks == t_top1_ks).astype(jnp.float32), 0.0))
+                / jnp.maximum(n_ks_ok, jnp.float32(1.0)),
+                jnp.float32(0.0),
+            )
+        )
+        g_ks_bk = lax.stop_gradient(
+            jnp.where(
+                valid_bk & ks_row_ok[:, None],
+                (ks_beta_f / n_hero) * (pi_bk - p_ks_bk),
+                jnp.float32(0.0),
+            )
+        )
+        ks_g_ks_sq = lax.stop_gradient(jnp.sum(g_ks_bk * g_ks_bk))
+        if cached_g_pg_sq is not None:
+            ks_g_pg_sq = cached_g_pg_sq
+        else:
+            g_pg_bk_ks = jax.grad(lambda z: _pg_logits_loss(z, pg_row_scale))(
+                lax.stop_gradient(logits_bk)
+            )
+            ks_g_pg_sq = lax.stop_gradient(jnp.sum(g_pg_bk_ks * g_pg_bk_ks))
+        ks_g_ks_norm = jnp.sqrt(jnp.maximum(ks_g_ks_sq, jnp.float32(0.0)))
+        ks_g_pg_norm = jnp.sqrt(jnp.maximum(ks_g_pg_sq, jnp.float32(0.0)))
+        ks_grad_ratio = lax.stop_gradient(
+            jnp.where(
+                (n_ks_ok > 0.0) & (ks_beta_f > 0.0),
+                ks_g_ks_norm / jnp.maximum(ks_g_pg_norm, jnp.float32(1.0e-12)),
+                jnp.float32(0.0),
+            )
+        )
+        ks_aux_extra = {
+            "loss_ks": lax.stop_gradient(l_ks),
+            "ks_kl_fwd": ks_kl_fwd,
+            "ks_top1_agree": ks_top1_agree,
+            "ks_g_ks_sq": ks_g_ks_sq,
+            "ks_g_pg_sq": ks_g_pg_sq,
+            "ks_grad_ratio": ks_grad_ratio,
+        }
 
     # P1-06 FIX: keep live entropy / uniform-KL exploration gradient on guaranteed-4th suicide-win
     # turns (tok[38, 114] CertBottom Tsumo | tok[38, 116] still_4th_ends Ron+Tsumo) while keeping
@@ -3595,6 +3701,7 @@ def actor_minibatch_loss(
     total_loss = (
         l_pg
         + (l_opd if use_opd else 0.0)
+        + (l_ks if use_ks else 0.0)
         + l_reg
         + (0.0 if skip_vh else act_rk4_w * l_rk4 + act_hlg_w * l_hlg)
         + (jnp.float32(qpub_w_cfg) * l_qpub if use_qpub else 0.0)
@@ -3655,6 +3762,7 @@ def actor_minibatch_loss(
         "loss_total": total_loss,
         "loss_pg": l_pg,
         **opd_aux_extra,
+        **ks_aux_extra,
         **reading_aux_extra,
         "loss_rk4": l_rk4,
         "loss_hlg": l_hlg,

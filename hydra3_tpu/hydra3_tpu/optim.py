@@ -1674,6 +1674,34 @@ def generation_schedule(
     else:
         kl_ema_cur = max(0.0, float(rl_cfg.kl_ema_beta))
 
+    # Online Forward-KL Kickstarting beta schedule + optional kl_ema suppression during decay
+    ks_ckpt = str(getattr(rl_cfg, "kickstart_teacher_ckpt", "") or "").strip()
+    ks_beta_start = float(getattr(rl_cfg, "kickstart_beta_start", 0.0))
+    ks_decay_gens = int(getattr(rl_cfg, "kickstart_decay_gens", 0))
+    ks_sched = str(getattr(rl_cfg, "kickstart_schedule", "linear")).strip().lower()
+    if (
+        (not ks_ckpt)
+        or (ks_beta_start <= 0.0)
+        or (ks_decay_gens <= 0)
+        or critic_only
+        or (rl_gen > ks_decay_gens)
+    ):
+        kickstart_beta = 0.0
+    else:
+        ks_frac_t = float(rl_gen - 1) / float(ks_decay_gens)
+        if ks_sched == "cosine":
+            kickstart_beta = 0.5 * ks_beta_start * (1.0 + math.cos(math.pi * ks_frac_t))
+        else:
+            kickstart_beta = ks_beta_start * (1.0 - ks_frac_t)
+        kickstart_beta = max(0.0, kickstart_beta)
+    if (
+        bool(getattr(rl_cfg, "kickstart_suppress_kl_ema", True))
+        and (ks_beta_start > 0.0)
+        and (kickstart_beta > 0.0)
+    ):
+        ks_frac = min(1.0, max(0.0, kickstart_beta / ks_beta_start))
+        kl_ema_cur = kl_ema_cur * (1.0 - ks_frac)
+
     reading_w_start = max(0.0, float(getattr(rl_cfg, "reading_target_weight", 0.0)))
     reading_w_end = float(getattr(rl_cfg, "reading_target_end", -1.0))
     if reading_w_end >= 0.0:
@@ -1748,4 +1776,5 @@ def generation_schedule(
         "clip_lo": eff_clip_lo,
         "clip_hi": eff_clip_hi,
         "v73_new_layer_lr_mult": v73_lr_mult_cur,
+        "kickstart_beta": float(kickstart_beta),
     }

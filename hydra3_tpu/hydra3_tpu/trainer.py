@@ -156,6 +156,28 @@ DRAW_CV37_KEYS: tuple[str, ...] = (
 )
 _EDM2_STEP_SNAP_RE = re.compile(r"^actor\.edm2_[^.]+\.gen(\d+)\.safetensors$")
 
+_V71_SEAT_61_63_MASK_NP = np.zeros((39, 64), dtype=np.bool_)
+_V71_SEAT_61_63_MASK_NP[34:38, 61:64] = True
+_V71_SEAT_61_63_MASK_NP.setflags(write=False)
+
+
+def _tok_pub_v73_to_v71_bf16(tok_pub_bf16: jax.Array) -> jax.Array:
+    """Slice v7.2/v7.3 `[..., 39, >=64]` tokens to bit-exact v7.1 `[..., 39, 64]` BF16.
+
+    `encode_actor_tokens_v72` copies `encode_actor_tokens_v71` into cols `0..63` and only writes
+    cols `61..63` on seat rows `34..37` (tsumogiri / post-call / post-riichi streaks, always 0 in
+    wire v4). Zeroing those 12 cells gives 100% bit-exact wire-v4 parity at 0 host CPU cost.
+    """
+    tok64 = tok_pub_bf16[..., :64]
+    if tok64.dtype == jnp.uint16:
+        tok64_bf16 = lax.bitcast_convert_type(tok64, jnp.bfloat16)
+    elif tok64.dtype == jnp.bfloat16:
+        tok64_bf16 = tok64
+    else:
+        tok64_bf16 = tok64.astype(jnp.bfloat16)
+    mask = jnp.asarray(_V71_SEAT_61_63_MASK_NP)
+    return jnp.where(mask, jnp.bfloat16(0.0), tok64_bf16)
+
 
 def _fn_accepts_kwarg(fn: Any, kw: str) -> bool:
     """Cached signature probe so parallel Wave-4 ABI upgrades wire cleanly without breaking mocks."""
@@ -3183,11 +3205,26 @@ class Hydra3TpuTrainer:
         self._use_dynamic_clip: bool = bool(
             rl_cfg.decay_clip or float(getattr(rl_cfg, "clip_power", 0.0)) > 0.0
         )
+        ks_ckpt_str = str(getattr(rl_cfg, "kickstart_teacher_ckpt", "") or "").strip()
+        ks_beta_start_f = float(getattr(rl_cfg, "kickstart_beta_start", 0.0))
+        ks_decay_gens_i = int(getattr(rl_cfg, "kickstart_decay_gens", 0))
+        self._has_kickstart: bool = bool(
+            ks_ckpt_str and (ks_beta_start_f > 0.0) and (ks_decay_gens_i > 0)
+        )
+        self._kickstart_temp: float = float(getattr(rl_cfg, "kickstart_temp", 1.75))
+        self._ks_teacher_calls: int = 0
         kl_ema_pow = float(getattr(rl_cfg, "kl_ema_power", 0.0))
         self._use_dynamic_kl_ema: bool = bool(
-            (float(rl_cfg.kl_ema_beta) > 0.0)
-            if kl_ema_pow > 0.0
-            else (float(rl_cfg.kl_ema_end) >= 0.0)
+            (
+                (float(rl_cfg.kl_ema_beta) > 0.0)
+                if kl_ema_pow > 0.0
+                else (float(rl_cfg.kl_ema_end) >= 0.0)
+            )
+            or (
+                self._has_kickstart
+                and bool(getattr(rl_cfg, "kickstart_suppress_kl_ema", True))
+                and (float(rl_cfg.kl_ema_beta) > 0.0)
+            )
         )
         self._use_dynamic_fwd_kl_scale: bool = bool(
             any(float(w) > 0.0 for w in rl_cfg.kl_unif_fwd_cat_weights)
@@ -3467,6 +3504,58 @@ class Hydra3TpuTrainer:
         self._opd_stage1_reduce_fn: Any | None = None
         self._opd_target_reduce_fn: Any | None = None
         self._opd_rng = np.random.default_rng(self.seed + 77177)
+        self._ks_teacher_params: Any | None = None
+        self._ks_teacher_cfg: Any | None = None
+        self._ks_vmem_weights: Any | None = None
+        self._ks_scorer_weights: Any | None = None
+        self._ks_use_pallas: bool = False
+        self._ks_teacher_full_fn: Any | None = None
+        self._ks_teacher_compact_fn: Any | None = None
+        self._ks_teacher_compact_sp_fn: Any | None = None
+        if self._has_kickstart:
+            from .ext.hydra711_net import (
+                Hydra711Config,
+                init_synthetic_hydra711_params,
+                load_hydra711_params_and_config,
+                pack_hydra711_params,
+                pack_hydra711_scorer_vmem_weights,
+                pack_hydra711_vmem_weights,
+            )
+            from .ext.hydra711_rollout_vmem import (
+                V711_DEPTH,
+                V711_FF,
+                V711_HEADS,
+                V711_WIDTH,
+            )
+
+            if ks_ckpt_str == "__synthetic__":
+                ks_cfg = (
+                    Hydra711Config()
+                    if self.device.platform == "tpu"
+                    else Hydra711Config(width=64, depth=2, heads=4, ff=128)
+                )
+                ks_p_f32 = init_synthetic_hydra711_params(ks_cfg, seed=42, precision="fp32")
+            else:
+                ks_p_f32, ks_cfg = load_hydra711_params_and_config(ks_ckpt_str, precision="fp32")
+            self._ks_teacher_cfg = ks_cfg
+            self._ks_teacher_params = pack_hydra711_params(ks_p_f32, "bf16", device=self.device)
+            can_pallas_h711 = bool(
+                self.device.platform == "tpu"
+                and (B_micro_init % 16 == 0)
+                and self._ks_teacher_params.blk_qgkv_w.shape
+                == (V711_DEPTH, 4 * V711_WIDTH, V711_WIDTH)
+                and self._ks_teacher_params.blk_ff0_w.shape == (V711_DEPTH, V711_FF, V711_WIDTH)
+                and self._ks_teacher_params.blk_q_norm.shape
+                == (V711_DEPTH, V711_HEADS, V711_WIDTH // V711_HEADS)
+            )
+            self._ks_use_pallas = can_pallas_h711
+            if can_pallas_h711:
+                self._ks_vmem_weights = jax.device_put(
+                    pack_hydra711_vmem_weights(self._ks_teacher_params), self._sharding
+                )
+                self._ks_scorer_weights = jax.device_put(
+                    pack_hydra711_scorer_vmem_weights(self._ks_teacher_params), self._sharding
+                )
         self._compile_fns()
 
     def close(self) -> None:
@@ -6941,6 +7030,9 @@ class Hydra3TpuTrainer:
             priv_v_rank4_probs_all: jax.Array | None = None,
             priv_v_hlg_probs_all: jax.Array | None = None,
             actor_qpub_active: jax.Array | None = None,
+            *,
+            ks_teacher_logp_all: jax.Array | None = None,
+            ks_beta: jax.Array | None = None,
         ) -> tuple[ParamsDict, dict[str, jax.Array]]:
             grp_indices = jnp.arange(n_grp_mb, dtype=jnp.int32) + mb_start
             # P0-02 FIX: precompute global OPD weight denominator across all groups BEFORE
@@ -7015,6 +7107,11 @@ class Hydra3TpuTrainer:
                     if priv_v_hlg_probs_all is not None
                     else None
                 )
+                ks_lp_m = (
+                    lax.dynamic_index_in_dim(ks_teacher_logp_all, g_idx, axis=0, keepdims=False)
+                    if ks_teacher_logp_all is not None
+                    else None
+                )
                 return (
                     pkt_m,
                     ch_m,
@@ -7031,6 +7128,7 @@ class Hydra3TpuTrainer:
                     pq_rk4_m,
                     pv_rk4_m,
                     pv_hlg_m,
+                    ks_lp_m,
                 )
 
             def _eval_actor_loss(p_eff, grp_t):
@@ -7053,6 +7151,7 @@ class Hydra3TpuTrainer:
                     pq_rk4_m,
                     pv_rk4_m,
                     pv_hlg_m,
+                    ks_lp_m,
                 ) = grp_t
                 q_beh_m = (
                     build_commitment_gate_q_beh_bk(
@@ -7130,6 +7229,8 @@ class Hydra3TpuTrainer:
                     opd_inv_global_w=opd_inv_global_w,
                     q_beh_bk=q_beh_m,
                     loop_kd_weight=self._loop_kd_weight,
+                    ks_teacher_logp=ks_lp_m,
+                    ks_beta=ks_beta,
                     kernel_ops=kops,
                     **abc_kw,
                 )
@@ -7194,6 +7295,7 @@ class Hydra3TpuTrainer:
                 "opd_cal_sxx",
                 "opd_cal_sxy",
             )
+            _ks_sum_keys = ("ks_g_ks_sq", "ks_g_pg_sq")
             if "opd_active_rows" in aux_stack:
                 opd_rows_s = jnp.maximum(aux_stack["opd_active_rows"].astype(jnp.float32), 0.0)
                 opd_w_s = (
@@ -7210,8 +7312,10 @@ class Hydra3TpuTrainer:
                 )
                 mb_aux = {}
                 for k, v in aux_stack.items():
-                    if (rl_cfg.adaptive_dr_cstar and k in ("cstar_num4", "cstar_den4")) or (
-                        k in _opd_sum_keys
+                    if (
+                        (rl_cfg.adaptive_dr_cstar and k in ("cstar_num4", "cstar_den4"))
+                        or (k in _opd_sum_keys)
+                        or (k in _ks_sum_keys)
                     ):
                         mb_aux[k] = jnp.sum(v, axis=0)
                     elif k in _opd_weighted_keys:
@@ -7247,17 +7351,28 @@ class Hydra3TpuTrainer:
                     mb_aux["opd_override_calibration_slope"] = jnp.where(
                         cal_n >= jnp.float32(2.0), cal_sl, jnp.float32(0.0)
                     )
-            elif rl_cfg.adaptive_dr_cstar:
+            elif rl_cfg.adaptive_dr_cstar or ("ks_g_ks_sq" in aux_stack):
                 mb_aux = {
                     k: (
                         jnp.sum(v, axis=0)
-                        if k in ("cstar_num4", "cstar_den4")
+                        if (
+                            (rl_cfg.adaptive_dr_cstar and k in ("cstar_num4", "cstar_den4"))
+                            or (k in _ks_sum_keys)
+                        )
                         else jnp.mean(v, axis=0)
                     )
                     for k, v in aux_stack.items()
                 }
             else:
                 mb_aux = jax.tree.map(lambda x: jnp.mean(x, axis=0), aux_stack)
+            if "ks_g_ks_sq" in mb_aux and "ks_g_pg_sq" in mb_aux:
+                g_ks_rms = jnp.sqrt(jnp.maximum(mb_aux["ks_g_ks_sq"], jnp.float32(0.0)))
+                g_pg_rms_ks = jnp.sqrt(jnp.maximum(mb_aux["ks_g_pg_sq"], jnp.float32(0.0)))
+                mb_aux["ks_grad_ratio"] = jnp.where(
+                    g_ks_rms > jnp.float32(0.0),
+                    g_ks_rms / jnp.maximum(g_pg_rms_ks, jnp.float32(1.0e-12)),
+                    jnp.float32(0.0),
+                )
             return g_acc_flat, mb_aux
 
         actor_l2_init_wd = self._actor_l2_init_wd
@@ -7309,6 +7424,9 @@ class Hydra3TpuTrainer:
                 priv_v_rank4_probs_all: jax.Array | None = None,
                 priv_v_hlg_probs_all: jax.Array | None = None,
                 actor_qpub_active: jax.Array | None = None,
+                *,
+                ks_teacher_logp_all: jax.Array | None = None,
+                ks_beta: jax.Array | None = None,
             ):
                 """Zero-copy lax.scan microbatch accumulation + hoisted 2x3L stack/unstack + optimizer."""
                 g_acc_flat, mb_aux = _actor_accum_grads_impl(
@@ -7341,6 +7459,8 @@ class Hydra3TpuTrainer:
                     priv_v_rank4_probs_all=priv_v_rank4_probs_all,
                     priv_v_hlg_probs_all=priv_v_hlg_probs_all,
                     actor_qpub_active=actor_qpub_active,
+                    ks_teacher_logp_all=ks_teacher_logp_all,
+                    ks_beta=ks_beta,
                 )
                 new_p, new_opt, om = optimizer_step(
                     actor_params,
@@ -7405,6 +7525,9 @@ class Hydra3TpuTrainer:
             priv_v_rank4_probs_all: jax.Array | None = None,
             priv_v_hlg_probs_all: jax.Array | None = None,
             actor_qpub_active: jax.Array | None = None,
+            *,
+            ks_teacher_logp_all: jax.Array | None = None,
+            ks_beta: jax.Array | None = None,
         ):
             """Pure 1-step on-policy actor gradient accumulation helper for actor_accum_gens > 1."""
             return _actor_accum_grads_impl(
@@ -7437,6 +7560,8 @@ class Hydra3TpuTrainer:
                 priv_v_rank4_probs_all=priv_v_rank4_probs_all,
                 priv_v_hlg_probs_all=priv_v_hlg_probs_all,
                 actor_qpub_active=actor_qpub_active,
+                ks_teacher_logp_all=ks_teacher_logp_all,
+                ks_beta=ks_beta,
             )
 
         def _make_actor_apply_accum_opt_fn(
@@ -9134,6 +9259,100 @@ class Hydra3TpuTrainer:
             self._compute_opd_1ply_targets: Any | None = compute_opd_1ply_targets_fn
         else:
             self._compute_opd_1ply_targets = None
+
+        if self._has_kickstart:
+            from .ext.hydra711_net import hydra711_forward_batch
+
+            assert self._ks_teacher_params is not None and self._ks_teacher_cfg is not None
+            ks_params = self._ks_teacher_params
+            ks_vmem_w = self._ks_vmem_weights
+            ks_scorer_w = self._ks_scorer_weights
+            ks_use_pallas = self._ks_use_pallas
+            ks_softcap = float(self._ks_teacher_cfg.logit_softcap)
+            ks_rms_eps = float(self._ks_teacher_cfg.rms_eps)
+            ks_inv_temp = jnp.float32(1.0 / float(self._kickstart_temp))
+            ks_slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+            n_tot_rows_ks = n_grp_total * B_micro
+
+            def _ks_score_one_group(
+                tok_m: jax.Array,
+                desc_m: jax.Array,
+                lc_m: jax.Array,
+            ) -> jax.Array:
+                tok_v71 = _tok_pub_v73_to_v71_bf16(tok_m)
+                cands_40 = jnp.pad(desc_m, ((0, 0), (0, 8), (0, 0)), constant_values=jnp.int8(-1))
+                n_leg_32 = jnp.clip(lc_m.astype(jnp.int32), 0, 32)
+                logits_40, _ = hydra711_forward_batch(
+                    ks_params,
+                    tok_v71,
+                    cands_40,
+                    n_leg_32,
+                    precision="bf16",
+                    logit_softcap=ks_softcap,
+                    rms_eps=ks_rms_eps,
+                    factored_scorer=True,
+                    use_pallas=ks_use_pallas,
+                    packed_vmem_weights=ks_vmem_w,
+                    packed_scorer_weights=ks_scorer_w,
+                )
+                logits_32 = logits_40[:, :32].astype(jnp.float32)
+                valid_bk = ks_slot_k < n_leg_32[:, None]
+                masked = jnp.where(valid_bk, logits_32 * ks_inv_temp, jnp.float32(-1.0e30))
+                lp = jax.nn.log_softmax(masked, axis=-1)
+                return jnp.where(valid_bk, lp, jnp.float32(-1.0e30))
+
+            @jax.jit
+            def _ks_teacher_full_impl(pkts_all: PackedRolloutGroup) -> jax.Array:
+                def _body(_, xs):
+                    tok_m, desc_m, lc_m = xs
+                    return None, _ks_score_one_group(tok_m, desc_m, lc_m)
+
+                _, lp_all = lax.scan(
+                    _body,
+                    None,
+                    (pkts_all.tok_pub_bf16, pkts_all.desc_bk, pkts_all.legal_counts),
+                )
+                return lp_all
+
+            def _make_ks_compact_fn(n_cmp_grp: int):
+                k_cap_rows = n_cmp_grp * B_micro
+
+                @jax.jit
+                def _ks_teacher_compact_impl(
+                    pkts_all: PackedRolloutGroup,
+                    gather_idx: jax.Array,
+                    inv_idx: jax.Array,
+                ) -> jax.Array:
+                    tok_flat = pkts_all.tok_pub_bf16.reshape(n_tot_rows_ks, 39, PUBLIC_WIRE_WIDTH)
+                    desc_flat = pkts_all.desc_bk.reshape(n_tot_rows_ks, 32, 16)
+                    lc_flat = pkts_all.legal_counts.reshape(n_tot_rows_ks)
+
+                    def _body(_, idx_m: jax.Array):
+                        return None, _ks_score_one_group(
+                            tok_flat[idx_m], desc_flat[idx_m], lc_flat[idx_m]
+                        )
+
+                    _, lp_cmp_g = lax.scan(_body, None, gather_idx)
+                    lp_with_pad = jnp.concatenate(
+                        [
+                            lp_cmp_g.reshape(k_cap_rows, 32),
+                            jnp.full((1, 32), jnp.float32(-1.0e30), dtype=jnp.float32),
+                        ],
+                        axis=0,
+                    )
+                    return lp_with_pad[inv_idx]
+
+                return _ks_teacher_compact_impl
+
+            self._ks_teacher_full_fn = _ks_teacher_full_impl
+            self._ks_teacher_compact_fn = (
+                _make_ks_compact_fn(self._ema_compact_groups) if self._can_compact_ema else None
+            )
+            self._ks_teacher_compact_sp_fn = (
+                _make_ks_compact_fn(self._ema_compact_groups_sp)
+                if self._ema_compact_groups_sp > 0
+                else None
+            )
         self._diag_weight_canaries = diag_weight_canaries_fn
         self._critic_mb_step = critic_mb_step_fn
         self._fork_grad_fn = fork_grad_fn
@@ -10836,6 +11055,41 @@ class Hydra3TpuTrainer:
         warm_actor_mb_fn = self._get_actor_mb_step_fn(warm_pion_act, warm_hb_act)
         warm_actor_acc_fn = self._get_actor_apply_accum_opt_fn(warm_pion_act, warm_hb_act)
         warm_critic_mb_fn = self._get_critic_mb_step_fn(warm_pion_act, warm_hb_act)
+        ks_lp_sds = _sds((n_grp_total, B_micro, 32), jnp.float32) if self._has_kickstart else None
+        ks_warm_off = (not self._has_kickstart) or (
+            int(rl_cfg.kickstart_decay_gens) < int(rl_cfg.gens)
+        )
+        if self._has_kickstart:
+            assert self._ks_teacher_full_fn is not None
+            lowered_jobs.append(
+                (
+                    "ks_teacher_full",
+                    self._ks_teacher_full_fn.lower(pkts_all_sds),
+                )
+            )
+            use_sp_ks_bucket = (not use_league) or (self._league_eff_opp_frac < 0.20)
+            if use_sp_ks_bucket and self._ks_teacher_compact_sp_fn is not None:
+                lowered_jobs.append(
+                    (
+                        "ks_teacher_compact_sp",
+                        self._ks_teacher_compact_sp_fn.lower(
+                            pkts_all_sds,
+                            _sds((self._ema_compact_groups_sp, B_micro), jnp.int32),
+                            _sds((n_grp_total, B_micro), jnp.int32),
+                        ),
+                    )
+                )
+            elif (not use_sp_ks_bucket) and self._ks_teacher_compact_fn is not None:
+                lowered_jobs.append(
+                    (
+                        "ks_teacher_compact",
+                        self._ks_teacher_compact_fn.lower(
+                            pkts_all_sds,
+                            _sds((self._ema_compact_groups, B_micro), jnp.int32),
+                            _sds((n_grp_total, B_micro), jnp.int32),
+                        ),
+                    )
+                )
         if rl_cfg.actor_accum_gens > 1:
             actor_grad_args: tuple[Any, ...] = (
                 (
@@ -10858,7 +11112,21 @@ class Hydra3TpuTrainer:
                 + actor_grad_extra_sds
                 + actor_abc_tail_sds
             )
-            lowered_jobs.append(("actor_grad_only", self._actor_grad_only.lower(*actor_grad_args)))
+            if self._has_kickstart:
+                lowered_jobs.append(
+                    (
+                        "actor_grad_only_ks",
+                        self._actor_grad_only.lower(
+                            *actor_grad_args,
+                            ks_teacher_logp_all=ks_lp_sds,
+                            ks_beta=s_f32,
+                        ),
+                    )
+                )
+            if ks_warm_off:
+                lowered_jobs.append(
+                    ("actor_grad_only", self._actor_grad_only.lower(*actor_grad_args))
+                )
             accum_opt_args: tuple[Any, ...] = (
                 a_p_sds,
                 a_opt_sds,
@@ -10892,12 +11160,24 @@ class Hydra3TpuTrainer:
                 s_f32,
                 s_f32,
             ) + actor_extra_sds
-            lowered_jobs.append(
-                (
-                    "actor_mb_step",
-                    warm_actor_mb_fn.lower(*actor_mb_args),
+            if self._has_kickstart:
+                lowered_jobs.append(
+                    (
+                        "actor_mb_step_ks",
+                        warm_actor_mb_fn.lower(
+                            *actor_mb_args,
+                            ks_teacher_logp_all=ks_lp_sds,
+                            ks_beta=s_f32,
+                        ),
+                    )
                 )
-            )
+            if ks_warm_off:
+                lowered_jobs.append(
+                    (
+                        "actor_mb_step",
+                        warm_actor_mb_fn.lower(*actor_mb_args),
+                    )
+                )
         crit_mb_args: tuple[Any, ...] = (
             q_p_sds,
             q_opt_sds,
@@ -16640,6 +16920,11 @@ class Hydra3TpuTrainer:
             )
             or (self._has_opd and rl_cfg.opd_beta_eq > 0.0)
         )
+        do_kickstart = bool(
+            self._has_kickstart
+            and (not sched["critic_only"])
+            and (float(sched["kickstart_beta"]) > 0.0)
+        )
         use_sp_ema_bucket = (not use_league) or (self._league_eff_opp_frac < 0.20)
         ema_target_groups = (
             self._ema_compact_groups_sp if use_sp_ema_bucket else self._ema_compact_groups
@@ -16649,8 +16934,15 @@ class Hydra3TpuTrainer:
             if use_sp_ema_bucket
             else self._sweep_and_gae_ema_compact
         )
+        ks_target_fn = (
+            self._ks_teacher_compact_sp_fn if use_sp_ema_bucket else self._ks_teacher_compact_fn
+        )
+        need_compact_idx = bool(
+            (need_actor_ema and (ema_target_fn is not None))
+            or (do_kickstart and (ks_target_fn is not None))
+        )
         ema_compact_pair: tuple[np.ndarray, np.ndarray] | None = None
-        if need_actor_ema and (ema_target_fn is not None) and (ema_target_groups > 0):
+        if need_compact_idx and (ema_target_groups > 0):
             ema_compact_pair = _build_ema_compact_indices(
                 lc_all_host, hero_all_host, n_grp_total, ema_target_groups, B_micro
             )
@@ -16707,7 +16999,7 @@ class Hydra3TpuTrainer:
             out_host_parts.append(draw_u37_host.reshape(N_steps, Bc, 37))
             out_host_parts.append(draw_is_new_host.reshape(N_steps, Bc))
             out_host_parts.append(draw_seat_host.reshape(N_steps, Bc))
-        if ema_compact_pair is not None and ema_target_fn is not None:
+        if ema_compact_pair is not None:
             out_host_parts.append(ema_compact_pair[0])
             out_host_parts.append(ema_compact_pair[1])
         out_dev = _put_tuple(tuple(out_host_parts), self._sharding)
@@ -16767,9 +17059,16 @@ class Hydra3TpuTrainer:
         boot_tuple = tuple(b for b in boot_pkts if b is not None)
         assert len(boot_tuple) == C
 
-        if ema_compact_pair is not None and ema_target_fn is not None:
-            ema_g_d = out_dev[od_idx]
-            ema_inv_d = out_dev[od_idx + 1]
+        compact_g_d: jax.Array | None = out_dev[od_idx] if ema_compact_pair is not None else None
+        compact_inv_d: jax.Array | None = (
+            out_dev[od_idx + 1] if ema_compact_pair is not None else None
+        )
+        if (
+            need_actor_ema
+            and (compact_g_d is not None)
+            and (compact_inv_d is not None)
+            and (ema_target_fn is not None)
+        ):
             sweep_out = ema_target_fn(
                 actor_ema_ro,
                 privq_ema_ro,
@@ -16779,8 +17078,8 @@ class Hydra3TpuTrainer:
                 hero_all,
                 outcomes_tb,
                 boot_tuple,
-                ema_g_d,
-                ema_inv_d,
+                compact_g_d,
+                compact_inv_d,
             )
         else:
             need_actor_ema_d = self._true_d if need_actor_ema else self._false_d
@@ -17258,6 +17557,24 @@ class Hydra3TpuTrainer:
         opd_captured_roots.clear()
         t_opd_s = time.perf_counter() - t_opd0
 
+        # 1d. Optional Online Forward-KL Kickstarting H711 teacher sweep (0.0 ms when off/post-decay)
+        t_ks0 = time.perf_counter()
+        ks_teacher_logp_all: jax.Array | None = None
+        ks_beta_d: jax.Array | None = None
+        if do_kickstart:
+            assert self._ks_teacher_full_fn is not None
+            if (
+                (compact_g_d is not None)
+                and (compact_inv_d is not None)
+                and (ks_target_fn is not None)
+            ):
+                ks_teacher_logp_all = ks_target_fn(pkts_all, compact_g_d, compact_inv_d)
+            else:
+                ks_teacher_logp_all = self._ks_teacher_full_fn(pkts_all)
+            self._ks_teacher_calls += 1
+            ks_beta_d = _put_one(np.float32(sched["kickstart_beta"]), self._sharding)
+        t_ks_s = (time.perf_counter() - t_ks0) if do_kickstart else 0.0
+
         # 2. Actor PPO + Aux updates (Hoisted backbone stack/unstack + desc_bk + Opt in ONE HLO!)
         t_act0 = time.perf_counter()
         actor_p = state.actor
@@ -17431,24 +17748,46 @@ class Hydra3TpuTrainer:
                     if use_actor_extra
                     else ()
                 )
-                g_gen, mb_aux = self._actor_grad_only(
-                    actor_p,
-                    pkts_all,
-                    ch_local_all,
-                    old_all,
-                    ema_all,
-                    q_all,
-                    hero_all,
-                    adv_all,
-                    rk4_all,
-                    hlg_all,
-                    hlgm_all,
-                    mb_starts[0],
-                    a_aq,
-                    a_es,
-                    a_ku,
-                    *extra_grad_tuple,
-                )
+                if (ks_teacher_logp_all is not None) and (ks_beta_d is not None):
+                    g_gen, mb_aux = self._actor_grad_only(
+                        actor_p,
+                        pkts_all,
+                        ch_local_all,
+                        old_all,
+                        ema_all,
+                        q_all,
+                        hero_all,
+                        adv_all,
+                        rk4_all,
+                        hlg_all,
+                        hlgm_all,
+                        mb_starts[0],
+                        a_aq,
+                        a_es,
+                        a_ku,
+                        *extra_grad_tuple,
+                        ks_teacher_logp_all=ks_teacher_logp_all,
+                        ks_beta=ks_beta_d,
+                    )
+                else:
+                    g_gen, mb_aux = self._actor_grad_only(
+                        actor_p,
+                        pkts_all,
+                        ch_local_all,
+                        old_all,
+                        ema_all,
+                        q_all,
+                        hero_all,
+                        adv_all,
+                        rk4_all,
+                        hlg_all,
+                        hlgm_all,
+                        mb_starts[0],
+                        a_aq,
+                        a_es,
+                        a_ku,
+                        *extra_grad_tuple,
+                    )
                 ep0_init_kl = mb_aux["approx_kl"]
                 if rl_cfg.adaptive_dr_cstar:
                     cstar_nums.append(mb_aux["cstar_num4"])
@@ -17546,26 +17885,50 @@ class Hydra3TpuTrainer:
                             if use_actor_extra
                             else ()
                         )
-                        actor_p, actor_opt, mb_aux, gn_e, gna_e, gnb_e, nf_e = actor_mb_fn(
-                            actor_p,
-                            actor_opt,
-                            pkts_all,
-                            ch_local_all,
-                            old_all,
-                            ema_all,
-                            q_all,
-                            hero_all,
-                            adv_all,
-                            rk4_all,
-                            hlg_all,
-                            hlgm_all,
-                            mb_starts[mb],
-                            a_aq,
-                            a_es,
-                            a_ku,
-                            a_lr,
-                            *extra_tuple,
-                        )
+                        if (ks_teacher_logp_all is not None) and (ks_beta_d is not None):
+                            actor_p, actor_opt, mb_aux, gn_e, gna_e, gnb_e, nf_e = actor_mb_fn(
+                                actor_p,
+                                actor_opt,
+                                pkts_all,
+                                ch_local_all,
+                                old_all,
+                                ema_all,
+                                q_all,
+                                hero_all,
+                                adv_all,
+                                rk4_all,
+                                hlg_all,
+                                hlgm_all,
+                                mb_starts[mb],
+                                a_aq,
+                                a_es,
+                                a_ku,
+                                a_lr,
+                                *extra_tuple,
+                                ks_teacher_logp_all=ks_teacher_logp_all,
+                                ks_beta=ks_beta_d,
+                            )
+                        else:
+                            actor_p, actor_opt, mb_aux, gn_e, gna_e, gnb_e, nf_e = actor_mb_fn(
+                                actor_p,
+                                actor_opt,
+                                pkts_all,
+                                ch_local_all,
+                                old_all,
+                                ema_all,
+                                q_all,
+                                hero_all,
+                                adv_all,
+                                rk4_all,
+                                hlg_all,
+                                hlgm_all,
+                                mb_starts[mb],
+                                a_aq,
+                                a_es,
+                                a_ku,
+                                a_lr,
+                                *extra_tuple,
+                            )
                         if ep == 0 and mb == 0:
                             ep0_init_kl = mb_aux["approx_kl"]
                         if rl_cfg.adaptive_dr_cstar and ep == 0:
@@ -17682,10 +18045,14 @@ class Hydra3TpuTrainer:
             outcomes_tb,
             boot_tuple,
             out_dev,
+            compact_g_d,
+            compact_inv_d,
             actor_ema_ro,
             privq_ema_ro,
             v_state_all,
             opd_targets_all,
+            ks_teacher_logp_all,
+            ks_beta_d,
             priv_q_rk4_probs_all,
             priv_v_rk4_probs_all,
             priv_v_hlg_probs_all,
@@ -18587,6 +18954,13 @@ class Hydra3TpuTrainer:
                 "opd_buf_ov_retention",
             ):
                 metrics.setdefault(k_ob_def, 0.0)
+        if self._has_kickstart:
+            metrics["kickstart_beta"] = float(sched["kickstart_beta"])
+            metrics["kickstart_ms"] = t_ks_s * 1000.0
+            metrics["ks_loss"] = float(metrics.get("actor/loss_ks", 0.0))
+            metrics["ks_kl_fwd"] = float(metrics.get("actor/ks_kl_fwd", 0.0))
+            metrics["ks_top1_agree"] = float(metrics.get("actor/ks_top1_agree", 0.0))
+            metrics["ks_grad_ratio"] = float(metrics.get("actor/ks_grad_ratio", 0.0))
         if self._has_opd:
             metrics["opd_ms"] = t_opd_s * 1000.0
             if "actor/loss_opd" in metrics:

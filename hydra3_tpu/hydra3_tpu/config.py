@@ -1154,6 +1154,14 @@ class V72RlConfig:
         0.0  # >0 => RLTT intermediate loop self-distillation KL(sg(pi^K) || pi^k)
     )
 
+    # Online Forward-KL Kickstarting from frozen Hydra 7.1.1 teacher (0 overhead when off)
+    kickstart_teacher_ckpt: str = ""
+    kickstart_beta_start: float = 0.0
+    kickstart_temp: float = 1.75
+    kickstart_decay_gens: int = 1280
+    kickstart_schedule: str = "linear"  # "linear" or "cosine"
+    kickstart_suppress_kl_ema: bool = True
+
     def __post_init__(self) -> None:
         if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
             raise ValueError(
@@ -1182,12 +1190,37 @@ class V72RlConfig:
             "q_huber_delta",
             "core_muon_lr_mult",
             "loop_kd_weight",
+            "kickstart_beta_start",
         ):
             _fval = float(getattr(self, _fname))
             if (not math.isfinite(_fval)) or _fval < 0.0:
                 raise ValueError(
                     f"{_fname} must be finite and >= 0.0, got {getattr(self, _fname)!r}"
                 )
+        ks_temp = float(self.kickstart_temp)
+        if (not math.isfinite(ks_temp)) or ks_temp <= 0.0:
+            raise ValueError(
+                f"kickstart_temp must be finite and > 0.0, got {self.kickstart_temp!r}"
+            )
+        if int(self.kickstart_decay_gens) < 0:
+            raise ValueError(
+                f"kickstart_decay_gens must be >= 0, got {self.kickstart_decay_gens!r}"
+            )
+        ks_sched = str(self.kickstart_schedule).strip().lower()
+        if ks_sched not in ("linear", "cosine"):
+            raise ValueError(
+                f"Unsupported kickstart_schedule={self.kickstart_schedule!r}; expected linear|cosine"
+            )
+        object.__setattr__(self, "kickstart_schedule", ks_sched)
+        if (
+            float(self.kickstart_beta_start) > 0.0
+            and int(self.kickstart_decay_gens) > 0
+            and not str(self.kickstart_teacher_ckpt).strip()
+        ):
+            raise ValueError(
+                "kickstart_teacher_ckpt must be non-empty when kickstart_beta_start > 0.0 "
+                "and kickstart_decay_gens > 0"
+            )
         if str(self.multi_utility_mix).strip():
             parse_multi_utility_mix(self.multi_utility_mix)
         opd_m = str(self.opd_mode).strip().lower()

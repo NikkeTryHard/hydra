@@ -2146,6 +2146,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=1.0,
         help="Stage S3 Buffer-OPD actor LR scale multiplier (default 1.0)",
     )
+    # Online Forward-KL Kickstarting (teacher -> fresh random actor; 0 overhead when beta_start == 0)
+    p.add_argument(
+        "--kickstart-teacher-ckpt",
+        type=str,
+        default="",
+        help="Teacher checkpoint path for online Forward-KL kickstarting (empty => disabled)",
+    )
+    p.add_argument(
+        "--kickstart-beta-start",
+        type=float,
+        default=0.0,
+        help="Initial Forward-KL kickstarting weight beta_0 (0.0 => disabled)",
+    )
+    p.add_argument(
+        "--kickstart-temp",
+        type=float,
+        default=1.75,
+        help="Teacher/student softmax temperature T for online Forward-KL kickstarting (default 1.75)",
+    )
+    p.add_argument(
+        "--kickstart-decay-gens",
+        type=int,
+        default=1280,
+        help="Number of RL gens over which kickstart beta decays to 0.0 (default 1280)",
+    )
+    p.add_argument(
+        "--kickstart-schedule",
+        type=str,
+        default="linear",
+        choices=("linear", "cosine"),
+        help="Annealing schedule for online Forward-KL kickstarting beta (linear | cosine)",
+    )
+    p.add_argument(
+        "--kickstart-suppress-kl-ema",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Suppress kl_ema anchor while kickstart_beta > 0 (default True)",
+    )
     p.add_argument("--xprof-dir", default="", help="Optional JAX XProf trace output directory")
     p.add_argument("--xprof-start-gen", type=int, default=22)
     p.add_argument("--xprof-end-gen", type=int, default=24)
@@ -2378,6 +2416,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
     if float(args.opd_buffer_lr_scale) < 0.0:
         raise ValueError(f"--opd-buffer-lr-scale must be >= 0, got {args.opd_buffer_lr_scale}")
+    if (not np.isfinite(float(args.kickstart_beta_start))) or float(
+        args.kickstart_beta_start
+    ) < 0.0:
+        raise ValueError(
+            f"--kickstart-beta-start must be finite and >= 0, got {args.kickstart_beta_start}"
+        )
+    if (not np.isfinite(float(args.kickstart_temp))) or float(args.kickstart_temp) <= 0.0:
+        raise ValueError(f"--kickstart-temp must be finite and > 0, got {args.kickstart_temp}")
+    if int(args.kickstart_decay_gens) < 0:
+        raise ValueError(f"--kickstart-decay-gens must be >= 0, got {args.kickstart_decay_gens}")
     if args.utility_mode != "tenhou" and abs(float(args.lambda_4th) - 8.5) > 1.0e-6:
         raise ValueError(
             f"--lambda-4th={args.lambda_4th} has no effect when "
@@ -2741,6 +2789,14 @@ def _validate_wave4_startup_args(args: argparse.Namespace) -> None:
             "pass --no-skip-actor-value-head or positive --actor-rank4-weight / "
             "--actor-hlgauss-weight."
         )
+    ks_beta = float(getattr(args, "kickstart_beta_start", 0.0))
+    ks_decay = int(getattr(args, "kickstart_decay_gens", 0))
+    ks_ckpt = str(getattr(args, "kickstart_teacher_ckpt", "") or "").strip()
+    if ks_beta > 0.0 and ks_decay > 0 and not ks_ckpt:
+        raise ValueError(
+            "--kickstart-beta-start > 0 and --kickstart-decay-gens > 0 require "
+            "--kickstart-teacher-ckpt to be non-empty."
+        )
 
 
 def _build_ckpt_metadata(
@@ -3072,6 +3128,16 @@ def main() -> None:
         _rl_loop_kw["core_muon_lr_mult"] = float(args.core_muon_lr_mult)
     if "loop_kd_weight" in _rl_field_names:
         _rl_loop_kw["loop_kd_weight"] = float(args.loop_kd_weight)
+    for _ks_field, _ks_val in (
+        ("kickstart_teacher_ckpt", str(args.kickstart_teacher_ckpt).strip()),
+        ("kickstart_beta_start", float(args.kickstart_beta_start)),
+        ("kickstart_temp", float(args.kickstart_temp)),
+        ("kickstart_decay_gens", int(args.kickstart_decay_gens)),
+        ("kickstart_schedule", str(args.kickstart_schedule)),
+        ("kickstart_suppress_kl_ema", bool(args.kickstart_suppress_kl_ema)),
+    ):
+        if _ks_field in _rl_field_names:
+            _rl_loop_kw[_ks_field] = _ks_val
     rl_cfg = V72RlConfig(
         gens=args.gens,
         **_rl_loop_kw,
@@ -3346,6 +3412,14 @@ def main() -> None:
         extra_flags.append(f"core_muon_lr_mult={float(args.core_muon_lr_mult):g}")
     if float(args.loop_kd_weight) > 0.0:
         extra_flags.append(f"loop_kd_w={float(args.loop_kd_weight):g}")
+    if float(args.kickstart_beta_start) > 0.0 and int(args.kickstart_decay_gens) > 0:
+        extra_flags.append(
+            f"kickstart=(b={float(args.kickstart_beta_start):g},"
+            f"T={float(args.kickstart_temp):g},"
+            f"d={int(args.kickstart_decay_gens)}g,"
+            f"{args.kickstart_schedule},"
+            f"sup_kl_ema={int(bool(args.kickstart_suppress_kl_ema))})"
+        )
     if abs(rl_cfg.kl_unif_fwd_scale_end - 1.0) > 1.0e-12:
         extra_flags.append(f"fwd_kl_scale=1->{rl_cfg.kl_unif_fwd_scale_end:g}")
     if rl_cfg.opd_buffer_dir:
@@ -3519,6 +3593,49 @@ def main() -> None:
         qp = project_s3_equiv_params(qp)
         if qp_ema is not None:
             qp_ema = project_s3_equiv_params(qp_ema)
+    # Persist Gen-0 fresh random W_0 before Step 1 matching CUDA v72_ddp.cu filenames so
+    # downstream GH200 handoffs can pass --init-{actor,privq}-init-ckpt and keep true L2-Init.
+    if from_scratch and start_gen == 1:
+        actor_init_root_path = out_dir / "actor.init.safetensors"
+        if not actor_init_root_path.exists():
+            actor_init_meta = _build_ckpt_metadata(
+                git_sha=git_sha,
+                preset=args.preset,
+                backend=backend,
+                is_ema=False,
+                ema_kind="actor_init",
+                gen=0,
+                total_decisions=0,
+                opt_mode=resolved_opt,
+                use_muon=use_muon,
+                privq_factorization_a=bool(args.privq_factorization_a),
+                canary_hash=compute_canary_logit_hash(ap, actor_cfg),
+                wire_version=wire_version,
+                b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                **_cfg_meta_flags(actor_cfg),
+            )
+            save_safetensors_numpy(
+                actor_init_root_path, params_to_numpy_f32(ap), metadata=actor_init_meta
+            )
+        privq_init_root_path = out_dir / "privq.init.safetensors"
+        if not privq_init_root_path.exists():
+            privq_init_meta = _build_ckpt_metadata(
+                git_sha=git_sha,
+                preset=privq_preset,
+                backend=backend,
+                is_ema=False,
+                ema_kind="privq_init",
+                gen=0,
+                total_decisions=0,
+                opt_mode=resolved_opt,
+                use_muon=use_muon,
+                privq_factorization_a=bool(args.privq_factorization_a),
+                wire_version=wire_version,
+                **_cfg_meta_flags(privq_cfg),
+            )
+            save_safetensors_numpy(
+                privq_init_root_path, params_to_numpy_f32(qp), metadata=privq_init_meta
+            )
     privq_init_params: dict[str, jax.Array] | None = None
     if rl_cfg.critic_l2_init_wd > 0.0:
         if init_privq_init_path:
@@ -4528,6 +4645,16 @@ def main() -> None:
                 if "rltt_kl_k1_k2" in m
                 else ""
             )
+            ks_beta_val = float(m.get("kickstart_beta", 0.0))
+            ks_log = (
+                f" ks(b={ks_beta_val:.2f} "
+                f"kl={float(m.get('kickstart_kl', m.get('actor/kickstart_kl', 0.0))):.2f} "
+                f"ag={float(m.get('kickstart_agree', m.get('actor/kickstart_agree', m.get('kickstart_top1_agree', 0.0)))):.2f} "
+                f"gr={float(m.get('kickstart_grad_ratio', m.get('actor/kickstart_grad_ratio', 0.0))):.2f} "
+                f"{float(m.get('kickstart_ms', m.get('kickstart_teacher_ms', 0.0))):.0f}ms)"
+                if ks_beta_val > 0.0
+                else ""
+            )
             print(
                 f"[gen {gen:4d}/{args.gens}] {m['decisions_per_sec']:7,.0f} dec/s | "
                 f"gen={m['gen_s']:.2f}s (r={m['rollout_s']:.2f} sw={m['sweep_gae_s']:.2f} "
@@ -4538,7 +4665,7 @@ def main() -> None:
                 f"hdl={m.get('hero_dealin_per_kyoku', 0.0):.3f} "
                 f"tron={m.get('table_ron_per_kyoku', m.get('dealin_per_kyoku', 0.0)):.3f} "
                 f"gn={m['actor_grad_norm']:.2f}/{m['critic_grad_norm']:.2f} "
-                f"nf={int(m['nonfinite'])} al={len(alerts)}{vr2_log}{opd_buf_log}{rltt_log}",
+                f"nf={int(m['nonfinite'])} al={len(alerts)}{vr2_log}{opd_buf_log}{rltt_log}{ks_log}",
                 flush=True,
             )
 
