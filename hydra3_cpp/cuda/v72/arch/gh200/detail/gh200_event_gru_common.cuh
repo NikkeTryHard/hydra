@@ -19,20 +19,9 @@ using U32 = std::uint32_t;
 
 inline constexpr int k3 = 3 * hydra3::v72::detail::kDim;  // 384
 inline constexpr int kRecGames =
-    4;  // 4 games/CTA -> 256 CTAs at B=1024 -> 2 CTAs/SM across 132 GH200 SMs
-inline constexpr int kRecWarps =
-    8;  // 2 warps/game (0 idle warps!) -> 16 active warps/SM (25.0% OCC)
-inline constexpr int kRecThreads = kRecWarps * 32;  // 256
-inline constexpr int kRecFwdRegKs =
-    3;  // 36 weight regs + 5 conflict-free uint4 SMEM K-steps (60 KiB)
-inline constexpr int kRecFwdSmemKs = 8 - kRecFwdRegKs;
-inline constexpr int kRecBwdRegKs =
-    12;  // 48 weight regs + 12 conflict-free uint4 SMEM K-steps (48 KiB)
-inline constexpr int kRecBwdSmemKs = 24 - kRecBwdRegKs;
-inline constexpr std::size_t kRecFwdDynSmemBytes =
-    static_cast<std::size_t>(kRecFwdSmemKs * kRecWarps * 3 * 32) * sizeof(uint4);  // 61,440 B
-inline constexpr std::size_t kRecBwdDynSmemBytes =
-    static_cast<std::size_t>(kRecBwdSmemKs * kRecWarps * 32) * sizeof(uint4);  // 49,152 B
+    16;  // 16 games/CTA -> 128 CTAs at B=2048 = 0.97 single wave on 132 GH200 SMs
+inline constexpr int kRecWarps = 8;  // 2 adjacent length-sorted games/warp
+inline constexpr int kRecThreads = kRecWarps * 32;  // 256 (max 255 regs/thr @ 1 CTA/SM)
 
 __host__ __device__ __forceinline__ bool eg_ws_fits_bf16_weights(
     const EventGruConfig& cfg
@@ -81,6 +70,61 @@ __device__ __forceinline__ float2 unpack_bf16x2_gh200(U32 u) noexcept {
     return __bfloat1622float2(b);
 }
 
+__device__ __forceinline__ void st_global_f4_gh200(float* dst, float4 v) noexcept {
+    hydra3::v72::gh200::detail::st_global_v4_u32(
+        dst,
+        make_uint4(
+            __float_as_uint(v.x),
+            __float_as_uint(v.y),
+            __float_as_uint(v.z),
+            __float_as_uint(v.w)
+        )
+    );
+}
+
+// Single-MUFU Hopper tanh/sigmoid/SiLU (<2e-6 error, avoids slow IEEE fdiv/libdevice tanhf).
+__device__ __forceinline__ float fast_tanh_gh200(float x) noexcept {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    float y = 0.0F;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+#else
+    return tanhf(x);
+#endif
+}
+
+__device__ __forceinline__ float fast_sigmoid_gh200(float x) noexcept {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 750)
+    return fmaf(0.5F, fast_tanh_gh200(0.5F * x), 0.5F);
+#else
+    return hydra3::v72::detail::sigmoidf_fast(x);
+#endif
+}
+
+__device__ __forceinline__ float fast_silu_gh200(float x) noexcept {
+    return x * fast_sigmoid_gh200(x);
+}
+
+__device__ __forceinline__ float fast_dsilu_from_sig_gh200(float x, float s) noexcept {
+    return s * fmaf(x, 1.0F - s, 1.0F);
+}
+
+__device__ __forceinline__ U32 pack_conv_ev_gh200(U32 packed) noexcept {
+    int rs = 0;
+    int kd = 0;
+    int t37 = 37;
+    int pr = 0;
+    int tb = 0;
+    int cg = 0;
+    hydra3::v72::detail::unpack_event(packed, rs, kd, t37, pr, tb, cg);
+    if (kd == 0) {
+        return 0U;
+    }
+    return 1U | (static_cast<U32>(rs) << 1U) | (static_cast<U32>(kd) << 3U) |
+        (static_cast<U32>(t37) << 7U) | (static_cast<U32>(tb) << 13U) |
+        (static_cast<U32>(pr) << 16U) | (static_cast<U32>(cg) << 17U);
+}
+
 __device__ __forceinline__ std::uint16_t encode_rec_ev_gh200(U32 packed) noexcept {
     const int rs = static_cast<int>(packed & 3U);
     int kd = static_cast<int>((packed >> 2U) & 15U);
@@ -118,5 +162,14 @@ __device__ __forceinline__ void mma_m16n8k16_bf16_gh200(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
 }
+
+// CUDA-Graph-safe descending counting sort of game indices by clamped event_lens[b] in [0..96].
+// Returns ws.len_perm when active, or nullptr when event_lens / sort buffers are unavailable.
+const std::int32_t* maybe_sort_event_lens_gh200(
+    const EventGruConfig& cfg,
+    const std::int32_t* event_lens,
+    const EventGruWorkspace& ws,
+    cudaStream_t stream
+);
 
 }  // namespace hydra3::v72::gh200::event_gru_detail

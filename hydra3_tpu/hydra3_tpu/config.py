@@ -89,6 +89,71 @@ def payoff_vector(mode: UtilityMode = "arena", lambda_4th: float = 8.5) -> np.nd
     raise ValueError(f"Unknown utility mode: {mode!r}")
 
 
+# Wave-3 mean+var-matched (mean=+0.10, std=0.83066239) multi-utility training profiles
+MULTI_UTILITY_PROFILES: dict[str, tuple[float, float, float, float]] = {
+    "arena": (1.0, 0.6, 0.0, -1.2),
+    "miai_a": (1.432023, 0.100000, -0.344008, -0.788015),
+    "miai_b": (1.214451, 0.471484, -0.271484, -1.014451),
+    "avoid4": (0.579565, 0.579565, 0.579565, -1.338695),
+}
+
+
+def parse_multi_utility_mix(spec: str) -> tuple[list[str], np.ndarray, np.ndarray]:
+    """Parse multi-utility profile mix spec (e.g. 'arena:0.5,miai_a:0.2,miai_b:0.15,avoid4:0.15').
+
+    Returns `(names, probs_f64[K], u4_table_f32[K, 4])`, or empty arrays when `spec.strip() == ""`.
+    """
+    s = str(spec).strip()
+    if not s:
+        return (
+            [],
+            np.zeros((0,), dtype=np.float64),
+            np.zeros((0, 4), dtype=np.float32),
+        )
+    names: list[str] = []
+    weights: list[float] = []
+    seen: set[str] = set()
+    for raw_tok in s.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            raise ValueError(f"Empty entry in multi_utility_mix={spec!r}")
+        if ":" in tok:
+            raw_name, raw_w = tok.split(":", 1)
+        elif "=" in tok:
+            raw_name, raw_w = tok.split("=", 1)
+        else:
+            raise ValueError(
+                f"Invalid multi_utility_mix entry {tok!r} in {spec!r}; expected 'name:weight'"
+            )
+        name = raw_name.strip().lower()
+        if name not in MULTI_UTILITY_PROFILES:
+            raise ValueError(
+                f"Unknown multi-utility profile {name!r}; valid={sorted(MULTI_UTILITY_PROFILES)}"
+            )
+        if name in seen:
+            raise ValueError(f"Duplicate multi-utility profile {name!r} in {spec!r}")
+        seen.add(name)
+        try:
+            w = float(raw_w.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid weight {raw_w!r} for profile {name!r} in {spec!r}") from exc
+        if (not math.isfinite(w)) or w <= 0.0:
+            raise ValueError(
+                f"Weight for multi-utility profile {name!r} must be finite and > 0.0, got {w!r}"
+            )
+        names.append(name)
+        weights.append(w)
+    probs = np.asarray(weights, dtype=np.float64)
+    w_sum = float(np.sum(probs))
+    if abs(w_sum - 1.0) > 1.0e-5:
+        raise ValueError(
+            f"multi_utility_mix weights must sum to 1.0 (within 1e-5), got {w_sum:.8f} from {spec!r}"
+        )
+    probs = probs / w_sum
+    u4_table = np.asarray([MULTI_UTILITY_PROFILES[nm] for nm in names], dtype=np.float32)
+    return names, probs, u4_table
+
+
 @dataclass(frozen=True)
 class V72ModelConfig:
     """Exact Hydra3 v7.2 model configuration matching V72ModelConfig in C++."""
@@ -107,6 +172,9 @@ class V72ModelConfig:
     rec_core_start: int = 0
     rec_core_len: int = 0
     rec_loops: int = 1
+    untie_loop_norms: bool = False
+    attnres_max_sources: int = MAX_ATTNRES_SOURCES
+    pin_prelude_attnres: bool = False
     logit_softcap: float = 18.0
     rms_eps: float = 1.0e-6
     wire_version: int = 6
@@ -114,12 +182,16 @@ class V72ModelConfig:
     directed_graph_bias: bool = False
     enable_boardmix: bool = False
     enable_cand_direct: bool = False
+    enable_actor_q_pub_rank4: bool = False  # ABC-1b: Actor [4, W] on-policy Q_pub rank4 aux head
+    enable_draw_cv37_head: bool = False  # VR-3 A6c: PrivQ detached 37-tile next-draw CV head
 
     def __post_init__(self) -> None:
         if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
             raise ValueError(
                 f"Unsupported wire_version={self.wire_version!r}; expected 6 (v7.2) or 7 (v7.3)"
             )
+        if int(self.attnres_max_sources) < 2:
+            raise ValueError(f"attnres_max_sources must be >= 2, got {self.attnres_max_sources!r}")
 
     @property
     def graph_edge_types(self) -> int:
@@ -182,6 +254,99 @@ class V72ModelConfig:
         lp = self.loop_pass_for_exec(exec_l)
         return lp >= 1 and ((exec_l - self.rec_core_start) % self.rec_core_len) == 0
 
+    def norm_key_for_exec(self, exec_l: int, field: str) -> str:
+        """Return RMSNorm/QK-Norm parameter key for execution layer `exec_l` (2-regime stationary)."""
+        if self.untie_loop_norms and self.loop_pass_for_exec(exec_l) >= 1:
+            local_l = (exec_l - self.rec_core_start) % self.rec_core_len
+            return f"rec.exec.1.{local_l}.{field}"
+        return f"layers.{self.phys_layer_for_exec(exec_l)}.{field}"
+
+    def loop_emb_key_for_exec(
+        self,
+        exec_l: int,
+        available_keys: Collection[str] | None = None,
+    ) -> str | None:
+        """Return loop-entry embedding key for `exec_l` (clamping to highest trained `k >= 1` for K_test > K_train)."""
+        if not self.is_loop_pass_entry(exec_l):
+            return None
+        lp = self.loop_pass_for_exec(exec_l)
+        key = f"rec.loop_emb.{lp}"
+        if available_keys is None or key in available_keys:
+            return key
+        best_le = 0
+        best_any = 0
+        for k_name in available_keys:
+            if k_name.startswith("rec.loop_emb."):
+                suf = k_name[len("rec.loop_emb.") :]
+                if suf.isdigit():
+                    ki = int(suf)
+                    if ki >= 1:
+                        if ki <= lp and ki > best_le:
+                            best_le = ki
+                        best_any = max(best_any, ki)
+        chosen = best_le if best_le >= 1 else best_any
+        return f"rec.loop_emb.{chosen}" if chosen >= 1 else None
+
+    def attnres_q_key_for_exec(
+        self,
+        sub: int,
+        available_keys: Collection[str] | None = None,
+    ) -> str:
+        """Return AttnRes query key for sublayer `sub` (semantically clamped when K_test != K_train)."""
+        if available_keys is None:
+            return f"attnres.q.{sub}"
+        eff_d = self.eff_depth
+        max_q_sub = -1
+        for k_name in available_keys:
+            if k_name.startswith("attnres.q."):
+                suf = k_name[len("attnres.q.") :]
+                if suf.isdigit():
+                    max_q_sub = max(max_q_sub, int(suf))
+        if max_q_sub < 0 or max_q_sub == 2 * eff_d:
+            return f"attnres.q.{sub}"
+        if sub == 2 * eff_d:
+            return f"attnres.q.{max_q_sub}"
+        if self.rec_core_len <= 0:
+            return f"attnres.q.{min(sub, max_q_sub)}"
+        eff_train = max_q_sub // 2
+        k_train = max(1, 1 + (eff_train - self.depth) // self.rec_core_len)
+        k_test = max(1, self.rec_loops)
+        exec_l = sub // 2
+        sub_off = sub % 2
+        rec_start = self.rec_core_start
+        rec_len = self.rec_core_len
+        test_rec_end = rec_start + k_test * rec_len
+        if exec_l < rec_start:
+            mapped_exec = exec_l
+        elif exec_l < test_rec_end:
+            lp = (exec_l - rec_start) // rec_len
+            local_l = (exec_l - rec_start) % rec_len
+            mapped_exec = rec_start + min(lp, k_train - 1) * rec_len + local_l
+        else:
+            coda_idx = exec_l - test_rec_end
+            mapped_exec = rec_start + k_train * rec_len + coda_idx
+        mapped_sub = min(2 * mapped_exec + sub_off, max_q_sub)
+        return f"attnres.q.{mapped_sub}"
+
+    def with_rec_loops(self, k_loops: int) -> V72ModelConfig:
+        """Return config with `rec_loops=k_loops` when recurrent, else `self` unchanged."""
+        k = int(k_loops)
+        if k <= 0 or self.rec_core_len <= 0 or k == self.rec_loops:
+            return self
+        return replace(self, rec_loops=k)
+
+    def loop_boundary_stage(self, loop_pass: int = 0) -> int | None:
+        """Return 2-layer stage index finishing `loop_pass` (`0 <= loop_pass < rec_loops - 1`) if stage-aligned."""
+        if (
+            self.rec_core_len > 0
+            and self.rec_loops > 1
+            and (self.rec_core_start % 2) == 0
+            and (self.rec_core_len % 2) == 0
+            and 0 <= loop_pass < (self.rec_loops - 1)
+        ):
+            return (self.rec_core_start + (loop_pass + 1) * self.rec_core_len) // 2 - 1
+        return None
+
     @classmethod
     def from_preset(
         cls,
@@ -190,99 +355,199 @@ class V72ModelConfig:
         is_priv_qcritic: bool = False,
         enable_qboost_4seat: bool = False,
         enable_graph_bias: bool = True,
-        wire_version: int = 6,
-        enable_s3_equiv: bool = False,
-        directed_graph_bias: bool = False,
+        wire_version: int | None = None,
+        enable_s3_equiv: bool | None = None,
+        directed_graph_bias: bool | None = None,
         enable_boardmix: bool = False,
-        enable_cand_direct: bool = False,
+        enable_cand_direct: bool | None = None,
+        enable_actor_q_pub_rank4: bool = False,
+        enable_draw_cv37_head: bool = False,
+        untie_loop_norms: bool | None = None,
+        attnres_max_sources: int | None = None,
+        pin_prelude_attnres: bool | None = None,
     ) -> V72ModelConfig:
-        presets: dict[str, dict] = {
-            "14m": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
-            "mvp": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
-            "14m_rec": {
-                "width": 384,
-                "depth": 6,
-                "heads": 6,
-                "ff_dim": 1024,
-                "rec_core_start": 2,
-                "rec_core_len": 3,
-                "rec_loops": 2,
-            },
-            "18m": {"width": 384, "depth": 8, "heads": 6, "ff_dim": 1024},
-            "21m": {"width": 512, "depth": 6, "heads": 8, "ff_dim": 1024},
-            "27m": {"width": 512, "depth": 8, "heads": 8, "ff_dim": 1024},
-            "54m": {"width": 640, "depth": 10, "heads": 10, "ff_dim": 1280},
-            "fast12m": {
-                "width": 384,
-                "depth": 6,
-                "heads": 6,
-                "ff_dim": 1024,
-                "enable_attn_res": False,
-            },
-            "5m": {
-                "width": 256,
-                "depth": 6,
-                "heads": 4,
-                "ff_dim": 512,
-                "enable_attn_res": True,
-            },
-            "5m_clean": {
-                "width": 256,
-                "depth": 6,
-                "heads": 4,
-                "ff_dim": 512,
-                "enable_attn_res": False,
-            },
-            "6m": {
-                "width": 256,
-                "depth": 6,
-                "heads": 4,
-                "ff_dim": 768,
-                "enable_attn_res": False,
-            },
-            "4m": {
-                "width": 256,
-                "depth": 4,
-                "heads": 4,
-                "ff_dim": 512,
-                "enable_attn_res": False,
-            },
-            "4m_nogru": {
-                "width": 256,
-                "depth": 4,
-                "heads": 4,
-                "ff_dim": 512,
-                "enable_attn_res": False,
-                "enable_event_gru": False,
-            },
-        }
-        if name not in presets:
-            raise ValueError(f"Unknown v7.2 preset {name!r}; valid={sorted(presets)}")
+        if name not in PRESETS:
+            raise ValueError(f"Unknown v7.2 preset {name!r}; valid={sorted(PRESETS)}")
+        spec: dict[str, Any] = dict(PRESETS[name])
+        if wire_version is not None:
+            spec["wire_version"] = int(wire_version)
+        else:
+            spec.setdefault("wire_version", WIRE_VERSION_V72)
+        if enable_s3_equiv is not None:
+            spec["enable_s3_equiv"] = bool(enable_s3_equiv)
+        if directed_graph_bias is not None:
+            spec["directed_graph_bias"] = bool(directed_graph_bias)
+        if enable_cand_direct is not None:
+            spec["enable_cand_direct"] = bool(enable_cand_direct)
+        elif is_priv_qcritic:
+            spec["enable_cand_direct"] = False
+        if untie_loop_norms is not None:
+            spec["untie_loop_norms"] = bool(untie_loop_norms)
+        if attnres_max_sources is not None:
+            spec["attnres_max_sources"] = int(attnres_max_sources)
+        if pin_prelude_attnres is not None:
+            spec["pin_prelude_attnres"] = bool(pin_prelude_attnres)
         return cls(
             preset=name,
             is_priv_qcritic=is_priv_qcritic,
             enable_qboost_4seat=enable_qboost_4seat,
             enable_graph_bias=enable_graph_bias,
-            wire_version=int(wire_version),
-            enable_s3_equiv=bool(enable_s3_equiv),
-            directed_graph_bias=bool(directed_graph_bias),
             enable_boardmix=bool(enable_boardmix),
-            enable_cand_direct=bool(enable_cand_direct),
-            **presets[name],
+            enable_actor_q_pub_rank4=bool(enable_actor_q_pub_rank4),
+            enable_draw_cv37_head=bool(enable_draw_cv37_head),
+            **spec,
         )
+
+
+PRESETS: dict[str, dict[str, Any]] = {
+    "14m": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
+    "mvp": {"width": 384, "depth": 6, "heads": 6, "ff_dim": 1024},
+    "14m_rec": {
+        "width": 384,
+        "depth": 6,
+        "heads": 6,
+        "ff_dim": 1024,
+        "rec_core_start": 2,
+        "rec_core_len": 3,
+        "rec_loops": 2,
+    },
+    "18m": {"width": 384, "depth": 8, "heads": 6, "ff_dim": 1024},
+    "21m": {"width": 512, "depth": 6, "heads": 8, "ff_dim": 1024},
+    "27m": {"width": 512, "depth": 8, "heads": 8, "ff_dim": 1024},
+    "54m": {"width": 640, "depth": 10, "heads": 10, "ff_dim": 1280},
+    "fast12m": {
+        "width": 384,
+        "depth": 6,
+        "heads": 6,
+        "ff_dim": 1024,
+        "enable_attn_res": False,
+    },
+    "5m": {
+        "width": 256,
+        "depth": 6,
+        "heads": 4,
+        "ff_dim": 512,
+        "enable_attn_res": True,
+    },
+    "5m_rec": {
+        "width": 256,
+        "depth": 4,
+        "heads": 4,
+        "ff_dim": 512,
+        "enable_attn_res": True,
+        "enable_event_gru": True,
+        "rec_core_start": 1,
+        "rec_core_len": 2,
+        "rec_loops": 2,
+    },
+    "5m_loop222": {
+        "width": 256,
+        "depth": 6,
+        "heads": 4,
+        "ff_dim": 512,
+        "enable_attn_res": True,
+        "enable_event_gru": True,
+        "wire_version": WIRE_VERSION_V73,
+        "directed_graph_bias": True,
+        "enable_s3_equiv": True,
+        "enable_cand_direct": True,
+        "rec_core_start": 2,
+        "rec_core_len": 2,
+        "rec_loops": 2,
+        "untie_loop_norms": True,
+        "attnres_max_sources": 4,
+        "pin_prelude_attnres": True,
+    },
+    "w384_loop220": {
+        "width": 384,
+        "depth": 4,
+        "heads": 6,
+        "ff_dim": 768,
+        "enable_attn_res": True,
+        "enable_event_gru": True,
+        "wire_version": WIRE_VERSION_V73,
+        "directed_graph_bias": True,
+        "enable_s3_equiv": True,
+        "enable_cand_direct": True,
+        "rec_core_start": 2,
+        "rec_core_len": 2,
+        "rec_loops": 2,
+        "untie_loop_norms": True,
+        "attnres_max_sources": 4,
+        "pin_prelude_attnres": True,
+    },
+    "5m_d8": {
+        "width": 256,
+        "depth": 8,
+        "heads": 4,
+        "ff_dim": 512,
+        "enable_attn_res": True,
+        "enable_event_gru": True,
+        "wire_version": WIRE_VERSION_V73,
+        "directed_graph_bias": True,
+        "enable_s3_equiv": True,
+        "enable_cand_direct": True,
+        "rec_core_start": 0,
+        "rec_core_len": 0,
+        "rec_loops": 1,
+        "untie_loop_norms": False,
+        "attnres_max_sources": 4,
+        "pin_prelude_attnres": True,
+    },
+    "5m_clean": {
+        "width": 256,
+        "depth": 6,
+        "heads": 4,
+        "ff_dim": 512,
+        "enable_attn_res": False,
+    },
+    "6m": {
+        "width": 256,
+        "depth": 6,
+        "heads": 4,
+        "ff_dim": 768,
+        "enable_attn_res": False,
+    },
+    "4m": {
+        "width": 256,
+        "depth": 4,
+        "heads": 4,
+        "ff_dim": 512,
+        "enable_attn_res": False,
+    },
+    "4m_nogru": {
+        "width": 256,
+        "depth": 4,
+        "heads": 4,
+        "ff_dim": 512,
+        "enable_attn_res": False,
+        "enable_event_gru": False,
+    },
+}
+
+
+def make_v72_model_config(name: str, **kwargs: Any) -> V72ModelConfig:
+    """Convenience factory delegating to `V72ModelConfig.from_preset(name, **kwargs)`."""
+    return V72ModelConfig.from_preset(name, **kwargs)
 
 
 def supports_vertical_vmem_backbone(cfg: V72ModelConfig) -> bool:
     """Return True iff `cfg` matches the vertical VMEM Pallas backbone kernel contract."""
-    return bool(
-        (cfg.depth == 6 or (cfg.depth == 4 and not cfg.enable_attn_res))
-        and cfg.rec_core_len == 0
-        and cfg.width % 128 == 0
+    shape_ok = (
+        cfg.width % 128 == 0
         and cfg.ff_dim % 128 == 0
         and cfg.heads % 2 == 0
         and cfg.width == cfg.heads * 64
         and cfg.ff_dim >= cfg.width
     )
+    if not shape_ok:
+        return False
+    if cfg.enable_attn_res:
+        eff_d = cfg.eff_depth
+        return bool(
+            eff_d in (4, 6) or (eff_d >= 8 and eff_d % 2 == 0 and cfg.attnres_max_sources <= 4)
+        )
+    return bool(cfg.depth in (4, 6) and cfg.rec_loops <= 1)
 
 
 def infer_preset_from_ckpt(
@@ -315,6 +580,12 @@ def infer_preset_from_ckpt(
     if has_rec:
         if (width, depth, ff_dim) == (384, 6, 1024) and has_ar:
             return "14m_rec"
+        if (width, depth, ff_dim) == (256, 4, 512) and has_ar:
+            return "5m_rec"
+        if (width, depth, ff_dim) == (256, 6, 512) and has_ar:
+            return "5m_loop222"
+        if (width, depth, ff_dim) == (384, 4, 768) and has_ar:
+            return "w384_loop220"
         return None
 
     if (width, depth, ff_dim) == (512, 6, 1024) and has_ar:
@@ -327,6 +598,8 @@ def infer_preset_from_ckpt(
         return "18m"
     if (width, depth, ff_dim) == (640, 10, 1280) and has_ar:
         return "54m"
+    if (width, depth, ff_dim) == (256, 8, 512) and has_ar:
+        return "5m_d8"
     if (width, depth, ff_dim) == (256, 6, 512):
         return "5m" if has_ar else "5m_clean"
     if (width, depth, ff_dim) == (256, 6, 768) and not has_ar:
@@ -334,6 +607,40 @@ def infer_preset_from_ckpt(
     if (width, depth, ff_dim) == (256, 4, 512) and not has_ar:
         return "4m" if has_gru else "4m_nogru"
     return None
+
+
+def _ckpt_matches_preset(
+    preset_name: str,
+    key_set: set[str],
+    shapes: Mapping[str, tuple[int, ...]],
+    *,
+    is_priv_qcritic: bool = False,
+) -> bool:
+    """Return True iff `preset_name` matches checkpoint `stem.w`, `layers.0.w_down`, depth, and AttnRes queries."""
+    if preset_name not in PRESETS:
+        return False
+    stem_shape = shapes.get("stem.w")
+    w_down_shape = shapes.get("layers.0.w_down")
+    if not stem_shape or w_down_shape is None or len(w_down_shape) < 2:
+        return False
+    max_layer_idx = -1
+    ar_q_count = 0
+    for k in key_set:
+        if k.startswith("layers.") and k.endswith(".w_down"):
+            mid = k[len("layers.") : -len(".w_down")]
+            if mid.isdigit():
+                max_layer_idx = max(max_layer_idx, int(mid))
+        elif k.startswith("attnres.q.") and k[len("attnres.q.") :].isdigit():
+            ar_q_count += 1
+    if max_layer_idx < 0:
+        return False
+    cand = V72ModelConfig.from_preset(preset_name, is_priv_qcritic=is_priv_qcritic)
+    if int(stem_shape[0]) != cand.width or int(w_down_shape[1]) != cand.ff_dim:
+        return False
+    if (max_layer_idx + 1) != cand.depth:
+        return False
+    expected_ar_q = cand.num_attnres_queries if cand.enable_attn_res else 0
+    return ar_q_count == expected_ar_q
 
 
 def infer_model_cfg_from_ckpt(
@@ -353,15 +660,21 @@ def infer_model_cfg_from_ckpt(
     preset_norm = str(preset).strip()
     explicit_preset = preset_norm not in ("", "auto")
     if not explicit_preset:
-        inferred = infer_preset_from_ckpt(key_set, shapes)
-        if inferred is None:
-            raise ValueError(
-                "Could not infer V72ModelConfig preset from checkpoint keys/shapes "
-                f"(stem.w={shapes.get('stem.w')!r}, layers.0.w_down={shapes.get('layers.0.w_down')!r}, "
-                f"has_ar={'attnres.q.0' in key_set}, has_gru={'event_gru.emb_table' in key_set}); "
-                "pass an explicit preset name."
-            )
-        preset_eff = inferred
+        meta_arch = str(metadata.get("arch", "")).strip() if metadata is not None else ""
+        if meta_arch and _ckpt_matches_preset(
+            meta_arch, key_set, shapes, is_priv_qcritic=is_priv_qcritic
+        ):
+            preset_eff = meta_arch
+        else:
+            inferred = infer_preset_from_ckpt(key_set, shapes)
+            if inferred is None:
+                raise ValueError(
+                    "Could not infer V72ModelConfig preset from checkpoint keys/shapes "
+                    f"(stem.w={shapes.get('stem.w')!r}, layers.0.w_down={shapes.get('layers.0.w_down')!r}, "
+                    f"has_ar={'attnres.q.0' in key_set}, has_gru={'event_gru.emb_table' in key_set}); "
+                    "pass an explicit preset name."
+                )
+            preset_eff = inferred
     else:
         preset_eff = preset_norm
 
@@ -383,12 +696,17 @@ def infer_model_cfg_from_ckpt(
         if enable_qboost_4seat is not None
         else ("scorer.w_q_rank4_opp" in key_set)
     )
+    s3_eq_override: bool | None
     if enable_s3_equiv is not None:
-        s3_eq = bool(enable_s3_equiv)
-    elif metadata is not None:
-        s3_eq = str(metadata.get("enable_s3_equiv", "")).strip().lower() in ("1", "true", "yes")
+        s3_eq_override = bool(enable_s3_equiv)
+    elif metadata is not None and "enable_s3_equiv" in metadata:
+        s3_eq_override = str(metadata.get("enable_s3_equiv", "")).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
     else:
-        s3_eq = False
+        s3_eq_override = None
 
     base = V72ModelConfig.from_preset(
         preset_eff,
@@ -402,14 +720,39 @@ def infer_model_cfg_from_ckpt(
         overrides["enable_event_gru"] = has_gru
     if explicit_preset and (not has_ar) and base.enable_attn_res:
         overrides["enable_attn_res"] = False
-    if base.enable_s3_equiv != s3_eq:
-        overrides["enable_s3_equiv"] = s3_eq
+    if s3_eq_override is not None and base.enable_s3_equiv != s3_eq_override:
+        overrides["enable_s3_equiv"] = s3_eq_override
     if base.directed_graph_bias != directed_gb:
         overrides["directed_graph_bias"] = directed_gb
     if base.enable_boardmix != has_bm:
         overrides["enable_boardmix"] = has_bm
     if base.enable_cand_direct != has_cd:
         overrides["enable_cand_direct"] = has_cd
+    has_untie_norms = any(k.startswith("rec.exec.1.") for k in key_set)
+    if base.rec_core_len > 0 and base.rec_loops > 1 and base.untie_loop_norms != has_untie_norms:
+        overrides["untie_loop_norms"] = has_untie_norms
+    if metadata is not None:
+        raw_max_src = str(metadata.get("attnres_max_sources", "")).strip()
+        if raw_max_src.isdigit():
+            ms_i = int(raw_max_src)
+            if ms_i >= 2 and base.attnres_max_sources != ms_i:
+                overrides["attnres_max_sources"] = ms_i
+        if "pin_prelude_attnres" in metadata:
+            pin_b = str(metadata.get("pin_prelude_attnres", "")).strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            if base.pin_prelude_attnres != pin_b:
+                overrides["pin_prelude_attnres"] = pin_b
+        if "untie_loop_norms" in metadata and not has_untie_norms:
+            un_b = str(metadata.get("untie_loop_norms", "")).strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            if not un_b and base.untie_loop_norms:
+                overrides["untie_loop_norms"] = False
     return replace(base, **overrides) if overrides else base
 
 
@@ -483,6 +826,8 @@ class V72RlConfig:
     tc_mult: int = 16
     utility_mode: UtilityMode = "arena"
     lambda_4th: float = 8.5
+    multi_utility_mix: str = ""
+    ctde_priv_u4: bool = True
 
     # Optimization (Pion / MuonV72 / Clean AdamW / optional Cautious-AdamW + optional Hyperball)
     use_muon: bool = True
@@ -518,6 +863,10 @@ class V72RlConfig:
     actor_anchor_wd: float = 0.0  # Pure Zero-RL anchor decay (--from-scratch => 0.0)
     region_b_wd: float = 0.01  # Decoupled Actor Region-B / full-AdamW WD (--adam-wd)
     critic_wd: float = 0.03
+    critic_l2_init_wd: float = (
+        0.0  # >0 => decoupled L2-Init decay toward privq_init (exempts w_sb1/2)
+    )
+    actor_l2_init_wd: float = 0.0  # >0 => decoupled L2-Init decay toward actor_init
     max_grad_norm: float = 0.5
     nap_w_out_cap: float = 0.0  # >0 => SwiGLU-safe NaP 1-sided L2 ball cap on actor scorer.w_out
     nap_gamma_decay: float = 0.0  # >0 => soft RMSNorm gamma_* decay toward 1.0 past drift thr
@@ -618,6 +967,7 @@ class V72RlConfig:
     cand_target_weight: float = 0.0
     q_rk4_weight: float = 0.25
     q_mse_weight: float = 1.50
+    q_huber_delta: float = 0.0  # >0 => smooth Huber(delta) on Q MSE (0.0 => exact 0.5 * err^2)
     fork_pair_weight: float = 0.25
     regret_head: bool = False
     regret_weight: float = 1.0
@@ -642,6 +992,41 @@ class V72RlConfig:
     ref_reset_every: int = 0
     enable_edm2_ema: bool = False  # EDM2 dual power-function EMA profiles (arXiv:2312.02696)
     edm2_sigmas: tuple[float, ...] = (0.05, 0.10)
+    edm2_snap_every: int = 0  # MRG-0: >0 => persist step-tagged EDM2 snapshots for post-hoc synth
+    edm2_max_snaps: int = 16  # MRG-0: ring cap on step-tagged EDM2 snapshots
+
+    # Wave-4 Swarm Cleared Upgrades (all default-OFF => 100% bit-identical to A1c..A5 when unset)
+    # ABC-1b / ABC-2: Zero-eval-tax Actor-Critic coupling
+    actor_qpub_rank4_weight: float = 0.0  # >0 (e.g. 0.05) => ABC-1b Q_pub_rank4 off w_head_8[1:5]
+    actor_qpub_p0: float = 0.05  # Soft behavior tail gate min(1, pi_old / p0)
+    actor_qpub_mode: str = "beh_p0"  # "beh_p0" (Rao-Blackwellized) | "taken_only"
+    actor_vh_priv_blend: float = 0.0  # >0 (e.g. 0.50) => ABC-2 soft PrivV_ema blend into ActorVH
+    # VR-3: Strictly zero-bias variance/luck reduction stack (A6a / A6b / A6c)
+    imag_deal_anti: bool = (
+        False  # 68-swap antithetic paired opening-deal reshuffle (M=8 -> M_eff~11)
+    )
+    aivat_v28: bool = False  # Pruned collinear 7d/Mr + 9 O(37) Red-5/shanten-neutral/genbutsu cols
+    aivat_use_vgrp: bool = False  # Strictly G^-_k-measurable H3GRP2 dV_grp/d_pts Oorasu Jacobian
+    aivat_vgrp_ckpt: str = ""  # Optional path to H3GRP2 binary for aivat_use_vgrp
+    aivat_oos_shrink: bool = False  # Split lagged OOS shrinkage gate (gamma_chance vs gamma_state)
+    vr3_opp_cv_4cat: bool = False  # 4-category joint score-weighted opp_cv inside VR-2 Ridge
+    vr3_otb_baseline: bool = False  # Opt-in OTB (2602.07078) post-scan state/Kuba baseline
+    draw_cv37_weight: float = 0.0  # >0 (e.g. 0.25) => A6c DrawCV-37 detached next-draw CV head
+    draw_cv37_lr_mult: float = 2.0  # Region-B LR mult on detached DrawCV-37 head
+    # D3: South-3/4 Oorasu start-state replay (non-heldout lanes, crn_group == 1)
+    s34_reset_prob: float = 0.0  # >0 (e.g. 0.50) => seed completed non-heldout lanes from S3/4 pool
+    s34_archive_cap: int = 8192
+    # MRG-2: Smooth GPA outer Nesterov momentum wrapping Pion (arXiv:2512.17131 Eq. 12)
+    actor_gpa_mu_x: float = (
+        0.0  # >0 (e.g. 0.9866) => Smooth GPA active iff both mu_x, mu_y in (0,1)
+    )
+    actor_gpa_mu_y: float = 0.0  # >0 (e.g. 0.65)
+    # D2: Coupled asymmetric Huber-bounded SPO (mb >= 2) + dynamic ema_beta ramp
+    use_hbspo: bool = False
+    hbspo_eps_mult: float = 1.4
+    hbspo_r_max: float = 2.0
+    ema_beta_start: float = -1.0  # >=0 (e.g. 0.9606) => ramp actor ema_beta_start -> ema_beta
+    ema_beta_ramp_gens: int = 640
 
     # Post-Round-2.5 Production Features (Replay, Frozen League, CRN Forks, G1-TV)
     critic_replay_gens: int = 0  # 0 = off; 4..8 = on-HBM shuffled critic replay ring
@@ -665,10 +1050,10 @@ class V72RlConfig:
     league_pfsp_t_pl: float = 5.5
     league_pfsp_power: float = 3.0
     league_pfsp_c_ucb: float = 0.25
-    league_pfsp_lam_shor_start: float = 0.80
-    league_pfsp_lam_shor_end: float = 0.55
+    league_pfsp_lam_shor_start: float = 0.75
+    league_pfsp_lam_shor_end: float = 0.95
     league_min_anchor_weight: float = 0.04
-    league_min_dynamic_weight: float = 0.02
+    league_min_dynamic_weight: float = 0.0
     league_deficit_draw_prob: float = 0.50
     fork_max_count: int = 0  # 0 = off; 256 = rollout-wide cross-kyoku CRN paired forks (Commit-B+E)
     fork_horizon: int = 16  # Continuation steps per fork branch
@@ -763,6 +1148,12 @@ class V72RlConfig:
     v73_new_layer_lr_mult: float = 1.0
     v73_new_layer_warmup_gens: int = 320
 
+    # Frontier Looped Transformer RLTT self-distillation & tied-core Muon LR scaling (default-OFF)
+    core_muon_lr_mult: float = 0.0  # 0.0 => auto 1/sqrt(rec_loops) when looped, else 1.0
+    loop_kd_weight: float = (
+        0.0  # >0 => RLTT intermediate loop self-distillation KL(sg(pi^K) || pi^k)
+    )
+
     def __post_init__(self) -> None:
         if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
             raise ValueError(
@@ -781,12 +1172,24 @@ class V72RlConfig:
             raise ValueError(
                 f"v73_new_layer_warmup_gens must be >= 0, got {self.v73_new_layer_warmup_gens!r}"
             )
-        for _fname in ("clip_power", "clip_min", "kl_ema_power", "kl_unif_fwd_scale_end"):
+        for _fname in (
+            "clip_power",
+            "clip_min",
+            "kl_ema_power",
+            "kl_unif_fwd_scale_end",
+            "critic_l2_init_wd",
+            "actor_l2_init_wd",
+            "q_huber_delta",
+            "core_muon_lr_mult",
+            "loop_kd_weight",
+        ):
             _fval = float(getattr(self, _fname))
             if (not math.isfinite(_fval)) or _fval < 0.0:
                 raise ValueError(
                     f"{_fname} must be finite and >= 0.0, got {getattr(self, _fname)!r}"
                 )
+        if str(self.multi_utility_mix).strip():
+            parse_multi_utility_mix(self.multi_utility_mix)
         opd_m = str(self.opd_mode).strip().lower()
         if opd_m not in ("off", "1ply", "hybrid_4ply"):
             raise ValueError(
@@ -1031,23 +1434,59 @@ def build_edge_type_39x39_directed() -> np.ndarray:
     return edge
 
 
-def attnres_source_slots(sub: int, eff_d: int) -> list[int]:
-    """Exact replica of attnres_source_slots(sub, eff_d) (v72_gemm_detail.cuh:469-492)."""
-    slots = [0]
+def attnres_stage_base_slots(
+    stage_idx: int,
+    max_sources: int = MAX_ATTNRES_SOURCES,
+    *,
+    pin_prelude: bool = False,
+) -> tuple[int, ...]:
+    """Return bounded Block-AttnRes base source slots for 2-layer stage `stage_idx`."""
+    if stage_idx <= 0:
+        return (0,)
+    blks = [K_SUBS_PER_BLK * k for k in range(1, stage_idx + 1)]
+    max_blks = max(0, int(max_sources) - 2)
+    if pin_prelude and max_blks >= 2 and len(blks) > max_blks:
+        kept = [K_SUBS_PER_BLK, *blks[-(max_blks - 1) :]]
+    elif len(blks) > max_blks:
+        kept = blks[-max_blks:] if max_blks > 0 else []
+    else:
+        kept = blks
+    return (0, *kept)
+
+
+def attnres_source_slots(
+    sub: int,
+    eff_d: int,
+    *,
+    max_sources: int = MAX_ATTNRES_SOURCES,
+    pin_prelude: bool = False,
+) -> list[int]:
+    """Return Block-AttnRes source slots (100% bit-identical to legacy when max_sources=8, pin_prelude=False)."""
     if sub == 2 * eff_d:
-        for s in range(K_SUBS_PER_BLK, 2 * eff_d, K_SUBS_PER_BLK):
-            if len(slots) < MAX_ATTNRES_SOURCES:
-                slots.append(s)
-        if len(slots) < MAX_ATTNRES_SOURCES and (2 * eff_d) > 0:
-            slots.append(2 * eff_d)
-        return slots
-    blk = sub // K_SUBS_PER_BLK
-    for k in range(1, blk + 1):
-        if len(slots) < MAX_ATTNRES_SOURCES:
-            slots.append(k * K_SUBS_PER_BLK)
-    if (sub % K_SUBS_PER_BLK) != 0 and len(slots) < MAX_ATTNRES_SOURCES:
-        slots.append(sub)
-    return slots
+        blks = list(range(K_SUBS_PER_BLK, 2 * eff_d + 1, K_SUBS_PER_BLK))
+        if (2 * eff_d) > 0 and ((2 * eff_d) % K_SUBS_PER_BLK) != 0:
+            blks.append(2 * eff_d)
+        tail_cap = max(0, int(max_sources) - 1)
+        if (
+            pin_prelude
+            and int(max_sources) >= 4
+            and len(blks) > tail_cap
+            and K_SUBS_PER_BLK in blks
+        ):
+            kept = [K_SUBS_PER_BLK, *blks[-(tail_cap - 1) :]]
+        elif len(blks) > tail_cap:
+            kept = blks[-tail_cap:] if tail_cap > 0 else []
+        else:
+            kept = blks
+        return [0, *kept]
+    base = list(
+        attnres_stage_base_slots(
+            sub // K_SUBS_PER_BLK, max_sources=max_sources, pin_prelude=pin_prelude
+        )
+    )
+    if (sub % K_SUBS_PER_BLK) != 0 and len(base) < int(max_sources):
+        base.append(sub)
+    return base
 
 
 def hlgauss_bin_edges() -> jax.Array:

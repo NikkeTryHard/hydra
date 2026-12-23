@@ -32,6 +32,7 @@ struct MuonV72Config {
     float lr = 1.0e-3F;
     float beta1 = 0.95F;
     float weight_decay = 0.01F;
+    float l2_init_wd = 0.0F;  // >0 => L2-Init decay toward weight_init_f32 (arXiv:2308.11958)
     float rms_scale = 0.2F;  // Moonshot RMS match: 0.2 * sqrt(max(rows, cols))
     float grad_scale = 1.0F;
     float max_grad_norm = 1.0F;
@@ -56,6 +57,7 @@ struct MuonV72Views {
     const float* grad_norm_sq = nullptr;  // optional global squared grad norm on device
     const std::uint32_t* nonfinite_flag = nullptr;  // optional nonfinite flag on device
     const float* hyperball_radii_f32 = nullptr;  // optional [num_slices] initial Frobenius radii R
+    const float* weight_init_f32 = nullptr;  // optional [num_slices * rows * cols] frozen W_0
 };
 
 inline constexpr int kV72MuonMaxGroupSpecs = 16;
@@ -78,6 +80,7 @@ struct MuonV72GroupViews {
     const std::uint32_t* nonfinite_flag = nullptr;  // optional nonfinite flag on device
     const float* hyperball_radii_f32 =
         nullptr;  // optional base pointer (each item adds item.radius_offset)
+    const float* weight_init_f32 = nullptr;  // optional base pointer for frozen W_0 (L2-Init)
     const MuonV72GroupItem* items = nullptr;  // host array [num_items], 1..kV72MuonMaxGroupSpecs
     int num_items = 0;
 };

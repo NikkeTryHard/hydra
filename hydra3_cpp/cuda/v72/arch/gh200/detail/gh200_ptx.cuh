@@ -95,6 +95,16 @@ constexpr Gh200EdgeLut39 make_gh200_edge_lut_39() noexcept {
     return tbl;
 }
 
+constexpr Gh200EdgeLut39 make_gh200_edge_lut_39_directed24() noexcept {
+    Gh200EdgeLut39 tbl{};
+    for (int r = 0; r < 39; ++r) {
+        for (int c = 0; c < 39; ++c) {
+            tbl.e[r * 39 + c] = hydra3::kernels::v8::detail::graph_edge_type_39x39_directed24(r, c);
+        }
+    }
+    return tbl;
+}
+
 // 16B async copy bypassing L1 (.cg) with 256B L2 sector prefetch on sm_90+.
 // Hardware zero-fills all 16B when ok == false.
 __device__ __forceinline__ void cp_async_cg_16_l2_256b(

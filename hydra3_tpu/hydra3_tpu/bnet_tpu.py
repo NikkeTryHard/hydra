@@ -1806,6 +1806,7 @@ def save_bnet_v73_safetensors(
     params: ParamsDict,
     cfg: BNetV73Config,
     *,
+    wire_version: int = 6,
     raw_riichi_tenpai_rate: float | None = None,
     b2_wait_ece: float | None = None,
     opp_shanten_emd: float | None = None,
@@ -1818,7 +1819,7 @@ def save_bnet_v73_safetensors(
         return "nan" if (val is None or not math.isfinite(float(val))) else f"{float(val):.6f}"
 
     meta: dict[str, str] = {
-        "wire_version": "6",
+        "wire_version": str(int(wire_version)),
         "bnet_version": "7.3",
         "enc_dim": str(cfg.enc_dim),
         "d_model": str(cfg.d_model),

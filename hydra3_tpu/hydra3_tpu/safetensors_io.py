@@ -32,6 +32,7 @@ from .config import (
     LEGACY_PUBLIC_WIRE_WIDTH,
     LEGACY_V5_PRIV_WIRE_WIDTH,
     LEGACY_V5_PUBLIC_WIRE_WIDTH,
+    MAX_ATTNRES_SOURCES,
     MAX_EVENTS_V72,
     MAX_EVENTS_V73,
     PMA_SEEDS,
@@ -106,6 +107,63 @@ BOARDMIX_BASE_KEYS: tuple[str, ...] = (
 CAND_DIRECT_KEY: str = "scorer.w_cand_direct"
 CAND_TARGET_KEYS: tuple[str, ...] = ("cand_target.w", "cand_target.b")
 _OPTIONAL_CAND_TARGET_KEYS: frozenset[str] = frozenset(CAND_TARGET_KEYS)
+
+ACTOR_Q_PUB_RANK4_KEYS: tuple[str, ...] = (
+    "scorer.w_q_pub_rank4",
+    "scorer.b_q_pub_rank4",
+)
+_OPTIONAL_ACTOR_Q_PUB_RANK4_KEYS: frozenset[str] = frozenset(ACTOR_Q_PUB_RANK4_KEYS)
+
+DRAW_CV37_DIM: int = 128
+DRAW_CV37_KEYS: tuple[str, ...] = (
+    "draw_cv37.w_ctx",
+    "draw_cv37.b_ctx",
+    "draw_cv37.w_tile",
+    "draw_cv37.w_red5",
+    "draw_cv37.w_out",
+    "draw_cv37.b_out",
+)
+_OPTIONAL_DRAW_CV37_KEYS: frozenset[str] = frozenset(DRAW_CV37_KEYS)
+
+
+def actor_q_pub_rank4_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
+    """Return ordered {safetensors_key: shape} for Actor ABC-1b Q_pub_rank4 aux head."""
+    if cfg.is_priv_qcritic:
+        return {}
+    W = cfg.width
+    return {
+        "scorer.w_q_pub_rank4": (4, W),
+        "scorer.b_q_pub_rank4": (4,),
+    }
+
+
+def draw_cv37_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
+    """Return ordered {safetensors_key: shape} for PrivQ VR-3 DrawCV-37 detached head."""
+    if not cfg.is_priv_qcritic:
+        return {}
+    W = cfg.width
+    D = DRAW_CV37_DIM
+    return {
+        "draw_cv37.w_ctx": (D, 2 * W),
+        "draw_cv37.b_ctx": (D,),
+        "draw_cv37.w_tile": (D, W),
+        "draw_cv37.w_red5": (D, D),
+        "draw_cv37.w_out": (4, D),
+        "draw_cv37.b_out": (4,),
+    }
+
+
+def _initial_draw_cv37_array(
+    key: str,
+    shape: tuple[int, ...],
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Return fan-in hidden weights and exact-zero bias/output tensors for DrawCV-37."""
+    if key in ("draw_cv37.b_ctx", "draw_cv37.w_out", "draw_cv37.b_out"):
+        return np.zeros(shape, dtype=np.float32)
+    fan_in = int(shape[1])
+    std = 1.0 / math.sqrt(float(fan_in))
+    return rng.normal(0.0, std, size=shape).astype(np.float32)
 
 
 def boardmix_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
@@ -229,6 +287,12 @@ def expected_param_specs(
     if cfg.rec_core_len > 0 and cfg.rec_loops > 1:
         for p in range(1, cfg.rec_loops):
             specs[f"rec.loop_emb.{p}"] = (W,)
+        if cfg.untie_loop_norms:
+            for local_l in range(cfg.rec_core_len):
+                specs[f"rec.exec.1.{local_l}.gamma_pre_attn"] = (W,)
+                specs[f"rec.exec.1.{local_l}.gamma_q"] = (W,)
+                specs[f"rec.exec.1.{local_l}.gamma_k"] = (W,)
+                specs[f"rec.exec.1.{local_l}.gamma_pre_ffn"] = (W,)
 
     specs["final_norm.gamma"] = (W,)
 
@@ -254,6 +318,8 @@ def expected_param_specs(
         if cfg.enable_qboost_4seat:
             specs["scorer.w_q_rank4_opp"] = (12, W)
             specs["scorer.b_q_rank4_opp"] = (12,)
+    if (not cfg.is_priv_qcritic) and cfg.enable_actor_q_pub_rank4:
+        specs.update(actor_q_pub_rank4_param_specs(cfg))
 
     # ValueHead Region-B params
     specs["critic.pma_seeds"] = (PMA_SEEDS, W)
@@ -279,6 +345,8 @@ def expected_param_specs(
             specs.update(reading_head_param_specs(cfg))
         if include_cand_target_head:
             specs.update(cand_target_param_specs(cfg))
+    elif cfg.enable_draw_cv37_head:
+        specs.update(draw_cv37_param_specs(cfg))
 
     return specs
 
@@ -341,6 +409,8 @@ def init_model_params(
             arr = np.ones(shape, dtype=np.float32)
         elif key in _OPTIONAL_READING_HEAD_KEYS:
             arr = _initial_reading_head_array(key, shape)
+        elif key in _OPTIONAL_DRAW_CV37_KEYS:
+            arr = _initial_draw_cv37_array(key, shape, rng)
         elif (
             key.endswith(
                 (
@@ -352,6 +422,7 @@ def init_model_params(
                     ".b_hlgauss",
                     ".b_q_rank4",
                     ".b_q_rank4_opp",
+                    ".b_q_pub_rank4",
                     ".dw1_b",
                     ".dw2_b",
                     ".gru_bx",
@@ -367,6 +438,7 @@ def init_model_params(
             in (
                 "scorer.w_q_rank4",
                 "scorer.w_q_rank4_opp",
+                "scorer.w_q_pub_rank4",
                 "stem.bm_ext",
                 "stem.bm_out",
                 CAND_DIRECT_KEY,
@@ -459,6 +531,48 @@ def ensure_cand_target_params(params: ParamsDict, cfg: V72ModelConfig) -> Params
                 )
         else:
             out[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
+    return out
+
+
+def ensure_actor_q_pub_rank4_params(params: ParamsDict, cfg: V72ModelConfig) -> ParamsDict:
+    """Return a shallow copy of Actor params with zero-init ABC-1b Q_pub_rank4 head ensured."""
+    if cfg.is_priv_qcritic:
+        raise ValueError(
+            "ensure_actor_q_pub_rank4_params requires an Actor config (is_priv_qcritic=False)"
+        )
+    out: ParamsDict = dict(params)
+    for key, expected_shape in actor_q_pub_rank4_param_specs(cfg).items():
+        if key in out:
+            if tuple(out[key].shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for {key}: got {out[key].shape}, expected {expected_shape}"
+                )
+        else:
+            out[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
+    return out
+
+
+def ensure_draw_cv37_params(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    *,
+    seed: int = 20260737,
+) -> ParamsDict:
+    """Return a shallow copy of PrivQ params with zero-output DrawCV-37 head ensured."""
+    if not cfg.is_priv_qcritic:
+        raise ValueError("ensure_draw_cv37_params requires a PrivQ config (is_priv_qcritic=True)")
+    out: ParamsDict = dict(params)
+    rng = np.random.default_rng(seed)
+    for key, expected_shape in draw_cv37_param_specs(cfg).items():
+        if key in out:
+            if tuple(out[key].shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for {key}: got {out[key].shape}, expected {expected_shape}"
+                )
+        else:
+            out[key] = jnp.asarray(
+                _initial_draw_cv37_array(key, expected_shape, rng), dtype=jnp.float32
+            )
     return out
 
 
@@ -573,12 +687,73 @@ def init_privq_from_actor(
     actor_params: ParamsDict,
     privq_cfg: V72ModelConfig,
     *,
+    actor_cfg: V72ModelConfig | None = None,
     seed: int = 42,
 ) -> ParamsDict:
-    """Warm-start PrivQCritic from Actor params with zero-init priv stem cols (128..143) and Q heads."""
+    """Warm-start PrivQCritic from Actor params when architectures match; else return fresh init."""
     if not privq_cfg.is_priv_qcritic:
         raise ValueError("init_privq_from_actor requires privq_cfg.is_priv_qcritic=True")
     dst = init_model_params(privq_cfg, seed=seed)
+    if actor_cfg is not None:
+        if (
+            actor_cfg.width != privq_cfg.width
+            or actor_cfg.depth != privq_cfg.depth
+            or actor_cfg.heads != privq_cfg.heads
+            or actor_cfg.ff_dim != privq_cfg.ff_dim
+            or actor_cfg.enable_event_gru != privq_cfg.enable_event_gru
+            or actor_cfg.enable_graph_bias != privq_cfg.enable_graph_bias
+            or actor_cfg.enable_attn_res != privq_cfg.enable_attn_res
+            or actor_cfg.rec_core_start != privq_cfg.rec_core_start
+            or actor_cfg.rec_core_len != privq_cfg.rec_core_len
+            or actor_cfg.rec_loops != privq_cfg.rec_loops
+            or actor_cfg.untie_loop_norms != privq_cfg.untie_loop_norms
+            or actor_cfg.attnres_max_sources != privq_cfg.attnres_max_sources
+            or actor_cfg.pin_prelude_attnres != privq_cfg.pin_prelude_attnres
+        ):
+            return dst
+    else:
+        # Infer architecture compatibility directly from actor parameter shapes/keys.
+        stem_w = actor_params.get("stem.w")
+        if stem_w is None or stem_w.ndim != 2 or int(stem_w.shape[0]) != privq_cfg.width:
+            return dst
+        w_down0 = actor_params.get("layers.0.w_down")
+        if (
+            w_down0 is None
+            or w_down0.ndim != 2
+            or int(w_down0.shape[0]) != privq_cfg.width
+            or int(w_down0.shape[1]) != privq_cfg.ff_dim
+        ):
+            return dst
+        bg0 = actor_params.get("layers.0.b_graph")
+        if privq_cfg.enable_graph_bias != (bg0 is not None):
+            return dst
+        if bg0 is not None and (bg0.ndim < 2 or int(bg0.shape[0]) != privq_cfg.heads):
+            return dst
+        max_l = -1
+        ar_q_cnt = 0
+        for k in actor_params:
+            if k.startswith("layers.") and k.endswith(".w_down"):
+                mid = k[len("layers.") : -len(".w_down")]
+                if mid.isdigit():
+                    max_l = max(max_l, int(mid))
+            elif k.startswith("attnres.q.") and k[len("attnres.q.") :].isdigit():
+                ar_q_cnt += 1
+        if (max_l + 1) != privq_cfg.depth:
+            return dst
+        if ("event_gru.emb_table" in actor_params) != privq_cfg.enable_event_gru:
+            return dst
+        if ("attnres.q.0" in actor_params) != privq_cfg.enable_attn_res:
+            return dst
+        if privq_cfg.enable_attn_res and ar_q_cnt != privq_cfg.num_attnres_queries:
+            return dst
+        privq_has_rec = privq_cfg.rec_core_len > 0 and privq_cfg.rec_loops > 1
+        actor_has_rec = any(k.startswith("rec.loop_emb.") for k in actor_params)
+        if actor_has_rec != privq_has_rec:
+            return dst
+        actor_has_untie = any(k.startswith("rec.exec.1.") for k in actor_params)
+        if actor_has_untie != (privq_has_rec and privq_cfg.untie_loop_norms):
+            return dst
+
     for key, dst_arr in list(dst.items()):
         if key in _PRIVQ_SKIP_FROM_ACTOR_KEYS or key not in actor_params:
             continue
@@ -689,7 +864,15 @@ def load_safetensors_params(
             missing = [k for k in missing if k not in _OPTIONAL_QBOOST_4SEAT_KEYS]
         else:
             extra = [k for k in extra if k not in _OPTIONAL_QBOOST_4SEAT_KEYS]
+        if cfg.enable_draw_cv37_head:
+            missing = [k for k in missing if k not in _OPTIONAL_DRAW_CV37_KEYS]
+        else:
+            extra = [k for k in extra if k not in _OPTIONAL_DRAW_CV37_KEYS]
     else:
+        if cfg.enable_actor_q_pub_rank4:
+            missing = [k for k in missing if k not in _OPTIONAL_ACTOR_Q_PUB_RANK4_KEYS]
+        else:
+            extra = [k for k in extra if k not in _OPTIONAL_ACTOR_Q_PUB_RANK4_KEYS]
         if include_reading_heads is True:
             missing = [k for k in missing if k not in _OPTIONAL_READING_HEAD_KEYS]
         elif include_reading_heads is False:
@@ -706,6 +889,7 @@ def load_safetensors_params(
             f"extra={extra[:8]} ({len(extra)})"
         )
     params: ParamsDict = {}
+    draw_cv37_rng = np.random.default_rng(20260737)
     for key, expected_shape in specs.items():
         if key not in raw:
             if (
@@ -717,10 +901,24 @@ def load_safetensors_params(
                     _initial_reading_head_array(key, expected_shape), dtype=jnp.float32
                 )
             elif (
+                cfg.is_priv_qcritic
+                and cfg.enable_draw_cv37_head
+                and key in _OPTIONAL_DRAW_CV37_KEYS
+            ):
+                params[key] = jnp.asarray(
+                    _initial_draw_cv37_array(key, expected_shape, draw_cv37_rng),
+                    dtype=jnp.float32,
+                )
+            elif (
                 (
                     (not cfg.is_priv_qcritic)
                     and (include_cand_target_head is True)
                     and key in _OPTIONAL_CAND_TARGET_KEYS
+                )
+                or (
+                    (not cfg.is_priv_qcritic)
+                    and cfg.enable_actor_q_pub_rank4
+                    and key in _OPTIONAL_ACTOR_Q_PUB_RANK4_KEYS
                 )
                 or (
                     cfg.is_priv_qcritic
@@ -828,6 +1026,16 @@ def save_safetensors_numpy(
         meta_out["wire_version"] = str(int(cfg.wire_version))
         meta_out["max_events"] = str(int(cfg.max_events))
         meta_out["enable_s3_equiv"] = "true" if cfg.enable_s3_equiv else "false"
+        if cfg.rec_core_len > 0 or cfg.rec_loops > 1 or cfg.rec_core_start != 0:
+            meta_out["rec_core_start"] = str(int(cfg.rec_core_start))
+            meta_out["rec_core_len"] = str(int(cfg.rec_core_len))
+            meta_out["rec_loops"] = str(int(cfg.rec_loops))
+        if cfg.untie_loop_norms:
+            meta_out["untie_loop_norms"] = "true"
+        if cfg.attnres_max_sources != MAX_ATTNRES_SOURCES:
+            meta_out["attnres_max_sources"] = str(int(cfg.attnres_max_sources))
+        if cfg.pin_prelude_attnres:
+            meta_out["pin_prelude_attnres"] = "true"
     else:
         has_v73 = any(k in c_dict for k in _OPTIONAL_V73_WIRE_KEYS)
         meta_out.setdefault("wire_version", str(WIRE_VERSION_V73 if has_v73 else WIRE_VERSION_V72))
@@ -937,6 +1145,8 @@ def opt_state_to_numpy(opt_state: Any) -> dict[str, np.ndarray]:
     host_av = jax.device_get(opt_state.adam_v)
     raw_hb = getattr(opt_state, "hyperball_r", None)
     host_hb = jax.device_get(raw_hb) if raw_hb is not None else None
+    raw_gpa = getattr(opt_state, "gpa_z", None)
+    host_gpa = jax.device_get(raw_gpa) if raw_gpa is not None else None
     out: dict[str, np.ndarray] = {"__opt__.step": np.array([step_i], dtype=np.int64)}
     for k, v in host_muon.items():
         arr = np.ascontiguousarray(v, dtype=np.float32)
@@ -959,6 +1169,12 @@ def opt_state_to_numpy(opt_state: Any) -> dict[str, np.ndarray]:
             if not bool(np.all(np.isfinite(arr))):
                 raise ValueError(f"Non-finite value in opt_state.hyperball_r[{k!r}]")
             out[f"hyperball_r.{k}"] = arr
+    if host_gpa is not None:
+        for k, v in host_gpa.items():
+            arr = np.ascontiguousarray(v, dtype=np.float32)
+            if not bool(np.all(np.isfinite(arr))):
+                raise ValueError(f"Non-finite value in opt_state.gpa_z[{k!r}]")
+            out[f"gpa_z.{k}"] = arr
     return out
 
 
@@ -1002,18 +1218,25 @@ def load_opt_state_safetensors(
     enable_hyperball: bool | None = None,
     opt_mode: str = "muon",
     pion_warmup_adam: bool | None = None,
+    enable_smooth_gpa: bool | None = None,
 ) -> Any:
     """Load `OptState` from `opt_state.safetensors`, verifying keys/finiteness and expanding legacy `stem.w`."""
     from .optim import OptState, init_opt_state
 
     raw = st_load_numpy(str(path))
     ckpt_is_actor = ("belief.w_b1_seat" in raw) or any(
-        f"{pref}.belief.w_b1_seat" in raw for pref in ("muon_m", "adam_m", "adam_v")
+        f"{pref}.belief.w_b1_seat" in raw for pref in ("muon_m", "adam_m", "adam_v", "gpa_z")
     )
     slices_cfg = muon_slice_map(cfg)
     has_hb_raw = any(k.startswith("hyperball_r.") for k in raw)
+    has_gpa_raw = any(k.startswith("gpa_z.") for k in raw)
     has_ra_adam_raw = bool(use_muon and any(f"adam_m.{k}" in raw for k in slices_cfg))
     eff_hb = has_hb_raw if enable_hyperball is None else bool(enable_hyperball)
+    eff_gpa = (
+        (has_gpa_raw and (not cfg.is_priv_qcritic))
+        if enable_smooth_gpa is None
+        else bool(enable_smooth_gpa and (not cfg.is_priv_qcritic))
+    )
     eff_pw = has_ra_adam_raw if pion_warmup_adam is None else bool(pion_warmup_adam)
     template = init_opt_state(
         params,
@@ -1022,6 +1245,7 @@ def load_opt_state_safetensors(
         enable_hyperball=eff_hb,
         opt_mode=opt_mode,
         pion_warmup_adam=eff_pw,
+        enable_smooth_gpa=eff_gpa,
     )
     if "__opt__.step" in raw:
         step_val = int(np.asarray(raw["__opt__.step"]).reshape(-1)[0])
@@ -1031,12 +1255,19 @@ def load_opt_state_safetensors(
         step_val = 0
 
     def _load_bucket(
-        prefix: str, tmpl: ParamsDict, *, allow_missing_ra: bool = False
+        prefix: str,
+        tmpl: ParamsDict,
+        *,
+        allow_missing_ra: bool = False,
+        allow_all_missing: bool = False,
     ) -> ParamsDict:
         res: ParamsDict = {}
         for k, v_tmpl in tmpl.items():
             rk = f"{prefix}.{k}"
             if rk not in raw:
+                if allow_all_missing:
+                    res[k] = v_tmpl
+                    continue
                 if (
                     cfg.is_priv_qcritic
                     and cfg.enable_qboost_4seat
@@ -1044,8 +1275,17 @@ def load_opt_state_safetensors(
                 ):
                     res[k] = v_tmpl
                     continue
+                if (
+                    cfg.is_priv_qcritic
+                    and cfg.enable_draw_cv37_head
+                    and k in _OPTIONAL_DRAW_CV37_KEYS
+                ):
+                    res[k] = v_tmpl
+                    continue
                 if (not cfg.is_priv_qcritic) and (
-                    k in _OPTIONAL_READING_HEAD_KEYS or k in _OPTIONAL_CAND_TARGET_KEYS
+                    k in _OPTIONAL_READING_HEAD_KEYS
+                    or k in _OPTIONAL_CAND_TARGET_KEYS
+                    or (cfg.enable_actor_q_pub_rank4 and k in _OPTIONAL_ACTOR_Q_PUB_RANK4_KEYS)
                 ):
                     res[k] = v_tmpl
                     continue
@@ -1103,6 +1343,12 @@ def load_opt_state_safetensors(
                 np.ascontiguousarray(arr, dtype=np.float32), dtype=jnp.float32
             )
 
+    gpa_z_loaded: ParamsDict | None = (
+        _load_bucket("gpa_z", template.gpa_z, allow_all_missing=(not has_gpa_raw))
+        if template.gpa_z is not None
+        else None
+    )
+
     opt = OptState(
         step=jnp.int32(step_val),
         muon_m=_load_bucket("muon_m", template.muon_m),
@@ -1113,5 +1359,6 @@ def load_opt_state_safetensors(
             "adam_v", template.adam_v, allow_missing_ra=(eff_pw and not has_ra_adam_raw)
         ),
         hyperball_r=hb_loaded,
+        gpa_z=gpa_z_loaded,
     )
     return jax.device_put(opt, device) if device is not None else opt

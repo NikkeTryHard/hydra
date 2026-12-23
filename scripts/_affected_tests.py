@@ -17,7 +17,7 @@ import re
 import subprocess
 import sys
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 _HEADER_EXTS = (".h", ".hh", ".hpp", ".hxx", ".cuh", ".inl")
@@ -1900,6 +1900,41 @@ def _extract_ctest_bin(cmd: Sequence[str], bdir_real: str) -> str | None:
     return None
 
 
+def _extract_unbuilt_ctest_bin(
+    test_entry: Mapping[str, object],
+    bdir_real: str,
+    ninja_text: str | None,
+) -> str | None:
+    """Resolve an unbuilt add_test(NAME target COMMAND target) whose JSON omits `command`."""
+    if not ninja_text:
+        return None
+    name = str(test_entry.get("name", ""))
+    if not name or "/" in name or "\\" in name:
+        return None
+    props = test_entry.get("properties")
+    if isinstance(props, list):
+        for prop in props:
+            if isinstance(prop, Mapping) and prop.get("name") == "WORKING_DIRECTORY":
+                val = prop.get("value")
+                if isinstance(val, str) and val:
+                    wd = os.path.realpath(val)
+                    pref = bdir_real.rstrip(os.sep) + os.sep
+                    if wd == bdir_real or wd.startswith(pref):
+                        cand = os.path.relpath(os.path.join(wd, name), bdir_real).replace("\\", "/")
+                        if f"\nbuild {cand}:" in ninja_text or ninja_text.startswith(
+                            f"build {cand}:"
+                        ):
+                            return cand
+                break
+    # Fallback for read-only CTest shadow dirs whose WORKING_DIRECTORY points outside bdir_real.
+    m = re.search(
+        rf"^build ([^\s:]+/{re.escape(name)}):\s+(?!phony\b)",
+        ninja_text,
+        re.MULTILINE,
+    )
+    return m.group(1) if m else None
+
+
 def _fallback_all_tpu_tests(
     repo_real: str, bdir_real: str, base_ref: str | None
 ) -> tuple[str, ...]:
@@ -1967,6 +2002,8 @@ def resolve_affected_ctests(
     zero_spill_tests: list[str] = []
     hygiene_tests: list[str] = []
     other_tests: list[str] = []
+    ninja_text: str | None = None
+    ninja_loaded = False
 
     for t in tests:
         name = str(t.get("name", ""))
@@ -1990,6 +2027,17 @@ def resolve_affected_ctests(
         if name.endswith("_zero_spill"):
             zero_spill_tests.append(name)
         rel_bin = _extract_ctest_bin(cmd, bdir_real)
+        if not rel_bin and not cmd:
+            if not ninja_loaded:
+                ninja_loaded = True
+                ninja_path = os.path.join(bdir_real, "build.ninja")
+                if os.path.isfile(ninja_path):
+                    try:
+                        with open(ninja_path, encoding="utf-8", errors="replace") as nf:
+                            ninja_text = nf.read()
+                    except OSError:
+                        ninja_text = None
+            rel_bin = _extract_unbuilt_ctest_bin(t, bdir_real, ninja_text)
         if rel_bin:
             bin_to_tests[rel_bin].append((name, _extract_gtest_filter(cmd)))
         elif name == "hydra3_code_hygiene":

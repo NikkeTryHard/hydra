@@ -237,6 +237,11 @@ class ExtEvalConfig:
     warmup_on_cpu: bool = False
     dump_replays_out: str = ""
     dump_replays_games: int = 0
+    enable_agari_certified: bool = False
+    dual_agari_report: bool = False
+    cand_rec_loops: int = 0
+    cand_ckpts: tuple[str, ...] = ()
+    ktest_diag_json: str = ""
 
     def resolve_opp_prec(self) -> tuple[str, bool]:
         """Resolve `(opp_prec_str, opp_fp32_bool)` matching CUDA `v72_eval.cu` defaults.
@@ -335,6 +340,10 @@ class ExtEvalConfig:
         if int(self.dump_replays_games) < 0:
             raise ValueError(
                 f"dump_replays_games must be >= 0 (0=disabled), got {self.dump_replays_games}"
+            )
+        if int(self.cand_rec_loops) < 0:
+            raise ValueError(
+                f"cand_rec_loops must be >= 0 (0=checkpoint K_train), got {self.cand_rec_loops}"
             )
         if int(self.cand_wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
             raise ValueError(
@@ -1338,6 +1347,7 @@ def build_eval_json_summary(
         "bidirectional": bool(cfg.bidirectional),
         "indep_dir_seeds": bool(cfg.indep_dir_seeds),
         "use_aivat": bool(cfg.use_aivat),
+        "agari_certified": bool(cfg.enable_agari_certified),
         "games": int(cfg.games),
         "games_completed": int(net.games_completed),
         "games_timed_out": int(games_timed_out),
@@ -1511,6 +1521,17 @@ def _resolve_v72_cfg_from_ckpt(
     )
 
 
+def _apply_rec_loops_override(cfg_base: V72ModelConfig, cand_rec_loops: int) -> V72ModelConfig:
+    """Apply optional `K_test` override AFTER loading checkpoint params with `K_train`."""
+    k_req = int(cand_rec_loops)
+    if k_req <= 0 or cfg_base.rec_core_len <= 0 or k_req == cfg_base.rec_loops:
+        return cfg_base
+    with_fn = getattr(cfg_base, "with_rec_loops", None)
+    if callable(with_fn):
+        return with_fn(k_req)
+    return replace(cfg_base, rec_loops=k_req)
+
+
 def _load_v72_infer_params(
     ckpt_path: str,
     arch: str,
@@ -1520,16 +1541,20 @@ def _load_v72_infer_params(
     seed: int = 42,
     wire_version: int = WIRE_VERSION_V72,
     cfg_override: V72ModelConfig | None = None,
+    cand_rec_loops: int = 0,
+    pack_weights_jit: Any = None,
+    pack_infer_jit: Any = None,
 ) -> tuple[V72ModelConfig, EvalInferParams]:
-    cfg = (
+    ckpt_cfg = (
         cfg_override
         if cfg_override is not None
         else _resolve_v72_cfg_from_ckpt(ckpt_path, arch, wire_version=int(wire_version))
     )
     if ckpt_path == "__synthetic__":
-        params: ParamsDict = init_model_params(cfg, seed=seed)
+        params: ParamsDict = init_model_params(ckpt_cfg, seed=seed)
     else:
-        params = load_safetensors_params(ckpt_path, cfg)
+        params = load_safetensors_params(ckpt_path, ckpt_cfg)
+    cfg = _apply_rec_loops_override(ckpt_cfg, cand_rec_loops)
     sh = jax.sharding.SingleDeviceSharding(device)
     params_d = jax.device_put(params, sh)
     mega = rkops.get("rollout_mega_6l")
@@ -1537,19 +1562,352 @@ def _load_v72_infer_params(
         mega is not None
         and hasattr(mega, "pack_weights")
         and supports_vertical_vmem_backbone(cfg)
-        and cfg.rec_loops == 1
         and cfg.enable_graph_bias
     )
-    stacked = jax.jit(lambda p: mega.pack_weights(p, cfg))(params_d) if use_mega else None
-    inf = jax.jit(lambda p, sw: pack_eval_infer_params(p, cfg, sw))(params_d, stacked)
+    if use_mega:
+        pw_fn = (
+            pack_weights_jit
+            if pack_weights_jit is not None
+            else jax.jit(lambda p: mega.pack_weights(p, cfg))
+        )
+        stacked = pw_fn(params_d)
+    else:
+        stacked = None
+    pi_fn = (
+        pack_infer_jit
+        if pack_infer_jit is not None
+        else jax.jit(lambda p, sw: pack_eval_infer_params(p, cfg, sw))
+    )
+    inf = pi_fn(params_d, stacked)
     return cfg, inf
+
+
+def _run_ktest_diagnostics(
+    *,
+    hero_params_raw: ParamsDict,
+    hero_ckpt_cfg: V72ModelConfig,
+    hero_rkops: dict[str, Any],
+    hero_jit: Callable[..., Any],
+    hero_inf: EvalInferParams,
+    opp_adapter: Any,
+    opp_type: str,
+    eval_pool: ExtEvalPool,
+    buckets: tuple[int, ...],
+    p2_buckets: tuple[int, ...],
+    device: jax.Device,
+    is_cpu: bool,
+    diag_out_path: str,
+    eff_cand_wv: int,
+    eff_opp_wv: int,
+    max_turns: int = 4096,
+    probe_seed: int = 81000,
+) -> dict[str, Any]:
+    """Run stratified `k in {1, 2, 3, 4}` loop convergence diagnostics on up to 4,096 turns."""
+    sh = jax.sharding.SingleDeviceSharding(device)
+    cohort_b = int(eval_pool.batch_per_cohort)
+    probe_games = max(4, min(cohort_b, 256))
+    reset_need_v73 = eff_cand_wv >= WIRE_VERSION_V73 or eff_opp_wv >= WIRE_VERSION_V73
+    if reset_need_v73:
+        try:
+            eval_pool.reset_ext_eval(
+                seed=int(probe_seed),
+                total_games=int(probe_games),
+                bidirectional=False,
+                indep_dir_seeds=True,
+                use_aivat=False,
+                opp_type=opp_type,
+                hero_wire_version=eff_cand_wv,
+                opp_wire_version=eff_opp_wv,
+            )
+        except TypeError:
+            eval_pool.reset_ext_eval(
+                seed=int(probe_seed),
+                total_games=int(probe_games),
+                bidirectional=False,
+                indep_dir_seeds=True,
+                use_aivat=False,
+                opp_type=opp_type,
+            )
+    else:
+        eval_pool.reset_ext_eval(
+            seed=int(probe_seed),
+            total_games=int(probe_games),
+            bidirectional=False,
+            indep_dir_seeds=True,
+            use_aivat=False,
+            opp_type=opp_type,
+        )
+
+    tok_chunks: list[np.ndarray] = []
+    ev_chunks: list[np.ndarray] = []
+    el_chunks: list[np.ndarray] = []
+    db_chunks: list[np.ndarray] = []
+    lc_chunks: list[np.ndarray] = []
+    ext_chunks: list[np.ndarray] = []
+    cf_chunks: list[np.ndarray] = []
+    collected = 0
+    has_v73 = hero_ckpt_cfg.is_v73_wire
+    max_per_tick = 128
+
+    prep = eval_pool.prepare_cohort_initial(0, buckets, buckets)
+    has_async_opp = hasattr(opp_adapter, "stage_to_device") and hasattr(
+        opp_adapter, "launch_staged"
+    )
+    probe_ticks = 0
+    while (
+        (not bool(prep.get("cohort_done", False))) and collected < max_turns and probe_ticks < 2048
+    ):
+        n_hero = int(prep.get("n_hero", 0))
+        h_np: np.ndarray | None = None
+        if n_hero > 0:
+            tok_h = np.asarray(prep["hero_tok_pad128_u16"])
+            ev_h = np.asarray(prep["hero_events_u32"])
+            el_h = np.asarray(prep["hero_event_lens"], dtype=np.int32)
+            db_h = np.asarray(prep["hero_desc_bk"])
+            lc_h = np.asarray(prep["hero_legal_counts"], dtype=np.int32)
+            act_ids = np.flatnonzero(lc_h[:n_hero] >= 2)
+            if act_ids.size > 0:
+                rem = max_turns - collected
+                take_n = min(int(act_ids.size), max_per_tick, rem)
+                if take_n < int(act_ids.size):
+                    stride_idx = np.linspace(0, int(act_ids.size) - 1, take_n, dtype=np.int32)
+                    pick = act_ids[stride_idx]
+                else:
+                    pick = act_ids[:take_n]
+                tok_chunks.append(np.array(tok_h[pick], copy=True))
+                ev_chunks.append(np.array(ev_h[pick], copy=True))
+                el_chunks.append(np.array(el_h[pick], copy=True))
+                db_chunks.append(np.array(db_h[pick], copy=True))
+                lc_chunks.append(np.array(lc_h[pick], copy=True))
+                if has_v73 and ("hero_tok_ext_u16" in prep) and ("hero_cand_feat_u16" in prep):
+                    ext_chunks.append(
+                        np.array(np.asarray(prep["hero_tok_ext_u16"])[pick], copy=True)
+                    )
+                    cf_chunks.append(
+                        np.array(np.asarray(prep["hero_cand_feat_u16"])[pick], copy=True)
+                    )
+                collected += int(pick.size)
+            h_host: tuple[np.ndarray, ...] = (
+                np.array(tok_h, copy=True).reshape(-1) if is_cpu else tok_h.reshape(-1),
+                np.array(ev_h, copy=True) if is_cpu else ev_h,
+                np.array(el_h, copy=True) if is_cpu else el_h,
+                np.array(db_h, copy=True) if is_cpu else db_h,
+                np.array(lc_h, copy=True) if is_cpu else lc_h,
+            )
+            if has_v73 and ("hero_tok_ext_u16" in prep) and ("hero_cand_feat_u16" in prep):
+                te_h = np.asarray(prep["hero_tok_ext_u16"])
+                cf_h = np.asarray(prep["hero_cand_feat_u16"])
+                h_host = h_host + (
+                    np.array(te_h, copy=True).reshape(-1) if is_cpu else te_h.reshape(-1),
+                    np.array(cf_h, copy=True).reshape(-1) if is_cpu else cf_h.reshape(-1),
+                )
+            h_out = hero_jit(hero_inf, *jax.device_put(h_host, sh))
+            h_best_d = h_out[0] if isinstance(h_out, tuple) else h_out
+            h_np = np.asarray(jax.device_get(h_best_d), dtype=np.int32)
+
+        o_np: np.ndarray | None = None
+        p2_np: np.ndarray | None = None
+        if int(prep.get("n_opp", 0)) > 0:
+            if has_async_opp:
+                o_d = opp_adapter.launch_staged(opp_adapter.stage_to_device(prep, is_cpu))
+            else:
+                o_d = opp_adapter.put_and_launch(prep, is_cpu)
+            if isinstance(o_d, tuple) and len(o_d) == 5 and o_d[0] == "split":
+                _, a0_d, n0, a1_d, n1 = o_d
+                a0_r, a1_r = jax.device_get((a0_d, a1_d))
+                o_np = np.concatenate(
+                    (
+                        np.asarray(a0_r, dtype=np.int32)[: int(n0)],
+                        np.asarray(a1_r, dtype=np.int32)[: int(n1)],
+                    ),
+                    axis=0,
+                )
+            else:
+                o_np = np.asarray(jax.device_get(o_d), dtype=np.int32)
+            if opp_type == "mortal0308":
+                p2 = eval_pool.check_mortal_pass2(0, o_np, p2_buckets)
+                if int(p2.get("n_pass2", 0)) > 0:
+                    p2_np = opp_adapter.launch_mortal_p2(p2, is_cpu)
+
+        if opp_type == "mortal0308":
+            prep = eval_pool.step_and_prepare_mortal(0, h_np, o_np, p2_np, buckets, buckets)
+        elif opp_type == "epsilon760":
+            prep = eval_pool.step_and_prepare_epsilon(0, h_np, o_np, buckets, buckets)
+        elif opp_type == "v71":
+            prep = eval_pool.step_and_prepare_v71(0, h_np, o_np, buckets, buckets)
+        else:
+            prep = eval_pool.step_and_prepare_v72(0, h_np, o_np, buckets, buckets)
+        probe_ticks += 1
+
+    if collected == 0:
+        payload: dict[str, Any] = {
+            "preset": hero_ckpt_cfg.preset,
+            "k_train": int(hero_ckpt_cfg.rec_loops),
+            "probe_seed": int(probe_seed),
+            "num_turns": 0,
+            "per_k": {},
+            "transitions": {},
+            "overthinking_flag": False,
+            "dead_loop_flag": False,
+        }
+        atomic_write_json(diag_out_path, payload)
+        return payload
+
+    tok_all = np.concatenate(tok_chunks, axis=0)
+    ev_all = np.concatenate(ev_chunks, axis=0)
+    el_all = np.concatenate(el_chunks, axis=0)
+    db_all = np.concatenate(db_chunks, axis=0)
+    lc_all = np.concatenate(lc_chunks, axis=0)
+    ext_all = np.concatenate(ext_chunks, axis=0) if ext_chunks else None
+    cf_all = np.concatenate(cf_chunks, axis=0) if cf_chunks else None
+
+    params_d = jax.device_put(hero_params_raw, sh)
+    mega = hero_rkops.get("rollout_mega_6l")
+    chunk_sz = min(512, collected)
+    k_vals = (1, 2, 3, 4)
+    logits_by_k: dict[int, np.ndarray] = {}
+    for k_val in k_vals:
+        cfg_k = _apply_rec_loops_override(hero_ckpt_cfg, k_val)
+        use_mega_k = (
+            mega is not None
+            and hasattr(mega, "pack_weights")
+            and supports_vertical_vmem_backbone(cfg_k)
+            and cfg_k.enable_graph_bias
+        )
+        sw_k = (
+            jax.jit(lambda p, _c=cfg_k: mega.pack_weights(p, _c))(params_d) if use_mega_k else None
+        )
+        inf_k = jax.jit(lambda p, sw, _c=cfg_k: pack_eval_infer_params(p, _c, sw))(params_d, sw_k)
+        jit_k = _make_v72_greedy_with_logits_jit(cfg_k, hero_rkops, apply_agari_certified=False)
+        lg_parts: list[np.ndarray] = []
+        for s_idx in range(0, collected, chunk_sz):
+            e_idx = min(collected, s_idx + chunk_sz)
+            cur_n = e_idx - s_idx
+            pad_n = chunk_sz - cur_n
+            if pad_n > 0:
+                t_c = np.pad(tok_all[s_idx:e_idx], ((0, pad_n), (0, 0), (0, 0)))
+                ev_c = np.pad(ev_all[s_idx:e_idx], ((0, pad_n), (0, 0)))
+                el_c = np.pad(el_all[s_idx:e_idx], ((0, pad_n),))
+                db_c = np.pad(db_all[s_idx:e_idx], ((0, pad_n), (0, 0), (0, 0)), constant_values=-1)
+                lc_c = np.pad(lc_all[s_idx:e_idx], ((0, pad_n),), constant_values=1)
+                ext_c = (
+                    np.pad(ext_all[s_idx:e_idx], ((0, pad_n), (0, 0), (0, 0)))
+                    if ext_all is not None
+                    else None
+                )
+                cf_c = (
+                    np.pad(cf_all[s_idx:e_idx], ((0, pad_n), (0, 0), (0, 0)))
+                    if cf_all is not None
+                    else None
+                )
+            else:
+                t_c = tok_all[s_idx:e_idx]
+                ev_c = ev_all[s_idx:e_idx]
+                el_c = el_all[s_idx:e_idx]
+                db_c = db_all[s_idx:e_idx]
+                lc_c = lc_all[s_idx:e_idx]
+                ext_c = ext_all[s_idx:e_idx] if ext_all is not None else None
+                cf_c = cf_all[s_idx:e_idx] if cf_all is not None else None
+            c_in: tuple[np.ndarray, ...] = (t_c.reshape(-1), ev_c, el_c, db_c, lc_c)
+            if ext_c is not None and cf_c is not None:
+                c_in = c_in + (ext_c.reshape(-1), cf_c.reshape(-1))
+            _, lg_d = jit_k(inf_k, *jax.device_put(c_in, sh))
+            lg_parts.append(np.asarray(jax.device_get(lg_d), dtype=np.float32)[:cur_n])
+        logits_by_k[k_val] = np.concatenate(lg_parts, axis=0)
+
+    valid = np.arange(32, dtype=np.int32)[None, :] < lc_all[:, None]
+    per_k_stats: dict[str, dict[str, float]] = {}
+    probs_by_k: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    for k_val in k_vals:
+        lg = logits_by_k[k_val].astype(np.float64)
+        masked = np.where(valid, lg, -1.0e30)
+        mx = np.max(masked, axis=-1, keepdims=True)
+        shifted = np.where(valid, masked - mx, -1.0e30)
+        ex = np.where(valid, np.exp(np.maximum(shifted, -80.0)), 0.0)
+        se = np.maximum(np.sum(ex, axis=-1, keepdims=True), 1.0e-30)
+        log_p = np.where(valid, shifted - np.log(se), -1.0e30)
+        p = np.where(valid, ex / se, 0.0)
+        top1 = np.argmax(masked, axis=-1).astype(np.int32)
+        ent = -np.sum(np.where(valid, p * log_p, 0.0), axis=-1)
+        probs_by_k[k_val] = (p, log_p, top1)
+        per_k_stats[str(k_val)] = {
+            "entropy_mean": float(np.mean(ent)),
+            "entropy_median": float(np.median(ent)),
+            "entropy_p90": float(np.percentile(ent, 90)),
+        }
+
+    transitions: dict[str, dict[str, float]] = {}
+    for k_cur in (2, 3, 4):
+        k_prev = k_cur - 1
+        p_prev, lp_prev, t1_prev = probs_by_k[k_prev]
+        _, lp_cur, t1_cur = probs_by_k[k_cur]
+        d_kl = np.maximum(np.sum(np.where(valid, p_prev * (lp_prev - lp_cur), 0.0), axis=-1), 0.0)
+        transitions[f"{k_prev}->{k_cur}"] = {
+            "kl_mean": float(np.mean(d_kl)),
+            "kl_median": float(np.median(d_kl)),
+            "kl_p90": float(np.percentile(d_kl, 90)),
+            "p_flip": float(np.mean(t1_prev != t1_cur)),
+            "early_exit_1e3_rate": float(np.mean(d_kl < 1.0e-3)),
+        }
+
+    kl_12 = transitions["1->2"]["kl_mean"]
+    kl_23 = transitions["2->3"]["kl_mean"]
+    kl_34 = transitions["3->4"]["kl_mean"]
+    pf_12 = transitions["1->2"]["p_flip"]
+    pf_34 = transitions["3->4"]["p_flip"]
+    dead_loop_flag = bool(hero_ckpt_cfg.rec_loops >= 2 and kl_12 < 1.0e-3 and pf_12 < 0.01)
+    overthinking_flag = bool(
+        (kl_23 > 1.5 * max(kl_12, 1.0e-4)) or (kl_34 > 1.5 * max(kl_23, 1.0e-4)) or (pf_34 > 0.25)
+    )
+    payload = {
+        "preset": hero_ckpt_cfg.preset,
+        "k_train": int(hero_ckpt_cfg.rec_loops),
+        "probe_seed": int(probe_seed),
+        "num_turns": int(collected),
+        "per_k": per_k_stats,
+        "transitions": transitions,
+        "overthinking_flag": overthinking_flag,
+        "dead_loop_flag": dead_loop_flag,
+    }
+    atomic_write_json(diag_out_path, payload)
+    return payload
+
+
+def _select_v72_greedy_action(
+    logits_bk: jax.Array,
+    desc_bk: jax.Array,
+    lcs_i32: jax.Array,
+    tok_3d: jax.Array,
+    *,
+    apply_agari_certified: bool = False,
+) -> jax.Array:
+    """Select greedy legal action index `[B]` i32 with optional RC-7 AgariOrder.CERTIFIED mask."""
+    lc = lcs_i32.astype(jnp.int32)
+    slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+    valid = slot_k < lc[:, None]
+    lg_f32 = logits_bk.astype(jnp.float32)
+    if (not apply_agari_certified) or int(tok_3d.shape[-1]) < 117:
+        return jnp.argmax(jnp.where(valid, lg_f32, jnp.float32(-1.0e30)), axis=-1).astype(jnp.int32)
+    from ..search_opd_tpu import extract_public_turn_flags
+
+    flags = extract_public_turn_flags(desc_bk, lc, tok_3d)
+    raw_cb = flags.cert_bottom_mask & valid & (lc[:, None] >= 2)
+    suppress_cb = raw_cb & jnp.any(valid & (~raw_cb), axis=-1, keepdims=True)
+    act_ok = valid & (~suppress_cb)
+    ct_ok = flags.cert_top_mask & valid
+    has_ct = jnp.any(ct_ok, axis=-1, keepdims=True)
+    eff_mask = jnp.where(has_ct, ct_ok, act_ok)
+    return jnp.argmax(jnp.where(eff_mask, lg_f32, jnp.float32(-1.0e30)), axis=-1).astype(jnp.int32)
 
 
 def _make_v72_greedy_jit(
     cfg: V72ModelConfig,
     rkops: dict[str, Any],
+    *,
+    apply_agari_certified: bool = False,
 ) -> Callable[..., jax.Array]:
     rkops_frozen = dict(rkops)
+    use_cert = bool(apply_agari_certified)
 
     @jax.jit
     def _step(
@@ -1598,9 +1956,9 @@ def _make_v72_greedy_jit(
             kernel_ops=rkops_frozen,
         ).action_logits
         assert logits is not None
-        slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
-        valid = slot_k < lcs_i32.astype(jnp.int32)[:, None]
-        return jnp.argmax(jnp.where(valid, logits, jnp.float32(-1.0e30)), axis=-1).astype(jnp.int32)
+        return _select_v72_greedy_action(
+            logits, desc_bk, lcs_i32, tok_3d, apply_agari_certified=use_cert
+        )
 
     return _step
 
@@ -1608,8 +1966,11 @@ def _make_v72_greedy_jit(
 def _make_v72_greedy_with_logits_jit(
     cfg: V72ModelConfig,
     rkops: dict[str, Any],
+    *,
+    apply_agari_certified: bool = False,
 ) -> Callable[..., tuple[jax.Array, jax.Array]]:
     rkops_frozen = dict(rkops)
+    use_cert = bool(apply_agari_certified)
 
     @jax.jit
     def _step(
@@ -1659,9 +2020,9 @@ def _make_v72_greedy_with_logits_jit(
         ).action_logits
         assert logits is not None
         lg_f32 = logits.astype(jnp.float32)
-        slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
-        valid = slot_k < lcs_i32.astype(jnp.int32)[:, None]
-        best = jnp.argmax(jnp.where(valid, lg_f32, jnp.float32(-1.0e30)), axis=-1).astype(jnp.int32)
+        best = _select_v72_greedy_action(
+            lg_f32, desc_bk, lcs_i32, tok_3d, apply_agari_certified=use_cert
+        )
         return best, lg_f32
 
     return _step
@@ -2692,10 +3053,16 @@ def evaluate_ext_tpu(
             rkops_by_directed[key] = ops
         return ops
 
-    # 1. Load Hero v7.2/v7.3 Actor EMA (slim EvalInferParams + 6L stacked rollout weights)
+    # 1. Load Hero v7.2/v7.3 Actor EMA (slim EvalInferParams + vertical stacked rollout weights)
+    multi_ckpts = tuple(str(p).strip() for p in cfg.cand_ckpts if str(p).strip())
+    first_ckpt = multi_ckpts[0] if (multi_ckpts and hero_params_override is None) else cfg.cand_ckpt
+    want_ktest_diag = bool(str(cfg.ktest_diag_json).strip())
+    hero_params_raw_for_diag: ParamsDict | None = None
+    pack_hero_weights_jit: Any = None
+    pack_hero_infer_jit: Any = None
     if hero_params_override is not None:
         if hero_cfg_override is not None:
-            hero_cfg = hero_cfg_override
+            hero_ckpt_cfg = hero_cfg_override
         else:
             override_keys = [k for k in hero_params_override if not k.startswith("_")]
             override_shapes = {
@@ -2706,50 +3073,89 @@ def evaluate_ext_tpu(
                 if int(cfg.cand_wire_version) >= WIRE_VERSION_V73
                 else None
             )
-            hero_cfg = infer_model_cfg_from_ckpt(
+            hero_ckpt_cfg = infer_model_cfg_from_ckpt(
                 override_keys,
                 override_shapes,
                 preset=str(cfg.cand_arch),
                 is_priv_qcritic=False,
                 wire_version=cand_wv_override,
             )
+        hero_cfg = _apply_rec_loops_override(hero_ckpt_cfg, cfg.cand_rec_loops)
         hero_rkops = _get_rkops(hero_cfg.directed_graph_bias)
         hero_src = (
-            ensure_v73_wire_params(hero_params_override, hero_cfg)
-            if hero_cfg.is_v73_wire
+            ensure_v73_wire_params(hero_params_override, hero_ckpt_cfg)
+            if hero_ckpt_cfg.is_v73_wire
             else hero_params_override
         )
+        if want_ktest_diag and hero_ckpt_cfg.rec_core_len > 0:
+            hero_params_raw_for_diag = hero_src
         hero_d = jax.device_put(hero_src, sh)
         mega = hero_rkops.get("rollout_mega_6l")
         use_mega = (
             mega is not None
             and hasattr(mega, "pack_weights")
             and supports_vertical_vmem_backbone(hero_cfg)
-            and hero_cfg.rec_loops == 1
             and hero_cfg.enable_graph_bias
         )
-        stacked = jax.jit(lambda p: mega.pack_weights(p, hero_cfg))(hero_d) if use_mega else None
-        hero_inf = jax.jit(lambda p, sw: pack_eval_infer_params(p, hero_cfg, sw))(hero_d, stacked)
+        pack_hero_weights_jit = (
+            jax.jit(lambda p: mega.pack_weights(p, hero_cfg)) if use_mega else None
+        )
+        pack_hero_infer_jit = jax.jit(lambda p, sw: pack_eval_infer_params(p, hero_cfg, sw))
+        stacked = pack_hero_weights_jit(hero_d) if pack_hero_weights_jit is not None else None
+        hero_inf = pack_hero_infer_jit(hero_d, stacked)
     else:
-        hero_cfg = _resolve_v72_cfg_from_ckpt(
-            cfg.cand_ckpt,
+        hero_ckpt_cfg = _resolve_v72_cfg_from_ckpt(
+            first_ckpt,
             cfg.cand_arch,
             wire_version=cfg.cand_wire_version,
         )
+        hero_cfg = _apply_rec_loops_override(hero_ckpt_cfg, cfg.cand_rec_loops)
         hero_rkops = _get_rkops(hero_cfg.directed_graph_bias)
-        hero_cfg, hero_inf = _load_v72_infer_params(
-            cfg.cand_ckpt,
-            cfg.cand_arch,
-            hero_rkops,
-            dev,
-            wire_version=cfg.cand_wire_version,
-            cfg_override=hero_cfg,
+        mega = hero_rkops.get("rollout_mega_6l")
+        use_mega = (
+            mega is not None
+            and hasattr(mega, "pack_weights")
+            and supports_vertical_vmem_backbone(hero_cfg)
+            and hero_cfg.enable_graph_bias
         )
+        pack_hero_weights_jit = (
+            jax.jit(lambda p: mega.pack_weights(p, hero_cfg)) if use_mega else None
+        )
+        pack_hero_infer_jit = jax.jit(lambda p, sw: pack_eval_infer_params(p, hero_cfg, sw))
+        if want_ktest_diag and hero_ckpt_cfg.rec_core_len > 0:
+            hero_params_raw_for_diag = (
+                init_model_params(hero_ckpt_cfg, seed=42)
+                if first_ckpt == "__synthetic__"
+                else load_safetensors_params(first_ckpt, hero_ckpt_cfg)
+            )
+            hero_d = jax.device_put(hero_params_raw_for_diag, sh)
+            stacked = pack_hero_weights_jit(hero_d) if pack_hero_weights_jit is not None else None
+            hero_inf = pack_hero_infer_jit(hero_d, stacked)
+        else:
+            hero_cfg, hero_inf = _load_v72_infer_params(
+                first_ckpt,
+                cfg.cand_arch,
+                hero_rkops,
+                dev,
+                wire_version=cfg.cand_wire_version,
+                cfg_override=hero_ckpt_cfg,
+                cand_rec_loops=cfg.cand_rec_loops,
+                pack_weights_jit=pack_hero_weights_jit,
+                pack_infer_jit=pack_hero_infer_jit,
+            )
     replay_enabled = bool(str(cfg.dump_replays_out).strip()) and int(cfg.dump_replays_games) > 0
-    hero_jit: Callable[..., Any] = (
-        _make_v72_greedy_with_logits_jit(hero_cfg, hero_rkops)
-        if (replay_enabled and hero_action_selector is None)
-        else _make_v72_greedy_jit(hero_cfg, hero_rkops)
+    dual_agari = bool(cfg.dual_agari_report) and (hero_action_selector is None)
+    first_pass_cert = False if dual_agari else bool(cfg.enable_agari_certified)
+
+    def _build_hero_jit(apply_cert: bool, *, with_logits: bool) -> Callable[..., Any]:
+        return (
+            _make_v72_greedy_with_logits_jit(hero_cfg, hero_rkops, apply_agari_certified=apply_cert)
+            if with_logits
+            else _make_v72_greedy_jit(hero_cfg, hero_rkops, apply_agari_certified=apply_cert)
+        )
+
+    hero_jit: Callable[..., Any] = _build_hero_jit(
+        first_pass_cert, with_logits=(replay_enabled and hero_action_selector is None)
     )
 
     # 2. Load Opponent TPU adapter (separate directed_graph_bias rollout_ops if v72 models differ)
@@ -2793,11 +3199,11 @@ def evaluate_ext_tpu(
     )
     eff_cand_arch = hero_cfg.preset
     eff_opp_arch = (
-        opp_adapter._v72_cfg.preset
+        opp_adapter.opp_v72_cfg.preset
         if (
             opp_type == "v72"
             and isinstance(opp_adapter, _OpponentAdapter)
-            and getattr(opp_adapter, "_v72_cfg", None) is not None
+            and opp_adapter.opp_v72_cfg is not None
         )
         else cfg.opp_arch
     )
@@ -2867,56 +3273,841 @@ def evaluate_ext_tpu(
         opp_adapter.use_packed_mortal = use_packed_mortal
 
     reset_need_v73 = eff_cand_wv >= WIRE_VERSION_V73 or eff_opp_wv >= WIRE_VERSION_V73
-    if reset_need_v73:
-        try:
-            eval_pool.reset_ext_eval(
-                seed=int(cfg.seed),
-                total_games=int(cfg.games),
-                bidirectional=bool(cfg.bidirectional),
-                indep_dir_seeds=bool(cfg.indep_dir_seeds),
-                use_aivat=bool(cfg.use_aivat),
-                opp_type=opp_type,
-                hero_wire_version=eff_cand_wv,
-                opp_wire_version=eff_opp_wv,
-            )
-        except TypeError:
-            eval_pool.reset_ext_eval(
-                seed=int(cfg.seed),
-                total_games=int(cfg.games),
-                bidirectional=bool(cfg.bidirectional),
-                indep_dir_seeds=bool(cfg.indep_dir_seeds),
-                use_aivat=bool(cfg.use_aivat),
-                opp_type=opp_type,
-            )
-    else:
-        eval_pool.reset_ext_eval(
-            seed=int(cfg.seed),
-            total_games=int(cfg.games),
-            bidirectional=bool(cfg.bidirectional),
-            indep_dir_seeds=bool(cfg.indep_dir_seeds),
-            use_aivat=bool(cfg.use_aivat),
-            opp_type=opp_type,
-        )
+    opp_warmed = False
+    eps_warmed = False
+    warmed_hero_jits: set[int] = set()
 
-    # 4. Warm up all static buckets BEFORE starting the eval wall clock (ZERO mid-eval compiles!)
-    if (not is_cpu) or cfg.warmup_on_cpu:
-        for b in buckets:
-            bi = int(b)
-            hero_w_raw: tuple[np.ndarray, ...] = (
-                np.zeros((bi * 39 * 128,), dtype=np.uint16),
-                np.zeros((bi, hero_cfg.max_events), dtype=np.uint32),
-                np.zeros((bi,), dtype=np.int32),
-                np.full((bi, 32, 16), -1, dtype=np.int8),
-                np.ones((bi,), dtype=np.int32),
-            )
-            if hero_cfg.is_v73_wire:
-                hero_w_raw = hero_w_raw + (
-                    np.zeros((bi * 39 * TOK_EXT_COLS_V73,), dtype=np.uint16),
-                    np.zeros((bi * 32 * CAND_FEAT_COLS_V73,), dtype=np.uint16),
+    def _reset_pool_for_pass() -> None:
+        if reset_need_v73:
+            try:
+                eval_pool.reset_ext_eval(
+                    seed=int(cfg.seed),
+                    total_games=int(cfg.games),
+                    bidirectional=bool(cfg.bidirectional),
+                    indep_dir_seeds=bool(cfg.indep_dir_seeds),
+                    use_aivat=bool(cfg.use_aivat),
+                    opp_type=opp_type,
+                    hero_wire_version=eff_cand_wv,
+                    opp_wire_version=eff_opp_wv,
                 )
-            hero_w_dev = jax.device_put(hero_w_raw, sh)
-            jax.block_until_ready(hero_jit(hero_inf, *hero_w_dev))
-        opp_adapter.warmup_buckets(buckets, p2_buckets)
+            except TypeError:
+                eval_pool.reset_ext_eval(
+                    seed=int(cfg.seed),
+                    total_games=int(cfg.games),
+                    bidirectional=bool(cfg.bidirectional),
+                    indep_dir_seeds=bool(cfg.indep_dir_seeds),
+                    use_aivat=bool(cfg.use_aivat),
+                    opp_type=opp_type,
+                )
+        else:
+            eval_pool.reset_ext_eval(
+                seed=int(cfg.seed),
+                total_games=int(cfg.games),
+                bidirectional=bool(cfg.bidirectional),
+                indep_dir_seeds=bool(cfg.indep_dir_seeds),
+                use_aivat=bool(cfg.use_aivat),
+                opp_type=opp_type,
+            )
+
+    def _run_eval_pass(
+        pass_hero_jit: Callable[..., Any],
+        pass_hero_inf: EvalInferParams,
+        pass_cfg: ExtEvalConfig,
+        pass_replay_logger: ReplayLogger | None,
+        pass_xprof_dir: str,
+    ) -> dict[str, Any]:
+        nonlocal opp_warmed, eps_warmed
+        _reset_pool_for_pass()
+        if (not is_cpu) or cfg.warmup_on_cpu:
+            if (hero_action_selector is None) and (id(pass_hero_jit) not in warmed_hero_jits):
+                for b in buckets:
+                    bi = int(b)
+                    hero_w_raw: tuple[np.ndarray, ...] = (
+                        np.zeros((bi * 39 * 128,), dtype=np.uint16),
+                        np.zeros((bi, hero_cfg.max_events), dtype=np.uint32),
+                        np.zeros((bi,), dtype=np.int32),
+                        np.full((bi, 32, 16), -1, dtype=np.int8),
+                        np.ones((bi,), dtype=np.int32),
+                    )
+                    if hero_cfg.is_v73_wire:
+                        hero_w_raw = hero_w_raw + (
+                            np.zeros((bi * 39 * TOK_EXT_COLS_V73,), dtype=np.uint16),
+                            np.zeros((bi * 32 * CAND_FEAT_COLS_V73,), dtype=np.uint16),
+                        )
+                    hero_w_dev = jax.device_put(hero_w_raw, sh)
+                    jax.block_until_ready(pass_hero_jit(pass_hero_inf, *hero_w_dev))
+                warmed_hero_jits.add(id(pass_hero_jit))
+            if not opp_warmed:
+                opp_adapter.warmup_buckets(buckets, p2_buckets)
+                opp_warmed = True
+
+        active_replay_prep: list[dict[str, Any] | None] = [None] * n_cohorts
+
+        def _stage_prep_pass(
+            prep: dict[str, Any], *, defer_opp_stage: bool = False, cohort_idx: int = 0
+        ) -> _StagedCohort:
+            if bool(prep.get("cohort_done", False)):
+                return _StagedCohort(cohort_done=True, cohort_idx=cohort_idx)
+
+            hero_args = None if hero_action_selector is not None else _stage_hero_only(prep)
+            hero_prep_raw = (
+                prep
+                if (hero_action_selector is not None and int(prep.get("n_hero", 0)) > 0)
+                else None
+            )
+
+            opp_staged: Any = None
+            opp_raw_prep: dict[str, Any] | None = None
+            if int(prep.get("n_opp", 0)) > 0:
+                if has_async_opp_stage and (not defer_opp_stage):
+                    opp_staged = opp_adapter.stage_to_device(prep, is_cpu)
+                else:
+                    opp_raw_prep = prep
+            return _StagedCohort(
+                cohort_done=False,
+                hero_args=hero_args,
+                opp_staged=opp_staged,
+                opp_raw_prep=opp_raw_prep,
+                hero_prep_raw=hero_prep_raw,
+                cohort_idx=cohort_idx,
+                replay_prep=prep if pass_replay_logger is not None else None,
+            )
+
+        def _launch_hero_staged_pass(staged: _StagedCohort) -> Any:
+            if pass_replay_logger is not None:
+                active_replay_prep[staged.cohort_idx] = staged.replay_prep
+            if hero_action_selector is not None:
+                if staged.hero_prep_raw is None:
+                    return None
+                h_out = np.asarray(
+                    hero_action_selector(staged.cohort_idx, staged.hero_prep_raw), dtype=np.int32
+                )
+                if pass_replay_logger is not None:
+                    s_meta = replay_search_meta_fn() if replay_search_meta_fn is not None else None
+                    pass_replay_logger.on_hero_actions(
+                        staged.cohort_idx, staged.replay_prep, h_out, search_meta=s_meta
+                    )
+                return h_out
+            return (
+                pass_hero_jit(pass_hero_inf, *staged.hero_args)
+                if staged.hero_args is not None
+                else None
+            )
+
+        def _launch_staged_pass(staged: _StagedCohort) -> tuple[Any, Any]:
+            return _launch_hero_staged_pass(staged), _launch_opp_staged(staged)
+
+        def _step_and_stage_pass(
+            cohort: int,
+            hero_idx: np.ndarray | None,
+            opp_act: np.ndarray | None,
+            opp_p2: np.ndarray | None,
+        ) -> _StagedCohort:
+            prep = _submit_step(cohort, hero_idx, opp_act, opp_p2)
+            return _stage_prep_pass(prep, defer_opp_stage=defer_mortal_opp_h2d, cohort_idx=cohort)
+
+        def _finish_mortal_p2_and_stage_pass(
+            cohort: int,
+            p1_fut: Future[None],
+            opp_p2: np.ndarray,
+        ) -> _StagedCohort:
+            p1_fut.result()
+            assert _pool_step_mortal_p2 is not None
+            prep = _pool_step_mortal_p2(cohort, opp_p2, buckets, buckets)
+            return _stage_prep_pass(prep, defer_opp_stage=defer_mortal_opp_h2d, cohort_idx=cohort)
+
+        def _d2h_with_replay_logits_pass(
+            cohort: int,
+            pend: tuple[Any, Any],
+        ) -> tuple[np.ndarray | None, np.ndarray | None]:
+            assert pass_replay_logger is not None
+            h_d, o_d = pend
+            if h_d is None:
+                pass_replay_logger.clear_pending_hero_slots(cohort)
+                return _d2h_pair((None, o_d))
+            best_d, lg_d = h_d
+            if not pass_replay_logger.has_pending_hero_slots(cohort):
+                return _d2h_pair((best_d, o_d))
+            if isinstance(o_d, tuple) and len(o_d) == 5 and o_d[0] == "split":
+                _, act0_d, n0, act1_d, n1 = o_d
+                h_raw, lg_raw, a0_raw, a1_raw = jax.device_get((best_d, lg_d, act0_d, act1_d))
+                h_np = np.asarray(h_raw, dtype=np.int32)
+                lg_np = np.asarray(lg_raw, dtype=np.float32)
+                o_np: np.ndarray | None = np.concatenate(
+                    (
+                        np.asarray(a0_raw, dtype=np.int32)[: int(n0)],
+                        np.asarray(a1_raw, dtype=np.int32)[: int(n1)],
+                    ),
+                    axis=0,
+                )
+            elif o_d is not None:
+                h_raw, lg_raw, o_raw = jax.device_get((best_d, lg_d, o_d))
+                h_np = np.asarray(h_raw, dtype=np.int32)
+                lg_np = np.asarray(lg_raw, dtype=np.float32)
+                o_np = np.asarray(o_raw, dtype=np.int32)
+            else:
+                h_raw, lg_raw = jax.device_get((best_d, lg_d))
+                h_np = np.asarray(h_raw, dtype=np.int32)
+                lg_np = np.asarray(lg_raw, dtype=np.float32)
+                o_np = None
+            pass_replay_logger.on_hero_actions(
+                cohort, active_replay_prep[cohort], h_np, logits_np=lg_np
+            )
+            return h_np, o_np
+
+        def _d2h_and_resolve_p2_pass(
+            cohort: int,
+            pend: tuple[Any, Any],
+        ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+            h_np, o_np = (
+                _d2h_with_replay_logits_pass(cohort, pend)
+                if (pass_replay_logger is not None and hero_action_selector is None)
+                else _d2h_pair(pend)
+            )
+            p2_np: np.ndarray | None = None
+            if opp_type == "mortal0308" and o_np is not None:
+                p2 = eval_pool.check_mortal_pass2(cohort, o_np, p2_buckets)
+                if int(p2.get("n_pass2", 0)) > 0:
+                    p2_np = opp_adapter.launch_mortal_p2(p2, is_cpu)
+            return h_np, o_np, p2_np
+
+        initial_preps = [
+            eval_pool.prepare_cohort_initial(c, buckets, buckets) for c in range(n_cohorts)
+        ]
+        sample_ob: dict[str, Any] | None = next(
+            (p["opp_batch"] for p in initial_preps if isinstance(p.get("opp_batch"), dict)),
+            None,
+        )
+        use_2d_eps_warmup = (
+            any(isinstance(p.get("opp_batch_2d"), dict) for p in initial_preps)
+            and isinstance(opp_adapter, _OpponentAdapter)
+            and opp_adapter.eps_jit_2d is not None
+        )
+        use_flat_eps_warmup = (not use_2d_eps_warmup) and any(
+            isinstance(p.get("opp_batch_flat"), dict) for p in initial_preps
+        )
+        if (
+            (not eps_warmed)
+            and opp_type == "epsilon760"
+            and ((not is_cpu) or cfg.warmup_on_cpu)
+            and opp_adapter_override is None
+            and sample_ob is not None
+        ):
+            pack_eps_2d_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+            if use_2d_eps_warmup:
+                vmem_mod = importlib.import_module("hydra3_tpu.ext.epsilon_vmem")
+                pack_eps_2d_fn = vmem_mod.pack_eps_dict_to_2d
+            eps_warmup_buckets = tuple(
+                sorted(set(buckets) | ({64} if (buckets and max(buckets) >= 128) else set()))
+            )
+            for bi in eps_warmup_buckets:
+                for ev_m, tr_m, act_m in ((32, 48, 48), (64, 64, 48), (112, 96, 48)):
+                    w_batch: dict[str, Any] = {}
+                    for k, v in sample_ob.items():
+                        if not isinstance(v, np.ndarray):
+                            w_batch[k] = v
+                            continue
+                        shp = list(v.shape)
+                        shp[0] = int(bi)
+                        if k in ("event_cat", "event_scalar"):
+                            shp[1] = ev_m
+                        elif k == "rel_codes":
+                            shp[1] = 39 + ev_m
+                            shp[2] = 39 + ev_m
+                        elif k == "rel_attr":
+                            shp[1] = 39 + ev_m
+                            shp[2] = 9
+                        elif k in (
+                            "trans_cat",
+                            "trans_scalar",
+                            "trans_code",
+                            "trans_flags",
+                            "discard_exact",
+                        ):
+                            shp[1] = tr_m
+                        elif k in ("action_col", "action_exact", "prior"):
+                            shp[1] = act_m
+                        arr = np.zeros(tuple(shp), dtype=v.dtype)
+                        if k == "n_events":
+                            arr[:] = ev_m
+                        elif k == "n_actions":
+                            arr[:] = min(act_m, 14)
+                        elif k == "rel_attr":
+                            arr[:, 0, 2] = ev_m + 1
+                        w_batch[k] = arr
+                    w_prep: dict[str, Any] = {"n_opp": int(bi), "opp_batch": w_batch}
+                    if pack_eps_2d_fn is not None:
+                        w_prep["opp_batch_2d"] = pack_eps_2d_fn(w_batch)
+                    elif use_flat_eps_warmup:
+                        w_prep["opp_batch_flat"] = _pack_eps_dict_to_flat(w_batch)
+                    out_w = opp_adapter.put_and_launch(w_prep, False)
+                    if out_w is not None:
+                        out_w.block_until_ready()
+            eps_warmed = True
+
+        ready: list[_StagedCohort | None] = [
+            _stage_prep_pass(p, cohort_idx=ci) for ci, p in enumerate(initial_preps)
+        ]
+        cohort_done: list[bool] = [r.cohort_done if r is not None else True for r in ready]
+        if pass_replay_logger is not None:
+            for ci, p in enumerate(initial_preps):
+                pass_replay_logger.on_cohort_prepared(ci, eval_pool, None if cohort_done[ci] else p)
+
+        xprof_active = False
+        xprof_dir = str(pass_xprof_dir).strip()
+        xprof_start = max(0, int(cfg.profile_xprof_start_tick))
+        xprof_end = xprof_start + max(1, int(cfg.profile_xprof_ticks))
+
+        gc_was_enabled = gc.isenabled()
+        if gc_was_enabled:
+            gc.collect()
+            gc.disable()
+
+        t0 = time.perf_counter()
+        eval_wall_s = 0.0
+        ticks = 0
+        try:
+            if n_cohorts == 2:
+                tpu_pending: list[tuple[Any, Any] | None] = [None, None]
+                host_future: list[Future[_StagedCohort] | None] = [None, None]
+                staged_handle: list[_TwoStageHandle | None] = [None, None]
+                use_2stage = (
+                    (hero_action_selector is None)
+                    and (pass_replay_logger is None)
+                    and (opp_type in ("mortal0308", "epsilon760"))
+                    and has_async_opp_stage
+                )
+
+                with (
+                    ThreadPoolExecutor(max_workers=1) as host_exec,
+                    ThreadPoolExecutor(max_workers=1) as h2d_exec,
+                ):
+
+                    def _publish_2stage(prep: dict[str, Any], handle: _TwoStageHandle) -> None:
+                        if bool(prep.get("cohort_done", False)):
+                            handle.cohort_done = True
+                            return
+                        handle.hero_args = _stage_hero_only(prep)
+                        if int(prep.get("n_opp", 0)) > 0:
+                            handle.opp_prep = prep
+
+                    def _step_and_stage_2stage(
+                        cohort: int,
+                        hero_idx: np.ndarray | None,
+                        opp_act: np.ndarray | None,
+                        opp_p2: np.ndarray | None,
+                        handle: _TwoStageHandle,
+                    ) -> None:
+                        try:
+                            prep = _submit_step(cohort, hero_idx, opp_act, opp_p2)
+                            _publish_2stage(prep, handle)
+                            handle.ok = True
+                        finally:
+                            handle.hero_ev.set()
+
+                    def _finish_mortal_p2_and_stage_2stage(
+                        cohort: int,
+                        p1_fut: Future[None],
+                        opp_p2: np.ndarray,
+                        handle: _TwoStageHandle,
+                    ) -> None:
+                        try:
+                            p1_fut.result()
+                            assert _pool_step_mortal_p2 is not None
+                            prep = _pool_step_mortal_p2(cohort, opp_p2, buckets, buckets)
+                            _publish_2stage(prep, handle)
+                            handle.ok = True
+                        finally:
+                            handle.hero_ev.set()
+
+                    def _submit_2stage_full(
+                        cohort: int,
+                        hero_idx: np.ndarray | None,
+                        opp_act: np.ndarray | None,
+                        opp_p2: np.ndarray | None,
+                    ) -> None:
+                        if use_2stage:
+                            h = _TwoStageHandle()
+                            staged_handle[cohort] = h
+                            h.step_fut = host_exec.submit(
+                                _step_and_stage_2stage, cohort, hero_idx, opp_act, opp_p2, h
+                            )
+                        else:
+                            host_future[cohort] = host_exec.submit(
+                                _step_and_stage_pass, cohort, hero_idx, opp_act, opp_p2
+                            )
+
+                    def _submit_mortal_p2_finish(
+                        cohort: int,
+                        p1_fut: Future[None],
+                        opp_p2: np.ndarray,
+                    ) -> None:
+                        if use_2stage:
+                            h = _TwoStageHandle()
+                            staged_handle[cohort] = h
+                            h.step_fut = host_exec.submit(
+                                _finish_mortal_p2_and_stage_2stage, cohort, p1_fut, opp_p2, h
+                            )
+                        else:
+                            host_future[cohort] = host_exec.submit(
+                                _finish_mortal_p2_and_stage_pass, cohort, p1_fut, opp_p2
+                            )
+
+                    if (not cohort_done[0]) and ready[0] is not None:
+                        if hero_action_selector is not None:
+                            staged0_init = ready[0]
+                            ready[0] = None
+                            o0_d = _launch_opp_staged(staged0_init)
+                            h0_d = _launch_hero_staged_pass(staged0_init)
+                            tpu_pending[0] = (h0_d, o0_d)
+                        else:
+                            tpu_pending[0] = _launch_staged_pass(ready[0])
+                            ready[0] = None
+
+                    cur = 1
+                    while (
+                        (not (cohort_done[0] and cohort_done[1]))
+                        or (tpu_pending[0] is not None)
+                        or (tpu_pending[1] is not None)
+                        or (host_future[0] is not None)
+                        or (host_future[1] is not None)
+                        or (staged_handle[0] is not None)
+                        or (staged_handle[1] is not None)
+                    ) and ticks < eff_max_ticks:
+                        if xprof_dir and (not xprof_active) and ticks == xprof_start:
+                            Path(xprof_dir).mkdir(parents=True, exist_ok=True)
+                            jax.profiler.start_trace(xprof_dir)
+                            xprof_active = True
+
+                        other = 1 - cur
+                        pend_other = tpu_pending[other]
+
+                        if hero_action_selector is not None:
+                            fut_cur = host_future[cur]
+                            if fut_cur is not None:
+                                res_cur = fut_cur.result()
+                                host_future[cur] = None
+                                cohort_done[cur] = res_cur.cohort_done
+                                ready[cur] = None if cohort_done[cur] else res_cur
+                                if pass_replay_logger is not None:
+                                    pass_replay_logger.on_cohort_prepared(
+                                        cur,
+                                        eval_pool,
+                                        None if cohort_done[cur] else res_cur.replay_prep,
+                                    )
+
+                            staged_cur_s: _StagedCohort | None = None
+                            if (
+                                (not cohort_done[cur])
+                                and ready[cur] is not None
+                                and tpu_pending[cur] is None
+                            ):
+                                staged_cur_s = ready[cur]
+                                ready[cur] = None
+
+                            cur_o_d_s: Any = None
+                            opp_cur_launched = False
+                            if pend_other is not None:
+                                tpu_pending[other] = None
+                                if opp_type == "mortal0308":
+                                    h_np, o_np = _d2h_pair(pend_other)
+                                    p2_d_s: jax.Array | None = None
+                                    p2_np_s: np.ndarray | None = None
+                                    p1_fut_s: Future[None] | None = None
+                                    if o_np is not None:
+                                        if has_mortal_split_p2:
+                                            assert _pool_find_mortal_p2 is not None
+                                            assert _pool_encode_mortal_p2 is not None
+                                            assert _pool_step_mortal_p1 is not None
+                                            n_p2 = int(_pool_find_mortal_p2(other, o_np))
+                                            if n_p2 > 0:
+                                                p1_fut_s = host_exec.submit(
+                                                    _pool_step_mortal_p1, other, h_np, o_np
+                                                )
+                                                p2 = _pool_encode_mortal_p2(other, p2_buckets)
+                                                p2_d_s = opp_adapter.launch_mortal_p2_async(
+                                                    p2, is_cpu
+                                                )
+                                        else:
+                                            p2 = eval_pool.check_mortal_pass2(
+                                                other, o_np, p2_buckets
+                                            )
+                                            if int(p2.get("n_pass2", 0)) > 0:
+                                                if has_async_mortal_p2:
+                                                    if has_mortal_split_step:
+                                                        assert _pool_step_mortal_p1 is not None
+                                                        p1_fut_s = host_exec.submit(
+                                                            _pool_step_mortal_p1, other, h_np, o_np
+                                                        )
+                                                    p2_d_s = opp_adapter.launch_mortal_p2_async(
+                                                        p2, is_cpu
+                                                    )
+                                                else:
+                                                    p2_np_s = opp_adapter.launch_mortal_p2(
+                                                        p2, is_cpu
+                                                    )
+
+                                    if p2_d_s is None and p1_fut_s is None:
+                                        _submit_2stage_full(other, h_np, o_np, p2_np_s)
+
+                                    if staged_cur_s is not None:
+                                        cur_o_d_s = _launch_opp_staged(staged_cur_s)
+                                        opp_cur_launched = True
+
+                                    if p2_d_s is not None:
+                                        p2_np_s = np.asarray(jax.device_get(p2_d_s), dtype=np.int32)
+                                        if p1_fut_s is not None:
+                                            _submit_mortal_p2_finish(other, p1_fut_s, p2_np_s)
+                                        else:
+                                            _submit_2stage_full(other, h_np, o_np, p2_np_s)
+                                else:
+                                    h_np, o_np, p2_np_s = _d2h_and_resolve_p2_pass(
+                                        other, pend_other
+                                    )
+                                    host_future[other] = host_exec.submit(
+                                        _step_and_stage_pass, other, h_np, o_np, p2_np_s
+                                    )
+
+                            if staged_cur_s is not None:
+                                if not opp_cur_launched:
+                                    cur_o_d_s = _launch_opp_staged(staged_cur_s)
+                                cur_h_d_s = _launch_hero_staged_pass(staged_cur_s)
+                                tpu_pending[cur] = (cur_h_d_s, cur_o_d_s)
+                        elif opp_type == "mortal0308" and pend_other is not None:
+                            cur_handle = staged_handle[cur]
+                            if cur_handle is not None:
+                                staged_handle[cur] = None
+                                cur_handle.hero_ev.wait()
+                                if not cur_handle.ok:
+                                    assert cur_handle.step_fut is not None
+                                    cur_handle.step_fut.result()
+                                cohort_done[cur] = cur_handle.cohort_done
+
+                            fut_cur = host_future[cur]
+                            if fut_cur is not None:
+                                res_cur = fut_cur.result()
+                                host_future[cur] = None
+                                cohort_done[cur] = res_cur.cohort_done
+                                ready[cur] = None if cohort_done[cur] else res_cur
+                                if pass_replay_logger is not None:
+                                    pass_replay_logger.on_cohort_prepared(
+                                        cur,
+                                        eval_pool,
+                                        None if cohort_done[cur] else res_cur.replay_prep,
+                                    )
+
+                            staged_cur: _StagedCohort | None = None
+                            cur_h_d: Any = None
+                            launch_cur_from_handle = False
+                            if (not cohort_done[cur]) and tpu_pending[cur] is None:
+                                if cur_handle is not None:
+                                    launch_cur_from_handle = True
+                                    cur_h_d = (
+                                        pass_hero_jit(pass_hero_inf, *cur_handle.hero_args)
+                                        if cur_handle.hero_args is not None
+                                        else None
+                                    )
+                                    if cur_handle.opp_prep is not None:
+                                        cur_handle.opp_fut = h2d_exec.submit(
+                                            opp_adapter.stage_to_device, cur_handle.opp_prep, is_cpu
+                                        )
+                                        cur_handle.opp_prep = None
+                                elif ready[cur] is not None:
+                                    staged_cur = ready[cur]
+                                    ready[cur] = None
+                                    cur_h_d = _launch_hero_staged_pass(staged_cur)
+
+                            tpu_pending[other] = None
+                            h_np, o_np = (
+                                _d2h_with_replay_logits_pass(other, pend_other)
+                                if (pass_replay_logger is not None and hero_action_selector is None)
+                                else _d2h_pair(pend_other)
+                            )
+                            p2_d: jax.Array | None = None
+                            p2_np: np.ndarray | None = None
+                            p1_fut: Future[None] | None = None
+                            if o_np is not None:
+                                if has_mortal_split_p2:
+                                    assert _pool_find_mortal_p2 is not None
+                                    assert _pool_encode_mortal_p2 is not None
+                                    assert _pool_step_mortal_p1 is not None
+                                    n_p2 = int(_pool_find_mortal_p2(other, o_np))
+                                    if n_p2 > 0:
+                                        p1_fut = host_exec.submit(
+                                            _pool_step_mortal_p1, other, h_np, o_np
+                                        )
+                                        p2 = _pool_encode_mortal_p2(other, p2_buckets)
+                                        p2_d = opp_adapter.launch_mortal_p2_async(p2, is_cpu)
+                                else:
+                                    p2 = eval_pool.check_mortal_pass2(other, o_np, p2_buckets)
+                                    if int(p2.get("n_pass2", 0)) > 0:
+                                        if has_async_mortal_p2:
+                                            if has_mortal_split_step:
+                                                assert _pool_step_mortal_p1 is not None
+                                                p1_fut = host_exec.submit(
+                                                    _pool_step_mortal_p1, other, h_np, o_np
+                                                )
+                                            p2_d = opp_adapter.launch_mortal_p2_async(p2, is_cpu)
+                                        else:
+                                            p2_np = opp_adapter.launch_mortal_p2(p2, is_cpu)
+
+                            if p2_d is None and p1_fut is None:
+                                _submit_2stage_full(other, h_np, o_np, p2_np)
+
+                            if launch_cur_from_handle:
+                                assert cur_handle is not None
+                                cur_opp_staged = (
+                                    cur_handle.opp_fut.result()
+                                    if cur_handle.opp_fut is not None
+                                    else None
+                                )
+                                cur_o_d = (
+                                    opp_adapter.launch_staged(cur_opp_staged)
+                                    if cur_opp_staged is not None
+                                    else None
+                                )
+                                tpu_pending[cur] = (cur_h_d, cur_o_d)
+                            elif staged_cur is not None:
+                                cur_o_d = _launch_opp_staged(staged_cur)
+                                tpu_pending[cur] = (cur_h_d, cur_o_d)
+
+                            if p2_d is not None:
+                                p2_np = np.asarray(jax.device_get(p2_d), dtype=np.int32)
+                                if p1_fut is not None:
+                                    _submit_mortal_p2_finish(other, p1_fut, p2_np)
+                                else:
+                                    _submit_2stage_full(other, h_np, o_np, p2_np)
+                        elif opp_type == "epsilon760" and use_2stage and pend_other is not None:
+                            cur_handle = staged_handle[cur]
+                            if cur_handle is not None:
+                                staged_handle[cur] = None
+                                cur_handle.hero_ev.wait()
+                                if not cur_handle.ok:
+                                    assert cur_handle.step_fut is not None
+                                    cur_handle.step_fut.result()
+                                cohort_done[cur] = cur_handle.cohort_done
+
+                            fut_cur = host_future[cur]
+                            if fut_cur is not None:
+                                res_cur = fut_cur.result()
+                                host_future[cur] = None
+                                cohort_done[cur] = res_cur.cohort_done
+                                ready[cur] = None if cohort_done[cur] else res_cur
+
+                            cur_h_d_e: Any = None
+                            launch_cur_from_handle_e = False
+                            if (not cohort_done[cur]) and tpu_pending[cur] is None:
+                                if cur_handle is not None:
+                                    launch_cur_from_handle_e = True
+                                    cur_h_d_e = (
+                                        pass_hero_jit(pass_hero_inf, *cur_handle.hero_args)
+                                        if cur_handle.hero_args is not None
+                                        else None
+                                    )
+                                    if cur_handle.opp_prep is not None:
+                                        cur_handle.opp_fut = h2d_exec.submit(
+                                            opp_adapter.stage_to_device, cur_handle.opp_prep, is_cpu
+                                        )
+                                        cur_handle.opp_prep = None
+                                elif ready[cur] is not None:
+                                    staged_cur_e = ready[cur]
+                                    ready[cur] = None
+                                    tpu_pending[cur] = _launch_staged_pass(staged_cur_e)
+
+                            tpu_pending[other] = None
+                            h_np, o_np = _d2h_pair(pend_other)
+                            _submit_2stage_full(other, h_np, o_np, None)
+
+                            if launch_cur_from_handle_e:
+                                assert cur_handle is not None
+                                cur_opp_staged = (
+                                    cur_handle.opp_fut.result()
+                                    if cur_handle.opp_fut is not None
+                                    else None
+                                )
+                                cur_o_d_e = (
+                                    opp_adapter.launch_staged(cur_opp_staged)
+                                    if cur_opp_staged is not None
+                                    else None
+                                )
+                                tpu_pending[cur] = (cur_h_d_e, cur_o_d_e)
+                        else:
+                            cur_handle = staged_handle[cur]
+                            if cur_handle is not None:
+                                staged_handle[cur] = None
+                                cur_handle.hero_ev.wait()
+                                if not cur_handle.ok:
+                                    assert cur_handle.step_fut is not None
+                                    cur_handle.step_fut.result()
+                                cohort_done[cur] = cur_handle.cohort_done
+                                if cohort_done[cur]:
+                                    ready[cur] = None
+                                elif tpu_pending[cur] is None:
+                                    cur_h_d = (
+                                        pass_hero_jit(pass_hero_inf, *cur_handle.hero_args)
+                                        if cur_handle.hero_args is not None
+                                        else None
+                                    )
+                                    if cur_handle.opp_fut is not None:
+                                        cur_opp_staged = cur_handle.opp_fut.result()
+                                    elif cur_handle.opp_prep is not None:
+                                        cur_opp_staged = opp_adapter.stage_to_device(
+                                            cur_handle.opp_prep, is_cpu
+                                        )
+                                        cur_handle.opp_prep = None
+                                    else:
+                                        cur_opp_staged = None
+                                    cur_o_d = (
+                                        opp_adapter.launch_staged(cur_opp_staged)
+                                        if cur_opp_staged is not None
+                                        else None
+                                    )
+                                    tpu_pending[cur] = (cur_h_d, cur_o_d)
+                                else:
+                                    if cur_handle.opp_fut is not None:
+                                        cur_opp_staged = cur_handle.opp_fut.result()
+                                    elif cur_handle.opp_prep is not None:
+                                        cur_opp_staged = opp_adapter.stage_to_device(
+                                            cur_handle.opp_prep, is_cpu
+                                        )
+                                        cur_handle.opp_prep = None
+                                    else:
+                                        cur_opp_staged = None
+                                    ready[cur] = _StagedCohort(
+                                        cohort_done=False,
+                                        hero_args=cur_handle.hero_args,
+                                        opp_staged=cur_opp_staged,
+                                    )
+
+                            fut_cur = host_future[cur]
+                            if fut_cur is not None:
+                                res_cur = fut_cur.result()
+                                host_future[cur] = None
+                                cohort_done[cur] = res_cur.cohort_done
+                                ready[cur] = None if cohort_done[cur] else res_cur
+                                if pass_replay_logger is not None:
+                                    pass_replay_logger.on_cohort_prepared(
+                                        cur,
+                                        eval_pool,
+                                        None if cohort_done[cur] else res_cur.replay_prep,
+                                    )
+
+                            if (
+                                (not cohort_done[cur])
+                                and ready[cur] is not None
+                                and tpu_pending[cur] is None
+                            ):
+                                tpu_pending[cur] = _launch_staged_pass(ready[cur])
+                                ready[cur] = None
+
+                            if pend_other is not None:
+                                tpu_pending[other] = None
+                                h_np, o_np, p2_np = _d2h_and_resolve_p2_pass(other, pend_other)
+                                host_future[other] = host_exec.submit(
+                                    _step_and_stage_pass, other, h_np, o_np, p2_np
+                                )
+
+                        ticks += 1
+                        if xprof_active and ticks >= xprof_end:
+                            jax.profiler.stop_trace()
+                            xprof_active = False
+
+                        cur = other
+            else:
+                while (not cohort_done[0]) and ticks < eff_max_ticks:
+                    if xprof_dir and (not xprof_active) and ticks == xprof_start:
+                        Path(xprof_dir).mkdir(parents=True, exist_ok=True)
+                        jax.profiler.start_trace(xprof_dir)
+                        xprof_active = True
+                    staged0 = ready[0]
+                    assert staged0 is not None
+                    pend0 = _launch_staged_pass(staged0)
+                    h_np, o_np, p2_np = _d2h_and_resolve_p2_pass(0, pend0)
+                    nxt = _step_and_stage_pass(0, h_np, o_np, p2_np)
+                    cohort_done[0] = nxt.cohort_done
+                    ready[0] = None if cohort_done[0] else nxt
+                    if pass_replay_logger is not None:
+                        pass_replay_logger.on_cohort_prepared(
+                            0, eval_pool, None if cohort_done[0] else nxt.replay_prep
+                        )
+                    ticks += 1
+                    if xprof_active and ticks >= xprof_end:
+                        jax.profiler.stop_trace()
+                        xprof_active = False
+            eval_wall_s = time.perf_counter() - t0
+        except BaseException:
+            if (
+                pass_replay_logger is not None
+                and (not pass_replay_logger.finalized)
+                and pass_replay_logger.num_tracked > 0
+            ):
+                pass_replay_logger.finalize()
+            raise
+        finally:
+            if xprof_active:
+                jax.profiler.stop_trace()
+            if gc_was_enabled:
+                gc.enable()
+                gc.collect()
+
+        harvest = eval_pool.get_finished_quad_aivat_and_combat()
+        q1_p = np.asarray(harvest.get("quads_1v3_p", np.empty((0, 4))), dtype=np.float64)
+        q1_sc = np.asarray(harvest.get("quads_1v3_score", np.empty((0,))), dtype=np.float64)
+        q1_cv = np.asarray(
+            harvest.get("quads_1v3_cv", np.zeros((q1_p.shape[0], AIVAT_CHANNELS))),
+            dtype=np.float64,
+        )
+        q3_p = np.asarray(harvest.get("quads_3v1_p", np.empty((0, 4))), dtype=np.float64)
+        q3_sc = np.asarray(harvest.get("quads_3v1_score", np.empty((0,))), dtype=np.float64)
+        q3_cv = np.asarray(
+            harvest.get("quads_3v1_cv", np.zeros((q3_p.shape[0], AIVAT_CHANNELS))),
+            dtype=np.float64,
+        )
+        cc_1v3 = EvalCombatCounts.from_array(harvest.get("combat_1v3"))
+        cc_3v1 = EvalCombatCounts.from_array(harvest.get("combat_3v1"))
+        games_timed_out = int(harvest.get("games_timed_out", 0))
+        n_q1 = int(q1_p.shape[0])
+        n_q3 = int(q3_p.shape[0]) if cfg.bidirectional else 0
+        quad_games_completed = (n_q1 + n_q3) * 4
+        games_finished_raw = (
+            int(harvest["games_finished"]) if "games_finished" in harvest else quad_games_completed
+        )
+        incomplete_cohorts = [i for i, done in enumerate(cohort_done) if not done]
+        if (
+            incomplete_cohorts
+            or games_timed_out > 0
+            or games_finished_raw != expected_games
+            or quad_games_completed != expected_games
+        ):
+            if pass_replay_logger is not None and not pass_replay_logger.finalized:
+                pass_replay_logger.finalize(harvest=harvest)
+            raise RuntimeError(
+                f"evaluate_ext_tpu incomplete/truncated eval after {ticks}/{eff_max_ticks} ticks: "
+                f"incomplete_cohorts={incomplete_cohorts}, "
+                f"games_finished={games_finished_raw}/{expected_games}, "
+                f"quad_games_completed={quad_games_completed}/{expected_games}, "
+                f"games_timed_out={games_timed_out}"
+            )
+
+        pass_summary = build_eval_json_summary(
+            pass_cfg,
+            quads_1v3_p=q1_p,
+            quads_1v3_score=q1_sc,
+            quads_1v3_cv=q1_cv,
+            quads_3v1_p=q3_p,
+            quads_3v1_score=q3_sc,
+            quads_3v1_cv=q3_cv,
+            combat_1v3=cc_1v3,
+            combat_3v1=cc_3v1,
+            eval_wall_s=eval_wall_s,
+            games_timed_out=games_timed_out,
+            eff_batch_games=cohort_b * n_cohorts,
+            tpu_chip=tpu_info.chip_name,
+            nn_buckets=buckets,
+        )
+        if pass_replay_logger is not None:
+            pass_replay_logger.finalize(harvest=harvest, summary=pass_summary)
+        return pass_summary
 
     has_async_opp_stage = hasattr(opp_adapter, "stage_to_device") and hasattr(
         opp_adapter, "launch_staged"
@@ -2943,53 +4134,6 @@ def evaluate_ext_tpu(
             )
         return jax.device_put(hero_host, sh)
 
-    def _stage_prep(
-        prep: dict[str, Any], *, defer_opp_stage: bool = False, cohort_idx: int = 0
-    ) -> _StagedCohort:
-        if bool(prep.get("cohort_done", False)):
-            return _StagedCohort(cohort_done=True, cohort_idx=cohort_idx)
-
-        hero_args = None if hero_action_selector is not None else _stage_hero_only(prep)
-        hero_prep_raw = (
-            prep if (hero_action_selector is not None and int(prep.get("n_hero", 0)) > 0) else None
-        )
-
-        opp_staged: Any = None
-        opp_raw_prep: dict[str, Any] | None = None
-        if int(prep.get("n_opp", 0)) > 0:
-            if has_async_opp_stage and (not defer_opp_stage):
-                opp_staged = opp_adapter.stage_to_device(prep, is_cpu)
-            else:
-                opp_raw_prep = prep
-        return _StagedCohort(
-            cohort_done=False,
-            hero_args=hero_args,
-            opp_staged=opp_staged,
-            opp_raw_prep=opp_raw_prep,
-            hero_prep_raw=hero_prep_raw,
-            cohort_idx=cohort_idx,
-            replay_prep=prep if replay_logger is not None else None,
-        )
-
-    active_replay_prep: list[dict[str, Any] | None] = [None] * n_cohorts
-
-    def _launch_hero_staged(staged: _StagedCohort) -> Any:
-        if replay_logger is not None:
-            active_replay_prep[staged.cohort_idx] = staged.replay_prep
-        if hero_action_selector is not None:
-            if staged.hero_prep_raw is None:
-                return None
-            h_out = np.asarray(
-                hero_action_selector(staged.cohort_idx, staged.hero_prep_raw), dtype=np.int32
-            )
-            if replay_logger is not None:
-                s_meta = replay_search_meta_fn() if replay_search_meta_fn is not None else None
-                replay_logger.on_hero_actions(
-                    staged.cohort_idx, staged.replay_prep, h_out, search_meta=s_meta
-                )
-            return h_out
-        return hero_jit(hero_inf, *staged.hero_args) if staged.hero_args is not None else None
-
     def _launch_opp_staged(staged: _StagedCohort) -> Any:
         if has_async_opp_stage:
             if staged.opp_staged is not None:
@@ -3013,9 +4157,6 @@ def evaluate_ext_tpu(
                 return ("split", act0, n_main, act1, n_strag)
             return opp_adapter.put_and_launch(staged.opp_raw_prep, is_cpu)
         return None
-
-    def _launch_staged(staged: _StagedCohort) -> tuple[Any, Any]:
-        return _launch_hero_staged(staged), _launch_opp_staged(staged)
 
     has_async_mortal_p2 = hasattr(opp_adapter, "launch_mortal_p2_async")
     _pool_step_mortal_p1: Callable[..., None] | None = (
@@ -3070,28 +4211,7 @@ def evaluate_ext_tpu(
             del opp_p2
             return _pool_step_idx(cohort, hero_idx, opp_act, buckets, buckets)
 
-    # Keep opp H2D pre-staged in host_exec (zero PJRT Transpose contention with early
-    # 44-thread `step_mortal_phase1_nonp2` while preserving `pre_p1 = 0.00 ms`!).
     defer_mortal_opp_h2d = False
-
-    def _step_and_stage(
-        cohort: int,
-        hero_idx: np.ndarray | None,
-        opp_act: np.ndarray | None,
-        opp_p2: np.ndarray | None,
-    ) -> _StagedCohort:
-        prep = _submit_step(cohort, hero_idx, opp_act, opp_p2)
-        return _stage_prep(prep, defer_opp_stage=defer_mortal_opp_h2d, cohort_idx=cohort)
-
-    def _finish_mortal_p2_and_stage(
-        cohort: int,
-        p1_fut: Future[None],
-        opp_p2: np.ndarray,
-    ) -> _StagedCohort:
-        p1_fut.result()
-        assert _pool_step_mortal_p2 is not None
-        prep = _pool_step_mortal_p2(cohort, opp_p2, buckets, buckets)
-        return _stage_prep(prep, defer_opp_stage=defer_mortal_opp_h2d, cohort_idx=cohort)
 
     def _d2h_pair(
         pend: tuple[Any, Any],
@@ -3121,729 +4241,107 @@ def evaluate_ext_tpu(
             return None, np.asarray(jax.device_get(o_d), dtype=np.int32)
         return None, None
 
-    def _d2h_with_replay_logits(
-        cohort: int,
-        pend: tuple[Any, Any],
-    ) -> tuple[np.ndarray | None, np.ndarray | None]:
-        assert replay_logger is not None
-        h_d, o_d = pend
-        if h_d is None:
-            replay_logger.clear_pending_hero_slots(cohort)
-            return _d2h_pair((None, o_d))
-        best_d, lg_d = h_d
-        if not replay_logger.has_pending_hero_slots(cohort):
-            return _d2h_pair((best_d, o_d))
-        if isinstance(o_d, tuple) and len(o_d) == 5 and o_d[0] == "split":
-            _, act0_d, n0, act1_d, n1 = o_d
-            h_raw, lg_raw, a0_raw, a1_raw = jax.device_get((best_d, lg_d, act0_d, act1_d))
-            h_np = np.asarray(h_raw, dtype=np.int32)
-            lg_np = np.asarray(lg_raw, dtype=np.float32)
-            o_np: np.ndarray | None = np.concatenate(
-                (
-                    np.asarray(a0_raw, dtype=np.int32)[: int(n0)],
-                    np.asarray(a1_raw, dtype=np.int32)[: int(n1)],
-                ),
-                axis=0,
-            )
-        elif o_d is not None:
-            h_raw, lg_raw, o_raw = jax.device_get((best_d, lg_d, o_d))
-            h_np = np.asarray(h_raw, dtype=np.int32)
-            lg_np = np.asarray(lg_raw, dtype=np.float32)
-            o_np = np.asarray(o_raw, dtype=np.int32)
-        else:
-            h_raw, lg_raw = jax.device_get((best_d, lg_d))
-            h_np = np.asarray(h_raw, dtype=np.int32)
-            lg_np = np.asarray(lg_raw, dtype=np.float32)
-            o_np = None
-        replay_logger.on_hero_actions(cohort, active_replay_prep[cohort], h_np, logits_np=lg_np)
-        return h_np, o_np
+    first_pass_cfg = (
+        replace(eff_cfg, enable_agari_certified=first_pass_cert)
+        if bool(eff_cfg.enable_agari_certified) != first_pass_cert
+        else eff_cfg
+    )
+    hero_jit_cert: Callable[..., Any] | None = (
+        _build_hero_jit(True, with_logits=False) if dual_agari else None
+    )
 
-    def _d2h_and_resolve_p2(
-        cohort: int,
-        pend: tuple[Any, Any],
-    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
-        h_np, o_np = (
-            _d2h_with_replay_logits(cohort, pend)
-            if (replay_logger is not None and hero_action_selector is None)
-            else _d2h_pair(pend)
+    def _eval_single_ckpt(
+        cur_ckpt_path: str,
+        cur_inf: EvalInferParams,
+        cur_replay_logger: ReplayLogger | None,
+        cur_xprof_dir: str,
+    ) -> dict[str, Any]:
+        cur_base_cfg = (
+            replace(first_pass_cfg, cand_ckpt=cur_ckpt_path)
+            if cur_ckpt_path != first_pass_cfg.cand_ckpt
+            else first_pass_cfg
         )
-        p2_np: np.ndarray | None = None
-        if opp_type == "mortal0308" and o_np is not None:
-            p2 = eval_pool.check_mortal_pass2(cohort, o_np, p2_buckets)
-            if int(p2.get("n_pass2", 0)) > 0:
-                p2_np = opp_adapter.launch_mortal_p2(p2, is_cpu)
-        return h_np, o_np, p2_np
-
-    # 5. Prepare and stage initial ticks for all cohorts, then start timed ping/pong execution
-    initial_preps = [
-        eval_pool.prepare_cohort_initial(c, buckets, buckets) for c in range(n_cohorts)
-    ]
-    sample_ob: dict[str, Any] | None = next(
-        (p["opp_batch"] for p in initial_preps if isinstance(p.get("opp_batch"), dict)),
-        None,
-    )
-    use_2d_eps_warmup = (
-        any(isinstance(p.get("opp_batch_2d"), dict) for p in initial_preps)
-        and isinstance(opp_adapter, _OpponentAdapter)
-        and opp_adapter.eps_jit_2d is not None
-    )
-    use_flat_eps_warmup = (not use_2d_eps_warmup) and any(
-        isinstance(p.get("opp_batch_flat"), dict) for p in initial_preps
-    )
-    if (
-        opp_type == "epsilon760"
-        and ((not is_cpu) or cfg.warmup_on_cpu)
-        and opp_adapter_override is None
-        and sample_ob is not None
-    ):
-        pack_eps_2d_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None
-        if use_2d_eps_warmup:
-            vmem_mod = importlib.import_module("hydra3_tpu.ext.epsilon_vmem")
-            pack_eps_2d_fn = vmem_mod.pack_eps_dict_to_2d
-        eps_warmup_buckets = tuple(
-            sorted(set(buckets) | ({64} if (buckets and max(buckets) >= 128) else set()))
-        )
-        for bi in eps_warmup_buckets:
-            for ev_m, tr_m, act_m in ((32, 48, 48), (64, 64, 48), (112, 96, 48)):
-                w_batch: dict[str, Any] = {}
-                for k, v in sample_ob.items():
-                    if not isinstance(v, np.ndarray):
-                        w_batch[k] = v
-                        continue
-                    shp = list(v.shape)
-                    shp[0] = int(bi)
-                    if k in ("event_cat", "event_scalar"):
-                        shp[1] = ev_m
-                    elif k == "rel_codes":
-                        shp[1] = 39 + ev_m
-                        shp[2] = 39 + ev_m
-                    elif k == "rel_attr":
-                        shp[1] = 39 + ev_m
-                        shp[2] = 9
-                    elif k in (
-                        "trans_cat",
-                        "trans_scalar",
-                        "trans_code",
-                        "trans_flags",
-                        "discard_exact",
-                    ):
-                        shp[1] = tr_m
-                    elif k in ("action_col", "action_exact", "prior"):
-                        shp[1] = act_m
-                    arr = np.zeros(tuple(shp), dtype=v.dtype)
-                    if k == "n_events":
-                        arr[:] = ev_m
-                    elif k == "n_actions":
-                        arr[:] = min(act_m, 14)
-                    elif k == "rel_attr":
-                        arr[:, 0, 2] = ev_m + 1
-                    w_batch[k] = arr
-                w_prep: dict[str, Any] = {"n_opp": int(bi), "opp_batch": w_batch}
-                if pack_eps_2d_fn is not None:
-                    w_prep["opp_batch_2d"] = pack_eps_2d_fn(w_batch)
-                elif use_flat_eps_warmup:
-                    w_prep["opp_batch_flat"] = _pack_eps_dict_to_flat(w_batch)
-                out_w = opp_adapter.put_and_launch(w_prep, False)
-                if out_w is not None:
-                    out_w.block_until_ready()
-
-    ready: list[_StagedCohort | None] = [
-        _stage_prep(p, cohort_idx=ci) for ci, p in enumerate(initial_preps)
-    ]
-    cohort_done: list[bool] = [r.cohort_done if r is not None else True for r in ready]
-    if replay_logger is not None:
-        for ci, p in enumerate(initial_preps):
-            replay_logger.on_cohort_prepared(ci, eval_pool, None if cohort_done[ci] else p)
-
-    xprof_active = False
-    xprof_dir = str(cfg.profile_xprof_dir).strip()
-    xprof_start = max(0, int(cfg.profile_xprof_start_tick))
-    xprof_end = xprof_start + max(1, int(cfg.profile_xprof_ticks))
-
-    gc_was_enabled = gc.isenabled()
-    if gc_was_enabled:
-        gc.collect()
-        gc.disable()
-
-    t0 = time.perf_counter()
-    eval_wall_s = 0.0
-    ticks = 0
-    try:
-        if n_cohorts == 2:
-            tpu_pending: list[tuple[Any, Any] | None] = [None, None]
-            host_future: list[Future[_StagedCohort] | None] = [None, None]
-            staged_handle: list[_TwoStageHandle | None] = [None, None]
-            use_2stage = (
-                (hero_action_selector is None)
-                and (replay_logger is None)
-                and (opp_type in ("mortal0308", "epsilon760"))
-                and has_async_opp_stage
+        res = _run_eval_pass(hero_jit, cur_inf, cur_base_cfg, cur_replay_logger, cur_xprof_dir)
+        res["cand_rec_loops"] = int(hero_cfg.rec_loops)
+        res["cand_eff_depth"] = int(hero_cfg.eff_depth)
+        if dual_agari and hero_jit_cert is not None:
+            cert_cfg = replace(cur_base_cfg, enable_agari_certified=True, profile_xprof_dir="")
+            cert_summary = _run_eval_pass(hero_jit_cert, cur_inf, cert_cfg, None, "")
+            res["agari_certified_eval"] = cert_summary
+            res["agari_certified_delta_pl120"] = float(cert_summary["aivat_arena_pl120"]) - float(
+                res["aivat_arena_pl120"]
             )
+            res["agari_certified_cert_bottom_win_share"] = float(
+                cert_summary["cert_bottom_win_share"]
+            )
+        return res
 
-            with (
-                ThreadPoolExecutor(max_workers=1) as host_exec,
-                ThreadPoolExecutor(max_workers=1) as h2d_exec,
-            ):
-
-                def _publish_2stage(prep: dict[str, Any], handle: _TwoStageHandle) -> None:
-                    if bool(prep.get("cohort_done", False)):
-                        handle.cohort_done = True
-                        return
-                    handle.hero_args = _stage_hero_only(prep)
-                    # Defer `h2d_exec.submit` until AFTER `hero_ev.set()` + `Hero(cur)`
-                    # enqueue on main thread so `h2d_exec` never holds the GIL across
-                    # `hero_ev.wait()` wakeup (`-0.39 ms/tick` critical-path GIL win).
-                    if int(prep.get("n_opp", 0)) > 0:
-                        handle.opp_prep = prep
-
-                def _step_and_stage_2stage(
-                    cohort: int,
-                    hero_idx: np.ndarray | None,
-                    opp_act: np.ndarray | None,
-                    opp_p2: np.ndarray | None,
-                    handle: _TwoStageHandle,
-                ) -> None:
-                    try:
-                        prep = _submit_step(cohort, hero_idx, opp_act, opp_p2)
-                        _publish_2stage(prep, handle)
-                        handle.ok = True
-                    finally:
-                        handle.hero_ev.set()
-
-                def _finish_mortal_p2_and_stage_2stage(
-                    cohort: int,
-                    p1_fut: Future[None],
-                    opp_p2: np.ndarray,
-                    handle: _TwoStageHandle,
-                ) -> None:
-                    try:
-                        p1_fut.result()
-                        assert _pool_step_mortal_p2 is not None
-                        prep = _pool_step_mortal_p2(cohort, opp_p2, buckets, buckets)
-                        _publish_2stage(prep, handle)
-                        handle.ok = True
-                    finally:
-                        handle.hero_ev.set()
-
-                def _submit_2stage_full(
-                    cohort: int,
-                    hero_idx: np.ndarray | None,
-                    opp_act: np.ndarray | None,
-                    opp_p2: np.ndarray | None,
-                ) -> None:
-                    if use_2stage:
-                        h = _TwoStageHandle()
-                        staged_handle[cohort] = h
-                        h.step_fut = host_exec.submit(
-                            _step_and_stage_2stage, cohort, hero_idx, opp_act, opp_p2, h
-                        )
-                    else:
-                        host_future[cohort] = host_exec.submit(
-                            _step_and_stage, cohort, hero_idx, opp_act, opp_p2
-                        )
-
-                def _submit_mortal_p2_finish(
-                    cohort: int,
-                    p1_fut: Future[None],
-                    opp_p2: np.ndarray,
-                ) -> None:
-                    if use_2stage:
-                        h = _TwoStageHandle()
-                        staged_handle[cohort] = h
-                        h.step_fut = host_exec.submit(
-                            _finish_mortal_p2_and_stage_2stage, cohort, p1_fut, opp_p2, h
-                        )
-                    else:
-                        host_future[cohort] = host_exec.submit(
-                            _finish_mortal_p2_and_stage, cohort, p1_fut, opp_p2
-                        )
-
-                # Prime Cohort 0 asynchronously on TPU (already staged in HBM!)
-                if (not cohort_done[0]) and ready[0] is not None:
-                    if hero_action_selector is not None:
-                        # In synchronous-search mode, enqueue Cohort 0's async opponent forward
-                        # BEFORE blocking on Hero(0) search so Opponent(0) completes during
-                        # Hero(0) and tick 0 D2H of Cohort 0 incurs zero TPU stall.
-                        staged0_init = ready[0]
-                        ready[0] = None
-                        o0_d = _launch_opp_staged(staged0_init)
-                        h0_d = _launch_hero_staged(staged0_init)
-                        tpu_pending[0] = (h0_d, o0_d)
-                    else:
-                        tpu_pending[0] = _launch_staged(ready[0])
-                        ready[0] = None
-
-                cur = 1
-                while (
-                    (not (cohort_done[0] and cohort_done[1]))
-                    or (tpu_pending[0] is not None)
-                    or (tpu_pending[1] is not None)
-                    or (host_future[0] is not None)
-                    or (host_future[1] is not None)
-                    or (staged_handle[0] is not None)
-                    or (staged_handle[1] is not None)
-                ) and ticks < eff_max_ticks:
-                    if xprof_dir and (not xprof_active) and ticks == xprof_start:
-                        Path(xprof_dir).mkdir(parents=True, exist_ok=True)
-                        jax.profiler.start_trace(xprof_dir)
-                        xprof_active = True
-
-                    other = 1 - cur
-                    pend_other = tpu_pending[other]
-
-                    if hero_action_selector is not None:
-                        # H2 synchronous-search pipeline inversion:
-                        # `_launch_hero_staged(staged_cur)` blocks for 100-173 ms in search mode.
-                        # Drain `fut_cur` (already finished during the prior search), finish
-                        # `pend_other` D2H + Mortal Pass-2 (if any), and submit `other`'s C++ step
-                        # + obs/SP encoding + H2D staging on `host_exec` BEFORE blocking on
-                        # `Hero(cur)`, while enqueuing `cur`'s async opponent forward ahead of
-                        # `Hero(cur)` (and behind `p2_d` when Mortal Pass-2 runs).
-                        # Thread-safety: `host_exec` mutates only `cohorts_[other]` + `ExtWorkPool`,
-                        # while `hero_action_selector(cur, ...)` reads only disjoint `cohorts_[cur]`
-                        # via `get_hero_state_bytes_and_actions` (no `ExtWorkPool`) and executes
-                        # belief search on a separate `BeliefSearchPool`.
-                        fut_cur = host_future[cur]
-                        if fut_cur is not None:
-                            res_cur = fut_cur.result()
-                            host_future[cur] = None
-                            cohort_done[cur] = res_cur.cohort_done
-                            ready[cur] = None if cohort_done[cur] else res_cur
-                            if replay_logger is not None:
-                                replay_logger.on_cohort_prepared(
-                                    cur,
-                                    eval_pool,
-                                    None if cohort_done[cur] else res_cur.replay_prep,
-                                )
-
-                        staged_cur_s: _StagedCohort | None = None
-                        if (
-                            (not cohort_done[cur])
-                            and ready[cur] is not None
-                            and tpu_pending[cur] is None
-                        ):
-                            staged_cur_s = ready[cur]
-                            ready[cur] = None
-
-                        cur_o_d_s: Any = None
-                        opp_cur_launched = False
-                        if pend_other is not None:
-                            tpu_pending[other] = None
-                            if opp_type == "mortal0308":
-                                h_np, o_np = _d2h_pair(pend_other)
-                                p2_d_s: jax.Array | None = None
-                                p2_np_s: np.ndarray | None = None
-                                p1_fut_s: Future[None] | None = None
-                                if o_np is not None:
-                                    if has_mortal_split_p2:
-                                        assert _pool_find_mortal_p2 is not None
-                                        assert _pool_encode_mortal_p2 is not None
-                                        assert _pool_step_mortal_p1 is not None
-                                        n_p2 = int(_pool_find_mortal_p2(other, o_np))
-                                        if n_p2 > 0:
-                                            p1_fut_s = host_exec.submit(
-                                                _pool_step_mortal_p1, other, h_np, o_np
-                                            )
-                                            p2 = _pool_encode_mortal_p2(other, p2_buckets)
-                                            p2_d_s = opp_adapter.launch_mortal_p2_async(p2, is_cpu)
-                                    else:
-                                        p2 = eval_pool.check_mortal_pass2(other, o_np, p2_buckets)
-                                        if int(p2.get("n_pass2", 0)) > 0:
-                                            if has_async_mortal_p2:
-                                                if has_mortal_split_step:
-                                                    assert _pool_step_mortal_p1 is not None
-                                                    p1_fut_s = host_exec.submit(
-                                                        _pool_step_mortal_p1, other, h_np, o_np
-                                                    )
-                                                p2_d_s = opp_adapter.launch_mortal_p2_async(
-                                                    p2, is_cpu
-                                                )
-                                            else:
-                                                p2_np_s = opp_adapter.launch_mortal_p2(p2, is_cpu)
-
-                                if p2_d_s is None and p1_fut_s is None:
-                                    _submit_2stage_full(other, h_np, o_np, p2_np_s)
-
-                                if staged_cur_s is not None:
-                                    cur_o_d_s = _launch_opp_staged(staged_cur_s)
-                                    opp_cur_launched = True
-
-                                if p2_d_s is not None:
-                                    p2_np_s = np.asarray(jax.device_get(p2_d_s), dtype=np.int32)
-                                    if p1_fut_s is not None:
-                                        _submit_mortal_p2_finish(other, p1_fut_s, p2_np_s)
-                                    else:
-                                        _submit_2stage_full(other, h_np, o_np, p2_np_s)
-                            else:
-                                h_np, o_np, p2_np_s = _d2h_and_resolve_p2(other, pend_other)
-                                host_future[other] = host_exec.submit(
-                                    _step_and_stage, other, h_np, o_np, p2_np_s
-                                )
-
-                        if staged_cur_s is not None:
-                            if not opp_cur_launched:
-                                cur_o_d_s = _launch_opp_staged(staged_cur_s)
-                            cur_h_d_s = _launch_hero_staged(staged_cur_s)
-                            tpu_pending[cur] = (cur_h_d_s, cur_o_d_s)
-                    elif opp_type == "mortal0308" and pend_other is not None:
-                        # SOL-P10 Zero-Bubble Mortal Pipeline (2-stage Hero-first H2D + Split P2):
-                        # 1. Wait ONLY `hero_ev` on `cur` (~0.45ms earlier than full opp H2D) and
-                        #    enqueue `Hero(cur)` immediately while `h2d_exec` finishes `Mortal_P1`
-                        #    H2D on `cur` behind `Hero(cur)` with free host cores.
-                        # 2. D2H `other` + 20us `find_mortal_pass2_lanes`: if `n_p2 > 0`, launch
-                        #    `step_mortal_phase1_nonp2` on `host_exec` IMMEDIATELY (~0.35ms earlier)
-                        #    while running DRF `encode_mortal_pass2_batch` + `launch_mortal_p2_async`
-                        #    on the main thread concurrently.
-                        # 3. Await `cur`'s `opp_fut` (already done on `h2d_exec`) -> launch
-                        #    `Mortal_P1(cur)` directly behind `Mortal_P2(other)` on TPU.
-                        # 4. Await `p2_d` -> queue zero-copy `step_mortal_phase2_finish` on
-                        #    `host_exec` right behind `p1_fut`.
-                        cur_handle = staged_handle[cur]
-                        if cur_handle is not None:
-                            staged_handle[cur] = None
-                            cur_handle.hero_ev.wait()
-                            if not cur_handle.ok:
-                                assert cur_handle.step_fut is not None
-                                cur_handle.step_fut.result()
-                            cohort_done[cur] = cur_handle.cohort_done
-
-                        fut_cur = host_future[cur]
-                        if fut_cur is not None:
-                            res_cur = fut_cur.result()
-                            host_future[cur] = None
-                            cohort_done[cur] = res_cur.cohort_done
-                            ready[cur] = None if cohort_done[cur] else res_cur
-                            if replay_logger is not None:
-                                replay_logger.on_cohort_prepared(
-                                    cur,
-                                    eval_pool,
-                                    None if cohort_done[cur] else res_cur.replay_prep,
-                                )
-
-                        staged_cur: _StagedCohort | None = None
-                        cur_h_d: Any = None
-                        launch_cur_from_handle = False
-                        if (not cohort_done[cur]) and tpu_pending[cur] is None:
-                            if cur_handle is not None:
-                                launch_cur_from_handle = True
-                                cur_h_d = (
-                                    hero_jit(hero_inf, *cur_handle.hero_args)
-                                    if cur_handle.hero_args is not None
-                                    else None
-                                )
-                                if cur_handle.opp_prep is not None:
-                                    cur_handle.opp_fut = h2d_exec.submit(
-                                        opp_adapter.stage_to_device, cur_handle.opp_prep, is_cpu
-                                    )
-                                    cur_handle.opp_prep = None
-                            elif ready[cur] is not None:
-                                staged_cur = ready[cur]
-                                ready[cur] = None
-                                cur_h_d = _launch_hero_staged(staged_cur)
-
-                        tpu_pending[other] = None
-                        h_np, o_np = (
-                            _d2h_with_replay_logits(other, pend_other)
-                            if (replay_logger is not None and hero_action_selector is None)
-                            else _d2h_pair(pend_other)
-                        )
-                        p2_d: jax.Array | None = None
-                        p2_np: np.ndarray | None = None
-                        p1_fut: Future[None] | None = None
-                        if o_np is not None:
-                            if has_mortal_split_p2:
-                                assert _pool_find_mortal_p2 is not None
-                                assert _pool_encode_mortal_p2 is not None
-                                assert _pool_step_mortal_p1 is not None
-                                n_p2 = int(_pool_find_mortal_p2(other, o_np))
-                                if n_p2 > 0:
-                                    p1_fut = host_exec.submit(
-                                        _pool_step_mortal_p1, other, h_np, o_np
-                                    )
-                                    p2 = _pool_encode_mortal_p2(other, p2_buckets)
-                                    p2_d = opp_adapter.launch_mortal_p2_async(p2, is_cpu)
-                            else:
-                                p2 = eval_pool.check_mortal_pass2(other, o_np, p2_buckets)
-                                if int(p2.get("n_pass2", 0)) > 0:
-                                    if has_async_mortal_p2:
-                                        if has_mortal_split_step:
-                                            assert _pool_step_mortal_p1 is not None
-                                            p1_fut = host_exec.submit(
-                                                _pool_step_mortal_p1, other, h_np, o_np
-                                            )
-                                        p2_d = opp_adapter.launch_mortal_p2_async(p2, is_cpu)
-                                    else:
-                                        p2_np = opp_adapter.launch_mortal_p2(p2, is_cpu)
-
-                        if p2_d is None and p1_fut is None:
-                            _submit_2stage_full(other, h_np, o_np, p2_np)
-
-                        if launch_cur_from_handle:
-                            assert cur_handle is not None
-                            cur_opp_staged = (
-                                cur_handle.opp_fut.result()
-                                if cur_handle.opp_fut is not None
-                                else None
-                            )
-                            cur_o_d = (
-                                opp_adapter.launch_staged(cur_opp_staged)
-                                if cur_opp_staged is not None
-                                else None
-                            )
-                            tpu_pending[cur] = (cur_h_d, cur_o_d)
-                        elif staged_cur is not None:
-                            cur_o_d = _launch_opp_staged(staged_cur)
-                            tpu_pending[cur] = (cur_h_d, cur_o_d)
-
-                        if p2_d is not None:
-                            p2_np = np.asarray(jax.device_get(p2_d), dtype=np.int32)
-                            if p1_fut is not None:
-                                _submit_mortal_p2_finish(other, p1_fut, p2_np)
-                            else:
-                                _submit_2stage_full(other, h_np, o_np, p2_np)
-                    elif opp_type == "epsilon760" and use_2stage and pend_other is not None:
-                        # 2-stage Hero-first H2D overlap for Epsilon-Prism v760:
-                        # 1. Wait ONLY `hero_ev` on `cur` so `Hero(cur)` launches on TPU
-                        #    immediately while `h2d_exec` stages `Epsilon(cur)` host buffers
-                        #    (`cohorts_[cur]`) asynchronously behind `Hero(cur)`.
-                        # 2. Concurrently D2H `other` and launch `other`'s C++ step+encode
-                        #    (`cohorts_[other]`, strictly memory-disjoint from `cohorts_[cur]`)
-                        #    on `host_exec`.
-                        # 3. Await `cur`'s `opp_fut` (completing all reads of `cohorts_[cur]`)
-                        #    and launch `Epsilon(cur)` right behind `Hero(cur)` on TPU.
-                        cur_handle = staged_handle[cur]
-                        if cur_handle is not None:
-                            staged_handle[cur] = None
-                            cur_handle.hero_ev.wait()
-                            if not cur_handle.ok:
-                                assert cur_handle.step_fut is not None
-                                cur_handle.step_fut.result()
-                            cohort_done[cur] = cur_handle.cohort_done
-
-                        fut_cur = host_future[cur]
-                        if fut_cur is not None:
-                            res_cur = fut_cur.result()
-                            host_future[cur] = None
-                            cohort_done[cur] = res_cur.cohort_done
-                            ready[cur] = None if cohort_done[cur] else res_cur
-
-                        cur_h_d_e: Any = None
-                        launch_cur_from_handle_e = False
-                        if (not cohort_done[cur]) and tpu_pending[cur] is None:
-                            if cur_handle is not None:
-                                launch_cur_from_handle_e = True
-                                cur_h_d_e = (
-                                    hero_jit(hero_inf, *cur_handle.hero_args)
-                                    if cur_handle.hero_args is not None
-                                    else None
-                                )
-                                if cur_handle.opp_prep is not None:
-                                    cur_handle.opp_fut = h2d_exec.submit(
-                                        opp_adapter.stage_to_device, cur_handle.opp_prep, is_cpu
-                                    )
-                                    cur_handle.opp_prep = None
-                            elif ready[cur] is not None:
-                                staged_cur_e = ready[cur]
-                                ready[cur] = None
-                                tpu_pending[cur] = _launch_staged(staged_cur_e)
-
-                        tpu_pending[other] = None
-                        h_np, o_np = _d2h_pair(pend_other)
-                        _submit_2stage_full(other, h_np, o_np, None)
-
-                        if launch_cur_from_handle_e:
-                            assert cur_handle is not None
-                            cur_opp_staged = (
-                                cur_handle.opp_fut.result()
-                                if cur_handle.opp_fut is not None
-                                else None
-                            )
-                            cur_o_d_e = (
-                                opp_adapter.launch_staged(cur_opp_staged)
-                                if cur_opp_staged is not None
-                                else None
-                            )
-                            tpu_pending[cur] = (cur_h_d_e, cur_o_d_e)
-                    else:
-                        # Retrieve `cur` pre-staged TPU inputs prepared in background thread
-                        cur_handle = staged_handle[cur]
-                        if cur_handle is not None:
-                            staged_handle[cur] = None
-                            cur_handle.hero_ev.wait()
-                            if not cur_handle.ok:
-                                assert cur_handle.step_fut is not None
-                                cur_handle.step_fut.result()
-                            cohort_done[cur] = cur_handle.cohort_done
-                            if cohort_done[cur]:
-                                ready[cur] = None
-                            elif tpu_pending[cur] is None:
-                                cur_h_d = (
-                                    hero_jit(hero_inf, *cur_handle.hero_args)
-                                    if cur_handle.hero_args is not None
-                                    else None
-                                )
-                                if cur_handle.opp_fut is not None:
-                                    cur_opp_staged = cur_handle.opp_fut.result()
-                                elif cur_handle.opp_prep is not None:
-                                    cur_opp_staged = opp_adapter.stage_to_device(
-                                        cur_handle.opp_prep, is_cpu
-                                    )
-                                    cur_handle.opp_prep = None
-                                else:
-                                    cur_opp_staged = None
-                                cur_o_d = (
-                                    opp_adapter.launch_staged(cur_opp_staged)
-                                    if cur_opp_staged is not None
-                                    else None
-                                )
-                                tpu_pending[cur] = (cur_h_d, cur_o_d)
-                            else:
-                                if cur_handle.opp_fut is not None:
-                                    cur_opp_staged = cur_handle.opp_fut.result()
-                                elif cur_handle.opp_prep is not None:
-                                    cur_opp_staged = opp_adapter.stage_to_device(
-                                        cur_handle.opp_prep, is_cpu
-                                    )
-                                    cur_handle.opp_prep = None
-                                else:
-                                    cur_opp_staged = None
-                                ready[cur] = _StagedCohort(
-                                    cohort_done=False,
-                                    hero_args=cur_handle.hero_args,
-                                    opp_staged=cur_opp_staged,
-                                )
-
-                        fut_cur = host_future[cur]
-                        if fut_cur is not None:
-                            res_cur = fut_cur.result()
-                            host_future[cur] = None
-                            cohort_done[cur] = res_cur.cohort_done
-                            ready[cur] = None if cohort_done[cur] else res_cur
-                            if replay_logger is not None:
-                                replay_logger.on_cohort_prepared(
-                                    cur,
-                                    eval_pool,
-                                    None if cohort_done[cur] else res_cur.replay_prep,
-                                )
-
-                        # Launch `cur` asynchronously on TPU FIRST (0 H2D wait, inputs in HBM!)
-                        if (
-                            (not cohort_done[cur])
-                            and ready[cur] is not None
-                            and tpu_pending[cur] is None
-                        ):
-                            tpu_pending[cur] = _launch_staged(ready[cur])
-                            ready[cur] = None
-
-                        # While TPU executes `cur`, D2H `other` and launch overlapped C++ + H2D!
-                        if pend_other is not None:
-                            tpu_pending[other] = None
-                            h_np, o_np, p2_np = _d2h_and_resolve_p2(other, pend_other)
-                            host_future[other] = host_exec.submit(
-                                _step_and_stage, other, h_np, o_np, p2_np
-                            )
-
-                    ticks += 1
-                    if xprof_active and ticks >= xprof_end:
-                        jax.profiler.stop_trace()
-                        xprof_active = False
-
-                    cur = other
-        else:
-            while (not cohort_done[0]) and ticks < eff_max_ticks:
-                if xprof_dir and (not xprof_active) and ticks == xprof_start:
-                    Path(xprof_dir).mkdir(parents=True, exist_ok=True)
-                    jax.profiler.start_trace(xprof_dir)
-                    xprof_active = True
-                staged0 = ready[0]
-                assert staged0 is not None
-                pend0 = _launch_staged(staged0)
-                h_np, o_np, p2_np = _d2h_and_resolve_p2(0, pend0)
-                nxt = _step_and_stage(0, h_np, o_np, p2_np)
-                cohort_done[0] = nxt.cohort_done
-                ready[0] = None if cohort_done[0] else nxt
-                if replay_logger is not None:
-                    replay_logger.on_cohort_prepared(
-                        0, eval_pool, None if cohort_done[0] else nxt.replay_prep
+    if multi_ckpts and hero_params_override is None:
+        multi_results: list[dict[str, Any]] = []
+        for idx, ckpt_p in enumerate(multi_ckpts):
+            if idx == 0:
+                cur_inf = hero_inf
+            else:
+                ckpt_i_raw_cfg = _resolve_v72_cfg_from_ckpt(
+                    ckpt_p,
+                    cfg.cand_arch,
+                    wire_version=cfg.cand_wire_version,
+                )
+                ckpt_i_cfg = _apply_rec_loops_override(ckpt_i_raw_cfg, cfg.cand_rec_loops)
+                if ckpt_i_cfg != hero_cfg:
+                    raise ValueError(
+                        f"--cand-ckpts entry {ckpt_p!r} resolved config {ckpt_i_cfg!r} != "
+                        f"first checkpoint config {hero_cfg!r}; all --cand-ckpts must share one arch."
                     )
-                ticks += 1
-                if xprof_active and ticks >= xprof_end:
-                    jax.profiler.stop_trace()
-                    xprof_active = False
-        eval_wall_s = time.perf_counter() - t0
-    except BaseException:
-        if (
-            replay_logger is not None
-            and (not replay_logger.finalized)
-            and replay_logger.num_tracked > 0
-        ):
-            replay_logger.finalize()
-        raise
-    finally:
-        if xprof_active:
-            jax.profiler.stop_trace()
-        if gc_was_enabled:
-            gc.enable()
-            gc.collect()
-
-    # 6. Harvest completed quad outcomes, 20-ch AIVAT CVs, and 1v3/3v1 combat telemetry
-    harvest = eval_pool.get_finished_quad_aivat_and_combat()
-    q1_p = np.asarray(harvest.get("quads_1v3_p", np.empty((0, 4))), dtype=np.float64)
-    q1_sc = np.asarray(harvest.get("quads_1v3_score", np.empty((0,))), dtype=np.float64)
-    q1_cv = np.asarray(
-        harvest.get("quads_1v3_cv", np.zeros((q1_p.shape[0], AIVAT_CHANNELS))),
-        dtype=np.float64,
-    )
-    q3_p = np.asarray(harvest.get("quads_3v1_p", np.empty((0, 4))), dtype=np.float64)
-    q3_sc = np.asarray(harvest.get("quads_3v1_score", np.empty((0,))), dtype=np.float64)
-    q3_cv = np.asarray(
-        harvest.get("quads_3v1_cv", np.zeros((q3_p.shape[0], AIVAT_CHANNELS))),
-        dtype=np.float64,
-    )
-    cc_1v3 = EvalCombatCounts.from_array(harvest.get("combat_1v3"))
-    cc_3v1 = EvalCombatCounts.from_array(harvest.get("combat_3v1"))
-    games_timed_out = int(harvest.get("games_timed_out", 0))
-    n_q1 = int(q1_p.shape[0])
-    n_q3 = int(q3_p.shape[0]) if cfg.bidirectional else 0
-    quad_games_completed = (n_q1 + n_q3) * 4
-    games_finished_raw = (
-        int(harvest["games_finished"]) if "games_finished" in harvest else quad_games_completed
-    )
-    incomplete_cohorts = [i for i, done in enumerate(cohort_done) if not done]
-    if (
-        incomplete_cohorts
-        or games_timed_out > 0
-        or games_finished_raw != expected_games
-        or quad_games_completed != expected_games
-    ):
-        if replay_logger is not None and not replay_logger.finalized:
-            replay_logger.finalize(harvest=harvest)
-        raise RuntimeError(
-            f"evaluate_ext_tpu incomplete/truncated eval after {ticks}/{eff_max_ticks} ticks: "
-            f"incomplete_cohorts={incomplete_cohorts}, "
-            f"games_finished={games_finished_raw}/{expected_games}, "
-            f"quad_games_completed={quad_games_completed}/{expected_games}, "
-            f"games_timed_out={games_timed_out}"
+                _, cur_inf = _load_v72_infer_params(
+                    ckpt_p,
+                    cfg.cand_arch,
+                    hero_rkops,
+                    dev,
+                    wire_version=cfg.cand_wire_version,
+                    cfg_override=ckpt_i_raw_cfg,
+                    cand_rec_loops=cfg.cand_rec_loops,
+                    pack_weights_jit=pack_hero_weights_jit,
+                    pack_infer_jit=pack_hero_infer_jit,
+                )
+            res_i = _eval_single_ckpt(
+                ckpt_p,
+                cur_inf,
+                replay_logger if idx == 0 else None,
+                str(cfg.profile_xprof_dir) if idx == 0 else "",
+            )
+            multi_results.append(res_i)
+        summary = dict(multi_results[0])
+        summary["multi_ckpt_results"] = multi_results
+    else:
+        summary = _eval_single_ckpt(
+            first_ckpt,
+            hero_inf,
+            replay_logger,
+            str(cfg.profile_xprof_dir),
         )
 
-    summary = build_eval_json_summary(
-        eff_cfg,
-        quads_1v3_p=q1_p,
-        quads_1v3_score=q1_sc,
-        quads_1v3_cv=q1_cv,
-        quads_3v1_p=q3_p,
-        quads_3v1_score=q3_sc,
-        quads_3v1_cv=q3_cv,
-        combat_1v3=cc_1v3,
-        combat_3v1=cc_3v1,
-        eval_wall_s=eval_wall_s,
-        games_timed_out=games_timed_out,
-        eff_batch_games=cohort_b * n_cohorts,
-        tpu_chip=tpu_info.chip_name,
-        nn_buckets=buckets,
-    )
-    if replay_logger is not None:
-        replay_logger.finalize(harvest=harvest, summary=summary)
+    if want_ktest_diag and hero_ckpt_cfg.rec_core_len > 0 and hero_params_raw_for_diag is not None:
+        diag_payload = _run_ktest_diagnostics(
+            hero_params_raw=hero_params_raw_for_diag,
+            hero_ckpt_cfg=hero_ckpt_cfg,
+            hero_rkops=hero_rkops,
+            hero_jit=hero_jit,
+            hero_inf=hero_inf,
+            opp_adapter=opp_adapter,
+            opp_type=opp_type,
+            eval_pool=eval_pool,
+            buckets=buckets,
+            p2_buckets=p2_buckets,
+            device=dev,
+            is_cpu=is_cpu,
+            diag_out_path=str(cfg.ktest_diag_json).strip(),
+            eff_cand_wv=eff_cand_wv,
+            eff_opp_wv=eff_opp_wv,
+        )
+        summary["ktest_diag_json"] = str(cfg.ktest_diag_json).strip()
+        summary["ktest_diag"] = diag_payload
+
     if cfg.json_out:
         atomic_write_json(cfg.json_out, summary)
     return summary

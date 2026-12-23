@@ -43,6 +43,7 @@ import jax.numpy as jnp
 import numpy as np
 import train_tpu_v72  # type: ignore[import-not-found]
 from hydra3_tpu.config import (
+    MULTI_UTILITY_PROFILES,
     PRIV_EXTRA_COLS,
     PUBLIC_WIRE_WIDTH,
     SEQ_LEN,
@@ -52,6 +53,7 @@ from hydra3_tpu.config import (
     V72RlConfig,
     payoff_vector,
 )
+from hydra3_tpu.model import reprice_q4_rel_from_rank4, reprice_q_rank4_st
 from hydra3_tpu.rl_loss import (
     actor_minibatch_loss,
     compute_vr2_trace_and_gram,
@@ -862,6 +864,94 @@ def test_vr2_end_to_end_3gen_smoke_and_zero_recompiles() -> None:
         trainer.close()
 
 
+def test_reprice_q_rank4_and_q4_rel_multi_utility_parity() -> None:
+    """Verify per-sample 2D/3D `reprice_q_rank4_st` and per-relative-seat `reprice_q4_rel_from_rank4`."""
+    rng = np.random.default_rng(202612)
+    B, K_act = 8, 6
+    profs = np.asarray(list(MULTI_UTILITY_PROFILES.values()), dtype=np.float32)  # [4, 4]
+    u4_b4 = profs[np.arange(B) % len(profs)]  # [B, 4]
+    q_b4 = rng.normal(0.0, 1.5, size=(B, 4)).astype(np.float32)
+    # Force sample 0 saturated at top vertex and sample 1 saturated at bottom vertex to test per-sample clamp
+    q_b4[0] = np.array([20.0, -20.0, -20.0, -20.0], dtype=np.float32)
+    q_b4[1] = np.array([-20.0, -20.0, -20.0, 20.0], dtype=np.float32)
+    dq_b = np.array([-1.0, 1.0, 0.5, -0.5, 0.3, -0.7, 0.2, -0.4], dtype=np.float32)
+
+    q_b4_j = jnp.asarray(q_b4)
+    u4_b4_j = jnp.asarray(u4_b4)
+    dq_b_j = jnp.asarray(dq_b)
+
+    out_2d = reprice_q_rank4_st(q_b4_j, u4_b4_j, eta=0.25)
+    g_2d = jax.grad(lambda q: jnp.sum(reprice_q_rank4_st(q, u4_b4_j, eta=0.25) * dq_b_j))(q_b4_j)
+    for i in range(B):
+        u_i = u4_b4_j[i]
+        dq_i = dq_b_j[i]
+        ref_v = reprice_q_rank4_st(q_b4_j[i], u_i, eta=0.25)
+        ref_g = jax.grad(lambda q, _u=u_i, _d=dq_i: reprice_q_rank4_st(q, _u, eta=0.25) * _d)(
+            q_b4_j[i]
+        )
+        np.testing.assert_allclose(np.asarray(out_2d[i]), np.asarray(ref_v), rtol=0.0, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(g_2d[i]), np.asarray(ref_g), rtol=0.0, atol=1e-6)
+
+    # 3D [B, K_act, 4] repriced with [B, 4] broadcast
+    q_bk4 = jnp.asarray(rng.normal(0.0, 1.2, size=(B, K_act, 4)).astype(np.float32))
+    dq_bk = jnp.asarray(rng.normal(0.0, 1.0, size=(B, K_act)).astype(np.float32))
+    out_3d = reprice_q_rank4_st(q_bk4, u4_b4_j, eta=0.25)
+    g_3d = jax.grad(lambda q: jnp.sum(reprice_q_rank4_st(q, u4_b4_j, eta=0.25) * dq_bk))(q_bk4)
+    for i in range(B):
+        u_i = u4_b4_j[i]
+        dq_k_i = dq_bk[i]
+        ref_v3 = reprice_q_rank4_st(q_bk4[i], u_i, eta=0.25)
+        ref_g3 = jax.grad(
+            lambda q, _u=u_i, _d=dq_k_i: jnp.sum(reprice_q_rank4_st(q, _u, eta=0.25) * _d)
+        )(q_bk4[i])
+        np.testing.assert_allclose(np.asarray(out_3d[i]), np.asarray(ref_v3), rtol=0.0, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(g_3d[i]), np.asarray(ref_g3), rtol=0.0, atol=1e-6)
+
+    # reprice_q4_rel_from_rank4 with per-relative-seat u4 [B, 4_rel, 4_rank] on both [B, 4] and [B, K_act, 4]
+    u4_rel4 = jnp.asarray(
+        np.stack([profs[(np.arange(B) + r) % len(profs)] for r in range(4)], axis=1)
+    )  # [B, 4_rel, 4_rank]
+    q_opp_b34 = jnp.asarray(rng.normal(0.0, 1.0, size=(B, 3, 4)).astype(np.float32))
+    q4_b = reprice_q4_rel_from_rank4(q_b4_j, q_opp_b34, u4_rel4)
+    q4_b_flat = reprice_q4_rel_from_rank4(q_b4_j, q_opp_b34.reshape(B, 12), u4_rel4)
+    np.testing.assert_allclose(np.asarray(q4_b), np.asarray(q4_b_flat), rtol=0.0, atol=1e-6)
+    p0 = jax.nn.softmax(q_b4_j, axis=-1)
+    p_opp = jax.nn.softmax(q_opp_b34, axis=-1)
+    np.testing.assert_allclose(
+        np.asarray(q4_b[:, 0]),
+        np.asarray(jnp.sum(p0 * u4_rel4[:, 0, :], axis=-1)),
+        rtol=0.0,
+        atol=1e-6,
+    )
+    for r in range(1, 4):
+        np.testing.assert_allclose(
+            np.asarray(q4_b[:, r]),
+            np.asarray(jnp.sum(p_opp[:, r - 1, :] * u4_rel4[:, r, :], axis=-1)),
+            rtol=0.0,
+            atol=1e-6,
+        )
+
+    q_opp_bk34 = jnp.asarray(rng.normal(0.0, 1.0, size=(B, K_act, 3, 4)).astype(np.float32))
+    vmask = jnp.asarray(np.arange(K_act)[None, :] < (np.arange(B) % K_act + 1)[:, None])
+    q4_bk = reprice_q4_rel_from_rank4(q_bk4, q_opp_bk34, u4_rel4, valid_mask=vmask)
+    for i in range(B):
+        for k in range(K_act):
+            if bool(vmask[i, k]):
+                ref_r0 = jnp.sum(jax.nn.softmax(q_bk4[i, k]) * u4_rel4[i, 0])
+                np.testing.assert_allclose(
+                    float(q4_bk[i, k, 0]), float(ref_r0), rtol=0.0, atol=1e-6
+                )
+                for r in range(1, 4):
+                    ref_rr = jnp.sum(jax.nn.softmax(q_opp_bk34[i, k, r - 1]) * u4_rel4[i, r])
+                    np.testing.assert_allclose(
+                        float(q4_bk[i, k, r]), float(ref_rr), rtol=0.0, atol=1e-6
+                    )
+            else:
+                np.testing.assert_allclose(
+                    np.asarray(q4_bk[i, k]), np.zeros((4,), dtype=np.float32), rtol=0.0, atol=0.0
+                )
+
+
 if __name__ == "__main__":
     import time
 
@@ -873,9 +963,10 @@ if __name__ == "__main__":
         test_pool_compat_old_and_new_so,
         test_vr2_disabled_zero_overhead_invariants,
         test_vr2_end_to_end_3gen_smoke_and_zero_recompiles,
+        test_reprice_q_rank4_and_q4_rel_multi_utility_parity,
     ):
         _ts = time.perf_counter()
         _fn()
         print(f"[PASS] {_fn.__name__} ({time.perf_counter() - _ts:.2f}s)", flush=True)
     _mode = "NATIVE _mahcu_tpu_ext" if _try_load_native_mext() is not None else "SYNTHETIC fallback"
-    print(f"ALL 6 VR-2 TPU TESTS PASSED ({_mode}) in {time.perf_counter() - _t0:.2f}s!", flush=True)
+    print(f"ALL 7 VR-2 TPU TESTS PASSED ({_mode}) in {time.perf_counter() - _t0:.2f}s!", flush=True)

@@ -121,6 +121,43 @@
         "MAHCU_THIN_LTO": "OFF",
         "MAHCU_NATIVE": "ON"
       }
+    },
+    {
+      "name": "gh200",
+      "displayName": "Hydra3 Grace Hopper GH200 sm_90a + Neoverse V2 (DeltaAI Release)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/hydra3-gh200",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "HYDRA3_CUDA_ARCHS": "90a",
+        "HYDRA3_WERROR": "ON",
+        "MAHCU_ENABLE_CUDA": "ON",
+        "MAHCU_BUILD_PYTHON": "OFF",
+        "MAHCU_WERROR": "ON",
+        "MAHCU_THIN_LTO": "OFF",
+        "MAHCU_NATIVE": "ON"
+      }
+    },
+    {
+      "name": "gh200-san-memcheck",
+      "displayName": "Hydra3 GH200 sm_90a cuCatch -fdevice-sanitize=memcheck (DeltaAI)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/hydra3-gh200-san-memcheck",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "HYDRA3_CUDA_ARCHS": "90a",
+        "HYDRA3_WERROR": "ON",
+        "HYDRA3_CUDA_LINEINFO": "ON",
+        "MAHCU_CUDA_LINEINFO": "OFF",
+        "HYDRA3_DEVICE_SANITIZE_MEMCHECK": "ON",
+        "MAHCU_ENABLE_CUDA": "ON",
+        "MAHCU_BUILD_PYTHON": "OFF",
+        "MAHCU_WERROR": "ON",
+        "MAHCU_THIN_LTO": "OFF",
+        "MAHCU_NATIVE": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -155,6 +192,14 @@
     {
       "name": "san-memcheck",
       "configurePreset": "san-memcheck"
+    },
+    {
+      "name": "gh200",
+      "configurePreset": "gh200"
+    },
+    {
+      "name": "gh200-san-memcheck",
+      "configurePreset": "gh200-san-memcheck"
     }
   ],
   "testPresets": [

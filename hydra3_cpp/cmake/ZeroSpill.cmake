@@ -145,6 +145,11 @@ add_test(NAME hydra3_v72_wire_zero_spill
         v72_wire_extend_public_kernel
         v72_tenpai_dama_yaku_kernel
         v72_wire_extend_priv_kernel
+        v73_sanitize_s3_kernel
+        v73_tok_ext_public_kernel
+        v73_tok_ext_priv_kernel
+        v73_cand_feat_kernel
+        v73_reading_targets_kernel
 )
 set_tests_properties(hydra3_v72_wire_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 
@@ -173,6 +178,8 @@ add_test(NAME hydra3_v72_blocks_zero_spill
         v72_swiglu_bwd_kernel
         v72_swiglu_fwd_vec8_kernel
         v72_swiglu_bwd_vec8_kernel
+        v72_swiglu_fwd_f512_kernel
+        v72_swiglu_bwd_f512_kernel
         v72_stem_fuse_add_kernel
         v72_stem_fuse_add_vec8_kernel
         v72_distill_kl_loss_bwd_kernel
@@ -243,6 +250,7 @@ add_test(NAME hydra3_v72_model_zero_spill
         v72_dist_q_finalize_scales_kernel
         v72_dist_q_rank4_loss_bwd_kernel
         v72_dist_q_rank4_opp_ce_bwd_kernel
+        v72_hlgauss_soft_blend_loss_bwd_kernel
         v72_add_f32_inplace_kernel
         v72_reduce_loop_emb_bwd_kernel
         v72_scatter_store_slices_kernel
@@ -272,6 +280,7 @@ add_test(NAME hydra3_v72_rl_zero_spill
         v72_compute_v_exp_kernel
         v72_gae_expected_sarsa_kernel
         v72_gae_4seat_semimdp_kernel
+        v72_opp_cv_unit_trace_kernel
         v72_extract_boot_rank4_probs_kernel
         v72_scatter_chosen_q_targets_kernel
         v72_rl_compact_desc_kernel
@@ -315,6 +324,13 @@ add_test(NAME hydra3_v72_rl_zero_spill
         v72_rl_stage_critic_ev_kernel
         v72_rl_cat_entropy_kernel
         v72_rl_event_gru_norm_kernel
+        v72_extract_q_rank4_probs_bf16_kernel
+        v72_q_pub_rank4_distill_bwd_kernel
+        v72_extract_priv_vh_probs_bf16_kernel
+        v72_blend_actor_vh_rank4_kernel
+        v72_smooth_gpa_eq12_kernel
+        v72_recover_gpa_primal_x_kernel
+        v72_cap_l2_norm_f32_kernel
 )
 set_tests_properties(hydra3_v72_rl_zero_spill PROPERTIES LABELS "cpu;spill;v72")
 
@@ -328,6 +344,7 @@ add_test(NAME hydra3_v72_eval_zero_spill
     COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v72_eval>
         v72_eval_compact_active_lanes_kernel
         v72_eval_count_desc_kernel
+        v72_eval_apply_agari_cert_0ply_kernel
         v72_eval_scan_offsets_kernel
         v72_eval_compact_desc_kernel
         v72_eval_gather_hydra_tok_kernel
@@ -865,6 +882,8 @@ if(HYDRA3_CUTLASS_SM90A_AVAILABLE)
     list(APPEND _v72_gh200_sm90a_spill_pats
         sm_90a:V72Gh200SwiGluFwdOp
         sm_90a:V72Gh200SwiGluDgateOp
+        sm_90a:v72_gh200_gateup_swiglu_fwd_w256_f512_infer_kernel
+        sm_90a:v72_gh200_gateup_swiglu_fwd_w256_f512_train_kernel
     )
 endif()
 
@@ -873,13 +892,18 @@ add_test(NAME hydra3_v72_gh200_zero_spill
         v72_attn_g1_fused_qk_graph_fwd_gh200_kernel
         v72_attn_g1_fused_qk_graph_bwd_gh200_kernel
         v72_block_attnres_rmsnorm_fwd_gh200_w384_kernel
+        v72_block_attnres_rmsnorm_fwd_gh200_w256_kernel
         v72_block_attnres_rmsnorm_fwd_gh200_kernel
         v72_block_attnres_rmsnorm_bwd_gh200_w384_kernel
+        v72_block_attnres_rmsnorm_bwd_gh200_w256_kernel
         v72_block_attnres_bwd_bf16_gh200_w384_kernel
+        v72_block_attnres_bwd_bf16_gh200_w256_kernel
         v72_block_attnres_bwd_bf16_gh200_kernel
         v72_rmsnorm_bwd_gh200_w384_kernel
+        v72_rmsnorm_bwd_gh200_w256_kernel
         v72_rmsnorm_bwd_gh200_kernel
         v72_stem_fuse_rmsnorm_fwd_gh200_w384_kernel
+        v72_stem_fuse_rmsnorm_fwd_gh200_w256_kernel
         v72_f32_to_bf16_gh200_kernel
         v72_gh200_l2_scrub_kernel
         v72_event_conv_fwd_gh200_kernel
@@ -889,13 +913,32 @@ add_test(NAME hydra3_v72_gh200_zero_spill
         v72_event_bias_reduce_bwd_gh200_kernel
         v72_event_conv_bwd_gh200_kernel
         v72_pma4_pool_fwd_gh200_w384_kernel
+        v72_pma4_pool_fwd_gh200_w256_kernel
         v72_pma4_pool_fwd_gh200_kernel
         v72_pma4_pool_bwd_gh200_w384_kernel
         v72_pma4_pool_bwd_gh200_kernel
         v72_edit_scorer_fwd_gh200_w384_kernel
+        v72_edit_scorer_fwd_gh200_w256_kernel
         v72_edit_scorer_bwd_gh200_kernel
         v72_silu_bias_bwd_gh200_w384_kernel
+        v72_silu_bias_bwd_gh200_w256_kernel
         v72_silu_bias_bwd_gh200_kernel
         ${_v72_gh200_sm90a_spill_pats}
 )
 set_tests_properties(hydra3_v72_gh200_zero_spill PROPERTIES LABELS "cpu;spill;v72;gh200")
+
+add_test(NAME hydra3_v74_deferred_ops_zero_spill
+    COMMAND ${HYDRA3_PYTHON3} ${CMAKE_SOURCE_DIR}/scripts/check_zero_spill.py ${_hydra3_spill_flags} $<TARGET_FILE:hydra3_gtest_v74_deferred_ops>
+        v74_vr3_opp_cv_4cat_kernel
+        v74_draw_cv37_trace_kernel
+        v74_draw_cv37_loss_bwd_kernel
+        v74_d3_capture_s34_kernel
+        v74_d3_reset_finished_lanes_kernel
+        v74_multi_util_payoffs_kernel
+        v74_style_shaping_step_kernel
+        v74_style_shaping_trace_kernel
+        aivat_v28_accumulate_extra8_kernel
+        aivat_v28_eval_vgrp_kernel
+        mahcu_extract_draw_cv37_kernel
+)
+set_tests_properties(hydra3_v74_deferred_ops_zero_spill PROPERTIES LABELS "cpu;spill;v72;v74")

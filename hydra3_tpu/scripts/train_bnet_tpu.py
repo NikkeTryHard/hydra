@@ -37,6 +37,8 @@ from hydra3_tpu.bnet_tpu import (
     save_bnet_v73_safetensors,
 )
 from hydra3_tpu.config import (
+    WIRE_VERSION_V72,
+    WIRE_VERSION_V73,
     V72ModelConfig,
     detect_tpu_kernel_config,
     infer_model_cfg_from_ckpt,
@@ -447,7 +449,6 @@ def _make_actor_packer(actor_cfg: V72ModelConfig, kernel_ops: dict[str, Any]) ->
         mega is not None
         and hasattr(mega, "pack_weights")
         and supports_vertical_vmem_backbone(actor_cfg)
-        and actor_cfg.rec_loops == 1
         and actor_cfg.enable_graph_bias
     )
     if not can_pack:
@@ -485,24 +486,69 @@ def _place_train_state(
     )
 
 
+def _as_bf16_opt(arr: jax.Array | None) -> jax.Array | None:
+    if arr is None:
+        return None
+    return (
+        lax.bitcast_convert_type(arr, jnp.bfloat16)
+        if arr.dtype == jnp.uint16
+        else arr.astype(jnp.bfloat16)
+    )
+
+
+def _make_tpu_pool(
+    mext: Any,
+    tables_dir: str,
+    *,
+    batch_per_cohort: int,
+    num_cohorts: int,
+    num_threads: int,
+    seed: int,
+    wire_version: int = WIRE_VERSION_V72,
+) -> Any:
+    if int(wire_version) >= WIRE_VERSION_V73:
+        return mext.MahCuTpuPool(
+            str(tables_dir),
+            batch_per_cohort=int(batch_per_cohort),
+            num_cohorts=int(num_cohorts),
+            num_threads=int(num_threads),
+            seed=int(seed),
+            rank=0,
+            tc_mult=16,
+            wire_version=int(wire_version),
+        )
+    return mext.MahCuTpuPool(
+        str(tables_dir),
+        int(batch_per_cohort),
+        int(num_cohorts),
+        int(num_threads),
+        int(seed),
+        0,
+        16,
+    )
+
+
 def _build_stage_tuples(
     views: list[dict[str, Any]],
+    *,
+    is_v73: bool = False,
 ) -> tuple[list[tuple[np.ndarray, ...]], list[np.ndarray]]:
     """Pre-slice fixed-address cohort NumPy views once so ticks stage with 1 `device_put`."""
     stage_tuples: list[tuple[np.ndarray, ...]] = []
     aid_bk_views: list[np.ndarray] = []
     for v in views:
-        stage_tuples.append(
-            (
-                v["tok_pub_u16"],
-                v["events_u32"],
-                v["event_lens"],
-                v["desc_bk"],
-                v["legal_counts"],
-                v["b1_cd1_u8"],
-                v["b2_wait_u64"].view(np.uint32).reshape(-1, 3, 2),
-            )
+        base_t: tuple[np.ndarray, ...] = (
+            v["tok_pub_u16"],
+            v["events_u32"],
+            v["event_lens"],
+            v["desc_bk"],
+            v["legal_counts"],
+            v["b1_cd1_u8"],
+            v["b2_wait_u64"].view(np.uint32).reshape(-1, 3, 2),
         )
+        if is_v73:
+            base_t = (*base_t, v["tok_ext_u16"], v["cand_feat_u16"])
+        stage_tuples.append(base_t)
         aid_bk_views.append(v["cand_action_id_bk"])
     return stage_tuples, aid_bk_views
 
@@ -627,6 +673,90 @@ def _concat_ticks(xs: tuple[jax.Array, ...]) -> jax.Array:
     return xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=0)
 
 
+def _sample_rollout_action_with_ood(
+    action_logits: jax.Array,
+    legal_counts: jax.Array,
+    rng_key: jax.Array,
+    *,
+    ood_eps: float,
+    rollout_temp: float,
+    apply_ood: bool,
+) -> tuple[jax.Array, jax.Array]:
+    if apply_ood and ood_eps > 0.0:
+        next_key, k_act, k_eps, k_uni = jax.random.split(rng_key, 4)
+        ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
+            k_act, action_logits, None, legal_counts, temperature=rollout_temp
+        )
+        lc = jnp.maximum(legal_counts.astype(jnp.int32), 1)
+        ch_rand = jnp.floor(
+            jax.random.uniform(k_uni, shape=lc.shape, dtype=jnp.float32) * lc.astype(jnp.float32)
+        ).astype(jnp.int32)
+        ch_rand = jnp.minimum(ch_rand, lc - 1)
+        do_ood = jax.random.bernoulli(k_eps, p=float(ood_eps), shape=lc.shape)
+        return jnp.where(do_ood, ch_rand, ch_pol), next_key
+    next_key, k_act = jax.random.split(rng_key, 2)
+    ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
+        k_act, action_logits, None, legal_counts, temperature=rollout_temp
+    )
+    return ch_pol, next_key
+
+
+def _make_beh_rollout_fn(
+    beh_cfg: V72ModelConfig,
+    beh_ops: dict[str, Any],
+    *,
+    ood_eps: float,
+    rollout_temp: float,
+) -> Any:
+    """Compile a behavior-policy rollout tick JIT specialized to a league opponent's `V72ModelConfig`."""
+    beh_is_v73 = int(beh_cfg.wire_version) >= WIRE_VERSION_V73
+    beh_max_ev = int(beh_cfg.max_events)
+
+    @functools.partial(jax.jit, static_argnames=("apply_ood",))
+    def rollout_beh_tick_fn(
+        behavior_actor_params: ParamsDict,
+        tok_u16: jax.Array,
+        ev_u32: jax.Array,
+        ev_len: jax.Array,
+        desc_bk: jax.Array,
+        legal_counts: jax.Array,
+        rng_key: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
+        cand_feat_u16: jax.Array | None = None,
+        *,
+        apply_ood: bool = False,
+    ) -> tuple[jax.Array, jax.Array]:
+        tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
+        ev_use = ev_u32[:, :beh_max_ev]
+        el_use = jnp.minimum(ev_len, jnp.int32(beh_max_ev))
+        out_beh = forward_model(
+            behavior_actor_params,
+            beh_cfg,
+            tok_bf,
+            tokens_ext_bf16=(_as_bf16_opt(tok_ext_u16) if beh_is_v73 else None),
+            events_u32=ev_use,
+            event_lens=el_use,
+            desc_bk=desc_bk,
+            cand_feat_bf16=(_as_bf16_opt(cand_feat_u16) if beh_is_v73 else None),
+            legal_counts=legal_counts,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=beh_ops,
+        )
+        assert out_beh.action_logits is not None
+        return _sample_rollout_action_with_ood(
+            out_beh.action_logits,
+            legal_counts,
+            rng_key,
+            ood_eps=ood_eps,
+            rollout_temp=rollout_temp,
+            apply_ood=apply_ood,
+        )
+
+    return rollout_beh_tick_fn
+
+
 def _make_rollout_and_eval_fns(
     actor_cfg: V72ModelConfig,
     bnet_cfg: BNetV73Config,
@@ -645,6 +775,8 @@ def _make_rollout_and_eval_fns(
 ) -> tuple[Any, Any, Any, Any, Any]:
     """Compile JIT functions for Actor rollout, fused mega-batch B-Net training, and Gate-2 eval."""
     donate_kw: dict[str, Any] = {"donate_argnums": (0,)} if donate_state else {}
+    actor_is_v73 = int(actor_cfg.wire_version) >= WIRE_VERSION_V73
+    actor_max_ev = int(actor_cfg.max_events)
 
     def _sample_rollout_action(
         action_logits: jax.Array,
@@ -653,24 +785,14 @@ def _make_rollout_and_eval_fns(
         *,
         apply_ood: bool,
     ) -> tuple[jax.Array, jax.Array]:
-        if apply_ood and ood_eps > 0.0:
-            next_key, k_act, k_eps, k_uni = jax.random.split(rng_key, 4)
-            ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
-                k_act, action_logits, None, legal_counts, temperature=rollout_temp
-            )
-            lc = jnp.maximum(legal_counts.astype(jnp.int32), 1)
-            ch_rand = jnp.floor(
-                jax.random.uniform(k_uni, shape=lc.shape, dtype=jnp.float32)
-                * lc.astype(jnp.float32)
-            ).astype(jnp.int32)
-            ch_rand = jnp.minimum(ch_rand, lc - 1)
-            do_ood = jax.random.bernoulli(k_eps, p=float(ood_eps), shape=lc.shape)
-            return jnp.where(do_ood, ch_rand, ch_pol), next_key
-        next_key, k_act = jax.random.split(rng_key, 2)
-        ch_pol, _, _, _ = sample_gumbel_actions_dense_bk(
-            k_act, action_logits, None, legal_counts, temperature=rollout_temp
+        return _sample_rollout_action_with_ood(
+            action_logits,
+            legal_counts,
+            rng_key,
+            ood_eps=ood_eps,
+            rollout_temp=rollout_temp,
+            apply_ood=apply_ood,
         )
-        return ch_pol, next_key
 
     def _run_bnet_train_core(
         state: BNetV73TrainState,
@@ -725,18 +847,24 @@ def _make_rollout_and_eval_fns(
         desc_bk: jax.Array,
         legal_counts: jax.Array,
         rng_key: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
+        cand_feat_u16: jax.Array | None = None,
         *,
         apply_ood: bool = False,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
         tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
         b_sz = tok_bf.shape[0]
+        ev_use = ev_u32[:, :actor_max_ev]
+        el_use = jnp.minimum(ev_len, jnp.int32(actor_max_ev))
         out_tgt = forward_model(
             target_actor_params,
             actor_cfg,
             tok_bf,
-            events_u32=ev_u32,
-            event_lens=ev_len,
+            tokens_ext_bf16=(_as_bf16_opt(tok_ext_u16) if actor_is_v73 else None),
+            events_u32=ev_use,
+            event_lens=el_use,
             desc_bk=desc_bk,
+            cand_feat_bf16=(_as_bf16_opt(cand_feat_u16) if actor_is_v73 else None),
             legal_counts=legal_counts,
             return_dense_bk=True,
             skip_value_head=True,
@@ -750,36 +878,9 @@ def _make_rollout_and_eval_fns(
         )
         return enc_out, out_tgt.b2_wait_logits, chosen_local, next_key
 
-    @functools.partial(jax.jit, static_argnames=("apply_ood",))
-    def rollout_beh_tick_fn(
-        behavior_actor_params: ParamsDict,
-        tok_u16: jax.Array,
-        ev_u32: jax.Array,
-        ev_len: jax.Array,
-        desc_bk: jax.Array,
-        legal_counts: jax.Array,
-        rng_key: jax.Array,
-        *,
-        apply_ood: bool = False,
-    ) -> tuple[jax.Array, jax.Array]:
-        tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
-        out_beh = forward_model(
-            behavior_actor_params,
-            actor_cfg,
-            tok_bf,
-            events_u32=ev_u32,
-            event_lens=ev_len,
-            desc_bk=desc_bk,
-            legal_counts=legal_counts,
-            return_dense_bk=True,
-            skip_value_head=True,
-            skip_belief_heads=True,
-            kernel_ops=kernel_ops,
-        )
-        assert out_beh.action_logits is not None
-        return _sample_rollout_action(
-            out_beh.action_logits, legal_counts, rng_key, apply_ood=apply_ood
-        )
+    rollout_beh_tick_fn = _make_beh_rollout_fn(
+        actor_cfg, kernel_ops, ood_eps=ood_eps, rollout_temp=rollout_temp
+    )
 
     @functools.partial(jax.jit, **donate_kw)
     def train_step_same_jit(
@@ -811,18 +912,25 @@ def _make_rollout_and_eval_fns(
         b1s: tuple[jax.Array, ...],
         b2ws: tuple[jax.Array, ...],
         rng_key: jax.Array,
+        tok_exts: tuple[jax.Array, ...] | None = None,
     ) -> tuple[BNetV73TrainState, dict[str, jax.Array], jax.Array]:
         tok_u16 = _concat_ticks(toks)
-        ev_u32 = _concat_ticks(evs)
-        ev_len = _concat_ticks(ev_lens)
+        ev_u32 = _concat_ticks(evs)[:, :actor_max_ev]
+        ev_len = jnp.minimum(_concat_ticks(ev_lens), jnp.int32(actor_max_ev))
         b1_u8 = _concat_ticks(b1s)
         b2_wait_u32 = _concat_ticks(b2ws)
+        tok_ext_bf = (
+            _as_bf16_opt(_concat_ticks(tok_exts))
+            if (tok_exts is not None and actor_is_v73)
+            else None
+        )
         tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
         # Run target Actor ONCE at full mega-batch B=eff_batch, skipping EditScorer completely.
         out_tgt = forward_model(
             target_actor_params,
             actor_cfg,
             tok_bf,
+            tokens_ext_bf16=tok_ext_bf,
             events_u32=ev_u32,
             event_lens=ev_len,
             desc_bk=None,
@@ -966,6 +1074,7 @@ def _collect_rollout_ticks(
     encs: list[jax.Array] = []
     b2s: list[jax.Array] = []
     toks: list[jax.Array] = []
+    tok_exts: list[jax.Array] = []
     evs: list[jax.Array] = []
     ev_lens: list[jax.Array] = []
     b1s: list[jax.Array] = []
@@ -985,20 +1094,37 @@ def _collect_rollout_ticks(
             fut.result()
             pending_cpp[c] = None
 
-        tok_u16, ev_u32, ev_len, desc_bk, lc, b1_u8, b2_u32 = _put_stage_tuple(
-            stage_tuples[c], sharding, is_cpu=is_cpu
-        )
+        staged = _put_stage_tuple(stage_tuples[c], sharding, is_cpu=is_cpu)
+        if len(staged) == 9:
+            tok_u16, ev_u32, ev_len, desc_bk, lc, b1_u8, b2_u32, tok_ext_u16, cf_u16 = staged
+        else:
+            tok_u16, ev_u32, ev_len, desc_bk, lc, b1_u8, b2_u32 = staged
+            tok_ext_u16, cf_u16 = None, None
         if same_actor:
-            enc, b2w_l, ch_local, rng_key = step_fn(
-                actor_params,
-                tok_u16,
-                ev_u32,
-                ev_len,
-                desc_bk,
-                lc,
-                rng_key,
-                apply_ood=apply_ood,
-            )
+            if tok_ext_u16 is not None:
+                enc, b2w_l, ch_local, rng_key = step_fn(
+                    actor_params,
+                    tok_u16,
+                    ev_u32,
+                    ev_len,
+                    desc_bk,
+                    lc,
+                    rng_key,
+                    tok_ext_u16,
+                    cf_u16,
+                    apply_ood=apply_ood,
+                )
+            else:
+                enc, b2w_l, ch_local, rng_key = step_fn(
+                    actor_params,
+                    tok_u16,
+                    ev_u32,
+                    ev_len,
+                    desc_bk,
+                    lc,
+                    rng_key,
+                    apply_ood=apply_ood,
+                )
             _prefetch_d2h(ch_local)
             if collect_outputs:
                 encs.append(enc)
@@ -1007,16 +1133,30 @@ def _collect_rollout_ticks(
                 b1s.append(b1_u8)
                 b2ws.append(b2_u32)
         else:
-            ch_local, rng_key = step_fn(
-                actor_params,
-                tok_u16,
-                ev_u32,
-                ev_len,
-                desc_bk,
-                lc,
-                rng_key,
-                apply_ood=apply_ood,
-            )
+            if tok_ext_u16 is not None:
+                ch_local, rng_key = step_fn(
+                    actor_params,
+                    tok_u16,
+                    ev_u32,
+                    ev_len,
+                    desc_bk,
+                    lc,
+                    rng_key,
+                    tok_ext_u16,
+                    cf_u16,
+                    apply_ood=apply_ood,
+                )
+            else:
+                ch_local, rng_key = step_fn(
+                    actor_params,
+                    tok_u16,
+                    ev_u32,
+                    ev_len,
+                    desc_bk,
+                    lc,
+                    rng_key,
+                    apply_ood=apply_ood,
+                )
             _prefetch_d2h(ch_local)
             if collect_outputs:
                 toks.append(tok_u16)
@@ -1024,6 +1164,8 @@ def _collect_rollout_ticks(
                 ev_lens.append(ev_len)
                 b1s.append(b1_u8)
                 b2ws.append(b2_u32)
+                if tok_ext_u16 is not None:
+                    tok_exts.append(tok_ext_u16)
 
         # While TPU executes cohort `c`, resolve the previous tick's finished D2H + launch C++ step.
         if pending_ch is not None:
@@ -1037,6 +1179,13 @@ def _collect_rollout_ticks(
     if same_actor:
         return (
             (tuple(encs), tuple(b2s), tuple(toks), tuple(b1s), tuple(b2ws)),
+            rng_key,
+            cohort_cursor,
+            pending_ch,
+        )
+    if tok_exts:
+        return (
+            (tuple(toks), tuple(evs), tuple(ev_lens), tuple(b1s), tuple(b2ws), tuple(tok_exts)),
             rng_key,
             cohort_cursor,
             pending_ch,
@@ -1126,12 +1275,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     metrics_path = out_dir / "metrics.jsonl"
 
     actor_cfg = resolve_model_cfg_from_ckpt(args.actor_ckpt, args.actor_arch, is_priv_qcritic=False)
-    if actor_cfg.is_v73_wire:
-        raise ValueError(
-            "train_bnet_tpu.py currently uses a wire_version=6 host pool and does not feed v7.3 "
-            "tok_ext/cand_feat/96-event streams; pass a wire_version=6 actor checkpoint or extend "
-            "the B-Net pool to wire_version=7 first."
-        )
+    wire_version = int(actor_cfg.wire_version)
     bnet_cfg = BNetV73Config(
         enc_dim=actor_cfg.width,
         d_model=int(args.d_model),
@@ -1151,7 +1295,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     _, kernel_ops = make_kernel_ops(
         tpu_cfg.backend, directed_graph_bias=actor_cfg.directed_graph_bias
     )
+    kernel_ops_by_dir: dict[bool, dict[str, Any]] = {
+        bool(actor_cfg.directed_graph_bias): kernel_ops
+    }
     pack_actor_fn = _make_actor_packer(actor_cfg, kernel_ops)
+    packer_by_cfg: dict[V72ModelConfig, Any | None] = {actor_cfg: pack_actor_fn}
 
     target_actor = _pack_actor_on_device(
         load_safetensors_params(args.actor_ckpt, actor_cfg, strict=True),
@@ -1159,18 +1307,32 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         sharding,
     )
 
-    league_actors: list[ParamsDict] = [target_actor]
+    league_entries: list[tuple[ParamsDict, V72ModelConfig]] = [(target_actor, actor_cfg)]
     if args.league_ckpts.strip():
         for raw_p in args.league_ckpts.split(","):
             p = raw_p.strip()
             if p:
-                league_actors.append(
-                    _pack_actor_on_device(
-                        load_safetensors_params(p, actor_cfg, strict=True),
-                        pack_actor_fn,
-                        sharding,
+                o_cfg = resolve_model_cfg_from_ckpt(p, "auto", is_priv_qcritic=False)
+                o_dir = bool(o_cfg.directed_graph_bias)
+                if o_dir not in kernel_ops_by_dir:
+                    _, kernel_ops_by_dir[o_dir] = make_kernel_ops(
+                        tpu_cfg.backend, directed_graph_bias=o_dir
+                    )
+                if o_cfg not in packer_by_cfg:
+                    packer_by_cfg[o_cfg] = _make_actor_packer(o_cfg, kernel_ops_by_dir[o_dir])
+                league_entries.append(
+                    (
+                        _pack_actor_on_device(
+                            load_safetensors_params(p, o_cfg, strict=True),
+                            packer_by_cfg[o_cfg],
+                            sharding,
+                        ),
+                        o_cfg,
                     )
                 )
+    pool_wire_v = max(wire_version, *(int(c.wire_version) for _, c in league_entries))
+    is_v73_train_pool = pool_wire_v >= WIRE_VERSION_V73
+    is_v73_val_pool = wire_version >= WIRE_VERSION_V73
 
     state = init_bnet_v73_train_state(bnet_cfg, seed=int(args.seed))
     if args.resume_ckpt.strip():
@@ -1198,19 +1360,31 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
     mext = _import_mahcu_tpu_ext()
     num_cohorts = max(1, int(args.num_cohorts))
-    train_pool = mext.MahCuTpuPool(
-        args.tables_dir, cohort_batch, num_cohorts, int(args.num_threads), int(args.seed), 0, 16
+    train_pool = _make_tpu_pool(
+        mext,
+        args.tables_dir,
+        batch_per_cohort=cohort_batch,
+        num_cohorts=num_cohorts,
+        num_threads=int(args.num_threads),
+        seed=int(args.seed),
+        wire_version=pool_wire_v,
     )
-    val_pool = mext.MahCuTpuPool(
-        args.tables_dir, cohort_batch, 1, int(args.num_threads), int(args.val_seed), 0, 16
+    val_pool = _make_tpu_pool(
+        mext,
+        args.tables_dir,
+        batch_per_cohort=cohort_batch,
+        num_cohorts=1,
+        num_threads=int(args.num_threads),
+        seed=int(args.val_seed),
+        wire_version=wire_version,
     )
     for c in range(num_cohorts):
         train_pool.reset_cohort(c, True, True)
     val_pool.reset_cohort(0, True, True)
     train_views = [train_pool.views(c) for c in range(num_cohorts)]
     val_views = [val_pool.views(0)]
-    train_stage_tuples, train_aid_views = _build_stage_tuples(train_views)
-    val_stage_tuples, val_aid_views = _build_stage_tuples(val_views)
+    train_stage_tuples, train_aid_views = _build_stage_tuples(train_views, is_v73=is_v73_train_pool)
+    val_stage_tuples, val_aid_views = _build_stage_tuples(val_views, is_v73=is_v73_val_pool)
     ar_cohort = np.arange(cohort_batch, dtype=np.int32)
 
     (
@@ -1234,6 +1408,15 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         ema_decay=float(args.ema_decay),
         donate_state=not is_cpu,
     )
+    beh_fn_by_cfg: dict[V72ModelConfig, Any] = {actor_cfg: rollout_beh_tick_fn}
+    for _, o_cfg in league_entries:
+        if o_cfg not in beh_fn_by_cfg:
+            beh_fn_by_cfg[o_cfg] = _make_beh_rollout_fn(
+                o_cfg,
+                kernel_ops_by_dir[bool(o_cfg.directed_graph_bias)],
+                ood_eps=float(args.ood_eps),
+                rollout_temp=float(args.rollout_temp),
+            )
 
     preempt = {"requested": False}
 
@@ -1255,12 +1438,13 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     pending_aux: PendingAux | None = None
     val_ticks = max(1, (int(args.val_states) + cohort_batch - 1) // cohort_batch)
     use_ood = bool(float(args.ood_eps) > 0.0)
-    steady_warmup_step = 2 if len(league_actors) > 1 else 1
+    steady_warmup_step = 2 if len(league_entries) > 1 else 1
 
     print(
-        f"[bnet_v73] params={count_params(state.params):,} eff_batch={eff_batch} "
+        f"[bnet_v73] params={count_params(state.params):,} wire_v={wire_version} "
+        f"pool_wire_v={pool_wire_v} eff_batch={eff_batch} "
         f"ticks_per_step={ticks_per_step} total_steps={total_steps} "
-        f"league={len(league_actors)} ood_eps={args.ood_eps:.2f}",
+        f"league={len(league_entries)} ood_eps={args.ood_eps:.2f}",
         flush=True,
     )
 
@@ -1375,7 +1559,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 if xprof_dir and step == 10 and not xprof_active:
                     jax.profiler.start_trace(xprof_dir)
                     xprof_active = True
-                beh_actor = league_actors[(step - 1) % len(league_actors)]
+                beh_actor, beh_cfg = league_entries[(step - 1) % len(league_entries)]
                 # Single-pass Actor encode+act when behavior == target; fused B=eff_batch target
                 # encode inside train_step_league_jit (skipping EditScorer) on league steps.
                 same_actor = beh_actor is target_actor
@@ -1385,7 +1569,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     train_aid_views,
                     num_cohorts=num_cohorts,
                     ticks_per_step=ticks_per_step,
-                    step_fn=rollout_same_tick_fn if same_actor else rollout_beh_tick_fn,
+                    step_fn=rollout_same_tick_fn if same_actor else beh_fn_by_cfg[beh_cfg],
                     actor_params=target_actor if same_actor else beh_actor,
                     same_actor=same_actor,
                     executor=pool_exec,
@@ -1414,6 +1598,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         ticks[3],
                         ticks[4],
                         rng_key,
+                        tok_exts=(ticks[5] if len(ticks) > 5 else None),
                     )
                 del ticks
 
@@ -1473,6 +1658,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                                     out_dir / "bnet_v73_best.safetensors",
                                     state.ema_params,
                                     bnet_cfg,
+                                    wire_version=wire_version,
                                     raw_riichi_tenpai_rate=last_gate2["raw_riichi_tenpai_rate"],
                                     b2_wait_ece=last_gate2["b2_wait_ece"],
                                     opp_shanten_emd=last_gate2["opp_shanten_emd"],
@@ -1530,6 +1716,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         out_dir / "bnet_v73_latest.safetensors",
                         state.ema_params,
                         bnet_cfg,
+                        wire_version=wire_version,
                         raw_riichi_tenpai_rate=last_gate2.get("raw_riichi_tenpai_rate"),
                         b2_wait_ece=last_gate2.get("b2_wait_ece"),
                         opp_shanten_emd=last_gate2.get("opp_shanten_emd"),
@@ -1541,6 +1728,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                             out_dir / f"bnet_v73_step{step}.safetensors",
                             state.ema_params,
                             bnet_cfg,
+                            wire_version=wire_version,
                             raw_riichi_tenpai_rate=last_gate2.get("raw_riichi_tenpai_rate"),
                             b2_wait_ece=last_gate2.get("b2_wait_ece"),
                             opp_shanten_emd=last_gate2.get("opp_shanten_emd"),

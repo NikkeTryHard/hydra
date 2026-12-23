@@ -26,13 +26,17 @@ struct V72CriticReplayRing {
     int cap_ticks = 0;
     U32 cap_cands = 0U;
     bool has_eg = false;
+    int wire_version = 6;
+    int max_events = kV72MaxEvents;
     int write_wave = 0;
     int filled_waves = 0;
 
     std::uint16_t* tok_priv = nullptr;  // [cap_ticks, B, 39, 144]
-    U32* events_u32 = nullptr;  // [cap_ticks, B, 72] (if has_eg)
+    std::uint16_t* tok_ext = nullptr;  // [cap_ticks, B, 39, 16] (if wire_version >= 7)
+    U32* events_u32 = nullptr;  // [cap_ticks, B, max_events] (if has_eg)
     std::int32_t* event_lens = nullptr;  // [cap_ticks, B] (if has_eg)
     std::int8_t* desc_compact = nullptr;  // [cap_ticks, cap_cands, 16]
+    std::uint16_t* cand_feat = nullptr;  // [cap_ticks, cap_cands, 16] (if wire_version >= 7)
     U32* offsets = nullptr;  // [cap_ticks, B]
     std::uint8_t* lc = nullptr;  // [cap_ticks, B]
     std::uint8_t* chosen_idx = nullptr;  // [cap_ticks, B]
@@ -50,7 +54,15 @@ struct V72CriticReplayRing {
         }
     }
 
-    void allocate(int waves, int horizon, int games, U32 cands, bool enable_eg) {
+    void allocate(
+        int waves,
+        int horizon,
+        int games,
+        U32 cands,
+        bool enable_eg,
+        int wire_ver = 6,
+        int max_ev = 0
+    ) {
         release();
         if (waves <= 0 || horizon <= 0 || games <= 0) {
             return;
@@ -61,6 +73,8 @@ struct V72CriticReplayRing {
         cap_ticks = waves * horizon;
         cap_cands = cands;
         has_eg = enable_eg;
+        wire_version = (wire_ver >= 7) ? wire_ver : 6;
+        max_events = (max_ev > 0) ? max_ev : ((wire_version >= 7) ? kV73MaxEvents : kV72MaxEvents);
         write_wave = 0;
         filled_waves = 0;
         tc_slot.assign(static_cast<Sz>(cap_ticks), 0);
@@ -69,15 +83,22 @@ struct V72CriticReplayRing {
         const Sz ct = static_cast<Sz>(cap_ticks);
         const Sz b = static_cast<Sz>(B);
         const Sz cc = static_cast<Sz>(cap_cands);
+        const Sz ev_s = static_cast<Sz>(max_events);
         auto mal = [](auto*& p, Sz n, const char* tag) {
             ck_rr(cudaMalloc(&p, n * sizeof(*p)), tag);
         };
         mal(tok_priv, ct * b * static_cast<Sz>(kV72PrivWireFloats), "rr tok_priv");
+        if (wire_version >= 7) {
+            mal(tok_ext, ct * b * static_cast<Sz>(kV72SeqLen * kV73TokExtCols), "rr tok_ext");
+        }
         if (has_eg) {
-            mal(events_u32, ct * b * 72U, "rr ev_u32");
+            mal(events_u32, ct * b * ev_s, "rr ev_u32");
             mal(event_lens, ct * b, "rr ev_lens");
         }
         mal(desc_compact, ct * cc * 16U, "rr desc");
+        if (wire_version >= 7) {
+            mal(cand_feat, ct * cc * static_cast<Sz>(kV73CandFeatCols), "rr cand_feat");
+        }
         mal(offsets, ct * b, "rr offs");
         mal(lc, ct * b, "rr lc");
         mal(chosen_idx, ct * b, "rr ch");
@@ -95,9 +116,11 @@ struct V72CriticReplayRing {
             }
         };
         fr(tok_priv);
+        fr(tok_ext);
         fr(events_u32);
         fr(event_lens);
         fr(desc_compact);
+        fr(cand_feat);
         fr(offsets);
         fr(lc);
         fr(chosen_idx);
@@ -107,6 +130,8 @@ struct V72CriticReplayRing {
         fr(hlgauss_mask);
         cap_waves = 0;
         cap_ticks = 0;
+        wire_version = 6;
+        max_events = kV72MaxEvents;
         write_wave = 0;
         filled_waves = 0;
     }
@@ -131,6 +156,8 @@ struct V72CriticReplayRing {
         const float* rank4_soft_tgt = nullptr;
         const float* hlgauss_tgt = nullptr;
         const float* hlgauss_mask = nullptr;
+        const std::uint16_t* tok_ext = nullptr;
+        const std::uint16_t* cand_feat = nullptr;
     };
 
     void push_wave(
@@ -161,11 +188,20 @@ struct V72CriticReplayRing {
             );
         };
         cpy(tok_priv, src.tok_priv, b * static_cast<Sz>(kV72PrivWireFloats), "rr cpy tok_priv");
+        if (tok_ext != nullptr && src.tok_ext != nullptr) {
+            cpy(tok_ext,
+                src.tok_ext,
+                b * static_cast<Sz>(kV72SeqLen * kV73TokExtCols),
+                "rr cpy te");
+        }
         if (has_eg && src.events_u32 != nullptr && src.event_lens != nullptr) {
-            cpy(events_u32, src.events_u32, b * 72U, "rr cpy ev");
+            cpy(events_u32, src.events_u32, b * static_cast<Sz>(max_events), "rr cpy ev");
             cpy(event_lens, src.event_lens, b, "rr cpy evl");
         }
         cpy(desc_compact, src.desc_compact, cc * 16U, "rr cpy desc");
+        if (cand_feat != nullptr && src.cand_feat != nullptr) {
+            cpy(cand_feat, src.cand_feat, cc * static_cast<Sz>(kV73CandFeatCols), "rr cpy cf");
+        }
         cpy(offsets, src.offsets, b, "rr cpy offs");
         cpy(lc, src.lc, b, "rr cpy lc");
         cpy(chosen_idx, src.chosen_idx, b, "rr cpy ch");
@@ -180,6 +216,10 @@ struct V72CriticReplayRing {
         }
         ++write_wave;
         filled_waves = std::min(cap_waves, filled_waves + 1);
+    }
+
+    bool is_v73() const noexcept {
+        return wire_version >= 7;
     }
 
     int filled_ticks() const noexcept {

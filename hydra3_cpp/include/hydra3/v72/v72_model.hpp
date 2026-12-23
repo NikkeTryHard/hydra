@@ -37,6 +37,7 @@ struct V72MuonMatrixSpec {
     bool col_slices = false;  // true for column-sliced per-head w_o [W, H * d_head]
     bool is_attn_head = false;  // true for w_qgkv & w_o (per-head Pion23 when Pion enabled)
     bool is_row_sphere = false;  // true for critic.w_sb1 & critic.w_sb2 (SimBaV2 unit-sphere rows)
+    bool is_v73_new_layer = false;  // true for zero-init v7.3 scorer.w_hero_seat
     std::size_t radius_off_whole = 0U;  // offset in hyperball_radii_f32 for whole-matrix slices
     std::size_t radius_off_perhead = 0U;  // offset in hyperball_radii_f32 for per-head slices
 };
@@ -58,6 +59,7 @@ template <typename T>
 struct V72ParamPtrs {
     // Stem
     T* w_stem = nullptr;  // [W, wire_width]
+    T* w_stem_ext = nullptr;  // optional [W, 16] (wire_version >= 7)
     T* pos_emb = nullptr;  // [39, W]
     T* gamma_stem = nullptr;  // [W]
 
@@ -84,12 +86,16 @@ struct V72ParamPtrs {
     T* w_tile_edit = nullptr;  // [W, W] (Muon)
     T* w_seat = nullptr;  // [W, W] (Muon)
     T* w_glob = nullptr;  // [W, W] (Muon)
+    T* w_hero_seat = nullptr;  // optional [W, W] (Muon, wire_version >= 7)
     T* kind_emb = nullptr;  // [13, W]
     T* scal_emb = nullptr;  // [14, W]
     T* null_prim = nullptr;  // [W]
     T* null_seat = nullptr;  // [W]
     T* edit_cnt_emb = nullptr;  // [4, W]
     T* edit_red_emb = nullptr;  // [W]
+    T* chi_geom_emb = nullptr;  // optional [3, W] (wire_version >= 7)
+    T* w_cand_feat = nullptr;  // optional [W, 16] (wire_version >= 7)
+    T* w_cand_direct = nullptr;  // optional [13, 16] FP32 uncapped (Actor M4b)
     T* b_scorer = nullptr;  // [W]
     T* w_scorer_mid = nullptr;  // [W, W] (Muon)
     T* b_scorer_mid = nullptr;  // [W]
@@ -100,6 +106,10 @@ struct V72ParamPtrs {
     // ADR-V72-038 (VR-1C): optional 3-opponent relative-seat Q-rank4 head (r in {1,2,3} x 4 ranks)
     T* w_q_rank4_opp = nullptr;  // [12, W] (allocated iff enable_qboost_4seat)
     T* b_q_rank4_opp = nullptr;  // [12]
+    // ABC-1b: optional Actor on-policy Q_pub rank4 auxiliary head (train-only; 0.0 ms eval/rollout)
+    T* w_q_pub_rank4 =
+        nullptr;  // [4, W] (allocated iff !is_priv_qcritic && enable_actor_q_pub_rank4)
+    T* b_q_pub_rank4 = nullptr;  // [4]
 
     // PMA-4 + 2-block SimBaV2 4-Seat Critic (+ HL-Gauss 21-bin margin head)
     T* pma_seeds = nullptr;  // [4, W]
@@ -123,6 +133,13 @@ struct V72ParamPtrs {
     T* b_b2_wait = nullptr;  // [3]
     T* w_b2_danger = nullptr;  // [3, W]
     T* b_b2_danger = nullptr;  // [3]
+    // Optional Actor v7.3/7.4 auxiliary heads (zero inference cost; M4c CandTarget + ReadingTarget)
+    T* w_cand_target = nullptr;  // optional [4, W] (cand_target.w)
+    T* b_cand_target = nullptr;  // optional [4] (cand_target.b)
+    T* w_read_opp = nullptr;  // optional [8, W] (reading.w_opp_seat)
+    T* b_read_opp = nullptr;  // optional [8] (reading.b_opp_seat)
+    T* w_read_tile = nullptr;  // optional [3, W] (reading.w_tile_dpts)
+    T* b_read_tile = nullptr;  // optional [3] (reading.b_tile_dpts)
 };
 
 struct V72ModelParams {
@@ -137,8 +154,11 @@ struct V72ModelParams {
     __nv_bfloat16* weight_bf16 = nullptr;
     float* grad_f32 = nullptr;
     float* ema_f32 = nullptr;  // optional, allocated when init_ema=true
+    float* init_f32 = nullptr;  // optional frozen W_0 snapshot for 48h L2-Init (arXiv:2308.11958)
     std::uint8_t* adam_live_lane_mask4 = nullptr;  // [adamw_numel / 4] bits 0..3 = live param lanes
     std::uint8_t* adam_wd_lane_mask4 = nullptr;  // [adamw_numel / 4] bits 0..3 = WD-eligible lanes
+    std::uint8_t* adam_v73_lane_mask4 =
+        nullptr;  // [adamw_numel / 4] bits 0..3 = v7.3 zero-init new-layer lanes
     float* hyperball_radii_f32 = nullptr;  // [hyperball_radii_count] initial per-slice ||W_0||_F
     std::size_t hyperball_radii_count = 0U;
 
@@ -169,6 +189,12 @@ struct V72ModelParams {
     void sync_bf16_from_ema(cudaStream_t stream) const;
     void update_ema(float beta, cudaStream_t stream) const;
     void refresh_hyperball_radii(cudaStream_t stream = nullptr) const;
+    void snapshot_init_f32(cudaStream_t stream = nullptr);
+    void save_init_safetensors(
+        const std::string& path,
+        const std::map<std::string, std::string>* metadata = nullptr
+    ) const;
+    void load_init_safetensors(const std::string& path);
 
     void save_safetensors(
         const std::string& path,
@@ -227,6 +253,10 @@ struct V72OptConfig {
     bool enable_hyperball = false;  // Frobenius-sphere Hyperball (wd=0) + Muown on w_sb1/2
     bool cautious_mask = false;  // Opt-in Cautious-AdamW masking in Region B
     bool cautious_wd = false;  // Opt-in Cautious WD in Region A (non-hyperball) & Region B
+    bool skip_simbav2_proj = false;  // Defer w_sb1/2 L2 proj to Smooth-GPA eq. 12 step
+    float event_gru_dw_lr_mult = 5.0F;  // Fan-in-matched LR mult on Event-GRU dw1_w/dw2_w
+    float v73_new_layer_lr_mult = 1.0F;  // LR boost on zero-init v7.3 layers (stem.w_ext, etc.)
+    float l2_init_wd = 0.0F;  // >0 => L2-Init decay toward params.init_f32 (w_sb1/2 exempt)
     int step_idx = 1;
 };
 
@@ -242,6 +272,7 @@ struct V72Gh200ChunkGraphKey {
     int dev = 0;
     int b0 = 0;
     int bc = 0;
+    int chunk_b = 0;
     int max_batch = 0;
     int wire_width = 0;
     int width = 0;
@@ -257,18 +288,21 @@ struct V72Gh200ChunkGraphKey {
     std::uint16_t flags = 0U;
     bool is_priv_qcritic = false;
     bool enable_event_gru = false;
+    int wire_version = 6;
+    bool directed_graph_bias = false;
 
     bool operator==(const V72Gh200ChunkGraphKey& o) const noexcept {
         return arena == o.arena && arena_bytes == o.arena_bytes && cublas_ws == o.cublas_ws &&
             cublas_ws_bytes == o.cublas_ws_bytes && dw_cublas_ws == o.dw_cublas_ws &&
             weight_bf16 == o.weight_bf16 && grad_f32 == o.grad_f32 &&
             cublas_lt_handle == o.cublas_lt_handle && dev == o.dev && b0 == o.b0 && bc == o.bc &&
-            max_batch == o.max_batch && wire_width == o.wire_width && width == o.width &&
-            depth == o.depth && eff_depth == o.eff_depth && heads == o.heads &&
+            chunk_b == o.chunk_b && max_batch == o.max_batch && wire_width == o.wire_width &&
+            width == o.width && depth == o.depth && eff_depth == o.eff_depth && heads == o.heads &&
             swiglu_ff == o.swiglu_ff && event_dim == o.event_dim &&
             rec_core_start == o.rec_core_start && rec_core_len == o.rec_core_len &&
             rec_loops == o.rec_loops && rms_eps_bits == o.rms_eps_bits && flags == o.flags &&
-            is_priv_qcritic == o.is_priv_qcritic && enable_event_gru == o.enable_event_gru;
+            is_priv_qcritic == o.is_priv_qcritic && enable_event_gru == o.enable_event_gru &&
+            wire_version == o.wire_version && directed_graph_bias == o.directed_graph_bias;
     }
 };
 
@@ -426,6 +460,7 @@ struct V72ModelWorkspace {
 
     // Pointers carved inside arena
     __nv_bfloat16* x_wire_bf16 = nullptr;  // [B*39, wire_width]
+    __nv_bfloat16* x_ext_bf16 = nullptr;  // optional [B*39, 16] (wire_version >= 7)
     __nv_bfloat16* stem_spatial = nullptr;  // [B*39, W]
     __nv_bfloat16* stem_pre = nullptr;  // [B*39, W]
     __nv_bfloat16* stem_norm = nullptr;  // [B*39, W]
@@ -476,12 +511,15 @@ struct V72ModelWorkspace {
     __nv_bfloat16* tile_edit = nullptr;  // [B*34, W]
     __nv_bfloat16* seat_proj = nullptr;  // [B*4, W]
     __nv_bfloat16* glob_proj = nullptr;  // [B, W]
+    __nv_bfloat16* hero_seat_proj = nullptr;  // optional [B, W] (wire_version >= 7)
     __nv_bfloat16* sc_hpre = nullptr;  // [max_cands, W]
     __nv_bfloat16* sc_hact = nullptr;  // [max_cands, W]
     __nv_bfloat16* sc_mid_pre = nullptr;  // [max_cands, W]
     __nv_bfloat16* sc_mid_act = nullptr;  // [max_cands, W]
     float* logits_raw = nullptr;  // [max_cands]
     float* logits_out = nullptr;  // [max_cands]
+    float* cand_target_logits = nullptr;  // optional [max_cands, 4] (M4c Actor aux)
+    float* actor_q_pub_rank4_logits = nullptr;  // optional [max_cands, 4] (ABC-1b Actor aux)
     float* q_rank4_logits = nullptr;  // [max_cands, 4] (distributional PrivQCritic)
     float* q_rank4_opp_logits = nullptr;  // [max_cands, 12] (VR-1C 3 opp relative seats x 4 ranks)
     float* action_q4_rel = nullptr;  // [max_cands, 4] (VR-1C repriced Q for rel=0..3)
@@ -506,6 +544,8 @@ struct V72ModelWorkspace {
     float* b1_probs = nullptr;  // [B*4*37]
     float* b2_wait_logits = nullptr;  // [B*3*34]
     float* b2_danger_logits = nullptr;  // [B*3*34]
+    float* read_opp_logits = nullptr;  // optional [B*3*8] (ReadingTarget opp-seat)
+    float* read_tile_logits = nullptr;  // optional [B*34*3] (ReadingTarget tile-dpts)
 
     // Backward scratch buffers (reused layer-by-layer; d_res_hist_base is contiguous)
     __nv_bfloat16* d_res_hist_base = nullptr;
@@ -530,10 +570,16 @@ struct V72ModelWorkspace {
     float* d_tile_edit_f32 = nullptr;  // [B*34, W]
     float* d_seat_proj_f32 = nullptr;  // [B*4, W]
     float* d_glob_proj_f32 = nullptr;  // [B, W]
+    float* d_hero_seat_proj_f32 = nullptr;  // optional [B, W] (wire_version >= 7)
     __nv_bfloat16* d_tile_prim_bf16 = nullptr;  // [B*34, W]
     __nv_bfloat16* d_tile_edit_bf16 = nullptr;  // [B*34, W]
     __nv_bfloat16* d_seat_proj_bf16 = nullptr;  // [B*4, W]
     __nv_bfloat16* d_glob_proj_bf16 = nullptr;  // [B, W]
+    __nv_bfloat16* d_hero_seat_proj_bf16 = nullptr;  // optional [B, W] (wire_version >= 7)
+    float* d_cand_target_f32 = nullptr;  // optional [max_cands, 4]
+    float* d_actor_q_pub_rank4_f32 = nullptr;  // optional [max_cands, 4] (ABC-1b)
+    float* d_read_opp_f32 = nullptr;  // optional [B*3*8]
+    float* d_read_tile_f32 = nullptr;  // optional [B*34*3]
     __nv_bfloat16* d_tiles_bf16 = nullptr;  // [B*34, W]
     __nv_bfloat16* d_seats_bf16 = nullptr;  // [B*4, W]
     __nv_bfloat16* d_glob_bf16 = nullptr;  // [B, W]
@@ -583,6 +629,9 @@ struct V72ForwardInput {
     int batch = 0;
     int total_cands = 0;
     const __nv_bfloat16* tokens_bf16 = nullptr;  // [B, 39, wire_width]
+    const __nv_bfloat16* tok_ext_bf16 = nullptr;  // optional [B, 39, 16] (wire_version >= 7)
+    const __nv_bfloat16* cand_feat_bf16 =
+        nullptr;  // optional [total_cands, 16] (wire_version >= 7)
     const std::int8_t* desc_i8 = nullptr;  // [total_cands, 16]
     const std::uint32_t* offsets = nullptr;  // [B]
     const std::uint8_t* legal_count = nullptr;  // [B]
@@ -599,6 +648,7 @@ struct V72ForwardInput {
     // Inference-only head-skip flags (default false: zero effect on training/existing callers)
     bool skip_value_head = false;
     bool skip_belief_heads = false;
+    bool skip_q_pub_head = false;  // ABC-1b: skip Q_pub_rank4 head during rollout/eval (0.0 ms)
     // Optional dedicated Decision-Regret head output D(w, a) via scorer.w_out when dist_q_rank4
     bool emit_regret_head = false;
     // Payoff vector for distributional PrivQCritic repricing (P(rank | w, a) . q_payoff.u)
@@ -621,6 +671,10 @@ struct V72ForwardOutput {
     const float* b1_logits = nullptr;  // [B, 4, 37]
     const float* b2_wait_logits = nullptr;  // [B, 3, 34]
     const float* b2_danger_logits = nullptr;  // [B, 3, 34]
+    const float* cand_target_logits = nullptr;  // optional [total_cands, 4] (M4c)
+    const float* actor_q_pub_rank4_logits = nullptr;  // optional [total_cands, 4] (ABC-1b)
+    const float* read_opp_logits = nullptr;  // optional [B, 3, 8]
+    const float* read_tile_logits = nullptr;  // optional [B, 34, 3]
 };
 
 struct V72LossTargets {
@@ -648,16 +702,28 @@ struct V72LossTargets {
     const float* b1_target_counts = nullptr;  // [B, 4, 37]
     const float* b2_wait_targets = nullptr;
     const float* b2_danger_targets = nullptr;
+    // Optional M4c CandTarget [total_cands, 4], ABC-1b Q_pub [total_cands, 4], & ReadingTarget
+    const float* cand_target_targets = nullptr;  // [total_cands, 4]
+    const float* cand_target_mask = nullptr;  // optional [total_cands]
+    const float* d_actor_q_pub_rank4_logits = nullptr;  // optional [total_cands, 4] (ABC-1b)
+    const __nv_bfloat16* hlgauss_soft_blend_bf16 = nullptr;  // optional [B, hl_bins] (ABC-2)
+    float hlgauss_soft_blend_beta = 0.0F;  // ABC-2: 0 => exact standard HL-Gauss path
+    const float* read_opp_targets = nullptr;  // [B, 3, 8]
+    const float* read_tile_targets = nullptr;  // [B, 34, 3]
     // Scalar loss weights & hyperparameters (grouped after pointers for minimal padding)
     float distill_temp = 1.5F;
     float distill_weight = 1.0F;
     float q_weight = 0.0F;
     float q_rank4_weight = 0.0F;
+    float q_huber_delta = 0.0F;  // >0 => Huber(delta) on primary q_mse (Tier-A VRPO)
     float rank4_weight = 0.5F;
     float hlgauss_weight = 0.25F;
     float b1_weight = 0.2F;
     float b2_wait_weight = 0.1F;
     float b2_danger_weight = 0.1F;
+    float b2_pos_weight = 1.0F;  // positive-class BCE weight on sparse B2 targets
+    float cand_target_weight = 0.0F;  // M4c CandTarget aux weight
+    float read_target_weight = 0.0F;  // ReadingTarget aux weight
     // VR-1D: fix softmax Jacobian vanishing on scalar q_mse / q_pair_grad_in
     bool fix_qmse_jacobian = false;
     // R-01: optional per-lane lambda [B] override for --multi-lambda + --dist-q-rank4
@@ -700,6 +766,18 @@ void v72_model_optimizer_step(
     V72OptState& opt,
     V72ModelWorkspace& ws,
     const V72OptConfig& ocfg,
+    cudaStream_t stream
+);
+
+// Option S3-C: exact 6x suit-symmetry parameter projection across the 4 Region-B suit tensors
+// (stem.pos_emb[0..26], stem.w[:, 45..47], event_gru.emb_table[14..40], b_graph).
+void v72_project_s3_equiv(V72ModelParams& params, cudaStream_t stream);
+
+// Option S3-C projection applied directly to an auxiliary flat FP32 parameter buffer
+// (e.g., Smooth GPA z or recovered primal x) sharing `ref_params.cfg` layout.
+void v72_project_s3_equiv_flat(
+    const V72ModelParams& ref_params,
+    float* flat_f32,
     cudaStream_t stream
 );
 

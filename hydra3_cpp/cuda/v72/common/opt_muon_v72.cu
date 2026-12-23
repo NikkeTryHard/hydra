@@ -138,6 +138,7 @@ struct MuonApplyArgs {
     __nv_bfloat16* weight_bf16 = nullptr;
     const float* orth_f32 = nullptr;
     const __nv_bfloat16* orth_bf16 = nullptr;
+    const float* weight_init_f32 = nullptr;
     const float* d_scalars_all = nullptr;
     const float* grad_norm_sq = nullptr;
     const std::uint32_t* nonfinite_flag = nullptr;
@@ -149,6 +150,7 @@ struct MuonApplyArgs {
     float lr = 0.0F;
     float eff_rms_scale = 0.0F;
     float weight_decay = 0.0F;
+    float l2_init_wd = 0.0F;
     bool cautious_wd = true;
     bool fair_cast_sr = false;
     std::uint32_t step = 1U;
@@ -410,6 +412,10 @@ __global__ void __launch_bounds__(kThreads, 4) v72_muon_apply_kernel(MuonApplyAr
     const float* orth_f32_sl = (a.orth_f32 != nullptr) ? (a.orth_f32 + scratch_off) : nullptr;
     const __nv_bfloat16* orth_bf16_sl =
         (a.orth_bf16 != nullptr) ? (a.orth_bf16 + scratch_off) : nullptr;
+    const float* weight_init_sl = (a.weight_init_f32 != nullptr && a.l2_init_wd > 0.0F)
+        ? (a.col_slices ? (a.weight_init_f32 + spec_off)
+                        : (a.weight_init_f32 + spec_off + local_off))
+        : nullptr;
     const int col_off = a.col_slices ? (local_sl * a.slice_cols) : 0;
     const std::size_t elem_offset = a.col_slices ? 0U : local_off;
     const std::uint64_t sr_seed = a.meta.sr_seed[spec_idx];
@@ -433,7 +439,11 @@ __global__ void __launch_bounds__(kThreads, 4) v72_muon_apply_kernel(MuonApplyAr
                 wd_term = a.lr * a.weight_decay * w_old;
             }
         }
-        const float w_new = w_old - a.lr * u - wd_term;
+        float l2_init_term = 0.0F;
+        if (weight_init_sl != nullptr) {
+            l2_init_term = a.lr * a.l2_init_wd * (w_old - weight_init_sl[phys]);
+        }
+        const float w_new = w_old - a.lr * u - wd_term - l2_init_term;
         if (w_new != w_old) {
             weight_sl[phys] = w_new;
             if (weight_bf16_sl != nullptr) {
@@ -1598,11 +1608,15 @@ void launch_v72_muon_group_step(
             }
         }
     } else {
+        const float eff_l2_init_wd =
+            (cfg.row_tangent_proj || cfg.l2_init_wd <= 0.0F) ? 0.0F : cfg.l2_init_wd;
+        const float* eff_init_ptr = (eff_l2_init_wd > 0.0F) ? v.weight_init_f32 : nullptr;
         const MuonApplyArgs apply{
             v.weight_f32,
             v.weight_bf16,
             use_bf16 ? nullptr : static_cast<const float*>(x_cur),
             use_bf16 ? static_cast<const __nv_bfloat16*>(x_cur) : nullptr,
+            eff_init_ptr,
             scalars_all,
             v.grad_norm_sq,
             v.nonfinite_flag,
@@ -1614,6 +1628,7 @@ void launch_v72_muon_group_step(
             cfg.lr,
             eff_rms_scale,
             cfg.row_tangent_proj ? 0.0F : cfg.weight_decay,
+            eff_l2_init_wd,
             cfg.cautious_wd,
             cfg.fair_cast_sr,
             cfg.step,
@@ -1640,6 +1655,7 @@ void launch_v72_muon_step(
         v.grad_norm_sq,
         v.nonfinite_flag,
         v.hyperball_radii_f32,
+        v.weight_init_f32,
         &item,
         1
     };

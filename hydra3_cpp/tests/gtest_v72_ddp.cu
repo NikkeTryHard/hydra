@@ -545,4 +545,190 @@ TEST(V72Ddp, StageS0CheckpointMetaScratchResumeEvalEmaAndActionQMaskScaling) {
     (void)cudaFree(d_loss7);
 }
 
+TEST(V72Ddp, FiveMWireV7M4cL2InitEdm2S3cDirected24TwoGenAndResumeRoundTrip) {
+    using hydra3::v72::V72RlConfig;
+
+    auto read_all = [](const std::string& p) -> std::string {
+        std::ifstream ifs(p);
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    };
+    auto read_st_hdr = [](const std::string& path) -> std::string {
+        std::ifstream ifs(path, std::ios::binary);
+        EXPECT_TRUE(ifs.is_open()) << path;
+        std::uint64_t hlen = 0ULL;
+        ifs.read(reinterpret_cast<char*>(&hlen), 8);
+        std::string hdr(static_cast<std::size_t>(hlen), '\0');
+        ifs.read(hdr.data(), static_cast<std::streamsize>(hlen));
+        return hdr;
+    };
+
+    const std::string out_dir = hydra3::v72::test_util::tmp_path("test_v72_ddp_5m_v7_resume");
+    std::error_code rm_ec;
+    std::filesystem::remove_all(out_dir, rm_ec);
+
+    V72RlConfig rc1{};
+    rc1.from_scratch = true;
+    rc1.init_actor_ckpt = "";
+    rc1.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    rc1.out_dir = out_dir;
+    rc1.arch = "5m";
+    rc1.critic_arch = "auto";
+    rc1.gpus = 2;
+    rc1.gens = 2;
+    rc1.games = 16;
+    rc1.horizon = 8;
+    rc1.ppo_epochs = 1;
+    rc1.critic_epochs = 1;
+    rc1.minibatch_steps = 4;
+    rc1.shuffle_mb_ticks = true;
+    rc1.wire_version = 7;
+    rc1.max_events = 96;
+    rc1.directed_graph_bias = true;
+    rc1.enable_s3_equiv = true;
+    rc1.enable_cand_direct = true;
+    rc1.cand_target_weight = 0.04F;
+    rc1.actor_rank4_weight = 0.05F;
+    rc1.actor_hlgauss_weight = 0.03F;
+    rc1.reading_target_weight = 0.10F;
+    rc1.reading_target_end = 0.02F;
+    rc1.b2_pos_weight = 4.0F;
+    rc1.use_muon = true;
+    rc1.ns_mode = "pion";
+    rc1.muon_lr_ratio = 4.5F;
+    rc1.v73_new_layer_lr_mult = 4.5F;
+    rc1.event_gru_dw_lr_mult = 5.0F;
+    rc1.muon_wd = 0.003F;
+    rc1.critic_muon_wd = 0.0F;
+    rc1.critic_l2_init_wd = 0.015F;
+    rc1.actor_l2_init_wd = 0.005F;
+    rc1.q_huber_delta = 1.0F;
+    rc1.utility_mode = hydra3::v72::V72UtilityMode::ArenaPlackettLuce;
+    rc1.dist_q_rank4 = true;
+    rc1.gamma = 1.0F;
+    rc1.dr_control_variate = true;
+    rc1.live_vpi = true;
+    rc1.unify_trunc_head = true;
+    rc1.adaptive_dr_cstar = true;
+    rc1.fix_qmse_jacobian = true;
+    rc1.qboost_4seat = true;
+    rc1.dr_p_gate_p0 = 0.0F;
+    rc1.adv_fixed_scale = 0.33F;
+    rc1.adv_clip = 8.0F;
+    rc1.clip_lo = 0.035F;
+    rc1.clip_hi = 0.060F;
+    rc1.clip_power = 0.30F;
+    rc1.clip_min = 0.015F;
+    rc1.kl_ema_beta = 0.015F;
+    rc1.kl_ema_end = 0.005F;
+    rc1.kl_ema_power = 0.25F;
+    rc1.kl_bc_beta = 0.0F;
+    rc1.actor_anchor_wd = 0.0F;
+    rc1.kl_unif_fwd_w[0] = 5.0e-4F;
+    rc1.kl_unif_fwd_w[1] = 2.0e-3F;
+    rc1.kl_unif_fwd_w[2] = 6.0e-3F;
+    rc1.kl_unif_fwd_w[3] = 5.0e-4F;
+    rc1.kl_unif_power = 0.35F;
+    rc1.kl_unif_fwd_scale_end = 0.10F;
+    rc1.kl_riichi_dama_beta = 0.009F;
+    rc1.kl_riichi_dama_one_sided = true;
+    rc1.wsd_stable_frac = 0.90F;
+    rc1.lr_warmup_gens = 1;
+    rc1.lr_min_ratio = 0.10F;
+    rc1.enable_edm2_ema = true;
+    rc1.edm2_sigma0 = 0.03F;
+    rc1.edm2_sigma1 = 0.075F;
+    rc1.fork_audit_prob = 0.08F;
+    rc1.fork_max_count = 4;
+    rc1.fork_horizon = 4;
+    rc1.fork_pair_weight = 0.25F;
+    rc1.critic_replay_gens = 2;
+    rc1.critic_replay_passes = 1;
+    rc1.tv_critic_slots = 2;
+    rc1.tv_critic_cap = 128;
+    rc1.tv_critic_passes = 1;
+    rc1.aivat_in_rl = true;
+    rc1.imag_deal_m = 2;
+    rc1.log_every = 1;
+    rc1.save_every = 2;
+    rc1.seed = 73801ULL;
+
+    const auto s1 = hydra3::v72::run_v72_stage2a_ppo_ddp(rc1, true);
+    EXPECT_EQ(s1.gens_done, 2);
+    EXPECT_EQ(s1.total_decisions, 2ULL * 16ULL * 8ULL * 2ULL);
+    EXPECT_EQ(s1.nonfinite_steps, 0ULL);
+    EXPECT_LT(s1.max_ep0_init_kl, 1.0e-5F);
+    EXPECT_GT(s1.fork_pairs_run, 0ULL);
+    EXPECT_TRUE(std::isfinite(s1.last_q_mse));
+    EXPECT_TRUE(std::isfinite(s1.last_actor_loss_rk4));
+    EXPECT_TRUE(std::isfinite(s1.last_actor_loss_hlg));
+
+    ASSERT_TRUE(std::filesystem::exists(out_dir + "/actor.latest.safetensors"));
+    ASSERT_TRUE(std::filesystem::exists(out_dir + "/actor.ema.safetensors"));
+    ASSERT_TRUE(std::filesystem::exists(out_dir + "/actor.edm2_003.safetensors"));
+    ASSERT_TRUE(std::filesystem::exists(out_dir + "/actor.edm2_0075.safetensors"));
+    ASSERT_TRUE(std::filesystem::exists(out_dir + "/actor.init.safetensors"));
+    ASSERT_TRUE(std::filesystem::exists(out_dir + "/privq.latest.safetensors"));
+    ASSERT_TRUE(std::filesystem::exists(out_dir + "/privq.ema.safetensors"));
+    ASSERT_TRUE(std::filesystem::exists(out_dir + "/privq.init.safetensors"));
+    ASSERT_TRUE(std::filesystem::exists(out_dir + "/opt_state.bin"));
+    ASSERT_TRUE(std::filesystem::exists(out_dir + "/checkpoint_meta.json"));
+
+    const std::string meta1 = read_all(out_dir + "/checkpoint_meta.json");
+    EXPECT_NE(meta1.find("\"gen\": 2"), std::string::npos);
+    EXPECT_NE(meta1.find("\"edm2_step\": 2"), std::string::npos);
+    EXPECT_NE(meta1.find("\"use_muon\": true"), std::string::npos);
+
+    const std::string edm2_hdr = read_st_hdr(out_dir + "/actor.edm2_003.safetensors");
+    EXPECT_NE(edm2_hdr.find("\"arch\":\"5m\""), std::string::npos);
+    EXPECT_NE(edm2_hdr.find("\"wire_version\":\"7\""), std::string::npos);
+    EXPECT_NE(edm2_hdr.find("\"max_events\":\"96\""), std::string::npos);
+    EXPECT_NE(edm2_hdr.find("\"enable_s3_equiv\":\"true\""), std::string::npos);
+    EXPECT_NE(edm2_hdr.find("\"directed_graph_bias\":\"true\""), std::string::npos);
+    EXPECT_NE(edm2_hdr.find("\"enable_cand_direct\":\"true\""), std::string::npos);
+
+    const std::string prq_hdr = read_st_hdr(out_dir + "/privq.ema.safetensors");
+    EXPECT_NE(prq_hdr.find("\"arch\":\"5m\""), std::string::npos);
+    EXPECT_NE(prq_hdr.find("\"wire_version\":\"7\""), std::string::npos);
+    EXPECT_NE(prq_hdr.find("\"max_events\":\"96\""), std::string::npos);
+    EXPECT_NE(prq_hdr.find("\"enable_s3_equiv\":\"true\""), std::string::npos);
+    EXPECT_NE(prq_hdr.find("\"directed_graph_bias\":\"true\""), std::string::npos);
+
+    const std::uintmax_t init_sz_before =
+        std::filesystem::file_size(out_dir + "/privq.init.safetensors");
+    EXPECT_GT(init_sz_before, 0U);
+
+    // Seamless resume round-trip on gen 3 carrying opt_state + L2-Init W_0 + EDM2 shadow state.
+    V72RlConfig rc2 = rc1;
+    rc2.init_actor_ckpt = out_dir + "/actor.latest.safetensors";
+    rc2.init_actor_ema_ckpt = out_dir + "/actor.ema.safetensors";
+    rc2.init_actor_edm2_0_ckpt = out_dir + "/actor.edm2_003.safetensors";
+    rc2.init_actor_edm2_1_ckpt = out_dir + "/actor.edm2_0075.safetensors";
+    rc2.init_actor_init_ckpt = out_dir + "/actor.init.safetensors";
+    rc2.init_privq_ckpt = out_dir + "/privq.latest.safetensors";
+    rc2.init_privq_ema_ckpt = out_dir + "/privq.ema.safetensors";
+    rc2.init_privq_init_ckpt = out_dir + "/privq.init.safetensors";
+    rc2.resume_opt_state_path = out_dir + "/opt_state.bin";
+    rc2.edm2_start_step = 2;
+    rc2.start_gen = 3;
+    rc2.gens = 3;
+    rc2.save_every = 1;
+
+    const auto s2 = hydra3::v72::run_v72_stage2a_ppo_ddp(rc2, true);
+    EXPECT_EQ(s2.gens_done, 3);
+    EXPECT_EQ(s2.total_decisions, s1.total_decisions + 2ULL * 16ULL * 8ULL);
+    EXPECT_EQ(s2.nonfinite_steps, 0ULL);
+    EXPECT_LT(s2.max_ep0_init_kl, 1.0e-5F);
+    EXPECT_GT(s2.actor_opt_steps, s1.actor_opt_steps);
+    EXPECT_GT(s2.critic_opt_steps, s1.critic_opt_steps);
+
+    const std::string meta2 = read_all(out_dir + "/checkpoint_meta.json");
+    EXPECT_NE(meta2.find("\"gen\": 3"), std::string::npos);
+    EXPECT_NE(meta2.find("\"edm2_step\": 3"), std::string::npos);
+    EXPECT_EQ(std::filesystem::file_size(out_dir + "/privq.init.safetensors"), init_sz_before);
+
+    std::filesystem::remove_all(out_dir, rm_ec);
+}
+
 }  // namespace

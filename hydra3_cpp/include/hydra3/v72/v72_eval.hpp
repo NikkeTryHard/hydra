@@ -61,6 +61,10 @@ struct V72EvalConfig {
     float search_bayes_ess_floor = 0.45F;
     bool privq_factorization_a = false;
     bool enable_agari_certified = true;
+    bool enable_agari_certified_0ply =
+        false;  // opt-in RC-7 certified agari clamp on 0-ply eval (default false -> raw exact)
+    bool dual_agari_report =
+        false;  // run raw then +AgariOrder.CERTIFIED on same seed/models and emit delta
     bool continuous_refill =
         true;  // refill finished game slots with queued quads (kills wave-tail straggler drain)
     bool auto_batch_games =
@@ -202,6 +206,11 @@ struct V72EvalSummary {
     double cert_bottom_win_share = 0.0;  // Oorasu 4th wins ending in 4th / Oorasu 4th wins
     double s1_2nd_to_4th_rate = 0.0;  // P(final 4th | entered South-1 in 2nd place)
     double s4_4th_escape_rate = 0.0;  // P(final 1st..3rd | entered South-4 in 4th place)
+    // Optional dual raw vs +AgariOrder.CERTIFIED 0-ply telemetry (populated when dual_agari_report)
+    bool dual_agari_reported = false;
+    double agari_cert_0ply_aivat_pl120 = 0.0;
+    double agari_cert_0ply_delta_pl120 = 0.0;
+    double agari_cert_0ply_cb_share = 0.0;
 
     // Per-duplicate-deal-group PL120 (90*p1 + 50*p2 - 10*p3 - 130*p4) for exact paired
     // difference SE & 95% CI across matching-seed comparisons (e.g. Rung-0 vs Rung-4 or A vs B).

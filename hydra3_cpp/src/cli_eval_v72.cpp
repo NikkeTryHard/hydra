@@ -49,12 +49,15 @@ void print_eval_v72_usage() {
         "[options]\n"
         "  --gpu <target>            REQUIRED exact GPU target (rtx5070|rtxpro6000|gh200|h100)\n"
         "  --cand-type <v72|v71|mortal0308|epsilon760> Candidate model family (default: v72)\n"
-        "  --cand-arch <14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> Candidate v7.2 arch (default: "
-        "54m)\n"
+        "  --cand-arch <4m|5m|5m_clean|5m_rec|6m|14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> "
+        "Candidate "
+        "v7.2 arch (default: 54m)\n"
         "  --cand-fp32               Run v7.1/ext candidate in FP32\n"
         "  --cand-prec <auto|fp32|tf32|bf16> External candidate precision (default: auto)\n"
         "  --opp-type <v71|v72|mortal0308|epsilon760> Opponent model family (default: v71)\n"
-        "  --opp-arch <14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> Opponent arch when --opp-type v72\n"
+        "  --opp-arch <4m|5m|5m_clean|5m_rec|6m|14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> Opponent "
+        "arch "
+        "when --opp-type v72\n"
         "  --opp-prec <auto|fp32|tf32|bf16> External opponent precision (default: auto)\n"
         "  --assets-dir <dir>        MahCu lookup tables dir (default: mahcu/assets)\n"
         "  --games <N>               Total paired CRN hanchan games (default: 256)\n"
@@ -92,6 +95,8 @@ void print_eval_v72_usage() {
         "  --search-bayes-ess-floor <F> Min ESS ratio for Bayesian auto-tempering (default: 0.45)\n"
         "  --privq-fact-a            Enable VR-1B Factorization-A PrivQCritic encoding in search\n"
         "  --no-agari-certified      Disable Oorasu AgariOrder.CERTIFIED 32-bit ura-DP\n"
+        "  --agari-certified-0ply    Enable RC-7 AgariOrder.CERTIFIED clamp on 0-ply eval\n"
+        "  --dual-agari-report       Run raw then +AgariOrder.CERTIFIED 0-ply and report delta\n"
         "  --seed <U64>              RNG seed (default: 72500)"
     );
 }
@@ -237,6 +242,12 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             cfg.privq_factorization_a = true;
         } else if (a == "--no-agari-certified") {
             cfg.enable_agari_certified = false;
+        } else if (a == "--agari-certified-0ply") {
+            cfg.enable_agari_certified_0ply = true;
+        } else if (a == "--no-agari-certified-0ply") {
+            cfg.enable_agari_certified_0ply = false;
+        } else if (a == "--dual-agari-report") {
+            cfg.dual_agari_report = true;
         } else if (a == "--seed") {
             cfg.seed = std::stoull(need());
         } else if (parse_eval_search_opt(a, args, i, cfg, explicit_search_flags)) {
@@ -357,6 +368,14 @@ int cmd_eval_v72(const std::vector<std::string>& args) {
             s.dir_3v1_opp.pt_7d_se,
             s.dir_3v1_opp.pt_9d_rel,
             s.dir_3v1_opp.stable_dan_houou
+        );
+    }
+    if (s.dual_agari_reported) {
+        std::println(
+            "[eval-v72 AGARI-CERT-0PLY] aivat_pl120={:+.2f} delta_pl120={:+.2f} cb_share={:.1f}%",
+            s.agari_cert_0ply_aivat_pl120,
+            s.agari_cert_0ply_delta_pl120,
+            100.0 * s.agari_cert_0ply_cb_share
         );
     }
     return 0;

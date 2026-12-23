@@ -354,8 +354,8 @@ void launch_v72_event_gru_bwd(
     if (cfg.batch <= 0) {
         return;
     }
-    if (cfg.dim != kDim || cfg.conv_k != kConvK || cfg.max_len > kMaxLen) {
-        throw std::invalid_argument("event_gru_bwd requires dim=128, conv_k=5, max_len<=72");
+    if (cfg.dim != kDim || cfg.conv_k != kConvK || cfg.max_len <= 0 || cfg.max_len > kMaxLen) {
+        throw std::invalid_argument("event_gru_bwd requires dim=128, conv_k=5, 1<=max_len<=96");
     }
     check_cublas(cublasSetStream(cublas, stream), "event_gru_bwd_stream");
 

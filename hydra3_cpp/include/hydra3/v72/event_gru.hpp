@@ -58,6 +58,9 @@ struct EventGruWorkspace {
     float* d_pre_h = nullptr;  // [T, B, 3*D] (bwd only)
     float* nh_or_dc2 = nullptr;  // [T, B, D] (bwd only: NH_all during recur, then d_c2_act)
     float* bias_acc = nullptr;  // [B, 4*D] (bwd only: bx_r/z/n + bh_n; bh_r/z == bx_r/z)
+    // Pre-allocated CUDA-Graph-safe length-bucketing buffers for GH200 T<=96 Event-GRU:
+    std::int32_t* len_perm = nullptr;  // [B] descending length-sorted game indices
+    std::int32_t* len_hist = nullptr;  // [128] counting-sort histogram scratch (T_max <= 96 < 128)
 };
 
 // Pre-allocated scratch for batched O(1) incremental step GEMMs: 7 * B * D floats.
@@ -71,11 +74,15 @@ inline std::size_t v72_event_gru_workspace_floats(const EventGruConfig& cfg, boo
     const auto b = static_cast<std::size_t>(cfg.batch);
     const std::size_t m = b * static_cast<std::size_t>(cfg.max_len);
     const auto d = static_cast<std::size_t>(cfg.dim);
-    const std::size_t tok_meta = b * 40U;  // aligned >= 39 int32s (1 float == 1 int32)
+    // Pad metadata regions to 64 floats (256 bytes) so downstream float4/uint2/BF16 TensorCore
+    // views (d_pre_h, nh_or_dc2, bias_acc) stay strictly 256B-aligned even for odd batch sizes.
+    const std::size_t tok_meta = ((b * 40U) + 63U) & ~std::size_t{63U};
+    const std::size_t b_aligned = (b + 63U) & ~std::size_t{63U};
+    const std::size_t perm_meta = b_aligned + 128U;  // len_perm[B] (padded) + len_hist[128]
     if (!for_training) {
-        return 4U * m * d + 4U * b * d + tok_meta;
+        return 4U * m * d + 4U * b * d + tok_meta + perm_meta;
     }
-    return 8U * m * d + 8U * b * d + 2U * tok_meta;
+    return 8U * m * d + 8U * b * d + 2U * tok_meta + perm_meta;
 }
 
 inline EventGruWorkspace bind_event_gru_workspace(
@@ -87,7 +94,8 @@ inline EventGruWorkspace bind_event_gru_workspace(
     const auto d = static_cast<std::size_t>(cfg.dim);
     const std::size_t bd = b * d;
     const std::size_t md = bd * static_cast<std::size_t>(cfg.max_len);
-    const std::size_t tok_meta = b * 40U;
+    const std::size_t tok_meta = ((b * 40U) + 63U) & ~std::size_t{63U};
+    const std::size_t b_aligned = (b + 63U) & ~std::size_t{63U};
 
     EventGruWorkspace ws{};
     float* p = base;
@@ -101,6 +109,10 @@ inline EventGruWorkspace bind_event_gru_workspace(
     p += 3U * bd;
     ws.tok_cnt = reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uint8_t*>(p));
     p += tok_meta;
+    ws.len_perm = reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uint8_t*>(p));
+    p += b_aligned;
+    ws.len_hist = reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uint8_t*>(p));
+    p += 128U;
     if (for_training) {
         ws.tok_last_t = reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uint8_t*>(p));
         p += tok_meta;

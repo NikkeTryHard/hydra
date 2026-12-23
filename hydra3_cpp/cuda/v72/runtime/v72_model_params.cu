@@ -666,15 +666,153 @@ __device__ __forceinline__ float v72_region_b_wd_term(
     return lr * wd * gate * w;
 }
 
+bool is_v73_new_layer_region_b_param(const std::string& name) noexcept {
+    return name == "stem.w_ext" || name == "scorer.chi_geom_emb" || name == "scorer.w_cand_feat";
+}
+
+bool is_optional_zero_init_load_key(const std::string& name) noexcept {
+    return name == "scorer.w_q_rank4_opp" || name == "scorer.b_q_rank4_opp" ||
+        name == "scorer.w_q_pub_rank4" || name == "scorer.b_q_pub_rank4" || name == "stem.w_ext" ||
+        name == "scorer.w_hero_seat" || name == "scorer.chi_geom_emb" ||
+        name == "scorer.w_cand_feat" || name == "scorer.w_cand_direct" || name == "cand_target.w" ||
+        name == "cand_target.b" || name == "reading.w_opp_seat" || name == "reading.b_opp_seat" ||
+        name == "reading.w_tile_dpts" || name == "reading.b_tile_dpts";
+}
+
+// Option S3-C: exact 6x suit-symmetry averaging across 3 suit blocks of `block_rows` rows each.
+__global__ void __launch_bounds__(256, 4) v72_s3_proj_rows3xN_kernel(
+    float* f32,
+    Bf16* bf16_opt,
+    int row_off,
+    int block_rows,
+    int stride_cols
+) {
+    const Sz cols = static_cast<Sz>(stride_cols);
+    const Sz total = static_cast<Sz>(block_rows) * cols;
+    const Sz idx = static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x);
+    if (idx >= total) {
+        return;
+    }
+    const Sz r = idx / cols;
+    const Sz c = idx - r * cols;
+    const Sz br = static_cast<Sz>(block_rows);
+    const Sz i0 = (static_cast<Sz>(row_off) + r) * cols + c;
+    const Sz i1 = (static_cast<Sz>(row_off) + br + r) * cols + c;
+    const Sz i2 = (static_cast<Sz>(row_off) + 2U * br + r) * cols + c;
+    const float avg = (f32[i0] + f32[i1] + f32[i2]) * (1.0F / 3.0F);
+    f32[i0] = avg;
+    f32[i1] = avg;
+    f32[i2] = avg;
+    if (bf16_opt != nullptr) {
+        const Bf16 bavg = __float2bfloat16_rn(avg);
+        bf16_opt[i0] = bavg;
+        bf16_opt[i1] = bavg;
+        bf16_opt[i2] = bavg;
+    }
+}
+
+// Option S3-C: exact 6x suit-symmetry averaging for belief.b1_bias [4, 37] (cols 0..26 & 34..36).
+__global__ void __launch_bounds__(64, 2) v72_s3_proj_b1_bias_kernel(float* f32, Bf16* bf16_opt) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid >= 40) {
+        return;
+    }
+    const int z = tid / 10;
+    const int k = tid - z * 10;
+    const Sz row = static_cast<Sz>(z) * 37U;
+    Sz i0 = 0U;
+    Sz i1 = 0U;
+    Sz i2 = 0U;
+    if (k < 9) {
+        i0 = row + static_cast<Sz>(k);
+        i1 = row + static_cast<Sz>(9 + k);
+        i2 = row + static_cast<Sz>(18 + k);
+    } else {
+        i0 = row + 34U;
+        i1 = row + 35U;
+        i2 = row + 36U;
+    }
+    const float avg = (f32[i0] + f32[i1] + f32[i2]) * (1.0F / 3.0F);
+    f32[i0] = avg;
+    f32[i1] = avg;
+    f32[i2] = avg;
+    if (bf16_opt != nullptr) {
+        const Bf16 bavg = __float2bfloat16_rn(avg);
+        bf16_opt[i0] = bavg;
+        bf16_opt[i1] = bavg;
+        bf16_opt[i2] = bavg;
+    }
+}
+
+void project_s3_equiv_ptrs(
+    const V72ParamPtrs<float>& pf,
+    const V72ParamPtrs<Bf16>* pb_opt,
+    const V72ModelConfig& cfg,
+    cudaStream_t stream
+) {
+    const int W = cfg.width;
+    if (pf.pos_emb != nullptr && W > 0) {
+        const Sz total = 9U * static_cast<Sz>(W);
+        const unsigned int blks = static_cast<unsigned int>((total + 255U) / 256U);
+        v72_s3_proj_rows3xN_kernel<<<blks, 256U, 0U, stream>>>(
+            pf.pos_emb,
+            (pb_opt != nullptr) ? pb_opt->pos_emb : nullptr,
+            0,
+            9,
+            W
+        );
+    }
+    if (cfg.enable_event_gru && pf.eg_emb_table != nullptr && cfg.event_dim > 0) {
+        const int De = cfg.event_dim;
+        const Sz tot_suited = 9U * static_cast<Sz>(De);
+        const unsigned int blks_s = static_cast<unsigned int>((tot_suited + 255U) / 256U);
+        v72_s3_proj_rows3xN_kernel<<<blks_s, 256U, 0U, stream>>>(
+            pf.eg_emb_table,
+            (pb_opt != nullptr) ? pb_opt->eg_emb_table : nullptr,
+            14,
+            9,
+            De
+        );
+        const unsigned int blks_r = static_cast<unsigned int>((static_cast<Sz>(De) + 255U) / 256U);
+        v72_s3_proj_rows3xN_kernel<<<blks_r, 256U, 0U, stream>>>(
+            pf.eg_emb_table,
+            (pb_opt != nullptr) ? pb_opt->eg_emb_table : nullptr,
+            48,
+            1,
+            De
+        );
+    }
+    if (!cfg.is_priv_qcritic && pf.w_b1_red5 != nullptr && W > 0) {
+        const Sz total = static_cast<Sz>(kV72BeliefRank) * static_cast<Sz>(W);
+        const unsigned int blks = static_cast<unsigned int>((total + 255U) / 256U);
+        v72_s3_proj_rows3xN_kernel<<<blks, 256U, 0U, stream>>>(
+            pf.w_b1_red5,
+            (pb_opt != nullptr) ? pb_opt->w_b1_red5 : nullptr,
+            0,
+            kV72BeliefRank,
+            W
+        );
+    }
+    if (!cfg.is_priv_qcritic && pf.b1_bias != nullptr) {
+        v72_s3_proj_b1_bias_kernel<<<1U, 64U, 0U, stream>>>(
+            pf.b1_bias,
+            (pb_opt != nullptr) ? pb_opt->b1_bias : nullptr
+        );
+    }
+    ck(cudaGetLastError(), "v72_project_s3_equiv");
+}
+
 struct V72RegionBAdamWArgs {
     float* param_f32 = nullptr;
     Bf16* param_bf16_opt = nullptr;
     float* m_f32 = nullptr;
     float* v_f32 = nullptr;
     const float* grad_f32 = nullptr;
+    const float* init_f32_opt = nullptr;
     const std::uint32_t* nonfinite_dev_opt = nullptr;
     const std::uint8_t* live_mask4_opt = nullptr;
     const std::uint8_t* wd_mask4_opt = nullptr;
+    const std::uint8_t* v73_mask4_opt = nullptr;
     Sz n4 = 0U;
     Sz dw1_n4_beg = 0U;
     Sz dw1_n4_end = 0U;
@@ -682,10 +820,12 @@ struct V72RegionBAdamWArgs {
     Sz dw2_n4_end = 0U;
     float lr = 0.0F;
     float dw_lr_mult = 5.0F;
+    float v73_lr_mult = 1.0F;
     float beta1 = 0.9F;
     float beta2 = 0.95F;
     float eps = 1.0e-8F;
     float weight_decay = 0.01F;
+    float l2_init_wd = 0.0F;
     float bc1_inv = 1.0F;
     float bc2_inv = 1.0F;
     bool cautious_wd = false;
@@ -786,22 +926,40 @@ __global__ void __launch_bounds__(256, 4) v72_region_b_adamw_vec4_kernel(V72Regi
         if (valid && lmask != 0U) {
             const bool is_eg_dw =
                 (i >= a.dw1_n4_beg && i < a.dw1_n4_end) || (i >= a.dw2_n4_beg && i < a.dw2_n4_end);
-            const float lr_i = is_eg_dw ? (a.lr * a.dw_lr_mult) : a.lr;
+            const unsigned int v73mask = (a.v73_mask4_opt != nullptr)
+                ? (static_cast<unsigned int>(a.v73_mask4_opt[i]) & 0xFU)
+                : 0U;
+            const float base_lr = is_eg_dw ? (a.lr * a.dw_lr_mult) : a.lr;
+            const float lr0 = ((v73mask & 1U) != 0U) ? (base_lr * a.v73_lr_mult) : base_lr;
+            const float lr1 = ((v73mask & 2U) != 0U) ? (base_lr * a.v73_lr_mult) : base_lr;
+            const float lr2 = ((v73mask & 4U) != 0U) ? (base_lr * a.v73_lr_mult) : base_lr;
+            const float lr3 = ((v73mask & 8U) != 0U) ? (base_lr * a.v73_lr_mult) : base_lr;
             const float wd0 = ((wdmask & 1U) != 0U) ? a.weight_decay : 0.0F;
             const float wd1 = ((wdmask & 2U) != 0U) ? a.weight_decay : 0.0F;
             const float wd2 = ((wdmask & 4U) != 0U) ? a.weight_decay : 0.0F;
             const float wd3 = ((wdmask & 8U) != 0U) ? a.weight_decay : 0.0F;
+            const bool has_l2i = (a.init_f32_opt != nullptr && a.l2_init_wd > 0.0F);
+            const float4 wi = has_l2i ? reinterpret_cast<const float4*>(a.init_f32_opt)[i]
+                                      : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+            const float l2i0 =
+                (has_l2i && (wdmask & 1U) != 0U) ? (lr0 * a.l2_init_wd * (w.x - wi.x)) : 0.0F;
+            const float l2i1 =
+                (has_l2i && (wdmask & 2U) != 0U) ? (lr1 * a.l2_init_wd * (w.y - wi.y)) : 0.0F;
+            const float l2i2 =
+                (has_l2i && (wdmask & 4U) != 0U) ? (lr2 * a.l2_init_wd * (w.z - wi.z)) : 0.0F;
+            const float l2i3 =
+                (has_l2i && (wdmask & 8U) != 0U) ? (lr3 * a.l2_init_wd * (w.w - wi.w)) : 0.0F;
             const float nw0 = ((lmask & 1U) != 0U)
-                ? (w.x - lr_i * u0 - v72_region_b_wd_term(w.x, u0, lr_i, wd0, a.cautious_wd))
+                ? (w.x - lr0 * u0 - v72_region_b_wd_term(w.x, u0, lr0, wd0, a.cautious_wd) - l2i0)
                 : w.x;
             const float nw1 = ((lmask & 2U) != 0U)
-                ? (w.y - lr_i * u1 - v72_region_b_wd_term(w.y, u1, lr_i, wd1, a.cautious_wd))
+                ? (w.y - lr1 * u1 - v72_region_b_wd_term(w.y, u1, lr1, wd1, a.cautious_wd) - l2i1)
                 : w.y;
             const float nw2 = ((lmask & 4U) != 0U)
-                ? (w.z - lr_i * u2 - v72_region_b_wd_term(w.z, u2, lr_i, wd2, a.cautious_wd))
+                ? (w.z - lr2 * u2 - v72_region_b_wd_term(w.z, u2, lr2, wd2, a.cautious_wd) - l2i2)
                 : w.z;
             const float nw3 = ((lmask & 8U) != 0U)
-                ? (w.w - lr_i * u3 - v72_region_b_wd_term(w.w, u3, lr_i, wd3, a.cautious_wd))
+                ? (w.w - lr3 * u3 - v72_region_b_wd_term(w.w, u3, lr3, wd3, a.cautious_wd) - l2i3)
                 : w.w;
 
             p4[i] = make_float4(nw0, nw1, nw2, nw3);
@@ -827,7 +985,8 @@ struct LayoutBuilder {
         bool col_slices = false,
         bool is_attn_head = false,
         bool is_row_sphere = false,
-        int per_head_slices = 0
+        int per_head_slices = 0,
+        bool is_v73_new_layer = false
     ) {
         cur = align_up(cur, kAlignElems);
         const Sz off = cur;
@@ -848,6 +1007,7 @@ struct LayoutBuilder {
              col_slices,
              is_attn_head,
              is_row_sphere,
+             is_v73_new_layer,
              rad_whole,
              rad_ph}
         );
@@ -878,6 +1038,7 @@ struct LayoutOffsets {
     Sz w_tile_edit = 0U;
     Sz w_seat = 0U;
     Sz w_glob = 0U;
+    Sz w_hero_seat = 0U;
     Sz w_scorer_mid = 0U;
     Sz w_critic_in = 0U;
     Sz w_sb1 = 0U;
@@ -885,6 +1046,7 @@ struct LayoutOffsets {
 
     // Region B: AdamW params
     Sz w_stem = 0U;
+    Sz w_stem_ext = 0U;
     Sz pos_emb = 0U;
     Sz gamma_stem = 0U;
     Sz eg_emb_table = 0U, eg_dw1_w = 0U, eg_dw1_b = 0U, eg_dw2_w = 0U, eg_dw2_b = 0U;
@@ -898,14 +1060,19 @@ struct LayoutOffsets {
     Sz loop_emb[kV72MaxRecLoops]{};
     Sz gamma_final = 0U;
     Sz kind_emb = 0U, scal_emb = 0U, null_prim = 0U, null_seat = 0U;
-    Sz edit_cnt_emb = 0U, edit_red_emb = 0U, b_scorer = 0U, b_scorer_mid = 0U;
+    Sz edit_cnt_emb = 0U, edit_red_emb = 0U;
+    Sz chi_geom_emb = 0U, w_cand_feat = 0U, w_cand_direct = 0U;
+    Sz b_scorer = 0U, b_scorer_mid = 0U;
     Sz w_scorer_out = 0U, b_scorer_out = 0U;
     Sz w_q_rank4 = 0U, b_q_rank4 = 0U;
     Sz w_q_rank4_opp = 0U, b_q_rank4_opp = 0U;
+    Sz w_q_pub_rank4 = 0U, b_q_pub_rank4 = 0U;
     Sz pma_seeds = 0U, b_critic_in = 0U, alpha_sb1 = 0U, alpha_sb2 = 0U;
     Sz w_rank4 = 0U, b_rank4 = 0U, w_hlgauss = 0U, b_hlgauss = 0U;
     Sz w_b1_seat = 0U, w_b1_tile = 0U, w_b1_red5 = 0U, b1_bias = 0U;
     Sz w_b2_wait = 0U, b_b2_wait = 0U, w_b2_danger = 0U, b_b2_danger = 0U;
+    Sz w_cand_target = 0U, b_cand_target = 0U;
+    Sz w_read_opp = 0U, b_read_opp = 0U, w_read_tile = 0U, b_read_tile = 0U;
 
     Sz muon_numel = 0U;
     Sz adamw_numel = 0U;
@@ -942,6 +1109,9 @@ LayoutOffsets build_layout(const V72ModelConfig& c, bool enable_qboost_4seat, La
     o.w_tile_edit = lb.add_muon("scorer.w_tile_edit", W, W, 1);
     o.w_seat = lb.add_muon("scorer.w_seat", W, W, 1);
     o.w_glob = lb.add_muon("scorer.w_glob", W, W, 1);
+    if (c.is_v73_wire()) {
+        o.w_hero_seat = lb.add_muon("scorer.w_hero_seat", W, W, 1, false, false, false, 0, true);
+    }
     o.w_scorer_mid = lb.add_muon("scorer.w_mid", W, W, 1);
     o.w_critic_in = lb.add_muon("critic.w_in", W, 4 * W, 1);
     o.w_sb1 = lb.add_muon("critic.w_sb1", W, W, 1, false, false, true, 0);
@@ -952,6 +1122,9 @@ LayoutOffsets build_layout(const V72ModelConfig& c, bool enable_qboost_4seat, La
     // Region B: AdamW params (embeddings, stem, GRU, norms, biases, output heads)
     const Sz wu = static_cast<Sz>(W);
     o.w_stem = lb.add_adam("stem.w", {wu, static_cast<Sz>(c.wire_width)});
+    if (c.is_v73_wire()) {
+        o.w_stem_ext = lb.add_adam("stem.w_ext", {wu, static_cast<Sz>(c.tok_ext_cols())});
+    }
     o.pos_emb = lb.add_adam("stem.pos_emb", {39U, wu});
     o.gamma_stem = lb.add_adam("stem.gamma", {wu});
 
@@ -976,7 +1149,10 @@ LayoutOffsets build_layout(const V72ModelConfig& c, bool enable_qboost_4seat, La
         o.gamma_q[l] = lb.add_adam(p + "gamma_q", {wu});
         o.gamma_k[l] = lb.add_adam(p + "gamma_k", {wu});
         if (c.enable_graph_bias) {
-            o.b_graph[l] = lb.add_adam(p + "b_graph", {static_cast<Sz>(H), 16U});
+            o.b_graph[l] = lb.add_adam(
+                p + "b_graph",
+                {static_cast<Sz>(H), static_cast<Sz>(c.graph_edge_types())}
+            );
         }
         o.gamma_pre_ffn[l] = lb.add_adam(p + "gamma_pre_ffn", {wu});
     }
@@ -998,6 +1174,15 @@ LayoutOffsets build_layout(const V72ModelConfig& c, bool enable_qboost_4seat, La
     o.null_seat = lb.add_adam("scorer.null_seat", {wu});
     o.edit_cnt_emb = lb.add_adam("scorer.edit_cnt_emb", {4U, wu});
     o.edit_red_emb = lb.add_adam("scorer.edit_red_emb", {wu});
+    if (c.is_v73_wire()) {
+        o.chi_geom_emb = lb.add_adam("scorer.chi_geom_emb", {3U, wu});
+        o.w_cand_feat =
+            lb.add_adam("scorer.w_cand_feat", {wu, static_cast<Sz>(c.cand_feat_cols())});
+        if (c.enable_cand_direct && !c.is_priv_qcritic) {
+            o.w_cand_direct =
+                lb.add_adam("scorer.w_cand_direct", {13U, static_cast<Sz>(c.cand_feat_cols())});
+        }
+    }
     o.b_scorer = lb.add_adam("scorer.b", {wu});
     o.b_scorer_mid = lb.add_adam("scorer.b_mid", {wu});
     o.w_scorer_out = lb.add_adam("scorer.w_out", {wu});
@@ -1009,6 +1194,10 @@ LayoutOffsets build_layout(const V72ModelConfig& c, bool enable_qboost_4seat, La
             o.w_q_rank4_opp = lb.add_adam("scorer.w_q_rank4_opp", {12U, wu});
             o.b_q_rank4_opp = lb.add_adam("scorer.b_q_rank4_opp", {12U});
         }
+    }
+    if (!c.is_priv_qcritic && c.enable_actor_q_pub_rank4) {
+        o.w_q_pub_rank4 = lb.add_adam("scorer.w_q_pub_rank4", {4U, wu});
+        o.b_q_pub_rank4 = lb.add_adam("scorer.b_q_pub_rank4", {4U});
     }
 
     o.pma_seeds = lb.add_adam("critic.pma_seeds", {4U, wu});
@@ -1029,6 +1218,20 @@ LayoutOffsets build_layout(const V72ModelConfig& c, bool enable_qboost_4seat, La
         o.b_b2_wait = lb.add_adam("belief.b_b2_wait", {3U});
         o.w_b2_danger = lb.add_adam("belief.w_b2_danger", {3U, wu});
         o.b_b2_danger = lb.add_adam("belief.b_b2_danger", {3U});
+        if (c.enable_reading_heads) {
+            o.w_read_opp =
+                lb.add_adam("reading.w_opp_seat", {static_cast<Sz>(kV73ReadingOppDim), wu});
+            o.b_read_opp = lb.add_adam("reading.b_opp_seat", {static_cast<Sz>(kV73ReadingOppDim)});
+            o.w_read_tile =
+                lb.add_adam("reading.w_tile_dpts", {static_cast<Sz>(kV73ReadingTileDim), wu});
+            o.b_read_tile =
+                lb.add_adam("reading.b_tile_dpts", {static_cast<Sz>(kV73ReadingTileDim)});
+        }
+        if (c.enable_cand_target) {
+            o.w_cand_target =
+                lb.add_adam("cand_target.w", {static_cast<Sz>(kV73CandTargetDim), wu});
+            o.b_cand_target = lb.add_adam("cand_target.b", {static_cast<Sz>(kV73CandTargetDim)});
+        }
     }
 
     o.total_numel = align_up(lb.cur, kAlignElems);
@@ -1048,6 +1251,7 @@ V72ParamPtrs<T> bind_ptrs(
         return p;
     }
     p.w_stem = base + o.w_stem;
+    p.w_stem_ext = c.is_v73_wire() ? (base + o.w_stem_ext) : nullptr;
     p.pos_emb = base + o.pos_emb;
     p.gamma_stem = base + o.gamma_stem;
     if (c.enable_event_gru) {
@@ -1089,12 +1293,20 @@ V72ParamPtrs<T> bind_ptrs(
     p.w_tile_edit = base + o.w_tile_edit;
     p.w_seat = base + o.w_seat;
     p.w_glob = base + o.w_glob;
+    p.w_hero_seat = c.is_v73_wire() ? (base + o.w_hero_seat) : nullptr;
     p.kind_emb = base + o.kind_emb;
     p.scal_emb = base + o.scal_emb;
     p.null_prim = base + o.null_prim;
     p.null_seat = base + o.null_seat;
     p.edit_cnt_emb = base + o.edit_cnt_emb;
     p.edit_red_emb = base + o.edit_red_emb;
+    if (c.is_v73_wire()) {
+        p.chi_geom_emb = base + o.chi_geom_emb;
+        p.w_cand_feat = base + o.w_cand_feat;
+        if (c.enable_cand_direct && !c.is_priv_qcritic) {
+            p.w_cand_direct = base + o.w_cand_direct;
+        }
+    }
     p.b_scorer = base + o.b_scorer;
     p.w_scorer_mid = base + o.w_scorer_mid;
     p.b_scorer_mid = base + o.b_scorer_mid;
@@ -1107,6 +1319,10 @@ V72ParamPtrs<T> bind_ptrs(
             p.w_q_rank4_opp = base + o.w_q_rank4_opp;
             p.b_q_rank4_opp = base + o.b_q_rank4_opp;
         }
+    }
+    if (!c.is_priv_qcritic && c.enable_actor_q_pub_rank4) {
+        p.w_q_pub_rank4 = base + o.w_q_pub_rank4;
+        p.b_q_pub_rank4 = base + o.b_q_pub_rank4;
     }
     p.pma_seeds = base + o.pma_seeds;
     p.w_critic_in = base + o.w_critic_in;
@@ -1128,6 +1344,16 @@ V72ParamPtrs<T> bind_ptrs(
         p.b_b2_wait = base + o.b_b2_wait;
         p.w_b2_danger = base + o.w_b2_danger;
         p.b_b2_danger = base + o.b_b2_danger;
+        if (c.enable_reading_heads) {
+            p.w_read_opp = base + o.w_read_opp;
+            p.b_read_opp = base + o.b_read_opp;
+            p.w_read_tile = base + o.w_read_tile;
+            p.b_read_tile = base + o.b_read_tile;
+        }
+        if (c.enable_cand_target) {
+            p.w_cand_target = base + o.w_cand_target;
+            p.b_cand_target = base + o.b_cand_target;
+        }
     }
     return p;
 }
@@ -1156,8 +1382,10 @@ V72ModelParams& V72ModelParams::operator=(V72ModelParams&& o) noexcept {
     weight_bf16 = std::exchange(o.weight_bf16, nullptr);
     grad_f32 = std::exchange(o.grad_f32, nullptr);
     ema_f32 = std::exchange(o.ema_f32, nullptr);
+    init_f32 = std::exchange(o.init_f32, nullptr);
     adam_live_lane_mask4 = std::exchange(o.adam_live_lane_mask4, nullptr);
     adam_wd_lane_mask4 = std::exchange(o.adam_wd_lane_mask4, nullptr);
+    adam_v73_lane_mask4 = std::exchange(o.adam_v73_lane_mask4, nullptr);
     hyperball_radii_f32 = std::exchange(o.hyperball_radii_f32, nullptr);
     hyperball_radii_count = std::exchange(o.hyperball_radii_count, 0U);
     f32 = std::exchange(o.f32, {});
@@ -1178,18 +1406,24 @@ void V72ModelParams::free_all() noexcept {
         (void)cudaFree(grad_f32);
     if (ema_f32 != nullptr)
         (void)cudaFree(ema_f32);
+    if (init_f32 != nullptr)
+        (void)cudaFree(init_f32);
     if (adam_live_lane_mask4 != nullptr)
         (void)cudaFree(adam_live_lane_mask4);
     if (adam_wd_lane_mask4 != nullptr)
         (void)cudaFree(adam_wd_lane_mask4);
+    if (adam_v73_lane_mask4 != nullptr)
+        (void)cudaFree(adam_v73_lane_mask4);
     if (hyperball_radii_f32 != nullptr)
         (void)cudaFree(hyperball_radii_f32);
     master_f32 = nullptr;
     weight_bf16 = nullptr;
     grad_f32 = nullptr;
     ema_f32 = nullptr;
+    init_f32 = nullptr;
     adam_live_lane_mask4 = nullptr;
     adam_wd_lane_mask4 = nullptr;
+    adam_v73_lane_mask4 = nullptr;
     hyperball_radii_f32 = nullptr;
     hyperball_radii_count = 0U;
     f32 = {};
@@ -1231,11 +1465,13 @@ void V72ModelParams::allocate_and_init(
         const Sz adam_n4 = adamw_numel / 4U;
         std::vector<std::uint8_t> h_live(adam_n4, 0U);
         std::vector<std::uint8_t> h_wd(adam_n4, 0U);
+        std::vector<std::uint8_t> h_v73(adam_n4, 0U);
         for (const auto& sl : slices) {
             if (sl.offset < muon_numel) {
                 continue;
             }
             const bool allow_wd = !is_no_wd_region_b_param(sl);
+            const bool is_v73 = is_v73_new_layer_region_b_param(sl.name);
             const Sz rel0 = sl.offset - muon_numel;
             for (Sz k = 0U; k < sl.numel; ++k) {
                 const Sz idx = rel0 + k;
@@ -1247,15 +1483,21 @@ void V72ModelParams::allocate_and_init(
                     if (allow_wd) {
                         h_wd[q] |= bit;
                     }
+                    if (is_v73) {
+                        h_v73[q] |= bit;
+                    }
                 }
             }
         }
         ck(cudaMalloc(&adam_live_lane_mask4, adam_n4), "v72 malloc adam_live_lane_mask4");
         ck(cudaMalloc(&adam_wd_lane_mask4, adam_n4), "v72 malloc adam_wd_lane_mask4");
+        ck(cudaMalloc(&adam_v73_lane_mask4, adam_n4), "v72 malloc adam_v73_lane_mask4");
         ck(cudaMemcpy(adam_live_lane_mask4, h_live.data(), adam_n4, cudaMemcpyHostToDevice),
            "v72 upload adam_live_lane_mask4");
         ck(cudaMemcpy(adam_wd_lane_mask4, h_wd.data(), adam_n4, cudaMemcpyHostToDevice),
            "v72 upload adam_wd_lane_mask4");
+        ck(cudaMemcpy(adam_v73_lane_mask4, h_v73.data(), adam_n4, cudaMemcpyHostToDevice),
+           "v72 upload adam_v73_lane_mask4");
     }
     if (hyperball_radii_count > 0U) {
         ck(cudaMalloc(&hyperball_radii_f32, hyperball_radii_count * sizeof(float)),
@@ -1284,7 +1526,12 @@ void V72ModelParams::allocate_and_init(
             name.find("rec.loop_emb.") != std::string::npos || name == "belief.b1_bias" ||
             name == "belief.b_b2_wait" || name == "belief.b_b2_danger" ||
             name == "event_gru.dw1_b" || name == "event_gru.dw2_b" || name == "event_gru.gru_bx" ||
-            name == "event_gru.gru_bh") {
+            name == "event_gru.gru_bh" || name == "stem.w_ext" || name == "scorer.w_hero_seat" ||
+            name == "scorer.chi_geom_emb" || name == "scorer.w_cand_feat" ||
+            name == "scorer.w_cand_direct" || name == "scorer.w_q_pub_rank4" ||
+            name == "scorer.b_q_pub_rank4" || name == "cand_target.w" || name == "cand_target.b" ||
+            name == "reading.w_opp_seat" || name == "reading.b_opp_seat" ||
+            name == "reading.w_tile_dpts" || name == "reading.b_tile_dpts") {
             return true;
         }
         // Match explicit bias names whose suffix after '.' starts with 'b' (e.g. scorer.b,
@@ -1364,18 +1611,73 @@ void V72ModelParams::allocate_and_init(
 
     ck(cudaMemcpy(master_f32, h.data(), total_numel * sizeof(float), cudaMemcpyHostToDevice),
        "v72 upload master_f32");
-    if (ema_f32 != nullptr) {
-        ck(cudaMemcpy(ema_f32, master_f32, total_numel * sizeof(float), cudaMemcpyDeviceToDevice),
-           "v72 init ema");
-    }
 
     f32 = bind_ptrs(master_f32, cfg, enable_qboost_4seat, o);
     bf16 = bind_ptrs(weight_bf16, cfg, enable_qboost_4seat, o);
     grad = bind_ptrs(grad_f32, cfg, enable_qboost_4seat, o);
     ema = bind_ptrs(ema_f32, cfg, enable_qboost_4seat, o);
+    if (ema_f32 != nullptr) {
+        ck(cudaMemcpy(ema_f32, master_f32, total_numel * sizeof(float), cudaMemcpyDeviceToDevice),
+           "v72 init ema");
+    }
+    if (cfg.enable_s3_equiv) {
+        v72_project_s3_equiv(*this, nullptr);
+    }
     refresh_hyperball_radii(nullptr);
     sync_bf16_from_f32(nullptr);
     ck(cudaDeviceSynchronize(), "v72 sync init");
+}
+
+void V72ModelParams::snapshot_init_f32(cudaStream_t stream) {
+    if (master_f32 == nullptr || total_numel == 0U) {
+        return;
+    }
+    if (init_f32 == nullptr) {
+        ck(cudaMalloc(&init_f32, total_numel * sizeof(float)), "v72 malloc init_f32");
+    }
+    ck(cudaMemcpyAsync(
+           init_f32,
+           master_f32,
+           total_numel * sizeof(float),
+           cudaMemcpyDeviceToDevice,
+           stream
+       ),
+       "v72 snapshot init_f32");
+}
+
+void v72_project_s3_equiv(V72ModelParams& params, cudaStream_t stream) {
+    if (params.master_f32 == nullptr) {
+        return;
+    }
+    project_s3_equiv_ptrs(
+        params.f32,
+        (params.weight_bf16 != nullptr) ? &params.bf16 : nullptr,
+        params.cfg,
+        stream
+    );
+    if (params.ema_f32 != nullptr) {
+        project_s3_equiv_ptrs(params.ema, nullptr, params.cfg, stream);
+    }
+}
+
+void v72_project_s3_equiv_flat(
+    const V72ModelParams& ref_params,
+    float* flat_f32,
+    cudaStream_t stream
+) {
+    if (ref_params.master_f32 == nullptr || flat_f32 == nullptr) {
+        return;
+    }
+    const float* base = ref_params.master_f32;
+    auto remap = [base, flat_f32](const float* p) noexcept -> float* {
+        return (p != nullptr) ? (flat_f32 + (p - base)) : nullptr;
+    };
+    V72ParamPtrs<float> pf{};
+    pf.pos_emb = remap(ref_params.f32.pos_emb);
+    pf.eg_emb_table = remap(ref_params.f32.eg_emb_table);
+    pf.w_b1_red5 = remap(ref_params.f32.w_b1_red5);
+    pf.b1_bias = remap(ref_params.f32.b1_bias);
+    project_s3_equiv_ptrs(pf, nullptr, ref_params.cfg, stream);
 }
 
 void V72ModelParams::refresh_hyperball_radii(cudaStream_t stream) const {
@@ -1448,12 +1750,16 @@ void V72ModelParams::update_ema(float beta, cudaStream_t stream) const {
     v72_ema_update_kernel<<<blocks, 256U, 0U, stream>>>(ema_f32, master_f32, beta, total_numel);
 }
 
-void V72ModelParams::save_safetensors(
+namespace {
+
+void save_flat_safetensors_dev(
+    const V72ModelConfig& cfg,
+    const std::vector<V72TensorSlice>& slices,
+    Sz total_numel,
+    const float* src_dev,
     const std::string& path,
-    bool use_ema,
     const std::map<std::string, std::string>* metadata
-) const {
-    const float* src_dev = (use_ema && ema_f32 != nullptr) ? ema_f32 : master_f32;
+) {
     std::vector<float> h(total_numel);
     ck(cudaMemcpy(h.data(), src_dev, total_numel * sizeof(float), cudaMemcpyDeviceToHost),
        "v72 save_safetensors download");
@@ -1472,10 +1778,10 @@ void V72ModelParams::save_safetensors(
     if (metadata != nullptr) {
         merged_meta = *metadata;
     }
-    const bool is_v6_wire = (!cfg.is_priv_qcritic && cfg.wire_width == kV72PublicWireWidth) ||
+    const bool is_v6_or_v7_wire = (!cfg.is_priv_qcritic && cfg.wire_width == kV72PublicWireWidth) ||
         (cfg.is_priv_qcritic && cfg.wire_width == kV72PrivWireWidth);
-    if (is_v6_wire) {
-        merged_meta.try_emplace("wire_version", "6");
+    if (is_v6_or_v7_wire) {
+        merged_meta.try_emplace("wire_version", std::to_string(cfg.wire_version));
         merged_meta.try_emplace("wire_features_v2", "true");
     }
 
@@ -1560,46 +1866,14 @@ void V72ModelParams::save_safetensors(
     }
 }
 
-bool read_v72_safetensors_metadata_gen(const std::string& path, std::int64_t& gen_out);
-
-bool read_v72_safetensors_metadata_gen(const std::string& path, std::int64_t& gen_out) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        throw std::runtime_error("v72 read_safetensors_metadata_gen: cannot open " + path);
-    }
-    std::uint64_t hlen = 0ULL;
-    in.read(reinterpret_cast<char*>(&hlen), 8);
-    if (!in.good() || hlen == 0ULL || hlen > (64ULL << 20U)) {
-        throw std::runtime_error(
-            "v72 read_safetensors_metadata_gen: invalid header length in " + path
-        );
-    }
-    std::string hstr(static_cast<Sz>(hlen), '\0');
-    in.read(hstr.data(), static_cast<std::streamsize>(hlen));
-    if (!in.good()) {
-        throw std::runtime_error("v72 read_safetensors_metadata_gen: truncated header in " + path);
-    }
-    std::unordered_map<std::string, std::string> meta;
-    (void)parse_safetensors_header(hstr, &meta);
-    const auto it = meta.find("gen");
-    if (it == meta.end() || it->second.empty()) {
-        return false;
-    }
-    std::int64_t parsed = 0;
-    const char* const beg = it->second.data();
-    const char* const end = beg + it->second.size();
-    const auto [ptr, ec] = std::from_chars(beg, end, parsed);
-    if (ec != std::errc{} || ptr != end) {
-        throw std::runtime_error(
-            "v72 read_safetensors_metadata_gen: invalid __metadata__[\"gen\"]=\"" + it->second +
-            "\" in " + path
-        );
-    }
-    gen_out = parsed;
-    return true;
-}
-
-void V72ModelParams::load_safetensors(const std::string& path, bool load_into_ema) const {
+void load_flat_safetensors_dev(
+    const V72ModelConfig& cfg,
+    const std::vector<V72TensorSlice>& slices,
+    Sz total_numel,
+    const std::string& path,
+    float* dst_dev,
+    bool apply_metadata
+) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         throw std::runtime_error("v72 load_safetensors: cannot open " + path);
@@ -1616,18 +1890,18 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
     }
     std::unordered_map<std::string, std::string> meta;
     const auto entries = parse_safetensors_header(hstr, &meta);
-    // V72-DEF-5: auto-detect privq_factorization_a from checkpoint __metadata__ when present
-    // (preserves caller default when absent).
-    const auto mit = meta.find("privq_factorization_a");
-    if (mit != meta.end()) {
-        std::string v = mit->second;
-        for (char& ch : v) {
-            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        }
-        if (v == "1" || v == "true") {
-            apply_metadata_privq_fact_a(const_cast<V72ModelConfig&>(cfg), true);
-        } else if (v == "0" || v == "false") {
-            apply_metadata_privq_fact_a(const_cast<V72ModelConfig&>(cfg), false);
+    if (apply_metadata) {
+        const auto mit = meta.find("privq_factorization_a");
+        if (mit != meta.end()) {
+            std::string v = mit->second;
+            for (char& ch : v) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            if (v == "1" || v == "true") {
+                apply_metadata_privq_fact_a(const_cast<V72ModelConfig&>(cfg), true);
+            } else if (v == "0" || v == "false") {
+                apply_metadata_privq_fact_a(const_cast<V72ModelConfig&>(cfg), false);
+            }
         }
     }
     const std::streamoff data_base = static_cast<std::streamoff>(8ULL + hlen);
@@ -1636,7 +1910,6 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
     const Sz payload_bytes = (file_end >= data_base) ? static_cast<Sz>(file_end - data_base) : 0U;
 
     std::vector<float> h(total_numel, 0.0F);
-    float* dst_dev = (load_into_ema && ema_f32 != nullptr) ? ema_f32 : master_f32;
     ck(cudaMemcpy(h.data(), dst_dev, total_numel * sizeof(float), cudaMemcpyDeviceToHost),
        "v72 load_safetensors pre-read");
 
@@ -1654,8 +1927,7 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
     for (const auto& s : slices) {
         const auto it = entries.find(s.name);
         if (it == entries.end()) {
-            if (s.name == "scorer.w_q_rank4_opp" || s.name == "scorer.b_q_rank4_opp") {
-                // Backwards-compatible zero-init when loading older [4, W] PrivQ checkpoints!
+            if (is_optional_zero_init_load_key(s.name)) {
                 std::fill(
                     h.begin() + static_cast<std::ptrdiff_t>(s.offset),
                     h.begin() + static_cast<std::ptrdiff_t>(s.offset + s.numel),
@@ -1680,11 +1952,6 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
             const bool is_stem2d =
                 (s.name == "stem.w" && s.shape.size() == 2U && ent.shape.size() == 2U &&
                  ent.shape[0] == s.shape[0]);
-            // Zero-init backward-compatible stem.w expansion:
-            //   v4 pub:  96  -> 112 or 128 (cols 0..95 copied verbatim, new cols exact 0.0F)
-            //   v5 pub:  112 -> 128        (cols 0..111 copied verbatim, cols 112..127 exact 0.0F)
-            //   v4 priv: 104 -> 128 or 144 (0..95 copied, priv 96..103 -> 112..119 or 128..135)
-            //   v5 priv: 128 -> 144        (0..111 copied, priv 112..127 -> 128..143, 112..127 = 0)
             const bool is_leg_pub_v4 = is_stem2d && !cfg.is_priv_qcritic && ent.shape[1] == 96U &&
                 (s.shape[1] == 112U || s.shape[1] == 128U);
             const bool is_leg_pub_v5 =
@@ -1754,6 +2021,85 @@ void V72ModelParams::load_safetensors(const std::string& path, bool load_into_em
     }
     ck(cudaMemcpy(dst_dev, h.data(), total_numel * sizeof(float), cudaMemcpyHostToDevice),
        "v72 load_safetensors upload");
+}
+
+}  // namespace
+
+void V72ModelParams::save_safetensors(
+    const std::string& path,
+    bool use_ema,
+    const std::map<std::string, std::string>* metadata
+) const {
+    const float* src_dev = (use_ema && ema_f32 != nullptr) ? ema_f32 : master_f32;
+    save_flat_safetensors_dev(cfg, slices, total_numel, src_dev, path, metadata);
+}
+
+void V72ModelParams::save_init_safetensors(
+    const std::string& path,
+    const std::map<std::string, std::string>* metadata
+) const {
+    if (init_f32 == nullptr || total_numel == 0U) {
+        throw std::runtime_error(
+            "v72 save_init_safetensors: init_f32 not snapshotted (call snapshot_init_f32 first)"
+        );
+    }
+    save_flat_safetensors_dev(cfg, slices, total_numel, init_f32, path, metadata);
+}
+
+void V72ModelParams::load_init_safetensors(const std::string& path) {
+    if (total_numel == 0U) {
+        throw std::runtime_error("v72 load_init_safetensors: model params not allocated");
+    }
+    if (init_f32 == nullptr) {
+        ck(cudaMalloc(&init_f32, total_numel * sizeof(float)), "v72 malloc init_f32");
+        ck(cudaMemset(init_f32, 0, total_numel * sizeof(float)), "v72 zero init_f32");
+    }
+    load_flat_safetensors_dev(cfg, slices, total_numel, path, init_f32, false);
+    ck(cudaDeviceSynchronize(), "v72 load_init_safetensors sync");
+}
+
+bool read_v72_safetensors_metadata_gen(const std::string& path, std::int64_t& gen_out);
+
+bool read_v72_safetensors_metadata_gen(const std::string& path, std::int64_t& gen_out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("v72 read_safetensors_metadata_gen: cannot open " + path);
+    }
+    std::uint64_t hlen = 0ULL;
+    in.read(reinterpret_cast<char*>(&hlen), 8);
+    if (!in.good() || hlen == 0ULL || hlen > (64ULL << 20U)) {
+        throw std::runtime_error(
+            "v72 read_safetensors_metadata_gen: invalid header length in " + path
+        );
+    }
+    std::string hstr(static_cast<Sz>(hlen), '\0');
+    in.read(hstr.data(), static_cast<std::streamsize>(hlen));
+    if (!in.good()) {
+        throw std::runtime_error("v72 read_safetensors_metadata_gen: truncated header in " + path);
+    }
+    std::unordered_map<std::string, std::string> meta;
+    (void)parse_safetensors_header(hstr, &meta);
+    const auto it = meta.find("gen");
+    if (it == meta.end() || it->second.empty()) {
+        return false;
+    }
+    std::int64_t parsed = 0;
+    const char* const beg = it->second.data();
+    const char* const end = beg + it->second.size();
+    const auto [ptr, ec] = std::from_chars(beg, end, parsed);
+    if (ec != std::errc{} || ptr != end) {
+        throw std::runtime_error(
+            "v72 read_safetensors_metadata_gen: invalid __metadata__[\"gen\"]=\"" + it->second +
+            "\" in " + path
+        );
+    }
+    gen_out = parsed;
+    return true;
+}
+
+void V72ModelParams::load_safetensors(const std::string& path, bool load_into_ema) const {
+    float* dst_dev = (load_into_ema && ema_f32 != nullptr) ? ema_f32 : master_f32;
+    load_flat_safetensors_dev(cfg, slices, total_numel, path, dst_dev, true);
     if (!load_into_ema) {
         if (ema_f32 != nullptr) {
             // Keep EMA weights synchronized with loaded master weights so single-GPU RL /
@@ -2012,10 +2358,12 @@ void V72ModelWorkspace::allocate(
     cublas_ws_bytes =
         gh200::v72_use_gh200_opt() ? gh200::v72_gh200_cublas_ws_bytes() : (32U * 1024U * 1024U);
     ck(cudaMalloc(&cublas_ws, cublas_ws_bytes), "V72ModelWorkspace cublas_ws");
+    ck(cudaMemset(cublas_ws, 0, cublas_ws_bytes), "v72 zero cublas_ws");
     (void)cublasSetWorkspace(cublas, cublas_ws, cublas_ws_bytes);
     (void)cublasSetMathMode(cublas, CUBLAS_DEFAULT_MATH);
+    const int max_ev = cfg.effective_max_events();
     if (cfg.enable_event_gru) {
-        EventGruConfig ecfg{max_b, kV72MaxEvents, cfg.event_dim, cfg.event_conv_k, false};
+        EventGruConfig ecfg{max_b, max_ev, cfg.event_dim, cfg.event_conv_k, false};
         eg_ws_floats = v72_event_gru_workspace_floats(ecfg, !inference_only);
         ck(cudaMalloc(&eg_ws_buf, eg_ws_floats * sizeof(float)), "v72 eg_ws_buf");
         ck(cudaMemset(eg_ws_buf, 0, eg_ws_floats * sizeof(float)), "v72 zero eg_ws_buf");
@@ -2038,6 +2386,7 @@ void V72ModelWorkspace::allocate(
     };
 
     const Sz o_xwire = reserve(R * static_cast<Sz>(cfg.wire_width), 2U);
+    const Sz o_xext = cfg.is_v73_wire() ? reserve(R * static_cast<Sz>(cfg.tok_ext_cols()), 2U) : 0U;
     const Sz o_stsp = reserve(R * W, 2U);
     const Sz o_stpre = reserve(R * W, 2U);
     const Sz o_stnorm = reserve(R * W, 2U);
@@ -2046,7 +2395,7 @@ void V72ModelWorkspace::allocate(
     const Sz o_egtok_b = reserve(R * 2U * De, 2U);
     const Sz o_egproj = reserve(R * W, 2U);
     const bool save_eg = cfg.enable_event_gru && !inference_only;
-    const Sz eg_tbd = static_cast<Sz>(kV72MaxEvents) * B * De;
+    const Sz eg_tbd = static_cast<Sz>(max_ev) * B * De;
     const Sz o_eg_x0 = save_eg ? reserve(eg_tbd, 4U) : 0U;
     const Sz o_eg_c1 = save_eg ? reserve(eg_tbd, 4U) : 0U;
     const Sz o_eg_c2 = save_eg ? reserve(eg_tbd, 4U) : 0U;
@@ -2139,12 +2488,17 @@ void V72ModelWorkspace::allocate(
     const Sz o_tedit = reserve(B * 34U * W, 2U);
     const Sz o_sproj = reserve(B * 4U * W, 2U);
     const Sz o_gproj = reserve(B * W, 2U);
+    const Sz o_hsproj = cfg.is_v73_wire() ? reserve(B * W, 2U) : 0U;
     const Sz o_shpre = reserve(C * W, 2U);
     const Sz o_shact = reserve(C * W, 2U);
     const Sz o_smpre = reserve(C * W, 2U);
     const Sz o_smact = reserve(C * W, 2U);
     const Sz o_lraw = reserve(C, 4U);
     const Sz o_lout = reserve(C, 4U);
+    const bool has_ct = (!cfg.is_priv_qcritic && cfg.enable_cand_target);
+    const Sz o_ctlog = has_ct ? reserve(C * static_cast<Sz>(kV73CandTargetDim), 4U) : 0U;
+    const bool has_qpub = (!cfg.is_priv_qcritic && cfg.enable_actor_q_pub_rank4);
+    const Sz o_qpub = has_qpub ? reserve(C * 4U, 4U) : 0U;
     const bool has_dq = (cfg.is_priv_qcritic && cfg.enable_dist_q_rank4);
     const bool has_dq_opp = has_dq && enable_qboost_4seat;
     const Sz o_qrk4 = has_dq ? reserve(C * 4U, 4U) : 0U;
@@ -2169,11 +2523,14 @@ void V72ModelWorkspace::allocate(
     const Sz o_b1p = reserve(B * 4U * 37U, 4U);
     const Sz o_b2w = reserve(B * 3U * 34U, 4U);
     const Sz o_b2d = reserve(B * 3U * 34U, 4U);
+    const bool has_rd = (!cfg.is_priv_qcritic && cfg.enable_reading_heads);
+    const Sz o_rd_opp = has_rd ? reserve(B * 3U * static_cast<Sz>(kV73ReadingOppDim), 4U) : 0U;
+    const Sz o_rd_tile = has_rd ? reserve(B * 34U * static_cast<Sz>(kV73ReadingTileDim), 4U) : 0U;
 
     const bool tr = !inference_only;
     const bool need_b_scratch = tr || !cfg.is_priv_qcritic;
     const Sz o_denc = tr ? reserve(R * W, 4U) : 0U;
-    const Sz o_dw0 = reserve(R * W, 2U);  // also forward W_o/W_down scratch
+    const Sz o_dw0 = reserve(R * W, 2U);  // also forward W_o/W_down/ext_proj/hero_seat scratch
     const Sz o_dw1 = tr ? reserve(R * W, 2U) : 0U;
     const Sz o_d4w = tr ? reserve(R * 4U * W, 2U) : 0U;
     const Sz o_d2f = tr ? reserve(R * 2U * F, 2U) : 0U;
@@ -2194,10 +2551,18 @@ void V72ModelWorkspace::allocate(
     const Sz o_dtef = tr ? reserve(B * 34U * W, 4U) : 0U;
     const Sz o_dspf = tr ? reserve(B * 4U * W, 4U) : 0U;
     const Sz o_dgpf = tr ? reserve(B * W, 4U) : 0U;
+    const Sz o_dhspf = (tr && cfg.is_v73_wire()) ? reserve(B * W, 4U) : 0U;
     const Sz o_dtpb = tr ? reserve(B * 34U * W, 2U) : 0U;
     const Sz o_dteb = tr ? reserve(B * 34U * W, 2U) : 0U;
     const Sz o_dspb = tr ? reserve(B * 4U * W, 2U) : 0U;
     const Sz o_dgpb = tr ? reserve(B * W, 2U) : 0U;
+    const Sz o_dhspb = (tr && cfg.is_v73_wire()) ? reserve(B * W, 2U) : 0U;
+    const Sz o_dct = (tr && has_ct) ? reserve(C * static_cast<Sz>(kV73CandTargetDim), 4U) : 0U;
+    const Sz o_dqpub = (tr && has_qpub) ? reserve(C * 4U, 4U) : 0U;
+    const Sz o_drd_opp =
+        (tr && has_rd) ? reserve(B * 3U * static_cast<Sz>(kV73ReadingOppDim), 4U) : 0U;
+    const Sz o_drd_tile =
+        (tr && has_rd) ? reserve(B * 34U * static_cast<Sz>(kV73ReadingTileDim), 4U) : 0U;
     const Sz o_dtib =
         need_b_scratch ? reserve(B * 34U * W, 2U) : 0U;  // also forward B1 tok scratch
     const Sz o_dseb = tr ? reserve(B * 4U * W, 2U) : 0U;
@@ -2232,6 +2597,7 @@ void V72ModelWorkspace::allocate(
     };
 
     x_wire_bf16 = ptr_b(o_xwire);
+    x_ext_bf16 = cfg.is_v73_wire() ? ptr_b(o_xext) : nullptr;
     stem_spatial = ptr_b(o_stsp);
     stem_pre = ptr_b(o_stpre);
     stem_norm = ptr_b(o_stnorm);
@@ -2278,12 +2644,15 @@ void V72ModelWorkspace::allocate(
     tile_edit = ptr_b(o_tedit);
     seat_proj = ptr_b(o_sproj);
     glob_proj = ptr_b(o_gproj);
+    hero_seat_proj = cfg.is_v73_wire() ? ptr_b(o_hsproj) : nullptr;
     sc_hpre = ptr_b(o_shpre);
     sc_hact = ptr_b(o_shact);
     sc_mid_pre = ptr_b(o_smpre);
     sc_mid_act = ptr_b(o_smact);
     logits_raw = ptr_f(o_lraw);
     logits_out = ptr_f(o_lout);
+    cand_target_logits = has_ct ? ptr_f(o_ctlog) : nullptr;
+    actor_q_pub_rank4_logits = has_qpub ? ptr_f(o_qpub) : nullptr;
     q_rank4_logits = has_dq ? ptr_f(o_qrk4) : nullptr;
     q_rank4_opp_logits = has_dq_opp ? ptr_f(o_qrk4_opp) : nullptr;
     action_q4_rel = has_dq_opp ? ptr_f(o_aq4) : nullptr;
@@ -2304,6 +2673,8 @@ void V72ModelWorkspace::allocate(
     b1_probs = ptr_f(o_b1p);
     b2_wait_logits = ptr_f(o_b2w);
     b2_danger_logits = ptr_f(o_b2d);
+    read_opp_logits = has_rd ? ptr_f(o_rd_opp) : nullptr;
+    read_tile_logits = has_rd ? ptr_f(o_rd_tile) : nullptr;
     d_encoded_f32 = tr ? ptr_f(o_denc) : nullptr;
     d_tmp_w0 = ptr_b(o_dw0);
     d_tmp_w1 = tr ? ptr_b(o_dw1) : nullptr;
@@ -2322,10 +2693,16 @@ void V72ModelWorkspace::allocate(
     d_tile_edit_f32 = tr ? ptr_f(o_dtef) : nullptr;
     d_seat_proj_f32 = tr ? ptr_f(o_dspf) : nullptr;
     d_glob_proj_f32 = tr ? ptr_f(o_dgpf) : nullptr;
+    d_hero_seat_proj_f32 = (tr && cfg.is_v73_wire()) ? ptr_f(o_dhspf) : nullptr;
     d_tile_prim_bf16 = tr ? ptr_b(o_dtpb) : nullptr;
     d_tile_edit_bf16 = tr ? ptr_b(o_dteb) : nullptr;
     d_seat_proj_bf16 = tr ? ptr_b(o_dspb) : nullptr;
     d_glob_proj_bf16 = tr ? ptr_b(o_dgpb) : nullptr;
+    d_hero_seat_proj_bf16 = (tr && cfg.is_v73_wire()) ? ptr_b(o_dhspb) : nullptr;
+    d_cand_target_f32 = (tr && has_ct) ? ptr_f(o_dct) : nullptr;
+    d_actor_q_pub_rank4_f32 = (tr && has_qpub) ? ptr_f(o_dqpub) : nullptr;
+    d_read_opp_f32 = (tr && has_rd) ? ptr_f(o_drd_opp) : nullptr;
+    d_read_tile_f32 = (tr && has_rd) ? ptr_f(o_drd_tile) : nullptr;
     d_tiles_bf16 = need_b_scratch ? ptr_b(o_dtib) : nullptr;
     d_seats_bf16 = tr ? ptr_b(o_dseb) : nullptr;
     d_glob_bf16 = tr ? ptr_b(o_dglb) : nullptr;
@@ -2377,12 +2754,17 @@ void v72_model_optimizer_step(
             params.total_numel
         );
     }
+    if (params.cfg.enable_s3_equiv) {
+        project_s3_equiv_ptrs(params.grad, nullptr, params.cfg, stream);
+    }
 
-    // 2. Region A: Cross-layer shape-grouped Polar-Express / Pion MuonV72 (+ Hyperball & Muown).
-    //    Batches all identically-shaped specs across layers (e.g., 32 specs -> 7 batched calls on
-    //    14m!) with exact per-spec param/radius offsets and sr_seeds.
+    // 2. Region A: Cross-layer shape-grouped Polar-Express / Pion MuonV72 (+ Hyperball, Muown & L2-Init).
     const bool use_pion_recipe = ocfg.per_head_pion || (ocfg.ns_mode != V72NsMode::PolarExpress5);
     const int H = params.cfg.heads;
+    const float v73_lr_mult =
+        (ocfg.v73_new_layer_lr_mult > 0.0F) ? ocfg.v73_new_layer_lr_mult : 1.0F;
+    const float eff_l2_init_wd =
+        (ocfg.l2_init_wd > 0.0F && params.init_f32 != nullptr) ? ocfg.l2_init_wd : 0.0F;
 
     struct MuonBatchGroup {
         MuonV72Config cfg{};
@@ -2390,7 +2772,7 @@ void v72_model_optimizer_step(
     };
 
     std::vector<MuonBatchGroup> muon_groups;
-    muon_groups.reserve(10U);
+    muon_groups.reserve(12U);
     for (Sz i = 0U; i < params.muon_specs.size(); ++i) {
         const auto& sp = params.muon_specs[i];
         const bool use_per_head = ocfg.per_head_pion && sp.is_attn_head && H > 0;
@@ -2412,9 +2794,10 @@ void v72_model_optimizer_step(
                                                                               : V72NsMode::Pion32)
                 : V72NsMode::PolarExpress5;
         }
-        mcfg.lr = ocfg.lr_muon;
+        mcfg.lr = sp.is_v73_new_layer ? (ocfg.lr_muon * v73_lr_mult) : ocfg.lr_muon;
         mcfg.beta1 = ocfg.muon_momentum;
         mcfg.weight_decay = (ocfg.enable_hyperball || sp.is_row_sphere) ? 0.0F : ocfg.muon_wd;
+        mcfg.l2_init_wd = (ocfg.enable_hyperball || sp.is_row_sphere) ? 0.0F : eff_l2_init_wd;
         mcfg.max_grad_norm = 0.0F;
         mcfg.cautious_wd = ocfg.cautious_wd;
         mcfg.bf16_ns = ocfg.bf16_ns;
@@ -2436,7 +2819,8 @@ void v72_model_optimizer_step(
                 g.cfg.num_slices == mcfg.num_slices && g.cfg.col_slices == mcfg.col_slices &&
                 g.cfg.ns_mode == mcfg.ns_mode && g.cfg.enable_hyperball == mcfg.enable_hyperball &&
                 g.cfg.row_tangent_proj == mcfg.row_tangent_proj &&
-                g.cfg.weight_decay == mcfg.weight_decay) {
+                g.cfg.weight_decay == mcfg.weight_decay && g.cfg.l2_init_wd == mcfg.l2_init_wd &&
+                g.cfg.lr == mcfg.lr) {
                 grp = &g;
                 break;
             }
@@ -2475,6 +2859,10 @@ void v72_model_optimizer_step(
             gv.hyperball_radii_f32 = (grp.cfg.enable_hyperball && !grp.cfg.row_tangent_proj)
                 ? params.hyperball_radii_f32
                 : nullptr;
+            gv.weight_init_f32 = (grp.cfg.l2_init_wd > 0.0F && !grp.cfg.enable_hyperball &&
+                                  !grp.cfg.row_tangent_proj)
+                ? params.init_f32
+                : nullptr;
             gv.items = grp.items.data() + off;
             gv.num_items = cnt;
             launch_v72_muon_group_step(ws.cublas, grp.cfg, gv, stream);
@@ -2482,28 +2870,33 @@ void v72_model_optimizer_step(
     }
 
     // 3. SimBaV2 unit-sphere L2 weight projection on w_sb1, w_sb2 (nonfinite-guarded).
-    const int W = params.cfg.width;
-    hydra3::kernels::v8::launch_v8_simbav2_weight_l2_proj(
-        W,
-        W,
-        params.f32.w_sb1,
-        params.bf16.w_sb1,
-        1.0e-6F,
-        stream,
-        opt.nonfinite_dev
-    );
-    hydra3::kernels::v8::launch_v8_simbav2_weight_l2_proj(
-        W,
-        W,
-        params.f32.w_sb2,
-        params.bf16.w_sb2,
-        1.0e-6F,
-        stream,
-        opt.nonfinite_dev
-    );
+    //    Deferred to Smooth-GPA when skip_simbav2_proj is set so row normalization does not
+    //    corrupt dz = y_in - y_old before Eq. 12 displacement blending.
+    if (!ocfg.skip_simbav2_proj) {
+        const int W = params.cfg.width;
+        hydra3::kernels::v8::launch_v8_simbav2_weight_l2_proj(
+            W,
+            W,
+            params.f32.w_sb1,
+            params.bf16.w_sb1,
+            1.0e-6F,
+            stream,
+            opt.nonfinite_dev
+        );
+        hydra3::kernels::v8::launch_v8_simbav2_weight_l2_proj(
+            W,
+            W,
+            params.f32.w_sb2,
+            params.bf16.w_sb2,
+            1.0e-6F,
+            stream,
+            opt.nonfinite_dev
+        );
+    }
 
     // 4. Region B: Single fused AdamW pass across all 1D/emb/stem/GRU/head params, applying
-    //    a fan-in-matched 5.0x LR multiplier exclusively to event_gru.dw1_w and event_gru.dw2_w.
+    //    fan-in-matched event_gru_dw_lr_mult on dw1_w/dw2_w, v73_new_layer_lr_mult on
+    //    zero-init v7.3 lanes, and optional L2-Init decay on WD-eligible lanes.
     if (params.adamw_numel > 0U) {
         const Sz n4 = params.adamw_numel / 4U;
         if (n4 > 0U) {
@@ -2538,20 +2931,25 @@ void v72_model_optimizer_step(
             a.m_f32 = opt.adam_m_f32;
             a.v_f32 = opt.adam_v_f32;
             a.grad_f32 = params.grad_f32 + params.muon_numel;
+            a.init_f32_opt =
+                (eff_l2_init_wd > 0.0F) ? (params.init_f32 + params.muon_numel) : nullptr;
             a.nonfinite_dev_opt = opt.nonfinite_dev;
             a.live_mask4_opt = params.adam_live_lane_mask4;
             a.wd_mask4_opt = params.adam_wd_lane_mask4;
+            a.v73_mask4_opt = params.adam_v73_lane_mask4;
             a.n4 = n4;
             a.dw1_n4_beg = dw1_n4_beg;
             a.dw1_n4_end = dw1_n4_end;
             a.dw2_n4_beg = dw2_n4_beg;
             a.dw2_n4_end = dw2_n4_end;
             a.lr = ocfg.lr_adamw;
-            a.dw_lr_mult = 5.0F;
+            a.dw_lr_mult = ocfg.event_gru_dw_lr_mult;
+            a.v73_lr_mult = v73_lr_mult;
             a.beta1 = ocfg.adam_beta1;
             a.beta2 = ocfg.adam_beta2;
             a.eps = 1.0e-8F;
             a.weight_decay = ocfg.adam_wd;
+            a.l2_init_wd = eff_l2_init_wd;
             a.bc1_inv = bc1_inv;
             a.bc2_inv = bc2_inv;
             a.cautious_wd = ocfg.cautious_wd;
@@ -2562,6 +2960,9 @@ void v72_model_optimizer_step(
             v72_region_b_adamw_vec4_kernel<<<grid, 256U, 0U, stream>>>(a);
             ck(cudaGetLastError(), "v72 region-b adamw");
         }
+    }
+    if (params.cfg.enable_s3_equiv) {
+        v72_project_s3_equiv(params, stream);
     }
 }
 

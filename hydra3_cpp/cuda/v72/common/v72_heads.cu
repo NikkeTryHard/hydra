@@ -627,6 +627,8 @@ __global__ void __launch_bounds__(256, 4) v72_bce_logits_loss_bwd_kernel(
 
     const float scale =
         (active_cnt > 0) ? (cfg.loss_weight / static_cast<float>(active_cnt)) : 0.0F;
+    const float pw = (cfg.pos_weight > 0.0F) ? cfg.pos_weight : 1.0F;
+    const bool weighted = (fabsf(pw - 1.0F) > 1.0e-7F);
     float loss_acc = 0.0F;
     for (int idx = start_idx; idx < cfg.numel; idx += stride) {
         const float y = targets[idx];
@@ -636,10 +638,19 @@ __global__ void __launch_bounds__(256, 4) v72_bce_logits_loss_bwd_kernel(
         }
         const float x = logits[idx];
         const float p = 1.0F / (1.0F + expf(-x));
-        d_logits_out[idx] = (p - y) * scale;
+        const float grad_elem = weighted ? (p * (1.0F + (pw - 1.0F) * y) - pw * y) : (p - y);
+        d_logits_out[idx] = grad_elem * scale;
         if (d_loss_sum_out != nullptr) {
-            const float max_x = fmaxf(x, 0.0F);
-            loss_acc += (max_x - x * y + log1pf(expf(-fabsf(x)))) * scale;
+            const float log1p_e = log1pf(expf(-fabsf(x)));
+            float loss_elem = 0.0F;
+            if (!weighted) {
+                loss_elem = fmaxf(x, 0.0F) - x * y + log1p_e;
+            } else {
+                const float neg_log_p = fmaxf(-x, 0.0F) + log1p_e;
+                const float neg_log_1mp = fmaxf(x, 0.0F) + log1p_e;
+                loss_elem = (pw * y) * neg_log_p + (1.0F - y) * neg_log_1mp;
+            }
+            loss_acc += loss_elem * scale;
         }
     }
     if (d_loss_sum_out != nullptr) {
@@ -665,12 +676,23 @@ __global__ void __launch_bounds__(32, 1) v72_bce_logits_loss_bwd_idx0_kernel(
         *reinterpret_cast<unsigned int*>(d_logits_out) = __float_as_uint(0.0F);
         return;
     }
+    const float pw = (cfg.pos_weight > 0.0F) ? cfg.pos_weight : 1.0F;
+    const bool weighted = (fabsf(pw - 1.0F) > 1.0e-7F);
     const float x = logits[0];
     const float p = 1.0F / (1.0F + expf(-x));
-    *reinterpret_cast<unsigned int*>(d_logits_out) = __float_as_uint((p - y) * scale);
+    const float grad_elem = weighted ? (p * (1.0F + (pw - 1.0F) * y) - pw * y) : (p - y);
+    *reinterpret_cast<unsigned int*>(d_logits_out) = __float_as_uint(grad_elem * scale);
     if (d_loss_sum_out != nullptr) {
-        const float max_x = fmaxf(x, 0.0F);
-        const float loss0 = (max_x - x * y + log1pf(expf(-fabsf(x)))) * scale;
+        const float log1p_e = log1pf(expf(-fabsf(x)));
+        float loss_elem = 0.0F;
+        if (!weighted) {
+            loss_elem = fmaxf(x, 0.0F) - x * y + log1p_e;
+        } else {
+            const float neg_log_p = fmaxf(-x, 0.0F) + log1p_e;
+            const float neg_log_1mp = fmaxf(x, 0.0F) + log1p_e;
+            loss_elem = (pw * y) * neg_log_p + (1.0F - y) * neg_log_1mp;
+        }
+        const float loss0 = loss_elem * scale;
         if (loss0 != 0.0F) {
             atomicAdd(d_loss_sum_out, loss0);
         }
@@ -728,6 +750,7 @@ __global__ void __launch_bounds__(256, 4) v72_cand_mse_loss_bwd_kernel(
     }
 
     const float scale = (active_sum > 0.0F) ? (cfg.loss_weight / fmaxf(active_sum, 1.0F)) : 0.0F;
+    const float hd = cfg.huber_delta;
     float loss_acc = 0.0F;
     for (int idx = start_idx; idx < cfg.total_cands; idx += stride) {
         const float m = (mask_opt != nullptr) ? mask_opt[idx] : 1.0F;
@@ -736,9 +759,17 @@ __global__ void __launch_bounds__(256, 4) v72_cand_mse_loss_bwd_kernel(
             continue;
         }
         const float diff = q_pred[idx] - q_target[idx];
-        d_q_pred_out[idx] = m * diff * scale;
-        if (d_loss_sum_out != nullptr) {
-            loss_acc += 0.5F * m * diff * diff * scale;
+        const float adiff = fabsf(diff);
+        if (hd > 0.0F && adiff > hd) {
+            d_q_pred_out[idx] = m * copysignf(hd, diff) * scale;
+            if (d_loss_sum_out != nullptr) {
+                loss_acc += m * hd * (adiff - 0.5F * hd) * scale;
+            }
+        } else {
+            d_q_pred_out[idx] = m * diff * scale;
+            if (d_loss_sum_out != nullptr) {
+                loss_acc += 0.5F * m * diff * diff * scale;
+            }
         }
     }
     if (d_loss_sum_out != nullptr) {
@@ -765,12 +796,18 @@ __global__ void __launch_bounds__(32, 1) v72_cand_mse_loss_bwd_idx0_kernel(
         return;
     }
     const float diff = q_pred[0] - q_target[0];
-    d_q_pred_out[0] = m * diff * scale;
-    if (d_loss_sum_out != nullptr) {
-        const float loss0 = 0.5F * m * diff * diff * scale;
-        if (loss0 != 0.0F) {
-            atomicAdd(d_loss_sum_out, loss0);
-        }
+    const float adiff = fabsf(diff);
+    const float hd = cfg.huber_delta;
+    float loss0 = 0.0F;
+    if (hd > 0.0F && adiff > hd) {
+        d_q_pred_out[0] = m * copysignf(hd, diff) * scale;
+        loss0 = m * hd * (adiff - 0.5F * hd) * scale;
+    } else {
+        d_q_pred_out[0] = m * diff * scale;
+        loss0 = 0.5F * m * diff * diff * scale;
+    }
+    if (d_loss_sum_out != nullptr && loss0 != 0.0F) {
+        atomicAdd(d_loss_sum_out, loss0);
     }
 }
 

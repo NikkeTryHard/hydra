@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 import jax
@@ -31,13 +32,15 @@ from .config import (
     SEQ_LEN,
     TOK_EXT_COLS_V73,
     VR2_AIVAT_CHANNELS,
-    VR2_RIDGE_DIM,
     WIRE_VERSION_V73,
 )
 
 _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
 _SLAB_UPDATE_JIT_CACHE: dict[Any, Any] = {}
 _BF16_NP_DTYPE: np.dtype[Any] = np.dtype(jnp.bfloat16)
+VR3_MAX_RIDGE_DIM: int = 64
+VR3_AIVAT_V28_CHANNELS: int = 28
+VR3_OTB_STATE_DIM: int = 11
 
 
 def tpu_tok_bf16_format(device: jax.Device | jax.sharding.Sharding) -> Format:
@@ -69,12 +72,18 @@ def crit_slab_out_shardings(
         hlgauss_mask=None,  # type: ignore[arg-type]
         tok_ext_bf16=tok_fmt if has_v73_ext else None,  # type: ignore[arg-type]
         chosen_cand_feat_bf16=None,  # type: ignore[arg-type]
+        u4_act=None,  # type: ignore[arg-type]
     )
 
 
-def get_slab_update_slot_jit(device: jax.Device, *, has_v73_ext: bool = False) -> Any:
-    """Return layout-preserving donated `_slab_update_slot_jit` cached per (device, has_v73_ext)."""
-    key = (device, bool(has_v73_ext))
+def get_slab_update_slot_jit(
+    device: jax.Device,
+    *,
+    has_v73_ext: bool = False,
+    has_u4_act: bool = False,
+) -> Any:
+    """Return layout-preserving donated `_slab_update_slot_jit` cached per (device, has_v73_ext, has_u4_act)."""
+    key = (device, bool(has_v73_ext), bool(has_u4_act))
     fn = _SLAB_UPDATE_JIT_CACHE.get(key)
     if fn is not None:
         return fn
@@ -132,6 +141,10 @@ def _tv_ring_update_chunk_jit(
             lax.bitcast_convert_type(chunk_raw[7], jnp.bfloat16),
             lax.bitcast_convert_type(chunk_raw[8], jnp.bfloat16),
         )
+        if len(chunk_raw) >= 10:
+            c_items = c_items + (chunk_raw[9],)
+    elif len(chunk_raw) == 8:
+        c_items = c_items + (chunk_raw[7],)
     return tuple(
         lax.dynamic_update_slice_in_dim(r, c, start_idx, axis=0) for r, c in zip(ring, c_items)
     )
@@ -151,6 +164,7 @@ class CriticReplayGroup(NamedTuple):
     hlgauss_mask: jax.Array  # [B_micro] f32
     tok_ext_bf16: jax.Array | None = None  # [B_micro, 39, 16] bf16 (v7.3 only)
     chosen_cand_feat_bf16: jax.Array | None = None  # [B_micro, 16] bf16 (v7.3 only)
+    u4_act: jax.Array | None = None  # [B_micro, 4] f32 (multi-utility only)
 
 
 class CriticReplayRing:
@@ -282,7 +296,11 @@ class ContiguousCriticReplayRing:
         slot = self._write_idx
         assert self._slot_starts_d is not None
         start_g = self._slot_starts_d[slot]
-        upd_fn = get_slab_update_slot_jit(device, has_v73_ext=(gen_slab.tok_ext_bf16 is not None))
+        upd_fn = get_slab_update_slot_jit(
+            device,
+            has_v73_ext=(gen_slab.tok_ext_bf16 is not None),
+            has_u4_act=(gen_slab.u4_act is not None),
+        )
         self._slab = upd_fn(self._slab, gen_slab, start_g)
         self._last_written_slot = slot
         self._write_idx = (slot + 1) % self.max_gens
@@ -335,6 +353,7 @@ class TerminalVerifiedRing:
         c_tv: float = 0.0012,
         crn_group: int = 1,
         wire_version: int = 6,
+        multi_utility: bool = False,
     ) -> None:
         self.C = int(num_cohorts)
         self.Bc = int(batch_per_cohort)
@@ -349,6 +368,7 @@ class TerminalVerifiedRing:
         self.crn_group = int(crn_group)
         self.wire_version = int(wire_version)
         self.has_v73_wire = self.wire_version >= WIRE_VERSION_V73
+        self.has_multi_utility = bool(multi_utility)
         self.max_events = MAX_EVENTS_V73 if self.has_v73_wire else MAX_EVENTS_V72
 
         # Dynamic growable flat pending slab pool (zero per-lane cap truncation, zero overflow!)
@@ -370,6 +390,11 @@ class TerminalVerifiedRing:
             if self.has_v73_wire
             else None
         )
+        self._pool_u4_act: np.ndarray | None = (
+            np.broadcast_to(self.u4[None, :], (init_pool, 4)).astype(np.float32, copy=True)
+            if self.has_multi_utility
+            else None
+        )
         self._free_slots: list[int] = list(range(init_pool - 1, -1, -1))
         self._pend_by_lane: list[list[int]] = [[] for _ in range(self.L)]
         self.pend_overflow_count: int = 0
@@ -389,6 +414,11 @@ class TerminalVerifiedRing:
         )
         self.v_ch_cf: np.ndarray | None = (
             np.zeros((self.cap, CAND_FEAT_COLS_V73), dtype=np.uint16) if self.has_v73_wire else None
+        )
+        self.v_u4_act: np.ndarray | None = (
+            np.broadcast_to(self.u4[None, :], (self.cap, 4)).astype(np.float32, copy=True)
+            if self.has_multi_utility
+            else None
         )
         self.v_fill = 0
         self.v_ptr = 0
@@ -412,6 +442,11 @@ class TerminalVerifiedRing:
         self.u_ch_cf: np.ndarray | None = (
             np.zeros((self.unif_cap, CAND_FEAT_COLS_V73), dtype=np.uint16)
             if self.has_v73_wire
+            else None
+        )
+        self.u_u4_act: np.ndarray | None = (
+            np.broadcast_to(self.u4[None, :], (self.unif_cap, 4)).astype(np.float32, copy=True)
+            if self.has_multi_utility
             else None
         )
         self.u_fill = 0
@@ -492,6 +527,24 @@ class TerminalVerifiedRing:
             return len(self._pend_by_lane[int(global_lane)])
         return sum(len(lst) for lst in self._pend_by_lane)
 
+    def _enable_multi_utility(self) -> None:
+        """Lazily allocate per-entry `[N, 4]` float32 `u4_act` storage (0 RAM when off)."""
+        if self.has_multi_utility:
+            return
+        self.has_multi_utility = True
+        self._pool_u4_act = np.broadcast_to(self.u4[None, :], (self._pool_cap, 4)).astype(
+            np.float32, copy=True
+        )
+        self.v_u4_act = np.broadcast_to(self.u4[None, :], (self.cap, 4)).astype(
+            np.float32, copy=True
+        )
+        self.u_u4_act = np.broadcast_to(self.u4[None, :], (self.unif_cap, 4)).astype(
+            np.float32, copy=True
+        )
+        self._dev_cache = None
+        self._v_dirty_count = self.v_fill
+        self._v_dirty_start = 0
+
     def _grow_pool(self, min_extra: int) -> None:
         old_cap = self._pool_cap
         new_cap = max(old_cap * 2, old_cap + min_extra + 256)
@@ -511,6 +564,10 @@ class TerminalVerifiedRing:
             assert self._pool_tok_ext is not None and self._pool_ch_cf is not None
             self._pool_tok_ext = _extend(self._pool_tok_ext)
             self._pool_ch_cf = _extend(self._pool_ch_cf)
+        if self.has_multi_utility:
+            assert self._pool_u4_act is not None
+            ext_u4 = np.broadcast_to(self.u4[None, :], (pad, 4)).astype(np.float32, copy=True)
+            self._pool_u4_act = np.concatenate([self._pool_u4_act, ext_u4], axis=0)
         self._free_slots.extend(range(new_cap - 1, old_cap - 1, -1))
         self._pool_cap = new_cap
 
@@ -669,11 +726,14 @@ class TerminalVerifiedRing:
         seat_sub: np.ndarray,  # [n_take] i8/i32
         tok_ext_sub: np.ndarray | None = None,  # [n_take, 39, 16] u16 (v7.3)
         ch_cand_feat_sub: np.ndarray | None = None,  # [n_take, 16] u16 (v7.3)
+        u4_act_sub: np.ndarray | None = None,  # [n_take, 4] f32 (multi-utility)
     ) -> None:
         """Insert pre-sliced rows into flat pending pool (safe to run on dedicated FIFO worker thread)."""
         n_take = int(idx.size)
         if n_take == 0:
             return
+        if u4_act_sub is not None and (not self.has_multi_utility):
+            self._enable_multi_utility()
         if len(self._free_slots) < n_take:
             self._grow_pool(n_take - len(self._free_slots))
 
@@ -700,6 +760,12 @@ class TerminalVerifiedRing:
                 self._pool_ch_cf[slots] = ch_cand_feat_sub
             else:
                 self._pool_ch_cf[slots] = 0
+        if self.has_multi_utility:
+            assert self._pool_u4_act is not None
+            if u4_act_sub is not None:
+                self._pool_u4_act[slots] = np.asarray(u4_act_sub, dtype=np.float32)
+            else:
+                self._pool_u4_act[slots] = self.u4[None, :]
 
     def capture_step(
         self,
@@ -717,6 +783,7 @@ class TerminalVerifiedRing:
         *,
         tok_ext_u16: np.ndarray | None = None,  # optional [Bc, 39, 16] u16 (v7.3)
         chosen_cand_feat_u16: np.ndarray | None = None,  # optional [Bc, 16] u16 (v7.3)
+        u4_act: np.ndarray | None = None,  # optional [Bc, 4] f32 (multi-utility)
     ) -> None:
         """Horizon-independent stratified Bernoulli capture into zero-cap flat pending pool."""
         idx = self.select_capture_indices(
@@ -735,6 +802,7 @@ class TerminalVerifiedRing:
             actor_seat[idx],
             tok_ext_u16[idx] if tok_ext_u16 is not None else None,
             chosen_cand_feat_u16[idx] if chosen_cand_feat_u16 is not None else None,
+            u4_act[idx] if u4_act is not None else None,
         )
 
     def _write_ring_batch(
@@ -753,6 +821,7 @@ class TerminalVerifiedRing:
         ring_cap: int,
         dst_tok_ext: np.ndarray | None = None,
         dst_ch_cf: np.ndarray | None = None,
+        dst_u4_act: np.ndarray | None = None,
     ) -> tuple[int, int, int]:
         n_all = int(pool_slots.size)
         if n_all == 0:
@@ -772,7 +841,14 @@ class TerminalVerifiedRing:
         abs_p = (seats[:, None] + self._rel4[None, :]) & 3
         rel_r = np.take_along_axis(eff_ranks, abs_p, axis=1)
         rel_oh = self._eye4[rel_r]
-        ret = self.u4[rel_r[:, 0]]
+        u4_eff: np.ndarray | None = None
+        if self.has_multi_utility and (self._pool_u4_act is not None) and (dst_u4_act is not None):
+            u4_eff = self._pool_u4_act[eff_slots]
+            ret = u4_eff[np.arange(n_eff, dtype=np.int32), rel_r[:, 0]].astype(
+                np.float32, copy=False
+            )
+        else:
+            ret = self.u4[rel_r[:, 0]]
 
         if wp_eff + n_eff <= ring_cap:
             sl = slice(wp_eff, wp_eff + n_eff)
@@ -792,6 +868,8 @@ class TerminalVerifiedRing:
                 )
                 dst_tok_ext[sl] = self._pool_tok_ext[eff_slots]
                 dst_ch_cf[sl] = self._pool_ch_cf[eff_slots]
+            if u4_eff is not None and dst_u4_act is not None:
+                dst_u4_act[sl] = u4_eff
         else:
             n1 = ring_cap - wp_eff
             n2 = n_eff - n1
@@ -823,6 +901,9 @@ class TerminalVerifiedRing:
                 dst_ch_cf[s1] = self._pool_ch_cf[f1]
                 dst_tok_ext[s2] = self._pool_tok_ext[f2]
                 dst_ch_cf[s2] = self._pool_ch_cf[f2]
+            if u4_eff is not None and dst_u4_act is not None:
+                dst_u4_act[s1] = u4_eff[:n1]
+                dst_u4_act[s2] = u4_eff[n1:]
 
         new_ptr = (cur_ptr + n_all) % ring_cap
         new_fill = min(cur_fill + n_all, ring_cap)
@@ -874,6 +955,7 @@ class TerminalVerifiedRing:
                 self.unif_cap,
                 self.u_tok_ext,
                 self.u_ch_cf,
+                self.u_u4_act,
             )
             self.u_committed_total += n_u
             committed += n_u
@@ -897,6 +979,7 @@ class TerminalVerifiedRing:
                 self.cap,
                 self.v_tok_ext,
                 self.v_ch_cf,
+                self.v_u4_act,
             )
             if self._v_dirty_count == 0:
                 self._v_dirty_start = wp_before
@@ -959,6 +1042,10 @@ class TerminalVerifiedRing:
                     save_kw["v_ch_cf"] = self.v_ch_cf[:vf]
                     save_kw["u_tok_ext"] = self.u_tok_ext[:uf]
                     save_kw["u_ch_cf"] = self.u_ch_cf[:uf]
+                if self.has_multi_utility:
+                    assert self.v_u4_act is not None and self.u_u4_act is not None
+                    save_kw["v_u4_act"] = self.v_u4_act[:vf]
+                    save_kw["u_u4_act"] = self.u_u4_act[:uf]
                 np.savez_compressed(fh, **save_kw)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -1017,6 +1104,12 @@ class TerminalVerifiedRing:
                         ("u_ch_cf", self.u_ch_cf.shape[1:], uf > 0),
                     ]
                 )
+            has_saved_v_u4 = "v_u4_act" in z.files
+            has_saved_u_u4 = "u_u4_act" in z.files
+            if has_saved_v_u4 and vf > 0:
+                exp_checks.append(("v_u4_act", (4,), True))
+            if has_saved_u_u4 and uf > 0:
+                exp_checks.append(("u_u4_act", (4,), True))
             for key_name, exp_tail, need_check in exp_checks:
                 if not need_check:
                     continue
@@ -1050,6 +1143,8 @@ class TerminalVerifiedRing:
                     self._v_dirty_count = 0
                     self._v_dirty_start = 0
                     return False
+            if (has_saved_v_u4 or has_saved_u_u4) and (not self.has_multi_utility):
+                self._enable_multi_utility()
             u4_f32 = np.asarray(self.u4, dtype=np.float32).reshape(4)
             repriced_v = 0
             repriced_u = 0
@@ -1065,12 +1160,21 @@ class TerminalVerifiedRing:
                     assert self.v_tok_ext is not None and self.v_ch_cf is not None
                     self.v_tok_ext[:vf] = z["v_tok_ext"][:vf]
                     self.v_ch_cf[:vf] = z["v_ch_cf"][:vf]
+                if self.has_multi_utility:
+                    assert self.v_u4_act is not None
+                    if has_saved_v_u4:
+                        self.v_u4_act[:vf] = np.asarray(z["v_u4_act"][:vf], dtype=np.float32)
+                    else:
+                        self.v_u4_act[:vf] = u4_f32[None, :]
                 v_rk0 = self.v_rk4[:vf, 0, :]
                 v_valid = np.all(np.isfinite(v_rk0), axis=-1) & (
                     np.abs(v_rk0.sum(axis=-1) - np.float32(1.0)) < np.float32(1e-3)
                 )
                 if bool(np.any(v_valid)):
-                    new_v_ret = np.asarray(v_rk0 @ u4_f32, dtype=np.float32)
+                    if has_saved_v_u4 and self.v_u4_act is not None:
+                        new_v_ret = np.sum(v_rk0 * self.v_u4_act[:vf], axis=-1).astype(np.float32)
+                    else:
+                        new_v_ret = np.asarray(v_rk0 @ u4_f32, dtype=np.float32)
                     changed_v = v_valid & (
                         ~np.isclose(self.v_ret[:vf], new_v_ret, rtol=0.0, atol=1e-6)
                     )
@@ -1091,12 +1195,21 @@ class TerminalVerifiedRing:
                     assert self.u_tok_ext is not None and self.u_ch_cf is not None
                     self.u_tok_ext[:uf] = z["u_tok_ext"][:uf]
                     self.u_ch_cf[:uf] = z["u_ch_cf"][:uf]
+                if self.has_multi_utility:
+                    assert self.u_u4_act is not None
+                    if has_saved_u_u4:
+                        self.u_u4_act[:uf] = np.asarray(z["u_u4_act"][:uf], dtype=np.float32)
+                    else:
+                        self.u_u4_act[:uf] = u4_f32[None, :]
                 u_rk0 = self.u_rk4[:uf, 0, :]
                 u_valid = np.all(np.isfinite(u_rk0), axis=-1) & (
                     np.abs(u_rk0.sum(axis=-1) - np.float32(1.0)) < np.float32(1e-3)
                 )
                 if bool(np.any(u_valid)):
-                    new_u_ret = np.asarray(u_rk0 @ u4_f32, dtype=np.float32)
+                    if has_saved_u_u4 and self.u_u4_act is not None:
+                        new_u_ret = np.sum(u_rk0 * self.u_u4_act[:uf], axis=-1).astype(np.float32)
+                    else:
+                        new_u_ret = np.asarray(u_rk0 @ u4_f32, dtype=np.float32)
                     changed_u = u_valid & (
                         ~np.isclose(self.u_ret[:uf], new_u_ret, rtol=0.0, atol=1e-6)
                     )
@@ -1136,6 +1249,7 @@ class TerminalVerifiedRing:
         device: jax.Device,
         tok_ext_arr: np.ndarray | None = None,
         ch_cf_arr: np.ndarray | None = None,
+        u4_act_arr: np.ndarray | None = None,
     ) -> tuple[jax.Array, ...]:
         items: tuple[np.ndarray, ...] = (
             tok_pub_arr[idx],
@@ -1146,8 +1260,14 @@ class TerminalVerifiedRing:
             ret_arr[idx],
             rk4_arr[idx],
         )
-        if self.has_v73_wire and tok_ext_arr is not None and ch_cf_arr is not None:
+        has_v73_pair = self.has_v73_wire and tok_ext_arr is not None and ch_cf_arr is not None
+        if has_v73_pair:
+            assert tok_ext_arr is not None and ch_cf_arr is not None
             items = items + (tok_ext_arr[idx], ch_cf_arr[idx])
+        has_u4_item = self.has_multi_utility and u4_act_arr is not None
+        if has_u4_item:
+            assert u4_act_arr is not None
+            items = items + (u4_act_arr[idx],)
         d = jax.device_put(items, device)
         tok_priv = jnp.concatenate(
             [
@@ -1156,18 +1276,17 @@ class TerminalVerifiedRing:
             ],
             axis=-1,
         )
-        if self.has_v73_wire and len(d) >= 9:
-            return (
-                tok_priv,
-                d[2],
-                d[3],
-                d[4],
-                d[5],
-                d[6],
-                jax.lax.bitcast_convert_type(d[7], jnp.bfloat16),
-                jax.lax.bitcast_convert_type(d[8], jnp.bfloat16),
+        out: tuple[jax.Array, ...] = (tok_priv, d[2], d[3], d[4], d[5], d[6])
+        pos = 7
+        if has_v73_pair:
+            out = out + (
+                jax.lax.bitcast_convert_type(d[pos], jnp.bfloat16),
+                jax.lax.bitcast_convert_type(d[pos + 1], jnp.bfloat16),
             )
-        return tok_priv, d[2], d[3], d[4], d[5], d[6]
+            pos += 2
+        if has_u4_item:
+            out = out + (d[pos],)
+        return out
 
     def _put_indices_split(
         self,
@@ -1182,6 +1301,7 @@ class TerminalVerifiedRing:
         device: jax.Device,
         tok_ext_arr: np.ndarray | None = None,
         ch_cf_arr: np.ndarray | None = None,
+        u4_act_arr: np.ndarray | None = None,
     ) -> tuple[jax.Array, ...]:
         """Transfer split-stem (tok_pub_bf16, priv_ex_bf16, ...) directly as bf16 (zero bitcast launches!)."""
         items: tuple[np.ndarray, ...] = (
@@ -1198,6 +1318,8 @@ class TerminalVerifiedRing:
                 tok_ext_arr[idx].view(_BF16_NP_DTYPE),
                 ch_cf_arr[idx].view(_BF16_NP_DTYPE),
             )
+        if self.has_multi_utility and u4_act_arr is not None:
+            items = items + (u4_act_arr[idx],)
         d = jax.device_put(items, device)
         return tuple(d)
 
@@ -1238,6 +1360,9 @@ class TerminalVerifiedRing:
                     self.v_tok_ext.view(_BF16_NP_DTYPE),
                     self.v_ch_cf.view(_BF16_NP_DTYPE),
                 )
+            if self.has_multi_utility:
+                assert self.v_u4_act is not None
+                full_vals = full_vals + (self.v_u4_act,)
             d = _put_safe(full_vals)
             self._dev_cache = tuple(d)
             self._dev_cache_ver = self.v_committed_total
@@ -1264,7 +1389,7 @@ class TerminalVerifiedRing:
                 spans.append((0, rem))
 
         ring = self._dev_cache
-        n_fields = 9 if self.has_v73_wire else 7
+        n_fields = (9 if self.has_v73_wire else 7) + (1 if self.has_multi_utility else 0)
         for s_lo, s_hi in spans:
             cur = s_lo
             while cur < s_hi:
@@ -1282,6 +1407,9 @@ class TerminalVerifiedRing:
                 if self.has_v73_wire:
                     assert self.v_tok_ext is not None and self.v_ch_cf is not None
                     chunk_vals = chunk_vals + (self.v_tok_ext[sl], self.v_ch_cf[sl])
+                if self.has_multi_utility:
+                    assert self.v_u4_act is not None
+                    chunk_vals = chunk_vals + (self.v_u4_act[sl],)
                 c_raw_p = _put_safe(chunk_vals + (np.int32(p),))
                 ring = _tv_ring_update_chunk_jit(ring, c_raw_p[:n_fields], c_raw_p[n_fields])
                 self._sync_delta_chunks += 1
@@ -1307,6 +1435,7 @@ class TerminalVerifiedRing:
             device,
             self.v_tok_ext,
             self.v_ch_cf,
+            self.v_u4_act,
         )
 
     def sample_train_batch_split(self, batch_size: int, device: jax.Device):
@@ -1324,6 +1453,7 @@ class TerminalVerifiedRing:
             device,
             self.v_tok_ext,
             self.v_ch_cf,
+            self.v_u4_act,
         )
 
     def sample_uniform_eval_batch(self, batch_size: int, device: jax.Device):
@@ -1341,6 +1471,7 @@ class TerminalVerifiedRing:
             device,
             self.u_tok_ext,
             self.u_ch_cf,
+            self.u_u4_act,
         )
 
     def sample_uniform_eval_batch_split(self, batch_size: int, device: jax.Device):
@@ -1359,6 +1490,7 @@ class TerminalVerifiedRing:
             device,
             self.u_tok_ext,
             self.u_ch_cf,
+            self.u_u4_act,
         )
 
 
@@ -1369,13 +1501,17 @@ def solve_vr2_ridge_corr(
     *,
     max_abs_w: float = 4.0,
     corr_ridge: float = 0.002,
+    opp_col_slice: tuple[int, int] | None = None,
+    col_bounds: Mapping[int, tuple[float, float]] | None = None,
 ) -> tuple[np.ndarray, float, int]:
     """Scale-invariant FP64 Correlation-Cholesky Ridge solver matching CUDA v72_solve_vr2_ridge_corr.
 
     Normalizes active columns (`A_ff > 1e-12`) by `d_f = sqrt(A_ff)` so correlation matrix
     `R_ij = A_ij / (d_i * d_j)` has unit diagonal before applying `corr_ridge * I`. Solves
     `(R + corr_ridge * I) y = b / d` via lower-triangular Cholesky with 3-attempt diagonal
-    fallback (`0 / 1e-2 / 1e-1`) and unscales `w_f = clamp(y_f / d_f, -max_abs_w, +max_abs_w)`.
+    fallback (`0 / 1e-2 / 1e-1`) and unscales `w_f = clamp(y_f / d_f, lo_f, hi_f)`.
+    Supports dynamic VR-3 dimensions up to `VR3_MAX_RIDGE_DIM` (64) and `[0.0, 1.0]` trust-region
+    clamping on `opp_col_slice` (A6b 4-category opponent CV columns).
     """
     a_mat = np.asarray(xtx, dtype=np.float64)
     b_vec = np.asarray(xty, dtype=np.float64).reshape(-1)
@@ -1383,7 +1519,7 @@ def solve_vr2_ridge_corr(
     w_out = np.zeros((max(dim, 0),), dtype=np.float32)
     if (
         dim <= 0
-        or dim > VR2_RIDGE_DIM
+        or dim > VR3_MAX_RIDGE_DIM
         or a_mat.shape != (dim, dim)
         or b_vec.shape[0] != dim
         or (not math.isfinite(count))
@@ -1441,27 +1577,90 @@ def solve_vr2_ridge_corr(
         y[i] = s / float(l_mat[i, i])
 
     cap = float(max_abs_w) if max_abs_w > 0.0 else 4.0
+    opp_lo = int(opp_col_slice[0]) if opp_col_slice is not None else -1
+    opp_hi = int(opp_col_slice[1]) if opp_col_slice is not None else -1
     l2_sq = 0.0
     for i in range(m):
+        col = act[i]
         wi = float(y[i]) / float(d[i])
         if not math.isfinite(wi):
             wi = 0.0
-        elif wi > cap:
-            wi = cap
-        elif wi < -cap:
-            wi = -cap
-        w_out[act[i]] = np.float32(wi)
+        else:
+            if col_bounds is not None and col in col_bounds:
+                lo_c, hi_c = col_bounds[col]
+            elif opp_lo <= col < opp_hi:
+                lo_c, hi_c = 0.0, 1.0
+            else:
+                lo_c, hi_c = -cap, cap
+            if wi > hi_c:
+                wi = float(hi_c)
+            elif wi < lo_c:
+                wi = float(lo_c)
+        w_out[col] = np.float32(wi)
         l2_sq += wi * wi
     return w_out, float(math.sqrt(l2_sq)), m
 
 
+def solve_vr2_ridge_by_profile(
+    gram_k: np.ndarray,  # [K, D, D] f64/f32
+    rhs_k: np.ndarray,  # [K, D] f64/f32
+    counts_k: np.ndarray | Sequence[float] | None = None,
+    *,
+    max_abs_w: float = 4.0,
+    corr_ridge: float = 0.002,
+    opp_col_slice: tuple[int, int] | None = None,
+    col_bounds: Mapping[int, tuple[float, float]] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Solve per-utility-profile Correlation-Cholesky Ridge over `[K, D, D]` Grams.
+
+    Returns `(w_k [K, D] f32, w_l2_k [K] f64, active_ch_k [K] i32)`.
+    """
+    g_arr = np.asarray(gram_k, dtype=np.float64)
+    r_arr = np.asarray(rhs_k, dtype=np.float64)
+    if (
+        g_arr.ndim != 3
+        or r_arr.ndim != 2
+        or g_arr.shape[0] != r_arr.shape[0]
+        or g_arr.shape[1] != g_arr.shape[2]
+        or g_arr.shape[1] != r_arr.shape[1]
+    ):
+        raise ValueError(
+            "solve_vr2_ridge_by_profile expected gram_k [K, D, D] and rhs_k [K, D], "
+            f"got {g_arr.shape} and {r_arr.shape}"
+        )
+    k_cnt, dim, _ = g_arr.shape
+    if counts_k is None:
+        cnt_arr = np.full((k_cnt,), 1000.0, dtype=np.float64)
+    else:
+        cnt_arr = np.asarray(counts_k, dtype=np.float64).reshape(k_cnt)
+    w_k = np.zeros((k_cnt, dim), dtype=np.float32)
+    l2_k = np.zeros((k_cnt,), dtype=np.float64)
+    act_k = np.zeros((k_cnt,), dtype=np.int32)
+    for k_idx in range(k_cnt):
+        wk, l2, act = solve_vr2_ridge_corr(
+            g_arr[k_idx],
+            r_arr[k_idx],
+            float(cnt_arr[k_idx]),
+            max_abs_w=max_abs_w,
+            corr_ridge=corr_ridge,
+            opp_col_slice=opp_col_slice,
+            col_bounds=col_bounds,
+        )
+        w_k[k_idx] = wk
+        l2_k[k_idx] = l2
+        act_k[k_idx] = act
+    return w_k, l2_k, act_k
+
+
 class Vr2AivatEstimator:
-    """Running FP64 21x21 EMA Gram estimator with strictly lagged VR-2 control-variate weights.
+    """Running FP64 EMA Gram estimator with strictly lagged VR-2 / VR-3 control-variate weights.
 
     Exact 1:1 parity with `hydra3_cpp/cuda/v72/runtime/v72_rl_trainer.cu` (`ema_aivat_gram`,
-    `v72_solve_vr2_ridge_corr`, `init_w_ch20 = M / (M + 1)`). Weights solved at the end of
-    generation `g` are ONLY applied starting on generation `g + 1`, guaranteeing strict
-    out-of-sample independence and zero policy-gradient bias.
+    `v72_solve_vr2_ridge_corr`, `init_w_ch20 = M / (M + 1)`). Supports dynamic `aivat_cols`
+    (20 or 28), optional A6b `opp_cv4_cat` (+4 cols clamped to `[0.0, 1.0]`), optional A6c
+    `draw_cv37_cols` (+1 or +2 cols), optional post-scan OTB state Gram (`otb_state_dim=11`),
+    and split lagged out-of-sample shrinkage (`gamma_chance_lag` vs `gamma_state_lag`).
+    Zero extra memory is allocated when VR-3 options are disabled.
     """
 
     def __init__(
@@ -1471,10 +1670,30 @@ class Vr2AivatEstimator:
         corr_ridge: float = 0.002,
         ema_beta: float = 0.85,
         max_abs_w: float = 4.0,
-        dim: int = VR2_RIDGE_DIM,
+        dim: int | None = None,
+        aivat_cols: int = VR2_AIVAT_CHANNELS,
+        opp_cv4_cat: bool = False,
+        draw_cv37_cols: int = 0,
+        otb_state_dim: int = 0,
+        aivat_oos_shrink: bool = False,
     ) -> None:
-        self.dim = int(dim)
+        self.aivat_cols = int(aivat_cols)
         self.imag_deal_m = max(0, int(imag_deal_m))
+        self.opp_cv4_cat = bool(opp_cv4_cat)
+        self.draw_cv37_cols = max(0, int(draw_cv37_cols))
+        self.otb_state_dim = max(0, int(otb_state_dim))
+        self.aivat_oos_shrink = bool(aivat_oos_shrink)
+        self.imag_deal_col = self.aivat_cols
+        base_dim = self.aivat_cols + 1
+        self.opp_col_slice: tuple[int, int] | None = (
+            (base_dim, base_dim + 4) if self.opp_cv4_cat else None
+        )
+        draw_start = base_dim + (4 if self.opp_cv4_cat else 0)
+        self.draw_col_slice: tuple[int, int] | None = (
+            (draw_start, draw_start + self.draw_cv37_cols) if self.draw_cv37_cols > 0 else None
+        )
+        auto_dim = draw_start + self.draw_cv37_cols
+        self.dim = int(dim) if dim is not None else int(auto_dim)
         self.corr_ridge = float(corr_ridge)
         self.ema_beta = float(min(max(ema_beta, 0.0), 0.9999))
         self.max_abs_w = float(max_abs_w)
@@ -1486,10 +1705,37 @@ class Vr2AivatEstimator:
         self.n: float = 0.0
         self.has_gram: bool = False
         self.w_lag = np.zeros((self.dim,), dtype=np.float32)
-        if self.imag_deal_m > 0 and self.dim > VR2_AIVAT_CHANNELS:
-            self.w_lag[VR2_AIVAT_CHANNELS] = np.float32(self.init_w_ch20)
+        if self.imag_deal_m > 0 and self.dim > self.imag_deal_col:
+            self.w_lag[self.imag_deal_col] = np.float32(self.init_w_ch20)
         self.last_w_l2: float = float(np.linalg.norm(self.w_lag.astype(np.float64)))
         self.last_active_ch: int = 0
+
+        # Post-scan OTB state Gram (allocated ONLY when otb_state_dim > 0)
+        self.G_state: np.ndarray | None = (
+            np.zeros((self.otb_state_dim, self.otb_state_dim), dtype=np.float64)
+            if self.otb_state_dim > 0
+            else None
+        )
+        self.b_state: np.ndarray | None = (
+            np.zeros((self.otb_state_dim,), dtype=np.float64) if self.otb_state_dim > 0 else None
+        )
+        self.w_state_lag: np.ndarray | None = (
+            np.zeros((self.otb_state_dim,), dtype=np.float32) if self.otb_state_dim > 0 else None
+        )
+        self.n_state: float = 0.0
+        self.has_state_gram: bool = False
+        self.last_w_state_l2: float = 0.0
+        self.last_state_active_ch: int = 0
+
+        # Split lagged out-of-sample shrinkage EMAs (gamma_chance under omega, gamma_state under w_OTB)
+        self.cov_oos_chance_ema: float = 0.0
+        self.var_oos_chance_ema: float = 0.0
+        self.has_oos_chance: bool = False
+        self.gamma_chance_lag: float = 1.0
+        self.cov_oos_state_ema: float = 0.0
+        self.var_oos_state_ema: float = 0.0
+        self.has_oos_state: bool = False
+        self.gamma_state_lag: float = 1.0
 
     def update_from_gram(
         self,
@@ -1525,31 +1771,145 @@ class Vr2AivatEstimator:
             self.n,
             max_abs_w=self.max_abs_w,
             corr_ridge=self.corr_ridge,
+            opp_col_slice=self.opp_col_slice,
         )
         if (
             self.imag_deal_m > 0
-            and self.dim > VR2_AIVAT_CHANNELS
-            and float(self.G[VR2_AIVAT_CHANNELS, VR2_AIVAT_CHANNELS]) <= 1.0e-12
+            and self.dim > self.imag_deal_col
+            and float(self.G[self.imag_deal_col, self.imag_deal_col]) <= 1.0e-12
         ):
-            w_new[VR2_AIVAT_CHANNELS] = np.float32(self.init_w_ch20)
+            w_new[self.imag_deal_col] = np.float32(self.init_w_ch20)
             w_l2 = float(np.linalg.norm(w_new.astype(np.float64)))
         self.w_lag = w_new
         self.last_w_l2 = w_l2
         self.last_active_ch = active_ch
         return w_l2, active_ch
 
+    def update_state_from_gram(
+        self,
+        state_xtx: np.ndarray,
+        state_xty: np.ndarray,
+        state_count: float,
+    ) -> tuple[float, int]:
+        """Fold one generation's post-scan OTB state Gram into FP64 EMA and update `w_state_lag`."""
+        if (
+            self.otb_state_dim <= 0
+            or self.G_state is None
+            or self.b_state is None
+            or self.w_state_lag is None
+        ):
+            return 0.0, 0
+        xtx_64 = np.asarray(state_xtx, dtype=np.float64)
+        xty_64 = np.asarray(state_xty, dtype=np.float64).reshape(self.otb_state_dim)
+        cnt_f = float(state_count)
+        if (
+            math.isfinite(cnt_f)
+            and cnt_f > 0.0
+            and bool(np.all(np.isfinite(xtx_64)))
+            and bool(np.all(np.isfinite(xty_64)))
+        ):
+            if not self.has_state_gram:
+                self.G_state = xtx_64.copy()
+                self.b_state = xty_64.copy()
+                self.n_state = cnt_f
+                self.has_state_gram = True
+            else:
+                beta = self.ema_beta
+                one_m_b = 1.0 - beta
+                self.G_state = beta * self.G_state + one_m_b * xtx_64
+                self.b_state = beta * self.b_state + one_m_b * xty_64
+                self.n_state = beta * self.n_state + one_m_b * cnt_f
+
+        w_st, l2_st, act_st = solve_vr2_ridge_corr(
+            self.G_state,
+            self.b_state,
+            self.n_state,
+            max_abs_w=self.max_abs_w,
+            corr_ridge=self.corr_ridge,
+        )
+        self.w_state_lag = w_st
+        self.last_w_state_l2 = l2_st
+        self.last_state_active_ch = act_st
+        return l2_st, act_st
+
+    def update_oos_shrinkage(
+        self,
+        cov_chance: float,
+        var_chance: float,
+        cov_state: float = 0.0,
+        var_state: float = 0.0,
+    ) -> tuple[float, float]:
+        """Update split lagged OOS shrinkage gates (`gamma_chance_lag`, `gamma_state_lag`)."""
+        if not self.aivat_oos_shrink:
+            self.gamma_chance_lag = 1.0
+            self.gamma_state_lag = 1.0
+            return self.gamma_chance_lag, self.gamma_state_lag
+
+        beta = self.ema_beta
+        one_m_b = 1.0 - beta
+        cc = float(cov_chance)
+        vc = float(var_chance)
+        if math.isfinite(cc) and math.isfinite(vc) and vc > 0.0:
+            if not self.has_oos_chance:
+                self.cov_oos_chance_ema = cc
+                self.var_oos_chance_ema = vc
+                self.has_oos_chance = True
+            else:
+                self.cov_oos_chance_ema = beta * self.cov_oos_chance_ema + one_m_b * cc
+                self.var_oos_chance_ema = beta * self.var_oos_chance_ema + one_m_b * vc
+            raw_gc = -self.cov_oos_chance_ema / (self.var_oos_chance_ema + 1.0e-8)
+            self.gamma_chance_lag = float(min(max(raw_gc, 0.0), 1.0))
+
+        cs = float(cov_state)
+        vs = float(var_state)
+        if self.otb_state_dim > 0 and math.isfinite(cs) and math.isfinite(vs) and vs > 0.0:
+            if not self.has_oos_state:
+                self.cov_oos_state_ema = cs
+                self.var_oos_state_ema = vs
+                self.has_oos_state = True
+            else:
+                self.cov_oos_state_ema = beta * self.cov_oos_state_ema + one_m_b * cs
+                self.var_oos_state_ema = beta * self.var_oos_state_ema + one_m_b * vs
+            raw_gs = -self.cov_oos_state_ema / (self.var_oos_state_ema + 1.0e-8)
+            self.gamma_state_lag = float(min(max(raw_gs, 0.0), 1.0))
+        elif self.otb_state_dim == 0:
+            self.gamma_state_lag = 0.0
+
+        return self.gamma_chance_lag, self.gamma_state_lag
+
     def export_state(self) -> dict[str, Any]:
-        """Serialize 21x21 VR-2 estimator state for preemption-proof `resume_bundle`."""
-        return {
+        """Serialize VR-2/VR-3 estimator state for preemption-proof `resume_bundle`."""
+        state: dict[str, Any] = {
             "aivat_G": [[float(v) for v in row] for row in self.G.tolist()],
             "aivat_b": [float(v) for v in self.b.tolist()],
             "aivat_w": [float(v) for v in self.w_lag.tolist()],
             "aivat_n": float(self.n),
             "aivat_has_gram": bool(self.has_gram),
         }
+        if (
+            self.otb_state_dim > 0
+            and self.G_state is not None
+            and self.b_state is not None
+            and self.w_state_lag is not None
+        ):
+            state["aivat_G_state"] = [[float(v) for v in row] for row in self.G_state.tolist()]
+            state["aivat_b_state"] = [float(v) for v in self.b_state.tolist()]
+            state["aivat_w_state"] = [float(v) for v in self.w_state_lag.tolist()]
+            state["aivat_n_state"] = float(self.n_state)
+            state["aivat_has_state_gram"] = bool(self.has_state_gram)
+        if self.aivat_oos_shrink:
+            state["aivat_cov_oos_chance_ema"] = float(self.cov_oos_chance_ema)
+            state["aivat_var_oos_chance_ema"] = float(self.var_oos_chance_ema)
+            state["aivat_has_oos_chance"] = bool(self.has_oos_chance)
+            state["aivat_gamma_chance_lag"] = float(self.gamma_chance_lag)
+            state["aivat_cov_oos_state_ema"] = float(self.cov_oos_state_ema)
+            state["aivat_var_oos_state_ema"] = float(self.var_oos_state_ema)
+            state["aivat_has_oos_state"] = bool(self.has_oos_state)
+            state["aivat_gamma_state_lag"] = float(self.gamma_state_lag)
+        return state
 
     def restore_state(self, data: dict[str, Any]) -> None:
-        """Restore 21x21 VR-2 estimator state from a `resume_bundle` JSON dict."""
+        """Restore VR-2/VR-3 estimator state from a `resume_bundle` JSON dict."""
         if "aivat_G" in data:
             g_arr = np.asarray(data["aivat_G"], dtype=np.float64)
             if g_arr.shape == (self.dim, self.dim):
@@ -1569,3 +1929,247 @@ class Vr2AivatEstimator:
         self.last_active_ch = int(
             np.sum(np.isfinite(np.diag(self.G)) & (np.diag(self.G) > 1.0e-12))
         )
+        if self.otb_state_dim > 0 and self.G_state is not None:
+            if "aivat_G_state" in data:
+                gs = np.asarray(data["aivat_G_state"], dtype=np.float64)
+                if gs.shape == (self.otb_state_dim, self.otb_state_dim):
+                    self.G_state = gs.copy()
+            if "aivat_b_state" in data:
+                bs = np.asarray(data["aivat_b_state"], dtype=np.float64).reshape(-1)
+                if bs.shape == (self.otb_state_dim,):
+                    self.b_state = bs.copy()
+            if "aivat_w_state" in data:
+                ws = np.asarray(data["aivat_w_state"], dtype=np.float32).reshape(-1)
+                if ws.shape == (self.otb_state_dim,):
+                    self.w_state_lag = ws.copy()
+            if "aivat_n_state" in data:
+                self.n_state = float(data["aivat_n_state"])
+            self.has_state_gram = bool(data.get("aivat_has_state_gram", self.n_state > 0.0))
+            if self.w_state_lag is not None:
+                self.last_w_state_l2 = float(np.linalg.norm(self.w_state_lag.astype(np.float64)))
+            self.last_state_active_ch = int(
+                np.sum(np.isfinite(np.diag(self.G_state)) & (np.diag(self.G_state) > 1.0e-12))
+            )
+        if self.aivat_oos_shrink:
+            self.cov_oos_chance_ema = float(data.get("aivat_cov_oos_chance_ema", 0.0))
+            self.var_oos_chance_ema = float(data.get("aivat_var_oos_chance_ema", 0.0))
+            self.has_oos_chance = bool(data.get("aivat_has_oos_chance", False))
+            self.gamma_chance_lag = float(data.get("aivat_gamma_chance_lag", 1.0))
+            self.cov_oos_state_ema = float(data.get("aivat_cov_oos_state_ema", 0.0))
+            self.var_oos_state_ema = float(data.get("aivat_var_oos_state_ema", 0.0))
+            self.has_oos_state = bool(data.get("aivat_has_oos_state", False))
+            self.gamma_state_lag = float(data.get("aivat_gamma_state_lag", 1.0))
+
+
+class Vr3HostBuffers:
+    """Opt-in host-RAM storage for dynamic AIVAT-20/28, DrawCV-37, and 4-Cat Opp Q-Boost.
+
+    Allocates strictly 0 bytes for every disabled feature (0 overhead on A1c..A5).
+    """
+
+    def __init__(
+        self,
+        num_cohorts: int,
+        horizon: int,
+        batch_per_cohort: int,
+        *,
+        enable_aivat: bool = False,
+        aivat_cols: int = VR2_AIVAT_CHANNELS,
+        enable_draw_cv37: bool = False,
+        enable_opp_cv4_cat: bool = False,
+    ) -> None:
+        self.num_cohorts = int(num_cohorts)
+        self.horizon = int(horizon)
+        self.batch_per_cohort = int(batch_per_cohort)
+        self.enable_aivat = bool(enable_aivat)
+        self.aivat_cols = int(aivat_cols)
+        if self.enable_aivat and self.aivat_cols not in (
+            VR2_AIVAT_CHANNELS,
+            VR3_AIVAT_V28_CHANNELS,
+        ):
+            raise ValueError(
+                f"aivat_cols must be 20 or 28 when enable_aivat=True, got {self.aivat_cols}"
+            )
+        self.enable_draw_cv37 = bool(enable_draw_cv37)
+        self.enable_opp_cv4_cat = bool(enable_opp_cv4_cat)
+
+        c, t, bc = self.num_cohorts, self.horizon, self.batch_per_cohort
+        self.aivat_delta: np.ndarray | None = (
+            np.zeros((c, t, bc, 4, self.aivat_cols), dtype=np.float32)
+            if self.enable_aivat
+            else None
+        )
+        self.draw_u37_u8: np.ndarray | None = (
+            np.zeros((c, t, bc, 37), dtype=np.uint8) if self.enable_draw_cv37 else None
+        )
+        self.draw_obs_tile37: np.ndarray | None = (
+            np.full((c, t, bc), -1, dtype=np.int8) if self.enable_draw_cv37 else None
+        )
+        self.draw_is_new: np.ndarray | None = (
+            np.zeros((c, t, bc), dtype=np.uint8) if self.enable_draw_cv37 else None
+        )
+        self.draw_seat: np.ndarray | None = (
+            np.zeros((c, t, bc), dtype=np.uint8) if self.enable_draw_cv37 else None
+        )
+        self.opp_cv4_cat_tb: np.ndarray | None = (
+            np.zeros((t, c * bc, 4), dtype=np.float32) if self.enable_opp_cv4_cat else None
+        )
+
+    @property
+    def allocated_bytes(self) -> int:
+        total = 0
+        for arr in (
+            self.aivat_delta,
+            self.draw_u37_u8,
+            self.draw_obs_tile37,
+            self.draw_is_new,
+            self.draw_seat,
+            self.opp_cv4_cat_tb,
+        ):
+            if arr is not None:
+                total += int(arr.nbytes)
+        return total
+
+    def copy_step_from_views(self, cohort: int, tick: int, views: Mapping[str, Any]) -> None:
+        """Copy one rollout tick's AIVAT (20 or 28 cols) and optional DrawCV-37 fields in-place."""
+        if self.aivat_delta is not None:
+            key = (
+                "aivat_delta28" if self.aivat_cols == VR3_AIVAT_V28_CHANNELS else "aivat_step_delta"
+            )
+            src = views.get(key)
+            if src is None and key == "aivat_delta28":
+                src = views.get("aivat_step_delta")
+            if src is not None:
+                np.copyto(self.aivat_delta[cohort, tick], src)
+        if self.enable_draw_cv37:
+            assert (
+                self.draw_u37_u8 is not None
+                and self.draw_obs_tile37 is not None
+                and self.draw_is_new is not None
+                and self.draw_seat is not None
+            )
+            if "draw_u37_u8" in views:
+                np.copyto(self.draw_u37_u8[cohort, tick], views["draw_u37_u8"])
+            if "draw_obs_tile37" in views:
+                np.copyto(self.draw_obs_tile37[cohort, tick], views["draw_obs_tile37"])
+            if "draw_is_new" in views:
+                np.copyto(self.draw_is_new[cohort, tick], views["draw_is_new"])
+            if "draw_seat" in views:
+                np.copyto(self.draw_seat[cohort, tick], views["draw_seat"])
+
+    def merged_draw_cv37_tb(self) -> dict[str, np.ndarray] | None:
+        """Return `[T, C*Bc, ...]` views of DrawCV-37 arrays (or None when disabled)."""
+        if not self.enable_draw_cv37:
+            return None
+        assert (
+            self.draw_u37_u8 is not None
+            and self.draw_obs_tile37 is not None
+            and self.draw_is_new is not None
+            and self.draw_seat is not None
+        )
+        t = self.horizon
+        b_tot = self.num_cohorts * self.batch_per_cohort
+        return {
+            "draw_u37_u8": np.swapaxes(self.draw_u37_u8, 0, 1).reshape(t, b_tot, 37),
+            "draw_obs_tile37": np.swapaxes(self.draw_obs_tile37, 0, 1).reshape(t, b_tot),
+            "draw_is_new": np.swapaxes(self.draw_is_new, 0, 1).reshape(t, b_tot),
+            "draw_seat": np.swapaxes(self.draw_seat, 0, 1).reshape(t, b_tot),
+        }
+
+
+class AbcDistillBuffers:
+    """Opt-in compact BF16 storage for ABC-1b (`Q_pub_rank4`) and ABC-2 (`ActorVH` soft distill).
+
+    Allocates strictly 0 bytes when both `enable_qpub=False` and `enable_vh_blend=False`
+    (0 overhead on A1c..A5). At 65,536 decisions: `priv_q_rank4_probs` = 16.0 MiB BF16
+    (or 0.5 MiB for `taken_only`), `priv_v_rank4_probs` = 2.0 MiB BF16,
+    `priv_v_hlg_probs` = 2.625 MiB BF16.
+    """
+
+    def __init__(
+        self,
+        num_groups: int,
+        batch_micro: int,
+        *,
+        enable_qpub: bool = False,
+        qpub_mode: str = "beh_p0",
+        enable_vh_blend: bool = False,
+    ) -> None:
+        self.num_groups = int(num_groups)
+        self.batch_micro = int(batch_micro)
+        self.enable_qpub = bool(enable_qpub)
+        self.qpub_mode = str(qpub_mode).strip().lower()
+        self.enable_vh_blend = bool(enable_vh_blend)
+
+        g, bm = self.num_groups, self.batch_micro
+        if self.enable_qpub:
+            if self.qpub_mode == "taken_only":
+                self.priv_q_rank4_probs: np.ndarray | None = np.zeros(
+                    (g, bm, 4), dtype=_BF16_NP_DTYPE
+                )
+            else:
+                self.priv_q_rank4_probs = np.zeros((g, bm, 32, 4), dtype=_BF16_NP_DTYPE)
+        else:
+            self.priv_q_rank4_probs = None
+
+        if self.enable_vh_blend:
+            self.priv_v_rank4_probs: np.ndarray | None = np.zeros(
+                (g, bm, 4, 4), dtype=_BF16_NP_DTYPE
+            )
+            self.priv_v_hlg_probs: np.ndarray | None = np.zeros((g, bm, 21), dtype=_BF16_NP_DTYPE)
+        else:
+            self.priv_v_rank4_probs = None
+            self.priv_v_hlg_probs = None
+
+    @property
+    def allocated_bytes(self) -> int:
+        total = 0
+        for arr in (
+            self.priv_q_rank4_probs,
+            self.priv_v_rank4_probs,
+            self.priv_v_hlg_probs,
+        ):
+            if arr is not None:
+                total += int(arr.nbytes)
+        return total
+
+    def store_group(
+        self,
+        group_idx: int,
+        *,
+        priv_q_rank4_probs: np.ndarray | None = None,
+        priv_v_rank4_probs: np.ndarray | None = None,
+        priv_v_hlg_probs: np.ndarray | None = None,
+    ) -> None:
+        """Write one microbatch group's detached `privq_ema` teacher distributions in BF16."""
+        if self.priv_q_rank4_probs is not None and priv_q_rank4_probs is not None:
+            self.priv_q_rank4_probs[group_idx] = np.asarray(
+                priv_q_rank4_probs, dtype=_BF16_NP_DTYPE
+            )
+        if self.priv_v_rank4_probs is not None and priv_v_rank4_probs is not None:
+            self.priv_v_rank4_probs[group_idx] = np.asarray(
+                priv_v_rank4_probs, dtype=_BF16_NP_DTYPE
+            )
+        if self.priv_v_hlg_probs is not None and priv_v_hlg_probs is not None:
+            self.priv_v_hlg_probs[group_idx] = np.asarray(priv_v_hlg_probs, dtype=_BF16_NP_DTYPE)
+
+    def to_device(
+        self, device: jax.Device
+    ) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None]:
+        """Transfer active BF16 distillation buffers to `device` (None for disabled fields)."""
+        pq = (
+            jax.device_put(self.priv_q_rank4_probs, device)
+            if self.priv_q_rank4_probs is not None
+            else None
+        )
+        pv = (
+            jax.device_put(self.priv_v_rank4_probs, device)
+            if self.priv_v_rank4_probs is not None
+            else None
+        )
+        ph = (
+            jax.device_put(self.priv_v_hlg_probs, device)
+            if self.priv_v_hlg_probs is not None
+            else None
+        )
+        return pq, pv, ph

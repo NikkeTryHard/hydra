@@ -115,6 +115,8 @@ def _ref_cuda_gae_4seat(
     for b in range(B):
         gae_a = np.zeros(4, dtype=np.float32)
         gae_c = np.zeros(4, dtype=np.float32)
+        opp_ar = np.zeros(4, dtype=np.float32)
+        opp_gae = np.zeros(4, dtype=np.float32)
         rp = boot_rp_abs[b].astype(np.float32).copy()
         nv = np.sum(rp * u4_f[None, :], axis=-1).astype(np.float32)
         ar = np.zeros(4, dtype=np.float32)
@@ -127,6 +129,8 @@ def _ref_cuda_gae_4seat(
             if is_term:
                 gae_a[:] = 0.0
                 gae_c[:] = 0.0
+                opp_ar[:] = 0.0
+                opp_gae[:] = 0.0
                 nv[:] = 0.0
                 ar[:] = 0.0
                 rp[:] = 0.0
@@ -143,11 +147,14 @@ def _ref_cuda_gae_4seat(
                     vu = np.sum(vrp * u4_f[None, :], axis=-1).astype(np.float32)
                     gae_a = (1.0 - vgrp_b) * gae_a
                     gae_c = (1.0 - vgrp_b) * gae_c
+                    opp_ar = (1.0 - vgrp_b) * opp_ar
+                    opp_gae = (1.0 - vgrp_b) * opp_gae
                     nv = (1.0 - vgrp_b) * nv + vgrp_b * vu
                     ar = (1.0 - vgrp_b) * ar
                     rp = (1.0 - vgrp_b) * rp + vgrp_b * vrp
             elif (c_inter is not None) and bool(kyoku_done[t, b]) and (not is_term):
                 gae_a = np.float32(c_inter) * gae_a
+                opp_gae = np.float32(c_inter) * opp_gae
 
             ar = ar + rewards4[t, b].astype(np.float32)
             kp = kp + ds4_pts[t, b].astype(np.float32)
@@ -156,21 +163,24 @@ def _ref_cuda_gae_4seat(
             act = s_raw & 3
             vt = float(v_exp[t, b])
             qt = float(q_chosen[t, b])
+            opp_tr = float(opp_ar[act]) + (gamma * gae_lambda) * float(opp_gae[act])
             if use_q_boost:
                 delta_plus = float(ar[act]) + gamma * float(nv[act]) - qt
                 tr_a = delta_plus + (gamma * gae_lambda) * float(gae_a[act])
                 tr_c = delta_plus + (gamma * gae_lambda_critic) * float(gae_c[act])
-                adv_out[t, b] = np.float32((qt - vt) + tr_a)
+                adv_out[t, b] = np.float32((qt - vt) + tr_a + opp_tr)
                 ret_out[t, b] = np.float32(qt + tr_c)
             else:
                 delta = float(ar[act]) + gamma * float(nv[act]) - vt
                 tr_a = delta + (gamma * gae_lambda) * float(gae_a[act])
                 tr_c = delta + (gamma * gae_lambda_critic) * float(gae_c[act])
-                adv_out[t, b] = np.float32(tr_a)
+                adv_out[t, b] = np.float32(tr_a + opp_tr)
                 ret_out[t, b] = np.float32(tr_c + vt)
 
             gae_a[act] = np.float32(tr_a)
             gae_c[act] = np.float32(tr_c)
+            opp_gae[act] = np.float32(opp_tr)
+            opp_ar[act] = np.float32(0.0)
             ar[act] = np.float32(0.0)
             nv[act] = np.float32(vt)
 
@@ -179,21 +189,21 @@ def _ref_cuda_gae_4seat(
                 d2 = opp_cv_scale * float(q_chosen4_rel[t, b, 2] - v_exp4_rel[t, b, 2])
                 d3 = opp_cv_scale * float(q_chosen4_rel[t, b, 3] - v_exp4_rel[t, b, 3])
                 if act == 0:
-                    ar[1] -= np.float32(d1)
-                    ar[2] -= np.float32(d2)
-                    ar[3] -= np.float32(d3)
+                    opp_ar[1] -= np.float32(d1)
+                    opp_ar[2] -= np.float32(d2)
+                    opp_ar[3] -= np.float32(d3)
                 elif act == 1:
-                    ar[2] -= np.float32(d1)
-                    ar[3] -= np.float32(d2)
-                    ar[0] -= np.float32(d3)
+                    opp_ar[2] -= np.float32(d1)
+                    opp_ar[3] -= np.float32(d2)
+                    opp_ar[0] -= np.float32(d3)
                 elif act == 2:
-                    ar[3] -= np.float32(d1)
-                    ar[0] -= np.float32(d2)
-                    ar[1] -= np.float32(d3)
+                    opp_ar[3] -= np.float32(d1)
+                    opp_ar[0] -= np.float32(d2)
+                    opp_ar[1] -= np.float32(d3)
                 else:
-                    ar[0] -= np.float32(d1)
-                    ar[1] -= np.float32(d2)
-                    ar[2] -= np.float32(d3)
+                    opp_ar[0] -= np.float32(d1)
+                    opp_ar[1] -= np.float32(d2)
+                    opp_ar[2] -= np.float32(d3)
 
             for rel in range(4):
                 rk4_out[t, b, rel] = rp[(act + rel) & 3]

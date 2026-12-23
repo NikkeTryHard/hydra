@@ -8,10 +8,13 @@ namespace {
 
 using namespace heads_detail;
 
+constexpr int kCandFeatCols = 16;
+
 struct DecodedDescV72 {
     int kind;
     int src;
     int pri;
+    int chi_geom;  // -1=non-chi, 0=chi_l (pri+1,pri+2), 1=chi_m (pri-1,pri+1), 2=chi_r (pri-2,pri-1)
     bool src_ok;
     bool pri_ok;
     U32 scal_mask;
@@ -29,6 +32,23 @@ __device__ __forceinline__ DecodedDescV72 decode_desc_v72(const std::int8_t* row
     d.src_ok = (d.src >= 0 && d.src < kV72SeatTokens);
     d.pri = static_cast<int>(row[3]);
     d.pri_ok = (d.pri >= 0 && d.pri < kV72TileFaces);
+
+    d.chi_geom = -1;
+    if (d.kind == 4 && d.pri_ok) {
+        const int rf0 = static_cast<int>(row[7]);
+        const int rf1 = static_cast<int>(row[8]);
+        if (rf0 >= 0 && rf0 < kV72TileFaces && rf1 >= 0 && rf1 < kV72TileFaces) {
+            const int lo_r = (rf0 < rf1) ? rf0 : rf1;
+            const int hi_r = (rf0 > rf1) ? rf0 : rf1;
+            if (lo_r == d.pri + 1 && hi_r == d.pri + 2) {
+                d.chi_geom = 0;
+            } else if (lo_r == d.pri - 1 && hi_r == d.pri + 1) {
+                d.chi_geom = 1;
+            } else if (lo_r == d.pri - 2 && hi_r == d.pri - 1) {
+                d.chi_geom = 2;
+            }
+        }
+    }
 
     U32 sm = ((d.pri_ok && static_cast<int>(row[4]) > 0) ? 1U : 0U) |
         ((static_cast<int>(row[5]) > 0) ? 2U : 0U) | ((static_cast<int>(row[6]) > 0) ? 4U : 0U) |
@@ -105,7 +125,7 @@ __device__ __forceinline__ float dsilu_f(float x) noexcept {
 
 // 1. Cleaned Edit Scorer Forward & Backward (1 CTA per state b, 128 threads)
 
-__global__ void __launch_bounds__(128, 6) v72_edit_scorer_fwd_kernel(
+__global__ void __launch_bounds__(128, 4) v72_edit_scorer_fwd_kernel(
     EditScorerV72Config cfg,
     EditScorerV72FwdViews v
 ) {
@@ -126,17 +146,24 @@ __global__ void __launch_bounds__(128, 6) v72_edit_scorer_fwd_kernel(
         return;
     }
 
-    // Load per-state global + bias once into registers for all legal candidates.
+    // Load per-state global + optional hero_seat_proj + bias once into registers for all candidates.
     float base_f[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
     add_u4_to_f8(
         base_f,
         *reinterpret_cast<const uint4*>(v.glob_proj + static_cast<Sz>(b) * w + col)
     );
+    if (v.hero_seat_proj != nullptr) {
+        add_u4_to_f8(
+            base_f,
+            *reinterpret_cast<const uint4*>(v.hero_seat_proj + static_cast<Sz>(b) * w + col)
+        );
+    }
     add_u4_to_f8(base_f, *reinterpret_cast<const uint4*>(v.b_scorer + col));
 
     const Bf16* tp_b = v.tile_prim + static_cast<Sz>(b) * static_cast<Sz>(kV72TileFaces) * w + col;
     const Bf16* te_b = v.tile_edit + static_cast<Sz>(b) * static_cast<Sz>(kV72TileFaces) * w + col;
     const Bf16* sp_b = v.seat_proj + static_cast<Sz>(b) * static_cast<Sz>(kV72SeatTokens) * w + col;
+    const bool has_cf = (v.w_cand_feat != nullptr && v.cand_feat_bf16 != nullptr);
 
     for (int k = 0; k < lc; ++k) {
         const Sz crow = off + static_cast<Sz>(k);
@@ -180,6 +207,93 @@ __global__ void __launch_bounds__(128, 6) v72_edit_scorer_fwd_kernel(
                 add_u4_to_f8(acc, *reinterpret_cast<const uint4*>(v.edit_red_emb + col));
             }
         }
+        if (v.chi_geom_emb != nullptr && d.chi_geom >= 0) {
+            add_u4_to_f8(
+                acc,
+                *reinterpret_cast<const uint4*>(
+                    v.chi_geom_emb + static_cast<Sz>(d.chi_geom) * w + col
+                )
+            );
+        }
+        if (has_cf) {
+            const Bf16* cf_p = v.cand_feat_bf16 + crow * static_cast<Sz>(kCandFeatCols);
+            {
+                const uint4 cf_lo = __ldg(reinterpret_cast<const uint4*>(cf_p));
+                const float2 c0 = u32_to_f2(cf_lo.x);
+                const float2 c1 = u32_to_f2(cf_lo.y);
+                const float2 c2 = u32_to_f2(cf_lo.z);
+                const float2 c3 = u32_to_f2(cf_lo.w);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const Bf16* wrow =
+                        v.w_cand_feat + static_cast<Sz>(col + i) * static_cast<Sz>(kCandFeatCols);
+                    const uint4 w_lo = __ldg(reinterpret_cast<const uint4*>(wrow));
+                    const float2 wl0 = u32_to_f2(w_lo.x);
+                    const float2 wl1 = u32_to_f2(w_lo.y);
+                    const float2 wl2 = u32_to_f2(w_lo.z);
+                    const float2 wl3 = u32_to_f2(w_lo.w);
+                    acc[i] += fmaf(
+                        c0.x,
+                        wl0.x,
+                        fmaf(
+                            c0.y,
+                            wl0.y,
+                            fmaf(
+                                c1.x,
+                                wl1.x,
+                                fmaf(
+                                    c1.y,
+                                    wl1.y,
+                                    fmaf(
+                                        c2.x,
+                                        wl2.x,
+                                        fmaf(c2.y, wl2.y, fmaf(c3.x, wl3.x, c3.y * wl3.y))
+                                    )
+                                )
+                            )
+                        )
+                    );
+                }
+            }
+            {
+                const uint4 cf_hi = __ldg(reinterpret_cast<const uint4*>(cf_p + 8U));
+                const float2 c4 = u32_to_f2(cf_hi.x);
+                const float2 c5 = u32_to_f2(cf_hi.y);
+                const float2 c6 = u32_to_f2(cf_hi.z);
+                const float2 c7 = u32_to_f2(cf_hi.w);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const Bf16* wrow = v.w_cand_feat +
+                        static_cast<Sz>(col + i) * static_cast<Sz>(kCandFeatCols) + 8U;
+                    const uint4 w_hi = __ldg(reinterpret_cast<const uint4*>(wrow));
+                    const float2 wh0 = u32_to_f2(w_hi.x);
+                    const float2 wh1 = u32_to_f2(w_hi.y);
+                    const float2 wh2 = u32_to_f2(w_hi.z);
+                    const float2 wh3 = u32_to_f2(w_hi.w);
+                    acc[i] += fmaf(
+                        c4.x,
+                        wh0.x,
+                        fmaf(
+                            c4.y,
+                            wh0.y,
+                            fmaf(
+                                c5.x,
+                                wh1.x,
+                                fmaf(
+                                    c5.y,
+                                    wh1.y,
+                                    fmaf(
+                                        c6.x,
+                                        wh2.x,
+                                        fmaf(c6.y, wh2.y, fmaf(c7.x, wh3.x, c7.y * wh3.y))
+                                    )
+                                )
+                            )
+                        )
+                    );
+                }
+            }
+        }
 
         const uint4 pre_u = make_uint4(
             f2_to_u32(acc[0], acc[1]),
@@ -199,13 +313,14 @@ __global__ void __launch_bounds__(128, 6) v72_edit_scorer_fwd_kernel(
 }
 
 // Persistent SMEM-reduced backward: grid = (min(128, B), (W + 127) / 128), block = 128 (4 warps).
-// 128 threads/CTA -> 20 warps/SM (4x higher latency hiding than 1-warp CTA) with identical 17.9 KB SMEM!
-__global__ void __launch_bounds__(128, 5) v72_edit_scorer_bwd_kernel(
+// 128 threads/CTA -> 20 warps/SM (4x higher latency hiding than 1-warp CTA) with 19.5 KB SMEM!
+__global__ void __launch_bounds__(128, 3) v72_edit_scorer_bwd_kernel(
     EditScorerV72Config cfg,
     EditScorerV72BwdViews v
 ) {
-    constexpr int kTblRows = 35;
+    constexpr int kTblRows = 38;  // 0..34 base + 35..37 chi_geom_emb[0..2]
     __shared__ float s_tbl[kTblRows][128];
+    __shared__ float s_dw_cf[kCandFeatCols][128];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int col = static_cast<int>(blockIdx.y) * 128 + tid;
@@ -215,6 +330,14 @@ __global__ void __launch_bounds__(128, 5) v72_edit_scorer_bwd_kernel(
 #pragma unroll
     for (int r = 0; r < kTblRows; ++r) {
         s_tbl[r][tid] = 0.0F;
+    }
+
+    const bool has_cf = (v.d_w_cand_feat_f32_io != nullptr && v.cand_feat_bf16 != nullptr);
+    if (has_cf) {
+#pragma unroll
+        for (int f = 0; f < kCandFeatCols; ++f) {
+            s_dw_cf[f][tid] = 0.0F;
+        }
     }
 
     const Sz w = static_cast<Sz>(cfg.width);
@@ -270,8 +393,43 @@ __global__ void __launch_bounds__(128, 5) v72_edit_scorer_bwd_kernel(
                     s_tbl[33][tid] += dp;
                 }
             }
+            if (v.d_chi_geom_emb_f32_io != nullptr && d.chi_geom >= 0) {
+                s_tbl[35 + d.chi_geom][tid] += dp;
+            }
+            if (has_cf) {
+                const Bf16* cf_p = v.cand_feat_bf16 + crow * static_cast<Sz>(kCandFeatCols);
+                const uint4 cf_lo = __ldg(reinterpret_cast<const uint4*>(cf_p));
+                const uint4 cf_hi = __ldg(reinterpret_cast<const uint4*>(cf_p + 8U));
+                const float2 c0 = u32_to_f2(cf_lo.x);
+                const float2 c1 = u32_to_f2(cf_lo.y);
+                const float2 c2 = u32_to_f2(cf_lo.z);
+                const float2 c3 = u32_to_f2(cf_lo.w);
+                s_dw_cf[0][tid] = fmaf(dp, c0.x, s_dw_cf[0][tid]);
+                s_dw_cf[1][tid] = fmaf(dp, c0.y, s_dw_cf[1][tid]);
+                s_dw_cf[2][tid] = fmaf(dp, c1.x, s_dw_cf[2][tid]);
+                s_dw_cf[3][tid] = fmaf(dp, c1.y, s_dw_cf[3][tid]);
+                s_dw_cf[4][tid] = fmaf(dp, c2.x, s_dw_cf[4][tid]);
+                s_dw_cf[5][tid] = fmaf(dp, c2.y, s_dw_cf[5][tid]);
+                s_dw_cf[6][tid] = fmaf(dp, c3.x, s_dw_cf[6][tid]);
+                s_dw_cf[7][tid] = fmaf(dp, c3.y, s_dw_cf[7][tid]);
+                const float2 c4 = u32_to_f2(cf_hi.x);
+                const float2 c5 = u32_to_f2(cf_hi.y);
+                const float2 c6 = u32_to_f2(cf_hi.z);
+                const float2 c7 = u32_to_f2(cf_hi.w);
+                s_dw_cf[8][tid] = fmaf(dp, c4.x, s_dw_cf[8][tid]);
+                s_dw_cf[9][tid] = fmaf(dp, c4.y, s_dw_cf[9][tid]);
+                s_dw_cf[10][tid] = fmaf(dp, c5.x, s_dw_cf[10][tid]);
+                s_dw_cf[11][tid] = fmaf(dp, c5.y, s_dw_cf[11][tid]);
+                s_dw_cf[12][tid] = fmaf(dp, c6.x, s_dw_cf[12][tid]);
+                s_dw_cf[13][tid] = fmaf(dp, c6.y, s_dw_cf[13][tid]);
+                s_dw_cf[14][tid] = fmaf(dp, c7.x, s_dw_cf[14][tid]);
+                s_dw_cf[15][tid] = fmaf(dp, c7.y, s_dw_cf[15][tid]);
+            }
         }
         v.d_glob_proj_f32_io[static_cast<Sz>(b) * w + col] += dg_b;
+        if (v.d_hero_seat_proj_f32_io != nullptr) {
+            v.d_hero_seat_proj_f32_io[static_cast<Sz>(b) * w + col] += dg_b;
+        }
         s_tbl[34][tid] += dg_b;
     }
 
@@ -294,6 +452,22 @@ __global__ void __launch_bounds__(128, 5) v72_edit_scorer_bwd_kernel(
     }
     flush_row(v.d_edit_red_emb_f32_io, 33);
     flush_row(v.d_b_scorer_f32_io, 34);
+    if (v.d_chi_geom_emb_f32_io != nullptr) {
+        for (int cg = 0; cg < 3; ++cg) {
+            flush_row(v.d_chi_geom_emb_f32_io + static_cast<Sz>(cg) * w, 35 + cg);
+        }
+    }
+    if (has_cf) {
+        float* dst_cf =
+            v.d_w_cand_feat_f32_io + static_cast<Sz>(col) * static_cast<Sz>(kCandFeatCols);
+#pragma unroll
+        for (int f = 0; f < kCandFeatCols; ++f) {
+            const float val = s_dw_cf[f][tid];
+            if (val != 0.0F) {
+                atomicAdd(dst_cf + f, val);
+            }
+        }
+    }
 }
 
 // 2. Softcap Forward & Backward

@@ -10,11 +10,14 @@
 #include <string>
 #include <vector>
 
+#include "hydra3/kernels/v8_heads_opt.cuh"
 #include "hydra3/v72/v72_model.hpp"
 #include "hydra3/v72/v72_rl.hpp"
 #include "hydra3/v72/v72_rng.hpp"
+#include "hydra3/v72/v72_wave4_ops.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/token_wire.hpp"
+#include "v72/runtime/v72_terminal_critic.cuh"
 
 namespace hydra3::v72 {
 namespace {
@@ -214,13 +217,25 @@ __global__ void __launch_bounds__(kThreads, 6) v72_logsoftmax_sample_kernel(
             } else if ((flags & 8U) != 0U) {
                 cat = 0U;  // standard discard
             }
-            const std::uint8_t win_bit = ((flags & 1U) != 0U) ? 0x80U : 0x00U;
+            // [P1-1] Exempt guaranteed-4th suicide-win turns (tok[38, 114] CertBottom Tsumo |
+            // tok[38, 116] still_4th_ends) from win-masking so entropy/Forward-KL stay live!
+            bool suppress_win_mask = false;
+            if (((flags & 1U) != 0U) && v.tok_pub_bf16_opt != nullptr) {
+                const Sz m38 = static_cast<Sz>(g) * static_cast<Sz>(kV72PublicWireFloats) +
+                    38U * static_cast<Sz>(kV72PublicWireWidth);
+                const float cb_tsumo = __bfloat162float(v.tok_pub_bf16_opt[m38 + 114U]);
+                const float still_4th = __bfloat162float(v.tok_pub_bf16_opt[m38 + 116U]);
+                suppress_win_mask = (cb_tsumo > 0.5F) || (still_4th > 0.5F);
+            }
+            const std::uint8_t win_bit =
+                (((flags & 1U) != 0U) && !suppress_win_mask) ? 0x80U : 0x00U;
             v.cat_win_out[g] = static_cast<std::uint8_t>(cat | win_bit);
         }
     }
 }
 
-// 2. Dual-Anchor Reverse KL (EMA + BC) + Win-Masked 4-Category Fixed Entropy
+// 2. Dual-Anchor Reverse/Forward KL (EMA + BC) + Win-Masked 4-Category Fixed Entropy
+//    + Win-Masked Forward-KL KL(U || pi) + Conditional Tenpai Dama-vs-Riichi KL (STACK: 0)
 
 __global__ void __launch_bounds__(kThreads, 6) v72_rl_reg_loss_bwd_kernel(
     RlRegV72Config cfg,
@@ -241,14 +256,30 @@ __global__ void __launch_bounds__(kThreads, 6) v72_rl_reg_loss_bwd_kernel(
 
     const std::uint8_t cw = (v.cat_win != nullptr) ? v.cat_win[g] : 0U;
     const bool win_legal = ((cw & 0x80U) != 0U);
+    bool mask_win_reg = win_legal;
+    if (mask_win_reg && v.tok_pub_bf16_opt != nullptr) {
+        const Sz m38 = static_cast<Sz>(g) * static_cast<Sz>(kV72PublicWireFloats) +
+            38U * static_cast<Sz>(kV72PublicWireWidth);
+        const float cb_tsumo = __bfloat162float(v.tok_pub_bf16_opt[m38 + 114U]);
+        const float still_4th = __bfloat162float(v.tok_pub_bf16_opt[m38 + 116U]);
+        if (cb_tsumo > 0.5F || still_4th > 0.5F) {
+            mask_win_reg = false;
+        }
+    }
     const int cat = static_cast<int>(cw & 3U);
     float ent_w = 0.0F;
-    if (!win_legal) {
+    float fwd_w = 0.0F;
+    if (!mask_win_reg) {
         ent_w = (cat == 0)
             ? cfg.ent_alpha0
             : ((cat == 1) ? cfg.ent_alpha1 : ((cat == 2) ? cfg.ent_alpha2 : cfg.ent_alpha3));
         ent_w += cfg.kl_unif_beta;
+        fwd_w = (cat == 0)
+            ? cfg.kl_unif_fwd_w[0]
+            : ((cat == 1) ? cfg.kl_unif_fwd_w[1]
+                          : ((cat == 2) ? cfg.kl_unif_fwd_w[2] : cfg.kl_unif_fwd_w[3]));
     }
+    const float inv_lc = 1.0F / static_cast<float>(lc);
 
     float mx = -FLT_MAX;
     for (int a = lane; a < lc; a += kWarp) {
@@ -304,9 +335,123 @@ __global__ void __launch_bounds__(kThreads, 6) v72_rl_reg_loss_bwd_kernel(
     neg_ent = warp_sum(neg_ent);
     kl_old = warp_sum(kl_old);
 
+    // Optional conditional Tenpai Dama-vs-Riichi KL (exact match to rl_loss.py:1254-1365).
+    // 64-bit warp bitmask tracks all Riichi discard faces (0..33) with zero SMEM and STACK: 0.
+    U64 rii_face_mask = 0ULL;
+    float z_d = 0.0F;
+    float z_r = 0.0F;
+    float rd_coeff = 0.0F;
+    const bool want_rd =
+        (cfg.kl_riichi_dama_beta > 0.0F) && (v.desc_i8_opt != nullptr) && !win_legal;
+    if (want_rd) {
+        U32 rii_lo = 0U;
+        U32 rii_hi = 0U;
+        U32 win_desc = 0U;
+        for (int a = lane; a < lc; a += kWarp) {
+            const Sz row = (static_cast<Sz>(off) + static_cast<Sz>(a)) * 16U;
+            const int kind = static_cast<int>(v.desc_i8_opt[row + 1U]);
+            const int face = static_cast<int>(v.desc_i8_opt[row + 3U]);
+            const int decl_rii = static_cast<int>(v.desc_i8_opt[row + 6U]);
+            if (kind == mahcu::token_wire_detail::kKindTsumo ||
+                kind == mahcu::token_wire_detail::kKindRon) {
+                win_desc = 1U;
+            }
+            if ((kind == mahcu::token_wire_detail::kKindRiichiDiscard || decl_rii > 0) &&
+                face >= 0 && face < 34) {
+                if (face < 32) {
+                    rii_lo |= (1U << static_cast<unsigned int>(face));
+                } else {
+                    rii_hi |= (1U << static_cast<unsigned int>(face - 32));
+                }
+            }
+        }
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            rii_lo |= __shfl_xor_sync(kFullMask, rii_lo, s);
+            rii_hi |= __shfl_xor_sync(kFullMask, rii_hi, s);
+            win_desc |= __shfl_xor_sync(kFullMask, win_desc, s);
+        }
+        if (win_desc == 0U && (rii_lo != 0U || rii_hi != 0U)) {
+            rii_face_mask = static_cast<U64>(rii_lo) | (static_cast<U64>(rii_hi) << 32U);
+            const Sz g_tok_base = static_cast<Sz>(g) * static_cast<Sz>(kV72PublicWireFloats);
+            auto classify_rd = [&](int a_idx, bool& is_r, bool& is_d) noexcept {
+                const Sz row = (static_cast<Sz>(off) + static_cast<Sz>(a_idx)) * 16U;
+                const int kind = static_cast<int>(v.desc_i8_opt[row + 1U]);
+                const int face = static_cast<int>(v.desc_i8_opt[row + 3U]);
+                const int decl_rii = static_cast<int>(v.desc_i8_opt[row + 6U]);
+                is_r = (kind == mahcu::token_wire_detail::kKindRiichiDiscard) || (decl_rii > 0);
+                const bool face_ok = (face >= 0 && face < 34) &&
+                    (((rii_face_mask >> static_cast<unsigned int>(face)) & 1ULL) != 0ULL);
+                is_d = ((kind == mahcu::token_wire_detail::kKindDiscard) ||
+                        (kind == mahcu::token_wire_detail::kKindTsumogiri)) &&
+                    (decl_rii == 0) && face_ok;
+                if (cfg.kl_riichi_dama_one_sided && v.tok_pub_bf16_opt != nullptr) {
+                    bool has_yaku = false;
+                    if (face >= 0 && face < 34) {
+                        const Sz ti = g_tok_base +
+                            static_cast<Sz>(face) * static_cast<Sz>(kV72PublicWireWidth) + 112U;
+                        has_yaku = (__bfloat162float(v.tok_pub_bf16_opt[ti]) >= 0.5F);
+                    }
+                    is_r = is_r && has_yaku;
+                    is_d = is_d && has_yaku;
+                }
+            };
+            float mx_d = -FLT_MAX;
+            float mx_r = -FLT_MAX;
+            for (int a = lane; a < lc; a += kWarp) {
+                bool is_r = false;
+                bool is_d = false;
+                classify_rd(a, is_r, is_d);
+                const float z = v.logits[off + static_cast<U32>(a)];
+                if (is_d) {
+                    mx_d = fmaxf(mx_d, z);
+                }
+                if (is_r) {
+                    mx_r = fmaxf(mx_r, z);
+                }
+            }
+            mx_d = warp_max(mx_d);
+            mx_r = warp_max(mx_r);
+            if (mx_d > -0.5F * FLT_MAX && mx_r > -0.5F * FLT_MAX) {
+                float se_d = 0.0F;
+                float se_r = 0.0F;
+                for (int a = lane; a < lc; a += kWarp) {
+                    bool is_r = false;
+                    bool is_d = false;
+                    classify_rd(a, is_r, is_d);
+                    const float z = v.logits[off + static_cast<U32>(a)];
+                    if (is_d) {
+                        se_d += expf(z - mx_d);
+                    }
+                    if (is_r) {
+                        se_r += expf(z - mx_r);
+                    }
+                }
+                z_d = mx_d + logf(fmaxf(warp_sum(se_d), 1.0e-30F));
+                z_r = mx_r + logf(fmaxf(warp_sum(se_r), 1.0e-30F));
+                const float z_max = fmaxf(z_d, z_r);
+                const float z_dr = z_max + logf(expf(z_d - z_max) + expf(z_r - z_max));
+                const float log_p_d = z_d - z_dr;
+                const float p_d = expf(log_p_d);
+                const float p_r = expf(z_r - z_dr);
+                const float p_t = fminf(fmaxf(cfg.p_dama_target, 0.0F), 1.0F);
+                if (cfg.kl_riichi_dama_one_sided) {
+                    if (log_p_d < logf(fmaxf(p_t, 1.0e-6F))) {
+                        rd_coeff = -cfg.kl_riichi_dama_beta * p_r;
+                    }
+                } else {
+                    rd_coeff = cfg.kl_riichi_dama_beta * (p_d - p_t);
+                }
+            }
+        }
+    }
+
     // Exact softmax VJP:
     //   Reverse-KL: d[beta * KL(p||p_ref)] / dz_a = beta * p_a * ((lp - lp_ref) - kl)
     //   Forward-KL (EMAgnet): d[beta * KL(p_ema||p)] / dz_a = beta * (p_a - p_ema_a)
+    //   Forward-KL (Uniform): d[w_fwd * KL(U||p)] / dz_a = w_fwd * (p_a - 1 / lc)
+    //   Dama-vs-Riichi KL: +rd_coeff * q_D(a) on S_D, -rd_coeff * q_R(a) on S_R, 0 elsewhere
+    const Sz g_tok_base = static_cast<Sz>(g) * static_cast<Sz>(kV72PublicWireFloats);
     for (int a = lane; a < lc; a += kWarp) {
         const U32 idx = off + static_cast<U32>(a);
         const float lp = v.logits[idx] - log_z;
@@ -322,9 +467,39 @@ __global__ void __launch_bounds__(kThreads, 6) v72_rl_reg_loss_bwd_kernel(
             g_term += cfg.kl_old_beta * ((lp - v.old_logp[idx]) - kl_old);
         }
         float d_z = p * g_term;
+        if (fwd_w > 0.0F) {
+            d_z += fwd_w * (p - inv_lc);
+        }
         if (use_ema && cfg.kl_ema_forward) {
             const float p_ema = expf(v.ema_logp[idx]) * inv_ema_sum;
             d_z += cfg.kl_ema_beta * (p - p_ema);
+        }
+        if (rd_coeff != 0.0F) {
+            const Sz row = static_cast<Sz>(idx) * 16U;
+            const int kind = static_cast<int>(v.desc_i8_opt[row + 1U]);
+            const int face = static_cast<int>(v.desc_i8_opt[row + 3U]);
+            const int decl_rii = static_cast<int>(v.desc_i8_opt[row + 6U]);
+            bool is_r = (kind == mahcu::token_wire_detail::kKindRiichiDiscard) || (decl_rii > 0);
+            const bool face_ok = (face >= 0 && face < 34) &&
+                (((rii_face_mask >> static_cast<unsigned int>(face)) & 1ULL) != 0ULL);
+            bool is_d = ((kind == mahcu::token_wire_detail::kKindDiscard) ||
+                         (kind == mahcu::token_wire_detail::kKindTsumogiri)) &&
+                (decl_rii == 0) && face_ok;
+            if (cfg.kl_riichi_dama_one_sided && v.tok_pub_bf16_opt != nullptr) {
+                bool has_yaku = false;
+                if (face >= 0 && face < 34) {
+                    const Sz ti = g_tok_base +
+                        static_cast<Sz>(face) * static_cast<Sz>(kV72PublicWireWidth) + 112U;
+                    has_yaku = (__bfloat162float(v.tok_pub_bf16_opt[ti]) >= 0.5F);
+                }
+                is_r = is_r && has_yaku;
+                is_d = is_d && has_yaku;
+            }
+            if (is_d) {
+                d_z += rd_coeff * expf(v.logits[idx] - z_d);
+            } else if (is_r) {
+                d_z -= rd_coeff * expf(v.logits[idx] - z_r);
+            }
         }
         v.d_logits_io[idx] += d_z * cfg.loss_scale;
     }
@@ -335,7 +510,7 @@ __global__ void __launch_bounds__(kThreads, 6) v72_rl_reg_loss_bwd_kernel(
         atomicAdd(&v.metrics_out6[2], -neg_ent);
         atomicAdd(&v.metrics_out6[3], kl_old);
         atomicAdd(&v.metrics_out6[4], 1.0F);
-        atomicAdd(&v.metrics_out6[5], win_legal ? 1.0F : 0.0F);
+        atomicAdd(&v.metrics_out6[5], mask_win_reg ? 1.0F : 0.0F);
     }
 }
 
@@ -915,6 +1090,8 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
     const bool use_qb = cfg.use_q_boost && (v.q_chosen_tb != nullptr);
     const bool use_qb4 = use_qb && cfg.qboost_4seat && (v.v_exp4_rel_tb != nullptr) &&
         (v.q_chosen4_rel_tb != nullptr);
+    const bool use_opp_cv = use_qb4 && (cfg.opp_cv_scale != 0.0F);
+    const bool use_cv = (v.chance_cv4_tb != nullptr) || use_opp_cv;
 
     float gae0 = 0.0F;
     float gae1 = 0.0F;
@@ -1110,9 +1287,10 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
             adv_raw = new_trace;
             v.ret_out_tb[idx] = new_trace + vt;
         }
-        // VR-2 actor-only zero-mean chance-luck CV trace (NEVER added to ret_out_tb / PrivQ!).
+        // Actor-only zero-mean CV trace (VR-2 chance CV + [P0-4] lagged-gated 4-seat opp CV).
+        // NEVER added to ar0..ar3 / ret_out_tb so PrivQCritic targets stay 100% uncorrupted!
         float new_cv_trace = 0.0F;
-        if (v.chance_cv4_tb != nullptr) {
+        if (use_cv) {
             const float cur_cv_ar = select_f4(act, cv_ar0, cv_ar1, cv_ar2, cv_ar3);
             const float cur_cv_gae = select_f4(act, cv_gae0, cv_gae1, cv_gae2, cv_gae3);
             new_cv_trace = cur_cv_ar + cfg.gamma * cfg.gae_lambda * cur_cv_gae;
@@ -1153,32 +1331,32 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
             nv3 = vt;
         }
 
-        // VR-1C Full 4-Seat All-Ply Q-Boosting (Fan & Farina arXiv:2605.19235):
-        // Subtract exact zero-mean opponent action-sampling CV (Q^(p)(w_t, A_t) - V_exp^(p)(w_t))
-        // for the 3 non-acting seats p != act, canceling opponent action variance between hero
-        // turns with provably zero bias (E_{A_t ~ pi_beh}[Q^(p) - V_exp^(p) | w_t] == 0)!
-        if (use_qb4) {
+        // [P0-4] VR-1C Full 4-Seat All-Ply Q-Boosting (actor-only via cv_ar0..3, ZERO extra regs):
+        // Subtract cfg.opp_cv_scale * (Q^(p)(w_t, A_t) - V_exp^(p)(w_t)) strictly into actor-only
+        // cv_ar[p] (never ar[p]!), staying 0.0F during critic_only warmup (opp_cv_scale == 0.0F).
+        if (use_opp_cv) {
             const float* ve4 = v.v_exp4_rel_tb + idx * 4U;
             const float* qc4 = v.q_chosen4_rel_tb + idx * 4U;
-            const float d1 = qc4[1] - ve4[1];
-            const float d2 = qc4[2] - ve4[2];
-            const float d3 = qc4[3] - ve4[3];
+            const float sc = cfg.opp_cv_scale;
+            const float d1 = sc * (qc4[1] - ve4[1]);
+            const float d2 = sc * (qc4[2] - ve4[2]);
+            const float d3 = sc * (qc4[3] - ve4[3]);
             if (act == 0) {
-                ar1 -= d1;
-                ar2 -= d2;
-                ar3 -= d3;
+                cv_ar1 -= d1;
+                cv_ar2 -= d2;
+                cv_ar3 -= d3;
             } else if (act == 1) {
-                ar2 -= d1;
-                ar3 -= d2;
-                ar0 -= d3;
+                cv_ar2 -= d1;
+                cv_ar3 -= d2;
+                cv_ar0 -= d3;
             } else if (act == 2) {
-                ar3 -= d1;
-                ar0 -= d2;
-                ar1 -= d3;
+                cv_ar3 -= d1;
+                cv_ar0 -= d2;
+                cv_ar1 -= d3;
             } else {
-                ar0 -= d1;
-                ar1 -= d2;
-                ar2 -= d3;
+                cv_ar0 -= d1;
+                cv_ar1 -= d2;
+                cv_ar2 -= d3;
             }
         }
 
@@ -1201,6 +1379,105 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
         if (v.hlgauss_mask_out_tb != nullptr) {
             v.hlgauss_mask_out_tb[idx] =
                 (((kres_mask >> static_cast<U32>(act)) & 1U) != 0U) ? 1.0F : 0.0F;
+        }
+    }
+}
+
+// [P0-4] Lightweight companion kernel (~18 regs, STACK: 0) emitting the unit 4-seat opponent CV
+// trace (opp_cv_scale = 1.0, uncontaminated by chance_cv4_tb and active even when opp_cv_scale=0)
+// so trainers compute lagged cstar_opp = clip(-Cov(adv_raw, opp_cv_unit) / Var, 0, 1) cleanly.
+__global__ void __launch_bounds__(128, 6) v72_opp_cv_unit_trace_kernel(
+    RlSeatGaeV72Config cfg,
+    RlSeatGaeV72Views v
+) {
+    const int g = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (g >= cfg.games || v.opp_cv_unit_out_tb == nullptr) {
+        return;
+    }
+    const Sz b = static_cast<Sz>(cfg.games);
+    const bool use_qb4 = cfg.use_q_boost && (v.q_chosen_tb != nullptr) && cfg.qboost_4seat &&
+        (v.v_exp4_rel_tb != nullptr) && (v.q_chosen4_rel_tb != nullptr);
+    if (!use_qb4) {
+        for (int t = 0; t < cfg.horizon; ++t) {
+            v.opp_cv_unit_out_tb[static_cast<Sz>(t) * b + static_cast<Sz>(g)] = 0.0F;
+        }
+        return;
+    }
+    float ocv_gae0 = 0.0F;
+    float ocv_gae1 = 0.0F;
+    float ocv_gae2 = 0.0F;
+    float ocv_gae3 = 0.0F;
+    float ocv_ar0 = 0.0F;
+    float ocv_ar1 = 0.0F;
+    float ocv_ar2 = 0.0F;
+    float ocv_ar3 = 0.0F;
+    const float gl = cfg.gamma * cfg.gae_lambda;
+    for (int t = cfg.horizon - 1; t >= 0; --t) {
+        const Sz idx = static_cast<Sz>(t) * b + static_cast<Sz>(g);
+        const bool is_valid = (v.valid_tb == nullptr) || (v.valid_tb[idx] != 0U);
+        if (!is_valid) {
+            v.opp_cv_unit_out_tb[idx] = 0.0F;
+            continue;
+        }
+        if (v.term_done_tb != nullptr && v.term_done_tb[idx] != 0U) {
+            ocv_gae0 = 0.0F;
+            ocv_gae1 = 0.0F;
+            ocv_gae2 = 0.0F;
+            ocv_gae3 = 0.0F;
+            ocv_ar0 = 0.0F;
+            ocv_ar1 = 0.0F;
+            ocv_ar2 = 0.0F;
+            ocv_ar3 = 0.0F;
+        }
+        const int act = static_cast<int>(v.actor_seat_tb[idx]) & 3;
+        float cur_ar = ocv_ar3;
+        float cur_gae = ocv_gae3;
+        if (act == 0) {
+            cur_ar = ocv_ar0;
+            cur_gae = ocv_gae0;
+        } else if (act == 1) {
+            cur_ar = ocv_ar1;
+            cur_gae = ocv_gae1;
+        } else if (act == 2) {
+            cur_ar = ocv_ar2;
+            cur_gae = ocv_gae2;
+        }
+        const float unit_trace = cur_ar + gl * cur_gae;
+        v.opp_cv_unit_out_tb[idx] = unit_trace;
+        if (act == 0) {
+            ocv_gae0 = unit_trace;
+            ocv_ar0 = 0.0F;
+        } else if (act == 1) {
+            ocv_gae1 = unit_trace;
+            ocv_ar1 = 0.0F;
+        } else if (act == 2) {
+            ocv_gae2 = unit_trace;
+            ocv_ar2 = 0.0F;
+        } else {
+            ocv_gae3 = unit_trace;
+            ocv_ar3 = 0.0F;
+        }
+        const float* ve4 = v.v_exp4_rel_tb + idx * 4U;
+        const float* qc4 = v.q_chosen4_rel_tb + idx * 4U;
+        const float d1 = qc4[1] - ve4[1];
+        const float d2 = qc4[2] - ve4[2];
+        const float d3 = qc4[3] - ve4[3];
+        if (act == 0) {
+            ocv_ar1 -= d1;
+            ocv_ar2 -= d2;
+            ocv_ar3 -= d3;
+        } else if (act == 1) {
+            ocv_ar2 -= d1;
+            ocv_ar3 -= d2;
+            ocv_ar0 -= d3;
+        } else if (act == 2) {
+            ocv_ar3 -= d1;
+            ocv_ar0 -= d2;
+            ocv_ar1 -= d3;
+        } else {
+            ocv_ar0 -= d1;
+            ocv_ar1 -= d2;
+            ocv_ar2 -= d3;
         }
     }
 }
@@ -1519,6 +1796,10 @@ void launch_v72_gae_4seat_semimdp(
     const unsigned int blks = static_cast<unsigned int>((cfg.games + 127) / 128);
     v72_gae_4seat_semimdp_kernel<<<blks, 128U, 0U, stream>>>(cfg, v);
     ck_launch(cudaGetLastError(), "v72_gae_4seat_semimdp");
+    if (v.opp_cv_unit_out_tb != nullptr) {
+        v72_opp_cv_unit_trace_kernel<<<blks, 128U, 0U, stream>>>(cfg, v);
+        ck_launch(cudaGetLastError(), "v72_opp_cv_unit_trace");
+    }
 }
 
 void launch_v72_public_entropy_stats(
@@ -2097,7 +2378,10 @@ __global__ void __launch_bounds__(256, 4) v72_blend_f32_kernel(RlBlendF32Args a)
 // Lock-free flat-pool horizon-independent stratified Bernoulli capture:
 //   - Held-out calibration lanes ((g&7)==0): constant p_calib (VIF=1.00x, 0% length bias).
 //   - Training lanes ((g&7)!=0): p_t = min(1.0, c_tv * w_t) (zero per-lane cap truncation).
-__global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCaptureArgs a) {
+__global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(
+    RlTvCaptureArgs a,
+    RlTvV73CaptureExt ext
+) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int g = static_cast<int>(blockIdx.x) * 4 + warp;
@@ -2218,10 +2502,22 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCapture
     for (int idx = lane; idx < kPrivU32; idx += 32) {
         dst_tp[idx] = src_tp[idx];
     }
+    if (ext.tok_ext_b != nullptr && ext.pend_tok_ext != nullptr) {
+        constexpr Sz kExtFloats = static_cast<Sz>(kV72SeqLen * kV73TokExtCols);
+        constexpr int kExtU32 = (kV72SeqLen * kV73TokExtCols) / 2;
+        const U32* src_te =
+            reinterpret_cast<const U32*>(ext.tok_ext_b + static_cast<Sz>(g) * kExtFloats);
+        U32* dst_te = reinterpret_cast<U32*>(ext.pend_tok_ext + su * kExtFloats);
+        for (int idx = lane; idx < kExtU32; idx += 32) {
+            dst_te[idx] = src_te[idx];
+        }
+    }
     if (a.events_b != nullptr && a.pend_events != nullptr) {
-        const U32* src_ev = a.events_b + static_cast<Sz>(g) * 72U;
-        U32* dst_ev = a.pend_events + su * 72U;
-        for (int idx = lane; idx < 72; idx += 32) {
+        const int max_ev = (ext.max_events > 0) ? ext.max_events : kV72MaxEvents;
+        const Sz ev_s = static_cast<Sz>(max_ev);
+        const U32* src_ev = a.events_b + static_cast<Sz>(g) * ev_s;
+        U32* dst_ev = a.pend_events + su * ev_s;
+        for (int idx = lane; idx < max_ev; idx += 32) {
             dst_ev[idx] = src_ev[idx];
         }
     }
@@ -2229,6 +2525,10 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCapture
         const Sz src_d = (static_cast<Sz>(off_b) + static_cast<Sz>(ch_b)) * 16U;
         a.pend_desc16[su * 16U + static_cast<Sz>(lane)] =
             a.desc_compact_c[src_d + static_cast<Sz>(lane)];
+        if (ext.cand_feat_c != nullptr && ext.pend_cand_feat16 != nullptr) {
+            ext.pend_cand_feat16[su * 16U + static_cast<Sz>(lane)] =
+                ext.cand_feat_c[src_d + static_cast<Sz>(lane)];
+        }
     }
     if (lane == 0) {
         if (a.event_lens_b != nullptr && a.pend_event_lens != nullptr) {
@@ -2247,7 +2547,10 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(RlTvCapture
 // 1 warp (32 lanes) per game lane g (4 warps/CTA, STACK: 0).
 // On hanchan completion, drains lane g's pending linked list into physically split train_ring
 // ((g&7)!=0) or calib_ring ((g&7)==0) and returns every slot to free_stack.
-__global__ void __launch_bounds__(128, 4) v72_tv_commit_completed_kernel(RlTvCommitArgs a) {
+__global__ void __launch_bounds__(128, 4) v72_tv_commit_completed_kernel(
+    RlTvCommitArgs a,
+    RlTvV73CommitExt ext
+) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int g = static_cast<int>(blockIdx.x) * 4 + warp;
@@ -2259,9 +2562,11 @@ __global__ void __launch_bounds__(128, 4) v72_tv_commit_completed_kernel(RlTvCom
     }
     const bool heldout_lane = rl_tv_is_heldout_lane(g, a.games);
     std::uint16_t* dst_tok = heldout_lane ? a.calib_tok_priv : a.ring_tok_priv;
+    std::uint16_t* dst_te_arr = heldout_lane ? ext.calib_tok_ext : ext.ring_tok_ext;
     U32* dst_ev_arr = heldout_lane ? a.calib_events : a.ring_events;
     std::int32_t* dst_evl_arr = heldout_lane ? a.calib_event_lens : a.ring_event_lens;
     std::int8_t* dst_desc_arr = heldout_lane ? a.calib_desc16 : a.ring_desc16;
+    std::uint16_t* dst_cf_arr = heldout_lane ? ext.calib_cand_feat16 : ext.ring_cand_feat16;
     std::uint8_t* dst_rk4_arr = heldout_lane ? a.calib_rank4_rel : a.ring_rank4_rel;
     float* dst_u_arr = heldout_lane ? a.calib_hero_u : a.ring_hero_u;
     float* dst_lam_arr = heldout_lane ? a.calib_lambda : a.ring_lambda;
@@ -2314,16 +2619,32 @@ __global__ void __launch_bounds__(128, 4) v72_tv_commit_completed_kernel(RlTvCom
             for (int idx = lane; idx < kPrivU32; idx += 32) {
                 dst_tp[idx] = src_tp[idx];
             }
+            if (ext.pend_tok_ext != nullptr && dst_te_arr != nullptr) {
+                constexpr Sz kExtFloats = static_cast<Sz>(kV72SeqLen * kV73TokExtCols);
+                constexpr int kExtU32 = (kV72SeqLen * kV73TokExtCols) / 2;
+                const U32* src_te =
+                    reinterpret_cast<const U32*>(ext.pend_tok_ext + su * kExtFloats);
+                U32* dst_te = reinterpret_cast<U32*>(dst_te_arr + du * kExtFloats);
+                for (int idx = lane; idx < kExtU32; idx += 32) {
+                    dst_te[idx] = src_te[idx];
+                }
+            }
             if (a.pend_events != nullptr && dst_ev_arr != nullptr) {
-                const U32* src_ev = a.pend_events + su * 72U;
-                U32* dst_ev = dst_ev_arr + du * 72U;
-                for (int idx = lane; idx < 72; idx += 32) {
+                const int max_ev = (ext.max_events > 0) ? ext.max_events : kV72MaxEvents;
+                const Sz ev_s = static_cast<Sz>(max_ev);
+                const U32* src_ev = a.pend_events + su * ev_s;
+                U32* dst_ev = dst_ev_arr + du * ev_s;
+                for (int idx = lane; idx < max_ev; idx += 32) {
                     dst_ev[idx] = src_ev[idx];
                 }
             }
             if (lane < 16) {
                 dst_desc_arr[du * 16U + static_cast<Sz>(lane)] =
                     a.pend_desc16[su * 16U + static_cast<Sz>(lane)];
+                if (ext.pend_cand_feat16 != nullptr && dst_cf_arr != nullptr) {
+                    dst_cf_arr[du * 16U + static_cast<Sz>(lane)] =
+                        ext.pend_cand_feat16[su * 16U + static_cast<Sz>(lane)];
+                }
             }
             if (lane == 0) {
                 if (a.pend_event_lens != nullptr && dst_evl_arr != nullptr) {
@@ -2365,7 +2686,10 @@ __global__ void __launch_bounds__(128, 4) v72_tv_commit_completed_kernel(RlTvCom
 
 // 1 warp (32 lanes) per output minibatch sample i < batch_tv (4 warps/CTA, STACK: 0).
 // Direct O(1) uniform draw from physically split ring (zero rejection loop, 0.00% leakage).
-__global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(RlTvGatherArgs a) {
+__global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(
+    RlTvGatherArgs a,
+    RlTvV73GatherExt ext
+) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int i = static_cast<int>(blockIdx.x) * 4 + warp;
@@ -2390,16 +2714,31 @@ __global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(RlTvGat
     for (int idx = lane; idx < kPrivU32; idx += 32) {
         dst_tp[idx] = src_tp[idx];
     }
+    if (ext.ring_tok_ext != nullptr && ext.out_tok_ext != nullptr) {
+        constexpr Sz kExtFloats = static_cast<Sz>(kV72SeqLen * kV73TokExtCols);
+        constexpr int kExtU32 = (kV72SeqLen * kV73TokExtCols) / 2;
+        const U32* src_te = reinterpret_cast<const U32*>(ext.ring_tok_ext + su * kExtFloats);
+        U32* dst_te = reinterpret_cast<U32*>(ext.out_tok_ext + du * kExtFloats);
+        for (int idx = lane; idx < kExtU32; idx += 32) {
+            dst_te[idx] = src_te[idx];
+        }
+    }
     if (a.ring_events != nullptr && a.out_events != nullptr) {
-        const U32* src_ev = a.ring_events + su * 72U;
-        U32* dst_ev = a.out_events + du * 72U;
-        for (int idx = lane; idx < 72; idx += 32) {
+        const int max_ev = (ext.max_events > 0) ? ext.max_events : kV72MaxEvents;
+        const Sz ev_s = static_cast<Sz>(max_ev);
+        const U32* src_ev = a.ring_events + su * ev_s;
+        U32* dst_ev = a.out_events + du * ev_s;
+        for (int idx = lane; idx < max_ev; idx += 32) {
             dst_ev[idx] = src_ev[idx];
         }
     }
     if (lane < 16) {
         a.out_desc16[du * 16U + static_cast<Sz>(lane)] =
             a.ring_desc16[su * 16U + static_cast<Sz>(lane)];
+        if (ext.ring_cand_feat16 != nullptr && ext.out_cand_feat16 != nullptr) {
+            ext.out_cand_feat16[du * 16U + static_cast<Sz>(lane)] =
+                ext.ring_cand_feat16[su * 16U + static_cast<Sz>(lane)];
+        }
     }
     if (lane == 0) {
         if (a.ring_event_lens != nullptr && a.out_event_lens != nullptr) {
@@ -3021,6 +3360,7 @@ __global__ void __launch_bounds__(256, 4) v72_critic_ev_stats_kernel(
     const float* pred_v,
     const float* target_ret,
     const std::uint8_t* valid_opt,
+    const std::uint8_t* hero_mask_opt,
     double* stats6_out
 ) {
     const int tid = static_cast<int>(threadIdx.x);
@@ -3032,7 +3372,8 @@ __global__ void __launch_bounds__(256, 4) v72_critic_ev_stats_kernel(
     double se2 = 0.0;
     double cnt = 0.0;
     for (int i = static_cast<int>(blockIdx.x) * 256 + tid; i < n; i += stride) {
-        if (valid_opt != nullptr && valid_opt[i] == 0U) {
+        if ((valid_opt != nullptr && valid_opt[i] == 0U) ||
+            (hero_mask_opt != nullptr && hero_mask_opt[i] == 0U)) {
             continue;
         }
         const double y = static_cast<double>(target_ret[i]);
@@ -3181,17 +3522,30 @@ void launch_v72_blend_f32(const RlBlendF32Args& a, cudaStream_t stream) {
     ck_launch(cudaGetLastError(), "v72_blend_f32");
 }
 
-void launch_v72_tv_capture_step(const RlTvCaptureArgs& a, cudaStream_t stream) {
+void launch_v72_tv_capture_step_v73(
+    const RlTvCaptureArgs& a,
+    const RlTvV73CaptureExt& ext,
+    cudaStream_t stream
+) {
     if (a.games <= 0 || a.pend_cap <= 0) {
         return;
     }
     v72_tv_capture_step_kernel<<<static_cast<unsigned int>((a.games + 3) / 4), 128U, 0U, stream>>>(
-        a
+        a,
+        ext
     );
     ck_launch(cudaGetLastError(), "v72_tv_capture_step");
 }
 
-void launch_v72_tv_commit_completed(const RlTvCommitArgs& a, cudaStream_t stream) {
+void launch_v72_tv_capture_step(const RlTvCaptureArgs& a, cudaStream_t stream) {
+    launch_v72_tv_capture_step_v73(a, RlTvV73CaptureExt{}, stream);
+}
+
+void launch_v72_tv_commit_completed_v73(
+    const RlTvCommitArgs& a,
+    const RlTvV73CommitExt& ext,
+    cudaStream_t stream
+) {
     if (a.games <= 0 || a.pend_cap <= 0 || a.ring_cap <= 0) {
         return;
     }
@@ -3199,11 +3553,19 @@ void launch_v72_tv_commit_completed(const RlTvCommitArgs& a, cudaStream_t stream
         static_cast<unsigned int>((a.games + 3) / 4),
         128U,
         0U,
-        stream>>>(a);
+        stream>>>(a, ext);
     ck_launch(cudaGetLastError(), "v72_tv_commit_completed");
 }
 
-void launch_v72_tv_gather_minibatch(const RlTvGatherArgs& a, cudaStream_t stream) {
+void launch_v72_tv_commit_completed(const RlTvCommitArgs& a, cudaStream_t stream) {
+    launch_v72_tv_commit_completed_v73(a, RlTvV73CommitExt{}, stream);
+}
+
+void launch_v72_tv_gather_minibatch_v73(
+    const RlTvGatherArgs& a,
+    const RlTvV73GatherExt& ext,
+    cudaStream_t stream
+) {
     if (a.batch_tv <= 0 || a.filled_verified <= 0 || a.ring_cap <= 0) {
         return;
     }
@@ -3211,8 +3573,12 @@ void launch_v72_tv_gather_minibatch(const RlTvGatherArgs& a, cudaStream_t stream
         static_cast<unsigned int>((a.batch_tv + 3) / 4),
         128U,
         0U,
-        stream>>>(a);
+        stream>>>(a, ext);
     ck_launch(cudaGetLastError(), "v72_tv_gather_minibatch");
+}
+
+void launch_v72_tv_gather_minibatch(const RlTvGatherArgs& a, cudaStream_t stream) {
+    launch_v72_tv_gather_minibatch_v73(a, RlTvV73GatherExt{}, stream);
 }
 
 void launch_v72_fork_select_wave(const RlForkSelectWaveArgs& a, cudaStream_t stream) {
@@ -3589,7 +3955,8 @@ void launch_v72_critic_ev_stats(
     const float* target_ret,
     const std::uint8_t* valid_opt,
     double* stats6_out,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const std::uint8_t* hero_mask_opt
 ) {
     if (n <= 0 || pred_v == nullptr || target_ret == nullptr || stats6_out == nullptr) {
         return;
@@ -3601,6 +3968,7 @@ void launch_v72_critic_ev_stats(
         pred_v,
         target_ret,
         valid_opt,
+        hero_mask_opt,
         stats6_out
     );
     ck_launch(cudaGetLastError(), "v72_critic_ev_stats");
@@ -3714,6 +4082,539 @@ std::vector<std::uint8_t> v72_build_league_seat_table(
         }
     }
     return h_osm;
+}
+
+namespace {
+
+// ABC-1b: Extract BF16 softmax probs [tc0 + tc1, 4] from PrivQ_ema q_rank4_logits (STACK: 0).
+__global__ void __launch_bounds__(256, 4) v72_extract_q_rank4_probs_bf16_kernel(
+    RlExtractQRank4ProbsArgs a
+) {
+    const int tot = a.tc0 + a.tc1;
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c >= tot) {
+        return;
+    }
+    const Sz src_off = static_cast<Sz>(c) * 4U;
+    const float z0 = a.q_rk4_logits[src_off + 0U];
+    const float z1 = a.q_rk4_logits[src_off + 1U];
+    const float z2 = a.q_rk4_logits[src_off + 2U];
+    const float z3 = a.q_rk4_logits[src_off + 3U];
+    const float mx = fmaxf(fmaxf(z0, z1), fmaxf(z2, z3));
+    const float e0 = expf(z0 - mx);
+    const float e1 = expf(z1 - mx);
+    const float e2 = expf(z2 - mx);
+    const float e3 = expf(z3 - mx);
+    const float inv_s = 1.0F / fmaxf(e0 + e1 + e2 + e3, 1.0e-30F);
+    Bf16* dst = (c < a.tc0) ? (a.dst0_bf16 + static_cast<Sz>(c) * 4U)
+                            : (a.dst1_bf16 + static_cast<Sz>(c - a.tc0) * 4U);
+    dst[0] = __float2bfloat16_rn(e0 * inv_s);
+    dst[1] = __float2bfloat16_rn(e1 * inv_s);
+    dst[2] = __float2bfloat16_rn(e2 * inv_s);
+    dst[3] = __float2bfloat16_rn(e3 * inv_s);
+}
+
+// ABC-1b: Behavior-weighted soft CE backward for Actor Q_pub_rank4 (1 warp/decision, STACK: 0).
+__global__ void __launch_bounds__(kThreads, 4) v72_q_pub_rank4_distill_bwd_kernel(
+    RlQPubRank4DistillBwdArgs a
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = static_cast<int>(blockIdx.x) * kWarpsPerBlk + warp;
+    if (g >= a.batch) {
+        return;
+    }
+    const U32 off = a.offsets[g];
+    const int lc = static_cast<int>(a.legal_count[g]);
+    if (lc <= 0) {
+        return;
+    }
+    const bool hero_ok = (a.hero_mask == nullptr) || (a.hero_mask[g] != 0U);
+    if (lc <= 1 || !hero_ok || !(a.weight > 0.0F) || !(a.loss_scale > 0.0F)) {
+        for (int k = lane; k < lc; k += kWarp) {
+            float* dst = a.d_q_pub_out + (static_cast<Sz>(off) + static_cast<Sz>(k)) * 4U;
+            dst[0] = 0.0F;
+            dst[1] = 0.0F;
+            dst[2] = 0.0F;
+            dst[3] = 0.0F;
+        }
+        return;
+    }
+
+    float p_old_sum = 0.0F;
+    for (int k = lane; k < lc; k += kWarp) {
+        p_old_sum += expf(a.old_logp[off + static_cast<U32>(k)]);
+    }
+    p_old_sum = warp_sum(p_old_sum);
+    const float inv_p_sum = (p_old_sum > 1.0e-7F) ? (1.0F / p_old_sum) : 1.0F;
+    const bool use_p0 = (a.p0 > 0.0F);
+    const float inv_p0 = use_p0 ? (1.0F / a.p0) : 0.0F;
+
+    float w_sum = 0.0F;
+    for (int k = lane; k < lc; k += kWarp) {
+        const float po = expf(a.old_logp[off + static_cast<U32>(k)]) * inv_p_sum;
+        const float gate = use_p0 ? fminf(1.0F, po * inv_p0) : 1.0F;
+        w_sum += po * gate;
+    }
+    w_sum = warp_sum(w_sum);
+    if (!(w_sum > 1.0e-12F)) {
+        for (int k = lane; k < lc; k += kWarp) {
+            float* dst = a.d_q_pub_out + (static_cast<Sz>(off) + static_cast<Sz>(k)) * 4U;
+            dst[0] = 0.0F;
+            dst[1] = 0.0F;
+            dst[2] = 0.0F;
+            dst[3] = 0.0F;
+        }
+        return;
+    }
+    const float inv_w_sum = 1.0F / w_sum;
+
+    float ce_loc = 0.0F;
+    for (int k = lane; k < lc; k += kWarp) {
+        const U32 idx = off + static_cast<U32>(k);
+        const Sz r4 = static_cast<Sz>(idx) * 4U;
+        const float po = expf(a.old_logp[idx]) * inv_p_sum;
+        const float gate = use_p0 ? fminf(1.0F, po * inv_p0) : 1.0F;
+        const float w_norm = (po * gate) * inv_w_sum;
+
+        float t0 = fmaxf(__bfloat162float(a.priv_q_rk4_probs_bf16[r4 + 0U]), 0.0F);
+        float t1 = fmaxf(__bfloat162float(a.priv_q_rk4_probs_bf16[r4 + 1U]), 0.0F);
+        float t2 = fmaxf(__bfloat162float(a.priv_q_rk4_probs_bf16[r4 + 2U]), 0.0F);
+        float t3 = fmaxf(__bfloat162float(a.priv_q_rk4_probs_bf16[r4 + 3U]), 0.0F);
+        const float tsum = t0 + t1 + t2 + t3;
+        float* dst = a.d_q_pub_out + r4;
+        if (!(tsum > 0.5F)) {
+            dst[0] = 0.0F;
+            dst[1] = 0.0F;
+            dst[2] = 0.0F;
+            dst[3] = 0.0F;
+            continue;
+        }
+        const float inv_t = 1.0F / tsum;
+        t0 *= inv_t;
+        t1 *= inv_t;
+        t2 *= inv_t;
+        t3 *= inv_t;
+
+        const float z0 = a.actor_q_pub_logits[r4 + 0U];
+        const float z1 = a.actor_q_pub_logits[r4 + 1U];
+        const float z2 = a.actor_q_pub_logits[r4 + 2U];
+        const float z3 = a.actor_q_pub_logits[r4 + 3U];
+        const float mx = fmaxf(fmaxf(z0, z1), fmaxf(z2, z3));
+        const float e0 = expf(z0 - mx);
+        const float e1 = expf(z1 - mx);
+        const float e2 = expf(z2 - mx);
+        const float e3 = expf(z3 - mx);
+        const float se = fmaxf(e0 + e1 + e2 + e3, 1.0e-30F);
+        const float inv_se = 1.0F / se;
+        const float lse = mx + logf(se);
+
+        const float sc = a.weight * a.loss_scale * w_norm;
+        dst[0] = sc * (e0 * inv_se - t0);
+        dst[1] = sc * (e1 * inv_se - t1);
+        dst[2] = sc * (e2 * inv_se - t2);
+        dst[3] = sc * (e3 * inv_se - t3);
+
+        if (a.loss_out2 != nullptr) {
+            const float ce =
+                -(t0 * (z0 - lse) + t1 * (z1 - lse) + t2 * (z2 - lse) + t3 * (z3 - lse));
+            ce_loc += w_norm * ce;
+        }
+    }
+    if (a.loss_out2 != nullptr) {
+        const float ce_tot = warp_sum(ce_loc);
+        if (lane == 0) {
+            atomicAdd(&a.loss_out2[0], ce_tot * a.weight * a.loss_scale);
+            atomicAdd(&a.loss_out2[1], 1.0F);
+        }
+    }
+}
+
+// ABC-2: Extract all-4-seat [B, 4, 4] + [B, hl_bins] BF16 probs from PrivV_ema (STACK: 0).
+__global__ void __launch_bounds__(kThreads, 4) v72_extract_priv_vh_probs_bf16_kernel(
+    RlExtractPrivVhProbsArgs a
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int b = static_cast<int>(blockIdx.x) * kWarpsPerBlk + warp;
+    if (b >= a.batch) {
+        return;
+    }
+
+    if (a.rank4_logits_rel != nullptr && a.out_rk4_bf16 != nullptr) {
+        const Sz off16 = static_cast<Sz>(b) * 16U;
+        const float z = (lane < 16) ? a.rank4_logits_rel[off16 + static_cast<Sz>(lane)] : -FLT_MAX;
+        float mx = z;
+        mx = fmaxf(mx, __shfl_xor_sync(kFullMask, mx, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(kFullMask, mx, 2));
+        const float ex = (lane < 16) ? expf(z - mx) : 0.0F;
+        float se = ex;
+        se += __shfl_xor_sync(kFullMask, se, 1);
+        se += __shfl_xor_sync(kFullMask, se, 2);
+        if (lane < 16) {
+            a.out_rk4_bf16[off16 + static_cast<Sz>(lane)] =
+                __float2bfloat16_rn(ex / fmaxf(se, 1.0e-30F));
+        }
+    }
+
+    if (a.hlgauss_logits != nullptr && a.out_hlg_bf16 != nullptr && a.hl_bins > 0 &&
+        a.hl_bins <= 32) {
+        const Sz bins = static_cast<Sz>(a.hl_bins);
+        const Sz off_h = static_cast<Sz>(b) * bins;
+        const bool act = (lane < a.hl_bins);
+        const float hz = act ? a.hlgauss_logits[off_h + static_cast<Sz>(lane)] : -FLT_MAX;
+        const float hmx = warp_max(hz);
+        const float hex = act ? expf(hz - hmx) : 0.0F;
+        const float hse = warp_sum(hex);
+        if (act) {
+            a.out_hlg_bf16[off_h + static_cast<Sz>(lane)] =
+                __float2bfloat16_rn(hex / fmaxf(hse, 1.0e-30F));
+        }
+    }
+}
+
+// ABC-2: Mask-preserving 4-seat Rank-4 target blend (STACK: 0).
+// Strictly enforces valid_rk4 = hero_ok && (sum(src_rk4_soft) > 0.5F) BEFORE blending so
+// zeroed held-out 1/8 TV lanes and non-hero rows NEVER get unmasked!
+__global__ void __launch_bounds__(256, 4) v72_blend_actor_vh_rank4_kernel(
+    RlBlendActorVhRank4Args a
+) {
+    const int row = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int total_rows = a.batch * 4;
+    if (row >= total_rows) {
+        return;
+    }
+    const int b = row >> 2;
+    const Sz off4 = static_cast<Sz>(row) * 4U;
+    const bool hero_ok = (a.hero_mask_opt == nullptr) || (a.hero_mask_opt[b] != 0U);
+    const float y0 = a.src_rk4_soft[off4 + 0U];
+    const float y1 = a.src_rk4_soft[off4 + 1U];
+    const float y2 = a.src_rk4_soft[off4 + 2U];
+    const float y3 = a.src_rk4_soft[off4 + 3U];
+    const float ysum = y0 + y1 + y2 + y3;
+    float* dst = a.dst_rk4_soft + off4;
+    if (!hero_ok || !(ysum > 0.5F)) {
+        dst[0] = 0.0F;
+        dst[1] = 0.0F;
+        dst[2] = 0.0F;
+        dst[3] = 0.0F;
+        return;
+    }
+    const float beta = fminf(fmaxf(a.beta, 0.0F), 1.0F);
+    float p0 = fmaxf(__bfloat162float(a.priv_v_rk4_bf16[off4 + 0U]), 0.0F);
+    float p1 = fmaxf(__bfloat162float(a.priv_v_rk4_bf16[off4 + 1U]), 0.0F);
+    float p2 = fmaxf(__bfloat162float(a.priv_v_rk4_bf16[off4 + 2U]), 0.0F);
+    float p3 = fmaxf(__bfloat162float(a.priv_v_rk4_bf16[off4 + 3U]), 0.0F);
+    const float psum = p0 + p1 + p2 + p3;
+    if (psum > 1.0e-6F) {
+        const float inv_p = 1.0F / psum;
+        p0 *= inv_p;
+        p1 *= inv_p;
+        p2 *= inv_p;
+        p3 *= inv_p;
+    } else {
+        p0 = y0;
+        p1 = y1;
+        p2 = y2;
+        p3 = y3;
+    }
+    const float omb = 1.0F - beta;
+    dst[0] = omb * y0 + beta * p0;
+    dst[1] = omb * y1 + beta * p1;
+    dst[2] = omb * y2 + beta * p2;
+    dst[3] = omb * y3 + beta * p3;
+}
+
+struct RlSmoothGpaEq12KernelArgs {
+    RlSmoothGpaEq12Args base{};
+    bool cautious_wd = false;
+};
+
+// MRG-2: Smooth GPA Eq. 12 displacement update (arXiv:2512.17131, STACK: 0).
+__global__ void __launch_bounds__(256, 4) v72_smooth_gpa_eq12_kernel(RlSmoothGpaEq12KernelArgs ka) {
+    const RlSmoothGpaEq12Args& a = ka.base;
+    if (a.nonfinite_dev_opt != nullptr && *a.nonfinite_dev_opt != 0U) {
+        return;
+    }
+    const Sz i =
+        static_cast<Sz>(blockIdx.x) * static_cast<Sz>(blockDim.x) + static_cast<Sz>(threadIdx.x);
+    if (i >= a.total_numel) {
+        return;
+    }
+    const float y_old = a.y_old_f32[i];
+    const float y_in = a.y_f32[i];
+    const float z_old = a.z_f32[i];
+    const float v73_lr_mult = (a.v73_lr_mult > 0.0F) ? a.v73_lr_mult : 1.0F;
+    const float dw_lr_mult = (a.dw_lr_mult > 0.0F) ? a.dw_lr_mult : 1.0F;
+
+    float grad_scale = 1.0F;
+    float lr_i = a.lr_adamw;
+    float wd_i = 0.0F;
+    float l2i_i = 0.0F;
+
+    if (a.use_muon) {
+        if (i < a.muon_numel) {
+            const bool is_sb =
+                (i >= a.sb1_beg && i < a.sb1_end) || (i >= a.sb2_beg && i < a.sb2_end);
+            const bool is_hero = (i >= a.hero_beg && i < a.hero_end);
+            lr_i = is_hero ? (a.lr_muon * v73_lr_mult) : a.lr_muon;
+            wd_i = is_sb ? 0.0F : a.muon_wd;
+            l2i_i = (is_sb || a.init_f32_opt == nullptr) ? 0.0F : a.l2_init_wd;
+        } else {
+            const Sz rel = i - a.muon_numel;
+            const Sz q = rel >> 2U;
+            const unsigned int bit = 1U << static_cast<unsigned int>(rel & 3U);
+            if (a.live_mask4_opt != nullptr && (a.live_mask4_opt[q] & bit) == 0U) {
+                return;
+            }
+            const bool allow_wd = (a.wd_mask4_opt == nullptr) || ((a.wd_mask4_opt[q] & bit) != 0U);
+            const bool is_dw =
+                (i >= a.dw1_beg && i < a.dw1_end) || (i >= a.dw2_beg && i < a.dw2_end);
+            const bool is_v73 = (a.v73_mask4_opt != nullptr) && ((a.v73_mask4_opt[q] & bit) != 0U);
+            lr_i = a.lr_adamw * (is_dw ? dw_lr_mult : 1.0F) * (is_v73 ? v73_lr_mult : 1.0F);
+            wd_i = allow_wd ? a.adam_wd : 0.0F;
+            l2i_i = (allow_wd && a.init_f32_opt != nullptr) ? a.l2_init_wd : 0.0F;
+        }
+    } else {
+        const std::uint8_t fl =
+            (a.full_wd_mask_opt != nullptr) ? a.full_wd_mask_opt[i] : kRlAdamWdApply;
+        if ((fl & kRlAdamPadMask) != 0U) {
+            return;
+        }
+        const bool is_sb = (i >= a.sb1_beg && i < a.sb1_end) || (i >= a.sb2_beg && i < a.sb2_end);
+        const bool allow_wd = !is_sb && ((fl & kRlAdamWdApply) != 0U);
+        float lr_mult_i = 1.0F;
+        if (i < a.muon_numel) {
+            if (i >= a.hero_beg && i < a.hero_end) {
+                lr_mult_i = v73_lr_mult;
+            }
+        } else {
+            const Sz rel = i - a.muon_numel;
+            const Sz q = rel >> 2U;
+            const unsigned int bit = 1U << static_cast<unsigned int>(rel & 3U);
+            const bool is_dw =
+                (i >= a.dw1_beg && i < a.dw1_end) || (i >= a.dw2_beg && i < a.dw2_end);
+            const bool is_v73 = (a.v73_mask4_opt != nullptr) && ((a.v73_mask4_opt[q] & bit) != 0U);
+            lr_mult_i = (is_dw ? dw_lr_mult : 1.0F) * (is_v73 ? v73_lr_mult : 1.0F);
+        }
+        // Inner scalar-LR AdamW step produced y_in - y_old = -lr_adamw * u_eff; scale by
+        // lr_mult_i so both the gradient step and decoupled WD/L2-Init honor v73/dw multipliers.
+        grad_scale = lr_mult_i;
+        lr_i = a.lr_adamw * lr_mult_i;
+        wd_i = allow_wd ? a.adam_wd : 0.0F;
+        l2i_i = (allow_wd && a.init_f32_opt != nullptr) ? a.l2_init_wd : 0.0F;
+    }
+
+    const float dz_grad = (y_in - y_old) * grad_scale;
+    float dz = dz_grad;
+    // Cautious WD (arXiv:2510.12402): dz_grad = -lr_i * u_eff, so u_eff * z_old > 0 iff
+    // dz_grad * z_old < 0. L2-Init anchor decay stays unconditional (matching Muon & TPU optim.py).
+    if (wd_i > 0.0F && (!ka.cautious_wd || (dz_grad * z_old < 0.0F))) {
+        dz -= lr_i * wd_i * z_old;
+    }
+    if (l2i_i > 0.0F && a.init_f32_opt != nullptr) {
+        dz -= lr_i * l2i_i * (z_old - a.init_f32_opt[i]);
+    }
+    const float z_new = z_old + dz;
+    const float y_new = a.mu_x * y_old + (1.0F - a.mu_x) * z_old + (1.0F - a.mu_x * a.mu_y) * dz;
+    a.z_f32[i] = z_new;
+    a.y_f32[i] = y_new;
+    if (a.y_bf16_opt != nullptr) {
+        a.y_bf16_opt[i] = __float2bfloat16_rn(y_new);
+    }
+}
+
+// MRG-2: Recover Smooth GPA primal average x = (1 / mu_y) * y + (1 - 1 / mu_y) * z (STACK: 0).
+__global__ void __launch_bounds__(256, 4) v72_recover_gpa_primal_x_kernel(
+    RlRecoverGpaPrimalXArgs a
+) {
+    const Sz idx = (static_cast<Sz>(blockIdx.x) * 256U + static_cast<Sz>(threadIdx.x)) * 4U;
+    const float inv_my = 1.0F / fmaxf(a.mu_y, 1.0e-6F);
+    const float one_m = 1.0F - inv_my;
+    if (idx + 4U <= a.numel) {
+        const float4 y = *reinterpret_cast<const float4*>(a.y_f32 + idx);
+        const float4 z = *reinterpret_cast<const float4*>(a.z_f32 + idx);
+        *reinterpret_cast<float4*>(a.x_out_f32 + idx) = make_float4(
+            inv_my * y.x + one_m * z.x,
+            inv_my * y.y + one_m * z.y,
+            inv_my * y.z + one_m * z.z,
+            inv_my * y.w + one_m * z.w
+        );
+    } else {
+        for (Sz i = idx; i < a.numel; ++i) {
+            a.x_out_f32[i] = inv_my * a.y_f32[i] + one_m * a.z_f32[i];
+        }
+    }
+}
+
+// L2 ball projection cap for small 1D vectors (e.g. nap_w_out_cap on scorer.w_out, STACK: 0).
+__global__ void __launch_bounds__(256, 1) v72_cap_l2_norm_f32_kernel(RlCapL2NormArgs a) {
+    if (a.nonfinite_dev_opt != nullptr && *a.nonfinite_dev_opt != 0U) {
+        return;
+    }
+    if (a.numel <= 0 || !(a.max_norm > 0.0F) || a.vec_f32 == nullptr) {
+        return;
+    }
+    __shared__ float s_red[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    float sq = 0.0F;
+    for (int i = tid; i < a.numel; i += 256) {
+        const float v = a.vec_f32[i];
+        sq += v * v;
+    }
+    sq = warp_sum(sq);
+    if ((tid & 31) == 0) {
+        s_red[tid >> 5] = sq;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float tot =
+            s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+        const float nrm = sqrtf(tot + 1.0e-12F);
+        s_red[0] = (nrm > a.max_norm) ? (a.max_norm / nrm) : 1.0F;
+    }
+    __syncthreads();
+    const float sc = s_red[0];
+    if (sc < 1.0F) {
+        for (int i = tid; i < a.numel; i += 256) {
+            const float nv = a.vec_f32[i] * sc;
+            a.vec_f32[i] = nv;
+            if (a.vec_bf16_opt != nullptr) {
+                a.vec_bf16_opt[i] = __float2bfloat16_rn(nv);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void launch_v72_extract_q_rank4_probs_bf16(const RlExtractQRank4ProbsArgs& a, cudaStream_t stream) {
+    const int tot = a.tc0 + a.tc1;
+    if (tot <= 0 || a.q_rk4_logits == nullptr || a.dst0_bf16 == nullptr) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((tot + 255) / 256);
+    v72_extract_q_rank4_probs_bf16_kernel<<<blks, 256U, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_extract_q_rank4_probs_bf16");
+}
+
+void launch_v72_q_pub_rank4_distill_bwd(const RlQPubRank4DistillBwdArgs& a, cudaStream_t stream) {
+    if (a.batch <= 0 || a.offsets == nullptr || a.legal_count == nullptr || a.old_logp == nullptr ||
+        a.actor_q_pub_logits == nullptr || a.priv_q_rk4_probs_bf16 == nullptr ||
+        a.d_q_pub_out == nullptr) {
+        return;
+    }
+    const unsigned int blks =
+        static_cast<unsigned int>((a.batch + kWarpsPerBlk - 1) / kWarpsPerBlk);
+    v72_q_pub_rank4_distill_bwd_kernel<<<blks, kThreads, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_q_pub_rank4_distill_bwd");
+}
+
+void launch_v72_extract_priv_vh_probs_bf16(const RlExtractPrivVhProbsArgs& a, cudaStream_t stream) {
+    if (a.batch <= 0) {
+        return;
+    }
+    const unsigned int blks =
+        static_cast<unsigned int>((a.batch + kWarpsPerBlk - 1) / kWarpsPerBlk);
+    v72_extract_priv_vh_probs_bf16_kernel<<<blks, kThreads, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_extract_priv_vh_probs_bf16");
+}
+
+void launch_v72_blend_actor_vh_rank4(const RlBlendActorVhRank4Args& a, cudaStream_t stream) {
+    if (a.batch <= 0 || a.src_rk4_soft == nullptr || a.priv_v_rk4_bf16 == nullptr ||
+        a.dst_rk4_soft == nullptr) {
+        return;
+    }
+    const int rows = a.batch * 4;
+    const unsigned int blks = static_cast<unsigned int>((rows + 255) / 256);
+    v72_blend_actor_vh_rank4_kernel<<<blks, 256U, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_blend_actor_vh_rank4");
+}
+
+void launch_v72_smooth_gpa_eq12(
+    const RlSmoothGpaEq12Args& a,
+    bool cautious_wd,
+    cudaStream_t stream
+) {
+    if (a.total_numel == 0U || a.y_f32 == nullptr || a.z_f32 == nullptr || a.y_old_f32 == nullptr) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((a.total_numel + 255U) / 256U);
+    v72_smooth_gpa_eq12_kernel<<<blks, 256U, 0U, stream>>>({a, cautious_wd});
+    ck_launch(cudaGetLastError(), "v72_smooth_gpa_eq12");
+}
+
+void launch_v72_smooth_gpa_eq12(const RlSmoothGpaEq12Args& a, cudaStream_t stream) {
+    launch_v72_smooth_gpa_eq12(a, false, stream);
+}
+
+void launch_v72_recover_gpa_primal_x(const RlRecoverGpaPrimalXArgs& a, cudaStream_t stream) {
+    if (a.numel == 0U || a.y_f32 == nullptr || a.z_f32 == nullptr || a.x_out_f32 == nullptr) {
+        return;
+    }
+    const Sz vecs = (a.numel + 3U) / 4U;
+    const unsigned int blks = static_cast<unsigned int>((vecs + 255U) / 256U);
+    v72_recover_gpa_primal_x_kernel<<<blks, 256U, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_recover_gpa_primal_x");
+}
+
+void launch_v72_cap_l2_norm_f32(const RlCapL2NormArgs& a, cudaStream_t stream) {
+    if (a.numel <= 0 || !(a.max_norm > 0.0F) || a.vec_f32 == nullptr) {
+        return;
+    }
+    v72_cap_l2_norm_f32_kernel<<<1U, 256U, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_cap_l2_norm_f32");
+}
+
+void v72_recover_gpa_primal_x(
+    const V72ModelParams& actor,
+    const float* y_f32,
+    const float* z_f32,
+    float* x_out_f32,
+    float mu_y,
+    float nap_w_out_cap,
+    cudaStream_t stream
+) {
+    if (actor.master_f32 == nullptr || actor.total_numel == 0U || y_f32 == nullptr ||
+        z_f32 == nullptr || x_out_f32 == nullptr) {
+        return;
+    }
+    launch_v72_recover_gpa_primal_x({y_f32, z_f32, x_out_f32, actor.total_numel, mu_y}, stream);
+    const int W = actor.cfg.width;
+    if (actor.f32.w_sb1 != nullptr) {
+        const Sz off_sb1 = static_cast<Sz>(actor.f32.w_sb1 - actor.master_f32);
+        hydra3::kernels::v8::launch_v8_simbav2_weight_l2_proj(
+            W,
+            W,
+            x_out_f32 + off_sb1,
+            nullptr,
+            1.0e-6F,
+            stream,
+            nullptr
+        );
+    }
+    if (actor.f32.w_sb2 != nullptr) {
+        const Sz off_sb2 = static_cast<Sz>(actor.f32.w_sb2 - actor.master_f32);
+        hydra3::kernels::v8::launch_v8_simbav2_weight_l2_proj(
+            W,
+            W,
+            x_out_f32 + off_sb2,
+            nullptr,
+            1.0e-6F,
+            stream,
+            nullptr
+        );
+    }
+    if (nap_w_out_cap > 0.0F && actor.f32.w_scorer_out != nullptr) {
+        const Sz off_wout = static_cast<Sz>(actor.f32.w_scorer_out - actor.master_f32);
+        launch_v72_cap_l2_norm_f32(
+            {x_out_f32 + off_wout, nullptr, nullptr, W, nap_w_out_cap},
+            stream
+        );
+    }
+    if (actor.cfg.enable_s3_equiv) {
+        v72_project_s3_equiv_flat(actor, x_out_f32, stream);
+    }
 }
 
 }  // namespace hydra3::v72

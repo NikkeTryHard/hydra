@@ -42,10 +42,12 @@ struct RlSampleV72Views {
     float* score_wt_out = nullptr;  // optional [B] VR2-2 actor score variance (1 - sum p^2)
     const std::uint64_t* slot_rng_keys_opt = nullptr;  // optional [B] ES-02 per-slot RNG keys
     const std::uint32_t* slot_rng_steps_opt = nullptr;  // optional [B] ES-02 per-slot RNG steps
+    const __nv_bfloat16* tok_pub_bf16_opt =
+        nullptr;  // optional [B, 39, 128] for CertBottom win-mask
 };
 
 // Dual-Anchor KL (EMA Forward/Reverse + BC Reverse) + ADR-026 Win-Masked 4-Category Fixed Entropy
-// + exact ep0_init_kl telemetry. Adds directly into `d_logits_io`!
+// + opt-in win-masked Forward-KL KL(U||pi) + one-sided Tenpai Dama-vs-Riichi KL.
 struct RlRegV72Config {
     int batch = 0;
     float kl_ema_beta = 0.04F;
@@ -56,8 +58,12 @@ struct RlRegV72Config {
     float ent_alpha1 = 4.0e-4F;  // riichi choice
     float ent_alpha2 = 6.0e-4F;  // meld call
     float ent_alpha3 = 2.0e-4F;  // other / forced
+    float kl_unif_fwd_w[4] = {0.0F, 0.0F, 0.0F, 0.0F};  // win-masked Forward-KL KL(U || pi)
+    float kl_riichi_dama_beta = 0.0F;  // conditional tenpai Dama-vs-Riichi KL
+    float p_dama_target = 0.25F;
     float loss_scale = 1.0F;  // 1 / total_decisions
     bool kl_ema_forward = false;  // true => EMAgnet Forward-KL KL(pi_ema || pi_theta)
+    bool kl_riichi_dama_one_sided = false;  // gate on dama_yaku_live >= 0.5 + one-sided ReLU
 };
 
 struct RlRegV72Views {
@@ -71,6 +77,8 @@ struct RlRegV72Views {
     float* d_logits_io = nullptr;  // [TC] additive output dL/dlogits
     float* metrics_out6 = nullptr;  // [6] atomicAdd {kl_ema, kl_bc, ent, kl_old, n_non_lc1, sum_w}
     const std::uint8_t* hero_mask = nullptr;  // optional [B] skip non-hero seats in league mode
+    const std::int8_t* desc_i8_opt = nullptr;  // optional [TC, 16] for kl_riichi_dama
+    const __nv_bfloat16* tok_pub_bf16_opt = nullptr;  // optional [B, 39, 128] for kl_riichi_dama
 };
 
 // Stage-2 RL Cautious-AdamW with Anchor Weight Decay (NO Muon in RL per §2.4 Caution #4)
@@ -183,6 +191,7 @@ struct RlSeatGaeV72Config {
     V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
     bool use_q_boost = false;
     bool qboost_4seat = false;  // VR-1C: cancel opponent action-sampling variance on all 4 seats
+    float opp_cv_scale = 0.0F;  // [P0-4] lagged cstar_opp gate (0.0 during critic_only warmup!)
 };
 
 struct RlSeatGaeV72Views {
@@ -208,6 +217,7 @@ struct RlSeatGaeV72Views {
     const float* q_chosen4_rel_tb = nullptr;  // optional [T, B, 4] VR-1C 4-seat chosen Q
     const float* chance_cv4_tb = nullptr;  // optional [T, B, 4] VR-2 actor-only zero-mean chance CV
     float* adv_raw_out_tb = nullptr;  // optional [T, B] un-CV'd actor advantage
+    float* opp_cv_unit_out_tb = nullptr;  // optional [T, B] unit opp CV trace for lagged cstar_opp
 };
 
 // Doubly-Robust 1-Alternative Sparse Counterfactual Contrast Correction (Frontier Theorem F2).
@@ -887,7 +897,8 @@ void launch_v72_critic_ev_stats(
     const float* target_ret,
     const std::uint8_t* valid_opt,
     double* stats6_out,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const std::uint8_t* hero_mask_opt = nullptr
 );
 
 // Accumulates FP64 {sum((w - ema)^2), sum(w^2)} for actor_ema_rel_diff = ||w - ema|| / ||w||.
@@ -896,6 +907,15 @@ void launch_v72_param_rel_diff2(
     const float* param_f32,
     const float* ema_f32,
     double* diff_norm2_out,
+    cudaStream_t stream
+);
+
+struct RlSmoothGpaEq12Args;
+
+// MRG-2 Smooth GPA Eq. 12 launcher with explicit cautious_wd gating (defined in v72_rl_ops.cu).
+void launch_v72_smooth_gpa_eq12(
+    const RlSmoothGpaEq12Args& a,
+    bool cautious_wd,
     cudaStream_t stream
 );
 
@@ -924,8 +944,17 @@ struct V72CkptMetaInfo {
     int gen = 0;
     std::uint64_t total_decisions = 0ULL;
     int wire_cols = kV72PublicWireWidth;
+    int wire_version = 6;
+    int max_events = kV72MaxEvents;
     bool is_ema = false;
     bool privq_factorization_a = false;
+    bool enable_event_gru = true;
+    bool enable_s3_equiv = false;
+    bool directed_graph_bias = false;
+    bool enable_cand_direct = false;
+    std::string ema_kind;
+    float edm2_sigma_rel = 0.0F;
+    int edm2_step = 0;
 };
 
 [[nodiscard]] inline std::map<std::string, std::string> build_v72_ckpt_metadata(
@@ -934,19 +963,34 @@ struct V72CkptMetaInfo {
     const char* env_sha = std::getenv("HYDRA3_GIT_SHA");
     const std::string git_sha =
         (env_sha != nullptr && env_sha[0] != '\0') ? std::string(env_sha) : std::string("unknown");
-    return {
+    std::map<std::string, std::string> meta = {
         {"backend", "cuda"},
         {"arch", info.arch.empty() ? std::string("v72") : info.arch},
         {"git_sha", git_sha},
-        {"is_ema", info.is_ema ? "1" : "0"},
+        {"is_ema", info.is_ema ? "true" : "false"},
         {"gen", std::to_string(info.gen)},
         {"total_decisions", std::to_string(info.total_decisions)},
         {"utility_mode", info.utility_mode.empty() ? std::string("tenhou") : info.utility_mode},
-        {"privq_factorization_a", info.privq_factorization_a ? "1" : "0"},
+        {"privq_factorization_a", info.privq_factorization_a ? "true" : "false"},
         {"wire_cols", std::to_string(info.wire_cols)},
-        {"wire_version", "6"},
+        {"wire_version", std::to_string(info.wire_version)},
+        {"max_events", std::to_string(info.max_events)},
+        {"enable_event_gru", info.enable_event_gru ? "true" : "false"},
+        {"enable_s3_equiv", info.enable_s3_equiv ? "true" : "false"},
+        {"directed_graph_bias", info.directed_graph_bias ? "true" : "false"},
+        {"enable_cand_direct", info.enable_cand_direct ? "true" : "false"},
         {"wire_features_v2", "true"},
     };
+    if (!info.ema_kind.empty()) {
+        meta["ema_kind"] = info.ema_kind;
+    }
+    if (info.edm2_sigma_rel > 0.0F) {
+        meta["edm2_sigma_rel"] = std::to_string(info.edm2_sigma_rel);
+    }
+    if (info.edm2_step > 0) {
+        meta["edm2_step"] = std::to_string(info.edm2_step);
+    }
+    return meta;
 }
 
 // Stage-2A Full GPU RL Trainer Config & Entrypoints (`hydra3 ppo-v72`)
@@ -1109,6 +1153,59 @@ struct V72RlConfig {
     bool cautious_wd = false;  // Opt-in Cautious WD (default false = Clean decoupled WD)
     bool skip_actor_value_head =
         true;  // Skip unread Actor ValueHead when separate PrivQCritic is active
+
+    // Hydra 7.3-Mini (+7.4) & Wave-3 Pure Self-Play Mega-Push Extensions (all default-OFF -> v7.2 exact):
+    int wire_version = 6;  // 0/6 = v7.2, 7 = v7.3 (auto-set to 7 for 5m/5m_clean/4m/6m)
+    int max_events = 0;  // 0 => auto (72 for v6, 96 for v7)
+    bool directed_graph_bias = false;  // M4a 24-edge directed graph bias
+    bool enable_s3_equiv = false;  // M1 Option S3-C 6x suit symmetry
+    bool enable_cand_direct = false;  // M4b FP32 [13, 16] cand_feat skip
+    float cand_target_weight = 0.0F;  // M4c [4, W] candidate kyoku-outcome aux weight
+    float actor_rank4_weight = -1.0F;  // >=0 => decoupled Actor ValueHead rank4 weight (M4c)
+    float actor_hlgauss_weight = -1.0F;  // >=0 => decoupled Actor ValueHead hlgauss weight (M4c)
+    float reading_target_weight = 0.0F;  // Actor ReadingTarget aux weight
+    float reading_target_end = -1.0F;  // >=0 => cosine anneal reading_target_weight -> end
+    float b2_pos_weight = 4.0F;  // positive-class BCE weight on sparse B2 wait/danger
+    float dr_p_gate_p0 = 0.0F;  // 0.0 default (Wave-3 verified: >0 starves rare call DR!)
+    float q_huber_delta = 0.0F;  // >0 (1.0) => Huber loss on primary q_mse (Tier-A VRPO)
+    float critic_l2_init_wd = 0.0F;  // >0 (0.015) => 48h PrivQ L2-Init plasticity guard
+    float actor_l2_init_wd = 0.0F;  // >0 (0.005) => optional 48h Actor L2-Init guard
+    float v73_new_layer_lr_mult = 1.0F;  // 4.5 => wakes up zero-init v7.3 layers
+    float event_gru_dw_lr_mult = 5.0F;  // fan-in-matched LR mult on Event-GRU dw1_w/dw2_w
+    float kl_unif_fwd_w[4] = {0.0F, 0.0F, 0.0F, 0.0F};  // win-masked Forward-KL KL(U || pi)
+    float kl_unif_power = 0.0F;  // >0 => Ataraxos power-law decay on kl_unif_fwd
+    float kl_unif_fwd_scale_end = 1.0F;  // floor scale on kl_unif_fwd
+    float kl_riichi_dama_beta = 0.0F;  // conditional tenpai Dama-vs-Riichi KL
+    float p_dama_target = 0.25F;
+    bool kl_riichi_dama_one_sided = false;
+    float clip_power = 0.0F;  // >0 => Ataraxos post-warmup power-law clip decay
+    float clip_min = 0.015F;
+    float kl_ema_end = -1.0F;  // >=0 => anneal kl_ema_beta -> kl_ema_end
+    float kl_ema_power = 0.0F;  // >0 => power-law kl_ema decay
+    float wsd_stable_frac = 0.0F;  // >0 (e.g. 0.90) => WSD stable plateau + decay cooldown
+    bool enable_edm2_ema = false;  // Rank-0 in-run EDM2 dual power-function EMA trackers
+    float edm2_sigma0 = 0.03F;
+    float edm2_sigma1 = 0.075F;
+    int edm2_start_step = 0;  // resumed step counter for EDM2 power-function schedules
+    bool shuffle_mb_ticks = false;  // host-shuffled tick permutation perm_t[0..T-1] for mb>=2
+    std::string init_privq_init_ckpt;  // persisted L2-Init W_0 snapshot for PrivQ resume
+    std::string init_actor_init_ckpt;  // persisted L2-Init W_0 snapshot for Actor resume
+    std::string init_actor_edm2_0_ckpt;  // persisted EDM2 sigma0 tracker for resume
+    std::string init_actor_edm2_1_ckpt;  // persisted EDM2 sigma1 tracker for resume
+    // Wave-4 Swarm Cleared Upgrades (all default-OFF -> exact v7.3-Mini backwards compat):
+    int edm2_snap_every = 0;  // >0 => persist step-tagged EDM2 snapshots for post-hoc synthesis
+    int edm2_max_snaps = 16;  // ring cap on persisted EDM2 step snapshots
+    float actor_qpub_rank4_weight = 0.0F;  // ABC-1b: on-policy Q_pub rank4 aux head weight
+    float actor_qpub_p0 = 0.05F;  // ABC-1b: soft behavior tail gate p0
+    float actor_vh_priv_blend = 0.0F;  // ABC-2: 50/50 soft PrivV_ema distill into ActorVH
+    bool imag_deal_anti = false;  // VR-3: 68-swap antithetic paired ImagDeal reshuffle
+    float actor_gpa_mu_x = 0.0F;  // MRG-2: Smooth GPA outer x-mixing (0 => off)
+    float actor_gpa_mu_y = 0.0F;  // MRG-2: Smooth GPA outer y-mixing (0 => off)
+    bool use_hbspo = false;  // D2: coupled asymmetric Huber-bounded SPO (mb >= 2)
+    float hbspo_eps_mult = 1.4F;  // D2: SPO epsilon multiplier vs PPO clip
+    float hbspo_r_max = 2.0F;  // D2: upper ratio clamp for bounded SPO
+    float ema_beta_start = -1.0F;  // >=0 => ramp actor ema_beta_start -> ema_beta over ramp gens
+    int ema_beta_ramp_gens = 640;
 };
 
 struct V72RlSummary {

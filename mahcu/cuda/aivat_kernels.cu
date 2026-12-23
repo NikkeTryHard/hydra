@@ -12,11 +12,16 @@
 //   - All kernels keep STACK: 0 (zero local memory spills).
 #include <cuda_runtime.h>
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 #include "aivat_launch.hpp"
 #include "fast_hand.hpp"
@@ -1351,6 +1356,678 @@ __global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_kern
     }
 }
 
+struct AivatPostStep4SeatArgs {
+    fast::DeviceBatch batch;
+    Tables tables;
+    AivatLaneState* states_4b;
+    int stride;
+};
+
+struct alignas(16) Aivat4WarpSmem {
+    u64 nonfur_cw[kPlayers];
+    float base_u7d[kPlayers];
+    float base_umr[kPlayers];
+    float lev[kPlayers];
+    float sh_val[kPlayers];
+    float dr_val[kPlayers];
+    float obs[kPlayers][4];
+    u8 hero[kPlayers];
+    u8 prev_n_kan[kPlayers];
+};
+
+static_assert(sizeof(Aivat4WarpSmem) % 16U == 0U, "Aivat4WarpSmem 16B alignment");
+
+// Fused 4-seat post-step Tier-0++ AIVAT kernel (1 warp/game, STACK: 0 on sm_90a & sm_120a).
+// Computes seat-independent visible counts, pre/post-draw shanten, kan-dora pool, and exact
+// MahJax yaku+fu scoring ONCE per game and updates all 4 seat-major AivatLaneState slots
+// bit-identically to calling aivat_observe_post_step_kernel 4 times.
+__global__ void __launch_bounds__(kBlockThreads, 2) aivat_observe_post_step_4seat_kernel(
+    AivatPostStep4SeatArgs a
+) {
+    const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp_in_blk;
+    if (g >= a.batch.games)
+        return;
+
+    const u32 rp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+    if (((rp >> 28U) & 1U) != 0U)
+        return;  // game terminated
+
+    __shared__ Aivat4WarpSmem s_meta[kWarpsPerBlock];
+    __shared__ float s_exp[kWarpsPerBlock][kPlayers][4][32];
+    Aivat4WarpSmem& sw = s_meta[warp_in_blk];
+
+    const u32 f0 = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags0)];
+    const u32 f1 = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags1)];
+    const u32 dm = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kDiscAndMeta)];
+    const fast::ColdMeta& cm = a.batch.cold[g];
+    const std::size_t stride_u = static_cast<std::size_t>(a.stride);
+    const std::size_t g_u = static_cast<std::size_t>(g);
+
+    const int actor = static_cast<int>((f1 >> 8U) & 3U);
+    const int oya = static_cast<int>((f1 >> 10U) & 3U);
+    const int last_draw = static_cast<int>((f1 >> 15U) & 63U) - 1;
+    const int target = static_cast<int>((f1 >> 21U) & 63U) - 1;
+    const bool draw_next = ((f1 >> 27U) & 1U) != 0U;
+    const bool is_haitei = ((f1 >> 30U) & 1U) != 0U;
+    const int n_kan_doras = static_cast<int>((rp >> 24U) & 7U);
+    const int n_dora =
+        (1 + n_kan_doras <= kMaxDoraIndicators) ? (1 + n_kan_doras) : kMaxDoraIndicators;
+    const u32 deal_key = (cm.deal << 8U) | (static_cast<u32>(cm.round) & 0xFFU);
+    const u32 draw_key = ((cm.deal & 0xFFFFU) << 16U) | (rp & 0xFFFFU);
+
+    const Sc4 sc100{cm.score[0], cm.score[1], cm.score[2], cm.score[3]};
+    const Sc4 iw4{
+        static_cast<int>(cm.init_wind[0]),
+        static_cast<int>(cm.init_wind[1]),
+        static_cast<int>(cm.init_wind[2]),
+        static_cast<int>(cm.init_wind[3])
+    };
+
+    bool lane_new_kyoku = false;
+    bool lane_new_kan = false;
+    bool lane_new_draw = false;
+    if (lane < kPlayers) {
+        const AivatLaneState& av_l = a.states_4b[static_cast<std::size_t>(lane) * stride_u + g_u];
+        const int hero_l = static_cast<int>(av_l.hero_seat & 3U);
+        const int prev_k = static_cast<int>(av_l.last_n_kan_doras);
+        lane_new_kyoku = (deal_key != av_l.last_deal_key);
+        lane_new_kan = (!lane_new_kyoku) && (n_kan_doras > prev_k);
+        lane_new_draw =
+            (!draw_next) && (target < 0) && (last_draw >= 0) && (draw_key != av_l.last_draw_key);
+        sw.hero[lane] = static_cast<u8>(hero_l);
+        sw.prev_n_kan[lane] = static_cast<u8>(prev_k);
+        if (lane_new_kyoku || lane_new_kan || lane_new_draw) {
+            const Util3 base_u =
+                eval_score_util_gpu(sc100, iw4, static_cast<int>(cm.round), oya, false, hero_l);
+            Sc4 sc_hi = sc100;
+            sc4_add(sc_hi, 0, (0 == hero_l) ? 80 : ((0 == oya) ? -40 : -20));
+            sc4_add(sc_hi, 1, (1 == hero_l) ? 80 : ((1 == oya) ? -40 : -20));
+            sc4_add(sc_hi, 2, (2 == hero_l) ? 80 : ((2 == oya) ? -40 : -20));
+            sc4_add(sc_hi, 3, (3 == hero_l) ? 80 : ((3 == oya) ? -40 : -20));
+            const Util3 hi_u = eval_score_util_gpu(
+                sc_hi,
+                iw4,
+                static_cast<int>(cm.round),
+                oya,
+                hero_l == oya,
+                hero_l
+            );
+            sw.base_u7d[lane] = base_u.u7d;
+            sw.base_umr[lane] = base_u.umr;
+            sw.lev[lane] = fminf(6.0F, fmaxf(0.25F, (hi_u.u7d - base_u.u7d) * 0.04F));
+        }
+    }
+    const u32 new_kyoku_mask = __ballot_sync(kFullMask, lane_new_kyoku) & 0xFU;
+    const u32 new_kan_mask = __ballot_sync(kFullMask, lane_new_kan) & 0xFU;
+    const u32 new_draw_mask = __ballot_sync(kFullMask, lane_new_draw) & 0xFU;
+    if ((new_kyoku_mask | new_kan_mask | new_draw_mask) == 0U) {
+        return;
+    }
+    __syncwarp();
+
+    // 1) Kyoku-start exact S_4 seat-permutation contrast (computed ONCE for all 4 seats).
+    if (new_kyoku_mask != 0U) {
+        float sh_val_seat = 0.0F;
+        float dora_seat = 0.0F;
+        if (lane < kPlayers) {
+            u32 hm = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + lane)];
+            u32 hp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + lane)];
+            u32 hs = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + lane)];
+            u32 hz = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + lane)];
+            if (lane == actor && last_draw >= 0 && target < 0) {
+                swar_sub_tile37(hm, hp, hs, hz, last_draw);
+            }
+            const int sh_init = shanten_swar_fast(a.tables, hm, hp, hs, hz);
+            sh_val_seat = expf(-0.55F * static_cast<float>(sh_init));
+            int dc = __popc((hz >> 21U) & 7U);
+            const int d0 = static_cast<int>(cm.dora_indicators[0]);
+            if (d0 >= 0) {
+                dc += swar_face_cnt(hm, hp, hs, hz, dora_next_face(to_tile_type(d0)));
+            }
+            dora_seat = static_cast<float>(dc);
+            sw.sh_val[lane] = sh_val_seat;
+            sw.dr_val[lane] = dora_seat;
+        }
+        const float sh_all = __shfl_sync(kFullMask, sh_val_seat, 0) +
+            __shfl_sync(kFullMask, sh_val_seat, 1) + __shfl_sync(kFullMask, sh_val_seat, 2) +
+            __shfl_sync(kFullMask, sh_val_seat, 3);
+        const float dr_all = __shfl_sync(kFullMask, dora_seat, 0) +
+            __shfl_sync(kFullMask, dora_seat, 1) + __shfl_sync(kFullMask, dora_seat, 2) +
+            __shfl_sync(kFullMask, dora_seat, 3);
+        __syncwarp();
+        if (lane < kPlayers && ((new_kyoku_mask >> static_cast<u32>(lane)) & 1U) != 0U) {
+            const int hero_l = static_cast<int>(sw.hero[lane]);
+            const float deal_mult = sw.lev[lane] * ((hero_l == oya) ? 1.25F : 1.0F);
+            AivatLaneState& av_l = a.states_4b[static_cast<std::size_t>(lane) * stride_u + g_u];
+            av_l.accum[kAivatDealShanten] += (0.25F * sh_all - sw.sh_val[hero_l]) * deal_mult;
+            av_l.accum[kAivatDealDora] += (0.25F * dr_all - sw.dr_val[hero_l]) * deal_mult;
+            av_l.last_deal_key = deal_key;
+            av_l.last_n_kan_doras = static_cast<u8>(n_kan_doras);
+        }
+    }
+
+    // 2) Kan-dora flip exact zero-mean control variate (shared unseen pool across all 4 seats).
+    if (new_kan_mask != 0U) {
+        int min_prev = kMaxDoraIndicators;
+#pragma unroll
+        for (int s_idx = 0; s_idx < kPlayers; ++s_idx) {
+            if (((new_kan_mask >> static_cast<u32>(s_idx)) & 1U) != 0U) {
+                const int pk = static_cast<int>(sw.prev_n_kan[s_idx]);
+                if (pk < min_prev) {
+                    min_prev = pk;
+                }
+            }
+        }
+        const int end_d =
+            (1 + n_kan_doras <= kMaxDoraIndicators) ? (1 + n_kan_doras) : kMaxDoraIndicators;
+        for (int kd = min_prev + 1; kd < end_d; ++kd) {
+            const int cur_nd = kd + 1;
+            const int obs_di = static_cast<int>(cm.dora_indicators[kd]);
+            const int obs_f_k = (obs_di >= 0) ? to_tile_type(obs_di) : -1;
+            auto pre_unseen_k = [&](int face_k) -> int {
+                int u = 4 - compute_visible_face_cnt(a.batch, cm, g, dm, cur_nd, face_k);
+                if (face_k == obs_f_k)
+                    ++u;
+                return (u > 0) ? u : 0;
+            };
+            auto diff_from_cnts = [](int hc, int tot) -> float {
+                return static_cast<float>(hc) - static_cast<float>(tot - hc) * (1.0F / 3.0F);
+            };
+            const int u_k0 = pre_unseen_k(lane);
+            const int df_k0 = dora_next_face(lane);
+            const int c0_0 = player_full_face_cnt(a.batch, g, 0, df_k0);
+            const int c0_1 = player_full_face_cnt(a.batch, g, 1, df_k0);
+            const int c0_2 = player_full_face_cnt(a.batch, g, 2, df_k0);
+            const int c0_3 = player_full_face_cnt(a.batch, g, 3, df_k0);
+            const int c0_tot = c0_0 + c0_1 + c0_2 + c0_3;
+            const float fk0 = static_cast<float>(u_k0);
+            float num_h0 = fk0 * diff_from_cnts(c0_0, c0_tot);
+            float num_h1 = fk0 * diff_from_cnts(c0_1, c0_tot);
+            float num_h2 = fk0 * diff_from_cnts(c0_2, c0_tot);
+            float num_h3 = fk0 * diff_from_cnts(c0_3, c0_tot);
+            int u_loc = u_k0;
+            if (lane < 2) {
+                const int f2 = 32 + lane;
+                const int u2 = pre_unseen_k(f2);
+                u_loc += u2;
+                const int df_k1 = dora_next_face(f2);
+                const int c1_0 = player_full_face_cnt(a.batch, g, 0, df_k1);
+                const int c1_1 = player_full_face_cnt(a.batch, g, 1, df_k1);
+                const int c1_2 = player_full_face_cnt(a.batch, g, 2, df_k1);
+                const int c1_3 = player_full_face_cnt(a.batch, g, 3, df_k1);
+                const int c1_tot = c1_0 + c1_1 + c1_2 + c1_3;
+                const float fk1 = static_cast<float>(u2);
+                num_h0 += fk1 * diff_from_cnts(c1_0, c1_tot);
+                num_h1 += fk1 * diff_from_cnts(c1_1, c1_tot);
+                num_h2 += fk1 * diff_from_cnts(c1_2, c1_tot);
+                num_h3 += fk1 * diff_from_cnts(c1_3, c1_tot);
+            }
+            const int tot_u = warp_sum_i32(u_loc);
+            const float exp_h0 = warp_sum_f32(num_h0);
+            const float exp_h1 = warp_sum_f32(num_h1);
+            const float exp_h2 = warp_sum_f32(num_h2);
+            const float exp_h3 = warp_sum_f32(num_h3);
+            if (lane < kPlayers && tot_u > 0 && obs_f_k >= 0 &&
+                ((new_kan_mask >> static_cast<u32>(lane)) & 1U) != 0U &&
+                kd > static_cast<int>(sw.prev_n_kan[lane])) {
+                const int hero_l = static_cast<int>(sw.hero[lane]);
+                const float exp_num_l = (hero_l == 0)
+                    ? exp_h0
+                    : ((hero_l == 1) ? exp_h1 : ((hero_l == 2) ? exp_h2 : exp_h3));
+                const float exp_v = exp_num_l / static_cast<float>(tot_u);
+                const int obs_df = dora_next_face(obs_f_k);
+                const int hc_o = player_full_face_cnt(a.batch, g, hero_l, obs_df);
+                int oc_o = 0;
+#pragma unroll
+                for (int q = 0; q < kPlayers; ++q) {
+                    if (q != hero_l) {
+                        oc_o += player_full_face_cnt(a.batch, g, q, obs_df);
+                    }
+                }
+                const float obs_v =
+                    static_cast<float>(hc_o) - static_cast<float>(oc_o) * (1.0F / 3.0F);
+                AivatLaneState& av_l = a.states_4b[static_cast<std::size_t>(lane) * stride_u + g_u];
+                av_l.accum[kAivatKanDora] += (exp_v - obs_v) * sw.lev[lane];
+            }
+        }
+        if (lane < kPlayers && ((new_kan_mask >> static_cast<u32>(lane)) & 1U) != 0U) {
+            a.states_4b[static_cast<std::size_t>(lane) * stride_u + g_u].last_n_kan_doras =
+                static_cast<u8>(n_kan_doras);
+        }
+    }
+
+    // 3) Post-draw exact zero-mean Luck Ledger (all actor/unseen/shanten/yaku work done ONCE!).
+    if (new_draw_mask == 0U)
+        return;
+
+    const int obs_f = to_tile_type(last_draw);
+    const int obs_lane = (obs_f >= 0 && obs_f < kTileTypes) ? (obs_f & 31) : -1;
+    u32 ahm = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + actor)];
+    u32 ahp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + actor)];
+    u32 ahs = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + actor)];
+    u32 ahz = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + actor)];
+    swar_sub_tile37(ahm, ahp, ahs, ahz, last_draw);
+
+    auto pre_draw_u = [&](int face_d) -> int {
+        int u = 4 - compute_visible_face_cnt(a.batch, cm, g, dm, n_dora, face_d);
+        if (face_d == obs_f)
+            ++u;
+        return (u > 0) ? u : 0;
+    };
+    const int u0 = pre_draw_u(lane);
+    const int u1 = (lane < 2) ? pre_draw_u(32 + lane) : 0;
+    const int n_unseen = warp_sum_i32(u0 + u1);
+    if (n_unseen <= 0) {
+        if (lane < kPlayers && ((new_draw_mask >> static_cast<u32>(lane)) & 1U) != 0U) {
+            a.states_4b[static_cast<std::size_t>(lane) * stride_u + g_u].last_draw_key = draw_key;
+        }
+        return;
+    }
+    const float inv_n = 1.0F / static_cast<float>(n_unseen);
+
+    int sh0 = 0;
+    int actor_dora_pre = 0;
+    u32 actor_meld_flags = 0U;
+    if (lane == 0) {
+        sh0 = shanten_swar_fast(a.tables, ahm, ahp, ahs, ahz);
+        actor_dora_pre = __popc((ahz >> 21U) & 7U);
+        const int amc = static_cast<int>((ahz >> 24U) & 7U);
+        const int pw = 27 + (static_cast<int>(cm.round) / 4);
+        const int sw_a = 27 + static_cast<int>(cm.seat_wind[actor]);
+        for (int m = 0; m < amc && m < kMaxMelds; ++m) {
+            const u16 mw = a.batch.melds[fast::aosoa_idx(g, 16, actor * 4 + m)];
+            if (meld_is_empty(mw))
+                continue;
+            if (meld_contains_red(mw))
+                ++actor_dora_pre;
+            const int tgt = meld_target_type(mw);
+            if (meld_is_chi(mw)) {
+                const int lo = tgt - chi_index(meld_action(mw));
+                actor_meld_flags |= (1U << static_cast<u32>(lo / 9));
+                if ((lo % 9) == 0 || (lo % 9) == 6)
+                    actor_meld_flags |= 8U;
+            } else if (tgt < 27) {
+                actor_meld_flags |= (1U << static_cast<u32>(tgt / 9));
+                if ((tgt % 9) == 0 || (tgt % 9) == 8)
+                    actor_meld_flags |= 8U;
+            } else {
+                actor_meld_flags |= 8U;
+                if (tgt >= 31 || tgt == pw || tgt == sw_a)
+                    actor_meld_flags |= 16U;
+            }
+        }
+        for (int d = 0; d < n_dora && d < kMaxDoraIndicators; ++d) {
+            const int di = static_cast<int>(cm.dora_indicators[d]);
+            if (di >= 0) {
+                const int df = dora_next_face(to_tile_type(di));
+                actor_dora_pre += swar_face_cnt(ahm, ahp, ahs, ahz, df) +
+                    player_meld_face_cnt(a.batch, g, actor, ahz, df);
+            }
+        }
+    }
+    sh0 = __shfl_sync(kFullMask, sh0, 0);
+    actor_dora_pre = __shfl_sync(kFullMask, actor_dora_pre, 0);
+    actor_meld_flags = __shfl_sync(kFullMask, actor_meld_flags, 0);
+
+    const bool actor_closed = ((f0 >> static_cast<u32>(24 + actor)) & 1U) != 0U;
+    const int next_ix = static_cast<int>(static_cast<i8>(rp & 0xFFU));
+    const int last_ix = static_cast<int>(static_cast<i8>((rp >> 8U) & 0xFFU));
+    const int rem_wall = (next_ix > last_ix) ? (next_ix - last_ix) : 0;
+    const float wall_w = fminf(1.25F, 0.35F + 0.015F * static_cast<float>(rem_wall));
+    const float actor_val_w = (1.0F + 0.25F * fminf(4.0F, static_cast<float>(actor_dora_pre)) +
+                               (actor_closed ? 0.30F : 0.0F)) *
+        ((actor == oya) ? 1.35F : 1.0F) * wall_w;
+
+    const u32 hi_mw = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHiMasksAndYaku)];
+    auto seat_cw_mask = [&](int p_seat) -> u64 {
+        const u64 lo = static_cast<u64>(
+            a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kCanWinLo0 + p_seat)]
+        );
+        const u64 hi = static_cast<u64>((hi_mw >> static_cast<u32>(p_seat * 2)) & 3U);
+        return lo | (hi << 32U);
+    };
+    const u64 actor_cw = seat_cw_mask(actor);
+    u64 opp_nonfur_cw = 0ULL;
+    bool any_opp_tp = false;
+#pragma unroll
+    for (int q = 0; q < kPlayers; ++q) {
+        u64 q_nf = 0ULL;
+        if (q != actor) {
+            const u64 qcw = seat_cw_mask(q);
+            if (qcw != 0ULL) {
+                any_opp_tp = true;
+                const bool q_fur = (((f0 >> static_cast<u32>(16 + q)) & 1U) != 0U) ||
+                    (((f0 >> static_cast<u32>(20 + q)) & 1U) != 0U);
+                if (!q_fur) {
+                    opp_nonfur_cw |= qcw;
+                    q_nf = qcw;
+                }
+            }
+        }
+        if (lane == 0) {
+            sw.nonfur_cw[q] = q_nf;
+        }
+    }
+
+    const bool actor_rii = ((f0 >> static_cast<u32>(actor)) & 1U) != 0U;
+    const int pw_h = static_cast<int>(cm.round) / 4;
+    const int sw_actor_h = static_cast<int>(cm.seat_wind[actor]);
+    const bool need_ts = (sh0 == 0);
+    const bool need_c2 = (opp_nonfur_cw != 0ULL) && (actor_rii || any_opp_tp);
+    const bool need_c3 = actor_rii && (opp_nonfur_cw != 0ULL);
+
+    if (need_ts) {
+#pragma unroll
+        for (int s_idx = 0; s_idx < kPlayers; ++s_idx) {
+            s_exp[warp_in_blk][s_idx][0][lane] = 0.0F;
+            s_exp[warp_in_blk][s_idx][1][lane] = 0.0F;
+        }
+        if (lane < 8) {
+            sw.obs[lane >> 1][lane & 1] = 0.0F;
+        }
+    }
+    if (need_c2) {
+#pragma unroll
+        for (int s_idx = 0; s_idx < kPlayers; ++s_idx) {
+            s_exp[warp_in_blk][s_idx][2][lane] = 0.0F;
+        }
+        if (lane < kPlayers) {
+            sw.obs[lane][2] = 0.0F;
+        }
+    }
+    if (need_c3) {
+#pragma unroll
+        for (int s_idx = 0; s_idx < kPlayers; ++s_idx) {
+            s_exp[warp_in_blk][s_idx][3][lane] = 0.0F;
+        }
+        if (lane < kPlayers) {
+            sw.obs[lane][3] = 0.0F;
+        }
+    }
+    __syncwarp();
+
+    float exp_imp = 0.0F;
+    float obs_imp = 0.0F;
+
+    auto eval_face = [&](int f_cur, int u_cnt) {
+        if (u_cnt <= 0 && f_cur != obs_f) {
+            return;
+        }
+        const float pf = static_cast<float>(u_cnt) * inv_n;
+        const bool is_obs = (f_cur == obs_f);
+        const bool is_ts_win =
+            (sh0 == 0) && (((actor_cw >> static_cast<u32>(f_cur)) & 1ULL) != 0ULL);
+
+        // A) Seat-independent shanten improvement (computed ONCE for all 4 seats!).
+        if (sh0 >= 1 && swar_face_cnt(ahm, ahp, ahs, ahz, f_cur) < 4) {
+            u32 tm = ahm, tp = ahp, ts = ahs, tz = ahz;
+            swar_add_face(tm, tp, ts, tz, f_cur, 1);
+            const int sh1 = shanten_swar_fast(a.tables, tm, tp, ts, tz);
+            if (sh1 < sh0) {
+                float w = 1.0F + 0.45F * static_cast<float>(omote_dora_mult(cm, n_dora, f_cur));
+                if (sh0 == 1) {
+                    const bool has_th = ((actor_meld_flags & 8U) != 0U) ||
+                        ((tz & 0x001FFFFFU) != 0U) || ((tm & 0x07000007U) != 0U) ||
+                        ((tp & 0x07000007U) != 0U) || ((ts & 0x07000007U) != 0U);
+                    if (!has_th)
+                        w += 0.25F;
+                    const u32 sm = (actor_meld_flags & 7U) |
+                        (((tm & 0x07FFFFFFU) != 0U) ? 1U : 0U) |
+                        (((tp & 0x07FFFFFFU) != 0U) ? 2U : 0U) |
+                        (((ts & 0x07FFFFFFU) != 0U) ? 4U : 0U);
+                    if (__popc(sm) == 1) {
+                        w +=
+                            (((tz & 0x001FFFFFU) == 0U && (actor_meld_flags & 8U) == 0U) ? 0.90F
+                                                                                         : 0.55F);
+                    }
+                    const bool yk = ((actor_meld_flags & 16U) != 0U) ||
+                        (((tz >> 12U) & 7U) >= 3U) || (((tz >> 15U) & 7U) >= 3U) ||
+                        (((tz >> 18U) & 7U) >= 3U) ||
+                        (((tz >> static_cast<u32>(pw_h * 3)) & 7U) >= 3U) ||
+                        (((tz >> static_cast<u32>(sw_actor_h * 3)) & 7U) >= 3U);
+                    if (yk)
+                        w += 0.30F;
+                    if (f_cur < 27) {
+                        const int r = f_cur % 9;
+                        if (r >= 2 && r <= 6)
+                            w += 0.10F;
+                    }
+                }
+                if (u_cnt > 0)
+                    exp_imp += pf * w;
+                if (is_obs)
+                    obs_imp += w;
+            }
+        }
+
+        // B) Unified single-site exact MahJax yaku+fu scoring (1 inlined copy -> STACK: 0!).
+        const bool do_ts = is_ts_win;
+        const bool do_ron =
+            (!is_ts_win) && (((opp_nonfur_cw >> static_cast<u32>(f_cur)) & 1ULL) != 0ULL);
+        if (do_ts || do_ron) {
+            u32 ronners_mask = 0U;
+            int first_ron_q = -1;
+            if (do_ron) {
+#pragma unroll
+                for (int off = 1; off <= 3; ++off) {
+                    const int q = (actor + off) & 3;
+                    if (((sw.nonfur_cw[q] >> static_cast<u32>(f_cur)) & 1ULL) != 0ULL) {
+                        ronners_mask |= (1U << static_cast<u32>(q));
+                        if (first_ron_q < 0) {
+                            first_ron_q = q;
+                        }
+                    }
+                }
+            }
+            const int n_iter = do_ts ? 1 : 3;
+#pragma unroll 1
+            for (int it = 0; it < n_iter; ++it) {
+                const int score_p = do_ts ? actor : ((actor + 1 + it) & 3);
+                if (do_ron && (((ronners_mask >> static_cast<u32>(score_p)) & 1U) == 0U)) {
+                    continue;
+                }
+                const u32 shm = do_ts
+                    ? ahm
+                    : a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + score_p)];
+                const u32 shp = do_ts
+                    ? ahp
+                    : a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + score_p)];
+                const u32 shs = do_ts
+                    ? ahs
+                    : a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + score_p)];
+                const u32 shz = do_ts
+                    ? ahz
+                    : a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + score_p)];
+                const bool sr = ((f0 >> static_cast<u32>(score_p)) & 1U) != 0U;
+                const bool sdr = ((f0 >> static_cast<u32>(8 + score_p)) & 1U) != 0U;
+                const bool sip = ((f0 >> static_cast<u32>(12 + score_p)) & 1U) != 0U;
+                const int bp = exact_swar_yaku_bp_no_ura(
+                    a.batch,
+                    a.tables,
+                    cm,
+                    g,
+                    score_p,
+                    shm,
+                    shp,
+                    shs,
+                    shz,
+                    f_cur,
+                    do_ts,
+                    n_dora,
+                    sr,
+                    sdr,
+                    sip,
+                    is_haitei
+                );
+                if (bp > 0) {
+                    const Sc4 sc_w = apply_win_sc100(
+                        sc100,
+                        score_p,
+                        actor,
+                        oya,
+                        cm.honba,
+                        static_cast<int>(cm.kyotaku),
+                        bp
+                    );
+                    const bool dlr_cont = (score_p == oya);
+                    const bool is_first = (score_p == first_ron_q);
+#pragma unroll 1
+                    for (int s_idx = 0; s_idx < kPlayers; ++s_idx) {
+                        if (((new_draw_mask >> static_cast<u32>(s_idx)) & 1U) == 0U) {
+                            continue;
+                        }
+                        const int hs = static_cast<int>(sw.hero[s_idx]);
+                        int mode = 0;  // 1: tsumo, 2: ch2 (fdi_s/fdi_h/dng), 3: ch3 (fdi_o)
+                        if (do_ts) {
+                            mode = 1;
+                        } else if (actor_rii) {
+                            if (hs == score_p || (is_first && hs == actor)) {
+                                mode = 2;
+                            } else if (
+                                is_first && (((ronners_mask >> static_cast<u32>(hs)) & 1U) == 0U)
+                            ) {
+                                mode = 3;
+                            }
+                        } else if (hs == score_p || (is_first && hs == actor)) {
+                            mode = 2;
+                        }
+                        if (mode != 0) {
+                            const Util3 du = eval_score_util_gpu(
+                                sc_w,
+                                iw4,
+                                static_cast<int>(cm.round),
+                                oya,
+                                dlr_cont,
+                                hs
+                            );
+                            const float d7 = du.u7d - sw.base_u7d[s_idx];
+                            if (mode == 1) {
+                                const float dm_r = du.umr - sw.base_umr[s_idx];
+                                if (u_cnt > 0) {
+                                    s_exp[warp_in_blk][s_idx][0][lane] += pf * d7;
+                                    s_exp[warp_in_blk][s_idx][1][lane] += pf * dm_r;
+                                }
+                                if (is_obs) {
+                                    sw.obs[s_idx][0] += d7;
+                                    sw.obs[s_idx][1] += dm_r;
+                                }
+                            } else if (mode == 2) {
+                                if (u_cnt > 0) {
+                                    s_exp[warp_in_blk][s_idx][2][lane] += pf * d7;
+                                }
+                                if (is_obs) {
+                                    sw.obs[s_idx][2] += d7;
+                                }
+                            } else {
+                                if (u_cnt > 0) {
+                                    s_exp[warp_in_blk][s_idx][3][lane] += pf * d7;
+                                }
+                                if (is_obs) {
+                                    sw.obs[s_idx][3] += d7;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+#pragma unroll 1
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1 && lane >= 2)
+            break;
+        eval_face((pass == 0) ? lane : (32 + lane), (pass == 0) ? u0 : u1);
+    }
+
+    const float d_imp_raw = (sh0 >= 1) ? warp_sum_f32(exp_imp - obs_imp) : 0.0F;
+    float my_ts7 = 0.0F;
+    float my_tsm = 0.0F;
+    float my_c2 = 0.0F;
+    float my_c3 = 0.0F;
+    if (need_ts) {
+#pragma unroll
+        for (int s_idx = 0; s_idx < kPlayers; ++s_idx) {
+            const float e0 = s_exp[warp_in_blk][s_idx][0][lane];
+            const float o0 = (lane == obs_lane) ? sw.obs[s_idx][0] : 0.0F;
+            const float r0 = warp_sum_f32(e0 - o0);
+            const float e1 = s_exp[warp_in_blk][s_idx][1][lane];
+            const float o1 = (lane == obs_lane) ? sw.obs[s_idx][1] : 0.0F;
+            const float r1 = warp_sum_f32(e1 - o1);
+            if (lane == s_idx) {
+                my_ts7 = r0;
+                my_tsm = r1;
+            }
+        }
+    }
+    if (need_c2) {
+#pragma unroll
+        for (int s_idx = 0; s_idx < kPlayers; ++s_idx) {
+            const float e2 = s_exp[warp_in_blk][s_idx][2][lane];
+            const float o2 = (lane == obs_lane) ? sw.obs[s_idx][2] : 0.0F;
+            const float r2 = warp_sum_f32(e2 - o2);
+            if (lane == s_idx) {
+                my_c2 = r2;
+            }
+        }
+    }
+    if (need_c3) {
+#pragma unroll
+        for (int s_idx = 0; s_idx < kPlayers; ++s_idx) {
+            const float e3 = s_exp[warp_in_blk][s_idx][3][lane];
+            const float o3 = (lane == obs_lane) ? sw.obs[s_idx][3] : 0.0F;
+            const float r3 = warp_sum_f32(e3 - o3);
+            if (lane == s_idx) {
+                my_c3 = r3;
+            }
+        }
+    }
+
+    if (lane < kPlayers && ((new_draw_mask >> static_cast<u32>(lane)) & 1U) != 0U) {
+        const int hero_l = static_cast<int>(sw.hero[lane]);
+        AivatLaneState& av_l = a.states_4b[static_cast<std::size_t>(lane) * stride_u + g_u];
+        if (sh0 == 0) {
+            if (actor == hero_l) {
+                av_l.accum[kAivatOwnTsumo7d] += my_ts7;
+                av_l.accum[kAivatOwnTsumoMr] += my_tsm;
+            } else {
+                av_l.accum[kAivatOppTsumo7d] += my_ts7;
+                av_l.accum[kAivatOppTsumoMr] += my_tsm;
+            }
+        } else {
+            const float d_imp = (d_imp_raw * sw.lev[lane]) * actor_val_w;
+            if (actor == hero_l) {
+                if (sh0 == 1)
+                    av_l.accum[kAivatOwnImp1] += d_imp;
+                else if (sh0 == 2)
+                    av_l.accum[kAivatOwnImp2] += d_imp;
+                else
+                    av_l.accum[kAivatOwnImp3] += d_imp;
+            } else {
+                if (sh0 == 1)
+                    av_l.accum[kAivatOppImp1] += d_imp;
+                else if (sh0 == 2)
+                    av_l.accum[kAivatOppImp2] += d_imp;
+            }
+        }
+        if (actor_rii) {
+            if (actor == hero_l) {
+                av_l.accum[kAivatOwnForcedDi] += my_c2;
+            } else {
+                av_l.accum[kAivatOppForcedToSelf] += my_c2;
+                av_l.accum[kAivatOppForcedToOther] += my_c3;
+            }
+        } else if (actor == hero_l) {
+            av_l.accum[kAivatOwnDrawnDanger] += my_c2;
+        } else {
+            av_l.accum[kAivatOppDrawnChance] += my_c2;
+        }
+        av_l.last_draw_key = draw_key;
+    }
+}
+
 struct AivatPreUraArgs {
     fast::DeviceBatch batch;
     const i32* actions;
@@ -1946,6 +2623,7 @@ struct ImagDealReshuffleArgs {
     u32 draw_idx_m;
     u8 enable_ura_dora;
     u8 enable_special_abortive;
+    u8 antithetic;
 };
 
 __global__ void __launch_bounds__(kImagBlockThreads, 4) imag_deal_reshuffle_kernel(
@@ -1959,6 +2637,13 @@ __global__ void __launch_bounds__(kImagBlockThreads, 4) imag_deal_reshuffle_kern
     }
 
     // 1) Independent Philox-4x32-10 Fisher-Yates shuffle over the canonical 136-tile wall.
+    //    When antithetic != 0 and draw_idx_m >= 1, pairs (2j-1, 2j) share eff_m = ((m-1)>>1)+1
+    //    and the odd replica applies the exact 68-swap involution swap(deck[i], deck[i+68])
+    //    producing strictly disjoint opening hands + dora indicators ({8,9} U [83..135] vs
+    //    {76,77} U [15..67]) with 0 extra shared memory and 0 extra registers (STACK: 0).
+    const bool use_anti = (a.antithetic != 0U) && (a.draw_idx_m >= 1U);
+    const u32 eff_m = use_anti ? (((a.draw_idx_m - 1U) >> 1U) + 1U) : a.draw_idx_m;
+    const bool do_anti_swap = use_anti && (((a.draw_idx_m - 1U) & 1U) != 0U);
 #pragma unroll 1
     for (int id = 0; id < kPhysicalTiles; ++id) {
         sh.deck[id][tid] = static_cast<u8>(tile_from_id(id));
@@ -1978,7 +2663,7 @@ __global__ void __launch_bounds__(kImagBlockThreads, 4) imag_deal_reshuffle_kern
         if (rpos == 4) {
             philox4x32_10_dev(
                 static_cast<u32>(lane),
-                a.draw_idx_m,
+                eff_m,
                 blk_idx,
                 c3_step,
                 k0,
@@ -1997,6 +2682,14 @@ __global__ void __launch_bounds__(kImagBlockThreads, 4) imag_deal_reshuffle_kern
         const u8 tmp = sh.deck[i][tid];
         sh.deck[i][tid] = sh.deck[other][tid];
         sh.deck[other][tid] = tmp;
+    }
+    if (do_anti_swap) {
+#pragma unroll 1
+        for (int i = 0; i < (kPhysicalTiles / 2); ++i) {
+            const u8 tmp = sh.deck[i][tid];
+            sh.deck[i][tid] = sh.deck[i + (kPhysicalTiles / 2)][tid];
+            sh.deck[i + (kPhysicalTiles / 2)][tid] = tmp;
+        }
     }
 
     // 2) Preserve pre-deal kyoku metadata (dealer, scores, winds, round, honba, kyotaku).
@@ -2203,6 +2896,1792 @@ __global__ void __launch_bounds__(kImagBlockThreads, 4) imag_deal_reshuffle_kern
     }
 }
 
+// VR-3 AIVAT-28 (A6a) extra-8 analytical channels + GPU H3GRP2 V_grp MLP kernels (all STACK: 0).
+static_assert(
+    std::endian::native == std::endian::little,
+    "H3GRP2 binary ABI requires little-endian host"
+);
+
+__device__ __constant__ u8 kPerms24Dev[24][4] = {
+    {0, 1, 2, 3}, {0, 1, 3, 2}, {0, 2, 1, 3}, {0, 2, 3, 1}, {0, 3, 1, 2}, {0, 3, 2, 1},
+    {1, 0, 2, 3}, {1, 0, 3, 2}, {1, 2, 0, 3}, {1, 2, 3, 0}, {1, 3, 0, 2}, {1, 3, 2, 0},
+    {2, 0, 1, 3}, {2, 0, 3, 1}, {2, 1, 0, 3}, {2, 1, 3, 0}, {2, 3, 0, 1}, {2, 3, 1, 0},
+    {3, 0, 1, 2}, {3, 0, 2, 1}, {3, 1, 0, 2}, {3, 1, 2, 0}, {3, 2, 0, 1}, {3, 2, 1, 0},
+};
+
+constexpr u8 kV28FlagUseRed = static_cast<u8>(1U << 0U);
+constexpr u8 kV28FlagWestRound = static_cast<u8>(1U << 1U);
+constexpr u8 kV28FlagAgariyame = static_cast<u8>(1U << 2U);
+constexpr u8 kV28FlagTobi = static_cast<u8>(1U << 3U);
+constexpr u8 kV28FlagAccumulate = static_cast<u8>(1U << 4U);
+
+__device__ __forceinline__ u32 warp_or_u32(u32 v) noexcept {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v |= __shfl_xor_sync(kFullMask, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ Sc4 h3grp2_sanitize_iw_dev(Sc4 iw_in) noexcept {
+    u32 mask = 0U;
+    if (iw_in.v0 >= 0 && iw_in.v0 < 4) {
+        mask |= 1U << static_cast<u32>(iw_in.v0);
+    }
+    if (iw_in.v1 >= 0 && iw_in.v1 < 4) {
+        mask |= 1U << static_cast<u32>(iw_in.v1);
+    }
+    if (iw_in.v2 >= 0 && iw_in.v2 < 4) {
+        mask |= 1U << static_cast<u32>(iw_in.v2);
+    }
+    if (iw_in.v3 >= 0 && iw_in.v3 < 4) {
+        mask |= 1U << static_cast<u32>(iw_in.v3);
+    }
+    if (mask != 0xFU) {
+        return {0, 1, 2, 3};
+    }
+    return iw_in;
+}
+
+__device__ __forceinline__ int h3grp2_compute_rank_dev(Sc4 sc_pts, Sc4 iw, int target) noexcept {
+    const int t = target & 3;
+    const int st = sc4_get(sc_pts, t);
+    const int wt = sc4_get(iw, t);
+    int rk = 0;
+    if (0 != t && (sc_pts.v0 > st || (sc_pts.v0 == st && iw.v0 < wt))) {
+        ++rk;
+    }
+    if (1 != t && (sc_pts.v1 > st || (sc_pts.v1 == st && iw.v1 < wt))) {
+        ++rk;
+    }
+    if (2 != t && (sc_pts.v2 > st || (sc_pts.v2 == st && iw.v2 < wt))) {
+        ++rk;
+    }
+    if (3 != t && (sc_pts.v3 > st || (sc_pts.v3 == st && iw.v3 < wt))) {
+        ++rk;
+    }
+    return rk;
+}
+
+__device__ __forceinline__ bool h3grp2_game_ends_dev(
+    Sc4 sc_pts,
+    Sc4 iw,
+    int dealer,
+    int round_num,
+    bool dealer_cont,
+    int round_limit,
+    int target_score,
+    int sudden_death_rounds,
+    bool west_round,
+    bool agariyame,
+    bool tobi
+) noexcept {
+    if (tobi && (sc_pts.v0 < 0 || sc_pts.v1 < 0 || sc_pts.v2 < 0 || sc_pts.v3 < 0)) {
+        return true;
+    }
+    const bool final_round = (round_num >= round_limit);
+    const bool last_extra = (round_num >= round_limit + sudden_death_rounds);
+    const bool deal_passes =
+        !dealer_cont || (agariyame && h3grp2_compute_rank_dev(sc_pts, iw, dealer & 3) == 0);
+    const int mx01 = (sc_pts.v0 > sc_pts.v1) ? sc_pts.v0 : sc_pts.v1;
+    const int mx23 = (sc_pts.v2 > sc_pts.v3) ? sc_pts.v2 : sc_pts.v3;
+    const int best_sc = (mx01 > mx23) ? mx01 : mx23;
+    if (west_round) {
+        return (last_extra && !dealer_cont) ||
+            (final_round && deal_passes && best_sc >= target_score);
+    }
+    return final_round && deal_passes;
+}
+
+__device__ __forceinline__ float eval_score_util_u4_gpu(
+    Sc4 sc100,
+    Sc4 iw,
+    int round_idx,
+    int oya,
+    bool dealer_cont,
+    int hero,
+    float u0,
+    float u1,
+    float u2,
+    float u3
+) noexcept {
+    const bool tobi = (sc100.v0 < 0) || (sc100.v1 < 0) || (sc100.v2 < 0) || (sc100.v3 < 0);
+    int best_sc = sc100.v0;
+    if (sc100.v1 > best_sc) {
+        best_sc = sc100.v1;
+    }
+    if (sc100.v2 > best_sc) {
+        best_sc = sc100.v2;
+    }
+    if (sc100.v3 > best_sc) {
+        best_sc = sc100.v3;
+    }
+    const int sh = sc4_get(sc100, hero);
+    const int ih = sc4_get(iw, hero);
+    const int hero_rk = h3grp2_compute_rank_dev(sc100, iw, hero);
+    const int oya_rk = h3grp2_compute_rank_dev(sc100, iw, oya);
+
+    const bool final_r = (round_idx >= 7);
+    const bool deal_pass = (!dealer_cont) || (oya_rk == 0);
+    const bool ended =
+        tobi || (round_idx >= 11 && !dealer_cont) || (final_r && deal_pass && best_sc >= 300);
+    if (ended) {
+        return (hero_rk == 0) ? u0 : ((hero_rk == 1) ? u1 : ((hero_rk == 2) ? u2 : u3));
+    }
+
+    const int next_r = dealer_cont ? round_idx : (round_idx + 1);
+    const float rem = fmaxf(1.0F, static_cast<float>(8 - next_r));
+    const float inv_sig = 1.0F / (44.0F * sqrtf(rem));
+    const float eff_h = static_cast<float>(sh + 14 * rem_dealer_turns(next_r, ih));
+    float p0 = 1.0F;
+    float p1 = 0.0F;
+    float p2 = 0.0F;
+    float p3 = 0.0F;
+    auto fold_opp = [&](int q, int sq, int iq) {
+        if (q == hero) {
+            return;
+        }
+        const float eff_q = static_cast<float>(sq + 14 * rem_dealer_turns(next_r, iq));
+        const float z = (eff_q - eff_h) * inv_sig + ((iq < ih) ? 0.015F : -0.015F);
+        const float p_behind = 1.0F / (1.0F + expf(-z));
+        const float p_ahead = 1.0F - p_behind;
+        p3 = p3 * p_ahead + p2 * p_behind;
+        p2 = p2 * p_ahead + p1 * p_behind;
+        p1 = p1 * p_ahead + p0 * p_behind;
+        p0 = p0 * p_ahead;
+    };
+    fold_opp(0, sc100.v0, iw.v0);
+    fold_opp(1, sc100.v1, iw.v1);
+    fold_opp(2, sc100.v2, iw.v2);
+    fold_opp(3, sc100.v3, iw.v3);
+    return p0 * u0 + p1 * u1 + p2 * u2 + p3 * u3;
+}
+
+struct alignas(16) AivatV28WarpSmem {
+    float x[32];
+    float h1[128];
+    float h2[128];
+    float u4[kPlayers][4];
+    float base_vgrp[kPlayers];
+    float base_pl[kPlayers];
+    float lev_vgrp[kPlayers];
+    float lev_pl[kPlayers];
+    float v_plus[kPlayers];
+    float sh_val[kPlayers];
+    float uk_val[kPlayers];
+    float vshift_exp[kPlayers];
+    float vshift_obs[kPlayers];
+    float out_ch[kPlayers][kAivatV28ExtraChannels];
+    u64 nonfur_cw[kPlayers];
+    u64 own_disc[kPlayers];
+    u64 genb[3];
+    int rii_slot[kPlayers];
+    u8 uface[40];
+};
+
+static_assert(sizeof(AivatV28WarpSmem) % 16U == 0U, "AivatV28WarpSmem 16B alignment");
+
+__device__ __forceinline__ void marginalize_p24_warp_u4(
+    float p_lane,
+    Sc4 iw,
+    const AivatV28WarpSmem& sw,
+    int lane,
+    float& out_u0,
+    float& out_u1,
+    float& out_u2,
+    float& out_u3
+) noexcept {
+    const int p0 = (lane < 24) ? static_cast<int>(kPerms24Dev[lane][0]) : -1;
+    const int p1 = (lane < 24) ? static_cast<int>(kPerms24Dev[lane][1]) : -1;
+    const int p2 = (lane < 24) ? static_cast<int>(kPerms24Dev[lane][2]) : -1;
+    auto seat_util = [&](int seat_i, int iw_slot) -> float {
+        float c = 0.0F;
+        if (lane < 24) {
+            const int rk = (p0 == iw_slot) ? 0 : ((p1 == iw_slot) ? 1 : ((p2 == iw_slot) ? 2 : 3));
+            c = p_lane * sw.u4[seat_i][rk];
+        }
+        return warp_sum_f32(c);
+    };
+    out_u0 = seat_util(0, iw.v0);
+    out_u1 = seat_util(1, iw.v1);
+    out_u2 = seat_util(2, iw.v2);
+    out_u3 = seat_util(3, iw.v3);
+}
+
+__device__ __forceinline__ void eval_plackett_luce_24_warp_u4(
+    Sc4 sc_pts,
+    Sc4 iw,
+    int gk,
+    int round_limit,
+    int sudden_death_rounds,
+    bool west_round,
+    const AivatV28WarpSmem& sw,
+    int lane,
+    float& out_u0,
+    float& out_u1,
+    float& out_u2,
+    float& out_u3
+) noexcept {
+    const float sc_iw0 = static_cast<float>(
+        (iw.v0 == 0) ? sc_pts.v0
+                     : ((iw.v1 == 0) ? sc_pts.v1 : ((iw.v2 == 0) ? sc_pts.v2 : sc_pts.v3))
+    );
+    const float sc_iw1 = static_cast<float>(
+        (iw.v0 == 1) ? sc_pts.v0
+                     : ((iw.v1 == 1) ? sc_pts.v1 : ((iw.v2 == 1) ? sc_pts.v2 : sc_pts.v3))
+    );
+    const float sc_iw2 = static_cast<float>(
+        (iw.v0 == 2) ? sc_pts.v0
+                     : ((iw.v1 == 2) ? sc_pts.v1 : ((iw.v2 == 2) ? sc_pts.v2 : sc_pts.v3))
+    );
+    const float sc_iw3 = static_cast<float>(
+        (iw.v0 == 3) ? sc_pts.v0
+                     : ((iw.v1 == 3) ? sc_pts.v1 : ((iw.v2 == 3) ? sc_pts.v2 : sc_pts.v3))
+    );
+    const int end_gk = (west_round && gk > round_limit) ? (round_limit + sudden_death_rounds + 1)
+                                                        : (round_limit + 1);
+    const float rem_k = fmaxf(1.0F, static_cast<float>(end_gk - gk));
+    const float inv_t = 1.0F / (4500.0F * sqrtf(rem_k));
+    const float s0 = (sc_iw0 - 25000.0F) * inv_t;
+    const float s1 = (sc_iw1 - 25000.0F) * inv_t;
+    const float s2 = (sc_iw2 - 25000.0F) * inv_t;
+    const float s3 = (sc_iw3 - 25000.0F) * inv_t;
+    auto pick_s = [&](int idx) -> float {
+        return (idx == 0) ? s0 : ((idx == 1) ? s1 : ((idx == 2) ? s2 : s3));
+    };
+
+    float lg = -1.0e30F;
+    if (lane < 24) {
+        const float v0 = pick_s(static_cast<int>(kPerms24Dev[lane][0]));
+        const float v1 = pick_s(static_cast<int>(kPerms24Dev[lane][1]));
+        const float v2 = pick_s(static_cast<int>(kPerms24Dev[lane][2]));
+        const float v3 = pick_s(static_cast<int>(kPerms24Dev[lane][3]));
+        const float m2 = fmaxf(v2, v3);
+        const float m1 = fmaxf(v1, m2);
+        const float m0 = fmaxf(v0, m1);
+        const float lse0 = m0 + logf(expf(v0 - m0) + expf(v1 - m0) + expf(v2 - m0) + expf(v3 - m0));
+        const float lse1 = m1 + logf(expf(v1 - m1) + expf(v2 - m1) + expf(v3 - m1));
+        const float lse2 = m2 + logf(expf(v2 - m2) + expf(v3 - m2));
+        lg = (v0 - lse0) + (v1 - lse1) + (v2 - lse2);
+    }
+    float mx = lg;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(kFullMask, mx, off));
+    }
+    const float ep = (lane < 24) ? expf(lg - mx) : 0.0F;
+    const float sum = warp_sum_f32(ep);
+    const float p_l = (lane < 24) ? (ep * ((sum > 0.0F) ? (1.0F / sum) : (1.0F / 24.0F))) : 0.0F;
+    marginalize_p24_warp_u4(p_l, iw, sw, lane, out_u0, out_u1, out_u2, out_u3);
+}
+
+// Warp-cooperative exact H3GRP2 (25 -> 128 SiLU -> 128 SiLU -> 24 softmax -> S_4 marginalize)
+// forward pass matching hydra3_tpu/cpp/h3grp2_mlp.hpp bit-for-bit with coalesced loads & STACK: 0.
+__device__ __forceinline__ void eval_h3grp2_mlp_warp_u4(
+    const float* MAHCU_RESTRICT w_dev,
+    Sc4 sc_pts,
+    Sc4 iw,
+    int gk,
+    int honba,
+    int kyo,
+    int round_limit,
+    int sudden_death_rounds,
+    bool west_round,
+    AivatV28WarpSmem& sw,
+    int lane,
+    float& out_u0,
+    float& out_u1,
+    float& out_u2,
+    float& out_u3
+) noexcept {
+    const float iws0 = static_cast<float>(
+        (iw.v0 == 0) ? sc_pts.v0
+                     : ((iw.v1 == 0) ? sc_pts.v1 : ((iw.v2 == 0) ? sc_pts.v2 : sc_pts.v3))
+    );
+    const float iws1 = static_cast<float>(
+        (iw.v0 == 1) ? sc_pts.v0
+                     : ((iw.v1 == 1) ? sc_pts.v1 : ((iw.v2 == 1) ? sc_pts.v2 : sc_pts.v3))
+    );
+    const float iws2 = static_cast<float>(
+        (iw.v0 == 2) ? sc_pts.v0
+                     : ((iw.v1 == 2) ? sc_pts.v1 : ((iw.v2 == 2) ? sc_pts.v2 : sc_pts.v3))
+    );
+    const float iws3 = static_cast<float>(
+        (iw.v0 == 3) ? sc_pts.v0
+                     : ((iw.v1 == 3) ? sc_pts.v1 : ((iw.v2 == 3) ? sc_pts.v2 : sc_pts.v3))
+    );
+    const float mean = 0.25F * (iws0 + iws1 + iws2 + iws3);
+    const int gk_clamped = clamp_int(gk, 0, 11);
+
+    float xv = 0.0F;
+    if (lane == 0) {
+        xv = static_cast<float>(gk) / 12.0F;
+    } else if (lane == 1) {
+        xv = static_cast<float>(honba) / 8.0F;
+    } else if (lane == 2) {
+        xv = static_cast<float>(kyo) / 4.0F;
+    } else if (lane >= 3 && lane <= 6) {
+        const float v = (lane == 3) ? iws0 : ((lane == 4) ? iws1 : ((lane == 5) ? iws2 : iws3));
+        xv = (v - 25000.0F) / 10000.0F;
+    } else if (lane >= 7 && lane <= 10) {
+        const float v = (lane == 7) ? iws0 : ((lane == 8) ? iws1 : ((lane == 9) ? iws2 : iws3));
+        xv = (v - mean) / 10000.0F;
+    } else if (lane >= 11 && lane <= 22) {
+        xv = ((lane - 11) == gk_clamped) ? 1.0F : 0.0F;
+    } else if (lane == 23) {
+        xv = (west_round && gk >= round_limit + 1) ? 1.0F : 0.0F;
+    } else if (lane == 24) {
+        xv = (gk == round_limit || (west_round && gk >= round_limit + sudden_death_rounds)) ? 1.0F
+                                                                                            : 0.0F;
+    }
+    sw.x[lane] = xv;
+    __syncwarp();
+
+    // Layer 1: [25] -> [128] SiLU (coalesced transposed W1_t [25, 128])
+    float a0 = __ldg(w_dev + kH3Grp2DevB1Off + static_cast<std::size_t>(lane));
+    float a1 = __ldg(w_dev + kH3Grp2DevB1Off + static_cast<std::size_t>(lane + 32));
+    float a2 = __ldg(w_dev + kH3Grp2DevB1Off + static_cast<std::size_t>(lane + 64));
+    float a3 = __ldg(w_dev + kH3Grp2DevB1Off + static_cast<std::size_t>(lane + 96));
+    const float* const w1_t = w_dev + kH3Grp2DevW1Off;
+#pragma unroll 1
+    for (int i = 0; i < 25; ++i) {
+        const float xi = sw.x[i];
+        const float* const row = w1_t + static_cast<std::size_t>(i) * 128U;
+        a0 = fmaf(__ldg(row + lane), xi, a0);
+        a1 = fmaf(__ldg(row + lane + 32), xi, a1);
+        a2 = fmaf(__ldg(row + lane + 64), xi, a2);
+        a3 = fmaf(__ldg(row + lane + 96), xi, a3);
+    }
+    sw.h1[lane] = a0 / (1.0F + expf(-a0));
+    sw.h1[lane + 32] = a1 / (1.0F + expf(-a1));
+    sw.h1[lane + 64] = a2 / (1.0F + expf(-a2));
+    sw.h1[lane + 96] = a3 / (1.0F + expf(-a3));
+    __syncwarp();
+
+    // Layer 2: [128] -> [128] SiLU (coalesced transposed W2_t [128, 128])
+    float b0 = __ldg(w_dev + kH3Grp2DevB2Off + static_cast<std::size_t>(lane));
+    float b1 = __ldg(w_dev + kH3Grp2DevB2Off + static_cast<std::size_t>(lane + 32));
+    float b2 = __ldg(w_dev + kH3Grp2DevB2Off + static_cast<std::size_t>(lane + 64));
+    float b3 = __ldg(w_dev + kH3Grp2DevB2Off + static_cast<std::size_t>(lane + 96));
+    const float* const w2_t = w_dev + kH3Grp2DevW2Off;
+#pragma unroll 1
+    for (int i = 0; i < 128; ++i) {
+        const float hi = sw.h1[i];
+        const float* const row = w2_t + static_cast<std::size_t>(i) * 128U;
+        b0 = fmaf(__ldg(row + lane), hi, b0);
+        b1 = fmaf(__ldg(row + lane + 32), hi, b1);
+        b2 = fmaf(__ldg(row + lane + 64), hi, b2);
+        b3 = fmaf(__ldg(row + lane + 96), hi, b3);
+    }
+    sw.h2[lane] = b0 / (1.0F + expf(-b0));
+    sw.h2[lane + 32] = b1 / (1.0F + expf(-b1));
+    sw.h2[lane + 64] = b2 / (1.0F + expf(-b2));
+    sw.h2[lane + 96] = b3 / (1.0F + expf(-b3));
+    __syncwarp();
+
+    // Layer 3: [128] -> [24] Softmax (coalesced transposed padded W3_t [128, 32])
+    float lg = -1.0e30F;
+    if (lane < 24) {
+        lg = __ldg(w_dev + kH3Grp2DevB3Off + static_cast<std::size_t>(lane));
+        const float* const w3_t = w_dev + kH3Grp2DevW3Off;
+#pragma unroll 1
+        for (int i = 0; i < 128; ++i) {
+            lg = fmaf(__ldg(w3_t + static_cast<std::size_t>(i) * 32U + lane), sw.h2[i], lg);
+        }
+    }
+    float mx = lg;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_xor_sync(kFullMask, mx, off));
+    }
+    const float ep = (lane < 24) ? expf(lg - mx) : 0.0F;
+    const float sum = warp_sum_f32(ep);
+    const float p_l = (lane < 24) ? (ep * ((sum > 0.0F) ? (1.0F / sum) : (1.0F / 24.0F))) : 0.0F;
+    marginalize_p24_warp_u4(p_l, iw, sw, lane, out_u0, out_u1, out_u2, out_u3);
+}
+
+__device__ __forceinline__ void eval_vgrp_state_warp(
+    const float* MAHCU_RESTRICT w_dev,
+    Sc4 sc_pts,
+    Sc4 iw,
+    int oya,
+    int round_i,
+    int honba,
+    int kyo,
+    bool is_post_kyoku,
+    bool dealer_cont,
+    int round_limit,
+    int target_score,
+    int sudden_death_rounds,
+    u8 flags,
+    bool pl24_fallback,
+    AivatV28WarpSmem& sw,
+    int lane,
+    float& out_u0,
+    float& out_u1,
+    float& out_u2,
+    float& out_u3
+) noexcept {
+    const bool west_r = (flags & kV28FlagWestRound) != 0U;
+    const bool agari_r = (flags & kV28FlagAgariyame) != 0U;
+    const bool tobi_r = (flags & kV28FlagTobi) != 0U;
+    bool ended = false;
+    int gk = round_i;
+    if (is_post_kyoku) {
+        ended = h3grp2_game_ends_dev(
+            sc_pts,
+            iw,
+            oya,
+            round_i,
+            dealer_cont,
+            round_limit,
+            target_score,
+            sudden_death_rounds,
+            west_r,
+            agari_r,
+            tobi_r
+        );
+        gk = dealer_cont ? round_i : (round_i + 1);
+    } else {
+        const int max_gk = round_limit + (west_r ? sudden_death_rounds : 0);
+        ended = (round_i > max_gk) ||
+            (tobi_r && (sc_pts.v0 < 0 || sc_pts.v1 < 0 || sc_pts.v2 < 0 || sc_pts.v3 < 0));
+    }
+    if (ended) {
+        out_u0 = sw.u4[0][h3grp2_compute_rank_dev(sc_pts, iw, 0)];
+        out_u1 = sw.u4[1][h3grp2_compute_rank_dev(sc_pts, iw, 1)];
+        out_u2 = sw.u4[2][h3grp2_compute_rank_dev(sc_pts, iw, 2)];
+        out_u3 = sw.u4[3][h3grp2_compute_rank_dev(sc_pts, iw, 3)];
+        return;
+    }
+    if (w_dev != nullptr) {
+        eval_h3grp2_mlp_warp_u4(
+            w_dev,
+            sc_pts,
+            iw,
+            gk,
+            honba,
+            kyo,
+            round_limit,
+            sudden_death_rounds,
+            west_r,
+            sw,
+            lane,
+            out_u0,
+            out_u1,
+            out_u2,
+            out_u3
+        );
+        return;
+    }
+    if (pl24_fallback) {
+        eval_plackett_luce_24_warp_u4(
+            sc_pts,
+            iw,
+            gk,
+            round_limit,
+            sudden_death_rounds,
+            west_r,
+            sw,
+            lane,
+            out_u0,
+            out_u1,
+            out_u2,
+            out_u3
+        );
+        return;
+    }
+    const Sc4 sc100{sc_pts.v0 / 100, sc_pts.v1 / 100, sc_pts.v2 / 100, sc_pts.v3 / 100};
+    const bool dc_eff = is_post_kyoku ? dealer_cont : false;
+    out_u0 = eval_score_util_u4_gpu(
+        sc100,
+        iw,
+        round_i,
+        oya,
+        dc_eff,
+        0,
+        sw.u4[0][0],
+        sw.u4[0][1],
+        sw.u4[0][2],
+        sw.u4[0][3]
+    );
+    out_u1 = eval_score_util_u4_gpu(
+        sc100,
+        iw,
+        round_i,
+        oya,
+        dc_eff,
+        1,
+        sw.u4[1][0],
+        sw.u4[1][1],
+        sw.u4[1][2],
+        sw.u4[1][3]
+    );
+    out_u2 = eval_score_util_u4_gpu(
+        sc100,
+        iw,
+        round_i,
+        oya,
+        dc_eff,
+        2,
+        sw.u4[2][0],
+        sw.u4[2][1],
+        sw.u4[2][2],
+        sw.u4[2][3]
+    );
+    out_u3 = eval_score_util_u4_gpu(
+        sc100,
+        iw,
+        round_i,
+        oya,
+        dc_eff,
+        3,
+        sw.u4[3][0],
+        sw.u4[3][1],
+        sw.u4[3][2],
+        sw.u4[3][3]
+    );
+}
+
+__device__ __forceinline__ u32 compute_seen_red_mask_warp(
+    const fast::DeviceBatch& batch,
+    const fast::ColdMeta& cm,
+    int g,
+    u32 dm,
+    int n_dora,
+    int lane
+) noexcept {
+    u32 mask = 0U;
+    if (lane < kPlayers) {
+        const u32 hz = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + lane)];
+        mask |= (hz >> 21U) & 7U;
+        const int mc = static_cast<int>((hz >> 24U) & 7U);
+        for (int m = 0; m < mc && m < kMaxMelds; ++m) {
+            const u16 mw = batch.melds[fast::aosoa_idx(g, 16, lane * 4 + m)];
+            if (!meld_is_empty(mw) && meld_contains_red(mw)) {
+                const int tgt = meld_target_type(mw);
+                if (tgt >= 0 && tgt < 27) {
+                    mask |= 1U << static_cast<u32>(tgt / 9);
+                }
+            }
+        }
+    }
+    if (lane < kMaxRiverTiles) {
+#pragma unroll
+        for (int p = 0; p < kPlayers; ++p) {
+            const int dc = static_cast<int>((dm >> static_cast<u32>(p * 5)) & 31U);
+            if (lane < dc) {
+                const u16 rv = batch.river[fast::aosoa_idx(g, 96, p * 24 + lane)];
+                if (rv != kEmptyRiver && !river_is_called_away(rv)) {
+                    const int rt = river_tile(rv);
+                    if (rt >= kTileTypes && rt < kTileTypesWithRed) {
+                        mask |= 1U << static_cast<u32>(rt - kTileTypes);
+                    }
+                }
+            }
+        }
+    }
+    if (lane < n_dora && lane < kMaxDoraIndicators) {
+        const int di = static_cast<int>(cm.dora_indicators[lane]);
+        if (di >= kTileTypes && di < kTileTypesWithRed) {
+            mask |= 1U << static_cast<u32>(di - kTileTypes);
+        }
+    }
+    return warp_or_u32(mask) & 7U;
+}
+
+__device__ __forceinline__ bool is_suji_to_mask_dev(u64 genb_mask, int f) noexcept {
+    if (f >= 27) {
+        return false;
+    }
+    const int r = f % 9;
+    const int b = f - r;
+    if (r <= 2) {
+        return ((genb_mask >> static_cast<u32>(b + r + 3)) & 1ULL) != 0ULL;
+    }
+    if (r >= 6) {
+        return ((genb_mask >> static_cast<u32>(b + r - 3)) & 1ULL) != 0ULL;
+    }
+    return (((genb_mask >> static_cast<u32>(b + r - 3)) & 1ULL) != 0ULL) &&
+        (((genb_mask >> static_cast<u32>(b + r + 3)) & 1ULL) != 0ULL);
+}
+
+__device__ __forceinline__ int compute_tenpai_best_wait_width_gpu(
+    const Tables& tables,
+    u32 ahm,
+    u32 ahp,
+    u32 ahs,
+    u32 ahz,
+    int amc,
+    const u8* uface_sh,
+    int draw_f
+) noexcept {
+    bool connected = (swar_face_cnt(ahm, ahp, ahs, ahz, draw_f) > 0);
+    if (!connected && draw_f < 27) {
+        const int r = draw_f % 9;
+        const int b = draw_f - r;
+        const int lo = (r >= 2) ? (r - 2) : 0;
+        const int hi = (r <= 6) ? (r + 2) : 8;
+        for (int nr = lo; nr <= hi; ++nr) {
+            if (swar_face_cnt(ahm, ahp, ahs, ahz, b + nr) > 0) {
+                connected = true;
+                break;
+            }
+        }
+    }
+    if (!connected) {
+        return 0;
+    }
+
+    u32 tm = ahm;
+    u32 tp = ahp;
+    u32 ts = ahs;
+    u32 tz = ahz;
+    swar_add_face(tm, tp, ts, tz, draw_f, 1);
+
+    int best_w = 0;
+#pragma unroll 1
+    for (int d = 0; d < kTileTypes; ++d) {
+        if (d == draw_f || swar_face_cnt(tm, tp, ts, tz, d) <= 0) {
+            continue;
+        }
+        u32 dm = tm;
+        u32 dp = tp;
+        u32 ds = ts;
+        u32 dz = tz;
+        imag_sub_type34_regs(dm, dp, ds, dz, d);
+        u64 wmask = swar::fast_can_win_mask<false>(tables, dm, dp, ds, dz);
+        if (amc == 0 && swar::fast_kokushi_candidate(dm, dp, ds)) {
+            wmask |= kokushi_wait_mask_reg(dm, dp, ds, dz);
+        }
+        int w_cnt = 0;
+        while (wmask != 0ULL) {
+            const int w = fast::ctz64(wmask);
+            wmask &= wmask - 1ULL;
+            const int rem = static_cast<int>(uface_sh[w]) - ((w == draw_f) ? 1 : 0);
+            if (rem > 0) {
+                w_cnt += rem;
+            }
+        }
+        if (w_cnt > best_w) {
+            best_w = w_cnt;
+        }
+    }
+    return best_w;
+}
+
+struct AivatV28SyncResetArgs {
+    fast::DeviceBatch batch;
+    AivatV28LaneKey* lane_keys;
+    const u8* mask_b_opt;
+};
+
+__global__ void __launch_bounds__(256, 4) aivat_v28_sync_reset_lanes_kernel(
+    AivatV28SyncResetArgs a
+) {
+    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (g >= a.batch.games) {
+        return;
+    }
+    if (a.mask_b_opt != nullptr && a.mask_b_opt[g] == 0U) {
+        return;
+    }
+    const u32 rp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+    const fast::ColdMeta& cm = a.batch.cold[g];
+    AivatV28LaneKey k{};
+    k.last_deal_key = (cm.deal << 8U) | (static_cast<u32>(cm.round) & 0xFFU);
+    k.last_draw_key = ((cm.deal & 0xFFFFU) << 16U) | (rp & 0xFFFFU);
+    a.lane_keys[g] = k;
+}
+
+struct AivatV28Extra8KernelArgs {
+    fast::DeviceBatch batch;
+    Tables tables;
+    const float* MAHCU_RESTRICT d_vgrp_weights;
+    float* MAHCU_RESTRICT d_out;
+    AivatV28LaneKey* MAHCU_RESTRICT d_lane_keys_opt;
+    const u8* MAHCU_RESTRICT d_hero_seats_opt;
+    const u8* MAHCU_RESTRICT d_valid_b_opt;
+    float u4_per_seat[4][4];
+    int out_stride;
+    int out_channel_offset;
+    int round_limit;
+    int target_score;
+    int sudden_death_rounds;
+    u8 num_seats;
+    u8 flags;
+};
+
+// Opt-in VR-3 AIVAT-28 extra-8 kernel (1 warp/game, <= 10 params via struct, STACK: 0).
+// Computes exact zero-mean Red5 / SafeDraw / SujiSafeDraw / DoraKeep / UkeireImp / WaitWidth /
+// DealUkeire / VgrpShift channels without touching legacy 20-channel AivatLaneState.
+__global__ void __launch_bounds__(kBlockThreads, 2) aivat_v28_accumulate_extra8_kernel(
+    AivatV28Extra8KernelArgs a
+) {
+    const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int g = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp_in_blk;
+    if (g >= a.batch.games) {
+        return;
+    }
+
+    const bool do_accum = (a.flags & kV28FlagAccumulate) != 0U;
+    const bool valid = (a.d_valid_b_opt == nullptr) || (a.d_valid_b_opt[g] != 0U);
+    const u32 rp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+    const bool terminated = ((rp >> 28U) & 1U) != 0U;
+
+    auto zero_out_if_overwrite = [&]() {
+        if (do_accum) {
+            return;
+        }
+        const std::size_t g_u = static_cast<std::size_t>(g);
+        const std::size_t str_u = static_cast<std::size_t>(a.out_stride);
+        const std::size_t off_u = static_cast<std::size_t>(a.out_channel_offset);
+        if (a.num_seats == 1U) {
+            if (lane < kAivatV28ExtraChannels) {
+                a.d_out[g_u * str_u + off_u + static_cast<std::size_t>(lane)] = 0.0F;
+            }
+        } else {
+            const int s_w = lane >> 3;
+            const int c_w = lane & 7;
+            const std::size_t gs_u = g_u * 4U + static_cast<std::size_t>(s_w);
+            a.d_out[gs_u * str_u + off_u + static_cast<std::size_t>(c_w)] = 0.0F;
+        }
+    };
+
+    if (!valid || terminated) {
+        zero_out_if_overwrite();
+        return;
+    }
+
+    const u32 f0 = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags0)];
+    const u32 f1 = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags1)];
+    const u32 dm = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kDiscAndMeta)];
+    const fast::ColdMeta& cm = a.batch.cold[g];
+
+    const int actor = static_cast<int>((f1 >> 8U) & 3U);
+    const int oya = static_cast<int>((f1 >> 10U) & 3U);
+    const int last_draw = static_cast<int>((f1 >> 15U) & 63U) - 1;
+    const int target = static_cast<int>((f1 >> 21U) & 63U) - 1;
+    const bool draw_next = ((f1 >> 27U) & 1U) != 0U;
+    const bool is_haitei = ((f1 >> 30U) & 1U) != 0U;
+    const int n_kan_doras = static_cast<int>((rp >> 24U) & 7U);
+    const int n_dora =
+        (1 + n_kan_doras <= kMaxDoraIndicators) ? (1 + n_kan_doras) : kMaxDoraIndicators;
+    const u32 deal_key = (cm.deal << 8U) | (static_cast<u32>(cm.round) & 0xFFU);
+    const u32 draw_key = ((cm.deal & 0xFFFFU) << 16U) | (rp & 0xFFFFU);
+
+    bool new_kyoku = false;
+    bool is_new_draw =
+        (!draw_next) && (target < 0) && (last_draw >= 0) && (last_draw < kTileTypesWithRed);
+    if (a.d_lane_keys_opt != nullptr) {
+        const AivatV28LaneKey prev_k = a.d_lane_keys_opt[g];
+        new_kyoku = (deal_key != prev_k.last_deal_key);
+        is_new_draw = is_new_draw && (draw_key != prev_k.last_draw_key);
+    }
+    if (!new_kyoku && !is_new_draw) {
+        zero_out_if_overwrite();
+        return;
+    }
+
+    __shared__ AivatV28WarpSmem s_v28[kWarpsPerBlock];
+    AivatV28WarpSmem& sw = s_v28[warp_in_blk];
+
+    // Copy u4_per_seat via compile-time constant indices so ptxas emits direct param loads (STACK: 0).
+    if (lane == 0) {
+#pragma unroll
+        for (int si = 0; si < kPlayers; ++si) {
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                sw.u4[si][ri] = a.u4_per_seat[si][ri];
+            }
+        }
+    }
+    sw.out_ch[lane >> 3][lane & 7] = 0.0F;
+    if (lane < kPlayers) {
+        sw.vshift_exp[lane] = 0.0F;
+        sw.vshift_obs[lane] = 0.0F;
+    }
+    __syncwarp();
+
+    const int round_i = static_cast<int>(cm.round);
+    const int honba_i = cm.honba;
+    const int kyotaku_i = static_cast<int>(cm.kyotaku);
+    const Sc4 sc100{cm.score[0], cm.score[1], cm.score[2], cm.score[3]};
+    const Sc4 sc_pts{cm.score[0] * 100, cm.score[1] * 100, cm.score[2] * 100, cm.score[3] * 100};
+    const Sc4 iw_raw{
+        static_cast<int>(cm.init_wind[0]),
+        static_cast<int>(cm.init_wind[1]),
+        static_cast<int>(cm.init_wind[2]),
+        static_cast<int>(cm.init_wind[3])
+    };
+    const Sc4 iw4 = h3grp2_sanitize_iw_dev(iw_raw);
+
+    // Compute Plackett-Luce baseline u4 utility + legacy 7d leverage (matching legacy 20ch).
+    if (lane < kPlayers) {
+        const Util3 bu = eval_score_util_gpu(sc100, iw4, round_i, oya, false, lane);
+        Sc4 sc_hi = sc100;
+        sc4_add(sc_hi, 0, (0 == lane) ? 80 : ((0 == oya) ? -40 : -20));
+        sc4_add(sc_hi, 1, (1 == lane) ? 80 : ((1 == oya) ? -40 : -20));
+        sc4_add(sc_hi, 2, (2 == lane) ? 80 : ((2 == oya) ? -40 : -20));
+        sc4_add(sc_hi, 3, (3 == lane) ? 80 : ((3 == oya) ? -40 : -20));
+        const Util3 hu = eval_score_util_gpu(sc_hi, iw4, round_i, oya, lane == oya, lane);
+        sw.lev_pl[lane] = fminf(6.0F, fmaxf(0.25F, (hu.u7d - bu.u7d) * 0.04F));
+        sw.base_pl[lane] = eval_score_util_u4_gpu(
+            sc100,
+            iw4,
+            round_i,
+            oya,
+            false,
+            lane,
+            sw.u4[lane][0],
+            sw.u4[lane][1],
+            sw.u4[lane][2],
+            sw.u4[lane][3]
+        );
+    }
+    __syncwarp();
+
+    // Compute exact V_grp base utility + +-8000 pt finite-difference Jacobian leverage lev_vgrp[0..3]
+    // in a single non-unrolled loop so eval_vgrp_state_warp has minimal code/register footprint.
+#pragma unroll 1
+    for (int q = 0; q < 9; ++q) {
+        Sc4 sc_q = sc_pts;
+        int hb_q = honba_i;
+        int ky_q = kyotaku_i;
+        bool post_q = false;
+        bool dc_q = false;
+        if (q >= 1 && q <= 4) {
+            const int s_q = q - 1;
+            post_q = true;
+            dc_q = (s_q == oya);
+            hb_q = dc_q ? (honba_i + 1) : 0;
+            ky_q = 0;
+            sc4_add(sc_q, s_q, 8000);
+            if (s_q == oya) {
+                for (int p_q = 0; p_q < kPlayers; ++p_q) {
+                    if (p_q != s_q) {
+                        sc4_add(sc_q, p_q, (p_q == ((s_q + 1) & 3)) ? -2600 : -2700);
+                    }
+                }
+            } else {
+                for (int p_q = 0; p_q < kPlayers; ++p_q) {
+                    if (p_q != s_q) {
+                        sc4_add(sc_q, p_q, (p_q == oya) ? -4000 : -2000);
+                    }
+                }
+            }
+        } else if (q >= 5) {
+            const int s_q = q - 5;
+            post_q = true;
+            dc_q = false;
+            hb_q = 0;
+            ky_q = 0;
+            sc4_add(sc_q, s_q, -8000);
+            for (int p_q = 0; p_q < kPlayers; ++p_q) {
+                if (p_q != s_q) {
+                    sc4_add(sc_q, p_q, (p_q == ((s_q + 1) & 3)) ? 2600 : 2700);
+                }
+            }
+        }
+        float u0_q = 0.0F;
+        float u1_q = 0.0F;
+        float u2_q = 0.0F;
+        float u3_q = 0.0F;
+        eval_vgrp_state_warp(
+            a.d_vgrp_weights,
+            sc_q,
+            iw4,
+            oya,
+            round_i,
+            hb_q,
+            ky_q,
+            post_q,
+            dc_q,
+            a.round_limit,
+            a.target_score,
+            a.sudden_death_rounds,
+            a.flags,
+            false,
+            sw,
+            lane,
+            u0_q,
+            u1_q,
+            u2_q,
+            u3_q
+        );
+        if (lane == 0) {
+            if (q == 0) {
+                sw.base_vgrp[0] = u0_q;
+                sw.base_vgrp[1] = u1_q;
+                sw.base_vgrp[2] = u2_q;
+                sw.base_vgrp[3] = u3_q;
+            } else if (q <= 4) {
+                const int s_q = q - 1;
+                sw.v_plus[s_q] =
+                    (s_q == 0) ? u0_q : ((s_q == 1) ? u1_q : ((s_q == 2) ? u2_q : u3_q));
+            } else {
+                const int s_q = q - 5;
+                const float vm =
+                    (s_q == 0) ? u0_q : ((s_q == 1) ? u1_q : ((s_q == 2) ? u2_q : u3_q));
+                const float diff = sw.v_plus[s_q] - vm;
+                const float half_d = (diff > 0.0F) ? (0.5F * diff) : 0.0F;
+                const float u_span = fmaxf(1.0e-4F, sw.u4[s_q][0] - sw.u4[s_q][3]);
+                sw.lev_vgrp[s_q] = fminf(8.0F, fmaxf(0.25F, half_d * (9.0F / u_span)));
+            }
+        }
+    }
+    __syncwarp();
+
+    const int pw_h = round_i / 4;
+    const int pw_tile = 27 + (pw_h & 3);
+
+    // 1) Kyoku-start exact S_4 opening-deal ukeire contrast + VGRP leverage shift (DealUkeire, VgrpShift)
+    if (new_kyoku) {
+#pragma unroll 1
+        for (int p_s = 0; p_s < kPlayers; ++p_s) {
+            u32 hm = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + p_s)];
+            u32 hp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + p_s)];
+            u32 hs = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + p_s)];
+            u32 hz = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + p_s)];
+            if (p_s == actor && last_draw >= 0 && target < 0) {
+                swar_sub_tile37(hm, hp, hs, hz, last_draw);
+            }
+            int sh_init = 0;
+            int yk_pairs = 0;
+            if (lane == 0) {
+                sh_init = shanten_swar_fast(a.tables, hm, hp, hs, hz);
+                const int sw_p = 27 + (static_cast<int>(cm.seat_wind[p_s]) & 3);
+                yk_pairs = (swar_face_cnt(hm, hp, hs, hz, 31) >= 2 ? 1 : 0) +
+                    (swar_face_cnt(hm, hp, hs, hz, 32) >= 2 ? 1 : 0) +
+                    (swar_face_cnt(hm, hp, hs, hz, 33) >= 2 ? 1 : 0) +
+                    (swar_face_cnt(hm, hp, hs, hz, pw_tile) >= 2 ? 1 : 0);
+                if (swar_face_cnt(hm, hp, hs, hz, sw_p) >= 2) {
+                    ++yk_pairs;
+                }
+            }
+            sh_init = __shfl_sync(kFullMask, sh_init, 0);
+            int uk_loc = 0;
+            if (sh_init > 0) {
+                auto chk_uk = [&](int f_u) {
+                    const int c_u = swar_face_cnt(hm, hp, hs, hz, f_u);
+                    if (c_u < 4) {
+                        u32 tm = hm;
+                        u32 tp = hp;
+                        u32 ts = hs;
+                        u32 tz = hz;
+                        swar_add_face(tm, tp, ts, tz, f_u, 1);
+                        if (shanten_swar_fast(a.tables, tm, tp, ts, tz) < sh_init) {
+                            uk_loc += (4 - c_u);
+                        }
+                    }
+                };
+                chk_uk(lane);
+                if (lane < 2) {
+                    chk_uk(32 + lane);
+                }
+            }
+            const int uk13 = warp_sum_i32(uk_loc);
+            if (lane == 0) {
+                sw.sh_val[p_s] = expf(-0.55F * static_cast<float>(sh_init));
+                sw.uk_val[p_s] =
+                    log1pf(static_cast<float>(uk13)) + 0.35F * static_cast<float>(yk_pairs);
+            }
+        }
+        __syncwarp();
+        if (lane < kPlayers) {
+            const float sh_all = sw.sh_val[0] + sw.sh_val[1] + sw.sh_val[2] + sw.sh_val[3];
+            const float uk_all = sw.uk_val[0] + sw.uk_val[1] + sw.uk_val[2] + sw.uk_val[3];
+            const float oya_m = (lane == oya) ? 1.25F : 1.0F;
+            sw.out_ch[lane][kAivatV28DealUkeire] +=
+                (0.25F * uk_all - sw.uk_val[lane]) * sw.lev_vgrp[lane] * oya_m;
+            sw.out_ch[lane][kAivatV28VgrpShift] +=
+                (0.25F * sh_all - sw.sh_val[lane]) * (sw.lev_vgrp[lane] - sw.lev_pl[lane]) * oya_m;
+        }
+        __syncwarp();
+    }
+
+    // 2) Post-draw VR-3 extra channels (strictly zero-mean over exact 37-tile unseen pool U_k!)
+    if (is_new_draw) {
+        const bool use_red = (a.flags & kV28FlagUseRed) != 0U;
+        const int obs_f = to_tile_type(last_draw);
+        u32 ahm = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandM0 + actor)];
+        u32 ahp = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandP0 + actor)];
+        u32 ahs = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandS0 + actor)];
+        u32 ahz = a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + actor)];
+        swar_sub_tile37(ahm, ahp, ahs, ahz, last_draw);
+
+        const int vis0 = compute_visible_face_cnt(a.batch, cm, g, dm, n_dora, lane);
+        const int up0 = (4 - vis0 > 0) ? (4 - vis0) : 0;
+        const int u0 = up0 + ((lane == obs_f) ? 1 : 0);
+        int u1 = 0;
+        if (lane < 2) {
+            const int f2 = 32 + lane;
+            const int vis1 = compute_visible_face_cnt(a.batch, cm, g, dm, n_dora, f2);
+            const int up1 = (4 - vis1 > 0) ? (4 - vis1) : 0;
+            u1 = up1 + ((f2 == obs_f) ? 1 : 0);
+        }
+        sw.uface[lane] = static_cast<u8>(u0);
+        if (lane < 2) {
+            sw.uface[32 + lane] = static_cast<u8>(u1);
+        }
+        const u32 seen_red_mask =
+            use_red ? compute_seen_red_mask_warp(a.batch, cm, g, dm, n_dora, lane) : 0U;
+        const int up_4 = __shfl_sync(kFullMask, up0, 4);
+        const int up_13 = __shfl_sync(kFullMask, up0, 13);
+        const int up_22 = __shfl_sync(kFullMask, up0, 22);
+        const int n_unseen = warp_sum_i32(u0 + u1);
+        __syncwarp();
+
+        if (n_unseen > 0) {
+            const float inv_n = 1.0F / static_cast<float>(n_unseen);
+            int sh0 = 0;
+            int actor_dora_pre = 0;
+            u32 actor_meld_flags = 0U;
+            if (lane == 0) {
+                sh0 = shanten_swar_fast(a.tables, ahm, ahp, ahs, ahz);
+                actor_dora_pre = __popc((ahz >> 21U) & 7U);
+                const int amc0 = static_cast<int>((ahz >> 24U) & 7U);
+                const int sw_a0 = 27 + (static_cast<int>(cm.seat_wind[actor]) & 3);
+                for (int m_i = 0; m_i < amc0 && m_i < kMaxMelds; ++m_i) {
+                    const u16 mw = a.batch.melds[fast::aosoa_idx(g, 16, actor * 4 + m_i)];
+                    if (meld_is_empty(mw)) {
+                        continue;
+                    }
+                    if (meld_contains_red(mw)) {
+                        ++actor_dora_pre;
+                    }
+                    const int tgt = meld_target_type(mw);
+                    if (meld_is_chi(mw)) {
+                        const int lo = tgt - chi_index(meld_action(mw));
+                        actor_meld_flags |= 1U << static_cast<u32>(lo / 9);
+                        if ((lo % 9) == 0 || (lo % 9) == 6) {
+                            actor_meld_flags |= 8U;
+                        }
+                    } else if (tgt < 27) {
+                        actor_meld_flags |= 1U << static_cast<u32>(tgt / 9);
+                        if ((tgt % 9) == 0 || (tgt % 9) == 8) {
+                            actor_meld_flags |= 8U;
+                        }
+                    } else {
+                        actor_meld_flags |= 8U;
+                        if (tgt >= 31 || tgt == pw_tile || tgt == sw_a0) {
+                            actor_meld_flags |= 16U;
+                        }
+                    }
+                }
+                for (int d_i = 0; d_i < n_dora && d_i < kMaxDoraIndicators; ++d_i) {
+                    const int di = static_cast<int>(cm.dora_indicators[d_i]);
+                    if (di >= 0) {
+                        const int df = dora_next_face(to_tile_type(di));
+                        actor_dora_pre += swar_face_cnt(ahm, ahp, ahs, ahz, df) +
+                            player_meld_face_cnt(a.batch, g, actor, ahz, df);
+                    }
+                }
+            }
+            sh0 = __shfl_sync(kFullMask, sh0, 0);
+            actor_dora_pre = __shfl_sync(kFullMask, actor_dora_pre, 0);
+            actor_meld_flags = __shfl_sync(kFullMask, actor_meld_flags, 0);
+
+            const int amc = static_cast<int>((ahz >> 24U) & 7U);
+            const bool actor_closed = ((f0 >> static_cast<u32>(24 + actor)) & 1U) != 0U;
+            const bool actor_rii = ((f0 >> static_cast<u32>(actor)) & 1U) != 0U;
+            const int sw_actor_h = static_cast<int>(cm.seat_wind[actor]) & 3;
+            const int sw_tile = 27 + sw_actor_h;
+            const int next_ix = static_cast<int>(static_cast<i8>(rp & 0xFFU));
+            const int last_ix = static_cast<int>(static_cast<i8>((rp >> 8U) & 0xFFU));
+            const int rem_wall = (next_ix > last_ix) ? (next_ix - last_ix) : 0;
+            const float wall_w = fminf(1.25F, 0.35F + 0.015F * static_cast<float>(rem_wall));
+            const float actor_val_w =
+                (1.0F + 0.25F * fminf(4.0F, static_cast<float>(actor_dora_pre)) +
+                 (actor_closed ? 0.30F : 0.0F)) *
+                ((actor == oya) ? 1.35F : 1.0F) * wall_w;
+            const float actor_val_w_all = (sh0 >= 1) ? actor_val_w
+                                                     : ((1.0F + (actor_closed ? 0.30F : 0.0F)) *
+                                                        ((actor == oya) ? 1.35F : 1.0F) * wall_w);
+
+            const u32 hi_mw =
+                a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHiMasksAndYaku)];
+            auto seat_cw_mask = [&](int p_seat) -> u64 {
+                const u64 lo = static_cast<u64>(
+                    a.batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kCanWinLo0 + p_seat)]
+                );
+                const u64 hi = static_cast<u64>((hi_mw >> static_cast<u32>(p_seat * 2)) & 3U);
+                return lo | (hi << 32U);
+            };
+            const u64 actor_cw = seat_cw_mask(actor);
+            u64 opp_nonfur_cw = 0ULL;
+#pragma unroll
+            for (int q = 0; q < kPlayers; ++q) {
+                u64 q_nf = 0ULL;
+                if (q != actor) {
+                    const u64 qcw = seat_cw_mask(q);
+                    if (qcw != 0ULL) {
+                        const bool q_fur = (((f0 >> static_cast<u32>(16 + q)) & 1U) != 0U) ||
+                            (((f0 >> static_cast<u32>(20 + q)) & 1U) != 0U);
+                        if (!q_fur) {
+                            opp_nonfur_cw |= qcw;
+                            q_nf = qcw;
+                        }
+                    }
+                }
+                if (lane == 0) {
+                    sw.nonfur_cw[q] = q_nf;
+                }
+            }
+            __syncwarp();
+
+            // C1) Red-5 draw luck over exact 37-tile unseen pool U_k
+            float base_d_red5 = 0.0F;
+            if (use_red) {
+                const u32 unseen_red = 7U & ~seen_red_mask;
+                const bool obs_is_red = (last_draw >= kTileTypes);
+                const int r_unseen = (((unseen_red & 1U) != 0U && up_4 > 0) ? 1 : 0) +
+                    (((unseen_red & 2U) != 0U && up_13 > 0) ? 1 : 0) +
+                    (((unseen_red & 4U) != 0U && up_22 > 0) ? 1 : 0) + (obs_is_red ? 1 : 0);
+                if (r_unseen > 0 || obs_is_red) {
+                    base_d_red5 =
+                        (static_cast<float>(r_unseen) * inv_n - (obs_is_red ? 1.0F : 0.0F)) *
+                        actor_val_w_all;
+                }
+            }
+
+            // C2 + C3 + shanten-imp (for VgrpShift leverage delta): single warp sweep over 34 faces
+            float exp_imp = 0.0F;
+            float obs_imp = 0.0F;
+            float exp_dk = 0.0F;
+            float obs_dk = 0.0F;
+            float exp_uk = 0.0F;
+            float obs_uk = 0.0F;
+            float exp_ww = 0.0F;
+            float obs_ww = 0.0F;
+
+            int base_waits = 0;
+            if (sh0 == 0 && !actor_rii) {
+                u64 cw_scan = actor_cw;
+                while (cw_scan != 0ULL) {
+                    const int wf = fast::ctz64(cw_scan);
+                    cw_scan &= cw_scan - 1ULL;
+                    base_waits += static_cast<int>(sw.uface[wf]);
+                }
+            }
+
+            auto eval_face_extra = [&](int f_cur, int u_cnt) {
+                if (u_cnt <= 0 && f_cur != obs_f) {
+                    return;
+                }
+                const float pf = static_cast<float>(u_cnt) * inv_n;
+                const bool is_obs = (f_cur == obs_f);
+                const int pc = swar_face_cnt(ahm, ahp, ahs, ahz, f_cur);
+
+                bool improves = false;
+                if (sh0 >= 1 && pc < 4) {
+                    u32 tm = ahm;
+                    u32 tp = ahp;
+                    u32 ts = ahs;
+                    u32 tz = ahz;
+                    swar_add_face(tm, tp, ts, tz, f_cur, 1);
+                    if (shanten_swar_fast(a.tables, tm, tp, ts, tz) < sh0) {
+                        improves = true;
+                        float w_imp =
+                            1.0F + 0.45F * static_cast<float>(omote_dora_mult(cm, n_dora, f_cur));
+                        if (sh0 == 1) {
+                            const bool has_th = ((actor_meld_flags & 8U) != 0U) ||
+                                ((tz & 0x001FFFFFU) != 0U) || ((tm & 0x07000007U) != 0U) ||
+                                ((tp & 0x07000007U) != 0U) || ((ts & 0x07000007U) != 0U);
+                            if (!has_th) {
+                                w_imp += 0.25F;
+                            }
+                            const u32 sm = (actor_meld_flags & 7U) |
+                                (((tm & 0x07FFFFFFU) != 0U) ? 1U : 0U) |
+                                (((tp & 0x07FFFFFFU) != 0U) ? 2U : 0U) |
+                                (((ts & 0x07FFFFFFU) != 0U) ? 4U : 0U);
+                            if (__popc(sm) == 1) {
+                                w_imp +=
+                                    (((tz & 0x001FFFFFU) == 0U && (actor_meld_flags & 8U) == 0U)
+                                         ? 0.90F
+                                         : 0.55F);
+                            }
+                            const bool yk = ((actor_meld_flags & 16U) != 0U) ||
+                                (((tz >> 12U) & 7U) >= 3U) || (((tz >> 15U) & 7U) >= 3U) ||
+                                (((tz >> 18U) & 7U) >= 3U) ||
+                                (((tz >> static_cast<u32>(pw_h * 3)) & 7U) >= 3U) ||
+                                (((tz >> static_cast<u32>(sw_actor_h * 3)) & 7U) >= 3U);
+                            if (yk) {
+                                w_imp += 0.30F;
+                            }
+                            if (f_cur < 27) {
+                                const int rk_f = f_cur % 9;
+                                if (rk_f >= 2 && rk_f <= 6) {
+                                    w_imp += 0.10F;
+                                }
+                            }
+                        }
+                        if (u_cnt > 0) {
+                            exp_imp += pf * w_imp;
+                        }
+                        if (is_obs) {
+                            obs_imp += w_imp;
+                        }
+                    }
+                }
+
+                // C2) Shanten-neutral omote dora keep
+                const bool is_sh_neutral = (sh0 >= 1)
+                    ? (!improves)
+                    : (((actor_cw >> static_cast<u32>(f_cur)) & 1ULL) == 0ULL);
+                if (is_sh_neutral) {
+                    const int om = omote_dora_mult(cm, n_dora, f_cur);
+                    if (om > 0) {
+                        const float wf = static_cast<float>(om);
+                        if (u_cnt > 0) {
+                            exp_dk += pf * wf;
+                        }
+                        if (is_obs) {
+                            obs_dk += wf;
+                        }
+                    }
+                }
+
+                // C3) Shanten-neutral ukeire / shape connectivity upgrade (sh0 >= 1)
+                if (sh0 >= 1 && !improves && pc < 4) {
+                    float sc = 0.0F;
+                    if (f_cur < 27) {
+                        const int r = f_cur % 9;
+                        if (r >= 1 && swar_face_cnt(ahm, ahp, ahs, ahz, f_cur - 1) > 0) {
+                            const int ext = ((r >= 2) ? static_cast<int>(sw.uface[f_cur - 2]) : 0) +
+                                ((r <= 7) ? static_cast<int>(sw.uface[f_cur + 1]) : 0);
+                            sc += static_cast<float>(ext) * ((r >= 2 && r <= 7) ? 0.12F : 0.05F);
+                        }
+                        if (r <= 7 && swar_face_cnt(ahm, ahp, ahs, ahz, f_cur + 1) > 0) {
+                            const int ext = ((r >= 1) ? static_cast<int>(sw.uface[f_cur - 1]) : 0) +
+                                ((r <= 6) ? static_cast<int>(sw.uface[f_cur + 2]) : 0);
+                            sc += static_cast<float>(ext) * ((r >= 1 && r <= 6) ? 0.12F : 0.05F);
+                        }
+                        if (r >= 2 && swar_face_cnt(ahm, ahp, ahs, ahz, f_cur - 2) > 0 &&
+                            swar_face_cnt(ahm, ahp, ahs, ahz, f_cur - 1) == 0) {
+                            sc += static_cast<float>(sw.uface[f_cur - 1]) * 0.06F;
+                        }
+                        if (r <= 6 && swar_face_cnt(ahm, ahp, ahs, ahz, f_cur + 2) > 0 &&
+                            swar_face_cnt(ahm, ahp, ahs, ahz, f_cur + 1) == 0) {
+                            sc += static_cast<float>(sw.uface[f_cur + 1]) * 0.06F;
+                        }
+                        if (pc == 1 || pc == 2) {
+                            const int rem_c = u_cnt - 1;
+                            if (rem_c > 0) {
+                                sc += static_cast<float>(rem_c) * 0.08F;
+                            }
+                        }
+                        if (sc > 2.5F) {
+                            sc = 2.5F;
+                        }
+                    } else if (pc == 1 || pc == 2) {
+                        const int rem_c = u_cnt - 1;
+                        if (rem_c > 0) {
+                            const bool is_yk =
+                                (f_cur >= 31) || (f_cur == pw_tile) || (f_cur == sw_tile);
+                            sc = static_cast<float>(rem_c) * (is_yk ? 0.25F : 0.10F);
+                        }
+                    }
+                    if (sc > 0.0F) {
+                        if (u_cnt > 0) {
+                            exp_uk += pf * sc;
+                        }
+                        if (is_obs) {
+                            obs_uk += sc;
+                        }
+                    }
+                }
+
+                // C4) Tenpai wait-width upgrade on non-winning draw (sh0 == 0 && !actor_rii)
+                if (sh0 == 0 && !actor_rii && pc < 4 &&
+                    (((actor_cw >> static_cast<u32>(f_cur)) & 1ULL) == 0ULL)) {
+                    const int best_w = compute_tenpai_best_wait_width_gpu(
+                        a.tables,
+                        ahm,
+                        ahp,
+                        ahs,
+                        ahz,
+                        amc,
+                        sw.uface,
+                        f_cur
+                    );
+                    const int gain = best_w - base_waits;
+                    if (gain > 0) {
+                        const float phi = static_cast<float>(gain) * 0.25F;
+                        if (u_cnt > 0) {
+                            exp_ww += pf * phi;
+                        }
+                        if (is_obs) {
+                            obs_ww += phi;
+                        }
+                    }
+                }
+            };
+
+#pragma unroll 1
+            for (int pass = 0; pass < 2; ++pass) {
+                if (pass == 1 && lane >= 2) {
+                    break;
+                }
+                eval_face_extra((pass == 0) ? lane : (32 + lane), (pass == 0) ? u0 : u1);
+            }
+
+            const float base_d_imp =
+                (sh0 >= 1) ? (warp_sum_f32(exp_imp - obs_imp) * actor_val_w) : 0.0F;
+            const float base_d_dora_keep = warp_sum_f32(exp_dk - obs_dk) * actor_val_w_all;
+            const float base_d_ukeire =
+                (sh0 >= 1) ? (warp_sum_f32(exp_uk - obs_uk) * actor_val_w_all) : 0.0F;
+            const float base_d_wait_w =
+                (sh0 == 0 && !actor_rii) ? (warp_sum_f32(exp_ww - obs_ww) * actor_val_w_all) : 0.0F;
+
+            // C5) Defensive genbutsu & suji/dead-honor replenishment vs active Riichi opponents
+            float base_d_safe = 0.0F;
+            float base_d_suji = 0.0F;
+            if (!actor_rii) {
+                u32 rii_opp_bits = 0U;
+#pragma unroll
+                for (int o_i = 0; o_i < 3; ++o_i) {
+                    const int op = (actor + 1 + o_i) & 3;
+                    if (((f0 >> static_cast<u32>(op)) & 1U) != 0U) {
+                        rii_opp_bits |= 1U << static_cast<u32>(o_i);
+                    }
+                }
+                if (rii_opp_bits != 0U) {
+                    if (lane < kPlayers) {
+                        const int dc_p = static_cast<int>((dm >> static_cast<u32>(lane * 5)) & 31U);
+                        u64 odisc = 0ULL;
+                        int rslot = 999;
+                        for (int ri_i = 0; ri_i < dc_p && ri_i < kMaxRiverTiles; ++ri_i) {
+                            const u16 rv = a.batch.river[fast::aosoa_idx(g, 96, lane * 24 + ri_i)];
+                            const int rt = river_tile(rv);
+                            if (rt >= 0 && rt < kTileTypesWithRed) {
+                                odisc |= 1ULL << static_cast<u32>(to_tile_type(rt));
+                            }
+                            if (river_is_riichi(rv) && rslot == 999) {
+                                rslot = ri_i;
+                            }
+                        }
+                        sw.own_disc[lane] = odisc;
+                        sw.rii_slot[lane] = rslot;
+                    }
+                    __syncwarp();
+                    if (lane < 3) {
+                        const int op = (actor + 1 + lane) & 3;
+                        u64 gmask = sw.own_disc[op];
+                        if ((((f0 >> static_cast<u32>(op)) & 1U) != 0U) &&
+                            (sw.rii_slot[op] < 999)) {
+                            const int op_off = (op - oya + 4) & 3;
+                            for (int p_i = 0; p_i < kPlayers; ++p_i) {
+                                if (p_i == op) {
+                                    continue;
+                                }
+                                const int p_off = (p_i - oya + 4) & 3;
+                                const int start =
+                                    (p_off > op_off) ? sw.rii_slot[op] : (sw.rii_slot[op] + 1);
+                                const int dc_p =
+                                    static_cast<int>((dm >> static_cast<u32>(p_i * 5)) & 31U);
+                                for (int ri_i = start; ri_i < dc_p && ri_i < kMaxRiverTiles;
+                                     ++ri_i) {
+                                    const int rt = river_tile(
+                                        a.batch.river[fast::aosoa_idx(g, 96, p_i * 24 + ri_i)]
+                                    );
+                                    if (rt >= 0 && rt < kTileTypesWithRed) {
+                                        gmask |= 1ULL << static_cast<u32>(to_tile_type(rt));
+                                    }
+                                }
+                            }
+                        }
+                        sw.genb[lane] = gmask;
+                    }
+                    __syncwarp();
+
+                    u64 genb_all = (1ULL << 34U) - 1ULL;
+#pragma unroll
+                    for (int o_i = 0; o_i < 3; ++o_i) {
+                        if (((rii_opp_bits >> static_cast<u32>(o_i)) & 1U) != 0U) {
+                            genb_all &= sw.genb[o_i];
+                        }
+                    }
+                    int genb_hand_loc = (((genb_all >> static_cast<u32>(lane)) & 1ULL) != 0ULL)
+                        ? swar_face_cnt(ahm, ahp, ahs, ahz, lane)
+                        : 0;
+                    if (lane < 2) {
+                        const int f2 = 32 + lane;
+                        if (((genb_all >> static_cast<u32>(f2)) & 1ULL) != 0ULL) {
+                            genb_hand_loc += swar_face_cnt(ahm, ahp, ahs, ahz, f2);
+                        }
+                    }
+                    const int n_genb_in_hand = warp_sum_i32(genb_hand_loc);
+                    const float inv_safe_denom = 1.0F / (1.0F + static_cast<float>(n_genb_in_hand));
+
+                    float exp_sf = 0.0F;
+                    float obs_sf = 0.0F;
+                    float exp_sj = 0.0F;
+                    float obs_sj = 0.0F;
+                    auto eval_safe_face = [&](int f_s, int u_cnt) {
+                        if (u_cnt <= 0 && f_s != obs_f) {
+                            return;
+                        }
+                        const u64 fbit = 1ULL << static_cast<u32>(f_s);
+                        if ((genb_all & fbit) != 0ULL) {
+                            if (u_cnt > 0) {
+                                exp_sf += static_cast<float>(u_cnt) * inv_n;
+                            }
+                            if (f_s == obs_f) {
+                                obs_sf += 1.0F;
+                            }
+                        } else {
+                            bool semi_safe = false;
+                            if (f_s >= 27) {
+                                semi_safe = (u_cnt <= 1);
+                            } else {
+                                semi_safe = true;
+#pragma unroll
+                                for (int o_i = 0; o_i < 3; ++o_i) {
+                                    if (((rii_opp_bits >> static_cast<u32>(o_i)) & 1U) != 0U) {
+                                        if (((sw.genb[o_i] & fbit) == 0ULL) &&
+                                            !is_suji_to_mask_dev(sw.genb[o_i], f_s)) {
+                                            semi_safe = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if (semi_safe) {
+                                if (u_cnt > 0) {
+                                    exp_sj += static_cast<float>(u_cnt) * inv_n;
+                                }
+                                if (f_s == obs_f) {
+                                    obs_sj += 1.0F;
+                                }
+                            }
+                        }
+                    };
+#pragma unroll 1
+                    for (int pass = 0; pass < 2; ++pass) {
+                        if (pass == 1 && lane >= 2) {
+                            break;
+                        }
+                        eval_safe_face((pass == 0) ? lane : (32 + lane), (pass == 0) ? u0 : u1);
+                    }
+                    base_d_safe = warp_sum_f32(exp_sf - obs_sf) * inv_safe_denom;
+                    base_d_suji = warp_sum_f32(exp_sj - obs_sj) * inv_safe_denom;
+                }
+            }
+
+            // C6) Exact zero-mean H3GRP2 V_grp vs Plackett-Luce post-win baseline shift
+            if (a.d_vgrp_weights != nullptr) {
+                const u64 unseen_lo =
+                    static_cast<u64>(__ballot_sync(kFullMask, (u0 > 0) || (lane == obs_f)));
+                const u64 unseen_hi = static_cast<u64>(
+                    __ballot_sync(kFullMask, (lane < 2) && ((u1 > 0) || ((32 + lane) == obs_f))) &
+                    3U
+                );
+                const u64 unseen_or_obs = unseen_lo | (unseen_hi << 32U);
+                u64 win_cand_mask =
+                    (((sh0 == 0) ? actor_cw : 0ULL) | opp_nonfur_cw) & unseen_or_obs;
+#pragma unroll 1
+                while (win_cand_mask != 0ULL) {
+                    const int f_w = fast::ctz64(win_cand_mask);
+                    win_cand_mask &= win_cand_mask - 1ULL;
+                    const int u_w = static_cast<int>(sw.uface[f_w]);
+                    const float pf_w = static_cast<float>(u_w) * inv_n;
+                    const bool is_obs_w = (f_w == obs_f);
+                    const bool is_ts_w =
+                        (sh0 == 0) && (((actor_cw >> static_cast<u32>(f_w)) & 1ULL) != 0ULL);
+
+                    u32 ronners_mask = 0U;
+                    int first_ron_q = -1;
+                    if (!is_ts_w) {
+#pragma unroll
+                        for (int off_r = 1; off_r <= 3; ++off_r) {
+                            const int q_r = (actor + off_r) & 3;
+                            if (((sw.nonfur_cw[q_r] >> static_cast<u32>(f_w)) & 1ULL) != 0ULL) {
+                                ronners_mask |= 1U << static_cast<u32>(q_r);
+                                if (first_ron_q < 0) {
+                                    first_ron_q = q_r;
+                                }
+                            }
+                        }
+                    }
+
+                    const int n_iter = is_ts_w ? 1 : 3;
+#pragma unroll 1
+                    for (int it = 0; it < n_iter; ++it) {
+                        const int score_p = is_ts_w ? actor : ((actor + 1 + it) & 3);
+                        if (!is_ts_w &&
+                            (((ronners_mask >> static_cast<u32>(score_p)) & 1U) == 0U)) {
+                            continue;
+                        }
+                        int bp = 0;
+                        if (lane == 0) {
+                            const u32 shm = is_ts_w ? ahm
+                                                    : a.batch.hot[fast::aosoa_idx(
+                                                          g,
+                                                          fast::kHotWords,
+                                                          fast::kHandM0 + score_p
+                                                      )];
+                            const u32 shp = is_ts_w ? ahp
+                                                    : a.batch.hot[fast::aosoa_idx(
+                                                          g,
+                                                          fast::kHotWords,
+                                                          fast::kHandP0 + score_p
+                                                      )];
+                            const u32 shs = is_ts_w ? ahs
+                                                    : a.batch.hot[fast::aosoa_idx(
+                                                          g,
+                                                          fast::kHotWords,
+                                                          fast::kHandS0 + score_p
+                                                      )];
+                            const u32 shz = is_ts_w ? ahz
+                                                    : a.batch.hot[fast::aosoa_idx(
+                                                          g,
+                                                          fast::kHotWords,
+                                                          fast::kHandZ0 + score_p
+                                                      )];
+                            const bool sr = ((f0 >> static_cast<u32>(score_p)) & 1U) != 0U;
+                            const bool sdr = ((f0 >> static_cast<u32>(8 + score_p)) & 1U) != 0U;
+                            const bool sip = ((f0 >> static_cast<u32>(12 + score_p)) & 1U) != 0U;
+                            bp = exact_swar_yaku_bp_no_ura(
+                                a.batch,
+                                a.tables,
+                                cm,
+                                g,
+                                score_p,
+                                shm,
+                                shp,
+                                shs,
+                                shz,
+                                f_w,
+                                is_ts_w,
+                                n_dora,
+                                sr,
+                                sdr,
+                                sip,
+                                is_haitei
+                            );
+                        }
+                        bp = __shfl_sync(kFullMask, bp, 0);
+                        if (bp <= 0) {
+                            continue;
+                        }
+                        const Sc4 sc_w100 =
+                            apply_win_sc100(sc100, score_p, actor, oya, honba_i, kyotaku_i, bp);
+                        const Sc4 sc_wpts{
+                            sc_w100.v0 * 100,
+                            sc_w100.v1 * 100,
+                            sc_w100.v2 * 100,
+                            sc_w100.v3 * 100
+                        };
+                        const bool dlr_cont = (score_p == oya);
+                        const int nxt_hb = dlr_cont ? (honba_i + 1) : 0;
+                        float uv0 = 0.0F;
+                        float uv1 = 0.0F;
+                        float uv2 = 0.0F;
+                        float uv3 = 0.0F;
+                        eval_vgrp_state_warp(
+                            a.d_vgrp_weights,
+                            sc_wpts,
+                            iw4,
+                            oya,
+                            round_i,
+                            nxt_hb,
+                            0,
+                            true,
+                            dlr_cont,
+                            a.round_limit,
+                            a.target_score,
+                            a.sudden_death_rounds,
+                            a.flags,
+                            false,
+                            sw,
+                            lane,
+                            uv0,
+                            uv1,
+                            uv2,
+                            uv3
+                        );
+                        if (lane < kPlayers) {
+                            bool apply_s = false;
+                            if (is_ts_w) {
+                                apply_s = true;
+                            } else if (actor_rii) {
+                                apply_s = (lane == score_p) ||
+                                    ((score_p == first_ron_q) &&
+                                     ((lane == actor) ||
+                                      (((ronners_mask >> static_cast<u32>(lane)) & 1U) == 0U)));
+                            } else {
+                                apply_s = (lane == score_p) ||
+                                    ((score_p == first_ron_q) && (lane == actor));
+                            }
+                            if (apply_s) {
+                                const float uv_l = (lane == 0)
+                                    ? uv0
+                                    : ((lane == 1) ? uv1 : ((lane == 2) ? uv2 : uv3));
+                                const float upl_l = eval_score_util_u4_gpu(
+                                    sc_w100,
+                                    iw4,
+                                    round_i,
+                                    oya,
+                                    dlr_cont,
+                                    lane,
+                                    sw.u4[lane][0],
+                                    sw.u4[lane][1],
+                                    sw.u4[lane][2],
+                                    sw.u4[lane][3]
+                                );
+                                const float d_shift =
+                                    (uv_l - sw.base_vgrp[lane]) - (upl_l - sw.base_pl[lane]);
+                                if (u_w > 0) {
+                                    sw.vshift_exp[lane] += pf_w * d_shift;
+                                }
+                                if (is_obs_w) {
+                                    sw.vshift_obs[lane] += d_shift;
+                                }
+                            }
+                        }
+                        __syncwarp();
+                    }
+                }
+            }
+
+            if (lane < kPlayers) {
+                const float seat_sign = (lane == actor) ? 1.0F : (-1.0F / 3.0F);
+                const float lh = sw.lev_vgrp[lane] * seat_sign;
+                sw.out_ch[lane][kAivatV28Red5] += base_d_red5 * lh;
+                sw.out_ch[lane][kAivatV28SafeDraw] += base_d_safe * lh;
+                sw.out_ch[lane][kAivatV28SujiSafeDraw] += base_d_suji * lh;
+                sw.out_ch[lane][kAivatV28DoraKeep] += base_d_dora_keep * lh;
+                sw.out_ch[lane][kAivatV28UkeireImp] += base_d_ukeire * lh;
+                sw.out_ch[lane][kAivatV28WaitWidth] += base_d_wait_w * lh;
+                sw.out_ch[lane][kAivatV28VgrpShift] +=
+                    base_d_imp * seat_sign * (sw.lev_vgrp[lane] - sw.lev_pl[lane]) +
+                    (sw.vshift_exp[lane] - sw.vshift_obs[lane]);
+            }
+            __syncwarp();
+        }
+    }
+
+    // 3) Commit extra-8 outputs & update optional dedup keys.
+    const std::size_t g_u = static_cast<std::size_t>(g);
+    const std::size_t str_u = static_cast<std::size_t>(a.out_stride);
+    const std::size_t off_u = static_cast<std::size_t>(a.out_channel_offset);
+    if (a.num_seats == 1U) {
+        const int hero0 =
+            (a.d_hero_seats_opt != nullptr) ? static_cast<int>(a.d_hero_seats_opt[g] & 3U) : actor;
+        if (lane < kAivatV28ExtraChannels) {
+            const std::size_t idx = g_u * str_u + off_u + static_cast<std::size_t>(lane);
+            const float val = sw.out_ch[hero0][lane];
+            if (do_accum) {
+                a.d_out[idx] += val;
+            } else {
+                a.d_out[idx] = val;
+            }
+        }
+    } else {
+        const int s_w = lane >> 3;
+        const int c_w = lane & 7;
+        const std::size_t gs_u = g_u * 4U + static_cast<std::size_t>(s_w);
+        const std::size_t idx = gs_u * str_u + off_u + static_cast<std::size_t>(c_w);
+        const float val = sw.out_ch[s_w][c_w];
+        if (do_accum) {
+            a.d_out[idx] += val;
+        } else {
+            a.d_out[idx] = val;
+        }
+    }
+
+    if (lane == 0 && a.d_lane_keys_opt != nullptr) {
+        AivatV28LaneKey& k_out = a.d_lane_keys_opt[g];
+        if (new_kyoku) {
+            k_out.last_deal_key = deal_key;
+        }
+        if (is_new_draw) {
+            k_out.last_draw_key = draw_key;
+        }
+    }
+}
+
+struct AivatV28EvalVgrpArgs {
+    const float* MAHCU_RESTRICT d_vgrp_weights;
+    const AivatV28VgrpQuery* MAHCU_RESTRICT d_queries;
+    float* MAHCU_RESTRICT d_out_util4;
+    float u4_per_seat[4][4];
+    int count;
+    int round_limit;
+    int target_score;
+    int sudden_death_rounds;
+    u8 flags;
+};
+
+__global__ void __launch_bounds__(kBlockThreads, 2) aivat_v28_eval_vgrp_kernel(
+    AivatV28EvalVgrpArgs a
+) {
+    const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int idx = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp_in_blk;
+    if (idx >= a.count) {
+        return;
+    }
+
+    __shared__ AivatV28WarpSmem s_v28[kWarpsPerBlock];
+    AivatV28WarpSmem& sw = s_v28[warp_in_blk];
+    if (lane == 0) {
+#pragma unroll
+        for (int si = 0; si < kPlayers; ++si) {
+#pragma unroll
+            for (int ri = 0; ri < 4; ++ri) {
+                sw.u4[si][ri] = a.u4_per_seat[si][ri];
+            }
+        }
+    }
+    __syncwarp();
+
+    const AivatV28VgrpQuery& q = a.d_queries[idx];
+    const Sc4 sc_pts{q.scores4_pts[0], q.scores4_pts[1], q.scores4_pts[2], q.scores4_pts[3]};
+    const Sc4 iw_raw{
+        static_cast<int>(q.init_wind4[0]),
+        static_cast<int>(q.init_wind4[1]),
+        static_cast<int>(q.init_wind4[2]),
+        static_cast<int>(q.init_wind4[3])
+    };
+    const Sc4 iw = h3grp2_sanitize_iw_dev(iw_raw);
+
+    float u0 = 0.0F;
+    float u1 = 0.0F;
+    float u2 = 0.0F;
+    float u3 = 0.0F;
+    eval_vgrp_state_warp(
+        a.d_vgrp_weights,
+        sc_pts,
+        iw,
+        q.dealer & 3,
+        q.round,
+        q.honba,
+        q.kyotaku,
+        q.is_post_kyoku != 0U,
+        q.dealer_continues != 0U,
+        a.round_limit,
+        a.target_score,
+        a.sudden_death_rounds,
+        a.flags,
+        true,
+        sw,
+        lane,
+        u0,
+        u1,
+        u2,
+        u3
+    );
+    if (lane == 0) {
+        float* const dst = a.d_out_util4 + static_cast<std::size_t>(idx) * 4U;
+        dst[0] = u0;
+        dst[1] = u1;
+        dst[2] = u2;
+        dst[3] = u3;
+    }
+}
+
 }  // namespace
 
 void launch_aivat_reset(
@@ -2230,6 +4709,23 @@ void launch_aivat_observe_post_step(
         return;
     aivat_observe_post_step_kernel<<<blocks, kBlockThreads, 0U, stream>>>(
         {batch, tables, d_states}
+    );
+}
+
+void launch_aivat_observe_post_step_4seat(
+    fast::DeviceBatch batch,
+    Tables tables,
+    AivatLaneState* d_states_4b,
+    int stride,
+    cudaStream_t stream
+) {
+    const unsigned int blocks =
+        (static_cast<unsigned int>(batch.games) + static_cast<unsigned int>(kWarpsPerBlock) - 1U) /
+        static_cast<unsigned int>(kWarpsPerBlock);
+    if (blocks == 0U)
+        return;
+    aivat_observe_post_step_4seat_kernel<<<blocks, kBlockThreads, 0U, stream>>>(
+        {batch, tables, d_states_4b, stride}
     );
 }
 
@@ -2376,6 +4872,7 @@ void imag_deal_reshuffle_async(
             desc.draw_idx_m,
             desc.enable_ura_dora ? static_cast<u8>(1U) : static_cast<u8>(0U),
             desc.enable_special_abortive ? static_cast<u8>(1U) : static_cast<u8>(0U),
+            desc.antithetic ? static_cast<u8>(1U) : static_cast<u8>(0U),
         });
     check_aivat_launch("imag_deal_reshuffle_kernel");
     imag_batch.mark_fast_dirty();
@@ -2434,6 +4931,268 @@ void imag_deal_download_states(
     ck(cudaMemcpyAsync(out, guard.states, n_u * sizeof(State), cudaMemcpyDeviceToHost, stream),
        "cudaMemcpyAsync states");
     ck(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+}
+
+AivatV28DeviceWeights::~AivatV28DeviceWeights() {
+    reset();
+}
+
+AivatV28DeviceWeights::AivatV28DeviceWeights(AivatV28DeviceWeights&& other) noexcept
+    : d_weights(other.d_weights), generation(other.generation) {
+    other.d_weights = nullptr;
+    other.generation = 0U;
+}
+
+AivatV28DeviceWeights& AivatV28DeviceWeights::operator=(AivatV28DeviceWeights&& other) noexcept {
+    if (this != &other) {
+        reset();
+        d_weights = other.d_weights;
+        generation = other.generation;
+        other.d_weights = nullptr;
+        other.generation = 0U;
+    }
+    return *this;
+}
+
+void AivatV28DeviceWeights::reset() noexcept {
+    if (d_weights != nullptr) {
+        (void)cudaFree(d_weights);
+        d_weights = nullptr;
+    }
+}
+
+void AivatV28DeviceWeights::load_flat_weights(
+    const float* weights,
+    std::size_t n_floats,
+    void* cuda_stream
+) {
+    if (weights == nullptr || n_floats != kH3Grp2PayloadFloats) {
+        throw std::invalid_argument("AivatV28DeviceWeights: expected 22936 floats");
+    }
+    for (std::size_t i = 0U; i < n_floats; ++i) {
+        if (!std::isfinite(weights[i])) {
+            throw std::invalid_argument("AivatV28DeviceWeights: non-finite weight");
+        }
+    }
+
+    constexpr std::size_t kOffW1 = 0U;
+    constexpr std::size_t kOffB1 = 3200U;
+    constexpr std::size_t kOffW2 = 3328U;
+    constexpr std::size_t kOffB2 = 19712U;
+    constexpr std::size_t kOffW3 = 19840U;
+    constexpr std::size_t kOffB3 = 22912U;
+
+    std::vector<float> packed(kH3Grp2DevTotalFloats, 0.0F);
+    for (std::size_t j = 0U; j < 128U; ++j) {
+        for (std::size_t i = 0U; i < 25U; ++i) {
+            packed[kH3Grp2DevW1Off + i * 128U + j] = weights[kOffW1 + j * 25U + i];
+        }
+    }
+    std::memcpy(packed.data() + kH3Grp2DevB1Off, weights + kOffB1, 128U * sizeof(float));
+    for (std::size_t j = 0U; j < 128U; ++j) {
+        for (std::size_t i = 0U; i < 128U; ++i) {
+            packed[kH3Grp2DevW2Off + i * 128U + j] = weights[kOffW2 + j * 128U + i];
+        }
+    }
+    std::memcpy(packed.data() + kH3Grp2DevB2Off, weights + kOffB2, 128U * sizeof(float));
+    for (std::size_t j = 0U; j < 24U; ++j) {
+        for (std::size_t i = 0U; i < 128U; ++i) {
+            packed[kH3Grp2DevW3Off + i * 32U + j] = weights[kOffW3 + j * 128U + i];
+        }
+    }
+    std::memcpy(packed.data() + kH3Grp2DevB3Off, weights + kOffB3, 24U * sizeof(float));
+
+    const std::size_t dev_bytes = kH3Grp2DevTotalFloats * sizeof(float);
+    if (d_weights == nullptr) {
+        const cudaError_t err = cudaMalloc(&d_weights, dev_bytes);
+        if (err != cudaSuccess) {
+            d_weights = nullptr;
+            throw std::runtime_error(
+                std::string("AivatV28DeviceWeights cudaMalloc: ") + cudaGetErrorString(err)
+            );
+        }
+    }
+    if (cuda_stream != nullptr) {
+        auto stream = static_cast<cudaStream_t>(cuda_stream);
+        const cudaError_t cp_err =
+            cudaMemcpyAsync(d_weights, packed.data(), dev_bytes, cudaMemcpyHostToDevice, stream);
+        if (cp_err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("AivatV28DeviceWeights cudaMemcpyAsync: ") + cudaGetErrorString(cp_err)
+            );
+        }
+        const cudaError_t sy_err = cudaStreamSynchronize(stream);
+        if (sy_err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("AivatV28DeviceWeights cudaStreamSynchronize: ") +
+                cudaGetErrorString(sy_err)
+            );
+        }
+    } else {
+        const cudaError_t cp_err =
+            cudaMemcpy(d_weights, packed.data(), dev_bytes, cudaMemcpyHostToDevice);
+        if (cp_err != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("AivatV28DeviceWeights cudaMemcpy: ") + cudaGetErrorString(cp_err)
+            );
+        }
+    }
+    ++generation;
+}
+
+void AivatV28DeviceWeights::load_bytes(
+    const std::uint8_t* data,
+    std::size_t n_bytes,
+    void* cuda_stream
+) {
+    if (data == nullptr || n_bytes != kH3Grp2TotalBytes ||
+        std::memcmp(data, kH3Grp2Magic, 8U) != 0) {
+        throw std::runtime_error(
+            "AivatV28DeviceWeights: invalid size or magic (expected 91772B H3GRP2)"
+        );
+    }
+    std::uint32_t hdr[5] = {};
+    std::memcpy(hdr, data + 8U, 20U);
+    if (std::memcmp(hdr, kH3Grp2Header, 20U) != 0) {
+        throw std::runtime_error("AivatV28DeviceWeights: unsupported header version/dimensions");
+    }
+    std::vector<float> flat(kH3Grp2PayloadFloats, 0.0F);
+    std::memcpy(flat.data(), data + kH3Grp2HeaderBytes, kH3Grp2PayloadFloats * sizeof(float));
+    load_flat_weights(flat.data(), flat.size(), cuda_stream);
+}
+
+void AivatV28DeviceWeights::load_file(const std::string& path, void* cuda_stream) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        throw std::runtime_error("AivatV28DeviceWeights: cannot open " + path);
+    }
+    const auto pos = ifs.tellg();
+    if (pos < 0) {
+        throw std::runtime_error("AivatV28DeviceWeights: cannot stat " + path);
+    }
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(pos));
+    ifs.seekg(0);
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()))) {
+        throw std::runtime_error("AivatV28DeviceWeights: cannot read " + path);
+    }
+    load_bytes(buf.data(), buf.size(), cuda_stream);
+}
+
+void aivat_v28_sync_reset_lanes_async(
+    const CudaBatch& batch,
+    AivatV28LaneKey* d_lane_keys,
+    const std::uint8_t* d_mask_b_opt,
+    void* cuda_stream
+) {
+    if (d_lane_keys == nullptr) {
+        return;
+    }
+    fast::DeviceBatch fb{};
+    Tables tables{};
+    batch.get_fast_device_handles(&fb, &tables);
+    const unsigned int blocks = (static_cast<unsigned int>(fb.games) + 255U) / 256U;
+    if (blocks == 0U) {
+        return;
+    }
+    auto stream = static_cast<cudaStream_t>(cuda_stream);
+    aivat_detail::aivat_v28_sync_reset_lanes_kernel<<<blocks, 256U, 0U, stream>>>(
+        {fb, d_lane_keys, d_mask_b_opt}
+    );
+    check_aivat_launch("aivat_v28_sync_reset_lanes_kernel");
+}
+
+void aivat_v28_accumulate_extra8_async(
+    const CudaBatch& batch,
+    const AivatV28AccumExtra8Desc& desc,
+    void* cuda_stream
+) {
+    if (!desc.config.enable_v28 || desc.d_out == nullptr) {
+        return;
+    }
+    if (desc.num_seats != 1 && desc.num_seats != kPlayers) {
+        throw std::invalid_argument("aivat_v28_accumulate_extra8_async: num_seats must be 1 or 4");
+    }
+    if (desc.out_channel_offset < 0 ||
+        desc.out_stride < desc.out_channel_offset + kAivatV28ExtraChannels) {
+        throw std::invalid_argument(
+            "aivat_v28_accumulate_extra8_async: invalid out_stride / out_channel_offset"
+        );
+    }
+    fast::DeviceBatch fb{};
+    Tables tables{};
+    batch.get_fast_device_handles(&fb, &tables);
+    const unsigned int blocks = (static_cast<unsigned int>(fb.games) +
+                                 static_cast<unsigned int>(aivat_detail::kWarpsPerBlock) - 1U) /
+        static_cast<unsigned int>(aivat_detail::kWarpsPerBlock);
+    if (blocks == 0U) {
+        return;
+    }
+    aivat_detail::AivatV28Extra8KernelArgs kargs{};
+    kargs.batch = fb;
+    kargs.tables = tables;
+    kargs.d_vgrp_weights =
+        (desc.config.vgrp_weights != nullptr) ? desc.config.vgrp_weights->device_ptr() : nullptr;
+    kargs.d_out = desc.d_out;
+    kargs.d_lane_keys_opt = desc.d_lane_keys_opt;
+    kargs.d_hero_seats_opt = desc.d_hero_seats_opt;
+    kargs.d_valid_b_opt = desc.d_valid_b_opt;
+    std::memcpy(kargs.u4_per_seat, desc.config.u4_per_seat, sizeof(kargs.u4_per_seat));
+    kargs.out_stride = desc.out_stride;
+    kargs.out_channel_offset = desc.out_channel_offset;
+    kargs.round_limit = (desc.config.round_limit >= 0) ? desc.config.round_limit : 0;
+    kargs.target_score = desc.config.target_score;
+    kargs.sudden_death_rounds =
+        (desc.config.sudden_death_rounds >= 0) ? desc.config.sudden_death_rounds : 0;
+    kargs.num_seats = static_cast<u8>(desc.num_seats);
+    kargs.flags = static_cast<u8>(
+        (desc.config.use_red_fives ? aivat_detail::kV28FlagUseRed : 0U) |
+        (desc.config.west_round_enabled ? aivat_detail::kV28FlagWestRound : 0U) |
+        (desc.config.agariyame_enabled ? aivat_detail::kV28FlagAgariyame : 0U) |
+        (desc.config.tobi_enabled ? aivat_detail::kV28FlagTobi : 0U) |
+        (desc.accumulate ? aivat_detail::kV28FlagAccumulate : 0U)
+    );
+    auto stream = static_cast<cudaStream_t>(cuda_stream);
+    aivat_detail::
+        aivat_v28_accumulate_extra8_kernel<<<blocks, aivat_detail::kBlockThreads, 0U, stream>>>(
+            kargs
+        );
+    check_aivat_launch("aivat_v28_accumulate_extra8_kernel");
+}
+
+void aivat_v28_eval_vgrp_batch_async(
+    const AivatV28Config& config,
+    const AivatV28VgrpQuery* d_queries,
+    int count,
+    float* d_out_util4,
+    void* cuda_stream
+) {
+    if (count <= 0 || d_queries == nullptr || d_out_util4 == nullptr) {
+        return;
+    }
+    const unsigned int blocks = (static_cast<unsigned int>(count) +
+                                 static_cast<unsigned int>(aivat_detail::kWarpsPerBlock) - 1U) /
+        static_cast<unsigned int>(aivat_detail::kWarpsPerBlock);
+    aivat_detail::AivatV28EvalVgrpArgs kargs{};
+    kargs.d_vgrp_weights =
+        (config.vgrp_weights != nullptr) ? config.vgrp_weights->device_ptr() : nullptr;
+    kargs.d_queries = d_queries;
+    kargs.d_out_util4 = d_out_util4;
+    std::memcpy(kargs.u4_per_seat, config.u4_per_seat, sizeof(kargs.u4_per_seat));
+    kargs.count = count;
+    kargs.round_limit = (config.round_limit >= 0) ? config.round_limit : 0;
+    kargs.target_score = config.target_score;
+    kargs.sudden_death_rounds = (config.sudden_death_rounds >= 0) ? config.sudden_death_rounds : 0;
+    kargs.flags = static_cast<u8>(
+        (config.use_red_fives ? aivat_detail::kV28FlagUseRed : 0U) |
+        (config.west_round_enabled ? aivat_detail::kV28FlagWestRound : 0U) |
+        (config.agariyame_enabled ? aivat_detail::kV28FlagAgariyame : 0U) |
+        (config.tobi_enabled ? aivat_detail::kV28FlagTobi : 0U)
+    );
+    auto stream = static_cast<cudaStream_t>(cuda_stream);
+    aivat_detail::aivat_v28_eval_vgrp_kernel<<<blocks, aivat_detail::kBlockThreads, 0U, stream>>>(
+        kargs
+    );
+    check_aivat_launch("aivat_v28_eval_vgrp_kernel");
 }
 
 }  // namespace mahcu

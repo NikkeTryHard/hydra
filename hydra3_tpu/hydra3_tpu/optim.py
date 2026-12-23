@@ -54,6 +54,7 @@ class OptState(NamedTuple):
     adam_m: ParamsDict  # FP32 first moment buffers for Region-B (or full-AdamW) keys
     adam_v: ParamsDict  # FP32 second moment buffers for Region-B (or full-AdamW) keys
     hyperball_r: ParamsDict | None = None  # Per-Region-A-key snapshotted Soft-Hyperball slice radii
+    gpa_z: ParamsDict | None = None  # Smooth GPA Actor primal-dual z buffer (None when OFF)
 
 
 class OptMetrics(NamedTuple):
@@ -65,9 +66,14 @@ class OptMetrics(NamedTuple):
     nonfinite: jax.Array  # bool scalar
 
 
+def is_simbav2_row_unit(key: str) -> bool:
+    """Return True for SimBaV2 unit-sphere row-normalized weights (strictly exempt from WD & L2-Init)."""
+    return key in ("critic.w_sb1", "critic.w_sb2")
+
+
 def param_allows_wd(key: str) -> bool:
-    """Return False for RMSNorm gammas, biases, AttnRes queries, loop embeddings, scalar gates, and CUDA-exempt embeddings."""
-    if key.startswith(("attnres.q.", "rec.loop_emb.")):
+    """Return False for RMSNorm gammas, biases, AttnRes queries, recurrent params, scalar gates, and CUDA-exempt embeddings."""
+    if key.startswith(("attnres.q.", "rec.")):
         return False
     if key in (
         "critic.pma_seeds",
@@ -113,6 +119,41 @@ def region_a_slice_counts(cfg: V72ModelConfig, *, opt_mode: str = "muon") -> dic
     return out
 
 
+def _is_smooth_gpa_active(cfg: V72ModelConfig, rl_cfg: V72RlConfig | None) -> bool:
+    """Return True iff Smooth GPA is active (Actor-only, both mu_x and mu_y strictly > 0)."""
+    if cfg.is_priv_qcritic or rl_cfg is None:
+        return False
+    mu_x = float(getattr(rl_cfg, "actor_gpa_mu_x", 0.0))
+    mu_y = float(getattr(rl_cfg, "actor_gpa_mu_y", 0.0))
+    return (mu_x > 0.0) and (mu_y > 0.0)
+
+
+def resolve_core_muon_lr_mult(
+    cfg: V72ModelConfig,
+    core_muon_lr_mult: float = 0.0,
+) -> float:
+    """Resolve tied-core LR multiplier (`0.0` => auto `1/sqrt(rec_loops)` when looped, else `1.0`)."""
+    val = float(core_muon_lr_mult)
+    if (not math.isfinite(val)) or val < 0.0:
+        raise ValueError(f"core_muon_lr_mult must be finite and >= 0.0, got {core_muon_lr_mult!r}")
+    if cfg.rec_core_len <= 0 or cfg.rec_loops <= 1:
+        return 1.0
+    if val > 0.0:
+        return val
+    return 1.0 / math.sqrt(float(cfg.rec_loops))
+
+
+def _is_tied_core_layer_key(key: str, cfg: V72ModelConfig) -> bool:
+    """Return True iff `key` belongs to a tied-core physical layer `layers.{pl}.*`."""
+    if cfg.rec_core_len <= 0 or cfg.rec_loops <= 1 or not key.startswith("layers."):
+        return False
+    parts = key.split(".", 2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        return False
+    pl = int(parts[1])
+    return cfg.rec_core_start <= pl < (cfg.rec_core_start + cfg.rec_core_len)
+
+
 def init_opt_state(
     params: ParamsDict,
     cfg: V72ModelConfig,
@@ -121,7 +162,25 @@ def init_opt_state(
     enable_hyperball: bool = False,
     opt_mode: str = "muon",
     pion_warmup_adam: bool = False,
+    enable_smooth_gpa: bool = False,
+    rl_cfg: V72RlConfig | None = None,
+    core_muon_lr_mult: float = 0.0,
 ) -> OptState:
+    resolve_core_muon_lr_mult(cfg, core_muon_lr_mult)
+    use_gpa = (
+        _is_smooth_gpa_active(cfg, rl_cfg)
+        if rl_cfg is not None
+        else bool(enable_smooth_gpa and (not cfg.is_priv_qcritic))
+    )
+    if use_gpa and (enable_hyperball or (rl_cfg is not None and bool(rl_cfg.enable_hyperball))):
+        raise ValueError("Smooth GPA incompatible with Soft-Hyperball")
+    if use_gpa and rl_cfg is not None:
+        mu_x = float(getattr(rl_cfg, "actor_gpa_mu_x", 0.0))
+        mu_y = float(getattr(rl_cfg, "actor_gpa_mu_y", 0.0))
+        if not (0.0 < mu_x < 1.0 and 0.0 < mu_y <= 1.0):
+            raise ValueError(
+                f"Smooth GPA requires mu_x in (0, 1) and mu_y in (0, 1], got mu_x={mu_x}, mu_y={mu_y}"
+            )
     slices = muon_slice_map(cfg) if use_muon else {}
     muon_m = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items() if k in slices}
     all_adam = (not use_muon) or bool(pion_warmup_adam)
@@ -141,12 +200,18 @@ def init_opt_state(
         hyperball_r = {
             k: jnp.zeros((n_sl,), dtype=jnp.float32) for k, n_sl in sl_counts.items() if k in params
         }
+    gpa_z: ParamsDict | None = (
+        {k: jnp.array(v, dtype=jnp.float32, copy=True) for k, v in params.items()}
+        if use_gpa
+        else None
+    )
     return OptState(
         step=jnp.int32(0),
         muon_m=muon_m,
         adam_m=adam_m,
         adam_v=adam_v,
         hyperball_r=hyperball_r,
+        gpa_z=gpa_z,
     )
 
 
@@ -699,6 +764,75 @@ def _pion_s1_spectral_guard_batch(
     return jax.vmap(_one_mat)(W_batch)
 
 
+def _apply_nap_w_out_cap(
+    w: jax.Array,
+    cap: float,
+) -> jax.Array:
+    """Apply 1-sided L2 ball cap to actor scorer.w_out."""
+    r_cap = jnp.float32(cap)
+    wf = w.astype(jnp.float32)
+    w_norm = jnp.sqrt(jnp.sum(wf * wf) + jnp.float32(1.0e-12))
+    return jnp.where(w_norm > r_cap, wf * (r_cap / w_norm), wf).astype(w.dtype)
+
+
+def _apply_nap_gamma_decay(
+    g_cur: jax.Array,
+    g_dec: float,
+    g_thr: float,
+) -> jax.Array:
+    """Apply soft RMSNorm gamma decay toward 1.0 past RMS drift threshold."""
+    a_f = jnp.float32(g_dec)
+    one_m_a = jnp.float32(1.0 - g_dec)
+    thr_f = jnp.float32(g_thr)
+    gf = g_cur.astype(jnp.float32)
+    drift = jnp.sqrt(jnp.mean((gf - jnp.float32(1.0)) ** 2))
+    return jnp.where(drift > thr_f, one_m_a * gf + a_f, gf).astype(g_cur.dtype)
+
+
+def recover_gpa_primal_x(
+    params_y: ParamsDict,
+    gpa_z: ParamsDict | None,
+    mu_y: float,
+    cfg: V72ModelConfig,
+    rl_cfg: V72RlConfig,
+) -> ParamsDict:
+    """Recover Smooth GPA primal iterate `x = (y - (1 - mu_y) * z) / mu_y` with manifold re-projection.
+
+    Because `(1 - 1 / mu_y) < 0` extrapolates outside the convex hull of `(y, z)`, re-applies
+    SimBaV2 unit-sphere row projection, `nap_w_out_cap`, and `project_s3_equiv_params` for safe
+    checkpoint persistence and evaluation.
+    """
+    if gpa_z is None:
+        return {k: jnp.array(v, copy=True) for k, v in params_y.items()}
+    my = float(mu_y)
+    if not (0.0 < my <= 1.0):
+        raise ValueError(f"recover_gpa_primal_x requires mu_y in (0, 1], got {mu_y!r}")
+    inv_my = jnp.float32(1.0 / my)
+    z_coeff = jnp.float32(1.0 - 1.0 / my)
+    x_out: ParamsDict = {}
+    for k, y_v in params_y.items():
+        if k.startswith("_") or (k not in gpa_z):
+            x_out[k] = y_v
+            continue
+        yf = y_v.astype(jnp.float32)
+        zf = gpa_z[k].astype(jnp.float32)
+        x_out[k] = (inv_my * yf + z_coeff * zf).astype(y_v.dtype)
+
+    for sb_key in ("critic.w_sb1", "critic.w_sb2"):
+        if sb_key in x_out:
+            x_out[sb_key] = _simbav2_row_l2_proj(
+                x_out[sb_key].astype(jnp.float32), eps=cfg.rms_eps
+            ).astype(x_out[sb_key].dtype)
+
+    w_cap_base = float(getattr(rl_cfg, "nap_w_out_cap", 0.0))
+    if (w_cap_base > 0.0) and (not cfg.is_priv_qcritic) and ("scorer.w_out" in x_out):
+        x_out["scorer.w_out"] = _apply_nap_w_out_cap(x_out["scorer.w_out"], w_cap_base)
+
+    if cfg.enable_s3_equiv:
+        x_out = project_s3_equiv_params(x_out)
+    return x_out
+
+
 def optimizer_step(
     params: ParamsDict,
     grads: ParamsDict,
@@ -715,8 +849,20 @@ def optimizer_step(
     region_a_lr_mult: jax.Array | float | None = None,
     reset_muon_m: jax.Array | bool | None = None,
     v73_new_layer_lr_mult: jax.Array | float | None = None,
+    l2_init_params: ParamsDict | None = None,
+    l2_init_wd: float = 0.0,
+    core_muon_lr_mult: float | None = None,
 ) -> tuple[ParamsDict, OptState, OptMetrics]:
-    """Execute one complete Hydra3 v7.2.1/v7.3 optimizer step (Global Clip -> Pion/MuonV72/AdamW -> SimBaV2 L2)."""
+    """Execute one complete Hydra3 v7.2.1/v7.3 optimizer step (Global Clip -> Pion/MuonV72/AdamW -> GPA -> SimBaV2 L2)."""
+    use_gpa = _is_smooth_gpa_active(cfg, rl_cfg)
+    if use_gpa and (rl_cfg.enable_hyperball or bool(hb_active_override)):
+        raise ValueError("Smooth GPA incompatible with Soft-Hyperball")
+    gpa_mu_x = float(getattr(rl_cfg, "actor_gpa_mu_x", 0.0))
+    gpa_mu_y = float(getattr(rl_cfg, "actor_gpa_mu_y", 0.0))
+    if use_gpa and not (0.0 < gpa_mu_x < 1.0 and 0.0 < gpa_mu_y <= 1.0):
+        raise ValueError(
+            f"Smooth GPA requires mu_x in (0, 1) and mu_y in (0, 1], got mu_x={gpa_mu_x}, mu_y={gpa_mu_y}"
+        )
     if (
         rl_cfg.enable_hyperball or bool(hb_active_override)
     ) and cfg.wire_version >= WIRE_VERSION_V73:
@@ -836,15 +982,37 @@ def optimizer_step(
         abs(float(eff_v73_mult) - 1.0) > 1.0e-7
     )
 
+    raw_core_mult = (
+        float(core_muon_lr_mult)
+        if core_muon_lr_mult is not None
+        else float(getattr(rl_cfg, "core_muon_lr_mult", 0.0))
+    )
+    eff_core_mult = resolve_core_muon_lr_mult(cfg, raw_core_mult)
+    core_mult_active = abs(eff_core_mult - 1.0) > 1.0e-7
+
     rb_lr_mults: dict[str, float | jax.Array] = {}
     if abs(dw_lr_mult - 1.0) > 1.0e-7:
         rb_lr_mults["event_gru.dw1_w"] = dw_lr_mult
         rb_lr_mults["event_gru.dw2_w"] = dw_lr_mult
+    draw_cv37_lr_mult = float(getattr(rl_cfg, "draw_cv37_lr_mult", 1.0))
+    if abs(draw_cv37_lr_mult - 1.0) > 1.0e-7:
+        for k_dcv in params:
+            if k_dcv.startswith("draw_cv37."):
+                rb_lr_mults[k_dcv] = draw_cv37_lr_mult
+    if core_mult_active:
+        for pl in range(cfg.rec_core_start, cfg.rec_core_start + cfg.rec_core_len):
+            k_bg = f"layers.{pl}.b_graph"
+            if k_bg in params:
+                rb_lr_mults[k_bg] = eff_core_mult
     if v73_mult_active:
         for k_v73 in _V73_REGION_B_KEYS:
             if k_v73 in params:
                 rb_lr_mults[k_v73] = eff_v73_mult
     all_adam_lr_mults: dict[str, float | jax.Array] | None = dict(rb_lr_mults)
+    if core_mult_active:
+        for k_ra in slices_map:
+            if _is_tied_core_layer_key(k_ra, cfg) and (k_ra in params):
+                all_adam_lr_mults[k_ra] = eff_core_mult
     if v73_mult_active and ("scorer.w_hero_seat" in params):
         all_adam_lr_mults["scorer.w_hero_seat"] = eff_v73_mult
     if not all_adam_lr_mults:
@@ -856,10 +1024,29 @@ def optimizer_step(
         False if in_pion_warmup else bool(getattr(rl_cfg, "cautious_adam_mask", False))
     )
     use_cautious_wd = False if in_pion_warmup else bool(getattr(rl_cfg, "cautious_wd", False))
+    l2_wd_f = float(l2_init_wd)
+    use_l2_init = (l2_init_params is not None) and (l2_wd_f > 0.0)
+    l2_wd_j = jnp.float32(l2_wd_f) if use_l2_init else None
+
+    # Smooth GPA (arXiv:2512.17131 Eq. 12): inner step + WD + L2-Init + s1_guard act strictly on z.
+    gpa_z_in: ParamsDict | None = None
+    if use_gpa:
+        if opt_state.gpa_z is not None:
+            gpa_z_in = {
+                k: (
+                    opt_state.gpa_z[k].astype(jnp.float32)
+                    if k in opt_state.gpa_z
+                    else params[k].astype(jnp.float32)
+                )
+                for k in params
+            }
+        else:
+            gpa_z_in = {k: params[k].astype(jnp.float32) for k in params}
+    base_params: ParamsDict = gpa_z_in if (use_gpa and gpa_z_in is not None) else params
 
     if use_adamw_phase:
         # Full-network Clean AdamW across BOTH Region A and Region B (zero norm/bias WD, NaN-safe)
-        all_keys = list(params.keys())
+        all_keys = list(base_params.keys())
         missing_adam = [
             k for k in all_keys if (k not in opt_state.adam_m) or (k not in opt_state.adam_v)
         ]
@@ -870,7 +1057,7 @@ def optimizer_step(
                 f"(missing {len(missing_adam)} keys in adam_m/adam_v, e.g. {missing_adam[:3]})"
             )
         all_p, all_m, all_v = _cautious_adamw_update(
-            params,
+            base_params,
             clipped_grads,
             opt_state.adam_m,
             opt_state.adam_v,
@@ -888,18 +1075,44 @@ def optimizer_step(
             key_lr_mults=all_adam_lr_mults,
         )
         new_params.update(all_p)
+        if use_l2_init and (l2_init_params is not None) and (l2_wd_j is not None):
+            for k in all_keys:
+                if (
+                    param_allows_wd(k)
+                    and (not is_simbav2_row_unit(k))
+                    and (not k.startswith("draw_cv37."))
+                    and (k in l2_init_params)
+                ):
+                    m_k_aw: float | jax.Array = (
+                        all_adam_lr_mults.get(k, 1.0) if all_adam_lr_mults is not None else 1.0
+                    )
+                    if isinstance(m_k_aw, jax.Array):
+                        lr_k_aw = lr * m_k_aw.astype(jnp.float32)
+                    elif abs(float(m_k_aw) - 1.0) > 1.0e-7:
+                        lr_k_aw = lr * jnp.float32(m_k_aw)
+                    else:
+                        lr_k_aw = lr
+                    w_old_f = base_params[k].astype(jnp.float32)
+                    w_init_f = l2_init_params[k].astype(jnp.float32)
+                    w_dec = new_params[k].astype(jnp.float32) - (lr_k_aw * l2_wd_j) * (
+                        w_old_f - w_init_f
+                    )
+                    new_params[k] = jnp.where(
+                        has_nf, base_params[k], w_dec.astype(base_params[k].dtype)
+                    )
         new_adam_m.update(all_m)
         new_adam_v.update(all_v)
         for k, m_old in opt_state.muon_m.items():
             new_muon_m[k] = m_old
 
-        for sb_key in ("critic.w_sb1", "critic.w_sb2"):
-            if sb_key in new_params:
-                new_params[sb_key] = jnp.where(
-                    has_nf,
-                    params[sb_key],
-                    _simbav2_row_l2_proj(new_params[sb_key], eps=cfg.rms_eps),
-                )
+        if not use_gpa:
+            for sb_key in ("critic.w_sb1", "critic.w_sb2"):
+                if sb_key in new_params:
+                    new_params[sb_key] = jnp.where(
+                        has_nf,
+                        base_params[sb_key],
+                        _simbav2_row_l2_proj(new_params[sb_key], eps=cfg.rms_eps),
+                    )
     else:
         # 2. Region A — Stacked vmapped Pion High-Pass NS (Per-Head Pion(2,3) + Whole-Matrix Pion(3,2))
         #    or Polar Express-5 MuonV72 (+ optional Soft-Hyperball with snapshotted R_l).
@@ -918,8 +1131,8 @@ def optimizer_step(
         # Group key: (m, n, ns_mode, kp, ks, col_sliced, is_simbav2)
         groups: dict[tuple[int, int, str, int, int, bool, bool], list[tuple[str, int]]] = {}
         for k, n_sl in slices_map.items():
-            rows, cols = params[k].shape
-            is_sb = k in ("critic.w_sb1", "critic.w_sb2")
+            rows, cols = base_params[k].shape
+            is_sb = is_simbav2_row_unit(k)
             if is_pion and k.endswith(".w_qgkv"):
                 # Per-head row-sliced [4*H, 64, W] -> Pion(2, 3) (arXiv:2605.19282)
                 g_key = (d_head, cols, "pion", 2, 3, False, False)
@@ -941,17 +1154,17 @@ def optimizer_step(
         for (m, n, ns_m, kp, ks, col_sl, is_sb), entries in groups.items():
             w_list, g_list, m_list, r_list, lm_list = [], [], [], [], []
             counts: list[tuple[str, int, tuple[int, int]]] = []
-            has_hero_in_group = v73_mult_active and any(
-                k == "scorer.w_hero_seat" for k, _ in entries
-            )
+            has_lr_mult_in_group = (
+                v73_mult_active and any(k == "scorer.w_hero_seat" for k, _ in entries)
+            ) or (core_mult_active and any(_is_tied_core_layer_key(k, cfg) for k, _ in entries))
             for k, n_sl in entries:
-                orig_shape = params[k].shape
+                orig_shape = base_params[k].shape
                 if col_sl:
-                    w_list.append(jnp.transpose(params[k].reshape(m, n_sl, n), (1, 0, 2)))
+                    w_list.append(jnp.transpose(base_params[k].reshape(m, n_sl, n), (1, 0, 2)))
                     g_list.append(jnp.transpose(clipped_grads[k].reshape(m, n_sl, n), (1, 0, 2)))
                     m_list.append(jnp.transpose(opt_state.muon_m[k].reshape(m, n_sl, n), (1, 0, 2)))
                 else:
-                    w_list.append(params[k].reshape(n_sl, m, n))
+                    w_list.append(base_params[k].reshape(n_sl, m, n))
                     g_list.append(clipped_grads[k].reshape(n_sl, m, n))
                     m_list.append(opt_state.muon_m[k].reshape(n_sl, m, n))
                 if hb_active:
@@ -963,11 +1176,13 @@ def optimizer_step(
                         r_list.append(opt_state.hyperball_r[k].astype(jnp.float32))
                     else:
                         r_list.append(jnp.zeros((n_sl,), dtype=jnp.float32))
-                if has_hero_in_group:
-                    if k == "scorer.w_hero_seat":
+                if has_lr_mult_in_group:
+                    if v73_mult_active and k == "scorer.w_hero_seat":
                         lm_list.append(
                             jnp.full((n_sl,), jnp.asarray(eff_v73_mult, dtype=jnp.float32))
                         )
+                    elif core_mult_active and _is_tied_core_layer_key(k, cfg):
+                        lm_list.append(jnp.full((n_sl,), jnp.float32(eff_core_mult)))
                     else:
                         lm_list.append(jnp.ones((n_sl,), dtype=jnp.float32))
                 counts.append((k, n_sl, orig_shape))
@@ -977,7 +1192,7 @@ def optimizer_step(
             if eff_reset_muon_m is not None:
                 M_b = jnp.where(eff_reset_muon_m, jnp.float32(0.0), M_b)
             R_b = jnp.concatenate(r_list, axis=0) if hb_active else None
-            LM_b = jnp.concatenate(lm_list, axis=0) if has_hero_in_group else None
+            LM_b = jnp.concatenate(lm_list, axis=0) if has_lr_mult_in_group else None
             W_out, M_out, R_out = _muon_step_slices_batch(
                 W_b,
                 G_b,
@@ -1014,6 +1229,25 @@ def optimizer_step(
         if hb_r_out is not None:
             new_hyperball_r = hb_r_out
 
+        # 2a. Decoupled L2-Init regularization on Region A (exempts SimBaV2 w_sb1/2 & non-WD keys)
+        if use_l2_init and (l2_init_params is not None) and (l2_wd_j is not None):
+            for k in slices_map:
+                if param_allows_wd(k) and (not is_simbav2_row_unit(k)) and (k in l2_init_params):
+                    if v73_mult_active and k == "scorer.w_hero_seat":
+                        lr_k_ra = lr_muon * jnp.asarray(eff_v73_mult, dtype=jnp.float32)
+                    elif core_mult_active and _is_tied_core_layer_key(k, cfg):
+                        lr_k_ra = lr_muon * jnp.float32(eff_core_mult)
+                    else:
+                        lr_k_ra = lr_muon
+                    w_old_f = base_params[k].astype(jnp.float32)
+                    w_init_f = l2_init_params[k].astype(jnp.float32)
+                    w_dec = new_params[k].astype(jnp.float32) - (lr_k_ra * l2_wd_j) * (
+                        w_old_f - w_init_f
+                    )
+                    new_params[k] = jnp.where(
+                        has_nf, base_params[k], w_dec.astype(base_params[k].dtype)
+                    )
+
         # 2b. Mild stateless s_1 spectral guard on Region-A w_o and w_down matrices (0.0 => exact no-op)
         s1_beta = float(getattr(rl_cfg, "pion_s1_guard_beta", 0.0))
         if (s1_beta > 0.0) and (not hb_active):
@@ -1025,21 +1259,22 @@ def optimizer_step(
                 w_stack = jnp.stack([new_params[k] for k in s1_keys], axis=0)
                 w_guarded = _pion_s1_spectral_guard_batch(w_stack, lr_eff=lr_muon, beta=s1_beta)
                 for idx_k, k in enumerate(s1_keys):
-                    new_params[k] = jnp.where(has_nf, params[k], w_guarded[idx_k])
+                    new_params[k] = jnp.where(has_nf, base_params[k], w_guarded[idx_k])
 
         # 3. SimBaV2 per-row unit-sphere L2 projection on critic.w_sb1 and critic.w_sb2
-        for sb_key in ("critic.w_sb1", "critic.w_sb2"):
-            if sb_key in new_params:
-                new_params[sb_key] = jnp.where(
-                    has_nf,
-                    params[sb_key],
-                    _simbav2_row_l2_proj(new_params[sb_key], eps=cfg.rms_eps),
-                )
+        if not use_gpa:
+            for sb_key in ("critic.w_sb1", "critic.w_sb2"):
+                if sb_key in new_params:
+                    new_params[sb_key] = jnp.where(
+                        has_nf,
+                        base_params[sb_key],
+                        _simbav2_row_l2_proj(new_params[sb_key], eps=cfg.rms_eps),
+                    )
 
         # 4. Region B — Hybrid native (>=4096) + 2D-packed (<4096) Clean AdamW (NaN-safe, zero norm/bias WD)
-        region_b_keys = [k for k in params if k not in slices_map]
+        region_b_keys = [k for k in base_params if k not in slices_map]
         rb_p, rb_m, rb_v = _cautious_adamw_update(
-            params,
+            base_params,
             clipped_grads,
             opt_state.adam_m,
             opt_state.adam_v,
@@ -1057,6 +1292,31 @@ def optimizer_step(
             key_lr_mults=dw_lr_mults,
         )
         new_params.update(rb_p)
+        if use_l2_init and (l2_init_params is not None) and (l2_wd_j is not None):
+            for k in region_b_keys:
+                if (
+                    param_allows_wd(k)
+                    and (not is_simbav2_row_unit(k))
+                    and (not k.startswith("draw_cv37."))
+                    and (k in l2_init_params)
+                ):
+                    m_k_rb: float | jax.Array = (
+                        dw_lr_mults.get(k, 1.0) if dw_lr_mults is not None else 1.0
+                    )
+                    if isinstance(m_k_rb, jax.Array):
+                        lr_k_rb = lr * m_k_rb.astype(jnp.float32)
+                    elif abs(float(m_k_rb) - 1.0) > 1.0e-7:
+                        lr_k_rb = lr * jnp.float32(m_k_rb)
+                    else:
+                        lr_k_rb = lr
+                    w_old_f = base_params[k].astype(jnp.float32)
+                    w_init_f = l2_init_params[k].astype(jnp.float32)
+                    w_dec = new_params[k].astype(jnp.float32) - (lr_k_rb * l2_wd_j) * (
+                        w_old_f - w_init_f
+                    )
+                    new_params[k] = jnp.where(
+                        has_nf, base_params[k], w_dec.astype(base_params[k].dtype)
+                    )
         new_adam_m.update(rb_m)
         new_adam_v.update(rb_v)
         # Preserve any Region-A adam_m/adam_v buffers (from pion_start_gen warmup) for PyTree invariance.
@@ -1065,28 +1325,83 @@ def optimizer_step(
                 new_adam_m[k] = opt_state.adam_m[k]
                 new_adam_v[k] = opt_state.adam_v[k]
 
+    # 4b. Smooth GPA Eq. 12 1-extra-buffer displacement update (strictly freezes both y, z on has_nf)
+    new_gpa_z: ParamsDict | None = None
+    if use_gpa and gpa_z_in is not None:
+        mu_x_f = jnp.float32(gpa_mu_x)
+        one_m_mux = jnp.float32(1.0 - gpa_mu_x)
+        step_coeff = jnp.float32(1.0 - gpa_mu_x * gpa_mu_y)
+        new_gpa_z = {}
+        new_y: ParamsDict = {}
+        for k in params:
+            z_old_f = gpa_z_in[k].astype(jnp.float32)
+            y_old_f = params[k].astype(jnp.float32)
+            z_cand_f = new_params[k].astype(jnp.float32)
+            delta_z = jnp.where(has_nf, jnp.float32(0.0), z_cand_f - z_old_f)
+            z_next_f = jnp.where(has_nf, z_old_f, z_old_f + delta_z)
+            y_next_f = jnp.where(
+                has_nf,
+                y_old_f,
+                mu_x_f * y_old_f + one_m_mux * z_old_f + step_coeff * delta_z,
+            )
+            new_gpa_z[k] = z_next_f
+            new_y[k] = y_next_f.astype(params[k].dtype)
+        new_params = new_y
+        # Re-project SimBaV2 unit-sphere rows on BOTH z_new and y_new after linear blending
+        for sb_key in ("critic.w_sb1", "critic.w_sb2"):
+            if sb_key in new_params:
+                new_gpa_z[sb_key] = jnp.where(
+                    has_nf,
+                    gpa_z_in[sb_key],
+                    _simbav2_row_l2_proj(new_gpa_z[sb_key], eps=cfg.rms_eps),
+                )
+                new_params[sb_key] = jnp.where(
+                    has_nf,
+                    params[sb_key],
+                    _simbav2_row_l2_proj(
+                        new_params[sb_key].astype(jnp.float32), eps=cfg.rms_eps
+                    ).astype(params[sb_key].dtype),
+                )
+
     # 5. SwiGLU-safe NaP (Normalize-and-Project): actor scorer.w_out L2 cap + soft RMSNorm gamma decay
     w_cap_base = float(getattr(rl_cfg, "nap_w_out_cap", 0.0))
     if (w_cap_base > 0.0) and (not cfg.is_priv_qcritic) and ("scorer.w_out" in new_params):
-        r_cap = jnp.float32(w_cap_base * math.sqrt(float(cfg.width) / 384.0))
-        w_new = new_params["scorer.w_out"]
-        w_norm = jnp.sqrt(jnp.sum(w_new * w_new) + jnp.float32(1.0e-12))
-        w_capped = jnp.where(w_norm > r_cap, w_new * (r_cap / w_norm), w_new)
-        new_params["scorer.w_out"] = jnp.where(has_nf, params["scorer.w_out"], w_capped)
+        new_params["scorer.w_out"] = jnp.where(
+            has_nf,
+            params["scorer.w_out"],
+            _apply_nap_w_out_cap(new_params["scorer.w_out"], w_cap_base),
+        )
+        if new_gpa_z is not None and gpa_z_in is not None and ("scorer.w_out" in new_gpa_z):
+            new_gpa_z["scorer.w_out"] = jnp.where(
+                has_nf,
+                gpa_z_in["scorer.w_out"],
+                _apply_nap_w_out_cap(new_gpa_z["scorer.w_out"], w_cap_base),
+            )
 
     g_dec = float(getattr(rl_cfg, "nap_gamma_decay", 0.0))
     g_thr = float(getattr(rl_cfg, "nap_gamma_drift_thr", 0.03))
     if g_dec > 0.0:
-        a_f = jnp.float32(g_dec)
-        one_m_a = jnp.float32(1.0 - g_dec)
-        thr_f = jnp.float32(g_thr)
         for k in list(new_params.keys()):
             leaf = k.rsplit(".", 1)[-1]
             if leaf == "gamma" or leaf.startswith("gamma_"):
-                g_cur = new_params[k]
-                drift = jnp.sqrt(jnp.mean((g_cur - jnp.float32(1.0)) ** 2))
-                g_soft = jnp.where(drift > thr_f, one_m_a * g_cur + a_f, g_cur)
-                new_params[k] = jnp.where(has_nf, params[k], g_soft)
+                new_params[k] = jnp.where(
+                    has_nf,
+                    params[k],
+                    _apply_nap_gamma_decay(new_params[k], g_dec, g_thr),
+                )
+                if new_gpa_z is not None and gpa_z_in is not None and (k in new_gpa_z):
+                    new_gpa_z[k] = jnp.where(
+                        has_nf,
+                        gpa_z_in[k],
+                        _apply_nap_gamma_decay(new_gpa_z[k], g_dec, g_thr),
+                    )
+
+    if cfg.enable_s3_equiv:
+        proj_p = project_s3_equiv_params(new_params)
+        new_params = {k: jnp.where(has_nf, params[k], proj_p[k]) for k in new_params}
+        if new_gpa_z is not None and gpa_z_in is not None:
+            proj_z = project_s3_equiv_params(new_gpa_z)
+            new_gpa_z = {k: jnp.where(has_nf, gpa_z_in[k], proj_z[k]) for k in new_gpa_z}
 
     new_opt = OptState(
         step=step_new,
@@ -1094,6 +1409,7 @@ def optimizer_step(
         adam_m=new_adam_m,
         adam_v=new_adam_v,
         hyperball_r=new_hyperball_r,
+        gpa_z=new_gpa_z,
     )
     metrics = OptMetrics(
         grad_norm_total=gn_total,
@@ -1101,8 +1417,6 @@ def optimizer_step(
         grad_norm_region_b=jnp.sqrt(jnp.maximum(sum_sq_b, 0.0)),
         nonfinite=has_nf,
     )
-    if cfg.enable_s3_equiv:
-        new_params = project_s3_equiv_params(new_params)
     return new_params, new_opt, metrics
 
 
@@ -1221,8 +1535,19 @@ def scheduled_kl_unif(
     return kl_end + (kl_start - kl_end) * cos_e
 
 
-def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool | int]:
-    """Exact 1-indexed stage-relative generation schedule (P2-08 WSD + Commit-E critic warmup + anneals)."""
+def generation_schedule(
+    gen: int,
+    rl_cfg: V72RlConfig,
+    *,
+    gpa_flat_lr: bool = True,
+) -> dict[str, float | bool | int]:
+    """Exact 1-indexed stage-relative generation schedule (P2-08 WSD + Commit-E critic warmup + anneals).
+
+    When Smooth GPA (`actor_gpa_mu_x > 0` and `actor_gpa_mu_y > 0`) is active on the actor and
+    `gpa_flat_lr=True`, the actor holds flat peak LR after linear warmup (Schedule-Free GPA avoids
+    compounding WSD/cosine/power-law cooldown on top of primal averaging), while the critic keeps
+    its normal schedule. Pass `gpa_flat_lr=False` to explicitly opt into compounding actor LR decay.
+    """
     stage_start = int(getattr(rl_cfg, "stage_start_gen", 0))
     stage_target = int(getattr(rl_cfg, "stage_target_gens", 0))
     eff_gen = max(1, int(gen) - stage_start) if stage_start > 0 else int(gen)
@@ -1235,9 +1560,14 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
     g_rl = max(1, eff_total - g_cw)
     sched_mode = rl_cfg.schedule_mode
 
+    actor_gpa_active = bool(
+        float(getattr(rl_cfg, "actor_gpa_mu_x", 0.0)) > 0.0
+        and float(getattr(rl_cfg, "actor_gpa_mu_y", 0.0)) > 0.0
+    )
+    eff_actor_min_ratio = 1.0 if (actor_gpa_active and gpa_flat_lr) else rl_cfg.lr_min_ratio
     actor_lr = scheduled_lr(
         rl_cfg.actor_lr,
-        rl_cfg.lr_min_ratio,
+        eff_actor_min_ratio,
         rl_gen,
         rl_cfg.lr_warmup_gens,
         g_rl,
@@ -1386,6 +1716,17 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
 
     eff_privq_ema = min(rl_cfg.privq_ema_beta, 0.90) if critic_only else rl_cfg.privq_ema_beta
     v73_lr_mult_cur = v73_new_layer_lr_mult_for_gen(eff_gen, rl_cfg)
+    ema_b_start = float(getattr(rl_cfg, "ema_beta_start", -1.0))
+    ema_b_end = float(rl_cfg.ema_beta)
+    ema_b_ramp = int(getattr(rl_cfg, "ema_beta_ramp_gens", 640))
+    if ema_b_start >= 0.0:
+        if ema_b_ramp <= 1:
+            actor_ema_beta = ema_b_end
+        else:
+            frac_eb = min(1.0, float(max(0, rl_gen - 1)) / float(ema_b_ramp - 1))
+            actor_ema_beta = ema_b_start + frac_eb * (ema_b_end - ema_b_start)
+    else:
+        actor_ema_beta = ema_b_end
     return {
         "critic_only": critic_only,
         "rl_gen": rl_gen,
@@ -1403,6 +1744,7 @@ def generation_schedule(gen: int, rl_cfg: V72RlConfig) -> dict[str, float | bool
         "hb_active": hb_active,
         "alpha_q": alpha_q,
         "eff_privq_ema": eff_privq_ema,
+        "actor_ema_beta": actor_ema_beta,
         "clip_lo": eff_clip_lo,
         "clip_hi": eff_clip_hi,
         "v73_new_layer_lr_mult": v73_lr_mult_cur,

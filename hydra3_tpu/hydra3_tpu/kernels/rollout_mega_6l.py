@@ -1,16 +1,19 @@
-"""Kernel 3B (Wave-10 SOL): Dual-512 Base-Pointer-Disjoint VPU||MXU Ping-Pong 3x2L Rollout Kernels.
+"""Kernel 3B (Wave-10+ SOL): Generalized Dual-512 Base-Pointer-Disjoint Ping-Pong Nx2L Rollout Kernels.
 
-Upgrades the 6-layer `rollout_mega_6l` to a 3x2L Block-AttnRes-aligned Dual-512 (`m_tile = 1024 =
-512A + 512B`) ping-pong architecture (`hydra_rollout_s0_2l` L0..L1, `hydra_rollout_s1_2l` L2..L3,
-`hydra_rollout_s2_2l` L4..L5 + sub_fin + final_norm):
+Upgrades the vertical `rollout_mega_6l` to a generalized Nx2L Block-AttnRes-aligned Dual-512
+(`m_tile = 1024 = 512A + 512B`) ping-pong architecture across ANY even `eff_depth >= 4`
+(`hydra_rollout_s{s}_2l`, including looped transformers, untied per-execution norms, in-kernel
+`loop_emb` fusion, Pinned-Prelude `LoopRes(ns <= 4)`, `K_test > K_train` test-time scaling, and
+optional zero-copy `tap_stages` for Path-B early-exit / `K_test` diagnostics):
 - Tier-1 Regression Fix #1: restores FP32 `xin_t_buf [W, 512]` per cohort (hoisting `gh` and `qh`
   4x across SBs while eliminating two-pass BF16 source reloads & VALU recomputation).
 - Tier-2 Dual-512 Ping-Pong (`m_tile = 1024 = 512A + 512B`): allocates strictly base-pointer-disjoint
-  VMEM scratch & stage-boundary refs `(r0_a/b, r4_a/b, r8_a/b)` for Cohort A and Cohort B, and
-  interleaves `MXU(A) || VPU(B)` <-> `MXU(B) || VPU(A)` across every dense GEMM, 3-head-pair
-  attention block, Block-AttnRes RMSNorm, and SwiGLU sublayer (`<= 35 MiB` explicit VMEM per stage).
-- Block-AttnRes-aligned 3x2L boundaries: every stage uses `[8, W]` `qar_mat` (2x fewer logit-cache
-  FLOPs), emits only the exact block checkpoints (`(r0, r4)` from S0, `(r8,)` from S1, `enc` from S2),
+  VMEM scratch & stage-boundary refs `(r*_a/b)` for Cohort A and Cohort B, and interleaves
+  `MXU(A) || VPU(B)` <-> `MXU(B) || VPU(A)` across every dense GEMM, head-pair attention block,
+  Block-AttnRes RMSNorm (with optional FP32-fused `loop_emb`), and SwiGLU sublayer.
+- Block-AttnRes-aligned Nx2L boundaries: every stage uses its own `[8, W]` `qar_mat` block
+  (2x fewer logit-cache FLOPs, fixing `eff_d = 4` boundary alignment), emits only the exact block
+  checkpoints (`r0, r4` from S0, `r_{4(s+1)}` from intermediate stages, `enc` from last stage),
   and keeps each kernel at 4 cohort-layers for fast compile and tight LLO scheduling.
 - Zero-padded tail invariance: inputs with `n_sb >= 8` are zero-padded to a multiple of 8 and sliced
   back to `n_sb`, while tiny `n_sb < 8` tests fall back cleanly to single-cohort `m_tile = 512/256`.
@@ -32,8 +35,11 @@ from jax import lax
 from ..config import (
     GRAPH_EDGE_TYPES_DIRECTED,
     V72ModelConfig,
+    attnres_source_slots,
+    attnres_stage_base_slots,
     build_edge_type_39x39,
     build_edge_type_39x39_directed,
+    supports_vertical_vmem_backbone,
 )
 from . import make_tpu_compiler_params, pl, pltpu
 from .attn_s39_packed import (
@@ -41,6 +47,7 @@ from .attn_s39_packed import (
     _build_packed_128_tables,
     unpack_games_3_3d,
 )
+from .backbone_vert_train import _final_ar_rmsnorm_wm_cohorts
 from .rollout_mini_noar import (
     StackedMiniNoArRolloutWeights,
     make_rollout_mini_noar_op,
@@ -89,20 +96,33 @@ def _sum8_32(v32: jax.Array) -> jax.Array:
 
 
 class StackedRolloutWeights(NamedTuple):
-    """Pre-stacked 6-layer BF16 weights + broadcast gammas/qar for zero-transpose Pure-NT rollout."""
+    """Pre-stacked Nx2L BF16 weights + broadcast gammas/qar for zero-transpose Pure-NT rollout."""
 
-    w_qgkv_all: jax.Array  # [6, 4W, W] bf16 (un-transposed for Pure-NT wqgkv @ ln_t!)
-    w_o_all: jax.Array  # [6, W, W] bf16
-    w_gu_all: jax.Array  # [6, 2F, W] bf16 (un-transposed for Pure-NT wgu @ ln_t!)
-    w_dn_all: jax.Array  # [6, W, F] bf16
-    g_pa_t_all: jax.Array  # [6, W, 128] bf16
-    g_q_t_all: jax.Array  # [6, W, 128] bf16
-    g_k_t_all: jax.Array  # [6, W, 128] bf16
-    g_pf_t_all: jax.Array  # [6, W, 128] bf16
-    q_ar_t_all: jax.Array  # [13, W, 128] bf16 (for fused VPU rstd+dot on cur!)
-    q_ar_16: jax.Array  # [16, W] bf16 (rows 0..12 = attnres.q.0..12, rows 13..15 = 0)
+    w_qgkv_all: jax.Array  # [eff_d, 4W, W] bf16 (un-transposed for Pure-NT wqgkv @ ln_t!)
+    w_o_all: jax.Array  # [eff_d, W, W] bf16
+    w_gu_all: jax.Array  # [eff_d, 2F, W] bf16 (un-transposed for Pure-NT wgu @ ln_t!)
+    w_dn_all: jax.Array  # [eff_d, W, F] bf16
+    g_pa_t_all: jax.Array  # [eff_d, W, 128] bf16
+    g_q_t_all: jax.Array  # [eff_d, W, 128] bf16
+    g_k_t_all: jax.Array  # [eff_d, W, 128] bf16
+    g_pf_t_all: jax.Array  # [eff_d, W, 128] bf16
+    q_ar_t_all: jax.Array  # [2*eff_d+1, W, 128] bf16 (for fused VPU rstd+dot on cur!)
+    q_ar_16: jax.Array  # [n_stages*8, W] bf16 (per-stage [8, W]: rows 0..3 / 0..4, zero-padded)
     g_fin_t: jax.Array  # [W, 128] bf16
-    b_h_T_all: jax.Array  # [6, H, 128_key, 128_query] f32
+    b_h_T_all: jax.Array  # [eff_d, H, 128_key, 128_query] f32
+    loop_emb_t_all: jax.Array | None = None  # [eff_d, W, 128] bf16 (None when rec_loops <= 1)
+
+
+def _build_per_stage_qar_mat_bf16(q_all: jax.Array, n_stages: int) -> jax.Array:
+    """Pack `q_all [4*n_stages+1, W]` bf16 into per-stage `[n_stages*8, W]` bf16."""
+    z = jnp.bfloat16(0.0)
+    blocks = []
+    for s in range(n_stages):
+        cnt = 5 if s == n_stages - 1 else 4
+        blocks.append(
+            jnp.pad(q_all[4 * s : 4 * s + cnt], ((0, 8 - cnt), (0, 0)), constant_values=z)
+        )
+    return jnp.concatenate(blocks, axis=0)
 
 
 def pack_rollout_weights(
@@ -113,28 +133,36 @@ def pack_rollout_weights(
     *,
     edge_type_39: np.ndarray | None = None,
 ) -> StackedRolloutWeights | StackedMiniNoArRolloutWeights:
-    """Stack all 6 layers' weights once outside rollout/sweep/eval loops (zero weight transposes!)."""
+    """Stack all `eff_depth` execution layers' weights once outside rollout/sweep/eval loops."""
     if not cfg.enable_attn_res:
         return pack_mini_rollout_weights(
             params, cfg, e128_oh_bf16, mask_128_f32, edge_type_39=edge_type_39
         )
     W = cfg.width
     H = cfg.heads
+    eff_d = cfg.eff_depth
+    assert eff_d >= 4 and eff_d % 2 == 0, f"Expected even eff_depth >= 4, got eff_d={eff_d}"
     assert H % 2 == 0, f"Expected even heads H for dual-head pairing, got H={H}"
     assert W == H * 64, f"Expected head_dim == 64 (W == H * 64), got W={W}, H={H}"
+    n_stages = eff_d // 2
+    n_qar = 2 * eff_d + 1
+    phys_layers = [cfg.phys_layer_for_exec(el) for el in range(eff_d)]
 
     def _st128(arrs):
         return jnp.stack(
             [jnp.broadcast_to(a.astype(jnp.bfloat16)[:, None], (W, 128)) for a in arrs], axis=0
         )
 
-    q_13 = jnp.stack([params[f"attnres.q.{s}"].astype(jnp.bfloat16) for s in range(13)], axis=0)
-    q_ar_t_all = jnp.broadcast_to(q_13[:, :, None], (13, W, 128))
-    q_ar_16 = jnp.pad(q_13, ((0, 3), (0, 0)), constant_values=jnp.bfloat16(0.0))
+    q_all = jnp.stack(
+        [params[cfg.attnres_q_key_for_exec(s, params)].astype(jnp.bfloat16) for s in range(n_qar)],
+        axis=0,
+    )
+    q_ar_t_all = jnp.broadcast_to(q_all[:, :, None], (n_qar, W, 128))
+    q_ar_16 = _build_per_stage_qar_mat_bf16(q_all, n_stages)
 
     # Match backbone_vert_train.py exactly: expand b_graph in FP32 so ep0_init_kl -> ~0.
     bg_all = jnp.stack(
-        [params[f"layers.{l}.b_graph"].astype(jnp.float32) for l in range(6)], axis=0
+        [params[f"layers.{pl}.b_graph"].astype(jnp.float32) for pl in phys_layers], axis=0
     )
     n_edges = int(bg_all.shape[-1])
     if (
@@ -147,39 +175,57 @@ def pack_rollout_weights(
         mask_128_f32 = jnp.asarray(mask_np, dtype=jnp.float32)
     b_128 = (
         lax.dot_general(
-            bg_all.reshape(6 * H, n_edges),
+            bg_all.reshape(eff_d * H, n_edges),
             e128_oh_bf16.astype(jnp.float32),
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
-        ).reshape(6, H, 128, 128)
+        ).reshape(eff_d, H, 128, 128)
         * jnp.float32(_LOG2E)
         + mask_128_f32[None, None, :, :]
     )
-    b_h_T_all = jnp.swapaxes(b_128, 2, 3)  # [6, H, 128_key, 128_query]
+    b_h_T_all = jnp.swapaxes(b_128, 2, 3)  # [eff_d, H, 128_key, 128_query]
+
+    loop_emb_t_all: jax.Array | None = None
+    if cfg.rec_core_len > 0 and cfg.rec_loops > 1:
+        le_rows = []
+        for el in range(eff_d):
+            k_le = cfg.loop_emb_key_for_exec(el, params)
+            if k_le is not None:
+                le_rows.append(
+                    jnp.broadcast_to(params[k_le].astype(jnp.bfloat16)[:, None], (W, 128))
+                )
+            else:
+                le_rows.append(jnp.zeros((W, 128), dtype=jnp.bfloat16))
+        loop_emb_t_all = jnp.stack(le_rows, axis=0)
 
     return StackedRolloutWeights(
         w_qgkv_all=jnp.stack(
-            [params[f"layers.{l}.w_qgkv"].astype(jnp.bfloat16) for l in range(6)], axis=0
+            [params[f"layers.{pl}.w_qgkv"].astype(jnp.bfloat16) for pl in phys_layers], axis=0
         ),
         w_o_all=jnp.stack(
-            [params[f"layers.{l}.w_o"].astype(jnp.bfloat16) for l in range(6)], axis=0
+            [params[f"layers.{pl}.w_o"].astype(jnp.bfloat16) for pl in phys_layers], axis=0
         ),
         w_gu_all=jnp.stack(
-            [params[f"layers.{l}.w_gate_up"].astype(jnp.bfloat16) for l in range(6)], axis=0
+            [params[f"layers.{pl}.w_gate_up"].astype(jnp.bfloat16) for pl in phys_layers], axis=0
         ),
         w_dn_all=jnp.stack(
-            [params[f"layers.{l}.w_down"].astype(jnp.bfloat16) for l in range(6)], axis=0
+            [params[f"layers.{pl}.w_down"].astype(jnp.bfloat16) for pl in phys_layers], axis=0
         ),
-        g_pa_t_all=_st128([params[f"layers.{l}.gamma_pre_attn"] for l in range(6)]),
-        g_q_t_all=_st128([params[f"layers.{l}.gamma_q"] for l in range(6)]),
-        g_k_t_all=_st128([params[f"layers.{l}.gamma_k"] for l in range(6)]),
-        g_pf_t_all=_st128([params[f"layers.{l}.gamma_pre_ffn"] for l in range(6)]),
+        g_pa_t_all=_st128(
+            [params[cfg.norm_key_for_exec(el, "gamma_pre_attn")] for el in range(eff_d)]
+        ),
+        g_q_t_all=_st128([params[cfg.norm_key_for_exec(el, "gamma_q")] for el in range(eff_d)]),
+        g_k_t_all=_st128([params[cfg.norm_key_for_exec(el, "gamma_k")] for el in range(eff_d)]),
+        g_pf_t_all=_st128(
+            [params[cfg.norm_key_for_exec(el, "gamma_pre_ffn")] for el in range(eff_d)]
+        ),
         q_ar_t_all=q_ar_t_all,
         q_ar_16=q_ar_16,
         g_fin_t=jnp.broadcast_to(
             params["final_norm.gamma"].astype(jnp.bfloat16)[:, None], (W, 128)
         ),
         b_h_T_all=b_h_T_all,
+        loop_emb_t_all=loop_emb_t_all,
     )
 
 
@@ -306,12 +352,13 @@ def _ar_rmsnorm_fwd_cohort(
     eps: float,
     transpose_out: bool = False,
     row_off: int = 0,
+    loop_emb_t_ref=None,
 ) -> None:
     """Zero-XLU FP32-`xin_t` Block-AttnRes + RMSNorm with 4x hoisted `qh` & `gh` (bit-exact vs BVT!)."""
     M = len(src_refs)
     inv_w = 1.0 / float(W)
 
-    if M == 1:
+    if M == 1 and loop_emb_t_ref is None:
         cid0 = cache_ids[0]
         if cid0 is not None and rstd_cache is not None:
             rpa_list = [
@@ -340,51 +387,71 @@ def _ar_rmsnorm_fwd_cohort(
                 )
         return
 
-    # Pass 0: hoist `qh` across all `sb_c` SBs for any uncached `cur` source (4x fewer qar VLDs!)
-    uncached_logits: dict[int, list[jax.Array]] = {}
-    for k in range(M):
-        if cache_ids[k] is None:
-            sq_acc8 = [jnp.zeros((8, 128), dtype=jnp.float32) for _ in range(sb_c)]
-            dot_acc8 = [jnp.zeros((8, 128), dtype=jnp.float32) for _ in range(sb_c)]
-            for c0 in range(0, W, 32):
-                qh = qar_t_r[sub_idx, c0 : c0 + 32, :].astype(jnp.float32)
-                for sb in range(sb_c):
-                    s0 = sb * 128
-                    xh = src_refs[k][c0 : c0 + 32, s0 : s0 + 128].astype(jnp.float32)
-                    sq_acc8[sb] = sq_acc8[sb] + _sum8_32(xh * xh)
-                    dot_acc8[sb] = dot_acc8[sb] + _sum8_32(xh * qh)
-            lk_list = []
-            for sb in range(sb_c):
-                cur_rstd1 = lax.rsqrt(jnp.sum(sq_acc8[sb], axis=0, keepdims=True) * inv_w + eps)
-                lk_list.append(jnp.sum(dot_acc8[sb], axis=0, keepdims=True) * cur_rstd1)
-            uncached_logits[k] = lk_list
-
-    # Pass 1: compute softmax alphas + materialize FP32 `xm` ONCE into `xin_t_buf` + RMS denom
-    rpa_list = []
-    for sb in range(sb_c):
-        s0 = sb * 128
-        logits = []
+    if M == 1:
+        assert g_layer is not None
+        rpa_list = []
+        for sb in range(sb_c):
+            s0 = sb * 128
+            acc8 = jnp.zeros((8, 128), dtype=jnp.float32)
+            for c0 in range(0, W, 64):
+                xm = src_refs[0][c0 : c0 + 64, s0 : s0 + 128].astype(jnp.float32) + loop_emb_t_ref[
+                    g_layer, c0 : c0 + 64, :
+                ].astype(jnp.float32)
+                xin_t_buf[c0 : c0 + 64, s0 : s0 + 128] = xm
+                acc8 = acc8 + _sum8(xm * xm)
+            rpa_list.append(lax.rsqrt(jnp.sum(acc8, axis=0, keepdims=True) * inv_w + eps))
+    else:
+        # Pass 0: hoist `qh` across all `sb_c` SBs for any uncached `cur` source (4x fewer qar VLDs!)
+        uncached_logits: dict[int, list[jax.Array]] = {}
         for k in range(M):
-            cid = cache_ids[k]
-            if cid is None:
-                logits.append(uncached_logits[k][sb])
-            else:
-                logits.append(logits_cache[cid, :, s0 : s0 + 128][logit_row : logit_row + 1, :])
-        mx = logits[0]
-        for k in range(1, M):
-            mx = jnp.maximum(mx, logits[k])
-        exps = [jnp.exp2((logits[k] - mx) * _LOG2E) for k in range(M)]
-        inv_s = lax.reciprocal(sum(exps))
-        alphas = [exps[k] * inv_s for k in range(M)]
+            if cache_ids[k] is None:
+                sq_acc8 = [jnp.zeros((8, 128), dtype=jnp.float32) for _ in range(sb_c)]
+                dot_acc8 = [jnp.zeros((8, 128), dtype=jnp.float32) for _ in range(sb_c)]
+                for c0 in range(0, W, 32):
+                    qh = qar_t_r[sub_idx, c0 : c0 + 32, :].astype(jnp.float32)
+                    for sb in range(sb_c):
+                        s0 = sb * 128
+                        xh = src_refs[k][c0 : c0 + 32, s0 : s0 + 128].astype(jnp.float32)
+                        sq_acc8[sb] = sq_acc8[sb] + _sum8_32(xh * xh)
+                        dot_acc8[sb] = dot_acc8[sb] + _sum8_32(xh * qh)
+                lk_list = []
+                for sb in range(sb_c):
+                    cur_rstd1 = lax.rsqrt(jnp.sum(sq_acc8[sb], axis=0, keepdims=True) * inv_w + eps)
+                    lk_list.append(jnp.sum(dot_acc8[sb], axis=0, keepdims=True) * cur_rstd1)
+                uncached_logits[k] = lk_list
 
-        acc8 = jnp.zeros((8, 128), dtype=jnp.float32)
-        for c0 in range(0, W, 64):
-            xm = src_refs[0][c0 : c0 + 64, s0 : s0 + 128].astype(jnp.float32) * alphas[0]
+        # Pass 1: compute softmax alphas + materialize FP32 `xm` ONCE into `xin_t_buf` + RMS denom
+        rpa_list = []
+        for sb in range(sb_c):
+            s0 = sb * 128
+            logits = []
+            for k in range(M):
+                cid = cache_ids[k]
+                if cid is None:
+                    logits.append(uncached_logits[k][sb])
+                else:
+                    logits.append(logits_cache[cid, :, s0 : s0 + 128][logit_row : logit_row + 1, :])
+            mx = logits[0]
             for k in range(1, M):
-                xm = xm + src_refs[k][c0 : c0 + 64, s0 : s0 + 128].astype(jnp.float32) * alphas[k]
-            xin_t_buf[c0 : c0 + 64, s0 : s0 + 128] = xm
-            acc8 = acc8 + _sum8(xm * xm)
-        rpa_list.append(lax.rsqrt(jnp.sum(acc8, axis=0, keepdims=True) * inv_w + eps))
+                mx = jnp.maximum(mx, logits[k])
+            exps = [jnp.exp2((logits[k] - mx) * _LOG2E) for k in range(M)]
+            inv_s = lax.reciprocal(sum(exps))
+            alphas = [exps[k] * inv_s for k in range(M)]
+
+            acc8 = jnp.zeros((8, 128), dtype=jnp.float32)
+            for c0 in range(0, W, 64):
+                xm = src_refs[0][c0 : c0 + 64, s0 : s0 + 128].astype(jnp.float32) * alphas[0]
+                for k in range(1, M):
+                    xm = (
+                        xm
+                        + src_refs[k][c0 : c0 + 64, s0 : s0 + 128].astype(jnp.float32) * alphas[k]
+                    )
+                if loop_emb_t_ref is not None:
+                    assert g_layer is not None
+                    xm = xm + loop_emb_t_ref[g_layer, c0 : c0 + 64, :].astype(jnp.float32)
+                xin_t_buf[c0 : c0 + 64, s0 : s0 + 128] = xm
+                acc8 = acc8 + _sum8(xm * xm)
+            rpa_list.append(lax.rsqrt(jnp.sum(acc8, axis=0, keepdims=True) * inv_w + eps))
 
     # Pass 2 (`c0` outer, `sb` inner): hoists `gh` 4x AND maximizes store-to-load distance on `xin_t_buf`!
     if transpose_out:
@@ -561,11 +628,13 @@ def _attn_gate_all(c: _RolloutCohort, *, W: int, n_pairs: int, n_pairs_sb: int) 
                 )
 
 
-# Parameterized 3x2L Rollout Stages (S0: L0..L1, S1: L2..L3, S2: L4..L5 + sub_fin)
+# Parameterized Nx2L Rollout Stages (S0 .. S_{n_stages-1} + sub_fin on last stage)
 
 
 def _stage_rollout_2l_pallas(
     stage_idx: int,
+    n_stages: int,
+    n_cache: int,
     stage_inputs: tuple[jax.Array, ...],
     sw: StackedRolloutWeights,
     *,
@@ -574,21 +643,29 @@ def _stage_rollout_2l_pallas(
     eps: float,
     sb_c: int,
     dual: bool,
+    loop_entry_mask: tuple[bool, bool] = (False, False),
+    emit_stage_out: bool | None = None,
     interpret: bool = False,
     lp_scheduler: bool | None = None,
 ):
-    """Build one 2-layer Rollout Pallas kernel (`stage_idx` in `{0, 1, 2}`, Dual-512 or fallback)."""
-    assert stage_idx in (0, 1, 2)
+    """Build one 2-layer Rollout Pallas kernel (`0 <= stage_idx < n_stages`, Dual-512 or fallback)."""
+    assert n_stages >= 2 and 0 <= stage_idx < n_stages
+    assert 1 <= n_cache <= 3, f"Expected 1 <= n_cache <= 3 for LoopRes VMEM cap, got {n_cache}"
+    is_s0 = stage_idx == 0
+    is_last = stage_idx == n_stages - 1
+    emit_out = (not is_last) if emit_stage_out is None else bool(emit_stage_out)
     m_c = sb_c * 128
     m_tile = 2 * m_c if dual else m_c
     n_pairs_sb = sb_c // 2
     n_pairs = H // 2
     n_slots = n_pairs * n_pairs_sb
     n_coh = 2 if dual else 1
-    n_cache = stage_idx + 1  # S0: 1 (r0), S1: 2 (r0, r4), S2: 3 (r0, r4, r8)
-    qar_blk_idx = 1 if stage_idx == 2 else 0  # [8, W] block: q0..7 for S0/S1, q8..15 for S2
+    n_qar = 4 * n_stages + 1
+    qar_blk_idx = stage_idx
+    sub_base = 4 * stage_idx
+    has_loop_emb = (sw.loop_emb_t_all is not None) and any(loop_entry_mask)
 
-    if stage_idx == 0:
+    if is_s0:
         x_tiled = stage_inputs[0]
         n_tiles, _, W = x_tiled.shape
     else:
@@ -599,21 +676,10 @@ def _stage_rollout_2l_pallas(
 
     # Layer-pair schedules inside each 2-layer stage:
     # (sub_a, logit_a, skip_a, use_cur_a, sub_f, logit_f, dst_is_stage_out)
-    if stage_idx == 0:
-        layer_cfg = (
-            (0, 0, False, False, 1, 1, False),
-            (2, 2, True, True, 3, 3, True),
-        )
-    elif stage_idx == 1:
-        layer_cfg = (
-            (4, 4, False, False, 5, 5, False),
-            (6, 6, True, True, 7, 7, True),
-        )
-    else:
-        layer_cfg = (
-            (8, 0, False, False, 9, 1, False),
-            (10, 2, True, True, 11, 3, False),
-        )
+    layer_cfg = (
+        (sub_base, 0, False, False, sub_base + 1, 1, False),
+        (sub_base + 2, 2, True, True, sub_base + 3, 3, emit_out),
+    )
 
     def _run_ar(
         c: _RolloutCohort,
@@ -626,9 +692,12 @@ def _stage_rollout_2l_pallas(
         out_ref,
         *,
         transpose_out: bool = False,
+        loop_emb_t_ref=None,
+        cur_override=None,
     ) -> None:
         if use_cur:
-            srcs = (*c.r_base, c.cur_t)
+            cur_ref = c.cur_t if cur_override is None else cur_override
+            srcs = (*c.r_base, cur_ref)
             cids: tuple[int | None, ...] = (*range(n_cache), None)
         else:
             srcs = c.r_base
@@ -650,6 +719,7 @@ def _stage_rollout_2l_pallas(
             eps=eps,
             transpose_out=transpose_out,
             row_off=c.row_off,
+            loop_emb_t_ref=loop_emb_t_ref,
         )
 
     def _mxu_wqgkv(c: _RolloutCohort, wqgkv_r, l_loc: int) -> None:
@@ -695,17 +765,16 @@ def _stage_rollout_2l_pallas(
     def _kernel(*args):
         pos = 0
         # 1. Stage inputs
-        if stage_idx == 0:
+        if is_s0:
             x_ref = args[pos]
             pos += 1
             in_r_per_coh = [() for _ in range(n_coh)]
         else:
             x_ref = None
-            n_in_r = stage_idx + 1  # S1: (r0, r4); S2: (r0, r4, r8)
             in_r_per_coh = []
             for _ in range(n_coh):
-                in_r_per_coh.append(tuple(args[pos : pos + n_in_r]))
-                pos += n_in_r
+                in_r_per_coh.append(tuple(args[pos : pos + n_cache]))
+                pos += n_cache
 
         # 2. Weights
         wqgkv_r, wo_r, wgu_r, wdn_r = args[pos : pos + 4]
@@ -714,47 +783,53 @@ def _stage_rollout_2l_pallas(
         pos += 4
         qar_t_r, qar8_r, bht_r = args[pos : pos + 3]
         pos += 3
-        if stage_idx == 2:
+        if is_last:
             gfin_t_r = args[pos]
             pos += 1
         else:
             gfin_t_r = None
+        if has_loop_emb:
+            loop_emb_t_r = args[pos]
+            pos += 1
+        else:
+            loop_emb_t_r = None
 
         # 3. Stage outputs
-        if stage_idx == 0:
+        if is_s0:
             r0_outs = args[pos : pos + n_coh]
             pos += n_coh
-            r4_outs = args[pos : pos + n_coh]
+            r_stage_outs = args[pos : pos + n_coh]
             pos += n_coh
             y_ref = None
-        elif stage_idx == 1:
+        elif not is_last:
             r0_outs = None
-            r8_outs = args[pos : pos + n_coh]
+            r_stage_outs = args[pos : pos + n_coh]
             pos += n_coh
             y_ref = None
         else:
             r0_outs = None
             y_ref = args[pos]
             pos += 1
+            if emit_out:
+                r_stage_outs = args[pos : pos + n_coh]
+                pos += n_coh
+            else:
+                r_stage_outs = None
 
         # 4. Disjoint per-cohort scratch slices
         cohorts: list[_RolloutCohort] = []
         for ci in range(n_coh):
             cur_t = args[pos]
             pos += 1
-            if stage_idx == 0:
+            if is_s0:
                 rstd_cache = args[pos]
                 pos += 1
                 r_base = (r0_outs[ci],)
-                stage_out_t = r4_outs[ci]
-            elif stage_idx == 1:
-                rstd_cache = None
-                r_base = in_r_per_coh[ci]
-                stage_out_t = r8_outs[ci]
+                stage_out_t = r_stage_outs[ci]
             else:
                 rstd_cache = None
                 r_base = in_r_per_coh[ci]
-                stage_out_t = None
+                stage_out_t = r_stage_outs[ci] if r_stage_outs is not None else None
             logits_cache, xin_t, ln_t, ag_t, big_t, act_t = args[pos : pos + 6]
             pos += 6
             q_mat, k_mat, v_mat, s_buf, pT_buf = args[pos : pos + 5]
@@ -786,10 +861,13 @@ def _stage_rollout_2l_pallas(
             for c in cohorts:
                 _init_paired_2sb_zeros(c.q_mat, c.k_mat, c.v_mat, n_slots)
 
+        le_ref_0 = loop_emb_t_r if (has_loop_emb and loop_entry_mask[0]) else None
+        le_ref_1 = loop_emb_t_r if (has_loop_emb and loop_entry_mask[1]) else None
+
         if not dual:
             # Single-cohort fallback (tiny tests n_sb < 8)
             c = cohorts[0]
-            if stage_idx == 0:
+            if is_s0:
                 _transpose_entry_cohort(x_ref, c.r_base[0], W=W, sb_c=sb_c, row_off=0)
             for slot in range(n_cache):
                 rs = _cache_rstd_vpu(
@@ -799,12 +877,23 @@ def _stage_rollout_2l_pallas(
                     W=W,
                     sb_c=sb_c,
                     eps=eps,
-                    save_rstd=(stage_idx == 0 and slot == 0),
+                    save_rstd=(is_s0 and slot == 0),
                 )
                 _cache_logits_mxu(c.r_base[slot], qar8_r, rs, c.logits_cache, slot)
             for l_loc in range(2):
                 sub_a, log_a, skip_a, use_cur_a, sub_f, log_f, dst_out = layer_cfg[l_loc]
-                _run_ar(c, use_cur_a, sub_a, log_a, qar_t_r, gpa_t_r, l_loc, c.ln_t)
+                le_ref = le_ref_0 if l_loc == 0 else le_ref_1
+                _run_ar(
+                    c,
+                    use_cur_a,
+                    sub_a,
+                    log_a,
+                    qar_t_r,
+                    gpa_t_r,
+                    l_loc,
+                    c.ln_t,
+                    loop_emb_t_ref=le_ref,
+                )
                 _mxu_wqgkv(c, wqgkv_r, l_loc)
                 _attn_qkv_prep_all(
                     c, gqt_r, gkt_r, l_loc, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps
@@ -818,15 +907,26 @@ def _stage_rollout_2l_pallas(
                 _mxu_wgu(c, wgu_r, l_loc)
                 _swiglu_cohort(c.big_t, c.act_t, F=F, sb_c=sb_c)
                 _mxu_wdn(c, wdn_r, l_loc, dst_out)
-            if stage_idx == 2:
-                _run_ar(c, True, 12, 4, qar_t_r, gfin_t_r, None, y_ref, transpose_out=True)
+            if is_last:
+                _run_ar(
+                    c,
+                    True,
+                    sub_base + 4,
+                    4,
+                    qar_t_r,
+                    gfin_t_r,
+                    None,
+                    y_ref,
+                    transpose_out=True,
+                    cur_override=c.stage_out_t if emit_out else None,
+                )
             return
 
         # Dual-512 (512A + 512B) Base-Pointer-Disjoint VPU || MXU Ping-Pong Schedule!
         ca, cb = cohorts[0], cohorts[1]
 
         # Prologue: interleave entry transpose + rstd/logit caching across A || B
-        if stage_idx == 0:
+        if is_s0:
             _transpose_entry_cohort(x_ref, ca.r_base[0], W=W, sb_c=sb_c, row_off=ca.row_off)
             rs_a = _cache_rstd_vpu(
                 ca.r_base[0], ca.rstd_cache, 0, W=W, sb_c=sb_c, eps=eps, save_rstd=True
@@ -853,9 +953,13 @@ def _stage_rollout_2l_pallas(
         sub_a1, log_a1, skip_a1, use_cur_a1, sub_f1, log_f1, dst_out1 = layer_cfg[1]
 
         # Layer 0: VPU(A) prep -> MXU(A)||VPU(B) -> MXU(B)||VPU(A) ...
-        _run_ar(ca, use_cur_a0, sub_a0, log_a0, qar_t_r, gpa_t_r, 0, ca.ln_t)
+        _run_ar(
+            ca, use_cur_a0, sub_a0, log_a0, qar_t_r, gpa_t_r, 0, ca.ln_t, loop_emb_t_ref=le_ref_0
+        )
         _mxu_wqgkv(ca, wqgkv_r, 0)
-        _run_ar(cb, use_cur_a0, sub_a0, log_a0, qar_t_r, gpa_t_r, 0, cb.ln_t)
+        _run_ar(
+            cb, use_cur_a0, sub_a0, log_a0, qar_t_r, gpa_t_r, 0, cb.ln_t, loop_emb_t_ref=le_ref_0
+        )
         _mxu_wqgkv(cb, wqgkv_r, 0)
         _attn_qkv_prep_all(
             ca, gqt_r, gkt_r, 0, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps
@@ -883,11 +987,15 @@ def _stage_rollout_2l_pallas(
 
         # Seamless Layer 0 -> Layer 1 bridge: MXU(B): wdn(L0) || VPU(A): ar_rmsnorm(L1a)
         _mxu_wdn(cb, wdn_r, 0, dst_out0)
-        _run_ar(ca, use_cur_a1, sub_a1, log_a1, qar_t_r, gpa_t_r, 1, ca.ln_t)
+        _run_ar(
+            ca, use_cur_a1, sub_a1, log_a1, qar_t_r, gpa_t_r, 1, ca.ln_t, loop_emb_t_ref=le_ref_1
+        )
 
         # Layer 1: full A || B ping-pong
         _mxu_wqgkv(ca, wqgkv_r, 1)
-        _run_ar(cb, use_cur_a1, sub_a1, log_a1, qar_t_r, gpa_t_r, 1, cb.ln_t)
+        _run_ar(
+            cb, use_cur_a1, sub_a1, log_a1, qar_t_r, gpa_t_r, 1, cb.ln_t, loop_emb_t_ref=le_ref_1
+        )
         _mxu_wqgkv(cb, wqgkv_r, 1)
         _attn_qkv_prep_all(
             ca, gqt_r, gkt_r, 1, W=W, n_pairs=n_pairs, n_pairs_sb=n_pairs_sb, eps=eps
@@ -914,15 +1022,37 @@ def _stage_rollout_2l_pallas(
         _swiglu_cohort(cb.big_t, cb.act_t, F=F, sb_c=sb_c)
         _mxu_wdn(cb, wdn_r, 1, dst_out1)
 
-        if stage_idx == 2:
+        if is_last:
             # Overlap sub_fin(A) behind wdn(B) (just issued above!), then sub_fin(B)
-            _run_ar(ca, True, 12, 4, qar_t_r, gfin_t_r, None, y_ref, transpose_out=True)
-            _run_ar(cb, True, 12, 4, qar_t_r, gfin_t_r, None, y_ref, transpose_out=True)
+            _run_ar(
+                ca,
+                True,
+                sub_base + 4,
+                4,
+                qar_t_r,
+                gfin_t_r,
+                None,
+                y_ref,
+                transpose_out=True,
+                cur_override=ca.stage_out_t if emit_out else None,
+            )
+            _run_ar(
+                cb,
+                True,
+                sub_base + 4,
+                4,
+                qar_t_r,
+                gfin_t_r,
+                None,
+                y_ref,
+                transpose_out=True,
+                cur_override=cb.stage_out_t if emit_out else None,
+            )
 
     # Assemble in_specs, out_shape, out_specs, scratch_shapes, and call arguments
     in_specs: list[Any] = []
     call_args: list[Any] = []
-    if stage_idx == 0:
+    if is_s0:
         in_specs.append(pl.BlockSpec((None, m_tile, W), lambda i: (i, 0, 0)))
         call_args.append(stage_inputs[0])
     else:
@@ -940,7 +1070,7 @@ def _stage_rollout_2l_pallas(
             pl.BlockSpec((2, W, 128), lambda i: (stage_idx, 0, 0)),
             pl.BlockSpec((2, W, 128), lambda i: (stage_idx, 0, 0)),
             pl.BlockSpec((2, W, 128), lambda i: (stage_idx, 0, 0)),
-            pl.BlockSpec((13, W, 128), lambda i: (0, 0, 0)),
+            pl.BlockSpec((n_qar, W, 128), lambda i: (0, 0, 0)),
             pl.BlockSpec((8, W), lambda i: (qar_blk_idx, 0)),
             pl.BlockSpec((2, H, 128, 128), lambda i: (stage_idx, 0, 0, 0)),
         ]
@@ -960,22 +1090,34 @@ def _stage_rollout_2l_pallas(
             sw.b_h_T_all,
         ]
     )
-    if stage_idx == 2:
+    if is_last:
         in_specs.append(pl.BlockSpec((W, 128), lambda i: (0, 0)))
         call_args.append(sw.g_fin_t)
+    if has_loop_emb:
+        in_specs.append(pl.BlockSpec((2, W, 128), lambda i: (stage_idx, 0, 0)))
+        call_args.append(sw.loop_emb_t_all)
 
-    if stage_idx == 0:
+    if is_s0:
         out_shape: Any = tuple(
             jax.ShapeDtypeStruct((n_tiles, W, m_c), jnp.bfloat16) for _ in range(2 * n_coh)
         )
         out_specs: Any = tuple(
             pl.BlockSpec((None, W, m_c), lambda i: (i, 0, 0)) for _ in range(2 * n_coh)
         )
-    elif stage_idx == 1:
+    elif not is_last:
         out_shape = tuple(
             jax.ShapeDtypeStruct((n_tiles, W, m_c), jnp.bfloat16) for _ in range(n_coh)
         )
         out_specs = tuple(pl.BlockSpec((None, W, m_c), lambda i: (i, 0, 0)) for _ in range(n_coh))
+    elif emit_out:
+        out_shape = (
+            jax.ShapeDtypeStruct((n_tiles, m_tile, W), jnp.bfloat16),
+            *(jax.ShapeDtypeStruct((n_tiles, W, m_c), jnp.bfloat16) for _ in range(n_coh)),
+        )
+        out_specs = (
+            pl.BlockSpec((None, m_tile, W), lambda i: (i, 0, 0)),
+            *(pl.BlockSpec((None, W, m_c), lambda i: (i, 0, 0)) for _ in range(n_coh)),
+        )
     else:
         out_shape = jax.ShapeDtypeStruct((n_tiles, m_tile, W), jnp.bfloat16)
         out_specs = pl.BlockSpec((None, m_tile, W), lambda i: (i, 0, 0))
@@ -983,7 +1125,7 @@ def _stage_rollout_2l_pallas(
     scratch_list: list[Any] = []
     for _ in range(n_coh):
         scratch_list.append(pltpu.VMEM((W, m_c), jnp.bfloat16))  # cur_t
-        if stage_idx == 0:
+        if is_s0:
             scratch_list.append(pltpu.VMEM((1, 8, m_c), jnp.float32))  # rstd_cache (r0 only)
         scratch_list.extend(
             [
@@ -1027,7 +1169,7 @@ def make_rollout_mega_6l_op(
     interpret: bool = False,
     lp_scheduler: bool | None = None,
 ):
-    """Build Wave-10 Dual-512 Ping-Pong 3x2L Pure-NT Zero-Transpose rollout operator."""
+    """Build Wave-10+ Dual-512 Ping-Pong Nx2L Pure-NT Zero-Transpose rollout operator."""
     _, mask_128_np, e128_oh_np, _ = _build_packed_128_tables(edge_type_39)
     mask_128_f32 = jnp.asarray(mask_128_np, dtype=jnp.float32)
     e128_oh_f32 = jnp.asarray(e128_oh_np, dtype=jnp.float32)
@@ -1039,22 +1181,49 @@ def make_rollout_mega_6l_op(
         sw: StackedRolloutWeights | StackedMiniNoArRolloutWeights,
         cfg: V72ModelConfig,
         r0_sb: jax.Array,  # [n_sb, 128, W] bf16 (n_sb EVEN; >=8 unlocks Dual-512 m_tile=1024!)
-    ) -> jax.Array:
-        """Zero-copy `[n_sb, 128, W] -> [n_sb, 128, W]` 3x2L Dual-512 rollout."""
+        *,
+        tap_stages: tuple[int, ...] = (),
+    ) -> jax.Array | tuple[jax.Array, tuple[jax.Array, ...]]:
+        """Zero-copy `[n_sb, 128, W] -> [n_sb, 128, W]` (or `(enc_sb, tap_tuple)`) Nx2L rollout."""
         if not cfg.enable_attn_res:
+            assert not tap_stages, "tap_stages requires enable_attn_res=True"
             assert isinstance(sw, StackedMiniNoArRolloutWeights)
             return _mini_op.run_prestacked_sb(sw, cfg, r0_sb)
         assert isinstance(sw, StackedRolloutWeights)
-        assert (
-            cfg.depth == 6 and cfg.rec_loops == 1 and cfg.enable_attn_res and cfg.enable_graph_bias
-        )
+        assert supports_vertical_vmem_backbone(cfg) and cfg.enable_graph_bias
         n_sb_orig, sb_len, W = r0_sb.shape
         assert sb_len == 128 and n_sb_orig % 2 == 0 and W % 128 == 0
         H = cfg.heads
         F = cfg.ff_dim
+        eff_d = cfg.eff_depth
+        n_stages = eff_d // 2
+        assert eff_d >= 4 and eff_d % 2 == 0
+        assert int(sw.w_qgkv_all.shape[0]) == eff_d
         assert F % 128 == 0
         assert H % 2 == 0, f"Expected even heads H for dual-head pairing, got H={H}"
         assert W == H * 64, f"Expected head_dim == 64 (W == H * 64), got W={W}, H={H}"
+        coda_start_exec = (
+            cfg.rec_core_start + cfg.rec_loops * cfg.rec_core_len
+            if (cfg.rec_core_len > 0 and cfg.rec_loops > 1)
+            else eff_d
+        )
+        if tap_stages and coda_start_exec < eff_d:
+            assert coda_start_exec % 2 == 0, (
+                f"tap_stages requires even coda_start_exec, got {coda_start_exec}"
+            )
+        coda_start_stage = coda_start_exec // 2
+        for t in tap_stages:
+            assert 0 <= t < n_stages, f"tap stage {t} out of [0, {n_stages})"
+            if t < n_stages - 1 and coda_start_stage < n_stages:
+                assert t < coda_start_stage, (
+                    f"tap stage {t} must be < coda_start_stage={coda_start_stage} "
+                    f"(or == n_stages - 1)"
+                )
+        loop_entry_flags = tuple(bool(cfg.is_loop_pass_entry(el)) for el in range(eff_d))
+        if any(loop_entry_flags):
+            assert sw.loop_emb_t_all is not None, (
+                "loop_emb_t_all must be populated when cfg has recurrent loop entries"
+            )
         eps = cfg.rms_eps
 
         r0_bf = r0_sb if r0_sb.dtype == jnp.bfloat16 else r0_sb.astype(jnp.bfloat16)
@@ -1075,102 +1244,173 @@ def make_rollout_mega_6l_op(
             pad_sb = 0
             n_sb_pad = n_sb_orig
 
+        n_coh = 2 if dual else 1
         m_tile = sb_per_tile * 128
         n_tiles = n_sb_pad // sb_per_tile
         x_tiled = r0_bf.reshape(n_tiles, m_tile, W)
 
-        s0_out = _stage_rollout_2l_pallas(
-            0,
-            (x_tiled,),
-            sw,
-            H=H,
-            F=F,
-            eps=eps,
-            sb_c=sb_c,
-            dual=dual,
-            interpret=interpret,
-            lp_scheduler=lp_scheduler,
-        )
-        if dual:
-            r0_a, r0_b, r4_a, r4_b = s0_out
-            r8_a, r8_b = _stage_rollout_2l_pallas(
-                1,
-                (r0_a, r4_a, r0_b, r4_b),
-                sw,
-                H=H,
-                F=F,
-                eps=eps,
-                sb_c=sb_c,
-                dual=True,
-                interpret=interpret,
-                lp_scheduler=lp_scheduler,
-            )
-            y_tiled = _stage_rollout_2l_pallas(
-                2,
-                (r0_a, r4_a, r8_a, r0_b, r4_b, r8_b),
-                sw,
-                H=H,
-                F=F,
-                eps=eps,
-                sb_c=sb_c,
-                dual=True,
-                interpret=interpret,
-                lp_scheduler=lp_scheduler,
-            )
-        else:
-            r0_t, r4_t = s0_out
-            (r8_t,) = _stage_rollout_2l_pallas(
-                1,
-                (r0_t, r4_t),
-                sw,
-                H=H,
-                F=F,
-                eps=eps,
-                sb_c=sb_c,
-                dual=False,
-                interpret=interpret,
-                lp_scheduler=lp_scheduler,
-            )
-            y_tiled = _stage_rollout_2l_pallas(
-                2,
-                (r0_t, r4_t, r8_t),
-                sw,
-                H=H,
-                F=F,
-                eps=eps,
-                sb_c=sb_c,
-                dual=False,
-                interpret=interpret,
-                lp_scheduler=lp_scheduler,
-            )
+        r_by_slot: list[dict[int, jax.Array]] = [{} for _ in range(n_coh)]
+        y_tiled: jax.Array | None = None
 
+        for s in range(n_stages):
+            is_last = s == n_stages - 1
+            base_slots = attnres_stage_base_slots(
+                s, cfg.attnres_max_sources, pin_prelude=cfg.pin_prelude_attnres
+            )
+            n_cache = len(base_slots)
+            stage_loop_mask = (loop_entry_flags[2 * s], loop_entry_flags[2 * s + 1])
+            emit_out = not is_last
+            if s == 0:
+                stage_inputs: tuple[jax.Array, ...] = (x_tiled,)
+            else:
+                stage_inputs = tuple(
+                    r_by_slot[ci][slot] for ci in range(n_coh) for slot in base_slots
+                )
+            res_s = _stage_rollout_2l_pallas(
+                s,
+                n_stages,
+                n_cache,
+                stage_inputs,
+                sw,
+                H=H,
+                F=F,
+                eps=eps,
+                sb_c=sb_c,
+                dual=dual,
+                loop_entry_mask=stage_loop_mask,
+                emit_stage_out=emit_out,
+                interpret=interpret,
+                lp_scheduler=lp_scheduler,
+            )
+            if s == 0:
+                for ci in range(n_coh):
+                    r_by_slot[ci][0] = res_s[ci]
+                    r_by_slot[ci][4] = res_s[n_coh + ci]
+            elif not is_last:
+                for ci in range(n_coh):
+                    r_by_slot[ci][4 * (s + 1)] = res_s[ci]
+            elif emit_out:
+                y_tiled = res_s[0]
+                for ci in range(n_coh):
+                    r_by_slot[ci][4 * (s + 1)] = res_s[1 + ci]
+            else:
+                y_tiled = res_s
+
+        assert y_tiled is not None
         y_sb = y_tiled.reshape(n_sb_pad, 128, W)
-        return y_sb[:n_sb_orig] if pad_sb > 0 else y_sb
+        if pad_sb > 0:
+            y_sb = y_sb[:n_sb_orig]
+        if not tap_stages:
+            return y_sb
+
+        tap_outs: list[jax.Array] = []
+        for t in tap_stages:
+            if t == n_stages - 1:
+                tap_outs.append(y_sb)
+            elif coda_start_stage == n_stages:
+                tap_fin_slots = tuple(
+                    attnres_source_slots(
+                        4 * (t + 1),
+                        2 * (t + 1),
+                        max_sources=cfg.attnres_max_sources,
+                        pin_prelude=cfg.pin_prelude_attnres,
+                    )
+                )
+                src_wm_tuple = tuple(
+                    jnp.stack([r_by_slot[0][slot], r_by_slot[1][slot]], axis=1)
+                    if dual
+                    else r_by_slot[0][slot][:, None, :, :]
+                    for slot in tap_fin_slots
+                )
+                t_tiled = _final_ar_rmsnorm_wm_cohorts(
+                    src_wm_tuple, sw.q_ar_t_all[-1, :, 0], sw.g_fin_t[:, 0], eps, dual
+                )
+                t_sb = t_tiled.reshape(n_sb_pad, 128, W)
+                if pad_sb > 0:
+                    t_sb = t_sb[:n_sb_orig]
+                tap_outs.append(t_sb)
+            else:
+                tap_r_by_slot: list[dict[int, jax.Array]] = [
+                    {4 * k: r_by_slot[ci][4 * k] for k in range(t + 2)} for ci in range(n_coh)
+                ]
+                t_tiled_c: jax.Array | None = None
+                for j, c_s in enumerate(range(coda_start_stage, n_stages)):
+                    is_last_c = c_s == n_stages - 1
+                    v_s = t + 1 + j
+                    coda_base_slots = attnres_stage_base_slots(
+                        v_s, cfg.attnres_max_sources, pin_prelude=cfg.pin_prelude_attnres
+                    )
+                    n_cache_c = len(coda_base_slots)
+                    coda_inputs = tuple(
+                        tap_r_by_slot[ci][slot] for ci in range(n_coh) for slot in coda_base_slots
+                    )
+                    res_c = _stage_rollout_2l_pallas(
+                        c_s,
+                        n_stages,
+                        n_cache_c,
+                        coda_inputs,
+                        sw,
+                        H=H,
+                        F=F,
+                        eps=eps,
+                        sb_c=sb_c,
+                        dual=dual,
+                        loop_entry_mask=(False, False),
+                        emit_stage_out=not is_last_c,
+                        interpret=interpret,
+                        lp_scheduler=lp_scheduler,
+                    )
+                    if not is_last_c:
+                        for ci in range(n_coh):
+                            tap_r_by_slot[ci][4 * (v_s + 1)] = res_c[ci]
+                    else:
+                        t_tiled_c = res_c
+                assert t_tiled_c is not None
+                t_sb = t_tiled_c.reshape(n_sb_pad, 128, W)
+                if pad_sb > 0:
+                    t_sb = t_sb[:n_sb_orig]
+                tap_outs.append(t_sb)
+        return y_sb, tuple(tap_outs)
 
     def _run_with_stacked(
         sw: StackedRolloutWeights | StackedMiniNoArRolloutWeights,
         cfg: V72ModelConfig,
         res_0: jax.Array,
-    ) -> jax.Array:
+        *,
+        tap_stages: tuple[int, ...] = (),
+    ) -> jax.Array | tuple[jax.Array, tuple[jax.Array, ...]]:
         if not cfg.enable_attn_res:
+            assert not tap_stages, "tap_stages requires enable_attn_res=True"
             assert isinstance(sw, StackedMiniNoArRolloutWeights)
             return _mini_op.run_prestacked(sw, cfg, res_0)
         B, S, _ = res_0.shape
         assert S == 39
         align_sb = 8 if B >= 24 else (4 if B >= 12 else 2)
         x_sb, n_sb, _ = _pack_games_3_bf16(res_0, align_sb=align_sb)
-        y_sb = _run_with_stacked_sb(sw, cfg, x_sb)
-        return unpack_games_3_3d(y_sb, n_sb, B)
+        out = _run_with_stacked_sb(sw, cfg, x_sb, tap_stages=tap_stages)
+        if not tap_stages:
+            assert isinstance(out, jax.Array)
+            return unpack_games_3_3d(out, n_sb, B)
+        y_sb, tap_sbs = out
+        return unpack_games_3_3d(y_sb, n_sb, B), tuple(
+            unpack_games_3_3d(t_sb, n_sb, B) for t_sb in tap_sbs
+        )
 
     def _mega_op(
-        params: dict[str, jax.Array], cfg: V72ModelConfig, res_0: jax.Array, _edge_idx
-    ) -> jax.Array:
+        params: dict[str, jax.Array],
+        cfg: V72ModelConfig,
+        res_0: jax.Array,
+        _edge_idx,
+        *,
+        tap_stages: tuple[int, ...] = (),
+    ) -> jax.Array | tuple[jax.Array, tuple[jax.Array, ...]]:
         if not cfg.enable_attn_res:
+            assert not tap_stages, "tap_stages requires enable_attn_res=True"
             return _mini_op(params, cfg, res_0, _edge_idx)
         sw = params.get("_stacked_rollout_w") if isinstance(params, dict) else None
         if not isinstance(sw, StackedRolloutWeights):
             sw = pack_rollout_weights(params, cfg, e128_oh_f32, mask_128_f32)
-        return _run_with_stacked(sw, cfg, res_0)
+        return _run_with_stacked(sw, cfg, res_0, tap_stages=tap_stages)
 
     _mega_op.pack_weights = lambda params, cfg: pack_rollout_weights(
         params, cfg, e128_oh_f32, mask_128_f32
@@ -1211,10 +1451,12 @@ def rollout_mega_6l_prestacked(
     op: Any = None,
     interpret: bool = False,
     lp_scheduler: bool | None = None,
-) -> jax.Array:
-    """Shared pre-stacked 6-layer inference entrypoint (`[B, 39, W] -> [B, 39, W]`)."""
+    tap_stages: tuple[int, ...] = (),
+) -> jax.Array | tuple[jax.Array, tuple[jax.Array, ...]]:
+    """Shared pre-stacked Nx2L inference entrypoint (`[B, 39, W] -> [B, 39, W]` or `(enc, taps)`)."""
+    kw = {"tap_stages": tap_stages} if tap_stages else {}
     if op is not None:
-        return op.run_prestacked(stacked_w, cfg, res_0)
+        return op.run_prestacked(stacked_w, cfg, res_0, **kw)
     et = (
         build_edge_type_39x39_directed()
         if (edge_type_39 is None and cfg.directed_graph_bias)
@@ -1222,7 +1464,7 @@ def rollout_mega_6l_prestacked(
     )
     return _get_cached_rollout_op(
         et, interpret=interpret, lp_scheduler=lp_scheduler
-    ).run_prestacked(stacked_w, cfg, res_0)
+    ).run_prestacked(stacked_w, cfg, res_0, **kw)
 
 
 def rollout_mega_6l_prestacked_sb(
@@ -1234,10 +1476,12 @@ def rollout_mega_6l_prestacked_sb(
     op: Any = None,
     interpret: bool = False,
     lp_scheduler: bool | None = None,
-) -> jax.Array:
-    """Zero-copy pre-stacked 3x2L Dual-512 rollout entrypoint (`[n_sb, 128, W] -> [n_sb, 128, W]`)."""
+    tap_stages: tuple[int, ...] = (),
+) -> jax.Array | tuple[jax.Array, tuple[jax.Array, ...]]:
+    """Zero-copy pre-stacked Nx2L Dual-512 rollout entrypoint (`[n_sb, 128, W]` or `(enc, taps)`)."""
+    kw = {"tap_stages": tap_stages} if tap_stages else {}
     if op is not None:
-        return op.run_prestacked_sb(stacked_w, cfg, r0_sb)
+        return op.run_prestacked_sb(stacked_w, cfg, r0_sb, **kw)
     et = (
         build_edge_type_39x39_directed()
         if (edge_type_39 is None and cfg.directed_graph_bias)
@@ -1245,7 +1489,7 @@ def rollout_mega_6l_prestacked_sb(
     )
     return _get_cached_rollout_op(
         et, interpret=interpret, lp_scheduler=lp_scheduler
-    ).run_prestacked_sb(stacked_w, cfg, r0_sb)
+    ).run_prestacked_sb(stacked_w, cfg, r0_sb, **kw)
 
 
 __all__ = [

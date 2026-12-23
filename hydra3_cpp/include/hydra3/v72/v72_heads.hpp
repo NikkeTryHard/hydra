@@ -28,12 +28,17 @@ struct EditScorerV72FwdViews {
     const __nv_bfloat16* tile_edit = nullptr;  // [batch, 34, W]
     const __nv_bfloat16* seat_proj = nullptr;  // [batch, 4, W]
     const __nv_bfloat16* glob_proj = nullptr;  // [batch, W]
+    const __nv_bfloat16* hero_seat_proj = nullptr;  // optional [batch, W] (wire_version >= 7)
     const __nv_bfloat16* kind_emb = nullptr;  // [13, W]
     const __nv_bfloat16* scal_emb = nullptr;  // [14, W]
     const __nv_bfloat16* null_prim = nullptr;  // [W]
     const __nv_bfloat16* null_seat = nullptr;  // [W]
     const __nv_bfloat16* edit_cnt_emb = nullptr;  // [4, W]
     const __nv_bfloat16* edit_red_emb = nullptr;  // [W]
+    const __nv_bfloat16* chi_geom_emb = nullptr;  // optional [3, W] (wire_version >= 7)
+    const __nv_bfloat16* w_cand_feat = nullptr;  // optional [W, 16] (wire_version >= 7)
+    const __nv_bfloat16* cand_feat_bf16 =
+        nullptr;  // optional [total_cands, 16] (wire_version >= 7)
     const __nv_bfloat16* b_scorer = nullptr;  // [W]
     __nv_bfloat16* h_pre_out = nullptr;  // [total_cands, W]
     __nv_bfloat16* h_act_out = nullptr;  // [total_cands, W]
@@ -50,12 +55,17 @@ struct EditScorerV72BwdViews {
     float* d_tile_edit_f32_io = nullptr;  // [batch, 34, W]
     float* d_seat_proj_f32_io = nullptr;  // [batch, 4, W]
     float* d_glob_proj_f32_io = nullptr;  // [batch, W]
+    float* d_hero_seat_proj_f32_io = nullptr;  // optional [batch, W] (wire_version >= 7)
     float* d_kind_emb_f32_io = nullptr;  // [13, W]
     float* d_scal_emb_f32_io = nullptr;  // [14, W]
     float* d_null_prim_f32_io = nullptr;  // [W]
     float* d_null_seat_f32_io = nullptr;  // [W]
     float* d_edit_cnt_emb_f32_io = nullptr;  // [4, W]
     float* d_edit_red_emb_f32_io = nullptr;  // [W]
+    float* d_chi_geom_emb_f32_io = nullptr;  // optional [3, W] (wire_version >= 7)
+    float* d_w_cand_feat_f32_io = nullptr;  // optional [W, 16] (wire_version >= 7)
+    const __nv_bfloat16* cand_feat_bf16 =
+        nullptr;  // optional [total_cands, 16] (wire_version >= 7)
     float* d_b_scorer_f32_io = nullptr;  // [W]
 };
 
@@ -111,12 +121,14 @@ struct Rank4CeV72Config {
 struct BceLogitsV72Config {
     int numel = 0;
     float loss_weight = 1.0F;
+    float pos_weight = 1.0F;  // positive-class BCE weight (e.g. 4.0 for sparse B2)
 };
 
-// Exact candidate MSE loss for Privileged Q-Critic: q_pred [total_cands] vs q_target [total_cands]
+// Exact candidate MSE/Huber loss for Privileged Q-Critic: q_pred [total_cands] vs q_target
 struct CandMseV72Config {
     int total_cands = 0;
     float loss_weight = 1.0F;
+    float huber_delta = 0.0F;  // >0 => smooth Huber(delta) loss
 };
 
 void launch_v72_edit_scorer_fwd(

@@ -17,10 +17,10 @@ import subprocess
 import sys
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
 
@@ -40,6 +40,7 @@ _KIND_RIICHI_DISCARD: int = 3
 _TOK_MATCH_COL_LIVE_WALL: int = 15
 _EQ_BUCKETS: tuple[int, ...] = (64, 128, 256, 512)
 _INFONCE_G_BUCKETS: tuple[int, ...] = (16, 32, 64, 128)
+_DEFAULT_SEARCH_POOL_MAX_THREADS: int = 16
 _DEFENSIVE_WORLD_TEMP: float = 1.35
 _DEFENSIVE_WAIT_TEMP: float = 1.15
 _FURITEN_RIICHI_LL_PENALTY: float = -2.5
@@ -748,6 +749,8 @@ def _stage0_flags_and_hard_mask_np(
     high_conf_pmax_thr: float = 0.96,
     tactical_only: bool = False,
     tactical_contest_gate: bool = False,
+    d_kl_root: np.ndarray | None = None,
+    loop_kl_exit_thr: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Pure-NumPy Stage-0 public turn flags + VoI hard mask (0 TPU launches, bit-exact with search_opd_tpu)."""
     from hydra3_tpu.search_opd_tpu import (
@@ -918,7 +921,18 @@ def _stage0_flags_and_hard_mask_np(
         return hard, cb_mask, ct_mask, is_rii, is_oorasu, valid
 
     oo_hard = is_oorasu & not_slam_dunk
-    hard = (lc >= 2) & (close_margin | rii_hard | contested_call | opp_rii_hard | oo_hard | has_cb)
+    non_tact_borderline = (
+        close_margin & (~is_opp_rii) & (~is_rii) & (~contested_call) & (~is_oorasu) & (~has_cb)
+    )
+    if d_kl_root is not None and float(loop_kl_exit_thr) > 0.0:
+        dkl_arr = np.asarray(d_kl_root, dtype=np.float32)
+        loop_exit_skip = non_tact_borderline & (dkl_arr < np.float32(loop_kl_exit_thr))
+        close_margin_eff = close_margin & (~loop_exit_skip)
+    else:
+        close_margin_eff = close_margin
+    hard = (lc >= 2) & (
+        close_margin_eff | rii_hard | contested_call | opp_rii_hard | oo_hard | has_cb
+    )
     return hard, cb_mask, ct_mask, is_rii, is_oorasu, valid
 
 
@@ -1250,6 +1264,24 @@ def _flat_slice_start(slices: dict[str, Any], key: str) -> int:
     return int(v[0]) if isinstance(v, (tuple, list)) else int(v)
 
 
+def _resolve_belief_search_threads(
+    requested_threads: int,
+    cpu_count: int | None = None,
+) -> int:
+    """Resolve `BeliefSearchPool` C++ WorkPool thread count (explicit > 0 wins; else 16t cap).
+
+    Matches `train_tpu_v72.py`'s Zen-4 16t sweet spot so physical cores remain free for PJRT
+    H2D DMA and async host staging workers, eliminating 24t WorkPool spin-barrier thrashing.
+    """
+    req = int(requested_threads)
+    if req > 0:
+        return req
+    n_cpus = int(cpu_count if cpu_count is not None else (os.cpu_count() or 12))
+    if n_cpus >= 24:
+        return min(_DEFAULT_SEARCH_POOL_MAX_THREADS, max(4, n_cpus - 8))
+    return min(_DEFAULT_SEARCH_POOL_MAX_THREADS, max(4, n_cpus // 2))
+
+
 def _resolve_s2_buckets(max_s2_cap: int) -> tuple[int, ...]:
     """Static Stage-2 batch buckets `(64, 128, 256, 512, 768, 1024, 1536, 2048)` bounded by `<= max_s2_cap`."""
     cap = max(1, int(max_s2_cap))
@@ -1398,7 +1430,6 @@ def _make_rollout_packer(model_cfg: Any, kernel_ops: dict[str, Any]) -> Any | No
         mega is not None
         and hasattr(mega, "pack_weights")
         and supports_vertical_vmem_backbone(model_cfg)
-        and model_cfg.rec_loops == 1
         and model_cfg.enable_graph_bias
     )
     if not can_pack:
@@ -2551,6 +2582,9 @@ class SearchEvalConfig:
     search_mode: SearchMode = "design_c_2stage"
     cand_ckpt: str = ""
     cand_arch: str = "auto"
+    cand_rec_loops: int = 0
+    s2_rollout_rec_loops: int = 0
+    loop_kl_exit_thr: float = 0.0
     privq_ckpt: str = ""
     privq_arch: str = "auto"
     eq_ckpt: str = ""
@@ -2597,7 +2631,7 @@ class SearchEvalConfig:
     tau: float = 0.035
     oorasu_tau: float = -1.0  # < 0 => equals tau (Round-2 calibrated default: 0.035)
     beta_mag: float = 0.010
-    b2_logit_bias: float = 0.0
+    b2_logit_bias: float | None = None
     margin_thr: float = 1.15
     margin_delta: float = 0.013
     dedup_margin_gate: float = 0.65
@@ -2699,12 +2733,38 @@ class SearchEvalConfig:
         d_oo = int(self.oorasu_rollout_depth)
         return d_oo if d_oo > 0 else int(self.rollout_depth)
 
-    def resolved_b2_logit_bias(self) -> float:
-        if float(self.b2_logit_bias) != 0.0:
+    def resolved_b2_logit_bias(
+        self,
+        *,
+        hero_meta: Mapping[str, Any] | None = None,
+        ic_meta: Mapping[str, Any] | None = None,
+    ) -> float:
+        if ic_meta is not None and "b2_logit_bias" in ic_meta:
+            ic_bias = float(ic_meta["b2_logit_bias"])
+            if not math.isfinite(ic_bias):
+                raise ValueError(
+                    f"Non-finite b2_logit_bias={ic_meta['b2_logit_bias']!r} in InfoNCE metadata"
+                )
+            if self.b2_logit_bias is not None:
+                cli_bias = float(self.b2_logit_bias)
+                if abs(cli_bias - ic_bias) > 1.0e-4:
+                    raise ValueError(
+                        f"Explicit --b2-logit-bias={cli_bias:.6f} conflicts with InfoNCE "
+                        f"checkpoint metadata b2_logit_bias={ic_bias:.6f} "
+                        f"(|diff|={abs(cli_bias - ic_bias):.6f} > 1e-4)"
+                    )
+                return cli_bias
+            return ic_bias
+        if self.b2_logit_bias is not None:
             return float(self.b2_logit_bias)
-        if str(self.cand_arch).strip().lower() == "21m":
-            return -math.log(4.0)
-        return 0.0
+        if hero_meta is not None and "b2_pos_weight" in hero_meta:
+            try:
+                pw = float(hero_meta["b2_pos_weight"])
+            except (TypeError, ValueError):
+                pw = 0.0
+            if math.isfinite(pw) and pw > 0.0:
+                return -math.log(pw)
+        return -math.log(4.0)
 
     def parsed_style_ckpts(self) -> list[str]:
         raw = str(self.rollout_style_ckpts or "").strip()
@@ -2742,7 +2802,7 @@ class SearchEvalConfig:
             raise ValueError("shortlist_slot3_min_pi must be in [0.0, 1.0]")
         if int(self.oorasu_rollout_depth) < 0:
             raise ValueError("oorasu_rollout_depth must be >= 0")
-        if not math.isfinite(float(self.b2_logit_bias)):
+        if self.b2_logit_bias is not None and not math.isfinite(float(self.b2_logit_bias)):
             raise ValueError("b2_logit_bias must be finite")
         if float(self.c_q) <= 0.0:
             raise ValueError("c_q must be positive")
@@ -2794,6 +2854,10 @@ class SearchEvalConfig:
             raise ValueError("opd_shard_size must be >= 1")
         if int(self.dump_replays_games) < 0:
             raise ValueError("dump_replays_games must be >= 0 (0=disabled)")
+        if int(self.cand_rec_loops) < 0 or int(self.s2_rollout_rec_loops) < 0:
+            raise ValueError("cand_rec_loops and s2_rollout_rec_loops must be >= 0")
+        if (not math.isfinite(float(self.loop_kl_exit_thr))) or float(self.loop_kl_exit_thr) < 0.0:
+            raise ValueError("loop_kl_exit_thr must be finite and >= 0.0")
 
 
 @dataclass
@@ -2818,11 +2882,32 @@ class SearchTelemetryAccumulator:
     infonce_roots: int = 0
     opd_roots_dumped: int = 0
     opd_shards_written: int = 0
+    loop_kl_sum: float = 0.0
+    loop_kl_count: int = 0
+    loop_early_exit_turns: int = 0
+    loop_kl_samples: list[np.ndarray] = field(default_factory=list)
+    _loop_kl_sample_count: int = 0
 
     def record_stage0(self, *, lc_ge2_count: int, hard_count: int, cert_count: int = 0) -> None:
         self.decision_turns += int(lc_ge2_count)
         self.hard_turns += int(hard_count)
         self.agari_cert_applied += int(cert_count)
+
+    def record_loop_kl(self, d_kl_vals: np.ndarray, *, early_exit_skipped: int = 0) -> None:
+        arr = np.asarray(d_kl_vals, dtype=np.float32).reshape(-1)
+        if arr.size > 0:
+            finite = arr[np.isfinite(arr)]
+            if finite.size > 0:
+                self.loop_kl_sum += float(np.sum(finite, dtype=np.float64))
+                self.loop_kl_count += int(finite.size)
+                cap = 262144
+                if self._loop_kl_sample_count < cap:
+                    take = min(int(finite.size), cap - self._loop_kl_sample_count)
+                    self.loop_kl_samples.append(
+                        np.array(finite[:take], dtype=np.float32, copy=True)
+                    )
+                    self._loop_kl_sample_count += take
+        self.loop_early_exit_turns += int(early_exit_skipped)
 
     def record_infonce(self, ess_frac_arr: np.ndarray) -> None:
         arr = np.asarray(ess_frac_arr, dtype=np.float64).reshape(-1)
@@ -2852,6 +2937,19 @@ class SearchTelemetryAccumulator:
         n_s, w_tot = float(self.searched_turns), float(self.total_worlds_sampled)
         d_t, h_t = float(self.decision_turns), float(self.hard_turns)
         n_ic = float(self.infonce_roots)
+        if self.loop_kl_count > 0:
+            loop_kl_mean = self.loop_kl_sum / float(self.loop_kl_count)
+            if self.loop_kl_samples:
+                loop_kl_p90 = float(np.percentile(np.concatenate(self.loop_kl_samples, axis=0), 90))
+            else:
+                loop_kl_p90 = 0.0
+        else:
+            loop_kl_mean = 0.0
+            loop_kl_p90 = 0.0
+        pre_exit_hard = self.hard_turns + self.loop_early_exit_turns
+        loop_early_exit_rate = (
+            float(self.loop_early_exit_turns) / float(pre_exit_hard) if pre_exit_hard > 0 else 0.0
+        )
         return {
             "riichi_invalid_worlds": int(self.riichi_invalid_worlds),
             "riichi_invalid_world_rate": self.riichi_invalid_worlds / w_tot if w_tot > 0 else 0.0,
@@ -2874,6 +2972,10 @@ class SearchTelemetryAccumulator:
             "search_total_worlds_sampled": int(self.total_worlds_sampled),
             "opd_roots_dumped": int(self.opd_roots_dumped),
             "opd_shards_written": int(self.opd_shards_written),
+            "loop_kl_mean": float(loop_kl_mean),
+            "loop_kl_p90": float(loop_kl_p90),
+            "loop_early_exit_rate": float(loop_early_exit_rate),
+            "loop_early_exit_turns": int(self.loop_early_exit_turns),
         }
 
 
@@ -2950,7 +3052,9 @@ class DesignCSearchCoordinator:
         self._last_sashikomi_count: int = 0
         self._last_sashikomi_slot: np.ndarray = np.zeros((0,), dtype=np.int32)
         self._s1_wave_seq: int = 0
+        self._rb_dealin_seq: int = 0
         self._warned_rb_mfmc: bool = False
+        self._warned_rb_unweighted: bool = False
         self._prefetch_pool: ThreadPoolExecutor | None = None
 
     def close(self) -> None:
@@ -3324,6 +3428,7 @@ class DesignCSearchCoordinator:
         b1_all = a_out.get("b1_probs")
         b2w_probs_all = a_out.get("b2_wait_probs")
         b2d_all = a_out.get("b2_danger_logits")
+        d_kl_all = a_out.get("d_kl_root")
         enc_on_dev = isinstance(enc_all, jax.Array)
         b2w_l_on_dev = enc_on_dev and isinstance(b2w_logits_all, jax.Array)
 
@@ -3336,6 +3441,7 @@ class DesignCSearchCoordinator:
             ("b2_wait_logits", None if b2w_l_on_dev else b2w_logits_all),
             ("b2_wait_probs", b2w_probs_all),
             ("b2_danger_logits", b2d_all),
+            ("d_kl_root", d_kl_all),
         ):
             if isinstance(v_obj, jax.Array):
                 hero_fetch_keys.append(k_name)
@@ -3358,10 +3464,12 @@ class DesignCSearchCoordinator:
         b2w_l_np = None if b2w_l_on_dev else _host_opt("b2_wait_logits", b2w_logits_all)
         b2w_p_np = _host_opt("b2_wait_probs", b2w_probs_all)
         b2d_np = _host_opt("b2_danger_logits", b2d_all)
+        d_kl_root_np = _host_opt("d_kl_root", d_kl_all)
 
         lc_np = np.asarray(legal_counts, dtype=np.int32)
         desc_np = np.asarray(desc_bk, dtype=np.int8)
 
+        eff_loop_kl_thr = 0.0 if bool(self.cfg.tactical_only) else float(self.cfg.loop_kl_exit_thr)
         hard_np, cb_np, ct_np, rii_np, oo_np, valid_np = _stage0_flags_and_hard_mask_np(
             lg_np,
             lc_np,
@@ -3370,7 +3478,23 @@ class DesignCSearchCoordinator:
             margin_thr=float(self.cfg.margin_thr),
             tactical_only=bool(self.cfg.tactical_only),
             tactical_contest_gate=bool(self.cfg.tactical_contest_gate),
+            d_kl_root=d_kl_root_np,
+            loop_kl_exit_thr=eff_loop_kl_thr,
         )
+        if d_kl_root_np is not None:
+            skipped_ee = 0
+            if eff_loop_kl_thr > 0.0 and not bool(self.cfg.tactical_only):
+                hard_no_ee, *_ = _stage0_flags_and_hard_mask_np(
+                    lg_np,
+                    lc_np,
+                    desc_np,
+                    tok_pub_128,
+                    margin_thr=float(self.cfg.margin_thr),
+                    tactical_only=False,
+                    tactical_contest_gate=bool(self.cfg.tactical_contest_gate),
+                )
+                skipped_ee = int(np.sum(hard_no_ee & (~hard_np)))
+            self.telemetry.record_loop_kl(d_kl_root_np[lc_np >= 2], early_exit_skipped=skipped_ee)
         opp_rii_np = _extract_opp_riichi_np(tok_pub_128)
         tok_arr_0 = np.asarray(tok_pub_128)
         lw_lt4_np = (lc_np >= 2) & (
@@ -3528,11 +3652,13 @@ class DesignCSearchCoordinator:
             "guard_blueprint_veto_z": float(self.cfg.guard_blueprint_veto_z),
         }
 
-        # Pass 1a: Run equilibrium magnet ONCE across ALL hard_ids (skipped when beta_mag == 0.0).
+        # Pass 1a: Run equilibrium magnet ONCE across ALL hard_ids (skipped when beta_mag == 0.0),
+        # overlapping chunk i+1 H2D + enqueue behind chunk i TPU execution when n_hard > max_eq_b.
         eq_lg_hard_np: np.ndarray | None = None
         if float(self.cfg.beta_mag) > 0.0 and self.eq_forward_fn is not None:
             eq_lg_hard_np = np.zeros((n_hard, 32), dtype=np.float32)
             max_eq_b = _EQ_BUCKETS[-1]
+            eq_inflight: tuple[int, int, Any] | None = None
             for off in range(0, n_hard, max_eq_b):
                 c_ids = hard_ids[off : off + max_eq_b]
                 c_sz = int(c_ids.size)
@@ -3553,11 +3679,23 @@ class DesignCSearchCoordinator:
                 eq_dev_in = _device_put_tuple(eq_raw_in, self.sharding)
                 eq_raw = self.eq_forward_fn(*eq_dev_in)
                 eq_val = eq_raw["action_logits"] if isinstance(eq_raw, dict) else eq_raw
+                if isinstance(eq_val, jax.Array):
+                    _prefetch_d2h(eq_val)
+                if eq_inflight is not None:
+                    p_off, p_sz, p_val = eq_inflight
+                    eq_h = np.asarray(
+                        jax.device_get(p_val) if isinstance(p_val, jax.Array) else p_val,
+                        dtype=np.float32,
+                    )
+                    eq_lg_hard_np[p_off : p_off + p_sz] = eq_h[:p_sz]
+                eq_inflight = (off, c_sz, eq_val)
+            if eq_inflight is not None:
+                p_off, p_sz, p_val = eq_inflight
                 eq_h = np.asarray(
-                    jax.device_get(eq_val) if isinstance(eq_val, jax.Array) else eq_val,
+                    jax.device_get(p_val) if isinstance(p_val, jax.Array) else p_val,
                     dtype=np.float32,
                 )
-                eq_lg_hard_np[off : off + c_sz] = eq_h[:c_sz]
+                eq_lg_hard_np[p_off : p_off + p_sz] = eq_h[:p_sz]
         elif float(self.cfg.beta_mag) > 0.0 and (
             self.cfg.allow_self_eq or str(self.cfg.eq_ckpt or "").strip().lower() == "self"
         ):
@@ -4755,8 +4893,38 @@ class DesignCSearchCoordinator:
             q_cv_ply0_esc: np.ndarray | None = None
             if need_dealin and compute_dealin_fn is not None:
                 if use_rb_ply0:
-                    di_k1 = compute_dealin_fn(g_idx[esc_g_ids], k1_w, compute_ron_util=True)
-                    di_k2 = compute_dealin_fn(g_idx[esc_g_ids], k2_w, compute_ron_util=True)
+                    # Share one exact CRN seed across K1 and K2 so ura-dora draws cancel cleanly
+                    # on the overlapping 0..K2-1 worlds. Note: C++ `inject_worlds_priv_extra_and_dealin_batch`
+                    # averages uniformly over `world_valid == 1` worlds (does not accept `w_norm`).
+                    if not self._warned_rb_unweighted:
+                        wn_chk = np.stack([p2_records[int(hi)][1] for hi in esc_h_arr], axis=0)
+                        pos_w = wn_chk > np.float32(0.0)
+                        n_pos = np.maximum(np.sum(pos_w, axis=-1, keepdims=True), 1).astype(
+                            np.float32
+                        )
+                        unif_w = np.where(pos_w, np.float32(1.0) / n_pos, np.float32(0.0))
+                        if float(np.max(np.abs(wn_chk - unif_w))) > 1.0e-3:
+                            print(
+                                "[eval-search-tpu] WARNING: --rao-blackwell-ply0-dealin uses "
+                                "unweighted valid-world DealIn averages in C++, while escalated "
+                                "roots have non-uniform Bayes/IS world weights.",
+                                flush=True,
+                            )
+                            self._warned_rb_unweighted = True
+                    self._rb_dealin_seq += 1
+                    rb_seed = (int(self.cfg.seed) ^ (self._rb_dealin_seq * 0x632BE59BD9B4E019)) & (
+                        (1 << 64) - 1
+                    )
+                    try:
+                        di_k1 = compute_dealin_fn(
+                            g_idx[esc_g_ids], k1_w, compute_ron_util=True, seed=rb_seed
+                        )
+                        di_k2 = compute_dealin_fn(
+                            g_idx[esc_g_ids], k2_w, compute_ron_util=True, seed=rb_seed
+                        )
+                    except TypeError:
+                        di_k1 = compute_dealin_fn(g_idx[esc_g_ids], k1_w, compute_ron_util=True)
+                        di_k2 = compute_dealin_fn(g_idx[esc_g_ids], k2_w, compute_ron_util=True)
                     deal_in_esc = di_k1.get("deal_in_prob")
                     rud_esc = di_k1.get("ron_util_delta")
                     rud5_esc = di_k1.get("ron_util_delta_red5")
@@ -4940,10 +5108,15 @@ def attach_search_telemetry(
     telemetry: SearchTelemetryAccumulator,
     *,
     infonce_use_physics: bool = False,
+    cand_rec_loops: int | None = None,
+    s2_rollout_rec_loops: int | None = None,
 ) -> dict[str, Any]:
     """Merge P1-25 search telemetry & run metadata into a ClearML-compatible eval JSON dict."""
     t_dict = telemetry.to_dict()
     keys = (
+        "cand_rec_loops",
+        "s2_rollout_rec_loops",
+        "loop_kl_exit_thr",
         "k1_worlds",
         "k_worlds",
         "shortlist_m",
@@ -5019,6 +5192,14 @@ def attach_search_telemetry(
     meta["search_resolved_b2_logit_bias"] = cfg.resolved_b2_logit_bias()
     meta["search_infonce_use_physics"] = bool(infonce_use_physics)
     meta["infonce_use_physics"] = bool(infonce_use_physics)
+    eff_cand_k = int(cand_rec_loops) if cand_rec_loops is not None else int(cfg.cand_rec_loops)
+    eff_s2_k = (
+        int(s2_rollout_rec_loops)
+        if s2_rollout_rec_loops is not None
+        else (int(cfg.s2_rollout_rec_loops) if int(cfg.s2_rollout_rec_loops) > 0 else eff_cand_k)
+    )
+    meta["cand_rec_loops"] = eff_cand_k
+    meta["s2_rollout_rec_loops"] = eff_s2_k
     return {**summary, **t_dict, "search_mode": cfg.search_mode, **meta, "search_telemetry": t_dict}
 
 
@@ -5081,6 +5262,213 @@ def _slice_flat_boot_views(
         flat_u32[: spec.s_tail].view(bf16_dtype),
         flat_u32[spec.s_tail : spec.total_words],
     )
+
+
+class _StagedRaggedWaveHost(NamedTuple):
+    """Pre-packed pure-host ragged Stage-2 wave payload (zero `BeliefSearchPool` / `WorkPool` calls)."""
+
+    pair_g_global: np.ndarray
+    pair_cand_slots: np.ndarray
+    pair_max_ply: np.ndarray
+    bucket: int
+    style_id: int
+    pair_root_idx: np.ndarray
+    sb_list: list[bytes]
+    w_sub: np.ndarray
+    wv_sub: np.ndarray
+    pair_cand_actions: np.ndarray
+    min_mp: int
+    depth_eff: int
+    has_mixed_depth: bool
+    wave_seed: int
+    dama_lane: np.ndarray
+    has_dama: bool
+
+
+class _StagedRectWaveHost(NamedTuple):
+    """Pre-packed pure-host rectangular Stage-2 wave payload (zero `BeliefSearchPool` calls)."""
+
+    sub_idx: np.ndarray
+    bucket: int
+    m_loc: int
+    style_id: int
+    sb_list: list[bytes]
+    w_sub: np.ndarray
+    wv_sub: np.ndarray
+    cands: np.ndarray
+    cand_slots: np.ndarray
+    dama_lane: np.ndarray
+    has_dama: bool
+    wave_seed: int
+
+
+def _prep_ragged_wave_host(
+    pair_g_global: np.ndarray,
+    pair_cand_slots: np.ndarray,
+    pair_max_ply: np.ndarray,
+    bucket: int,
+    style_id: int,
+    wave_seq: int,
+    *,
+    last_worlds: dict[int, tuple[bytes, np.ndarray, np.ndarray, np.ndarray]],
+    slots: np.ndarray,
+    dama_slot_mask: np.ndarray,
+    k_worlds: int,
+    base_s: int,
+) -> _StagedRaggedWaveHost:
+    """Gather worlds/actions/seeds for one ragged subwave purely on host (safe to overlap with TPU)."""
+    uniq_g, inv_root = np.unique(pair_g_global, return_inverse=True)
+    g_sub = int(uniq_g.size)
+    pair_root_idx = np.ascontiguousarray(inv_root, dtype=np.int32)
+    sb_list: list[bytes] = []
+    w_sub = np.zeros((g_sub, k_worlds, 4, 37), dtype=np.uint8)
+    wv_sub = np.zeros((g_sub, k_worlds), dtype=np.uint8)
+    aids_sub = np.zeros((g_sub, 32), dtype=np.int32)
+    for li, gi in enumerate(uniq_g.tolist()):
+        sb, w_u8, wv_u8, aids = last_worlds[int(slots[gi])]
+        sb_list.append(sb)
+        if int(w_u8.shape[0]) == 1 and k_worlds > 1:
+            w_sub[li] = np.broadcast_to(w_u8, (k_worlds, 4, 37))
+            wv_sub[li] = np.broadcast_to(wv_u8, (k_worlds,))
+        else:
+            w_sub[li] = w_u8[:k_worlds]
+            wv_sub[li] = wv_u8[:k_worlds]
+        aids_sub[li] = aids
+    pair_cand_actions = np.ascontiguousarray(
+        aids_sub[pair_root_idx, pair_cand_slots], dtype=np.int32
+    )
+    min_mp = int(np.min(pair_max_ply))
+    depth_eff = int(np.max(pair_max_ply))
+    has_mixed_depth = min_mp < depth_eff
+    wave_seed = (base_s + int(uniq_g[0]) * 1315423911 + int(wave_seq) * 0x9E3779B97F4A7C15) & (
+        (1 << 64) - 1
+    )
+    dama_pair = dama_slot_mask[pair_g_global, pair_cand_slots]
+    dama_lane = np.repeat(dama_pair, k_worlds).astype(np.bool_, copy=False)
+    return _StagedRaggedWaveHost(
+        pair_g_global=pair_g_global,
+        pair_cand_slots=pair_cand_slots,
+        pair_max_ply=pair_max_ply,
+        bucket=int(bucket),
+        style_id=int(style_id),
+        pair_root_idx=pair_root_idx,
+        sb_list=sb_list,
+        w_sub=w_sub,
+        wv_sub=wv_sub,
+        pair_cand_actions=pair_cand_actions,
+        min_mp=min_mp,
+        depth_eff=depth_eff,
+        has_mixed_depth=has_mixed_depth,
+        wave_seed=wave_seed,
+        dama_lane=dama_lane,
+        has_dama=bool(np.any(dama_pair)),
+    )
+
+
+def _prep_rect_wave_host(
+    sub_idx: np.ndarray,
+    bucket: int,
+    m_loc: int,
+    style_id: int,
+    *,
+    last_worlds: dict[int, tuple[bytes, np.ndarray, np.ndarray, np.ndarray]],
+    slots: np.ndarray,
+    sl_m: np.ndarray,
+    dama_slot_mask: np.ndarray,
+    k_worlds: int,
+    base_s: int,
+) -> _StagedRectWaveHost:
+    """Gather worlds/actions/seeds for one rectangular subwave purely on host."""
+    gs = int(sub_idx.size)
+    cands = np.full((gs, m_loc), -1, dtype=np.int32)
+    cand_slots = np.zeros((gs, m_loc), dtype=np.int32)
+    dama_cand = np.zeros((gs, m_loc), dtype=np.bool_)
+    sb_list: list[bytes] = []
+    w_sub = np.zeros((gs, k_worlds, 4, 37), dtype=np.uint8)
+    wv_sub = np.zeros((gs, k_worlds), dtype=np.uint8)
+    for li, gi in enumerate(sub_idx):
+        sb, w_u8, wv_u8, aids = last_worlds[int(slots[gi])]
+        sb_list.append(sb)
+        if int(w_u8.shape[0]) == 1 and k_worlds > 1:
+            w_sub[li] = np.broadcast_to(w_u8, (k_worlds, 4, 37))
+            wv_sub[li] = np.broadcast_to(wv_u8, (k_worlds,))
+        else:
+            w_sub[li] = w_u8[:k_worlds]
+            wv_sub[li] = wv_u8[:k_worlds]
+        picks = np.flatnonzero(sl_m[gi])[:m_loc]
+        for si, pk in enumerate(picks):
+            pk_i = int(pk)
+            cand_slots[li, si] = pk_i
+            cands[li, si] = int(aids[pk_i])
+            if bool(dama_slot_mask[int(gi), pk_i]):
+                dama_cand[li, si] = True
+    n_lanes = gs * m_loc * k_worlds
+    dama_lane = (
+        np.broadcast_to(dama_cand[:, :, None], (gs, m_loc, k_worlds)).reshape(n_lanes).copy()
+    )
+    wave_seed = (base_s + int(sub_idx[0]) * 1315423911) & ((1 << 64) - 1)
+    return _StagedRectWaveHost(
+        sub_idx=sub_idx,
+        bucket=int(bucket),
+        m_loc=int(m_loc),
+        style_id=int(style_id),
+        sb_list=sb_list,
+        w_sub=w_sub,
+        wv_sub=wv_sub,
+        cands=cands,
+        cand_slots=cand_slots,
+        dama_lane=dama_lane,
+        has_dama=bool(np.any(dama_cand)),
+        wave_seed=wave_seed,
+    )
+
+
+class _AsyncStage2H2DPipeline:
+    """Double-buffered / pipelined async H2D + TPU dispatch helper (bit-exact FIFO order).
+
+    Overlaps chunk `i+1` host staging & `jax.device_put` behind active TPU evaluation of
+    chunk `i` when an executor is supplied and `len(items) > 1`, falling back cleanly to
+    zero-overhead inline execution for single chunks or synchronous mode.
+    """
+
+    def __init__(self, executor: ThreadPoolExecutor | None) -> None:
+        self._exec = executor
+
+    def run_pipelined(
+        self,
+        items: list[Any],
+        make_stage_and_enqueue_fn: Callable[[Any], Callable[[], Any]],
+        drain_fn: Callable[[Any, Any], None],
+    ) -> None:
+        """Execute `items` with 1-step-ahead async H2D/TPU overlap and exception-safe drain."""
+        if not items:
+            return
+        use_async = (self._exec is not None) and (len(items) > 1)
+        inflight: tuple[Any, Any] | None = None
+        try:
+            for item in items:
+                runner = make_stage_and_enqueue_fn(item)
+                if use_async:
+                    assert self._exec is not None
+                    cur_handle: Any = self._exec.submit(runner)
+                else:
+                    cur_handle = runner()
+                if inflight is not None:
+                    prev_item, prev_handle = inflight
+                    inflight = None
+                    prev_out = (
+                        prev_handle.result() if isinstance(prev_handle, Future) else prev_handle
+                    )
+                    drain_fn(prev_item, prev_out)
+                inflight = (item, cur_handle)
+            if inflight is not None:
+                prev_item, prev_handle = inflight
+                inflight = None
+                prev_out = prev_handle.result() if isinstance(prev_handle, Future) else prev_handle
+                drain_fn(prev_item, prev_out)
+        finally:
+            if inflight is not None and isinstance(inflight[1], Future):
+                wait_futures((inflight[1],))
 
 
 class NativeBeliefSearchAdapter:
@@ -5203,6 +5591,7 @@ class NativeBeliefSearchAdapter:
             else ((not self._is_cpu_platform) and (sharding is not None))
         )
         self._h2d_exec: ThreadPoolExecutor | None = None
+        self._prep_exec: ThreadPoolExecutor | None = None
         self.active_cohort: int = 0
         self._call_seq: int = 0
         self._last_worlds: dict[int, tuple[bytes, np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -5219,11 +5608,20 @@ class NativeBeliefSearchAdapter:
             self._h2d_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="s2-h2d")
         return self._h2d_exec
 
+    def _get_prep_exec(self) -> ThreadPoolExecutor:
+        if self._prep_exec is None:
+            self._prep_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="s2-prep")
+        return self._prep_exec
+
     def close(self) -> None:
         ex = getattr(self, "_h2d_exec", None)
         if ex is not None:
             self._h2d_exec = None
             ex.shutdown(wait=True)
+        pex = getattr(self, "_prep_exec", None)
+        if pex is not None:
+            self._prep_exec = None
+            pex.shutdown(wait=True)
 
     def __del__(self) -> None:
         if not sys.is_finalizing():
@@ -5270,8 +5668,12 @@ class NativeBeliefSearchAdapter:
         enc_is_dev = isinstance(enc_dev, jax.Array)
         enc_host_full = None if enc_is_dev else np.asarray(enc_dev)
         max_b = _INFONCE_G_BUCKETS[-1]
-        for off in range(0, n_real, max_b):
-            end = min(n_real, off + max_b)
+        chunks = [(off, min(n_real, off + max_b)) for off in range(0, n_real, max_b)]
+        ic_exec = self._get_h2d_exec() if (self._async_h2d and len(chunks) > 1) else None
+        ic_pipe = _AsyncStage2H2DPipeline(ic_exec)
+
+        def _make_ic_runner(span: tuple[int, int]) -> Callable[[], Any]:
+            off, end = span
             m_n = end - off
             b_ic = _pick_infonce_g_bucket(m_n)
             w_sub = np.ascontiguousarray(worlds_prop[off:end], dtype=np.uint8)
@@ -5298,16 +5700,26 @@ class NativeBeliefSearchAdapter:
                         )
                     else:
                         e_pad = e_sub
-                if use_phys:
-                    assert phys_pad is not None
-                    w_d, p_d = _device_put_tuple((w_pad, phys_pad), self.sharding)
-                    sc_d = self.infonce_score_fn(self.infonce_params, e_pad, w_d, p_d)
-                else:
-                    (w_d,) = _device_put_tuple((w_pad,), self.sharding)
-                    sc_d = self.infonce_score_fn(self.infonce_params, e_pad, w_d)
-            else:
-                assert enc_host_full is not None
-                e_pad_h = _pad_to_gwave(np.ascontiguousarray(enc_host_full[off:end]), b_ic)
+
+                def _run_ic_dev() -> Any:
+                    assert self.infonce_score_fn is not None and self.infonce_params is not None
+                    if use_phys:
+                        assert phys_pad is not None
+                        w_d, p_d = _device_put_tuple((w_pad, phys_pad), self.sharding)
+                        sc_d = self.infonce_score_fn(self.infonce_params, e_pad, w_d, p_d)
+                    else:
+                        (w_d,) = _device_put_tuple((w_pad,), self.sharding)
+                        sc_d = self.infonce_score_fn(self.infonce_params, e_pad, w_d)
+                    _prefetch_d2h(sc_d)
+                    return sc_d
+
+                return _run_ic_dev
+
+            assert enc_host_full is not None
+            e_pad_h = _pad_to_gwave(np.ascontiguousarray(enc_host_full[off:end]), b_ic)
+
+            def _run_ic_host() -> Any:
+                assert self.infonce_score_fn is not None and self.infonce_params is not None
                 if use_phys:
                     assert phys_pad is not None
                     e_d, w_d, p_d = _device_put_tuple((e_pad_h, w_pad, phys_pad), self.sharding)
@@ -5315,7 +5727,16 @@ class NativeBeliefSearchAdapter:
                 else:
                     e_d, w_d = _device_put_tuple((e_pad_h, w_pad), self.sharding)
                     sc_d = self.infonce_score_fn(self.infonce_params, e_d, w_d)
-            scores_out[off:end] = np.asarray(jax.device_get(sc_d), dtype=np.float32)[:m_n]
+                _prefetch_d2h(sc_d)
+                return sc_d
+
+            return _run_ic_host
+
+        def _drain_ic_chunk(span: tuple[int, int], sc_d: Any) -> None:
+            off, end = span
+            scores_out[off:end] = np.asarray(jax.device_get(sc_d), dtype=np.float32)[: end - off]
+
+        ic_pipe.run_pipelined(chunks, _make_ic_runner, _drain_ic_chunk)
         return scores_out
 
     def sample_worlds(
@@ -5377,6 +5798,16 @@ class NativeBeliefSearchAdapter:
             and enc_dev is not None
             and tok_pub is not None
         )
+        if (
+            (not use_oracle)
+            and (not use_bnet)
+            and self.infonce_score_fn is not None
+            and self.k_prop <= k_worlds
+        ):
+            raise ValueError(
+                f"InfoNCE rescorer requires k_prop > k_worlds "
+                f"(got k_prop={self.k_prop}, k_worlds={k_worlds})"
+            )
         use_infonce = (
             (not use_oracle)
             and (not use_bnet)
@@ -5702,6 +6133,20 @@ class NativeBeliefSearchAdapter:
                         unique_pps=self.infonce_unique_pps,
                         min_ess_frac=self.infonce_min_ess_frac,
                     )
+                    if k_worlds > k2_w:
+                        # Unbiased nested K1 -> K2 subsampling: shuffle valid worlds per root so
+                        # `[:k2_w]` never truncates away tail/defensive worlds behind certainty-first
+                        # Unique-PPS or systematic-resampling order while keeping Stage-1 invariant.
+                        perm_rng = np.random.default_rng(
+                            (base_s ^ 0x9E3779B97F4A7C15) & ((1 << 64) - 1)
+                        )
+                        for r_i in range(n_real):
+                            n_v_i = int(np.sum(wv_real[r_i] > 0))
+                            if n_v_i > 1:
+                                p_i = perm_rng.permutation(n_v_i)
+                                w_real[r_i, :n_v_i] = w_real[r_i, p_i]
+                                wv_real[r_i, :n_v_i] = wv_real[r_i, p_i]
+                                ll_real[r_i, :n_v_i] = ll_real[r_i, p_i]
                     nest_perm = None
 
             if nest_perm is not None:
@@ -5837,6 +6282,7 @@ class NativeBeliefSearchAdapter:
         k_worlds: int,
         *,
         compute_ron_util: bool = True,
+        seed: int | None = None,
     ) -> dict[str, np.ndarray]:
         """Compute DealIn & optional Oorasu V_GRP Ron utility delta ONLY on escalated roots x K2."""
         slots = np.asarray(game_indices, dtype=np.int32).reshape(-1)
@@ -5859,8 +6305,11 @@ class NativeBeliefSearchAdapter:
             else:
                 w_sub[li] = w_u8[:k_worlds]
                 wv_sub[li] = wv_u8[:k_worlds]
-        self._call_seq += 1
-        base_s = (self.seed ^ (self._call_seq * 0x632BE59BD9B4E019)) & ((1 << 64) - 1)
+        if seed is not None:
+            base_s = int(seed) & ((1 << 64) - 1)
+        else:
+            self._call_seq += 1
+            base_s = (self.seed ^ (self._call_seq * 0x632BE59BD9B4E019)) & ((1 << 64) - 1)
         inject_batch_fn = getattr(self.mext, "inject_worlds_priv_extra_and_dealin_batch", None)
         if inject_batch_fn is not None:
             try:
@@ -6081,22 +6530,29 @@ class NativeBeliefSearchAdapter:
         active_slots: list[dict[str, Any] | None] = [None, None]
         in_flight: deque[int] = deque()
         ragged_wave_seq = 0
+        prefetched_wave: tuple[str, Future[Any]] | None = None
 
         has_pack_pub = hasattr(self.sp, "pack_slot_flat_pub_u32")
         has_pack_pub_idx = hasattr(self.sp, "pack_slot_flat_pub_indexed_u32")
         has_pack_boot = hasattr(self.sp, "pack_slot_flat_boot_u32")
         has_pack_boot_idx = getattr(self.sp, "pack_slot_flat_boot_indexed_u32", None) is not None
         h2d_exec = self._get_h2d_exec() if self._async_h2d else None
+        prep_exec = (
+            self._get_prep_exec()
+            if (self._async_h2d and (len(pending_ragged) + len(pending_rect)) > 1)
+            else None
+        )
         bf16_dtype = (
             self._get_bf16_np_dtype()
             if (self._stage2_pub_split_specs or self._stage2_boot_split_specs)
             else None
         )
 
+        def _has_pending_waves() -> bool:
+            return (prefetched_wave is not None) or bool(pending_ragged) or bool(pending_rect)
+
         def _should_overlap_h2d() -> bool:
-            return (h2d_exec is not None) and (
-                (len(in_flight) > 0) or bool(pending_ragged) or bool(pending_rect)
-            )
+            return (h2d_exec is not None) and ((len(in_flight) > 0) or _has_pending_waves())
 
         def _resolve_fut(obj: Any) -> Any:
             return obj.result() if isinstance(obj, Future) else obj
@@ -6344,23 +6800,23 @@ class NativeBeliefSearchAdapter:
             for idx_s in range(len(sub_specs) - 1, -1, -1):
                 future_buckets[idx_s] = set(seen_after)
                 seen_after.add(sub_specs[idx_s][1])
+            overlap_each = (h2d_exec is not None) and (len(sub_specs) > 1 or _should_overlap_h2d())
             sub_ls: list[np.ndarray] = []
-            runners: list[Callable[[], Any]] = []
+            handles: list[Any] = []
             for idx_s, (sub_l, b_s, p_obj, ban_ws) in enumerate(sub_specs):
                 need_cp = (self._is_cpu_platform and len(sub_specs) > 1) or (
                     b_s in future_buckets[idx_s]
                 )
                 sub_ls.append(sub_l)
-                runners.append(
-                    _prep_single_style_actor_call(
-                        slot_id, b_s, p_obj, sub_l, ban_rii=ban_ws, copy_buf=need_cp
-                    )
+                runner = _prep_single_style_actor_call(
+                    slot_id, b_s, p_obj, sub_l, ban_rii=ban_ws, copy_buf=need_cp
                 )
-
-            def _run_all() -> list[Any]:
-                return [r() for r in runners]
-
-            return ("multi", (sub_ls, _submit_or_run(_run_all)))
+                if overlap_each:
+                    assert h2d_exec is not None
+                    handles.append(h2d_exec.submit(runner))
+                else:
+                    handles.append(runner())
+            return ("multi", (sub_ls, handles))
 
         use_all_seats_root_style = (
             (kw_style_map is None)
@@ -6388,8 +6844,9 @@ class NativeBeliefSearchAdapter:
             n_active: int = -1,
             style_id: int = 0,
             filter_paused: bool = False,
+            has_dama_hint: bool | None = None,
         ) -> Any:
-            has_dama = bool(np.any(dama_lane))
+            has_dama = bool(np.any(dama_lane)) if has_dama_hint is None else bool(has_dama_hint)
             if kw_style_map is None and (style_id == 0 or use_all_seats_root_style):
                 single_p = (
                     self.actor_params if style_id == 0 else self.style_actor_params[style_id - 1]
@@ -6528,7 +6985,10 @@ class NativeBeliefSearchAdapter:
             acts = np.zeros((n_lanes,), dtype=np.int32)
             sub_ls, futs_obj = payload
             if sub_ls:
-                tpu_futs = _resolve_fut(futs_obj)
+                if isinstance(futs_obj, list):
+                    tpu_futs = [_resolve_fut(f_item) for f_item in futs_obj]
+                else:
+                    tpu_futs = _resolve_fut(futs_obj)
                 got_list = jax.device_get(tpu_futs)
                 for sub_l, got in zip(sub_ls, got_list):
                     acts[sub_l] = np.asarray(got, dtype=np.int32)[: int(sub_l.size)]
@@ -6578,18 +7038,15 @@ class NativeBeliefSearchAdapter:
                     return True
 
             sv_f = self.sp.get_slot_views(slot_id)
-            leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
-            open_f = (np.asarray(sv_f["active"][:n_lanes]) > 0).copy()
-            lat_f = (np.asarray(sv_f["latched"][:n_lanes]) > 0).copy()
+            open_f = np.asarray(sv_f["active"][:n_lanes]) > 0
             open_idx = np.flatnonzero(open_f).astype(np.int32)
             if open_idx.size == 0:
+                leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
+                lat_f = (np.asarray(sv_f["latched"][:n_lanes]) > 0).copy()
                 _scatter_leaf(st, leaf_u, lat_f)
                 return False
 
             b_vp = _pick_s2_bucket(int(open_idx.size), self.s2_buckets)
-            r_seat_vp = np.asarray(sv_f["root_seat"], dtype=np.int32)[open_idx]
-            a_seat_vp = np.asarray(sv_f["actor_seat"], dtype=np.int32)[open_idx]
-            rel_seat_vp = ((r_seat_vp - a_seat_vp) & 3).astype(np.int32)
             vpub_flat_fn = self.stage2_vpub_flat_jits.get(b_vp)
             if vpub_flat_fn is not None and has_pack_pub_idx:
                 flat_vp = np.asarray(
@@ -6642,26 +7099,34 @@ class NativeBeliefSearchAdapter:
                 raise RuntimeError(
                     "open_leaf_mode='vpub_actor' requires stage2_vpub_flat_jits or stage2_vpub_fn"
                 )
+            # Defer host metadata copies until after async vpub H2D+TPU is already submitted.
+            r_seat_vp = np.asarray(sv_f["root_seat"], dtype=np.int32)[open_idx]
+            a_seat_vp = np.asarray(sv_f["actor_seat"], dtype=np.int32)[open_idx]
+            rel_seat_vp = ((r_seat_vp - a_seat_vp) & 3).astype(np.int32)
+            leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
+            lat_f = (np.asarray(sv_f["latched"][:n_lanes]) > 0).copy()
             st["phase"] = "vpub"
             st["fut"] = vpub_fut
             st["boot_open_idx"] = open_idx
             st["vpub_rel_seat"] = rel_seat_vp
             st["leaf_u"] = leaf_u
-            st["open_f"] = open_f
+            st["open_f"] = open_f.copy()
             st["lat_f"] = lat_f
             return True
 
         def _finish_to_boot_or_write(slot_id: int, st: dict[str, Any]) -> bool:
             n_lanes = int(st["n_lanes"])
             sv_f = self.sp.get_slot_views(slot_id)
-            leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
-            open_f = (np.asarray(sv_f["active"][:n_lanes]) > 0).copy()
-            lat_f = (np.asarray(sv_f["latched"][:n_lanes]) > 0).copy()
+            open_f = np.asarray(sv_f["active"][:n_lanes]) > 0
             # 100% latched at depth D: skip leaf evaluation completely (0.00 ms).
             if not bool(np.any(open_f)):
+                leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
+                lat_f = (np.asarray(sv_f["latched"][:n_lanes]) > 0).copy()
                 _scatter_leaf(st, leaf_u, lat_f)
                 return False
             if open_leaf_mode == "vgrp_only":
+                leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
+                lat_f = (np.asarray(sv_f["latched"][:n_lanes]) > 0).copy()
                 if vgrp_oracle is None:
                     raise RuntimeError(
                         "open_leaf_mode='vgrp_only' requires vgrp_oracle (--vgrp-ckpt); "
@@ -6812,86 +7277,102 @@ class NativeBeliefSearchAdapter:
                         return fut
 
                     boot_fut = _submit_or_run(_run_boot_sv_f)
+            # Defer host metadata copies until after async boot H2D+TPU is already submitted.
+            leaf_u = np.asarray(sv_f["leaf_util"][:n_lanes], dtype=np.float32).copy()
+            lat_f = (np.asarray(sv_f["latched"][:n_lanes]) > 0).copy()
             st["phase"] = "boot"
             st["fut"] = boot_fut
             st["boot_open_idx"] = boot_open_idx
             st["leaf_u"] = leaf_u
-            st["open_f"] = open_f
+            st["open_f"] = open_f.copy()
             st["lat_f"] = lat_f
             return True
 
+        def _kick_prefetch_next_wave() -> None:
+            nonlocal prefetched_wave, ragged_wave_seq
+            if prep_exec is None or prefetched_wave is not None:
+                return
+            if pending_ragged:
+                pg_n, pcs_n, pmp_n, bucket_n, style_id_n = pending_ragged.popleft()
+                ragged_wave_seq += 1
+                seq_n = ragged_wave_seq
+                prefetched_wave = (
+                    "ragged",
+                    prep_exec.submit(
+                        _prep_ragged_wave_host,
+                        pg_n,
+                        pcs_n,
+                        pmp_n,
+                        bucket_n,
+                        style_id_n,
+                        seq_n,
+                        last_worlds=self._last_worlds,
+                        slots=slots,
+                        dama_slot_mask=dama_slot_mask,
+                        k_worlds=k_worlds,
+                        base_s=base_s,
+                    ),
+                )
+            elif pending_rect:
+                sub_idx_n, bucket_n, m_loc_n, style_id_n = pending_rect.popleft()
+                prefetched_wave = (
+                    "rect",
+                    prep_exec.submit(
+                        _prep_rect_wave_host,
+                        sub_idx_n,
+                        bucket_n,
+                        m_loc_n,
+                        style_id_n,
+                        last_worlds=self._last_worlds,
+                        slots=slots,
+                        sl_m=sl_m,
+                        dama_slot_mask=dama_slot_mask,
+                        k_worlds=k_worlds,
+                        base_s=base_s,
+                    ),
+                )
+
         def _start_ragged_subwave(
-            slot_id: int,
-            pair_g_global: np.ndarray,
-            pair_cand_slots: np.ndarray,
-            pair_max_ply: np.ndarray,
-            bucket: int,
-            style_id: int = 0,
+            slot_id: int, pkt: _StagedRaggedWaveHost
         ) -> dict[str, Any] | None:
-            nonlocal ragged_wave_seq
-            ragged_wave_seq += 1
-            uniq_g, inv_root = np.unique(pair_g_global, return_inverse=True)
-            g_sub = int(uniq_g.size)
-            pair_root_idx = np.ascontiguousarray(inv_root, dtype=np.int32)
-            sb_list: list[bytes] = []
-            w_sub = np.zeros((g_sub, k_worlds, 4, 37), dtype=np.uint8)
-            wv_sub = np.zeros((g_sub, k_worlds), dtype=np.uint8)
-            aids_sub = np.zeros((g_sub, 32), dtype=np.int32)
-            for li, gi in enumerate(uniq_g.tolist()):
-                sb, w_u8, wv_u8, aids = self._last_worlds[int(slots[gi])]
-                sb_list.append(sb)
-                if int(w_u8.shape[0]) == 1 and k_worlds > 1:
-                    w_sub[li] = np.broadcast_to(w_u8, (k_worlds, 4, 37))
-                    wv_sub[li] = np.broadcast_to(wv_u8, (k_worlds,))
-                else:
-                    w_sub[li] = w_u8[:k_worlds]
-                    wv_sub[li] = wv_u8[:k_worlds]
-                aids_sub[li] = aids
-            pair_cand_actions = np.ascontiguousarray(
-                aids_sub[pair_root_idx, pair_cand_slots], dtype=np.int32
-            )
-            min_mp = int(np.min(pair_max_ply))
-            depth_eff = int(np.max(pair_max_ply))
-            has_mixed_depth = min_mp < depth_eff
-            wave_seed = (
-                base_s + int(uniq_g[0]) * 1315423911 + ragged_wave_seq * 0x9E3779B97F4A7C15
-            ) & ((1 << 64) - 1)
             n_active = int(
                 self.sp.load_stage2_wave_ragged(
                     slot_id,
-                    sb_list,
-                    w_sub,
-                    pair_root_idx,
-                    pair_cand_actions,
-                    world_valid=wv_sub,
+                    pkt.sb_list,
+                    pkt.w_sub,
+                    pkt.pair_root_idx,
+                    pkt.pair_cand_actions,
+                    world_valid=pkt.wv_sub,
                     pair_max_ply=(
-                        np.ascontiguousarray(pair_max_ply, dtype=np.int32) if min_mp > 0 else None
+                        np.ascontiguousarray(pkt.pair_max_ply, dtype=np.int32)
+                        if pkt.min_mp > 0
+                        else None
                     ),
-                    wave_seed=wave_seed,
+                    wave_seed=pkt.wave_seed,
                     payoff=self.payoff,
-                    active_bucket=bucket,
+                    active_bucket=pkt.bucket,
                 )
             )
-            n_pairs = int(pair_g_global.size)
-            n_lanes = n_pairs * k_worlds
-            dama_pair = dama_slot_mask[pair_g_global, pair_cand_slots]
-            dama_lane = np.repeat(dama_pair, k_worlds).astype(np.bool_, copy=False)
+            n_lanes = int(pkt.pair_g_global.size) * k_worlds
             sub_opp_p = (
-                self.actor_params if style_id == 0 else self.style_actor_params[style_id - 1]
+                self.actor_params
+                if pkt.style_id == 0
+                else self.style_actor_params[pkt.style_id - 1]
             )
             st: dict[str, Any] = {
                 "is_ragged": True,
-                "pair_g_global": pair_g_global,
-                "pair_cand_slots": pair_cand_slots,
-                "bucket": bucket,
-                "style_id": int(style_id),
+                "pair_g_global": pkt.pair_g_global,
+                "pair_cand_slots": pkt.pair_cand_slots,
+                "bucket": pkt.bucket,
+                "style_id": pkt.style_id,
                 "subwave_opp_params": sub_opp_p,
-                "dama_lane": dama_lane,
+                "dama_lane": pkt.dama_lane,
+                "has_dama": pkt.has_dama,
                 "n_lanes": n_lanes,
                 "n_active": n_active,
-                "min_depth": min_mp,
-                "depth_eff": depth_eff,
-                "has_mixed_depth": has_mixed_depth,
+                "min_depth": pkt.min_mp,
+                "depth_eff": pkt.depth_eff,
+                "has_mixed_depth": pkt.has_mixed_depth,
                 "ply": 0,
                 "cleanup_ply": 0,
                 "cleanup_nonhero_idx": None,
@@ -6903,51 +7384,27 @@ class NativeBeliefSearchAdapter:
                 "open_f": None,
                 "lat_f": None,
             }
-            if n_active == 0 or depth_eff <= 0:
+            if n_active == 0 or pkt.depth_eff <= 0:
                 if _finish_to_boot_or_write(slot_id, st):
                     return st
                 return None
             st["fut"] = _launch_actor(
                 slot_id,
-                bucket,
+                pkt.bucket,
                 n_lanes,
-                dama_lane,
+                pkt.dama_lane,
                 ply=0,
                 n_active=n_active,
-                style_id=style_id,
+                style_id=pkt.style_id,
                 filter_paused=False,
+                has_dama_hint=pkt.has_dama,
             )
             return st
 
-        def _start_subwave(
-            slot_id: int, sub_idx: np.ndarray, bucket: int, m_loc: int, style_id: int = 0
-        ) -> dict[str, Any] | None:
-            gs = int(sub_idx.size)
-            cands = np.full((gs, m_loc), -1, dtype=np.int32)
-            cand_slots = np.zeros((gs, m_loc), dtype=np.int32)
-            dama_cand = np.zeros((gs, m_loc), dtype=np.bool_)
-            sb_list: list[bytes] = []
-            w_sub = np.zeros((gs, k_worlds, 4, 37), dtype=np.uint8)
-            wv_sub = np.zeros((gs, k_worlds), dtype=np.uint8)
-            for li, gi in enumerate(sub_idx):
-                sb, w_u8, wv_u8, aids = self._last_worlds[int(slots[gi])]
-                sb_list.append(sb)
-                if int(w_u8.shape[0]) == 1 and k_worlds > 1:
-                    w_sub[li] = np.broadcast_to(w_u8, (k_worlds, 4, 37))
-                    wv_sub[li] = np.broadcast_to(wv_u8, (k_worlds,))
-                else:
-                    w_sub[li] = w_u8[:k_worlds]
-                    wv_sub[li] = wv_u8[:k_worlds]
-                picks = np.flatnonzero(sl_m[gi])[:m_loc]
-                for si, pk in enumerate(picks):
-                    pk_i = int(pk)
-                    cand_slots[li, si] = pk_i
-                    cands[li, si] = int(aids[pk_i])
-                    if bool(dama_slot_mask[int(gi), pk_i]):
-                        dama_cand[li, si] = True
+        def _start_subwave(slot_id: int, pkt: _StagedRectWaveHost) -> dict[str, Any] | None:
             load_kw: dict[str, Any] = {
-                "world_valid": wv_sub,
-                "wave_seed": (base_s + int(sub_idx[0]) * 1315423911) & ((1 << 64) - 1),
+                "world_valid": pkt.wv_sub,
+                "wave_seed": pkt.wave_seed,
                 "payoff": self.payoff,
             }
             if self._load_wave_supports_active_bucket is not False:
@@ -6955,10 +7412,10 @@ class NativeBeliefSearchAdapter:
                     n_active = int(
                         self.sp.load_stage2_wave(
                             slot_id,
-                            sb_list,
-                            w_sub,
-                            cands,
-                            active_bucket=bucket,
+                            pkt.sb_list,
+                            pkt.w_sub,
+                            pkt.cands,
+                            active_bucket=pkt.bucket,
                             **load_kw,
                         )
                     )
@@ -6966,36 +7423,38 @@ class NativeBeliefSearchAdapter:
                 except TypeError:
                     self._load_wave_supports_active_bucket = False
                     n_active = int(
-                        self.sp.load_stage2_wave(slot_id, sb_list, w_sub, cands, **load_kw)
+                        self.sp.load_stage2_wave(
+                            slot_id, pkt.sb_list, pkt.w_sub, pkt.cands, **load_kw
+                        )
                     )
             else:
-                n_active = int(self.sp.load_stage2_wave(slot_id, sb_list, w_sub, cands, **load_kw))
-            n_lanes = gs * m_loc * k_worlds
-            dama_lane = (
-                np.broadcast_to(dama_cand[:, :, None], (gs, m_loc, k_worlds))
-                .reshape(n_lanes)
-                .copy()
-            )
+                n_active = int(
+                    self.sp.load_stage2_wave(slot_id, pkt.sb_list, pkt.w_sub, pkt.cands, **load_kw)
+                )
+            n_lanes = int(pkt.sub_idx.size) * pkt.m_loc * k_worlds
             has_deep = (
                 deep_mask is not None
                 and int(deep_mask.shape[0]) == g_cnt
                 and oo_depth > 0
-                and bool(np.any(deep_mask[sub_idx]))
+                and bool(np.any(deep_mask[pkt.sub_idx]))
             )
             depth_eff = oo_depth if has_deep else int(rollout_depth)
             sub_opp_p = (
-                self.actor_params if style_id == 0 else self.style_actor_params[style_id - 1]
+                self.actor_params
+                if pkt.style_id == 0
+                else self.style_actor_params[pkt.style_id - 1]
             )
             st: dict[str, Any] = {
                 "is_ragged": False,
-                "sub_idx": sub_idx,
-                "bucket": bucket,
-                "m_sh": m_loc,
-                "style_id": int(style_id),
+                "sub_idx": pkt.sub_idx,
+                "bucket": pkt.bucket,
+                "m_sh": pkt.m_loc,
+                "style_id": pkt.style_id,
                 "subwave_opp_params": sub_opp_p,
-                "cands": cands,
-                "cand_slots": cand_slots,
-                "dama_lane": dama_lane,
+                "cands": pkt.cands,
+                "cand_slots": pkt.cand_slots,
+                "dama_lane": pkt.dama_lane,
+                "has_dama": pkt.has_dama,
                 "n_lanes": n_lanes,
                 "n_active": n_active,
                 "min_depth": depth_eff,
@@ -7017,25 +7476,77 @@ class NativeBeliefSearchAdapter:
                     return st
                 return None
             st["fut"] = _launch_actor(
-                slot_id, bucket, n_lanes, dama_lane, ply=0, n_active=n_active, style_id=style_id
+                slot_id,
+                pkt.bucket,
+                n_lanes,
+                pkt.dama_lane,
+                ply=0,
+                n_active=n_active,
+                style_id=pkt.style_id,
+                has_dama_hint=pkt.has_dama,
             )
             return st
 
         def _refill_slots() -> None:
-            while len(in_flight) < 2 and (pending_ragged or pending_rect):
+            nonlocal prefetched_wave, ragged_wave_seq
+            while len(in_flight) < 2 and _has_pending_waves():
                 free_s = 0 if active_slots[0] is None else 1
                 assert active_slots[free_s] is None
-                if pending_ragged:
+                if prefetched_wave is not None:
+                    w_kind, w_fut = prefetched_wave
+                    prefetched_wave = None
+                    pkt_ready = w_fut.result()
+                    _kick_prefetch_next_wave()
+                    st_n = (
+                        _start_ragged_subwave(free_s, pkt_ready)
+                        if w_kind == "ragged"
+                        else _start_subwave(free_s, pkt_ready)
+                    )
+                elif pending_ragged:
                     pg_n, pcs_n, pmp_n, bucket_n, style_id_n = pending_ragged.popleft()
-                    st_n = _start_ragged_subwave(free_s, pg_n, pcs_n, pmp_n, bucket_n, style_id_n)
+                    ragged_wave_seq += 1
+                    pkt_r = _prep_ragged_wave_host(
+                        pg_n,
+                        pcs_n,
+                        pmp_n,
+                        bucket_n,
+                        style_id_n,
+                        ragged_wave_seq,
+                        last_worlds=self._last_worlds,
+                        slots=slots,
+                        dama_slot_mask=dama_slot_mask,
+                        k_worlds=k_worlds,
+                        base_s=base_s,
+                    )
+                    _kick_prefetch_next_wave()
+                    st_n = _start_ragged_subwave(free_s, pkt_r)
                 else:
                     sub_idx_n, bucket_n, m_loc_n, style_id_n = pending_rect.popleft()
-                    st_n = _start_subwave(free_s, sub_idx_n, bucket_n, m_loc_n, style_id_n)
+                    pkt_q = _prep_rect_wave_host(
+                        sub_idx_n,
+                        bucket_n,
+                        m_loc_n,
+                        style_id_n,
+                        last_worlds=self._last_worlds,
+                        slots=slots,
+                        sl_m=sl_m,
+                        dama_slot_mask=dama_slot_mask,
+                        k_worlds=k_worlds,
+                        base_s=base_s,
+                    )
+                    _kick_prefetch_next_wave()
+                    st_n = _start_subwave(free_s, pkt_q)
                 if st_n is not None:
                     active_slots[free_s] = st_n
                     in_flight.append(free_s)
+            _kick_prefetch_next_wave()
 
         def _drain_pending_h2d_futs() -> None:
+            nonlocal prefetched_wave
+            if prefetched_wave is not None:
+                _, p_fut = prefetched_wave
+                prefetched_wave = None
+                wait_futures((p_fut,))
             for st_rem in active_slots:
                 if st_rem is None:
                     continue
@@ -7050,9 +7561,14 @@ class NativeBeliefSearchAdapter:
                         tag_r in ("indexed", "multi")
                         and isinstance(pay_r, tuple)
                         and len(pay_r) == 2
-                        and isinstance(pay_r[1], Future)
                     ):
-                        wait_futures((pay_r[1],))
+                        sub_f = pay_r[1]
+                        if isinstance(sub_f, Future):
+                            wait_futures((sub_f,))
+                        elif isinstance(sub_f, list):
+                            live_f = tuple(x for x in sub_f if isinstance(x, Future))
+                            if live_f:
+                                wait_futures(live_f)
 
         try:
             _refill_slots()
@@ -7095,6 +7611,7 @@ class NativeBeliefSearchAdapter:
                             n_active=n_steppable,
                             style_id=int(st["style_id"]),
                             filter_paused=filter_paused,
+                            has_dama_hint=bool(st.get("has_dama", False)),
                         )
                         in_flight.append(slot_id)
                     elif _finish_to_boot_or_write(slot_id, st):
@@ -7128,30 +7645,32 @@ class NativeBeliefSearchAdapter:
                 elif st["phase"] == "vpub":
                     u4_seats = np.asarray(jax.device_get(_resolve_fut(st["fut"])), dtype=np.float32)
                     st["fut"] = None
+                    # Refill slot & kick next wave H2D+TPU BEFORE host leaf scatter.
+                    active_slots[slot_id] = None
+                    _refill_slots()
                     open_idx = st["boot_open_idx"]
                     rel_seat_vp = st["vpub_rel_seat"]
-                    leaf_u = st["leaf_u"].copy()
+                    leaf_u = st["leaf_u"]
                     n_o = int(open_idx.size)
                     leaf_u[open_idx] = u4_seats[np.arange(n_o, dtype=np.int32), rel_seat_vp]
                     _scatter_leaf(st, leaf_u, st["lat_f"])
-                    active_slots[slot_id] = None
-                    _refill_slots()
                 else:
                     boot_full = np.asarray(
                         jax.device_get(_resolve_fut(st["fut"])), dtype=np.float32
                     )
                     st["fut"] = None
+                    # Refill slot & kick next wave H2D+TPU BEFORE host leaf scatter.
+                    active_slots[slot_id] = None
+                    _refill_slots()
                     boot_open_idx = st.get("boot_open_idx")
                     if boot_open_idx is not None:
-                        leaf_u = st["leaf_u"].copy()
+                        leaf_u = st["leaf_u"]
                         leaf_u[boot_open_idx] = boot_full[: int(boot_open_idx.size)]
                     else:
                         leaf_u = np.where(
                             st["open_f"], boot_full[: int(st["n_lanes"])], st["leaf_u"]
                         )
                     _scatter_leaf(st, leaf_u, st["lat_f"])
-                    active_slots[slot_id] = None
-                    _refill_slots()
         finally:
             _drain_pending_h2d_futs()
         return {"u_leaf": u_leaf, "leaf_latched": leaf_latched}
@@ -7192,7 +7711,14 @@ def evaluate_search_tpu(
         evaluate_ext_tpu,
     )
     from hydra3_tpu.kernels.dispatch import make_kernel_ops
-    from hydra3_tpu.model import event_gru_forward, forward_model
+    from hydra3_tpu.model import (
+        _apply_cand_direct_post_vmem,
+        _fn_accepts_kwarg,
+        backbone_forward,
+        edit_scorer_forward,
+        event_gru_forward,
+        forward_model,
+    )
     from hydra3_tpu.safetensors_io import load_safetensors_metadata, load_safetensors_params
     from hydra3_tpu.search_opd_tpu import make_stage1_privq_broadcast_fn
     from hydra3_tpu.trainer import boot_val_infer_params_to_dict, pack_boot_val_infer_params
@@ -7230,9 +7756,24 @@ def evaluate_search_tpu(
             metadata=ckpt_meta,
         )
 
-    hero_cfg = _resolve_ckpt_cfg(
+    def _apply_rec_loops(cfg_base: V72ModelConfig, k_req: int) -> V72ModelConfig:
+        k_i = int(k_req)
+        if k_i <= 0 or cfg_base.rec_core_len <= 0 or k_i == cfg_base.rec_loops:
+            return cfg_base
+        with_fn = getattr(cfg_base, "with_rec_loops", None)
+        if callable(with_fn):
+            return with_fn(k_i)
+        return replace(cfg_base, rec_loops=k_i)
+
+    hero_meta: dict[str, str] = (
+        dict(load_safetensors_metadata(cfg.cand_ckpt))
+        if cfg.cand_ckpt and Path(cfg.cand_ckpt).is_file()
+        else {}
+    )
+    hero_ckpt_cfg = _resolve_ckpt_cfg(
         cfg.cand_ckpt, cfg.cand_arch, is_priv_qcritic=False, req_wire_v=wire_v
     )
+    hero_cfg = _apply_rec_loops(hero_ckpt_cfg, cfg.cand_rec_loops)
     cand_is_tiny = str(cfg.cand_arch).strip().lower() == "tiny"
     if str(cfg.cand_arch).strip().lower() in ("", "auto"):
         cfg = replace(cfg, cand_arch=hero_cfg.preset)
@@ -7289,11 +7830,15 @@ def evaluate_search_tpu(
                 evaluate_ext_tpu(ext_cfg, pool=eval_pool, device=dev),
                 cfg,
                 SearchTelemetryAccumulator(),
+                cand_rec_loops=int(hero_cfg.rec_loops),
+                s2_rollout_rec_loops=int(hero_cfg.rec_loops),
             )
             if cfg.json_out:
                 atomic_write_json(cfg.json_out, summary)
             return summary
-        hero_p_0 = jax.device_put(load_safetensors_params(cfg.cand_ckpt, hero_cfg, strict=True), sh)
+        hero_p_0 = jax.device_put(
+            load_safetensors_params(cfg.cand_ckpt, hero_ckpt_cfg, strict=True), sh
+        )
         hero_packer_0 = _make_rollout_packer(hero_cfg, rkops)
         hero_sw_0 = (
             jax.device_put(hero_packer_0(hero_p_0), sh) if hero_packer_0 is not None else None
@@ -7402,11 +7947,14 @@ def evaluate_search_tpu(
                 pool=eval_pool,
                 device=dev,
                 hero_params_override=hero_p_0,
+                hero_cfg_override=hero_ckpt_cfg,
                 hero_action_selector=_hero_0ply_selector,
                 replay_search_meta_fn=coord_0.pop_last_batch_debug if replay_on else None,
             ),
             cfg,
             coord_0.telemetry,
+            cand_rec_loops=int(hero_cfg.rec_loops),
+            s2_rollout_rec_loops=int(hero_cfg.rec_loops),
         )
         if cfg.json_out:
             atomic_write_json(cfg.json_out, summary)
@@ -7428,22 +7976,71 @@ def evaluate_search_tpu(
         privq_cfg = replace(hero_cfg, is_priv_qcritic=True, enable_cand_direct=False)
     privq_rkops = _get_rkops(privq_cfg.directed_graph_bias)
     # P0-08: keep full hero_p_raw (including belief.* params!) for Actor B1/B2 & B-Net encoding.
-    hero_p_raw = jax.device_put(load_safetensors_params(cfg.cand_ckpt, hero_cfg, strict=True), sh)
+    hero_p_raw = jax.device_put(
+        load_safetensors_params(cfg.cand_ckpt, hero_ckpt_cfg, strict=True), sh
+    )
+    _lb_fn_hero = getattr(hero_cfg, "loop_boundary_stage", None)
+    _has_lb0_hero = callable(_lb_fn_hero) and (_lb_fn_hero(0) is not None)
+    if bool(cfg.tactical_only) and float(cfg.loop_kl_exit_thr) > 0.0:
+        print(
+            "[eval-search-tpu] WARNING: --loop-kl-exit-thr is disabled under --tactical-only "
+            "(tactical roots are not gated by non-tactical close_margin; skipping d_kl_root).",
+            flush=True,
+        )
+    tap_stage_km1: int | None = (
+        _lb_fn_hero(hero_cfg.rec_loops - 2)
+        if (
+            (not bool(cfg.tactical_only))
+            and float(cfg.loop_kl_exit_thr) > 0.0
+            and _has_lb0_hero
+            and hero_cfg.rec_loops >= 2
+        )
+        else None
+    )
+    use_loop_kl_exit = tap_stage_km1 is not None
     hero_packer = _make_rollout_packer(hero_cfg, rkops)
     hero_sw = jax.device_put(hero_packer(hero_p_raw), sh) if hero_packer is not None else None
     hero_fwd_p = (
-        {
-            **{
-                k: v
-                for k, v in hero_p_raw.items()
-                if k.startswith(("stem.", "event_gru.", "scorer.", "belief."))
-            },
-            "_stacked_rollout_w": hero_sw,
-        }
-        if hero_sw is not None
-        else hero_p_raw
+        {**hero_p_raw, "_stacked_rollout_w": hero_sw}
+        if (hero_sw is not None and use_loop_kl_exit)
+        else (
+            {
+                **{
+                    k: v
+                    for k, v in hero_p_raw.items()
+                    if k.startswith(("stem.", "event_gru.", "scorer.", "belief."))
+                },
+                "_stacked_rollout_w": hero_sw,
+            }
+            if hero_sw is not None
+            else hero_p_raw
+        )
     )
     hero_inf = jax.jit(lambda p, sw: pack_eval_infer_params(p, hero_cfg, sw))(hero_p_raw, hero_sw)
+
+    # Hook 2: optional distinct Stage-2 rollout loop count (--s2-rollout-rec-loops) while
+    # keeping _hero_fwd_jit and _s2_vpub_jit at full hero_cfg.rec_loops.
+    eff_s2_loops = (
+        int(cfg.s2_rollout_rec_loops)
+        if int(cfg.s2_rollout_rec_loops) > 0
+        else int(hero_cfg.rec_loops)
+    )
+    s2_actor_cfg = (
+        _apply_rec_loops(hero_ckpt_cfg, eff_s2_loops)
+        if hero_ckpt_cfg.rec_core_len > 0
+        else hero_cfg
+    )
+    if s2_actor_cfg != hero_cfg:
+        s2_actor_packer = _make_rollout_packer(s2_actor_cfg, rkops)
+        s2_actor_sw = (
+            jax.device_put(s2_actor_packer(hero_p_raw), sh) if s2_actor_packer is not None else None
+        )
+        s2_actor_inf = jax.jit(lambda p, sw: pack_eval_infer_params(p, s2_actor_cfg, sw))(
+            hero_p_raw, s2_actor_sw
+        )
+    else:
+        s2_actor_packer = hero_packer
+        s2_actor_inf = hero_inf
 
     privq_inf: Any = None
     privq_boot: Any = None
@@ -7477,24 +8074,49 @@ def evaluate_search_tpu(
                     f"vpub_ckpt wire_version mismatch: {vpub_ckpt_str} has "
                     f"wire_version={vpub_wire_v}, expected wire_version={wire_v}"
                 )
-            vpub_cfg = _resolve_ckpt_cfg(
+            vpub_ckpt_cfg = _resolve_ckpt_cfg(
                 vpub_ckpt_str,
                 "tiny" if cand_is_tiny else "auto",
                 is_priv_qcritic=False,
                 req_wire_v=wire_v,
             )
+            vpub_cfg = _apply_rec_loops(vpub_ckpt_cfg, cfg.cand_rec_loops)
             vpub_rkops = _get_rkops(vpub_cfg.directed_graph_bias)
             vpub_packer = _make_rollout_packer(vpub_cfg, vpub_rkops)
             vpub_p_raw = jax.device_put(
-                load_safetensors_params(vpub_ckpt_str, vpub_cfg, strict=True), sh
+                load_safetensors_params(vpub_ckpt_str, vpub_ckpt_cfg, strict=True), sh
             )
             vpub_sw = (
                 jax.device_put(vpub_packer(vpub_p_raw), sh) if vpub_packer is not None else None
             )
             print(
-                f"[eval-search-tpu] loaded Path C4 V_pub (--vpub-ckpt): {vpub_ckpt_str}", flush=True
+                f"[eval-search-tpu] loaded Path C4 V_pub (--vpub-ckpt): {vpub_ckpt_str} "
+                f"(rec_loops={int(vpub_cfg.rec_loops)})",
+                flush=True,
             )
         else:
+            skip_vh_meta = str(hero_meta.get("skip_actor_value_head", "")).strip().lower()
+            vh_trained_meta = str(hero_meta.get("actor_value_head_trained", "")).strip().lower()
+            vpub_trained_meta = str(hero_meta.get("vpub_trained", "")).strip().lower()
+            if skip_vh_meta in ("1", "true", "yes") or vh_trained_meta in ("0", "false", "no"):
+                print(
+                    "[eval-search-tpu] WARNING: --open-leaf-mode=vpub_actor without --vpub-ckpt, "
+                    "and hero checkpoint metadata indicates an untrained Actor ValueHead "
+                    "(skip_actor_value_head=true)! Pass --vpub-ckpt <actor_vpub.safetensors> "
+                    "to avoid uncalibrated open-leaf bootstrap values.",
+                    flush=True,
+                )
+            elif (
+                vpub_trained_meta != "true"
+                and skip_vh_meta not in ("0", "false", "no")
+                and vh_trained_meta not in ("1", "true", "yes")
+            ):
+                print(
+                    "[eval-search-tpu] WARNING: --open-leaf-mode=vpub_actor without --vpub-ckpt, "
+                    "and hero checkpoint metadata has no vpub_trained=true flag (RL actors trained "
+                    "with default --skip-actor-value-head have an untrained ValueHead).",
+                    flush=True,
+                )
             vpub_p_raw, vpub_sw = hero_p_raw, hero_sw
         vpub_boot = jax.jit(lambda p, sw: pack_boot_val_infer_params(p, vpub_cfg, sw))(
             vpub_p_raw, vpub_sw
@@ -7597,18 +8219,22 @@ def evaluate_search_tpu(
             else cfg.resolved_style_arch()
         )
         for s_path in style_ckpts:
-            style_cfg = _resolve_ckpt_cfg(
+            style_ckpt_cfg = _resolve_ckpt_cfg(
                 s_path, style_req_arch, is_priv_qcritic=False, req_wire_v=wire_v
             )
-            if style_cfg != hero_cfg:
+            if style_ckpt_cfg != hero_ckpt_cfg:
                 raise ValueError(
-                    f"rollout_style ckpt {s_path!r} resolved config {style_cfg!r} must match "
-                    f"hero config {hero_cfg!r} to reuse compiled Stage-2 actor JITs with zero shape churn."
+                    f"rollout_style ckpt {s_path!r} resolved config {style_ckpt_cfg!r} must match "
+                    f"hero config {hero_ckpt_cfg!r} to reuse compiled Stage-2 actor JITs with zero shape churn."
                 )
-            sp_raw = jax.device_put(load_safetensors_params(s_path, style_cfg, strict=True), sh)
-            sp_sw = jax.device_put(hero_packer(sp_raw), sh) if hero_packer is not None else None
+            sp_raw = jax.device_put(
+                load_safetensors_params(s_path, style_ckpt_cfg, strict=True), sh
+            )
+            sp_sw = (
+                jax.device_put(s2_actor_packer(sp_raw), sh) if s2_actor_packer is not None else None
+            )
             style_infs.append(
-                jax.jit(lambda p, sw, _sc=style_cfg: pack_eval_infer_params(p, _sc, sw))(
+                jax.jit(lambda p, sw, _sc=s2_actor_cfg: pack_eval_infer_params(p, _sc, sw))(
                     sp_raw, sp_sw
                 )
             )
@@ -7627,7 +8253,15 @@ def evaluate_search_tpu(
             load_bnet_v73_safetensors,
         )
 
-        bnet_p_raw, bnet_cfg, _ = load_bnet_v73_safetensors(cfg.bnet_ckpt.strip(), strict=True)
+        bnet_p_raw, bnet_cfg, bnet_meta = load_bnet_v73_safetensors(
+            cfg.bnet_ckpt.strip(), strict=True
+        )
+        bnet_wire_v = int(bnet_meta.get("wire_version", 6))
+        if bnet_wire_v != wire_v:
+            raise ValueError(
+                f"bnet_ckpt wire_version mismatch: {cfg.bnet_ckpt.strip()} has "
+                f"wire_version={bnet_wire_v}, expected wire_version={wire_v}"
+            )
         if bnet_cfg.enc_dim != hero_cfg.width:
             raise ValueError(f"B-Net enc_dim={bnet_cfg.enc_dim} != Actor width={hero_cfg.width}")
         bnet_params = jax.device_put(bnet_p_raw, sh)
@@ -7782,19 +8416,22 @@ def evaluate_search_tpu(
 
     # Path C1 InfoNCE World Rescorer (lazily imported ONLY when --infonce-rescorer-ckpt is set).
     infonce_ckpt_str = str(cfg.infonce_rescorer_ckpt or "").strip()
-    if infonce_ckpt_str and int(cfg.k_prop) <= int(cfg.k_worlds):
+    k1_w_ic = cfg.resolved_k1_worlds()
+    if infonce_ckpt_str and int(cfg.k_prop) <= k1_w_ic:
         raise ValueError(
-            f"--infonce-rescorer-ckpt={infonce_ckpt_str!r} requires --k-prop > --k-worlds "
-            f"(got k_prop={int(cfg.k_prop)}, k_worlds={int(cfg.k_worlds)})"
+            f"--infonce-rescorer-ckpt={infonce_ckpt_str!r} requires --k-prop > k1_worlds "
+            f"(got k_prop={int(cfg.k_prop)}, k1_worlds={k1_w_ic}, k_worlds={int(cfg.k_worlds)})"
         )
-    use_infonce = bool(infonce_ckpt_str) and (int(cfg.k_prop) > int(cfg.k_worlds))
+    use_infonce = bool(infonce_ckpt_str) and (int(cfg.k_prop) > k1_w_ic)
     infonce_params: Any = None
     infonce_score_jit: Any = None
     ic_use_physics: bool = False
+    ic_meta_loaded: dict[str, str] | None = None
     if infonce_ckpt_str:
         from hydra3_tpu.infonce_rescorer import load_infonce_rescorer, score_worlds
 
         ic_p_raw, ic_cfg, ic_meta = load_infonce_rescorer(infonce_ckpt_str)
+        ic_meta_loaded = dict(ic_meta)
         if int(ic_cfg.actor_width) != int(hero_cfg.width):
             raise ValueError(
                 f"infonce_rescorer_ckpt actor_width mismatch: {infonce_ckpt_str} has "
@@ -7806,6 +8443,24 @@ def evaluate_search_tpu(
                 f"infonce_rescorer_ckpt wire_version mismatch: {infonce_ckpt_str} has "
                 f"wire_version={ic_wire_v}, expected wire_version={wire_v}"
             )
+        if "defensive_frac" in ic_meta:
+            ic_def_frac = float(ic_meta["defensive_frac"])
+            if abs(ic_def_frac - float(cfg.opd_defensive_anchor_frac)) > 1.0e-3:
+                print(
+                    f"[eval-search-tpu] WARNING: InfoNCE checkpoint defensive_frac="
+                    f"{ic_def_frac:.4f} differs from runtime --opd-defensive-anchor-frac="
+                    f"{float(cfg.opd_defensive_anchor_frac):.4f}.",
+                    flush=True,
+                )
+        if "defensive_temp" in ic_meta:
+            ic_def_temp = float(ic_meta["defensive_temp"])
+            if abs(ic_def_temp - float(_DEFENSIVE_WORLD_TEMP)) > 1.0e-3:
+                print(
+                    f"[eval-search-tpu] WARNING: InfoNCE checkpoint defensive_temp="
+                    f"{ic_def_temp:.4f} differs from runtime defensive_temp="
+                    f"{float(_DEFENSIVE_WORLD_TEMP):.4f}.",
+                    flush=True,
+                )
         ic_use_physics = bool(getattr(ic_cfg, "use_physics_feats", False))
         if ic_use_physics and search_pool is None:
             import _mahcu_tpu_ext as mext_ic_chk  # type: ignore[import-not-found]
@@ -7819,7 +8474,7 @@ def evaluate_search_tpu(
         infonce_params = jax.device_put(ic_p_raw, sh)
         print(
             f"[eval-search-tpu] loaded Path C1 InfoNCE rescorer: {infonce_ckpt_str} "
-            f"(k_prop={int(cfg.k_prop)} -> k2={int(cfg.k_worlds)}, "
+            f"(k_prop={int(cfg.k_prop)} -> k1={k1_w_ic}, k2={int(cfg.k_worlds)}, "
             f"temp={float(cfg.infonce_temp):.3f}, physics={int(ic_use_physics)})",
             flush=True,
         )
@@ -7856,6 +8511,37 @@ def evaluate_search_tpu(
 
             infonce_score_jit = _infonce_score_jit
 
+    eff_b2_bias = cfg.resolved_b2_logit_bias(hero_meta=hero_meta, ic_meta=ic_meta_loaded)
+    if cfg.b2_logit_bias is None:
+        cfg = replace(cfg, b2_logit_bias=eff_b2_bias)
+
+    class _TapRolloutMegaProxy:
+        """Zero-copy trace-time proxy capturing `tap_sb` from `rollout_mega_6l.run_prestacked_sb`."""
+
+        def __init__(self, orig: Any, stage_idx: int, sink: list[jax.Array]) -> None:
+            self._orig = orig
+            self._stage_idx = int(stage_idx)
+            self._sink = sink
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._orig, name)
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            return self._orig(*args, **kwargs)
+
+        def run_prestacked_sb(self, sw: Any, c: Any, r0_sb: jax.Array, **kwargs: Any) -> jax.Array:
+            res = self._orig.run_prestacked_sb(
+                sw, c, r0_sb, tap_stages=(self._stage_idx,), **kwargs
+            )
+            if isinstance(res, tuple) and len(res) == 2:
+                enc_sb, tap_tup = res
+                if isinstance(tap_tup, (tuple, list)) and len(tap_tup) > 0:
+                    self._sink.append(tap_tup[0])
+                elif tap_tup is not None:
+                    self._sink.append(tap_tup)
+                return enc_sb
+            return res
+
     @jax.jit
     def _hero_fwd_jit(
         h_params: Any,
@@ -7868,32 +8554,165 @@ def evaluate_search_tpu(
         cand_feat_u16: jax.Array | None = None,
     ) -> dict[str, jax.Array]:
         tok_bf = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
+        tok_ext_bf = (
+            lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16) if tok_ext_u16 is not None else None
+        )
+        cf_bf = (
+            lax.bitcast_convert_type(cand_feat_u16, jnp.bfloat16)
+            if cand_feat_u16 is not None
+            else None
+        )
         b_sz = tok_bf.shape[0]
+        fwd_extra_kw: dict[str, Any] = {}
+        eff_h_ops = rkops
+        tap_sink: list[jax.Array] = []
+        if use_loop_kl_exit:
+            assert tap_stage_km1 is not None
+            if _fn_accepts_kwarg(forward_model, "tap_stage"):
+                fwd_extra_kw["tap_stage"] = tap_stage_km1
+            else:
+                rm_op = rkops.get("rollout_mega_6l")
+                if (
+                    rm_op is not None
+                    and hasattr(rm_op, "run_prestacked_sb")
+                    and _fn_accepts_kwarg(rm_op.run_prestacked_sb, "tap_stages")
+                ):
+                    eff_h_ops = dict(rkops)
+                    eff_h_ops["rollout_mega_6l"] = _TapRolloutMegaProxy(
+                        rm_op, tap_stage_km1, tap_sink
+                    )
         out = forward_model(
             h_params,
             hero_cfg,
             tok_bf,
-            tokens_ext_bf16=(
-                lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
-                if tok_ext_u16 is not None
-                else None
-            ),
+            tokens_ext_bf16=tok_ext_bf,
             events_u32=ev,
             event_lens=el,
             desc_bk=db,
-            cand_feat_bf16=(
-                lax.bitcast_convert_type(cand_feat_u16, jnp.bfloat16)
-                if cand_feat_u16 is not None
-                else None
-            ),
+            cand_feat_bf16=cf_bf,
             legal_counts=lc,
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=False,
-            kernel_ops=rkops,
+            kernel_ops=eff_h_ops,
+            **fwd_extra_kw,
         )
         assert out.action_logits is not None
-        res: dict[str, jax.Array] = {"action_logits": out.action_logits.astype(jnp.float32)}
+        lg_k = out.action_logits.astype(jnp.float32)
+        res: dict[str, jax.Array] = {"action_logits": lg_k}
+        if use_loop_kl_exit:
+            assert tap_stage_km1 is not None
+            tap_raw: jax.Array | None = getattr(out, "loop_tap", None)
+            if tap_raw is None:
+                tap_raw = getattr(out, "tap_encoded", None)
+            if tap_raw is None and tap_sink:
+                tap_raw = tap_sink[0]
+            if tap_raw is None and _fn_accepts_kwarg(backbone_forward, "tap_stage"):
+                bb_tap = backbone_forward(
+                    h_params,
+                    hero_cfg,
+                    tok_bf,
+                    events_u32=ev,
+                    event_lens=el,
+                    tokens_ext_bf16=tok_ext_bf,
+                    kernel_ops=rkops,
+                    tap_stage=tap_stage_km1,
+                )
+                if isinstance(bb_tap, tuple) and len(bb_tap) == 2:
+                    tap_raw = bb_tap[1]
+            if tap_raw is not None:
+                # Both `rollout_mega_6l` and `backbone_forward` return final-normed true
+                # `with_rec_loops(K-1)` `enc_tap` directly (no duplicate final RMSNorm).
+                tap_norm = tap_raw
+                all_k_fn = rkops.get("edit_scorer_all_k")
+                has_v73_sc = (
+                    ("scorer.w_hero_seat" in h_params)
+                    or ("scorer.chi_geom_emb" in h_params)
+                    or ("scorer.w_cand_feat" in h_params)
+                )
+                ak_v73 = (all_k_fn is not None) and _fn_accepts_kwarg(all_k_fn, "cand_feat_bf16")
+                ak_qp = (all_k_fn is not None) and _fn_accepts_kwarg(all_k_fn, "skip_q_pub_head")
+                use_ak = (all_k_fn is not None) and (
+                    (not (has_v73_sc or cf_bf is not None)) or ak_v73
+                )
+                use_cd_v = (
+                    (not hero_cfg.is_priv_qcritic)
+                    and ("scorer.w_cand_direct" in h_params)
+                    and (cf_bf is not None)
+                )
+                cfg_ak = replace(hero_cfg, logit_softcap=0.0) if use_cd_v else hero_cfg
+                if (
+                    int(tap_norm.shape[1]) != SEQ_LEN
+                    and use_ak
+                    and all_k_fn is not None
+                    and _fn_accepts_kwarg(all_k_fn, "enc_sb")
+                ):
+                    ak_kw: dict[str, Any] = {}
+                    if ak_v73 and cf_bf is not None:
+                        ak_kw["cand_feat_bf16"] = cf_bf
+                    if ak_qp:
+                        ak_kw["skip_q_pub_head"] = True
+                    lg_km1_raw, _, _ = all_k_fn(
+                        h_params,
+                        cfg_ak,
+                        None,
+                        None,
+                        None,
+                        desc_bk=db,
+                        legal_counts=lc,
+                        return_dense_bk=True,
+                        enc_sb=tap_norm,
+                        orig_B=b_sz,
+                        **ak_kw,
+                    )
+                    if use_cd_v:
+                        assert cf_bf is not None
+                        lg_km1_raw = _apply_cand_direct_post_vmem(
+                            h_params,
+                            hero_cfg,
+                            lg_km1_raw,
+                            desc_bk=db,
+                            desc_i8=None,
+                            cand_game_id=None,
+                            cand_offsets=None,
+                            legal_counts=lc,
+                            cand_feat_bf16=cf_bf,
+                            batch_size=b_sz,
+                        )
+                else:
+                    tap_b39 = _unpack_encoded_b39(tap_norm, b_sz)
+                    lg_km1_raw, _, _ = edit_scorer_forward(
+                        h_params,
+                        hero_cfg,
+                        tap_b39,
+                        None,
+                        None,
+                        desc_bk=db,
+                        cand_feat_bf16=cf_bf,
+                        legal_counts=lc,
+                        return_dense_bk=True,
+                        skip_q_pub_head=True,
+                        custom_gather_fn=rkops.get("edit_scorer_gather"),
+                    )
+                lg_km1 = lg_km1_raw.astype(jnp.float32)
+                valid_bk = jnp.arange(32, dtype=jnp.int32)[None, :] < lc.astype(jnp.int32)[:, None]
+                lp_k = jnp.where(
+                    valid_bk,
+                    jax.nn.log_softmax(jnp.where(valid_bk, lg_k, jnp.float32(-1.0e30)), axis=-1),
+                    jnp.float32(-1.0e30),
+                )
+                lp_km1 = jnp.where(
+                    valid_bk,
+                    jax.nn.log_softmax(jnp.where(valid_bk, lg_km1, jnp.float32(-1.0e30)), axis=-1),
+                    jnp.float32(-1.0e30),
+                )
+                pi_k = jnp.where(valid_bk, jnp.exp(lp_k), jnp.float32(0.0))
+                res["d_kl_root"] = jnp.maximum(
+                    jnp.sum(jnp.where(valid_bk, pi_k * (lp_k - lp_km1), jnp.float32(0.0)), axis=-1),
+                    jnp.float32(0.0),
+                )
+            else:
+                res["d_kl_root"] = jnp.zeros((b_sz,), dtype=jnp.float32)
         if use_bnet:
             if out.b2_wait_logits is not None:
                 res["b2_wait_logits"] = out.b2_wait_logits.astype(jnp.float32)
@@ -7922,7 +8741,7 @@ def evaluate_search_tpu(
         lc_safe = jnp.maximum(lc.astype(jnp.int32), jnp.int32(1))
         out = forward_model(
             eval_infer_params_to_dict(h_inf),
-            hero_cfg,
+            s2_actor_cfg,
             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
             tokens_ext_bf16=(
                 lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
@@ -8118,12 +8937,7 @@ def evaluate_search_tpu(
 
         if getattr(mext, "BeliefSearchPool", None) is None:
             raise RuntimeError("`_mahcu_tpu_ext.BeliefSearchPool` missing in this build.")
-        n_cpus = int(os.cpu_count() or 12)
-        n_thr = (
-            int(cfg.num_threads)
-            if int(cfg.num_threads) > 0
-            else (min(24, max(4, n_cpus - 8)) if n_cpus >= 24 else min(24, max(4, n_cpus)))
-        )
+        n_thr = _resolve_belief_search_threads(int(cfg.num_threads))
         if is_v73:
             sp_cpp = mext.BeliefSearchPool(
                 cfg.tables_dir, batch_size=max(512, s2_cap), num_threads=n_thr, wire_version=wire_v
@@ -8259,7 +9073,7 @@ def evaluate_search_tpu(
                             lc_safe = jnp.maximum(meta_i[b_loc : 2 * b_loc], jnp.int32(1))
                             out = forward_model(
                                 eval_infer_params_to_dict(h_inf),
-                                hero_cfg,
+                                s2_actor_cfg,
                                 tok_bf,
                                 tokens_ext_bf16=ext_bf,
                                 events_u32=ev_u,
@@ -8386,7 +9200,7 @@ def evaluate_search_tpu(
                             lc_safe = jnp.maximum(meta_i[b_loc : 2 * b_loc], jnp.int32(1))
                             out = forward_model(
                                 eval_infer_params_to_dict(h_inf),
-                                hero_cfg,
+                                s2_actor_cfg,
                                 tok_bf,
                                 tokens_ext_bf16=ext_bf,
                                 events_u32=ev_u,
@@ -8626,7 +9440,7 @@ def evaluate_search_tpu(
             stage2_pub_split_specs=s2_pub_split_specs,
             stage2_boot_split_specs=s2_boot_split_specs,
             vpub_params=vpub_boot,
-            actor_params=hero_inf,
+            actor_params=s2_actor_inf,
             style_actor_params=style_infs,
             rollout_style_mode=cfg.rollout_style_mode,
             rollout_style_all_seats=bool(cfg.rollout_style_all_seats),
@@ -8697,7 +9511,7 @@ def evaluate_search_tpu(
                     jax.block_until_ready(e_b)
                     enc_wu_map[g_b] = (e_b, b2_b)
             elif use_infonce and "encoded" in h_res:
-                for g_ic in _INFONCE_G_BUCKETS:
+                for g_ic in tuple(dict.fromkeys((*_INFONCE_G_BUCKETS, g_wave_wu))):
                     (wids_wu,) = jax.device_put((np.zeros((g_ic,), dtype=np.int32),), sh)
                     jax.block_until_ready(gather_enc_jit_wu(h_res["encoded"], wids_wu))
             else:
@@ -8943,10 +9757,10 @@ def evaluate_search_tpu(
                             ),
                             sh,
                         )
-                        jax.block_until_ready(afn(hero_inf, ban_wu, *dev_a_wu))
+                        jax.block_until_ready(afn(s2_actor_inf, ban_wu, *dev_a_wu))
                     else:
                         flat_wu = jax.device_put(zero_flat_a, sh)
-                        jax.block_until_ready(afn(hero_inf, flat_wu, ban_wu))
+                        jax.block_until_ready(afn(s2_actor_inf, flat_wu, ban_wu))
                 else:
                     s2_a_raw: tuple[np.ndarray, ...] = (
                         np.zeros((b_wu, 39, 128), dtype=np.uint16),
@@ -8965,11 +9779,13 @@ def evaluate_search_tpu(
                             sh,
                         )
                         jax.block_until_ready(
-                            _s2_actor_jit(hero_inf, *s2_a_in[:5], ban_wu, s2_a_in[5], s2_a_in[6])
+                            _s2_actor_jit(
+                                s2_actor_inf, *s2_a_in[:5], ban_wu, s2_a_in[5], s2_a_in[6]
+                            )
                         )
                     else:
                         s2_a_in = jax.device_put(s2_a_raw, sh)
-                        jax.block_until_ready(_s2_actor_jit(hero_inf, *s2_a_in, ban_wu))
+                        jax.block_until_ready(_s2_actor_jit(s2_actor_inf, *s2_a_in, ban_wu))
                 if warm_s2_vpub and vpub_boot is not None:
                     vfn = vp_flat_map.get(b_wu)
                     if vfn is not None and s2_actor_flat_words.get(b_wu, 0) > 0:
@@ -9026,13 +9842,9 @@ def evaluate_search_tpu(
                             )
                         s2_b_in = jax.device_put(s2_b_raw, sh)
                         jax.block_until_ready(_s2_boot_jit(privq_boot, *s2_b_in))
-        if (
-            (not cfg.host_stage2_post)
-            and (not skip_s1_eval)
-            and (do_s2_wu or (cfg.enable_live_wall_le3_solver and int(cfg.lw_exact_max) >= 0))
+        if (not cfg.host_stage2_post) and (
+            do_s2_wu or (cfg.enable_live_wall_le3_solver and int(cfg.lw_exact_max) >= 0)
         ):
-            assert s1_in_main is not None and q_wu_main is not None and s1_dev_main is not None
-            eq_lg_wu = s1_in_main[8] if has_eq_wu else None
             need_dealin_wu = do_s2_wu and (
                 (bool(cfg.rao_blackwell_ply0_dealin) and k1_w_cfg > k2_w_cfg)
                 or float(cfg.opd_defensive_anchor_frac) > 0.0
@@ -9042,18 +9854,50 @@ def evaluate_search_tpu(
                     and (float(cfg.di_guard_z_min) > 0.0 or cfg.guard_mode == "sparta_ev")
                 )
             )
-            mfmc_wu = 0.0 if bool(cfg.rao_blackwell_ply0_dealin) else 0.90
+            mfmc_wu = 0.0 if (skip_s1_eval or bool(cfg.rao_blackwell_ply0_dealin)) else 0.90
             want_extra_wu = bool(str(cfg.dump_opd_shards_out or "").strip())
-            q_s2_wu = (
-                jnp.zeros((g_wave_wu, k2_w_cfg, 32), dtype=jnp.float32)
-                if oracle_s1_k1_wu
-                else q_wu_main
-            )
-            wn_s2_wu = (
-                jnp.full((g_wave_wu, k2_w_cfg), 1.0 / float(k2_w_cfg), dtype=jnp.float32)
-                if oracle_s1_k1_wu
-                else s1_dev_main[0]
-            )
+            if skip_s1_eval:
+                lg_s2_wu, lc_s2_wu, desc_s2_wu, cb_s2_wu, ct_s2_wu, es_s2_wu, vf_s2_wu, tu_s2_wu = (
+                    jax.device_put(
+                        (
+                            np.zeros((g_wave_wu, 32), dtype=np.float32),
+                            np.ones((g_wave_wu,), dtype=np.int32),
+                            np.full((g_wave_wu, 32, 16), -1, dtype=np.int8),
+                            np.zeros((g_wave_wu, 32), dtype=np.bool_),
+                            np.zeros((g_wave_wu, 32), dtype=np.bool_),
+                            np.ones((g_wave_wu,), dtype=np.float32),
+                            np.ones((g_wave_wu,), dtype=np.float32),
+                            np.full((g_wave_wu,), float(cfg.tau), dtype=np.float32),
+                        ),
+                        sh,
+                    )
+                )
+                eq_lg_wu = lg_s2_wu if has_eq_wu else None
+                q_s2_wu = jax.device_put(np.zeros((g_wave_wu, k2_w_cfg, 32), dtype=np.float32), sh)
+                wn_s2_wu = jax.device_put(
+                    np.full((g_wave_wu, k2_w_cfg), 1.0 / float(k2_w_cfg), dtype=np.float32), sh
+                )
+            else:
+                assert s1_in_main is not None and q_wu_main is not None and s1_dev_main is not None
+                lg_s2_wu = s1_in_main[8]
+                eq_lg_wu = s1_in_main[8] if has_eq_wu else None
+                lc_s2_wu = s1_in_main[4]
+                desc_s2_wu = s1_in_main[3]
+                cb_s2_wu = s1_in_main[9]
+                ct_s2_wu = s1_in_main[10]
+                es_s2_wu = s1_dev_main[1]
+                vf_s2_wu = s1_dev_main[2]
+                tu_s2_wu = s1_dev_main[3]
+                q_s2_wu = (
+                    jnp.zeros((g_wave_wu, k2_w_cfg, 32), dtype=jnp.float32)
+                    if oracle_s1_k1_wu
+                    else q_wu_main
+                )
+                wn_s2_wu = (
+                    jnp.full((g_wave_wu, k2_w_cfg), 1.0 / float(k2_w_cfg), dtype=jnp.float32)
+                    if oracle_s1_k1_wu
+                    else s1_dev_main[0]
+                )
             s2_p_in = jax.device_put(
                 (
                     np.arange(g_wave_wu, dtype=np.int32),
@@ -9071,17 +9915,17 @@ def evaluate_search_tpu(
                 jax.block_until_ready(
                     stage2_post_jit(
                         s2_p_in[0],
-                        s1_in_main[8],
+                        lg_s2_wu,
                         eq_lg_wu,
-                        s1_in_main[4],
-                        s1_in_main[3],
+                        lc_s2_wu,
+                        desc_s2_wu,
                         q_s2_wu,
                         wn_s2_wu,
-                        s1_dev_main[1],
-                        s1_dev_main[2],
-                        s1_in_main[9],
-                        s1_in_main[10],
-                        s1_dev_main[3],
+                        es_s2_wu,
+                        vf_s2_wu,
+                        cb_s2_wu,
+                        ct_s2_wu,
+                        tu_s2_wu,
                         s2_p_in[1],
                         s2_p_in[2],
                         s2_p_in[3],
@@ -9104,6 +9948,7 @@ def evaluate_search_tpu(
                         use_split_half_guard=bool(cfg.use_split_half_guard),
                         di_guard_delta=float(cfg.di_guard_delta),
                         di_guard_z_min=float(cfg.di_guard_z_min),
+                        skip_stage1_privq=bool(skip_s1_eval),
                         return_extra=want_extra_wu,
                         **sparta_wu_kw,
                         **guard_wu_kw,
@@ -9113,17 +9958,17 @@ def evaluate_search_tpu(
                 jax.block_until_ready(
                     stage2_post_jit(
                         s2_p_in[0],
-                        s1_in_main[8],
+                        lg_s2_wu,
                         eq_lg_wu,
-                        s1_in_main[4],
-                        s1_in_main[3],
+                        lc_s2_wu,
+                        desc_s2_wu,
                         q_s2_wu,
                         wn_s2_wu,
-                        s1_dev_main[1],
-                        s1_dev_main[2],
-                        s1_in_main[9],
-                        s1_in_main[10],
-                        s1_dev_main[3],
+                        es_s2_wu,
+                        vf_s2_wu,
+                        cb_s2_wu,
+                        ct_s2_wu,
+                        tu_s2_wu,
                         s2_p_in[1],
                         s2_p_in[2],
                         s2_p_in[3],
@@ -9221,7 +10066,7 @@ def evaluate_search_tpu(
             pool=pool_obj,
             device=dev,
             hero_params_override=hero_p_raw,
-            hero_cfg_override=hero_cfg,
+            hero_cfg_override=hero_ckpt_cfg,
             hero_action_selector=_hero_selector,
             replay_search_meta_fn=coord.pop_last_batch_debug if replay_on else None,
         )
@@ -9236,6 +10081,8 @@ def evaluate_search_tpu(
         cfg,
         coord.telemetry,
         infonce_use_physics=ic_use_physics,
+        cand_rec_loops=int(hero_cfg.rec_loops),
+        s2_rollout_rec_loops=int(s2_actor_cfg.rec_loops),
     )
     if cfg.json_out:
         atomic_write_json(cfg.json_out, summary)
@@ -9278,6 +10125,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             )
         elif f.name in ("cand_ckpt", "opp_type"):
             ap.add_argument(flag, required=True, **({"choices": choices} if choices else {}))
+        elif f.name == "b2_logit_bias":
+            ap.add_argument(
+                flag,
+                type=float,
+                default=None,
+                help=(
+                    "Explicit B2 wait logit bias override (default: None => adopt InfoNCE "
+                    "ic_meta['b2_logit_bias'], else -ln(hero_meta['b2_pos_weight']), else -ln(4.0))."
+                ),
+            )
         elif f.name == "opp_fp32":
             ap.add_argument(flag, action="store_true")
         elif isinstance(f.default, bool):
@@ -9296,6 +10153,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def _print_search_summary(rec: dict[str, Any]) -> None:
+    loop_extra = ""
+    if (
+        float(rec.get("loop_kl_mean", 0.0)) > 0.0
+        or float(rec.get("loop_early_exit_rate", 0.0)) > 0.0
+    ):
+        loop_extra = (
+            f" loop_kl={float(rec.get('loop_kl_mean', 0.0)):.4f}"
+            f"(p90={float(rec.get('loop_kl_p90', 0.0)):.4f})"
+            f" loop_ee={100.0 * float(rec.get('loop_early_exit_rate', 0.0)):.1f}%"
+        )
     print(
         f"[eval-search-tpu] mode={rec.get('search_mode')} opp={rec.get('opp_type')} "
         f"games={rec.get('games_completed', 0)} PL120={float(rec.get('aivat_arena_pl120', 0.0)):+.2f}"
@@ -9306,7 +10173,7 @@ def _print_search_summary(rec: dict[str, Any]) -> None:
         f"ess={float(rec.get('bayes_ess_ratio', 1.0)):.3f} "
         f"jensen={float(rec.get('jensen_gap', 0.0)):.4f} "
         f"riichi_inv={int(rec.get('riichi_invalid_worlds', 0))} "
-        f"cert={int(rec.get('agari_cert_applied', 0))}"
+        f"cert={int(rec.get('agari_cert_applied', 0))}{loop_extra}"
     )
 
 

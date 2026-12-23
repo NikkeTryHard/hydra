@@ -18,6 +18,7 @@
 #include "mahcu/tables.hpp"
 #include "mahcu/token_wire.hpp"
 #include "mahcu/token_wire_v71.hpp"
+#include "mahcu/unseen_pool.hpp"
 #include "mahcu/v72_wire_features_v2.hpp"
 
 namespace mahcu {
@@ -1832,11 +1833,21 @@ inline void encode_actor_tokens_v72(
                 put(34, 125, cl.slot3.shanten_gain);
                 put(34, 126, cl.slot3.best_ukeire_norm);
                 put(34, 127, cl.slot3.yaku_ready);
-                if (cl.best_pon_d >= 0 && cl.best_pon_d < kTileTypes) {
-                    put(cl.best_pon_d, 123, 1.0F);
+                u64 pm = cl.best_pon_mask;
+                while (pm != 0ULL) {
+                    const int f = stage2b_detail::ctz64(pm);
+                    pm &= (pm - 1ULL);
+                    if (f >= 0 && f < kTileTypes) {
+                        put(f, 123, 1.0F);
+                    }
                 }
-                if (cl.best_chi_d >= 0 && cl.best_chi_d < kTileTypes) {
-                    put(cl.best_chi_d, 124, 1.0F);
+                u64 cm = cl.best_chi_mask;
+                while (cm != 0ULL) {
+                    const int f = stage2b_detail::ctz64(cm);
+                    cm &= (cm - 1ULL);
+                    if (f >= 0 && f < kTileTypes) {
+                        put(f, 124, 1.0F);
+                    }
                 }
                 for (int f = 0; f < kTileTypes; ++f) {
                     if (cl_tile_uke[f] > 0U) {
@@ -2161,8 +2172,8 @@ inline void encode_priv_tokens_v72(
     const int ld = static_cast<int>(state.round.last_deck_ix);
     const int nd = static_cast<int>(state.round.next_deck_ix);
     const int wall_rem = clamp_int(nd - ld + 1, 0, 70);
-    const int n_dora =
-        clamp_int(1 + static_cast<int>(state.round.n_kan_doras), 1, kMaxDoraIndicators);
+    const int n_kan_doras = static_cast<int>(state.round.n_kan_doras);
+    const int n_dora = revealed_omote_dora_count(n_kan_doras, rules.enable_kan_dora);
     // Unordered wall multiset counts (never order-dependent!).
     // When privq_factorization_a is enabled (VR-1B), emit strictly the unified unseen wall pool U
     // (live wall + unseen dead wall, excluding revealed omote dora & drawn rinshan tiles) so the
@@ -2178,12 +2189,10 @@ inline void encode_priv_tokens_v72(
             total_kans = kMaxKansPerRound;
         }
         u32 unseen_red_mask = 0U;
-        const int hi_ix = (state.round.per_seat_queues != 0U) ? kFirstDrawIndex : nd;
-        for (int ix = 0; ix <= hi_ix && ix < kPhysicalTiles; ++ix) {
-            const bool is_rev_dora = (ix & 1) == 1 && ix <= kFirstDoraIndicatorIndex &&
-                ix >= kFirstDoraIndicatorIndex - 2 * (n_dora - 1);
-            const bool is_drawn_rinshan = ix >= kRinshanIndex && ix < kRinshanIndex + total_kans;
-            if (is_rev_dora || is_drawn_rinshan) {
+        const int raw_hi = (state.round.per_seat_queues != 0U) ? kFirstDrawIndex : nd;
+        const int hi_c = (raw_hi < kPhysicalTiles) ? raw_hi : (kPhysicalTiles - 1);
+        for (int ix = 0; ix <= hi_c; ++ix) {
+            if (!deck_slot_is_unseen(ix, hi_c, n_kan_doras, total_kans, rules.enable_kan_dora)) {
                 continue;
             }
             const int tile = static_cast<int>(state.round.deck[ix]);

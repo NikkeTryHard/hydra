@@ -11,6 +11,10 @@ namespace mahcu::fast {
 namespace {
 
 constexpr unsigned int kKanBlockThreads = 64;
+constexpr u32 kKanRuleKokushiAnkan = 1U << 0U;
+constexpr u32 kKanRuleKanDora = 1U << 1U;
+constexpr u32 kKanRuleUraDora = 1U << 2U;
+constexpr u32 kKanRuleRedFives = 1U << 3U;
 
 __device__ __forceinline__ u32 kan_face_count(int type, u32 hm, u32 hp, u32 hs, u32 hz) {
     const int g = fast_tile_group(type);
@@ -80,7 +84,11 @@ __device__ __forceinline__ void kan_sub_face(
 __global__ __launch_bounds__(
     kKanBlockThreads,
     16
-) void fast_kan_kernel(DeviceBatch batch, Tables tables, bool enable_kokushi_ankan_chankan) {
+) void fast_kan_kernel(DeviceBatch batch, Tables tables, u32 rule_flags) {
+    const bool enable_kokushi_ankan_chankan = (rule_flags & kKanRuleKokushiAnkan) != 0U;
+    const bool enable_kan_dora = (rule_flags & kKanRuleKanDora) != 0U;
+    const bool enable_ura_dora = (rule_flags & kKanRuleUraDora) != 0U;
+    const bool use_red_fives = (rule_flags & kKanRuleRedFives) != 0U;
     const int tid = static_cast<int>(threadIdx.x);
     const u32 count = *batch.kan_count;
     const u32 chunk = (count + gridDim.x - 1U) / gridDim.x;
@@ -186,12 +194,12 @@ __global__ __launch_bounds__(
 
         if (is_closed_kan) {
             const int g = fast_tile_group(self_type);
-            const bool has_red = ((hz >> static_cast<u32>(21 + g)) & 1U) != 0U;
+            const bool has_red = use_red_fives && (((hz >> static_cast<u32>(21 + g)) & 1U) != 0U);
             tile_for_yaku = (is_five_type(self_type) && has_red &&
                              kan_face_count(self_type, hm, hp, hs, hz) == 0U)
                 ? to_red(self_type)
                 : self_type;
-            if (is_five_type(self_type)) {
+            if (is_five_type(self_type) && has_red) {
                 kan_sub_face(hm_new, hp_new, hs_new, hz_new, to_red(self_type), 1);
                 kan_sub_face(hm_new, hp_new, hs_new, hz_new, self_type, 3);
             } else {
@@ -201,22 +209,25 @@ __global__ __launch_bounds__(
         } else if (is_added_kan) {
             const u16 pon_meld = batch.melds[aosoa_idx(lane, 16, cur * kMaxMelds + pon_slot)];
             pon_src = meld_src(pon_meld);
-            tile_for_yaku =
-                (is_five_type(self_type) && kan_face_count(self_type, hm, hp, hs, hz) == 0U &&
-                 ((hz >> static_cast<u32>(21 + fast_tile_group(self_type))) & 1U) != 0U)
-                ? to_red(self_type)
-                : self_type;
-            if (is_five_type(self_type) && kan_face_count(self_type, hm, hp, hs, hz) == 0U) {
-                kan_sub_face(hm_new, hp_new, hs_new, hz_new, to_red(self_type), 1);
-            } else {
-                kan_sub_face(hm_new, hp_new, hs_new, hz_new, self_type, 1);
-            }
+            const bool has_red = use_red_fives &&
+                (((hz >> static_cast<u32>(21 + fast_tile_group(self_type))) & 1U) != 0U);
+            const bool sub_red = is_five_type(self_type) && has_red &&
+                kan_face_count(self_type, hm, hp, hs, hz) == 0U;
+            tile_for_yaku = sub_red ? to_red(self_type) : self_type;
+            kan_sub_face(
+                hm_new,
+                hp_new,
+                hs_new,
+                hz_new,
+                sub_red ? to_red(self_type) : self_type,
+                1
+            );
         } else {
             const int target = static_cast<int>((flags1 >> 21U) & 0x3FU) - 1;
             const int ttype = fast_tile_type(target);
             tile_for_yaku = target;
             const int g = fast_tile_group(ttype);
-            const bool has_red = ((hz >> static_cast<u32>(21 + g)) & 1U) != 0U;
+            const bool has_red = use_red_fives && (((hz >> static_cast<u32>(21 + g)) & 1U) != 0U);
             if (is_five_type(ttype) && !is_red_tile(target) && has_red) {
                 kan_sub_face(hm_new, hp_new, hs_new, hz_new, ttype, 2);
                 kan_sub_face(hm_new, hp_new, hs_new, hz_new, to_red(ttype), 1);
@@ -259,25 +270,23 @@ __global__ __launch_bounds__(
         }
 
         // All bail-outs passed: commit the kan, dora flips, and replacement draw.
-        if (n_kan_doras < total_n_kan) {
+        auto flip_kan_dora = [&]() {
             n_kan_doras += 1U;
-            if (n_kan_doras < static_cast<u32>(kMaxDoraIndicators)) {
+            if (enable_kan_dora && n_kan_doras < static_cast<u32>(kMaxDoraIndicators)) {
                 const int dora_ix = kFirstDoraIndicatorIndex - 2 * static_cast<int>(n_kan_doras);
                 cm.dora_indicators[n_kan_doras] =
                     static_cast<i8>(__ldg(batch.deck + deck_idx(lane, dora_ix)));
-                cm.ura_dora_indicators[n_kan_doras] =
-                    static_cast<i8>(__ldg(batch.deck + deck_idx(lane, dora_ix - 1)));
+                if (enable_ura_dora) {
+                    cm.ura_dora_indicators[n_kan_doras] =
+                        static_cast<i8>(__ldg(batch.deck + deck_idx(lane, dora_ix - 1)));
+                }
             }
+        };
+        if (n_kan_doras < total_n_kan) {
+            flip_kan_dora();
         }
         if (is_closed_kan) {
-            n_kan_doras += 1U;
-            if (n_kan_doras < static_cast<u32>(kMaxDoraIndicators)) {
-                const int dora_ix = kFirstDoraIndicatorIndex - 2 * static_cast<int>(n_kan_doras);
-                cm.dora_indicators[n_kan_doras] =
-                    static_cast<i8>(__ldg(batch.deck + deck_idx(lane, dora_ix)));
-                cm.ura_dora_indicators[n_kan_doras] =
-                    static_cast<i8>(__ldg(batch.deck + deck_idx(lane, dora_ix - 1)));
-            }
+            flip_kan_dora();
         }
         batch.history[aosoa_idx(lane, kActionHistoryLength, static_cast<int>(round_step))] =
             pack_history_entry(cur, action, -1);
@@ -430,11 +439,11 @@ void launch_fast_kan_with_rules(
     if (blocks == 0U) {
         return;
     }
-    fast_kan_kernel<<<blocks, kKanBlockThreads, 0, stream>>>(
-        batch,
-        tables,
-        rules.enable_kokushi_ankan_chankan
-    );
+    const u32 rule_flags = (rules.enable_kokushi_ankan_chankan ? kKanRuleKokushiAnkan : 0U) |
+        (rules.enable_kan_dora ? kKanRuleKanDora : 0U) |
+        (rules.enable_ura_dora ? kKanRuleUraDora : 0U) |
+        (rules.use_red_fives ? kKanRuleRedFives : 0U);
+    fast_kan_kernel<<<blocks, kKanBlockThreads, 0, stream>>>(batch, tables, rule_flags);
 }
 
 void launch_fast_kan(DeviceBatch batch, Tables tables, cudaStream_t stream) {

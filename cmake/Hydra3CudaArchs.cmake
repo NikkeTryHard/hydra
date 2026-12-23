@@ -99,6 +99,11 @@ endif()
 if(HYDRA3_WERROR)
     list(APPEND HYDRA3_CUDA_FLAGS -Xcompiler=-Werror)
 endif()
+if(MAHCU_NATIVE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    list(APPEND HYDRA3_CUDA_FLAGS
+        $<$<NOT:$<CONFIG:Debug>>:-Xcompiler=-mcpu=native,-mtune=native>
+    )
+endif()
 if(HYDRA3_CUDA_LINEINFO)
     list(APPEND HYDRA3_CUDA_FLAGS --generate-line-info)
 endif()

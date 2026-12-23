@@ -21,6 +21,53 @@
 #include "hydra3/v72/v72_rng.hpp"
 #include "mahcu/search_primitives.hpp"
 
+namespace hydra3::v72 {
+
+// Wire v7 (v7.3-Mini) sidecar extensions for G1-TV capture/commit/gather kernels (STACK: 0).
+struct RlTvV73CaptureExt {
+    const std::uint16_t* tok_ext_b = nullptr;  // optional [B, 39, 16]
+    const std::uint16_t* cand_feat_c = nullptr;  // optional [cap_cands, 16]
+    std::uint16_t* pend_tok_ext = nullptr;  // optional [pend_cap, 39, 16]
+    std::uint16_t* pend_cand_feat16 = nullptr;  // optional [pend_cap, 16]
+    int max_events = kV72MaxEvents;  // 72 (v6) or 96 (v7)
+};
+
+struct RlTvV73CommitExt {
+    const std::uint16_t* pend_tok_ext = nullptr;  // optional [pend_cap, 39, 16]
+    const std::uint16_t* pend_cand_feat16 = nullptr;  // optional [pend_cap, 16]
+    std::uint16_t* ring_tok_ext = nullptr;  // optional [ring_cap, 39, 16]
+    std::uint16_t* ring_cand_feat16 = nullptr;  // optional [ring_cap, 16]
+    std::uint16_t* calib_tok_ext = nullptr;  // optional [calib_cap, 39, 16]
+    std::uint16_t* calib_cand_feat16 = nullptr;  // optional [calib_cap, 16]
+    int max_events = kV72MaxEvents;  // 72 (v6) or 96 (v7)
+};
+
+struct RlTvV73GatherExt {
+    const std::uint16_t* ring_tok_ext = nullptr;  // optional [cap, 39, 16]
+    const std::uint16_t* ring_cand_feat16 = nullptr;  // optional [cap, 16]
+    std::uint16_t* out_tok_ext = nullptr;  // optional [B_tv, 39, 16]
+    std::uint16_t* out_cand_feat16 = nullptr;  // optional [B_tv, 16]
+    int max_events = kV72MaxEvents;  // 72 (v6) or 96 (v7)
+};
+
+void launch_v72_tv_capture_step_v73(
+    const RlTvCaptureArgs& a,
+    const RlTvV73CaptureExt& ext,
+    cudaStream_t stream
+);
+void launch_v72_tv_commit_completed_v73(
+    const RlTvCommitArgs& a,
+    const RlTvV73CommitExt& ext,
+    cudaStream_t stream
+);
+void launch_v72_tv_gather_minibatch_v73(
+    const RlTvGatherArgs& a,
+    const RlTvV73GatherExt& ext,
+    cudaStream_t stream
+);
+
+}  // namespace hydra3::v72
+
 namespace hydra3::v72::detail {
 
 struct V72TerminalCriticRing {
@@ -38,15 +85,19 @@ struct V72TerminalCriticRing {
     int batch_tv = 0;
     bool has_eg = false;
     bool has_dist_q = false;
+    int wire_version = 6;
+    int max_events = kV72MaxEvents;
 
     // Captured per-step rollout meta [T, B] for post-Sweep-1 capture (has full Q_priv!)
     mahcu::LaneRolloutMeta* meta_pre_tb = nullptr;  // [T * B]
 
     // Lock-free flat global pending pool [pend_cap, ...] + per-lane linked list
     std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39 * 144]
-    U32* pend_events = nullptr;  // [pend_cap, 72] (if has_eg)
+    std::uint16_t* pend_tok_ext = nullptr;  // [pend_cap, 39 * 16] (if wire_version >= 7)
+    U32* pend_events = nullptr;  // [pend_cap, max_events] (if has_eg)
     std::int32_t* pend_event_lens = nullptr;  // [pend_cap] (if has_eg)
     std::int8_t* pend_desc16 = nullptr;  // [pend_cap, 16]
+    std::uint16_t* pend_cand_feat16 = nullptr;  // [pend_cap, 16] (if wire_version >= 7)
     std::uint8_t* pend_seat = nullptr;  // [pend_cap]
     float* pend_lambda = nullptr;  // [pend_cap] R-01 per-decision uma_lambda
     int* pend_head = nullptr;  // [B] linked-list head (-1 = empty)
@@ -59,9 +110,11 @@ struct V72TerminalCriticRing {
 
     // Split verified training ring [cap, ...] (strictly training lanes (g&7)!=0)
     std::uint16_t* ring_tok_priv = nullptr;  // [cap, 39 * 144]
-    U32* ring_events = nullptr;  // [cap, 72] (if has_eg)
+    std::uint16_t* ring_tok_ext = nullptr;  // [cap, 39 * 16] (if wire_version >= 7)
+    U32* ring_events = nullptr;  // [cap, max_events] (if has_eg)
     std::int32_t* ring_event_lens = nullptr;  // [cap] (if has_eg)
     std::int8_t* ring_desc16 = nullptr;  // [cap, 16]
+    std::uint16_t* ring_cand_feat16 = nullptr;  // [cap, 16] (if wire_version >= 7)
     std::uint8_t* ring_rank4_rel = nullptr;  // [cap, 4]
     float* ring_hero_u = nullptr;  // [cap]
     float* ring_lambda = nullptr;  // [cap]
@@ -70,9 +123,11 @@ struct V72TerminalCriticRing {
 
     // Split verified held-out calibration ring [calib_cap, ...] (strictly (g&7)==0; 0% leakage!)
     std::uint16_t* calib_tok_priv = nullptr;  // [calib_cap, 39 * 144]
-    U32* calib_events = nullptr;  // [calib_cap, 72] (if has_eg)
+    std::uint16_t* calib_tok_ext = nullptr;  // [calib_cap, 39 * 16] (if wire_version >= 7)
+    U32* calib_events = nullptr;  // [calib_cap, max_events] (if has_eg)
     std::int32_t* calib_event_lens = nullptr;  // [calib_cap] (if has_eg)
     std::int8_t* calib_desc16 = nullptr;  // [calib_cap, 16]
+    std::uint16_t* calib_cand_feat16 = nullptr;  // [calib_cap, 16] (if wire_version >= 7)
     std::uint8_t* calib_rank4_rel = nullptr;  // [calib_cap, 4]
     float* calib_hero_u = nullptr;  // [calib_cap]
     float* calib_lambda = nullptr;  // [calib_cap]
@@ -80,9 +135,11 @@ struct V72TerminalCriticRing {
 
     // Contiguous gathered lc=1 minibatch scratch [batch_tv, ...]
     std::uint16_t* mb_tok_priv = nullptr;  // [batch_tv, 39 * 144]
-    U32* mb_events = nullptr;  // [batch_tv, 72] (if has_eg)
+    std::uint16_t* mb_tok_ext = nullptr;  // [batch_tv, 39 * 16] (if wire_version >= 7)
+    U32* mb_events = nullptr;  // [batch_tv, max_events] (if has_eg)
     std::int32_t* mb_event_lens = nullptr;  // [batch_tv] (if has_eg)
     std::int8_t* mb_desc16 = nullptr;  // [batch_tv, 16]
+    std::uint16_t* mb_cand_feat16 = nullptr;  // [batch_tv, 16] (if wire_version >= 7)
     U32* mb_offsets = nullptr;  // [batch_tv]
     std::uint8_t* mb_lc = nullptr;  // [batch_tv]
     std::uint8_t* mb_rank4_hard = nullptr;  // [batch_tv, 4]
@@ -105,7 +162,9 @@ struct V72TerminalCriticRing {
         int ring_cap,
         bool enable_eg,
         bool enable_dist_q,
-        cudaStream_t stream
+        cudaStream_t stream,
+        int wire_ver = 6,
+        int max_ev = 0
     ) {
         release();
         if (games <= 0 || horizon <= 0 || slots_per_game <= 0 || ring_cap <= 0) {
@@ -122,6 +181,8 @@ struct V72TerminalCriticRing {
         batch_tv = std::min(games, 1024);
         has_eg = enable_eg;
         has_dist_q = enable_dist_q;
+        wire_version = (wire_ver >= 7) ? wire_ver : 6;
+        max_events = (max_ev > 0) ? max_ev : ((wire_version >= 7) ? kV73MaxEvents : kV72MaxEvents);
 
         const Sz tb = static_cast<Sz>(T) * static_cast<Sz>(B);
         const Sz tpc = static_cast<Sz>(train_pend_cap);
@@ -130,6 +191,9 @@ struct V72TerminalCriticRing {
         const Sz cu = static_cast<Sz>(cap);
         const Sz ccu = static_cast<Sz>(calib_cap);
         const Sz bt = static_cast<Sz>(batch_tv);
+        const Sz ev_s = static_cast<Sz>(max_events);
+        constexpr Sz kExtFloats = static_cast<Sz>(kV72SeqLen * kV73TokExtCols);
+        constexpr Sz kCfCols = static_cast<Sz>(kV73CandFeatCols);
         auto mal = [](auto*& p, Sz n, const char* tag) {
             ck_tv(cudaMalloc(&p, n * sizeof(*p)), tag);
         };
@@ -137,8 +201,12 @@ struct V72TerminalCriticRing {
         mal(meta_pre_tb, tb, "tv meta_pre_tb");
 
         mal(pend_tok_priv, pc * static_cast<Sz>(kV72PrivWireFloats), "tv pend_tok");
+        if (wire_version >= 7) {
+            mal(pend_tok_ext, pc * kExtFloats, "tv pend_tok_ext");
+            mal(pend_cand_feat16, pc * kCfCols, "tv pend_cf");
+        }
         if (has_eg) {
-            mal(pend_events, pc * 72U, "tv pend_ev");
+            mal(pend_events, pc * ev_s, "tv pend_ev");
             mal(pend_event_lens, pc, "tv pend_evl");
         }
         mal(pend_desc16, pc * 16U, "tv pend_desc");
@@ -153,8 +221,12 @@ struct V72TerminalCriticRing {
         mal(d_pend_overflow, 1U, "tv pend_ovf");
 
         mal(ring_tok_priv, cu * static_cast<Sz>(kV72PrivWireFloats), "tv ring_tok");
+        if (wire_version >= 7) {
+            mal(ring_tok_ext, cu * kExtFloats, "tv ring_tok_ext");
+            mal(ring_cand_feat16, cu * kCfCols, "tv ring_cf");
+        }
         if (has_eg) {
-            mal(ring_events, cu * 72U, "tv ring_ev");
+            mal(ring_events, cu * ev_s, "tv ring_ev");
             mal(ring_event_lens, cu, "tv ring_evl");
         }
         mal(ring_desc16, cu * 16U, "tv ring_desc");
@@ -165,8 +237,12 @@ struct V72TerminalCriticRing {
         mal(d_gen_verified, 1U, "tv gver");
 
         mal(calib_tok_priv, ccu * static_cast<Sz>(kV72PrivWireFloats), "tv calib_tok");
+        if (wire_version >= 7) {
+            mal(calib_tok_ext, ccu * kExtFloats, "tv calib_tok_ext");
+            mal(calib_cand_feat16, ccu * kCfCols, "tv calib_cf");
+        }
         if (has_eg) {
-            mal(calib_events, ccu * 72U, "tv calib_ev");
+            mal(calib_events, ccu * ev_s, "tv calib_ev");
             mal(calib_event_lens, ccu, "tv calib_evl");
         }
         mal(calib_desc16, ccu * 16U, "tv calib_desc");
@@ -176,8 +252,12 @@ struct V72TerminalCriticRing {
         mal(d_calib_cursor, 1U, "tv ccursor");
 
         mal(mb_tok_priv, bt * static_cast<Sz>(kV72PrivWireFloats), "tv mb_tok");
+        if (wire_version >= 7) {
+            mal(mb_tok_ext, bt * kExtFloats, "tv mb_tok_ext");
+            mal(mb_cand_feat16, bt * kCfCols, "tv mb_cf");
+        }
         if (has_eg) {
-            mal(mb_events, bt * 72U, "tv mb_ev");
+            mal(mb_events, bt * ev_s, "tv mb_ev");
             mal(mb_event_lens, bt, "tv mb_evl");
         }
         mal(mb_desc16, bt * 16U, "tv mb_desc");
@@ -274,9 +354,11 @@ struct V72TerminalCriticRing {
         };
         fr(meta_pre_tb);
         fr(pend_tok_priv);
+        fr(pend_tok_ext);
         fr(pend_events);
         fr(pend_event_lens);
         fr(pend_desc16);
+        fr(pend_cand_feat16);
         fr(pend_seat);
         fr(pend_lambda);
         fr(pend_head);
@@ -287,26 +369,32 @@ struct V72TerminalCriticRing {
         fr(d_calib_free_top);
         fr(d_pend_overflow);
         fr(ring_tok_priv);
+        fr(ring_tok_ext);
         fr(ring_events);
         fr(ring_event_lens);
         fr(ring_desc16);
+        fr(ring_cand_feat16);
         fr(ring_rank4_rel);
         fr(ring_hero_u);
         fr(ring_lambda);
         fr(d_write_cursor);
         fr(d_gen_verified);
         fr(calib_tok_priv);
+        fr(calib_tok_ext);
         fr(calib_events);
         fr(calib_event_lens);
         fr(calib_desc16);
+        fr(calib_cand_feat16);
         fr(calib_rank4_rel);
         fr(calib_hero_u);
         fr(calib_lambda);
         fr(d_calib_cursor);
         fr(mb_tok_priv);
+        fr(mb_tok_ext);
         fr(mb_events);
         fr(mb_event_lens);
         fr(mb_desc16);
+        fr(mb_cand_feat16);
         fr(mb_offsets);
         fr(mb_lc);
         fr(mb_rank4_hard);
@@ -323,6 +411,8 @@ struct V72TerminalCriticRing {
         cap = 0;
         calib_cap = 0;
         batch_tv = 0;
+        wire_version = 6;
+        max_events = kV72MaxEvents;
     }
 
     ~V72TerminalCriticRing() {
@@ -335,6 +425,39 @@ struct V72TerminalCriticRing {
 
     bool enabled() const noexcept {
         return S > 0 && cap > 0 && pend_cap > 0;
+    }
+
+    bool is_v73() const noexcept {
+        return wire_version >= 7;
+    }
+
+    RlTvV73CaptureExt capture_v73_ext(
+        const std::uint16_t* tok_ext_b,
+        const std::uint16_t* cand_feat_c
+    ) const noexcept {
+        return {tok_ext_b, cand_feat_c, pend_tok_ext, pend_cand_feat16, max_events};
+    }
+
+    RlTvV73CommitExt commit_v73_ext() const noexcept {
+        return {
+            pend_tok_ext,
+            pend_cand_feat16,
+            ring_tok_ext,
+            ring_cand_feat16,
+            calib_tok_ext,
+            calib_cand_feat16,
+            max_events
+        };
+    }
+
+    RlTvV73GatherExt gather_v73_ext(bool from_calib = false) const noexcept {
+        return {
+            from_calib ? calib_tok_ext : ring_tok_ext,
+            from_calib ? calib_cand_feat16 : ring_cand_feat16,
+            mb_tok_ext,
+            mb_cand_feat16,
+            max_events
+        };
     }
 };
 
@@ -474,19 +597,25 @@ inline V72TvUniformEval v72_eval_tv_uniform_ema(
     ga.rng_seed = rng_seed;
     ga.rng_step = rng_step;
     ga.rng_stream_id = rng_stream_id;
-    launch_v72_tv_gather_minibatch(ga, stream);
+    launch_v72_tv_gather_minibatch_v73(ga, tv_ring.gather_v73_ext(true), stream);
 
     V72ForwardInput fin{};
     fin.batch = bt;
     fin.total_cands = bt;
     fin.tokens_bf16 = reinterpret_cast<const __nv_bfloat16*>(tv_ring.mb_tok_priv);
+    fin.tok_ext_bf16 = (tv_ring.mb_tok_ext != nullptr)
+        ? reinterpret_cast<const __nv_bfloat16*>(tv_ring.mb_tok_ext)
+        : nullptr;
+    fin.cand_feat_bf16 = (tv_ring.mb_cand_feat16 != nullptr)
+        ? reinterpret_cast<const __nv_bfloat16*>(tv_ring.mb_cand_feat16)
+        : nullptr;
     fin.desc_i8 = tv_ring.mb_desc16;
     fin.offsets = tv_ring.mb_offsets;
     fin.legal_count = tv_ring.mb_lc;
     fin.events_u32 = tv_ring.has_eg ? tv_ring.mb_events : nullptr;
     fin.event_lens = tv_ring.has_eg ? tv_ring.mb_event_lens : nullptr;
-    fin.event_seq_len = tv_ring.has_eg ? kV72MaxEvents : 0;
-    fin.event_stride = tv_ring.has_eg ? kV72MaxEvents : 0;
+    fin.event_seq_len = tv_ring.has_eg ? tv_ring.max_events : 0;
+    fin.event_stride = tv_ring.has_eg ? tv_ring.max_events : 0;
     fin.skip_value_head = false;
     fin.skip_belief_heads = true;
     fin.q_payoff = payoff_vec;

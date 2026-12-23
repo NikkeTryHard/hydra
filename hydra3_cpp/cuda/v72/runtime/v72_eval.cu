@@ -2,6 +2,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -18,6 +19,7 @@
 #include "fast_state.hpp"
 #include "hydra3/ext/epsilon_prism_gpu.hpp"
 #include "hydra3/ext/mortal_v4_gpu.hpp"
+#include "hydra3/io_safetensors.hpp"
 #include "hydra3/v71/checkpoint.hpp"
 #include "hydra3/v71/model.hpp"
 #include "hydra3/v72/v72_eval.hpp"
@@ -28,7 +30,9 @@
 #include "hydra3/v72/v72_search_r34.hpp"
 #include "mahcu/aivat.hpp"
 #include "mahcu/cuda_batch.hpp"
+#include "mahcu/packet_v73.hpp"
 #include "mahcu/tables_io.hpp"
+#include "mahcu/token_wire.hpp"
 #include "mahcu/wall.hpp"
 
 namespace hydra3::v72 {
@@ -52,6 +56,16 @@ std::uint32_t swap_cli_explicit_search_flags(std::uint32_t mask) noexcept {
     g_cli_explicit_search_flags = mask;
     return prev;
 }
+
+void launch_v72_eval_apply_agari_cert_0ply(
+    const std::uint16_t* tok72_compact,
+    const std::int8_t* desc_compact,
+    const std::uint32_t* offsets,
+    const std::uint8_t* lc,
+    float* logits_io,
+    int active_n,
+    cudaStream_t stream
+);
 }  // namespace eval_detail
 
 namespace {
@@ -103,6 +117,191 @@ constexpr std::uint16_t kHfSeenS4 = 0x1000U;
 void ck(cudaError_t err, const char* msg) {
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string(msg) + ": " + cudaGetErrorString(err));
+    }
+}
+
+struct EvalAgariCert0PlyArgs {
+    const std::uint16_t* tok72_compact = nullptr;  // [B, 39, 128] BF16 bit patterns
+    const std::int8_t* desc_compact = nullptr;  // [TC, 16]
+    const U32* offsets = nullptr;  // [B]
+    const std::uint8_t* lc = nullptr;  // [B]
+    float* logits_io = nullptr;  // [TC]
+    int active_n = 0;
+};
+
+// Zero-spill 0-ply RC-7 AgariOrder.CERTIFIED clamp (1 warp/slot, <3 us, STACK: 0).
+// Exact match to search_opd_tpu.py:114-130:
+//   - cb_tsumo = tok[38, 114] > 0.5F (exact 32-bit ura-DP CertBottom Tsumo)
+//   - cb_ron   = (tok[38, 116] > 0.5F) && !(tok[34, 94] > 0.5F) && !(tok[38, 17] > 0.5F)
+//                (strictly non-Riichi & non-Haitei still-4th-ends Ron; NEVER masks Riichi Ron!)
+//   - ct       = tok[38, 115] > 0.5F (guaranteed 1st-place CertTop win)
+// Safety-guarded so an empty/illegal action mask can NEVER occur!
+__global__ void __launch_bounds__(128, 6) v72_eval_apply_agari_cert_0ply_kernel(
+    EvalAgariCert0PlyArgs a
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int slot = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (slot >= a.active_n) {
+        return;
+    }
+    const int lc = static_cast<int>(a.lc[slot]);
+    if (lc < 2) {
+        return;
+    }
+    const Sz slot_base = static_cast<Sz>(slot) * static_cast<Sz>(kV72PublicWireFloats);
+    const Sz m38 = slot_base + 38U * static_cast<Sz>(kV72PublicWireWidth);
+    const Sz s34 = slot_base + 34U * static_cast<Sz>(kV72PublicWireWidth);
+    auto bf_at = [&](Sz idx) noexcept -> float {
+        const __nv_bfloat16 b = *reinterpret_cast<const __nv_bfloat16*>(a.tok72_compact + idx);
+        return __bfloat162float(b);
+    };
+    const bool cb_tsumo = (bf_at(m38 + 114U) > 0.5F);
+    const bool still_4th = (bf_at(m38 + 116U) > 0.5F);
+    const bool hero_riichi = (bf_at(s34 + 94U) > 0.5F);
+    const bool is_haitei = (bf_at(m38 + 17U) > 0.5F);
+    const bool cb_ron = still_4th && !hero_riichi && !is_haitei;
+    const bool ct = (bf_at(m38 + 115U) > 0.5F);
+    if (!cb_tsumo && !cb_ron && !ct) {
+        return;
+    }
+
+    const U32 off = a.offsets[slot];
+    U32 any_ct_l = 0U;
+    U32 any_cb_l = 0U;
+    U32 any_non_cb_l = 0U;
+    for (int k = lane; k < lc; k += 32) {
+        const int kind = static_cast<int>(
+            a.desc_compact[(static_cast<Sz>(off) + static_cast<Sz>(k)) * 16U + 1U]
+        );
+        const bool is_tsumo = (kind == mahcu::token_wire_detail::kKindTsumo);
+        const bool is_ron = (kind == mahcu::token_wire_detail::kKindRon);
+        const bool is_cb = (cb_tsumo && is_tsumo) || (cb_ron && is_ron);
+        const bool is_ct = ct && (is_tsumo || is_ron);
+        if (is_ct) {
+            any_ct_l = 1U;
+        }
+        if (is_cb) {
+            any_cb_l = 1U;
+        } else {
+            any_non_cb_l = 1U;
+        }
+    }
+    const bool has_ct = (__ballot_sync(kFullMask, any_ct_l != 0U) != 0U);
+    const bool has_cb = (__ballot_sync(kFullMask, any_cb_l != 0U) != 0U);
+    const bool has_non_cb = (__ballot_sync(kFullMask, any_non_cb_l != 0U) != 0U);
+
+    constexpr float kMaskNegInf = -1.0e20F;
+    if (has_ct) {
+        for (int k = lane; k < lc; k += 32) {
+            const int kind = static_cast<int>(
+                a.desc_compact[(static_cast<Sz>(off) + static_cast<Sz>(k)) * 16U + 1U]
+            );
+            const bool is_ct = (kind == mahcu::token_wire_detail::kKindTsumo) ||
+                (kind == mahcu::token_wire_detail::kKindRon);
+            if (!is_ct) {
+                a.logits_io[off + static_cast<U32>(k)] = kMaskNegInf;
+            }
+        }
+    } else if (has_cb && has_non_cb) {
+        for (int k = lane; k < lc; k += 32) {
+            const int kind = static_cast<int>(
+                a.desc_compact[(static_cast<Sz>(off) + static_cast<Sz>(k)) * 16U + 1U]
+            );
+            const bool is_cb = (cb_tsumo && kind == mahcu::token_wire_detail::kKindTsumo) ||
+                (cb_ron && kind == mahcu::token_wire_detail::kKindRon);
+            if (is_cb) {
+                a.logits_io[off + static_cast<U32>(k)] = kMaskNegInf;
+            }
+        }
+    }
+}
+
+bool parse_meta_bool(const std::string& raw, bool& out) noexcept {
+    std::string v = raw;
+    for (char& ch : v) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (v == "1" || v == "true" || v == "yes") {
+        out = true;
+        return true;
+    }
+    if (v == "0" || v == "false" || v == "no") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+// Auto-read Hydra3 v7.2 / v7.3-Mini (+7.4) architecture flags from safetensors __metadata__
+// (with tensor presence/shape fallbacks) BEFORE allocate_and_init() so 5m / 5m_clean / 4m / 6m
+// and wire-v7 checkpoints load seamlessly without manual CLI flags.
+void apply_v72_safetensors_meta(const std::string& ckpt, V72ModelConfig& cfg) {
+    if (ckpt.empty() || ckpt == "__synthetic__") {
+        return;
+    }
+    const hydra3::SafeTensorsFile st(ckpt);
+    const auto& md = st.metadata();
+    auto find_bool = [&](const char* k1, const char* k2, bool& dst) {
+        auto it = md.find(k1);
+        if (it == md.end() && k2 != nullptr) {
+            it = md.find(k2);
+        }
+        if (it != md.end()) {
+            bool b = dst;
+            if (parse_meta_bool(it->second, b)) {
+                dst = b;
+            }
+        }
+    };
+    if (const auto it = md.find("wire_version"); it != md.end() && !it->second.empty()) {
+        cfg.wire_version = std::stoi(it->second);
+    }
+    if (st.has_tensor("stem.w_ext") || st.has_tensor("scorer.w_cand_feat")) {
+        cfg.wire_version = std::max(cfg.wire_version, 7);
+    }
+    if (const auto it = md.find("max_events"); it != md.end() && !it->second.empty()) {
+        cfg.max_events = std::stoi(it->second);
+    } else if (cfg.wire_version >= 7) {
+        cfg.max_events = kV73MaxEvents;
+    }
+    find_bool("enable_event_gru", nullptr, cfg.enable_event_gru);
+    if (md.find("enable_event_gru") == md.end() && !st.has_tensor("event_gru.emb_table")) {
+        cfg.enable_event_gru = false;
+    }
+    find_bool("directed_graph_bias", nullptr, cfg.directed_graph_bias);
+    if (st.has_tensor("layers.0.b_graph")) {
+        const auto& sh = st.info("layers.0.b_graph").shape;
+        if (sh.size() == 2U) {
+            if (sh[1] == static_cast<Sz>(kV73GraphEdgeTypesDirected)) {
+                cfg.directed_graph_bias = true;
+            } else if (sh[1] == static_cast<Sz>(kV72GraphEdgeTypes)) {
+                cfg.directed_graph_bias = false;
+            }
+        }
+    }
+    find_bool("enable_s3_equiv", "s3_equiv", cfg.enable_s3_equiv);
+    find_bool("privq_factorization_a", nullptr, cfg.privq_factorization_a);
+    if (st.has_tensor("attnres.q.0")) {
+        cfg.enable_attn_res = true;
+    } else if (md.find("enable_attn_res") == md.end()) {
+        cfg.enable_attn_res = false;
+    } else {
+        find_bool("enable_attn_res", nullptr, cfg.enable_attn_res);
+    }
+    if (!cfg.is_priv_qcritic) {
+        find_bool("enable_cand_direct", "cand_direct", cfg.enable_cand_direct);
+        if (st.has_tensor("scorer.w_cand_direct")) {
+            cfg.enable_cand_direct = true;
+        }
+        find_bool("enable_cand_target", nullptr, cfg.enable_cand_target);
+        if (st.has_tensor("cand_target.w")) {
+            cfg.enable_cand_target = true;
+        }
+        find_bool("enable_reading_heads", nullptr, cfg.enable_reading_heads);
+        if (st.has_tensor("reading.w_opp_seat")) {
+            cfg.enable_reading_heads = true;
+        }
     }
 }
 
@@ -195,6 +394,8 @@ __global__ void __launch_bounds__(256, 1) v72_eval_compact_active_lanes_kernel(
 struct EvalCompactArgs {
     const std::int8_t* dense_desc = nullptr;
     std::int8_t* compact_desc = nullptr;
+    const std::uint16_t* dense_cand_feat = nullptr;  // optional [B, kMaxActV71, 16] (wire v7)
+    std::uint16_t* compact_cand_feat = nullptr;  // optional [cap_cands, 16] (wire v7)
     uint4* slot_masks = nullptr;
     U32* offsets_out = nullptr;
     std::uint8_t* lc_out = nullptr;
@@ -325,6 +526,14 @@ __global__ void __launch_bounds__(128, 6) v72_eval_compact_desc_kernel(EvalCompa
         a.dense_desc + static_cast<Sz>(g) * static_cast<Sz>(kMaxActV71) * 16U
     );
     auto* dst_u4 = reinterpret_cast<uint4*>(a.compact_desc);
+    const bool copy_cf = (a.dense_cand_feat != nullptr && a.compact_cand_feat != nullptr);
+    const auto* src_cf4 = copy_cf
+        ? reinterpret_cast<const uint4*>(
+              a.dense_cand_feat +
+              static_cast<Sz>(g) * static_cast<Sz>(kMaxActV71) * static_cast<Sz>(kV73CandFeatCols)
+          )
+        : nullptr;
+    auto* dst_cf4 = copy_cf ? reinterpret_cast<uint4*>(a.compact_cand_feat) : nullptr;
     const U32 lt_mask = (1U << static_cast<unsigned int>(lane)) - 1U;
     U32 prefix = 0U;
 #pragma unroll
@@ -333,6 +542,10 @@ __global__ void __launch_bounds__(128, 6) v72_eval_compact_desc_kernel(EvalCompa
         if (((m[p] >> static_cast<unsigned int>(lane)) & 1U) != 0U) {
             const U32 idx = base + prefix + static_cast<U32>(__popc(m[p] & lt_mask));
             dst_u4[idx] = src_u4[act];
+            if (copy_cf) {
+                dst_cf4[static_cast<Sz>(idx) * 2U + 0U] = src_cf4[static_cast<Sz>(act) * 2U + 0U];
+                dst_cf4[static_cast<Sz>(idx) * 2U + 1U] = src_cf4[static_cast<Sz>(act) * 2U + 1U];
+            }
         }
         prefix += static_cast<U32>(__popc(m[p]));
     }
@@ -346,6 +559,8 @@ struct EvalGatherTokArgs {
     float* tok71_f32_compact = nullptr;
     const std::uint16_t* tok72_bf16 = nullptr;
     std::uint16_t* tok72_compact = nullptr;
+    const std::uint16_t* tok_ext_bf16 = nullptr;
+    std::uint16_t* tok_ext_compact = nullptr;
     const U32* events_u32 = nullptr;
     U32* events_compact = nullptr;
     const std::int32_t* event_lens = nullptr;
@@ -354,6 +569,7 @@ struct EvalGatherTokArgs {
     const mahcu::u32* fast_hot = nullptr;
     U64* slot_rng_keys_compact = nullptr;
     U32* slot_rng_steps_compact = nullptr;
+    int max_events = kV72MaxEvents;
 };
 
 __global__ void __launch_bounds__(256, 4) v72_eval_gather_hydra_tok_kernel(EvalGatherTokArgs a) {
@@ -369,6 +585,15 @@ __global__ void __launch_bounds__(256, 4) v72_eval_gather_hydra_tok_kernel(EvalG
                 reinterpret_cast<uint4*>(a.tok72_compact) + static_cast<Sz>(slot) * kTok72U4;
             const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
             for (Sz i = static_cast<Sz>(tid); i < kTok72U4; i += 256U) {
+                dst[i] = z4;
+            }
+        }
+        if (a.tok_ext_compact != nullptr) {
+            constexpr Sz kExtU4 = static_cast<Sz>(kV72SeqLen * kV73TokExtCols) / 8U;
+            auto* dst =
+                reinterpret_cast<uint4*>(a.tok_ext_compact) + static_cast<Sz>(slot) * kExtU4;
+            const uint4 z4 = make_uint4(0U, 0U, 0U, 0U);
+            for (Sz i = static_cast<Sz>(tid); i < kExtU4; i += 256U) {
                 dst[i] = z4;
             }
         }
@@ -412,9 +637,22 @@ __global__ void __launch_bounds__(256, 4) v72_eval_gather_hydra_tok_kernel(EvalG
             dst[i] = src[i];
         }
     }
-    if (a.events_compact != nullptr && tid < 72) {
-        a.events_compact[static_cast<Sz>(slot) * 72U + static_cast<Sz>(tid)] =
-            a.events_u32[static_cast<Sz>(g) * 72U + static_cast<Sz>(tid)];
+    if (a.tok_ext_compact != nullptr && a.tok_ext_bf16 != nullptr) {
+        constexpr Sz kExtU4 = static_cast<Sz>(kV72SeqLen * kV73TokExtCols) / 8U;
+        const auto* src =
+            reinterpret_cast<const uint4*>(a.tok_ext_bf16) + static_cast<Sz>(g) * kExtU4;
+        auto* dst = reinterpret_cast<uint4*>(a.tok_ext_compact) + static_cast<Sz>(slot) * kExtU4;
+        for (Sz i = static_cast<Sz>(tid); i < kExtU4; i += 256U) {
+            dst[i] = src[i];
+        }
+    }
+    if (a.events_compact != nullptr) {
+        const int max_ev = (a.max_events > 0) ? a.max_events : kV72MaxEvents;
+        const Sz ev_s = static_cast<Sz>(max_ev);
+        for (int i = tid; i < max_ev; i += 256) {
+            a.events_compact[static_cast<Sz>(slot) * ev_s + static_cast<Sz>(i)] =
+                a.events_u32[static_cast<Sz>(g) * ev_s + static_cast<Sz>(i)];
+        }
     }
     if (a.event_lens_compact != nullptr && tid == 0) {
         a.event_lens_compact[slot] = a.event_lens[g];
@@ -891,12 +1129,17 @@ struct EvalBuffers {
     float* tok71_f32 = nullptr;
     std::uint16_t* tok72_pub_bf16 = nullptr;
     std::uint16_t* tok72_compact_bf16 = nullptr;
+    std::uint16_t* tok_ext_bf16 = nullptr;
+    std::uint16_t* tok_ext_compact_bf16 = nullptr;
     std::int8_t* desc_dense = nullptr;
+    std::uint16_t* cand_feat_dense = nullptr;
     std::int8_t* cand_desc_compact = nullptr;
+    std::uint16_t* cand_feat_compact = nullptr;
     uint4* cand_slot_masks = nullptr;
     U32* cand_offsets = nullptr;
     std::uint8_t* cand_lc = nullptr;
     std::int8_t* opp_desc_compact = nullptr;
+    std::uint16_t* opp_cand_feat_compact = nullptr;
     uint4* opp_slot_masks = nullptr;
     U32* opp_offsets = nullptr;
     std::uint8_t* opp_lc = nullptr;
@@ -944,6 +1187,7 @@ struct EvalBuffers {
     std::uint8_t* h_refill_swap = nullptr;
     U32 cap_cands = 0U;
     int compact_cap = 0;
+    int max_events = kV72MaxEvents;
 
     EvalBuffers() = default;
     EvalBuffers(const EvalBuffers&) = delete;
@@ -957,12 +1201,17 @@ struct EvalBuffers {
         bool need_v72,
         bool cand_is_hydra,
         bool opp_is_hydra,
-        bool need_aivat
+        bool need_aivat,
+        bool cand_is_v73 = false,
+        bool opp_is_v73 = false,
+        int max_ev_in = kV72MaxEvents
     ) {
         const Sz b = static_cast<Sz>(B);
         compact_cap = std::max(B, compact_b_cap);
         const Sz cb = static_cast<Sz>(compact_cap);
         const bool need_hydra_obs = need_v71 || need_v72;
+        const bool need_v73 = cand_is_v73 || opp_is_v73;
+        max_events = (max_ev_in > 0) ? max_ev_in : kV72MaxEvents;
         cap_cands = static_cast<U32>(cap_cands_in);
         auto mal = [](auto*& p, Sz n) {
             ck(cudaMalloc(&p, n * sizeof(*p)), "eval malloc");
@@ -978,12 +1227,20 @@ struct EvalBuffers {
         }
         if (cand_is_hydra) {
             mal(cand_desc_compact, static_cast<Sz>(cap_cands) * 16U);
+            if (cand_is_v73) {
+                mal(cand_feat_compact,
+                    static_cast<Sz>(cap_cands) * static_cast<Sz>(kV73CandFeatCols));
+            }
             mal(cand_slot_masks, b);
             mal(cand_offsets, cb);
             mal(cand_lc, cb);
         }
         if (opp_is_hydra) {
             mal(opp_desc_compact, static_cast<Sz>(cap_cands) * 16U);
+            if (opp_is_v73) {
+                mal(opp_cand_feat_compact,
+                    static_cast<Sz>(cap_cands) * static_cast<Sz>(kV73CandFeatCols));
+            }
             mal(opp_slot_masks, b);
             mal(opp_offsets, cb);
             mal(opp_lc, cb);
@@ -996,10 +1253,16 @@ struct EvalBuffers {
         if (need_v72) {
             mal(tok72_pub_bf16, b * static_cast<Sz>(kV72PublicWireFloats));
             mal(tok72_compact_bf16, cb * static_cast<Sz>(kV72PublicWireFloats));
-            mal(events_u32, b * 72U);
-            mal(events_compact_u32, cb * 72U);
+            mal(events_u32, b * static_cast<Sz>(max_events));
+            mal(events_compact_u32, cb * static_cast<Sz>(max_events));
             mal(event_lens, b);
             mal(event_lens_compact, cb);
+        }
+        if (need_v73) {
+            mal(tok_ext_bf16, b * static_cast<Sz>(kV72SeqLen * kV73TokExtCols));
+            mal(tok_ext_compact_bf16, cb * static_cast<Sz>(kV72SeqLen * kV73TokExtCols));
+            mal(cand_feat_dense,
+                b * static_cast<Sz>(kMaxActV71) * static_cast<Sz>(kV73CandFeatCols));
         }
         if (need_aivat) {
             mal(aivat_states, b);
@@ -1046,12 +1309,17 @@ struct EvalBuffers {
         fr(tok71_f32);
         fr(tok72_pub_bf16);
         fr(tok72_compact_bf16);
+        fr(tok_ext_bf16);
+        fr(tok_ext_compact_bf16);
         fr(desc_dense);
+        fr(cand_feat_dense);
         fr(cand_desc_compact);
+        fr(cand_feat_compact);
         fr(cand_slot_masks);
         fr(cand_offsets);
         fr(cand_lc);
         fr(opp_desc_compact);
+        fr(opp_cand_feat_compact);
         fr(opp_slot_masks);
         fr(opp_offsets);
         fr(opp_lc);
@@ -1114,14 +1382,17 @@ int bucket_hydra_batch_hopper(int n) noexcept {
     return ((n + 31) / 32) * 32;
 }
 
-int bucket_hydra_evlen_hopper(int ev) noexcept {
-    static constexpr int kE[] = {8, 16, 32, 48, 72};
+int bucket_hydra_evlen_hopper(int ev, int max_ev = kV72MaxEvents) noexcept {
+    static constexpr int kE[] = {8, 16, 32, 48, 72, 96};
     for (const int v : kE) {
+        if (v > max_ev) {
+            break;
+        }
         if (ev <= v) {
             return v;
         }
     }
-    return kV72MaxEvents;
+    return max_ev;
 }
 
 int bucket_hydra_tc_hopper(int tc, int max_cands) noexcept {
@@ -1155,6 +1426,7 @@ int bucket_hydra_tc_hopper(int tc, int max_cands) noexcept {
 
 struct HydraEvalGraphKey {
     const std::int8_t* desc = nullptr;
+    const std::uint16_t* cand_feat = nullptr;
     const U32* offsets = nullptr;
     const std::uint8_t* lc = nullptr;
     int b_pad = 0;
@@ -1162,8 +1434,8 @@ struct HydraEvalGraphKey {
     int tc_pad = 0;
 
     bool operator==(const HydraEvalGraphKey& o) const noexcept {
-        return desc == o.desc && offsets == o.offsets && lc == o.lc && b_pad == o.b_pad &&
-            evlen_pad == o.evlen_pad && tc_pad == o.tc_pad;
+        return desc == o.desc && cand_feat == o.cand_feat && offsets == o.offsets && lc == o.lc &&
+            b_pad == o.b_pad && evlen_pad == o.evlen_pad && tc_pad == o.tc_pad;
     }
 };
 
@@ -1171,6 +1443,7 @@ struct HydraEvalGraphKeyHash {
     Sz operator()(const HydraEvalGraphKey& x) const noexcept {
         constexpr Sz kMix = static_cast<Sz>(0x9E3779B97F4A7C15ULL);
         Sz h = reinterpret_cast<Sz>(x.desc) * kMix;
+        h ^= reinterpret_cast<Sz>(x.cand_feat) + kMix + (h << 6U) + (h >> 2U);
         h ^= reinterpret_cast<Sz>(x.offsets) + kMix + (h << 6U) + (h >> 2U);
         h ^= reinterpret_cast<Sz>(x.lc) + kMix + (h << 6U) + (h >> 2U);
         h ^= static_cast<Sz>(x.b_pad) + kMix + (h << 6U) + (h >> 2U);
@@ -1190,6 +1463,7 @@ struct EvalInferSide {
     const std::uint8_t* lane_mask = nullptr;
     const int* active_lanes = nullptr;
     const std::int8_t* desc_compact = nullptr;
+    const std::uint16_t* cand_feat_compact = nullptr;
     const U32* offsets = nullptr;
     const std::uint8_t* lc = nullptr;
     int active_n = 0;
@@ -1203,6 +1477,7 @@ struct EvalInferSide {
     std::int32_t* out_actions = nullptr;
     std::int32_t* out_actions_mirror = nullptr;
     const mahcu::u32* fast_hot = nullptr;
+    bool apply_agari_cert_0ply = false;
 };
 
 struct EvalSlotModel {
@@ -1256,6 +1531,9 @@ struct EvalSlotModel {
                 );
             }
             v72_cfg = v72_actor_config_from_name(arch);
+            if (!ckpt.empty() && ckpt != "__synthetic__") {
+                apply_v72_safetensors_meta(ckpt, v72_cfg);
+            }
             v72 = std::make_unique<V72ModelParams>();
             v72->allocate_and_init(v72_cfg, seed, false);
             if (!ckpt.empty() && ckpt != "__synthetic__") {
@@ -1373,15 +1651,19 @@ struct EvalSlotModel {
             return;
         }
         const bool is_v72 = (family == "v72");
+        const bool is_v73 = is_v72 && v72_cfg.is_v73_wire();
         const bool use_ev = is_v72 && v72_cfg.enable_event_gru;
+        const int model_max_ev = is_v72 ? v72_cfg.effective_max_events() : kV72MaxEvents;
         // Rank 5 (Hopper-isolated): canonical batch/evlen/tc buckets kill 452-nvjet explosion,
         // hit lt_cache_gh200.bin WGMMA plans, avoid Event-GRU cudaMallocAsync (b*ev >= 256), and
         // unlock cached CUDA Graphs for hot recurring bucket triples!
         const int b_pad = (is_v72 && is_hopper)
             ? std::min(ws_v72->max_batch, bucket_hydra_batch_hopper(s.active_n))
             : s.active_n;
-        const int evlen_pad =
-            use_ev ? (is_hopper ? bucket_hydra_evlen_hopper(s.active_evlen) : s.active_evlen) : 0;
+        const int ev_clamped = std::min(s.active_evlen, model_max_ev);
+        const int evlen_pad = use_ev
+            ? (is_hopper ? bucket_hydra_evlen_hopper(ev_clamped, model_max_ev) : ev_clamped)
+            : 0;
         const int tc_pad =
             (is_v72 && is_hopper) ? bucket_hydra_tc_hopper(s.tc, ws_v72->max_cands) : s.tc;
 
@@ -1396,6 +1678,8 @@ struct EvalSlotModel {
              is_v72 ? nullptr : buf.tok71_f32,
              is_v72 ? buf.tok72_pub_bf16 : nullptr,
              is_v72 ? buf.tok72_compact_bf16 : nullptr,
+             is_v73 ? buf.tok_ext_bf16 : nullptr,
+             is_v73 ? buf.tok_ext_compact_bf16 : nullptr,
              use_ev ? buf.events_u32 : nullptr,
              use_ev ? buf.events_compact_u32 : nullptr,
              use_ev ? buf.event_lens : nullptr,
@@ -1403,29 +1687,49 @@ struct EvalSlotModel {
              use_slot_rng ? buf.lane_rng_keys : nullptr,
              use_slot_rng ? s.fast_hot : nullptr,
              use_slot_rng ? buf.slot_rng_keys_compact : nullptr,
-             use_slot_rng ? buf.slot_rng_steps_compact : nullptr}
+             use_slot_rng ? buf.slot_rng_steps_compact : nullptr,
+             buf.max_events}
         );
+        if (is_v72 && v72_cfg.enable_s3_equiv && buf.tok72_compact_bf16 != nullptr) {
+            mahcu::cuda_detail::launch_packet_v73_sanitize_s3(
+                s.active_n,
+                buf.tok72_compact_bf16,
+                stream
+            );
+        }
 
         const float* logits = s.v71_logits_buf;
+        float* logits_mut = s.v71_logits_buf;
         if (is_v72) {
             V72ForwardInput fin{};
             fin.batch = b_pad;
             fin.total_cands = tc_pad;
             fin.tokens_bf16 = reinterpret_cast<const Bf16*>(buf.tok72_compact_bf16);
+            fin.tok_ext_bf16 =
+                is_v73 ? reinterpret_cast<const Bf16*>(buf.tok_ext_compact_bf16) : nullptr;
+            fin.cand_feat_bf16 =
+                is_v73 ? reinterpret_cast<const Bf16*>(s.cand_feat_compact) : nullptr;
             fin.desc_i8 = s.desc_compact;
             fin.offsets = s.offsets;
             fin.legal_count = s.lc;
             fin.events_u32 = use_ev ? buf.events_compact_u32 : nullptr;
             fin.event_lens = use_ev ? buf.event_lens_compact : nullptr;
             fin.event_seq_len = evlen_pad;
-            fin.event_stride = use_ev ? kV72MaxEvents : 0;
+            fin.event_stride = use_ev ? buf.max_events : 0;
             fin.skip_value_head = true;
             fin.skip_belief_heads = true;
             V72ForwardOutput fout{};
             bool launched_graph = false;
             if (is_hopper && stream != nullptr) {
-                const HydraEvalGraphKey
-                    gkey{s.desc_compact, s.offsets, s.lc, b_pad, evlen_pad, tc_pad};
+                const HydraEvalGraphKey gkey{
+                    s.desc_compact,
+                    is_v73 ? s.cand_feat_compact : nullptr,
+                    s.offsets,
+                    s.lc,
+                    b_pad,
+                    evlen_pad,
+                    tc_pad
+                };
                 auto it = v72_graphs.find(gkey);
                 if (it == v72_graphs.end() && v72_graphs.size() < 64U) {
                     it = v72_graphs.emplace(gkey, HydraEvalGraphEntry{}).first;
@@ -1478,6 +1782,7 @@ struct EvalSlotModel {
                 v72_model_forward(*v72, *ws_v72, fin, fout, false, stream);
                 logits = fout.action_logits;
             }
+            logits_mut = ws_v72->logits_out;
         } else {
             hydra3::v71::V71ForwardInputs tin{};
             tin.tokens_f32 = buf.tok71_f32;
@@ -1495,6 +1800,20 @@ struct EvalSlotModel {
             hydra3::v71::V71ForwardOutputs tout{};
             tout.logits_out = s.v71_logits_buf;
             run_v71->forward(*v71, *ws_v71, tin, tout, stream);
+        }
+        // Strictly AFTER v72_model_forward / cudaGraphLaunch (OUTSIDE CUDA Graph capture!)
+        // and BEFORE logsoftmax_sample: optional Hero-only 0-ply RC-7 AgariOrder.CERTIFIED clamp.
+        if (s.apply_agari_cert_0ply && is_v72 && buf.tok72_compact_bf16 != nullptr &&
+            logits_mut != nullptr) {
+            eval_detail::launch_v72_eval_apply_agari_cert_0ply(
+                buf.tok72_compact_bf16,
+                s.desc_compact,
+                s.offsets,
+                s.lc,
+                logits_mut,
+                s.active_n,
+                stream
+            );
         }
         RlSampleV72Views sv{};
         sv.logits = logits;
@@ -1892,6 +2211,13 @@ void write_eval_json(
       << "  \"cert_bottom_win_share\": " << s.cert_bottom_win_share << ",\n"
       << "  \"s1_2nd_to_4th_rate\": " << s.s1_2nd_to_4th_rate << ",\n"
       << "  \"s4_4th_escape_rate\": " << s.s4_4th_escape_rate << ",\n"
+      << "  \"enable_agari_certified_0ply\": "
+      << (cfg.enable_agari_certified_0ply ? "true" : "false") << ",\n"
+      << "  \"dual_agari_report\": " << (cfg.dual_agari_report ? "true" : "false") << ",\n"
+      << "  \"dual_agari_reported\": " << (s.dual_agari_reported ? "true" : "false") << ",\n"
+      << "  \"agari_cert_0ply_aivat_pl120\": " << s.agari_cert_0ply_aivat_pl120 << ",\n"
+      << "  \"agari_cert_0ply_delta_pl120\": " << s.agari_cert_0ply_delta_pl120 << ",\n"
+      << "  \"agari_cert_0ply_cb_share\": " << s.agari_cert_0ply_cb_share << ",\n"
       << "  \"search_calls\": " << s.search_calls << ",\n"
       << "  \"search_overrides\": " << s.search_overrides << ",\n"
       << "  \"search_override_rate\": " << s.search_override_rate << ",\n"
@@ -2061,6 +2387,30 @@ void validate_eval_config(const V72EvalConfig& cfg) {
 
 }  // namespace
 
+namespace eval_detail {
+
+void launch_v72_eval_apply_agari_cert_0ply(
+    const std::uint16_t* tok72_compact,
+    const std::int8_t* desc_compact,
+    const std::uint32_t* offsets,
+    const std::uint8_t* lc,
+    float* logits_io,
+    int active_n,
+    cudaStream_t stream
+) {
+    if (active_n <= 0 || tok72_compact == nullptr || desc_compact == nullptr ||
+        offsets == nullptr || lc == nullptr || logits_io == nullptr) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((active_n + 3) / 4);
+    v72_eval_apply_agari_cert_0ply_kernel<<<blks, 128U, 0U, stream>>>(
+        {tok72_compact, desc_compact, offsets, lc, logits_io, active_n}
+    );
+    ck(cudaGetLastError(), "v72_eval_apply_agari_cert_0ply");
+}
+
+}  // namespace eval_detail
+
 V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     validate_eval_config(cfg);
     const V72GpuTarget gpu_tgt = v72_require_gpu_target();
@@ -2093,11 +2443,14 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     const int wave_quads = std::max(1, std::min(total_quads_pool, (eff_batch_games + 3) / 4));
     const int B = wave_quads * 4;
     // Rank 5.2: fuse identical greedy v7.2 self-play mirrors (e.g. S1 vs S1) into 1 forward/tick!
+    // Must disable when Hero-only 0-ply AgariOrder.CERTIFIED (or dual report) is enabled!
+    const bool agari_0ply_possible =
+        (cfg.enable_agari_certified_0ply || cfg.dual_agari_report) && (cfg.search_rung == 0);
     const bool fused_v72_mirror =
         (cfg.cand_type == "v72" && cfg.opp_type == "v72" && cfg.cand_arch == cfg.opp_arch &&
          !cfg.cand_ckpt.empty() && cfg.cand_ckpt != "__synthetic__" &&
          cfg.cand_ckpt == cfg.opp_ckpt && inv_t_c == 0.0F && inv_t_o == 0.0F &&
-         cfg.search_rung == 0);
+         cfg.search_rung == 0 && !agari_0ply_possible);
     const bool opp_is_hydra_exec = opp_is_hydra && !fused_v72_mirror;
 
     mahcu::TableSet tables_owner{};
@@ -2141,6 +2494,15 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     }
     const bool need_events = (cand_m.family == "v72" && cand_m.v72_cfg.enable_event_gru) ||
         (!fused_v72_mirror && opp_m.family == "v72" && opp_m.v72_cfg.enable_event_gru);
+    const bool cand_is_v73 = (cand_m.family == "v72" && cand_m.v72_cfg.is_v73_wire());
+    const bool opp_is_v73 =
+        (!fused_v72_mirror && opp_m.family == "v72" && opp_m.v72_cfg.is_v73_wire());
+    const bool need_v73_wire = cand_is_v73 || opp_is_v73;
+    const int eval_max_events = std::max(
+        (cand_m.family == "v72") ? cand_m.v72_cfg.effective_max_events() : kV72MaxEvents,
+        (!fused_v72_mirror && opp_m.family == "v72") ? opp_m.v72_cfg.effective_max_events()
+                                                     : kV72MaxEvents
+    );
 
     EvalBuffers buf;
     buf.allocate(
@@ -2151,7 +2513,10 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         need_v72,
         cand_is_hydra,
         opp_is_hydra_exec,
-        cfg.use_aivat
+        cfg.use_aivat,
+        cand_is_v73,
+        opp_is_v73,
+        eval_max_events
     );
 
     struct EvalStreams {
@@ -2235,6 +2600,9 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         }
         V72ModelConfig q_cfg = v72_privq_config_from_names(cfg.cand_privq_arch, cfg.cand_arch);
         q_cfg.enable_dist_q_rank4 = cfg.dist_q_rank4;
+        if (!cfg.cand_privq_ckpt.empty() && cfg.cand_privq_ckpt != "__synthetic__") {
+            apply_v72_safetensors_meta(cfg.cand_privq_ckpt, q_cfg);
+        }
         s_privq = std::make_unique<V72ModelParams>();
         s_privq->allocate_and_init(q_cfg, cfg.seed + 41ULL, false);
         if (cfg.cand_privq_ckpt != "__synthetic__") {
@@ -2255,7 +2623,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         }
         const bool alias_fast_to_actor =
             omit_fast_ataraxos || (cfg.search_rung < 4 && cfg.cand_fast_ckpt.empty());
-        const V72ModelConfig f_cfg = alias_fast_to_actor
+        V72ModelConfig f_cfg = alias_fast_to_actor
             ? cand_m.v72_cfg
             : v72_fast_config_from_names(
                   cfg.cand_fast_arch,
@@ -2265,6 +2633,9 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         if ((cfg.search_rung >= 4 ||
              (resolved_scfg.enable_bayes_reweight && !cfg.cand_fast_ckpt.empty())) &&
             !alias_fast_to_actor) {
+            if (!cfg.cand_fast_ckpt.empty() && cfg.cand_fast_ckpt != "__synthetic__") {
+                apply_v72_safetensors_meta(cfg.cand_fast_ckpt, f_cfg);
+            }
             s_fast = std::make_unique<V72ModelParams>();
             s_fast->allocate_and_init(f_cfg, cfg.seed + 47ULL, false);
             if (cfg.cand_fast_ckpt != "__synthetic__") {
@@ -2313,11 +2684,16 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
 
     const unsigned int blk_b = static_cast<unsigned int>((B + 255) / 256);
     const unsigned int cmp_blks = static_cast<unsigned int>((B + 3) / 4);
+    bool active_agari_0ply =
+        (!cfg.dual_agari_report) && cfg.enable_agari_certified_0ply && (cfg.search_rung == 0);
 
     auto compact_side_desc = [&](bool is_cand, std::uint8_t* lc_full_opt) {
+        const bool side_v73 = is_cand ? cand_is_v73 : opp_is_v73;
         const EvalCompactArgs ca{
             buf.desc_dense,
             is_cand ? buf.cand_desc_compact : buf.opp_desc_compact,
+            side_v73 ? buf.cand_feat_dense : nullptr,
+            side_v73 ? (is_cand ? buf.cand_feat_compact : buf.opp_cand_feat_compact) : nullptr,
             is_cand ? buf.cand_slot_masks : buf.opp_slot_masks,
             is_cand ? buf.cand_offsets : buf.opp_offsets,
             is_cand ? buf.cand_lc : buf.opp_lc,
@@ -2619,6 +2995,10 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                 pv.tok_v72_pub_bf16 = buf.tok72_pub_bf16;
                 pv.events_u32 = need_events ? buf.events_u32 : nullptr;
                 pv.event_lens = need_events ? buf.event_lens : nullptr;
+                pv.tok_ext_bf16 = need_v73_wire ? buf.tok_ext_bf16 : nullptr;
+                pv.cand_feat_bf16 = need_v73_wire ? buf.cand_feat_dense : nullptr;
+                pv.max_events = eval_max_events;
+                pv.enable_s3_equiv = false;  // applied per-side on compacted tokens after gather
                 batch.encode_packet_v72_dense_async(pv, stream);
             } else if (need_v71) {
                 mahcu::PacketV71DenseViews pv{};
@@ -2702,7 +3082,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
             }
 
             const int active_evlen =
-                std::max(1, std::min<int>(kV72MaxEvents, static_cast<int>(buf.h_u32_pinned[1])));
+                std::max(1, std::min<int>(eval_max_events, static_cast<int>(buf.h_u32_pinned[1])));
             const int cand_act_n = static_cast<int>(buf.h_u32_pinned[2]);
             const int opp_act_n = static_cast<int>(buf.h_u32_pinned[3]);
             const int cand_tc = static_cast<int>(std::min<U32>(buf.h_u32_pinned[4], buf.cap_cands));
@@ -2713,6 +3093,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                 {buf.cand_lane_mask,
                  buf.cand_active_lanes,
                  buf.cand_desc_compact,
+                 cand_is_v73 ? buf.cand_feat_compact : nullptr,
                  buf.cand_offsets,
                  buf.cand_lc,
                  cand_act_n,
@@ -2725,10 +3106,12 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                  buf.cand_logits,
                  buf.cand_act,
                  fused_v72_mirror ? buf.opp_act : nullptr,
-                 fast_fb.hot},
+                 fast_fb.hot,
+                 active_agari_0ply},
                 {buf.opp_lane_mask,
                  buf.opp_active_lanes,
                  buf.opp_desc_compact,
+                 opp_is_v73 ? buf.opp_cand_feat_compact : nullptr,
                  buf.opp_offsets,
                  buf.opp_lc,
                  opp_act_n,
@@ -2741,7 +3124,8 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                  buf.opp_logits,
                  buf.opp_act,
                  nullptr,
-                 fast_fb.hot}
+                 fast_fb.hot,
+                 false}
             );
             v72_eval_merge_actions_kernel<<<blk_b, 256U, 0U, stream>>>(
                 {buf.meta,     nullptr,     bidir_unified ? buf.lane_swap : nullptr,
@@ -2888,6 +3272,11 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                     pv.tok_v72_pub_bf16 = buf.tok72_pub_bf16;
                     pv.events_u32 = need_events ? buf.events_u32 : nullptr;
                     pv.event_lens = need_events ? buf.event_lens : nullptr;
+                    pv.tok_ext_bf16 = need_v73_wire ? buf.tok_ext_bf16 : nullptr;
+                    pv.cand_feat_bf16 = need_v73_wire ? buf.cand_feat_dense : nullptr;
+                    pv.max_events = eval_max_events;
+                    pv.enable_s3_equiv =
+                        false;  // applied per-side on compacted tokens after gather
                     batch.encode_packet_v72_dense_async(pv, stream);
                 } else if (need_v71) {
                     mahcu::PacketV71DenseViews pv{};
@@ -2953,7 +3342,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                 }
                 const int active_evlen = std::max(
                     1,
-                    std::min<int>(kV72MaxEvents, static_cast<int>(buf.h_u32_pinned[1]))
+                    std::min<int>(eval_max_events, static_cast<int>(buf.h_u32_pinned[1]))
                 );
                 const int cand_act_n = static_cast<int>(buf.h_u32_pinned[2]);
                 const int opp_act_n = static_cast<int>(buf.h_u32_pinned[3]);
@@ -2967,6 +3356,7 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                     {buf.cand_lane_mask,
                      buf.cand_active_lanes,
                      buf.cand_desc_compact,
+                     cand_is_v73 ? buf.cand_feat_compact : nullptr,
                      buf.cand_offsets,
                      buf.cand_lc,
                      cand_act_n,
@@ -2979,10 +3369,12 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                      buf.cand_logits,
                      buf.cand_act,
                      fused_v72_mirror ? buf.opp_act : nullptr,
-                     fast_fb.hot},
+                     fast_fb.hot,
+                     active_agari_0ply},
                     {buf.opp_lane_mask,
                      buf.opp_active_lanes,
                      buf.opp_desc_compact,
+                     opp_is_v73 ? buf.opp_cand_feat_compact : nullptr,
                      buf.opp_offsets,
                      buf.opp_lc,
                      opp_act_n,
@@ -2995,7 +3387,8 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
                      buf.opp_logits,
                      buf.opp_act,
                      nullptr,
-                     fast_fb.hot}
+                     fast_fb.hot,
+                     false}
                 );
                 v72_eval_merge_actions_kernel<<<blk_b, 256U, 0U, stream>>>(
                     {buf.meta,          nullptr, nullptr, buf.cand_act, buf.opp_act,
@@ -3199,44 +3592,55 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
         return out;
     };
 
-    ck(cudaMemsetAsync(
-           buf.d_combat,
-           0,
-           static_cast<Sz>(2 * kEvalCombatSlots) * sizeof(unsigned long long),
-           stream
-       ),
-       "eval zero combat");
+    auto run_eval_pass = [&](bool enable_agari_pass,
+                             std::vector<QuadEvalRecord>& q_1v3,
+                             std::vector<QuadEvalRecord>& q_3v1,
+                             unsigned long long combat_out[2 * kEvalCombatSlots]) {
+        active_agari_0ply = enable_agari_pass;
+        rng_tick = 0ULL;
+        q_1v3.clear();
+        q_3v1.clear();
+        ck(cudaMemsetAsync(
+               buf.d_combat,
+               0,
+               static_cast<Sz>(2 * kEvalCombatSlots) * sizeof(unsigned long long),
+               stream
+           ),
+           "eval zero combat");
+        if (use_unified_bidir) {
+            run_continuous(true, false, q_1v3, q_3v1);
+        } else if (cfg.continuous_refill && s_eng == nullptr && dir_quads > wave_quads) {
+            std::vector<QuadEvalRecord> unused_3v1;
+            run_continuous(false, false, q_1v3, unused_3v1);
+            if (cfg.bidirectional) {
+                run_continuous(false, true, q_3v1, unused_3v1);
+            }
+        } else {
+            q_1v3 = run_wave_direction(false);
+            if (cfg.bidirectional) {
+                q_3v1 = run_wave_direction(true);
+            }
+        }
+        ck(cudaMemcpyAsync(
+               combat_out,
+               buf.d_combat,
+               static_cast<Sz>(2 * kEvalCombatSlots) * sizeof(unsigned long long),
+               cudaMemcpyDeviceToHost,
+               stream
+           ),
+           "eval d2h combat");
+        ck(cudaStreamSynchronize(stream), "eval sync combat");
+    };
 
     const auto t_start = std::chrono::steady_clock::now();
     std::vector<QuadEvalRecord> quads_1v3;
     std::vector<QuadEvalRecord> quads_3v1_opp;
-    if (use_unified_bidir) {
-        run_continuous(true, false, quads_1v3, quads_3v1_opp);
-    } else if (cfg.continuous_refill && s_eng == nullptr && dir_quads > wave_quads) {
-        std::vector<QuadEvalRecord> unused_3v1;
-        run_continuous(false, false, quads_1v3, unused_3v1);
-        if (cfg.bidirectional) {
-            run_continuous(false, true, quads_3v1_opp, unused_3v1);
-        }
-    } else {
-        quads_1v3 = run_wave_direction(false);
-        if (cfg.bidirectional) {
-            quads_3v1_opp = run_wave_direction(true);
-        }
-    }
+    unsigned long long h_combat[2 * kEvalCombatSlots] = {};
+    const bool pass1_agari =
+        (!cfg.dual_agari_report) && cfg.enable_agari_certified_0ply && (cfg.search_rung == 0);
+    run_eval_pass(pass1_agari, quads_1v3, quads_3v1_opp, h_combat);
     const double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-
-    unsigned long long h_combat[2 * kEvalCombatSlots] = {};
-    ck(cudaMemcpyAsync(
-           h_combat,
-           buf.d_combat,
-           static_cast<Sz>(2 * kEvalCombatSlots) * sizeof(unsigned long long),
-           cudaMemcpyDeviceToHost,
-           stream
-       ),
-       "eval d2h combat");
-    ck(cudaStreamSynchronize(stream), "eval sync combat");
 
     V72EvalSummary sum{};
     sum.bidirectional = cfg.bidirectional;
@@ -3305,6 +3709,40 @@ V72EvalSummary run_v72_paired_eval(const V72EvalConfig& cfg) {
     }
     sum.wall_sec = sec;
     sum.games_per_sec = (sec > 1.0e-9) ? (static_cast<double>(sum.games_completed) / sec) : 0.0;
+
+    if (cfg.dual_agari_report && cfg.search_rung == 0) {
+        std::vector<QuadEvalRecord> cert_1v3;
+        std::vector<QuadEvalRecord> cert_3v1;
+        unsigned long long h_combat_cert[2 * kEvalCombatSlots] = {};
+        run_eval_pass(true, cert_1v3, cert_3v1, h_combat_cert);
+        const EvalMetricsBlock cert_block = cfg.bidirectional
+            ? combine_bidirectional_quads_with_diag(
+                  cert_1v3,
+                  cert_3v1,
+                  static_cast<double>(cfg.uma_lambda),
+                  cfg.use_aivat,
+                  nullptr,
+                  nullptr,
+                  nullptr,
+                  nullptr,
+                  cfg.indep_dir_seeds
+              )
+            : summarize_eval_quads_with_diag(
+                  cert_1v3,
+                  static_cast<double>(cfg.uma_lambda),
+                  cfg.use_aivat
+              );
+        const EvalCombatCounts cc_1v3_cert = extract_combat_counts(h_combat_cert);
+        const double raw_pl120 = 120.0 * sum.arena_pl_raw;
+        const double cert_pl120 = 120.0 * cert_block.arena_pl_raw;
+        sum.dual_agari_reported = true;
+        sum.agari_cert_0ply_aivat_pl120 = cert_pl120;
+        sum.agari_cert_0ply_delta_pl120 = cert_pl120 - raw_pl120;
+        sum.agari_cert_0ply_cb_share = (cc_1v3_cert.oorasu_4th_wins > 0ULL)
+            ? (static_cast<double>(cc_1v3_cert.cert_bottom_wins) /
+               static_cast<double>(cc_1v3_cert.oorasu_4th_wins))
+            : 0.0;
+    }
     if (search_acc.calls > 0ULL) {
         const double inv_c = 1.0 / static_cast<double>(search_acc.calls);
         sum.search_calls = search_acc.calls;

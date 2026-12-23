@@ -14,6 +14,7 @@
 #include "mahcu/common.hpp"
 #include "mahcu/hand.hpp"
 #include "mahcu/meld.hpp"
+#include "mahcu/s3_tiebreak.hpp"
 #include "mahcu/swar_hand.hpp"
 #include "mahcu/tables.hpp"
 #include "mahcu/yaku.hpp"
@@ -147,6 +148,8 @@ struct ClaimLookaheadV72Out {
     ClaimSlotV72Out slot3{};  // Chi-R
     int best_pon_d = -1;
     int best_chi_d = -1;
+    u64 best_pon_mask = 0ULL;
+    u64 best_chi_mask = 0ULL;
 };
 
 MAHCU_HD inline float v72_clamp_f32(float x, float lo, float hi) noexcept {
@@ -637,10 +640,9 @@ MAHCU_HD MAHCU_STAGE2B_INLINE OfferedWinV72Out compute_v72_offered_win_features(
     const bool ends_game =
         agari_game_ends(s0, s1, s2, s3, iw_pack, dlr, in.round_num, hero_is_dlr, in.cert_rules);
     const bool escapes_4th = (pre_rank == 3 && post_rank < 3);
-    const bool still_4th_ends = (ends_game && post_rank == 3);
-    const bool wins_1st =
-        (ends_game && post_rank == 0 && !in.pao_active &&
-         (is_tsumo || !in.cert_rules.allow_double_ron));
+    const bool cert_unambiguous = (!in.pao_active && (is_tsumo || !in.cert_rules.allow_double_ron));
+    const bool still_4th_ends = (ends_game && post_rank == 3 && cert_unambiguous);
+    const bool wins_1st = (ends_game && post_rank == 0 && cert_unambiguous);
 
     bool is_cert_bottom = false;
     if (is_tsumo && in.live_wall > 0 && !in.pao_active && pre_rank == 3) {
@@ -1427,9 +1429,10 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
             }
         }
 
-        // Pass 3: exact or structural open-yaku readiness with equal-ukeire yaku_ready tie-break.
+        // Pass 3: exact or structural open-yaku readiness with S_3-invariant equal-key mask.
         if (best_d >= 0) {
             float yaku_ready = -1.0F;
+            u64 slot_best_mask = 0ULL;
             u64 tie_rem = best_uke_mask;
             while (tie_rem != 0ULL) {
                 const int cand_d = stage2b_detail::ctz64(tie_rem);
@@ -1469,14 +1472,15 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
                     );
                 }
                 hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] + 1);
-                if (d_yaku > yaku_ready) {
-                    yaku_ready = d_yaku;
-                    best_d = cand_d;
-                }
+                accumulate_best_f32_mask(d_yaku, cand_d, yaku_ready, slot_best_mask);
             }
             if (yaku_ready < 0.0F) {
                 yaku_ready = 0.0F;
             }
+            if (slot_best_mask == 0ULL) {
+                slot_best_mask = 1ULL << static_cast<u32>(best_d);
+            }
+            best_d = stage2b_detail::ctz64(slot_best_mask);
 
             ClaimSlotV72Out so{};
             so.shanten_gain = v72_clamp_f32(
@@ -1494,6 +1498,7 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
             if (slot == 0) {
                 out.slot0 = so;
                 out.best_pon_d = best_d;
+                out.best_pon_mask = slot_best_mask;
             } else {
                 if (slot == 1) {
                     out.slot1 = so;
@@ -1502,15 +1507,19 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
                 } else {
                     out.slot3 = so;
                 }
-                const bool better_chi = (min_post_sh < best_chi_sh) ||
-                    (min_post_sh == best_chi_sh && best_uke > best_chi_uke) ||
-                    (min_post_sh == best_chi_sh && best_uke == best_chi_uke &&
-                     yaku_ready > best_chi_yaku);
-                if (better_chi) {
+                const S3Cmp chi_cmp = compare_claim_slot_v72(
+                    ClaimSlotKeyV72{min_post_sh, best_uke, yaku_ready},
+                    ClaimSlotKeyV72{best_chi_sh, best_chi_uke, best_chi_yaku}
+                );
+                if (chi_cmp == S3Cmp::kBetter) {
                     best_chi_sh = min_post_sh;
                     best_chi_uke = best_uke;
                     best_chi_yaku = yaku_ready;
+                    out.best_chi_mask = slot_best_mask;
                     out.best_chi_d = best_d;
+                } else if (chi_cmp == S3Cmp::kTie) {
+                    out.best_chi_mask |= slot_best_mask;
+                    out.best_chi_d = stage2b_detail::ctz64(out.best_chi_mask);
                 }
             }
         }

@@ -441,6 +441,7 @@ V71ForwardWorkspace::V71ForwardWorkspace(
     const std::size_t o_priv = cfg.is_priv_critic ? p.reserve<float>(b * w, 64U) : 0U;
 
     f32_arena.allocate(p.total_bytes(256U));
+    f32_arena.zero_async(nullptr);
     v_bank = f32_arena.at<float>(o_vbank);
     x_norm = f32_arena.at<float>(o_xnorm);
     rstd_tmp = f32_arena.at<float>(o_rstd);
@@ -495,6 +496,7 @@ V71ForwardWorkspace::V71ForwardWorkspace(
             o_act_bf = bp.reserve<__nv_bfloat16>(bt * std::max(w, f), 64U);
         }
         bf16_arena.allocate(bp.total_bytes(256U));
+        bf16_arena.zero_async(nullptr);
         bf16_act_a = bf16_arena.at<__nv_bfloat16>(o_ba);
         if (use_bf16_vbank) {
             v_bank_bf16 = bf16_arena.at<__nv_bfloat16>(o_vbf);

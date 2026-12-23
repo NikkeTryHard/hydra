@@ -11,6 +11,7 @@ import inspect
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any, NamedTuple
 
 import jax
@@ -80,8 +81,32 @@ _NON_BACKBONE_PREFIXES: tuple[str, ...] = (
     "belief.",
     "reading.",
     "cand_target.",
+    "draw_cv37.",
     "_",
 )
+
+_TRAIN_ONLY_AUX_DROP_KEYS: frozenset[str] = frozenset(
+    (
+        "scorer.w_q_pub_rank4",
+        "scorer.b_q_pub_rank4",
+    )
+)
+
+_TRAIN_ONLY_AUX_DROP_PREFIXES: tuple[str, ...] = (
+    "reading.",
+    "cand_target.",
+    "draw_cv37.",
+)
+
+
+def strip_train_only_aux_params(params: ParamsDict) -> ParamsDict:
+    """Drop train-only auxiliary head tensors so 0-ply eval/search incurs 0.0 ms overhead."""
+    return {
+        k: v
+        for k, v in params.items()
+        if (k not in _TRAIN_ONLY_AUX_DROP_KEYS)
+        and (not k.startswith(_TRAIN_ONLY_AUX_DROP_PREFIXES))
+    }
 
 
 class EvalInferParams(NamedTuple):
@@ -499,7 +524,6 @@ def _get_pack_eval_infer_fn(actor_cfg: V72ModelConfig, mega: Any | None, platfor
         mega is not None
         and hasattr(mega, "pack_weights")
         and supports_vertical_vmem_backbone(actor_cfg)
-        and actor_cfg.rec_loops == 1
         and actor_cfg.enable_graph_bias
     )
     key = (actor_cfg, id(mega) if use_mega else 0, platform)
@@ -515,6 +539,33 @@ def _get_pack_eval_infer_fn(actor_cfg: V72ModelConfig, mega: Any | None, platfor
     return fn
 
 
+def _select_greedy_with_opt_agari_cert(
+    logits_bk: jax.Array,
+    desc_bk: jax.Array,
+    lcs: jax.Array,
+    tok_pub: jax.Array,
+    *,
+    apply_cert: bool = False,
+) -> jax.Array:
+    """Select greedy legal action index `[B]` i32 with optional RC-7 AgariOrder.CERTIFIED mask."""
+    lc_i32 = lcs.astype(jnp.int32)
+    slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+    valid = slot_k < lc_i32[:, None]
+    lg_f = logits_bk.astype(jnp.float32)
+    if (not apply_cert) or int(tok_pub.shape[-1]) < 117:
+        return jnp.argmax(jnp.where(valid, lg_f, jnp.float32(-1.0e30)), axis=-1).astype(jnp.int32)
+    from .search_opd_tpu import extract_public_turn_flags
+
+    flags = extract_public_turn_flags(desc_bk, lc_i32, tok_pub)
+    raw_cb = flags.cert_bottom_mask & valid & (lc_i32[:, None] >= 2)
+    suppress_cb = raw_cb & jnp.any(valid & (~raw_cb), axis=-1, keepdims=True)
+    act_ok = valid & (~suppress_cb)
+    ct_ok = flags.cert_top_mask & valid
+    has_ct = jnp.any(ct_ok, axis=-1, keepdims=True)
+    eff_mask = jnp.where(has_ct, ct_ok, act_ok)
+    return jnp.argmax(jnp.where(eff_mask, lg_f, jnp.float32(-1.0e30)), axis=-1).astype(jnp.int32)
+
+
 def _get_dual_greedy_step_part_fn(
     actor_cfg: V72ModelConfig,
     batch_size: int,
@@ -522,17 +573,43 @@ def _get_dual_greedy_step_part_fn(
     b_min: int,
     rkops: dict[str, Any],
     platform: str,
+    *,
+    apply_cert_maj: bool = False,
+    apply_cert_min: bool = False,
+    minor_cfg: V72ModelConfig | None = None,
+    minor_rkops: dict[str, Any] | None = None,
 ) -> Any:
     """Wave-8 host-partitioned dual greedy step (ZERO lax.cond, ZERO argsort, ZERO TPU gather_fusion)."""
     B = int(batch_size)
     BM = int(b_maj)
     BN = int(b_min)
-    key = ("part", actor_cfg, B, BM, BN, _rkops_cache_key(rkops), platform)
+    cert_maj = bool(apply_cert_maj)
+    cert_min = bool(apply_cert_min)
+    maj_cfg = actor_cfg
+    min_cfg = minor_cfg if minor_cfg is not None else actor_cfg
+    maj_ops_key = _rkops_cache_key(rkops)
+    min_ops_src = minor_rkops if minor_rkops is not None else rkops
+    min_ops_key = _rkops_cache_key(min_ops_src)
+    cross_arch = (min_cfg != maj_cfg) or (min_ops_key != maj_ops_key)
+    key: tuple[Any, ...] = (
+        "part",
+        maj_cfg,
+        B,
+        BM,
+        BN,
+        maj_ops_key,
+        platform,
+        cert_maj,
+        cert_min,
+    )
+    if cross_arch:
+        key = (*key, min_cfg, min_ops_key)
     fn = _EVAL_JIT_CACHE.get(key)
     if fn is not None:
         return fn
 
-    rkops_frozen = dict(rkops)
+    rkops_maj = dict(rkops)
+    rkops_min = dict(min_ops_src) if cross_arch else rkops_maj
 
     @jax.jit
     def _dual_greedy_step_part(
@@ -553,7 +630,7 @@ def _get_dual_greedy_step_part_fn(
     ) -> jax.Array:
         ma_logits = forward_model(
             major_p,
-            actor_cfg,
+            maj_cfg,
             maj_tok_pad128_u16,
             events_u32=maj_ev,
             event_lens=maj_el,
@@ -562,11 +639,12 @@ def _get_dual_greedy_step_part_fn(
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
-            kernel_ops=rkops_frozen,
+            skip_q_pub_head=True,
+            kernel_ops=rkops_maj,
         ).action_logits
         mi_logits = forward_model(
             minor_p,
-            actor_cfg,
+            min_cfg,
             min_tok_pad128_u16,
             events_u32=min_ev,
             event_lens=min_el,
@@ -575,19 +653,17 @@ def _get_dual_greedy_step_part_fn(
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
-            kernel_ops=rkops_frozen,
+            skip_q_pub_head=True,
+            kernel_ops=rkops_min,
         ).action_logits
         assert ma_logits is not None and mi_logits is not None
 
-        slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
-        ch_maj = jnp.argmax(
-            jnp.where(slot_k < maj_lcs.astype(jnp.int32)[:, None], ma_logits, -1.0e30),
-            axis=-1,
-        ).astype(jnp.int32)
-        ch_min = jnp.argmax(
-            jnp.where(slot_k < min_lcs.astype(jnp.int32)[:, None], mi_logits, -1.0e30),
-            axis=-1,
-        ).astype(jnp.int32)
+        ch_maj = _select_greedy_with_opt_agari_cert(
+            ma_logits, maj_desc_bk, maj_lcs, maj_tok_pad128_u16, apply_cert=cert_maj
+        )
+        ch_min = _select_greedy_with_opt_agari_cert(
+            mi_logits, min_desc_bk, min_lcs, min_tok_pad128_u16, apply_cert=cert_min
+        )
         both_ch = jnp.concatenate([ch_maj, ch_min], axis=0)
         comb_slot = jnp.where(
             use_minor_u8 != 0,
@@ -609,6 +685,10 @@ def _get_dual_greedy_step_part_packed_fn(
     platform: str,
     *,
     concat_pair: bool = False,
+    apply_cert_maj: bool = False,
+    apply_cert_min: bool = False,
+    minor_cfg: V72ModelConfig | None = None,
+    minor_rkops: dict[str, Any] | None = None,
 ) -> Any:
     """Wave-8.5 packed-metadata dual greedy step (cuts `device_put` arrays from 12 -> 7 or 4!).
 
@@ -620,13 +700,34 @@ def _get_dual_greedy_step_part_packed_fn(
     B = int(batch_size)
     BM = int(b_maj)
     BN = int(b_min)
+    cert_maj = bool(apply_cert_maj)
+    cert_min = bool(apply_cert_min)
+    maj_cfg = actor_cfg
+    min_cfg = minor_cfg if minor_cfg is not None else actor_cfg
+    maj_ops_key = _rkops_cache_key(rkops)
+    min_ops_src = minor_rkops if minor_rkops is not None else rkops
+    min_ops_key = _rkops_cache_key(min_ops_src)
+    cross_arch = (min_cfg != maj_cfg) or (min_ops_key != maj_ops_key)
     mode = "part_packed_cat" if concat_pair else "part_packed"
-    key = (mode, actor_cfg, B, BM, BN, _rkops_cache_key(rkops), platform)
+    key: tuple[Any, ...] = (
+        mode,
+        maj_cfg,
+        B,
+        BM,
+        BN,
+        maj_ops_key,
+        platform,
+        cert_maj,
+        cert_min,
+    )
+    if cross_arch:
+        key = (*key, min_cfg, min_ops_key)
     fn = _EVAL_JIT_CACHE.get(key)
     if fn is not None:
         return fn
 
-    rkops_frozen = dict(rkops)
+    rkops_maj = dict(rkops)
+    rkops_min = dict(min_ops_src) if cross_arch else rkops_maj
     o_maj_lc = BM
     o_min_el = 2 * BM
     o_min_lc = 2 * BM + BN
@@ -653,7 +754,7 @@ def _get_dual_greedy_step_part_packed_fn(
 
         ma_logits = forward_model(
             major_p,
-            actor_cfg,
+            maj_cfg,
             maj_tok,
             events_u32=maj_ev,
             event_lens=maj_el,
@@ -662,11 +763,12 @@ def _get_dual_greedy_step_part_packed_fn(
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
-            kernel_ops=rkops_frozen,
+            skip_q_pub_head=True,
+            kernel_ops=rkops_maj,
         ).action_logits
         mi_logits = forward_model(
             minor_p,
-            actor_cfg,
+            min_cfg,
             min_tok,
             events_u32=min_ev,
             event_lens=min_el,
@@ -675,17 +777,17 @@ def _get_dual_greedy_step_part_packed_fn(
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
-            kernel_ops=rkops_frozen,
+            skip_q_pub_head=True,
+            kernel_ops=rkops_min,
         ).action_logits
         assert ma_logits is not None and mi_logits is not None
 
-        slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
-        ch_maj = jnp.argmax(
-            jnp.where(slot_k < maj_lcs[:, None], ma_logits, -1.0e30), axis=-1
-        ).astype(jnp.int32)
-        ch_min = jnp.argmax(
-            jnp.where(slot_k < min_lcs[:, None], mi_logits, -1.0e30), axis=-1
-        ).astype(jnp.int32)
+        ch_maj = _select_greedy_with_opt_agari_cert(
+            ma_logits, maj_desc, maj_lcs, maj_tok, apply_cert=cert_maj
+        )
+        ch_min = _select_greedy_with_opt_agari_cert(
+            mi_logits, min_desc, min_lcs, min_tok, apply_cert=cert_min
+        )
         both_ch = jnp.concatenate([ch_maj, ch_min], axis=0)
         comb_slot = jnp.where(use_minor != 0, inv_slot + jnp.int32(BM), inv_slot)
         return both_ch[comb_slot]
@@ -751,6 +853,11 @@ def _get_dual_greedy_step_flat_u32_fn(
     slices: dict[str, Any],
     rkops: dict[str, Any],
     platform: str,
+    *,
+    apply_cert_maj: bool = False,
+    apply_cert_min: bool = False,
+    minor_cfg: V72ModelConfig | None = None,
+    minor_rkops: dict[str, Any] | None = None,
 ) -> Any:
     """Wave-8.5C Flat 1D uint32 + Slim EvalInferParams dual greedy step (1 H2D, 1 D2H!).
 
@@ -761,21 +868,35 @@ def _get_dual_greedy_step_flat_u32_fn(
     """
     BM = int(b_maj)
     BN = int(b_min)
+    cert_maj = bool(apply_cert_maj)
+    cert_min = bool(apply_cert_min)
+    maj_cfg = actor_cfg
+    min_cfg = minor_cfg if minor_cfg is not None else actor_cfg
+    maj_ops_key = _rkops_cache_key(rkops)
+    min_ops_src = minor_rkops if minor_rkops is not None else rkops
+    min_ops_key = _rkops_cache_key(min_ops_src)
+    cross_arch = (min_cfg != maj_cfg) or (min_ops_key != maj_ops_key)
     slices_frozen = dict(slices)
-    key = (
+    key: tuple[Any, ...] = (
         "flat_u32",
-        actor_cfg,
+        maj_cfg,
         BM,
         BN,
         _flat_slices_cache_key(slices_frozen),
-        _rkops_cache_key(rkops),
+        maj_ops_key,
         platform,
+        cert_maj,
+        cert_min,
     )
+    if cross_arch:
+        key = (*key, min_cfg, min_ops_key)
     fn = _EVAL_JIT_CACHE.get(key)
     if fn is not None:
         return fn
 
-    rkops_frozen = dict(rkops)
+    rkops_maj = dict(rkops)
+    rkops_min = dict(min_ops_src) if cross_arch else rkops_maj
+    pool_wire_v = max(int(maj_cfg.wire_version), int(min_cfg.wire_version))
 
     @jax.jit
     def _dual_greedy_step_flat_u32(
@@ -794,12 +915,10 @@ def _get_dual_greedy_step_flat_u32_fn(
             min_el,
             min_desc,
             min_lc,
-        ) = unpack_flat_part_u32(
-            flat_u32, BM, BN, slices_frozen, wire_version=actor_cfg.wire_version
-        )
+        ) = unpack_flat_part_u32(flat_u32, BM, BN, slices_frozen, wire_version=pool_wire_v)
         maj_ext, min_ext, maj_cf, min_cf = (
             unpack_flat_part_v73_u32(flat_u32, BM, BN, slices_frozen)
-            if actor_cfg.is_v73_wire
+            if pool_wire_v >= WIRE_VERSION_V73
             else (None, None, None, None)
         )
         major_p = eval_infer_params_to_dict(major_inf)
@@ -807,43 +926,48 @@ def _get_dual_greedy_step_flat_u32_fn(
 
         ma_logits = forward_model(
             major_p,
-            actor_cfg,
+            maj_cfg,
             maj_tok,
-            tokens_ext_bf16=maj_ext,
-            events_u32=maj_ev,
+            tokens_ext_bf16=maj_ext if maj_cfg.is_v73_wire else None,
+            events_u32=(
+                maj_ev[:, : maj_cfg.max_events] if maj_ev.shape[1] != maj_cfg.max_events else maj_ev
+            ),
             event_lens=maj_el,
             desc_bk=maj_desc,
-            cand_feat_bf16=maj_cf,
+            cand_feat_bf16=maj_cf if maj_cfg.is_v73_wire else None,
             legal_counts=maj_lc,
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
-            kernel_ops=rkops_frozen,
+            skip_q_pub_head=True,
+            kernel_ops=rkops_maj,
         ).action_logits
         mi_logits = forward_model(
             minor_p,
-            actor_cfg,
+            min_cfg,
             min_tok,
-            tokens_ext_bf16=min_ext,
-            events_u32=min_ev,
+            tokens_ext_bf16=min_ext if min_cfg.is_v73_wire else None,
+            events_u32=(
+                min_ev[:, : min_cfg.max_events] if min_ev.shape[1] != min_cfg.max_events else min_ev
+            ),
             event_lens=min_el,
             desc_bk=min_desc,
-            cand_feat_bf16=min_cf,
+            cand_feat_bf16=min_cf if min_cfg.is_v73_wire else None,
             legal_counts=min_lc,
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
-            kernel_ops=rkops_frozen,
+            skip_q_pub_head=True,
+            kernel_ops=rkops_min,
         ).action_logits
         assert ma_logits is not None and mi_logits is not None
 
-        slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
-        ch_maj = jnp.argmax(
-            jnp.where(slot_k < maj_lc[:, None], ma_logits, -1.0e30), axis=-1
-        ).astype(jnp.int32)
-        ch_min = jnp.argmax(
-            jnp.where(slot_k < min_lc[:, None], mi_logits, -1.0e30), axis=-1
-        ).astype(jnp.int32)
+        ch_maj = _select_greedy_with_opt_agari_cert(
+            ma_logits, maj_desc, maj_lc, maj_tok, apply_cert=cert_maj
+        )
+        ch_min = _select_greedy_with_opt_agari_cert(
+            mi_logits, min_desc, min_lc, min_tok, apply_cert=cert_min
+        )
         return jnp.concatenate([ch_maj, ch_min], axis=0)
 
     _EVAL_JIT_CACHE[key] = _dual_greedy_step_flat_u32
@@ -862,6 +986,10 @@ def warmup_eval_jits(
     use_flat_u32: bool | None = None,
     flat_part_slices_fn: Any = None,
     force_on_cpu: bool = False,
+    agari_certified: bool = False,
+    opp_cfg: V72ModelConfig | None = None,
+    sample_opp_ro_params: ParamsDict | EvalInferParams | None = None,
+    opp_rollout_kernel_ops: dict[str, Any] | None = None,
 ) -> dict[str, float]:
     """Serial `.lower()` -> concurrent `.compile()` of full + tail eval JITs (0 mid-eval stalls!).
 
@@ -879,6 +1007,11 @@ def warmup_eval_jits(
         return {"skipped_small_b": 1.0, "total_s": 0.0}
 
     rkops = rollout_kernel_ops or {}
+    eff_opp_cfg = opp_cfg if opp_cfg is not None else actor_cfg
+    opp_rkops = opp_rollout_kernel_ops if opp_rollout_kernel_ops is not None else rkops
+    is_cross_arch = (eff_opp_cfg != actor_cfg) or (
+        _rkops_cache_key(opp_rkops) != _rkops_cache_key(rkops)
+    )
     B_maj, B_min = compact_partition_sizes(B, 0.25)
     B_tail = (
         int(tail_batch_size)
@@ -894,7 +1027,7 @@ def warmup_eval_jits(
         (fps_fn is not None) if use_flat_u32 is None else (use_flat_u32 and fps_fn is not None)
     )
 
-    warm_key = (
+    warm_key: tuple[Any, ...] = (
         "flat_u32" if flat_mode else "part_packed",
         actor_cfg,
         B,
@@ -905,7 +1038,10 @@ def warmup_eval_jits(
         B_tail_min,
         _rkops_cache_key(rkops),
         dev.platform,
+        bool(agari_certified),
     )
+    if is_cross_arch:
+        warm_key = (*warm_key, eff_opp_cfg, _rkops_cache_key(opp_rkops))
     if warm_key in _EVAL_WARMED_KEYS:
         return {"cached": 1.0, "total_s": 0.0}
 
@@ -915,102 +1051,245 @@ def warmup_eval_jits(
     def _sds(shape: tuple[int, ...], dt: Any) -> jax.ShapeDtypeStruct:
         return jax.ShapeDtypeStruct(shape, jnp.dtype(dt), sharding=sh)
 
+    def _to_inf_sds(p_obj: ParamsDict | EvalInferParams, cfg_p: V72ModelConfig) -> Any:
+        if isinstance(p_obj, EvalInferParams):
+            return jax.tree.map(
+                lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh),
+                p_obj,
+            )
+        raw_sds = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), p_obj)
+        inf_shape = jax.eval_shape(
+            lambda p: pack_eval_infer_params(p, cfg_p, p.get("_stacked_rollout_w")),
+            raw_sds,
+        )
+        return jax.tree.map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh),
+            inf_shape,
+        )
+
     jobs: list[tuple[str, Any]] = []
     if flat_mode:
         assert fps_fn is not None
-        if isinstance(sample_ro_params, EvalInferParams):
-            inf_sds = jax.tree.map(
-                lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh),
-                sample_ro_params,
+        hero_inf_sds = _to_inf_sds(sample_ro_params, actor_cfg)
+        opp_inf_sds = (
+            _to_inf_sds(sample_opp_ro_params, eff_opp_cfg)
+            if (is_cross_arch and sample_opp_ro_params is not None)
+            else hero_inf_sds
+        )
+        if is_cross_arch:
+            dir_specs: tuple[tuple[Any, ...], ...] = (
+                (
+                    "1v3",
+                    eff_opp_cfg,
+                    actor_cfg,
+                    opp_rkops,
+                    rkops,
+                    opp_inf_sds,
+                    hero_inf_sds,
+                    False,
+                    bool(agari_certified),
+                ),
+                (
+                    "3v1",
+                    actor_cfg,
+                    eff_opp_cfg,
+                    rkops,
+                    opp_rkops,
+                    hero_inf_sds,
+                    opp_inf_sds,
+                    bool(agari_certified),
+                    False,
+                ),
+            )
+        elif agari_certified:
+            dir_specs = (
+                (
+                    "1v3",
+                    actor_cfg,
+                    actor_cfg,
+                    rkops,
+                    rkops,
+                    hero_inf_sds,
+                    hero_inf_sds,
+                    False,
+                    True,
+                ),
+                (
+                    "3v1",
+                    actor_cfg,
+                    actor_cfg,
+                    rkops,
+                    rkops,
+                    hero_inf_sds,
+                    hero_inf_sds,
+                    True,
+                    False,
+                ),
             )
         else:
-            raw_sds = jax.tree.map(
-                lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype),
-                sample_ro_params,
-            )
-            inf_shape = jax.eval_shape(
-                lambda p: pack_eval_infer_params(p, actor_cfg, p.get("_stacked_rollout_w")),
-                raw_sds,
-            )
-            inf_sds = jax.tree.map(
-                lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh),
-                inf_shape,
+            dir_specs = (
+                ("", actor_cfg, actor_cfg, rkops, rkops, hero_inf_sds, hero_inf_sds, False, False),
             )
 
         full_slices = _call_slices_fn(fps_fn, B_maj, B_min, wire_version=actor_cfg.wire_version)
-        fn_full_f = _get_dual_greedy_step_flat_u32_fn(
-            actor_cfg, B_maj, B_min, full_slices, rkops, dev.platform
+        tail_slices = (
+            _call_slices_fn(fps_fn, B_tail_maj, B_tail_min, wire_version=actor_cfg.wire_version)
+            if B_tail > 0
+            else None
         )
-        jobs.append(
-            (
-                "eval_full_part",
-                fn_full_f.lower(
-                    inf_sds,
-                    inf_sds,
-                    _sds((_flat_total_words(full_slices),), jnp.uint32),
-                ),
-            )
-        )
-        if B_tail > 0:
-            tail_slices = _call_slices_fn(
-                fps_fn, B_tail_maj, B_tail_min, wire_version=actor_cfg.wire_version
-            )
-            fn_tail_f = _get_dual_greedy_step_flat_u32_fn(
-                actor_cfg, B_tail_maj, B_tail_min, tail_slices, rkops, dev.platform
+        for tag, mj_cfg, mn_cfg, mj_ops, mn_ops, mj_sds, mn_sds, c_maj, c_min in dir_specs:
+            sfx = f"_{tag}" if tag else ""
+            fn_full_f = _get_dual_greedy_step_flat_u32_fn(
+                mj_cfg,
+                B_maj,
+                B_min,
+                full_slices,
+                mj_ops,
+                dev.platform,
+                apply_cert_maj=c_maj,
+                apply_cert_min=c_min,
+                minor_cfg=mn_cfg,
+                minor_rkops=mn_ops,
             )
             jobs.append(
                 (
-                    "eval_tail_part",
-                    fn_tail_f.lower(
-                        inf_sds,
-                        inf_sds,
-                        _sds((_flat_total_words(tail_slices),), jnp.uint32),
+                    f"eval_full_part{sfx}",
+                    fn_full_f.lower(
+                        mj_sds,
+                        mn_sds,
+                        _sds((_flat_total_words(full_slices),), jnp.uint32),
                     ),
                 )
             )
+            if B_tail > 0 and tail_slices is not None:
+                fn_tail_f = _get_dual_greedy_step_flat_u32_fn(
+                    mj_cfg,
+                    B_tail_maj,
+                    B_tail_min,
+                    tail_slices,
+                    mj_ops,
+                    dev.platform,
+                    apply_cert_maj=c_maj,
+                    apply_cert_min=c_min,
+                    minor_cfg=mn_cfg,
+                    minor_rkops=mn_ops,
+                )
+                jobs.append(
+                    (
+                        f"eval_tail_part{sfx}",
+                        fn_tail_f.lower(
+                            mj_sds,
+                            mn_sds,
+                            _sds((_flat_total_words(tail_slices),), jnp.uint32),
+                        ),
+                    )
+                )
     else:
         assert not isinstance(sample_ro_params, EvalInferParams)
         max_ev = actor_cfg.max_events
-        p_sds = jax.tree.map(
+        hero_p_sds = jax.tree.map(
             lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh), sample_ro_params
         )
-        fn_full = _get_dual_greedy_step_part_packed_fn(
-            actor_cfg, B, B_maj, B_min, rkops, dev.platform, concat_pair=False
+        opp_p_sds = (
+            jax.tree.map(
+                lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh), sample_opp_ro_params
+            )
+            if (is_cross_arch and sample_opp_ro_params is not None)
+            else hero_p_sds
         )
-        jobs.append(
-            (
-                "eval_full_part",
-                fn_full.lower(
-                    p_sds,
-                    p_sds,
-                    _sds((B_maj, 39, 128), jnp.uint16),
-                    _sds((B_maj, max_ev), jnp.uint32),
-                    _sds((B_maj, 32, 16), jnp.int8),
-                    _sds((B_min, 39, 128), jnp.uint16),
-                    _sds((B_min, max_ev), jnp.uint32),
-                    _sds((B_min, 32, 16), jnp.int8),
-                    _sds((2 * B_maj + 2 * B_min + 2 * B,), jnp.int32),
+        if is_cross_arch:
+            dir_specs_p: tuple[tuple[Any, ...], ...] = (
+                (
+                    "1v3",
+                    eff_opp_cfg,
+                    actor_cfg,
+                    opp_rkops,
+                    rkops,
+                    opp_p_sds,
+                    hero_p_sds,
+                    False,
+                    bool(agari_certified),
+                ),
+                (
+                    "3v1",
+                    actor_cfg,
+                    eff_opp_cfg,
+                    rkops,
+                    opp_rkops,
+                    hero_p_sds,
+                    opp_p_sds,
+                    bool(agari_certified),
+                    False,
                 ),
             )
-        )
-        if B_tail > 0:
-            fn_tail = _get_dual_greedy_step_part_packed_fn(
-                actor_cfg, B_tail, B_tail_maj, B_tail_min, rkops, dev.platform, concat_pair=True
+        elif agari_certified:
+            dir_specs_p = (
+                ("1v3", actor_cfg, actor_cfg, rkops, rkops, hero_p_sds, hero_p_sds, False, True),
+                ("3v1", actor_cfg, actor_cfg, rkops, rkops, hero_p_sds, hero_p_sds, True, False),
             )
-            bt_tot = B_tail_maj + B_tail_min
+        else:
+            dir_specs_p = (
+                ("", actor_cfg, actor_cfg, rkops, rkops, hero_p_sds, hero_p_sds, False, False),
+            )
+        for tag, mj_cfg, mn_cfg, mj_ops, mn_ops, mj_sds, mn_sds, c_maj, c_min in dir_specs_p:
+            sfx = f"_{tag}" if tag else ""
+            fn_full = _get_dual_greedy_step_part_packed_fn(
+                mj_cfg,
+                B,
+                B_maj,
+                B_min,
+                mj_ops,
+                dev.platform,
+                concat_pair=False,
+                apply_cert_maj=c_maj,
+                apply_cert_min=c_min,
+                minor_cfg=mn_cfg,
+                minor_rkops=mn_ops,
+            )
             jobs.append(
                 (
-                    "eval_tail_part",
-                    fn_tail.lower(
-                        p_sds,
-                        p_sds,
-                        _sds((bt_tot, 39, 128), jnp.uint16),
-                        _sds((bt_tot, max_ev), jnp.uint32),
-                        _sds((bt_tot, 32, 16), jnp.int8),
-                        _sds((2 * B_tail_maj + 2 * B_tail_min + 2 * B_tail,), jnp.int32),
+                    f"eval_full_part{sfx}",
+                    fn_full.lower(
+                        mj_sds,
+                        mn_sds,
+                        _sds((B_maj, 39, 128), jnp.uint16),
+                        _sds((B_maj, max_ev), jnp.uint32),
+                        _sds((B_maj, 32, 16), jnp.int8),
+                        _sds((B_min, 39, 128), jnp.uint16),
+                        _sds((B_min, max_ev), jnp.uint32),
+                        _sds((B_min, 32, 16), jnp.int8),
+                        _sds((2 * B_maj + 2 * B_min + 2 * B,), jnp.int32),
                     ),
                 )
             )
+            if B_tail > 0:
+                fn_tail = _get_dual_greedy_step_part_packed_fn(
+                    mj_cfg,
+                    B_tail,
+                    B_tail_maj,
+                    B_tail_min,
+                    mj_ops,
+                    dev.platform,
+                    concat_pair=True,
+                    apply_cert_maj=c_maj,
+                    apply_cert_min=c_min,
+                    minor_cfg=mn_cfg,
+                    minor_rkops=mn_ops,
+                )
+                bt_tot = B_tail_maj + B_tail_min
+                jobs.append(
+                    (
+                        f"eval_tail_part{sfx}",
+                        fn_tail.lower(
+                            mj_sds,
+                            mn_sds,
+                            _sds((bt_tot, 39, 128), jnp.uint16),
+                            _sds((bt_tot, max_ev), jnp.uint32),
+                            _sds((bt_tot, 32, 16), jnp.int8),
+                            _sds((2 * B_tail_maj + 2 * B_tail_min + 2 * B_tail,), jnp.int32),
+                        ),
+                    )
+                )
 
     timings: dict[str, float] = {"num_kernels": float(len(jobs))}
 
@@ -1019,7 +1298,7 @@ def warmup_eval_jits(
         lo.compile()
         return nm, time.perf_counter() - tc0
 
-    with ThreadPoolExecutor(max_workers=max(1, min(2, len(jobs)))) as ex:
+    with ThreadPoolExecutor(max_workers=max(1, min(4, len(jobs)))) as ex:
         for nm, dt in [f.result() for f in [ex.submit(_compile_one, n, l) for n, l in jobs]]:
             timings[f"compile_{nm}_s"] = dt
 
@@ -1035,16 +1314,31 @@ def _get_dual_greedy_step_full_fn(
     platform: str,
     *,
     use_desc_bk: bool,
+    apply_cert_maj: bool = False,
+    apply_cert_min: bool = False,
+    minor_cfg: V72ModelConfig | None = None,
+    minor_rkops: dict[str, Any] | None = None,
 ) -> Any:
     """Lazy full-batch dual greedy fallback (rare `<3e-7` host-partition overflow or small `B < 64`)."""
     B = int(batch_size)
+    cert_maj = bool(apply_cert_maj)
+    cert_min = bool(apply_cert_min)
+    maj_cfg = actor_cfg
+    min_cfg = minor_cfg if minor_cfg is not None else actor_cfg
+    maj_ops_key = _rkops_cache_key(rkops)
+    min_ops_src = minor_rkops if minor_rkops is not None else rkops
+    min_ops_key = _rkops_cache_key(min_ops_src)
+    cross_arch = (min_cfg != maj_cfg) or (min_ops_key != maj_ops_key)
     mode = "full_bk" if use_desc_bk else "full_legacy"
-    key = (mode, actor_cfg, B, _rkops_cache_key(rkops), platform)
+    key: tuple[Any, ...] = (mode, maj_cfg, B, maj_ops_key, platform, cert_maj, cert_min)
+    if cross_arch:
+        key = (*key, min_cfg, min_ops_key)
     fn = _EVAL_JIT_CACHE.get(key)
     if fn is not None:
         return fn
 
-    rkops_frozen = dict(rkops)
+    rkops_maj = dict(rkops)
+    rkops_min = dict(min_ops_src) if cross_arch else rkops_maj
 
     if use_desc_bk:
 
@@ -1063,34 +1357,49 @@ def _get_dual_greedy_step_full_fn(
         ) -> jax.Array:
             ma_o = forward_model(
                 major_p,
-                actor_cfg,
+                maj_cfg,
                 tok_pad128_u16,
-                tokens_ext_bf16=tok_ext_u16,
-                events_u32=ev,
+                tokens_ext_bf16=tok_ext_u16 if maj_cfg.is_v73_wire else None,
+                events_u32=(
+                    ev[:, : maj_cfg.max_events] if ev.shape[1] != maj_cfg.max_events else ev
+                ),
                 event_lens=el,
                 desc_bk=desc_bk,
-                cand_feat_bf16=cand_feat_u16,
+                cand_feat_bf16=cand_feat_u16 if maj_cfg.is_v73_wire else None,
                 legal_counts=lcs,
                 return_dense_bk=True,
                 skip_value_head=True,
                 skip_belief_heads=True,
-                kernel_ops=rkops_frozen,
+                skip_q_pub_head=True,
+                kernel_ops=rkops_maj,
             )
             mi_o = forward_model(
                 minor_p,
-                actor_cfg,
+                min_cfg,
                 tok_pad128_u16,
-                tokens_ext_bf16=tok_ext_u16,
-                events_u32=ev,
+                tokens_ext_bf16=tok_ext_u16 if min_cfg.is_v73_wire else None,
+                events_u32=(
+                    ev[:, : min_cfg.max_events] if ev.shape[1] != min_cfg.max_events else ev
+                ),
                 event_lens=el,
                 desc_bk=desc_bk,
-                cand_feat_bf16=cand_feat_u16,
+                cand_feat_bf16=cand_feat_u16 if min_cfg.is_v73_wire else None,
                 legal_counts=lcs,
                 return_dense_bk=True,
                 skip_value_head=True,
                 skip_belief_heads=True,
-                kernel_ops=rkops_frozen,
+                skip_q_pub_head=True,
+                kernel_ops=rkops_min,
             )
+            assert ma_o.action_logits is not None and mi_o.action_logits is not None
+            if cert_maj or cert_min:
+                ch_maj = _select_greedy_with_opt_agari_cert(
+                    ma_o.action_logits, desc_bk, lcs, tok_pad128_u16, apply_cert=cert_maj
+                )
+                ch_min = _select_greedy_with_opt_agari_cert(
+                    mi_o.action_logits, desc_bk, lcs, tok_pad128_u16, apply_cert=cert_min
+                )
+                return jnp.where(use_minor, ch_min, ch_maj)
             logits = jnp.where(use_minor[:, None], mi_o.action_logits, ma_o.action_logits)
             slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
             valid_bk = slot_k < lcs.astype(jnp.int32)[:, None]
@@ -1114,9 +1423,9 @@ def _get_dual_greedy_step_full_fn(
     ) -> jax.Array:
         ma_o = forward_model(
             major_p,
-            actor_cfg,
+            maj_cfg,
             tok_u16,
-            events_u32=ev,
+            events_u32=ev[:, : maj_cfg.max_events] if ev.shape[1] != maj_cfg.max_events else ev,
             event_lens=el,
             desc_i8=desc,
             cand_game_id=gid,
@@ -1125,13 +1434,14 @@ def _get_dual_greedy_step_full_fn(
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
-            kernel_ops=rkops_frozen,
+            skip_q_pub_head=True,
+            kernel_ops=rkops_maj,
         )
         mi_o = forward_model(
             minor_p,
-            actor_cfg,
+            min_cfg,
             tok_u16,
-            events_u32=ev,
+            events_u32=ev[:, : min_cfg.max_events] if ev.shape[1] != min_cfg.max_events else ev,
             event_lens=el,
             desc_i8=desc,
             cand_game_id=gid,
@@ -1140,8 +1450,21 @@ def _get_dual_greedy_step_full_fn(
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
-            kernel_ops=rkops_frozen,
+            skip_q_pub_head=True,
+            kernel_ops=rkops_min,
         )
+        assert ma_o.action_logits is not None and mi_o.action_logits is not None
+        if cert_maj or cert_min:
+            slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+            flat_idx = jnp.minimum(offs.astype(jnp.int32)[:, None] + slot_k, desc.shape[0] - 1)
+            desc_bk_leg = desc[flat_idx]
+            ch_maj = _select_greedy_with_opt_agari_cert(
+                ma_o.action_logits, desc_bk_leg, lcs, tok_u16, apply_cert=cert_maj
+            )
+            ch_min = _select_greedy_with_opt_agari_cert(
+                mi_o.action_logits, desc_bk_leg, lcs, tok_u16, apply_cert=cert_min
+            )
+            return jnp.where(use_minor, ch_min, ch_maj)
         logits = jnp.where(use_minor[:, None], mi_o.action_logits, ma_o.action_logits)
         slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
         valid_bk = slot_k < lcs.astype(jnp.int32)[:, None]
@@ -1157,6 +1480,7 @@ def evaluate_h2h_tpu(
     actor_cfg: V72ModelConfig,
     pool: Any,
     *,
+    opp_cfg: V72ModelConfig | None = None,
     cohort: int = 2,
     cohort2: int | None = None,
     eval_seed: int = 81000,
@@ -1168,14 +1492,67 @@ def evaluate_h2h_tpu(
     indep_dir_seeds: bool = True,
     max_steps: int = 4096,
     enable_aivat: bool = False,
+    agari_certified: bool = False,
+    dual_agari_report: bool = False,
 ) -> dict[str, Any]:
     """Run exact duplicate-deal bidirectional H2H (num_quads_per_dir*4*2 games total).
 
     Uses Wave-8.5C flat 1D `uint32` host partitioning (`pack_eval_step_flat_u32`, 1 H2D + 1 D2H
     per step, zero PJRT 2D/3D CPU transposes), slim 34-leaf `EvalInferParams`, dead-game tail
     compaction (`n_alive <= 128 -> (108, 48)` when `B >= 256`), parallel full+tail cold warmup,
-    `skip_compact=True` when supported, and 2-cohort CPU-TPU ping-pong overlap.
+    `skip_compact=True` when supported, and 2-cohort CPU-TPU ping-pong overlap. Supports optional
+    cross-architecture `opp_cfg != actor_cfg` (packing and forwarding hero and opponent with their
+    respective configs). When `dual_agari_report=True`, runs raw followed by
+    `+AgariOrder.CERTIFIED` on identical `eval_seed` and attaches `agari_certified_eval` and
+    `agari_certified_delta_pl120`.
     """
+    if dual_agari_report:
+        raw_res = evaluate_h2h_tpu(
+            hero_params,
+            opp_params,
+            actor_cfg,
+            pool,
+            opp_cfg=opp_cfg,
+            cohort=cohort,
+            cohort2=cohort2,
+            eval_seed=eval_seed,
+            num_quads_per_dir=num_quads_per_dir,
+            rollout_kernel_ops=rollout_kernel_ops,
+            device=device,
+            enable_tail_compact=enable_tail_compact,
+            tail_batch_size=tail_batch_size,
+            indep_dir_seeds=indep_dir_seeds,
+            max_steps=max_steps,
+            enable_aivat=enable_aivat,
+            agari_certified=False,
+            dual_agari_report=False,
+        )
+        cert_res = evaluate_h2h_tpu(
+            hero_params,
+            opp_params,
+            actor_cfg,
+            pool,
+            opp_cfg=opp_cfg,
+            cohort=cohort,
+            cohort2=cohort2,
+            eval_seed=eval_seed,
+            num_quads_per_dir=num_quads_per_dir,
+            rollout_kernel_ops=rollout_kernel_ops,
+            device=device,
+            enable_tail_compact=enable_tail_compact,
+            tail_batch_size=tail_batch_size,
+            indep_dir_seeds=indep_dir_seeds,
+            max_steps=max_steps,
+            enable_aivat=enable_aivat,
+            agari_certified=True,
+            dual_agari_report=False,
+        )
+        raw_res["agari_certified_eval"] = cert_res
+        raw_res["agari_certified_delta_pl120"] = float(cert_res["arena_pl120"]) - float(
+            raw_res["arena_pl120"]
+        )
+        return raw_res
+
     t0 = time.perf_counter()
     dev = device or jax.devices()[0]
     sh = jax.sharding.SingleDeviceSharding(dev)
@@ -1186,16 +1563,37 @@ def evaluate_h2h_tpu(
     n_waves = max(1, (num_quads_per_dir + quads_per_wave - 1) // quads_per_wave)
     actual_quads = n_waves * quads_per_wave
     rkops = rollout_kernel_ops or {}
+    eff_opp_cfg = opp_cfg if opp_cfg is not None else actor_cfg
 
-    # Commit both param dicts to `dev` so 1v3 (opp, hero) and 3v1 (hero, opp) share ONE executable!
+    # Commit both param dicts to `dev` so 1v3 (opp, hero) and 3v1 (hero, opp) share ONE executable
+    # whenever `eff_opp_cfg == actor_cfg`. Drop train-only auxiliary heads (ABC-1b Q_pub_rank4,
+    # DrawCV-37, ReadingTarget, CandTarget) so 0-ply eval never allocates or runs them (0.0 ms).
+    hero_params = strip_train_only_aux_params(hero_params)
+    opp_params = strip_train_only_aux_params(opp_params)
     # Auto zero-init upgrade `wire_v6` checkpoints (e.g. s1_ref) when evaluating under `wire_v7`.
     if actor_cfg.is_v73_wire:
         hero_params = ensure_v73_wire_params(hero_params, actor_cfg)
-        opp_params = ensure_v73_wire_params(opp_params, actor_cfg)
+        if not eff_opp_cfg.is_v73_wire:
+            eff_opp_cfg = replace(eff_opp_cfg, wire_version=actor_cfg.wire_version)
+        opp_params = ensure_v73_wire_params(opp_params, eff_opp_cfg)
     hero_p = jax.device_put(hero_params, sh)
     opp_p = jax.device_put(opp_params, sh)
 
-    mega = rkops.get("rollout_mega_6l")
+    if rkops and (eff_opp_cfg.directed_graph_bias != actor_cfg.directed_graph_bias):
+        from .kernels.dispatch import make_kernel_ops
+
+        inferred_backend = (
+            "tier2" if "rollout_mega_6l" in rkops else ("tier15" if "attn_s39" in rkops else "xla")
+        )
+        _, opp_rkops = make_kernel_ops(
+            "xla" if is_cpu else inferred_backend,  # type: ignore[arg-type]
+            directed_graph_bias=eff_opp_cfg.directed_graph_bias,
+        )
+    else:
+        opp_rkops = rkops
+
+    mega_hero = rkops.get("rollout_mega_6l")
+    mega_opp = opp_rkops.get("rollout_mega_6l")
     fps_fn = _get_flat_part_slices_fn(pool)
     has_flat_eval = (fps_fn is not None) and hasattr(pool, "pack_eval_step_flat_u32") and (B >= 64)
     has_host_part = has_flat_eval or (
@@ -1205,10 +1603,15 @@ def evaluate_h2h_tpu(
     hero_inf: EvalInferParams | None = None
     opp_inf: EvalInferParams | None = None
     if has_flat_eval:
-        # Pack slim 34-leaf EvalInferParams (+ 6L stacked rollout weights) ONCE via cached JIT!
-        pack_inf_fn = _get_pack_eval_infer_fn(actor_cfg, mega, dev.platform)
-        hero_inf = pack_inf_fn(hero_p)
-        opp_inf = pack_inf_fn(opp_p)
+        # Pack slim 34-leaf EvalInferParams (+ vertical rollout weights) ONCE via cached JIT!
+        pack_inf_hero = _get_pack_eval_infer_fn(actor_cfg, mega_hero, dev.platform)
+        pack_inf_opp = (
+            pack_inf_hero
+            if (eff_opp_cfg == actor_cfg and mega_opp is mega_hero)
+            else _get_pack_eval_infer_fn(eff_opp_cfg, mega_opp, dev.platform)
+        )
+        hero_inf = pack_inf_hero(hero_p)
+        opp_inf = pack_inf_opp(opp_p)
         hero_ro: ParamsDict = (
             {**hero_p, "_stacked_rollout_w": hero_inf.stacked_w}
             if hero_inf.stacked_w is not None
@@ -1219,19 +1622,27 @@ def evaluate_h2h_tpu(
             if opp_inf.stacked_w is not None
             else opp_p
         )
-    elif (
-        mega is not None
-        and hasattr(mega, "pack_weights")
-        and supports_vertical_vmem_backbone(actor_cfg)
-        and actor_cfg.rec_loops == 1
-        and actor_cfg.enable_graph_bias
-    ):
-        pack_fn = _get_pack_weights_fn(actor_cfg, mega, dev.platform)
-        hero_ro = {**hero_p, "_stacked_rollout_w": pack_fn(hero_p)}
-        opp_ro = {**opp_p, "_stacked_rollout_w": pack_fn(opp_p)}
     else:
-        hero_ro = hero_p
-        opp_ro = opp_p
+        if (
+            mega_hero is not None
+            and hasattr(mega_hero, "pack_weights")
+            and supports_vertical_vmem_backbone(actor_cfg)
+            and actor_cfg.enable_graph_bias
+        ):
+            pack_fn_h = _get_pack_weights_fn(actor_cfg, mega_hero, dev.platform)
+            hero_ro = {**hero_p, "_stacked_rollout_w": pack_fn_h(hero_p)}
+        else:
+            hero_ro = hero_p
+        if (
+            mega_opp is not None
+            and hasattr(mega_opp, "pack_weights")
+            and supports_vertical_vmem_backbone(eff_opp_cfg)
+            and eff_opp_cfg.enable_graph_bias
+        ):
+            pack_fn_o = _get_pack_weights_fn(eff_opp_cfg, mega_opp, dev.platform)
+            opp_ro = {**opp_p, "_stacked_rollout_w": pack_fn_o(opp_p)}
+        else:
+            opp_ro = opp_p
 
     B_maj, B_min = compact_partition_sizes(B, 0.25) if has_host_part else (B, B)
     B_tail = (
@@ -1242,43 +1653,118 @@ def evaluate_h2h_tpu(
     use_tail_compact = bool(enable_tail_compact and has_host_part and (0 < B_tail < B))
     B_tail_maj, B_tail_min = compact_tail_partition_sizes(B_tail) if use_tail_compact else (0, 0)
 
-    _dual_greedy_full_flat = (
-        _get_dual_greedy_step_flat_u32_fn(
-            actor_cfg,
-            B_maj,
-            B_min,
-            _call_slices_fn(fps_fn, B_maj, B_min, wire_version=actor_cfg.wire_version),
-            rkops,
-            dev.platform,
-        )
+    _full_slices_eval = (
+        _call_slices_fn(fps_fn, B_maj, B_min, wire_version=actor_cfg.wire_version)
         if has_flat_eval
         else None
     )
-    _dual_greedy_tail_flat = (
-        _get_dual_greedy_step_flat_u32_fn(
-            actor_cfg,
-            B_tail_maj,
-            B_tail_min,
-            _call_slices_fn(fps_fn, B_tail_maj, B_tail_min, wire_version=actor_cfg.wire_version),
-            rkops,
-            dev.platform,
-        )
+    _tail_slices_eval = (
+        _call_slices_fn(fps_fn, B_tail_maj, B_tail_min, wire_version=actor_cfg.wire_version)
         if (has_flat_eval and use_tail_compact)
         else None
     )
-    _dual_greedy_part_packed = (
-        _get_dual_greedy_step_part_packed_fn(
-            actor_cfg, B, B_maj, B_min, rkops, dev.platform, concat_pair=False
-        )
-        if (has_host_part and not has_flat_eval)
-        else None
+    # Direction 0 (1v3): major==Opp, minor==Hero; Direction 1 (3v1): major==Hero, minor==Opp.
+    _dir_cert_flags: tuple[tuple[bool, bool], tuple[bool, bool]] = (
+        (False, bool(agari_certified)),
+        (bool(agari_certified), False),
     )
-    _dual_greedy_tail_packed = (
-        _get_dual_greedy_step_part_packed_fn(
-            actor_cfg, B_tail, B_tail_maj, B_tail_min, rkops, dev.platform, concat_pair=True
+    _dir_cfgs: tuple[
+        tuple[V72ModelConfig, V72ModelConfig], tuple[V72ModelConfig, V72ModelConfig]
+    ] = (
+        (eff_opp_cfg, actor_cfg),
+        (actor_cfg, eff_opp_cfg),
+    )
+    _dir_ops: tuple[
+        tuple[dict[str, Any], dict[str, Any]], tuple[dict[str, Any], dict[str, Any]]
+    ] = (
+        (opp_rkops, rkops),
+        (rkops, opp_rkops),
+    )
+    _dual_greedy_full_flat_dir = tuple(
+        (
+            _get_dual_greedy_step_flat_u32_fn(
+                mj_cfg,
+                B_maj,
+                B_min,
+                _full_slices_eval,
+                mj_ops,
+                dev.platform,
+                apply_cert_maj=cmaj,
+                apply_cert_min=cmin,
+                minor_cfg=mn_cfg,
+                minor_rkops=mn_ops,
+            )
+            if (has_flat_eval and _full_slices_eval is not None)
+            else None
         )
-        if (use_tail_compact and not has_flat_eval)
-        else None
+        for (cmaj, cmin), (mj_cfg, mn_cfg), (mj_ops, mn_ops) in zip(
+            _dir_cert_flags, _dir_cfgs, _dir_ops, strict=True
+        )
+    )
+    _dual_greedy_tail_flat_dir = tuple(
+        (
+            _get_dual_greedy_step_flat_u32_fn(
+                mj_cfg,
+                B_tail_maj,
+                B_tail_min,
+                _tail_slices_eval,
+                mj_ops,
+                dev.platform,
+                apply_cert_maj=cmaj,
+                apply_cert_min=cmin,
+                minor_cfg=mn_cfg,
+                minor_rkops=mn_ops,
+            )
+            if (has_flat_eval and use_tail_compact and _tail_slices_eval is not None)
+            else None
+        )
+        for (cmaj, cmin), (mj_cfg, mn_cfg), (mj_ops, mn_ops) in zip(
+            _dir_cert_flags, _dir_cfgs, _dir_ops, strict=True
+        )
+    )
+    _dual_greedy_part_packed_dir = tuple(
+        (
+            _get_dual_greedy_step_part_packed_fn(
+                mj_cfg,
+                B,
+                B_maj,
+                B_min,
+                mj_ops,
+                dev.platform,
+                concat_pair=False,
+                apply_cert_maj=cmaj,
+                apply_cert_min=cmin,
+                minor_cfg=mn_cfg,
+                minor_rkops=mn_ops,
+            )
+            if (has_host_part and not has_flat_eval)
+            else None
+        )
+        for (cmaj, cmin), (mj_cfg, mn_cfg), (mj_ops, mn_ops) in zip(
+            _dir_cert_flags, _dir_cfgs, _dir_ops, strict=True
+        )
+    )
+    _dual_greedy_tail_packed_dir = tuple(
+        (
+            _get_dual_greedy_step_part_packed_fn(
+                mj_cfg,
+                B_tail,
+                B_tail_maj,
+                B_tail_min,
+                mj_ops,
+                dev.platform,
+                concat_pair=True,
+                apply_cert_maj=cmaj,
+                apply_cert_min=cmin,
+                minor_cfg=mn_cfg,
+                minor_rkops=mn_ops,
+            )
+            if (use_tail_compact and not has_flat_eval)
+            else None
+        )
+        for (cmaj, cmin), (mj_cfg, mn_cfg), (mj_ops, mn_ops) in zip(
+            _dir_cert_flags, _dir_cfgs, _dir_ops, strict=True
+        )
     )
 
     # Parallel cold warmup on live TPU so full + tail buckets compile concurrently (0 mid-eval stall!)
@@ -1293,6 +1779,10 @@ def evaluate_h2h_tpu(
             tail_batch_size=B_tail if use_tail_compact else 0,
             use_flat_u32=has_flat_eval,
             flat_part_slices_fn=fps_fn,
+            agari_certified=bool(agari_certified),
+            opp_cfg=eff_opp_cfg,
+            sample_opp_ro_params=(opp_inf if (has_flat_eval and opp_inf is not None) else opp_ro),
+            opp_rollout_kernel_ops=opp_rkops,
         )
 
     seat_rot = np.arange(B, dtype=np.int32) & 3  # game 4*q+k has hero (1v3) or opp (3v1) at seat k
@@ -1629,27 +2119,55 @@ def evaluate_h2h_tpu(
     def _launch_slot(s: int) -> None:
         inp = slot_ready_in[s]
         if inp is not None:
+            job_s = slot_job[s]
+            assert job_s is not None
+            dir_s = int(job_s[0])
+            cmaj_s, cmin_s = _dir_cert_flags[dir_s]
             mode, major_p, minor_p, d_in, is_hero, extra_meta = inp
             if mode == "tail_flat":
-                assert _dual_greedy_tail_flat is not None
-                ch_d = _dual_greedy_tail_flat(major_p, minor_p, d_in[0])
+                fn_tf = _dual_greedy_tail_flat_dir[dir_s]
+                assert fn_tf is not None
+                ch_d = fn_tf(major_p, minor_p, d_in[0])
             elif mode == "full_flat":
-                assert _dual_greedy_full_flat is not None
-                ch_d = _dual_greedy_full_flat(major_p, minor_p, d_in[0])
+                fn_ff = _dual_greedy_full_flat_dir[dir_s]
+                assert fn_ff is not None
+                ch_d = fn_ff(major_p, minor_p, d_in[0])
             elif mode == "tail_packed":
-                assert _dual_greedy_tail_packed is not None
-                ch_d = _dual_greedy_tail_packed(major_p, minor_p, *d_in)
+                fn_tp = _dual_greedy_tail_packed_dir[dir_s]
+                assert fn_tp is not None
+                ch_d = fn_tp(major_p, minor_p, *d_in)
             elif mode == "part_packed":
-                assert _dual_greedy_part_packed is not None
-                ch_d = _dual_greedy_part_packed(major_p, minor_p, *d_in)
+                fn_pp = _dual_greedy_part_packed_dir[dir_s]
+                assert fn_pp is not None
+                ch_d = fn_pp(major_p, minor_p, *d_in)
             elif mode == "full_bk":
+                mj_cfg_s, mn_cfg_s = _dir_cfgs[dir_s]
+                mj_ops_s, mn_ops_s = _dir_ops[dir_s]
                 fn_full = _get_dual_greedy_step_full_fn(
-                    actor_cfg, B, rkops, dev.platform, use_desc_bk=True
+                    mj_cfg_s,
+                    B,
+                    mj_ops_s,
+                    dev.platform,
+                    use_desc_bk=True,
+                    apply_cert_maj=cmaj_s,
+                    apply_cert_min=cmin_s,
+                    minor_cfg=mn_cfg_s,
+                    minor_rkops=mn_ops_s,
                 )
                 ch_d = fn_full(major_p, minor_p, *d_in)
             else:
+                mj_cfg_s, mn_cfg_s = _dir_cfgs[dir_s]
+                mj_ops_s, mn_ops_s = _dir_ops[dir_s]
                 fn_leg = _get_dual_greedy_step_full_fn(
-                    actor_cfg, B, rkops, dev.platform, use_desc_bk=False
+                    mj_cfg_s,
+                    B,
+                    mj_ops_s,
+                    dev.platform,
+                    use_desc_bk=False,
+                    apply_cert_maj=cmaj_s,
+                    apply_cert_min=cmin_s,
+                    minor_cfg=mn_cfg_s,
+                    minor_rkops=mn_ops_s,
                 )
                 ch_d = fn_leg(major_p, minor_p, *d_in)
             slot_pending[s] = (mode, ch_d, is_hero, extra_meta)
@@ -2016,6 +2534,7 @@ def evaluate_h2h_tpu(
         "opp_type": "s1_h2h",
         "bidirectional": True,
         "aivat_applied": False,
+        "agari_certified": bool(agari_certified),
         "games": int(total_games),
         "games_completed": int(completed_games),
         "games_timed_out": int(timed_out_games),
@@ -2097,3 +2616,6 @@ def evaluate_h2h_tpu(
         "tail_overflow_steps": int(tail_overflow_steps),
         "quad_pl120_net": [round(float(x), 4) for x in q_pl_net],
     }
+
+
+run_v72_h2h_eval_tpu = evaluate_h2h_tpu

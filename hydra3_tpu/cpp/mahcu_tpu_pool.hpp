@@ -25,13 +25,53 @@
 #include <thread>
 #include <vector>
 
+#include "h3grp2_mlp.hpp"
 #include "mahcu/aivat.hpp"
+#include "mahcu/swar_hand.hpp"
 #include "mahcu/tables_io.hpp"
 #include "mahcu_tpu_wire.hpp"
 
 namespace hydra3::tpu_host {
 
 using namespace mahcu;
+
+inline constexpr int kAivat28Channels = 28;
+
+// VR-3 AIVAT-28 strictly zero-mean analytical channels (sign convention: E[V] - V(obs)).
+// Prunes the 4 collinear 7d/Mr duplicates from legacy 20 -> 16 base channels (0..15) and adds
+// 12 O(37) analytical channels (16..27) covering red-5 draw luck, shanten-neutral dora/ukeire/
+// wait-width upgrades, defensive genbutsu/suji replenishment vs active Riichi, and opening-deal
+// ukeire, optionally priced & Jacobian-scaled by H3Grp2Mlp under each seat's active A4 u4.
+enum Aivat28Channel : int {
+    kAivat28UraUtil = 0,
+    kAivat28OwnTsumoUtil = 1,
+    kAivat28OppTsumoUtil = 2,
+    kAivat28OwnImp1 = 3,
+    kAivat28OwnImp2 = 4,
+    kAivat28OwnImp3 = 5,
+    kAivat28OppImp1 = 6,
+    kAivat28OppImp2 = 7,
+    kAivat28OwnForcedDi = 8,
+    kAivat28OppForcedToSelf = 9,
+    kAivat28OppForcedToOther = 10,
+    kAivat28OwnDrawnDanger = 11,
+    kAivat28OppDrawnChance = 12,
+    kAivat28KanDora = 13,
+    kAivat28DealShanten = 14,
+    kAivat28DealDora = 15,
+    kAivat28OwnRed5 = 16,
+    kAivat28OppRed5 = 17,
+    kAivat28OwnDoraKeep = 18,
+    kAivat28OppDoraKeep = 19,
+    kAivat28OwnUkeireImp = 20,
+    kAivat28OppUkeireImp = 21,
+    kAivat28OwnWaitWidth = 22,
+    kAivat28OppWaitWidth = 23,
+    kAivat28OwnSafeDraw = 24,
+    kAivat28OppSafeDraw = 25,
+    kAivat28OwnSujiSafeDraw = 26,
+    kAivat28DealUkeire = 27,
+};
 
 inline u64 splitmix64(u64 x) noexcept {
     x += static_cast<u64>(0x9E3779B97F4A7C15ULL);
@@ -247,6 +287,322 @@ inline Util3 eval_score_util_cpu(
         p0 * 1.0F + p1 * 2.0F + p2 * 3.0F + p3 * 4.0F,
         p0 * 0.75F + p1 * (5.0F / 12.0F) - p2 * (1.0F / 12.0F) - p3 * (13.0F / 12.0F),
     };
+}
+
+// Analytical Plackett-Luce score utility priced under an arbitrary active A4 u4[4] payoff profile.
+inline float eval_score_util_u4_cpu(
+    const i32 sc[4],
+    const i8 iw[4],
+    int round_idx,
+    int oya,
+    bool dealer_cont,
+    int hero,
+    const float u4[4]
+) noexcept {
+    const bool tobi = (sc[0] < 0) || (sc[1] < 0) || (sc[2] < 0) || (sc[3] < 0);
+    int best_sc = sc[0];
+    for (int p = 1; p < 4; ++p) {
+        if (sc[p] > best_sc) {
+            best_sc = sc[p];
+        }
+    }
+    const int sh = sc[hero];
+    const int ih = static_cast<int>(iw[hero]);
+    const int so = sc[oya];
+    const int io = static_cast<int>(iw[oya]);
+    int hero_rk = 0;
+    int oya_rk = 0;
+    for (int p = 0; p < 4; ++p) {
+        const int sp = sc[p];
+        const int ip = static_cast<int>(iw[p]);
+        if (sp > sh || (sp == sh && ip < ih)) {
+            ++hero_rk;
+        }
+        if (sp > so || (sp == so && ip < io)) {
+            ++oya_rk;
+        }
+    }
+    const bool final_r = (round_idx >= 7);
+    const bool deal_pass = (!dealer_cont) || (oya_rk == 0);
+    const bool ended =
+        tobi || (round_idx >= 11 && !dealer_cont) || (final_r && deal_pass && best_sc >= 300);
+    if (ended) {
+        return u4[hero_rk];
+    }
+
+    const int next_r = dealer_cont ? round_idx : (round_idx + 1);
+    const float rem = std::fmax(1.0F, static_cast<float>(8 - next_r));
+    const float inv_sig = 1.0F / (44.0F * std::sqrt(rem));
+    const float eff_h = static_cast<float>(sh + 14 * rem_dealer_turns(next_r, ih));
+    float p0 = 1.0F;
+    float p1 = 0.0F;
+    float p2 = 0.0F;
+    float p3 = 0.0F;
+    for (int q = 0; q < 4; ++q) {
+        if (q == hero) {
+            continue;
+        }
+        const int iq = static_cast<int>(iw[q]);
+        const float eff_q = static_cast<float>(sc[q] + 14 * rem_dealer_turns(next_r, iq));
+        const float z = (eff_q - eff_h) * inv_sig + ((iq < ih) ? 0.015F : -0.015F);
+        const float p_behind = 1.0F / (1.0F + std::exp(-z));
+        const float p_ahead = 1.0F - p_behind;
+        p3 = p3 * p_ahead + p2 * p_behind;
+        p2 = p2 * p_ahead + p1 * p_behind;
+        p1 = p1 * p_ahead + p0 * p_behind;
+        p0 = p0 * p_ahead;
+    }
+    return p0 * u4[0] + p1 * u4[1] + p2 * u4[2] + p3 * u4[3];
+}
+
+struct AivatV28Config {
+    const hydra3::vgrp::H3Grp2Mlp* vgrp = nullptr;
+    hydra3::vgrp::RuleParams vgrp_rules{};
+    float u4_per_seat[4][4] = {
+        {0.75F, 5.0F / 12.0F, -1.0F / 12.0F, -13.0F / 12.0F},
+        {0.75F, 5.0F / 12.0F, -1.0F / 12.0F, -13.0F / 12.0F},
+        {0.75F, 5.0F / 12.0F, -1.0F / 12.0F, -13.0F / 12.0F},
+        {0.75F, 5.0F / 12.0F, -1.0F / 12.0F, -13.0F / 12.0F},
+    };
+    u32 u4_bits[4][4] = {};
+    u32 vgrp_gen = 0U;
+    bool use_red_fives = true;
+
+    void refresh_u4_bits() noexcept {
+        for (int s = 0; s < 4; ++s) {
+            for (int r = 0; r < 4; ++r) {
+                u4_bits[s][r] = std::bit_cast<u32>(u4_per_seat[s][r]);
+            }
+        }
+    }
+
+    void set_uniform_u4(const float u4[4]) noexcept {
+        for (int s = 0; s < 4; ++s) {
+            for (int r = 0; r < 4; ++r) {
+                u4_per_seat[s][r] = u4[r];
+            }
+        }
+        refresh_u4_bits();
+    }
+
+    void set_per_seat_u4(const float u4_4x4[4][4]) noexcept {
+        for (int s = 0; s < 4; ++s) {
+            for (int r = 0; r < 4; ++r) {
+                u4_per_seat[s][r] = u4_4x4[s][r];
+            }
+        }
+        refresh_u4_bits();
+    }
+};
+
+inline hydra3::vgrp::RuleParams vgrp_rules_from_rule_config(
+    const RuleConfig& rules,
+    int round_limit = 7
+) noexcept {
+    hydra3::vgrp::RuleParams rp{};
+    rp.west_round_enabled = rules.enable_west_round;
+    rp.agariyame_enabled = rules.enable_agariyame;
+    rp.tobi_enabled = rules.enable_tobi;
+    rp.round_limit = (round_limit >= 0) ? round_limit : 0;
+    rp.target_score = kTargetScore * 100;
+    rp.sudden_death_rounds = kSuddenDeathRounds;
+    return rp;
+}
+
+inline void eval_v28_post_win_u4(
+    const i32 sc_win100[4],
+    const i8 init_wind[4],
+    int round_i,
+    int oya,
+    bool dealer_cont,
+    int next_honba,
+    int next_kyo,
+    const AivatV28Config& cfg,
+    float out_v4[4]
+) noexcept {
+    if (cfg.vgrp != nullptr && cfg.vgrp->is_loaded()) {
+        i32 sc_pts[4];
+        u8 iw_u8[4];
+        for (int p = 0; p < 4; ++p) {
+            sc_pts[p] = sc_win100[p] * 100;
+            iw_u8[p] = static_cast<u8>(init_wind[p] & 3);
+        }
+        cfg.vgrp->eval_post_kyoku_per_seat_u4(
+            sc_pts,
+            iw_u8,
+            oya,
+            round_i,
+            dealer_cont,
+            next_honba,
+            next_kyo,
+            cfg.u4_per_seat,
+            out_v4,
+            cfg.vgrp_rules
+        );
+        return;
+    }
+    for (int hero = 0; hero < kPlayers; ++hero) {
+        out_v4[hero] = eval_score_util_u4_cpu(
+            sc_win100,
+            init_wind,
+            round_i,
+            oya,
+            dealer_cont,
+            hero,
+            cfg.u4_per_seat[hero]
+        );
+    }
+}
+
+// Compute exact seen red-5 mask (bits 0..2 for 0m/0p/0s) across all 4 hands, unclaimed rivers,
+// and melds (excluding dora_indicators, which are added separately).
+inline u8 compute_seen_red_mask_base(const State& s, bool use_red) noexcept {
+    if (!use_red) {
+        return 0U;
+    }
+    u8 seen_red = 0U;
+    for (int p = 0; p < kPlayers; ++p) {
+        const i8* hr = s.players.hand_with_red[p];
+        if (hr[34] > 0) {
+            seen_red |= 1U;
+        }
+        if (hr[35] > 0) {
+            seen_red |= 2U;
+        }
+        if (hr[36] > 0) {
+            seen_red |= 4U;
+        }
+        const int dc = std::min(static_cast<int>(s.players.discard_counts[p]), kMaxRiverTiles);
+        const u16* rv_p = s.players.river[p];
+        for (int i = 0; i < dc; ++i) {
+            const u16 rv = rv_p[i];
+            if (rv != kEmptyRiver && !river_is_called_away(rv)) {
+                const int rt = river_tile(rv);
+                if (rt >= kTileTypes && rt < kTileTypesWithRed) {
+                    seen_red |= static_cast<u8>(1U << static_cast<u32>(rt - kTileTypes));
+                }
+            }
+        }
+        const int mc = std::min(static_cast<int>(s.players.meld_counts[p]), kMaxMelds);
+        for (int m = 0; m < mc; ++m) {
+            const u16 mw = s.players.melds[p][m];
+            if (!meld_is_empty(mw) && meld_contains_red(mw)) {
+                const int tgt = meld_target_type(mw);
+                if (tgt >= 0 && tgt < 27) {
+                    seen_red |= static_cast<u8>(1U << static_cast<u32>(tgt / 9));
+                }
+            }
+        }
+    }
+    return seen_red;
+}
+
+// Construct exact 37-tile unseen multiset U_k[0..36] at post-step state k as
+// (unseen_at_k) U {obs_tile37} using zero deck reads. Explicitly counts unseen red-5s (34..36)
+// minus all 4 hands, all 4 unclaimed rivers, all melds (meld_contains_red), and all revealed
+// omote dora_indicators[0..n_dora-1] (respecting rules.use_red_fives), then adds +1 on obs_tile37.
+// Handles Ankan simultaneous kan-dora + rinshan, Daiminkan/Kakan deferred kan-dora, Chankan,
+// and per_seat_queues=1 identically. Returns sum_{t=0}^{36} out_u37[t].
+inline int compute_draw_u37_post_step(
+    const State& s,
+    const RuleConfig& rules,
+    int obs_tile37,
+    u8 out_u37[kTileTypesWithRed]
+) noexcept {
+    const bool use_red = rules.use_red_fives;
+    int vis34[kTileTypes];
+    for (int f = 0; f < kTileTypes; ++f) {
+        vis34[f] = static_cast<int>(s.players.hand[0][f]) + static_cast<int>(s.players.hand[1][f]) +
+            static_cast<int>(s.players.hand[2][f]) + static_cast<int>(s.players.hand[3][f]);
+    }
+    u8 seen_red = 0U;
+    for (int p = 0; p < kPlayers; ++p) {
+        if (use_red) {
+            const i8* hr = s.players.hand_with_red[p];
+            if (hr[34] > 0) {
+                seen_red |= 1U;
+            }
+            if (hr[35] > 0) {
+                seen_red |= 2U;
+            }
+            if (hr[36] > 0) {
+                seen_red |= 4U;
+            }
+        }
+        const int dc = std::min(static_cast<int>(s.players.discard_counts[p]), kMaxRiverTiles);
+        const u16* rv_p = s.players.river[p];
+        for (int i = 0; i < dc; ++i) {
+            const u16 rv = rv_p[i];
+            if (rv != kEmptyRiver && !river_is_called_away(rv)) {
+                const int rt = river_tile(rv);
+                if (rt >= 0 && rt < kTileTypesWithRed) {
+                    ++vis34[to_tile_type(rt)];
+                    if (use_red && rt >= kTileTypes) {
+                        seen_red |= static_cast<u8>(1U << static_cast<u32>(rt - kTileTypes));
+                    }
+                }
+            }
+        }
+        const int mc = std::min(static_cast<int>(s.players.meld_counts[p]), kMaxMelds);
+        for (int m = 0; m < mc; ++m) {
+            const u16 mw = s.players.melds[p][m];
+            if (meld_is_empty(mw)) {
+                continue;
+            }
+            const int tgt = meld_target_type(mw);
+            if (meld_is_chi(mw)) {
+                const int lo = tgt - chi_index(meld_action(mw));
+                for (int k = 0; k < 3; ++k) {
+                    if (lo + k >= 0 && lo + k < kTileTypes) {
+                        ++vis34[lo + k];
+                    }
+                }
+            } else if (tgt >= 0 && tgt < kTileTypes) {
+                vis34[tgt] += meld_is_kan(mw) ? 4 : 3;
+            }
+            if (use_red && meld_contains_red(mw) && tgt >= 0 && tgt < 27) {
+                seen_red |= static_cast<u8>(1U << static_cast<u32>(tgt / 9));
+            }
+        }
+    }
+    const int n_kan_doras = clamp_int(static_cast<int>(s.round.n_kan_doras), 0, 4);
+    const int n_dora = revealed_omote_dora_count(n_kan_doras, rules.enable_kan_dora);
+    for (int d = 0; d < n_dora; ++d) {
+        const int di = static_cast<int>(s.round.dora_indicators[d]);
+        if (di >= 0 && di < kTileTypesWithRed) {
+            ++vis34[to_tile_type(di)];
+            if (use_red && di >= kTileTypes) {
+                seen_red |= static_cast<u8>(1U << static_cast<u32>(di - kTileTypes));
+            }
+        }
+    }
+
+    for (int f = 0; f < kTileTypes; ++f) {
+        const int rem = 4 - vis34[f];
+        out_u37[f] = static_cast<u8>(rem > 0 ? rem : 0);
+    }
+    out_u37[34] = 0U;
+    out_u37[35] = 0U;
+    out_u37[36] = 0U;
+    if (use_red) {
+        const u8 unseen_red = static_cast<u8>(7U & ~seen_red);
+        for (int r = 0; r < 3; ++r) {
+            const int ff = 4 + r * 9;
+            if (((unseen_red >> static_cast<u32>(r)) & 1U) != 0U && out_u37[ff] > 0U) {
+                --out_u37[ff];
+                out_u37[kTileTypes + r] = 1U;
+            }
+        }
+    }
+    if (obs_tile37 >= 0 && obs_tile37 < kTileTypesWithRed) {
+        const int obs_t = use_red ? obs_tile37 : to_tile_type(obs_tile37);
+        ++out_u37[obs_t];
+    }
+    int tot = 0;
+    for (int t = 0; t < kTileTypesWithRed; ++t) {
+        tot += static_cast<int>(out_u37[t]);
+    }
+    return tot;
 }
 
 inline int ceil100_cpu(int x) noexcept {
@@ -488,7 +844,9 @@ inline bool aivat_pre_action_ura_4p(
     const State& s,
     u32 deal,
     int act,
-    AivatLaneState av4[4]
+    AivatLaneState av4[4],
+    const AivatV28Config* v28_cfg = nullptr,
+    float (*v28_delta)[kAivat28Channels] = nullptr
 ) noexcept {
     if (act != kActionTsumo && act != kActionRon) {
         return false;
@@ -620,6 +978,11 @@ inline bool aivat_pre_action_ura_4p(
     float obs7[4] = {};
     float obsm[4] = {};
     float obsp[4] = {};
+    float exp_v28[4] = {};
+    float obs_v28[4] = {};
+    const bool do_v28 = (v28_cfg != nullptr && v28_delta != nullptr);
+    const int round_i = static_cast<int>(s.round.round);
+    const int next_honba = (actor == oya) ? (static_cast<int>(s.round.honba) + 1) : 0;
     for (int k = 0; k < 17; ++k) {
         const float pk = dp[n_dora][k] / denom;
         if (pk <= 0.0F && k != obs_k) {
@@ -629,14 +992,8 @@ inline bool aivat_pre_action_ura_4p(
         i32 sc_k[4];
         apply_win_sc100_cpu(s.round.score, actor, tgt_seat, oya, eff_honba, eff_kyotaku, bp, sc_k);
         for (int hero = 0; hero < kPlayers; ++hero) {
-            const Util3 uk = eval_score_util_cpu(
-                sc_k,
-                s.round.init_wind,
-                static_cast<int>(s.round.round),
-                oya,
-                actor == oya,
-                hero
-            );
+            const Util3 uk =
+                eval_score_util_cpu(sc_k, s.round.init_wind, round_i, oya, actor == oya, hero);
             exp7[hero] += pk * uk.u7d;
             expm[hero] += pk * uk.umr;
             expp[hero] += pk * uk.upl;
@@ -646,11 +1003,34 @@ inline bool aivat_pre_action_ura_4p(
                 obsp[hero] = uk.upl;
             }
         }
+        if (do_v28) {
+            float u_v28[4];
+            eval_v28_post_win_u4(
+                sc_k,
+                s.round.init_wind,
+                round_i,
+                oya,
+                actor == oya,
+                next_honba,
+                0,
+                *v28_cfg,
+                u_v28
+            );
+            for (int hero = 0; hero < kPlayers; ++hero) {
+                exp_v28[hero] += pk * u_v28[hero];
+                if (k == obs_k) {
+                    obs_v28[hero] = u_v28[hero];
+                }
+            }
+        }
     }
     for (int hero = 0; hero < kPlayers; ++hero) {
         av4[hero].accum[kAivatUra7d] += (exp7[hero] - obs7[hero]);
         av4[hero].accum[kAivatUraMr] += (expm[hero] - obsm[hero]);
         av4[hero].accum[kAivatUraPl] += (expp[hero] - obsp[hero]);
+        if (do_v28) {
+            v28_delta[hero][kAivat28UraUtil] += (exp_v28[hero] - obs_v28[hero]);
+        }
         const u8 um = (av4[hero].last_ura_deal_key == deal_key) ? av4[hero].pad0 : 0U;
         av4[hero].pad0 = static_cast<u8>(um | actor_bit);
         av4[hero].last_ura_deal_key = deal_key;
@@ -658,17 +1038,24 @@ inline bool aivat_pre_action_ura_4p(
     return true;
 }
 
-// Per-lane bit-exact cache for eval_score_util_cpu(score[4], init_wind[4], round, oya).
-// Scores only change on riichi declarations or kyoku boundaries, avoiding ~95% of 24x exp() calls.
+// Per-lane bit-exact cache for eval_score_util_cpu and optional H3Grp2Mlp V_grp + Jacobian.
+// Keyed on (score[4], init_wind[4], round, oya, honba, kyotaku, u4_bits[4][4], vgrp_gen) so
+// redeals (Kyuushu/honba bumps), riichi sticks (kyotaku), multi-utility A4 u4 switches, and
+// H3GRP2 reloads never return stale cached values.
 struct alignas(64) AivatScoreUtilCache {
     i32 score[4] = {};
+    i32 honba = -1;
     i8 init_wind[4] = {};
     i8 round = -1;
     i8 oya = -1;
+    i8 kyotaku = -1;
     u8 valid = 0U;
-    u8 pad = 0U;
+    u32 u4_bits[4][4] = {};
+    u32 vgrp_gen = 0U;
     Util3 base_u[4] = {};
     float lev[4] = {};
+    float base_vgrp[4] = {};
+    float lev_vgrp[4] = {};
 };
 
 inline u64 pack_can_win_mask34(const bool cw[kTileTypes]) noexcept {
@@ -765,9 +1152,11 @@ template <int kTarget>
 inline void eval_shanten_imp_loop_t(
     const AivatShantenImpCtx& ctx,
     float& exp_imp,
-    float& obs_imp
+    float& obs_imp,
+    u64* out_imp_mask = nullptr
 ) noexcept {
     const bool is_sh1 = (ctx.sh0 == 1);
+    u64 imp_mask_acc = 0ULL;
     for (int g = 0; g < 4; ++g) {
         u64 gm = ctx.sh_cand_mask & kSuitFaceMask[g];
         if (gm == 0ULL) {
@@ -796,6 +1185,7 @@ inline void eval_shanten_imp_loop_t(
             if (!improves) {
                 continue;
             }
+            imp_mask_acc |= fbit;
             float w = 1.0F + 0.45F * static_cast<float>(ctx.omote_dora34[f]);
             if (is_sh1) {
                 const bool has_th = ctx.base_has_th || is_orphan_tile(f);
@@ -821,18 +1211,317 @@ inline void eval_shanten_imp_loop_t(
             }
         }
     }
+    if (out_imp_mask != nullptr) {
+        *out_imp_mask = imp_mask_acc;
+    }
 }
 
-// Exact 1:1 CPU port of mahcu/cuda/aivat_kernels.cu::aivat_observe_post_step_kernel across all 4 seats.
-// Returns true iff av4[0..3].accum was updated.
+// Fast hoisted 13-tile opening-deal ukeire count for AIVAT-28 DealUkeire (called once per kyoku).
+inline int compute_ukeire_13_cpu(
+    const Tables& tables,
+    const i8 h34[kTileTypes],
+    int mc,
+    int sh0
+) noexcept {
+    if (sh0 <= 0) {
+        return 0;
+    }
+    const int tsets = (mc <= 4) ? (4 - mc) : 0;
+    int base_c[4] = {0, 0, 0, static_cast<int>(kSuitCodeCount)};
+    for (int r = 0; r < 9; ++r) {
+        const int p5 = pow5(r);
+        base_c[0] += static_cast<int>(h34[r]) * p5;
+        base_c[1] += static_cast<int>(h34[9 + r]) * p5;
+        base_c[2] += static_cast<int>(h34[18 + r]) * p5;
+    }
+    for (int h = 0; h < 7; ++h) {
+        base_c[3] += static_cast<int>(h34[27 + h]) * pow5(h + 2);
+    }
+    const ShDp32 d0 = unpack_dp32_cpu(shanten_word(tables, base_c[0]));
+    const ShDp32 d1 = unpack_dp32_cpu(shanten_word(tables, base_c[1]));
+    const ShDp32 d2 = unpack_dp32_cpu(shanten_word(tables, base_c[2]));
+    const ShDp32 d3 = unpack_dp32_cpu(shanten_word(tables, base_c[3]));
+    const ShDp32 m01 = merge_dp32_cpu(d0, d1);
+    const ShDp32 m23 = merge_dp32_cpu(d2, d3);
+    u32 other_o0[4][5];
+    u32 other_o1[4][5];
+    unpack_dp32_arrays(merge_dp32_cpu(d1, m23), other_o0[0], other_o1[0]);
+    unpack_dp32_arrays(merge_dp32_cpu(d0, m23), other_o0[1], other_o1[1]);
+    unpack_dp32_arrays(merge_dp32_cpu(m01, d3), other_o0[2], other_o1[2]);
+    unpack_dp32_arrays(merge_dp32_cpu(m01, d2), other_o0[3], other_o1[3]);
+
+    int pairs = 0;
+    int kinds = 0;
+    int opairs = 0;
+    int okinds = 0;
+    bool chk_ch = false;
+    bool chk_ko = false;
+    if (mc == 0) {
+        for (int f = 0; f < kTileTypes; ++f) {
+            const int c = static_cast<int>(h34[f]);
+            if (c > 0) {
+                ++kinds;
+                if (c >= 2) {
+                    ++pairs;
+                }
+                if (is_orphan_tile(f)) {
+                    ++okinds;
+                    if (c >= 2) {
+                        ++opairs;
+                    }
+                }
+            }
+        }
+        const int dp0 = 6 - pairs + ((kinds < 7) ? (7 - kinds) : 0);
+        const int dor0 = 13 - okinds - ((opairs > 0) ? 1 : 0);
+        chk_ch = (dp0 == sh0);
+        chk_ko = (dor0 == sh0);
+    }
+
+    int ukeire = 0;
+    for (int f = 0; f < kTileTypes; ++f) {
+        const int c = static_cast<int>(h34[f]);
+        if (c >= 4) {
+            continue;
+        }
+        bool imp = (chk_ch && (c == 1 || (c == 0 && kinds < 7))) ||
+            (chk_ko && is_orphan_tile(f) && (c == 0 || (c == 1 && opairs == 0)));
+        if (!imp) {
+            const int g = (f < 27) ? (f / 9) : 3;
+            const u32 w = shanten_word(tables, base_c[g] + kShantenGroupDelta34[f]);
+            int best = 100;
+            switch (tsets) {
+                case 0:
+                    best = combine_packed_fixed_cpu<0>(other_o0[g], other_o1[g], w);
+                    break;
+                case 1:
+                    best = combine_packed_fixed_cpu<1>(other_o0[g], other_o1[g], w);
+                    break;
+                case 2:
+                    best = combine_packed_fixed_cpu<2>(other_o0[g], other_o1[g], w);
+                    break;
+                case 3:
+                    best = combine_packed_fixed_cpu<3>(other_o0[g], other_o1[g], w);
+                    break;
+                default:
+                    best = combine_packed_fixed_cpu<4>(other_o0[g], other_o1[g], w);
+                    break;
+            }
+            imp = (best <= sh0);
+        }
+        if (imp) {
+            ukeire += (4 - c);
+        }
+    }
+    return ukeire;
+}
+
+// Fast O(34) strictly G^-_k-measurable tenpai wait-width after drawing non-winning face `draw_f`
+// and picking the best discard (only runs on the ~3% sh0 == 0 && !actor_rii ticks).
+inline int compute_tenpai_best_wait_width_cpu(
+    const Tables& tables,
+    const i8 pre_hand34[kTileTypes],
+    int amc,
+    const int u_face[kTileTypes],
+    int draw_f
+) noexcept {
+    // Disconnected draw cannot upgrade wait width beyond pre_hand34.
+    bool connected = (pre_hand34[draw_f] > 0);
+    if (!connected && draw_f < 27) {
+        const int r = draw_f % 9;
+        const int b = draw_f - r;
+        const int lo = std::max(0, r - 2);
+        const int hi = std::min(8, r + 2);
+        for (int nr = lo; nr <= hi; ++nr) {
+            if (pre_hand34[b + nr] > 0) {
+                connected = true;
+                break;
+            }
+        }
+    }
+    if (!connected) {
+        return 0;
+    }
+
+    i8 h14[kTileTypes];
+    std::memcpy(h14, pre_hand34, sizeof(h14));
+    ++h14[draw_f];
+    u32 hm = 0U;
+    u32 hp = 0U;
+    u32 hs = 0U;
+    u32 hz = 0U;
+    u32 sm = 0U;
+    u32 sp = 0U;
+    u32 ss = 0U;
+    for (int r = 0; r < 9; ++r) {
+        const u32 sh = static_cast<u32>(r * 3);
+        const u32 cm = static_cast<u32>(h14[r]);
+        const u32 cp = static_cast<u32>(h14[9 + r]);
+        const u32 cs = static_cast<u32>(h14[18 + r]);
+        hm |= cm << sh;
+        hp |= cp << sh;
+        hs |= cs << sh;
+        sm += cm;
+        sp += cp;
+        ss += cs;
+    }
+    hm |= sm << 27U;
+    hp |= sp << 27U;
+    hs |= ss << 27U;
+    for (int h = 0; h < 7; ++h) {
+        hz |= static_cast<u32>(h14[27 + h]) << static_cast<u32>(h * 3);
+    }
+
+    int best_w = 0;
+    for (int d = 0; d < kTileTypes; ++d) {
+        if (h14[d] <= 0 || d == draw_f) {
+            continue;
+        }
+        u32 dm = hm;
+        u32 dp = hp;
+        u32 ds = hs;
+        u32 dz = hz;
+        if (d < 9) {
+            dm -= (1U << static_cast<u32>(d * 3)) + (1U << 27U);
+        } else if (d < 18) {
+            dp -= (1U << static_cast<u32>((d - 9) * 3)) + (1U << 27U);
+        } else if (d < 27) {
+            ds -= (1U << static_cast<u32>((d - 18) * 3)) + (1U << 27U);
+        } else {
+            dz -= (1U << static_cast<u32>((d - 27) * 3));
+        }
+        u64 wmask = swar::fast_can_win_mask(tables, dm, dp, ds, dz);
+        if (amc == 0 && swar::fast_kokushi_candidate(dm, dp, ds)) {
+            static constexpr int kOrph[13] = {0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33};
+            int pres = 0;
+            int opairs = 0;
+            int osum = 0;
+            int miss = -1;
+            for (int f : kOrph) {
+                const int c = static_cast<int>(h14[f]) - ((f == d) ? 1 : 0);
+                osum += c;
+                if (c > 0) {
+                    ++pres;
+                    if (c == 2) {
+                        ++opairs;
+                    }
+                } else {
+                    miss = f;
+                }
+            }
+            if (osum == 13) {
+                if (pres == 13) {
+                    wmask |= (1ULL << 0U) | (1ULL << 8U) | (1ULL << 9U) | (1ULL << 17U) |
+                        (1ULL << 18U) | (1ULL << 26U) | (0x7FULL << 27U);
+                } else if (pres == 12 && opairs == 1 && miss >= 0) {
+                    wmask |= (1ULL << static_cast<u32>(miss));
+                }
+            }
+        }
+        if (wmask == 0ULL) {
+            continue;
+        }
+        int w_cnt = 0;
+        while (wmask != 0ULL) {
+            const int w = std::countr_zero(wmask);
+            wmask &= wmask - 1ULL;
+            int rem = u_face[w] - ((w == draw_f) ? 1 : 0);
+            if (rem > 0) {
+                w_cnt += rem;
+            }
+        }
+        if (w_cnt > best_w) {
+            best_w = w_cnt;
+        }
+    }
+    return best_w;
+}
+
+// Standalone fallback genbutsu masks for actor's 3 opponents (used only when v73_shared is not
+// passed from encode_game_into_scratch). Mirrors mahcu_tpu_wire.hpp exact river + post-riichi scan.
+inline void compute_opp_genbutsu_masks_cpu(
+    const State& s,
+    int actor,
+    u64 genbutsu_opp[3]
+) noexcept {
+    u64 own_disc[kPlayers] = {};
+    int rii_slot[kPlayers] = {999, 999, 999, 999};
+    for (int p = 0; p < kPlayers; ++p) {
+        const int dc = std::min(static_cast<int>(s.players.discard_counts[p]), kMaxRiverTiles);
+        for (int i = 0; i < dc; ++i) {
+            const u16 rv = s.players.river[p][i];
+            const int rt = river_tile(rv);
+            if (rt >= 0 && rt < kTileTypesWithRed) {
+                own_disc[p] |= (1ULL << static_cast<u32>(to_tile_type(rt)));
+            }
+            if (river_is_riichi(rv) && rii_slot[p] == 999) {
+                rii_slot[p] = i;
+            }
+        }
+    }
+    const int dealer = static_cast<int>(s.round.dealer) & 3;
+    for (int o = 0; o < 3; ++o) {
+        const int op = (actor + 1 + o) & 3;
+        u64 g = own_disc[op];
+        if (s.players.riichi[op] && rii_slot[op] < 999) {
+            const int op_off = (op - dealer + 4) & 3;
+            for (int p = 0; p < kPlayers; ++p) {
+                if (p == op) {
+                    continue;
+                }
+                const int p_off = (p - dealer + 4) & 3;
+                const int start = (p_off > op_off) ? rii_slot[op] : (rii_slot[op] + 1);
+                const int dc =
+                    std::min(static_cast<int>(s.players.discard_counts[p]), kMaxRiverTiles);
+                for (int i = start; i < dc; ++i) {
+                    const int rt = river_tile(s.players.river[p][i]);
+                    if (rt >= 0 && rt < kTileTypesWithRed) {
+                        g |= (1ULL << static_cast<u32>(to_tile_type(rt)));
+                    }
+                }
+            }
+        }
+        genbutsu_opp[o] = g;
+    }
+}
+
+inline bool is_suji_to_mask(u64 genbutsu_mask, int f) noexcept {
+    if (f >= 27) {
+        return false;
+    }
+    const int r = f % 9;
+    const int b = f - r;
+    if (r <= 2) {
+        return ((genbutsu_mask >> static_cast<u32>(b + r + 3)) & 1ULL) != 0ULL;
+    }
+    if (r >= 6) {
+        return ((genbutsu_mask >> static_cast<u32>(b + r - 3)) & 1ULL) != 0ULL;
+    }
+    return (((genbutsu_mask >> static_cast<u32>(b + r - 3)) & 1ULL) != 0ULL) &&
+        (((genbutsu_mask >> static_cast<u32>(b + r + 3)) & 1ULL) != 0ULL);
+}
+
+// Exact 1:1 CPU port of mahcu/cuda/aivat_kernels.cu::aivat_observe_post_step_kernel across all 4 seats,
+// extended with optional VR-3 AIVAT-28 (v28_cfg + v28_delta) and exact 37-tile DrawCV-37 emission
+// (out_u37_opt) sharing one single hand/river/meld/shanten/yaku pass.
+// Legacy av4[0..3].accum[0..19] stays 100% bit-identical when v28_delta == nullptr.
+// Returns true iff av4[0..3].accum or v28_delta was updated.
 inline bool aivat_observe_post_step_4p(
     const Tables& tables,
     const State& s,
     u32 deal,
     AivatLaneState av4[4],
     AivatScoreUtilCache* util_cache = nullptr,
-    const ShantenOutV71* post_sh = nullptr
+    const ShantenOutV71* post_sh = nullptr,
+    const AivatV28Config* v28_cfg = nullptr,
+    float (*v28_delta)[kAivat28Channels] = nullptr,
+    const u64* genbutsu_opp3 = nullptr,
+    u8* out_u37_opt = nullptr,
+    bool* out_u37_filled = nullptr
 ) noexcept {
+    if (out_u37_filled != nullptr) {
+        *out_u37_filled = false;
+    }
     if (s.terminated) {
         return false;
     }
@@ -856,22 +1545,44 @@ inline bool aivat_observe_post_step_4p(
         return false;
     }
 
+    const bool do_v28 = (v28_cfg != nullptr && v28_delta != nullptr);
+    const bool use_red = (v28_cfg != nullptr) ? v28_cfg->use_red_fives : true;
     const int round_i = static_cast<int>(s.round.round);
+    const int honba_i = static_cast<int>(s.round.honba);
+    const int kyotaku_i = static_cast<int>(s.round.kyotaku);
+
+    u32 cur_u4_bits[4][4] = {};
+    u32 cur_vgrp_gen = 0U;
+    if (v28_cfg != nullptr) {
+        std::memcpy(cur_u4_bits, v28_cfg->u4_bits, sizeof(cur_u4_bits));
+        cur_vgrp_gen = v28_cfg->vgrp_gen;
+    }
+
     Util3 base_u_local[4];
     float lev_local[4];
+    float base_vgrp_local[4] = {};
+    float lev_vgrp_local[4] = {};
     const Util3* base_u = base_u_local;
     const float* lev = lev_local;
-    if (util_cache != nullptr && util_cache->valid != 0U &&
-        static_cast<int>(util_cache->round) == round_i &&
-        static_cast<int>(util_cache->oya) == oya && util_cache->score[0] == s.round.score[0] &&
-        util_cache->score[1] == s.round.score[1] && util_cache->score[2] == s.round.score[2] &&
-        util_cache->score[3] == s.round.score[3] &&
-        util_cache->init_wind[0] == s.round.init_wind[0] &&
-        util_cache->init_wind[1] == s.round.init_wind[1] &&
-        util_cache->init_wind[2] == s.round.init_wind[2] &&
-        util_cache->init_wind[3] == s.round.init_wind[3]) {
+    const float* base_vgrp = base_vgrp_local;
+    const float* lev_vgrp = lev_vgrp_local;
+    const bool cache_hit = (util_cache != nullptr) && (util_cache->valid != 0U) &&
+        (static_cast<int>(util_cache->round) == round_i) &&
+        (static_cast<int>(util_cache->oya) == oya) && (util_cache->honba == honba_i) &&
+        (static_cast<int>(util_cache->kyotaku) == kyotaku_i) &&
+        (util_cache->score[0] == s.round.score[0]) && (util_cache->score[1] == s.round.score[1]) &&
+        (util_cache->score[2] == s.round.score[2]) && (util_cache->score[3] == s.round.score[3]) &&
+        (util_cache->init_wind[0] == s.round.init_wind[0]) &&
+        (util_cache->init_wind[1] == s.round.init_wind[1]) &&
+        (util_cache->init_wind[2] == s.round.init_wind[2]) &&
+        (util_cache->init_wind[3] == s.round.init_wind[3]) &&
+        (util_cache->vgrp_gen == cur_vgrp_gen) &&
+        (std::memcmp(util_cache->u4_bits, cur_u4_bits, sizeof(cur_u4_bits)) == 0);
+    if (cache_hit) {
         base_u = util_cache->base_u;
         lev = util_cache->lev;
+        base_vgrp = util_cache->base_vgrp;
+        lev_vgrp = util_cache->lev_vgrp;
     } else {
         for (int hero = 0; hero < kPlayers; ++hero) {
             base_u_local[hero] =
@@ -885,26 +1596,113 @@ inline bool aivat_observe_post_step_4p(
             lev_local[hero] =
                 std::fmin(6.0F, std::fmax(0.25F, (hi_u.u7d - base_u_local[hero].u7d) * 0.04F));
         }
+        if (v28_cfg != nullptr) {
+            if (v28_cfg->vgrp != nullptr && v28_cfg->vgrp->is_loaded()) {
+                i32 sc_pts[4];
+                u8 iw_u8[4];
+                for (int p = 0; p < 4; ++p) {
+                    sc_pts[p] = s.round.score[p] * 100;
+                    iw_u8[p] = static_cast<u8>(s.round.init_wind[p] & 3);
+                }
+                float dv_dpts[4] = {};
+                v28_cfg->vgrp->eval_vgrp_u4_per_seat_and_jacobian(
+                    round_i,
+                    honba_i,
+                    kyotaku_i,
+                    sc_pts,
+                    v28_cfg->u4_per_seat,
+                    base_vgrp_local,
+                    dv_dpts,
+                    iw_u8,
+                    oya,
+                    v28_cfg->vgrp_rules
+                );
+                for (int hero = 0; hero < kPlayers; ++hero) {
+                    const float u_span = std::fmax(
+                        1.0e-4F,
+                        v28_cfg->u4_per_seat[hero][0] - v28_cfg->u4_per_seat[hero][3]
+                    );
+                    lev_vgrp_local[hero] =
+                        std::clamp((dv_dpts[hero] * 8000.0F) * (9.0F / u_span), 0.25F, 8.0F);
+                }
+            } else {
+                for (int hero = 0; hero < kPlayers; ++hero) {
+                    base_vgrp_local[hero] = eval_score_util_u4_cpu(
+                        s.round.score,
+                        s.round.init_wind,
+                        round_i,
+                        oya,
+                        false,
+                        hero,
+                        v28_cfg->u4_per_seat[hero]
+                    );
+                    i32 sc_hi[4];
+                    i32 sc_lo[4];
+                    for (int p = 0; p < 4; ++p) {
+                        sc_hi[p] = s.round.score[p] + ((p == hero) ? 80 : ((p == oya) ? -40 : -20));
+                        sc_lo[p] = s.round.score[p] +
+                            ((p == hero) ? -80 : ((p == ((hero + 1) & 3)) ? 26 : 27));
+                    }
+                    const float hi_u = eval_score_util_u4_cpu(
+                        sc_hi,
+                        s.round.init_wind,
+                        round_i,
+                        oya,
+                        hero == oya,
+                        hero,
+                        v28_cfg->u4_per_seat[hero]
+                    );
+                    const float lo_u = eval_score_util_u4_cpu(
+                        sc_lo,
+                        s.round.init_wind,
+                        round_i,
+                        oya,
+                        false,
+                        hero,
+                        v28_cfg->u4_per_seat[hero]
+                    );
+                    const float u_span = std::fmax(
+                        1.0e-4F,
+                        v28_cfg->u4_per_seat[hero][0] - v28_cfg->u4_per_seat[hero][3]
+                    );
+                    lev_vgrp_local[hero] =
+                        std::clamp(0.5F * (hi_u - lo_u) * (9.0F / u_span), 0.25F, 8.0F);
+                }
+            }
+        } else {
+            for (int hero = 0; hero < kPlayers; ++hero) {
+                base_vgrp_local[hero] = base_u_local[hero].upl;
+                lev_vgrp_local[hero] = lev_local[hero];
+            }
+        }
         if (util_cache != nullptr) {
             std::memcpy(util_cache->score, s.round.score, sizeof(util_cache->score));
             std::memcpy(util_cache->init_wind, s.round.init_wind, sizeof(util_cache->init_wind));
+            util_cache->honba = honba_i;
             util_cache->round = s.round.round;
             util_cache->oya = static_cast<i8>(oya);
+            util_cache->kyotaku = static_cast<i8>(clamp_int(kyotaku_i, -128, 127));
+            std::memcpy(util_cache->u4_bits, cur_u4_bits, sizeof(cur_u4_bits));
+            util_cache->vgrp_gen = cur_vgrp_gen;
             std::memcpy(util_cache->base_u, base_u_local, sizeof(base_u_local));
             std::memcpy(util_cache->lev, lev_local, sizeof(lev_local));
+            std::memcpy(util_cache->base_vgrp, base_vgrp_local, sizeof(base_vgrp_local));
+            std::memcpy(util_cache->lev_vgrp, lev_vgrp_local, sizeof(lev_vgrp_local));
             util_cache->valid = 1U;
         }
     }
 
     bool wrote_any = false;
 
-    // 1) Kyoku-start exact S_4 seat-permutation contrast (ch 18, 19)
+    // 1) Kyoku-start exact S_4 seat-permutation contrast (ch 18, 19; v28 ch 14, 15, 27)
     if (new_kyoku) {
         float sh_val[4] = {};
         float dora_val[4] = {};
+        float uk_val[4] = {};
         const int d0 = static_cast<int>(s.round.dora_indicators[0]);
         const int d0_face =
             (d0 >= 0 && d0 < kTileTypesWithRed) ? dora_next_face(to_tile_type(d0)) : -1;
+        const int pw_tile = 27 + ((round_i / 4) & 3);
         for (int p = 0; p < kPlayers; ++p) {
             i8 h34[kTileTypes];
             std::memcpy(h34, s.players.hand[p], sizeof(h34));
@@ -920,21 +1718,40 @@ inline bool aivat_observe_post_step_4p(
                     --red_cnt;
                 }
             }
-            const int sh_init =
-                shanten_counts34_fast(tables, h34, static_cast<int>(s.players.meld_counts[p]));
+            const int pmc = static_cast<int>(s.players.meld_counts[p]);
+            const int sh_init = shanten_counts34_fast(tables, h34, pmc);
             sh_val[p] = std::exp(-0.55F * static_cast<float>(sh_init));
             int dc = red_cnt;
             if (d0_face >= 0) {
                 dc += static_cast<int>(h34[d0_face]);
             }
             dora_val[p] = static_cast<float>(dc);
+            if (do_v28) {
+                const int uk13 = compute_ukeire_13_cpu(tables, h34, pmc, sh_init);
+                const int sw_tile = 27 + (static_cast<int>(s.round.seat_wind[p]) & 3);
+                int yk_pairs = (h34[31] >= 2 ? 1 : 0) + (h34[32] >= 2 ? 1 : 0) +
+                    (h34[33] >= 2 ? 1 : 0) + (h34[pw_tile] >= 2 ? 1 : 0);
+                if (h34[sw_tile] >= 2) {
+                    ++yk_pairs;
+                }
+                uk_val[p] =
+                    std::log1p(static_cast<float>(uk13)) + 0.35F * static_cast<float>(yk_pairs);
+            }
         }
         const float sh_all = sh_val[0] + sh_val[1] + sh_val[2] + sh_val[3];
         const float dr_all = dora_val[0] + dora_val[1] + dora_val[2] + dora_val[3];
+        const float uk_all = uk_val[0] + uk_val[1] + uk_val[2] + uk_val[3];
         for (int hero = 0; hero < kPlayers; ++hero) {
-            const float deal_mult = lev[hero] * ((hero == oya) ? 1.25F : 1.0F);
+            const float oya_m = (hero == oya) ? 1.25F : 1.0F;
+            const float deal_mult = lev[hero] * oya_m;
             av4[hero].accum[kAivatDealShanten] += (0.25F * sh_all - sh_val[hero]) * deal_mult;
             av4[hero].accum[kAivatDealDora] += (0.25F * dr_all - dora_val[hero]) * deal_mult;
+            if (do_v28) {
+                const float dm28 = lev_vgrp[hero] * oya_m;
+                v28_delta[hero][kAivat28DealShanten] += (0.25F * sh_all - sh_val[hero]) * dm28;
+                v28_delta[hero][kAivat28DealDora] += (0.25F * dr_all - dora_val[hero]) * dm28;
+                v28_delta[hero][kAivat28DealUkeire] += (0.25F * uk_all - uk_val[hero]) * dm28;
+            }
             av4[hero].last_deal_key = deal_key;
             av4[hero].last_n_kan_doras = static_cast<u8>(n_kan_doras);
         }
@@ -946,12 +1763,13 @@ inline bool aivat_observe_post_step_4p(
     }
 
     int vis_draw[kTileTypes];
+    u8 seen_red_mask = 0U;
     if (new_kan_dora) {
         int vis_base[kTileTypes];
         int p_full[kPlayers][kTileTypes];
         compute_vis_and_full(s, vis_base, p_full);
 
-        // 2) Kan-dora flip exact zero-mean control variate (ch 17)
+        // 2) Kan-dora flip exact zero-mean control variate (ch 17; v28 ch 13)
         const int end_d = std::min(1 + n_kan_doras, kMaxDoraIndicators);
         for (int kd = prev_n_kan + 1; kd < end_d; ++kd) {
             const int cur_nd = kd + 1;
@@ -999,6 +1817,9 @@ inline bool aivat_observe_post_step_4p(
                         static_cast<float>(hc) - static_cast<float>(oc) * (1.0F / 3.0F);
                     const float exp_v = exp_num[hero] * inv_tot;
                     av4[hero].accum[kAivatKanDora] += (exp_v - obs_v) * lev[hero];
+                    if (do_v28) {
+                        v28_delta[hero][kAivat28KanDora] += (exp_v - obs_v) * lev_vgrp[hero];
+                    }
                 }
                 wrote_any = true;
             }
@@ -1010,14 +1831,30 @@ inline bool aivat_observe_post_step_4p(
             return wrote_any;
         }
         std::memcpy(vis_draw, vis_base, sizeof(vis_draw));
+        if (do_v28 || out_u37_opt != nullptr) {
+            seen_red_mask = compute_seen_red_mask_base(s, use_red);
+        }
     } else {
         // Fast single-pass visible count for the 99.5% !new_kan_dora draw path (skips p_full[4][34]).
+        const bool track_red = use_red && (do_v28 || out_u37_opt != nullptr);
         for (int f = 0; f < kTileTypes; ++f) {
             vis_draw[f] = static_cast<int>(s.players.hand[0][f]) +
                 static_cast<int>(s.players.hand[1][f]) + static_cast<int>(s.players.hand[2][f]) +
                 static_cast<int>(s.players.hand[3][f]);
         }
         for (int p = 0; p < kPlayers; ++p) {
+            if (track_red) {
+                const i8* hr = s.players.hand_with_red[p];
+                if (hr[34] > 0) {
+                    seen_red_mask |= 1U;
+                }
+                if (hr[35] > 0) {
+                    seen_red_mask |= 2U;
+                }
+                if (hr[36] > 0) {
+                    seen_red_mask |= 4U;
+                }
+            }
             const int dc = std::min(static_cast<int>(s.players.discard_counts[p]), kMaxRiverTiles);
             const u16* rv_p = s.players.river[p];
             for (int i = 0; i < dc; ++i) {
@@ -1026,6 +1863,10 @@ inline bool aivat_observe_post_step_4p(
                     const int rt = river_tile(rv);
                     if (rt >= 0 && rt < kTileTypesWithRed) {
                         ++vis_draw[to_tile_type(rt)];
+                        if (track_red && rt >= kTileTypes) {
+                            seen_red_mask |=
+                                static_cast<u8>(1U << static_cast<u32>(rt - kTileTypes));
+                        }
                     }
                 }
             }
@@ -1046,11 +1887,14 @@ inline bool aivat_observe_post_step_4p(
                 } else if (tgt >= 0 && tgt < kTileTypes) {
                     vis_draw[tgt] += meld_is_kan(mw) ? 4 : 3;
                 }
+                if (track_red && meld_contains_red(mw) && tgt >= 0 && tgt < 27) {
+                    seen_red_mask |= static_cast<u8>(1U << static_cast<u32>(tgt / 9));
+                }
             }
         }
     }
 
-    // 3) Post-draw exact zero-mean Luck Ledger (ch 3..16)
+    // 3) Post-draw exact zero-mean Luck Ledger (legacy ch 3..16; v28 ch 1..12, 16..26)
     const int obs_f = to_tile_type(last_draw);
     i8 omote_dora34[kTileTypes] = {};
     for (int d = 0; d < n_dora; ++d) {
@@ -1059,22 +1903,62 @@ inline bool aivat_observe_post_step_4p(
             const int dif = to_tile_type(di);
             ++vis_draw[dif];
             ++omote_dora34[dora_next_face(dif)];
+            if (use_red && di >= kTileTypes) {
+                seen_red_mask |= static_cast<u8>(1U << static_cast<u32>(di - kTileTypes));
+            }
         }
     }
 
     int u_face[kTileTypes];
+    u8 u37[kTileTypesWithRed] = {};
     int n_unseen = 0;
     u64 unseen_or_obs_mask = 0ULL;
-    for (int f = 0; f < kTileTypes; ++f) {
-        int u = 4 - vis_draw[f];
-        if (f == obs_f) {
-            ++u;
+    if (do_v28 || out_u37_opt != nullptr) {
+        for (int f = 0; f < kTileTypes; ++f) {
+            const int u_post = 4 - vis_draw[f];
+            u37[f] = static_cast<u8>(u_post > 0 ? u_post : 0);
         }
-        const int uc = (u > 0) ? u : 0;
-        u_face[f] = uc;
-        n_unseen += uc;
-        if (uc > 0 || f == obs_f) {
-            unseen_or_obs_mask |= (1ULL << static_cast<u32>(f));
+        if (use_red) {
+            const u8 unseen_red_at_k = static_cast<u8>(7U & ~seen_red_mask);
+            for (int r = 0; r < 3; ++r) {
+                const int ff = 4 + r * 9;
+                if (((unseen_red_at_k >> static_cast<u32>(r)) & 1U) != 0U && u37[ff] > 0U) {
+                    --u37[ff];
+                    u37[kTileTypes + r] = 1U;
+                }
+            }
+        }
+        const int obs_t37 = use_red ? last_draw : obs_f;
+        if (obs_t37 >= 0 && obs_t37 < kTileTypesWithRed) {
+            ++u37[obs_t37];
+        }
+        if (out_u37_opt != nullptr) {
+            std::memcpy(out_u37_opt, u37, sizeof(u37));
+            if (out_u37_filled != nullptr) {
+                *out_u37_filled = true;
+            }
+        }
+        for (int f = 0; f < kTileTypes; ++f) {
+            const int rf = (f == 4) ? 34 : ((f == 13) ? 35 : ((f == 22) ? 36 : -1));
+            const int uc = static_cast<int>(u37[f]) + ((rf >= 0) ? static_cast<int>(u37[rf]) : 0);
+            u_face[f] = uc;
+            n_unseen += uc;
+            if (uc > 0 || f == obs_f) {
+                unseen_or_obs_mask |= (1ULL << static_cast<u32>(f));
+            }
+        }
+    } else {
+        for (int f = 0; f < kTileTypes; ++f) {
+            int u = 4 - vis_draw[f];
+            if (f == obs_f) {
+                ++u;
+            }
+            const int uc = (u > 0) ? u : 0;
+            u_face[f] = uc;
+            n_unseen += uc;
+            if (uc > 0 || f == obs_f) {
+                unseen_or_obs_mask |= (1ULL << static_cast<u32>(f));
+            }
         }
     }
     if (n_unseen <= 0) {
@@ -1099,6 +1983,10 @@ inline bool aivat_observe_post_step_4p(
 
     const int amc = static_cast<int>(s.players.meld_counts[actor]);
     const int tsets = (amc <= 4) ? (4 - amc) : 0;
+    const int pw_h = round_i / 4;
+    const int sw_actor_h = static_cast<int>(s.round.seat_wind[actor]);
+    const int pw_tile = 27 + (pw_h & 3);
+    const int sw_tile = 27 + (sw_actor_h & 3);
 
     // Reuse post-step wire ShantenOutV71::d_min[obs_f] (exact shanten of hand - obs_f) when available;
     // on tenpai draws (sh0 == 0), this skips all 4-suit DP merges and shanten metadata completely!
@@ -1179,6 +2067,14 @@ inline bool aivat_observe_post_step_4p(
     float exp_imp = 0.0F;
     float obs_imp = 0.0F;
     float actor_val_w = 0.0F;
+    u64 sh_cand_mask = 0ULL;
+    u64 imp_mask = 0ULL;
+
+    const int rem_wall = (s.round.next_deck_ix > static_cast<int>(s.round.last_deck_ix))
+        ? (s.round.next_deck_ix - static_cast<int>(s.round.last_deck_ix))
+        : 0;
+    const float wall_w = std::fmin(1.25F, 0.35F + 0.015F * static_cast<float>(rem_wall));
+    const bool actor_closed = s.players.is_hand_concealed[actor];
 
     // A) Value/dora/wait-quality shanten improvement for sh0 >= 1 (hoisted 3-suit other_dp + fused combine!)
     if (sh0 >= 1) {
@@ -1193,10 +2089,6 @@ inline bool aivat_observe_post_step_4p(
         int actor_dora_pre = static_cast<int>(pre_hand37[34]) + static_cast<int>(pre_hand37[35]) +
             static_cast<int>(pre_hand37[36]);
         u32 actor_meld_flags = 0U;
-        const int pw_h = round_i / 4;
-        const int sw_actor_h = static_cast<int>(s.round.seat_wind[actor]);
-        const int pw_tile = 27 + pw_h;
-        const int sw_tile = 27 + sw_actor_h;
         u8 actor_meld_f[kTileTypes] = {};
         for (int m = 0; m < amc && m < kMaxMelds; ++m) {
             const u16 mw = s.players.melds[actor][m];
@@ -1254,17 +2146,11 @@ inline bool aivat_observe_post_step_4p(
             }
         }
 
-        const bool actor_closed = s.players.is_hand_concealed[actor];
-        const int rem_wall = (s.round.next_deck_ix > static_cast<int>(s.round.last_deck_ix))
-            ? (s.round.next_deck_ix - static_cast<int>(s.round.last_deck_ix))
-            : 0;
-        const float wall_w = std::fmin(1.25F, 0.35F + 0.015F * static_cast<float>(rem_wall));
         actor_val_w = (1.0F + 0.25F * std::fmin(4.0F, static_cast<float>(actor_dora_pre)) +
                        (actor_closed ? 0.30F : 0.0F)) *
             ((actor == oya) ? 1.35F : 1.0F) * wall_w;
 
         // Build candidate face bitmask (unseen or obs AND pre_hand34[f] < 4)
-        u64 sh_cand_mask = 0ULL;
         u64 m_scan = unseen_or_obs_mask;
         while (m_scan != 0ULL) {
             const int f = std::countr_zero(m_scan);
@@ -1384,25 +2270,30 @@ inline bool aivat_observe_post_step_4p(
                 base_no_honors,
                 base_yk,
             };
+            u64* imp_ptr = do_v28 ? &imp_mask : nullptr;
             switch (tsets) {
                 case 0:
-                    eval_shanten_imp_loop_t<0>(imp_ctx, exp_imp, obs_imp);
+                    eval_shanten_imp_loop_t<0>(imp_ctx, exp_imp, obs_imp, imp_ptr);
                     break;
                 case 1:
-                    eval_shanten_imp_loop_t<1>(imp_ctx, exp_imp, obs_imp);
+                    eval_shanten_imp_loop_t<1>(imp_ctx, exp_imp, obs_imp, imp_ptr);
                     break;
                 case 2:
-                    eval_shanten_imp_loop_t<2>(imp_ctx, exp_imp, obs_imp);
+                    eval_shanten_imp_loop_t<2>(imp_ctx, exp_imp, obs_imp, imp_ptr);
                     break;
                 case 3:
-                    eval_shanten_imp_loop_t<3>(imp_ctx, exp_imp, obs_imp);
+                    eval_shanten_imp_loop_t<3>(imp_ctx, exp_imp, obs_imp, imp_ptr);
                     break;
                 default:
-                    eval_shanten_imp_loop_t<4>(imp_ctx, exp_imp, obs_imp);
+                    eval_shanten_imp_loop_t<4>(imp_ctx, exp_imp, obs_imp, imp_ptr);
                     break;
             }
         }
     }
+
+    const float actor_val_w_all = (sh0 >= 1)
+        ? actor_val_w
+        : ((1.0F + (actor_closed ? 0.30F : 0.0F)) * ((actor == oya) ? 1.35F : 1.0F) * wall_w);
 
     u64 seat_cw[4] = {};
     bool seat_fur[4] = {};
@@ -1440,6 +2331,17 @@ inline bool aivat_observe_post_step_4p(
     float exp_dng[4] = {};
     float obs_dng[4] = {};
 
+    float exp_ts_v28[4] = {};
+    float obs_ts_v28[4] = {};
+    float exp_fdi_s_v28[4] = {};
+    float obs_fdi_s_v28[4] = {};
+    float exp_fdi_h_v28[4] = {};
+    float obs_fdi_h_v28[4] = {};
+    float exp_fdi_o_v28[4] = {};
+    float obs_fdi_o_v28[4] = {};
+    float exp_dng_v28[4] = {};
+    float obs_dng_v28[4] = {};
+
     // B) Exact MahJax yaku+fu scoring ONLY over active win/deal-in wait faces via TZCNT
     u64 win_cand_mask = (((sh0 == 0) ? actor_cw : 0ULL) | opp_nonfur_cw) & unseen_or_obs_mask;
     while (win_cand_mask != 0ULL) {
@@ -1467,16 +2369,21 @@ inline bool aivat_observe_post_step_4p(
             );
             if (bp > 0) {
                 i32 sc_w[4];
-                apply_win_sc100_cpu(
-                    s.round.score,
-                    actor,
-                    actor,
-                    oya,
-                    static_cast<int>(s.round.honba),
-                    static_cast<int>(s.round.kyotaku),
-                    bp,
-                    sc_w
-                );
+                apply_win_sc100_cpu(s.round.score, actor, actor, oya, honba_i, kyotaku_i, bp, sc_w);
+                float u_v28[4] = {};
+                if (do_v28) {
+                    eval_v28_post_win_u4(
+                        sc_w,
+                        s.round.init_wind,
+                        round_i,
+                        oya,
+                        actor == oya,
+                        (actor == oya) ? (honba_i + 1) : 0,
+                        0,
+                        *v28_cfg,
+                        u_v28
+                    );
+                }
                 for (int hero = 0; hero < kPlayers; ++hero) {
                     const Util3 du = eval_score_util_cpu(
                         sc_w,
@@ -1496,12 +2403,23 @@ inline bool aivat_observe_post_step_4p(
                         obs_ts7[hero] += d7;
                         obs_tsm[hero] += dm_r;
                     }
+                    if (do_v28) {
+                        const float dv = u_v28[hero] - base_vgrp[hero];
+                        if (u_cnt > 0) {
+                            exp_ts_v28[hero] += pf * dv;
+                        }
+                        if (is_obs) {
+                            obs_ts_v28[hero] += dv;
+                        }
+                    }
                 }
             }
         } else {
             // Compute exact Ron basic points lazily per waiting non-furiten opponent q != actor
             int ron_bp[4] = {-1, -1, -1, -1};
             i32 ron_sc[4][4] = {};
+            float ron_v28[4][4] = {};
+            bool ron_v28_ready[4] = {};
             int first_ron_q = -1;
             for (int off = 1; off <= 3; ++off) {
                 const int q = (actor + off) & 3;
@@ -1529,14 +2447,31 @@ inline bool aivat_observe_post_step_4p(
                             q,
                             actor,
                             oya,
-                            static_cast<int>(s.round.honba),
-                            static_cast<int>(s.round.kyotaku),
+                            honba_i,
+                            kyotaku_i,
                             bp,
                             ron_sc[q]
                         );
                     }
                 }
             }
+            auto get_ron_v28 = [&](int sp, int hero) noexcept -> float {
+                if (!ron_v28_ready[sp]) {
+                    eval_v28_post_win_u4(
+                        ron_sc[sp],
+                        s.round.init_wind,
+                        round_i,
+                        oya,
+                        sp == oya,
+                        (sp == oya) ? (honba_i + 1) : 0,
+                        0,
+                        *v28_cfg,
+                        ron_v28[sp]
+                    );
+                    ron_v28_ready[sp] = true;
+                }
+                return ron_v28[sp][hero] - base_vgrp[hero];
+            };
             if (actor_rii && first_ron_q >= 0) {
                 for (int hero = 0; hero < kPlayers; ++hero) {
                     const bool hero_waits = (hero != actor) && (ron_bp[hero] >= 0);
@@ -1553,26 +2488,45 @@ inline bool aivat_observe_post_step_4p(
                         hero
                     );
                     const float d7 = du.u7d - base_u[hero].u7d;
+                    const float dv = do_v28 ? get_ron_v28(sp, hero) : 0.0F;
                     if (actor == hero) {
                         if (u_cnt > 0) {
                             exp_fdi_s[hero] += pf * d7;
+                            if (do_v28) {
+                                exp_fdi_s_v28[hero] += pf * dv;
+                            }
                         }
                         if (is_obs) {
                             obs_fdi_s[hero] += d7;
+                            if (do_v28) {
+                                obs_fdi_s_v28[hero] += dv;
+                            }
                         }
                     } else if (hero_waits) {
                         if (u_cnt > 0) {
                             exp_fdi_h[hero] += pf * d7;
+                            if (do_v28) {
+                                exp_fdi_h_v28[hero] += pf * dv;
+                            }
                         }
                         if (is_obs) {
                             obs_fdi_h[hero] += d7;
+                            if (do_v28) {
+                                obs_fdi_h_v28[hero] += dv;
+                            }
                         }
                     } else {
                         if (u_cnt > 0) {
                             exp_fdi_o[hero] += pf * d7;
+                            if (do_v28) {
+                                exp_fdi_o_v28[hero] += pf * dv;
+                            }
                         }
                         if (is_obs) {
                             obs_fdi_o[hero] += d7;
+                            if (do_v28) {
+                                obs_fdi_o_v28[hero] += dv;
+                            }
                         }
                     }
                 }
@@ -1596,13 +2550,238 @@ inline bool aivat_observe_post_step_4p(
                         hero
                     );
                     const float d7 = du.u7d - base_u[hero].u7d;
+                    const float dv = do_v28 ? get_ron_v28(sp, hero) : 0.0F;
                     if (u_cnt > 0) {
                         exp_dng[hero] += pf * d7;
+                        if (do_v28) {
+                            exp_dng_v28[hero] += pf * dv;
+                        }
                     }
                     if (is_obs) {
                         obs_dng[hero] += d7;
+                        if (do_v28) {
+                            obs_dng_v28[hero] += dv;
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    // C) VR-3 AIVAT-28 O(37) analytical draw channels (ch 16..26): Red-5, shanten-neutral
+    //    dora/ukeire/wait-width upgrades, and defensive genbutsu/suji replenishment vs Riichi.
+    float base_d_red5 = 0.0F;
+    float base_d_dora_keep = 0.0F;
+    float base_d_ukeire = 0.0F;
+    float base_d_wait_w = 0.0F;
+    float base_d_safe = 0.0F;
+    float base_d_suji = 0.0F;
+    if (do_v28) {
+        // C1. Red-5 (0m/0p/0s) draw luck (strictly zero-mean over exact 37-tile U_k!)
+        if (use_red) {
+            const int r_unseen =
+                static_cast<int>(u37[34]) + static_cast<int>(u37[35]) + static_cast<int>(u37[36]);
+            const bool obs_is_red = (last_draw >= kTileTypes);
+            if (r_unseen > 0 || obs_is_red) {
+                base_d_red5 = (static_cast<float>(r_unseen) * inv_n - (obs_is_red ? 1.0F : 0.0F)) *
+                    actor_val_w_all;
+            }
+        }
+
+        // C2. Shanten-neutral omote dora draw (sh1 == sh0)
+        const u64 sh_neutral_mask =
+            (sh0 >= 1) ? (unseen_or_obs_mask & ~imp_mask) : (unseen_or_obs_mask & ~actor_cw);
+        {
+            float exp_dk = 0.0F;
+            float obs_dk = 0.0F;
+            u64 dm = sh_neutral_mask;
+            while (dm != 0ULL) {
+                const int f = std::countr_zero(dm);
+                dm &= dm - 1ULL;
+                const int om = static_cast<int>(omote_dora34[f]);
+                if (om <= 0) {
+                    continue;
+                }
+                const float w = static_cast<float>(om);
+                const int uc = u_face[f];
+                if (uc > 0) {
+                    exp_dk += (static_cast<float>(uc) * inv_n) * w;
+                }
+                if (f == obs_f) {
+                    obs_dk += w;
+                }
+            }
+            base_d_dora_keep = (exp_dk - obs_dk) * actor_val_w_all;
+        }
+
+        // C3. Shanten-neutral ukeire / shape connectivity upgrade (sh0 >= 1 && sh1 == sh0)
+        if (sh0 >= 1) {
+            float exp_uk = 0.0F;
+            float obs_uk = 0.0F;
+            u64 um = sh_cand_mask & ~imp_mask;
+            while (um != 0ULL) {
+                const int f = std::countr_zero(um);
+                um &= um - 1ULL;
+                float sc = 0.0F;
+                if (f < 27) {
+                    const int r = f % 9;
+                    if (r >= 1 && pre_hand34[f - 1] > 0) {
+                        const int ext =
+                            ((r >= 2) ? u_face[f - 2] : 0) + ((r <= 7) ? u_face[f + 1] : 0);
+                        sc += static_cast<float>(ext) * ((r >= 2 && r <= 7) ? 0.12F : 0.05F);
+                    }
+                    if (r <= 7 && pre_hand34[f + 1] > 0) {
+                        const int ext =
+                            ((r >= 1) ? u_face[f - 1] : 0) + ((r <= 6) ? u_face[f + 2] : 0);
+                        sc += static_cast<float>(ext) * ((r >= 1 && r <= 6) ? 0.12F : 0.05F);
+                    }
+                    if (r >= 2 && pre_hand34[f - 2] > 0 && pre_hand34[f - 1] == 0) {
+                        sc += static_cast<float>(u_face[f - 1]) * 0.06F;
+                    }
+                    if (r <= 6 && pre_hand34[f + 2] > 0 && pre_hand34[f + 1] == 0) {
+                        sc += static_cast<float>(u_face[f + 1]) * 0.06F;
+                    }
+                    if (pre_hand34[f] == 1 || pre_hand34[f] == 2) {
+                        const int rem_c = u_face[f] - 1;
+                        if (rem_c > 0) {
+                            sc += static_cast<float>(rem_c) * 0.08F;
+                        }
+                    }
+                    if (sc > 2.5F) {
+                        sc = 2.5F;
+                    }
+                } else if (pre_hand34[f] == 1 || pre_hand34[f] == 2) {
+                    const int rem_c = u_face[f] - 1;
+                    if (rem_c > 0) {
+                        const bool is_yk = (f >= 31) || (f == pw_tile) || (f == sw_tile);
+                        sc = static_cast<float>(rem_c) * (is_yk ? 0.25F : 0.10F);
+                    }
+                }
+                if (sc <= 0.0F) {
+                    continue;
+                }
+                const int uc = u_face[f];
+                if (uc > 0) {
+                    exp_uk += (static_cast<float>(uc) * inv_n) * sc;
+                }
+                if (f == obs_f) {
+                    obs_uk += sc;
+                }
+            }
+            base_d_ukeire = (exp_uk - obs_uk) * actor_val_w_all;
+        }
+
+        // C4. Tenpai wait-width upgrade on non-winning draw (sh0 == 0 && !actor_rii)
+        if (sh0 == 0 && !actor_rii) {
+            int base_waits = 0;
+            u64 cw_scan = actor_cw;
+            while (cw_scan != 0ULL) {
+                const int w = std::countr_zero(cw_scan);
+                cw_scan &= cw_scan - 1ULL;
+                base_waits += u_face[w];
+            }
+            float exp_ww = 0.0F;
+            float obs_ww = 0.0F;
+            u64 wm = unseen_or_obs_mask & ~actor_cw;
+            while (wm != 0ULL) {
+                const int f = std::countr_zero(wm);
+                wm &= wm - 1ULL;
+                if (static_cast<int>(pre_hand34[f]) >= 4) {
+                    continue;
+                }
+                const int best_w =
+                    compute_tenpai_best_wait_width_cpu(tables, pre_hand34, amc, u_face, f);
+                const int gain = best_w - base_waits;
+                if (gain <= 0) {
+                    continue;
+                }
+                const float phi = static_cast<float>(gain) * 0.25F;
+                const int uc = u_face[f];
+                if (uc > 0) {
+                    exp_ww += (static_cast<float>(uc) * inv_n) * phi;
+                }
+                if (f == obs_f) {
+                    obs_ww += phi;
+                }
+            }
+            base_d_wait_w = (exp_ww - obs_ww) * actor_val_w_all;
+        }
+
+        // C5. Defensive genbutsu & suji/dead-honor replenishment against active Riichi opponents
+        if (!actor_rii) {
+            u32 rii_opp_bits = 0U;
+            for (int o = 0; o < 3; ++o) {
+                const int op = (actor + 1 + o) & 3;
+                if (s.players.riichi[op]) {
+                    rii_opp_bits |= (1U << static_cast<u32>(o));
+                }
+            }
+            if (rii_opp_bits != 0U) {
+                u64 genb_local[3] = {};
+                const u64* genb = genbutsu_opp3;
+                if (genb == nullptr) {
+                    compute_opp_genbutsu_masks_cpu(s, actor, genb_local);
+                    genb = genb_local;
+                }
+                u64 genb_all = (1ULL << 34U) - 1ULL;
+                for (int o = 0; o < 3; ++o) {
+                    if (((rii_opp_bits >> static_cast<u32>(o)) & 1U) != 0U) {
+                        genb_all &= genb[o];
+                    }
+                }
+                int n_genb_in_hand = 0;
+                for (int f = 0; f < kTileTypes; ++f) {
+                    if (pre_hand34[f] > 0 && ((genb_all >> static_cast<u32>(f)) & 1ULL) != 0ULL) {
+                        n_genb_in_hand += static_cast<int>(pre_hand34[f]);
+                    }
+                }
+                const float inv_safe_denom = 1.0F / (1.0F + static_cast<float>(n_genb_in_hand));
+                float exp_sf = 0.0F;
+                float obs_sf = 0.0F;
+                float exp_sj = 0.0F;
+                float obs_sj = 0.0F;
+                u64 sm = unseen_or_obs_mask;
+                while (sm != 0ULL) {
+                    const int f = std::countr_zero(sm);
+                    sm &= sm - 1ULL;
+                    const u64 fbit = 1ULL << static_cast<u32>(f);
+                    const int uc = u_face[f];
+                    if ((genb_all & fbit) != 0ULL) {
+                        if (uc > 0) {
+                            exp_sf += static_cast<float>(uc) * inv_n;
+                        }
+                        if (f == obs_f) {
+                            obs_sf += 1.0F;
+                        }
+                    } else {
+                        bool semi_safe = false;
+                        if (f >= 27) {
+                            // Dead/1-copy-left honor in pre-draw unseen pool (u_face[f] <= 1 -> >=3 seen)
+                            semi_safe = (u_face[f] <= 1);
+                        } else {
+                            semi_safe = true;
+                            for (int o = 0; o < 3; ++o) {
+                                if (((rii_opp_bits >> static_cast<u32>(o)) & 1U) != 0U) {
+                                    if (((genb[o] & fbit) == 0ULL) &&
+                                        !is_suji_to_mask(genb[o], f)) {
+                                        semi_safe = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (semi_safe) {
+                            if (uc > 0) {
+                                exp_sj += static_cast<float>(uc) * inv_n;
+                            }
+                            if (f == obs_f) {
+                                obs_sj += 1.0F;
+                            }
+                        }
+                    }
+                }
+                base_d_safe = (exp_sf - obs_sf) * inv_safe_denom;
+                base_d_suji = (exp_sj - obs_sj) * inv_safe_denom;
             }
         }
     }
@@ -1643,6 +2822,57 @@ inline bool aivat_observe_post_step_4p(
             av4[hero].accum[kAivatOwnDrawnDanger] += (exp_dng[hero] - obs_dng[hero]);
         } else {
             av4[hero].accum[kAivatOppDrawnChance] += (exp_dng[hero] - obs_dng[hero]);
+        }
+        if (do_v28) {
+            const float lh = lev_vgrp[hero];
+            const float d_imp28 = base_d_imp * lh;
+            if (sh0 == 0) {
+                const float d_ts28 = exp_ts_v28[hero] - obs_ts_v28[hero];
+                if (actor == hero) {
+                    v28_delta[hero][kAivat28OwnTsumoUtil] += d_ts28;
+                } else {
+                    v28_delta[hero][kAivat28OppTsumoUtil] += d_ts28;
+                }
+            } else if (actor == hero) {
+                if (sh0 == 1) {
+                    v28_delta[hero][kAivat28OwnImp1] += d_imp28;
+                } else if (sh0 == 2) {
+                    v28_delta[hero][kAivat28OwnImp2] += d_imp28;
+                } else {
+                    v28_delta[hero][kAivat28OwnImp3] += d_imp28;
+                }
+            } else {
+                if (sh0 == 1) {
+                    v28_delta[hero][kAivat28OppImp1] += d_imp28;
+                } else if (sh0 == 2) {
+                    v28_delta[hero][kAivat28OppImp2] += d_imp28;
+                }
+            }
+            if (actor_rii) {
+                v28_delta[hero][kAivat28OwnForcedDi] += (exp_fdi_s_v28[hero] - obs_fdi_s_v28[hero]);
+                v28_delta[hero][kAivat28OppForcedToSelf] +=
+                    (exp_fdi_h_v28[hero] - obs_fdi_h_v28[hero]);
+                v28_delta[hero][kAivat28OppForcedToOther] +=
+                    (exp_fdi_o_v28[hero] - obs_fdi_o_v28[hero]);
+            } else if (actor == hero) {
+                v28_delta[hero][kAivat28OwnDrawnDanger] += (exp_dng_v28[hero] - obs_dng_v28[hero]);
+            } else {
+                v28_delta[hero][kAivat28OppDrawnChance] += (exp_dng_v28[hero] - obs_dng_v28[hero]);
+            }
+            if (actor == hero) {
+                v28_delta[hero][kAivat28OwnRed5] += base_d_red5 * lh;
+                v28_delta[hero][kAivat28OwnDoraKeep] += base_d_dora_keep * lh;
+                v28_delta[hero][kAivat28OwnUkeireImp] += base_d_ukeire * lh;
+                v28_delta[hero][kAivat28OwnWaitWidth] += base_d_wait_w * lh;
+                v28_delta[hero][kAivat28OwnSafeDraw] += base_d_safe * lh;
+                v28_delta[hero][kAivat28OwnSujiSafeDraw] += base_d_suji * lh;
+            } else {
+                v28_delta[hero][kAivat28OppRed5] += base_d_red5 * lh;
+                v28_delta[hero][kAivat28OppDoraKeep] += base_d_dora_keep * lh;
+                v28_delta[hero][kAivat28OppUkeireImp] += base_d_ukeire * lh;
+                v28_delta[hero][kAivat28OppWaitWidth] += base_d_wait_w * lh;
+                v28_delta[hero][kAivat28OppSafeDraw] += base_d_safe * lh;
+            }
         }
         av4[hero].last_draw_key = draw_key;
     }
@@ -1696,8 +2926,17 @@ inline void reshuffle_opening_deal_state(
     u64 rng_step,
     int lane_id,
     u32 draw_idx_m,
-    State& out_st
+    State& out_st,
+    bool antithetic = false
 ) noexcept {
+    // When antithetic=true and draw_idx_m >= 1, pair (2j-1, 2j) share eff_m = ((m-1)>>1)+1 and the
+    // odd replica applies exact 68 in-place swaps swap(wall[i], wall[i+68]) for i=0..67, giving
+    // strictly disjoint starting hands + dora indicators ({8,9} U [83..135] vs {76,77} U [15..67])
+    // while preserving exact 136-tile multiset and per_seat_queues=1 parity with CUDA.
+    const bool use_anti = antithetic && (draw_idx_m >= 1U);
+    const u32 eff_m = use_anti ? (((draw_idx_m - 1U) >> 1U) + 1U) : draw_idx_m;
+    const bool do_anti_swap = use_anti && (((draw_idx_m - 1U) & 1U) != 0U);
+
     i8 wall[kPhysicalTiles];
     for (int id = 0; id < kPhysicalTiles; ++id) {
         wall[id] = static_cast<i8>(tile_from_id(id));
@@ -1711,15 +2950,7 @@ inline void reshuffle_opening_deal_state(
     int rpos = 4;
     for (int i = kPhysicalTiles - 1; i > 0; --i) {
         if (rpos == 4) {
-            philox4x32_10_cpu(
-                static_cast<u32>(lane_id),
-                draw_idx_m,
-                blk_idx,
-                c3_step,
-                k0,
-                k1,
-                rbuf
-            );
+            philox4x32_10_cpu(static_cast<u32>(lane_id), eff_m, blk_idx, c3_step, k0, k1, rbuf);
             ++blk_idx;
             rpos = 0;
         }
@@ -1728,6 +2959,12 @@ inline void reshuffle_opening_deal_state(
         const i8 tmp = wall[i];
         wall[i] = wall[other];
         wall[other] = tmp;
+    }
+    if (do_anti_swap) {
+        constexpr int kHalf = kPhysicalTiles / 2;
+        for (int i = 0; i < kHalf; ++i) {
+            std::swap(wall[i], wall[i + kHalf]);
+        }
     }
 
     PreparedRound prepared{};
@@ -2264,6 +3501,51 @@ struct CohortBuffers {
     AlignedSlab<float>
         aivat_kyoku_ch20;  // [B, 4, 20] per-kyoku accumulated scaled deltas (non-zero on kyoku_done)
 
+    // VR-3 AIVAT-28 slabs (allocated lazily ONLY when set_aivat_v28(true) is called)
+    AlignedSlab<float> aivat_delta28;  // [B, 4, 28] strictly zero-mean AIVAT-28 per-step deltas
+    AlignedSlab<float> aivat_kyoku_ch28;  // [B, 4, 28] per-kyoku accumulated AIVAT-28 deltas
+    AlignedSlab<float> aivat_kyoku_accum28;  // [B, 4, 28] running per-kyoku AIVAT-28 accumulator
+
+    // VR-3 DrawCV-37 exact 37-tile draw emission slabs (allocated lazily ONLY when set_emit_draw_cv37(true))
+    AlignedSlab<u8> draw_u37_u8;  // [B, 37] exact U_k[0..36] = (unseen_at_k) U {obs_tile37}
+    AlignedSlab<i8> draw_obs_tile37;  // [B] 0..36 when draw_is_new==1, else -1
+    AlignedSlab<u8>
+        draw_is_new;  // [B] 1 iff !term_done && !kyoku_done && real draw happened on tick t
+    AlignedSlab<u8> draw_seat;  // [B] 0..3 absolute seat that drew draw_obs_tile37
+    AlignedSlab<u8> draw_is_rinshan;  // [B] 1 iff draw on tick t was dead-wall rinshan
+
+    void allocate_aivat_v28() {
+        const std::size_t n28 =
+            static_cast<std::size_t>(batch) * 4U * static_cast<std::size_t>(kAivat28Channels);
+        aivat_delta28.allocate(n28);
+        aivat_kyoku_ch28.allocate(n28);
+        aivat_kyoku_accum28.allocate(n28);
+    }
+
+    void release_aivat_v28() noexcept {
+        aivat_delta28.reset();
+        aivat_kyoku_ch28.reset();
+        aivat_kyoku_accum28.reset();
+    }
+
+    void allocate_draw_cv37() {
+        const std::size_t bu = static_cast<std::size_t>(batch);
+        draw_u37_u8.allocate(bu * static_cast<std::size_t>(kTileTypesWithRed));
+        draw_obs_tile37.allocate(bu);
+        std::fill_n(draw_obs_tile37.ptr, bu, static_cast<i8>(-1));
+        draw_is_new.allocate(bu);
+        draw_seat.allocate(bu);
+        draw_is_rinshan.allocate(bu);
+    }
+
+    void release_draw_cv37() noexcept {
+        draw_u37_u8.reset();
+        draw_obs_tile37.reset();
+        draw_is_new.reset();
+        draw_seat.reset();
+        draw_is_rinshan.reset();
+    }
+
     // Per-game scratch for parallel encode -> prefix-sum compact scatter
     std::vector<i8> scratch_desc;  // [B * 125 * 16]
     AlignedSlab<i32>
@@ -2526,7 +3808,7 @@ struct CohortBuffers {
 };
 
 // Pure Plackett-Luce RiichiDev / Arena utility vector (mean-zero, matched to Hydra3 --utility-mode arena)
-// Matches hydra3_cpp/cuda/v72/common/v72_rl_ops.cu: (+90, +45, 0, -135) / 120 -> check exact values in spec!
+// Matches hydra3_cpp/cuda/v72/common/v72_rl_ops.cu: (+90, +50, -10, -130) / 120.
 // Note: Host emits exact final ranks (0..3) and raw score deltas; Python/JAX maps ranks -> exact u4!
 
 class WorkPool {
@@ -2809,6 +4091,11 @@ public:
         ecfg_.per_seat_draw_queues = false;
         meta_ = V72EncodeMeta{};
         meta_.privq_factorization_a = privq_factorization_a;
+        aivat_v28_cfg_.vgrp = nullptr;
+        aivat_v28_cfg_.vgrp_rules = vr2_detail::vgrp_rules_from_rule_config(rules_, 7);
+        aivat_v28_cfg_.use_red_fives = rules_.use_red_fives;
+        aivat_v28_cfg_.vgrp_gen = 0U;
+        aivat_v28_cfg_.refresh_u4_bits();
 
         states_.resize(static_cast<std::size_t>(num_cohorts_));
         seeds_.resize(static_cast<std::size_t>(num_cohorts_));
@@ -2878,8 +4165,11 @@ public:
                     bf.rewards4.ptr[g * 4 + p] = 0.0F;
                     bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                 }
-                if (enable_aivat_vr2_) {
+                if (enable_aivat_vr2_ || aivat_v28_) {
                     reset_aivat_lane(cohort, g);
+                }
+                if (emit_draw_cv37_) {
+                    zero_draw_cv37_lane(bf, g);
                 }
                 encode_game_into_scratch(cohort, g, encode_priv);
                 chunk_tc += bf.legal_counts.ptr[g];
@@ -2951,8 +4241,11 @@ public:
                     bf.rewards4.ptr[g * 4 + p] = 0.0F;
                     bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                 }
-                if (enable_aivat_vr2_) {
+                if (enable_aivat_vr2_ || aivat_v28_) {
                     reset_aivat_lane(cohort, g);
+                }
+                if (emit_draw_cv37_) {
+                    zero_draw_cv37_lane(bf, g);
                 }
                 encode_game_into_scratch(cohort, g, encode_priv);
                 chunk_tc += bf.legal_counts.ptr[g];
@@ -3078,7 +4371,10 @@ public:
         auto& dl = deals_[cohort];
         auto& gg = game_gen_[cohort];
         auto& bf = bufs_[cohort];
-        const bool do_aivat = enable_aivat_vr2_ && compute_aivat;
+        const bool do_aivat20 = enable_aivat_vr2_ && compute_aivat;
+        const bool do_aivat28 = aivat_v28_ && compute_aivat;
+        const bool do_aivat = do_aivat20 || do_aivat28;
+        const bool do_draw37 = emit_draw_cv37_;
 
         // Fast active-lane compaction over dense u8[B] flags (~0.3 us for B=512):
         // skips already-cleared terminated lanes (e.g. CRN fork tail [256..511]) and
@@ -3151,8 +4447,11 @@ public:
                         bf.kyoku_open_win_mask.ptr[g * 4 + p] = 0U;
                         bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                     }
-                    if (enable_aivat_vr2_) {
+                    if (enable_aivat_vr2_ || aivat_v28_) {
                         zero_aivat_lane_outputs(bf, g);
+                    }
+                    if (do_draw37) {
+                        zero_draw_cv37_lane(bf, g);
                     }
                     bf.dead_cleared.ptr[g] = 1U;
                     continue;
@@ -3179,8 +4478,11 @@ public:
                         bf.kyoku_open_win_mask.ptr[g * 4 + p] = 0U;
                         bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
                     }
-                    if (enable_aivat_vr2_) {
+                    if (enable_aivat_vr2_ || aivat_v28_) {
                         zero_aivat_lane_outputs(bf, g);
+                    }
+                    if (do_draw37) {
+                        zero_draw_cv37_lane(bf, g);
                     }
                     bf.dead_cleared.ptr[g] = 1U;
                     continue;
@@ -3195,6 +4497,10 @@ public:
                 const int pre_round = static_cast<int>(s.round.round);
                 const int pre_honba = static_cast<int>(s.round.honba);
                 const int pre_live_wall = vr2_detail::compute_live_wall(s);
+                const int pre_next_deck_ix = static_cast<int>(s.round.next_deck_ix);
+                const int pre_total_kans = static_cast<int>(s.players.n_kan[0]) +
+                    static_cast<int>(s.players.n_kan[1]) + static_cast<int>(s.players.n_kan[2]) +
+                    static_cast<int>(s.players.n_kan[3]);
                 int pre_scores[4];
                 u8 pre_open_mask = 0U;
                 u8 pre_conc_mask = 0U;
@@ -3237,10 +4543,18 @@ public:
                 bf.step_tsumo.ptr[g] = tsu_ch;
 
                 bool pre_ura_wrote = false;
+                float pre_v28[4][kAivat28Channels] = {};
                 if (do_aivat) {
-                    AivatLaneState* av4 = aivat_states_[cohort].data() +
+                    AivatLaneState* av4_pre = aivat_states_[cohort].data() +
                         static_cast<std::size_t>(g) * static_cast<std::size_t>(kPlayers);
-                    pre_ura_wrote = vr2_detail::aivat_pre_action_ura_4p(s, dl[g], act, av4);
+                    pre_ura_wrote = vr2_detail::aivat_pre_action_ura_4p(
+                        s,
+                        dl[g],
+                        act,
+                        av4_pre,
+                        do_aivat28 ? &aivat_v28_cfg_ : nullptr,
+                        do_aivat28 ? pre_v28 : nullptr
+                    );
                 }
 
                 step_with_seed(tables_, s, act, sd[g], dl[g], ecfg_);
@@ -3256,6 +4570,15 @@ public:
                     static_cast<int>(s.round.honba),
                     post_live_wall
                 );
+                const int post_next_deck_ix = static_cast<int>(s.round.next_deck_ix);
+                const int post_total_kans = static_cast<int>(s.players.n_kan[0]) +
+                    static_cast<int>(s.players.n_kan[1]) + static_cast<int>(s.players.n_kan[2]) +
+                    static_cast<int>(s.players.n_kan[3]);
+                const bool drew_live = (!td && !kd) && (post_next_deck_ix < pre_next_deck_ix);
+                const bool drew_rinshan = (!td && !kd) && (post_total_kans > pre_total_kans);
+                const int post_last_draw = static_cast<int>(s.round.last_draw);
+                const bool step_drew_tile = (drew_live || drew_rinshan) && (post_last_draw >= 0) &&
+                    (post_last_draw < kTileTypesWithRed);
 
                 bf.prev_actor_seat.ptr[g] = pre_actor;
                 bf.term_done.ptr[g] = td ? 1U : 0U;
@@ -3292,43 +4615,80 @@ public:
                 constexpr std::size_t kAivatLaneFloats =
                     4U * static_cast<std::size_t>(kAivatChannels);
                 constexpr std::size_t kAivatLaneBytes = kAivatLaneFloats * sizeof(float);
+                constexpr std::size_t kAivat28LaneFloats =
+                    4U * static_cast<std::size_t>(kAivat28Channels);
+                constexpr std::size_t kAivat28LaneBytes = kAivat28LaneFloats * sizeof(float);
                 float pre_scaled[4][kAivatChannels];
                 AivatLaneState* av4 = nullptr;
                 float* kacc = nullptr;
                 float* dst_step = nullptr;
+                float* kacc28 = nullptr;
+                float* dst_step28 = nullptr;
                 if (do_aivat) {
-                    const std::size_t g4c = static_cast<std::size_t>(g) * kAivatLaneFloats;
                     av4 = aivat_states_[cohort].data() +
                         static_cast<std::size_t>(g) * static_cast<std::size_t>(kPlayers);
-                    kacc = aivat_kyoku_accum_[cohort].data() + g4c;
-                    dst_step = bf.aivat_step_delta.ptr + g4c;
-                    float* dst_kyoku = bf.aivat_kyoku_ch20.ptr + g4c;
-
-                    if (pre_ura_wrote) {
-                        for (int seat = 0; seat < kPlayers; ++seat) {
-                            for (int c = 0; c < kAivatChannels; ++c) {
-                                const float sc = av4[seat].accum[c] * kAivatRlChanScale[c];
-                                av4[seat].accum[c] = 0.0F;
-                                pre_scaled[seat][c] = sc;
-                                const std::size_t sc_idx =
-                                    static_cast<std::size_t>(seat) * kAivatChannels +
-                                    static_cast<std::size_t>(c);
-                                kacc[sc_idx] += sc;
-                                if (kd) {
-                                    dst_kyoku[sc_idx] = kacc[sc_idx];
-                                    kacc[sc_idx] = 0.0F;
-                                } else {
-                                    dst_kyoku[sc_idx] = 0.0F;
+                    if (do_aivat20) {
+                        const std::size_t g4c = static_cast<std::size_t>(g) * kAivatLaneFloats;
+                        kacc = aivat_kyoku_accum_[cohort].data() + g4c;
+                        dst_step = bf.aivat_step_delta.ptr + g4c;
+                        float* dst_kyoku = bf.aivat_kyoku_ch20.ptr + g4c;
+                        if (pre_ura_wrote) {
+                            for (int seat = 0; seat < kPlayers; ++seat) {
+                                for (int c = 0; c < kAivatChannels; ++c) {
+                                    const float sc = av4[seat].accum[c] * kAivatRlChanScale[c];
+                                    av4[seat].accum[c] = 0.0F;
+                                    pre_scaled[seat][c] = sc;
+                                    const std::size_t sc_idx =
+                                        static_cast<std::size_t>(seat) * kAivatChannels +
+                                        static_cast<std::size_t>(c);
+                                    kacc[sc_idx] += sc;
+                                    if (kd) {
+                                        dst_kyoku[sc_idx] = kacc[sc_idx];
+                                        kacc[sc_idx] = 0.0F;
+                                    } else {
+                                        dst_kyoku[sc_idx] = 0.0F;
+                                    }
                                 }
                             }
+                        } else if (kd) {
+                            std::memcpy(dst_kyoku, kacc, kAivatLaneBytes);
+                            std::memset(kacc, 0, kAivatLaneBytes);
+                        } else {
+                            std::memset(dst_kyoku, 0, kAivatLaneBytes);
                         }
-                    } else if (kd) {
-                        std::memcpy(dst_kyoku, kacc, kAivatLaneBytes);
-                        std::memset(kacc, 0, kAivatLaneBytes);
-                    } else {
-                        std::memset(dst_kyoku, 0, kAivatLaneBytes);
+                    } else if (pre_ura_wrote) {
+                        for (int seat = 0; seat < kPlayers; ++seat) {
+                            std::memset(av4[seat].accum, 0, sizeof(av4[seat].accum));
+                        }
                     }
-                } else if (enable_aivat_vr2_) {
+                    if (do_aivat28) {
+                        const std::size_t g4c28 = static_cast<std::size_t>(g) * kAivat28LaneFloats;
+                        kacc28 = bf.aivat_kyoku_accum28.ptr + g4c28;
+                        dst_step28 = bf.aivat_delta28.ptr + g4c28;
+                        float* dst_kyoku28 = bf.aivat_kyoku_ch28.ptr + g4c28;
+                        if (pre_ura_wrote) {
+                            for (int seat = 0; seat < kPlayers; ++seat) {
+                                for (int c = 0; c < kAivat28Channels; ++c) {
+                                    const std::size_t sc_idx =
+                                        static_cast<std::size_t>(seat) * kAivat28Channels +
+                                        static_cast<std::size_t>(c);
+                                    kacc28[sc_idx] += pre_v28[seat][c];
+                                    if (kd) {
+                                        dst_kyoku28[sc_idx] = kacc28[sc_idx];
+                                        kacc28[sc_idx] = 0.0F;
+                                    } else {
+                                        dst_kyoku28[sc_idx] = 0.0F;
+                                    }
+                                }
+                            }
+                        } else if (kd) {
+                            std::memcpy(dst_kyoku28, kacc28, kAivat28LaneBytes);
+                            std::memset(kacc28, 0, kAivat28LaneBytes);
+                        } else {
+                            std::memset(dst_kyoku28, 0, kAivat28LaneBytes);
+                        }
+                    }
+                } else if (enable_aivat_vr2_ || aivat_v28_) {
                     reset_aivat_lane(cohort, g);
                 }
 
@@ -3338,46 +4698,128 @@ public:
                     for (int p = 0; p < 4; ++p) {
                         bf.term_rank4.ptr[g * 4 + p] = 0;
                     }
-                    // Encode post-step wire FIRST so aivat_observe_post_step_4p reuses post_sh!
+                    // Encode post-step wire FIRST so aivat_observe_post_step_4p reuses post_sh
+                    // and exact genbutsu_full[0..2]!
                     ShantenOutV71 post_sh{};
-                    encode_game_into_scratch(cohort, g, encode_priv, do_aivat ? &post_sh : nullptr);
+                    u64 post_genb[3] = {};
+                    encode_game_into_scratch(
+                        cohort,
+                        g,
+                        encode_priv,
+                        do_aivat ? &post_sh : nullptr,
+                        do_aivat28 ? post_genb : nullptr
+                    );
                     chunk_tc += bf.legal_counts.ptr[g];
 
+                    bool u37_filled = false;
+                    u8* u37_dst = (do_draw37 && step_drew_tile)
+                        ? (bf.draw_u37_u8.ptr +
+                           static_cast<std::size_t>(g) *
+                               static_cast<std::size_t>(kTileTypesWithRed))
+                        : nullptr;
                     if (do_aivat) {
+                        float post_v28[4][kAivat28Channels] = {};
                         const bool post_wrote = vr2_detail::aivat_observe_post_step_4p(
                             tables_,
                             s,
                             dl[g],
                             av4,
                             &aivat_util_cache_[cohort][static_cast<std::size_t>(g)],
-                            &post_sh
+                            &post_sh,
+                            do_aivat28 ? &aivat_v28_cfg_ : nullptr,
+                            do_aivat28 ? post_v28 : nullptr,
+                            do_aivat28 ? post_genb : nullptr,
+                            u37_dst,
+                            &u37_filled
                         );
                         if (post_wrote) {
-                            for (int seat = 0; seat < kPlayers; ++seat) {
-                                for (int c = 0; c < kAivatChannels; ++c) {
-                                    const float post_sc = av4[seat].accum[c] * kAivatRlChanScale[c];
-                                    av4[seat].accum[c] = 0.0F;
-                                    const std::size_t sc_idx =
-                                        static_cast<std::size_t>(seat) * kAivatChannels +
-                                        static_cast<std::size_t>(c);
-                                    dst_step[sc_idx] =
-                                        (pre_ura_wrote ? pre_scaled[seat][c] : 0.0F) + post_sc;
-                                    kacc[sc_idx] += post_sc;
+                            if (do_aivat20) {
+                                for (int seat = 0; seat < kPlayers; ++seat) {
+                                    for (int c = 0; c < kAivatChannels; ++c) {
+                                        const float post_sc =
+                                            av4[seat].accum[c] * kAivatRlChanScale[c];
+                                        av4[seat].accum[c] = 0.0F;
+                                        const std::size_t sc_idx =
+                                            static_cast<std::size_t>(seat) * kAivatChannels +
+                                            static_cast<std::size_t>(c);
+                                        dst_step[sc_idx] =
+                                            (pre_ura_wrote ? pre_scaled[seat][c] : 0.0F) + post_sc;
+                                        kacc[sc_idx] += post_sc;
+                                    }
+                                }
+                            } else {
+                                for (int seat = 0; seat < kPlayers; ++seat) {
+                                    std::memset(av4[seat].accum, 0, sizeof(av4[seat].accum));
                                 }
                             }
-                        } else if (pre_ura_wrote) {
-                            std::memcpy(dst_step, &pre_scaled[0][0], kAivatLaneBytes);
+                            if (do_aivat28) {
+                                for (int seat = 0; seat < kPlayers; ++seat) {
+                                    for (int c = 0; c < kAivat28Channels; ++c) {
+                                        const float pv = post_v28[seat][c];
+                                        const std::size_t sc_idx =
+                                            static_cast<std::size_t>(seat) * kAivat28Channels +
+                                            static_cast<std::size_t>(c);
+                                        dst_step28[sc_idx] =
+                                            (pre_ura_wrote ? pre_v28[seat][c] : 0.0F) + pv;
+                                        kacc28[sc_idx] += pv;
+                                    }
+                                }
+                            }
                         } else {
-                            std::memset(dst_step, 0, kAivatLaneBytes);
+                            if (do_aivat20) {
+                                if (pre_ura_wrote) {
+                                    std::memcpy(dst_step, &pre_scaled[0][0], kAivatLaneBytes);
+                                } else {
+                                    std::memset(dst_step, 0, kAivatLaneBytes);
+                                }
+                            }
+                            if (do_aivat28) {
+                                if (pre_ura_wrote) {
+                                    std::memcpy(dst_step28, &pre_v28[0][0], kAivat28LaneBytes);
+                                } else {
+                                    std::memset(dst_step28, 0, kAivat28LaneBytes);
+                                }
+                            }
+                        }
+                    }
+
+                    if (do_draw37) {
+                        if (step_drew_tile) {
+                            const int obs_t37 = rules_.use_red_fives ? post_last_draw
+                                                                     : to_tile_type(post_last_draw);
+                            if (!u37_filled) {
+                                (void)vr2_detail::compute_draw_u37_post_step(
+                                    s,
+                                    rules_,
+                                    obs_t37,
+                                    u37_dst
+                                );
+                            }
+                            bf.draw_obs_tile37.ptr[g] = static_cast<i8>(obs_t37);
+                            bf.draw_is_new.ptr[g] = 1U;
+                            bf.draw_seat.ptr[g] = static_cast<u8>(s.current_player & 3);
+                            bf.draw_is_rinshan.ptr[g] = drew_rinshan ? 1U : 0U;
+                        } else {
+                            zero_draw_cv37_lane(bf, g);
                         }
                     }
                 } else {
-                    if (do_aivat) {
+                    if (do_aivat20) {
                         if (pre_ura_wrote) {
                             std::memcpy(dst_step, &pre_scaled[0][0], kAivatLaneBytes);
                         } else {
                             std::memset(dst_step, 0, kAivatLaneBytes);
                         }
+                    }
+                    if (do_aivat28) {
+                        if (pre_ura_wrote) {
+                            std::memcpy(dst_step28, &pre_v28[0][0], kAivat28LaneBytes);
+                        } else {
+                            std::memset(dst_step28, 0, kAivat28LaneBytes);
+                        }
+                    }
+                    if (do_draw37) {
+                        zero_draw_cv37_lane(bf, g);
                     }
 
                     if (td) {
@@ -3391,7 +4833,7 @@ public:
                             bf.is_terminated.ptr[g] = 0U;
                             bf.dead_cleared.ptr[g] = 0U;
                             bf.fork_frozen.ptr[g] = 0U;
-                            if (enable_aivat_vr2_) {
+                            if (enable_aivat_vr2_ || aivat_v28_) {
                                 // Sync keys to the freshly reset hanchan's opening deal so East-1's
                                 // pre-action deal never fires as post-action luck, while keeping
                                 // this tick's emitted aivat_step_delta & aivat_kyoku_ch20 intact!
@@ -3399,13 +4841,24 @@ public:
                                     static_cast<std::size_t>(g) *
                                         static_cast<std::size_t>(kPlayers);
                                 vr2_detail::sync_aivat_lane_state(s, dl[g], av4_rst);
-                                const std::size_t g4c_rst =
-                                    static_cast<std::size_t>(g) * kAivatLaneFloats;
-                                std::memset(
-                                    aivat_kyoku_accum_[cohort].data() + g4c_rst,
-                                    0,
-                                    kAivatLaneBytes
-                                );
+                                if (enable_aivat_vr2_) {
+                                    const std::size_t g4c_rst =
+                                        static_cast<std::size_t>(g) * kAivatLaneFloats;
+                                    std::memset(
+                                        aivat_kyoku_accum_[cohort].data() + g4c_rst,
+                                        0,
+                                        kAivatLaneBytes
+                                    );
+                                }
+                                if (aivat_v28_ && bf.aivat_kyoku_accum28.ptr != nullptr) {
+                                    const std::size_t g4c28_rst =
+                                        static_cast<std::size_t>(g) * kAivat28LaneFloats;
+                                    std::memset(
+                                        bf.aivat_kyoku_accum28.ptr + g4c28_rst,
+                                        0,
+                                        kAivat28LaneBytes
+                                    );
+                                }
                             }
                             encode_game_into_scratch(cohort, g, encode_priv);
                             chunk_tc += bf.legal_counts.ptr[g];
@@ -3606,9 +5059,13 @@ public:
                     bf.kyoku_open_win_mask.ptr[d0 * 4 + seat] = 0U;
                     bf.kyoku_open_win_mask.ptr[d1 * 4 + seat] = 0U;
                 }
-                if (enable_aivat_vr2_) {
+                if (enable_aivat_vr2_ || aivat_v28_) {
                     reset_aivat_lane(dst_cohort, d0);
                     reset_aivat_lane(dst_cohort, d1);
+                }
+                if (emit_draw_cv37_) {
+                    zero_draw_cv37_lane(bf, d0);
+                    zero_draw_cv37_lane(bf, d1);
                 }
                 encode_game_into_scratch(dst_cohort, d0, false);
                 copy_encoded_lane(bf, d0, d1, false);
@@ -3653,8 +5110,11 @@ public:
             bf.is_terminated.ptr[g] = 1U;
             bf.dead_cleared.ptr[g] = 1U;
             dst[g].terminated = true;
-            if (enable_aivat_vr2_) {
+            if (enable_aivat_vr2_ || aivat_v28_) {
                 zero_aivat_lane_outputs(bf, g);
+            }
+            if (emit_draw_cv37_) {
+                zero_draw_cv37_lane(bf, g);
             }
         }
         if (!skip_compact) {
@@ -3816,9 +5276,13 @@ public:
                     bf.kyoku_open_win_mask.ptr[d0 * 4 + seat] = 0U;
                     bf.kyoku_open_win_mask.ptr[d1 * 4 + seat] = 0U;
                 }
-                if (enable_aivat_vr2_) {
+                if (enable_aivat_vr2_ || aivat_v28_) {
                     reset_aivat_lane(dst_cohort, d0);
                     reset_aivat_lane(dst_cohort, d1);
+                }
+                if (emit_draw_cv37_) {
+                    zero_draw_cv37_lane(bf, d0);
+                    zero_draw_cv37_lane(bf, d1);
                 }
                 encode_game_into_scratch(dst_cohort, d0, encode_priv);
                 copy_encoded_lane(bf, d0, d1, encode_priv);
@@ -3862,8 +5326,11 @@ public:
             bf.is_terminated.ptr[g] = 1U;
             bf.dead_cleared.ptr[g] = 1U;
             dst[g].terminated = true;
-            if (enable_aivat_vr2_) {
+            if (enable_aivat_vr2_ || aivat_v28_) {
                 zero_aivat_lane_outputs(bf, g);
+            }
+            if (emit_draw_cv37_) {
+                zero_draw_cv37_lane(bf, g);
             }
         }
         if (!skip_compact) {
@@ -3968,8 +5435,11 @@ public:
                         bf.rewards4.ptr[lane * 4 + p] = 0.0F;
                         bf.ds4_pts.ptr[lane * 4 + p] = 0.0F;
                     }
-                    if (enable_aivat_vr2_) {
+                    if (enable_aivat_vr2_ || aivat_v28_) {
                         reset_aivat_lane(dst_cohort, lane);
+                    }
+                    if (emit_draw_cv37_) {
+                        zero_draw_cv37_lane(bf, lane);
                     }
                     if (b == 0) {
                         encode_game_into_scratch(dst_cohort, lane0, encode_priv);
@@ -4023,8 +5493,11 @@ public:
             bf.dead_cleared.ptr[g] = 1U;
             bf.fork_frozen.ptr[g] = 0U;
             dst[g].terminated = true;
-            if (enable_aivat_vr2_) {
+            if (enable_aivat_vr2_ || aivat_v28_) {
                 zero_aivat_lane_outputs(bf, g);
+            }
+            if (emit_draw_cv37_) {
+                zero_draw_cv37_lane(bf, g);
             }
         }
         if (!skip_compact) {
@@ -4038,7 +5511,7 @@ public:
     // VR-2 Channel-20 Imaginary Opening-Deal Reshuffle & PrivQ Packet Encoder:
     // Reshuffles every newly-started kyoku in `cohort` (kyoku_done != 0 && term_done == 0, or all
     // valid opening-deal lanes when only_kyoku_done=false) into `imag_deal_m` i.i.d. Philox-4x32-10
-    // 136-tile opening deals (plus the real opening deal as draw_idx=0 when include_real=true) and
+    // 136-tile opening deals (or paired 68-swap antithetic deals when imag_deal_anti=true) and
     // encodes [N_imag, 39, 128] (tok_pub / pad128 alias), [N_imag, 39, 16] (priv_extra),
     // [N_imag, 72] events_u32, and [N_imag] event_lens in parallel.
     void materialize_imag_deals_into(
@@ -4048,7 +5521,8 @@ public:
         ImagDealBatch& out,
         bool include_real = false,
         bool only_kyoku_done = true,
-        bool store_states = false
+        bool store_states = false,
+        int antithetic_override = -1
     ) {
         check_cohort(cohort);
         if (imag_deal_m < 0 || (imag_deal_m == 0 && !include_real)) {
@@ -4056,6 +5530,8 @@ public:
                 "materialize_imag_deals: imag_deal_m must be positive (or >= 0 with include_real)"
             );
         }
+        const bool use_anti =
+            (antithetic_override < 0) ? imag_deal_anti_ : (antithetic_override != 0);
         const auto& st = states_[cohort];
         const auto& bf = bufs_[cohort];
         std::vector<i32> gids;
@@ -4113,7 +5589,8 @@ public:
                         step_salt,
                         k,
                         draw_m,
-                        local_st
+                        local_st,
+                        use_anti
                     );
                     enc_st = &local_st;
                 }
@@ -4140,7 +5617,8 @@ public:
         u64 seed,
         bool include_real = false,
         bool only_kyoku_done = true,
-        bool store_states = false
+        bool store_states = false,
+        int antithetic_override = -1
     ) {
         auto out = std::make_unique<ImagDealBatch>();
         materialize_imag_deals_into(
@@ -4150,7 +5628,8 @@ public:
             *out,
             include_real,
             only_kyoku_done,
-            store_states
+            store_states,
+            antithetic_override
         );
         return out;
     }
@@ -4192,7 +5671,8 @@ public:
         int imag_deal_m,
         u64 seed,
         bool include_real = true,
-        bool store_states = false
+        bool store_states = false,
+        int antithetic_override = -1
     ) {
         if (imag_deal_m < 0 || (imag_deal_m == 0 && !include_real)) {
             throw std::invalid_argument(
@@ -4200,6 +5680,8 @@ public:
                 "include_real)"
             );
         }
+        const bool use_anti =
+            (antithetic_override < 0) ? imag_deal_anti_ : (antithetic_override != 0);
         const int n_kyoku = static_cast<int>(imag_snaps_.size());
         const std::int64_t stride64 =
             static_cast<std::int64_t>(imag_deal_m) + (include_real ? 1LL : 0LL);
@@ -4250,7 +5732,8 @@ public:
                         step_salt,
                         k,
                         draw_m,
-                        local_st
+                        local_st,
+                        use_anti
                     );
                     enc_st = &local_st;
                 }
@@ -4860,6 +6343,129 @@ public:
         return enable_aivat_vr2_;
     }
 
+    void set_imag_deal_anti(bool on) noexcept {
+        imag_deal_anti_ = on;
+    }
+
+    bool imag_deal_anti() const noexcept {
+        return imag_deal_anti_;
+    }
+
+    void set_aivat_v28(bool on, const std::string& vgrp_path = "") {
+        if (!on) {
+            aivat_v28_ = false;
+            aivat_use_vgrp_ = false;
+            aivat_v28_cfg_.vgrp = nullptr;
+            ++aivat_v28_cfg_.vgrp_gen;
+            for (int c = 0; c < num_cohorts_; ++c) {
+                bufs_[c].release_aivat_v28();
+            }
+            return;
+        }
+        if (!vgrp_path.empty()) {
+            hydra3::vgrp::H3Grp2Mlp tmp;
+            tmp.load_file(vgrp_path);
+            vgrp_mlp_ = std::move(tmp);
+            aivat_use_vgrp_ = true;
+            aivat_v28_cfg_.vgrp = &vgrp_mlp_;
+        } else {
+            vgrp_mlp_.reset();
+            aivat_use_vgrp_ = false;
+            aivat_v28_cfg_.vgrp = nullptr;
+        }
+        aivat_v28_cfg_.vgrp_rules = vr2_detail::vgrp_rules_from_rule_config(rules_, 7);
+        aivat_v28_cfg_.use_red_fives = rules_.use_red_fives;
+        ++aivat_v28_cfg_.vgrp_gen;
+
+        const bool first_alloc = !aivat_v28_;
+        aivat_v28_ = true;
+        if (aivat_states_.empty()) {
+            aivat_states_.resize(static_cast<std::size_t>(num_cohorts_));
+            aivat_util_cache_.resize(static_cast<std::size_t>(num_cohorts_));
+            for (int c = 0; c < num_cohorts_; ++c) {
+                aivat_states_[c].resize(static_cast<std::size_t>(batch_) * 4U);
+                aivat_util_cache_[c].assign(
+                    static_cast<std::size_t>(batch_),
+                    vr2_detail::AivatScoreUtilCache{}
+                );
+            }
+        }
+        if (first_alloc && !enable_aivat_vr2_) {
+            for (int c = 0; c < num_cohorts_; ++c) {
+                for (int g = 0; g < batch_; ++g) {
+                    AivatLaneState* av4 = aivat_states_[c].data() +
+                        static_cast<std::size_t>(g) * static_cast<std::size_t>(kPlayers);
+                    vr2_detail::sync_aivat_lane_state(states_[c][g], deals_[c][g], av4);
+                }
+            }
+        }
+        if (first_alloc) {
+            for (int c = 0; c < num_cohorts_; ++c) {
+                bufs_[c].allocate_aivat_v28();
+            }
+        }
+    }
+
+    void set_aivat_u4(const float u4_4[4]) {
+        if (u4_4 == nullptr) {
+            throw std::invalid_argument("set_aivat_u4: u4_4 must not be null");
+        }
+        for (int r = 0; r < 4; ++r) {
+            if (!std::isfinite(u4_4[r])) {
+                throw std::invalid_argument("set_aivat_u4: non-finite payoff");
+            }
+        }
+        aivat_v28_cfg_.set_uniform_u4(u4_4);
+    }
+
+    void set_aivat_u4_per_seat(const float u4_4x4[4][4]) {
+        if (u4_4x4 == nullptr) {
+            throw std::invalid_argument("set_aivat_u4_per_seat: u4_4x4 must not be null");
+        }
+        for (int s = 0; s < 4; ++s) {
+            for (int r = 0; r < 4; ++r) {
+                if (!std::isfinite(u4_4x4[s][r])) {
+                    throw std::invalid_argument("set_aivat_u4_per_seat: non-finite payoff");
+                }
+            }
+        }
+        aivat_v28_cfg_.set_per_seat_u4(u4_4x4);
+    }
+
+    bool aivat_v28() const noexcept {
+        return aivat_v28_;
+    }
+
+    bool aivat_use_vgrp() const noexcept {
+        return aivat_use_vgrp_;
+    }
+
+    void set_emit_draw_cv37(bool on) {
+        if (!on) {
+            emit_draw_cv37_ = false;
+            for (int c = 0; c < num_cohorts_; ++c) {
+                bufs_[c].release_draw_cv37();
+            }
+            return;
+        }
+        if (!meta_.privq_factorization_a) {
+            throw std::logic_error(
+                "DrawCV-37 requires privq_factorization_a=true to prevent live/dead wall "
+                "filtration bias"
+            );
+        }
+        if (!emit_draw_cv37_) {
+            for (int c = 0; c < num_cohorts_; ++c) {
+                bufs_[c].allocate_draw_cv37();
+            }
+        }
+        emit_draw_cv37_ = true;
+    }
+
+    bool emit_draw_cv37() const noexcept {
+        return emit_draw_cv37_;
+    }
+
     int wire_version() const noexcept {
         return wire_version_;
     }
@@ -4869,6 +6475,21 @@ public:
     }
 
 private:
+    static void zero_draw_cv37_lane(CohortBuffers& bf, int g) noexcept {
+        if (bf.draw_u37_u8.ptr != nullptr) {
+            std::memset(
+                bf.draw_u37_u8.ptr +
+                    static_cast<std::size_t>(g) * static_cast<std::size_t>(kTileTypesWithRed),
+                0,
+                static_cast<std::size_t>(kTileTypesWithRed)
+            );
+            bf.draw_obs_tile37.ptr[g] = static_cast<i8>(-1);
+            bf.draw_is_new.ptr[g] = 0U;
+            bf.draw_seat.ptr[g] = 0U;
+            bf.draw_is_rinshan.ptr[g] = 0U;
+        }
+    }
+
     static void zero_aivat_lane_outputs(CohortBuffers& bf, int g) noexcept {
         const std::size_t off =
             static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kAivatChannels);
@@ -4879,19 +6500,40 @@ private:
         if (bf.aivat_kyoku_ch20.ptr != nullptr) {
             std::memset(bf.aivat_kyoku_ch20.ptr + off, 0, bytes);
         }
+        if (bf.aivat_delta28.ptr != nullptr) {
+            const std::size_t off28 =
+                static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kAivat28Channels);
+            const std::size_t bytes28 =
+                4U * static_cast<std::size_t>(kAivat28Channels) * sizeof(float);
+            std::memset(bf.aivat_delta28.ptr + off28, 0, bytes28);
+            std::memset(bf.aivat_kyoku_ch28.ptr + off28, 0, bytes28);
+        }
     }
 
     void reset_aivat_lane(int cohort, int g) noexcept {
-        AivatLaneState* av4 = aivat_states_[cohort].data() +
-            static_cast<std::size_t>(g) * static_cast<std::size_t>(kPlayers);
-        vr2_detail::sync_aivat_lane_state(states_[cohort][g], deals_[cohort][g], av4);
-        const std::size_t off =
-            static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kAivatChannels);
-        std::memset(
-            aivat_kyoku_accum_[cohort].data() + off,
-            0,
-            4U * static_cast<std::size_t>(kAivatChannels) * sizeof(float)
-        );
+        if (!aivat_states_.empty()) {
+            AivatLaneState* av4 = aivat_states_[cohort].data() +
+                static_cast<std::size_t>(g) * static_cast<std::size_t>(kPlayers);
+            vr2_detail::sync_aivat_lane_state(states_[cohort][g], deals_[cohort][g], av4);
+        }
+        if (enable_aivat_vr2_ && !aivat_kyoku_accum_.empty()) {
+            const std::size_t off =
+                static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kAivatChannels);
+            std::memset(
+                aivat_kyoku_accum_[cohort].data() + off,
+                0,
+                4U * static_cast<std::size_t>(kAivatChannels) * sizeof(float)
+            );
+        }
+        if (aivat_v28_ && bufs_[cohort].aivat_kyoku_accum28.ptr != nullptr) {
+            const std::size_t off28 =
+                static_cast<std::size_t>(g) * 4U * static_cast<std::size_t>(kAivat28Channels);
+            std::memset(
+                bufs_[cohort].aivat_kyoku_accum28.ptr + off28,
+                0,
+                4U * static_cast<std::size_t>(kAivat28Channels) * sizeof(float)
+            );
+        }
         zero_aivat_lane_outputs(bufs_[cohort], g);
     }
 
@@ -5095,8 +6737,11 @@ private:
             bf.rewards4.ptr[g * 4 + p] = 0.0F;
             bf.ds4_pts.ptr[g * 4 + p] = 0.0F;
         }
-        if (enable_aivat_vr2_) {
+        if (enable_aivat_vr2_ || aivat_v28_) {
             reset_aivat_lane(cohort, g);
+        }
+        if (emit_draw_cv37_) {
+            zero_draw_cv37_lane(bf, g);
         }
         encode_game_into_scratch(cohort, g, encode_priv);
     }
@@ -5543,7 +7188,8 @@ private:
         int cohort,
         int g,
         bool encode_priv,
-        ShantenOutV71* sh_out = nullptr
+        ShantenOutV71* sh_out = nullptr,
+        u64* genbutsu_out3 = nullptr
     ) noexcept {
         const State& s = states_[cohort][g];
         auto& bf = bufs_[cohort];
@@ -5570,7 +7216,7 @@ private:
         ShantenOutV71 sh{};
         V72SharedForV73 v73_shared{};
         V72SharedForV73* v73_shared_ptr =
-            (wire_version_ >= kWireVersionV73) ? &v73_shared : nullptr;
+            (wire_version_ >= kWireVersionV73 || genbutsu_out3 != nullptr) ? &v73_shared : nullptr;
         u16* pub_dst = bf.tok_pub.ptr +
             static_cast<std::size_t>(g) * static_cast<std::size_t>(kTpuTokenFloatsV72);
         encode_actor_tokens_v72_fast(
@@ -5585,6 +7231,11 @@ private:
         );
         if (sh_out != nullptr) {
             *sh_out = sh;
+        }
+        if (genbutsu_out3 != nullptr) {
+            genbutsu_out3[0] = v73_shared.genbutsu_full[0];
+            genbutsu_out3[1] = v73_shared.genbutsu_full[1];
+            genbutsu_out3[2] = v73_shared.genbutsu_full[2];
         }
         // Full 128-wide public wire aliases directly into raw1_u32 (tok_pub_pad128 == tok_pub).
         u16* pad_dst = bf.tok_pub_pad128.ptr + static_cast<std::size_t>(g) * 39U * 128U;
@@ -5926,16 +7577,22 @@ private:
     int crn_group_ = 1;
     bool fork_per_seat_draw_queues_ = true;
     bool enable_aivat_vr2_ = false;
+    bool imag_deal_anti_ = false;
+    bool aivat_v28_ = false;
+    bool aivat_use_vgrp_ = false;
+    bool emit_draw_cv37_ = false;
     int wire_version_ = kWireVersionV72;
     int max_events_ = kMaxEventsV72;
     WorkPool pool_;
+    hydra3::vgrp::H3Grp2Mlp vgrp_mlp_;
+    vr2_detail::AivatV28Config aivat_v28_cfg_{};
 
     std::vector<std::vector<State>> states_;
     std::vector<std::vector<u64>> seeds_;
     std::vector<std::vector<u32>> deals_;
     std::vector<std::vector<u64>> game_gen_;
     std::vector<CohortBuffers> bufs_;
-    std::vector<std::vector<AivatLaneState>> aivat_states_;  // [C][B * 4] when enable_aivat_vr2_
+    std::vector<std::vector<AivatLaneState>> aivat_states_;  // [C][B * 4] when vr2 or v28 enabled
     std::vector<std::vector<float>> aivat_kyoku_accum_;  // [C][B * 4 * 20] when enable_aivat_vr2_
     std::vector<std::vector<vr2_detail::AivatScoreUtilCache>> aivat_util_cache_;
     std::vector<State> fork_snaps_;

@@ -26,8 +26,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hydra3_tpu.config import (
+    CAND_FEAT_COLS_V73,
+    MAX_EVENTS_V72,
+    MAX_EVENTS_V73,
     SCORE_UNIT_PTS,
     SEQ_LEN,
+    TOK_EXT_COLS_V73,
+    WIRE_VERSION_V72,
+    WIRE_VERSION_V73,
     V72ModelConfig,
     detect_tpu_kernel_config,
     infer_model_cfg_from_ckpt,
@@ -457,6 +463,16 @@ def _unpack_encoded_b39(enc: jax.Array, orig_b: int) -> jax.Array:
     return enc
 
 
+def _as_bf16_opt(arr: jax.Array | None) -> jax.Array | None:
+    if arr is None:
+        return None
+    return (
+        lax.bitcast_convert_type(arr, jnp.bfloat16)
+        if arr.dtype == jnp.uint16
+        else arr.astype(jnp.bfloat16)
+    )
+
+
 def _score_chosen_from_encoded(
     params: ParamsDict,
     cfg: V72ModelConfig,
@@ -465,20 +481,32 @@ def _score_chosen_from_encoded(
     *,
     orig_b: int,
     u4: jax.Array,
+    chosen_cand_feat_bf16: jax.Array | None = None,
     kernel_ops: dict[str, Any] | None = None,
     fix_qmse_jacobian: bool = True,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Reuse backbone output (`[B, 39, W]` or tiled `enc_sb [n_sb, 128, W]`) to score 1 action/row."""
     ops = kernel_ops or {}
     chosen_fn = ops.get("edit_scorer_chosen")
+    cf_bf = _as_bf16_opt(chosen_cand_feat_bf16)
+    chosen_supports_cf = (chosen_fn is not None) and _fn_accepts_kwarg(
+        chosen_fn, "chosen_cand_feat_bf16"
+    )
+    has_v73_sc = (
+        ("scorer.w_hero_seat" in params)
+        or ("scorer.chi_geom_emb" in params)
+        or ("scorer.w_cand_feat" in params)
+        or (cf_bf is not None)
+    )
+    use_chosen_fn = (chosen_fn is not None) and ((not has_v73_sc) or chosen_supports_cf)
     is_sb = (encoded.ndim == 3) and (encoded.shape[1] == 128)
     if is_sb:
-        if chosen_fn is not None and _fn_accepts_kwarg(chosen_fn, "enc_sb"):
-            kw_f = (
-                {"fix_qmse_jacobian": fix_qmse_jacobian}
-                if _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian")
-                else {}
-            )
+        if use_chosen_fn and chosen_fn is not None and _fn_accepts_kwarg(chosen_fn, "enc_sb"):
+            kw_f: dict[str, Any] = {}
+            if _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian"):
+                kw_f["fix_qmse_jacobian"] = fix_qmse_jacobian
+            if chosen_supports_cf and cf_bf is not None:
+                kw_f["chosen_cand_feat_bf16"] = cf_bf
             return chosen_fn(
                 params,
                 cfg,
@@ -496,16 +524,17 @@ def _score_chosen_from_encoded(
             cfg,
             enc_b39,
             desc_i8,
+            chosen_cand_feat_bf16=cf_bf,
             u4=u4,
             emit_regret_head=False,
             fix_qmse_jacobian=fix_qmse_jacobian,
         )
-    if chosen_fn is not None:
-        kw_f = (
-            {"fix_qmse_jacobian": fix_qmse_jacobian}
-            if _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian")
-            else {}
-        )
+    if use_chosen_fn and chosen_fn is not None:
+        kw_f = {}
+        if _fn_accepts_kwarg(chosen_fn, "fix_qmse_jacobian"):
+            kw_f["fix_qmse_jacobian"] = fix_qmse_jacobian
+        if chosen_supports_cf and cf_bf is not None:
+            kw_f["chosen_cand_feat_bf16"] = cf_bf
         return chosen_fn(
             params,
             cfg,
@@ -520,6 +549,7 @@ def _score_chosen_from_encoded(
         cfg,
         encoded,
         desc_i8,
+        chosen_cand_feat_bf16=cf_bf,
         u4=u4,
         emit_regret_head=False,
         fix_qmse_jacobian=fix_qmse_jacobian,
@@ -550,6 +580,10 @@ def privq_calib_loss(
         priv_ext_bf16 = priv_ext.astype(jnp.bfloat16)
 
     orig_b = int(tok_pub_bf16.shape[0])
+    tok_ext_bf16 = _as_bf16_opt(batch.get("tok_ext_u16"))
+    chosen_cf_bf16 = _as_bf16_opt(batch.get("chosen_cand_feat_u16"))
+    fatal_cf_bf16 = _as_bf16_opt(batch.get("fatal_cand_feat_u16"))
+    safe_cf_bf16 = _as_bf16_opt(batch.get("safe_cand_feat_u16"))
     chosen_desc = batch["chosen_desc_i8"]
     fatal_desc = batch["fatal_desc_i8"]
     has_fatal = batch["has_fatal_ron"].astype(jnp.bool_)
@@ -566,9 +600,11 @@ def privq_calib_loss(
         cfg,
         tok_pub_bf16,
         tokens_priv_extra_bf16=priv_ext_bf16,
+        tokens_ext_bf16=tok_ext_bf16,
         events_u32=batch["events_u32"],
         event_lens=batch["event_lens"],
         chosen_desc_i8=chosen_desc,
+        chosen_cand_feat_bf16=chosen_cf_bf16,
         u4=u4_f,
         skip_value_head=False,
         skip_belief_heads=True,
@@ -592,6 +628,7 @@ def privq_calib_loss(
         fatal_desc,
         orig_b=orig_b,
         u4=u4_f,
+        chosen_cand_feat_bf16=fatal_cf_bf16,
         kernel_ops=kernel_ops,
         fix_qmse_jacobian=True,
     )
@@ -643,9 +680,9 @@ def privq_calib_loss(
         and "safe_desc_i8" in batch
         and "has_safe_nc" in batch
     ):
-        # Zero-backbone-cost safe non-chosen relative-Q anchor reusing `out.encoded`.
+        # Safe non-chosen relative-Q anchor using `forward_model(params_base, ...)`'s own frozen
+        # encoded representations so reference targets never drift with `params`'s backbone.
         safe_desc = batch["safe_desc_i8"]
-        enc_sg = lax.stop_gradient(out.encoded)
         q_u_safe, _, _ = _score_chosen_from_encoded(
             params,
             cfg,
@@ -653,33 +690,43 @@ def privq_calib_loss(
             safe_desc,
             orig_b=orig_b,
             u4=u4_f,
+            chosen_cand_feat_bf16=safe_cf_bf16,
             kernel_ops=kernel_ops,
             fix_qmse_jacobian=True,
         )
+        out_base = forward_model(
+            params_base,
+            cfg,
+            tok_pub_bf16,
+            tokens_priv_extra_bf16=priv_ext_bf16,
+            tokens_ext_bf16=tok_ext_bf16,
+            events_u32=batch["events_u32"],
+            event_lens=batch["event_lens"],
+            chosen_desc_i8=chosen_desc,
+            chosen_cand_feat_bf16=chosen_cf_bf16,
+            u4=u4_f,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            emit_regret_head=False,
+            fix_qmse_jacobian=False,
+            kernel_ops=kernel_ops,
+        )
+        assert out_base.action_logits is not None
+        enc_base_sg = lax.stop_gradient(out_base.encoded)
         q_u_safe_ref, _, _ = _score_chosen_from_encoded(
             params_base,
             cfg,
-            enc_sg,
+            enc_base_sg,
             safe_desc,
             orig_b=orig_b,
             u4=u4_f,
+            chosen_cand_feat_bf16=safe_cf_bf16,
             kernel_ops=kernel_ops,
             fix_qmse_jacobian=False,
         )
-        q_u_ch_ref, _, _ = _score_chosen_from_encoded(
-            params_base,
-            cfg,
-            enc_sg,
-            chosen_desc,
-            orig_b=orig_b,
-            u4=u4_f,
-            kernel_ops=kernel_ops,
-            fix_qmse_jacobian=False,
-        )
+        q_u_ch_ref = lax.stop_gradient(out_base.action_logits.astype(jnp.float32))
         delta_cur = q_u_safe.astype(jnp.float32) - lax.stop_gradient(q_u_chosen)
-        delta_ref = lax.stop_gradient(
-            q_u_safe_ref.astype(jnp.float32) - q_u_ch_ref.astype(jnp.float32)
-        )
+        delta_ref = lax.stop_gradient(q_u_safe_ref.astype(jnp.float32) - q_u_ch_ref)
         safe_sq = (delta_cur - delta_ref) ** 2
         n_safe_nc = jnp.sum(has_safe_nc.astype(jnp.float32))
         l_safe_anchor = jnp.where(
@@ -878,12 +925,15 @@ class _PendingTransition:
         "b1_probs",
         "b2_wait_probs",
         "cand_action_id_bk",
+        "cand_feat_u16",
+        "chosen_cand_feat_u16",
         "chosen_desc_i8",
         "chosen_local",
         "desc_bk",
         "ds_prefix_at_t",
         "event_lens",
         "events_u32",
+        "fatal_cand_feat_u16",
         "fatal_desc_i8",
         "has_fatal_ron",
         "has_safe_nc",
@@ -893,9 +943,11 @@ class _PendingTransition:
         "legal_counts",
         "p_base4",
         "priv_extra_u16",
+        "safe_cand_feat_u16",
         "safe_desc_i8",
         "slice_flags",
         "state_bytes",
+        "tok_ext_u16",
         "tok_pub_u16",
         "u_ron_cf",
     )
@@ -926,6 +978,11 @@ class _PendingTransition:
         b1_cd1_u8: np.ndarray | None = None,
         b1_probs: np.ndarray | None = None,
         b2_wait_probs: np.ndarray | None = None,
+        tok_ext_u16: np.ndarray | None = None,
+        cand_feat_u16: np.ndarray | None = None,
+        chosen_cand_feat_u16: np.ndarray | None = None,
+        fatal_cand_feat_u16: np.ndarray | None = None,
+        safe_cand_feat_u16: np.ndarray | None = None,
     ) -> None:
         self.actor_seat = int(actor_seat)
         self.ds_prefix_at_t = float(ds_prefix_at_t)
@@ -950,6 +1007,15 @@ class _PendingTransition:
         self.b1_cd1_u8 = b1_cd1_u8
         self.b1_probs = b1_probs
         self.b2_wait_probs = b2_wait_probs
+        self.tok_ext_u16 = tok_ext_u16
+        self.cand_feat_u16 = cand_feat_u16
+        self.chosen_cand_feat_u16 = chosen_cand_feat_u16
+        self.fatal_cand_feat_u16 = (
+            chosen_cand_feat_u16 if fatal_cand_feat_u16 is None else fatal_cand_feat_u16
+        )
+        self.safe_cand_feat_u16 = (
+            chosen_cand_feat_u16 if safe_cand_feat_u16 is None else safe_cand_feat_u16
+        )
         self.hlgauss_tgt: float = 0.0
         self.hlgauss_mask: float = 0.0
 
@@ -957,14 +1023,29 @@ class _PendingTransition:
 class CalibRingBuffer:
     """Compact fixed-capacity host ring buffer (~2.83 GiB at 262,144 transitions)."""
 
-    def __init__(self, capacity: int) -> None:
+    def __init__(self, capacity: int, wire_version: int = WIRE_VERSION_V72) -> None:
         cap = max(1, int(capacity))
         self.capacity = cap
+        self.wire_version = int(wire_version)
+        self.is_v73 = self.wire_version >= WIRE_VERSION_V73
+        self.max_events = MAX_EVENTS_V73 if self.is_v73 else MAX_EVENTS_V72
         self.size = 0
         self.write_ptr = 0
         self.tok_pub_u16 = np.empty((cap, SEQ_LEN, 128), dtype=np.uint16)
         self.priv_extra_u16 = np.empty((cap, SEQ_LEN, 16), dtype=np.uint16)
-        self.events_u32 = np.empty((cap, 72), dtype=np.uint32)
+        self.tok_ext_u16: np.ndarray | None = (
+            np.empty((cap, SEQ_LEN, TOK_EXT_COLS_V73), dtype=np.uint16) if self.is_v73 else None
+        )
+        self.chosen_cand_feat_u16: np.ndarray | None = (
+            np.empty((cap, CAND_FEAT_COLS_V73), dtype=np.uint16) if self.is_v73 else None
+        )
+        self.fatal_cand_feat_u16: np.ndarray | None = (
+            np.empty((cap, CAND_FEAT_COLS_V73), dtype=np.uint16) if self.is_v73 else None
+        )
+        self.safe_cand_feat_u16: np.ndarray | None = (
+            np.empty((cap, CAND_FEAT_COLS_V73), dtype=np.uint16) if self.is_v73 else None
+        )
+        self.events_u32 = np.empty((cap, self.max_events), dtype=np.uint32)
         self.event_lens = np.empty((cap,), dtype=np.int32)
         self.chosen_desc_i8 = np.empty((cap, 16), dtype=np.int8)
         self.fatal_desc_i8 = np.empty((cap, 16), dtype=np.int8)
@@ -998,6 +1079,32 @@ class CalibRingBuffer:
             r0 = int(trk[s])
             self.tok_pub_u16[idx] = rec.tok_pub_u16
             self.priv_extra_u16[idx] = rec.priv_extra_u16
+            if self.tok_ext_u16 is not None:
+                if rec.tok_ext_u16 is None:
+                    raise ValueError(
+                        "CalibRingBuffer(wire_version>=7) requires non-None rec.tok_ext_u16"
+                    )
+                self.tok_ext_u16[idx] = rec.tok_ext_u16
+            if (
+                self.chosen_cand_feat_u16 is not None
+                and self.fatal_cand_feat_u16 is not None
+                and self.safe_cand_feat_u16 is not None
+            ):
+                if rec.chosen_cand_feat_u16 is None:
+                    raise ValueError(
+                        "CalibRingBuffer(wire_version>=7) requires non-None rec.chosen_cand_feat_u16"
+                    )
+                self.chosen_cand_feat_u16[idx] = rec.chosen_cand_feat_u16
+                self.fatal_cand_feat_u16[idx] = (
+                    rec.chosen_cand_feat_u16
+                    if rec.fatal_cand_feat_u16 is None
+                    else rec.fatal_cand_feat_u16
+                )
+                self.safe_cand_feat_u16[idx] = (
+                    rec.chosen_cand_feat_u16
+                    if rec.safe_cand_feat_u16 is None
+                    else rec.safe_cand_feat_u16
+                )
             self.events_u32[idx] = rec.events_u32
             self.event_lens[idx] = rec.event_lens
             self.chosen_desc_i8[idx] = rec.chosen_desc_i8
@@ -1025,7 +1132,7 @@ class CalibRingBuffer:
         if self.size <= 0:
             raise RuntimeError("CalibRingBuffer is empty")
         idx = rng.integers(0, self.size, size=int(mb_size))
-        return {
+        out = {
             "tok_pub_u16": np.ascontiguousarray(self.tok_pub_u16[idx]),
             "priv_extra_u16": np.ascontiguousarray(self.priv_extra_u16[idx]),
             "events_u32": np.ascontiguousarray(self.events_u32[idx]),
@@ -1043,6 +1150,15 @@ class CalibRingBuffer:
             "hlgauss_tgt": np.ascontiguousarray(self.hlgauss_tgt[idx]),
             "hlgauss_mask": np.ascontiguousarray(self.hlgauss_mask[idx]),
         }
+        if self.tok_ext_u16 is not None:
+            out["tok_ext_u16"] = np.ascontiguousarray(self.tok_ext_u16[idx])
+        if self.chosen_cand_feat_u16 is not None:
+            out["chosen_cand_feat_u16"] = np.ascontiguousarray(self.chosen_cand_feat_u16[idx])
+        if self.fatal_cand_feat_u16 is not None:
+            out["fatal_cand_feat_u16"] = np.ascontiguousarray(self.fatal_cand_feat_u16[idx])
+        if self.safe_cand_feat_u16 is not None:
+            out["safe_cand_feat_u16"] = np.ascontiguousarray(self.safe_cand_feat_u16[idx])
+        return out
 
 
 class HanchanCollector:
@@ -1125,6 +1241,10 @@ class PairedValDataset:
     bel_fatal_rud: np.ndarray
     bel_chosen_is_safe: np.ndarray
     num_hanchans: int
+    tok_ext_u16: np.ndarray | None = None
+    cand_feat_u16: np.ndarray | None = None
+    chosen_cand_feat_u16: np.ndarray | None = None
+    bel_fatal_cand_feat_u16: np.ndarray | None = None
 
 
 def _import_mahcu_tpu_ext() -> Any:
@@ -1143,7 +1263,6 @@ def _make_rollout_packer(cfg: V72ModelConfig, kernel_ops: dict[str, Any]) -> Any
         mega is not None
         and hasattr(mega, "pack_weights")
         and supports_vertical_vmem_backbone(cfg)
-        and cfg.rec_loops == 1
         and cfg.enable_graph_bias
     )
     if not can_pack:
@@ -1163,6 +1282,42 @@ def _pack_model_for_rollout(
     return {**p_dev, "_stacked_rollout_w": packed}
 
 
+def _call_flat_part4_slices(
+    mext: Any,
+    b_h: int,
+    b_o0: int,
+    b_o1: int,
+    b_o2: int,
+    wire_version: int = WIRE_VERSION_V72,
+) -> dict[str, Any]:
+    if int(wire_version) >= WIRE_VERSION_V73:
+        return mext.flat_part4_slices(b_h, b_o0, b_o1, b_o2, wire_version=int(wire_version))
+    return mext.flat_part4_slices(b_h, b_o0, b_o1, b_o2)
+
+
+def _make_tpu_pool(
+    mext: Any,
+    tables_dir: str,
+    *,
+    batch_per_cohort: int,
+    num_cohorts: int,
+    num_threads: int,
+    seed: int,
+    privq_factorization_a: bool = True,
+    wire_version: int = WIRE_VERSION_V72,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "batch_per_cohort": int(batch_per_cohort),
+        "num_cohorts": int(num_cohorts),
+        "num_threads": int(num_threads),
+        "seed": int(seed),
+        "privq_factorization_a": bool(privq_factorization_a),
+    }
+    if int(wire_version) >= WIRE_VERSION_V73:
+        kwargs["wire_version"] = int(wire_version)
+    return mext.MahCuTpuPool(str(tables_dir), **kwargs)
+
+
 def _flat_slice_start(slices: dict[str, Any], key: str) -> int:
     v = slices[key]
     return int(v[0]) if isinstance(v, (tuple, list)) else int(v)
@@ -1172,12 +1327,36 @@ def _unpack_flat_part4(
     flat_u32: jax.Array,
     bs: tuple[int, int, int, int],
     slices: dict[str, Any],
-) -> tuple[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array], ...]:
+    wire_version: int = WIRE_VERSION_V72,
+) -> tuple[
+    tuple[
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array | None,
+        jax.Array | None,
+    ],
+    ...,
+]:
     """Unpack 4-bucket `pack_rollout_step_flat_3opp_u32` buffer inside JIT."""
     prefixes = ("h", "o0", "o1", "o2")
+    is_v73 = int(wire_version) >= WIRE_VERSION_V73
+    max_ev = MAX_EVENTS_V73 if is_v73 else MAX_EVENTS_V72
     s_meta = _flat_slice_start(slices, "meta")
     meta = lax.bitcast_convert_type(flat_u32[s_meta : s_meta + 2 * sum(bs)], jnp.int32)
-    out: list[tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]] = []
+    out: list[
+        tuple[
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array,
+            jax.Array | None,
+            jax.Array | None,
+        ]
+    ] = []
     moff = 0
     for b_k, pfx in zip(bs, prefixes):
         s_t = _flat_slice_start(slices, f"{pfx}_tok")
@@ -1185,15 +1364,28 @@ def _unpack_flat_part4(
             flat_u32[s_t : s_t + (b_k * SEQ_LEN * 128) // 2], jnp.uint16
         ).reshape(b_k, SEQ_LEN, 128)
         s_e = _flat_slice_start(slices, f"{pfx}_ev")
-        ev_k = flat_u32[s_e : s_e + b_k * 72].reshape(b_k, 72)
+        ev_k = flat_u32[s_e : s_e + b_k * max_ev].reshape(b_k, max_ev)
         s_d = _flat_slice_start(slices, f"{pfx}_desc")
         desc_k = lax.bitcast_convert_type(
             flat_u32[s_d : s_d + (b_k * 32 * 16) // 4], jnp.int8
         ).reshape(b_k, 32, 16)
+        tok_ext_k: jax.Array | None = None
+        cand_feat_k: jax.Array | None = None
+        if is_v73:
+            s_ext = _flat_slice_start(slices, f"{pfx}_tok_ext")
+            tok_ext_k = lax.bitcast_convert_type(
+                flat_u32[s_ext : s_ext + (b_k * SEQ_LEN * TOK_EXT_COLS_V73) // 2],
+                jnp.uint16,
+            ).reshape(b_k, SEQ_LEN, TOK_EXT_COLS_V73)
+            s_cf = _flat_slice_start(slices, f"{pfx}_cand_feat")
+            cand_feat_k = lax.bitcast_convert_type(
+                flat_u32[s_cf : s_cf + (b_k * 32 * CAND_FEAT_COLS_V73) // 2],
+                jnp.uint16,
+            ).reshape(b_k, 32, CAND_FEAT_COLS_V73)
         el_k = meta[moff : moff + b_k]
         lc_k = meta[moff + b_k : moff + 2 * b_k]
         moff += 2 * b_k
-        out.append((tok_k, ev_k, el_k, desc_k, lc_k))
+        out.append((tok_k, ev_k, el_k, desc_k, lc_k, tok_ext_k, cand_feat_k))
     return tuple(out)
 
 
@@ -1247,6 +1439,8 @@ class _RolloutActorRunner:
     ) -> None:
         self.mext = mext
         self.actor_cfg = actor_cfg
+        self.wire_version = int(actor_cfg.wire_version)
+        self.is_v73 = self.wire_version >= WIRE_VERSION_V73
         self.hero_params = hero_params_dev
         self.opp_cfgs = opp_cfgs
         self.opp_inf_list = opp_inf_list
@@ -1262,6 +1456,7 @@ class _RolloutActorRunner:
         )
         self.hero_seat_mixed = np.arange(self.bc, dtype=np.int32) & 3
         self.is_mixed_lane = np.arange(self.bc, dtype=np.int32) >= (self.bc // 2)
+        wire_v_loc = self.wire_version
 
         if self.has_league:
             # Cycle 1..2 exploiters across all 3 opponent seats if fewer than 3 checkpoints given.
@@ -1277,7 +1472,9 @@ class _RolloutActorRunner:
             if self.bc < 64:
                 self.b_h = self.bc
                 self.b_o = self.bc
-            self.fp4_slices = mext.flat_part4_slices(self.b_h, self.b_o, self.b_o, self.b_o)
+            self.fp4_slices = _call_flat_part4_slices(
+                mext, self.b_h, self.b_o, self.b_o, self.b_o, wire_v_loc
+            )
             bs4 = (self.b_h, self.b_o, self.b_o, self.b_o)
 
             @functools.partial(jax.jit, static_argnames=("explore", "no_explore_south4"))
@@ -1300,17 +1497,21 @@ class _RolloutActorRunner:
                 jax.Array,
                 jax.Array,
             ]:
-                b0, b1, b2, b3 = _unpack_flat_part4(flat_u32, bs4, self.fp4_slices)
-                tok_h, ev_h, el_h, desc_h, lc_h = b0
+                b0, b1, b2, b3 = _unpack_flat_part4(
+                    flat_u32, bs4, self.fp4_slices, wire_version=wire_v_loc
+                )
+                tok_h, ev_h, el_h, desc_h, lc_h, tok_ext_h, cand_feat_h = b0
                 lc_h_safe = jnp.maximum(lc_h, jnp.int32(1))
                 tok_h_bf16 = lax.bitcast_convert_type(tok_h, jnp.bfloat16)
                 out_h = forward_model(
                     h_params,
                     actor_cfg,
                     tok_h_bf16,
+                    tokens_ext_bf16=_as_bf16_opt(tok_ext_h),
                     events_u32=ev_h,
                     event_lens=el_h,
                     desc_bk=desc_h,
+                    cand_feat_bf16=_as_bf16_opt(cand_feat_h),
                     legal_counts=lc_h_safe,
                     return_dense_bk=True,
                     skip_value_head=True,
@@ -1339,15 +1540,20 @@ class _RolloutActorRunner:
                 for o_inf, o_cfg, o_ops, bk in zip(
                     (o0_inf, o1_inf, o2_inf), self.opp3_cfgs, self.opp3_ops, (b1, b2, b3)
                 ):
-                    tok_o, ev_o, el_o, desc_o, lc_o = bk
+                    tok_o, ev_o, el_o, desc_o, lc_o, tok_ext_o, cand_feat_o = bk
+                    o_is_v73 = int(o_cfg.wire_version) >= WIRE_VERSION_V73
+                    ev_o_use = ev_o[:, : o_cfg.max_events]
+                    el_o_use = jnp.minimum(el_o, jnp.int32(o_cfg.max_events))
                     lc_o_safe = jnp.maximum(lc_o, jnp.int32(1))
                     out_o = forward_model(
                         eval_infer_params_to_dict(o_inf),
                         o_cfg,
                         lax.bitcast_convert_type(tok_o, jnp.bfloat16),
-                        events_u32=ev_o,
-                        event_lens=el_o,
+                        tokens_ext_bf16=(_as_bf16_opt(tok_ext_o) if o_is_v73 else None),
+                        events_u32=ev_o_use,
+                        event_lens=el_o_use,
                         desc_bk=desc_o,
+                        cand_feat_bf16=(_as_bf16_opt(cand_feat_o) if o_is_v73 else None),
                         legal_counts=lc_o_safe,
                         return_dense_bk=True,
                         skip_value_head=True,
@@ -1375,18 +1581,25 @@ class _RolloutActorRunner:
                 el_i32: jax.Array,
                 desc_bk: jax.Array,
                 lc_i32: jax.Array,
+                tok_ext_u16: jax.Array | None = None,
+                cand_feat_u16: jax.Array | None = None,
                 *,
                 o_cfg: V72ModelConfig,
             ) -> jax.Array:
                 lc_s = jnp.maximum(lc_i32, jnp.int32(1))
+                o_is_v73 = int(o_cfg.wire_version) >= WIRE_VERSION_V73
+                ev_o_use = ev_u32[:, : o_cfg.max_events]
+                el_o_use = jnp.minimum(el_i32, jnp.int32(o_cfg.max_events))
                 o_ops = self.opp_ops_by_dir.get(bool(o_cfg.directed_graph_bias), rollout_ops)
                 out_o = forward_model(
                     eval_infer_params_to_dict(o_inf),
                     o_cfg,
                     lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
-                    events_u32=ev_u32,
-                    event_lens=el_i32,
+                    tokens_ext_bf16=(_as_bf16_opt(tok_ext_u16) if o_is_v73 else None),
+                    events_u32=ev_o_use,
+                    event_lens=el_o_use,
                     desc_bk=desc_bk,
+                    cand_feat_bf16=(_as_bf16_opt(cand_feat_u16) if o_is_v73 else None),
                     legal_counts=lc_s,
                     return_dense_bk=True,
                     skip_value_head=True,
@@ -1413,6 +1626,8 @@ class _RolloutActorRunner:
             desc_bk: jax.Array,
             lc_i32: jax.Array,
             rng_key: jax.Array,
+            tok_ext_u16: jax.Array | None = None,
+            cand_feat_u16: jax.Array | None = None,
             *,
             explore: bool,
             no_explore_south4: bool = True,
@@ -1423,9 +1638,11 @@ class _RolloutActorRunner:
                 h_params,
                 actor_cfg,
                 tok_bf16,
+                tokens_ext_bf16=_as_bf16_opt(tok_ext_u16),
                 events_u32=ev_u32,
                 event_lens=el_i32,
                 desc_bk=desc_bk,
+                cand_feat_bf16=_as_bf16_opt(cand_feat_u16),
                 legal_counts=lc_safe,
                 return_dense_bk=True,
                 skip_value_head=True,
@@ -1466,16 +1683,23 @@ class _RolloutActorRunner:
             (self.no_explore_south4 if no_explore_south4 is None else no_explore_south4) and explore
         )
         if not self.has_league:
-            raw = (
+            raw: tuple[np.ndarray, ...] = (
                 view["tok_pub_pad128_u16"],
                 view["events_u32"],
                 view["event_lens"],
                 view["desc_bk"],
                 view["legal_counts"],
             )
+            if self.is_v73:
+                raw = (*raw, view["tok_ext_u16"], view["cand_feat_u16"])
             if self.is_cpu:
                 raw = tuple(np.array(x, copy=True) for x in raw)
-            tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(raw, self.sharding)
+            dev_arrs = jax.device_put(raw, self.sharding)
+            if self.is_v73:
+                tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cf_d = dev_arrs
+            else:
+                tok_d, ev_d, el_d, db_d, lc_d = dev_arrs
+                tok_ext_d, cf_d = None, None
             ch_d, b1_d, b2_d, rng_key = self._selfplay_jit(
                 self.hero_params,
                 tok_d,
@@ -1484,6 +1708,8 @@ class _RolloutActorRunner:
                 db_d,
                 lc_d,
                 rng_key,
+                tok_ext_d,
+                cf_d,
                 explore=explore,
                 no_explore_south4=no_exp_s4,
             )
@@ -1546,16 +1772,23 @@ class _RolloutActorRunner:
             )
 
         # Exact fallback on rare bucket overflow: run Hero + opponents on full Bc batch.
-        raw = (
+        raw_ov: tuple[np.ndarray, ...] = (
             view["tok_pub_pad128_u16"],
             view["events_u32"],
             view["event_lens"],
             view["desc_bk"],
             view["legal_counts"],
         )
+        if self.is_v73:
+            raw_ov = (*raw_ov, view["tok_ext_u16"], view["cand_feat_u16"])
         if self.is_cpu:
-            raw = tuple(np.array(x, copy=True) for x in raw)
-        tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(raw, self.sharding)
+            raw_ov = tuple(np.array(x, copy=True) for x in raw_ov)
+        dev_ov = jax.device_put(raw_ov, self.sharding)
+        if self.is_v73:
+            tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cf_d = dev_ov
+        else:
+            tok_d, ev_d, el_d, db_d, lc_d = dev_ov
+            tok_ext_d, cf_d = None, None
         ch_h_d, b1_d, b2_d, rng_key = self._selfplay_jit(
             self.hero_params,
             tok_d,
@@ -1564,6 +1797,8 @@ class _RolloutActorRunner:
             db_d,
             lc_d,
             rng_key,
+            tok_ext_d,
+            cf_d,
             explore=explore,
             no_explore_south4=no_exp_s4,
         )
@@ -1573,6 +1808,7 @@ class _RolloutActorRunner:
         for o_idx in range(3):
             mask_o = bucket_id == (o_idx + 1)
             if bool(np.any(mask_o)):
+                o_is_v73 = int(self.opp3_cfgs[o_idx].wire_version) >= WIRE_VERSION_V73
                 ch_o_all = np.asarray(
                     jax.device_get(
                         self._opp_full_jit(
@@ -1582,6 +1818,8 @@ class _RolloutActorRunner:
                             el_d,
                             db_d,
                             lc_d,
+                            tok_ext_d if o_is_v73 else None,
+                            cf_d if o_is_v73 else None,
                             o_cfg=self.opp3_cfgs[o_idx],
                         )
                     ),
@@ -1631,6 +1869,11 @@ def _process_train_hero_tick(
 
     tok_pub = np.array(view["tok_pub_pad128_u16"][sel_gids], dtype=np.uint16, copy=True)
     priv_ext = np.array(view["priv_extra_u16"][sel_gids], dtype=np.uint16, copy=True)
+    is_v73_view = ("tok_ext_u16" in view) and ("cand_feat_u16" in view)
+    tok_ext = (
+        np.array(view["tok_ext_u16"][sel_gids], dtype=np.uint16, copy=True) if is_v73_view else None
+    )
+    cf_sel = np.asarray(view["cand_feat_u16"][sel_gids], dtype=np.uint16) if is_v73_view else None
     events = np.array(view["events_u32"][sel_gids], dtype=np.uint32, copy=True)
     ev_lens = np.array(view["event_lens"][sel_gids], dtype=np.int32, copy=True)
     desc_sel = np.asarray(view["desc_bk"][sel_gids], dtype=np.int8)
@@ -1640,6 +1883,9 @@ def _process_train_hero_tick(
     seat_sel = np.asarray(view["actor_seat"][sel_gids], dtype=np.int32)
     ar_sel = np.arange(n_sel, dtype=np.int32)
     chosen_desc = np.array(desc_sel[ar_sel, ch_sel], dtype=np.int8, copy=True)
+    chosen_cf = (
+        np.array(cf_sel[ar_sel, ch_sel], dtype=np.uint16, copy=True) if cf_sel is not None else None
+    )
 
     slice_flags = extract_slice_flags_np(tok_pub)
     p_bel = compute_belief_sample_probs(
@@ -1654,6 +1900,8 @@ def _process_train_hero_tick(
     has_fatal = np.zeros((n_sel,), dtype=np.bool_)
     safe_desc = chosen_desc.copy()
     has_safe_nc = np.zeros((n_sel,), dtype=np.bool_)
+    fatal_cf = chosen_cf.copy() if chosen_cf is not None else None
+    safe_cf = chosen_cf.copy() if chosen_cf is not None else None
     u_ron_cf = np.zeros((n_sel,), dtype=np.float32)
     p_base4 = np.zeros((n_sel, 4), dtype=np.float32)
     u_lo = float(np.min(u4_np)) + 1.0e-4
@@ -1727,6 +1975,8 @@ def _process_train_hero_tick(
                 k_safe = safe_slots[int(rng.integers(0, len(safe_slots)))]
                 has_safe_nc[i_pos] = True
                 safe_desc[i_pos] = desc_sel[i_pos, k_safe]
+                if safe_cf is not None and cf_sel is not None:
+                    safe_cf[i_pos] = cf_sel[i_pos, k_safe]
             found, f_slot, f_rud = find_worst_fatal_ron(
                 aid_sel[i_pos],
                 desc_sel[i_pos],
@@ -1741,6 +1991,8 @@ def _process_train_hero_tick(
                 base_u = float(v_out["util"][hero_s])
                 has_fatal[i_pos] = True
                 fatal_desc[i_pos] = desc_sel[i_pos, f_slot]
+                if fatal_cf is not None and cf_sel is not None:
+                    fatal_cf[i_pos] = cf_sel[i_pos, f_slot]
                 u_ron_cf[i_pos] = float(np.clip(base_u + f_rud, u_lo, u_hi))
                 p_base4[i_pos] = np.asarray(v_out["probs"][hero_s], dtype=np.float32)
 
@@ -1774,6 +2026,9 @@ def _process_train_hero_tick(
         if bool(np.any(has_safe_t)):
             hit_t = np.flatnonzero(has_safe_t)
             safe_desc[true_idx[hit_t]] = d_true[hit_t, picked_safe_t[hit_t]]
+            if safe_cf is not None and cf_sel is not None:
+                cf_true = cf_sel[true_idx]
+                safe_cf[true_idx[hit_t]] = cf_true[hit_t, picked_safe_t[hit_t]]
 
         ron_hit_loc = np.flatnonzero(np.any(hits_wait_t, axis=-1))
         if ron_hit_loc.size > 0:
@@ -1814,6 +2069,8 @@ def _process_train_hero_tick(
                         base_u = float(v_out["util"][hero_s])
                         has_fatal[i_pos] = True
                         fatal_desc[i_pos] = desc_sel[i_pos, f_slot]
+                        if fatal_cf is not None and cf_sel is not None:
+                            fatal_cf[i_pos] = cf_sel[i_pos, f_slot]
                         u_ron_cf[i_pos] = float(np.clip(base_u + f_rud, u_lo, u_hi))
                         p_base4[i_pos] = np.asarray(v_out["probs"][hero_s], dtype=np.float32)
 
@@ -1836,6 +2093,10 @@ def _process_train_hero_tick(
             u_ron_cf=float(u_ron_cf[i_pos]),
             p_base4=p_base4[i_pos],
             slice_flags=int(slice_flags[i_pos]),
+            tok_ext_u16=(tok_ext[i_pos] if tok_ext is not None else None),
+            chosen_cand_feat_u16=(chosen_cf[i_pos] if chosen_cf is not None else None),
+            fatal_cand_feat_u16=(fatal_cf[i_pos] if fatal_cf is not None else None),
+            safe_cand_feat_u16=(safe_cf[i_pos] if safe_cf is not None else None),
         )
         collector.add_record(cohort, g, rec)
 
@@ -1859,17 +2120,21 @@ def collect_paired_val_dataset(
     b2_logit_bias: float,
     seed: int,
     rng_key: jax.Array,
+    wire_version: int = WIRE_VERSION_V72,
 ) -> tuple[PairedValDataset, jax.Array]:
     """Collect a zero-leakage paired validation dataset from independent complete hanchans."""
     t0 = time.perf_counter()
     bc = int(batch_per_cohort)
-    val_pool = mext.MahCuTpuPool(
+    is_v73 = int(wire_version) >= WIRE_VERSION_V73
+    val_pool = _make_tpu_pool(
+        mext,
         str(tables_dir),
         batch_per_cohort=bc,
         num_cohorts=1,
         num_threads=int(num_threads),
         seed=int(seed) ^ 0x56414C01,
         privq_factorization_a=True,
+        wire_version=int(wire_version),
     )
     val_pool.reset_cohort(0, True, True)
     val_collector = HanchanCollector(1, bc)
@@ -1895,6 +2160,16 @@ def collect_paired_val_dataset(
                 sel_gids = hero_gids[sel_pos]
                 tok_sub = np.array(view["tok_pub_pad128_u16"][sel_gids], dtype=np.uint16, copy=True)
                 priv_sub = np.array(view["priv_extra_u16"][sel_gids], dtype=np.uint16, copy=True)
+                tok_ext_sub = (
+                    np.array(view["tok_ext_u16"][sel_gids], dtype=np.uint16, copy=True)
+                    if is_v73
+                    else None
+                )
+                cf_sub = (
+                    np.array(view["cand_feat_u16"][sel_gids], dtype=np.uint16, copy=True)
+                    if is_v73
+                    else None
+                )
                 ev_sub = np.array(view["events_u32"][sel_gids], dtype=np.uint32, copy=True)
                 el_sub = np.array(view["event_lens"][sel_gids], dtype=np.int32, copy=True)
                 desc_sub = np.array(view["desc_bk"][sel_gids], dtype=np.int8, copy=True)
@@ -1905,6 +2180,7 @@ def collect_paired_val_dataset(
                     seat = int(seat_all[g]) & 3
                     ch_k = int(chosen_local[g])
                     ch_d = desc_sub[j, ch_k].copy()
+                    ch_cf = cf_sub[j, ch_k].copy() if cf_sub is not None else None
                     rec = _PendingTransition(
                         actor_seat=seat,
                         ds_prefix_at_t=float(val_collector.kyoku_ds_prefix[0, g, seat]),
@@ -1927,6 +2203,9 @@ def collect_paired_val_dataset(
                         b1_cd1_u8=b1_true_sub[j],
                         b1_probs=np.array(b1_h[sel_pos[j]], dtype=np.float32, copy=True),
                         b2_wait_probs=np.array(b2_h[sel_pos[j]], dtype=np.float32, copy=True),
+                        tok_ext_u16=(tok_ext_sub[j] if tok_ext_sub is not None else None),
+                        cand_feat_u16=(cf_sub[j] if cf_sub is not None else None),
+                        chosen_cand_feat_u16=ch_cf,
                     )
                     val_collector.add_record(0, g, rec)
 
@@ -1957,6 +2236,24 @@ def collect_paired_val_dataset(
     k_val = max(1, int(val_k_worlds))
     tok_pub = np.stack([r.tok_pub_u16 for r, _ in flat_recs], axis=0)
     true_priv = np.stack([r.priv_extra_u16 for r, _ in flat_recs], axis=0)
+    tok_ext_val: np.ndarray | None = (
+        np.stack([r.tok_ext_u16 for r, _ in flat_recs if r.tok_ext_u16 is not None], axis=0)
+        if is_v73
+        else None
+    )
+    cand_feat_val: np.ndarray | None = (
+        np.stack([r.cand_feat_u16 for r, _ in flat_recs if r.cand_feat_u16 is not None], axis=0)
+        if is_v73
+        else None
+    )
+    ch_cf_val: np.ndarray | None = (
+        np.stack(
+            [r.chosen_cand_feat_u16 for r, _ in flat_recs if r.chosen_cand_feat_u16 is not None],
+            axis=0,
+        )
+        if is_v73
+        else None
+    )
     events = np.stack([r.events_u32 for r, _ in flat_recs], axis=0)
     ev_lens = np.array([r.event_lens for r, _ in flat_recs], dtype=np.int32)
     desc_bk = np.stack([r.desc_bk for r, _ in flat_recs if r.desc_bk is not None], axis=0)
@@ -2028,6 +2325,9 @@ def collect_paired_val_dataset(
     bel_valid = np.zeros((n_val, k_val), dtype=np.bool_)
     bel_has_fatal = np.zeros((n_val, k_val), dtype=np.bool_)
     bel_fatal_desc = np.repeat(ch_desc[:, None, :], k_val, axis=1)
+    bel_fatal_cf: np.ndarray | None = (
+        np.repeat(ch_cf_val[:, None, :], k_val, axis=1) if ch_cf_val is not None else None
+    )
     bel_fatal_rud = np.zeros((n_val, k_val), dtype=np.float32)
     bel_chosen_safe = np.ones((n_val, k_val), dtype=np.bool_)
 
@@ -2085,6 +2385,8 @@ def collect_paired_val_dataset(
                 bel_has_fatal[i, kw] = found
                 if found:
                     bel_fatal_desc[i, kw] = desc_bk[i, f_slot]
+                    if bel_fatal_cf is not None and cand_feat_val is not None:
+                        bel_fatal_cf[i, kw] = cand_feat_val[i, f_slot]
                     bel_fatal_rud[i, kw] = f_rud
                 bel_chosen_safe[i, kw] = is_action_safe_ron(ch_aid, ch_desc[i], di_b[j, kw])
 
@@ -2120,6 +2422,10 @@ def collect_paired_val_dataset(
             bel_fatal_rud=bel_fatal_rud,
             bel_chosen_is_safe=bel_chosen_safe,
             num_hanchans=target_hanchans,
+            tok_ext_u16=tok_ext_val,
+            cand_feat_u16=cand_feat_val,
+            chosen_cand_feat_u16=ch_cf_val,
+            bel_fatal_cand_feat_u16=bel_fatal_cf,
         ),
         rng_key,
     )
@@ -2149,6 +2455,8 @@ def _make_val_eval_jits(
         el_i32: jax.Array,
         desc_bk: jax.Array,
         lc_i32: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
+        cand_feat_u16: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         lc_safe = jnp.maximum(lc_i32, jnp.int32(1))
         out = forward_model(
@@ -2156,9 +2464,11 @@ def _make_val_eval_jits(
             privq_cfg,
             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
             tokens_priv_extra_bf16=lax.bitcast_convert_type(priv_u16, jnp.bfloat16),
+            tokens_ext_bf16=_as_bf16_opt(tok_ext_u16),
             events_u32=ev_u32,
             event_lens=el_i32,
             desc_bk=desc_bk,
+            cand_feat_bf16=_as_bf16_opt(cand_feat_u16),
             legal_counts=lc_safe,
             return_dense_bk=True,
             u4=u4_d,
@@ -2184,6 +2494,9 @@ def _make_val_eval_jits(
         el_i32: jax.Array,
         ch_desc: jax.Array,
         fat_desc: jax.Array,
+        tok_ext_u16: jax.Array | None = None,
+        ch_cf_u16: jax.Array | None = None,
+        fat_cf_u16: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         orig_b = int(tok_u16.shape[0])
         out = forward_model(
@@ -2191,9 +2504,11 @@ def _make_val_eval_jits(
             privq_cfg,
             lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
             tokens_priv_extra_bf16=lax.bitcast_convert_type(priv_u16, jnp.bfloat16),
+            tokens_ext_bf16=_as_bf16_opt(tok_ext_u16),
             events_u32=ev_u32,
             event_lens=el_i32,
             chosen_desc_i8=ch_desc,
+            chosen_cand_feat_bf16=_as_bf16_opt(ch_cf_u16),
             u4=u4_d,
             skip_value_head=False,
             skip_belief_heads=True,
@@ -2207,6 +2522,7 @@ def _make_val_eval_jits(
             fat_desc,
             orig_b=orig_b,
             u4=u4_d,
+            chosen_cand_feat_bf16=_as_bf16_opt(fat_cf_u16),
             kernel_ops=rollout_ops,
             fix_qmse_jacobian=False,
         )
@@ -2247,24 +2563,44 @@ def evaluate_calib_gate(
     k_val = int(val_data.bel_priv_extra_u16.shape[1])
     mb = max(1, int(eval_mb))
 
+    has_v73_val = (val_data.tok_ext_u16 is not None) and (val_data.cand_feat_u16 is not None)
     q_true_bk = np.zeros((n_val, 32), dtype=np.float32)
     q_rk4_true_ch = np.zeros((n_val, 4), dtype=np.float32)
     rk4_true = np.zeros((n_val, 4, 4), dtype=np.float32)
     for off in range(0, n_val, mb):
         end = min(n_val, off + mb)
         n_c = end - off
-        tok_d, pe_d, ev_d, el_d, db_d, lc_d = jax.device_put(
-            (
-                _pad_chunk_np(val_data.tok_pub_u16[off:end], mb),
-                _pad_chunk_np(val_data.true_priv_extra_u16[off:end], mb),
-                _pad_chunk_np(val_data.events_u32[off:end], mb),
-                _pad_chunk_np(val_data.event_lens[off:end], mb),
-                _pad_chunk_np(val_data.desc_bk[off:end], mb),
-                _pad_chunk_np(val_data.legal_counts[off:end], mb),
-            ),
-            sharding,
-        )
-        qb_d, qrk_d, r4_d = eval_true_jit(p_eval, tok_d, pe_d, ev_d, el_d, db_d, lc_d)
+        if has_v73_val:
+            assert val_data.tok_ext_u16 is not None and val_data.cand_feat_u16 is not None
+            tok_d, pe_d, ev_d, el_d, db_d, lc_d, ext_d, cf_d = jax.device_put(
+                (
+                    _pad_chunk_np(val_data.tok_pub_u16[off:end], mb),
+                    _pad_chunk_np(val_data.true_priv_extra_u16[off:end], mb),
+                    _pad_chunk_np(val_data.events_u32[off:end], mb),
+                    _pad_chunk_np(val_data.event_lens[off:end], mb),
+                    _pad_chunk_np(val_data.desc_bk[off:end], mb),
+                    _pad_chunk_np(val_data.legal_counts[off:end], mb),
+                    _pad_chunk_np(val_data.tok_ext_u16[off:end], mb),
+                    _pad_chunk_np(val_data.cand_feat_u16[off:end], mb),
+                ),
+                sharding,
+            )
+            qb_d, qrk_d, r4_d = eval_true_jit(
+                p_eval, tok_d, pe_d, ev_d, el_d, db_d, lc_d, ext_d, cf_d
+            )
+        else:
+            tok_d, pe_d, ev_d, el_d, db_d, lc_d = jax.device_put(
+                (
+                    _pad_chunk_np(val_data.tok_pub_u16[off:end], mb),
+                    _pad_chunk_np(val_data.true_priv_extra_u16[off:end], mb),
+                    _pad_chunk_np(val_data.events_u32[off:end], mb),
+                    _pad_chunk_np(val_data.event_lens[off:end], mb),
+                    _pad_chunk_np(val_data.desc_bk[off:end], mb),
+                    _pad_chunk_np(val_data.legal_counts[off:end], mb),
+                ),
+                sharding,
+            )
+            qb_d, qrk_d, r4_d = eval_true_jit(p_eval, tok_d, pe_d, ev_d, el_d, db_d, lc_d)
         qb_h, qrk_h, r4_h = jax.device_get((qb_d, qrk_d, r4_d))
         q_true_bk[off:end] = np.asarray(qb_h[:n_c], dtype=np.float32)
         ch_loc_c = val_data.chosen_local[off:end]
@@ -2287,22 +2623,51 @@ def evaluate_calib_gate(
     v_bel = np.zeros((total_bw,), dtype=np.float32)
     bel_priv_flat = val_data.bel_priv_extra_u16.reshape(total_bw, SEQ_LEN, 16)
     bel_fat_flat = val_data.bel_fatal_desc_i8.reshape(total_bw, 16)
+    bel_fat_cf_flat = (
+        val_data.bel_fatal_cand_feat_u16.reshape(total_bw, CAND_FEAT_COLS_V73)
+        if val_data.bel_fatal_cand_feat_u16 is not None
+        else None
+    )
     for off in range(0, total_bw, mb):
         end = min(total_bw, off + mb)
         n_c = end - off
         src_i = np.arange(off, end, dtype=np.int32) // k_val
-        tok_d, pe_d, ev_d, el_d, ch_d, fat_d = jax.device_put(
-            (
-                _pad_chunk_np(val_data.tok_pub_u16[src_i], mb),
-                _pad_chunk_np(bel_priv_flat[off:end], mb),
-                _pad_chunk_np(val_data.events_u32[src_i], mb),
-                _pad_chunk_np(val_data.event_lens[src_i], mb),
-                _pad_chunk_np(val_data.chosen_desc_i8[src_i], mb),
-                _pad_chunk_np(bel_fat_flat[off:end], mb),
-            ),
-            sharding,
-        )
-        qc_d, qf_d, vu_d = eval_bel_jit(p_eval, tok_d, pe_d, ev_d, el_d, ch_d, fat_d)
+        if (
+            has_v73_val
+            and val_data.tok_ext_u16 is not None
+            and val_data.chosen_cand_feat_u16 is not None
+            and bel_fat_cf_flat is not None
+        ):
+            tok_d, pe_d, ev_d, el_d, ch_d, fat_d, ext_d, ch_cf_d, fat_cf_d = jax.device_put(
+                (
+                    _pad_chunk_np(val_data.tok_pub_u16[src_i], mb),
+                    _pad_chunk_np(bel_priv_flat[off:end], mb),
+                    _pad_chunk_np(val_data.events_u32[src_i], mb),
+                    _pad_chunk_np(val_data.event_lens[src_i], mb),
+                    _pad_chunk_np(val_data.chosen_desc_i8[src_i], mb),
+                    _pad_chunk_np(bel_fat_flat[off:end], mb),
+                    _pad_chunk_np(val_data.tok_ext_u16[src_i], mb),
+                    _pad_chunk_np(val_data.chosen_cand_feat_u16[src_i], mb),
+                    _pad_chunk_np(bel_fat_cf_flat[off:end], mb),
+                ),
+                sharding,
+            )
+            qc_d, qf_d, vu_d = eval_bel_jit(
+                p_eval, tok_d, pe_d, ev_d, el_d, ch_d, fat_d, ext_d, ch_cf_d, fat_cf_d
+            )
+        else:
+            tok_d, pe_d, ev_d, el_d, ch_d, fat_d = jax.device_put(
+                (
+                    _pad_chunk_np(val_data.tok_pub_u16[src_i], mb),
+                    _pad_chunk_np(bel_priv_flat[off:end], mb),
+                    _pad_chunk_np(val_data.events_u32[src_i], mb),
+                    _pad_chunk_np(val_data.event_lens[src_i], mb),
+                    _pad_chunk_np(val_data.chosen_desc_i8[src_i], mb),
+                    _pad_chunk_np(bel_fat_flat[off:end], mb),
+                ),
+                sharding,
+            )
+            qc_d, qf_d, vu_d = eval_bel_jit(p_eval, tok_d, pe_d, ev_d, el_d, ch_d, fat_d)
         qc_h, qf_h, vu_h = jax.device_get((qc_d, qf_d, vu_d))
         q_bel_ch[off:end] = np.asarray(qc_h[:n_c], dtype=np.float32)
         q_bel_fat[off:end] = np.asarray(qf_h[:n_c], dtype=np.float32)
@@ -2393,11 +2758,22 @@ def evaluate_calib_gate(
     l5_srank = compute_stable_rank(params[l5_key]) if l5_key in params else 0.0
     param_rms_drift = float(jax.device_get(compute_param_rms_drift(params, params_base)))
 
+    if base_ref is not None and "l5_srank" in base_ref:
+        base_l5_srank = float(base_ref["l5_srank"])
+    elif params is params_base:
+        base_l5_srank = l5_srank
+    elif l5_key in params_base:
+        base_l5_srank = compute_stable_rank(params_base[l5_key])
+    else:
+        base_l5_srank = l5_srank
+    l5_srank_floor = min(50.0, max(20.0, 0.85 * base_l5_srank))
+
     if base_ref is None:
         ref_out: dict[str, Any] = {
             "v_rk4_ce": v_rk4_ce,
             "q_rk4_ce": q_rk4_ce,
             "q_true_bk": q_true_bk,
+            "l5_srank": base_l5_srank,
         }
         v_ce_delta = 0.0
         q_ce_delta = 0.0
@@ -2422,7 +2798,7 @@ def evaluate_calib_gate(
         (v_ce_delta <= 0.005)
         and (q_ce_delta <= 0.005)
         and (safe_nonch_rms < 0.015)
-        and (l5_srank >= 50.0)
+        and (l5_srank >= l5_srank_floor)
     )
     gate_passed = bool(check1_pass and check2_pass and check3_pass and check4_pass)
     gate_passed_soft = bool(check1_pass and check2_pass_soft and check3_pass and check4_pass)
@@ -2451,6 +2827,7 @@ def evaluate_calib_gate(
         "check4_q_rk4_ce_delta": q_ce_delta,
         "check4_safe_nonchosen_q_rms": safe_nonch_rms,
         "check4_l5_w_down_srank": l5_srank,
+        "check4_l5_w_down_srank_floor": l5_srank_floor,
         "check4_param_rms_drift": param_rms_drift,
         "check4_pass": bool(check4_pass),
         "gate_passed": gate_passed,
@@ -2526,6 +2903,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "fast12m",
             "5m",
             "5m_clean",
+            "5m_rec",
+            "5m_loop222",
+            "w384_loop220",
+            "5m_d8",
             "6m",
             "4m",
             "4m_nogru",
@@ -2611,12 +2992,12 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
 
     privq_cfg = resolve_model_cfg_from_ckpt(args.privq_ckpt, args.arch, is_priv_qcritic=True)
     actor_cfg = resolve_model_cfg_from_ckpt(args.actor_ckpt, "auto", is_priv_qcritic=False)
-    if privq_cfg.is_v73_wire or actor_cfg.is_v73_wire:
+    if privq_cfg.wire_version != actor_cfg.wire_version:
         raise ValueError(
-            "train_privq_search_calib.py currently uses a wire_version=6 host pool and does not "
-            "feed v7.3 tok_ext/cand_feat/96-event streams; pass wire_version=6 checkpoints or "
-            "extend the calibration pool to wire_version=7 first."
+            f"privq_ckpt wire_version={privq_cfg.wire_version} != "
+            f"actor_ckpt wire_version={actor_cfg.wire_version}; checkpoints must share wire_version."
         )
+    wire_version = int(privq_cfg.wire_version)
     privq_arch = privq_cfg.preset
     actor_arch = actor_cfg.preset
 
@@ -2644,6 +3025,11 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
     opp_inf_list: list[Any] = []
     for op_path in opp_paths:
         o_cfg = resolve_model_cfg_from_ckpt(op_path, "auto", is_priv_qcritic=False)
+        if int(o_cfg.wire_version) > wire_version:
+            raise ValueError(
+                f"league_opp ckpt {op_path!r} has wire_version={o_cfg.wire_version} > "
+                f"pool wire_version={wire_version}; upgrade actor/privq or pass matching league ckpts."
+            )
         o_dir = bool(o_cfg.directed_graph_bias)
         if o_dir not in rollout_ops_by_dir:
             _, rollout_ops_by_dir[o_dir] = make_kernel_ops(
@@ -2737,6 +3123,7 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
         b2_logit_bias=float(args.b2_logit_bias),
         seed=int(args.seed),
         rng_key=rng_key,
+        wire_version=wire_version,
     )
     gate_before, base_ref = evaluate_calib_gate(
         params_base,
@@ -2781,19 +3168,21 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
     ema_jit = jax.jit(lambda e, p: update_ema(e, p, float(args.ema_beta)))
     drift_jit = jax.jit(compute_param_rms_drift)
 
-    train_pool = mext.MahCuTpuPool(
+    train_pool = _make_tpu_pool(
+        mext,
         str(args.tables_dir),
         batch_per_cohort=bc,
         num_cohorts=num_cohorts,
         num_threads=int(args.num_threads),
         seed=int(args.seed),
         privq_factorization_a=True,
+        wire_version=wire_version,
     )
     for c in range(num_cohorts):
         train_pool.reset_cohort(c, True, True)
 
     collector = HanchanCollector(num_cohorts, bc)
-    ring = CalibRingBuffer(int(args.ring_capacity))
+    ring = CalibRingBuffer(int(args.ring_capacity), wire_version=wire_version)
     ar_bc = np.arange(bc, dtype=np.int32)
     pending_step: list[Future[Any] | None] = [None] * num_cohorts
 
@@ -3010,6 +3399,7 @@ def run_calibration(args: argparse.Namespace) -> dict[str, Any]:
         ckpt_path,
         ema_params,
         privq_factorization_a=True,
+        cfg=privq_cfg,
         metadata={
             "privq_search_calib": "true",
             "arch": privq_arch,

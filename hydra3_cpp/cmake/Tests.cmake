@@ -306,6 +306,14 @@ hydra3_add_gpu_gtest(hydra3_gtest_v72_rl
     COST 20
 )
 
+hydra3_add_gpu_gtest(hydra3_gtest_v74_deferred_ops
+    SOURCES tests/gtest_v74_deferred_ops.cu
+    LIBS hydra3_v72_kernels mahcu_cuda hydra3_v72_gtest_main
+    CXX_WARNINGS
+    LABELS gpu unit v72 v74
+    COST 8
+)
+
 hydra3_add_gpu_gtest(hydra3_gtest_v72_eval
     SOURCES
         tests/gtest_v72_eval.cu

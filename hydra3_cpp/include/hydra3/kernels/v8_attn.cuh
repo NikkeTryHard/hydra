@@ -16,6 +16,7 @@ inline constexpr int kV8HeadDim = 64;
 inline constexpr int kV8KvHeads = 12;
 inline constexpr int kV8QHeads = 24;
 inline constexpr int kV8GraphEdgeTypes = 16;
+inline constexpr int kV8GraphEdgeTypesDirected = 24;
 inline constexpr int kV8SmolgenCompressDim = 16;
 inline constexpr int kV8SmolgenHiddenDim = 192;
 inline constexpr int kV8SmolgenGenSize = 64;
@@ -25,6 +26,7 @@ struct SmolgenBiasConfig {
     int kv_heads = kV8KvHeads;
     int seq_len = kV8SeqLen;
     int gen_size = kV8SmolgenGenSize;
+    int num_edges = kV8GraphEdgeTypes;  // 16 (standard) or 24 (M4a directed S3-equivariant)
 };
 
 // Fuses Tile-Smolgen bias projection with static graph bias b_graph [H_kv, 16]

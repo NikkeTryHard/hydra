@@ -295,22 +295,107 @@ def test_allow_negative_weights_and_simbav2_renorm(tmp_path: Path) -> None:
         norms = np.linalg.norm(pq_t[k], axis=-1)
         np.testing.assert_allclose(norms, np.ones_like(norms), atol=1e-5)
 
-    # Actor checkpoints (no scorer.w_q_rank4) do NOT alter critic.w_sb1 unless explicitly requested.
+    # M4c Actor checkpoints with non-zero ActorVH critic.w_sb1/w_sb2 auto-renorm rows to unit L2.
     act_a = _write_ckpt(
         tmp_path / "act_a.safetensors",
-        {"critic.w_sb1": sb_a},
+        {"critic.w_sb1": sb_a, "critic.w_sb2": sb_a},
         _make_meta(gen=100, ema_kind="latest", is_ema="false"),
     )
     act_b = _write_ckpt(
         tmp_path / "act_b.safetensors",
-        {"critic.w_sb1": sb_b},
+        {"critic.w_sb1": sb_b, "critic.w_sb2": sb_b},
         _make_meta(gen=120, ema_kind="latest", is_ema="false"),
     )
     act_out = tmp_path / "act_soup.safetensors"
     soup_mod.average_v72_checkpoints([act_a, act_b], act_out)
     act_t, act_meta = _load_ckpt(act_out)
-    assert "soup_renorm_simbav2_rows" not in act_meta
-    np.testing.assert_allclose(act_t["critic.w_sb1"], 0.5 * (sb_a + sb_b), atol=1e-6)
+    assert act_meta.get("soup_renorm_simbav2_rows") == "true"
+    for k in ("critic.w_sb1", "critic.w_sb2"):
+        norms = np.linalg.norm(act_t[k], axis=-1)
+        np.testing.assert_allclose(norms, np.ones_like(norms), atol=1e-5)
+
+    # Explicit renorm_simbav2_rows=False skips unit-sphere re-projection.
+    act_raw_out = tmp_path / "act_soup_raw.safetensors"
+    soup_mod.average_v72_checkpoints([act_a, act_b], act_raw_out, renorm_simbav2_rows=False)
+    act_raw_t, act_raw_meta = _load_ckpt(act_raw_out)
+    assert "soup_renorm_simbav2_rows" not in act_raw_meta
+    np.testing.assert_allclose(act_raw_t["critic.w_sb1"], 0.5 * (sb_a + sb_b), atol=1e-6)
+
+    # All-zero critic.w_sb1 (disabled ActorVH) does NOT trigger auto-renorm.
+    zero_sb = np.zeros_like(sb_a)
+    z_a = _write_ckpt(
+        tmp_path / "z_a.safetensors",
+        {"critic.w_sb1": zero_sb},
+        _make_meta(gen=100, ema_kind="latest", is_ema="false"),
+    )
+    z_b = _write_ckpt(
+        tmp_path / "z_b.safetensors",
+        {"critic.w_sb1": zero_sb},
+        _make_meta(gen=120, ema_kind="latest", is_ema="false"),
+    )
+    z_out = tmp_path / "z_soup.safetensors"
+    soup_mod.average_v72_checkpoints([z_a, z_b], z_out)
+    z_t, z_meta = _load_ckpt(z_out)
+    assert "soup_renorm_simbav2_rows" not in z_meta
+    np.testing.assert_array_equal(z_t["critic.w_sb1"], zero_sb)
+
+
+def test_cuda_and_tpu_boolean_metadata_normalization(tmp_path: Path) -> None:
+    """CUDA '1'/'0' and TPU 'true'/'false' bools match across COMPAT_META_KEYS and EMA_META_KEYS."""
+    cuda_meta = _make_meta(
+        gen=100,
+        ema_kind="edm2_0075",
+        is_ema="1",
+        extra={
+            "backend": "cuda",
+            "privq_factorization_a": "1",
+            "wire_features_v2": "1",
+            "enable_event_gru": "1",
+            "enable_s3_equiv": "1",
+            "directed_graph_bias": "1",
+            "enable_boardmix": "0",
+            "enable_cand_direct": "1",
+        },
+    )
+    tpu_meta = _make_meta(
+        gen=120,
+        ema_kind="edm2_0075",
+        is_ema="true",
+        extra={
+            "backend": "tier2",
+            "privq_factorization_a": "true",
+            "wire_features_v2": "true",
+            "enable_event_gru": "true",
+            "enable_s3_equiv": "true",
+            "directed_graph_bias": "true",
+            "enable_boardmix": "false",
+            "enable_cand_direct": "true",
+        },
+    )
+    c_cuda = _write_ckpt(tmp_path / "cuda.safetensors", {"w": np.array([1.0, 3.0])}, cuda_meta)
+    c_tpu = _write_ckpt(tmp_path / "tpu.safetensors", {"w": np.array([3.0, 5.0])}, tpu_meta)
+
+    metas, _ = soup_mod.validate_v72_candidates([c_cuda, c_tpu])
+    assert len(metas) == 2
+
+    out_p = tmp_path / "cross_backend_soup.safetensors"
+    soup_mod.average_v72_checkpoints([c_cuda, c_tpu], out_p)
+    out_t, out_m = _load_ckpt(out_p)
+    np.testing.assert_allclose(out_t["w"], np.array([2.0, 4.0], dtype=np.float32), atol=1e-6)
+    assert out_m["privq_factorization_a"] == "true"
+    assert out_m["enable_boardmix"] == "false"
+    assert out_m["is_ema"] == "true"
+
+    # Genuine bool mismatch on is_ema ('0' vs 'true') MUST still fail when allow_mixed_ema=False.
+    false_meta = dict(cuda_meta)
+    false_meta["is_ema"] = "0"
+    c_false = _write_ckpt(
+        tmp_path / "cuda_non_ema.safetensors",
+        {"w": np.array([3.0, 5.0])},
+        false_meta,
+    )
+    with pytest.raises(ValueError, match="is_ema"):
+        soup_mod.validate_v72_candidates([c_cuda, c_false])
 
 
 def test_greedy_soup_work_dir_cleanup_and_min_gain_default(tmp_path: Path) -> None:
@@ -464,6 +549,8 @@ def test_make_edm2_exact_recovery_and_negative_synthesis(tmp_path: Path) -> None
         + [
             "--target-sigmas",
             "0.03,0.05,0.075,0.10",
+            "--max-w-l2",
+            "0",
             "--out-dir",
             str(out_dir),
             "--json-report",
@@ -503,6 +590,133 @@ def test_make_edm2_exact_recovery_and_negative_synthesis(tmp_path: Path) -> None
         else:
             # Extrapolating 0.03 from (0.05, 0.10) across 4 steps still closely tracks ground truth.
             assert err_w < 2.5e-2 and err_b < 2.5e-2
+
+
+def test_make_edm2_max_w_l2_and_dual_sigma_routing(tmp_path: Path) -> None:
+    """Verify --max-w-l2 trust-region cap/warning and --dual-sigma body/head key coverage."""
+    # 1. --max-w-l2 caps ||w||_2 <= 1.50 while preserving exact sum(w) == 1.0 and emitting warning.
+    src_steps = [float(g) for g in range(320, 2561, 320) for _ in range(2)]
+    src_sigmas = [0.05, 0.075] * 8
+    w_cap, diag_cap = edm2_mod.solve_edm2_posthoc_weights(
+        src_sigmas,
+        [0.04, 0.10],
+        src_steps=src_steps,
+        max_w_l2=1.50,
+    )
+    np.testing.assert_allclose(np.sum(w_cap, axis=0), np.ones(2), atol=1e-9)
+    assert diag_cap["weight_l2_capped"] == [True, False]
+    assert diag_cap["weight_l2_norms"][0] <= 1.50 + 1e-7
+    assert diag_cap["uncapped_weight_l2_norms"][0] > 1.50
+    assert len(diag_cap["warnings"]) == 1
+
+    # 2. Dual-sigma routing explicitly assigns final_norm.gamma & rec.* to w_body, heads to w_head.
+    full_keys = [
+        "stem.w",
+        "event_gru.gru_wx",
+        "layers.0.w_qgkv",
+        "attnres.q.0",
+        "rec.loop_emb.1",
+        "final_norm.gamma",
+        "scorer.w_out",
+        "critic.w_sb1",
+        "belief.w_b1_red5",
+        "reading.w_opp_seat",
+        "cand_target.w",
+    ]
+    body_keys, head_keys = edm2_mod.partition_dual_sigma_keys(full_keys)
+    assert set(body_keys) == {
+        "stem.w",
+        "event_gru.gru_wx",
+        "layers.0.w_qgkv",
+        "attnres.q.0",
+        "rec.loop_emb.1",
+        "final_norm.gamma",
+    }
+    assert set(head_keys) == {
+        "scorer.w_out",
+        "critic.w_sb1",
+        "belief.w_b1_red5",
+        "reading.w_opp_seat",
+        "cand_target.w",
+    }
+    with pytest.raises(ValueError, match="Unclassified"):
+        edm2_mod.partition_dual_sigma_keys([*full_keys, "mystery_module.w"])
+
+    # 3. End-to-end dual-sigma synthesis writes exact body/head blends and renorms critic.w_sb1.
+    snaps: list[Path] = []
+    sb_unit = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32)
+    sb_rot = np.array([[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], dtype=np.float32)
+    for step_idx, gen in enumerate((640, 1280)):
+        for sig_idx, sig in enumerate((0.05, 0.075)):
+            s_str = edm2_mod.edm2_sigma_str(sig)
+            v = float(step_idx * 10 + sig_idx + 1)
+            sb = sb_unit if (step_idx + sig_idx) % 2 == 0 else sb_rot
+            tensors = {
+                "stem.w": np.full((4, 4), v, dtype=np.float32),
+                "event_gru.gru_wx": np.full((4, 4), v, dtype=np.float32),
+                "layers.0.w_qgkv": np.full((4, 4), v, dtype=np.float32),
+                "attnres.q.0": np.full((4,), v, dtype=np.float32),
+                "rec.loop_emb.1": np.full((4,), v, dtype=np.float32),
+                "final_norm.gamma": np.full((4,), v, dtype=np.float32),
+                "scorer.w_out": np.full((4,), v * 2.0, dtype=np.float32),
+                "critic.w_sb1": sb,
+                "belief.w_b1_red5": np.full((6, 4), v * 2.0, dtype=np.float32),
+                "reading.w_opp_seat": np.full((4, 4), v * 2.0, dtype=np.float32),
+                "cand_target.w": np.full((4, 4), v * 2.0, dtype=np.float32),
+            }
+            snaps.append(
+                _write_ckpt(
+                    tmp_path / f"actor.edm2_{s_str}.gen{gen:05d}.safetensors",
+                    tensors,
+                    _make_meta(
+                        gen=gen,
+                        total_decisions=gen * 65536,
+                        ema_kind=f"edm2_{s_str}",
+                        is_ema="true",
+                        extra={"edm2_sigma_rel": f"{sig:g}"},
+                    ),
+                )
+            )
+
+    dual_out = tmp_path / "actor.edm2_dual_10_04.safetensors"
+    rc = edm2_mod.main(
+        [str(p) for p in snaps]
+        + [
+            "--target-sigmas",
+            "0.10",
+            "--out-dir",
+            str(tmp_path),
+            "--out-prefix",
+            "actor.edm2_synth",
+            "--dual-sigma",
+            "0.10,0.04",
+            "--dual-out",
+            str(dual_out),
+            "--max-w-l2",
+            "1.50",
+        ]
+    )
+    assert rc == 0
+    assert (tmp_path / "actor.edm2_synth_010.safetensors").is_file()
+    assert dual_out.is_file()
+
+    d_tensors, d_meta = _load_ckpt(dual_out)
+    assert d_meta["ema_kind"] == "edm2_dual_010_004"
+    assert d_meta["soup_renorm_simbav2_rows"] == "true"
+    w_body = np.asarray(json.loads(d_meta["edm2_body_weights"]), dtype=np.float64)
+    w_head = np.asarray(json.loads(d_meta["edm2_head_weights"]), dtype=np.float64)
+    assert np.linalg.norm(w_body) <= 1.50 + 1e-6
+    assert np.linalg.norm(w_head) <= 1.50 + 1e-6
+    vals = np.array([1.0, 2.0, 11.0, 12.0], dtype=np.float64)
+    exp_body = float(np.dot(w_body, vals))
+    exp_head = float(np.dot(w_head, vals * 2.0))
+    np.testing.assert_allclose(d_tensors["final_norm.gamma"], exp_body, atol=1e-5)
+    np.testing.assert_allclose(d_tensors["rec.loop_emb.1"], exp_body, atol=1e-5)
+    np.testing.assert_allclose(d_tensors["scorer.w_out"], exp_head, atol=1e-5)
+    np.testing.assert_allclose(d_tensors["cand_target.w"], exp_head, atol=1e-5)
+    np.testing.assert_allclose(
+        np.linalg.norm(d_tensors["critic.w_sb1"], axis=-1), np.ones(2), atol=1e-5
+    )
 
 
 def test_tpu_config_edm2_sigmas_vgrp_autodetect_and_train_wiring(tmp_path: Path) -> None:

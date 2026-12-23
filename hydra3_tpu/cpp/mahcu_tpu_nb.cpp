@@ -368,6 +368,19 @@ nb::dict get_cohort_views(MahCuTpuPool& pool, int cohort) {
         d["aivat_step_delta"] = view_nd(bf.aivat_step_delta, {B, 4U, C20});
         d["aivat_kyoku_ch20"] = view_nd(bf.aivat_kyoku_ch20, {B, 4U, C20});
     }
+    if (bf.aivat_delta28.ptr != nullptr) {
+        const std::size_t C28 = static_cast<std::size_t>(hydra3::tpu_host::kAivat28Channels);
+        d["aivat_delta28"] = view_nd(bf.aivat_delta28, {B, 4U, C28});
+        d["aivat_kyoku_ch28"] = view_nd(bf.aivat_kyoku_ch28, {B, 4U, C28});
+    }
+    if (bf.draw_u37_u8.ptr != nullptr) {
+        d["draw_u37_u8"] =
+            view_nd(bf.draw_u37_u8, {B, static_cast<std::size_t>(mahcu::kTileTypesWithRed)});
+        d["draw_obs_tile37"] = view_nd(bf.draw_obs_tile37, {B});
+        d["draw_is_new"] = view_nd(bf.draw_is_new, {B});
+        d["draw_seat"] = view_nd(bf.draw_seat, {B});
+        d["draw_is_rinshan"] = view_nd(bf.draw_is_rinshan, {B});
+    }
     d["actual_tc"] = nb::int_(bf.actual_tc);
     d["overflow_count"] = nb::int_(bf.overflow_count);
     return d;
@@ -1324,6 +1337,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
     m.attr("H3GRP2_HEADER_BYTES") = nb::int_(hydra3::tpu_host::kH3Grp2HeaderBytes);
     m.attr("H3GRP2_PAYLOAD_FLOATS") = nb::int_(hydra3::tpu_host::kH3Grp2PayloadFloats);
     m.attr("H3GRP2_TOTAL_BYTES") = nb::int_(hydra3::tpu_host::kH3Grp2TotalBytes);
+    m.attr("AIVAT_V28_CHANNELS") = nb::int_(hydra3::tpu_host::kAivat28Channels);
 
     m.def(
         "aivat_rl_chan_scale",
@@ -1783,7 +1797,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int imag_deal_m,
                std::uint64_t seed,
                bool include_real,
-               bool only_kyoku_done) {
+               bool only_kyoku_done,
+               const nb::object& antithetic) {
+                const int anti_mode = parse_optional_tri_bool(antithetic, "antithetic");
                 std::unique_ptr<ImagDealBatch> batch;
                 {
                     nb::gil_scoped_release release;
@@ -1793,7 +1809,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         seed,
                         include_real,
                         only_kyoku_done,
-                        false
+                        false,
+                        anti_mode
                     );
                 }
                 return imag_deal_batch_to_dict(*batch);
@@ -1802,7 +1819,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("imag_deal_m") = 4,
             nb::arg("seed") = 1ULL,
             nb::arg("include_real") = false,
-            nb::arg("only_kyoku_done") = true
+            nb::arg("only_kyoku_done") = true,
+            nb::arg("antithetic") = nb::none()
         )
         .def(
             "clear_imag_deals",
@@ -1821,7 +1839,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "materialize_captured_imag_deals",
-            [](MahCuTpuPool& pool, int imag_deal_m, std::uint64_t seed, bool include_real) {
+            [](MahCuTpuPool& pool,
+               int imag_deal_m,
+               std::uint64_t seed,
+               bool include_real,
+               const nb::object& antithetic) {
+                const int anti_mode = parse_optional_tri_bool(antithetic, "antithetic");
                 ImagDealBatch* raw = nullptr;
                 {
                     nb::gil_scoped_release release;
@@ -1829,14 +1852,113 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         imag_deal_m,
                         seed,
                         include_real,
-                        false
+                        false,
+                        anti_mode
                     );
                 }
                 return imag_deal_batch_to_dict(*raw);
             },
             nb::arg("imag_deal_m") = 4,
             nb::arg("seed") = 1ULL,
-            nb::arg("include_real") = true
+            nb::arg("include_real") = true,
+            nb::arg("antithetic") = nb::none()
+        )
+        .def(
+            "set_imag_deal_anti",
+            [](MahCuTpuPool& self, bool on) {
+                self.set_imag_deal_anti(on);
+            },
+            nb::arg("on")
+        )
+        .def(
+            "set_aivat_v28",
+            [](MahCuTpuPool& self, bool on, const std::string& vgrp_path) {
+                nb::gil_scoped_release release;
+                self.set_aivat_v28(on, vgrp_path);
+            },
+            nb::arg("on"),
+            nb::arg("vgrp_path") = ""
+        )
+        .def(
+            "set_aivat_u4",
+            [](MahCuTpuPool& self, const nb::object& u4_obj) {
+                bool parsed_nd = false;
+                nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> arr;
+                try {
+                    arr = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(u4_obj);
+                    parsed_nd = true;
+                } catch (const nb::cast_error&) {
+                    parsed_nd = false;
+                }
+                if (parsed_nd) {
+                    const auto dt = arr.dtype();
+                    const bool is_f32 =
+                        (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Float) &&
+                         dt.bits == 32U);
+                    const bool is_f64 =
+                        (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Float) &&
+                         dt.bits == 64U);
+                    if (!is_f32 && !is_f64) {
+                        throw std::invalid_argument(
+                            "set_aivat_u4: ndarray must have float32 or float64 dtype"
+                        );
+                    }
+                    auto read_f = [&](std::size_t idx) -> float {
+                        return is_f32
+                            ? static_cast<const float*>(arr.data())[idx]
+                            : static_cast<float>(static_cast<const double*>(arr.data())[idx]);
+                    };
+                    if (arr.ndim() == 1U && arr.shape(0) == 4U) {
+                        float u4[4];
+                        for (std::size_t r = 0; r < 4U; ++r) {
+                            u4[r] = read_f(r);
+                        }
+                        self.set_aivat_u4(u4);
+                        return;
+                    }
+                    if (arr.ndim() == 2U && arr.shape(0) == 4U && arr.shape(1) == 4U) {
+                        float u4_4x4[4][4];
+                        for (std::size_t s = 0; s < 4U; ++s) {
+                            for (std::size_t r = 0; r < 4U; ++r) {
+                                u4_4x4[s][r] = read_f(s * 4U + r);
+                            }
+                        }
+                        self.set_aivat_u4_per_seat(u4_4x4);
+                        return;
+                    }
+                    throw std::invalid_argument("set_aivat_u4: expected shape (4,) or (4, 4)");
+                }
+                std::vector<float> flat;
+                for (nb::handle item : u4_obj) {
+                    try {
+                        flat.push_back(nb::cast<float>(item));
+                    } catch (const nb::cast_error&) {
+                        for (nb::handle sub : item) {
+                            flat.push_back(nb::cast<float>(sub));
+                        }
+                    }
+                }
+                if (flat.size() == 4U) {
+                    self.set_aivat_u4(flat.data());
+                } else if (flat.size() == 16U) {
+                    float u4_4x4[4][4];
+                    std::memcpy(u4_4x4, flat.data(), 16U * sizeof(float));
+                    self.set_aivat_u4_per_seat(u4_4x4);
+                } else {
+                    throw std::invalid_argument(
+                        "set_aivat_u4: expected 4 floats or 4x4 sequence of floats"
+                    );
+                }
+            },
+            nb::arg("u4")
+        )
+        .def(
+            "set_emit_draw_cv37",
+            [](MahCuTpuPool& self, bool on) {
+                nb::gil_scoped_release release;
+                self.set_emit_draw_cv37(on);
+            },
+            nb::arg("on")
         )
         .def(
             "views",
@@ -2041,6 +2163,10 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         .def_prop_ro("crn_group", &MahCuTpuPool::crn_group)
         .def_prop_ro("fork_per_seat_draw_queues", &MahCuTpuPool::fork_per_seat_draw_queues)
         .def_prop_ro("enable_aivat_vr2", &MahCuTpuPool::enable_aivat_vr2)
+        .def_prop_ro("imag_deal_anti", &MahCuTpuPool::imag_deal_anti)
+        .def_prop_ro("aivat_v28", &MahCuTpuPool::aivat_v28)
+        .def_prop_ro("aivat_use_vgrp", &MahCuTpuPool::aivat_use_vgrp)
+        .def_prop_ro("emit_draw_cv37", &MahCuTpuPool::emit_draw_cv37)
         .def_prop_ro("wire_version", &MahCuTpuPool::wire_version)
         .def_prop_ro("max_events", &MahCuTpuPool::max_events)
         .def_prop_ro("fork_snap_count", &MahCuTpuPool::fork_snap_count)

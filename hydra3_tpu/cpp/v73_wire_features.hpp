@@ -1721,16 +1721,24 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
                 ? ctx.ryukyoku.match38_119_tenpai_2v2_gain
                 : (ctx.actor_riichi ? ev.riichi_ron_rank_gain : ev.dama_ron_rank_gain);
         } else {
-            const YakuDist16V73 yd = (pre.hero_yd_ctx != nullptr) ? pre.hero_yd_ctx->base_yd
-                                                                  : compute_yaku_dist16_v73(
-                                                                        hand37_scratch,
-                                                                        cur_melds,
-                                                                        ctx.actor_mc,
-                                                                        ctx.actor_concealed,
-                                                                        live_cnt,
-                                                                        ctx.round_wind,
-                                                                        ctx.seat_wind
-                                                                    );
+            YakuDist16V73 yd = (pre.hero_yd_ctx != nullptr) ? pre.hero_yd_ctx->base_yd
+                                                            : compute_yaku_dist16_v73(
+                                                                  hand37_scratch,
+                                                                  cur_melds,
+                                                                  ctx.actor_mc,
+                                                                  ctx.actor_concealed,
+                                                                  live_cnt,
+                                                                  ctx.round_wind,
+                                                                  ctx.seat_wind
+                                                              );
+            clamp_yaku_dist_to_shanten_v73(
+                yd,
+                tables,
+                hand37_scratch,
+                cur_melds,
+                ctx.actor_mc,
+                post_sh
+            );
             const float yr = ctx.actor_concealed ? v73_detail::max_f32(
                                                        menzen_yaku_readiness_v73(yd),
                                                        can_rii_eventually ? 0.5F : 0.0F
@@ -1788,6 +1796,7 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
         out.post_omote_dora = post_dora;
         out.post_aka_cnt = post_aka;
         out.best_disc_face = df;
+        out.best_disc_mask = (df >= 0 && df < kTileTypes) ? (1ULL << static_cast<u32>(df)) : 0ULL;
 
         const int post_sh = static_cast<int>(sh.d_min[df]);
         const int post_uk = static_cast<int>(sh.ukeire_live[df]);
@@ -1903,10 +1912,10 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
                     ? t37
                     : ((is_five_type(df) && hand37_scratch[df] <= 0) ? to_red(df) : df);
                 if (rm_idx >= 0 && rm_idx < kTileTypesWithRed && hand37_scratch[rm_idx] > 0) {
+                    hand37_scratch[rm_idx] = static_cast<i8>(hand37_scratch[rm_idx] - 1);
                     if (pre.hero_yd_ctx != nullptr) {
                         yd = eval_yaku_dist_after_remove(*pre.hero_yd_ctx, df);
                     } else {
-                        hand37_scratch[rm_idx] = static_cast<i8>(hand37_scratch[rm_idx] - 1);
                         yd = compute_yaku_dist16_v73(
                             hand37_scratch,
                             cur_melds,
@@ -1916,8 +1925,16 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
                             ctx.round_wind,
                             ctx.seat_wind
                         );
-                        hand37_scratch[rm_idx] = static_cast<i8>(hand37_scratch[rm_idx] + 1);
                     }
+                    clamp_yaku_dist_to_shanten_v73(
+                        yd,
+                        tables,
+                        hand37_scratch,
+                        cur_melds,
+                        ctx.actor_mc,
+                        post_sh
+                    );
+                    hand37_scratch[rm_idx] = static_cast<i8>(hand37_scratch[rm_idx] + 1);
                 }
             }
             const float yr = ctx.actor_concealed ? v73_detail::max_f32(
@@ -2145,6 +2162,8 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
     int post_uk = 0;
     int best_d = -1;
     int best_d_rm = -1;
+    u64 best_mask = 0ULL;
+    int tie_cnt = 0;
     u64 cached_post_wm = 0ULL;
     bool has_cached_post_wm = false;
     YakuDist16V73 cached_post_yd{};
@@ -2202,10 +2221,7 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
         }
 
         const bool prefer_yaku = !(post_sh <= 0 && ctx.sctx.live_wall <= 12);
-        int best_tier_loc = -1;
-        int best_uk_loc = -1;
-        float best_yr_loc = -1.0F;
-        float best_safe_loc = -1.0F;
+        CallDiscardKeyV73 best_key{};
         u64 d_rem = min_sh_mask;
         while (d_rem != 0ULL) {
             const int d = std::countr_zero(d_rem);
@@ -2216,8 +2232,11 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
             }
             hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] - 1);
 
+            const int drop_dora_aka = static_cast<int>(omote_dora[d]) +
+                ((ctx.use_red_fives && d_rm >= kTileTypes) ? 1 : 0);
             int d_uk = 0;
             float d_yr = 0.0F;
+            float d_han = 0.0F;
             bool d_fur = false;
             u64 d_wm = 0ULL;
             YakuDist16V73 yd_d{};
@@ -2247,6 +2266,7 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
                     nullptr
                 );
                 d_yr = dw.dama_yaku_live_frac;
+                d_han = dw.dama_han_live_avg;
             } else {
                 const int gd = (d < 9) ? 0 : ((d < 18) ? 1 : ((d < 27) ? 2 : 3));
                 const int delta_d = (gd < 3) ? pow5(d - gd * 9) : pow5(d - 27 + 2);
@@ -2303,23 +2323,38 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
                     }
                 }
                 yd_d = eval_yaku_dist_after_remove(call_yd_ctx, d);
+                clamp_yaku_dist_to_shanten_v73(
+                    yd_d,
+                    tables,
+                    hand37_scratch,
+                    melds_scratch,
+                    post_mc,
+                    post_sh
+                );
                 d_yr = open_yaku_readiness_v73(yd_d);
+                if (d_yr > 0.0F) {
+                    const int d_ly = best_likely_yaku_han_v73(yd_d, false);
+                    d_han = static_cast<float>((d_ly > 0 ? d_ly : 1) - drop_dora_aka);
+                }
             }
             const int d_tier =
                 prefer_yaku ? ((d_yr > 0.0F) ? ((post_sh <= 0 && d_fur) ? 1 : 2) : 0) : 0;
-            const float d_safe = safety_of(d);
-            const bool better = (best_d < 0) || (d_tier > best_tier_loc) ||
-                (d_tier == best_tier_loc &&
-                 ((d_uk > best_uk_loc) || (d_uk == best_uk_loc && d_yr > best_yr_loc + 1.0e-5F) ||
-                  (d_uk == best_uk_loc && (d_yr >= best_yr_loc - 1.0e-5F) &&
-                   d_safe > best_safe_loc)));
-            if (better) {
+            const CallDiscardKeyV73 cand_key{
+                d_tier,
+                d_uk,
+                d_yr,
+                d_han,
+                -drop_dora_aka,
+                safety_of(d),
+            };
+            const S3Cmp cmp =
+                (best_mask == 0ULL) ? S3Cmp::kBetter : compare_call_discard_v73(cand_key, best_key);
+            if (cmp == S3Cmp::kBetter) {
+                best_key = cand_key;
+                best_mask = 1ULL << static_cast<u32>(d);
                 best_d = d;
                 best_d_rm = d_rm;
-                best_tier_loc = d_tier;
-                best_uk_loc = d_uk;
-                best_yr_loc = d_yr;
-                best_safe_loc = d_safe;
+                tie_cnt = 1;
                 if (post_sh <= 0) {
                     cached_post_wm = d_wm;
                     has_cached_post_wm = true;
@@ -2327,13 +2362,13 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
                     cached_post_yd = yd_d;
                     has_cached_post_yd = true;
                 }
+            } else if (cmp == S3Cmp::kTie) {
+                best_mask |= 1ULL << static_cast<u32>(d);
+                ++tie_cnt;
             }
             hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] + 1);
         }
-        post_uk = best_uk_loc > 0 ? best_uk_loc : 0;
-        if (best_d_rm >= 0) {
-            hand37_scratch[best_d_rm] = static_cast<i8>(hand37_scratch[best_d_rm] - 1);
-        }
+        post_uk = best_key.ukeire > 0 ? best_key.ukeire : 0;
     } else {
         post_sh = combine_at_t32_fast(bd01, bd23, new_tsets) - 1;
         if (post_sh <= 0) {
@@ -2363,16 +2398,7 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
     }
 
     if (post_sh < 99) {
-        int post_dora = 0;
-        int post_aka = 0;
-        if (has_ms_post) {
-            post_dora = call_hand_dora + ms_post.meld_omote_dora -
-                ((best_d_rm >= 0 && best_d >= 0 && best_d < kTileTypes)
-                     ? static_cast<int>(omote_dora[best_d])
-                     : 0);
-            post_aka = call_hand_aka + ms_post.meld_aka -
-                ((ctx.use_red_fives && best_d_rm >= kTileTypes) ? 1 : 0);
-        } else {
+        if (!has_ms_post) {
             ms_post = v73_detail::summarize_melds_v73(
                 melds_scratch,
                 post_mc,
@@ -2381,14 +2407,21 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
                 omote_dora,
                 ctx.use_red_fives
             );
-            post_dora = v73_detail::count_hand_omote_dora(hand37_scratch, omote_dora) +
-                ms_post.meld_omote_dora;
-            post_aka =
-                v73_detail::count_hand_aka(hand37_scratch, ctx.use_red_fives) + ms_post.meld_aka;
+            call_hand_dora = v73_detail::count_hand_omote_dora(hand37_scratch, omote_dora);
+            call_hand_aka = v73_detail::count_hand_aka(hand37_scratch, ctx.use_red_fives);
         }
+        const int call_dora = call_hand_dora + ms_post.meld_omote_dora;
+        const int call_aka = call_hand_aka + ms_post.meld_aka;
+        const int post_dora = call_dora -
+            ((needs_discard && best_d >= 0 && best_d < kTileTypes)
+                 ? static_cast<int>(omote_dora[best_d])
+                 : 0);
+        const int post_aka =
+            call_aka - ((needs_discard && ctx.use_red_fives && best_d_rm >= kTileTypes) ? 1 : 0);
         out.post_omote_dora = post_dora;
         out.post_aka_cnt = post_aka;
         out.best_disc_face = best_d;
+        out.best_disc_mask = best_mask;
 
         out.c0_shanten = v72_clamp_f32(
             stage2b_detail::fdiv_rn(static_cast<float>(7 - post_sh), 7.0F),
@@ -2399,63 +2432,169 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
         out.c2_ukeire = v72_clamp_f32(static_cast<float>(post_uk) * (1.0F / 32.0F), 0.0F, 2.0F);
         out.c3_d_uk =
             v72_clamp_f32(static_cast<float>(post_uk - ctx.base_uk) * (1.0F / 32.0F), -2.0F, 2.0F);
-        out.c6_dora = v72_clamp_f32(static_cast<float>(post_dora) * 0.125F, 0.0F, 1.5F);
-        out.c7_aka = v72_clamp_f32(static_cast<float>(post_aka) * (1.0F / 3.0F), 0.0F, 1.0F);
+        out.c6_dora = s3_avg_dora_c6(post_dora, 1);
+        out.c7_aka = s3_avg_aka_c7(post_aka, 1);
         out.c11_best_disc_safety =
             needs_discard ? safety_of(best_d) : safety_of(kan_disc_danger_face);
         out.c12_menzen_kept = post_conc ? 1.0F : 0.0F;
         out.c14_red5_call = is_red_call ? 1.0F : 0.0F;
 
         if (post_sh <= 0) {
-            const u64 wm = has_cached_post_wm
-                ? cached_post_wm
-                : stage2b_detail::open_wait_mask_13(tables, hand37_scratch);
-            const u64 river_after = ctx.own_river_mask |
-                ((best_d >= 0 && best_d < kTileTypes) ? (1ULL << static_cast<u32>(best_d)) : 0ULL);
-            const bool is_fur = ((wm & river_after) != 0ULL) || ctx.permanent_pass_furiten;
-            const DamaRiichiEvV73Out ev = compute_v73_dama_riichi_ev(
-                tables,
-                hand37_scratch,
-                melds_scratch,
-                post_mc,
-                post_conc,
-                wm,
-                live_cnt,
-                ctx.round_wind,
-                ctx.seat_wind,
-                omote_dora,
-                ctx.use_red_fives,
-                ctx.single_double_yakuman,
-                ctx.sctx,
-                ctx.hero_draws_left,
-                is_fur,
-                ctx.n_opp_threat
-            );
-            const bool eff_rii = post_conc && ctx.actor_riichi;
-            out.c4_yaku_ready_all = eff_rii ? 1.0F : ev.dama_yaku_live_frac;
-            out.c5_han_min = eff_rii ? ev.riichi_han_live_avg : ev.dama_han_live_avg;
-            const float epts = eff_rii ? ev.riichi_exp_win_pts : ev.dama_exp_win_pts;
-            out.c8_exp_win_pts = v72_clamp_f32(epts * (1.0F / 16000.0F), 0.0F, 3.0F);
-            out.c9_waits = v72_clamp_f32(
-                static_cast<float>(std::popcount(wm & ((1ULL << 34U) - 1ULL))) * (1.0F / 9.0F),
-                0.0F,
-                1.0F
-            );
-            out.c10_furiten = is_fur ? 1.0F : 0.0F;
-            out.c13_reversal_tier = (ctx.sctx.live_wall <= 12)
-                ? ctx.ryukyoku.match38_119_tenpai_2v2_gain
-                : (eff_rii ? ev.riichi_ron_rank_gain : ev.dama_ron_rank_gain);
+            if (needs_discard && tie_cnt > 1) {
+                CallTieAvgAccV73 acc{};
+                u64 bm = best_mask;
+                while (bm != 0ULL) {
+                    const int d = std::countr_zero(bm);
+                    bm &= (bm - 1ULL);
+                    const int d_rm = (is_five_type(d) && hand37_scratch[d] <= 0) ? to_red(d) : d;
+                    if (hand37_scratch[d_rm] <= 0) {
+                        continue;
+                    }
+                    hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] - 1);
+                    const u64 wm = stage2b_detail::open_wait_mask_13(tables, hand37_scratch);
+                    const u64 river_after = ctx.own_river_mask | (1ULL << static_cast<u32>(d));
+                    const bool is_fur = ((wm & river_after) != 0ULL) || ctx.permanent_pass_furiten;
+                    const DamaRiichiEvV73Out ev = compute_v73_dama_riichi_ev(
+                        tables,
+                        hand37_scratch,
+                        melds_scratch,
+                        post_mc,
+                        false,
+                        wm,
+                        live_cnt,
+                        ctx.round_wind,
+                        ctx.seat_wind,
+                        omote_dora,
+                        ctx.use_red_fives,
+                        ctx.single_double_yakuman,
+                        ctx.sctx,
+                        ctx.hero_draws_left,
+                        is_fur,
+                        ctx.n_opp_threat
+                    );
+                    hand37_scratch[d_rm] = static_cast<i8>(hand37_scratch[d_rm] + 1);
+                    const int pd = call_dora - static_cast<int>(omote_dora[d]);
+                    const int pa = call_aka - ((ctx.use_red_fives && d_rm >= kTileTypes) ? 1 : 0);
+                    const float c8_d =
+                        v72_clamp_f32(ev.dama_exp_win_pts * (1.0F / 16000.0F), 0.0F, 3.0F);
+                    const float c9_d = v72_clamp_f32(
+                        static_cast<float>(std::popcount(wm & ((1ULL << 34U) - 1ULL))) *
+                            (1.0F / 9.0F),
+                        0.0F,
+                        1.0F
+                    );
+                    const float c13_d = (ctx.sctx.live_wall <= 12)
+                        ? ctx.ryukyoku.match38_119_tenpai_2v2_gain
+                        : ev.dama_ron_rank_gain;
+                    acc.add(
+                        pd,
+                        pa,
+                        ev.dama_yaku_live_frac,
+                        ev.dama_han_live_avg,
+                        c8_d,
+                        c9_d,
+                        is_fur,
+                        c13_d
+                    );
+                }
+                acc.finalize(
+                    out.c4_yaku_ready_all,
+                    out.c5_han_min,
+                    out.c6_dora,
+                    out.c7_aka,
+                    out.c8_exp_win_pts,
+                    out.c9_waits,
+                    out.c10_furiten,
+                    out.c13_reversal_tier
+                );
+            } else if (!needs_discard || best_d_rm >= 0) {
+                if (needs_discard) {
+                    hand37_scratch[best_d_rm] = static_cast<i8>(hand37_scratch[best_d_rm] - 1);
+                }
+                const u64 wm = has_cached_post_wm
+                    ? cached_post_wm
+                    : stage2b_detail::open_wait_mask_13(tables, hand37_scratch);
+                const u64 river_after = ctx.own_river_mask |
+                    ((best_d >= 0 && best_d < kTileTypes) ? (1ULL << static_cast<u32>(best_d))
+                                                          : 0ULL);
+                const bool is_fur = ((wm & river_after) != 0ULL) || ctx.permanent_pass_furiten;
+                const DamaRiichiEvV73Out ev = compute_v73_dama_riichi_ev(
+                    tables,
+                    hand37_scratch,
+                    melds_scratch,
+                    post_mc,
+                    post_conc,
+                    wm,
+                    live_cnt,
+                    ctx.round_wind,
+                    ctx.seat_wind,
+                    omote_dora,
+                    ctx.use_red_fives,
+                    ctx.single_double_yakuman,
+                    ctx.sctx,
+                    ctx.hero_draws_left,
+                    is_fur,
+                    ctx.n_opp_threat
+                );
+                if (needs_discard) {
+                    hand37_scratch[best_d_rm] = static_cast<i8>(hand37_scratch[best_d_rm] + 1);
+                }
+                const bool eff_rii = post_conc && ctx.actor_riichi;
+                out.c4_yaku_ready_all = eff_rii ? 1.0F : ev.dama_yaku_live_frac;
+                out.c5_han_min = eff_rii ? ev.riichi_han_live_avg : ev.dama_han_live_avg;
+                const float epts = eff_rii ? ev.riichi_exp_win_pts : ev.dama_exp_win_pts;
+                out.c8_exp_win_pts = v72_clamp_f32(epts * (1.0F / 16000.0F), 0.0F, 3.0F);
+                out.c9_waits = v72_clamp_f32(
+                    static_cast<float>(std::popcount(wm & ((1ULL << 34U) - 1ULL))) * (1.0F / 9.0F),
+                    0.0F,
+                    1.0F
+                );
+                out.c10_furiten = is_fur ? 1.0F : 0.0F;
+                out.c13_reversal_tier = (ctx.sctx.live_wall <= 12)
+                    ? ctx.ryukyoku.match38_119_tenpai_2v2_gain
+                    : (eff_rii ? ev.riichi_ron_rank_gain : ev.dama_ron_rank_gain);
+            }
         } else {
-            const YakuDist16V73 yd = has_cached_post_yd ? cached_post_yd
-                                                        : compute_yaku_dist16_v73(
-                                                              hand37_scratch,
-                                                              melds_scratch,
-                                                              post_mc,
-                                                              post_conc,
-                                                              live_cnt,
-                                                              ctx.round_wind,
-                                                              ctx.seat_wind
-                                                          );
+            if (needs_discard && tie_cnt > 1) {
+                int sum_dora = 0;
+                int sum_aka = 0;
+                u64 bm = best_mask;
+                while (bm != 0ULL) {
+                    const int d = std::countr_zero(bm);
+                    bm &= (bm - 1ULL);
+                    const int d_rm = (is_five_type(d) && hand37_scratch[d] <= 0) ? to_red(d) : d;
+                    sum_dora += call_dora - static_cast<int>(omote_dora[d]);
+                    sum_aka += call_aka - ((ctx.use_red_fives && d_rm >= kTileTypes) ? 1 : 0);
+                }
+                out.c6_dora = s3_avg_dora_c6(sum_dora, tie_cnt);
+                out.c7_aka = s3_avg_aka_c7(sum_aka, tie_cnt);
+            }
+            if (!has_cached_post_yd && needs_discard && best_d_rm >= 0) {
+                hand37_scratch[best_d_rm] = static_cast<i8>(hand37_scratch[best_d_rm] - 1);
+            }
+            YakuDist16V73 yd = has_cached_post_yd ? cached_post_yd
+                                                  : compute_yaku_dist16_v73(
+                                                        hand37_scratch,
+                                                        melds_scratch,
+                                                        post_mc,
+                                                        post_conc,
+                                                        live_cnt,
+                                                        ctx.round_wind,
+                                                        ctx.seat_wind
+                                                    );
+            if (!has_cached_post_yd) {
+                clamp_yaku_dist_to_shanten_v73(
+                    yd,
+                    tables,
+                    hand37_scratch,
+                    melds_scratch,
+                    post_mc,
+                    post_sh
+                );
+                if (needs_discard && best_d_rm >= 0) {
+                    hand37_scratch[best_d_rm] = static_cast<i8>(hand37_scratch[best_d_rm] + 1);
+                }
+            }
             const float yr = post_conc ? v73_detail::max_f32(
                                              menzen_yaku_readiness_v73(yd),
                                              can_rii_eventually ? 0.5F : 0.0F
@@ -2482,9 +2621,6 @@ inline CandFeatV73Out compute_v73_cand_feat_fast(
         }
     }
 
-    if (best_d_rm >= 0) {
-        hand37_scratch[best_d_rm] = static_cast<i8>(hand37_scratch[best_d_rm] + 1);
-    }
     hand37_scratch[rm1] = static_cast<i8>(hand37_scratch[rm1] + cnt1);
     if (cnt2 > 0) {
         hand37_scratch[rm2] = static_cast<i8>(hand37_scratch[rm2] + cnt2);

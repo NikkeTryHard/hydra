@@ -63,6 +63,7 @@ struct AttnG1FusedQkGraphConfig {
     int heads = 6;
     int head_dim = 64;
     float rms_eps = 1.0e-5F;
+    int num_edges = 16;  // 16 (standard v7.2) or 24 (M4a directed S3-equivariant)
 };
 
 struct AttnG1FusedQkGraphFwdGh200Views {
@@ -186,6 +187,7 @@ struct StemFuseRmsNormFwdGh200Views {
     __nv_bfloat16* stem_pre_out_opt = nullptr;  // optional [B, 39, W] (nullptr in inference)
     __nv_bfloat16* y_out = nullptr;  // [B, 39, W]
     float* rstd_out = nullptr;  // optional [B*39]
+    const __nv_bfloat16* ext_proj = nullptr;  // optional [B, 39, W] (wire_version >= 7 stem.w_ext)
 };
 
 bool try_launch_v72_stem_fuse_rmsnorm_fwd_gh200(

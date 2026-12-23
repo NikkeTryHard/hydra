@@ -1,7 +1,9 @@
+#include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -12,6 +14,20 @@
 #include "hydra3/v72/v72_eval_stats.hpp"
 #include "hydra3/v72/v72_gpu_target.hpp"
 #include "hydra3/v72/v72_ponder.hpp"
+#include "mahcu/token_wire.hpp"
+#include "mahcu/token_wire_v72.hpp"
+
+namespace hydra3::v72::eval_detail {
+void launch_v72_eval_apply_agari_cert_0ply(
+    const std::uint16_t* tok72_compact,
+    const std::int8_t* desc_compact,
+    const std::uint32_t* offsets,
+    const std::uint8_t* lc,
+    float* logits_io,
+    int active_n,
+    cudaStream_t stream
+);
+}  // namespace hydra3::v72::eval_detail
 
 namespace {
 
@@ -668,5 +684,186 @@ TEST(V72Eval, MjaiRequestIdLeadingZeroQuotedValidJson) {
     EXPECT_EQ(resp.find("\"request_ids\":[0123"), std::string::npos) << resp;
 }
 #endif
+
+TEST(V72Eval, AgariCertified0PlyRc7KernelExactMasking) {
+    using namespace hydra3::v72;
+    const std::uint16_t bf1 = mahcu::token_wire_detail::float_to_bfloat16_bits(1.0F);
+    constexpr int kSlots = 7;
+    // Per-slot legal counts: [2, 2, 2, 2, 2, 3, 2] => total_cands = 15.
+    const std::vector<std::uint8_t> h_lc = {2U, 2U, 2U, 2U, 2U, 3U, 2U};
+    const std::vector<std::uint32_t> h_off = {0U, 2U, 4U, 6U, 8U, 10U, 13U};
+    constexpr std::size_t kTC = 15U;
+
+    std::vector<std::int8_t> h_desc(kTC * 16U, 0);
+    auto set_kind = [&](std::size_t idx, int kind) {
+        h_desc[idx * 16U + 1U] = static_cast<std::int8_t>(kind);
+    };
+    // Slot 0: normal turn (Tsumo + Discard, all flags 0)
+    set_kind(0U, mahcu::token_wire_detail::kKindTsumo);
+    set_kind(1U, mahcu::token_wire_detail::kKindDiscard);
+    // Slot 1: cb_tsumo (Tsumo + Discard)
+    set_kind(2U, mahcu::token_wire_detail::kKindTsumo);
+    set_kind(3U, mahcu::token_wire_detail::kKindDiscard);
+    // Slot 2: cb_ron non-Riichi & non-Haitei (Ron + Pass)
+    set_kind(4U, mahcu::token_wire_detail::kKindRon);
+    set_kind(5U, mahcu::token_wire_detail::kKindPass);
+    // Slot 3: Riichi Ron guard (still_4th=1, hero_riichi=1 -> MUST NOT mask Ron!)
+    set_kind(6U, mahcu::token_wire_detail::kKindRon);
+    set_kind(7U, mahcu::token_wire_detail::kKindPass);
+    // Slot 4: Haitei Ron guard (still_4th=1, is_haitei=1 -> MUST NOT mask Ron!)
+    set_kind(8U, mahcu::token_wire_detail::kKindRon);
+    set_kind(9U, mahcu::token_wire_detail::kKindPass);
+    // Slot 5: CertTop (Tsumo + Discard + RiichiDiscard -> mask non-wins!)
+    set_kind(10U, mahcu::token_wire_detail::kKindTsumo);
+    set_kind(11U, mahcu::token_wire_detail::kKindDiscard);
+    set_kind(12U, mahcu::token_wire_detail::kKindRiichiDiscard);
+    // Slot 6: Empty-mask safety guard (cb_tsumo=1, ALL legal actions are Tsumo -> mask NOTHING!)
+    set_kind(13U, mahcu::token_wire_detail::kKindTsumo);
+    set_kind(14U, mahcu::token_wire_detail::kKindTsumo);
+
+    constexpr std::size_t kStride = static_cast<std::size_t>(kV72PublicWireFloats);
+    constexpr std::size_t kM38 = 38U * static_cast<std::size_t>(kV72PublicWireWidth);
+    constexpr std::size_t kS34 = 34U * static_cast<std::size_t>(kV72PublicWireWidth);
+    std::vector<std::uint16_t> h_tok(static_cast<std::size_t>(kSlots) * kStride, 0U);
+    h_tok[1U * kStride + kM38 + 114U] = bf1;  // Slot 1: cb_tsumo
+    h_tok[2U * kStride + kM38 + 116U] = bf1;  // Slot 2: cb_ron (non-Riichi, non-Haitei)
+    h_tok[3U * kStride + kM38 + 116U] = bf1;  // Slot 3: still_4th + hero_riichi
+    h_tok[3U * kStride + kS34 + 94U] = bf1;
+    h_tok[4U * kStride + kM38 + 116U] = bf1;  // Slot 4: still_4th + is_haitei
+    h_tok[4U * kStride + kM38 + 17U] = bf1;
+    h_tok[5U * kStride + kM38 + 115U] = bf1;  // Slot 5: CertTop
+    h_tok[6U * kStride + kM38 + 114U] = bf1;  // Slot 6: empty-mask guard
+
+    const std::vector<float> h_logits_init = {
+        3.0F,
+        1.0F,
+        4.0F,
+        0.5F,
+        5.0F,
+        -0.5F,
+        6.0F,
+        0.2F,
+        7.0F,
+        0.3F,
+        -2.0F,
+        8.0F,
+        9.0F,
+        2.5F,
+        1.5F
+    };
+
+    std::uint16_t* d_tok = nullptr;
+    std::int8_t* d_desc = nullptr;
+    std::uint32_t* d_off = nullptr;
+    std::uint8_t* d_lc = nullptr;
+    float* d_logits = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_tok, h_tok.size() * sizeof(std::uint16_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_desc, h_desc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_off, h_off.size() * sizeof(std::uint32_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc, h_lc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_logits, h_logits_init.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_tok,
+            h_tok.data(),
+            h_tok.size() * sizeof(std::uint16_t),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_desc, h_desc.data(), h_desc.size(), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_off,
+            h_off.data(),
+            h_off.size() * sizeof(std::uint32_t),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_lc, h_lc.data(), h_lc.size(), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_logits,
+            h_logits_init.data(),
+            h_logits_init.size() * sizeof(float),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+
+    eval_detail::launch_v72_eval_apply_agari_cert_0ply(
+        d_tok,
+        d_desc,
+        d_off,
+        d_lc,
+        d_logits,
+        kSlots,
+        nullptr
+    );
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    std::vector<float> out(kTC, 0.0F);
+    ASSERT_EQ(
+        cudaMemcpy(out.data(), d_logits, out.size() * sizeof(float), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    (void)cudaFree(d_logits);
+    (void)cudaFree(d_lc);
+    (void)cudaFree(d_off);
+    (void)cudaFree(d_desc);
+    (void)cudaFree(d_tok);
+
+    // Slot 0: unchanged
+    EXPECT_FLOAT_EQ(out[0], h_logits_init[0]);
+    EXPECT_FLOAT_EQ(out[1], h_logits_init[1]);
+    // Slot 1: Tsumo masked, Discard unchanged
+    EXPECT_LT(out[2], -1.0e10F);
+    EXPECT_FLOAT_EQ(out[3], h_logits_init[3]);
+    // Slot 2: non-Riichi/non-Haitei Ron masked, Pass unchanged
+    EXPECT_LT(out[4], -1.0e10F);
+    EXPECT_FLOAT_EQ(out[5], h_logits_init[5]);
+    // Slot 3: Riichi Ron MUST NOT be masked!
+    EXPECT_FLOAT_EQ(out[6], h_logits_init[6]);
+    EXPECT_FLOAT_EQ(out[7], h_logits_init[7]);
+    // Slot 4: Haitei Ron MUST NOT be masked!
+    EXPECT_FLOAT_EQ(out[8], h_logits_init[8]);
+    EXPECT_FLOAT_EQ(out[9], h_logits_init[9]);
+    // Slot 5: CertTop keeps Tsumo, masks Discard + RiichiDiscard
+    EXPECT_FLOAT_EQ(out[10], h_logits_init[10]);
+    EXPECT_LT(out[11], -1.0e10F);
+    EXPECT_LT(out[12], -1.0e10F);
+    // Slot 6: Empty-mask safety guard leaves all actions untouched
+    EXPECT_FLOAT_EQ(out[13], h_logits_init[13]);
+    EXPECT_FLOAT_EQ(out[14], h_logits_init[14]);
+}
+
+TEST(V72Eval, DualAgariReportAndV73Mini5mSmoke) {
+    hydra3::v72::V72EvalConfig cfg{};
+    cfg.cand_type = "v72";
+    cfg.cand_ckpt = "__synthetic__";
+    cfg.cand_arch = "5m";
+    cfg.opp_type = "v72";
+    cfg.opp_ckpt = "__synthetic__";
+    cfg.opp_arch = "5m_clean";
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.games = 4;
+    cfg.batch_games = 4;
+    cfg.dual_agari_report = true;
+    cfg.seed = 72931ULL;
+
+    const auto s = hydra3::v72::run_v72_paired_eval(cfg);
+    EXPECT_EQ(s.games_completed, 4);
+    EXPECT_EQ(s.quads_completed, 1);
+    EXPECT_TRUE(s.dual_agari_reported);
+    EXPECT_TRUE(std::isfinite(s.agari_cert_0ply_aivat_pl120));
+    EXPECT_TRUE(std::isfinite(s.agari_cert_0ply_delta_pl120));
+    EXPECT_GE(s.agari_cert_0ply_cb_share, 0.0);
+    EXPECT_LE(s.agari_cert_0ply_cb_share, 1.0);
+    EXPECT_NEAR(s.rank_rates[0] + s.rank_rates[1] + s.rank_rates[2] + s.rank_rates[3], 1.0, 1.0e-6);
+}
 
 }  // namespace

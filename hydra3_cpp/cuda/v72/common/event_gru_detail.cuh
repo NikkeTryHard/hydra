@@ -13,7 +13,7 @@ namespace hydra3::v72::detail {
 
 inline constexpr int kDim = 128;
 inline constexpr int kConvK = 5;
-inline constexpr int kMaxLen = 72;
+inline constexpr int kMaxLen = 96;
 inline constexpr int kToks = 39;
 inline constexpr int kMB = 16;  // Samples processed in lockstep per CTA (4 groups x 4).
 inline constexpr int kGroups = 4;

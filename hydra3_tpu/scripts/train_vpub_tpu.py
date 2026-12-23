@@ -56,7 +56,6 @@ from hydra3_tpu.optim import (
     update_ema,
 )
 from hydra3_tpu.rl_loss import (
-    hlgauss_ce_loss,
     rank4_soft_ce_loss,
     sample_gumbel_actions_dense_bk,
 )
@@ -73,6 +72,44 @@ from jax import lax
 from safetensors import safe_open as st_safe_open
 
 FORBIDDEN_EVAL_SEEDS: frozenset[int] = frozenset((81000, 91000))
+
+VPUB_HL_GAUSS_MIN: float = -45000.0
+VPUB_HL_GAUSS_MAX: float = 45000.0
+VPUB_HL_GAUSS_SIGMA: float = 3000.0
+
+
+def vpub_hlgauss_target_probs(
+    targets: jax.Array,
+    *,
+    n_bins: int = 21,
+    v_min: float = VPUB_HL_GAUSS_MIN,
+    v_max: float = VPUB_HL_GAUSS_MAX,
+    sigma: float = VPUB_HL_GAUSS_SIGMA,
+) -> jax.Array:
+    """Truncated-Gaussian HL-Gauss target probs widened for remaining-hanchan score deltas."""
+    edges = jnp.linspace(float(v_min), float(v_max), int(n_bins) + 1, dtype=jnp.float32)
+    y = jnp.clip(targets.astype(jnp.float32), jnp.float32(v_min), jnp.float32(v_max))[:, None]
+    inv_s = jnp.float32((1.0 / math.sqrt(2.0)) / max(float(sigma), 1.0e-6))
+    phi = jnp.float32(0.5) * (jnp.float32(1.0) + lax.erf((edges[None, :] - y) * inv_s))
+    denom = jnp.maximum(phi[:, -1:] - phi[:, :1], jnp.float32(1.0e-7))
+    return jnp.maximum(phi[:, 1:] - phi[:, :-1], jnp.float32(0.0)) / denom
+
+
+def vpub_hlgauss_ce_loss(
+    logits: jax.Array,
+    targets: jax.Array,
+    *,
+    v_min: float = VPUB_HL_GAUSS_MIN,
+    v_max: float = VPUB_HL_GAUSS_MAX,
+    sigma: float = VPUB_HL_GAUSS_SIGMA,
+) -> jax.Array:
+    """Mean 21-bin HL-Gauss CE over remaining-hanchan score deltas (`[-45000, +45000]`)."""
+    p_tgt = vpub_hlgauss_target_probs(
+        targets, n_bins=int(logits.shape[-1]), v_min=v_min, v_max=v_max, sigma=sigma
+    )
+    log_p = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
+    return jnp.mean(-jnp.sum(p_tgt * log_p, axis=-1))
+
 
 VPUB_CRITIC_KEYS: tuple[str, ...] = (
     "critic.pma_seeds",
@@ -226,7 +263,13 @@ def vpub_loss_from_encoded(
     l_hero_rank4 = -jnp.mean(jnp.sum(rank4_onehot[:, 0, :] * hero_logp, axis=-1))
 
     hlg_tgt = rel_scores[:, 0].astype(jnp.float32)
-    l_hlgauss = hlgauss_ce_loss(hlgauss_logits, hlg_tgt, mask=None)
+    l_hlgauss = vpub_hlgauss_ce_loss(
+        hlgauss_logits,
+        hlg_tgt,
+        v_min=VPUB_HL_GAUSS_MIN,
+        v_max=VPUB_HL_GAUSS_MAX,
+        sigma=VPUB_HL_GAUSS_SIGMA,
+    )
 
     total_loss = l_rank4 + jnp.float32(hlgauss_weight) * l_hlgauss
 
@@ -580,7 +623,6 @@ def _make_rollout_packer(cfg: V72ModelConfig, kernel_ops: dict[str, Any]) -> Any
         mega is not None
         and hasattr(mega, "pack_weights")
         and supports_vertical_vmem_backbone(cfg)
-        and cfg.rec_loops == 1
         and cfg.enable_graph_bias
     )
     if not can_pack:
@@ -1605,6 +1647,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "fast12m",
             "5m",
             "5m_clean",
+            "5m_rec",
+            "5m_loop222",
+            "w384_loop220",
+            "5m_d8",
             "6m",
             "4m",
             "4m_nogru",
@@ -1820,9 +1866,13 @@ def run_vpub_training(args: argparse.Namespace) -> dict[str, Any]:
             kernel_ops=rollout_ops,
         )
         rk4, hlg = vpub_value_head_forward(cp, actor_cfg, enc, orig_b)
-        from hydra3_tpu.rl_loss import hlgauss_target_probs
-
-        p_tgt = hlgauss_target_probs(rel_sc[:, 0].astype(jnp.float32))
+        p_tgt = vpub_hlgauss_target_probs(
+            rel_sc[:, 0].astype(jnp.float32),
+            n_bins=int(hlg.shape[-1]),
+            v_min=VPUB_HL_GAUSS_MIN,
+            v_max=VPUB_HL_GAUSS_MAX,
+            sigma=VPUB_HL_GAUSS_SIGMA,
+        )
         hlg_per_row = -jnp.sum(
             p_tgt * jax.nn.log_softmax(hlg.astype(jnp.float32), axis=-1), axis=-1
         )

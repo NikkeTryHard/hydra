@@ -29,17 +29,24 @@ namespace {
 constexpr unsigned int kHotBlockThreads = kShHandThreads;
 // Packed into the existing `init_flags` kernel argument (zero extra params):
 // bit 0 = init_rng, bit 1 = enable_special_abortive_draw, bit 2 = enable_nagashi_mangan,
-// bit 3 = per_seat_draw_queues.
+// bit 3 = per_seat_draw_queues, bit 4 = enable_kan_dora, bit 5 = enable_ura_dora,
+// bit 6 = use_red_fives.
 constexpr int kHotFlagInitRng = 1 << 0;
 constexpr int kHotFlagSpecialAbort = 1 << 1;
 constexpr int kHotFlagNagashi = 1 << 2;
 inline constexpr u32 kHotFlagPerSeatQueues = 1U << 3U;
+constexpr int kHotFlagKanDora = 1 << 4;
+constexpr int kHotFlagUraDora = 1 << 5;
+constexpr int kHotFlagRedFives = 1 << 6;
 
 int pack_hot_init_flags(bool init_rng, const RuleConfig& rules, bool per_seat_draw_queues = false) {
     return (init_rng ? kHotFlagInitRng : 0) |
         (rules.enable_special_abortive_draw ? kHotFlagSpecialAbort : 0) |
         (rules.enable_nagashi_mangan ? kHotFlagNagashi : 0) |
-        (per_seat_draw_queues ? static_cast<int>(kHotFlagPerSeatQueues) : 0);
+        (per_seat_draw_queues ? static_cast<int>(kHotFlagPerSeatQueues) : 0) |
+        (rules.enable_kan_dora ? kHotFlagKanDora : 0) |
+        (rules.enable_ura_dora ? kHotFlagUraDora : 0) |
+        (rules.use_red_fives ? kHotFlagRedFives : 0);
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 900)
@@ -488,12 +495,16 @@ __launch_bounds__(kHotBlockThreads, kPerSeat ? 16 : kHotMinBlocksPerSm) void sel
                         const u32 nkd = (rpack >> 24U) & 7U;
                         const u32 k = nkd + 1U;
                         rpack = (rpack & ~(7U << 24U)) | (k << 24U);
-                        if (k < static_cast<u32>(kMaxDoraIndicators)) {
+                        if (((init_flags & kHotFlagKanDora) != 0) &&
+                            k < static_cast<u32>(kMaxDoraIndicators)) {
                             const int dora_ix = kFirstDoraIndicatorIndex - 2 * static_cast<int>(k);
                             batch.cold[lane].dora_indicators[k] =
                                 static_cast<i8>(__ldg(batch.deck + deck_idx(lane, dora_ix)));
-                            batch.cold[lane].ura_dora_indicators[k] =
-                                static_cast<i8>(__ldg(batch.deck + deck_idx(lane, dora_ix - 1)));
+                            if ((init_flags & kHotFlagUraDora) != 0) {
+                                batch.cold[lane].ura_dora_indicators[k] = static_cast<i8>(
+                                    __ldg(batch.deck + deck_idx(lane, dora_ix - 1))
+                                );
+                            }
                         }
                         ctrl &= ~(1U << 31U);
                     }
@@ -548,7 +559,7 @@ __launch_bounds__(kHotBlockThreads, kPerSeat ? 16 : kHotMinBlocksPerSm) void sel
                     const u32 folded =
                         (sh_h[tgroup * 4 + p][tid] >> static_cast<u32>(tidx * 3)) & 7U;
                     if (folded >= 2U) {
-                        if (is_five) {
+                        if (is_five && ((init_flags & kHotFlagRedFives) != 0)) {
                             const u32 hr =
                                 (sh_h[12 + p][tid] >> static_cast<u32>(21 + tgroup)) & 1U;
                             const u32 blk = folded - hr;
@@ -566,7 +577,11 @@ __launch_bounds__(kHotBlockThreads, kPerSeat ? 16 : kHotMinBlocksPerSm) void sel
                         }
                     }
                     if (p == left && tgroup < 3) {
-                        c |= compute_chi_claims(sh_h, p, tid, tgroup, tidx);
+                        u32 chi_c = compute_chi_claims(sh_h, p, tid, tgroup, tidx);
+                        if ((init_flags & kHotFlagRedFives) == 0) {
+                            chi_c &= ~0x2A0U;
+                        }
+                        c |= chi_c;
                     }
                     if (c != 0U) {
                         set_claim(new_clo, new_chi, p, c);

@@ -29,7 +29,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Native TPU v6e-1 canonical external evaluator (Mortal / Epsilon / v71 / v72)."
     )
     ap.add_argument(
-        "--cand-ckpt", required=True, help="Hero Hydra3 v7.2/v7.3 safetensors checkpoint."
+        "--cand-ckpt",
+        default="",
+        help="Hero Hydra3 v7.2/v7.3 safetensors checkpoint (optional when --cand-ckpts is set).",
+    )
+    ap.add_argument(
+        "--cand-ckpts",
+        default="",
+        help="Optional comma-separated list of same-arch Hero checkpoints reusing compiled JITs/pool.",
+    )
+    ap.add_argument(
+        "--cand-rec-loops",
+        type=int,
+        default=0,
+        help="Override Hero test-time rec_loops K_test (0 = use checkpoint's K_train).",
+    )
+    ap.add_argument(
+        "--ktest-diag-json",
+        default="",
+        help="Optional JSON path for K_test in {1,2,3,4} loop convergence diagnostics (seed 81000).",
     )
     ap.add_argument(
         "--cand-arch",
@@ -157,6 +175,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--profile-xprof-start-tick", type=int, default=20)
     ap.add_argument("--profile-xprof-ticks", type=int, default=40)
+    ap.add_argument(
+        "--agari-certified",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Apply RC-7 AgariOrder.CERTIFIED greedy mask to Hero logits (default: disabled).",
+    )
+    ap.add_argument(
+        "--dual-agari-report",
+        action="store_true",
+        help="Run raw eval then +AgariOrder.CERTIFIED on identical seed and attach dual metrics.",
+    )
     ap.add_argument("--clearml-log", action="store_true", help="Upload --json-out to ClearML.")
     ap.add_argument("--clearml-project", default="Hydra3/v7.2")
     ap.add_argument("--clearml-name", default="")
@@ -204,11 +233,53 @@ def _print_summary(rec: dict[str, Any]) -> None:
             f"dealin={100.0 * rec['dealin_rate']:.2f}% riichi={100.0 * rec['riichi_rate']:.2f}% "
             f"call={100.0 * rec['call_rate']:.2f}% dama={100.0 * rec['dama_rate']:.2f}%"
         )
+    cert_ev = rec.get("agari_certified_eval")
+    if isinstance(cert_ev, dict):
+        c_pl120 = float(cert_ev["aivat_arena_pl120"])
+        c_se = float(cert_ev["aivat_arena_pl120_se"])
+        d_pl120 = float(rec.get("agari_certified_delta_pl120", c_pl120 - pl120))
+        c_cb = float(
+            rec.get(
+                "agari_certified_cert_bottom_win_share",
+                cert_ev.get("cert_bottom_win_share", 0.0),
+            )
+        )
+        print(
+            f"  +AgariCert: PL120={c_pl120:+.2f} +/- {c_se:.2f} "
+            f"(delta={d_pl120:+.2f}) | CertBottomWinShare={100.0 * c_cb:.2f}%"
+        )
+    multi = rec.get("multi_ckpt_results")
+    if isinstance(multi, list) and len(multi) > 1:
+        print(f"  Multi-Ckpt Curve ({len(multi)} checkpoints, reused JITs/pool):")
+        for idx, r_i in enumerate(multi):
+            print(
+                f"    [{idx}] {Path(str(r_i.get('cand_ckpt', ''))).name}: "
+                f"PL120={float(r_i['aivat_arena_pl120']):+.2f} +/- "
+                f"{float(r_i['aivat_arena_pl120_se']):.2f} "
+                f"MR={float(r_i['mean_rank']):.4f} "
+                f"wall={float(r_i['eval_wall_s']):.1f}s"
+            )
+    kdiag = rec.get("ktest_diag")
+    if isinstance(kdiag, dict) and int(kdiag.get("num_turns", 0)) > 0:
+        tr = kdiag.get("transitions", {})
+        t12 = tr.get("1->2", {})
+        t23 = tr.get("2->3", {})
+        print(
+            f"  K_test Diag ({int(kdiag['num_turns'])} turns, K_train={int(kdiag.get('k_train', 1))}): "
+            f"KL(1->2)={float(t12.get('kl_mean', 0.0)):.4f} (flip={100.0 * float(t12.get('p_flip', 0.0)):.1f}%) | "
+            f"KL(2->3)={float(t23.get('kl_mean', 0.0)):.4f} (flip={100.0 * float(t23.get('p_flip', 0.0)):.1f}%) | "
+            f"overthink={bool(kdiag.get('overthinking_flag', False))} "
+            f"dead_loop={bool(kdiag.get('dead_loop_flag', False))}"
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    cand_ckpts_t = tuple(tok.strip() for tok in str(args.cand_ckpts).split(",") if tok.strip())
+    cand_ckpt_eff = str(args.cand_ckpt).strip() or (cand_ckpts_t[0] if cand_ckpts_t else "")
+    if not cand_ckpt_eff:
+        raise ValueError("Must provide --cand-ckpt or --cand-ckpts")
     if args.clearml_log and not args.json_out:
         raise ValueError("--clearml-log requires --json-out <path>")
 
@@ -237,10 +308,13 @@ def main(argv: list[str] | None = None) -> int:
     wire_v = int(args.wire_version)
     opp_wire_v = int(args.opp_wire_version)
     cfg = ExtEvalConfig(
-        cand_ckpt=str(args.cand_ckpt),
+        cand_ckpt=cand_ckpt_eff,
         cand_arch=str(args.cand_arch),
         cand_prec=str(args.cand_prec),
         cand_wire_version=wire_v,
+        cand_rec_loops=int(args.cand_rec_loops),
+        cand_ckpts=cand_ckpts_t,
+        ktest_diag_json=str(args.ktest_diag_json),
         opp_type=str(args.opp_type),
         opp_ckpt=str(args.opp_ckpt),
         opp_arch=str(args.opp_arch),
@@ -267,11 +341,13 @@ def main(argv: list[str] | None = None) -> int:
         profile_xprof_dir=str(args.profile_xprof_dir),
         profile_xprof_start_tick=int(args.profile_xprof_start_tick),
         profile_xprof_ticks=int(args.profile_xprof_ticks),
+        enable_agari_certified=bool(args.agari_certified),
+        dual_agari_report=bool(args.dual_agari_report),
     )
 
     summary = evaluate_ext_tpu(cfg)
-    summary["wire_version"] = wire_v
-    summary["opp_wire_version"] = opp_wire_v
+    summary["wire_version"] = int(summary.get("cand_wire_version", wire_v))
+    summary["opp_wire_version"] = int(summary.get("opp_wire_version", opp_wire_v))
     if args.json_out:
         atomic_write_json(args.json_out, summary)
     _print_summary(summary)

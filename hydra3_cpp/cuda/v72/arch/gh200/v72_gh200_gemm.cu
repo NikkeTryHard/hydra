@@ -98,22 +98,22 @@ struct ScopedDeviceBuf {
     }
 };
 
-// Canonical fixed batch/token dimensions for Hydra3 v7.2 on GH200:
+// Canonical fixed batch/token dimensions for Hydra3 v7.2/v7.3 on GH200:
 //   - Backbone chunks: B_chunk * 39 for B_chunk in {64, 128, 256, 512, 1024, 2048} (mult of 2496)
-//   - Tile projections: B * 34 for B in {256, 512, 1024, 2048} (mult of 8704)
-//   - Fixed power-of-two critic/seat/glob batch dims in [512, 8192]
-// Variable ragged candidate shapes (sc_mid) use cuBLASLt heuristic #0 immediately so dynamic TC
-// buckets never trigger cudaMalloc + l2_scrub + EventSync stalls mid-training.
+//   - Tile projections: B * 34 for B in {64, 128, 256, 512, 1024, 2048} (mult of 2176)
+//   - Fixed power-of-two critic/seat/glob batch dims in [256, 16384] (B=256..4096, B*4 up to 16384)
+// Variable ragged candidate shapes (sc_mid, cand_feat) use single-kernel heuristic #0 immediately
+// so dynamic TC buckets never trigger cudaMalloc + l2_scrub + EventSync stalls mid-training.
 [[nodiscard]] bool is_canonical_gh200_batch_dim(int d) noexcept {
     constexpr int kBackboneTokUnit = 64 * 39;  // 2496
-    constexpr int kTileTokUnit = 256 * 34;  // 8704
+    constexpr int kTileTokUnit = 64 * 34;  // 2176
     if (d <= 0) {
         return false;
     }
     if ((d % kBackboneTokUnit) == 0 || (d % kTileTokUnit) == 0) {
         return true;
     }
-    return d >= 512 && d <= 8192 && (d & (d - 1)) == 0;
+    return d >= 256 && d <= 16384 && (d & (d - 1)) == 0;
 }
 
 // 64 MiB cached read-modify-write pass to evict GH200's 50 MB L2 before each timed autotune run.
@@ -165,12 +165,13 @@ struct Gh200LtKey {
     int op_b;
     int type_c;
     int has_beta;
+    int in_place_cd;
     int dev;
 
     bool operator==(const Gh200LtKey& o) const noexcept {
         return m == o.m && n == o.n && k == o.k && lda == o.lda && ldb == o.ldb && ldc == o.ldc &&
             op_a == o.op_a && op_b == o.op_b && type_c == o.type_c && has_beta == o.has_beta &&
-            dev == o.dev;
+            in_place_cd == o.in_place_cd && dev == o.dev;
     }
 };
 
@@ -184,18 +185,19 @@ struct Gh200LtKeyHash {
         h ^= static_cast<std::size_t>(x.ldb) + kMix + (h << 6U) + (h >> 2U);
         h ^= static_cast<std::size_t>(x.ldc) + kMix + (h << 6U) + (h >> 2U);
         h ^= static_cast<std::size_t>(
-            (x.op_a << 8) | (x.op_b << 6) | (x.type_c << 4) | (x.has_beta << 3) | x.dev
+            (x.op_a << 10) | (x.op_b << 8) | (x.type_c << 6) | (x.has_beta << 5) |
+            (x.in_place_cd << 4) | x.dev
         );
         return h;
     }
 };
 
 std::string make_disk_cache_key(const Gh200DeviceSig& sig, const Gh200LtKey& key) {
-    char buf[192];
+    char buf[208];
     (void)std::snprintf(
         buf,
         sizeof(buf),
-        "v1 %zu %d %d %d %d %d %d %d %d %d %d %d %d %d",
+        "v3 %zu %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
         sig.cublas_ver,
         sig.cc_maj,
         sig.cc_min,
@@ -209,7 +211,8 @@ std::string make_disk_cache_key(const Gh200DeviceSig& sig, const Gh200LtKey& key
         key.op_a,
         key.op_b,
         key.type_c,
-        key.has_beta
+        key.has_beta,
+        key.in_place_cd
     );
     return std::string(buf);
 }
@@ -243,20 +246,167 @@ Gh200PlanRegistry& registry() {
     return *reg;
 }
 
-bool algo_uses_inplace_reduction(const cublasLtMatmulAlgo_t& algo) noexcept {
-    std::uint32_t red_scheme = CUBLASLT_REDUCTION_SCHEME_NONE;
+constexpr std::uint32_t kRedNone = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_NONE);
+constexpr std::uint32_t kRedInplace = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_INPLACE);
+constexpr std::uint32_t kRedComputeType =
+    static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE);
+constexpr std::uint32_t kRedOutputType =
+    static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE);
+constexpr std::uint32_t kRedMaskAll = static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_MASK);
+
+template <typename T>
+[[nodiscard]] bool get_algo_cfg(
+    const cublasLtMatmulAlgo_t& algo,
+    cublasLtMatmulAlgoConfigAttributes_t attr,
+    T& val
+) noexcept {
     std::size_t sz = 0U;
-    const cublasStatus_t st = cublasLtMatmulAlgoConfigGetAttribute(
-        &algo,
-        CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
-        &red_scheme,
-        sizeof(red_scheme),
-        &sz
-    );
-    if (st != CUBLAS_STATUS_SUCCESS) {
+    return cublasLtMatmulAlgoConfigGetAttribute(&algo, attr, &val, sizeof(val), &sz) ==
+        CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T>
+[[nodiscard]] bool set_algo_cfg(
+    cublasLtMatmulAlgo_t& algo,
+    cublasLtMatmulAlgoConfigAttributes_t attr,
+    const T& val
+) noexcept {
+    return cublasLtMatmulAlgoConfigSetAttribute(&algo, attr, &val, sizeof(val)) ==
+        CUBLAS_STATUS_SUCCESS;
+}
+
+template <typename T>
+[[nodiscard]] bool get_algo_cap(
+    const cublasLtMatmulAlgo_t& algo,
+    cublasLtMatmulAlgoCapAttributes_t attr,
+    T& val
+) noexcept {
+    std::size_t sz = 0U;
+    return cublasLtMatmulAlgoCapGetAttribute(&algo, attr, &val, sizeof(val), &sz) ==
+        CUBLAS_STATUS_SUCCESS;
+}
+
+[[nodiscard]] std::uint32_t algo_reduction_scheme(const cublasLtMatmulAlgo_t& algo) noexcept {
+    std::uint32_t red_scheme = kRedNone;
+    (void)get_algo_cfg(algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, red_scheme);
+    return red_scheme;
+}
+
+[[nodiscard]] bool algo_uses_inplace_reduction(const cublasLtMatmulAlgo_t& algo) noexcept {
+    return (algo_reduction_scheme(algo) & kRedInplace) != 0U;
+}
+
+[[nodiscard]] bool algo_is_two_kernel_splitk(const cublasLtMatmulAlgo_t& algo) noexcept {
+    const std::uint32_t red = algo_reduction_scheme(algo);
+    return red == kRedComputeType || red == kRedOutputType;
+}
+
+[[nodiscard]] bool algo_allowed_for_key(
+    const cublasLtMatmulAlgo_t& algo,
+    int in_place_cd
+) noexcept {
+    if (algo_uses_inplace_reduction(algo)) {
         return false;
     }
-    return (red_scheme & static_cast<std::uint32_t>(CUBLASLT_REDUCTION_SCHEME_INPLACE)) != 0U;
+    if (in_place_cd == 0) {
+        std::int32_t oop_sup = 0;
+        if (!get_algo_cap(algo, CUBLASLT_ALGO_CAP_OUT_OF_PLACE_RESULT_SUPPORT, oop_sup) ||
+            oop_sup == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] std::size_t align_up_256(std::size_t n) noexcept {
+    return (n + std::size_t{255U}) & ~std::size_t{255U};
+}
+
+// Flat tiny tie-breaker (2 us) for 2-kernel COMPUTE_TYPE / OUTPUT_TYPE split-K plans:
+// empirical cold-L2 GPU event timing already measures total (main + splitKreduce_kernel) runtime
+// including partial-buffer memory traffic, so never add a linear workspace penalty that distorts
+// Hopper 1x2-cluster split-K plan selection.
+[[nodiscard]] float two_kernel_splitk_penalty_ms(const cublasLtMatmulAlgo_t& algo) noexcept {
+    if (!algo_is_two_kernel_splitk(algo)) {
+        return 0.0F;
+    }
+    constexpr float kTieBreakMs = 0.002F;
+    return kTieBreakMs;
+}
+
+[[nodiscard]] int query_heuristics_filtered(
+    cublasLtHandle_t lt_handle,
+    const Gh200LtPlan& p,
+    std::size_t max_ws,
+    std::uint32_t red_mask,
+    int max_cands,
+    cublasLtMatmulHeuristicResult_t* out
+) noexcept {
+    cublasLtMatmulPreference_t pref = nullptr;
+    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
+        return 0;
+    }
+    (void)cublasLtMatmulPreferenceSetAttribute(
+        pref,
+        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+        &max_ws,
+        sizeof(max_ws)
+    );
+    if (red_mask != kRedMaskAll) {
+        (void)cublasLtMatmulPreferenceSetAttribute(
+            pref,
+            CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
+            &red_mask,
+            sizeof(red_mask)
+        );
+    }
+    int returned = 0;
+    const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
+        lt_handle,
+        p.op_desc,
+        p.a_desc,
+        p.b_desc,
+        p.c_desc,
+        p.c_desc,
+        pref,
+        max_cands,
+        out,
+        &returned
+    );
+    (void)cublasLtMatmulPreferenceDestroy(pref);
+    if (hst != CUBLAS_STATUS_SUCCESS || returned <= 0) {
+        return 0;
+    }
+    return (returned < max_cands) ? returned : max_cands;
+}
+
+[[nodiscard]] int append_unique_heuristics(
+    cublasLtMatmulHeuristicResult_t* dst,
+    int dst_count,
+    int dst_cap,
+    const cublasLtMatmulHeuristicResult_t* src,
+    int src_count,
+    std::size_t max_ws,
+    int in_place_cd
+) noexcept {
+    for (int s = 0; s < src_count && dst_count < dst_cap; ++s) {
+        if (src[s].state != CUBLAS_STATUS_SUCCESS || src[s].workspaceSize > max_ws ||
+            !algo_allowed_for_key(src[s].algo, in_place_cd)) {
+            continue;
+        }
+        bool dup = false;
+        for (int d = 0; d < dst_count; ++d) {
+            if (dst[d].workspaceSize == src[s].workspaceSize &&
+                std::memcmp(&dst[d].algo, &src[s].algo, sizeof(cublasLtMatmulAlgo_t)) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            dst[dst_count++] = src[s];
+        }
+    }
+    return dst_count;
 }
 
 struct PosixFlockGuard {
@@ -316,9 +466,9 @@ void ensure_disk_cache_loaded_locked(Gh200PlanRegistry& reg) {
         Gh200DeviceSig sig{};
         Gh200LtKey k{};
         if (!(iss >> ver >> sig.cublas_ver >> sig.cc_maj >> sig.cc_min >> sig.sm_count >> k.m >>
-              k.n >> k.k >> k.lda >> k.ldb >> k.ldc >> k.op_a >> k.op_b >> k.type_c >>
-              k.has_beta) ||
-            ver != "v1") {
+              k.n >> k.k >> k.lda >> k.ldb >> k.ldc >> k.op_a >> k.op_b >> k.type_c >> k.has_beta >>
+              k.in_place_cd) ||
+            ver != "v3") {
             continue;
         }
         cublasLtMatmulAlgo_t algo{};
@@ -419,7 +569,7 @@ bool try_load_cached_algo(
     if (!found) {
         return false;
     }
-    if (algo_uses_inplace_reduction(cand)) {
+    if (!algo_allowed_for_key(cand, key.in_place_cd)) {
         return false;
     }
     cublasLtMatmulHeuristicResult_t chk{};
@@ -486,43 +636,20 @@ Gh200LtPlan build_heuristic_plan(
         "gh200 cdesc"
     );
 
-    cublasLtMatmulPreference_t pref = nullptr;
-    ck_blas(cublasLtMatmulPreferenceCreate(&pref), "gh200 pref");
-    ck_blas(
-        cublasLtMatmulPreferenceSetAttribute(
-            pref,
-            CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-            &lt_ws_bytes,
-            sizeof(lt_ws_bytes)
-        ),
-        "gh200 pref ws"
-    );
     constexpr int kHeurCands = 8;
     cublasLtMatmulHeuristicResult_t res[kHeurCands]{};
-    int returned = 0;
-    const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
-        lt_handle,
-        p.op_desc,
-        p.a_desc,
-        p.b_desc,
-        p.c_desc,
-        p.c_desc,
-        pref,
-        kHeurCands,
-        res,
-        &returned
-    );
-    (void)cublasLtMatmulPreferenceDestroy(pref);
-    if (hst == CUBLAS_STATUS_SUCCESS && returned > 0) {
-        const int n_chk = (returned < kHeurCands) ? returned : kHeurCands;
-        for (int i = 0; i < n_chk; ++i) {
-            if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= lt_ws_bytes &&
-                !algo_uses_inplace_reduction(res[i].algo)) {
-                p.algo = res[i].algo;
-                p.algo_ws_bytes = res[i].workspaceSize;
-                p.has_algo = true;
-                break;
-            }
+    // Query full cuBLASLt Hopper WGMMA heuristics (rejecting INPLACE) so warmup, ragged TC
+    // shapes, and HYDRA3_DISABLE_LT_AUTOTUNE=1 pick native Hopper WGMMA kernels without
+    // biasing dW toward non-WGMMA / 1x1 plans.
+    const int returned =
+        query_heuristics_filtered(lt_handle, p, lt_ws_bytes, kRedMaskAll, kHeurCands, res);
+    for (int i = 0; i < returned; ++i) {
+        if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= lt_ws_bytes &&
+            algo_allowed_for_key(res[i].algo, key.in_place_cd)) {
+            p.algo = res[i].algo;
+            p.algo_ws_bytes = res[i].workspaceSize;
+            p.has_algo = true;
+            break;
         }
     }
 
@@ -531,15 +658,16 @@ Gh200LtPlan build_heuristic_plan(
     const bool is_dw = (op_a == CUBLAS_OP_N && op_b == CUBLAS_OP_T);
     const bool is_fwd_or_dx = (op_b == CUBLAS_OP_N);
     const bool fixed_shape = is_dw
-        ? (((key.m % 16) == 0) && ((key.n % 16) == 0) && is_canonical_gh200_batch_dim(key.k))
+        ? (((key.m % 16) == 0) && (key.n > 0) && is_canonical_gh200_batch_dim(key.k))
         : (is_fwd_or_dx && ((key.m % 16) == 0) && ((key.k % 16) == 0) &&
            is_canonical_gh200_batch_dim(key.n));
+    const std::size_t min_flops = is_dw ? (std::size_t{16U} << 20U) : (std::size_t{64U} << 20U);
     const std::size_t a_bytes = static_cast<std::size_t>(key.lda) * a_cols * std::size_t{2U};
     const std::size_t b_bytes = static_cast<std::size_t>(key.ldb) * b_cols * std::size_t{2U};
     const std::size_t c_elem = (type_c == CUDA_R_32F) ? std::size_t{4U} : std::size_t{2U};
     const std::size_t c_bytes =
         static_cast<std::size_t>(key.ldc) * static_cast<std::size_t>(key.n) * c_elem;
-    p.eligible = fixed_shape && (flops >= (std::size_t{64U} << 20U)) &&
+    p.eligible = fixed_shape && (flops >= min_flops) &&
         ((a_bytes + b_bytes + c_bytes) <= (std::size_t{1024U} << 20U));
     if (p.eligible) {
         if (lt_autotune_disabled()) {
@@ -574,39 +702,35 @@ bool autotune_plan_algo(
     }
     p.autotuned = true;
 
+    const bool is_dw = (op_a == CUBLAS_OP_N && op_b == CUBLAS_OP_T);
     const Gh200DeviceSig sig = query_dev_sig(key.dev);
     if (try_load_cached_algo(lt_handle, lt_ws_bytes, sig, key, p)) {
         return true;
     }
 
-    cublasLtMatmulPreference_t pref = nullptr;
-    if (cublasLtMatmulPreferenceCreate(&pref) != CUBLAS_STATUS_SUCCESS) {
-        return true;
+    // Multi-query Hopper WGMMA candidate discovery (up to 128 deduplicated candidates):
+    //   1) Full MASK=0x7 FIRST (guarantees native Hopper WGMMA 2x1/1x2 cluster & split-K plans
+    //      like w_qgkv 128x160_2x1 and dW splitK_NTT are never truncated from the pool)
+    //   2) Single-kernel NONE w/ workspace (discovers extra Stream-K / persistent WGMMA plans)
+    //   3) Zero-workspace NONE (discovers fine-tile Hopper WGMMA hidden behind workspace plans)
+    constexpr int kMaxPool = 128;
+    cublasLtMatmulHeuristicResult_t pool[kMaxPool]{};
+    int pool_n = 0;
+    {
+        constexpr int kQ1Max = 64;
+        cublasLtMatmulHeuristicResult_t tmp[kQ1Max]{};
+        const int n1 =
+            query_heuristics_filtered(lt_handle, p, lt_ws_bytes, kRedMaskAll, kQ1Max, tmp);
+        pool_n =
+            append_unique_heuristics(pool, pool_n, kMaxPool, tmp, n1, lt_ws_bytes, key.in_place_cd);
+        const int n2 = query_heuristics_filtered(lt_handle, p, lt_ws_bytes, kRedNone, 32, tmp);
+        pool_n =
+            append_unique_heuristics(pool, pool_n, kMaxPool, tmp, n2, lt_ws_bytes, key.in_place_cd);
+        const int n3 = query_heuristics_filtered(lt_handle, p, 0U, kRedNone, 24, tmp);
+        pool_n =
+            append_unique_heuristics(pool, pool_n, kMaxPool, tmp, n3, lt_ws_bytes, key.in_place_cd);
     }
-    (void)cublasLtMatmulPreferenceSetAttribute(
-        pref,
-        CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-        &lt_ws_bytes,
-        sizeof(lt_ws_bytes)
-    );
-    // Evaluate up to 32 Hopper WGMMA heuristic candidates (cluster shapes, persistent tiles, split-K).
-    constexpr int kMaxCands = 32;
-    cublasLtMatmulHeuristicResult_t res[kMaxCands]{};
-    int returned = 0;
-    const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(
-        lt_handle,
-        p.op_desc,
-        p.a_desc,
-        p.b_desc,
-        p.c_desc,
-        p.c_desc,
-        pref,
-        kMaxCands,
-        res,
-        &returned
-    );
-    (void)cublasLtMatmulPreferenceDestroy(pref);
-    if (hst != CUBLAS_STATUS_SUCCESS || returned <= 1) {
+    if (pool_n <= 0) {
         return true;
     }
 
@@ -617,7 +741,11 @@ bool autotune_plan_algo(
     const std::size_t c_elem = (type_c == CUDA_R_32F) ? std::size_t{4U} : std::size_t{2U};
     const std::size_t c_bytes =
         static_cast<std::size_t>(key.ldc) * static_cast<std::size_t>(key.n) * c_elem;
-    const std::size_t total_bytes = a_bytes + b_bytes + c_bytes;
+    const bool distinct_cd = (key.in_place_cd == 0) && (beta != 0.0F);
+    const std::size_t b_off = align_up_256(a_bytes);
+    const std::size_t c_off = align_up_256(b_off + b_bytes);
+    const std::size_t d_off = distinct_cd ? align_up_256(c_off + c_bytes) : c_off;
+    const std::size_t total_bytes = d_off + c_bytes;
 
     ScopedDeviceBuf d_buf{stream};
     if (!d_buf.alloc(total_bytes)) {
@@ -631,17 +759,18 @@ bool autotune_plan_algo(
         (void)cudaMemsetAsync(d_scrub.ptr, 0x5A, kScrubBytes, stream);
     }
 
-    (void)cudaMemsetAsync(d_buf.ptr, 0x3C, a_bytes + b_bytes, stream);
+    (void)cudaMemsetAsync(d_buf.ptr, 0x3C, c_off, stream);
     (void)cudaMemsetAsync(
-        static_cast<std::uint8_t*>(d_buf.ptr) + a_bytes + b_bytes,
+        static_cast<std::uint8_t*>(d_buf.ptr) + c_off,
         0,
-        c_bytes,
+        total_bytes - c_off,
         stream
     );
     auto* base = static_cast<std::uint8_t*>(d_buf.ptr);
     const void* ta = base;
-    const void* tb = base + a_bytes;
-    void* tc = base + a_bytes + b_bytes;
+    const void* tb = base + b_off;
+    const void* tc_in = base + c_off;
+    void* td_out = base + d_off;
 
     ScopedCudaEvent e0{};
     ScopedCudaEvent e1{};
@@ -651,16 +780,17 @@ bool autotune_plan_algo(
 
     const unsigned int scrub_blocks = static_cast<unsigned int>(std::max(1, sig.sm_count) * 8);
     const float alpha = 1.0F;
-    float best_ms = 1.0e30F;
-    bool found_winner = false;
-    const int n_try = (returned < kMaxCands) ? returned : kMaxCands;
-    for (int i = 0; i < n_try; ++i) {
-        if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > lt_ws_bytes ||
-            algo_uses_inplace_reduction(res[i].algo)) {
-            continue;
+    std::uint32_t salt_seq = 1U;
+
+    auto time_cand = [&](const cublasLtMatmulAlgo_t& cand,
+                         std::size_t cand_ws,
+                         int warm_iters,
+                         int timed_iters,
+                         float& out_score_ms) -> bool {
+        if (cand_ws > lt_ws_bytes || !algo_allowed_for_key(cand, key.in_place_cd)) {
+            return false;
         }
-        bool warm_ok = true;
-        for (int w = 0; w < 2; ++w) {
+        for (int w = 0; w < warm_iters; ++w) {
             if (cublasLtMatmul(
                     lt_handle,
                     p.op_desc,
@@ -670,42 +800,38 @@ bool autotune_plan_algo(
                     tb,
                     p.b_desc,
                     &beta,
-                    tc,
+                    tc_in,
                     p.c_desc,
-                    tc,
+                    td_out,
                     p.c_desc,
-                    &res[i].algo,
+                    &cand,
                     lt_ws,
                     lt_ws_bytes,
                     stream
                 ) != CUBLAS_STATUS_SUCCESS) {
-                warm_ok = false;
-                break;
+                (void)cudaStreamSynchronize(stream);
+                (void)cudaGetLastError();
+                return false;
             }
         }
-        if (!warm_ok) {
-            continue;
-        }
         (void)cudaStreamSynchronize(stream);
-        constexpr int kIters = 5;
-        float samples[kIters]{};
-        bool ok = true;
-        for (int it = 0; it < kIters; ++it) {
+        constexpr int kMaxTimed = 5;
+        const int n_it = (timed_iters < kMaxTimed) ? timed_iters : kMaxTimed;
+        float samples[kMaxTimed]{};
+        for (int it = 0; it < n_it; ++it) {
             if (d_scrub.ptr != nullptr) {
                 v72_gh200_l2_scrub_kernel<<<scrub_blocks, 256U, 0U, stream>>>(
                     static_cast<uint4*>(d_scrub.ptr),
                     kScrubU4,
-                    static_cast<std::uint32_t>(i * 31 + it + 1)
+                    salt_seq++
                 );
                 if (cudaGetLastError() != cudaSuccess) {
-                    ok = false;
-                    break;
+                    return false;
                 }
             }
             if (cudaEventRecord(e0.ev, stream) != cudaSuccess) {
                 (void)cudaGetLastError();
-                ok = false;
-                break;
+                return false;
             }
             if (cublasLtMatmul(
                     lt_handle,
@@ -716,36 +842,294 @@ bool autotune_plan_algo(
                     tb,
                     p.b_desc,
                     &beta,
-                    tc,
+                    tc_in,
                     p.c_desc,
-                    tc,
+                    td_out,
                     p.c_desc,
-                    &res[i].algo,
+                    &cand,
                     lt_ws,
                     lt_ws_bytes,
                     stream
                 ) != CUBLAS_STATUS_SUCCESS) {
-                ok = false;
-                break;
+                (void)cudaStreamSynchronize(stream);
+                (void)cudaGetLastError();
+                return false;
             }
             if (cudaEventRecord(e1.ev, stream) != cudaSuccess ||
                 cudaEventSynchronize(e1.ev) != cudaSuccess ||
                 cudaEventElapsedTime(&samples[it], e0.ev, e1.ev) != cudaSuccess) {
                 (void)cudaGetLastError();
-                ok = false;
-                break;
+                return false;
             }
         }
-        if (ok) {
-            std::sort(samples, samples + kIters);
-            const float score_ms = samples[kIters / 2];  // Cold-L2 median
-            if (score_ms < best_ms) {
-                best_ms = score_ms;
-                p.algo = res[i].algo;
-                p.algo_ws_bytes = res[i].workspaceSize;
-                p.has_algo = true;
-                found_winner = true;
+        for (int i = 1; i < n_it; ++i) {
+            const float key_v = samples[i];
+            int j = i - 1;
+            while (j >= 0 && samples[j] > key_v) {
+                samples[j + 1] = samples[j];
+                --j;
             }
+            samples[j + 1] = key_v;
+        }
+        out_score_ms = samples[n_it / 2] + two_kernel_splitk_penalty_ms(cand);
+        return true;
+    };
+
+    auto check_cand = [&](const cublasLtMatmulAlgo_t& cand,
+                          cublasLtMatmulHeuristicResult_t& chk) noexcept -> bool {
+        return cublasLtMatmulAlgoCheck(
+                   lt_handle,
+                   p.op_desc,
+                   p.a_desc,
+                   p.b_desc,
+                   p.c_desc,
+                   p.c_desc,
+                   &cand,
+                   &chk
+               ) == CUBLAS_STATUS_SUCCESS &&
+            chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= lt_ws_bytes &&
+            algo_allowed_for_key(cand, key.in_place_cd);
+    };
+
+    struct RankedCand {
+        cublasLtMatmulAlgo_t algo{};
+        std::size_t ws_bytes = 0U;
+        float score_ms = 1.0e30F;
+    };
+
+    constexpr int kTopK = 8;
+    RankedCand top[kTopK]{};
+    int top_n = 0;
+
+    auto record_top = [&](const cublasLtMatmulAlgo_t& cand, std::size_t cand_ws, float score_ms) {
+        for (int i = 0; i < top_n; ++i) {
+            if (top[i].ws_bytes == cand_ws &&
+                std::memcmp(&top[i].algo, &cand, sizeof(cublasLtMatmulAlgo_t)) == 0) {
+                if (score_ms < top[i].score_ms) {
+                    top[i].score_ms = score_ms;
+                }
+                while (i > 0 && top[i].score_ms < top[i - 1].score_ms) {
+                    std::swap(top[i], top[i - 1]);
+                    --i;
+                }
+                return;
+            }
+        }
+        if (top_n < kTopK) {
+            top[top_n++] = RankedCand{cand, cand_ws, score_ms};
+            int i = top_n - 1;
+            while (i > 0 && top[i].score_ms < top[i - 1].score_ms) {
+                std::swap(top[i], top[i - 1]);
+                --i;
+            }
+        } else if (score_ms < top[kTopK - 1].score_ms) {
+            top[kTopK - 1] = RankedCand{cand, cand_ws, score_ms};
+            int i = kTopK - 1;
+            while (i > 0 && top[i].score_ms < top[i - 1].score_ms) {
+                std::swap(top[i], top[i - 1]);
+                --i;
+            }
+        }
+    };
+
+    // Stage 1: Cold-L2 3-iter screen over all deduplicated heuristic candidates.
+    for (int i = 0; i < pool_n; ++i) {
+        float sc = 1.0e30F;
+        if (time_cand(pool[i].algo, pool[i].workspaceSize, 1, 3, sc)) {
+            record_top(pool[i].algo, pool[i].workspaceSize, sc);
+        }
+    }
+    if (top_n <= 0) {
+        return true;
+    }
+
+    // Stage 2: Tall-K FP32 dW single-kernel NONE (sk=1) + COMPUTE_TYPE split-K sweep on top bases.
+    const bool tall_k_dw =
+        is_dw && type_c == CUDA_R_32F && key.k >= 4096 && key.m <= 2048 && key.n <= 2048;
+    if (tall_k_dw) {
+        cublasLtMatmulAlgo_t sk_bases[4]{};
+        int n_sk_bases = 0;
+        for (int i = 0; i < top_n && n_sk_bases < 4; ++i) {
+            std::int32_t sk_sup = 0;
+            if (get_algo_cap(top[i].algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT, sk_sup) &&
+                sk_sup != 0) {
+                sk_bases[n_sk_bases++] = top[i].algo;
+            }
+        }
+        constexpr std::int32_t kSplitKGrid[] = {2, 4, 6, 8, 12, 16, 24, 32};
+        for (int bi = 0; bi < n_sk_bases; ++bi) {
+            const cublasLtMatmulAlgo_t& base_algo = sk_bases[bi];
+            std::int32_t base_sk = 1;
+            (void)get_algo_cfg(base_algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, base_sk);
+            const std::uint32_t base_red = algo_reduction_scheme(base_algo);
+            if (base_sk > 1 || base_red != kRedNone) {
+                cublasLtMatmulAlgo_t cand = base_algo;
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, std::int32_t{1}) &&
+                    set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, kRedNone) &&
+                    check_cand(cand, chk)) {
+                    float sc = 1.0e30F;
+                    if (time_cand(cand, chk.workspaceSize, 1, 3, sc)) {
+                        record_top(cand, chk.workspaceSize, sc);
+                    }
+                }
+            }
+            std::uint32_t rmask = 0U;
+            if (get_algo_cap(base_algo, CUBLASLT_ALGO_CAP_REDUCTION_SCHEME_MASK, rmask) &&
+                (rmask & (kRedComputeType | kRedOutputType)) != 0U) {
+                const std::uint32_t sk_red =
+                    ((rmask & kRedComputeType) != 0U) ? kRedComputeType : kRedOutputType;
+                for (const std::int32_t sk : kSplitKGrid) {
+                    if (sk == base_sk && base_red == sk_red) {
+                        continue;
+                    }
+                    cublasLtMatmulAlgo_t cand = base_algo;
+                    cublasLtMatmulHeuristicResult_t chk{};
+                    if (set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, sk) &&
+                        set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, sk_red) &&
+                        check_cand(cand, chk)) {
+                        float sc = 1.0e30F;
+                        if (time_cand(cand, chk.workspaceSize, 1, 3, sc)) {
+                            record_top(cand, chk.workspaceSize, sc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 3: Hopper TMA cluster-shape sweep on top 4 finalists + CTA-swizzle probe on leader.
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+    {
+        constexpr std::uint16_t kClusters[] = {
+            static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x1x1),
+            static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x1x1),
+            static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x2x1),
+            static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x2x1),
+            static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_4x1x1),
+            static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_1x4x1),
+            static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_2x4x1),
+            static_cast<std::uint16_t>(CUBLASLT_CLUSTER_SHAPE_4x2x1),
+        };
+        cublasLtMatmulAlgo_t cl_bases[4]{};
+        const int n_cl_bases = (top_n < 4) ? top_n : 4;
+        for (int bi = 0; bi < n_cl_bases; ++bi) {
+            cl_bases[bi] = top[bi].algo;
+        }
+        for (int bi = 0; bi < n_cl_bases; ++bi) {
+            std::uint16_t orig_cl = 0U;
+            (void)get_algo_cfg(cl_bases[bi], CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, orig_cl);
+            for (const std::uint16_t cs : kClusters) {
+                if (cs == orig_cl) {
+                    continue;
+                }
+                cublasLtMatmulAlgo_t cand = cl_bases[bi];
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_CLUSTER_SHAPE_ID, cs) &&
+                    check_cand(cand, chk)) {
+                    float sc = 1.0e30F;
+                    if (time_cand(cand, chk.workspaceSize, 1, 3, sc)) {
+                        record_top(cand, chk.workspaceSize, sc);
+                    }
+                }
+            }
+        }
+    }
+#endif
+    // Probe supported TMA pipeline stage counts on narrow-K Fwd/dX (e.g. W=256/F=512 K=256..512)
+    // where shorter 3-4 stage pipelines can eliminate prologue/epilogue bubbles over default 5-7.
+    if (!is_dw && key.k <= 1024) {
+        cublasLtMatmulAlgo_t st_bases[2]{};
+        const int n_st_bases = (top_n < 2) ? top_n : 2;
+        for (int bi = 0; bi < n_st_bases; ++bi) {
+            st_bases[bi] = top[bi].algo;
+        }
+        for (int bi = 0; bi < n_st_bases; ++bi) {
+            std::size_t need_bytes = 0U;
+            if (cublasLtMatmulAlgoCapGetAttribute(
+                    &st_bases[bi],
+                    CUBLASLT_ALGO_CAP_STAGES_IDS,
+                    nullptr,
+                    0U,
+                    &need_bytes
+                ) != CUBLAS_STATUS_SUCCESS ||
+                need_bytes == 0U || (need_bytes % sizeof(std::uint32_t)) != 0U) {
+                continue;
+            }
+            constexpr std::size_t kMaxStagesCap = 32U;
+            if (need_bytes > kMaxStagesCap * sizeof(std::uint32_t)) {
+                continue;
+            }
+            std::uint32_t stage_ids[kMaxStagesCap]{};
+            std::size_t written = 0U;
+            if (cublasLtMatmulAlgoCapGetAttribute(
+                    &st_bases[bi],
+                    CUBLASLT_ALGO_CAP_STAGES_IDS,
+                    stage_ids,
+                    need_bytes,
+                    &written
+                ) != CUBLAS_STATUS_SUCCESS) {
+                continue;
+            }
+            const std::size_t n_stages = written / sizeof(std::uint32_t);
+            std::uint32_t orig_st = 0U;
+            (void)get_algo_cfg(st_bases[bi], CUBLASLT_ALGO_CONFIG_STAGES_ID, orig_st);
+            int tried = 0;
+            for (std::size_t si = 0U; si < n_stages && tried < 6; ++si) {
+                if (stage_ids[si] == orig_st ||
+                    stage_ids[si] == static_cast<std::uint32_t>(CUBLASLT_MATMUL_STAGES_UNDEFINED)) {
+                    continue;
+                }
+                cublasLtMatmulAlgo_t cand = st_bases[bi];
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_STAGES_ID, stage_ids[si]) &&
+                    check_cand(cand, chk)) {
+                    ++tried;
+                    float sc = 1.0e30F;
+                    if (time_cand(cand, chk.workspaceSize, 1, 3, sc)) {
+                        record_top(cand, chk.workspaceSize, sc);
+                    }
+                }
+            }
+        }
+    }
+    {
+        cublasLtMatmulAlgo_t sw_bases[2]{};
+        const int n_sw_bases = (top_n < 2) ? top_n : 2;
+        for (int bi = 0; bi < n_sw_bases; ++bi) {
+            sw_bases[bi] = top[bi].algo;
+        }
+        for (int bi = 0; bi < n_sw_bases; ++bi) {
+            std::uint32_t swiz_sup = 0U;
+            if (get_algo_cap(sw_bases[bi], CUBLASLT_ALGO_CAP_CTA_SWIZZLING_SUPPORT, swiz_sup) &&
+                swiz_sup != 0U) {
+                std::uint32_t orig_swiz = 0U;
+                (void)get_algo_cfg(sw_bases[bi], CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, orig_swiz);
+                const std::uint32_t flipped = (orig_swiz == 0U) ? 1U : 0U;
+                cublasLtMatmulAlgo_t cand = sw_bases[bi];
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (set_algo_cfg(cand, CUBLASLT_ALGO_CONFIG_CTA_SWIZZLING, flipped) &&
+                    check_cand(cand, chk)) {
+                    float sc = 1.0e30F;
+                    if (time_cand(cand, chk.workspaceSize, 1, 3, sc)) {
+                        record_top(cand, chk.workspaceSize, sc);
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 4: Final low-variance 5-iter cold-L2 re-score across top finalists.
+    float best_ms = 1.0e30F;
+    bool found_winner = false;
+    for (int i = 0; i < top_n; ++i) {
+        float sc = 1.0e30F;
+        if (time_cand(top[i].algo, top[i].ws_bytes, 2, 5, sc) && sc < best_ms) {
+            best_ms = sc;
+            p.algo = top[i].algo;
+            p.algo_ws_bytes = top[i].ws_bytes;
+            p.has_algo = true;
+            found_winner = true;
         }
     }
     if (found_winner) {
@@ -792,6 +1176,7 @@ void lt_gemm_bf16_gh200(
     if (cudaGetDevice(&dev) != cudaSuccess) {
         dev = 0;
     }
+    const int in_place_cd = (c_in == nullptr || c_in == d_out) ? 1 : 0;
     const Gh200LtKey key{
         m,
         n,
@@ -803,6 +1188,7 @@ void lt_gemm_bf16_gh200(
         static_cast<int>(op_b),
         type_c == CUDA_R_32F ? 1 : 0,
         beta != 0.0F ? 1 : 0,
+        in_place_cd,
         dev
     };
 
@@ -978,9 +1364,11 @@ void lt_gemm_bf16_gh200(
 
     const float alpha = 1.0F;
     const void* c_ptr = (c_in != nullptr) ? c_in : d_out;
-    // ARCH-U1: validate cached algo workspace requirement against active workspace capacity.
-    const cublasLtMatmulAlgo_t* algo_ptr =
-        (plan.has_algo && plan.algo_ws_bytes <= lt_ws_bytes) ? &plan.algo : nullptr;
+    // ARCH-U1: validate cached algo workspace & in-place/out-of-place eligibility before launch.
+    const cublasLtMatmulAlgo_t* algo_ptr = (plan.has_algo && plan.algo_ws_bytes <= lt_ws_bytes &&
+                                            algo_allowed_for_key(plan.algo, key.in_place_cd))
+        ? &plan.algo
+        : nullptr;
     const cublasStatus_t mst = cublasLtMatmul(
         lt_handle,
         plan.op_desc,

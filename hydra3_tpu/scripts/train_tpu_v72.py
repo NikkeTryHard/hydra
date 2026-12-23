@@ -26,7 +26,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -58,7 +58,9 @@ from hydra3_tpu.config import (
     V72RlConfig,
     detect_tpu_kernel_config,
     edm2_key_for_sigma,
+    infer_model_cfg_from_ckpt,
     parse_edm2_sigmas,
+    parse_multi_utility_mix,
     payoff_vector,
     resolve_default_vgrp_ckpt,
 )
@@ -81,7 +83,14 @@ from hydra3_tpu.safetensors_io import (
     save_opt_state_numpy,
     save_safetensors_numpy,
 )
-from hydra3_tpu.trainer import Hydra3TpuTrainer, make_initial_train_state
+from hydra3_tpu.trainer import (
+    Hydra3TpuTrainer,
+    ensure_actor_qpub_params,
+    ensure_draw_cv37_params,
+    make_initial_train_state,
+    prune_edm2_step_snapshots,
+)
+from safetensors import safe_open as st_safe_open
 
 
 def _resolve_git_sha() -> str:
@@ -318,15 +327,24 @@ def create_mahcu_tpu_pool(
 
 
 def _normalize_pfsp_tier(scores: np.ndarray, mass: float, min_slot_weight: float) -> np.ndarray:
-    """Normalize positive tier scores to exact `mass` while enforcing a per-slot floor."""
+    """Normalize positive tier scores to exact `mass` while enforcing a per-slot floor.
+
+    If all slots in the tier are zeroed (`sum(scores) <= 1e-12`), returns all-zero weights
+    so callers route that mass back to Live Self-Play instead of reverting to 1/m uniform.
+    """
     m = int(scores.size)
     if m <= 0 or mass <= 0.0:
         return np.zeros((max(0, m),), dtype=np.float64)
-    floor_each = min(max(0.0, float(min_slot_weight)), float(mass) / float(m))
-    rem_mass = max(0.0, float(mass) - float(m) * floor_each)
-    s_sum = float(np.sum(scores))
-    probs = (scores / s_sum) if s_sum > 0.0 else np.full((m,), 1.0 / float(m), dtype=np.float64)
-    return floor_each + rem_mass * probs
+    s_pos = np.maximum(np.asarray(scores, dtype=np.float64), 0.0)
+    s_sum = float(np.sum(s_pos))
+    if s_sum <= 1.0e-12:
+        return np.zeros((m,), dtype=np.float64)
+    active = s_pos > 0.0
+    n_act = int(np.count_nonzero(active))
+    floor_each = min(max(0.0, float(min_slot_weight)), float(mass) / float(n_act))
+    rem_mass = max(0.0, float(mass) - float(n_act) * floor_each)
+    probs = s_pos / s_sum
+    return np.where(active, floor_each + rem_mass * probs, 0.0)
 
 
 _DEFAULT_STYLE4: tuple[float, float, float, float] = (0.25, 0.20, 0.02, 0.13)
@@ -477,6 +495,88 @@ def _select_4d_style_evict_idx(slot_style4: list[list[float]], n_pinned_anchors:
     return best_idx
 
 
+def _is_league_mature(
+    *,
+    from_scratch: bool,
+    has_external_anchor: bool,
+    gen: int,
+    league_min_gen: int,
+    metrics: Mapping[str, Any],
+) -> bool:
+    """Gate self-play league snapshot admission on maturity & non-degenerate play style (P0-5 L1)."""
+    if (not from_scratch) or has_external_anchor:
+        return True
+    if int(gen) < int(league_min_gen):
+        return False
+    win_take = float(metrics.get("win_take_ratio", 0.0))
+    hero_call_cur = float(metrics.get("hero_call_rate", 1.0))
+    hero_riichi_cur = float(metrics.get("hero_riichi_rate", 0.0))
+    return (win_take >= 0.85) and (hero_call_cur <= 0.55) and (hero_riichi_cur >= 0.15)
+
+
+def _select_league_evict_idx(
+    slot_pl_sum: Sequence[float],
+    slot_eff_n: Sequence[float],
+    slot_style4: list[list[float]],
+    n_pinned_anchors: int,
+    *,
+    eb_prior_n: float = 50.0,
+    dom_min_eff_n: float = 40.0,
+    dom_pl_thr: float = 15.0,
+) -> int:
+    """Dominance-first league eviction (P0-5 L2): evict highest `pl_hat > +15` (`eff_n >= 40`) before 4D style."""
+    n = min(len(slot_pl_sum), len(slot_eff_n), len(slot_style4))
+    start_i = max(0, int(n_pinned_anchors))
+    if n <= start_i + 1:
+        return min(start_i, max(0, n - 1))
+    prior_n = max(float(eb_prior_n), 1.0e-6)
+    best_dom_idx = -1
+    best_dom_pl = float("-inf")
+    for i in range(start_i, n - 1):
+        en = float(slot_eff_n[i])
+        pl_hat = float(slot_pl_sum[i]) / (en + prior_n)
+        if (
+            en >= float(dom_min_eff_n)
+            and pl_hat > float(dom_pl_thr)
+            and pl_hat > best_dom_pl + 1.0e-12
+        ):
+            best_dom_pl = pl_hat
+            best_dom_idx = i
+    if best_dom_idx >= 0:
+        return best_dom_idx
+    return _select_4d_style_evict_idx(slot_style4, start_i)
+
+
+def _find_proactive_purge_idx(
+    slot_pl_sum: Sequence[float],
+    slot_eff_n: Sequence[float],
+    n_pinned_anchors: int,
+    *,
+    eb_prior_n: float = 50.0,
+    purge_min_eff_n: float = 80.0,
+    purge_pl_thr: float = 25.0,
+) -> int | None:
+    """Return highest-`pl_hat` dominated dynamic slot (`eff_n >= 80 & pl_hat > +25`) to purge (P0-5 L2)."""
+    n = min(len(slot_pl_sum), len(slot_eff_n))
+    start_i = max(0, int(n_pinned_anchors))
+    if n <= max(1, start_i):
+        return None
+    prior_n = max(float(eb_prior_n), 1.0e-6)
+    best_idx: int | None = None
+    best_pl = float("-inf")
+    for i in range(start_i, n):
+        en = float(slot_eff_n[i])
+        pl_hat = float(slot_pl_sum[i]) / (en + prior_n)
+        if (
+            en >= float(purge_min_eff_n)
+            and pl_hat > float(purge_pl_thr)
+            and pl_hat > best_pl + 1.0e-12
+        ):
+            best_pl = pl_hat
+            best_idx = i
+    return best_idx
+
+
 def _update_league_slot_stats(
     slot_pl_sum: list[float],
     slot_eff_n: list[float],
@@ -537,17 +637,17 @@ def _compute_pfsp_weights(
     pl_scale: float = 5.5,
     pfsp_power: float = 3.0,
     c_ucb: float = 0.25,
-    lam_shor: float = 0.80,
+    lam_shor: float = 0.75,
     min_slot_weight: float | None = None,
     min_anchor_weight: float = 0.04,
-    min_dynamic_weight: float = 0.02,
+    min_dynamic_weight: float = 0.0,
     anchor_relax_pl: float = 25.0,
     anchor_relax_span: float = 25.0,
     anchor_weight_floor: float = 0.40,
 ) -> np.ndarray:
-    """Calibrated SHOR-PSRO / AlphaStar PFSP weights (adaptive hard-first + UCB or static)."""
-    if n_pool <= 1:
-        return np.ones((max(1, n_pool),), dtype=np.float64)
+    """Calibrated SHOR-PSRO / AlphaStar PFSP weights (adaptive hard-first + dom_gate + UCB or static)."""
+    if n_pool <= 0:
+        return np.zeros((0,), dtype=np.float64)
     k_anc = min(n_pool, max(0, int(n_anchors))) if has_anchor else 0
 
     if str(mode).strip().lower() == "adaptive":
@@ -569,11 +669,20 @@ def _compute_pfsp_weights(
         z = np.clip(pl_hat / max(float(pl_scale), 1.0e-6), -30.0, 30.0)
         p_win = 1.0 / (1.0 + np.exp(-z))
         f_hard = (1.0 - p_win) ** float(pfsp_power)
-        f_mean = max(float(np.mean(f_hard)), 1.0e-9)
+        dom_gate = np.where(
+            eff_n >= 40.0,
+            np.exp(-np.maximum(0.0, pl_hat - 15.0) / 5.0),
+            1.0,
+        )
+        dom_gate = np.where((eff_n >= 60.0) & (pl_hat > 25.0), 0.0, dom_gate)
+        if k_anc > 0:
+            dom_gate[:k_anc] = np.maximum(dom_gate[:k_anc], 0.05)
+        f_hard_gated = f_hard * dom_gate
+        f_mean = max(float(np.mean(f_hard_gated)), 1.0e-9)
         total_eff_n = float(np.sum(eff_n))
         ucb = float(c_ucb) * np.sqrt(np.log(total_eff_n + 2.0) / (eff_n + 10.0))
         lam = min(1.0, max(0.0, float(lam_shor)))
-        scores = lam * (f_hard / f_mean) + (1.0 - lam) * (1.0 + ucb)
+        scores = lam * (f_hard_gated / f_mean) + (1.0 - lam) * dom_gate * (1.0 + ucb)
 
         if min_slot_weight is not None:
             floor_anc = max(0.0, float(min_slot_weight))
@@ -599,7 +708,10 @@ def _compute_pfsp_weights(
             w = np.zeros((n_pool,), dtype=np.float64)
             w[:k_anc] = _normalize_pfsp_tier(scores[:k_anc], aw, floor_anc)
             w[k_anc:] = _normalize_pfsp_tier(scores[k_anc:], 1.0 - aw, floor_dyn)
-        return w / float(np.sum(w))
+        return w
+
+    if n_pool <= 1:
+        return np.ones((1,), dtype=np.float64)
 
     if k_anc <= 0:
         # From-scratch dynamic self-play pool: NEVER pin index 0 forever at 35%!
@@ -846,10 +958,30 @@ _PRESET_CHOICES: tuple[str, ...] = (
     "fast12m",
     "5m",
     "5m_clean",
+    "5m_rec",
+    "5m_loop222",
+    "w384_loop220",
+    "5m_d8",
     "6m",
     "4m",
     "4m_nogru",
 )
+
+
+def _infer_ckpt_model_cfg(ckpt_path: str | Path) -> V72ModelConfig:
+    """Infer full `V72ModelConfig` (preset, wire, S3, directed_graph_bias, etc.) from safetensors."""
+    with st_safe_open(str(ckpt_path), framework="numpy") as fh:
+        keys = list(fh.keys())
+        shapes = {k: tuple(int(d) for d in fh.get_slice(k).get_shape()) for k in keys}
+        raw_meta = fh.metadata()
+        metadata = dict(raw_meta) if raw_meta else {}
+    return infer_model_cfg_from_ckpt(
+        keys,
+        shapes,
+        preset="auto",
+        is_priv_qcritic=False,
+        metadata=metadata,
+    )
 
 
 def _cli_flag_explicit(argv: Sequence[str], *flags: str) -> bool:
@@ -1088,10 +1220,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--league-pfsp-t-pl", type=float, default=5.5)
     p.add_argument("--league-pfsp-power", type=float, default=3.0)
     p.add_argument("--league-pfsp-c-ucb", type=float, default=0.25)
-    p.add_argument("--league-pfsp-lam-shor-start", type=float, default=0.80)
-    p.add_argument("--league-pfsp-lam-shor-end", type=float, default=0.55)
+    p.add_argument("--league-pfsp-lam-shor-start", type=float, default=0.75)
+    p.add_argument("--league-pfsp-lam-shor-end", type=float, default=0.95)
     p.add_argument("--league-min-anchor-weight", type=float, default=0.04)
-    p.add_argument("--league-min-dynamic-weight", type=float, default=0.02)
+    p.add_argument("--league-min-dynamic-weight", type=float, default=0.0)
     p.add_argument("--league-deficit-draw-prob", type=float, default=0.50)
     p.add_argument("--league-snapshot-every", type=int, default=160)
     p.add_argument("--league-max-pool", type=int, default=8)
@@ -1099,7 +1231,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--league-min-gen",
         type=int,
         default=320,
-        help="Minimum gen before admitting self-play snapshots on --from-scratch (requires win_take_ratio >= 0.85)",
+        help=(
+            "Minimum gen before admitting self-play snapshots on --from-scratch "
+            "(defaults to 1280 when --from-scratch is set without explicit --league-min-gen; "
+            "requires win_take_ratio >= 0.85, hero_call_rate <= 0.55, hero_riichi_rate >= 0.15)"
+        ),
     )
     p.add_argument("--gens", type=int, default=2560)
     p.add_argument("--start-gen", type=int, default=1)
@@ -1135,6 +1271,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--lr-min-ratio", type=float, default=0.20)
     p.add_argument("--muon-lr-ratio", type=float, default=3.0)
+    p.add_argument(
+        "--core-muon-lr-mult",
+        type=float,
+        default=0.0,
+        help="Tied-core Region-A/b_graph LR mult (0.0 => auto 1/sqrt(rec_loops) when looped, else 1.0)",
+    )
+    p.add_argument(
+        "--loop-kd-weight",
+        type=float,
+        default=0.0,
+        help="RLTT intermediate loop self-distillation KL(sg(pi^K)||pi^k) weight (0.0 => off)",
+    )
     p.add_argument(
         "--muon-wd",
         type=float,
@@ -1250,6 +1398,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Stage S2 TQL sub-batch size sliced from PrivQ minibatch (default 64)",
     )
     p.add_argument(
+        "--b1-weight",
+        type=float,
+        default=0.10,
+        help="Actor B1_CD1 belief auxiliary head loss weight (default 0.10)",
+    )
+    p.add_argument(
+        "--b2-weight",
+        type=float,
+        default=0.05,
+        help="Actor B2 wait/danger belief auxiliary head loss weight (default 0.05)",
+    )
+    p.add_argument(
+        "--adv-clip",
+        type=float,
+        default=5.0,
+        help="Symmetric clamp on scaled A_q advantages (default 5.0; raise to 8.0 at adv_fixed_scale=0.33)",
+    )
+    p.add_argument(
         "--reading-target-weight",
         type=float,
         default=0.0,
@@ -1325,6 +1491,149 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     p.add_argument(
+        "--edm2-snap-every",
+        type=int,
+        default=0,
+        help="MRG-0: >0 => persist step-tagged actor.edm2_<sig>.genXXXXX.safetensors snapshots",
+    )
+    p.add_argument(
+        "--edm2-max-snaps",
+        type=int,
+        default=16,
+        help="MRG-0: ring cap on retained step-tagged EDM2 snapshot timestamps (default 16)",
+    )
+    p.add_argument(
+        "--actor-qpub-rank4-weight",
+        type=float,
+        default=0.0,
+        help="ABC-1b: >0 (e.g. 0.05) => Actor [4, W] on-policy Q_pub rank4 aux head weight",
+    )
+    p.add_argument(
+        "--actor-qpub-p0",
+        type=float,
+        default=0.05,
+        help="ABC-1b: soft behavior tail gate threshold min(1, pi_old / p0) (default 0.05)",
+    )
+    p.add_argument(
+        "--actor-qpub-mode",
+        default="beh_p0",
+        choices=("beh_p0", "taken_only"),
+        help="ABC-1b: action weighting mode ('beh_p0' Rao-Blackwellized or 'taken_only')",
+    )
+    p.add_argument(
+        "--actor-vh-priv-blend",
+        type=float,
+        default=0.0,
+        help="ABC-2: >0 (e.g. 0.50) => soft PrivV_ema Rank4+HLGauss blend into ActorVH",
+    )
+    p.add_argument(
+        "--imag-deal-anti",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="VR-3: 68-swap antithetic paired opening-deal reshuffle (M=8 -> M_eff~11)",
+    )
+    p.add_argument(
+        "--aivat-v28",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="VR-3 A6a: pruned collinear 7d/Mr + 9 O(37) Red-5/shanten-neutral/genbutsu channels",
+    )
+    p.add_argument(
+        "--aivat-use-vgrp",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="VR-3 A6a: strictly G^-_k-measurable H3GRP2 dV_grp/d_pts Oorasu Jacobian scaling",
+    )
+    p.add_argument(
+        "--aivat-vgrp-ckpt",
+        default="",
+        help="VR-3 A6a: optional path to H3GRP2 binary for --aivat-use-vgrp",
+    )
+    p.add_argument(
+        "--aivat-oos-shrink",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="VR-3 A6a: split lagged OOS shrinkage gate (gamma_chance vs gamma_state)",
+    )
+    p.add_argument(
+        "--vr3-opp-cv-4cat",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="VR-3 A6b: 4-category joint score-weighted opp_cv inside VR-2 Ridge",
+    )
+    p.add_argument(
+        "--vr3-otb-baseline",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="VR-3 A6a: opt-in OTB (2602.07078) post-scan state/Kuba baseline",
+    )
+    p.add_argument(
+        "--draw-cv37-weight",
+        type=float,
+        default=0.0,
+        help="VR-3 A6c: >0 (e.g. 0.25) => DrawCV-37 detached 37-tile next-draw CV head weight",
+    )
+    p.add_argument(
+        "--draw-cv37-lr-mult",
+        type=float,
+        default=2.0,
+        help="VR-3 A6c: Region-B AdamW LR multiplier on detached draw_cv37.* head (default 2.0)",
+    )
+    p.add_argument(
+        "--s34-reset-prob",
+        type=float,
+        default=0.0,
+        help="D3: >0 (e.g. 0.50) => seed completed non-heldout lanes from S3/4 archive (crn_group==1)",
+    )
+    p.add_argument(
+        "--s34-archive-cap",
+        type=int,
+        default=8192,
+        help="D3: bounded ring capacity of archived South-3/4 kyoku start specs (default 8192)",
+    )
+    p.add_argument(
+        "--actor-gpa-mu-x",
+        type=float,
+        default=0.0,
+        help="MRG-2: Smooth GPA outer mu_x in (0, 1) (e.g. 0.9866; <=0 disables GPA)",
+    )
+    p.add_argument(
+        "--actor-gpa-mu-y",
+        type=float,
+        default=0.0,
+        help="MRG-2: Smooth GPA outer mu_y in (0, 1] (e.g. 0.65; <=0 disables GPA)",
+    )
+    p.add_argument(
+        "--use-hbspo",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="D2: coupled asymmetric Huber-bounded SPO surrogate (active on mb >= 2)",
+    )
+    p.add_argument(
+        "--hbspo-eps-mult",
+        type=float,
+        default=1.4,
+        help="D2: h_BSPO_v2 trust-region epsilon widening multiplier (default 1.4)",
+    )
+    p.add_argument(
+        "--hbspo-r-max",
+        type=float,
+        default=2.0,
+        help="D2: h_BSPO_v2 upper ratio cap r_max (default 2.0)",
+    )
+    p.add_argument(
+        "--ema-beta-start",
+        type=float,
+        default=-1.0,
+        help="D2: >=0 (e.g. 0.9606) => linearly ramp actor ema_beta_start -> ema_beta",
+    )
+    p.add_argument(
+        "--ema-beta-ramp-gens",
+        type=int,
+        default=640,
+        help="D2: linear ramp horizon in RL gens for --ema-beta-start -> --ema-beta (default 640)",
+    )
+    p.add_argument(
         "--adv-fixed-scale",
         type=float,
         default=0.0,
@@ -1358,6 +1667,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("arena", "tenhou", "mean_rank", "chase1", "avoid4"),
     )
     p.add_argument("--lambda-4th", type=float, default=8.5)
+    p.add_argument(
+        "--multi-utility-mix",
+        type=str,
+        default="",
+        help=(
+            "Optional multi-utility profile mix (e.g. 'arena:0.5,miai_a:0.2,miai_b:0.15,avoid4:0.15'; "
+            "empty => single --utility-mode)"
+        ),
+    )
+    p.add_argument(
+        "--ctde-priv-u4",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Expose per-seat utility context to CTDE PrivQCritic when --multi-utility-mix is active (default True)",
+    )
     p.add_argument("--score-shaping-weight", type=float, default=0.0)
     p.add_argument(
         "--open-win-bonus",
@@ -1448,6 +1772,36 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--adam-wd", type=float, default=0.01, help="Decoupled Region-B Cautious-AdamW weight decay"
     )
     p.add_argument("--critic-wd", type=float, default=0.03)
+    p.add_argument(
+        "--critic-l2-init-wd",
+        type=float,
+        default=0.0,
+        help=">0 => decoupled L2-Init decay on PrivQCritic toward privq_init.safetensors (exempts w_sb1/2)",
+    )
+    p.add_argument(
+        "--actor-l2-init-wd",
+        type=float,
+        default=0.0,
+        help=">0 => decoupled L2-Init decay on Actor toward actor_init.safetensors",
+    )
+    p.add_argument(
+        "--q-huber-delta",
+        type=float,
+        default=0.0,
+        help=">0 => smooth Huber(delta) on PrivQ Q-MSE & TV Q-MSE (0.0 => exact 0.5*err^2)",
+    )
+    p.add_argument(
+        "--q-rk4-weight",
+        type=float,
+        default=0.25,
+        help="PrivQ distributional rank-4 CE loss weight (default: 0.25)",
+    )
+    p.add_argument(
+        "--q-mse-weight",
+        type=float,
+        default=1.50,
+        help="PrivQ scalar Q-MSE/Huber loss weight (default: 1.50)",
+    )
     p.add_argument(
         "--actor-anchor-wd",
         type=float,
@@ -1810,6 +2164,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if _cli_flag_explicit(raw_argv, cli_flag):
             explicit_arch_flags.add(attr_name)
     args._explicit_arch_flags = frozenset(explicit_arch_flags)
+    explicit_league_min_gen = _cli_flag_explicit(raw_argv, "--league-min-gen")
+    args._explicit_league_min_gen = explicit_league_min_gen
+    if bool(args.from_scratch) and (not explicit_league_min_gen):
+        args.league_min_gen = 1280
     explicit_skip_vh = _cli_flag_explicit(
         raw_argv, "--skip-actor-value-head", "--no-skip-actor-value-head"
     )
@@ -1904,6 +2262,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
     if float(args.muon_wd) < 0.0:
         raise ValueError(f"--muon-wd must be >= 0, got {args.muon_wd}")
+    for _l2_flag, _l2_val in (
+        ("--critic-l2-init-wd", float(args.critic_l2_init_wd)),
+        ("--actor-l2-init-wd", float(args.actor_l2_init_wd)),
+        ("--q-huber-delta", float(args.q_huber_delta)),
+        ("--q-rk4-weight", float(args.q_rk4_weight)),
+        ("--q-mse-weight", float(args.q_mse_weight)),
+    ):
+        if (not np.isfinite(_l2_val)) or _l2_val < 0.0:
+            raise ValueError(f"{_l2_flag} must be finite and >= 0, got {_l2_val}")
+    if str(args.multi_utility_mix).strip():
+        parse_multi_utility_mix(args.multi_utility_mix)
     if float(args.b2_pos_weight) <= 0.0:
         raise ValueError(f"--b2-pos-weight must be > 0, got {args.b2_pos_weight}")
     if float(args.kl_riichi_dama_beta) < 0.0:
@@ -1977,6 +2346,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError(f"--clip-min must be finite and >= 0, got {args.clip_min}")
     if (not np.isfinite(float(args.kl_ema_power))) or float(args.kl_ema_power) < 0.0:
         raise ValueError(f"--kl-ema-power must be finite and >= 0, got {args.kl_ema_power}")
+    if (not np.isfinite(float(args.core_muon_lr_mult))) or float(args.core_muon_lr_mult) < 0.0:
+        raise ValueError(
+            f"--core-muon-lr-mult must be finite and >= 0, got {args.core_muon_lr_mult}"
+        )
+    if (not np.isfinite(float(args.loop_kd_weight))) or float(args.loop_kd_weight) < 0.0:
+        raise ValueError(f"--loop-kd-weight must be finite and >= 0, got {args.loop_kd_weight}")
     if (not np.isfinite(float(args.kl_unif_fwd_scale_end))) or float(
         args.kl_unif_fwd_scale_end
     ) < 0.0:
@@ -2049,6 +2424,7 @@ def _check_alerts(
     )
     recent = (hist[-9:] if hist else []) + [m]
     recent5 = recent[-5:]
+    recent20 = (hist[-19:] if hist else []) + [m]
     stepped_recent = [
         x
         for x in recent
@@ -2175,23 +2551,40 @@ def _check_alerts(
     if (
         actor_stepped
         and g >= min_fork_gen
-        and len(recent) >= 5
-        and m.get("fork_unif_valid", 0.0) >= 16.0
-        and m.get("fork_unif_nz", 1.0) > 0.0
+        and len(recent20) >= 16
+        and float(m.get("fork_unif_valid", 0.0)) >= 16.0
+        and float(m.get("fork_unif_nz", 0.0)) > 0.0
         and "fork_sign_acc" in m
     ):
-        nz_recent = [x for x in recent if x.get("fork_unif_nz", 1.0) > 0.0]
-        if len(nz_recent) >= 5:
-            fsa_mean = sum(x.get("fork_sign_acc", 0.5) for x in nz_recent) / len(nz_recent)
-            fsl_mean = sum(x.get("fork_gap_slope", 0.0) for x in nz_recent) / len(nz_recent)
-            if fsa_mean < 0.40 and fsl_mean < 0.0:
+        nz_recent20 = [
+            x
+            for x in recent20
+            if ("fork_sign_acc" in x)
+            and float(x.get("fork_unif_valid", 0.0)) >= 16.0
+            and float(x.get("fork_unif_nz", 0.0)) > 0.0
+        ]
+        tot_unif_nz = sum(float(x.get("fork_unif_nz", 0.0)) for x in nz_recent20)
+        if len(nz_recent20) >= 16 and tot_unif_nz >= 256.0:
+            fsa_mean = sum(float(x.get("fork_sign_acc", 0.5)) for x in nz_recent20) / len(
+                nz_recent20
+            )
+            fsl_med = float(np.median([float(x.get("fork_gap_slope", 0.0)) for x in nz_recent20]))
+            strat_vals: list[float] = []
+            for x in nz_recent20:
+                sv = x.get("strat_fork_sign_acc", x.get("strat_fsign"))
+                if sv is not None and float(x.get("fork_strat_valid", 1.0)) > 0.0:
+                    strat_vals.append(float(sv))
+            strat_confirmed = (
+                True if not strat_vals else ((sum(strat_vals) / len(strat_vals)) < 0.50)
+            )
+            if fsa_mean < 0.40 and fsl_med < 0.0 and strat_confirmed:
                 alerts.append(
                     {
                         "level": "RED",
                         "rule": "fork_sign_inverted",
                         "gen": g,
                         "val": fsa_mean,
-                        "slope": fsl_mean,
+                        "slope": fsl_med,
                     }
                 )
             elif fsa_mean < 0.46:
@@ -2201,7 +2594,7 @@ def _check_alerts(
                         "rule": "fork_sign_low",
                         "gen": g,
                         "val": fsa_mean,
-                        "slope": fsl_mean,
+                        "slope": fsl_med,
                     }
                 )
 
@@ -2327,6 +2720,29 @@ def _cfg_meta_flags(cfg: V72ModelConfig) -> dict[str, bool]:
     }
 
 
+def _validate_wave4_startup_args(args: argparse.Namespace) -> None:
+    """Enforce fail-fast Wave-4 startup invariants (after parse_args auto-clear of skip_actor_value_head)."""
+    use_actor_gpa = bool(float(args.actor_gpa_mu_x) > 0.0 and float(args.actor_gpa_mu_y) > 0.0)
+    if use_actor_gpa and args.enable_hyperball:
+        raise ValueError("Smooth GPA incompatible with Soft-Hyperball")
+    if float(args.s34_reset_prob) > 0.0 and int(args.crn_group) != 1:
+        raise ValueError(
+            f"--s34-reset-prob={args.s34_reset_prob} requires --crn-group 1 "
+            f"(got --crn-group {args.crn_group})"
+        )
+    if float(args.draw_cv37_weight) > 0.0 and (not bool(args.privq_factorization_a)):
+        raise ValueError(
+            "--draw-cv37-weight > 0 requires --privq-factorization-a "
+            "to prevent future-wall leakage in PrivQ features."
+        )
+    if float(args.actor_vh_priv_blend) > 0.0 and bool(args.skip_actor_value_head):
+        raise ValueError(
+            "--actor-vh-priv-blend > 0 conflicts with --skip-actor-value-head; "
+            "pass --no-skip-actor-value-head or positive --actor-rank4-weight / "
+            "--actor-hlgauss-weight."
+        )
+
+
 def _build_ckpt_metadata(
     *,
     git_sha: str,
@@ -2347,6 +2763,7 @@ def _build_ckpt_metadata(
     directed_graph_bias: bool = False,
     enable_boardmix: bool = False,
     enable_cand_direct: bool = False,
+    b2_pos_weight: float | None = None,
 ) -> dict[str, str]:
     wv_i = int(wire_version)
     max_ev_i = 96 if wv_i >= 7 else 72
@@ -2372,6 +2789,8 @@ def _build_ckpt_metadata(
         "b1_norm_unseen": "true",
         "b1_norm_90": "exact_n_unseen",
     }
+    if b2_pos_weight is not None:
+        meta["b2_pos_weight"] = str(float(b2_pos_weight))
     if canary_hash:
         meta["canary_logit_hash"] = canary_hash
     if style4 is not None and len(style4) == 4:
@@ -2427,6 +2846,9 @@ def main() -> None:
     init_privq_ema_path = args.init_privq_ema
     init_eval_ema_path = args.init_eval_ema
     init_kl_ref_path = ""
+    init_privq_init_path = ""
+    init_actor_init_path = ""
+    init_actor_gpa_z_path = ""
     edm2_sigmas = parse_edm2_sigmas(args.edm2_sigmas, expected_count=2)
     edm2_sigma_by_key: dict[str, float] = {edm2_key_for_sigma(s): s for s in edm2_sigmas}
     init_edm2_paths: dict[str, str] = {}
@@ -2489,6 +2911,12 @@ def main() -> None:
             init_eval_ema_path = str(verified_paths["actor.eval_ema.safetensors"])
         if "actor.kl_ref.safetensors" in verified_paths:
             init_kl_ref_path = str(verified_paths["actor.kl_ref.safetensors"])
+        if "privq_init.safetensors" in verified_paths:
+            init_privq_init_path = str(verified_paths["privq_init.safetensors"])
+        if "actor_init.safetensors" in verified_paths:
+            init_actor_init_path = str(verified_paths["actor_init.safetensors"])
+        if "actor.gpa_z.safetensors" in verified_paths:
+            init_actor_gpa_z_path = str(verified_paths["actor.gpa_z.safetensors"])
         for edm2_k in edm2_sigma_by_key:
             edm2_fn = f"actor.{edm2_k}.safetensors"
             if edm2_fn in verified_paths:
@@ -2508,6 +2936,9 @@ def main() -> None:
             f"stage=({stage_start_gen},{stage_target_gens}) best_s1={best_s1_pl120:+.2f}",
             flush=True,
         )
+
+    if from_scratch and (not getattr(args, "_explicit_league_min_gen", False)):
+        args.league_min_gen = 1280
 
     # P2-08 Stage-Relative WSD & ProRL New-Stage Reset:
     # Only reset when --new-stage is passed AND NOT resuming an already-started run in the same out_dir!
@@ -2535,6 +2966,9 @@ def main() -> None:
         init_privq_ema_path = ""
         init_eval_ema_path = ""
         init_kl_ref_path = ""
+        init_privq_init_path = ""
+        init_actor_init_path = ""
+        init_actor_gpa_z_path = ""
         init_edm2_paths.clear()
         resumed_trainer_state = None
         print(
@@ -2578,6 +3012,15 @@ def main() -> None:
             opd_mode=args.opd_mode,
             repo_root=repo_root,
         )
+    if args.aivat_use_vgrp and (not args.aivat_vgrp_ckpt) and (not args.vgrp_ckpt):
+        repo_root = Path(__file__).resolve().parents[2]
+        args.aivat_vgrp_ckpt = resolve_default_vgrp_ckpt(
+            preset=args.preset,
+            opd_mode="hybrid_4ply",
+            repo_root=repo_root,
+        )
+    use_actor_gpa = bool(float(args.actor_gpa_mu_x) > 0.0 and float(args.actor_gpa_mu_y) > 0.0)
+    _validate_wave4_startup_args(args)
     if is_hybrid_opd and args.vgrp_ckpt and Path(args.vgrp_ckpt).name == "grp_v71.bin":
         raise ValueError(
             "--opd-mode hybrid_4ply requires an H3GRP2 binary and never loads legacy "
@@ -2597,6 +3040,8 @@ def main() -> None:
         )
 
     privq_preset = args.privq_preset or args.preset
+    want_actor_qpub = float(args.actor_qpub_rank4_weight) > 0.0
+    want_draw_cv37 = float(args.draw_cv37_weight) > 0.0
     actor_cfg = V72ModelConfig.from_preset(
         args.preset,
         is_priv_qcritic=False,
@@ -2605,6 +3050,7 @@ def main() -> None:
         directed_graph_bias=bool(args.directed_graph_bias),
         enable_boardmix=bool(args.enable_boardmix),
         enable_cand_direct=bool(args.cand_direct),
+        enable_actor_q_pub_rank4=want_actor_qpub,
     )
     privq_cfg = V72ModelConfig.from_preset(
         privq_preset,
@@ -2615,18 +3061,28 @@ def main() -> None:
         directed_graph_bias=bool(args.directed_graph_bias),
         enable_boardmix=bool(args.enable_boardmix),
         enable_cand_direct=False,
+        enable_draw_cv37_head=want_draw_cv37,
     )
     if args.no_event_gru:
         actor_cfg = dataclasses.replace(actor_cfg, enable_event_gru=False)
         privq_cfg = dataclasses.replace(privq_cfg, enable_event_gru=False)
+    _rl_field_names = {f.name for f in dataclasses.fields(V72RlConfig)}
+    _rl_loop_kw: dict[str, Any] = {}
+    if "core_muon_lr_mult" in _rl_field_names:
+        _rl_loop_kw["core_muon_lr_mult"] = float(args.core_muon_lr_mult)
+    if "loop_kd_weight" in _rl_field_names:
+        _rl_loop_kw["loop_kd_weight"] = float(args.loop_kd_weight)
     rl_cfg = V72RlConfig(
         gens=args.gens,
+        **_rl_loop_kw,
         batch_per_cohort=args.batch_per_cohort,
         num_cohorts=args.num_cohorts,
         horizon=args.horizon,
         tc_mult=16,
         utility_mode=args.utility_mode,
         lambda_4th=float(args.lambda_4th),
+        multi_utility_mix=str(args.multi_utility_mix).strip(),
+        ctde_priv_u4=bool(args.ctde_priv_u4),
         score_shaping_weight=float(args.score_shaping_weight),
         open_win_bonus=float(args.open_win_bonus),
         dama_win_bonus=float(args.dama_win_bonus),
@@ -2675,12 +3131,39 @@ def main() -> None:
         actor_hlgauss_weight=float(args.actor_hlgauss_weight),
         cand_target_weight=float(args.cand_target_weight),
         pion_s1_guard_beta=float(args.pion_s1_guard_beta),
+        b1_weight=float(args.b1_weight),
+        b2_weight=float(args.b2_weight),
         b2_pos_weight=float(args.b2_pos_weight),
         ema_beta=args.ema_beta,
         eval_ema_beta=args.eval_ema_beta,
         ref_reset_every=int(args.ref_reset_every),
         enable_edm2_ema=bool(args.enable_edm2_ema),
         edm2_sigmas=edm2_sigmas,
+        edm2_snap_every=int(args.edm2_snap_every),
+        edm2_max_snaps=int(args.edm2_max_snaps),
+        actor_qpub_rank4_weight=float(args.actor_qpub_rank4_weight),
+        actor_qpub_p0=float(args.actor_qpub_p0),
+        actor_qpub_mode=str(args.actor_qpub_mode),
+        actor_vh_priv_blend=float(args.actor_vh_priv_blend),
+        imag_deal_anti=bool(args.imag_deal_anti),
+        aivat_v28=bool(args.aivat_v28),
+        aivat_use_vgrp=bool(args.aivat_use_vgrp),
+        aivat_vgrp_ckpt=str(args.aivat_vgrp_ckpt),
+        aivat_oos_shrink=bool(args.aivat_oos_shrink),
+        vr3_opp_cv_4cat=bool(args.vr3_opp_cv_4cat),
+        vr3_otb_baseline=bool(args.vr3_otb_baseline),
+        draw_cv37_weight=float(args.draw_cv37_weight),
+        draw_cv37_lr_mult=float(args.draw_cv37_lr_mult),
+        s34_reset_prob=float(args.s34_reset_prob),
+        s34_archive_cap=int(args.s34_archive_cap),
+        actor_gpa_mu_x=float(args.actor_gpa_mu_x),
+        actor_gpa_mu_y=float(args.actor_gpa_mu_y),
+        use_hbspo=bool(args.use_hbspo),
+        hbspo_eps_mult=float(args.hbspo_eps_mult),
+        hbspo_r_max=float(args.hbspo_r_max),
+        ema_beta_start=float(args.ema_beta_start),
+        ema_beta_ramp_gens=int(args.ema_beta_ramp_gens),
+        adv_clip=float(args.adv_clip),
         adv_fixed_scale=args.adv_fixed_scale,
         alpha_q_start=args.alpha_q_start,
         alpha_q_end=args.alpha_q_end,
@@ -2705,6 +3188,11 @@ def main() -> None:
         actor_anchor_wd=eff_actor_anchor_wd,
         region_b_wd=args.adam_wd,
         critic_wd=args.critic_wd,
+        critic_l2_init_wd=float(args.critic_l2_init_wd),
+        actor_l2_init_wd=float(args.actor_l2_init_wd),
+        q_huber_delta=float(args.q_huber_delta),
+        q_rk4_weight=float(args.q_rk4_weight),
+        q_mse_weight=float(args.q_mse_weight),
         critic_muon_wd=float(args.critic_muon_wd),
         nap_w_out_cap=float(args.nap_w_out_cap),
         nap_gamma_decay=float(args.nap_gamma_decay),
@@ -2822,6 +3310,12 @@ def main() -> None:
         extra_flags.append(
             f"nap=({rl_cfg.nap_w_out_cap},{rl_cfg.nap_gamma_decay},{rl_cfg.nap_gamma_drift_thr})"
         )
+    if rl_cfg.critic_l2_init_wd > 0.0 or rl_cfg.actor_l2_init_wd > 0.0:
+        extra_flags.append(f"l2_init=({rl_cfg.actor_l2_init_wd:g},{rl_cfg.critic_l2_init_wd:g})")
+    if rl_cfg.q_huber_delta > 0.0:
+        extra_flags.append(f"q_huber={rl_cfg.q_huber_delta:g}")
+    if rl_cfg.multi_utility_mix:
+        extra_flags.append(f"multi_u4=({rl_cfg.multi_utility_mix},ctde={int(rl_cfg.ctde_priv_u4)})")
     if rl_cfg.enable_edm2_ema:
         sig_str = ",".join(f"{s:g}" for s in rl_cfg.edm2_sigmas)
         extra_flags.append(f"edm2_ema=({sig_str})")
@@ -2848,6 +3342,10 @@ def main() -> None:
         extra_flags.append(f"clip_pow={rl_cfg.clip_power:g}(min={rl_cfg.clip_min:g})")
     if rl_cfg.kl_ema_power > 0.0:
         extra_flags.append(f"kl_ema_pow={rl_cfg.kl_ema_power:g}")
+    if float(args.core_muon_lr_mult) > 0.0:
+        extra_flags.append(f"core_muon_lr_mult={float(args.core_muon_lr_mult):g}")
+    if float(args.loop_kd_weight) > 0.0:
+        extra_flags.append(f"loop_kd_w={float(args.loop_kd_weight):g}")
     if abs(rl_cfg.kl_unif_fwd_scale_end - 1.0) > 1.0e-12:
         extra_flags.append(f"fwd_kl_scale=1->{rl_cfg.kl_unif_fwd_scale_end:g}")
     if rl_cfg.opd_buffer_dir:
@@ -2995,6 +3493,19 @@ def main() -> None:
         if ap_kl_ref is not None:
             ap_kl_ref = ensure_cand_target_params(ap_kl_ref, actor_cfg)
         ap_edm2 = {k: ensure_cand_target_params(v, actor_cfg) for k, v in ap_edm2.items()}
+    if want_actor_qpub:
+        ap = ensure_actor_qpub_params(ap, actor_cfg)
+        if ap_ema is not None:
+            ap_ema = ensure_actor_qpub_params(ap_ema, actor_cfg)
+        if ap_eval_ema is not None:
+            ap_eval_ema = ensure_actor_qpub_params(ap_eval_ema, actor_cfg)
+        if ap_kl_ref is not None:
+            ap_kl_ref = ensure_actor_qpub_params(ap_kl_ref, actor_cfg)
+        ap_edm2 = {k: ensure_actor_qpub_params(v, actor_cfg) for k, v in ap_edm2.items()}
+    if want_draw_cv37:
+        qp = ensure_draw_cv37_params(qp, privq_cfg, seed=args.seed + 37)
+        if qp_ema is not None:
+            qp_ema = ensure_draw_cv37_params(qp_ema, privq_cfg, seed=args.seed + 37)
     if actor_cfg.enable_s3_equiv:
         ap = project_s3_equiv_params(ap)
         if ap_ema is not None:
@@ -3008,6 +3519,42 @@ def main() -> None:
         qp = project_s3_equiv_params(qp)
         if qp_ema is not None:
             qp_ema = project_s3_equiv_params(qp_ema)
+    privq_init_params: dict[str, jax.Array] | None = None
+    if rl_cfg.critic_l2_init_wd > 0.0:
+        if init_privq_init_path:
+            privq_init_params = load_safetensors_params(
+                init_privq_init_path, privq_cfg, strict=True
+            )
+            if privq_cfg.enable_s3_equiv:
+                privq_init_params = project_s3_equiv_params(privq_init_params)
+        else:
+            privq_init_params = jax.tree.map(jnp.copy, qp)
+    actor_init_params: dict[str, jax.Array] | None = None
+    if rl_cfg.actor_l2_init_wd > 0.0:
+        if init_actor_init_path:
+            actor_init_params = load_safetensors_params(
+                init_actor_init_path,
+                actor_cfg,
+                strict=True,
+                include_reading_heads=True if want_reading_heads else None,
+                include_cand_target_head=True if want_cand_target else None,
+            )
+            if want_reading_heads:
+                actor_init_params = ensure_reading_head_params(actor_init_params, actor_cfg)
+            if want_cand_target:
+                actor_init_params = ensure_cand_target_params(actor_init_params, actor_cfg)
+            if want_actor_qpub:
+                actor_init_params = ensure_actor_qpub_params(actor_init_params, actor_cfg)
+            if actor_cfg.enable_s3_equiv:
+                actor_init_params = project_s3_equiv_params(actor_init_params)
+        else:
+            actor_init_params = jax.tree.map(jnp.copy, ap)
+    privq_init_np: dict[str, np.ndarray] | None = (
+        params_to_numpy_f32(privq_init_params) if privq_init_params is not None else None
+    )
+    actor_init_np: dict[str, np.ndarray] | None = (
+        params_to_numpy_f32(actor_init_params) if actor_init_params is not None else None
+    )
     pion_warmup_adam = bool(resolved_opt == "pion" and int(rl_cfg.pion_start_gen) > 0)
     a_opt_loaded = (
         load_opt_state_safetensors(
@@ -3019,6 +3566,7 @@ def main() -> None:
             enable_hyperball=bool(rl_cfg.enable_hyperball and use_muon),
             opt_mode=resolved_opt,
             pion_warmup_adam=pion_warmup_adam,
+            enable_smooth_gpa=use_actor_gpa,
         )
         if init_actor_opt_path
         else None
@@ -3037,6 +3585,36 @@ def main() -> None:
         if init_privq_opt_path
         else None
     )
+    if a_opt_loaded is not None and use_actor_gpa:
+        if init_actor_gpa_z_path:
+            ap_gpa_z = load_safetensors_params(
+                init_actor_gpa_z_path,
+                actor_cfg,
+                strict=True,
+                include_reading_heads=True if want_reading_heads else None,
+                include_cand_target_head=True if want_cand_target else None,
+            )
+            if want_reading_heads:
+                ap_gpa_z = ensure_reading_head_params(ap_gpa_z, actor_cfg)
+            if want_cand_target:
+                ap_gpa_z = ensure_cand_target_params(ap_gpa_z, actor_cfg)
+            if want_actor_qpub:
+                ap_gpa_z = ensure_actor_qpub_params(ap_gpa_z, actor_cfg)
+            if actor_cfg.enable_s3_equiv:
+                ap_gpa_z = project_s3_equiv_params(ap_gpa_z)
+            a_opt_loaded = a_opt_loaded._replace(
+                gpa_z=jax.device_put(
+                    {k: jnp.asarray(v, dtype=jnp.float32) for k, v in ap_gpa_z.items()},
+                    dev,
+                )
+            )
+        elif a_opt_loaded.gpa_z is None:
+            a_opt_loaded = a_opt_loaded._replace(
+                gpa_z=jax.device_put(
+                    {k: jnp.array(v, dtype=jnp.float32, copy=True) for k, v in ap.items()},
+                    dev,
+                )
+            )
     print(f"[MODEL] Actor={count_params(ap):,} | PrivQ={count_params(qp):,}", flush=True)
 
     # Dynamic Multi-Tier PFSP Frozen League Pool & Immutable Gen-0 Eval Reference (P0-11)
@@ -3053,6 +3631,7 @@ def main() -> None:
     has_external_anchor = bool(all_external_anchors)
     eval_ref_root_path = out_dir / "eval_ref.safetensors"
     eval_ref_is_gen0_random = False
+    eval_ref_cfg: V72ModelConfig = actor_cfg
     if args.eval_ref_ckpt:
         # Explicit --eval-ref-ckpt is strictly for evaluation and excluded from league_pool.
         eval_ref_src_p = Path(args.eval_ref_ckpt)
@@ -3064,18 +3643,21 @@ def main() -> None:
             )
             if not same_ref:
                 best_s1_pl120 = -1.0e9
-        s1_ref_raw = load_safetensors_params(args.eval_ref_ckpt, actor_cfg, strict=True)
+        eval_ref_cfg = _infer_ckpt_model_cfg(args.eval_ref_ckpt)
+        s1_ref_raw = load_safetensors_params(args.eval_ref_ckpt, eval_ref_cfg, strict=True)
         if eval_ref_src_p.resolve() != eval_ref_root_path.resolve():
             _link_or_copy_atomic(eval_ref_src_p, eval_ref_root_path)
     elif resumed_eval_ref_path is not None:
-        s1_ref_raw = load_safetensors_params(resumed_eval_ref_path, actor_cfg, strict=True)
+        eval_ref_cfg = _infer_ckpt_model_cfg(resumed_eval_ref_path)
+        s1_ref_raw = load_safetensors_params(resumed_eval_ref_path, eval_ref_cfg, strict=True)
         eval_ref_is_gen0_random = from_scratch and (
             str(load_safetensors_metadata(resumed_eval_ref_path).get("gen", "")) == "0"
         )
         if resumed_eval_ref_path.resolve() != eval_ref_root_path.resolve():
             _link_or_copy_atomic(resumed_eval_ref_path, eval_ref_root_path)
     elif all_external_anchors:
-        s1_ref_raw = load_safetensors_params(all_external_anchors[0], actor_cfg, strict=True)
+        eval_ref_cfg = _infer_ckpt_model_cfg(all_external_anchors[0])
+        s1_ref_raw = load_safetensors_params(all_external_anchors[0], eval_ref_cfg, strict=True)
     elif args.resume_dir:
         raise FileNotFoundError(
             "[RESUME] Refusing to overwrite s1_ref with resumed trained actor.latest weights: "
@@ -3098,6 +3680,7 @@ def main() -> None:
             privq_factorization_a=bool(args.privq_factorization_a),
             canary_hash=compute_canary_logit_hash(ap, actor_cfg),
             wire_version=wire_version,
+            b2_pos_weight=float(rl_cfg.b2_pos_weight),
             **_cfg_meta_flags(actor_cfg),
         )
         save_safetensors_numpy(eval_ref_root_path, params_to_numpy_f32(ap), metadata=eval_ref_meta)
@@ -3128,9 +3711,14 @@ def main() -> None:
                 league_ckpt_paths.append(anc_p)
                 league_init_style4.append(_extract_style4_from_metadata(anc_p))
         else:
-            league_pool.append(s1_ref)
-            league_ckpt_paths.append("")
-            league_init_style4.append(_extract_style4_from_metadata(eval_ref_root_path))
+            if eval_ref_cfg == actor_cfg:
+                league_pool.append(s1_ref)
+                league_ckpt_paths.append("")
+                league_init_style4.append(_extract_style4_from_metadata(eval_ref_root_path))
+            else:
+                league_pool.append(jax.device_put(ap, dev))
+                league_ckpt_paths.append("")
+                league_init_style4.append([0.0, 0.0, 0.0, 0.0])
     n_pinned_anchors = len(league_pool)
     eff_anchor_weight = (
         float(args.league_anchor_weight)
@@ -3218,6 +3806,14 @@ def main() -> None:
     )
     for c in range(args.num_cohorts):
         pool.reset_cohort(c, True)
+    if rl_cfg.imag_deal_anti and hasattr(pool, "set_imag_deal_anti"):
+        pool.set_imag_deal_anti(True)
+    if rl_cfg.aivat_v28 and hasattr(pool, "set_aivat_v28"):
+        pool.set_aivat_v28(True, str(rl_cfg.aivat_vgrp_ckpt or rl_cfg.vgrp_ckpt or ""))
+        if hasattr(pool, "set_aivat_u4"):
+            pool.set_aivat_u4(payoff_vector(rl_cfg.utility_mode, rl_cfg.lambda_4th))
+    if want_draw_cv37 and hasattr(pool, "set_emit_draw_cv37"):
+        pool.set_emit_draw_cv37(True)
 
     tr_ops, ro_ops = make_kernel_ops(backend, directed_graph_bias=actor_cfg.directed_graph_bias)
     state = make_initial_train_state(
@@ -3237,6 +3833,10 @@ def main() -> None:
         privq_opt=q_opt_loaded,
         ensure_reading_heads=want_reading_heads,
         ensure_cand_target_head=want_cand_target,
+        ensure_actor_qpub_head=want_actor_qpub,
+        ensure_draw_cv37_head=want_draw_cv37,
+        enable_smooth_gpa=use_actor_gpa,
+        core_muon_lr_mult=float(args.core_muon_lr_mult),
     )
     if resumed_rng_key is not None:
         state = state._replace(rng_key=resumed_rng_key)
@@ -3251,6 +3851,8 @@ def main() -> None:
         device=dev,
         seed=pool_seed,
         tables_dir=args.tables_dir,
+        core_muon_lr_mult=float(args.core_muon_lr_mult),
+        loop_kd_weight=float(args.loop_kd_weight),
     )
     if ap_eval_ema is not None:
         trainer.set_eval_actor(ap_eval_ema)
@@ -3261,6 +3863,21 @@ def main() -> None:
             lambda x: jax.device_put(jnp.array(x, copy=True), dev),
             ap_kl_ref,
         )
+    if privq_init_params is not None or actor_init_params is not None:
+        privq_init_d = (
+            jax.device_put(privq_init_params, dev) if privq_init_params is not None else None
+        )
+        actor_init_d = (
+            jax.device_put(actor_init_params, dev) if actor_init_params is not None else None
+        )
+        set_l2_fn = getattr(trainer, "set_l2_init_params", None)
+        if callable(set_l2_fn):
+            set_l2_fn(privq_init=privq_init_d, actor_init=actor_init_d)
+        else:
+            if privq_init_d is not None:
+                trainer._privq_l2_init = privq_init_d  # type: ignore[attr-defined]
+            if actor_init_d is not None:
+                trainer._actor_l2_init = actor_init_d  # type: ignore[attr-defined]
     if resumed_trainer_state is not None:
         trainer.restore_trainer_state(resumed_trainer_state)
     if rl_cfg.enable_edm2_ema:
@@ -3370,6 +3987,7 @@ def main() -> None:
                     canary_hash=canary_ema,
                     style4=latest_style4,
                     wire_version=wire_version,
+                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
                     **_cfg_meta_flags(actor_cfg),
                 ),
             ),
@@ -3408,6 +4026,7 @@ def main() -> None:
                     canary_hash=canary_lat,
                     style4=latest_style4,
                     wire_version=wire_version,
+                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
                     **_cfg_meta_flags(actor_cfg),
                 ),
             ),
@@ -3449,6 +4068,7 @@ def main() -> None:
                         canary_hash=canary_eval,
                         style4=latest_style4,
                         wire_version=wire_version,
+                        b2_pos_weight=float(rl_cfg.b2_pos_weight),
                         **_cfg_meta_flags(actor_cfg),
                     ),
                 )
@@ -3472,10 +4092,12 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(edm2_p, actor_cfg),
                     style4=latest_style4,
                     wire_version=wire_version,
+                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
                     **_cfg_meta_flags(actor_cfg),
                 )
                 if edm2_k in edm2_sigma_by_key:
                     edm2_meta["edm2_sigma_rel"] = f"{edm2_sigma_by_key[edm2_k]:.6g}"
+                edm2_meta["edm2_step"] = str(int(trainer._edm2_step))
                 m_blobs.append(
                     (
                         f"actor.{edm2_k}.safetensors",
@@ -3483,7 +4105,55 @@ def main() -> None:
                         edm2_meta,
                     )
                 )
+        gpa_x_p = trainer.get_gpa_primal_actor(state)
+        if gpa_x_p is not None:
+            m_blobs.append(
+                (
+                    "actor.gpa_x.safetensors",
+                    params_to_numpy_f32(gpa_x_p),
+                    _build_ckpt_metadata(
+                        git_sha=git_sha,
+                        preset=args.preset,
+                        backend=backend,
+                        is_ema=True,
+                        ema_kind="gpa_x",
+                        gen=cur_gen,
+                        total_decisions=total_decs,
+                        opt_mode=resolved_opt,
+                        use_muon=use_muon,
+                        privq_factorization_a=bool(args.privq_factorization_a),
+                        canary_hash=compute_canary_logit_hash(gpa_x_p, actor_cfg),
+                        style4=latest_style4,
+                        wire_version=wire_version,
+                        b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                        **_cfg_meta_flags(actor_cfg),
+                    ),
+                )
+            )
         bundle_only_blobs: list[tuple[str, dict[str, np.ndarray], dict[str, str]]] = []
+        if use_actor_gpa and state.actor_opt.gpa_z is not None:
+            bundle_only_blobs.append(
+                (
+                    "actor.gpa_z.safetensors",
+                    params_to_numpy_f32(state.actor_opt.gpa_z),
+                    _build_ckpt_metadata(
+                        git_sha=git_sha,
+                        preset=args.preset,
+                        backend=backend,
+                        is_ema=False,
+                        ema_kind="gpa_z",
+                        gen=cur_gen,
+                        total_decisions=total_decs,
+                        opt_mode=resolved_opt,
+                        use_muon=use_muon,
+                        privq_factorization_a=bool(args.privq_factorization_a),
+                        style4=latest_style4,
+                        wire_version=wire_version,
+                        b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                        **_cfg_meta_flags(actor_cfg),
+                    ),
+                )
+            )
         if a_kl_ref_np is not None:
             bundle_only_blobs.append(
                 (
@@ -3501,6 +4171,49 @@ def main() -> None:
                         use_muon=use_muon,
                         privq_factorization_a=bool(args.privq_factorization_a),
                         style4=latest_style4,
+                        wire_version=wire_version,
+                        b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                        **_cfg_meta_flags(actor_cfg),
+                    ),
+                )
+            )
+        if privq_init_np is not None:
+            bundle_only_blobs.append(
+                (
+                    "privq_init.safetensors",
+                    privq_init_np,
+                    _build_ckpt_metadata(
+                        git_sha=git_sha,
+                        preset=privq_preset,
+                        backend=backend,
+                        is_ema=False,
+                        ema_kind="privq_init",
+                        gen=0,
+                        total_decisions=0,
+                        opt_mode=resolved_opt,
+                        use_muon=use_muon,
+                        privq_factorization_a=bool(args.privq_factorization_a),
+                        wire_version=wire_version,
+                        **_cfg_meta_flags(privq_cfg),
+                    ),
+                )
+            )
+        if actor_init_np is not None:
+            bundle_only_blobs.append(
+                (
+                    "actor_init.safetensors",
+                    actor_init_np,
+                    _build_ckpt_metadata(
+                        git_sha=git_sha,
+                        preset=args.preset,
+                        backend=backend,
+                        is_ema=False,
+                        ema_kind="actor_init",
+                        gen=0,
+                        total_decisions=0,
+                        opt_mode=resolved_opt,
+                        use_muon=use_muon,
+                        privq_factorization_a=bool(args.privq_factorization_a),
                         wire_version=wire_version,
                         **_cfg_meta_flags(actor_cfg),
                     ),
@@ -3614,6 +4327,39 @@ def main() -> None:
         else:
             pending_save = save_executor.submit(_commit_bundle)
 
+    def _evict_league_slot(evict_idx: int) -> None:
+        nonlocal pending_save
+        evicted_p = league_pool.pop(evict_idx)
+        evicted_rel = league_ckpt_paths.pop(evict_idx)
+        _evict_league_slot_stats(
+            league_slot_pl_sum,
+            league_slot_eff_n,
+            league_slot_games,
+            evict_idx,
+            slot_target_g=league_slot_target_g,
+            slot_style4=league_slot_style4,
+        )
+        trainer.on_league_evict(evict_idx, len(league_pool), evicted_params=evicted_p)
+        if evicted_rel:
+            if pending_save is not None:
+                pending_save.result()
+                pending_save = None
+            ev_path = Path(evicted_rel)
+            if not ev_path.is_absolute():
+                ev_path = out_dir / ev_path
+            try:
+                ev_res = ev_path.resolve()
+                if ev_res.parent == league_dir.resolve() and ev_res.exists():
+                    still_ref = any(
+                        ((Path(p) if Path(p).is_absolute() else (out_dir / p)).resolve() == ev_res)
+                        for p in league_ckpt_paths
+                        if p
+                    )
+                    if not still_ref:
+                        ev_res.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     alert_hist: list[dict[str, float]] = []
     xprof_active = False
     last_saved_gen = start_gen - 1
@@ -3664,19 +4410,29 @@ def main() -> None:
             )
             league_slot_deficit = (
                 np.array(
-                    [float(t) - float(g) for t, g in zip(league_slot_target_g, league_slot_games)],
+                    [
+                        (
+                            -1.0e12
+                            if (pfsp_w is not None and float(pfsp_w[i]) <= 1.0e-12)
+                            else (float(t) - float(g))
+                        )
+                        for i, (t, g) in enumerate(zip(league_slot_target_g, league_slot_games))
+                    ],
                     dtype=np.float64,
                 )
                 if league_pool
                 else None
             )
+            league_live_active = bool(
+                league_pool and (pfsp_w is not None) and (float(np.sum(pfsp_w)) > 1.0e-12)
+            )
             state, m = trainer.run_generation(
                 state,
                 pool,
                 gen=gen,
-                league_pool=league_pool if league_pool else None,
-                league_opp_weights=pfsp_w,
-                league_slot_deficit=league_slot_deficit,
+                league_pool=league_pool if league_live_active else None,
+                league_opp_weights=pfsp_w if league_live_active else None,
+                league_slot_deficit=league_slot_deficit if league_live_active else None,
             )
             if xprof_active and gen >= int(args.xprof_end_gen):
                 jax.block_until_ready((state.actor, state.privq))
@@ -3723,6 +4479,23 @@ def main() -> None:
                     m[f"league_slot_{slot_i}_w"] = float(pfsp_w[slot_i])
                     m[f"league_slot_{slot_i}_games"] = float(league_slot_games[slot_i])
                     m[f"league_slot_{slot_i}_target_g"] = float(league_slot_target_g[slot_i])
+                # P0-5 L2: Proactive purge of strongly dominated dynamic slots (eff_n >= 80, pl_hat > +25)
+                n_pin_eff = n_pinned_anchors if pin_init_anchor else 0
+                n_purged = 0
+                while True:
+                    purge_idx = _find_proactive_purge_idx(
+                        league_slot_pl_sum,
+                        league_slot_eff_n,
+                        n_pin_eff,
+                        eb_prior_n=float(rl_cfg.league_pfsp_prior_n),
+                    )
+                    if purge_idx is None:
+                        break
+                    _evict_league_slot(purge_idx)
+                    n_purged += 1
+                if n_purged > 0:
+                    m["league_pool_size"] = float(len(league_pool))
+                    m["league_purged_slots"] = float(n_purged)
 
             alerts = _check_alerts(m, alert_hist)
             alert_hist.append(m)
@@ -3749,6 +4522,12 @@ def main() -> None:
                 if rl_cfg.opd_buffer_dir
                 else ""
             )
+            rltt_log = (
+                f" rltt(kl={m.get('rltt_kl_k1_k2', 0.0):.4f} "
+                f"ee={100.0 * m.get('rltt_early_exit_1e3', 0.0):.1f}%)"
+                if "rltt_kl_k1_k2" in m
+                else ""
+            )
             print(
                 f"[gen {gen:4d}/{args.gens}] {m['decisions_per_sec']:7,.0f} dec/s | "
                 f"gen={m['gen_s']:.2f}s (r={m['rollout_s']:.2f} sw={m['sweep_gae_s']:.2f} "
@@ -3759,15 +4538,17 @@ def main() -> None:
                 f"hdl={m.get('hero_dealin_per_kyoku', 0.0):.3f} "
                 f"tron={m.get('table_ron_per_kyoku', m.get('dealin_per_kyoku', 0.0)):.3f} "
                 f"gn={m['actor_grad_norm']:.2f}/{m['critic_grad_norm']:.2f} "
-                f"nf={int(m['nonfinite'])} al={len(alerts)}{vr2_log}{opd_buf_log}",
+                f"nf={int(m['nonfinite'])} al={len(alerts)}{vr2_log}{opd_buf_log}{rltt_log}",
                 flush=True,
             )
 
-            # Dynamic multi-tier PFSP snapshot growth (P0-09a: wait for maturity on --from-scratch!)
-            league_mature = (
-                (not from_scratch)
-                or has_external_anchor
-                or (gen >= int(args.league_min_gen) and float(m.get("win_take_ratio", 0.0)) >= 0.85)
+            # Dynamic multi-tier PFSP snapshot growth (P0-5 L1: wait for maturity + non-degenerate style!)
+            league_mature = _is_league_mature(
+                from_scratch=from_scratch,
+                has_external_anchor=has_external_anchor,
+                gen=gen,
+                league_min_gen=int(args.league_min_gen),
+                metrics=m,
             )
             if (
                 league_enabled
@@ -3793,6 +4574,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(snap_actor, actor_cfg),
                     style4=snap_style4,
                     wire_version=wire_version,
+                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
                     **_cfg_meta_flags(actor_cfg),
                 )
                 save_safetensors_numpy(snap_path, snap_np, metadata=snap_meta)
@@ -3808,46 +4590,15 @@ def main() -> None:
                 league_slot_target_g.append(0.0)
                 league_slot_style4.append(snap_style4)
                 if len(league_pool) > eff_league_max_pool:
-                    # Keep all pinned anchors 0..n_pinned_anchors-1; evict redundant dynamic snap
-                    # by smallest nearest-neighbor standardized 4D style distance (FIFO tie-break).
-                    evict_idx = _select_4d_style_evict_idx(
-                        league_slot_style4, n_pinned_anchors if pin_init_anchor else 0
-                    )
-                    evicted_p = league_pool.pop(evict_idx)
-                    evicted_rel = league_ckpt_paths.pop(evict_idx)
-                    _evict_league_slot_stats(
+                    # P0-5 L2: Dominance-first eviction (eff_n>=40 & pl_hat>+15) before 4D style distance.
+                    evict_idx = _select_league_evict_idx(
                         league_slot_pl_sum,
                         league_slot_eff_n,
-                        league_slot_games,
-                        evict_idx,
-                        slot_target_g=league_slot_target_g,
-                        slot_style4=league_slot_style4,
+                        league_slot_style4,
+                        n_pinned_anchors if pin_init_anchor else 0,
+                        eb_prior_n=float(rl_cfg.league_pfsp_prior_n),
                     )
-                    trainer.on_league_evict(evict_idx, len(league_pool), evicted_params=evicted_p)
-                    if evicted_rel:
-                        if pending_save is not None:
-                            pending_save.result()
-                            pending_save = None
-                        ev_path = Path(evicted_rel)
-                        if not ev_path.is_absolute():
-                            ev_path = out_dir / ev_path
-                        try:
-                            ev_res = ev_path.resolve()
-                            if ev_res.parent == league_dir.resolve() and ev_res.exists():
-                                still_ref = any(
-                                    (
-                                        (
-                                            Path(p) if Path(p).is_absolute() else (out_dir / p)
-                                        ).resolve()
-                                        == ev_res
-                                    )
-                                    for p in league_ckpt_paths
-                                    if p
-                                )
-                                if not still_ref:
-                                    ev_res.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                    _evict_league_slot(evict_idx)
 
             # Fast duplicate-deal bidirectional TPU H2H mid-eval vs S1 anchor (VR-1A indep_dir_seeds!)
             # P1 #11: Run evaluation BEFORE _flush_checkpoint_bundle so updated best_s1_pl120 is saved!
@@ -3878,6 +4629,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(eval_actor_p, actor_cfg),
                     style4=latest_style4,
                     wire_version=wire_version,
+                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
                     **_cfg_meta_flags(actor_cfg),
                 )
                 eval_meta_q = _build_ckpt_metadata(
@@ -3905,6 +4657,7 @@ def main() -> None:
                     s1_ref,
                     actor_cfg,
                     pool,
+                    opp_cfg=eval_ref_cfg,
                     cohort=args.num_cohorts,
                     cohort2=args.num_cohorts + 1,
                     eval_seed=args.eval_seed,
@@ -3961,6 +4714,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(soup_actor_p, actor_cfg),
                     style4=latest_style4,
                     wire_version=wire_version,
+                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
                     **_cfg_meta_flags(actor_cfg),
                 )
                 _submit_async_save(
@@ -3970,6 +4724,53 @@ def main() -> None:
                     f"  [SOUP] Queued raw endgame actor snapshot actor.latest.{tag}.safetensors",
                     flush=True,
                 )
+
+            if (
+                rl_cfg.enable_edm2_ema
+                and int(rl_cfg.edm2_snap_every) > 0
+                and (gen % int(rl_cfg.edm2_snap_every) == 0 or gen == args.gens)
+            ):
+                edm2_actors_step = trainer.get_edm2_actors()
+                edm2_step_blobs: list[tuple[Path, dict[str, np.ndarray], dict[str, str]]] = []
+                for edm2_k, edm2_p in edm2_actors_step.items():
+                    if edm2_p is None:
+                        continue
+                    edm2_s_meta = _build_ckpt_metadata(
+                        git_sha=git_sha,
+                        preset=args.preset,
+                        backend=backend,
+                        is_ema=True,
+                        ema_kind=str(edm2_k),
+                        gen=gen,
+                        total_decisions=total_decs,
+                        opt_mode=resolved_opt,
+                        use_muon=use_muon,
+                        privq_factorization_a=bool(args.privq_factorization_a),
+                        canary_hash=compute_canary_logit_hash(edm2_p, actor_cfg),
+                        style4=latest_style4,
+                        wire_version=wire_version,
+                        b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                        **_cfg_meta_flags(actor_cfg),
+                    )
+                    if edm2_k in edm2_sigma_by_key:
+                        edm2_s_meta["edm2_sigma_rel"] = f"{edm2_sigma_by_key[edm2_k]:.6g}"
+                    edm2_s_meta["edm2_step"] = str(int(trainer._edm2_step))
+                    edm2_step_blobs.append(
+                        (
+                            out_dir / f"actor.{edm2_k}.gen{gen:05d}.safetensors",
+                            params_to_numpy_f32(edm2_p),
+                            edm2_s_meta,
+                        )
+                    )
+                if edm2_step_blobs:
+                    _submit_async_save(edm2_step_blobs, synchronous=True)
+                    pruned_edm2 = prune_edm2_step_snapshots(out_dir, int(rl_cfg.edm2_max_snaps))
+                    if pruned_edm2:
+                        print(
+                            f"  [EDM2-SNAP] Saved gen{gen:05d} ({len(edm2_step_blobs)} tracks); "
+                            f"pruned {len(pruned_edm2)} old snapshot(s) beyond max={rl_cfg.edm2_max_snaps}",
+                            flush=True,
+                        )
 
             # Periodic & milestone preemption-proof atomic saves (after eval so best_s1_pl120 is persisted!)
             if _should_flush_periodic_bundle(

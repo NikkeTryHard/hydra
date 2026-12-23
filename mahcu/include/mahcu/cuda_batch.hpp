@@ -60,6 +60,26 @@ struct PacketV72DenseViews {
     float* b1_col_sums_37 = nullptr;  // optional [games, 37]
     std::uint64_t* b2_wait_u64 = nullptr;  // optional [games, 3] structural tenpai waits
     std::uint64_t* b2_danger_u64 = nullptr;  // optional [games, 3] legal !furiten Ron danger
+    // Optional Hydra3 v7.3 (wire_version=7) extensions (all default nullptr/72/false -> v7.2 exact):
+    std::uint16_t* tok_ext_bf16 = nullptr;  // optional [games, 39, 16]
+    std::uint16_t* cand_feat_bf16 = nullptr;  // optional [games, 125, 16]
+    float* reading_opp_f32 = nullptr;  // optional [games, 3, 8]
+    float* reading_tile_f32 = nullptr;  // optional [games, 34, 3]
+    int max_events = 72;  // 72 (v7.2) or 96 (v7.3)
+    bool enable_s3_equiv = false;  // Option S3-C in-place tok_pub sanitization
+    // Optional early-compaction + async [total_cands, max_evlen] D2H hook (all default nullptr/0U).
+    // When compact_desc_i8, compact_offsets, compact_lc, d_tc2_out are non-null and
+    // compact_cap_cands > 0: compacts desc_i8 -> compact_desc_i8 right after v7.1 core,
+    // computes exact max_evlen (when events_u32 & event_lens are non-null), queues async D2H
+    // into h_tc2_pinned + records tc2_ready_event BEFORE v7.2 public/dama + v7.3 + v7.2 priv + B2,
+    // and routes v73_cand_feat directly into compact mode (zero dense->compact cand_feat copy).
+    std::int8_t* compact_desc_i8 = nullptr;
+    std::uint32_t* compact_offsets = nullptr;
+    std::uint8_t* compact_lc = nullptr;
+    std::uint32_t* d_tc2_out = nullptr;
+    std::uint32_t* h_tc2_pinned = nullptr;
+    void* tc2_ready_event = nullptr;
+    std::uint32_t compact_cap_cands = 0U;
 };
 
 // Device-resident v7.1 order-invariant 160-float privileged features + B1/B2 targets.
@@ -105,6 +125,27 @@ struct MahcuOorasuMeta {
     std::uint8_t win_fu = 0U;
     std::uint8_t win_yakuman = 0U;
     std::uint8_t pad0 = 0U;
+};
+
+// Optional VR-3 DrawCV-37 device output views (default all nullptr -> 0 overhead!).
+// Captures exact physical unseen 37-tile counts U_k[0..36] = (unseen_at_k) U {obs_tile}
+// matching hydra3_tpu/cpp/test_mahcu_tpu_host.cpp Test #30 (0-diff vs physical deck[]).
+struct DrawCv37BatchOut {
+    std::uint8_t* u37_u8 = nullptr;  // [B, 37] exact physical unseen counts U_k[0..36]
+    std::int8_t* obs_tile_i8 = nullptr;  // [B] 0..36 when is_new_draw == 1, else -1
+    std::uint8_t* is_new_draw_u8 = nullptr;  // [B] 1 iff active mid-kyoku real draw on this tick
+    std::uint8_t* draw_seat_u8 = nullptr;  // [B] 0..3 absolute seat that drew obs_tile_i8
+    std::uint8_t* is_rinshan_u8 = nullptr;  // optional [B] 1 iff draw was dead-wall rinshan
+    const std::uint8_t* kyoku_done_b_opt = nullptr;  // optional [B] non-zero suppresses emission
+    const std::uint8_t* term_done_b_opt = nullptr;  // optional [B] non-zero suppresses emission
+    std::uint32_t* last_draw_key_b_io = nullptr;  // optional [B] per-lane dedup key (updated)
+    bool emit_draw_cv37 = false;  // default-OFF opt-in switch
+
+    [[nodiscard]] bool enabled() const noexcept {
+        return emit_draw_cv37 &&
+            (u37_u8 != nullptr || obs_tile_i8 != nullptr || is_new_draw_u8 != nullptr ||
+             draw_seat_u8 != nullptr || is_rinshan_u8 != nullptr);
+    }
 };
 
 // Raw device pointers exposed for zero-copy integration with the CUDA policy and
@@ -287,6 +328,17 @@ public:
         int num_lanes,
         void* cuda_stream = nullptr
     );
+    // Opt-in VR-3 DrawCV-37 physical U_k[0..36] + draw metadata capture (no-op when disabled).
+    void extract_draw_cv37_async(
+        const DrawCv37BatchOut& out,
+        void* cuda_stream = nullptr,
+        int active_games_opt = -1
+    );
+    void sync_draw_cv37_keys_async(
+        std::uint32_t* d_last_draw_key_b,
+        const std::uint8_t* d_mask_b_opt = nullptr,
+        void* cuda_stream = nullptr
+    );
     // Baked-in zero-bias Tier-0 GPU AIVAT (Factorization A, unified unseen pool U).
     void aivat_reset_async(
         AivatLaneState* d_states,
@@ -294,6 +346,10 @@ public:
         void* cuda_stream = nullptr
     );
     void aivat_observe_post_step_async(AivatLaneState* d_states, void* cuda_stream = nullptr);
+    void aivat_observe_post_step_4seat_async(
+        const AivatPostStep4SeatDesc& desc,
+        void* cuda_stream = nullptr
+    );
     void aivat_pre_action_ura_async(
         const i32* d_actions,
         AivatLaneState* d_states,

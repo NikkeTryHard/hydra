@@ -29,6 +29,11 @@ struct AllActionsQPrivConfig {
     float cstar_cat[4] = {1.0F, 1.0F, 1.0F, 1.0F};
     bool is_on_policy_ep0 = true;  // R-02: gate kuba_baseline strictly to on-policy ep==0 (!DR)
     float adv_scale = 1.0F;  // optional fixed physical scaling (1 / adv_fixed_scale) on adv & A_q
+    float dr_p_gate_p0 = 0.0F;  // >0 => symmetric per-action DR weight min(1, p_old / p0)
+    // D2: Coupled Asymmetric Huber-Bounded SPO (h_BSPO_v2, mb >= 2; false => bit-exact PPO/DAPO)
+    bool use_hbspo = false;
+    float hbspo_eps_mult = 1.4F;
+    float hbspo_r_max = 2.0F;
 };
 
 struct AllActionsQPrivViews {

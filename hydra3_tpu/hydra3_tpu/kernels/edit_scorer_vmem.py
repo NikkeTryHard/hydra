@@ -167,13 +167,16 @@ def _pack_w_head_8(
     *,
     use_q_rank4: bool,
     fp32_matmul: bool,
+    use_actor_q_pub: bool = False,
 ) -> jax.Array:
-    """Pack `[w_out; w_q_rank4; zeros]` into `[8, W]` (row 0 = w_out, rows 1..4 = w_q_rank4)."""
+    """Pack `[w_out; w_q_rank4_or_q_pub; zeros]` into `[8, W]` (row 0 = w_out, rows 1..4 = q4)."""
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     W = params["scorer.w_out"].shape[0]
     w_out = params["scorer.w_out"].astype(mat_dtype)[None, :]  # [1, W]
     if use_q_rank4 and ("scorer.w_q_rank4" in params):
         w_q4 = params["scorer.w_q_rank4"].astype(mat_dtype)  # [4, W]
+    elif use_actor_q_pub and ("scorer.w_q_pub_rank4" in params):
+        w_q4 = params["scorer.w_q_pub_rank4"].astype(mat_dtype)  # [4, W]
     else:
         w_q4 = jnp.zeros((4, W), dtype=mat_dtype)
     z3 = jnp.zeros((3, W), dtype=mat_dtype)
@@ -4081,6 +4084,7 @@ def edit_scorer_all_k_vmem(
     return_q_opp_rank4: Literal[False] = False,
     w_q_rank4_opp: jax.Array | None = None,
     b_q_rank4_opp: jax.Array | None = None,
+    skip_q_pub_head: bool = False,
     fp32_matmul: bool = False,
     interpret: bool = False,
     sb_per_tile: int | None = None,
@@ -4110,6 +4114,7 @@ def edit_scorer_all_k_vmem(
     return_q_opp_rank4: Literal[True],
     w_q_rank4_opp: jax.Array | None = None,
     b_q_rank4_opp: jax.Array | None = None,
+    skip_q_pub_head: bool = False,
     fp32_matmul: bool = False,
     interpret: bool = False,
     sb_per_tile: int | None = None,
@@ -4139,6 +4144,7 @@ def edit_scorer_all_k_vmem(
     return_q_opp_rank4: bool = False,
     w_q_rank4_opp: jax.Array | None = None,  # optional [12, W] override for 4-seat qboost
     b_q_rank4_opp: jax.Array | None = None,  # optional [12] override for 4-seat qboost
+    skip_q_pub_head: bool = False,
     fp32_matmul: bool = False,
     interpret: bool = False,
     sb_per_tile: int | None = None,
@@ -4215,6 +4221,7 @@ def edit_scorer_all_k_vmem(
                     emit_regret_head=emit_regret_head,
                     fix_qmse_jacobian=fix_qmse_jacobian,
                     return_q_opp_rank4=True,
+                    skip_q_pub_head=skip_q_pub_head,
                 )
             return edit_scorer_forward(
                 params,
@@ -4227,6 +4234,7 @@ def edit_scorer_all_k_vmem(
                 u4=u4,
                 emit_regret_head=emit_regret_head,
                 fix_qmse_jacobian=fix_qmse_jacobian,
+                skip_q_pub_head=skip_q_pub_head,
             )
         desc_bk_use = gather_desc_bk(desc_i8, cand_offsets, legal_counts)
     else:
@@ -4245,6 +4253,12 @@ def edit_scorer_all_k_vmem(
         use_q_rank4 = bool(cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and has_q_rank4_w)
     else:
         use_q_rank4 = bool(return_q_rank4) and has_q_rank4_w
+    use_actor_q_pub = bool(
+        (not cfg.is_priv_qcritic)
+        and (not use_q_rank4)
+        and ("scorer.w_q_pub_rank4" in params)
+        and (not skip_q_pub_head)
+    )
 
     w_opp_eff: jax.Array | None = None
     b_opp_eff: jax.Array | None = None
@@ -4329,7 +4343,12 @@ def edit_scorer_all_k_vmem(
                 cand_feat_bk=cf_use,
             )
     else:
-        w_head_8 = _pack_w_head_8(params, use_q_rank4=use_q_rank4, fp32_matmul=fp32_matmul)
+        w_head_8 = _pack_w_head_8(
+            params,
+            use_q_rank4=use_q_rank4,
+            use_actor_q_pub=use_actor_q_pub,
+            fp32_matmul=fp32_matmul,
+        )
 
         if enc_sb is not None:
             assert desc_bk_use.shape[0] == B and valid_bk.shape[0] == B, (
@@ -4430,9 +4449,20 @@ def edit_scorer_all_k_vmem(
         regret_bk = None
         if emit_regret_head:
             regret_bk = (raw_out_bk + _f32(params["scorer.b_out"])[0]) * vf
+    elif use_actor_q_pub:
+        raw_plus_b = raw_out_bk + _f32(params["scorer.b_out"])[0]
+        cap = float(cfg.logit_softcap)
+        logits_bk = ((cap * jnp.tanh(raw_plus_b / cap)) if cap > 0.0 else raw_plus_b) * vf
+        b_q_pub = (
+            _f32(params["scorer.b_q_pub_rank4"])[None, None, :]
+            if "scorer.b_q_pub_rank4" in params
+            else jnp.zeros((1, 1, 4), dtype=jnp.float32)
+        )
+        q_rk4_bk = (q_rk4_raw_bk + b_q_pub) * vf[..., None]
+        regret_bk = None
     else:
         raw_plus_b = raw_out_bk + _f32(params["scorer.b_out"])[0]
-        cap = 0.0 if cfg.is_priv_qcritic else cfg.logit_softcap
+        cap = 0.0 if cfg.is_priv_qcritic else float(cfg.logit_softcap)
         logits_bk = ((cap * jnp.tanh(raw_plus_b / cap)) if cap > 0.0 else raw_plus_b) * vf
         q_rk4_bk = None
         regret_bk = None
@@ -7350,6 +7380,7 @@ def edit_scorer_chosen_vmem(
     fix_qmse_jacobian: bool = False,
     return_q_rank4: bool | None = None,
     keepdims: bool = False,
+    skip_q_pub_head: bool = False,
     fp32_matmul: bool = False,
     interpret: bool = False,
     enc_sb: jax.Array
@@ -7377,6 +7408,12 @@ def edit_scorer_chosen_vmem(
         use_q_rank4 = bool(cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and has_q_rank4_w)
     else:
         use_q_rank4 = bool(return_q_rank4) and has_q_rank4_w
+    use_actor_q_pub = bool(
+        (not cfg.is_priv_qcritic)
+        and (not use_q_rank4)
+        and ("scorer.w_q_pub_rank4" in params)
+        and (not skip_q_pub_head)
+    )
 
     has_v73 = "scorer.w_hero_seat" in params
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
@@ -7399,7 +7436,12 @@ def edit_scorer_chosen_vmem(
             cf_2d = chosen_cand_feat_bf16
 
     shared_40 = _pack_shared_table_40(params, fp32_matmul=fp32_matmul)
-    w_head_8 = _pack_w_head_8(params, use_q_rank4=use_q_rank4, fp32_matmul=fp32_matmul)
+    w_head_8 = _pack_w_head_8(
+        params,
+        use_q_rank4=use_q_rank4,
+        use_actor_q_pub=use_actor_q_pub,
+        fp32_matmul=fp32_matmul,
+    )
 
     if enc_sb is not None:
         if orig_B is not None:
@@ -7485,9 +7527,20 @@ def edit_scorer_chosen_vmem(
         regret_logits = None
         if emit_regret_head:
             regret_logits = raw_out + _f32(params["scorer.b_out"])[0]
+    elif use_actor_q_pub:
+        raw_plus_b = raw_out + _f32(params["scorer.b_out"])[0]
+        cap = float(cfg.logit_softcap)
+        action_logits = (cap * jnp.tanh(raw_plus_b / cap)) if cap > 0.0 else raw_plus_b
+        b_q_pub = (
+            _f32(params["scorer.b_q_pub_rank4"])[None, :]
+            if "scorer.b_q_pub_rank4" in params
+            else jnp.zeros((1, 4), dtype=jnp.float32)
+        )
+        q_rk4 = q_rk4_raw + b_q_pub
+        regret_logits = None
     else:
         raw_plus_b = raw_out + _f32(params["scorer.b_out"])[0]
-        cap = 0.0 if cfg.is_priv_qcritic else cfg.logit_softcap
+        cap = 0.0 if cfg.is_priv_qcritic else float(cfg.logit_softcap)
         action_logits = (cap * jnp.tanh(raw_plus_b / cap)) if cap > 0.0 else raw_plus_b
         q_rk4 = None
         regret_logits = None

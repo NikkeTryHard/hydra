@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -29,9 +30,10 @@ void print_ppo_v72_usage() {
         "resume\n"
         "  --out-dir <dir>           Output directory (default: v7/v7.2/runs/stage2a_rl_dev)\n"
         "  --assets-dir <dir>        MahCu lookup tables dir (default: mahcu/assets)\n"
-        "  --arch <14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> Actor preset (default: 54m)\n"
-        "  --critic-arch <auto|14m|14m_rec|18m|21m|27m|54m|fast12m> PrivQCritic preset (default: "
-        "auto)\n"
+        "  --arch <4m|5m|5m_clean|5m_rec|6m|14m|14m_rec|mvp|18m|21m|27m|54m|fast12m> Actor preset "
+        "(default: 54m)\n"
+        "  --critic-arch <auto|4m|5m|5m_clean|5m_rec|6m|14m|14m_rec|18m|21m|27m|54m|fast12m> "
+        "PrivQCritic preset (default: auto)\n"
         "  --gens <N>                RL generations (default: 100)\n"
         "  --start-gen <G>           Starting generation index (1-based) for preemption resume\n"
         "  --games <B>               Parallel GPU self-play games (default: 128)\n"
@@ -150,6 +152,62 @@ void print_ppo_v72_usage() {
         "  --aivat-in-rl             VR-2A: lagged-ridge GPU Tier-0++ chance CV inside actor GAE\n"
         "  --imag-deal-m <M>         VR-2B: M i.i.d. imaginary opening deals at kyoku boundaries "
         "(0=off, 4 rec)\n"
+        "  --wire-version <6|7>      Wire schema version (6=v7.2, 7=v7.3; auto 7 on 4m/5m/6m)\n"
+        "  --max-events <N>          Event-GRU history stride (0=auto: 72 v6, 96 v7)\n"
+        "  --directed-graph-bias     Enable M4a 24-edge directed S3-equivariant graph bias\n"
+        "  --s3-equiv                Enable M1 Option S3-C 6x suit-symmetry projection\n"
+        "  --cand-direct             Enable M4b FP32 [13,16] cand_feat direct skip residual\n"
+        "  --cand-target-weight <F>  M4c candidate kyoku-outcome aux weight (default: 0.0)\n"
+        "  --actor-rank4-weight <F>  Decoupled Actor ValueHead rank4 weight (>=0 enables VH)\n"
+        "  --actor-hlgauss-weight <F> Decoupled Actor ValueHead HL-Gauss weight (>=0 enables VH)\n"
+        "  --reading-target-weight <F> Actor ReadingTarget aux weight (default: 0.0)\n"
+        "  --reading-target-end <F>  Cosine anneal target for ReadingTarget (<0 = constant)\n"
+        "  --b1-weight <F>           Actor B1 CD1 belief aux weight (default: 0.10)\n"
+        "  --b2-weight <F>           Actor B2 wait/danger belief aux weight (default: 0.05)\n"
+        "  --rank4-weight <F>        Critic/Actor 4-seat rank CE weight (default: 0.25)\n"
+        "  --hlgauss-weight <F>      Critic/Actor HL-Gauss point-delta weight (default: 0.15)\n"
+        "  --b2-pos-weight <F>       Positive-class BCE weight on sparse B2 (default: 4.0)\n"
+        "  --dr-p-gate-p0 <F>        Symmetric DR per-action p0 gate (default: 0.0)\n"
+        "  --q-huber-delta <F>       Huber delta on primary q_mse (>0 enables Huber, default: 0)\n"
+        "  --adv-clip <F>            Advantage clip magnitude (default: 5.0)\n"
+        "  --max-grad-norm <F>       Global gradient clip norm (default: 0.5)\n"
+        "  --critic-l2-init-wd <F>   48h PrivQ L2-Init WD toward frozen W_0 (default: 0.0)\n"
+        "  --actor-l2-init-wd <F>    48h Actor L2-Init WD toward frozen W_0 (default: 0.0)\n"
+        "  --v73-new-layer-lr-mult <F> Warmup LR boost for zero-init v7.3 layers (default: 1.0)\n"
+        "  --event-gru-dw-lr-mult <F> Fan-in LR mult on Event-GRU dw1_w/dw2_w (default: 5.0)\n"
+        "  --kl-unif-fwd-cat-weights <w0,w1,w2,w3> 4-cat win-masked Forward-KL KL(U||pi)\n"
+        "  --kl-unif-power <F>       Power-law decay exponent for kl_unif_fwd (default: 0.0)\n"
+        "  --kl-unif-fwd-scale-end <F> Floor scale for kl_unif_fwd anneal (default: 1.0)\n"
+        "  --kl-riichi-dama-beta <F> Conditional tenpai Dama-vs-Riichi KL weight (default: 0.0)\n"
+        "  --p-dama-target <F>       Target dama probability for riichi-dama KL (default: 0.25)\n"
+        "  --kl-riichi-dama-one-sided Gate riichi-dama KL on live dama yaku + one-sided ReLU\n"
+        "  --clip-power <F>          Post-warmup power-law clip decay exponent (default: 0.0)\n"
+        "  --clip-min <F>            Minimum clip floor for clip decay (default: 0.015)\n"
+        "  --kl-ema-end <F>          Anneal floor/target for kl_ema (<0 = constant)\n"
+        "  --kl-ema-power <F>        Post-warmup power-law decay exponent for kl_ema\n"
+        "  --wsd-stable-frac <F>     WSD stable plateau fraction (>0 enables WSD cooldown)\n"
+        "  --enable-edm2-ema         Enable Rank-0 in-run EDM2 dual power-function EMA\n"
+        "  --edm2-sigmas <s0,s1>     Two EDM2 relative widths (default: 0.03,0.075)\n"
+        "  --edm2-start-step <N>     Resumed EDM2 step counter (default: 0)\n"
+        "  --shuffle-mb-ticks        Host-shuffle tick permutation perm_t[0..T-1] for mb>=2\n"
+        "  --init-privq-init-ckpt <path> Frozen W_0 snapshot for PrivQ L2-Init resume\n"
+        "  --init-actor-init-ckpt <path> Frozen W_0 snapshot for Actor L2-Init resume\n"
+        "  --init-actor-edm2-0-ckpt <path> Resumed EDM2 sigma0 tracker checkpoint\n"
+        "  --init-actor-edm2-1-ckpt <path> Resumed EDM2 sigma1 tracker checkpoint\n"
+        "  --edm2-snap-every <N>     Persist step-tagged EDM2 snapshots every N gens (0=off)\n"
+        "  --edm2-max-snaps <N>      Max retained step-tagged EDM2 snapshots per sigma (default: "
+        "16)\n"
+        "  --actor-qpub-rank4-weight <F> ABC-1b Actor Q_pub_rank4 aux weight (default: 0.0)\n"
+        "  --actor-qpub-p0 <F>       ABC-1b behavior tail gate p0 (default: 0.05)\n"
+        "  --actor-vh-priv-blend <F> ABC-2 ActorVH soft PrivV_ema blend in [0,1] (default: 0.0)\n"
+        "  --imag-deal-anti / --no-imag-deal-anti VR-3 68-swap antithetic paired ImagDeal\n"
+        "  --actor-gpa-mu-x <F>      MRG-2 Smooth GPA outer x-mixing in (0,1) (0=off)\n"
+        "  --actor-gpa-mu-y <F>      MRG-2 Smooth GPA outer y-mixing in (0,1] (0=off)\n"
+        "  --use-hbspo / --no-use-hbspo D2 coupled asymmetric Huber-Bounded SPO (mb >= 2)\n"
+        "  --hbspo-eps-mult <F>      D2 SPO epsilon multiplier vs PPO clip (default: 1.4)\n"
+        "  --hbspo-r-max <F>         D2 SPO upper ratio cap (default: 2.0)\n"
+        "  --ema-beta-start <F>      Linear actor ema_beta ramp start (<0 = constant)\n"
+        "  --ema-beta-ramp-gens <N>  Linear actor ema_beta ramp gens (default: 640)\n"
         "  --log-every <N>           Log cadence in gens (default: 1)\n"
         "  --save-every <N>          Checkpoint cadence in gens (default: 25)\n"
         "  --eval-every <N>          Pause & handshake every N gens for external mid-eval (0=off)\n"
@@ -521,6 +579,294 @@ bool parse_ppo_vr_opt(
     return true;
 }
 
+std::vector<float> parse_csv_floats(
+    const std::string& flag,
+    const std::string& csv,
+    std::size_t n
+) {
+    std::vector<float> out;
+    std::size_t pos = 0U;
+    while (pos <= csv.size()) {
+        const std::size_t comma = csv.find(',', pos);
+        const std::string tok =
+            (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+        if (!tok.empty()) {
+            const float val = std::stof(tok);
+            if (!std::isfinite(val)) {
+                std::string msg = "ppo-v72: non-finite value in ";
+                msg += flag;
+                msg += ": ";
+                msg += csv;
+                throw std::invalid_argument(msg);
+            }
+            out.push_back(val);
+        }
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1U;
+    }
+    if (out.size() != n) {
+        throw std::invalid_argument(
+            "ppo-v72: " + flag + " requires exactly " + std::to_string(n) +
+            " comma-separated floats, got '" + csv + "'"
+        );
+    }
+    return out;
+}
+
+bool parse_ppo_v73_arch_opt(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    std::size_t& i,
+    V72RlConfig& cfg
+) {
+    auto need = [&] -> const std::string& {
+        if (i + 1U >= args.size()) {
+            throw std::invalid_argument("ppo-v72: missing value for " + a);
+        }
+        return args[++i];
+    };
+    if (a == "--wire-version") {
+        const int wv = std::stoi(need());
+        if (wv != 6 && wv != 7) {
+            throw std::invalid_argument("ppo-v72: --wire-version must be 6 or 7");
+        }
+        cfg.wire_version = wv;
+    } else if (a == "--max-events") {
+        const int me = std::stoi(need());
+        if (me < 0 || me > kV73MaxEvents) {
+            throw std::invalid_argument("ppo-v72: --max-events must be in [0, 96]");
+        }
+        cfg.max_events = me;
+    } else if (a == "--directed-graph-bias") {
+        cfg.directed_graph_bias = true;
+    } else if (a == "--no-directed-graph-bias") {
+        cfg.directed_graph_bias = false;
+    } else if (a == "--s3-equiv") {
+        cfg.enable_s3_equiv = true;
+    } else if (a == "--no-s3-equiv") {
+        cfg.enable_s3_equiv = false;
+    } else if (a == "--cand-direct") {
+        cfg.enable_cand_direct = true;
+    } else if (a == "--no-cand-direct") {
+        cfg.enable_cand_direct = false;
+    } else if (a == "--cand-target-weight") {
+        cfg.cand_target_weight = std::stof(need());
+    } else if (a == "--actor-rank4-weight") {
+        cfg.actor_rank4_weight = std::stof(need());
+        if (cfg.actor_rank4_weight >= 0.0F) {
+            cfg.skip_actor_value_head = false;
+        }
+    } else if (a == "--actor-hlgauss-weight") {
+        cfg.actor_hlgauss_weight = std::stof(need());
+        if (cfg.actor_hlgauss_weight >= 0.0F) {
+            cfg.skip_actor_value_head = false;
+        }
+    } else if (a == "--reading-target-weight") {
+        cfg.reading_target_weight = std::stof(need());
+    } else if (a == "--reading-target-end") {
+        cfg.reading_target_end = std::stof(need());
+    } else if (a == "--b1-weight") {
+        cfg.b1_weight = std::stof(need());
+    } else if (a == "--b2-weight") {
+        cfg.b2_weight = std::stof(need());
+    } else if (a == "--rank4-weight") {
+        cfg.rank4_weight = std::stof(need());
+    } else if (a == "--hlgauss-weight") {
+        cfg.hlgauss_weight = std::stof(need());
+    } else if (a == "--b2-pos-weight") {
+        cfg.b2_pos_weight = std::stof(need());
+    } else if (a == "--dr-p-gate-p0") {
+        cfg.dr_p_gate_p0 = std::stof(need());
+    } else if (a == "--q-huber-delta") {
+        cfg.q_huber_delta = std::stof(need());
+    } else if (a == "--adv-clip") {
+        cfg.adv_clip = std::stof(need());
+    } else if (a == "--max-grad-norm") {
+        cfg.max_grad_norm = std::stof(need());
+    } else if (a == "--critic-l2-init-wd") {
+        cfg.critic_l2_init_wd = std::stof(need());
+    } else if (a == "--actor-l2-init-wd") {
+        cfg.actor_l2_init_wd = std::stof(need());
+    } else if (a == "--v73-new-layer-lr-mult") {
+        cfg.v73_new_layer_lr_mult = std::stof(need());
+    } else if (a == "--event-gru-dw-lr-mult") {
+        cfg.event_gru_dw_lr_mult = std::stof(need());
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool parse_ppo_v73_opt(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    std::size_t& i,
+    V72RlConfig& cfg
+) {
+    if (parse_ppo_v73_arch_opt(a, args, i, cfg)) {
+        return true;
+    }
+    auto need = [&] -> const std::string& {
+        if (i + 1U >= args.size()) {
+            throw std::invalid_argument("ppo-v72: missing value for " + a);
+        }
+        return args[++i];
+    };
+    if (a == "--kl-unif-fwd-cat-weights") {
+        const auto w = parse_csv_floats(a, need(), 4U);
+        for (std::size_t k = 0U; k < 4U; ++k) {
+            if (w[k] < 0.0F) {
+                throw std::invalid_argument("ppo-v72: --kl-unif-fwd-cat-weights must be >= 0");
+            }
+            cfg.kl_unif_fwd_w[k] = w[k];
+        }
+    } else if (a == "--kl-unif-power") {
+        cfg.kl_unif_power = std::stof(need());
+    } else if (a == "--kl-unif-fwd-scale-end") {
+        cfg.kl_unif_fwd_scale_end = std::stof(need());
+    } else if (a == "--kl-riichi-dama-beta") {
+        cfg.kl_riichi_dama_beta = std::stof(need());
+    } else if (a == "--p-dama-target") {
+        cfg.p_dama_target = std::stof(need());
+    } else if (a == "--kl-riichi-dama-one-sided") {
+        cfg.kl_riichi_dama_one_sided = true;
+    } else if (a == "--no-kl-riichi-dama-one-sided") {
+        cfg.kl_riichi_dama_one_sided = false;
+    } else if (a == "--clip-power") {
+        cfg.clip_power = std::stof(need());
+    } else if (a == "--clip-min") {
+        cfg.clip_min = std::stof(need());
+    } else if (a == "--kl-ema-end") {
+        cfg.kl_ema_end = std::stof(need());
+    } else if (a == "--kl-ema-power") {
+        cfg.kl_ema_power = std::stof(need());
+    } else if (a == "--wsd-stable-frac") {
+        const float sf = std::stof(need());
+        if (sf < 0.0F || sf > 1.0F) {
+            throw std::invalid_argument("ppo-v72: --wsd-stable-frac must be in [0, 1]");
+        }
+        cfg.wsd_stable_frac = sf;
+    } else if (a == "--enable-edm2-ema") {
+        cfg.enable_edm2_ema = true;
+    } else if (a == "--no-enable-edm2-ema") {
+        cfg.enable_edm2_ema = false;
+    } else if (a == "--edm2-sigmas") {
+        const auto sig = parse_csv_floats(a, need(), 2U);
+        constexpr float kMaxSigma = 0.28867513F;
+        if (sig[0] <= 0.0F || sig[0] >= kMaxSigma || sig[1] <= 0.0F || sig[1] >= kMaxSigma ||
+            std::fabs(sig[0] - sig[1]) <= 1.0e-7F) {
+            throw std::invalid_argument(
+                "ppo-v72: --edm2-sigmas values must be distinct and in (0, sqrt(1/12))"
+            );
+        }
+        cfg.edm2_sigma0 = sig[0];
+        cfg.edm2_sigma1 = sig[1];
+    } else if (a == "--edm2-start-step") {
+        cfg.edm2_start_step = std::stoi(need());
+        if (cfg.edm2_start_step < 0) {
+            throw std::invalid_argument("ppo-v72: --edm2-start-step must be >= 0");
+        }
+    } else if (a == "--shuffle-mb-ticks") {
+        cfg.shuffle_mb_ticks = true;
+    } else if (a == "--no-shuffle-mb-ticks") {
+        cfg.shuffle_mb_ticks = false;
+    } else if (a == "--init-privq-init-ckpt") {
+        cfg.init_privq_init_ckpt = need();
+    } else if (a == "--init-actor-init-ckpt") {
+        cfg.init_actor_init_ckpt = need();
+    } else if (a == "--init-actor-edm2-0-ckpt") {
+        cfg.init_actor_edm2_0_ckpt = need();
+    } else if (a == "--init-actor-edm2-1-ckpt") {
+        cfg.init_actor_edm2_1_ckpt = need();
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool parse_ppo_wave4_opt(
+    const std::string& a,
+    const std::vector<std::string>& args,
+    std::size_t& i,
+    V72RlConfig& cfg
+) {
+    auto need = [&] -> const std::string& {
+        if (i + 1U >= args.size()) {
+            throw std::invalid_argument("ppo-v72: missing value for " + a);
+        }
+        return args[++i];
+    };
+    if (a == "--edm2-snap-every") {
+        cfg.edm2_snap_every = std::stoi(need());
+        if (cfg.edm2_snap_every < 0) {
+            throw std::invalid_argument("ppo-v72: --edm2-snap-every must be >= 0");
+        }
+    } else if (a == "--edm2-max-snaps") {
+        cfg.edm2_max_snaps = std::stoi(need());
+        if (cfg.edm2_max_snaps < 1) {
+            throw std::invalid_argument("ppo-v72: --edm2-max-snaps must be >= 1");
+        }
+    } else if (a == "--actor-qpub-rank4-weight") {
+        cfg.actor_qpub_rank4_weight = std::stof(need());
+        if (cfg.actor_qpub_rank4_weight < 0.0F) {
+            throw std::invalid_argument("ppo-v72: --actor-qpub-rank4-weight must be >= 0");
+        }
+    } else if (a == "--actor-qpub-p0") {
+        cfg.actor_qpub_p0 = std::stof(need());
+        if (cfg.actor_qpub_p0 < 0.0F) {
+            throw std::invalid_argument("ppo-v72: --actor-qpub-p0 must be >= 0");
+        }
+    } else if (a == "--actor-vh-priv-blend") {
+        cfg.actor_vh_priv_blend = std::stof(need());
+        if (cfg.actor_vh_priv_blend < 0.0F || cfg.actor_vh_priv_blend > 1.0F) {
+            throw std::invalid_argument("ppo-v72: --actor-vh-priv-blend must be in [0, 1]");
+        }
+    } else if (a == "--imag-deal-anti") {
+        cfg.imag_deal_anti = true;
+    } else if (a == "--no-imag-deal-anti") {
+        cfg.imag_deal_anti = false;
+    } else if (a == "--actor-gpa-mu-x") {
+        cfg.actor_gpa_mu_x = std::stof(need());
+        if (cfg.actor_gpa_mu_x < 0.0F || cfg.actor_gpa_mu_x >= 1.0F) {
+            throw std::invalid_argument("ppo-v72: --actor-gpa-mu-x must be in [0, 1)");
+        }
+    } else if (a == "--actor-gpa-mu-y") {
+        cfg.actor_gpa_mu_y = std::stof(need());
+        if (cfg.actor_gpa_mu_y < 0.0F || cfg.actor_gpa_mu_y > 1.0F) {
+            throw std::invalid_argument("ppo-v72: --actor-gpa-mu-y must be in [0, 1]");
+        }
+    } else if (a == "--use-hbspo") {
+        cfg.use_hbspo = true;
+    } else if (a == "--no-use-hbspo") {
+        cfg.use_hbspo = false;
+    } else if (a == "--hbspo-eps-mult") {
+        cfg.hbspo_eps_mult = std::stof(need());
+        if (cfg.hbspo_eps_mult <= 0.0F) {
+            throw std::invalid_argument("ppo-v72: --hbspo-eps-mult must be > 0");
+        }
+    } else if (a == "--hbspo-r-max") {
+        cfg.hbspo_r_max = std::stof(need());
+        if (cfg.hbspo_r_max <= 1.0F) {
+            throw std::invalid_argument("ppo-v72: --hbspo-r-max must be > 1");
+        }
+    } else if (a == "--ema-beta-start") {
+        cfg.ema_beta_start = std::stof(need());
+        if (cfg.ema_beta_start >= 1.0F) {
+            throw std::invalid_argument("ppo-v72: --ema-beta-start must be < 1");
+        }
+    } else if (a == "--ema-beta-ramp-gens") {
+        cfg.ema_beta_ramp_gens = std::stoi(need());
+        if (cfg.ema_beta_ramp_gens < 0) {
+            throw std::invalid_argument("ppo-v72: --ema-beta-ramp-gens must be >= 0");
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int cmd_ppo_v72(const std::vector<std::string>& args) {
@@ -550,7 +896,8 @@ int cmd_ppo_v72(const std::vector<std::string>& args) {
             saw_fork_audit_prob = true;
         }
         if (!parse_ppo_core_opt(a, args, i, cfg) && !parse_ppo_frontier_opt(a, args, i, cfg) &&
-            !parse_ppo_vr_opt(a, args, i, cfg)) {
+            !parse_ppo_vr_opt(a, args, i, cfg) && !parse_ppo_v73_opt(a, args, i, cfg) &&
+            !parse_ppo_wave4_opt(a, args, i, cfg)) {
             throw std::invalid_argument("ppo-v72: unknown option " + a);
         }
     }

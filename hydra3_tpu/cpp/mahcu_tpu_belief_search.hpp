@@ -20,6 +20,7 @@
 
 #include "mahcu/agari_order_certified.hpp"
 #include "mahcu/swar_hand.hpp"
+#include "mahcu/unseen_pool.hpp"
 #include "mahcu_tpu_pool.hpp"
 
 namespace hydra3::tpu_host {
@@ -28,11 +29,11 @@ using namespace mahcu;
 
 inline constexpr float kDefaultPayoffPl120[4] =
     {0.75F, 5.0F / 12.0F, -1.0F / 12.0F, -13.0F / 12.0F};
-inline constexpr std::uint8_t kH3Grp2Magic[8] = {'H', '3', 'G', 'R', 'P', '2', 0U, 0U};
+using mahcu::kH3Grp2HeaderBytes;
+using mahcu::kH3Grp2Magic;
+using mahcu::kH3Grp2PayloadFloats;
+using mahcu::kH3Grp2TotalBytes;
 inline constexpr std::uint32_t kH3Grp2Hdr[5] = {1U, 25U, 128U, 128U, 24U};
-inline constexpr std::size_t kH3Grp2HeaderBytes = 28U;
-inline constexpr std::size_t kH3Grp2PayloadFloats = 22936U;
-inline constexpr std::size_t kH3Grp2TotalBytes = kH3Grp2HeaderBytes + kH3Grp2PayloadFloats * 4U;
 static_assert(kH3Grp2TotalBytes == 91772U && std::endian::native == std::endian::little);
 
 // Lexicographic S_4 permutations matching hydra3_cpp/src/v71_grp_markov.cpp:33-39.
@@ -452,7 +453,8 @@ inline YakuValue eval_seat_yaku(
     const i8* h37,
     int tile,
     bool is_ron,
-    const i8* dora
+    const i8* dora,
+    bool force_riichi = false
 ) noexcept {
     return yaku_evaluate(
         tb,
@@ -460,7 +462,7 @@ inline YakuValue eval_seat_yaku(
         s.players.melds[seat],
         s.players.meld_counts[seat],
         tile,
-        s.players.riichi[seat] != 0,
+        (s.players.riichi[seat] != 0) || force_riichi,
         is_ron,
         s.round.round / kPlayers,
         s.round.seat_wind[seat],
@@ -469,6 +471,39 @@ inline YakuValue eval_seat_yaku(
         nullptr,
         rules.enable_single_double_yakuman
     );
+}
+
+// Recover discards beyond kMaxRiverTiles (24) from action_history so river overflow never
+// drops unseen-tile subtractions or genbutsu/furiten bits. Zero overhead when dc <= 24.
+template <typename Fn>
+inline void for_each_river_overflow_discard(const State& s, int p, Fn&& fn) noexcept {
+    const int dc = static_cast<int>(s.players.discard_counts[p]);
+    if (dc <= kMaxRiverTiles) {
+        return;
+    }
+    const int rstep = std::min<int>(s.round.round_step, kActionHistoryLength);
+    int seen_disc = 0;
+    for (int hi = 0; hi < rstep; ++hi) {
+        const int ep = static_cast<int>(s.round.action_history[0][hi]);
+        const int ea = static_cast<int>(s.round.action_history[1][hi]) & 0x7F;
+        const int tg = static_cast<int>(s.round.action_history[2][hi]);
+        if (ep == p && tg >= 0 && ea >= 0 && ea < kTileTypesWithRed) {
+            if (seen_disc >= kMaxRiverTiles) {
+                bool claimed = false;
+                if (hi + 1 < rstep) {
+                    const int np = static_cast<int>(s.round.action_history[0][hi + 1]);
+                    const int na = static_cast<int>(s.round.action_history[1][hi + 1]) & 0x7F;
+                    if (np != p &&
+                        (na == kActionPon || na == kActionPonRed || na == kActionOpenKan ||
+                         is_chi_action(na))) {
+                        claimed = true;
+                    }
+                }
+                fn(ea, claimed);
+            }
+            ++seen_disc;
+        }
+    }
 }
 
 inline void collect_public_unseen(
@@ -513,6 +548,14 @@ inline void collect_public_unseen(
                 sub(t);
             }
         }
+        for_each_river_overflow_discard(s, p, [&](int t, bool claimed) {
+            if (rel > 0) {
+                genbutsu[rel - 1] |= 1ULL << static_cast<u32>(to_tile_type(t));
+            }
+            if (!claimed) {
+                sub(t);
+            }
+        });
         for (int m = 0; m < std::min<int>(s.players.meld_counts[p], kMaxMelds); ++m) {
             const u16 mw = s.players.melds[p][m];
             if (meld_is_empty(mw)) {
@@ -1770,7 +1813,7 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
     return out;
 }
 
-inline void inject_world_into_state_cpu(
+inline bool inject_world_into_state_cpu(
     const Tables& tables,
     const RuleConfig& rules,
     State& s,
@@ -1807,7 +1850,10 @@ inline void inject_world_into_state_cpu(
                     1ULL << static_cast<u32>(to_tile_type(static_cast<int>(e & kRiverTileMask)));
             }
         }
-        if (s.players.riichi[opp]) {
+        belief_detail::for_each_river_overflow_discard(s, opp, [&](int t, bool /*claimed*/) {
+            rmask |= 1ULL << static_cast<u32>(to_tile_type(t));
+        });
+        if (s.players.riichi[opp] || s.players.riichi_declared[opp]) {
             bool seen = false;
             for (int hi = 0; hi < h_lim; ++hi) {
                 const int ep = s.round.action_history[0][hi], ea = s.round.action_history[1][hi];
@@ -1834,17 +1880,23 @@ inline void inject_world_into_state_cpu(
         tot_kan += s.players.n_kan[p];
     }
     tot_kan = std::min(tot_kan, kMaxKansPerRound);
-    const int n_ind = clamp_int(1 + s.round.n_kan_doras, 1, kMaxDoraIndicators);
+    const int n_kan_doras = static_cast<int>(s.round.n_kan_doras);
+    const int n_ind = revealed_omote_dora_count(n_kan_doras, rules.enable_kan_dora);
     const int next_ix = clamp_int(s.round.next_deck_ix, -1, kPhysicalTiles - 1);
     const bool psq = (s.round.per_seat_queues != 0U);
+    const int hi_c = psq ? kFirstDrawIndex : next_ix;
     int slots[kPhysicalTiles], n_sl = 0;
-    for (int d = 0; d <= (psq ? kFirstDrawIndex : next_ix); ++d) {
-        const bool omote = (d & 1) == 1 && d <= kFirstDoraIndicatorIndex &&
-            d >= kFirstDoraIndicatorIndex - 2 * (n_ind - 1);
-        const bool rin = d >= kRinshanIndex && d < kRinshanIndex + tot_kan;
+    bool uix_in_slots[kMaxDoraIndicators] = {};
+    for (int d = 0; d <= hi_c; ++d) {
         const bool drn =
             psq && d >= kDeadWallTiles && static_cast<u8>(s.round.deck[d]) == kDrawnDeckSentinel;
-        if (!omote && !rin && !drn) {
+        if (!drn && deck_slot_is_unseen(d, hi_c, n_kan_doras, tot_kan, rules.enable_kan_dora)) {
+            if ((d & 1) == 0 && d < kFirstDoraIndicatorIndex) {
+                const int ui = (kFirstDoraIndicatorIndex - 1 - d) >> 1;
+                if (ui >= 0 && ui < n_ind && ui < kMaxDoraIndicators) {
+                    uix_in_slots[ui] = true;
+                }
+            }
             slots[n_sl++] = d;
         }
     }
@@ -1855,6 +1907,11 @@ inline void inject_world_into_state_cpu(
             s.round.deck[slots[wr++]] = static_cast<i8>(t);
         }
     }
+    // Scrub every unwritten unseen slot so true root.round.deck tiles can never survive.
+    for (int i = wr; i < n_sl; ++i) {
+        s.round.deck[slots[i]] = static_cast<i8>(-1);
+    }
+    const bool wall_complete = (wr == n_sl);
     WallRng rng = wall_rng_init(wall_seed, 0U);
     for (int i = wr - 1; i > 0; --i) {
         std::swap(
@@ -1864,7 +1921,8 @@ inline void inject_world_into_state_cpu(
     }
     for (int i = 0; i < kMaxDoraIndicators; ++i) {
         const int uix = kFirstDoraIndicatorIndex - 1 - 2 * i;
-        s.round.ura_dora_indicators[i] = (i < n_ind && rules.enable_ura_dora && uix >= 0)
+        s.round.ura_dora_indicators[i] =
+            (wall_complete && i < n_ind && rules.enable_ura_dora && uix >= 0 && uix_in_slots[i])
             ? s.round.deck[uix]
             : static_cast<i8>(-1);
     }
@@ -1916,7 +1974,7 @@ inline void inject_world_into_state_cpu(
     const bool post_ron = s.pending_winners[0] || s.pending_winners[1] || s.pending_winners[2] ||
         s.pending_winners[3];
     if (!has_tgt || last_p < 0 || last_p >= kPlayers) {
-        return;
+        return wall_complete;
     }
     const int dist_h = (hero - last_p + 4) & 3, left_p = (last_p + 1) & 3, tt = to_tile_type(tgt);
     const bool h_ron = s.legal_action_mask[kActionRon] != 0U;
@@ -2036,6 +2094,7 @@ inline void inject_world_into_state_cpu(
             s.players.fu[last_p][kWinNextDraw] = yv.fu;
         }
     }
+    return wall_complete;
 }
 
 struct WorldsPrivAndDealInResult {
@@ -2540,15 +2599,19 @@ public:
                 s = in.root_states[g];
                 bk.seeds[static_cast<std::size_t>(lane)] = cseed;
                 bk.deals[static_cast<std::size_t>(lane)] = 1U;
-                inject_world_into_state_cpu(
-                    tables_,
-                    rules_,
-                    s,
-                    hero,
-                    in.worlds_g_k_4x37 + static_cast<std::size_t>(gk) * 148U,
-                    wseed,
-                    true
-                );
+                if (!inject_world_into_state_cpu(
+                        tables_,
+                        rules_,
+                        s,
+                        hero,
+                        in.worlds_g_k_4x37 + static_cast<std::size_t>(gk) * 148U,
+                        wseed,
+                        true
+                    )) {
+                    bk.active.ptr[lane] = 0U;
+                    clear_lane_pub(bk, lane);
+                    continue;
+                }
                 loc += step_and_check_latch(bk, lane, act, hero, pf) ? 1 : 0;
             }
             if (loc != 0) {
@@ -2646,15 +2709,19 @@ public:
                 s = in.root_states[g];
                 bk.seeds[static_cast<std::size_t>(lane)] = cseed;
                 bk.deals[static_cast<std::size_t>(lane)] = 1U;
-                inject_world_into_state_cpu(
-                    tables_,
-                    rules_,
-                    s,
-                    hero,
-                    in.worlds_g_k_4x37 + static_cast<std::size_t>(gk) * 148U,
-                    wseed,
-                    true
-                );
+                if (!inject_world_into_state_cpu(
+                        tables_,
+                        rules_,
+                        s,
+                        hero,
+                        in.worlds_g_k_4x37 + static_cast<std::size_t>(gk) * 148U,
+                        wseed,
+                        true
+                    )) {
+                    bk.active.ptr[lane] = 0U;
+                    clear_lane_pub(bk, lane);
+                    continue;
+                }
                 loc += step_and_check_latch(bk, lane, act, hero, pf) ? 1 : 0;
             }
             if (loc != 0) {
@@ -3639,19 +3706,17 @@ inline void build_fast_priv_extra_root_ctx(
         tot_kan += static_cast<int>(root.players.n_kan[p]);
     }
     tot_kan = std::min(tot_kan, kMaxKansPerRound);
-    const int n_dora =
-        clamp_int(1 + static_cast<int>(root.round.n_kan_doras), 1, kMaxDoraIndicators);
+    const int n_kan_doras = static_cast<int>(root.round.n_kan_doras);
+    const int n_dora = revealed_omote_dora_count(n_kan_doras, rules.enable_kan_dora);
     ctx.n_ind = n_dora;
     const int next_ix = clamp_int(nd, -1, kPhysicalTiles - 1);
     const bool psq = (root.round.per_seat_queues != 0U);
+    const int hi_c = psq ? kFirstDrawIndex : next_ix;
     int n_sl = 0;
-    for (int d = 0; d <= (psq ? kFirstDrawIndex : next_ix); ++d) {
-        const bool omote = (d & 1) == 1 && d <= kFirstDoraIndicatorIndex &&
-            d >= kFirstDoraIndicatorIndex - 2 * (n_dora - 1);
-        const bool rin = d >= kRinshanIndex && d < kRinshanIndex + tot_kan;
+    for (int d = 0; d <= hi_c; ++d) {
         const bool drn =
             psq && d >= kDeadWallTiles && static_cast<u8>(root.round.deck[d]) == kDrawnDeckSentinel;
-        if (!omote && !rin && !drn) {
+        if (!drn && deck_slot_is_unseen(d, hi_c, n_kan_doras, tot_kan, rules.enable_kan_dora)) {
             if ((d & 1) == 0 && d < kFirstDoraIndicatorIndex) {
                 const int ui = (kFirstDoraIndicatorIndex - 1 - d) >> 1;
                 if (ui >= 0 && ui < n_dora && ui < kMaxDoraIndicators) {
@@ -3743,8 +3808,11 @@ inline void build_fast_priv_extra_root_ctx(
                     1ULL << static_cast<u32>(to_tile_type(static_cast<int>(e & kRiverTileMask)));
             }
         }
+        for_each_river_overflow_discard(root, op, [&](int t, bool /*claimed*/) {
+            rmask |= 1ULL << static_cast<u32>(to_tile_type(t));
+        });
         u64 pr_disc = 0ULL;
-        if (root.players.riichi[op]) {
+        if (root.players.riichi[op] || root.players.riichi_declared[op]) {
             bool seen = false;
             for (int hi = 0; hi < h_lim; ++hi) {
                 const int ep = root.round.action_history[0][hi];
@@ -3798,15 +3866,6 @@ inline void encode_priv_extra_from_world_fast(
                 unseen_red_mask |= static_cast<u32>(1U << static_cast<u32>(t - 34));
             }
             wr += take;
-        }
-    }
-    for (int i = wr; i < n_sl; ++i) {
-        const int tile = static_cast<int>(root.round.deck[ctx.slots[i]]);
-        if (tile >= 0 && tile < kTileTypesWithRed) {
-            ++wall_bag[to_tile_type(tile)];
-            if (is_red_tile(tile)) {
-                unseen_red_mask |= static_cast<u32>(1U << static_cast<u32>(tile - 34));
-            }
         }
     }
     const int wall_red5 = ((unseen_red_mask & 1U) ? 1 : 0) + ((unseen_red_mask & 2U) ? 1 : 0) +
@@ -4125,7 +4184,7 @@ inline u64 eval_world_dealin_swar(
         if (!fur) {
             opp_live[o] = true;
             any_live = true;
-            if (ctx.opp_riichi[o]) {
+            if (ctx.opp_riichi_eff[o]) {
                 need_ura = true;
             }
         }
@@ -4144,7 +4203,7 @@ inline u64 eval_world_dealin_swar(
             const int op = (hero + 1 + o) & 3;
             for (u64 wm = wmask[o] & ~rm_any; wm != 0ULL; wm &= wm - 1ULL) {
                 const int t = std::countr_zero(wm);
-                if (!ctx.is_houtei) {
+                if (!ctx.is_houtei && !ctx.opp_riichi_eff[o]) {
                     const YakuValue yv = eval_seat_yaku(
                         tables,
                         rules,
@@ -4185,20 +4244,20 @@ inline u64 eval_world_dealin_swar(
                 }
                 wr += cnt;
             }
-            WallRng rng = wall_rng_init(wseed, 0U);
-            for (int i = wr - 1; i > 0; --i) {
-                std::swap(deck_sl[i], deck_sl[rng_below(rng, static_cast<u32>(i + 1))]);
-            }
-            for (int i = 0; i < ctx.n_ind; ++i) {
-                const int uix = kFirstDoraIndicatorIndex - 1 - 2 * i;
-                if (uix < 0) {
-                    continue;
+            if (wr == n_sl) {
+                WallRng rng = wall_rng_init(wseed, 0U);
+                for (int i = wr - 1; i > 0; --i) {
+                    std::swap(deck_sl[i], deck_sl[rng_below(rng, static_cast<u32>(i + 1))]);
                 }
-                const int pos = ctx.ura_slot_pos[i];
-                const int ura_t = (pos >= 0 && pos < wr) ? static_cast<int>(deck_sl[pos])
-                                                         : static_cast<int>(root.round.deck[uix]);
-                if (ura_t >= 0) {
-                    dora_riichi[dora_of_indicator(to_tile_type(ura_t))] += 1;
+                for (int i = 0; i < ctx.n_ind; ++i) {
+                    const int pos = ctx.ura_slot_pos[i];
+                    if (pos < 0 || pos >= wr) {
+                        continue;
+                    }
+                    const int ura_t = static_cast<int>(deck_sl[pos]);
+                    if (ura_t >= 0 && ura_t < kTileTypesWithRed) {
+                        dora_riichi[dora_of_indicator(to_tile_type(ura_t))] += 1;
+                    }
                 }
             }
         }
@@ -4216,14 +4275,15 @@ inline u64 eval_world_dealin_swar(
             continue;
         }
         const int op = (hero + 1 + o) & 3;
-        const bool rii = ctx.opp_riichi[o];
+        const bool rii = ctx.opp_riichi_eff[o];
         const bool dr = root.players.double_riichi[op];
         const bool ipp = root.players.ippatsu[op] && rii;
         const bool op_dlr = (op == dlr);
         const i8* dora = rii ? dora_riichi : ctx.root_omote_dora;
         for (u64 wm = wmask[o]; wm != 0ULL; wm &= wm - 1ULL) {
             const int t = std::countr_zero(wm);
-            const YakuValue yv = eval_seat_yaku(tables, rules, root, op, h37[o], t, true, dora);
+            const YakuValue yv =
+                eval_seat_yaku(tables, rules, root, op, h37[o], t, true, dora, rii);
             if (!yv.has_yaku && !ctx.is_houtei) {
                 continue;
             }
@@ -4346,12 +4406,6 @@ inline void compute_world_physics_one(
         if (take > 0) {
             wall_bag[to_tile_type(t)] += take;
             wr += take;
-        }
-    }
-    for (int i = wr; i < n_sl; ++i) {
-        const int tile = static_cast<int>(root.round.deck[ctx.slots[i]]);
-        if (tile >= 0 && tile < kTileTypesWithRed) {
-            ++wall_bag[to_tile_type(tile)];
         }
     }
 
@@ -4644,13 +4698,23 @@ inline InjectWorldsBatchResult inject_worlds_priv_extra_and_dealin_batch(
                     const int g = idx / K;
                     const auto gu = static_cast<std::size_t>(g);
                     const auto idx_u = static_cast<std::size_t>(idx);
+                    u16* const dst_u16 = out.priv_extra_u16.ptr + idx_u * 39U * 16U;
+                    if (world_valid_g_k != nullptr && world_valid_g_k[idx_u] == 0U) {
+                        std::memset(
+                            dst_u16,
+                            0,
+                            static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) *
+                                sizeof(u16)
+                        );
+                        continue;
+                    }
                     belief_detail::encode_priv_extra_from_world_fast(
                         tables,
                         rules,
                         roots[g],
                         root_ctxs[gu],
                         worlds_g_k_4x37 + idx_u * 148U,
-                        out.priv_extra_u16.ptr + idx_u * 39U * 16U
+                        dst_u16
                     );
                 }
             }
@@ -5602,6 +5666,9 @@ inline int choose_endgame_le3_action(const Tables& tables, const State& s) noexc
                     1ULL << static_cast<u32>(to_tile_type(static_cast<int>(e & kRiverTileMask)));
             }
         }
+        belief_detail::for_each_river_overflow_discard(s, op, [&](int t, bool /*claimed*/) {
+            rbits |= 1ULL << static_cast<u32>(to_tile_type(t));
+        });
         any_river |= rbits;
         if (s.players.riichi[op] || s.players.riichi_declared[op]) {
             any_opp_rii = true;

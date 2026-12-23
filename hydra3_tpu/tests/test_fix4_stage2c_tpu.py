@@ -487,7 +487,7 @@ def test_adaptive_pfsp_shrinkage_floor_relaxation_and_eviction() -> None:
     )
     assert w_eb[0] > w_eb[1], f"EB shrinkage failed: {w_eb}"
 
-    # 3. Hard-first ordering + two-tier anti-forgetting floors (0.04 anchor / 0.02 dynamic)
+    # 3. Hard-first ordering + pinned anchor floor (0.04) + dominance-gated dynamic pruning (0.0 on +150 farm-bot)
     w_hard = tmod._compute_pfsp_weights(
         6,
         anchor_weight=0.65,
@@ -500,7 +500,7 @@ def test_adaptive_pfsp_shrinkage_floor_relaxation_and_eviction() -> None:
     assert abs(float(np.sum(w_hard)) - 1.0) < 1e-12
     assert abs(float(np.sum(w_hard[:3])) - 0.65) < 1e-9
     assert w_hard[0] > w_hard[1] > w_hard[2] >= 0.04 - 1e-9
-    assert w_hard[3] > w_hard[4] > w_hard[5] >= 0.02 - 1e-9
+    assert w_hard[3] > w_hard[4] > w_hard[5] == 0.0
 
     # 4. Tiered anchor mass linear auto-relaxation: 0.65 -> 0.40 when min(pl_hat[:k_anc]) > 25.0
     g_big = 100000.0
@@ -1057,17 +1057,47 @@ def test_p1_19_fork_unif_nz_and_alert_gate() -> None:
     fork_rules_tie = [a["rule"] for a in al_tie if "fork_sign" in a["rule"]]
     assert not fork_rules_tie, f"False fork alert fired on all-tie batch: {al_tie}"
 
-    # `_check_alerts` MUST fire RED `fork_sign_inverted` when `fork_unif_nz > 0` and inverted
+    # `_check_alerts` MUST require the widened 20-gen window (>= 16 valid logs, >= 256 unif_nz
+    # pairs, median slope < 0.0, and strat_fork_sign_acc < 0.50 confirmation when present)
     base_bad = {
         **base_tie,
-        "fork_unif_nz": 12.0,
+        "fork_unif_nz": 16.0,
         "fork_sign_acc": 0.30,
         "fork_gap_slope": -0.25,
+        "strat_fork_sign_acc": 0.42,
+        "fork_strat_valid": 48.0,
     }
-    hist_bad = [{**base_bad, "gen": float(95 + i)} for i in range(5)]
+    # Short 5-gen window must NOT false-RED
+    hist_short = [{**base_bad, "gen": float(95 + i)} for i in range(5)]
+    al_short = tmod._check_alerts(base_bad, hist_short)
+    assert not any(a["rule"] == "fork_sign_inverted" for a in al_short), (
+        f"Unexpected RED fork_sign_inverted on short 5-gen window: {al_short}"
+    )
+
+    # Low total fork_unif_nz (< 256 pairs across 20 gens) must NOT false-RED
+    base_low_n = {**base_bad, "fork_unif_nz": 8.0}
+    hist_low_n = [{**base_low_n, "gen": float(81 + i)} for i in range(19)]
+    al_low_n = tmod._check_alerts(base_low_n, hist_low_n)
+    assert not any(a["rule"] == "fork_sign_inverted" for a in al_low_n), (
+        f"Unexpected RED fork_sign_inverted with < 256 pairs: {al_low_n}"
+    )
+
+    # Full 20-gen window (>= 16 valid logs, 320 >= 256 unif_nz pairs, median slope < 0, strat < 0.50)
+    hist_bad = [{**base_bad, "gen": float(81 + i)} for i in range(19)]
     al_bad = tmod._check_alerts(base_bad, hist_bad)
     assert any(a["level"] == "RED" and a["rule"] == "fork_sign_inverted" for a in al_bad), (
         f"Expected RED fork_sign_inverted alert, got {al_bad}"
+    )
+
+    # When strategic fork sign acc is healthy (>= 0.50), RED must NOT fire (YELLOW only)
+    base_strat_ok = {**base_bad, "strat_fork_sign_acc": 0.55}
+    hist_strat_ok = [{**base_strat_ok, "gen": float(81 + i)} for i in range(19)]
+    al_strat_ok = tmod._check_alerts(base_strat_ok, hist_strat_ok)
+    assert not any(a["rule"] == "fork_sign_inverted" for a in al_strat_ok), (
+        f"Unexpected RED fork_sign_inverted when strat_fork_sign_acc >= 0.50: {al_strat_ok}"
+    )
+    assert any(a["level"] == "YELLOW" and a["rule"] == "fork_sign_low" for a in al_strat_ok), (
+        f"Expected YELLOW fork_sign_low when strat_fork_sign_acc >= 0.50, got {al_strat_ok}"
     )
 
 

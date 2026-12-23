@@ -35,8 +35,8 @@ set(CMAKE_CUDA_ARCHITECTURES "${MAHCU_CUDA_ARCHS}")
 find_package(CUDAToolkit REQUIRED)
 
 add_library(mahcu_cuda STATIC batch.cu observe.cu packet.cu packet_v71_shanten.cu
-    packet_v71_core.cu packet_v72.cu fast_hot.cu fast_yaku.cu fast_cold.cu fast_reset.cu
-    fast_kan.cu search_primitives.cu aivat_kernels.cu)
+    packet_v71_core.cu packet_v72.cu packet_v73.cu fast_hot.cu fast_yaku.cu fast_cold.cu
+    fast_reset.cu fast_kan.cu search_primitives.cu aivat_kernels.cu)
 target_include_directories(mahcu_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(mahcu_cuda PUBLIC mahcu_rules CUDA::cudart)
 set_target_properties(mahcu_cuda PROPERTIES
@@ -58,7 +58,7 @@ if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
         # CUDA 13.5 `ptxas -sanitize memcheck` past 15-18 GiB RSS. compute-sanitizer still checks
         # those 3 TUs with 100% coverage via automatic hybrid binary instrumentation.
         set(_mahcu_cucatch_srcs
-            observe.cu packet_v71_shanten.cu packet_v71_core.cu packet_v72.cu
+            observe.cu packet_v71_shanten.cu packet_v71_core.cu packet_v72.cu packet_v73.cu
             fast_hot.cu fast_yaku.cu fast_reset.cu fast_kan.cu
             search_primitives.cu aivat_kernels.cu
         )

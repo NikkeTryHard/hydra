@@ -20,16 +20,21 @@
 #include "detail/swar_helpers.cuh"
 #include "fast_hand.hpp"
 #include "fast_state.hpp"
+#include "mahcu/action.hpp"
 #include "mahcu/common.hpp"
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/engine.hpp"
 #include "mahcu/evaluate.hpp"
 #include "mahcu/hand.hpp"
+#include "mahcu/meld.hpp"
 #include "mahcu/observation.hpp"
 #include "mahcu/packet_v72.hpp"
+#include "mahcu/packet_v73.hpp"
+#include "mahcu/river.hpp"
 #include "mahcu/state.hpp"
 #include "mahcu/tables.hpp"
 #include "mahcu/token_wire_v71.hpp"
+#include "mahcu/unseen_pool.hpp"
 #include "mahcu/wall.hpp"
 #include "observe.hpp"
 #include "packet.hpp"
@@ -107,7 +112,33 @@ void launch_compute_analytical_dealin_table(
     cudaStream_t stream,
     const OorasuDealInSpec* oorasu_opt
 );
+void launch_packet_v73_public_fast_ex(
+    const fast::DeviceBatch& batch,
+    const PacketV73Config& cfg,
+    const PacketV73Views& views,
+    const ShantenOutV71* shanten_opt,
+    const i32* event_lens_opt,
+    void* stream
+);
+void launch_packet_v73_public_state_ex(
+    const State* states,
+    const PacketV73Config& cfg,
+    const PacketV73Views& views,
+    const ShantenOutV71* shanten_opt,
+    const i32* event_lens_opt,
+    void* stream
+);
 }  // namespace mahcu::cuda_detail
+
+namespace mahcu::aivat_detail {
+void launch_aivat_observe_post_step_4seat(
+    fast::DeviceBatch batch,
+    Tables tables,
+    AivatLaneState* d_states_4b,
+    int stride,
+    cudaStream_t stream
+);
+}  // namespace mahcu::aivat_detail
 
 namespace mahcu {
 namespace {
@@ -670,6 +701,181 @@ __global__ void extract_fast_outcomes_kernel(
     }
 }
 
+struct EarlyCompactDescEvArgs {
+    const std::int8_t* MAHCU_RESTRICT dense_desc;
+    std::int8_t* MAHCU_RESTRICT compact_desc;
+    std::uint32_t* MAHCU_RESTRICT offsets_out;
+    std::uint8_t* MAHCU_RESTRICT lc_out;
+    std::uint32_t* MAHCU_RESTRICT d_tc2;
+    int games;
+    std::uint32_t cap_cands;
+    int ev_cap;
+    std::uint8_t compute_evlen;
+};
+
+// Early descriptor compaction + bit-exact event_lens max reduction (4 warps/CTA, STACK: 0).
+// Runs immediately after v7.1 core so [total_cands, max_evlen] D2H + event record overlap
+// behind ~1.8 ms of v7.2 public/tenpai/dama + v7.3 + v7.2 priv + B2 GPU work.
+template <bool kFromFast>
+__global__ void __launch_bounds__(128, 6) early_compact_desc_evlen_kernel(
+    fast::DeviceBatch batch,
+    const State* MAHCU_RESTRICT states,
+    EarlyCompactDescEvArgs a
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (g >= a.games) {
+        return;
+    }
+
+    const auto* src_u4 = reinterpret_cast<const uint4*>(
+        a.dense_desc + static_cast<std::size_t>(g) * static_cast<std::size_t>(kNumActionsV71) * 16U
+    );
+    const u32 lt_mask = (1U << static_cast<unsigned int>(lane)) - 1U;
+    constexpr u32 kFull = 0xFFFFFFFFU;
+
+    const auto probe = [&](int p_chunk) -> u32 {
+        const int act = p_chunk * 32 + lane;
+        const bool ok = (act < kNumActionsV71) &&
+            (a.dense_desc
+                 [(static_cast<std::size_t>(g) * static_cast<std::size_t>(kNumActionsV71) +
+                   static_cast<std::size_t>(act)) *
+                  16U] >= 0);
+        return __ballot_sync(kFull, ok);
+    };
+    const u32 m0 = probe(0);
+    const u32 m1 = probe(1);
+    const u32 m2 = probe(2);
+    const u32 m3 = probe(3);
+    const u32 c0 = static_cast<u32>(__popc(m0));
+    const u32 c1 = static_cast<u32>(__popc(m1));
+    const u32 c2 = static_cast<u32>(__popc(m2));
+    const u32 c3 = static_cast<u32>(__popc(m3));
+    const u32 lc = c0 + c1 + c2 + c3;
+
+    int n_ev_loc = 0;
+    if (a.compute_evlen != 0U) {
+        int rstep = 0;
+        int n_dora = 1;
+        if constexpr (kFromFast) {
+            (void)states;
+            const u32 rp = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+            rstep = clamp_int(static_cast<int>((rp >> 16U) & 0xFFU), 0, kActionHistoryLength);
+            n_dora = clamp_int(1 + static_cast<int>((rp >> 24U) & 7U), 1, kMaxDoraIndicators);
+        } else {
+            (void)batch;
+            const State& st = states[g];
+            rstep = clamp_int(static_cast<int>(st.round.round_step), 0, kActionHistoryLength);
+            n_dora = clamp_int(1 + static_cast<int>(st.round.n_kan_doras), 1, kMaxDoraIndicators);
+        }
+        if (lane == 0) {
+            for (int d = 0; d < n_dora; ++d) {
+                int di = -1;
+                if constexpr (kFromFast) {
+                    di = static_cast<int>(batch.cold[g].dora_indicators[d]);
+                } else {
+                    di = static_cast<int>(states[g].round.dora_indicators[d]);
+                }
+                if (di >= 0 && di < kTileTypesWithRed) {
+                    ++n_ev_loc;
+                }
+            }
+        }
+        if (rstep > 0) {
+            for (int stp = lane; stp < rstep; stp += 32) {
+                int act = 0;
+                if constexpr (kFromFast) {
+                    const u16 w = batch.history[fast::aosoa_idx(g, kActionHistoryLength, stp)];
+                    act = static_cast<int>(w & 0x7FU);
+                } else {
+                    act = static_cast<int>(states[g].round.action_history[1][stp]) & 0x7F;
+                }
+                if ((act >= 0 && act < kTileTypesWithRed) || act == kActionRiichi ||
+                    is_self_kan_action(act) || (act >= kActionPon && act <= kActionChiRRed)) {
+                    ++n_ev_loc;
+                }
+            }
+        } else if (lane < kPlayers) {
+            const int p_seat = lane;
+            int dcp = 0;
+            int mcp = 0;
+            if constexpr (kFromFast) {
+                const u32 dm = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kDiscAndMeta)];
+                const u32 hz =
+                    batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + p_seat)];
+                dcp = static_cast<int>((dm >> static_cast<u32>(p_seat * 5)) & 31U);
+                mcp = static_cast<int>((hz >> 24U) & 7U);
+            } else {
+                dcp = static_cast<int>(states[g].players.discard_counts[p_seat]);
+                mcp = static_cast<int>(states[g].players.meld_counts[p_seat]);
+            }
+            for (int s_slot = 0; s_slot < dcp && s_slot < kMaxRiverTiles; ++s_slot) {
+                u16 rv = kEmptyRiver;
+                if constexpr (kFromFast) {
+                    rv = batch.river[fast::aosoa_idx(g, 96, p_seat * kMaxRiverTiles + s_slot)];
+                } else {
+                    rv = states[g].players.river[p_seat][s_slot];
+                }
+                if (river_tile(rv) >= 0) {
+                    n_ev_loc += river_is_riichi(rv) ? 2 : 1;
+                }
+            }
+            for (int m_slot = 0; m_slot < mcp && m_slot < kMaxMelds; ++m_slot) {
+                u16 mw = kEmptyMeld;
+                if constexpr (kFromFast) {
+                    mw = batch.melds[fast::aosoa_idx(g, 16, p_seat * kMaxMelds + m_slot)];
+                } else {
+                    mw = states[g].players.melds[p_seat][m_slot];
+                }
+                if (!meld_is_empty(mw)) {
+                    ++n_ev_loc;
+                }
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            n_ev_loc += __shfl_xor_sync(kFull, n_ev_loc, off);
+        }
+    }
+
+    u32 base = 0U;
+    if (lane == 0) {
+        if (a.compute_evlen != 0U) {
+            const int n_ev = (n_ev_loc < a.ev_cap) ? n_ev_loc : a.ev_cap;
+            if (n_ev > 0) {
+                atomicMax(a.d_tc2 + 1, static_cast<u32>(n_ev));
+            }
+        }
+        base = (lc > 0U) ? atomicAdd(a.d_tc2, lc) : 0U;
+        if (base + lc > a.cap_cands) {
+            a.lc_out[g] = 0U;
+            a.offsets_out[g] = 0U;
+        } else {
+            a.offsets_out[g] = base;
+            a.lc_out[g] = static_cast<std::uint8_t>(lc);
+        }
+    }
+    base = __shfl_sync(kFull, base, 0);
+    if (lc == 0U || base + lc > a.cap_cands) {
+        return;
+    }
+
+    auto* dst_u4 = reinterpret_cast<uint4*>(a.compact_desc);
+    const auto emit = [&](int p_chunk, u32 mask_p, u32 pref) {
+        if (((mask_p >> static_cast<unsigned int>(lane)) & 1U) != 0U) {
+            const int act = p_chunk * 32 + lane;
+            const u32 idx = base + pref + static_cast<u32>(__popc(mask_p & lt_mask));
+            dst_u4[idx] = src_u4[act];
+        }
+    };
+    emit(0, m0, 0U);
+    emit(1, m1, c0);
+    emit(2, m2, c0 + c1);
+    emit(3, m3, c0 + c1 + c2);
+}
+
 struct ExtractOorasuArgs {
     const std::uint32_t* MAHCU_RESTRICT rows;
     const std::uint16_t* MAHCU_RESTRICT slot;
@@ -779,6 +985,244 @@ __global__ void extract_v71_oorasu_meta_kernel(fast::DeviceBatch batch, ExtractO
         }
     }
     a.out[i] = m;
+}
+
+// Opt-in VR-3 DrawCV-37 physical U_k[0..36] + draw metadata extraction (named struct args, STACK: 0).
+struct ExtractDrawCv37Args {
+    u8* MAHCU_RESTRICT u37_u8;
+    i8* MAHCU_RESTRICT obs_tile_i8;
+    u8* MAHCU_RESTRICT is_new_draw_u8;
+    u8* MAHCU_RESTRICT draw_seat_u8;
+    u8* MAHCU_RESTRICT is_rinshan_u8;
+    const u8* MAHCU_RESTRICT kyoku_done_b_opt;
+    const u8* MAHCU_RESTRICT term_done_b_opt;
+    u32* MAHCU_RESTRICT last_draw_key_b_io;
+    const u32* MAHCU_RESTRICT deals_opt;
+    int games;
+    u8 use_red_fives;
+    u8 cfg_per_seat;
+    u8 enable_kan_dora;
+};
+
+constexpr int kDrawCv37WarpsPerBlock = 4;
+constexpr int kDrawCv37BlockThreads = kDrawCv37WarpsPerBlock * 32;
+
+template <bool kFromFast>
+__global__ void __launch_bounds__(kDrawCv37BlockThreads, 4) mahcu_extract_draw_cv37_kernel(
+    fast::DeviceBatch batch,
+    const State* MAHCU_RESTRICT states,
+    ExtractDrawCv37Args a
+) {
+    __shared__ u32 s_u37[kDrawCv37WarpsPerBlock][40];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_in_blk = tid >> 5;
+    const int lane = tid & 31;
+    const int g = static_cast<int>(blockIdx.x) * kDrawCv37WarpsPerBlock + warp_in_blk;
+    if (g >= a.games) {
+        return;
+    }
+
+    bool terminated = false;
+    bool draw_next = false;
+    bool after_kan = false;
+    int actor = 0;
+    int last_draw = -1;
+    int target = -1;
+    int next_deck_ix = kFirstDrawIndex;
+    int n_kan_doras = 0;
+    int total_kans = 0;
+    u32 draw_key = 0U;
+    bool per_seat = false;
+
+    if constexpr (kFromFast) {
+        (void)states;
+        const u32 rp = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+        const u32 f1 = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kFlags1)];
+        const u32 hz0 = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + 0)];
+        const u32 hz1 = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + 1)];
+        const u32 hz2 = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + 2)];
+        const u32 hz3 = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kHandZ0 + 3)];
+        terminated = ((rp >> 28U) & 1U) != 0U;
+        draw_next = ((f1 >> 27U) & 1U) != 0U;
+        after_kan = ((f1 >> 29U) & 1U) != 0U;
+        actor = static_cast<int>((f1 >> 8U) & 3U);
+        last_draw = static_cast<int>((f1 >> 15U) & 63U) - 1;
+        target = static_cast<int>((f1 >> 21U) & 63U) - 1;
+        next_deck_ix = static_cast<int>(static_cast<i8>(rp & 0xFFU));
+        n_kan_doras = clamp_int(static_cast<int>((rp >> 24U) & 7U), 0, 4);
+        total_kans = clamp_int(
+            static_cast<int>(
+                ((hz0 >> 27U) & 7U) + ((hz1 >> 27U) & 7U) + ((hz2 >> 27U) & 7U) +
+                ((hz3 >> 27U) & 7U)
+            ),
+            0,
+            kMaxKansPerRound
+        );
+        const u32 deal = batch.cold[g].deal;
+        draw_key = ((deal & 0xFFFFU) << 16U) | (rp & 0xFFFFU);
+        per_seat =
+            (a.cfg_per_seat != 0U) || (batch.deck[fast::deck_idx(g, kDeckPerSeatFlagOff)] != 0U);
+    } else {
+        (void)batch;
+        const State& st = states[g];
+        terminated = st.terminated;
+        draw_next = st.round.draw_next;
+        after_kan = st.round.can_after_kan;
+        actor = static_cast<int>(st.current_player) & 3;
+        last_draw = static_cast<int>(st.round.last_draw);
+        target = static_cast<int>(st.round.target);
+        next_deck_ix = static_cast<int>(st.round.next_deck_ix);
+        n_kan_doras = clamp_int(static_cast<int>(st.round.n_kan_doras), 0, 4);
+        total_kans = clamp_int(
+            static_cast<int>(st.players.n_kan[0]) + static_cast<int>(st.players.n_kan[1]) +
+                static_cast<int>(st.players.n_kan[2]) + static_cast<int>(st.players.n_kan[3]),
+            0,
+            kMaxKansPerRound
+        );
+        const u32 deal = (a.deals_opt != nullptr)
+            ? a.deals_opt[g]
+            : static_cast<u32>(static_cast<u8>(st.round.round));
+        const u32 rp16 = static_cast<u32>(static_cast<u8>(static_cast<i8>(st.round.next_deck_ix))) |
+            (static_cast<u32>(static_cast<u8>(st.round.last_deck_ix)) << 8U);
+        draw_key = ((deal & 0xFFFFU) << 16U) | rp16;
+        per_seat = (st.round.per_seat_queues != 0U);
+    }
+
+    const bool kd = (a.kyoku_done_b_opt != nullptr) && (a.kyoku_done_b_opt[g] != 0U);
+    const bool td = (a.term_done_b_opt != nullptr) && (a.term_done_b_opt[g] != 0U);
+    const bool dup_draw =
+        (a.last_draw_key_b_io != nullptr) && (draw_key == a.last_draw_key_b_io[g]);
+    const bool is_new = (!terminated) && (!kd) && (!td) && (!draw_next) && (target < 0) &&
+        (last_draw >= 0) && (last_draw < kTileTypesWithRed) && (!dup_draw);
+
+    if (!is_new) {
+        if (a.u37_u8 != nullptr) {
+            u8* const dst = a.u37_u8 +
+                static_cast<std::size_t>(g) * static_cast<std::size_t>(kTileTypesWithRed);
+            dst[lane] = 0U;
+            if (lane < 5) {
+                dst[32 + lane] = 0U;
+            }
+        }
+        if (lane == 0) {
+            if (a.obs_tile_i8 != nullptr) {
+                a.obs_tile_i8[g] = static_cast<i8>(-1);
+            }
+            if (a.is_new_draw_u8 != nullptr) {
+                a.is_new_draw_u8[g] = 0U;
+            }
+            if (a.draw_seat_u8 != nullptr) {
+                a.draw_seat_u8[g] = 0U;
+            }
+            if (a.is_rinshan_u8 != nullptr) {
+                a.is_rinshan_u8[g] = 0U;
+            }
+            if ((kd || td) && a.last_draw_key_b_io != nullptr) {
+                a.last_draw_key_b_io[g] = draw_key;
+            }
+        }
+        return;
+    }
+
+    const bool use_red = (a.use_red_fives != 0U);
+    const int obs_t37 = use_red ? last_draw : to_tile_type(last_draw);
+
+    if (a.u37_u8 != nullptr) {
+        s_u37[warp_in_blk][lane] = 0U;
+        if (lane < 5) {
+            s_u37[warp_in_blk][32 + lane] = 0U;
+        }
+        __syncwarp();
+
+        const int hi_ix = per_seat ? kFirstDrawIndex : next_deck_ix;
+        const int hi_c = (hi_ix < kPhysicalTiles - 1) ? hi_ix : (kPhysicalTiles - 1);
+        const bool en_kd = (a.enable_kan_dora != 0U);
+
+        for (int ix = lane; ix <= hi_c; ix += 32) {
+            if (deck_slot_is_unseen(ix, hi_c, n_kan_doras, total_kans, en_kd)) {
+                int raw_t = -1;
+                if constexpr (kFromFast) {
+                    raw_t = static_cast<int>(batch.deck[fast::deck_idx(g, ix)]);
+                } else {
+                    raw_t = static_cast<int>(states[g].round.deck[ix]);
+                }
+                if (raw_t >= 0 && raw_t < kTileTypesWithRed) {
+                    const int t = use_red ? raw_t : to_tile_type(raw_t);
+                    atomicAdd(&s_u37[warp_in_blk][t], 1U);
+                }
+            }
+        }
+        __syncwarp();
+
+        if (lane == 0 && obs_t37 >= 0 && obs_t37 < kTileTypesWithRed) {
+            s_u37[warp_in_blk][obs_t37] += 1U;
+        }
+        __syncwarp();
+
+        u8* const dst =
+            a.u37_u8 + static_cast<std::size_t>(g) * static_cast<std::size_t>(kTileTypesWithRed);
+        dst[lane] = static_cast<u8>(s_u37[warp_in_blk][lane]);
+        if (lane < 5) {
+            dst[32 + lane] = static_cast<u8>(s_u37[warp_in_blk][32 + lane]);
+        }
+    }
+
+    if (lane == 0) {
+        if (a.obs_tile_i8 != nullptr) {
+            a.obs_tile_i8[g] = static_cast<i8>(obs_t37);
+        }
+        if (a.is_new_draw_u8 != nullptr) {
+            a.is_new_draw_u8[g] = 1U;
+        }
+        if (a.draw_seat_u8 != nullptr) {
+            a.draw_seat_u8[g] = static_cast<u8>(actor);
+        }
+        if (a.is_rinshan_u8 != nullptr) {
+            a.is_rinshan_u8[g] = after_kan ? 1U : 0U;
+        }
+        if (a.last_draw_key_b_io != nullptr) {
+            a.last_draw_key_b_io[g] = draw_key;
+        }
+    }
+}
+
+struct SyncDrawCv37KeysArgs {
+    u32* MAHCU_RESTRICT last_draw_key_b;
+    const u8* MAHCU_RESTRICT mask_b_opt;
+    const u32* MAHCU_RESTRICT deals_opt;
+    int games;
+};
+
+template <bool kFromFast>
+__global__ void __launch_bounds__(256, 4) mahcu_sync_draw_cv37_keys_kernel(
+    fast::DeviceBatch batch,
+    const State* MAHCU_RESTRICT states,
+    SyncDrawCv37KeysArgs a
+) {
+    const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (g >= a.games) {
+        return;
+    }
+    if (a.mask_b_opt != nullptr && a.mask_b_opt[g] == 0U) {
+        return;
+    }
+    u32 draw_key = 0U;
+    if constexpr (kFromFast) {
+        (void)states;
+        const u32 rp = batch.hot[fast::aosoa_idx(g, fast::kHotWords, fast::kRoundPack)];
+        const u32 deal = batch.cold[g].deal;
+        draw_key = ((deal & 0xFFFFU) << 16U) | (rp & 0xFFFFU);
+    } else {
+        (void)batch;
+        const State& st = states[g];
+        const u32 deal = (a.deals_opt != nullptr)
+            ? a.deals_opt[g]
+            : static_cast<u32>(static_cast<u8>(st.round.round));
+        const u32 rp16 = static_cast<u32>(static_cast<u8>(static_cast<i8>(st.round.next_deck_ix))) |
+            (static_cast<u32>(static_cast<u8>(st.round.last_deck_ix)) << 8U);
+        draw_key = ((deal & 0xFFFFU) << 16U) | rp16;
+    }
+    a.last_draw_key_b[g] = draw_key;
 }
 
 }  // namespace
@@ -2482,16 +2926,95 @@ void CudaBatch::encode_packet_v72_dense_async(
         }
     }
 
-    // 2. Extend to lossless v7.2 [39, 128] public wire + strictly public PublicEventV72[<=72]
+    // 2. Extend to lossless v7.2 [39, 128] public wire + strictly public PublicEventV72[<=max_events]
+    const int eff_max_events = (views.max_events > 1) ? views.max_events : kMaxEventsV72;
+    const bool early_compact =
+        (views.compact_desc_i8 != nullptr && views.compact_offsets != nullptr &&
+         views.compact_lc != nullptr && views.d_tc2_out != nullptr &&
+         views.compact_cap_cands > 0U && views.desc_i8 != nullptr);
+    if (early_compact) {
+        const bool want_evlen = (views.events_u32 != nullptr && views.event_lens != nullptr);
+        check(cudaMemsetAsync(views.d_tc2_out, 0, 2U * sizeof(std::uint32_t), s), "early zero tc2");
+        const EarlyCompactDescEvArgs eca{
+            views.desc_i8,
+            views.compact_desc_i8,
+            views.compact_offsets,
+            views.compact_lc,
+            views.d_tc2_out,
+            n_act,
+            views.compact_cap_cands,
+            eff_max_events,
+            want_evlen ? static_cast<std::uint8_t>(1U) : static_cast<std::uint8_t>(0U)
+        };
+        const unsigned int ec_blocks = static_cast<unsigned int>((n_act + 3) / 4);
+        if (impl.fast_valid) {
+            fast::DeviceBatch fb_ec = impl.fast_batch;
+            fb_ec.games = n_act;
+            early_compact_desc_evlen_kernel<true><<<ec_blocks, 128U, 0U, s>>>(fb_ec, nullptr, eca);
+        } else {
+            impl.ensure_states_synced(s);
+            early_compact_desc_evlen_kernel<false>
+                <<<ec_blocks, 128U, 0U, s>>>(fast::DeviceBatch{}, impl.states, eca);
+        }
+        check(cudaGetLastError(), "early_compact_desc_evlen_kernel");
+        if (views.h_tc2_pinned != nullptr) {
+            check(
+                cudaMemcpyAsync(
+                    views.h_tc2_pinned,
+                    views.d_tc2_out,
+                    2U * sizeof(std::uint32_t),
+                    cudaMemcpyDeviceToHost,
+                    s
+                ),
+                "early d2h tc2"
+            );
+        }
+        if (views.tc2_ready_event != nullptr) {
+            check(
+                cudaEventRecord(static_cast<cudaEvent_t>(views.tc2_ready_event), s),
+                "early rec tc2"
+            );
+        }
+    }
+
     cuda_detail::PacketV72Config pcfg{};
     pcfg.games = n_act;
     pcfg.rules = impl.config.rules;
     pcfg.tables = impl.tables;
+    pcfg.max_events = eff_max_events;
     cuda_detail::PacketV72PublicViews pubv{};
     pubv.tok_v71_bf16 = views.tok_v71_bf16;
     pubv.out_tok72_bf16 = views.tok_v72_pub_bf16;
     pubv.out_events_u32 = views.events_u32;
     pubv.out_event_lens = views.event_lens;
+
+    const bool want_reading =
+        (views.reading_opp_f32 != nullptr || views.reading_tile_f32 != nullptr);
+    const bool want_v73 =
+        (views.tok_ext_bf16 != nullptr || views.cand_feat_bf16 != nullptr ||
+         views.enable_s3_equiv || want_reading);
+    cuda_detail::PacketV73Config v73cfg{};
+    cuda_detail::PacketV73Views v73v{};
+    if (want_v73) {
+        v73cfg.games = n_act;
+        v73cfg.max_events = eff_max_events;
+        v73cfg.enable_s3_equiv = views.enable_s3_equiv;
+        v73cfg.emit_reading_targets = want_reading;
+        v73cfg.rules = impl.config.rules;
+        v73cfg.tables = impl.tables;
+        v73v.tok_v72_pub_bf16 = views.tok_v72_pub_bf16;
+        if (early_compact) {
+            v73v.desc_i8 = views.compact_desc_i8;
+            v73v.offsets = views.compact_offsets;
+            v73v.legal_count = views.compact_lc;
+        } else {
+            v73v.desc_i8 = views.desc_i8;
+        }
+        v73v.out_tok_ext_bf16 = views.tok_ext_bf16;
+        v73v.out_cand_feat_bf16 = views.cand_feat_bf16;
+        v73v.out_reading_opp_f32 = views.reading_opp_f32;
+        v73v.out_reading_tile_f32 = views.reading_tile_f32;
+    }
 
     const bool want_priv = (views.tok_v72_priv_bf16 != nullptr || views.b1_cd1_4x37 != nullptr);
     cuda_detail::PacketV72PrivViews privv{};
@@ -2506,6 +3029,17 @@ void CudaBatch::encode_packet_v72_dense_async(
         fb.games = n_act;
         cuda_detail::launch_packet_v72_public_fast(fb, pcfg, pubv, s);
         check(cudaGetLastError(), "packet_v72_public_fast");
+        if (want_v73) {
+            cuda_detail::launch_packet_v73_public_fast_ex(
+                fb,
+                v73cfg,
+                v73v,
+                impl.device_shanten_v71,
+                views.event_lens,
+                s
+            );
+            check(cudaGetLastError(), "packet_v73_public_fast");
+        }
         if (want_priv) {
             cuda_detail::launch_packet_v72_priv_fast(fb, impl.tables, pcfg, privv, s);
             check(cudaGetLastError(), "packet_v72_priv_fast");
@@ -2525,6 +3059,17 @@ void CudaBatch::encode_packet_v72_dense_async(
         impl.ensure_states_synced(s);
         cuda_detail::launch_packet_v72_public_state(impl.states, pcfg, pubv, s);
         check(cudaGetLastError(), "packet_v72_public_state");
+        if (want_v73) {
+            cuda_detail::launch_packet_v73_public_state_ex(
+                impl.states,
+                v73cfg,
+                v73v,
+                impl.device_shanten_v71,
+                views.event_lens,
+                s
+            );
+            check(cudaGetLastError(), "packet_v73_public_state");
+        }
         if (want_priv) {
             cuda_detail::launch_packet_v72_priv_state(impl.states, impl.tables, pcfg, privv, s);
             check(cudaGetLastError(), "packet_v72_priv_state");
@@ -2975,6 +3520,94 @@ void CudaBatch::extract_lane_rollout_meta_async(
     check(cudaGetLastError(), "extract_lane_rollout_meta_kernel");
 }
 
+void CudaBatch::extract_draw_cv37_async(
+    const DrawCv37BatchOut& out,
+    void* cuda_stream,
+    int active_games_opt
+) {
+    if (!out.enabled()) {
+        return;
+    }
+    Impl& impl = *impl_;
+    if (active_games_opt == 0) {
+        return;
+    }
+    const int n_act =
+        (active_games_opt > 0 && active_games_opt < impl.games) ? active_games_opt : impl.games;
+    if (n_act <= 0) {
+        return;
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    const unsigned int blocks = (static_cast<unsigned int>(n_act) +
+                                 static_cast<unsigned int>(kDrawCv37WarpsPerBlock) - 1U) /
+        static_cast<unsigned int>(kDrawCv37WarpsPerBlock);
+    const ExtractDrawCv37Args args{
+        out.u37_u8,
+        out.obs_tile_i8,
+        out.is_new_draw_u8,
+        out.draw_seat_u8,
+        out.is_rinshan_u8,
+        out.kyoku_done_b_opt,
+        out.term_done_b_opt,
+        out.last_draw_key_b_io,
+        impl.deals,
+        n_act,
+        impl.config.rules.use_red_fives ? static_cast<u8>(1U) : static_cast<u8>(0U),
+        impl.config.per_seat_draw_queues ? static_cast<u8>(1U) : static_cast<u8>(0U),
+        impl.config.rules.enable_kan_dora ? static_cast<u8>(1U) : static_cast<u8>(0U),
+    };
+    if (impl.fast_valid) {
+        fast::DeviceBatch fb = impl.fast_batch;
+        fb.games = n_act;
+        mahcu_extract_draw_cv37_kernel<true>
+            <<<blocks, kDrawCv37BlockThreads, 0U, s>>>(fb, nullptr, args);
+    } else {
+        if (impl.states == nullptr) {
+            throw std::runtime_error("extract_draw_cv37_async requires initialized CudaBatch");
+        }
+        impl.ensure_states_synced(s);
+        mahcu_extract_draw_cv37_kernel<false>
+            <<<blocks, kDrawCv37BlockThreads, 0U, s>>>(fast::DeviceBatch{}, impl.states, args);
+    }
+    check(cudaGetLastError(), "mahcu_extract_draw_cv37_kernel");
+}
+
+void CudaBatch::sync_draw_cv37_keys_async(
+    std::uint32_t* d_last_draw_key_b,
+    const std::uint8_t* d_mask_b_opt,
+    void* cuda_stream
+) {
+    if (d_last_draw_key_b == nullptr) {
+        return;
+    }
+    Impl& impl = *impl_;
+    if (impl.games <= 0) {
+        return;
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    const unsigned int blocks = impl.extract_blocks();
+    const SyncDrawCv37KeysArgs args{
+        d_last_draw_key_b,
+        d_mask_b_opt,
+        impl.deals,
+        impl.games,
+    };
+    if (impl.fast_valid) {
+        mahcu_sync_draw_cv37_keys_kernel<true>
+            <<<blocks, 256U, 0U, s>>>(impl.fast_batch, nullptr, args);
+    } else {
+        if (impl.states == nullptr) {
+            throw std::runtime_error("sync_draw_cv37_keys_async requires initialized CudaBatch");
+        }
+        impl.ensure_states_synced(s);
+        mahcu_sync_draw_cv37_keys_kernel<false>
+            <<<blocks, 256U, 0U, s>>>(fast::DeviceBatch{}, impl.states, args);
+    }
+    check(cudaGetLastError(), "mahcu_sync_draw_cv37_keys_kernel");
+}
+
 void CudaBatch::aivat_reset_async(
     AivatLaneState* d_states,
     const u8* d_hero_seats_opt,
@@ -3001,6 +3634,34 @@ void CudaBatch::aivat_observe_post_step_async(AivatLaneState* d_states, void* cu
         (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
     aivat_detail::launch_aivat_observe_post_step(impl.fast_batch, impl.tables, d_states, s);
     check(cudaGetLastError(), "aivat_observe_post_step_kernel");
+}
+
+void CudaBatch::aivat_observe_post_step_4seat_async(
+    const AivatPostStep4SeatDesc& desc,
+    void* cuda_stream
+) {
+    Impl& impl = *impl_;
+    if (!impl.fast_eligible() || !impl.fast_valid || desc.states_4b == nullptr) {
+        throw std::runtime_error(
+            "aivat_observe_post_step_4seat_async requires initialized fast-eligible CudaBatch"
+        );
+    }
+    const int eff_stride = (desc.stride > 0) ? desc.stride : impl.games;
+    if (eff_stride < impl.games) {
+        throw std::invalid_argument(
+            "aivat_observe_post_step_4seat_async stride must be >= batch.games()"
+        );
+    }
+    cudaStream_t s =
+        (cuda_stream != nullptr) ? static_cast<cudaStream_t>(cuda_stream) : impl.stream;
+    aivat_detail::launch_aivat_observe_post_step_4seat(
+        impl.fast_batch,
+        impl.tables,
+        desc.states_4b,
+        eff_stride,
+        s
+    );
+    check(cudaGetLastError(), "aivat_observe_post_step_4seat_kernel");
 }
 
 void CudaBatch::aivat_pre_action_ura_async(

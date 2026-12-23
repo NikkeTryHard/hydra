@@ -29,6 +29,7 @@
 #include "mahcu/token_wire.hpp"
 #include "mahcu/token_wire_v71.hpp"
 #include "mahcu/token_wire_v72.hpp"
+#include "mahcu/unseen_pool.hpp"
 #include "mahcu/v72_wire_features_v2.hpp"
 #include "mahcu/v73_wire_features.hpp"
 #include "mahcu/yaku.hpp"
@@ -2390,11 +2391,21 @@ inline void encode_actor_tokens_v72_fast(
                 put(34, 125, cl.slot3.shanten_gain);
                 put(34, 126, cl.slot3.best_ukeire_norm);
                 put(34, 127, cl.slot3.yaku_ready);
-                if (cl.best_pon_d >= 0 && cl.best_pon_d < kTileTypes) {
-                    put(cl.best_pon_d, 123, 1.0F);
+                u64 pm = cl.best_pon_mask;
+                while (pm != 0ULL) {
+                    const int f = std::countr_zero(pm);
+                    pm &= (pm - 1ULL);
+                    if (f < kTileTypes) {
+                        put(f, 123, 1.0F);
+                    }
                 }
-                if (cl.best_chi_d >= 0 && cl.best_chi_d < kTileTypes) {
-                    put(cl.best_chi_d, 124, 1.0F);
+                u64 cm = cl.best_chi_mask;
+                while (cm != 0ULL) {
+                    const int f = std::countr_zero(cm);
+                    cm &= (cm - 1ULL);
+                    if (f < kTileTypes) {
+                        put(f, 124, 1.0F);
+                    }
                 }
                 for (int f = 0; f < kTileTypes; ++f) {
                     if (cl_tile_uke[f] > 0U) {
@@ -2446,8 +2457,9 @@ inline void encode_priv_extra_v72(
     const int hi_ix = (state.round.per_seat_queues != 0U)
         ? kFirstDrawIndex
         : ((nd < kPhysicalTiles) ? nd : (kPhysicalTiles - 1));
-    const int n_dora =
-        clamp_int(1 + static_cast<int>(state.round.n_kan_doras), 1, kMaxDoraIndicators);
+    const bool enable_kan_dora = (rules_opt != nullptr) ? rules_opt->enable_kan_dora : true;
+    const int n_kan_doras = static_cast<int>(state.round.n_kan_doras);
+    const int n_dora = revealed_omote_dora_count(n_kan_doras, enable_kan_dora);
 
     // Accumulate raw 37-tile counts directly in a single 64-byte cache line (zero to_tile_type
     // or is_red_tile branches inside the deck loop; fold 34..36 into {4, 13, 22} once after).
@@ -2461,27 +2473,10 @@ inline void encode_priv_extra_v72(
             total_kans = kMaxKansPerRound;
         }
         const int hi_c = (hi_ix < kPhysicalTiles) ? hi_ix : (kPhysicalTiles - 1);
-        for (int ix = 0; ix <= 8 && ix <= hi_c; ix += 2) {
-            const u32 tile = static_cast<u32>(static_cast<int>(deck[ix]));
-            if (tile < static_cast<u32>(kTileTypesWithRed)) {
-                ++wall_bag37[tile];
+        for (int ix = 0; ix <= hi_c; ++ix) {
+            if (!deck_slot_is_unseen(ix, hi_c, n_kan_doras, total_kans, enable_kan_dora)) {
+                continue;
             }
-        }
-        const int odd_hi = std::min(hi_c, kFirstDoraIndicatorIndex - 2 * n_dora);
-        for (int ix = 1; ix <= odd_hi; ix += 2) {
-            const u32 tile = static_cast<u32>(static_cast<int>(deck[ix]));
-            if (tile < static_cast<u32>(kTileTypesWithRed)) {
-                ++wall_bag37[tile];
-            }
-        }
-        const int rin_hi = std::min(hi_c, kDeadWallTiles - 1);
-        for (int ix = kRinshanIndex + total_kans; ix <= rin_hi; ++ix) {
-            const u32 tile = static_cast<u32>(static_cast<int>(deck[ix]));
-            if (tile < static_cast<u32>(kTileTypesWithRed)) {
-                ++wall_bag37[tile];
-            }
-        }
-        for (int ix = kDeadWallTiles; ix <= hi_c; ++ix) {
             const u32 tile = static_cast<u32>(static_cast<int>(deck[ix]));
             if (tile < static_cast<u32>(kTileTypesWithRed)) {
                 ++wall_bag37[tile];
@@ -3733,7 +3728,13 @@ inline void encode_v73_ext_and_cand_feat(
     );
     const int hero_dora = hero_yd_ctx.hand_omote_dora + hero_yd_ctx.ms.meld_omote_dora;
     const int hero_aka = hero_yd_ctx.hand_aka + hero_yd_ctx.ms.meld_aka;
-    const YakuDist16V73& hero_yd = hero_yd_ctx.base_yd;
+    const bool is_discard_node = (target < 0 && !state.round.kan_declared);
+    YakuDist16V73 hero_yd = hero_yd_ctx.base_yd;
+    if (tables.valid()) {
+        const int hero_base_sh =
+            is_discard_node ? static_cast<int>(sh.min_d_sh) : static_cast<int>(sh.full_sh);
+        clamp_yaku_dist_to_shanten_v73(hero_yd, tables, h37, cur_melds, actor_mc, hero_base_sh);
+    }
     auto d6 = [](u8 dist) noexcept -> float {
         return clampf(fdiv_exact(static_cast<float>(6 - static_cast<int>(dist)), 6.0F), 0.0F, 1.0F);
     };
@@ -3757,7 +3758,54 @@ inline void encode_v73_ext_and_cand_feat(
     put_ext(38, 4, clampf(static_cast<float>(hero_dora + hero_aka) * 0.125F, 0.0F, 2.0F));
     put_ext(38, 5, open_yaku_readiness_v73(hero_yd));
 
-    const bool is_discard_node = (target < 0 && !state.round.kan_declared);
+    // 13-tile claim-turn delta=+1 target tile yaku readiness & est-han (O(1), S3-equivariant).
+    if (!is_discard_node && out_tok_ext_39x16 != nullptr && target >= 0 &&
+        target < kTileTypesWithRed) {
+        const int tf = to_tile_type(target);
+        if (tf >= 0 && tf < kTileTypes) {
+            h37[target] = static_cast<i8>(h37[target] + 1);
+            YakuDist16V73 yd_plus = compute_yaku_dist16_v73(
+                h37,
+                cur_melds,
+                actor_mc,
+                actor_concealed,
+                live_or_unseen,
+                round_wind,
+                actor_sw
+            );
+            if (tables.valid()) {
+                clamp_yaku_dist_to_shanten_v73(yd_plus, tables, h37, cur_melds, actor_mc, -1);
+            }
+            h37[target] = static_cast<i8>(h37[target] - 1);
+            auto d4 = [](int dist) noexcept -> float {
+                return clampf(static_cast<float>(4 - dist) * 0.25F, 0.0F, 1.0F);
+            };
+            const int d_hon =
+                std::min(static_cast<int>(yd_plus.honitsu), static_cast<int>(yd_plus.chinitsu));
+            const int d_ss =
+                std::min(static_cast<int>(yd_plus.sanshoku), static_cast<int>(yd_plus.ittsu));
+            const int d_ch = std::min(
+                static_cast<int>(yd_plus.chanta),
+                std::min(static_cast<int>(yd_plus.junchan), static_cast<int>(yd_plus.honroutou))
+            );
+            const int d_pf =
+                std::min(static_cast<int>(yd_plus.pinfu), static_cast<int>(yd_plus.iipeikou));
+            const int post_dora_t = hero_dora + static_cast<int>(omote_dora[tf]);
+            const int post_aka_t =
+                hero_aka + ((rules.use_red_fives && is_red_tile(target)) ? 1 : 0);
+            const int est_h_t =
+                post_dora_t + post_aka_t + best_likely_yaku_han_v73(yd_plus, actor_concealed);
+
+            put_ext(tf, 7, d4(static_cast<int>(yd_plus.tanyao)));
+            put_ext(tf, 8, d4(d_hon));
+            put_ext(tf, 9, d4(static_cast<int>(yd_plus.toitoi)));
+            put_ext(tf, 10, d4(d_ss));
+            put_ext(tf, 11, d4(d_ch));
+            put_ext(tf, 12, actor_concealed ? d4(d_pf) : 0.0F);
+            put_ext(tf, 13, open_yaku_readiness_v73(yd_plus));
+            put_ext(tf, 14, clampf(static_cast<float>(est_h_t) * 0.125F, 0.0F, 1.5F));
+        }
+    }
 
     // Fast leaf/imag_deals path when legal_count == 0 (or desc_bk == nullptr):
     // skips cf_ctx, Ryukyoku, OfferedWin, CandFeatFastPrecomp, post_disc_dist[34], and
@@ -3782,7 +3830,19 @@ inline void encode_v73_ext_and_cand_feat(
             if (h37[rm_idx] <= 0) {
                 continue;
             }
-            const YakuDist16V73 yd = v73_fast::eval_yaku_dist_after_remove(hero_yd_ctx, f);
+            YakuDist16V73 yd = v73_fast::eval_yaku_dist_after_remove(hero_yd_ctx, f);
+            if (tables.valid()) {
+                h37[rm_idx] = static_cast<i8>(h37[rm_idx] - 1);
+                clamp_yaku_dist_to_shanten_v73(
+                    yd,
+                    tables,
+                    h37,
+                    cur_melds,
+                    actor_mc,
+                    std::max(0, static_cast<int>(sh.d_min[f]))
+                );
+                h37[rm_idx] = static_cast<i8>(h37[rm_idx] + 1);
+            }
             const int d_hon = std::min(static_cast<int>(yd.honitsu), static_cast<int>(yd.chinitsu));
             const int d_ss = std::min(static_cast<int>(yd.sanshoku), static_cast<int>(yd.ittsu));
             const int d_ch = std::min(
@@ -4034,7 +4094,19 @@ inline void encode_v73_ext_and_cand_feat(
                     continue;
                 }
 
-                const YakuDist16V73 yd = v73_fast::eval_yaku_dist_after_remove(hero_yd_ctx, f);
+                YakuDist16V73 yd = v73_fast::eval_yaku_dist_after_remove(hero_yd_ctx, f);
+                if (tables.valid()) {
+                    h37[rm_idx] = static_cast<i8>(h37[rm_idx] - 1);
+                    clamp_yaku_dist_to_shanten_v73(
+                        yd,
+                        tables,
+                        h37,
+                        cur_melds,
+                        actor_mc,
+                        std::max(0, static_cast<int>(sh.d_min[f]))
+                    );
+                    h37[rm_idx] = static_cast<i8>(h37[rm_idx] + 1);
+                }
                 post_disc_dist[f] = yd;
                 cf_pre.post_disc_valid_mask |= 1ULL << static_cast<u32>(f);
 
@@ -4193,9 +4265,13 @@ inline void encode_v73_ext_and_cand_feat(
                     if (da > best_claim_da) {
                         best_claim_da = da;
                     }
-                    if (cfo.best_disc_face >= 0 && cfo.best_disc_face < kTileTypes &&
-                        cfo.c8_exp_win_pts > best_claim_exp_by_disc[cfo.best_disc_face]) {
-                        best_claim_exp_by_disc[cfo.best_disc_face] = cfo.c8_exp_win_pts;
+                    u64 bm = cfo.best_disc_mask;
+                    while (bm != 0ULL) {
+                        const int bd = std::countr_zero(bm);
+                        bm &= (bm - 1ULL);
+                        if (bd < kTileTypes && cfo.c8_exp_win_pts > best_claim_exp_by_disc[bd]) {
+                            best_claim_exp_by_disc[bd] = cfo.c8_exp_win_pts;
+                        }
                     }
                 }
             }

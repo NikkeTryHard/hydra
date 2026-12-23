@@ -22,6 +22,7 @@ inline constexpr int kAttnSeqPad = 48;
 inline constexpr int kAttnHeadDim = 64;
 inline constexpr int kAttnKvHeads = 12;
 inline constexpr int kAttnGraphEdgeTypes = 16;
+inline constexpr int kAttnGraphEdgeTypesDirected = 24;
 inline constexpr int kAttnWarps = 3;  // ceil(39 / 16) = 3 warps (96 threads)
 inline constexpr int kAttnNTiles = 5;  // ceil(39 / 8)  = 5 tiles (cols 0..39)
 inline constexpr int kAttnKSteps = 4;  // 64 / 16 = 4
@@ -136,6 +137,86 @@ HYDRA3_V8_ATTN_HD constexpr std::uint8_t graph_edge_type_39x39(int i, int j) noe
         return 10U;
     }
     return 15U;
+}
+
+// Pure host+device 24-edge directed, S_3 suit-equivariant 39x39 Mahjong graph edge classifier
+// (bit-exact replica of build_edge_type_39x39_directed in hydra3_tpu/config.py).
+HYDRA3_V8_ATTN_HD constexpr std::uint8_t graph_edge_type_39x39_directed24(int i, int j) noexcept {
+    if (i == j) {
+        return 0U;
+    }
+    if (i < 27 && j < 27) {
+        const int si = i / 9;
+        const int ri = i - si * 9;
+        const int sj = j / 9;
+        const int rj = j - sj * 9;
+        if (si == sj) {
+            const int diff = rj - ri;
+            if (diff == 1) {
+                return 1U;
+            }
+            if (diff == -1) {
+                return 2U;
+            }
+            if (diff == 2) {
+                return 3U;
+            }
+            if (diff == -2) {
+                return 4U;
+            }
+            if (diff == 3 || diff == -3) {
+                return 5U;
+            }
+            return 6U;
+        }
+        if (ri == rj) {
+            return 7U;
+        }
+        const int adr = (ri >= rj) ? (ri - rj) : (rj - ri);
+        if (adr == 1) {
+            return 8U;
+        }
+        if ((ri == 0 || ri == 8) && (rj == 0 || rj == 8)) {
+            return 9U;
+        }
+        return 10U;
+    }
+    if (i >= 27 && i <= 33 && j >= 27 && j <= 33) {
+        if (i <= 30 && j <= 30) {
+            return 11U;
+        }
+        if (i >= 31 && j >= 31) {
+            return 12U;
+        }
+        return 13U;
+    }
+    if (i < 27 && j >= 27 && j <= 33) {
+        const int ri = i % 9;
+        return (ri == 0 || ri == 8) ? 14U : 16U;
+    }
+    if (i >= 27 && i <= 33 && j < 27) {
+        const int rj = j % 9;
+        return (rj == 0 || rj == 8) ? 15U : 16U;
+    }
+    if (i < 34 && j >= 34) {
+        if (j == 34) {
+            return 17U;
+        }
+        if (j <= 37) {
+            return 19U;
+        }
+        return 21U;
+    }
+    if (i >= 34 && j < 34) {
+        if (i == 34) {
+            return 18U;
+        }
+        if (i <= 37) {
+            return 20U;
+        }
+        return 22U;
+    }
+    return 23U;
 }
 
 // Conflict-free XOR swizzle for 48x64 BF16 tiles (8 uint4 chunks per row).

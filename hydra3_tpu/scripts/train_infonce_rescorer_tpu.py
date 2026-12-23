@@ -326,7 +326,6 @@ def _make_rollout_packer(cfg: V72ModelConfig, kernel_ops: dict[str, Any]) -> Any
         mega is not None
         and hasattr(mega, "pack_weights")
         and supports_vertical_vmem_backbone(cfg)
-        and cfg.rec_loops == 1
         and cfg.enable_graph_bias
     )
     if not can_pack:
@@ -1570,6 +1569,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "fast12m",
             "5m",
             "5m_clean",
+            "5m_rec",
+            "5m_loop222",
+            "w384_loop220",
+            "5m_d8",
             "6m",
             "4m",
             "4m_nogru",
@@ -1598,7 +1601,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "per-seat descriptor (opt-in; default False preserves legacy checkpoints)."
         ),
     )
-    ap.add_argument("--label-smoothing", type=float, default=0.02)
+    ap.add_argument("--label-smoothing", type=float, default=0.0)
     ap.add_argument("--k-neg", type=int, default=63, help="Proposed negatives per training root.")
     ap.add_argument(
         "--val-k-prop",
@@ -1776,6 +1779,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "use_physics_feats": use_physics_feats,
         "rescorer_params": rescorer_param_cnt,
         "b2_logit_bias": b2_logit_bias,
+        "defensive_frac": float(args.defensive_frac),
+        "defensive_temp": float(args.defensive_temp),
         "backend": tpu_info.backend,
         "chip_name": tpu_info.chip_name,
         "git_sha": git_sha,
@@ -2255,6 +2260,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "opp_ckpts": str(args.opp_ckpts or ""),
             "b2_pos_weight": f"{float(args.b2_pos_weight):.4f}",
             "b2_logit_bias": f"{b2_logit_bias:.8f}",
+            "defensive_frac": f"{float(args.defensive_frac):.6f}",
+            "defensive_temp": f"{float(args.defensive_temp):.6f}",
             "k_neg": str(args.k_neg),
             "val_k_prop": str(args.val_k_prop),
             "min_live_wall": str(min_live_wall),
@@ -2282,6 +2289,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "use_physics_feats": use_physics_feats,
         "rescorer_params": rescorer_param_cnt,
         "b2_logit_bias": b2_logit_bias,
+        "defensive_frac": float(args.defensive_frac),
+        "defensive_temp": float(args.defensive_temp),
         "best_gen": best_gen,
         "gens_completed": gens_completed,
         "roots_collected": roots_collected_total,

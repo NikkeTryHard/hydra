@@ -228,6 +228,59 @@ __global__ void __launch_bounds__(kBlkThreads, 4) v72_rmsnorm_bwd_kernel(
     }
 }
 
+// Vectorized 16B (8xBF16) 2-row/CTA SwiGLU forward specialized for F=512 (64 uint4/row).
+// Keeps all 4 warps (128 threads) 100% active with zero dead warps and zero div/mod.
+__global__ void __launch_bounds__(128, 8) v72_swiglu_fwd_f512_kernel(
+    SwiGluV72Config cfg,
+    SwiGluV72Views v
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r_sub = tid >> 6;  // 0..1 (2 rows per CTA)
+    const int col8 = tid & 63;  // 0..63 (64 * 8 = 512 exact)
+    const int stride = static_cast<int>(gridDim.x) * 2;
+    for (int row = static_cast<int>(blockIdx.x) * 2 + r_sub; row < cfg.rows; row += stride) {
+        const std::size_t rs = static_cast<std::size_t>(row);
+        const auto* gu8 = reinterpret_cast<const uint4*>(v.gate_up + rs * 1024U);
+        auto* out8 = reinterpret_cast<uint4*>(v.out + rs * 512U);
+        const uint4 g = gu8[col8];
+        const uint4 u = gu8[64 + col8];
+        out8[col8] = make_uint4(
+            swiglu_fwd_pair(g.x, u.x),
+            swiglu_fwd_pair(g.y, u.y),
+            swiglu_fwd_pair(g.z, u.z),
+            swiglu_fwd_pair(g.w, u.w)
+        );
+    }
+}
+
+// Vectorized 16B (8xBF16) 2-row/CTA SwiGLU backward specialized for F=512 (64 uint4/row).
+__global__ void __launch_bounds__(128, 8) v72_swiglu_bwd_f512_kernel(
+    SwiGluV72Config cfg,
+    SwiGluV72Views v
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r_sub = tid >> 6;  // 0..1 (2 rows per CTA)
+    const int col8 = tid & 63;  // 0..63 (64 * 8 = 512 exact)
+    const int stride = static_cast<int>(gridDim.x) * 2;
+    for (int row = static_cast<int>(blockIdx.x) * 2 + r_sub; row < cfg.rows; row += stride) {
+        const std::size_t rs = static_cast<std::size_t>(row);
+        const auto* gu8 = reinterpret_cast<const uint4*>(v.gate_up + rs * 1024U);
+        const auto* dy8 = reinterpret_cast<const uint4*>(v.d_out + rs * 512U);
+        auto* dgu8 = reinterpret_cast<uint4*>(v.d_gate_up + rs * 1024U);
+        const uint4 g = gu8[col8];
+        const uint4 u = gu8[64 + col8];
+        const uint4 dy = dy8[col8];
+        uint4 dg{};
+        uint4 du{};
+        swiglu_bwd_pair(g.x, u.x, dy.x, dg.x, du.x);
+        swiglu_bwd_pair(g.y, u.y, dy.y, dg.y, du.y);
+        swiglu_bwd_pair(g.z, u.z, dy.z, dg.z, du.z);
+        swiglu_bwd_pair(g.w, u.w, dy.w, dg.w, du.w);
+        dgu8[col8] = dg;
+        dgu8[64 + col8] = du;
+    }
+}
+
 // Vectorized 16B (8xBF16) zero-division 2D SwiGLU forward (for ff % 8 == 0).
 __global__ void __launch_bounds__(128, 8) v72_swiglu_fwd_vec8_kernel(
     SwiGluV72Config cfg,
@@ -563,6 +616,13 @@ void launch_v72_swiglu_fwd(
     if ((cfg.ff & 1) != 0 || cfg.ff <= 0) {
         throw std::invalid_argument("v72_swiglu_fwd requires even ff > 0");
     }
+    if (cfg.ff == 512) {
+        const int need = (cfg.rows + 1) / 2;
+        const unsigned int blocks = static_cast<unsigned int>((need < 65535) ? need : 65535);
+        v72_swiglu_fwd_f512_kernel<<<blocks, 128U, 0U, stream>>>(cfg, v);
+        check_cuda(cudaGetLastError(), "v72_swiglu_fwd_f512");
+        return;
+    }
     if ((cfg.ff & 7) == 0) {
         const int ff8 = cfg.ff >> 3;
         const unsigned int gx = static_cast<unsigned int>((ff8 + 127) / 128);
@@ -589,6 +649,13 @@ void launch_v72_swiglu_bwd(
     }
     if ((cfg.ff & 1) != 0 || cfg.ff <= 0) {
         throw std::invalid_argument("v72_swiglu_bwd requires even ff > 0");
+    }
+    if (cfg.ff == 512) {
+        const int need = (cfg.rows + 1) / 2;
+        const unsigned int blocks = static_cast<unsigned int>((need < 65535) ? need : 65535);
+        v72_swiglu_bwd_f512_kernel<<<blocks, 128U, 0U, stream>>>(cfg, v);
+        check_cuda(cudaGetLastError(), "v72_swiglu_bwd_f512");
+        return;
     }
     if ((cfg.ff & 7) == 0) {
         const int ff8 = cfg.ff >> 3;

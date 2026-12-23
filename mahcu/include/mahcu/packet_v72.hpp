@@ -41,6 +41,8 @@ struct PacketV72Config {
     bool privq_factorization_a = false;
     // Stage 2B (wire_version=6): device Tables required by v72_tenpai_dama_yaku_kernel.
     Tables tables{};
+    // Runtime event buffer stride (72 for v7.2, 96 for v7.3 wire_version=7).
+    int max_events = kMaxEventsV72;
 };
 
 // Thread-local scoped override so CudaBatch::encode_packet_v72_dense_async honors VR-1B

@@ -47,6 +47,7 @@ add_library(hydra3_v72_kernels STATIC
     cuda/v72/common/v72_heads.cu
     cuda/v72/common/v72_heads_edit.cu
     cuda/v72/common/v72_rl_ops.cu
+    cuda/v72/common/v74_deferred_ops.cu
     cuda/v72/common/v72_bnet.cu
     cuda/v72/arch/sm120/v72_sm120_dispatch.cu
     cuda/v72/arch/sm120/v72_sm120_gemm.cu
