@@ -181,7 +181,7 @@ class SingleIntervStepRec(NamedTuple):
 
     log_d_after: jax.Array  # [Bc] f32 segment log D after step t
     log_alpha_seg_l: jax.Array  # [Bc] f32 log(alpha_seg * L_t) (-inf outside gate / pre-spent)
-    w_prefix_before: jax.Array  # [Bc] f32 cumulative prefix importance weight W_{t-1}
+    w_prefix_before: jax.Array  # [Bc] f32 segment-conditional prefix weight W_seg_{t-1}
     gate_g01_u8: jax.Array  # [Bc, 32] u8 semantic gate map (0=OUT, 1=G0, 2=G1)
     cat_id_i8: jax.Array  # [Bc] i8 semantic gate category (-1 or 0..3)
     elig_mask: jax.Array  # [Bc] bool hero eligible turn
@@ -242,7 +242,7 @@ def _sample_single_interv_hero_step(
         rec = SingleIntervStepRec(
             log_d_after=res.log_d_after,
             log_alpha_seg_l=res.log_alpha_seg_l,
-            w_prefix_before=res.w_prefix_before,
+            w_prefix_before=res.w_seg_prefix_before,
             gate_g01_u8=res.gate_g01_u8,
             cat_id_i8=res.cat_id_i8,
             elig_mask=res.elig_mask,
@@ -298,7 +298,7 @@ def _sample_single_interv_hero_step(
         .set(res.log_alpha_seg_l, mode="drop"),
         w_prefix_before=jnp.ones((Bc,), dtype=jnp.float32)
         .at[dst_gids]
-        .set(res.w_prefix_before, mode="drop"),
+        .set(res.w_seg_prefix_before, mode="drop"),
         gate_g01_u8=jnp.zeros((Bc, 32), dtype=jnp.uint8)
         .at[dst_gids]
         .set(res.gate_g01_u8, mode="drop"),
@@ -4625,24 +4625,33 @@ class Hydra3TpuTrainer:
             )
             self._si_begin_segment_fn: Any = jax.jit(begin_rollout_segment)
             self._si_reset_tables_fn: Any = jax.jit(reset_completed_tables)
+            self._si_update_chunk_cache: dict[int, Any] = {}
+            self._si_chunk_starts_cache: dict[int, list[jax.Array]] = {}
+            self._si_cohort_bufs: list[SingleIntervStepRec] = [
+                self._alloc_si_cohort_buf() for _ in range(rl_cfg.num_cohorts)
+            ]
 
             @jax.jit
-            def _stack_si_raw_impl(
-                flat_recs: tuple[SingleIntervStepRec, ...],
+            def _si_concat_cohorts_impl(
+                cohort_bufs: tuple[SingleIntervStepRec, ...],
                 seg_spent_c: tuple[jax.Array, ...],
             ) -> SingleIntervRawAll:
                 return SingleIntervRawAll(
-                    log_d_after=jnp.stack([r.log_d_after for r in flat_recs], axis=0),
-                    log_alpha_seg_l=jnp.stack([r.log_alpha_seg_l for r in flat_recs], axis=0),
-                    w_prefix_before=jnp.stack([r.w_prefix_before for r in flat_recs], axis=0),
-                    gate_g01_u8=jnp.stack([r.gate_g01_u8 for r in flat_recs], axis=0),
-                    cat_id_i8=jnp.stack([r.cat_id_i8 for r in flat_recs], axis=0),
-                    elig_mask=jnp.stack([r.elig_mask for r in flat_recs], axis=0),
-                    trigger_now=jnp.stack([r.trigger_now for r in flat_recs], axis=0),
+                    log_d_after=jnp.concatenate([b.log_d_after for b in cohort_bufs], axis=0),
+                    log_alpha_seg_l=jnp.concatenate(
+                        [b.log_alpha_seg_l for b in cohort_bufs], axis=0
+                    ),
+                    w_prefix_before=jnp.concatenate(
+                        [b.w_prefix_before for b in cohort_bufs], axis=0
+                    ),
+                    gate_g01_u8=jnp.concatenate([b.gate_g01_u8 for b in cohort_bufs], axis=0),
+                    cat_id_i8=jnp.concatenate([b.cat_id_i8 for b in cohort_bufs], axis=0),
+                    elig_mask=jnp.concatenate([b.elig_mask for b in cohort_bufs], axis=0),
+                    trigger_now=jnp.concatenate([b.trigger_now for b in cohort_bufs], axis=0),
                     seg_spent_init=jnp.stack(seg_spent_c, axis=0),
                 )
 
-            self._stack_si_raw_fn: Any = _stack_si_raw_impl
+            self._si_concat_cohorts_fn: Any = _si_concat_cohorts_impl
         else:
             self._si_state = []
             self._si_pending_term_done = []
@@ -4650,7 +4659,10 @@ class Hydra3TpuTrainer:
             self._si_zeros_bc_bool_d = None
             self._si_begin_segment_fn = None
             self._si_reset_tables_fn = None
-            self._stack_si_raw_fn = None
+            self._si_update_chunk_cache = {}
+            self._si_chunk_starts_cache = {}
+            self._si_cohort_bufs = []
+            self._si_concat_cohorts_fn = None
         self._use_qboost_4seat: bool = bool(
             privq_cfg.is_priv_qcritic
             and privq_cfg.enable_dist_q_rank4
@@ -4813,6 +4825,107 @@ class Hydra3TpuTrainer:
         if self._tv_worker is not None:
             self._tv_worker.shutdown(wait=True)
             self._tv_worker = None
+
+    def _alloc_si_cohort_buf(self) -> SingleIntervStepRec:
+        """Allocate one `[T, Bc, ...]` per-cohort single-intervention HBM ring buffer."""
+        T = self.rl_cfg.horizon
+        Bc = self.rl_cfg.batch_per_cohort
+        return SingleIntervStepRec(
+            log_d_after=jax.device_put(np.zeros((T, Bc), dtype=np.float32), self._sharding),
+            log_alpha_seg_l=jax.device_put(
+                np.full((T, Bc), -np.inf, dtype=np.float32), self._sharding
+            ),
+            w_prefix_before=jax.device_put(np.ones((T, Bc), dtype=np.float32), self._sharding),
+            gate_g01_u8=jax.device_put(np.zeros((T, Bc, 32), dtype=np.uint8), self._sharding),
+            cat_id_i8=jax.device_put(np.full((T, Bc), -1, dtype=np.int8), self._sharding),
+            elig_mask=jax.device_put(np.zeros((T, Bc), dtype=np.bool_), self._sharding),
+            trigger_now=jax.device_put(np.zeros((T, Bc), dtype=np.bool_), self._sharding),
+        )
+
+    def _ensure_si_cohort_bufs(self) -> None:
+        """Ensure all `C` donated `[T, Bc, ...]` cohort buffers are live in device HBM."""
+        if not self._use_single_interv:
+            return
+        C = self.rl_cfg.num_cohorts
+        if len(self._si_cohort_bufs) != C:
+            self._si_cohort_bufs = [self._alloc_si_cohort_buf() for _ in range(C)]
+            return
+        for c in range(C):
+            if any(a.is_deleted() for a in jax.tree.leaves(self._si_cohort_bufs[c])):
+                self._si_cohort_bufs[c] = self._alloc_si_cohort_buf()
+
+    def _resolve_si_chunk_k(self, k_stage: int | None = None) -> int:
+        """Return fixed SI chunk size `K_si` dividing `horizon` (tracks `K_stage`)."""
+        T = self.rl_cfg.horizon
+        cand = int(k_stage) if k_stage is not None else self.pack_steps
+        if cand >= 1 and (T % cand == 0):
+            return cand
+        if self.pack_steps >= 1 and (T % self.pack_steps == 0):
+            return self.pack_steps
+        for fb_k in (4, 2, 1):
+            if T % fb_k == 0:
+                return fb_k
+        return 1
+
+    def _get_si_update_chunk_fn(self, k_chunk: int) -> Any:
+        """Cached donated `[T, Bc, ...]` in-place chunk writer (`k_chunk` ticks -> 7*k+8 leaves)."""
+        k_i = int(k_chunk)
+        fn = self._si_update_chunk_cache.get(k_i)
+        if fn is not None:
+            return fn
+
+        @jax.jit(donate_argnums=(0,))
+        def _si_update_chunk_impl(
+            buf_c: SingleIntervStepRec,
+            chunk_recs: tuple[SingleIntervStepRec, ...],
+            start_idx: jax.Array,
+        ) -> SingleIntervStepRec:
+            chunk_stacked = SingleIntervStepRec(
+                log_d_after=jnp.stack([r.log_d_after for r in chunk_recs], axis=0),
+                log_alpha_seg_l=jnp.stack([r.log_alpha_seg_l for r in chunk_recs], axis=0),
+                w_prefix_before=jnp.stack([r.w_prefix_before for r in chunk_recs], axis=0),
+                gate_g01_u8=jnp.stack([r.gate_g01_u8 for r in chunk_recs], axis=0),
+                cat_id_i8=jnp.stack([r.cat_id_i8 for r in chunk_recs], axis=0),
+                elig_mask=jnp.stack([r.elig_mask for r in chunk_recs], axis=0),
+                trigger_now=jnp.stack([r.trigger_now for r in chunk_recs], axis=0),
+            )
+            return SingleIntervStepRec(
+                log_d_after=lax.dynamic_update_slice_in_dim(
+                    buf_c.log_d_after, chunk_stacked.log_d_after, start_idx, axis=0
+                ),
+                log_alpha_seg_l=lax.dynamic_update_slice_in_dim(
+                    buf_c.log_alpha_seg_l, chunk_stacked.log_alpha_seg_l, start_idx, axis=0
+                ),
+                w_prefix_before=lax.dynamic_update_slice_in_dim(
+                    buf_c.w_prefix_before, chunk_stacked.w_prefix_before, start_idx, axis=0
+                ),
+                gate_g01_u8=lax.dynamic_update_slice_in_dim(
+                    buf_c.gate_g01_u8, chunk_stacked.gate_g01_u8, start_idx, axis=0
+                ),
+                cat_id_i8=lax.dynamic_update_slice_in_dim(
+                    buf_c.cat_id_i8, chunk_stacked.cat_id_i8, start_idx, axis=0
+                ),
+                elig_mask=lax.dynamic_update_slice_in_dim(
+                    buf_c.elig_mask, chunk_stacked.elig_mask, start_idx, axis=0
+                ),
+                trigger_now=lax.dynamic_update_slice_in_dim(
+                    buf_c.trigger_now, chunk_stacked.trigger_now, start_idx, axis=0
+                ),
+            )
+
+        self._si_update_chunk_cache[k_i] = _si_update_chunk_impl
+        return _si_update_chunk_impl
+
+    def _get_si_chunk_starts_d(self, k_chunk: int) -> list[jax.Array]:
+        """Pre-allocated scalar `int32` device slice offsets `p * k_chunk` (zero H2D, zero recompile)."""
+        k_i = int(k_chunk)
+        cached = self._si_chunk_starts_cache.get(k_i)
+        if cached is not None:
+            return cached
+        n_chunks = self.rl_cfg.horizon // k_i
+        starts = [jax.device_put(np.int32(p * k_i), self._sharding) for p in range(n_chunks)]
+        self._si_chunk_starts_cache[k_i] = starts
+        return starts
 
     def _resolve_pipe_k(self, *, can_pipeline: bool, pipe_mode: str = "") -> int:
         """Return micro-chunk `K_pipe=4` (`B_pipe >= 512`) when pipelining `K >= 8` flat sweeps."""
@@ -6126,6 +6239,26 @@ class Hydra3TpuTrainer:
                 ptd_arrs = [np.asarray(a, dtype=np.bool_) for a in raw_ptd]
                 if all(a.shape == (Bc_r,) for a in ptd_arrs):
                     self._si_pending_term_done = [a.copy() for a in ptd_arrs]
+
+    def reset_single_interv_state(self) -> None:
+        """Reset physical-table single-intervention state to fresh East-1 hanchans.
+
+        Call immediately after `restore_trainer_state(...)` whenever the C++ `MahCuTpuPool`
+        was freshly constructed/reset (such as after preemption/process restart) so stale
+        mid-hanchan `a_cum`/`intervened`/`pending_term_done` cannot desync from East-1 tables.
+        """
+        if not self._use_single_interv:
+            return
+        Bc = self.rl_cfg.batch_per_cohort
+        C = self.rl_cfg.num_cohorts
+        self._si_state = [
+            jax.tree.map(
+                lambda a: jax.device_put(a, self._sharding),
+                init_table_exploration_state(Bc),
+            )
+            for _ in range(C)
+        ]
+        self._si_pending_term_done = [np.zeros((Bc,), dtype=np.bool_) for _ in range(C)]
 
     def _fork_shapes(self, *, use_2c: bool) -> tuple[int, int, int]:
         """Return `(P_roots, B_f, k_branches)` preserving exact static TPU `B_f` shape across K=2 and K=3."""
@@ -13808,6 +13941,12 @@ class Hydra3TpuTrainer:
         # Stage 1: Serial `.lower(...)` on main thread (JAX tracing is single-threaded)
         t_low0 = time.perf_counter()
         lowered_jobs: list[tuple[str, Any]] = []
+        can_pipe_wu = bool(
+            self._enable_pipelined_sweep
+            and self._pure_v_sweep
+            and (not self._use_q_beh)
+            and (T % K == 0)
+        )
         use_si_wu = self._use_single_interv
         si_st_sds: TableExplorationState | None = None
         si_raw_sds: SingleIntervRawAll | None = None
@@ -13832,6 +13971,15 @@ class Hydra3TpuTrainer:
                 elig_mask=bc_bool_sds,
                 trigger_now=bc_bool_sds,
             )
+            si_cohort_buf_sds = SingleIntervStepRec(
+                log_d_after=_sds((T, Bc), jnp.float32),
+                log_alpha_seg_l=_sds((T, Bc), jnp.float32),
+                w_prefix_before=_sds((T, Bc), jnp.float32),
+                gate_g01_u8=_sds((T, Bc, 32), jnp.uint8),
+                cat_id_i8=_sds((T, Bc), jnp.int8),
+                elig_mask=_sds((T, Bc), jnp.bool_),
+                trigger_now=_sds((T, Bc), jnp.bool_),
+            )
             si_raw_sds = SingleIntervRawAll(
                 log_d_after=_sds((n_steps, Bc), jnp.float32),
                 log_alpha_seg_l=_sds((n_steps, Bc), jnp.float32),
@@ -13851,11 +13999,31 @@ class Hydra3TpuTrainer:
                 v_state=_sds((n_grp_total, B_micro), jnp.float32),
                 cat_id_i8=_sds((n_grp_total, B_micro), jnp.int8),
             )
+            K_stage_si_wu = (
+                self._resolve_pipe_k(can_pipeline=can_pipe_wu, pipe_mode="flat_split_bf16")
+                if flat_raw_k_on
+                else K
+            )
+            K_si_wu = self._resolve_si_chunk_k(K_stage_si_wu)
+            lowered_jobs.append(("si_begin_segment", self._si_begin_segment_fn.lower(si_st_sds)))
+            lowered_jobs.append(
+                ("si_reset_tables", self._si_reset_tables_fn.lower(si_st_sds, bc_bool_sds))
+            )
             lowered_jobs.append(
                 (
-                    "stack_si_raw",
-                    self._stack_si_raw_fn.lower(
-                        tuple(si_step_sds for _ in range(n_steps)),
+                    "si_update_chunk",
+                    self._get_si_update_chunk_fn(K_si_wu).lower(
+                        si_cohort_buf_sds,
+                        tuple(si_step_sds for _ in range(K_si_wu)),
+                        s_i32,
+                    ),
+                )
+            )
+            lowered_jobs.append(
+                (
+                    "si_concat_cohorts",
+                    self._si_concat_cohorts_fn.lower(
+                        tuple(si_cohort_buf_sds for _ in range(C)),
                         tuple(bc_bool_sds for _ in range(C)),
                     ),
                 )
@@ -13895,6 +14063,26 @@ class Hydra3TpuTrainer:
                             ),
                         )
                     )
+                    if use_si_wu and rl_cfg.unify_trunc_head:
+                        ro_flat_sp_boot_fn = self._get_rollout_step_league_flat_split_bf16_fn(
+                            part_slices, with_si=False
+                        )
+                        lowered_jobs.append(
+                            (
+                                "rollout_league_flat_split_bf16_boot",
+                                ro_flat_sp_boot_fn.lower(
+                                    a_inf_sds,
+                                    a_inf_sds,
+                                    _sds((s_tail_1_wu * 2,), jnp.bfloat16),
+                                    _sds(
+                                        (_flat_total_words(part_slices) - s_tail_1_wu,),
+                                        jnp.uint32,
+                                    ),
+                                    rk_sds,
+                                    s_f32,
+                                ),
+                            )
+                        )
                 else:
                     ro_flat_fn = self._get_rollout_step_league_flat_u32_fn(
                         part_slices, with_si=use_si_wu
@@ -13917,6 +14105,22 @@ class Hydra3TpuTrainer:
                             ),
                         )
                     )
+                    if use_si_wu and rl_cfg.unify_trunc_head:
+                        ro_flat_boot_fn = self._get_rollout_step_league_flat_u32_fn(
+                            part_slices, with_si=False
+                        )
+                        lowered_jobs.append(
+                            (
+                                "rollout_league_flat_u32_boot",
+                                ro_flat_boot_fn.lower(
+                                    a_inf_sds,
+                                    a_inf_sds,
+                                    _sds((_flat_total_words(part_slices),), jnp.uint32),
+                                    rk_sds,
+                                    s_f32,
+                                ),
+                            )
+                        )
                 if fp4_fn is not None:
                     part4_slices = _call_slices_fn(
                         fp4_fn,
@@ -13961,6 +14165,30 @@ class Hydra3TpuTrainer:
                                 ),
                             )
                         )
+                        if use_si_wu and rl_cfg.unify_trunc_head:
+                            ro_3opp_sp_boot_fn = (
+                                self._get_rollout_step_league_3opp_flat_split_bf16_fn(
+                                    part4_slices, with_si=False
+                                )
+                            )
+                            lowered_jobs.append(
+                                (
+                                    "rollout_league_3opp_flat_split_bf16_boot",
+                                    ro_3opp_sp_boot_fn.lower(
+                                        a_inf_sds,
+                                        a_inf_sds,
+                                        a_inf_sds,
+                                        a_inf_sds,
+                                        _sds((s_tail_4_wu * 2,), jnp.bfloat16),
+                                        _sds(
+                                            (_flat4_total_words(part4_slices) - s_tail_4_wu,),
+                                            jnp.uint32,
+                                        ),
+                                        rk_sds,
+                                        s_f32,
+                                    ),
+                                )
+                            )
                     else:
                         ro_3opp_fn = self._get_rollout_step_league_3opp_flat_u32_fn(
                             part4_slices, with_si=use_si_wu
@@ -13980,6 +14208,24 @@ class Hydra3TpuTrainer:
                                 ),
                             )
                         )
+                        if use_si_wu and rl_cfg.unify_trunc_head:
+                            ro_3opp_boot_fn = self._get_rollout_step_league_3opp_flat_u32_fn(
+                                part4_slices, with_si=False
+                            )
+                            lowered_jobs.append(
+                                (
+                                    "rollout_league_3opp_flat_u32_boot",
+                                    ro_3opp_boot_fn.lower(
+                                        a_inf_sds,
+                                        a_inf_sds,
+                                        a_inf_sds,
+                                        a_inf_sds,
+                                        _sds((_flat4_total_words(part4_slices),), jnp.uint32),
+                                        rk_sds,
+                                        s_f32,
+                                    ),
+                                )
+                            )
                 if self._b_strag > 0:
                     strag_slices = _call_slices_fn(fps_fn, self._b_strag, 0, wire_version=wire_v)
                     ro_strag_fn = self._get_rollout_step_strag_scatter_u32_fn(
@@ -14017,6 +14263,15 @@ class Hydra3TpuTrainer:
                             ),
                         )
                     )
+                    if rl_cfg.unify_trunc_head:
+                        lowered_jobs.append(
+                            (
+                                "rollout_league_part_boot",
+                                self._rollout_step_league_part_compact.lower(
+                                    a_ro_sds, a_ro_sds, part_pkt_sds, rk_sds
+                                ),
+                            )
+                        )
                 else:
                     lowered_jobs.append(
                         (
@@ -14073,6 +14328,22 @@ class Hydra3TpuTrainer:
                     ),
                 )
             )
+            if use_si_wu and rl_cfg.unify_trunc_head:
+                ro_sp_raw1_boot_fn = self._get_rollout_step_selfplay_raw1_fn(
+                    raw1_slices_wu, with_si=False
+                )
+                lowered_jobs.append(
+                    (
+                        "rollout_selfplay_raw1_boot",
+                        ro_sp_raw1_boot_fn.lower(
+                            a_inf_sds,
+                            _sds((n_bf16_r1_wu,), jnp.bfloat16),
+                            _sds((n_tail_r1_wu,), jnp.uint32),
+                            rk_sds,
+                            s_f32,
+                        ),
+                    )
+                )
         else:
             if use_si_wu and self._rollout_step_w8_si is not None:
                 lowered_jobs.append(
@@ -14083,6 +14354,13 @@ class Hydra3TpuTrainer:
                         ),
                     )
                 )
+                if rl_cfg.unify_trunc_head:
+                    lowered_jobs.append(
+                        (
+                            "rollout_selfplay_boot",
+                            self._rollout_step_w8.lower(a_ro_sds, raw_pkt_sds, rk_sds),
+                        )
+                    )
             else:
                 lowered_jobs.append(
                     (
@@ -14091,12 +14369,6 @@ class Hydra3TpuTrainer:
                     )
                 )
 
-        can_pipe_wu = bool(
-            self._enable_pipelined_sweep
-            and self._pure_v_sweep
-            and (not self._use_q_beh)
-            and (T % K == 0)
-        )
         wu_pipe_mode = ""
         wu_pipe_slices: dict[str, Any] | None = None
         wu_pipe_in_sds: tuple[Any, ...] = ()
@@ -19169,7 +19441,12 @@ class Hydra3TpuTrainer:
         both_lp_c: list[list[jax.Array]] = [[] for _ in range(C)]
         si_recs_c: list[list[SingleIntervStepRec]] = [[] for _ in range(C)]
         si_seg_spent_init_c: list[jax.Array] = []
+        K_si = self._resolve_si_chunk_k(K_stage) if self._use_single_interv else 1
+        si_update_chunk_fn = self._get_si_update_chunk_fn(K_si) if self._use_single_interv else None
+        si_start_idx_d = self._get_si_chunk_starts_d(K_si) if self._use_single_interv else None
+        si_chunk_pending_q: deque[tuple[int, int, tuple[SingleIntervStepRec, ...]]] = deque()
         if self._use_single_interv:
+            self._ensure_si_cohort_bufs()
             for c_si in range(C):
                 if bool(np.any(self._si_pending_term_done[c_si])):
                     td_prev_d = _put_one(
@@ -20576,6 +20853,28 @@ class Hydra3TpuTrainer:
                 _run_pipe_task(*task)
             t_roll_host_h2d_submit_s += time.perf_counter() - t_ps0
 
+        def _run_si_chunk_task(
+            c_idx: int,
+            p_si: int,
+            si_chunk: tuple[SingleIntervStepRec, ...],
+        ) -> None:
+            assert si_update_chunk_fn is not None and si_start_idx_d is not None
+            self._si_cohort_bufs[c_idx] = si_update_chunk_fn(
+                self._si_cohort_bufs[c_idx], si_chunk, si_start_idx_d[p_si]
+            )
+
+        def _submit_si_chunk_task(
+            task: tuple[int, int, tuple[SingleIntervStepRec, ...]],
+        ) -> None:
+            nonlocal t_roll_host_h2d_submit_s
+            t_ps0 = time.perf_counter()
+            if use_async_h2d:
+                assert h2d_exec is not None
+                pipe_all_futs.append(h2d_exec.submit(_run_si_chunk_task, *task))
+            else:
+                _run_si_chunk_task(*task)
+            t_roll_host_h2d_submit_s += time.perf_counter() - t_ps0
+
         def _submit_unpart_lp_task(
             task: tuple[int, int, tuple[jax.Array, ...], np.ndarray],
         ) -> None:
@@ -21219,6 +21518,12 @@ class Hydra3TpuTrainer:
                 if not can_pipeline_sweeps:
                     unpart_pending_q.append((cohort_idx, p_st_done, lp_chunk_cur, cs_chunk_cur))
 
+            if self._use_single_interv and ((t_loc % K_si) == (K_si - 1)):
+                p_si_done = t_loc // K_si
+                si_chunk_cur = tuple(si_recs_c[cohort_idx])
+                si_recs_c[cohort_idx].clear()
+                si_chunk_pending_q.append((cohort_idx, p_si_done, si_chunk_cur))
+
             if can_pipeline_sweeps and ((t_loc % K_pipe) == (K_pipe - 1)):
                 g_done = t_loc // K_pipe
                 if pipe_mode == "flat_split_bf16":
@@ -21701,6 +22006,9 @@ class Hydra3TpuTrainer:
                     )
             else:
                 _submit_rollout_tick(cohort_idx, v_next)
+                if si_chunk_pending_q:
+                    while si_chunk_pending_q:
+                        _submit_si_chunk_task(si_chunk_pending_q.popleft())
                 if can_pipeline_sweeps:
                     pipe_ct_since_pop += 1
                     if pipe_pending_q and (pipe_ct_since_pop >= pipe_ct_stride):
@@ -21848,7 +22156,10 @@ class Hydra3TpuTrainer:
                         t_roll_host_d2h_s += time.perf_counter() - t_d2h0
                         _capture_and_step(c, cur_ch_local, (t_idx, c))
 
-                # Drain final staggered pipelined sweep & chunked logp unpartition tasks (overlap with boot!).
+                # Drain final staggered pipelined sweep, chunked logp unpartition & SI chunk tasks!
+                if si_chunk_pending_q:
+                    while si_chunk_pending_q:
+                        _submit_si_chunk_task(si_chunk_pending_q.popleft())
                 if can_pipeline_sweeps:
                     while pipe_pending_q:
                         _submit_pipe_task(pipe_pending_q.popleft())
@@ -22222,9 +22533,10 @@ class Hydra3TpuTrainer:
         )
         si_raw_all: SingleIntervRawAll | None = None
         if self._use_single_interv:
-            flat_si_recs = tuple(r for c in range(C) for r in si_recs_c[c])
-            si_raw_all = self._stack_si_raw_fn(flat_si_recs, tuple(si_seg_spent_init_c))
-            del flat_si_recs
+            assert self._si_concat_cohorts_fn is not None
+            si_raw_all = self._si_concat_cohorts_fn(
+                tuple(self._si_cohort_bufs), tuple(si_seg_spent_init_c)
+            )
         for _lst_si in si_recs_c:
             _lst_si.clear()
         si_seg_spent_init_c.clear()

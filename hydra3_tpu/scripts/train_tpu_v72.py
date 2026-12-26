@@ -1118,11 +1118,23 @@ def _validate_league_anchor_cfg_compat(
             bool(anc_cfg.enable_cand_direct),
             bool(actor_cfg.enable_cand_direct),
         ),
-        ("retro_event_pool", bool(anc_cfg.retro_event_pool), bool(actor_cfg.retro_event_pool)),
+        (
+            "retro_event_pool",
+            bool(anc_cfg.retro_event_pool) and (not bool(anc_cfg.retro_event_residual)),
+            bool(actor_cfg.retro_event_pool) and (not bool(actor_cfg.retro_event_residual)),
+        ),
         ("readout_mode", str(anc_cfg.readout_mode), str(actor_cfg.readout_mode)),
     ]
-    if bool(anc_cfg.retro_event_residual) and (not bool(actor_cfg.retro_event_residual)):
-        checks.append(("retro_event_residual", True, False))
+    if (bool(anc_cfg.retro_event_residual) != bool(actor_cfg.retro_event_residual)) and (
+        bool(anc_cfg.retro_event_residual) or bool(anc_cfg.retro_event_pool)
+    ):
+        checks.append(
+            (
+                "retro_event_residual",
+                bool(anc_cfg.retro_event_residual),
+                bool(actor_cfg.retro_event_residual),
+            )
+        )
     if READOUT_MODE_PER_TILE in (anc_cfg.readout_mode, actor_cfg.readout_mode):
         checks.append(
             (
@@ -5153,6 +5165,8 @@ def main() -> None:
                 trainer._actor_l2_init = actor_init_d  # type: ignore[attr-defined]
     if resumed_trainer_state is not None:
         trainer.restore_trainer_state(resumed_trainer_state)
+        # Fresh MahCuTpuPool above was reset to East-1; clear stale mid-hanchan SI table state.
+        trainer.reset_single_interv_state()
     if rl_cfg.enable_edm2_ema:
         if do_new_stage_reset:
             trainer.reset_edm2_emas()
