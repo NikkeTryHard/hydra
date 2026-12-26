@@ -208,6 +208,9 @@ class V72ModelConfig:
     enable_actor_q_pub_rank4: bool = False  # ABC-1b: Actor [4, W] on-policy Q_pub rank4 aux head
     enable_draw_cv37_head: bool = False  # VR-3 A6c: PrivQ detached 37-tile next-draw CV head
     critic_perm24: bool = False  # Opt-in PrivQ standalone 24-perm Birkhoff doubly-stochastic V head
+    critic_assign4x4: bool = (
+        False  # Opt-in PrivQ 4x4 assignment-family permanent critic (Lean 4 Thm 90)
+    )
     retro_event_pool: bool = (
         False  # Breakthrough #4: Retrospective Event Pooling on tile tokens 0..33
     )
@@ -225,6 +228,8 @@ class V72ModelConfig:
             )
         if self.retro_event_residual and (not self.enable_event_gru):
             raise ValueError("retro_event_residual=True requires enable_event_gru=True")
+        if self.critic_perm24 and self.critic_assign4x4:
+            raise ValueError("critic_perm24=True and critic_assign4x4=True are mutually exclusive")
         if int(self.attnres_max_sources) < 2:
             raise ValueError(f"attnres_max_sources must be >= 2, got {self.attnres_max_sources!r}")
         rm = str(self.readout_mode).strip().lower()
@@ -247,6 +252,10 @@ class V72ModelConfig:
     @property
     def uses_critic_perm24(self) -> bool:
         return bool(self.is_priv_qcritic and self.critic_perm24)
+
+    @property
+    def uses_critic_assign4x4(self) -> bool:
+        return bool(self.is_priv_qcritic and self.critic_assign4x4)
 
     @property
     def graph_edge_types(self) -> int:
@@ -434,6 +443,7 @@ class V72ModelConfig:
         enable_actor_q_pub_rank4: bool = False,
         enable_draw_cv37_head: bool = False,
         critic_perm24: bool = False,
+        critic_assign4x4: bool = False,
         retro_event_pool: bool | None = None,
         retro_event_residual: bool | None = None,
         untie_loop_norms: bool | None = None,
@@ -484,6 +494,7 @@ class V72ModelConfig:
             enable_actor_q_pub_rank4=bool(enable_actor_q_pub_rank4),
             enable_draw_cv37_head=bool(enable_draw_cv37_head),
             critic_perm24=bool(critic_perm24),
+            critic_assign4x4=bool(critic_assign4x4),
             **spec,
         )
 
@@ -742,6 +753,7 @@ def infer_model_cfg_from_ckpt(
     enable_s3_equiv: bool | None = None,
     enable_qboost_4seat: bool | None = None,
     critic_perm24: bool | None = None,
+    critic_assign4x4: bool | None = None,
     retro_event_pool: bool | None = None,
     retro_event_residual: bool | None = None,
     enable_graph_bias: bool = True,
@@ -816,6 +828,14 @@ def infer_model_cfg_from_ckpt(
         if critic_perm24 is not None
         else bool(has_perm24_key or (is_priv_qcritic and meta_perm24))
     )
+    meta_assign4x4 = metadata is not None and str(
+        metadata.get("critic_assign4x4", "")
+    ).strip().lower() in ("1", "true", "yes")
+    assign4x4_eff = (
+        bool(critic_assign4x4)
+        if critic_assign4x4 is not None
+        else bool(is_priv_qcritic and meta_assign4x4)
+    )
     s3_eq_override: bool | None
     if enable_s3_equiv is not None:
         s3_eq_override = bool(enable_s3_equiv)
@@ -862,6 +882,7 @@ def infer_model_cfg_from_ckpt(
         enable_graph_bias=enable_graph_bias,
         wire_version=wire_v,
         critic_perm24=perm24_eff,
+        critic_assign4x4=assign4x4_eff,
     )
     overrides: dict[str, Any] = {}
     if base.enable_event_gru != has_gru:

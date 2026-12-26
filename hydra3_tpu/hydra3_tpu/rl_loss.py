@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import struct
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, overload
 
@@ -39,6 +40,7 @@ from .model import (
     _gemm_bf16_to_f32,
     _pack_shared_scorer_table,
     _per_tile_readout_dispatch,
+    assignment4x4_perm24_and_marginals,
     b1_cd1_fused_kl_loss,
     backbone_forward,
     cand_target_head_forward,
@@ -318,6 +320,116 @@ def critic_perm24_ce_loss(
         soft_active.astype(jnp.float32)
     )
     return (exact_sum + soft_sum) / jnp.maximum(n_active_seats, jnp.float32(1.0))
+
+
+@partial(jax.custom_vjp, nondiff_argnums=(2,))
+def _assign4x4_ds_nll_per_row(
+    a_logits: jax.Array,
+    m_tgt: jax.Array,
+    scale: float,
+) -> jax.Array:
+    """Per-row exact 4x4 assignment-family NLL `scale * (logsumexp(s_24) - <A_c, M_tgt>)`."""
+    a_c, s_24, _, _ = assignment4x4_perm24_and_marginals(a_logits)
+    max_s = lax.stop_gradient(jnp.max(s_24, axis=-1))
+    shifted_log_z = jnp.log(jnp.sum(jnp.exp(s_24 - max_s[..., None]), axis=-1))
+    row_dots = jnp.sum(a_c * m_tgt.astype(jnp.float32), axis=-1)
+    target_score = ((row_dots[..., 0] + row_dots[..., 1]) + row_dots[..., 2]) + row_dots[..., 3]
+    return jnp.float32(scale) * jnp.maximum(
+        jnp.float32(0.0), shifted_log_z + (max_s - target_score)
+    )
+
+
+def _assign4x4_ds_nll_per_row_fwd(
+    a_logits: jax.Array,
+    m_tgt: jax.Array,
+    scale: float,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+    a_c, s_24, _, marginals = assignment4x4_perm24_and_marginals(a_logits)
+    max_s = lax.stop_gradient(jnp.max(s_24, axis=-1))
+    shifted_log_z = jnp.log(jnp.sum(jnp.exp(s_24 - max_s[..., None]), axis=-1))
+    m_f = m_tgt.astype(jnp.float32)
+    row_dots = jnp.sum(a_c * m_f, axis=-1)
+    target_score = ((row_dots[..., 0] + row_dots[..., 1]) + row_dots[..., 2]) + row_dots[..., 3]
+    loss = jnp.float32(scale) * jnp.maximum(
+        jnp.float32(0.0), shifted_log_z + (max_s - target_score)
+    )
+    return loss, (marginals, m_f, jnp.empty((0,), dtype=a_logits.dtype))
+
+
+def _assign4x4_ds_nll_per_row_bwd(
+    scale: float,
+    res: tuple[jax.Array, jax.Array, jax.Array],
+    g_loss: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    marginals, m_f, a_dt = res
+    # Exact analytical gradient `scale * (M_A - M_tgt)`, gauge-projected so exact row/col
+    # orthogonality holds even under tiny FP32 drift in `m_f`.
+    diff = marginals - m_f
+    diff_c = (
+        diff
+        - jnp.mean(diff, axis=-1, keepdims=True)
+        - jnp.mean(diff, axis=-2, keepdims=True)
+        + jnp.mean(diff, axis=(-2, -1), keepdims=True)
+    )
+    g_a = (g_loss.astype(jnp.float32)[..., None, None] * jnp.float32(scale) * diff_c).astype(
+        a_dt.dtype
+    )
+    return g_a, jnp.zeros_like(m_f)
+
+
+_assign4x4_ds_nll_per_row.defvjp(_assign4x4_ds_nll_per_row_fwd, _assign4x4_ds_nll_per_row_bwd)
+
+
+def critic_assign4x4_ce_loss(
+    A_logits: jax.Array,
+    rank4_targets: jax.Array,
+    *,
+    scale: float = 0.25,
+) -> jax.Array:
+    """Exact 4x4 assignment-family structured NLL with analytical `custom_vjp` (Lean 4 Thm 90).
+
+    - Masks out all-zero rows (`sum(|rank4_targets|) <= 1e-6`) with exact 0.0 loss and 0.0 grad.
+    - For doubly-stochastic rows (`|sum_r M[i,r] - 1| < 1e-3` and `|sum_i M[i,r] - 1| < 1e-3`,
+      covering 100% of exact terminal permutations and doubly-stochastic soft targets): computes
+      `scale * (logsumexp(s_24) - <A_c, M_tgt>)` with exact analytical `custom_vjp` gradient
+      `scale * (M_A - M_tgt)` (zero autograd through `log(clip(M))`, exact gauge orthogonality).
+    - For any non-doubly-stochastic soft target rows: falls back cleanly to marginal soft-CE
+      `rank4_soft_ce_loss(log(clip(M_A, 1e-7, 1.0)), M_tgt)`.
+    - Default `scale=0.25` matches 4-seat-mean `rank4_soft_ce_loss` gradient norm `1.000x` at A=0.
+    """
+    a_f = A_logits.astype(jnp.float32)
+    tgt_f = lax.stop_gradient(rank4_targets.astype(jnp.float32))
+    row_sum = jnp.sum(tgt_f, axis=-1)
+    col_sum = jnp.sum(tgt_f, axis=-2)
+    row_valid = jnp.sum(jnp.abs(tgt_f), axis=(-2, -1)) > 1.0e-6
+    is_ds = (
+        row_valid
+        & jnp.all(tgt_f >= -1.0e-5, axis=(-2, -1))
+        & jnp.all(jnp.abs(row_sum - 1.0) < 1.0e-3, axis=-1)
+        & jnp.all(jnp.abs(col_sum - 1.0) < 1.0e-3, axis=-1)
+    )
+
+    m_ds = jnp.where(is_ds[..., None, None], tgt_f, jnp.float32(0.25))
+    ds_row_loss = _assign4x4_ds_nll_per_row(a_f, m_ds, float(scale))
+
+    soft_active = (~is_ds[..., None]) & row_valid[..., None] & (row_sum > 0.5)
+    has_soft_row = jnp.any(soft_active, axis=-1)
+    a_soft = jnp.where(has_soft_row[..., None, None], a_f, jnp.float32(0.0))
+    _, _, _, marg_soft = assignment4x4_perm24_and_marginals(a_soft)
+    log_p4_soft = jax.nn.log_softmax(jnp.log(jnp.clip(marg_soft, 1.0e-7, 1.0)), axis=-1)
+    q_soft = jnp.where(
+        soft_active[..., None],
+        tgt_f / jnp.maximum(row_sum[..., None], 1.0e-30),
+        jnp.float32(0.0),
+    )
+    per_seat_soft = -jnp.sum(q_soft * log_p4_soft, axis=-1)
+
+    ds_sum = jnp.sum(jnp.where(is_ds, jnp.float32(4.0) * ds_row_loss, jnp.float32(0.0)))
+    soft_sum = jnp.sum(jnp.where(soft_active, per_seat_soft, jnp.float32(0.0)))
+    n_active_seats = jnp.float32(4.0) * jnp.sum(is_ds.astype(jnp.float32)) + jnp.sum(
+        soft_active.astype(jnp.float32)
+    )
+    return (ds_sum + soft_sum) / jnp.maximum(n_active_seats, jnp.float32(1.0))
 
 
 def rank4_soft_blend_ce_loss(
@@ -4400,6 +4512,8 @@ def privq_minibatch_loss(
     crit_rk4_w = max(rl_cfg.rank4_weight, 1.0)
     if cfg.uses_critic_perm24 and (out.perm24_logits is not None):
         l_v_rk4 = critic_perm24_ce_loss(out.rank4_logits, out.perm24_logits, rank4_soft_tgt)
+    elif cfg.uses_critic_assign4x4 and (out.assign4x4_logits is not None):
+        l_v_rk4 = critic_assign4x4_ce_loss(out.assign4x4_logits, rank4_soft_tgt)
     else:
         l_v_rk4 = rank4_soft_ce_loss(out.rank4_logits, rank4_soft_tgt)
     if float(rl_cfg.hlgauss_weight) > 0.0:
@@ -4564,6 +4678,8 @@ def privq_tv_loss(
     crit_rk4_w = max(rl_cfg.rank4_weight, 1.0)
     if cfg.uses_critic_perm24 and (out.perm24_logits is not None):
         l_v_rk4 = critic_perm24_ce_loss(out.rank4_logits, out.perm24_logits, term_rank4_onehot)
+    elif cfg.uses_critic_assign4x4 and (out.assign4x4_logits is not None):
+        l_v_rk4 = critic_assign4x4_ce_loss(out.assign4x4_logits, term_rank4_onehot)
     else:
         l_v_rk4 = rank4_soft_ce_loss(out.rank4_logits, term_rank4_onehot)
     if pure_vhead:

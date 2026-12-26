@@ -16,6 +16,7 @@ Supports pluggable Pallas Mosaic TPU kernel backends (`xla`, `tier15`, `tier2`).
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import math
 from collections.abc import Mapping
 from functools import partial
@@ -23,6 +24,7 @@ from typing import Any, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 
 from .config import (
@@ -46,6 +48,76 @@ ParamsDict = dict[str, jax.Array]
 
 _EDGE_TYPE_39X39 = build_edge_type_39x39()
 _EDGE_TYPE_39X39_DIRECTED = build_edge_type_39x39_directed()
+
+# Exact lexicographic S_4 seat->rank permutations (`sigma(seat) = rank`) and 6-term marginal indices.
+_S4_PERMS_SEAT_TO_RANK: tuple[tuple[int, int, int, int], ...] = tuple(
+    (int(p[0]), int(p[1]), int(p[2]), int(p[3])) for p in itertools.permutations(range(4))
+)
+_S4_PERMS_NP: np.ndarray = np.asarray(_S4_PERMS_SEAT_TO_RANK, dtype=np.int32)
+_S4_R0_NP: np.ndarray = _S4_PERMS_NP[:, 0].copy()
+_S4_R1_NP: np.ndarray = _S4_PERMS_NP[:, 1].copy()
+_S4_R2_NP: np.ndarray = _S4_PERMS_NP[:, 2].copy()
+_S4_R3_NP: np.ndarray = _S4_PERMS_NP[:, 3].copy()
+_S4_MARG_IDX_6X4X4: np.ndarray = np.asarray(
+    [
+        [
+            [k for k, perm in enumerate(_S4_PERMS_SEAT_TO_RANK) if perm[seat] == rank][term_i]
+            for rank in range(4)
+        ]
+        for term_i in range(6)
+        for seat in range(4)
+    ],
+    dtype=np.int32,
+).reshape(6, 4, 4)
+_S4_MARG_K0_NP, _S4_MARG_K1_NP, _S4_MARG_K2_NP, _S4_MARG_K3_NP, _S4_MARG_K4_NP, _S4_MARG_K5_NP = (
+    _S4_MARG_IDX_6X4X4[i].copy() for i in range(6)
+)
+for _arr in (
+    _S4_R0_NP,
+    _S4_R1_NP,
+    _S4_R2_NP,
+    _S4_R3_NP,
+    _S4_MARG_K0_NP,
+    _S4_MARG_K1_NP,
+    _S4_MARG_K2_NP,
+    _S4_MARG_K3_NP,
+    _S4_MARG_K4_NP,
+    _S4_MARG_K5_NP,
+):
+    _arr.setflags(write=False)
+
+
+def assignment4x4_perm24_and_marginals(
+    A: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Pure-VPU FP32 4x4 assignment-family 24-perm scores, log-probs, and marginals (Lean Thm 90).
+
+    Double-centers `A [..., 4, 4]` onto the exact 9-DoF row/column gauge subspace, evaluates all
+    24 `S_4` permutation scores (`sigma: seat -> rank`) and 16 exact 6-term marginal sums using
+    pure FP32 VPU elementwise ops (zero MXU matmul / zero Precision.HIGHEST emulation).
+
+    Returns `(A_c [..., 4, 4], s_24 [..., 24], log_q24 [..., 24], M [..., 4, 4])`.
+    """
+    a_f = A.astype(jnp.float32)
+    a_c = (
+        a_f
+        - jnp.mean(a_f, axis=-1, keepdims=True)
+        - jnp.mean(a_f, axis=-2, keepdims=True)
+        + jnp.mean(a_f, axis=(-2, -1), keepdims=True)
+    )
+    s_012 = (a_c[..., 0, _S4_R0_NP] + a_c[..., 1, _S4_R1_NP]) + a_c[..., 2, _S4_R2_NP]
+    s_24 = s_012 + a_c[..., 3, _S4_R3_NP]
+    max_s = lax.stop_gradient(jnp.max(s_24, axis=-1, keepdims=True))
+    shifted = s_24 - max_s
+    exp_s = jnp.exp(shifted)
+    sum_exp = jnp.sum(exp_s, axis=-1, keepdims=True)
+    log_q24 = shifted - jnp.log(sum_exp)
+    q_24 = exp_s / sum_exp
+    marginals = (
+        (q_24[..., _S4_MARG_K0_NP] + q_24[..., _S4_MARG_K1_NP])
+        + (q_24[..., _S4_MARG_K2_NP] + q_24[..., _S4_MARG_K3_NP])
+    ) + (q_24[..., _S4_MARG_K4_NP] + q_24[..., _S4_MARG_K5_NP])
+    return a_c, s_24, log_q24, marginals
 
 
 class ModelOutputs(NamedTuple):
@@ -72,6 +144,9 @@ class ModelOutputs(NamedTuple):
     )
     perm24_logits: jax.Array | None = (
         None  # [B, 24] f32 (PrivQ critic_perm24 Birkhoff 24-perm head only)
+    )
+    assign4x4_logits: jax.Array | None = (
+        None  # [B, 4, 4] f32 double-centered 9-DoF logits (PrivQ critic_assign4x4 only)
     )
 
 
@@ -3107,8 +3182,8 @@ def _value_head_mlp_tail(
     params: ParamsDict,
     cfg: V72ModelConfig,
     pooled: jax.Array,  # [B, 4*W] bf16
-) -> tuple[jax.Array, jax.Array, jax.Array | None]:
-    """Shared ValueHead tail: input proj + SiLU + SimBaV2 Hyper-MLP + rank4/perm24 + HL-Gauss."""
+) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]:
+    """Shared ValueHead tail: input proj + SiLU + SimBaV2 Hyper-MLP + rank4/perm24/assign4x4 + HL-Gauss."""
     B = pooled.shape[0]
     eps = jnp.float32(cfg.rms_eps)
 
@@ -3133,6 +3208,7 @@ def _value_head_mlp_tail(
 
     # 4. Output heads (FP32 output + FP32 biases, native BF16 MXU VJP)
     perm24_logits: jax.Array | None = None
+    assign4x4_logits: jax.Array | None = None
     if cfg.uses_critic_perm24:
         perm24_logits = (
             _gemm_bf16_to_f32(h, params["critic.w_perm24"])
@@ -3141,6 +3217,12 @@ def _value_head_mlp_tail(
         q_24 = jax.nn.softmax(perm24_logits, axis=-1)
         p_4x4 = perms24_to_marginals4x4(q_24)
         rank4 = jnp.log(jnp.clip(p_4x4, 1.0e-7, 1.0))
+    elif cfg.uses_critic_assign4x4:
+        raw_a = (
+            _gemm_bf16_to_f32(h, params["critic.w_rank4"]) + _f32(params["critic.b_rank4"])[None, :]
+        ).reshape(B, 4, 4)
+        assign4x4_logits, _, _, p_4x4 = assignment4x4_perm24_and_marginals(raw_a)
+        rank4 = jnp.log(jnp.clip(p_4x4, 1.0e-7, 1.0))
     else:
         rank4 = (
             _gemm_bf16_to_f32(h, params["critic.w_rank4"]) + _f32(params["critic.b_rank4"])[None, :]
@@ -3148,7 +3230,7 @@ def _value_head_mlp_tail(
     hlgauss = (
         _gemm_bf16_to_f32(h, params["critic.w_hlgauss"]) + _f32(params["critic.b_hlgauss"])[None, :]
     )
-    return rank4, hlgauss, perm24_logits
+    return rank4, hlgauss, perm24_logits, assign4x4_logits
 
 
 @overload
@@ -3158,6 +3240,7 @@ def value_head_forward(
     encoded: jax.Array,
     *,
     return_perm24: Literal[False] = False,
+    return_assign4x4: Literal[False] = False,
 ) -> tuple[jax.Array, jax.Array]: ...
 
 
@@ -3168,7 +3251,30 @@ def value_head_forward(
     encoded: jax.Array,
     *,
     return_perm24: Literal[True],
+    return_assign4x4: Literal[False] = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]: ...
+
+
+@overload
+def value_head_forward(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    encoded: jax.Array,
+    *,
+    return_perm24: Literal[False] = False,
+    return_assign4x4: Literal[True],
+) -> tuple[jax.Array, jax.Array, jax.Array | None]: ...
+
+
+@overload
+def value_head_forward(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    encoded: jax.Array,
+    *,
+    return_perm24: Literal[True],
+    return_assign4x4: Literal[True],
+) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]: ...
 
 
 def value_head_forward(
@@ -3177,8 +3283,13 @@ def value_head_forward(
     encoded: jax.Array,
     *,
     return_perm24: bool = False,
-) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array | None]:
-    """Exact Hydra3 v7.2 ValueHead: PMA-4 + SimBaV2 Hyper-MLP unit-sphere L2 + rank4/perm24 + HL-Gauss."""
+    return_assign4x4: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array]
+    | tuple[jax.Array, jax.Array, jax.Array | None]
+    | tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]
+):
+    """Exact Hydra3 v7.2 ValueHead: PMA-4 + SimBaV2 Hyper-MLP unit-sphere L2 + rank4/perm24/assign4x4 + HL-Gauss."""
     B, _, W = encoded.shape
 
     # 1. PMA-4 pooling (NO Q/K/V projections; native BF16->FP32 MXU dot + pure BF16 MXU VJP!)
@@ -3189,9 +3300,13 @@ def value_head_forward(
     )  # [B, 4, 39] f32
     alpha = jax.nn.softmax(z, axis=-1)  # [B, 4, 39]
     pooled = _bmm_nn_bf16(alpha, enc_bf).reshape(B, 4 * W)
-    rank4, hlgauss, perm24_logits = _value_head_mlp_tail(params, cfg, pooled)
+    rank4, hlgauss, perm24_logits, assign4x4_logits = _value_head_mlp_tail(params, cfg, pooled)
+    if return_perm24 and return_assign4x4:
+        return rank4, hlgauss, perm24_logits, assign4x4_logits
     if return_perm24:
         return rank4, hlgauss, perm24_logits
+    if return_assign4x4:
+        return rank4, hlgauss, assign4x4_logits
     return rank4, hlgauss
 
 
@@ -3329,6 +3444,7 @@ def value_head_forward_sb(
     use_pallas: bool | None = None,
     interpret: bool = False,
     return_perm24: Literal[False] = False,
+    return_assign4x4: Literal[False] = False,
 ) -> tuple[jax.Array, jax.Array]: ...
 
 
@@ -3342,7 +3458,36 @@ def value_head_forward_sb(
     use_pallas: bool | None = None,
     interpret: bool = False,
     return_perm24: Literal[True],
+    return_assign4x4: Literal[False] = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]: ...
+
+
+@overload
+def value_head_forward_sb(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    enc_sb: jax.Array,
+    orig_B: int,
+    *,
+    use_pallas: bool | None = None,
+    interpret: bool = False,
+    return_perm24: Literal[False] = False,
+    return_assign4x4: Literal[True],
+) -> tuple[jax.Array, jax.Array, jax.Array | None]: ...
+
+
+@overload
+def value_head_forward_sb(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    enc_sb: jax.Array,
+    orig_B: int,
+    *,
+    use_pallas: bool | None = None,
+    interpret: bool = False,
+    return_perm24: Literal[True],
+    return_assign4x4: Literal[True],
+) -> tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]: ...
 
 
 def value_head_forward_sb(
@@ -3354,7 +3499,12 @@ def value_head_forward_sb(
     use_pallas: bool | None = None,
     interpret: bool = False,
     return_perm24: bool = False,
-) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array | None]:
+    return_assign4x4: bool = False,
+) -> (
+    tuple[jax.Array, jax.Array]
+    | tuple[jax.Array, jax.Array, jax.Array | None]
+    | tuple[jax.Array, jax.Array, jax.Array | None, jax.Array | None]
+):
     """Zero-copy 3-game `enc_sb [n_sb, 128, W]` ValueHead with single-read PMA-4 + fused K=16 VJP."""
     _, s_sb, W = enc_sb.shape
     assert s_sb == 128, f"Expected enc_sb [n_sb, 128, W], got {enc_sb.shape}"
@@ -3371,9 +3521,13 @@ def value_head_forward_sb(
         )
     else:
         pooled = _pma4_pool_sb_xla(enc_sb, params["critic.pma_seeds"], orig_B)
-    rank4, hlgauss, perm24_logits = _value_head_mlp_tail(params, cfg, pooled)
+    rank4, hlgauss, perm24_logits, assign4x4_logits = _value_head_mlp_tail(params, cfg, pooled)
+    if return_perm24 and return_assign4x4:
+        return rank4, hlgauss, perm24_logits, assign4x4_logits
     if return_perm24:
         return rank4, hlgauss, perm24_logits
+    if return_assign4x4:
+        return rank4, hlgauss, assign4x4_logits
     return rank4, hlgauss
 
 
@@ -4678,9 +4832,16 @@ def forward_model(
         rank4_logits = None
         hlgauss_logits = None
         perm24_logits = None
+        assign4x4_logits = None
         if not skip_value_head:
-            rank4_logits, hlgauss_logits, perm24_logits = value_head_forward_sb(
-                params, cfg, enc_sb, orig_B, use_pallas=False, return_perm24=True
+            rank4_logits, hlgauss_logits, perm24_logits, assign4x4_logits = value_head_forward_sb(
+                params,
+                cfg,
+                enc_sb,
+                orig_B,
+                use_pallas=False,
+                return_perm24=True,
+                return_assign4x4=True,
             )
 
         # 6. Zero-copy enc_sb BeliefHeads (single-HBM-read Pallas VMEM kernel; avoids +25.8 ms/gen XLA layout thrash!)
@@ -4726,6 +4887,7 @@ def forward_model(
             actor_q_pub_rank4_logits=actor_q_pub_rank4_logits,
             loop_tap=loop_tap_out,
             perm24_logits=perm24_logits,
+            assign4x4_logits=assign4x4_logits,
         )
 
     loop_tap_ref: jax.Array | None = None
@@ -5096,9 +5258,10 @@ def forward_model(
     rank4_logits = None
     hlgauss_logits = None
     perm24_logits = None
+    assign4x4_logits = None
     if not skip_value_head:
-        rank4_logits, hlgauss_logits, perm24_logits = value_head_forward(
-            params, cfg, encoded, return_perm24=True
+        rank4_logits, hlgauss_logits, perm24_logits, assign4x4_logits = value_head_forward(
+            params, cfg, encoded, return_perm24=True, return_assign4x4=True
         )
 
     b1_logits = None
@@ -5128,4 +5291,5 @@ def forward_model(
         actor_q_pub_rank4_logits=actor_q_pub_rank4_logits,
         loop_tap=loop_tap_ref,
         perm24_logits=perm24_logits,
+        assign4x4_logits=assign4x4_logits,
     )

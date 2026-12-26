@@ -1178,6 +1178,84 @@ def resolve_privq_critic_perm24(
     return want_perm24
 
 
+CRITIC_ASSIGN4X4_WARMSTART_SCALE: float = 0.65
+
+
+def resolve_privq_critic_assign4x4(
+    args: argparse.Namespace,
+    *,
+    init_privq_path: str = "",
+) -> bool:
+    """Resolve effective PrivQ `critic_assign4x4` from CLI `--critic-assign4x4` and `--init-privq`."""
+    want_assign4x4 = bool(getattr(args, "critic_assign4x4", False))
+    ckpt_str = str(init_privq_path or "").strip()
+    if not ckpt_str or not Path(ckpt_str).is_file():
+        return want_assign4x4
+    try:
+        ckpt_cfg = _infer_ckpt_model_cfg(ckpt_str, preset="auto", is_priv_qcritic=True)
+    except ValueError:
+        preset_fb = str(getattr(args, "privq_preset", "") or getattr(args, "preset", "")).strip()
+        if preset_fb:
+            ckpt_cfg = _infer_ckpt_model_cfg(ckpt_str, preset=preset_fb, is_priv_qcritic=True)
+        else:
+            raise
+    if ckpt_cfg.critic_assign4x4 and (not want_assign4x4):
+        args.critic_assign4x4 = True
+        print(
+            f"[INIT-PRIVQ] Auto-enabled --critic-assign4x4=True from checkpoint "
+            f"metadata ({ckpt_str})",
+            flush=True,
+        )
+        return True
+    return want_assign4x4
+
+
+def maybe_rescale_privq_assign4x4_warmstart(
+    privq_params: dict[str, jax.Array],
+    privq_cfg: V72ModelConfig,
+    *,
+    source_ckpt_path: str = "",
+    source_metadata: Mapping[str, Any] | None = None,
+    is_resume: bool = False,
+    scale: float = CRITIC_ASSIGN4X4_WARMSTART_SCALE,
+    label: str = "INIT-PRIVQ",
+) -> tuple[dict[str, jax.Array], bool]:
+    """Apply one-time 0.65x warm-start rescale to `critic.{w,b}_rank4` on non-assign4x4 ckpt load.
+
+    Reduces initial permanent-family logit overshoot when warm-starting `--critic-assign4x4` from a
+    standard independent-rank4 PrivQ checkpoint. Strictly a no-op on resume, from-scratch init,
+    when `critic_assign4x4` is disabled, or when the source checkpoint already has
+    `critic_assign4x4="true"` metadata.
+    """
+    if (not privq_cfg.uses_critic_assign4x4) or is_resume:
+        return privq_params, False
+    ckpt_str = str(source_ckpt_path or "").strip()
+    if source_metadata is None:
+        if not ckpt_str or not Path(ckpt_str).is_file():
+            return privq_params, False
+        meta: Mapping[str, Any] = load_safetensors_metadata(ckpt_str)
+    else:
+        meta = source_metadata
+    if _parse_meta_bool(meta.get("critic_assign4x4", False)):
+        return privq_params, False
+    if ("critic.w_rank4" not in privq_params) or ("critic.b_rank4" not in privq_params):
+        return privq_params, False
+    out = dict(privq_params)
+    s_f = jnp.float32(scale)
+    out["critic.w_rank4"] = (out["critic.w_rank4"].astype(jnp.float32) * s_f).astype(
+        out["critic.w_rank4"].dtype
+    )
+    out["critic.b_rank4"] = (out["critic.b_rank4"].astype(jnp.float32) * s_f).astype(
+        out["critic.b_rank4"].dtype
+    )
+    print(
+        f"[{label}] Applied one-time {float(scale):.2f}x critic_assign4x4 warm-start rescale "
+        f"to critic.w_rank4 & critic.b_rank4 (source={ckpt_str or '<metadata>'})",
+        flush=True,
+    )
+    return out, True
+
+
 def resolve_retro_event_pool(
     args: argparse.Namespace,
     *,
@@ -1363,6 +1441,7 @@ def _reconcile_resume_arch_flags(
         ("enable_boardmix", "enable_boardmix", "--enable-boardmix"),
         ("cand_direct", "cand_direct", "--cand-direct"),
         ("critic_perm24", "critic_perm24", "--critic-perm24"),
+        ("critic_assign4x4", "critic_assign4x4", "--critic-assign4x4"),
         ("retro_event_pool", "retro_event_pool", "--retro-event-pool"),
         ("privq_factorization_a", "privq_factorization_a", "--privq-factorization-a"),
     )
@@ -1462,6 +1541,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Replace PrivQ ValueHead rank4 [16, W] with standalone 24-perm Birkhoff head [24, W] (doubly-stochastic marginals + 24-way joint terminal CE).",
+    )
+    p.add_argument(
+        "--critic-assign4x4",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable opt-in 4x4 permanent assignment-family terminal critic on existing PrivQ "
+            "critic.{w,b}_rank4 head (Lean 4 Thm 90; zero new params; mutually exclusive with "
+            "--critic-perm24)."
+        ),
     )
     p.add_argument(
         "--retro-event-pool",
@@ -2629,6 +2718,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("enable_boardmix", ("--enable-boardmix",)),
         ("cand_direct", ("--cand-direct", "--no-cand-direct")),
         ("critic_perm24", ("--critic-perm24",)),
+        ("critic_assign4x4", ("--critic-assign4x4",)),
         ("retro_event_pool", ("--retro-event-pool",)),
         ("privq_factorization_a", ("--privq-factorization-a",)),
         ("readout_mode", ("--readout-mode",)),
@@ -2637,6 +2727,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if _cli_flag_explicit(raw_argv, *cli_flags):
             explicit_arch_flags.add(attr_name)
     args._explicit_arch_flags = frozenset(explicit_arch_flags)
+    if bool(args.critic_perm24) and bool(args.critic_assign4x4):
+        raise ValueError("--critic-perm24 and --critic-assign4x4 are mutually exclusive.")
     explicit_league_min_gen = _cli_flag_explicit(raw_argv, "--league-min-gen")
     args._explicit_league_min_gen = explicit_league_min_gen
     if bool(args.from_scratch) and (not explicit_league_min_gen):
@@ -3279,6 +3371,8 @@ def _cfg_meta_flags(cfg: V72ModelConfig) -> dict[str, Any]:
         flags["readout_tile_slots"] = int(cfg.readout_tile_slots)
     if cfg.uses_critic_perm24:
         flags["critic_perm24"] = True
+    if cfg.uses_critic_assign4x4:
+        flags["critic_assign4x4"] = True
     if cfg.retro_event_pool:
         flags["retro_event_pool"] = True
     return flags
@@ -3365,6 +3459,7 @@ def _build_ckpt_metadata(
     readout_mode: str | None = None,
     readout_tile_slots: int | None = None,
     critic_perm24: bool = False,
+    critic_assign4x4: bool = False,
     retro_event_pool: bool = False,
     b2_mode: str | None = None,
     b2_pos_weight: float | None = None,
@@ -3400,6 +3495,8 @@ def _build_ckpt_metadata(
             meta["readout_tile_slots"] = str(int(readout_tile_slots))
     if critic_perm24:
         meta["critic_perm24"] = "1"
+    if critic_assign4x4:
+        meta["critic_assign4x4"] = "true"
     if retro_event_pool:
         meta["retro_event_pool"] = "true"
     if b2_mode is not None and str(b2_mode).strip():
@@ -3476,6 +3573,12 @@ def resolve_rl_model_configs(
         args, init_actor_path=init_actor_path
     )
     eff_critic_perm24 = resolve_privq_critic_perm24(args, init_privq_path=init_privq_path)
+    eff_critic_assign4x4 = resolve_privq_critic_assign4x4(args, init_privq_path=init_privq_path)
+    if eff_critic_perm24 and eff_critic_assign4x4:
+        raise ValueError(
+            "--critic-perm24 and --critic-assign4x4 are mutually exclusive "
+            f"(resolved from CLI and --init-privq={init_privq_path!r})."
+        )
     eff_retro_event_pool = resolve_retro_event_pool(
         args, init_actor_path=init_actor_path, init_privq_path=init_privq_path
     )
@@ -3641,6 +3744,7 @@ def resolve_rl_model_configs(
         enable_cand_direct=False,
         enable_draw_cv37_head=want_draw_cv37,
         critic_perm24=eff_critic_perm24,
+        critic_assign4x4=eff_critic_assign4x4,
         retro_event_pool=eff_retro_event_pool,
     )
     if args.no_event_gru:
@@ -4247,6 +4351,8 @@ def main() -> None:
         extra_flags.append("qboost4=1")
     if privq_cfg.uses_critic_perm24:
         extra_flags.append("critic_perm24=1")
+    if privq_cfg.uses_critic_assign4x4:
+        extra_flags.append("critic_assign4x4=1")
     if rl_cfg.s3_privq_replay:
         extra_flags.append("s3_privq_replay=1")
     if privq_preset != args.preset:
@@ -4319,6 +4425,15 @@ def main() -> None:
             zero_init_v73=not bool(args.v73_scratch_init),
         )
     )
+    is_privq_resume = bool(args.resume_dir and (not do_new_stage_reset))
+    if init_privq_path and privq_cfg.uses_critic_assign4x4:
+        qp, _ = maybe_rescale_privq_assign4x4_warmstart(
+            qp,
+            privq_cfg,
+            source_ckpt_path=init_privq_path,
+            is_resume=is_privq_resume,
+            label="INIT-PRIVQ",
+        )
     ap_ema = (
         load_safetensors_params(
             init_actor_ema_path,
@@ -4335,6 +4450,14 @@ def main() -> None:
         if init_privq_ema_path
         else None
     )
+    if (qp_ema is not None) and init_privq_ema_path and privq_cfg.uses_critic_assign4x4:
+        qp_ema, _ = maybe_rescale_privq_assign4x4_warmstart(
+            qp_ema,
+            privq_cfg,
+            source_ckpt_path=init_privq_ema_path,
+            is_resume=is_privq_resume,
+            label="INIT-PRIVQ-EMA",
+        )
     ap_eval_ema = (
         load_safetensors_params(
             init_eval_ema_path,
@@ -5200,6 +5323,7 @@ def main() -> None:
             "enable_boardmix": bool(actor_cfg.enable_boardmix),
             "cand_direct": bool(actor_cfg.enable_cand_direct),
             "critic_perm24": bool(privq_cfg.critic_perm24),
+            "critic_assign4x4": bool(privq_cfg.critic_assign4x4),
             "retro_event_pool": bool(actor_cfg.retro_event_pool),
             "privq_factorization_a": bool(args.privq_factorization_a),
             "readout_mode": str(actor_cfg.readout_mode),
@@ -5232,6 +5356,7 @@ def main() -> None:
             "enable_boardmix": bool(actor_cfg.enable_boardmix),
             "cand_direct": bool(actor_cfg.enable_cand_direct),
             "critic_perm24": bool(privq_cfg.critic_perm24),
+            "critic_assign4x4": bool(privq_cfg.critic_assign4x4),
             "retro_event_pool": bool(actor_cfg.retro_event_pool),
             "readout_mode": str(actor_cfg.readout_mode),
             "readout_tile_slots": int(actor_cfg.readout_tile_slots),

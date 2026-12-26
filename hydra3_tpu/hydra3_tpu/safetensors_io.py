@@ -1122,6 +1122,8 @@ def save_safetensors_numpy(
             meta_out["readout_tile_slots"] = str(int(cfg.readout_tile_slots))
         if cfg.uses_critic_perm24:
             meta_out["critic_perm24"] = "true"
+        if cfg.uses_critic_assign4x4:
+            meta_out["critic_assign4x4"] = "true"
         if cfg.retro_event_pool:
             meta_out["retro_event_pool"] = "true"
         if cfg.retro_event_residual:
