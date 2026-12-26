@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import math
+import queue
+import threading
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
@@ -22,6 +24,18 @@ import jax.numpy as jnp
 import numpy as np
 from jax import lax
 from jax.experimental.layout import Format, Layout
+
+try:
+    from jax._src.core import trace_state_clean as _trace_state_clean
+    from jax._src.lib import xla_client as _xc
+except ImportError:  # pragma: no cover
+    _trace_state_clean = None
+    _xc = None
+
+try:
+    import _mahcu_tpu_ext as _mext  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    _mext = None
 
 from .config import (
     CAND_FEAT_COLS_V73,
@@ -35,12 +49,259 @@ from .config import (
     wire_has_tok_ext,
 )
 
+_MahCuTpuPool: Any = getattr(_mext, "MahCuTpuPool", None) if _mext is not None else None
+_TvHostRingBridge: Any = getattr(_mext, "TvHostRingBridge", None) if _mext is not None else None
+
 _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
 _SLAB_UPDATE_JIT_CACHE: dict[Any, Any] = {}
 _BF16_NP_DTYPE: np.dtype[Any] = np.dtype(jnp.bfloat16)
+_XC_BATCHED_DEVICE_PUT: Any = getattr(_xc, "batched_device_put", None) if _xc is not None else None
+_FAST_PUT_DTYPES: frozenset[np.dtype[Any]] = frozenset(
+    {
+        np.dtype(np.float32),
+        np.dtype(np.int32),
+        np.dtype(np.uint32),
+        np.dtype(np.uint16),
+        np.dtype(np.int16),
+        np.dtype(np.int8),
+        np.dtype(np.uint8),
+        np.dtype(np.bool_),
+        _BF16_NP_DTYPE,
+    }
+)
+_SINGLE_DEV_PUT_CACHE: dict[
+    int, tuple[Any, jax.sharding.SingleDeviceSharding, list[Any], bool]
+] = {}
+_SHAPED_ARRAY_CACHE: dict[tuple[tuple[int, ...], np.dtype[Any]], Any] = {}
+_WORKER_STOP = object()
 VR3_MAX_RIDGE_DIM: int = 64
 VR3_AIVAT_V28_CHANNELS: int = 28
 VR3_OTB_STATE_DIM: int = 11
+
+
+class _SlotFuture:
+    """Ultra-lightweight Future for `_FastSerialWorker` with zero Condition/WorkItem lock bloat."""
+
+    __slots__ = ("_done", "_event", "_exc", "_result")
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._done = False
+        self._result: Any = None
+        self._exc: BaseException | None = None
+
+    def _set_result(self, val: Any) -> None:
+        self._result = val
+        self._done = True
+        self._event.set()
+
+    def _set_exception(self, exc: BaseException) -> None:
+        self._exc = exc
+        self._done = True
+        self._event.set()
+
+    def done(self) -> bool:
+        return self._done
+
+    def result(self, timeout: float | None = None) -> Any:
+        if not self._done and not self._event.wait(timeout):
+            raise TimeoutError("_SlotFuture timed out")
+        if self._exc is not None:
+            raise self._exc
+        return self._result
+
+
+class _FastSerialWorker:
+    """Persistent single-worker FIFO executor (`threading.Thread` + `queue.SimpleQueue`).
+
+    Matches `ThreadPoolExecutor(max_workers=1)` `.submit(fn, *args, **kwargs)` /
+    `.shutdown(wait=True)` semantics while eliminating `concurrent.futures.Future`
+    lock/Condition overhead across 2,048 rollout ticks/gen.
+    """
+
+    def __init__(self, *, name: str = "hydra_worker") -> None:
+        self._q: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        self._closed = False
+        self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        q_get = self._q.get
+        stop = _WORKER_STOP
+        while True:
+            item = q_get()
+            if item is stop:
+                return
+            fut, fn, args, kwargs = item
+            try:
+                res = fn(*args) if kwargs is None else fn(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001
+                fut._set_exception(exc)
+            else:
+                fut._set_result(res)
+
+    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> _SlotFuture:
+        if self._closed:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        fut = _SlotFuture()
+        self._q.put((fut, fn, args, kwargs if kwargs else None))
+        return fut
+
+    def shutdown(self, wait: bool = True) -> None:
+        if not self._closed:
+            self._closed = True
+            self._q.put(_WORKER_STOP)
+        if wait and self._thread.is_alive() and (threading.current_thread() is not self._thread):
+            self._thread.join()
+
+
+def _resolve_single_dev_put(
+    device: jax.Device | jax.sharding.Sharding,
+) -> tuple[jax.sharding.SingleDeviceSharding, list[Any], bool] | None:
+    """Resolve and cache `(SingleDeviceSharding, [dev], is_cpu)` for fast `batched_device_put`."""
+    key = id(device)
+    hit = _SINGLE_DEV_PUT_CACHE.get(key)
+    if hit is not None and hit[0] is device:
+        return hit[1], hit[2], hit[3]
+    if isinstance(device, jax.sharding.SingleDeviceSharding):
+        dev = next(iter(device.addressable_devices))
+        sh = device
+    elif hasattr(device, "platform"):
+        dev = device
+        sh = jax.sharding.SingleDeviceSharding(dev)
+    else:
+        return None
+    is_cpu = dev.platform == "cpu"
+    if len(_SINGLE_DEV_PUT_CACHE) >= 64:
+        _SINGLE_DEV_PUT_CACHE.clear()
+    entry = (device, sh, [dev], is_cpu)
+    _SINGLE_DEV_PUT_CACHE[key] = entry
+    return sh, entry[2], is_cpu
+
+
+def _fast_put_np_cached(
+    arr: np.ndarray,
+    sh: jax.sharding.SingleDeviceSharding,
+    devs: list[Any],
+    cpu_flag: bool,
+) -> jax.Array:
+    k = (arr.shape, arr.dtype)
+    aval = _SHAPED_ARRAY_CACHE.get(k)
+    if aval is None:
+        if len(_SHAPED_ARRAY_CACHE) >= 2048:
+            _SHAPED_ARRAY_CACHE.clear()
+        aval = jax.core.ShapedArray(arr.shape, arr.dtype)
+        _SHAPED_ARRAY_CACHE[k] = aval
+    buf = np.array(arr, copy=True) if cpu_flag else arr
+    return _XC_BATCHED_DEVICE_PUT(aval, sh, [buf], devs, True)
+
+
+def _fallback_is_cpu(device: Any) -> bool:
+    if hasattr(device, "platform"):
+        return bool(device.platform == "cpu")
+    if hasattr(device, "addressable_devices"):
+        return bool(next(iter(device.addressable_devices)).platform == "cpu")
+    sh = getattr(device, "sharding", None)
+    if sh is not None and hasattr(sh, "addressable_devices"):
+        return bool(next(iter(sh.addressable_devices)).platform == "cpu")
+    return False
+
+
+def fast_put_one(
+    arr: Any,
+    device: jax.Device | jax.sharding.Sharding,
+    *,
+    is_cpu: bool | None = None,
+) -> jax.Array:
+    """Fast cached `xc.batched_device_put` (~3 us) with safe fallback to `jax.device_put`."""
+    bput = _XC_BATCHED_DEVICE_PUT
+    if bput is not None and (_trace_state_clean is None or _trace_state_clean()):
+        resolved = _resolve_single_dev_put(device)
+        if resolved is not None:
+            sh, devs, dev_is_cpu = resolved
+            cpu_flag = dev_is_cpu if is_cpu is None else is_cpu
+            if type(arr) is np.ndarray:
+                dt = arr.dtype
+                if dt in _FAST_PUT_DTYPES:
+                    k = (arr.shape, dt)
+                    aval = _SHAPED_ARRAY_CACHE.get(k)
+                    if aval is None:
+                        if len(_SHAPED_ARRAY_CACHE) >= 2048:
+                            _SHAPED_ARRAY_CACHE.clear()
+                        aval = jax.core.ShapedArray(arr.shape, dt)
+                        _SHAPED_ARRAY_CACHE[k] = aval
+                    return bput(
+                        aval, sh, [np.array(arr, copy=True) if cpu_flag else arr], devs, True
+                    )
+            elif isinstance(arr, np.ndarray):
+                if arr.dtype in _FAST_PUT_DTYPES:
+                    return _fast_put_np_cached(arr, sh, devs, cpu_flag)
+            elif isinstance(arr, np.generic):
+                a0 = np.asarray(arr)
+                if a0.dtype in _FAST_PUT_DTYPES:
+                    return _fast_put_np_cached(a0, sh, devs, cpu_flag)
+    cpu_fb = _fallback_is_cpu(device) if is_cpu is None else is_cpu
+    if cpu_fb and isinstance(arr, np.ndarray):
+        return jax.device_put(np.array(arr, copy=True), device)
+    return jax.device_put(arr, device)
+
+
+def fast_put_tuple(
+    raw: tuple[Any, ...],
+    device: jax.Device | jax.sharding.Sharding,
+    *,
+    is_cpu: bool | None = None,
+) -> tuple[Any, ...]:
+    """Fast cached `xc.batched_device_put` over a tuple (zero `shaped_abstractify` storms)."""
+    bput = _XC_BATCHED_DEVICE_PUT
+    if bput is not None and (_trace_state_clean is None or _trace_state_clean()):
+        resolved = _resolve_single_dev_put(device)
+        if resolved is not None:
+            sh, devs, dev_is_cpu = resolved
+            cpu_flag = dev_is_cpu if is_cpu is None else is_cpu
+            sa_cache = _SHAPED_ARRAY_CACHE
+            fast_dt = _FAST_PUT_DTYPES
+            nd_t = np.ndarray
+            out: list[Any] = []
+            append = out.append
+            for x in raw:
+                if x is None:
+                    append(None)
+                elif type(x) is nd_t:
+                    dt = x.dtype
+                    if dt in fast_dt:
+                        k = (x.shape, dt)
+                        aval = sa_cache.get(k)
+                        if aval is None:
+                            if len(sa_cache) >= 2048:
+                                sa_cache.clear()
+                            aval = jax.core.ShapedArray(x.shape, dt)
+                            sa_cache[k] = aval
+                        append(
+                            bput(aval, sh, [np.array(x, copy=True) if cpu_flag else x], devs, True)
+                        )
+                    else:
+                        append(jax.device_put(np.array(x, copy=True) if cpu_flag else x, sh))
+                elif isinstance(x, nd_t) and (x.dtype in fast_dt):
+                    append(_fast_put_np_cached(x, sh, devs, cpu_flag))
+                elif isinstance(x, np.generic):
+                    a0 = np.asarray(x)
+                    if a0.dtype in fast_dt:
+                        append(_fast_put_np_cached(a0, sh, devs, cpu_flag))
+                    else:
+                        append(jax.device_put(x, sh))
+                elif cpu_flag and isinstance(x, nd_t):
+                    append(jax.device_put(np.array(x, copy=True), sh))
+                else:
+                    append(jax.device_put(x, sh))
+            return tuple(out)
+    cpu_fb = _fallback_is_cpu(device) if is_cpu is None else is_cpu
+    if cpu_fb:
+        return jax.device_put(
+            tuple(np.array(x, copy=True) if isinstance(x, np.ndarray) else x for x in raw),
+            device,
+        )
+    return jax.device_put(raw, device)
 
 
 def tpu_tok_bf16_format(device: jax.Device | jax.sharding.Sharding) -> Format:
@@ -349,6 +610,7 @@ class TerminalVerifiedRing:
         wire_version: int = 6,
         multi_utility: bool = False,
         uniform_train: bool = False,
+        use_cpp_bridge: bool = True,
     ) -> None:
         self.C = int(num_cohorts)
         self.Bc = int(batch_per_cohort)
@@ -356,7 +618,7 @@ class TerminalVerifiedRing:
         self.S = max(1, int(slots_per_lane))
         self.cap = max(256, int(capacity))
         self.unif_cap = max(256, int(unif_eval_cap))
-        self.u4 = np.asarray(u4, dtype=np.float32)
+        self.u4 = np.ascontiguousarray(u4, dtype=np.float32).reshape(4)
         self.rng = np.random.default_rng(seed)
         self.p_calib = float(min(max(p_calib, 0.0), 1.0))
         self.c_tv = float(max(c_tv, 0.0))
@@ -389,11 +651,17 @@ class TerminalVerifiedRing:
             else None
         )
         self._pool_u4_act: np.ndarray | None = (
-            np.broadcast_to(self.u4[None, :], (init_pool, 4)).astype(np.float32, copy=True)
+            np.array(
+                np.broadcast_to(self.u4[None, :], (init_pool, 4)),
+                dtype=np.float32,
+                order="C",
+                copy=True,
+            )
             if self.has_multi_utility
             else None
         )
-        self._free_slots: list[int] = list(range(init_pool - 1, -1, -1))
+        self._free_stack: np.ndarray = np.arange(init_pool - 1, -1, -1, dtype=np.int32)
+        self._free_top: int = init_pool
         self._pend_by_lane: list[list[int]] = [[] for _ in range(self.L)]
         self.pend_overflow_count: int = 0
 
@@ -416,7 +684,12 @@ class TerminalVerifiedRing:
             else None
         )
         self.v_u4_act: np.ndarray | None = (
-            np.broadcast_to(self.u4[None, :], (self.cap, 4)).astype(np.float32, copy=True)
+            np.array(
+                np.broadcast_to(self.u4[None, :], (self.cap, 4)),
+                dtype=np.float32,
+                order="C",
+                copy=True,
+            )
             if self.has_multi_utility
             else None
         )
@@ -445,7 +718,12 @@ class TerminalVerifiedRing:
             else None
         )
         self.u_u4_act: np.ndarray | None = (
-            np.broadcast_to(self.u4[None, :], (self.unif_cap, 4)).astype(np.float32, copy=True)
+            np.array(
+                np.broadcast_to(self.u4[None, :], (self.unif_cap, 4)),
+                dtype=np.float32,
+                order="C",
+                copy=True,
+            )
             if self.has_multi_utility
             else None
         )
@@ -517,17 +795,111 @@ class TerminalVerifiedRing:
                 self.p_calib,
             )
         )
-        # Lazily allocated `[Bc, ...]` C-contiguous scratch for C++ `select_tv_uniform_into`
-        self._cpp_tv_gid: np.ndarray | None = None
+        # Preallocated tiny `[Bc]` outputs for direct C++ TvHostRingBridge capture
+        self._cpp_tv_gid: np.ndarray = np.empty((self.Bc,), dtype=np.int32)
+        self._cpp_tv_slots: np.ndarray = np.empty((self.Bc,), dtype=np.int32)
+        self._cpp_tv_weight: np.ndarray = np.ones((self.Bc,), dtype=np.float32)
+        # Lazily allocated `[Bc, ...]` C-contiguous scratch for legacy fallback `select_tv_uniform_into`
         self._cpp_tv_tok: np.ndarray | None = None
         self._cpp_tv_priv: np.ndarray | None = None
         self._cpp_tv_ev: np.ndarray | None = None
         self._cpp_tv_el: np.ndarray | None = None
         self._cpp_tv_desc: np.ndarray | None = None
         self._cpp_tv_seat: np.ndarray | None = None
-        self._cpp_tv_weight: np.ndarray | None = None
         self._cpp_tv_tok_ext: np.ndarray | None = None
         self._cpp_tv_ch_cf: np.ndarray | None = None
+        self._cpp_bridge: Any = (
+            _TvHostRingBridge(self.u4)
+            if (use_cpp_bridge and _TvHostRingBridge is not None)
+            else None
+        )
+        if self._cpp_bridge is not None:
+            self._bind_cpp_bridge_pool()
+            self._bind_cpp_bridge_rings()
+
+    def _bind_cpp_bridge_pool(self) -> None:
+        if self._cpp_bridge is None:
+            return
+        for arr in (
+            self._pool_tok_pub,
+            self._pool_priv_ex,
+            self._pool_events,
+            self._pool_ev_lens,
+            self._pool_ch_desc,
+            self._pool_seat,
+            self._pool_u4_act,
+            self._pool_tok_ext,
+            self._pool_ch_cf,
+        ):
+            if arr is not None:
+                assert arr.flags.c_contiguous and arr.flags.writeable, (
+                    "TvHostRingBridge pending pool array must be writable C-contiguous"
+                )
+        self._cpp_bridge.bind_pending_pool(
+            self._pool_tok_pub,
+            self._pool_priv_ex,
+            self._pool_events,
+            self._pool_ev_lens,
+            self._pool_ch_desc,
+            self._pool_seat,
+            pool_weight=None,
+            pool_u4=self._pool_u4_act,
+            pool_tok_ext=self._pool_tok_ext,
+            pool_ch_cand_feat=self._pool_ch_cf,
+        )
+
+    def _bind_cpp_bridge_rings(self) -> None:
+        if self._cpp_bridge is None:
+            return
+        for arr in (
+            self.v_tok_pub,
+            self.v_priv_ex,
+            self.v_events,
+            self.v_ev_lens,
+            self.v_ch_desc,
+            self.v_ret,
+            self.v_rk4,
+            self.v_u4_act,
+            self.v_tok_ext,
+            self.v_ch_cf,
+            self.u_tok_pub,
+            self.u_priv_ex,
+            self.u_events,
+            self.u_ev_lens,
+            self.u_ch_desc,
+            self.u_ret,
+            self.u_rk4,
+            self.u_u4_act,
+            self.u_tok_ext,
+            self.u_ch_cf,
+        ):
+            if arr is not None:
+                assert arr.flags.c_contiguous and arr.flags.writeable, (
+                    "TvHostRingBridge verified ring array must be writable C-contiguous"
+                )
+        self._cpp_bridge.bind_verified_rings(
+            self.v_tok_pub,
+            self.v_priv_ex,
+            self.v_events,
+            self.v_ev_lens,
+            self.v_ch_desc,
+            self.u_tok_pub,
+            self.u_priv_ex,
+            self.u_events,
+            self.u_ev_lens,
+            self.u_ch_desc,
+            v_ret=self.v_ret,
+            v_rk4=self.v_rk4,
+            v_u4=self.v_u4_act,
+            v_tok_ext=self.v_tok_ext,
+            v_ch_cand_feat=self.v_ch_cf,
+            u_ret=self.u_ret,
+            u_rk4=self.u_rk4,
+            u_u4=self.u_u4_act,
+            u_tok_ext=self.u_tok_ext,
+            u_ch_cand_feat=self.u_ch_cf,
+            default_u4=np.ascontiguousarray(self.u4, dtype=np.float32).reshape(4),
+        )
 
     @property
     def p_valid(self) -> np.ndarray:
@@ -544,18 +916,29 @@ class TerminalVerifiedRing:
         if self.has_multi_utility:
             return
         self.has_multi_utility = True
-        self._pool_u4_act = np.broadcast_to(self.u4[None, :], (self._pool_cap, 4)).astype(
-            np.float32, copy=True
+        self._pool_u4_act = np.array(
+            np.broadcast_to(self.u4[None, :], (self._pool_cap, 4)),
+            dtype=np.float32,
+            order="C",
+            copy=True,
         )
-        self.v_u4_act = np.broadcast_to(self.u4[None, :], (self.cap, 4)).astype(
-            np.float32, copy=True
+        self.v_u4_act = np.array(
+            np.broadcast_to(self.u4[None, :], (self.cap, 4)),
+            dtype=np.float32,
+            order="C",
+            copy=True,
         )
-        self.u_u4_act = np.broadcast_to(self.u4[None, :], (self.unif_cap, 4)).astype(
-            np.float32, copy=True
+        self.u_u4_act = np.array(
+            np.broadcast_to(self.u4[None, :], (self.unif_cap, 4)),
+            dtype=np.float32,
+            order="C",
+            copy=True,
         )
         self._dev_cache = None
         self._v_dirty_count = self.v_fill
         self._v_dirty_start = 0
+        self._bind_cpp_bridge_pool()
+        self._bind_cpp_bridge_rings()
 
     def _grow_pool(self, min_extra: int) -> None:
         old_cap = self._pool_cap
@@ -580,10 +963,25 @@ class TerminalVerifiedRing:
             self._pool_ch_cf = _extend(self._pool_ch_cf)
         if self.has_multi_utility:
             assert self._pool_u4_act is not None
-            ext_u4 = np.broadcast_to(self.u4[None, :], (pad, 4)).astype(np.float32, copy=True)
-            self._pool_u4_act = np.concatenate([self._pool_u4_act, ext_u4], axis=0)
-        self._free_slots.extend(range(new_cap - 1, old_cap - 1, -1))
+            ext_u4 = np.array(
+                np.broadcast_to(self.u4[None, :], (pad, 4)),
+                dtype=np.float32,
+                order="C",
+                copy=True,
+            )
+            self._pool_u4_act = np.ascontiguousarray(
+                np.concatenate([self._pool_u4_act, ext_u4], axis=0), dtype=np.float32
+            )
+        new_stack = np.empty((new_cap,), dtype=np.int32)
+        if self._free_top > 0:
+            new_stack[: self._free_top] = self._free_stack[: self._free_top]
+        new_stack[self._free_top : self._free_top + pad] = np.arange(
+            new_cap - 1, old_cap - 1, -1, dtype=np.int32
+        )
+        self._free_stack = new_stack
+        self._free_top += pad
         self._pool_cap = new_cap
+        self._bind_cpp_bridge_pool()
 
     def is_heldout_lane(self, global_lane: int) -> bool:
         """Reserve 1/8 independent game lanes (whole quads under crn_group==4) for held-out TV calibration."""
@@ -762,19 +1160,16 @@ class TerminalVerifiedRing:
             return
         if u4_act_sub is not None and (not self.has_multi_utility):
             self._enable_multi_utility()
-        if len(self._free_slots) < n_take:
-            self._grow_pool(n_take - len(self._free_slots))
+        if self._free_top < n_take:
+            self._grow_pool(n_take - self._free_top)
 
-        slots = (
-            self._tmp_slots[:n_take]
-            if (n_take <= self._tmp_slots.shape[0])
-            else np.empty((n_take,), dtype=np.int32)
-        )
+        new_top = self._free_top - n_take
+        slots = np.ascontiguousarray(self._free_stack[new_top : self._free_top][::-1])
+        self._free_top = new_top
         base = cohort * self.Bc
-        for j in range(n_take):
-            sl = self._free_slots.pop()
-            slots[j] = sl
-            self._pend_by_lane[base + int(idx[j])].append(sl)
+        pend = self._pend_by_lane
+        for g_i, sl_i in zip(idx.tolist(), slots.tolist()):
+            pend[base + g_i].append(sl_i)
 
         self._pool_tok_pub[slots] = tok_sub
         self._pool_priv_ex[slots] = priv_sub
@@ -802,18 +1197,16 @@ class TerminalVerifiedRing:
                 self._pool_u4_act[slots] = self.u4[None, :]
 
     def _ensure_cpp_tv_scratch(self) -> None:
-        """Lazily allocate one reusable `[Bc, ...]` C-contiguous scratch set for C++ TV capture."""
-        if self._cpp_tv_gid is not None:
+        """Lazily allocate one reusable `[Bc, ...]` C-contiguous scratch set for legacy fallback."""
+        if self._cpp_tv_tok is not None:
             return
         bc = self.Bc
-        self._cpp_tv_gid = np.empty((bc,), dtype=np.int32)
         self._cpp_tv_tok = np.empty((bc, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
         self._cpp_tv_priv = np.empty((bc, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
         self._cpp_tv_ev = np.empty((bc, self.max_events), dtype=np.uint32)
         self._cpp_tv_el = np.empty((bc,), dtype=np.int32)
         self._cpp_tv_desc = np.empty((bc, 16), dtype=np.int8)
         self._cpp_tv_seat = np.empty((bc,), dtype=np.int8)
-        self._cpp_tv_weight = np.empty((bc,), dtype=np.float32)
         self._cpp_tv_tok_ext = (
             np.empty((bc, SEQ_LEN, TOK_EXT_COLS_V73), dtype=np.uint16) if self.has_tok_ext else None
         )
@@ -834,21 +1227,10 @@ class TerminalVerifiedRing:
     ) -> int:
         """Zero-allocation GIL-released C++ uniform TV capture directly into pending pool.
 
-        Calls `pool.select_tv_uniform_into(...)` into preallocated `[Bc, ...]` scratch buffers
-        (eliminating all per-tick NumPy selection ops, fancy-indexed copies, and `tv_worker`
-        Future submissions) and inserts only the `[:n_sel]` selected rows (`~4` rows/tick).
+        Uses 1-copy `TvHostRingBridge.capture_uniform_direct` directly into `_pool_*` slots
+        (0 intermediate scratch arrays, 0 NumPy scatters) on native `MahCuTpuPool`, with an
+        atomic `-1` free-slot exhaustion grow+rebind retry and automatic legacy fallback for mocks.
         """
-        self._ensure_cpp_tv_scratch()
-        assert (
-            self._cpp_tv_gid is not None
-            and self._cpp_tv_tok is not None
-            and self._cpp_tv_priv is not None
-            and self._cpp_tv_ev is not None
-            and self._cpp_tv_el is not None
-            and self._cpp_tv_desc is not None
-            and self._cpp_tv_seat is not None
-            and self._cpp_tv_weight is not None
-        )
         ch_arg = (
             ch_local
             if (ch_local.dtype == np.int32 and ch_local.flags.c_contiguous)
@@ -860,6 +1242,112 @@ class TerminalVerifiedRing:
             else np.ascontiguousarray(hero_mask)
         )
         seed_u64 = int(self.rng.integers(0, (1 << 63) - 1)) if step_seed is None else int(step_seed)
+        bridge = self._cpp_bridge
+        if (
+            bridge is not None
+            and bridge.is_pool_bound
+            and _MahCuTpuPool is not None
+            and isinstance(pool, _MahCuTpuPool)
+        ):
+            has_mu_args = (u4_seat_prof_c is not None) and (mu_u4_table is not None)
+            if has_mu_args and (not self.has_multi_utility):
+                self._enable_multi_utility()
+            prof_arg = (
+                None
+                if not has_mu_args
+                else (
+                    u4_seat_prof_c
+                    if (
+                        u4_seat_prof_c is not None
+                        and u4_seat_prof_c.dtype == np.int32
+                        and u4_seat_prof_c.flags.c_contiguous
+                    )
+                    else np.ascontiguousarray(u4_seat_prof_c, dtype=np.int32)
+                )
+            )
+            mu_arg = (
+                None
+                if not has_mu_args
+                else (
+                    mu_u4_table
+                    if (
+                        mu_u4_table is not None
+                        and mu_u4_table.dtype == np.float32
+                        and mu_u4_table.flags.c_contiguous
+                    )
+                    else np.ascontiguousarray(mu_u4_table, dtype=np.float32)
+                )
+            )
+            n_sel = int(
+                bridge.capture_uniform_direct(
+                    pool,
+                    cohort,
+                    self.c_tv,
+                    self.p_calib,
+                    self.crn_group,
+                    self.L,
+                    seed_u64,
+                    hero_arg,
+                    ch_arg,
+                    None,
+                    self._free_stack,
+                    self._free_top,
+                    self._cpp_tv_gid,
+                    self._cpp_tv_slots,
+                    uniform_train=self.uniform_train,
+                    u4_seat_prof=prof_arg,
+                    mu_u4_table=mu_arg,
+                    pop_from_back=True,
+                )
+            )
+            if n_sel < 0:
+                self._grow_pool(max(self.Bc, self.Bc - self._free_top))
+                n_sel = int(
+                    bridge.capture_uniform_direct(
+                        pool,
+                        cohort,
+                        self.c_tv,
+                        self.p_calib,
+                        self.crn_group,
+                        self.L,
+                        seed_u64,
+                        hero_arg,
+                        ch_arg,
+                        None,
+                        self._free_stack,
+                        self._free_top,
+                        self._cpp_tv_gid,
+                        self._cpp_tv_slots,
+                        uniform_train=self.uniform_train,
+                        u4_seat_prof=prof_arg,
+                        mu_u4_table=mu_arg,
+                        pop_from_back=True,
+                    )
+                )
+                assert n_sel >= 0, (
+                    f"capture_uniform_direct retry exhausted free slots "
+                    f"(free_top={self._free_top}, Bc={self.Bc})"
+                )
+            if n_sel <= 0:
+                return 0
+            self._free_top -= n_sel
+            base = cohort * self.Bc
+            pend = self._pend_by_lane
+            for g_i, sl_i in zip(
+                self._cpp_tv_gid[:n_sel].tolist(), self._cpp_tv_slots[:n_sel].tolist()
+            ):
+                pend[base + g_i].append(sl_i)
+            return n_sel
+
+        self._ensure_cpp_tv_scratch()
+        assert (
+            self._cpp_tv_tok is not None
+            and self._cpp_tv_priv is not None
+            and self._cpp_tv_ev is not None
+            and self._cpp_tv_el is not None
+            and self._cpp_tv_desc is not None
+            and self._cpp_tv_seat is not None
+        )
         n_sel = int(
             pool.select_tv_uniform_into(
                 cohort,
@@ -964,6 +1452,39 @@ class TerminalVerifiedRing:
         n_all = int(pool_slots.size)
         if n_all == 0:
             return cur_ptr, cur_fill, 0
+        bridge = self._cpp_bridge
+        is_v_ring = dst_tok is self.v_tok_pub
+        is_u_ring = dst_tok is self.u_tok_pub
+        if (
+            bridge is not None
+            and bridge.is_pool_bound
+            and bridge.is_rings_bound
+            and (is_v_ring or is_u_ring)
+        ):
+            src_i32 = (
+                pool_slots
+                if (pool_slots.dtype == np.int32 and pool_slots.flags.c_contiguous)
+                else np.ascontiguousarray(pool_slots, dtype=np.int32)
+            )
+            rk4_arg = (
+                ranks_per_entry
+                if (
+                    ranks_per_entry.dtype in (np.int8, np.int32)
+                    and ranks_per_entry.flags.c_contiguous
+                )
+                else np.ascontiguousarray(ranks_per_entry, dtype=np.int8)
+            )
+            bridge.commit_slots_direct(
+                src_i32,
+                None,
+                n_all,
+                is_u_ring,
+                rk4_arg,
+                dst_start_ptr=cur_ptr,
+            )
+            new_ptr = (cur_ptr + n_all) % ring_cap
+            new_fill = min(cur_fill + n_all, ring_cap)
+            return new_ptr, new_fill, n_all
         if n_all > ring_cap:
             eff_slots = pool_slots[n_all - ring_cap :]
             eff_ranks = ranks_per_entry[n_all - ring_cap :]
@@ -1047,7 +1568,7 @@ class TerminalVerifiedRing:
         if done_local.size == 0:
             return 0
         base = cohort * self.Bc
-        ranks_done = np.clip(term_rank4[done_local].astype(np.int32, copy=False), 0, 3)
+        ranks_done = np.clip(term_rank4[done_local], 0, 3).astype(np.int8, copy=False)
 
         ho_slots: list[int] = []
         ho_rank_idx: list[int] = []
@@ -1065,7 +1586,9 @@ class TerminalVerifiedRing:
             else:
                 tr_slots.extend(lane_slots)
                 tr_rank_idx.extend([pos] * len(lane_slots))
-            self._free_slots.extend(lane_slots)
+            n_l = len(lane_slots)
+            self._free_stack[self._free_top : self._free_top + n_l] = lane_slots
+            self._free_top += n_l
             lane_slots.clear()
 
         committed = 0
@@ -1457,8 +1980,7 @@ class TerminalVerifiedRing:
             items = items + (ch_cf_arr[idx].view(_BF16_NP_DTYPE),)
         if self.has_multi_utility and u4_act_arr is not None:
             items = items + (u4_act_arr[idx],)
-        d = jax.device_put(items, device)
-        return tuple(d)
+        return fast_put_tuple(items, device)
 
     def sync_verified_to_device(self, device: jax.Device) -> tuple[jax.Array, ...]:
         """Keep fixed-shape `[cap, ...]` verified training ring (`v_*` ONLY) resident in TPU HBM.
@@ -1470,12 +1992,7 @@ class TerminalVerifiedRing:
         is_cpu = device.platform == "cpu"
 
         def _put_safe(vals: tuple[Any, ...]) -> tuple[jax.Array, ...]:
-            if is_cpu:
-                return jax.device_put(
-                    tuple(np.array(x, copy=True) if isinstance(x, np.ndarray) else x for x in vals),
-                    device,
-                )
-            return jax.device_put(vals, device)
+            return fast_put_tuple(vals, device, is_cpu=is_cpu)
 
         if (
             self._dev_cache is None

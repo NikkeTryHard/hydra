@@ -360,9 +360,12 @@ def test_a_k_pipe_4_vs_16_bit_exact_parity() -> None:
         v_exact_err = float(np.max(np.abs(np.concatenate(v2_parts, axis=0) - v4[:512])))
         assert v_exact_err == 0.0, f"Exact split-and-concat v_state diff={v_exact_err}"
 
-        # 2. Instrument _h2d_exec.submit to prove post-rollout pipe enqueue ordering!
+        # 2. Instrument _h2d_exec & _raw_h2d_exec.submit to prove rollout/pipe decoupling!
         h2d_events: list[tuple[str, int]] = []
+        raw_pipe_events: list[tuple[str, int]] = []
         assert orig_h2d_exec is not None
+        orig_raw_exec_a = tr_pipe._raw_h2d_exec
+        assert orig_raw_exec_a is not None
 
         class _RecordingExec:
             def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -378,7 +381,18 @@ def test_a_k_pipe_4_vs_16_bit_exact_parity() -> None:
             def shutdown(self, wait: bool = True) -> None:
                 orig_h2d_exec.shutdown(wait=wait)
 
+        class _RecordingRawExec:
+            def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+                nm = getattr(fn, "__name__", "")
+                if nm == "_run_pipe_task":
+                    raw_pipe_events.append((f"pipe_{args[0]}", len(h2d_events)))
+                return orig_raw_exec_a.submit(fn, *args, **kwargs)
+
+            def shutdown(self, wait: bool = True) -> None:
+                orig_raw_exec_a.shutdown(wait=wait)
+
         tr_pipe._h2d_exec = _RecordingExec()  # type: ignore[assignment]
+        tr_pipe._raw_h2d_exec = _RecordingRawExec()  # type: ignore[assignment]
 
         # 3. Full end-to-end run_generation parity: K_pipe=4 pipelined vs non-pipelined ref on same
         #    compiled trainer (resets mutable league/step counters so both runs see identical seeds!).
@@ -390,6 +404,7 @@ def test_a_k_pipe_4_vs_16_bit_exact_parity() -> None:
         assert tr_pipe._last_gen_pipelined_groups == (C * T) // 4
 
         tr_pipe._h2d_exec = orig_h2d_exec
+        tr_pipe._raw_h2d_exec = orig_raw_exec_a
         tr_pipe._enable_pipelined_sweep = False
         tr_pipe._seat_hero_mask = None
         tr_pipe._seat_opp_slot = None
@@ -406,17 +421,11 @@ def test_a_k_pipe_4_vs_16_bit_exact_parity() -> None:
         assert not tr_pipe._last_gen_used_pipelined_sweep
         tr_pipe._enable_pipelined_sweep = True
 
-        n_mid_pipe = 0
-        for idx_ev, (kind_ev, _) in enumerate(h2d_events):
-            if kind_ev.startswith("pipe_"):
-                prev_kinds = [h2d_events[j][0] for j in range(idx_ev)]
-                if prev_kinds.count("rollout") < C * T:
-                    assert h2d_events[idx_ev - 1][0] == "rollout", (
-                        f"Head-of-line pipe stall detected at event {idx_ev}: "
-                        f"prev={h2d_events[idx_ev - 1]}, cur={h2d_events[idx_ev]}"
-                    )
-                    n_mid_pipe += 1
-        assert n_mid_pipe > 0, "Expected mid-rollout pipelined tasks after rollout ticks"
+        assert not any(k.startswith("pipe_") for k, _ in h2d_events), (
+            f"Expected 0 pipe tasks on _h2d_exec (decoupled onto _raw_h2d_exec), got {h2d_events}"
+        )
+        n_mid_pipe = sum(1 for _, n_ro_so_far in raw_pipe_events if n_ro_so_far < C * T)
+        assert n_mid_pipe > 0, "Expected mid-rollout pipelined tasks on _raw_h2d_exec"
 
         for tk in (
             "roll_host_d2h_ms",
@@ -469,6 +478,7 @@ def test_a_k_pipe_4_vs_16_bit_exact_parity() -> None:
         )
     finally:
         tr_pipe._h2d_exec = orig_h2d_exec
+        tr_pipe._raw_h2d_exec = orig_raw_exec_a
         tr_pipe.close()
 
 
@@ -872,10 +882,13 @@ def test_e_double_buffer_staging_slot_isolation() -> None:
     class _DelayedRawH2dExec:
         def submit(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
             nonlocal raw_h2d_calls
-            raw_h2d_calls += 1
+            nm = getattr(fn, "__name__", "")
+            if nm.startswith("_h2d_raw_slot"):
+                raw_h2d_calls += 1
 
             def _slow() -> Any:
-                time.sleep(0.002)
+                if nm.startswith("_h2d_raw_slot"):
+                    time.sleep(0.002)
                 return fn(*args, **kwargs)
 
             return orig_raw_exec.submit(_slow)

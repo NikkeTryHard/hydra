@@ -81,6 +81,7 @@ using hydra3::tpu_host::inject_worlds_priv_extra_and_dealin;
 using hydra3::tpu_host::inject_worlds_priv_extra_and_dealin_batch;
 using hydra3::tpu_host::InjectWorldsBatchResult;
 using hydra3::tpu_host::kDefaultPayoffPl120;
+using hydra3::tpu_host::kStepStatsExtCount;
 using hydra3::tpu_host::LiveWallLe3BatchResult;
 using hydra3::tpu_host::MahCuTpuPool;
 using hydra3::tpu_host::RawKFlatBuffer;
@@ -101,9 +102,14 @@ using hydra3::tpu_host::StepAndPackResult;
 using hydra3::tpu_host::StepEncodeOpts;
 using hydra3::tpu_host::StepPackFlatResult;
 using hydra3::tpu_host::StepPackFlatSplitResult;
+using hydra3::tpu_host::StepStatsOut;
 using hydra3::tpu_host::TrueRonSettlementBatchResult;
 using hydra3::tpu_host::TvCaptureOutBufs;
 using hydra3::tpu_host::TvCaptureParams;
+using hydra3::tpu_host::TvDirectCaptureArgs;
+using hydra3::tpu_host::TvHostRingBridge;
+using hydra3::tpu_host::TvPendingPoolPointers;
+using hydra3::tpu_host::TvVerifiedRingPointers;
 using hydra3::tpu_host::WorldPhysicsBatchResult;
 using hydra3::tpu_host::WorldsPrivAndDealInResult;
 
@@ -494,6 +500,7 @@ nb::dict get_cohort_views(MahCuTpuPool& pool, int cohort) {
     d["tv_weight_f32"] = view_nd(bf.tv_weight_f32, {B});
     d["raw1_u32"] = view_nd(bf.raw1_u32, {bf.raw1_layout.total_words});
     d["step_stats_u32"] = view_nd(bf.step_stats_u32, {10U});
+    d["step_stats_ext_u32"] = view_nd(bf.step_stats_ext_u32, {kStepStatsExtCount});
     if (bf.aivat_step_delta.ptr != nullptr) {
         const std::size_t C20 = static_cast<std::size_t>(mahcu::kAivatChannels);
         d["aivat_step_delta"] = view_nd(bf.aivat_step_delta, {B, 4U, C20});
@@ -671,6 +678,639 @@ inline const std::uint8_t* parse_opt_seat_is_minor(
     }
     throw std::invalid_argument("seat_is_minor must have shape (B,) or (B, 4)");
 }
+
+inline const std::uint8_t* parse_opt_replacement_seat_is_minor(
+    const nb::object& obj,
+    int expected_batch,
+    bool has_base_mask,
+    bool per_seat_mask,
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    if (!has_base_mask) {
+        throw std::invalid_argument("replacement_seat_is_minor requires seat_is_minor");
+    }
+    hold = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+    const auto dt = hold.dtype();
+    if (dt.bits != 8U ||
+        (dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool) &&
+         dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) &&
+         dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int))) {
+        throw std::invalid_argument(
+            "replacement_seat_is_minor must be 1-byte contiguous bool/uint8/int8 array"
+        );
+    }
+    if (per_seat_mask) {
+        if (hold.ndim() == 2U && static_cast<int>(hold.shape(0)) == expected_batch &&
+            hold.shape(1) == 4U) {
+            return static_cast<const std::uint8_t*>(hold.data());
+        }
+        throw std::invalid_argument(
+            "replacement_seat_is_minor must have shape (B, 4) when seat_is_minor is (B, 4)"
+        );
+    }
+    if (hold.ndim() == 1U && static_cast<int>(hold.shape(0)) == expected_batch) {
+        return static_cast<const std::uint8_t*>(hold.data());
+    }
+    throw std::invalid_argument(
+        "replacement_seat_is_minor must have shape (B,) when seat_is_minor is (B,)"
+    );
+}
+
+inline const std::uint8_t* parse_opt_hero_seat_mask(
+    const nb::object& obj,
+    int expected_batch,
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+    const auto dt = hold.dtype();
+    if (dt.bits != 8U ||
+        (dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool) &&
+         dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) &&
+         dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int))) {
+        throw std::invalid_argument(
+            "hero_seat_mask must be 1-byte contiguous bool/uint8/int8 array"
+        );
+    }
+    if (hold.ndim() != 2U || static_cast<int>(hold.shape(0)) != expected_batch ||
+        hold.shape(1) != 4U) {
+        throw std::invalid_argument("hero_seat_mask must have shape (B, 4)");
+    }
+    return static_cast<const std::uint8_t*>(hold.data());
+}
+
+inline std::uint32_t* parse_opt_out_step_stats_u32(
+    const nb::object& obj,
+    nb::ndarray<std::uint32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold = nb::cast<nb::ndarray<std::uint32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(obj);
+    if (hold.shape(0) < kStepStatsExtCount) {
+        throw std::invalid_argument("out_step_stats_u32 length must be >= 26");
+    }
+    return hold.data();
+}
+
+inline void write_opt_ev_trunc_cnt(const nb::object& obj, std::uint32_t ev_trunc) {
+    if (obj.is_none()) {
+        return;
+    }
+    auto arr = nb::cast<nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu>>(obj);
+    if (arr.shape(0) < 1U) {
+        throw std::invalid_argument("out_ev_trunc_cnt length must be >= 1");
+    }
+    const auto dt = arr.dtype();
+    if (dt.bits == 32U && dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt)) {
+        static_cast<std::uint32_t*>(arr.data())[0] = ev_trunc;
+    } else if (
+        dt.bits == 32U && dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int)
+    ) {
+        static_cast<std::int32_t*>(arr.data())[0] = static_cast<std::int32_t>(ev_trunc);
+    } else if (
+        dt.bits == 64U && dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int)
+    ) {
+        static_cast<std::int64_t*>(arr.data())[0] = static_cast<std::int64_t>(ev_trunc);
+    } else {
+        throw std::invalid_argument("out_ev_trunc_cnt must have uint32, int32, or int64 dtype");
+    }
+}
+
+// Python-lifetime-safe wrapper around TvHostRingBridge: keeps nb::object references to all
+// currently bound NumPy arrays (zero overhead on capture/commit; updated only on bind/rebind).
+struct PyTvHostRingBridge {
+    TvHostRingBridge bridge;
+    std::vector<nb::object> pool_refs;
+    std::vector<nb::object> ring_refs;
+
+    explicit PyTvHostRingBridge(const nb::object& default_u4_obj) {
+        if (!default_u4_obj.is_none()) {
+            set_default_u4(default_u4_obj);
+        }
+    }
+
+    void set_default_u4(const nb::object& u4_obj) {
+        auto arr =
+            nb::cast<nb::ndarray<const float, nb::shape<4>, nb::c_contig, nb::device::cpu>>(u4_obj);
+        bridge.set_default_u4(arr.data());
+    }
+
+    void bind_pending_pool(
+        const nb::object& tok_pub_obj,
+        const nb::object& priv_extra_obj,
+        const nb::object& events_obj,
+        const nb::object& event_lens_obj,
+        const nb::object& ch_desc_obj,
+        const nb::object& seat_obj,
+        const nb::object& weight_obj,
+        const nb::object& u4_obj,
+        const nb::object& tok_ext_obj,
+        const nb::object& ch_cand_feat_obj
+    ) {
+        auto tok_arr = nb::cast<
+            nb::ndarray<std::uint16_t, nb::shape<-1, 39, 128>, nb::c_contig, nb::device::cpu>>(
+            tok_pub_obj
+        );
+        auto priv_arr = nb::cast<
+            nb::ndarray<std::uint16_t, nb::shape<-1, 39, 16>, nb::c_contig, nb::device::cpu>>(
+            priv_extra_obj
+        );
+        auto ev_arr =
+            nb::cast<nb::ndarray<std::uint32_t, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu>>(
+                events_obj
+            );
+        auto el_arr =
+            nb::cast<nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+                event_lens_obj
+            );
+        auto desc_arr =
+            nb::cast<nb::ndarray<std::int8_t, nb::shape<-1, 16>, nb::c_contig, nb::device::cpu>>(
+                ch_desc_obj
+            );
+        auto seat_arr =
+            nb::cast<nb::ndarray<std::int8_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+                seat_obj
+            );
+
+        const int cap = static_cast<int>(tok_arr.shape(0));
+        const int max_ev = static_cast<int>(ev_arr.shape(1));
+        if (static_cast<int>(priv_arr.shape(0)) != cap ||
+            static_cast<int>(ev_arr.shape(0)) != cap || static_cast<int>(el_arr.shape(0)) != cap ||
+            static_cast<int>(desc_arr.shape(0)) != cap ||
+            static_cast<int>(seat_arr.shape(0)) != cap) {
+            throw std::invalid_argument(
+                "bind_pending_pool: all pending pool arrays must share the same leading capacity"
+            );
+        }
+
+        TvPendingPoolPointers ptrs{};
+        ptrs.cap = cap;
+        ptrs.max_events = max_ev;
+        ptrs.tok_pub = tok_arr.data();
+        ptrs.priv_extra = priv_arr.data();
+        ptrs.events = ev_arr.data();
+        ptrs.event_lens = el_arr.data();
+        ptrs.ch_desc = desc_arr.data();
+        ptrs.seat = seat_arr.data();
+
+        std::vector<nb::object> new_refs;
+        new_refs.reserve(10U);
+        new_refs.push_back(tok_pub_obj);
+        new_refs.push_back(priv_extra_obj);
+        new_refs.push_back(events_obj);
+        new_refs.push_back(event_lens_obj);
+        new_refs.push_back(ch_desc_obj);
+        new_refs.push_back(seat_obj);
+
+        if (!weight_obj.is_none()) {
+            auto w_arr = nb::cast<nb::ndarray<float, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+                weight_obj
+            );
+            if (static_cast<int>(w_arr.shape(0)) != cap) {
+                throw std::invalid_argument("bind_pending_pool: pool_weight length mismatch");
+            }
+            ptrs.weight = w_arr.data();
+            new_refs.push_back(weight_obj);
+        }
+        if (!u4_obj.is_none()) {
+            auto u4_arr =
+                nb::cast<nb::ndarray<float, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>>(
+                    u4_obj
+                );
+            if (static_cast<int>(u4_arr.shape(0)) != cap) {
+                throw std::invalid_argument("bind_pending_pool: pool_u4 length mismatch");
+            }
+            ptrs.u4 = u4_arr.data();
+            new_refs.push_back(u4_obj);
+        }
+        if (!tok_ext_obj.is_none()) {
+            auto ext_arr = nb::cast<
+                nb::ndarray<std::uint16_t, nb::shape<-1, 39, 16>, nb::c_contig, nb::device::cpu>>(
+                tok_ext_obj
+            );
+            if (static_cast<int>(ext_arr.shape(0)) != cap) {
+                throw std::invalid_argument("bind_pending_pool: pool_tok_ext length mismatch");
+            }
+            ptrs.tok_ext = ext_arr.data();
+            new_refs.push_back(tok_ext_obj);
+        }
+        if (!ch_cand_feat_obj.is_none()) {
+            auto cf_arr = nb::cast<
+                nb::ndarray<std::uint16_t, nb::shape<-1, 16>, nb::c_contig, nb::device::cpu>>(
+                ch_cand_feat_obj
+            );
+            if (static_cast<int>(cf_arr.shape(0)) != cap) {
+                throw std::invalid_argument("bind_pending_pool: pool_ch_cand_feat length mismatch");
+            }
+            ptrs.ch_cand_feat = cf_arr.data();
+            new_refs.push_back(ch_cand_feat_obj);
+        }
+
+        bridge.bind_pending_pool(ptrs);
+        pool_refs = std::move(new_refs);
+    }
+
+    static TvVerifiedRingPointers parse_verified_ring(
+        const char* tag,
+        const nb::object& tok_pub_obj,
+        const nb::object& priv_extra_obj,
+        const nb::object& events_obj,
+        const nb::object& event_lens_obj,
+        const nb::object& ch_desc_obj,
+        const nb::object& ret_obj,
+        const nb::object& rk4_obj,
+        const nb::object& seat_obj,
+        const nb::object& rank4_obj,
+        const nb::object& weight_obj,
+        const nb::object& u4_obj,
+        const nb::object& tok_ext_obj,
+        const nb::object& ch_cand_feat_obj,
+        std::vector<nb::object>& refs
+    ) {
+        auto tok_arr = nb::cast<
+            nb::ndarray<std::uint16_t, nb::shape<-1, 39, 128>, nb::c_contig, nb::device::cpu>>(
+            tok_pub_obj
+        );
+        auto priv_arr = nb::cast<
+            nb::ndarray<std::uint16_t, nb::shape<-1, 39, 16>, nb::c_contig, nb::device::cpu>>(
+            priv_extra_obj
+        );
+        auto ev_arr =
+            nb::cast<nb::ndarray<std::uint32_t, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu>>(
+                events_obj
+            );
+        auto el_arr =
+            nb::cast<nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+                event_lens_obj
+            );
+        auto desc_arr =
+            nb::cast<nb::ndarray<std::int8_t, nb::shape<-1, 16>, nb::c_contig, nb::device::cpu>>(
+                ch_desc_obj
+            );
+        const int cap = static_cast<int>(tok_arr.shape(0));
+        const int max_ev = static_cast<int>(ev_arr.shape(1));
+        if (static_cast<int>(priv_arr.shape(0)) != cap ||
+            static_cast<int>(ev_arr.shape(0)) != cap || static_cast<int>(el_arr.shape(0)) != cap ||
+            static_cast<int>(desc_arr.shape(0)) != cap) {
+            throw std::invalid_argument(
+                std::string("bind_verified_rings: ") + tag + " core ring capacity mismatch"
+            );
+        }
+
+        TvVerifiedRingPointers r{};
+        r.cap = cap;
+        r.max_events = max_ev;
+        r.tok_pub = tok_arr.data();
+        r.priv_extra = priv_arr.data();
+        r.events = ev_arr.data();
+        r.event_lens = el_arr.data();
+        r.ch_desc = desc_arr.data();
+        refs.push_back(tok_pub_obj);
+        refs.push_back(priv_extra_obj);
+        refs.push_back(events_obj);
+        refs.push_back(event_lens_obj);
+        refs.push_back(ch_desc_obj);
+
+        if (!ret_obj.is_none()) {
+            auto a =
+                nb::cast<nb::ndarray<float, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(ret_obj);
+            if (static_cast<int>(a.shape(0)) != cap) {
+                throw std::invalid_argument(
+                    std::string("bind_verified_rings: ") + tag + "_ret length mismatch"
+                );
+            }
+            r.ret = a.data();
+            refs.push_back(ret_obj);
+        }
+        if (!rk4_obj.is_none()) {
+            auto a =
+                nb::cast<nb::ndarray<float, nb::shape<-1, 4, 4>, nb::c_contig, nb::device::cpu>>(
+                    rk4_obj
+                );
+            if (static_cast<int>(a.shape(0)) != cap) {
+                throw std::invalid_argument(
+                    std::string("bind_verified_rings: ") + tag + "_rk4 length mismatch"
+                );
+            }
+            r.rk4 = a.data();
+            refs.push_back(rk4_obj);
+        }
+        if (!seat_obj.is_none()) {
+            auto a =
+                nb::cast<nb::ndarray<std::int8_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+                    seat_obj
+                );
+            if (static_cast<int>(a.shape(0)) != cap) {
+                throw std::invalid_argument(
+                    std::string("bind_verified_rings: ") + tag + "_seat length mismatch"
+                );
+            }
+            r.seat = a.data();
+            refs.push_back(seat_obj);
+        }
+        if (!rank4_obj.is_none()) {
+            auto a =
+                nb::cast<nb::ndarray<std::int8_t, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>>(
+                    rank4_obj
+                );
+            if (static_cast<int>(a.shape(0)) != cap) {
+                throw std::invalid_argument(
+                    std::string("bind_verified_rings: ") + tag + "_rank4 length mismatch"
+                );
+            }
+            r.rank4 = a.data();
+            refs.push_back(rank4_obj);
+        }
+        if (!weight_obj.is_none()) {
+            auto a = nb::cast<nb::ndarray<float, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+                weight_obj
+            );
+            if (static_cast<int>(a.shape(0)) != cap) {
+                throw std::invalid_argument(
+                    std::string("bind_verified_rings: ") + tag + "_weight length mismatch"
+                );
+            }
+            r.weight = a.data();
+            refs.push_back(weight_obj);
+        }
+        if (!u4_obj.is_none()) {
+            auto a = nb::cast<nb::ndarray<float, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>>(
+                u4_obj
+            );
+            if (static_cast<int>(a.shape(0)) != cap) {
+                throw std::invalid_argument(
+                    std::string("bind_verified_rings: ") + tag + "_u4 length mismatch"
+                );
+            }
+            r.u4 = a.data();
+            refs.push_back(u4_obj);
+        }
+        if (!tok_ext_obj.is_none()) {
+            auto a = nb::cast<
+                nb::ndarray<std::uint16_t, nb::shape<-1, 39, 16>, nb::c_contig, nb::device::cpu>>(
+                tok_ext_obj
+            );
+            if (static_cast<int>(a.shape(0)) != cap) {
+                throw std::invalid_argument(
+                    std::string("bind_verified_rings: ") + tag + "_tok_ext length mismatch"
+                );
+            }
+            r.tok_ext = a.data();
+            refs.push_back(tok_ext_obj);
+        }
+        if (!ch_cand_feat_obj.is_none()) {
+            auto a = nb::cast<
+                nb::ndarray<std::uint16_t, nb::shape<-1, 16>, nb::c_contig, nb::device::cpu>>(
+                ch_cand_feat_obj
+            );
+            if (static_cast<int>(a.shape(0)) != cap) {
+                throw std::invalid_argument(
+                    std::string("bind_verified_rings: ") + tag + "_ch_cand_feat length mismatch"
+                );
+            }
+            r.ch_cand_feat = a.data();
+            refs.push_back(ch_cand_feat_obj);
+        }
+        return r;
+    }
+
+    void bind_verified_rings(
+        const nb::object& v_tok_pub,
+        const nb::object& v_priv_extra,
+        const nb::object& v_events,
+        const nb::object& v_event_lens,
+        const nb::object& v_ch_desc,
+        const nb::object& u_tok_pub,
+        const nb::object& u_priv_extra,
+        const nb::object& u_events,
+        const nb::object& u_event_lens,
+        const nb::object& u_ch_desc,
+        const nb::object& v_ret,
+        const nb::object& v_rk4,
+        const nb::object& v_seat,
+        const nb::object& v_rank4,
+        const nb::object& v_weight,
+        const nb::object& v_u4,
+        const nb::object& v_tok_ext,
+        const nb::object& v_ch_cand_feat,
+        const nb::object& u_ret,
+        const nb::object& u_rk4,
+        const nb::object& u_seat,
+        const nb::object& u_rank4,
+        const nb::object& u_weight,
+        const nb::object& u_u4,
+        const nb::object& u_tok_ext,
+        const nb::object& u_ch_cand_feat,
+        const nb::object& default_u4_obj
+    ) {
+        std::vector<nb::object> new_refs;
+        new_refs.reserve(26U);
+        const TvVerifiedRingPointers v_ptrs = parse_verified_ring(
+            "v",
+            v_tok_pub,
+            v_priv_extra,
+            v_events,
+            v_event_lens,
+            v_ch_desc,
+            v_ret,
+            v_rk4,
+            v_seat,
+            v_rank4,
+            v_weight,
+            v_u4,
+            v_tok_ext,
+            v_ch_cand_feat,
+            new_refs
+        );
+        const TvVerifiedRingPointers u_ptrs = parse_verified_ring(
+            "u",
+            u_tok_pub,
+            u_priv_extra,
+            u_events,
+            u_event_lens,
+            u_ch_desc,
+            u_ret,
+            u_rk4,
+            u_seat,
+            u_rank4,
+            u_weight,
+            u_u4,
+            u_tok_ext,
+            u_ch_cand_feat,
+            new_refs
+        );
+        const float* u4_ptr = nullptr;
+        nb::ndarray<const float, nb::shape<4>, nb::c_contig, nb::device::cpu> u4_hold;
+        if (!default_u4_obj.is_none()) {
+            u4_hold =
+                nb::cast<nb::ndarray<const float, nb::shape<4>, nb::c_contig, nb::device::cpu>>(
+                    default_u4_obj
+                );
+            u4_ptr = u4_hold.data();
+        }
+        bridge.bind_verified_rings(v_ptrs, u_ptrs, u4_ptr);
+        ring_refs = std::move(new_refs);
+    }
+
+    int capture_uniform_direct(
+        const MahCuTpuPool& pool,
+        int cohort,
+        float c_tv,
+        float p_calib,
+        int crn_group,
+        int total_lanes,
+        std::uint64_t step_seed,
+        const nb::object& hero_mask_obj,
+        nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> ch_local,
+        const nb::object& u4_act_obj,
+        nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> free_slots,
+        int n_free_avail,
+        nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> out_gids,
+        nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> out_used_slots,
+        bool uniform_train,
+        const nb::object& u4_seat_prof_obj,
+        const nb::object& mu_u4_table_obj,
+        bool pop_from_back
+    ) const {
+        const int batch = pool.batch_per_cohort();
+        if (static_cast<int>(ch_local.shape(0)) != batch) {
+            throw std::invalid_argument("capture_uniform_direct: ch_local length != batch");
+        }
+        const int eff_free =
+            (n_free_avail < 0) ? static_cast<int>(free_slots.shape(0)) : n_free_avail;
+        if (eff_free > static_cast<int>(free_slots.shape(0))) {
+            throw std::invalid_argument(
+                "capture_uniform_direct: n_free_avail exceeds len(free_slots)"
+            );
+        }
+
+        TvDirectCaptureArgs args{};
+        args.cohort = cohort;
+        args.c_tv = c_tv;
+        args.p_calib = p_calib;
+        args.crn_group = crn_group;
+        args.total_lanes = total_lanes;
+        args.step_seed = step_seed;
+        args.ch_local = ch_local.data();
+        args.free_slots = free_slots.data();
+        args.n_free_avail = eff_free;
+        args.out_gids = out_gids.data();
+        args.out_used_slots = out_used_slots.data();
+        args.out_cap = static_cast<int>(std::min(out_gids.shape(0), out_used_slots.shape(0)));
+        args.uniform_train = uniform_train;
+        args.pop_from_back = pop_from_back;
+
+        nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> hm_hold;
+        if (!hero_mask_obj.is_none()) {
+            hm_hold =
+                nb::cast<nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu>>(hero_mask_obj);
+            args.hero_mask = require_u8_mask(hm_hold, batch, "hero_mask");
+        }
+        nb::ndarray<const float, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu> u4_hold;
+        if (!u4_act_obj.is_none()) {
+            u4_hold =
+                nb::cast<nb::ndarray<const float, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>>(
+                    u4_act_obj
+                );
+            if (static_cast<int>(u4_hold.shape(0)) != batch) {
+                throw std::invalid_argument(
+                    "capture_uniform_direct: u4_act shape must be (batch, 4)"
+                );
+            }
+            args.u4_act = u4_hold.data();
+        }
+        nb::ndarray<const std::int32_t, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu> prof_hold;
+        nb::ndarray<const float, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu> mu_hold;
+        if (!u4_seat_prof_obj.is_none() && !mu_u4_table_obj.is_none()) {
+            prof_hold = nb::cast<
+                nb::ndarray<const std::int32_t, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>>(
+                u4_seat_prof_obj
+            );
+            mu_hold =
+                nb::cast<nb::ndarray<const float, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>>(
+                    mu_u4_table_obj
+                );
+            if (static_cast<int>(prof_hold.shape(0)) != batch) {
+                throw std::invalid_argument(
+                    "capture_uniform_direct: u4_seat_prof shape must be (batch, 4)"
+                );
+            }
+            args.u4_seat_prof = prof_hold.data();
+            args.mu_u4_table = mu_hold.data();
+            args.mu_k = static_cast<int>(mu_hold.shape(0));
+        }
+
+        nb::gil_scoped_release release;
+        return bridge.capture_direct(pool, args);
+    }
+
+    int commit_slots_direct(
+        nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> src_slots,
+        const nb::object& dst_indices_obj,
+        int n_rows,
+        bool to_calib,
+        nb::ndarray<nb::ro, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu> rank4_per_row,
+        int dst_start_ptr
+    ) const {
+        if (n_rows < 0) {
+            throw std::invalid_argument("commit_slots_direct: n_rows must be non-negative");
+        }
+        if (n_rows == 0) {
+            return 0;
+        }
+        if (static_cast<int>(src_slots.shape(0)) < n_rows) {
+            throw std::invalid_argument("commit_slots_direct: len(src_slots) < n_rows");
+        }
+        if (static_cast<int>(rank4_per_row.shape(0)) < n_rows) {
+            throw std::invalid_argument("commit_slots_direct: rank4_per_row rows < n_rows");
+        }
+
+        const std::int32_t* dst_ptr = nullptr;
+        nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> dst_hold;
+        if (!dst_indices_obj.is_none()) {
+            dst_hold = nb::cast<
+                nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+                dst_indices_obj
+            );
+            if (static_cast<int>(dst_hold.shape(0)) < n_rows) {
+                throw std::invalid_argument("commit_slots_direct: len(dst_indices) < n_rows");
+            }
+            dst_ptr = dst_hold.data();
+        }
+
+        const std::int8_t* r4_ptr = nullptr;
+        std::vector<std::int8_t> r4_tmp;
+        const auto dt = rank4_per_row.dtype();
+        if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 8U) {
+            r4_ptr = static_cast<const std::int8_t*>(rank4_per_row.data());
+        } else if (
+            dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 32U
+        ) {
+            const auto* src32 = static_cast<const std::int32_t*>(rank4_per_row.data());
+            const std::size_t n4 = static_cast<std::size_t>(n_rows) * 4U;
+            r4_tmp.resize(n4);
+            for (std::size_t i = 0; i < n4; ++i) {
+                r4_tmp[i] = static_cast<std::int8_t>(std::clamp<std::int32_t>(src32[i], 0, 3));
+            }
+            r4_ptr = r4_tmp.data();
+        } else {
+            throw std::invalid_argument(
+                "commit_slots_direct: rank4_per_row must have int8 or int32 dtype"
+            );
+        }
+
+        const auto* src_ptr = src_slots.data();
+        nb::gil_scoped_release release;
+        return bridge
+            .commit_slots_direct(src_ptr, dst_ptr, n_rows, to_calib, r4_ptr, dst_start_ptr);
+    }
+};
 
 nb::ndarray<nb::numpy, std::int32_t> select_tv_capture_py(
     const MahCuTpuPool& pool,
@@ -2893,22 +3533,41 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                bool skip_compact,
                bool stop_at_kyoku,
                bool compute_aivat,
-               bool encode_belief) {
-                if (static_cast<int>(actions.shape(0)) != self.batch_per_cohort()) {
+               bool encode_belief,
+               bool ch_local_input,
+               const nb::object& hero_seat_mask_obj,
+               const nb::object& out_step_stats_u32_obj) {
+                const int batch = self.batch_per_cohort();
+                if (static_cast<int>(actions.shape(0)) != batch) {
                     throw std::invalid_argument("actions length must equal batch_per_cohort");
                 }
+                nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> hm_hold;
+                const auto* hm_ptr = parse_opt_hero_seat_mask(hero_seat_mask_obj, batch, hm_hold);
+                nb::ndarray<std::uint32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> st_hold;
+                auto* st_ptr = parse_opt_out_step_stats_u32(out_step_stats_u32_obj, st_hold);
+                StepStatsOut stats{};
                 const auto* ptr = actions.data();
-                nb::gil_scoped_release release;
-                return self.step_and_encode(
-                    cohort,
-                    ptr,
-                    encode_priv,
-                    auto_reset,
-                    skip_compact,
-                    stop_at_kyoku,
-                    compute_aivat,
-                    encode_belief
-                );
+                int actual_tc = 0;
+                {
+                    nb::gil_scoped_release release;
+                    actual_tc = self.step_and_encode(
+                        cohort,
+                        ptr,
+                        encode_priv,
+                        auto_reset,
+                        skip_compact,
+                        stop_at_kyoku,
+                        compute_aivat,
+                        encode_belief,
+                        ch_local_input,
+                        hm_ptr,
+                        st_ptr != nullptr ? &stats : nullptr
+                    );
+                }
+                if (st_ptr != nullptr) {
+                    stats.store_to_u32(st_ptr);
+                }
+                return actual_tc;
             },
             nb::arg("cohort"),
             nb::arg("actions"),
@@ -2917,7 +3576,10 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("skip_compact") = false,
             nb::arg("stop_at_kyoku") = false,
             nb::arg("compute_aivat") = true,
-            nb::arg("encode_belief") = true
+            nb::arg("encode_belief") = true,
+            nb::arg("ch_local_input") = false,
+            nb::arg("hero_seat_mask") = nb::none(),
+            nb::arg("out_step_stats_u32") = nb::none()
         )
         .def(
             "step_encode_and_pack_flat_u32",
@@ -2938,7 +3600,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int stage_k_slot,
                int stage_k_steps,
                bool skip_belief_targets,
-               const nb::object& comb_out_obj) {
+               const nb::object& comb_out_obj,
+               bool ch_local_input,
+               const nb::object& replacement_seat_is_minor_obj,
+               const nb::object& hero_seat_mask_obj,
+               const nb::object& out_step_stats_u32_obj,
+               const nb::object& out_ev_trunc_cnt_obj) {
                 const int batch = pool.batch_per_cohort();
                 if (static_cast<int>(actions.shape(0)) != batch) {
                     throw std::invalid_argument("actions length must equal batch_per_cohort");
@@ -2947,8 +3614,22 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 bool per_seat = false;
                 const auto* sm_ptr =
                     parse_opt_seat_is_minor(seat_is_minor_obj, batch, sm_hold, per_seat);
+                nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> rsm_hold;
+                const auto* rsm_ptr = parse_opt_replacement_seat_is_minor(
+                    replacement_seat_is_minor_obj,
+                    batch,
+                    sm_ptr != nullptr,
+                    per_seat,
+                    rsm_hold
+                );
+                nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> hm_hold;
+                const auto* hm_ptr = parse_opt_hero_seat_mask(hero_seat_mask_obj, batch, hm_hold);
                 nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> comb_hold;
                 auto* comb_ptr = parse_opt_comb_out(comb_out_obj, batch, comb_hold);
+                nb::ndarray<std::uint32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> st_hold;
+                auto* st_ptr = parse_opt_out_step_stats_u32(out_step_stats_u32_obj, st_hold);
+                const bool want_stats = (st_ptr != nullptr) || (!out_ev_trunc_cnt_obj.is_none());
+                StepStatsOut stats{};
                 const auto* act_ptr = actions.data();
                 const StepEncodeOpts opts{
                     encode_priv,
@@ -2956,7 +3637,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     skip_compact,
                     stop_at_kyoku,
                     compute_aivat,
-                    encode_belief
+                    encode_belief,
+                    ch_local_input
                 };
                 const RawKStageSpec stage{
                     stage_buf_slot,
@@ -2976,9 +3658,16 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         b_min,
                         opts,
                         stage,
-                        comb_ptr
+                        comb_ptr,
+                        rsm_ptr,
+                        hm_ptr,
+                        want_stats ? &stats : nullptr
                     );
                 }
+                if (st_ptr != nullptr) {
+                    stats.store_to_u32(st_ptr);
+                }
+                write_opt_ev_trunc_cnt(out_ev_trunc_cnt_obj, stats.ev_trunc_cnt);
                 auto& fb = *res.fb;
                 const std::size_t tw = fb.layout.total_words;
                 const std::size_t bm = static_cast<std::size_t>(b_maj);
@@ -3008,7 +3697,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("stage_k_slot") = 0,
             nb::arg("stage_k_steps") = 0,
             nb::arg("skip_belief_targets") = false,
-            nb::arg("comb_out") = nb::none()
+            nb::arg("comb_out") = nb::none(),
+            nb::arg("ch_local_input") = false,
+            nb::arg("replacement_seat_is_minor") = nb::none(),
+            nb::arg("hero_seat_mask") = nb::none(),
+            nb::arg("out_step_stats_u32") = nb::none(),
+            nb::arg("out_ev_trunc_cnt") = nb::none()
         )
         .def(
             "step_encode_and_pack_flat_split",
@@ -3029,7 +3723,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int stage_k_slot,
                int stage_k_steps,
                bool skip_belief_targets,
-               const nb::object& comb_out_obj) {
+               const nb::object& comb_out_obj,
+               bool ch_local_input,
+               const nb::object& replacement_seat_is_minor_obj,
+               const nb::object& hero_seat_mask_obj,
+               const nb::object& out_step_stats_u32_obj,
+               const nb::object& out_ev_trunc_cnt_obj) {
                 const int batch = pool.batch_per_cohort();
                 if (static_cast<int>(actions.shape(0)) != batch) {
                     throw std::invalid_argument("actions length must equal batch_per_cohort");
@@ -3038,8 +3737,22 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 bool per_seat = false;
                 const auto* sm_ptr =
                     parse_opt_seat_is_minor(seat_is_minor_obj, batch, sm_hold, per_seat);
+                nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> rsm_hold;
+                const auto* rsm_ptr = parse_opt_replacement_seat_is_minor(
+                    replacement_seat_is_minor_obj,
+                    batch,
+                    sm_ptr != nullptr,
+                    per_seat,
+                    rsm_hold
+                );
+                nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> hm_hold;
+                const auto* hm_ptr = parse_opt_hero_seat_mask(hero_seat_mask_obj, batch, hm_hold);
                 nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> comb_hold;
                 auto* comb_ptr = parse_opt_comb_out(comb_out_obj, batch, comb_hold);
+                nb::ndarray<std::uint32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> st_hold;
+                auto* st_ptr = parse_opt_out_step_stats_u32(out_step_stats_u32_obj, st_hold);
+                const bool want_stats = (st_ptr != nullptr) || (!out_ev_trunc_cnt_obj.is_none());
+                StepStatsOut stats{};
                 const auto* act_ptr = actions.data();
                 const StepEncodeOpts opts{
                     encode_priv,
@@ -3047,7 +3760,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     skip_compact,
                     stop_at_kyoku,
                     compute_aivat,
-                    encode_belief
+                    encode_belief,
+                    ch_local_input
                 };
                 const RawKStageSpec stage{
                     stage_buf_slot,
@@ -3067,9 +3781,16 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         b_min,
                         opts,
                         stage,
-                        comb_ptr
+                        comb_ptr,
+                        rsm_ptr,
+                        hm_ptr,
+                        want_stats ? &stats : nullptr
                     );
                 }
+                if (st_ptr != nullptr) {
+                    stats.store_to_u32(st_ptr);
+                }
+                write_opt_ev_trunc_cnt(out_ev_trunc_cnt_obj, stats.ev_trunc_cnt);
                 auto& fb = *res.view.fb;
                 const std::size_t bm = static_cast<std::size_t>(b_maj);
                 const std::size_t bn = static_cast<std::size_t>(b_min);
@@ -3107,7 +3828,12 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("stage_k_slot") = 0,
             nb::arg("stage_k_steps") = 0,
             nb::arg("skip_belief_targets") = false,
-            nb::arg("comb_out") = nb::none()
+            nb::arg("comb_out") = nb::none(),
+            nb::arg("ch_local_input") = false,
+            nb::arg("replacement_seat_is_minor") = nb::none(),
+            nb::arg("hero_seat_mask") = nb::none(),
+            nb::arg("out_step_stats_u32") = nb::none(),
+            nb::arg("out_ev_trunc_cnt") = nb::none()
         )
         .def(
             "encode_priv_only",
@@ -6103,6 +6829,152 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         "Evaluate exact non-furiten tenpai membership across Standard U Chiitoitsu U Kokushi "
         "using the 29.30 KiB 4+5 half-suit meet-in-the-middle witness."
     );
+
+    m.attr("STEP_STATS_EXT_COUNT") = nb::int_(kStepStatsExtCount);
+    {
+        nb::dict idx;
+        idx["call_opp"] = nb::int_(hydra3::tpu_host::kStepStatCallOpp);
+        idx["call_ch"] = nb::int_(hydra3::tpu_host::kStepStatCallCh);
+        idx["riichi_opp"] = nb::int_(hydra3::tpu_host::kStepStatRiichiOpp);
+        idx["riichi_ch"] = nb::int_(hydra3::tpu_host::kStepStatRiichiCh);
+        idx["win_legal"] = nb::int_(hydra3::tpu_host::kStepStatWinLegal);
+        idx["win_ch"] = nb::int_(hydra3::tpu_host::kStepStatWinCh);
+        idx["ron"] = nb::int_(hydra3::tpu_host::kStepStatRon);
+        idx["tsumo"] = nb::int_(hydra3::tpu_host::kStepStatTsumo);
+        idx["kyoku_done"] = nb::int_(hydra3::tpu_host::kStepStatKyokuDone);
+        idx["term_done"] = nb::int_(hydra3::tpu_host::kStepStatTermDone);
+        idx["ev_trunc_cnt"] = nb::int_(hydra3::tpu_host::kStepStatEvTrunc);
+        idx["hero_kyoku"] = nb::int_(hydra3::tpu_host::kStepStatHeroKyoku);
+        idx["hero_fuuro"] = nb::int_(hydra3::tpu_host::kStepStatHeroFuuro);
+        idx["hero_dama_wins"] = nb::int_(hydra3::tpu_host::kStepStatHeroDamaWins);
+        idx["hero_open_wins"] = nb::int_(hydra3::tpu_host::kStepStatHeroOpenWins);
+        idx["hero_riichi_decl"] = nb::int_(hydra3::tpu_host::kStepStatHeroRiichiDecl);
+        idx["hero_wins"] = nb::int_(hydra3::tpu_host::kStepStatHeroWins);
+        idx["hero_ron"] = nb::int_(hydra3::tpu_host::kStepStatHeroRon);
+        idx["hero_tsumo"] = nb::int_(hydra3::tpu_host::kStepStatHeroTsumo);
+        idx["hero_call_ch"] = nb::int_(hydra3::tpu_host::kStepStatHeroCallCh);
+        idx["hero_dealin_x4"] = nb::int_(hydra3::tpu_host::kStepStatHeroDealinX4);
+        idx["hero_term_seats"] = nb::int_(hydra3::tpu_host::kStepStatHeroTermSeats);
+        idx["hero_s1"] = nb::int_(hydra3::tpu_host::kStepStatHeroS1);
+        idx["hero_s2"] = nb::int_(hydra3::tpu_host::kStepStatHeroS2);
+        idx["hero_s3"] = nb::int_(hydra3::tpu_host::kStepStatHeroS3);
+        idx["hero_s4"] = nb::int_(hydra3::tpu_host::kStepStatHeroS4);
+        m.attr("STEP_STATS_EXT_IDX") = std::move(idx);
+    }
+
+    nb::class_<PyTvHostRingBridge>(m, "TvHostRingBridge")
+        .def(nb::init<const nb::object&>(), nb::arg("u4") = nb::none())
+        .def("set_default_u4", &PyTvHostRingBridge::set_default_u4, nb::arg("u4"))
+        .def(
+            "bind_pending_pool",
+            &PyTvHostRingBridge::bind_pending_pool,
+            nb::arg("pool_tok_pub"),
+            nb::arg("pool_priv_extra"),
+            nb::arg("pool_events"),
+            nb::arg("pool_event_lens"),
+            nb::arg("pool_ch_desc"),
+            nb::arg("pool_seat"),
+            nb::arg("pool_weight") = nb::none(),
+            nb::arg("pool_u4") = nb::none(),
+            nb::arg("pool_tok_ext") = nb::none(),
+            nb::arg("pool_ch_cand_feat") = nb::none()
+        )
+        .def(
+            "bind_verified_rings",
+            &PyTvHostRingBridge::bind_verified_rings,
+            nb::arg("v_tok_pub"),
+            nb::arg("v_priv_extra"),
+            nb::arg("v_events"),
+            nb::arg("v_event_lens"),
+            nb::arg("v_ch_desc"),
+            nb::arg("u_tok_pub"),
+            nb::arg("u_priv_extra"),
+            nb::arg("u_events"),
+            nb::arg("u_event_lens"),
+            nb::arg("u_ch_desc"),
+            nb::arg("v_ret") = nb::none(),
+            nb::arg("v_rk4") = nb::none(),
+            nb::arg("v_seat") = nb::none(),
+            nb::arg("v_rank4") = nb::none(),
+            nb::arg("v_weight") = nb::none(),
+            nb::arg("v_u4") = nb::none(),
+            nb::arg("v_tok_ext") = nb::none(),
+            nb::arg("v_ch_cand_feat") = nb::none(),
+            nb::arg("u_ret") = nb::none(),
+            nb::arg("u_rk4") = nb::none(),
+            nb::arg("u_seat") = nb::none(),
+            nb::arg("u_rank4") = nb::none(),
+            nb::arg("u_weight") = nb::none(),
+            nb::arg("u_u4") = nb::none(),
+            nb::arg("u_tok_ext") = nb::none(),
+            nb::arg("u_ch_cand_feat") = nb::none(),
+            nb::arg("default_u4") = nb::none()
+        )
+        .def(
+            "capture_uniform_direct",
+            &PyTvHostRingBridge::capture_uniform_direct,
+            nb::arg("pool"),
+            nb::arg("cohort"),
+            nb::arg("c_tv"),
+            nb::arg("p_calib"),
+            nb::arg("crn_group"),
+            nb::arg("total_lanes"),
+            nb::arg("step_seed"),
+            nb::arg("hero_mask").none(),
+            nb::arg("ch_local"),
+            nb::arg("u4_act").none(),
+            nb::arg("free_slots"),
+            nb::arg("n_free_avail"),
+            nb::arg("out_gids"),
+            nb::arg("out_used_slots"),
+            nb::arg("uniform_train") = true,
+            nb::arg("u4_seat_prof") = nb::none(),
+            nb::arg("mu_u4_table") = nb::none(),
+            nb::arg("pop_from_back") = false
+        )
+        .def(
+            "commit_slots_direct",
+            &PyTvHostRingBridge::commit_slots_direct,
+            nb::arg("src_slots"),
+            nb::arg("dst_indices").none(),
+            nb::arg("n_rows"),
+            nb::arg("to_calib"),
+            nb::arg("rank4_per_row"),
+            nb::arg("dst_start_ptr") = -1
+        )
+        .def_prop_ro(
+            "pool_cap",
+            [](const PyTvHostRingBridge& s) {
+                return s.bridge.pool_cap();
+            }
+        )
+        .def_prop_ro(
+            "v_cap",
+            [](const PyTvHostRingBridge& s) {
+                return s.bridge.v_cap();
+            }
+        )
+        .def_prop_ro(
+            "u_cap",
+            [](const PyTvHostRingBridge& s) {
+                return s.bridge.u_cap();
+            }
+        )
+        .def_prop_ro(
+            "max_events",
+            [](const PyTvHostRingBridge& s) {
+                return s.bridge.max_events();
+            }
+        )
+        .def_prop_ro(
+            "is_pool_bound",
+            [](const PyTvHostRingBridge& s) {
+                return s.bridge.is_pool_bound();
+            }
+        )
+        .def_prop_ro("is_rings_bound", [](const PyTvHostRingBridge& s) {
+            return s.bridge.is_rings_bound();
+        });
 
     Py_AtExit(&shutdown_joint_dfa_work_pools_atexit);
 }
