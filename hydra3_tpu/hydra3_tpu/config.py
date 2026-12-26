@@ -835,6 +835,20 @@ def infer_model_cfg_from_ckpt(
             )
             if not un_b and base.untie_loop_norms:
                 overrides["untie_loop_norms"] = False
+        if "logit_softcap" in metadata:
+            raw_sc = str(metadata.get("logit_softcap", "")).strip()
+            if raw_sc:
+                try:
+                    sc_f = float(raw_sc)
+                except ValueError:
+                    sc_f = None
+                if (
+                    sc_f is not None
+                    and math.isfinite(sc_f)
+                    and sc_f >= 0.0
+                    and abs(float(base.logit_softcap) - sc_f) > 1.0e-9
+                ):
+                    overrides["logit_softcap"] = sc_f
     return replace(base, **overrides) if overrides else base
 
 

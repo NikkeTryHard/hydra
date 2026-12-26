@@ -80,6 +80,39 @@ inline u16 bf16_eighth_clamped_bits(int v) noexcept {
     return kBf16EighthClampedLut[clamp_int(v, 0, 8)];
 }
 
+// Recover discards beyond kMaxRiverTiles (24) from action_history so river overflow never
+// drops unseen-tile subtractions or genbutsu/furiten bits. Zero overhead when dc <= 24.
+template <typename Fn>
+inline void for_each_river_overflow_discard(const State& s, int p, Fn&& fn) noexcept {
+    const int dc = static_cast<int>(s.players.discard_counts[p]);
+    if (dc <= kMaxRiverTiles) {
+        return;
+    }
+    const int rstep = std::min<int>(s.round.round_step, kActionHistoryLength);
+    int seen_disc = 0;
+    for (int hi = 0; hi < rstep; ++hi) {
+        const int ep = static_cast<int>(s.round.action_history[0][hi]);
+        const int ea = static_cast<int>(s.round.action_history[1][hi]) & 0x7F;
+        const int tg = static_cast<int>(s.round.action_history[2][hi]);
+        if (ep == p && tg >= 0 && ea >= 0 && ea < kTileTypesWithRed) {
+            if (seen_disc >= kMaxRiverTiles) {
+                bool claimed = false;
+                if (hi + 1 < rstep) {
+                    const int np = static_cast<int>(s.round.action_history[0][hi + 1]);
+                    const int na = static_cast<int>(s.round.action_history[1][hi + 1]) & 0x7F;
+                    if (np != p &&
+                        (na == kActionPon || na == kActionPonRed || na == kActionOpenKan ||
+                         is_chi_action(na))) {
+                        claimed = true;
+                    }
+                }
+                fn(ea, claimed);
+            }
+            ++seen_disc;
+        }
+    }
+}
+
 inline constexpr std::array<u8, kTileTypes> kGroupOf34 = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3,
@@ -2891,6 +2924,20 @@ inline void encode_priv_extra_v72(
                     }
                 }
             }
+            for_each_river_overflow_discard(state, p, [&](int t, bool claimed) {
+                if (claimed) {
+                    return;
+                }
+                if (t < kTileTypes) {
+                    ++pub_cnt[t];
+                } else if (t < kTileTypesWithRed) {
+                    const int r = t - kTileTypes;
+                    ++pub_cnt[4 + r * 9];
+                    if (use_red) {
+                        pub_red_mask |= static_cast<u8>(1U << static_cast<u32>(r));
+                    }
+                }
+            });
             const int mc = static_cast<int>(state.players.meld_counts[p]);
             if (mc > 0) {
                 const int mlim = (mc < kMaxMelds) ? mc : kMaxMelds;

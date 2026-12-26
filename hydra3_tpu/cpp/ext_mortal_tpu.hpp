@@ -2732,10 +2732,12 @@ inline void extract_mortal_state(
     );
     const bool quick_bypass = enable_quick_eval && !at_kan_select && can_disc && !can_rii &&
         !can_tsumo && !has_ankan && !has_kakan && !can_ryu && (std::popcount(disc_aka) == 1);
+    const bool robbing_kan =
+        (st.round.kan_declared || st.round.can_robbing_kan) && (st.round.target >= 0);
     e.flags3 = static_cast<u8>(
-        (st.round.can_robbing_kan ? kMf3RobbingKan : 0U) |
-        (is_first_unint ? kMf3FirstTurnTenhou : 0U) | (quick_bypass ? kMf3QuickBypass : 0U) |
-        (is_non_dec ? kMf3NonDecision : 0U) | (can_pass ? kMf3CanPass : 0U)
+        (robbing_kan ? kMf3RobbingKan : 0U) | (is_first_unint ? kMf3FirstTurnTenhou : 0U) |
+        (quick_bypass ? kMf3QuickBypass : 0U) | (is_non_dec ? kMf3NonDecision : 0U) |
+        (can_pass ? kMf3CanPass : 0U)
     );
     if (is_non_dec) {
         e.quick_mahcu_action =

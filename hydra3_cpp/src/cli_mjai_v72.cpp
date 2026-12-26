@@ -31,6 +31,7 @@
 #include "mahcu/cuda_batch.hpp"
 #include "mahcu/meld.hpp"
 #include "mahcu/tables_io.hpp"
+#include "v72_bc_state_bridge.hpp"
 
 #ifdef HYDRA3_HAS_BC_RUST
 #include "hydra3/hydra3_bc.h"
@@ -482,7 +483,8 @@ bool detect_safetensors_privq_fact_a(const std::string& path) noexcept {
 mahcu::State mahcu_state_from_mjai_public_v72(
     const H3MjaiPublicState& pub,
     const mahcu::Tables& tables,
-    const SlotPonHist* pon_hist_opt = nullptr
+    const SlotPonHist* pon_hist_opt = nullptr,
+    const mahcu::RuleConfig& rules = mahcu::RuleConfig::tenhou_houou()
 ) noexcept {
     mahcu::State st = hydra3::v71::mahcu_state_from_mjai_public(pub, tables);
 
@@ -594,6 +596,7 @@ mahcu::State mahcu_state_from_mjai_public_v72(
         st.round.action_history[1][i] = evs[ui].action;
         st.round.action_history[2][i] = evs[ui].tsumo;
     }
+    populate_offered_win_yaku_for_hero(tables, rules, st);
     return st;
 }
 
@@ -1316,7 +1319,8 @@ public:
                         const mahcu::State mst = mahcu_state_from_mjai_public_v72(
                             pub,
                             tables_.view,
-                            &slot_pon_hist_[slot]
+                            &slot_pon_hist_[slot],
+                            opt_.rules
                         );
                         const auto pcfg = make_ponder_cfg();
                         if (op == "ponder") {
@@ -1460,8 +1464,12 @@ private:
                 if (!have_pub) {
                     throw std::runtime_error("mjai-serve-v72: public_state unavailable");
                 }
-                const mahcu::State mst =
-                    mahcu_state_from_mjai_public_v72(pub, tables_.view, &slot_pon_hist_[st.slot]);
+                const mahcu::State mst = mahcu_state_from_mjai_public_v72(
+                    pub,
+                    tables_.view,
+                    &slot_pon_hist_[st.slot],
+                    opt_.rules
+                );
                 int best_mahcu_action = 0;
                 if (use_r0_fast_) {
                     best_mahcu_action = r0_.infer_action(mst, actor_, opt_.agari_certified);

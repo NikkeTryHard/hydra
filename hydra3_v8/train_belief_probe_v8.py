@@ -648,7 +648,15 @@ def _eval_batch(
 
 
 class _MultiPolicyStream:
-    def __init__(self, mext: Any, args: Any, seed: int, ctx: dict[str, Any], temp: float) -> None:
+    def __init__(
+        self,
+        mext: Any,
+        args: Any,
+        seed: int,
+        ctx: dict[str, Any],
+        temp: float,
+        burn_in_steps: int = 48,
+    ) -> None:
         bs, wv, sh = int(args.batch_size), int(args.wire_version), ctx["sh"]
         self.bc, self.wv, self.sh, self.temp = bs, wv, sh, float(temp)
         self.infs, self.cfgs = ctx["p_infs"], ctx["p_cfgs"]
@@ -665,17 +673,19 @@ class _MultiPolicyStream:
         pairs = {(self.cfgs[0], self.temp), *((c, 0.0) for c in self.cfgs[1:])}
         self._jits = {(c, t): _act_jit(c, od[bool(c.directed_graph_bias)], t) for c, t in pairs}
         self._buf = _BatchBuf(bs)
+        for _ in range(max(0, int(burn_in_steps))):
+            self._step_once(record=False)
 
-    def next_batch(self) -> dict[str, np.ndarray]:
+    def _step_once(self, record: bool) -> None:
         v73, mev = self.wv >= 7, 96 if self.wv >= 7 else 72
         hm = (("tok_pub", "tok_pub_pad128_u16"), ("events_u32", "events_u32"))
         hm += (("event_lens", "event_lens"), ("b1_cd1_u8", "b1_cd1_u8"))
         hm += (("b2_wait_u64", "b2_wait_u64"), ("b2_danger_u64", "b2_danger_u64"))
         pm = (("tok", "tok_pub_pad128_u16"), ("ev", "events_u32"), ("el", "event_lens"))
         pm += (("db", "desc_bk"), ("lc", "legal_counts"))
-        while (out := self._buf.pop()) is None:
-            v = self.pool.views(0)
-            pol = self.lane_pol[np.arange(self.bc), np.asarray(v["actor_seat"], np.int32)]
+        v = self.pool.views(0)
+        pol = self.lane_pol[np.arange(self.bc), np.asarray(v["actor_seat"], np.int32)]
+        if record:
             ok_h = (pol == 0) & (np.asarray(v["is_terminated"], np.uint8) == 0)
             hi = np.flatnonzero(ok_h & (np.asarray(v["legal_counts"], np.int32) >= 1))
             if hi.size > 0:
@@ -684,29 +694,35 @@ class _MultiPolicyStream:
                 if v73:
                     rec["tok_ext"] = np.asarray(v["tok_ext_u16"])[hi].copy()
                 self._buf.push(rec)
-            ch = np.zeros(self.bc, np.int32)
-            for pi, (inf, cfg) in enumerate(zip(self.infs, self.cfgs)):
-                idx = np.flatnonzero(pol == pi)
-                if idx.size == 0:
-                    continue
-                bp, ni = rt.pick_bucket(int(idx.size), self.buckets), int(idx.size)
-                inp = {
-                    "tok": np.zeros((bp, 39, 128), np.uint16),
-                    "ev": np.zeros((bp, mev), np.uint32),
-                }
-                inp["el"], inp["lc"] = np.zeros(bp, np.int32), np.ones(bp, np.int32)
-                inp["db"] = np.full((bp, 32, 16), -1, np.int8)
-                for k, sk in pm:
-                    inp[k][:ni] = np.asarray(v[sk])[idx]
-                if v73:
-                    inp["te"] = np.zeros((bp, 39, 16), np.uint16)
-                    inp["cf"] = np.zeros((bp, 32, 16), np.uint16)
-                    inp["te"][:ni] = np.asarray(v["tok_ext_u16"])[idx]
-                    inp["cf"][:ni] = np.asarray(v["cand_feat_u16"])[idx]
-                fn = self._jits[(cfg, self.temp if pi == 0 else 0.0)]
-                cd, self.rng = fn(inf, jax.device_put(inp, self.sh), self.rng)
-                ch[idx] = np.asarray(jax.device_get(cd), np.int32)[:ni]
-            self.pool.step_and_encode(0, ch, True, True, True, False, False)
+        aid_bk = np.asarray(v["cand_action_id_bk"], np.int32)
+        ch = np.zeros(self.bc, np.int32)
+        for pi, (inf, cfg) in enumerate(zip(self.infs, self.cfgs)):
+            idx = np.flatnonzero(pol == pi)
+            if idx.size == 0:
+                continue
+            bp, ni = rt.pick_bucket(int(idx.size), self.buckets), int(idx.size)
+            inp = {
+                "tok": np.zeros((bp, 39, 128), np.uint16),
+                "ev": np.zeros((bp, mev), np.uint32),
+            }
+            inp["el"], inp["lc"] = np.zeros(bp, np.int32), np.ones(bp, np.int32)
+            inp["db"] = np.full((bp, 32, 16), -1, np.int8)
+            for k, sk in pm:
+                inp[k][:ni] = np.asarray(v[sk])[idx]
+            if v73:
+                inp["te"] = np.zeros((bp, 39, 16), np.uint16)
+                inp["cf"] = np.zeros((bp, 32, 16), np.uint16)
+                inp["te"][:ni] = np.asarray(v["tok_ext_u16"])[idx]
+                inp["cf"][:ni] = np.asarray(v["cand_feat_u16"])[idx]
+            fn = self._jits[(cfg, self.temp if pi == 0 else 0.0)]
+            cd, self.rng = fn(inf, jax.device_put(inp, self.sh), self.rng)
+            c_idx = np.asarray(jax.device_get(cd), np.int32)[:ni]
+            ch[idx] = aid_bk[idx, c_idx]
+        self.pool.step_and_encode(0, ch, True, True, True, False, False)
+
+    def next_batch(self) -> dict[str, np.ndarray]:
+        while (out := self._buf.pop()) is None:
+            self._step_once(record=True)
         return out
 
 
@@ -894,8 +910,9 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
             out[nm] = (pt, qc, pd, b1_kl_loss(b1_l, bd["b1"], bd["hm"]))
         return out
 
+    burn_in = int(getattr(args, "burn_in_steps", 48))
     s_ctx = {"sh": sh, "p_infs": p_infs, "p_cfgs": p_cfgs, "ops_d": ops_d}
-    tr_s = _MultiPolicyStream(mext, args, args.train_seed, s_ctx, args.rollout_temp)
+    tr_s = _MultiPolicyStream(mext, args, args.train_seed, s_ctx, args.rollout_temp, burn_in)
     t0, last_m, n_steps = time.monotonic(), {}, int(args.train_steps)
     for i in range(1, n_steps + 1):
         lr_v = cosine_lr(
@@ -914,10 +931,16 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
                 flush=True,
             )
 
-    va_s = _MultiPolicyStream(mext, args, args.val_seed, s_ctx, 0.0)
+    va_s = _MultiPolicyStream(mext, args, args.val_seed, s_ctx, 0.0, burn_in)
     va_acc, arms_t = {k: BeliefProbeEvalAccum() for k in _ARMS}, (a1_p, st[0], st[2])
     for _ in range(int(args.val_batches)):
         _eval_batch(_eval, hp, arms_t, va_s.next_batch(), va_acc, sh)
+    val_report = {k: v.finalize() for k, v in va_acc.items()}
+    if int(args.val_batches) >= 8 and val_report["arm1_control"]["tenpai"]["riichi"]["count"] == 0:
+        raise RuntimeError(
+            "Validation produced 0 opponent-Riichi seats across "
+            f"{int(args.val_batches)} batches; check cand_action_id_bk mapping or burn-in."
+        )
     bce_p, nwm_p = save_probe_checkpoints(
         actor_raw,
         actor_cfg,
@@ -935,12 +958,13 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
         "val_seed": int(args.val_seed),
         "train_steps": n_steps,
         "batch_size": int(args.batch_size),
+        "burn_in_steps": burn_in,
         "refresh_b1": bool(args.refresh_b1),
         "trunk_sha256": trunk_sha,
         "belief_bce_ckpt": str(bce_p),
         "belief_nwm_ckpt": str(nwm_p),
         "train_final": last_m,
-        "val": {k: v.finalize() for k, v in va_acc.items()},
+        "val": val_report,
     }
     if str(args.ood_opp_type).strip() and str(args.ood_opp_ckpt).strip():
         ood_ctx = {"mext": mext, "cfg": actor_cfg, "actor_raw": actor_raw, "hp": hp, "arms": arms_t}
@@ -966,6 +990,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ap.add_argument(fl, type=int, default=df)
     for fl, df in (("--val-batches", 32), ("--log-every", 50), ("--warmup-steps", 50)):
         ap.add_argument(fl, type=int, default=df)
+    ap.add_argument("--burn-in-steps", type=int, default=48)
     for fl, df in (("--train-seed", 704101), ("--val-seed", 704201), ("--ood-seed", 704301)):
         ap.add_argument(fl, type=int, default=df)
     for fl, df in (("--ood-games", 512), ("--ood-max-batches", 32)):

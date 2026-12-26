@@ -12,7 +12,7 @@ import math
 import os
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -31,6 +31,142 @@ _DISC_KINDS: tuple[int, ...] = (rt.KIND_DISCARD, rt.KIND_TSUMOGIRI, rt.KIND_RIIC
 _POP8: np.ndarray = np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
 _HERO_BUCKETS: tuple[int, ...] = (128, 256, 512)
 _SEARCH_CHUNK: int = 128
+STRATUM_INSIDE_GATE: int = 0
+STRATUM_OUTSIDE_THREAT: int = 1
+STRATUM_OUTSIDE_CALM: int = 2
+_OPP_TYPE_TO_ID: dict[str, int] = {
+    "mortal0308": 0,
+    "epsilon760": 1,
+    "hydra711": 2,
+    "v71": 2,
+    "v72": 3,
+}
+_PDL_METRIC_NOTE: str = (
+    "Single-step paired decision utility delta (120x arena-utility scale) under a fixed rollout "
+    "policy; NOT equal to full-match PL120 per the Performance Difference Lemma "
+    "(legacy pl120_delta/pl120_se keys retained for schema compatibility)."
+)
+
+
+def make_quad_cluster_id(
+    opp_id: int | str,
+    lane_quad: int,
+    lane_dir: int = 0,
+    *,
+    indep_dir_seeds: bool = True,
+) -> int:
+    """Build shared-deal cluster ID `(opp_id, quad_id)` invariant to `lane_seat` rotation.
+
+    All 4 seat rotations (`lane_seat in 0..3`) of a duplicate-deal quad share the exact same
+    walls/deals (`ext_eval_quad_seed`), so they MUST share one cluster ID for valid clustered SE.
+    When `indep_dir_seeds=True`, `lane_dir=0` (1v3) and `lane_dir=1` (3v1) use independent deal
+    seeds (`quad_id = (lane_dir << 24) | lane_quad`); when `False`, both directions share the
+    same deal seed (`quad_id = lane_quad`).
+    """
+    oid = _OPP_TYPE_TO_ID[opp_id.lower()] if isinstance(opp_id, str) else int(opp_id)
+    lq, ld = int(lane_quad), int(lane_dir)
+    if oid < 0 or lq < 0 or ld < 0:
+        raise ValueError(f"Negative cluster components: opp_id={oid}, quad={lq}, dir={ld}")
+    if lq >= (1 << 24) or ld >= (1 << 7):
+        raise ValueError(f"Cluster component overflow: quad={lq}, dir={ld}")
+    quad_id = ((ld << 24) | lq) if indep_dir_seeds else lq
+    return (oid << 32) | quad_id
+
+
+def plan_stratified_reservoir_batch(
+    item_strata: Sequence[tuple[int, int]],
+    quotas: Sequence[int],
+    cur_lens: Sequence[int],
+    seen_counts: list[int],
+    rng: np.random.Generator,
+) -> list[tuple[int, int, int]]:
+    """Plan exact Algorithm R reservoir writes `(item_idx, stratum_id, slot_idx)` for one batch.
+
+    Tracks pending per-stratum fill lengths across items in the current batch so no stratum can
+    ever overfill past `quotas[s]`, and deduplicates intra-batch overwrites of the same slot so
+    every seen item has exact uniform inclusion probability `min(1, quotas[s] / seen_counts[s])`.
+    """
+    fill_lens = [int(x) for x in cur_lens]
+    writes: dict[tuple[int, int], int] = {}
+    for item_idx, sid in item_strata:
+        s = int(sid)
+        seen_counts[s] += 1
+        q_lim = int(quotas[s])
+        if q_lim <= 0:
+            continue
+        if fill_lens[s] < q_lim:
+            slot = fill_lens[s]
+            fill_lens[s] += 1
+            writes[(s, slot)] = int(item_idx)
+        else:
+            j = int(rng.integers(0, seen_counts[s]))
+            if j < q_lim:
+                writes[(s, j)] = int(item_idx)
+    return [(item_idx, s, slot) for (s, slot), item_idx in sorted(writes.items())]
+
+
+def compute_ht_stratum_weights(
+    stratum_id: np.ndarray,
+    stratum_seen_cnt: np.ndarray,
+    stratum_kept_cnt: np.ndarray,
+) -> np.ndarray:
+    """Compute per-root Horvitz-Thompson inclusion weights `w_g = seen[s_g] / max(kept[s_g], 1)`."""
+    sid = np.asarray(stratum_id, dtype=np.int64).reshape(-1)
+    seen = np.asarray(stratum_seen_cnt, dtype=np.float64).reshape(-1)
+    kept = np.asarray(stratum_kept_cnt, dtype=np.float64).reshape(-1)
+    if seen.shape != kept.shape or seen.size < 3:
+        raise ValueError(f"Expected matching >=3 stratum counts, got {seen.shape} vs {kept.shape}")
+    if sid.size and (int(np.min(sid)) < 0 or int(np.max(sid)) >= seen.size):
+        raise ValueError(f"stratum_id values out of range [0, {seen.size - 1}]")
+    per_stratum = seen / np.maximum(kept, 1.0)
+    return per_stratum[sid].astype(np.float64, copy=False)
+
+
+def resolve_eval_rollout_portfolio(cand_ckpt: str, eval_rollout_ckpts: str = "") -> tuple[str, ...]:
+    """Resolve arm-independent `H_real` rollout portfolio (defaults to shared `--cand-ckpt`)."""
+    parsed = tuple(x.strip() for x in str(eval_rollout_ckpts or "").split(",") if x.strip())
+    return parsed or (str(cand_ckpt),)
+
+
+def grade_paired_disagreements_symmetric(
+    act_a: np.ndarray,
+    act_b: np.ndarray,
+    w_true_valid: np.ndarray,
+    rollout_pair_fn: Callable[[np.ndarray, list[np.ndarray]], Sequence[np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Grade `(act_a, act_b)` disagreements symmetrically via canonical `[min(a, b), max(a, b)]`.
+
+    Guarantees exact anti-symmetry (`deltas(B, A) == -deltas(A, B)`) because `rollout_pair_fn`
+    always evaluates the identical canonical action ordering in identical root order.
+    """
+    a_arr = np.asarray(act_a, dtype=np.int32).reshape(-1)
+    b_arr = np.asarray(act_b, dtype=np.int32).reshape(-1)
+    wtv = np.asarray(w_true_valid).reshape(-1) > 0
+    if a_arr.shape != b_arr.shape or a_arr.shape != wtv.shape:
+        raise ValueError("act_a, act_b, and w_true_valid must share length")
+    dis_mask = (a_arr != b_arr) & wtv
+    dis_idx = np.flatnonzero(dis_mask)
+    deltas = np.zeros(int(a_arr.shape[0]), dtype=np.float64)
+    if dis_idx.size == 0:
+        return deltas, dis_mask
+    rca_canon: list[np.ndarray] = []
+    swapped: list[bool] = []
+    for gi in dis_idx.tolist():
+        ai, bi = int(a_arr[gi]), int(b_arr[gi])
+        if ai <= bi:
+            rca_canon.append(np.array([ai, bi], dtype=np.int32))
+            swapped.append(False)
+        else:
+            rca_canon.append(np.array([bi, ai], dtype=np.int32))
+            swapped.append(True)
+    q_list = rollout_pair_fn(dis_idx, rca_canon)
+    for j, gi in enumerate(dis_idx.tolist()):
+        q_j = np.asarray(q_list[j], dtype=np.float64)
+        ok = np.isfinite(q_j[0]) & np.isfinite(q_j[1])
+        if bool(np.any(ok)):
+            diff = float(np.mean(q_j[1, ok] - q_j[0, ok]))
+            deltas[gi] = -diff if swapped[j] else diff
+    return deltas, dis_mask
 
 
 def _ensure_tpu_vmem_96mib() -> str:
@@ -79,35 +215,86 @@ def match_clustered_delta_stats(
     mask: np.ndarray | None = None,
     *,
     disagree_mask: np.ndarray | None = None,
+    weights: np.ndarray | None = None,
 ) -> dict[str, float]:
-    """Match-clustered mean and Taylor-linearized clustered SE over `C` match clusters."""
+    """Match-clustered mean and Taylor-linearized clustered SE over `C` match clusters.
+
+    Accepts optional non-negative sampling weights `weights` (e.g., Horvitz-Thompson inverse
+    inclusion weights `seen[s] / max(kept[s], 1)`) via the Hájek ratio estimator and linearized
+    cluster residuals `e_c = sum_{i in c} w_i (d_i - delta_hat)`.
+    """
     d_all, c_all = np.asarray(deltas, np.float64).reshape(-1), np.asarray(cluster_ids).reshape(-1)
     if d_all.shape[0] != c_all.shape[0]:
         raise ValueError(f"deltas ({d_all.shape[0]}) and cluster_ids ({c_all.shape[0]}) mismatch")
     sel = np.ones(d_all.shape[0], bool) if mask is None else np.asarray(mask, bool).reshape(-1)
     if sel.shape[0] != d_all.shape[0]:
         raise ValueError("mask length must match deltas")
-    d, c = d_all[sel], c_all[sel]
+    if weights is None:
+        w_all = np.ones(d_all.shape[0], dtype=np.float64)
+    else:
+        w_all = np.asarray(weights, dtype=np.float64).reshape(-1)
+        if w_all.shape[0] != d_all.shape[0]:
+            raise ValueError(f"weights ({w_all.shape[0]}) and deltas ({d_all.shape[0]}) mismatch")
+        if bool(np.any(~np.isfinite(w_all))) or bool(np.any(w_all < 0.0)):
+            raise ValueError("weights must be finite and non-negative")
+        sel = sel & (w_all > 0.0)
+    d, c, w = d_all[sel], c_all[sel], w_all[sel]
     n = int(d.size)
-    ks = ("delta", "se", "pl120_delta", "pl120_se", "z_score")
-    ks2 = ("n_total", "n_disagree", "disagree_rate", "n_clusters")
-    if n == 0:
-        return dict.fromkeys(ks + ks2, 0.0)
-    delta = float(np.mean(d))
+    ks = (
+        "delta",
+        "se",
+        "paired_decision_utility_delta",
+        "paired_decision_utility_se",
+        "pl120_delta",
+        "pl120_se",
+        "z_score",
+        "n_total",
+        "n_disagree",
+        "disagree_rate",
+        "n_clusters",
+    )
+    w_sum = float(np.sum(w)) if n > 0 else 0.0
+    if n == 0 or w_sum <= 0.0:
+        return dict.fromkeys(ks, 0.0)
+    delta = float(np.sum(w * d)) / w_sum
     _, inv = np.unique(c, return_inverse=True)
     n_cl = int(np.max(inv)) + 1
-    resid = np.bincount(inv, weights=d, minlength=n_cl) - np.bincount(inv, minlength=n_cl) * delta
-    se = math.sqrt(max(0.0, (n_cl / max(n_cl - 1, 1)) * float(np.sum(resid * resid)))) / n
+    resid = np.bincount(inv, weights=w * d, minlength=n_cl) - (
+        np.bincount(inv, weights=w, minlength=n_cl) * delta
+    )
+    se = (
+        math.sqrt(max(0.0, (n_cl / max(n_cl - 1, 1)) * float(np.sum(resid * resid)))) / w_sum
+        if n_cl > 1
+        else 0.0
+    )
     dm = (d != 0.0) if disagree_mask is None else np.asarray(disagree_mask, bool).reshape(-1)[sel]
     n_dis = int(np.sum(dm))
-    v1 = (delta, se, 120.0 * delta, 120.0 * se, (delta / se) if se > 1e-15 else 0.0)
-    return dict(zip(ks + ks2, (*v1, float(n), float(n_dis), n_dis / n, float(n_cl))))
+    dis_rate = float(np.sum(w[dm])) / w_sum
+    p120_d, p120_se = 120.0 * delta, 120.0 * se
+    z = (delta / se) if se > 1e-15 else 0.0
+    vals = (
+        delta,
+        se,
+        p120_d,
+        p120_se,
+        p120_d,
+        p120_se,
+        z,
+        float(n),
+        float(n_dis),
+        dis_rate,
+        float(n_cl),
+    )
+    return dict(zip(ks, vals))
 
 
 def proposal_coverage_metrics(
-    phys_prop_u32: np.ndarray, phys_true_u32: np.ndarray, opp_riichi: np.ndarray
+    phys_prop_u32: np.ndarray,
+    phys_true_u32: np.ndarray,
+    opp_riichi: np.ndarray,
+    valid_true: np.ndarray | None = None,
 ) -> dict[str, float]:
-    """Ready-hand, structural-wait, legal-Ron coverage (All/Riichi/Non-Riichi) + |W| histogram."""
+    """Ready-hand, structural-wait, legal-Ron, high-value Ron coverage + |W| histogram."""
     pp, pt = np.asarray(phys_prop_u32, np.uint32), np.asarray(phys_true_u32, np.uint32)
     pt = pt[:, 0] if (pt.ndim == 4 and pt.shape[1] == 1) else pt
     if pp.ndim != 4 or pp.shape[2:] != (3, 4) or pt.shape != (pp.shape[0], 3, 4):
@@ -117,6 +304,12 @@ def proposal_coverage_metrics(
         rii = np.broadcast_to(rii[:, None], (g_cnt, 3))
     if rii.shape != (g_cnt, 3):
         raise ValueError(f"opp_riichi shape {rii.shape} incompatible with G={g_cnt}")
+    if valid_true is not None:
+        vt = np.asarray(valid_true).reshape(-1) > 0
+        if vt.shape[0] != g_cnt:
+            raise ValueError(f"valid_true length {vt.shape[0]} != G={g_cnt}")
+        pp, pt, rii = pp[vt], pt[vt], rii[vt]
+        g_cnt = int(pp.shape[0])
     p_cw, p_lr, p_ten, _ = decode_world_physics_masks(pp)
     t_cw, t_lr, t_ten, _ = decode_world_physics_masks(pt)
     u_cw, u_lr, any_ten = (
@@ -138,6 +331,24 @@ def proposal_coverage_metrics(
         out[f"{name}_legal_ron_cov"] = float(np.mean(h_lr_n[ml] / t_lr_n[ml])) if nl else 0.0
         out[f"{name}_n_tenpai"], out[f"{name}_n_legal_ron"] = float(nt), float(nl)
         out[f"{name}_n_seats"] = float(np.sum(sm))
+    p_dora = (pp[..., 2] >> np.uint32(24)) & np.uint32(0xFF)
+    t_dora = (pt[..., 2] >> np.uint32(24)) & np.uint32(0xFF)
+    u_hv_lr = np.bitwise_or.reduce(np.where(p_dora >= 3, p_lr, np.uint64(0)), 1)
+    t_hv, h_hv_lr_n = (t_lr_n > 0) & (t_dora >= 3), _popcount_u64_34(u_hv_lr & t_lr)
+    n_hv = int(np.sum(t_hv))
+    out["high_value_legal_ron_cov"] = (
+        float(np.mean(h_hv_lr_n[t_hv] / t_lr_n[t_hv])) if n_hv else 0.0
+    )
+    out["high_value_legal_ron_hit"] = float(np.mean(h_hv_lr_n[t_hv] > 0)) if n_hv else 0.0
+    out["high_value_n_legal_ron"] = float(n_hv)
+    t_any_lr, u_any_lr = t_lr[:, 0] | t_lr[:, 1] | t_lr[:, 2], u_lr[:, 0] | u_lr[:, 1] | u_lr[:, 2]
+    t_any_n, h_any_n = _popcount_u64_34(t_any_lr), _popcount_u64_34(u_any_lr & t_any_lr)
+    m_any = t_any_n > 0
+    out["any_opp_legal_ron_cov"] = (
+        float(np.mean(h_any_n[m_any] / t_any_n[m_any])) if bool(np.any(m_any)) else 0.0
+    )
+    out["any_opp_n_legal_ron"] = float(np.sum(m_any))
+    out["n_valid_roots"] = float(g_cnt)
     for pfx, cnt in (("prop", p_cw_n), ("true", t_cw_n)):
         nz = cnt[cnt > 0]
         for lbl, cond in (("1", nz == 1), ("2", nz == 2), ("3", nz == 3), ("4p", nz >= 4)):
@@ -171,9 +382,15 @@ def compare_shortlist_danger_sources(
     desc_bk: np.ndarray,
     cand_slots: Sequence[np.ndarray],
     b2_danger_probs: np.ndarray | None = None,
+    valid_true: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Compare per-opp & any-opp shortlisted-discard danger: `p_direct` (`b2_danger`) vs `p_worlds`."""
     g_cnt, m_max = len(cand_slots), max((int(c.size) for c in cand_slots), default=0)
+    vt: np.ndarray | None = None
+    if valid_true is not None:
+        vt = np.asarray(valid_true).reshape(-1) > 0
+        if vt.shape[0] != g_cnt:
+            raise ValueError(f"valid_true length {vt.shape[0]} != G={g_cnt}")
     pw_a, tw_a, pd_a = np.zeros((g_cnt, m_max)), np.zeros((g_cnt, m_max)), np.zeros((g_cnt, m_max))
     pw_o, tw_o = np.zeros((g_cnt, m_max, 3)), np.zeros((g_cnt, m_max, 3))
     pd_o = np.zeros((g_cnt, m_max, 3))
@@ -190,6 +407,8 @@ def compare_shortlist_danger_sources(
         lr_ta = lr_t[:, 0] | lr_t[:, 1] | lr_t[:, 2]
         ww, db = np.asarray(weights, np.float64), np.asarray(desc_bk, np.int32)
         for g, slots in enumerate(cand_slots):
+            if vt is not None and not bool(vt[g]):
+                continue
             ws = float(np.sum(ww[g]))
             p_w = (ww[g] / ws) if ws > 0.0 else np.full(ww.shape[1], 1.0 / max(ww.shape[1], 1))
             for m_i, sl in enumerate(slots.tolist()):
@@ -297,6 +516,289 @@ def fit_infonce_safebayes_calibration(
     gn = float(np.linalg.norm(grad))
     rv = (float(theta[0]), float(theta[1]), gn, n_rows, k_tot, int(np.sum(masked[:, 1:])), cfgs)
     return dict(zip(rk_k, rv))
+
+
+def extract_world_summary_physics_4d(phys_u32: np.ndarray) -> np.ndarray:
+    """Extract compact 4D summary physics `[..., 4]` (tenpai, legal_ron, wait_live, high_dora_ron)."""
+    p = np.asarray(phys_u32, dtype=np.uint32)
+    _, lr, ten, _ = decode_world_physics_masks(p)
+    w2 = p[..., 2]
+    wait_live = np.minimum((w2 >> np.uint32(16)) & np.uint32(0xFF), np.uint32(12)).astype(
+        np.float64
+    )
+    dora_red = (w2 >> np.uint32(24)) & np.uint32(0xFF)
+    has_lr = lr != np.uint64(0)
+    f0 = np.mean(ten.astype(np.float64), axis=-1)
+    f1 = np.mean(has_lr.astype(np.float64), axis=-1)
+    f2 = np.mean(wait_live / 12.0, axis=-1)
+    f3 = np.mean((has_lr & (dora_red >= np.uint32(3))).astype(np.float64), axis=-1)
+    return np.stack([f0, f1, f2, f3], axis=-1)
+
+
+def shortlist_proposal_capacity_stages(
+    phys_pre_u32: np.ndarray | None,
+    phys_post_u32: np.ndarray,
+    phys_true_u32: np.ndarray,
+    desc_bk: np.ndarray,
+    cand_slots: Sequence[np.ndarray],
+    *,
+    weights_post: np.ndarray | None = None,
+    sh_prefixes: Sequence[int] = (32, 16),
+    valid_true: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Compute pre-resample, post-resample, and SeqHalving prefix OT capacity bounds on shortlists."""
+    pp_post = np.asarray(phys_post_u32, dtype=np.uint32)
+    pp_pre = pp_post if phys_pre_u32 is None else np.asarray(phys_pre_u32, dtype=np.uint32)
+    pt = np.asarray(phys_true_u32, dtype=np.uint32)
+    pt = pt[:, 0] if (pt.ndim == 4 and pt.shape[1] == 1) else pt
+    g_cnt, k_post = int(pp_post.shape[0]), int(pp_post.shape[1])
+    db = np.asarray(desc_bk, dtype=np.int32)
+    vt = None if valid_true is None else (np.asarray(valid_true).reshape(-1) > 0)
+    pairs: list[tuple[int, int]] = []
+    for g, slots in enumerate(cand_slots):
+        if vt is not None and not bool(vt[g]):
+            continue
+        for sl in np.asarray(slots, dtype=np.int32).tolist():
+            face = int(db[g, sl, rt.DESC_COL_PRIMARY_FACE])
+            if int(db[g, sl, rt.DESC_COL_KIND]) in _DISC_KINDS and 0 <= face < 34:
+                pairs.append((g, face))
+    n_pairs = len(pairs)
+    if n_pairs == 0 or g_cnt == 0 or k_post == 0:
+        return {"n_pairs": 0, "stages": {}}
+    g_idx = np.asarray([p[0] for p in pairs], dtype=np.int32)
+    bits = np.uint64(1) << np.asarray([p[1] for p in pairs], dtype=np.uint64)
+
+    def _any_masks(pu: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        _, lr, _, _ = decode_world_physics_masks(pu)
+        dora = (pu[..., 2] >> np.uint32(24)) & np.uint32(0xFF)
+        lr_hv = np.where(dora >= np.uint32(3), lr, np.uint64(0))
+        return (
+            lr[..., 0] | lr[..., 1] | lr[..., 2],
+            lr_hv[..., 0] | lr_hv[..., 1] | lr_hv[..., 2],
+        )
+
+    t_lr, t_hv = _any_masks(pt)
+    y_lr = (t_lr[g_idx] & bits) != 0
+    y_hv = (t_hv[g_idx] & bits) != 0
+    w_post = (
+        np.ones((g_cnt, k_post), dtype=np.float64)
+        if weights_post is None
+        else np.asarray(weights_post, dtype=np.float64)
+    )
+
+    def _stage_stats(pu: np.ndarray, ww: np.ndarray | None) -> dict[str, Any]:
+        ks = int(pu.shape[1])
+        m_lr, m_hv = _any_masks(pu)
+        if ww is None:
+            pw = np.full((g_cnt, ks), 1.0 / max(ks, 1), dtype=np.float64)
+        else:
+            ws = np.sum(ww, axis=1, keepdims=True)
+            pw = np.where(ws > 0.0, ww / np.maximum(ws, 1.0e-30), 1.0 / max(ks, 1))
+        pw_p = pw[g_idx]
+        res_s: dict[str, Any] = {"k_stage": ks}
+        for tag, mm, yy in (("legal_ron", m_lr, y_lr), ("high_value_ron", m_hv, y_hv)):
+            hit_pk = (mm[g_idx] & bits[:, None]) != 0
+            cov = np.any(hit_pk, axis=1)
+            p_event = float(np.mean(yy))
+            p_cov = float(np.mean(cov))
+            p_sel = float(np.mean(np.sum(pw_p * hit_pk.astype(np.float64), axis=1)))
+            p_hit = float(np.mean(cov[yy])) if bool(np.any(yy)) else 0.0
+            res_s[tag] = {
+                "p_event": p_event,
+                "p_cov": p_cov,
+                "p_sel": p_sel,
+                "p_hit_given_event": p_hit,
+                "ot_floor": p_event - p_cov,
+                "ot_floor_pos": max(0.0, p_event - p_cov),
+                "missed_event_mass": float(np.mean(yy & (~cov))),
+            }
+        return res_s
+
+    stages: dict[str, Any] = {
+        "pre_resample": _stage_stats(pp_pre, None),
+        "post_resample": _stage_stats(pp_post, w_post),
+    }
+    for p_len in sh_prefixes:
+        kp = min(max(int(p_len), 1), k_post)
+        stages[f"prefix_{int(p_len)}"] = _stage_stats(pp_post[:, :kp], w_post[:, :kp])
+    return {"n_pairs": n_pairs, "stages": stages}
+
+
+def fit_deployment_pool_residual(
+    scores_nce: np.ndarray,
+    log_l_sb: np.ndarray,
+    phys_feats: np.ndarray,
+    valid_prop: np.ndarray,
+    k_folds: int = 5,
+    ridge_l2: float = 0.1,
+    *,
+    alpha_nce: float = 1.0,
+    beta_nce: float = 0.0,
+) -> dict[str, Any]:
+    """5-fold CV fit of deployment-pool objective `E[lse_{w in C} s(w) - s(w*)]` with full ridge.
+
+    Pool `C` is strictly `col 1..K-1` (NEVER masking `wp == wt`, only `valid_prop == 0` or
+    non-finite entries); full-vector L2 anchors `(a - alpha_nce)^2 + (b - beta_nce)^2 + ||gamma||^2`.
+    """
+    s, ll = np.asarray(scores_nce, np.float64), np.asarray(log_l_sb, np.float64)
+    pf = np.asarray(phys_feats, np.float64)
+    if s.ndim != 2 or s.shape != ll.shape or s.shape[1] < 2:
+        raise ValueError(f"Expected matching [N, K>=2] scores/log_l, got {s.shape} vs {ll.shape}")
+    if pf.ndim == 4 and pf.shape[2:] == (3, 4):
+        pf = extract_world_summary_physics_4d(pf)
+    if pf.ndim != 3 or pf.shape[:2] != s.shape:
+        raise ValueError(f"phys_feats shape {pf.shape} incompatible with {s.shape}")
+    n_in, k_tot, d_pf = int(s.shape[0]), int(s.shape[1]), int(pf.shape[2])
+    vp_raw = np.asarray(valid_prop)
+    if vp_raw.shape == (n_in, k_tot):
+        vp_c = vp_raw[:, 1:] > 0
+    elif vp_raw.shape == (n_in, k_tot - 1):
+        vp_c = vp_raw > 0
+    else:
+        raise ValueError(f"valid_prop shape {vp_raw.shape} incompatible with ({n_in}, {k_tot})")
+    lam = float(ridge_l2)
+    if (not math.isfinite(lam)) or lam <= 0.0:
+        raise ValueError(f"ridge_l2 must be finite and > 0, got {ridge_l2!r}")
+
+    fin_0 = np.isfinite(s[:, 0]) & np.isfinite(ll[:, 0]) & np.all(np.isfinite(pf[:, 0]), axis=1)
+    pool_ok_all = (
+        vp_c & np.isfinite(s[:, 1:]) & np.isfinite(ll[:, 1:]) & np.all(np.isfinite(pf[:, 1:]), 2)
+    )
+    row_ok = fin_0 & np.any(pool_ok_all, axis=1)
+    s, ll, pf, pool_ok = s[row_ok], ll[row_ok], pf[row_ok], pool_ok_all[row_ok]
+    n_rows = int(s.shape[0])
+    if n_rows == 0:
+        return {"n_roots": 0, "k_pool": k_tot - 1, "ridge_l2": lam, "cv_arms": {}, "full_fit": {}}
+
+    x_full = np.concatenate([s[:, :, None], ll[:, :, None], pf], axis=-1)
+    x_full = np.nan_to_num(x_full, nan=0.0, posinf=0.0, neginf=0.0)
+    a0, b0 = float(alpha_nce), float(beta_nce)
+
+    def _fit_dep(x_tr: np.ndarray, ok_tr: np.ndarray, anchor: np.ndarray) -> np.ndarray:
+        p_dim = int(x_tr.shape[2])
+        x0, xc = x_tr[:, 0, :], x_tr[:, 1:, :]
+        eye_p = np.eye(p_dim, dtype=np.float64)
+        theta = anchor.copy()
+
+        def _obj(th: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+            z0 = x0 @ th
+            zc = np.where(ok_tr, np.einsum("nkp,p->nk", xc, th), -1.0e30)
+            mx = np.max(zc, axis=1, keepdims=True)
+            ex = np.where(ok_tr, np.exp(np.maximum(zc - mx, -700.0)), 0.0)
+            se = np.maximum(np.sum(ex, axis=1, keepdims=True), 1.0e-300)
+            pc = ex / se
+            diff_th = th - anchor
+            l_dep = float(np.mean(mx[:, 0] + np.log(se[:, 0]) - z0))
+            val = l_dep + 0.5 * lam * float(np.dot(diff_th, diff_th))
+            mu_x = np.einsum("nk,nkp->np", pc, xc)
+            grad = np.mean(mu_x - x0, axis=0) + lam * diff_th
+            dx = xc - mu_x[:, None, :]
+            hess = np.einsum("nkp,nkq->pq", dx * pc[:, :, None], dx) / float(x0.shape[0])
+            return val, grad, hess + lam * eye_p
+
+        cur, grad, hess = _obj(theta)
+        damp = 1.0e-9
+        for _ in range(30):
+            if float(np.linalg.norm(grad)) < 1.0e-10:
+                break
+            try:
+                step = np.linalg.solve(hess + damp * eye_p, grad)
+            except np.linalg.LinAlgError:
+                damp = min(1.0e4, damp * 10.0)
+                continue
+            slope, lr, ok = float(np.dot(grad, step)), 1.0, False
+            for _ in range(20):
+                cand = theta - lr * step
+                cv, cg, ch = _obj(cand)
+                if math.isfinite(cv) and cv <= cur - 1.0e-4 * lr * max(slope, 0.0):
+                    theta, cur, grad, hess, damp, ok = (
+                        cand,
+                        cv,
+                        cg,
+                        ch,
+                        max(1.0e-10, damp * 0.5),
+                        True,
+                    )
+                    break
+                lr *= 0.5
+            if not ok:
+                damp = min(1.0e4, damp * 10.0)
+        return theta
+
+    def _eval_rows(x_v: np.ndarray, ok_v: np.ndarray, th: np.ndarray) -> dict[str, np.ndarray]:
+        z0 = x_v[:, 0, :] @ th
+        zc = np.where(ok_v, np.einsum("nkp,p->nk", x_v[:, 1:, :], th), -1.0e30)
+        mx = np.max(zc, axis=1, keepdims=True)
+        ex = np.where(ok_v, np.exp(np.maximum(zc - mx, -700.0)), 0.0)
+        se = np.maximum(np.sum(ex, axis=1, keepdims=True), 1.0e-300)
+        pc = ex / se
+        lse_c = mx[:, 0] + np.log(se[:, 0])
+        l_dep = lse_c - z0
+        nll = np.logaddexp(z0, lse_c) - z0
+        rk = (
+            1.0 + np.sum(ok_v & (zc > z0[:, None]), 1) + 0.5 * np.sum(ok_v & (zc == z0[:, None]), 1)
+        )
+        ess = 1.0 / np.maximum(np.sum(pc * pc, axis=1), 1.0e-30)
+        nv = np.maximum(np.sum(ok_v, axis=1), 1).astype(np.float64)
+        return {"l_dep": l_dep, "nll": nll, "rank": rk, "ess": ess, "ess_frac": ess / nv}
+
+    anc2 = np.array([a0, b0], dtype=np.float64)
+    anc_p = np.concatenate([anc2, np.zeros(d_pf, dtype=np.float64)])
+    eff_folds = max(1, min(int(k_folds), n_rows))
+    fold_ids = np.arange(n_rows, dtype=np.int32) % eff_folds
+    arm_names = ("infonce_only", "infonce_plus_sb", "dep_2d", "dep_phys")
+    oof: dict[str, dict[str, np.ndarray]] = {
+        nm: {mk: np.zeros(n_rows, np.float64) for mk in ("l_dep", "nll", "rank", "ess", "ess_frac")}
+        for nm in arm_names
+    }
+    inv_mask_all = np.concatenate([np.zeros((n_rows, 1), bool), ~pool_ok], axis=1)
+    for f_i in range(eff_folds):
+        va = (fold_ids == f_i) if eff_folds > 1 else np.ones(n_rows, dtype=bool)
+        tr = (~va) if eff_folds > 1 else va
+        cal_tr = fit_infonce_safebayes_calibration(s[tr], ll[tr], dup_mask=inv_mask_all[tr])
+        th_map = {
+            "infonce_only": np.array([1.0, 0.0], dtype=np.float64),
+            "infonce_plus_sb": np.array([cal_tr["alpha_star"], cal_tr["beta_star"]], np.float64),
+            "dep_2d": _fit_dep(x_full[tr, :, :2], pool_ok[tr], anc2),
+            "dep_phys": _fit_dep(x_full[tr], pool_ok[tr], anc_p),
+        }
+        for nm, th in th_map.items():
+            ev = _eval_rows(x_full[va, :, : th.size], pool_ok[va], th)
+            for mk, arr in ev.items():
+                oof[nm][mk][va] = arr
+
+    cv_arms: dict[str, dict[str, float]] = {}
+    for nm in arm_names:
+        rk = oof[nm]["rank"]
+        cv_arms[nm] = {
+            "l_dep": float(np.mean(oof[nm]["l_dep"])),
+            "nll": float(np.mean(oof[nm]["nll"])),
+            "top1": float(np.mean(rk <= 1.0)),
+            "top5": float(np.mean(rk <= 5.0)),
+            "top16": float(np.mean(rk <= 16.0)),
+            "mean_rank": float(np.mean(rk)),
+            "ess": float(np.mean(oof[nm]["ess"])),
+            "ess_frac": float(np.mean(oof[nm]["ess_frac"])),
+        }
+    th2_full = _fit_dep(x_full[:, :, :2], pool_ok, anc2)
+    thp_full = _fit_dep(x_full, pool_ok, anc_p)
+    return {
+        "n_roots": n_rows,
+        "k_pool": k_tot - 1,
+        "k_folds": eff_folds,
+        "ridge_l2": lam,
+        "anchor": [a0, b0],
+        "n_invalid_prop": int(np.sum(~pool_ok)),
+        "cv_arms": cv_arms,
+        "full_fit": {
+            "dep_2d": {"alpha": float(th2_full[0]), "beta": float(th2_full[1])},
+            "dep_phys": {
+                "alpha": float(thp_full[0]),
+                "beta": float(thp_full[1]),
+                "gamma": [float(v) for v in thp_full[2:].tolist()],
+            },
+        },
+    }
 
 
 def soft_entropy_balance_weights_np(
@@ -501,12 +1003,13 @@ def _run_root_actor_batched(
         te: jax.Array | None = None,
         cf: jax.Array | None = None,
     ) -> dict[str, jax.Array]:
+        tok_bf16 = lax.bitcast_convert_type(tok, jnp.bfloat16)
         te_bf = None if te is None else lax.bitcast_convert_type(te, jnp.bfloat16)
         cf_bf = None if cf is None else lax.bitcast_convert_type(cf, jnp.bfloat16)
         out = forward_model(
             hp,
             mod.hero_cfg,
-            lax.bitcast_convert_type(tok, jnp.bfloat16),
+            tok_bf16,
             tokens_ext_bf16=te_bf,
             events_u32=ev,
             event_lens=el,
@@ -521,7 +1024,7 @@ def _run_root_actor_batched(
         assert out.action_logits is not None
         res: dict[str, jax.Array] = {"action_logits": out.action_logits.astype(jnp.float32)}
         if out.b1_logits is not None:
-            res["b1_probs"] = jax.nn.softmax(out.b1_logits.astype(jnp.float32), axis=-2)
+            res["b1_probs"] = rt.b1_sinkhorn_probs_from_logits(out.b1_logits, tok_bf16)
         if out.b2_wait_logits is not None:
             res["b2_wait_probs"] = rt.decode_b2_wait_probs_jax(out.b2_wait_logits, is_nwm=b2_is_nwm)
         if want_b2_danger and out.b2_danger_logits is not None:
@@ -633,13 +1136,16 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
         rt.make_root_actor_wrapper(models),
     )
 
-    n_in = round(int(args.num_roots) * float(args.inside_frac))
-    n_out = int(args.num_roots) - n_in
+    n_roots_req = max(0, int(args.num_roots))
+    n_in = max(0, min(n_roots_req, round(n_roots_req * float(args.inside_frac))))
+    n_out = n_roots_req - n_in
     n_ot = round(0.75 * n_out)
-    quotas = {"in": n_in, "out_t": n_ot, "out_c": n_out - n_ot}
-    strata: dict[str, list[dict[str, Any]]] = {k: [] for k in quotas}
-    seen_cnt, rng = dict.fromkeys(quotas, 0), np.random.default_rng(seed ^ 0x5A17)
+    quotas = (n_in, n_ot, n_out - n_ot)
+    strata: list[list[dict[str, Any]]] = [[], [], []]
+    seen_cnt, rng = [0, 0, 0], np.random.default_rng(seed ^ 0x5A17)
     m_thr = float(args.margin_thr)
+    opp_id = _OPP_TYPE_TO_ID[opp_t]
+    indep_dirs = bool(getattr(ext_cfg, "indep_dir_seeds", True))
 
     def _selector(cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
         n_h = int(prep.get("n_hero", 0))
@@ -659,17 +1165,17 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
         top2 = np.partition(eff_lg, 30, axis=-1)[:, 30:32]
         margins = (top2[:, 1] - top2[:, 0]).astype(np.float32)
         is_thr, opp_rii, _, _, _ = rt.detect_threat_turns_np(tok[:n_h], db[:n_h], lc_f[:n_h])
-        pick: list[tuple[int, str, int]] = []
+        item_strata: list[tuple[int, int]] = []
         for s_i in np.flatnonzero((eff_cnt >= 2) & (~has_ct)).tolist():
-            key = "in" if float(margins[s_i]) < m_thr else ("out_t" if is_thr[s_i] else "out_c")
-            q_lim = quotas[key]
-            if q_lim <= 0:
-                continue
-            seen_cnt[key] += 1
-            if len(strata[key]) < q_lim:
-                pick.append((s_i, key, -1))
-            elif (j := int(rng.integers(0, seen_cnt[key]))) < q_lim:
-                pick.append((s_i, key, j))
+            sid = (
+                STRATUM_INSIDE_GATE
+                if float(margins[s_i]) < m_thr
+                else (STRATUM_OUTSIDE_THREAT if bool(is_thr[s_i]) else STRATUM_OUTSIDE_CALM)
+            )
+            item_strata.append((s_i, sid))
+        pick = plan_stratified_reservoir_batch(
+            item_strata, quotas, [len(s) for s in strata], seen_cnt, rng
+        )
         if pick:
             h_arr = np.asarray([p[0] for p in pick], np.int32)
             sb_raw, aids = eval_pool.get_hero_state_bytes_and_actions(cohort_idx, h_arr)
@@ -682,9 +1188,11 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
                 np.asarray(dbg["lane_dir"], np.int64),
             )
             lq, ls = np.asarray(dbg["lane_quad"], np.int64), np.asarray(dbg["lane_seat"], np.int64)
-            for idx, (s_i, key, rep_j) in enumerate(pick):
+            for idx, (s_i, sid, slot) in enumerate(pick):
                 ln = int(hl[s_i])
-                cid = (int(ld[ln]) << 24) | (int(lq[ln]) << 2) | (int(ls[ln]) & 3)
+                cid = make_quad_cluster_id(
+                    opp_id, int(lq[ln]), int(ld[ln]), indep_dir_seeds=indep_dirs
+                )
                 rec: dict[str, Any] = {
                     "sb": bytes(sb_raw[idx]),
                     "cand_actions": np.asarray(aids[idx], np.int32).copy(),
@@ -697,6 +1205,10 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
                     "legal_counts": np.int32(lc_f[s_i]),
                     "margin": np.float32(margins[s_i]),
                     "match_cluster_id": np.int64(cid),
+                    "opp_id": np.int32(opp_id),
+                    "quad_id": np.int64(cid & 0xFFFFFFFF),
+                    "lane_seat": np.uint8(int(ls[ln]) & 3),
+                    "stratum_id": np.uint8(sid),
                     "is_threat": np.uint8(bool(is_thr[s_i])),
                     "opp_riichi": opp_rii[s_i].astype(np.uint8).copy(),
                 }
@@ -704,10 +1216,11 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
                     rec["tok_ext"] = t_ext[s_i].copy()
                 if c_feat is not None:
                     rec["cand_feat"] = c_feat[s_i].copy()
-                if rep_j < 0:
-                    strata[key].append(rec)
+                if slot < len(strata[sid]):
+                    strata[sid][slot] = rec
                 else:
-                    strata[key][rep_j] = rec
+                    assert slot == len(strata[sid])
+                    strata[sid].append(rec)
         return chosen
 
     t0 = time.monotonic()
@@ -719,7 +1232,8 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
         hero_cfg_override=models.hero_cfg,
         hero_action_selector=_selector,
     )
-    recs = strata["in"] + strata["out_t"] + strata["out_c"]
+    kept_cnt = [len(s) for s in strata]
+    recs = strata[0] + strata[1] + strata[2]
     if not recs:
         raise RuntimeError("Collected 0 roots; increase --games or check --num-roots.")
     sb_list = [r["sb"] for r in recs]
@@ -728,13 +1242,26 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
     w_tv = np.ascontiguousarray(np.asarray(tw["world_valid"], np.uint8)[:, 0])
     raw_pt = mext.compute_world_physics_batch(sp, sb_list, w_true[:, None], w_tv[:, None], True)
     phys_t = np.ascontiguousarray(np.asarray(raw_pt, np.uint32)[:, 0])
-    mk = ("seed", "opp_type", "cand_ckpt", "wire_version", "margin_thr", "inside_frac", "n_roots")
-    meta = dict(
-        zip(mk, (seed, opp_t, str(args.cand_ckpt), wv, m_thr, float(args.inside_frac), len(recs)))
-    )
+    meta: dict[str, Any] = {
+        "seed": seed,
+        "opp_type": opp_t,
+        "opp_id": opp_id,
+        "cand_ckpt": str(args.cand_ckpt),
+        "wire_version": wv,
+        "margin_thr": m_thr,
+        "inside_frac": float(args.inside_frac),
+        "n_roots": len(recs),
+        "quotas": list(quotas),
+        "stratum_seen_cnt": [int(x) for x in seen_cnt],
+        "stratum_kept_cnt": [int(x) for x in kept_cnt],
+        "cluster_granularity": "opp_quad",
+        "indep_dir_seeds": indep_dirs,
+    }
     payload: dict[str, Any] = {k: np.asarray([r[k] for r in recs]) for k in recs[0] if k != "sb"}
     payload["state_bytes"] = np.frombuffer(b"".join(sb_list), np.uint8).reshape(len(recs), -1)
     payload["w_true"], payload["w_true_valid"], payload["phys_true"] = w_true, w_tv, phys_t
+    payload["stratum_seen_cnt"] = np.asarray(seen_cnt, dtype=np.int64)
+    payload["stratum_kept_cnt"] = np.asarray(kept_cnt, dtype=np.int64)
     payload["meta_json"] = np.asarray(json.dumps(meta))
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -795,7 +1322,7 @@ def _eval_config_on_bank(
         h_lps = [rt.apply_prior_kl_floor_np(lp, cfg.prior_kl_floor) for lp in h_lps]
     b2_bias = rt.resolve_b2_logit_bias(hero_meta=mod.hero_meta, infonce_meta=mod.infonce_meta)
     engine = _make_engine(cfg, mext, sp, mod, u4, b2_bias)
-    pp_l, pt_l, rii_l, w_l, db_l, b2d_l, cs_all = [], [], [], [], [], [], []
+    pp_l, pt_l, rii_l, wtv_l, w_l, db_l, b2d_l, cs_all = [], [], [], [], [], [], [], []
     k_tot, empty_i32 = int(cfg.k_worlds), np.zeros((0,), np.int32)
     try:
         for ch_i, off in enumerate(range(0, len(h_sl), _SEARCH_CHUNK)):
@@ -832,6 +1359,9 @@ def _eval_config_on_bank(
             pp_l.append(phys_p)
             pt_l.append(bank["phys_true"][sl])
             rii_l.append(opp_rii_all[sl])
+            wtv_l.append(
+                bank["w_true_valid"][sl] if "w_true_valid" in bank else np.ones(g_n, dtype=np.uint8)
+            )
             w_l.append(weights)
             db_l.append(db[sl])
             cs_all.extend(cands_c)
@@ -874,6 +1404,7 @@ def _eval_config_on_bank(
                             wc,
                             cfg.tau,
                             cfg.adaptive_alpha,
+                            m_init=int(cands_c[g].size),
                         )
                         surv[g] = surv[g][kl]
                     elif not cfg.adaptive_k:
@@ -894,25 +1425,55 @@ def _eval_config_on_bank(
     finally:
         engine.close()
 
+    wtv_all = np.concatenate(wtv_l) if wtv_l else None
+    pp_all = np.concatenate(pp_l) if pp_l else None
+    pt_all = np.concatenate(pt_l) if pt_l else None
+    w_all = np.concatenate(w_l) if w_l else None
+    db_all = np.concatenate(db_l) if db_l else None
     cov = (
-        proposal_coverage_metrics(np.concatenate(pp_l), np.concatenate(pt_l), np.concatenate(rii_l))
-        if pp_l
+        proposal_coverage_metrics(
+            pp_all,
+            pt_all,
+            np.concatenate(rii_l),
+            valid_true=wtv_all,
+        )
+        if pp_all is not None and pt_all is not None
         else {}
     )
     danger = (
         compare_shortlist_danger_sources(
-            np.concatenate(pp_l),
-            np.concatenate(w_l),
-            np.concatenate(pt_l),
-            np.concatenate(db_l),
+            pp_all,
+            w_all,
+            pt_all,
+            db_all,
             cs_all,
             np.concatenate(b2d_l) if b2d_l else None,
+            valid_true=wtv_all,
         )
-        if pp_l
+        if pp_all is not None and pt_all is not None and w_all is not None and db_all is not None
+        else {}
+    )
+    cap_stages = (
+        shortlist_proposal_capacity_stages(
+            None,
+            pp_all,
+            pt_all,
+            db_all,
+            cs_all,
+            weights_post=w_all,
+            valid_true=wtv_all,
+        )
+        if pp_all is not None and pt_all is not None and w_all is not None and db_all is not None
         else {}
     )
     act_ids = aids[np.arange(aids.shape[0]), chosen].astype(np.int32)
-    return act_ids, {"label": label, "n_hard": len(h_sl), "coverage": cov, "danger": danger}
+    return act_ids, {
+        "label": label,
+        "n_hard": len(h_sl),
+        "coverage": cov,
+        "danger": danger,
+        "capacity_stages": cap_stages,
+    }
 
 
 def compute_compare_stratum_splits(
@@ -924,6 +1485,8 @@ def compute_compare_stratum_splits(
     w_true_valid: np.ndarray,
     disagree_mask: np.ndarray,
     margin_thr: float,
+    *,
+    weights: np.ndarray | None = None,
 ) -> dict[str, dict[str, float]]:
     """Compute match-clustered delta stats per stratum restricted to `w_true_valid > 0` rows."""
     valid_true = np.asarray(w_true_valid) > 0
@@ -939,9 +1502,42 @@ def compute_compare_stratum_splits(
         ("threat", valid_true & thr),
     )
     return {
-        k: match_clustered_delta_stats(deltas, cluster_ids, m, disagree_mask=disagree_mask)
+        k: match_clustered_delta_stats(
+            deltas, cluster_ids, m, disagree_mask=disagree_mask, weights=weights
+        )
         for k, m in masks
     }
+
+
+def extract_bank_ht_weights(
+    bank: Mapping[str, np.ndarray],
+    meta: Mapping[str, Any],
+    margin_thr: float,
+) -> tuple[np.ndarray | None, list[float] | None]:
+    """Extract per-root Horvitz-Thompson weights `w_g = seen[s_g] / max(kept[s_g], 1)` from bank."""
+    seen_raw = (
+        bank["stratum_seen_cnt"] if "stratum_seen_cnt" in bank else meta.get("stratum_seen_cnt")
+    )
+    kept_raw = (
+        bank["stratum_kept_cnt"] if "stratum_kept_cnt" in bank else meta.get("stratum_kept_cnt")
+    )
+    if seen_raw is None or kept_raw is None:
+        return None, None
+    seen = np.asarray(seen_raw, dtype=np.float64).reshape(-1)
+    kept = np.asarray(kept_raw, dtype=np.float64).reshape(-1)
+    if "stratum_id" in bank:
+        sid = np.asarray(bank["stratum_id"], dtype=np.int64).reshape(-1)
+    else:
+        m_arr = np.asarray(bank["margin"], dtype=np.float64).reshape(-1)
+        thr = np.asarray(bank["is_threat"], dtype=bool).reshape(-1)
+        sid = np.where(
+            m_arr < float(margin_thr),
+            STRATUM_INSIDE_GATE,
+            np.where(thr, STRATUM_OUTSIDE_THREAT, STRATUM_OUTSIDE_CALM),
+        ).astype(np.int64)
+    w_per_root = compute_ht_stratum_weights(sid, seen, kept)
+    per_stratum = (seen / np.maximum(kept, 1.0)).tolist()
+    return w_per_root, [float(x) for x in per_stratum]
 
 
 def run_compare(args: argparse.Namespace) -> dict[str, Any]:
@@ -975,7 +1571,13 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
         pf = tuple(x.strip() for x in rp.split(",") if x.strip()) or (ck,)
         return ck, pf, str(cd.get("infonce_ckpt", "")).strip(), bool(cd.get("oracle_belief", False))
 
+    def _pf_norm(ck: str, pf: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+        return str(Path(ck).resolve()), tuple(str(Path(p).resolve()) for p in pf)
+
     key_a, key_b = _mkey(cfg_a), _mkey(cfg_b)
+    eval_pf = resolve_eval_rollout_portfolio(
+        args.cand_ckpt, getattr(args, "eval_rollout_ckpts", "")
+    )
     k_max = max(int(cfg_a.get("k_worlds", 64)), int(cfg_b.get("k_worlds", 64)), k_eval, 16)
     m_max = max(int(cfg_a.get("shortlist_m", 4)), int(cfg_b.get("shortlist_m", 4)), 2)
     m_cache: dict[tuple[str, tuple[str, ...], str, bool], Any] = {}
@@ -992,10 +1594,23 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
                 infonce_ckpt=mk[2],
             )
     mod_a, mod_b = m_cache[key_a], m_cache[key_b]
+    eval_norm = _pf_norm(str(args.cand_ckpt), eval_pf)
+    mod_eval = next((md for mk, md in m_cache.items() if _pf_norm(mk[0], mk[1]) == eval_norm), None)
+    if mod_eval is None:
+        mod_eval = rt.load_tpu_search_models(
+            mext=mext,
+            cand_ckpt=str(args.cand_ckpt),
+            portfolio_paths=eval_pf,
+            wire_v=wv,
+            k_worlds=k_max,
+            shortlist_m=m_max,
+            oracle_belief=True,
+            infonce_ckpt="",
+        )
     sp = rt.create_belief_search_pool(
         mext,
         args.tables_dir,
-        batch_size=max(mod_a.wave_cap, mod_b.wave_cap),
+        batch_size=max(mod_a.wave_cap, mod_b.wave_cap, mod_eval.wave_cap),
         num_threads=int(args.num_threads),
         wire_version=wv,
         num_slots=4,
@@ -1003,11 +1618,17 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
     sp.load_vgrp(str(vgrp_path))
     u4 = np.asarray(payoff_vector("arena"), dtype=np.float32)
 
-    if Path(key_a[0]).resolve() == Path(key_b[0]).resolve():
-        a_mod = mod_b if (mod_b.infonce_jit is not None or key_a[3]) else mod_a
-        out_a = out_b = _run_root_actor_batched(
-            a_mod, bank, None, a_mod.infonce_jit is not None, want_b2_danger=True
+    same_hero = Path(key_a[0]).resolve() == Path(key_b[0]).resolve()
+    same_b2_d_bias = same_hero and (
+        rt.resolve_b2_danger_logit_bias(hero_meta=mod_a.hero_meta, infonce_meta=mod_a.infonce_meta)
+        == rt.resolve_b2_danger_logit_bias(
+            hero_meta=mod_b.hero_meta, infonce_meta=mod_b.infonce_meta
         )
+    )
+    if same_hero and same_b2_d_bias:
+        want_enc = (mod_a.infonce_jit is not None) or (mod_b.infonce_jit is not None)
+        a_mod = mod_a if any(k.startswith("belief.") for k in mod_a.hero_fwd_p) else mod_b
+        out_a = out_b = _run_root_actor_batched(a_mod, bank, None, want_enc, want_b2_danger=True)
     else:
         out_a = _run_root_actor_batched(
             mod_a, bank, None, mod_a.infonce_jit is not None, want_b2_danger=True
@@ -1022,12 +1643,10 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
     act_b, diag_b = _eval_config_on_bank(
         "B", cfg_b, base_cfg, bank, sb_all, out_b, mod_b, mext, sp, u4
     )
-    n_tot = int(act_a.shape[0])
-    dis_mask = (act_a != act_b) & (bank["w_true_valid"] > 0)
-    dis_idx, deltas = np.flatnonzero(dis_mask), np.zeros(n_tot, np.float64)
-    if dis_idx.size > 0:
+
+    def _run_eval_pairs(dis_idx: np.ndarray, rca_canon: list[np.ndarray]) -> list[np.ndarray]:
         eval_eng = _make_engine(
-            replace(base_cfg, k_worlds=k_eval, shortlist_m=2), mext, sp, mod_a, u4
+            replace(base_cfg, k_worlds=k_eval, shortlist_m=2), mext, sp, mod_eval, u4
         )
         try:
             d_cnt = int(dis_idx.size)
@@ -1038,25 +1657,25 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
                 np.broadcast_to(bank["w_true_valid"][dis_idx, None], (d_cnt, k_eval)).copy()
             )
             rcp = [np.array([0, 1], np.int32) for _ in range(d_cnt)]
-            rca = [np.array([int(act_a[i]), int(act_b[i])], np.int32) for i in dis_idx.tolist()]
             q_d = [np.full((2, k_eval), np.nan, np.float64) for _ in range(d_cnt)]
             eval_eng._run_stage_rollouts(
                 [sb_all[int(i)] for i in dis_idx.tolist()],
                 w_d,
                 wv_d,
                 rcp,
-                rca,
+                rca_canon,
                 0,
                 k_eval,
                 eval_seed,
                 q_d,
             )
-            for j, gi in enumerate(dis_idx.tolist()):
-                ok = np.isfinite(q_d[j][0]) & np.isfinite(q_d[j][1])
-                if bool(np.any(ok)):
-                    deltas[gi] = float(np.mean(q_d[j][1, ok] - q_d[j][0, ok]))
+            return q_d
         finally:
             eval_eng.close()
+
+    deltas, dis_mask = grade_paired_disagreements_symmetric(
+        act_a, act_b, bank["w_true_valid"], _run_eval_pairs
+    )
 
     m_thr = float(meta.get("margin_thr", args.margin_thr))
     cids, margins = bank["match_cluster_id"], bank["margin"]
@@ -1068,20 +1687,59 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
     splits = compute_compare_stratum_splits(
         deltas, cids, margins, opp_rii, bank["is_threat"], bank["w_true_valid"], dis_mask, m_thr
     )
+    ht_weights, ht_stratum_w = extract_bank_ht_weights(bank, meta, m_thr)
+    ht_splits = (
+        compute_compare_stratum_splits(
+            deltas,
+            cids,
+            margins,
+            opp_rii,
+            bank["is_threat"],
+            bank["w_true_valid"],
+            dis_mask,
+            m_thr,
+            weights=ht_weights,
+        )
+        if ht_weights is not None
+        else None
+    )
     summary = {
         "bank": str(args.bank),
+        "metric": "paired_decision_utility_delta",
+        "metric_note": _PDL_METRIC_NOTE,
+        "eval_rollout_portfolio": list(eval_pf),
         "k_eval": k_eval,
         "elapsed_s": time.monotonic() - t0,
         "splits": splits,
+        "bank_mixture": splits,
+        "ht_deployment": ht_splits,
+        "ht_stratum_weights": ht_stratum_w,
         "config_a": diag_a,
         "config_b": diag_b,
     }
+    print(
+        f"[compare] metric=paired_decision_utility_delta (120x single-step utility; != full-match "
+        f"PL120 per PDL) eval_portfolio={list(eval_pf)}",
+        flush=True,
+    )
     for name, st in splits.items():
         print(
-            f"[compare] {name:12s} PL120={st['pl120_delta']:+.3f} +/- {st['pl120_se']:.3f} "
-            f"(z={st['z_score']:+.2f}, dis={int(st['n_disagree'])}/{int(st['n_total'])}, C={int(st['n_clusters'])})",
+            f"[compare bank_mixture]  {name:12s} paired_decision_utility_delta="
+            f"{st['paired_decision_utility_delta']:+.3f} +/- {st['paired_decision_utility_se']:.3f} "
+            f"(z={st['z_score']:+.2f}, dis={int(st['n_disagree'])}/{int(st['n_total'])}, "
+            f"C={int(st['n_clusters'])})",
             flush=True,
         )
+    if ht_splits is not None:
+        for name, st in ht_splits.items():
+            print(
+                f"[compare ht_deployment] {name:12s} paired_decision_utility_delta="
+                f"{st['paired_decision_utility_delta']:+.3f} +/- "
+                f"{st['paired_decision_utility_se']:.3f} (z={st['z_score']:+.2f}, "
+                f"dis={int(st['n_disagree'])}/{int(st['n_total'])}, "
+                f"dis_rate={100.0 * st['disagree_rate']:.1f}%, C={int(st['n_clusters'])})",
+                flush=True,
+            )
     for dg in (diag_a, diag_b):
         dn, cv = dg.get("danger", {}), dg.get("coverage", {})
         if "worlds_any" in dn:
@@ -1098,7 +1756,8 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
                 f"  [|W| {dg['label']}] prop=({cv['prop_wait_hist_1']:.2f},{cv['prop_wait_hist_2']:.2f},"
                 f"{cv['prop_wait_hist_3']:.2f},{cv['prop_wait_hist_4p']:.2f}) "
                 f"true=({cv['true_wait_hist_1']:.2f},{cv['true_wait_hist_2']:.2f},"
-                f"{cv['true_wait_hist_3']:.2f},{cv['true_wait_hist_4p']:.2f})",
+                f"{cv['true_wait_hist_3']:.2f},{cv['true_wait_hist_4p']:.2f}) "
+                f"hv_ron={cv.get('high_value_legal_ron_cov', 0.0):.3f}(n={int(cv.get('high_value_n_legal_ron', 0.0))})",
                 flush=True,
             )
     if args.json_out:
@@ -1143,7 +1802,11 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
         bank["w_true"][rii_idx],
         bank["tok_pub"][rii_idx],
     )
-    s_parts, l_parts, d_parts = [], [], []
+    s_parts, l_parts, d_parts, pf_parts, vp_parts = [], [], [], [], []
+    p_pre_parts, p_true_parts, db_parts, cs_parts, wv_parts = [], [], [], [], []
+    eff_lg_r, _, _, _ = rt.apply_root_agari_and_twin_gate_np(
+        act["action_logits"], bank["desc_bk"][rii_idx], bank["legal_counts"][rii_idx], tok_r
+    )
     for ch_i, off in enumerate(range(0, int(rii_idx.size), rt.INFONCE_G_BUCKETS[-1])):
         end = min(int(rii_idx.size), off + rt.INFONCE_G_BUCKETS[-1])
         sb_c, seed_c = sb_rii[off:end], (seed ^ ((ch_i + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
@@ -1171,18 +1834,17 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
         wv_all = np.ascontiguousarray(np.concatenate([np.ones((end - off, 1), np.uint8), wvp], 1))
         dup = np.zeros((end - off, k_prop), bool)
         dup[:, 1:] = (wvp == 0) | np.all(wp == wt, axis=(-2, -1))
-        phys = (
-            np.asarray(mext.compute_world_physics_batch(sp, sb_c, w_all, wv_all, True), np.uint32)
-            if models.infonce_use_physics
-            else None
+        phys_all = np.asarray(
+            mext.compute_world_physics_batch(sp, sb_c, w_all, wv_all, True), np.uint32
         )
+        phys_ic = phys_all if models.infonce_use_physics else None
         enc_d = jax.device_put(act["encoded"][off:end], models.sharding)
         sc = rt.score_worlds_infonce_batched(
             models.infonce_jit,
             models.infonce_params,
             enc_d,
             w_all,
-            phys,
+            phys_ic,
             use_physics=models.infonce_use_physics,
             sharding=models.sharding,
         )
@@ -1204,11 +1866,38 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
             s_parts.append(sc[keep])
             l_parts.append(ll_s[keep])
             d_parts.append(dup[keep])
+            pf_parts.append(extract_world_summary_physics_4d(phys_all[keep]))
+            vp_parts.append(wvp[keep] > 0)
+            p_pre_parts.append(phys_all[keep, 1:])
+            p_true_parts.append(phys_all[keep, 0])
+            db_ch = bank["desc_bk"][rii_idx[off:end]][keep]
+            lc_ch = bank["legal_counts"][rii_idx[off:end]][keep]
+            lg_ch = eff_lg_r[off:end][keep]
+            db_parts.append(db_ch)
+            wv_parts.append(wvp[keep])
+            for g_i in range(int(db_ch.shape[0])):
+                cs_g, _ = sv8.build_shortlist(lg_ch[g_i], int(lc_ch[g_i]), 4, 0.01)
+                cs_parts.append(cs_g)
     if not s_parts:
         raise ValueError("No active opponent Riichi snapshots produced valid SafeBayes scores.")
-    cal = fit_infonce_safebayes_calibration(
-        np.concatenate(s_parts), np.concatenate(l_parts), np.concatenate(d_parts)
+    s_cat, l_cat, d_cat = np.concatenate(s_parts), np.concatenate(l_parts), np.concatenate(d_parts)
+    pf_cat, vp_cat = np.concatenate(pf_parts), np.concatenate(vp_parts)
+    cal = fit_infonce_safebayes_calibration(s_cat, l_cat, d_cat)
+    dep_cv = fit_deployment_pool_residual(s_cat, l_cat, pf_cat, vp_cat, k_folds=5, ridge_l2=0.1)
+    p_pre_cat = np.concatenate(p_pre_parts)
+    p_true_cat = np.concatenate(p_true_parts)
+    db_cat = np.concatenate(db_parts)
+    wv_cat = np.concatenate(wv_parts)
+    k_post = min(64, int(p_pre_cat.shape[1]))
+    sc_opt = cal["alpha_star"] * s_cat[:, 1:] + cal["beta_star"] * l_cat[:, 1:]
+    p_post_cat, _, _ = rt.infonce_systematic_resample_np(
+        p_pre_cat, wv_cat, sc_opt, k_post, 1.0, seed ^ 0xA0761D6478BD642F
     )
+    cap_st = shortlist_proposal_capacity_stages(
+        p_pre_cat, p_post_cat, p_true_cat, db_cat, cs_parts, sh_prefixes=(32, 16)
+    )
+    cal["deployment_pool_cv"] = dep_cv
+    cal["capacity_stages"] = cap_st
     cal["elapsed_s"], cal["constructive_tenpai"] = (
         time.monotonic() - t0,
         bool(args.constructive_tenpai),
@@ -1222,6 +1911,13 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
             f"  {k_name:14s} (a={st['alpha']:.3f}, b={st['beta']:.3f}) NLL={st['nll']:.4f} "
             f"top1={100 * st['top1']:.1f}% top5={100 * st['top5']:.1f}% top16={100 * st['top16']:.1f}% "
             f"rank={st['mean_rank']:.2f} ess={st['ess']:.1f}",
+            flush=True,
+        )
+    for arm_nm, ast in dep_cv["cv_arms"].items():
+        print(
+            f"  [dep-cv {arm_nm:15s}] L_dep={ast['l_dep']:.4f} NLL={ast['nll']:.4f} "
+            f"top1={100 * ast['top1']:.1f}% top5={100 * ast['top5']:.1f}% "
+            f"top16={100 * ast['top16']:.1f}% rank={ast['mean_rank']:.2f} ess={ast['ess']:.1f}",
             flush=True,
         )
     if args.json_out:
@@ -1260,6 +1956,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--config-a", default="{}")
     p_cmp.add_argument("--config-b", default="{}")
     p_cmp.add_argument("--rollout-ckpts", default="")
+    p_cmp.add_argument(
+        "--eval-rollout-ckpts",
+        default="",
+        help="Arm-independent rollout portfolio for H_real grading (defaults to --cand-ckpt).",
+    )
     p_cmp.add_argument("--vgrp-ckpt", default="")
     p_cmp.add_argument("--k-eval", type=int, default=16)
     p_cmp.add_argument("--eval-seed", type=int, default=99001)

@@ -3084,6 +3084,15 @@ def _project_v4_constant_sum(
     return v4 - (jnp.mean(v4, axis=-1, keepdims=True) - jnp.mean(u4_f))
 
 
+def eval_ema_warmup_beta(target_beta: float, steps: int) -> float:
+    """Standard EMA warmup ramp: `min(target_beta, (steps + 1) / (steps + 10))`."""
+    b = float(target_beta)
+    if b <= 0.0:
+        return 0.0
+    s = max(0, int(steps))
+    return min(b, float(s + 1) / float(s + 10))
+
+
 class Hydra3TpuTrainer:
     """Ping-pong TPU v6e Pure Zero-RL Trainer with Replay, Frozen League, G1-TV, & CRN Forks."""
 
@@ -3432,6 +3441,7 @@ class Hydra3TpuTrainer:
         self._ema_crn_inited: bool = False
         # Optional decoupled slow evaluation EMA (eval_ema_beta > 0, e.g. 0.996 on 65k dec/gen)
         self._actor_eval_ema: ParamsDict | None = None
+        self._eval_ema_steps: int = 0
         # Optional fused EDM2 dual power-function EMA (arXiv:2312.02696, zero extra JITs/recompiles)
         self._enable_edm2_ema: bool = bool(getattr(rl_cfg, "enable_edm2_ema", False))
         raw_edm2_sigmas = getattr(rl_cfg, "edm2_sigmas", (0.05, 0.10))
@@ -3466,7 +3476,7 @@ class Hydra3TpuTrainer:
             )
         else:
             self._actor_kl_ref = None
-        self._last_kl_ref_gen: int = 0
+        self._last_kl_ref_gen: int = int(rl_cfg.stage_start_gen)
         # v7.2.1 dynamic Decoupled-GAE, dynamic kl_ema cosine anneal, Pion/Hyperball phase switches,
         # and Event-GRU Gen-0/stage-init snapshot for dw1_cos_init / dw2_cos_init telemetry.
         self._use_decoupled_gae_inter: bool = (not rl_cfg.use_vgrp) and (
@@ -3952,6 +3962,7 @@ class Hydra3TpuTrainer:
         palette: tuple[int, int, int] | None = None,
         opp_slot_fixed: int | None = None,
         opp_weights: np.ndarray | None = None,
+        opp_mass: float = 1.0,
         crn_quad_aligned: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Sample hanchan-level `(seat_hero_mask [N, 4] bool, seat_opp_slot [N, 4] i32)` cleanly.
@@ -3960,9 +3971,19 @@ class Hydra3TpuTrainer:
         - Mixed (`p = league_mixed_table_frac`): distinct palette styles across opponent seats
           (random permutation of `(s0, s1, s2)` on `1v3`, random 2 distinct on `2v2`, random 1 on `3v1`).
         - Homogeneous (`1 - p`): picks `s_hom` uniformly (`1/3` each) from `(s0, s1, s2)`.
+        - When `opp_mass < 1.0` (PFSP dominance gate zeroed some slots), scales non-selfplay table
+          probabilities `probs[1:4]` by `opp_mass` and routes the freed mass to `probs[0]` (4-Hero SP).
         """
         rng = self._league_rng
         probs = self._league_probs4
+        m_eff = min(1.0, max(0.0, float(opp_mass)))
+        if m_eff < 1.0:
+            probs_eff = np.empty(4, dtype=np.float64)
+            probs_eff[1:4] = probs[1:4] * m_eff
+            probs_eff[0] = max(0.0, 1.0 - float(np.sum(probs_eff[1:4])))
+            probs_eff = probs_eff / max(float(np.sum(probs_eff)), 1.0e-12)
+        else:
+            probs_eff = probs
         hero_mask = np.ones((n_games, 4), dtype=np.bool_)
         seat_opp_slots = np.full((n_games, 4), -1, dtype=np.int32)
         if n_games <= 0:
@@ -3999,7 +4020,7 @@ class Hydra3TpuTrainer:
 
         if crn_quad_aligned and (n_games % 4 == 0):
             nq = n_games // 4
-            q_types = rng.choice(4, size=nq, p=probs)
+            q_types = rng.choice(4, size=nq, p=probs_eff)
             for q in range(nq):
                 base_slots = _make_base_slots(int(q_types[q]))
                 for k in range(4):
@@ -4008,7 +4029,7 @@ class Hydra3TpuTrainer:
                     hero_mask[4 * q + k] = rolled == -1
             return hero_mask, seat_opp_slots
 
-        g_types = rng.choice(4, size=n_games, p=probs)
+        g_types = rng.choice(4, size=n_games, p=probs_eff)
         for i in range(n_games):
             row_s = _make_base_slots(int(g_types[i]))
             seat_opp_slots[i] = row_s
@@ -4021,6 +4042,7 @@ class Hydra3TpuTrainer:
         *,
         opp_weights: np.ndarray | None = None,
         deficit: np.ndarray | None = None,
+        opp_mass: float = 1.0,
     ) -> None:
         """Initialize persistent per-hanchan `[Bc, 4]` seat/slot state ONCE (never scrambled mid-hanchan!)."""
         C = self.rl_cfg.num_cohorts
@@ -4054,6 +4076,7 @@ class Hydra3TpuTrainer:
                 n_s,
                 palette=self._cohort_palette[c],
                 opp_weights=opp_weights,
+                opp_mass=opp_mass,
                 crn_quad_aligned=crn_al,
             )
             self._seat_hero_mask.append(hm)
@@ -4212,19 +4235,22 @@ class Hydra3TpuTrainer:
                 )
             pool.set_emit_draw_cv37(True)
 
-    def set_eval_actor(self, params: ParamsDict) -> None:
+    def set_eval_actor(self, params: ParamsDict, *, steps: int | None = None) -> None:
         """Initialize or restore decoupled slow eval EMA (separate buffer from `actor_ema`)."""
         p_in = project_s3_equiv_params(params) if self.actor_cfg.enable_s3_equiv else params
         self._actor_eval_ema = jax.tree.map(
             lambda x: jax.device_put(jnp.array(x, copy=True), self.device),
             p_in,
         )
+        if steps is not None:
+            self._eval_ema_steps = max(0, int(steps))
 
     def _resolve_kl_ref_params(
         self,
         state: TrainState,
         *,
         critic_only: bool = False,
+        gen: int | None = None,
     ) -> ParamsDict:
         """Select active KL reference weights with zero extra TPU forward passes."""
         rl_cfg = self.rl_cfg
@@ -4234,6 +4260,8 @@ class Hydra3TpuTrainer:
         if rl_cfg.ref_reset_every > 0:
             if (self._actor_kl_ref is None) and (not critic_only):
                 self._actor_kl_ref = jax.tree.map(jnp.copy, state.actor)
+                if gen is not None:
+                    self._last_kl_ref_gen = max(self._last_kl_ref_gen, int(gen) - 1)
             return self._actor_kl_ref if self._actor_kl_ref is not None else state.actor
         return state.actor_ema
 
@@ -4869,6 +4897,7 @@ class Hydra3TpuTrainer:
             "league_mid_hanchan_scrambles": int(self._league_mid_hanchan_scrambles),
             "last_kl_ref_gen": int(self._last_kl_ref_gen),
             "last_critic_ev": float(self._last_critic_ev),
+            "eval_ema_steps": int(self._eval_ema_steps),
             "edm2_step": int(self._edm2_step),
             "actor_pion_inited": bool(self._actor_pion_inited),
             "critic_pion_inited": bool(self._critic_pion_inited),
@@ -4990,8 +5019,14 @@ class Hydra3TpuTrainer:
                 self._cohort_last_rot_gen != init_rot
             )
         self._league_mid_hanchan_scrambles = int(data.get("league_mid_hanchan_scrambles", 0))
-        self._last_kl_ref_gen = int(data.get("last_kl_ref_gen", 0))
+        self._last_kl_ref_gen = int(data.get("last_kl_ref_gen", self._last_kl_ref_gen))
         self._last_critic_ev = float(data.get("last_critic_ev", self._last_critic_ev))
+        self._eval_ema_steps = int(
+            data.get(
+                "eval_ema_steps",
+                self.actor_opt_steps if self._actor_eval_ema is not None else self._eval_ema_steps,
+            )
+        )
         self._edm2_step = int(data.get("edm2_step", self._edm2_step))
         self._actor_pion_inited = bool(data.get("actor_pion_inited", False))
         self._critic_pion_inited = bool(data.get("critic_pion_inited", False))
@@ -6669,9 +6704,9 @@ class Hydra3TpuTrainer:
                     def _ow_rev_step(carry_ow, xs_ow):
                         gae_ow, ar_ow = carry_ow
                         if use_vgrp_ow:
-                            s_t, bon_t, tdone_t, kdone_t, vgrp_t = xs_ow
+                            s_t, bon_t, tdone_t, kdone_t, lc_t, vgrp_t = xs_ow
                         else:
-                            s_t, bon_t, tdone_t, kdone_t = xs_ow
+                            s_t, bon_t, tdone_t, kdone_t, lc_t = xs_ow
                             vgrp_t = None
                         td_b = tdone_t[:, None]
                         gae_ow = jnp.where(td_b, 0.0, gae_ow)
@@ -6691,15 +6726,24 @@ class Hydra3TpuTrainer:
                             gae_ow = jnp.where(kd_only, c_inter_ow * gae_ow, gae_ow)
                         ar_ow = ar_ow + bon_t
                         trace_ow = ar_ow[b_idx_ow, s_t] + gl_ow * gae_ow[b_idx_ow, s_t]
-                        seat_mask = jax.nn.one_hot(s_t, 4, dtype=jnp.bool_)
+                        is_real_ow = lc_t.astype(jnp.int32) > 1
+                        trace_ow = jnp.where(is_real_ow, trace_ow, jnp.float32(0.0))
+                        seat_mask = jax.nn.one_hot(s_t, 4, dtype=jnp.bool_) & is_real_ow[:, None]
                         gae_ow = jnp.where(seat_mask, trace_ow[:, None], gae_ow)
                         ar_ow = jnp.where(seat_mask, 0.0, ar_ow)
                         return (gae_ow, ar_ow), trace_ow
 
                     ow_xs = (
-                        (actor_seat_tb, bonus4_tb, term_done_tb, kyoku_done_tb, vgrp_rp_tb)
+                        (
+                            actor_seat_tb,
+                            bonus4_tb,
+                            term_done_tb,
+                            kyoku_done_tb,
+                            lc_gae_tb,
+                            vgrp_rp_tb,
+                        )
                         if use_vgrp_ow
-                        else (actor_seat_tb, bonus4_tb, term_done_tb, kyoku_done_tb)
+                        else (actor_seat_tb, bonus4_tb, term_done_tb, kyoku_done_tb, lc_gae_tb)
                     )
                     _, adv_bonus_tb = lax.scan(
                         _ow_rev_step,
@@ -9349,12 +9393,14 @@ class Hydra3TpuTrainer:
                         jnp.zeros((B_tot_v, 4, k_dim_v), dtype=jnp.float32),
                     )
 
+                    lc_i32_v = lc_tb.astype(jnp.int32)
+
                     def _rev_step_prof(carry, xs):
                         tr, ar = carry
                         if vgrp_has_rp_v:
-                            s_t, td_t, kd_t, d_t, vgrp_rp_t = xs
+                            s_t, td_t, kd_t, d_t, lc_t, vgrp_rp_t = xs
                         else:
-                            s_t, td_t, kd_t, d_t = xs
+                            s_t, td_t, kd_t, d_t, lc_t = xs
                             vgrp_rp_t = None
                         td_b = td_t[:, None, None]
                         tr = jnp.where(td_b, 0.0, tr)
@@ -9386,15 +9432,17 @@ class Hydra3TpuTrainer:
                         ar_s = jnp.einsum("bs,bsc->bc", seat_oh, ar)
                         tr_s = jnp.einsum("bs,bsc->bc", seat_oh, tr)
                         x_t = ar_s + decay_v * tr_s
-                        seat_m = seat_oh[:, :, None] > 0.5
+                        is_real_v = lc_t > 1
+                        x_t = jnp.where(is_real_v[:, None], x_t, jnp.float32(0.0))
+                        seat_m = (seat_oh[:, :, None] > 0.5) & is_real_v[:, None, None]
                         tr = jnp.where(seat_m, x_t[:, None, :], tr)
                         ar = jnp.where(seat_m, 0.0, ar)
                         return (tr, ar), x_t
 
                     scan_xs_v = (
-                        (seat_tb, td_tb, kd_tb, dch_tb, vgrp_rp_tb_v)
+                        (seat_tb, td_tb, kd_tb, dch_tb, lc_i32_v, vgrp_rp_tb_v)
                         if vgrp_has_rp_v
-                        else (seat_tb, td_tb, kd_tb, dch_tb)
+                        else (seat_tb, td_tb, kd_tb, dch_tb, lc_i32_v)
                     )
                     _, x_tb = lax.scan(_rev_step_prof, init_carry_v, scan_xs_v, reverse=True)
                     prof_tb_v = _merge_ctb(prof_seat_ns.reshape(num_cohorts_v, T_v, Bc, 4))
@@ -9407,7 +9455,6 @@ class Hydra3TpuTrainer:
                     adv_vr2_tb = adv_raw_f + cv_trace_tb
 
                     slot_k_v = jnp.arange(32, dtype=jnp.int32)[None, None, :]
-                    lc_i32_v = lc_tb.astype(jnp.int32)
                     valid_bk_v = slot_k_v < lc_i32_v[:, :, None]
                     p_raw_v = jnp.where(valid_bk_v, jnp.exp(old_tb.astype(jnp.float32)), 0.0)
                     z_old_v = jnp.sum(p_raw_v, axis=-1)
@@ -10473,9 +10520,13 @@ class Hydra3TpuTrainer:
             edm2_b0: jax.Array | None = None,
             edm2_b1: jax.Array | None = None,
             actor_ema_beta: jax.Array | None = None,
+            eval_ema_beta_in: jax.Array | None = None,
         ):
             eff_actor_ema_b: float | jax.Array = (
                 ema_beta if actor_ema_beta is None else actor_ema_beta
+            )
+            eff_eval_ema_b: float | jax.Array = (
+                eval_ema_beta if eval_ema_beta_in is None else eval_ema_beta_in
             )
             new_actor_ema = (
                 update_ema(actor_ema, actor_p, eff_actor_ema_b)
@@ -10484,7 +10535,7 @@ class Hydra3TpuTrainer:
             )
             if actor_stepped and update_eval_ema:
                 assert actor_eval_ema is not None
-                new_actor_eval_ema = update_ema(actor_eval_ema, actor_p, eval_ema_beta)
+                new_actor_eval_ema = update_ema(actor_eval_ema, actor_p, eff_eval_ema_b)
             else:
                 new_actor_eval_ema = actor_eval_ema
             if eff_update_edm2:
@@ -13651,26 +13702,62 @@ class Hydra3TpuTrainer:
                         eg_args = (events_u32_g, event_lens_g) + tuple(
                             p_dict[k] for k in _EVENT_GRU_KEYS
                         )
+                        want_retro = bool(qcfg_s1.retro_event_pool)
                         eg_f = ro_ops_s1.get("event_gru_fused")
+                        eg_f_eff = (
+                            eg_f.retro
+                            if (want_retro and eg_f is not None and hasattr(eg_f, "retro"))
+                            else eg_f
+                        )
+                        eg_op_40: Any = None
                         if "event_gru_fused_40" in ro_ops_s1:
-                            eg_g_40 = ro_ops_s1["event_gru_fused_40"](*eg_args)[:g_roots]
-                        elif eg_f is not None and hasattr(eg_f, "padded_40"):
-                            eg_g_40 = eg_f.padded_40(*eg_args)[:g_roots]
+                            cand_40 = ro_ops_s1["event_gru_fused_40"]
+                            if bool(getattr(cand_40, "retro_event_pool", False)) == want_retro:
+                                eg_op_40 = cand_40
+                            elif want_retro and hasattr(cand_40, "retro"):
+                                cand_r = cand_40.retro
+                                if bool(getattr(cand_r, "retro_event_pool", False)) == want_retro:
+                                    eg_op_40 = cand_r
+                        if (
+                            eg_op_40 is None
+                            and eg_f_eff is not None
+                            and bool(getattr(eg_f_eff, "retro_event_pool", False)) == want_retro
+                            and hasattr(eg_f_eff, "padded_40")
+                        ):
+                            eg_op_40 = eg_f_eff.padded_40
+                        if eg_op_40 is not None:
+                            eg_g_40 = eg_op_40(*eg_args)[:g_roots]
                         else:
+                            eg_f_fwd = (
+                                eg_f_eff
+                                if (
+                                    eg_f_eff is not None
+                                    and bool(getattr(eg_f_eff, "retro_event_pool", False))
+                                    == want_retro
+                                )
+                                else None
+                            )
                             eg_g_39 = event_gru_forward(
                                 p_dict,
                                 events_u32_g,
                                 event_lens_g,
                                 custom_gru_fn=ro_ops_s1.get("event_gru_recurrence"),
                                 custom_gru_tb_fn=ro_ops_s1.get("event_gru_tb"),
-                                custom_gru_fused_fn=eg_f,
+                                custom_gru_fused_fn=eg_f_fwd,
+                                retro_event_pool=want_retro,
                             )
                             z0 = jnp.zeros((), dtype=eg_g_39.dtype)
                             eg_g_40 = jnp.pad(eg_g_39, ((0, 0), (0, 1), (0, 0)), constant_values=z0)
                         eg_wave_40 = jnp.repeat(eg_g_40, kw_s1, axis=0)
                         eg_wave_39 = eg_wave_40[:, :SEQ_LEN, :]
-                        ops_bcast["event_gru_fused_40"] = lambda *_a: eg_wave_40
-                        ops_bcast["event_gru_fused"] = lambda *_a: eg_wave_39
+                        from .search_opd_tpu import _CachedEventGruOp
+
+                        bcast_40 = _CachedEventGruOp(eg_wave_40, retro_event_pool=want_retro)
+                        bcast_39 = _CachedEventGruOp(
+                            eg_wave_39, retro_event_pool=want_retro, padded_40=bcast_40
+                        )
+                        ops_bcast["event_gru_fused_40"] = bcast_40
+                        ops_bcast["event_gru_fused"] = bcast_39
                         ev_pass, el_pass = events_u32_g, event_lens_g
                     out = forward_model(
                         p_dict,
@@ -14929,14 +15016,16 @@ class Hydra3TpuTrainer:
         )
         use_league = (len(opp_list) > 0) and (self._league_eff_opp_frac > 0.0)
         opp_w_norm: np.ndarray | None = None
+        opp_mass: float = 1.0
         if (
-            len(opp_list) > 1
+            len(opp_list) > 0
             and league_opp_weights is not None
             and len(league_opp_weights) == len(opp_list)
         ):
             w_arr = np.maximum(np.asarray(league_opp_weights, dtype=np.float64), 0.0)
             w_sum = float(np.sum(w_arr))
-            if w_sum > 0.0:
+            opp_mass = min(1.0, max(0.0, w_sum))
+            if len(opp_list) > 1 and w_sum > 0.0:
                 opp_w_norm = w_arr / w_sum
 
         is_native_pool = type(pool).__module__ == "_mahcu_tpu_ext"
@@ -15185,7 +15274,7 @@ class Hydra3TpuTrainer:
         )
         if use_league:
             self._ensure_persistent_league_state(
-                len(opp_list), opp_weights=opp_w_norm, deficit=deficit_arr
+                len(opp_list), opp_weights=opp_w_norm, deficit=deficit_arr, opp_mass=opp_mass
             )
             assert self._seat_hero_mask is not None and self._seat_opp_slot is not None
             rot_g = max(0, int(rl_cfg.league_rotate_gens))
@@ -17071,6 +17160,7 @@ class Hydra3TpuTrainer:
                                 len(opp_list),
                                 palette=self._cohort_palette[cohort_idx],
                                 opp_weights=opp_w_norm,
+                                opp_mass=opp_mass,
                                 crn_quad_aligned=True,
                             )
                             self._crn_quad_pending_masks[q_key] = (hm4, sos4, 1)
@@ -17088,6 +17178,7 @@ class Hydra3TpuTrainer:
                         len(opp_list),
                         palette=self._cohort_palette[cohort_idx],
                         opp_weights=opp_w_norm,
+                        opp_mass=opp_mass,
                         crn_quad_aligned=False,
                     )
                     self._seat_hero_mask[cohort_idx][done_idx] = new_hm
@@ -17330,7 +17421,9 @@ class Hydra3TpuTrainer:
 
         # 1. Wave-8.5C Zero-Gather Pack + Static-EMA lax.scan Dual-EMA Sweep + Boot/GAE + Critic Slab
         t_sw0 = time.perf_counter()
-        kl_ref_params = self._resolve_kl_ref_params(state, critic_only=bool(sched["critic_only"]))
+        kl_ref_params = self._resolve_kl_ref_params(
+            state, critic_only=bool(sched["critic_only"]), gen=gen
+        )
         actor_ema_ro = self._with_actor_ro(kl_ref_params, cache_kind="actor_ema")
         privq_ema_ro = self._with_privq_ro(state.privq_ema)
 
@@ -18940,6 +19033,14 @@ class Hydra3TpuTrainer:
         del draw_cv37_onpol_bundle
         has_cstar_stats = bool(cstar_nums and cstar_dens)
         actor_ema_beta_d = _put_one(np.float32(sched["actor_ema_beta"]), self._sharding)
+        eval_ema_beta_d: jax.Array | None = (
+            _put_one(
+                np.float32(eval_ema_warmup_beta(float(rl_cfg.eval_ema_beta), self._eval_ema_steps)),
+                self._sharding,
+            )
+            if update_eval_ema
+            else None
+        )
         eog_fn = self._get_end_of_gen_finalize_fn(
             actor_stepped=actor_stepped,
             update_eval_ema=update_eval_ema,
@@ -18985,6 +19086,7 @@ class Hydra3TpuTrainer:
             edm2_b0_d,
             edm2_b1_d,
             actor_ema_beta_d,
+            eval_ema_beta_d,
         )
         if update_edm2_ema:
             assert new_edm2_0 is not None and new_edm2_1 is not None
@@ -18992,9 +19094,10 @@ class Hydra3TpuTrainer:
         del edm2_ema_0_in, edm2_ema_1_in, edm2_b0_d, edm2_b1_d, new_edm2_0, new_edm2_1
         if rl_cfg.eval_ema_beta > 0.0:
             if self._actor_eval_ema is None:
-                self.set_eval_actor(actor_ema)
+                self.set_eval_actor(actor_ema, steps=0)
             elif update_eval_ema:
                 self._actor_eval_ema = new_eval_ema
+                self._eval_ema_steps += 1
         if actor_stepped:
             if actor_ro_w is not None:
                 self._actor_ro_cache = (actor_p, actor_ro_w)

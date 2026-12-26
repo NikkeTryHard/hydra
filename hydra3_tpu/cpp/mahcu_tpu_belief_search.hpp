@@ -567,37 +567,52 @@ inline YakuValue eval_seat_yaku(
     );
 }
 
-// Recover discards beyond kMaxRiverTiles (24) from action_history so river overflow never
-// drops unseen-tile subtractions or genbutsu/furiten bits. Zero overhead when dc <= 24.
-template <typename Fn>
-inline void for_each_river_overflow_discard(const State& s, int p, Fn&& fn) noexcept {
-    const int dc = static_cast<int>(s.players.discard_counts[p]);
-    if (dc <= kMaxRiverTiles) {
-        return;
+using hydra3::tpu_host::for_each_river_overflow_discard;
+
+// Exact analytical Ron payout settlement matching mahcu/rules.hpp:1022-1047, including Pao
+// 50/50 split + honba on pao.liable (and per-yakuman Pao split when enabled). Returns exact
+// raw points paid by loser (for expected_ron_pts accumulation).
+inline int apply_analytical_ron_payment(
+    const State& st,
+    const RuleConfig& rules,
+    int winner,
+    int loser,
+    int dlr,
+    int score_pts,
+    int hb_pts,
+    int kyo_pts,
+    bool is_yak,
+    i32 yak_fan,
+    i32 sc[4]
+) noexcept {
+    const PaoInfo pao = (is_yak && rules.enable_pao) ? pao_info(st, winner, rules) : PaoInfo{};
+    sc[winner] += score_pts + hb_pts + kyo_pts;
+    if (!pao.active) {
+        const int loser_pay = score_pts + hb_pts;
+        sc[loser] -= loser_pay;
+        return loser_pay;
     }
-    const int rstep = std::min<int>(s.round.round_step, kActionHistoryLength);
-    int seen_disc = 0;
-    for (int hi = 0; hi < rstep; ++hi) {
-        const int ep = static_cast<int>(s.round.action_history[0][hi]);
-        const int ea = static_cast<int>(s.round.action_history[1][hi]) & 0x7F;
-        const int tg = static_cast<int>(s.round.action_history[2][hi]);
-        if (ep == p && tg >= 0 && ea >= 0 && ea < kTileTypesWithRed) {
-            if (seen_disc >= kMaxRiverTiles) {
-                bool claimed = false;
-                if (hi + 1 < rstep) {
-                    const int np = static_cast<int>(s.round.action_history[0][hi + 1]);
-                    const int na = static_cast<int>(s.round.action_history[1][hi + 1]) & 0x7F;
-                    if (np != p &&
-                        (na == kActionPon || na == kActionPonRed || na == kActionOpenKan ||
-                         is_chi_action(na))) {
-                        claimed = true;
-                    }
-                }
-                fn(ea, claimed);
-            }
-            ++seen_disc;
-        }
+    int liable_pay = 0;
+    int discarder_pay = 0;
+    if (rules.enable_per_yakuman_pao) {
+        const i32 pao_mult = clamp_int(pao.pao_yakuman_mult, 0, yak_fan);
+        const i32 non_pao_mult = yak_fan - pao_mult;
+        const bool op_dlr = (winner == dlr);
+        const int pao_pts = pao_mult > 0
+            ? win_score(yaku_score(pao_mult, 0, rules.enable_kiriage_mangan), op_dlr) * 100
+            : 0;
+        const int non_pao_pts = non_pao_mult > 0
+            ? win_score(yaku_score(non_pao_mult, 0, rules.enable_kiriage_mangan), op_dlr) * 100
+            : 0;
+        liable_pay = (pao_pts / 2) + hb_pts;
+        discarder_pay = (pao_pts / 2) + non_pao_pts;
+    } else {
+        liable_pay = (score_pts / 2) + hb_pts;
+        discarder_pay = score_pts / 2;
     }
+    sc[pao.liable] -= liable_pay;
+    sc[loser] -= discarder_pay;
+    return discarder_pay + ((pao.liable == loser) ? liable_pay : 0);
 }
 
 inline void collect_public_unseen(
@@ -708,7 +723,7 @@ inline void sinkhorn_6_4x37(
             q[z][t] = (rc[z] > 0 && ru[t] > 0) ? std::max(w[z][t], 1.0e-6F) : 0.0F;
         }
     }
-    for (int it = 0; it < 6; ++it) {
+    for (int it = 0; it < 12; ++it) {
         for (int t = 0; t < 37; ++t) {
             const float cs = q[0][t] + q[1][t] + q[2][t] + q[3][t];
             if (ru[t] > 0 && cs > 1.0e-12F) {
@@ -728,6 +743,15 @@ inline void sinkhorn_6_4x37(
                 for (int t = 0; t < 37; ++t) {
                     q[z][t] *= sc;
                 }
+            }
+        }
+    }
+    for (int t = 0; t < 37; ++t) {
+        const float cs = q[0][t] + q[1][t] + q[2][t] + q[3][t];
+        if (ru[t] > 0 && cs > 1.0e-12F) {
+            const float sc = static_cast<float>(ru[t]) / cs;
+            for (int z = 0; z < 4; ++z) {
+                q[z][t] *= sc;
             }
         }
     }
@@ -1052,7 +1076,18 @@ inline bool repair_riichi_world_swar(
             const float* b1_row = b1_4x37 + static_cast<std::size_t>(z) * 37U;
             for (int f = 0; f < 34; ++f) {
                 const int rf = red_slot(f);
-                const float raw_p = b1_row[f] + ((rf >= 0) ? b1_row[rf] : 0.0F);
+                float raw_p = b1_row[f];
+                if (rf >= 0) {
+                    const int cb = static_cast<int>(w4[0][f]) + static_cast<int>(w4[1][f]) +
+                        static_cast<int>(w4[2][f]) + static_cast<int>(w4[3][f]);
+                    const int cr = static_cast<int>(w4[0][rf]) + static_cast<int>(w4[1][rf]) +
+                        static_cast<int>(w4[2][rf]) + static_cast<int>(w4[3][rf]);
+                    if (cb + cr > 0) {
+                        raw_p = (static_cast<float>(cb) * b1_row[f] +
+                                 static_cast<float>(cr) * b1_row[rf]) /
+                            static_cast<float>(cb + cr);
+                    }
+                }
                 const float safe_p = (std::isfinite(raw_p) && raw_p > 1.0e-5F) ? raw_p : 1.0e-5F;
                 log_b1_z[f] = std::log(safe_p);
             }
@@ -1336,7 +1371,18 @@ inline void refine_non_riichi_shanten_swar(
             const float* b1_row = b1_4x37 + static_cast<std::size_t>(z) * 37U;
             for (int f = 0; f < 34; ++f) {
                 const int rf = red_slot(f);
-                const float raw_p = b1_row[f] + ((rf >= 0) ? b1_row[rf] : 0.0F);
+                float raw_p = b1_row[f];
+                if (rf >= 0) {
+                    const int cb = static_cast<int>(w4[0][f]) + static_cast<int>(w4[1][f]) +
+                        static_cast<int>(w4[2][f]) + static_cast<int>(w4[3][f]);
+                    const int cr = static_cast<int>(w4[0][rf]) + static_cast<int>(w4[1][rf]) +
+                        static_cast<int>(w4[2][rf]) + static_cast<int>(w4[3][rf]);
+                    if (cb + cr > 0) {
+                        raw_p = (static_cast<float>(cb) * b1_row[f] +
+                                 static_cast<float>(cr) * b1_row[rf]) /
+                            static_cast<float>(cb + cr);
+                    }
+                }
                 const float safe_p = (std::isfinite(raw_p) && raw_p > 1.0e-5F) ? raw_p : 1.0e-5F;
                 log_b1_z[f] = std::log(safe_p);
             }
@@ -1840,8 +1886,7 @@ inline bool sample_constructive_tenpai_hand(
             }
         }
         if (feasible) {
-            const float base_w = std::max(wp_34[f], 1.0e-5F);
-            cand_wp[f] = (cf > 0) ? base_w : (base_w * 0.10F);
+            cand_wp[f] = std::max(wp_34[f], 1.0e-5F);
             cand_wsum += cand_wp[f];
         }
     }
@@ -2093,15 +2138,14 @@ inline void sample_one_conserved_world_raw(
                 wb1[z][t] = 1.0F;
             }
         } else {
-            const float ic = 1.0F / std::max(1.0F, static_cast<float>(rc[z]));
             const float* b1_row = b1_4x37 + static_cast<std::size_t>(z) * 37U;
             if (!pow_b1) {
                 for (int t = 0; t < 37; ++t) {
-                    wb1[z][t] = std::max(b1_row[t] * ic, 1.0e-5F);
+                    wb1[z][t] = std::max(b1_row[t], 1.0e-6F);
                 }
             } else {
                 for (int t = 0; t < 37; ++t) {
-                    wb1[z][t] = std::pow(std::max(b1_row[t] * ic, 1.0e-5F), inv_t);
+                    wb1[z][t] = std::pow(std::max(b1_row[t], 1.0e-6F), inv_t);
                 }
             }
         }
@@ -2215,11 +2259,24 @@ inline void sample_one_conserved_world_raw(
             const int rk = wf % 9;
             int c1[4], c2[4], nc = 0;
             float cs[4], ct = 0.0F;
+            auto wb1_face = [&](int z, int f) noexcept -> float {
+                const int rf = red_slot(f);
+                if (rf >= 0) {
+                    const int cb = ru[f];
+                    const int cr = ru[rf];
+                    if (cb + cr > 0) {
+                        return (static_cast<float>(cb) * wb1[z][f] +
+                                static_cast<float>(cr) * wb1[z][rf]) /
+                            static_cast<float>(cb + cr);
+                    }
+                }
+                return wb1[z][f];
+            };
             auto add = [&](int a, int b) {
                 if ((a == b) ? (av(a) >= 2) : (av(a) >= 1 && av(b) >= 1)) {
                     c1[nc] = a;
                     c2[nc] = b;
-                    cs[nc] = wb1[o][a] * wb1[o][b];
+                    cs[nc] = wb1_face(o, a) * wb1_face(o, b);
                     ct += cs[nc++];
                 }
             };
@@ -2247,9 +2304,15 @@ inline void sample_one_conserved_world_raw(
             }
             if (rk >= 1) {
                 wb1[o][wf - 1] *= 1.8F;
+                if (const int rf = red_slot(wf - 1); rf >= 0) {
+                    wb1[o][rf] *= 1.8F;
+                }
             }
             if (rk <= 7) {
                 wb1[o][wf + 1] *= 1.8F;
+                if (const int rf = red_slot(wf + 1); rf >= 0) {
+                    wb1[o][rf] *= 1.8F;
+                }
             }
         } else if (rc[o] >= 1 && av(wf) >= 1) {
             take_f(o, wf);
@@ -2455,6 +2518,11 @@ inline bool inject_world_into_state_cpu(
             }
         }
     }
+    // Scrub hidden Double-Ron decisions & pre-computed Ron payouts/ura-dora across all 4 seats.
+    for (int p = 0; p < kPlayers; ++p) {
+        s.pending_winners[p] = false;
+        s.pending_rewards[p] = 0.0F;
+    }
 
     int tot_kan = 0;
     for (int p = 0; p < kPlayers; ++p) {
@@ -2537,9 +2605,6 @@ inline bool inject_world_into_state_cpu(
         s.players.fu[seat][col] = yv.fu;
     };
     for (int p = 0; p < kPlayers; ++p) {
-        if (p != hero && s.pending_winners[p]) {
-            continue;
-        }
         s.players.has_yaku[p][0] = s.players.has_yaku[p][1] = false;
         s.players.fan[p][0] = s.players.fan[p][1] = s.players.fu[p][0] = s.players.fu[p][1] = 0;
         if (p != hero) {
@@ -2552,8 +2617,6 @@ inline bool inject_world_into_state_cpu(
         set_yk(hero, kWinCurrentTile, tgt, true);
     }
     const int last_p = s.round.last_player;
-    const bool post_ron = s.pending_winners[0] || s.pending_winners[1] || s.pending_winners[2] ||
-        s.pending_winners[3];
     if (!has_tgt || last_p < 0 || last_p >= kPlayers) {
         return wall_complete;
     }
@@ -2561,6 +2624,8 @@ inline bool inject_world_into_state_cpu(
     const bool h_ron = s.legal_action_mask[kActionRon] != 0U;
     const bool h_pon = s.legal_action_mask[kActionPon] || s.legal_action_mask[kActionPonRed] ||
         s.legal_action_mask[kActionOpenKan];
+    const bool special_abort_block = rules.enable_special_abortive_draw &&
+        (mahcu::is_four_wind_draw(s) || mahcu::is_four_kan_draw(s));
     bool is_ankan = false;
     if (kan_decl) {
         for (int m = 0; m < std::min<int>(s.players.meld_counts[last_p], kMaxMelds); ++m) {
@@ -2571,7 +2636,7 @@ inline bool inject_world_into_state_cpu(
     }
     for (int rel = 1; rel <= 3; ++rel) {
         const int opp = (hero + rel) & 3;
-        if (opp == last_p || s.pending_winners[opp]) {
+        if (opp == last_p) {
             continue;
         }
         bool ank_ok = true;
@@ -2581,8 +2646,7 @@ inline bool inject_world_into_state_cpu(
             ank_ok = rules.enable_kokushi_ankan_chankan && s.players.meld_counts[opp] == 0 &&
                 ((belief_detail::kokushi_mask(h34) >> static_cast<u32>(tt)) & 1ULL) != 0ULL;
         }
-        const bool ron_open =
-            h_ron && (((opp - last_p + 4) & 3) > dist_h) && (!post_ron || rules.allow_double_ron);
+        const bool ron_open = h_ron && (((opp - last_p + 4) & 3) > dist_h);
         if (s.players.can_win[opp][tt] && !is_furiten(s.players, opp) && ank_ok) {
             if (ron_open) {
                 set_yk(opp, kWinCurrentTile, tgt, true);
@@ -2595,7 +2659,7 @@ inline bool inject_world_into_state_cpu(
                 s.players.furiten_by_pass[opp] = true;
             }
         }
-        if (!post_ron && !kan_decl && !s.round.is_haitei && !live_wall_is_empty(s) &&
+        if (!kan_decl && !s.round.is_haitei && !live_wall_is_empty(s) && !special_abort_block &&
             !s.players.riichi[opp]) {
             u8 tmp[kMaxActions];
             if (h_ron && !h_pon) {
@@ -2612,7 +2676,7 @@ inline bool inject_world_into_state_cpu(
             }
         }
     }
-    if (!kan_decl && !post_ron && !live_wall_is_empty(s)) {
+    if (!kan_decl && !live_wall_is_empty(s)) {
         const int dix = (s.round.per_seat_queues != 0U) ? peek_seat_draw_ix(
                                                               s.round.deck,
                                                               s.round.seat_draw_cnt,
@@ -2626,7 +2690,7 @@ inline bool inject_world_into_state_cpu(
         if (nt >= 0 && nt < 37 && s.players.can_win[left_p][to_tile_type(nt)]) {
             set_yk(left_p, kWinNextDraw, nt, false);
         }
-    } else if (kan_decl && !post_ron && tot_kan < kMaxKansPerRound) {
+    } else if (kan_decl && tot_kan < kMaxKansPerRound) {
         // P1-09: Rebuild kan declarer's kWinNextDraw against THIS world's injected Rinshan tile
         // and post-pass kan-dora/ura-dora flips (matching rules.hpp kan()/pass()/draw_rinshan()).
         const int rix = kRinshanIndex + tot_kan;
@@ -2750,7 +2814,8 @@ inline WorldsPrivAndDealInResult inject_worlds_priv_extra_and_dealin(
         dora_rows(rules, ind, ura, drows);
         const bool is_houtei = root.round.is_haitei || live_wall_is_empty(root);
         u64 rm[3] = {};
-        i32 p100[3][34] = {}, p100r[3][3] = {};
+        u64 yak_m[3] = {};
+        i32 p100[3][34] = {}, p100r[3][3] = {}, yak_fan[3][34] = {};
         for (int o = 0; o < 3; ++o) {
             const int op = (hero + 1 + o) & 3;
             if (is_furiten(st.players, op)) {
@@ -2782,6 +2847,10 @@ inline WorldsPrivAndDealInResult inject_worlds_priv_extra_and_dealin(
                 const i32 fan = yv.fan + (yak ? 0 : (ipp + dr + (is_houtei ? 1 : 0)));
                 p100[o][t] = win_score(yaku_score(fan, fu, rules.enable_kiriage_mangan), op_dlr);
                 rm[o] |= 1ULL << static_cast<u32>(t);
+                if (yak) {
+                    yak_m[o] |= 1ULL << static_cast<u32>(t);
+                    yak_fan[o][t] = fan;
+                }
                 oc[t][o] += 1.0F;
                 if (const int sr = belief_detail::red_suit(t); sr >= 0) {
                     const i32 fr = yak ? fan : (fan + (rules.use_red_fives ? 1 : 0));
@@ -2814,11 +2883,23 @@ inline WorldsPrivAndDealInResult inject_worlds_priv_extra_and_dealin(
                     continue;
                 }
                 const int op = (hero + 1 + o) & 3;
-                const int pay = (red5 && sr >= 0 ? p100r[o][sr] : p100[o][t]) * 100 +
-                    ((first || rules.multi_ron_all_honba) ? hb * 300 : 0);
-                sc[hero] -= pay;
-                sc[op] += pay + (first ? kyo * 1000 : 0);
-                tot += pay;
+                const int score_pts = (red5 && sr >= 0 ? p100r[o][sr] : p100[o][t]) * 100;
+                const int hb_pts = (first || rules.multi_ron_all_honba) ? hb * 300 : 0;
+                const int kyo_pts = first ? kyo * 1000 : 0;
+                const bool is_yak = ((yak_m[o] & bit) != 0ULL);
+                tot += belief_detail::apply_analytical_ron_payment(
+                    st,
+                    rules,
+                    op,
+                    hero,
+                    dlr,
+                    score_pts,
+                    hb_pts,
+                    kyo_pts,
+                    is_yak,
+                    is_yak ? yak_fan[o][t] : 0,
+                    sc
+                );
                 dw = dw || (op == dlr);
                 first = false;
                 if (!rules.allow_double_ron) {
@@ -3213,8 +3294,7 @@ public:
                 }
                 const int skw = in.src_kw_g_k ? in.src_kw_g_k[gk] : k;
                 const int cix = in.copy_idx_g_k ? in.copy_idx_g_k[gk] : 0;
-                const u64 salt = (static_cast<u64>(g) << 32U) ^
-                    (static_cast<u64>(static_cast<u32>(skw)) << 16U) ^
+                const u64 salt = (static_cast<u64>(static_cast<u32>(skw)) << 16U) ^
                     static_cast<u64>(static_cast<u32>(cix));
                 const u64 wseed = splitmix64(in.wave_seed ^ splitmix64(salt ^ 0x574F524C44ULL));
                 const u64 cseed = splitmix64(in.wave_seed ^ splitmix64(salt ^ 0xC0271E5EEDULL));
@@ -3334,8 +3414,7 @@ public:
                 }
                 const int skw = in.src_kw_g_k ? in.src_kw_g_k[gk] : k;
                 const int cix = in.copy_idx_g_k ? in.copy_idx_g_k[gk] : 0;
-                const u64 salt = (static_cast<u64>(g) << 32U) ^
-                    (static_cast<u64>(static_cast<u32>(skw)) << 16U) ^
+                const u64 salt = (static_cast<u64>(static_cast<u32>(skw)) << 16U) ^
                     static_cast<u64>(static_cast<u32>(cix));
                 const u64 wseed = splitmix64(in.wave_seed ^ splitmix64(salt ^ 0x574F524C44ULL));
                 const u64 cseed = splitmix64(in.wave_seed ^ splitmix64(salt ^ 0xC0271E5EEDULL));
@@ -5198,8 +5277,6 @@ inline void build_fast_priv_extra_root_ctx(
     const bool has_tgt = (tgt >= 0 && tgt < kTileTypesWithRed);
     const bool kan_decl = root.round.kan_declared;
     const int last_p = root.round.last_player;
-    const bool post_ron = root.pending_winners[0] || root.pending_winners[1] ||
-        root.pending_winners[2] || root.pending_winners[3];
     const bool claim_valid = has_tgt && last_p >= 0 && last_p < kPlayers;
     const int dist_h = claim_valid ? ((hero - last_p + 4) & 3) : 0;
     const int tt = has_tgt ? to_tile_type(tgt) : -1;
@@ -5259,9 +5336,8 @@ inline void build_fast_priv_extra_root_ctx(
         });
         const u64 pr_disc = compute_opp_pass_furiten_mask(root, op);
         ctx.opp_base_fur_mask[o] = rmask | pr_disc;
-        ctx.has_claim_fur_check[o] = claim_valid && op != last_p && !root.pending_winners[op];
-        ctx.claim_ron_open[o] =
-            h_ron && (((op - last_p + 4) & 3) > dist_h) && (!post_ron || rules.allow_double_ron);
+        ctx.has_claim_fur_check[o] = claim_valid && op != last_p;
+        ctx.claim_ron_open[o] = h_ron && (((op - last_p + 4) & 3) > dist_h);
     }
 }
 
@@ -5702,8 +5778,10 @@ inline u64 eval_world_dealin_swar(
     const int hb = root.round.honba;
     const int kyo = root.round.kyotaku;
     u64 rm[3] = {};
+    u64 yak_m[3] = {};
     i32 p100[3][34] = {};
     i32 p100r[3][3] = {};
+    i32 yak_fan[3][34] = {};
     for (int o = 0; o < 3; ++o) {
         if (!opp_live[o]) {
             continue;
@@ -5726,6 +5804,10 @@ inline u64 eval_world_dealin_swar(
             const i32 fan = yv.fan + (yak ? 0 : (ipp + dr + (ctx.is_houtei ? 1 : 0)));
             p100[o][t] = win_score(yaku_score(fan, fu, rules.enable_kiriage_mangan), op_dlr);
             rm[o] |= 1ULL << static_cast<u32>(t);
+            if (yak) {
+                yak_m[o] |= 1ULL << static_cast<u32>(t);
+                yak_fan[o][t] = fan;
+            }
             if (const int sr = red_suit(t); sr >= 0) {
                 const i32 fr = yak ? fan : (fan + (rules.use_red_fives ? 1 : 0));
                 p100r[o][sr] = win_score(yaku_score(fr, fu, rules.enable_kiriage_mangan), op_dlr);
@@ -5760,11 +5842,23 @@ inline u64 eval_world_dealin_swar(
                 continue;
             }
             const int op = (hero + 1 + o) & 3;
-            const int pay = (red5 && sr >= 0 ? p100r[o][sr] : p100[o][t]) * 100 +
-                ((first || rules.multi_ron_all_honba) ? hb * 300 : 0);
-            sc[hero] -= pay;
-            sc[op] += pay + (first ? kyo * 1000 : 0);
-            tot += pay;
+            const int score_pts = (red5 && sr >= 0 ? p100r[o][sr] : p100[o][t]) * 100;
+            const int hb_pts = (first || rules.multi_ron_all_honba) ? hb * 300 : 0;
+            const int kyo_pts = first ? kyo * 1000 : 0;
+            const bool is_yak = ((yak_m[o] & bit) != 0ULL);
+            tot += apply_analytical_ron_payment(
+                root,
+                rules,
+                op,
+                hero,
+                dlr,
+                score_pts,
+                hb_pts,
+                kyo_pts,
+                is_yak,
+                is_yak ? yak_fan[o][t] : 0,
+                sc
+            );
             dw = dw || (op == dlr);
             first = false;
             if (!rules.allow_double_ron) {
@@ -6533,8 +6627,10 @@ inline InjectWorldsBatchResult inject_worlds_priv_extra_and_dealin_batch(
                     iw[p] = static_cast<u8>(root.round.init_wind[p] & 3);
                 }
                 u64 rm[3] = {};
+                u64 yak_m[3] = {};
                 i32 p100[3][34] = {};
                 i32 p100r[3][3] = {};
+                i32 yak_fan[3][34] = {};
                 for (int o = 0; o < 3; ++o) {
                     const int op = (hero + 1 + o) & 3;
                     if (is_furiten(st.players, op)) {
@@ -6569,6 +6665,10 @@ inline InjectWorldsBatchResult inject_worlds_priv_extra_and_dealin_batch(
                         p100[o][t] =
                             win_score(yaku_score(fan, fu, rules.enable_kiriage_mangan), op_dlr);
                         rm[o] |= 1ULL << static_cast<u32>(t);
+                        if (yak) {
+                            yak_m[o] |= 1ULL << static_cast<u32>(t);
+                            yak_fan[o][t] = fan;
+                        }
                         if (const int sr = belief_detail::red_suit(t); sr >= 0) {
                             const i32 fr = yak ? fan : (fan + (rules.use_red_fives ? 1 : 0));
                             p100r[o][sr] =
@@ -6600,11 +6700,23 @@ inline InjectWorldsBatchResult inject_worlds_priv_extra_and_dealin_batch(
                             continue;
                         }
                         const int op = (hero + 1 + o) & 3;
-                        const int pay = (red5 && sr >= 0 ? p100r[o][sr] : p100[o][t]) * 100 +
-                            ((first || rules.multi_ron_all_honba) ? hb * 300 : 0);
-                        sc[hero] -= pay;
-                        sc[op] += pay + (first ? kyo * 1000 : 0);
-                        tot += pay;
+                        const int score_pts = (red5 && sr >= 0 ? p100r[o][sr] : p100[o][t]) * 100;
+                        const int hb_pts = (first || rules.multi_ron_all_honba) ? hb * 300 : 0;
+                        const int kyo_pts = first ? kyo * 1000 : 0;
+                        const bool is_yak = ((yak_m[o] & bit) != 0ULL);
+                        tot += belief_detail::apply_analytical_ron_payment(
+                            st,
+                            rules,
+                            op,
+                            hero,
+                            dlr,
+                            score_pts,
+                            hb_pts,
+                            kyo_pts,
+                            is_yak,
+                            is_yak ? yak_fan[o][t] : 0,
+                            sc
+                        );
                         dw = dw || (op == dlr);
                         first = false;
                         if (!rules.allow_double_ron) {
@@ -7433,7 +7545,8 @@ inline LiveWallLe3BatchResult eval_live_wall_le3_batch(
                 dora_indicators_for_state(st_k, ind, ura);
                 dora_rows(rules, ind, ura, drows);
                 u64 rm[3] = {};
-                i32 p100[3][34] = {}, p100r[3][3] = {};
+                u64 yak_m[3] = {};
+                i32 p100[3][34] = {}, p100r[3][3] = {}, yak_fan[3][34] = {};
                 int opp_ten_bits = 0;
                 for (int o = 0; o < 3; ++o) {
                     const int op = (hero + 1 + o) & 3;
@@ -7476,6 +7589,10 @@ inline LiveWallLe3BatchResult eval_live_wall_le3_batch(
                         p100[o][t] =
                             win_score(yaku_score(fan, fu, rules.enable_kiriage_mangan), op_dlr);
                         rm[o] |= 1ULL << static_cast<u32>(t);
+                        if (yak) {
+                            yak_m[o] |= 1ULL << static_cast<u32>(t);
+                            yak_fan[o][t] = fan;
+                        }
                         if (const int sr = belief_detail::red_suit(t); sr >= 0) {
                             const i32 fr = yak ? fan : (fan + (rules.use_red_fives ? 1 : 0));
                             p100r[o][sr] =
@@ -7517,11 +7634,25 @@ inline LiveWallLe3BatchResult eval_live_wall_le3_batch(
                                         continue;
                                     }
                                     const int op = (hero + 1 + o) & 3;
-                                    const int pay =
-                                        (is_r5 && sr >= 0 ? p100r[o][sr] : p100[o][f]) * 100 +
-                                        ((first || rules.multi_ron_all_honba) ? hb * 300 : 0);
-                                    sc[hero] -= pay;
-                                    sc[op] += pay + (first ? kyo * 1000 : 0);
+                                    const int score_pts =
+                                        (is_r5 && sr >= 0 ? p100r[o][sr] : p100[o][f]) * 100;
+                                    const int hb_pts =
+                                        (first || rules.multi_ron_all_honba) ? hb * 300 : 0;
+                                    const int kyo_pts = first ? kyo * 1000 : 0;
+                                    const bool is_yak = ((yak_m[o] & bit) != 0ULL);
+                                    (void)belief_detail::apply_analytical_ron_payment(
+                                        st_k,
+                                        rules,
+                                        op,
+                                        hero,
+                                        dlr,
+                                        score_pts,
+                                        hb_pts,
+                                        kyo_pts,
+                                        is_yak,
+                                        is_yak ? yak_fan[o][f] : 0,
+                                        sc
+                                    );
                                     dw = dw || (op == dlr);
                                     first = false;
                                     if (!rules.allow_double_ron) {
@@ -7542,21 +7673,52 @@ inline LiveWallLe3BatchResult eval_live_wall_le3_batch(
                                             .util[hero];
                             }
                         } else {
-                            // Exact conditional Keiten Ryuukyoku!
+                            // Exact conditional Nagashi Mangan / Keiten Ryuukyoku!
                             const bool h_ten =
                                 out.keiten_tenpai_mask
                                     .ptr[gu * 32U + static_cast<std::size_t>(a)] != 0U;
                             const int full_m = opp_ten_bits | (h_ten ? (1 << hero) : 0);
-                            const int n_ten = std::popcount(static_cast<unsigned>(full_m));
                             i32 sc[4];
                             for (int p = 0; p < 4; ++p) {
                                 sc[p] = root.round.score[p] * 100;
                             }
-                            if (n_ten > 0 && n_ten < 4) {
-                                const int gain = 3000 / n_ten;
-                                const int loss = 3000 / (4 - n_ten);
-                                for (int p = 0; p < 4; ++p) {
-                                    sc[p] += (((full_m >> p) & 1) != 0) ? gain : -loss;
+                            bool nag_flags[kPlayers];
+                            bool any_nag = false;
+                            for (int p = 0; p < kPlayers; ++p) {
+                                bool nf = root.players.has_nagashi_mangan[p];
+                                if (p == hero) {
+                                    nf = nf && mahcu::is_terminal_or_honor(f);
+                                }
+                                nag_flags[p] = nf;
+                                if (rules.enable_nagashi_mangan && nf) {
+                                    any_nag = true;
+                                }
+                            }
+                            if (any_nag) {
+                                for (int w = 0; w < kPlayers; ++w) {
+                                    if (!nag_flags[w]) {
+                                        continue;
+                                    }
+                                    i32 pay100[kPlayers] = {};
+                                    mahcu::tsumo_payments(
+                                        w,
+                                        dlr,
+                                        mahcu::yaku_score(5, 30),
+                                        0,
+                                        pay100
+                                    );
+                                    for (int p = 0; p < kPlayers; ++p) {
+                                        sc[p] += pay100[p] * 100;
+                                    }
+                                }
+                            } else {
+                                const int n_ten = std::popcount(static_cast<unsigned>(full_m));
+                                if (n_ten > 0 && n_ten < 4) {
+                                    const int gain = 3000 / n_ten;
+                                    const int loss = 3000 / (4 - n_ten);
+                                    for (int p = 0; p < 4; ++p) {
+                                        sc[p] += (((full_m >> p) & 1) != 0) ? gain : -loss;
+                                    }
                                 }
                             }
                             const bool dlr_ten = (((full_m >> dlr) & 1) != 0);
@@ -7604,7 +7766,7 @@ inline LiveWallLe3BatchResult eval_live_wall_le3_batch(
                         st_a.round.honba,
                         vr2_detail::compute_live_wall(st_a)
                     );
-                    for (int step_i = 0; step_i < 24 && !ended_k; ++step_i) {
+                    for (int step_i = 0; step_i < 64 && !ended_k; ++step_i) {
                         const int act_m = lw3_detail::choose_endgame_le3_action(tables, st_a);
                         const int pr_m = st_a.round.round;
                         const int ph_m = st_a.round.honba;

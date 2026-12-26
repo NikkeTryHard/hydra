@@ -5,7 +5,7 @@
 //! Ryuuiisou, which only involves Sou and Green Dragon, and dora indicator wraparound within
 //! each suit).
 
-use super::mahjax_wire::{ACTION_WIDTH, TILE_FACES, TILE_WITH_RED};
+use super::mahjax_wire::{ACTION_WIDTH, TILE_FACES, TILE_WITH_RED, tile37_face};
 use super::mahjax_wire_v71::{TOKEN_ELEMS_V71, TOKEN_WIDTH_V71};
 use crate::replay_v72::H3BcV72RawDecision;
 use crate::rng::{SPLITMIX_GAMMA, SPLITMIX_MUL1, SPLITMIX_SEED_XOR, splitmix64_finalize};
@@ -371,36 +371,66 @@ fn permute_hand37_u8(hand: &mut [u8; TILE_WITH_RED], p: [usize; 3]) {
     }
 }
 
-/// Evaluates the Ryuuiisou safety guard on a raw omniscient v7.2 decision snapshot.
+/// Evaluates the strictly public Ryuuiisou safety guard (§2.4.5, B-2c) on a raw v7.2 decision
+/// snapshot, matching `mahcu::v72_s3_full_perm_allowed` bit-for-bit.
 ///
-/// Counts green tiles (`2s, 3s, 4s, 6s, 8s, Hatsu`; excluding `5s`/`5sr`) across each seat's
-/// concealed hand (`all_hands_with_red[s]`) plus melds (`pub.meld_faces[s][m][..cnt]`).
-/// Returns `S3GuardMode::MpOnly` when any seat holds `>= 6` green tiles, else `S3GuardMode::FullS3`.
+/// Inspects ONLY strictly public information (Hero's hand `pub.hero_hand_with_red` plus all 4
+/// seats' public melds and rivers — NEVER concealed opponent hands `all_hands_with_red[opp]`)
+/// so S_3 augmentation cannot induce a Bayesian Souzu prior skew on B1/B2/PrivQ targets.
+/// Returns `S3GuardMode::MpOnly` when:
+///   - Hero holds `>= 6` green tiles (`2s, 3s, 4s, 6s, 8s, Hatsu`; excluding `5s`/`5sr`) across
+///     hand + melds, OR
+///   - Any opponent displays `>= 6` green tiles in public melds, OR
+///   - Any opponent displays a pure-green open meld (`>= 3` green, `0` non-green melds) with
+///     `>= 6` exclusively non-green river discards (`0` green discards).
+///
+/// Otherwise returns `S3GuardMode::FullS3`.
 pub fn raw_decision_s3_guard_mode(dec: &H3BcV72RawDecision) -> S3GuardMode {
-    let mut max_green = 0u32;
-    for s in 0..4usize {
-        let mut green = 0u32;
-        for &f in &GREEN_FACES {
-            green += u32::from(dec.all_hands_with_red[s][f]);
-        }
-        let ml = usize::from(dec.r#pub.meld_len[s]).min(dec.r#pub.meld_faces[s].len());
+    let actor = usize::from(dec.r#pub.seat & 3);
+    for p in 0..4usize {
+        let mut meld_green = 0u32;
+        let mut meld_non_green = 0u32;
+        let ml = usize::from(dec.r#pub.meld_len[p]).min(dec.r#pub.meld_faces[p].len());
         for m in 0..ml {
-            let cnt = meld_tile_count(dec.r#pub.meld_kind[s][m]);
-            for &face in dec.r#pub.meld_faces[s][m].iter().take(cnt) {
+            let cnt = meld_tile_count(dec.r#pub.meld_kind[p][m]);
+            for &face in dec.r#pub.meld_faces[p][m].iter().take(cnt) {
                 if is_green_face(usize::from(face)) {
-                    green += 1;
+                    meld_green += 1;
+                } else {
+                    meld_non_green += 1;
                 }
             }
         }
-        if green > max_green {
-            max_green = green;
+        if p == actor {
+            let mut hero_green = meld_green;
+            for &f in &GREEN_FACES {
+                hero_green += u32::from(dec.r#pub.hero_hand_with_red[f]);
+            }
+            if hero_green >= 6 {
+                return S3GuardMode::MpOnly;
+            }
+        } else {
+            if meld_green >= 6 {
+                return S3GuardMode::MpOnly;
+            }
+            if meld_green >= 3 && meld_non_green == 0 {
+                let mut river_green = 0u32;
+                let mut river_non_green = 0u32;
+                let rl = usize::from(dec.r#pub.river_len[p]).min(dec.r#pub.river_tile37[p].len());
+                for &t37 in &dec.r#pub.river_tile37[p][..rl] {
+                    if is_green_face(usize::from(tile37_face(t37))) {
+                        river_green += 1;
+                    } else {
+                        river_non_green += 1;
+                    }
+                }
+                if river_green == 0 && river_non_green >= 6 {
+                    return S3GuardMode::MpOnly;
+                }
+            }
         }
     }
-    if max_green >= 6 {
-        S3GuardMode::MpOnly
-    } else {
-        S3GuardMode::FullS3
-    }
+    S3GuardMode::FullS3
 }
 
 /// Applies exact S_3 suit permutation `perm_id` (`0..6`) in-place to a raw omniscient
@@ -478,7 +508,7 @@ mod tests {
     use super::*;
     use crate::decompress::read_mjai_file;
     use crate::mahjax_wire::{
-        ACTION_COUNT, KIND_ANKAN, KIND_CHI, KIND_DAIMINKAN, KIND_KAKAN, KIND_PON, tile37_face,
+        ACTION_COUNT, KIND_ANKAN, KIND_CHI, KIND_DAIMINKAN, KIND_KAKAN, KIND_PON,
     };
     use crate::mjai_serve::H3MjaiPublicState;
     use crate::replay_v71::replay_mjai_jsonl_v71;
@@ -1215,54 +1245,61 @@ mod tests {
             final_scores4: [25000; 4],
         };
 
-        // 1. max_green == 5 in hand (even with 5s, 5sr, 1s, 7s, 9s, Haku, Chun) -> FullS3.
+        // 1. Hero holds 5 green tiles (even with 5s, 5sr, 1s, 7s, 9s, Haku, Chun) -> FullS3.
         let mut d = empty();
-        d.all_hands_with_red[0][19] = 1; // 2s
-        d.all_hands_with_red[0][20] = 1; // 3s
-        d.all_hands_with_red[0][21] = 1; // 4s
-        d.all_hands_with_red[0][23] = 1; // 6s
-        d.all_hands_with_red[0][32] = 1; // Hatsu (total 5 green)
-        d.all_hands_with_red[0][22] = 3; // 5s (NOT green)
-        d.all_hands_with_red[0][36] = 1; // 5sr (NOT green)
-        d.all_hands_with_red[0][18] = 1; // 1s (NOT green)
-        d.all_hands_with_red[0][24] = 1; // 7s (NOT green)
-        d.all_hands_with_red[0][26] = 1; // 9s (NOT green)
-        d.all_hands_with_red[0][31] = 1; // Haku (NOT green)
-        d.all_hands_with_red[0][33] = 1; // Chun (NOT green)
+        d.r#pub.seat = 0;
+        for &t in &[19, 20, 21, 23, 32] {
+            d.r#pub.hero_hand_with_red[t] = 1;
+            d.all_hands_with_red[0][t] = 1;
+        }
+        d.r#pub.hero_hand_with_red[22] = 3; // 5s (NOT green)
+        d.r#pub.hero_hand_with_red[36] = 1; // 5sr (NOT green)
+        d.r#pub.hero_hand_with_red[18] = 1; // 1s (NOT green)
+        d.r#pub.hero_hand_with_red[24] = 1; // 7s (NOT green)
+        d.r#pub.hero_hand_with_red[26] = 1; // 9s (NOT green)
+        d.r#pub.hero_hand_with_red[31] = 1; // Haku (NOT green)
+        d.r#pub.hero_hand_with_red[33] = 1; // Chun (NOT green)
         assert_eq!(raw_decision_s3_guard_mode(&d), S3GuardMode::FullS3);
 
-        // Adding 1 more green tile (8s -> total 6 green) flips to MpOnly.
+        // Adding 1 more green tile in Hero's hand (8s -> total 6 green) flips to MpOnly.
+        d.r#pub.hero_hand_with_red[25] = 1;
         d.all_hands_with_red[0][25] = 1;
         assert_eq!(raw_decision_s3_guard_mode(&d), S3GuardMode::MpOnly);
 
-        // 2. 5 green in EVERY seat simultaneously -> max_green == 5 -> FullS3.
-        let mut split = empty();
-        for hand in &mut split.all_hands_with_red {
-            hand[19] = 2;
-            hand[23] = 2;
-            hand[32] = 1;
+        // 2. Concealed opponent green hands MUST NOT restrict S3 (zero hidden-hand prior skew!).
+        let mut opp_hidden = empty();
+        opp_hidden.r#pub.seat = 0;
+        for opp_hand in opp_hidden.all_hands_with_red.iter_mut().skip(1) {
+            opp_hand[19] = 3; // 3x 2s
+            opp_hand[20] = 3; // 3x 3s
+            opp_hand[21] = 3; // 3x 4s
+            opp_hand[32] = 3; // 3x Hatsu (12 concealed green each!)
         }
-        assert_eq!(raw_decision_s3_guard_mode(&split), S3GuardMode::FullS3);
+        assert_eq!(raw_decision_s3_guard_mode(&opp_hidden), S3GuardMode::FullS3);
 
-        // 3. Hand + open melds on a NON-hero seat: 2 in hand + Pon of 6s (3) = 5 -> FullS3,
+        // 3. Hero hand + Hero public melds: 2 in hand + Pon of 6s (3) = 5 -> FullS3,
         //    even when unused slot [3] contains a green face (proves Pon reads only 3 slots!).
-        let mut meld_dec = empty();
-        meld_dec.r#pub.seat = 0;
-        meld_dec.all_hands_with_red[2][25] = 2; // 2x 8s in opponent seat 2 hand
-        meld_dec.r#pub.meld_len[2] = 1;
-        meld_dec.r#pub.meld_kind[2][0] = KIND_PON as u8;
-        meld_dec.r#pub.meld_faces[2][0] = [23, 23, 23, 19]; // 3x 6s; slot 3 unused garbage
-        assert_eq!(raw_decision_s3_guard_mode(&meld_dec), S3GuardMode::FullS3);
+        let mut hero_meld = empty();
+        hero_meld.r#pub.seat = 2;
+        hero_meld.r#pub.hero_hand_with_red[25] = 2; // 2x 8s in Hero seat 2 hand
+        hero_meld.all_hands_with_red[2][25] = 2;
+        hero_meld.r#pub.meld_len[2] = 1;
+        hero_meld.r#pub.meld_kind[2][0] = KIND_PON as u8;
+        hero_meld.r#pub.meld_faces[2][0] = [23, 23, 23, 19]; // 3x 6s; slot 3 unused garbage
+        assert_eq!(raw_decision_s3_guard_mode(&hero_meld), S3GuardMode::FullS3);
 
-        // 3 in hand + Chi 2s-3s-4s (3) = 6 -> MpOnly.
-        meld_dec.all_hands_with_red[2][25] = 3;
-        meld_dec.r#pub.meld_kind[2][0] = KIND_CHI as u8;
-        meld_dec.r#pub.meld_faces[2][0] = [19, 20, 21, 0];
-        assert_eq!(raw_decision_s3_guard_mode(&meld_dec), S3GuardMode::MpOnly);
+        // 3 in Hero hand + Chi 2s-3s-4s (3) = 6 -> MpOnly.
+        hero_meld.r#pub.hero_hand_with_red[25] = 3;
+        hero_meld.all_hands_with_red[2][25] = 3;
+        hero_meld.r#pub.meld_kind[2][0] = KIND_CHI as u8;
+        hero_meld.r#pub.meld_faces[2][0] = [19, 20, 21, 0];
+        assert_eq!(raw_decision_s3_guard_mode(&hero_meld), S3GuardMode::MpOnly);
 
-        // 4. Kan melds (Daiminkan=6, Ankan=7, Kakan=8) count all 4 slots: 2 hand + 4 kan = 6.
+        // 4. Hero Kan melds (Daiminkan=6, Ankan=7, Kakan=8) count all 4 slots: 2 hand + 4 kan = 6.
         for kan_kind in [KIND_DAIMINKAN as u8, KIND_ANKAN as u8, KIND_KAKAN as u8] {
             let mut kd = empty();
+            kd.r#pub.seat = 3;
+            kd.r#pub.hero_hand_with_red[19] = 2;
             kd.all_hands_with_red[3][19] = 2;
             kd.r#pub.meld_len[3] = 1;
             kd.r#pub.meld_kind[3][0] = kan_kind;
@@ -1272,13 +1309,51 @@ mod tests {
                 S3GuardMode::MpOnly,
                 "kan_kind={kan_kind}"
             );
-            kd.all_hands_with_red[3][19] = 1; // 1 + 4 = 5 -> FullS3
+            kd.r#pub.hero_hand_with_red[19] = 1; // 1 + 4 = 5 -> FullS3
+            kd.all_hands_with_red[3][19] = 1;
             assert_eq!(
                 raw_decision_s3_guard_mode(&kd),
                 S3GuardMode::FullS3,
                 "kan_kind={kan_kind} at 5"
             );
         }
+
+        // 5. Opponent public green melds >= 6 -> MpOnly (even with zero river discards).
+        let mut opp_pub = empty();
+        opp_pub.r#pub.seat = 0;
+        opp_pub.r#pub.meld_len[1] = 2;
+        opp_pub.r#pub.meld_kind[1][0] = KIND_PON as u8;
+        opp_pub.r#pub.meld_faces[1][0] = [32, 32, 32, 0]; // 3x Hatsu
+        opp_pub.r#pub.meld_kind[1][1] = KIND_CHI as u8;
+        opp_pub.r#pub.meld_faces[1][1] = [19, 20, 21, 0]; // 2s-3s-4s -> total 6 public green
+        assert_eq!(raw_decision_s3_guard_mode(&opp_pub), S3GuardMode::MpOnly);
+
+        // 6. Opponent pure-green open meld (>= 3 green, 0 non-green) + >= 6 non-green river
+        //    discards (0 green discards) -> MpOnly; < 6 or any green discard or mixed meld -> FullS3.
+        let mut opp_river = empty();
+        opp_river.r#pub.seat = 0;
+        opp_river.r#pub.meld_len[1] = 1;
+        opp_river.r#pub.meld_kind[1][0] = KIND_PON as u8;
+        opp_river.r#pub.meld_faces[1][0] = [23, 23, 23, 0]; // 3x 6s (pure green)
+        opp_river.r#pub.river_len[1] = 5;
+        opp_river.r#pub.river_tile37[1][..5].copy_from_slice(&[0, 1, 9, 22, 36]); // includes 5s/5sr
+        assert_eq!(raw_decision_s3_guard_mode(&opp_river), S3GuardMode::FullS3);
+
+        opp_river.r#pub.river_len[1] = 6;
+        opp_river.r#pub.river_tile37[1][5] = 27; // East (6th non-green discard) -> MpOnly
+        assert_eq!(raw_decision_s3_guard_mode(&opp_river), S3GuardMode::MpOnly);
+
+        // A single green river discard breaks the pure non-green river signature -> FullS3.
+        opp_river.r#pub.river_len[1] = 7;
+        opp_river.r#pub.river_tile37[1][6] = 19; // 2s (green)
+        assert_eq!(raw_decision_s3_guard_mode(&opp_river), S3GuardMode::FullS3);
+
+        // Mixed non-green meld also prevents the 3-green + 6-river trigger -> FullS3.
+        opp_river.r#pub.river_len[1] = 6;
+        opp_river.r#pub.meld_len[1] = 2;
+        opp_river.r#pub.meld_kind[1][1] = KIND_PON as u8;
+        opp_river.r#pub.meld_faces[1][1] = [0, 0, 0, 0]; // 3x 1m (non-green)
+        assert_eq!(raw_decision_s3_guard_mode(&opp_river), S3GuardMode::FullS3);
     }
 
     fn permute_mjai_tile_str_s3(s: &str, perm_id: usize) -> String {

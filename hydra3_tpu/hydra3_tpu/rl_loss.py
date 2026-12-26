@@ -1706,9 +1706,9 @@ def compute_vr2_trace_and_gram(
     def _rev_step(carry, xs):
         tr, ar = carry
         if vgrp_has_rp:
-            s_t, td_t, kd_t, d_t, vgrp_rp_t = xs
+            s_t, td_t, kd_t, d_t, lc_t, vgrp_rp_t = xs
         else:
-            s_t, td_t, kd_t, d_t = xs
+            s_t, td_t, kd_t, d_t, lc_t = xs
             vgrp_rp_t = None
         td_b = td_t[:, None, None]
         tr = jnp.where(td_b, 0.0, tr)
@@ -1739,15 +1739,17 @@ def compute_vr2_trace_and_gram(
         ar_s = jnp.einsum("bs,bsc->bc", seat_oh, ar)
         tr_s = jnp.einsum("bs,bsc->bc", seat_oh, tr)
         x_t = ar_s + decay * tr_s
-        seat_m = seat_oh[:, :, None] > 0.5
+        is_real = lc_t > 1
+        x_t = jnp.where(is_real[:, None], x_t, jnp.float32(0.0))
+        seat_m = (seat_oh[:, :, None] > 0.5) & is_real[:, None, None]
         tr = jnp.where(seat_m, x_t[:, None, :], tr)
         ar = jnp.where(seat_m, 0.0, ar)
         return (tr, ar), x_t
 
     scan_xs = (
-        (actor_seat_tb, term_done_tb, kyoku_done_tb, delta_all_tb, kyoku_vgrp_rp_abs)
+        (actor_seat_tb, term_done_tb, kyoku_done_tb, delta_all_tb, lc_i32, kyoku_vgrp_rp_abs)
         if vgrp_has_rp
-        else (actor_seat_tb, term_done_tb, kyoku_done_tb, delta_all_tb)
+        else (actor_seat_tb, term_done_tb, kyoku_done_tb, delta_all_tb, lc_i32)
     )
     _, x_tb = lax.scan(
         _rev_step,
@@ -3446,7 +3448,7 @@ def actor_minibatch_loss(
             and valid_bk is not None
         )
         # Forward-KL Kickstarting over ALL active hero turns (including win turns, not masked by
-        # mask_win_reg): exact logit gradient is (ks_beta / n_hero) * (pi_bk - p_ks_bk), no T^2.
+        # mask_win_reg): exact logit gradient is (ks_beta / pg_denom) * (pi_bk - p_ks_bk), no T^2.
         ks_beta_f = lax.stop_gradient(jnp.asarray(ks_beta, dtype=jnp.float32))
         ks_lp_sg = lax.stop_gradient(ks_teacher_logp.astype(jnp.float32))
         p_ks_raw = jnp.where(valid_bk, jnp.exp(ks_lp_sg), jnp.float32(0.0))
@@ -3464,7 +3466,7 @@ def actor_minibatch_loss(
             jnp.where(ks_pos, p_ks_bk * (ks_lp_safe - logp_ks_safe), jnp.float32(0.0)),
             axis=-1,
         )
-        l_ks = ks_beta_f * (jnp.sum(jnp.where(ks_row_ok, kl_ks_b, jnp.float32(0.0))) / n_hero)
+        l_ks = ks_beta_f * (jnp.sum(jnp.where(ks_row_ok, kl_ks_b, jnp.float32(0.0))) / pg_denom)
 
         n_ks_ok = jnp.sum(ks_row_ok.astype(jnp.float32))
         ks_kl_fwd = lax.stop_gradient(
@@ -3488,7 +3490,7 @@ def actor_minibatch_loss(
         g_ks_bk = lax.stop_gradient(
             jnp.where(
                 valid_bk & ks_row_ok[:, None],
-                (ks_beta_f / n_hero) * (pi_bk - p_ks_bk),
+                (ks_beta_f / pg_denom) * (pi_bk - p_ks_bk),
                 jnp.float32(0.0),
             )
         )
@@ -4726,12 +4728,23 @@ def privq_fork_pair_loss(
                 privq_params["event_gru.gru_bh"],
                 privq_params["event_gru.w_out_proj"],
             )
+            want_retro = bool(cfg.retro_event_pool)
+            eg_op_40: Any = None
             if "event_gru_fused_40" in ops:
-                eg_40 = ops["event_gru_fused_40"](*eg_args)
-            elif (ops.get("event_gru_fused") is not None) and hasattr(
-                ops["event_gru_fused"], "padded_40"
-            ):
-                eg_40 = ops["event_gru_fused"].padded_40(*eg_args)
+                cand_40 = ops["event_gru_fused_40"]
+                if bool(getattr(cand_40, "retro_event_pool", False)) == want_retro:
+                    eg_op_40 = cand_40
+                elif want_retro and hasattr(cand_40, "retro"):
+                    cand_r = cand_40.retro
+                    if bool(getattr(cand_r, "retro_event_pool", False)) == want_retro:
+                        eg_op_40 = cand_r
+            if eg_op_40 is None and ops.get("event_gru_fused") is not None:
+                eg_f = ops["event_gru_fused"]
+                eg_op = eg_f.retro if (want_retro and hasattr(eg_f, "retro")) else eg_f
+                if bool(getattr(eg_op, "retro_event_pool", False)) == want_retro:
+                    eg_op_40 = getattr(eg_op, "padded_40", None)
+            if eg_op_40 is not None:
+                eg_40 = eg_op_40(*eg_args)
             else:
                 from .kernels.event_gru_vmem import event_gru_fused_vmem
 
@@ -4742,6 +4755,7 @@ def privq_fork_pair_loss(
                     fp32_matmul=False,
                     interpret=use_interpret,
                     return_padded_40=True,
+                    retro_event_pool=want_retro,
                 )
         stem_kw: dict[str, Any] = {"tokens_priv_extra_bf16": tok_priv}
         if tok_ext is not None and _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"):

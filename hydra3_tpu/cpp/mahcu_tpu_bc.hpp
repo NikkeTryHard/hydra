@@ -1002,7 +1002,7 @@ private:
         mahcu::i8* d_tmp
     ) const noexcept {
         const auto ru = static_cast<std::size_t>(row);
-        hydra3::v72::v72_bc_raw_to_mahcu_state(raw, st);
+        hydra3::v72::v72_bc_raw_to_mahcu_state(raw, st, &tables_, rules_);
 
         mahcu::ShantenOutV71 sh{};
         V72SharedForV73 v73_shared{};
@@ -1129,7 +1129,7 @@ private:
         mahcu::i8* d_tmp
     ) const noexcept {
         const auto ru = static_cast<std::size_t>(row);
-        hydra3::v72::v72_bc_raw_to_mahcu_state(raw, st);
+        hydra3::v72::v72_bc_raw_to_mahcu_state(raw, st, &tables_, rules_);
 
         mahcu::ShantenOutV71 sh{};
         V72SharedForV73 v73_shared{};

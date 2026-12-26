@@ -97,7 +97,7 @@ from hydra3_tpu.model import (
     forward_model,
 )
 from hydra3_tpu.optim import OptState, init_opt_state, optimizer_step
-from hydra3_tpu.rl_loss import hlgauss_target_probs, unpack_b2_bits
+from hydra3_tpu.rl_loss import critic_perm24_ce_loss, hlgauss_target_probs, unpack_b2_bits
 from hydra3_tpu.s3_symmetry import project_s3_equiv_params
 from hydra3_tpu.safetensors_io import (
     compute_canary_logit_hash,
@@ -181,6 +181,12 @@ class BcTrainConfig:
             raise ValueError(f"opt_mode must be 'adamw', 'muon', or 'pion', got {self.opt_mode!r}")
         if not (0.0 <= self.label_smoothing <= 1.0):
             raise ValueError(f"label_smoothing must be in [0, 1], got {self.label_smoothing}")
+        if not bool(self.privq_factorization_a):
+            raise ValueError(
+                "privq_factorization_a=False is forbidden in Human BC: "
+                "populate_unseen_pool_and_dora fills the unseen deck in sorted tile order 0..36, "
+                "which corrupts the split live/dead-wall bag under Factorization-B."
+            )
         if not (0.0 < self.adam_beta2 < 1.0):
             raise ValueError(f"adam_beta2 must be in (0, 1), got {self.adam_beta2}")
 
@@ -425,6 +431,7 @@ def build_model_configs(
     readout_mode: str | None = None,
     readout_tile_slots: int | None = None,
     retro_event_pool: bool = False,
+    critic_perm24: bool = False,
 ) -> tuple[V72ModelConfig, V72ModelConfig]:
     """Construct aligned Actor and PrivQCritic `V72ModelConfig`s for Human BC."""
     actor_base = V72ModelConfig.from_preset(
@@ -457,6 +464,7 @@ def build_model_configs(
         enable_s3_equiv=actor_cfg.enable_s3_equiv,
         directed_graph_bias=actor_cfg.directed_graph_bias,
         enable_cand_direct=False,
+        critic_perm24=bool(critic_perm24),
         retro_event_pool=bool(actor_cfg.retro_event_pool),
     )
     return actor_cfg, privq_cfg
@@ -541,6 +549,8 @@ def build_bc_ckpt_metadata(
     if cfg.uses_per_tile_readout:
         meta["readout_mode"] = str(cfg.readout_mode)
         meta["readout_tile_slots"] = str(int(cfg.readout_tile_slots))
+    if cfg.is_priv_qcritic and cfg.critic_perm24:
+        meta["critic_perm24"] = "1"
     if cfg.retro_event_pool:
         meta["retro_event_pool"] = "true"
     if (not cfg.is_priv_qcritic) and has_cand_target:
@@ -1141,11 +1151,21 @@ def privq_bc_microbatch_loss(
             jnp.float32(1.0) / jnp.maximum(eff_denoms.v_seat_w, jnp.float32(1.0e-30)),
             jnp.float32(0.0),
         )
-        log_pv = jax.nn.log_softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
-        v_ce_b4 = -jnp.sum(rk4_oh * log_pv, axis=-1)
-        sum_w_v_ce = jnp.sum(jnp.where(v_valid, v_w * v_ce_b4, jnp.float32(0.0)))
         sum_w_v_seat = jnp.sum(v_w)
-        l_v_ce = sum_w_v_ce * inv_v_w
+        if privq_cfg.uses_critic_perm24 and (out.perm24_logits is not None):
+            rk4_tgt_masked = jnp.where(v_valid[..., None], rk4_oh, jnp.float32(0.0))
+            l_v_ce_micro = critic_perm24_ce_loss(
+                out.rank4_logits,
+                out.perm24_logits,
+                rk4_tgt_masked,
+            )
+            sum_w_v_ce = l_v_ce_micro * sum_w_v_seat
+            l_v_ce = sum_w_v_ce * inv_v_w
+        else:
+            log_pv = jax.nn.log_softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
+            v_ce_b4 = -jnp.sum(rk4_oh * log_pv, axis=-1)
+            sum_w_v_ce = jnp.sum(jnp.where(v_valid, v_w * v_ce_b4, jnp.float32(0.0)))
+            l_v_ce = sum_w_v_ce * inv_v_w
         total_loss = total_loss + jnp.float32(bc_cfg.critic_rank4_weight) * l_v_ce
 
     l_v_hlg = jnp.float32(0.0)
@@ -2005,6 +2025,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--directed-graph-bias", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--cand-direct", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument(
+        "--critic-perm24",
+        action="store_true",
+        default=False,
+        help="Replace PrivQ ValueHead rank4 [16, W] with standalone 24-perm Birkhoff head [24, W].",
+    )
+    p.add_argument(
         "--retro-event-pool",
         action="store_true",
         default=False,
@@ -2446,6 +2472,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             readout_mode=args.readout_mode,
             readout_tile_slots=int(args.readout_tile_slots),
             retro_event_pool=bool(args.retro_event_pool),
+            critic_perm24=bool(args.critic_perm24),
         )
         if actor_cfg.uses_per_tile_readout and float(args.cand_target_weight) > 0.0:
             raise ValueError(

@@ -71,6 +71,11 @@ def is_simbav2_row_unit(key: str) -> bool:
     return key in ("critic.w_sb1", "critic.w_sb2")
 
 
+def _is_belief_key(key: str) -> bool:
+    """Return True for auxiliary belief-head parameters whose WD/L2-Init gate on nonzero grad."""
+    return key.startswith("belief.")
+
+
 def param_allows_wd(key: str) -> bool:
     """Return False for RMSNorm gammas, biases (including readout.b_*), AttnRes queries, recurrent params, scalar gates, SimBaV2 unit-sphere weights, and CUDA-exempt embeddings.
 
@@ -434,6 +439,7 @@ def _cautious_adamw_tensor(
     skip_nf: jax.Array | None = None,
     cautious_mask: bool = False,
     cautious_wd: bool = False,
+    gate_wd_on_nonzero_grad: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Clean decoupled AdamW (default) with optional Cautious mask/WD (128-element warp groups).
 
@@ -470,7 +476,14 @@ def _cautious_adamw_tensor(
         u = u_raw
 
     if wd > 0.0:
-        wd_term = jnp.where((u * wf) > 0.0, lr * wd * wf, 0.0) if cautious_wd else (lr * wd * wf)
+        if gate_wd_on_nonzero_grad:
+            has_grad = jnp.any(gf != 0.0)
+            wd_cond = (has_grad & ((u * wf) > 0.0)) if cautious_wd else has_grad
+            wd_term = jnp.where(wd_cond, lr * wd * wf, 0.0)
+        else:
+            wd_term = (
+                jnp.where((u * wf) > 0.0, lr * wd * wf, 0.0) if cautious_wd else (lr * wd * wf)
+            )
     else:
         wd_term = 0.0
     w_new = wf - lr * u - wd_term
@@ -517,12 +530,14 @@ def _cautious_adamw_packed(
     has_lr_mult = has_dynamic_mult or bool(
         key_lr_mults and any(abs(float(key_lr_mults.get(k, 1.0)) - 1.0) > 1.0e-7 for k in keys)
     )
+    has_gated_wd = (wd > 0.0) and any(_is_belief_key(k) and param_allows_wd(k) for k in keys)
     w_parts: list[jax.Array] = []
     g_parts: list[jax.Array] = []
     m_parts: list[jax.Array] = []
     v_parts: list[jax.Array] = []
     grp_valid_parts: list[np.ndarray] = []
     wd_mask_parts: list[np.ndarray] = []
+    wd_mask_jax_parts: list[jax.Array] = []
     lr_mult_np_parts: list[np.ndarray] = []
     lr_mult_jax_parts: list[jax.Array] = []
     meta: list[tuple[str, int, int, tuple[int, ...], jnp.dtype]] = []
@@ -564,7 +579,13 @@ def _cautious_adamw_packed(
         m_parts.append(mf)
         v_parts.append(vf)
         grp_valid_parts.append(gv)
-        wd_mask_parts.append(wm)
+        if has_gated_wd:
+            wm_j = jnp.asarray(wm, dtype=jnp.bool_)
+            if allow_wd and _is_belief_key(k):
+                wm_j = wm_j & jnp.any(gf != 0.0)
+            wd_mask_jax_parts.append(wm_j)
+        else:
+            wd_mask_parts.append(wm)
 
     W = jnp.concatenate(w_parts, axis=0).reshape(-1, 128)
     G = jnp.concatenate(g_parts, axis=0).reshape(-1, 128)
@@ -599,8 +620,12 @@ def _cautious_adamw_packed(
     else:
         lr_eff = lr
     if wd > 0.0:
-        wd_mask = jnp.asarray(np.concatenate(wd_mask_parts, axis=0), dtype=jnp.bool_).reshape(
-            -1, 128
+        wd_mask = (
+            jnp.concatenate(wd_mask_jax_parts, axis=0).reshape(-1, 128)
+            if has_gated_wd
+            else jnp.asarray(np.concatenate(wd_mask_parts, axis=0), dtype=jnp.bool_).reshape(
+                -1, 128
+            )
         )
         wd_active = (wd_mask & ((U * W) > 0.0)) if cautious_wd else wd_mask
         wd_term = jnp.where(wd_active, lr_eff * wd * W, 0.0)
@@ -684,6 +709,7 @@ def _cautious_adamw_update(
             skip_nf=skip_nf,
             cautious_mask=cautious_mask,
             cautious_wd=cautious_wd,
+            gate_wd_on_nonzero_grad=_is_belief_key(k),
         )
         upd_p[k] = w_o
         upd_m[k] = m_o
@@ -1103,9 +1129,12 @@ def optimizer_step(
                         lr_k_aw = lr
                     w_old_f = base_params[k].astype(jnp.float32)
                     w_init_f = l2_init_params[k].astype(jnp.float32)
-                    w_dec = new_params[k].astype(jnp.float32) - (lr_k_aw * l2_wd_j) * (
-                        w_old_f - w_init_f
-                    )
+                    l2_step_aw = (lr_k_aw * l2_wd_j) * (w_old_f - w_init_f)
+                    if _is_belief_key(k):
+                        l2_step_aw = jnp.where(
+                            jnp.any(clipped_grads[k] != 0.0), l2_step_aw, jnp.float32(0.0)
+                        )
+                    w_dec = new_params[k].astype(jnp.float32) - l2_step_aw
                     new_params[k] = jnp.where(
                         has_nf, base_params[k], w_dec.astype(base_params[k].dtype)
                     )
@@ -1320,9 +1349,12 @@ def optimizer_step(
                         lr_k_rb = lr
                     w_old_f = base_params[k].astype(jnp.float32)
                     w_init_f = l2_init_params[k].astype(jnp.float32)
-                    w_dec = new_params[k].astype(jnp.float32) - (lr_k_rb * l2_wd_j) * (
-                        w_old_f - w_init_f
-                    )
+                    l2_step_rb = (lr_k_rb * l2_wd_j) * (w_old_f - w_init_f)
+                    if _is_belief_key(k):
+                        l2_step_rb = jnp.where(
+                            jnp.any(clipped_grads[k] != 0.0), l2_step_rb, jnp.float32(0.0)
+                        )
+                    w_dec = new_params[k].astype(jnp.float32) - l2_step_rb
                     new_params[k] = jnp.where(
                         has_nf, base_params[k], w_dec.astype(base_params[k].dtype)
                     )

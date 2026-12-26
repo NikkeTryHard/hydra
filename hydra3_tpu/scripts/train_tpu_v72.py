@@ -20,6 +20,7 @@ import dataclasses
 import hashlib
 import inspect
 import json
+import math
 import os
 import shutil
 import signal
@@ -1236,15 +1237,21 @@ def _reconcile_resume_arch_flags(
                     args.privq_preset = target_privq_arg
                     restored.append(f"privq_preset={saved_privq}")
 
+    def _parse_saved_bool(raw: Any) -> bool:
+        if isinstance(raw, str):
+            return raw.strip().lower() in ("1", "true", "yes")
+        return bool(raw)
+
     has_wv, saved_wv_raw = _saved("wire_version")
     if has_wv:
         saved_wv = int(saved_wv_raw)
-        if "wire_version" in explicit and int(args.wire_version) != saved_wv:
+        cur_wv = None if args.wire_version is None else int(args.wire_version)
+        if "wire_version" in explicit and cur_wv != saved_wv:
             raise ValueError(
                 f"[RESUME] Explicit --wire-version={args.wire_version} conflicts with checkpoint "
                 f"wire_version={saved_wv} in {resume_dir}"
             )
-        if "wire_version" not in explicit and int(args.wire_version) != saved_wv:
+        if "wire_version" not in explicit and cur_wv != saved_wv:
             args.wire_version = saved_wv
             restored.append(f"wire_version={saved_wv}")
 
@@ -1256,13 +1263,15 @@ def _reconcile_resume_arch_flags(
         ("cand_direct", "cand_direct", "--cand-direct"),
         ("critic_perm24", "critic_perm24", "--critic-perm24"),
         ("retro_event_pool", "retro_event_pool", "--retro-event-pool"),
+        ("privq_factorization_a", "privq_factorization_a", "--privq-factorization-a"),
     )
     for saved_key, attr_name, cli_flag in bool_specs:
         has_flag, saved_raw = _saved(saved_key)
         if not has_flag:
             continue
-        saved_val = bool(saved_raw)
-        cur_val = bool(getattr(args, attr_name, False))
+        saved_val = _parse_saved_bool(saved_raw)
+        cur_raw = getattr(args, attr_name, None)
+        cur_val = None if cur_raw is None else bool(cur_raw)
         if attr_name in explicit and cur_val != saved_val:
             raise ValueError(
                 f"[RESUME] Explicit {cli_flag}={cur_val} conflicts with checkpoint "
@@ -1325,15 +1334,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--s3-equiv",
-        action="store_true",
-        default=False,
-        help="Enable Option S3-C exact 6x suit-equivariance on Actor and PrivQCritic.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override preset Option S3-C exact 6x suit-equivariance on Actor and PrivQCritic (default: inherit preset).",
     )
     p.add_argument(
         "--directed-graph-bias",
-        action="store_true",
-        default=False,
-        help="Enable 24-edge directed S_3-equivariant attention graph bias.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override preset 24-edge directed S_3-equivariant attention graph bias (default: inherit preset).",
     )
     p.add_argument(
         "--enable-boardmix",
@@ -1343,9 +1352,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--cand-direct",
-        action="store_true",
-        default=False,
-        help="Enable 208-param FP32 direct cand_feat linear bypass in Actor EditScorer.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override preset 208-param FP32 direct cand_feat linear bypass in Actor EditScorer (default: inherit preset).",
     )
     p.add_argument(
         "--critic-perm24",
@@ -1378,9 +1387,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--wire-version",
         type=int,
-        default=6,
+        default=None,
         choices=(6, 7),
-        help="Observation/event wire version: 6=v7.2 (72 events) or 7=v7.3 zero-init (96 events + tok_ext/cand_feat)",
+        help="Override preset observation/event wire version: 6=v7.2 (72 events) or 7=v7.3 (96 events + tok_ext/cand_feat).",
     )
     p.add_argument(
         "--v73-new-layer-lr-mult",
@@ -2506,21 +2515,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--xprof-end-gen", type=int, default=24)
     args = p.parse_args(raw_argv)
     explicit_arch_flags: set[str] = set()
-    for attr_name, cli_flag in (
-        ("preset", "--preset"),
-        ("privq_preset", "--privq-preset"),
-        ("wire_version", "--wire-version"),
-        ("no_event_gru", "--no-event-gru"),
-        ("s3_equiv", "--s3-equiv"),
-        ("directed_graph_bias", "--directed-graph-bias"),
-        ("enable_boardmix", "--enable-boardmix"),
-        ("cand_direct", "--cand-direct"),
-        ("critic_perm24", "--critic-perm24"),
-        ("retro_event_pool", "--retro-event-pool"),
-        ("readout_mode", "--readout-mode"),
-        ("readout_tile_slots", "--readout-tile-slots"),
+    for attr_name, cli_flags in (
+        ("preset", ("--preset",)),
+        ("privq_preset", ("--privq-preset",)),
+        ("wire_version", ("--wire-version",)),
+        ("no_event_gru", ("--no-event-gru",)),
+        ("s3_equiv", ("--s3-equiv", "--no-s3-equiv")),
+        ("directed_graph_bias", ("--directed-graph-bias", "--no-directed-graph-bias")),
+        ("enable_boardmix", ("--enable-boardmix",)),
+        ("cand_direct", ("--cand-direct", "--no-cand-direct")),
+        ("critic_perm24", ("--critic-perm24",)),
+        ("retro_event_pool", ("--retro-event-pool",)),
+        ("privq_factorization_a", ("--privq-factorization-a",)),
+        ("readout_mode", ("--readout-mode",)),
+        ("readout_tile_slots", ("--readout-tile-slots",)),
     ):
-        if _cli_flag_explicit(raw_argv, cli_flag):
+        if _cli_flag_explicit(raw_argv, *cli_flags):
             explicit_arch_flags.add(attr_name)
     args._explicit_arch_flags = frozenset(explicit_arch_flags)
     explicit_league_min_gen = _cli_flag_explicit(raw_argv, "--league-min-gen")
@@ -2540,7 +2550,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 "--skip-actor-value-head."
             )
         args.skip_actor_value_head = False
-    if bool(args.cand_direct) and int(args.wire_version) < 7:
+    eff_wire_v_parse = (
+        int(args.wire_version)
+        if args.wire_version is not None
+        else int(V72ModelConfig.from_preset(args.preset).wire_version)
+    )
+    if bool(args.cand_direct) and eff_wire_v_parse < 7:
         raise ValueError(
             "--cand-direct requires --wire-version 7 (cand_feat is a wire_version=7 feature)."
         )
@@ -3234,7 +3249,9 @@ def _build_ckpt_metadata(
     readout_tile_slots: int | None = None,
     critic_perm24: bool = False,
     retro_event_pool: bool = False,
+    b2_mode: str | None = None,
     b2_pos_weight: float | None = None,
+    b2_danger_pos_weight: float | None = None,
 ) -> dict[str, str]:
     wv_i = int(wire_version)
     max_ev_i = 96 if wv_i >= 7 else 72
@@ -3268,8 +3285,12 @@ def _build_ckpt_metadata(
         meta["critic_perm24"] = "1"
     if retro_event_pool:
         meta["retro_event_pool"] = "true"
+    if b2_mode is not None and str(b2_mode).strip():
+        meta["b2_mode"] = str(b2_mode).strip()
     if b2_pos_weight is not None:
         meta["b2_pos_weight"] = str(float(b2_pos_weight))
+    if b2_danger_pos_weight is not None:
+        meta["b2_danger_pos_weight"] = str(float(b2_danger_pos_weight))
     if canary_hash:
         meta["canary_logit_hash"] = canary_hash
     if style4 is not None and len(style4) == 4:
@@ -3277,6 +3298,108 @@ def _build_ckpt_metadata(
         meta["style4"] = json.dumps([round(float(v), 6) for v in clean_s4])
         meta["style4_version"] = _STYLE4_VERSION
     return meta
+
+
+def _resolve_actor_b2_meta(rl_cfg: V72RlConfig, *, init_actor_path: str) -> dict[str, Any]:
+    """Resolve Actor B2 metadata; preserve base ckpt B2 fields whenever `rl_cfg.b2_weight == 0`."""
+    if float(rl_cfg.b2_weight) > 0.0:
+        return {"b2_pos_weight": float(rl_cfg.b2_pos_weight)}
+    ckpt_path = str(init_actor_path or "").strip()
+    if not ckpt_path or not Path(ckpt_path).is_file():
+        return {}
+    try:
+        base_meta = load_safetensors_metadata(ckpt_path)
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    out: dict[str, Any] = {}
+    raw_mode = str(base_meta.get("b2_mode", "")).strip()
+    if raw_mode:
+        out["b2_mode"] = raw_mode
+    for k in ("b2_pos_weight", "b2_danger_pos_weight"):
+        raw_v = str(base_meta.get(k, "")).strip()
+        if raw_v:
+            try:
+                v_f = float(raw_v)
+            except ValueError:
+                v_f = None
+            if v_f is not None and math.isfinite(v_f) and v_f > 0.0:
+                out[k] = v_f
+    return out
+
+
+def resolve_rl_model_configs(
+    args: argparse.Namespace,
+    *,
+    init_actor_path: str = "",
+    init_privq_path: str = "",
+) -> tuple[V72ModelConfig, V72ModelConfig]:
+    """Build Actor & PrivQCritic configs while honoring preset defaults for unset CLI flags."""
+    privq_preset = str(args.privq_preset or args.preset)
+    want_actor_qpub = float(args.actor_qpub_rank4_weight) > 0.0
+    want_draw_cv37 = float(args.draw_cv37_weight) > 0.0
+    eff_readout_mode, eff_readout_tile_slots = resolve_actor_readout_cfg(
+        args, init_actor_path=init_actor_path
+    )
+    eff_critic_perm24 = resolve_privq_critic_perm24(args, init_privq_path=init_privq_path)
+    eff_retro_event_pool = resolve_retro_event_pool(
+        args, init_actor_path=init_actor_path, init_privq_path=init_privq_path
+    )
+    if eff_readout_mode == READOUT_MODE_PER_TILE and bool(args.cand_direct):
+        raise ValueError("--cand-direct is incompatible with per_tile actor readout.")
+    if eff_readout_mode == READOUT_MODE_PER_TILE and float(args.cand_target_weight) > 0.0:
+        raise ValueError("--cand-target-weight > 0 is incompatible with per_tile actor readout.")
+    if eff_readout_mode == READOUT_MODE_PER_TILE and want_actor_qpub:
+        raise ValueError(
+            "--actor-qpub-rank4-weight > 0 is incompatible with per_tile actor readout."
+        )
+    wv_arg = None if args.wire_version is None else int(args.wire_version)
+    s3_arg = None if args.s3_equiv is None else bool(args.s3_equiv)
+    dgb_arg = None if args.directed_graph_bias is None else bool(args.directed_graph_bias)
+    cd_arg = (
+        False
+        if eff_readout_mode == READOUT_MODE_PER_TILE
+        else (None if args.cand_direct is None else bool(args.cand_direct))
+    )
+    actor_base = V72ModelConfig.from_preset(
+        args.preset,
+        is_priv_qcritic=False,
+        wire_version=wv_arg,
+        enable_s3_equiv=s3_arg,
+        directed_graph_bias=dgb_arg,
+        enable_boardmix=bool(args.enable_boardmix),
+        enable_cand_direct=cd_arg,
+        enable_actor_q_pub_rank4=want_actor_qpub,
+        retro_event_pool=eff_retro_event_pool,
+        readout_mode=eff_readout_mode,
+        readout_tile_slots=eff_readout_tile_slots,
+    )
+    eff_cd = bool(
+        actor_base.enable_cand_direct
+        and actor_base.is_v73_wire
+        and (eff_readout_mode != READOUT_MODE_PER_TILE)
+    )
+    actor_cfg = (
+        dataclasses.replace(actor_base, enable_cand_direct=eff_cd)
+        if actor_base.enable_cand_direct != eff_cd
+        else actor_base
+    )
+    privq_cfg = V72ModelConfig.from_preset(
+        privq_preset,
+        is_priv_qcritic=True,
+        enable_qboost_4seat=bool(args.qboost_4seat),
+        wire_version=actor_cfg.wire_version,
+        enable_s3_equiv=actor_cfg.enable_s3_equiv,
+        directed_graph_bias=actor_cfg.directed_graph_bias,
+        enable_boardmix=actor_cfg.enable_boardmix,
+        enable_cand_direct=False,
+        enable_draw_cv37_head=want_draw_cv37,
+        critic_perm24=eff_critic_perm24,
+        retro_event_pool=eff_retro_event_pool,
+    )
+    if args.no_event_gru:
+        actor_cfg = dataclasses.replace(actor_cfg, enable_event_gru=False)
+        privq_cfg = dataclasses.replace(privq_cfg, enable_event_gru=False)
+    return actor_cfg, privq_cfg
 
 
 def main() -> None:
@@ -3522,7 +3645,7 @@ def main() -> None:
             repo_root=repo_root,
         )
     use_actor_gpa = bool(float(args.actor_gpa_mu_x) > 0.0 and float(args.actor_gpa_mu_y) > 0.0)
-    if args.init_privq and ((not args.resume_dir) or do_new_stage_reset):
+    if init_privq_path:
         _guard_init_privq_factorization_a(args, init_privq_path=init_privq_path)
     _validate_wave4_startup_args(args)
     if is_hybrid_opd and args.vgrp_ckpt and Path(args.vgrp_ckpt).name == "grp_v71.bin":
@@ -3530,7 +3653,13 @@ def main() -> None:
             "--opd-mode hybrid_4ply requires an H3GRP2 binary and never loads legacy "
             f"H3GRP1 {args.vgrp_ckpt!r}"
         )
-    wire_version = int(args.wire_version)
+    privq_preset = args.privq_preset or args.preset
+    want_actor_qpub = float(args.actor_qpub_rank4_weight) > 0.0
+    want_draw_cv37 = float(args.draw_cv37_weight) > 0.0
+    actor_cfg, privq_cfg = resolve_rl_model_configs(
+        args, init_actor_path=init_actor_path, init_privq_path=init_privq_path
+    )
+    wire_version = int(actor_cfg.wire_version)
     if args.enable_hyperball and wire_version >= 7:
         raise ValueError(
             "--enable-hyperball is forbidden with --wire-version >= 7 (v7.3 zero-init "
@@ -3542,54 +3671,6 @@ def main() -> None:
             "locks Gen-0 scratch radii (prefer --hyperball-start-gen 256 or disable on scratch).",
             flush=True,
         )
-
-    privq_preset = args.privq_preset or args.preset
-    want_actor_qpub = float(args.actor_qpub_rank4_weight) > 0.0
-    want_draw_cv37 = float(args.draw_cv37_weight) > 0.0
-    eff_readout_mode, eff_readout_tile_slots = resolve_actor_readout_cfg(
-        args, init_actor_path=init_actor_path
-    )
-    eff_critic_perm24 = resolve_privq_critic_perm24(args, init_privq_path=init_privq_path)
-    eff_retro_event_pool = resolve_retro_event_pool(
-        args, init_actor_path=init_actor_path, init_privq_path=init_privq_path
-    )
-    if eff_readout_mode == READOUT_MODE_PER_TILE and bool(args.cand_direct):
-        raise ValueError("--cand-direct is incompatible with per_tile actor readout.")
-    if eff_readout_mode == READOUT_MODE_PER_TILE and float(args.cand_target_weight) > 0.0:
-        raise ValueError("--cand-target-weight > 0 is incompatible with per_tile actor readout.")
-    if eff_readout_mode == READOUT_MODE_PER_TILE and want_actor_qpub:
-        raise ValueError(
-            "--actor-qpub-rank4-weight > 0 is incompatible with per_tile actor readout."
-        )
-    actor_cfg = V72ModelConfig.from_preset(
-        args.preset,
-        is_priv_qcritic=False,
-        wire_version=wire_version,
-        enable_s3_equiv=bool(args.s3_equiv),
-        directed_graph_bias=bool(args.directed_graph_bias),
-        enable_boardmix=bool(args.enable_boardmix),
-        enable_cand_direct=bool(args.cand_direct) and (eff_readout_mode != READOUT_MODE_PER_TILE),
-        enable_actor_q_pub_rank4=want_actor_qpub,
-        retro_event_pool=eff_retro_event_pool,
-        readout_mode=eff_readout_mode,
-        readout_tile_slots=eff_readout_tile_slots,
-    )
-    privq_cfg = V72ModelConfig.from_preset(
-        privq_preset,
-        is_priv_qcritic=True,
-        enable_qboost_4seat=bool(args.qboost_4seat),
-        wire_version=wire_version,
-        enable_s3_equiv=bool(args.s3_equiv),
-        directed_graph_bias=bool(args.directed_graph_bias),
-        enable_boardmix=bool(args.enable_boardmix),
-        enable_cand_direct=False,
-        enable_draw_cv37_head=want_draw_cv37,
-        critic_perm24=eff_critic_perm24,
-        retro_event_pool=eff_retro_event_pool,
-    )
-    if args.no_event_gru:
-        actor_cfg = dataclasses.replace(actor_cfg, enable_event_gru=False)
-        privq_cfg = dataclasses.replace(privq_cfg, enable_event_gru=False)
     _rl_field_names = {f.name for f in dataclasses.fields(V72RlConfig)}
     _rl_loop_kw: dict[str, Any] = {}
     if "core_muon_lr_mult" in _rl_field_names:
@@ -3836,6 +3917,7 @@ def main() -> None:
         v73_new_layer_lr_mult=float(args.v73_new_layer_lr_mult),
         v73_new_layer_warmup_gens=int(args.v73_new_layer_warmup_gens),
     )
+    _actor_b2_meta = _resolve_actor_b2_meta(rl_cfg, init_actor_path=init_actor_path)
     resolved_opt = resolve_opt_mode(rl_cfg)
     resolved_u4 = payoff_vector(rl_cfg.utility_mode, rl_cfg.lambda_4th)
     u4_str = "[" + ", ".join(f"{float(x):+.4f}" for x in resolved_u4) + "]"
@@ -4100,7 +4182,7 @@ def main() -> None:
                 privq_factorization_a=bool(args.privq_factorization_a),
                 canary_hash=compute_canary_logit_hash(ap, actor_cfg),
                 wire_version=wire_version,
-                b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                **_actor_b2_meta,
                 **_cfg_meta_flags(actor_cfg),
             )
             save_safetensors_numpy(
@@ -4286,7 +4368,7 @@ def main() -> None:
             privq_factorization_a=bool(args.privq_factorization_a),
             canary_hash=compute_canary_logit_hash(ap, actor_cfg),
             wire_version=wire_version,
-            b2_pos_weight=float(rl_cfg.b2_pos_weight),
+            **_actor_b2_meta,
             **_cfg_meta_flags(actor_cfg),
         )
         save_safetensors_numpy(eval_ref_root_path, params_to_numpy_f32(ap), metadata=eval_ref_meta)
@@ -4473,7 +4555,7 @@ def main() -> None:
     if ap_eval_ema is not None:
         trainer.set_eval_actor(ap_eval_ema)
     elif rl_cfg.eval_ema_beta > 0.0:
-        trainer.set_eval_actor(state.actor_ema)
+        trainer.set_eval_actor(state.actor_ema, steps=0)
     if privq_init_params is not None or actor_init_params is not None:
         privq_init_d = (
             jax.device_put(privq_init_params, dev) if privq_init_params is not None else None
@@ -4601,7 +4683,7 @@ def main() -> None:
                     canary_hash=canary_ema,
                     style4=latest_style4,
                     wire_version=wire_version,
-                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                    **_actor_b2_meta,
                     **_cfg_meta_flags(actor_cfg),
                 ),
             ),
@@ -4640,7 +4722,7 @@ def main() -> None:
                     canary_hash=canary_lat,
                     style4=latest_style4,
                     wire_version=wire_version,
-                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                    **_actor_b2_meta,
                     **_cfg_meta_flags(actor_cfg),
                 ),
             ),
@@ -4682,7 +4764,7 @@ def main() -> None:
                         canary_hash=canary_eval,
                         style4=latest_style4,
                         wire_version=wire_version,
-                        b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                        **_actor_b2_meta,
                         **_cfg_meta_flags(actor_cfg),
                     ),
                 )
@@ -4706,7 +4788,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(edm2_p, actor_cfg),
                     style4=latest_style4,
                     wire_version=wire_version,
-                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                    **_actor_b2_meta,
                     **_cfg_meta_flags(actor_cfg),
                 )
                 if edm2_k in edm2_sigma_by_key:
@@ -4739,7 +4821,7 @@ def main() -> None:
                         canary_hash=compute_canary_logit_hash(gpa_x_p, actor_cfg),
                         style4=latest_style4,
                         wire_version=wire_version,
-                        b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                        **_actor_b2_meta,
                         **_cfg_meta_flags(actor_cfg),
                     ),
                 )
@@ -4763,7 +4845,7 @@ def main() -> None:
                         privq_factorization_a=bool(args.privq_factorization_a),
                         style4=latest_style4,
                         wire_version=wire_version,
-                        b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                        **_actor_b2_meta,
                         **_cfg_meta_flags(actor_cfg),
                     ),
                 )
@@ -4786,7 +4868,7 @@ def main() -> None:
                         privq_factorization_a=bool(args.privq_factorization_a),
                         style4=latest_style4,
                         wire_version=wire_version,
-                        b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                        **_actor_b2_meta,
                         **_cfg_meta_flags(actor_cfg),
                     ),
                 )
@@ -4864,12 +4946,13 @@ def main() -> None:
             "arch": args.preset,
             "privq_arch": privq_preset,
             "no_event_gru": bool(args.no_event_gru),
-            "s3_equiv": bool(args.s3_equiv),
-            "directed_graph_bias": bool(args.directed_graph_bias),
-            "enable_boardmix": bool(args.enable_boardmix),
-            "cand_direct": bool(args.cand_direct),
+            "s3_equiv": bool(actor_cfg.enable_s3_equiv),
+            "directed_graph_bias": bool(actor_cfg.directed_graph_bias),
+            "enable_boardmix": bool(actor_cfg.enable_boardmix),
+            "cand_direct": bool(actor_cfg.enable_cand_direct),
             "critic_perm24": bool(privq_cfg.critic_perm24),
             "retro_event_pool": bool(actor_cfg.retro_event_pool),
+            "privq_factorization_a": bool(args.privq_factorization_a),
             "readout_mode": str(actor_cfg.readout_mode),
             "readout_tile_slots": int(actor_cfg.readout_tile_slots),
             "stage_start_gen": int(stage_start_gen),
@@ -4895,10 +4978,10 @@ def main() -> None:
             "arch": args.preset,
             "privq_arch": privq_preset,
             "no_event_gru": bool(args.no_event_gru),
-            "s3_equiv": bool(args.s3_equiv),
-            "directed_graph_bias": bool(args.directed_graph_bias),
-            "enable_boardmix": bool(args.enable_boardmix),
-            "cand_direct": bool(args.cand_direct),
+            "s3_equiv": bool(actor_cfg.enable_s3_equiv),
+            "directed_graph_bias": bool(actor_cfg.directed_graph_bias),
+            "enable_boardmix": bool(actor_cfg.enable_boardmix),
+            "cand_direct": bool(actor_cfg.enable_cand_direct),
             "critic_perm24": bool(privq_cfg.critic_perm24),
             "retro_event_pool": bool(actor_cfg.retro_event_pool),
             "readout_mode": str(actor_cfg.readout_mode),
@@ -5089,10 +5172,11 @@ def main() -> None:
                 )
                 assert pfsp_w is not None
                 if gen_total_opp_games > 0.0:
+                    pfsp_w_sum = max(float(np.sum(pfsp_w)), 1.0e-12)
                     for slot_i in range(len(league_pool)):
                         league_slot_target_g[slot_i] = (
                             float(league_slot_target_g[slot_i])
-                            + float(pfsp_w[slot_i]) * gen_total_opp_games
+                            + (float(pfsp_w[slot_i]) / pfsp_w_sum) * gen_total_opp_games
                         )
                 prior_n_eff = max(float(rl_cfg.league_pfsp_prior_n), 1.0e-6)
                 for slot_i in range(len(league_pool)):
@@ -5208,7 +5292,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(snap_actor, actor_cfg),
                     style4=snap_style4,
                     wire_version=wire_version,
-                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                    **_actor_b2_meta,
                     **_cfg_meta_flags(actor_cfg),
                 )
                 save_safetensors_numpy(snap_path, snap_np, metadata=snap_meta)
@@ -5263,7 +5347,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(eval_actor_p, actor_cfg),
                     style4=latest_style4,
                     wire_version=wire_version,
-                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                    **_actor_b2_meta,
                     **_cfg_meta_flags(actor_cfg),
                 )
                 eval_meta_q = _build_ckpt_metadata(
@@ -5348,7 +5432,7 @@ def main() -> None:
                     canary_hash=compute_canary_logit_hash(soup_actor_p, actor_cfg),
                     style4=latest_style4,
                     wire_version=wire_version,
-                    b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                    **_actor_b2_meta,
                     **_cfg_meta_flags(actor_cfg),
                 )
                 _submit_async_save(
@@ -5383,7 +5467,7 @@ def main() -> None:
                         canary_hash=compute_canary_logit_hash(edm2_p, actor_cfg),
                         style4=latest_style4,
                         wire_version=wire_version,
-                        b2_pos_weight=float(rl_cfg.b2_pos_weight),
+                        **_actor_b2_meta,
                         **_cfg_meta_flags(actor_cfg),
                     )
                     if edm2_k in edm2_sigma_by_key:

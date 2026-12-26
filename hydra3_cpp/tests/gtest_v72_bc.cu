@@ -563,7 +563,7 @@ TEST(V72Bc, RustMjaiToWireV7EndToEndParity) {
     std::vector<std::uint8_t> h_ranks_abs(nu * 4U);
     for (int i = 0; i < N; ++i) {
         const H3BcV72RawDecision& raw = rep.decisions[i];
-        v72_bc_raw_to_mahcu_state(raw, h_states[static_cast<Sz>(i)]);
+        v72_bc_raw_to_mahcu_state(raw, h_states[static_cast<Sz>(i)], &tables_owner.view);
         h_aid[static_cast<Sz>(i)] = raw.chosen_action_id;
         h_seat[static_cast<Sz>(i)] = raw.pub.seat;
         for (int p = 0; p < 4; ++p) {

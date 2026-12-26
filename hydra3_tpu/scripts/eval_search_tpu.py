@@ -46,6 +46,54 @@ _DEFENSIVE_WAIT_TEMP: float = 1.15
 _FURITEN_RIICHI_LL_PENALTY: float = -2.5
 
 
+def _b1_sinkhorn_probs(b1_logits: Any, tok_bf16: Any) -> Any:
+    """Project B1 `[B, 4, 37]` logits onto exact `(zone_sz, unseen_37)` marginals via Sinkhorn.
+
+    Extracts exact public unseen tile counts and opponent hand sizes from public wire columns
+    matching C++ `collect_public_unseen`:
+    - `tok[:, :34, 5] * 4`: unseen face counts `4 - seen[f]`
+    - `tok[:, (4, 13, 22), 1]` / `col 6`: hero-held / publicly-visible red-five indicators
+    - `tok[:, 35:38, 32] * 4`: opponent meld counts (`zone_sz[o] = max(0, 13 - 3 * melds)`)
+    Returns `b1_sinkhorn(b1_logits, row_sums, col_sums) / col_sums` (falling back to softmax
+    along axis `-2` on zero-unseen tiles or degenerate padded rows).
+    """
+    import jax
+    import jax.numpy as jnp
+    from hydra3_tpu.model import b1_sinkhorn
+    from jax import lax
+
+    lg = b1_logits.astype(jnp.float32)
+    tok_f = (
+        lax.bitcast_convert_type(tok_bf16, jnp.bfloat16).astype(jnp.float32)
+        if tok_bf16.dtype == jnp.uint16
+        else tok_bf16.astype(jnp.float32)
+    )
+    face_unseen = jnp.clip(jnp.round(tok_f[:, :34, 5] * jnp.float32(4.0)), 0.0, 4.0)
+    red_idx = jnp.asarray((4, 13, 22), dtype=jnp.int32)
+    red_seen = (tok_f[:, red_idx, 1] > 0.5) | (tok_f[:, red_idx, 6] > 0.5)
+    red_unseen = jnp.where(
+        red_seen,
+        jnp.float32(0.0),
+        jnp.minimum(face_unseen[:, red_idx], jnp.float32(1.0)),
+    )
+    col_34 = face_unseen.at[:, red_idx].set(face_unseen[:, red_idx] - red_unseen)
+    col_sums = jnp.concatenate([col_34, red_unseen], axis=-1)
+
+    opp_melds = jnp.clip(jnp.round(tok_f[:, 35:38, 32] * jnp.float32(4.0)), 0.0, 4.0)
+    opp_sz = jnp.maximum(jnp.float32(0.0), jnp.float32(13.0) - jnp.float32(3.0) * opp_melds)
+    tot_u = jnp.sum(col_sums, axis=-1)
+    opp_sum = jnp.sum(opp_sz, axis=-1)
+    wall_sz = jnp.maximum(jnp.float32(0.0), tot_u - opp_sum)
+    row_sums = jnp.concatenate([opp_sz, wall_sz[:, None]], axis=-1)
+
+    p_cnt = b1_sinkhorn(lg, row_sums, col_sums)
+    sm = jax.nn.softmax(lg, axis=-2)
+    valid_sh = (tot_u > 0.0) & (tot_u >= opp_sum - jnp.float32(1.0e-3))
+    col_pos = col_sums > 0.0
+    p_norm = p_cnt / jnp.maximum(col_sums[:, None, :], jnp.float32(1.0e-12))
+    return jnp.where(valid_sh[:, None, None] & col_pos[:, None, :], p_norm, sm)
+
+
 def _tok_to_f32_np(tok: np.ndarray) -> np.ndarray:
     """Decode uint16-bitcast BF16 (or float) public tokens to float32 on host."""
     arr = np.asarray(tok)
@@ -8008,7 +8056,7 @@ def evaluate_search_tpu(
                 **{
                     k: v
                     for k, v in hero_p_raw.items()
-                    if k.startswith(("stem.", "event_gru.", "scorer.", "belief."))
+                    if k.startswith(("stem.", "event_gru.", "scorer.", "readout.", "belief."))
                 },
                 "_stacked_rollout_w": hero_sw,
             }
@@ -8719,7 +8767,7 @@ def evaluate_search_tpu(
             res["encoded"] = _unpack_encoded_b39(out.encoded, b_sz)
         else:
             if out.b1_logits is not None:
-                res["b1_probs"] = jax.nn.softmax(out.b1_logits.astype(jnp.float32), axis=-2)
+                res["b1_probs"] = _b1_sinkhorn_probs(out.b1_logits, tok_bf)
             if out.b2_wait_logits is not None:
                 res["b2_wait_probs"] = jax.nn.sigmoid(out.b2_wait_logits.astype(jnp.float32))
             if use_infonce:
@@ -8875,26 +8923,61 @@ def evaluate_search_tpu(
             el_pass: jax.Array | None = None
             if privq_cfg.enable_event_gru:
                 eg_args = (ev_g, el_g) + tuple(p_dict[k] for k in _EVENT_GRU_KEYS)
+                want_retro = bool(privq_cfg.retro_event_pool)
                 eg_f = ro_ops_s1.get("event_gru_fused")
+                eg_f_eff = (
+                    eg_f.retro
+                    if (want_retro and eg_f is not None and hasattr(eg_f, "retro"))
+                    else eg_f
+                )
+                eg_op_40: Any = None
                 if "event_gru_fused_40" in ro_ops_s1:
-                    eg_g_40 = ro_ops_s1["event_gru_fused_40"](*eg_args)[:g_roots]
-                elif eg_f is not None and hasattr(eg_f, "padded_40"):
-                    eg_g_40 = eg_f.padded_40(*eg_args)[:g_roots]
+                    cand_40 = ro_ops_s1["event_gru_fused_40"]
+                    if bool(getattr(cand_40, "retro_event_pool", False)) == want_retro:
+                        eg_op_40 = cand_40
+                    elif want_retro and hasattr(cand_40, "retro"):
+                        cand_r = cand_40.retro
+                        if bool(getattr(cand_r, "retro_event_pool", False)) == want_retro:
+                            eg_op_40 = cand_r
+                if (
+                    eg_op_40 is None
+                    and eg_f_eff is not None
+                    and bool(getattr(eg_f_eff, "retro_event_pool", False)) == want_retro
+                    and hasattr(eg_f_eff, "padded_40")
+                ):
+                    eg_op_40 = eg_f_eff.padded_40
+                if eg_op_40 is not None:
+                    eg_g_40 = eg_op_40(*eg_args)[:g_roots]
                 else:
+                    eg_f_fwd = (
+                        eg_f_eff
+                        if (
+                            eg_f_eff is not None
+                            and bool(getattr(eg_f_eff, "retro_event_pool", False)) == want_retro
+                        )
+                        else None
+                    )
                     eg_g_39 = event_gru_forward(
                         p_dict,
                         ev_g,
                         el_g,
                         custom_gru_fn=ro_ops_s1.get("event_gru_recurrence"),
                         custom_gru_tb_fn=ro_ops_s1.get("event_gru_tb"),
-                        custom_gru_fused_fn=eg_f,
+                        custom_gru_fused_fn=eg_f_fwd,
+                        retro_event_pool=want_retro,
                     )
                     z0 = jnp.zeros((), dtype=eg_g_39.dtype)
                     eg_g_40 = jnp.pad(eg_g_39, ((0, 0), (0, 1), (0, 0)), constant_values=z0)
                 eg_wave_40 = jnp.repeat(eg_g_40, k1_s1_cfg, axis=0)
                 eg_wave_39 = eg_wave_40[:, :SEQ_LEN, :]
-                ops_bcast["event_gru_fused_40"] = lambda *_a: eg_wave_40
-                ops_bcast["event_gru_fused"] = lambda *_a: eg_wave_39
+                from hydra3_tpu.search_opd_tpu import _CachedEventGruOp
+
+                bcast_40 = _CachedEventGruOp(eg_wave_40, retro_event_pool=want_retro)
+                bcast_39 = _CachedEventGruOp(
+                    eg_wave_39, retro_event_pool=want_retro, padded_40=bcast_40
+                )
+                ops_bcast["event_gru_fused_40"] = bcast_40
+                ops_bcast["event_gru_fused"] = bcast_39
                 ev_pass, el_pass = ev_g, el_g
             out = forward_model(
                 p_dict,

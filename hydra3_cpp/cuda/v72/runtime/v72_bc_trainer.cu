@@ -1945,13 +1945,14 @@ void stage_slice_to_slot(
     const H3BcV72RawDecision* raw_slice,
     int valid_n,
     const mahcu::State& dummy_state,
+    const mahcu::Tables& tables,
     bool for_eval,
     BcHostPool* pool_opt
 ) {
     auto fill_valid = [&](int i) {
         const Sz iu = static_cast<Sz>(i);
         const H3BcV72RawDecision& raw = raw_slice[iu];
-        v72_bc_raw_to_mahcu_state(raw, sl.h_states_pin[iu]);
+        v72_bc_raw_to_mahcu_state(raw, sl.h_states_pin[iu], &tables);
         sl.h_meta.chosen_aid[iu] = raw.chosen_action_id;
         sl.h_meta.forced[iu] = raw.forced;
         sl.h_meta.critic_keep[iu] = raw.critic_keep;
@@ -1982,6 +1983,7 @@ void stage_global_to_slots(
     const H3BcV72RawDecision* raw_data,
     Sz got,
     const mahcu::State& dummy_state,
+    const mahcu::Tables& tables,
     BcHostPool& host_pool,
     std::vector<int>& r_cnt_out
 ) {
@@ -2014,7 +2016,7 @@ void stage_global_to_slots(
         }
         auto& sl = ranks[r_u]->slots[slot_idx];
         const H3BcV72RawDecision& raw = raw_data[idx];
-        v72_bc_raw_to_mahcu_state(raw, sl.h_states_pin[loc_u]);
+        v72_bc_raw_to_mahcu_state(raw, sl.h_states_pin[loc_u], &tables);
         sl.h_meta.chosen_aid[loc_u] = raw.chosen_action_id;
         sl.h_meta.forced[loc_u] = raw.forced;
         sl.h_meta.critic_keep[loc_u] = raw.critic_keep;
@@ -2344,6 +2346,7 @@ ValMetrics run_bc_val_eval(
     const V72ModelConfig& acfg,
     const V72ModelConfig& qcfg,
     const mahcu::State& dummy_state,
+    const mahcu::Tables& tables,
     BcHostPool& host_pool
 ) {
     ValMetrics vm{};
@@ -2408,6 +2411,7 @@ ValMetrics run_bc_val_eval(
                 batch_raw.data(),
                 static_cast<int>(got),
                 dummy_state,
+                tables,
                 true,
                 &host_pool
             );
@@ -2936,6 +2940,7 @@ V72BcSummary run_v72_bc_ddp(const V72BcConfig& cfg) {
                 mb_raw.data(),
                 got,
                 dummy_state,
+                tables_owner.view,
                 host_pool,
                 primed_r_cnt
             );
@@ -3443,6 +3448,7 @@ V72BcSummary run_v72_bc_ddp(const V72BcConfig& cfg) {
                         acfg,
                         qcfg,
                         dummy_state,
+                        tables_owner.view,
                         host_pool
                     );
                     if (vm.ran) {

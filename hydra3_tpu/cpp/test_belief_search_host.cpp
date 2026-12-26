@@ -9371,6 +9371,771 @@ bool test_nwm_b2_cal_and_batch_conservation(const std::string& tables_dir) {
     return true;
 }
 
+bool test_wave14_leak_sinkhorn_lastcopy_and_rules(const std::string& tables_dir) {
+    BeliefSearchPool sp(tables_dir, 256, 2);
+    const H3Grp2Mlp vgrp = make_test_vgrp();
+    sp.set_vgrp(vgrp);
+    const Tables& tb = sp.tables();
+    const RuleConfig rules = sp.rules();
+
+    // Part 26a: 13D P0-1 pending_winners/pending_rewards scrub + bit-identical world_phys_u32
+    // + 13D P2-5 four-kan abortive draw Pon/Chi suppression.
+    {
+        State root_clean{};
+        reset_state(root_clean);
+        root_clean.current_player = 2;
+        root_clean.round.last_player = 0;
+        root_clean.round.target = 0;  // 1m discarded by seat 0
+        root_clean.round.next_deck_ix = kFirstDrawIndex - 10;
+        root_clean.round.dora_indicators[0] = 31;
+        root_clean.players.river[0][0] = river_pack_discard(0, false, false);
+        root_clean.players.discard_counts[0] = 1;
+        i8 h_hero[kTileTypesWithRed] = {};
+        const int hero13[13] = {1, 2, 12, 13, 14, 24, 25, 26, 27, 27, 27, 28, 28};
+        for (int t : hero13) {
+            ++h_hero[t];
+        }
+        set_player_hand(root_clean.players, 2, h_hero);
+        root_clean.legal_action_mask[kActionRon] = 1U;
+        root_clean.legal_action_mask[kActionPass] = 1U;
+        root_clean.players.legal_action_mask[2][kActionRon] = 1U;
+        root_clean.players.legal_action_mask[2][kActionPass] = 1U;
+
+        belief_detail::BeliefGameMeta meta{};
+        belief_detail::build_belief_game_meta(root_clean, rules, nullptr, nullptr, meta);
+        u8 w4[4][37] = {};
+        int rem[37];
+        std::memcpy(rem, meta.unseen_37, sizeof(rem));
+        // Seat 1 is rel=3 (o=2) from Hero=2, acting BEFORE Hero on seat 0's 1m discard.
+        // Hand waits on 1m (0) so claim-pass furiten check triggers strictly from public order.
+        const int opp1_13[13] = {1, 2, 3, 4, 5, 9, 10, 11, 21, 22, 23, 30, 30};
+        for (int t : opp1_13) {
+            ++w4[2][t];
+            --rem[t];
+        }
+        for (int z : {0, 1, 3}) {
+            int need = meta.zone_sz[z];
+            for (int t = 0; t < kTileTypesWithRed && need > 0; ++t) {
+                while (rem[t] > 0 && need > 0) {
+                    ++w4[z][t];
+                    --rem[t];
+                    --need;
+                }
+            }
+        }
+        if (!belief_detail::check_world_conserved(w4, meta.unseen_37, meta.zone_sz)) {
+            std::fprintf(stderr, "FAIL[26a]: synthetic Ron world not conserved\n");
+            return false;
+        }
+        u8 w_flat[148];
+        std::memcpy(w_flat, w4, 148U);
+
+        State root_dirty = root_clean;
+        root_dirty.pending_winners[1] = true;
+        root_dirty.pending_rewards[1] = 120.0F;
+        root_dirty.pending_rewards[0] = -120.0F;
+        root_dirty.players.has_yaku[1][0] = true;
+        root_dirty.players.fan[1][0] = 6;
+        root_dirty.players.fu[1][0] = 40;
+        root_dirty.players.legal_action_mask[1][kActionRon] = 1U;
+
+        State s_clean = root_clean;
+        State s_dirty = root_dirty;
+        if (!inject_world_into_state_cpu(tb, rules, s_clean, 2, w_flat, 0x26A001ULL, false) ||
+            !inject_world_into_state_cpu(tb, rules, s_dirty, 2, w_flat, 0x26A001ULL, false)) {
+            std::fprintf(stderr, "FAIL[26a]: inject_world_into_state_cpu failed\n");
+            return false;
+        }
+        for (int p = 0; p < kPlayers; ++p) {
+            if (s_dirty.pending_winners[p] || s_dirty.pending_rewards[p] != 0.0F) {
+                std::fprintf(stderr, "FAIL[26a]: pending_winners/rewards not scrubbed p=%d\n", p);
+                return false;
+            }
+        }
+        if (std::memcmp(&s_clean, &s_dirty, sizeof(State)) != 0 ||
+            !s_dirty.players.furiten_by_pass[1] ||
+            s_dirty.players.legal_action_mask[1][kActionRon] != 0U) {
+            std::fprintf(stderr, "FAIL[26a]: dirty pending_winners leaked into injected State\n");
+            return false;
+        }
+
+        const State roots2[2] = {root_clean, root_dirty};
+        u8 w2[2 * 148];
+        std::memcpy(w2, w_flat, 148U);
+        std::memcpy(w2 + 148U, w_flat, 148U);
+        const u8 v2[2] = {1U, 1U};
+        const WorldPhysicsBatchResult phys =
+            compute_world_physics_batch(sp, roots2, 2, w2, 1, v2, rules);
+        if (std::memcmp(phys.phys_u32.ptr, phys.phys_u32.ptr + 12U, 12U * sizeof(u32)) != 0 ||
+            (phys.phys_u32.ptr[8U + 2U] & (1U << 5U)) == 0U) {
+            std::fprintf(
+                stderr,
+                "FAIL[26a]: compute_world_physics_batch leaked pending_winners "
+                "(clean_w2=0x%08x dirty_w2=0x%08x)\n",
+                phys.phys_u32.ptr[10U],
+                phys.phys_u32.ptr[22U]
+            );
+            return false;
+        }
+
+        // 13D P2-5: 4-kan abortive draw blocks opponent Pon/OpenKan/Chi on Ron prompt.
+        State s_4k{};
+        reset_state(s_4k);
+        s_4k.current_player = 1;
+        s_4k.round.last_player = 3;
+        s_4k.round.target = 8;  // 9m
+        s_4k.round.next_deck_ix = kFirstDrawIndex - 20;
+        s_4k.round.dora_indicators[0] = 31;
+        s_4k.players.melds[0][0] = meld_make(kTileTypesWithRed + 29, 29, 0);
+        s_4k.players.melds[0][1] = meld_make(kTileTypesWithRed + 30, 30, 0);
+        s_4k.players.meld_counts[0] = 2;
+        s_4k.players.n_kan[0] = 2;
+        s_4k.players.melds[3][0] = meld_make(kTileTypesWithRed + 32, 32, 0);
+        s_4k.players.melds[3][1] = meld_make(kTileTypesWithRed + 33, 33, 0);
+        s_4k.players.meld_counts[3] = 2;
+        s_4k.players.n_kan[3] = 2;
+        s_4k.players.river[3][0] = river_pack_discard(8, false, false);
+        s_4k.players.discard_counts[3] = 1;
+        i8 h_4k[kTileTypesWithRed] = {};
+        const int h4k13[13] = {0, 1, 2, 9, 10, 11, 18, 19, 20, 27, 27, 27, 28};
+        for (int t : h4k13) {
+            ++h_4k[t];
+        }
+        set_player_hand(s_4k.players, 1, h_4k);
+        s_4k.legal_action_mask[kActionRon] = 1U;
+        s_4k.legal_action_mask[kActionPass] = 1U;
+        s_4k.players.legal_action_mask[1][kActionRon] = 1U;
+        s_4k.players.legal_action_mask[1][kActionPass] = 1U;
+        belief_detail::BeliefGameMeta meta_4k{};
+        belief_detail::build_belief_game_meta(s_4k, rules, nullptr, nullptr, meta_4k);
+        u8 w4k[4][37] = {};
+        int rem4k[37];
+        std::memcpy(rem4k, meta_4k.unseen_37, sizeof(rem4k));
+        // Seat 2 (o=0) gets 9m,9m (Pon candidate); Seat 0 (o=2, left_p) gets 7m,8m (Chi candidate).
+        w4k[0][8] = 2U;
+        rem4k[8] -= 2;
+        w4k[2][6] = 1U;
+        w4k[2][7] = 1U;
+        --rem4k[6];
+        --rem4k[7];
+        for (int z = 0; z < 4; ++z) {
+            int cur = 0;
+            for (int t = 0; t < 37; ++t) {
+                cur += static_cast<int>(w4k[z][t]);
+            }
+            int need = meta_4k.zone_sz[z] - cur;
+            for (int t = 0; t < kTileTypesWithRed && need > 0; ++t) {
+                while (rem4k[t] > 0 && need > 0) {
+                    ++w4k[z][t];
+                    --rem4k[t];
+                    --need;
+                }
+            }
+        }
+        u8 w4k_flat[148];
+        std::memcpy(w4k_flat, w4k, 148U);
+        if (!mahcu::is_four_kan_draw(s_4k) ||
+            !inject_world_into_state_cpu(tb, rules, s_4k, 1, w4k_flat, 0x26A444ULL, false)) {
+            std::fprintf(stderr, "FAIL[26a-4k]: 4-kan setup or inject failed\n");
+            return false;
+        }
+        if (s_4k.players.legal_action_mask[2][kActionPon] != 0U ||
+            s_4k.players.legal_action_mask[2][kActionOpenKan] != 0U ||
+            s_4k.players.legal_action_mask[0][kActionChiL] != 0U ||
+            s_4k.players.legal_action_mask[0][kActionChiM] != 0U ||
+            s_4k.players.legal_action_mask[0][kActionChiR] != 0U) {
+            std::fprintf(stderr, "FAIL[26a-4k]: 4-kan draw leaked Pon/OpenKan/Chi claims\n");
+            return false;
+        }
+    }
+
+    // Part 26b: 13D P1-1 + P2-1 gauge-invariant wb1 Sinkhorn fixed-point & 12-iter convergence,
+    // plus 13D P1-2 zero +ln(2) 5m bias in repair_riichi_world_swar.
+    {
+        int ru[37];
+        int ru_sum = 0;
+        for (int t = 0; t < 37; ++t) {
+            ru[t] = (t < 24) ? 3 : ((t < 34) ? 2 : 1);
+            ru_sum += ru[t];
+        }
+        ru[0] += 98 - ru_sum;  // sum == 98 == 13 + 13 + 13 + 59
+        const int rc[4] = {13, 13, 13, 59};
+        float p_sk[4][37];
+        for (int z = 0; z < 4; ++z) {
+            for (int t = 0; t < 37; ++t) {
+                const u64 h = splitmix64(0x26B001ULL + static_cast<u64>(z * 37 + t));
+                const float lg =
+                    (static_cast<float>((h >> 40U) & 0xFFFFFFU) * (1.0F / 16777216.0F) - 0.5F) *
+                    4.0F;
+                p_sk[z][t] = std::exp(lg);
+            }
+        }
+        // Converge reference joint matrix P_sk with 100 iterations.
+        for (int it = 0; it < 100; ++it) {
+            for (int t = 0; t < 37; ++t) {
+                const float cs = p_sk[0][t] + p_sk[1][t] + p_sk[2][t] + p_sk[3][t];
+                const float sc = static_cast<float>(ru[t]) / cs;
+                for (int z = 0; z < 4; ++z) {
+                    p_sk[z][t] *= sc;
+                }
+            }
+            for (int z = 0; z < 4; ++z) {
+                float rs = 0.0F;
+                for (int t = 0; t < 37; ++t) {
+                    rs += p_sk[z][t];
+                }
+                const float sc = static_cast<float>(rc[z]) / rs;
+                for (int t = 0; t < 37; ++t) {
+                    p_sk[z][t] *= sc;
+                }
+            }
+        }
+        float b1_zt[4][37];
+        for (int z = 0; z < 4; ++z) {
+            for (int t = 0; t < 37; ++t) {
+                b1_zt[z][t] = p_sk[z][t] / static_cast<float>(ru[t]);
+            }
+        }
+        float q[4][37];
+        belief_detail::sinkhorn_6_4x37(ru, rc, b1_zt, q);
+        float max_fp_err = 0.0F;
+        for (int z = 0; z < 4; ++z) {
+            for (int t = 0; t < 37; ++t) {
+                max_fp_err = std::max(max_fp_err, std::fabs(q[z][t] - p_sk[z][t]));
+            }
+        }
+        if (max_fp_err > 1.0e-4F) {
+            std::fprintf(stderr, "FAIL[26b]: Sinkhorn fixed-point err=%.3e\n", max_fp_err);
+            return false;
+        }
+        // Remove a 13-tile constructive Riichi hand from zone 0 and verify 12-iter convergence.
+        int ru2[37];
+        std::memcpy(ru2, ru, sizeof(ru2));
+        int left = 13;
+        for (int t = 0; t < 37 && left > 0; ++t) {
+            const int take = std::min(left, std::min(ru2[t], 2));
+            ru2[t] -= take;
+            left -= take;
+        }
+        const int rc2[4] = {0, 13, 13, 59};
+        float q2[4][37];
+        belief_detail::sinkhorn_6_4x37(ru2, rc2, b1_zt, q2);
+        float max_col_err = 0.0F;
+        float max_row_err = 0.0F;
+        for (int t = 0; t < 37; ++t) {
+            const float cs = q2[0][t] + q2[1][t] + q2[2][t] + q2[3][t];
+            max_col_err = std::max(max_col_err, std::fabs(cs - static_cast<float>(ru2[t])));
+        }
+        for (int z = 0; z < 4; ++z) {
+            float rs = 0.0F;
+            for (int t = 0; t < 37; ++t) {
+                rs += q2[z][t];
+            }
+            max_row_err = std::max(max_row_err, std::fabs(rs - static_cast<float>(rc2[z])));
+        }
+        if (max_col_err >= 5.0e-4F || max_row_err >= 5.0e-4F) {
+            std::fprintf(
+                stderr,
+                "FAIL[26b]: 12-iter Sinkhorn residual col=%.3e row=%.3e\n",
+                max_col_err,
+                max_row_err
+            );
+            return false;
+        }
+
+        // Verify sample_one_conserved_world_raw preserves gauge-invariant p(z|t) without /rc[z].
+        belief_detail::BeliefGameMeta meta_sk{};
+        std::memcpy(meta_sk.unseen_37, ru, sizeof(ru));
+        std::memcpy(meta_sk.zone_sz, rc, sizeof(rc));
+        float b1_flat[4 * 37];
+        std::memcpy(b1_flat, b1_zt, sizeof(b1_flat));
+        int t_best = 0;
+        float best_p0 = -1.0F;
+        for (int t = 0; t < 37; ++t) {
+            if (ru[t] >= 2 && b1_zt[0][t] > best_p0) {
+                best_p0 = b1_zt[0][t];
+                t_best = t;
+            }
+        }
+        double emp_z0 = 0.0;
+        constexpr int kNSamp = 256;
+        for (int kw = 0; kw < kNSamp; ++kw) {
+            u8 ws[4][37] = {};
+            belief_detail::sample_one_conserved_world_raw(
+                meta_sk,
+                b1_flat,
+                nullptr,
+                0x26B777ULL,
+                kw,
+                false,
+                1.0F,
+                0.0F,
+                ws
+            );
+            if (!belief_detail::check_world_conserved(ws, ru, rc)) {
+                std::fprintf(stderr, "FAIL[26b]: sample_one_conserved_world_raw conservation\n");
+                return false;
+            }
+            emp_z0 += static_cast<double>(ws[0][t_best]);
+        }
+        const double mean_z0 = emp_z0 / static_cast<double>(kNSamp);
+        const double exp_z0 = static_cast<double>(p_sk[0][t_best]);
+        if (std::fabs(mean_z0 - exp_z0) > 0.35) {
+            std::fprintf(
+                stderr,
+                "FAIL[26b]: gauge-invariant wb1 empirical drift mean=%.3f exp=%.3f (t=%d)\n",
+                mean_z0,
+                exp_z0,
+                t_best
+            );
+            return false;
+        }
+
+        // Verify repair_riichi_world_swar has zero +ln(2) bias toward 5m (black+red) vs 3s.
+        u8 w4_sym[4][37] = {};
+        // 1-shanten hand: 123p + 789p + East x2 + 4m 6m (needs 5m=4) + 2s 4s (needs 3s=20) + Haku.
+        const int h_sym[13] = {9, 10, 11, 15, 16, 17, 27, 27, 3, 5, 19, 21, 31};
+        for (int t : h_sym) {
+            ++w4_sym[0][t];
+        }
+        // Wall holds 2x black 5m (4) + 1x red 5m (34) == 3 copies, AND 3x 3s (20) == 3 copies.
+        w4_sym[3][4] = 2U;
+        w4_sym[3][34] = 1U;
+        w4_sym[3][20] = 3U;
+        float b1_sym[4 * 37];
+        std::fill_n(b1_sym, 4 * 37, 0.05F);
+        b1_sym[4] = 0.20F;
+        b1_sym[34] = 0.20F;
+        b1_sym[20] = 0.20F;
+        const u64 genb0[3] = {0ULL, 0ULL, 0ULL};
+        int cnt_5m = 0;
+        int cnt_3s = 0;
+        for (int kw = 0; kw < 200; ++kw) {
+            u8 w4_cur[4][37];
+            std::memcpy(w4_cur, w4_sym, sizeof(w4_cur));
+            if (!belief_detail::repair_riichi_world_swar(
+                    tb,
+                    w4_cur,
+                    1,
+                    genb0,
+                    0x26B999ULL,
+                    kw,
+                    b1_sym,
+                    nullptr,
+                    1.0F,
+                    0.0F
+                )) {
+                std::fprintf(stderr, "FAIL[26b-5m]: repair_riichi_world_swar failed kw=%d\n", kw);
+                return false;
+            }
+            const int has_5m = static_cast<int>(w4_cur[0][4]) + static_cast<int>(w4_cur[0][34]);
+            const int has_3s = static_cast<int>(w4_cur[0][20]);
+            cnt_5m += (has_5m > 0) ? 1 : 0;
+            cnt_3s += (has_3s > 0) ? 1 : 0;
+        }
+        if (cnt_5m < 70 || cnt_5m > 130 || cnt_5m + cnt_3s != 200) {
+            std::fprintf(
+                stderr,
+                "FAIL[26b-5m]: +ln(2) 5m bias detected (5m=%d 3s=%d / 200)\n",
+                cnt_5m,
+                cnt_3s
+            );
+            return false;
+        }
+    }
+
+    // Part 26c: Wave-12A constructive tenpai must NOT apply 10x penalty when cf == 0.
+    {
+        int ru_base[37] = {};
+        for (int f = 0; f < 34; ++f) {
+            ru_base[f] = 3;
+        }
+        ru_base[3] = 0;  // Hero holds all 4 copies of 4m -> cf == 0, ryanmen 23m/56m feasible!
+        float wb1_u[37];
+        std::fill_n(wb1_u, 37, 1.0F);
+        float wp[34] = {};
+        wp[3] = 0.5F;  // 4m (cf == 0)
+        wp[12] = 0.5F;  // 4p (cf == 3)
+        int cnt_4m = 0;
+        int cnt_ok = 0;
+        u64 rng = 0x26C123456789ULL;
+        for (int i = 0; i < 300; ++i) {
+            int ru_loc[37];
+            std::memcpy(ru_loc, ru_base, sizeof(ru_loc));
+            u8 w_o[37] = {};
+            int wf = -1;
+            if (belief_detail::sample_constructive_tenpai_hand(
+                    &tb,
+                    13,
+                    0ULL,
+                    wb1_u,
+                    wp,
+                    ru_loc,
+                    w_o,
+                    rng,
+                    wf
+                )) {
+                ++cnt_ok;
+                if (wf == 3) {
+                    ++cnt_4m;
+                }
+            }
+        }
+        if (cnt_ok < 270 || cnt_4m < 105) {
+            std::fprintf(
+                stderr,
+                "FAIL[26c]: constructive last-copy 4m downweighted (4m=%d / ok=%d)\n",
+                cnt_4m,
+                cnt_ok
+            );
+            return false;
+        }
+    }
+
+    // Part 26d: 13B P1-3 Nagashi Mangan + Pao analytical Ron, 13D P2-3 CRN salt invariance,
+    // 13D P2-5 river overflow b1_cd1_u8, and 13A P1-4 get_hero_riichi_snaps(include_last_disc).
+    {
+        // 1. Nagashi Mangan in eval_live_wall_le3_batch (live_wall == 0).
+        State root_nag{};
+        reset_state(root_nag);
+        root_nag.current_player = 1;
+        root_nag.round.dealer = 0;
+        root_nag.round.round = 1;
+        root_nag.round.honba = 0;
+        root_nag.round.kyotaku = 0;
+        root_nag.round.target = -1;
+        root_nag.round.last_draw = -1;
+        root_nag.round.next_deck_ix = kDeadWallTiles - 1;
+        root_nag.round.last_deck_ix = kDeadWallTiles;
+        root_nag.round.dora_indicators[0] = 31;
+        for (int p = 0; p < 4; ++p) {
+            root_nag.round.score[p] = 250;
+            root_nag.players.has_nagashi_mangan[p] = (p == 1);
+        }
+        i8 h_nag[kTileTypesWithRed] = {};
+        // Non-tenpai 14-tile hand holding both 1m (0, terminal) and 5m (4, middle tile).
+        const int nag14[14] = {0, 4, 8, 9, 13, 17, 18, 22, 26, 27, 28, 29, 30, 31};
+        for (int t : nag14) {
+            ++h_nag[t];
+        }
+        set_player_hand(root_nag.players, 1, h_nag);
+        root_nag.legal_action_mask[0] = 1U;
+        root_nag.legal_action_mask[4] = 1U;
+        root_nag.players.legal_action_mask[1][0] = 1U;
+        root_nag.players.legal_action_mask[1][4] = 1U;
+
+        belief_detail::BeliefGameMeta meta_nag{};
+        belief_detail::build_belief_game_meta(root_nag, rules, nullptr, nullptr, meta_nag);
+        u8 w_nag[4][37] = {};
+        int rem_nag[37];
+        std::memcpy(rem_nag, meta_nag.unseen_37, sizeof(rem_nag));
+        // Give each opponent a deliberately scattered noten 13-tile hand.
+        const int noten_opp[3][13] = {
+            {1, 3, 6, 10, 12, 15, 19, 21, 24, 27, 28, 32, 33},
+            {1, 3, 6, 10, 12, 15, 19, 21, 24, 27, 29, 32, 33},
+            {2, 5, 7, 11, 14, 16, 20, 23, 25, 28, 30, 32, 33},
+        };
+        for (int o = 0; o < 3; ++o) {
+            for (int t : noten_opp[o]) {
+                ++w_nag[o][t];
+                --rem_nag[t];
+            }
+        }
+        int need_w = meta_nag.zone_sz[3];
+        for (int t = 0; t < kTileTypesWithRed && need_w > 0; ++t) {
+            while (rem_nag[t] > 0 && need_w > 0) {
+                ++w_nag[3][t];
+                --rem_nag[t];
+                --need_w;
+            }
+        }
+        u8 w_nag_flat[148];
+        std::memcpy(w_nag_flat, w_nag, 148U);
+        const u8 v1[1] = {1U};
+        const LiveWallLe3BatchResult res_nag =
+            eval_live_wall_le3_batch(sp, &root_nag, 1, w_nag_flat, v1, 1, 0x26D001ULL);
+        const AgariCertRuleParams cr_nag = agari_cert_rules_from_rule_config(
+            rules,
+            static_cast<int>(root_nag.round.round_limit),
+            kTargetScore * 100
+        );
+        const u8 iw0[4] = {0U, 1U, 2U, 3U};
+        const i32 sc_nag_hit[4] = {21000, 33000, 23000, 23000};
+        const i32 sc_noten[4] = {25000, 25000, 25000, 25000};
+        const float ref_nag =
+            vgrp.eval_post_kyoku(sc_nag_hit, iw0, 0, 1, false, 1, 0, kDefaultPayoffPl120, cr_nag)
+                .util[1];
+        const float ref_brk =
+            vgrp.eval_post_kyoku(sc_noten, iw0, 0, 1, false, 1, 0, kDefaultPayoffPl120, cr_nag)
+                .util[1];
+        if (res_nag.is_active.ptr[0] != 1U ||
+            std::fabs(res_nag.mean_util.ptr[0] - ref_nag) > 1.0e-5F ||
+            std::fabs(res_nag.mean_util.ptr[1] - ref_brk) > 1.0e-5F) {
+            std::fprintf(
+                stderr,
+                "FAIL[26d-nag]: Nagashi mismatch u_1m=%.6f(ref=%.6f) u_5m=%.6f(ref=%.6f)\n",
+                res_nag.mean_util.ptr[0],
+                ref_nag,
+                res_nag.mean_util.ptr[1],
+                ref_brk
+            );
+            return false;
+        }
+
+        // 2. Pao analytical Ron across all 3 paths (single-state, batch fast, batch slow).
+        State root_pao{};
+        reset_state(root_pao);
+        root_pao.current_player = 0;
+        root_pao.round.dealer = 0;
+        root_pao.round.round = 2;
+        root_pao.round.honba = 2;
+        root_pao.round.kyotaku = 1;
+        root_pao.round.score[0] = 300;
+        root_pao.round.score[1] = 250;
+        root_pao.round.score[2] = 250;
+        root_pao.round.score[3] = 200;
+        root_pao.round.next_deck_ix = kFirstDrawIndex - 16;
+        root_pao.round.dora_indicators[0] = 28;
+        // Opp 1 (seat 1) has 3 open Dragon pons, 3rd confirming meld from seat 2 -> pao.liable = 2.
+        root_pao.players.melds[1][0] = meld_make(kActionPon, 31, 1);
+        root_pao.players.melds[1][1] = meld_make(kActionPon, 32, 3);
+        root_pao.players.melds[1][2] = meld_make(kActionPon, 33, 1);
+        root_pao.players.meld_counts[1] = 3;
+        root_pao.players.is_hand_concealed[1] = false;
+        i8 h_pao[kTileTypesWithRed] = {};
+        const int pao14[14] = {9, 10, 11, 12, 13, 14, 18, 19, 20, 21, 22, 23, 27, 27};
+        for (int t : pao14) {
+            ++h_pao[t];
+        }
+        set_player_hand(root_pao.players, 0, h_pao);
+        const PaoInfo pi = mahcu::pao_info(root_pao, 1, rules);
+        if (!pi.active || pi.liable != 2) {
+            std::fprintf(
+                stderr,
+                "FAIL[26d-pao]: pao_info active=%d liable=%d\n",
+                pi.active ? 1 : 0,
+                pi.liable
+            );
+            return false;
+        }
+        belief_detail::BeliefGameMeta meta_pao{};
+        belief_detail::build_belief_game_meta(root_pao, rules, nullptr, nullptr, meta_pao);
+        u8 w_pao[4][37] = {};
+        int rem_pao[37];
+        std::memcpy(rem_pao, meta_pao.unseen_37, sizeof(rem_pao));
+        // Seat 1 (o=0, 4 tiles): 123m + 8p -> waits on 8p (16) for Daisangen yakuman!
+        const int opp1_4[4] = {0, 1, 2, 16};
+        for (int t : opp1_4) {
+            ++w_pao[0][t];
+            --rem_pao[t];
+        }
+        for (int z = 1; z < 4; ++z) {
+            int need = meta_pao.zone_sz[z];
+            for (int t = 0; t < kTileTypesWithRed && need > 0; ++t) {
+                while (rem_pao[t] > 0 && need > 0) {
+                    ++w_pao[z][t];
+                    --rem_pao[t];
+                    --need;
+                }
+            }
+        }
+        u8 w_pao_flat[148];
+        std::memcpy(w_pao_flat, w_pao, 148U);
+        const WorldsPrivAndDealInResult pd_s = inject_worlds_priv_extra_and_dealin(
+            tb,
+            root_pao,
+            rules,
+            w_pao_flat,
+            v1,
+            1,
+            0x26D002ULL,
+            &vgrp,
+            kDefaultPayoffPl120
+        );
+        const InjectWorldsBatchResult pd_fast = inject_worlds_priv_extra_and_dealin_batch(
+            sp,
+            &root_pao,
+            1,
+            w_pao_flat,
+            v1,
+            1,
+            0x26D002ULL,
+            true,
+            kDefaultPayoffPl120,
+            true,
+            false
+        );
+        const InjectWorldsBatchResult pd_slow = inject_worlds_priv_extra_and_dealin_batch(
+            sp,
+            &root_pao,
+            1,
+            w_pao_flat,
+            v1,
+            1,
+            0x26D002ULL,
+            true,
+            kDefaultPayoffPl120,
+            true,
+            true
+        );
+        const AgariCertRuleParams cr_pao = agari_cert_rules_from_rule_config(
+            rules,
+            static_cast<int>(root_pao.round.round_limit),
+            kTargetScore * 100
+        );
+        const float bu_pao = vgrp.eval_state(root_pao, kDefaultPayoffPl120, cr_pao).util[0];
+        // Hero pays 16,000 (0 honba), seat 2 pays 16,600 (16,000 + 2*300 honba), seat 1 gets 33,600.
+        const i32 sc_pao_post[4] = {14000, 58600, 8400, 20000};
+        const float ref_du_pao =
+            vgrp.eval_post_kyoku(sc_pao_post, iw0, 0, 2, false, 0, 0, kDefaultPayoffPl120, cr_pao)
+                .util[0] -
+            bu_pao;
+        if (std::fabs(pd_s.expected_ron_pts[16] - 16000.0F) > 1.0e-2F ||
+            std::fabs(pd_fast.expected_ron_pts.ptr[16] - 16000.0F) > 1.0e-2F ||
+            std::fabs(pd_slow.expected_ron_pts.ptr[16] - 16000.0F) > 1.0e-2F ||
+            std::fabs(pd_s.ron_util_delta[16] - ref_du_pao) > 1.0e-5F ||
+            std::fabs(pd_fast.ron_util_delta.ptr[16] - ref_du_pao) > 1.0e-5F ||
+            std::fabs(pd_slow.ron_util_delta.ptr[16] - ref_du_pao) > 1.0e-5F) {
+            std::fprintf(
+                stderr,
+                "FAIL[26d-pao]: pts=(%.1f,%.1f,%.1f) du=(%.6f,%.6f,%.6f ref=%.6f)\n",
+                pd_s.expected_ron_pts[16],
+                pd_fast.expected_ron_pts.ptr[16],
+                pd_slow.expected_ron_pts.ptr[16],
+                pd_s.ron_util_delta[16],
+                pd_fast.ron_util_delta.ptr[16],
+                pd_slow.ron_util_delta.ptr[16],
+                ref_du_pao
+            );
+            return false;
+        }
+
+        // 3. 13D P2-3 CRN salt invariance across wave-local root index g.
+        MahCuTpuPool pool(tables_dir, 4, 1, 2, 2026122601ULL, 0, 4, true);
+        pool.reset_cohort(0, false, true);
+        const State rA = pool.state(0, 0);
+        const State rB = pool.state(0, 1);
+        const auto swA =
+            sample_conserved_worlds_b1_b2(tb, rA, nullptr, nullptr, 2, 111ULL, 1.0F, 0, rules);
+        const auto swB =
+            sample_conserved_worlds_b1_b2(tb, rB, nullptr, nullptr, 2, 222ULL, 1.0F, 0, rules);
+        const i32 actA = pool.buffers(0).cand_action_id_bk.ptr[0];
+        const i32 actB = pool.buffers(0).cand_action_id_bk.ptr[32];
+        const State roots_ab[2] = {rA, rB};
+        const State roots_ba[2] = {rB, rA};
+        u8 w_ab[4 * 148];
+        u8 w_ba[4 * 148];
+        std::memcpy(w_ab, swA.worlds_4x37.data(), 2U * 148U);
+        std::memcpy(w_ab + 2U * 148U, swB.worlds_4x37.data(), 2U * 148U);
+        std::memcpy(w_ba, swB.worlds_4x37.data(), 2U * 148U);
+        std::memcpy(w_ba + 2U * 148U, swA.worlds_4x37.data(), 2U * 148U);
+        const i32 pr_idx[2] = {0, 1};
+        const i32 pa_ab[2] = {actA, actB};
+        const i32 pa_ba[2] = {actB, actA};
+        Stage2WaveRaggedInput rag_ab{};
+        rag_ab.root_states = roots_ab;
+        rag_ab.G = 2;
+        rag_ab.K = 2;
+        rag_ab.n_pairs = 2;
+        rag_ab.worlds_g_k_4x37 = w_ab;
+        rag_ab.pair_root_idx = pr_idx;
+        rag_ab.pair_cand_actions = pa_ab;
+        rag_ab.wave_seed = 0x26D333ULL;
+        Stage2WaveRaggedInput rag_ba = rag_ab;
+        rag_ba.root_states = roots_ba;
+        rag_ba.worlds_g_k_4x37 = w_ba;
+        rag_ba.pair_cand_actions = pa_ba;
+        (void)sp.load_stage2_wave_ragged(0, rag_ab, 16);
+        (void)sp.load_stage2_wave_ragged(1, rag_ba, 16);
+        const auto& bk0 = sp.slot_bank(0);
+        const auto& bk1 = sp.slot_bank(1);
+        for (int k = 0; k < 2; ++k) {
+            const auto l0 = static_cast<std::size_t>(2 + k);
+            const auto l1 = static_cast<std::size_t>(k);
+            if (bk0.seeds[l0] != bk1.seeds[l1] ||
+                std::memcmp(&bk0.states[l0], &bk1.states[l1], sizeof(State)) != 0) {
+                std::fprintf(stderr, "FAIL[26d-salt]: wave-local g leaked into CRN salt k=%d\n", k);
+                return false;
+            }
+        }
+
+        // 4. 13D P2-5 river overflow in encode_priv_extra_v72's b1_cd1_u8.
+        State st_ovf{};
+        reset_state(st_ovf);
+        st_ovf.current_player = 0;
+        st_ovf.round.dora_indicators[0] = 0;
+        st_ovf.players.discard_counts[0] = 26;
+        for (int i = 0; i < kMaxRiverTiles; ++i) {
+            st_ovf.players.river[0][i] = river_pack_discard(1, false, false);
+            st_ovf.round.action_history[0][i] = 0;
+            st_ovf.round.action_history[1][i] = 1;
+            st_ovf.round.action_history[2][i] = 0;
+        }
+        // Discard #25: unclaimed Haku (31); Discard #26: Hatsu (32) claimed by seat 1 Pon.
+        st_ovf.round.action_history[0][24] = 0;
+        st_ovf.round.action_history[1][24] = 31;
+        st_ovf.round.action_history[2][24] = 0;
+        st_ovf.round.action_history[0][25] = 0;
+        st_ovf.round.action_history[1][25] = 32;
+        st_ovf.round.action_history[2][25] = 0;
+        st_ovf.round.action_history[0][26] = 1;
+        st_ovf.round.action_history[1][26] = kActionPon;
+        st_ovf.round.action_history[2][26] = -1;
+        st_ovf.round.round_step = 27;
+        st_ovf.players.melds[1][0] = meld_make(kActionPon, 32, 3);
+        st_ovf.players.meld_counts[1] = 1;
+        u16 priv_ovf[kTpuTokenCountV72 * kTpuPrivExtraColsV72] = {};
+        u8 b1_cd1[4 * 37] = {};
+        encode_priv_extra_v72(tb, st_ovf, priv_ovf, b1_cd1, nullptr, nullptr, &rules, false);
+        if (b1_cd1[3 * 37 + 31] != 3U || b1_cd1[3 * 37 + 32] != 1U) {
+            std::fprintf(
+                stderr,
+                "FAIL[26d-ovf]: river overflow b1_cd1 wall Haku=%u(exp 3) Hatsu=%u(exp 1)\n",
+                static_cast<unsigned>(b1_cd1[3 * 37 + 31]),
+                static_cast<unsigned>(b1_cd1[3 * 37 + 32])
+            );
+            return false;
+        }
+
+        // 5. 13A P1-4 get_hero_riichi_snaps default Riichi-only vs include_last_disc=true.
+        hydra3::tpu_ext::ExtEvalPool
+            ext(tables_dir, 4, 1, 2, "v72", false, false, kWireVersionV72, kWireVersionV72);
+        ext.reset_ext_eval(0x26D555ULL, 16, false, true, false, "v72");
+        const std::vector<int> b4 = {4};
+        ext.prepare_cohort_initial(0, b4, b4);
+        auto& cm = ext.cohort_mut(0);
+        if (cm.n_hero > 0) {
+            const int hl = cm.hero_nn_lanes[0];
+            const auto lu = static_cast<std::size_t>(hl);
+            cm.riichi_snap_mask[lu] = 0U;
+            cm.last_disc_snap_mask[lu] = 0x04U;
+            const i32 hs[1] = {0};
+            std::vector<u8> sb(4U * sizeof(RiichiSnapSlot), 0U);
+            u8 m_rii[1] = {0xFFU};
+            u8 m_all[1] = {0xFFU};
+            ext.get_hero_riichi_snaps(0, hs, 1, sb.data(), m_rii);
+            ext.get_hero_riichi_snaps(0, hs, 1, sb.data(), m_all, true);
+            if (m_rii[0] != 0U || m_all[0] != 0x04U) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[26d-snap]: include_last_disc mismatch (rii=0x%02x all=0x%02x)\n",
+                    static_cast<unsigned>(m_rii[0]),
+                    static_cast<unsigned>(m_all[0])
+                );
+                return false;
+            }
+        }
+    }
+
+    std::printf(
+        "[TEST 26] Wave-14 fixes: P0-1 pending_winners scrub & bit-exact world_phys_u32, "
+        "4-kan claim guard, P1-1/P2-1 gauge-invariant 12-iter Sinkhorn, P1-2 zero +ln(2) 5m bias, "
+        "Wave-12A cf==0 constructive tenpai, P1-3 Nagashi & Pao, P2-3 CRN salt invariance, "
+        "P2-5 river overflow b1_cd1_u8, and get_hero_riichi_snaps(include_last_disc) OK\n"
+    );
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -9394,7 +10159,8 @@ int main(int argc, char** argv) try {
         !test_safebayes_riichi_capture_and_batch_encode(tables_dir) ||
         !test_wave7_constructive_tenpai_gumbel_and_temp_furiten(tables_dir) ||
         !test_wave9_last_discard_safebayes(tables_dir) ||
-        !test_nwm_b2_cal_and_batch_conservation(tables_dir)) {
+        !test_nwm_b2_cal_and_batch_conservation(tables_dir) ||
+        !test_wave14_leak_sinkhorn_lastcopy_and_rules(tables_dir)) {
         return 1;
     }
     std::printf("ALL BELIEF/SEARCH HOST TESTS PASSED\n");

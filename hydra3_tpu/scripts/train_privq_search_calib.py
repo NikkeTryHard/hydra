@@ -15,6 +15,7 @@ import json
 import math
 import os
 import signal
+import sys
 import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -68,6 +69,14 @@ from hydra3_tpu.safetensors_io import (
 )
 from jax import lax
 from safetensors import safe_open as st_safe_open
+
+try:
+    from hydra3_v8._runtime import b1_sinkhorn_probs_from_logits
+except ImportError:
+    _repo_root = str(Path(__file__).resolve().parents[2])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from hydra3_v8._runtime import b1_sinkhorn_probs_from_logits
 
 ACTION_TSUMOGIRI: int = 71
 ACTION_RIICHI_DISCARD_FIRST: int = 87
@@ -1533,7 +1542,7 @@ class _RolloutActorRunner:
                     explore=explore,
                     force_greedy_mask=s4_mask,
                 )
-                b1_p = jax.nn.softmax(out_h.b1_logits.astype(jnp.float32), axis=-2)
+                b1_p = b1_sinkhorn_probs_from_logits(out_h.b1_logits, tok_h_bf16)
                 b2_p = jax.nn.sigmoid(out_h.b2_wait_logits.astype(jnp.float32))
 
                 opp_chs: list[jax.Array] = []
@@ -1662,7 +1671,7 @@ class _RolloutActorRunner:
                 explore=explore,
                 force_greedy_mask=s4_mask,
             )
-            b1_p = jax.nn.softmax(out.b1_logits.astype(jnp.float32), axis=-2)
+            b1_p = b1_sinkhorn_probs_from_logits(out.b1_logits, tok_bf16)
             b2_p = jax.nn.sigmoid(out.b2_wait_logits.astype(jnp.float32))
             return ch, b1_p, b2_p, next_key
 

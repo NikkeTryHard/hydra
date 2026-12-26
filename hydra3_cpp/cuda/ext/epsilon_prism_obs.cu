@@ -347,7 +347,8 @@ __global__ void __launch_bounds__(64, 4) eps_parse_state_tokens_kernel(EpsParseA
         const int n_kan_doras = static_cast<int>((rp >> 24U) & 7U);
         const int n_ind =
             (1 + n_kan_doras <= kMaxDoraIndicators) ? (1 + n_kan_doras) : kMaxDoraIndicators;
-        const bool robbing = ((rp >> 31U) & 1U) != 0U;
+        // kFlags1 bit 28 = kan_declared; kRoundPack bit 31 = can_robbing_kan.
+        const bool robbing = ((((f1 >> 28U) | (rp >> 31U)) & 1U) != 0U) && (target >= 0);
         const bool after_kan = ((f1 >> 29U) & 1U) != 0U;
 
         EpsParsedState& ps = sm.ps;

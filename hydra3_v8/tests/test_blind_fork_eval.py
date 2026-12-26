@@ -29,18 +29,31 @@ from hydra3_v8._runtime import (  # noqa: E402
     sample_hard_worlds,
 )
 from hydra3_v8.blind_fork_eval import (  # noqa: E402
+    STRATUM_INSIDE_GATE,
+    STRATUM_OUTSIDE_CALM,
+    STRATUM_OUTSIDE_THREAT,
     _apply_seb_shortlist_weights,
     _ensure_tpu_vmem_96mib,
     _load_config_override,
     build_arg_parser,
     compare_shortlist_danger_sources,
     compute_compare_stratum_splits,
+    compute_ht_stratum_weights,
     decode_world_physics_masks,
+    extract_bank_ht_weights,
+    extract_world_summary_physics_4d,
+    fit_deployment_pool_residual,
     fit_infonce_safebayes_calibration,
+    grade_paired_disagreements_symmetric,
     main,
+    make_quad_cluster_id,
     match_clustered_delta_stats,
+    plan_stratified_reservoir_batch,
     proposal_coverage_metrics,
+    resolve_eval_rollout_portfolio,
+    run_compare,
     shortlist_danger_calibration,
+    shortlist_proposal_capacity_stages,
     soft_entropy_balance_weights_np,
     validate_blind_fork_seed,
 )
@@ -681,6 +694,599 @@ def test_nwm_decode_danger_bias_and_w_true_valid_denominator() -> None:
     assert math.isclose(splits["threat"]["delta"], 0.15, abs_tol=1.0e-12)
 
 
+def test_stratified_reservoir_batch_exact_cap_and_uniform_inclusion() -> None:
+    """Fix 1: pending-batch quota tracking prevents overfill and gives exact Algorithm R probs."""
+    quotas = (5, 3, 2)
+    strata: list[list[int]] = [[], [], []]
+    seen = [0, 0, 0]
+    rng = np.random.default_rng(12345)
+
+    # Single massive batch (30 inside, 20 threat, 10 calm) must NEVER overfill past (5, 3, 2).
+    batch1 = (
+        [(i, STRATUM_INSIDE_GATE) for i in range(30)]
+        + [(100 + i, STRATUM_OUTSIDE_THREAT) for i in range(20)]
+        + [(200 + i, STRATUM_OUTSIDE_CALM) for i in range(10)]
+    )
+    picks1 = plan_stratified_reservoir_batch(batch1, quotas, [len(s) for s in strata], seen, rng)
+    for item_id, sid, slot in picks1:
+        if slot < len(strata[sid]):
+            strata[sid][slot] = item_id
+        else:
+            assert slot == len(strata[sid])
+            strata[sid].append(item_id)
+    assert [len(s) for s in strata] == [5, 3, 2]
+    assert sum(len(s) for s in strata) == 10
+    assert seen == [30, 20, 10]
+    assert len(set(strata[0])) == 5 and len(set(strata[1])) == 3 and len(set(strata[2])) == 2
+
+    # Crossing quota mid-batch (cur_len=3, quota=5, incoming=12) + zero-quota stratum seen tracking.
+    strata2: list[list[int]] = [[0, 1, 2], [], []]
+    seen2 = [3, 0, 0]
+    batch2 = [(10 + i, STRATUM_INSIDE_GATE) for i in range(12)] + [
+        (50 + i, STRATUM_OUTSIDE_CALM) for i in range(4)
+    ]
+    picks2 = plan_stratified_reservoir_batch(
+        batch2, (5, 0, 0), [len(s) for s in strata2], seen2, rng
+    )
+    for item_id, sid, slot in picks2:
+        if slot < len(strata2[sid]):
+            strata2[sid][slot] = item_id
+        else:
+            assert slot == len(strata2[sid])
+            strata2[sid].append(item_id)
+    assert [len(s) for s in strata2] == [5, 0, 0]
+    assert seen2 == [15, 0, 4]
+
+    # Exact uniform inclusion probability min(1, q / N) = 6 / 24 = 0.25 across multi-batch stream.
+    n_trials, n_items, q_lim = 4000, 24, 6
+    hit_counts = np.zeros(n_items, dtype=np.int64)
+    rng_mc = np.random.default_rng(20261226)
+    batch_slices = ((0, 4), (4, 15), (15, 24))
+    for _ in range(n_trials):
+        res: list[int] = []
+        s_cnt = [0, 0, 0]
+        for lo, hi in batch_slices:
+            b_items = [(idx, STRATUM_INSIDE_GATE) for idx in range(lo, hi)]
+            for item_id, _, slot in plan_stratified_reservoir_batch(
+                b_items, (q_lim, 0, 0), [len(res), 0, 0], s_cnt, rng_mc
+            ):
+                if slot < len(res):
+                    res[slot] = item_id
+                else:
+                    res.append(item_id)
+        assert len(res) == q_lim
+        for item_id in res:
+            hit_counts[item_id] += 1
+    emp_probs = hit_counts / float(n_trials)
+    assert float(np.max(np.abs(emp_probs - (q_lim / n_items)))) < 0.025
+
+
+def test_horvitz_thompson_stratum_weighting_unbiased_and_clustered_se() -> None:
+    """Fix 2: HT reweighting recovers exact deployment mean & linearized clustered SE."""
+    # Natural population: seen=[200, 100, 700] (20% inside, 10% threat, 70% calm),
+    # oversampled bank: kept=[12, 6, 2] (60% inside, 30% threat, 10% calm).
+    seen = np.array([200, 100, 700], dtype=np.int64)
+    kept = np.array([12, 6, 2], dtype=np.int64)
+    sids = np.array(
+        [STRATUM_INSIDE_GATE] * 12 + [STRATUM_OUTSIDE_THREAT] * 6 + [STRATUM_OUTSIDE_CALM] * 2,
+        dtype=np.int64,
+    )
+    margins = np.array([0.5] * 12 + [2.5] * 6 + [3.0] * 2, dtype=np.float64)
+    is_thr = np.array([0] * 12 + [1] * 6 + [0] * 2, dtype=np.uint8)
+    opp_rii = np.zeros((20, 3), dtype=np.uint8)
+    w_tv = np.ones(20, dtype=np.uint8)
+    # 5 clusters with unequal stratum mix and exact per-stratum means: in=0.20, out_t=0.50, out_c=-0.10.
+    deltas = np.array(
+        [0.10, 0.30, 0.15, 0.25, 0.20, 0.20, 0.05, 0.35, 0.10, 0.30, 0.18, 0.22]
+        + [0.40, 0.60, 0.45, 0.55, 0.35, 0.65]
+        + [-0.20, 0.00],
+        dtype=np.float64,
+    )
+    cids = np.array([1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 1, 2, 1, 2, 3, 4, 5, 3, 4, 5], dtype=np.int64)
+    dis_m = deltas != 0.0
+
+    w_ht = compute_ht_stratum_weights(sids, seen, kept)
+    np.testing.assert_allclose(w_ht[:12], 200.0 / 12.0)
+    np.testing.assert_allclose(w_ht[12:18], 100.0 / 6.0)
+    np.testing.assert_allclose(w_ht[18:], 700.0 / 2.0)
+
+    bm = compute_compare_stratum_splits(
+        deltas, cids, margins, opp_rii, is_thr, w_tv, dis_m, margin_thr=2.0
+    )
+    ht = compute_compare_stratum_splits(
+        deltas, cids, margins, opp_rii, is_thr, w_tv, dis_m, margin_thr=2.0, weights=w_ht
+    )
+
+    # Unweighted bank_mixture is strongly biased (+0.26 all, +0.35 outside); HT is exact!
+    exp_ht_all = (200.0 * 0.20 + 100.0 * 0.50 + 700.0 * (-0.10)) / 1000.0
+    exp_ht_out = (100.0 * 0.50 + 700.0 * (-0.10)) / 800.0
+    assert math.isclose(bm["all"]["delta"], 0.26, abs_tol=1.0e-12)
+    assert math.isclose(ht["all"]["delta"], exp_ht_all, abs_tol=1.0e-12)
+    assert math.isclose(bm["outside_gate"]["delta"], 0.35, abs_tol=1.0e-12)
+    assert math.isclose(ht["outside_gate"]["delta"], exp_ht_out, abs_tol=1.0e-12)
+    # Single-stratum inside_gate has constant weights so HT == unweighted.
+    assert math.isclose(ht["inside_gate"]["delta"], bm["inside_gate"]["delta"], abs_tol=1.0e-12)
+    assert math.isclose(ht["inside_gate"]["se"], bm["inside_gate"]["se"], abs_tol=1.0e-12)
+
+    # Independent verification of Taylor-linearized weighted clustered SE.
+    w_sum = float(np.sum(w_ht))
+    resids = np.array(
+        [float(np.sum(w_ht[cids == c] * (deltas[cids == c] - exp_ht_all))) for c in range(1, 6)],
+        dtype=np.float64,
+    )
+    exp_se = math.sqrt((5.0 / 4.0) * float(np.sum(resids * resids))) / w_sum
+    assert math.isclose(ht["all"]["se"], exp_se, abs_tol=1.0e-12)
+    assert math.isclose(
+        ht["all"]["paired_decision_utility_delta"], 120.0 * exp_ht_all, abs_tol=1.0e-10
+    )
+    assert math.isclose(ht["all"]["paired_decision_utility_se"], 120.0 * exp_se, abs_tol=1.0e-10)
+    assert math.isclose(ht["all"]["pl120_delta"], 120.0 * exp_ht_all, abs_tol=1.0e-10)
+    assert math.isclose(ht["all"]["pl120_se"], 120.0 * exp_se, abs_tol=1.0e-10)
+
+    # extract_bank_ht_weights works from arrays, meta fallback, and returns (None, None) for legacy.
+    bank_arr = {"stratum_id": sids, "stratum_seen_cnt": seen, "stratum_kept_cnt": kept}
+    w_ex, sw_ex = extract_bank_ht_weights(bank_arr, {}, margin_thr=2.0)
+    assert w_ex is not None and sw_ex is not None
+    np.testing.assert_allclose(w_ex, w_ht)
+    bank_meta_only = {"margin": margins, "is_threat": is_thr}
+    meta_only = {"stratum_seen_cnt": seen.tolist(), "stratum_kept_cnt": kept.tolist()}
+    w_ex2, _ = extract_bank_ht_weights(bank_meta_only, meta_only, margin_thr=2.0)
+    assert w_ex2 is not None
+    np.testing.assert_allclose(w_ex2, w_ht)
+    assert extract_bank_ht_weights(bank_meta_only, {}, margin_thr=2.0) == (None, None)
+
+
+def test_shared_deal_quad_cluster_id_and_se_capture() -> None:
+    """Fix 3: `(opp_id, quad_id)` groups all 4 seat rotations and prevents SE underestimation."""
+    # All 4 seat rotations of a quad produce one shared cluster ID; distinct opps never collide.
+    q_m0_d0 = make_quad_cluster_id("mortal0308", lane_quad=7, lane_dir=0, indep_dir_seeds=True)
+    q_m0_d1 = make_quad_cluster_id("mortal0308", lane_quad=7, lane_dir=1, indep_dir_seeds=True)
+    q_e1_d0 = make_quad_cluster_id("epsilon760", lane_quad=7, lane_dir=0, indep_dir_seeds=True)
+    q_h7_d0 = make_quad_cluster_id("hydra711", lane_quad=7, lane_dir=0, indep_dir_seeds=True)
+    q_v71_d0 = make_quad_cluster_id("v71", lane_quad=7, lane_dir=0, indep_dir_seeds=True)
+    assert q_m0_d0 != q_m0_d1
+    assert q_m0_d0 != q_e1_d0
+    assert q_h7_d0 == q_v71_d0
+    assert q_h7_d0 != q_m0_d0
+    # Coupled directions (indep_dir_seeds=False) share deals so dir=0 and dir=1 merge into one ID.
+    assert make_quad_cluster_id(
+        "mortal0308", lane_quad=7, lane_dir=0, indep_dir_seeds=False
+    ) == make_quad_cluster_id("mortal0308", lane_quad=7, lane_dir=1, indep_dir_seeds=False)
+
+    # Shared-deal correlation across 4 seat rotations: quad clustering yields exact ~2x larger SE
+    # than the legacy per-rotation ID `(dir << 24) | (quad << 2) | seat`.
+    n_quads = 16
+    rng = np.random.default_rng(99)
+    quad_effects = rng.normal(0.05, 0.25, size=n_quads)
+    deltas = np.repeat(quad_effects, 4)
+    quad_cids = np.array(
+        [make_quad_cluster_id("mortal0308", q, 0) for q in range(n_quads) for _ in range(4)],
+        dtype=np.int64,
+    )
+    rot_cids = np.array(
+        [(q << 2) | s for q in range(n_quads) for s in range(4)],
+        dtype=np.int64,
+    )
+    st_quad = match_clustered_delta_stats(deltas, quad_cids)
+    st_rot = match_clustered_delta_stats(deltas, rot_cids)
+    assert st_quad["n_clusters"] == float(n_quads)
+    assert st_rot["n_clusters"] == float(4 * n_quads)
+    assert math.isclose(
+        st_quad["se"], float(np.std(quad_effects, ddof=1)) / math.sqrt(n_quads), abs_tol=1.0e-12
+    )
+    assert st_quad["se"] > 1.9 * st_rot["se"]
+
+
+def test_valid_true_filtering_across_coverage_danger_and_high_value_ron() -> None:
+    """Fix 5: `w_true_valid == 0` rows excluded from coverage, |W| hist, danger + mangan+ Ron."""
+    # 2 valid roots + 2 invalid roots (w_true_valid=0 with zero phys_true & high fake proposals).
+    pt_valid = np.zeros((2, 3, 4), dtype=np.uint32)
+    pt_valid[0, 0] = _pack_phys_seat([4, 5], [4, 5], opp_riichi=True, dora_red=4)
+    pt_valid[1, 1] = _pack_phys_seat([12], [12], opp_riichi=False, dora_red=3)
+    pt_all = np.concatenate([pt_valid, np.zeros((2, 3, 4), dtype=np.uint32)], axis=0)
+
+    pp_valid = np.zeros((2, 2, 3, 4), dtype=np.uint32)
+    # Root 0: k=0 hits face 4 with dora_red=3 (mangan+ hit); k=1 hits face 5 with dora_red=1 (cheap!).
+    pp_valid[0, 0, 0] = _pack_phys_seat([4], [4], opp_riichi=True, dora_red=3)
+    pp_valid[0, 1, 0] = _pack_phys_seat([5], [5], opp_riichi=True, dora_red=1)
+    # Root 1: k=0 hits face 12 ONLY with dora_red=1 (misses high-value mangan+ danger!).
+    pp_valid[1, 0, 1] = _pack_phys_seat([12], [12], opp_riichi=False, dora_red=1)
+    pp_inv = np.zeros((2, 2, 3, 4), dtype=np.uint32)
+    # Invalid rows carry 4-wait proposals that would corrupt prop_wait_hist and danger Brier!
+    pp_inv[:, :, 0] = _pack_phys_seat([1, 2, 3, 4], [1, 2, 3, 4], opp_riichi=True, dora_red=4)
+    pp_all = np.concatenate([pp_valid, pp_inv], axis=0)
+
+    rii_valid = np.array([[True, False, False], [False, False, False]], dtype=bool)
+    rii_all = np.concatenate([rii_valid, np.ones((2, 3), dtype=bool)], axis=0)
+    wtv = np.array([1, 1, 0, 0], dtype=np.uint8)
+
+    cov_clean = proposal_coverage_metrics(pp_valid, pt_valid, rii_valid)
+    cov_filt = proposal_coverage_metrics(pp_all, pt_all, rii_all, valid_true=wtv)
+    assert cov_filt == cov_clean
+    assert cov_filt["n_valid_roots"] == 2.0
+    # High-value (dora+red >= 3) legal-Ron coverage:
+    #   root 0 opp 0: 1/2 waits covered at dora+red >= 3 (face 4 yes, face 5 only dora_red=1 -> 0.5)
+    #   root 1 opp 1: 0/1 waits covered at dora+red >= 3 (face 12 only dora_red=1 -> 0.0)
+    assert math.isclose(cov_filt["all_legal_ron_cov"], 1.0, abs_tol=1.0e-12)
+    assert math.isclose(cov_filt["high_value_n_legal_ron"], 2.0, abs_tol=1.0e-12)
+    assert math.isclose(cov_filt["high_value_legal_ron_cov"], 0.25, abs_tol=1.0e-12)
+    assert math.isclose(cov_filt["high_value_legal_ron_hit"], 0.50, abs_tol=1.0e-12)
+    assert math.isclose(cov_filt["any_opp_legal_ron_cov"], 1.0, abs_tol=1.0e-12)
+    # Without valid_true filtering, the 4-wait invalid proposals pollute prop_wait_hist_4p!
+    cov_unfilt = proposal_coverage_metrics(pp_all, pt_all, rii_all)
+    assert cov_clean["prop_wait_hist_4p"] == 0.0
+    assert cov_unfilt["prop_wait_hist_4p"] > 0.5
+
+    # Danger calibration filtering: invalid zero-truth rows must NOT be treated as safe (y=0).
+    desc_valid = np.full((2, 32, 16), -1, dtype=np.int8)
+    desc_valid[0, 0, DESC_COL_KIND], desc_valid[0, 0, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 4
+    desc_valid[1, 0, DESC_COL_KIND], desc_valid[1, 0, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 12
+    desc_inv = np.full((2, 32, 16), -1, dtype=np.int8)
+    desc_inv[:, 0, DESC_COL_KIND], desc_inv[:, 0, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 1
+    desc_all = np.concatenate([desc_valid, desc_inv], axis=0)
+    cands_valid = [np.array([0], dtype=np.int32), np.array([0], dtype=np.int32)]
+    cands_all = cands_valid + [np.array([0], dtype=np.int32), np.array([0], dtype=np.int32)]
+    w_valid = np.full((2, 2), 0.5, dtype=np.float64)
+    w_all = np.full((4, 2), 0.5, dtype=np.float64)
+    b2_valid = np.full((2, 3, 34), 0.1, dtype=np.float64)
+    b2_valid[0, 0, 4], b2_valid[1, 1, 12] = 0.85, 0.80
+    b2_inv = np.full((2, 3, 34), 0.95, dtype=np.float64)
+    b2_all = np.concatenate([b2_valid, b2_inv], axis=0)
+
+    d_clean = compare_shortlist_danger_sources(
+        pp_valid, w_valid, pt_valid, desc_valid, cands_valid, b2_valid
+    )
+    d_filt = compare_shortlist_danger_sources(
+        pp_all, w_all, pt_all, desc_all, cands_all, b2_all, valid_true=wtv
+    )
+    assert d_filt == d_clean
+    assert d_filt["worlds_any"]["n_pairs"] == 2.0
+    assert d_filt["worlds_any"]["mean_true"] == 1.0
+    d_unfilt = compare_shortlist_danger_sources(pp_all, w_all, pt_all, desc_all, cands_all, b2_all)
+    assert d_unfilt["worlds_any"]["n_pairs"] == 4.0
+    assert d_unfilt["worlds_any"]["mean_true"] == 0.5
+
+    # All-invalid edge case yields clean zeros with no NaNs.
+    cov_zero = proposal_coverage_metrics(pp_valid, pt_valid, rii_valid, valid_true=np.zeros(2))
+    assert all(v == 0.0 for v in cov_zero.values())
+    d_zero = compare_shortlist_danger_sources(
+        pp_valid, w_valid, pt_valid, desc_valid, cands_valid, b2_valid, valid_true=np.zeros(2)
+    )
+    assert d_zero["worlds_any"]["n_pairs"] == 0.0
+
+
+def test_symmetric_eval_portfolio_and_arm_order_independence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fix 4: arm-independent `--eval-rollout-ckpts` + exact `compare(A, B) == -compare(B, A)`."""
+    ap = build_arg_parser()
+    parsed_def = ap.parse_args(["compare", "--bank", "b.npz", "--cand-ckpt", "champ.st"])
+    assert parsed_def.eval_rollout_ckpts == ""
+    assert resolve_eval_rollout_portfolio("champ.st", parsed_def.eval_rollout_ckpts) == (
+        "champ.st",
+    )
+    parsed_exp = ap.parse_args(
+        [
+            "compare",
+            "--bank",
+            "b.npz",
+            "--cand-ckpt",
+            "champ.st",
+            "--eval-rollout-ckpts",
+            "g1.st, g2.st",
+        ]
+    )
+    assert resolve_eval_rollout_portfolio("champ.st", parsed_exp.eval_rollout_ckpts) == (
+        "g1.st",
+        "g2.st",
+    )
+
+    # Canonicalized pair grading is bit-for-bit anti-symmetric even with slot-order-biased noise!
+    act_a = np.array([10, 5, 8, 12, 3, 9], dtype=np.int32)
+    act_b = np.array([4, 5, 19, 2, 7, 1], dtype=np.int32)
+    w_tv = np.array([1, 1, 1, 1, 0, 1], dtype=np.uint8)
+
+    def _biased_slot_rollout(dis_idx: np.ndarray, rca: list[np.ndarray]) -> list[np.ndarray]:
+        out: list[np.ndarray] = []
+        for gi, pair in zip(dis_idx.tolist(), rca):
+            # Deliberately add slot-0 vs slot-1 asymmetric term; canonical [min, max] neutralizes it!
+            a0, a1 = int(pair[0]), int(pair[1])
+            q0 = np.array([0.01 * a0 + 0.003 * gi, 0.02 * a0 - 0.001 * gi], dtype=np.float64)
+            q1 = np.array([0.01 * a1 + 0.007 * gi, 0.02 * a1 + 0.005 * gi], dtype=np.float64)
+            out.append(np.stack([q0, q1], axis=0))
+        return out
+
+    d_ab, dm_ab = grade_paired_disagreements_symmetric(act_a, act_b, w_tv, _biased_slot_rollout)
+    d_ba, dm_ba = grade_paired_disagreements_symmetric(act_b, act_a, w_tv, _biased_slot_rollout)
+    np.testing.assert_array_equal(dm_ab, dm_ba)
+    np.testing.assert_array_equal(d_ba, -d_ab)
+    assert d_ab[4] == 0.0 and not bool(dm_ab[4])
+
+    # End-to-end run_compare symmetry test across two DIFFERENT arm portfolios!
+    bank_p = tmp_path / "mini_bank.npz"
+    n_roots = 6
+    np.savez(
+        bank_p,
+        state_bytes=np.zeros((n_roots, 8), dtype=np.uint8),
+        w_true=np.zeros((n_roots, 4, 37), dtype=np.uint8),
+        w_true_valid=np.array([1, 1, 1, 1, 1, 0], dtype=np.uint8),
+        phys_true=np.zeros((n_roots, 3, 4), dtype=np.uint32),
+        match_cluster_id=np.array([10, 10, 20, 20, 30, 40], dtype=np.int64),
+        margin=np.array([0.5, 1.0, 2.5, 3.0, 0.8, 0.4], dtype=np.float32),
+        is_threat=np.array([0, 1, 1, 0, 1, 0], dtype=np.uint8),
+        opp_riichi=np.zeros((n_roots, 3), dtype=np.uint8),
+        stratum_id=np.array([0, 0, 1, 2, 0, 0], dtype=np.uint8),
+        stratum_seen_cnt=np.array([100, 50, 350], dtype=np.int64),
+        stratum_kept_cnt=np.array([4, 1, 1], dtype=np.int64),
+        meta_json=np.asarray('{"margin_thr": 2.0}'),
+    )
+    champ = str(tmp_path / "champ.st")
+    pf_a = str(tmp_path / "pf_a.st")
+    pf_b = str(tmp_path / "pf_b.st")
+
+    class _FakeMod:
+        def __init__(self, pf: tuple[str, ...]) -> None:
+            self.portfolio_paths = pf
+            self.portfolio_cfgs = ()
+            self.portfolio_infs = ()
+            self.jits_by_cfg: dict[Any, Any] = {}
+            self.pub_splits: dict[int, tuple[int, int]] = {}
+            self.rollout_buckets = (16,)
+            self.wave_cap = 16
+            self.sharding = None
+            self.infonce_jit = None
+            self.infonce_params = None
+            self.infonce_use_physics = False
+            self.is_cpu = True
+            self.hero_meta: dict[str, str] = {}
+            self.infonce_meta = None
+            self.hero_fwd_p: dict[str, Any] = {}
+
+    class _FakeSP:
+        def load_vgrp(self, _path: str) -> None:
+            return None
+
+    eval_mods_seen: list[tuple[str, ...]] = []
+
+    class _FakeEng:
+        def __init__(self, mod: _FakeMod) -> None:
+            self._mod = mod
+
+        def _run_stage_rollouts(
+            self,
+            sb_c: Any,
+            w_d: Any,
+            wv_d: Any,
+            rcp: Any,
+            rca: list[np.ndarray],
+            ws: int,
+            we: int,
+            seed: int,
+            q_d: list[np.ndarray],
+        ) -> None:
+            del sb_c, w_d, wv_d, rcp, ws, we, seed
+            eval_mods_seen.append(self._mod.portfolio_paths)
+            pf_bias = 1.0 if self._mod.portfolio_paths == (champ,) else 10.0
+            for j, pair in enumerate(rca):
+                q_d[j][0, :] = pf_bias * (0.05 * float(pair[0]))
+                q_d[j][1, :] = pf_bias * (0.05 * float(pair[1]))
+
+        def close(self) -> None:
+            return None
+
+    import types
+
+    import hydra3_v8.blind_fork_eval as bfe
+
+    fake_pkg = types.ModuleType("hydra3_tpu")
+    fake_cfg = types.ModuleType("hydra3_tpu.config")
+    fake_cfg.payoff_vector = lambda _m="arena": np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32)  # type: ignore[attr-defined]
+    fake_ext_pkg = types.ModuleType("hydra3_tpu.ext")
+    fake_ext_mod = types.ModuleType("hydra3_tpu.ext.eval_ext_tpu")
+    fake_ext_mod.atomic_write_json = lambda _p, _d: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hydra3_tpu", fake_pkg)
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.config", fake_cfg)
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.ext", fake_ext_pkg)
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.ext.eval_ext_tpu", fake_ext_mod)
+    monkeypatch.setattr(bfe, "_tpu_ext", lambda: object())
+    monkeypatch.setattr(bfe.rt, "resolve_vgrp_ckpt_path", lambda _p: Path("vgrp.bin"))
+    monkeypatch.setattr(
+        bfe.rt,
+        "load_tpu_search_models",
+        lambda **kw: _FakeMod(tuple(kw["portfolio_paths"])),
+    )
+    monkeypatch.setattr(bfe.rt, "create_belief_search_pool", lambda *_a, **_kw: _FakeSP())
+    monkeypatch.setattr(bfe, "_run_root_actor_batched", lambda *_a, **_kw: {})
+    monkeypatch.setattr(bfe, "_make_engine", lambda _c, _m, _s, mod, _u, _b=0.0: _FakeEng(mod))
+
+    def _fake_eval_cfg(
+        label: str, cfg_d: dict[str, Any], *_a: Any
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        is_pfa = cfg_d.get("rollout_ckpts") == pf_a
+        acts = np.array([1, 2, 9, 4, 7, 8] if is_pfa else [5, 2, 3, 6, 1, 0], dtype=np.int32)
+        return acts, {"label": label, "n_hard": 6, "coverage": {}, "danger": {}}
+
+    monkeypatch.setattr(bfe, "_eval_config_on_bank", _fake_eval_cfg)
+
+    args_ab = ap.parse_args(
+        [
+            "compare",
+            "--bank",
+            str(bank_p),
+            "--cand-ckpt",
+            champ,
+            "--config-a",
+            f'{{"rollout_ckpts": "{pf_a}"}}',
+            "--config-b",
+            f'{{"rollout_ckpts": "{pf_b}"}}',
+            "--k-eval",
+            "4",
+        ]
+    )
+    args_ba = ap.parse_args(
+        [
+            "compare",
+            "--bank",
+            str(bank_p),
+            "--cand-ckpt",
+            champ,
+            "--config-a",
+            f'{{"rollout_ckpts": "{pf_b}"}}',
+            "--config-b",
+            f'{{"rollout_ckpts": "{pf_a}"}}',
+            "--k-eval",
+            "4",
+        ]
+    )
+    res_ab = run_compare(args_ab)
+    res_ba = run_compare(args_ba)
+
+    # Both orders graded strictly with shared champion portfolio `(champ,)`, NEVER arm A's pf_a/pf_b!
+    assert eval_mods_seen == [(champ,), (champ,)]
+    assert res_ab["eval_rollout_portfolio"] == [champ]
+    assert res_ba["eval_rollout_portfolio"] == [champ]
+    assert res_ab["metric"] == "paired_decision_utility_delta"
+    assert "Performance Difference Lemma" in res_ab["metric_note"]
+    assert res_ab["ht_deployment"] is not None and res_ba["ht_deployment"] is not None
+    for view in ("bank_mixture", "ht_deployment"):
+        for stratum in ("all", "inside_gate", "outside_gate", "threat"):
+            s_ab, s_ba = res_ab[view][stratum], res_ba[view][stratum]
+            assert math.isclose(
+                s_ab["paired_decision_utility_delta"],
+                -s_ba["paired_decision_utility_delta"],
+                abs_tol=1.0e-12,
+            )
+            assert math.isclose(
+                s_ab["paired_decision_utility_se"],
+                s_ba["paired_decision_utility_se"],
+                abs_tol=1.0e-12,
+            )
+            assert math.isclose(s_ab["z_score"], -s_ba["z_score"], abs_tol=1.0e-12)
+
+
+def test_wave14_deployment_pool_residual_coercivity_and_no_wp_eq_wt_mask() -> None:
+    """Wave-12B: full-vector ridge coercivity on separable data + `wp == wt` NEVER masked."""
+    rng = np.random.default_rng(141212)
+    n_rows, k_tot = 100, 20
+
+    # 1) Completely linearly separable data: col 0 strictly dominates cols 1..K-1 on ALL features!
+    #    Without full-vector ridge on (a, b), L_dep -> -inf and (a, b) diverge to +inf!
+    s_sep = np.full((n_rows, k_tot), -2.0, dtype=np.float64)
+    s_sep[:, 0] = 4.0
+    l_sep = np.full((n_rows, k_tot), -1.5, dtype=np.float64)
+    l_sep[:, 0] = 2.5
+    pf_sep = rng.uniform(0.0, 0.2, size=(n_rows, k_tot, 4))
+    pf_sep[:, 0, :] = 1.0
+    vp_sep = np.ones((n_rows, k_tot - 1), dtype=np.uint8)
+
+    res_lo = fit_deployment_pool_residual(s_sep, l_sep, pf_sep, vp_sep, k_folds=5, ridge_l2=0.5)
+    res_hi = fit_deployment_pool_residual(s_sep, l_sep, pf_sep, vp_sep, k_folds=5, ridge_l2=5.0)
+    assert res_lo["n_roots"] == n_rows and res_lo["k_pool"] == k_tot - 1
+    assert set(res_lo["cv_arms"].keys()) == {
+        "infonce_only",
+        "infonce_plus_sb",
+        "dep_2d",
+        "dep_phys",
+    }
+    for arm_nm, st in res_lo["cv_arms"].items():
+        for mk in ("l_dep", "nll", "top1", "top5", "top16", "mean_rank", "ess"):
+            assert math.isfinite(st[mk]), f"non-finite {arm_nm}.{mk}={st[mk]}"
+        assert st["ess"] >= 1.0
+    # Strict coercivity: all fitted params finite and stronger ridge shrinks strictly toward (1, 0, 0).
+    f2_lo, f2_hi = res_lo["full_fit"]["dep_2d"], res_hi["full_fit"]["dep_2d"]
+    fp_lo, fp_hi = res_lo["full_fit"]["dep_phys"], res_hi["full_fit"]["dep_phys"]
+    assert abs(f2_lo["alpha"]) < 50.0 and abs(f2_lo["beta"]) < 50.0
+    assert abs(f2_hi["alpha"] - 1.0) < abs(f2_lo["alpha"] - 1.0)
+    assert abs(f2_hi["beta"]) < abs(f2_lo["beta"])
+    assert np.linalg.norm(fp_hi["gamma"]) < np.linalg.norm(fp_lo["gamma"])
+
+    # 2) CRITICAL SAFEGUARD: wp == wt (col 1 identical to col 0) MUST NOT be masked out of pool C!
+    s_dup = np.full((40, 10), -10.0, dtype=np.float64)
+    s_dup[:, 0] = 3.0
+    s_dup[:, 1] = 3.0  # Exact copy of w* inside deployment pool C!
+    l_dup = np.full((40, 10), -10.0, dtype=np.float64)
+    l_dup[:, 0] = 2.0
+    l_dup[:, 1] = 2.0
+    pf_dup = np.zeros((40, 10, 4), dtype=np.float64)
+    pf_dup[:, 0, :] = 0.5
+    pf_dup[:, 1, :] = 0.5
+    vp_dup = np.ones((40, 9), dtype=np.uint8)
+    vp_dup[:, -1] = 0  # Last pool world invalid (must be masked)
+    res_dup = fit_deployment_pool_residual(s_dup, l_dup, pf_dup, vp_dup, k_folds=5, ridge_l2=0.1)
+    assert res_dup["n_invalid_prop"] == 40
+    # Because col 1 == col 0 is kept in C, infonce_only ties col 1 -> rank == 1.5 and L_dep >= 0!
+    io = res_dup["cv_arms"]["infonce_only"]
+    assert math.isclose(io["mean_rank"], 1.5, abs_tol=1.0e-12)
+    assert io["l_dep"] >= -1.0e-6 and io["l_dep"] < 0.05
+
+    # Also verify extract_world_summary_physics_4d shapes and [0, 1] bounds.
+    phys = np.zeros((2, 3, 3, 4), dtype=np.uint32)
+    phys[0, 0, 0] = _pack_phys_seat([4, 5], [4], wait_live=6, dora_red=4)
+    pf4 = extract_world_summary_physics_4d(phys)
+    assert pf4.shape == (2, 3, 4)
+    assert float(np.min(pf4)) >= 0.0 and float(np.max(pf4)) <= 1.0
+    assert math.isclose(float(pf4[0, 0, 0]), 1.0 / 3.0, abs_tol=1e-12)
+    assert math.isclose(float(pf4[0, 0, 1]), 1.0 / 3.0, abs_tol=1e-12)
+    assert math.isclose(float(pf4[0, 0, 2]), (6.0 / 12.0) / 3.0, abs_tol=1e-12)
+    assert math.isclose(float(pf4[0, 0, 3]), 1.0 / 3.0, abs_tol=1e-12)
+
+
+def test_wave14_shortlist_proposal_capacity_stages_ot_bound() -> None:
+    """Wave-12B: 3-stage OT capacity bound `P_sel <= P_cov` and nested stage monotonicity."""
+    rng = np.random.default_rng(14333)
+    g_cnt, k_pre, k_post = 6, 192, 64
+    pt = np.zeros((g_cnt, 3, 4), dtype=np.uint32)
+    pp_pre = np.zeros((g_cnt, k_pre, 3, 4), dtype=np.uint32)
+    desc = np.full((g_cnt, 32, 16), -1, dtype=np.int8)
+    cands: list[np.ndarray] = []
+
+    for g in range(g_cnt):
+        # 2 shortlisted discard actions per root: face 4 and face 10.
+        desc[g, 0, DESC_COL_KIND], desc[g, 0, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 4
+        desc[g, 1, DESC_COL_KIND], desc[g, 1, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 10
+        cands.append(np.array([0, 1], dtype=np.int32))
+        if g < 4:
+            pt[g, 0] = _pack_phys_seat([4], [4], opp_riichi=True, dora_red=4 if g < 2 else 1)
+        # Put legal Ron hits at specific strata so prefix_16 <= prefix_32 <= post_64 <= pre_192!
+        if g == 0:
+            pp_pre[g, 5, 0] = _pack_phys_seat([4], [4], dora_red=4)  # inside prefix_16
+        elif g == 1:
+            pp_pre[g, 20, 0] = _pack_phys_seat([4], [4], dora_red=4)  # inside prefix_32 only
+        elif g == 2:
+            pp_pre[g, 45, 0] = _pack_phys_seat([4], [4], dora_red=1)  # inside post_64 only
+        elif g == 3:
+            pp_pre[g, 150, 0] = _pack_phys_seat([4], [4], dora_red=1)  # inside pre_192 only
+
+    pp_post = pp_pre[:, :k_post].copy()
+    w_post = rng.dirichlet(np.ones(k_post), size=g_cnt)
+    cap = shortlist_proposal_capacity_stages(
+        pp_pre, pp_post, pt, desc, cands, weights_post=w_post, sh_prefixes=(32, 16)
+    )
+    assert cap["n_pairs"] == 12
+    st = cap["stages"]
+    assert set(st.keys()) == {"pre_resample", "post_resample", "prefix_32", "prefix_16"}
+    for tag in ("legal_ron", "high_value_ron"):
+        for s_nm in ("pre_resample", "post_resample", "prefix_32", "prefix_16"):
+            m = st[s_nm][tag]
+            assert 0.0 <= m["p_sel"] <= m["p_cov"] + 1.0e-12
+            assert math.isclose(m["ot_floor"], m["p_event"] - m["p_cov"], abs_tol=1.0e-12)
+            assert math.isclose(m["ot_floor_pos"], max(0.0, m["ot_floor"]), abs_tol=1.0e-12)
+        assert (
+            st["prefix_16"][tag]["p_cov"]
+            <= st["prefix_32"][tag]["p_cov"]
+            <= st["post_resample"][tag]["p_cov"]
+            <= st["pre_resample"][tag]["p_cov"]
+        )
+    # Exact check on legal_ron prevalence & strict drops across nested budgets:
+    # True events: 4/12; pre covers 4/12, post_64 covers 3/12, prefix_32 covers 2/12, prefix_16 covers 1/12!
+    assert math.isclose(st["pre_resample"]["legal_ron"]["p_event"], 4.0 / 12.0, abs_tol=1e-12)
+    assert math.isclose(st["pre_resample"]["legal_ron"]["p_cov"], 4.0 / 12.0, abs_tol=1e-12)
+    assert math.isclose(st["post_resample"]["legal_ron"]["p_cov"], 3.0 / 12.0, abs_tol=1e-12)
+    assert math.isclose(st["prefix_32"]["legal_ron"]["p_cov"], 2.0 / 12.0, abs_tol=1e-12)
+    assert math.isclose(st["prefix_16"]["legal_ron"]["p_cov"], 1.0 / 12.0, abs_tol=1e-12)
+    assert math.isclose(st["prefix_16"]["legal_ron"]["ot_floor"], 3.0 / 12.0, abs_tol=1e-12)
+
+
 def _run_all_if_direct() -> int:
     tests: list[Any] = [
         test_match_clustered_delta_stats_exact,
@@ -688,6 +1294,12 @@ def _run_all_if_direct() -> int:
         test_fit_infonce_safebayes_calibration_recovery_and_masking,
         test_soft_entropy_balance_weights_kkt_infeasible_and_ess_floor,
         test_nwm_decode_danger_bias_and_w_true_valid_denominator,
+        test_stratified_reservoir_batch_exact_cap_and_uniform_inclusion,
+        test_horvitz_thompson_stratum_weighting_unbiased_and_clustered_se,
+        test_shared_deal_quad_cluster_id_and_se_capture,
+        test_valid_true_filtering_across_coverage_danger_and_high_value_ron,
+        test_wave14_deployment_pool_residual_coercivity_and_no_wp_eq_wt_mask,
+        test_wave14_shortlist_proposal_capacity_stages_ot_bound,
     ]
     for fn in tests:
         fn()

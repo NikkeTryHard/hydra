@@ -905,10 +905,12 @@ __global__ void __launch_bounds__(64, 4) mortal_encode_base_kernel(MortalEncodeB
         );
         const bool quick_bypass = a.enable_quick_eval && !a.at_kan_select && can_disc && !can_rii &&
             !can_tsumo && !has_ankan && !has_kakan && !can_ryu && (__popcll(disc_aka) == 1);
+        // kFlags1 bit 28 = kan_declared; kRoundPack bit 31 = can_robbing_kan.
+        const bool robbing_kan = ((((f1 >> 28U) | (rp >> 31U)) & 1U) != 0U) && (target >= 0);
         e.flags3 = static_cast<u8>(
-            ((((rp >> 31U) & 1U) != 0U) ? kMf3RobbingKan : 0U) |
-            (is_first_unint ? kMf3FirstTurnTenhou : 0U) | (quick_bypass ? kMf3QuickBypass : 0U) |
-            (is_non_dec ? kMf3NonDecision : 0U) | (can_pass ? kMf3CanPass : 0U)
+            (robbing_kan ? kMf3RobbingKan : 0U) | (is_first_unint ? kMf3FirstTurnTenhou : 0U) |
+            (quick_bypass ? kMf3QuickBypass : 0U) | (is_non_dec ? kMf3NonDecision : 0U) |
+            (can_pass ? kMf3CanPass : 0U)
         );
         if (is_non_dec) {
             e.quick_mahcu_action =

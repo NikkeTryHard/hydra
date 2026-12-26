@@ -293,7 +293,7 @@ std::vector<RefPrivqRow> build_nonforced_ref_rows(
             continue;
         }
         mahcu::State st{};
-        hydra3::v72::v72_bc_raw_to_mahcu_state(raw, st);
+        hydra3::v72::v72_bc_raw_to_mahcu_state(raw, st, &tables, rules);
         RefPrivqRow row{};
         row.tok_pub.resize(pub_n);
         row.priv_extra.resize(priv_ex_n);
@@ -624,7 +624,7 @@ void verify_wire_parity_for_version(
         const auto iu = static_cast<std::size_t>(i);
         const H3BcV72RawDecision& raw = rep.decisions[i];
         mahcu::State st{};
-        hydra3::v72::v72_bc_raw_to_mahcu_state(raw, st);
+        hydra3::v72::v72_bc_raw_to_mahcu_state(raw, st, &tables, rules);
 
         mahcu::encode_actor_tokens_v72(tables, st, rules, meta, false, ref_pub.data());
         mahcu::encode_priv_tokens_v72(tables, st, rules, meta, ref_priv.data());
@@ -1115,6 +1115,176 @@ int main(int argc, char** argv) try {
             "[TEST 5] drop_forced=true + dense PrivQ ring (B_pq=16, v7.2 & v7.3, %zu forced "
             "dropped, 180 critic rows bit-exact, early close): PASS\n",
             exp_forced
+        );
+    }
+
+    // 6. Offered-win yaku population (1-han 30-fu Oorasu 4th-place Ron & Tsumo -> NO Fake Yakuman)
+    //    + belt-and-suspenders fan=0/fu=0 guard + red-5 Kakan meld_target_is_red parity.
+    {
+        const mahcu::RuleConfig rules = mahcu::RuleConfig::tenhou_houou();
+        mahcu::V72EncodeMeta meta{};
+        meta.privq_factorization_a = true;
+        auto bf = [](mahcu::u16 bits) noexcept -> float {
+            return mahcu::v72_detail::bf16_bits_to_float(bits);
+        };
+
+        // Oorasu (South 4, round=7), dealer=3, hero=0 non-dealer in deep 4th place (10,000 pts).
+        // Open Tanyao hand: open Chi 2m-3m-4m + 5m6m7m 2p3p4p 3s3s 6s7s, waiting on 8s (face 25).
+        // Zero dora (indicator East=27 -> dora South=28), zero red fives -> exact 1-han 30-fu!
+        H3BcV72RawDecision raw_ron{};
+        raw_ron.pub.valid = 1U;
+        raw_ron.pub.seat = 0U;
+        raw_ron.pub.round_index = 7U;
+        raw_ron.pub.dealer = 3U;
+        raw_ron.pub.honba = 0U;
+        raw_ron.pub.kyotaku = 0U;
+        raw_ron.pub.live_wall = 20U;
+        raw_ron.pub.dora_len = 1U;
+        raw_ron.pub.dora[0] = 27;
+        for (int i = 1; i < 5; ++i) {
+            raw_ron.pub.dora[i] = -1;
+        }
+        raw_ron.pub.scores[0] = 10000;
+        raw_ron.pub.scores[1] = 28000;
+        raw_ron.pub.scores[2] = 30000;
+        raw_ron.pub.scores[3] = 32000;
+        for (int p = 0; p < 4; ++p) {
+            raw_ron.pub.init_wind[p] = static_cast<std::uint8_t>(p);
+            raw_ron.pub.seat_wind[p] = static_cast<std::uint8_t>((p + 1) & 3);
+        }
+        raw_ron.pub.meld_len[0] = 1U;
+        raw_ron.pub.meld_kind[0][0] = 4U;  // Chi 2m-3m-4m
+        raw_ron.pub.meld_faces[0][0][0] = 1U;
+        raw_ron.pub.meld_faces[0][0][1] = 2U;
+        raw_ron.pub.meld_faces[0][0][2] = 3U;
+        raw_ron.pub.meld_called_slot[0][0] = 0;
+        raw_ron.pub.meld_source_abs[0][0] = 3U;
+        const int base_tiles[10] = {4, 5, 6, 10, 11, 12, 20, 20, 23, 24};
+        for (int t : base_tiles) {
+            raw_ron.pub.hero_hand_with_red[t] += 1U;
+            raw_ron.all_hands_with_red[0][t] += 1U;
+        }
+        raw_ron.pub.last_draw = -1;
+        raw_ron.pub.last_player = 2;
+        raw_ron.pub.target_tile = 25;  // 8s discarded by seat 2
+        raw_ron.pub.legal_mask[mahcu::kActionRon] = 1U;
+        raw_ron.pub.legal_mask[mahcu::kActionPass] = 1U;
+
+        mahcu::State st_ron{};
+        hydra3::v72::v72_bc_raw_to_mahcu_state(raw_ron, st_ron, &table_set.view, rules);
+        if (st_ron.players.has_yaku[0][mahcu::kWinCurrentTile] != 1 ||
+            st_ron.players.fan[0][mahcu::kWinCurrentTile] != 1 ||
+            st_ron.players.fu[0][mahcu::kWinCurrentTile] != 30) {
+            throw std::runtime_error(
+                "Offered Ron yaku mismatch: has_yaku=" +
+                std::to_string(st_ron.players.has_yaku[0][mahcu::kWinCurrentTile]) +
+                " fan=" + std::to_string(st_ron.players.fan[0][mahcu::kWinCurrentTile]) +
+                " fu=" + std::to_string(st_ron.players.fu[0][mahcu::kWinCurrentTile])
+            );
+        }
+        std::vector<mahcu::u16> tok_ron(static_cast<std::size_t>(mahcu::kTokenFloatsV72), 0U);
+        mahcu::encode_actor_tokens_v72(table_set.view, st_ron, rules, meta, false, tok_ron.data());
+        const float ron_han = bf(tok_ron[34U * mahcu::kTokenWidthV72 + 112U]);
+        const float ron_pts = bf(tok_ron[34U * mahcu::kTokenWidthV72 + 113U]);
+        const float ron_ends = bf(tok_ron[38U * mahcu::kTokenWidthV72 + 112U]);
+        const float ron_esc = bf(tok_ron[38U * mahcu::kTokenWidthV72 + 113U]);
+        const float ron_still4 = bf(tok_ron[38U * mahcu::kTokenWidthV72 + 116U]);
+        if (std::fabs(ron_han - 0.125F) > 1.0e-3F || std::fabs(ron_pts - 0.0625F) > 1.0e-3F ||
+            ron_pts >= 0.2F || ron_ends != 1.0F || ron_esc != 0.0F || ron_still4 != 1.0F) {
+            throw std::runtime_error(
+                "Offered Ron wire mismatch: han=" + std::to_string(ron_han) +
+                " pts=" + std::to_string(ron_pts) + " ends=" + std::to_string(ron_ends) +
+                " esc=" + std::to_string(ron_esc) + " still4=" + std::to_string(ron_still4)
+            );
+        }
+
+        // Offered Tsumo on 8s (300/500 = 1,100 pts -> pts_norm=0.06875, is_cert_bottom=1.0).
+        H3BcV72RawDecision raw_tsumo = raw_ron;
+        std::memset(raw_tsumo.pub.legal_mask, 0, sizeof(raw_tsumo.pub.legal_mask));
+        raw_tsumo.pub.hero_hand_with_red[25] += 1U;
+        raw_tsumo.all_hands_with_red[0][25] += 1U;
+        raw_tsumo.pub.last_draw = 25;
+        raw_tsumo.pub.last_player = 3;
+        raw_tsumo.pub.target_tile = -1;
+        raw_tsumo.pub.legal_mask[mahcu::kActionTsumo] = 1U;
+        raw_tsumo.pub.legal_mask[mahcu::kActionTsumogiri] = 1U;
+
+        mahcu::State st_tsumo{};
+        hydra3::v72::v72_bc_raw_to_mahcu_state(raw_tsumo, st_tsumo, &table_set.view, rules);
+        if (st_tsumo.players.has_yaku[0][mahcu::kWinCurrentTile] != 1 ||
+            st_tsumo.players.fan[0][mahcu::kWinCurrentTile] != 1 ||
+            st_tsumo.players.fu[0][mahcu::kWinCurrentTile] != 30) {
+            throw std::runtime_error(
+                "Offered Tsumo yaku mismatch: has_yaku=" +
+                std::to_string(st_tsumo.players.has_yaku[0][mahcu::kWinCurrentTile]) +
+                " fan=" + std::to_string(st_tsumo.players.fan[0][mahcu::kWinCurrentTile]) +
+                " fu=" + std::to_string(st_tsumo.players.fu[0][mahcu::kWinCurrentTile])
+            );
+        }
+        std::vector<mahcu::u16> tok_tsumo(static_cast<std::size_t>(mahcu::kTokenFloatsV72), 0U);
+        mahcu::encode_actor_tokens_v72(
+            table_set.view,
+            st_tsumo,
+            rules,
+            meta,
+            false,
+            tok_tsumo.data()
+        );
+        const float ts_han = bf(tok_tsumo[34U * mahcu::kTokenWidthV72 + 112U]);
+        const float ts_pts = bf(tok_tsumo[34U * mahcu::kTokenWidthV72 + 113U]);
+        const float ts_cb = bf(tok_tsumo[38U * mahcu::kTokenWidthV72 + 114U]);
+        const float ts_still4 = bf(tok_tsumo[38U * mahcu::kTokenWidthV72 + 116U]);
+        if (std::fabs(ts_han - 0.125F) > 1.0e-3F || std::fabs(ts_pts - 0.06875F) > 2.0e-3F ||
+            ts_pts >= 0.2F || ts_cb != 1.0F || ts_still4 != 1.0F) {
+            throw std::runtime_error(
+                "Offered Tsumo wire mismatch: han=" + std::to_string(ts_han) +
+                " pts=" + std::to_string(ts_pts) + " cert_bottom=" + std::to_string(ts_cb) +
+                " still4=" + std::to_string(ts_still4)
+            );
+        }
+
+        // Belt-and-suspenders guard: unpopulated (tables=nullptr -> fan=0, fu=0) must output 0,
+        // never Fake Yakuman (2.0+).
+        mahcu::State st_unpop{};
+        hydra3::v72::v72_bc_raw_to_mahcu_state(raw_ron, st_unpop);
+        std::vector<mahcu::u16> tok_unpop(static_cast<std::size_t>(mahcu::kTokenFloatsV72), 0U);
+        mahcu::encode_actor_tokens_v72(
+            table_set.view,
+            st_unpop,
+            rules,
+            meta,
+            false,
+            tok_unpop.data()
+        );
+        if (bf(tok_unpop[34U * mahcu::kTokenWidthV72 + 113U]) != 0.0F) {
+            throw std::runtime_error("Unpopulated fan=0/fu=0 leaked non-zero offered-win pts_norm");
+        }
+
+        // Red-5 Kakan meld_target_is_red parity vs live mahcu::added_kan.
+        H3BcV72RawDecision raw_kakan = raw_ron;
+        raw_kakan.pub.meld_kind[0][0] = 8U;  // Kakan of 5m containing red 5m
+        raw_kakan.pub.meld_faces[0][0][0] = 4U;
+        raw_kakan.pub.meld_faces[0][0][1] = 4U;
+        raw_kakan.pub.meld_faces[0][0][2] = 4U;
+        raw_kakan.pub.meld_faces[0][0][3] = 4U;
+        raw_kakan.pub.meld_red[0][0][0] = 1U;
+        raw_kakan.pub.meld_source_abs[0][0] = 2U;
+        mahcu::State st_kakan{};
+        hydra3::v72::v72_bc_raw_to_mahcu_state(raw_kakan, st_kakan, &table_set.view, rules);
+        const mahcu::u16 kmw = st_kakan.players.melds[0][0];
+        if (mahcu::meld_target_is_red(kmw) || !mahcu::meld_contains_red(kmw) ||
+            mahcu::meld_target_tile(kmw) != 4) {
+            throw std::runtime_error("Red-5 Kakan meld_target_is_red parity mismatch");
+        }
+
+        std::printf(
+            "[TEST 6] Oorasu 1-30 Ron (pts_norm=%.4f, still4=%.0f) & Tsumo (pts_norm=%.4f, "
+            "cert_bottom=%.0f, still4=%.0f) + unpop guard + red-5 Kakan parity: PASS\n",
+            ron_pts,
+            ron_still4,
+            ts_pts,
+            ts_cb,
+            ts_still4
         );
     }
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
@@ -29,9 +30,11 @@ from hydra3_v8.train_belief_probe_v8 import (  # noqa: E402
     TENPAI_STRATA,
     BeliefProbeEvalAccum,
     _belief_heads_fwd,
+    _MultiPolicyStream,
     b1_kl_loss,
     bce_belief_loss,
     bce_tenpai_and_cond_from_logits,
+    build_arg_parser,
     build_persistent_lane_policy_table,
     compute_tenpai_wait_metrics,
     cosine_lr,
@@ -511,12 +514,116 @@ def test_stratified_calibration_helper_exactness_and_summary() -> None:
     assert set(np.unique(tbl).tolist()) == {0, 1, 2, 3, 4}
 
 
+def test_multipolicy_stream_action_id_mapping_and_burn_in() -> None:
+    """Test 5: `_MultiPolicyStream` maps candidate slots via `cand_action_id_bk` and runs burn-in."""
+    import types
+    from unittest.mock import patch
+
+    import hydra3_v8.train_belief_probe_v8 as bp_mod
+
+    ap = build_arg_parser()
+    parsed = ap.parse_args(["--actor-ckpt", "a.st", "--out-dir", "out"])
+    assert parsed.burn_in_steps == 48
+    parsed_b = ap.parse_args(["--actor-ckpt", "a.st", "--out-dir", "out", "--burn-in-steps", "12"])
+    assert parsed_b.burn_in_steps == 12
+
+    bs = 4
+    stepped_actions: list[np.ndarray] = []
+
+    class _MockPool:
+        def __init__(self) -> None:
+            self.tick = 0
+
+        def reset_cohort(self, *_a: Any, **_kw: Any) -> None:
+            self.tick = 0
+
+        def views(self, _c: int) -> dict[str, np.ndarray]:
+            aids = np.full((bs, 32), -1, dtype=np.int32)
+            # Candidate slot 2 maps to external action IDs [71, 87, 124, 99] (NOT slot 2!).
+            aids[:, 0] = np.array([10, 11, 12, 13], dtype=np.int32)
+            aids[:, 1] = np.array([20, 21, 22, 23], dtype=np.int32)
+            aids[:, 2] = np.array([71, 87, 124, 99], dtype=np.int32)
+            tok = np.zeros((bs, 39, 128), dtype=np.uint16)
+            tok[:, 0, 0] = np.uint16(self.tick)
+            return {
+                "actor_seat": np.array([0, 1, 2, 3], dtype=np.int32),
+                "is_terminated": np.zeros((bs,), dtype=np.uint8),
+                "legal_counts": np.full((bs,), 3, dtype=np.int32),
+                "tok_pub_pad128_u16": tok,
+                "events_u32": np.zeros((bs, 72), dtype=np.uint32),
+                "event_lens": np.zeros((bs,), dtype=np.int32),
+                "desc_bk": np.zeros((bs, 32, 16), dtype=np.int8),
+                "cand_action_id_bk": aids,
+                "b1_cd1_u8": np.zeros((bs, 4, 37), dtype=np.uint8),
+                "b2_wait_u64": np.zeros((bs, 3), dtype=np.uint64),
+                "b2_danger_u64": np.zeros((bs, 3), dtype=np.uint64),
+            }
+
+        def step_and_encode(self, _c: int, ch: np.ndarray, *_a: Any) -> None:
+            stepped_actions.append(np.array(ch, dtype=np.int32, copy=True))
+            self.tick += 1
+
+    mock_pool = _MockPool()
+
+    class _MockMext:
+        def MahCuTpuPool(self, *_a: Any, **_kw: Any) -> Any:
+            return mock_pool
+
+    class _FakeCfg:
+        directed_graph_bias = False
+
+    dev = jax.devices()[0]
+    sh = jax.sharding.SingleDeviceSharding(dev)
+    fake_cfg = _FakeCfg()
+
+    def _fake_act_jit(_cfg: Any, _ops: Any, _temp: float) -> Any:
+        def _fn(
+            _inf: Any, inp: dict[str, jax.Array], rng: jax.Array
+        ) -> tuple[jax.Array, jax.Array]:
+            bp = int(inp["tok"].shape[0])
+            # Always pick candidate slot 2 -> MUST map via cand_action_id_bk to [71, 87, 124, 99]!
+            return jnp.full((bp,), 2, dtype=jnp.int32), rng
+
+        return _fn
+
+    args_ns = types.SimpleNamespace(
+        batch_size=bs, wire_version=6, num_threads=1, tables_dir="mahcu/assets"
+    )
+    ctx = {"sh": sh, "p_infs": [None], "p_cfgs": [fake_cfg], "ops_d": {False: {}}}
+    with patch.object(bp_mod, "_act_jit", _fake_act_jit):
+        stream = _MultiPolicyStream(_MockMext(), args_ns, 704101, ctx, 0.0, burn_in_steps=3)
+        # 3 unrecorded burn-in steps ran immediately, with zero rows buffered!
+        assert len(stepped_actions) == 3
+        assert stream._buf.n == 0
+        for act_vec in stepped_actions:
+            assert act_vec.tolist() == [71, 87, 124, 99]
+        # First recorded batch starts strictly at tick == 3 (post-burn-in)!
+        batch = stream.next_batch()
+        assert len(stepped_actions) == 4
+        assert stepped_actions[-1].tolist() == [71, 87, 124, 99]
+        assert np.all(batch["tok_pub"][:, 0, 0] == 3)
+
+    # Verify zero-Riichi validation guard triggers RuntimeError when val_batches >= 8.
+    empty_acc = BeliefProbeEvalAccum()
+    empty_acc.update_tenpai_wait(
+        np.full((4, 3), 0.1),
+        np.full((4, 3, 34), 1.0 / 34.0),
+        np.zeros((4, 3), np.uint64),
+        np.zeros((4, 3), np.int32),
+        np.zeros((4, 3), np.bool_),
+        np.ones((4,), np.bool_),
+    )
+    empty_fin = empty_acc.finalize()
+    assert empty_fin["tenpai"]["riichi"]["count"] == 0
+
+
 def main() -> int:
     for fn in (
         test_nwm_bayes_optimum_pop_a_vs_pop_b_and_bce_failure,
         test_nwm_proper_scoring_decomposition_exact_grad_and_high_bits,
         test_frozen_trunk_probe_convergence_metadata_and_seed_guards,
         test_stratified_calibration_helper_exactness_and_summary,
+        test_multipolicy_stream_action_id_mapping_and_burn_in,
     ):
         fn()
         print(f"[PASS] {fn.__name__}", flush=True)

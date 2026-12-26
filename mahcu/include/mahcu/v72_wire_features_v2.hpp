@@ -543,6 +543,9 @@ MAHCU_HD MAHCU_STAGE2B_INLINE OfferedWinV72Out compute_v72_offered_win_features(
 
     const bool hand_yakuman = (in.fu_raw == 0 && in.fan_raw > 0);
     const bool is_yakuman = hand_yakuman || (is_tsumo && in.pure_first_turn);
+    if (!is_yakuman && in.fu_raw <= 0) {
+        return out;
+    }
     int fan_pre_ura = in.fan_raw;
     if (hand_yakuman) {
         fan_pre_ura += (is_tsumo && in.pure_first_turn) ? 1 : 0;

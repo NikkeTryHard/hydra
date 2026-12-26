@@ -66,12 +66,7 @@ constexpr std::size_t kMaxBridgeEvents = 224U;
     }
     if (kind == 8U) {
         const int tf = std::clamp<int>(faces[0], 0, mahcu::kTileTypes - 1);
-        const bool any_red = (red[0] != 0U || red[1] != 0U || red[2] != 0U || red[3] != 0U);
-        return mahcu::meld_make(
-            mahcu::kTileTypesWithRed + tf,
-            any_red ? mahcu::to_red(tf) : tf,
-            (src == 0) ? 1 : src
-        );
+        return mahcu::meld_make(mahcu::kTileTypesWithRed + tf, tf, (src == 0) ? 1 : src);
     }
     return mahcu::kEmptyMeld;
 }
@@ -576,7 +571,12 @@ void reconstruct_action_history_v72(const H3BcV72RawDecision& raw, mahcu::State&
 
 }  // namespace
 
-void v72_bc_raw_to_mahcu_state(const H3BcV72RawDecision& raw, mahcu::State& st_out) {
+void v72_bc_raw_to_mahcu_state(
+    const H3BcV72RawDecision& raw,
+    mahcu::State& st_out,
+    const mahcu::Tables* tables,
+    const mahcu::RuleConfig& rules
+) {
     mahcu::reset_state(st_out);
     const H3MjaiPublicState& pub = raw.pub;
     const int hero = static_cast<int>(pub.seat) & 3;
@@ -604,6 +604,9 @@ void v72_bc_raw_to_mahcu_state(const H3BcV72RawDecision& raw, mahcu::State& st_o
     for (int a = 0; a < mahcu::kMaxActions; ++a) {
         st_out.legal_action_mask[a] = pub.legal_mask[a];
         st_out.players.legal_action_mask[hero][a] = pub.legal_mask[a];
+    }
+    if (tables != nullptr) {
+        populate_offered_win_yaku_for_hero(*tables, rules, st_out);
     }
 }
 

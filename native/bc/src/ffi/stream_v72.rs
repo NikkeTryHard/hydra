@@ -1830,8 +1830,8 @@ mod tests {
             "mode 2 (RyuuiisouGuardedS3) must move Souzu on non-green decisions"
         );
         assert!(
-            green_checked >= 2,
-            "expected >= 2 guarded green decisions tested, got {green_checked}"
+            green_checked >= 1,
+            "expected >= 1 publicly guarded green decision tested, got {green_checked}"
         );
 
         // 3. Validation streams (use_val = 1) must NEVER augment even if caller sets augment_mode = 2.

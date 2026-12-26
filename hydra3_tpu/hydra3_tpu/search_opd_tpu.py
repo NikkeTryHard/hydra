@@ -31,7 +31,8 @@ RolloutInferParams = EvalInferParams
 MAX_ACTIONS_BK, _NEG_INF_MASK = 32, -1.0e30
 # Descriptor columns & native action kinds (mahcu/include/mahcu/token_wire.hpp:73-100)
 DESC_COL_ACTION_ID, DESC_COL_KIND = 0, 1
-DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED, DESC_COL_DECLARE_RIICHI = 3, 4, 6
+DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED = 3, 4
+DESC_COL_DRAWN_DISCARD, DESC_COL_DECLARE_RIICHI = 5, 6
 KIND_PASS, KIND_DISCARD, KIND_TSUMOGIRI, KIND_RIICHI_DISCARD = 0, 1, 2, 3
 KIND_CHI, KIND_PON, KIND_DAIMINKAN, KIND_ANKAN, KIND_KAKAN = 4, 5, 6, 7, 8
 KIND_RON, KIND_TSUMO = 9, 10
@@ -46,6 +47,27 @@ TOK_MATCH_COL_WEST_CONT, TOK_MATCH_COL_MAX_OPP_MELDS, TOK_MATCH_COL_OPP_RIICHI_A
 TOK_MATCH_COL_OORASU, TOK_MATCH_COL_SOUTH_PLUS = 107, 108
 TOK_MATCH_COL_CERT_BOTTOM, TOK_MATCH_COL_CERT_TOP = 114, 115
 TOK_MATCH_COL_STILL_4TH_ENDS = 116
+
+
+class _CachedEventGruOp:
+    """Typed callable wrapper for cached broadcast Event-GRU outputs with `retro_event_pool` tag."""
+
+    __slots__ = ("_out", "padded_40", "retro_event_pool")
+
+    def __init__(
+        self,
+        out: jax.Array,
+        *,
+        retro_event_pool: bool,
+        padded_40: Any = None,
+    ) -> None:
+        self._out = out
+        self.retro_event_pool = bool(retro_event_pool)
+        if padded_40 is not None:
+            self.padded_40 = padded_40
+
+    def __call__(self, *_args: Any) -> jax.Array:
+        return self._out
 
 
 def _tokens_to_f32(tok: jax.Array) -> jax.Array:
@@ -129,18 +151,31 @@ def extract_public_turn_flags(
 def _same_tile_discard_twin_mask(
     desc_bk: jax.Array, ref_idx: jax.Array, valid: jax.Array
 ) -> jax.Array:
-    """Boolean `[B, K]` mask of legal `(DISCARD <-> TSUMOGIRI)` twins matching `ref_idx`'s tile."""
+    """Boolean `[B, K]` mask of legal `(DISCARD <-> TSUMOGIRI)` or Fused-Riichi twins matching `ref_idx`'s tile."""
     rows = jnp.arange(desc_bk.shape[0], dtype=jnp.int32)
     kind = desc_bk[:, :, DESC_COL_KIND].astype(jnp.int32)
     face = desc_bk[:, :, DESC_COL_PRIMARY_FACE].astype(jnp.int32)
     red = desc_bk[:, :, DESC_COL_PRIMARY_RED].astype(jnp.int32)
+    from_draw = desc_bk[:, :, DESC_COL_DRAWN_DISCARD].astype(jnp.int32)
     k_ref = kind[rows, ref_idx][:, None]
     f_ref = face[rows, ref_idx][:, None]
     r_ref = red[rows, ref_idx][:, None]
+    fd_ref = from_draw[rows, ref_idx][:, None]
     opp_discard_kind = ((kind == KIND_DISCARD) & (k_ref == KIND_TSUMOGIRI)) | (
         (kind == KIND_TSUMOGIRI) & (k_ref == KIND_DISCARD)
     )
-    return valid & opp_discard_kind & (face == f_ref) & (red == r_ref) & (face >= 0)
+    opp_riichi_twin = (
+        (kind == KIND_RIICHI_DISCARD)
+        & (k_ref == KIND_RIICHI_DISCARD)
+        & (((from_draw == 0) & (fd_ref == 1)) | ((from_draw == 1) & (fd_ref == 0)))
+    )
+    return (
+        valid
+        & (opp_discard_kind | opp_riichi_twin)
+        & (face == f_ref)
+        & (red == r_ref)
+        & (face >= 0)
+    )
 
 
 def _weighted_pair_var(
@@ -404,26 +439,57 @@ def make_stage1_privq_broadcast_fn(
         ev_pass, el_pass = None, None
         if privq_cfg.enable_event_gru:
             eg_args = (events_u32_g, event_lens_g) + tuple(p_dict[k] for k in _EVENT_GRU_KEYS)
+            want_retro = bool(privq_cfg.retro_event_pool)
             eg_f = ops_base.get("event_gru_fused")
+            eg_f_eff = (
+                eg_f.retro if (want_retro and eg_f is not None and hasattr(eg_f, "retro")) else eg_f
+            )
+            eg_op_40: Any = None
             if "event_gru_fused_40" in ops_base:
-                eg_g_40 = ops_base["event_gru_fused_40"](*eg_args)[:g_roots]
-            elif eg_f is not None and hasattr(eg_f, "padded_40"):
-                eg_g_40 = eg_f.padded_40(*eg_args)[:g_roots]
+                cand_40 = ops_base["event_gru_fused_40"]
+                if bool(getattr(cand_40, "retro_event_pool", False)) == want_retro:
+                    eg_op_40 = cand_40
+                elif want_retro and hasattr(cand_40, "retro"):
+                    cand_r = cand_40.retro
+                    if bool(getattr(cand_r, "retro_event_pool", False)) == want_retro:
+                        eg_op_40 = cand_r
+            if (
+                eg_op_40 is None
+                and eg_f_eff is not None
+                and bool(getattr(eg_f_eff, "retro_event_pool", False)) == want_retro
+                and hasattr(eg_f_eff, "padded_40")
+            ):
+                eg_op_40 = eg_f_eff.padded_40
+            if eg_op_40 is not None:
+                eg_g_40 = eg_op_40(*eg_args)[:g_roots]
             else:
+                eg_f_fwd = (
+                    eg_f_eff
+                    if (
+                        eg_f_eff is not None
+                        and bool(getattr(eg_f_eff, "retro_event_pool", False)) == want_retro
+                    )
+                    else None
+                )
                 eg_g_39 = event_gru_forward(
                     p_dict,
                     events_u32_g,
                     event_lens_g,
                     custom_gru_fn=ops_base.get("event_gru_recurrence"),
                     custom_gru_tb_fn=ops_base.get("event_gru_tb"),
-                    custom_gru_fused_fn=eg_f,
+                    custom_gru_fused_fn=eg_f_fwd,
+                    retro_event_pool=want_retro,
                 )
                 z0 = jnp.zeros((), dtype=eg_g_39.dtype)
                 eg_g_40 = jnp.pad(eg_g_39, ((0, 0), (0, 1), (0, 0)), constant_values=z0)
             eg_wave_40 = jnp.repeat(eg_g_40, k_worlds, axis=0)
             eg_wave_39 = eg_wave_40[:, :SEQ_LEN, :]
-            ops_bcast["event_gru_fused_40"] = lambda *_a: eg_wave_40
-            ops_bcast["event_gru_fused"] = lambda *_a: eg_wave_39
+            bcast_40 = _CachedEventGruOp(eg_wave_40, retro_event_pool=want_retro)
+            bcast_39 = _CachedEventGruOp(
+                eg_wave_39, retro_event_pool=want_retro, padded_40=bcast_40
+            )
+            ops_bcast["event_gru_fused_40"] = bcast_40
+            ops_bcast["event_gru_fused"] = bcast_39
             ev_pass, el_pass = events_u32_g, event_lens_g
 
         out = forward_model(
@@ -532,20 +598,29 @@ def _soft_value_star(
 def _pairwise_discard_twins(
     desc_bk: jax.Array, act_ok: jax.Array, lg: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
-    """Return `(is_twin_ij [G, K, K], is_dup_twin [G, K])` collapsing `(DISCARD, TSUMOGIRI)` twins."""
+    """Return `(is_twin_ij [G, K, K], is_dup_twin [G, K])` collapsing `(DISCARD, TSUMOGIRI)` and Fused-Riichi twins."""
     k_max = int(act_ok.shape[-1])
     kind = desc_bk[:, :, DESC_COL_KIND].astype(jnp.int32)
     face = desc_bk[:, :, DESC_COL_PRIMARY_FACE].astype(jnp.int32)
     red = desc_bk[:, :, DESC_COL_PRIMARY_RED].astype(jnp.int32)
+    from_draw = desc_bk[:, :, DESC_COL_DRAWN_DISCARD].astype(jnp.int32)
     opp_kind = ((kind[:, :, None] == KIND_DISCARD) & (kind[:, None, :] == KIND_TSUMOGIRI)) | (
         (kind[:, :, None] == KIND_TSUMOGIRI) & (kind[:, None, :] == KIND_DISCARD)
+    )
+    opp_riichi_twin = (
+        (kind[:, :, None] == KIND_RIICHI_DISCARD)
+        & (kind[:, None, :] == KIND_RIICHI_DISCARD)
+        & (
+            ((from_draw[:, :, None] == 0) & (from_draw[:, None, :] == 1))
+            | ((from_draw[:, :, None] == 1) & (from_draw[:, None, :] == 0))
+        )
     )
     same_tile = (
         (face[:, :, None] >= 0)
         & (face[:, :, None] == face[:, None, :])
         & (red[:, :, None] == red[:, None, :])
     )
-    is_twin_ij = act_ok[:, :, None] & act_ok[:, None, :] & opp_kind & same_tile
+    is_twin_ij = act_ok[:, :, None] & act_ok[:, None, :] & (opp_kind | opp_riichi_twin) & same_tile
     idx_k = jnp.arange(k_max, dtype=jnp.int32)
     other_beats = (lg[:, None, :] > lg[:, :, None]) | (
         (lg[:, None, :] == lg[:, :, None]) & (idx_k[None, None, :] < idx_k[None, :, None])

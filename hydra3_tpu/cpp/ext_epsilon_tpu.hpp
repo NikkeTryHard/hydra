@@ -1619,7 +1619,8 @@ inline EncodeStats encode_state_into_row(
     const int round_step = static_cast<int>(st.round.round_step);
     const int n_kan_doras = mahcu::clamp_int(static_cast<int>(st.round.n_kan_doras), 0, 7);
     const int n_ind = std::min(1 + n_kan_doras, mahcu::kMaxDoraIndicators);
-    const bool robbing = st.round.can_robbing_kan;
+    const bool robbing =
+        (st.round.kan_declared || st.round.can_robbing_kan) && (st.round.target >= 0);
     const bool after_kan = st.round.can_after_kan;
 
     EpsParsedState ps{};

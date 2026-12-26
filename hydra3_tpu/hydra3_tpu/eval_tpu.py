@@ -1693,13 +1693,14 @@ def evaluate_h2h_tpu(
     use_tail_compact = bool(enable_tail_compact and has_host_part and (0 < B_tail < B))
     B_tail_maj, B_tail_min = compact_tail_partition_sizes(B_tail) if use_tail_compact else (0, 0)
 
+    _eval_pool_wire_v = max(int(actor_cfg.wire_version), int(eff_opp_cfg.wire_version))
     _full_slices_eval = (
-        _call_slices_fn(fps_fn, B_maj, B_min, wire_version=actor_cfg.wire_version)
+        _call_slices_fn(fps_fn, B_maj, B_min, wire_version=_eval_pool_wire_v)
         if has_flat_eval
         else None
     )
     _tail_slices_eval = (
-        _call_slices_fn(fps_fn, B_tail_maj, B_tail_min, wire_version=actor_cfg.wire_version)
+        _call_slices_fn(fps_fn, B_tail_maj, B_tail_min, wire_version=_eval_pool_wire_v)
         if (has_flat_eval and use_tail_compact)
         else None
     )

@@ -12,6 +12,7 @@
 #include "mahcu/river.hpp"
 #include "mahcu/swar_hand.hpp"
 #include "v71_rung1_cli_parse.hpp"
+#include "v72_bc_state_bridge.hpp"
 
 namespace hydra3::v71 {
 namespace {
@@ -77,12 +78,7 @@ namespace {
     }
     if (kind == 8U) {  // Kakan
         const int tf = std::clamp<int>(faces[0], 0, 33);
-        const bool any_red = (red[0] != 0U || red[1] != 0U || red[2] != 0U || red[3] != 0U);
-        return mahcu::meld_make(
-            mahcu::kTileTypesWithRed + tf,
-            any_red ? mahcu::to_red(tf) : tf,
-            (src == 0) ? 1 : src
-        );
+        return mahcu::meld_make(mahcu::kTileTypesWithRed + tf, tf, (src == 0) ? 1 : src);
     }
     return mahcu::kEmptyMeld;
 }
@@ -310,6 +306,7 @@ mahcu::State mahcu_state_from_mjai_public(
         st.legal_action_mask[a] = pub.legal_mask[a];
         st.players.legal_action_mask[hero][a] = pub.legal_mask[a];
     }
+    hydra3::v72::populate_offered_win_yaku_for_hero(tables, mahcu::RuleConfig::tenhou_houou(), st);
     return st;
 }
 #endif

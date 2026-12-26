@@ -2358,7 +2358,8 @@ public:
         const std::int32_t* hero_slots,
         int n_hero,
         std::uint8_t* out_snaps_bytes,
-        std::uint8_t* out_snap_mask
+        std::uint8_t* out_snap_mask,
+        bool include_last_disc = false
     ) const {
         check_cohort(cohort_idx);
         if (n_hero < 0) {
@@ -2389,7 +2390,9 @@ public:
                 coh.riichi_snaps[lu].data(),
                 kLaneSnapBytes
             );
-            out_snap_mask[i] = coh.riichi_snap_mask[lu];
+            out_snap_mask[i] = include_last_disc
+                ? static_cast<std::uint8_t>(coh.riichi_snap_mask[lu] | coh.last_disc_snap_mask[lu])
+                : coh.riichi_snap_mask[lu];
         }
     }
 

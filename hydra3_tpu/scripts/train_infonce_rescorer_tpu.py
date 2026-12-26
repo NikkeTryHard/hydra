@@ -25,7 +25,6 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -73,19 +72,20 @@ from jax import lax
 from safetensors import safe_open as st_safe_open
 
 try:
-    from hydra3_v8._runtime import decode_b2_wait_probs_jax, is_nwm_b2_meta
+    from hydra3_v8._runtime import (
+        b1_sinkhorn_probs_from_logits,
+        decode_b2_wait_probs_jax,
+        is_nwm_b2_meta,
+    )
 except ImportError:
-
-    def is_nwm_b2_meta(meta: Mapping[str, str] | None) -> bool:
-        return str((meta or {}).get("b2_mode", "")).strip().lower() == "norm_wait_mass"
-
-    def decode_b2_wait_probs_jax(logits: Any, *, is_nwm: bool) -> Any:
-        z_f32 = logits.astype(jnp.float32)
-        if is_nwm:
-            lse = jax.nn.logsumexp(z_f32, axis=-1, keepdims=True)
-            log_z = jnp.logaddexp(jnp.float32(0.0), lse)
-            return jnp.exp(z_f32 - log_z)
-        return jax.nn.sigmoid(z_f32)
+    _repo_root = str(Path(__file__).resolve().parents[2])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from hydra3_v8._runtime import (
+        b1_sinkhorn_probs_from_logits,
+        decode_b2_wait_probs_jax,
+        is_nwm_b2_meta,
+    )
 
 
 FORBIDDEN_EVAL_SEEDS: frozenset[int] = frozenset((81000, 91000))
@@ -618,10 +618,11 @@ class _BeliefRolloutRunner:
             explore: bool,
         ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
             lc_safe = jnp.maximum(lc_i32, jnp.int32(1))
+            tok_bf16 = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
             out = forward_model(
                 h_params,
                 actor_cfg,
-                lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
+                tok_bf16,
                 tokens_ext_bf16=(
                     lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
                     if tok_ext_u16 is not None
@@ -652,7 +653,7 @@ class _BeliefRolloutRunner:
                 temp_explore_frac=self.temp_explore_frac,
                 explore=explore,
             )
-            b1_p = jax.nn.softmax(out.b1_logits.astype(jnp.float32), axis=-2)
+            b1_p = b1_sinkhorn_probs_from_logits(out.b1_logits, tok_bf16)
             b2_p = decode_b2_wait_probs_jax(out.b2_wait_logits, is_nwm=self.b2_is_nwm)
             return ch, b1_p, b2_p, next_key
 
@@ -699,10 +700,11 @@ class _BeliefRolloutRunner:
             )
             tok_h, ev_h, el_h, desc_h, lc_h, tok_ext_h, cand_feat_h = b0
             lc_h_safe = jnp.maximum(lc_h, jnp.int32(1))
+            tok_h_bf16 = lax.bitcast_convert_type(tok_h, jnp.bfloat16)
             out_h = forward_model(
                 h_params,
                 actor_cfg,
-                lax.bitcast_convert_type(tok_h, jnp.bfloat16),
+                tok_h_bf16,
                 tokens_ext_bf16=(
                     lax.bitcast_convert_type(tok_ext_h, jnp.bfloat16)
                     if tok_ext_h is not None
@@ -733,7 +735,7 @@ class _BeliefRolloutRunner:
                 temp_explore_frac=t_frac,
                 explore=explore,
             )
-            b1_p = jax.nn.softmax(out_h.b1_logits.astype(jnp.float32), axis=-2)
+            b1_p = b1_sinkhorn_probs_from_logits(out_h.b1_logits, tok_h_bf16)
             b2_p = decode_b2_wait_probs_jax(out_h.b2_wait_logits, is_nwm=b2_is_nwm)
             opp_chs: list[jax.Array] = []
             for o_inf, o_cfg, o_ops, bk in zip(
@@ -1612,7 +1614,8 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
             f"wire_version={wv_meta}, max_events={max_ev_meta}, "
             f"use_physics_feats={use_phys_meta}, constructive_tenpai={ct_meta}, "
             f"dropout={args.dropout:.2f}, K_neg={args.k_neg}, val_K_prop={args.val_k_prop}, "
-            f"b2_pos_weight={args.b2_pos_weight:.2f}, b2_logit_bias={meta_cfg['b2_logit_bias']:.4f}, "
+            f"b2_pos_weight={float(meta_cfg['b2_pos_weight']):.2f}, "
+            f"b2_logit_bias={meta_cfg['b2_logit_bias']:.4f}, "
             f"git_sha={meta_cfg['git_sha']}). Frozen actor={args.actor_ckpt}, "
             f"opp_ckpts={args.opp_ckpts or 'selfplay_only'}."
         )
@@ -1769,8 +1772,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--b2-pos-weight",
         type=float,
-        default=4.0,
-        help="Training b2_pos_weight (automatically sets b2_logit_bias = -ln(b2_pos_weight)).",
+        default=None,
+        help=(
+            "Training b2_pos_weight (default: resolved from actor checkpoint metadata, "
+            "falling back to 4.0 for BCE or 1.0 for NWM)."
+        ),
     )
     ap.add_argument(
         "--b2-logit-bias",
@@ -1853,9 +1859,16 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
 
     actor_meta = dict(load_safetensors_metadata(args.actor_ckpt))
     b2_is_nwm = is_nwm_b2_meta(actor_meta)
-    b2_logit_bias = (
-        0.0 if b2_is_nwm else resolve_b2_logit_bias(float(args.b2_pos_weight), args.b2_logit_bias)
-    )
+    if b2_is_nwm:
+        b2_pos_weight = 1.0
+        b2_logit_bias = 0.0
+    else:
+        if args.b2_pos_weight is not None:
+            b2_pos_weight = float(args.b2_pos_weight)
+        else:
+            raw_pw = actor_meta.get("b2_pos_weight")
+            b2_pos_weight = float(raw_pw) if raw_pw is not None else 4.0
+        b2_logit_bias = resolve_b2_logit_bias(b2_pos_weight, args.b2_logit_bias)
     mext = _import_mahcu_tpu_ext()
     out_ckpt = Path(args.out_ckpt)
     out_dir = Path(args.out_dir) if str(args.out_dir).strip() else out_ckpt.parent
@@ -1942,6 +1955,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "constructive_tenpai": constructive_tenpai,
         "rescorer_params": rescorer_param_cnt,
         "b2_is_nwm": b2_is_nwm,
+        "b2_pos_weight": b2_pos_weight,
         "b2_logit_bias": b2_logit_bias,
         "defensive_frac": float(args.defensive_frac),
         "defensive_temp": float(args.defensive_temp),
@@ -2439,7 +2453,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "wire_version": str(wire_version),
             "max_events": str(max_events),
             "opp_ckpts": str(args.opp_ckpts or ""),
-            "b2_pos_weight": f"{float(args.b2_pos_weight):.4f}",
+            "b2_pos_weight": f"{b2_pos_weight:.4f}",
             "b2_logit_bias": f"{b2_logit_bias:.8f}",
             "b2_is_nwm": "true" if b2_is_nwm else "false",
             "defensive_frac": f"{float(args.defensive_frac):.6f}",
@@ -2474,6 +2488,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "constructive_tenpai": constructive_tenpai,
         "rescorer_params": rescorer_param_cnt,
         "b2_is_nwm": b2_is_nwm,
+        "b2_pos_weight": b2_pos_weight,
         "b2_logit_bias": b2_logit_bias,
         "defensive_frac": float(args.defensive_frac),
         "defensive_temp": float(args.defensive_temp),

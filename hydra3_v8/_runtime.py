@@ -46,6 +46,7 @@ _DEFAULT_VGRP_PATHS: tuple[str, ...] = (
 DESC_COL_KIND: int = 1
 DESC_COL_PRIMARY_FACE: int = 3
 DESC_COL_PRIMARY_RED: int = 4
+DESC_COL_FROM_DRAW: int = 5
 KIND_DISCARD: int = 1
 KIND_TSUMOGIRI: int = 2
 KIND_RIICHI_DISCARD: int = 3
@@ -171,23 +172,73 @@ def decode_b2_wait_probs_jax(logits: Any, *, is_nwm: bool) -> Any:
     return jax.nn.sigmoid(z_f32)
 
 
+def b1_sinkhorn_probs_from_logits(b1_logits: Any, tok_pub_bf16: Any) -> Any:
+    """Convert gauge-variant `b1_logits [B, 4, 37]` to exact Sinkhorn zone probs `[B, 4, 37]`."""
+    import jax.numpy as jnp
+    from hydra3_tpu.model import b1_sinkhorn
+
+    tok_f = tok_pub_bf16.astype(jnp.float32)
+    unseen_34 = jnp.clip(jnp.round(tok_f[:, :34, 5] * jnp.float32(4.0)), 0.0, 4.0)
+    red_idx = jnp.asarray((4, 13, 22), dtype=jnp.int32)
+    red_seen = (tok_f[:, red_idx, 1] > jnp.float32(0.5)) | (tok_f[:, red_idx, 6] > jnp.float32(0.5))
+    unseen_red = jnp.minimum(
+        jnp.where(red_seen, jnp.float32(0.0), jnp.float32(1.0)),
+        unseen_34[:, red_idx],
+    )
+    unseen_blk5 = jnp.clip(unseen_34[:, red_idx] - unseen_red, 0.0, 3.0)
+    col_sums = jnp.concatenate(
+        [unseen_34.at[:, red_idx].set(unseen_blk5), unseen_red],
+        axis=-1,
+    )
+
+    opp_mc = jnp.clip(jnp.round(tok_f[:, 35:38, 32] * jnp.float32(4.0)), 0.0, 4.0)
+    opp_sz = jnp.clip(jnp.float32(13.0) - jnp.float32(3.0) * opp_mc, 0.0, 13.0)
+    tot_u = jnp.sum(col_sums, axis=-1, keepdims=True)
+    opp_sum = jnp.sum(opp_sz, axis=-1, keepdims=True)
+    has_u = tot_u > jnp.float32(0.0)
+    scale = jnp.where(
+        has_u & (opp_sum > tot_u),
+        tot_u / jnp.maximum(opp_sum, jnp.float32(1.0)),
+        jnp.where(has_u, jnp.float32(1.0), jnp.float32(0.0)),
+    )
+    opp_sz_eff = opp_sz * scale
+    wall_sz = jnp.where(
+        has_u,
+        jnp.maximum(tot_u - jnp.sum(opp_sz_eff, axis=-1, keepdims=True), jnp.float32(0.0)),
+        jnp.float32(0.0),
+    )
+    row_sums = jnp.concatenate([opp_sz_eff, wall_sz], axis=-1)
+
+    p_mat = b1_sinkhorn(b1_logits.astype(jnp.float32), row_sums, col_sums)
+    return jnp.where(
+        col_sums[:, None, :] > jnp.float32(0.0),
+        p_mat / jnp.maximum(col_sums[:, None, :], jnp.float32(1.0)),
+        jnp.float32(0.25),
+    )
+
+
 def resolve_b2_logit_bias(
     hero_meta: Mapping[str, str] | None = None,
     infonce_meta: Mapping[str, str] | None = None,
 ) -> float:
-    """Resolve `b2_logit_bias = -ln(b2_pos_weight)` from metadata (`0.0` for NWM, default `-ln(4)`)."""
+    """Resolve `b2_logit_bias = -ln(b2_pos_weight)` from Hero metadata first (`0.0` for NWM)."""
     if is_nwm_b2_meta(hero_meta):
         return 0.0
-    if infonce_meta is not None and "b2_logit_bias" in infonce_meta:
-        val = float(infonce_meta["b2_logit_bias"])
-        if not math.isfinite(val):
-            raise ValueError(f"Non-finite b2_logit_bias={val!r} in InfoNCE metadata")
-        return val
     if hero_meta is not None and "b2_pos_weight" in hero_meta:
         pw = float(hero_meta["b2_pos_weight"])
         if math.isfinite(pw) and pw > 0.0:
             val = -math.log(pw)
             return 0.0 if val == 0.0 else val
+    if (
+        infonce_meta is not None
+        and "b2_logit_bias" in infonce_meta
+        and str(infonce_meta.get("b2_is_nwm", "")).strip().lower() != "true"
+        and not is_nwm_b2_meta(infonce_meta)
+    ):
+        val = float(infonce_meta["b2_logit_bias"])
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite b2_logit_bias={val!r} in InfoNCE metadata")
+        return val
     return -math.log(4.0)
 
 
@@ -195,7 +246,7 @@ def resolve_b2_danger_logit_bias(
     hero_meta: Mapping[str, str] | None = None,
     infonce_meta: Mapping[str, str] | None = None,
 ) -> float:
-    """Resolve `b2_danger` logit bias: `-ln(b2_danger_pos_weight)` if present, else wait bias."""
+    """Resolve `b2_danger` logit bias from Hero metadata first, else wait bias."""
     if hero_meta is not None and "b2_danger_pos_weight" in hero_meta:
         pw = float(hero_meta["b2_danger_pos_weight"])
         if math.isfinite(pw) and pw > 0.0:
@@ -251,18 +302,29 @@ def _twin_collapse_mask_and_logits_np(
     else:
         act_ok = np.asarray(valid_mask, dtype=bool)
     kind = np.asarray(desc_bk[:, :, DESC_COL_KIND], dtype=np.int32)
+    from_draw = np.asarray(desc_bk[:, :, DESC_COL_FROM_DRAW], dtype=np.int32)
     is_dup = np.zeros((b_sz, k_max), dtype=bool)
-    ts_rows = np.flatnonzero(np.any(act_ok & (kind == KIND_TSUMOGIRI), axis=-1))
+    has_ts = act_ok & (
+        (kind == KIND_TSUMOGIRI) | ((kind == KIND_RIICHI_DISCARD) & (from_draw == 1))
+    )
+    ts_rows = np.flatnonzero(np.any(has_ts, axis=-1))
     if ts_rows.size == 0:
         return is_dup, lg
     k_s = kind[ts_rows]
     f_s = np.asarray(desc_bk[ts_rows, :, DESC_COL_PRIMARY_FACE], dtype=np.int32)
     r_s = np.asarray(desc_bk[ts_rows, :, DESC_COL_PRIMARY_RED], dtype=np.int32)
+    fd_s = from_draw[ts_rows]
     ok_s = act_ok[ts_rows]
     lg_s = lg[ts_rows]
-    opp_kind = ((k_s[:, :, None] == KIND_DISCARD) & (k_s[:, None, :] == KIND_TSUMOGIRI)) | (
+    opp_disc = ((k_s[:, :, None] == KIND_DISCARD) & (k_s[:, None, :] == KIND_TSUMOGIRI)) | (
         (k_s[:, :, None] == KIND_TSUMOGIRI) & (k_s[:, None, :] == KIND_DISCARD)
     )
+    rii_ted = (k_s == KIND_RIICHI_DISCARD) & (fd_s == 0)
+    rii_ts = (k_s == KIND_RIICHI_DISCARD) & (fd_s == 1)
+    opp_rii = (rii_ted[:, :, None] & rii_ts[:, None, :]) | (
+        rii_ts[:, :, None] & rii_ted[:, None, :]
+    )
+    opp_kind = opp_disc | opp_rii
     same_tile = (
         (f_s[:, :, None] >= 0)
         & (f_s[:, :, None] == f_s[:, None, :])
@@ -473,6 +535,7 @@ def asympcs_prune_survivors(
     alpha: float,
     rho: float = 0.5,
     payoff_range: float = 22.0 / 12.0,
+    m_init: int | None = None,
 ) -> np.ndarray:
     """Return surviving local indices `[<= S]` after paired-CRN anytime-valid AsympCS pruning."""
     lp = np.asarray(log_pi_s, dtype=np.float64)
@@ -493,7 +556,8 @@ def asympcs_prune_survivors(
     tau_f, rho_f, r_f = float(tau), float(rho), max(0.0, float(payoff_range))
     scores = (qs @ p_w) + tau_f * lp
     best_idx = int(np.argmax(scores))
-    alpha_g = max(min(float(alpha) / float(max(s_cnt - 1, 1)), 1.0 - 1.0e-12), 1.0e-15)
+    bonf_m = max((int(m_init) if m_init is not None else s_cnt) - 1, 1)
+    alpha_g = max(min(float(alpha) / float(bonf_m), 1.0 - 1.0e-12), 1.0e-15)
     n_rho2 = n_eff * (rho_f * rho_f)
     c_factor = math.sqrt(
         (2.0 * (n_rho2 + 1.0) / max(n_eff * n_rho2, 1.0e-30))
@@ -1073,7 +1137,12 @@ def load_ckpt_cfg(ckpt_path: str, wire_v: int) -> Any:
         shapes = {k: tuple(int(d) for d in fh.get_slice(k).get_shape()) for k in keys}
         meta = dict(fh.metadata() or {})
     return infer_model_cfg_from_ckpt(
-        keys, shapes, preset="auto", is_priv_qcritic=False, wire_version=wire_v, metadata=meta
+        keys,
+        shapes,
+        preset="auto",
+        is_priv_qcritic=False,
+        wire_version=(wire_v if wire_v >= 7 else None),
+        metadata=meta,
     )
 
 
@@ -1214,12 +1283,13 @@ def build_root_actor_jit(
         tok_ext: jax.Array | None = None,
         cf: jax.Array | None = None,
     ) -> dict[str, jax.Array]:
+        tok_bf16 = lax.bitcast_convert_type(tok, jnp.bfloat16)
         te_bf = lax.bitcast_convert_type(tok_ext, jnp.bfloat16) if tok_ext is not None else None
         cf_bf = lax.bitcast_convert_type(cf, jnp.bfloat16) if cf is not None else None
         out = forward_model(
             hp,
             hero_cfg,
-            lax.bitcast_convert_type(tok, jnp.bfloat16),
+            tok_bf16,
             tokens_ext_bf16=te_bf,
             events_u32=ev,
             event_lens=el,
@@ -1235,7 +1305,7 @@ def build_root_actor_jit(
         res: dict[str, jax.Array] = {"action_logits": out.action_logits.astype(jnp.float32)}
         if not oracle_belief:
             if out.b1_logits is not None:
-                res["b1_probs"] = jax.nn.softmax(out.b1_logits.astype(jnp.float32), axis=-2)
+                res["b1_probs"] = b1_sinkhorn_probs_from_logits(out.b1_logits, tok_bf16)
             if out.b2_wait_logits is not None:
                 res["b2_wait_probs"] = decode_b2_wait_probs_jax(out.b2_wait_logits, is_nwm=is_nwm)
             if out.b2_danger_logits is not None:
@@ -1613,8 +1683,14 @@ def safebayes_temper_weights_np(
     eta: float,
     ess_floor: float,
     target_k_worlds: int = 0,
+    pre_tR_pen: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """SafeBayes ESS-guarded power tempering over valid worlds via 14-iter bisection.
+
+    When `pre_tR_pen` (`= ll_full - post_pen`) is provided, candidate power `e in [0, eta]`
+    evaluates `base_log_w + max(0, 1 - e) * pre_tR_pen + e * log_l_sum`, preserving full
+    pre-`t_R` furiten at `e=0`, avoiding double-counting at `e=1`, and interpolating cleanly
+    for `0 < e < 1`.
 
     When `target_k_worlds > 0` (proposal pool `n_v` resampled down to `target_k_worlds`),
     the ESS floor scales against `min(n_v, target_k_worlds)` so upstream InfoNCE/SQMC
@@ -1625,6 +1701,7 @@ def safebayes_temper_weights_np(
     """
     base = np.asarray(base_log_w, dtype=np.float64)
     lls = np.asarray(log_l_sum, dtype=np.float64)
+    pre_arr = None if pre_tR_pen is None else np.asarray(pre_tR_pen, dtype=np.float64)
     wv = np.asarray(world_valid, dtype=np.uint8)
     hrm = np.asarray(has_riichi_mask, dtype=np.uint8)
     g_sz, k_sz = int(base.shape[0]), int(base.shape[1])
@@ -1643,12 +1720,16 @@ def safebayes_temper_weights_np(
         valid_g = (wv[g] > 0) & np.isfinite(base[g])
         if is_rii:
             valid_g = valid_g & np.isfinite(lls[g])
+            if pre_arr is not None:
+                valid_g = valid_g & np.isfinite(pre_arr[g])
         vi = np.flatnonzero(valid_g)
         n_v = int(vi.size)
         if n_v == 0:
             ess_ratio[g] = 0.0
             continue
         if n_v == 1:
+            if is_rii and pre_arr is not None:
+                log_w_out[g, vi[0]] = base[g, vi[0]] + pre_arr[g, vi[0]]
             weights_out[g, vi[0]] = 1.0
             ess_ratio[g] = 1.0
             continue
@@ -1660,12 +1741,19 @@ def safebayes_temper_weights_np(
             continue
 
         l_v = lls[g, vi]
+        p_v = None if pre_arr is None else pre_arr[g, vi]
+
+        def _eval_e(e_val: float, _bv=b_v, _lv=l_v, _pv=p_v) -> tuple[np.ndarray, float]:
+            if _pv is None:
+                return _safebayes_softmax_ess(_bv, _lv, e_val)
+            return _safebayes_softmax_ess(_bv + max(0.0, 1.0 - e_val) * _pv, _lv, e_val)
+
         eff_floor = min(floor_f, (floor_f * float(tk_w)) / float(n_v)) if tk_w > 0 else floor_f
-        w_hi, ess_hi = _safebayes_softmax_ess(b_v, l_v, eta_f)
+        w_hi, ess_hi = _eval_e(eta_f)
         if ess_hi >= eff_floor or eta_f <= 0.0:
             e_star, w_star, ess_star = eta_f, w_hi, ess_hi
         else:
-            w_lo, ess_lo = _safebayes_softmax_ess(b_v, l_v, 0.0)
+            w_lo, ess_lo = _eval_e(0.0)
             if ess_lo <= eff_floor:
                 e_star, w_star, ess_star = 0.0, w_lo, ess_lo
             else:
@@ -1673,14 +1761,17 @@ def safebayes_temper_weights_np(
                 w_star, ess_star = w_lo, ess_lo
                 for _ in range(14):
                     mid = 0.5 * (lo + hi)
-                    w_m, ess_m = _safebayes_softmax_ess(b_v, l_v, mid)
+                    w_m, ess_m = _eval_e(mid)
                     if ess_m >= eff_floor:
                         lo = mid
                         w_star, ess_star = w_m, ess_m
                     else:
                         hi = mid
                 e_star = lo
-        log_w_out[g, vi] = b_v + e_star * l_v
+        if p_v is None:
+            log_w_out[g, vi] = b_v + e_star * l_v
+        else:
+            log_w_out[g, vi] = b_v + max(0.0, 1.0 - e_star) * p_v + e_star * l_v
         weights_out[g, vi] = w_star
         eta_eff[g] = e_star
         ess_ratio[g] = ess_star
@@ -1778,7 +1869,36 @@ def score_safebayes_riichi_batched(
         diff = np.where(act_ok, logits_c - mx, -80.0)
         ex = np.where(act_ok, np.exp(np.maximum(diff, -80.0)), 0.0)
         lse = mx[:, 0] + np.log(np.maximum(np.sum(ex, axis=-1), 1.0e-300))
-        logp = logits_c[np.arange(chunk_n), c_v[off_i:end_i]] - lse
+        c_ch = c_v[off_i:end_i]
+        rows = np.arange(chunk_n, dtype=np.int32)
+        t_logit = logits_c[rows, c_ch]
+        desc_ch = db_v[off_i:end_i]
+        k_all = desc_ch[:, :, DESC_COL_KIND].astype(np.int32)
+        t_k = k_all[rows, c_ch]
+        t_fd = desc_ch[rows, c_ch, DESC_COL_FROM_DRAW].astype(np.int32)
+        is_norm_ts = t_k == KIND_TSUMOGIRI
+        is_rii_ts = (t_k == KIND_RIICHI_DISCARD) & (t_fd == 1)
+        if bool(np.any(is_norm_ts | is_rii_ts)):
+            f_all = desc_ch[:, :, DESC_COL_PRIMARY_FACE].astype(np.int32)
+            r_all = desc_ch[:, :, DESC_COL_PRIMARY_RED].astype(np.int32)
+            fd_all = desc_ch[:, :, DESC_COL_FROM_DRAW].astype(np.int32)
+            t_f = f_all[rows, c_ch]
+            t_r = r_all[rows, c_ch]
+            same_tile = (t_f[:, None] >= 0) & (f_all == t_f[:, None]) & (r_all == t_r[:, None])
+            not_self = np.arange(logits_c.shape[-1], dtype=np.int32)[None, :] != c_ch[:, None]
+            twin_kind = (is_norm_ts[:, None] & (k_all == KIND_DISCARD)) | (
+                is_rii_ts[:, None] & (k_all == KIND_RIICHI_DISCARD) & (fd_all == 0)
+            )
+            twin_mask = act_ok & not_self & same_tile & twin_kind
+            has_twin = np.any(twin_mask, axis=-1)
+            if bool(np.any(has_twin)):
+                twin_c = np.argmax(twin_mask, axis=-1)
+                t_logit = np.where(
+                    has_twin,
+                    np.logaddexp(t_logit, logits_c[rows, twin_c]),
+                    t_logit,
+                )
+        logp = t_logit - lse
         val = np.logaddexp(log_eps, logp)
         np.add.at(log_l_sum, (g_v[off_i:end_i], k_v[off_i:end_i]), val)
 
@@ -1966,7 +2086,9 @@ def sample_hard_worlds(
     if sb_res is not None and bool(np.any(sb_res[1])):
         log_l_sum, hrm, post_pen, _ = sb_res
         hrm_b = hrm > 0
-        base_ll = np.where(hrm_b[:, None], np.asarray(post_pen, dtype=np.float64), ll)
+        post_f64 = np.asarray(post_pen, dtype=np.float64)
+        base_ll = np.where(hrm_b[:, None], post_f64, ll)
+        pre_tR_pen = np.where(hrm_b[:, None], ll - post_f64, 0.0)
         log_w_out, weights_out, sb_eta_eff, sb_ess = safebayes_temper_weights_np(
             base_ll,
             log_l_sum,
@@ -1975,6 +2097,7 @@ def sample_hard_worlds(
             sb_eta,
             float(getattr(cfg, "safebayes_ess_floor", 0.25)),
             target_k_worlds=k_w if use_sqmc_s0 else 0,
+            pre_tR_pen=pre_tR_pen,
         )
         telemetry.safebayes_riichi_roots += int(np.sum(hrm_b))
         telemetry.safebayes_ess_ratio_sum += float(np.sum(sb_ess[hrm_b]))
