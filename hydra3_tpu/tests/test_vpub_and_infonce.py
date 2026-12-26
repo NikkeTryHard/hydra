@@ -512,9 +512,11 @@ def _patch_tiny_preset_for_cli() -> Iterator[None]:
         is_priv_qcritic: bool = False,
         enable_qboost_4seat: bool = False,
         enable_graph_bias: bool = True,
-        wire_version: int = WIRE_VERSION_V72,
+        wire_version: int | None = WIRE_VERSION_V72,
+        **kwargs: Any,
     ) -> V72ModelConfig:
         if name == "tiny":
+            extra = {k: v for k, v in kwargs.items() if v is not None}
             return cls(
                 preset="tiny",
                 width=64,
@@ -524,7 +526,8 @@ def _patch_tiny_preset_for_cli() -> Iterator[None]:
                 is_priv_qcritic=is_priv_qcritic,
                 enable_qboost_4seat=enable_qboost_4seat,
                 enable_graph_bias=enable_graph_bias,
-                wire_version=int(wire_version),
+                wire_version=WIRE_VERSION_V72 if wire_version is None else int(wire_version),
+                **extra,
             )
         return orig_from_preset(
             name,
@@ -532,6 +535,7 @@ def _patch_tiny_preset_for_cli() -> Iterator[None]:
             enable_qboost_4seat=enable_qboost_4seat,
             enable_graph_bias=enable_graph_bias,
             wire_version=wire_version,
+            **kwargs,
         )
 
     def _wrap_resolve(
@@ -1722,6 +1726,327 @@ def test_rank1_physics_augmented_infonce_e2e_and_serve(
             _run(Path(td))
 
 
+def test_infonce_wave24_defensive_frac_default_and_dup_frac_masking() -> None:
+    """Verify `--defensive-frac` defaults to 0.0 and `dup_frac` masks out inactive `wv=0` rows."""
+    # 1. CLI default `--defensive-frac` must be 0.0 (matching deployment q_test), opt-in preserved.
+    ap = infonce_cli.build_arg_parser()
+    args_def = ap.parse_args(["--actor-ckpt", "a.st", "--out-ckpt", "o.st"])
+    assert float(args_def.defensive_frac) == 0.0
+    assert infonce_cli.resolve_defensive_count(63, float(args_def.defensive_frac)) == 0
+    args_opt = ap.parse_args(
+        ["--actor-ckpt", "a.st", "--out-ckpt", "o.st", "--defensive-frac", "0.15"]
+    )
+    assert abs(float(args_opt.defensive_frac) - 0.15) < 1.0e-12
+    assert infonce_cli.resolve_defensive_count(63, float(args_opt.defensive_frac)) > 0
+
+    # 2. `dup_frac` must exclude padded `~row_active` (`wv=0`) tail rows identically to `nce_loss`.
+    rng = np.random.default_rng(2401)
+    g_act, g_pad, k_neg = 5, 3, 8
+    k_all = 1 + k_neg
+    sc_act = rng.normal(0.0, 1.0, size=(g_act, k_all)).astype(np.float32)
+    wv_act = np.ones((g_act, k_all), dtype=np.bool_)
+    dup_act = np.zeros((g_act, k_neg), dtype=np.bool_)
+    dup_act[0, 0] = True
+    dup_act[0, 3] = True
+    dup_act[2, 5] = True  # exact active dup_frac = 3 / (5 * 8) = 0.075
+    expected_dup = 3.0 / float(g_act * k_neg)
+
+    loss_ref, m_ref = infonce_loss_and_metrics(
+        jnp.asarray(sc_act),
+        world_valid=jnp.asarray(wv_act),
+        dup_neg_mask=jnp.asarray(dup_act),
+        label_smoothing=0.0,
+    )
+    assert abs(float(m_ref["dup_neg_frac"]) - expected_dup) < 1.0e-6
+
+    for pad_dup_val in (True, False):
+        sc_pad = np.concatenate(
+            [sc_act, rng.normal(0.0, 5.0, size=(g_pad, k_all)).astype(np.float32)], axis=0
+        )
+        wv_pad = np.concatenate([wv_act, np.zeros((g_pad, k_all), dtype=np.bool_)], axis=0)
+        dup_pad = np.concatenate(
+            [dup_act, np.full((g_pad, k_neg), pad_dup_val, dtype=np.bool_)], axis=0
+        )
+        loss_p, m_p = infonce_loss_and_metrics(
+            jnp.asarray(sc_pad),
+            world_valid=jnp.asarray(wv_pad),
+            dup_neg_mask=jnp.asarray(dup_pad),
+            label_smoothing=0.0,
+        )
+        assert abs(float(loss_p) - float(loss_ref)) < 1.0e-6
+        assert abs(float(m_p["dup_neg_frac"]) - expected_dup) < 1.0e-6, (
+            f"Padded rows (pad_dup_val={pad_dup_val}) leaked into dup_frac: "
+            f"got {float(m_p['dup_neg_frac']):.6f}, expected {expected_dup:.6f}"
+        )
+        assert float(m_p["active_rows"]) == float(g_act)
+
+    # All-inactive chunk must return 0.0 cleanly (zero NaN/Inf).
+    loss_zero, m_zero = infonce_loss_and_metrics(
+        jnp.zeros((4, k_all), dtype=jnp.float32),
+        world_valid=jnp.zeros((4, k_all), dtype=jnp.bool_),
+        dup_neg_mask=jnp.ones((4, k_neg), dtype=jnp.bool_),
+        label_smoothing=0.0,
+    )
+    assert float(loss_zero) == 0.0
+    assert float(m_zero["dup_neg_frac"]) == 0.0
+    assert float(m_zero["active_rows"]) == 0.0
+
+    # 3. `evaluate_infonce_val` active-row weighting matches exact unpadded `dup_neg_frac`.
+    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    w_true = np.zeros((g_act, 1, 4, 37), dtype=np.uint8)
+    w_true[:, 0, 0, 0] = 1
+    w_neg = np.zeros((g_act, k_neg, 4, 37), dtype=np.uint8)
+    w_neg[:, :, 0, 1] = 1
+    w_neg[0, 0] = w_true[0, 0]
+    w_neg[0, 3] = w_true[0, 0]
+    w_neg[2, 5] = w_true[2, 0]
+    val_ds = infonce_cli.InfoNCEValDataset(
+        encoded_hero_u16=np.zeros((g_act, SEQ_LEN, 16), dtype=np.uint16),
+        worlds_all_u8=np.concatenate([w_true, w_neg], axis=1),
+        world_valid_u8=np.ones((g_act, k_all), dtype=np.uint8),
+        tact_flags_u8=np.zeros((g_act,), dtype=np.uint8),
+    )
+
+    def _eval_stub(
+        _p: Any,
+        _enc: jax.Array,
+        worlds_u8: jax.Array,
+        wv_u8: jax.Array,
+        _phys: Any = None,
+    ) -> dict[str, jax.Array]:
+        sc = jnp.zeros((worlds_u8.shape[0], worlds_u8.shape[1]), dtype=jnp.float32)
+        _, metrics = infonce_loss_and_metrics(
+            sc,
+            world_valid=wv_u8 > 0,
+            dup_neg_mask=detect_duplicate_negatives(worlds_u8),
+            label_smoothing=0.0,
+        )
+        return metrics
+
+    val_m = infonce_cli.evaluate_infonce_val(
+        {}, val_ds, eval_jit=_eval_stub, val_mb=4, sharding=sharding
+    )
+    assert abs(float(val_m["val_dup_neg_frac"]) - expected_dup) < 1.0e-6
+    assert float(val_m["val_active_roots"]) == float(g_act)
+
+
+def test_infonce_wave24_mirror_mixed_ratio_and_uniform_persistent_opps() -> None:
+    """Verify 1:1 mirror/mixed root ratio and uniform persistent per-lane N-opponent coverage."""
+    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    tiny_cfg = V72ModelConfig(preset="tiny", width=32, depth=1, heads=1, ff_dim=64)
+
+    class _OverflowPool:
+        def __init__(self, bc: int) -> None:
+            self.bc = bc
+
+        def reset_cohort(self, cohort: int, encode_priv: bool, skip_compact: bool) -> None:
+            del cohort, encode_priv, skip_compact
+
+        def pack_rollout_step_flat_3opp_u32(
+            self, cohort: int, bucket_id: np.ndarray, b_h: int, b_o0: int, b_o1: int, b_o2: int
+        ) -> tuple[np.ndarray, np.ndarray, bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            del cohort, bucket_id, b_h, b_o0, b_o1, b_o2
+            empty = np.zeros((0,), dtype=np.int32)
+            return (
+                np.zeros((1,), dtype=np.uint32),
+                np.zeros((4,), dtype=np.int32),
+                True,
+                empty,
+                empty,
+                empty,
+                empty,
+            )
+
+    class _StubMext:
+        def flat_part4_slices(self, b_h: int, b_o0: int, b_o1: int, b_o2: int) -> dict[str, int]:
+            del b_h, b_o0, b_o1, b_o2
+            return {}
+
+    def _make_stub_view(bc: int, actor_seat: np.ndarray) -> dict[str, Any]:
+        tok = np.zeros((bc, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+        tok[:, 0, 0] = np.arange(bc, dtype=np.uint16)
+        return {
+            "tok_pub_pad128_u16": tok,
+            "events_u32": np.zeros((bc, MAX_EVENTS_V72), dtype=np.uint32),
+            "event_lens": np.ones((bc,), dtype=np.int32),
+            "desc_bk": np.zeros((bc, 32, 16), dtype=np.int8),
+            "legal_counts": np.full((bc,), 2, dtype=np.int32),
+            "actor_seat": actor_seat.astype(np.int32),
+        }
+
+    # 1. Mirror + mixed root collection ratio at mixed_table_frac=0.75 must be exact 25% / 75%.
+    bc_mix = 16
+    n_opps = 5
+    opp_tags = [10 + i for i in range(n_opps)]
+    runner_mix = infonce_cli._BeliefRolloutRunner(
+        mext=_StubMext(),
+        actor_cfg=tiny_cfg,
+        hero_params_dev={},
+        opp_cfgs=[tiny_cfg] * n_opps,
+        opp_inf_list=opp_tags,
+        rollout_ops={},
+        batch_per_cohort=bc_mix,
+        mixed_table_frac=0.75,
+        temp_explore=0.0,
+        temp_explore_frac=0.0,
+        sharding=sharding,
+        is_cpu=True,
+    )
+    assert runner_mix.n_mirror == 4 and runner_mix.n_mixed == 12
+
+    def _stub_selfplay_jit(*args: Any, **kwargs: Any) -> tuple[Any, Any, Any, Any]:
+        del kwargs
+        tok_u16 = args[1]
+        b_sz = int(tok_u16.shape[0])
+        lane_ids = tok_u16[:, 0, 0].astype(jnp.float32)
+        b1 = jnp.broadcast_to(lane_ids[:, None, None], (b_sz, 4, 37))
+        b2 = jnp.broadcast_to(lane_ids[:, None, None], (b_sz, 3, 34))
+        return jnp.zeros((b_sz,), dtype=jnp.int32), b1, b2, args[6]
+
+    def _stub_opp_full_jit(o_inf: Any, *args: Any) -> jax.Array:
+        b_sz = int(args[0].shape[0])
+        return jnp.full((b_sz,), int(o_inf), dtype=jnp.int32)
+
+    runner_mix._selfplay_jit = _stub_selfplay_jit  # type: ignore[assignment]
+    runner_mix._get_opp_full_jit = lambda _cfg: _stub_opp_full_jit  # type: ignore[assignment]
+
+    pool_ovf = _OverflowPool(bc_mix)
+    runner_mix.reset_cohort(pool_ovf, 0, advance_episode=False)
+    key = jax.random.PRNGKey(2402)
+    mirror_roots = 0
+    mixed_roots = 0
+    for tick in range(4):
+        seat_t = (np.arange(bc_mix, dtype=np.int32) + tick) & 3
+        chosen, h_gids, b1_h, b2_h, key = runner_mix.step_actions(
+            pool_ovf, 0, _make_stub_view(bc_mix, seat_t), key, explore=False
+        )
+        # All 4 seats of every mirror lane must still be stepped by Hero (action == 0).
+        assert np.all(chosen[~runner_mix.is_mixed_lane] == 0)
+        # Collected Hero roots must strictly satisfy rel == 0 and align 1:1 with b1_h / b2_h.
+        rel_h = (seat_t[h_gids] - runner_mix.hero_seat_mixed[h_gids]) & 3
+        assert np.all(rel_h == 0)
+        assert b1_h.shape == (h_gids.size, 4, 37) and b2_h.shape == (h_gids.size, 3, 34)
+        assert np.array_equal(b1_h[:, 0, 0].astype(np.int32), h_gids)
+        assert np.array_equal(b2_h[:, 0, 0].astype(np.int32), h_gids)
+        mirror_roots += int(np.sum(~runner_mix.is_mixed_lane[h_gids]))
+        mixed_roots += int(np.sum(runner_mix.is_mixed_lane[h_gids]))
+
+    assert mirror_roots == 4 and mixed_roots == 12
+    mixed_frac = mixed_roots / float(mirror_roots + mixed_roots)
+    assert abs(mixed_frac - 0.75) < 1.0e-9, f"Expected 0.75 mixed frac, got {mixed_frac:.4f}"
+
+    # 2. n_opps=5 with num_cohorts=1 (val): uniform 20% seat share + 100% per-lane persistence.
+    bc_val = 20
+    runner_val = infonce_cli._BeliefRolloutRunner(
+        mext=_StubMext(),
+        actor_cfg=tiny_cfg,
+        hero_params_dev={},
+        opp_cfgs=[tiny_cfg] * n_opps,
+        opp_inf_list=opp_tags,
+        rollout_ops={},
+        batch_per_cohort=bc_val,
+        mixed_table_frac=1.0,
+        temp_explore=0.0,
+        temp_explore_frac=0.0,
+        sharding=sharding,
+        is_cpu=True,
+    )
+    runner_val._selfplay_jit = _stub_selfplay_jit  # type: ignore[assignment]
+    runner_val._get_opp_full_jit = lambda _cfg: _stub_opp_full_jit  # type: ignore[assignment]
+
+    pool_val_ovf = _OverflowPool(bc_val)
+    runner_val.reset_cohort(pool_val_ovf, 0, advance_episode=False)
+    lane_seat_opps: dict[tuple[int, int], set[int]] = {}
+    seat_opp_counts = np.zeros((3, n_opps), dtype=np.int64)
+    for tick in range(200):
+        seat_t = (np.arange(bc_val, dtype=np.int32) + tick) & 3
+        chosen, h_gids, _, _, key = runner_val.step_actions(
+            pool_val_ovf, 0, _make_stub_view(bc_val, seat_t), key, explore=False
+        )
+        rel_t = (seat_t - runner_val.hero_seat_mixed) & 3
+        assert np.array_equal(h_gids, np.flatnonzero(rel_t == 0).astype(np.int32))
+        for lane_i in range(bc_val):
+            r = int(rel_t[lane_i])
+            if r == 0:
+                assert int(chosen[lane_i]) == 0
+            else:
+                opp_id = int(chosen[lane_i]) - 10
+                assert 0 <= opp_id < n_opps
+                lane_seat_opps.setdefault((lane_i, r), set()).add(opp_id)
+                seat_opp_counts[r - 1, opp_id] += 1
+
+    # Every (lane, opp_seat) must keep the exact same persistent opponent for all 200 ticks.
+    assert len(lane_seat_opps) == bc_val * 3
+    for lane_i in range(bc_val):
+        triple = []
+        for r in (1, 2, 3):
+            seen = lane_seat_opps[(lane_i, r)]
+            assert len(seen) == 1, f"Lane {lane_i} rel {r} swapped opponents mid-episode: {seen}"
+            triple.append(next(iter(seen)))
+        assert tuple(triple) == (
+            (lane_i + 0) % n_opps,
+            (lane_i + 1) % n_opps,
+            (lane_i + 2) % n_opps,
+        )
+        assert len(set(triple)) == 3
+    # Every opponent gets exact 20% share at each seat (4 lanes * 50 cycles = 200 turns/opp/seat).
+    assert np.all(seat_opp_counts == 200), f"Non-uniform opp seat counts:\n{seat_opp_counts}"
+
+    # 3. Verify real MahCuTpuPool flat-pack fast path (n_opps=5, chunked Pass 0 + Pass 1) matches
+    #    full-view fallback bit-for-bit on chosen_local, hero_gids, b1_h, and b2_h.
+    mext = _import_mahcu_tpu_ext()
+    bc_real = 20
+    real_pool = mext.MahCuTpuPool(
+        _TABLES_DIR,
+        batch_per_cohort=bc_real,
+        num_cohorts=1,
+        num_threads=2,
+        seed=2403,
+        privq_factorization_a=True,
+        wire_version=WIRE_VERSION_V72,
+    )
+    real_pool.reset_cohort(0, True, True)
+    ar_r = np.arange(bc_real, dtype=np.int32)
+    for _ in range(10):
+        v_s = real_pool.views(0)
+        acts_s = np.ascontiguousarray(v_s["cand_action_id_bk"][ar_r, 0], dtype=np.int32)
+        real_pool.step_and_encode(0, acts_s, encode_priv=False, auto_reset=True, skip_compact=True)
+
+    cfg_sm = V72ModelConfig(preset="tiny", width=64, depth=1, heads=1, ff_dim=128)
+    hero_p = init_model_params(cfg_sm, seed=2410)
+    opp_infs_real = [
+        infonce_cli.pack_eval_infer_params(init_model_params(cfg_sm, seed=2411 + i), cfg_sm)
+        for i in range(n_opps)
+    ]
+    runner_fast = infonce_cli._BeliefRolloutRunner(
+        mext=mext,
+        actor_cfg=cfg_sm,
+        hero_params_dev=hero_p,
+        opp_cfgs=[cfg_sm] * n_opps,
+        opp_inf_list=opp_infs_real,
+        rollout_ops={},
+        batch_per_cohort=bc_real,
+        mixed_table_frac=0.75,
+        temp_explore=0.0,
+        temp_explore_frac=0.0,
+        sharding=sharding,
+        is_cpu=True,
+    )
+    assert runner_fast.n_mirror == 5 and runner_fast.n_mixed == 15
+    v_real = real_pool.views(0)
+    k_chk = jax.random.PRNGKey(2404)
+    ch_fast, hg_fast, b1_fast, b2_fast, _ = runner_fast.step_actions(
+        real_pool, 0, v_real, k_chk, explore=False, opp_rotation=0
+    )
+    ch_ovf, hg_ovf, b1_ovf, b2_ovf, _ = runner_fast.step_actions(
+        _OverflowPool(bc_real), 0, v_real, k_chk, explore=False, opp_rotation=0
+    )
+    assert np.array_equal(ch_fast, ch_ovf), "Flat-pack fast path != fallback chosen_local"
+    assert np.array_equal(hg_fast, hg_ovf), "Flat-pack fast path != fallback hero_gids"
+    assert np.allclose(b1_fast, b1_ovf, atol=1.0e-5), "Flat-pack fast path != fallback b1_h"
+    assert np.allclose(b2_fast, b2_ovf, atol=1.0e-5), "Flat-pack fast path != fallback b2_h"
+
+
 def main() -> int:
     for fn in (
         test_infonce_param_count_shape_determinism_dropout_and_grads,
@@ -1732,6 +2057,8 @@ def main() -> int:
         test_vpub_v73_e2e_selfplay_mixed_opp_and_tok_ext_sensitivity,
         test_infonce_v73_e2e_save_load_metadata_and_tok_ext_sensitivity,
         test_rank1_physics_augmented_infonce_e2e_and_serve,
+        test_infonce_wave24_defensive_frac_default_and_dup_frac_masking,
+        test_infonce_wave24_mirror_mixed_ratio_and_uniform_persistent_opps,
     ):
         fn()
         print(f"PASS: {fn.__name__}", flush=True)

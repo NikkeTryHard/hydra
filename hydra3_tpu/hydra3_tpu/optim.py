@@ -72,8 +72,17 @@ def is_simbav2_row_unit(key: str) -> bool:
 
 
 def _is_belief_key(key: str) -> bool:
-    """Return True for auxiliary belief-head parameters whose WD/L2-Init gate on nonzero grad."""
+    """Return True for auxiliary belief-head parameters."""
     return key.startswith("belief.")
+
+
+def _is_zero_grad_wd_gated_key(key: str) -> bool:
+    """Return True for head parameters (`belief.*`, `scorer.*`) whose WD/L2-Init gate on nonzero grad.
+
+    Protects frozen belief heads during RL (when b1/b2 weights are 0) and untrained PrivQ
+    `scorer.*` weights during Pure-V BC (`q_rk4=0, q_mse=0`, exact 0.0 scorer gradient).
+    """
+    return key.startswith(("belief.", "scorer."))
 
 
 def param_allows_wd(key: str) -> bool:
@@ -530,7 +539,9 @@ def _cautious_adamw_packed(
     has_lr_mult = has_dynamic_mult or bool(
         key_lr_mults and any(abs(float(key_lr_mults.get(k, 1.0)) - 1.0) > 1.0e-7 for k in keys)
     )
-    has_gated_wd = (wd > 0.0) and any(_is_belief_key(k) and param_allows_wd(k) for k in keys)
+    has_gated_wd = (wd > 0.0) and any(
+        _is_zero_grad_wd_gated_key(k) and param_allows_wd(k) for k in keys
+    )
     w_parts: list[jax.Array] = []
     g_parts: list[jax.Array] = []
     m_parts: list[jax.Array] = []
@@ -581,7 +592,7 @@ def _cautious_adamw_packed(
         grp_valid_parts.append(gv)
         if has_gated_wd:
             wm_j = jnp.asarray(wm, dtype=jnp.bool_)
-            if allow_wd and _is_belief_key(k):
+            if allow_wd and _is_zero_grad_wd_gated_key(k):
                 wm_j = wm_j & jnp.any(gf != 0.0)
             wd_mask_jax_parts.append(wm_j)
         else:
@@ -709,7 +720,7 @@ def _cautious_adamw_update(
             skip_nf=skip_nf,
             cautious_mask=cautious_mask,
             cautious_wd=cautious_wd,
-            gate_wd_on_nonzero_grad=_is_belief_key(k),
+            gate_wd_on_nonzero_grad=_is_zero_grad_wd_gated_key(k),
         )
         upd_p[k] = w_o
         upd_m[k] = m_o
@@ -799,14 +810,22 @@ def _pion_s1_spectral_guard_batch(
     return jax.vmap(_one_mat)(W_batch)
 
 
+_NAP_W_OUT_CAP_KEYS: tuple[str, ...] = ("scorer.w_out", "readout.w_tile", "readout.w_glob")
+
+
 def _apply_nap_w_out_cap(
     w: jax.Array,
     cap: float,
 ) -> jax.Array:
-    """Apply 1-sided L2 ball cap to actor scorer.w_out."""
+    """Apply 1-sided per-output-vector L2 ball cap to actor output readout weights.
+
+    Caps `||w||_2 <= cap` for 1D `scorer.w_out` `[W]`, and caps each action-slot row
+    `||w[s]||_2 <= cap` independently for 2D `readout.w_tile` `[K_tile, W]` and
+    `readout.w_glob` `[4, W]` so per-tile slots share the same logit-norm bound.
+    """
     r_cap = jnp.float32(cap)
     wf = w.astype(jnp.float32)
-    w_norm = jnp.sqrt(jnp.sum(wf * wf) + jnp.float32(1.0e-12))
+    w_norm = jnp.sqrt(jnp.sum(wf * wf, axis=-1, keepdims=True) + jnp.float32(1.0e-12))
     return jnp.where(w_norm > r_cap, wf * (r_cap / w_norm), wf).astype(w.dtype)
 
 
@@ -860,8 +879,10 @@ def recover_gpa_primal_x(
             ).astype(x_out[sb_key].dtype)
 
     w_cap_base = float(getattr(rl_cfg, "nap_w_out_cap", 0.0))
-    if (w_cap_base > 0.0) and (not cfg.is_priv_qcritic) and ("scorer.w_out" in x_out):
-        x_out["scorer.w_out"] = _apply_nap_w_out_cap(x_out["scorer.w_out"], w_cap_base)
+    if (w_cap_base > 0.0) and (not cfg.is_priv_qcritic):
+        for cap_key in _NAP_W_OUT_CAP_KEYS:
+            if cap_key in x_out:
+                x_out[cap_key] = _apply_nap_w_out_cap(x_out[cap_key], w_cap_base)
 
     if cfg.enable_s3_equiv:
         x_out = project_s3_equiv_params(x_out)
@@ -1130,7 +1151,7 @@ def optimizer_step(
                     w_old_f = base_params[k].astype(jnp.float32)
                     w_init_f = l2_init_params[k].astype(jnp.float32)
                     l2_step_aw = (lr_k_aw * l2_wd_j) * (w_old_f - w_init_f)
-                    if _is_belief_key(k):
+                    if _is_zero_grad_wd_gated_key(k):
                         l2_step_aw = jnp.where(
                             jnp.any(clipped_grads[k] != 0.0), l2_step_aw, jnp.float32(0.0)
                         )
@@ -1279,9 +1300,12 @@ def optimizer_step(
                         lr_k_ra = lr_muon
                     w_old_f = base_params[k].astype(jnp.float32)
                     w_init_f = l2_init_params[k].astype(jnp.float32)
-                    w_dec = new_params[k].astype(jnp.float32) - (lr_k_ra * l2_wd_j) * (
-                        w_old_f - w_init_f
-                    )
+                    l2_step_ra = (lr_k_ra * l2_wd_j) * (w_old_f - w_init_f)
+                    if _is_zero_grad_wd_gated_key(k):
+                        l2_step_ra = jnp.where(
+                            jnp.any(clipped_grads[k] != 0.0), l2_step_ra, jnp.float32(0.0)
+                        )
+                    w_dec = new_params[k].astype(jnp.float32) - l2_step_ra
                     new_params[k] = jnp.where(
                         has_nf, base_params[k], w_dec.astype(base_params[k].dtype)
                     )
@@ -1350,7 +1374,7 @@ def optimizer_step(
                     w_old_f = base_params[k].astype(jnp.float32)
                     w_init_f = l2_init_params[k].astype(jnp.float32)
                     l2_step_rb = (lr_k_rb * l2_wd_j) * (w_old_f - w_init_f)
-                    if _is_belief_key(k):
+                    if _is_zero_grad_wd_gated_key(k):
                         l2_step_rb = jnp.where(
                             jnp.any(clipped_grads[k] != 0.0), l2_step_rb, jnp.float32(0.0)
                         )
@@ -1404,20 +1428,22 @@ def optimizer_step(
                     ).astype(params[sb_key].dtype),
                 )
 
-    # 5. SwiGLU-safe NaP (Normalize-and-Project): actor scorer.w_out L2 cap + soft RMSNorm gamma decay
+    # 5. SwiGLU-safe NaP (Normalize-and-Project): actor output-head L2 cap + soft RMSNorm gamma decay
     w_cap_base = float(getattr(rl_cfg, "nap_w_out_cap", 0.0))
-    if (w_cap_base > 0.0) and (not cfg.is_priv_qcritic) and ("scorer.w_out" in new_params):
-        new_params["scorer.w_out"] = jnp.where(
-            has_nf,
-            params["scorer.w_out"],
-            _apply_nap_w_out_cap(new_params["scorer.w_out"], w_cap_base),
-        )
-        if new_gpa_z is not None and gpa_z_in is not None and ("scorer.w_out" in new_gpa_z):
-            new_gpa_z["scorer.w_out"] = jnp.where(
-                has_nf,
-                gpa_z_in["scorer.w_out"],
-                _apply_nap_w_out_cap(new_gpa_z["scorer.w_out"], w_cap_base),
-            )
+    if (w_cap_base > 0.0) and (not cfg.is_priv_qcritic):
+        for cap_key in _NAP_W_OUT_CAP_KEYS:
+            if cap_key in new_params:
+                new_params[cap_key] = jnp.where(
+                    has_nf,
+                    params[cap_key],
+                    _apply_nap_w_out_cap(new_params[cap_key], w_cap_base),
+                )
+                if new_gpa_z is not None and gpa_z_in is not None and (cap_key in new_gpa_z):
+                    new_gpa_z[cap_key] = jnp.where(
+                        has_nf,
+                        gpa_z_in[cap_key],
+                        _apply_nap_w_out_cap(new_gpa_z[cap_key], w_cap_base),
+                    )
 
     g_dec = float(getattr(rl_cfg, "nap_gamma_decay", 0.0))
     g_thr = float(getattr(rl_cfg, "nap_gamma_drift_thr", 0.03))

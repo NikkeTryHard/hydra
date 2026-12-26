@@ -615,17 +615,25 @@ def infonce_loss_and_metrics(
     else:
         valid_cand = world_valid.astype(jnp.bool_)
 
+    dup_b: jax.Array | None
     if dup_neg_mask is not None:
         dup_b = dup_neg_mask.astype(jnp.bool_)
         neg_ok = valid_cand[:, 1:] & (~dup_b)
-        dup_frac = jnp.mean(dup_b.astype(jnp.float32))
     else:
+        dup_b = None
         neg_ok = valid_cand[:, 1:]
-        dup_frac = jnp.float32(0.0)
 
     true_ok = valid_cand[:, 0]
     n_valid_neg = jnp.sum(neg_ok.astype(jnp.int32), axis=-1)  # [G]
     row_active = true_ok & (n_valid_neg >= jnp.int32(1))
+    row_f = row_active.astype(jnp.float32)
+    n_act = jnp.maximum(jnp.sum(row_f), jnp.float32(1.0))
+    if dup_b is not None:
+        dup_frac = jnp.sum(dup_b.astype(jnp.float32) * row_f[:, None]) / jnp.maximum(
+            jnp.sum(row_f) * jnp.float32(dup_b.shape[1]), jnp.float32(1.0)
+        )
+    else:
+        dup_frac = jnp.float32(0.0)
     cand_ok = jnp.concatenate([jnp.ones((G, 1), dtype=jnp.bool_), neg_ok], axis=1)
     n_cand_f = jnp.maximum(jnp.sum(cand_ok.astype(jnp.float32), axis=-1, keepdims=True), 1.0)
 
@@ -653,8 +661,6 @@ def infonce_loss_and_metrics(
         jnp.float32(0.0),
     )
     row_loss = -jnp.sum(tgt * log_p, axis=-1)  # [G]
-    row_f = row_active.astype(jnp.float32)
-    n_act = jnp.maximum(jnp.sum(row_f), jnp.float32(1.0))
     loss = jnp.sum(row_loss * row_f) / n_act
 
     # Exact 1-indexed rank of w_true among valid non-duplicate candidates (ties broken conservatively)

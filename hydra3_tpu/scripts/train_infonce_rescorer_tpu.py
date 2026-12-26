@@ -280,6 +280,48 @@ def resolve_opp_triple(n_opps: int, opp_rotation: int) -> tuple[int, int, int]:
     return ((rot + 0) % n_o, (rot + 1) % n_o, (rot + 2) % n_o)
 
 
+def resolve_lane_opp_buckets(
+    actor_seat: np.ndarray,
+    hero_seat_mixed: np.ndarray,
+    is_mixed_lane: np.ndarray,
+    lane_mixed_idx: np.ndarray,
+    *,
+    n_opps: int,
+    opp_rotation: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-lane `(rel, model_bucket, is_hero_collect)` for persistent mixed+mirror tables.
+
+    - `rel = (actor_seat - hero_seat_mixed) & 3` (0 = persistent Hero seat on BOTH mirror and
+      mixed lanes; 1..3 = Shimocha / Toimen / Kamicha relative to Hero).
+    - Each mixed lane `i` receives its own persistent opponent-triple offset
+      `lane_opp_rot[i] = (opp_rotation + lane_mixed_idx[i]) % n_opps` (constant for the entire
+      hanchan / cohort episode; never rotated mid-kyoku or mid-hanchan).
+    - `model_bucket[i]` is `0` on all 4 seats of mirror lanes and on `rel == 0` of mixed lanes
+      (Hero policy inference), and `1 + ((lane_opp_rot[i] + (rel[i] - 1)) % n_opps)` in
+      `{1, ..., n_opps}` for opponent turns (`is_mixed_lane & (rel > 0)`).
+    - `is_hero_collect[i]` is `rel == 0` on BOTH mirror and mixed lanes so Hero roots are
+      collected at 1:1 per-lane rate (preventing 4x mirror oversampling).
+    """
+    seat_i32 = np.asarray(actor_seat, dtype=np.int32)
+    hero_i32 = np.asarray(hero_seat_mixed, dtype=np.int32)
+    mixed_b = np.asarray(is_mixed_lane, dtype=np.bool_)
+    rel = (seat_i32 - hero_i32) & 3
+    is_hero_collect = rel == 0
+    n_o = int(n_opps)
+    if n_o <= 0:
+        return rel, np.zeros_like(rel, dtype=np.int32), is_hero_collect
+    lane_rot = (int(opp_rotation) + np.asarray(lane_mixed_idx, dtype=np.int32)) % n_o
+    opp_idx = (lane_rot + np.maximum(rel - 1, 0)) % n_o
+    model_bucket = np.where(mixed_b & (rel > 0), opp_idx + 1, 0).astype(np.int32)
+    return rel, model_bucket, is_hero_collect
+
+
+def _align64_cap(raw: float, bc: int) -> int:
+    if bc < 64:
+        return bc
+    return min(bc, max(64, ((math.ceil(raw) + 63) // 64) * 64))
+
+
 def resolve_defensive_count(k_worlds: int, frac: float) -> int:
     k_w = int(k_worlds)
     f = float(frac)
@@ -489,6 +531,20 @@ def _unpack_flat_part4(
     ] = []
     moff = 0
     for b_k, pfx in zip(bs, prefixes):
+        if b_k == 0:
+            tok_k = jnp.zeros((0, SEQ_LEN, 128), dtype=jnp.uint16)
+            ev_k = jnp.zeros((0, max_ev), dtype=jnp.uint32)
+            desc_k = jnp.zeros((0, 32, 16), dtype=jnp.int8)
+            tok_ext_k = (
+                jnp.zeros((0, SEQ_LEN, TOK_EXT_COLS_V73), dtype=jnp.uint16) if is_v73 else None
+            )
+            cand_feat_k = (
+                jnp.zeros((0, 32, CAND_FEAT_COLS_V73), dtype=jnp.uint16) if is_v73 else None
+            )
+            el_k = jnp.zeros((0,), dtype=jnp.int32)
+            lc_k = jnp.zeros((0,), dtype=jnp.int32)
+            out.append((tok_k, ev_k, el_k, desc_k, lc_k, tok_ext_k, cand_feat_k))
+            continue
         s_t = _flat_slice_start(slices, f"{pfx}_tok")
         tok_k = lax.bitcast_convert_type(
             flat_u32[s_t : s_t + (b_k * SEQ_LEN * 128) // 2], jnp.uint16
@@ -542,6 +598,53 @@ def _select_actions(
     return jnp.where(do_exp, ch_exp, ch_greedy), next_key
 
 
+def _forward_opp_bucket_greedy(
+    o_inf: Any,
+    o_cfg: V72ModelConfig,
+    o_ops: dict[str, Any],
+    bk: tuple[
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array,
+        jax.Array | None,
+        jax.Array | None,
+    ],
+) -> jax.Array:
+    tok_o, ev_o, el_o, desc_o, lc_o, tok_ext_o, cand_feat_o = bk
+    lc_o_safe = jnp.maximum(lc_o, jnp.int32(1))
+    out_o = forward_model(
+        eval_infer_params_to_dict(o_inf),
+        o_cfg,
+        lax.bitcast_convert_type(tok_o, jnp.bfloat16),
+        tokens_ext_bf16=(
+            lax.bitcast_convert_type(tok_ext_o, jnp.bfloat16)
+            if (tok_ext_o is not None and o_cfg.is_v73_wire)
+            else None
+        ),
+        events_u32=ev_o,
+        event_lens=el_o,
+        desc_bk=desc_o,
+        cand_feat_bf16=(
+            lax.bitcast_convert_type(cand_feat_o, jnp.bfloat16)
+            if (cand_feat_o is not None and o_cfg.is_v73_wire)
+            else None
+        ),
+        legal_counts=lc_o_safe,
+        return_dense_bk=True,
+        skip_value_head=True,
+        skip_belief_heads=True,
+        kernel_ops=o_ops,
+    )
+    assert out_o.action_logits is not None
+    valid_o = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_o_safe[:, None]
+    return jnp.argmax(
+        jnp.where(valid_o, out_o.action_logits.astype(jnp.float32), jnp.float32(-1.0e30)),
+        axis=-1,
+    ).astype(jnp.int32)
+
+
 class _BeliefRolloutRunner:
     """Frozen Hero (+ belief b1/b2 heads) + persistent-episode diverse N-opponent runner."""
 
@@ -584,24 +687,45 @@ class _BeliefRolloutRunner:
         self.temp_explore_frac = float(temp_explore_frac)
         self.hero_seat_mixed = np.arange(self.bc, dtype=np.int32) & 3
         n_mirror = round(self.bc * max(0.0, min(1.0, 1.0 - float(mixed_table_frac))))
-        self.is_mixed_lane = np.arange(self.bc, dtype=np.int32) >= n_mirror
+        self.n_mirror = int(n_mirror)
+        self.n_mixed = int(self.bc - self.n_mirror)
+        self.is_mixed_lane = np.arange(self.bc, dtype=np.int32) >= self.n_mirror
+        self.lane_mixed_idx = np.maximum(
+            np.arange(self.bc, dtype=np.int32) - np.int32(self.n_mirror),
+            np.int32(0),
+        )
         self._cohort_episode_idx: dict[tuple[int, int], int] = {}
         self._last_opp_rotation: dict[tuple[int, int], int] = {}
-        self._triples_jit_cache: dict[
-            tuple[V72ModelConfig, V72ModelConfig, V72ModelConfig], Any
+        self._mixed_jit_cache: dict[
+            tuple[tuple[V72ModelConfig, ...], tuple[int, int, int, int]], Any
+        ] = {}
+        self._opp_chunk_jit_cache: dict[
+            tuple[tuple[V72ModelConfig, ...], tuple[int, int, int, int]], Any
         ] = {}
         self._opp_full_jit_cache: dict[V72ModelConfig, Any] = {}
+        self._fp4_slices_cache: dict[tuple[int, int, int, int], dict[str, Any]] = {}
 
-        if self.has_opps:
-            self.b_h = min(self.bc, max(64, ((int(self.bc * 0.75) + 63) // 64) * 64))
-            self.b_o = min(self.bc, max(64, ((int(self.bc * 0.35) + 63) // 64) * 64))
-            if self.bc < 64:
-                self.b_h = self.bc
-                self.b_o = self.bc
-            self.fp4_slices = _call_flat_part4_slices(
-                mext, self.b_h, self.b_o, self.b_o, self.b_o, self.wire_version
+        if self.has_opps and self.n_mixed > 0:
+            n_o = len(self.opp_inf_list)
+            exp_h = float(self.n_mirror) + 0.25 * float(self.n_mixed)
+            sd_h = math.sqrt(max(float(self.n_mixed) * 0.1875, 1.0))
+            self.b_h = _align64_cap(exp_h + max(32.0, 5.0 * sd_h), self.bc)
+            exp_o = (0.75 * float(self.n_mixed)) / float(n_o)
+            sd_o = math.sqrt(max(exp_o, 1.0))
+            self.b_o = _align64_cap(exp_o + max(32.0, 5.0 * sd_o), self.bc)
+            k0 = min(3, n_o)
+            self.bs4 = (
+                self.b_h,
+                self.b_o if k0 >= 1 else 0,
+                self.b_o if k0 >= 2 else 0,
+                self.b_o if k0 >= 3 else 0,
             )
-            self.bs4 = (self.b_h, self.b_o, self.b_o, self.b_o)
+            self.fp4_slices = self._get_fp4_slices(self.bs4)
+        else:
+            self.b_h = self.bc
+            self.b_o = 0
+            self.bs4 = (self.bc, 0, 0, 0)
+            self.fp4_slices = {}
 
         @functools.partial(jax.jit, static_argnames=("explore",))
         def _selfplay_jit(
@@ -659,29 +783,37 @@ class _BeliefRolloutRunner:
 
         self._selfplay_jit = _selfplay_jit
 
-    def _get_mixed_jit(self, o_cfgs: tuple[V72ModelConfig, V72ModelConfig, V72ModelConfig]) -> Any:
-        key = (o_cfgs[0], o_cfgs[1], o_cfgs[2])
-        fn = self._triples_jit_cache.get(key)
+    def _get_fp4_slices(self, bs4: tuple[int, int, int, int]) -> dict[str, Any]:
+        cached = self._fp4_slices_cache.get(bs4)
+        if cached is not None:
+            return cached
+        sl = _call_flat_part4_slices(self.mext, bs4[0], bs4[1], bs4[2], bs4[3], self.wire_version)
+        self._fp4_slices_cache[bs4] = sl
+        return sl
+
+    def _get_mixed_jit(
+        self, o_cfgs: tuple[V72ModelConfig, ...], bs4: tuple[int, int, int, int]
+    ) -> Any:
+        key = (o_cfgs, bs4)
+        fn = self._mixed_jit_cache.get(key)
         if fn is not None:
             return fn
         actor_cfg = self.actor_cfg
         wire_version = self.wire_version
         rollout_ops = self.rollout_ops
         b2_is_nwm = self.b2_is_nwm
-        o_ops_triple = tuple(
+        o_ops_tuple = tuple(
             self.opp_ops_by_dir.get(bool(oc.directed_graph_bias), rollout_ops) for oc in o_cfgs
         )
-        bs4 = self.bs4
-        fp4_slices = self.fp4_slices
+        fp4_slices = self._get_fp4_slices(bs4)
+        k_opps = len(o_cfgs)
         t_exp = self.temp_explore
         t_frac = self.temp_explore_frac
 
         @functools.partial(jax.jit, static_argnames=("explore",))
         def _mixed_flat4_jit(
             h_params: ParamsDict,
-            o0_inf: Any,
-            o1_inf: Any,
-            o2_inf: Any,
+            opp_infs: tuple[Any, ...],
             flat_u32: jax.Array,
             rng_key: jax.Array,
             *,
@@ -690,9 +822,7 @@ class _BeliefRolloutRunner:
             jax.Array,
             jax.Array,
             jax.Array,
-            jax.Array,
-            jax.Array,
-            jax.Array,
+            tuple[jax.Array, ...],
             jax.Array,
         ]:
             b0, b1, b2, b3 = _unpack_flat_part4(
@@ -737,48 +867,45 @@ class _BeliefRolloutRunner:
             )
             b1_p = b1_sinkhorn_probs_from_logits(out_h.b1_logits, tok_h_bf16)
             b2_p = decode_b2_wait_probs_jax(out_h.b2_wait_logits, is_nwm=b2_is_nwm)
-            opp_chs: list[jax.Array] = []
-            for o_inf, o_cfg, o_ops, bk in zip(
-                (o0_inf, o1_inf, o2_inf), o_cfgs, o_ops_triple, (b1, b2, b3)
-            ):
-                tok_o, ev_o, el_o, desc_o, lc_o, tok_ext_o, cand_feat_o = bk
-                lc_o_safe = jnp.maximum(lc_o, jnp.int32(1))
-                out_o = forward_model(
-                    eval_infer_params_to_dict(o_inf),
-                    o_cfg,
-                    lax.bitcast_convert_type(tok_o, jnp.bfloat16),
-                    tokens_ext_bf16=(
-                        lax.bitcast_convert_type(tok_ext_o, jnp.bfloat16)
-                        if (tok_ext_o is not None and o_cfg.is_v73_wire)
-                        else None
-                    ),
-                    events_u32=ev_o,
-                    event_lens=el_o,
-                    desc_bk=desc_o,
-                    cand_feat_bf16=(
-                        lax.bitcast_convert_type(cand_feat_o, jnp.bfloat16)
-                        if (cand_feat_o is not None and o_cfg.is_v73_wire)
-                        else None
-                    ),
-                    legal_counts=lc_o_safe,
-                    return_dense_bk=True,
-                    skip_value_head=True,
-                    skip_belief_heads=True,
-                    kernel_ops=o_ops,
-                )
-                assert out_o.action_logits is not None
-                valid_o = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_o_safe[:, None]
-                ch_o = jnp.argmax(
-                    jnp.where(
-                        valid_o, out_o.action_logits.astype(jnp.float32), jnp.float32(-1.0e30)
-                    ),
-                    axis=-1,
-                ).astype(jnp.int32)
-                opp_chs.append(ch_o)
-            return ch_h, b1_p, b2_p, opp_chs[0], opp_chs[1], opp_chs[2], next_key
+            opp_bks = (b1, b2, b3)[:k_opps]
+            opp_chs = tuple(
+                _forward_opp_bucket_greedy(o_inf, o_cfg, o_ops, bk)
+                for o_inf, o_cfg, o_ops, bk in zip(opp_infs, o_cfgs, o_ops_tuple, opp_bks)
+            )
+            return ch_h, b1_p, b2_p, opp_chs, next_key
 
-        self._triples_jit_cache[key] = _mixed_flat4_jit
+        self._mixed_jit_cache[key] = _mixed_flat4_jit
         return _mixed_flat4_jit
+
+    def _get_opp_chunk_jit(
+        self, o_cfgs: tuple[V72ModelConfig, ...], bs4: tuple[int, int, int, int]
+    ) -> Any:
+        key = (o_cfgs, bs4)
+        fn = self._opp_chunk_jit_cache.get(key)
+        if fn is not None:
+            return fn
+        wire_version = self.wire_version
+        rollout_ops = self.rollout_ops
+        o_ops_tuple = tuple(
+            self.opp_ops_by_dir.get(bool(oc.directed_graph_bias), rollout_ops) for oc in o_cfgs
+        )
+        fp4_slices = self._get_fp4_slices(bs4)
+        k_opps = len(o_cfgs)
+
+        @jax.jit
+        def _opp_chunk_flat_jit(
+            opp_infs: tuple[Any, ...],
+            flat_u32: jax.Array,
+        ) -> tuple[jax.Array, ...]:
+            _, b1, b2, b3 = _unpack_flat_part4(flat_u32, bs4, fp4_slices, wire_version=wire_version)
+            opp_bks = (b1, b2, b3)[:k_opps]
+            return tuple(
+                _forward_opp_bucket_greedy(o_inf, o_cfg, o_ops, bk)
+                for o_inf, o_cfg, o_ops, bk in zip(opp_infs, o_cfgs, o_ops_tuple, opp_bks)
+            )
+
+        self._opp_chunk_jit_cache[key] = _opp_chunk_flat_jit
+        return _opp_chunk_flat_jit
 
     def _get_opp_full_jit(self, o_cfg: V72ModelConfig) -> Any:
         key = o_cfg
@@ -901,13 +1028,24 @@ class _BeliefRolloutRunner:
         explore: bool,
         opp_rotation: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, jax.Array]:
-        """Run Hero (+ persistent cohort-episode opponents) -> `(chosen_local, hero_gids, b1_h, b2_h, key)`."""
+        """Run Hero (+ persistent per-lane N-opponents) -> `(chosen_local, hero_gids, b1_h, b2_h, key)`."""
         c = int(cohort)
         self._cohort_episode_idx.setdefault((id(pool), c), 0)
         rot = self.cohort_opp_rotation(pool, c) if opp_rotation is None else int(opp_rotation)
         self._last_opp_rotation[(id(pool), c)] = rot
 
-        if not self.has_opps:
+        actor_seat = np.asarray(view["actor_seat"], dtype=np.int32)
+        n_o = len(self.opp_inf_list)
+        _, model_bucket, is_hero_collect = resolve_lane_opp_buckets(
+            actor_seat,
+            self.hero_seat_mixed,
+            self.is_mixed_lane,
+            self.lane_mixed_idx,
+            n_opps=n_o,
+            opp_rotation=rot,
+        )
+
+        if (not self.has_opps) or self.n_mixed == 0:
             tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d = self._put_full_view(view)
             ch_d, b1_d, b2_d, rng_key = self._selfplay_jit(
                 self.hero_params,
@@ -922,59 +1060,113 @@ class _BeliefRolloutRunner:
                 explore=explore,
             )
             ch_h, b1_h, b2_h = jax.device_get((ch_d, b1_d, b2_d))
+            hero_gids = np.flatnonzero(is_hero_collect).astype(np.int32)
             return (
                 np.asarray(ch_h, dtype=np.int32),
-                np.arange(self.bc, dtype=np.int32),
-                np.asarray(b1_h, dtype=np.float32),
-                np.asarray(b2_h, dtype=np.float32),
+                hero_gids,
+                np.ascontiguousarray(np.asarray(b1_h, dtype=np.float32)[hero_gids]),
+                np.ascontiguousarray(np.asarray(b2_h, dtype=np.float32)[hero_gids]),
                 rng_key,
             )
 
-        n_o = len(self.opp_inf_list)
-        i0, i1, i2 = resolve_opp_triple(n_o, rot)
-        o_cfgs = (self.opp_cfgs[i0], self.opp_cfgs[i1], self.opp_cfgs[i2])
-        o_infs = (self.opp_inf_list[i0], self.opp_inf_list[i1], self.opp_inf_list[i2])
-
-        actor_seat = np.asarray(view["actor_seat"], dtype=np.int32)
-        rel = (actor_seat - self.hero_seat_mixed) & 3
-        bucket_id = np.where(self.is_mixed_lane, rel, 0).astype(np.uint8)
-        flat_u32, counts4, overflow, gids0, gids1, gids2, gids3 = (
-            pool.pack_rollout_step_flat_3opp_u32(
-                cohort, bucket_id, self.b_h, self.b_o, self.b_o, self.b_o
-            )
+        k0 = min(3, n_o)
+        bid0 = np.where(model_bucket <= k0, model_bucket, 255).astype(np.uint8)
+        flat0_u32, counts0, overflow0, g0, g1, g2, g3 = pool.pack_rollout_step_flat_3opp_u32(
+            cohort, bid0, self.bs4[0], self.bs4[1], self.bs4[2], self.bs4[3]
         )
-        if not bool(overflow):
-            flat_arr = np.array(flat_u32, copy=True) if self.is_cpu else flat_u32
-            flat_d = jax.device_put(flat_arr, self.sharding)
-            mixed_fn = self._get_mixed_jit(o_cfgs)
-            ch_h_d, b1_d, b2_d, ch_o0_d, ch_o1_d, ch_o2_d, rng_key = mixed_fn(
-                self.hero_params, o_infs[0], o_infs[1], o_infs[2], flat_d, rng_key, explore=explore
+        if not bool(overflow0):
+            flat0_arr = np.array(flat0_u32, copy=True) if self.is_cpu else flat0_u32
+            flat0_d = jax.device_put(flat0_arr, self.sharding)
+            o_cfgs0 = tuple(self.opp_cfgs[:k0])
+            o_infs0 = tuple(self.opp_inf_list[:k0])
+            mixed_fn = self._get_mixed_jit(o_cfgs0, self.bs4)
+            ch_h_d, b1_d, b2_d, opp_chs0_d, rng_key = mixed_fn(
+                self.hero_params, o_infs0, flat0_d, rng_key, explore=explore
             )
-            ch_h, b1_h, b2_h, ch_o0, ch_o1, ch_o2 = jax.device_get(
-                (ch_h_d, b1_d, b2_d, ch_o0_d, ch_o1_d, ch_o2_d)
-            )
-            c0, c1, c2, c3 = (int(counts4[0]), int(counts4[1]), int(counts4[2]), int(counts4[3]))
+            ch_h, b1_h, b2_h, opp_chs0 = jax.device_get((ch_h_d, b1_d, b2_d, opp_chs0_d))
             chosen_local = np.zeros((self.bc,), dtype=np.int32)
-            g0 = np.asarray(gids0[:c0], dtype=np.int32)
+            c0 = int(counts0[0])
+            gids_h = np.asarray(g0[:c0], dtype=np.int32)
             if c0 > 0:
-                chosen_local[g0] = np.asarray(ch_h[:c0], dtype=np.int32)
-            if c1 > 0:
-                chosen_local[np.asarray(gids1[:c1], dtype=np.int32)] = np.asarray(
-                    ch_o0[:c1], dtype=np.int32
+                chosen_local[gids_h] = np.asarray(ch_h[:c0], dtype=np.int32)
+            gids_opps0 = (g1, g2, g3)
+            for j in range(k0):
+                cj = int(counts0[j + 1])
+                if cj > 0:
+                    chosen_local[np.asarray(gids_opps0[j][:cj], dtype=np.int32)] = np.asarray(
+                        opp_chs0[j][:cj], dtype=np.int32
+                    )
+
+            full_view_dev: tuple[Any, ...] | None = None
+            for start in range(3, n_o, 3):
+                chunk_len = min(3, n_o - start)
+                sub_bid = np.full((self.bc,), 255, dtype=np.uint8)
+                has_any_chunk = False
+                for j in range(chunk_len):
+                    mask_j = model_bucket == (start + 1 + j)
+                    if bool(np.any(mask_j)):
+                        sub_bid[mask_j] = np.uint8(j + 1)
+                        has_any_chunk = True
+                if not has_any_chunk:
+                    continue
+                bs_c = (
+                    0,
+                    self.b_o if chunk_len >= 1 else 0,
+                    self.b_o if chunk_len >= 2 else 0,
+                    self.b_o if chunk_len >= 3 else 0,
                 )
-            if c2 > 0:
-                chosen_local[np.asarray(gids2[:c2], dtype=np.int32)] = np.asarray(
-                    ch_o1[:c2], dtype=np.int32
+                flat_c_u32, counts_c, ovf_c, _, gc1, gc2, gc3 = (
+                    pool.pack_rollout_step_flat_3opp_u32(
+                        cohort, sub_bid, bs_c[0], bs_c[1], bs_c[2], bs_c[3]
+                    )
                 )
-            if c3 > 0:
-                chosen_local[np.asarray(gids3[:c3], dtype=np.int32)] = np.asarray(
-                    ch_o2[:c3], dtype=np.int32
-                )
+                if not bool(ovf_c):
+                    flat_c_arr = np.array(flat_c_u32, copy=True) if self.is_cpu else flat_c_u32
+                    flat_c_d = jax.device_put(flat_c_arr, self.sharding)
+                    o_cfgs_c = tuple(self.opp_cfgs[start : start + chunk_len])
+                    o_infs_c = tuple(self.opp_inf_list[start : start + chunk_len])
+                    chunk_fn = self._get_opp_chunk_jit(o_cfgs_c, bs_c)
+                    opp_chs_c = jax.device_get(chunk_fn(o_infs_c, flat_c_d))
+                    gids_c = (gc1, gc2, gc3)
+                    for j in range(chunk_len):
+                        cj = int(counts_c[j + 1])
+                        if cj > 0:
+                            chosen_local[np.asarray(gids_c[j][:cj], dtype=np.int32)] = np.asarray(
+                                opp_chs_c[j][:cj], dtype=np.int32
+                            )
+                else:
+                    if full_view_dev is None:
+                        full_view_dev = self._put_full_view(view)
+                    tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d = full_view_dev
+                    for j in range(chunk_len):
+                        o_idx = start + j
+                        mask_o = model_bucket == (o_idx + 1)
+                        if bool(np.any(mask_o)):
+                            opp_fn = self._get_opp_full_jit(self.opp_cfgs[o_idx])
+                            ch_o_all = np.asarray(
+                                jax.device_get(
+                                    opp_fn(
+                                        self.opp_inf_list[o_idx],
+                                        tok_d,
+                                        ev_d,
+                                        el_d,
+                                        db_d,
+                                        lc_d,
+                                        tok_ext_d,
+                                        cand_feat_d,
+                                    )
+                                ),
+                                dtype=np.int32,
+                            )
+                            chosen_local[mask_o] = ch_o_all[mask_o]
+
+            collect_mask = is_hero_collect[gids_h]
+            hero_gids = np.ascontiguousarray(gids_h[collect_mask], dtype=np.int32)
             return (
                 chosen_local,
-                g0,
-                np.asarray(b1_h[:c0], dtype=np.float32),
-                np.asarray(b2_h[:c0], dtype=np.float32),
+                hero_gids,
+                np.ascontiguousarray(np.asarray(b1_h[:c0], dtype=np.float32)[collect_mask]),
+                np.ascontiguousarray(np.asarray(b2_h[:c0], dtype=np.float32)[collect_mask]),
                 rng_key,
             )
 
@@ -994,14 +1186,14 @@ class _BeliefRolloutRunner:
         ch_full = np.array(jax.device_get(ch_h_d), dtype=np.int32, copy=True)
         b1_full = np.asarray(jax.device_get(b1_d), dtype=np.float32)
         b2_full = np.asarray(jax.device_get(b2_d), dtype=np.float32)
-        for o_idx in range(3):
-            mask_o = bucket_id == (o_idx + 1)
+        for o_idx in range(n_o):
+            mask_o = model_bucket == (o_idx + 1)
             if bool(np.any(mask_o)):
-                opp_fn = self._get_opp_full_jit(o_cfgs[o_idx])
+                opp_fn = self._get_opp_full_jit(self.opp_cfgs[o_idx])
                 ch_o_all = np.asarray(
                     jax.device_get(
                         opp_fn(
-                            o_infs[o_idx],
+                            self.opp_inf_list[o_idx],
                             tok_d,
                             ev_d,
                             el_d,
@@ -1014,8 +1206,14 @@ class _BeliefRolloutRunner:
                     dtype=np.int32,
                 )
                 ch_full[mask_o] = ch_o_all[mask_o]
-        hero_gids = np.flatnonzero(bucket_id == 0).astype(np.int32)
-        return ch_full, hero_gids, b1_full[hero_gids], b2_full[hero_gids], rng_key
+        hero_gids = np.flatnonzero(is_hero_collect).astype(np.int32)
+        return (
+            ch_full,
+            hero_gids,
+            np.ascontiguousarray(b1_full[hero_gids]),
+            np.ascontiguousarray(b2_full[hero_gids]),
+            rng_key,
+        )
 
 
 class InfoNCERingBuffer:
@@ -1552,7 +1750,7 @@ def evaluate_infonce_val(
             sums["val_top16"] += m_h["top16"] * act
             sums["val_mean_true_rank"] += m_h["mean_true_rank"] * act
             sums["val_ess_frac"] += m_h["ess_frac"] * act
-        sums["val_dup_neg_frac"] += m_h["dup_neg_frac"]
+            sums["val_dup_neg_frac"] += m_h["dup_neg_frac"] * act
         sums["val_score_std"] += m_h["score_std"]
         n_chunks += 1
 
@@ -1565,7 +1763,7 @@ def evaluate_infonce_val(
         "val_top16": sums["val_top16"] * inv_act,
         "val_mean_true_rank": sums["val_mean_true_rank"] * inv_act,
         "val_ess_frac": sums["val_ess_frac"] * inv_act,
-        "val_dup_neg_frac": sums["val_dup_neg_frac"] * inv_ch,
+        "val_dup_neg_frac": sums["val_dup_neg_frac"] * inv_act,
         "val_score_std": sums["val_score_std"] * inv_ch,
         "val_active_roots": tot_active,
     }
@@ -1784,7 +1982,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional explicit b2_logit_bias override (default: -ln(b2_pos_weight)).",
     )
-    ap.add_argument("--defensive-frac", type=float, default=0.15)
+    ap.add_argument(
+        "--defensive-frac",
+        type=float,
+        default=0.0,
+        help=(
+            "Fraction of proposed negatives drawn from the defensive tail mixture "
+            "(default 0.0 to match deployment q_test where defensive_count=0; opt-in for ablations)."
+        ),
+    )
     ap.add_argument("--defensive-temp", type=float, default=1.35)
     ap.add_argument(
         "--min-live-wall",
@@ -2112,7 +2318,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     )
     val_np_rng = np.random.default_rng(int(args.val_seed))
     val_k_neg = int(args.val_k_prop) - 1
-    # Warm up val_pool across 80 ticks with a fixed cohort opponent triple (zero mid-kyoku swaps).
+    # Warm up val_pool across 80 ticks with fixed per-lane persistent opponent triples (zero mid-kyoku swaps).
     ar_val = np.arange(bc, dtype=np.int32)
     for _ in range(80):
         v_w = val_pool.views(0)

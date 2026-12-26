@@ -19,6 +19,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as cf_wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ from hydra3_v8._runtime import (
     build_v8_summary_dict,
     create_belief_search_pool,
     detect_pool_num_slots,
+    detect_s4w_roots_np,
     ensure_tpu_import_path,
     extract_top2_cand_tile_mask_np,
     extract_zero_risk_np,
@@ -80,7 +82,7 @@ class V8SearchConfig:
     opp_fp32: bool = False
     wire_version: int = 6
     games: int = 2048
-    cohort_batch: int = 512
+    cohort_batch: int = 1024
     seed: int = 91000
     k_worlds: int = 64
     shortlist_m: int = 4
@@ -107,9 +109,15 @@ class V8SearchConfig:
     k_prop: int = 192
     infonce_temp: float = 1.0
     oracle_belief: bool = False
-    num_threads: int = 16
+    num_threads: int = 18
     json_out: str = ""
     profile_xprof_dir: str = ""
+
+    def __post_init__(self) -> None:
+        if getattr(self, "cohort_batch", None) is None:
+            g = int(self.games)
+            eff = 1024 if g >= 2048 else min(1024, max(1, g // 2))
+            object.__setattr__(self, "cohort_batch", eff)
 
     def ext_opp_type(self) -> str:
         ot = str(self.opp_type).strip().lower()
@@ -347,6 +355,8 @@ class V8SearchEngine:
     _call_seq: int = 0
     _bf16_dtype: np.dtype[Any] | None = None
     _h2d_exec: ThreadPoolExecutor | None = field(default=None, init=False)
+    _phys_exec: ThreadPoolExecutor | None = field(default=None, init=False)
+    _live_slots: int = field(default=0, init=False)
     _acts_bufs: list[np.ndarray] = field(default_factory=list, init=False)
     _has_fused_step_pack: bool = field(default=False, init=False)
     _load_accepts_auto_forced: bool = field(default=True, init=False)
@@ -359,11 +369,16 @@ class V8SearchEngine:
         self._has_fused_step_pack = hasattr(self.sp, "step_wave_and_pack_pub")
         if (not self.is_cpu) and (self.sharding is not None):
             self._h2d_exec = ThreadPoolExecutor(max_workers=2, thread_name_prefix="v8-h2d")
+        if self.infonce_use_physics and float(self.cfg.safebayes_eta) > 0.0:
+            self._phys_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v8-phys")
 
     def close(self) -> None:
         if self._h2d_exec is not None:
             self._h2d_exec.shutdown(wait=True)
             self._h2d_exec = None
+        if self._phys_exec is not None:
+            self._phys_exec.shutdown(wait=True)
+            self._phys_exec = None
 
     def _bf16_dt(self) -> np.dtype[Any]:
         if self._bf16_dtype is None:
@@ -409,6 +424,7 @@ class V8SearchEngine:
             root_actor_fn=self.root_actor_fn,
             hero_buckets=self.hero_buckets,
             sb_actor_fn=self.sb_actor_fn,
+            phys_exec=self._phys_exec,
         )
 
     def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
@@ -416,7 +432,7 @@ class V8SearchEngine:
         views = (flat_np[:s_tail].view(self._bf16_dt()), flat_np[s_tail:total_w])
         inf_p = self.portfolio_infer_params[m_idx]
         jit_fn = self.portfolio_rollout_jits[m_idx][bucket]
-        use_async = self._h2d_exec is not None and int(bucket) > 512
+        use_async = self._h2d_exec is not None and (int(bucket) > 512 or self._live_slots >= 2)
         if self.sharding is None:
             if use_async:
                 assert self._h2d_exec is not None
@@ -469,31 +485,21 @@ class V8SearchEngine:
         acts_buf[sl] = arr[: int(sl.size)]
         return acts_buf
 
-    def _run_stage_rollouts(
+    def _run_wave_scheduler(
         self,
         sb_list: list[bytes],
-        worlds_st: np.ndarray,
-        wv_st: np.ndarray,
-        root_cpos: Sequence[np.ndarray],
-        root_cact: Sequence[np.ndarray],
-        w_s: int,
-        w_e: int,
+        worlds_all: np.ndarray,
+        wv_all: np.ndarray,
+        world_col_offset: int,
+        initial_waves: Sequence[PlannedWave],
         wave_seed: int,
         q_acc: list[np.ndarray],
+        on_wave_done: Callable[[PlannedWave], Sequence[PlannedWave]] | None = None,
     ) -> None:
-        waves = plan_model_grouped_crn_waves(
-            root_cpos,
-            root_cact,
-            w_s,
-            w_e,
-            len(self.portfolio_infer_params),
-            self.wave_cap,
-            self.rollout_buckets,
-        )
-        if not waves:
+        if not initial_waves:
             return
         max_ply = int(self.cfg.max_rollout_ply)
-        pending: deque[PlannedWave] = deque(waves)
+        pending: deque[PlannedWave] = deque(initial_waves)
         n_sl = self.num_slots
         slots: list[dict[str, Any] | None] = [None] * n_sl
         in_flight: deque[int] = deque()
@@ -516,19 +522,23 @@ class V8SearchEngine:
                 zip(w.pair_root_global.tolist(), w.pair_cand_pos.tolist())
             ):
                 q_acc[rg][cp, w_cols] = lu[p_i]
+            if on_wave_done is not None:
+                more = on_wave_done(w)
+                if more:
+                    pending.extend(more)
 
         def _load_next(sid: int) -> None:
             while pending:
                 w = pending.popleft()
                 w_cols = w.world_cols
                 k_w = int(w_cols.size)
-                local_cols = w_cols - w_s
+                local_cols = w_cols - world_col_offset if world_col_offset != 0 else w_cols
                 g_w = int(w.root_ids.size)
                 src_kw = np.ascontiguousarray(np.broadcast_to(w_cols[None, :], (g_w, k_w)))
                 copy_i = np.ascontiguousarray(np.broadcast_to(w.root_ids[:, None], (g_w, k_w)))
                 sb_w = [sb_list[int(r)] for r in w.root_ids.tolist()]
-                w_arr = np.ascontiguousarray(worlds_st[w.root_ids][:, local_cols], dtype=np.uint8)
-                wv_arr = np.ascontiguousarray(wv_st[w.root_ids][:, local_cols], dtype=np.uint8)
+                w_arr = np.ascontiguousarray(worlds_all[w.root_ids][:, local_cols], dtype=np.uint8)
+                wv_arr = np.ascontiguousarray(wv_all[w.root_ids][:, local_cols], dtype=np.uint8)
                 n_act, self._load_accepts_auto_forced = load_wave_ragged_compat(
                     self.sp,
                     sid,
@@ -556,6 +566,7 @@ class V8SearchEngine:
                 if n_act <= 0:
                     _finish(sid, st)
                     continue
+                self._live_slots = len(in_flight) + 1
                 job = self._enqueue_slot_ply(sid, n_l, w.init_bucket, n_act, int(w.model_idx))
                 if job is None:
                     _finish(sid, st)
@@ -565,71 +576,123 @@ class V8SearchEngine:
                 in_flight.append(sid)
                 return
 
-        for sid in range(n_sl):
-            _load_next(sid)
-        use_fused = self._has_fused_step_pack
-        pre_collected: tuple[int, np.ndarray] | None = None
-        while in_flight:
-            sid = in_flight.popleft()
-            st = slots[sid]
-            assert st is not None
-            n_l = int(st["n_lanes"])
-            if pre_collected is not None and pre_collected[0] == sid:
-                acts = pre_collected[1]
-                pre_collected = None
-            else:
-                acts = self._collect_ply_actions(st["job"], n_l, st["acts_buf"])
-                st["job"] = None
-            if use_fused:
-                n_act, b_s, act_ids, flat_u32 = self.sp.step_wave_and_pack_pub(
-                    sid,
-                    acts,
-                    actions_are_cand_idx=True,
-                    buckets=self.rollout_buckets,
-                    payoff=self.u4_payoff,
-                    auto_step_forced=True,
-                )
-                n_act = int(n_act)
-                st["ply"] = int(st["ply"]) + 1
-                if n_act > 0 and st["ply"] < max_ply:
-                    assert flat_u32 is not None
-                    b_i = int(b_s)
-                    sl = None if act_ids is None else np.asarray(act_ids, dtype=np.int32)
-                    if (
-                        b_i <= 1024
-                        and in_flight
-                        and pre_collected is None
-                        and self._h2d_exec is not None
-                    ):
-                        n_sid = in_flight[0]
-                        n_st = slots[n_sid]
-                        assert n_st is not None
-                        n_acts = self._collect_ply_actions(
-                            n_st["job"], int(n_st["n_lanes"]), n_st["acts_buf"]
-                        )
-                        n_st["job"] = None
-                        pre_collected = (n_sid, n_acts)
-                    st["job"] = (
-                        sl,
-                        self._submit_flat(np.asarray(flat_u32), b_i, int(st["m_idx"])),
+        def _fill_idle_slots() -> None:
+            for idle_sid in range(n_sl):
+                if slots[idle_sid] is None and pending:
+                    _load_next(idle_sid)
+
+        try:
+            for sid in range(n_sl):
+                _load_next(sid)
+            if pending:
+                _fill_idle_slots()
+            use_fused = self._has_fused_step_pack
+            pre_collected: tuple[int, np.ndarray] | None = None
+            while in_flight:
+                sid = in_flight.popleft()
+                st = slots[sid]
+                assert st is not None
+                n_l = int(st["n_lanes"])
+                if pre_collected is not None and pre_collected[0] == sid:
+                    acts = pre_collected[1]
+                    pre_collected = None
+                else:
+                    acts = self._collect_ply_actions(st["job"], n_l, st["acts_buf"])
+                    st["job"] = None
+                if use_fused:
+                    n_act, b_s, act_ids, flat_u32 = self.sp.step_wave_and_pack_pub(
+                        sid,
+                        acts,
+                        actions_are_cand_idx=True,
+                        buckets=self.rollout_buckets,
+                        payoff=self.u4_payoff,
+                        auto_step_forced=True,
                     )
-                    in_flight.append(sid)
-                    continue
-            else:
-                n_act = int(
-                    self.sp.step_wave(sid, acts, actions_are_cand_idx=True, payoff=self.u4_payoff)
-                )
-                st["ply"] = int(st["ply"]) + 1
-                if n_act > 0 and st["ply"] < max_ply:
-                    b0 = st["wave"].init_bucket
-                    job = self._enqueue_slot_ply(sid, n_l, b0, n_act, int(st["m_idx"]))
-                    if job is not None:
-                        st["job"] = job
+                    n_act = int(n_act)
+                    st["ply"] = int(st["ply"]) + 1
+                    if n_act > 0 and st["ply"] < max_ply:
+                        assert flat_u32 is not None
+                        b_i = int(b_s)
+                        sl = None if act_ids is None else np.asarray(act_ids, dtype=np.int32)
+                        if (
+                            b_i <= 1024
+                            and in_flight
+                            and pre_collected is None
+                            and self._h2d_exec is not None
+                        ):
+                            n_sid = in_flight[0]
+                            n_st = slots[n_sid]
+                            assert n_st is not None
+                            n_acts = self._collect_ply_actions(
+                                n_st["job"], int(n_st["n_lanes"]), n_st["acts_buf"]
+                            )
+                            n_st["job"] = None
+                            pre_collected = (n_sid, n_acts)
+                        self._live_slots = len(in_flight) + 1
+                        st["job"] = (
+                            sl,
+                            self._submit_flat(np.asarray(flat_u32), b_i, int(st["m_idx"])),
+                        )
                         in_flight.append(sid)
                         continue
-            _finish(sid, st)
-            slots[sid] = None
-            _load_next(sid)
+                else:
+                    n_act = int(
+                        self.sp.step_wave(
+                            sid, acts, actions_are_cand_idx=True, payoff=self.u4_payoff
+                        )
+                    )
+                    st["ply"] = int(st["ply"]) + 1
+                    if n_act > 0 and st["ply"] < max_ply:
+                        b0 = st["wave"].init_bucket
+                        self._live_slots = len(in_flight) + 1
+                        job = self._enqueue_slot_ply(sid, n_l, b0, n_act, int(st["m_idx"]))
+                        if job is not None:
+                            st["job"] = job
+                            in_flight.append(sid)
+                            continue
+                _finish(sid, st)
+                slots[sid] = None
+                _load_next(sid)
+                if pending:
+                    _fill_idle_slots()
+        finally:
+            rem_futs: list[Future[Any]] = []
+            for rem_sid in in_flight:
+                rem_st = slots[rem_sid]
+                if rem_st is not None and rem_st.get("job") is not None:
+                    rem_out = rem_st["job"][1]
+                    if isinstance(rem_out, Future):
+                        rem_futs.append(rem_out)
+                    rem_st["job"] = None
+            if rem_futs:
+                cf_wait(rem_futs)
+            self._live_slots = 0
+
+    def _run_stage_rollouts(
+        self,
+        sb_list: list[bytes],
+        worlds_st: np.ndarray,
+        wv_st: np.ndarray,
+        root_cpos: Sequence[np.ndarray],
+        root_cact: Sequence[np.ndarray],
+        w_s: int,
+        w_e: int,
+        wave_seed: int,
+        q_acc: list[np.ndarray],
+        *,
+        is_s4w_hard: np.ndarray | None = None,
+    ) -> None:
+        waves = plan_model_grouped_crn_waves(
+            root_cpos,
+            root_cact,
+            w_s,
+            w_e,
+            len(self.portfolio_infer_params),
+            self.wave_cap,
+            self.rollout_buckets,
+            is_s4w_hard=is_s4w_hard,
+        )
+        self._run_wave_scheduler(sb_list, worlds_st, wv_st, w_s, waves, wave_seed, q_acc)
 
     def select_cohort_actions(self, cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
         """Select Hero actions for one `ExtEvalPool` cohort tick via God-Equation search."""
@@ -757,39 +820,64 @@ class V8SearchEngine:
             stages = tuple((ws, we) for ws, we, _ in sh_st)
 
         empty_i32 = np.zeros((0,), dtype=np.int32)
-        for r_i, (w_s, w_e) in enumerate(stages):
-            active_g = [g for g in range(n_hard) if (not self.cfg.adaptive_k) or surv[g].size >= 2]
-            if not active_g:
-                break
-            act_set = set(active_g)
-            s_cpos = [surv[g] if g in act_set else empty_i32 for g in range(n_hard)]
-            s_cact = [
-                aids[g, h_cands[g][surv[g]]] if g in act_set else empty_i32 for g in range(n_hard)
-            ]
-            for g in active_g:
-                eval_surv[g] = surv[g].copy()
-                k_used[g] = w_e
-            self._run_stage_rollouts(
-                sb_list, worlds[:, w_s:w_e], wv[:, w_s:w_e], s_cpos, s_cact, w_s, w_e, w_seed, q_acc
+        is_s4w_hard = detect_s4w_roots_np(tok_h[h_slots])
+        has_e1 = bool(np.any(~is_s4w_hard))
+        has_s4w = bool(np.any(is_s4w_hard))
+        has_custom_stage_runner = "_run_stage_rollouts" in self.__dict__
+
+        if (
+            self.cfg.seq_halving
+            and (not self.cfg.adaptive_k)
+            and len(stages) >= 2
+            and has_e1
+            and has_s4w
+            and (not has_custom_stage_runner)
+        ):
+            grp_roots = (
+                [g for g in range(n_hard) if not bool(is_s4w_hard[g])],
+                [g for g in range(n_hard) if bool(is_s4w_hard[g])],
             )
-            if w_e == k_tot:
-                break
-            if self.cfg.adaptive_k:
-                for g in active_g:
-                    wc = weights[g, :w_e]
-                    if float(np.sum(wc)) > 0.0:
-                        kl = asympcs_prune_survivors(
-                            h_lps[g][surv[g]],
-                            q_acc[g][surv[g], :w_e],
-                            wc,
-                            self.cfg.tau,
-                            self.cfg.adaptive_alpha,
-                            m_init=int(h_cands[g].size),
-                        )
-                        surv[g] = surv[g][kl]
-            else:
+            grp_stage = [0, 0]
+            grp_rem = [0, 0]
+
+            def _plan_group_stage(grp: int, r_i: int) -> list[PlannedWave]:
+                w_s, w_e = stages[r_i]
+                roots = grp_roots[grp]
+                if not roots:
+                    return []
+                r_set = set(roots)
+                s_cpos = [surv[g] if g in r_set else empty_i32 for g in range(n_hard)]
+                s_cact = [
+                    aids[g, h_cands[g][surv[g]]] if g in r_set else empty_i32 for g in range(n_hard)
+                ]
+                for g in roots:
+                    eval_surv[g] = surv[g].copy()
+                    k_used[g] = w_e
+                w_grp = plan_model_grouped_crn_waves(
+                    s_cpos,
+                    s_cact,
+                    w_s,
+                    w_e,
+                    len(self.portfolio_infer_params),
+                    self.wave_cap,
+                    self.rollout_buckets,
+                    is_s4w_hard=is_s4w_hard,
+                )
+                grp_stage[grp] = r_i
+                grp_rem[grp] = len(w_grp)
+                return w_grp
+
+            def _on_wave_done(w: PlannedWave) -> list[PlannedWave]:
+                grp = 1 if w.is_s4w else 0
+                grp_rem[grp] -= 1
+                if grp_rem[grp] > 0:
+                    return []
+                r_i = grp_stage[grp]
+                _, w_e = stages[r_i]
+                if w_e == k_tot or (r_i + 1) >= len(stages):
+                    return []
                 r0_of_3 = len(stages) == 3 and r_i == 0
-                for g in range(n_hard):
+                for g in grp_roots[grp]:
                     m0 = int(h_cands[g].size)
                     keep = math.ceil(m0 / 2) if r0_of_3 else 2
                     if (r0_of_3 and m0 < 5) or ((not r0_of_3) and m0 < 4) or surv[g].size <= keep:
@@ -801,6 +889,91 @@ class V8SearchEngine:
                     surv[g] = np.sort(s[np.argsort(-ds.scores, kind="stable")[:keep]]).astype(
                         np.int32
                     )
+                return _plan_group_stage(grp, r_i + 1)
+
+            init_waves = _plan_group_stage(0, 0) + _plan_group_stage(1, 0)
+            self._run_wave_scheduler(
+                sb_list, worlds, wv, 0, init_waves, w_seed, q_acc, on_wave_done=_on_wave_done
+            )
+        else:
+            stage_s4w = (
+                is_s4w_hard if (has_e1 and has_s4w and not has_custom_stage_runner) else None
+            )
+            for r_i, (w_s, w_e) in enumerate(stages):
+                active_g = [
+                    g for g in range(n_hard) if (not self.cfg.adaptive_k) or surv[g].size >= 2
+                ]
+                if not active_g:
+                    break
+                act_set = set(active_g)
+                s_cpos = [surv[g] if g in act_set else empty_i32 for g in range(n_hard)]
+                s_cact = [
+                    aids[g, h_cands[g][surv[g]]] if g in act_set else empty_i32
+                    for g in range(n_hard)
+                ]
+                for g in active_g:
+                    eval_surv[g] = surv[g].copy()
+                    k_used[g] = w_e
+                if stage_s4w is not None:
+                    self._run_stage_rollouts(
+                        sb_list,
+                        worlds[:, w_s:w_e],
+                        wv[:, w_s:w_e],
+                        s_cpos,
+                        s_cact,
+                        w_s,
+                        w_e,
+                        w_seed,
+                        q_acc,
+                        is_s4w_hard=stage_s4w,
+                    )
+                else:
+                    self._run_stage_rollouts(
+                        sb_list,
+                        worlds[:, w_s:w_e],
+                        wv[:, w_s:w_e],
+                        s_cpos,
+                        s_cact,
+                        w_s,
+                        w_e,
+                        w_seed,
+                        q_acc,
+                    )
+                if w_e == k_tot:
+                    break
+                if self.cfg.adaptive_k:
+                    for g in active_g:
+                        wc = weights[g, :w_e]
+                        if float(np.sum(wc)) > 0.0:
+                            kl = asympcs_prune_survivors(
+                                h_lps[g][surv[g]],
+                                q_acc[g][surv[g], :w_e],
+                                wc,
+                                self.cfg.tau,
+                                self.cfg.adaptive_alpha,
+                                m_init=int(h_cands[g].size),
+                            )
+                            surv[g] = surv[g][kl]
+                else:
+                    r0_of_3 = len(stages) == 3 and r_i == 0
+                    for g in range(n_hard):
+                        m0 = int(h_cands[g].size)
+                        keep = math.ceil(m0 / 2) if r0_of_3 else 2
+                        if (
+                            (r0_of_3 and m0 < 5)
+                            or ((not r0_of_3) and m0 < 4)
+                            or surv[g].size <= keep
+                        ):
+                            continue
+                        s, wc = surv[g], weights[g, :w_e]
+                        if float(np.sum(wc)) <= 0.0:
+                            wc = np.ones(w_e, dtype=np.float64)
+                        ds = select_v8_search_action(
+                            h_lps[g][s], q_acc[g][s, :w_e], wc, self.cfg.tau
+                        )
+                        surv[g] = np.sort(s[np.argsort(-ds.scores, kind="stable")[:keep]]).astype(
+                            np.int32
+                        )
 
         for g in range(n_hard):
             si, ku = int(h_slots[g]), k_used[g]
@@ -975,7 +1148,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--opp-fp32", action="store_true")
     ap.add_argument("--wire-version", type=int, default=6, choices=(6, 7))
     ap.add_argument("--games", type=int, default=2048)
-    ap.add_argument("--cohort-batch", type=int, default=512)
+    ap.add_argument("--cohort-batch", type=int, default=None)
     ap.add_argument("--seed", type=int, default=91000)
     ap.add_argument("--k-worlds", type=int, default=64)
     ap.add_argument("--shortlist-m", type=int, default=4)
@@ -1004,7 +1177,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--k-prop", type=int, default=192)
     ap.add_argument("--infonce-temp", type=float, default=1.0)
     ap.add_argument("--oracle-belief", action="store_true")
-    ap.add_argument("--num-threads", type=int, default=16)
+    ap.add_argument("--num-threads", type=int, default=18)
     ap.add_argument("--json-out", default="")
     ap.add_argument("--profile-xprof-dir", default="")
     return ap

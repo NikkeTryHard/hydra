@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Mapping
 from functools import partial
 from typing import Any, Literal, NamedTuple, overload
 
@@ -502,6 +503,30 @@ def _tile37_to_face(tile37: jax.Array) -> jax.Array:
     return face
 
 
+def _select_event_gru_fused_40_op(ops: Mapping[str, Any], *, want_retro: bool) -> Any:
+    """Select a padded-40 fused Event-GRU op matching `want_retro` strictly, or None."""
+    eg_op_40: Any = None
+    if "event_gru_fused_40" in ops:
+        cand_40 = ops["event_gru_fused_40"]
+        if bool(getattr(cand_40, "retro_event_pool", False)) == want_retro:
+            eg_op_40 = cand_40
+        elif want_retro and hasattr(cand_40, "retro"):
+            cand_r = cand_40.retro
+            if bool(getattr(cand_r, "retro_event_pool", False)) == want_retro:
+                eg_op_40 = cand_r
+    if eg_op_40 is None and ops.get("event_gru_fused") is not None:
+        cand_f = ops["event_gru_fused"]
+        eg_op = cand_f.retro if (want_retro and hasattr(cand_f, "retro")) else cand_f
+        if bool(getattr(eg_op, "retro_event_pool", False)) == want_retro:
+            cand_p40 = getattr(eg_op, "padded_40", None)
+            if (
+                cand_p40 is not None
+                and bool(getattr(cand_p40, "retro_event_pool", want_retro)) == want_retro
+            ):
+                eg_op_40 = cand_p40
+    return eg_op_40
+
+
 def event_gru_forward(
     params: ParamsDict,
     events_u32: jax.Array,
@@ -515,14 +540,14 @@ def event_gru_forward(
 ) -> jax.Array:
     """Exact bit-faithful Hydra3 v7.2 Event-GRU front-end -> [B, 39, W] BF16."""
     if custom_gru_fused_fn is not None and (not gru_fp32_matmul):
-        fused_fn = custom_gru_fused_fn
-        if retro_event_pool:
-            if getattr(fused_fn, "retro_event_pool", False):
-                pass
-            elif hasattr(fused_fn, "retro"):
-                fused_fn = fused_fn.retro
-            else:
-                fused_fn = None
+        want_retro = bool(retro_event_pool)
+        fused_fn: Any = None
+        if bool(getattr(custom_gru_fused_fn, "retro_event_pool", False)) == want_retro:
+            fused_fn = custom_gru_fused_fn
+        elif want_retro and hasattr(custom_gru_fused_fn, "retro"):
+            cand_r = custom_gru_fused_fn.retro
+            if bool(getattr(cand_r, "retro_event_pool", False)) == want_retro:
+                fused_fn = cand_r
         if fused_fn is not None:
             return fused_fn(
                 events_u32,
@@ -4050,23 +4075,12 @@ def forward_model(
                 params["event_gru.gru_bh"],
                 params["event_gru.w_out_proj"],
             )
-            eg_op_40: Any = None
-            if not gru_fp32_matmul:
-                if "event_gru_fused_40" in ops:
-                    cand_40 = ops["event_gru_fused_40"]
-                    if not cfg.retro_event_pool or getattr(cand_40, "retro_event_pool", False):
-                        eg_op_40 = cand_40
-                    elif hasattr(cand_40, "retro"):
-                        eg_op_40 = cand_40.retro
-                if eg_op_40 is None and ops.get("event_gru_fused") is not None:
-                    cand_f = ops["event_gru_fused"]
-                    if cfg.retro_event_pool:
-                        if getattr(cand_f, "retro_event_pool", False):
-                            eg_op_40 = getattr(cand_f, "padded_40", None)
-                        elif hasattr(cand_f, "retro"):
-                            eg_op_40 = getattr(cand_f.retro, "padded_40", None)
-                    else:
-                        eg_op_40 = getattr(cand_f, "padded_40", None)
+            want_retro = bool(cfg.retro_event_pool)
+            eg_op_40 = (
+                None
+                if gru_fp32_matmul
+                else _select_event_gru_fused_40_op(ops, want_retro=want_retro)
+            )
             if eg_op_40 is not None:
                 eg_40 = eg_op_40(*eg_args)
             else:
@@ -4079,7 +4093,7 @@ def forward_model(
                     fp32_matmul=gru_fp32_matmul,
                     interpret=bool(ops.get("_interpret", False)),
                     return_padded_40=True,
-                    retro_event_pool=cfg.retro_event_pool,
+                    retro_event_pool=want_retro,
                 )
 
         # 2. Fused Stem + 3-Game Pack -> r0_sb [n_sb, 128, W]

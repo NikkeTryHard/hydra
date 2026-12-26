@@ -61,10 +61,12 @@ from hydra3_v8._runtime import (  # noqa: E402
     apply_root_agari_and_twin_gate_np,
     asympcs_prune_survivors,
     b1_sinkhorn_probs_from_logits,
+    build_ext_eval_config,
     build_rollout_bucket_jits,
     build_v8_summary_dict,
     compute_world_threat_keys_np,
     create_belief_search_pool,
+    detect_s4w_roots_np,
     detect_threat_turns_np,
     ensure_tpu_import_path,
     extract_genbutsu_np,
@@ -263,6 +265,8 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     cfg = V8SearchConfig(**vars(args))
     cfg.validate()
     assert cfg.k_worlds == 64
+    assert cfg.cohort_batch == 1024
+    assert cfg.num_threads == 18
     assert cfg.shortlist_m == 4
     assert math.isclose(cfg.tau, 0.025)
     assert cfg.max_rollout_ply == 256
@@ -531,8 +535,11 @@ def test_engine_portfolio_crn_and_open_leaf_vgrp_fallback() -> None:
 
 
 def test_midpoint_buckets_and_model_grouped_balanced_waves() -> None:
-    """Verify 256-aligned hot-range buckets (up to 6144), model-grouped P=1 CRN waves, and splits."""
+    """Verify 24-aligned tail + 128-aligned hot buckets (up to 6144), model-grouped P=1 waves."""
     assert ROLLOUT_BUCKETS == (
+        24,
+        48,
+        96,
         128,
         256,
         384,
@@ -550,9 +557,16 @@ def test_midpoint_buckets_and_model_grouped_balanced_waves() -> None:
         5632,
         6144,
     )
-    assert all((b % 128) == 0 for b in ROLLOUT_BUCKETS)
+    assert all((b % 24) == 0 for b in ROLLOUT_BUCKETS if b < 128)
+    assert all((b % 128) == 0 for b in ROLLOUT_BUCKETS if b >= 128)
     expected_picks = (
-        (1, 128),
+        (1, 24),
+        (24, 24),
+        (25, 48),
+        (48, 48),
+        (49, 96),
+        (96, 96),
+        (97, 128),
         (128, 128),
         (129, 256),
         (257, 384),
@@ -4854,6 +4868,714 @@ def test_wave22_safebayes_nonfinite_lls_masked_to_neginf_and_excluded_from_resam
     assert math.isclose(float(np.sum(w_p[0])), 1.0, abs_tol=1.0e-12)
 
 
+def test_wave24_rank1_defaults_and_small_games_cohort_cap() -> None:
+    """Verify Rank 1 defaults: cohort_batch=1024 for >=2048g, auto-cap for small games, threads=18."""
+    import importlib.util
+
+    runner_p = Path(_REPO_ROOT) / "v8" / "infra" / "run_v8_tpu_phase1_phase2.py"
+    spec = importlib.util.spec_from_file_location("_v8_runner_w24", runner_p)
+    assert spec is not None and spec.loader is not None
+    runner_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner_mod)
+    assert runner_mod._default_cohort_batch(8192) == 1024
+    assert runner_mod._default_cohort_batch(2048) == 1024
+    assert runner_mod._default_cohort_batch(1024) == 512
+    assert runner_mod._default_cohort_batch(512) == 512
+
+    parser = build_arg_parser()
+    cfg_2k = V8SearchConfig(
+        **vars(parser.parse_args(["--cand-ckpt", "a.st", "--opp-ckpt", "b.st"]))
+    )
+    assert cfg_2k.games == 2048 and cfg_2k.cohort_batch == 1024 and cfg_2k.num_threads == 18
+
+    cfg_64 = V8SearchConfig(
+        **vars(parser.parse_args(["--cand-ckpt", "a.st", "--opp-ckpt", "b.st", "--games", "64"]))
+    )
+    assert cfg_64.cohort_batch == 32 and cfg_64.num_threads == 18
+
+    cfg_512 = V8SearchConfig(
+        **vars(parser.parse_args(["--cand-ckpt", "a.st", "--opp-ckpt", "b.st", "--games", "512"]))
+    )
+    assert cfg_512.cohort_batch == 256
+
+    cfg_override = V8SearchConfig(
+        **vars(
+            parser.parse_args(
+                [
+                    "--cand-ckpt",
+                    "a.st",
+                    "--opp-ckpt",
+                    "b.st",
+                    "--games",
+                    "64",
+                    "--cohort-batch",
+                    "64",
+                    "--num-threads",
+                    "12",
+                ]
+            )
+        )
+    )
+    assert cfg_override.cohort_batch == 64 and cfg_override.num_threads == 12
+
+
+def test_wave24_rank2_s4w_segregation_and_cross_stage_overlap_parity() -> None:
+    """Verify S4W wave segregation + cross-stage overlap is bit-exact and overlaps E1-S3 S1 || S4W S0."""
+    bf1 = _f32_to_bf16_u16(1.0)
+    buckets = (24, 48, 96, 128, 256, 384, 512)
+    pub_splits = {b: (b, 2 * b) for b in buckets}
+
+    # 1) Direct plan_model_grouped_crn_waves segregation invariants.
+    n_roots = 12
+    is_s4w = np.array([i in (2, 7, 10) for i in range(n_roots)], dtype=bool)
+    cpos = [np.arange(4, dtype=np.int32) for _ in range(n_roots)]
+    cact = [np.arange(4, dtype=np.int32) + 10 for _ in range(n_roots)]
+    w_seg = plan_model_grouped_crn_waves(
+        cpos, cact, 0, 32, num_models=3, wave_cap=512, buckets=buckets, is_s4w_hard=is_s4w
+    )
+    assert w_seg and any(not w.is_s4w for w in w_seg) and any(w.is_s4w for w in w_seg)
+    seen_s4 = False
+    for w in w_seg:
+        if w.is_s4w:
+            seen_s4 = True
+            assert all(bool(is_s4w[int(r)]) for r in w.root_ids.tolist())
+        else:
+            assert not seen_s4, "e1_s3 waves must precede s4_west waves"
+            assert all(not bool(is_s4w[int(r)]) for r in w.root_ids.tolist())
+
+    # 2) End-to-end 4-slot engine parity + overlap proof across mixed, 0% S4W, 100% S4W,
+    #    2-stage M=4, 3-stage M=5, ply-0 latch, seq_halving=False, and adaptive_k=True.
+    class _MockExtPool:
+        def get_hero_state_bytes_and_actions(
+            self, cohort: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            del cohort
+            n = int(slots.size)
+            aids = np.tile(np.arange(32, dtype=np.int32)[None, :], (n, 1))
+            return [f"S4W{i:04d}".encode() for i in range(n)], aids
+
+    class _MockMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, sp: Any, sb_list: list[bytes], *args: Any, K: int, **kw: Any
+        ) -> dict[str, Any]:
+            del sp, args, kw
+            g = len(sb_list)
+            worlds = np.zeros((g, K, 4, 37), dtype=np.uint8)
+            for r in range(g):
+                for k in range(K):
+                    worlds[r, k, 0, 0] = (r * 29 + k * 11 + 3) % 251
+            return {
+                "worlds_4x37": worlds,
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+    class _S4WPool:
+        def __init__(self, s4w_flags: np.ndarray, *, ply0_e1: bool = False) -> None:
+            self.num_slots = 4
+            self.slots: list[dict[str, Any]] = [{} for _ in range(4)]
+            self.s4w_flags = np.asarray(s4w_flags, dtype=bool)
+            self.ply0_e1 = bool(ply0_e1)
+            self.events: list[tuple[str, bool, int]] = []  # (ev, is_s4w_wave, min_world_col)
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            sb_w: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            *,
+            world_valid: Any = None,
+            pair_max_ply: Any = None,
+            src_kw: np.ndarray,
+            copy_idx: np.ndarray,
+            wave_seed: int = 1,
+            payoff: Any = None,
+            active_bucket: int = 0,
+            auto_step_forced: bool = False,
+        ) -> int:
+            del sb_w, world_valid, pair_max_ply, wave_seed, payoff, auto_step_forced
+            k_w = int(w_arr.shape[1])
+            n_pairs = int(pair_cand_act_id.size)
+            n_lanes = n_pairs * k_w
+            lane_sig = np.empty((n_lanes,), dtype=np.int32)
+            lane_kw = np.empty((n_lanes,), dtype=np.int32)
+            lane_root = np.empty((n_lanes,), dtype=np.int32)
+            lane_cand = np.empty((n_lanes,), dtype=np.int32)
+            for p_i in range(n_pairs):
+                rl = int(pair_root_local[p_i])
+                sl = slice(p_i * k_w, (p_i + 1) * k_w)
+                lane_sig[sl] = w_arr[rl, :, 0, 0].astype(np.int32)
+                lane_kw[sl] = src_kw[rl]
+                lane_root[sl] = copy_idx[rl]
+                lane_cand[sl] = int(pair_cand_act_id[p_i])
+            lane_is_s4w = self.s4w_flags[lane_root]
+            # E1-S3 roots finish in 2 plies (or 0 in ply0 test); S4W roots drain 10 plies.
+            latch_at = np.where(lane_is_s4w, 10, 0 if self.ply0_e1 else 2).astype(np.int32)
+            win_cand = (lane_root % 3) + 1  # varies per root across cands 1, 2, 3
+            base_u = (
+                np.where(lane_cand == win_cand, 0.45, 0.05 * lane_cand.astype(np.float64))
+                + 0.002 * lane_sig.astype(np.float64)
+                + 0.0007 * lane_kw.astype(np.float64)
+            )
+            active = (latch_at > 0).astype(np.uint8)
+            latched = (latch_at == 0).astype(np.uint8)
+            leaf_util = np.where(latched > 0, base_u, 0.0).astype(np.float32)
+            wave_is_s4w = bool(np.all(lane_is_s4w))
+            min_kw = int(np.min(lane_kw))
+            self.events.append(("load", wave_is_s4w, min_kw))
+            self.slots[sid] = {
+                "active": active,
+                "latched": latched,
+                "leaf_util": leaf_util,
+                "base_u": base_u,
+                "acc": np.zeros((n_lanes,), dtype=np.float64),
+                "lane_kw": lane_kw,
+                "lane_root": lane_root,
+                "lane_cand": lane_cand,
+                "latch_at": latch_at,
+                "init_bucket": int(active_bucket),
+                "wave_is_s4w": wave_is_s4w,
+                "min_kw": min_kw,
+                "ply": 0,
+            }
+            n_act = int(np.sum(active > 0))
+            if n_act == 0:
+                self.events.append(("done", wave_is_s4w, min_kw))
+            return n_act
+
+        def _enc(self, st: dict[str, Any], ids: np.ndarray, bucket: int) -> np.ndarray:
+            buf = np.zeros((2 * bucket,), dtype=np.uint32)
+            tok = (
+                st["lane_kw"][ids] * 17
+                + st["lane_root"][ids] * 7
+                + st["lane_cand"][ids] * 3
+                + st["ply"]
+            ).astype(np.uint32)
+            buf[bucket : bucket + int(ids.size)] = tok
+            return buf
+
+        def pack_slot_flat_pub_u32(self, sid: int, bucket: int) -> np.ndarray:
+            st = self.slots[sid]
+            return self._enc(st, np.arange(st["active"].size, dtype=np.int32), bucket)
+
+        def pack_slot_flat_pub_indexed_u32(
+            self, sid: int, lane_ids: np.ndarray, bucket: int
+        ) -> np.ndarray:
+            return self._enc(self.slots[sid], lane_ids, bucket)
+
+        def step_wave_and_pack_pub(
+            self,
+            sid: int,
+            acts: np.ndarray,
+            *,
+            actions_are_cand_idx: bool = True,
+            buckets: tuple[int, ...] = (),
+            payoff: Any = None,
+            auto_step_forced: bool = False,
+        ) -> tuple[int, int, np.ndarray | None, np.ndarray | None]:
+            del actions_are_cand_idx, payoff, auto_step_forced
+            st = self.slots[sid]
+            act_m = st["active"] > 0
+            st["ply"] += 1
+            ply = int(st["ply"])
+            st["acc"] = np.where(act_m, st["acc"] + 0.005 * acts.astype(np.float64), st["acc"])
+            now_l = act_m & (st["latch_at"] <= ply)
+            st["active"][now_l] = 0
+            st["latched"][now_l] = 1
+            st["leaf_util"][now_l] = (st["base_u"][now_l] + st["acc"][now_l]).astype(np.float32)
+            n_act = int(np.sum(st["active"] > 0))
+            if n_act == 0:
+                self.events.append(("done", bool(st["wave_is_s4w"]), int(st["min_kw"])))
+                return (0, 0, None, None)
+            b_s = pick_bucket(n_act, tuple(buckets))
+            if b_s == st["init_bucket"]:
+                return (n_act, b_s, None, self.pack_slot_flat_pub_u32(sid, b_s))
+            act_ids = np.flatnonzero(st["active"] > 0).astype(np.int32)
+            return (n_act, b_s, act_ids, self._enc(st, act_ids, b_s))
+
+        def eval_open_leaves_vgrp(self, sid: int, payoff: Any = None) -> int:
+            del payoff
+            st = self.slots[sid]
+            op = st["active"] > 0
+            st["leaf_util"][op] = (st["base_u"][op] + st["acc"][op]).astype(np.float32)
+            return int(np.sum(op))
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    def _make_jit(m_id: int) -> dict[int, Any]:
+        def _fn(inf_p: Any, bf16_1d: np.ndarray, tail_u32: np.ndarray) -> np.ndarray:
+            del inf_p, bf16_1d
+            return ((tail_u32.astype(np.int32) + m_id * 5) % 9).astype(np.int32)
+
+        return dict.fromkeys(buckets, _fn)
+
+    def _run_case(
+        s4w_flags: np.ndarray,
+        *,
+        shortlist_m: int = 4,
+        seq_halving: bool = True,
+        adaptive_k: bool = False,
+        disable_seg: bool = False,
+        ply0_e1: bool = False,
+    ) -> tuple[np.ndarray, dict[str, Any], _S4WPool]:
+        n_r = int(s4w_flags.size)
+        tok = np.zeros((n_r, 39, 128), dtype=np.uint16)
+        if not disable_seg:
+            for i in np.flatnonzero(s4w_flags).tolist():
+                tok[i, TOK_MATCH_ROW, TOK_MATCH_COL_IS_SOUTH4_PLUS] = bf1
+        assert detect_s4w_roots_np(tok).tolist() == (
+            [False] * n_r if disable_seg else s4w_flags.tolist()
+        )
+        logits = np.full((n_r, 32), -9.0, dtype=np.float32)
+        logits[:, :shortlist_m] = np.linspace(1.2, 0.8, shortlist_m, dtype=np.float32)
+        prep = {
+            "n_hero": n_r,
+            "hero_tok_pad128_u16": tok,
+            "hero_events_u32": np.zeros((n_r, 72), dtype=np.uint32),
+            "hero_event_lens": np.zeros((n_r,), dtype=np.int32),
+            "hero_desc_bk": np.zeros((n_r, 32, 16), dtype=np.int8),
+            "hero_legal_counts": np.full((n_r,), shortlist_m, dtype=np.int32),
+        }
+        pool = _S4WPool(s4w_flags, ply0_e1=ply0_e1)
+        cfg = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            rollout_ckpts="m0.st,m1.st,m2.st",
+            k_worlds=32,
+            shortlist_m=shortlist_m,
+            tau=0.025,
+            margin_thr=2.0,
+            max_rollout_ply=16,
+            seq_halving=seq_halving,
+            adaptive_k=adaptive_k,
+            adaptive_k_min=16,
+        )
+        eng = V8SearchEngine(
+            cfg=cfg,
+            mext=_MockMext(),
+            eval_pool=_MockExtPool(),
+            sp=pool,
+            root_actor_fn=lambda *a: {
+                "action_logits": logits,
+                "b1_probs": np.full((n_r, 4, 37), 0.25, dtype=np.float32),
+                "b2_wait_probs": np.full((n_r, 3, 34), 0.1, dtype=np.float32),
+            },
+            portfolio_infer_params=("p0", "p1", "p2"),
+            portfolio_rollout_jits=(_make_jit(0), _make_jit(1), _make_jit(2)),
+            pub_splits=pub_splits,
+            rollout_buckets=buckets,
+            wave_cap=512,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=-math.log(4.0),
+            is_cpu=True,
+        )
+        chosen = eng.select_cohort_actions(0, prep)
+        return chosen, eng.telemetry.to_dict(), pool
+
+    # Mixed E1-S3 + S4W with 2-stage SeqHalving (M=4): proves overlap AND bit-exact parity!
+    act_ov, td_ov, pool_ov = _run_case(is_s4w, shortlist_m=4, seq_halving=True, disable_seg=False)
+    act_ref, td_ref, _ = _run_case(is_s4w, shortlist_m=4, seq_halving=True, disable_seg=True)
+    np.testing.assert_array_equal(act_ov, act_ref)
+    for k in ("search_overrides", "latched_lanes", "total_lanes", "open_leaf_vgrp_evals"):
+        assert td_ov[k] == td_ref[k], f"Mismatch {k}: {td_ov[k]} vs {td_ref[k]}"
+    for k in ("crn_se", "jensen_gap", "ess_ratio", "latch_frac"):
+        assert math.isclose(td_ov[k], td_ref[k], abs_tol=1.0e-12)
+    # Cross-stage overlap proof: first E1-S3 Stage-1 wave (min_kw >= 16) loads BEFORE last S4W Stage-0 wave completes!
+    e1_s1_loads = [
+        i for i, (ev, s4, kw) in enumerate(pool_ov.events) if ev == "load" and not s4 and kw >= 16
+    ]
+    s4_s0_dones = [
+        i for i, (ev, s4, kw) in enumerate(pool_ov.events) if ev == "done" and s4 and kw < 16
+    ]
+    assert e1_s1_loads and s4_s0_dones
+    assert min(e1_s1_loads) < max(s4_s0_dones), (
+        f"Expected E1-S3 S1 || S4W S0 overlap: {pool_ov.events}"
+    )
+
+    # 3-stage SeqHalving (M=5), ply-0 immediate latch, 0% S4W, 100% S4W, flat, and adaptive_k!
+    for flags_c, m_c, sh_c, ak_c, p0_c in (
+        (is_s4w, 5, True, False, False),
+        (is_s4w, 4, True, False, True),
+        (np.zeros((n_roots,), dtype=bool), 4, True, False, False),
+        (np.ones((n_roots,), dtype=bool), 4, True, False, False),
+        (is_s4w, 4, False, False, False),
+        (is_s4w, 4, False, True, False),
+    ):
+        a1, t1, _ = _run_case(
+            flags_c,
+            shortlist_m=m_c,
+            seq_halving=sh_c,
+            adaptive_k=ak_c,
+            disable_seg=False,
+            ply0_e1=p0_c,
+        )
+        a2, t2, _ = _run_case(
+            flags_c,
+            shortlist_m=m_c,
+            seq_halving=sh_c,
+            adaptive_k=ak_c,
+            disable_seg=True,
+            ply0_e1=p0_c,
+        )
+        np.testing.assert_array_equal(a1, a2)
+        assert t1["latched_lanes"] == t2["latched_lanes"] and t1["total_lanes"] == t2["total_lanes"]
+        assert math.isclose(t1["crn_se"], t2["crn_se"], abs_tol=1.0e-12)
+
+
+def test_wave24_rank3_tail_buckets_alignment_and_async_h2d_policy() -> None:
+    """Verify (24, 48, 96) kernel-alignment invariants and live-slot async H2D gating."""
+    import threading
+
+    for b in (24, 48, 96):
+        assert b in ROLLOUT_BUCKETS
+        assert pick_bucket(b, ROLLOUT_BUCKETS) == b
+        n_sb_raw = (b + 2) // 3
+        assert b == n_sb_raw * 3, f"bucket {b} must pack 3-game SBs with zero waste"
+        assert (n_sb_raw % 8) == 0, f"bucket {b} n_sb={n_sb_raw} must unlock Dual-512 (n_sb%8==0)"
+        assert (b % 12) == 0, f"bucket {b} must divide stem_pack_3g bg=12 with zero tail tiles"
+        assert ((b * 32) % 128) == 0, f"bucket {b} EditScorer n_cand={b * 32} must align to 128"
+        assert ((b * 39 * 16) % 2) == 0 and ((b * 32 * 16) % 2) == 0
+
+    # Verify _submit_flat runs tail bucket B=48 inline when _live_slots<=1 and async when >=2.
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def _tail_jit(inf_p: Any, bf16_1d: np.ndarray, tail_u32: np.ndarray) -> np.ndarray:
+        del inf_p, bf16_1d
+        seen_tids.append(threading.get_ident())
+        return np.zeros((int(tail_u32.size),), dtype=np.int32)
+
+    fake_jnp = types.ModuleType("jax.numpy")
+    fake_jnp.bfloat16 = np.uint16  # type: ignore[attr-defined]
+    fake_jax = types.ModuleType("jax")
+    fake_jax.numpy = fake_jnp  # type: ignore[attr-defined]
+    fake_jax.device_put = lambda x, sh: x  # type: ignore[attr-defined]
+
+    cfg = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st")
+    with patch.dict(sys.modules, {"jax": fake_jax, "jax.numpy": fake_jnp}):
+        eng = V8SearchEngine(
+            cfg=cfg,
+            mext=None,
+            eval_pool=None,
+            sp=types.SimpleNamespace(num_slots=4),
+            root_actor_fn=lambda *a: {},
+            portfolio_infer_params=("p0",),
+            portfolio_rollout_jits=({48: _tail_jit},),
+            pub_splits={48: (48, 96)},
+            rollout_buckets=(48,),
+            wave_cap=48,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding="fake_tpu_sharding",
+            b2_logit_bias=-math.log(4.0),
+            is_cpu=False,
+        )
+        try:
+            eng._live_slots = 1
+            r1 = eng._submit_flat(np.zeros((96,), dtype=np.uint32), 48, 0)
+            assert not isinstance(r1, Future)
+            assert seen_tids[-1] == main_tid
+
+            eng._live_slots = 2
+            r2 = eng._submit_flat(np.zeros((96,), dtype=np.uint32), 48, 0)
+            assert isinstance(r2, Future)
+            assert int(r2.result(timeout=5.0).size) == 48
+            assert seen_tids[-1] != main_tid
+        finally:
+            eng.close()
+
+
+def test_wave24_rank4_infonce_buckets_vectorized_threat_resample_and_concurrent_physics() -> None:
+    """Verify INFONCE_G_BUCKETS, vectorized threat keys & resample parity, and SB || physics overlap."""
+    import threading
+
+    from hydra3_v8._runtime import _POP8, _TILE_ADJ_34, _bf16_u16_to_f32
+
+    assert INFONCE_G_BUCKETS == (16, 32, 64, 128, 192, 256)
+
+    # 1) Vectorized compute_world_threat_keys_np vs unvectorized reference formula.
+    rng = np.random.default_rng(202604)
+    g_sz, k_prop = 37, 48
+    w = rng.integers(0, 3, size=(g_sz, k_prop, 4, 37), dtype=np.uint8)
+    tok = np.zeros((g_sz, 39, 128), dtype=np.uint16)
+    tok[:, :34, 0] = rng.choice([0, 0x3F80], size=(g_sz, 34)).astype(np.uint16)
+    tok[:, :34, 7] = rng.choice([0, 0x3E80, 0x3F00], size=(g_sz, 34)).astype(np.uint16)
+    tok[:, 35:38, TOK_SEAT_COL_RIICHI] = rng.choice([0, 0x3F80], size=(g_sz, 3)).astype(np.uint16)
+    phys = rng.integers(0, 1 << 31, size=(g_sz, k_prop, 3, 4), dtype=np.uint32)
+    cand_m = rng.choice([0.0, 1.0], size=(g_sz, 34)).astype(np.float32)
+
+    def _ref_threat(
+        w_in: np.ndarray, tok_in: np.ndarray, p_in: np.ndarray | None, cm_in: np.ndarray | None
+    ) -> np.ndarray:
+        hh = _bf16_u16_to_f32(tok_in[:, 0:34, 0])
+        dm = _bf16_u16_to_f32(tok_in[:, 0:34, 7]) * np.float32(4.0)
+        rii = (_bf16_u16_to_f32(tok_in[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_RIICHI]) > 0.5).astype(
+            np.float32
+        )
+        sw = np.float32(1.0) + np.float32(2.0) * rii
+        opp = w_in[:, :, :3, :]
+        c34 = opp[:, :, :, :34].astype(np.float32)
+        r5 = opp[:, :, :, 34:37].astype(np.float32)
+        c34[:, :, :, 4] += r5[:, :, :, 0]
+        c34[:, :, :, 13] += r5[:, :, :, 1]
+        c34[:, :, :, 22] += r5[:, :, :, 2]
+        od = np.einsum("gkos,gs->gko", c34, dm) + np.sum(r5, axis=-1)
+        oc = np.sum(c34, axis=-1)
+        hm = (hh > 0.5).astype(np.float32) + (0.0 if cm_in is None else np.float32(2.0) * cm_in)
+        ov = np.einsum("gkos,gs->gko", c34, hm @ _TILE_ADJ_34)
+        base = np.einsum("gko,go->gk", 1.5 * od + 0.25 * ov + 0.05 * oc, sw)
+        if p_in is None:
+            return base.astype(np.float32)
+        w1, w2 = p_in[:, :, :, 1], p_in[:, :, :, 2]
+        b32 = (np.uint32(1) << np.arange(32, dtype=np.uint32))[None, :]
+        b2 = np.array([1, 2], dtype=np.uint32)[None, :]
+        hb = (hh > 0.5).astype(np.uint32)
+        hlo = np.bitwise_or.reduce(hb[:, :32] * b32, axis=-1)
+        hhi = np.bitwise_or.reduce(hb[:, 32:34] * b2, axis=-1)
+        rhi = (w2 >> np.uint32(2)) & np.uint32(3)
+
+        def _pc(u: np.ndarray) -> np.ndarray:
+            return (
+                _POP8[u & np.uint32(0xFF)].astype(np.float32)
+                + _POP8[(u >> np.uint32(8)) & np.uint32(0xFF)]
+                + _POP8[(u >> np.uint32(16)) & np.uint32(0xFF)]
+                + _POP8[(u >> np.uint32(24)) & np.uint32(0xFF)]
+            )
+
+        hhits = _pc(w1 & hlo[:, None, None]) + _POP8[rhi & hhi[:, None, None]]
+        chits = np.zeros_like(hhits)
+        if cm_in is not None:
+            cb = (cm_in > 0.5).astype(np.uint32)
+            clo = np.bitwise_or.reduce(cb[:, :32] * b32, axis=-1)
+            chi = np.bitwise_or.reduce(cb[:, 32:34] * b2, axis=-1)
+            chits = _pc(w1 & clo[:, None, None]) + _POP8[rhi & chi[:, None, None]]
+        tenp = ((w2 >> np.uint32(4)) & np.uint32(1)).astype(np.float32)
+        sh = ((w2 >> np.uint32(8)) & np.uint32(0xFF)).astype(np.float32)
+        dr = ((w2 >> np.uint32(24)) & np.uint32(0xFF)).astype(np.float32)
+        ps = 8.0 * chits + 3.0 * hhits + 2.0 * tenp - 0.5 * sh + 0.35 * dr + 1.5 * chits * dr
+        return (np.einsum("gko,go->gk", ps, sw) + 0.05 * base).astype(np.float32)
+
+    for p_arg, cm_arg in ((None, None), (None, cand_m), (phys, None), (phys, cand_m)):
+        got = compute_world_threat_keys_np(w, tok, phys=p_arg, cand_tile_mask=cm_arg)
+        ref = _ref_threat(w, tok, p_arg, cm_arg)
+        np.testing.assert_allclose(got, ref, rtol=1.0e-5, atol=1.0e-3)
+
+    # 2) Vectorized infonce_systematic_resample_np bit-exact match vs per-root loop reference,
+    #    including arbitrary trailing shape (3, 4), uint32 dtype, NaNs, ties, empty rows, k_out > k_prop.
+    def _ref_resample(
+        w_in: np.ndarray,
+        wv_in: np.ndarray,
+        sc_in: np.ndarray,
+        k_out: int,
+        temp: float,
+        seed: int,
+        sort_keys: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        g_n, kp = int(w_in.shape[0]), int(w_in.shape[1])
+        ko = max(1, int(k_out))
+        wo = np.zeros((g_n, ko, *w_in.shape[2:]), dtype=w_in.dtype)
+        wvo = np.zeros((g_n, ko), dtype=np.uint8)
+        sc = np.asarray(sc_in, dtype=np.float64)
+        valid = (wv_in > 0) & np.isfinite(sc)
+        nv = np.sum(valid, axis=-1)
+        scaled = np.where(valid, sc / max(float(temp), 1.0e-6), -1.0e30)
+        mx = np.max(scaled, axis=-1, keepdims=True)
+        ex = np.where(valid, np.exp(np.maximum(scaled - mx, -80.0)), 0.0)
+        se = np.sum(ex, axis=-1, keepdims=True)
+        pv = np.where(valid & (se > 1.0e-30), ex / np.maximum(se, 1.0e-30), 0.0)
+        ess = np.where(
+            nv > 0, (1.0 / np.maximum(np.sum(pv * pv, axis=-1), 1.0e-30)) / np.maximum(nv, 1), 0.0
+        ).astype(np.float32)
+        with np.errstate(over="ignore"):
+            gi = np.arange(1, g_n + 1, dtype=np.uint64)
+            z = np.uint64(int(seed) & ((1 << 64) - 1)) + gi * np.uint64(0x9E3779B97F4A7C15)
+            z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+            z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+            z = z ^ (z >> np.uint64(31))
+            uf = (z >> np.uint64(11)).astype(np.float64) / float(1 << 53)
+        phi2 = _van_der_corput_phi2_np(ko)
+        ki = (
+            None
+            if sort_keys is None
+            else np.nan_to_num(
+                np.asarray(sort_keys, dtype=np.float64), nan=0.0, posinf=1.0e9, neginf=-1.0e9
+            )
+        )
+        for g in range(g_n):
+            vi = np.flatnonzero(valid[g])
+            if vi.size == 0:
+                wo[g, : min(ko, kp)] = w_in[g, : min(ko, kp)]
+                continue
+            if ki is not None:
+                vi = vi[np.argsort(ki[g, vi], kind="stable")]
+            pg = pv[g, vi]
+            if float(np.sum(pg)) <= 1.0e-30:
+                pg = np.full((vi.size,), 1.0 / float(vi.size), dtype=np.float64)
+            cdf = np.cumsum(pg)
+            cdf[-1] = 1.0
+            ug = np.mod(uf[g] + phi2, 1.0)
+            sel = np.clip(np.searchsorted(cdf, ug, side="right"), 0, vi.size - 1)
+            wo[g] = w_in[g, vi[sel]]
+            wvo[g] = 1
+        return wo, wvo, ess
+
+    wv = np.ones((g_sz, k_prop), dtype=np.uint8)
+    wv[2, ::3] = 0
+    wv[5, :] = 0  # all invalid row
+    sc = rng.normal(0.0, 1.2, size=(g_sz, k_prop)).astype(np.float32)
+    sc[4, 7] = np.nan
+    sc[6, :] = -1.0e30  # forces uniform fallback check
+    sk = rng.choice([0.0, 1.0, 2.0, np.nan, np.inf, -np.inf], size=(g_sz, k_prop))
+
+    for payload, k_out_t, sk_arg in (
+        (w, 16, None),
+        (w, 16, sk),
+        (phys, 20, sk),  # uint32 + trailing (3, 4)
+        (phys[:, :6, 0, 0], 12, sk[:, :6]),  # 2D uint32 + k_out > k_prop
+    ):
+        kp_t = int(payload.shape[1])
+        got_w, got_wv, got_e = infonce_systematic_resample_np(
+            payload, wv[:, :kp_t], sc[:, :kp_t], k_out_t, 0.85, 91000, sort_keys=sk_arg
+        )
+        ref_w, ref_wv, ref_e = _ref_resample(
+            payload, wv[:, :kp_t], sc[:, :kp_t], k_out_t, 0.85, 91000, sort_keys=sk_arg
+        )
+        assert got_w.dtype == payload.dtype and got_w.shape == ref_w.shape
+        np.testing.assert_array_equal(got_w, ref_w)
+        np.testing.assert_array_equal(got_wv, ref_wv)
+        np.testing.assert_allclose(got_e, ref_e, atol=1.0e-7)
+
+    # 3) Concurrent CPU physics || TPU SafeBayes overlap: zero WorkPool reentrancy + true overlap!
+    sb_encode_done = threading.Event()
+    phys_started = threading.Event()
+    sb_infer_started = threading.Event()
+    reentrancy_ok = [True]
+
+    class _OverlapMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, sp: Any, sb_list: list[bytes], *a: Any, K: int, **kw: Any
+        ) -> dict[str, Any]:
+            del sp, a, kw
+            g = len(sb_list)
+            return {
+                "worlds_4x37": np.ones((g, K, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+        def encode_safebayes_riichi_batch(
+            self, sp: Any, sb_list: list[bytes], *a: Any
+        ) -> dict[str, Any]:
+            del sp, a
+            g = len(sb_list)
+            sb_encode_done.set()
+            return {
+                "n_items": 2,
+                "has_riichi_mask": np.ones((g,), dtype=np.uint8),
+                "post_tR_furiten_pen": np.zeros((g, 8), dtype=np.float32),
+                "item_g": np.array([0, 0], dtype=np.int32),
+                "item_k": np.array([0, 1], dtype=np.int32),
+                "target_c_idx": np.array([0, 1], dtype=np.int32),
+                "legal_counts": np.array([4, 4], dtype=np.int32),
+                "tok_pad128_u16": np.zeros((2, 39, 128), dtype=np.uint16),
+                "events_u32": np.zeros((2, 72), dtype=np.uint32),
+                "event_lens": np.zeros((2,), dtype=np.int32),
+                "desc_bk": np.zeros((2, 32, 16), dtype=np.int8),
+            }
+
+        def compute_world_physics_batch(
+            self,
+            sp: Any,
+            sb_list: list[bytes],
+            w_arr: np.ndarray,
+            wv_arr: np.ndarray,
+            use_red: bool,
+        ) -> np.ndarray:
+            del sp, sb_list, wv_arr, use_red
+            if not sb_encode_done.is_set():
+                reentrancy_ok[0] = False
+            phys_started.set()
+            sb_infer_started.wait(timeout=2.0)
+            return np.full((w_arr.shape[0], w_arr.shape[1], 3, 4), 7, dtype=np.uint32)
+
+    def _sb_actor(tok_c: np.ndarray, *a: Any) -> dict[str, Any]:
+        del a
+        sb_infer_started.set()
+        assert phys_started.wait(timeout=2.0), (
+            "CPU physics did not overlap with SafeBayes TPU forward!"
+        )
+        return {"action_logits": np.zeros((tok_c.shape[0], 32), dtype=np.float32)}
+
+    ic_seen_phys: list[np.ndarray] = []
+
+    def _ic_score(params: Any, enc: Any, w_p: np.ndarray, p_p: np.ndarray) -> np.ndarray:
+        del params, enc
+        ic_seen_phys.append(np.asarray(p_p, dtype=np.uint32))
+        return np.zeros((w_p.shape[0], w_p.shape[1]), dtype=np.float32)
+
+    fake_jnp = types.ModuleType("jax.numpy")
+    fake_jnp.concatenate = lambda arrs, axis=0: np.concatenate(arrs, axis=axis)  # type: ignore[attr-defined]
+    fake_jnp.repeat = lambda a, n, axis=0: np.repeat(a, n, axis=axis)  # type: ignore[attr-defined]
+    fake_jax = types.ModuleType("jax")
+    fake_jax.numpy = fake_jnp  # type: ignore[attr-defined]
+    fake_jax.device_put = lambda x, sh: x  # type: ignore[attr-defined]
+    fake_jax.device_get = lambda x: x  # type: ignore[attr-defined]
+
+    cfg_ov = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=4,
+        k_prop=8,
+        safebayes_eta=0.5,
+        infonce_ckpt="ic.st",
+    )
+    tel_ov = V8SearchTelemetry()
+    with (
+        patch.dict(sys.modules, {"jax": fake_jax, "jax.numpy": fake_jnp}),
+        ThreadPoolExecutor(max_workers=1) as p_ex,
+    ):
+        w_out_ov, wv_out_ov, _ = sample_hard_worlds(
+            cfg=cfg_ov,
+            mext=_OverlapMext(),
+            sp=None,
+            telemetry=tel_ov,
+            b2_logit_bias=0.0,
+            infonce_score_fn=_ic_score,
+            infonce_params={"p": 1},
+            infonce_use_physics=True,
+            sharding=None,
+            sb_list=[b"R" * 16],
+            tok_h=np.zeros((1, 39, 128), dtype=np.uint16),
+            b1_h=None,
+            b2_h=None,
+            enc_h=np.zeros((1, 39, 128), dtype=np.float32),
+            seed_u64=1234,
+            snaps_bytes=np.zeros((1, 4, 8), dtype=np.uint8),
+            snap_mask=np.ones((1,), dtype=np.uint8),
+            root_actor_fn=_sb_actor,
+            hero_buckets=(2,),
+            phys_exec=p_ex,
+        )
+    assert reentrancy_ok[0] is True
+    assert phys_started.is_set() and sb_infer_started.is_set()
+    assert w_out_ov.shape == (1, 4, 4, 37) and bool(np.all(wv_out_ov == 1))
+    assert ic_seen_phys and bool(np.all(ic_seen_phys[0][:1] == 7))
+
+
+def test_wave24_rank5_ext_eval_pool_thread_cap() -> None:
+    """Verify build_ext_eval_config caps ExtEvalPool num_threads at min(4, max(1, cfg.num_threads))."""
+    ensure_tpu_import_path()
+    for req_t, exp_t in ((18, 4), (16, 4), (8, 4), (4, 4), (2, 2), (1, 1)):
+        cfg = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", num_threads=req_t)
+        ext_cfg = build_ext_eval_config(cfg, "5m_clean", None, is_cpu=True)
+        assert ext_cfg.num_threads == exp_t, f"req={req_t} -> got {ext_cfg.num_threads} != {exp_t}"
+
+
 def main() -> int:
     tests = (
         test_god_equation_arithmetic_kl_anchor_crn_and_strategy_fusion,
@@ -4890,6 +5612,11 @@ def main() -> int:
         test_wave18_collapse_red5_dominated_and_oorasu_guard,
         test_wave20_safebayes_ess_floor_and_policy_only_sb_jit,
         test_wave22_safebayes_nonfinite_lls_masked_to_neginf_and_excluded_from_resample,
+        test_wave24_rank1_defaults_and_small_games_cohort_cap,
+        test_wave24_rank2_s4w_segregation_and_cross_stage_overlap_parity,
+        test_wave24_rank3_tail_buckets_alignment_and_async_h2d_policy,
+        test_wave24_rank4_infonce_buckets_vectorized_threat_resample_and_concurrent_physics,
+        test_wave24_rank5_ext_eval_pool_thread_cap,
     )
     for fn in tests:
         fn()

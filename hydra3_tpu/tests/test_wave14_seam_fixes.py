@@ -22,10 +22,28 @@ if str(_TPU_PKG_ROOT) not in sys.path:
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
-from hydra3_tpu.config import V72ModelConfig, V72RlConfig, infer_model_cfg_from_ckpt  # noqa: E402
-from hydra3_tpu.model import forward_model  # noqa: E402
+from hydra3_tpu.config import (  # noqa: E402
+    READOUT_MODE_EDIT,
+    READOUT_MODE_PER_TILE,
+    V72ModelConfig,
+    V72RlConfig,
+    infer_model_cfg_from_ckpt,
+)
+from hydra3_tpu.model import _select_event_gru_fused_40_op, forward_model  # noqa: E402
+from hydra3_tpu.optim import (  # noqa: E402
+    _ADAMW_PACK_MAX_ELEMS,
+    _apply_nap_w_out_cap,
+    _cautious_adamw_tensor,
+    init_opt_state,
+    optimizer_step,
+    recover_gpa_primal_x,
+)
 from hydra3_tpu.rl_loss import actor_minibatch_loss, compute_vr2_trace_and_gram  # noqa: E402
-from hydra3_tpu.safetensors_io import init_model_params, save_safetensors_numpy  # noqa: E402
+from hydra3_tpu.safetensors_io import (  # noqa: E402
+    init_model_params,
+    params_to_numpy_f32,
+    save_safetensors_numpy,
+)
 from hydra3_tpu.search_opd_tpu import (  # noqa: E402
     DESC_COL_DRAWN_DISCARD,
     DESC_COL_KIND,
@@ -721,6 +739,499 @@ def test_standalone_init_eval_ema_preserves_warmed_steps() -> None:
     assert tr._eval_ema_steps == 42
 
 
+def test_league_anchor_cfg_compat_fail_closed() -> None:
+    """_validate_league_anchor_cfg_compat rejects cross-arch/readout/retro/s3 anchors and passes exact matches."""
+    edit_cfg = V72ModelConfig.from_preset("4m", readout_mode=READOUT_MODE_EDIT)
+    edit_retro_cfg = V72ModelConfig.from_preset(
+        "4m", readout_mode=READOUT_MODE_EDIT, retro_event_pool=True
+    )
+    edit_s3_cfg = V72ModelConfig.from_preset(
+        "4m", readout_mode=READOUT_MODE_EDIT, enable_s3_equiv=True
+    )
+    pt20_cfg = V72ModelConfig.from_preset(
+        "4m", readout_mode=READOUT_MODE_PER_TILE, readout_tile_slots=20
+    )
+    pt16_cfg = V72ModelConfig.from_preset(
+        "4m", readout_mode=READOUT_MODE_PER_TILE, readout_tile_slots=16
+    )
+    pt20_retro_s3_cfg = V72ModelConfig.from_preset(
+        "4m",
+        readout_mode=READOUT_MODE_PER_TILE,
+        readout_tile_slots=20,
+        retro_event_pool=True,
+        enable_s3_equiv=True,
+    )
+
+    edit_np = params_to_numpy_f32(init_model_params(edit_cfg, seed=101))
+    pt20_np = params_to_numpy_f32(init_model_params(pt20_cfg, seed=102))
+    pt16_np = params_to_numpy_f32(init_model_params(pt16_cfg, seed=103))
+
+    with tempfile.TemporaryDirectory(prefix="w24_league_") as td:
+        td_p = Path(td)
+        p_edit = td_p / "edit.safetensors"
+        p_edit_retro = td_p / "edit_retro.safetensors"
+        p_edit_s3 = td_p / "edit_s3.safetensors"
+        p_pt20 = td_p / "pt20.safetensors"
+        p_pt16 = td_p / "pt16.safetensors"
+        p_pt20_rs3 = td_p / "pt20_rs3.safetensors"
+
+        save_safetensors_numpy(p_edit, edit_np, cfg=edit_cfg)
+        save_safetensors_numpy(p_edit_retro, edit_np, cfg=edit_retro_cfg)
+        save_safetensors_numpy(p_edit_s3, edit_np, cfg=edit_s3_cfg)
+        save_safetensors_numpy(p_pt20, pt20_np, cfg=pt20_cfg)
+        save_safetensors_numpy(p_pt16, pt16_np, cfg=pt16_cfg)
+        save_safetensors_numpy(p_pt20_rs3, pt20_np, cfg=pt20_retro_s3_cfg)
+
+        # Matching anchors must pass cleanly.
+        rl_mod._validate_league_anchor_cfg_compat(str(p_edit), edit_cfg)
+        rl_mod._validate_league_anchor_cfg_compat(str(p_pt20_rs3), pt20_retro_s3_cfg)
+
+        # Mismatch cases must raise ValueError naming anchor path, mismatched field, and --eval-ref-ckpt.
+        mismatch_cases = [
+            (p_pt20, edit_cfg, "readout_mode"),
+            (p_edit, pt20_cfg, "readout_mode"),
+            (p_pt16, pt20_cfg, "readout_tile_slots"),
+            (p_edit_retro, edit_cfg, "retro_event_pool"),
+            (p_edit, edit_retro_cfg, "retro_event_pool"),
+            (p_edit_s3, edit_cfg, "enable_s3_equiv"),
+        ]
+        for anc_p, act_cfg, expected_field in mismatch_cases:
+            raised = False
+            try:
+                rl_mod._validate_league_anchor_cfg_compat(str(anc_p), act_cfg)
+            except ValueError as exc:
+                msg = str(exc)
+                raised = (
+                    (str(anc_p) in msg) and (expected_field in msg) and ("--eval-ref-ckpt" in msg)
+                )
+            assert raised, (
+                f"Expected ValueError mentioning {anc_p}, {expected_field}, and --eval-ref-ckpt"
+            )
+
+
+def test_optim_zero_grad_scorer_wd_protection() -> None:
+    """Zero-grad scorer.* stays bit-exact under Pure-V BC while nonzero-grad scorer.* gets normal WD."""
+    q_cfg = V72ModelConfig(
+        preset="5m_clean",
+        width=64,
+        depth=1,
+        heads=1,
+        ff_dim=128,
+        is_priv_qcritic=True,
+        enable_s3_equiv=False,
+    )
+    params = init_model_params(q_cfg, seed=201)
+    rng = np.random.default_rng(202)
+    for k in list(params):
+        if k.startswith("scorer."):
+            params[k] = jnp.asarray(rng.normal(0.0, 0.25, size=params[k].shape), dtype=jnp.float32)
+
+    assert int(params["scorer.w_tile_prim"].size) >= _ADAMW_PACK_MAX_ELEMS
+    assert int(params["scorer.w_out"].size) < _ADAMW_PACK_MAX_ELEMS
+    assert int(params["scorer.w_q_rank4"].size) < _ADAMW_PACK_MAX_ELEMS
+
+    orig_scorer = {k: np.array(v, copy=True) for k, v in params.items() if k.startswith("scorer.")}
+    l2_anchor = {k: v + jnp.float32(0.5) for k, v in params.items()}
+
+    # 1. Pure-V BC zero-grad protection across both AdamW and Muon (including L2-Init).
+    for opt_mode in ("adamw", "muon"):
+        rl_cfg = V72RlConfig(
+            opt_mode=opt_mode,
+            use_muon=(opt_mode == "muon"),
+            cautious_wd=False,
+            cautious_adam_mask=False,
+            enable_hyperball=False,
+        )
+        opt_st = init_opt_state(params, q_cfg, use_muon=(opt_mode == "muon"), rl_cfg=rl_cfg)
+        grads = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items()}
+        grads["critic.w_in"] = jnp.asarray(
+            rng.normal(0.0, 0.05, size=params["critic.w_in"].shape), dtype=jnp.float32
+        )
+        grads["layers.0.w_o"] = jnp.asarray(
+            rng.normal(0.0, 0.05, size=params["layers.0.w_o"].shape), dtype=jnp.float32
+        )
+        cur_p, cur_st = params, opt_st
+        for _ in range(5):
+            cur_p, cur_st, om = optimizer_step(
+                cur_p,
+                grads,
+                cur_st,
+                q_cfg,
+                lr=jnp.float32(1.0e-2),
+                region_b_wd=0.05,
+                muon_wd=0.05,
+                rl_cfg=rl_cfg,
+                l2_init_params=l2_anchor,
+                l2_init_wd=0.05,
+            )
+            assert not bool(om.nonfinite)
+        for k, expected in orig_scorer.items():
+            assert np.array_equal(np.array(cur_p[k]), expected), (
+                f"Zero-grad {k} decayed under opt_mode={opt_mode}"
+            )
+
+    # 2. Active nonzero-grad scorer.* (both large >=4096 and packed <4096) receives exact normal WD.
+    rl_aw = V72RlConfig(
+        opt_mode="adamw",
+        use_muon=False,
+        cautious_wd=False,
+        cautious_adam_mask=False,
+        enable_hyperball=False,
+        max_grad_norm=0.0,
+    )
+    opt_aw = init_opt_state(params, q_cfg, use_muon=False, rl_cfg=rl_aw)
+    grads_act = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items()}
+    grads_act["scorer.w_tile_prim"] = jnp.asarray(
+        rng.normal(0.0, 0.05, size=params["scorer.w_tile_prim"].shape), dtype=jnp.float32
+    )
+    grads_act["scorer.w_out"] = jnp.asarray(
+        rng.normal(0.0, 0.05, size=params["scorer.w_out"].shape), dtype=jnp.float32
+    )
+    lr = jnp.float32(5.0e-3)
+    wd = 0.05
+    p_wd, _, om_wd = optimizer_step(
+        params, grads_act, opt_aw, q_cfg, lr=lr, region_b_wd=wd, rl_cfg=rl_aw
+    )
+    p_nowd, _, _ = optimizer_step(
+        params, grads_act, opt_aw, q_cfg, lr=lr, region_b_wd=0.0, rl_cfg=rl_aw
+    )
+    assert not bool(om_wd.nonfinite)
+    # Untouched sibling scorer.w_q_rank4 stays bit-exact.
+    assert np.array_equal(np.array(p_wd["scorer.w_q_rank4"]), orig_scorer["scorer.w_q_rank4"])
+    # Active scorer keys match ungated AdamW bit-for-bit and differ from wd=0.0.
+    t_f = jnp.float32(1.0)
+    bc1_inv = 1.0 / (1.0 - (rl_aw.adam_beta1**t_f))
+    bc2_inv = 1.0 / (1.0 - (rl_aw.adam_beta2**t_f))
+    for k in ("scorer.w_tile_prim", "scorer.w_out"):
+        ref_p, _, _ = _cautious_adamw_tensor(
+            params[k],
+            grads_act[k],
+            opt_aw.adam_m[k],
+            opt_aw.adam_v[k],
+            lr=lr,
+            wd=wd,
+            beta1=rl_aw.adam_beta1,
+            beta2=rl_aw.adam_beta2,
+            eps=rl_aw.adam_eps,
+            bc1_inv=bc1_inv,
+            bc2_inv=bc2_inv,
+            gate_wd_on_nonzero_grad=False,
+        )
+        assert np.array_equal(np.array(p_wd[k]), np.array(ref_p)), f"Active {k} WD mismatch"
+        assert not np.array_equal(np.array(p_wd[k]), np.array(p_nowd[k]))
+
+
+def test_nap_w_out_cap_per_tile_readout() -> None:
+    """_apply_nap_w_out_cap, optimizer_step, and recover_gpa_primal_x cap readout.w_tile & w_glob rows."""
+    cap = 0.65
+    pt_cfg = V72ModelConfig(
+        preset="5m_clean",
+        width=64,
+        depth=1,
+        heads=1,
+        ff_dim=128,
+        is_priv_qcritic=False,
+        readout_mode=READOUT_MODE_PER_TILE,
+        readout_tile_slots=20,
+    )
+    params = init_model_params(pt_cfg, seed=301)
+    assert "scorer.w_out" not in params
+    assert "readout.w_tile" in params and "readout.w_glob" in params
+
+    # Build unit-norm rows scaled to exact targets below/above cap.
+    rng = np.random.default_rng(302)
+    raw_tile = rng.normal(0.0, 1.0, size=params["readout.w_tile"].shape).astype(np.float32)
+    raw_tile /= np.linalg.norm(raw_tile, axis=-1, keepdims=True)
+    tile_targets = np.array([0.40 if (i % 2 == 0) else 1.50 for i in range(20)], dtype=np.float32)
+    w_tile_in = jnp.asarray(raw_tile * tile_targets[:, None])
+
+    raw_glob = rng.normal(0.0, 1.0, size=params["readout.w_glob"].shape).astype(np.float32)
+    raw_glob /= np.linalg.norm(raw_glob, axis=-1, keepdims=True)
+    glob_targets = np.array([0.35, 1.40, 0.50, 2.00], dtype=np.float32)
+    w_glob_in = jnp.asarray(raw_glob * glob_targets[:, None])
+
+    # Direct helper check.
+    capped_tile = np.asarray(_apply_nap_w_out_cap(w_tile_in, cap))
+    capped_glob = np.asarray(_apply_nap_w_out_cap(w_glob_in, cap))
+    np.testing.assert_allclose(
+        np.linalg.norm(capped_tile, axis=-1), np.minimum(tile_targets, cap), atol=1.0e-5
+    )
+    np.testing.assert_allclose(
+        np.linalg.norm(capped_glob, axis=-1), np.minimum(glob_targets, cap), atol=1.0e-5
+    )
+
+    # End-to-end optimizer_step with Smooth GPA enabled + recover_gpa_primal_x.
+    p_in = {**params, "readout.w_tile": w_tile_in, "readout.w_glob": w_glob_in}
+    g_zero = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in p_in.items()}
+    rl_gpa = V72RlConfig(
+        opt_mode="adamw",
+        use_muon=False,
+        region_b_wd=0.0,
+        nap_w_out_cap=cap,
+        actor_gpa_mu_x=0.5,
+        actor_gpa_mu_y=0.5,
+    )
+    opt_st = init_opt_state(p_in, pt_cfg, use_muon=False, rl_cfg=rl_gpa)
+    p_out, opt_out, om = optimizer_step(
+        p_in,
+        g_zero,
+        opt_st,
+        pt_cfg,
+        lr=jnp.float32(1.0e-3),
+        region_b_wd=0.0,
+        rl_cfg=rl_gpa,
+    )
+    assert not bool(om.nonfinite)
+    assert opt_out.gpa_z is not None
+    for arr_tile, arr_glob in (
+        (p_out["readout.w_tile"], p_out["readout.w_glob"]),
+        (opt_out.gpa_z["readout.w_tile"], opt_out.gpa_z["readout.w_glob"]),
+    ):
+        np.testing.assert_allclose(
+            np.linalg.norm(np.asarray(arr_tile), axis=-1),
+            np.minimum(tile_targets, cap),
+            atol=1.0e-5,
+        )
+        np.testing.assert_allclose(
+            np.linalg.norm(np.asarray(arr_glob), axis=-1),
+            np.minimum(glob_targets, cap),
+            atol=1.0e-5,
+        )
+
+    # recover_gpa_primal_x extrapolates x = 2*y - z beyond cap; re-projection must enforce cap.
+    y_ext = {
+        **params,
+        "readout.w_tile": jnp.asarray(raw_tile * np.float32(0.60)),
+        "readout.w_glob": jnp.asarray(raw_glob * np.float32(0.60)),
+    }
+    z_zero = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in y_ext.items()}
+    x_rec = recover_gpa_primal_x(y_ext, z_zero, mu_y=0.5, cfg=pt_cfg, rl_cfg=rl_gpa)
+    np.testing.assert_allclose(
+        np.linalg.norm(np.asarray(x_rec["readout.w_tile"]), axis=-1), cap, atol=1.0e-5
+    )
+    np.testing.assert_allclose(
+        np.linalg.norm(np.asarray(x_rec["readout.w_glob"]), axis=-1), cap, atol=1.0e-5
+    )
+
+
+def test_resolve_rl_model_configs_auto_syncs_init_actor_meta() -> None:
+    """resolve_rl_model_configs auto-syncs s3/dgb/boardmix/cand_direct/wire_version from --init-actor."""
+    rich_cfg = V72ModelConfig.from_preset(
+        "4m",
+        wire_version=7,
+        enable_s3_equiv=True,
+        directed_graph_bias=True,
+        enable_boardmix=True,
+        enable_cand_direct=True,
+    )
+    rich_np = params_to_numpy_f32(init_model_params(rich_cfg, seed=401))
+    rich_meta = {
+        "arch": "4m",
+        "wire_version": "7",
+        "enable_s3_equiv": "true",
+        "directed_graph_bias": "true",
+        "enable_boardmix": "true",
+        "enable_cand_direct": "true",
+    }
+    base_argv = ["--tables-dir", "mahcu/assets", "--out-dir", "/tmp/w24_sync", "--preset", "4m"]
+
+    with tempfile.TemporaryDirectory(prefix="w24_init_actor_") as td:
+        td_p = Path(td)
+        ckpt_rich = td_p / "actor_rich.safetensors"
+        save_safetensors_numpy(ckpt_rich, rich_np, metadata=rich_meta)
+
+        args_auto = rl_mod.parse_args(base_argv)
+        a_cfg, q_cfg = rl_mod.resolve_rl_model_configs(args_auto, init_actor_path=str(ckpt_rich))
+        assert a_cfg.wire_version == 7
+        assert a_cfg.enable_s3_equiv is True
+        assert a_cfg.directed_graph_bias is True
+        assert a_cfg.enable_boardmix is True
+        assert a_cfg.enable_cand_direct is True
+        assert q_cfg.wire_version == 7
+        assert q_cfg.enable_s3_equiv is True
+        assert q_cfg.directed_graph_bias is True
+        assert q_cfg.enable_boardmix is True
+        assert q_cfg.enable_cand_direct is False
+
+        # Legacy `s3_equiv` metadata alias must also auto-sync cleanly.
+        ckpt_alias = td_p / "actor_s3_alias.safetensors"
+        save_safetensors_numpy(
+            ckpt_alias,
+            {"w": np.zeros((2,), dtype=np.float32)},
+            metadata={"s3_equiv": "1"},
+        )
+        args_alias = rl_mod.parse_args(base_argv)
+        a_alias, q_alias = rl_mod.resolve_rl_model_configs(
+            args_alias, init_actor_path=str(ckpt_alias)
+        )
+        assert a_alias.enable_s3_equiv is True
+        assert q_alias.enable_s3_equiv is True
+
+        # Explicit CLI overrides must still take precedence over checkpoint metadata.
+        args_override = rl_mod.parse_args(
+            [*base_argv, "--no-s3-equiv", "--no-directed-graph-bias", "--wire-version", "6"]
+        )
+        a_ovr, q_ovr = rl_mod.resolve_rl_model_configs(
+            args_override, init_actor_path=str(ckpt_rich)
+        )
+        assert a_ovr.enable_s3_equiv is False
+        assert a_ovr.directed_graph_bias is False
+        assert a_ovr.wire_version == 6
+        assert a_ovr.enable_cand_direct is False
+        assert q_ovr.enable_s3_equiv is False
+        assert q_ovr.wire_version == 6
+
+
+def test_model_strict_retro_event_pool_dispatch() -> None:
+    """model.py refuses retro_event_pool=True kernel ops for retro_event_pool=False models."""
+    b_sz, width = 2, 64
+    calls: dict[str, int] = {"retro": 0, "non_retro": 0}
+    retro_op = _DummyEgOp(
+        jnp.full((b_sz, 39, width), 7.0, dtype=jnp.bfloat16),
+        jnp.full((b_sz, 40, width), 7.0, dtype=jnp.bfloat16),
+        calls,
+        "retro",
+        retro_event_pool=True,
+    )
+    non_retro_only = _DummyEgOp(
+        jnp.zeros((b_sz, 39, width), dtype=jnp.bfloat16),
+        jnp.zeros((b_sz, 40, width), dtype=jnp.bfloat16),
+        calls,
+        "non_retro",
+        retro_event_pool=False,
+    )
+    non_retro_with_retro = _DummyEgOp(
+        jnp.zeros((b_sz, 39, width), dtype=jnp.bfloat16),
+        jnp.zeros((b_sz, 40, width), dtype=jnp.bfloat16),
+        calls,
+        "non_retro",
+        retro_event_pool=False,
+        retro=retro_op,
+    )
+
+    # 1. Strict selector checks across event_gru_fused_40 and event_gru_fused.
+    assert _select_event_gru_fused_40_op({"event_gru_fused_40": retro_op}, want_retro=False) is None
+    assert _select_event_gru_fused_40_op({"event_gru_fused": retro_op}, want_retro=False) is None
+    assert (
+        _select_event_gru_fused_40_op({"event_gru_fused_40": non_retro_only}, want_retro=True)
+        is None
+    )
+    assert (
+        _select_event_gru_fused_40_op({"event_gru_fused_40": non_retro_with_retro}, want_retro=True)
+        is retro_op
+    )
+    sel_fb = _select_event_gru_fused_40_op(
+        {"event_gru_fused_40": retro_op, "event_gru_fused": non_retro_only},
+        want_retro=False,
+    )
+    assert sel_fb == non_retro_only.padded_40
+
+    # 2. End-to-end forward_model (non-tiled path) refuses retro_op when cfg.retro_event_pool=False.
+    a_cfg, _ = _tiny_cfgs(retro=False)
+    params = init_model_params(a_cfg, seed=501)
+    tok = jnp.zeros((b_sz, 39, 128), dtype=jnp.bfloat16)
+    ev = jnp.ones((b_sz, 72), dtype=jnp.uint32)
+    el = jnp.full((b_sz,), 4, dtype=jnp.int32)
+    desc = jnp.zeros((b_sz, 32, 16), dtype=jnp.int8)
+    lc = jnp.full((b_sz,), 2, dtype=jnp.int32)
+
+    out_ref = forward_model(
+        params,
+        a_cfg,
+        tok,
+        events_u32=ev,
+        event_lens=el,
+        desc_bk=desc,
+        legal_counts=lc,
+        return_dense_bk=True,
+    )
+    out_guarded = forward_model(
+        params,
+        a_cfg,
+        tok,
+        events_u32=ev,
+        event_lens=el,
+        desc_bk=desc,
+        legal_counts=lc,
+        return_dense_bk=True,
+        kernel_ops={"event_gru_fused": retro_op},
+    )
+    assert calls["retro"] == 0, "retro_event_pool=True op must NOT run for retro_event_pool=False!"
+    assert out_ref.action_logits is not None and out_guarded.action_logits is not None
+    assert np.array_equal(np.asarray(out_ref.action_logits), np.asarray(out_guarded.action_logits))
+
+    # 3. End-to-end forward_model (can_tiled_sb=True path) skips retro event_gru_fused_40
+    #    and falls through cleanly to non-retro event_gru_fused.padded_40.
+    tiled_cfg = V72ModelConfig(
+        preset="4m",
+        width=128,
+        depth=4,
+        heads=2,
+        ff_dim=256,
+        is_priv_qcritic=False,
+        enable_attn_res=False,
+        retro_event_pool=False,
+    )
+    t_params = init_model_params(tiled_cfg, seed=502)
+    t_calls: dict[str, int] = {"retro": 0, "non_retro": 0}
+    t_retro_op = _DummyEgOp(
+        jnp.full((b_sz, 39, 128), 9.0, dtype=jnp.bfloat16),
+        jnp.full((b_sz, 40, 128), 9.0, dtype=jnp.bfloat16),
+        t_calls,
+        "retro",
+        retro_event_pool=True,
+    )
+    t_non_retro_op = _DummyEgOp(
+        jnp.zeros((b_sz, 39, 128), dtype=jnp.bfloat16),
+        jnp.zeros((b_sz, 40, 128), dtype=jnp.bfloat16),
+        t_calls,
+        "non_retro",
+        retro_event_pool=False,
+    )
+
+    def _stub_stem_pack_3g(
+        _p: Any,
+        _c: Any,
+        tok_pub: jax.Array,
+        eg_40: jax.Array | None,
+        **_kw: Any,
+    ) -> tuple[jax.Array, int, int]:
+        assert eg_40 is not None
+        orig_b = int(tok_pub.shape[0])
+        r0_sb = jnp.zeros((1, 128, 128), dtype=jnp.bfloat16)
+        r0_sb = r0_sb.at[0, :40, :].set(eg_40[0])
+        return r0_sb, 1, orig_b
+
+    class _StubBackboneVert:
+        def stack_weights(self, _p: Any, cfg: Any = None) -> None:
+            del cfg
+
+        def prestacked_sb(self, _sw: Any, _cfg: Any, r0_sb: jax.Array) -> jax.Array:
+            return r0_sb
+
+    _ = forward_model(
+        t_params,
+        tiled_cfg,
+        tok,
+        events_u32=ev,
+        event_lens=el,
+        desc_bk=desc,
+        legal_counts=lc,
+        return_dense_bk=True,
+        skip_value_head=True,
+        skip_belief_heads=True,
+        kernel_ops={
+            "use_tiled_enc_sb": True,
+            "stem_pack_3g": _stub_stem_pack_3g,
+            "backbone_vert_fn": _StubBackboneVert(),
+            "event_gru_fused_40": t_retro_op,
+            "event_gru_fused": t_non_retro_op,
+        },
+    )
+    assert t_calls["retro"] == 0, "Tiled path dispatched retro_event_pool=True op for retro=False!"
+    assert t_calls["non_retro"] == 1, "Tiled path did not fall back to non-retro padded_40 op!"
+
+
 def main() -> None:
     tests = [
         test_vr2_forced_turn_lc_le_1_passthrough,
@@ -737,6 +1248,11 @@ def main() -> None:
         test_ref_reset_every_forward_kl_guard,
         test_check_alerts_kl_ema_frozen_bc_thresholds,
         test_standalone_init_eval_ema_preserves_warmed_steps,
+        test_league_anchor_cfg_compat_fail_closed,
+        test_optim_zero_grad_scorer_wd_protection,
+        test_nap_w_out_cap_per_tile_readout,
+        test_resolve_rl_model_configs_auto_syncs_init_actor_meta,
+        test_model_strict_retro_event_pool_dispatch,
     ]
     for fn in tests:
         fn()

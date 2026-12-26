@@ -54,8 +54,11 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hydra3_tpu.config import (
+    GRAPH_EDGE_TYPES_DIRECTED,
     READOUT_MODE_EDIT,
     READOUT_MODE_PER_TILE,
+    WIRE_VERSION_V72,
+    WIRE_VERSION_V73,
     KernelBackend,
     V72ModelConfig,
     V72RlConfig,
@@ -1022,6 +1025,13 @@ _PRESET_CHOICES: tuple[str, ...] = (
 )
 
 
+def _parse_meta_bool(raw: Any) -> bool:
+    """Parse a boolean flag stored in safetensors metadata or JSON (`'1'`/`'true'`/`'yes'`)."""
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes")
+    return bool(raw)
+
+
 def _infer_ckpt_model_cfg(
     ckpt_path: str | Path,
     *,
@@ -1034,6 +1044,8 @@ def _infer_ckpt_model_cfg(
         shapes = {k: tuple(int(d) for d in fh.get_slice(k).get_shape()) for k in keys}
         raw_meta = fh.metadata()
         metadata = dict(raw_meta) if raw_meta else {}
+    if "enable_s3_equiv" not in metadata and "s3_equiv" in metadata:
+        metadata["enable_s3_equiv"] = metadata["s3_equiv"]
     return infer_model_cfg_from_ckpt(
         keys,
         shapes,
@@ -1041,6 +1053,98 @@ def _infer_ckpt_model_cfg(
         is_priv_qcritic=is_priv_qcritic,
         metadata=metadata,
     )
+
+
+def _validate_league_anchor_cfg_compat(
+    anc_path: str | Path,
+    actor_cfg: V72ModelConfig,
+) -> None:
+    """Fail closed if a `--league-ckpt` / `--league-ckpts` anchor mismatches `actor_cfg`.
+
+    League rollouts execute frozen anchors under the live actor's `actor_cfg`, so any
+    architecture, readout, wire, or Event-GRU pooling mismatch would either crash or silently
+    run wrong math; cross-architecture opponents must use `--eval-ref-ckpt` instead.
+    """
+    anc_str = str(anc_path)
+    try:
+        anc_cfg = _infer_ckpt_model_cfg(anc_str, preset="auto", is_priv_qcritic=False)
+    except ValueError as exc:
+        raise ValueError(
+            f"[LEAGUE] Failed to infer compatible model config for --league-ckpt={anc_str!r} "
+            f"(actor preset={actor_cfg.preset!r}): {exc}. League rollouts execute anchors under "
+            "actor_cfg, so cross-arch anchors cannot be loaded into --league-ckpt / "
+            "--league-ckpts; use --eval-ref-ckpt for cross-arch H2H evaluation."
+        ) from exc
+
+    raw_meta = load_safetensors_metadata(anc_str)
+    meta_max_ev_raw = str(raw_meta.get("max_events", "") or "").strip()
+    anc_max_events = int(meta_max_ev_raw) if meta_max_ev_raw.isdigit() else int(anc_cfg.max_events)
+
+    checks: list[tuple[str, Any, Any]] = [
+        ("width", int(anc_cfg.width), int(actor_cfg.width)),
+        ("depth", int(anc_cfg.depth), int(actor_cfg.depth)),
+        ("heads", int(anc_cfg.heads), int(actor_cfg.heads)),
+        ("ff_dim", int(anc_cfg.ff_dim), int(actor_cfg.ff_dim)),
+        ("enable_event_gru", bool(anc_cfg.enable_event_gru), bool(actor_cfg.enable_event_gru)),
+        ("enable_attn_res", bool(anc_cfg.enable_attn_res), bool(actor_cfg.enable_attn_res)),
+        ("enable_graph_bias", bool(anc_cfg.enable_graph_bias), bool(actor_cfg.enable_graph_bias)),
+        ("rec_core_start", int(anc_cfg.rec_core_start), int(actor_cfg.rec_core_start)),
+        ("rec_core_len", int(anc_cfg.rec_core_len), int(actor_cfg.rec_core_len)),
+        ("rec_loops", int(anc_cfg.rec_loops), int(actor_cfg.rec_loops)),
+        ("untie_loop_norms", bool(anc_cfg.untie_loop_norms), bool(actor_cfg.untie_loop_norms)),
+        (
+            "attnres_max_sources",
+            int(anc_cfg.attnres_max_sources),
+            int(actor_cfg.attnres_max_sources),
+        ),
+        (
+            "pin_prelude_attnres",
+            bool(anc_cfg.pin_prelude_attnres),
+            bool(actor_cfg.pin_prelude_attnres),
+        ),
+        ("wire_version", int(anc_cfg.wire_version), int(actor_cfg.wire_version)),
+        ("max_events", int(anc_max_events), int(actor_cfg.max_events)),
+        ("enable_s3_equiv", bool(anc_cfg.enable_s3_equiv), bool(actor_cfg.enable_s3_equiv)),
+        (
+            "directed_graph_bias",
+            bool(anc_cfg.directed_graph_bias),
+            bool(actor_cfg.directed_graph_bias),
+        ),
+        ("enable_boardmix", bool(anc_cfg.enable_boardmix), bool(actor_cfg.enable_boardmix)),
+        (
+            "enable_cand_direct",
+            bool(anc_cfg.enable_cand_direct),
+            bool(actor_cfg.enable_cand_direct),
+        ),
+        ("retro_event_pool", bool(anc_cfg.retro_event_pool), bool(actor_cfg.retro_event_pool)),
+        ("readout_mode", str(anc_cfg.readout_mode), str(actor_cfg.readout_mode)),
+    ]
+    if READOUT_MODE_PER_TILE in (anc_cfg.readout_mode, actor_cfg.readout_mode):
+        checks.append(
+            (
+                "readout_tile_slots",
+                int(anc_cfg.readout_tile_slots),
+                int(actor_cfg.readout_tile_slots),
+            )
+        )
+
+    mismatches = [
+        f"{name}: anchor={anc_val!r} != actor={act_val!r}"
+        for name, anc_val, act_val in checks
+        if anc_val != act_val
+    ]
+    if abs(float(anc_cfg.logit_softcap) - float(actor_cfg.logit_softcap)) > 1.0e-6:
+        mismatches.append(
+            f"logit_softcap: anchor={anc_cfg.logit_softcap!r} != actor={actor_cfg.logit_softcap!r}"
+        )
+    if mismatches:
+        raise ValueError(
+            f"[LEAGUE] Incompatible --league-ckpt anchor {anc_str!r} "
+            f"(anchor preset={anc_cfg.preset!r} vs actor preset={actor_cfg.preset!r}); "
+            f"mismatched fields: {', '.join(mismatches)}. "
+            "League rollouts execute anchors under actor_cfg, so cross-arch anchors cannot be "
+            "loaded into --league-ckpt / --league-ckpts; use --eval-ref-ckpt for cross-arch H2H."
+        )
 
 
 def resolve_privq_critic_perm24(
@@ -1237,11 +1341,6 @@ def _reconcile_resume_arch_flags(
                     args.privq_preset = target_privq_arg
                     restored.append(f"privq_preset={saved_privq}")
 
-    def _parse_saved_bool(raw: Any) -> bool:
-        if isinstance(raw, str):
-            return raw.strip().lower() in ("1", "true", "yes")
-        return bool(raw)
-
     has_wv, saved_wv_raw = _saved("wire_version")
     if has_wv:
         saved_wv = int(saved_wv_raw)
@@ -1269,7 +1368,7 @@ def _reconcile_resume_arch_flags(
         has_flag, saved_raw = _saved(saved_key)
         if not has_flag:
             continue
-        saved_val = _parse_saved_bool(saved_raw)
+        saved_val = _parse_meta_bool(saved_raw)
         cur_raw = getattr(args, attr_name, None)
         cur_val = None if cur_raw is None else bool(cur_raw)
         if attr_name in explicit and cur_val != saved_val:
@@ -3386,18 +3485,119 @@ def resolve_rl_model_configs(
     wv_arg = None if args.wire_version is None else int(args.wire_version)
     s3_arg = None if args.s3_equiv is None else bool(args.s3_equiv)
     dgb_arg = None if args.directed_graph_bias is None else bool(args.directed_graph_bias)
+    bm_arg = bool(args.enable_boardmix)
     cd_arg = (
         False
         if eff_readout_mode == READOUT_MODE_PER_TILE
         else (None if args.cand_direct is None else bool(args.cand_direct))
     )
+
+    explicit: frozenset[str] = frozenset(getattr(args, "_explicit_arch_flags", ()))
+    ckpt_str = str(init_actor_path or "").strip()
+    if ckpt_str and Path(ckpt_str).is_file():
+        actor_meta: dict[str, str] = {}
+        key_set: set[str] = set()
+        shapes: dict[str, tuple[int, ...]] = {}
+        try:
+            with st_safe_open(ckpt_str, framework="numpy") as fh:
+                key_set = set(fh.keys())
+                shapes = {k: tuple(int(d) for d in fh.get_slice(k).get_shape()) for k in key_set}
+                raw_meta = fh.metadata()
+                if raw_meta:
+                    actor_meta = dict(raw_meta)
+        except (OSError, ValueError, RuntimeError):
+            actor_meta = {}
+            key_set = set()
+            shapes = {}
+
+        preset_defaults = V72ModelConfig.from_preset(args.preset)
+        has_real_weights = "stem.w" in key_set
+        synced: list[str] = []
+
+        if wv_arg is None and "wire_version" not in explicit:
+            raw_wv = str(actor_meta.get("wire_version", "") or "").strip()
+            meta_wv: int | None = None
+            if raw_wv.isdigit() and int(raw_wv) in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+                meta_wv = int(raw_wv)
+            elif has_real_weights and ("stem.w_ext" in key_set):
+                meta_wv = WIRE_VERSION_V73
+            if meta_wv is not None:
+                wv_arg = meta_wv
+                if meta_wv != int(preset_defaults.wire_version):
+                    synced.append(f"wire_version={meta_wv}")
+
+        if s3_arg is None and "s3_equiv" not in explicit:
+            s3_key = (
+                "enable_s3_equiv"
+                if "enable_s3_equiv" in actor_meta
+                else ("s3_equiv" if "s3_equiv" in actor_meta else "")
+            )
+            if s3_key:
+                meta_s3 = _parse_meta_bool(actor_meta[s3_key])
+                s3_arg = meta_s3
+                if meta_s3 != bool(preset_defaults.enable_s3_equiv):
+                    synced.append(f"enable_s3_equiv={meta_s3}")
+
+        if dgb_arg is None and "directed_graph_bias" not in explicit:
+            meta_dgb: bool | None = None
+            if "directed_graph_bias" in actor_meta:
+                meta_dgb = _parse_meta_bool(actor_meta["directed_graph_bias"])
+            elif has_real_weights:
+                bg_sh = shapes.get("layers.0.b_graph")
+                if bg_sh is not None and len(bg_sh) >= 2:
+                    meta_dgb = int(bg_sh[-1]) == GRAPH_EDGE_TYPES_DIRECTED
+            if meta_dgb is not None:
+                dgb_arg = meta_dgb
+                if meta_dgb != bool(preset_defaults.directed_graph_bias):
+                    synced.append(f"directed_graph_bias={meta_dgb}")
+
+        if (not bm_arg) and "enable_boardmix" not in explicit:
+            meta_bm: bool | None = None
+            if "enable_boardmix" in actor_meta:
+                meta_bm = _parse_meta_bool(actor_meta["enable_boardmix"])
+            elif has_real_weights:
+                meta_bm = "stem.bm_in" in key_set
+            if meta_bm is True:
+                bm_arg = True
+                if not bool(preset_defaults.enable_boardmix):
+                    synced.append("enable_boardmix=True")
+
+        eff_wv_sync = wv_arg if wv_arg is not None else int(preset_defaults.wire_version)
+        if (
+            eff_readout_mode != READOUT_MODE_PER_TILE
+            and eff_wv_sync >= WIRE_VERSION_V73
+            and cd_arg is None
+            and "cand_direct" not in explicit
+        ):
+            cd_key = (
+                "enable_cand_direct"
+                if "enable_cand_direct" in actor_meta
+                else ("cand_direct" if "cand_direct" in actor_meta else "")
+            )
+            meta_cd: bool | None = None
+            if cd_key:
+                meta_cd = _parse_meta_bool(actor_meta[cd_key])
+            elif has_real_weights:
+                meta_cd = "scorer.w_cand_direct" in key_set
+            if meta_cd is not None:
+                cd_arg = meta_cd
+                if meta_cd != bool(preset_defaults.enable_cand_direct):
+                    synced.append(f"enable_cand_direct={meta_cd}")
+
+        if synced:
+            print(
+                f"[INIT-ACTOR] Auto-synced {', '.join(synced)} from checkpoint "
+                f"metadata ({ckpt_str})",
+                flush=True,
+            )
+
     actor_base = V72ModelConfig.from_preset(
         args.preset,
         is_priv_qcritic=False,
         wire_version=wv_arg,
         enable_s3_equiv=s3_arg,
         directed_graph_bias=dgb_arg,
-        enable_boardmix=bool(args.enable_boardmix),
+        enable_boardmix=bm_arg,
         enable_cand_direct=cd_arg,
         enable_actor_q_pub_rank4=want_actor_qpub,
         retro_event_pool=eff_retro_event_pool,
@@ -4424,6 +4624,7 @@ def main() -> None:
     if pin_init_anchor:
         if all_external_anchors:
             for anc_p in all_external_anchors:
+                _validate_league_anchor_cfg_compat(anc_p, actor_cfg)
                 league_pool.append(
                     jax.device_put(load_safetensors_params(anc_p, actor_cfg, strict=True), dev)
                 )

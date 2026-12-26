@@ -718,6 +718,18 @@ inline void sinkhorn_6_4x37(
     const float w[4][37],
     float q[4][37]
 ) noexcept {
+    const unsigned active_mask = ((rc[0] > 0) ? 1U : 0U) | ((rc[1] > 0) ? 2U : 0U) |
+        ((rc[2] > 0) ? 4U : 0U) | ((rc[3] > 0) ? 8U : 0U);
+    if ((active_mask & (active_mask - 1U)) == 0U) {
+        std::memset(q, 0, 4U * 37U * sizeof(float));
+        if (active_mask != 0U) {
+            const int z_only = std::countr_zero(active_mask);
+            for (int t = 0; t < 37; ++t) {
+                q[z_only][t] = (ru[t] > 0) ? static_cast<float>(ru[t]) : 0.0F;
+            }
+        }
+        return;
+    }
     for (int z = 0; z < 4; ++z) {
         for (int t = 0; t < 37; ++t) {
             const float wt = std::isfinite(w[z][t]) ? std::max(w[z][t], 1.0e-12F) : 1.0e-6F;
@@ -726,8 +738,11 @@ inline void sinkhorn_6_4x37(
     }
     for (int it = 0; it < 12; ++it) {
         for (int t = 0; t < 37; ++t) {
+            if (ru[t] <= 0) {
+                continue;
+            }
             const float cs = q[0][t] + q[1][t] + q[2][t] + q[3][t];
-            if (ru[t] > 0 && cs > 1.0e-30F) {
+            if (cs > 1.0e-30F) {
                 const float sc = static_cast<float>(ru[t]) / cs;
                 for (int z = 0; z < 4; ++z) {
                     q[z][t] *= sc;
@@ -735,11 +750,14 @@ inline void sinkhorn_6_4x37(
             }
         }
         for (int z = 0; z < 4; ++z) {
+            if (rc[z] <= 0) {
+                continue;
+            }
             float rs = 0.0F;
             for (int t = 0; t < 37; ++t) {
                 rs += q[z][t];
             }
-            if (rc[z] > 0 && rs > 1.0e-30F) {
+            if (rs > 1.0e-30F) {
                 const float sc = static_cast<float>(rc[z]) / rs;
                 for (int t = 0; t < 37; ++t) {
                     q[z][t] *= sc;
@@ -748,8 +766,11 @@ inline void sinkhorn_6_4x37(
         }
     }
     for (int t = 0; t < 37; ++t) {
+        if (ru[t] <= 0) {
+            continue;
+        }
         const float cs = q[0][t] + q[1][t] + q[2][t] + q[3][t];
-        if (ru[t] > 0 && cs > 1.0e-30F) {
+        if (cs > 1.0e-30F) {
             const float sc = static_cast<float>(ru[t]) / cs;
             for (int z = 0; z < 4; ++z) {
                 q[z][t] *= sc;
@@ -950,6 +971,23 @@ struct OpenYakuMeta {
     u32 open_pung_mask = 0U;
 };
 
+struct OpenTplRootCache {
+    float bf[34] = {};
+    float log_bf[34] = {};
+    int n_nf_av2 = 0;
+    float inv_tot_m1 = 0.0F;
+    bool valid = false;
+    bool has_log_bf = false;
+};
+
+struct OpenTplHoistCtx {
+    const OpenTplRootCache* b1_cache = nullptr;
+    const int* unseen_av34 = nullptr;
+    int unseen_n_av3 = 0;
+    bool ru_matches_root = false;
+    float inv_tot_m2 = -1.0F;
+};
+
 struct BeliefGameMeta {
     int unseen_37[37] = {};
     int zone_sz[4] = {};
@@ -960,6 +998,24 @@ struct BeliefGameMeta {
     int riichi_mask = 0;
     double log_b1[4][37] = {};
     OpenYakuMeta opp_yaku[3] = {};
+    // Per-root hoisted B1/B2 caches (populated ONCE per root via hoist_belief_game_meta_caches).
+    // Default-initialized false so standalone unit-test callers with bare BeliefGameMeta keep
+    // 100% identical unhoisted fallback behavior.
+    bool has_hoisted_b2_cal = false;
+    bool hoisted_b2_is_nwm = false;
+    float hoisted_b2_logit_bias = 0.0F;
+    float b2_cal[3][34] = {};
+    float p_b2_tenpai[3] = {};
+    float wp_base[3][34] = {};
+    float wp_base_sum[3] = {};
+    float open_inv_tot_m2[3] = {};
+    int wp_first_ok[3] = {-1, -1, -1};
+    bool has_hoisted_log_b1 = false;
+    int unseen_av34[34] = {};
+    int unseen_n_av3 = 0;
+    float wb1_base[4][37] = {};
+    float log_b1_34[3][34] = {};
+    OpenTplRootCache open_tpl_cache[3] = {};
 };
 
 inline float calibrate_b2_prob(float raw_p, float b2_logit_bias) noexcept {
@@ -1066,7 +1122,8 @@ inline bool repair_riichi_world_swar(
     float alpha_b1 = 0.35F,
     float alpha_b2 = 0.65F,
     float b2_logit_bias = 0.0F,
-    bool b2_is_nwm = false
+    bool b2_is_nwm = false,
+    u8* mutated_opp_mask_opt = nullptr
 ) noexcept {
     if (rmask == 0) {
         return true;
@@ -1282,6 +1339,9 @@ inline bool repair_riichi_world_swar(
                 ++w4[pd][ot];
                 --w4[pd][it];
                 ++w4[z][it];
+                if (mutated_opp_mask_opt != nullptr && pd < 3) {
+                    *mutated_opp_mask_opt |= static_cast<u8>(1U << static_cast<u32>(pd));
+                }
                 --h34[bo];
                 ++h34[bi];
                 --don[bi];
@@ -1327,35 +1387,42 @@ inline void refine_non_riichi_shanten_swar(
     float b2_logit_bias = 0.0F,
     const State* root = nullptr,
     const RuleConfig* rules = nullptr,
-    bool b2_is_nwm = false
+    bool b2_is_nwm = false,
+    u8 constructed_mask = 0U
 ) noexcept {
     static constexpr float kAlphaB1 = 0.35F;
     static constexpr float kAlphaB2 = 0.65F;
     const bool use_b1 = (b1_4x37 != nullptr);
     const bool use_b2 = (b2_3x34 != nullptr);
+    const bool use_hoisted_b1 = use_b1 && meta.has_hoisted_log_b1;
+    const bool use_hoisted_b2 = use_b2 && meta.has_hoisted_b2_cal &&
+        meta.hoisted_b2_logit_bias == b2_logit_bias && meta.hoisted_b2_is_nwm == b2_is_nwm;
     const bool check_yaku = (root != nullptr && rules != nullptr);
     for (int z = 0; z < 3; ++z) {
         if (((meta.riichi_mask >> z) & 1) != 0) {
             continue;
         }
-        const int op =
-            (root != nullptr) ? ((static_cast<int>(root->current_player) + 1 + z) & 3) : -1;
-        u8 h34[34];
-        const int tot = fold34(w4[z], h34);
-        if (tot <= 0 || tot > 13 || (tot % 3) != 1) {
+        if (((constructed_mask >> static_cast<u32>(z)) & 1U) != 0U) {
             continue;
         }
         const int m = clamp_int(meta.opp_melds[z], 0, 4);
-        const int mc = clamp_int((13 - tot + 1) / 3, 0, 4);
         const int disc = std::max(0, meta.opp_disc_cnt[z]);
-        float b2_cal[34] = {};
-        const float p_b2_tenpai = use_b2 ? compute_b2_cal_row(
-                                               b2_3x34 + static_cast<std::size_t>(z) * 34U,
-                                               b2_logit_bias,
-                                               b2_cal,
-                                               b2_is_nwm
-                                           )
-                                         : 0.0F;
+        float b2_cal_local[34] = {};
+        const float* b2_cal_ptr = b2_cal_local;
+        float p_b2_tenpai = 0.0F;
+        if (use_b2) {
+            if (use_hoisted_b2) {
+                b2_cal_ptr = meta.b2_cal[z];
+                p_b2_tenpai = meta.p_b2_tenpai[z];
+            } else {
+                p_b2_tenpai = compute_b2_cal_row(
+                    b2_3x34 + static_cast<std::size_t>(z) * 34U,
+                    b2_logit_bias,
+                    b2_cal_local,
+                    b2_is_nwm
+                );
+            }
+        }
         const float p_tenpai_eff = (b2_is_nwm && use_b2)
             ? (is_def ? std::min(0.95F, 1.25F * p_b2_tenpai) : p_b2_tenpai)
             : compute_non_riichi_tenpai_prob(m, disc, p_b2_tenpai, is_def);
@@ -1373,6 +1440,15 @@ inline void refine_non_riichi_shanten_swar(
             continue;
         }
 
+        u8 h34[34];
+        const int tot = fold34(w4[z], h34);
+        if (tot <= 0 || tot > 13 || (tot % 3) != 1) {
+            continue;
+        }
+        const int op =
+            (root != nullptr) ? ((static_cast<int>(root->current_player) + 1 + z) & 3) : -1;
+        const int mc = clamp_int((13 - tot + 1) / 3, 0, 4);
+
         int cur_sh = shanten_u8(tb, h34, mc);
         if (cur_sh == 0 && tenpai_mask_u8(tb, h34, mc) == 0ULL) {
             cur_sh = 1;
@@ -1381,25 +1457,31 @@ inline void refine_non_riichi_shanten_swar(
             continue;
         }
 
-        float log_b1_z[34] = {};
+        float log_b1_local[34] = {};
+        const float* log_b1_ptr = log_b1_local;
         if (use_b1) {
-            const float* b1_row = b1_4x37 + static_cast<std::size_t>(z) * 37U;
-            for (int f = 0; f < 34; ++f) {
-                const int rf = red_slot(f);
-                float raw_p = b1_row[f];
-                if (rf >= 0) {
-                    const int cb = static_cast<int>(w4[0][f]) + static_cast<int>(w4[1][f]) +
-                        static_cast<int>(w4[2][f]) + static_cast<int>(w4[3][f]);
-                    const int cr = static_cast<int>(w4[0][rf]) + static_cast<int>(w4[1][rf]) +
-                        static_cast<int>(w4[2][rf]) + static_cast<int>(w4[3][rf]);
-                    if (cb + cr > 0) {
-                        raw_p = (static_cast<float>(cb) * b1_row[f] +
-                                 static_cast<float>(cr) * b1_row[rf]) /
-                            static_cast<float>(cb + cr);
+            if (use_hoisted_b1) {
+                log_b1_ptr = meta.log_b1_34[z];
+            } else {
+                const float* b1_row = b1_4x37 + static_cast<std::size_t>(z) * 37U;
+                for (int f = 0; f < 34; ++f) {
+                    const int rf = red_slot(f);
+                    float raw_p = b1_row[f];
+                    if (rf >= 0) {
+                        const int cb = static_cast<int>(w4[0][f]) + static_cast<int>(w4[1][f]) +
+                            static_cast<int>(w4[2][f]) + static_cast<int>(w4[3][f]);
+                        const int cr = static_cast<int>(w4[0][rf]) + static_cast<int>(w4[1][rf]) +
+                            static_cast<int>(w4[2][rf]) + static_cast<int>(w4[3][rf]);
+                        if (cb + cr > 0) {
+                            raw_p = (static_cast<float>(cb) * b1_row[f] +
+                                     static_cast<float>(cr) * b1_row[rf]) /
+                                static_cast<float>(cb + cr);
+                        }
                     }
+                    const float safe_p =
+                        (std::isfinite(raw_p) && raw_p > 1.0e-5F) ? raw_p : 1.0e-5F;
+                    log_b1_local[f] = std::log(safe_p);
                 }
-                const float safe_p = (std::isfinite(raw_p) && raw_p > 1.0e-5F) ? raw_p : 1.0e-5F;
-                log_b1_z[f] = std::log(safe_p);
             }
         }
         u8 wall34[34] = {};
@@ -1526,13 +1608,13 @@ inline void refine_non_riichi_shanten_swar(
                         (static_cast<u64>(z) << 56U) ^ (static_cast<u64>(sw) << 44U) ^
                         (static_cast<u64>(of) << 8U) ^ static_cast<u64>(inf)
                     );
-                    float bcost = use_b1 ? (-kAlphaB1 * (log_b1_z[inf] - log_b1_z[of])) : 0.0F;
+                    float bcost = use_b1 ? (-kAlphaB1 * (log_b1_ptr[inf] - log_b1_ptr[of])) : 0.0F;
                     const bool has_b2_term = (use_b2 && sh == 0 && live_cw != 0ULL);
                     if (has_b2_term) {
                         float max_bw = 1.0e-4F;
                         for (u64 wm = live_cw; wm != 0ULL; wm &= wm - 1ULL) {
                             const int wf = std::countr_zero(wm);
-                            max_bw = std::max(max_bw, b2_cal[wf]);
+                            max_bw = std::max(max_bw, b2_cal_ptr[wf]);
                         }
                         bcost -= kAlphaB2 * std::log(std::max(max_bw, 1.0e-4F));
                     }
@@ -1688,6 +1770,8 @@ inline void build_belief_game_meta(
     const float* b1_4x37_opt,
     BeliefGameMeta& out
 ) noexcept {
+    out.has_hoisted_b2_cal = false;
+    out.has_hoisted_log_b1 = false;
     u64 state_genb[3] = {};
     const int hero = s.current_player & 3;
     collect_public_unseen(s, rules, hero, out.unseen_37, out.zone_sz, state_genb, out.riichi_mask);
@@ -1781,6 +1865,125 @@ inline void build_belief_game_meta(
                 const double p =
                     (std::isfinite(raw) && raw > 1.0e-6F) ? static_cast<double>(raw) : 1.0e-6;
                 out.log_b1[z][t] = std::log(p);
+            }
+        }
+    }
+}
+
+inline void hoist_belief_game_meta_caches(
+    BeliefGameMeta& meta,
+    const float* b1_4x37,
+    const float* b2_3x34,
+    float b2_logit_bias,
+    bool b2_is_nwm
+) noexcept {
+    meta.has_hoisted_b2_cal = false;
+    meta.has_hoisted_log_b1 = false;
+    if (b2_3x34 != nullptr) {
+        meta.has_hoisted_b2_cal = true;
+        meta.hoisted_b2_logit_bias = b2_logit_bias;
+        meta.hoisted_b2_is_nwm = b2_is_nwm;
+        for (int o = 0; o < 3; ++o) {
+            meta.p_b2_tenpai[o] = compute_b2_cal_row(
+                b2_3x34 + static_cast<std::size_t>(o) * 34U,
+                b2_logit_bias,
+                meta.b2_cal[o],
+                b2_is_nwm
+            );
+            float wsum = 0.0F;
+            float tot_m2 = 0.0F;
+            int first_ok = -1;
+            const u64 genb_o = meta.genb[o];
+            for (int f = 0; f < 34; ++f) {
+                if (((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
+                    first_ok = (first_ok < 0) ? f : first_ok;
+                    const float raw_w = meta.b2_cal[o][f];
+                    meta.wp_base[o][f] = raw_w;
+                    wsum += raw_w;
+                    tot_m2 += std::max(raw_w, 0.0F);
+                } else {
+                    meta.wp_base[o][f] = 0.0F;
+                }
+            }
+            meta.wp_base_sum[o] = wsum;
+            meta.wp_first_ok[o] = first_ok;
+            meta.open_inv_tot_m2[o] = 1.0F / std::max(tot_m2, 1.0e-6F);
+        }
+    }
+    if (b1_4x37 != nullptr) {
+        meta.has_hoisted_log_b1 = true;
+        for (int z = 0; z < 4; ++z) {
+            const float* b1_row = b1_4x37 + static_cast<std::size_t>(z) * 37U;
+            for (int t = 0; t < 37; ++t) {
+                meta.wb1_base[z][t] =
+                    std::isfinite(b1_row[t]) ? std::max(b1_row[t], 1.0e-12F) : 1.0e-6F;
+            }
+        }
+        meta.unseen_n_av3 = 0;
+        for (int f = 0; f < 34; ++f) {
+            const int rf = red_slot(f);
+            const int av = meta.unseen_37[f] + ((rf >= 0) ? meta.unseen_37[rf] : 0);
+            meta.unseen_av34[f] = av;
+            if (av >= 3) {
+                ++meta.unseen_n_av3;
+            }
+        }
+        for (int o = 0; o < 3; ++o) {
+            const float* b1_row = b1_4x37 + static_cast<std::size_t>(o) * 37U;
+            for (int f = 0; f < 34; ++f) {
+                const int rf = red_slot(f);
+                float raw_p = b1_row[f];
+                if (rf >= 0) {
+                    const int cb = meta.unseen_37[f];
+                    const int cr = meta.unseen_37[rf];
+                    if (cb + cr > 0) {
+                        raw_p = (static_cast<float>(cb) * b1_row[f] +
+                                 static_cast<float>(cr) * b1_row[rf]) /
+                            static_cast<float>(cb + cr);
+                    }
+                }
+                const float safe_p = (std::isfinite(raw_p) && raw_p > 1.0e-5F) ? raw_p : 1.0e-5F;
+                meta.log_b1_34[o][f] = std::log(safe_p);
+            }
+
+            OpenTplRootCache& oc = meta.open_tpl_cache[o];
+            oc = OpenTplRootCache{};
+            const float* wb1_o = meta.wb1_base[o];
+            const u64 genb_o = meta.genb[o];
+            float bf_sum = 0.0F;
+            int bf_cnt = 0;
+            for (int f = 0; f < 34; ++f) {
+                const int rf = red_slot(f);
+                const int cb = meta.unseen_37[f];
+                const int cr = (rf >= 0) ? meta.unseen_37[rf] : 0;
+                const int av = cb + cr;
+                if (av > 0) {
+                    const float w = (static_cast<float>(cb) * wb1_o[f] +
+                                     ((rf >= 0) ? static_cast<float>(cr) * wb1_o[rf] : 0.0F)) /
+                        static_cast<float>(av);
+                    oc.bf[f] = std::max(w, 1.0e-5F);
+                    bf_sum += oc.bf[f];
+                    ++bf_cnt;
+                    if (av >= 2 && ((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
+                        ++oc.n_nf_av2;
+                    }
+                }
+            }
+            if (bf_cnt > 0) {
+                oc.valid = true;
+                const float inv_mean = static_cast<float>(bf_cnt) / std::max(bf_sum, 1.0e-12F);
+                const bool need_open_logs = (((meta.riichi_mask >> o) & 1) == 0) &&
+                    !meta.opp_yaku[o].guaranteed_yaku && meta.zone_sz[o] >= 4;
+                oc.has_log_bf = need_open_logs;
+                float tot_m1 = 0.0F;
+                for (int f = 0; f < 34; ++f) {
+                    oc.bf[f] *= inv_mean;
+                    if (need_open_logs && f < 27 && meta.unseen_av34[f] > 0) {
+                        oc.log_bf[f] = std::log(std::max(oc.bf[f], 1.0e-3F));
+                    }
+                    tot_m1 += static_cast<float>(meta.unseen_av34[f]) * oc.bf[f];
+                }
+                oc.inv_tot_m1 = 1.0F / std::max(tot_m1, 1.0e-6F);
             }
         }
     }
@@ -2567,7 +2770,8 @@ inline bool sample_constructive_tenpai_hand(
     const State* root_opt = nullptr,
     const RuleConfig* rules_opt = nullptr,
     int opp_abs = -1,
-    bool verify_yaku = false
+    bool verify_yaku = false,
+    const float* precomputed_bf_34 = nullptr
 ) noexcept {
     if (rc_o <= 0 || rc_o > 13 || (rc_o % 3) != 1) {
         return false;
@@ -2601,7 +2805,14 @@ inline bool sample_constructive_tenpai_hand(
     ctx.verify_yaku = verify_yaku;
 
     int n_pair_faces = 0;
-    if (!constructive_init_face_weights(ru, wb1_o, flt, ctx.bf, n_pair_faces)) {
+    if (precomputed_bf_34 != nullptr) {
+        std::memcpy(ctx.bf, precomputed_bf_34, sizeof(ctx.bf));
+        for (int f = 0; f < 34; ++f) {
+            if (constructive_face_allowed(flt, f) && constructive_av_of(ru, f) >= 2) {
+                ++n_pair_faces;
+            }
+        }
+    } else if (!constructive_init_face_weights(ru, wb1_o, flt, ctx.bf, n_pair_faces)) {
         return false;
     }
     if (rc_o == 1) {
@@ -2689,11 +2900,49 @@ inline bool init_open_tpl_builder(
     u64 genb_o,
     const float wb1_o[37],
     const float wp_34[34],
-    const int ru[37]
+    const int ru[37],
+    const OpenTplHoistCtx* hoist_opt = nullptr
 ) noexcept {
     b.rc_o = rc_o;
     b.genb_o = genb_o;
     b.wp_34 = wp_34;
+    const OpenTplRootCache* rc_cache = (hoist_opt != nullptr) ? hoist_opt->b1_cache : nullptr;
+    const float hoisted_m2 = (hoist_opt != nullptr) ? hoist_opt->inv_tot_m2 : -1.0F;
+    const bool has_m2 = (hoisted_m2 > 0.0F);
+    const bool need_log_bf = (rc_o >= 4);
+
+    if (hoist_opt != nullptr && rc_cache != nullptr && rc_cache->valid &&
+        hoist_opt->ru_matches_root && hoist_opt->unseen_av34 != nullptr) {
+        std::memcpy(b.av, hoist_opt->unseen_av34, sizeof(b.av));
+        std::memcpy(b.bf, rc_cache->bf, sizeof(b.bf));
+        if (need_log_bf) {
+            if (rc_cache->has_log_bf) {
+                std::memcpy(b.log_bf, rc_cache->log_bf, 27U * sizeof(float));
+            } else {
+                for (int f = 0; f < 27; ++f) {
+                    if (b.av[f] > 0) {
+                        b.log_bf[f] = std::log(std::max(b.bf[f], 1.0e-3F));
+                    }
+                }
+            }
+        }
+        b.n_av3 = hoist_opt->unseen_n_av3;
+        b.n_nf_av2 = rc_cache->n_nf_av2;
+        b.inv_tot_m1 = rc_cache->inv_tot_m1;
+        if (has_m2) {
+            b.inv_tot_m2 = hoisted_m2;
+        } else {
+            float tot_m2 = 0.0F;
+            for (int f = 0; f < 34; ++f) {
+                if (((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
+                    tot_m2 += std::max(wp_34[f], 0.0F);
+                }
+            }
+            b.inv_tot_m2 = 1.0F / std::max(tot_m2, 1.0e-6F);
+        }
+        return true;
+    }
+
     float bf_sum = 0.0F;
     int bf_cnt = 0;
     float tot_m2 = 0.0F;
@@ -2716,7 +2965,7 @@ inline bool init_open_tpl_builder(
                 ++b.n_nf_av2;
             }
         }
-        if (((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
+        if (!has_m2 && ((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
             tot_m2 += std::max(wp_34[f], 0.0F);
         }
     }
@@ -2725,13 +2974,21 @@ inline bool init_open_tpl_builder(
     }
     const float inv_mean = static_cast<float>(bf_cnt) / std::max(bf_sum, 1.0e-12F);
     float tot_m1 = 0.0F;
+    const bool can_reuse_log =
+        (need_log_bf && rc_cache != nullptr && rc_cache->valid && rc_cache->has_log_bf);
     for (int f = 0; f < 34; ++f) {
         b.bf[f] *= inv_mean;
-        b.log_bf[f] = std::log(std::max(b.bf[f], 1.0e-3F));
+        if (need_log_bf && f < 27 && b.av[f] > 0) {
+            if (can_reuse_log && b.bf[f] == rc_cache->bf[f]) {
+                b.log_bf[f] = rc_cache->log_bf[f];
+            } else {
+                b.log_bf[f] = std::log(std::max(b.bf[f], 1.0e-3F));
+            }
+        }
         tot_m1 += static_cast<float>(b.av[f]) * b.bf[f];
     }
     b.inv_tot_m1 = 1.0F / std::max(tot_m1, 1.0e-6F);
-    b.inv_tot_m2 = 1.0F / std::max(tot_m2, 1.0e-6F);
+    b.inv_tot_m2 = has_m2 ? hoisted_m2 : (1.0F / std::max(tot_m2, 1.0e-6F));
     return true;
 }
 
@@ -3138,11 +3395,16 @@ inline bool sample_open_yaku_constructive_tenpai(
     int ru[37],
     u8 w4_o[37],
     u64& rng,
-    int& out_wf
+    int& out_wf,
+    const OpenTplHoistCtx* hoist_opt = nullptr
 ) noexcept {
     if (tb_opt == nullptr || rc_o <= 0 || rc_o > 13 || (rc_o % 3) != 1) {
         return false;
     }
+    const float* root_bf = (hoist_opt != nullptr && hoist_opt->ru_matches_root &&
+                            hoist_opt->b1_cache != nullptr && hoist_opt->b1_cache->valid)
+        ? hoist_opt->b1_cache->bf
+        : nullptr;
     if (oy.guaranteed_yaku) {
         ConstructiveFilter flt{};
         flt.allow_chiitoi = oy.is_concealed;
@@ -3160,7 +3422,8 @@ inline bool sample_open_yaku_constructive_tenpai(
             &root,
             &rules,
             opp_abs,
-            false
+            false,
+            root_bf
         );
     }
     // Unrestricted concealed Dama applies only to rc_o == 13 (concealed 1-Ankan cannot Pinfu/Chiitoi).
@@ -3181,14 +3444,15 @@ inline bool sample_open_yaku_constructive_tenpai(
                 &root,
                 &rules,
                 opp_abs,
-                true
+                true,
+                root_bf
             )) {
             return true;
         }
     }
 
     OpenTplBuilder b{};
-    if (!init_open_tpl_builder(b, rc_o, genb_o, wb1_o, wp_34, ru)) {
+    if (!init_open_tpl_builder(b, rc_o, genb_o, wb1_o, wp_34, ru, hoist_opt)) {
         return false;
     }
     add_open_mask_cands(b, oy);
@@ -3220,7 +3484,8 @@ inline bool sample_open_yaku_constructive_tenpai(
                 &root,
                 &rules,
                 opp_abs,
-                true
+                true,
+                b.bf
             )) {
             return true;
         }
@@ -3243,38 +3508,50 @@ inline void sample_one_conserved_world_raw(
     bool constructive_tenpai = false,
     bool b2_is_nwm = false,
     const State* root_opt = nullptr,
-    const RuleConfig* rules_opt = nullptr
+    const RuleConfig* rules_opt = nullptr,
+    u8* out_constructed_mask = nullptr
 ) noexcept {
     u64 rng =
         splitmix64(splitmix64(seed) ^ splitmix64(static_cast<u64>(kw) * 0x9E3779B97F4A7C15ULL));
     const float inv_t = is_def ? def_inv_t : 1.0F;
     const bool pow_b1 = is_def && (inv_t != 1.0F);
+    const bool use_hoisted_b1 = (!is_def && b1_4x37 != nullptr && meta.has_hoisted_log_b1);
+    const bool use_hoisted_b2 =
+        (b2_3x34 != nullptr && meta.has_hoisted_b2_cal &&
+         meta.hoisted_b2_logit_bias == b2_logit_bias && meta.hoisted_b2_is_nwm == b2_is_nwm);
     int ru[37], rc[4];
     std::memcpy(ru, meta.unseen_37, sizeof(ru));
     std::memcpy(rc, meta.zone_sz, sizeof(rc));
     std::memset(w4, 0, 148U);
     float wb1[4][37];
-    for (int z = 0; z < 4; ++z) {
-        if (b1_4x37 == nullptr) {
-            for (int t = 0; t < 37; ++t) {
-                wb1[z][t] = 1.0F;
-            }
-        } else {
-            const float* b1_row = b1_4x37 + static_cast<std::size_t>(z) * 37U;
-            if (!pow_b1) {
+    if (use_hoisted_b1) {
+        std::memcpy(wb1, meta.wb1_base, sizeof(wb1));
+    } else {
+        for (int z = 0; z < 4; ++z) {
+            if (b1_4x37 == nullptr) {
                 for (int t = 0; t < 37; ++t) {
-                    wb1[z][t] = std::isfinite(b1_row[t]) ? std::max(b1_row[t], 1.0e-12F) : 1.0e-6F;
+                    wb1[z][t] = 1.0F;
                 }
             } else {
-                for (int t = 0; t < 37; ++t) {
-                    const float p_safe =
-                        std::isfinite(b1_row[t]) ? std::max(b1_row[t], 1.0e-12F) : 1.0e-6F;
-                    const float pv = std::pow(p_safe, inv_t);
-                    wb1[z][t] = (std::isfinite(pv) && pv > 1.0e-12F) ? pv : 1.0e-12F;
+                const float* b1_row = b1_4x37 + static_cast<std::size_t>(z) * 37U;
+                if (!pow_b1) {
+                    for (int t = 0; t < 37; ++t) {
+                        wb1[z][t] =
+                            std::isfinite(b1_row[t]) ? std::max(b1_row[t], 1.0e-12F) : 1.0e-6F;
+                    }
+                } else {
+                    for (int t = 0; t < 37; ++t) {
+                        const float p_safe =
+                            std::isfinite(b1_row[t]) ? std::max(b1_row[t], 1.0e-12F) : 1.0e-6F;
+                        const float pv = std::pow(p_safe, inv_t);
+                        wb1[z][t] = (std::isfinite(pv) && pv > 1.0e-12F) ? pv : 1.0e-12F;
+                    }
                 }
             }
         }
     }
+    bool ru_dirty = false;
+    u8 constructed_mask = 0U;
     auto take_f = [&](int z, int f) {
         const int rf = red_slot(f), cb = ru[f], cr = (rf >= 0) ? ru[rf] : 0;
         if (rc[z] <= 0 || cb + cr <= 0) {
@@ -3294,6 +3571,7 @@ inline void sample_one_conserved_world_raw(
         --ru[t];
         --rc[z];
         ++w4[z][t];
+        ru_dirty = true;
     };
     int zord[3] = {0, 1, 2};
     for (int i = 2; i > 0; --i) {
@@ -3305,15 +3583,22 @@ inline void sample_one_conserved_world_raw(
         if (!is_r && b2_3x34 == nullptr) {
             continue;
         }
-        float b2_cal[34] = {};
-        const float p_b2_tenpai = (b2_3x34 != nullptr)
-            ? compute_b2_cal_row(
-                  b2_3x34 + static_cast<std::size_t>(o) * 34U,
-                  b2_logit_bias,
-                  b2_cal,
-                  b2_is_nwm
-              )
-            : 0.0F;
+        float b2_cal_local[34] = {};
+        const float* b2_cal_ptr = b2_cal_local;
+        float p_b2_tenpai = 0.0F;
+        if (b2_3x34 != nullptr) {
+            if (use_hoisted_b2) {
+                b2_cal_ptr = meta.b2_cal[o];
+                p_b2_tenpai = meta.p_b2_tenpai[o];
+            } else {
+                p_b2_tenpai = compute_b2_cal_row(
+                    b2_3x34 + static_cast<std::size_t>(o) * 34U,
+                    b2_logit_bias,
+                    b2_cal_local,
+                    b2_is_nwm
+                );
+            }
+        }
         if (!is_r) {
             float p_tenpai_eff = 0.0F;
             if (b2_is_nwm) {
@@ -3330,35 +3615,56 @@ inline void sample_one_conserved_world_raw(
                 continue;
             }
         }
-        float wp[34] = {}, wsum = 0.0F;
+        float wp_local[34] = {};
+        const float* wp_ptr = wp_local;
+        float wsum = 0.0F;
         int first_ok = -1;
-        for (int f = 0; f < 34; ++f) {
-            if (((meta.genb[o] >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
-                first_ok = (first_ok < 0) ? f : first_ok;
-                const float raw_w = (b2_3x34 != nullptr) ? b2_cal[f] : 1.0F;
-                wp[f] = is_def ? (pow_b1 ? std::pow(std::max(raw_w, 1.0e-5F), inv_t)
-                                         : std::max(raw_w, 1.0e-5F))
-                               : raw_w;
-                wsum += wp[f];
+        if (!is_def && use_hoisted_b2) {
+            wp_ptr = meta.wp_base[o];
+            wsum = meta.wp_base_sum[o];
+            first_ok = meta.wp_first_ok[o];
+        } else {
+            for (int f = 0; f < 34; ++f) {
+                if (((meta.genb[o] >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
+                    first_ok = (first_ok < 0) ? f : first_ok;
+                    const float raw_w = (b2_3x34 != nullptr) ? b2_cal_ptr[f] : 1.0F;
+                    wp_local[f] = is_def ? (pow_b1 ? std::pow(std::max(raw_w, 1.0e-5F), inv_t)
+                                                   : std::max(raw_w, 1.0e-5F))
+                                         : raw_w;
+                    wsum += wp_local[f];
+                }
             }
         }
         // Constructive direct tenpai: Riichi seats use unrestricted constructive tenpai; non-Riichi
         // open/Dama seats use 10-template yaku-aware constructive tenpai when root/rules/tables are
         // available, falling back seamlessly to Sinkhorn + refine_non_riichi_shanten_swar.
         if (constructive_tenpai && is_r) {
+            const float* pre_bf = (use_hoisted_b1 && !ru_dirty && meta.open_tpl_cache[o].valid)
+                ? meta.open_tpl_cache[o].bf
+                : nullptr;
             int cwf = -1;
             if (sample_constructive_tenpai_hand(
                     tables_opt,
                     rc[o],
                     meta.genb[o],
                     wb1[o],
-                    wp,
+                    wp_ptr,
                     ru,
                     w4[o],
                     rng,
-                    cwf
+                    cwf,
+                    ConstructiveFilter{},
+                    nullptr,
+                    nullptr,
+                    -1,
+                    false,
+                    pre_bf
                 )) {
                 rc[o] = 0;
+                ru_dirty = true;
+                if (tables_opt != nullptr) {
+                    constructed_mask |= static_cast<u8>(1U << static_cast<u32>(o));
+                }
                 if (sampled_waits_3_opt != nullptr) {
                     sampled_waits_3_opt[o] = static_cast<i8>(cwf);
                 }
@@ -3369,6 +3675,20 @@ inline void sample_one_conserved_world_raw(
             rules_opt != nullptr
         ) {
             const int opp_abs = (static_cast<int>(root_opt->current_player) + 1 + o) & 3;
+            OpenTplHoistCtx hoist_ctx{};
+            const OpenTplHoistCtx* hoist_ptr = nullptr;
+            if (use_hoisted_b1 || (!is_def && use_hoisted_b2)) {
+                if (use_hoisted_b1) {
+                    hoist_ctx.b1_cache = &meta.open_tpl_cache[o];
+                    hoist_ctx.unseen_av34 = meta.unseen_av34;
+                    hoist_ctx.unseen_n_av3 = meta.unseen_n_av3;
+                    hoist_ctx.ru_matches_root = !ru_dirty;
+                }
+                if (!is_def && use_hoisted_b2) {
+                    hoist_ctx.inv_tot_m2 = meta.open_inv_tot_m2[o];
+                }
+                hoist_ptr = &hoist_ctx;
+            }
             int cwf = -1;
             if (sample_open_yaku_constructive_tenpai(
                     tables_opt,
@@ -3379,13 +3699,16 @@ inline void sample_one_conserved_world_raw(
                     rc[o],
                     meta.genb[o],
                     wb1[o],
-                    wp,
+                    wp_ptr,
                     ru,
                     w4[o],
                     rng,
-                    cwf
+                    cwf,
+                    hoist_ptr
                 )) {
                 rc[o] = 0;
+                ru_dirty = true;
+                constructed_mask |= static_cast<u8>(1U << static_cast<u32>(o));
                 if (sampled_waits_3_opt != nullptr) {
                     sampled_waits_3_opt[o] = static_cast<i8>(cwf);
                 }
@@ -3396,9 +3719,9 @@ inline void sample_one_conserved_world_raw(
         if (wsum > 1.0e-8F) {
             float u = rng_u01(rng) * wsum;
             for (int f = 0; f < 34; ++f) {
-                if (wp[f] > 0.0F) {
+                if (wp_ptr[f] > 0.0F) {
                     wf = f;
-                    if ((u -= wp[f]) <= 0.0F) {
+                    if ((u -= wp_ptr[f]) <= 0.0F) {
                         break;
                     }
                 }
@@ -3478,6 +3801,23 @@ inline void sample_one_conserved_world_raw(
             if (wf >= 27) {
                 wb1[o][wf] *= 2.0F;
             }
+        }
+    }
+    if (out_constructed_mask != nullptr) {
+        *out_constructed_mask = constructed_mask;
+    }
+    if (rc[0] <= 0 && rc[1] <= 0 && rc[2] <= 0) {
+        int ru_tot = 0;
+        for (int t = 0; t < 37; ++t) {
+            ru_tot += (ru[t] > 0) ? ru[t] : 0;
+        }
+        if (rc[3] >= ru_tot) {
+            for (int t = 0; t < 37; ++t) {
+                if (ru[t] > 0) {
+                    w4[3][t] = static_cast<u8>(static_cast<int>(w4[3][t]) + ru[t]);
+                }
+            }
+            return;
         }
     }
     float q[4][37], irc[4];
@@ -3563,6 +3903,15 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
     out.sampled_waits.assign(static_cast<std::size_t>(K) * 3U, static_cast<i8>(-1));
     belief_detail::BeliefGameMeta meta{};
     belief_detail::build_belief_game_meta(state, rules, nullptr, nullptr, meta);
+    if (K > 0) {
+        belief_detail::hoist_belief_game_meta_caches(
+            meta,
+            b1_4x37,
+            b2_3x34,
+            b2_logit_bias,
+            b2_is_nwm
+        );
+    }
     std::memcpy(out.unseen_37, meta.unseen_37, sizeof(out.unseen_37));
     std::memcpy(out.zone_sz, meta.zone_sz, sizeof(out.zone_sz));
     out.riichi_mask = meta.riichi_mask;
@@ -3572,10 +3921,12 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
                : 0)
         : clamp_int(defensive_count, 0, K);
     const float def_inv_t = 1.0F / std::max(defensive_temp, 1.0e-3F);
+    const u8 rmask_u8 = static_cast<u8>(meta.riichi_mask & 7);
 
     for (int kw = 0; kw < K; ++kw) {
         const bool is_def = (kw >= K - def_n);
         u8 w4[4][37] = {};
+        u8 constructed_mask = 0U;
         belief_detail::sample_one_conserved_world_raw(
             meta,
             b1_4x37,
@@ -3591,24 +3942,34 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
             constructive_tenpai,
             b2_is_nwm,
             &state,
-            &rules
+            &rules,
+            &constructed_mask
         );
-        out.world_valid[static_cast<std::size_t>(kw)] = belief_detail::repair_riichi_world_swar(
-                                                            tables,
-                                                            w4,
-                                                            meta.riichi_mask,
-                                                            meta.genb,
-                                                            seed,
-                                                            kw,
-                                                            b1_4x37,
-                                                            b2_3x34,
-                                                            0.35F,
-                                                            0.65F,
-                                                            b2_logit_bias,
-                                                            b2_is_nwm
-                                                        )
-            ? 1U
-            : 0U;
+        const bool all_riichi_constructed =
+            (rmask_u8 == 0U) || ((constructed_mask & rmask_u8) == rmask_u8);
+        if (all_riichi_constructed) {
+            out.world_valid[static_cast<std::size_t>(kw)] = 1U;
+        } else {
+            u8 mutated_opp_mask = 0U;
+            out.world_valid[static_cast<std::size_t>(kw)] = belief_detail::repair_riichi_world_swar(
+                                                                tables,
+                                                                w4,
+                                                                meta.riichi_mask,
+                                                                meta.genb,
+                                                                seed,
+                                                                kw,
+                                                                b1_4x37,
+                                                                b2_3x34,
+                                                                0.35F,
+                                                                0.65F,
+                                                                b2_logit_bias,
+                                                                b2_is_nwm,
+                                                                &mutated_opp_mask
+                                                            )
+                ? 1U
+                : 0U;
+            constructed_mask &= static_cast<u8>(~mutated_opp_mask);
+        }
         if (enable_non_riichi_shanten_match) {
             belief_detail::refine_non_riichi_shanten_swar(
                 tables,
@@ -3622,7 +3983,8 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
                 b2_logit_bias,
                 &state,
                 &rules,
-                b2_is_nwm
+                b2_is_nwm,
+                constructed_mask
             );
         }
         std::memcpy(out.worlds_4x37.data() + static_cast<std::size_t>(kw) * 148U, w4, 148U);
@@ -8051,6 +8413,17 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
             const u8* gb_g = genbutsu_g_3x34 ? (genbutsu_g_3x34 + gu * 102U) : nullptr;
             const float* b1_g = (has_mis && b1_g_4x37) ? (b1_g_4x37 + gu * 148U) : nullptr;
             belief_detail::build_belief_game_meta(roots[g], rules, gb_g, b1_g, metas[gu]);
+            if (K > 0) {
+                const float* b1_hoist = b1_g_4x37 ? (b1_g_4x37 + gu * 148U) : nullptr;
+                const float* b2_hoist = b2_g_3x34 ? (b2_g_3x34 + gu * 102U) : nullptr;
+                belief_detail::hoist_belief_game_meta_caches(
+                    metas[gu],
+                    b1_hoist,
+                    b2_hoist,
+                    opts.b2_logit_bias,
+                    use_b2_nwm
+                );
+            }
             out.riichi_mask.ptr[gu] = static_cast<i32>(metas[gu].riichi_mask);
             i32* z_dst = out.zone_sz.ptr + gu * 4U;
             for (int z = 0; z < 4; ++z) {
@@ -8102,6 +8475,7 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                 const bool is_def = (kw >= k_main);
 
                 u8 w4[4][37] = {};
+                u8 constructed_mask = 0U;
                 belief_detail::sample_one_conserved_world_raw(
                     meta,
                     b1_g,
@@ -8117,14 +8491,19 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                     use_constructive,
                     use_b2_nwm,
                     &roots[g],
-                    &rules
+                    &rules,
+                    &constructed_mask
                 );
-                const bool raw_inv =
+                const u8 rmask_u8 = static_cast<u8>(meta.riichi_mask & 7);
+                const bool all_riichi_constructed =
+                    (rmask_u8 == 0U) || ((constructed_mask & rmask_u8) == rmask_u8);
+                const bool raw_inv = !all_riichi_constructed &&
                     belief_detail::has_any_riichi_invalid(tables, w4, meta.riichi_mask);
                 if (raw_inv) {
                     ++loc_raw_inv;
                 }
                 if (meta.riichi_mask != 0 && raw_inv) {
+                    u8 mutated_opp_mask = 0U;
                     (void)belief_detail::repair_riichi_world_swar(
                         tables,
                         w4,
@@ -8137,8 +8516,10 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                         0.35F,
                         0.65F,
                         opts.b2_logit_bias,
-                        use_b2_nwm
+                        use_b2_nwm,
+                        &mutated_opp_mask
                     );
+                    constructed_mask &= static_cast<u8>(~mutated_opp_mask);
                 }
                 if (opts.enable_non_riichi_shanten_match) {
                     belief_detail::refine_non_riichi_shanten_swar(
@@ -8153,19 +8534,21 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                         opts.b2_logit_bias,
                         &roots[g],
                         &rules,
-                        use_b2_nwm
+                        use_b2_nwm,
+                        constructed_mask
                     );
                 }
                 float fur_pen = 0.0F;
                 const bool valid =
                     belief_detail::check_world_conserved(w4, meta.unseen_37, meta.zone_sz) &&
-                    belief_detail::eval_world_riichi_post_repair(
-                        tables,
-                        w4,
-                        meta.riichi_mask,
-                        meta.genb,
-                        fur_pen
-                    );
+                    (all_riichi_constructed ||
+                     belief_detail::eval_world_riichi_post_repair(
+                         tables,
+                         w4,
+                         meta.riichi_mask,
+                         meta.genb,
+                         fur_pen
+                     ));
                 std::memcpy(out.worlds_4x37.ptr + idx_u * 148U, w4, 148U);
                 out.world_valid.ptr[idx_u] = valid ? 1U : 0U;
                 out.log_lik_delta.ptr[idx_u] = valid ? fur_pen : 0.0F;
