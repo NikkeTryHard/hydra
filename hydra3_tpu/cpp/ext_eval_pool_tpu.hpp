@@ -34,12 +34,20 @@
 
 namespace hydra3::tpu {
 
+inline constexpr std::uint8_t kSnapEmpty = 0U;
+inline constexpr std::uint8_t kSnapRiichi = 1U;
+inline constexpr std::uint8_t kSnapLastDiscard = 2U;
+inline constexpr std::uint8_t kSnapFlagAfterCall = 1U;  // pad bit 0: post-Pon/Chi (last_draw == -1)
+
 struct RiichiSnapSlot {
-    mahcu::State state{};  // privacy-scrubbed pre-Riichi state at t_R
-    std::uint8_t valid = 0U;  // 1 = active frozen post-Riichi snapshot, 0 = empty/invalidated
+    mahcu::State
+        state{};  // privacy-scrubbed pre-discard state at t_R (valid==1) or t_last (valid==2)
+    std::uint8_t valid =
+        0U;  // 0 = empty/invalidated, 1 = frozen Riichi at t_R, 2 = non-Riichi last-discard at t_last
     std::uint8_t d_tile37 = 0U;  // exact red-aware discarded tile37 in [0, 36]
-    std::uint8_t is_tsumogiri = 0U;  // 1 iff declared via kActionRiichiTsumogiri (124)
-    std::uint8_t pad = 0U;
+    std::uint8_t is_tsumogiri = 0U;  // 1 iff tsumogiri (kActionRiichiTsumogiri or kActionTsumogiri)
+    std::uint8_t pad =
+        0U;  // bit 0: kSnapFlagAfterCall (1 iff post-Pon/Chi discard with last_draw == -1)
 };
 
 static_assert(
@@ -1752,10 +1760,12 @@ struct ExtCohort {
     std::vector<std::uint16_t> lane_hanchan_flags;
     std::vector<mahcu::AivatLaneState> aivat_states;
 
-    // Cold post-Riichi SafeBayes pre-declaration snapshots (zero overhead when idle)
+    // Cold SafeBayes pre-discard snapshots: frozen post-Riichi (valid==1) and zero-branching
+    // non-Riichi last-discard (valid==2) sharing the exact same 4-slot slab (0 extra state RAM).
     std::vector<std::array<RiichiSnapSlot, mahcu::kPlayers>> riichi_snaps;
     std::vector<std::uint8_t> riichi_snap_mask;
     std::vector<std::uint8_t> riichi_pending_mask;
+    std::vector<std::uint8_t> last_disc_snap_mask;
 
     std::vector<int> lane_action;
     std::vector<std::uint8_t> lane_alive;
@@ -1889,6 +1899,7 @@ struct ExtCohort {
         riichi_snaps.resize(bu);
         riichi_snap_mask.assign(bu, 0U);
         riichi_pending_mask.assign(bu, 0U);
+        last_disc_snap_mask.assign(bu, 0U);
         clear_all_riichi_snaps();
 
         lane_action.assign(bu, -1);
@@ -1922,6 +1933,7 @@ struct ExtCohort {
     void clear_riichi_snaps_lane(std::size_t gu) noexcept {
         riichi_snap_mask[gu] = 0U;
         riichi_pending_mask[gu] = 0U;
+        last_disc_snap_mask[gu] = 0U;
         for (int p = 0; p < mahcu::kPlayers; ++p) {
             RiichiSnapSlot& slot = riichi_snaps[gu][static_cast<std::size_t>(p)];
             slot.valid = 0U;
@@ -1941,6 +1953,7 @@ struct ExtCohort {
         }
         std::fill(riichi_snap_mask.begin(), riichi_snap_mask.end(), std::uint8_t{0U});
         std::fill(riichi_pending_mask.begin(), riichi_pending_mask.end(), std::uint8_t{0U});
+        std::fill(last_disc_snap_mask.begin(), last_disc_snap_mask.end(), std::uint8_t{0U});
     }
 
     template <typename T>
@@ -3566,7 +3579,8 @@ private:
         const auto actor_u = static_cast<std::size_t>(actor);
         const auto actor_bit = static_cast<std::uint8_t>(1U << static_cast<unsigned int>(actor));
 
-        // 1. Pre-step fused Riichi snapshot capture (plus legacy 2-step kActionRiichi fallback).
+        // 1. Pre-step fused Riichi snapshot capture (plus legacy 2-step kActionRiichi fallback)
+        //    and non-Riichi last-discard (t_last -> t, valid == 2U) capture / call invalidation.
         if (mahcu::is_fused_riichi_action(act) &&
             st.legal_action_mask[mahcu::kActionRiichi] != 0U) {
             const bool is_tg = (act == mahcu::kActionRiichiTsumogiri);
@@ -3576,7 +3590,7 @@ private:
                 RiichiSnapSlot& slot = coh.riichi_snaps[gu][actor_u];
                 slot.state = st;
                 scrub_riichi_snap_state(slot.state, actor, d_t37, is_tg);
-                slot.valid = 1U;
+                slot.valid = hydra3::tpu::kSnapRiichi;
                 slot.d_tile37 = static_cast<std::uint8_t>(d_t37);
                 slot.is_tsumogiri = is_tg ? 1U : 0U;
                 slot.pad = 0U;
@@ -3584,6 +3598,8 @@ private:
                     static_cast<std::uint8_t>(coh.riichi_snap_mask[gu] | actor_bit);
                 coh.riichi_pending_mask[gu] =
                     static_cast<std::uint8_t>(coh.riichi_pending_mask[gu] & ~actor_bit);
+                coh.last_disc_snap_mask[gu] =
+                    static_cast<std::uint8_t>(coh.last_disc_snap_mask[gu] & ~actor_bit);
             }
         } else if (
             act == mahcu::kActionRiichi && st.legal_action_mask[mahcu::kActionRiichi] != 0U
@@ -3591,12 +3607,14 @@ private:
             RiichiSnapSlot& slot = coh.riichi_snaps[gu][actor_u];
             slot.state = st;
             scrub_riichi_snap_state(slot.state, actor, -1, false);
-            slot.valid = 0U;
+            slot.valid = hydra3::tpu::kSnapEmpty;
             slot.d_tile37 = 0U;
             slot.is_tsumogiri = 0U;
             slot.pad = 0U;
             coh.riichi_pending_mask[gu] =
                 static_cast<std::uint8_t>(coh.riichi_pending_mask[gu] | actor_bit);
+            coh.last_disc_snap_mask[gu] =
+                static_cast<std::uint8_t>(coh.last_disc_snap_mask[gu] & ~actor_bit);
         } else if ((coh.riichi_pending_mask[gu] & actor_bit) != 0U) {
             coh.riichi_pending_mask[gu] =
                 static_cast<std::uint8_t>(coh.riichi_pending_mask[gu] & ~actor_bit);
@@ -3607,18 +3625,52 @@ private:
                 RiichiSnapSlot& slot = coh.riichi_snaps[gu][actor_u];
                 slot.state.round.last_draw =
                     is_tg ? static_cast<mahcu::i8>(d_t37) : static_cast<mahcu::i8>(-1);
-                slot.valid = 1U;
+                slot.valid = hydra3::tpu::kSnapRiichi;
                 slot.d_tile37 = static_cast<std::uint8_t>(d_t37);
                 slot.is_tsumogiri = is_tg ? 1U : 0U;
                 slot.pad = 0U;
                 coh.riichi_snap_mask[gu] =
                     static_cast<std::uint8_t>(coh.riichi_snap_mask[gu] | actor_bit);
+                coh.last_disc_snap_mask[gu] =
+                    static_cast<std::uint8_t>(coh.last_disc_snap_mask[gu] & ~actor_bit);
+            }
+        } else if (!st.players.riichi[actor] && !st.players.riichi_declared[actor]) {
+            if (mahcu::is_discard_action(act) || act == mahcu::kActionTsumogiri) {
+                const bool is_tg = (act == mahcu::kActionTsumogiri);
+                const int d_t37 = is_tg ? static_cast<int>(st.round.last_draw) : act;
+                const bool after_call = (!is_tg && st.round.last_draw < 0);
+                RiichiSnapSlot& slot = coh.riichi_snaps[gu][actor_u];
+                if (slot.valid != hydra3::tpu::kSnapRiichi && d_t37 >= 0 &&
+                    d_t37 < mahcu::kTileTypesWithRed) {
+                    slot.state = st;
+                    scrub_riichi_snap_state(slot.state, actor, d_t37, is_tg);
+                    slot.valid = hydra3::tpu::kSnapLastDiscard;
+                    slot.d_tile37 = static_cast<std::uint8_t>(d_t37);
+                    slot.is_tsumogiri = is_tg ? 1U : 0U;
+                    slot.pad = after_call ? hydra3::tpu::kSnapFlagAfterCall : 0U;
+                    coh.last_disc_snap_mask[gu] =
+                        static_cast<std::uint8_t>(coh.last_disc_snap_mask[gu] | actor_bit);
+                }
+            } else if (
+                act == mahcu::kActionPon || act == mahcu::kActionPonRed ||
+                act == mahcu::kActionOpenKan || mahcu::is_chi_action(act) ||
+                mahcu::is_self_kan_action(act)
+            ) {
+                RiichiSnapSlot& slot = coh.riichi_snaps[gu][actor_u];
+                if (slot.valid == hydra3::tpu::kSnapLastDiscard) {
+                    slot.valid = hydra3::tpu::kSnapEmpty;
+                    slot.d_tile37 = 0U;
+                    slot.is_tsumogiri = 0U;
+                    slot.pad = 0U;
+                }
+                coh.last_disc_snap_mask[gu] =
+                    static_cast<std::uint8_t>(coh.last_disc_snap_mask[gu] & ~actor_bit);
             }
         }
 
         // 2. Pre-step post-Riichi Ankan invalidation.
         if ((coh.riichi_snap_mask[gu] & actor_bit) != 0U && mahcu::is_self_kan_action(act)) {
-            coh.riichi_snaps[gu][actor_u].valid = 0U;
+            coh.riichi_snaps[gu][actor_u].valid = hydra3::tpu::kSnapEmpty;
             coh.riichi_snap_mask[gu] =
                 static_cast<std::uint8_t>(coh.riichi_snap_mask[gu] & ~actor_bit);
         }
@@ -3631,7 +3683,8 @@ private:
         mahcu::step_with_seed(tables_, st, act, coh.seeds[gu], coh.deals[gu], ecfg_);
 
         // 3. Post-step kyoku-boundary / termination invalidation (0 cost when no active snaps).
-        if (coh.riichi_snap_mask[gu] != 0U || coh.riichi_pending_mask[gu] != 0U) {
+        if (coh.riichi_snap_mask[gu] != 0U || coh.riichi_pending_mask[gu] != 0U ||
+            coh.last_disc_snap_mask[gu] != 0U) {
             if (hydra3::tpu_host::vr2_detail::detect_kyoku_boundary(
                     st.terminated,
                     pre.round,

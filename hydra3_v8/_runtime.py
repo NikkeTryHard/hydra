@@ -153,11 +153,31 @@ def resolve_vgrp_ckpt_path(
     return path
 
 
+def is_nwm_b2_meta(meta: Mapping[str, str] | None) -> bool:
+    """Return True when checkpoint metadata uses normalized wait-mass (`norm_wait_mass`) b2."""
+    return str((meta or {}).get("b2_mode", "")).strip().lower() == "norm_wait_mass"
+
+
+def decode_b2_wait_probs_jax(logits: Any, *, is_nwm: bool) -> Any:
+    """Decode `b2_wait_logits [..., 34]` to wait probs (`NWM` simplex vs legacy `sigmoid`)."""
+    import jax
+    import jax.numpy as jnp
+
+    z_f32 = logits.astype(jnp.float32)
+    if is_nwm:
+        lse = jax.nn.logsumexp(z_f32, axis=-1, keepdims=True)
+        log_z = jnp.logaddexp(jnp.float32(0.0), lse)
+        return jnp.exp(z_f32 - log_z)
+    return jax.nn.sigmoid(z_f32)
+
+
 def resolve_b2_logit_bias(
     hero_meta: Mapping[str, str] | None = None,
     infonce_meta: Mapping[str, str] | None = None,
 ) -> float:
-    """Resolve `b2_logit_bias = -ln(b2_pos_weight)` from metadata (default `-ln(4)`)."""
+    """Resolve `b2_logit_bias = -ln(b2_pos_weight)` from metadata (`0.0` for NWM, default `-ln(4)`)."""
+    if is_nwm_b2_meta(hero_meta):
+        return 0.0
     if infonce_meta is not None and "b2_logit_bias" in infonce_meta:
         val = float(infonce_meta["b2_logit_bias"])
         if not math.isfinite(val):
@@ -166,8 +186,22 @@ def resolve_b2_logit_bias(
     if hero_meta is not None and "b2_pos_weight" in hero_meta:
         pw = float(hero_meta["b2_pos_weight"])
         if math.isfinite(pw) and pw > 0.0:
-            return -math.log(pw)
+            val = -math.log(pw)
+            return 0.0 if val == 0.0 else val
     return -math.log(4.0)
+
+
+def resolve_b2_danger_logit_bias(
+    hero_meta: Mapping[str, str] | None = None,
+    infonce_meta: Mapping[str, str] | None = None,
+) -> float:
+    """Resolve `b2_danger` logit bias: `-ln(b2_danger_pos_weight)` if present, else wait bias."""
+    if hero_meta is not None and "b2_danger_pos_weight" in hero_meta:
+        pw = float(hero_meta["b2_danger_pos_weight"])
+        if math.isfinite(pw) and pw > 0.0:
+            val = -math.log(pw)
+            return 0.0 if val == 0.0 else val
+    return resolve_b2_logit_bias(hero_meta=hero_meta, infonce_meta=infonce_meta)
 
 
 def weighted_pair_se_np(diff: np.ndarray, p_w: np.ndarray, n_eff: float) -> float:
@@ -1124,8 +1158,7 @@ def build_rollout_bucket_jits(
                     bf16_1d[cf : cf + ncf].reshape(b0, 32, CAND_FEAT_COLS_V73) if cf >= 0 else None
                 )
                 ev_u = tail_u32[me : me + b0 * max_ev].reshape(b0, max_ev)
-                db_u = tail_u32[md : md + b0 * 128]
-                db_i = lax.bitcast_convert_type(db_u, jnp.int8).reshape(b0, 32, 16)
+                db_u = tail_u32[md : md + b0 * 128].reshape(b0, 32, 4)
                 meta_i = lax.bitcast_convert_type(tail_u32[meta : meta + 2 * b0], jnp.int32)
                 lc = jnp.maximum(meta_i[b0 : 2 * b0], jnp.int32(1))
                 out = forward_model(
@@ -1135,7 +1168,8 @@ def build_rollout_bucket_jits(
                     tokens_ext_bf16=t_ext,
                     events_u32=ev_u,
                     event_lens=meta_i[:b0],
-                    desc_bk=db_i,
+                    desc_bk=None,
+                    desc_u32=db_u,
                     cand_feat_bf16=c_f,
                     legal_counts=lc,
                     return_dense_bk=True,
@@ -1160,6 +1194,8 @@ def build_root_actor_jit(
     *,
     oracle_belief: bool,
     want_encoded: bool,
+    is_nwm: bool = False,
+    b2_danger_bias: float = 0.0,
 ) -> Callable[..., Any]:
     """Compile root Actor forward JIT returning action logits plus optional belief/encoding."""
     import jax
@@ -1201,7 +1237,11 @@ def build_root_actor_jit(
             if out.b1_logits is not None:
                 res["b1_probs"] = jax.nn.softmax(out.b1_logits.astype(jnp.float32), axis=-2)
             if out.b2_wait_logits is not None:
-                res["b2_wait_probs"] = jax.nn.sigmoid(out.b2_wait_logits.astype(jnp.float32))
+                res["b2_wait_probs"] = decode_b2_wait_probs_jax(out.b2_wait_logits, is_nwm=is_nwm)
+            if out.b2_danger_logits is not None:
+                b2_d_lg = out.b2_danger_logits.astype(jnp.float32)
+                res["b2_danger_logits"] = b2_d_lg
+                res["b2_danger_probs"] = jax.nn.sigmoid(b2_d_lg + jnp.float32(b2_danger_bias))
             if want_encoded:
                 res["encoded"] = unpack_encoded_b39(out.encoded, int(tok.shape[0]))
         return res
@@ -1313,6 +1353,7 @@ class LoadedTpuSearchModels:
     infonce_params: Any
     infonce_use_physics: bool
     infonce_meta: dict[str, str] | None
+    b2_is_nwm: bool = False
 
 
 def load_tpu_search_models(
@@ -1409,8 +1450,15 @@ def load_tpu_search_models(
                 mext, pc, ops_p, buckets, wire_v
             )
 
+    b2_is_nwm = is_nwm_b2_meta(hero_meta)
+    b2_danger_bias = resolve_b2_danger_logit_bias(hero_meta=hero_meta, infonce_meta=ic_meta)
     root_jit = build_root_actor_jit(
-        hero_cfg, hero_ops, oracle_belief=bool(oracle_belief), want_encoded=use_ic
+        hero_cfg,
+        hero_ops,
+        oracle_belief=bool(oracle_belief),
+        want_encoded=use_ic,
+        is_nwm=b2_is_nwm,
+        b2_danger_bias=b2_danger_bias,
     )
     return LoadedTpuSearchModels(
         dev=dev,
@@ -1432,6 +1480,7 @@ def load_tpu_search_models(
         infonce_params=ic_params,
         infonce_use_physics=ic_phys,
         infonce_meta=ic_meta,
+        b2_is_nwm=b2_is_nwm,
     )
 
 
@@ -1804,6 +1853,7 @@ def sample_hard_worlds(
     snap_mask: np.ndarray | None = None,
     root_actor_fn: Callable[..., dict[str, Any]] | None = None,
     hero_buckets: Sequence[int] = (),
+    b2_is_nwm: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, SafeBayes, or InfoNCE."""
     g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
@@ -1822,16 +1872,21 @@ def sample_hard_worlds(
     k_sample = int(cfg.k_prop) if (use_ic or use_sqmc_s0) else k_w
     b1_in = None if b1_h is None else np.ascontiguousarray(b1_h, dtype=np.float32)
     b2_in = None if b2_h is None else np.ascontiguousarray(b2_h, dtype=np.float32)
+    eff_b2_is_nwm = (
+        bool(getattr(root_actor_fn, "b2_is_nwm", False)) if b2_is_nwm is None else bool(b2_is_nwm)
+    )
     sw_kw: dict[str, Any] = {
         "K": k_sample,
         "seed": seed_u64,
         "defensive_temp": 1.35,
         "defensive_count": 0,
         "genbutsu_3x34": extract_genbutsu_np(tok_h),
-        "b2_logit_bias": b2_logit_bias,
+        "b2_logit_bias": 0.0 if eff_b2_is_nwm else b2_logit_bias,
     }
     if bool(getattr(cfg, "constructive_tenpai", False)):
         sw_kw["constructive_tenpai"] = True
+    if eff_b2_is_nwm:
+        sw_kw["b2_is_nwm"] = True
     sw = mext.sample_conserved_worlds_b1_b2_batch(sp, sb_list, b1_in, b2_in, **sw_kw)
     telemetry.riichi_invalid_worlds += int(sw.get("raw_riichi_invalid", 0))
     w_raw = np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8)
@@ -2117,11 +2172,15 @@ def load_wave_ragged_compat(
     return n_act, False
 
 
-def make_root_actor_wrapper(models: LoadedTpuSearchModels) -> Callable[..., dict[str, Any]]:
-    """Wrap static root Actor JIT with single-device host-to-TPU staging."""
-    import jax
+class _RootActorWrapper:
+    """Callable root Actor staging wrapper carrying `b2_is_nwm` metadata for sampler dispatch."""
 
-    def _root_wrap(
+    def __init__(self, models: LoadedTpuSearchModels) -> None:
+        self._models = models
+        self.b2_is_nwm: bool = bool(models.b2_is_nwm or is_nwm_b2_meta(models.hero_meta))
+
+    def __call__(
+        self,
         tok: np.ndarray,
         ev: np.ndarray,
         el: np.ndarray,
@@ -2130,14 +2189,20 @@ def make_root_actor_wrapper(models: LoadedTpuSearchModels) -> Callable[..., dict
         te: np.ndarray | None,
         cf: np.ndarray | None,
     ) -> dict[str, Any]:
+        import jax
+
         args = (
             (tok, ev, el, db, lc, te, cf)
             if (te is not None and cf is not None)
             else (tok, ev, el, db, lc)
         )
-        return models.root_jit(models.hero_fwd_p, *jax.device_put(args, models.sharding))
+        m = self._models
+        return m.root_jit(m.hero_fwd_p, *jax.device_put(args, m.sharding))
 
-    return _root_wrap
+
+def make_root_actor_wrapper(models: LoadedTpuSearchModels) -> Callable[..., dict[str, Any]]:
+    """Wrap static root Actor JIT with single-device host-to-TPU staging."""
+    return _RootActorWrapper(models)
 
 
 def warmup_loaded_tpu_models(models: LoadedTpuSearchModels, ext_cfg: Any, cfg: Any) -> None:

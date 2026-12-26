@@ -1060,6 +1060,8 @@ def save_safetensors_numpy(
             meta_out["readout_tile_slots"] = str(int(cfg.readout_tile_slots))
         if cfg.uses_critic_perm24:
             meta_out["critic_perm24"] = "true"
+        if cfg.retro_event_pool:
+            meta_out["retro_event_pool"] = "true"
         if cfg.rec_core_len > 0 or cfg.rec_loops > 1 or cfg.rec_core_start != 0:
             meta_out["rec_core_start"] = str(int(cfg.rec_core_start))
             meta_out["rec_core_len"] = str(int(cfg.rec_core_len))

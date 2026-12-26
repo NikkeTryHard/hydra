@@ -188,6 +188,9 @@ class V72ModelConfig:
     enable_actor_q_pub_rank4: bool = False  # ABC-1b: Actor [4, W] on-policy Q_pub rank4 aux head
     enable_draw_cv37_head: bool = False  # VR-3 A6c: PrivQ detached 37-tile next-draw CV head
     critic_perm24: bool = False  # Opt-in PrivQ standalone 24-perm Birkhoff doubly-stochastic V head
+    retro_event_pool: bool = (
+        False  # Breakthrough #4: Retrospective Event Pooling on tile tokens 0..33
+    )
     readout_mode: str = READOUT_MODE_EDIT  # "edit_scorer" or "per_tile" (Mikiri shared readout)
     readout_tile_slots: int = 20  # Supported values: 16 or 20
 
@@ -389,6 +392,7 @@ class V72ModelConfig:
         enable_actor_q_pub_rank4: bool = False,
         enable_draw_cv37_head: bool = False,
         critic_perm24: bool = False,
+        retro_event_pool: bool | None = None,
         untie_loop_norms: bool | None = None,
         attnres_max_sources: int | None = None,
         pin_prelude_attnres: bool | None = None,
@@ -424,6 +428,8 @@ class V72ModelConfig:
             spec["attnres_max_sources"] = int(attnres_max_sources)
         if pin_prelude_attnres is not None:
             spec["pin_prelude_attnres"] = bool(pin_prelude_attnres)
+        if retro_event_pool is not None:
+            spec["retro_event_pool"] = bool(retro_event_pool)
         return cls(
             preset=name,
             is_priv_qcritic=is_priv_qcritic,
@@ -691,6 +697,7 @@ def infer_model_cfg_from_ckpt(
     enable_s3_equiv: bool | None = None,
     enable_qboost_4seat: bool | None = None,
     critic_perm24: bool | None = None,
+    retro_event_pool: bool | None = None,
     enable_graph_bias: bool = True,
     metadata: Mapping[str, Any] | None = None,
 ) -> V72ModelConfig:
@@ -756,6 +763,18 @@ def infer_model_cfg_from_ckpt(
     else:
         s3_eq_override = None
 
+    retro_override: bool | None
+    if retro_event_pool is not None:
+        retro_override = bool(retro_event_pool)
+    elif metadata is not None and "retro_event_pool" in metadata:
+        retro_override = str(metadata.get("retro_event_pool", "")).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+    else:
+        retro_override = None
+
     base = V72ModelConfig.from_preset(
         preset_eff,
         is_priv_qcritic=is_priv_qcritic,
@@ -771,6 +790,8 @@ def infer_model_cfg_from_ckpt(
         overrides["enable_attn_res"] = False
     if s3_eq_override is not None and base.enable_s3_equiv != s3_eq_override:
         overrides["enable_s3_equiv"] = s3_eq_override
+    if retro_override is not None and base.retro_event_pool != retro_override:
+        overrides["retro_event_pool"] = retro_override
     if base.directed_graph_bias != directed_gb:
         overrides["directed_graph_bias"] = directed_gb
     if base.enable_boardmix != has_bm:

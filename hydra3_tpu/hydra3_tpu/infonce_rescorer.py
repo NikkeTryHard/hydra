@@ -578,13 +578,34 @@ def detect_duplicate_negatives(worlds_all: jax.Array) -> jax.Array:
 def infonce_loss_and_metrics(
     scores: jax.Array,  # [G, 1 + K_neg] f32 (index 0 = w_true)
     *,
+    score_offset: jax.Array | None = None,  # [G, 1 + K_neg] f32 (e.g. eta * log_L_riichi)
     world_valid: jax.Array | None = None,  # [G, 1 + K_neg] bool/u8
     dup_neg_mask: jax.Array | None = None,  # [G, K_neg] bool (True => duplicate of w_true)
     label_smoothing: float = 0.02,
+    center_residual: bool = False,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
-    """Masked InfoNCE cross-entropy (`target=0`) with duplicate-negative exclusion & ranking stats."""
-    sc = scores.astype(jnp.float32)
-    G, K_all = sc.shape
+    """Masked InfoNCE cross-entropy (`target=0`) with duplicate-negative exclusion & ranking stats.
+
+    When `score_offset` is provided, optimizes `s_total = stop_gradient(score_offset) + scores`
+    so residual scoring trains with zero gradient flowing through the external offset. Requires
+    pure cross-entropy (`label_smoothing == 0.0`) so residual scoring cannot shrink against the
+    offset; set `center_residual=True` to zero-mean center `scores` over `cand_ok` (Theorem #11).
+    """
+    sc_res = scores.astype(jnp.float32)
+    off: jax.Array | None = None
+    if score_offset is not None:
+        off = jax.lax.stop_gradient(score_offset.astype(jnp.float32))
+        if off.shape != sc_res.shape:
+            raise ValueError(
+                f"score_offset shape {off.shape} must match scores shape {sc_res.shape}"
+            )
+        if float(label_smoothing) > 0.0:
+            raise ValueError(
+                "Residual InfoNCE with score_offset requires label_smoothing == 0.0 "
+                f"(got {float(label_smoothing)!r}); non-zero smoothing shrinks the residual "
+                "against the calibrated offset."
+            )
+    G, K_all = sc_res.shape
     if K_all < 2:
         raise ValueError(f"InfoNCE requires at least 2 candidates (1 true + >=1 neg), got {K_all}")
     K_neg = K_all - 1
@@ -606,6 +627,15 @@ def infonce_loss_and_metrics(
     n_valid_neg = jnp.sum(neg_ok.astype(jnp.int32), axis=-1)  # [G]
     row_active = true_ok & (n_valid_neg >= jnp.int32(1))
     cand_ok = jnp.concatenate([jnp.ones((G, 1), dtype=jnp.bool_), neg_ok], axis=1)
+    n_cand_f = jnp.maximum(jnp.sum(cand_ok.astype(jnp.float32), axis=-1, keepdims=True), 1.0)
+
+    if center_residual:
+        r_mean = (
+            jnp.sum(jnp.where(cand_ok, sc_res, jnp.float32(0.0)), axis=-1, keepdims=True) / n_cand_f
+        )
+        sc_res = jnp.where(cand_ok, sc_res - r_mean, jnp.float32(0.0))
+
+    sc = sc_res + off if off is not None else sc_res
 
     masked_sc = jnp.where(cand_ok, sc, jnp.float32(-1.0e30))
     mx = jnp.max(masked_sc, axis=-1, keepdims=True)
@@ -615,7 +645,6 @@ def infonce_loss_and_metrics(
     log_p = jnp.where(cand_ok, sc - (mx + jnp.log(sum_ex)), jnp.float32(0.0))
     probs = jnp.where(cand_ok, ex / sum_ex, jnp.float32(0.0))
 
-    n_cand_f = jnp.maximum(jnp.sum(cand_ok.astype(jnp.float32), axis=-1, keepdims=True), 1.0)
     eps_ls = jnp.float32(max(0.0, min(0.5, float(label_smoothing))))
     is_pos = jax.nn.one_hot(jnp.zeros((G,), dtype=jnp.int32), K_all, dtype=jnp.float32)
     tgt = jnp.where(
@@ -696,11 +725,13 @@ def infonce_train_step(
     worlds_all: jax.Array,
     world_phys_u32: jax.Array | None = None,
     *,
+    score_offset: jax.Array | None = None,
     world_valid: jax.Array | None = None,
     lr: jax.Array,
     rng: jax.Array | None = None,
     dropout_rate: float | None = None,
     label_smoothing: float = 0.02,
+    center_residual: bool = False,
     wd: float = 0.01,
     max_grad_norm: float = 1.0,
     beta1: float = 0.9,
@@ -723,9 +754,11 @@ def infonce_train_step(
         )
         return infonce_loss_and_metrics(
             sc,
+            score_offset=score_offset,
             world_valid=world_valid,
             dup_neg_mask=dup_neg,
             label_smoothing=label_smoothing,
+            center_residual=center_residual,
         )
 
     (_, metrics), grads = jax.value_and_grad(_loss_fn, has_aux=True)(params)
@@ -780,12 +813,24 @@ def infonce_train_step(
     return new_params, InfoNCEOptState(step=step_out, adam_m=new_m, adam_v=new_v), metrics
 
 
+def _parse_bool_meta(val: str) -> bool:
+    s = str(val).strip().lower()
+    if s in ("true", "1", "yes"):
+        return True
+    if s in ("false", "0", "no", ""):
+        return False
+    raise ValueError(f"Invalid boolean metadata value: {val!r}")
+
+
 def save_infonce_rescorer(
     path: str | Path,
     params: dict[str, jax.Array],
     cfg: InfoNCERescorerConfig,
     meta: dict[str, str] | None = None,
     wire_version: int | None = None,
+    *,
+    constructive_tenpai: bool | None = None,
+    safebayes_residual_eta: float | None = None,
 ) -> None:
     """Atomically write FP32 InfoNCE rescorer safetensors with full config metadata."""
     specs = expected_infonce_rescorer_specs(cfg)
@@ -795,16 +840,38 @@ def save_infonce_rescorer(
         raise KeyError(
             f"InfoNCE rescorer param key mismatch on save: missing={missing[:6]}, extra={extra[:6]}"
         )
+    meta_in = meta or {}
     wv = (
         int(wire_version)
         if wire_version is not None
-        else int((meta or {}).get("wire_version", WIRE_VERSION_V72))
+        else int(meta_in.get("wire_version", WIRE_VERSION_V72))
     )
     if wv not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
         raise ValueError(
             f"Unsupported wire_version={wv!r} on InfoNCE rescorer save "
             f"(expected {WIRE_VERSION_V72} or {WIRE_VERSION_V73})"
         )
+    ct_bool = (
+        bool(constructive_tenpai)
+        if constructive_tenpai is not None
+        else (
+            _parse_bool_meta(meta_in["constructive_tenpai"])
+            if "constructive_tenpai" in meta_in
+            else False
+        )
+    )
+    eta_val = (
+        float(safebayes_residual_eta)
+        if safebayes_residual_eta is not None
+        else float(meta_in.get("safebayes_residual_eta", "0.0"))
+    )
+    if not math.isfinite(eta_val):
+        raise ValueError(
+            f"safebayes_residual_eta must be finite on InfoNCE rescorer save, got {eta_val!r}"
+        )
+    if eta_val == 0.0:
+        eta_val = 0.0
+
     np_dict = params_to_numpy_f32(params)
     for k, shape in specs.items():
         if tuple(np_dict[k].shape) != shape:
@@ -822,12 +889,16 @@ def save_infonce_rescorer(
         "dropout": f"{float(cfg.dropout):.6f}",
         "rms_eps": f"{float(cfg.rms_eps):.12g}",
         "use_physics_feats": "1" if cfg.use_physics_feats else "0",
+        "constructive_tenpai": "true" if ct_bool else "false",
+        "safebayes_residual_eta": str(eta_val),
         "param_count": str(count_params(np_dict)),
         "git_sha": get_git_sha(),
     }
     if meta:
         full_meta.update({str(k): str(v) for k, v in meta.items()})
     full_meta["use_physics_feats"] = "1" if cfg.use_physics_feats else "0"
+    full_meta["constructive_tenpai"] = "true" if ct_bool else "false"
+    full_meta["safebayes_residual_eta"] = str(eta_val)
     full_meta["wire_version"] = str(wv)
     full_meta["max_events"] = str(MAX_EVENTS_V73 if wv >= WIRE_VERSION_V73 else MAX_EVENTS_V72)
     save_safetensors_numpy(path, np_dict, metadata=full_meta)

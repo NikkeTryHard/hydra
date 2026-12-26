@@ -794,13 +794,84 @@ def _unpack_oh128_chunk_into(
                 oh128_dst[pl.ds(row_k + q, 64), :] = oh
 
 
+def compute_next_info(events_u32: jax.Array, event_lens: jax.Array) -> jax.Array:
+    """Compute exact retrospective next-informative event index `[B, T]` int32.
+
+    For each valid event `t < lens[b]`:
+      - `t_last_valid = max(lens[b] - 1, 0)` (strictly `< lens[b]` when `lens[b] > 0`, never `T - 1`).
+      - If `kind[t] in {0, 9}` (`Pad` or `DoraReveal`): `next_info[b, t] = t_last_valid`.
+      - Else (`1 <= kind[t] <= 8`): smallest `t' >= start_search` with `t' < lens[b]`,
+        `rel_seat[t'] == rel_seat[t]`, and `kind[t'] in {1, 3, 4, 5, 6, 7, 8}` (`DiscTed`,
+        `Chi`, `Pon`, `Daiminkan`, `Kakan`, `Ankan`, `Riichi`; excluding `Pad=0`, `DiscTsumo=2`,
+        `DoraReveal=9`), where `start_search = t + 2` if `kind[t] == 8` (skips the paired
+        Riichi declaration discard at `t + 1`) else `t + 1`; falls back to `t_last_valid`.
+    Depends ONLY on `(rel_seat, kind, lens)` — 100% strictly S3 suit-equivariant.
+    """
+    B, T = events_u32.shape
+    packed = events_u32.astype(jnp.uint32)
+    lens = jnp.clip(event_lens.astype(jnp.int32), 0, T)
+    t_last = jnp.maximum(lens - jnp.int32(1), jnp.int32(0))  # [B] i32
+
+    rel_seat = (packed & jnp.uint32(3)).astype(jnp.int32)  # [B, T]
+    raw_kind = ((packed >> jnp.uint32(2)) & jnp.uint32(15)).astype(jnp.int32)
+    kind = jnp.where(raw_kind > 9, 0, raw_kind)  # [B, T]
+
+    t_idx = jnp.arange(T, dtype=jnp.int32)[None, :]  # [1, T]
+    t_valid = t_idx < lens[:, None]  # [B, T]
+    is_info_any = t_valid & (kind >= 1) & (kind <= 8) & (kind != 2)  # [B, T]
+
+    t_idx_tb = jnp.arange(T, dtype=jnp.int32)[:, None]  # [T, 1]
+    t_last_1b = t_last[None, :]  # [1, B]
+    rel_tb = jnp.swapaxes(rel_seat, 0, 1)  # [T, B]
+    info_tb = jnp.swapaxes(is_info_any, 0, 1)  # [T, B]
+    seats_4 = jnp.arange(4, dtype=jnp.int32)[:, None, None]  # [4, 1, 1]
+    is_info_4tb = info_tb[None, :, :] & (rel_tb[None, :, :] == seats_4)  # [4, T, B]
+    cand_4tb = jnp.where(is_info_4tb, t_idx_tb[None, :, :], t_last_1b[None, :, :])
+
+    # Parallel reverse suffix-min: next_ge[s, t, b] = min {t' >= t : is_info[s, t', b]} U {t_last[b]}
+    next_ge_4tb = lax.associative_scan(jnp.minimum, cand_4tb, axis=1, reverse=True)
+
+    pad1 = jnp.broadcast_to(t_last_1b[None, :, :], (4, 1, B))
+    next_p1_4tb = jnp.concatenate([next_ge_4tb[:, 1:, :], pad1], axis=1) if T >= 1 else next_ge_4tb
+    if T >= 2:
+        pad2 = jnp.broadcast_to(t_last_1b[None, :, :], (4, 2, B))
+        next_p2_4tb = jnp.concatenate([next_ge_4tb[:, 2:, :], pad2], axis=1)
+    else:
+        next_p2_4tb = jnp.broadcast_to(t_last_1b[None, :, :], (4, T, B))
+
+    s0 = rel_tb == 0
+    s1 = rel_tb == 1
+    s2 = rel_tb == 2
+    p1_tb = jnp.where(
+        s0,
+        next_p1_4tb[0],
+        jnp.where(s1, next_p1_4tb[1], jnp.where(s2, next_p1_4tb[2], next_p1_4tb[3])),
+    )
+    p2_tb = jnp.where(
+        s0,
+        next_p2_4tb[0],
+        jnp.where(s1, next_p2_4tb[1], jnp.where(s2, next_p2_4tb[2], next_p2_4tb[3])),
+    )
+    kind_tb = jnp.swapaxes(kind, 0, 1)
+    t_valid_tb = jnp.swapaxes(t_valid, 0, 1)
+
+    is_player_ev = t_valid_tb & (kind_tb >= 1) & (kind_tb <= 8)
+    next_tb = jnp.where(
+        is_player_ev,
+        jnp.where(kind_tb == 8, p2_tb, p1_tb),
+        t_last_1b,
+    )
+    return jnp.swapaxes(next_tb, 0, 1)
+
+
 def _pack_scatter_meta_n(
     ev_n: jax.Array,  # [N, 128] u32 (N % 8 == 0)
     ln_n: jax.Array,  # [N, 128] i32 (N % 8 == 0)
     *,
     t_total: int = _T_TOTAL,
+    retro_event_pool: bool = False,
 ) -> jax.Array:
-    """Bit-pack `(face+1) | (seat_code<<6) | (1<<9)` into u32 (`0` iff invalid)."""
+    """Bit-pack `(face+1) | (seat_code<<6) | (1<<9) [| ((next_info+1)<<10)]` into u32 (`0` iff invalid)."""
     u32 = jnp.uint32
     t128 = jnp.arange(128, dtype=jnp.int32)[None, :]
     t_act = (t128 < ln_n) & (t128 < t_total)
@@ -816,7 +887,11 @@ def _pack_scatter_meta_n(
     sc_valid = t_act & (kind != 0)
     # DoraReveal (kind == 9) skips seat tokens 34..37
     seat_code = jnp.where(kind <= 8, rel_seat + 1, 0)
-    packed = ((face + 1) | (seat_code << 6) | (1 << 9)).astype(u32)
+    if retro_event_pool:
+        next_idx = ((ev_n >> u32(22)) & u32(0x7F)).astype(jnp.int32)
+        packed = ((face + 1) | (seat_code << 6) | (1 << 9) | ((next_idx + 1) << 10)).astype(u32)
+    else:
+        packed = ((face + 1) | (seat_code << 6) | (1 << 9)).astype(u32)
     return jnp.where(sc_valid, packed, u32(0))
 
 
@@ -866,6 +941,81 @@ def _build_3g_scatter_tables() -> tuple[
     return sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f
 
 
+def _build_3g_retro_masks() -> tuple[
+    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array
+]:
+    """Static `(1, 128)` f32 tile (`0..33`) and seat/match (`34..38`) masks for 3 packed games."""
+    c = jnp.arange(128, dtype=jnp.int32)[None, :]
+    t0 = (c < 34).astype(jnp.float32)
+    sm0 = ((c >= 34) & (c < 39)).astype(jnp.float32)
+    t1 = ((c >= 40) & (c < 74)).astype(jnp.float32)
+    sm1 = ((c >= 74) & (c < 79)).astype(jnp.float32)
+    t2 = ((c >= 80) & (c < 114)).astype(jnp.float32)
+    sm2 = ((c >= 114) & (c < 119)).astype(jnp.float32)
+    return t0, sm0, t1, sm1, t2, sm2
+
+
+def _apply_retro_slot0_3g(
+    p_n: jax.Array,  # [N, 128] u32 with (next_info + 1) packed in bits 10..16
+    i0: int,
+    i1: int,
+    i2: int | None,
+    ab_buf,  # [2, ab_rows, 256] mat_dtype
+    hp_buf,  # [2, ab_rows, 128] mat_dtype; [slot, 0:128, :] temporarily holds M_mean_3g
+    z_t_h: jax.Array,
+    slot: int,
+    *,
+    t_total: int,
+    mat_dtype: Any,
+) -> None:
+    """Populate slot-0 `ab_buf` with `W_retro = (S - I)^T M_mean` on tile cols `0..33` only.
+
+    Reuses `hp_buf[slot, 0:128, :]` (overwritten immediately afterward by `h_stage`) so this
+    requires `0` extra VMEM, `0` extra HBM, and `<= 18` peak VREGs across `T in {72, 96, 112}`.
+    Seat cols `34..37` and Match col `38` retain exact `M_mean`.
+    """
+    u32 = jnp.uint32
+    dot_kw: dict[str, Any] = (
+        {"precision": lax.Precision.HIGHEST}
+        if mat_dtype == jnp.float32
+        else {"preferred_element_type": jnp.float32}
+    )
+    t0_m, sm0_m, t1_m, sm1_m, t2_m, sm2_m = _build_3g_retro_masks()
+    u_step = 40 if t_total == _T_TOTAL else 48
+    u_ranges = tuple((u0, min(u0 + u_step, t_total)) for u0 in range(0, t_total, u_step))
+
+    for g_idx, i_g, tile_m, sm_m in (
+        (0, i0, t0_m, sm0_m),
+        (1, i1, t1_m, sm1_m),
+        (2, i2, t2_m, sm2_m),
+    ):
+        g_off = g_idx * t_total
+        if i_g is None:
+            for u0, u1 in u_ranges:
+                ab_buf[slot, g_off + u0 : g_off + u1, 0:128] = z_t_h[0 : u1 - u0, :]
+            continue
+        p_row = p_n[i_g : i_g + 1, :]  # [1, 128] u32
+        for u0, u1 in u_ranges:
+            uh = u1 - u0
+            p_h = jnp.broadcast_to(p_row, (uh, 128))
+            nc_h = ((p_h >> u32(10)) & u32(0x7F)).astype(jnp.int32)
+            u_col = lax.broadcasted_iota(jnp.int32, (uh, 128), 0) + u0
+            t_row = lax.broadcasted_iota(jnp.int32, (uh, 128), 1)
+            is_next = (u_col + 1 == nc_h).astype(jnp.float32)
+            is_self = ((u_col == t_row) & (nc_h != 0)).astype(jnp.float32)
+            s_diff_t = (is_next - is_self).astype(mat_dtype)  # [uh, 128]
+            w_retro_h = lax.dot_general(
+                s_diff_t,
+                hp_buf[slot, 0:128, :],
+                (((1,), (0,)), ((), ())),
+                **dot_kw,
+            )  # [uh, 128] f32
+            m_h = hp_buf[slot, u0:u1, :].astype(jnp.float32)
+            ab_buf[slot, g_off + u0 : g_off + u1, 0:128] = (w_retro_h * tile_m + m_h * sm_m).astype(
+                mat_dtype
+            )
+
+
 def _build_a_both_3g_T_into(
     p_n: jax.Array,  # [N, 128] u32 bit-packed scatter metadata
     i0: int,
@@ -887,6 +1037,7 @@ def _build_a_both_3g_T_into(
     *,
     t_total: int = _T_TOTAL,
     mat_dtype: Any = jnp.bfloat16,
+    retro_event_pool: bool = False,
 ) -> None:
     """1-XLU zero-spill 3-game scatter matrix builder with baked `inv_cnt` (`T in {72, 96, 112}`).
 
@@ -895,6 +1046,9 @@ def _build_a_both_3g_T_into(
     - For `t_total > 72` (`96`, `112`): uses 2-half `(48, 128)` sub-tiling (`<= 6` VREGs/tile,
       staging exact `{0.0, 1.0}` `a_h` in `ab_buf[slot, r0:r1, 128:256]` between Pass 1 and Pass 2
       so peak VREGs stay `<= 15 / 32` with `0` extra VMEM and `0` VREG spills).
+    - When `retro_event_pool=True`: replaces slot-0 tile cols `0..33` with `W_retro = (S - I)^T M_mean`
+      using `hp_buf[slot, 0:128, :]` as zero-extra-VMEM scratch while keeping Seat/Match cols `34..38`
+      and slot-1 `M_last` bit-identical.
     """
     p0_40 = jnp.broadcast_to(p_n[i0 : i0 + 1, :], (40, 128))
     p1_40 = jnp.broadcast_to(p_n[i1 : i1 + 1, :], (40, 128))
@@ -910,9 +1064,25 @@ def _build_a_both_3g_T_into(
         cnt = jnp.sum(a72.astype(jnp.float32), axis=0, keepdims=True)  # [1, 128] f32
         inv = lax.reciprocal(jnp.maximum(cnt, 1.0))  # [1, 128] f32
         a_sum_f = jnp.where(a72, inv, 0.0)  # [72, 128] f32
-        ab_buf[slot, 0:t_total, 0:128] = (a_sum_f * gm0_f).astype(mat_dtype)
-        ab_buf[slot, t_total : 2 * t_total, 0:128] = (a_sum_f * gm1_f).astype(mat_dtype)
-        ab_buf[slot, 2 * t_total : 3 * t_total, 0:128] = (a_sum_f * gm2_f).astype(mat_dtype)
+        if retro_event_pool:
+            hp_buf[slot, 0:t_total, :] = a_sum_f.astype(mat_dtype)
+            hp_buf[slot, t_total:128, :] = jnp.zeros((128 - t_total, 128), dtype=mat_dtype)
+            _apply_retro_slot0_3g(
+                p_n,
+                i0,
+                i1,
+                i2,
+                ab_buf,
+                hp_buf,
+                z_t_h,
+                slot,
+                t_total=t_total,
+                mat_dtype=mat_dtype,
+            )
+        else:
+            ab_buf[slot, 0:t_total, 0:128] = (a_sum_f * gm0_f).astype(mat_dtype)
+            ab_buf[slot, t_total : 2 * t_total, 0:128] = (a_sum_f * gm1_f).astype(mat_dtype)
+            ab_buf[slot, 2 * t_total : 3 * t_total, 0:128] = (a_sum_f * gm2_f).astype(mat_dtype)
 
         # Last-event selector (pure axis=0 sublane max, ZERO XLU!)
         rt72 = lax.broadcasted_iota(jnp.int32, (t_total, 128), 0)
@@ -948,11 +1118,14 @@ def _build_a_both_3g_T_into(
     for r0, r1 in sub_ranges:
         a_h_f = ab_buf[slot, r0:r1, 128:256].astype(jnp.float32)
         a_sum_f = a_h_f * inv
-        ab_buf[slot, r0:r1, 0:128] = (a_sum_f * gm0_f).astype(mat_dtype)
-        ab_buf[slot, t_total + r0 : t_total + r1, 0:128] = (a_sum_f * gm1_f).astype(mat_dtype)
-        ab_buf[slot, 2 * t_total + r0 : 2 * t_total + r1, 0:128] = (a_sum_f * gm2_f).astype(
-            mat_dtype
-        )
+        if retro_event_pool:
+            hp_buf[slot, r0:r1, :] = a_sum_f.astype(mat_dtype)
+        else:
+            ab_buf[slot, r0:r1, 0:128] = (a_sum_f * gm0_f).astype(mat_dtype)
+            ab_buf[slot, t_total + r0 : t_total + r1, 0:128] = (a_sum_f * gm1_f).astype(mat_dtype)
+            ab_buf[slot, 2 * t_total + r0 : 2 * t_total + r1, 0:128] = (a_sum_f * gm2_f).astype(
+                mat_dtype
+            )
 
         rt_h = lax.broadcasted_iota(jnp.int32, (r1 - r0, 128), 0) + r0
         a_last_f = jnp.where(rt_h == t_last, a_h_f, 0.0)
@@ -960,6 +1133,21 @@ def _build_a_both_3g_T_into(
         ab_buf[slot, t_total + r0 : t_total + r1, 128:256] = (a_last_f * gm1_f).astype(mat_dtype)
         ab_buf[slot, 2 * t_total + r0 : 2 * t_total + r1, 128:256] = (a_last_f * gm2_f).astype(
             mat_dtype
+        )
+
+    if retro_event_pool:
+        hp_buf[slot, t_total:128, :] = jnp.zeros((128 - t_total, 128), dtype=mat_dtype)
+        _apply_retro_slot0_3g(
+            p_n,
+            i0,
+            i1,
+            i2,
+            ab_buf,
+            hp_buf,
+            z_t_h,
+            slot,
+            t_total=t_total,
+            mat_dtype=mat_dtype,
         )
 
     for r0, r1 in sub_ranges:
@@ -1032,6 +1220,7 @@ def _fused_event_gru_fwd_pallas(
     fp32_matmul: bool = False,
     interpret: bool = False,
     lp_scheduler: bool | None = None,
+    retro_event_pool: bool = False,
 ) -> tuple[jax.Array, jax.Array | None]:
     assert t_total in _SUPPORTED_T_TOTALS, f"Unsupported Event-GRU t_total={t_total}"
     n_chunks = t_total // _T_CHUNK
@@ -1302,6 +1491,7 @@ def _fused_event_gru_fwd_pallas(
                 0,
                 t_total=t_total,
                 mat_dtype=mat_dtype,
+                retro_event_pool=retro_event_pool,
             )
             _build_a_both_3g_T_into(
                 p_n,
@@ -1323,6 +1513,7 @@ def _fused_event_gru_fwd_pallas(
                 1,
                 t_total=t_total,
                 mat_dtype=mat_dtype,
+                retro_event_pool=retro_event_pool,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -1346,7 +1537,10 @@ def _fused_event_gru_fwd_pallas(
                         h_target[t0:t1, pl.ds(b0 + c8 * 8, 8), :], 0, 1
                     )
             p24 = _pack_scatter_meta_n(
-                ev_ref[pl.ds(b0, 24), :], lens_ref[pl.ds(b0, 24), :], t_total=t_total
+                ev_ref[pl.ds(b0, 24), :],
+                lens_ref[pl.ds(b0, 24), :],
+                t_total=t_total,
+                retro_event_pool=retro_event_pool,
             )
             _run_dual_3g_pair_eg(p24, 0, 0, 1, 2, 3, 4, 5)
             _run_dual_3g_pair_eg(p24, 240, 6, 7, 8, 9, 10, 11)
@@ -1367,7 +1561,12 @@ def _fused_event_gru_fwd_pallas(
                 h_stage[c8 * 8 : (c8 + 1) * 8, t0:t1, :] = jnp.swapaxes(
                     h_target[t0:t1, pl.ds(b_tail + c8 * 8, 8), :], 0, 1
                 )
-        p_tail = _pack_scatter_meta_n(ev_ref[b_tail:bt, :], lens_ref[b_tail:bt, :], t_total=t_total)
+        p_tail = _pack_scatter_meta_n(
+            ev_ref[b_tail:bt, :],
+            lens_ref[b_tail:bt, :],
+            t_total=t_total,
+            retro_event_pool=retro_event_pool,
+        )
         n_r2 = 2 * _SEQ_PAD  # 80
         if rem == 16:
             _run_dual_3g_pair_eg(p_tail, 0, 0, 1, 2, 3, 4, 5)
@@ -1392,6 +1591,7 @@ def _fused_event_gru_fwd_pallas(
                 0,
                 t_total=t_total,
                 mat_dtype=mat_dtype,
+                retro_event_pool=retro_event_pool,
             )
             _build_a_both_3g_T_into(
                 p_tail,
@@ -1413,6 +1613,7 @@ def _fused_event_gru_fwd_pallas(
                 1,
                 t_total=t_total,
                 mat_dtype=mat_dtype,
+                retro_event_pool=retro_event_pool,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -1450,6 +1651,7 @@ def _fused_event_gru_fwd_pallas(
                 0,
                 t_total=t_total,
                 mat_dtype=mat_dtype,
+                retro_event_pool=retro_event_pool,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -1634,6 +1836,7 @@ def _fused_event_gru_bwd_pallas(
     fp32_matmul: bool = False,
     interpret: bool = False,
     lp_scheduler: bool | None = None,
+    retro_event_pool: bool = False,
 ):
     t_eff = int(h_all_tb.shape[0]) if t_total is None else int(t_total)
     assert t_eff in _SUPPORTED_T_TOTALS, f"Unsupported Event-GRU t_total={t_eff}"
@@ -1807,6 +2010,7 @@ def _fused_event_gru_bwd_pallas(
                 0,
                 t_total=t_eff,
                 mat_dtype=mat_dtype,
+                retro_event_pool=retro_event_pool,
             )
             _build_a_both_3g_T_into(
                 p_n,
@@ -1828,6 +2032,7 @@ def _fused_event_gru_bwd_pallas(
                 1,
                 t_total=t_eff,
                 mat_dtype=mat_dtype,
+                retro_event_pool=retro_event_pool,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -1876,7 +2081,10 @@ def _fused_event_gru_bwd_pallas(
                         h_all_ref[t0:t1, pl.ds(b0 + c8 * 8, 8), :], 0, 1
                     )
             p24 = _pack_scatter_meta_n(
-                ev_ref[pl.ds(b0, 24), :], lens_ref[pl.ds(b0, 24), :], t_total=t_eff
+                ev_ref[pl.ds(b0, 24), :],
+                lens_ref[pl.ds(b0, 24), :],
+                t_total=t_eff,
+                retro_event_pool=retro_event_pool,
             )
             _run_dual_3g_bwd_pair_eg(p24, 0, 0, 1, 2, 3, 4, 5)
             _run_dual_3g_bwd_pair_eg(p24, 240, 6, 7, 8, 9, 10, 11)
@@ -1910,7 +2118,12 @@ def _fused_event_gru_bwd_pallas(
                 h_stage[c8 * 8 : (c8 + 1) * 8, t0:t1, :] = jnp.swapaxes(
                     h_all_ref[t0:t1, pl.ds(b_tail + c8 * 8, 8), :], 0, 1
                 )
-        p_tail = _pack_scatter_meta_n(ev_ref[b_tail:bt, :], lens_ref[b_tail:bt, :], t_total=t_eff)
+        p_tail = _pack_scatter_meta_n(
+            ev_ref[b_tail:bt, :],
+            lens_ref[b_tail:bt, :],
+            t_total=t_eff,
+            retro_event_pool=retro_event_pool,
+        )
         n_r2 = 2 * _SEQ_PAD  # 80
         if rem == 16:
             _run_dual_3g_bwd_pair_eg(p_tail, 0, 0, 1, 2, 3, 4, 5)
@@ -1935,6 +2148,7 @@ def _fused_event_gru_bwd_pallas(
                 0,
                 t_total=t_eff,
                 mat_dtype=mat_dtype,
+                retro_event_pool=retro_event_pool,
             )
             _build_a_both_3g_T_into(
                 p_tail,
@@ -1956,6 +2170,7 @@ def _fused_event_gru_bwd_pallas(
                 1,
                 t_total=t_eff,
                 mat_dtype=mat_dtype,
+                retro_event_pool=retro_event_pool,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -2013,6 +2228,7 @@ def _fused_event_gru_bwd_pallas(
                 0,
                 t_total=t_eff,
                 mat_dtype=mat_dtype,
+                retro_event_pool=retro_event_pool,
             )
             tb0 = lax.dot_general(
                 ab_buf[0, :, :], hp_buf[0, :, :], (((0,), (0,)), ((), ())), **dot_kw
@@ -2450,6 +2666,7 @@ def _prep_fused_inputs(
     w_out_proj: jax.Array,
     *,
     fp32_matmul: bool = False,
+    retro_event_pool: bool = False,
 ):
     B, T = events_u32.shape
     t_total = int(T)
@@ -2459,7 +2676,14 @@ def _prep_fused_inputs(
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     zero_m = jnp.float32(0.0) if fp32_matmul else jnp.bfloat16(0.0)
 
-    ev_bt_128 = jnp.pad(events_u32.astype(jnp.uint32), ((0, b_pad - B), (0, 128 - t_total)))
+    ev_u32 = events_u32.astype(jnp.uint32)
+    if retro_event_pool:
+        next_info = compute_next_info(ev_u32, event_lens)
+        # Pack next_info (0..T-1 < 128) into unused reserved bits 22..28 so Bwd gets it for 0 HBM!
+        ev_u32 = (ev_u32 & jnp.uint32(0xE03FFFFF)) | (
+            (next_info.astype(jnp.uint32) & jnp.uint32(0x7F)) << jnp.uint32(22)
+        )
+    ev_bt_128 = jnp.pad(ev_u32, ((0, b_pad - B), (0, 128 - t_total)))
     l_pad = jnp.clip(event_lens.astype(jnp.int32), 0, t_total)
     if b_pad > B:
         l_pad = jnp.pad(l_pad, (0, b_pad - B))
@@ -2501,6 +2725,7 @@ def make_event_gru_fused_vmem_op(
     fp32_matmul: bool = False,
     lp_scheduler: bool | None = None,
     return_padded_40: bool = False,
+    retro_event_pool: bool = False,
 ):
     """Build Pass-3 fully VMEM-fused Event-GRU operator with exact `@jax.custom_vjp`.
 
@@ -2562,6 +2787,7 @@ def make_event_gru_fused_vmem_op(
             gru_bh,
             w_out_proj,
             fp32_matmul=fp32_matmul,
+            retro_event_pool=retro_event_pool,
         )
         out_pad, _ = _fused_event_gru_fwd_pallas(
             ev_bt_128,
@@ -2582,6 +2808,7 @@ def make_event_gru_fused_vmem_op(
             fp32_matmul=fp32_matmul,
             interpret=interpret,
             lp_scheduler=lp_scheduler,
+            retro_event_pool=retro_event_pool,
         )
         return out_pad if return_padded_40 else out_pad[:B, :_SEQ_LEN, :]
 
@@ -2630,6 +2857,7 @@ def make_event_gru_fused_vmem_op(
             gru_bh,
             w_out_proj,
             fp32_matmul=fp32_matmul,
+            retro_event_pool=retro_event_pool,
         )
         out_pad, h_all_tb = _fused_event_gru_fwd_pallas(
             ev_bt_128,
@@ -2650,6 +2878,7 @@ def make_event_gru_fused_vmem_op(
             fp32_matmul=fp32_matmul,
             interpret=interpret,
             lp_scheduler=lp_scheduler,
+            retro_event_pool=retro_event_pool,
         )
         dt_carriers = tuple(
             jnp.empty((0,), dtype=a.dtype)
@@ -2747,6 +2976,7 @@ def make_event_gru_fused_vmem_op(
             fp32_matmul=fp32_matmul,
             interpret=interpret,
             lp_scheduler=lp_scheduler,
+            retro_event_pool=retro_event_pool,
         )
         grads = (
             demb_128[:_EMB_ROWS, :],
@@ -2764,17 +2994,27 @@ def make_event_gru_fused_vmem_op(
         return (None, None, *typed_grads)
 
     _fused_op.defvjp(_fwd, _bwd)
+    _fused_op.retro_event_pool = bool(retro_event_pool)  # type: ignore[attr-defined]
     if not return_padded_40:
         _fused_op.padded_40 = make_event_gru_fused_vmem_op(  # type: ignore[attr-defined]
             interpret=interpret,
             fp32_matmul=fp32_matmul,
             lp_scheduler=lp_scheduler,
             return_padded_40=True,
+            retro_event_pool=retro_event_pool,
+        )
+    if not retro_event_pool:
+        _fused_op.retro = make_event_gru_fused_vmem_op(  # type: ignore[attr-defined]
+            interpret=interpret,
+            fp32_matmul=fp32_matmul,
+            lp_scheduler=lp_scheduler,
+            return_padded_40=return_padded_40,
+            retro_event_pool=True,
         )
     return _fused_op
 
 
-_CACHED_FUSED_OPS: dict[tuple[bool, bool, bool | None, bool], Any] = {}
+_CACHED_FUSED_OPS: dict[tuple[bool, bool, bool | None, bool, bool], Any] = {}
 
 
 def event_gru_fused_vmem(
@@ -2788,20 +3028,23 @@ def event_gru_fused_vmem(
     op: Any = None,
     lp_scheduler: bool | None = None,
     return_padded_40: bool = False,
+    retro_event_pool: bool = False,
 ) -> jax.Array | tuple[jax.Array, dict[str, jax.Array]]:
     """Drop-in Pass-3 VMEM-fused full Event-GRU entrypoint matching `model.event_gru_forward`.
 
     Args:
         params: Model parameter dict containing `event_gru.*` weights.
-        events_u32: `[B, 72]` uint32 packed PublicEventV72 stream.
-        event_lens: `[B]` int32 active event lengths in `0..72`.
-        save_cache: If True, also returns `{"h_all_tb": [72, B, 128]}` for diagnostics.
+        events_u32: `[B, T]` uint32 packed PublicEventV72 stream (`T in {72, 96, 112}`).
+        event_lens: `[B]` int32 active event lengths in `0..T`.
+        save_cache: If True, also returns `{"h_all_tb": [T, B, 128]}` for diagnostics.
         fp32_matmul: Optional pure-FP32 mode for exact numerical verification (default False = BF16 MXU).
         interpret: Run Pallas kernel under CPU interpret mode (`detect_races=True`).
         op: Optional pre-built operator from `make_event_gru_fused_vmem_op(interpret=...)`.
         lp_scheduler: Optional override for `make_tpu_compiler_params(lp_scheduler=...)`.
         return_padded_40: If True, returns `[B_pad, 40, W]` directly (zero slice in Fwd & zero
             39->40 pad in Bwd, for direct handoff into `stem_pack_3g_vmem`).
+        retro_event_pool: If True, enables Breakthrough #4 Retrospective Event Pooling on tile
+            tokens `0..33` (`W_retro = (S - I)^T M_mean` in slot 0; Seat/Match & slot 1 unchanged).
 
     Returns:
         `eg_proj` of shape `[B, 39, W]` (or `[B_pad, 40, W]` if `return_padded_40=True`),
@@ -2839,6 +3082,7 @@ def event_gru_fused_vmem(
             params["event_gru.gru_bh"],
             params["event_gru.w_out_proj"],
             fp32_matmul=fp32_matmul,
+            retro_event_pool=retro_event_pool,
         )
         out_pad, h_all_tb = _fused_event_gru_fwd_pallas(
             ev_bt_128,
@@ -2859,13 +3103,22 @@ def event_gru_fused_vmem(
             fp32_matmul=fp32_matmul,
             interpret=interpret,
             lp_scheduler=lp_scheduler,
+            retro_event_pool=retro_event_pool,
         )
         assert h_all_tb is not None
         out_ret = out_pad if return_padded_40 else out_pad[:B, :_SEQ_LEN, :]
         return out_ret, {"h_all_tb": h_all_tb[:, :B, :]}
 
+    if op is not None and retro_event_pool and (not getattr(op, "retro_event_pool", False)):
+        op = getattr(op, "retro", None)
     if op is None:
-        key = (bool(interpret), bool(fp32_matmul), lp_scheduler, bool(return_padded_40))
+        key = (
+            bool(interpret),
+            bool(fp32_matmul),
+            lp_scheduler,
+            bool(return_padded_40),
+            bool(retro_event_pool),
+        )
         op = _CACHED_FUSED_OPS.get(key)
         if op is None:
             op = make_event_gru_fused_vmem_op(
@@ -2873,6 +3126,7 @@ def event_gru_fused_vmem(
                 fp32_matmul=fp32_matmul,
                 lp_scheduler=lp_scheduler,
                 return_padded_40=return_padded_40,
+                retro_event_pool=retro_event_pool,
             )
             _CACHED_FUSED_OPS[key] = op
     elif return_padded_40 and hasattr(op, "padded_40"):
@@ -2894,6 +3148,7 @@ def event_gru_fused_vmem(
 
 
 __all__ = [
+    "compute_next_info",
     "event_gru_fused_vmem",
     "make_event_gru_fused_vmem_op",
     "make_event_gru_vmem_op",

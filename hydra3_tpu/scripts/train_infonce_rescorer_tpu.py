@@ -25,6 +25,7 @@ import os
 import signal
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -64,11 +65,28 @@ from hydra3_tpu.rl_loss import sample_gumbel_actions_dense_bk
 from hydra3_tpu.safetensors_io import (
     count_params,
     get_git_sha,
+    load_safetensors_metadata,
     load_safetensors_params,
     params_to_numpy_f32,
 )
 from jax import lax
 from safetensors import safe_open as st_safe_open
+
+try:
+    from hydra3_v8._runtime import decode_b2_wait_probs_jax, is_nwm_b2_meta
+except ImportError:
+
+    def is_nwm_b2_meta(meta: Mapping[str, str] | None) -> bool:
+        return str((meta or {}).get("b2_mode", "")).strip().lower() == "norm_wait_mass"
+
+    def decode_b2_wait_probs_jax(logits: Any, *, is_nwm: bool) -> Any:
+        z_f32 = logits.astype(jnp.float32)
+        if is_nwm:
+            lse = jax.nn.logsumexp(z_f32, axis=-1, keepdims=True)
+            log_z = jnp.logaddexp(jnp.float32(0.0), lse)
+            return jnp.exp(z_f32 - log_z)
+        return jax.nn.sigmoid(z_f32)
+
 
 FORBIDDEN_EVAL_SEEDS: frozenset[int] = frozenset((81000, 91000))
 
@@ -195,11 +213,19 @@ def sample_worlds_batch_b1b2(
     defensive_temp: float,
     defensive_count: int,
     b2_logit_bias: float,
+    constructive_tenpai: bool = False,
+    b2_is_nwm: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Call `_mahcu_tpu_ext.sample_conserved_worlds_b1_b2_batch` with `b2_logit_bias` fallback."""
     b1_c = np.ascontiguousarray(b1_probs, dtype=np.float32)
     b2_c = np.ascontiguousarray(b2_wait_probs, dtype=np.float32)
     gb_c = np.ascontiguousarray(genbutsu_3x34, dtype=np.uint8)
+    extra_kw: dict[str, Any] = {}
+    if bool(constructive_tenpai):
+        extra_kw["constructive_tenpai"] = True
+    if bool(b2_is_nwm):
+        extra_kw["b2_is_nwm"] = True
+    eff_bias = 0.0 if bool(b2_is_nwm) else float(b2_logit_bias)
     try:
         sw = mext.sample_conserved_worlds_b1_b2_batch(
             sp,
@@ -212,10 +238,13 @@ def sample_worlds_batch_b1b2(
             defensive_count=int(defensive_count),
             genbutsu_3x34=gb_c,
             enable_non_riichi_shanten_match=True,
-            b2_logit_bias=float(b2_logit_bias),
+            b2_logit_bias=eff_bias,
+            **extra_kw,
         )
     except TypeError:
-        b2_adj = _apply_b2_logit_bias_probs_np(b2_c, b2_logit_bias)
+        if bool(constructive_tenpai) or bool(b2_is_nwm):
+            raise
+        b2_adj = _apply_b2_logit_bias_probs_np(b2_c, eff_bias)
         sw = mext.sample_conserved_worlds_b1_b2_batch(
             sp,
             state_bytes_list,
@@ -231,6 +260,24 @@ def sample_worlds_batch_b1b2(
         np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8),
         np.ascontiguousarray(sw["world_valid"], dtype=np.uint8),
     )
+
+
+def resolve_cohort_opp_rotation(cohort: int, episode_idx: int = 0) -> int:
+    """Return persistent opponent-triple rotation index for `(cohort, episode_idx)`.
+
+    Strictly independent of intra-episode tick counters so opponents never swap mid-kyoku
+    or mid-hanchan; advances only across cohorts or explicit pool cohort resets.
+    """
+    return int(cohort) + int(episode_idx)
+
+
+def resolve_opp_triple(n_opps: int, opp_rotation: int) -> tuple[int, int, int]:
+    """Map a persistent cohort/episode rotation index to 3 opponent indices `(i0, i1, i2)`."""
+    n_o = int(n_opps)
+    if n_o <= 0:
+        raise ValueError(f"n_opps must be positive, got {n_o}")
+    rot = int(opp_rotation)
+    return ((rot + 0) % n_o, (rot + 1) % n_o, (rot + 2) % n_o)
 
 
 def resolve_defensive_count(k_worlds: int, frac: float) -> int:
@@ -496,7 +543,7 @@ def _select_actions(
 
 
 class _BeliefRolloutRunner:
-    """Frozen Hero (+ belief b1/b2 heads) + rotating diverse N-opponent table runner."""
+    """Frozen Hero (+ belief b1/b2 heads) + persistent-episode diverse N-opponent runner."""
 
     def __init__(
         self,
@@ -514,6 +561,7 @@ class _BeliefRolloutRunner:
         temp_explore_frac: float,
         sharding: jax.sharding.SingleDeviceSharding,
         is_cpu: bool,
+        b2_is_nwm: bool = False,
     ) -> None:
         self.mext = mext
         self.actor_cfg = actor_cfg
@@ -525,6 +573,7 @@ class _BeliefRolloutRunner:
         self.bc = int(batch_per_cohort)
         self.sharding = sharding
         self.is_cpu = bool(is_cpu)
+        self.b2_is_nwm = bool(b2_is_nwm)
         self.rollout_ops = rollout_ops
         self.opp_ops_by_dir: dict[bool, dict[str, Any]] = (
             dict(opp_ops_by_dir)
@@ -536,6 +585,8 @@ class _BeliefRolloutRunner:
         self.hero_seat_mixed = np.arange(self.bc, dtype=np.int32) & 3
         n_mirror = round(self.bc * max(0.0, min(1.0, 1.0 - float(mixed_table_frac))))
         self.is_mixed_lane = np.arange(self.bc, dtype=np.int32) >= n_mirror
+        self._cohort_episode_idx: dict[tuple[int, int], int] = {}
+        self._last_opp_rotation: dict[tuple[int, int], int] = {}
         self._triples_jit_cache: dict[
             tuple[V72ModelConfig, V72ModelConfig, V72ModelConfig], Any
         ] = {}
@@ -602,7 +653,7 @@ class _BeliefRolloutRunner:
                 explore=explore,
             )
             b1_p = jax.nn.softmax(out.b1_logits.astype(jnp.float32), axis=-2)
-            b2_p = jax.nn.sigmoid(out.b2_wait_logits.astype(jnp.float32))
+            b2_p = decode_b2_wait_probs_jax(out.b2_wait_logits, is_nwm=self.b2_is_nwm)
             return ch, b1_p, b2_p, next_key
 
         self._selfplay_jit = _selfplay_jit
@@ -615,6 +666,7 @@ class _BeliefRolloutRunner:
         actor_cfg = self.actor_cfg
         wire_version = self.wire_version
         rollout_ops = self.rollout_ops
+        b2_is_nwm = self.b2_is_nwm
         o_ops_triple = tuple(
             self.opp_ops_by_dir.get(bool(oc.directed_graph_bias), rollout_ops) for oc in o_cfgs
         )
@@ -682,7 +734,7 @@ class _BeliefRolloutRunner:
                 explore=explore,
             )
             b1_p = jax.nn.softmax(out_h.b1_logits.astype(jnp.float32), axis=-2)
-            b2_p = jax.nn.sigmoid(out_h.b2_wait_logits.astype(jnp.float32))
+            b2_p = decode_b2_wait_probs_jax(out_h.b2_wait_logits, is_nwm=b2_is_nwm)
             opp_chs: list[jax.Array] = []
             for o_inf, o_cfg, o_ops, bk in zip(
                 (o0_inf, o1_inf, o2_inf), o_cfgs, o_ops_triple, (b1, b2, b3)
@@ -809,6 +861,34 @@ class _BeliefRolloutRunner:
         tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(raw, self.sharding)
         return tok_d, ev_d, el_d, db_d, lc_d, None, None
 
+    def cohort_episode_idx(self, pool: Any, cohort: int) -> int:
+        """Return the persistent episode counter for `(pool, cohort)` (0 until reset)."""
+        return self._cohort_episode_idx.get((id(pool), int(cohort)), 0)
+
+    def cohort_opp_rotation(self, pool: Any, cohort: int, *, episode_idx: int | None = None) -> int:
+        """Return persistent opponent rotation `cohort + episode_idx` (never tick-based)."""
+        ep = self.cohort_episode_idx(pool, cohort) if episode_idx is None else int(episode_idx)
+        return resolve_cohort_opp_rotation(cohort, ep)
+
+    def reset_cohort(
+        self,
+        pool: Any,
+        cohort: int,
+        encode_priv: bool = True,
+        skip_compact: bool = True,
+        *,
+        advance_episode: bool = True,
+    ) -> int:
+        """Reset `pool` cohort cleanly and advance its persistent opponent episode counter."""
+        c = int(cohort)
+        key = (id(pool), c)
+        pool.reset_cohort(c, bool(encode_priv), bool(skip_compact))
+        if (not advance_episode) or (key not in self._cohort_episode_idx):
+            self._cohort_episode_idx[key] = 0
+        else:
+            self._cohort_episode_idx[key] += 1
+        return self.cohort_opp_rotation(pool, c)
+
     def step_actions(
         self,
         pool: Any,
@@ -817,9 +897,14 @@ class _BeliefRolloutRunner:
         rng_key: jax.Array,
         *,
         explore: bool,
-        opp_rotation: int = 0,
+        opp_rotation: int | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, jax.Array]:
-        """Run Hero (+ rotating opponents) -> `(chosen_local, hero_gids, b1_h, b2_h, key)`."""
+        """Run Hero (+ persistent cohort-episode opponents) -> `(chosen_local, hero_gids, b1_h, b2_h, key)`."""
+        c = int(cohort)
+        self._cohort_episode_idx.setdefault((id(pool), c), 0)
+        rot = self.cohort_opp_rotation(pool, c) if opp_rotation is None else int(opp_rotation)
+        self._last_opp_rotation[(id(pool), c)] = rot
+
         if not self.has_opps:
             tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d = self._put_full_view(view)
             ch_d, b1_d, b2_d, rng_key = self._selfplay_jit(
@@ -844,9 +929,7 @@ class _BeliefRolloutRunner:
             )
 
         n_o = len(self.opp_inf_list)
-        i0 = (opp_rotation + 0) % n_o
-        i1 = (opp_rotation + 1) % n_o
-        i2 = (opp_rotation + 2) % n_o
+        i0, i1, i2 = resolve_opp_triple(n_o, rot)
         o_cfgs = (self.opp_cfgs[i0], self.opp_cfgs[i1], self.opp_cfgs[i2])
         o_infs = (self.opp_inf_list[i0], self.opp_inf_list[i1], self.opp_inf_list[i2])
 
@@ -943,12 +1026,14 @@ class InfoNCERingBuffer:
         k_all: int,
         *,
         use_physics_feats: bool = False,
+        store_score_offset: bool = False,
     ) -> None:
         cap = max(1, int(capacity))
         self.capacity = cap
         self.actor_width = int(actor_width)
         self.k_all = int(k_all)
         self.use_physics_feats = bool(use_physics_feats)
+        self.store_score_offset = bool(store_score_offset)
         self.size = 0
         self.write_ptr = 0
         self.encoded_hero_u16 = np.empty((cap, SEQ_LEN, self.actor_width), dtype=np.uint16)
@@ -958,6 +1043,9 @@ class InfoNCERingBuffer:
         self.world_phys_u32: np.ndarray | None = (
             np.empty((cap, self.k_all, 3, 4), dtype=np.uint32) if self.use_physics_feats else None
         )
+        self.score_offset_f32: np.ndarray | None = (
+            np.empty((cap, self.k_all), dtype=np.float32) if self.store_score_offset else None
+        )
 
     def append_batch(
         self,
@@ -966,6 +1054,7 @@ class InfoNCERingBuffer:
         world_valid_u8: np.ndarray,
         tact_flags_u8: np.ndarray,
         world_phys_u32: np.ndarray | None = None,
+        score_offset_f32: np.ndarray | None = None,
     ) -> int:
         n = int(encoded_hero_u16.shape[0])
         if n == 0:
@@ -973,6 +1062,10 @@ class InfoNCERingBuffer:
         if self.world_phys_u32 is not None and world_phys_u32 is None:
             raise ValueError(
                 "InfoNCERingBuffer with use_physics_feats=True requires world_phys_u32"
+            )
+        if self.score_offset_f32 is not None and score_offset_f32 is None:
+            raise ValueError(
+                "InfoNCERingBuffer with store_score_offset=True requires score_offset_f32"
             )
         for i in range(n):
             idx = self.write_ptr
@@ -983,6 +1076,9 @@ class InfoNCERingBuffer:
             if self.world_phys_u32 is not None:
                 assert world_phys_u32 is not None
                 self.world_phys_u32[idx] = world_phys_u32[i]
+            if self.score_offset_f32 is not None:
+                assert score_offset_f32 is not None
+                self.score_offset_f32[idx] = score_offset_f32[i]
             self.write_ptr = (idx + 1) % self.capacity
             if self.size < self.capacity:
                 self.size += 1
@@ -1001,6 +1097,11 @@ class InfoNCERingBuffer:
                 if self.world_phys_u32 is not None
                 else None
             ),
+            "score_offset_f32": (
+                np.ascontiguousarray(self.score_offset_f32[idx])
+                if self.score_offset_f32 is not None
+                else None
+            ),
         }
 
 
@@ -1013,6 +1114,7 @@ class InfoNCEValDataset:
     world_valid_u8: np.ndarray
     tact_flags_u8: np.ndarray
     world_phys_u32: np.ndarray | None = None
+    score_offset_f32: np.ndarray | None = None
 
 
 def _extract_world_physics_batch_np(
@@ -1070,6 +1172,8 @@ def _finalize_root_chunk(
     seed: int,
     tok_ext_list: list[np.ndarray] | None = None,
     use_physics_feats: bool = False,
+    constructive_tenpai: bool = False,
+    b2_is_nwm: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Extract `w_true`, propose `K_neg` valid negatives, and run frozen Actor encode."""
     g_n = len(sb_list)
@@ -1105,6 +1209,8 @@ def _finalize_root_chunk(
         defensive_temp=defensive_temp,
         defensive_count=def_cnt,
         b2_logit_bias=b2_logit_bias,
+        constructive_tenpai=constructive_tenpai,
+        b2_is_nwm=b2_is_nwm,
     )
 
     worlds_all = np.concatenate([w_true, w_neg], axis=1)  # [G, 1 + K_neg, 4, 37]
@@ -1206,6 +1312,9 @@ def collect_infonce_roots(
     wire_version: int = WIRE_VERSION_V72,
     use_physics_feats: bool = False,
     min_live_wall: int = 0,
+    constructive_tenpai: bool = False,
+    b2_is_nwm: bool = False,
+    episode_idx: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, jax.Array, int]:
     """Synchronously collect `target_roots` mid-kyoku roots with tactical oversampling."""
     is_v73 = int(wire_version) >= WIRE_VERSION_V73
@@ -1253,6 +1362,8 @@ def collect_infonce_roots(
             seed=flush_seed,
             tok_ext_list=(tok_ext_buf if is_v73 else None),
             use_physics_feats=use_physics_feats,
+            constructive_tenpai=constructive_tenpai,
+            b2_is_nwm=b2_is_nwm,
         )
         tok_buf.clear()
         tok_ext_buf.clear()
@@ -1275,13 +1386,22 @@ def collect_infonce_roots(
     while collected < int(target_roots) and ticks < int(max_ticks):
         c = (tick_offset + ticks) % int(num_cohorts)
         view = pool.views(c)
+        opp_rot = (
+            resolve_cohort_opp_rotation(c, episode_idx)
+            if episode_idx is not None
+            else (
+                runner.cohort_opp_rotation(pool, c)
+                if hasattr(runner, "cohort_opp_rotation")
+                else resolve_cohort_opp_rotation(c, 0)
+            )
+        )
         chosen_local, hero_gids, b1_h, b2_h, rng_key = runner.step_actions(
             pool,
             c,
             view,
             rng_key,
             explore=explore,
-            opp_rotation=((tick_offset + ticks) // 64) + c,
+            opp_rotation=opp_rot,
         )
         lc_all = np.asarray(view["legal_counts"], dtype=np.int32)
         if hero_gids.size > 0:
@@ -1374,7 +1494,32 @@ def evaluate_infonce_val(
         if n_c < mb:
             # Zero-mask padded rows so they contribute 0.0 to active-row sums!
             wv_pad[n_c:, :] = 0
-        if val_data.world_phys_u32 is not None:
+        if val_data.score_offset_f32 is not None:
+            off_pad = _pad_chunk_np(val_data.score_offset_f32[off:end], mb)
+            if val_data.world_phys_u32 is not None:
+                enc_d, w_d, wv_d, phys_d, off_d = jax.device_put(
+                    (
+                        _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
+                        _pad_chunk_np(val_data.worlds_all_u8[off:end], mb),
+                        wv_pad,
+                        _pad_chunk_np(val_data.world_phys_u32[off:end], mb),
+                        off_pad,
+                    ),
+                    sharding,
+                )
+                m_d = eval_jit(params, enc_d, w_d, wv_d, phys_d, off_d)
+            else:
+                enc_d, w_d, wv_d, off_d = jax.device_put(
+                    (
+                        _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
+                        _pad_chunk_np(val_data.worlds_all_u8[off:end], mb),
+                        wv_pad,
+                        off_pad,
+                    ),
+                    sharding,
+                )
+                m_d = eval_jit(params, enc_d, w_d, wv_d, None, off_d)
+        elif val_data.world_phys_u32 is not None:
             enc_d, w_d, wv_d, phys_d = jax.device_put(
                 (
                     _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
@@ -1461,10 +1606,11 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
                 MAX_EVENTS_V73 if wv_meta >= WIRE_VERSION_V73 else MAX_EVENTS_V72,
             )
         )
+        ct_meta = bool(meta_cfg.get("constructive_tenpai", False))
         task.set_comment(
             f"Path C1 InfoNCE World-Plausibility Rescorer ({meta_cfg['rescorer_params']:,} params, "
             f"wire_version={wv_meta}, max_events={max_ev_meta}, "
-            f"use_physics_feats={use_phys_meta}, "
+            f"use_physics_feats={use_phys_meta}, constructive_tenpai={ct_meta}, "
             f"dropout={args.dropout:.2f}, K_neg={args.k_neg}, val_K_prop={args.val_k_prop}, "
             f"b2_pos_weight={args.b2_pos_weight:.2f}, b2_logit_bias={meta_cfg['b2_logit_bias']:.4f}, "
             f"git_sha={meta_cfg['git_sha']}). Frozen actor={args.actor_ckpt}, "
@@ -1477,6 +1623,7 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
             wire_version=str(wv_meta),
             max_events=str(max_ev_meta),
             use_physics_feats=str(use_phys_meta),
+            constructive_tenpai=str(ct_meta),
             rescorer_params=str(meta_cfg["rescorer_params"]),
             dropout=f"{float(args.dropout):.3f}",
             k_neg=str(args.k_neg),
@@ -1601,6 +1748,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "per-seat descriptor (opt-in; default False preserves legacy checkpoints)."
         ),
     )
+    ap.add_argument(
+        "--constructive-tenpai",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable constructive-tenpai proposal sampling (`constructive_tenpai=True`) in "
+            "`sample_conserved_worlds_b1_b2_batch` so training proposals match constructive-"
+            "tenpai search proposals (`q_train == q_test`)."
+        ),
+    )
     ap.add_argument("--label-smoothing", type=float, default=0.0)
     ap.add_argument("--k-neg", type=int, default=63, help="Proposed negatives per training root.")
     ap.add_argument(
@@ -1694,7 +1851,11 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     if min_live_wall < 0:
         raise ValueError(f"min_live_wall must be >= 0, got {min_live_wall}")
 
-    b2_logit_bias = resolve_b2_logit_bias(float(args.b2_pos_weight), args.b2_logit_bias)
+    actor_meta = dict(load_safetensors_metadata(args.actor_ckpt))
+    b2_is_nwm = is_nwm_b2_meta(actor_meta)
+    b2_logit_bias = (
+        0.0 if b2_is_nwm else resolve_b2_logit_bias(float(args.b2_pos_weight), args.b2_logit_bias)
+    )
     mext = _import_mahcu_tpu_ext()
     out_ckpt = Path(args.out_ckpt)
     out_dir = Path(args.out_dir) if str(args.out_dir).strip() else out_ckpt.parent
@@ -1721,6 +1882,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     frozen_actor_dev = _pack_model_for_rollout(base_actor_host, actor_packer, sharding)
 
     use_physics_feats = bool(getattr(args, "use_physics_feats", False))
+    constructive_tenpai = bool(getattr(args, "constructive_tenpai", False))
 
     rescorer_cfg = InfoNCERescorerConfig(
         actor_width=actor_cfg.width,
@@ -1777,7 +1939,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "max_events": max_events,
         "min_live_wall": min_live_wall,
         "use_physics_feats": use_physics_feats,
+        "constructive_tenpai": constructive_tenpai,
         "rescorer_params": rescorer_param_cnt,
+        "b2_is_nwm": b2_is_nwm,
         "b2_logit_bias": b2_logit_bias,
         "defensive_frac": float(args.defensive_frac),
         "defensive_temp": float(args.defensive_temp),
@@ -1811,6 +1975,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         temp_explore_frac=float(args.temp_explore_frac),
         sharding=sharding,
         is_cpu=is_cpu,
+        b2_is_nwm=b2_is_nwm,
     )
 
     @jax.jit
@@ -1847,6 +2012,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         worlds_u8: jax.Array,
         wv_u8: jax.Array,
         world_phys_u32: jax.Array | None = None,
+        score_offset: jax.Array | None = None,
     ) -> dict[str, jax.Array]:
         enc_bf16 = lax.bitcast_convert_type(enc_u16, jnp.bfloat16)
         sc = score_worlds(
@@ -1861,6 +2027,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         dup_neg = detect_duplicate_negatives(worlds_u8)
         _, metrics = infonce_loss_and_metrics(
             sc,
+            score_offset=score_offset,
             world_valid=wv_u8 > 0,
             dup_neg_mask=dup_neg,
             label_smoothing=0.0,
@@ -1879,6 +2046,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         lr_j: jax.Array,
         drop_rng: jax.Array,
         world_phys_u32: jax.Array | None = None,
+        score_offset: jax.Array | None = None,
     ) -> tuple[ParamsDict, InfoNCEOptState, dict[str, jax.Array]]:
         enc_bf16 = lax.bitcast_convert_type(enc_u16, jnp.bfloat16)
         return infonce_train_step(
@@ -1888,6 +2056,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             enc_bf16,
             worlds_u8,
             world_phys_u32=world_phys_u32,
+            score_offset=score_offset,
             world_valid=wv_u8 > 0,
             lr=lr_j,
             rng=drop_rng,
@@ -1901,7 +2070,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
 
     print(
         f"[train_infonce] arch={actor_arch} wire_v={wire_version} max_ev={max_events} "
-        f"use_physics_feats={use_physics_feats} "
+        f"use_physics_feats={use_physics_feats} constructive_tenpai={constructive_tenpai} "
         f"rescorer_params={rescorer_param_cnt:,} "
         f"cfg=(W={rescorer_cfg.width},D={rescorer_cfg.depth},H={rescorer_cfg.heads},"
         f"F={rescorer_cfg.ff_dim},do={rescorer_cfg.dropout:.2f},"
@@ -1924,15 +2093,17 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         privq_factorization_a=True,
         wire_version=wire_version,
     )
-    val_pool.reset_cohort(0, True, True)
+    val_opp_rot = runner.reset_cohort(
+        val_pool, 0, encode_priv=True, skip_compact=True, advance_episode=False
+    )
     val_np_rng = np.random.default_rng(int(args.val_seed))
     val_k_neg = int(args.val_k_prop) - 1
-    # Warm up val_pool across 80 ticks so held-out roots span mid/late-wall & Riichi turns.
+    # Warm up val_pool across 80 ticks with a fixed cohort opponent triple (zero mid-kyoku swaps).
     ar_val = np.arange(bc, dtype=np.int32)
-    for w_t in range(80):
+    for _ in range(80):
         v_w = val_pool.views(0)
         ch_w, _, _, _, rng_key = runner.step_actions(
-            val_pool, 0, v_w, rng_key, explore=False, opp_rotation=(w_t // 16)
+            val_pool, 0, v_w, rng_key, explore=False, opp_rotation=val_opp_rot
         )
         acts_w = np.ascontiguousarray(v_w["cand_action_id_bk"][ar_val, ch_w], dtype=np.int32)
         val_pool.step_and_encode(0, acts_w, encode_priv=False, auto_reset=True, skip_compact=True)
@@ -1960,6 +2131,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         wire_version=wire_version,
         use_physics_feats=use_physics_feats,
         min_live_wall=min_live_wall,
+        constructive_tenpai=constructive_tenpai,
+        b2_is_nwm=b2_is_nwm,
     )
     val_data = InfoNCEValDataset(
         encoded_hero_u16=v_enc,
@@ -2006,7 +2179,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         wire_version=wire_version,
     )
     for c in range(num_cohorts):
-        train_pool.reset_cohort(c, True, True)
+        runner.reset_cohort(
+            train_pool, c, encode_priv=True, skip_compact=True, advance_episode=False
+        )
 
     k_all_train = 1 + int(args.k_neg)
     ring = InfoNCERingBuffer(
@@ -2055,6 +2230,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         wire_version=wire_version,
         use_physics_feats=use_physics_feats,
         min_live_wall=min_live_wall,
+        constructive_tenpai=constructive_tenpai,
+        b2_is_nwm=b2_is_nwm,
     )
     ring.append_batch(p_enc, p_w, p_wv, p_tf, p_phys)
     tick_total += p_ticks
@@ -2108,6 +2285,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             wire_version=wire_version,
             use_physics_feats=use_physics_feats,
             min_live_wall=min_live_wall,
+            constructive_tenpai=constructive_tenpai,
+            b2_is_nwm=b2_is_nwm,
         )
         ring.append_batch(g_enc, g_w, g_wv, g_tf, g_phys)
         tick_total += g_ticks
@@ -2161,9 +2340,11 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
                     sharding,
                 )
                 phys_d = None
+            mb_off = mb_np.get("score_offset_f32")
+            off_d = jax.device_put(mb_off, sharding) if mb_off is not None else None
             rng_key, drop_key = jax.random.split(rng_key)
             params, opt_state, aux_d = _train_step_jit(
-                params, opt_state, enc_d, w_d, wv_d, lr_d, drop_key, phys_d
+                params, opt_state, enc_d, w_d, wv_d, lr_d, drop_key, phys_d, off_d
             )
             aux_h = {k: float(v) for k, v in jax.device_get(aux_d).items()}
             if aux_h["nonfinite"] > 0.5:
@@ -2260,6 +2441,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "opp_ckpts": str(args.opp_ckpts or ""),
             "b2_pos_weight": f"{float(args.b2_pos_weight):.4f}",
             "b2_logit_bias": f"{b2_logit_bias:.8f}",
+            "b2_is_nwm": "true" if b2_is_nwm else "false",
             "defensive_frac": f"{float(args.defensive_frac):.6f}",
             "defensive_temp": f"{float(args.defensive_temp):.6f}",
             "k_neg": str(args.k_neg),
@@ -2279,6 +2461,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "val_seed": str(args.val_seed),
         },
         wire_version=wire_version,
+        constructive_tenpai=constructive_tenpai,
+        safebayes_residual_eta=0.0,
     )
 
     summary = {
@@ -2287,7 +2471,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "wire_version": wire_version,
         "max_events": max_events,
         "use_physics_feats": use_physics_feats,
+        "constructive_tenpai": constructive_tenpai,
         "rescorer_params": rescorer_param_cnt,
+        "b2_is_nwm": b2_is_nwm,
         "b2_logit_bias": b2_logit_bias,
         "defensive_frac": float(args.defensive_frac),
         "defensive_temp": float(args.defensive_temp),

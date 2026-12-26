@@ -3994,7 +3994,12 @@ def _run_all_k_qb4_fwd(
     bg = n_sb * _G_SUB
     n_tiles = (B + bg - 1) // bg
     tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
-    desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb, desc_u32=desc_u32)
+    if desc_u32 is not None:
+        desc_in = desc_u32 if desc_u32.dtype == jnp.uint32 else desc_u32.astype(jnp.uint32)
+    else:
+        assert desc_bk is not None, "_run_all_k_qb4_fwd requires desc_bk or desc_u32."
+        desc_in = desc_bk
+    desc_w4 = _pack_desc_all_k_auto(desc_in, valid_bk, n_tiles, n_sb=n_sb)
     bm_src = _f32(params["scorer.b_mid"]) if fp32_matmul else _f32(_bf16(params["scorer.b_mid"]))
     b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
     w_tpe_m = jnp.concatenate(
@@ -4060,7 +4065,12 @@ def _run_all_k_sb_qb4_fwd(
     n_tiles = n_sb // sb_tile
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
-    desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub, desc_u32=desc_u32)
+    if desc_u32 is not None:
+        desc_in = desc_u32 if desc_u32.dtype == jnp.uint32 else desc_u32.astype(jnp.uint32)
+    else:
+        assert desc_bk is not None, "_run_all_k_sb_qb4_fwd requires desc_bk or desc_u32."
+        desc_in = desc_bk
+    desc_w4 = _pack_desc_all_k_sb_auto(desc_in, valid_bk, n_tiles, n_sub=n_sub)
     bm_src = _f32(params["scorer.b_mid"]) if fp32_matmul else _f32(_bf16(params["scorer.b_mid"]))
     b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
     w_tpe_m = jnp.concatenate(

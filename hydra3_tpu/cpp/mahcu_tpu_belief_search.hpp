@@ -30,12 +30,20 @@
 
 namespace hydra3::tpu {
 
+inline constexpr std::uint8_t kSnapEmpty = 0U;
+inline constexpr std::uint8_t kSnapRiichi = 1U;
+inline constexpr std::uint8_t kSnapLastDiscard = 2U;
+inline constexpr std::uint8_t kSnapFlagAfterCall = 1U;  // pad bit 0: post-Pon/Chi (last_draw == -1)
+
 struct RiichiSnapSlot {
-    mahcu::State state{};  // privacy-scrubbed pre-Riichi state at t_R
-    std::uint8_t valid = 0U;  // 1 = active frozen post-Riichi snapshot, 0 = empty/invalidated
+    mahcu::State
+        state{};  // privacy-scrubbed pre-discard state at t_R (valid==1) or t_last (valid==2)
+    std::uint8_t valid =
+        0U;  // 0 = empty/invalidated, 1 = frozen Riichi at t_R, 2 = non-Riichi last-discard at t_last
     std::uint8_t d_tile37 = 0U;  // exact red-aware discarded tile37 in [0, 36]
-    std::uint8_t is_tsumogiri = 0U;  // 1 iff declared via kActionRiichiTsumogiri (124)
-    std::uint8_t pad = 0U;
+    std::uint8_t is_tsumogiri = 0U;  // 1 iff tsumogiri (kActionRiichiTsumogiri or kActionTsumogiri)
+    std::uint8_t pad =
+        0U;  // bit 0: kSnapFlagAfterCall (1 iff post-Pon/Chi discard with last_draw == -1)
 };
 
 static_assert(
@@ -931,11 +939,26 @@ inline float calibrate_b2_prob(float raw_p, float b2_logit_bias) noexcept {
 inline float compute_b2_cal_row(
     const float* b2_row,
     float b2_logit_bias,
-    float b2_cal[34]
+    float b2_cal[34],
+    bool b2_is_nwm = false
 ) noexcept {
     if (b2_row == nullptr) {
         std::memset(b2_cal, 0, 34U * sizeof(float));
         return 0.0F;
+    }
+    if (b2_is_nwm) {
+        double mass = 0.0;
+        for (int f = 0; f < 34; ++f) {
+            const float q = std::isfinite(b2_row[f]) ? std::clamp(b2_row[f], 0.0F, 1.0F) : 0.0F;
+            b2_cal[f] = q;
+            mass += static_cast<double>(q);
+        }
+        const float p_tenpai = std::clamp(static_cast<float>(mass), 0.0F, 1.0F);
+        const float denom = std::max(p_tenpai, 1.0e-6F);
+        for (int f = 0; f < 34; ++f) {
+            b2_cal[f] /= denom;
+        }
+        return p_tenpai;
     }
     double p_none = 1.0;
     for (int f = 0; f < 34; ++f) {
@@ -1003,7 +1026,8 @@ inline bool repair_riichi_world_swar(
     const float* b2_3x34 = nullptr,
     float alpha_b1 = 0.35F,
     float alpha_b2 = 0.65F,
-    float b2_logit_bias = 0.0F
+    float b2_logit_bias = 0.0F,
+    bool b2_is_nwm = false
 ) noexcept {
     if (rmask == 0) {
         return true;
@@ -1036,9 +1060,16 @@ inline bool repair_riichi_world_swar(
         float b2_z[34] = {};
         if (use_b2) {
             const float* b2_row = b2_3x34 + static_cast<std::size_t>(z) * 34U;
-            for (int f = 0; f < 34; ++f) {
-                const float cal_w = calibrate_b2_prob(b2_row[f], b2_logit_bias);
-                b2_z[f] = std::max(cal_w, 1.0e-4F);
+            if (b2_is_nwm) {
+                (void)compute_b2_cal_row(b2_row, b2_logit_bias, b2_z, true);
+                for (int f = 0; f < 34; ++f) {
+                    b2_z[f] = std::max(b2_z[f], 1.0e-4F);
+                }
+            } else {
+                for (int f = 0; f < 34; ++f) {
+                    const float cal_w = calibrate_b2_prob(b2_row[f], b2_logit_bias);
+                    b2_z[f] = std::max(cal_w, 1.0e-4F);
+                }
             }
         }
         int cur_sh = std::max(1, shanten_u8(tb, h34, mc)), prev_o = -1, prev_i = -1;
@@ -1245,7 +1276,8 @@ inline void refine_non_riichi_shanten_swar(
     bool is_def = false,
     float b2_logit_bias = 0.0F,
     const State* root = nullptr,
-    const RuleConfig* rules = nullptr
+    const RuleConfig* rules = nullptr,
+    bool b2_is_nwm = false
 ) noexcept {
     static constexpr float kAlphaB1 = 0.35F;
     static constexpr float kAlphaB2 = 0.65F;
@@ -1267,10 +1299,16 @@ inline void refine_non_riichi_shanten_swar(
         const int mc = clamp_int((13 - tot + 1) / 3, 0, 4);
         const int disc = std::max(0, meta.opp_disc_cnt[z]);
         float b2_cal[34] = {};
-        const float p_b2_tenpai = use_b2
-            ? compute_b2_cal_row(b2_3x34 + static_cast<std::size_t>(z) * 34U, b2_logit_bias, b2_cal)
-            : 0.0F;
-        const float p_tenpai_eff = compute_non_riichi_tenpai_prob(m, disc, p_b2_tenpai, is_def);
+        const float p_b2_tenpai = use_b2 ? compute_b2_cal_row(
+                                               b2_3x34 + static_cast<std::size_t>(z) * 34U,
+                                               b2_logit_bias,
+                                               b2_cal,
+                                               b2_is_nwm
+                                           )
+                                         : 0.0F;
+        const float p_tenpai_eff = (b2_is_nwm && use_b2)
+            ? (is_def ? std::min(0.95F, 1.25F * p_b2_tenpai) : p_b2_tenpai)
+            : compute_non_riichi_tenpai_prob(m, disc, p_b2_tenpai, is_def);
         const bool want_tenpai = (non_riichi_tenpai_u01(seed, kw, z) < p_tenpai_eff);
 
         int target_sh = 99;
@@ -2037,7 +2075,8 @@ inline void sample_one_conserved_world_raw(
     u8 w4[4][37],
     i8* sampled_waits_3_opt = nullptr,
     const Tables* tables_opt = nullptr,
-    bool constructive_tenpai = false
+    bool constructive_tenpai = false,
+    bool b2_is_nwm = false
 ) noexcept {
     u64 rng =
         splitmix64(splitmix64(seed) ^ splitmix64(static_cast<u64>(kw) * 0x9E3779B97F4A7C15ULL));
@@ -2093,15 +2132,25 @@ inline void sample_one_conserved_world_raw(
         }
         float b2_cal[34] = {};
         const float p_b2_tenpai = (b2_3x34 != nullptr)
-            ? compute_b2_cal_row(b2_3x34 + static_cast<std::size_t>(o) * 34U, b2_logit_bias, b2_cal)
+            ? compute_b2_cal_row(
+                  b2_3x34 + static_cast<std::size_t>(o) * 34U,
+                  b2_logit_bias,
+                  b2_cal,
+                  b2_is_nwm
+              )
             : 0.0F;
         if (!is_r) {
-            const int m = clamp_int(meta.opp_melds[o], 0, 4);
-            if (m < 1 && p_b2_tenpai < 0.08F) {
-                continue;
+            float p_tenpai_eff = 0.0F;
+            if (b2_is_nwm) {
+                p_tenpai_eff = is_def ? std::min(0.95F, 1.25F * p_b2_tenpai) : p_b2_tenpai;
+            } else {
+                const int m = clamp_int(meta.opp_melds[o], 0, 4);
+                if (m < 1 && p_b2_tenpai < 0.08F) {
+                    continue;
+                }
+                p_tenpai_eff =
+                    compute_non_riichi_tenpai_prob(m, meta.opp_disc_cnt[o], p_b2_tenpai, is_def);
             }
-            const float p_tenpai_eff =
-                compute_non_riichi_tenpai_prob(m, meta.opp_disc_cnt[o], p_b2_tenpai, is_def);
             if (non_riichi_tenpai_u01(seed, kw, o) >= p_tenpai_eff) {
                 continue;
             }
@@ -2279,7 +2328,8 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
     const RuleConfig& rules = RuleConfig::tenhou_houou(),
     bool enable_non_riichi_shanten_match = true,
     float b2_logit_bias = 0.0F,
-    bool constructive_tenpai = false
+    bool constructive_tenpai = false,
+    bool b2_is_nwm = false
 ) {
     if (K < 0) {
         throw std::invalid_argument("sample_conserved_worlds_b1_b2: K must be >= 0");
@@ -2316,7 +2366,8 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
             w4,
             out.sampled_waits.data() + static_cast<std::size_t>(kw) * 3U,
             &tables,
-            constructive_tenpai
+            constructive_tenpai,
+            b2_is_nwm
         );
         out.world_valid[static_cast<std::size_t>(kw)] = belief_detail::repair_riichi_world_swar(
                                                             tables,
@@ -2329,7 +2380,8 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
                                                             b2_3x34,
                                                             0.35F,
                                                             0.65F,
-                                                            b2_logit_bias
+                                                            b2_logit_bias,
+                                                            b2_is_nwm
                                                         )
             ? 1U
             : 0U;
@@ -2345,7 +2397,8 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
                 is_def,
                 b2_logit_bias,
                 &state,
-                &rules
+                &rules,
+                b2_is_nwm
             );
         }
         std::memcpy(out.worlds_4x37.data() + static_cast<std::size_t>(kw) * 148U, w4, 148U);
@@ -6654,6 +6707,7 @@ struct SampleWorldsBatchOpts {
     bool enable_non_riichi_shanten_match = true;
     float b2_logit_bias = 0.0F;
     bool constructive_tenpai = false;
+    bool b2_is_nwm = false;
 };
 
 struct SampleWorldsBatchResult {
@@ -6677,7 +6731,8 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
     int K,
     const SampleWorldsBatchOpts& opts = SampleWorldsBatchOpts{},
     const u8* genbutsu_g_3x34 = nullptr,
-    bool constructive_tenpai = false
+    bool constructive_tenpai = false,
+    bool b2_is_nwm = false
 ) {
     if (G < 0 || K < 0) {
         throw std::invalid_argument("sample_conserved_worlds_b1_b2_batch: G and K must be >= 0");
@@ -6712,6 +6767,7 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
     const bool has_mis = (K > 0) && (b1_g_4x37 != nullptr) && (def_n > 0) &&
         (std::fabs(static_cast<double>(safe_temp) - 1.0) > 1.0e-6);
     const bool use_constructive = opts.constructive_tenpai || constructive_tenpai;
+    const bool use_b2_nwm = opts.b2_is_nwm || b2_is_nwm;
 
     const Tables& tables = sp.tables();
     const RuleConfig& rules = sp.rules();
@@ -6785,7 +6841,8 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                     w4,
                     nullptr,
                     &tables,
-                    use_constructive
+                    use_constructive,
+                    use_b2_nwm
                 );
                 const bool raw_inv =
                     belief_detail::has_any_riichi_invalid(tables, w4, meta.riichi_mask);
@@ -6804,7 +6861,8 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                         b2_g,
                         0.35F,
                         0.65F,
-                        opts.b2_logit_bias
+                        opts.b2_logit_bias,
+                        use_b2_nwm
                     );
                 }
                 if (opts.enable_non_riichi_shanten_match) {
@@ -6819,7 +6877,8 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                         is_def,
                         opts.b2_logit_bias,
                         &roots[g],
-                        &rules
+                        &rules,
+                        use_b2_nwm
                     );
                 }
                 float fur_pen = 0.0F;
@@ -7621,11 +7680,13 @@ struct SafeBayesRiichiBatchResult {
     AlignedSlab<float> post_tR_furiten_pen;  // [G, K]
 };
 
-// Zero-branching Post-Riichi SafeBayes batched encoder:
-// For every active opponent Riichi snapshot at declaration turn t_R across (g, rel_o, k),
-// reconstructs the exact pre-Riichi actor decision state for hypothesized hand h13 + d_t37
-// (including exact kActionTsumo legality and pre-t_R furiten_by_discard) and encodes compact
-// wire-v6/v7 tensors with precomputed per-(g, opp) public events (64x-192x less event work).
+// Zero-branching Post-Riichi & optional Non-Riichi Last-Discard (t_last -> t) SafeBayes encoder:
+// For every active opponent Riichi snapshot at declaration turn t_R (valid==1) — and optionally
+// decision-triggered non-Riichi last-discard threats (valid==2 when include_last_disc==true) —
+// reconstructs the exact pre-discard actor decision state for hypothesized hand h_o + d_t37
+// (including exact kActionTsumo legality, post-Pon/Chi kuikae legality, and pre-discard
+// furiten_by_discard) and encodes compact wire-v6/v7 tensors with precomputed per-(g, opp)
+// public events (64x-192x less event work).
 inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
     BeliefSearchPool& sp,
     const State* roots,
@@ -7634,7 +7695,9 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
     const u8* worlds_g_k_4x37,
     const u8* world_valid_g_k,
     int K,
-    u64 seed = 0ULL
+    u64 seed = 0ULL,
+    bool include_last_disc = false,
+    int last_disc_min_turn = 8
 ) {
     if (G < 0 || K < 0) {
         throw std::invalid_argument("encode_safebayes_riichi_batch: G and K must be >= 0");
@@ -7678,6 +7741,8 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
         int g = 0;
         int rel_o = 0;  // 1, 2, or 3
         int opp = 0;  // absolute seat (hero + rel_o) & 3
+        bool is_last_disc = false;  // true iff valid == kSnapLastDiscard (non-Riichi t_last -> t)
+        bool is_after_call = false;  // true iff post-Pon/Chi discard (last_draw == -1, kuikae)
         RiichiSnapSlot snap{};
         std::array<u32, kMaxEventsV73> events{};
         int ev_len = 0;
@@ -7708,18 +7773,43 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
 
         for (int rel_o = 1; rel_o <= 3; ++rel_o) {
             const int opp = (hero + rel_o) & 3;
-            if (!cur_root.players.riichi[opp] && !cur_root.players.riichi_declared[opp]) {
-                continue;
-            }
             const std::size_t slot_off = (gu * 4U + static_cast<std::size_t>(opp)) * kSlotBytes;
-            if (snaps_bytes[slot_off + kValidOff] != 1U) {
+            const u8 slot_valid = snaps_bytes[slot_off + kValidOff];
+            const bool is_opp_riichi =
+                cur_root.players.riichi[opp] || cur_root.players.riichi_declared[opp];
+
+            bool use_riichi_snap = false;
+            bool use_last_disc_snap = false;
+            if (is_opp_riichi) {
+                if (slot_valid == hydra3::tpu::kSnapRiichi) {
+                    use_riichi_snap = true;
+                }
+            } else if (include_last_disc && slot_valid == hydra3::tpu::kSnapLastDiscard) {
+                use_last_disc_snap = true;
+            }
+            if (!use_riichi_snap && !use_last_disc_snap) {
                 continue;
             }
+
             RiichiSnapSlot snap{};
             std::memcpy(&snap, snaps_bytes + slot_off, kSlotBytes);
             if (snap.state.players.meld_counts[opp] != cur_root.players.meld_counts[opp]) {
                 continue;
             }
+            if (use_last_disc_snap) {
+                if (snap.state.players.n_kan[opp] != cur_root.players.n_kan[opp]) {
+                    continue;
+                }
+                const int mc_cur = static_cast<int>(cur_root.players.meld_counts[opp]);
+                const int dc_cur = static_cast<int>(cur_root.players.discard_counts[opp]);
+                const bool is_tg = (snap.is_tsumogiri != 0U);
+                const bool pass_threat = (mc_cur >= 2) || (mc_cur == 1 && !is_tg) ||
+                    (mc_cur == 0 && !is_tg && dc_cur >= last_disc_min_turn);
+                if (!pass_threat) {
+                    continue;
+                }
+            }
+
             if (!computed_genb) {
                 int unseen_tmp[37] = {};
                 int zone_tmp[4] = {};
@@ -7743,6 +7833,28 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
             pair.g = g;
             pair.rel_o = rel_o;
             pair.opp = opp;
+            pair.is_last_disc = use_last_disc_snap;
+            if (use_last_disc_snap) {
+                bool after_call = ((snap.pad & hydra3::tpu::kSnapFlagAfterCall) != 0U);
+                if (!after_call && snap.is_tsumogiri == 0U && snap.state.round.last_draw < 0 &&
+                    snap.state.round.round_step > 0 && !snap.state.round.history_overflow) {
+                    const int last_ix = std::min<int>(
+                                            static_cast<int>(snap.state.round.round_step),
+                                            kActionHistoryLength
+                                        ) -
+                        1;
+                    const int last_pl =
+                        static_cast<int>(snap.state.round.action_history[0][last_ix]);
+                    const int last_act =
+                        static_cast<int>(snap.state.round.action_history[1][last_ix]) & 0x7F;
+                    if (last_pl == opp &&
+                        (last_act == kActionPon || last_act == kActionPonRed ||
+                         is_chi_action(last_act))) {
+                        after_call = true;
+                    }
+                }
+                pair.is_after_call = after_call;
+            }
             pair.snap = snap;
             pair.snap.state.current_player = static_cast<i8>(opp);
 
@@ -7792,12 +7904,16 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
                 }
             );
             pair.own_disc_mask_at_tR = own_disc;
-            const u64 decl_bit = (pair.snap.d_tile37 < mahcu::kTileTypesWithRed)
-                ? (1ULL << static_cast<u32>(
-                       mahcu::to_tile_type(static_cast<int>(pair.snap.d_tile37))
-                   ))
-                : 0ULL;
-            pair.post_tR_genb = game_genb[gu].cur_genb[rel_o - 1] & ~(own_disc | decl_bit);
+            if (!pair.is_last_disc) {
+                const u64 decl_bit = (pair.snap.d_tile37 < mahcu::kTileTypesWithRed)
+                    ? (1ULL << static_cast<u32>(
+                           mahcu::to_tile_type(static_cast<int>(pair.snap.d_tile37))
+                       ))
+                    : 0ULL;
+                pair.post_tR_genb = game_genb[gu].cur_genb[rel_o - 1] & ~(own_disc | decl_bit);
+            } else {
+                pair.post_tR_genb = 0ULL;
+            }
             pairs.push_back(std::move(pair));
         }
     }
@@ -7924,7 +8040,7 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
             }
 
             const u64 wait_h13 = belief_detail::tenpai_mask_u8(tables, h13_34, mc);
-            if ((wait_h13 & pair.post_tR_genb) != 0ULL) {
+            if (!pair.is_last_disc && (wait_h13 & pair.post_tR_genb) != 0ULL) {
                 item_fur_pen[iu] = belief_detail::kFuritenRiichiPenalty;
             }
 
@@ -7938,104 +8054,185 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
             cand.current_player = static_cast<i8>(opp);
             set_player_hand(cand.players, opp, h14_37);
 
-            int t_draw = d_t37;
+            u8 mask[kMaxActions] = {};
             int target_act = kActionRiichiTsumogiri;
-            if (pair.snap.is_tsumogiri != 0U) {
-                t_draw = d_t37;
-                target_act = kActionRiichiTsumogiri;
-                cand.players.furiten_by_discard[opp] =
-                    ((wait_h13 & pair.own_disc_mask_at_tR) != 0ULL);
-            } else {
-                target_act = kActionRiichiDiscardFirst + d_t37;
-                int total_w = 0;
-                for (int t = 0; t < kTileTypesWithRed; ++t) {
-                    if (t != d_t37) {
-                        total_w += static_cast<int>(h13_u8[t]);
-                    }
-                }
-                if (total_w > 0) {
-                    u64 h = seed ^ (static_cast<u64>(g) * 0x9E3779B97F4A7C15ULL) ^
-                        (static_cast<u64>(rel_o) * 0xBF58476D1CE4E5B9ULL) ^
-                        (static_cast<u64>(k) * 0x94D049BB133111EBULL);
-                    h = splitmix64(h);
-                    int r = static_cast<int>(h % static_cast<u64>(total_w));
-                    t_draw = -1;
-                    for (int t = 0; t < kTileTypesWithRed; ++t) {
-                        if (t == d_t37 || h13_u8[t] == 0U) {
-                            continue;
+            if (pair.is_last_disc && pair.is_after_call) {
+                // Post-Pon/Chi discard: last_draw stays -1, exact kuikae mask from last meld,
+                // no Tsumo/Tsumogiri/Riichi/self-kan, target_act = d_t37.
+                target_act = d_t37;
+                clear_mask(mask);
+                if (mc > 0) {
+                    const u16 last_m = cand.players.melds[opp][mc - 1];
+                    if (meld_is_chi(last_m)) {
+                        u8 tile_mask[kTileTypesWithRed] = {};
+                        discard_tile_mask_after_chi(
+                            h14_37,
+                            meld_target_tile(last_m),
+                            meld_action(last_m),
+                            tile_mask
+                        );
+                        for (int face = 0; face < kTileTypesWithRed; ++face) {
+                            mask[face] = tile_mask[face];
                         }
-                        const int c = static_cast<int>(h13_u8[t]);
-                        if (r < c) {
-                            t_draw = t;
-                            break;
+                    } else if (meld_is_pon(last_m)) {
+                        for (int face = 0; face < kTileTypesWithRed; ++face) {
+                            mask[face] = (h14_37[face] > 0) ? 1U : 0U;
                         }
-                        r -= c;
+                        set_tile_type_action(mask, meld_target_type(last_m), 0U);
+                    } else {
+                        for (int face = 0; face < kTileTypesWithRed; ++face) {
+                            mask[face] = (h14_37[face] > 0) ? 1U : 0U;
+                        }
                     }
-                    if (t_draw < 0) {
-                        t_draw = d_t37;
+                    // Exact pre-call furiten_by_discard from reconstructed (16 - 3*mc)-tile hand.
+                    u8 pre_call_34[34];
+                    std::memcpy(pre_call_34, h13_34, 34U);
+                    pre_call_34[to_tile_type(d_t37)] =
+                        static_cast<u8>(pre_call_34[to_tile_type(d_t37)] + 1U);
+                    int c0 = -1;
+                    int c1 = -1;
+                    if (meld_is_pon(last_m)) {
+                        const int mf = meld_target_type(last_m);
+                        c0 = mf;
+                        c1 = mf;
+                    } else if (meld_is_chi(last_m)) {
+                        const int mf = meld_target_type(last_m);
+                        const int cidx = chi_index(meld_action(last_m));
+                        if (mf >= 0 && mf < 27) {
+                            if (cidx == 0) {
+                                c0 = mf + 1;
+                                c1 = mf + 2;
+                            } else if (cidx == 1) {
+                                c0 = mf - 1;
+                                c1 = mf + 1;
+                            } else if (cidx == 2) {
+                                c0 = mf - 2;
+                                c1 = mf - 1;
+                            }
+                        }
+                    }
+                    if (c0 >= 0 && c0 < kTileTypes && c1 >= 0 && c1 < kTileTypes) {
+                        ++pre_call_34[c0];
+                        ++pre_call_34[c1];
+                        if (pre_call_34[c0] <= 4U && pre_call_34[c1] <= 4U) {
+                            const u64 pre_wait =
+                                belief_detail::tenpai_mask_u8(tables, pre_call_34, mc - 1);
+                            cand.players.furiten_by_discard[opp] =
+                                ((pre_wait & pair.own_disc_mask_at_tR) != 0ULL);
+                        }
                     }
                 } else {
-                    t_draw = d_t37;
+                    for (int face = 0; face < kTileTypesWithRed; ++face) {
+                        mask[face] = (h14_37[face] > 0) ? 1U : 0U;
+                    }
                 }
-                u8 pre13_34[34];
-                std::memcpy(pre13_34, h13_34, 34U);
-                pre13_34[to_tile_type(d_t37)] = static_cast<u8>(pre13_34[to_tile_type(d_t37)] + 1U);
-                pre13_34[to_tile_type(t_draw)] =
-                    static_cast<u8>(pre13_34[to_tile_type(t_draw)] - 1U);
-                const u64 pre_wait = belief_detail::tenpai_mask_u8(tables, pre13_34, mc);
-                cand.players.furiten_by_discard[opp] =
-                    ((pre_wait & pair.own_disc_mask_at_tR) != 0ULL);
-            }
+                cand.round.last_draw = static_cast<i8>(-1);
+            } else {
+                int t_draw = d_t37;
+                if (pair.snap.is_tsumogiri != 0U) {
+                    t_draw = d_t37;
+                    target_act = pair.is_last_disc ? kActionTsumogiri : kActionRiichiTsumogiri;
+                    cand.players.furiten_by_discard[opp] =
+                        ((wait_h13 & pair.own_disc_mask_at_tR) != 0ULL);
+                } else {
+                    target_act = pair.is_last_disc ? d_t37 : (kActionRiichiDiscardFirst + d_t37);
+                    int total_w = 0;
+                    for (int t = 0; t < kTileTypesWithRed; ++t) {
+                        if (t != d_t37) {
+                            total_w += static_cast<int>(h13_u8[t]);
+                        }
+                    }
+                    if (total_w > 0) {
+                        u64 h = seed ^ (static_cast<u64>(g) * 0x9E3779B97F4A7C15ULL) ^
+                            (static_cast<u64>(rel_o) * 0xBF58476D1CE4E5B9ULL) ^
+                            (static_cast<u64>(k) * 0x94D049BB133111EBULL);
+                        h = splitmix64(h);
+                        int r = static_cast<int>(h % static_cast<u64>(total_w));
+                        t_draw = -1;
+                        for (int t = 0; t < kTileTypesWithRed; ++t) {
+                            if (t == d_t37 || h13_u8[t] == 0U) {
+                                continue;
+                            }
+                            const int c = static_cast<int>(h13_u8[t]);
+                            if (r < c) {
+                                t_draw = t;
+                                break;
+                            }
+                            r -= c;
+                        }
+                        if (t_draw < 0) {
+                            t_draw = d_t37;
+                        }
+                    } else {
+                        t_draw = d_t37;
+                    }
+                    u8 pre13_34[34];
+                    std::memcpy(pre13_34, h13_34, 34U);
+                    pre13_34[to_tile_type(d_t37)] =
+                        static_cast<u8>(pre13_34[to_tile_type(d_t37)] + 1U);
+                    pre13_34[to_tile_type(t_draw)] =
+                        static_cast<u8>(pre13_34[to_tile_type(t_draw)] - 1U);
+                    const u64 pre_wait = belief_detail::tenpai_mask_u8(tables, pre13_34, mc);
+                    cand.players.furiten_by_discard[opp] =
+                        ((pre_wait & pair.own_disc_mask_at_tR) != 0ULL);
+                }
 
-            // Exact kActionTsumo legality on complete 14-tile hypothesized hand.
-            if (hand_can_tsumo(tables, h14_37)) {
-                const int draw_type = to_tile_type(t_draw);
-                cand.players.can_win[opp][draw_type] = true;
-                i8 h13_pre[kTileTypesWithRed];
-                std::memcpy(h13_pre, h14_37, kTileTypesWithRed);
-                hand_sub37(h13_pre, t_draw);
-                i8 ind[kMaxDoraIndicators];
-                i8 ura[kMaxDoraIndicators];
-                i8 drows[2][kTileTypes] = {};
-                dora_indicators_for_state(cand, ind, ura);
-                dora_rows(rules, ind, ura, drows);
-                i8 dora[kTileTypes];
-                select_dora(drows, false, dora);
-                const YakuValue yv = belief_detail::eval_seat_yaku(
-                    tables,
-                    rules,
-                    cand,
-                    opp,
-                    h13_pre,
-                    t_draw,
-                    false,
-                    dora
+                // Exact kActionTsumo legality on complete (14 - 3*mc)-tile hypothesized hand.
+                if (hand_can_tsumo(tables, h14_37)) {
+                    const int draw_type = to_tile_type(t_draw);
+                    cand.players.can_win[opp][draw_type] = true;
+                    i8 h13_pre[kTileTypesWithRed];
+                    std::memcpy(h13_pre, h14_37, kTileTypesWithRed);
+                    hand_sub37(h13_pre, t_draw);
+                    i8 ind[kMaxDoraIndicators];
+                    i8 ura[kMaxDoraIndicators];
+                    i8 drows[2][kTileTypes] = {};
+                    dora_indicators_for_state(cand, ind, ura);
+                    dora_rows(rules, ind, ura, drows);
+                    i8 dora[kTileTypes];
+                    select_dora(drows, false, dora);
+                    const YakuValue yv = belief_detail::eval_seat_yaku(
+                        tables,
+                        rules,
+                        cand,
+                        opp,
+                        h13_pre,
+                        t_draw,
+                        false,
+                        dora
+                    );
+                    cand.players.has_yaku[opp][kWinCurrentTile] = yv.has_yaku;
+                    cand.players.fan[opp][kWinCurrentTile] = yv.fan;
+                    cand.players.fu[opp][kWinCurrentTile] = yv.fu;
+                    cand.players.has_yaku[opp][kWinNextDraw] = yv.has_yaku;
+                    cand.players.fan[opp][kWinNextDraw] = yv.fan;
+                    cand.players.fu[opp][kWinNextDraw] = yv.fu;
+                }
+
+                // Match mahcu/rules.hpp exact draw-time live_draws_left & next_deck_ix semantics.
+                const int live_draws_left = std::max(
+                    0,
+                    static_cast<int>(cand.round.next_deck_ix) -
+                        static_cast<int>(cand.round.last_deck_ix) + 1
                 );
-                cand.players.has_yaku[opp][kWinCurrentTile] = yv.has_yaku;
-                cand.players.fan[opp][kWinCurrentTile] = yv.fan;
-                cand.players.fu[opp][kWinCurrentTile] = yv.fu;
-                cand.players.has_yaku[opp][kWinNextDraw] = yv.has_yaku;
-                cand.players.fan[opp][kWinNextDraw] = yv.fan;
-                cand.players.fu[opp][kWinNextDraw] = yv.fu;
-            }
-
-            // Match mahcu/rules.hpp exact draw-time live_draws_left & next_deck_ix semantics.
-            u8 mask[kMaxActions] = {};
-            const int live_draws_left = std::max(
-                0,
-                static_cast<int>(cand.round.next_deck_ix) -
-                    static_cast<int>(cand.round.last_deck_ix) + 1
-            );
-            if (!cand.round.can_after_kan) {
-                cand.round.next_deck_ix += 1;
-            }
-            mask_after_draw(tables, cand, h14_37, opp, t_draw, rules, live_draws_left, mask);
-            if (!cand.round.can_after_kan) {
-                cand.round.next_deck_ix -= 1;
+                const bool rinshan_last = cand.round.can_after_kan && live_wall_is_empty(cand);
+                if (!cand.round.can_after_kan) {
+                    cand.round.next_deck_ix += 1;
+                }
+                if (rinshan_last) {
+                    cand.round.is_haitei = true;
+                }
+                mask_after_draw(tables, cand, h14_37, opp, t_draw, rules, live_draws_left, mask);
+                if (rinshan_last) {
+                    cand.round.is_haitei = false;
+                }
+                if (!cand.round.can_after_kan) {
+                    cand.round.next_deck_ix -= 1;
+                }
+                cand.round.last_draw = static_cast<i8>(t_draw);
             }
             std::memcpy(cand.legal_action_mask, mask, kMaxActions);
             std::memcpy(cand.players.legal_action_mask[opp], mask, kMaxActions);
-            cand.round.last_draw = static_cast<i8>(t_draw);
 
             ShantenOutV71 sh{};
             V72SharedForV73 v73_shared{};

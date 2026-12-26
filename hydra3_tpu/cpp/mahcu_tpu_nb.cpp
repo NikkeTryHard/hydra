@@ -3976,7 +3976,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            float defensive_anchor_frac,
            bool enable_non_riichi_shanten_match,
            float b2_logit_bias,
-           bool constructive_tenpai) {
+           bool constructive_tenpai,
+           bool b2_is_nwm) {
             const std::vector<mahcu::State> roots =
                 parse_state_bytes_list(state_bytes_list, "sample_conserved_worlds_b1_b2_batch");
             const int G = static_cast<int>(roots.size());
@@ -4003,6 +4004,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             opts.enable_non_riichi_shanten_match = enable_non_riichi_shanten_match;
             opts.b2_logit_bias = b2_logit_bias;
             opts.constructive_tenpai = constructive_tenpai;
+            opts.b2_is_nwm = b2_is_nwm;
             SampleWorldsBatchResult res;
             {
                 nb::gil_scoped_release release;
@@ -4031,7 +4033,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("defensive_anchor_frac") = 0.15F,
         nb::arg("enable_non_riichi_shanten_match") = true,
         nb::arg("b2_logit_bias") = 0.0F,
-        nb::arg("constructive_tenpai") = false
+        nb::arg("constructive_tenpai") = false,
+        nb::arg("b2_is_nwm") = false
     );
 
     m.def(
@@ -4109,7 +4112,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            nb::ndarray<const std::uint8_t, nb::shape<-1, -1, 4, 37>, nb::c_contig, nb::device::cpu>
                worlds_4x37,
            const nb::object& world_valid,
-           std::uint64_t seed) {
+           std::uint64_t seed,
+           bool include_last_disc,
+           int last_disc_min_turn) {
             const std::vector<mahcu::State> roots =
                 parse_state_bytes_list(state_bytes_list, "encode_safebayes_riichi_batch");
             const int G = static_cast<int>(roots.size());
@@ -4136,8 +4141,18 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             SafeBayesRiichiBatchResult res;
             {
                 nb::gil_scoped_release release;
-                res =
-                    encode_safebayes_riichi_batch(sp, roots.data(), G, s_ptr, w_ptr, p_wv, K, seed);
+                res = encode_safebayes_riichi_batch(
+                    sp,
+                    roots.data(),
+                    G,
+                    s_ptr,
+                    w_ptr,
+                    p_wv,
+                    K,
+                    seed,
+                    include_last_disc,
+                    last_disc_min_turn
+                );
             }
             return safebayes_riichi_batch_to_dict(res);
         },
@@ -4146,7 +4161,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("snaps_bytes"),
         nb::arg("worlds_4x37"),
         nb::arg("world_valid") = nb::none(),
-        nb::arg("seed") = 0ULL
+        nb::arg("seed") = 0ULL,
+        nb::arg("include_last_disc") = false,
+        nb::arg("last_disc_min_turn") = 8
     );
 
 #ifdef HYDRA3_HAS_BC_RUST

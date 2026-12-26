@@ -1071,6 +1071,46 @@ def resolve_privq_critic_perm24(
     return want_perm24
 
 
+def resolve_retro_event_pool(
+    args: argparse.Namespace,
+    *,
+    init_actor_path: str = "",
+    init_privq_path: str = "",
+) -> bool:
+    """Resolve effective `retro_event_pool` from CLI `--retro-event-pool` and init checkpoints."""
+    want_retro = bool(getattr(args, "retro_event_pool", False))
+    if want_retro:
+        return True
+    for label, ckpt_raw, is_pq in (
+        ("INIT-ACTOR", init_actor_path, False),
+        ("INIT-PRIVQ", init_privq_path, True),
+    ):
+        ckpt_str = str(ckpt_raw or "").strip()
+        if not ckpt_str or not Path(ckpt_str).is_file():
+            continue
+        try:
+            ckpt_cfg = _infer_ckpt_model_cfg(ckpt_str, preset="auto", is_priv_qcritic=is_pq)
+        except ValueError:
+            preset_fb = (
+                str(getattr(args, "privq_preset", "") or getattr(args, "preset", "")).strip()
+                if is_pq
+                else str(getattr(args, "preset", "") or "").strip()
+            )
+            if preset_fb:
+                ckpt_cfg = _infer_ckpt_model_cfg(ckpt_str, preset=preset_fb, is_priv_qcritic=is_pq)
+            else:
+                raise
+        if ckpt_cfg.retro_event_pool:
+            args.retro_event_pool = True
+            print(
+                f"[{label}] Auto-enabled --retro-event-pool=True from checkpoint "
+                f"metadata ({ckpt_str})",
+                flush=True,
+            )
+            return True
+    return False
+
+
 def resolve_actor_readout_cfg(
     args: argparse.Namespace,
     *,
@@ -1215,6 +1255,7 @@ def _reconcile_resume_arch_flags(
         ("enable_boardmix", "enable_boardmix", "--enable-boardmix"),
         ("cand_direct", "cand_direct", "--cand-direct"),
         ("critic_perm24", "critic_perm24", "--critic-perm24"),
+        ("retro_event_pool", "retro_event_pool", "--retro-event-pool"),
     )
     for saved_key, attr_name, cli_flag in bool_specs:
         has_flag, saved_raw = _saved(saved_key)
@@ -1311,6 +1352,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Replace PrivQ ValueHead rank4 [16, W] with standalone 24-perm Birkhoff head [24, W] (doubly-stochastic marginals + 24-way joint terminal CE).",
+    )
+    p.add_argument(
+        "--retro-event-pool",
+        action="store_true",
+        default=False,
+        help="Enable Breakthrough #4 Retrospective Event Pooling on Event-GRU tile tokens 0..33.",
     )
     p.add_argument(
         "--readout-mode",
@@ -2469,6 +2516,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("enable_boardmix", "--enable-boardmix"),
         ("cand_direct", "--cand-direct"),
         ("critic_perm24", "--critic-perm24"),
+        ("retro_event_pool", "--retro-event-pool"),
         ("readout_mode", "--readout-mode"),
         ("readout_tile_slots", "--readout-tile-slots"),
     ):
@@ -3099,6 +3147,8 @@ def _cfg_meta_flags(cfg: V72ModelConfig) -> dict[str, Any]:
         flags["readout_tile_slots"] = int(cfg.readout_tile_slots)
     if cfg.uses_critic_perm24:
         flags["critic_perm24"] = True
+    if cfg.retro_event_pool:
+        flags["retro_event_pool"] = True
     return flags
 
 
@@ -3183,6 +3233,7 @@ def _build_ckpt_metadata(
     readout_mode: str | None = None,
     readout_tile_slots: int | None = None,
     critic_perm24: bool = False,
+    retro_event_pool: bool = False,
     b2_pos_weight: float | None = None,
 ) -> dict[str, str]:
     wv_i = int(wire_version)
@@ -3215,6 +3266,8 @@ def _build_ckpt_metadata(
             meta["readout_tile_slots"] = str(int(readout_tile_slots))
     if critic_perm24:
         meta["critic_perm24"] = "1"
+    if retro_event_pool:
+        meta["retro_event_pool"] = "true"
     if b2_pos_weight is not None:
         meta["b2_pos_weight"] = str(float(b2_pos_weight))
     if canary_hash:
@@ -3497,6 +3550,9 @@ def main() -> None:
         args, init_actor_path=init_actor_path
     )
     eff_critic_perm24 = resolve_privq_critic_perm24(args, init_privq_path=init_privq_path)
+    eff_retro_event_pool = resolve_retro_event_pool(
+        args, init_actor_path=init_actor_path, init_privq_path=init_privq_path
+    )
     if eff_readout_mode == READOUT_MODE_PER_TILE and bool(args.cand_direct):
         raise ValueError("--cand-direct is incompatible with per_tile actor readout.")
     if eff_readout_mode == READOUT_MODE_PER_TILE and float(args.cand_target_weight) > 0.0:
@@ -3514,6 +3570,7 @@ def main() -> None:
         enable_boardmix=bool(args.enable_boardmix),
         enable_cand_direct=bool(args.cand_direct) and (eff_readout_mode != READOUT_MODE_PER_TILE),
         enable_actor_q_pub_rank4=want_actor_qpub,
+        retro_event_pool=eff_retro_event_pool,
         readout_mode=eff_readout_mode,
         readout_tile_slots=eff_readout_tile_slots,
     )
@@ -3528,6 +3585,7 @@ def main() -> None:
         enable_cand_direct=False,
         enable_draw_cv37_head=want_draw_cv37,
         critic_perm24=eff_critic_perm24,
+        retro_event_pool=eff_retro_event_pool,
     )
     if args.no_event_gru:
         actor_cfg = dataclasses.replace(actor_cfg, enable_event_gru=False)
@@ -3879,6 +3937,8 @@ def main() -> None:
         extra_flags.append("boardmix=1")
     if actor_cfg.enable_cand_direct:
         extra_flags.append("cand_direct=1")
+    if actor_cfg.retro_event_pool:
+        extra_flags.append("retro_ev_pool=1")
     if actor_cfg.uses_per_tile_readout:
         extra_flags.append(f"readout=per_tile(K={actor_cfg.readout_tile_slots})")
     if abs(rl_cfg.hlgauss_weight - 0.15) > 1.0e-12:
@@ -4809,6 +4869,7 @@ def main() -> None:
             "enable_boardmix": bool(args.enable_boardmix),
             "cand_direct": bool(args.cand_direct),
             "critic_perm24": bool(privq_cfg.critic_perm24),
+            "retro_event_pool": bool(actor_cfg.retro_event_pool),
             "readout_mode": str(actor_cfg.readout_mode),
             "readout_tile_slots": int(actor_cfg.readout_tile_slots),
             "stage_start_gen": int(stage_start_gen),
@@ -4839,6 +4900,7 @@ def main() -> None:
             "enable_boardmix": bool(args.enable_boardmix),
             "cand_direct": bool(args.cand_direct),
             "critic_perm24": bool(privq_cfg.critic_perm24),
+            "retro_event_pool": bool(actor_cfg.retro_event_pool),
             "readout_mode": str(actor_cfg.readout_mode),
             "readout_tile_slots": int(actor_cfg.readout_tile_slots),
             "backend": backend,

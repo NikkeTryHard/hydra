@@ -424,6 +424,7 @@ def build_model_configs(
     enable_cand_direct: bool | None = None,
     readout_mode: str | None = None,
     readout_tile_slots: int | None = None,
+    retro_event_pool: bool = False,
 ) -> tuple[V72ModelConfig, V72ModelConfig]:
     """Construct aligned Actor and PrivQCritic `V72ModelConfig`s for Human BC."""
     actor_base = V72ModelConfig.from_preset(
@@ -435,6 +436,7 @@ def build_model_configs(
         enable_cand_direct=enable_cand_direct,
         readout_mode=readout_mode,
         readout_tile_slots=readout_tile_slots,
+        retro_event_pool=bool(retro_event_pool),
     )
     eff_cand_direct = bool(
         actor_base.enable_cand_direct
@@ -455,6 +457,7 @@ def build_model_configs(
         enable_s3_equiv=actor_cfg.enable_s3_equiv,
         directed_graph_bias=actor_cfg.directed_graph_bias,
         enable_cand_direct=False,
+        retro_event_pool=bool(actor_cfg.retro_event_pool),
     )
     return actor_cfg, privq_cfg
 
@@ -538,6 +541,8 @@ def build_bc_ckpt_metadata(
     if cfg.uses_per_tile_readout:
         meta["readout_mode"] = str(cfg.readout_mode)
         meta["readout_tile_slots"] = str(int(cfg.readout_tile_slots))
+    if cfg.retro_event_pool:
+        meta["retro_event_pool"] = "true"
     if (not cfg.is_priv_qcritic) and has_cand_target:
         meta["enable_cand_target"] = "true"
     if canary_hash:
@@ -2000,6 +2005,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--directed-graph-bias", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--cand-direct", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument(
+        "--retro-event-pool",
+        action="store_true",
+        default=False,
+        help="Enable Breakthrough #4 Retrospective Event Pooling on Event-GRU tile tokens 0..33.",
+    )
+    p.add_argument(
         "--readout-mode",
         default=READOUT_MODE_EDIT,
         choices=(READOUT_MODE_EDIT, READOUT_MODE_PER_TILE),
@@ -2434,6 +2445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             enable_cand_direct=args.cand_direct,
             readout_mode=args.readout_mode,
             readout_tile_slots=int(args.readout_tile_slots),
+            retro_event_pool=bool(args.retro_event_pool),
         )
         if actor_cfg.uses_per_tile_readout and float(args.cand_target_weight) > 0.0:
             raise ValueError(
@@ -2620,6 +2632,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"opt={bc_cfg.opt_mode} pure_v={int(bc_cfg.pure_v_mode)} "
             f"s3={int(actor_cfg.enable_s3_equiv)} dgb={int(actor_cfg.directed_graph_bias)} "
             f"cd={int(actor_cfg.enable_cand_direct)} "
+            f"retro={int(actor_cfg.retro_event_pool)} "
             f"readout={actor_cfg.readout_mode}({actor_cfg.readout_tile_slots}) "
             f"aug={int(args.augment_mode)} fact_a={int(bc_cfg.privq_factorization_a)} "
             f"workers={eff_rust_workers}+{eff_encode_workers} "
