@@ -266,8 +266,15 @@ struct alignas(16) PubWarpScratch {
     u8 active_nonpub;
 };
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+constexpr int kV72PubExtendMinBlocks = 3;  // CUDA 13.5 sm_120a needs ~68 regs -> STACK: 0
+#else
+constexpr int kV72PubExtendMinBlocks = 4;  // sm_90a / sm_80 stays 64 regs, 4 CTAs/SM
+#endif
+
 template <bool kFromFast>
-__global__ void __launch_bounds__(kV72BlockThreads, 4) v72_wire_extend_public_kernel(
+__global__ void
+__launch_bounds__(kV72BlockThreads, kV72PubExtendMinBlocks) v72_wire_extend_public_kernel(
     fast::DeviceBatch batch,
     const State* __restrict__ states,
     PacketV72Config cfg,

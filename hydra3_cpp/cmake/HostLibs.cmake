@@ -104,6 +104,11 @@ target_include_directories(hydra3_host SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/mahcu/
 target_compile_features(hydra3_host PUBLIC cxx_std_20)
 target_link_libraries(hydra3_host PUBLIC Threads::Threads hydra3_build_info)
 target_compile_options(hydra3_host PRIVATE ${HYDRA3_CXX_WARNINGS})
+# Keep cold host I/O & metadata TUs as native ELF under ThinLTO so mold 3.0.0 never drops
+# archive members pulled transitively through nvcc ELF archives (e.g. hydra3_v72_bc -> hydra3_nn).
+if(MAHCU_THIN_LTO)
+    target_compile_options(hydra3_host PRIVATE -fno-lto)
+endif()
 
 add_library(hydra3_device_profile STATIC
     cuda/core/device_profile.cu

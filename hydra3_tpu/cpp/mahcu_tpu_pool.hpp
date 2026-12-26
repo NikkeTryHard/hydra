@@ -3946,9 +3946,9 @@ private:
         std::atomic<bool> parked{false};
     };
 
-    static constexpr int kWorkerSpinPauseIters = 512;
-    static constexpr int kWorkerSpinYieldIters = 2;
-    static constexpr int kMainSpinPauseIters = 512;
+    static constexpr int kWorkerSpinPauseIters = 16384;
+    static constexpr int kWorkerSpinYieldIters = 0;
+    static constexpr int kMainSpinPauseIters = 16384;
 
     static void cpu_pause() noexcept {
 #if defined(__x86_64__) || defined(__i386__)
@@ -3970,9 +3970,11 @@ private:
                     cpu_pause();
                     cur = slot.wake_gen.load(std::memory_order_acquire);
                 }
-                for (int y = 0; y < kWorkerSpinYieldIters && cur == seen_gen; ++y) {
-                    std::this_thread::yield();
-                    cur = slot.wake_gen.load(std::memory_order_acquire);
+                if constexpr (kWorkerSpinYieldIters > 0) {
+                    for (int y = 0; y < kWorkerSpinYieldIters && cur == seen_gen; ++y) {
+                        std::this_thread::yield();
+                        cur = slot.wake_gen.load(std::memory_order_acquire);
+                    }
                 }
                 if (cur == seen_gen) {
                     slot.parked.store(true, std::memory_order_seq_cst);

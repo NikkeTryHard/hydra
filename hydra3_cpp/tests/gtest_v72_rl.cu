@@ -14,8 +14,10 @@
 #include <numeric>
 #include <random>
 #include <thread>
+#include <tuple>
 #include <vector>
 
+#include "../cuda/v72/runtime/v72_terminal_critic.cuh"
 #include "hydra3/v72/all_actions_qpriv.hpp"
 #include "hydra3/v72/v72_model.hpp"
 #include "hydra3/v72/v72_rl.hpp"
@@ -5928,6 +5930,1556 @@ TEST(V72Rl, FiveMWireV7M4cL2InitEdm2S3cDirected24SingleGpuParitySmoke) {
     EXPECT_GT(s2.critic_opt_steps, s1.critic_opt_steps);
 
     std::filesystem::remove_all(out_dir, rm_ec);
+}
+
+TEST(V72Rl, TvUniformTrainCaptureAndSlotsCap) {
+    using namespace hydra3::v72;
+    // 1. Verify V72TerminalCriticRing::allocate respects slots_per_game and tv_batch_override.
+    cudaStream_t stream = nullptr;
+    ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+    {
+        detail::V72TerminalCriticRing ring;
+        ring.allocate(128, 8, 128, 2048, false, false, stream, 6, 0, 512);
+        EXPECT_TRUE(ring.enabled());
+        EXPECT_EQ(ring.S, 128);
+        EXPECT_GE(ring.train_pend_cap, 128 * 128);
+        EXPECT_EQ(ring.pend_cap, ring.train_pend_cap + ring.calib_pend_cap);
+        EXPECT_EQ(ring.batch_tv, 512);
+
+        ring.allocate(128, 8, 32, 2048, false, false, stream, 6, 0, 0);
+        EXPECT_EQ(ring.batch_tv, 128);
+
+        ring.allocate(128, 8, 32, 2048, false, false, stream, 6, 0, 4096);
+        EXPECT_EQ(ring.batch_tv, 2048);
+        ring.release();
+    }
+    ASSERT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+
+    // 2. Verify uniform_train=true captures train lanes at ~c_tv independent of w_t skew.
+    constexpr int B = 64;
+    constexpr int kLc = 2;
+    constexpr int kCands = B * kLc;
+    constexpr int kPendCap = 8192;
+    constexpr int kSteps = 60;
+    constexpr float kCTv = 0.10F;
+
+    std::vector<std::uint16_t> h_tok(
+        static_cast<std::size_t>(B) * static_cast<std::size_t>(kV72PrivWireFloats),
+        0U
+    );
+    std::vector<std::int8_t> h_desc(static_cast<std::size_t>(kCands) * 16U, 0);
+    std::vector<U32> h_off(static_cast<std::size_t>(B), 0U);
+    std::vector<std::uint8_t> h_lc(static_cast<std::size_t>(B), static_cast<std::uint8_t>(kLc));
+    std::vector<std::uint8_t> h_ch(static_cast<std::size_t>(B), 0U);
+    std::vector<std::uint8_t> h_cw(static_cast<std::size_t>(B), 0U);
+    std::vector<float> h_lp(static_cast<std::size_t>(kCands), -std::log(2.0F));
+    std::vector<float> h_qp(static_cast<std::size_t>(kCands), 0.0F);
+    std::vector<mahcu::LaneRolloutMeta> h_meta(static_cast<std::size_t>(B));
+
+    for (int g = 0; g < B; ++g) {
+        const auto gu = static_cast<std::size_t>(g);
+        h_off[gu] = static_cast<U32>(g * kLc);
+        h_meta[gu].done = 0U;
+        h_meta[gu].current_player = static_cast<std::uint8_t>(g & 3);
+        h_meta[gu].riichi_mask = 0U;
+        h_meta[gu].open_meld_mask = 0U;
+        if (g < B / 2) {
+            // Low-w_t half: discard in E1 -> w_t = 1.0
+            h_cw[gu] = 0U;
+            h_meta[gu].round = 0;
+        } else {
+            // High-w_t half: riichi choice in S3 -> w_t = min(1 + 7 + 5, 8) = 8.0
+            h_cw[gu] = 1U;
+            h_meta[gu].round = 6;
+        }
+    }
+
+    auto mal = [](auto*& p, std::size_t n) {
+        ASSERT_EQ(cudaMalloc(&p, n * sizeof(*p)), cudaSuccess);
+        ASSERT_EQ(cudaMemset(p, 0, n * sizeof(*p)), cudaSuccess);
+    };
+    std::uint16_t *d_tok = nullptr, *d_ptok = nullptr;
+    std::int8_t *d_desc = nullptr, *d_pdesc = nullptr;
+    U32 *d_off = nullptr, *d_ovf = nullptr;
+    std::uint8_t *d_lc = nullptr, *d_ch = nullptr, *d_cw = nullptr, *d_pseat = nullptr;
+    float *d_lp = nullptr, *d_qp = nullptr, *d_plam = nullptr;
+    int *d_phead = nullptr, *d_pnext = nullptr, *d_fstack = nullptr, *d_ftop = nullptr;
+    mahcu::LaneRolloutMeta* d_meta = nullptr;
+    mal(d_tok, h_tok.size());
+    mal(d_ptok, static_cast<std::size_t>(kPendCap) * static_cast<std::size_t>(kV72PrivWireFloats));
+    mal(d_desc, h_desc.size());
+    mal(d_pdesc, static_cast<std::size_t>(kPendCap) * 16U);
+    mal(d_off, B);
+    mal(d_ovf, 1U);
+    mal(d_lc, B);
+    mal(d_ch, B);
+    mal(d_cw, B);
+    mal(d_pseat, kPendCap);
+    mal(d_lp, h_lp.size());
+    mal(d_qp, h_qp.size());
+    mal(d_plam, kPendCap);
+    mal(d_phead, B);
+    mal(d_pnext, kPendCap);
+    mal(d_fstack, kPendCap);
+    mal(d_ftop, 1U);
+    mal(d_meta, B);
+
+    ASSERT_EQ(
+        cudaMemcpy(d_tok, h_tok.data(), h_tok.size() * 2U, cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_desc, h_desc.data(), h_desc.size(), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_off, h_off.data(), B * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_lc, h_lc.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_ch, h_ch.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_cw, h_cw.data(), B, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_lp, h_lp.data(), h_lp.size() * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_qp, h_qp.data(), h_qp.size() * 4U, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_meta,
+            h_meta.data(),
+            B * sizeof(mahcu::LaneRolloutMeta),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+
+    auto run_capture_counts = [&](bool uniform_train, int& low_cnt, int& high_cnt) {
+        std::vector<int> init_head(B, -1);
+        std::vector<int> init_next(kPendCap, -1);
+        std::vector<int> init_stack(kPendCap, 0);
+        std::iota(init_stack.begin(), init_stack.end(), 0);
+        const int top_init = kPendCap;
+        ASSERT_EQ(
+            cudaMemcpy(d_phead, init_head.data(), B * sizeof(int), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_pnext, init_next.data(), kPendCap * sizeof(int), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_fstack, init_stack.data(), kPendCap * sizeof(int), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(cudaMemcpy(d_ftop, &top_init, sizeof(int), cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemset(d_ovf, 0, sizeof(U32)), cudaSuccess);
+
+        for (int step = 1; step <= kSteps; ++step) {
+            RlTvCaptureArgs ca{};
+            ca.tok_priv_b = d_tok;
+            ca.desc_compact_c = d_desc;
+            ca.offsets_b = d_off;
+            ca.lc_b = d_lc;
+            ca.chosen_idx_b = d_ch;
+            ca.cat_win_b = d_cw;
+            ca.beh_logp_c = d_lp;
+            ca.q_priv_c = d_qp;
+            ca.meta_pre_b = d_meta;
+            ca.pend_tok_priv = d_ptok;
+            ca.pend_desc16 = d_pdesc;
+            ca.pend_seat = d_pseat;
+            ca.pend_lambda = d_plam;
+            ca.pend_head = d_phead;
+            ca.pend_next = d_pnext;
+            ca.free_stack = d_fstack;
+            ca.d_free_top = d_ftop;
+            ca.d_pend_overflow = d_ovf;
+            ca.games = B;
+            ca.pend_cap = kPendCap;
+            ca.c_tv = kCTv;
+            ca.p_calib = kCTv;
+            ca.default_lambda = 8.5F;
+            ca.rng_seed = 72991ULL;
+            ca.rng_step = static_cast<std::uint64_t>(step);
+            ca.rng_stream_id = make_v72_rng_stream(V72RngDomain::TvCapture, 0, 0);
+            ca.uniform_train = uniform_train;
+            launch_v72_tv_capture_step(ca, nullptr);
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        U32 h_ovf = 0U;
+        std::vector<int> h_head(B, -1);
+        std::vector<int> h_next(kPendCap, -1);
+        ASSERT_EQ(cudaMemcpy(&h_ovf, d_ovf, sizeof(U32), cudaMemcpyDeviceToHost), cudaSuccess);
+        ASSERT_EQ(
+            cudaMemcpy(h_head.data(), d_phead, B * sizeof(int), cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(h_next.data(), d_pnext, kPendCap * sizeof(int), cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        EXPECT_EQ(h_ovf, 0U);
+        low_cnt = 0;
+        high_cnt = 0;
+        for (int g = 0; g < B; ++g) {
+            if ((g & 7) == 0) {
+                continue;  // held-out calibration lane
+            }
+            int c = 0;
+            for (int cur = h_head[static_cast<std::size_t>(g)]; cur >= 0 && cur < kPendCap;
+                 cur = h_next[static_cast<std::size_t>(cur)]) {
+                ++c;
+            }
+            if (g < B / 2) {
+                low_cnt += c;
+            } else {
+                high_cnt += c;
+            }
+        }
+    };
+
+    int low_skew = 0, high_skew = 0;
+    run_capture_counts(false, low_skew, high_skew);
+    EXPECT_GT(low_skew, 0);
+    EXPECT_GT(high_skew, 3 * low_skew);
+
+    int low_unif = 0, high_unif = 0;
+    run_capture_counts(true, low_unif, high_unif);
+    constexpr double kTrialsPerHalf = 28.0 * static_cast<double>(kSteps);
+    const double r_low = static_cast<double>(low_unif) / kTrialsPerHalf;
+    const double r_high = static_cast<double>(high_unif) / kTrialsPerHalf;
+    EXPECT_NEAR(r_low, static_cast<double>(kCTv), 0.03);
+    EXPECT_NEAR(r_high, static_cast<double>(kCTv), 0.03);
+    EXPECT_NEAR(r_high / std::max(r_low, 1.0e-6), 1.0, 0.30);
+
+    static_cast<void>(cudaFree(d_tok));
+    static_cast<void>(cudaFree(d_ptok));
+    static_cast<void>(cudaFree(d_desc));
+    static_cast<void>(cudaFree(d_pdesc));
+    static_cast<void>(cudaFree(d_off));
+    static_cast<void>(cudaFree(d_ovf));
+    static_cast<void>(cudaFree(d_lc));
+    static_cast<void>(cudaFree(d_ch));
+    static_cast<void>(cudaFree(d_cw));
+    static_cast<void>(cudaFree(d_pseat));
+    static_cast<void>(cudaFree(d_lp));
+    static_cast<void>(cudaFree(d_qp));
+    static_cast<void>(cudaFree(d_plam));
+    static_cast<void>(cudaFree(d_phead));
+    static_cast<void>(cudaFree(d_pnext));
+    static_cast<void>(cudaFree(d_fstack));
+    static_cast<void>(cudaFree(d_ftop));
+    static_cast<void>(cudaFree(d_meta));
+}
+
+TEST(V72Rl, PureVHeadStateValueFromRk4) {
+    using namespace hydra3::v72;
+    constexpr int B = 16;
+    std::vector<float> h_prk4(static_cast<std::size_t>(B) * 4U, 0.0F);
+    std::vector<float> h_lam(static_cast<std::size_t>(B), 8.5F);
+    static constexpr float kLams[5] = {2.5F, 7.4F, 8.5F, 10.0F, 12.0F};
+    for (int i = 0; i < B; ++i) {
+        const float a = 0.1F + 0.05F * static_cast<float>((i * 3) % 7);
+        const float b = 0.15F + 0.04F * static_cast<float>((i * 5 + 1) % 6);
+        const float c = 0.20F + 0.03F * static_cast<float>((i * 2 + 2) % 5);
+        const float d = 0.12F + 0.06F * static_cast<float>((i + 3) % 4);
+        const float s = a + b + c + d;
+        const auto iu = static_cast<std::size_t>(i);
+        h_prk4[iu * 4U + 0U] = a / s;
+        h_prk4[iu * 4U + 1U] = b / s;
+        h_prk4[iu * 4U + 2U] = c / s;
+        h_prk4[iu * 4U + 3U] = d / s;
+        h_lam[iu] = kLams[i % 5];
+    }
+
+    float *d_prk4 = nullptr, *d_lam = nullptr, *d_vout = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_prk4, h_prk4.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lam, h_lam.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_vout, static_cast<std::size_t>(B) * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_prk4, h_prk4.data(), h_prk4.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_lam, h_lam.data(), h_lam.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+
+    std::vector<float> h_vout(static_cast<std::size_t>(B), 0.0F);
+    auto check_mode = [&](V72UtilityMode mode, bool use_lane_lam) {
+        launch_v72_compute_v_state_from_rk4(
+            B,
+            d_prk4,
+            use_lane_lam ? d_lam : nullptr,
+            mode,
+            8.5F,
+            d_vout,
+            nullptr
+        );
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        ASSERT_EQ(
+            cudaMemcpy(
+                h_vout.data(),
+                d_vout,
+                static_cast<std::size_t>(B) * sizeof(float),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        for (int i = 0; i < B; ++i) {
+            const auto iu = static_cast<std::size_t>(i);
+            const V72PayoffVec pv = use_lane_lam
+                ? V72PayoffVec{{1.0F, 0.5F, 0.0F, -(h_lam[iu] / 6.0F)}}
+                : v72_payoff_vec(mode, 8.5F);
+            const float expected = h_prk4[iu * 4U + 0U] * pv.u[0] + h_prk4[iu * 4U + 1U] * pv.u[1] +
+                h_prk4[iu * 4U + 2U] * pv.u[2] + h_prk4[iu * 4U + 3U] * pv.u[3];
+            EXPECT_NEAR(h_vout[iu], expected, 1.0e-6F) << "i=" << i;
+        }
+    };
+
+    check_mode(V72UtilityMode::ArenaPlackettLuce, false);
+    check_mode(V72UtilityMode::TenhouUma, false);
+    check_mode(V72UtilityMode::TenhouUma, true);
+
+    static_cast<void>(cudaFree(d_prk4));
+    static_cast<void>(cudaFree(d_lam));
+    static_cast<void>(cudaFree(d_vout));
+}
+
+TEST(V72Rl, CandTargetStopGradBlocksScorerGrad) {
+    using namespace hydra3::v72;
+    V72ModelConfig acfg = v72_actor_4m_config();
+    acfg.enable_event_gru = false;
+    acfg.enable_cand_target = true;
+
+    V72ModelParams actor;
+    actor.allocate_and_init(acfg, 74101ULL, false);
+    ASSERT_NE(actor.f32.w_cand_target, nullptr);
+    ASSERT_NE(actor.grad.w_cand_target, nullptr);
+    ASSERT_NE(actor.grad.w_scorer_mid, nullptr);
+    ASSERT_NE(actor.grad.w_tile_prim, nullptr);
+
+    // Seed non-zero weights on w_cand_target so stop_grad=false yields non-zero scorer grads.
+    const std::size_t w_sz = static_cast<std::size_t>(acfg.width);
+    const std::size_t ct_numel = static_cast<std::size_t>(kV73CandTargetDim) * w_sz;
+    std::vector<float> h_wct(ct_numel, 0.0F);
+    for (std::size_t i = 0U; i < ct_numel; ++i) {
+        h_wct[i] = ((i & 1U) == 0U) ? 0.25F : -0.20F;
+    }
+    ASSERT_EQ(
+        cudaMemcpy(
+            actor.f32.w_cand_target,
+            h_wct.data(),
+            ct_numel * sizeof(float),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+    actor.sync_bf16_from_f32(nullptr);
+
+    constexpr int B = 4;
+    constexpr int kLc = 3;
+    constexpr int TC = B * kLc;
+    V72ModelWorkspace ws;
+    ws.allocate(acfg, B, TC, false);
+
+    std::mt19937 rng(74102U);
+    std::normal_distribution<float> nd(0.0F, 0.35F);
+    std::vector<__nv_bfloat16> h_tok(
+        static_cast<std::size_t>(B) * static_cast<std::size_t>(kV72PublicWireFloats)
+    );
+    std::vector<__nv_bfloat16> h_ext(
+        static_cast<std::size_t>(B) * static_cast<std::size_t>(kV72SeqLen * kV73TokExtCols)
+    );
+    std::vector<__nv_bfloat16> h_cf(
+        static_cast<std::size_t>(TC) * static_cast<std::size_t>(kV73CandFeatCols)
+    );
+    for (auto& x : h_tok) {
+        x = __float2bfloat16(nd(rng));
+    }
+    for (auto& x : h_ext) {
+        x = __float2bfloat16(nd(rng));
+    }
+    for (auto& x : h_cf) {
+        x = __float2bfloat16(nd(rng));
+    }
+    std::vector<U32> h_off(B, 0U);
+    std::vector<std::uint8_t> h_lc(B, static_cast<std::uint8_t>(kLc));
+    std::vector<std::int8_t> h_desc(static_cast<std::size_t>(TC) * 16U, -1);
+    for (int b = 0; b < B; ++b) {
+        h_off[static_cast<std::size_t>(b)] = static_cast<U32>(b * kLc);
+        for (int k = 0; k < kLc; ++k) {
+            std::int8_t* row = h_desc.data() + static_cast<std::size_t>(b * kLc + k) * 16U;
+            row[0] = static_cast<std::int8_t>(k);
+            row[1] = static_cast<std::int8_t>((b + k) % 13);
+            row[2] = static_cast<std::int8_t>(k % 4);
+            row[3] = static_cast<std::int8_t>((b * 5 + k) % 34);
+            row[4] = static_cast<std::int8_t>(k & 1);
+            row[7] = static_cast<std::int8_t>((k * 3) % 34);
+            row[11] = 0;
+        }
+    }
+    std::vector<float> h_ct_tgt(
+        static_cast<std::size_t>(TC) * static_cast<std::size_t>(kV73CandTargetDim),
+        0.0F
+    );
+    for (int c = 0; c < TC; ++c) {
+        const auto cu = static_cast<std::size_t>(c);
+        h_ct_tgt[cu * 4U + 0U] = ((c & 1) == 0) ? 1.0F : 0.0F;
+        h_ct_tgt[cu * 4U + 1U] = ((c % 3) == 0) ? 1.0F : 0.0F;
+        h_ct_tgt[cu * 4U + 2U] = ((c % 4) == 1) ? 1.0F : 0.0F;
+        h_ct_tgt[cu * 4U + 3U] = 0.5F * static_cast<float>((c % 5) - 2);
+    }
+    std::vector<float> h_ct_mask(static_cast<std::size_t>(TC), 1.0F);
+
+    __nv_bfloat16 *d_tok = nullptr, *d_ext = nullptr, *d_cf = nullptr;
+    std::int8_t* d_desc = nullptr;
+    U32* d_off = nullptr;
+    std::uint8_t* d_lc = nullptr;
+    float *d_ct_tgt = nullptr, *d_ct_mask = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_tok, h_tok.size() * sizeof(__nv_bfloat16)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ext, h_ext.size() * sizeof(__nv_bfloat16)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_cf, h_cf.size() * sizeof(__nv_bfloat16)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_desc, h_desc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_off, h_off.size() * sizeof(U32)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc, h_lc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ct_tgt, h_ct_tgt.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ct_mask, h_ct_mask.size() * sizeof(float)), cudaSuccess);
+
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_tok,
+            h_tok.data(),
+            h_tok.size() * sizeof(__nv_bfloat16),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_ext,
+            h_ext.data(),
+            h_ext.size() * sizeof(__nv_bfloat16),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_cf, h_cf.data(), h_cf.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_desc, h_desc.data(), h_desc.size(), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_off, h_off.data(), h_off.size() * sizeof(U32), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_lc, h_lc.data(), h_lc.size(), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_ct_tgt,
+            h_ct_tgt.data(),
+            h_ct_tgt.size() * sizeof(float),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_ct_mask,
+            h_ct_mask.data(),
+            h_ct_mask.size() * sizeof(float),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+
+    auto l2_norm_dev = [](const float* d_ptr, std::size_t n) -> float {
+        std::vector<float> h(n, 0.0F);
+        EXPECT_EQ(
+            cudaMemcpy(h.data(), d_ptr, n * sizeof(float), cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        double s = 0.0;
+        for (float v : h) {
+            EXPECT_TRUE(std::isfinite(v));
+            s += static_cast<double>(v) * static_cast<double>(v);
+        }
+        return static_cast<float>(std::sqrt(s));
+    };
+
+    auto run_pass = [&](bool stop_grad, float& ct_norm, float& mid_norm, float& prim_norm) {
+        actor.zero_grad(nullptr);
+        V72ForwardInput fin{};
+        fin.batch = B;
+        fin.total_cands = TC;
+        fin.tokens_bf16 = d_tok;
+        fin.tok_ext_bf16 = d_ext;
+        fin.cand_feat_bf16 = d_cf;
+        fin.desc_i8 = d_desc;
+        fin.offsets = d_off;
+        fin.legal_count = d_lc;
+        fin.skip_value_head = true;
+        fin.skip_belief_heads = true;
+        V72ForwardOutput fout{};
+        v72_model_forward(actor, ws, fin, fout, true, nullptr);
+
+        V72LossTargets tgt{};
+        tgt.cand_target_targets = d_ct_tgt;
+        tgt.cand_target_mask = d_ct_mask;
+        tgt.cand_target_weight = 1.0F;
+        tgt.cand_target_stop_grad = stop_grad;
+        tgt.distill_weight = 0.0F;
+        tgt.rank4_weight = 0.0F;
+        tgt.hlgauss_weight = 0.0F;
+        tgt.b1_weight = 0.0F;
+        tgt.b2_wait_weight = 0.0F;
+        tgt.b2_danger_weight = 0.0F;
+        v72_model_backward_and_loss(actor, ws, fin, tgt, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        ct_norm = l2_norm_dev(actor.grad.w_cand_target, ct_numel);
+        mid_norm = l2_norm_dev(actor.grad.w_scorer_mid, w_sz * w_sz);
+        prim_norm = l2_norm_dev(actor.grad.w_tile_prim, w_sz * w_sz);
+    };
+
+    float ct_no_sg = 0.0F, mid_no_sg = 0.0F, prim_no_sg = 0.0F;
+    run_pass(false, ct_no_sg, mid_no_sg, prim_no_sg);
+    EXPECT_GT(ct_no_sg, 1.0e-6F);
+    EXPECT_GT(mid_no_sg, 1.0e-6F);
+    EXPECT_GT(prim_no_sg, 1.0e-6F);
+
+    float ct_sg = 0.0F, mid_sg = 0.0F, prim_sg = 0.0F;
+    run_pass(true, ct_sg, mid_sg, prim_sg);
+    EXPECT_GT(ct_sg, 1.0e-6F);
+    EXPECT_NEAR(ct_sg, ct_no_sg, 1.0e-5F);
+    EXPECT_FLOAT_EQ(mid_sg, 0.0F);
+    EXPECT_FLOAT_EQ(prim_sg, 0.0F);
+
+    static_cast<void>(cudaFree(d_tok));
+    static_cast<void>(cudaFree(d_ext));
+    static_cast<void>(cudaFree(d_cf));
+    static_cast<void>(cudaFree(d_desc));
+    static_cast<void>(cudaFree(d_off));
+    static_cast<void>(cudaFree(d_lc));
+    static_cast<void>(cudaFree(d_ct_tgt));
+    static_cast<void>(cudaFree(d_ct_mask));
+}
+
+TEST(V72Rl, SinglePassTerminalOnlyCriticSmoke) {
+    using namespace hydra3::v72;
+    const std::string out_dir = test_util::tmp_path("test_v72_rl_single_pass_tv_smoke");
+    std::error_code rm_ec;
+    std::filesystem::remove_all(out_dir, rm_ec);
+
+    V72RlConfig cfg{};
+    cfg.from_scratch = true;
+    cfg.init_actor_ckpt = "__scratch__";
+    cfg.assets_dir = HYDRA3_TEST_ASSETS_DIR;
+    cfg.out_dir = out_dir;
+    cfg.arch = "fast12m";
+    cfg.critic_arch = "fast12m";
+    cfg.gens = 2;
+    cfg.games = 16;
+    cfg.horizon = 32;
+    cfg.ppo_epochs = 1;
+    cfg.critic_epochs = 1;
+    cfg.minibatch_steps = 8;
+    cfg.alpha_q_start = 0.0F;
+    cfg.alpha_q_end = 0.0F;
+    cfg.dist_q_rank4 = true;
+    cfg.use_q_boost = false;
+    cfg.live_vpi = true;
+    cfg.unify_trunc_head = true;
+    cfg.q_rk4_weight = 0.0F;
+    cfg.q_mse_weight = 0.0F;
+    cfg.critic_rollout_weight = 0.0F;
+    cfg.tv_critic_slots = 16;
+    cfg.tv_critic_cap = 256;
+    cfg.tv_critic_passes = 1;
+    cfg.tv_min_fill = 1;
+    cfg.tv_batch_size = 32;
+    cfg.tv_c_scale = 0.25F;
+    cfg.tv_p_calib = 0.25F;
+    cfg.tv_every_mb = false;
+    cfg.tv_uniform_train = true;
+    cfg.log_every = 1;
+    cfg.save_every = 0;
+    cfg.seed = 74001ULL;
+
+    const V72RlSummary s = run_v72_stage2a_ppo(cfg);
+    EXPECT_EQ(s.gens_done, 2);
+    EXPECT_EQ(s.total_decisions, 2ULL * 16ULL * 32ULL);
+    EXPECT_EQ(s.nonfinite_steps, 0ULL);
+    EXPECT_LT(s.max_ep0_init_kl, 1.0e-5F);
+    EXPECT_TRUE(std::isfinite(s.last_kl_ema));
+    EXPECT_TRUE(std::isfinite(s.last_entropy));
+    EXPECT_TRUE(std::isfinite(s.last_q_mse));
+    EXPECT_TRUE(std::isfinite(s.last_q_mse_pure));
+    EXPECT_TRUE(std::isfinite(s.last_q_act_rk4_ce));
+    EXPECT_TRUE(std::isfinite(s.last_tv_q_mse));
+    EXPECT_TRUE(std::isfinite(s.last_tv_rk4_ce));
+    EXPECT_TRUE(std::isfinite(s.last_tv_unif_q_mse));
+    EXPECT_TRUE(std::isfinite(s.last_tv_unif_rk4_ce));
+    EXPECT_TRUE(std::isfinite(s.last_critic_ev));
+    EXPECT_TRUE(std::isfinite(s.last_critic_bias));
+    EXPECT_GT(s.critic_opt_steps, 0ULL);
+
+    std::filesystem::remove_all(out_dir, rm_ec);
+}
+
+TEST(V72Rl, GaeSkipsLc1ForcedTicksZeroOodBias) {
+    using namespace hydra3::v72;
+    constexpr std::size_t kT = 10U;
+    constexpr std::size_t kB = 2U;
+    constexpr std::size_t kTB = kT * kB;
+
+    std::vector<std::uint8_t> h_seat(kTB, 0U);
+    std::vector<std::uint8_t> h_valid(kTB, 1U);
+    std::vector<std::uint8_t> h_td(kTB, 0U);
+    std::vector<std::uint8_t> h_kd(kTB, 0U);
+    std::vector<std::uint8_t> h_trk(kTB * 4U, 0U);
+    std::vector<std::uint8_t> h_lc(kTB, 1U);
+    std::vector<float> h_rew(kTB * 4U, 0.0F);
+    std::vector<float> h_ds(kTB * 4U, 0.0F);
+    std::vector<float> h_v_clean(kTB, 0.0F);
+    std::vector<float> h_v_ood(kTB, 100.0F);
+    std::vector<float> h_boot_rp(kB * 16U, 0.25F);
+
+    // t=0: real Riichi decision (lc=2, v=0.25); t=1..7: forced tsumogiri (lc=1, OOD v=+100);
+    // t=8: terminal deal-in/win (lc=1, r=-1.0 for lane 0, +1.0 for lane 1).
+    for (std::size_t g = 0U; g < kB; ++g) {
+        h_lc[g] = 2U;
+        h_v_clean[g] = 0.25F;
+        h_v_ood[g] = 0.25F;
+        h_td[8U * kB + g] = 1U;
+        h_kd[8U * kB + g] = 1U;
+        h_rew[(8U * kB + g) * 4U + 0U] = (g == 0U) ? -1.0F : 1.0F;
+    }
+
+    auto run_gae = [&](const std::vector<float>& h_v) -> std::vector<float> {
+        std::uint8_t *d_seat = nullptr, *d_valid = nullptr, *d_td = nullptr, *d_kd = nullptr,
+                     *d_trk = nullptr, *d_lc = nullptr;
+        float *d_rew = nullptr, *d_ds = nullptr, *d_v = nullptr, *d_boot = nullptr,
+              *d_adv = nullptr, *d_ret = nullptr;
+        EXPECT_EQ(cudaMalloc(&d_seat, h_seat.size()), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_valid, h_valid.size()), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_td, h_td.size()), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_kd, h_kd.size()), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_trk, h_trk.size()), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_lc, h_lc.size()), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_rew, h_rew.size() * sizeof(float)), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_ds, h_ds.size() * sizeof(float)), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_v, h_v.size() * sizeof(float)), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_boot, h_boot_rp.size() * sizeof(float)), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_adv, kTB * sizeof(float)), cudaSuccess);
+        EXPECT_EQ(cudaMalloc(&d_ret, kTB * sizeof(float)), cudaSuccess);
+
+        cudaMemcpy(d_seat, h_seat.data(), h_seat.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_valid, h_valid.data(), h_valid.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_td, h_td.data(), h_td.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_kd, h_kd.data(), h_kd.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_trk, h_trk.data(), h_trk.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_lc, h_lc.data(), h_lc.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_rew, h_rew.data(), h_rew.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ds, h_ds.data(), h_ds.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_v, h_v.data(), h_v.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(
+            d_boot,
+            h_boot_rp.data(),
+            h_boot_rp.size() * sizeof(float),
+            cudaMemcpyHostToDevice
+        );
+
+        RlSeatGaeV72Config gcfg{};
+        gcfg.horizon = static_cast<int>(kT);
+        gcfg.games = static_cast<int>(kB);
+        gcfg.gamma = 1.0F;
+        gcfg.gae_lambda = 0.98F;
+        gcfg.utility_mode = V72UtilityMode::ArenaPlackettLuce;
+        gcfg.use_q_boost = false;
+
+        RlSeatGaeV72Views gv{};
+        gv.actor_seat_tb = d_seat;
+        gv.valid_tb = d_valid;
+        gv.rewards4_tb = d_rew;
+        gv.ds4_pts_tb = d_ds;
+        gv.term_done_tb = d_td;
+        gv.kyoku_done_tb = d_kd;
+        gv.term_rank4_abs_tb = d_trk;
+        gv.v_exp_tb = d_v;
+        gv.boot_rank4_abs_b = d_boot;
+        gv.adv_out_tb = d_adv;
+        gv.ret_out_tb = d_ret;
+        gv.legal_count_tb = d_lc;
+
+        launch_v72_gae_4seat_semimdp(gcfg, gv, nullptr);
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        std::vector<float> h_adv(kTB, 0.0F);
+        cudaMemcpy(h_adv.data(), d_adv, kTB * sizeof(float), cudaMemcpyDeviceToHost);
+
+        cudaFree(d_seat);
+        cudaFree(d_valid);
+        cudaFree(d_td);
+        cudaFree(d_kd);
+        cudaFree(d_trk);
+        cudaFree(d_lc);
+        cudaFree(d_rew);
+        cudaFree(d_ds);
+        cudaFree(d_v);
+        cudaFree(d_boot);
+        cudaFree(d_adv);
+        cudaFree(d_ret);
+        return h_adv;
+    };
+
+    const auto adv_clean = run_gae(h_v_clean);
+    const auto adv_ood = run_gae(h_v_ood);
+    EXPECT_NEAR(adv_ood[0], -1.25F, 1.0e-5F);
+    EXPECT_NEAR(adv_ood[1], 0.75F, 1.0e-5F);
+    EXPECT_NEAR(adv_ood[0], adv_clean[0], 1.0e-6F);
+    EXPECT_NEAR(adv_ood[1], adv_clean[1], 1.0e-6F);
+    for (std::size_t i = kB; i < 9U * kB; ++i) {
+        EXPECT_FLOAT_EQ(adv_ood[i], 0.0F) << "forced lc==1 adv non-zero at " << i;
+    }
+}
+
+TEST(V72Rl, BatchedUint4TvMatchesLegacySingleStepBitExact) {
+    using namespace hydra3::v72;
+    using namespace hydra3::v72::detail;
+
+    constexpr int kB = 32;
+    constexpr int kT = 16;
+    constexpr int kCapCands = kB * 4;
+    constexpr int kMaxEv = kV73MaxEvents;
+    constexpr int kRingCap = 1024;
+    constexpr int kPrivF = kV72PrivWireFloats;
+    constexpr int kExtF = kV72SeqLen * kV73TokExtCols;
+    constexpr int kCfF = kV73CandFeatCols;
+    constexpr std::size_t kTB = static_cast<std::size_t>(kT) * static_cast<std::size_t>(kB);
+    constexpr std::size_t kTC = static_cast<std::size_t>(kT) * static_cast<std::size_t>(kCapCands);
+
+    V72TerminalCriticRing ring_leg;
+    V72TerminalCriticRing ring_bat;
+    ring_leg.allocate(kB, kT, 8, kRingCap, true, true, nullptr, 7, kMaxEv, 32);
+    ring_bat.allocate(kB, kT, 8, kRingCap, true, true, nullptr, 7, kMaxEv, 32);
+
+    std::vector<std::uint16_t> h_tok(kTB * static_cast<std::size_t>(kPrivF));
+    std::vector<std::uint16_t> h_ext(kTB * static_cast<std::size_t>(kExtF));
+    std::vector<U32> h_ev(kTB * static_cast<std::size_t>(kMaxEv));
+    std::vector<std::int32_t> h_evl(kTB);
+    std::vector<std::int8_t> h_desc(kTC * 16U);
+    std::vector<std::uint16_t> h_cf(kTC * static_cast<std::size_t>(kCfF));
+    std::vector<U32> h_off(kTB);
+    std::vector<std::uint8_t> h_lc(kTB);
+    std::vector<std::uint8_t> h_ch(kTB);
+    std::vector<std::uint8_t> h_cw(kTB);
+    std::vector<std::uint8_t> h_hmask(kTB);
+    std::vector<std::uint8_t> h_td(kTB);
+    std::vector<std::uint8_t> h_trk(kTB * 4U);
+    std::vector<mahcu::LaneRolloutMeta> h_meta(kTB);
+    std::vector<float> h_lam(static_cast<std::size_t>(kB));
+    for (int g = 0; g < kB; ++g) {
+        h_lam[static_cast<std::size_t>(g)] = 6.0F + 0.25F * static_cast<float>(g % 11);
+    }
+
+    std::uint16_t *d_tok = nullptr, *d_ext = nullptr, *d_cf = nullptr;
+    U32 *d_ev = nullptr, *d_off = nullptr;
+    std::int32_t* d_evl = nullptr;
+    std::int8_t* d_desc = nullptr;
+    std::uint8_t *d_lc = nullptr, *d_ch = nullptr, *d_cw = nullptr, *d_hmask = nullptr,
+                 *d_td = nullptr, *d_trk = nullptr;
+    mahcu::LaneRolloutMeta* d_meta = nullptr;
+    float* d_lam = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_tok, h_tok.size() * sizeof(std::uint16_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ext, h_ext.size() * sizeof(std::uint16_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ev, h_ev.size() * sizeof(U32)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_evl, h_evl.size() * sizeof(std::int32_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_desc, h_desc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_cf, h_cf.size() * sizeof(std::uint16_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_off, h_off.size() * sizeof(U32)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc, h_lc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_ch, h_ch.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_cw, h_cw.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_hmask, h_hmask.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_td, h_td.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_trk, h_trk.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_meta, h_meta.size() * sizeof(mahcu::LaneRolloutMeta)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lam, h_lam.size() * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(
+        cudaMemcpy(d_lam, h_lam.data(), h_lam.size() * sizeof(float), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+
+    auto run_gen = [&](int gen_idx, std::uint64_t rng_base) {
+        for (int t = 0; t < kT; ++t) {
+            for (int g = 0; g < kB; ++g) {
+                const std::size_t idx = static_cast<std::size_t>(t) * static_cast<std::size_t>(kB) +
+                    static_cast<std::size_t>(g);
+                const std::uint32_t tag =
+                    static_cast<std::uint32_t>(gen_idx * 1024 + t * 32 + g) * 2654435761U;
+                std::uint16_t* tok_row = h_tok.data() + idx * static_cast<std::size_t>(kPrivF);
+                tok_row[0] = static_cast<std::uint16_t>(gen_idx * 4096 + t * 64 + g);
+                tok_row[1] = static_cast<std::uint16_t>(tag & 0xFFFFU);
+                for (int k = 2; k < kPrivF; ++k) {
+                    tok_row[k] =
+                        static_cast<std::uint16_t>((tag + static_cast<U32>(k * 13)) & 0x7FFFU);
+                }
+                std::uint16_t* ext_row = h_ext.data() + idx * static_cast<std::size_t>(kExtF);
+                for (int k = 0; k < kExtF; ++k) {
+                    ext_row[k] =
+                        static_cast<std::uint16_t>((tag ^ static_cast<U32>(k * 29)) & 0x7FFFU);
+                }
+                U32* ev_row = h_ev.data() + idx * static_cast<std::size_t>(kMaxEv);
+                for (int k = 0; k < kMaxEv; ++k) {
+                    ev_row[k] = tag ^ static_cast<U32>(k * 17 + 3);
+                }
+                h_evl[idx] = 1 + static_cast<std::int32_t>((gen_idx + t + g) % kMaxEv);
+
+                const U32 off = static_cast<U32>(g * 4);
+                h_off[idx] = off;
+                const bool forced_lc1 = ((t + g) % 7 == 0);
+                h_lc[idx] = forced_lc1 ? 1U : 4U;
+                h_ch[idx] = forced_lc1 ? 0U : static_cast<std::uint8_t>((gen_idx + t + g) & 3);
+                h_cw[idx] = static_cast<std::uint8_t>(
+                    static_cast<U32>((t + g) & 3) | (((t % 5) == 0) ? 0x80U : 0U)
+                );
+                h_hmask[idx] = (((t + g) % 9) == 0) ? 0U : 1U;
+
+                mahcu::LaneRolloutMeta mp{};
+                mp.current_player = static_cast<std::uint8_t>((gen_idx + t + g) & 3);
+                mp.done = (((t + g) % 11) == 0) ? 1U : 0U;
+                mp.round = static_cast<std::uint8_t>((t + g) & 7);
+                mp.riichi_mask = static_cast<std::uint8_t>(static_cast<U32>(t + g) & 0xFU);
+                mp.open_meld_mask = static_cast<std::uint8_t>(static_cast<U32>(t * 3 + g) & 0xFFU);
+                mp.scores[0] = 250;
+                mp.scores[1] = 260;
+                mp.scores[2] = 240;
+                mp.scores[3] = 250;
+                h_meta[idx] = mp;
+
+                // Gen 1: half of lanes survive in pend, half terminate at t=11.
+                // Gen 2: lanes terminate twice (t=4 and t=12) + surviving captures at t=13..15.
+                bool term = false;
+                if (gen_idx == 1) {
+                    term = (t == 11 && (g % 2 == 0));
+                } else {
+                    term = (t == 4 && (g % 3 != 0)) || (t == 12 && (g % 2 == 1)) ||
+                        (t == 9 && (g % 4 == 0));
+                }
+                h_td[idx] = term ? 1U : 0U;
+                const int rot = (gen_idx + t + g) & 3;
+                for (int s = 0; s < 4; ++s) {
+                    h_trk[idx * 4U + static_cast<std::size_t>(s)] =
+                        static_cast<std::uint8_t>((s + rot) & 3);
+                }
+
+                for (int c = 0; c < 4; ++c) {
+                    const std::size_t cidx =
+                        static_cast<std::size_t>(t) * static_cast<std::size_t>(kCapCands) +
+                        static_cast<std::size_t>(off) + static_cast<std::size_t>(c);
+                    for (int k = 0; k < 16; ++k) {
+                        h_desc[cidx * 16U + static_cast<std::size_t>(k)] = static_cast<std::int8_t>(
+                            ((tag >> (k & 15)) + static_cast<U32>(c + k)) & 0x7FU
+                        );
+                    }
+                    for (int k = 0; k < kCfF; ++k) {
+                        h_cf[cidx * static_cast<std::size_t>(kCfF) + static_cast<std::size_t>(k)] =
+                            static_cast<std::uint16_t>(
+                                (tag + static_cast<U32>(c * 31 + k)) & 0x7FFFU
+                            );
+                    }
+                }
+            }
+        }
+
+        ASSERT_EQ(
+            cudaMemcpy(
+                d_tok,
+                h_tok.data(),
+                h_tok.size() * sizeof(std::uint16_t),
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(
+                d_ext,
+                h_ext.data(),
+                h_ext.size() * sizeof(std::uint16_t),
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_ev, h_ev.data(), h_ev.size() * sizeof(U32), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(
+                d_evl,
+                h_evl.data(),
+                h_evl.size() * sizeof(std::int32_t),
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_desc, h_desc.data(), h_desc.size(), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(
+                d_cf,
+                h_cf.data(),
+                h_cf.size() * sizeof(std::uint16_t),
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(d_off, h_off.data(), h_off.size() * sizeof(U32), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(cudaMemcpy(d_lc, h_lc.data(), h_lc.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_ch, h_ch.data(), h_ch.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_cw, h_cw.data(), h_cw.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(
+            cudaMemcpy(d_hmask, h_hmask.data(), h_hmask.size(), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(cudaMemcpy(d_td, h_td.data(), h_td.size(), cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_EQ(
+            cudaMemcpy(d_trk, h_trk.data(), h_trk.size(), cudaMemcpyHostToDevice),
+            cudaSuccess
+        );
+        ASSERT_EQ(
+            cudaMemcpy(
+                d_meta,
+                h_meta.data(),
+                h_meta.size() * sizeof(mahcu::LaneRolloutMeta),
+                cudaMemcpyHostToDevice
+            ),
+            cudaSuccess
+        );
+
+        constexpr float kCTv = 0.45F;
+        constexpr float kPCalib = 0.50F;
+        constexpr std::uint64_t kSeed = 749101ULL;
+        constexpr U32 kStreamId = 72441U;
+
+        // 1. Legacy single-step capture + commit loop
+        ASSERT_EQ(cudaMemset(ring_leg.d_gen_verified, 0, sizeof(U32)), cudaSuccess);
+        for (int t = 0; t < kT; ++t) {
+            const std::size_t off_b = static_cast<std::size_t>(t) * static_cast<std::size_t>(kB);
+            const std::size_t off_c =
+                static_cast<std::size_t>(t) * static_cast<std::size_t>(kCapCands);
+            RlTvCaptureArgs ca{};
+            ca.tok_priv_b = d_tok + off_b * static_cast<std::size_t>(kPrivF);
+            ca.events_b = d_ev + off_b * static_cast<std::size_t>(kMaxEv);
+            ca.event_lens_b = d_evl + off_b;
+            ca.desc_compact_c = d_desc + off_c * 16U;
+            ca.offsets_b = d_off + off_b;
+            ca.lc_b = d_lc + off_b;
+            ca.chosen_idx_b = d_ch + off_b;
+            ca.cat_win_b = d_cw + off_b;
+            ca.meta_pre_b = d_meta + off_b;
+            ca.hero_mask_b = d_hmask + off_b;
+            ca.lane_lambda_b = d_lam;
+            ca.pend_tok_priv = ring_leg.pend_tok_priv;
+            ca.pend_events = ring_leg.pend_events;
+            ca.pend_event_lens = ring_leg.pend_event_lens;
+            ca.pend_desc16 = ring_leg.pend_desc16;
+            ca.pend_seat = ring_leg.pend_seat;
+            ca.pend_lambda = ring_leg.pend_lambda;
+            ca.pend_head = ring_leg.pend_head;
+            ca.pend_next = ring_leg.pend_next;
+            ca.free_stack = ring_leg.train_free_stack;
+            ca.d_free_top = ring_leg.d_train_free_top;
+            ca.calib_free_stack = ring_leg.calib_free_stack;
+            ca.d_calib_free_top = ring_leg.d_calib_free_top;
+            ca.d_pend_overflow = ring_leg.d_pend_overflow;
+            ca.games = kB;
+            ca.pend_cap = ring_leg.pend_cap;
+            ca.calib_pend_cap = ring_leg.calib_pend_cap;
+            ca.c_tv = kCTv;
+            ca.p_calib = kPCalib;
+            ca.default_lambda = 8.5F;
+            ca.rng_seed = kSeed;
+            ca.rng_step = rng_base + static_cast<std::uint64_t>(t);
+            ca.rng_stream_id = kStreamId;
+            ca.uniform_train = false;
+            launch_v72_tv_capture_step_v73(
+                ca,
+                ring_leg.capture_v73_ext(
+                    d_ext + off_b * static_cast<std::size_t>(kExtF),
+                    d_cf + off_c * static_cast<std::size_t>(kCfF)
+                ),
+                nullptr
+            );
+
+            RlTvCommitArgs cm{};
+            cm.term_done_b = d_td + off_b;
+            cm.term_rank4_abs_b = d_trk + off_b * 4U;
+            cm.pend_tok_priv = ring_leg.pend_tok_priv;
+            cm.pend_events = ring_leg.pend_events;
+            cm.pend_event_lens = ring_leg.pend_event_lens;
+            cm.pend_desc16 = ring_leg.pend_desc16;
+            cm.pend_seat = ring_leg.pend_seat;
+            cm.pend_lambda = ring_leg.pend_lambda;
+            cm.pend_head = ring_leg.pend_head;
+            cm.pend_next = ring_leg.pend_next;
+            cm.free_stack = ring_leg.train_free_stack;
+            cm.d_free_top = ring_leg.d_train_free_top;
+            cm.calib_free_stack = ring_leg.calib_free_stack;
+            cm.d_calib_free_top = ring_leg.d_calib_free_top;
+            cm.ring_tok_priv = ring_leg.ring_tok_priv;
+            cm.ring_events = ring_leg.ring_events;
+            cm.ring_event_lens = ring_leg.ring_event_lens;
+            cm.ring_desc16 = ring_leg.ring_desc16;
+            cm.ring_rank4_rel = ring_leg.ring_rank4_rel;
+            cm.ring_hero_u = ring_leg.ring_hero_u;
+            cm.ring_lambda = ring_leg.ring_lambda;
+            cm.ring_write_cursor = ring_leg.d_write_cursor;
+            cm.calib_tok_priv = ring_leg.calib_tok_priv;
+            cm.calib_events = ring_leg.calib_events;
+            cm.calib_event_lens = ring_leg.calib_event_lens;
+            cm.calib_desc16 = ring_leg.calib_desc16;
+            cm.calib_rank4_rel = ring_leg.calib_rank4_rel;
+            cm.calib_hero_u = ring_leg.calib_hero_u;
+            cm.calib_lambda = ring_leg.calib_lambda;
+            cm.calib_write_cursor = ring_leg.d_calib_cursor;
+            cm.gen_verified_cnt = ring_leg.d_gen_verified;
+            cm.games = kB;
+            cm.pend_cap = ring_leg.pend_cap;
+            cm.calib_pend_cap = ring_leg.calib_pend_cap;
+            cm.ring_cap = ring_leg.cap;
+            cm.calib_cap = ring_leg.calib_cap;
+            cm.uma_lambda = 8.5F;
+            cm.utility_mode = V72UtilityMode::TenhouUma;
+            cm.has_multi_lambda = true;
+            launch_v72_tv_commit_completed_v73(cm, ring_leg.commit_v73_ext(), nullptr);
+        }
+
+        // 2. New 3-kernel batched uint4 capture + commit
+        V72TvRolloutInput rin{};
+        rin.tok_priv_tb = d_tok;
+        rin.tok_ext_tb = d_ext;
+        rin.events_tb = d_ev;
+        rin.event_lens_tb = d_evl;
+        rin.desc_compact_tc = d_desc;
+        rin.cand_feat_tc = d_cf;
+        rin.offsets_tb = d_off;
+        rin.lc_tb = d_lc;
+        rin.chosen_idx_tb = d_ch;
+        rin.cat_win_tb = d_cw;
+        rin.hero_mask_tb = d_hmask;
+        rin.term_done_tb = d_td;
+        rin.term_rank4_abs_tb = d_trk;
+        rin.lane_lambda_b = d_lam;
+        rin.meta_pre_tb_opt = d_meta;
+        rin.horizon = kT;
+        rin.cap_cands = static_cast<U32>(kCapCands);
+        rin.c_tv = kCTv;
+        rin.p_calib = kPCalib;
+        rin.uma_lambda = 8.5F;
+        rin.utility_mode = V72UtilityMode::TenhouUma;
+        rin.rng_seed = kSeed;
+        rin.rng_step_base = rng_base;
+        rin.rng_stream_id = kStreamId;
+        rin.uniform_train = false;
+        rin.has_multi_lambda = true;
+        rin.reset_gen_verified = true;
+        ring_bat.capture_and_commit_rollout_batched(rin, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    };
+
+    run_gen(1, 1ULL);
+    run_gen(2, 100ULL);
+
+    auto read_u32 = [](const U32* p) {
+        U32 v = 0U;
+        EXPECT_EQ(cudaMemcpy(&v, p, sizeof(U32), cudaMemcpyDeviceToHost), cudaSuccess);
+        return v;
+    };
+    auto read_i32 = [](const int* p) {
+        int v = 0;
+        EXPECT_EQ(cudaMemcpy(&v, p, sizeof(int), cudaMemcpyDeviceToHost), cudaSuccess);
+        return v;
+    };
+
+    const U32 w_leg = read_u32(ring_leg.d_write_cursor);
+    const U32 w_bat = read_u32(ring_bat.d_write_cursor);
+    const U32 c_leg = read_u32(ring_leg.d_calib_cursor);
+    const U32 c_bat = read_u32(ring_bat.d_calib_cursor);
+    EXPECT_GT(w_leg, 20U);
+    EXPECT_GT(c_leg, 4U);
+    EXPECT_EQ(w_bat, w_leg);
+    EXPECT_EQ(c_bat, c_leg);
+    EXPECT_EQ(read_u32(ring_bat.d_gen_verified), read_u32(ring_leg.d_gen_verified));
+    EXPECT_EQ(read_u32(ring_leg.d_pend_overflow), 0U);
+    EXPECT_EQ(read_u32(ring_bat.d_pend_overflow), 0U);
+    EXPECT_EQ(read_i32(ring_bat.d_train_free_top), read_i32(ring_leg.d_train_free_top));
+    EXPECT_EQ(read_i32(ring_bat.d_calib_free_top), read_i32(ring_leg.d_calib_free_top));
+
+    struct RingRow {
+        std::uint16_t key0 = 0U;
+        std::uint16_t key1 = 0U;
+        std::vector<std::uint16_t> tok;
+        std::vector<std::uint16_t> ext;
+        std::vector<U32> ev;
+        std::int32_t evl = 0;
+        std::vector<std::int8_t> desc;
+        std::vector<std::uint16_t> cf;
+        std::vector<std::uint8_t> rk4;
+        float hero_u = 0.0F;
+        float lam = 0.0F;
+    };
+
+    auto dump_ring = [&](const V72TerminalCriticRing& r, bool is_calib, U32 count) {
+        const std::size_t n = std::min<std::size_t>(
+            static_cast<std::size_t>(count),
+            static_cast<std::size_t>(is_calib ? r.calib_cap : r.cap)
+        );
+        std::vector<std::uint16_t> tok(n * static_cast<std::size_t>(kPrivF));
+        std::vector<std::uint16_t> ext(n * static_cast<std::size_t>(kExtF));
+        std::vector<U32> ev(n * static_cast<std::size_t>(kMaxEv));
+        std::vector<std::int32_t> evl(n);
+        std::vector<std::int8_t> desc(n * 16U);
+        std::vector<std::uint16_t> cf(n * static_cast<std::size_t>(kCfF));
+        std::vector<std::uint8_t> rk4(n * 4U);
+        std::vector<float> hu(n), lm(n);
+        EXPECT_EQ(
+            cudaMemcpy(
+                tok.data(),
+                is_calib ? r.calib_tok_priv : r.ring_tok_priv,
+                tok.size() * sizeof(std::uint16_t),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        EXPECT_EQ(
+            cudaMemcpy(
+                ext.data(),
+                is_calib ? r.calib_tok_ext : r.ring_tok_ext,
+                ext.size() * sizeof(std::uint16_t),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        EXPECT_EQ(
+            cudaMemcpy(
+                ev.data(),
+                is_calib ? r.calib_events : r.ring_events,
+                ev.size() * sizeof(U32),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        EXPECT_EQ(
+            cudaMemcpy(
+                evl.data(),
+                is_calib ? r.calib_event_lens : r.ring_event_lens,
+                evl.size() * sizeof(std::int32_t),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        EXPECT_EQ(
+            cudaMemcpy(
+                desc.data(),
+                is_calib ? r.calib_desc16 : r.ring_desc16,
+                desc.size(),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        EXPECT_EQ(
+            cudaMemcpy(
+                cf.data(),
+                is_calib ? r.calib_cand_feat16 : r.ring_cand_feat16,
+                cf.size() * sizeof(std::uint16_t),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        EXPECT_EQ(
+            cudaMemcpy(
+                rk4.data(),
+                is_calib ? r.calib_rank4_rel : r.ring_rank4_rel,
+                rk4.size(),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        EXPECT_EQ(
+            cudaMemcpy(
+                hu.data(),
+                is_calib ? r.calib_hero_u : r.ring_hero_u,
+                hu.size() * sizeof(float),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+        EXPECT_EQ(
+            cudaMemcpy(
+                lm.data(),
+                is_calib ? r.calib_lambda : r.ring_lambda,
+                lm.size() * sizeof(float),
+                cudaMemcpyDeviceToHost
+            ),
+            cudaSuccess
+        );
+
+        std::vector<RingRow> rows(n);
+        for (std::size_t i = 0U; i < n; ++i) {
+            rows[i].tok.assign(
+                tok.begin() + static_cast<std::ptrdiff_t>(i * static_cast<std::size_t>(kPrivF)),
+                tok.begin() +
+                    static_cast<std::ptrdiff_t>((i + 1U) * static_cast<std::size_t>(kPrivF))
+            );
+            rows[i].key0 = rows[i].tok[0];
+            rows[i].key1 = rows[i].tok[1];
+            rows[i].ext.assign(
+                ext.begin() + static_cast<std::ptrdiff_t>(i * static_cast<std::size_t>(kExtF)),
+                ext.begin() +
+                    static_cast<std::ptrdiff_t>((i + 1U) * static_cast<std::size_t>(kExtF))
+            );
+            rows[i].ev.assign(
+                ev.begin() + static_cast<std::ptrdiff_t>(i * static_cast<std::size_t>(kMaxEv)),
+                ev.begin() +
+                    static_cast<std::ptrdiff_t>((i + 1U) * static_cast<std::size_t>(kMaxEv))
+            );
+            rows[i].evl = evl[i];
+            rows[i].desc.assign(
+                desc.begin() + static_cast<std::ptrdiff_t>(i * 16U),
+                desc.begin() + static_cast<std::ptrdiff_t>((i + 1U) * 16U)
+            );
+            rows[i].cf.assign(
+                cf.begin() + static_cast<std::ptrdiff_t>(i * static_cast<std::size_t>(kCfF)),
+                cf.begin() + static_cast<std::ptrdiff_t>((i + 1U) * static_cast<std::size_t>(kCfF))
+            );
+            rows[i].rk4.assign(
+                rk4.begin() + static_cast<std::ptrdiff_t>(i * 4U),
+                rk4.begin() + static_cast<std::ptrdiff_t>((i + 1U) * 4U)
+            );
+            rows[i].hero_u = hu[i];
+            rows[i].lam = lm[i];
+        }
+        std::sort(rows.begin(), rows.end(), [](const RingRow& a, const RingRow& b) {
+            return std::tie(a.key0, a.key1) < std::tie(b.key0, b.key1);
+        });
+        return rows;
+    };
+
+    auto check_rows = [](const std::vector<RingRow>& leg, const std::vector<RingRow>& bat) {
+        ASSERT_EQ(bat.size(), leg.size());
+        for (std::size_t i = 0U; i < leg.size(); ++i) {
+            EXPECT_EQ(bat[i].tok, leg[i].tok) << "tok mismatch row " << i;
+            EXPECT_EQ(bat[i].ext, leg[i].ext) << "ext mismatch row " << i;
+            EXPECT_EQ(bat[i].ev, leg[i].ev) << "ev mismatch row " << i;
+            EXPECT_EQ(bat[i].evl, leg[i].evl) << "evl mismatch row " << i;
+            EXPECT_EQ(bat[i].desc, leg[i].desc) << "desc mismatch row " << i;
+            EXPECT_EQ(bat[i].cf, leg[i].cf) << "cf mismatch row " << i;
+            EXPECT_EQ(bat[i].rk4, leg[i].rk4) << "rk4 mismatch row " << i;
+            EXPECT_FLOAT_EQ(bat[i].hero_u, leg[i].hero_u) << "hero_u mismatch row " << i;
+            EXPECT_FLOAT_EQ(bat[i].lam, leg[i].lam) << "lam mismatch row " << i;
+        }
+    };
+
+    // Only compare full multiset if ring did not wrap (< cap); guaranteed for kRingCap=128 here.
+    ASSERT_LE(w_leg, static_cast<U32>(ring_leg.cap));
+    ASSERT_LE(c_leg, static_cast<U32>(ring_leg.calib_cap));
+    check_rows(dump_ring(ring_leg, false, w_leg), dump_ring(ring_bat, false, w_bat));
+    check_rows(dump_ring(ring_leg, true, c_leg), dump_ring(ring_bat, true, c_bat));
+
+    // Also verify surviving per-lane pending lists match bit-for-bit after Gen 2!
+    // Copy only live linked-list nodes (avoid reading unallocated pend slots under initcheck).
+    auto dump_lane_pend_keys = [&](const V72TerminalCriticRing& r) {
+        std::vector<int> head(static_cast<std::size_t>(kB), -1);
+        std::vector<int> next(static_cast<std::size_t>(r.pend_cap), -1);
+        EXPECT_EQ(
+            cudaMemcpy(head.data(), r.pend_head, head.size() * sizeof(int), cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        EXPECT_EQ(
+            cudaMemcpy(next.data(), r.pend_next, next.size() * sizeof(int), cudaMemcpyDeviceToHost),
+            cudaSuccess
+        );
+        std::vector<std::vector<std::tuple<std::uint16_t, std::uint16_t, std::uint8_t>>> out(
+            static_cast<std::size_t>(kB)
+        );
+        for (int g = 0; g < kB; ++g) {
+            auto& v = out[static_cast<std::size_t>(g)];
+            int guard = 0;
+            for (int cur = head[static_cast<std::size_t>(g)];
+                 cur >= 0 && cur < r.pend_cap && guard < r.pend_cap;
+                 cur = next[static_cast<std::size_t>(cur)], ++guard) {
+                std::uint16_t keys2[2]{0U, 0U};
+                std::uint8_t seat_v = 0U;
+                const std::size_t off =
+                    static_cast<std::size_t>(cur) * static_cast<std::size_t>(kPrivF);
+                EXPECT_EQ(
+                    cudaMemcpy(
+                        keys2,
+                        r.pend_tok_priv + off,
+                        2U * sizeof(std::uint16_t),
+                        cudaMemcpyDeviceToHost
+                    ),
+                    cudaSuccess
+                );
+                EXPECT_EQ(
+                    cudaMemcpy(
+                        &seat_v,
+                        r.pend_seat + static_cast<std::size_t>(cur),
+                        sizeof(std::uint8_t),
+                        cudaMemcpyDeviceToHost
+                    ),
+                    cudaSuccess
+                );
+                v.emplace_back(keys2[0], keys2[1], seat_v);
+            }
+            std::sort(v.begin(), v.end());
+        }
+        return out;
+    };
+    EXPECT_EQ(dump_lane_pend_keys(ring_bat), dump_lane_pend_keys(ring_leg));
+
+    static_cast<void>(cudaFree(d_tok));
+    static_cast<void>(cudaFree(d_ext));
+    static_cast<void>(cudaFree(d_ev));
+    static_cast<void>(cudaFree(d_evl));
+    static_cast<void>(cudaFree(d_desc));
+    static_cast<void>(cudaFree(d_cf));
+    static_cast<void>(cudaFree(d_off));
+    static_cast<void>(cudaFree(d_lc));
+    static_cast<void>(cudaFree(d_ch));
+    static_cast<void>(cudaFree(d_cw));
+    static_cast<void>(cudaFree(d_hmask));
+    static_cast<void>(cudaFree(d_td));
+    static_cast<void>(cudaFree(d_trk));
+    static_cast<void>(cudaFree(d_meta));
+    static_cast<void>(cudaFree(d_lam));
+}
+
+TEST(V72Rl, LeagueSlicePackAndActiveStartBitExact) {
+    using namespace hydra3::v72;
+
+    // 1. Verify trailing-slice table geometry for 80/10/10 (205 non-self -> slice [768, 1024))
+    //    and 75/12.5/12.5 (256 non-self -> slice [768, 1024)), plus small B=16 -> slice_start=0.
+    const auto osm80 = v72_build_league_seat_table(1024, 1, {0U}, true, 0.10F, 74123ULL, 0.80F);
+    EXPECT_EQ(v72_league_active_slice_start(osm80, 1024), 768);
+    int n_self = 0, n_3v1 = 0, n_2v2 = 0, n_1v3 = 0;
+    for (int g = 0; g < 1024; ++g) {
+        int opp_s = 0;
+        for (int s = 0; s < 4; ++s) {
+            const std::uint8_t m =
+                osm80[static_cast<std::size_t>(g) * 4U + static_cast<std::size_t>(s)];
+            if (g < 768) {
+                EXPECT_EQ(m, 255U) << "lane " << g << " seat " << s << " must be pure __self__";
+            }
+            if (m != 255U) {
+                ++opp_s;
+            }
+        }
+        if (opp_s == 0) {
+            ++n_self;
+        } else if (opp_s == 1) {
+            ++n_3v1;
+        } else if (opp_s == 2) {
+            ++n_2v2;
+        } else if (opp_s == 3) {
+            ++n_1v3;
+        }
+    }
+    EXPECT_EQ(n_self, 819);
+    EXPECT_EQ(n_3v1, 103);
+    EXPECT_EQ(n_2v2, 0);
+    EXPECT_EQ(n_1v3, 102);
+
+    const auto osm75 = v72_build_league_seat_table(1024, 1, {0U}, true, 0.125F, 74124ULL, 0.75F);
+    EXPECT_EQ(v72_league_active_slice_start(osm75, 1024), 768);
+    const auto osm16 = v72_build_league_seat_table(16, 1, {0U}, true, 0.10F, 74125ULL, 0.80F);
+    EXPECT_EQ(v72_league_active_slice_start(osm16, 16), 0);
+
+    // 2. Verify GPU candidate packer bit-exactness with non-monotonic permuted input offsets
+    //    (matching early_compact_desc_evlen_kernel's atomicAdd order), including lc == 0 lanes.
+    constexpr int kB = 1024;
+    constexpr int kSliceStart = 768;
+    constexpr int kSliceLen = 256;
+    constexpr int kCfCols = kV73CandFeatCols;
+
+    std::vector<std::uint8_t> h_lc(static_cast<std::size_t>(kB), 0U);
+    std::vector<int> perm(static_cast<std::size_t>(kB), 0);
+    std::iota(perm.begin(), perm.end(), 0);
+    std::mt19937 rng(74901U);
+    std::shuffle(perm.begin(), perm.end(), rng);
+
+    std::vector<U32> h_off(static_cast<std::size_t>(kB), 0U);
+    U32 cur_off = 0U;
+    U32 expected_tc_opp = 0U;
+    for (int idx = 0; idx < kB; ++idx) {
+        const int g = perm[static_cast<std::size_t>(idx)];
+        const std::uint8_t lc =
+            ((g % 19) == 0) ? 0U : static_cast<std::uint8_t>(1 + ((g * 7) % 14));
+        h_lc[static_cast<std::size_t>(g)] = lc;
+        h_off[static_cast<std::size_t>(g)] = cur_off;
+        cur_off += static_cast<U32>(lc);
+        if (g >= kSliceStart) {
+            expected_tc_opp += static_cast<U32>(lc);
+        }
+    }
+    const U32 total_cands = cur_off;
+    const U32 opp_cap_cands = expected_tc_opp + 64U;
+
+    std::vector<std::int8_t> h_desc(static_cast<std::size_t>(total_cands) * 16U, 0);
+    std::vector<std::uint16_t> h_cf(
+        static_cast<std::size_t>(total_cands) * static_cast<std::size_t>(kCfCols),
+        0U
+    );
+    for (U32 c = 0U; c < total_cands; ++c) {
+        const U32 tag = c * 2654435761U;
+        for (int k = 0; k < 16; ++k) {
+            h_desc[static_cast<std::size_t>(c) * 16U + static_cast<std::size_t>(k)] =
+                static_cast<std::int8_t>(((tag >> (k & 15)) + static_cast<U32>(k * 5)) & 0x7FU);
+        }
+        for (int k = 0; k < kCfCols; ++k) {
+            h_cf
+                [static_cast<std::size_t>(c) * static_cast<std::size_t>(kCfCols) +
+                 static_cast<std::size_t>(k)] =
+                    static_cast<std::uint16_t>((tag + static_cast<U32>(k * 17)) & 0x7FFFU);
+        }
+    }
+
+    std::int8_t *d_desc_in = nullptr, *d_desc_out = nullptr;
+    std::uint16_t *d_cf_in = nullptr, *d_cf_out = nullptr;
+    U32 *d_off_in = nullptr, *d_off_out = nullptr, *d_tc_opp = nullptr;
+    std::uint8_t* d_lc_in = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_desc_in, h_desc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_cf_in, h_cf.size() * sizeof(std::uint16_t)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_off_in, h_off.size() * sizeof(U32)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_lc_in, h_lc.size()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_desc_out, static_cast<std::size_t>(opp_cap_cands) * 16U), cudaSuccess);
+    ASSERT_EQ(
+        cudaMalloc(
+            &d_cf_out,
+            static_cast<std::size_t>(opp_cap_cands) * static_cast<std::size_t>(kCfCols) *
+                sizeof(std::uint16_t)
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMalloc(&d_off_out, static_cast<std::size_t>(kSliceLen) * sizeof(U32)),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMalloc(&d_tc_opp, sizeof(U32)), cudaSuccess);
+
+    ASSERT_EQ(
+        cudaMemcpy(d_desc_in, h_desc.data(), h_desc.size(), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(
+            d_cf_in,
+            h_cf.data(),
+            h_cf.size() * sizeof(std::uint16_t),
+            cudaMemcpyHostToDevice
+        ),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(d_off_in, h_off.data(), h_off.size() * sizeof(U32), cudaMemcpyHostToDevice),
+        cudaSuccess
+    );
+    ASSERT_EQ(cudaMemcpy(d_lc_in, h_lc.data(), h_lc.size(), cudaMemcpyHostToDevice), cudaSuccess);
+
+    RlLeagueSlicePackArgs pa{};
+    pa.desc_compact_in = d_desc_in;
+    pa.cand_feat_in = d_cf_in;
+    pa.offsets_in = d_off_in;
+    pa.lc_in = d_lc_in;
+    pa.opp_desc_out = d_desc_out;
+    pa.opp_cand_feat_out = d_cf_out;
+    pa.opp_offsets_out = d_off_out;
+    pa.d_tc_opp_out = d_tc_opp;
+    pa.slice_start = kSliceStart;
+    pa.slice_len = kSliceLen;
+    pa.opp_cap_cands = opp_cap_cands;
+    launch_v72_league_slice_pack_cands(pa, nullptr);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    U32 h_tc_opp = 0U;
+    std::vector<U32> h_off_out(static_cast<std::size_t>(kSliceLen), 0U);
+    ASSERT_EQ(cudaMemcpy(&h_tc_opp, d_tc_opp, sizeof(U32), cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(h_tc_opp, expected_tc_opp);
+    ASSERT_EQ(
+        cudaMemcpy(
+            h_off_out.data(),
+            d_off_out,
+            h_off_out.size() * sizeof(U32),
+            cudaMemcpyDeviceToHost
+        ),
+        cudaSuccess
+    );
+    std::vector<std::int8_t> h_desc_out(static_cast<std::size_t>(h_tc_opp) * 16U, 0);
+    std::vector<std::uint16_t> h_cf_out(
+        static_cast<std::size_t>(h_tc_opp) * static_cast<std::size_t>(kCfCols),
+        0U
+    );
+    ASSERT_EQ(
+        cudaMemcpy(h_desc_out.data(), d_desc_out, h_desc_out.size(), cudaMemcpyDeviceToHost),
+        cudaSuccess
+    );
+    ASSERT_EQ(
+        cudaMemcpy(
+            h_cf_out.data(),
+            d_cf_out,
+            h_cf_out.size() * sizeof(std::uint16_t),
+            cudaMemcpyDeviceToHost
+        ),
+        cudaSuccess
+    );
+
+    std::vector<std::uint8_t> covered(static_cast<std::size_t>(h_tc_opp), 0U);
+    for (int sg = 0; sg < kSliceLen; ++sg) {
+        const int g = kSliceStart + sg;
+        const U32 lc = static_cast<U32>(h_lc[static_cast<std::size_t>(g)]);
+        const U32 s0 = h_off[static_cast<std::size_t>(g)];
+        const U32 d0 = h_off_out[static_cast<std::size_t>(sg)];
+        for (U32 a = 0U; a < lc; ++a) {
+            ASSERT_LT(d0 + a, h_tc_opp);
+            EXPECT_EQ(covered[static_cast<std::size_t>(d0 + a)], 0U);
+            covered[static_cast<std::size_t>(d0 + a)] = 1U;
+            for (int k = 0; k < 16; ++k) {
+                EXPECT_EQ(
+                    h_desc_out
+                        [static_cast<std::size_t>(d0 + a) * 16U + static_cast<std::size_t>(k)],
+                    h_desc[static_cast<std::size_t>(s0 + a) * 16U + static_cast<std::size_t>(k)]
+                );
+            }
+            for (int k = 0; k < kCfCols; ++k) {
+                EXPECT_EQ(
+                    h_cf_out
+                        [static_cast<std::size_t>(d0 + a) * static_cast<std::size_t>(kCfCols) +
+                         static_cast<std::size_t>(k)],
+                    h_cf
+                        [static_cast<std::size_t>(s0 + a) * static_cast<std::size_t>(kCfCols) +
+                         static_cast<std::size_t>(k)]
+                );
+            }
+        }
+    }
+    for (std::uint8_t v : covered) {
+        EXPECT_EQ(v, 1U);
+    }
+
+    static_cast<void>(cudaFree(d_desc_in));
+    static_cast<void>(cudaFree(d_cf_in));
+    static_cast<void>(cudaFree(d_off_in));
+    static_cast<void>(cudaFree(d_lc_in));
+    static_cast<void>(cudaFree(d_desc_out));
+    static_cast<void>(cudaFree(d_cf_out));
+    static_cast<void>(cudaFree(d_off_out));
+    static_cast<void>(cudaFree(d_tc_opp));
 }
 
 }  // namespace

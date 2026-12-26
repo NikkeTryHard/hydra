@@ -137,3 +137,34 @@ target_compile_options(hydra3_v72_ddp PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
     $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
 )
+
+add_library(hydra3_v72_bc STATIC
+    src/v72_bc_state_bridge.cpp
+    cuda/v72/runtime/v72_bc_trainer.cu
+)
+# Keep pure .cpp members of hydra3_v72_bc as native ELF when ThinLTO is enabled so mold
+# resolves symbols referenced from nvcc ELF v72_bc_trainer.cu.o inside the same archive.
+if(MAHCU_THIN_LTO)
+    set_source_files_properties(
+        src/v72_bc_state_bridge.cpp
+        PROPERTIES COMPILE_OPTIONS "-fno-lto"
+    )
+endif()
+target_include_directories(hydra3_v72_bc PUBLIC include PRIVATE cuda src "${CMAKE_SOURCE_DIR}/mahcu/cuda")
+target_compile_features(hydra3_v72_bc PUBLIC cxx_std_20)
+target_link_libraries(hydra3_v72_bc PUBLIC
+    hydra3_v72_kernels
+    hydra3_v71_kernels
+    hydra3_nn
+    mahcu_cuda
+    CUDA::cudart
+)
+if(HYDRA3_HAS_BC_RUST_LIB)
+    target_compile_definitions(hydra3_v72_bc PRIVATE HYDRA3_HAS_BC_RUST=1)
+    target_link_libraries(hydra3_v72_bc PUBLIC hydra3_bc_rust m ${CMAKE_DL_LIBS})
+endif()
+set_target_properties(hydra3_v72_bc PROPERTIES CUDA_ARCHITECTURES "${HYDRA3_EFFECTIVE_CUDA_ARCHS}")
+target_compile_options(hydra3_v72_bc PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:${HYDRA3_CXX_WARNINGS}>
+    $<$<COMPILE_LANGUAGE:CUDA>:${HYDRA3_CUDA_FLAGS}>
+)

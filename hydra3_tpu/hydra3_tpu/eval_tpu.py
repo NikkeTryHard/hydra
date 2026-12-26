@@ -77,6 +77,7 @@ _NON_BACKBONE_PREFIXES: tuple[str, ...] = (
     "stem.",
     "event_gru.",
     "scorer.",
+    "readout.",
     "critic.",
     "belief.",
     "reading.",
@@ -110,13 +111,15 @@ def strip_train_only_aux_params(params: ParamsDict) -> ParamsDict:
 
 
 class EvalInferParams(NamedTuple):
-    """Slim PyTree carrying ONLY leaves read by Actor/PrivQ policy inference (34 Actor / 36 PrivQ leaves).
+    """Slim PyTree carrying ONLY leaves read by Actor/PrivQ policy inference.
 
     Drops all 68 raw backbone weights (replaced by `stacked_w`), 11 ValueHead weights, and 8
-    BeliefHead weights, and packs the 7 shared EditScorer embeddings into ONE `[35, W]` F32 leaf
-    (`scorer_shared_35`). Cuts `PjitFunction::ParseArguments` leaves from 127 -> 34 (~3.7x!).
-    When `stacked_w is None` (XLA / small depth tests), `raw_backbone` carries the unstacked
-    layer/attnres/final_norm weights transparently.
+    BeliefHead weights. For `edit_scorer` (34 Actor / 36 PrivQ leaves), packs the 7 shared
+    EditScorer embeddings into ONE `[35, W]` F32 leaf (`scorer_shared_35`), cutting
+    `PjitFunction::ParseArguments` leaves from 127 -> 34 (~3.7x!). For `per_tile` readout
+    (29 Actor leaves), populates `readout_{w,b}_{tile,glob}` and leaves all `scorer_*` fields
+    as `None`. When `stacked_w is None` (XLA / small depth tests), `raw_backbone` carries the
+    unstacked layer/attnres/final_norm weights transparently.
     """
 
     stacked_w: Any  # StackedRolloutWeights (12 leaves) or None
@@ -125,15 +128,15 @@ class EvalInferParams(NamedTuple):
     stem_pos_emb: jax.Array
     stem_gamma: jax.Array
     event_gru: tuple[jax.Array, ...] | None  # 10 leaves when enable_event_gru else None
-    scorer_w_tile_prim: jax.Array
-    scorer_w_tile_edit: jax.Array
-    scorer_w_seat: jax.Array
-    scorer_w_glob: jax.Array
-    scorer_w_mid: jax.Array
-    scorer_b_mid: jax.Array
-    scorer_w_out: jax.Array
-    scorer_b_out: jax.Array
-    scorer_shared_35: jax.Array  # [35, W] f32 packing 7 shared EditScorer embeddings
+    scorer_w_tile_prim: jax.Array | None = None
+    scorer_w_tile_edit: jax.Array | None = None
+    scorer_w_seat: jax.Array | None = None
+    scorer_w_glob: jax.Array | None = None
+    scorer_w_mid: jax.Array | None = None
+    scorer_b_mid: jax.Array | None = None
+    scorer_w_out: jax.Array | None = None
+    scorer_b_out: jax.Array | None = None
+    scorer_shared_35: jax.Array | None = None  # [35, W] f32 packing 7 shared EditScorer embeddings
     scorer_w_q_rank4: jax.Array | None = None
     scorer_b_q_rank4: jax.Array | None = None
     stem_w_ext: jax.Array | None = None
@@ -143,6 +146,10 @@ class EvalInferParams(NamedTuple):
     stem_boardmix: tuple[jax.Array, ...] | None = None
     stem_bm_ext: jax.Array | None = None
     scorer_w_cand_direct: jax.Array | None = None
+    readout_w_tile: jax.Array | None = None
+    readout_b_tile: jax.Array | None = None
+    readout_w_glob: jax.Array | None = None
+    readout_b_glob: jax.Array | None = None
 
 
 def pack_eval_infer_params(
@@ -150,7 +157,7 @@ def pack_eval_infer_params(
     cfg: V72ModelConfig,
     stacked_w: Any = None,
 ) -> EvalInferParams:
-    """Build slim `EvalInferParams` (34 Actor / 36 PrivQ leaves on v6; +4 leaves on v7.3)."""
+    """Build slim `EvalInferParams` (34 Actor / 36 PrivQ leaves on v6; 29 leaves on per_tile)."""
     sw = stacked_w if stacked_w is not None else params.get("_stacked_rollout_w")
     raw_bb: ParamsDict | None = (
         None
@@ -162,6 +169,30 @@ def pack_eval_infer_params(
         if (cfg.enable_event_gru and ("event_gru.emb_table" in params))
         else None
     )
+    bm: tuple[jax.Array, ...] | None = (
+        tuple(params[k] for k in _BOARDMIX_BASE_KEYS)
+        if (cfg.enable_boardmix and all(k in params for k in _BOARDMIX_BASE_KEYS))
+        else None
+    )
+    bm_ext: jax.Array | None = (
+        params.get("stem.bm_ext") if (bm is not None and cfg.enable_boardmix) else None
+    )
+    if cfg.uses_per_tile_readout:
+        return EvalInferParams(
+            stacked_w=sw,
+            raw_backbone=raw_bb,
+            stem_w=params["stem.w"],
+            stem_pos_emb=params["stem.pos_emb"],
+            stem_gamma=params["stem.gamma"],
+            event_gru=eg,
+            stem_w_ext=params.get("stem.w_ext"),
+            stem_boardmix=bm,
+            stem_bm_ext=bm_ext,
+            readout_w_tile=params["readout.w_tile"],
+            readout_b_tile=params["readout.b_tile"],
+            readout_w_glob=params["readout.w_glob"],
+            readout_b_glob=params["readout.b_glob"],
+        )
     shared_35 = jnp.concatenate(
         [
             params["scorer.b"][None, :],
@@ -175,14 +206,6 @@ def pack_eval_infer_params(
         axis=0,
     )
     has_q4 = cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params)
-    bm: tuple[jax.Array, ...] | None = (
-        tuple(params[k] for k in _BOARDMIX_BASE_KEYS)
-        if (cfg.enable_boardmix and all(k in params for k in _BOARDMIX_BASE_KEYS))
-        else None
-    )
-    bm_ext: jax.Array | None = (
-        params.get("stem.bm_ext") if (bm is not None and cfg.enable_boardmix) else None
-    )
     w_cand_direct: jax.Array | None = (
         params.get(CAND_DIRECT_KEY) if (not cfg.is_priv_qcritic) else None
     )
@@ -234,24 +257,41 @@ def eval_infer_params_to_dict(inf: EvalInferParams) -> ParamsDict:
     if inf.event_gru is not None:
         for k, arr in zip(_EVENT_GRU_KEYS, inf.event_gru):
             d[k] = arr
-    d["scorer.w_tile_prim"] = inf.scorer_w_tile_prim
-    d["scorer.w_tile_edit"] = inf.scorer_w_tile_edit
-    d["scorer.w_seat"] = inf.scorer_w_seat
-    d["scorer.w_glob"] = inf.scorer_w_glob
+    if inf.readout_w_tile is not None:
+        d["readout.w_tile"] = inf.readout_w_tile
+    if inf.readout_b_tile is not None:
+        d["readout.b_tile"] = inf.readout_b_tile
+    if inf.readout_w_glob is not None:
+        d["readout.w_glob"] = inf.readout_w_glob
+    if inf.readout_b_glob is not None:
+        d["readout.b_glob"] = inf.readout_b_glob
+    if inf.scorer_w_tile_prim is not None:
+        d["scorer.w_tile_prim"] = inf.scorer_w_tile_prim
+    if inf.scorer_w_tile_edit is not None:
+        d["scorer.w_tile_edit"] = inf.scorer_w_tile_edit
+    if inf.scorer_w_seat is not None:
+        d["scorer.w_seat"] = inf.scorer_w_seat
+    if inf.scorer_w_glob is not None:
+        d["scorer.w_glob"] = inf.scorer_w_glob
     if inf.scorer_w_hero_seat is not None:
         d["scorer.w_hero_seat"] = inf.scorer_w_hero_seat
-    d["scorer.w_mid"] = inf.scorer_w_mid
-    d["scorer.b_mid"] = inf.scorer_b_mid
-    d["scorer.w_out"] = inf.scorer_w_out
-    d["scorer.b_out"] = inf.scorer_b_out
-    s35 = inf.scorer_shared_35
-    d["scorer.b"] = s35[0]
-    d["scorer.null_prim"] = s35[1]
-    d["scorer.null_seat"] = s35[2]
-    d["scorer.kind_emb"] = s35[3:16]
-    d["scorer.scal_emb"] = s35[16:30]
-    d["scorer.edit_cnt_emb"] = s35[30:34]
-    d["scorer.edit_red_emb"] = s35[34]
+    if inf.scorer_w_mid is not None:
+        d["scorer.w_mid"] = inf.scorer_w_mid
+    if inf.scorer_b_mid is not None:
+        d["scorer.b_mid"] = inf.scorer_b_mid
+    if inf.scorer_w_out is not None:
+        d["scorer.w_out"] = inf.scorer_w_out
+    if inf.scorer_b_out is not None:
+        d["scorer.b_out"] = inf.scorer_b_out
+    if inf.scorer_shared_35 is not None:
+        s35 = inf.scorer_shared_35
+        d["scorer.b"] = s35[0]
+        d["scorer.null_prim"] = s35[1]
+        d["scorer.null_seat"] = s35[2]
+        d["scorer.kind_emb"] = s35[3:16]
+        d["scorer.scal_emb"] = s35[16:30]
+        d["scorer.edit_cnt_emb"] = s35[30:34]
+        d["scorer.edit_red_emb"] = s35[34]
     if inf.scorer_chi_geom_emb is not None:
         d["scorer.chi_geom_emb"] = inf.scorer_chi_geom_emb
     if inf.scorer_w_cand_feat is not None:

@@ -354,6 +354,7 @@ class TerminalVerifiedRing:
         crn_group: int = 1,
         wire_version: int = 6,
         multi_utility: bool = False,
+        uniform_train: bool = False,
     ) -> None:
         self.C = int(num_cohorts)
         self.Bc = int(batch_per_cohort)
@@ -369,6 +370,7 @@ class TerminalVerifiedRing:
         self.wire_version = int(wire_version)
         self.has_v73_wire = self.wire_version >= WIRE_VERSION_V73
         self.has_multi_utility = bool(multi_utility)
+        self.uniform_train = bool(uniform_train)
         self.max_events = MAX_EVENTS_V73 if self.has_v73_wire else MAX_EVENTS_V72
 
         # Dynamic growable flat pending slab pool (zero per-lane cap truncation, zero overflow!)
@@ -515,7 +517,12 @@ class TerminalVerifiedRing:
         self._tmp_u = np.empty((self.Bc,), dtype=np.float32)
         self._tmp_take = np.empty((self.Bc,), dtype=np.bool_)
         self._empty_i32 = np.empty((0,), dtype=np.int32)
-        self._tv_p_max = np.float32(max(min(1.0, 8.0 * self.c_tv), self.p_calib))
+        self._tv_p_max = np.float32(
+            max(
+                min(1.0, self.c_tv if self.uniform_train else 8.0 * self.c_tv),
+                self.p_calib,
+            )
+        )
 
     @property
     def p_valid(self) -> np.ndarray:
@@ -625,6 +632,20 @@ class TerminalVerifiedRing:
     ) -> np.ndarray:
         """Fast O(Bc) horizon-independent stratified Bernoulli draw matching CUDA v72_rl_ops.cu:2135-2171."""
         ho_mask = self._heldout_mask_cohort(cohort)
+        if self.uniform_train:
+            np.greater_equal(legal_counts, 2, out=self._tmp_active)
+            if hero_mask is not None:
+                np.bitwise_and(self._tmp_active, hero_mask, out=self._tmp_active)
+            if not np.any(self._tmp_active):
+                return self._empty_i32
+            self._tmp_p.fill(np.float32(min(1.0, self.c_tv)))
+            self._tmp_p[ho_mask] = np.float32(self.p_calib)
+            self.rng.random(self.Bc, dtype=np.float32, out=self._tmp_u)
+            np.less(self._tmp_u, self._tmp_p, out=self._tmp_take)
+            np.bitwise_and(self._tmp_active, self._tmp_take, out=self._tmp_take)
+            if not np.any(self._tmp_take):
+                return self._empty_i32
+            return np.flatnonzero(self._tmp_take).astype(np.int32)
         if tv_weight is not None:
             if float(self._tv_p_max) < 0.15:
                 # Sparse Bernoulli fast path (<1 ms / 128 steps on Bc=512!):

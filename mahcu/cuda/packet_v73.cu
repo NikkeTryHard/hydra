@@ -2995,7 +2995,11 @@ __device__ __forceinline__ void eval_tenpai_slot_v73(
     slot.res = out;
 }
 
-constexpr int kV73CandMinBlocks = 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+constexpr int kV73CandMinBlocks = 2;  // CUDA 13.5 sm_120a avoids 24-40B stack spill -> STACK: 0
+#else
+constexpr int kV73CandMinBlocks = 4;  // sm_90a GH200 keeps 125 regs, 4 CTAs/SM (unchanged)
+#endif
 
 // Fallback max_danger_1meld[0..33] computation when out_tok_ext_bf16 == nullptr.
 template <bool kFromFast>

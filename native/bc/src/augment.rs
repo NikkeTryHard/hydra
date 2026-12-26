@@ -5,8 +5,9 @@
 //! Ryuuiisou, which only involves Sou and Green Dragon, and dora indicator wraparound within
 //! each suit).
 
-use super::mahjax_wire::{ACTION_WIDTH, TILE_FACES};
+use super::mahjax_wire::{ACTION_WIDTH, TILE_FACES, TILE_WITH_RED};
 use super::mahjax_wire_v71::{TOKEN_ELEMS_V71, TOKEN_WIDTH_V71};
+use crate::replay_v72::H3BcV72RawDecision;
 use crate::rng::{SPLITMIX_GAMMA, SPLITMIX_MUL1, SPLITMIX_SEED_XOR, splitmix64_finalize};
 
 const SEAT_ROW_FIRST: usize = TILE_FACES; // rows 34..37
@@ -318,6 +319,155 @@ pub fn augment_decision_s3_v72(
     }
 }
 
+/// Tile faces (`0..34`) that count toward Ryuuiisou (`2s, 3s, 4s, 6s, 8s, Hatsu`).
+/// Note: `5s` (face `22`) and red `5sr` (tile37 `36`) are NOT green tiles.
+const GREEN_FACES: [usize; 6] = [19, 20, 21, 23, 25, 32];
+
+#[inline]
+const fn is_green_face(face: usize) -> bool {
+    matches!(face, 19 | 20 | 21 | 23 | 25 | 32)
+}
+
+#[inline]
+const fn meld_tile_count(meld_kind: u8) -> usize {
+    match meld_kind {
+        // `KIND_CHI` (4) and `KIND_PON` (5) carry 3 tiles.
+        4 | 5 => 3,
+        // `KIND_DAIMINKAN` (6), `KIND_ANKAN` (7), and `KIND_KAKAN` (8) carry 4 tiles.
+        6..=8 => 4,
+        _ => 0,
+    }
+}
+
+#[inline]
+pub const fn permute_tile37_s3(tile37: i8, perm_id: usize) -> i8 {
+    if perm_id == 0 || perm_id >= 6 {
+        return tile37;
+    }
+    match tile37 {
+        0..=26 => permute_face_s3(tile37, perm_id),
+        34..=36 => (34 + S3_SUIT_PERMS[perm_id][(tile37 - 34) as usize]) as i8,
+        _ => tile37,
+    }
+}
+
+#[inline]
+fn permute_suit27_u8(buf: &mut [u8], p: [usize; 3]) {
+    let mut orig = [0u8; 27];
+    orig.copy_from_slice(&buf[..27]);
+    for (s, &dst_s) in p.iter().enumerate() {
+        let dst = dst_s * 9;
+        let src = s * 9;
+        buf[dst..dst + 9].copy_from_slice(&orig[src..src + 9]);
+    }
+}
+
+#[inline]
+fn permute_hand37_u8(hand: &mut [u8; TILE_WITH_RED], p: [usize; 3]) {
+    permute_suit27_u8(hand, p);
+    let orig_red = [hand[34], hand[35], hand[36]];
+    for (&dst_s, &val) in p.iter().zip(orig_red.iter()) {
+        hand[34 + dst_s] = val;
+    }
+}
+
+/// Evaluates the Ryuuiisou safety guard on a raw omniscient v7.2 decision snapshot.
+///
+/// Counts green tiles (`2s, 3s, 4s, 6s, 8s, Hatsu`; excluding `5s`/`5sr`) across each seat's
+/// concealed hand (`all_hands_with_red[s]`) plus melds (`pub.meld_faces[s][m][..cnt]`).
+/// Returns `S3GuardMode::MpOnly` when any seat holds `>= 6` green tiles, else `S3GuardMode::FullS3`.
+pub fn raw_decision_s3_guard_mode(dec: &H3BcV72RawDecision) -> S3GuardMode {
+    let mut max_green = 0u32;
+    for s in 0..4usize {
+        let mut green = 0u32;
+        for &f in &GREEN_FACES {
+            green += u32::from(dec.all_hands_with_red[s][f]);
+        }
+        let ml = usize::from(dec.r#pub.meld_len[s]).min(dec.r#pub.meld_faces[s].len());
+        for m in 0..ml {
+            let cnt = meld_tile_count(dec.r#pub.meld_kind[s][m]);
+            for &face in dec.r#pub.meld_faces[s][m].iter().take(cnt) {
+                if is_green_face(usize::from(face)) {
+                    green += 1;
+                }
+            }
+        }
+        if green > max_green {
+            max_green = green;
+        }
+    }
+    if max_green >= 6 {
+        S3GuardMode::MpOnly
+    } else {
+        S3GuardMode::FullS3
+    }
+}
+
+/// Applies exact S_3 suit permutation `perm_id` (`0..6`) in-place to a raw omniscient
+/// Hydra3 v7.2 decision snapshot (`H3BcV72RawDecision`).
+///
+/// Permutes all 10 suit-dependent fields (`pub.dora`, `pub.last_draw`, `pub.target_tile`,
+/// `pub.hero_hand_with_red`, `all_hands_with_red`, `pub.river_tile37`, `pub.meld_faces`,
+/// `pub.pon_count`, `pub.legal_mask`, and `chosen_action_id`) while leaving all suit-invariant
+/// state and metadata unchanged.
+pub fn permute_raw_decision_s3_inplace(dec: &mut H3BcV72RawDecision, perm_id: usize) {
+    if perm_id == 0 || perm_id >= 6 {
+        return;
+    }
+    let p = S3_SUIT_PERMS[perm_id];
+
+    // 1. Dora indicators (`i8` tile37 in `pub.dora[..dora_len]`).
+    let dlen = usize::from(dec.r#pub.dora_len).min(dec.r#pub.dora.len());
+    for d in &mut dec.r#pub.dora[..dlen] {
+        *d = permute_tile37_s3(*d, perm_id);
+    }
+
+    // 2. `last_draw` and `target_tile` (`i8` tile37, or `-1` when absent).
+    dec.r#pub.last_draw = permute_tile37_s3(dec.r#pub.last_draw, perm_id);
+    dec.r#pub.target_tile = permute_tile37_s3(dec.r#pub.target_tile, perm_id);
+
+    // 3. `hero_hand_with_red` and omniscient `all_hands_with_red[0..4]` (`[u8; 37]`).
+    permute_hand37_u8(&mut dec.r#pub.hero_hand_with_red, p);
+    for hand in &mut dec.all_hands_with_red {
+        permute_hand37_u8(hand, p);
+    }
+
+    // 4. Per-seat rivers (`u8` tile37), melds (`u8` face34), and `pon_count` (`[u8; 34]`).
+    for s in 0..4usize {
+        let rlen = usize::from(dec.r#pub.river_len[s]).min(dec.r#pub.river_tile37[s].len());
+        for t in &mut dec.r#pub.river_tile37[s][..rlen] {
+            *t = permute_tile37_s3(*t as i8, perm_id) as u8;
+        }
+
+        let mlen = usize::from(dec.r#pub.meld_len[s]).min(dec.r#pub.meld_faces[s].len());
+        for m in 0..mlen {
+            let cnt = meld_tile_count(dec.r#pub.meld_kind[s][m]);
+            for f in &mut dec.r#pub.meld_faces[s][m][..cnt] {
+                *f = permute_face_s3(*f as i8, perm_id) as u8;
+            }
+        }
+
+        permute_suit27_u8(&mut dec.r#pub.pon_count[s], p);
+    }
+
+    // 5. `legal_mask[0..87]`: suited discards (`0..27`), red-5 discards (`34..37`),
+    //    and suited self-kans (`37..64`). Honors and call/special actions are suit-invariant.
+    permute_suit27_u8(&mut dec.r#pub.legal_mask[0..27], p);
+    let orig_red_mask = [
+        dec.r#pub.legal_mask[34],
+        dec.r#pub.legal_mask[35],
+        dec.r#pub.legal_mask[36],
+    ];
+    for s in 0..3usize {
+        dec.r#pub.legal_mask[34 + p[s]] = orig_red_mask[s];
+    }
+    permute_suit27_u8(&mut dec.r#pub.legal_mask[37..64], p);
+
+    // 6. `chosen_action_id` (`u8` in `0..=124`, covering discards, red-5s, self-kans,
+    //    call/special actions, and fused Riichi discards `87..=124`).
+    dec.chosen_action_id = permute_action_id_s3(dec.chosen_action_id as i8, perm_id) as u8;
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -327,7 +477,12 @@ mod tests {
 
     use super::*;
     use crate::decompress::read_mjai_file;
+    use crate::mahjax_wire::{
+        ACTION_COUNT, KIND_ANKAN, KIND_CHI, KIND_DAIMINKAN, KIND_KAKAN, KIND_PON, tile37_face,
+    };
+    use crate::mjai_serve::H3MjaiPublicState;
     use crate::replay_v71::replay_mjai_jsonl_v71;
+    use crate::replay_v72::replay_mjai_jsonl_v72;
 
     fn swap_mjai_tile_str(s: &str) -> String {
         let b = s.as_bytes();
@@ -667,5 +822,655 @@ mod tests {
         assert_eq!(acts_a, acts_b);
         assert_eq!(b1_a, b1_b);
         assert_eq!(b2_a, b2_b);
+    }
+
+    fn s3_compose(a: usize, b: usize) -> usize {
+        let pa = S3_SUIT_PERMS[a];
+        let pb = S3_SUIT_PERMS[b];
+        let target = [pb[pa[0]], pb[pa[1]], pb[pa[2]]];
+        S3_SUIT_PERMS
+            .iter()
+            .position(|&p| p == target)
+            .expect("S_3 must be closed under composition")
+    }
+
+    fn assert_raw_decision_eq(got: &H3BcV72RawDecision, exp: &H3BcV72RawDecision, label: &str) {
+        let H3BcV72RawDecision {
+            r#pub: gp,
+            all_hands_with_red: g_hands,
+            pon_pos: g_ppos,
+            pon_has_red: g_pred,
+            term_ranks4: g_ranks,
+            chosen_action_id: g_act,
+            forced: g_forced,
+            critic_keep: g_ck,
+            pad0: g_pad0,
+            kyoku_delta_pts: g_delta,
+            actor_weight: g_w,
+            final_scores4: g_fsc,
+        } = got;
+        let H3BcV72RawDecision {
+            r#pub: ep,
+            all_hands_with_red: e_hands,
+            pon_pos: e_ppos,
+            pon_has_red: e_pred,
+            term_ranks4: e_ranks,
+            chosen_action_id: e_act,
+            forced: e_forced,
+            critic_keep: e_ck,
+            pad0: e_pad0,
+            kyoku_delta_pts: e_delta,
+            actor_weight: e_w,
+            final_scores4: e_fsc,
+        } = exp;
+
+        let H3MjaiPublicState {
+            scores: g_scores,
+            river_pos: g_rpos,
+            riichi_pos: g_ripos,
+            meld_call_pos: g_mpos,
+            valid: g_valid,
+            seat: g_seat,
+            round_index: g_ridx,
+            dealer: g_dealer,
+            honba: g_honba,
+            kyotaku: g_kyo,
+            live_wall: g_lw,
+            dora_len: g_dlen,
+            dora: g_dora,
+            last_draw: g_ld,
+            last_player: g_lp,
+            target_tile: g_tt,
+            kan_declared: g_kd,
+            is_after_kan: g_iak,
+            is_chankan: g_ich,
+            init_wind: g_iw,
+            seat_wind: g_sw,
+            riichi_declared: g_rd,
+            riichi_accepted: g_ra,
+            double_riichi: g_dr,
+            ippatsu: g_ip,
+            furiten_by_discard: g_fbd,
+            furiten_by_pass: g_fbp,
+            n_kan: g_nk,
+            hero_hand_with_red: g_hh,
+            river_len: g_rlen,
+            river_tile37: g_rt,
+            river_flags: g_rf,
+            meld_len: g_mlen,
+            meld_kind: g_mk,
+            meld_faces: g_mf,
+            meld_red: g_mr,
+            meld_called_slot: g_mcs,
+            meld_source_abs: g_msa,
+            pon_count: g_pc,
+            legal_mask: g_lm,
+        } = gp;
+        let H3MjaiPublicState {
+            scores: e_scores,
+            river_pos: e_rpos,
+            riichi_pos: e_ripos,
+            meld_call_pos: e_mpos,
+            valid: e_valid,
+            seat: e_seat,
+            round_index: e_ridx,
+            dealer: e_dealer,
+            honba: e_honba,
+            kyotaku: e_kyo,
+            live_wall: e_lw,
+            dora_len: e_dlen,
+            dora: e_dora,
+            last_draw: e_ld,
+            last_player: e_lp,
+            target_tile: e_tt,
+            kan_declared: e_kd,
+            is_after_kan: e_iak,
+            is_chankan: e_ich,
+            init_wind: e_iw,
+            seat_wind: e_sw,
+            riichi_declared: e_rd,
+            riichi_accepted: e_ra,
+            double_riichi: e_dr,
+            ippatsu: e_ip,
+            furiten_by_discard: e_fbd,
+            furiten_by_pass: e_fbp,
+            n_kan: e_nk,
+            hero_hand_with_red: e_hh,
+            river_len: e_rlen,
+            river_tile37: e_rt,
+            river_flags: e_rf,
+            meld_len: e_mlen,
+            meld_kind: e_mk,
+            meld_faces: e_mf,
+            meld_red: e_mr,
+            meld_called_slot: e_mcs,
+            meld_source_abs: e_msa,
+            pon_count: e_pc,
+            legal_mask: e_lm,
+        } = ep;
+
+        assert_eq!(g_scores, e_scores, "{label}: scores");
+        assert_eq!(g_rpos, e_rpos, "{label}: river_pos");
+        assert_eq!(g_ripos, e_ripos, "{label}: riichi_pos");
+        assert_eq!(g_mpos, e_mpos, "{label}: meld_call_pos");
+        assert_eq!(g_valid, e_valid, "{label}: valid");
+        assert_eq!(g_seat, e_seat, "{label}: seat");
+        assert_eq!(g_ridx, e_ridx, "{label}: round_index");
+        assert_eq!(g_dealer, e_dealer, "{label}: dealer");
+        assert_eq!(g_honba, e_honba, "{label}: honba");
+        assert_eq!(g_kyo, e_kyo, "{label}: kyotaku");
+        assert_eq!(g_lw, e_lw, "{label}: live_wall");
+        assert_eq!(g_dlen, e_dlen, "{label}: dora_len");
+        assert_eq!(g_dora, e_dora, "{label}: dora");
+        assert_eq!(g_ld, e_ld, "{label}: last_draw");
+        assert_eq!(g_lp, e_lp, "{label}: last_player");
+        assert_eq!(g_tt, e_tt, "{label}: target_tile");
+        assert_eq!(g_kd, e_kd, "{label}: kan_declared");
+        assert_eq!(g_iak, e_iak, "{label}: is_after_kan");
+        assert_eq!(g_ich, e_ich, "{label}: is_chankan");
+        assert_eq!(g_iw, e_iw, "{label}: init_wind");
+        assert_eq!(g_sw, e_sw, "{label}: seat_wind");
+        assert_eq!(g_rd, e_rd, "{label}: riichi_declared");
+        assert_eq!(g_ra, e_ra, "{label}: riichi_accepted");
+        assert_eq!(g_dr, e_dr, "{label}: double_riichi");
+        assert_eq!(g_ip, e_ip, "{label}: ippatsu");
+        assert_eq!(g_fbd, e_fbd, "{label}: furiten_by_discard");
+        assert_eq!(g_fbp, e_fbp, "{label}: furiten_by_pass");
+        assert_eq!(g_nk, e_nk, "{label}: n_kan");
+        assert_eq!(g_hh, e_hh, "{label}: hero_hand_with_red");
+        assert_eq!(g_rlen, e_rlen, "{label}: river_len");
+        assert_eq!(g_rt, e_rt, "{label}: river_tile37");
+        assert_eq!(g_rf, e_rf, "{label}: river_flags");
+        assert_eq!(g_mlen, e_mlen, "{label}: meld_len");
+        assert_eq!(g_mk, e_mk, "{label}: meld_kind");
+        assert_eq!(g_mf, e_mf, "{label}: meld_faces");
+        assert_eq!(g_mr, e_mr, "{label}: meld_red");
+        assert_eq!(g_mcs, e_mcs, "{label}: meld_called_slot");
+        assert_eq!(g_msa, e_msa, "{label}: meld_source_abs");
+        assert_eq!(g_pc, e_pc, "{label}: pon_count");
+        assert_eq!(g_lm, e_lm, "{label}: legal_mask");
+
+        assert_eq!(g_hands, e_hands, "{label}: all_hands_with_red");
+        assert_eq!(g_ppos, e_ppos, "{label}: pon_pos");
+        assert_eq!(g_pred, e_pred, "{label}: pon_has_red");
+        assert_eq!(g_ranks, e_ranks, "{label}: term_ranks4");
+        assert_eq!(g_act, e_act, "{label}: chosen_action_id");
+        assert_eq!(g_forced, e_forced, "{label}: forced");
+        assert_eq!(g_ck, e_ck, "{label}: critic_keep");
+        assert_eq!(g_pad0, e_pad0, "{label}: pad0");
+        assert_eq!(g_delta, e_delta, "{label}: kyoku_delta_pts");
+        assert_eq!(g_w.to_bits(), e_w.to_bits(), "{label}: actor_weight");
+        assert_eq!(g_fsc, e_fsc, "{label}: final_scores4");
+    }
+
+    fn make_rich_raw_decision() -> H3BcV72RawDecision {
+        let mut dec = H3BcV72RawDecision {
+            r#pub: H3MjaiPublicState::default(),
+            all_hands_with_red: [[0; TILE_WITH_RED]; 4],
+            pon_pos: [[-1; 4]; 4],
+            pon_has_red: [[0; 4]; 4],
+            term_ranks4: [0, 1, 2, 3],
+            chosen_action_id: 0,
+            forced: 0,
+            critic_keep: 1,
+            pad0: 0,
+            kyoku_delta_pts: 3900,
+            actor_weight: 1.25,
+            final_scores4: [35000, 27000, 22000, 16000],
+        };
+        dec.r#pub.valid = 1;
+        dec.r#pub.seat = 1;
+        dec.r#pub.dora_len = 3;
+        dec.r#pub.dora = [0, 35, 31, -1, -1]; // 1m, 5pr, Haku
+        dec.r#pub.last_draw = 36; // 5sr
+        dec.r#pub.target_tile = 14; // 6p
+
+        // Distinct suit profiles across all 4 seats including all three red fives and honors.
+        dec.all_hands_with_red[0][0] = 2; // 1m
+        dec.all_hands_with_red[0][34] = 1; // 5mr
+        dec.all_hands_with_red[0][27] = 2; // East
+        dec.all_hands_with_red[1][4] = 1; // 5m
+        dec.all_hands_with_red[1][12] = 2; // 4p
+        dec.all_hands_with_red[1][21] = 1; // 4s
+        dec.all_hands_with_red[1][36] = 1; // 5sr
+        dec.all_hands_with_red[1][32] = 1; // Hatsu
+        dec.all_hands_with_red[2][9] = 3; // 1p
+        dec.all_hands_with_red[2][25] = 2; // 8s
+        dec.all_hands_with_red[3][18] = 1; // 1s
+        dec.all_hands_with_red[3][33] = 3; // Chun
+        dec.r#pub.hero_hand_with_red = dec.all_hands_with_red[1];
+
+        // Rivers with suited tiles, red fives, and honors.
+        dec.r#pub.river_len = [3, 2, 1, 2];
+        dec.r#pub.river_tile37[0][..3].copy_from_slice(&[34, 17, 29]); // 5mr, 9p, West
+        dec.r#pub.river_tile37[1][..2].copy_from_slice(&[20, 35]); // 3s, 5pr
+        dec.r#pub.river_tile37[2][..1].copy_from_slice(&[36]); // 5sr
+        dec.r#pub.river_tile37[3][..2].copy_from_slice(&[8, 30]); // 9m, North
+
+        // All 5 meld kinds (Chi=4, Pon=5, Daiminkan=6, Ankan=7, Kakan=8).
+        dec.r#pub.meld_len = [2, 1, 1, 1];
+        dec.r#pub.meld_kind[0][0] = KIND_CHI as u8;
+        dec.r#pub.meld_faces[0][0] = [3, 4, 5, 0]; // 4m-5m-6m, slot 3 unused
+        dec.r#pub.meld_red[0][0] = [0, 1, 0, 0];
+        dec.r#pub.meld_kind[0][1] = KIND_PON as u8;
+        dec.r#pub.meld_faces[0][1] = [13, 13, 13, 0]; // 5p pon, slot 3 unused
+        dec.r#pub.meld_red[0][1] = [0, 1, 0, 0];
+        dec.r#pub.pon_count[0][13] = 1;
+        dec.pon_pos[0][1] = 14;
+        dec.pon_has_red[0][1] = 1;
+
+        dec.r#pub.meld_kind[1][0] = KIND_DAIMINKAN as u8;
+        dec.r#pub.meld_faces[1][0] = [22, 22, 22, 22]; // 5s daiminkan
+        dec.r#pub.meld_red[1][0] = [1, 0, 0, 0];
+
+        dec.r#pub.meld_kind[2][0] = KIND_ANKAN as u8;
+        dec.r#pub.meld_faces[2][0] = [7, 7, 7, 7]; // 8m ankan
+
+        dec.r#pub.meld_kind[3][0] = KIND_KAKAN as u8;
+        dec.r#pub.meld_faces[3][0] = [31, 31, 31, 31]; // Haku kakan
+        dec.r#pub.pon_count[3][31] = 1;
+
+        // Legal mask covering suited discards, honors, red fives, suited/honor self-kans, calls.
+        for a in [
+            0usize, 4, 12, 21, 27, 34, 35, 36, 37, 46, 55, 64, 71, 72, 75, 84,
+        ] {
+            dec.r#pub.legal_mask[a] = 1;
+        }
+        dec
+    }
+
+    #[test]
+    fn raw_decision_s3_invariants_and_all_125_chosen_action_ids() {
+        let base = make_rich_raw_decision();
+        let base_hand_totals: [u32; 4] = std::array::from_fn(|s| {
+            base.all_hands_with_red[s]
+                .iter()
+                .map(|&c| u32::from(c))
+                .sum()
+        });
+        let base_legal_total: u32 = base.r#pub.legal_mask.iter().map(|&v| u32::from(v)).sum();
+
+        for perm_id in 0..6usize {
+            let p = S3_SUIT_PERMS[perm_id];
+            let mut dec = base;
+            permute_raw_decision_s3_inplace(&mut dec, perm_id);
+
+            // Hero hand remains identical to all_hands_with_red[seat].
+            assert_eq!(
+                dec.r#pub.hero_hand_with_red,
+                dec.all_hands_with_red[usize::from(dec.r#pub.seat)]
+            );
+            // Total tiles and red-5 counts preserved per seat; unused Chi/Pon slot [3] stays 0.
+            for s in 0..4usize {
+                let tot: u32 = dec.all_hands_with_red[s]
+                    .iter()
+                    .map(|&c| u32::from(c))
+                    .sum();
+                assert_eq!(tot, base_hand_totals[s], "perm {perm_id} seat {s} tile sum");
+                for suit in 0..3usize {
+                    assert_eq!(
+                        dec.all_hands_with_red[s][34 + p[suit]],
+                        base.all_hands_with_red[s][34 + suit],
+                        "perm {perm_id} seat {s} red5[{suit}]"
+                    );
+                }
+            }
+            assert_eq!(
+                dec.r#pub.meld_faces[0][0][3], 0,
+                "unused Chi slot 3 mutated"
+            );
+            assert_eq!(
+                dec.r#pub.meld_faces[0][1][3], 0,
+                "unused Pon slot 3 mutated"
+            );
+
+            // Legal mask preserves total popcount and maps every action bit consistently.
+            let got_legal_total: u32 = dec.r#pub.legal_mask.iter().map(|&v| u32::from(v)).sum();
+            assert_eq!(
+                got_legal_total, base_legal_total,
+                "perm {perm_id} legal count"
+            );
+            for (a, &base_v) in base.r#pub.legal_mask.iter().enumerate().take(ACTION_COUNT) {
+                let pa = permute_action_id_s3(a as i8, perm_id) as usize;
+                assert_eq!(
+                    dec.r#pub.legal_mask[pa], base_v,
+                    "perm {perm_id} legal_mask[{a}] -> [{pa}]"
+                );
+            }
+
+            // Every chosen_action_id in 0..=124 (including 34..=36, 37..=70, 71..=86, 87..=120,
+            // 121..=123, 124) transforms cleanly and round-trips through S3_SUIT_INV.
+            for aid in 0..=124u8 {
+                let mut d_aid = base;
+                d_aid.chosen_action_id = aid;
+                permute_raw_decision_s3_inplace(&mut d_aid, perm_id);
+                let expected = permute_action_id_s3(aid as i8, perm_id) as u8;
+                assert_eq!(
+                    d_aid.chosen_action_id, expected,
+                    "perm {perm_id} chosen_action_id {aid}"
+                );
+                assert!(d_aid.chosen_action_id <= 124);
+                // Verify honor & special action IDs stay strictly invariant.
+                let is_invariant = matches!(aid, 27..=33 | 64..=86 | 114..=120 | 124);
+                if is_invariant {
+                    assert_eq!(d_aid.chosen_action_id, aid, "invariant aid {aid} moved");
+                }
+                permute_raw_decision_s3_inplace(&mut d_aid, S3_SUIT_INV[perm_id]);
+                assert_eq!(
+                    d_aid.chosen_action_id, aid,
+                    "perm {perm_id} inv round-trip aid {aid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_decision_s3_group_composition_and_inverse_round_trip() {
+        let mut base = make_rich_raw_decision();
+        base.chosen_action_id = 122; // fused Riichi + 5pr
+
+        // Identity perm_id == 0 is an exact no-op.
+        let mut id_dec = base;
+        permute_raw_decision_s3_inplace(&mut id_dec, 0);
+        assert_raw_decision_eq(&id_dec, &base, "identity");
+
+        // Inverse round-trip for all 6 permutations.
+        for (p, &inv) in S3_SUIT_INV.iter().enumerate() {
+            let mut rt = base;
+            permute_raw_decision_s3_inplace(&mut rt, p);
+            permute_raw_decision_s3_inplace(&mut rt, inv);
+            assert_raw_decision_eq(&rt, &base, &format!("round-trip p={p}"));
+        }
+
+        // Full 6x6 S_3 group composition law: perm(perm(x, a), b) == perm(x, compose(a, b)).
+        for a in 0..6usize {
+            for b in 0..6usize {
+                let ab = s3_compose(a, b);
+                let mut seq = base;
+                permute_raw_decision_s3_inplace(&mut seq, a);
+                permute_raw_decision_s3_inplace(&mut seq, b);
+
+                let mut direct = base;
+                permute_raw_decision_s3_inplace(&mut direct, ab);
+
+                assert_raw_decision_eq(&seq, &direct, &format!("compose({a}, {b})={ab}"));
+            }
+        }
+    }
+
+    #[test]
+    fn raw_decision_ryuuiisou_guard_thresholds_hand_and_melds() {
+        let empty = || H3BcV72RawDecision {
+            r#pub: H3MjaiPublicState::default(),
+            all_hands_with_red: [[0; TILE_WITH_RED]; 4],
+            pon_pos: [[-1; 4]; 4],
+            pon_has_red: [[0; 4]; 4],
+            term_ranks4: [0, 1, 2, 3],
+            chosen_action_id: 0,
+            forced: 0,
+            critic_keep: 1,
+            pad0: 0,
+            kyoku_delta_pts: 0,
+            actor_weight: 1.0,
+            final_scores4: [25000; 4],
+        };
+
+        // 1. max_green == 5 in hand (even with 5s, 5sr, 1s, 7s, 9s, Haku, Chun) -> FullS3.
+        let mut d = empty();
+        d.all_hands_with_red[0][19] = 1; // 2s
+        d.all_hands_with_red[0][20] = 1; // 3s
+        d.all_hands_with_red[0][21] = 1; // 4s
+        d.all_hands_with_red[0][23] = 1; // 6s
+        d.all_hands_with_red[0][32] = 1; // Hatsu (total 5 green)
+        d.all_hands_with_red[0][22] = 3; // 5s (NOT green)
+        d.all_hands_with_red[0][36] = 1; // 5sr (NOT green)
+        d.all_hands_with_red[0][18] = 1; // 1s (NOT green)
+        d.all_hands_with_red[0][24] = 1; // 7s (NOT green)
+        d.all_hands_with_red[0][26] = 1; // 9s (NOT green)
+        d.all_hands_with_red[0][31] = 1; // Haku (NOT green)
+        d.all_hands_with_red[0][33] = 1; // Chun (NOT green)
+        assert_eq!(raw_decision_s3_guard_mode(&d), S3GuardMode::FullS3);
+
+        // Adding 1 more green tile (8s -> total 6 green) flips to MpOnly.
+        d.all_hands_with_red[0][25] = 1;
+        assert_eq!(raw_decision_s3_guard_mode(&d), S3GuardMode::MpOnly);
+
+        // 2. 5 green in EVERY seat simultaneously -> max_green == 5 -> FullS3.
+        let mut split = empty();
+        for hand in &mut split.all_hands_with_red {
+            hand[19] = 2;
+            hand[23] = 2;
+            hand[32] = 1;
+        }
+        assert_eq!(raw_decision_s3_guard_mode(&split), S3GuardMode::FullS3);
+
+        // 3. Hand + open melds on a NON-hero seat: 2 in hand + Pon of 6s (3) = 5 -> FullS3,
+        //    even when unused slot [3] contains a green face (proves Pon reads only 3 slots!).
+        let mut meld_dec = empty();
+        meld_dec.r#pub.seat = 0;
+        meld_dec.all_hands_with_red[2][25] = 2; // 2x 8s in opponent seat 2 hand
+        meld_dec.r#pub.meld_len[2] = 1;
+        meld_dec.r#pub.meld_kind[2][0] = KIND_PON as u8;
+        meld_dec.r#pub.meld_faces[2][0] = [23, 23, 23, 19]; // 3x 6s; slot 3 unused garbage
+        assert_eq!(raw_decision_s3_guard_mode(&meld_dec), S3GuardMode::FullS3);
+
+        // 3 in hand + Chi 2s-3s-4s (3) = 6 -> MpOnly.
+        meld_dec.all_hands_with_red[2][25] = 3;
+        meld_dec.r#pub.meld_kind[2][0] = KIND_CHI as u8;
+        meld_dec.r#pub.meld_faces[2][0] = [19, 20, 21, 0];
+        assert_eq!(raw_decision_s3_guard_mode(&meld_dec), S3GuardMode::MpOnly);
+
+        // 4. Kan melds (Daiminkan=6, Ankan=7, Kakan=8) count all 4 slots: 2 hand + 4 kan = 6.
+        for kan_kind in [KIND_DAIMINKAN as u8, KIND_ANKAN as u8, KIND_KAKAN as u8] {
+            let mut kd = empty();
+            kd.all_hands_with_red[3][19] = 2;
+            kd.r#pub.meld_len[3] = 1;
+            kd.r#pub.meld_kind[3][0] = kan_kind;
+            kd.r#pub.meld_faces[3][0] = [32, 32, 32, 32]; // 4x Hatsu
+            assert_eq!(
+                raw_decision_s3_guard_mode(&kd),
+                S3GuardMode::MpOnly,
+                "kan_kind={kan_kind}"
+            );
+            kd.all_hands_with_red[3][19] = 1; // 1 + 4 = 5 -> FullS3
+            assert_eq!(
+                raw_decision_s3_guard_mode(&kd),
+                S3GuardMode::FullS3,
+                "kan_kind={kan_kind} at 5"
+            );
+        }
+    }
+
+    fn permute_mjai_tile_str_s3(s: &str, perm_id: usize) -> String {
+        let b = s.as_bytes();
+        if (b.len() == 2 || (b.len() == 3 && b[2] == b'r')) && b[0].is_ascii_digit() {
+            let suit = match b[1] {
+                b'm' => Some(0usize),
+                b'p' => Some(1usize),
+                b's' => Some(2usize),
+                _ => None,
+            };
+            if let Some(su) = suit {
+                let mut out = b.to_vec();
+                out[1] = b"mps"[S3_SUIT_PERMS[perm_id][su]];
+                return String::from_utf8(out).unwrap();
+            }
+        }
+        s.to_owned()
+    }
+
+    fn permute_mjai_value_tiles_s3(val: &mut Value, perm_id: usize) {
+        let Some(obj) = val.as_object_mut() else {
+            return;
+        };
+        for key in ["pai", "dora_marker"] {
+            if let Some(Value::String(s)) = obj.get_mut(key) {
+                *s = permute_mjai_tile_str_s3(s, perm_id);
+            }
+        }
+        for key in ["consumed", "ura_markers", "uradora_markers"] {
+            if let Some(Value::Array(arr)) = obj.get_mut(key) {
+                for item in arr.iter_mut() {
+                    if let Value::String(s) = item {
+                        *s = permute_mjai_tile_str_s3(s, perm_id);
+                    }
+                }
+            }
+        }
+        if let Some(Value::Array(hands)) = obj.get_mut("tehais") {
+            for hand in hands.iter_mut() {
+                if let Value::Array(tiles) = hand {
+                    for item in tiles.iter_mut() {
+                        if let Value::String(s) = item {
+                            *s = permute_mjai_tile_str_s3(s, perm_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn permute_mjai_jsonl_bytes_s3(raw: &[u8], perm_id: usize) -> Vec<u8> {
+        let text = std::str::from_utf8(raw).expect("valid utf8 mjai");
+        let mut out = String::with_capacity(text.len());
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut v: Value = serde_json::from_str(trimmed).expect("valid json line");
+            permute_mjai_value_tiles_s3(&mut v, perm_id);
+            out.push_str(&serde_json::to_string(&v).unwrap());
+            out.push('\n');
+        }
+        out.into_bytes()
+    }
+
+    fn assert_v72_raw_s3_replay_equivalence(raw_mjai: &[u8], label: &str) {
+        let g_orig = replay_mjai_jsonl_v72(raw_mjai)
+            .unwrap_or_else(|e| panic!("{label}: orig v72 replay failed: {e}"));
+        let all_full_s3 = g_orig
+            .decisions
+            .iter()
+            .all(|d| raw_decision_s3_guard_mode(d) == S3GuardMode::FullS3);
+        let perms_to_check: &[usize] = if all_full_s3 {
+            &[0, 1, 2, 3, 4, 5]
+        } else {
+            &[0, 1]
+        };
+
+        for &perm_id in perms_to_check {
+            let raw_perm = permute_mjai_jsonl_bytes_s3(raw_mjai, perm_id);
+            let g_perm = replay_mjai_jsonl_v72(&raw_perm)
+                .unwrap_or_else(|e| panic!("{label} perm {perm_id}: v72 replay failed: {e}"));
+            assert_eq!(
+                g_orig.decisions.len(),
+                g_perm.decisions.len(),
+                "{label} perm {perm_id}: decision count mismatch"
+            );
+            for (d_idx, (orig_d, exp_d)) in g_orig
+                .decisions
+                .iter()
+                .zip(g_perm.decisions.iter())
+                .enumerate()
+            {
+                let mut got_d = *orig_d;
+                permute_raw_decision_s3_inplace(&mut got_d, perm_id);
+                assert_raw_decision_eq(
+                    &got_d,
+                    exp_d,
+                    &format!("{label} perm={perm_id} dec={d_idx}"),
+                );
+                // Verify tile37/face conservation on every permuted decision.
+                let mut fcnt = [0u32; TILE_FACES];
+                for hand in &got_d.all_hands_with_red {
+                    for (t37, &c) in hand.iter().enumerate() {
+                        if c > 0 {
+                            fcnt[usize::from(tile37_face(t37 as u8))] += u32::from(c);
+                        }
+                    }
+                }
+                assert!(fcnt.iter().all(|&c| c <= 4));
+            }
+        }
+    }
+
+    #[test]
+    fn raw_decision_s3_exact_raw_mjai_replay_equivalence_synthetic_and_houou() {
+        // Synthetic game covering Chi, Pon (with red 5mr), Daiminkan, Kakan, Chankan,
+        // fused Riichi (tedashi), Dora, and Ron across all 3 suits with max_green < 6.
+        let synth = concat!(
+            r#"{"type":"start_game","names":["p0","p1","p2","p3"]}"#,
+            "\n",
+            r#"{"type":"start_kyoku","bakaze":"E","kyoku":1,"honba":0,"kyoutaku":0,"oya":0,"scores":[25000,25000,25000,25000],"dora_marker":"4m","tehais":[["2m","3m","4m","5m","6m","7m","2p","3p","4p","5sr","6s","7s","E"],["5mr","5m","1p","2p","3p","7p","8p","9p","1s","7s","8s","9s","S"],["1m","1m","1p","2p","3p","4p","5pr","6p","7p","8p","9p","W","N"],["2m","3m","4m","7m","8m","9m","1s","1s","1s","7p","8p","9p","C"]]}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":0,"pai":"9s"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":0,"pai":"5m","tsumogiri":false}"#,
+            "\n",
+            r#"{"type":"pon","actor":1,"target":0,"pai":"5m","consumed":["5mr","5m"]}"#,
+            "\n",
+            r#"{"type":"dahai","actor":1,"pai":"1s","tsumogiri":false}"#,
+            "\n",
+            r#"{"type":"kan","actor":3,"target":1,"pai":"1s","consumed":["1s","1s","1s"]}"#,
+            "\n",
+            r#"{"type":"dora","dora_marker":"9p"}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":3,"pai":"C"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":3,"pai":"2m","tsumogiri":false}"#,
+            "\n",
+            r#"{"type":"chi","actor":0,"target":3,"pai":"2m","consumed":["3m","4m"]}"#,
+            "\n",
+            r#"{"type":"dahai","actor":0,"pai":"9s","tsumogiri":false}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":1,"pai":"5m"}"#,
+            "\n",
+            r#"{"type":"kakan","actor":1,"pai":"5m","consumed":["5mr","5m","5m"]}"#,
+            "\n",
+            r#"{"type":"dora","dora_marker":"E"}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":1,"pai":"S"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":1,"pai":"S","tsumogiri":true}"#,
+            "\n",
+            r#"{"type":"tsumo","actor":2,"pai":"W"}"#,
+            "\n",
+            r#"{"type":"dahai","actor":2,"pai":"W","tsumogiri":true}"#,
+            "\n",
+            r#"{"type":"ryukyoku","reason":"fanpai","scores":[25000,25000,25000,25000]}"#,
+            "\n",
+            r#"{"type":"end_kyoku"}"#,
+            "\n",
+            r#"{"type":"end_game"}"#,
+            "\n"
+        );
+        assert_v72_raw_s3_replay_equivalence(synth.as_bytes(), "synthetic_s3");
+
+        let houou = Path::new("/mnt/samsung_nvme/samsung/mahjong_dataset/tenhou-houou-2025");
+        if houou.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(houou)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.to_str().is_some_and(|s| s.ends_with(".mjai.json.zst")))
+                .collect();
+            entries.sort();
+            let mut verified = 0usize;
+            for p in entries.into_iter().take(12) {
+                let Ok(raw) = read_mjai_file(&p) else {
+                    continue;
+                };
+                if replay_mjai_jsonl_v72(&raw).is_err() {
+                    continue;
+                }
+                assert_v72_raw_s3_replay_equivalence(&raw, &p.display().to_string());
+                verified += 1;
+                if verified >= 3 {
+                    break;
+                }
+            }
+            assert!(verified >= 1, "expected >= 1 real Houou 2025 game verified");
+        }
     }
 }

@@ -38,6 +38,7 @@ from .model import (
     _gemm_bf16,
     _gemm_bf16_to_f32,
     _pack_shared_scorer_table,
+    _per_tile_readout_dispatch,
     b1_cd1_fused_kl_loss,
     backbone_forward,
     cand_target_head_forward,
@@ -1058,6 +1059,7 @@ def compute_semimdp_gae(
     q_chosen4_rel: jax.Array | None = None,
     opp_cv_scale: float | jax.Array = 1.0,
     u4_seat_b44: jax.Array | None = None,
+    legal_counts: jax.Array | None = None,
     return_opp_cv_trace: Literal[False] = False,
 ) -> GaeOutputs: ...
 
@@ -1088,6 +1090,7 @@ def compute_semimdp_gae(
     q_chosen4_rel: jax.Array | None = None,
     opp_cv_scale: float | jax.Array = 1.0,
     u4_seat_b44: jax.Array | None = None,
+    legal_counts: jax.Array | None = None,
     return_opp_cv_trace: Literal[True],
 ) -> tuple[GaeOutputs, jax.Array]: ...
 
@@ -1123,6 +1126,8 @@ def compute_semimdp_gae(
     opp_cv_scale: float | jax.Array = 1.0,  # smooth scale (e.g. lagged cstar_opp * alpha_q)
     u4_seat_b44: jax.Array
     | None = None,  # optional [B, 4_abs, 4_rank] f32 per-seat multi-utility payoff vectors
+    legal_counts: jax.Array
+    | None = None,  # optional [T, B] int32; lc<=1 forced turns skip V_priv bootstrap & lam decay
     return_opp_cv_trace: bool = False,
 ) -> GaeOutputs | tuple[GaeOutputs, jax.Array]:
     """Exact reverse-time 4-seat Semi-MDP VC-PPO Decoupled-GAE & Q-Boosting (arXiv:2503.01491)."""
@@ -1132,6 +1137,7 @@ def compute_semimdp_gae(
     use_vgrp = (kyoku_vgrp_rp_abs is not None) and (float(vgrp_blend) > 0.0)
     use_is_trace = q_beh_is_ratio is not None
     use_qb4 = (v_exp4_rel is not None) and (q_chosen4_rel is not None)
+    use_lc_skip = legal_counts is not None
     opp_cv_s: jax.Array | None = jnp.asarray(opp_cv_scale, dtype=jnp.float32) if use_qb4 else None
     vgrp_b = float(min(max(vgrp_blend, 0.0), 1.0))
     use_c_inter = (not use_vgrp) and (gae_lam_inter is not None)
@@ -1189,9 +1195,15 @@ def compute_semimdp_gae(
         if use_qb4:
             ve4_t = xs[xs_idx]
             qc4_t = xs[xs_idx + 1]
+            xs_idx += 2
         else:
             ve4_t = None
             qc4_t = None
+        if use_lc_skip:
+            lc_t = xs[xs_idx]
+            is_forced = lc_t.astype(jnp.int32) <= 1
+        else:
+            is_forced = None
 
         # 1. Terminal hanchan reset
         td_b = tdone_t[:, None]  # [B, 1]
@@ -1269,8 +1281,18 @@ def compute_semimdp_gae(
             adv_t = trace_a
             ret_t = trace_c + v_t
 
-        # 5. Update ONLY acting seat s_t
+        # 5. Update ONLY acting seat s_t on real decision turns (lc >= 2); forced lc <= 1
+        # post-Riichi tsumogiri ticks pass rewards & VR-2 CVs straight through without
+        # bootstrapping OOD V_priv(s_t) or applying spurious gae_lambda decay.
         seat_mask = jax.nn.one_hot(s_t, 4, dtype=jnp.bool_)  # [B, 4]
+        if is_forced is not None:
+            adv_t = jnp.where(is_forced, jnp.float32(0.0), adv_t)
+            ret_t = jnp.where(
+                is_forced,
+                ar_s + gamma * nv_s + (gamma * gae_lambda_critic) * gae_c_eff,
+                ret_t,
+            )
+            seat_mask = seat_mask & (~is_forced[:, None])
         gae_a = jnp.where(seat_mask, trace_a[:, None], gae_a)
         gae_c = jnp.where(seat_mask, trace_c[:, None], gae_c)
         ar = jnp.where(seat_mask, 0.0, ar)
@@ -1297,11 +1319,15 @@ def compute_semimdp_gae(
             opp_cv_gae_s = opp_cv_gae[b_idx, s_t]
             opp_cv_gae_eff = (c_next_s * opp_cv_gae_s) if (c_next_s is not None) else opp_cv_gae_s
             opp_trace_unit = opp_cv_ar_s + (gamma * gae_lambda) * opp_cv_gae_eff
+            if is_forced is not None:
+                opp_trace_unit = jnp.where(is_forced, jnp.float32(0.0), opp_trace_unit)
             adv_t = adv_t + opp_cv_s * opp_trace_unit
             opp_cv_ar = jnp.where(seat_mask, 0.0, opp_cv_ar)
             opp_cv_gae = jnp.where(seat_mask, opp_trace_unit[:, None], opp_cv_gae)
 
             valid_seat = (s_t >= 0) & (s_t < 4)
+            if is_forced is not None:
+                valid_seat = valid_seat & (~is_forced)
             s_safe = jnp.where(valid_seat, s_t & 3, 0)
             opp_mask4 = jnp.asarray((0.0, 1.0, 1.0, 1.0), dtype=jnp.float32)[None, :]
             d_rel4_unit = (qc4_t.astype(jnp.float32) - ve4_t.astype(jnp.float32)) * opp_mask4
@@ -1345,6 +1371,9 @@ def compute_semimdp_gae(
         assert v_exp4_rel is not None and q_chosen4_rel is not None
         scan_xs_list.append(v_exp4_rel)
         scan_xs_list.append(q_chosen4_rel)
+    if use_lc_skip:
+        assert legal_counts is not None
+        scan_xs_list.append(legal_counts)
     scan_xs = tuple(scan_xs_list)
     _, scan_out = lax.scan(
         _rev_step,
@@ -2280,14 +2309,35 @@ def _score_tapped_loop_logits(
     use_dense_bk: bool,
     kernel_ops: dict[str, Any] | None,
 ) -> jax.Array:
-    """Score already final-normed tapped loop representation with sg(`scorer.*`)."""
+    """Score already final-normed tapped loop representation with sg(`scorer.*` / `readout.*`)."""
     ops = kernel_ops or {}
     tap_norm = tap_raw
     scorer_sg_params: ParamsDict = {
-        k: (lax.stop_gradient(v) if (k.startswith("scorer.") or k == "final_norm.gamma") else v)
+        k: (
+            lax.stop_gradient(v)
+            if (k.startswith(("scorer.", "readout.")) or k == "final_norm.gamma")
+            else v
+        )
         for k, v in actor_params.items()
         if k not in ("scorer.w_q_pub_rank4", "scorer.b_q_pub_rank4")
     }
+    is_sb = int(tap_norm.shape[1]) != SEQ_LEN
+    if cfg.uses_per_tile_readout:
+        logits_pt = _per_tile_readout_dispatch(
+            scorer_sg_params,
+            cfg,
+            tap_norm,
+            is_sb=is_sb,
+            orig_b=batch_size,
+            desc_bk=desc_bk,
+            desc_i8=desc_i8,
+            cand_game_id=cand_game_id,
+            cand_offsets=cand_offsets,
+            legal_counts=legal_counts,
+            return_dense_bk=use_dense_bk,
+        )
+        assert logits_pt is not None
+        return logits_pt
     cf_bf = (
         lax.bitcast_convert_type(cand_feat_bf16, jnp.bfloat16)
         if (cand_feat_bf16 is not None and cand_feat_bf16.dtype == jnp.uint16)
@@ -2310,7 +2360,6 @@ def _score_tapped_loop_logits(
         and (cf_bf is not None)
     )
     cfg_ak = dataclasses.replace(cfg, logit_softcap=0.0) if use_cand_direct_vmem else cfg
-    is_sb = int(tap_norm.shape[1]) != SEQ_LEN
     used_vmem = False
     if is_sb and use_all_k and all_k_fn is not None and _fn_accepts_kwarg(all_k_fn, "enc_sb"):
         used_vmem = True
@@ -2462,9 +2511,14 @@ def actor_minibatch_loss(
     B = tokens_bf16.shape[0]
     hero_b = hero_mask.astype(jnp.bool_)
     hero_f = hero_b.astype(jnp.float32)
-    b1_tgt = jnp.where(hero_b[:, None, None], b1_target_u8.astype(jnp.float32), 0.0)
-    b1_row = jnp.sum(b1_tgt, axis=-1)  # [B, 4]
-    b1_col = jnp.sum(b1_tgt, axis=-2)  # [B, 37]
+    skip_bh = (float(rl_cfg.b1_weight) <= 0.0) and (float(rl_cfg.b2_weight) <= 0.0)
+    b1_tgt: jax.Array | None = None
+    b1_row: jax.Array | None = None
+    b1_col: jax.Array | None = None
+    if not skip_bh:
+        b1_tgt = jnp.where(hero_b[:, None, None], b1_target_u8.astype(jnp.float32), 0.0)
+        b1_row = jnp.sum(b1_tgt, axis=-1)  # [B, 4]
+        b1_col = jnp.sum(b1_tgt, axis=-2)  # [B, 37]
 
     act_rk4_w = (
         float(rl_cfg.actor_rank4_weight)
@@ -2531,6 +2585,7 @@ def actor_minibatch_loss(
         cd1_row_sums=None,
         cd1_col_sums=None,
         skip_value_head=skip_vh,
+        skip_belief_heads=skip_bh,
         kernel_ops=eff_kernel_ops,
         **qpub_fwd_kw,
     )
@@ -2578,7 +2633,14 @@ def actor_minibatch_loss(
     kuba_possible = bool(rl_cfg.kuba_baseline and (not rl_cfg.dr_control_variate))
     kuba_is_static = isinstance(is_on_policy_ep0, bool)
     use_kuba = bool(kuba_possible and (is_on_policy_ep0 if kuba_is_static else True))
-    use_vr_baseline = bool((rl_cfg.dr_control_variate and rl_cfg.live_vpi) or use_kuba)
+    pure_vhead_mode = (
+        (not rl_cfg.use_q_boost)
+        and (float(rl_cfg.alpha_q_start) <= 0.0)
+        and (float(rl_cfg.alpha_q_end) <= 0.0)
+    )
+    use_vr_baseline = bool(
+        ((rl_cfg.dr_control_variate and rl_cfg.live_vpi) or use_kuba) and (not pure_vhead_mode)
+    )
     use_cstar_w = bool(
         rl_cfg.dr_control_variate and rl_cfg.adaptive_dr_cstar and (cstar_cat is not None)
     )
@@ -3505,14 +3567,27 @@ def actor_minibatch_loss(
                 batch_size=B,
                 qpub_active=qpub_gate,
             )
-    b2_pw = float(getattr(rl_cfg, "b2_pos_weight", 1.0))
-    l_b1 = b1_cd1_fused_kl_loss(out.b1_logits, b1_tgt, b1_row, b1_col)
-    l_b2a = bce_with_logits_mean(
-        out.b2_wait_logits, unpack_b2_bits(b2_wait_u64), mask=hero_f, pos_weight=b2_pw
-    )
-    l_b2b = bce_with_logits_mean(
-        out.b2_danger_logits, unpack_b2_bits(b2_danger_u64), mask=hero_f, pos_weight=b2_pw
-    )
+    if skip_bh:
+        l_b1 = jnp.float32(0.0)
+        l_b2a = jnp.float32(0.0)
+        l_b2b = jnp.float32(0.0)
+    else:
+        assert (
+            out.b1_logits is not None
+            and out.b2_wait_logits is not None
+            and out.b2_danger_logits is not None
+            and b1_tgt is not None
+            and b1_row is not None
+            and b1_col is not None
+        )
+        b2_pw = float(getattr(rl_cfg, "b2_pos_weight", 1.0))
+        l_b1 = b1_cd1_fused_kl_loss(out.b1_logits, b1_tgt, b1_row, b1_col)
+        l_b2a = bce_with_logits_mean(
+            out.b2_wait_logits, unpack_b2_bits(b2_wait_u64), mask=hero_f, pos_weight=b2_pw
+        )
+        l_b2b = bce_with_logits_mean(
+            out.b2_danger_logits, unpack_b2_bits(b2_danger_u64), mask=hero_f, pos_weight=b2_pw
+        )
     reading_w_cfg = float(getattr(rl_cfg, "reading_target_weight", 0.0))
     reading_end_cfg = float(getattr(rl_cfg, "reading_target_end", -1.0))
     if reading_target_weight is None:
@@ -3596,6 +3671,7 @@ def actor_minibatch_loss(
             enc_b39w,
             chosen_desc_b,
             chosen_cand_feat_bf16=chosen_cf_b,
+            stop_grad_scorer=bool(getattr(rl_cfg, "cand_target_stop_grad", False)),
         )
         hlg_f = lax.stop_gradient(hlgauss_tgt.astype(jnp.float32))
         w_ct = jnp.maximum(hlgauss_mask.astype(jnp.float32), 0.0) * hero_f
@@ -4184,6 +4260,8 @@ def privq_minibatch_loss(
             else u4.astype(jnp.float32)
         )
     )
+    pure_vhead = (rl_cfg.q_rk4_weight <= 0.0) and (rl_cfg.q_mse_weight <= 0.0)
+    skip_chosen_scorer = pure_vhead and (not rl_cfg.regret_head)
     fwd_extra: dict[str, Any] = {}
     if u4_rel4_b44 is not None and _fn_accepts_kwarg(forward_model, "u4_rel4_b44"):
         fwd_extra["u4_rel4_b44"] = u4_rel4_b44
@@ -4195,8 +4273,8 @@ def privq_minibatch_loss(
         tokens_ext_bf16=tokens_ext_bf16,
         events_u32=events_u32,
         event_lens=event_lens,
-        chosen_desc_i8=chosen_desc,
-        chosen_cand_feat_bf16=chosen_cand_feat_bf16,
+        chosen_desc_i8=None if skip_chosen_scorer else chosen_desc,
+        chosen_cand_feat_bf16=None if skip_chosen_scorer else chosen_cand_feat_bf16,
         u4=u4_eff,
         skip_belief_heads=True,
         emit_regret_head=rl_cfg.regret_head,
@@ -4204,20 +4282,16 @@ def privq_minibatch_loss(
         kernel_ops=kernel_ops,
         **fwd_extra,
     )
-    assert out.action_logits is not None and out.q_rank4_logits is not None
+    assert out.rank4_logits is not None
 
     # Chosen-action DistQ-Rank4 CE + scalar Q_u MSE (masked strictly by active_b so held-out 1/8 TV lanes
     # whose rank4_soft_tgt & hlgauss_mask are zeroed receive EXACT 0.0 loss and 0.0 gradient!)
-    q_u_ch = out.action_logits  # [B]
-    q_rk4_ch = out.q_rank4_logits  # [B, 4]
     y_hero_rk4 = rank4_soft_tgt[:, 0, :]  # [B, 4] acting seat rel=0
     qsum = jnp.sum(y_hero_rk4, axis=-1, keepdims=True)
     active_b = qsum[:, 0] > 0.5  # [B] bool
     w_act = active_b.astype(jnp.float32)
     n_act = jnp.maximum(jnp.sum(w_act), 1.0)
     y_norm = jnp.where(qsum > 0.5, y_hero_rk4 / jnp.maximum(qsum, 1.0e-30), 0.0)
-    log_pq = jax.nn.log_softmax(q_rk4_ch, axis=-1)
-    l_q_ce = jnp.sum(jnp.where(active_b, -jnp.sum(y_norm * log_pq, axis=-1), 0.0)) / n_act
 
     u4_f = u4_eff
     u4_min = jnp.min(u4_f, axis=-1) if u4_f.ndim >= 2 else jnp.min(u4_f)
@@ -4225,6 +4299,19 @@ def privq_minibatch_loss(
     ret_raw = lax.stop_gradient(returns.astype(jnp.float32))
     # 2C safe_clamped_st: clamp Q-boosted scalar target to achievable simplex hull [u_min, u_max]
     ret_sg = jnp.clip(ret_raw, u4_min, u4_max) if rl_cfg.fix_qmse_jacobian else ret_raw
+
+    if pure_vhead:
+        v0_logits = out.rank4_logits[:, 0, :].astype(jnp.float32)
+        log_pv0 = jax.nn.log_softmax(v0_logits, axis=-1)
+        l_q_ce = jnp.sum(jnp.where(active_b, -jnp.sum(y_norm * log_pv0, axis=-1), 0.0)) / n_act
+        q_u_ch = jnp.sum(jax.nn.softmax(v0_logits, axis=-1) * u4_f, axis=-1)
+    else:
+        assert out.action_logits is not None and out.q_rank4_logits is not None
+        q_u_ch = out.action_logits  # [B]
+        q_rk4_ch = out.q_rank4_logits  # [B, 4]
+        log_pq = jax.nn.log_softmax(q_rk4_ch, axis=-1)
+        l_q_ce = jnp.sum(jnp.where(active_b, -jnp.sum(y_norm * log_pq, axis=-1), 0.0)) / n_act
+
     err = q_u_ch - ret_sg
     q_huber_d = float(getattr(rl_cfg, "q_huber_delta", 0.0))
     if q_huber_d > 0.0:
@@ -4244,13 +4331,21 @@ def privq_minibatch_loss(
     # PrivQCritic ValueHead enforces rank4_weight floor of 1.0 (v72_rl_trainer.cu:3379)!
     crit_rk4_w = max(rl_cfg.rank4_weight, 1.0)
     l_v_rk4 = rank4_soft_ce_loss(out.rank4_logits, rank4_soft_tgt)
-    l_v_hlg = hlgauss_ce_loss(out.hlgauss_logits, hlgauss_tgt, hlgauss_mask)
+    if float(rl_cfg.hlgauss_weight) > 0.0:
+        assert out.hlgauss_logits is not None
+        l_v_hlg = hlgauss_ce_loss(out.hlgauss_logits, hlgauss_tgt, hlgauss_mask)
+    else:
+        l_v_hlg = jnp.float32(0.0)
 
     total_loss = (
-        rl_cfg.q_rk4_weight * l_q_ce
-        + rl_cfg.q_mse_weight * l_q_mse
-        + crit_rk4_w * l_v_rk4
-        + rl_cfg.hlgauss_weight * l_v_hlg
+        (crit_rk4_w * l_v_rk4 + rl_cfg.hlgauss_weight * l_v_hlg)
+        if pure_vhead
+        else (
+            rl_cfg.q_rk4_weight * l_q_ce
+            + rl_cfg.q_mse_weight * l_q_mse
+            + crit_rk4_w * l_v_rk4
+            + rl_cfg.hlgauss_weight * l_v_hlg
+        )
     )
     aux = {
         "loss_critic": total_loss,
@@ -4273,7 +4368,8 @@ def privq_minibatch_loss(
         aux["loss_draw_cv37"] = l_dcv
         aux["loss_critic"] = total_loss
     if (
-        cfg.is_priv_qcritic
+        rl_cfg.q_rk4_weight > 0.0
+        and cfg.is_priv_qcritic
         and cfg.enable_dist_q_rank4
         and cfg.enable_qboost_4seat
         and ("scorer.w_q_rank4_opp" in privq_params)
@@ -4366,6 +4462,7 @@ def privq_tv_loss(
             else u4.astype(jnp.float32)
         )
     )
+    pure_vhead = (rl_cfg.q_rk4_weight <= 0.0) and (rl_cfg.q_mse_weight <= 0.0)
     fwd_extra: dict[str, Any] = {}
     if u4_rel4_b44 is not None and _fn_accepts_kwarg(forward_model, "u4_rel4_b44"):
         fwd_extra["u4_rel4_b44"] = u4_rel4_b44
@@ -4377,8 +4474,8 @@ def privq_tv_loss(
         tokens_ext_bf16=tokens_ext_bf16,
         events_u32=events_u32,
         event_lens=event_lens,
-        chosen_desc_i8=chosen_desc_i8,
-        chosen_cand_feat_bf16=chosen_cand_feat_bf16,
+        chosen_desc_i8=None if pure_vhead else chosen_desc_i8,
+        chosen_cand_feat_bf16=None if pure_vhead else chosen_cand_feat_bf16,
         u4=u4_eff,
         skip_belief_heads=True,
         emit_regret_head=False,
@@ -4386,49 +4483,73 @@ def privq_tv_loss(
         kernel_ops=kernel_ops,
         **fwd_extra,
     )
-    assert out.action_logits is not None and out.q_rank4_logits is not None
+    assert out.rank4_logits is not None
     y_hero = term_rank4_onehot[:, 0, :]  # [B, 4]
-    log_pq = jax.nn.log_softmax(out.q_rank4_logits, axis=-1)
-    l_q_ce = -jnp.mean(jnp.sum(y_hero * log_pq, axis=-1))
-
     u4_f = u4_eff
     u4_min = jnp.min(u4_f, axis=-1) if u4_f.ndim >= 2 else jnp.min(u4_f)
     u4_max = jnp.max(u4_f, axis=-1) if u4_f.ndim >= 2 else jnp.max(u4_f)
-    t_ret = lax.stop_gradient(term_returns.astype(jnp.float32))
-    if rl_cfg.fix_qmse_jacobian:
-        t_ret = jnp.clip(t_ret, u4_min, u4_max)
-    err = out.action_logits - t_ret
-    q_huber_d = float(getattr(rl_cfg, "q_huber_delta", 0.0))
-    if q_huber_d > 0.0:
-        l_q_mse = jnp.mean(_huber_loss(err, q_huber_d))
-    else:
-        l_q_mse = 0.5 * jnp.mean(err * err)
-
+    ret_raw_tv = lax.stop_gradient(term_returns.astype(jnp.float32))
+    t_ret = jnp.clip(ret_raw_tv, u4_min, u4_max) if rl_cfg.fix_qmse_jacobian else ret_raw_tv
     crit_rk4_w = max(rl_cfg.rank4_weight, 1.0)
     l_v_rk4 = rank4_soft_ce_loss(out.rank4_logits, term_rank4_onehot)
-    total_loss = rl_cfg.q_rk4_weight * l_q_ce + rl_cfg.q_mse_weight * l_q_mse + crit_rk4_w * l_v_rk4
-    if (
-        cfg.is_priv_qcritic
-        and cfg.enable_dist_q_rank4
-        and cfg.enable_qboost_4seat
-        and ("scorer.w_q_rank4_opp" in privq_params)
-    ):
-        B_tv = chosen_desc_i8.shape[0]
-        all_act = jnp.ones((B_tv,), dtype=jnp.bool_)
-        l_q_opp_ce = _chosen_q_rank4_opp_ce_loss(
-            privq_params,
-            out.encoded,
-            chosen_desc_i8,
-            term_rank4_onehot[:, 1:4, :],
-            all_act,
-            jnp.float32(max(B_tv, 1)),
-            chosen_cand_feat_bf16=chosen_cand_feat_bf16,
+    if pure_vhead:
+        v0_logits = out.rank4_logits[:, 0, :].astype(jnp.float32)
+        log_pv0 = jax.nn.log_softmax(v0_logits, axis=-1)
+        l_q_ce = -jnp.mean(jnp.sum(y_hero * log_pv0, axis=-1))
+        pred_hero = jnp.sum(jax.nn.softmax(v0_logits, axis=-1) * u4_f, axis=-1)
+        err = pred_hero - t_ret
+        q_huber_d = float(getattr(rl_cfg, "q_huber_delta", 0.0))
+        l_q_mse = (
+            jnp.mean(_huber_loss(err, q_huber_d)) if q_huber_d > 0.0 else 0.5 * jnp.mean(err * err)
         )
-        total_loss = total_loss + rl_cfg.q_rk4_weight * l_q_opp_ce
+        total_loss = crit_rk4_w * l_v_rk4
+    else:
+        assert out.action_logits is not None and out.q_rank4_logits is not None
+        log_pq = jax.nn.log_softmax(out.q_rank4_logits, axis=-1)
+        l_q_ce = -jnp.mean(jnp.sum(y_hero * log_pq, axis=-1))
+        pred_hero = out.action_logits
+        err = pred_hero - t_ret
+        q_huber_d = float(getattr(rl_cfg, "q_huber_delta", 0.0))
+        if q_huber_d > 0.0:
+            l_q_mse = jnp.mean(_huber_loss(err, q_huber_d))
+        else:
+            l_q_mse = 0.5 * jnp.mean(err * err)
+        total_loss = (
+            rl_cfg.q_rk4_weight * l_q_ce + rl_cfg.q_mse_weight * l_q_mse + crit_rk4_w * l_v_rk4
+        )
+        if (
+            rl_cfg.q_rk4_weight > 0.0
+            and cfg.is_priv_qcritic
+            and cfg.enable_dist_q_rank4
+            and cfg.enable_qboost_4seat
+            and ("scorer.w_q_rank4_opp" in privq_params)
+        ):
+            B_tv = chosen_desc_i8.shape[0]
+            all_act = jnp.ones((B_tv,), dtype=jnp.bool_)
+            l_q_opp_ce = _chosen_q_rank4_opp_ce_loss(
+                privq_params,
+                out.encoded,
+                chosen_desc_i8,
+                term_rank4_onehot[:, 1:4, :],
+                all_act,
+                jnp.float32(max(B_tv, 1)),
+                chosen_cand_feat_bf16=chosen_cand_feat_bf16,
+            )
+            total_loss = total_loss + rl_cfg.q_rk4_weight * l_q_opp_ce
+    err_raw = pred_hero - ret_raw_tv
+    ret_var_tv = jnp.var(ret_raw_tv)
+    tv_ev = jnp.where(
+        ret_var_tv > 1.0e-6,
+        1.0 - jnp.mean(err_raw * err_raw) / jnp.maximum(ret_var_tv, 1.0e-6),
+        0.0,
+    )
+    tv_bias = jnp.mean(err_raw)
     aux = {
         "tv_q_mse": l_q_mse,
         "tv_q_rk4_ce": l_q_ce,
         "tv_v_rk4_ce": l_v_rk4,
+        "tv_critic_ev": tv_ev,
+        "tv_critic_bias": tv_bias,
     }
     return total_loss, aux
 

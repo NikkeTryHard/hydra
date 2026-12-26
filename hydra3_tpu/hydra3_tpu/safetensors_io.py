@@ -38,6 +38,8 @@ from .config import (
     PMA_SEEDS,
     PRIV_WIRE_WIDTH,
     PUBLIC_WIRE_WIDTH,
+    READOUT_GLOB_SLOTS,
+    READOUT_MODE_PER_TILE,
     SCALAR_FLAG_COUNT,
     SEQ_LEN,
     WIRE_VERSION_V72,
@@ -87,6 +89,13 @@ V73_WIRE_KEYS: tuple[str, ...] = (
 )
 _OPTIONAL_V73_WIRE_KEYS: frozenset[str] = frozenset(V73_WIRE_KEYS)
 
+READOUT_PER_TILE_KEYS: tuple[str, ...] = (
+    "readout.w_tile",
+    "readout.b_tile",
+    "readout.w_glob",
+    "readout.b_glob",
+)
+
 BOARDMIX_BASE_KEYS: tuple[str, ...] = (
     "stem.bm_in",
     "stem.bm_dw0",
@@ -128,7 +137,7 @@ _OPTIONAL_DRAW_CV37_KEYS: frozenset[str] = frozenset(DRAW_CV37_KEYS)
 
 def actor_q_pub_rank4_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
     """Return ordered {safetensors_key: shape} for Actor ABC-1b Q_pub_rank4 aux head."""
-    if cfg.is_priv_qcritic:
+    if cfg.is_priv_qcritic or cfg.uses_per_tile_readout:
         return {}
     W = cfg.width
     return {
@@ -200,12 +209,12 @@ def v73_wire_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
     if cfg.wire_version < WIRE_VERSION_V73:
         return {}
     W = cfg.width
-    return {
-        "stem.w_ext": (W, cfg.tok_ext_cols),
-        "scorer.w_hero_seat": (W, W),
-        "scorer.chi_geom_emb": (3, W),
-        "scorer.w_cand_feat": (W, cfg.cand_feat_cols),
-    }
+    specs: dict[str, tuple[int, ...]] = {"stem.w_ext": (W, cfg.tok_ext_cols)}
+    if not cfg.uses_per_tile_readout:
+        specs["scorer.w_hero_seat"] = (W, W)
+        specs["scorer.chi_geom_emb"] = (3, W)
+        specs["scorer.w_cand_feat"] = (W, cfg.cand_feat_cols)
+    return specs
 
 
 def reading_head_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
@@ -240,13 +249,14 @@ def expected_param_specs(
         specs[f"layers.{l}.w_o"] = (W, W)
         specs[f"layers.{l}.w_gate_up"] = (2 * F, W)
         specs[f"layers.{l}.w_down"] = (W, F)
-    specs["scorer.w_tile_prim"] = (W, W)
-    specs["scorer.w_tile_edit"] = (W, W)
-    specs["scorer.w_seat"] = (W, W)
-    specs["scorer.w_glob"] = (W, W)
-    if cfg.wire_version >= WIRE_VERSION_V73:
-        specs["scorer.w_hero_seat"] = (W, W)
-    specs["scorer.w_mid"] = (W, W)
+    if not cfg.uses_per_tile_readout:
+        specs["scorer.w_tile_prim"] = (W, W)
+        specs["scorer.w_tile_edit"] = (W, W)
+        specs["scorer.w_seat"] = (W, W)
+        specs["scorer.w_glob"] = (W, W)
+        if cfg.wire_version >= WIRE_VERSION_V73:
+            specs["scorer.w_hero_seat"] = (W, W)
+        specs["scorer.w_mid"] = (W, W)
     specs["critic.w_in"] = (W, 4 * W)
     specs["critic.w_sb1"] = (W, W)
     specs["critic.w_sb2"] = (W, W)
@@ -296,30 +306,37 @@ def expected_param_specs(
 
     specs["final_norm.gamma"] = (W,)
 
-    # EditScorer Region-B params
-    specs["scorer.kind_emb"] = (ACTION_KIND_COUNT, W)
-    specs["scorer.scal_emb"] = (SCALAR_FLAG_COUNT, W)
-    specs["scorer.null_prim"] = (W,)
-    specs["scorer.null_seat"] = (W,)
-    specs["scorer.edit_cnt_emb"] = (4, W)
-    specs["scorer.edit_red_emb"] = (W,)
-    if cfg.wire_version >= WIRE_VERSION_V73:
-        specs["scorer.chi_geom_emb"] = (3, W)
-        specs["scorer.w_cand_feat"] = (W, cfg.cand_feat_cols)
-        if cfg.enable_cand_direct and (not cfg.is_priv_qcritic):
-            specs[CAND_DIRECT_KEY] = (ACTION_KIND_COUNT, cfg.cand_feat_cols)
-    specs["scorer.b"] = (W,)
-    specs["scorer.b_mid"] = (W,)
-    specs["scorer.w_out"] = (W,)
-    specs["scorer.b_out"] = (1,)
-    if cfg.is_priv_qcritic and cfg.enable_dist_q_rank4:
-        specs["scorer.w_q_rank4"] = (4, W)
-        specs["scorer.b_q_rank4"] = (4,)
-        if cfg.enable_qboost_4seat:
-            specs["scorer.w_q_rank4_opp"] = (12, W)
-            specs["scorer.b_q_rank4_opp"] = (12,)
-    if (not cfg.is_priv_qcritic) and cfg.enable_actor_q_pub_rank4:
-        specs.update(actor_q_pub_rank4_param_specs(cfg))
+    if cfg.uses_per_tile_readout:
+        # Mikiri Shared Per-Tile Action Readout (Region-B FP32 AdamW, 4 tensors, zero scorer.*)
+        specs["readout.w_tile"] = (int(cfg.readout_tile_slots), W)
+        specs["readout.b_tile"] = (int(cfg.readout_tile_slots),)
+        specs["readout.w_glob"] = (READOUT_GLOB_SLOTS, W)
+        specs["readout.b_glob"] = (READOUT_GLOB_SLOTS,)
+    else:
+        # EditScorer Region-B params
+        specs["scorer.kind_emb"] = (ACTION_KIND_COUNT, W)
+        specs["scorer.scal_emb"] = (SCALAR_FLAG_COUNT, W)
+        specs["scorer.null_prim"] = (W,)
+        specs["scorer.null_seat"] = (W,)
+        specs["scorer.edit_cnt_emb"] = (4, W)
+        specs["scorer.edit_red_emb"] = (W,)
+        if cfg.wire_version >= WIRE_VERSION_V73:
+            specs["scorer.chi_geom_emb"] = (3, W)
+            specs["scorer.w_cand_feat"] = (W, cfg.cand_feat_cols)
+            if cfg.enable_cand_direct and (not cfg.is_priv_qcritic):
+                specs[CAND_DIRECT_KEY] = (ACTION_KIND_COUNT, cfg.cand_feat_cols)
+        specs["scorer.b"] = (W,)
+        specs["scorer.b_mid"] = (W,)
+        specs["scorer.w_out"] = (W,)
+        specs["scorer.b_out"] = (1,)
+        if cfg.is_priv_qcritic and cfg.enable_dist_q_rank4:
+            specs["scorer.w_q_rank4"] = (4, W)
+            specs["scorer.b_q_rank4"] = (4,)
+            if cfg.enable_qboost_4seat:
+                specs["scorer.w_q_rank4_opp"] = (12, W)
+                specs["scorer.b_q_rank4_opp"] = (12,)
+        if (not cfg.is_priv_qcritic) and cfg.enable_actor_q_pub_rank4:
+            specs.update(actor_q_pub_rank4_param_specs(cfg))
 
     # ValueHead Region-B params
     specs["critic.pma_seeds"] = (PMA_SEEDS, W)
@@ -359,19 +376,23 @@ def muon_slice_map(cfg: V72ModelConfig) -> dict[str, int]:
         slices[f"layers.{l}.w_o"] = 1
         slices[f"layers.{l}.w_gate_up"] = 2
         slices[f"layers.{l}.w_down"] = 1
+    if not cfg.uses_per_tile_readout:
+        for k in (
+            "scorer.w_tile_prim",
+            "scorer.w_tile_edit",
+            "scorer.w_seat",
+            "scorer.w_glob",
+            "scorer.w_mid",
+        ):
+            slices[k] = 1
+        if cfg.wire_version >= WIRE_VERSION_V73:
+            slices["scorer.w_hero_seat"] = 1
     for k in (
-        "scorer.w_tile_prim",
-        "scorer.w_tile_edit",
-        "scorer.w_seat",
-        "scorer.w_glob",
-        "scorer.w_mid",
         "critic.w_in",
         "critic.w_sb1",
         "critic.w_sb2",
     ):
         slices[k] = 1
-    if cfg.wire_version >= WIRE_VERSION_V73:
-        slices["scorer.w_hero_seat"] = 1
     return slices
 
 
@@ -431,6 +452,8 @@ def init_model_params(
                     ".b1_bias",
                     ".b_b2_wait",
                     ".b_b2_danger",
+                    ".b_tile",
+                    ".b_glob",
                 )
             )
             or key.startswith(("attnres.q.", "rec.loop_emb."))
@@ -486,7 +509,7 @@ def init_model_params(
         elif key == "scorer.w_tile_edit":
             std = 0.25 / math.sqrt(W)
             arr = rng.normal(0.0, std, size=shape).astype(np.float32)
-        elif key == "scorer.w_out":
+        elif key in ("scorer.w_out", "readout.w_tile", "readout.w_glob"):
             # Near-uniform PPO small output-head init (std = 0.02, matching CUDA v72_model_params.cu).
             arr = rng.normal(0.0, 0.02, size=shape).astype(np.float32)
         elif len(shape) == 2:
@@ -1026,6 +1049,9 @@ def save_safetensors_numpy(
         meta_out["wire_version"] = str(int(cfg.wire_version))
         meta_out["max_events"] = str(int(cfg.max_events))
         meta_out["enable_s3_equiv"] = "true" if cfg.enable_s3_equiv else "false"
+        if cfg.uses_per_tile_readout:
+            meta_out["readout_mode"] = str(cfg.readout_mode)
+            meta_out["readout_tile_slots"] = str(int(cfg.readout_tile_slots))
         if cfg.rec_core_len > 0 or cfg.rec_loops > 1 or cfg.rec_core_start != 0:
             meta_out["rec_core_start"] = str(int(cfg.rec_core_start))
             meta_out["rec_core_len"] = str(int(cfg.rec_core_len))
@@ -1040,6 +1066,9 @@ def save_safetensors_numpy(
         has_v73 = any(k in c_dict for k in _OPTIONAL_V73_WIRE_KEYS)
         meta_out.setdefault("wire_version", str(WIRE_VERSION_V73 if has_v73 else WIRE_VERSION_V72))
         meta_out.setdefault("max_events", str(MAX_EVENTS_V73 if has_v73 else MAX_EVENTS_V72))
+        if "readout.w_tile" in c_dict:
+            meta_out.setdefault("readout_mode", READOUT_MODE_PER_TILE)
+            meta_out.setdefault("readout_tile_slots", str(int(c_dict["readout.w_tile"].shape[0])))
     if privq_factorization_a is not None:
         meta_out["privq_factorization_a"] = "true" if privq_factorization_a else "false"
     _atomic_save_safetensors(path, c_dict, metadata=meta_out)

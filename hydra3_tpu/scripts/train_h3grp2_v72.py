@@ -463,11 +463,22 @@ def _load_actor_rollout_state(
                 )
             p = jax.device_put(load_safetensors_params(ckpt, actor_cfg, strict=True), sharding)
             inf = pack_eval_infer_params(p, actor_cfg, None)
+            if actor_cfg.uses_per_tile_readout and (
+                inf.readout_w_tile is None or inf.readout_w_glob is None
+            ):
+                raise RuntimeError(
+                    f"readout_mode=per_tile EvalInferParams missing readout weights for {ckpt!r}."
+                )
             if is_v73 and (
                 inf.stem_w_ext is None
-                or inf.scorer_w_hero_seat is None
-                or inf.scorer_chi_geom_emb is None
-                or inf.scorer_w_cand_feat is None
+                or (
+                    (not actor_cfg.uses_per_tile_readout)
+                    and (
+                        inf.scorer_w_hero_seat is None
+                        or inf.scorer_chi_geom_emb is None
+                        or inf.scorer_w_cand_feat is None
+                    )
+                )
             ):
                 raise RuntimeError(
                     f"wire_version={wv} EvalInferParams missing Hydra 7.3 weights for {ckpt!r}."

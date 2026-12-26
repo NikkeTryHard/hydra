@@ -671,7 +671,8 @@ bool is_v73_new_layer_region_b_param(const std::string& name) noexcept {
 }
 
 bool is_optional_zero_init_load_key(const std::string& name) noexcept {
-    return name == "scorer.w_q_rank4_opp" || name == "scorer.b_q_rank4_opp" ||
+    return name == "scorer.w_q_rank4" || name == "scorer.b_q_rank4" ||
+        name == "scorer.w_q_rank4_opp" || name == "scorer.b_q_rank4_opp" ||
         name == "scorer.w_q_pub_rank4" || name == "scorer.b_q_pub_rank4" || name == "stem.w_ext" ||
         name == "scorer.w_hero_seat" || name == "scorer.chi_geom_emb" ||
         name == "scorer.w_cand_feat" || name == "scorer.w_cand_direct" || name == "cand_target.w" ||
@@ -2283,6 +2284,8 @@ void V72OptState::allocate(const V72ModelParams& params) {
     accum_mode_scratch(true);
     if (muon_scratch_floats > 0U) {
         ck(cudaMalloc(&muon_scratch_f32, muon_scratch_floats * sizeof(float)), "v72 muon scratch");
+        ck(cudaMemset(muon_scratch_f32, 0, muon_scratch_floats * sizeof(float)),
+           "v72 zero muon scratch");
     }
 }
 

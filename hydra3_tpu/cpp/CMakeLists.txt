@@ -68,6 +68,58 @@ target_include_directories(test_belief_search_host PRIVATE "${CMAKE_CURRENT_SOUR
 target_link_libraries(test_belief_search_host PRIVATE mahcu_rules pthread)
 target_compile_options(test_belief_search_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
 
+set(HYDRA3_TPU_ENABLE_BC_RUST "AUTO" CACHE STRING
+    "Link Rust BC streamer libhydra3_bc.a into _mahcu_tpu_ext (AUTO|ON|OFF)")
+set_property(CACHE HYDRA3_TPU_ENABLE_BC_RUST PROPERTY STRINGS AUTO ON OFF)
+string(TOUPPER "${HYDRA3_TPU_ENABLE_BC_RUST}" _hydra3_tpu_bc_mode)
+set(HYDRA3_TPU_BC_STATICLIB "${REPO_ROOT}/native/bc/target/release/libhydra3_bc.a")
+set(HYDRA3_TPU_HAS_BC_RUST FALSE)
+if(_hydra3_tpu_bc_mode STREQUAL "AUTO")
+    if(EXISTS "${HYDRA3_TPU_BC_STATICLIB}")
+        set(HYDRA3_TPU_HAS_BC_RUST TRUE)
+    endif()
+elseif(HYDRA3_TPU_ENABLE_BC_RUST)
+    if(NOT EXISTS "${HYDRA3_TPU_BC_STATICLIB}")
+        message(FATAL_ERROR
+            "HYDRA3_TPU_ENABLE_BC_RUST=${HYDRA3_TPU_ENABLE_BC_RUST} but "
+            "${HYDRA3_TPU_BC_STATICLIB} was not found. "
+            "Build it first with: cargo build --release --manifest-path native/bc/Cargo.toml"
+        )
+    endif()
+    set(HYDRA3_TPU_HAS_BC_RUST TRUE)
+endif()
+
+if(HYDRA3_TPU_HAS_BC_RUST)
+    add_library(hydra3_tpu_bc_rust STATIC IMPORTED)
+    set_target_properties(hydra3_tpu_bc_rust PROPERTIES
+        IMPORTED_LOCATION "${HYDRA3_TPU_BC_STATICLIB}"
+    )
+    add_library(hydra3_tpu_bc_bridge STATIC
+        "${REPO_ROOT}/hydra3_cpp/src/v72_bc_state_bridge.cpp"
+    )
+    target_include_directories(hydra3_tpu_bc_bridge PUBLIC
+        "${REPO_ROOT}/hydra3_cpp/include"
+        "${REPO_ROOT}/hydra3_cpp/src"
+    )
+    target_link_libraries(hydra3_tpu_bc_bridge PUBLIC
+        mahcu_rules
+        hydra3_tpu_bc_rust
+        pthread
+        m
+        ${CMAKE_DL_LIBS}
+    )
+    target_compile_definitions(hydra3_tpu_bc_bridge PUBLIC HYDRA3_HAS_BC_RUST=1)
+    target_compile_options(hydra3_tpu_bc_bridge PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
+
+    add_executable(test_mahcu_tpu_bc_host test_mahcu_tpu_bc_host.cpp)
+    target_include_directories(test_mahcu_tpu_bc_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(test_mahcu_tpu_bc_host PRIVATE hydra3_tpu_bc_bridge mahcu_rules pthread)
+    target_compile_options(test_mahcu_tpu_bc_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
+    message(STATUS "HYDRA3_TPU_ENABLE_BC_RUST=ON: linking ${HYDRA3_TPU_BC_STATICLIB} + building test_mahcu_tpu_bc_host")
+else()
+    message(STATUS "HYDRA3_TPU_ENABLE_BC_RUST=OFF (${HYDRA3_TPU_BC_STATICLIB} not enabled/found)")
+endif()
+
 option(HYDRA3_TPU_BUILD_PYTHON "Build nanobind Python extension _mahcu_tpu_ext" ON)
 if(HYDRA3_TPU_BUILD_PYTHON)
     find_package(Python 3.10 COMPONENTS Interpreter Development.Module QUIET)
@@ -85,6 +137,9 @@ if(HYDRA3_TPU_BUILD_PYTHON)
             nanobind_add_module(_mahcu_tpu_ext NB_STATIC mahcu_tpu_nb.cpp)
             target_include_directories(_mahcu_tpu_ext PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
             target_link_libraries(_mahcu_tpu_ext PRIVATE mahcu_rules pthread)
+            if(HYDRA3_TPU_HAS_BC_RUST)
+                target_link_libraries(_mahcu_tpu_ext PRIVATE hydra3_tpu_bc_bridge)
+            endif()
             target_compile_options(_mahcu_tpu_ext PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
             message(STATUS "Building _mahcu_tpu_ext with nanobind from ${NB_DIR}")
         else()

@@ -72,7 +72,11 @@ def is_simbav2_row_unit(key: str) -> bool:
 
 
 def param_allows_wd(key: str) -> bool:
-    """Return False for RMSNorm gammas, biases, AttnRes queries, recurrent params, scalar gates, and CUDA-exempt embeddings."""
+    """Return False for RMSNorm gammas, biases (including readout.b_*), AttnRes queries, recurrent params, scalar gates, and CUDA-exempt embeddings.
+
+    Note: `readout.w_tile` and `readout.w_glob` return True (normal Region-B AdamW WD), while
+    `readout.b_tile` and `readout.b_glob` match `leaf.startswith("b_")` and return False (0 WD).
+    """
     if key.startswith(("attnres.q.", "rec.")):
         return False
     if key in (
@@ -103,8 +107,11 @@ def param_allows_wd(key: str) -> bool:
 
 
 def region_a_slice_counts(cfg: V72ModelConfig, *, opt_mode: str = "muon") -> dict[str, int]:
-    """Return per-Region-A-key slice counts matching exact Pion(2,3)/Pion(3,2) or MuonV72 slicing."""
-    slices = muon_slice_map(cfg)
+    """Return per-Region-A-key slice counts matching exact Pion(2,3)/Pion(3,2) or MuonV72 slicing.
+
+    `readout.*` per-tile readout tensors are strictly excluded from Region A (always Region-B FP32 AdamW).
+    """
+    slices = {k: v for k, v in muon_slice_map(cfg).items() if not k.startswith("readout.")}
     if str(opt_mode).strip().lower() != "pion":
         return slices
     H = cfg.heads

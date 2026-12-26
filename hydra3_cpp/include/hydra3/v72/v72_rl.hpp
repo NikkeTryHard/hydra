@@ -218,6 +218,7 @@ struct RlSeatGaeV72Views {
     const float* chance_cv4_tb = nullptr;  // optional [T, B, 4] VR-2 actor-only zero-mean chance CV
     float* adv_raw_out_tb = nullptr;  // optional [T, B] un-CV'd actor advantage
     float* opp_cv_unit_out_tb = nullptr;  // optional [T, B] unit opp CV trace for lagged cstar_opp
+    const std::uint8_t* legal_count_tb = nullptr;  // optional [T, B] lc<=1 forced turns skip GAE
 };
 
 // Doubly-Robust 1-Alternative Sparse Counterfactual Contrast Correction (Frontier Theorem F2).
@@ -303,6 +304,17 @@ void launch_v72_rl_cautious_adamw_anchor(
 );
 
 void launch_v72_compute_v_exp(int batch, const RlExpectedValViews& v, cudaStream_t stream);
+
+// Pure V_head state value: v_exp_out[i] = dot(v_rk4_act[i, 0..3], u4(utility_mode, lane_lambda)).
+void launch_v72_compute_v_state_from_rk4(
+    int batch,
+    const float* v_rk4_act_b4,
+    const float* lane_lambda_opt,
+    V72UtilityMode utility_mode,
+    float default_lambda,
+    float* v_exp_out,
+    cudaStream_t stream
+);
 
 void launch_v72_compute_boot_v_exp4(const RlBootVExpArgs& a, cudaStream_t stream);
 
@@ -585,6 +597,7 @@ struct RlTvCaptureArgs {
     std::uint64_t rng_step = 0ULL;
     std::uint32_t rng_stream_id = 0U;
     const std::uint8_t* hero_mask_b = nullptr;  // optional [B] skip non-hero turns in league mode
+    bool uniform_train = false;  // true => constant p_cap = c_tv on train lanes (no w_t skew)
 };
 
 struct RlTvCommitArgs {
@@ -661,6 +674,136 @@ struct RlTvGatherArgs {
 void launch_v72_tv_capture_step(const RlTvCaptureArgs& a, cudaStream_t stream);
 void launch_v72_tv_commit_completed(const RlTvCommitArgs& a, cudaStream_t stream);
 void launch_v72_tv_gather_minibatch(const RlTvGatherArgs& a, cudaStream_t stream);
+
+// Batched 4-kernel race-free GPU uint4 TV Capture + Commit worklist API (STACK: 0):
+//   Pass A  (v72_tv_plan_batched_kernel): 1 thread/lane scans t=0..T-1, emits commit & save jobs.
+//   Pass B1 (v72_tv_exec_commit_uint4_kernel): warps copy pend/rb -> ring/calib via uint4 + free.
+//   Pass B2 (v72_tv_exec_save_uint4_kernel): zero-atomic pop-only uint4 rb -> pend copy + link.
+//   Pass B3 (v72_tv_finalize_save_top_kernel): 1-thread free_stack top decrement.
+struct RlTvCommitJob {
+    std::uint32_t src_idx = 0U;  // src_is_rb==0: flat pend slot; src_is_rb==1: rb row t*B + g
+    std::uint32_t dst_pos = 0U;  // monotonic ring write cursor (wrapped idx = dst_pos % dst_cap)
+    std::uint32_t cand_src_idx = 0U;  // src_is_rb==1: t*cap_cands + offsets[t,g] + chosen[t,g]
+    std::uint32_t rk4_packed = 0U;  // 4x uint8 actor-relative final ranks packed little-endian
+    float hero_u = 0.0F;  // exact terminal payoff for actor seat
+    float lambda_val = 8.5F;  // exact per-decision uma_lambda
+    std::uint8_t src_is_rb = 0U;  // 0 = pre-existing pend pool, 1 = direct rb->ring shortcut
+    std::uint8_t dst_is_calib = 0U;  // 0 = train ring, 1 = held-out calib ring
+    std::uint8_t skip_ring_write = 0U;  // 1 if dst ring unavailable (still frees pend slot)
+    std::uint8_t pad0 = 0U;
+    std::uint32_t pad1 = 0U;
+};
+
+static_assert(sizeof(RlTvCommitJob) == 32U, "RlTvCommitJob must be 32 bytes");
+
+struct RlTvSaveJob {
+    std::uint32_t rb_idx = 0U;  // rollout row t*B + g
+    std::uint32_t cand_src_idx = 0U;  // t*cap_cands + offsets[t,g] + chosen[t,g]
+    std::uint32_t pool_rank = 0U;  // unique pop index into train (or calib) free_stack
+    std::uint32_t lane_g = 0U;  // game lane index g in [0..B-1]
+    std::uint8_t actor_seat = 0U;  // acting seat in 0..3
+    std::uint8_t is_calib = 0U;  // 1 if held-out lane, else 0
+    std::uint16_t pad0 = 0U;
+    std::uint32_t pad1 = 0U;
+};
+
+static_assert(sizeof(RlTvSaveJob) == 24U, "RlTvSaveJob must be 24 bytes");
+
+struct RlTvBatchedConfig {
+    int games = 0;  // B parallel games
+    int horizon = 0;  // T rollout steps
+    std::uint32_t cap_cands = 0U;  // per-step compact candidate stride in rollout buffer
+    int pend_cap = 0;  // total flat pending pool capacity (train_pend_cap + calib_pend_cap)
+    int calib_pend_cap = 0;  // >0 when calib_free_stack is split from train free_stack
+    int ring_cap = 0;  // train_ring capacity
+    int calib_cap = 0;  // calib_ring capacity
+    int max_events = kV72MaxEvents;  // 72 (v6) or 96 (v7)
+    int max_commit_jobs = 0;  // capacity of commit_jobs worklist (>= pend_cap + B * T)
+    int max_save_jobs = 0;  // capacity of save_jobs worklist (>= B * T)
+    float c_tv = 0.0012F;  // train lane Bernoulli base capture rate
+    float p_calib = 0.0075F;  // constant held-out ((g&7)==0) Bernoulli capture rate
+    float default_lambda = 8.5F;  // fallback lambda written to pend_lambda when lane_lambda==null
+    float uma_lambda = 8.5F;  // payoff lambda when has_multi_lambda == false
+    V72UtilityMode utility_mode = V72UtilityMode::TenhouUma;
+    std::uint64_t rng_seed = 0ULL;
+    std::uint64_t rng_step_base = 0ULL;  // step t uses rng_step = rng_step_base + t
+    std::uint32_t rng_stream_id = 0U;
+    bool uniform_train = false;  // true => constant p_cap = c_tv on train lanes
+    bool has_multi_lambda = false;  // true => use per-decision lambda in payoff calculation
+};
+
+struct RlTvBatchedViews {
+    // Rollout buffer inputs ([T, B, ...] and [T, cap_cands, ...])
+    const std::uint16_t* tok_priv_tb = nullptr;  // [T * B, 39 * 144]
+    const std::uint16_t* tok_ext_tb = nullptr;  // optional [T * B, 39 * 16] (wire v7)
+    const std::uint32_t* events_tb = nullptr;  // optional [T * B, max_events]
+    const std::int32_t* event_lens_tb = nullptr;  // optional [T * B]
+    const std::int8_t* desc_compact_tc = nullptr;  // [T * cap_cands, 16]
+    const std::uint16_t* cand_feat_tc = nullptr;  // optional [T * cap_cands, 16] (wire v7)
+    const std::uint32_t* offsets_tb = nullptr;  // [T * B]
+    const std::uint8_t* lc_tb = nullptr;  // [T * B]
+    const std::uint8_t* chosen_idx_tb = nullptr;  // [T * B]
+    const std::uint8_t* cat_win_tb = nullptr;  // optional [T * B]
+    const mahcu::LaneRolloutMeta* meta_pre_tb = nullptr;  // [T * B]
+    const std::uint8_t* valid_step_tb = nullptr;  // optional [T * B] (0 skips step/lane)
+    const std::uint8_t* hero_mask_tb = nullptr;  // optional [T * B] (0 skips capture in league)
+    const std::uint8_t* term_done_tb = nullptr;  // [T * B] 1 iff hanchan completed on step t
+    const std::uint8_t* term_rank4_abs_tb = nullptr;  // [T * B, 4] abs-seat final ranks 0..3
+    const float* lane_lambda_b = nullptr;  // optional [B] R-01 per-lane uma_lambda
+
+    // Lock-free flat global pending pool + split free stacks
+    std::uint16_t* pend_tok_priv = nullptr;  // [pend_cap, 39 * 144]
+    std::uint16_t* pend_tok_ext = nullptr;  // optional [pend_cap, 39 * 16]
+    std::uint32_t* pend_events = nullptr;  // optional [pend_cap, max_events]
+    std::int32_t* pend_event_lens = nullptr;  // optional [pend_cap]
+    std::int8_t* pend_desc16 = nullptr;  // [pend_cap, 16]
+    std::uint16_t* pend_cand_feat16 = nullptr;  // optional [pend_cap, 16]
+    std::uint8_t* pend_seat = nullptr;  // [pend_cap]
+    float* pend_lambda = nullptr;  // optional [pend_cap]
+    int* pend_head = nullptr;  // [B]
+    int* pend_next = nullptr;  // [pend_cap]
+    int* free_stack = nullptr;  // [train_pend_cap or pend_cap]
+    int* d_free_top = nullptr;  // [1]
+    int* calib_free_stack = nullptr;  // optional [calib_pend_cap]
+    int* d_calib_free_top = nullptr;  // optional [1]
+    std::uint32_t* d_pend_overflow = nullptr;  // optional [1]
+
+    // Physically split train ((g&7)!=0) and held-out calib ((g&7)==0) rings
+    std::uint16_t* ring_tok_priv = nullptr;  // [ring_cap, 39 * 144]
+    std::uint16_t* ring_tok_ext = nullptr;  // optional [ring_cap, 39 * 16]
+    std::uint32_t* ring_events = nullptr;  // optional [ring_cap, max_events]
+    std::int32_t* ring_event_lens = nullptr;  // optional [ring_cap]
+    std::int8_t* ring_desc16 = nullptr;  // [ring_cap, 16]
+    std::uint16_t* ring_cand_feat16 = nullptr;  // optional [ring_cap, 16]
+    std::uint8_t* ring_rank4_rel = nullptr;  // [ring_cap, 4]
+    float* ring_hero_u = nullptr;  // [ring_cap]
+    float* ring_lambda = nullptr;  // optional [ring_cap]
+    std::uint32_t* ring_write_cursor = nullptr;  // [1]
+    std::uint16_t* calib_tok_priv = nullptr;  // [calib_cap, 39 * 144]
+    std::uint16_t* calib_tok_ext = nullptr;  // optional [calib_cap, 39 * 16]
+    std::uint32_t* calib_events = nullptr;  // optional [calib_cap, max_events]
+    std::int32_t* calib_event_lens = nullptr;  // optional [calib_cap]
+    std::int8_t* calib_desc16 = nullptr;  // [calib_cap, 16]
+    std::uint16_t* calib_cand_feat16 = nullptr;  // optional [calib_cap, 16]
+    std::uint8_t* calib_rank4_rel = nullptr;  // [calib_cap, 4]
+    float* calib_hero_u = nullptr;  // [calib_cap]
+    float* calib_lambda = nullptr;  // optional [calib_cap]
+    std::uint32_t* calib_write_cursor = nullptr;  // [1]
+    std::uint32_t* gen_verified_cnt = nullptr;  // optional [1]
+
+    // Pre-allocated GPU staging & worklists (zero local arrays -> STACK: 0)
+    std::uint32_t* stage_t_seat = nullptr;  // [T * B] coalesced [k, g] packed (t << 2) | seat
+    RlTvCommitJob* commit_jobs = nullptr;  // [max_commit_jobs]
+    RlTvSaveJob* save_jobs = nullptr;  // [max_save_jobs]
+    std::uint32_t* d_job_counts =
+        nullptr;  // [4] {num_commit, num_save, num_train_save, num_calib_save} (zeroed by launcher)
+};
+
+void launch_v72_tv_capture_and_commit_batched(
+    const RlTvBatchedConfig& cfg,
+    const RlTvBatchedViews& v,
+    cudaStream_t stream
+);
 
 struct RlLeagueMergeArgs {
     const mahcu::LaneRolloutMeta* meta_pre = nullptr;
@@ -933,8 +1076,29 @@ std::vector<std::uint8_t> v72_build_league_seat_table(
     const std::vector<std::uint8_t>& slot_model,
     bool balanced_tables,
     float frac_1v3,
-    std::uint64_t seed
+    std::uint64_t seed,
+    float frac_self = -1.0F
 );
+
+// Returns the largest multiple of 256 in [0, games) such that every lane g < slice_start
+// has all 4 seats == 255 (__self__) and (games - slice_start) >= 256; returns 0 if none.
+int v72_league_active_slice_start(const std::vector<std::uint8_t>& h_osm, int games) noexcept;
+
+struct RlLeagueSlicePackArgs {
+    const std::int8_t* desc_compact_in = nullptr;  // [cap_cands, 16]
+    const std::uint16_t* cand_feat_in = nullptr;  // optional [cap_cands, 16] (wire v7)
+    const std::uint32_t* offsets_in = nullptr;  // [games]
+    const std::uint8_t* lc_in = nullptr;  // [games]
+    std::int8_t* opp_desc_out = nullptr;  // [opp_cap_cands, 16]
+    std::uint16_t* opp_cand_feat_out = nullptr;  // optional [opp_cap_cands, 16]
+    std::uint32_t* opp_offsets_out = nullptr;  // [slice_len]
+    std::uint32_t* d_tc_opp_out = nullptr;  // [1]
+    int slice_start = 0;
+    int slice_len = 0;
+    std::uint32_t opp_cap_cands = 0U;
+};
+
+void launch_v72_league_slice_pack_cands(const RlLeagueSlicePackArgs& a, cudaStream_t stream);
 
 // Canonical __metadata__ provenance payload embedded in every CUDA v7.2 safetensors checkpoint
 // (V72-DEF-5 / Audit #1 §6 P0).
@@ -1093,9 +1257,16 @@ struct V72RlConfig {
     int tv_critic_slots = 0;  // >0 enables G1-TV lock-free flat-pool Bernoulli capture
     int tv_critic_cap = 16384;  // ring capacity of verified terminal-stamped training decisions
     int tv_critic_passes = 1;  // extra zero-bootstrap terminal-verified critic passes per gen
+    int tv_min_fill = 0;  // 0 => legacy min(2048, cap/4); >0 => min train ring fill to activate TV
+    int tv_batch_size = 0;  // 0 => legacy min(games, 1024); >0 => explicit TV batch size
     float tv_critic_weight = 1.0F;  // loss weight multiplier for terminal-verified updates
     float tv_c_scale = 0.0012F;  // horizon-independent Bernoulli base capture rate on train lanes
     float tv_p_calib = 0.0075F;  // constant Bernoulli capture rate on held-out (g&7)==0 lanes
+    float critic_rollout_weight = 1.0F;  // <=0 => 100% terminal-only TV critic once tv_active
+    bool tv_every_mb = false;  // true => run TV on every critic (ep, mb); false => single-pass
+    bool tv_uniform_train = false;  // true => uniform p=tv_c_scale capture on train lanes
+    bool cand_target_stop_grad =
+        false;  // true => stop-grad before cand_target head (protects scorer)
 
     float bc_transfer_max = 1.0F;  // max fraction of kl_bc transferred to kl_ema (1.0 => full 0)
     int kl_bc_decay_gens = 0;  // linear BC->EMA release gens (0 => legacy 0.02/gen when calib)
@@ -1107,6 +1278,7 @@ struct V72RlConfig {
     float search_distill_tau = 0.15F;  // God-Equation temperature tau_s
 
     float league_1v3_frac = 0.25F;  // fraction of 1v3 tables when league_balanced_tables=true
+    float league_self_frac = -1.0F;  // >=0 => explicit 4x-self fraction (rest split 1v3 / 3v1)
     int bench_grad_snr = 0;  // VR-1E: >0 => frozen split-batch Gradient SNR bench for K waves
     int imag_deal_m = 0;  // VR-2B: >0 => M i.i.d. imaginary opening deals at kyoku boundaries
 

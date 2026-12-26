@@ -53,6 +53,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from hydra3_tpu.config import (
+    READOUT_MODE_EDIT,
+    READOUT_MODE_PER_TILE,
     KernelBackend,
     V72ModelConfig,
     V72RlConfig,
@@ -948,6 +950,57 @@ def load_and_verify_resume_bundle(resume_dir: str | Path) -> dict[str, Any]:
     }
 
 
+_KL_REF_BUNDLE_CANDIDATES: tuple[str, ...] = (
+    "actor.kl_ref.safetensors",
+    "actor_kl_ref.safetensors",
+    "kl_ref.safetensors",
+)
+
+
+def _find_resume_kl_ref(resume_dir: str | Path) -> Path | None:
+    """Locate a persisted KL-reference checkpoint inside `resume_dir` (bundle, prev, or root)."""
+    r_root = Path(resume_dir)
+    for sub in (r_root / "resume_bundle", r_root / "resume_bundle.prev", r_root):
+        for fname in _KL_REF_BUNDLE_CANDIDATES:
+            cand = sub / fname
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _resolve_new_stage_kl_ref_path(
+    *,
+    init_kl_ref_path: str,
+    explicit_kl_ref_ckpt: str,
+    kl_ref_frozen_bc: bool,
+    init_actor_path: str,
+) -> tuple[str, str]:
+    """Resolve `init_kl_ref_path` on a cross-dir `--new-stage` reset.
+
+    Returns ``(resolved_path, reason)``. When ``kl_ref_frozen_bc=True`` and
+    ``--kl-ref-ckpt`` is empty, only reuses a carried-over ``actor.kl_ref.safetensors``
+    whose metadata declares ``ema_kind == "kl_ref_frozen_bc"``; otherwise falls back
+    cleanly to ``init_actor_path`` so an old NashPG/R-NaD RL reference cannot leak into
+    a new Frozen-BC stage.
+    """
+    if not kl_ref_frozen_bc:
+        return "", "cleared_non_frozen"
+    explicit = str(explicit_kl_ref_ckpt).strip()
+    if explicit:
+        return explicit, "explicit_kl_ref_ckpt"
+    cand = str(init_kl_ref_path).strip()
+    if cand and Path(cand).is_file():
+        try:
+            meta = load_safetensors_metadata(cand)
+        except (OSError, ValueError, RuntimeError):
+            meta = {}
+        ema_kind = str(meta.get("ema_kind", "") or "").strip()
+        if ema_kind == "kl_ref_frozen_bc":
+            return cand, "reused_frozen_bc_kl_ref"
+        return str(init_actor_path).strip(), f"rejected_stale_ema_kind:{ema_kind or 'missing'}"
+    return str(init_actor_path).strip(), "fallback_init_actor"
+
+
 _PRESET_CHOICES: tuple[str, ...] = (
     "14m",
     "14m_rec",
@@ -968,8 +1021,8 @@ _PRESET_CHOICES: tuple[str, ...] = (
 )
 
 
-def _infer_ckpt_model_cfg(ckpt_path: str | Path) -> V72ModelConfig:
-    """Infer full `V72ModelConfig` (preset, wire, S3, directed_graph_bias, etc.) from safetensors."""
+def _infer_ckpt_model_cfg(ckpt_path: str | Path, *, preset: str = "auto") -> V72ModelConfig:
+    """Infer full `V72ModelConfig` (preset, wire, S3, directed_graph_bias, readout, etc.) from safetensors."""
     with st_safe_open(str(ckpt_path), framework="numpy") as fh:
         keys = list(fh.keys())
         shapes = {k: tuple(int(d) for d in fh.get_slice(k).get_shape()) for k in keys}
@@ -978,10 +1031,76 @@ def _infer_ckpt_model_cfg(ckpt_path: str | Path) -> V72ModelConfig:
     return infer_model_cfg_from_ckpt(
         keys,
         shapes,
-        preset="auto",
+        preset=preset,
         is_priv_qcritic=False,
         metadata=metadata,
     )
+
+
+def resolve_actor_readout_cfg(
+    args: argparse.Namespace,
+    *,
+    init_actor_path: str = "",
+) -> tuple[str, int]:
+    """Resolve effective Actor `(readout_mode, readout_tile_slots)` from CLI and `--init-actor`."""
+    explicit: frozenset[str] = frozenset(getattr(args, "_explicit_arch_flags", ()))
+    req_mode = str(getattr(args, "readout_mode", "auto") or "auto").strip().lower()
+    req_slots = int(getattr(args, "readout_tile_slots", 20))
+    if req_mode not in ("auto", READOUT_MODE_EDIT, READOUT_MODE_PER_TILE):
+        raise ValueError(
+            f"Unsupported --readout-mode={req_mode!r}; expected 'auto', "
+            f"{READOUT_MODE_EDIT!r}, or {READOUT_MODE_PER_TILE!r}"
+        )
+    if req_slots not in (16, 20):
+        raise ValueError(f"Unsupported --readout-tile-slots={req_slots!r}; expected 16 or 20")
+
+    ckpt_str = str(init_actor_path or "").strip()
+    ckpt_cfg: V72ModelConfig | None = None
+    if ckpt_str and Path(ckpt_str).is_file():
+        try:
+            ckpt_cfg = _infer_ckpt_model_cfg(ckpt_str, preset="auto")
+        except ValueError:
+            preset_fb = str(getattr(args, "preset", "") or "").strip()
+            if preset_fb:
+                ckpt_cfg = _infer_ckpt_model_cfg(ckpt_str, preset=preset_fb)
+            else:
+                raise
+
+    if req_mode == "auto":
+        if ckpt_cfg is not None and ckpt_cfg.uses_per_tile_readout:
+            ckpt_slots = int(ckpt_cfg.readout_tile_slots)
+            if "readout_tile_slots" in explicit and req_slots != ckpt_slots:
+                raise ValueError(
+                    f"Explicit --readout-tile-slots={req_slots} conflicts with checkpoint "
+                    f"readout_tile_slots={ckpt_slots} in {ckpt_str}"
+                )
+            eff_mode, eff_slots = READOUT_MODE_PER_TILE, ckpt_slots
+        else:
+            eff_mode, eff_slots = READOUT_MODE_EDIT, req_slots
+    elif req_mode == READOUT_MODE_PER_TILE:
+        if ckpt_cfg is not None and ckpt_cfg.uses_per_tile_readout:
+            ckpt_slots = int(ckpt_cfg.readout_tile_slots)
+            if "readout_tile_slots" in explicit and req_slots != ckpt_slots:
+                raise ValueError(
+                    f"Explicit --readout-tile-slots={req_slots} conflicts with checkpoint "
+                    f"readout_tile_slots={ckpt_slots} in {ckpt_str}"
+                )
+            eff_mode, eff_slots = READOUT_MODE_PER_TILE, ckpt_slots
+        else:
+            eff_mode, eff_slots = READOUT_MODE_PER_TILE, req_slots
+    else:
+        eff_mode, eff_slots = READOUT_MODE_EDIT, req_slots
+
+    if eff_mode == READOUT_MODE_PER_TILE:
+        if float(getattr(args, "cand_target_weight", 0.0)) > 0.0:
+            raise ValueError(
+                "--cand-target-weight > 0 is incompatible with per_tile actor readout."
+            )
+        if float(getattr(args, "actor_qpub_rank4_weight", 0.0)) > 0.0:
+            raise ValueError(
+                "--actor-qpub-rank4-weight > 0 is incompatible with per_tile actor readout."
+            )
+    return eff_mode, eff_slots
 
 
 def _cli_flag_explicit(argv: Sequence[str], *flags: str) -> bool:
@@ -1077,6 +1196,34 @@ def _reconcile_resume_arch_flags(
             setattr(args, attr_name, saved_val)
             restored.append(f"{attr_name}={saved_val}")
 
+    has_rm, saved_rm_raw = _saved("readout_mode")
+    if has_rm:
+        saved_rm = str(saved_rm_raw).strip().lower()
+        if saved_rm in (READOUT_MODE_EDIT, READOUT_MODE_PER_TILE):
+            cur_rm = str(getattr(args, "readout_mode", "auto")).strip().lower()
+            if "readout_mode" in explicit and cur_rm != "auto" and cur_rm != saved_rm:
+                raise ValueError(
+                    f"[RESUME] Explicit --readout-mode={args.readout_mode!r} conflicts with "
+                    f"checkpoint readout_mode={saved_rm!r} in {resume_dir}"
+                )
+            if cur_rm != saved_rm:
+                args.readout_mode = saved_rm
+                restored.append(f"readout_mode={saved_rm}")
+
+    has_rts, saved_rts_raw = _saved("readout_tile_slots")
+    if has_rts:
+        saved_rts = int(saved_rts_raw)
+        if saved_rts in (16, 20):
+            cur_rts = int(getattr(args, "readout_tile_slots", 20))
+            if "readout_tile_slots" in explicit and cur_rts != saved_rts:
+                raise ValueError(
+                    f"[RESUME] Explicit --readout-tile-slots={cur_rts} conflicts with checkpoint "
+                    f"readout_tile_slots={saved_rts} in {resume_dir}"
+                )
+            if "readout_tile_slots" not in explicit and cur_rts != saved_rts:
+                args.readout_tile_slots = saved_rts
+                restored.append(f"readout_tile_slots={saved_rts}")
+
     if restored:
         print(f"[RESUME] Restored arch flags from checkpoint: {', '.join(restored)}", flush=True)
 
@@ -1123,6 +1270,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Enable 208-param FP32 direct cand_feat linear bypass in Actor EditScorer.",
+    )
+    p.add_argument(
+        "--readout-mode",
+        default="auto",
+        choices=("auto", READOUT_MODE_EDIT, READOUT_MODE_PER_TILE),
+        help=(
+            "Actor action readout head: 'auto' infers from --init-actor/resume checkpoint "
+            "(defaulting to 'edit_scorer' from scratch), or explicit 'edit_scorer'/'per_tile'."
+        ),
+    )
+    p.add_argument(
+        "--readout-tile-slots",
+        type=int,
+        default=20,
+        choices=(16, 20),
+        help="Per-tile readout slot count K_tile when readout_mode='per_tile' (16 or 20).",
     )
     p.add_argument(
         "--wire-version",
@@ -1319,10 +1482,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="> 0.0 => Ataraxos post-warmup power-law kl_ema decay floored at kl_ema_end (0.0 => legacy)",
     )
     p.add_argument(
+        "--kl-ema-g0",
+        type=float,
+        default=0.0,
+        help="> 0.0 => characteristic scale g_0 in gens for v8 power-law annealed KL schedule (0.0 => legacy)",
+    )
+    p.add_argument(
         "--kl-ema-forward",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Forward-KL EMAgnet (default True)",
+    )
+    p.add_argument(
+        "--kl-ref-frozen-bc",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Lock Reverse-KL anchor permanently to frozen BC checkpoint (zero extra forward pass vs --kl-ema-beta)",
+    )
+    p.add_argument(
+        "--kl-ref-ckpt",
+        type=str,
+        default="",
+        help="Optional explicit frozen BC anchor safetensors path (empty => default to --init-actor when --kl-ref-frozen-bc is set)",
     )
     p.add_argument("--kl-old-beta", type=float, default=0.0)
     p.add_argument(
@@ -1426,6 +1607,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=-1.0,
         help=">= 0.0 => cosine-anneal reading_target_weight -> reading_target_end over stage gens (-1.0 => constant)",
+    )
+    p.add_argument(
+        "--hlgauss-weight",
+        type=float,
+        default=0.15,
+        help="PrivQ/Pure-V HL-Gauss auxiliary loss weight (0.0 for pure 4-rank CE)",
     )
     p.add_argument(
         "--actor-rank4-weight",
@@ -1895,8 +2082,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--fork-ban-rii-dama",
         action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Ban Riichi on continuation plies of tenpai-preserving Dama CRN fork branches (default False; True biases Dama down by -902 pts/ky)",
+    )
+    p.add_argument(
+        "--use-q-boost",
+        action=argparse.BooleanOptionalAction,
         default=True,
-        help="Ban Riichi on continuation plies of tenpai-preserving Dama CRN fork branches (default True)",
+        help="Use Q_priv Q-boosting in Semi-MDP GAE (default True; --no-use-q-boost uses pure state-value V_head GAE)",
+    )
+    p.add_argument(
+        "--critic-rollout-weight",
+        type=float,
+        default=1.0,
+        help="Weight on rollout critic slab once TV ring is active (default 1.0; 0.0 skips self-bootstrapped rollout critic and trains 100%% on TV terminals)",
+    )
+    p.add_argument(
+        "--tv-every-mb",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Run TV terminal critic update on every critic (epoch, minibatch), not only the final minibatch (default False)",
+    )
+    p.add_argument(
+        "--tv-uniform-train",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Capture training TV ring uniformly at p=tv_c_train with zero stratification skew (default False)",
+    )
+    p.add_argument(
+        "--cand-target-stop-grad",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Stop-gradient CandidateTarget head before policy EditScorer trunk (default False)",
     )
     p.add_argument("--tv-critic-slots", type=int, default=4)
     p.add_argument("--tv-critic-cap", type=int, default=16384)
@@ -2198,6 +2415,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("directed_graph_bias", "--directed-graph-bias"),
         ("enable_boardmix", "--enable-boardmix"),
         ("cand_direct", "--cand-direct"),
+        ("readout_mode", "--readout-mode"),
+        ("readout_tile_slots", "--readout-tile-slots"),
     ):
         if _cli_flag_explicit(raw_argv, cli_flag):
             explicit_arch_flags.add(attr_name)
@@ -2222,6 +2441,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if bool(args.cand_direct) and int(args.wire_version) < 7:
         raise ValueError(
             "--cand-direct requires --wire-version 7 (cand_feat is a wire_version=7 feature)."
+        )
+    if bool(args.cand_direct) and str(args.readout_mode).strip().lower() == READOUT_MODE_PER_TILE:
+        raise ValueError("--cand-direct is incompatible with --readout-mode per_tile.")
+    if (
+        float(args.cand_target_weight) > 0.0
+        and str(args.readout_mode).strip().lower() == READOUT_MODE_PER_TILE
+    ):
+        raise ValueError("--cand-target-weight > 0 is incompatible with --readout-mode per_tile.")
+    if (
+        float(args.actor_qpub_rank4_weight) > 0.0
+        and str(args.readout_mode).strip().lower() == READOUT_MODE_PER_TILE
+    ):
+        raise ValueError(
+            "--actor-qpub-rank4-weight > 0 is incompatible with --readout-mode per_tile."
         )
     args.privq_preset = str(args.privq_preset).strip()
     if args.privq_preset and args.privq_preset not in _PRESET_CHOICES:
@@ -2367,6 +2600,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError(f"--privq-tql-batch-size must be >= 1, got {args.privq_tql_batch_size}")
     if float(args.reading_target_weight) < 0.0:
         raise ValueError(f"--reading-target-weight must be >= 0, got {args.reading_target_weight}")
+    if (not np.isfinite(float(args.hlgauss_weight))) or float(args.hlgauss_weight) < 0.0:
+        raise ValueError(f"--hlgauss-weight must be finite and >= 0, got {args.hlgauss_weight}")
     if (not np.isfinite(float(args.actor_rank4_weight))) or (
         not np.isfinite(float(args.actor_hlgauss_weight))
     ):
@@ -2384,6 +2619,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError(f"--clip-min must be finite and >= 0, got {args.clip_min}")
     if (not np.isfinite(float(args.kl_ema_power))) or float(args.kl_ema_power) < 0.0:
         raise ValueError(f"--kl-ema-power must be finite and >= 0, got {args.kl_ema_power}")
+    if (not np.isfinite(float(args.kl_ema_g0))) or float(args.kl_ema_g0) < 0.0:
+        raise ValueError(f"--kl-ema-g0 must be finite and >= 0, got {args.kl_ema_g0}")
+    if bool(args.kl_ref_frozen_bc):
+        if bool(args.kl_ema_forward):
+            raise ValueError(
+                "--kl-ref-frozen-bc requires --no-kl-ema-forward (Reverse-KL only; "
+                "Forward-KL to BC was empirically falsified at -9.67 PL120 in F5)."
+            )
+        if int(args.ref_reset_every) > 0:
+            raise ValueError(
+                "--kl-ref-frozen-bc is mutually exclusive with --ref-reset-every > 0 "
+                f"(got --ref-reset-every={args.ref_reset_every})."
+            )
+        kl_ref_explicit = str(args.kl_ref_ckpt).strip()
+        init_actor_arg = str(args.init_actor).strip()
+        resume_dir_arg = str(args.resume_dir).strip()
+        if kl_ref_explicit:
+            if not Path(kl_ref_explicit).is_file():
+                raise ValueError(
+                    f"--kl-ref-frozen-bc: --kl-ref-ckpt does not exist: {kl_ref_explicit!r}"
+                )
+        else:
+            has_init_actor = bool(init_actor_arg and Path(init_actor_arg).is_file())
+            has_resumed_kl_ref = bool(
+                resume_dir_arg and _find_resume_kl_ref(resume_dir_arg) is not None
+            )
+            if not (has_init_actor or has_resumed_kl_ref):
+                raise ValueError(
+                    "--kl-ref-frozen-bc requires an existing --kl-ref-ckpt, --init-actor, or "
+                    "persisted actor.kl_ref.safetensors inside --resume-dir."
+                )
     if (not np.isfinite(float(args.core_muon_lr_mult))) or float(args.core_muon_lr_mult) < 0.0:
         raise ValueError(
             f"--core-muon-lr-mult must be finite and >= 0, got {args.core_muon_lr_mult}"
@@ -2757,15 +3023,46 @@ def _check_alerts(
     return alerts
 
 
-def _cfg_meta_flags(cfg: V72ModelConfig) -> dict[str, bool]:
-    """Extract canonical P1-1 safetensors architecture boolean flags from a `V72ModelConfig`."""
-    return {
+def _cfg_meta_flags(cfg: V72ModelConfig) -> dict[str, Any]:
+    """Extract canonical P1-1 safetensors architecture flags from a `V72ModelConfig`."""
+    flags: dict[str, Any] = {
         "enable_event_gru": bool(cfg.enable_event_gru),
         "enable_s3_equiv": bool(cfg.enable_s3_equiv),
         "directed_graph_bias": bool(cfg.directed_graph_bias),
         "enable_boardmix": bool(cfg.enable_boardmix),
         "enable_cand_direct": bool(cfg.enable_cand_direct),
     }
+    if cfg.uses_per_tile_readout:
+        flags["readout_mode"] = str(cfg.readout_mode)
+        flags["readout_tile_slots"] = int(cfg.readout_tile_slots)
+    return flags
+
+
+def _guard_init_privq_factorization_a(args: argparse.Namespace, *, init_privq_path: str) -> None:
+    """Reconcile `--privq-factorization-a` against `--init-privq` safetensors metadata."""
+    ckpt_path = str(init_privq_path or "").strip()
+    if not ckpt_path or not Path(ckpt_path).is_file():
+        return
+    try:
+        pq_meta = load_safetensors_metadata(ckpt_path)
+    except (OSError, ValueError, RuntimeError):
+        return
+    if "privq_factorization_a" not in pq_meta:
+        return
+    meta_fact_a = str(pq_meta["privq_factorization_a"]).strip().lower() in ("1", "true", "yes")
+    if meta_fact_a and (not bool(args.privq_factorization_a)):
+        args.privq_factorization_a = True
+        print(
+            f"[INIT-PRIVQ] Auto-enabled --privq-factorization-a=True from checkpoint "
+            f"metadata ({ckpt_path}, privq_factorization_a={pq_meta['privq_factorization_a']!r})",
+            flush=True,
+        )
+    elif (not meta_fact_a) and bool(args.privq_factorization_a):
+        raise ValueError(
+            f"[INIT-PRIVQ] --privq-factorization-a=True conflicts with checkpoint metadata "
+            f"privq_factorization_a={pq_meta['privq_factorization_a']!r} in {ckpt_path}; "
+            f"refusing to feed Factorization-A features into a Factorization-B checkpoint."
+        )
 
 
 def _validate_wave4_startup_args(args: argparse.Namespace) -> None:
@@ -2819,6 +3116,8 @@ def _build_ckpt_metadata(
     directed_graph_bias: bool = False,
     enable_boardmix: bool = False,
     enable_cand_direct: bool = False,
+    readout_mode: str | None = None,
+    readout_tile_slots: int | None = None,
     b2_pos_weight: float | None = None,
 ) -> dict[str, str]:
     wv_i = int(wire_version)
@@ -2845,6 +3144,10 @@ def _build_ckpt_metadata(
         "b1_norm_unseen": "true",
         "b1_norm_90": "exact_n_unseen",
     }
+    if readout_mode == READOUT_MODE_PER_TILE:
+        meta["readout_mode"] = str(readout_mode)
+        if readout_tile_slots is not None:
+            meta["readout_tile_slots"] = str(int(readout_tile_slots))
     if b2_pos_weight is not None:
         meta["b2_pos_weight"] = str(float(b2_pos_weight))
     if canary_hash:
@@ -2901,7 +3204,7 @@ def main() -> None:
     init_actor_ema_path = args.init_actor_ema
     init_privq_ema_path = args.init_privq_ema
     init_eval_ema_path = args.init_eval_ema
-    init_kl_ref_path = ""
+    init_kl_ref_path = str(args.kl_ref_ckpt).strip()
     init_privq_init_path = ""
     init_actor_init_path = ""
     init_actor_gpa_z_path = ""
@@ -2965,8 +3268,11 @@ def main() -> None:
             init_privq_ema_path = str(verified_paths["privq.ema.safetensors"])
         if "actor.eval_ema.safetensors" in verified_paths:
             init_eval_ema_path = str(verified_paths["actor.eval_ema.safetensors"])
-        if "actor.kl_ref.safetensors" in verified_paths:
-            init_kl_ref_path = str(verified_paths["actor.kl_ref.safetensors"])
+        for _kl_ref_fn in _KL_REF_BUNDLE_CANDIDATES:
+            if _kl_ref_fn in verified_paths:
+                if not init_kl_ref_path:
+                    init_kl_ref_path = str(verified_paths[_kl_ref_fn])
+                break
         if "privq_init.safetensors" in verified_paths:
             init_privq_init_path = str(verified_paths["privq_init.safetensors"])
         if "actor_init.safetensors" in verified_paths:
@@ -3021,7 +3327,19 @@ def main() -> None:
         init_actor_ema_path = ""
         init_privq_ema_path = ""
         init_eval_ema_path = ""
-        init_kl_ref_path = ""
+        prev_kl_ref = init_kl_ref_path
+        init_kl_ref_path, kl_ref_reason = _resolve_new_stage_kl_ref_path(
+            init_kl_ref_path=init_kl_ref_path,
+            explicit_kl_ref_ckpt=str(args.kl_ref_ckpt),
+            kl_ref_frozen_bc=bool(args.kl_ref_frozen_bc),
+            init_actor_path=str(args.init_actor),
+        )
+        if kl_ref_reason.startswith("rejected_stale_ema_kind:"):
+            print(
+                f"[STAGE] Ignored non-frozen KL-ref from --resume-dir ({prev_kl_ref}, "
+                f"{kl_ref_reason}); falling back to --init-actor={init_kl_ref_path!r}",
+                flush=True,
+            )
         init_privq_init_path = ""
         init_actor_init_path = ""
         init_actor_gpa_z_path = ""
@@ -3053,6 +3371,14 @@ def main() -> None:
             else max(1, int(args.gens) - int(stage_start_gen))
         )
 
+    if bool(args.kl_ref_frozen_bc):
+        if not init_kl_ref_path:
+            init_kl_ref_path = str(args.init_actor).strip()
+        if not init_kl_ref_path or not Path(init_kl_ref_path).is_file():
+            raise ValueError(
+                "--kl-ref-frozen-bc requires a valid --kl-ref-ckpt, --init-actor, or "
+                f"persisted actor.kl_ref.safetensors inside --resume-dir (got {init_kl_ref_path!r})."
+            )
     eff_actor_anchor_wd = 0.0 if from_scratch else float(args.actor_anchor_wd)
     if eff_actor_anchor_wd > 0.0:
         raise ValueError(
@@ -3076,6 +3402,8 @@ def main() -> None:
             repo_root=repo_root,
         )
     use_actor_gpa = bool(float(args.actor_gpa_mu_x) > 0.0 and float(args.actor_gpa_mu_y) > 0.0)
+    if args.init_privq and ((not args.resume_dir) or do_new_stage_reset):
+        _guard_init_privq_factorization_a(args, init_privq_path=init_privq_path)
     _validate_wave4_startup_args(args)
     if is_hybrid_opd and args.vgrp_ckpt and Path(args.vgrp_ckpt).name == "grp_v71.bin":
         raise ValueError(
@@ -3098,6 +3426,17 @@ def main() -> None:
     privq_preset = args.privq_preset or args.preset
     want_actor_qpub = float(args.actor_qpub_rank4_weight) > 0.0
     want_draw_cv37 = float(args.draw_cv37_weight) > 0.0
+    eff_readout_mode, eff_readout_tile_slots = resolve_actor_readout_cfg(
+        args, init_actor_path=init_actor_path
+    )
+    if eff_readout_mode == READOUT_MODE_PER_TILE and bool(args.cand_direct):
+        raise ValueError("--cand-direct is incompatible with per_tile actor readout.")
+    if eff_readout_mode == READOUT_MODE_PER_TILE and float(args.cand_target_weight) > 0.0:
+        raise ValueError("--cand-target-weight > 0 is incompatible with per_tile actor readout.")
+    if eff_readout_mode == READOUT_MODE_PER_TILE and want_actor_qpub:
+        raise ValueError(
+            "--actor-qpub-rank4-weight > 0 is incompatible with per_tile actor readout."
+        )
     actor_cfg = V72ModelConfig.from_preset(
         args.preset,
         is_priv_qcritic=False,
@@ -3105,8 +3444,10 @@ def main() -> None:
         enable_s3_equiv=bool(args.s3_equiv),
         directed_graph_bias=bool(args.directed_graph_bias),
         enable_boardmix=bool(args.enable_boardmix),
-        enable_cand_direct=bool(args.cand_direct),
+        enable_cand_direct=bool(args.cand_direct) and (eff_readout_mode != READOUT_MODE_PER_TILE),
         enable_actor_q_pub_rank4=want_actor_qpub,
+        readout_mode=eff_readout_mode,
+        readout_tile_slots=eff_readout_tile_slots,
     )
     privq_cfg = V72ModelConfig.from_preset(
         privq_preset,
@@ -3174,7 +3515,9 @@ def main() -> None:
         kl_ema_beta=args.kl_ema_beta,
         kl_ema_end=float(args.kl_ema_end),
         kl_ema_power=float(args.kl_ema_power),
+        kl_ema_g0=float(args.kl_ema_g0),
         kl_ema_forward=args.kl_ema_forward,
+        kl_ref_frozen_bc=bool(args.kl_ref_frozen_bc),
         kl_old_beta=args.kl_old_beta,
         kl_unif_beta=args.kl_unif_beta,
         kl_unif_end=args.kl_unif_end,
@@ -3193,6 +3536,7 @@ def main() -> None:
         privq_tql_batch_size=int(args.privq_tql_batch_size),
         reading_target_weight=float(args.reading_target_weight),
         reading_target_end=float(args.reading_target_end),
+        hlgauss_weight=float(args.hlgauss_weight),
         actor_rank4_weight=float(args.actor_rank4_weight),
         actor_hlgauss_weight=float(args.actor_hlgauss_weight),
         cand_target_weight=float(args.cand_target_weight),
@@ -3295,6 +3639,11 @@ def main() -> None:
         fork_ramp_gens=int(args.fork_ramp_gens),
         fork_min_critic_ev=float(args.fork_min_critic_ev),
         fork_ban_rii_dama=bool(args.fork_ban_rii_dama),
+        use_q_boost=bool(args.use_q_boost),
+        critic_rollout_weight=float(args.critic_rollout_weight),
+        tv_every_mb=bool(args.tv_every_mb),
+        tv_uniform_train=bool(args.tv_uniform_train),
+        cand_target_stop_grad=bool(args.cand_target_stop_grad),
         fork_pair_weight=args.fork_pair_weight,
         tv_critic_slots=args.tv_critic_slots,
         tv_critic_cap=args.tv_critic_cap,
@@ -3407,7 +3756,12 @@ def main() -> None:
     if rl_cfg.clip_power > 0.0 or abs(rl_cfg.clip_min - 0.015) > 1.0e-12:
         extra_flags.append(f"clip_pow={rl_cfg.clip_power:g}(min={rl_cfg.clip_min:g})")
     if rl_cfg.kl_ema_power > 0.0:
-        extra_flags.append(f"kl_ema_pow={rl_cfg.kl_ema_power:g}")
+        if rl_cfg.kl_ema_g0 > 0.0:
+            extra_flags.append(f"kl_ema_pow={rl_cfg.kl_ema_power:g}(g0={rl_cfg.kl_ema_g0:g})")
+        else:
+            extra_flags.append(f"kl_ema_pow={rl_cfg.kl_ema_power:g}")
+    if rl_cfg.kl_ref_frozen_bc:
+        extra_flags.append("kl_ref_frozen_bc=1")
     if float(args.core_muon_lr_mult) > 0.0:
         extra_flags.append(f"core_muon_lr_mult={float(args.core_muon_lr_mult):g}")
     if float(args.loop_kd_weight) > 0.0:
@@ -3454,6 +3808,10 @@ def main() -> None:
         extra_flags.append("boardmix=1")
     if actor_cfg.enable_cand_direct:
         extra_flags.append("cand_direct=1")
+    if actor_cfg.uses_per_tile_readout:
+        extra_flags.append(f"readout=per_tile(K={actor_cfg.readout_tile_slots})")
+    if abs(rl_cfg.hlgauss_weight - 0.15) > 1.0e-12:
+        extra_flags.append(f"hlg_w={rl_cfg.hlgauss_weight:g}")
     if rl_cfg.actor_rank4_weight >= 0.0:
         extra_flags.append(f"actor_rk4_w={rl_cfg.actor_rank4_weight:g}")
     if rl_cfg.actor_hlgauss_weight >= 0.0:
@@ -3970,16 +4328,21 @@ def main() -> None:
         tables_dir=args.tables_dir,
         core_muon_lr_mult=float(args.core_muon_lr_mult),
         loop_kd_weight=float(args.loop_kd_weight),
+        init_actor_kl_ref=(
+            ap_kl_ref if (rl_cfg.kl_ref_frozen_bc or rl_cfg.ref_reset_every > 0) else None
+        ),
     )
+    if rl_cfg.kl_ref_frozen_bc:
+        print(
+            f"[KL-BC-ANCHOR] Frozen Reverse-KL anchor locked to {init_kl_ref_path} "
+            f"(alpha_0={rl_cfg.kl_ema_beta:g}, alpha_min={max(0.0, rl_cfg.kl_ema_end):g}, "
+            f"power={rl_cfg.kl_ema_power:g}, g0={rl_cfg.kl_ema_g0:g})",
+            flush=True,
+        )
     if ap_eval_ema is not None:
         trainer.set_eval_actor(ap_eval_ema)
     elif rl_cfg.eval_ema_beta > 0.0:
         trainer.set_eval_actor(state.actor_ema)
-    if ap_kl_ref is not None and rl_cfg.ref_reset_every > 0:
-        trainer._actor_kl_ref = jax.tree.map(
-            lambda x: jax.device_put(jnp.array(x, copy=True), dev),
-            ap_kl_ref,
-        )
     if privq_init_params is not None or actor_init_params is not None:
         privq_init_d = (
             jax.device_put(privq_init_params, dev) if privq_init_params is not None else None
@@ -4073,7 +4436,10 @@ def main() -> None:
         a_eval_np = params_to_numpy_f32(eval_actor_p) if rl_cfg.eval_ema_beta > 0.0 else None
         a_kl_ref_np = (
             params_to_numpy_f32(trainer._actor_kl_ref)
-            if (rl_cfg.ref_reset_every > 0 and trainer._actor_kl_ref is not None)
+            if (
+                (rl_cfg.ref_reset_every > 0 or rl_cfg.kl_ref_frozen_bc)
+                and trainer._actor_kl_ref is not None
+            )
             else None
         )
         a_opt_np = opt_state_to_numpy(state.actor_opt)
@@ -4280,10 +4646,10 @@ def main() -> None:
                         git_sha=git_sha,
                         preset=args.preset,
                         backend=backend,
-                        is_ema=True,
-                        ema_kind="kl_ref",
-                        gen=cur_gen,
-                        total_decisions=total_decs,
+                        is_ema=not bool(rl_cfg.kl_ref_frozen_bc),
+                        ema_kind="kl_ref_frozen_bc" if rl_cfg.kl_ref_frozen_bc else "kl_ref",
+                        gen=0 if rl_cfg.kl_ref_frozen_bc else cur_gen,
+                        total_decisions=0 if rl_cfg.kl_ref_frozen_bc else total_decs,
                         opt_mode=resolved_opt,
                         use_muon=use_muon,
                         privq_factorization_a=bool(args.privq_factorization_a),
@@ -4371,6 +4737,8 @@ def main() -> None:
             "directed_graph_bias": bool(args.directed_graph_bias),
             "enable_boardmix": bool(args.enable_boardmix),
             "cand_direct": bool(args.cand_direct),
+            "readout_mode": str(actor_cfg.readout_mode),
+            "readout_tile_slots": int(actor_cfg.readout_tile_slots),
             "stage_start_gen": int(stage_start_gen),
             "stage_target_gens": int(stage_target_gens),
             "best_s1_pl120": float(best_s1_pl120),
@@ -4398,6 +4766,8 @@ def main() -> None:
             "directed_graph_bias": bool(args.directed_graph_bias),
             "enable_boardmix": bool(args.enable_boardmix),
             "cand_direct": bool(args.cand_direct),
+            "readout_mode": str(actor_cfg.readout_mode),
+            "readout_tile_slots": int(actor_cfg.readout_tile_slots),
             "backend": backend,
             "opt_mode": resolved_opt,
             "use_muon": use_muon,
@@ -4645,12 +5015,12 @@ def main() -> None:
                 if "rltt_kl_k1_k2" in m
                 else ""
             )
-            ks_beta_val = float(m.get("kickstart_beta", 0.0))
+            ks_beta_val = float(m.get("kickstart_beta", m.get("ks_beta", 0.0)))
             ks_log = (
                 f" ks(b={ks_beta_val:.2f} "
-                f"kl={float(m.get('kickstart_kl', m.get('actor/kickstart_kl', 0.0))):.2f} "
-                f"ag={float(m.get('kickstart_agree', m.get('actor/kickstart_agree', m.get('kickstart_top1_agree', 0.0)))):.2f} "
-                f"gr={float(m.get('kickstart_grad_ratio', m.get('actor/kickstart_grad_ratio', 0.0))):.2f} "
+                f"kl={float(m.get('ks_kl_fwd', m.get('actor/ks_kl_fwd', m.get('kickstart_kl', 0.0)))):.2f} "
+                f"ag={float(m.get('ks_top1_agree', m.get('actor/ks_top1_agree', m.get('kickstart_agree', 0.0)))):.2f} "
+                f"gr={float(m.get('ks_grad_ratio', m.get('actor/ks_grad_ratio', m.get('kickstart_grad_ratio', 0.0)))):.2f} "
                 f"{float(m.get('kickstart_ms', m.get('kickstart_teacher_ms', 0.0))):.0f}ms)"
                 if ks_beta_val > 0.0
                 else ""

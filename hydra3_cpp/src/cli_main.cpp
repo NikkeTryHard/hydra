@@ -5,6 +5,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "cli_common.hpp"
 #include "hydra3/build_info.hpp"
@@ -14,6 +15,7 @@
 #include "hydra3/v72/v72_eval.hpp"
 #include "hydra3/v72/v72_ponder.hpp"
 #include "hydra3/v72/v72_rl.hpp"
+#include "v72_bc_state_bridge.hpp"
 
 int main(int argc, char** argv) {
     try {
@@ -53,6 +55,15 @@ int main(int argc, char** argv) {
         }
         if (cmd == "ppo-v72") {
             return hydra3::v72::cmd_ppo_v72(args);
+        }
+        if (cmd == "bc-v72") {
+            auto bc_args = args;
+            std::vector<char*> bc_argv;
+            bc_argv.reserve(bc_args.size());
+            for (std::string& s : bc_args) {
+                bc_argv.push_back(s.data());
+            }
+            return hydra3::v72::run_bc_v72_cli(static_cast<int>(bc_argv.size()), bc_argv.data());
         }
         if (cmd == "eval-v72") {
             return hydra3::v72::cmd_eval_v72(args);

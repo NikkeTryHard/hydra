@@ -6,6 +6,7 @@ mod mjai;
 mod replay;
 mod stream_v7;
 mod stream_v71;
+mod stream_v72;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,11 @@ pub use stream_v71::{
     H3BcV71ChunkDst, H3BcV71Stream, H3BcV71StreamOpts, h3_bc_v71_augment_mp_swap_test,
     h3_bc_v71_stream_cancel, h3_bc_v71_stream_close, h3_bc_v71_stream_next, h3_bc_v71_stream_open,
 };
+pub use stream_v72::{
+    H3BcReplayV72Result, H3BcV72ChunkDst, H3BcV72Stream, H3BcV72StreamOpts, h3_bc_replay_v72_bytes,
+    h3_bc_replay_v72_free, h3_bc_v72_stream_cancel, h3_bc_v72_stream_close, h3_bc_v72_stream_next,
+    h3_bc_v72_stream_open,
+};
 
 #[cfg(all(test, target_pointer_width = "64"))]
 mod abi_layout_tests {
@@ -38,6 +44,7 @@ mod abi_layout_tests {
 
     use super::*;
     use crate::mjai_serve::{H3MjaiOorasuMeta, H3MjaiPublicState};
+    use crate::replay_v72::H3BcV72RawDecision;
 
     /// Guards exact LP64 `#[repr(C)]` struct sizes, alignments, and field offsets against the
     /// matching C++ `static_assert`s in `hydra3_cpp/include/hydra3/hydra3_bc.h`.
@@ -216,5 +223,51 @@ mod abi_layout_tests {
         assert_eq!(offset_of!(H3BcV71ChunkDst, b3_delta_cap), 200);
         assert_eq!(offset_of!(H3BcV71ChunkDst, b3_outcome_u8), 208);
         assert_eq!(offset_of!(H3BcV71ChunkDst, b3_outcome_cap), 216);
+
+        assert_eq!(size_of::<H3BcV72RawDecision>(), 1168);
+        assert_eq!(align_of::<H3BcV72RawDecision>(), 4);
+        assert_eq!(offset_of!(H3BcV72RawDecision, r#pub), 0);
+        assert_eq!(offset_of!(H3BcV72RawDecision, all_hands_with_red), 940);
+        assert_eq!(offset_of!(H3BcV72RawDecision, pon_pos), 1088);
+        assert_eq!(offset_of!(H3BcV72RawDecision, pon_has_red), 1120);
+        assert_eq!(offset_of!(H3BcV72RawDecision, term_ranks4), 1136);
+        assert_eq!(offset_of!(H3BcV72RawDecision, chosen_action_id), 1140);
+        assert_eq!(offset_of!(H3BcV72RawDecision, forced), 1141);
+        assert_eq!(offset_of!(H3BcV72RawDecision, critic_keep), 1142);
+        assert_eq!(offset_of!(H3BcV72RawDecision, pad0), 1143);
+        assert_eq!(offset_of!(H3BcV72RawDecision, kyoku_delta_pts), 1144);
+        assert_eq!(offset_of!(H3BcV72RawDecision, actor_weight), 1148);
+        assert_eq!(offset_of!(H3BcV72RawDecision, final_scores4), 1152);
+
+        assert_eq!(size_of::<H3BcV72StreamOpts>(), 88);
+        assert_eq!(align_of::<H3BcV72StreamOpts>(), 8);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, use_val), 0);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, chunk_decisions), 8);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, num_workers), 16);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, start_game), 24);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, start_decision), 32);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, has_shuffle_seed), 40);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, shuffle_seed), 48);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, reservoir_decisions), 56);
+        assert_eq!(
+            offset_of!(H3BcV72StreamOpts, player_weights_path_or_null),
+            64
+        );
+        assert_eq!(offset_of!(H3BcV72StreamOpts, actor_weight_min), 72);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, actor_weight_max), 76);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, critic_subsample_kyoku), 80);
+        assert_eq!(offset_of!(H3BcV72StreamOpts, augment_mode), 84);
+
+        assert_eq!(size_of::<H3BcV72ChunkDst>(), 16);
+        assert_eq!(align_of::<H3BcV72ChunkDst>(), 8);
+        assert_eq!(offset_of!(H3BcV72ChunkDst, decisions), 0);
+        assert_eq!(offset_of!(H3BcV72ChunkDst, decisions_cap), 8);
+
+        assert_eq!(size_of::<H3BcReplayV72Result>(), 40);
+        assert_eq!(align_of::<H3BcReplayV72Result>(), 8);
+        assert_eq!(offset_of!(H3BcReplayV72Result, decisions), 0);
+        assert_eq!(offset_of!(H3BcReplayV72Result, decisions_len), 8);
+        assert_eq!(offset_of!(H3BcReplayV72Result, scores), 16);
+        assert_eq!(offset_of!(H3BcReplayV72Result, ranks), 32);
     }
 }

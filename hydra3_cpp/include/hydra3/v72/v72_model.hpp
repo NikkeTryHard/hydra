@@ -724,6 +724,7 @@ struct V72LossTargets {
     float b2_pos_weight = 1.0F;  // positive-class BCE weight on sparse B2 targets
     float cand_target_weight = 0.0F;  // M4c CandTarget aux weight
     float read_target_weight = 0.0F;  // ReadingTarget aux weight
+    bool cand_target_stop_grad = false;  // true => stop-grad into EditScorer sc_mid_act
     // VR-1D: fix softmax Jacobian vanishing on scalar q_mse / q_pair_grad_in
     bool fix_qmse_jacobian = false;
     // R-01: optional per-lane lambda [B] override for --multi-lambda + --dist-q-rank4

@@ -66,6 +66,7 @@ add_executable(hydra3
     src/v71_bc_ddp.cpp
     src/cli_distill_v72.cpp
     src/cli_ppo_v72.cpp
+    src/cli_bc_v72.cpp
     src/cli_eval_v72.cpp
     src/cli_bnet_v72.cpp
     $<TARGET_OBJECTS:hydra3_v72_mjai_cli>
@@ -75,6 +76,7 @@ target_link_libraries(hydra3 PRIVATE
     hydra3_v71_rl_host
     hydra3_v71_rl_kernels
     hydra3_v71_kernels
+    hydra3_v72_bc
     hydra3_v72_ddp
     hydra3_v72_distill
     hydra3_nn
@@ -86,5 +88,18 @@ if(HYDRA3_HAS_BC_RUST_LIB)
 endif()
 
 include(cmake/Tests.cmake)
+
+hydra3_add_gpu_gtest(hydra3_gtest_v72_bc
+    SOURCES tests/gtest_v72_bc.cu
+    LIBS hydra3_v72_bc hydra3_v72_gtest_main
+    CXX_WARNINGS
+    LINK_BC_RUST
+    DISCOVER_PREFIX "v72_bc."
+    LABELS gpu unit v72
+    GPU_SLOTS 4
+    COST 20
+)
+target_include_directories(hydra3_gtest_v72_bc PRIVATE src)
+
 include(cmake/ZeroSpill.cmake)
 include(cmake/LintAndGates.cmake)

@@ -1,5 +1,5 @@
 #pragma once
-// Pure C++23 host V_GRP (H3GRP2), B1+B2 belief sampler, DealIn34, and 2-slot B=512 search pool.
+// Pure C++23 host V_GRP (H3GRP2), B1+B2 belief sampler, DealIn34, and multi-slot B=512 search pool.
 // Zero CUDA dependencies; reuses mahcu exact rules/SWAR/agari_order_certified and mahcu_tpu_pool.
 
 #include <algorithm>
@@ -10,12 +10,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "mahcu/agari_order_certified.hpp"
@@ -23,9 +25,60 @@
 #include "mahcu/unseen_pool.hpp"
 #include "mahcu_tpu_pool.hpp"
 
+#ifndef HYDRA3_TPU_RIICHI_SNAP_SLOT_DEFINED
+#define HYDRA3_TPU_RIICHI_SNAP_SLOT_DEFINED
+
+namespace hydra3::tpu {
+
+struct RiichiSnapSlot {
+    mahcu::State state{};  // privacy-scrubbed pre-Riichi state at t_R
+    std::uint8_t valid = 0U;  // 1 = active frozen post-Riichi snapshot, 0 = empty/invalidated
+    std::uint8_t d_tile37 = 0U;  // exact red-aware discarded tile37 in [0, 36]
+    std::uint8_t is_tsumogiri = 0U;  // 1 iff declared via kActionRiichiTsumogiri (124)
+    std::uint8_t pad = 0U;
+};
+
+static_assert(
+    std::is_trivially_copyable_v<RiichiSnapSlot>,
+    "RiichiSnapSlot must be trivially copyable"
+);
+static_assert(
+    sizeof(RiichiSnapSlot) == sizeof(mahcu::State) + 4U,
+    "RiichiSnapSlot must be 4-byte-aligned with zero tail padding"
+);
+
+inline void scrub_riichi_snap_state(mahcu::State& dst, int actor, int d_t37, bool is_tg) noexcept {
+    std::memset(dst.players.hand, 0, sizeof(dst.players.hand));
+    std::memset(dst.players.hand_with_red, 0, sizeof(dst.players.hand_with_red));
+    for (int p = 0; p < mahcu::kPlayers; ++p) {
+        for (int i = 0; i < mahcu::kMaxHandTiles; ++i) {
+            dst.players.hand_ids[p][i] = static_cast<mahcu::i8>(-1);
+        }
+    }
+    std::memset(dst.players.can_win, 0, sizeof(dst.players.can_win));
+    std::memset(dst.players.has_yaku, 0, sizeof(dst.players.has_yaku));
+    std::memset(dst.players.fan, 0, sizeof(dst.players.fan));
+    std::memset(dst.players.fu, 0, sizeof(dst.players.fu));
+    std::memset(dst.players.furiten_by_discard, 0, sizeof(dst.players.furiten_by_discard));
+    std::memset(dst.players.furiten_by_pass, 0, sizeof(dst.players.furiten_by_pass));
+    std::memset(dst.players.legal_action_mask, 0, sizeof(dst.players.legal_action_mask));
+    std::memset(dst.legal_action_mask, 0, sizeof(dst.legal_action_mask));
+    std::memset(dst.round.deck, 0, sizeof(dst.round.deck));
+    for (int i = 0; i < mahcu::kMaxDoraIndicators; ++i) {
+        dst.round.ura_dora_indicators[i] = static_cast<mahcu::i8>(-1);
+    }
+    dst.round.last_draw = is_tg ? static_cast<mahcu::i8>(d_t37) : static_cast<mahcu::i8>(-1);
+    dst.current_player = static_cast<mahcu::i8>(actor & 3);
+}
+
+}  // namespace hydra3::tpu
+#endif
+
 namespace hydra3::tpu_host {
 
 using namespace mahcu;
+using hydra3::tpu::RiichiSnapSlot;
+using hydra3::tpu::scrub_riichi_snap_state;
 
 inline constexpr float kDefaultPayoffPl120[4] =
     {0.75F, 5.0F / 12.0F, -1.0F / 12.0F, -13.0F / 12.0F};
@@ -107,6 +160,24 @@ public:
                 throw std::invalid_argument("H3Grp2Mlp: non-finite weight");
             }
             w_[i] = src[i];
+        }
+        for (int j = 0; j < 128; ++j) {
+            for (int i = 0; i < 25; ++i) {
+                w1_t_[static_cast<std::size_t>(i) * 128U + static_cast<std::size_t>(j)] =
+                    w_[kOffW1 + static_cast<std::size_t>(j) * 25U + static_cast<std::size_t>(i)];
+            }
+        }
+        for (int j = 0; j < 128; ++j) {
+            for (int i = 0; i < 128; ++i) {
+                w2_t_[static_cast<std::size_t>(i) * 128U + static_cast<std::size_t>(j)] =
+                    w_[kOffW2 + static_cast<std::size_t>(j) * 128U + static_cast<std::size_t>(i)];
+            }
+        }
+        for (int j = 0; j < 24; ++j) {
+            for (int i = 0; i < 128; ++i) {
+                w3_t_[static_cast<std::size_t>(i) * 24U + static_cast<std::size_t>(j)] =
+                    w_[kOffW3 + static_cast<std::size_t>(j) * 128U + static_cast<std::size_t>(i)];
+            }
         }
         loaded_ = true;
     }
@@ -245,28 +316,14 @@ public:
                 p24[pi] *= inv;
             }
         } else {
-            float x[25], h1[128], h2[128], lg[24];
+            alignas(64) float x[25];
+            alignas(64) float h1[128];
+            alignas(64) float h2[128];
+            alignas(64) float lg[24];
             encode_features(sc_pts, iw, gk, honba, kyo, r, x);
-            auto lin = [](const float* in,
-                          const float* w,
-                          const float* b,
-                          float* o,
-                          int ni,
-                          int no,
-                          bool a) {
-                for (int j = 0; j < no; ++j) {
-                    float s = b[j];
-                    const float* row =
-                        w + static_cast<std::size_t>(j) * static_cast<std::size_t>(ni);
-                    for (int i = 0; i < ni; ++i) {
-                        s += row[i] * in[i];
-                    }
-                    o[j] = a ? (s / (1.0F + std::exp(-s))) : s;
-                }
-            };
-            lin(x, w_.data() + kOffW1, w_.data() + kOffB1, h1, 25, 128, true);
-            lin(h1, w_.data() + kOffW2, w_.data() + kOffB2, h2, 128, 128, true);
-            lin(h2, w_.data() + kOffW3, w_.data() + kOffB3, lg, 128, 24, false);
+            lin_transposed<25, 128, true>(x, w1_t_.data(), w_.data() + kOffB1, h1);
+            lin_transposed<128, 128, true>(h1, w2_t_.data(), w_.data() + kOffB2, h2);
+            lin_transposed<128, 24, false>(h2, w3_t_.data(), w_.data() + kOffB3, lg);
             const float mx = *std::max_element(lg, lg + 24);
             float sum = 0.0F;
             for (int o = 0; o < 24; ++o) {
@@ -352,6 +409,32 @@ public:
     }
 
 private:
+    template <int kNi, int kNo, bool kSilu>
+    static void lin_transposed(
+        const float* __restrict__ in,
+        const float* __restrict__ wt,
+        const float* __restrict__ b,
+        float* __restrict__ o
+    ) noexcept {
+        for (int j = 0; j < kNo; ++j) {
+            o[j] = b[j];
+        }
+        for (int i = 0; i < kNi; ++i) {
+            const float xi = in[i];
+            const float* __restrict__ wt_row =
+                wt + static_cast<std::size_t>(i) * static_cast<std::size_t>(kNo);
+            for (int j = 0; j < kNo; ++j) {
+                o[j] += wt_row[j] * xi;
+            }
+        }
+        if constexpr (kSilu) {
+            for (int j = 0; j < kNo; ++j) {
+                const float s = o[j];
+                o[j] = s / (1.0F + std::exp(-s));
+            }
+        }
+    }
+
     static GrpEvalResult terminal_result(const i32 sc[4], u32 iwp, const float pf[4]) noexcept {
         GrpEvalResult res{};
         res.ended = true;
@@ -365,6 +448,9 @@ private:
 
     bool loaded_ = false;
     std::array<float, kH3Grp2PayloadFloats> w_{};
+    alignas(64) std::array<float, 25U * 128U> w1_t_{};
+    alignas(64) std::array<float, 128U * 128U> w2_t_{};
+    alignas(64) std::array<float, 128U * 24U> w3_t_{};
 };
 
 namespace belief_detail {
@@ -2337,6 +2423,8 @@ struct FlatBootBuffer {
 
 struct SearchSlotBank {
     int capacity = 512, active_pub_bucket = 512, n_lanes = 0, n_active = 0, priv_dirty_lanes = 0;
+    int n_compacted = 0;
+    bool compact_mode = false;
     int wire_version = kWireVersionV72;
     int max_events = kMaxEventsV72;
     std::vector<State> states;
@@ -2344,13 +2432,14 @@ struct SearchSlotBank {
     std::vector<u32> deals;
     std::vector<int> work_gids;
     FlatPartBuffer flat_pub;
+    FlatPartBuffer* cur_pub_buf = nullptr;
     std::vector<std::unique_ptr<FlatPartBuffer>> bucket_pub_cache;
     std::vector<std::unique_ptr<FlatBootBuffer>> bucket_boot_cache;
     AlignedSlab<u16> tok_pub_u16, priv_extra_u16, tok_ext_u16, cand_feat_u16;
     AlignedSlab<u32> events_u32;
     AlignedSlab<i8> desc_bk;
     AlignedSlab<i32> event_lens, legal_counts, cand_action_id_bk, root_seat, actor_seat;
-    AlignedSlab<i32> max_ply, ply_done;
+    AlignedSlab<i32> max_ply, ply_done, scratch_act_ids, active_orig_idx;
     AlignedSlab<u8> active, latched, latched_term;
     AlignedSlab<float> leaf_util, leaf_rank4;
 
@@ -2359,6 +2448,8 @@ struct SearchSlotBank {
             throw std::out_of_range("SearchSlotBank::bind_pub_layout: bucket out of range");
         }
         active_pub_bucket = eff_bucket;
+        cur_pub_buf = &flat_pub;
+        compact_mode = false;
         flat_pub.layout = compute_flat_part_layout(eff_bucket, 0, wire_version);
         const auto& L = flat_pub.layout;
         const auto bu = static_cast<std::size_t>(eff_bucket);
@@ -2425,6 +2516,8 @@ struct SearchSlotBank {
         capacity = cap;
         n_lanes = 0;
         n_active = 0;
+        n_compacted = 0;
+        compact_mode = false;
         priv_dirty_lanes = 0;
         const auto cu = static_cast<std::size_t>(cap);
         states.resize(cu);
@@ -2441,6 +2534,8 @@ struct SearchSlotBank {
         actor_seat.allocate(cu);
         max_ply.allocate(cu);
         ply_done.allocate(cu);
+        scratch_act_ids.allocate(cu);
+        active_orig_idx.allocate(cu);
         active.allocate(cu);
         latched.allocate(cu);
         latched_term.allocate(cu);
@@ -2457,6 +2552,14 @@ struct SearchSlotBank {
         }
         auto buf = std::make_unique<FlatPartBuffer>();
         buf->init(bucket, 0, wire_version);
+        // flat_u32 is zero-initialized by AlignedSlab::allocate; seed legal_counts[0..bucket) = 1
+        // so all padded tail lanes [dirty_maj..bucket) already hold valid all-zero payloads with
+        // legal_counts == 1 on first pack and after every shrinking dirty_maj repack.
+        auto* lc_d = reinterpret_cast<i32*>(
+            buf->flat_u32.ptr + buf->layout.meta_i32.start + static_cast<std::size_t>(bucket)
+        );
+        std::fill_n(lc_d, static_cast<std::size_t>(bucket), 1);
+        buf->dirty_maj = 0;
         FlatPartBuffer& ref = *buf;
         bucket_pub_cache.push_back(std::move(buf));
         return ref;
@@ -2504,6 +2607,14 @@ struct Stage2WaveRaggedInput {
     const float* payoff = kDefaultPayoffPl120;
 };
 
+struct StepAndPackResult {
+    int n_active = 0;
+    int bucket = 0;
+    bool is_indexed = false;
+    FlatPartBuffer* flat_buf = nullptr;
+    const i32* act_ids = nullptr;  // valid for [0..n_active) when is_indexed == true
+};
+
 class BeliefSearchPool {
 public:
     BeliefSearchPool(
@@ -2511,13 +2622,17 @@ public:
         int batch_size = 512,
         int num_threads = 0,
         const RuleConfig& rules = RuleConfig::tenhou_houou(),
-        int wire_version = kWireVersionV72
+        int wire_version = kWireVersionV72,
+        int num_slots = 2
     )
         : rules_(rules),
           batch_size_(batch_size > 0 ? batch_size : 512),
           wire_version_(validate_wire_version(wire_version)),
           max_events_(max_events_for_wire(wire_version_)),
           pool_(num_threads > 0 ? num_threads : belief_detail::default_search_threads()) {
+        if (num_slots < 1 || num_slots > 8) {
+            throw std::invalid_argument("BeliefSearchPool: num_slots must be in [1, 8]");
+        }
         std::string err;
         if (!load_tables(tables_dir, table_set_, err)) {
             throw std::runtime_error("BeliefSearchPool: failed to load tables: " + err);
@@ -2525,11 +2640,15 @@ public:
         tables_ = table_set_.view;
         ecfg_.rules = rules_;
         ecfg_.fused_riichi = ecfg_.crn_round_wall_key = ecfg_.per_seat_draw_queues = true;
+        ecfg_latch_ = ecfg_;
+        ecfg_latch_.auto_round_end = false;
         meta_.privq_factorization_a = true;
         cert_rules_ =
             agari_cert_rules_from_rule_config(rules_, ecfg_.round_limit, kTargetScore * 100);
-        slots_[0].init(batch_size_, wire_version_);
-        slots_[1].init(batch_size_, wire_version_);
+        for (int s = 0; s < num_slots; ++s) {
+            slots_.emplace_back();
+            slots_.back().init(batch_size_, wire_version_);
+        }
     }
 
     void load_vgrp(const std::string& path) {
@@ -2544,7 +2663,12 @@ public:
         return vgrp_;
     }
 
-    int load_stage2_wave(int slot, const Stage2WaveInput& in, int active_bucket = 0) {
+    int load_stage2_wave(
+        int slot,
+        const Stage2WaveInput& in,
+        int active_bucket = 0,
+        bool auto_step_forced = false
+    ) {
         auto& bk = slot_bank(slot);
         if (!in.root_states || !in.worlds_g_k_4x37 || !in.cand_actions_g_m || in.G <= 0 ||
             in.m <= 0 || in.K <= 0 || in.G * in.m * in.K > batch_size_) {
@@ -2559,6 +2683,10 @@ public:
         bk.bind_pub_layout(eff_bucket);
         const float* pf = in.payoff ? in.payoff : kDefaultPayoffPl120;
         bk.n_lanes = total;
+        bk.n_compacted = total;
+        for (int i = 0; i < total; ++i) {
+            bk.active_orig_idx.ptr[i] = i;
+        }
         std::atomic<int> act_cnt{0};
         const int load_chunk = belief_detail::compute_chunk(
             eff_bucket,
@@ -2612,7 +2740,9 @@ public:
                     clear_lane_pub(bk, lane);
                     continue;
                 }
-                loc += step_and_check_latch(bk, lane, act, hero, pf) ? 1 : 0;
+                loc += step_and_check_latch(bk, lane, act, hero, pf, false, false, auto_step_forced)
+                    ? 1
+                    : 0;
             }
             if (loc != 0) {
                 act_cnt.fetch_add(loc, std::memory_order_relaxed);
@@ -2636,7 +2766,12 @@ public:
         return bk.n_active;
     }
 
-    int load_stage2_wave_ragged(int slot, const Stage2WaveRaggedInput& in, int active_bucket = 0) {
+    int load_stage2_wave_ragged(
+        int slot,
+        const Stage2WaveRaggedInput& in,
+        int active_bucket = 0,
+        bool auto_step_forced = false
+    ) {
         auto& bk = slot_bank(slot);
         if (!in.root_states || !in.worlds_g_k_4x37 || !in.pair_root_idx || !in.pair_cand_actions ||
             in.G <= 0 || in.K <= 0 || in.n_pairs <= 0 ||
@@ -2663,6 +2798,10 @@ public:
         bk.bind_pub_layout(eff_bucket);
         const float* pf = in.payoff ? in.payoff : kDefaultPayoffPl120;
         bk.n_lanes = total;
+        bk.n_compacted = total;
+        for (int i = 0; i < total; ++i) {
+            bk.active_orig_idx.ptr[i] = i;
+        }
         std::atomic<int> act_cnt{0};
         const int load_chunk = belief_detail::compute_chunk(
             eff_bucket,
@@ -2722,7 +2861,9 @@ public:
                     clear_lane_pub(bk, lane);
                     continue;
                 }
-                loc += step_and_check_latch(bk, lane, act, hero, pf) ? 1 : 0;
+                loc += step_and_check_latch(bk, lane, act, hero, pf, false, false, auto_step_forced)
+                    ? 1
+                    : 0;
             }
             if (loc != 0) {
                 act_cnt.fetch_add(loc, std::memory_order_relaxed);
@@ -2751,9 +2892,15 @@ public:
         const i32* actions,
         bool actions_are_cand_idx = true,
         const float payoff[4] = kDefaultPayoffPl120,
-        bool skip_hero_turn = false
+        bool skip_hero_turn = false,
+        bool auto_step_forced = false
     ) {
         auto& bk = slot_bank(slot);
+        if (bk.compact_mode) {
+            throw std::logic_error(
+                "BeliefSearchPool::step_wave: incompatible with compacted slot; reload wave first"
+            );
+        }
         if (!actions) {
             throw std::invalid_argument("BeliefSearchPool::step_wave: null actions");
         }
@@ -2795,9 +2942,7 @@ public:
             return bk.n_active;
         }
         std::atomic<int> act_cnt{0};
-        const int step_chunk =
-            belief_detail::compute_chunk(n_work, pool_.num_threads(), (n_work <= 2048) ? 8 : 16);
-        pool_.parallel_for_dynamic(n_work, step_chunk, [&](int lo, int hi) {
+        auto run_range = [&](int lo, int hi) {
             int loc = 0;
             for (int wi = lo; wi < hi; ++wi) {
                 const int lane = wg[wi];
@@ -2819,7 +2964,8 @@ public:
                     bk.root_seat.ptr[lane],
                     pf,
                     final_leaf_ply,
-                    skip_hero_turn
+                    skip_hero_turn,
+                    auto_step_forced
                 );
                 bk.ply_done.ptr[lane] = next_ply;
                 loc += still_active ? 1 : 0;
@@ -2827,7 +2973,13 @@ public:
             if (loc != 0) {
                 act_cnt.fetch_add(loc, std::memory_order_relaxed);
             }
-        });
+        };
+        if (n_work <= 1) {
+            run_range(0, n_work);
+        } else {
+            const int step_chunk = compute_step_chunk(n_work);
+            pool_.parallel_for_dynamic(n_work, step_chunk, run_range);
+        }
         bk.n_active = n_kept + act_cnt.load(std::memory_order_relaxed);
         return bk.n_active;
     }
@@ -2904,7 +3056,13 @@ public:
             throw std::out_of_range("pack_slot_flat_pub_u32: bucket out of range");
         }
         if (bucket == bk.active_pub_bucket) {
-            return bk.flat_pub;
+            return *(bk.cur_pub_buf != nullptr ? bk.cur_pub_buf : &bk.flat_pub);
+        }
+        if (bk.compact_mode) {
+            throw std::logic_error(
+                "BeliefSearchPool::pack_slot_flat_pub_u32: incompatible with compacted slot; "
+                "reload wave first"
+            );
         }
         FlatPartBuffer& dst = bk.get_bucket_pub_buf(bucket);
         const auto& L = dst.layout;
@@ -2981,15 +3139,19 @@ public:
                 }
             }
         };
-        if (bucket <= 64) {
-            copy_range(0, bucket);
-        } else {
-            const int max_chunk = (bucket <= 1024) ? 16 : 32;
-            const int raw_chunk =
-                belief_detail::compute_chunk(bucket, pool_.num_threads(), max_chunk);
-            const int chunk = std::max(16, (raw_chunk / 16) * 16);
-            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
+        const int work_hi = std::max(n_copy, dst.dirty_maj);
+        if (work_hi > 0) {
+            if (work_hi <= 128) {
+                copy_range(0, work_hi);
+            } else {
+                const int max_chunk = (work_hi <= 1024) ? 16 : 32;
+                const int raw_chunk =
+                    belief_detail::compute_chunk(work_hi, pool_.num_threads(), max_chunk);
+                const int chunk = std::max(16, (raw_chunk / 16) * 16);
+                pool_.parallel_for_dynamic(work_hi, chunk, copy_range);
+            }
         }
+        dst.dirty_maj = n_copy;
         return dst;
     }
 
@@ -3002,6 +3164,12 @@ public:
         int bucket
     ) {
         auto& bk = slot_bank(slot);
+        if (bk.compact_mode) {
+            throw std::logic_error(
+                "BeliefSearchPool::pack_slot_flat_pub_indexed_u32: incompatible with compacted "
+                "slot; reload wave first"
+            );
+        }
         if (bucket <= 0 || bucket > bk.capacity || n_sel < 0 || n_sel > bucket) {
             throw std::out_of_range("pack_slot_flat_pub_indexed_u32: invalid n_sel/bucket");
         }
@@ -3080,22 +3248,253 @@ public:
                 }
             }
         };
-        if (bucket <= 64) {
-            copy_range(0, bucket);
-        } else {
-            const int max_chunk = (bucket <= 1024) ? 16 : 32;
-            const int raw_chunk =
-                belief_detail::compute_chunk(bucket, pool_.num_threads(), max_chunk);
-            const int chunk = std::max(16, (raw_chunk / 16) * 16);
-            pool_.parallel_for_dynamic(bucket, chunk, copy_range);
+        const int work_hi = std::max(n_sel, dst.dirty_maj);
+        if (work_hi > 0) {
+            if (work_hi <= 128) {
+                copy_range(0, work_hi);
+            } else {
+                const int max_chunk = (work_hi <= 1024) ? 16 : 32;
+                const int raw_chunk =
+                    belief_detail::compute_chunk(work_hi, pool_.num_threads(), max_chunk);
+                const int chunk = std::max(16, (raw_chunk / 16) * 16);
+                pool_.parallel_for_dynamic(work_hi, chunk, copy_range);
+            }
         }
+        dst.dirty_maj = n_sel;
         return dst;
+    }
+
+    // Fused step + in-place pub encoding + bucket-drop compact-swap under a single GIL release.
+    // Fast path (same bucket): steps active compact lanes writing updated pub features directly
+    // into *bk.cur_pub_buf in 1 barrier with zero copy and act_ids == nullptr.
+    // Transition path (bucket drop): compacts surviving active slots from *bk.cur_pub_buf into a
+    // distinct cached FlatPartBuffer for b_s (dirty-hi tail zeroed), swaps bk.cur_pub_buf, and
+    // updates bk.active_orig_idx so subsequent plies remain zero-copy with act_ids == nullptr.
+    StepAndPackResult step_wave_and_pack_pub(
+        int slot,
+        const i32* actions,
+        int n_actions,
+        bool actions_are_cand_idx = true,
+        const int* buckets = nullptr,
+        int n_buckets = 0,
+        const float* payoff = kDefaultPayoffPl120,
+        bool auto_step_forced = false
+    ) {
+        auto& bk = slot_bank(slot);
+        if (!actions) {
+            throw std::invalid_argument("BeliefSearchPool::step_wave_and_pack_pub: null actions");
+        }
+        const int n_comp = bk.n_compacted;
+        if (n_actions < n_comp) {
+            throw std::invalid_argument(
+                "BeliefSearchPool::step_wave_and_pack_pub: actions length < n_compacted"
+            );
+        }
+        if (!buckets || n_buckets <= 0) {
+            throw std::invalid_argument("BeliefSearchPool::step_wave_and_pack_pub: empty buckets");
+        }
+        for (int i = 0; i < n_buckets; ++i) {
+            if (buckets[i] <= 0) {
+                throw std::invalid_argument(
+                    "BeliefSearchPool::step_wave_and_pack_pub: bucket must be > 0"
+                );
+            }
+        }
+        const float* pf = payoff ? payoff : kDefaultPayoffPl120;
+        FlatPartBuffer* cur_fb = (bk.cur_pub_buf != nullptr) ? bk.cur_pub_buf : &bk.flat_pub;
+        bk.cur_pub_buf = cur_fb;
+        const PubBufPtrs cur_pub = PubBufPtrs::from(*cur_fb);
+        const bool compact = bk.compact_mode;
+        const i32* orig_map = bk.active_orig_idx.ptr;
+        const u8* act_p = bk.active.ptr;
+        const i32* mp_p = bk.max_ply.ptr;
+        const i32* pd_p = bk.ply_done.ptr;
+        int* wg = bk.work_gids.data();
+        int n_work = 0;
+        int n_kept = 0;
+        for (int i = 0; i < n_comp; ++i) {
+            const int orig = compact ? orig_map[i] : i;
+            if (act_p[orig] == 0U) {
+                continue;
+            }
+            if (mp_p[orig] > 0 && pd_p[orig] >= mp_p[orig]) {
+                ++n_kept;
+            } else {
+                wg[n_work++] = i;
+            }
+        }
+        std::atomic<int> act_cnt{0};
+        if (n_work > 0) {
+            auto run_step = [&](int lo, int hi) {
+                int loc = 0;
+                for (int wi = lo; wi < hi; ++wi) {
+                    const int pub_slot = wg[wi];
+                    const int orig = compact ? orig_map[pub_slot] : pub_slot;
+                    int act = actions[pub_slot];
+                    if (actions_are_cand_idx) {
+                        const i32* aids =
+                            bk.cand_action_id_bk.ptr + static_cast<std::size_t>(orig) * 32U;
+                        const int lc = cur_pub.lc[static_cast<std::size_t>(pub_slot)];
+                        act = (act >= 0 && act < lc && act < 32 && aids[act] >= 0) ? aids[act]
+                                                                                   : aids[0];
+                    }
+                    const int next_ply = bk.ply_done.ptr[orig] + 1;
+                    const bool final_leaf_ply =
+                        (bk.max_ply.ptr[orig] > 0) && (next_ply >= bk.max_ply.ptr[orig]);
+                    const bool still_active = step_and_check_latch_into(
+                        bk,
+                        orig,
+                        cur_pub,
+                        pub_slot,
+                        act,
+                        bk.root_seat.ptr[orig],
+                        pf,
+                        final_leaf_ply,
+                        false,
+                        auto_step_forced
+                    );
+                    bk.ply_done.ptr[orig] = next_ply;
+                    loc += still_active ? 1 : 0;
+                }
+                if (loc != 0) {
+                    act_cnt.fetch_add(loc, std::memory_order_relaxed);
+                }
+            };
+            if (n_work <= 1) {
+                run_step(0, n_work);
+            } else {
+                const int step_chunk = compute_step_chunk(n_work);
+                pool_.parallel_for_dynamic(n_work, step_chunk, run_step);
+            }
+        }
+        const int n_act = n_kept + act_cnt.load(std::memory_order_relaxed);
+        bk.n_active = n_act;
+        if (n_act <= 0) {
+            return StepAndPackResult{0, 0, false, nullptr, nullptr};
+        }
+        int b_s = -1;
+        int max_b = 0;
+        for (int i = 0; i < n_buckets; ++i) {
+            const int bi = buckets[i];
+            if (bi > max_b) {
+                max_b = bi;
+            }
+            if (bi >= n_act && (b_s < 0 || bi < b_s)) {
+                b_s = bi;
+            }
+        }
+        if (b_s < 0) {
+            b_s = max_b;
+        }
+        if (b_s == bk.active_pub_bucket) {
+            return StepAndPackResult{n_act, b_s, false, cur_fb, nullptr};
+        }
+        if (b_s <= 0 || b_s > bk.capacity || n_act > b_s) {
+            throw std::out_of_range(
+                "BeliefSearchPool::step_wave_and_pack_pub: selected bucket out of range"
+            );
+        }
+        // Bucket transition: compact surviving active slots [0..n_comp) -> dst[0..w).
+        // Because w <= i at every iteration, updating active_orig_idx[w] = orig is in-place safe.
+        i32* src_slots = bk.scratch_act_ids.ptr;
+        i32* orig_dst = bk.active_orig_idx.ptr;
+        int w = 0;
+        for (int i = 0; i < n_comp; ++i) {
+            const int orig = compact ? orig_dst[i] : i;
+            if (act_p[orig] != 0U) {
+                src_slots[w] = i;
+                orig_dst[w] = orig;
+                ++w;
+            }
+        }
+        // Guaranteed &dst != cur_fb because dst.layout.b_maj == b_s != bk.active_pub_bucket.
+        FlatPartBuffer& dst = bk.get_bucket_pub_buf(b_s);
+        const PubBufPtrs dst_pub = PubBufPtrs::from(dst);
+        const auto evu = dst_pub.evu;
+        const bool is_v73 = dst_pub.is_v73;
+        auto copy_range = [&](int lo, int hi) {
+            const int copy_hi = std::min(hi, w);
+            for (int i = lo; i < copy_hi; ++i) {
+                const auto iu = static_cast<std::size_t>(i);
+                const auto su = static_cast<std::size_t>(src_slots[i]);
+                std::memcpy(
+                    dst_pub.tok + iu * 39U * 128U,
+                    cur_pub.tok + su * 39U * 128U,
+                    39U * 128U * sizeof(u16)
+                );
+                if (is_v73) {
+                    std::memcpy(
+                        dst_pub.ext + iu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                        cur_pub.ext + su * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                        static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                    );
+                    std::memcpy(
+                        dst_pub.cf + iu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                        cur_pub.cf + su * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                        static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                    );
+                }
+                std::memcpy(dst_pub.ev + iu * evu, cur_pub.ev + su * evu, evu * sizeof(u32));
+                std::memcpy(dst_pub.db + iu * 32U * 16U, cur_pub.db + su * 32U * 16U, 32U * 16U);
+                dst_pub.el[iu] = cur_pub.el[su];
+                dst_pub.lc[iu] = std::max(cur_pub.lc[su], 1);
+            }
+            const int pad_lo = std::max(lo, w);
+            if (pad_lo < hi) {
+                const auto plo = static_cast<std::size_t>(pad_lo);
+                const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
+                std::memset(dst_pub.tok + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                if (is_v73) {
+                    std::memset(
+                        dst_pub.ext + plo * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                    );
+                    std::memset(
+                        dst_pub.cf + plo * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                    );
+                }
+                std::memset(dst_pub.ev + plo * evu, 0, pcnt * evu * sizeof(u32));
+                std::memset(dst_pub.db + plo * 32U * 16U, 0, pcnt * 32U * 16U);
+                std::memset(dst_pub.el + plo, 0, pcnt * sizeof(i32));
+                for (int i = pad_lo; i < hi; ++i) {
+                    dst_pub.lc[static_cast<std::size_t>(i)] = 1;
+                }
+            }
+        };
+        const int work_hi = std::max(w, dst.dirty_maj);
+        if (work_hi > 0) {
+            if (work_hi <= 128) {
+                copy_range(0, work_hi);
+            } else {
+                const int max_chunk = (work_hi <= 1024) ? 16 : 32;
+                const int chunk = std::max(
+                    8,
+                    belief_detail::compute_chunk(work_hi, pool_.num_threads(), max_chunk)
+                );
+                pool_.parallel_for_dynamic(work_hi, chunk, copy_range);
+            }
+        }
+        dst.dirty_maj = w;
+        bk.cur_pub_buf = &dst;
+        bk.active_pub_bucket = b_s;
+        bk.n_compacted = w;
+        bk.compact_mode = true;
+        return StepAndPackResult{w, b_s, false, &dst, nullptr};
     }
 
     // Pack first `bucket` lanes of `slot` (including priv_extra_u16 + rel_hero) into a single 1D
     // uint32 buffer matching flat_boot_slices(bucket) in parallel across `pool_`.
     FlatBootBuffer& pack_slot_flat_boot_u32(int slot, int bucket) {
         auto& bk = slot_bank(slot);
+        if (bk.compact_mode) {
+            throw std::logic_error(
+                "BeliefSearchPool::pack_slot_flat_boot_u32: incompatible with compacted slot; "
+                "reload wave first"
+            );
+        }
         if (bucket <= 0 || bucket > bk.capacity) {
             throw std::out_of_range("pack_slot_flat_boot_u32: bucket out of range");
         }
@@ -3184,6 +3583,12 @@ public:
         int bucket
     ) {
         auto& bk = slot_bank(slot);
+        if (bk.compact_mode) {
+            throw std::logic_error(
+                "BeliefSearchPool::pack_slot_flat_boot_indexed_u32: incompatible with compacted "
+                "slot; reload wave first"
+            );
+        }
         if (bucket <= 0 || bucket > bk.capacity || n_sel < 0 || n_sel > bucket) {
             throw std::out_of_range("pack_slot_flat_boot_indexed_u32: invalid n_sel/bucket");
         }
@@ -3296,17 +3701,21 @@ public:
     }
 
     SearchSlotBank& slot_bank(int slot) {
-        if (slot != 0 && slot != 1) {
-            throw std::out_of_range("BeliefSearchPool: slot must be 0 or 1");
+        if (slot < 0 || slot >= static_cast<int>(slots_.size())) {
+            throw std::out_of_range("BeliefSearchPool: slot out of range");
         }
-        return slots_[slot];
+        return slots_[static_cast<std::size_t>(slot)];
     }
 
     [[nodiscard]] const SearchSlotBank& slot_bank(int slot) const {
-        if (slot != 0 && slot != 1) {
-            throw std::out_of_range("BeliefSearchPool: slot must be 0 or 1");
+        if (slot < 0 || slot >= static_cast<int>(slots_.size())) {
+            throw std::out_of_range("BeliefSearchPool: slot out of range");
         }
-        return slots_[slot];
+        return slots_[static_cast<std::size_t>(slot)];
+    }
+
+    [[nodiscard]] int num_slots() const noexcept {
+        return static_cast<int>(slots_.size());
     }
 
     [[nodiscard]] const Tables& tables() const noexcept {
@@ -3315,6 +3724,10 @@ public:
 
     [[nodiscard]] const RuleConfig& rules() const noexcept {
         return rules_;
+    }
+
+    [[nodiscard]] const V72EncodeMeta& meta() const noexcept {
+        return meta_;
     }
 
     [[nodiscard]] int batch_size() const noexcept {
@@ -3337,42 +3750,539 @@ public:
         return pool_;
     }
 
+    // Reproduces start_next_round_or_end_game's exact metadata updates (score, rewards,
+    // terminated, round, honba, dealer, seat_wind, current_player, step_count) on round end
+    // without shuffling the next wall or dealing 4 hands that kyoku-latch immediately discards.
+    static void finalize_kyoku_metadata_for_latch(State& s, const RuleConfig& rules) noexcept {
+        if (s.terminated || !s.round.terminated_round) {
+            return;
+        }
+        i32 final[kPlayers];
+        final_score(s.round, final);
+        const bool dealer_continues = will_dealer_continue(s);
+        const bool game_end = is_game_end(s, dealer_continues, rules);
+        if (game_end) {
+            for (int player = 0; player < kPlayers; ++player) {
+                const i32 old_score = s.round.score[player];
+                s.round.score[player] = final[player];
+                s.rewards[player] = static_cast<float>(
+                    static_cast<double>(s.rewards[player]) +
+                    static_cast<double>(final[player] - old_score)
+                );
+            }
+            s.terminated = 1;
+            return;
+        }
+        const int dealer = s.round.dealer;
+        const int next_dealer = dealer_continues ? dealer : next_seat(dealer);
+        bool any_won = false;
+        for (int player = 0; player < kPlayers; ++player) {
+            any_won = any_won || s.players.has_won[player] != 0;
+        }
+        s.current_player = static_cast<i8>(next_dealer);
+        s.round.dealer = static_cast<i8>(next_dealer);
+        for (int player = 0; player < kPlayers; ++player) {
+            s.round.seat_wind[player] =
+                static_cast<i8>((player - next_dealer + kPlayers) % kPlayers);
+        }
+        s.round.round = dealer_continues ? s.round.round : static_cast<i8>(s.round.round + 1);
+        s.round.honba = (!any_won || dealer_continues) ? (s.round.honba + 1) : 0;
+        s.round.terminated_round = false;
+    }
+
 private:
-    bool step_and_check_latch(
+    [[nodiscard]] int compute_step_chunk(int n_work) const noexcept {
+        if (n_work <= 128) {
+            return 1;
+        }
+        if (n_work <= 384) {
+            return 2;
+        }
+        if (n_work <= 1024) {
+            return 4;
+        }
+        return std::max(
+            4,
+            belief_detail::compute_chunk(n_work, pool_.num_threads(), (n_work <= 2048) ? 8 : 16)
+        );
+    }
+
+    // Executes one engine step. For East 1 - South 3 (round < round_limit), steps with
+    // auto_round_end=false and intercepts legal kActionKyuushu abortive draws so kyoku-end
+    // latch never pays for wasted next-wall shuffle or dealing. For South-4 / West
+    // (round >= round_limit), steps with auto_round_end=true so renchan & West sudden-death
+    // play out to exact hanchan termination (zero V_GRP approximation error on Oorasu/West).
+    // Returns true iff the lane should latch.
+    bool step_one_for_latch(State& s, int act, u64 seed, u32& deal) const noexcept {
+        if (s.round.round >= s.round.round_limit) {
+            step_with_seed(tables_, s, act, seed, deal, ecfg_);
+            return s.terminated || s.truncated;
+        }
+        if (act == kActionKyuushu && !s.terminated && !s.truncated &&
+            s.legal_action_mask[kActionKyuushu] != 0U) {
+            for (int player = 0; player < kPlayers; ++player) {
+                s.rewards[player] = 0.0F;
+            }
+            s.current_player = s.round.dealer;
+            s.round.honba += 1;
+            s.step_count += 1;
+            return true;
+        }
+        const int pr = s.round.round;
+        const int ph = s.round.honba;
+        const int plw = vr2_detail::compute_live_wall(s);
+        step_with_seed(tables_, s, act, seed, deal, ecfg_latch_);
+        if (s.round.terminated_round && !s.terminated) {
+            finalize_kyoku_metadata_for_latch(s, rules_);
+            return true;
+        }
+        return vr2_detail::detect_kyoku_boundary(
+            s.terminated,
+            pr,
+            ph,
+            plw,
+            s.round.round,
+            s.round.honba,
+            vr2_detail::compute_live_wall(s)
+        );
+    }
+
+    struct RiichiUraRbPre {
+        bool eligible = false;
+        bool is_tsumo = false;
+        int winner = -1;
+        int loser = -1;
+        int win_tile = -1;
+        int u_sampled = -1;
+        int pre_dealer = 0;
+        int pre_round = 0;
+        int pre_round_limit = 7;
+        int pre_honba = 0;
+        int pre_kyotaku = 0;
+        int pre_n_kan_doras = 0;
+        int pre_tot_kan = 0;
+        i32 total_fan_sampled = 0;
+        i32 fu = 0;
+        i32 pre_score[kPlayers] = {};
+    };
+
+    // Captures minimal pre-step scoring metadata for East 1 - South 3 single-winner non-yakuman
+    // non-pao Riichi wins with 1 ura-dora indicator so exact ura-dora Rao-Blackwellization can
+    // average V_GRP / tobi terminal payoff over the exact unseen deck pool without touching non-win
+    // plies.
+    [[nodiscard]] RiichiUraRbPre capture_riichi_ura_rb_pre(const State& s, int act) const noexcept {
+        RiichiUraRbPre pre{};
+        if (!rules_.enable_ura_dora || s.terminated || s.truncated ||
+            s.round.round >= s.round.round_limit || act < 0 || act >= kMaxActions ||
+            s.legal_action_mask[act] == 0U) {
+            return pre;
+        }
+        int w = -1;
+        bool is_tsumo = false;
+        if (act == kActionTsumo) {
+            w = static_cast<int>(s.current_player) & 3;
+            is_tsumo = true;
+        } else if (act == kActionRon) {
+            for (int p = 0; p < kPlayers; ++p) {
+                if (s.pending_winners[p]) {
+                    return pre;
+                }
+            }
+            w = static_cast<int>(s.current_player) & 3;
+        } else if (act == kActionPass) {
+            int n_pend = 0;
+            for (int p = 0; p < kPlayers; ++p) {
+                if (s.pending_winners[p]) {
+                    w = p;
+                    ++n_pend;
+                }
+            }
+            if (n_pend != 1) {
+                return pre;
+            }
+        } else {
+            return pre;
+        }
+        if (!s.players.riichi[w] ||
+            revealed_omote_dora_count(s.round.n_kan_doras, rules_.enable_kan_dora) != 1) {
+            return pre;
+        }
+        const int u_sampled = static_cast<int>(s.round.ura_dora_indicators[0]);
+        if (u_sampled < 0 || u_sampled >= kTileTypesWithRed ||
+            s.round.deck[kFirstDoraIndicatorIndex - 1] != s.round.ura_dora_indicators[0]) {
+            return pre;
+        }
+        for (int i = 1; i < kMaxDoraIndicators; ++i) {
+            if (s.round.ura_dora_indicators[i] >= 0) {
+                return pre;
+            }
+        }
+        const i32 fu = s.players.fu[w][kWinCurrentTile];
+        if (fu <= 0 || (is_tsumo && is_uninterrupted_first_turn(s, s.round.next_deck_ix)) ||
+            (rules_.enable_pao && pao_info(s, w, rules_).active)) {
+            return pre;
+        }
+        const int loser = is_tsumo ? -1 : static_cast<int>(s.round.last_player);
+        const int win_tile = is_tsumo ? -1 : static_cast<int>(s.round.target);
+        if (!is_tsumo &&
+            (loser < 0 || loser >= kPlayers || loser == w || win_tile < 0 ||
+             win_tile >= kTileTypesWithRed)) {
+            return pre;
+        }
+        const bool ippatsu = s.players.ippatsu[w] && s.players.riichi[w];
+        const bool double_riichi = s.players.double_riichi[w];
+        i32 total_fan = s.players.fan[w][kWinCurrentTile];
+        if (is_tsumo) {
+            const bool can_after_kan = s.round.can_after_kan;
+            const bool is_haitei = s.round.is_haitei && !can_after_kan;
+            total_fan += (can_after_kan ? 1 : 0) + (ippatsu ? 1 : 0) + (double_riichi ? 1 : 0) +
+                (is_haitei ? 1 : 0);
+        } else {
+            const bool robbing = s.round.kan_declared;
+            const bool houtei = s.round.is_haitei && !robbing;
+            total_fan +=
+                (ippatsu ? 1 : 0) + (double_riichi ? 1 : 0) + (robbing ? 1 : 0) + (houtei ? 1 : 0);
+        }
+        int tot_kan = 0;
+        for (int p = 0; p < kPlayers; ++p) {
+            tot_kan += static_cast<int>(s.players.n_kan[p]);
+            pre.pre_score[p] = s.round.score[p];
+        }
+        pre.eligible = true;
+        pre.is_tsumo = is_tsumo;
+        pre.winner = w;
+        pre.loser = loser;
+        pre.win_tile = win_tile;
+        pre.u_sampled = u_sampled;
+        pre.pre_dealer = static_cast<int>(s.round.dealer) & 3;
+        pre.pre_round = static_cast<int>(s.round.round);
+        pre.pre_round_limit = static_cast<int>(s.round.round_limit);
+        pre.pre_honba = s.round.honba;
+        pre.pre_kyotaku = static_cast<int>(s.round.kyotaku);
+        pre.pre_n_kan_doras = static_cast<int>(s.round.n_kan_doras);
+        pre.pre_tot_kan = tot_kan;
+        pre.total_fan_sampled = total_fan;
+        pre.fu = fu;
+        return pre;
+    }
+
+    // Exact analytical expectation E_u[U(scores_after(u))] over every unseen tile in s.round.deck
+    // (live wall U dead wall excluding revealed omote dora & drawn rinshans, including deck[8]).
+    // Falls back cleanly (returns false) on any edge-case or consistency mismatch.
+    [[nodiscard]] bool try_eval_riichi_ura_rb(
+        const State& s,
+        const RiichiUraRbPre& pre,
+        int hero,
+        const float pf[4],
+        float& out_util,
+        float out_rank4[4]
+    ) const noexcept {
+        if (!pre.eligible) {
+            return false;
+        }
+        int n_won = 0;
+        for (int p = 0; p < kPlayers; ++p) {
+            n_won += s.players.has_won[p] ? 1 : 0;
+        }
+        if (n_won != 1 || !s.players.has_won[pre.winner]) {
+            return false;
+        }
+        int winner_cnt[kTileTypes] = {};
+        for (int t = 0; t < kTileTypesWithRed; ++t) {
+            const int c = static_cast<int>(s.players.hand_with_red[pre.winner][t]);
+            if (c > 0) {
+                winner_cnt[to_tile_type(t)] += c;
+            }
+        }
+        if (!pre.is_tsumo) {
+            winner_cnt[to_tile_type(pre.win_tile)] += 1;
+        }
+        for (int slot = 0; slot < kMaxMelds; ++slot) {
+            const u16 meld = s.players.melds[pre.winner][slot];
+            if (meld_is_empty(meld)) {
+                continue;
+            }
+            const int target = meld_target_type(meld);
+            if (meld_is_pon(meld)) {
+                winner_cnt[target] += 3;
+            } else if (meld_is_kan(meld)) {
+                winner_cnt[target] += 4;
+            } else if (meld_is_chi(meld)) {
+                const int start = clamp_int(target - chi_index(meld_action(meld)), 0, 31);
+                for (int off = 0; off < 3; ++off) {
+                    winner_cnt[start + off] += 1;
+                }
+            }
+        }
+        const int u_hits =
+            clamp_int(winner_cnt[dora_of_indicator(to_tile_type(pre.u_sampled))], 0, 4);
+        const i32 base_fan = pre.total_fan_sampled - u_hits;
+        if (base_fan < 1) {
+            return false;
+        }
+        auto compute_post_scores_100 = [&](i32 basic, i32 out_sc100[kPlayers]) noexcept {
+            if (pre.is_tsumo) {
+                i32 pay100[kPlayers] = {};
+                tsumo_payments(
+                    pre.winner,
+                    pre.pre_dealer,
+                    basic,
+                    pre.pre_honba * kHonbaPerPayer,
+                    pay100
+                );
+                pay100[pre.winner] += kRiichiBetScore * pre.pre_kyotaku;
+                for (int p = 0; p < kPlayers; ++p) {
+                    out_sc100[p] = pre.pre_score[p] + pay100[p];
+                }
+            } else {
+                const i32 pay100 =
+                    win_score(basic, pre.winner == pre.pre_dealer) + pre.pre_honba * kHonbaScore;
+                for (int p = 0; p < kPlayers; ++p) {
+                    out_sc100[p] = pre.pre_score[p];
+                }
+                out_sc100[pre.loser] -= pay100;
+                out_sc100[pre.winner] += pay100 + kRiichiBetScore * pre.pre_kyotaku;
+            }
+        };
+        i32 chk_sc100[kPlayers];
+        compute_post_scores_100(
+            yaku_score(pre.total_fan_sampled, pre.fu, rules_.enable_kiriage_mangan),
+            chk_sc100
+        );
+        if (!s.terminated) {
+            for (int p = 0; p < kPlayers; ++p) {
+                if (chk_sc100[p] != s.round.score[p]) {
+                    return false;
+                }
+            }
+        } else {
+            bool any_neg = false;
+            for (int p = 0; p < kPlayers; ++p) {
+                any_neg = any_neg || (chk_sc100[p] < 0);
+            }
+            if (!rules_.enable_tobi || !any_neg) {
+                return false;
+            }
+        }
+        const bool psq = (s.round.per_seat_queues != 0U);
+        const int hi_c = psq ? kFirstDrawIndex
+                             : clamp_int(
+                                   static_cast<int>(s.round.next_deck_ix),
+                                   kDeadWallTiles - 1,
+                                   kFirstDrawIndex
+                               );
+        int hits_cnt[5] = {};
+        int total_unseen = 0;
+        for (int ix = 0; ix <= hi_c; ++ix) {
+            const bool drn = psq && ix >= kDeadWallTiles &&
+                static_cast<u8>(s.round.deck[ix]) == kDrawnDeckSentinel;
+            if (drn ||
+                !deck_slot_is_unseen(
+                    ix,
+                    hi_c,
+                    pre.pre_n_kan_doras,
+                    pre.pre_tot_kan,
+                    rules_.enable_kan_dora
+                )) {
+                continue;
+            }
+            const int tile = static_cast<int>(s.round.deck[ix]);
+            if (tile < 0 || tile >= kTileTypesWithRed) {
+                return false;
+            }
+            const int d = clamp_int(winner_cnt[dora_of_indicator(to_tile_type(tile))], 0, 4);
+            ++hits_cnt[d];
+            ++total_unseen;
+        }
+        if (total_unseen <= 0) {
+            return false;
+        }
+        i32 uniq_basic[5];
+        int uniq_cnt[5];
+        int n_uniq = 0;
+        for (int d = 0; d <= 4; ++d) {
+            if (hits_cnt[d] == 0) {
+                continue;
+            }
+            const i32 b = yaku_score(base_fan + d, pre.fu, rules_.enable_kiriage_mangan);
+            if (n_uniq > 0 && uniq_basic[n_uniq - 1] == b) {
+                uniq_cnt[n_uniq - 1] += hits_cnt[d];
+            } else {
+                uniq_basic[n_uniq] = b;
+                uniq_cnt[n_uniq] = hits_cnt[d];
+                ++n_uniq;
+            }
+        }
+        const bool dealer_cont = (pre.winner == pre.pre_dealer);
+        const int next_honba = dealer_cont ? (pre.pre_honba + 1) : 0;
+        u8 iw[4];
+        for (int p = 0; p < kPlayers; ++p) {
+            iw[p] = static_cast<u8>(s.round.init_wind[p] & 3);
+        }
+        const AgariCertRuleParams lane_cr =
+            agari_cert_rules_from_rule_config(rules_, pre.pre_round_limit, kTargetScore * 100);
+        const int hero_idx = hero & 3;
+        const double inv_tot = 1.0 / static_cast<double>(total_unseen);
+        double exp_u = 0.0;
+        double exp_r4[4] = {};
+        for (int i = 0; i < n_uniq; ++i) {
+            i32 sc100[kPlayers];
+            compute_post_scores_100(uniq_basic[i], sc100);
+            i32 sc_pts[kPlayers];
+            for (int p = 0; p < kPlayers; ++p) {
+                sc_pts[p] = sc100[p] * 100;
+            }
+            const GrpEvalResult ev_d = vgrp_.eval_post_kyoku(
+                sc_pts,
+                iw,
+                pre.pre_dealer,
+                pre.pre_round,
+                dealer_cont,
+                next_honba,
+                0,
+                pf,
+                lane_cr
+            );
+            const double prob = static_cast<double>(uniq_cnt[i]) * inv_tot;
+            exp_u += prob * static_cast<double>(ev_d.util[hero_idx]);
+            for (int r = 0; r < 4; ++r) {
+                exp_r4[r] += prob * static_cast<double>(ev_d.probs[hero_idx][r]);
+            }
+        }
+        out_util = static_cast<float>(exp_u);
+        for (int r = 0; r < 4; ++r) {
+            out_rank4[r] = static_cast<float>(exp_r4[r]);
+        }
+        return true;
+    }
+
+    struct PubBufPtrs {
+        u16* tok = nullptr;
+        u16* ext = nullptr;
+        u16* cf = nullptr;
+        u32* ev = nullptr;
+        i8* db = nullptr;
+        i32* el = nullptr;
+        i32* lc = nullptr;
+        std::size_t evu = 0;
+        bool is_v73 = false;
+
+        static PubBufPtrs from(FlatPartBuffer& fb) noexcept {
+            const auto& L = fb.layout;
+            u32* base = fb.flat_u32.ptr;
+            const auto bu = static_cast<std::size_t>(L.b_maj);
+            const bool v73 = (L.wire_version >= kWireVersionV73);
+            PubBufPtrs p{};
+            p.tok = reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
+            p.ext = v73 ? reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start) : nullptr;
+            p.cf = v73 ? reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start) : nullptr;
+            p.ev = base + L.maj_ev_u32.start;
+            p.db = reinterpret_cast<i8*>(base + L.maj_desc_bk_i8.start);
+            p.el = reinterpret_cast<i32*>(base + L.meta_i32.start);
+            p.lc = reinterpret_cast<i32*>(base + L.meta_i32.start + bu);
+            p.evu = static_cast<std::size_t>(L.max_events);
+            p.is_v73 = v73;
+            return p;
+        }
+    };
+
+    // Returns the unique legal action id in [0, kMaxActions) when the state is non-terminal,
+    // non-truncated, kActionRiichi is NOT legal (the sole action that expands in
+    // encode_action_descriptors_v71), and exactly one bit is set in s.legal_action_mask.
+    // Every other action in [0, kMaxActions) maps 1-to-1 to a single candidate row with
+    // row[kActionId] == act, guaranteeing 100% bit-exact parity with NN selection at lc == 1.
+    static int single_forced_action(const State& s) noexcept {
+        if (s.terminated != 0 || s.truncated != 0 || s.legal_action_mask[kActionRiichi] != 0U) {
+            return -1;
+        }
+        int only_act = -1;
+        for (int a = 0; a < kMaxActions; ++a) {
+            if (s.legal_action_mask[a] != 0U) {
+                if (only_act >= 0) {
+                    return -1;
+                }
+                only_act = a;
+            }
+        }
+        return only_act;
+    }
+
+    bool step_and_check_latch_into(
         SearchSlotBank& bk,
-        int lane,
+        int orig_lane,
+        const PubBufPtrs& pub,
+        int pub_slot,
         int act,
         int hero,
         const float pf[4],
         bool final_leaf_ply = false,
-        bool skip_hero_cleanup = false
+        bool skip_hero_cleanup = false,
+        bool auto_step_forced = false
     ) noexcept {
-        const auto lu = static_cast<std::size_t>(lane);
+        const auto lu = static_cast<std::size_t>(orig_lane);
         State& s = bk.states[lu];
-        const int pr = s.round.round, ph = s.round.honba, plw = vr2_detail::compute_live_wall(s);
-        step_with_seed(tables_, s, act, bk.seeds[lu], bk.deals[lu], ecfg_);
-        if (vr2_detail::detect_kyoku_boundary(
-                s.terminated,
-                pr,
-                ph,
-                plw,
-                s.round.round,
-                s.round.honba,
-                vr2_detail::compute_live_wall(s)
-            )) {
+        auto finish_latch = [&](float u_val, const float r4_val[4]) noexcept {
             bk.active.ptr[lu] = 0U;
             bk.latched.ptr[lu] = 1U;
             bk.latched_term.ptr[lu] = s.terminated ? 1U : 0U;
-            const AgariCertRuleParams lane_cr = agari_cert_rules_from_rule_config(
-                rules_,
-                static_cast<int>(s.round.round_limit),
-                kTargetScore * 100
-            );
-            const GrpEvalResult ev = vgrp_.eval_state(s, pf, lane_cr);
-            bk.leaf_util.ptr[lu] = ev.util[hero & 3];
-            std::memcpy(bk.leaf_rank4.ptr + lu * 4U, ev.probs[hero & 3], 4U * sizeof(float));
-            clear_lane_pub(bk, lane);
+            bk.leaf_util.ptr[lu] = u_val;
+            std::memcpy(bk.leaf_rank4.ptr + lu * 4U, r4_val, 4U * sizeof(float));
+            clear_lane_pub_into(bk, orig_lane, pub, pub_slot);
+        };
+        auto step_and_maybe_latch = [&](int step_act) noexcept -> bool {
+            const bool maybe_win =
+                (step_act == kActionTsumo || step_act == kActionRon ||
+                 (step_act == kActionPass &&
+                  (s.pending_winners[0] || s.pending_winners[1] || s.pending_winners[2] ||
+                   s.pending_winners[3])));
+            if (!maybe_win) {
+                if (!step_one_for_latch(s, step_act, bk.seeds[lu], bk.deals[lu])) {
+                    return false;
+                }
+                const AgariCertRuleParams lane_cr = agari_cert_rules_from_rule_config(
+                    rules_,
+                    static_cast<int>(s.round.round_limit),
+                    kTargetScore * 100
+                );
+                const GrpEvalResult ev = vgrp_.eval_state(s, pf, lane_cr);
+                finish_latch(ev.util[hero & 3], ev.probs[hero & 3]);
+                return true;
+            }
+            const RiichiUraRbPre rb_pre = capture_riichi_ura_rb_pre(s, step_act);
+            if (!step_one_for_latch(s, step_act, bk.seeds[lu], bk.deals[lu])) {
+                return false;
+            }
+            float u_out = 0.0F;
+            float r4_out[4] = {};
+            if (try_eval_riichi_ura_rb(s, rb_pre, hero, pf, u_out, r4_out)) {
+                finish_latch(u_out, r4_out);
+            } else {
+                const AgariCertRuleParams lane_cr = agari_cert_rules_from_rule_config(
+                    rules_,
+                    static_cast<int>(s.round.round_limit),
+                    kTargetScore * 100
+                );
+                const GrpEvalResult ev = vgrp_.eval_state(s, pf, lane_cr);
+                finish_latch(ev.util[hero & 3], ev.probs[hero & 3]);
+            }
+            return true;
+        };
+        if (step_and_maybe_latch(act)) {
             return false;
+        }
+        if (auto_step_forced && bk.max_ply.ptr[lu] <= 0) {
+            for (int fstep = 0; fstep < 128; ++fstep) {
+                if (skip_hero_cleanup && (s.current_player & 3) == (hero & 3)) {
+                    break;
+                }
+                const int only_act = single_forced_action(s);
+                if (only_act < 0) {
+                    break;
+                }
+                if (step_and_maybe_latch(only_act)) {
+                    return false;
+                }
+            }
         }
         bk.active.ptr[lu] = 1U;
         // Hero-turn discard leaves are never fed to the Actor again (cleanup freezes Hero turns,
@@ -3384,62 +4294,96 @@ private:
             ((s.current_player & 3) == (hero & 3)) && (s.round.target < 0) && !s.round.kan_declared;
         const bool encode_desc = !(skip_hero_cleanup && on_hero_discard);
         const bool encode_cand_feat = encode_desc && !(final_leaf_ply && on_hero_discard);
-        encode_lane_pub(bk, lane, encode_desc, encode_cand_feat);
+        encode_lane_pub_into(bk, orig_lane, pub, pub_slot, encode_desc, encode_cand_feat);
         return true;
     }
 
-    static void clear_lane_pub(SearchSlotBank& bk, int lane) noexcept {
-        const auto lu = static_cast<std::size_t>(lane);
-        const auto evu = static_cast<std::size_t>(bk.max_events);
-        std::memset(bk.tok_pub_u16.ptr + lu * 39U * 128U, 0, 39U * 128U * sizeof(u16));
-        if (bk.wire_version >= kWireVersionV73) {
+    bool step_and_check_latch(
+        SearchSlotBank& bk,
+        int lane,
+        int act,
+        int hero,
+        const float pf[4],
+        bool final_leaf_ply = false,
+        bool skip_hero_cleanup = false,
+        bool auto_step_forced = false
+    ) noexcept {
+        return step_and_check_latch_into(
+            bk,
+            lane,
+            PubBufPtrs::from(bk.flat_pub),
+            lane,
+            act,
+            hero,
+            pf,
+            final_leaf_ply,
+            skip_hero_cleanup,
+            auto_step_forced
+        );
+    }
+
+    static void clear_lane_pub_into(
+        SearchSlotBank& bk,
+        int orig_lane,
+        const PubBufPtrs& pub,
+        int pub_slot
+    ) noexcept {
+        const auto lu = static_cast<std::size_t>(orig_lane);
+        const auto pu = static_cast<std::size_t>(pub_slot);
+        std::memset(pub.tok + pu * 39U * 128U, 0, 39U * 128U * sizeof(u16));
+        if (pub.is_v73) {
             std::memset(
-                bk.tok_ext_u16.ptr + lu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                pub.ext + pu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                 0,
                 static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
             );
             std::memset(
-                bk.cand_feat_u16.ptr + lu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                pub.cf + pu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
                 0,
                 static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
             );
         }
-        std::memset(bk.events_u32.ptr + lu * evu, 0, evu * sizeof(u32));
-        std::memset(bk.desc_bk.ptr + lu * 32U * 16U, 0, 32U * 16U);
+        std::memset(pub.ev + pu * pub.evu, 0, pub.evu * sizeof(u32));
+        std::memset(pub.db + pu * 32U * 16U, 0, 32U * 16U);
         std::fill_n(bk.cand_action_id_bk.ptr + lu * 32U, 32U, -1);
-        bk.event_lens.ptr[lu] = 0;
-        bk.legal_counts.ptr[lu] = 1;
+        pub.el[pu] = 0;
+        pub.lc[pu] = 1;
         bk.actor_seat.ptr[lu] = 0;
     }
 
-    void encode_lane_pub(
+    static void clear_lane_pub(SearchSlotBank& bk, int lane) noexcept {
+        clear_lane_pub_into(bk, lane, PubBufPtrs::from(bk.flat_pub), lane);
+    }
+
+    void encode_lane_pub_into(
         SearchSlotBank& bk,
-        int lane,
+        int orig_lane,
+        const PubBufPtrs& pub,
+        int pub_slot,
         bool encode_desc = true,
         bool encode_cand_feat = true
     ) const noexcept {
-        const auto lu = static_cast<std::size_t>(lane);
+        const auto lu = static_cast<std::size_t>(orig_lane);
+        const auto pu = static_cast<std::size_t>(pub_slot);
         const State& s = bk.states[lu];
         bk.actor_seat.ptr[lu] = s.current_player & 3;
         ShantenOutV71 sh{};
         V72SharedForV73 v73_shared{};
-        V72SharedForV73* v73_shared_ptr =
-            (wire_version_ >= kWireVersionV73) ? &v73_shared : nullptr;
+        V72SharedForV73* v73_shared_ptr = pub.is_v73 ? &v73_shared : nullptr;
         encode_actor_tokens_v72_fast(
             tables_,
             s,
             rules_,
             meta_,
             false,
-            bk.tok_pub_u16.ptr + lu * 39U * 128U,
+            pub.tok + pu * 39U * 128U,
             &sh,
             v73_shared_ptr
         );
-        const auto evu = static_cast<std::size_t>(max_events_);
-        u32* ev_dst = bk.events_u32.ptr + lu * evu;
+        u32* ev_dst = pub.ev + pu * pub.evu;
         int el = 0;
         static_assert(sizeof(PublicEventV72) == sizeof(u32), "PublicEventV72 must be 4 bytes");
-        if (wire_version_ >= kWireVersionV73) {
+        if (pub.is_v73) {
             PublicEventV72 ev_tmp[kMaxEventsV73];
             el = encode_public_events_v73(s, ev_tmp);
             if (el > 0) {
@@ -3466,8 +4410,8 @@ private:
                 );
             }
         }
-        bk.event_lens.ptr[lu] = el;
-        i8* bk_d = bk.desc_bk.ptr + lu * 32U * 16U;
+        pub.el[pu] = el;
+        i8* bk_d = pub.db + pu * 32U * 16U;
         i32* aids = bk.cand_action_id_bk.ptr + lu * 32U;
         int lcc = 0;
         if (encode_desc) {
@@ -3477,7 +4421,7 @@ private:
                 0,
                 32
             );
-            bk.legal_counts.ptr[lu] = std::max(lcc, 1);
+            pub.lc[pu] = std::max(lcc, 1);
             if (lcc > 0) {
                 std::memcpy(bk_d, d_tmp, static_cast<std::size_t>(lcc) * 16U);
             }
@@ -3495,11 +4439,11 @@ private:
                 aids[i] = -1;
             }
         } else {
-            bk.legal_counts.ptr[lu] = 1;
+            pub.lc[pu] = 1;
             std::memset(bk_d, 0, 32U * 16U);
             std::fill_n(aids, 32U, -1);
         }
-        if (wire_version_ >= kWireVersionV73) {
+        if (pub.is_v73) {
             encode_v73_ext_and_cand_feat(
                 tables_,
                 s,
@@ -3510,8 +4454,8 @@ private:
                 encode_cand_feat ? lcc : 0,
                 el,
                 false,
-                bk.tok_ext_u16.ptr + lu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
-                bk.cand_feat_u16.ptr + lu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                pub.ext + pu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                pub.cf + pu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
                 v73_shared_ptr
             );
         }
@@ -3521,6 +4465,7 @@ private:
     Tables tables_;
     RuleConfig rules_;
     EngineConfig ecfg_;
+    EngineConfig ecfg_latch_;
     V72EncodeMeta meta_;
     AgariCertRuleParams cert_rules_;
     H3Grp2Mlp vgrp_;
@@ -3528,7 +4473,7 @@ private:
     int wire_version_ = kWireVersionV72;
     int max_events_ = kMaxEventsV72;
     WorkPool pool_;
-    SearchSlotBank slots_[2];
+    std::deque<SearchSlotBank> slots_;
 };
 
 struct RepairValidateRiichiBatchResult {
@@ -6217,6 +7162,574 @@ inline LiveWallLe3BatchResult eval_live_wall_le3_batch(
             solve_root(g);
         }
     }
+    return out;
+}
+
+struct SafeBayesRiichiBatchResult {
+    int G = 0;
+    int K = 0;
+    int n_items = 0;
+    int wire_version = kWireVersionV72;
+    int max_events = kMaxEventsV72;
+    AlignedSlab<u16> tok_pad128_u16;  // [n_items, 39, 128]
+    AlignedSlab<u32> events_u32;  // [n_items, max_events]
+    AlignedSlab<i32> event_lens;  // [n_items]
+    AlignedSlab<i8> desc_bk;  // [n_items, 32, 16]
+    AlignedSlab<i32> legal_counts;  // [n_items]
+    AlignedSlab<u16> tok_ext_u16;  // [n_items, 39, 16] if wire_version >= 7 else empty
+    AlignedSlab<u16> cand_feat_u16;  // [n_items, 32, 16] if wire_version >= 7 else empty
+    AlignedSlab<i32> item_g;  // [n_items]
+    AlignedSlab<i32> item_k;  // [n_items]
+    AlignedSlab<i32> target_c_idx;  // [n_items] (-1 if invalid or not found)
+    AlignedSlab<u8> has_riichi_mask;  // [G] bitmask over rel_o in {1,2,3} (bit rel_o-1)
+    AlignedSlab<float> post_tR_furiten_pen;  // [G, K]
+};
+
+// Zero-branching Post-Riichi SafeBayes batched encoder:
+// For every active opponent Riichi snapshot at declaration turn t_R across (g, rel_o, k),
+// reconstructs the exact pre-Riichi actor decision state for hypothesized hand h13 + d_t37
+// (including exact kActionTsumo legality and pre-t_R furiten_by_discard) and encodes compact
+// wire-v6/v7 tensors with precomputed per-(g, opp) public events (64x-192x less event work).
+inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
+    BeliefSearchPool& sp,
+    const State* roots,
+    int G,
+    const std::uint8_t* snaps_bytes,
+    const u8* worlds_g_k_4x37,
+    const u8* world_valid_g_k,
+    int K,
+    u64 seed = 0ULL
+) {
+    if (G < 0 || K < 0) {
+        throw std::invalid_argument("encode_safebayes_riichi_batch: G and K must be >= 0");
+    }
+    if (G > 0 && roots == nullptr) {
+        throw std::invalid_argument("encode_safebayes_riichi_batch: null roots");
+    }
+    if (G > 0 && snaps_bytes == nullptr) {
+        throw std::invalid_argument("encode_safebayes_riichi_batch: null snaps_bytes");
+    }
+    if (G > 0 && K > 0 && worlds_g_k_4x37 == nullptr) {
+        throw std::invalid_argument("encode_safebayes_riichi_batch: null worlds_4x37");
+    }
+
+    SafeBayesRiichiBatchResult out{};
+    out.G = G;
+    out.K = K;
+    out.wire_version = sp.wire_version();
+    out.max_events = sp.max_events();
+    const bool is_v73 = (out.wire_version >= kWireVersionV73);
+    const int max_ev = out.max_events;
+    const auto evu = static_cast<std::size_t>(max_ev);
+    if (G == 0) {
+        return out;
+    }
+
+    const auto gu_tot = static_cast<std::size_t>(G);
+    const auto ku = static_cast<std::size_t>(K);
+    out.has_riichi_mask.allocate(gu_tot);
+    std::memset(out.has_riichi_mask.ptr, 0, gu_tot);
+    if (K > 0) {
+        out.post_tR_furiten_pen.allocate(gu_tot * ku);
+        std::memset(out.post_tR_furiten_pen.ptr, 0, gu_tot * ku * sizeof(float));
+    }
+
+    const Tables& tables = sp.tables();
+    const RuleConfig& rules = sp.rules();
+    const V72EncodeMeta& meta = sp.meta();
+
+    struct ActivePair {
+        int g = 0;
+        int rel_o = 0;  // 1, 2, or 3
+        int opp = 0;  // absolute seat (hero + rel_o) & 3
+        RiichiSnapSlot snap{};
+        std::array<u32, kMaxEventsV73> events{};
+        int ev_len = 0;
+        u64 own_disc_mask_at_tR = 0ULL;
+        u64 post_tR_genb = 0ULL;
+    };
+
+    struct GameGenbInfo {
+        u64 cur_genb[3] = {};
+        int cur_rmask = 0;
+    };
+
+    std::vector<ActivePair> pairs;
+    std::vector<GameGenbInfo> game_genb(gu_tot);
+    constexpr std::size_t kSlotBytes = sizeof(RiichiSnapSlot);
+    constexpr std::size_t kValidOff = offsetof(RiichiSnapSlot, valid);
+    static_assert(sizeof(PublicEventV72) == sizeof(u32), "PublicEventV72 must be 4 bytes");
+
+    // Step 1 + Step 2: collect active (g, rel_o) pairs and precompute events + masks once per pair.
+    for (int g = 0; g < G; ++g) {
+        const auto gu = static_cast<std::size_t>(g);
+        const State& cur_root = roots[g];
+        if (cur_root.terminated) {
+            continue;
+        }
+        const int hero = static_cast<int>(cur_root.current_player) & 3;
+        bool computed_genb = false;
+
+        for (int rel_o = 1; rel_o <= 3; ++rel_o) {
+            const int opp = (hero + rel_o) & 3;
+            if (!cur_root.players.riichi[opp] && !cur_root.players.riichi_declared[opp]) {
+                continue;
+            }
+            const std::size_t slot_off = (gu * 4U + static_cast<std::size_t>(opp)) * kSlotBytes;
+            if (snaps_bytes[slot_off + kValidOff] != 1U) {
+                continue;
+            }
+            RiichiSnapSlot snap{};
+            std::memcpy(&snap, snaps_bytes + slot_off, kSlotBytes);
+            if (snap.state.players.meld_counts[opp] != cur_root.players.meld_counts[opp]) {
+                continue;
+            }
+            if (!computed_genb) {
+                int unseen_tmp[37] = {};
+                int zone_tmp[4] = {};
+                belief_detail::collect_public_unseen(
+                    cur_root,
+                    rules,
+                    hero,
+                    unseen_tmp,
+                    zone_tmp,
+                    game_genb[gu].cur_genb,
+                    game_genb[gu].cur_rmask
+                );
+                computed_genb = true;
+            }
+            out.has_riichi_mask.ptr[gu] = static_cast<u8>(
+                out.has_riichi_mask.ptr[gu] |
+                static_cast<u8>(1U << static_cast<unsigned int>(rel_o - 1))
+            );
+
+            ActivePair pair{};
+            pair.g = g;
+            pair.rel_o = rel_o;
+            pair.opp = opp;
+            pair.snap = snap;
+            pair.snap.state.current_player = static_cast<i8>(opp);
+
+            if (is_v73) {
+                PublicEventV72 ev_tmp[kMaxEventsV73];
+                pair.ev_len = encode_public_events_v73(pair.snap.state, ev_tmp);
+                if (pair.ev_len > 0) {
+                    std::memcpy(
+                        pair.events.data(),
+                        ev_tmp,
+                        static_cast<std::size_t>(pair.ev_len) * sizeof(u32)
+                    );
+                }
+            } else {
+                PublicEventV72 ev_tmp[kMaxEventsV72];
+                pair.ev_len = encode_public_events_v72(pair.snap.state, ev_tmp);
+                if (pair.ev_len > 0) {
+                    std::memcpy(
+                        pair.events.data(),
+                        ev_tmp,
+                        static_cast<std::size_t>(pair.ev_len) * sizeof(u32)
+                    );
+                }
+            }
+
+            u64 own_disc = 0ULL;
+            const int dc_tR = std::min<int>(
+                static_cast<int>(pair.snap.state.players.discard_counts[opp]),
+                kMaxRiverTiles
+            );
+            for (int i = 0; i < dc_tR; ++i) {
+                const u16 e = pair.snap.state.players.river[opp][i];
+                if (e != kEmptyRiver) {
+                    const int t = static_cast<int>(e & kRiverTileMask);
+                    if (t >= 0 && t < kTileTypesWithRed) {
+                        own_disc |= 1ULL << static_cast<u32>(to_tile_type(t));
+                    }
+                }
+            }
+            belief_detail::for_each_river_overflow_discard(
+                pair.snap.state,
+                opp,
+                [&](int t, bool /*claimed*/) {
+                    if (t >= 0 && t < kTileTypesWithRed) {
+                        own_disc |= 1ULL << static_cast<u32>(to_tile_type(t));
+                    }
+                }
+            );
+            pair.own_disc_mask_at_tR = own_disc;
+            const u64 decl_bit = (pair.snap.d_tile37 < mahcu::kTileTypesWithRed)
+                ? (1ULL << static_cast<u32>(
+                       mahcu::to_tile_type(static_cast<int>(pair.snap.d_tile37))
+                   ))
+                : 0ULL;
+            pair.post_tR_genb = game_genb[gu].cur_genb[rel_o - 1] & ~(own_disc | decl_bit);
+            pairs.push_back(std::move(pair));
+        }
+    }
+
+    if (pairs.empty() || K == 0) {
+        return out;
+    }
+
+    // Step 3: build compact contiguous work list over valid (pair, k) items.
+    struct WorkItem {
+        int pair_idx = 0;
+        int g = 0;
+        int rel_o = 0;
+        int k = 0;
+    };
+
+    std::vector<WorkItem> items;
+    items.reserve(pairs.size() * ku);
+    for (int pi = 0; pi < static_cast<int>(pairs.size()); ++pi) {
+        const int g = pairs[static_cast<std::size_t>(pi)].g;
+        const int rel_o = pairs[static_cast<std::size_t>(pi)].rel_o;
+        const std::size_t base_gk = static_cast<std::size_t>(g) * ku;
+        for (int k = 0; k < K; ++k) {
+            if (world_valid_g_k != nullptr &&
+                world_valid_g_k[base_gk + static_cast<std::size_t>(k)] == 0U) {
+                continue;
+            }
+            items.push_back(WorkItem{pi, g, rel_o, k});
+        }
+    }
+
+    const int n_items = static_cast<int>(items.size());
+    out.n_items = n_items;
+    if (n_items == 0) {
+        return out;
+    }
+
+    const auto nu = static_cast<std::size_t>(n_items);
+    out.tok_pad128_u16.allocate(nu * 39U * 128U);
+    out.events_u32.allocate(nu * evu);
+    out.event_lens.allocate(nu);
+    out.desc_bk.allocate(nu * 32U * 16U);
+    out.legal_counts.allocate(nu);
+    if (is_v73) {
+        out.tok_ext_u16.allocate(nu * static_cast<std::size_t>(kTpuTokExtFloatsV73));
+        out.cand_feat_u16.allocate(nu * static_cast<std::size_t>(kTpuCandFeatFloatsV73));
+    }
+    out.item_g.allocate(nu);
+    out.item_k.allocate(nu);
+    out.target_c_idx.allocate(nu);
+
+    std::vector<float> item_fur_pen(nu, 0.0F);
+
+    // Step 4: parallel per-item reconstruction & wire encoding.
+    auto run_items = [&](int lo, int hi) {
+        for (int idx = lo; idx < hi; ++idx) {
+            const auto iu = static_cast<std::size_t>(idx);
+            const WorkItem& wi = items[iu];
+            const ActivePair& pair = pairs[static_cast<std::size_t>(wi.pair_idx)];
+            const int g = wi.g;
+            const int rel_o = wi.rel_o;
+            const int k = wi.k;
+            const int opp = pair.opp;
+
+            out.item_g.ptr[iu] = static_cast<i32>(g);
+            out.item_k.ptr[iu] = static_cast<i32>(k);
+            out.target_c_idx.ptr[iu] = -1;
+            out.event_lens.ptr[iu] = 0;
+            out.legal_counts.ptr[iu] = 1;
+
+            u16* tok_dst = out.tok_pad128_u16.ptr + iu * 39U * 128U;
+            u32* ev_dst = out.events_u32.ptr + iu * evu;
+            i8* desc_dst = out.desc_bk.ptr + iu * 32U * 16U;
+
+            const u8* h13_u8 = worlds_g_k_4x37 +
+                (static_cast<std::size_t>(g) * ku + static_cast<std::size_t>(k)) * 148U +
+                static_cast<std::size_t>(rel_o - 1) * 37U;
+            const int d_t37 = static_cast<int>(pair.snap.d_tile37);
+            const int mc = static_cast<int>(pair.snap.state.players.meld_counts[opp]);
+
+            u8 h13_34[34];
+            const int tot13 = belief_detail::fold34(h13_u8, h13_34);
+            bool valid_h = (mc >= 0 && mc <= kMaxMelds) && (tot13 == 13 - 3 * mc) &&
+                (d_t37 >= 0 && d_t37 < kTileTypesWithRed);
+            if (valid_h) {
+                if (d_t37 >= kTileTypes && h13_u8[d_t37] != 0U) {
+                    valid_h = false;
+                } else if (h13_34[to_tile_type(d_t37)] > 3U) {
+                    valid_h = false;
+                } else {
+                    for (int f = 0; f < kTileTypes; ++f) {
+                        if (h13_34[f] > 4U) {
+                            valid_h = false;
+                            break;
+                        }
+                    }
+                    for (int r = kTileTypes; r < kTileTypesWithRed; ++r) {
+                        if (h13_u8[r] > 1U) {
+                            valid_h = false;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!valid_h) {
+                std::memset(tok_dst, 0, 39U * 128U * sizeof(u16));
+                std::memset(ev_dst, 0, evu * sizeof(u32));
+                std::memset(desc_dst, 0, 32U * 16U);
+                if (is_v73) {
+                    std::memset(
+                        out.tok_ext_u16.ptr + iu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                        0,
+                        static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                    );
+                    std::memset(
+                        out.cand_feat_u16.ptr +
+                            iu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                        0,
+                        static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                    );
+                }
+                continue;
+            }
+
+            const u64 wait_h13 = belief_detail::tenpai_mask_u8(tables, h13_34, mc);
+            if ((wait_h13 & pair.post_tR_genb) != 0ULL) {
+                item_fur_pen[iu] = belief_detail::kFuritenRiichiPenalty;
+            }
+
+            i8 h14_37[kTileTypesWithRed];
+            for (int t = 0; t < kTileTypesWithRed; ++t) {
+                h14_37[t] = static_cast<i8>(h13_u8[t]);
+            }
+            h14_37[d_t37] = static_cast<i8>(h14_37[d_t37] + 1);
+
+            State cand = pair.snap.state;
+            cand.current_player = static_cast<i8>(opp);
+            set_player_hand(cand.players, opp, h14_37);
+
+            int t_draw = d_t37;
+            int target_act = kActionRiichiTsumogiri;
+            if (pair.snap.is_tsumogiri != 0U) {
+                t_draw = d_t37;
+                target_act = kActionRiichiTsumogiri;
+                cand.players.furiten_by_discard[opp] =
+                    ((wait_h13 & pair.own_disc_mask_at_tR) != 0ULL);
+            } else {
+                target_act = kActionRiichiDiscardFirst + d_t37;
+                int total_w = 0;
+                for (int t = 0; t < kTileTypesWithRed; ++t) {
+                    if (t != d_t37) {
+                        total_w += static_cast<int>(h13_u8[t]);
+                    }
+                }
+                if (total_w > 0) {
+                    u64 h = seed ^ (static_cast<u64>(g) * 0x9E3779B97F4A7C15ULL) ^
+                        (static_cast<u64>(rel_o) * 0xBF58476D1CE4E5B9ULL) ^
+                        (static_cast<u64>(k) * 0x94D049BB133111EBULL);
+                    h = splitmix64(h);
+                    int r = static_cast<int>(h % static_cast<u64>(total_w));
+                    t_draw = -1;
+                    for (int t = 0; t < kTileTypesWithRed; ++t) {
+                        if (t == d_t37 || h13_u8[t] == 0U) {
+                            continue;
+                        }
+                        const int c = static_cast<int>(h13_u8[t]);
+                        if (r < c) {
+                            t_draw = t;
+                            break;
+                        }
+                        r -= c;
+                    }
+                    if (t_draw < 0) {
+                        t_draw = d_t37;
+                    }
+                } else {
+                    t_draw = d_t37;
+                }
+                u8 pre13_34[34];
+                std::memcpy(pre13_34, h13_34, 34U);
+                pre13_34[to_tile_type(d_t37)] = static_cast<u8>(pre13_34[to_tile_type(d_t37)] + 1U);
+                pre13_34[to_tile_type(t_draw)] =
+                    static_cast<u8>(pre13_34[to_tile_type(t_draw)] - 1U);
+                const u64 pre_wait = belief_detail::tenpai_mask_u8(tables, pre13_34, mc);
+                cand.players.furiten_by_discard[opp] =
+                    ((pre_wait & pair.own_disc_mask_at_tR) != 0ULL);
+            }
+
+            // Exact kActionTsumo legality on complete 14-tile hypothesized hand.
+            if (hand_can_tsumo(tables, h14_37)) {
+                const int draw_type = to_tile_type(t_draw);
+                cand.players.can_win[opp][draw_type] = true;
+                i8 h13_pre[kTileTypesWithRed];
+                std::memcpy(h13_pre, h14_37, kTileTypesWithRed);
+                hand_sub37(h13_pre, t_draw);
+                i8 ind[kMaxDoraIndicators];
+                i8 ura[kMaxDoraIndicators];
+                i8 drows[2][kTileTypes] = {};
+                dora_indicators_for_state(cand, ind, ura);
+                dora_rows(rules, ind, ura, drows);
+                i8 dora[kTileTypes];
+                select_dora(drows, false, dora);
+                const YakuValue yv = belief_detail::eval_seat_yaku(
+                    tables,
+                    rules,
+                    cand,
+                    opp,
+                    h13_pre,
+                    t_draw,
+                    false,
+                    dora
+                );
+                cand.players.has_yaku[opp][kWinCurrentTile] = yv.has_yaku;
+                cand.players.fan[opp][kWinCurrentTile] = yv.fan;
+                cand.players.fu[opp][kWinCurrentTile] = yv.fu;
+                cand.players.has_yaku[opp][kWinNextDraw] = yv.has_yaku;
+                cand.players.fan[opp][kWinNextDraw] = yv.fan;
+                cand.players.fu[opp][kWinNextDraw] = yv.fu;
+            }
+
+            // Match mahcu/rules.hpp exact draw-time live_draws_left & next_deck_ix semantics.
+            u8 mask[kMaxActions] = {};
+            const int live_draws_left = std::max(
+                0,
+                static_cast<int>(cand.round.next_deck_ix) -
+                    static_cast<int>(cand.round.last_deck_ix) + 1
+            );
+            if (!cand.round.can_after_kan) {
+                cand.round.next_deck_ix += 1;
+            }
+            mask_after_draw(tables, cand, h14_37, opp, t_draw, rules, live_draws_left, mask);
+            if (!cand.round.can_after_kan) {
+                cand.round.next_deck_ix -= 1;
+            }
+            std::memcpy(cand.legal_action_mask, mask, kMaxActions);
+            std::memcpy(cand.players.legal_action_mask[opp], mask, kMaxActions);
+            cand.round.last_draw = static_cast<i8>(t_draw);
+
+            ShantenOutV71 sh{};
+            V72SharedForV73 v73_shared{};
+            V72SharedForV73* v73_shared_ptr = is_v73 ? &v73_shared : nullptr;
+            encode_actor_tokens_v72_fast(
+                tables,
+                cand,
+                rules,
+                meta,
+                false,
+                tok_dst,
+                &sh,
+                v73_shared_ptr
+            );
+
+            if (pair.ev_len > 0) {
+                std::memcpy(
+                    ev_dst,
+                    pair.events.data(),
+                    static_cast<std::size_t>(pair.ev_len) * sizeof(u32)
+                );
+            }
+            if (pair.ev_len < max_ev) {
+                std::memset(
+                    ev_dst + pair.ev_len,
+                    0,
+                    static_cast<std::size_t>(max_ev - pair.ev_len) * sizeof(u32)
+                );
+            }
+            out.event_lens.ptr[iu] = static_cast<i32>(pair.ev_len);
+
+            i8 d_tmp[125 * 16];
+            const int lc = clamp_int(
+                encode_action_descriptors_v71(cand, sh.riichi_tenpai_mask, nullptr, d_tmp),
+                0,
+                32
+            );
+            if (lc > 0) {
+                std::memcpy(desc_dst, d_tmp, static_cast<std::size_t>(lc) * 16U);
+            }
+            if (lc < 32) {
+                std::memset(
+                    desc_dst + static_cast<std::size_t>(lc) * 16U,
+                    0,
+                    static_cast<std::size_t>(32 - lc) * 16U
+                );
+            }
+            out.legal_counts.ptr[iu] = static_cast<i32>(std::max(lc, 1));
+
+            if (is_v73) {
+                encode_v73_ext_and_cand_feat(
+                    tables,
+                    cand,
+                    rules,
+                    meta,
+                    sh,
+                    desc_dst,
+                    lc,
+                    pair.ev_len,
+                    false,
+                    out.tok_ext_u16.ptr + iu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                    out.cand_feat_u16.ptr + iu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                    v73_shared_ptr
+                );
+            }
+
+            int found_ci = -1;
+            for (int ci = 0; ci < lc; ++ci) {
+                if (static_cast<int>(static_cast<u8>(desc_dst[ci * 16])) == target_act) {
+                    found_ci = ci;
+                    break;
+                }
+            }
+            out.target_c_idx.ptr[iu] = static_cast<i32>(found_ci);
+        }
+    };
+
+    if (n_items >= 8) {
+        sp.pool().parallel_for_dynamic(
+            n_items,
+            belief_detail::compute_chunk(n_items, sp.num_threads(), 8),
+            run_items
+        );
+    } else {
+        run_items(0, n_items);
+    }
+
+    // Race-free deterministic reduction of post_tR_furiten_pen[g, k].
+    for (int idx = 0; idx < n_items; ++idx) {
+        const auto iu = static_cast<std::size_t>(idx);
+        const float pen = item_fur_pen[iu];
+        if (pen != 0.0F) {
+            const WorkItem& wi = items[iu];
+            out.post_tR_furiten_pen
+                .ptr[static_cast<std::size_t>(wi.g) * ku + static_cast<std::size_t>(wi.k)] += pen;
+        }
+    }
+    // Preserve full furiten penalty for any un-snapped Riichi opponent (e.g. post-Riichi ankan)
+    // sharing a game with an active SafeBayes opponent.
+    for (int g = 0; g < G; ++g) {
+        const auto gu = static_cast<std::size_t>(g);
+        const u8 snap_m = out.has_riichi_mask.ptr[gu];
+        if (snap_m == 0U) {
+            continue;
+        }
+        const int missing_m = game_genb[gu].cur_rmask & ~static_cast<int>(snap_m);
+        if (missing_m == 0) {
+            continue;
+        }
+        for (int k = 0; k < K; ++k) {
+            const std::size_t gk = gu * ku + static_cast<std::size_t>(k);
+            if (world_valid_g_k != nullptr && world_valid_g_k[gk] == 0U) {
+                continue;
+            }
+            const u8* w_gk = worlds_g_k_4x37 + gk * 148U;
+            for (int o = 0; o < 3; ++o) {
+                if (((missing_m >> o) & 1) == 0) {
+                    continue;
+                }
+                const u64 wm = belief_detail::seat_tenpai_mask(
+                    tables,
+                    w_gk + static_cast<std::size_t>(o) * 37U
+                );
+                if ((wm & game_genb[gu].cur_genb[o]) != 0ULL) {
+                    out.post_tR_furiten_pen.ptr[gk] += belief_detail::kFuritenRiichiPenalty;
+                }
+            }
+        }
+    }
+
     return out;
 }
 

@@ -356,6 +356,67 @@ int h3_bc_v71_augment_mp_swap_test(
     uint64_t* b2b_waits_u64
 );
 
+// 12. Hydra3 v7.2/v7.3 raw omniscient state streamer for GPU-encoded wire_version=7 BC.
+//     Reuses index/decompress/reservoir/4p replay without v7.1 wire or shanten encoding so
+//     mahcu::CudaBatch::encode_packet_v72_dense_async guarantees bit-exact train-vs-eval parity.
+typedef struct H3BcV72Stream H3BcV72Stream;
+
+typedef struct H3BcV72RawDecision {
+    H3MjaiPublicState pub;
+    uint8_t all_hands_with_red[4][37];
+    int16_t pon_pos[4][4];
+    uint8_t pon_has_red[4][4];
+    uint8_t term_ranks4[4];
+    uint8_t chosen_action_id;
+    uint8_t forced;
+    uint8_t critic_keep;
+    uint8_t pad0;
+    int32_t kyoku_delta_pts;
+    float actor_weight;
+    int32_t final_scores4[4];
+} H3BcV72RawDecision;
+
+typedef struct H3BcV72StreamOpts {
+    int use_val;
+    size_t chunk_decisions;
+    size_t num_workers;
+    size_t start_game;
+    size_t start_decision;
+    int has_shuffle_seed;
+    uint64_t shuffle_seed;
+    size_t reservoir_decisions;
+    const char* player_weights_path_or_null;
+    float actor_weight_min;
+    float actor_weight_max;
+    int critic_subsample_kyoku;
+    // 0=off, 1=MpOnly (2x m<->p), 2=RyuuiisouGuardedS3 (6x S3 when max_green < 6, else MpOnly).
+    int32_t augment_mode;
+} H3BcV72StreamOpts;
+
+typedef struct H3BcV72ChunkDst {
+    H3BcV72RawDecision* decisions;
+    size_t decisions_cap;
+} H3BcV72ChunkDst;
+
+typedef struct H3BcReplayV72Result {
+    H3BcV72RawDecision* decisions;
+    size_t decisions_len;
+    int32_t scores[4];
+    uint8_t ranks[4];
+} H3BcReplayV72Result;
+
+H3BcV72Stream* h3_bc_v72_stream_open(const H3BcManifest* manifest, const H3BcV72StreamOpts* opts);
+int h3_bc_v72_stream_next(
+    H3BcV72Stream* stream,
+    const H3BcV72ChunkDst* dst,
+    H3BcChunkMeta* meta_out
+);
+void h3_bc_v72_stream_cancel(H3BcV72Stream* stream);
+void h3_bc_v72_stream_close(H3BcV72Stream* stream);
+
+int h3_bc_replay_v72_bytes(const uint8_t* mjai_bytes, size_t mjai_len, H3BcReplayV72Result* out);
+void h3_bc_replay_v72_free(H3BcReplayV72Result* r);
+
 #ifdef __cplusplus
 }
 
@@ -440,5 +501,44 @@ static_assert(offsetof(H3BcV71ChunkDst, soft_target4_f32) == 80U);
 static_assert(offsetof(H3BcV71ChunkDst, b1_owner_u8) == 144U);
 static_assert(offsetof(H3BcV71ChunkDst, b2b_waits_u64) == 176U);
 static_assert(offsetof(H3BcV71ChunkDst, b3_outcome_cap) == 216U);
+
+static_assert(sizeof(H3BcV72RawDecision) == 1168U);
+static_assert(alignof(H3BcV72RawDecision) == 4U);
+static_assert(offsetof(H3BcV72RawDecision, pub) == 0U);
+static_assert(offsetof(H3BcV72RawDecision, all_hands_with_red) == 940U);
+static_assert(offsetof(H3BcV72RawDecision, pon_pos) == 1088U);
+static_assert(offsetof(H3BcV72RawDecision, pon_has_red) == 1120U);
+static_assert(offsetof(H3BcV72RawDecision, term_ranks4) == 1136U);
+static_assert(offsetof(H3BcV72RawDecision, chosen_action_id) == 1140U);
+static_assert(offsetof(H3BcV72RawDecision, forced) == 1141U);
+static_assert(offsetof(H3BcV72RawDecision, critic_keep) == 1142U);
+static_assert(offsetof(H3BcV72RawDecision, kyoku_delta_pts) == 1144U);
+static_assert(offsetof(H3BcV72RawDecision, actor_weight) == 1148U);
+static_assert(offsetof(H3BcV72RawDecision, final_scores4) == 1152U);
+
+static_assert(sizeof(H3BcV72StreamOpts) == 88U);
+static_assert(alignof(H3BcV72StreamOpts) == 8U);
+static_assert(offsetof(H3BcV72StreamOpts, use_val) == 0U);
+static_assert(offsetof(H3BcV72StreamOpts, chunk_decisions) == 8U);
+static_assert(offsetof(H3BcV72StreamOpts, has_shuffle_seed) == 40U);
+static_assert(offsetof(H3BcV72StreamOpts, shuffle_seed) == 48U);
+static_assert(offsetof(H3BcV72StreamOpts, reservoir_decisions) == 56U);
+static_assert(offsetof(H3BcV72StreamOpts, player_weights_path_or_null) == 64U);
+static_assert(offsetof(H3BcV72StreamOpts, actor_weight_min) == 72U);
+static_assert(offsetof(H3BcV72StreamOpts, actor_weight_max) == 76U);
+static_assert(offsetof(H3BcV72StreamOpts, critic_subsample_kyoku) == 80U);
+static_assert(offsetof(H3BcV72StreamOpts, augment_mode) == 84U);
+
+static_assert(sizeof(H3BcV72ChunkDst) == 16U);
+static_assert(alignof(H3BcV72ChunkDst) == 8U);
+static_assert(offsetof(H3BcV72ChunkDst, decisions) == 0U);
+static_assert(offsetof(H3BcV72ChunkDst, decisions_cap) == 8U);
+
+static_assert(sizeof(H3BcReplayV72Result) == 40U);
+static_assert(alignof(H3BcReplayV72Result) == 8U);
+static_assert(offsetof(H3BcReplayV72Result, decisions) == 0U);
+static_assert(offsetof(H3BcReplayV72Result, decisions_len) == 8U);
+static_assert(offsetof(H3BcReplayV72Result, scores) == 16U);
+static_assert(offsetof(H3BcReplayV72Result, ranks) == 32U);
 #endif
 #endif

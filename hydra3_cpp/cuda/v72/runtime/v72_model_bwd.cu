@@ -2647,9 +2647,10 @@ __global__ void __launch_bounds__(128, 4) v72_small_out_proj_bwd_kernel(SmallOut
     const int col_v = col_base + rl * kVec;
     const bool col_ok = (col_t < a.width);
     const bool vec_ok = (col_v < a.width);
+    const bool do_dx = (a.dx_bf16_io != nullptr);
     const Sz wu = static_cast<Sz>(a.width);
 
-    if (col_ok) {
+    if (do_dx && col_ok) {
 #pragma unroll
         for (int n = 0; n < kN; ++n) {
             s_w[n][tid] = __ldg(a.w_bf16 + static_cast<Sz>(n) * wu + static_cast<Sz>(col_t));
@@ -2679,21 +2680,31 @@ __global__ void __launch_bounds__(128, 4) v72_small_out_proj_bwd_kernel(SmallOut
             const Sz off = static_cast<Sz>(r) * wu + static_cast<Sz>(col_v);
             float xv[kVec];
             load_bf16_vec_bwd<kVec>(a.x_bf16 + off, xv);
-            float dxv[kVec]{};
-            if (a.accum_dx) {
-                load_bf16_vec_bwd<kVec>(a.dx_bf16_io + off, dxv);
-            }
+            if (do_dx) {
+                float dxv[kVec]{};
+                if (a.accum_dx) {
+                    load_bf16_vec_bwd<kVec>(a.dx_bf16_io + off, dxv);
+                }
 #pragma unroll
-            for (int n = 0; n < kN; ++n) {
-                float wv[kVec];
-                load_bf16_smem_vec_bwd<kVec>(&s_w[n][rl * kVec], wv);
+                for (int n = 0; n < kN; ++n) {
+                    float wv[kVec];
+                    load_bf16_smem_vec_bwd<kVec>(&s_w[n][rl * kVec], wv);
 #pragma unroll
-                for (int i = 0; i < kVec; ++i) {
-                    dxv[i] = fmaf(dy[n], wv[i], dxv[i]);
-                    dw[n][i] = fmaf(dy[n], xv[i], dw[n][i]);
+                    for (int i = 0; i < kVec; ++i) {
+                        dxv[i] = fmaf(dy[n], wv[i], dxv[i]);
+                        dw[n][i] = fmaf(dy[n], xv[i], dw[n][i]);
+                    }
+                }
+                store_bf16_vec_bwd<kVec>(a.dx_bf16_io + off, dxv);
+            } else {
+#pragma unroll
+                for (int n = 0; n < kN; ++n) {
+#pragma unroll
+                    for (int i = 0; i < kVec; ++i) {
+                        dw[n][i] = fmaf(dy[n], xv[i], dw[n][i]);
+                    }
                 }
             }
-            store_bf16_vec_bwd<kVec>(a.dx_bf16_io + off, dxv);
         }
     }
 
@@ -2751,10 +2762,10 @@ template <int kN, int kVec>
     if (a.rows <= 0) {
         return true;
     }
+    const bool do_dx = (a.dx_bf16_io != nullptr);
     if ((a.width & 7) != 0 || a.width <= 0 || a.width > 1024 || a.dy_f32 == nullptr ||
-        a.x_bf16 == nullptr || a.w_bf16 == nullptr || a.dx_bf16_io == nullptr ||
-        a.dw_f32_io == nullptr || !al16_bwd(a.x_bf16) || !al16_bwd(a.w_bf16) ||
-        !al16_bwd(a.dx_bf16_io)) {
+        a.x_bf16 == nullptr || a.dw_f32_io == nullptr || !al16_bwd(a.x_bf16) ||
+        (do_dx && (a.w_bf16 == nullptr || !al16_bwd(a.w_bf16) || !al16_bwd(a.dx_bf16_io)))) {
         return false;
     }
     constexpr int kRowsPerCta = kVec;
@@ -3486,7 +3497,10 @@ void v72_model_backward_and_loss(
     const bool has_action_head =
         (has_ext_dl || has_pol_loss || has_q_loss || has_q_rk4 || has_q_rk4_opp || has_q_pair ||
          has_regret_grad || has_cand_target || has_q_pub_rank4);
-    const bool gh200_direct_store_d_enc = (use_gh200 && has_action_head && (W & 7) == 0);
+    const bool has_scorer_trunk_grad =
+        (has_ext_dl || has_pol_loss || has_q_loss || has_q_rk4 || has_q_rk4_opp || has_q_pair ||
+         has_regret_grad || (has_cand_target && !tgt.cand_target_stop_grad) || has_q_pub_rank4);
+    const bool gh200_direct_store_d_enc = (use_gh200 && has_scorer_trunk_grad && (W & 7) == 0);
     if (!gh200_direct_store_d_enc) {
         detail::ck_cuda(
             cudaMemsetAsync(ws.d_encoded_f32, 0, rw_elems * sizeof(float), stream),
@@ -3495,6 +3509,7 @@ void v72_model_backward_and_loss(
     }
     if (has_action_head) {
         const int tc_gemm = use_gh200 ? gh200_bucket_tc(TC, ws.max_cands) : TC;
+        bool wrote_d_sc_mid = false;
         if (cfg.is_priv_qcritic && cfg.enable_dist_q_rank4 && params.bf16.w_q_rank4 != nullptr &&
             !has_ext_dl) {
             const bool has_dist_q = (has_q_loss || has_q_rk4 || has_q_pair);
@@ -3529,7 +3544,6 @@ void v72_model_backward_and_loss(
                     v72_dist_q_active_scales_kernel<<<1U, 256U, 0U, stream>>>(sa);
                 }
             }
-            bool wrote_d_sc_mid = false;
             if (has_dist_q) {
                 const float inv_b = 1.0F / static_cast<float>(B);
                 const float* eff_lane_lam = (tgt.q_lane_lambda_opt != nullptr)
@@ -3748,9 +3762,9 @@ void v72_model_backward_and_loss(
                         wrote_d_sc_mid ? 1.0F : 0.0F
                     );
                 }
+                wrote_d_sc_mid = true;
             }
         } else {
-            bool wrote_d_sc_mid = false;
             const bool has_main_scalar = (has_ext_dl || has_pol_loss || has_q_loss || has_q_pair);
             if (has_main_scalar) {
                 const float* d_logits_src = ws.d_logits_f32;
@@ -3895,16 +3909,17 @@ void v72_model_backward_and_loss(
                      TC,
                      tgt.cand_target_weight}
                 );
+                const bool ct_stop_grad = tgt.cand_target_stop_grad;
                 if (!try_launch_small_out_proj_bwd<4, 4>(
                         {ws.d_cand_target_f32,
                          ws.sc_mid_act,
                          params.bf16.w_cand_target,
-                         ws.d_sc_mid_act,
+                         ct_stop_grad ? nullptr : ws.d_sc_mid_act,
                          params.grad.w_cand_target,
                          params.grad.b_cand_target,
                          TC,
                          W,
-                         wrote_d_sc_mid},
+                         ct_stop_grad ? false : wrote_d_sc_mid},
                         stream
                     )) {
                     v72_reduce_bias_f32_kernel<<<4U, 256U, 0U, stream>>>(
@@ -3940,18 +3955,22 @@ void v72_model_backward_and_loss(
                         ws.sc_mid_act,
                         params.grad.w_cand_target
                     );
-                    detail::gemm_dx_bf16(
-                        ws,
-                        tc_gemm,
-                        kV73CandTargetDim,
-                        W,
-                        dct_bf16,
-                        params.bf16.w_cand_target,
-                        ws.d_sc_mid_act,
-                        wrote_d_sc_mid ? 1.0F : 0.0F
-                    );
+                    if (!ct_stop_grad) {
+                        detail::gemm_dx_bf16(
+                            ws,
+                            tc_gemm,
+                            kV73CandTargetDim,
+                            W,
+                            dct_bf16,
+                            params.bf16.w_cand_target,
+                            ws.d_sc_mid_act,
+                            wrote_d_sc_mid ? 1.0F : 0.0F
+                        );
+                    }
                 }
-                wrote_d_sc_mid = true;
+                if (!ct_stop_grad) {
+                    wrote_d_sc_mid = true;
+                }
             }
             if (has_q_pub_rank4) {
                 if (!try_launch_small_out_proj_bwd<4, 4>(
@@ -4013,361 +4032,395 @@ void v72_model_backward_and_loss(
             }
         }
 
-        // Deep 2nd scorer layer backward (residual + SiLU)
-        run_silu_bias_bwd(
-            ws.sc_mid_pre,
-            ws.d_sc_mid_act,
-            ws.d_sc_mid_pre,
-            params.grad.b_scorer_mid,
-            TC,
-            W
-        );
-        if (use_gh200 && tc_gemm > TC) {
-            detail::ck_cuda(
-                cudaMemsetAsync(
-                    ws.d_sc_mid_pre + static_cast<Sz>(TC) * wu,
-                    0,
-                    static_cast<Sz>(tc_gemm - TC) * wu * sizeof(Bf16),
-                    stream
-                ),
-                "v72 gh200 zero d_sc_mid_pre pad"
-            );
-        }
-        detail::gemm_dw_bf16_accum_f32(
-            ws,
-            tc_gemm,
-            W,
-            W,
-            ws.d_sc_mid_pre,
-            ws.sc_hact,
-            params.grad.w_scorer_mid
-        );
-        if (use_sm120) {
-            sm120::lt_gemm_bf16_sm120(
-                ws,
-                CUBLAS_OP_N,
-                CUBLAS_OP_N,
-                W,
+        // Deep 2nd scorer layer backward (residual + SiLU); skipped if every active head was stop-grad.
+        if (wrote_d_sc_mid) {
+            run_silu_bias_bwd(
+                ws.sc_mid_pre,
+                ws.d_sc_mid_act,
+                ws.d_sc_mid_pre,
+                params.grad.b_scorer_mid,
                 TC,
-                W,
-                params.bf16.w_scorer_mid,
-                W,
-                ws.d_sc_mid_pre,
-                W,
-                ws.d_sc_mid_pre,
-                ws.d_sc_hact,
-                W,
-                CUDA_R_16BF,
-                1.0F,
-                stream
-            );
-        } else if (use_gh200) {
-            gh200::lt_gemm_bf16_gh200(
-                ws,
-                CUBLAS_OP_N,
-                CUBLAS_OP_N,
-                W,
-                tc_gemm,
-                W,
-                params.bf16.w_scorer_mid,
-                W,
-                ws.d_sc_mid_pre,
-                W,
-                ws.d_sc_mid_pre,
-                ws.d_sc_hact,
-                W,
-                CUDA_R_16BF,
-                1.0F,
-                stream
-            );
-        } else {
-            detail::gemm_dx_bf16(
-                ws,
-                TC,
-                W,
-                W,
-                ws.d_sc_mid_pre,
-                params.bf16.w_scorer_mid,
-                ws.d_sc_hact
-            );
-            // Add residual skip from sc_mid_pre into d_sc_hact
-            launch_v72_bf16_add(
-                ws.d_sc_hact,
-                ws.d_sc_mid_pre,
-                ws.d_sc_hact,
-                static_cast<Sz>(TC) * static_cast<Sz>(W),
-                stream
-            );
-        }
-
-        const bool has_hero =
-            (cfg.is_v73_wire() && params.bf16.w_hero_seat != nullptr &&
-             ws.d_hero_seat_proj_bf16 != nullptr && ws.d_hero_seat_proj_f32 != nullptr);
-        const bool has_cf =
-            (cfg.is_v73_wire() && params.grad.w_cand_feat != nullptr &&
-             in.cand_feat_bf16 != nullptr);
-
-        if (use_gh200 && (W & 63) == 0 && W >= 64 && al16_bwd(ws.sc_hpre) &&
-            al16_bwd(ws.d_sc_hact) && al16_bwd(ws.d_tile_prim_bf16) &&
-            al16_bwd(ws.d_tile_edit_bf16) && al16_bwd(ws.d_seat_proj_bf16) &&
-            al16_bwd(ws.d_glob_proj_bf16) && (!has_hero || al16_bwd(ws.d_hero_seat_proj_bf16)) &&
-            al16_bwd(params.grad.kind_emb) && al16_bwd(params.grad.scal_emb) &&
-            al16_bwd(params.grad.null_prim) && al16_bwd(params.grad.null_seat) &&
-            al16_bwd(params.grad.edit_cnt_emb) && al16_bwd(params.grad.edit_red_emb) &&
-            al16_bwd(params.grad.b_scorer) &&
-            (!cfg.is_v73_wire() || al16_bwd(params.grad.chi_geom_emb)) &&
-            (!has_cf || (al16_bwd(params.grad.w_cand_feat) && al16_bwd(in.cand_feat_bf16)))) {
-            // GH200-isolated 4-warp cooperative uint4 EditScorer backward -> direct BF16 outputs.
-            // 100% single-pass (kFaceSlots=28), 37.0 KiB SMEM -> 6 CTAs/SM, red.global.v4.f32!
-            ensure_edit_scorer_fused_smem_carveout(cur_dev, stream);
-            const unsigned int gy = static_cast<unsigned int>((W + 127) / 128);
-            const int sm_cnt = query_cur_sm_count_bwd(cur_dev);
-            const int max_gx = std::max(1, (sm_cnt * 6) / std::max(1, static_cast<int>(gy)));
-            const unsigned int gx = static_cast<unsigned int>((B < max_gx) ? B : max_gx);
-            EditScorerBwdFusedBf16Args eargs{};
-            eargs.batch = B;
-            eargs.width = W;
-            eargs.desc_i8 = in.desc_i8;
-            eargs.offsets = in.offsets;
-            eargs.legal_count = in.legal_count;
-            eargs.h_pre = ws.sc_hpre;
-            eargs.d_h_act = ws.d_sc_hact;
-            eargs.d_tile_prim_bf16_out = ws.d_tile_prim_bf16;
-            eargs.d_tile_edit_bf16_out = ws.d_tile_edit_bf16;
-            eargs.d_seat_proj_bf16_out = ws.d_seat_proj_bf16;
-            eargs.d_glob_proj_bf16_out = ws.d_glob_proj_bf16;
-            eargs.d_hero_seat_proj_bf16_out = has_hero ? ws.d_hero_seat_proj_bf16 : nullptr;
-            eargs.d_kind_emb_f32_io = params.grad.kind_emb;
-            eargs.d_scal_emb_f32_io = params.grad.scal_emb;
-            eargs.d_null_prim_f32_io = params.grad.null_prim;
-            eargs.d_null_seat_f32_io = params.grad.null_seat;
-            eargs.d_edit_cnt_emb_f32_io = params.grad.edit_cnt_emb;
-            eargs.d_edit_red_emb_f32_io = params.grad.edit_red_emb;
-            eargs.d_chi_geom_emb_f32_io = cfg.is_v73_wire() ? params.grad.chi_geom_emb : nullptr;
-            eargs.d_w_cand_feat_f32_io = has_cf ? params.grad.w_cand_feat : nullptr;
-            eargs.cand_feat_bf16 = has_cf ? in.cand_feat_bf16 : nullptr;
-            eargs.d_b_scorer_f32_io = params.grad.b_scorer;
-            v72_edit_scorer_bwd_fused_bf16_kernel<<<dim3(gx, gy, 1U), 128U, 0U, stream>>>(eargs);
-            detail::ck_cuda(cudaGetLastError(), "v72_edit_scorer_bwd_fused_bf16");
-        } else {
-            // Zero FP32 projection grads before edit_scorer_bwd
-            detail::ck_cuda(
-                cudaMemsetAsync(ws.d_tile_prim_f32, 0, static_cast<Sz>(B) * 34U * wu * 4U, stream),
-                "v72 zero dtp"
-            );
-            detail::ck_cuda(
-                cudaMemsetAsync(ws.d_tile_edit_f32, 0, static_cast<Sz>(B) * 34U * wu * 4U, stream),
-                "v72 zero dte"
-            );
-            detail::ck_cuda(
-                cudaMemsetAsync(ws.d_seat_proj_f32, 0, static_cast<Sz>(B) * 4U * wu * 4U, stream),
-                "v72 zero dsp"
-            );
-            detail::ck_cuda(
-                cudaMemsetAsync(ws.d_glob_proj_f32, 0, static_cast<Sz>(B) * wu * 4U, stream),
-                "v72 zero dgp"
-            );
-            if (has_hero) {
-                detail::ck_cuda(
-                    cudaMemsetAsync(
-                        ws.d_hero_seat_proj_f32,
-                        0,
-                        static_cast<Sz>(B) * wu * 4U,
-                        stream
-                    ),
-                    "v72 zero dhsp"
-                );
-            }
-            EditScorerV72BwdViews ebv{};
-            ebv.desc_i8 = in.desc_i8;
-            ebv.offsets = in.offsets;
-            ebv.legal_count = in.legal_count;
-            ebv.h_pre = ws.sc_hpre;
-            ebv.d_h_act = ws.d_sc_hact;
-            ebv.d_tile_prim_f32_io = ws.d_tile_prim_f32;
-            ebv.d_tile_edit_f32_io = ws.d_tile_edit_f32;
-            ebv.d_seat_proj_f32_io = ws.d_seat_proj_f32;
-            ebv.d_glob_proj_f32_io = ws.d_glob_proj_f32;
-            ebv.d_hero_seat_proj_f32_io = has_hero ? ws.d_hero_seat_proj_f32 : nullptr;
-            ebv.d_kind_emb_f32_io = params.grad.kind_emb;
-            ebv.d_scal_emb_f32_io = params.grad.scal_emb;
-            ebv.d_null_prim_f32_io = params.grad.null_prim;
-            ebv.d_null_seat_f32_io = params.grad.null_seat;
-            ebv.d_edit_cnt_emb_f32_io = params.grad.edit_cnt_emb;
-            ebv.d_edit_red_emb_f32_io = params.grad.edit_red_emb;
-            ebv.d_chi_geom_emb_f32_io = cfg.is_v73_wire() ? params.grad.chi_geom_emb : nullptr;
-            ebv.d_w_cand_feat_f32_io = has_cf ? params.grad.w_cand_feat : nullptr;
-            ebv.cand_feat_bf16 = has_cf ? in.cand_feat_bf16 : nullptr;
-            ebv.d_b_scorer_f32_io = params.grad.b_scorer;
-
-            if (!(use_gh200 && gh200::try_launch_v72_edit_scorer_bwd_gh200({B, W}, ebv, stream))) {
-                launch_v72_edit_scorer_bwd({B, W}, ebv, stream);
-            }
-
-            run_f32_to_bf16(ws.d_tile_prim_f32, ws.d_tile_prim_bf16, static_cast<Sz>(B) * 34U * wu);
-            run_f32_to_bf16(ws.d_tile_edit_f32, ws.d_tile_edit_bf16, static_cast<Sz>(B) * 34U * wu);
-            run_f32_to_bf16(ws.d_seat_proj_f32, ws.d_seat_proj_bf16, static_cast<Sz>(B) * 4U * wu);
-            run_f32_to_bf16(ws.d_glob_proj_f32, ws.d_glob_proj_bf16, static_cast<Sz>(B) * wu);
-            if (has_hero) {
-                run_f32_to_bf16(
-                    ws.d_hero_seat_proj_f32,
-                    ws.d_hero_seat_proj_bf16,
-                    static_cast<Sz>(B) * wu
-                );
-            }
-        }
-
-        if (has_hero) {
-            const Sz tot_v8 = static_cast<Sz>(B) * static_cast<Sz>(W >> 3);
-            const unsigned int blk_hs = static_cast<unsigned int>((tot_v8 + 255U) / 256U);
-            v72_bwd_extract_hero_seat_kernel<<<blk_hs, 256U, 0U, stream>>>(
-                ws.seats,
-                ws.d_tmp_w0,
-                B,
                 W
             );
-        }
-        if (use_stream_dw) {
-            detail::ck_cuda(
-                cudaEventRecord(ws.gh200_exec.ev_aux_ready, stream),
-                "v72 gh200 scorer dw ready"
-            );
-            detail::ck_cuda(
-                cudaStreamWaitEvent(dw_stream, ws.gh200_exec.ev_aux_ready, 0U),
-                "v72 gh200 scorer dw wait"
-            );
-        }
-        run_dw_gemm(
-            B * 34,
-            W,
-            W,
-            ws.d_tile_prim_bf16,
-            ws.tiles,
-            params.grad.w_tile_prim,
-            dw_stream
-        );
-        run_dw_gemm(
-            B * 34,
-            W,
-            W,
-            ws.d_tile_edit_bf16,
-            ws.tiles,
-            params.grad.w_tile_edit,
-            dw_stream
-        );
-        run_dw_gemm(B * 4, W, W, ws.d_seat_proj_bf16, ws.seats, params.grad.w_seat, dw_stream);
-        run_dw_gemm(B, W, W, ws.d_glob_proj_bf16, ws.glob, params.grad.w_glob, dw_stream);
-        if (has_hero) {
-            run_dw_gemm(
-                B,
-                W,
-                W,
-                ws.d_hero_seat_proj_bf16,
-                ws.d_tmp_w0,
-                params.grad.w_hero_seat,
-                dw_stream
-            );
-        }
-        if (use_stream_dw) {
-            detail::ck_cuda(
-                cudaEventRecord(ws.gh200_exec.ev_dw_chunk_done, dw_stream),
-                "v72 gh200 scorer dw done"
-            );
-        }
-
-        detail::gemm_dx_bf16(
-            ws,
-            B * 34,
-            W,
-            W,
-            ws.d_tile_prim_bf16,
-            params.bf16.w_tile_prim,
-            ws.d_tiles_bf16,
-            0.0F
-        );
-        detail::gemm_dx_bf16(
-            ws,
-            B * 34,
-            W,
-            W,
-            ws.d_tile_edit_bf16,
-            params.bf16.w_tile_edit,
-            ws.d_tiles_bf16,
-            1.0F
-        );
-        detail::gemm_dx_bf16(
-            ws,
-            B * 4,
-            W,
-            W,
-            ws.d_seat_proj_bf16,
-            params.bf16.w_seat,
-            ws.d_seats_bf16,
-            0.0F
-        );
-        detail::gemm_dx_bf16(
-            ws,
-            B,
-            W,
-            W,
-            ws.d_glob_proj_bf16,
-            params.bf16.w_glob,
-            ws.d_glob_bf16,
-            0.0F
-        );
-        if (has_hero) {
-            detail::gemm_dx_bf16(
+            if (use_gh200 && tc_gemm > TC) {
+                detail::ck_cuda(
+                    cudaMemsetAsync(
+                        ws.d_sc_mid_pre + static_cast<Sz>(TC) * wu,
+                        0,
+                        static_cast<Sz>(tc_gemm - TC) * wu * sizeof(Bf16),
+                        stream
+                    ),
+                    "v72 gh200 zero d_sc_mid_pre pad"
+                );
+            }
+            detail::gemm_dw_bf16_accum_f32(
                 ws,
-                B,
+                tc_gemm,
                 W,
                 W,
-                ws.d_hero_seat_proj_bf16,
-                params.bf16.w_hero_seat,
-                ws.d_tmp_w1,
-                0.0F
+                ws.d_sc_mid_pre,
+                ws.sc_hact,
+                params.grad.w_scorer_mid
             );
-        }
-        if (gh200_direct_store_d_enc) {
-            const unsigned int blk_y = static_cast<unsigned int>((39 * (W >> 3) + 255) / 256);
-            v72_scatter_store_slices_kernel<<<
-                dim3(static_cast<unsigned int>(B), blk_y),
-                256U,
-                0U,
-                stream>>>(
-                B,
-                W,
-                ws.d_tiles_bf16,
-                ws.d_seats_bf16,
-                ws.d_glob_bf16,
-                ws.d_encoded_f32,
-                has_hero ? ws.d_tmp_w1 : nullptr
-            );
-            detail::ck_cuda(cudaGetLastError(), "v72_scatter_store_slices");
-        } else {
-            launch_v72_scatter_add_slices(
-                B,
-                W,
-                {ws.d_tiles_bf16, ws.d_seats_bf16, ws.d_glob_bf16, ws.d_encoded_f32},
-                stream
-            );
+            if (use_sm120) {
+                sm120::lt_gemm_bf16_sm120(
+                    ws,
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_N,
+                    W,
+                    TC,
+                    W,
+                    params.bf16.w_scorer_mid,
+                    W,
+                    ws.d_sc_mid_pre,
+                    W,
+                    ws.d_sc_mid_pre,
+                    ws.d_sc_hact,
+                    W,
+                    CUDA_R_16BF,
+                    1.0F,
+                    stream
+                );
+            } else if (use_gh200) {
+                gh200::lt_gemm_bf16_gh200(
+                    ws,
+                    CUBLAS_OP_N,
+                    CUBLAS_OP_N,
+                    W,
+                    tc_gemm,
+                    W,
+                    params.bf16.w_scorer_mid,
+                    W,
+                    ws.d_sc_mid_pre,
+                    W,
+                    ws.d_sc_mid_pre,
+                    ws.d_sc_hact,
+                    W,
+                    CUDA_R_16BF,
+                    1.0F,
+                    stream
+                );
+            } else {
+                detail::gemm_dx_bf16(
+                    ws,
+                    TC,
+                    W,
+                    W,
+                    ws.d_sc_mid_pre,
+                    params.bf16.w_scorer_mid,
+                    ws.d_sc_hact
+                );
+                // Add residual skip from sc_mid_pre into d_sc_hact
+                launch_v72_bf16_add(
+                    ws.d_sc_hact,
+                    ws.d_sc_mid_pre,
+                    ws.d_sc_hact,
+                    static_cast<Sz>(TC) * static_cast<Sz>(W),
+                    stream
+                );
+            }
+
+            const bool has_hero =
+                (cfg.is_v73_wire() && params.bf16.w_hero_seat != nullptr &&
+                 ws.d_hero_seat_proj_bf16 != nullptr && ws.d_hero_seat_proj_f32 != nullptr);
+            const bool has_cf =
+                (cfg.is_v73_wire() && params.grad.w_cand_feat != nullptr &&
+                 in.cand_feat_bf16 != nullptr);
+
+            if (use_gh200 && (W & 63) == 0 && W >= 64 && al16_bwd(ws.sc_hpre) &&
+                al16_bwd(ws.d_sc_hact) && al16_bwd(ws.d_tile_prim_bf16) &&
+                al16_bwd(ws.d_tile_edit_bf16) && al16_bwd(ws.d_seat_proj_bf16) &&
+                al16_bwd(ws.d_glob_proj_bf16) &&
+                (!has_hero || al16_bwd(ws.d_hero_seat_proj_bf16)) &&
+                al16_bwd(params.grad.kind_emb) && al16_bwd(params.grad.scal_emb) &&
+                al16_bwd(params.grad.null_prim) && al16_bwd(params.grad.null_seat) &&
+                al16_bwd(params.grad.edit_cnt_emb) && al16_bwd(params.grad.edit_red_emb) &&
+                al16_bwd(params.grad.b_scorer) &&
+                (!cfg.is_v73_wire() || al16_bwd(params.grad.chi_geom_emb)) &&
+                (!has_cf || (al16_bwd(params.grad.w_cand_feat) && al16_bwd(in.cand_feat_bf16)))) {
+                // GH200-isolated 4-warp cooperative uint4 EditScorer backward -> direct BF16 outputs.
+                // 100% single-pass (kFaceSlots=28), 37.0 KiB SMEM -> 6 CTAs/SM, red.global.v4.f32!
+                ensure_edit_scorer_fused_smem_carveout(cur_dev, stream);
+                const unsigned int gy = static_cast<unsigned int>((W + 127) / 128);
+                const int sm_cnt = query_cur_sm_count_bwd(cur_dev);
+                const int max_gx = std::max(1, (sm_cnt * 6) / std::max(1, static_cast<int>(gy)));
+                const unsigned int gx = static_cast<unsigned int>((B < max_gx) ? B : max_gx);
+                EditScorerBwdFusedBf16Args eargs{};
+                eargs.batch = B;
+                eargs.width = W;
+                eargs.desc_i8 = in.desc_i8;
+                eargs.offsets = in.offsets;
+                eargs.legal_count = in.legal_count;
+                eargs.h_pre = ws.sc_hpre;
+                eargs.d_h_act = ws.d_sc_hact;
+                eargs.d_tile_prim_bf16_out = ws.d_tile_prim_bf16;
+                eargs.d_tile_edit_bf16_out = ws.d_tile_edit_bf16;
+                eargs.d_seat_proj_bf16_out = ws.d_seat_proj_bf16;
+                eargs.d_glob_proj_bf16_out = ws.d_glob_proj_bf16;
+                eargs.d_hero_seat_proj_bf16_out = has_hero ? ws.d_hero_seat_proj_bf16 : nullptr;
+                eargs.d_kind_emb_f32_io = params.grad.kind_emb;
+                eargs.d_scal_emb_f32_io = params.grad.scal_emb;
+                eargs.d_null_prim_f32_io = params.grad.null_prim;
+                eargs.d_null_seat_f32_io = params.grad.null_seat;
+                eargs.d_edit_cnt_emb_f32_io = params.grad.edit_cnt_emb;
+                eargs.d_edit_red_emb_f32_io = params.grad.edit_red_emb;
+                eargs.d_chi_geom_emb_f32_io =
+                    cfg.is_v73_wire() ? params.grad.chi_geom_emb : nullptr;
+                eargs.d_w_cand_feat_f32_io = has_cf ? params.grad.w_cand_feat : nullptr;
+                eargs.cand_feat_bf16 = has_cf ? in.cand_feat_bf16 : nullptr;
+                eargs.d_b_scorer_f32_io = params.grad.b_scorer;
+                v72_edit_scorer_bwd_fused_bf16_kernel<<<dim3(gx, gy, 1U), 128U, 0U, stream>>>(
+                    eargs
+                );
+                detail::ck_cuda(cudaGetLastError(), "v72_edit_scorer_bwd_fused_bf16");
+            } else {
+                // Zero FP32 projection grads before edit_scorer_bwd
+                detail::ck_cuda(
+                    cudaMemsetAsync(
+                        ws.d_tile_prim_f32,
+                        0,
+                        static_cast<Sz>(B) * 34U * wu * 4U,
+                        stream
+                    ),
+                    "v72 zero dtp"
+                );
+                detail::ck_cuda(
+                    cudaMemsetAsync(
+                        ws.d_tile_edit_f32,
+                        0,
+                        static_cast<Sz>(B) * 34U * wu * 4U,
+                        stream
+                    ),
+                    "v72 zero dte"
+                );
+                detail::ck_cuda(
+                    cudaMemsetAsync(
+                        ws.d_seat_proj_f32,
+                        0,
+                        static_cast<Sz>(B) * 4U * wu * 4U,
+                        stream
+                    ),
+                    "v72 zero dsp"
+                );
+                detail::ck_cuda(
+                    cudaMemsetAsync(ws.d_glob_proj_f32, 0, static_cast<Sz>(B) * wu * 4U, stream),
+                    "v72 zero dgp"
+                );
+                if (has_hero) {
+                    detail::ck_cuda(
+                        cudaMemsetAsync(
+                            ws.d_hero_seat_proj_f32,
+                            0,
+                            static_cast<Sz>(B) * wu * 4U,
+                            stream
+                        ),
+                        "v72 zero dhsp"
+                    );
+                }
+                EditScorerV72BwdViews ebv{};
+                ebv.desc_i8 = in.desc_i8;
+                ebv.offsets = in.offsets;
+                ebv.legal_count = in.legal_count;
+                ebv.h_pre = ws.sc_hpre;
+                ebv.d_h_act = ws.d_sc_hact;
+                ebv.d_tile_prim_f32_io = ws.d_tile_prim_f32;
+                ebv.d_tile_edit_f32_io = ws.d_tile_edit_f32;
+                ebv.d_seat_proj_f32_io = ws.d_seat_proj_f32;
+                ebv.d_glob_proj_f32_io = ws.d_glob_proj_f32;
+                ebv.d_hero_seat_proj_f32_io = has_hero ? ws.d_hero_seat_proj_f32 : nullptr;
+                ebv.d_kind_emb_f32_io = params.grad.kind_emb;
+                ebv.d_scal_emb_f32_io = params.grad.scal_emb;
+                ebv.d_null_prim_f32_io = params.grad.null_prim;
+                ebv.d_null_seat_f32_io = params.grad.null_seat;
+                ebv.d_edit_cnt_emb_f32_io = params.grad.edit_cnt_emb;
+                ebv.d_edit_red_emb_f32_io = params.grad.edit_red_emb;
+                ebv.d_chi_geom_emb_f32_io = cfg.is_v73_wire() ? params.grad.chi_geom_emb : nullptr;
+                ebv.d_w_cand_feat_f32_io = has_cf ? params.grad.w_cand_feat : nullptr;
+                ebv.cand_feat_bf16 = has_cf ? in.cand_feat_bf16 : nullptr;
+                ebv.d_b_scorer_f32_io = params.grad.b_scorer;
+
+                if (!(use_gh200 &&
+                      gh200::try_launch_v72_edit_scorer_bwd_gh200({B, W}, ebv, stream))) {
+                    launch_v72_edit_scorer_bwd({B, W}, ebv, stream);
+                }
+
+                run_f32_to_bf16(
+                    ws.d_tile_prim_f32,
+                    ws.d_tile_prim_bf16,
+                    static_cast<Sz>(B) * 34U * wu
+                );
+                run_f32_to_bf16(
+                    ws.d_tile_edit_f32,
+                    ws.d_tile_edit_bf16,
+                    static_cast<Sz>(B) * 34U * wu
+                );
+                run_f32_to_bf16(
+                    ws.d_seat_proj_f32,
+                    ws.d_seat_proj_bf16,
+                    static_cast<Sz>(B) * 4U * wu
+                );
+                run_f32_to_bf16(ws.d_glob_proj_f32, ws.d_glob_proj_bf16, static_cast<Sz>(B) * wu);
+                if (has_hero) {
+                    run_f32_to_bf16(
+                        ws.d_hero_seat_proj_f32,
+                        ws.d_hero_seat_proj_bf16,
+                        static_cast<Sz>(B) * wu
+                    );
+                }
+            }
+
             if (has_hero) {
                 const Sz tot_v8 = static_cast<Sz>(B) * static_cast<Sz>(W >> 3);
                 const unsigned int blk_hs = static_cast<unsigned int>((tot_v8 + 255U) / 256U);
-                v72_scatter_hero_seat_grad_kernel<<<blk_hs, 256U, 0U, stream>>>(
-                    ws.d_tmp_w1,
-                    ws.d_encoded_f32,
+                v72_bwd_extract_hero_seat_kernel<<<blk_hs, 256U, 0U, stream>>>(
+                    ws.seats,
+                    ws.d_tmp_w0,
                     B,
                     W
                 );
             }
-        }
-        if (use_stream_dw) {
-            // Join scorer dW before downstream belief heads reuse d_tile_prim_bf16 / d_tile_edit_bf16.
-            detail::ck_cuda(
-                cudaStreamWaitEvent(stream, ws.gh200_exec.ev_dw_chunk_done, 0U),
-                "v72 gh200 scorer dw join"
+            if (use_stream_dw) {
+                detail::ck_cuda(
+                    cudaEventRecord(ws.gh200_exec.ev_aux_ready, stream),
+                    "v72 gh200 scorer dw ready"
+                );
+                detail::ck_cuda(
+                    cudaStreamWaitEvent(dw_stream, ws.gh200_exec.ev_aux_ready, 0U),
+                    "v72 gh200 scorer dw wait"
+                );
+            }
+            run_dw_gemm(
+                B * 34,
+                W,
+                W,
+                ws.d_tile_prim_bf16,
+                ws.tiles,
+                params.grad.w_tile_prim,
+                dw_stream
             );
-            dw_join_guard.pending = false;
+            run_dw_gemm(
+                B * 34,
+                W,
+                W,
+                ws.d_tile_edit_bf16,
+                ws.tiles,
+                params.grad.w_tile_edit,
+                dw_stream
+            );
+            run_dw_gemm(B * 4, W, W, ws.d_seat_proj_bf16, ws.seats, params.grad.w_seat, dw_stream);
+            run_dw_gemm(B, W, W, ws.d_glob_proj_bf16, ws.glob, params.grad.w_glob, dw_stream);
+            if (has_hero) {
+                run_dw_gemm(
+                    B,
+                    W,
+                    W,
+                    ws.d_hero_seat_proj_bf16,
+                    ws.d_tmp_w0,
+                    params.grad.w_hero_seat,
+                    dw_stream
+                );
+            }
+            if (use_stream_dw) {
+                detail::ck_cuda(
+                    cudaEventRecord(ws.gh200_exec.ev_dw_chunk_done, dw_stream),
+                    "v72 gh200 scorer dw done"
+                );
+            }
+
+            detail::gemm_dx_bf16(
+                ws,
+                B * 34,
+                W,
+                W,
+                ws.d_tile_prim_bf16,
+                params.bf16.w_tile_prim,
+                ws.d_tiles_bf16,
+                0.0F
+            );
+            detail::gemm_dx_bf16(
+                ws,
+                B * 34,
+                W,
+                W,
+                ws.d_tile_edit_bf16,
+                params.bf16.w_tile_edit,
+                ws.d_tiles_bf16,
+                1.0F
+            );
+            detail::gemm_dx_bf16(
+                ws,
+                B * 4,
+                W,
+                W,
+                ws.d_seat_proj_bf16,
+                params.bf16.w_seat,
+                ws.d_seats_bf16,
+                0.0F
+            );
+            detail::gemm_dx_bf16(
+                ws,
+                B,
+                W,
+                W,
+                ws.d_glob_proj_bf16,
+                params.bf16.w_glob,
+                ws.d_glob_bf16,
+                0.0F
+            );
+            if (has_hero) {
+                detail::gemm_dx_bf16(
+                    ws,
+                    B,
+                    W,
+                    W,
+                    ws.d_hero_seat_proj_bf16,
+                    params.bf16.w_hero_seat,
+                    ws.d_tmp_w1,
+                    0.0F
+                );
+            }
+            if (gh200_direct_store_d_enc) {
+                const unsigned int blk_y = static_cast<unsigned int>((39 * (W >> 3) + 255) / 256);
+                v72_scatter_store_slices_kernel<<<
+                    dim3(static_cast<unsigned int>(B), blk_y),
+                    256U,
+                    0U,
+                    stream>>>(
+                    B,
+                    W,
+                    ws.d_tiles_bf16,
+                    ws.d_seats_bf16,
+                    ws.d_glob_bf16,
+                    ws.d_encoded_f32,
+                    has_hero ? ws.d_tmp_w1 : nullptr
+                );
+                detail::ck_cuda(cudaGetLastError(), "v72_scatter_store_slices");
+            } else {
+                launch_v72_scatter_add_slices(
+                    B,
+                    W,
+                    {ws.d_tiles_bf16, ws.d_seats_bf16, ws.d_glob_bf16, ws.d_encoded_f32},
+                    stream
+                );
+                if (has_hero) {
+                    const Sz tot_v8 = static_cast<Sz>(B) * static_cast<Sz>(W >> 3);
+                    const unsigned int blk_hs = static_cast<unsigned int>((tot_v8 + 255U) / 256U);
+                    v72_scatter_hero_seat_grad_kernel<<<blk_hs, 256U, 0U, stream>>>(
+                        ws.d_tmp_w1,
+                        ws.d_encoded_f32,
+                        B,
+                        W
+                    );
+                }
+            }
+            if (use_stream_dw) {
+                // Join scorer dW before downstream belief heads reuse d_tile_prim_bf16 / d_tile_edit_bf16.
+                detail::ck_cuda(
+                    cudaStreamWaitEvent(stream, ws.gh200_exec.ev_dw_chunk_done, 0U),
+                    "v72 gh200 scorer dw join"
+                );
+                dw_join_guard.pending = false;
+            }
         }
     }
 

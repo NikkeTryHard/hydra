@@ -50,6 +50,9 @@ HL_GAUSS_SIGMA: float = 1800.0
 SCORE_UNIT_PTS: float = 100.0
 ACTION_KIND_COUNT: int = 13
 SCALAR_FLAG_COUNT: int = 14
+READOUT_GLOB_SLOTS: int = 4
+READOUT_MODE_EDIT: str = "edit_scorer"
+READOUT_MODE_PER_TILE: str = "per_tile"
 K_SUBS_PER_BLK: int = 4
 MAX_ATTNRES_SOURCES: int = 8
 RED5_FACES: tuple[int, int, int] = (4, 13, 22)
@@ -184,6 +187,8 @@ class V72ModelConfig:
     enable_cand_direct: bool = False
     enable_actor_q_pub_rank4: bool = False  # ABC-1b: Actor [4, W] on-policy Q_pub rank4 aux head
     enable_draw_cv37_head: bool = False  # VR-3 A6c: PrivQ detached 37-tile next-draw CV head
+    readout_mode: str = READOUT_MODE_EDIT  # "edit_scorer" or "per_tile" (Mikiri shared readout)
+    readout_tile_slots: int = 20  # Supported values: 16 or 20
 
     def __post_init__(self) -> None:
         if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
@@ -192,6 +197,22 @@ class V72ModelConfig:
             )
         if int(self.attnres_max_sources) < 2:
             raise ValueError(f"attnres_max_sources must be >= 2, got {self.attnres_max_sources!r}")
+        rm = str(self.readout_mode).strip().lower()
+        if rm not in (READOUT_MODE_EDIT, READOUT_MODE_PER_TILE):
+            raise ValueError(
+                f"Unsupported readout_mode={self.readout_mode!r}; "
+                f"expected {READOUT_MODE_EDIT!r} or {READOUT_MODE_PER_TILE!r}"
+            )
+        if rm != self.readout_mode:
+            object.__setattr__(self, "readout_mode", rm)
+        if int(self.readout_tile_slots) not in (16, 20):
+            raise ValueError(
+                f"Unsupported readout_tile_slots={self.readout_tile_slots!r}; expected 16 or 20"
+            )
+
+    @property
+    def uses_per_tile_readout(self) -> bool:
+        return (not self.is_priv_qcritic) and (self.readout_mode == READOUT_MODE_PER_TILE)
 
     @property
     def graph_edge_types(self) -> int:
@@ -365,6 +386,8 @@ class V72ModelConfig:
         untie_loop_norms: bool | None = None,
         attnres_max_sources: int | None = None,
         pin_prelude_attnres: bool | None = None,
+        readout_mode: str | None = None,
+        readout_tile_slots: int | None = None,
     ) -> V72ModelConfig:
         if name not in PRESETS:
             raise ValueError(f"Unknown v7.2 preset {name!r}; valid={sorted(PRESETS)}")
@@ -377,9 +400,17 @@ class V72ModelConfig:
             spec["enable_s3_equiv"] = bool(enable_s3_equiv)
         if directed_graph_bias is not None:
             spec["directed_graph_bias"] = bool(directed_graph_bias)
+        if readout_mode is not None:
+            spec["readout_mode"] = str(readout_mode)
+        if readout_tile_slots is not None:
+            spec["readout_tile_slots"] = int(readout_tile_slots)
+        eff_per_tile = (not is_priv_qcritic) and (
+            str(spec.get("readout_mode", READOUT_MODE_EDIT)).strip().lower()
+            == READOUT_MODE_PER_TILE
+        )
         if enable_cand_direct is not None:
             spec["enable_cand_direct"] = bool(enable_cand_direct)
-        elif is_priv_qcritic:
+        elif is_priv_qcritic or eff_per_tile:
             spec["enable_cand_direct"] = False
         if untie_loop_norms is not None:
             spec["untie_loop_norms"] = bool(untie_loop_norms)
@@ -728,6 +759,18 @@ def infer_model_cfg_from_ckpt(
         overrides["enable_boardmix"] = has_bm
     if base.enable_cand_direct != has_cd:
         overrides["enable_cand_direct"] = has_cd
+    meta_rm = str(metadata.get("readout_mode", "")).strip().lower() if metadata is not None else ""
+    if (not is_priv_qcritic) and (
+        ("readout.w_tile" in key_set) or (meta_rm == READOUT_MODE_PER_TILE)
+    ):
+        overrides["readout_mode"] = READOUT_MODE_PER_TILE
+        wt_sh = shapes.get("readout.w_tile")
+        if wt_sh is not None and len(wt_sh) >= 1:
+            overrides["readout_tile_slots"] = int(wt_sh[0])
+        elif metadata is not None:
+            raw_rts = str(metadata.get("readout_tile_slots", "")).strip()
+            if raw_rts.isdigit():
+                overrides["readout_tile_slots"] = int(raw_rts)
     has_untie_norms = any(k.startswith("rec.exec.1.") for k in key_set)
     if base.rec_core_len > 0 and base.rec_loops > 1 and base.untie_loop_norms != has_untie_norms:
         overrides["untie_loop_norms"] = has_untie_norms
@@ -900,7 +943,13 @@ class V72RlConfig:
     kl_ema_power: float = (
         0.0  # >0 => Ataraxos post-warmup power-law kl_ema decay (floored at kl_ema_end)
     )
+    kl_ema_g0: float = (
+        0.0  # >0 (with kl_ema_power > 0) => v8 power-law alpha_0 / (1 + g_post / g_0)^p
+    )
     kl_ema_forward: bool = True  # Forward-KL EMAgnet (arXiv:2606.23995); False => legacy Reverse-KL
+    kl_ref_frozen_bc: bool = (
+        False  # True => permanently lock KL ref to frozen BC ckpt (Reverse-KL only)
+    )
     kl_bc_beta: float = 0.0  # Pure Zero-RL
     kl_old_beta: float = 0.0
     kl_unif_beta: float = 0.0
@@ -1061,7 +1110,15 @@ class V72RlConfig:
     fork_start_gen: int = 0
     fork_ramp_gens: int = 0
     fork_min_critic_ev: float = 0.0
-    fork_ban_rii_dama: bool = True
+    fork_ban_rii_dama: bool = False
+    critic_rollout_weight: float = (
+        1.0  # Weight on rollout critic slab once TV is active (0.0 => pure TV terminal critic!)
+    )
+    tv_every_mb: bool = False  # Run TV terminal critic grad on every (ep, mb), not just last mb
+    tv_uniform_train: bool = (
+        False  # Uniform p=c_tv training ring capture (zero stratification skew)
+    )
+    cand_target_stop_grad: bool = False  # Stop-grad CandidateTarget before EditScorer trunk
     tv_critic_slots: int = 0  # 0 = off; 4 = G1-TV pending snapshots/lane (1 unif + 3 priority)
     tv_critic_cap: int = 16384  # Verified terminal ring capacity in host RAM
     tv_batch_size: int = 2048  # Fixed TV microbatch size, strictly decoupled from pack_steps!
@@ -1184,6 +1241,7 @@ class V72RlConfig:
             "clip_power",
             "clip_min",
             "kl_ema_power",
+            "kl_ema_g0",
             "kl_unif_fwd_scale_end",
             "critic_l2_init_wd",
             "actor_l2_init_wd",
@@ -1196,6 +1254,17 @@ class V72RlConfig:
             if (not math.isfinite(_fval)) or _fval < 0.0:
                 raise ValueError(
                     f"{_fname} must be finite and >= 0.0, got {getattr(self, _fname)!r}"
+                )
+        if self.kl_ref_frozen_bc:
+            if self.kl_ema_forward:
+                raise ValueError(
+                    "kl_ref_frozen_bc=True requires kl_ema_forward=False (Reverse-KL only; "
+                    "Forward-KL to BC was empirically falsified at -9.67 PL120 in F5)"
+                )
+            if int(self.ref_reset_every) > 0:
+                raise ValueError(
+                    "kl_ref_frozen_bc=True is mutually exclusive with ref_reset_every > 0 "
+                    f"(got ref_reset_every={self.ref_reset_every})"
                 )
         ks_temp = float(self.kickstart_temp)
         if (not math.isfinite(ks_temp)) or ks_temp <= 0.0:

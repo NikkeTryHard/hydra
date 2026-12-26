@@ -10,15 +10,21 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ext_eval_pool_tpu.hpp"
 #include "mahcu_tpu_belief_search.hpp"
 #include "mahcu_tpu_pool.hpp"
+#ifdef HYDRA3_HAS_BC_RUST
+#include "mahcu_tpu_bc.hpp"
+#endif
 
 namespace nb = nanobind;
+using hydra3::tpu::RiichiSnapSlot;
 using hydra3::tpu_ext::compute_eps_flat_layout;
 using hydra3::tpu_ext::Eps2DLayout;
 using hydra3::tpu_ext::Eps2DPack;
@@ -33,12 +39,20 @@ using hydra3::tpu_ext::ExtHarvestResult;
 using hydra3::tpu_ext::ExtOppKind;
 using hydra3::tpu_ext::ExtParityHelper;
 using hydra3::tpu_host::BeliefSearchPool;
+#ifdef HYDRA3_HAS_BC_RUST
+using hydra3::tpu_host::BcTpuManifestSummary;
+using hydra3::tpu_host::BcTpuPrefetcher;
+using hydra3::tpu_host::BcTpuPrefetcherConfig;
+using hydra3::tpu_host::BcTpuPrivqSlotBuffers;
+using hydra3::tpu_host::BcTpuSlotBuffers;
+#endif
 using hydra3::tpu_host::CohortBuffers;
 using hydra3::tpu_host::compute_flat_boot_layout;
 using hydra3::tpu_host::compute_flat_part4_layout;
 using hydra3::tpu_host::compute_flat_part_layout;
 using hydra3::tpu_host::compute_flat_raw_k_layout;
 using hydra3::tpu_host::compute_world_physics_batch;
+using hydra3::tpu_host::encode_safebayes_riichi_batch;
 using hydra3::tpu_host::eval_live_wall_le3_batch;
 using hydra3::tpu_host::extract_true_worlds_batch;
 using hydra3::tpu_host::ExtractTrueWorldsBatchResult;
@@ -61,6 +75,7 @@ using hydra3::tpu_host::MahCuTpuPool;
 using hydra3::tpu_host::RawKFlatBuffer;
 using hydra3::tpu_host::repair_and_validate_riichi_worlds_batch;
 using hydra3::tpu_host::RepairValidateRiichiBatchResult;
+using hydra3::tpu_host::SafeBayesRiichiBatchResult;
 using hydra3::tpu_host::sample_conserved_worlds_b1_b2;
 using hydra3::tpu_host::sample_conserved_worlds_b1_b2_batch;
 using hydra3::tpu_host::SampledWorldsResult;
@@ -70,6 +85,7 @@ using hydra3::tpu_host::SearchSlotBank;
 using hydra3::tpu_host::SliceU32;
 using hydra3::tpu_host::Stage2WaveInput;
 using hydra3::tpu_host::Stage2WaveRaggedInput;
+using hydra3::tpu_host::StepAndPackResult;
 using hydra3::tpu_host::WorldPhysicsBatchResult;
 using hydra3::tpu_host::WorldsPrivAndDealInResult;
 
@@ -89,6 +105,87 @@ nb::ndarray<nb::numpy, T> view_nd(
     });
     return nb::ndarray<nb::numpy, T>(slab.ptr, N, shape, std::move(owner));
 }
+
+#ifdef HYDRA3_HAS_BC_RUST
+nb::dict bc_slot_to_dict(const BcTpuPrefetcher& pf, int slot_id) {
+    const BcTpuSlotBuffers& sl = pf.slot_buffers(slot_id);
+    const auto B = static_cast<std::size_t>(pf.batch_size());
+    const auto E = static_cast<std::size_t>(pf.max_events());
+    const auto K = static_cast<std::size_t>(pf.max_cands());
+    const bool has_v73 = (pf.wire_version() >= mahcu::kWireVersionV73);
+
+    nb::dict d;
+    d["slot_id"] = nb::int_(slot_id);
+    d["valid_count"] = nb::int_(sl.valid_count);
+    d["mismatches"] = nb::int_(sl.mismatches);
+    d["dropped_forced"] = nb::int_(sl.dropped_forced);
+    d["rust_ms"] = nb::float_(sl.rust_ms);
+    d["encode_ms"] = nb::float_(sl.encode_ms);
+    d["tok_pub_u16"] = view_nd(sl.tok_pub_u16, {B, 39U, 128U});
+    if (sl.priv_extra_u16.ptr != nullptr) {
+        d["priv_extra_u16"] = view_nd(sl.priv_extra_u16, {B, 39U, 16U});
+    } else {
+        d["priv_extra_u16"] = nb::none();
+    }
+    if (has_v73) {
+        d["tok_ext_u16"] =
+            view_nd(sl.tok_ext_u16, {B, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+        d["cand_feat_u16"] =
+            view_nd(sl.cand_feat_u16, {B, K, static_cast<std::size_t>(mahcu::kCandFeatColsV73)});
+    } else {
+        d["tok_ext_u16"] = nb::none();
+        d["cand_feat_u16"] = nb::none();
+    }
+    d["events_u32"] = view_nd(sl.events_u32, {B, E});
+    d["event_lens_i32"] = view_nd(sl.event_lens_i32, {B});
+    d["cand_desc_i8"] = view_nd(sl.cand_desc_i8, {B, K, 16U});
+    d["cand_mask_u8"] = view_nd(sl.cand_mask_u8, {B, K});
+    d["chosen_idx_i32"] = view_nd(sl.chosen_idx_i32, {B});
+    d["actor_weight_f32"] = view_nd(sl.actor_weight_f32, {B});
+    d["forced_u8"] = view_nd(sl.forced_u8, {B});
+    d["final_rank4_u8"] = view_nd(sl.final_rank4_u8, {B, 4U});
+    d["kyoku_dpts_f32"] = view_nd(sl.kyoku_dpts_f32, {B});
+    d["critic_mask_f32"] = view_nd(sl.critic_mask_f32, {B});
+    d["b1_target_u8"] = view_nd(sl.b1_target_u8, {B, 4U, 37U});
+    d["b2_wait_u8"] = view_nd(sl.b2_wait_u8, {B, 3U, 34U});
+    d["b2_danger_u8"] = view_nd(sl.b2_danger_u8, {B, 3U, 34U});
+    return d;
+}
+
+nb::dict bc_privq_slot_to_dict(const BcTpuPrefetcher& pf, int slot_id) {
+    const BcTpuPrivqSlotBuffers& sl = pf.privq_slot_buffers(slot_id);
+    const auto B = static_cast<std::size_t>(pf.privq_batch_size());
+    const auto E = static_cast<std::size_t>(pf.max_events());
+    const auto K = static_cast<std::size_t>(pf.max_cands());
+    const bool has_v73 = (pf.wire_version() >= mahcu::kWireVersionV73);
+
+    nb::dict d;
+    d["slot_id"] = nb::int_(slot_id);
+    d["valid_count"] = nb::int_(sl.valid_count);
+    d["mismatches"] = nb::int_(sl.mismatches);
+    d["encode_ms"] = nb::float_(sl.encode_ms);
+    d["tok_pub_u16"] = view_nd(sl.tok_pub_u16, {B, 39U, 128U});
+    d["priv_extra_u16"] = view_nd(sl.priv_extra_u16, {B, 39U, 16U});
+    if (has_v73) {
+        d["tok_ext_u16"] =
+            view_nd(sl.tok_ext_u16, {B, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+        d["cand_feat_u16"] =
+            view_nd(sl.cand_feat_u16, {B, K, static_cast<std::size_t>(mahcu::kCandFeatColsV73)});
+    } else {
+        d["tok_ext_u16"] = nb::none();
+        d["cand_feat_u16"] = nb::none();
+    }
+    d["events_u32"] = view_nd(sl.events_u32, {B, E});
+    d["event_lens_i32"] = view_nd(sl.event_lens_i32, {B});
+    d["cand_desc_i8"] = view_nd(sl.cand_desc_i8, {B, K, 16U});
+    d["cand_mask_u8"] = view_nd(sl.cand_mask_u8, {B, K});
+    d["chosen_idx_i32"] = view_nd(sl.chosen_idx_i32, {B});
+    d["final_rank4_u8"] = view_nd(sl.final_rank4_u8, {B, 4U});
+    d["kyoku_dpts_f32"] = view_nd(sl.kyoku_dpts_f32, {B});
+    d["critic_mask_f32"] = view_nd(sl.critic_mask_f32, {B});
+    return d;
+}
+#endif
 
 inline const std::uint8_t* require_u8_mask(
     const nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu>& arr,
@@ -1273,6 +1370,36 @@ inline nb::dict extract_true_worlds_batch_to_dict(const ExtractTrueWorldsBatchRe
     nb::dict d;
     d["worlds_4x37"] = view_nd_or_empty(r.worlds_4x37, {gu, 1U, 4U, 37U});
     d["world_valid"] = view_nd_or_empty(r.world_valid, {gu, 1U});
+    return d;
+}
+
+inline nb::dict safebayes_riichi_batch_to_dict(const SafeBayesRiichiBatchResult& r) {
+    const auto nu = static_cast<std::size_t>(r.n_items);
+    const auto gu = static_cast<std::size_t>(r.G);
+    const auto ku = static_cast<std::size_t>(r.K);
+    const auto evu = static_cast<std::size_t>(r.max_events);
+    nb::dict d;
+    d["n_items"] = nb::int_(r.n_items);
+    d["tok_pad128_u16"] = view_nd_or_empty(r.tok_pad128_u16, {nu, 39U, 128U});
+    d["events_u32"] = view_nd_or_empty(r.events_u32, {nu, evu});
+    d["event_lens"] = view_nd_or_empty(r.event_lens, {nu});
+    d["desc_bk"] = view_nd_or_empty(r.desc_bk, {nu, 32U, 16U});
+    d["legal_counts"] = view_nd_or_empty(r.legal_counts, {nu});
+    if (r.wire_version >= mahcu::kWireVersionV73) {
+        d["tok_ext_u16"] = view_nd_or_empty(
+            r.tok_ext_u16,
+            {nu, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)}
+        );
+        d["cand_feat_u16"] = view_nd_or_empty(
+            r.cand_feat_u16,
+            {nu, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
+        );
+    }
+    d["item_g"] = view_nd_or_empty(r.item_g, {nu});
+    d["item_k"] = view_nd_or_empty(r.item_k, {nu});
+    d["target_c_idx"] = view_nd_or_empty(r.target_c_idx, {nu});
+    d["has_riichi_mask"] = view_nd_or_empty(r.has_riichi_mask, {gu});
+    d["post_tR_furiten_pen"] = view_nd_or_empty(r.post_tR_furiten_pen, {gu, ku});
     return d;
 }
 
@@ -2580,6 +2707,43 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("cohort"),
             nb::arg("hero_slots")
         )
+        .def(
+            "get_hero_riichi_snaps",
+            [](const ExtEvalPool& self, int cohort_idx, const nb::object& hero_slots) {
+                if (hero_slots.is_none()) {
+                    throw std::invalid_argument(
+                        "get_hero_riichi_snaps: hero_slots must not be None"
+                    );
+                }
+                OptionalInt32Arg hs_arg;
+                hs_arg.parse(hero_slots, "hero_slots");
+                const int g_cnt = hs_arg.len;
+                const auto gu = static_cast<std::size_t>(g_cnt);
+                constexpr std::size_t kSlotBytes = sizeof(RiichiSnapSlot);
+                std::vector<std::uint8_t> snaps_out(
+                    std::max<std::size_t>(1U, gu * 4U * kSlotBytes),
+                    0U
+                );
+                std::vector<std::uint8_t> mask_out(std::max<std::size_t>(1U, gu), 0U);
+                {
+                    nb::gil_scoped_release release;
+                    self.get_hero_riichi_snaps(
+                        cohort_idx,
+                        hs_arg.ptr,
+                        g_cnt,
+                        snaps_out.data(),
+                        mask_out.data()
+                    );
+                }
+                nb::dict d;
+                d["snaps_bytes"] =
+                    copy_ptr_nd(snaps_out.data(), gu * 4U * kSlotBytes, {gu, 4U, kSlotBytes});
+                d["snap_mask"] = copy_ptr_nd(mask_out.data(), gu, {gu});
+                return d;
+            },
+            nb::arg("cohort_idx"),
+            nb::arg("hero_slots")
+        )
         .def_prop_ro("batch_per_cohort", &ExtEvalPool::batch_per_cohort)
         .def_prop_ro("num_cohorts", &ExtEvalPool::num_cohorts)
         .def_prop_ro("num_threads", &ExtEvalPool::num_threads)
@@ -2877,19 +3041,22 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const std::string& tables_dir,
                int batch_size,
                int num_threads,
-               int wire_version) {
+               int wire_version,
+               int num_slots) {
                 new (self) BeliefSearchPool(
                     tables_dir,
                     batch_size,
                     num_threads,
                     mahcu::RuleConfig::tenhou_houou(),
-                    wire_version
+                    wire_version,
+                    num_slots
                 );
             },
             nb::arg("tables_dir"),
             nb::arg("batch_size") = 512,
             nb::arg("num_threads") = 0,
-            nb::arg("wire_version") = mahcu::kWireVersionV72
+            nb::arg("wire_version") = mahcu::kWireVersionV72,
+            nb::arg("num_slots") = 2
         )
         .def("load_vgrp", &BeliefSearchPool::load_vgrp, nb::arg("path"))
         .def("set_vgrp", &BeliefSearchPool::set_vgrp, nb::arg("vgrp"))
@@ -2910,7 +3077,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& copy_idx,
                std::uint64_t wave_seed,
                const nb::object& payoff,
-               int active_bucket) {
+               int active_bucket,
+               bool auto_step_forced) {
                 const int G = static_cast<int>(state_bytes_list.size());
                 const int K = static_cast<int>(worlds.shape(1));
                 const int m = static_cast<int>(cand_actions.shape(1));
@@ -2977,7 +3145,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 in.wave_seed = wave_seed;
                 in.payoff = pf;
                 nb::gil_scoped_release release;
-                return self.load_stage2_wave(slot, in, active_bucket);
+                return self.load_stage2_wave(slot, in, active_bucket, auto_step_forced);
             },
             nb::arg("slot"),
             nb::arg("state_bytes_list"),
@@ -2988,7 +3156,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("copy_idx") = nb::none(),
             nb::arg("wave_seed") = 1ULL,
             nb::arg("payoff") = nb::none(),
-            nb::arg("active_bucket") = 0
+            nb::arg("active_bucket") = 0,
+            nb::arg("auto_step_forced") = false
         )
         .def(
             "load_stage2_wave_ragged",
@@ -3008,7 +3177,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& copy_idx,
                std::uint64_t wave_seed,
                const nb::object& payoff,
-               int active_bucket) {
+               int active_bucket,
+               bool auto_step_forced) {
                 const std::vector<mahcu::State> roots = parse_state_bytes_list(
                     state_bytes_list,
                     "BeliefSearchPool::load_stage2_wave_ragged"
@@ -3093,7 +3263,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 in.wave_seed = wave_seed;
                 in.payoff = pf;
                 nb::gil_scoped_release release;
-                return self.load_stage2_wave_ragged(slot, in, active_bucket);
+                return self.load_stage2_wave_ragged(slot, in, active_bucket, auto_step_forced);
             },
             nb::arg("slot"),
             nb::arg("state_bytes_list"),
@@ -3106,7 +3276,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("copy_idx") = nb::none(),
             nb::arg("wave_seed") = 1ULL,
             nb::arg("payoff") = nb::none(),
-            nb::arg("active_bucket") = 0
+            nb::arg("active_bucket") = 0,
+            nb::arg("auto_step_forced") = false
         )
         .def(
             "load_stage2_wave_from_pool",
@@ -3128,7 +3299,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& copy_idx,
                std::uint64_t wave_seed,
                const nb::object& payoff,
-               int active_bucket) {
+               int active_bucket,
+               bool auto_step_forced) {
                 const int G = static_cast<int>(game_ids.shape(0));
                 const int K = static_cast<int>(worlds.shape(1));
                 const int m = static_cast<int>(cand_actions.shape(1));
@@ -3193,7 +3365,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 in.wave_seed = wave_seed;
                 in.payoff = pf;
                 nb::gil_scoped_release release;
-                return self.load_stage2_wave(slot, in, active_bucket);
+                return self.load_stage2_wave(slot, in, active_bucket, auto_step_forced);
             },
             nb::arg("slot"),
             nb::arg("pool"),
@@ -3206,7 +3378,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("copy_idx") = nb::none(),
             nb::arg("wave_seed") = 1ULL,
             nb::arg("payoff") = nb::none(),
-            nb::arg("active_bucket") = 0
+            nb::arg("active_bucket") = 0,
+            nb::arg("auto_step_forced") = false
         )
         .def(
             "step_wave",
@@ -3215,20 +3388,90 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> acts,
                bool actions_are_cand_idx,
                const nb::object& payoff,
-               bool skip_hero_turn) {
+               bool skip_hero_turn,
+               bool auto_step_forced) {
                 if (static_cast<int>(acts.shape(0)) < self.slot_bank(slot).n_lanes) {
                     throw std::invalid_argument("step_wave: actions length < n_lanes");
                 }
                 float pf[4];
                 parse_payoff4(payoff, pf);
                 nb::gil_scoped_release release;
-                return self.step_wave(slot, acts.data(), actions_are_cand_idx, pf, skip_hero_turn);
+                return self.step_wave(
+                    slot,
+                    acts.data(),
+                    actions_are_cand_idx,
+                    pf,
+                    skip_hero_turn,
+                    auto_step_forced
+                );
             },
             nb::arg("slot"),
             nb::arg("actions"),
             nb::arg("actions_are_cand_idx") = true,
             nb::arg("payoff") = nb::none(),
-            nb::arg("skip_hero_turn") = false
+            nb::arg("skip_hero_turn") = false,
+            nb::arg("auto_step_forced") = false
+        )
+        .def(
+            "step_wave_and_pack_pub",
+            [](BeliefSearchPool& self,
+               int slot,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> acts,
+               bool actions_are_cand_idx,
+               const nb::object& buckets,
+               const nb::object& payoff,
+               bool auto_step_forced) {
+                std::vector<int> bvec;
+                if (buckets.is_none()) {
+                    bvec.push_back(self.slot_bank(slot).active_pub_bucket);
+                } else {
+                    bvec = parse_bucket_seq(buckets, "buckets");
+                }
+                float pf[4];
+                parse_payoff4(payoff, pf);
+                const int n_actions = static_cast<int>(acts.shape(0));
+                const auto* act_ptr = acts.data();
+                StepAndPackResult res{};
+                {
+                    nb::gil_scoped_release release;
+                    res = self.step_wave_and_pack_pub(
+                        slot,
+                        act_ptr,
+                        n_actions,
+                        actions_are_cand_idx,
+                        bvec.data(),
+                        static_cast<int>(bvec.size()),
+                        pf,
+                        auto_step_forced
+                    );
+                }
+                if (res.n_active <= 0 || res.flat_buf == nullptr) {
+                    return nb::make_tuple(nb::int_(0), nb::int_(0), nb::none(), nb::none());
+                }
+                if (res.is_indexed) {
+                    return nb::make_tuple(
+                        nb::int_(res.n_active),
+                        nb::int_(res.bucket),
+                        view_nd(
+                            self.slot_bank(slot).scratch_act_ids,
+                            {static_cast<std::size_t>(res.n_active)}
+                        ),
+                        view_nd(res.flat_buf->flat_u32, {res.flat_buf->layout.total_words})
+                    );
+                }
+                return nb::make_tuple(
+                    nb::int_(res.n_active),
+                    nb::int_(res.bucket),
+                    nb::none(),
+                    view_nd(res.flat_buf->flat_u32, {res.flat_buf->layout.total_words})
+                );
+            },
+            nb::arg("slot"),
+            nb::arg("actions"),
+            nb::arg("actions_are_cand_idx") = true,
+            nb::arg("buckets") = nb::none(),
+            nb::arg("payoff") = nb::none(),
+            nb::arg("auto_step_forced") = false
         )
         .def("count_nonhero_active", &BeliefSearchPool::count_nonhero_active, nb::arg("slot"))
         .def("count_steppable_active", &BeliefSearchPool::count_steppable_active, nb::arg("slot"))
@@ -3344,6 +3587,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("lane")
         )
         .def_prop_ro("batch_size", &BeliefSearchPool::batch_size)
+        .def_prop_ro("num_slots", &BeliefSearchPool::num_slots)
         .def_prop_ro("num_threads", &BeliefSearchPool::num_threads)
         .def_prop_ro("wire_version", &BeliefSearchPool::wire_version)
         .def_prop_ro("max_events", &BeliefSearchPool::max_events);
@@ -3853,4 +4097,201 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         "Compute zero-copy SWAR opponent physics [G, K, 3, 4] uint32 (can_win_34, legal_ron_34, "
         "flags/shanten/wait_live/dora+red) across sampled or ground-truth worlds."
     );
+
+    m.def(
+        "encode_safebayes_riichi_batch",
+        [](BeliefSearchPool& sp,
+           const nb::object& state_bytes_list,
+           nb::ndarray<const std::uint8_t, nb::c_contig, nb::device::cpu> snaps_bytes,
+           nb::ndarray<const std::uint8_t, nb::shape<-1, -1, 4, 37>, nb::c_contig, nb::device::cpu>
+               worlds_4x37,
+           const nb::object& world_valid,
+           std::uint64_t seed) {
+            const std::vector<mahcu::State> roots =
+                parse_state_bytes_list(state_bytes_list, "encode_safebayes_riichi_batch");
+            const int G = static_cast<int>(roots.size());
+            if (snaps_bytes.ndim() != 3U || static_cast<int>(snaps_bytes.shape(0)) != G ||
+                snaps_bytes.shape(1) != 4U || snaps_bytes.shape(2) != sizeof(RiichiSnapSlot)) {
+                throw std::invalid_argument(
+                    "encode_safebayes_riichi_batch: snaps_bytes must have shape "
+                    "(G, 4, sizeof(RiichiSnapSlot))"
+                );
+            }
+            const int K = static_cast<int>(worlds_4x37.shape(1));
+            if (static_cast<int>(worlds_4x37.shape(0)) != G) {
+                throw std::invalid_argument(
+                    "encode_safebayes_riichi_batch: G mismatch between state_bytes_list and "
+                    "worlds_4x37"
+                );
+            }
+            const auto gu = static_cast<std::size_t>(G);
+            const auto ku = static_cast<std::size_t>(K);
+            nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_wv;
+            const std::uint8_t* p_wv = parse_opt_u8_flat(world_valid, gu * ku, "world_valid", h_wv);
+            const std::uint8_t* s_ptr = snaps_bytes.data();
+            const std::uint8_t* w_ptr = worlds_4x37.data();
+            SafeBayesRiichiBatchResult res;
+            {
+                nb::gil_scoped_release release;
+                res =
+                    encode_safebayes_riichi_batch(sp, roots.data(), G, s_ptr, w_ptr, p_wv, K, seed);
+            }
+            return safebayes_riichi_batch_to_dict(res);
+        },
+        nb::arg("sp"),
+        nb::arg("state_bytes_list"),
+        nb::arg("snaps_bytes"),
+        nb::arg("worlds_4x37"),
+        nb::arg("world_valid") = nb::none(),
+        nb::arg("seed") = 0ULL
+    );
+
+#ifdef HYDRA3_HAS_BC_RUST
+    m.attr("HAS_BC_RUST") = nb::bool_(true);
+
+    nb::class_<BcTpuPrefetcher>(m, "BcTpuPrefetcher")
+        .def(
+            "__init__",
+            [](BcTpuPrefetcher* self,
+               const std::string& tables_dir,
+               std::vector<std::string> train_dirs,
+               std::vector<std::string> val_dirs,
+               const std::string& manifest_cache,
+               int batch_size,
+               int wire_version,
+               int max_events,
+               int max_cands,
+               std::int64_t reservoir_decisions,
+               std::int64_t chunk_decisions,
+               int rust_workers,
+               int encode_workers,
+               std::uint64_t seed,
+               bool tenhou_00a9_only,
+               bool privq_factorization_a,
+               bool critic_subsample_kyoku,
+               bool is_val,
+               int epochs,
+               bool drop_forced,
+               int privq_batch_size,
+               int augment_mode) {
+                if (reservoir_decisions < 0) {
+                    throw std::invalid_argument(
+                        "BcTpuPrefetcher: reservoir_decisions must be >= 0"
+                    );
+                }
+                if (chunk_decisions <= 0) {
+                    throw std::invalid_argument("BcTpuPrefetcher: chunk_decisions must be > 0");
+                }
+                BcTpuPrefetcherConfig cfg{};
+                cfg.tables_dir = tables_dir;
+                cfg.train_dirs = std::move(train_dirs);
+                cfg.val_dirs = std::move(val_dirs);
+                cfg.manifest_cache = manifest_cache;
+                cfg.batch_size = batch_size;
+                cfg.wire_version = wire_version;
+                cfg.max_events = max_events;
+                cfg.max_cands = max_cands;
+                cfg.reservoir_decisions = static_cast<std::size_t>(reservoir_decisions);
+                cfg.chunk_decisions = static_cast<std::size_t>(chunk_decisions);
+                cfg.rust_workers = rust_workers;
+                cfg.encode_workers = encode_workers;
+                cfg.seed = seed;
+                cfg.tenhou_00a9_only = tenhou_00a9_only;
+                cfg.privq_factorization_a = privq_factorization_a;
+                cfg.critic_subsample_kyoku = critic_subsample_kyoku;
+                cfg.is_val = is_val;
+                cfg.epochs = epochs;
+                cfg.drop_forced = drop_forced;
+                cfg.privq_batch_size = privq_batch_size;
+                cfg.augment_mode = augment_mode;
+                nb::gil_scoped_release release;
+                new (self) BcTpuPrefetcher(std::move(cfg));
+            },
+            nb::arg("tables_dir"),
+            nb::arg("train_dirs"),
+            nb::arg("val_dirs"),
+            nb::arg("manifest_cache") = "",
+            nb::arg("batch_size") = 8192,
+            nb::arg("wire_version") = 6,
+            nb::arg("max_events") = 72,
+            nb::arg("max_cands") = 32,
+            nb::arg("reservoir_decisions") = 2097152,
+            nb::arg("chunk_decisions") = 65536,
+            nb::arg("rust_workers") = 14,
+            nb::arg("encode_workers") = 16,
+            nb::arg("seed") = 742026ULL,
+            nb::arg("tenhou_00a9_only") = true,
+            nb::arg("privq_factorization_a") = true,
+            nb::arg("critic_subsample_kyoku") = true,
+            nb::arg("is_val") = false,
+            nb::arg("epochs") = 1,
+            nb::arg("drop_forced") = false,
+            nb::arg("privq_batch_size") = 0,
+            nb::arg("augment_mode") = 0
+        )
+        .def(
+            "manifest_summary",
+            [](const BcTpuPrefetcher& self) {
+                const BcTpuManifestSummary s = self.manifest_summary();
+                nb::dict d;
+                d["train_games"] = nb::int_(s.train_games);
+                d["val_games"] = nb::int_(s.val_games);
+                return d;
+            }
+        )
+        .def(
+            "pop_batch",
+            [](BcTpuPrefetcher& self) -> nb::object {
+                int slot_id = -1;
+                {
+                    nb::gil_scoped_release release;
+                    slot_id = self.pop_batch_slot();
+                }
+                if (slot_id < 0) {
+                    return nb::none();
+                }
+                return bc_slot_to_dict(self, slot_id);
+            }
+        )
+        .def("release_slot", &BcTpuPrefetcher::release_slot, nb::arg("slot_id"))
+        .def(
+            "pop_privq_batch",
+            [](BcTpuPrefetcher& self, bool wait) -> nb::object {
+                int slot_id = -1;
+                {
+                    nb::gil_scoped_release release;
+                    slot_id = self.pop_privq_batch_slot(wait);
+                }
+                if (slot_id < 0) {
+                    return nb::none();
+                }
+                return bc_privq_slot_to_dict(self, slot_id);
+            },
+            nb::arg("wait") = false
+        )
+        .def("release_privq_slot", &BcTpuPrefetcher::release_privq_slot, nb::arg("slot_id"))
+        .def(
+            "close",
+            [](BcTpuPrefetcher& self) {
+                nb::gil_scoped_release release;
+                self.close();
+            }
+        )
+        .def(
+            "__enter__",
+            [](BcTpuPrefetcher& self) -> BcTpuPrefetcher& {
+                return self;
+            },
+            nb::rv_policy::reference
+        )
+        .def(
+            "__exit__",
+            [](BcTpuPrefetcher& self, const nb::object&, const nb::object&, const nb::object&) {
+                nb::gil_scoped_release release;
+                self.close();
+            }
+        );
+#else
+    m.attr("HAS_BC_RUST") = nb::bool_(false);
+#endif
 }

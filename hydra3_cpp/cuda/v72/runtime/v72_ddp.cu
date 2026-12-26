@@ -1055,6 +1055,36 @@ void update_tether_eb_cstar_ddp(
     }
 }
 
+int compute_imag_cap_ddp(int games, int horizon) {
+    const std::int64_t dec = static_cast<std::int64_t>(games) * static_cast<std::int64_t>(horizon);
+    const int raw = static_cast<int>(dec / 16LL);
+    const int aligned = (raw + 31) & ~31;
+    const int dec_cap = static_cast<int>((dec / 64LL + 31LL) & ~31LL);
+    const int upper = std::max(4096, std::max(games * 4, dec_cap));
+    return std::max(64, std::min(upper, aligned));
+}
+
+int pick_imag_pad_batch_ddp(int chunk, int chunk_max, int avail_rows) noexcept {
+    const int lim = std::min(chunk_max, avail_rows);
+    if (chunk >= lim) {
+        return chunk;
+    }
+    int pad_b = chunk;
+    if (chunk <= 256) {
+        pad_b = 256;
+    } else if (chunk <= 512) {
+        pad_b = 512;
+    } else if (chunk <= 1024) {
+        pad_b = 1024;
+    } else {
+        pad_b = 2048;
+    }
+    if (pad_b > lim) {
+        return (lim >= 256) ? lim : chunk;
+    }
+    return std::max(chunk, pad_b);
+}
+
 bool wait_for_ddp_mid_eval_handshake(
     const std::string& out_dir,
     int gen,
@@ -2013,9 +2043,33 @@ struct DistillRankCtx {
     }
 };
 
-__global__ void __launch_bounds__(256, 4) v72_ddp_league_merge_kernel(RlLeagueMergeArgs a) {
+struct DdpLeagueMergeSliceArgs {
+    RlLeagueMergeArgs base{};
+    const U32* opp_offsets_opt = nullptr;  // [B - slice_start] when trailing-slice league active
+    int slice_start = 0;  // leading [0 .. slice_start - 1] lanes are guaranteed 4x-self (255)
+};
+
+__global__ void __launch_bounds__(256, 4) v72_ddp_league_merge_kernel(DdpLeagueMergeSliceArgs ka) {
+    const RlLeagueMergeArgs& a = ka.base;
     const int g = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (g >= a.games) {
+        return;
+    }
+    const U32 off = a.offsets[g];
+    const int lc = static_cast<int>(a.lc[g]);
+    if (g < ka.slice_start) {
+        if (a.pass_idx == 0) {
+            if (a.hero_mask_out != nullptr) {
+                a.hero_mask_out[g] = 1U;
+            }
+            if (a.beh_logp_io != nullptr && a.actor_logp != nullptr &&
+                a.beh_logp_io != a.actor_logp) {
+                for (int k = 0; k < lc; ++k) {
+                    a.beh_logp_io[off + static_cast<U32>(k)] =
+                        a.actor_logp[off + static_cast<U32>(k)];
+                }
+            }
+        }
         return;
     }
     const int cur = static_cast<int>(a.meta_pre[g].current_player) & 3;
@@ -2023,29 +2077,94 @@ __global__ void __launch_bounds__(256, 4) v72_ddp_league_merge_kernel(RlLeagueMe
     const int seat_m = (cur == hero)
         ? 255
         : static_cast<int>(a.opp_seat_model[static_cast<Sz>(g) * 4U + static_cast<Sz>(cur)]);
-    const U32 off = a.offsets[g];
-    const int lc = static_cast<int>(a.lc[g]);
     if (a.pass_idx == 0) {
         if (a.hero_mask_out != nullptr) {
             a.hero_mask_out[g] = (seat_m == 255) ? 1U : 0U;
         }
-        if (seat_m == 255 && a.beh_logp_io != nullptr && a.actor_logp != nullptr) {
+        if (seat_m == 255 && a.beh_logp_io != nullptr && a.actor_logp != nullptr &&
+            a.beh_logp_io != a.actor_logp) {
             for (int k = 0; k < lc; ++k) {
                 a.beh_logp_io[off + static_cast<U32>(k)] = a.actor_logp[off + static_cast<U32>(k)];
             }
         }
     }
     if (seat_m == a.model_idx) {
-        a.actions_io[g] = a.opp_actions[g];
+        const int sg = g - ka.slice_start;
+        if (a.actions_io != nullptr && a.opp_actions != nullptr) {
+            a.actions_io[g] = a.opp_actions[sg];
+        }
         if (a.chosen_idx_io != nullptr && a.opp_chosen_idx != nullptr) {
-            a.chosen_idx_io[g] = a.opp_chosen_idx[g];
+            a.chosen_idx_io[g] = a.opp_chosen_idx[sg];
         }
         if (a.beh_logp_io != nullptr && a.opp_logp != nullptr) {
+            const U32 opp_off = (ka.opp_offsets_opt != nullptr) ? ka.opp_offsets_opt[sg] : off;
             for (int k = 0; k < lc; ++k) {
-                a.beh_logp_io[off + static_cast<U32>(k)] = a.opp_logp[off + static_cast<U32>(k)];
+                a.beh_logp_io[off + static_cast<U32>(k)] =
+                    a.opp_logp[opp_off + static_cast<U32>(k)];
             }
         }
     }
+}
+
+void launch_v72_ddp_league_merge_slice(
+    const RlLeagueMergeArgs& a,
+    const U32* opp_offsets_opt,
+    int slice_start,
+    cudaStream_t stream
+) {
+    if (a.games <= 0) {
+        return;
+    }
+    v72_ddp_league_merge_kernel<<<
+        static_cast<unsigned int>((a.games + 255) / 256),
+        256U,
+        0U,
+        stream>>>({a, opp_offsets_opt, slice_start});
+    ck(cudaGetLastError(), "ddp league merge");
+}
+
+V72ForwardInput make_ddp_league_slice_fwd_input(
+    const V72ForwardInput& fin_a,
+    int slice_start,
+    int slice_len,
+    int tc_opp,
+    Sz ev_s,
+    const std::int8_t* opp_desc_c,
+    const std::uint16_t* opp_cand_feat_c,
+    const U32* opp_offsets,
+    bool actor_is_v73
+) noexcept {
+    V72ForwardInput fin_opp = fin_a;
+    const Sz s0 = static_cast<Sz>(slice_start);
+    fin_opp.batch = slice_len;
+    fin_opp.total_cands = tc_opp;
+    fin_opp.tokens_bf16 = fin_a.tokens_bf16 + s0 * static_cast<Sz>(kV72PublicWireFloats);
+    if (fin_a.tok_ext_bf16 != nullptr) {
+        fin_opp.tok_ext_bf16 =
+            fin_a.tok_ext_bf16 + s0 * static_cast<Sz>(kV72SeqLen * kV73TokExtCols);
+    }
+    if (fin_a.events_u32 != nullptr) {
+        fin_opp.events_u32 = fin_a.events_u32 + s0 * ev_s;
+    }
+    if (fin_a.event_lens != nullptr) {
+        fin_opp.event_lens = fin_a.event_lens + s0;
+    }
+    if (fin_a.cd1_row_sums_4 != nullptr) {
+        fin_opp.cd1_row_sums_4 = fin_a.cd1_row_sums_4 + s0 * 4U;
+    }
+    if (fin_a.cd1_col_sums_37 != nullptr) {
+        fin_opp.cd1_col_sums_37 = fin_a.cd1_col_sums_37 + s0 * 37U;
+    }
+    fin_opp.desc_i8 = opp_desc_c;
+    fin_opp.cand_feat_bf16 = (actor_is_v73 && opp_cand_feat_c != nullptr)
+        ? reinterpret_cast<const Bf16*>(opp_cand_feat_c)
+        : nullptr;
+    fin_opp.offsets = opp_offsets;
+    fin_opp.legal_count = fin_a.legal_count + s0;
+    fin_opp.skip_value_head = true;
+    fin_opp.skip_belief_heads = true;
+    fin_opp.skip_q_pub_head = true;
+    return fin_opp;
 }
 
 struct DdpMaskNonHeroArgs {
@@ -2666,6 +2785,14 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         cudaEvent_t hero_cnt_ev = nullptr;
         std::int32_t* opp_actions_tmp = nullptr;
         float *opp_lp_tmp = nullptr, *beh_lp = nullptr;
+        int league_slice_start = 0;
+        int league_slice_len = 0;
+        bool use_league_slice = false;
+        U32 opp_cap_cands = 0U;
+        std::int8_t* opp_desc_c = nullptr;
+        std::uint16_t* opp_cand_feat_c = nullptr;
+        U32 *opp_offsets = nullptr, *d_tc_opp = nullptr, *h_tc_opp_pin = nullptr;
+        cudaEvent_t league_tc_ev = nullptr;
         // Optional per-rank counterfactual fork buffers (allocated iff num_forks > 0)
         float* fork_keys_b = nullptr;
         int *fork_src_lane = nullptr, *fork_src_t = nullptr;
@@ -2788,6 +2915,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         cudaEvent_t gh_fork_ev = nullptr;
         cudaEvent_t gh_tv_ev = nullptr;
         cudaEvent_t gh_ep0_ev = nullptr;
+        cudaEvent_t gh_kd_cnt_ev = nullptr;
         float* gh_ep0_pin = nullptr;
         U32* gh_tv_pin = nullptr;
         float* gh_tv_loss_pin = nullptr;
@@ -3000,6 +3128,10 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             fr(opp_ch_tmp);
             fr(opp_lp_tmp);
             fr(beh_lp);
+            fr(opp_desc_c);
+            fr(opp_cand_feat_c);
+            fr(opp_offsets);
+            fr(d_tc_opp);
             fr(fork_keys_b);
             fr(fork_src_lane);
             fr(fork_src_t);
@@ -3060,9 +3192,12 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             de(gh_fork_ev);
             de(gh_tv_ev);
             de(gh_ep0_ev);
+            de(gh_kd_cnt_ev);
             de(hero_cnt_ev);
+            de(league_tc_ev);
             fh(gh_ep0_pin);
             fh(h_hero_cnt_t);
+            fh(h_tc_opp_pin);
             fh(gh_tv_pin);
             fh(gh_tv_loss_pin);
             fh(gh_fork_u8_pin);
@@ -3153,13 +3288,6 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
         const int pack_mult = rk.pack2_enabled ? 2 : 1;
         const Sz pack_m = static_cast<Sz>(pack_mult);
         rk.ws_a.allocate(acfg, B * pack_mult, static_cast<int>(cap_cands) * pack_mult);
-        rk.ws_q.allocate(
-            qcfg,
-            B * pack_mult,
-            static_cast<int>(cap_cands) * pack_mult,
-            false,
-            qboost4_active
-        );
 
         auto mal = [](auto*& p, Sz n) {
             ck(cudaMalloc(&p, n * sizeof(*p)), "ddp rl mal");
@@ -3361,9 +3489,14 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 cfg.dist_q_rank4,
                 rk.stream,
                 qcfg.wire_version,
-                ev_stride
+                ev_stride,
+                cfg.tv_batch_size
             );
         }
+        const int tv_ws_b = rk.tv_ring.enabled() ? rk.tv_ring.batch_tv : 0;
+        const int privq_ws_batch = std::max(B * pack_mult, tv_ws_b);
+        const int privq_ws_cands = std::max(static_cast<int>(cap_cands) * pack_mult, tv_ws_b);
+        rk.ws_q.allocate(qcfg, privq_ws_batch, privq_ws_cands, false, qboost4_active);
         if (qboost4_active) {
             mal(rk.v_exp4_rel, t_sz * b * 4U);
             mal(rk.q_ch4_rel, t_sz * b * 4U);
@@ -3410,9 +3543,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             mahcu::aivat_rl_sync_reset_lanes_async(*rk.batch, rk.aivat_states, nullptr, rk.stream);
         }
         if (cfg.imag_deal_m > 0) {
-            const int raw_ic = (B * T) / 16;
-            const int aligned_ic = (raw_ic + 31) & ~31;
-            rk.imag_cap = std::max(64, std::min(std::max(4096, B * 4), aligned_ic));
+            rk.imag_cap = compute_imag_cap_ddp(B, T);
             const Sz ic = static_cast<Sz>(rk.imag_cap);
             rk.imag_batch = std::make_unique<mahcu::CudaBatch>(
                 tables_owner.view,
@@ -3528,8 +3659,32 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 }
             }
             if (!rk.league_models.empty()) {
+                const std::vector<std::uint8_t> h_osm = v72_build_league_seat_table(
+                    B,
+                    static_cast<int>(rk.league_models.size()),
+                    slot_model,
+                    cfg.league_balanced_tables,
+                    cfg.league_1v3_frac,
+                    cfg.seed ^ (static_cast<U64>(r + 1) * static_cast<U64>(0x9E3779B97F4A7C15ULL)),
+                    cfg.league_self_frac
+                );
+                rk.league_slice_start = std::clamp(v72_league_active_slice_start(h_osm, B), 0, B);
+                rk.league_slice_len = B - rk.league_slice_start;
+                rk.use_league_slice = (rk.league_slice_start > 0 && rk.league_slice_len >= 256);
+                rk.opp_cap_cands = rk.use_league_slice
+                    ? static_cast<U32>(std::min<std::uint64_t>(
+                          static_cast<std::uint64_t>(cap_cands),
+                          static_cast<std::uint64_t>(rk.league_slice_len) *
+                              static_cast<std::uint64_t>(125U)
+                      ))
+                    : cap_cands;
                 rk.ws_league = std::make_unique<V72ModelWorkspace>();
-                rk.ws_league->allocate(acfg, B, static_cast<int>(cap_cands), true);
+                rk.ws_league->allocate(
+                    acfg,
+                    rk.use_league_slice ? rk.league_slice_len : B,
+                    static_cast<int>(rk.opp_cap_cands),
+                    true
+                );
                 mal(rk.opp_seat_model, b * 4U);
                 mal(rk.opp_actions_tmp, b);
                 mal(rk.opp_ch_tmp, b);
@@ -3540,14 +3695,19 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 ck(cudaMallocHost(&rk.h_hero_cnt_t, t_sz * sizeof(U32)), "ddp rl pin hero_cnt");
                 ck(cudaEventCreateWithFlags(&rk.hero_cnt_ev, cudaEventDisableTiming),
                    "ddp hero_cnt_ev");
-                const std::vector<std::uint8_t> h_osm = v72_build_league_seat_table(
-                    B,
-                    static_cast<int>(rk.league_models.size()),
-                    slot_model,
-                    cfg.league_balanced_tables,
-                    cfg.league_1v3_frac,
-                    cfg.seed ^ (static_cast<U64>(r + 1) * static_cast<U64>(0x9E3779B97F4A7C15ULL))
-                );
+                if (rk.use_league_slice) {
+                    const Sz occ = static_cast<Sz>(rk.opp_cap_cands);
+                    const Sz sl = static_cast<Sz>(rk.league_slice_len);
+                    mal(rk.opp_desc_c, occ * 16U);
+                    if (is_v73) {
+                        mal(rk.opp_cand_feat_c, occ * static_cast<Sz>(kV73CandFeatCols));
+                    }
+                    mal(rk.opp_offsets, sl);
+                    mal(rk.d_tc_opp, 1U);
+                    ck(cudaMallocHost(&rk.h_tc_opp_pin, sizeof(U32)), "ddp rl pin tc_opp");
+                    ck(cudaEventCreateWithFlags(&rk.league_tc_ev, cudaEventDisableTiming),
+                       "ddp league_tc_ev");
+                }
                 ck(cudaMemcpyAsync(
                        rk.opp_seat_model,
                        h_osm.data(),
@@ -3567,6 +3727,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             ck(cudaEventCreateWithFlags(&rk.gh_fork_ev, cudaEventDisableTiming), "ddp gh fk_ev");
             ck(cudaEventCreateWithFlags(&rk.gh_tv_ev, cudaEventDisableTiming), "ddp gh tv_ev");
             ck(cudaEventCreateWithFlags(&rk.gh_ep0_ev, cudaEventDisableTiming), "ddp gh ep0_ev");
+            ck(cudaEventCreateWithFlags(&rk.gh_kd_cnt_ev, cudaEventDisableTiming),
+               "ddp gh kd_cnt_ev");
             ck(cudaMallocHost(&rk.gh_ep0_pin, 6U * sizeof(float)), "ddp gh ep0_pin");
             ck(cudaMallocHost(&rk.gh_tv_pin, 4U * sizeof(U32)), "ddp gh tv_pin");
             ck(cudaMallocHost(&rk.gh_tv_loss_pin, 7U * sizeof(float)), "ddp gh tvl_pin");
@@ -4263,7 +4425,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
     int gen_tv_ring_fill = 0;
     int gen_tv_calib_fill = 0;
     U32 gen_tv_overflow = 0U;
+    float gen_tv_q_loss_total = 0.0F;
     float gen_tv_q_mse = 0.0F;
+    float gen_tv_q_act_rk4_ce = 0.0F;
     float gen_tv_rk4_ce = 0.0F;
     std::int64_t tv_opt_steps_total = 0;
     detail::V72TvUniformEval gen_tv_unif{};
@@ -4599,7 +4763,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 if (is_v73) {
                     pv.tok_ext_bf16 =
                         rk.tok_ext + tu * b * static_cast<Sz>(kV72SeqLen * kV73TokExtCols);
-                    pv.cand_feat_bf16 = rk.cand_feat_d;
+                    pv.cand_feat_bf16 = rk.use_gh200
+                        ? (rk.cand_feat_c + tu * cc * static_cast<Sz>(kV73CandFeatCols))
+                        : rk.cand_feat_d;
                 }
                 if (use_reading_target) {
                     pv.reading_opp_f32 =
@@ -4609,6 +4775,15 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 }
                 pv.max_events = ev_stride;
                 pv.enable_s3_equiv = acfg.enable_s3_equiv;
+                if (rk.use_gh200) {
+                    pv.compact_desc_i8 = rk.desc_c + tu * cc * 16U;
+                    pv.compact_offsets = rk.offs + tu * b;
+                    pv.compact_lc = rk.lc + tu * b;
+                    pv.d_tc2_out = rk.d_tc;
+                    pv.h_tc2_pinned = rk.h_tc;
+                    pv.tc2_ready_event = rk.gh_tc_ev;
+                    pv.compact_cap_cands = cap_cands;
+                }
                 rk.batch->encode_packet_v72_dense_async(pv, rk.stream);
                 if (cfg.multi_lambda && rk.lane_lid != nullptr && rk.lane_lambda != nullptr) {
                     v72_ddp_stamp_lambda_kernel<<<
@@ -4621,35 +4796,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     ck(cudaGetLastError(), "ddp stamp lambda");
                 }
 
-                ck(cudaMemsetAsync(rk.d_tc, 0, 2U * sizeof(U32), rk.stream), "ddp rl tc0");
-                v72_ddp_compact_desc_kernel<<<
-                    static_cast<unsigned int>((B + 3) / 4),
-                    128U,
-                    0U,
-                    rk.stream>>>(
-                    {rk.desc_d,
-                     any_eg ? (rk.evl + tu * b) : nullptr,
-                     rk.desc_c + tu * cc * 16U,
-                     rk.offs + tu * b,
-                     rk.lc + tu * b,
-                     rk.d_tc,
-                     B,
-                     cap_cands,
-                     is_v73 ? rk.cand_feat_d : nullptr,
-                     is_v73 ? (rk.cand_feat_c + tu * cc * static_cast<Sz>(kV73CandFeatCols))
-                            : nullptr}
-                );
-                ck(cudaGetLastError(), "ddp rl compact desc");
                 if (rk.use_gh200) {
-                    ck(cudaMemcpyAsync(
-                           rk.h_tc,
-                           rk.d_tc,
-                           2U * sizeof(U32),
-                           cudaMemcpyDeviceToHost,
-                           rk.stream
-                       ),
-                       "tc2");
-                    ck(cudaEventRecord(rk.gh_tc_ev, rk.stream), "ddp gh rec tc2");
                     v72_ddp_unpack_b2_wait_danger_kernel<<<
                         static_cast<unsigned int>((B * 102 + 255) / 256),
                         256U,
@@ -4664,6 +4811,25 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     ck(cudaGetLastError(), "ddp rl unpack b2");
                     ck(cudaEventSynchronize(rk.gh_tc_ev), "ddp gh sync tc2");
                 } else {
+                    ck(cudaMemsetAsync(rk.d_tc, 0, 2U * sizeof(U32), rk.stream), "ddp rl tc0");
+                    v72_ddp_compact_desc_kernel<<<
+                        static_cast<unsigned int>((B + 3) / 4),
+                        128U,
+                        0U,
+                        rk.stream>>>(
+                        {rk.desc_d,
+                         any_eg ? (rk.evl + tu * b) : nullptr,
+                         rk.desc_c + tu * cc * 16U,
+                         rk.offs + tu * b,
+                         rk.lc + tu * b,
+                         rk.d_tc,
+                         B,
+                         cap_cands,
+                         is_v73 ? rk.cand_feat_d : nullptr,
+                         is_v73 ? (rk.cand_feat_c + tu * cc * static_cast<Sz>(kV73CandFeatCols))
+                                : nullptr}
+                    );
+                    ck(cudaGetLastError(), "ddp rl compact desc");
                     v72_ddp_unpack_b2_wait_danger_kernel<<<
                         static_cast<unsigned int>((B * 102 + 255) / 256),
                         256U,
@@ -4737,6 +4903,32 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 fin_a.skip_value_head = true;
                 fin_a.skip_belief_heads = true;
                 fin_a.skip_q_pub_head = true;
+                if (has_league && rk.use_league_slice) {
+                    RlLeagueSlicePackArgs lpa{};
+                    lpa.desc_compact_in = fin_a.desc_i8;
+                    lpa.cand_feat_in = acfg.is_v73_wire()
+                        ? (rk.cand_feat_c + tu * cc * static_cast<Sz>(kV73CandFeatCols))
+                        : nullptr;
+                    lpa.offsets_in = fin_a.offsets;
+                    lpa.lc_in = fin_a.legal_count;
+                    lpa.opp_desc_out = rk.opp_desc_c;
+                    lpa.opp_cand_feat_out = acfg.is_v73_wire() ? rk.opp_cand_feat_c : nullptr;
+                    lpa.opp_offsets_out = rk.opp_offsets;
+                    lpa.d_tc_opp_out = rk.d_tc_opp;
+                    lpa.slice_start = rk.league_slice_start;
+                    lpa.slice_len = rk.league_slice_len;
+                    lpa.opp_cap_cands = rk.opp_cap_cands;
+                    launch_v72_league_slice_pack_cands(lpa, rk.stream);
+                    ck(cudaMemcpyAsync(
+                           rk.h_tc_opp_pin,
+                           rk.d_tc_opp,
+                           sizeof(U32),
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp d2h tc_opp");
+                    ck(cudaEventRecord(rk.league_tc_ev, rk.stream), "ddp rec league_tc_ev");
+                }
 
                 V72ForwardOutput fout_a{};
                 v72_model_forward(rk.actor, rk.ws_a, fin_a, fout_a, false, rk.stream);
@@ -4763,56 +4955,144 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     rk.stream
                 );
                 if (has_league) {
-                    for (int m = 0; m < static_cast<int>(rk.league_models.size()); ++m) {
-                        V72ForwardOutput fout_o{};
-                        v72_model_forward(
-                            *rk.league_models[static_cast<Sz>(m)],
-                            *rk.ws_league,
-                            fin_a,
-                            fout_o,
-                            false,
-                            rk.stream
-                        );
-                        ++rk.rng;
-                        launch_v72_logsoftmax_sample(
-                            {B,
-                             inv_tau,
-                             rk.rng,
-                             cfg.seed,
-                             make_v72_rng_stream(V72RngDomain::LeagueOpponent, r, m + 1)},
-                            {fout_o.action_logits,
-                             fin_a.desc_i8,
-                             fin_a.offsets,
-                             fin_a.legal_count,
-                             rk.opp_lp_tmp,
-                             rk.opp_ch_tmp,
-                             rk.opp_actions_tmp,
-                             nullptr,
-                             nullptr},
-                            rk.stream
-                        );
-                        v72_ddp_league_merge_kernel<<<
-                            static_cast<unsigned int>((B + 255) / 256),
-                            256U,
-                            0U,
-                            rk.stream>>>(
-                            {rk.m_pre,
-                             rk.opp_seat_model,
-                             fin_a.offsets,
-                             fin_a.legal_count,
-                             rk.old_lp + tu * cc,
-                             rk.opp_lp_tmp,
-                             rk.opp_ch_tmp,
-                             rk.opp_actions_tmp,
-                             rk.acts,
-                             rk.ch + tu * b,
-                             rk.beh_lp + tu * cc,
-                             rk.hero_mask + tu * b,
-                             B,
-                             m,
-                             m}
-                        );
-                        ck(cudaGetLastError(), "ddp league merge");
+                    const int n_lm = static_cast<int>(rk.league_models.size());
+                    if (rk.use_league_slice) {
+                        ck(cudaEventSynchronize(rk.league_tc_ev), "ddp sync league_tc_ev");
+                        const int tc_opp =
+                            static_cast<int>(std::min<U32>(*rk.h_tc_opp_pin, rk.opp_cap_cands));
+                        if (tc_opp <= 0) {
+                            launch_v72_ddp_league_merge_slice(
+                                {rk.m_pre,
+                                 rk.opp_seat_model,
+                                 fin_a.offsets,
+                                 fin_a.legal_count,
+                                 rk.old_lp + tu * cc,
+                                 nullptr,
+                                 nullptr,
+                                 nullptr,
+                                 rk.acts,
+                                 rk.ch + tu * b,
+                                 rk.beh_lp + tu * cc,
+                                 rk.hero_mask + tu * b,
+                                 B,
+                                 0,
+                                 0},
+                                rk.opp_offsets,
+                                rk.league_slice_start,
+                                rk.stream
+                            );
+                        } else {
+                            const V72ForwardInput fin_opp = make_ddp_league_slice_fwd_input(
+                                fin_a,
+                                rk.league_slice_start,
+                                rk.league_slice_len,
+                                tc_opp,
+                                ev_s,
+                                rk.opp_desc_c,
+                                rk.opp_cand_feat_c,
+                                rk.opp_offsets,
+                                acfg.is_v73_wire()
+                            );
+                            for (int m = 0; m < n_lm; ++m) {
+                                V72ForwardOutput fout_o{};
+                                v72_model_forward(
+                                    *rk.league_models[static_cast<Sz>(m)],
+                                    *rk.ws_league,
+                                    fin_opp,
+                                    fout_o,
+                                    false,
+                                    rk.stream
+                                );
+                                ++rk.rng;
+                                launch_v72_logsoftmax_sample(
+                                    {rk.league_slice_len,
+                                     inv_tau,
+                                     rk.rng,
+                                     cfg.seed,
+                                     make_v72_rng_stream(V72RngDomain::LeagueOpponent, r, m + 1)},
+                                    {fout_o.action_logits,
+                                     rk.opp_desc_c,
+                                     rk.opp_offsets,
+                                     fin_a.legal_count + static_cast<Sz>(rk.league_slice_start),
+                                     rk.opp_lp_tmp,
+                                     rk.opp_ch_tmp,
+                                     rk.opp_actions_tmp,
+                                     nullptr,
+                                     nullptr},
+                                    rk.stream
+                                );
+                                launch_v72_ddp_league_merge_slice(
+                                    {rk.m_pre,
+                                     rk.opp_seat_model,
+                                     fin_a.offsets,
+                                     fin_a.legal_count,
+                                     rk.old_lp + tu * cc,
+                                     rk.opp_lp_tmp,
+                                     rk.opp_ch_tmp,
+                                     rk.opp_actions_tmp,
+                                     rk.acts,
+                                     rk.ch + tu * b,
+                                     rk.beh_lp + tu * cc,
+                                     rk.hero_mask + tu * b,
+                                     B,
+                                     m,
+                                     m},
+                                    rk.opp_offsets,
+                                    rk.league_slice_start,
+                                    rk.stream
+                                );
+                            }
+                        }
+                    } else {
+                        for (int m = 0; m < n_lm; ++m) {
+                            V72ForwardOutput fout_o{};
+                            v72_model_forward(
+                                *rk.league_models[static_cast<Sz>(m)],
+                                *rk.ws_league,
+                                fin_a,
+                                fout_o,
+                                false,
+                                rk.stream
+                            );
+                            ++rk.rng;
+                            launch_v72_logsoftmax_sample(
+                                {B,
+                                 inv_tau,
+                                 rk.rng,
+                                 cfg.seed,
+                                 make_v72_rng_stream(V72RngDomain::LeagueOpponent, r, m + 1)},
+                                {fout_o.action_logits,
+                                 fin_a.desc_i8,
+                                 fin_a.offsets,
+                                 fin_a.legal_count,
+                                 rk.opp_lp_tmp,
+                                 rk.opp_ch_tmp,
+                                 rk.opp_actions_tmp,
+                                 nullptr,
+                                 nullptr},
+                                rk.stream
+                            );
+                            launch_v72_ddp_league_merge_slice(
+                                {rk.m_pre,
+                                 rk.opp_seat_model,
+                                 fin_a.offsets,
+                                 fin_a.legal_count,
+                                 rk.old_lp + tu * cc,
+                                 rk.opp_lp_tmp,
+                                 rk.opp_ch_tmp,
+                                 rk.opp_actions_tmp,
+                                 rk.acts,
+                                 rk.ch + tu * b,
+                                 rk.beh_lp + tu * cc,
+                                 rk.hero_mask + tu * b,
+                                 B,
+                                 m,
+                                 m},
+                                nullptr,
+                                0,
+                                rk.stream
+                            );
+                        }
                     }
                 }
                 // Zero-sync wave snapshot across rollout (batched 2*F fork rollout runs after
@@ -4909,12 +5189,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 );
                 ck(cudaGetLastError(), "ddp rl reward delta4");
                 if (cfg.aivat_in_rl) {
-                    for (int s = 0; s < 4; ++s) {
-                        rk.batch->aivat_observe_post_step_async(
-                            rk.aivat_states + static_cast<Sz>(s) * b,
-                            rk.stream
-                        );
-                    }
+                    rk.batch->aivat_observe_post_step_4seat_async({rk.aivat_states, B}, rk.stream);
                     mahcu::aivat_rl_extract_step_delta_async(
                         {rk.aivat_states,
                          rk.aivat_w_lag,
@@ -4952,6 +5227,18 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     );
                 }
             }
+            if (rk.use_gh200 && cfg.imag_deal_m > 0 && rk.imag_batch != nullptr &&
+                rk.imag_cap > 0) {
+                ck(cudaMemcpyAsync(
+                       rk.h_kd_cnt_pin,
+                       rk.kd_cnt,
+                       sizeof(U32),
+                       cudaMemcpyDeviceToHost,
+                       rk.stream
+                   ),
+                   "ddp gh imag d2h kd_cnt");
+                ck(cudaEventRecord(rk.gh_kd_cnt_ev, rk.stream), "ddp gh rec kd_cnt");
+            }
             launch_v72_accum_hero_style_stats(
                 {rk.desc_c,
                  rk.offs,
@@ -4981,6 +5268,11 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
 
             // Model-grouped post-rollout L2 sweeps (privq_ema -> actor_ema -> optional actor_bc)
             // Keeps each 27 MB model's BF16 weights hot inside GH200's 50 MB L2 across all T steps!
+            const bool pure_v_priv_sweep =
+                (!cfg.use_q_boost && cfg.alpha_q_start <= 0.0F && cfg.alpha_q_end <= 0.0F &&
+                 !cfg.dr_control_variate && !cfg.kuba_baseline && eff_qpub_w <= 0.0F &&
+                 !regret_active && cfg.q_rk4_weight <= 0.0F && cfg.q_mse_weight <= 0.0F &&
+                 !cfg.qboost_4seat && num_forks <= 0);
             const float* beh_base = has_league ? rk.beh_lp : rk.old_lp;
             for (int t = 0; t < T;) {
                 const Sz tu = static_cast<Sz>(t);
@@ -4996,52 +5288,54 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     const int tc_eff = tc0 + tc1;
                     const int b_eff = 2 * B;
                     const int max_ev = std::max(rk.ev_t[tu], rk.ev_t[tu + 1U]);
-                    gh200::launch_v72_gh200_pack_pair_offsets(
-                        {B, static_cast<U32>(tc0)},
-                        {rk.offs + tu * b, rk.offs + (tu + 1U) * b, rk.pack_offsets},
-                        rk.stream
-                    );
-                    gh200::launch_v72_gh200_pack_pair_cands(
-                        {static_cast<U32>(tc0), static_cast<U32>(tc1)},
-                        {rk.desc_c + tu * cc * 16U,
-                         rk.desc_c + (tu + 1U) * cc * 16U,
-                         rk.pack_desc,
-                         beh_base + tu * cc,
-                         beh_base + (tu + 1U) * cc,
-                         rk.pack_old_lp,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr,
-                         nullptr},
-                        rk.stream
-                    );
-                    if (qcfg.is_v73_wire() && rk.pack_cand_feat != nullptr) {
-                        constexpr Sz kCfCols = static_cast<Sz>(kV73CandFeatCols);
-                        ck(cudaMemcpyAsync(
-                               rk.pack_cand_feat,
-                               rk.cand_feat_c + tu * cc * kCfCols,
-                               static_cast<Sz>(tc0) * kCfCols * sizeof(std::uint16_t),
-                               cudaMemcpyDeviceToDevice,
-                               rk.stream
-                           ),
-                           "ddp pack qcf0");
-                        ck(cudaMemcpyAsync(
-                               rk.pack_cand_feat + static_cast<Sz>(tc0) * kCfCols,
-                               rk.cand_feat_c + (tu + 1U) * cc * kCfCols,
-                               static_cast<Sz>(tc1) * kCfCols * sizeof(std::uint16_t),
-                               cudaMemcpyDeviceToDevice,
-                               rk.stream
-                           ),
-                           "ddp pack qcf1");
+                    if (!pure_v_priv_sweep) {
+                        gh200::launch_v72_gh200_pack_pair_offsets(
+                            {B, static_cast<U32>(tc0)},
+                            {rk.offs + tu * b, rk.offs + (tu + 1U) * b, rk.pack_offsets},
+                            rk.stream
+                        );
+                        gh200::launch_v72_gh200_pack_pair_cands(
+                            {static_cast<U32>(tc0), static_cast<U32>(tc1)},
+                            {rk.desc_c + tu * cc * 16U,
+                             rk.desc_c + (tu + 1U) * cc * 16U,
+                             rk.pack_desc,
+                             beh_base + tu * cc,
+                             beh_base + (tu + 1U) * cc,
+                             rk.pack_old_lp,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr,
+                             nullptr},
+                            rk.stream
+                        );
+                        if (qcfg.is_v73_wire() && rk.pack_cand_feat != nullptr) {
+                            constexpr Sz kCfCols = static_cast<Sz>(kV73CandFeatCols);
+                            ck(cudaMemcpyAsync(
+                                   rk.pack_cand_feat,
+                                   rk.cand_feat_c + tu * cc * kCfCols,
+                                   static_cast<Sz>(tc0) * kCfCols * sizeof(std::uint16_t),
+                                   cudaMemcpyDeviceToDevice,
+                                   rk.stream
+                               ),
+                               "ddp pack qcf0");
+                            ck(cudaMemcpyAsync(
+                                   rk.pack_cand_feat + static_cast<Sz>(tc0) * kCfCols,
+                                   rk.cand_feat_c + (tu + 1U) * cc * kCfCols,
+                                   static_cast<Sz>(tc1) * kCfCols * sizeof(std::uint16_t),
+                                   cudaMemcpyDeviceToDevice,
+                                   rk.stream
+                               ),
+                               "ddp pack qcf1");
+                        }
                     }
                     V72ForwardInput fin_q{};
                     fin_q.batch = b_eff;
-                    fin_q.total_cands = tc_eff;
+                    fin_q.total_cands = pure_v_priv_sweep ? 0 : tc_eff;
                     fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
                         rk.tok_priv + tu * b * static_cast<Sz>(kV72PrivWireFloats)
                     );
@@ -5049,11 +5343,13 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         fin_q.tok_ext_bf16 = reinterpret_cast<const Bf16*>(
                             rk.tok_ext + tu * b * static_cast<Sz>(kV72SeqLen * kV73TokExtCols)
                         );
-                        fin_q.cand_feat_bf16 = reinterpret_cast<const Bf16*>(rk.pack_cand_feat);
+                        fin_q.cand_feat_bf16 = pure_v_priv_sweep
+                            ? nullptr
+                            : reinterpret_cast<const Bf16*>(rk.pack_cand_feat);
                     }
-                    fin_q.desc_i8 = rk.pack_desc;
-                    fin_q.offsets = rk.pack_offsets;
-                    fin_q.legal_count = rk.lc + tu * b;
+                    fin_q.desc_i8 = pure_v_priv_sweep ? nullptr : rk.pack_desc;
+                    fin_q.offsets = pure_v_priv_sweep ? nullptr : rk.pack_offsets;
+                    fin_q.legal_count = pure_v_priv_sweep ? nullptr : (rk.lc + tu * b);
                     fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
                         ? (rk.ev_u32 + tu * b * ev_s)
                         : nullptr;
@@ -5097,42 +5393,56 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             rk.stream
                         );
                     }
-                    gh200::launch_v72_gh200_unpack_pair_f32(
-                        {static_cast<U32>(tc0), static_cast<U32>(tc1)},
-                        fout_q.action_logits,
-                        rk.qp + tu * cc,
-                        rk.qp + (tu + 1U) * cc,
-                        rk.stream
-                    );
-                    if (regret_active && fout_q.regret_logits != nullptr) {
+                    if (!pure_v_priv_sweep) {
                         gh200::launch_v72_gh200_unpack_pair_f32(
                             {static_cast<U32>(tc0), static_cast<U32>(tc1)},
-                            fout_q.regret_logits,
-                            rk.regret_priv + tu * cc,
-                            rk.regret_priv + (tu + 1U) * cc,
+                            fout_q.action_logits,
+                            rk.qp + tu * cc,
+                            rk.qp + (tu + 1U) * cc,
+                            rk.stream
+                        );
+                        if (regret_active && fout_q.regret_logits != nullptr) {
+                            gh200::launch_v72_gh200_unpack_pair_f32(
+                                {static_cast<U32>(tc0), static_cast<U32>(tc1)},
+                                fout_q.regret_logits,
+                                rk.regret_priv + tu * cc,
+                                rk.regret_priv + (tu + 1U) * cc,
+                                rk.stream
+                            );
+                        }
+                    }
+                    if (cfg.use_q_boost) {
+                        launch_v72_compute_v_exp(
+                            b_eff,
+                            {rk.pack_offsets,
+                             rk.lc + tu * b,
+                             rk.pack_old_lp,
+                             fout_q.action_logits,
+                             rk.ve + tu * b,
+                             rk.ch + tu * b,
+                             rk.q_ch + tu * b,
+                             qboost4_active ? fout_q.action_q4_rel : nullptr,
+                             qboost4_active ? (rk.v_exp4_rel + tu * b * 4U) : nullptr,
+                             qboost4_active ? (rk.q_ch4_rel + tu * b * 4U) : nullptr},
+                            rk.stream
+                        );
+                    } else {
+                        launch_v72_compute_v_state_from_rk4(
+                            b_eff,
+                            rk.v_rk4_act + tu * b * 4U,
+                            cfg.multi_lambda ? rk.lane_lambda : nullptr,
+                            cfg.utility_mode,
+                            cfg.uma_lambda,
+                            rk.ve + tu * b,
                             rk.stream
                         );
                     }
-                    launch_v72_compute_v_exp(
-                        b_eff,
-                        {rk.pack_offsets,
-                         rk.lc + tu * b,
-                         rk.pack_old_lp,
-                         fout_q.action_logits,
-                         rk.ve + tu * b,
-                         rk.ch + tu * b,
-                         rk.q_ch + tu * b,
-                         qboost4_active ? fout_q.action_q4_rel : nullptr,
-                         qboost4_active ? (rk.v_exp4_rel + tu * b * 4U) : nullptr,
-                         qboost4_active ? (rk.q_ch4_rel + tu * b * 4U) : nullptr},
-                        rk.stream
-                    );
                     t += 2;
                 } else {
                     const int max_ev = rk.ev_t[tu];
                     V72ForwardInput fin_q{};
                     fin_q.batch = B;
-                    fin_q.total_cands = tc0;
+                    fin_q.total_cands = pure_v_priv_sweep ? 0 : tc0;
                     fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
                         rk.tok_priv + tu * b * static_cast<Sz>(kV72PrivWireFloats)
                     );
@@ -5140,13 +5450,15 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         fin_q.tok_ext_bf16 = reinterpret_cast<const Bf16*>(
                             rk.tok_ext + tu * b * static_cast<Sz>(kV72SeqLen * kV73TokExtCols)
                         );
-                        fin_q.cand_feat_bf16 = reinterpret_cast<const Bf16*>(
-                            rk.cand_feat_c + tu * cc * static_cast<Sz>(kV73CandFeatCols)
-                        );
+                        fin_q.cand_feat_bf16 = pure_v_priv_sweep
+                            ? nullptr
+                            : reinterpret_cast<const Bf16*>(
+                                  rk.cand_feat_c + tu * cc * static_cast<Sz>(kV73CandFeatCols)
+                              );
                     }
-                    fin_q.desc_i8 = rk.desc_c + tu * cc * 16U;
-                    fin_q.offsets = rk.offs + tu * b;
-                    fin_q.legal_count = rk.lc + tu * b;
+                    fin_q.desc_i8 = pure_v_priv_sweep ? nullptr : (rk.desc_c + tu * cc * 16U);
+                    fin_q.offsets = pure_v_priv_sweep ? nullptr : (rk.offs + tu * b);
+                    fin_q.legal_count = pure_v_priv_sweep ? nullptr : (rk.lc + tu * b);
                     fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
                         ? (rk.ev_u32 + tu * b * ev_s)
                         : nullptr;
@@ -5190,144 +5502,85 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             rk.stream
                         );
                     }
-                    ck(cudaMemcpyAsync(
-                           rk.qp + tu * cc,
-                           fout_q.action_logits,
-                           static_cast<Sz>(tc0) * 4U,
-                           cudaMemcpyDeviceToDevice,
-                           rk.stream
-                       ),
-                       "qp");
-                    if (regret_active && fout_q.regret_logits != nullptr) {
+                    if (!pure_v_priv_sweep) {
                         ck(cudaMemcpyAsync(
-                               rk.regret_priv + tu * cc,
-                               fout_q.regret_logits,
+                               rk.qp + tu * cc,
+                               fout_q.action_logits,
                                static_cast<Sz>(tc0) * 4U,
                                cudaMemcpyDeviceToDevice,
                                rk.stream
                            ),
-                           "ddp regret_priv");
+                           "qp");
+                        if (regret_active && fout_q.regret_logits != nullptr) {
+                            ck(cudaMemcpyAsync(
+                                   rk.regret_priv + tu * cc,
+                                   fout_q.regret_logits,
+                                   static_cast<Sz>(tc0) * 4U,
+                                   cudaMemcpyDeviceToDevice,
+                                   rk.stream
+                               ),
+                               "ddp regret_priv");
+                        }
                     }
-                    launch_v72_compute_v_exp(
-                        B,
-                        {fin_q.offsets,
-                         fin_q.legal_count,
-                         beh_base + tu * cc,
-                         rk.qp + tu * cc,
-                         rk.ve + tu * b,
-                         rk.ch + tu * b,
-                         rk.q_ch + tu * b,
-                         qboost4_active ? fout_q.action_q4_rel : nullptr,
-                         qboost4_active ? (rk.v_exp4_rel + tu * b * 4U) : nullptr,
-                         qboost4_active ? (rk.q_ch4_rel + tu * b * 4U) : nullptr},
-                        rk.stream
-                    );
+                    if (cfg.use_q_boost) {
+                        launch_v72_compute_v_exp(
+                            B,
+                            {fin_q.offsets,
+                             fin_q.legal_count,
+                             beh_base + tu * cc,
+                             rk.qp + tu * cc,
+                             rk.ve + tu * b,
+                             rk.ch + tu * b,
+                             rk.q_ch + tu * b,
+                             qboost4_active ? fout_q.action_q4_rel : nullptr,
+                             qboost4_active ? (rk.v_exp4_rel + tu * b * 4U) : nullptr,
+                             qboost4_active ? (rk.q_ch4_rel + tu * b * 4U) : nullptr},
+                            rk.stream
+                        );
+                    } else {
+                        launch_v72_compute_v_state_from_rk4(
+                            B,
+                            rk.v_rk4_act + tu * b * 4U,
+                            cfg.multi_lambda ? rk.lane_lambda : nullptr,
+                            cfg.utility_mode,
+                            cfg.uma_lambda,
+                            rk.ve + tu * b,
+                            rk.stream
+                        );
+                    }
                     ++t;
                 }
             }
             if (rk.tv_ring.enabled()) {
-                ck(cudaMemsetAsync(rk.tv_ring.d_gen_verified, 0, sizeof(U32), rk.stream),
-                   "ddp tv zgv");
-                for (int t = 0; t < T; ++t) {
-                    const Sz tu = static_cast<Sz>(t);
-                    if (rk.tc_t[tu] <= 0) {
-                        continue;
-                    }
-                    ++rk.rng;
-                    RlTvCaptureArgs cap_a{};
-                    cap_a.tok_priv_b = rk.tok_priv + tu * b * static_cast<Sz>(kV72PrivWireFloats);
-                    cap_a.events_b = qcfg.enable_event_gru ? (rk.ev_u32 + tu * b * ev_s) : nullptr;
-                    cap_a.event_lens_b = qcfg.enable_event_gru ? (rk.evl + tu * b) : nullptr;
-                    cap_a.desc_compact_c = rk.desc_c + tu * cc * 16U;
-                    cap_a.offsets_b = rk.offs + tu * b;
-                    cap_a.lc_b = rk.lc + tu * b;
-                    cap_a.chosen_idx_b = rk.ch + tu * b;
-                    cap_a.cat_win_b = rk.cw + tu * b;
-                    cap_a.beh_logp_c = beh_base + tu * cc;
-                    cap_a.q_priv_c = rk.qp + tu * cc;
-                    cap_a.meta_pre_b = rk.tv_ring.meta_pre_tb + tu * b;
-                    cap_a.lane_lambda_b = cfg.multi_lambda ? rk.lane_lambda : nullptr;
-                    cap_a.pend_tok_priv = rk.tv_ring.pend_tok_priv;
-                    cap_a.pend_events = rk.tv_ring.pend_events;
-                    cap_a.pend_event_lens = rk.tv_ring.pend_event_lens;
-                    cap_a.pend_desc16 = rk.tv_ring.pend_desc16;
-                    cap_a.pend_seat = rk.tv_ring.pend_seat;
-                    cap_a.pend_lambda = rk.tv_ring.pend_lambda;
-                    cap_a.pend_head = rk.tv_ring.pend_head;
-                    cap_a.pend_next = rk.tv_ring.pend_next;
-                    cap_a.free_stack = rk.tv_ring.train_free_stack;
-                    cap_a.d_free_top = rk.tv_ring.d_train_free_top;
-                    cap_a.calib_free_stack = rk.tv_ring.calib_free_stack;
-                    cap_a.d_calib_free_top = rk.tv_ring.d_calib_free_top;
-                    cap_a.d_pend_overflow = rk.tv_ring.d_pend_overflow;
-                    cap_a.games = B;
-                    cap_a.pend_cap = rk.tv_ring.pend_cap;
-                    cap_a.calib_pend_cap = rk.tv_ring.calib_pend_cap;
-                    cap_a.c_tv = cfg.tv_c_scale;
-                    cap_a.p_calib = cfg.tv_p_calib;
-                    cap_a.default_lambda = cfg.uma_lambda;
-                    cap_a.rng_seed = cfg.seed;
-                    cap_a.rng_step = rk.rng;
-                    cap_a.rng_stream_id = make_v72_rng_stream(V72RngDomain::TvCapture, r, 0);
-                    cap_a.hero_mask_b = has_league ? (rk.hero_mask + tu * b) : nullptr;
-                    launch_v72_tv_capture_step_v73(
-                        cap_a,
-                        rk.tv_ring.capture_v73_ext(
-                            is_v73 ? (rk.tok_ext +
-                                      tu * b * static_cast<Sz>(kV72SeqLen * kV73TokExtCols))
-                                   : nullptr,
-                            is_v73 ? (rk.cand_feat_c + tu * cc * static_cast<Sz>(kV73CandFeatCols))
-                                   : nullptr
-                        ),
-                        rk.stream
-                    );
-
-                    RlTvCommitArgs com_a{};
-                    com_a.term_done_b = rk.term_done + tu * b;
-                    com_a.term_rank4_abs_b = rk.term_rk4_abs + tu * b * 4U;
-                    com_a.pend_tok_priv = rk.tv_ring.pend_tok_priv;
-                    com_a.pend_events = rk.tv_ring.pend_events;
-                    com_a.pend_event_lens = rk.tv_ring.pend_event_lens;
-                    com_a.pend_desc16 = rk.tv_ring.pend_desc16;
-                    com_a.pend_seat = rk.tv_ring.pend_seat;
-                    com_a.pend_lambda = rk.tv_ring.pend_lambda;
-                    com_a.pend_head = rk.tv_ring.pend_head;
-                    com_a.pend_next = rk.tv_ring.pend_next;
-                    com_a.free_stack = rk.tv_ring.train_free_stack;
-                    com_a.d_free_top = rk.tv_ring.d_train_free_top;
-                    com_a.calib_free_stack = rk.tv_ring.calib_free_stack;
-                    com_a.d_calib_free_top = rk.tv_ring.d_calib_free_top;
-                    com_a.ring_tok_priv = rk.tv_ring.ring_tok_priv;
-                    com_a.ring_events = rk.tv_ring.ring_events;
-                    com_a.ring_event_lens = rk.tv_ring.ring_event_lens;
-                    com_a.ring_desc16 = rk.tv_ring.ring_desc16;
-                    com_a.ring_rank4_rel = rk.tv_ring.ring_rank4_rel;
-                    com_a.ring_hero_u = rk.tv_ring.ring_hero_u;
-                    com_a.ring_lambda = rk.tv_ring.ring_lambda;
-                    com_a.ring_write_cursor = rk.tv_ring.d_write_cursor;
-                    com_a.calib_tok_priv = rk.tv_ring.calib_tok_priv;
-                    com_a.calib_events = rk.tv_ring.calib_events;
-                    com_a.calib_event_lens = rk.tv_ring.calib_event_lens;
-                    com_a.calib_desc16 = rk.tv_ring.calib_desc16;
-                    com_a.calib_rank4_rel = rk.tv_ring.calib_rank4_rel;
-                    com_a.calib_hero_u = rk.tv_ring.calib_hero_u;
-                    com_a.calib_lambda = rk.tv_ring.calib_lambda;
-                    com_a.calib_write_cursor = rk.tv_ring.d_calib_cursor;
-                    com_a.gen_verified_cnt = rk.tv_ring.d_gen_verified;
-                    com_a.games = B;
-                    com_a.pend_cap = rk.tv_ring.pend_cap;
-                    com_a.calib_pend_cap = rk.tv_ring.calib_pend_cap;
-                    com_a.ring_cap = rk.tv_ring.cap;
-                    com_a.calib_cap = rk.tv_ring.calib_cap;
-                    com_a.uma_lambda = cfg.uma_lambda;
-                    com_a.utility_mode = cfg.utility_mode;
-                    com_a.has_multi_lambda = cfg.multi_lambda;
-                    launch_v72_tv_commit_completed_v73(
-                        com_a,
-                        rk.tv_ring.commit_v73_ext(),
-                        rk.stream
-                    );
-                }
+                detail::V72TvRolloutInput tv_in{};
+                tv_in.tok_priv_tb = rk.tok_priv;
+                tv_in.tok_ext_tb = is_v73 ? rk.tok_ext : nullptr;
+                tv_in.events_tb = qcfg.enable_event_gru ? rk.ev_u32 : nullptr;
+                tv_in.event_lens_tb = qcfg.enable_event_gru ? rk.evl : nullptr;
+                tv_in.desc_compact_tc = rk.desc_c;
+                tv_in.cand_feat_tc = is_v73 ? rk.cand_feat_c : nullptr;
+                tv_in.offsets_tb = rk.offs;
+                tv_in.lc_tb = rk.lc;
+                tv_in.chosen_idx_tb = rk.ch;
+                tv_in.cat_win_tb = rk.cw;
+                tv_in.hero_mask_tb = has_league ? rk.hero_mask : nullptr;
+                tv_in.term_done_tb = rk.term_done;
+                tv_in.term_rank4_abs_tb = rk.term_rk4_abs;
+                tv_in.lane_lambda_b = cfg.multi_lambda ? rk.lane_lambda : nullptr;
+                tv_in.horizon = T;
+                tv_in.cap_cands = static_cast<U32>(cc);
+                tv_in.c_tv = cfg.tv_c_scale;
+                tv_in.p_calib = cfg.tv_p_calib;
+                tv_in.uma_lambda = cfg.uma_lambda;
+                tv_in.utility_mode = cfg.utility_mode;
+                tv_in.rng_seed = cfg.seed;
+                tv_in.rng_step_base = rk.rng + 1ULL;
+                tv_in.rng_stream_id = make_v72_rng_stream(V72RngDomain::TvCapture, r, 0);
+                tv_in.uniform_train = cfg.tv_uniform_train;
+                tv_in.has_multi_lambda = cfg.multi_lambda;
+                tv_in.reset_gen_verified = true;
+                rk.rng += static_cast<U64>(T);
+                rk.tv_ring.capture_and_commit_rollout_batched(tv_in, rk.stream);
                 if (all_gh200 && cfg.tv_critic_passes > 0 && cfg.tv_critic_weight > 0.0F) {
                     ck(cudaMemcpyAsync(
                            rk.gh_tv_pin,
@@ -6023,6 +6276,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             // Post-horizon PrivQCritic EMA forward -> exact 4-seat truncation bootstrap
             // (VR-1C unify_trunc_head evaluates Q_scorer V_exp at t=T to eliminate head mismatch!)
             rk.batch->extract_lane_rollout_meta_async(rk.m_post, B, rk.stream);
+            const bool eff_unify_trunc = cfg.unify_trunc_head && cfg.use_q_boost;
             bool used_unif_boot = false;
             {
                 const bool boot_any_eg = acfg.enable_event_gru || qcfg.enable_event_gru;
@@ -6033,12 +6287,24 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 bpv.tok_v72_priv_bf16 = rk.boot_priv;
                 bpv.events_u32 = boot_any_eg ? rk.boot_ev : nullptr;
                 bpv.event_lens = boot_any_eg ? rk.boot_evl : nullptr;
+                const bool gh200_boot_early = (rk.use_gh200 && eff_unify_trunc);
                 if (is_v73) {
                     bpv.tok_ext_bf16 = rk.boot_tok_ext;
-                    bpv.cand_feat_bf16 = cfg.unify_trunc_head ? rk.cand_feat_d : nullptr;
+                    bpv.cand_feat_bf16 = eff_unify_trunc
+                        ? (gh200_boot_early ? rk.boot_cand_feat_c : rk.cand_feat_d)
+                        : nullptr;
                 }
                 bpv.max_events = ev_stride;
                 bpv.enable_s3_equiv = acfg.enable_s3_equiv || qcfg.enable_s3_equiv;
+                if (gh200_boot_early) {
+                    bpv.compact_desc_i8 = rk.boot_desc_c;
+                    bpv.compact_offsets = rk.boot_offs;
+                    bpv.compact_lc = rk.boot_lc;
+                    bpv.d_tc2_out = rk.d_tc;
+                    bpv.h_tc2_pinned = rk.h_tc;
+                    bpv.tc2_ready_event = rk.gh_tc_ev;
+                    bpv.compact_cap_cands = cap_cands;
+                }
                 rk.batch->encode_packet_v72_dense_async(bpv, rk.stream);
                 if (cfg.multi_lambda && rk.lane_lid != nullptr && rk.lane_lambda != nullptr) {
                     v72_ddp_stamp_lambda_kernel<<<
@@ -6050,38 +6316,43 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 }
                 int boot_tc = 0;
                 int boot_ev = boot_any_eg ? ev_stride : 0;
-                if (cfg.unify_trunc_head) {
-                    ck(cudaMemsetAsync(rk.d_tc, 0, 2U * sizeof(U32), rk.stream), "ddp boot ztc");
-                    v72_ddp_compact_desc_kernel<<<
-                        static_cast<unsigned int>((B + 3) / 4),
-                        128U,
-                        0U,
-                        rk.stream>>>(
-                        {rk.desc_d,
-                         boot_any_eg ? rk.boot_evl : nullptr,
-                         rk.boot_desc_c,
-                         rk.boot_offs,
-                         rk.boot_lc,
-                         rk.d_tc,
-                         B,
-                         cap_cands,
-                         is_v73 ? rk.cand_feat_d : nullptr,
-                         is_v73 ? rk.boot_cand_feat_c : nullptr}
-                    );
-                    ck(cudaGetLastError(), "ddp boot compact");
-                    ck(cudaMemcpyAsync(
-                           rk.h_tc,
-                           rk.d_tc,
-                           2U * sizeof(U32),
-                           cudaMemcpyDeviceToHost,
-                           rk.stream
-                       ),
-                       "ddp boot d2h");
-                    ck(cudaStreamSynchronize(rk.stream), "ddp boot sync");
+                if (eff_unify_trunc) {
+                    if (gh200_boot_early) {
+                        ck(cudaEventSynchronize(rk.gh_tc_ev), "ddp gh boot sync");
+                    } else {
+                        ck(cudaMemsetAsync(rk.d_tc, 0, 2U * sizeof(U32), rk.stream),
+                           "ddp boot ztc");
+                        v72_ddp_compact_desc_kernel<<<
+                            static_cast<unsigned int>((B + 3) / 4),
+                            128U,
+                            0U,
+                            rk.stream>>>(
+                            {rk.desc_d,
+                             boot_any_eg ? rk.boot_evl : nullptr,
+                             rk.boot_desc_c,
+                             rk.boot_offs,
+                             rk.boot_lc,
+                             rk.d_tc,
+                             B,
+                             cap_cands,
+                             is_v73 ? rk.cand_feat_d : nullptr,
+                             is_v73 ? rk.boot_cand_feat_c : nullptr}
+                        );
+                        ck(cudaGetLastError(), "ddp boot compact");
+                        ck(cudaMemcpyAsync(
+                               rk.h_tc,
+                               rk.d_tc,
+                               2U * sizeof(U32),
+                               cudaMemcpyDeviceToHost,
+                               rk.stream
+                           ),
+                           "ddp boot d2h");
+                        ck(cudaStreamSynchronize(rk.stream), "ddp boot sync");
+                    }
                     boot_tc = static_cast<int>(std::min<U32>(rk.h_tc[0], cap_cands));
                     boot_ev = std::min<int>(ev_stride, static_cast<int>(rk.h_tc[1]));
                 }
-                if (cfg.unify_trunc_head && boot_tc > 0) {
+                if (eff_unify_trunc && boot_tc > 0) {
                     V72ForwardInput fin_ba{};
                     fin_ba.batch = B;
                     fin_ba.total_cands = boot_tc;
@@ -6102,6 +6373,31 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     fin_ba.skip_value_head = true;
                     fin_ba.skip_belief_heads = true;
                     fin_ba.skip_q_pub_head = true;
+                    if (has_league && rk.use_league_slice) {
+                        RlLeagueSlicePackArgs lpa{};
+                        lpa.desc_compact_in = rk.boot_desc_c;
+                        lpa.cand_feat_in = acfg.is_v73_wire() ? rk.boot_cand_feat_c : nullptr;
+                        lpa.offsets_in = rk.boot_offs;
+                        lpa.lc_in = rk.boot_lc;
+                        lpa.opp_desc_out = rk.opp_desc_c;
+                        lpa.opp_cand_feat_out = acfg.is_v73_wire() ? rk.opp_cand_feat_c : nullptr;
+                        lpa.opp_offsets_out = rk.opp_offsets;
+                        lpa.d_tc_opp_out = rk.d_tc_opp;
+                        lpa.slice_start = rk.league_slice_start;
+                        lpa.slice_len = rk.league_slice_len;
+                        lpa.opp_cap_cands = rk.opp_cap_cands;
+                        launch_v72_league_slice_pack_cands(lpa, rk.stream);
+                        ck(cudaMemcpyAsync(
+                               rk.h_tc_opp_pin,
+                               rk.d_tc_opp,
+                               sizeof(U32),
+                               cudaMemcpyDeviceToHost,
+                               rk.stream
+                           ),
+                           "ddp boot d2h tc_opp");
+                        ck(cudaEventRecord(rk.league_tc_ev, rk.stream),
+                           "ddp boot rec league_tc_ev");
+                    }
                     V72ForwardOutput fout_ba{};
                     v72_model_forward(rk.actor, rk.ws_a, fin_ba, fout_ba, false, rk.stream);
                     launch_v72_logsoftmax_sample(
@@ -6119,67 +6415,132 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     );
                     if (has_league) {
                         const int n_lm = static_cast<int>(rk.league_models.size());
-                        for (int m = 0; m < n_lm; ++m) {
-                            V72ForwardOutput fout_lg{};
-                            v72_model_forward(
-                                *rk.league_models[static_cast<Sz>(m)],
-                                *rk.ws_league,
-                                fin_ba,
-                                fout_lg,
-                                false,
-                                rk.stream
-                            );
-                            launch_v72_logsoftmax_sample(
-                                {B, inv_tau, 0ULL},
-                                {fout_lg.action_logits,
-                                 nullptr,
-                                 rk.boot_offs,
-                                 rk.boot_lc,
-                                 rk.opp_lp_tmp,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr},
-                                rk.stream
-                            );
-                            launch_v72_rl_league_merge(
-                                {rk.m_post,
-                                 rk.opp_seat_model,
-                                 rk.boot_offs,
-                                 rk.boot_lc,
-                                 rk.boot_beh_lp,
-                                 rk.opp_lp_tmp,
-                                 nullptr,
-                                 rk.opp_actions_tmp,
-                                 rk.acts,
-                                 nullptr,
-                                 rk.boot_beh_lp,
-                                 nullptr,
-                                 B,
-                                 m,
-                                 m},
-                                rk.stream
-                            );
+                        if (rk.use_league_slice) {
+                            ck(cudaEventSynchronize(rk.league_tc_ev), "ddp boot sync league_tc_ev");
+                            const int tc_opp =
+                                static_cast<int>(std::min<U32>(*rk.h_tc_opp_pin, rk.opp_cap_cands));
+                            if (tc_opp > 0) {
+                                const V72ForwardInput fin_bo = make_ddp_league_slice_fwd_input(
+                                    fin_ba,
+                                    rk.league_slice_start,
+                                    rk.league_slice_len,
+                                    tc_opp,
+                                    ev_s,
+                                    rk.opp_desc_c,
+                                    rk.opp_cand_feat_c,
+                                    rk.opp_offsets,
+                                    acfg.is_v73_wire()
+                                );
+                                for (int m = 0; m < n_lm; ++m) {
+                                    V72ForwardOutput fout_lg{};
+                                    v72_model_forward(
+                                        *rk.league_models[static_cast<Sz>(m)],
+                                        *rk.ws_league,
+                                        fin_bo,
+                                        fout_lg,
+                                        false,
+                                        rk.stream
+                                    );
+                                    launch_v72_logsoftmax_sample(
+                                        {rk.league_slice_len, inv_tau, 0ULL},
+                                        {fout_lg.action_logits,
+                                         nullptr,
+                                         rk.opp_offsets,
+                                         rk.boot_lc + static_cast<Sz>(rk.league_slice_start),
+                                         rk.opp_lp_tmp,
+                                         nullptr,
+                                         nullptr,
+                                         nullptr,
+                                         nullptr},
+                                        rk.stream
+                                    );
+                                    launch_v72_ddp_league_merge_slice(
+                                        {rk.m_post,
+                                         rk.opp_seat_model,
+                                         rk.boot_offs,
+                                         rk.boot_lc,
+                                         rk.boot_beh_lp,
+                                         rk.opp_lp_tmp,
+                                         nullptr,
+                                         nullptr,
+                                         nullptr,
+                                         nullptr,
+                                         rk.boot_beh_lp,
+                                         nullptr,
+                                         B,
+                                         m,
+                                         m},
+                                        rk.opp_offsets,
+                                        rk.league_slice_start,
+                                        rk.stream
+                                    );
+                                }
+                            }
+                        } else {
+                            for (int m = 0; m < n_lm; ++m) {
+                                V72ForwardOutput fout_lg{};
+                                v72_model_forward(
+                                    *rk.league_models[static_cast<Sz>(m)],
+                                    *rk.ws_league,
+                                    fin_ba,
+                                    fout_lg,
+                                    false,
+                                    rk.stream
+                                );
+                                launch_v72_logsoftmax_sample(
+                                    {B, inv_tau, 0ULL},
+                                    {fout_lg.action_logits,
+                                     nullptr,
+                                     rk.boot_offs,
+                                     rk.boot_lc,
+                                     rk.opp_lp_tmp,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr},
+                                    rk.stream
+                                );
+                                launch_v72_ddp_league_merge_slice(
+                                    {rk.m_post,
+                                     rk.opp_seat_model,
+                                     rk.boot_offs,
+                                     rk.boot_lc,
+                                     rk.boot_beh_lp,
+                                     rk.opp_lp_tmp,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     rk.boot_beh_lp,
+                                     nullptr,
+                                     B,
+                                     m,
+                                     m},
+                                    nullptr,
+                                    0,
+                                    rk.stream
+                                );
+                            }
                         }
                     }
                 }
                 V72ForwardInput fin_b{};
                 fin_b.batch = B;
-                fin_b.total_cands = (cfg.unify_trunc_head && boot_tc > 0) ? boot_tc : 0;
+                fin_b.total_cands = (eff_unify_trunc && boot_tc > 0) ? boot_tc : 0;
                 fin_b.tokens_bf16 = reinterpret_cast<const Bf16*>(rk.boot_priv);
                 if (qcfg.is_v73_wire()) {
                     fin_b.tok_ext_bf16 = reinterpret_cast<const Bf16*>(rk.boot_tok_ext);
-                    fin_b.cand_feat_bf16 = (cfg.unify_trunc_head && boot_tc > 0)
+                    fin_b.cand_feat_bf16 = (eff_unify_trunc && boot_tc > 0)
                         ? reinterpret_cast<const Bf16*>(rk.boot_cand_feat_c)
                         : nullptr;
                 }
-                fin_b.desc_i8 = (cfg.unify_trunc_head && boot_tc > 0) ? rk.boot_desc_c : nullptr;
-                fin_b.offsets = (cfg.unify_trunc_head && boot_tc > 0) ? rk.boot_offs : nullptr;
-                fin_b.legal_count = (cfg.unify_trunc_head && boot_tc > 0) ? rk.boot_lc : nullptr;
+                fin_b.desc_i8 = (eff_unify_trunc && boot_tc > 0) ? rk.boot_desc_c : nullptr;
+                fin_b.offsets = (eff_unify_trunc && boot_tc > 0) ? rk.boot_offs : nullptr;
+                fin_b.legal_count = (eff_unify_trunc && boot_tc > 0) ? rk.boot_lc : nullptr;
                 fin_b.events_u32 = qcfg.enable_event_gru ? rk.boot_ev : nullptr;
                 fin_b.event_lens = qcfg.enable_event_gru ? rk.boot_evl : nullptr;
                 fin_b.event_seq_len =
-                    qcfg.enable_event_gru ? (cfg.unify_trunc_head ? boot_ev : ev_stride) : 0;
+                    qcfg.enable_event_gru ? (eff_unify_trunc ? boot_ev : ev_stride) : 0;
                 fin_b.event_stride = qcfg.enable_event_gru ? ev_stride : 0;
                 fin_b.skip_belief_heads = true;
                 fin_b.q_payoff = payoff_vec;
@@ -6202,7 +6563,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     rk.boot_rk4_abs,
                     rk.stream
                 );
-                if (cfg.unify_trunc_head && boot_tc > 0 && fout_b.action_logits != nullptr) {
+                if (eff_unify_trunc && boot_tc > 0 && fout_b.action_logits != nullptr) {
                     launch_v72_compute_boot_v_exp4(
                         {rk.boot_offs,
                          rk.boot_lc,
@@ -6222,15 +6583,19 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 }
             }
             if (cfg.imag_deal_m > 0 && rk.imag_batch != nullptr && rk.imag_cap > 0) {
-                ck(cudaMemcpyAsync(
-                       rk.h_kd_cnt_pin,
-                       rk.kd_cnt,
-                       sizeof(U32),
-                       cudaMemcpyDeviceToHost,
-                       rk.stream
-                   ),
-                   "ddp imag d2h cnt");
-                ck(cudaStreamSynchronize(rk.stream), "ddp imag sync cnt");
+                if (rk.use_gh200) {
+                    ck(cudaEventSynchronize(rk.gh_kd_cnt_ev), "ddp gh imag sync kd_cnt");
+                } else {
+                    ck(cudaMemcpyAsync(
+                           rk.h_kd_cnt_pin,
+                           rk.kd_cnt,
+                           sizeof(U32),
+                           cudaMemcpyDeviceToHost,
+                           rk.stream
+                       ),
+                       "ddp imag d2h cnt");
+                    ck(cudaStreamSynchronize(rk.stream), "ddp imag sync cnt");
+                }
                 const int n_kd = std::min<int>(static_cast<int>(*rk.h_kd_cnt_pin), rk.imag_cap);
                 rk.gen_imag_deal_n = n_kd;
                 if (n_kd > 0) {
@@ -6251,7 +6616,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     }
                     ipv.max_events = ev_stride;
                     ipv.enable_s3_equiv = qcfg.enable_s3_equiv;
-                    const int chunk_max = std::max(1, rk.ws_q.max_batch);
+                    const int chunk_max = std::max(1, std::min(rk.ws_q.max_batch, 2048));
                     auto eval_im = [&](bool is_real) {
                         rk.imag_batch->encode_packet_v72_dense_async(ipv, rk.stream, n_kd);
                         if (cfg.multi_lambda && rk.lane_lid != nullptr &&
@@ -6263,8 +6628,35 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         }
                         for (int off = 0; off < n_kd; off += chunk_max) {
                             const int chunk = std::min(chunk_max, n_kd - off);
+                            const int pad_b =
+                                pick_imag_pad_batch_ddp(chunk, chunk_max, rk.imag_cap - off);
+                            if (pad_b > chunk) {
+                                const Sz pad_rows = static_cast<Sz>(pad_b - chunk);
+                                const Sz tail_off = static_cast<Sz>(off + chunk);
+                                ck(cudaMemsetAsync(
+                                       rk.imag_tok_priv +
+                                           tail_off * static_cast<Sz>(kV72PrivWireFloats),
+                                       0,
+                                       pad_rows * static_cast<Sz>(kV72PrivWireFloats) *
+                                           sizeof(std::uint16_t),
+                                       rk.stream
+                                   ),
+                                   "ddp imag zero pad tok_priv");
+                                if (qcfg.is_v73_wire() && rk.imag_tok_ext != nullptr) {
+                                    ck(cudaMemsetAsync(
+                                           rk.imag_tok_ext +
+                                               tail_off *
+                                                   static_cast<Sz>(kV72SeqLen * kV73TokExtCols),
+                                           0,
+                                           pad_rows * static_cast<Sz>(kV72SeqLen * kV73TokExtCols) *
+                                               sizeof(std::uint16_t),
+                                           rk.stream
+                                       ),
+                                       "ddp imag zero pad tok_ext");
+                                }
+                            }
                             V72ForwardInput fin_im{};
-                            fin_im.batch = chunk;
+                            fin_im.batch = pad_b;
                             fin_im.total_cands = 0;
                             fin_im.tokens_bf16 = reinterpret_cast<const Bf16*>(
                                 rk.imag_tok_priv +
@@ -6373,7 +6765,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                  qboost4_active ? rk.q_ch4_rel : nullptr,
                  (cfg.aivat_in_rl || cfg.imag_deal_m > 0) ? rk.chance_cv4 : nullptr,
                  qboost4_active ? rk.adv_raw : nullptr,
-                 qboost4_active ? rk.opp_cv_unit : nullptr},
+                 qboost4_active ? rk.opp_cv_unit : nullptr,
+                 rk.lc},
                 rk.stream
             );
             if (qboost4_active && rk.cstar_opp_stats5 != nullptr) {
@@ -6873,7 +7266,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         qpcfg.dual_clip = cfg.dual_clip;
                         qpcfg.loss_scale = ds;
                         qpcfg.dr_control_variate = cfg.dr_control_variate;
-                        qpcfg.live_vpi = cfg.live_vpi;
+                        qpcfg.live_vpi = cfg.live_vpi && (alpha_q > 0.0F || cfg.use_q_boost);
                         qpcfg.kuba_baseline = cfg.kuba_baseline;
                         qpcfg.adaptive_cstar = cfg.adaptive_dr_cstar && (alpha_q > 0.0F);
                         qpcfg.is_on_policy_ep0 = (ep == 0 && t0 == 0);
@@ -7095,6 +7488,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             tgt.cand_target_targets = rk.cand_target_mb;
                             tgt.cand_target_mask = rk.cand_target_mask_mb;
                             tgt.cand_target_weight = cfg.cand_target_weight * inv_mb_w * w_mult;
+                            tgt.cand_target_stop_grad = cfg.cand_target_stop_grad;
                         }
                         if (use_reading_target && cur_reading_target_w > 0.0F) {
                             tgt.read_opp_targets =
@@ -7551,10 +7945,18 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             summary.tv_pend_overflow = sum_ovf;
             gen_tv_ring_fill = min_fill;
             gen_tv_calib_fill = sum_cal_fill;
-            const int tv_min_fill = std::min(
-                ranks[0]->tv_ring.cap,
-                std::max(ranks[0]->tv_ring.batch_tv, std::min(2048, ranks[0]->tv_ring.cap / 4))
-            );
+            const int tv_min_fill = (cfg.tv_min_fill > 0)
+                ? std::min(
+                      ranks[0]->tv_ring.cap,
+                      std::max(ranks[0]->tv_ring.batch_tv, cfg.tv_min_fill)
+                  )
+                : std::min(
+                      ranks[0]->tv_ring.cap,
+                      std::max(
+                          ranks[0]->tv_ring.batch_tv,
+                          std::min(2048, ranks[0]->tv_ring.cap / 4)
+                      )
+                  );
             tv_active_this_gen = (min_fill >= tv_min_fill);
             if (tv_active_this_gen) {
                 run_ranks(devs, test_same_gpu, [&](int r) {
@@ -7564,6 +7966,17 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                 });
             }
         }
+        const bool skip_ro_critic = (cfg.critic_rollout_weight <= 0.0F && tv_active_this_gen);
+        const float eff_ro_w =
+            tv_active_this_gen ? std::max(0.0F, cfg.critic_rollout_weight) : 1.0F;
+        bool any_rank_fork_ran = false;
+        for (int r = 0; r < W; ++r) {
+            if (ranks[static_cast<Sz>(r)]->fork_ran) {
+                any_rank_fork_ran = true;
+                break;
+            }
+        }
+        int tv_mb_runs_this_gen = 0;
         const float tv_rk4_base = std::max(cfg.rank4_weight, 1.0F);
         const float tv_scale_w =
             (cfg.tv_critic_weight / static_cast<float>(std::max(1, cfg.tv_critic_passes))) * inv_w;
@@ -7573,233 +7986,232 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             for (int t0 = 0; t0 < T; t0 += critic_mb_t) {
                 const int t1 = std::min(T, t0 + critic_mb_t);
                 const float inv_mb_w = inv_w / static_cast<float>(t1 - t0);
+                const bool run_tv_here =
+                    tv_active_this_gen && (cfg.tv_every_mb || (ep == 0 && t0 == 0));
+                bool mb_has_fork = false;
+                if (ep == 0 && any_rank_fork_ran &&
+                    (cfg.fork_pair_weight > 0.0F || regret_active)) {
+                    for (int fidx = t0; fidx < t1; ++fidx) {
+                        if (step_has_fork[static_cast<Sz>(critic_perm[static_cast<Sz>(fidx)])]) {
+                            mb_has_fork = true;
+                            break;
+                        }
+                    }
+                }
+                // All W ranks share identical host-computed skip_ro_critic, run_tv_here, and
+                // mb_has_fork (tv_active_this_gen uses cross-rank min_fill >= tv_min_fill), so
+                // every rank takes the exact same continue / AllReduce / optimizer step decision.
+                if (skip_ro_critic && !run_tv_here && !mb_has_fork) {
+                    continue;
+                }
+                if (run_tv_here) {
+                    ++tv_opt_steps_total;
+                    ++tv_mb_runs_this_gen;
+                }
                 run_ranks(devs, test_same_gpu, [&](int r) {
                     auto& rk = *ranks[static_cast<Sz>(r)];
                     rk.privq.zero_grad(rk.stream);
-                    for (int idx = t0; idx < t1;) {
-                        const int t = critic_perm[static_cast<Sz>(idx)];
-                        const Sz tu = static_cast<Sz>(t);
-                        const int tc = rk.tc_t[tu];
-                        if (tc <= 0) {
-                            ++idx;
-                            continue;
-                        }
-                        const bool pair2 = rk.pack2_enabled && (idx + 1 < t1) &&
-                            (critic_perm[static_cast<Sz>(idx + 1)] == t + 1) &&
-                            (rk.tc_t[tu + 1U] > 0) &&
-                            (tc + rk.tc_t[tu + 1U] <= static_cast<int>(2U * cap_cands));
-                        const int b_eff = pair2 ? (2 * B) : B;
-                        const int tc_eff = pair2 ? (tc + rk.tc_t[tu + 1U]) : tc;
-                        const float w_mult = pair2 ? 2.0F : 1.0F;
-                        const std::int8_t* desc_ptr = rk.desc_c + tu * cc * 16U;
-                        const U32* off_ptr = rk.offs + tu * b;
-                        const float* beh_src_q = has_league ? rk.beh_lp : rk.old_lp;
-                        const float* beh_ptr_q = regret_active ? (beh_src_q + tu * cc) : nullptr;
-                        const std::uint16_t* cf_ptr = qcfg.is_v73_wire()
-                            ? (rk.cand_feat_c + tu * cc * static_cast<Sz>(kV73CandFeatCols))
-                            : nullptr;
-                        if (pair2) {
-                            const U32 u_tc0 = static_cast<U32>(tc);
-                            const U32 u_tc1 = static_cast<U32>(rk.tc_t[tu + 1U]);
-                            gh200::launch_v72_gh200_pack_pair_offsets(
-                                {B, u_tc0},
-                                {rk.offs + tu * b, rk.offs + (tu + 1U) * b, rk.pack_offsets},
-                                rk.stream
-                            );
-                            gh200::launch_v72_gh200_pack_pair_cands(
-                                {u_tc0, u_tc1},
-                                {rk.desc_c + tu * cc * 16U,
-                                 rk.desc_c + (tu + 1U) * cc * 16U,
-                                 rk.pack_desc,
-                                 regret_active ? (beh_src_q + tu * cc) : nullptr,
-                                 regret_active ? (beh_src_q + (tu + 1U) * cc) : nullptr,
-                                 regret_active ? rk.pack_old_lp : nullptr,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr,
-                                 nullptr},
-                                rk.stream
-                            );
-                            if (qcfg.is_v73_wire() && rk.pack_cand_feat != nullptr) {
-                                constexpr Sz kCfCols = static_cast<Sz>(kV73CandFeatCols);
-                                ck(cudaMemcpyAsync(
-                                       rk.pack_cand_feat,
-                                       rk.cand_feat_c + tu * cc * kCfCols,
-                                       static_cast<Sz>(u_tc0) * kCfCols * sizeof(std::uint16_t),
-                                       cudaMemcpyDeviceToDevice,
-                                       rk.stream
-                                   ),
-                                   "ddp pack ccf0");
-                                ck(cudaMemcpyAsync(
-                                       rk.pack_cand_feat + static_cast<Sz>(u_tc0) * kCfCols,
-                                       rk.cand_feat_c + (tu + 1U) * cc * kCfCols,
-                                       static_cast<Sz>(u_tc1) * kCfCols * sizeof(std::uint16_t),
-                                       cudaMemcpyDeviceToDevice,
-                                       rk.stream
-                                   ),
-                                   "ddp pack ccf1");
-                                cf_ptr = rk.pack_cand_feat;
+                    if (!skip_ro_critic || mb_has_fork) {
+                        for (int idx = t0; idx < t1;) {
+                            const int t = critic_perm[static_cast<Sz>(idx)];
+                            const Sz tu = static_cast<Sz>(t);
+                            const int tc = rk.tc_t[tu];
+                            if (tc <= 0) {
+                                ++idx;
+                                continue;
                             }
-                            desc_ptr = rk.pack_desc;
-                            off_ptr = rk.pack_offsets;
-                            beh_ptr_q = regret_active ? rk.pack_old_lp : nullptr;
-                        }
-                        const int max_ev =
-                            pair2 ? std::max(rk.ev_t[tu], rk.ev_t[tu + 1U]) : rk.ev_t[tu];
-                        V72ForwardInput fin_q{};
-                        fin_q.batch = b_eff;
-                        fin_q.total_cands = tc_eff;
-                        fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
-                            rk.tok_priv + tu * b * static_cast<Sz>(kV72PrivWireFloats)
-                        );
-                        if (qcfg.is_v73_wire()) {
-                            fin_q.tok_ext_bf16 = reinterpret_cast<const Bf16*>(
-                                rk.tok_ext + tu * b * static_cast<Sz>(kV72SeqLen * kV73TokExtCols)
-                            );
-                            fin_q.cand_feat_bf16 = reinterpret_cast<const Bf16*>(cf_ptr);
-                        }
-                        fin_q.desc_i8 = desc_ptr;
-                        fin_q.offsets = off_ptr;
-                        fin_q.legal_count = rk.lc + tu * b;
-                        fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
-                            ? (rk.ev_u32 + tu * b * ev_s)
-                            : nullptr;
-                        fin_q.event_lens =
-                            (qcfg.enable_event_gru && max_ev > 0) ? (rk.evl + tu * b) : nullptr;
-                        fin_q.event_seq_len = qcfg.enable_event_gru ? max_ev : 0;
-                        fin_q.event_stride = qcfg.enable_event_gru ? ev_stride : 0;
-                        fin_q.emit_regret_head = regret_active;
-                        fin_q.q_payoff = payoff_vec;
-                        if constexpr (requires { fin_q.q_lane_lambda_opt; }) {
-                            fin_q.q_lane_lambda_opt = cfg.multi_lambda ? rk.lane_lambda : nullptr;
-                            fin_q.q_utility_mode = cfg.utility_mode;
-                        }
-                        V72ForwardOutput fout_q{};
-                        v72_model_forward(rk.privq, rk.ws_q, fin_q, fout_q, true, rk.stream);
-                        if (!gh200_skip_q_tgt_memset) {
-                            ck(cudaMemsetAsync(
-                                   rk.qt_mb,
-                                   0,
-                                   static_cast<Sz>(tc_eff) * 4U,
-                                   rk.stream
-                               ),
-                               "qt");
-                        }
-                        ck(cudaMemsetAsync(rk.qm_mb, 0, static_cast<Sz>(tc_eff) * 4U, rk.stream),
-                           "qm");
-                        if (cfg.dist_q_rank4) {
-                            if (!gh200_skip_q_tgt_memset) {
-                                ck(cudaMemsetAsync(
-                                       rk.qrk4_t_mb,
-                                       0,
-                                       static_cast<Sz>(tc_eff) * 16U,
-                                       rk.stream
-                                   ),
-                                   "qrt");
+                            const bool pair2 = rk.pack2_enabled && (idx + 1 < t1) &&
+                                (critic_perm[static_cast<Sz>(idx + 1)] == t + 1) &&
+                                (rk.tc_t[tu + 1U] > 0) &&
+                                (tc + rk.tc_t[tu + 1U] <= static_cast<int>(2U * cap_cands));
+                            const bool use_fork_pair = (ep == 0) && rk.fork_ran &&
+                                (step_has_fork[tu] || (pair2 && step_has_fork[tu + 1U]));
+                            if (skip_ro_critic && !use_fork_pair) {
+                                idx += pair2 ? 2 : 1;
+                                continue;
                             }
-                            ck(cudaMemsetAsync(
-                                   rk.qrk4_m_mb,
-                                   0,
-                                   static_cast<Sz>(tc_eff) * 4U,
-                                   rk.stream
-                               ),
-                               "qrm");
-                            if (qboost4_active) {
-                                if (!gh200_skip_q_tgt_memset) {
-                                    ck(cudaMemsetAsync(
-                                           rk.qrk4_opp_t_mb,
-                                           0,
-                                           static_cast<Sz>(tc_eff) * 48U,
+                            const bool pure_vhead_ro_step =
+                                (cfg.q_mse_weight <= 0.0F && cfg.q_rk4_weight <= 0.0F &&
+                                 !use_fork_pair && !regret_active && !qboost4_active);
+                            const int b_eff = pair2 ? (2 * B) : B;
+                            const int tc_eff = pair2 ? (tc + rk.tc_t[tu + 1U]) : tc;
+                            const float w_mult = pair2 ? 2.0F : 1.0F;
+                            const std::int8_t* desc_ptr = rk.desc_c + tu * cc * 16U;
+                            const U32* off_ptr = rk.offs + tu * b;
+                            const float* beh_src_q = has_league ? rk.beh_lp : rk.old_lp;
+                            const float* beh_ptr_q =
+                                regret_active ? (beh_src_q + tu * cc) : nullptr;
+                            const std::uint16_t* cf_ptr = qcfg.is_v73_wire()
+                                ? (rk.cand_feat_c + tu * cc * static_cast<Sz>(kV73CandFeatCols))
+                                : nullptr;
+                            if (pair2 && !pure_vhead_ro_step) {
+                                const U32 u_tc0 = static_cast<U32>(tc);
+                                const U32 u_tc1 = static_cast<U32>(rk.tc_t[tu + 1U]);
+                                gh200::launch_v72_gh200_pack_pair_offsets(
+                                    {B, u_tc0},
+                                    {rk.offs + tu * b, rk.offs + (tu + 1U) * b, rk.pack_offsets},
+                                    rk.stream
+                                );
+                                gh200::launch_v72_gh200_pack_pair_cands(
+                                    {u_tc0, u_tc1},
+                                    {rk.desc_c + tu * cc * 16U,
+                                     rk.desc_c + (tu + 1U) * cc * 16U,
+                                     rk.pack_desc,
+                                     regret_active ? (beh_src_q + tu * cc) : nullptr,
+                                     regret_active ? (beh_src_q + (tu + 1U) * cc) : nullptr,
+                                     regret_active ? rk.pack_old_lp : nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr,
+                                     nullptr},
+                                    rk.stream
+                                );
+                                if (qcfg.is_v73_wire() && rk.pack_cand_feat != nullptr) {
+                                    constexpr Sz kCfCols = static_cast<Sz>(kV73CandFeatCols);
+                                    ck(cudaMemcpyAsync(
+                                           rk.pack_cand_feat,
+                                           rk.cand_feat_c + tu * cc * kCfCols,
+                                           static_cast<Sz>(u_tc0) * kCfCols * sizeof(std::uint16_t),
+                                           cudaMemcpyDeviceToDevice,
                                            rk.stream
                                        ),
-                                       "qrot");
+                                       "ddp pack ccf0");
+                                    ck(cudaMemcpyAsync(
+                                           rk.pack_cand_feat + static_cast<Sz>(u_tc0) * kCfCols,
+                                           rk.cand_feat_c + (tu + 1U) * cc * kCfCols,
+                                           static_cast<Sz>(u_tc1) * kCfCols * sizeof(std::uint16_t),
+                                           cudaMemcpyDeviceToDevice,
+                                           rk.stream
+                                       ),
+                                       "ddp pack ccf1");
+                                    cf_ptr = rk.pack_cand_feat;
+                                }
+                                desc_ptr = rk.pack_desc;
+                                off_ptr = rk.pack_offsets;
+                                beh_ptr_q = regret_active ? rk.pack_old_lp : nullptr;
+                            }
+                            const int max_ev =
+                                pair2 ? std::max(rk.ev_t[tu], rk.ev_t[tu + 1U]) : rk.ev_t[tu];
+                            V72ForwardInput fin_q{};
+                            fin_q.batch = b_eff;
+                            fin_q.total_cands = pure_vhead_ro_step ? 0 : tc_eff;
+                            fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
+                                rk.tok_priv + tu * b * static_cast<Sz>(kV72PrivWireFloats)
+                            );
+                            if (qcfg.is_v73_wire()) {
+                                fin_q.tok_ext_bf16 = reinterpret_cast<const Bf16*>(
+                                    rk.tok_ext +
+                                    tu * b * static_cast<Sz>(kV72SeqLen * kV73TokExtCols)
+                                );
+                                fin_q.cand_feat_bf16 = pure_vhead_ro_step
+                                    ? nullptr
+                                    : reinterpret_cast<const Bf16*>(cf_ptr);
+                            }
+                            fin_q.desc_i8 = pure_vhead_ro_step ? nullptr : desc_ptr;
+                            fin_q.offsets = pure_vhead_ro_step ? nullptr : off_ptr;
+                            fin_q.legal_count = pure_vhead_ro_step ? nullptr : (rk.lc + tu * b);
+                            fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
+                                ? (rk.ev_u32 + tu * b * ev_s)
+                                : nullptr;
+                            fin_q.event_lens =
+                                (qcfg.enable_event_gru && max_ev > 0) ? (rk.evl + tu * b) : nullptr;
+                            fin_q.event_seq_len = qcfg.enable_event_gru ? max_ev : 0;
+                            fin_q.event_stride = qcfg.enable_event_gru ? ev_stride : 0;
+                            fin_q.emit_regret_head = regret_active;
+                            fin_q.q_payoff = payoff_vec;
+                            if constexpr (requires { fin_q.q_lane_lambda_opt; }) {
+                                fin_q.q_lane_lambda_opt =
+                                    cfg.multi_lambda ? rk.lane_lambda : nullptr;
+                                fin_q.q_utility_mode = cfg.utility_mode;
+                            }
+                            V72ForwardOutput fout_q{};
+                            v72_model_forward(rk.privq, rk.ws_q, fin_q, fout_q, true, rk.stream);
+                            if (!pure_vhead_ro_step) {
+                                if (!gh200_skip_q_tgt_memset) {
+                                    ck(cudaMemsetAsync(
+                                           rk.qt_mb,
+                                           0,
+                                           static_cast<Sz>(tc_eff) * 4U,
+                                           rk.stream
+                                       ),
+                                       "qt");
                                 }
                                 ck(cudaMemsetAsync(
-                                       rk.qrk4_opp_m_mb,
+                                       rk.qm_mb,
                                        0,
                                        static_cast<Sz>(tc_eff) * 4U,
                                        rk.stream
                                    ),
-                                   "qrom");
+                                   "qm");
+                                if (cfg.dist_q_rank4) {
+                                    if (!gh200_skip_q_tgt_memset) {
+                                        ck(cudaMemsetAsync(
+                                               rk.qrk4_t_mb,
+                                               0,
+                                               static_cast<Sz>(tc_eff) * 16U,
+                                               rk.stream
+                                           ),
+                                           "qrt");
+                                    }
+                                    ck(cudaMemsetAsync(
+                                           rk.qrk4_m_mb,
+                                           0,
+                                           static_cast<Sz>(tc_eff) * 4U,
+                                           rk.stream
+                                       ),
+                                       "qrm");
+                                    if (qboost4_active) {
+                                        if (!gh200_skip_q_tgt_memset) {
+                                            ck(cudaMemsetAsync(
+                                                   rk.qrk4_opp_t_mb,
+                                                   0,
+                                                   static_cast<Sz>(tc_eff) * 48U,
+                                                   rk.stream
+                                               ),
+                                               "qrot");
+                                        }
+                                        ck(cudaMemsetAsync(
+                                               rk.qrk4_opp_m_mb,
+                                               0,
+                                               static_cast<Sz>(tc_eff) * 4U,
+                                               rk.stream
+                                           ),
+                                           "qrom");
+                                    }
+                                }
+                                launch_v72_scatter_chosen_q_targets(
+                                    b_eff,
+                                    {fin_q.offsets,
+                                     fin_q.legal_count,
+                                     rk.ch + tu * b,
+                                     rk.ret + tu * b,
+                                     rk.qt_mb,
+                                     rk.qm_mb,
+                                     cfg.dist_q_rank4 ? (rk.rk4_soft + tu * b * 16U) : nullptr,
+                                     cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr,
+                                     cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr,
+                                     qboost4_active ? rk.qrk4_opp_t_mb : nullptr,
+                                     qboost4_active ? rk.qrk4_opp_m_mb : nullptr,
+                                     B,
+                                     rk.tv_ring.enabled(),
+                                     has_league ? (rk.hero_mask + tu * b) : nullptr},
+                                    rk.stream
+                                );
                             }
-                        }
-                        launch_v72_scatter_chosen_q_targets(
-                            b_eff,
-                            {fin_q.offsets,
-                             fin_q.legal_count,
-                             rk.ch + tu * b,
-                             rk.ret + tu * b,
-                             rk.qt_mb,
-                             rk.qm_mb,
-                             cfg.dist_q_rank4 ? (rk.rk4_soft + tu * b * 16U) : nullptr,
-                             cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr,
-                             cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr,
-                             qboost4_active ? rk.qrk4_opp_t_mb : nullptr,
-                             qboost4_active ? rk.qrk4_opp_m_mb : nullptr,
-                             B,
-                             rk.tv_ring.enabled(),
-                             has_league ? (rk.hero_mask + tu * b) : nullptr},
-                            rk.stream
-                        );
-                        const bool use_fork_pair = (ep == 0) && rk.fork_ran &&
-                            (step_has_fork[tu] || (pair2 && step_has_fork[tu + 1U]));
-                        if (use_fork_pair) {
-                            ck(cudaMemsetAsync(
-                                   rk.q_pair_grad_mb,
-                                   0,
-                                   static_cast<Sz>(tc_eff) * sizeof(float),
-                                   rk.stream
-                               ),
-                               "ddp zero q_pair_grad");
-                            launch_v72_fork_scatter_critic_pair(
-                                {fin_q.offsets,
-                                 fin_q.legal_count,
-                                 rk.ch + tu * b,
-                                 rk.fork_valid,
-                                 rk.fork_alt_idx,
-                                 rk.fork_g_a,
-                                 rk.fork_g_b,
-                                 rk.fork_rk4_b,
-                                 fout_q.action_logits,
-                                 rk.qt_mb,
-                                 rk.qm_mb,
-                                 cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr,
-                                 cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr,
-                                 rk.q_pair_grad_mb,
-                                 rk.fork_src_lane,
-                                 rk.fork_src_t,
-                                 0,
-                                 num_forks,
-                                 t,
-                                 pair2 ? (t + 1) : -1,
-                                 B,
-                                 cfg.fork_pair_weight * inv_w,
-                                 num_mb_critic,
-                                 rk.tv_ring.enabled()},
-                                rk.stream
-                            );
-                        }
-                        if (regret_active && fout_q.regret_logits != nullptr) {
-                            launch_v72_regret_gauge_grad(
-                                {fin_q.offsets,
-                                 fin_q.legal_count,
-                                 beh_ptr_q,
-                                 fout_q.regret_logits,
-                                 rk.regret_grad_mb,
-                                 b_eff,
-                                 cfg.regret_gauge_weight * inv_mb_w * w_mult,
-                                 B,
-                                 rk.tv_ring.enabled(),
-                                 has_league ? (rk.hero_mask + tu * b) : nullptr},
-                                rk.stream
-                            );
                             if (use_fork_pair) {
-                                launch_v72_fork_scatter_regret_pair(
+                                ck(cudaMemsetAsync(
+                                       rk.q_pair_grad_mb,
+                                       0,
+                                       static_cast<Sz>(tc_eff) * sizeof(float),
+                                       rk.stream
+                                   ),
+                                   "ddp zero q_pair_grad");
+                                launch_v72_fork_scatter_critic_pair(
                                     {fin_q.offsets,
                                      fin_q.legal_count,
                                      rk.ch + tu * b,
@@ -7807,64 +8219,115 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                                      rk.fork_alt_idx,
                                      rk.fork_g_a,
                                      rk.fork_g_b,
-                                     fout_q.regret_logits,
-                                     rk.regret_grad_mb,
-                                     nullptr,
+                                     rk.fork_rk4_b,
+                                     fout_q.action_logits,
+                                     rk.qt_mb,
+                                     rk.qm_mb,
+                                     cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr,
+                                     cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr,
+                                     rk.q_pair_grad_mb,
                                      rk.fork_src_lane,
                                      rk.fork_src_t,
+                                     0,
                                      num_forks,
                                      t,
                                      pair2 ? (t + 1) : -1,
                                      B,
-                                     cfg.regret_weight * inv_w,
-                                     cfg.regret_huber_delta,
+                                     cfg.fork_pair_weight * inv_w,
                                      num_mb_critic,
                                      rk.tv_ring.enabled()},
                                     rk.stream
                                 );
                             }
+                            if (regret_active && fout_q.regret_logits != nullptr) {
+                                launch_v72_regret_gauge_grad(
+                                    {fin_q.offsets,
+                                     fin_q.legal_count,
+                                     beh_ptr_q,
+                                     fout_q.regret_logits,
+                                     rk.regret_grad_mb,
+                                     b_eff,
+                                     cfg.regret_gauge_weight * inv_mb_w * w_mult,
+                                     B,
+                                     rk.tv_ring.enabled(),
+                                     has_league ? (rk.hero_mask + tu * b) : nullptr},
+                                    rk.stream
+                                );
+                                if (use_fork_pair) {
+                                    launch_v72_fork_scatter_regret_pair(
+                                        {fin_q.offsets,
+                                         fin_q.legal_count,
+                                         rk.ch + tu * b,
+                                         rk.fork_valid,
+                                         rk.fork_alt_idx,
+                                         rk.fork_g_a,
+                                         rk.fork_g_b,
+                                         fout_q.regret_logits,
+                                         rk.regret_grad_mb,
+                                         nullptr,
+                                         rk.fork_src_lane,
+                                         rk.fork_src_t,
+                                         num_forks,
+                                         t,
+                                         pair2 ? (t + 1) : -1,
+                                         B,
+                                         cfg.regret_weight * inv_w,
+                                         cfg.regret_huber_delta,
+                                         num_mb_critic,
+                                         rk.tv_ring.enabled()},
+                                        rk.stream
+                                    );
+                                }
+                            }
+                            V72LossTargets qt{};
+                            qt.q_targets = pure_vhead_ro_step ? nullptr : rk.qt_mb;
+                            qt.q_mask = pure_vhead_ro_step ? nullptr : rk.qm_mb;
+                            qt.q_weight = (cfg.q_mse_weight <= 0.0F)
+                                ? 0.0F
+                                : ((cfg.dist_q_rank4 ? (cfg.q_mse_weight * inv_mb_w) : inv_mb_w) *
+                                   w_mult * eff_ro_w);
+                            qt.q_huber_delta = cfg.q_huber_delta;
+                            qt.q_rank4_soft_targets =
+                                (cfg.dist_q_rank4 && !pure_vhead_ro_step) ? rk.qrk4_t_mb : nullptr;
+                            qt.q_rank4_mask =
+                                (cfg.dist_q_rank4 && !pure_vhead_ro_step) ? rk.qrk4_m_mb : nullptr;
+                            qt.q_rank4_weight = cfg.dist_q_rank4
+                                ? (cfg.q_rk4_weight * inv_mb_w * w_mult * eff_ro_w)
+                                : 0.0F;
+                            qt.q_rank4_opp_soft_targets =
+                                qboost4_active ? rk.qrk4_opp_t_mb : nullptr;
+                            qt.q_rank4_opp_mask = qboost4_active ? rk.qrk4_opp_m_mb : nullptr;
+                            qt.fix_qmse_jacobian = cfg.fix_qmse_jacobian;
+                            qt.q_pair_grad_in = use_fork_pair ? rk.q_pair_grad_mb : nullptr;
+                            qt.regret_grad_in = (regret_active && fout_q.regret_logits != nullptr)
+                                ? rk.regret_grad_mb
+                                : nullptr;
+                            qt.rank4_soft_targets = rk.rk4_soft + tu * b * 16U;
+                            qt.rank4_weight =
+                                std::max(cfg.rank4_weight, 1.0F) * inv_mb_w * w_mult * eff_ro_w;
+                            qt.hlgauss_targets = rk.hlg + tu * b;
+                            qt.hlgauss_mask = rk.hlg_mask + tu * b;
+                            qt.hlgauss_weight = cfg.hlgauss_weight * inv_mb_w * w_mult * eff_ro_w;
+                            if constexpr (requires { qt.q_lane_lambda_opt; }) {
+                                qt.q_lane_lambda_opt = cfg.multi_lambda ? rk.lane_lambda : nullptr;
+                                qt.q_utility_mode = cfg.utility_mode;
+                            }
+                            v72_model_backward_and_loss(
+                                rk.privq,
+                                rk.ws_q,
+                                fin_q,
+                                qt,
+                                rk.cl7,
+                                rk.stream
+                            );
+                            idx += pair2 ? 2 : 1;
                         }
-                        V72LossTargets qt{};
-                        qt.q_targets = rk.qt_mb;
-                        qt.q_mask = rk.qm_mb;
-                        qt.q_weight =
-                            (cfg.dist_q_rank4 ? (cfg.q_mse_weight * inv_mb_w) : inv_mb_w) * w_mult;
-                        qt.q_huber_delta = cfg.q_huber_delta;
-                        qt.q_rank4_soft_targets = cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr;
-                        qt.q_rank4_mask = cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr;
-                        qt.q_rank4_weight =
-                            cfg.dist_q_rank4 ? (cfg.q_rk4_weight * inv_mb_w * w_mult) : 0.0F;
-                        qt.q_rank4_opp_soft_targets = qboost4_active ? rk.qrk4_opp_t_mb : nullptr;
-                        qt.q_rank4_opp_mask = qboost4_active ? rk.qrk4_opp_m_mb : nullptr;
-                        qt.fix_qmse_jacobian = cfg.fix_qmse_jacobian;
-                        qt.q_pair_grad_in = use_fork_pair ? rk.q_pair_grad_mb : nullptr;
-                        qt.regret_grad_in = (regret_active && fout_q.regret_logits != nullptr)
-                            ? rk.regret_grad_mb
-                            : nullptr;
-                        qt.rank4_soft_targets = rk.rk4_soft + tu * b * 16U;
-                        qt.rank4_weight = std::max(cfg.rank4_weight, 1.0F) * inv_mb_w * w_mult;
-                        qt.hlgauss_targets = rk.hlg + tu * b;
-                        qt.hlgauss_mask = rk.hlg_mask + tu * b;
-                        qt.hlgauss_weight = cfg.hlgauss_weight * inv_mb_w * w_mult;
-                        if constexpr (requires { qt.q_lane_lambda_opt; }) {
-                            qt.q_lane_lambda_opt = cfg.multi_lambda ? rk.lane_lambda : nullptr;
-                            qt.q_utility_mode = cfg.utility_mode;
-                        }
-                        v72_model_backward_and_loss(
-                            rk.privq,
-                            rk.ws_q,
-                            fin_q,
-                            qt,
-                            rk.cl7,
-                            rk.stream
-                        );
-                        idx += pair2 ? 2 : 1;
                     }
-                    // G1-TV-CAD: run TV passes strictly 1x/gen (matching TPU & ADR-V72-036)
-                    if (tv_active_this_gen && ep == 0 && t0 == 0) {
-                        if (r == 0) {
-                            ++tv_opt_steps_total;
-                        }
+                    // G1-TV-CAD: run TV passes 1x/gen by default, or every critic mb when tv_every_mb
+                    if (run_tv_here) {
+                        const bool pure_vhead_tv_step =
+                            (cfg.q_mse_weight <= 0.0F && cfg.q_rk4_weight <= 0.0F &&
+                             !qboost4_active);
                         for (int tp = 0; tp < cfg.tv_critic_passes; ++tp) {
                             ++rk.rng;
                             RlTvGatherArgs ga{};
@@ -7901,20 +8364,20 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             );
                             V72ForwardInput fin_tv{};
                             fin_tv.batch = rk.tv_ring.batch_tv;
-                            fin_tv.total_cands = rk.tv_ring.batch_tv;
+                            fin_tv.total_cands = pure_vhead_tv_step ? 0 : rk.tv_ring.batch_tv;
                             fin_tv.tokens_bf16 =
                                 reinterpret_cast<const Bf16*>(rk.tv_ring.mb_tok_priv);
                             if (rk.tv_ring.mb_tok_ext != nullptr) {
                                 fin_tv.tok_ext_bf16 =
                                     reinterpret_cast<const Bf16*>(rk.tv_ring.mb_tok_ext);
                             }
-                            if (rk.tv_ring.mb_cand_feat16 != nullptr) {
+                            if (!pure_vhead_tv_step && rk.tv_ring.mb_cand_feat16 != nullptr) {
                                 fin_tv.cand_feat_bf16 =
                                     reinterpret_cast<const Bf16*>(rk.tv_ring.mb_cand_feat16);
                             }
-                            fin_tv.desc_i8 = rk.tv_ring.mb_desc16;
-                            fin_tv.offsets = rk.tv_ring.mb_offsets;
-                            fin_tv.legal_count = rk.tv_ring.mb_lc;
+                            fin_tv.desc_i8 = pure_vhead_tv_step ? nullptr : rk.tv_ring.mb_desc16;
+                            fin_tv.offsets = pure_vhead_tv_step ? nullptr : rk.tv_ring.mb_offsets;
+                            fin_tv.legal_count = pure_vhead_tv_step ? nullptr : rk.tv_ring.mb_lc;
                             fin_tv.events_u32 =
                                 qcfg.enable_event_gru ? rk.tv_ring.mb_events : nullptr;
                             fin_tv.event_lens =
@@ -7932,14 +8395,18 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             v72_model_forward(rk.privq, rk.ws_q, fin_tv, fout_tv, true, rk.stream);
 
                             V72LossTargets qt_tv{};
-                            qt_tv.q_targets = rk.tv_ring.mb_q_tgt;
-                            qt_tv.q_mask = rk.tv_ring.mb_q_mask;
-                            qt_tv.q_weight =
-                                (cfg.dist_q_rank4 ? cfg.q_mse_weight : 1.0F) * tv_scale_w;
+                            qt_tv.q_targets = pure_vhead_tv_step ? nullptr : rk.tv_ring.mb_q_tgt;
+                            qt_tv.q_mask = pure_vhead_tv_step ? nullptr : rk.tv_ring.mb_q_mask;
+                            qt_tv.q_weight = (cfg.q_mse_weight <= 0.0F)
+                                ? 0.0F
+                                : ((cfg.dist_q_rank4 ? cfg.q_mse_weight : 1.0F) * tv_scale_w);
                             qt_tv.q_huber_delta = cfg.q_huber_delta;
-                            qt_tv.q_rank4_soft_targets =
-                                cfg.dist_q_rank4 ? rk.tv_ring.mb_q_rk4_soft : nullptr;
-                            qt_tv.q_rank4_mask = cfg.dist_q_rank4 ? rk.tv_ring.mb_q_mask : nullptr;
+                            qt_tv.q_rank4_soft_targets = (cfg.dist_q_rank4 && !pure_vhead_tv_step)
+                                ? rk.tv_ring.mb_q_rk4_soft
+                                : nullptr;
+                            qt_tv.q_rank4_mask = (cfg.dist_q_rank4 && !pure_vhead_tv_step)
+                                ? rk.tv_ring.mb_q_mask
+                                : nullptr;
                             qt_tv.q_rank4_weight =
                                 cfg.dist_q_rank4 ? (cfg.q_rk4_weight * tv_scale_w) : 0.0F;
                             qt_tv.q_rank4_opp_soft_targets =
@@ -8056,6 +8523,9 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                                 continue;
                             }
                         }
+                        const bool pure_vhead_rr_step =
+                            (cfg.dist_q_rank4 && cfg.q_mse_weight <= 0.0F &&
+                             cfg.q_rk4_weight <= 0.0F && !qboost4_active);
                         const int b_eff = pair2 ? (2 * B) : B;
                         const int tc_eff = pair2 ? (tc0 + tc1) : tc0;
                         const float w_mult = pair2 ? 2.0F : 1.0F;
@@ -8066,7 +8536,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             ? (rk.replay_ring.cand_feat +
                                su * cc * static_cast<Sz>(kV73CandFeatCols))
                             : nullptr;
-                        if (pair2) {
+                        if (pair2 && !pure_vhead_rr_step) {
                             const U32 u_tc0 = static_cast<U32>(tc0);
                             const U32 u_tc1 = static_cast<U32>(rk.replay_ring.tc_slot[su + 1U]);
                             gh200::launch_v72_gh200_pack_pair_offsets(
@@ -8124,7 +8594,7 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                             : rk.replay_ring.ev_slot[su];
                         V72ForwardInput fin_q{};
                         fin_q.batch = b_eff;
-                        fin_q.total_cands = tc_eff;
+                        fin_q.total_cands = pure_vhead_rr_step ? 0 : tc_eff;
                         fin_q.tokens_bf16 = reinterpret_cast<const Bf16*>(
                             rk.replay_ring.tok_priv + su * b * static_cast<Sz>(kV72PrivWireFloats)
                         );
@@ -8133,11 +8603,14 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                                 rk.replay_ring.tok_ext +
                                 su * b * static_cast<Sz>(kV72SeqLen * kV73TokExtCols)
                             );
-                            fin_q.cand_feat_bf16 = reinterpret_cast<const Bf16*>(cf_ptr);
+                            fin_q.cand_feat_bf16 = pure_vhead_rr_step
+                                ? nullptr
+                                : reinterpret_cast<const Bf16*>(cf_ptr);
                         }
-                        fin_q.desc_i8 = desc_ptr;
-                        fin_q.offsets = off_ptr;
-                        fin_q.legal_count = rk.replay_ring.lc + su * b;
+                        fin_q.desc_i8 = pure_vhead_rr_step ? nullptr : desc_ptr;
+                        fin_q.offsets = pure_vhead_rr_step ? nullptr : off_ptr;
+                        fin_q.legal_count =
+                            pure_vhead_rr_step ? nullptr : (rk.replay_ring.lc + su * b);
                         fin_q.events_u32 = (qcfg.enable_event_gru && max_ev > 0)
                             ? (rk.replay_ring.events_u32 +
                                su * b * static_cast<Sz>(rk.replay_ring.max_events))
@@ -8154,80 +8627,89 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         }
                         V72ForwardOutput fout_q{};
                         v72_model_forward(rk.privq, rk.ws_q, fin_q, fout_q, true, rk.stream);
-                        if (!gh200_skip_q_tgt_memset) {
-                            ck(cudaMemsetAsync(
-                                   rk.qt_mb,
-                                   0,
-                                   static_cast<Sz>(tc_eff) * 4U,
-                                   rk.stream
-                               ),
-                               "ddp rr qt");
-                        }
-                        ck(cudaMemsetAsync(rk.qm_mb, 0, static_cast<Sz>(tc_eff) * 4U, rk.stream),
-                           "ddp rr qm");
-                        if (cfg.dist_q_rank4) {
+                        if (!pure_vhead_rr_step) {
                             if (!gh200_skip_q_tgt_memset) {
                                 ck(cudaMemsetAsync(
-                                       rk.qrk4_t_mb,
-                                       0,
-                                       static_cast<Sz>(tc_eff) * 16U,
-                                       rk.stream
-                                   ),
-                                   "ddp rr qrt");
-                            }
-                            ck(cudaMemsetAsync(
-                                   rk.qrk4_m_mb,
-                                   0,
-                                   static_cast<Sz>(tc_eff) * 4U,
-                                   rk.stream
-                               ),
-                               "ddp rr qrm");
-                            if (qboost4_active) {
-                                if (!gh200_skip_q_tgt_memset) {
-                                    ck(cudaMemsetAsync(
-                                           rk.qrk4_opp_t_mb,
-                                           0,
-                                           static_cast<Sz>(tc_eff) * 48U,
-                                           rk.stream
-                                       ),
-                                       "ddp rr qrot");
-                                }
-                                ck(cudaMemsetAsync(
-                                       rk.qrk4_opp_m_mb,
+                                       rk.qt_mb,
                                        0,
                                        static_cast<Sz>(tc_eff) * 4U,
                                        rk.stream
                                    ),
-                                   "ddp rr qrom");
+                                   "ddp rr qt");
                             }
+                            ck(cudaMemsetAsync(
+                                   rk.qm_mb,
+                                   0,
+                                   static_cast<Sz>(tc_eff) * 4U,
+                                   rk.stream
+                               ),
+                               "ddp rr qm");
+                            if (cfg.dist_q_rank4) {
+                                if (!gh200_skip_q_tgt_memset) {
+                                    ck(cudaMemsetAsync(
+                                           rk.qrk4_t_mb,
+                                           0,
+                                           static_cast<Sz>(tc_eff) * 16U,
+                                           rk.stream
+                                       ),
+                                       "ddp rr qrt");
+                                }
+                                ck(cudaMemsetAsync(
+                                       rk.qrk4_m_mb,
+                                       0,
+                                       static_cast<Sz>(tc_eff) * 4U,
+                                       rk.stream
+                                   ),
+                                   "ddp rr qrm");
+                                if (qboost4_active) {
+                                    if (!gh200_skip_q_tgt_memset) {
+                                        ck(cudaMemsetAsync(
+                                               rk.qrk4_opp_t_mb,
+                                               0,
+                                               static_cast<Sz>(tc_eff) * 48U,
+                                               rk.stream
+                                           ),
+                                           "ddp rr qrot");
+                                    }
+                                    ck(cudaMemsetAsync(
+                                           rk.qrk4_opp_m_mb,
+                                           0,
+                                           static_cast<Sz>(tc_eff) * 4U,
+                                           rk.stream
+                                       ),
+                                       "ddp rr qrom");
+                                }
+                            }
+                            launch_v72_scatter_chosen_q_targets(
+                                b_eff,
+                                {fin_q.offsets,
+                                 fin_q.legal_count,
+                                 rk.replay_ring.chosen_idx + su * b,
+                                 rk.replay_ring.ret + su * b,
+                                 rk.qt_mb,
+                                 rk.qm_mb,
+                                 cfg.dist_q_rank4 ? (rk.replay_ring.rank4_soft_tgt + su * b * 16U)
+                                                  : nullptr,
+                                 cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr,
+                                 cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr,
+                                 qboost4_active ? rk.qrk4_opp_t_mb : nullptr,
+                                 qboost4_active ? rk.qrk4_opp_m_mb : nullptr,
+                                 B,
+                                 rk.tv_ring.enabled()},
+                                rk.stream
+                            );
                         }
-                        launch_v72_scatter_chosen_q_targets(
-                            b_eff,
-                            {fin_q.offsets,
-                             fin_q.legal_count,
-                             rk.replay_ring.chosen_idx + su * b,
-                             rk.replay_ring.ret + su * b,
-                             rk.qt_mb,
-                             rk.qm_mb,
-                             cfg.dist_q_rank4 ? (rk.replay_ring.rank4_soft_tgt + su * b * 16U)
-                                              : nullptr,
-                             cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr,
-                             cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr,
-                             qboost4_active ? rk.qrk4_opp_t_mb : nullptr,
-                             qboost4_active ? rk.qrk4_opp_m_mb : nullptr,
-                             B,
-                             rk.tv_ring.enabled()},
-                            rk.stream
-                        );
                         V72LossTargets qt{};
-                        qt.q_targets = rk.qt_mb;
-                        qt.q_mask = rk.qm_mb;
+                        qt.q_targets = pure_vhead_rr_step ? nullptr : rk.qt_mb;
+                        qt.q_mask = pure_vhead_rr_step ? nullptr : rk.qm_mb;
                         qt.q_weight =
                             (cfg.dist_q_rank4 ? (cfg.q_mse_weight * inv_rmb_w) : inv_rmb_w) *
                             w_mult;
                         qt.q_huber_delta = cfg.q_huber_delta;
-                        qt.q_rank4_soft_targets = cfg.dist_q_rank4 ? rk.qrk4_t_mb : nullptr;
-                        qt.q_rank4_mask = cfg.dist_q_rank4 ? rk.qrk4_m_mb : nullptr;
+                        qt.q_rank4_soft_targets =
+                            (cfg.dist_q_rank4 && !pure_vhead_rr_step) ? rk.qrk4_t_mb : nullptr;
+                        qt.q_rank4_mask =
+                            (cfg.dist_q_rank4 && !pure_vhead_rr_step) ? rk.qrk4_m_mb : nullptr;
                         qt.q_rank4_weight =
                             cfg.dist_q_rank4 ? (cfg.q_rk4_weight * inv_rmb_w * w_mult) : 0.0F;
                         qt.q_rank4_opp_soft_targets = qboost4_active ? rk.qrk4_opp_t_mb : nullptr;
@@ -8335,11 +8817,16 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         sum_tv_l[k] += h_tv_l[k];
                     }
                 }
-                const float tv_norm = std::max(cfg.tv_critic_weight, 1.0e-4F);
+                const float tv_norm = std::max(cfg.tv_critic_weight, 1.0e-4F) *
+                    static_cast<float>(std::max(1, tv_mb_runs_this_gen));
                 const float tv_mse_raw = cfg.dist_q_rank4 ? sum_tv_l[5] : sum_tv_l[1];
                 const float tv_mse_div =
                     tv_norm * (cfg.dist_q_rank4 ? std::max(cfg.q_mse_weight, 1.0e-4F) : 1.0F);
+                gen_tv_q_loss_total = sum_tv_l[1] / tv_norm;
                 gen_tv_q_mse = tv_mse_raw / tv_mse_div;
+                gen_tv_q_act_rk4_ce = cfg.dist_q_rank4
+                    ? (sum_tv_l[4] / (tv_norm * std::max(cfg.q_rk4_weight, 1.0e-4F)))
+                    : 0.0F;
                 gen_tv_rk4_ce = sum_tv_l[2] / (tv_norm * tv_rk4_base);
                 summary.last_tv_q_mse = gen_tv_q_mse;
                 summary.last_tv_rk4_ce = gen_tv_rk4_ce;
@@ -8526,6 +9013,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     auto& rku = *ranks[static_cast<Sz>(r)];
                     ck(cudaSetDevice(rku.dev), "ddp tv unif dev");
                     ++rku.rng;
+                    const bool pure_vhead_tv =
+                        (cfg.q_rk4_weight <= 0.0F && cfg.q_mse_weight <= 0.0F);
                     const auto uev = detail::v72_eval_tv_uniform_ema(
                         rku.tv_ring,
                         rku.privq_ema,
@@ -8538,7 +9027,8 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                         rku.stream,
                         cfg.multi_lambda,
                         cfg.utility_mode,
-                        cfg.uma_lambda
+                        cfg.uma_lambda,
+                        pure_vhead_tv
                     );
                     if (uev.count > 0) {
                         u_mse_tot +=
@@ -8788,11 +9278,16 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
                     }
                 }
                 if (gh200_tv_loss_queued) {
-                    const float tv_norm = std::max(cfg.tv_critic_weight, 1.0e-4F);
+                    const float tv_norm = std::max(cfg.tv_critic_weight, 1.0e-4F) *
+                        static_cast<float>(std::max(1, tv_mb_runs_this_gen));
                     const float tv_mse_raw = cfg.dist_q_rank4 ? sum_tv_l[5] : sum_tv_l[1];
                     const float tv_mse_div =
                         tv_norm * (cfg.dist_q_rank4 ? std::max(cfg.q_mse_weight, 1.0e-4F) : 1.0F);
+                    gen_tv_q_loss_total = sum_tv_l[1] / tv_norm;
                     gen_tv_q_mse = tv_mse_raw / tv_mse_div;
+                    gen_tv_q_act_rk4_ce = cfg.dist_q_rank4
+                        ? (sum_tv_l[4] / (tv_norm * std::max(cfg.q_rk4_weight, 1.0e-4F)))
+                        : 0.0F;
                     gen_tv_rk4_ce = sum_tv_l[2] / (tv_norm * tv_rk4_base);
                     summary.last_tv_q_mse = gen_tv_q_mse;
                     summary.last_tv_rk4_ce = gen_tv_rk4_ce;
@@ -8914,18 +9409,26 @@ V72RlSummary run_v72_stage2a_ppo_ddp(const V72RlConfig& cfg, bool test_same_gpu)
             const float event_gru_norm = static_cast<float>(std::sqrt(eg_dw2 + eg_wx2 + eg_wh2));
 
             const float cr_div = static_cast<float>(std::max(1, cfg.critic_epochs * num_mb_critic));
-            const float q_loss_total = static_cast<float>(g_cl7[1]) / cr_div;
-            const float q_mse_pure = cfg.dist_q_rank4
-                ? (static_cast<float>(g_cl7[5]) / (cr_div * std::max(cfg.q_mse_weight, 1.0e-4F)))
-                : q_loss_total;
-            const float q_act_rk4_ce = cfg.dist_q_rank4
-                ? (static_cast<float>(g_cl7[4]) / (cr_div * std::max(cfg.q_rk4_weight, 1.0e-4F)))
-                : 0.0F;
+            const float ro_div = cr_div * std::max(eff_ro_w, 1.0e-4F);
+            const float q_loss_total =
+                skip_ro_critic ? gen_tv_q_loss_total : (static_cast<float>(g_cl7[1]) / ro_div);
+            const float q_mse_pure = skip_ro_critic
+                ? gen_tv_q_mse
+                : (cfg.dist_q_rank4 ? (static_cast<float>(g_cl7[5]) /
+                                       (ro_div * std::max(cfg.q_mse_weight, 1.0e-4F)))
+                                    : q_loss_total);
+            const float q_act_rk4_ce = skip_ro_critic
+                ? gen_tv_q_act_rk4_ce
+                : (cfg.dist_q_rank4 ? (static_cast<float>(g_cl7[4]) /
+                                       (ro_div * std::max(cfg.q_rk4_weight, 1.0e-4F)))
+                                    : 0.0F);
             const float q_mse = q_mse_pure;
-            const float q_rk4 =
-                static_cast<float>(g_cl7[2]) / (cr_div * std::max(cfg.rank4_weight, 1.0F));
-            const float q_hlg =
-                static_cast<float>(g_cl7[3]) / (cr_div * std::max(cfg.hlgauss_weight, 1.0e-4F));
+            const float q_rk4 = skip_ro_critic
+                ? gen_tv_rk4_ce
+                : (static_cast<float>(g_cl7[2]) / (ro_div * std::max(cfg.rank4_weight, 1.0F)));
+            const float q_hlg = skip_ro_critic
+                ? 0.0F
+                : (static_cast<float>(g_cl7[3]) / (ro_div * std::max(cfg.hlgauss_weight, 1.0e-4F)));
             const float rpl_div = static_cast<float>(std::max(1, cfg.critic_replay_passes));
             const float replay_q_mse = replay_ran_this_gen
                 ? (cfg.dist_q_rank4 ? (static_cast<float>(g_rcl7[5]) /

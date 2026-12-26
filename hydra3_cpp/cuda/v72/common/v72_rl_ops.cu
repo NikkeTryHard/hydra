@@ -862,6 +862,26 @@ __global__ void __launch_bounds__(kThreads, 6) v72_compute_v_exp_kernel(
 __device__ __forceinline__ V72PayoffVec
 rl_payoff_vec_dev(V72UtilityMode mode, float lam, bool has_lane_lam) noexcept;
 
+// Pure V_head state value: v_exp_out[i] = sum_{r=0..3} v_rk4_act_b4[i*4 + r] * u[r] (STACK: 0).
+__global__ void __launch_bounds__(256, 4) v72_compute_v_state_from_rk4_kernel(
+    int batch,
+    const float* __restrict__ v_rk4_act_b4,
+    const float* __restrict__ lane_lambda_opt,
+    V72UtilityMode utility_mode,
+    float default_lambda,
+    float* __restrict__ v_exp_out
+) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= batch) {
+        return;
+    }
+    const bool has_lam = (lane_lambda_opt != nullptr);
+    const float lam = has_lam ? lane_lambda_opt[i] : default_lambda;
+    const V72PayoffVec pv = rl_payoff_vec_dev(utility_mode, lam, has_lam);
+    const float* p = v_rk4_act_b4 + static_cast<Sz>(i) * 4U;
+    v_exp_out[i] = p[0] * pv.u[0] + p[1] * pv.u[1] + p[2] * pv.u[2] + p[3] * pv.u[3];
+}
+
 // VR-1C Unified Truncation Head: computes abs-seat bootstrap values [B, 4] from Q_scorer V_exp
 // on the acting seat (and all 4 seats when q_priv4_rel != nullptr), falling back cleanly to
 // V_state (boot_rank4_abs . u) for non-acting seats when 4-seat Q-Boost is off or lc == 0.
@@ -1263,100 +1283,113 @@ __global__ void __launch_bounds__(128, 4) v72_gae_4seat_semimdp_kernel(
         }
 
         const int act = static_cast<int>(v.actor_seat_tb[idx]) & 3;
-        const float vt = v.v_exp_tb[idx];
-        const float cur_ar = select_f4(act, ar0, ar1, ar2, ar3);
-        const float cur_nv = select_f4(act, nv0, nv1, nv2, nv3);
-        const float cur_gae = select_f4(act, gae0, gae1, gae2, gae3);
-        float new_trace = 0.0F;
-        float adv_raw = 0.0F;
-        if (use_qb) {
-            // Fan & Farina (arXiv:2605.19235) Q-Boosting:
-            //   delta^+_t = r_t + gamma * V_exp(w_{t+1}) - Q_priv(w_t, A_t)
-            //   trace_t   = delta^+_t + gamma * lambda * trace_{t+1}
-            //   adv_t     = (Q_priv(w_t, A_t) - V_exp(w_t)) + trace_t
-            //   ret_t     = Q_priv(w_t, A_t) + trace_t   (= adv_t + V_exp(w_t))
-            // Eliminates future hero action-sampling variance from the GAE trace!
-            const float qt = v.q_chosen_tb[idx];
-            const float delta_plus = cur_ar + cfg.gamma * cur_nv - qt;
-            new_trace = delta_plus + cfg.gamma * cfg.gae_lambda * cur_gae;
-            adv_raw = (qt - vt) + new_trace;
-            v.ret_out_tb[idx] = qt + new_trace;
-        } else {
-            const float delta = cur_ar + cfg.gamma * cur_nv - vt;
-            new_trace = delta + cfg.gamma * cfg.gae_lambda * cur_gae;
-            adv_raw = new_trace;
-            v.ret_out_tb[idx] = new_trace + vt;
-        }
-        // Actor-only zero-mean CV trace (VR-2 chance CV + [P0-4] lagged-gated 4-seat opp CV).
-        // NEVER added to ar0..ar3 / ret_out_tb so PrivQCritic targets stay 100% uncorrupted!
-        float new_cv_trace = 0.0F;
-        if (use_cv) {
-            const float cur_cv_ar = select_f4(act, cv_ar0, cv_ar1, cv_ar2, cv_ar3);
-            const float cur_cv_gae = select_f4(act, cv_gae0, cv_gae1, cv_gae2, cv_gae3);
-            new_cv_trace = cur_cv_ar + cfg.gamma * cfg.gae_lambda * cur_cv_gae;
-            if (act == 0) {
-                cv_gae0 = new_cv_trace;
-                cv_ar0 = 0.0F;
-            } else if (act == 1) {
-                cv_gae1 = new_cv_trace;
-                cv_ar1 = 0.0F;
-            } else if (act == 2) {
-                cv_gae2 = new_cv_trace;
-                cv_ar2 = 0.0F;
-            } else {
-                cv_gae3 = new_cv_trace;
-                cv_ar3 = 0.0F;
+        const bool is_forced = (v.legal_count_tb != nullptr) && (v.legal_count_tb[idx] <= 1U);
+        if (is_forced) {
+            // Forced lc <= 1 post-Riichi tsumogiri ticks carry rewards & VR-2 CVs straight
+            // through without bootstrapping OOD V_priv(s_t) or applying gae_lambda decay.
+            const float cur_ar = select_f4(act, ar0, ar1, ar2, ar3);
+            const float cur_nv = select_f4(act, nv0, nv1, nv2, nv3);
+            v.adv_out_tb[idx] = 0.0F;
+            if (v.adv_raw_out_tb != nullptr) {
+                v.adv_raw_out_tb[idx] = 0.0F;
             }
-        }
-        v.adv_out_tb[idx] = adv_raw + new_cv_trace;
-        if (v.adv_raw_out_tb != nullptr) {
-            v.adv_raw_out_tb[idx] = adv_raw;
-        }
-
-        if (act == 0) {
-            gae0 = new_trace;
-            ar0 = 0.0F;
-            nv0 = vt;
-        } else if (act == 1) {
-            gae1 = new_trace;
-            ar1 = 0.0F;
-            nv1 = vt;
-        } else if (act == 2) {
-            gae2 = new_trace;
-            ar2 = 0.0F;
-            nv2 = vt;
+            v.ret_out_tb[idx] = cur_ar + cfg.gamma * cur_nv;
         } else {
-            gae3 = new_trace;
-            ar3 = 0.0F;
-            nv3 = vt;
-        }
-
-        // [P0-4] VR-1C Full 4-Seat All-Ply Q-Boosting (actor-only via cv_ar0..3, ZERO extra regs):
-        // Subtract cfg.opp_cv_scale * (Q^(p)(w_t, A_t) - V_exp^(p)(w_t)) strictly into actor-only
-        // cv_ar[p] (never ar[p]!), staying 0.0F during critic_only warmup (opp_cv_scale == 0.0F).
-        if (use_opp_cv) {
-            const float* ve4 = v.v_exp4_rel_tb + idx * 4U;
-            const float* qc4 = v.q_chosen4_rel_tb + idx * 4U;
-            const float sc = cfg.opp_cv_scale;
-            const float d1 = sc * (qc4[1] - ve4[1]);
-            const float d2 = sc * (qc4[2] - ve4[2]);
-            const float d3 = sc * (qc4[3] - ve4[3]);
-            if (act == 0) {
-                cv_ar1 -= d1;
-                cv_ar2 -= d2;
-                cv_ar3 -= d3;
-            } else if (act == 1) {
-                cv_ar2 -= d1;
-                cv_ar3 -= d2;
-                cv_ar0 -= d3;
-            } else if (act == 2) {
-                cv_ar3 -= d1;
-                cv_ar0 -= d2;
-                cv_ar1 -= d3;
+            const float vt = v.v_exp_tb[idx];
+            const float cur_ar = select_f4(act, ar0, ar1, ar2, ar3);
+            const float cur_nv = select_f4(act, nv0, nv1, nv2, nv3);
+            const float cur_gae = select_f4(act, gae0, gae1, gae2, gae3);
+            float new_trace = 0.0F;
+            float adv_raw = 0.0F;
+            if (use_qb) {
+                // Fan & Farina (arXiv:2605.19235) Q-Boosting:
+                //   delta^+_t = r_t + gamma * V_exp(w_{t+1}) - Q_priv(w_t, A_t)
+                //   trace_t   = delta^+_t + gamma * lambda * trace_{t+1}
+                //   adv_t     = (Q_priv(w_t, A_t) - V_exp(w_t)) + trace_t
+                //   ret_t     = Q_priv(w_t, A_t) + trace_t   (= adv_t + V_exp(w_t))
+                // Eliminates future hero action-sampling variance from the GAE trace!
+                const float qt = v.q_chosen_tb[idx];
+                const float delta_plus = cur_ar + cfg.gamma * cur_nv - qt;
+                new_trace = delta_plus + cfg.gamma * cfg.gae_lambda * cur_gae;
+                adv_raw = (qt - vt) + new_trace;
+                v.ret_out_tb[idx] = qt + new_trace;
             } else {
-                cv_ar0 -= d1;
-                cv_ar1 -= d2;
-                cv_ar2 -= d3;
+                const float delta = cur_ar + cfg.gamma * cur_nv - vt;
+                new_trace = delta + cfg.gamma * cfg.gae_lambda * cur_gae;
+                adv_raw = new_trace;
+                v.ret_out_tb[idx] = new_trace + vt;
+            }
+            // Actor-only zero-mean CV trace (VR-2 chance CV + [P0-4] lagged-gated 4-seat opp CV).
+            // NEVER added to ar0..ar3 / ret_out_tb so PrivQCritic targets stay 100% uncorrupted!
+            float new_cv_trace = 0.0F;
+            if (use_cv) {
+                const float cur_cv_ar = select_f4(act, cv_ar0, cv_ar1, cv_ar2, cv_ar3);
+                const float cur_cv_gae = select_f4(act, cv_gae0, cv_gae1, cv_gae2, cv_gae3);
+                new_cv_trace = cur_cv_ar + cfg.gamma * cfg.gae_lambda * cur_cv_gae;
+                if (act == 0) {
+                    cv_gae0 = new_cv_trace;
+                    cv_ar0 = 0.0F;
+                } else if (act == 1) {
+                    cv_gae1 = new_cv_trace;
+                    cv_ar1 = 0.0F;
+                } else if (act == 2) {
+                    cv_gae2 = new_cv_trace;
+                    cv_ar2 = 0.0F;
+                } else {
+                    cv_gae3 = new_cv_trace;
+                    cv_ar3 = 0.0F;
+                }
+            }
+            v.adv_out_tb[idx] = adv_raw + new_cv_trace;
+            if (v.adv_raw_out_tb != nullptr) {
+                v.adv_raw_out_tb[idx] = adv_raw;
+            }
+
+            if (act == 0) {
+                gae0 = new_trace;
+                ar0 = 0.0F;
+                nv0 = vt;
+            } else if (act == 1) {
+                gae1 = new_trace;
+                ar1 = 0.0F;
+                nv1 = vt;
+            } else if (act == 2) {
+                gae2 = new_trace;
+                ar2 = 0.0F;
+                nv2 = vt;
+            } else {
+                gae3 = new_trace;
+                ar3 = 0.0F;
+                nv3 = vt;
+            }
+
+            // [P0-4] VR-1C Full 4-Seat All-Ply Q-Boosting (actor-only via cv_ar0..3, ZERO extra
+            // regs): Subtract cfg.opp_cv_scale * (Q^(p)(w_t, A_t) - V_exp^(p)(w_t)) strictly into
+            // actor-only cv_ar[p] (never ar[p]!), staying 0.0F during critic_only warmup.
+            if (use_opp_cv) {
+                const float* ve4 = v.v_exp4_rel_tb + idx * 4U;
+                const float* qc4 = v.q_chosen4_rel_tb + idx * 4U;
+                const float sc = cfg.opp_cv_scale;
+                const float d1 = sc * (qc4[1] - ve4[1]);
+                const float d2 = sc * (qc4[2] - ve4[2]);
+                const float d3 = sc * (qc4[3] - ve4[3]);
+                if (act == 0) {
+                    cv_ar1 -= d1;
+                    cv_ar2 -= d2;
+                    cv_ar3 -= d3;
+                } else if (act == 1) {
+                    cv_ar2 -= d1;
+                    cv_ar3 -= d2;
+                    cv_ar0 -= d3;
+                } else if (act == 2) {
+                    cv_ar3 -= d1;
+                    cv_ar0 -= d2;
+                    cv_ar1 -= d3;
+                } else {
+                    cv_ar0 -= d1;
+                    cv_ar1 -= d2;
+                    cv_ar2 -= d3;
+                }
             }
         }
 
@@ -1428,6 +1461,10 @@ __global__ void __launch_bounds__(128, 6) v72_opp_cv_unit_trace_kernel(
             ocv_ar1 = 0.0F;
             ocv_ar2 = 0.0F;
             ocv_ar3 = 0.0F;
+        }
+        if (v.legal_count_tb != nullptr && v.legal_count_tb[idx] <= 1U) {
+            v.opp_cv_unit_out_tb[idx] = 0.0F;
+            continue;
         }
         const int act = static_cast<int>(v.actor_seat_tb[idx]) & 3;
         float cur_ar = ocv_ar3;
@@ -1709,6 +1746,30 @@ void launch_v72_compute_v_exp(int batch, const RlExpectedValViews& v, cudaStream
     const unsigned int blks = static_cast<unsigned int>((batch + kWarpsPerBlk - 1) / kWarpsPerBlk);
     v72_compute_v_exp_kernel<<<blks, kThreads, 0U, stream>>>(batch, v);
     ck_launch(cudaGetLastError(), "v72_compute_v_exp");
+}
+
+void launch_v72_compute_v_state_from_rk4(
+    int batch,
+    const float* v_rk4_act_b4,
+    const float* lane_lambda_opt,
+    V72UtilityMode utility_mode,
+    float default_lambda,
+    float* v_exp_out,
+    cudaStream_t stream
+) {
+    if (batch <= 0 || v_rk4_act_b4 == nullptr || v_exp_out == nullptr) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((batch + 255) / 256);
+    v72_compute_v_state_from_rk4_kernel<<<blks, 256U, 0U, stream>>>(
+        batch,
+        v_rk4_act_b4,
+        lane_lambda_opt,
+        utility_mode,
+        default_lambda,
+        v_exp_out
+    );
+    ck_launch(cudaGetLastError(), "v72_compute_v_state_from_rk4");
 }
 
 void launch_v72_compute_boot_v_exp4(const RlBootVExpArgs& a, cudaStream_t stream) {
@@ -2375,9 +2436,9 @@ __global__ void __launch_bounds__(256, 4) v72_blend_f32_kernel(RlBlendF32Args a)
 }
 
 // 1 warp (32 lanes) per game lane g (4 warps/CTA, STACK: 0).
-// Lock-free flat-pool horizon-independent stratified Bernoulli capture:
+// Lock-free flat-pool horizon-independent Bernoulli capture:
 //   - Held-out calibration lanes ((g&7)==0): constant p_calib (VIF=1.00x, 0% length bias).
-//   - Training lanes ((g&7)!=0): p_t = min(1.0, c_tv * w_t) (zero per-lane cap truncation).
+//   - Training lanes ((g&7)!=0): constant c_tv if uniform_train, else p_t = min(1.0, c_tv * w_t).
 __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(
     RlTvCaptureArgs a,
     RlTvV73CaptureExt ext
@@ -2408,6 +2469,8 @@ __global__ void __launch_bounds__(128, 4) v72_tv_capture_step_kernel(
             float p_cap = 0.0F;
             if (heldout_lane) {
                 p_cap = fminf(1.0F, fmaxf(0.0F, a.p_calib));
+            } else if (a.uniform_train) {
+                p_cap = fminf(1.0F, fmaxf(0.0F, a.c_tv));
             } else {
                 const int hero = static_cast<int>(seat_v);
                 const std::uint8_t cw = (a.cat_win_b != nullptr) ? a.cat_win_b[g] : 0U;
@@ -2771,6 +2834,595 @@ __global__ void __launch_bounds__(128, 4) v72_tv_gather_minibatch_kernel(
                 }
             }
         }
+    }
+}
+
+__device__ __forceinline__ void tv_copy_u32_warp_u4(
+    void* dst_raw,
+    const void* src_raw,
+    int n_u32,
+    int lane
+) noexcept {
+    const std::uintptr_t da = reinterpret_cast<std::uintptr_t>(dst_raw);
+    const std::uintptr_t sa = reinterpret_cast<std::uintptr_t>(src_raw);
+    if (((da | sa) & static_cast<std::uintptr_t>(15U)) == 0U && (n_u32 & 3) == 0) {
+        const int n_u4 = n_u32 >> 2;
+        const auto* src4 = reinterpret_cast<const uint4*>(src_raw);
+        auto* dst4 = reinterpret_cast<uint4*>(dst_raw);
+        for (int idx = lane; idx < n_u4; idx += 32) {
+            dst4[idx] = src4[idx];
+        }
+    } else {
+        const auto* src1 = reinterpret_cast<const U32*>(src_raw);
+        auto* dst1 = reinterpret_cast<U32*>(dst_raw);
+        for (int idx = lane; idx < n_u32; idx += 32) {
+            dst1[idx] = src1[idx];
+        }
+    }
+}
+
+__device__ __forceinline__ void tv_copy_16b_warp(
+    void* dst_raw,
+    const void* src_raw,
+    int lane
+) noexcept {
+    const std::uintptr_t da = reinterpret_cast<std::uintptr_t>(dst_raw);
+    const std::uintptr_t sa = reinterpret_cast<std::uintptr_t>(src_raw);
+    if (((da | sa) & static_cast<std::uintptr_t>(15U)) == 0U) {
+        if (lane == 0) {
+            *reinterpret_cast<uint4*>(dst_raw) = *reinterpret_cast<const uint4*>(src_raw);
+        }
+    } else if (lane < 16) {
+        reinterpret_cast<std::uint8_t*>(dst_raw)[lane] =
+            reinterpret_cast<const std::uint8_t*>(src_raw)[lane];
+    }
+}
+
+// Pass A: 1 thread per lane g scans t=0..T-1 in registers + coalesced [T, B] staging scratch
+// (zero local arrays -> STACK: 0). Emits disjoint commit_jobs (pend->ring + direct rb->ring)
+// and surviving save_jobs (rb->pend) with zero free_stack mutation during Pass A.
+__global__ void __launch_bounds__(128, 4) v72_tv_plan_batched_kernel(
+    RlTvBatchedConfig cfg,
+    RlTvBatchedViews v
+) {
+    const int g = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    if (g >= cfg.games || cfg.horizon <= 0 || cfg.pend_cap <= 0) {
+        return;
+    }
+
+    const bool heldout_lane = rl_tv_is_heldout_lane(g, cfg.games);
+    const std::uint8_t dst_is_calib_u8 = heldout_lane ? 1U : 0U;
+    const int dst_cap = heldout_lane ? cfg.calib_cap : cfg.ring_cap;
+    std::uint16_t* const dst_tok = heldout_lane ? v.calib_tok_priv : v.ring_tok_priv;
+    U32* const dst_cursor = heldout_lane ? v.calib_write_cursor : v.ring_write_cursor;
+    const bool ring_writable = (dst_tok != nullptr && dst_cursor != nullptr && dst_cap > 0);
+    const bool can_capture =
+        (v.meta_pre_tb != nullptr && v.lc_tb != nullptr && v.chosen_idx_tb != nullptr &&
+         v.offsets_tb != nullptr);
+    const bool can_commit = (v.term_done_tb != nullptr && v.term_rank4_abs_tb != nullptr);
+
+    const Sz bu = static_cast<Sz>(cfg.games);
+    const Sz gu = static_cast<Sz>(g);
+    const Sz ccu = static_cast<Sz>(cfg.cap_cands);
+
+    const int orig_old_head = (v.pend_head != nullptr) ? v.pend_head[g] : -1;
+    int old_head = orig_old_head;
+    int rb_cnt = 0;
+
+    for (int t = 0; t < cfg.horizon; ++t) {
+        const Sz tu = static_cast<Sz>(t);
+        const Sz rb_idx = tu * bu + gu;
+        if (v.valid_step_tb != nullptr && v.valid_step_tb[rb_idx] == 0U) {
+            continue;
+        }
+
+        if (can_capture) {
+            const mahcu::LaneRolloutMeta& mp = v.meta_pre_tb[rb_idx];
+            const bool is_hero = (v.hero_mask_tb == nullptr) || (v.hero_mask_tb[rb_idx] != 0U);
+            const int lc = static_cast<int>(v.lc_tb[rb_idx]);
+            const int ch = static_cast<int>(v.chosen_idx_tb[rb_idx]);
+            if (is_hero && mp.done == 0U && lc >= 2 && ch >= 0 && ch < lc) {
+                const std::uint8_t seat_v = static_cast<std::uint8_t>(mp.current_player & 3);
+                float p_cap = 0.0F;
+                if (heldout_lane) {
+                    p_cap = fminf(1.0F, fmaxf(0.0F, cfg.p_calib));
+                } else if (cfg.uniform_train) {
+                    p_cap = fminf(1.0F, fmaxf(0.0F, cfg.c_tv));
+                } else {
+                    const int hero = static_cast<int>(seat_v);
+                    const std::uint8_t cw = (v.cat_win_tb != nullptr) ? v.cat_win_tb[rb_idx] : 0U;
+                    const int cat = static_cast<int>(cw & 3U);
+                    const bool win_legal = (cw & 0x80U) != 0U;
+                    float w = 1.0F;
+                    if (!win_legal) {
+                        if (cat == 1) {
+                            w += 7.0F;
+                        } else if (cat == 2) {
+                            w += 5.0F;
+                        }
+                        const std::uint8_t opp_m = static_cast<std::uint8_t>(
+                            0xFU & ~(1U << static_cast<unsigned int>(hero))
+                        );
+                        const bool opp_riichi = (mp.riichi_mask & opp_m) != 0U;
+                        const bool opp_open2 = ((mp.open_meld_mask >> 4U) & opp_m) != 0U;
+                        if (opp_riichi || opp_open2) {
+                            w += 5.0F;
+                        }
+                        if (mp.round >= 6) {
+                            w += 5.0F;
+                        } else if (mp.round >= 4) {
+                            const std::int32_t hs = mp.scores[hero];
+                            std::int32_t min_gap = 100000;
+                            for (int p = 0; p < 4; ++p) {
+                                if (p != hero) {
+                                    const std::int32_t gap = (hs >= mp.scores[p])
+                                        ? (hs - mp.scores[p])
+                                        : (mp.scores[p] - hs);
+                                    if (gap < min_gap) {
+                                        min_gap = gap;
+                                    }
+                                }
+                            }
+                            if (min_gap <= 40) {
+                                w += 3.0F;
+                            }
+                        }
+                        w = fminf(w, 8.0F);
+                    }
+                    p_cap = fminf(1.0F, fmaxf(0.0F, cfg.c_tv * w));
+                }
+
+                const float u = philox_uniform_open(
+                    0U,
+                    static_cast<U32>(g),
+                    cfg.rng_step_base + static_cast<U64>(t),
+                    cfg.rng_stream_id,
+                    cfg.rng_seed
+                );
+                if (u < p_cap && rb_cnt < cfg.horizon) {
+                    v.stage_t_seat[static_cast<Sz>(rb_cnt) * bu + gu] =
+                        (static_cast<U32>(t) << 2U) | static_cast<U32>(seat_v & 3U);
+                    ++rb_cnt;
+                }
+            }
+        }
+
+        if (can_commit && v.term_done_tb[rb_idx] != 0U) {
+            int old_cnt = 0;
+            if (v.pend_next != nullptr) {
+                for (int cur = old_head; cur >= 0 && cur < cfg.pend_cap && old_cnt < cfg.pend_cap;
+                     cur = v.pend_next[static_cast<Sz>(cur)]) {
+                    ++old_cnt;
+                }
+            }
+            const int total_cnt = old_cnt + rb_cnt;
+            if (total_cnt > 0) {
+                const std::uint8_t* const rk_abs = v.term_rank4_abs_tb + rb_idx * 4U;
+                const int r0 = static_cast<int>(rk_abs[0]);
+                const int r1 = static_cast<int>(rk_abs[1]);
+                const int r2 = static_cast<int>(rk_abs[2]);
+                const int r3 = static_cast<int>(rk_abs[3]);
+                const auto rank_of = [&](int p) noexcept -> int {
+                    return (p == 0) ? r0 : ((p == 1) ? r1 : ((p == 2) ? r2 : r3));
+                };
+
+                const U32 cnt_u = static_cast<U32>(total_cnt);
+                U32 ring_base = 0U;
+                if (ring_writable) {
+                    ring_base = atomicAdd(dst_cursor, cnt_u);
+                    if (v.gen_verified_cnt != nullptr) {
+                        atomicAdd(v.gen_verified_cnt, cnt_u);
+                    }
+                }
+                const U32 job_base = atomicAdd(&v.d_job_counts[0], cnt_u);
+                const U32 max_cj = static_cast<U32>(cfg.max_commit_jobs);
+                U32 emitted = 0U;
+
+                int cur = old_head;
+                for (int oi = 0; oi < old_cnt && cur >= 0 && cur < cfg.pend_cap; ++oi) {
+                    const Sz su = static_cast<Sz>(cur);
+                    const int next_slot = v.pend_next[su];
+                    const U32 j_idx = job_base + emitted;
+                    if (j_idx < max_cj) {
+                        const bool use_slot_lam =
+                            cfg.has_multi_lambda && (v.pend_lambda != nullptr);
+                        const float lam = use_slot_lam ? v.pend_lambda[su] : cfg.uma_lambda;
+                        const V72PayoffVec pv =
+                            rl_payoff_vec_dev(cfg.utility_mode, lam, use_slot_lam);
+                        const int seat =
+                            (v.pend_seat != nullptr) ? (static_cast<int>(v.pend_seat[su]) & 3) : 0;
+                        const int hrk = rank_of(seat);
+                        const U32 rk4_p = static_cast<U32>(hrk & 0xFF) |
+                            (static_cast<U32>(rank_of((seat + 1) & 3) & 0xFF) << 8U) |
+                            (static_cast<U32>(rank_of((seat + 2) & 3) & 0xFF) << 16U) |
+                            (static_cast<U32>(rank_of((seat + 3) & 3) & 0xFF) << 24U);
+                        RlTvCommitJob& dst = v.commit_jobs[j_idx];
+                        dst.src_idx = static_cast<U32>(cur);
+                        dst.dst_pos = ring_base + emitted;
+                        dst.cand_src_idx = 0U;
+                        dst.rk4_packed = rk4_p;
+                        dst.hero_u = rl_payoff_at(pv, hrk);
+                        dst.lambda_val = lam;
+                        dst.src_is_rb = 0U;
+                        dst.dst_is_calib = dst_is_calib_u8;
+                        dst.skip_ring_write = ring_writable ? 0U : 1U;
+                        dst.pad0 = 0U;
+                        dst.pad1 = 0U;
+                    }
+                    ++emitted;
+                    cur = next_slot;
+                }
+                old_head = -1;
+
+                const bool use_rb_lam = cfg.has_multi_lambda &&
+                    (v.lane_lambda_b != nullptr || v.pend_lambda != nullptr);
+                const float rb_lam = use_rb_lam
+                    ? ((v.lane_lambda_b != nullptr) ? v.lane_lambda_b[g] : cfg.default_lambda)
+                    : cfg.uma_lambda;
+                const V72PayoffVec pv_rb = rl_payoff_vec_dev(cfg.utility_mode, rb_lam, use_rb_lam);
+                for (int k = 0; k < rb_cnt; ++k) {
+                    const U32 packed = v.stage_t_seat[static_cast<Sz>(k) * bu + gu];
+                    const U32 cap_t = packed >> 2U;
+                    const int rb_seat = static_cast<int>(packed & 3U);
+                    const Sz cap_rb_idx = static_cast<Sz>(cap_t) * bu + gu;
+                    const U32 cand_idx = static_cast<U32>(
+                        static_cast<Sz>(cap_t) * ccu + static_cast<Sz>(v.offsets_tb[cap_rb_idx]) +
+                        static_cast<Sz>(v.chosen_idx_tb[cap_rb_idx])
+                    );
+                    const U32 j_idx = job_base + emitted;
+                    if (j_idx < max_cj) {
+                        const int rb_hrk = rank_of(rb_seat);
+                        const U32 rb_rk4_p = static_cast<U32>(rb_hrk & 0xFF) |
+                            (static_cast<U32>(rank_of((rb_seat + 1) & 3) & 0xFF) << 8U) |
+                            (static_cast<U32>(rank_of((rb_seat + 2) & 3) & 0xFF) << 16U) |
+                            (static_cast<U32>(rank_of((rb_seat + 3) & 3) & 0xFF) << 24U);
+                        RlTvCommitJob& rb_dst = v.commit_jobs[j_idx];
+                        rb_dst.src_idx = static_cast<U32>(cap_rb_idx);
+                        rb_dst.dst_pos = ring_base + emitted;
+                        rb_dst.cand_src_idx = cand_idx;
+                        rb_dst.rk4_packed = rb_rk4_p;
+                        rb_dst.hero_u = rl_payoff_at(pv_rb, rb_hrk);
+                        rb_dst.lambda_val = rb_lam;
+                        rb_dst.src_is_rb = 1U;
+                        rb_dst.dst_is_calib = dst_is_calib_u8;
+                        rb_dst.skip_ring_write = ring_writable ? 0U : 1U;
+                        rb_dst.pad0 = 0U;
+                        rb_dst.pad1 = 0U;
+                    }
+                    ++emitted;
+                }
+                rb_cnt = 0;
+            }
+        }
+    }
+
+    if (old_head != orig_old_head && v.pend_head != nullptr) {
+        v.pend_head[g] = old_head;
+    }
+    if (rb_cnt > 0) {
+        const bool split_pool =
+            (v.calib_free_stack != nullptr && v.d_calib_free_top != nullptr &&
+             cfg.calib_pend_cap > 0 && cfg.calib_pend_cap < cfg.pend_cap);
+        const U32 cnt_u = static_cast<U32>(rb_cnt);
+        const U32 save_base = atomicAdd(&v.d_job_counts[1], cnt_u);
+        const U32 max_sj = static_cast<U32>(cfg.max_save_jobs);
+        if (save_base < max_sj) {
+            const U32 avail = max_sj - save_base;
+            const U32 emit_cnt = (cnt_u < avail) ? cnt_u : avail;
+            const U32 pool_base =
+                atomicAdd(&v.d_job_counts[(heldout_lane && split_pool) ? 3 : 2], emit_cnt);
+            for (U32 sk = 0U; sk < emit_cnt; ++sk) {
+                const U32 s_idx = save_base + sk;
+                const U32 spacked = v.stage_t_seat[static_cast<Sz>(sk) * bu + gu];
+                const U32 scap_t = spacked >> 2U;
+                const std::uint8_t sseat = static_cast<std::uint8_t>(spacked & 3U);
+                const Sz scap_rb_idx = static_cast<Sz>(scap_t) * bu + gu;
+                const U32 scand_idx = static_cast<U32>(
+                    static_cast<Sz>(scap_t) * ccu + static_cast<Sz>(v.offsets_tb[scap_rb_idx]) +
+                    static_cast<Sz>(v.chosen_idx_tb[scap_rb_idx])
+                );
+                RlTvSaveJob& sdst = v.save_jobs[s_idx];
+                sdst.rb_idx = static_cast<U32>(scap_rb_idx);
+                sdst.cand_src_idx = scand_idx;
+                sdst.pool_rank = pool_base + sk;
+                sdst.lane_g = static_cast<U32>(g);
+                sdst.actor_seat = sseat;
+                sdst.is_calib = dst_is_calib_u8;
+                sdst.pad0 = 0U;
+                sdst.pad1 = 0U;
+            }
+        }
+    }
+}
+
+// Pass B1: 8 warps/CTA grid-stride loop over commit_jobs[0..n_commit-1] (zero host sync, STACK: 0).
+// Copies pend/rb -> ring/calib using coalesced 128-bit uint4 transactions, skips overwritten wrapped
+// positions for guaranteed zero WAW hazards, and pushes drained pend slots back onto free_stack.
+__global__ void __launch_bounds__(256, 4) v72_tv_exec_commit_uint4_kernel(
+    RlTvBatchedConfig cfg,
+    RlTvBatchedViews v
+) {
+    const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const U32 warp_global = static_cast<U32>(blockIdx.x) * 8U + static_cast<U32>(warp_in_blk);
+    const U32 warp_stride = static_cast<U32>(gridDim.x) * 8U;
+
+    const U32 raw_n = v.d_job_counts[0];
+    const U32 cap_n = static_cast<U32>(cfg.max_commit_jobs);
+    const U32 n_jobs = (raw_n < cap_n) ? raw_n : cap_n;
+    if (n_jobs == 0U) {
+        return;
+    }
+
+    const U32 train_end_pos = (v.ring_write_cursor != nullptr) ? *v.ring_write_cursor : 0U;
+    const U32 calib_end_pos = (v.calib_write_cursor != nullptr) ? *v.calib_write_cursor : 0U;
+    const int max_ev = (cfg.max_events > 0) ? cfg.max_events : kV72MaxEvents;
+    const Sz ev_s = static_cast<Sz>(max_ev);
+    constexpr Sz kPrivFloats = static_cast<Sz>(kV72PrivWireFloats);
+    constexpr int kPrivU32 = kV72PrivWireFloats / 2;
+    constexpr Sz kExtFloats = static_cast<Sz>(kV72SeqLen * kV73TokExtCols);
+    constexpr int kExtU32 = (kV72SeqLen * kV73TokExtCols) / 2;
+    constexpr int kCfU32 = kV73CandFeatCols / 2;
+    const bool split_pool =
+        (v.calib_free_stack != nullptr && v.d_calib_free_top != nullptr && cfg.calib_pend_cap > 0 &&
+         cfg.calib_pend_cap < cfg.pend_cap);
+
+    for (U32 j = warp_global; j < n_jobs; j += warp_stride) {
+        const RlTvCommitJob* const jp = v.commit_jobs + j;
+        const U32 src_idx = jp->src_idx;
+        const U32 dst_pos = jp->dst_pos;
+        const U32 cand_src_idx = jp->cand_src_idx;
+        const U32 rk4_p = jp->rk4_packed;
+        const float hero_u = jp->hero_u;
+        const float lam = jp->lambda_val;
+        const bool src_is_rb = (jp->src_is_rb != 0U);
+        const bool dst_is_calib = (jp->dst_is_calib != 0U);
+        const bool skip_ring = (jp->skip_ring_write != 0U);
+
+        const int dst_cap = dst_is_calib ? cfg.calib_cap : cfg.ring_cap;
+        const U32 end_pos = dst_is_calib ? calib_end_pos : train_end_pos;
+        const bool do_write =
+            !skip_ring && (dst_cap > 0) && ((end_pos - dst_pos) <= static_cast<U32>(dst_cap));
+
+        if (do_write) {
+            const Sz su = static_cast<Sz>(src_idx);
+            const Sz du = static_cast<Sz>(dst_pos % static_cast<U32>(dst_cap));
+
+            std::uint16_t* const dst_tok = dst_is_calib ? v.calib_tok_priv : v.ring_tok_priv;
+            std::uint16_t* const dst_te = dst_is_calib ? v.calib_tok_ext : v.ring_tok_ext;
+            U32* const dst_ev = dst_is_calib ? v.calib_events : v.ring_events;
+            std::int32_t* const dst_evl = dst_is_calib ? v.calib_event_lens : v.ring_event_lens;
+            std::int8_t* const dst_desc = dst_is_calib ? v.calib_desc16 : v.ring_desc16;
+            std::uint16_t* const dst_cf = dst_is_calib ? v.calib_cand_feat16 : v.ring_cand_feat16;
+            std::uint8_t* const dst_rk4 = dst_is_calib ? v.calib_rank4_rel : v.ring_rank4_rel;
+            float* const dst_u = dst_is_calib ? v.calib_hero_u : v.ring_hero_u;
+            float* const dst_lam = dst_is_calib ? v.calib_lambda : v.ring_lambda;
+
+            const std::uint16_t* const src_tok = src_is_rb ? v.tok_priv_tb : v.pend_tok_priv;
+            const std::uint16_t* const src_te = src_is_rb ? v.tok_ext_tb : v.pend_tok_ext;
+            const U32* const src_ev = src_is_rb ? v.events_tb : v.pend_events;
+            const std::int32_t* const src_evl = src_is_rb ? v.event_lens_tb : v.pend_event_lens;
+            const std::int8_t* const src_desc = src_is_rb ? v.desc_compact_tc : v.pend_desc16;
+            const std::uint16_t* const src_cf = src_is_rb ? v.cand_feat_tc : v.pend_cand_feat16;
+            const Sz csu = src_is_rb ? static_cast<Sz>(cand_src_idx) : su;
+
+            if (src_tok != nullptr && dst_tok != nullptr) {
+                tv_copy_u32_warp_u4(
+                    dst_tok + du * kPrivFloats,
+                    src_tok + su * kPrivFloats,
+                    kPrivU32,
+                    lane
+                );
+            }
+            if (src_te != nullptr && dst_te != nullptr) {
+                tv_copy_u32_warp_u4(
+                    dst_te + du * kExtFloats,
+                    src_te + su * kExtFloats,
+                    kExtU32,
+                    lane
+                );
+            }
+            if (src_ev != nullptr && dst_ev != nullptr) {
+                tv_copy_u32_warp_u4(dst_ev + du * ev_s, src_ev + su * ev_s, max_ev, lane);
+            }
+            if (src_desc != nullptr && dst_desc != nullptr) {
+                tv_copy_16b_warp(dst_desc + du * 16U, src_desc + csu * 16U, lane);
+            }
+            if (src_cf != nullptr && dst_cf != nullptr) {
+                tv_copy_u32_warp_u4(
+                    dst_cf + du * static_cast<Sz>(kV73CandFeatCols),
+                    src_cf + csu * static_cast<Sz>(kV73CandFeatCols),
+                    kCfU32,
+                    lane
+                );
+            }
+            if (lane == 0) {
+                if (src_evl != nullptr && dst_evl != nullptr) {
+                    dst_evl[du] = src_evl[su];
+                }
+                if (dst_u != nullptr) {
+                    dst_u[du] = hero_u;
+                }
+                if (dst_lam != nullptr) {
+                    dst_lam[du] = lam;
+                }
+                if (dst_rk4 != nullptr) {
+                    dst_rk4[du * 4U + 0U] = static_cast<std::uint8_t>(rk4_p & 0xFFU);
+                    dst_rk4[du * 4U + 1U] = static_cast<std::uint8_t>((rk4_p >> 8U) & 0xFFU);
+                    dst_rk4[du * 4U + 2U] = static_cast<std::uint8_t>((rk4_p >> 16U) & 0xFFU);
+                    dst_rk4[du * 4U + 3U] = static_cast<std::uint8_t>((rk4_p >> 24U) & 0xFFU);
+                }
+            }
+        }
+
+        if (!src_is_rb) {
+            __syncwarp(kFullMask);
+            if (lane == 0 && src_idx < static_cast<U32>(cfg.pend_cap)) {
+                if (v.pend_next != nullptr) {
+                    v.pend_next[static_cast<Sz>(src_idx)] = -1;
+                }
+                int* const stack_ptr =
+                    (dst_is_calib && split_pool) ? v.calib_free_stack : v.free_stack;
+                int* const top_ptr =
+                    (dst_is_calib && split_pool) ? v.d_calib_free_top : v.d_free_top;
+                const int stack_cap = split_pool
+                    ? (dst_is_calib ? cfg.calib_pend_cap : (cfg.pend_cap - cfg.calib_pend_cap))
+                    : cfg.pend_cap;
+                if (stack_ptr != nullptr && top_ptr != nullptr && stack_cap > 0) {
+                    const int pos = atomicAdd(top_ptr, 1);
+                    if (pos >= 0 && pos < stack_cap) {
+                        stack_ptr[pos] = static_cast<int>(src_idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Pass B2: 8 warps/CTA grid-stride loop over surviving save_jobs[0..n_save-1] (STACK: 0).
+// Runs after Pass B1 on the same stream so all drained slots are already back on free_stack.
+// Zero-atomic pop-only indexed free_stack read + coalesced uint4 rb->pend copy + list prepend.
+__global__ void __launch_bounds__(256, 4) v72_tv_exec_save_uint4_kernel(
+    RlTvBatchedConfig cfg,
+    RlTvBatchedViews v
+) {
+    const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const U32 warp_global = static_cast<U32>(blockIdx.x) * 8U + static_cast<U32>(warp_in_blk);
+    const U32 warp_stride = static_cast<U32>(gridDim.x) * 8U;
+
+    const U32 raw_n = v.d_job_counts[1];
+    const U32 cap_n = static_cast<U32>(cfg.max_save_jobs);
+    const U32 n_jobs = (raw_n < cap_n) ? raw_n : cap_n;
+    if (n_jobs == 0U || cfg.pend_cap <= 0) {
+        return;
+    }
+
+    const int max_ev = (cfg.max_events > 0) ? cfg.max_events : kV72MaxEvents;
+    const Sz ev_s = static_cast<Sz>(max_ev);
+    constexpr Sz kPrivFloats = static_cast<Sz>(kV72PrivWireFloats);
+    constexpr int kPrivU32 = kV72PrivWireFloats / 2;
+    constexpr Sz kExtFloats = static_cast<Sz>(kV72SeqLen * kV73TokExtCols);
+    constexpr int kExtU32 = (kV72SeqLen * kV73TokExtCols) / 2;
+    constexpr int kCfU32 = kV73CandFeatCols / 2;
+    const bool split_pool =
+        (v.calib_free_stack != nullptr && v.d_calib_free_top != nullptr && cfg.calib_pend_cap > 0 &&
+         cfg.calib_pend_cap < cfg.pend_cap);
+    const int train_cap = split_pool ? (cfg.pend_cap - cfg.calib_pend_cap) : cfg.pend_cap;
+    const int raw_train_top = (v.d_free_top != nullptr) ? *v.d_free_top : 0;
+    const int train_base_top = (raw_train_top < train_cap) ? raw_train_top : train_cap;
+    const int raw_calib_top =
+        (split_pool && v.d_calib_free_top != nullptr) ? *v.d_calib_free_top : 0;
+    const int calib_base_top =
+        (raw_calib_top < cfg.calib_pend_cap) ? raw_calib_top : cfg.calib_pend_cap;
+
+    for (U32 j = warp_global; j < n_jobs; j += warp_stride) {
+        const RlTvSaveJob* const sp = v.save_jobs + j;
+        const U32 rb_idx = sp->rb_idx;
+        const U32 cand_src_idx = sp->cand_src_idx;
+        const U32 pr = sp->pool_rank;
+        const U32 lane_g = sp->lane_g;
+        const std::uint8_t seat_v = sp->actor_seat;
+        const bool heldout_lane = (sp->is_calib != 0U);
+
+        int slot_id = -1;
+        if (lane == 0) {
+            const bool use_calib = heldout_lane && split_pool;
+            const int* const stack_ptr = use_calib ? v.calib_free_stack : v.free_stack;
+            const int base_top = use_calib ? calib_base_top : train_base_top;
+            if (stack_ptr != nullptr && base_top > 0 && pr < static_cast<U32>(base_top)) {
+                slot_id = stack_ptr[base_top - 1 - static_cast<int>(pr)];
+            }
+            if (slot_id < 0 && v.d_pend_overflow != nullptr) {
+                atomicAdd(v.d_pend_overflow, 1U);
+            }
+        }
+        slot_id = __shfl_sync(kFullMask, slot_id, 0);
+        if (slot_id < 0 || slot_id >= cfg.pend_cap) {
+            continue;
+        }
+
+        const Sz su = static_cast<Sz>(slot_id);
+        const Sz ru = static_cast<Sz>(rb_idx);
+        const Sz cu = static_cast<Sz>(cand_src_idx);
+
+        if (v.tok_priv_tb != nullptr && v.pend_tok_priv != nullptr) {
+            tv_copy_u32_warp_u4(
+                v.pend_tok_priv + su * kPrivFloats,
+                v.tok_priv_tb + ru * kPrivFloats,
+                kPrivU32,
+                lane
+            );
+        }
+        if (v.tok_ext_tb != nullptr && v.pend_tok_ext != nullptr) {
+            tv_copy_u32_warp_u4(
+                v.pend_tok_ext + su * kExtFloats,
+                v.tok_ext_tb + ru * kExtFloats,
+                kExtU32,
+                lane
+            );
+        }
+        if (v.events_tb != nullptr && v.pend_events != nullptr) {
+            tv_copy_u32_warp_u4(v.pend_events + su * ev_s, v.events_tb + ru * ev_s, max_ev, lane);
+        }
+        if (v.desc_compact_tc != nullptr && v.pend_desc16 != nullptr) {
+            tv_copy_16b_warp(v.pend_desc16 + su * 16U, v.desc_compact_tc + cu * 16U, lane);
+        }
+        if (v.cand_feat_tc != nullptr && v.pend_cand_feat16 != nullptr) {
+            tv_copy_u32_warp_u4(
+                v.pend_cand_feat16 + su * static_cast<Sz>(kV73CandFeatCols),
+                v.cand_feat_tc + cu * static_cast<Sz>(kV73CandFeatCols),
+                kCfU32,
+                lane
+            );
+        }
+        if (lane == 0) {
+            if (v.event_lens_tb != nullptr && v.pend_event_lens != nullptr) {
+                v.pend_event_lens[su] = v.event_lens_tb[ru];
+            }
+            if (v.pend_seat != nullptr) {
+                v.pend_seat[su] = seat_v;
+            }
+            if (v.pend_lambda != nullptr) {
+                v.pend_lambda[su] =
+                    (v.lane_lambda_b != nullptr) ? v.lane_lambda_b[lane_g] : cfg.default_lambda;
+            }
+            if (v.pend_head != nullptr && v.pend_next != nullptr &&
+                lane_g < static_cast<U32>(cfg.games)) {
+                const int prev_head = atomicExch(&v.pend_head[lane_g], slot_id);
+                v.pend_next[su] = prev_head;
+            }
+        }
+    }
+}
+
+// Pass B3: 1-thread stack-top decrement after pop-only Pass B2 (STACK: 0).
+__global__ void __launch_bounds__(32, 1) v72_tv_finalize_save_top_kernel(
+    RlTvBatchedConfig cfg,
+    RlTvBatchedViews v
+) {
+    if (blockIdx.x != 0U || threadIdx.x != 0U) {
+        return;
+    }
+    const bool split_pool =
+        (v.calib_free_stack != nullptr && v.d_calib_free_top != nullptr && cfg.calib_pend_cap > 0 &&
+         cfg.calib_pend_cap < cfg.pend_cap);
+    if (v.d_free_top != nullptr) {
+        const int train_cap = split_pool ? (cfg.pend_cap - cfg.calib_pend_cap) : cfg.pend_cap;
+        const int raw_top = *v.d_free_top;
+        const int base_top = (raw_top < train_cap) ? raw_top : train_cap;
+        const U32 popped = v.d_job_counts[2];
+        *v.d_free_top = (base_top > 0 && popped < static_cast<U32>(base_top))
+            ? (base_top - static_cast<int>(popped))
+            : 0;
+    }
+    if (split_pool && v.d_calib_free_top != nullptr) {
+        const int raw_top = *v.d_calib_free_top;
+        const int base_top = (raw_top < cfg.calib_pend_cap) ? raw_top : cfg.calib_pend_cap;
+        const U32 popped = v.d_job_counts[3];
+        *v.d_calib_free_top = (base_top > 0 && popped < static_cast<U32>(base_top))
+            ? (base_top - static_cast<int>(popped))
+            : 0;
     }
 }
 
@@ -3581,6 +4233,38 @@ void launch_v72_tv_gather_minibatch(const RlTvGatherArgs& a, cudaStream_t stream
     launch_v72_tv_gather_minibatch_v73(a, RlTvV73GatherExt{}, stream);
 }
 
+void launch_v72_tv_capture_and_commit_batched(
+    const RlTvBatchedConfig& cfg,
+    const RlTvBatchedViews& v,
+    cudaStream_t stream
+) {
+    if (cfg.games <= 0 || cfg.horizon <= 0 || cfg.pend_cap <= 0 || cfg.max_commit_jobs <= 0 ||
+        cfg.max_save_jobs <= 0 || v.d_job_counts == nullptr || v.stage_t_seat == nullptr ||
+        v.commit_jobs == nullptr || v.save_jobs == nullptr) {
+        return;
+    }
+    ck_launch(
+        cudaMemsetAsync(v.d_job_counts, 0, 4U * sizeof(U32), stream),
+        "v72_tv_batched zero job_counts"
+    );
+    const unsigned int plan_blks = static_cast<unsigned int>((cfg.games + 127) / 128);
+    v72_tv_plan_batched_kernel<<<plan_blks, 128U, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_tv_plan_batched");
+
+    const unsigned int raw_c_blks = static_cast<unsigned int>((cfg.max_commit_jobs + 7) / 8);
+    const unsigned int commit_blks = (raw_c_blks < 1024U) ? raw_c_blks : 1024U;
+    v72_tv_exec_commit_uint4_kernel<<<commit_blks, 256U, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_tv_exec_commit_uint4");
+
+    const unsigned int raw_s_blks = static_cast<unsigned int>((cfg.max_save_jobs + 7) / 8);
+    const unsigned int save_blks = (raw_s_blks < 1024U) ? raw_s_blks : 1024U;
+    v72_tv_exec_save_uint4_kernel<<<save_blks, 256U, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_tv_exec_save_uint4");
+
+    v72_tv_finalize_save_top_kernel<<<1U, 1U, 0U, stream>>>(cfg, v);
+    ck_launch(cudaGetLastError(), "v72_tv_finalize_save_top");
+}
+
 void launch_v72_fork_select_wave(const RlForkSelectWaveArgs& a, cudaStream_t stream) {
     if ((a.n_unif + a.n_strat) <= 0 || a.games <= 0) {
         return;
@@ -4013,7 +4697,8 @@ std::vector<std::uint8_t> v72_build_league_seat_table(
     const std::vector<std::uint8_t>& slot_model,
     bool balanced_tables,
     float frac_1v3,
-    std::uint64_t seed
+    std::uint64_t seed,
+    float frac_self
 ) {
     std::vector<std::uint8_t> h_osm(static_cast<Sz>(std::max(0, games)) * 4U, 255U);
     if (games <= 0 || n_opp_models <= 0) {
@@ -4041,12 +4726,32 @@ std::vector<std::uint8_t> v72_build_league_seat_table(
     }
 
     const float f13 = std::clamp(frac_1v3, 0.0F, 1.0F);
-    const int n_1v3 =
-        std::clamp(static_cast<int>(std::lround(static_cast<double>(games) * f13)), 0, games);
-    const int rem = games - n_1v3;
-    const int n_2v2 = rem / 3;
-    const int n_3v1 = (rem - n_2v2) / 2;
-    const int n_4self = rem - n_2v2 - n_3v1;
+    int n_4self = 0;
+    int n_3v1 = 0;
+    int n_2v2 = 0;
+    int n_1v3 = 0;
+    if (frac_self >= 0.0F) {
+        const float f_self = std::clamp(frac_self, 0.0F, 1.0F);
+        n_4self = std::clamp(
+            static_cast<int>(std::lround(static_cast<double>(games) * f_self)),
+            0,
+            games
+        );
+        n_1v3 = std::clamp(
+            static_cast<int>(std::lround(static_cast<double>(games) * f13)),
+            0,
+            games - n_4self
+        );
+        n_3v1 = games - n_4self - n_1v3;
+        n_2v2 = 0;
+    } else {
+        n_1v3 =
+            std::clamp(static_cast<int>(std::lround(static_cast<double>(games) * f13)), 0, games);
+        const int rem = games - n_1v3;
+        n_2v2 = rem / 3;
+        n_3v1 = (rem - n_2v2) / 2;
+        n_4self = rem - n_2v2 - n_3v1;
+    }
 
     std::vector<int> opp_cnt(static_cast<Sz>(games), 0);
     int idx = 0;
@@ -4062,8 +4767,15 @@ std::vector<std::uint8_t> v72_build_league_seat_table(
     for (int i = 0; i < n_1v3; ++i) {
         opp_cnt[static_cast<Sz>(idx++)] = 3;
     }
-    for (int i = games - 1; i > 0; --i) {
-        const int j = static_cast<int>(next_u64() % static_cast<U64>(i + 1));
+    const int n_non_self = n_3v1 + n_2v2 + n_1v3;
+    int slice_start = 0;
+    if (n_non_self > 0 && n_non_self < games && games >= 256) {
+        const int slice_len = std::min(games, ((n_non_self + 255) / 256) * 256);
+        slice_start = games - slice_len;
+    }
+    for (int i = games - 1; i > slice_start; --i) {
+        const int span = i - slice_start + 1;
+        const int j = slice_start + static_cast<int>(next_u64() % static_cast<U64>(span));
         std::swap(opp_cnt[static_cast<Sz>(i)], opp_cnt[static_cast<Sz>(j)]);
     }
 
@@ -4084,7 +4796,112 @@ std::vector<std::uint8_t> v72_build_league_seat_table(
     return h_osm;
 }
 
+int v72_league_active_slice_start(const std::vector<std::uint8_t>& h_osm, int games) noexcept {
+    if (games < 512 || h_osm.size() < static_cast<Sz>(games) * 4U) {
+        return 0;
+    }
+    const int max_start = ((games - 256) / 256) * 256;
+    int first_opp = max_start;
+    for (int g = 0; g < max_start; ++g) {
+        const Sz base = static_cast<Sz>(g) * 4U;
+        if (h_osm[base + 0U] != 255U || h_osm[base + 1U] != 255U || h_osm[base + 2U] != 255U ||
+            h_osm[base + 3U] != 255U) {
+            first_opp = g;
+            break;
+        }
+    }
+    return (first_opp / 256) * 256;
+}
+
 namespace {
+
+// Zero-copy trailing-slice opponent candidate packer (8 warps/CTA = 1 warp/lane, STACK: 0).
+__global__ void __launch_bounds__(256, 4) v72_league_slice_pack_cands_kernel(
+    RlLeagueSlicePackArgs a
+) {
+    __shared__ U32 s_lc[8];
+    __shared__ U32 s_base;
+
+    const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int sg = static_cast<int>(blockIdx.x) * 8 + warp_in_blk;
+    const bool active = (sg < a.slice_len);
+    const int g = a.slice_start + sg;
+    const U32 lc = active ? static_cast<U32>(a.lc_in[g]) : 0U;
+
+    if (lane == 0) {
+        s_lc[warp_in_blk] = lc;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0U) {
+        U32 sum = 0U;
+        for (int w = 0; w < 8; ++w) {
+            const U32 v = s_lc[w];
+            s_lc[w] = sum;
+            sum += v;
+        }
+        s_base = (sum > 0U) ? atomicAdd(a.d_tc_opp_out, sum) : 0U;
+    }
+    __syncthreads();
+    if (!active) {
+        return;
+    }
+
+    U32 dst_off = 0U;
+    if (lc > 0U) {
+        dst_off = s_base + s_lc[warp_in_blk];
+        if (dst_off > a.opp_cap_cands) {
+            dst_off = a.opp_cap_cands;
+        }
+    }
+    if (lane == 0) {
+        a.opp_offsets_out[sg] = dst_off;
+    }
+
+    const U32 avail = (dst_off < a.opp_cap_cands) ? (a.opp_cap_cands - dst_off) : 0U;
+    const U32 copy_lc = (lc < avail) ? lc : avail;
+    if (copy_lc == 0U) {
+        return;
+    }
+
+    const U32 src_off = a.offsets_in[g];
+    const std::int8_t* const src_d = a.desc_compact_in + static_cast<Sz>(src_off) * 16U;
+    std::int8_t* const dst_d = a.opp_desc_out + static_cast<Sz>(dst_off) * 16U;
+    const std::uintptr_t da = reinterpret_cast<std::uintptr_t>(dst_d);
+    const std::uintptr_t sa = reinterpret_cast<std::uintptr_t>(src_d);
+    if (((da | sa) & static_cast<std::uintptr_t>(15U)) == 0U) {
+        const auto* const s4 = reinterpret_cast<const uint4*>(src_d);
+        auto* const d4 = reinterpret_cast<uint4*>(dst_d);
+        for (U32 k = static_cast<U32>(lane); k < copy_lc; k += 32U) {
+            d4[k] = s4[k];
+        }
+    } else {
+        const U32 n_b = copy_lc * 16U;
+        for (U32 i = static_cast<U32>(lane); i < n_b; i += 32U) {
+            dst_d[i] = src_d[i];
+        }
+    }
+
+    if (a.cand_feat_in != nullptr && a.opp_cand_feat_out != nullptr) {
+        const std::uint16_t* const src_cf = a.cand_feat_in + static_cast<Sz>(src_off) * 16U;
+        std::uint16_t* const dst_cf = a.opp_cand_feat_out + static_cast<Sz>(dst_off) * 16U;
+        const std::uintptr_t cda = reinterpret_cast<std::uintptr_t>(dst_cf);
+        const std::uintptr_t csa = reinterpret_cast<std::uintptr_t>(src_cf);
+        if (((cda | csa) & static_cast<std::uintptr_t>(15U)) == 0U) {
+            const auto* const cf_s4 = reinterpret_cast<const uint4*>(src_cf);
+            auto* const cf_d4 = reinterpret_cast<uint4*>(dst_cf);
+            const U32 n_u4 = copy_lc * 2U;
+            for (U32 k = static_cast<U32>(lane); k < n_u4; k += 32U) {
+                cf_d4[k] = cf_s4[k];
+            }
+        } else {
+            const U32 n_u16 = copy_lc * 16U;
+            for (U32 i = static_cast<U32>(lane); i < n_u16; i += 32U) {
+                dst_cf[i] = src_cf[i];
+            }
+        }
+    }
+}
 
 // ABC-1b: Extract BF16 softmax probs [tc0 + tc1, 4] from PrivQ_ema q_rank4_logits (STACK: 0).
 __global__ void __launch_bounds__(256, 4) v72_extract_q_rank4_probs_bf16_kernel(
@@ -4487,6 +5304,23 @@ __global__ void __launch_bounds__(256, 1) v72_cap_l2_norm_f32_kernel(RlCapL2Norm
 }
 
 }  // namespace
+
+void launch_v72_league_slice_pack_cands(const RlLeagueSlicePackArgs& a, cudaStream_t stream) {
+    if (a.d_tc_opp_out != nullptr) {
+        ck_launch(
+            cudaMemsetAsync(a.d_tc_opp_out, 0, sizeof(U32), stream),
+            "v72_league_slice_pack_cands zero tc_opp"
+        );
+    }
+    if (a.slice_len <= 0 || a.slice_start < 0 || a.desc_compact_in == nullptr ||
+        a.offsets_in == nullptr || a.lc_in == nullptr || a.opp_desc_out == nullptr ||
+        a.opp_offsets_out == nullptr || a.d_tc_opp_out == nullptr) {
+        return;
+    }
+    const unsigned int blks = static_cast<unsigned int>((a.slice_len + 7) / 8);
+    v72_league_slice_pack_cands_kernel<<<blks, 256U, 0U, stream>>>(a);
+    ck_launch(cudaGetLastError(), "v72_league_slice_pack_cands");
+}
 
 void launch_v72_extract_q_rank4_probs_bf16(const RlExtractQRank4ProbsArgs& a, cudaStream_t stream) {
     const int tot = a.tc0 + a.tc1;

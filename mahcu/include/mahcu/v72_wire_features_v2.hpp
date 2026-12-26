@@ -640,9 +640,13 @@ MAHCU_HD MAHCU_STAGE2B_INLINE OfferedWinV72Out compute_v72_offered_win_features(
     const bool ends_game =
         agari_game_ends(s0, s1, s2, s3, iw_pack, dlr, in.round_num, hero_is_dlr, in.cert_rules);
     const bool escapes_4th = (pre_rank == 3 && post_rank < 3);
-    const bool cert_unambiguous = (!in.pao_active && (is_tsumo || !in.cert_rules.allow_double_ron));
-    const bool still_4th_ends = (ends_game && post_rank == 3 && cert_unambiguous);
-    const bool wins_1st = (ends_game && post_rank == 0 && cert_unambiguous);
+    // Tenhou Houou allows Double-Ron, so CertTop (`wins_1st`) stays conservative on Rons.
+    // `still_4th_ends` stays active on non-Pao Rons so Oorasu suicide-Ron masking and RL
+    // win-mask exemption do not go dead under `RuleConfig::tenhou_houou()`.
+    const bool still_4th_ends = (ends_game && post_rank == 3 && !in.pao_active);
+    const bool wins_1st =
+        (ends_game && post_rank == 0 && !in.pao_active &&
+         (is_tsumo || !in.cert_rules.allow_double_ron));
 
     bool is_cert_bottom = false;
     if (is_tsumo && in.live_wall > 0 && !in.pao_active && pre_rank == 3) {

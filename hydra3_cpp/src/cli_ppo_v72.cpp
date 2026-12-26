@@ -73,12 +73,12 @@ void print_ppo_v72_usage() {
         "  --clip-hi <F>             PPO upper clip epsilon (default: 0.28)\n"
         "  --decay-clip              Scale PPO clip bounds with actor lr_ratio (min 0.015)\n"
         "  --adv-fixed-scale <F>     Divide actor adv by fixed physical scale (0=off, e.g. 0.24)\n"
-        "  --kl-ema <F>              EMA anchor KL weight (default: 0.04)\n"
+        "  --kl-ema <F>              EMA anchor KL weight (alias: --kl-ema-beta; default: 0.04)\n"
         "  --kl-ema-forward          Use EMAgnet Forward-KL KL(pi_ema||pi_theta) (default ON)\n"
         "  --no-kl-ema-forward       Use legacy Reverse-KL KL(pi_theta||pi_ema)\n"
         "  --kl-bc <F>               Reverse-KL BC anchor weight (default: 0.015)\n"
-        "  --kl-old <F>              Explicit KL(pi_theta || pi_old) trust-region weight (default: "
-        "0.0)\n"
+        "  --kl-old <F>              Explicit KL(pi_theta || pi_old) weight (alias: "
+        "--kl-old-beta)\n"
         "  --kl-unif-start <F>       Alias for --kl-unif initial Uniform KL weight\n"
         "  --kl-unif-end <F>         Cosine anneal target for Uniform KL (<0 = constant)\n"
         "  --ent-scale <F>           Multiplier on ADR-026 entropy bonus (default: 1.0)\n"
@@ -107,7 +107,7 @@ void print_ppo_v72_usage() {
         "  --q-rk4-weight <F>        dist-q-rank4 CE loss weight (default: 0.25)\n"
         "  --q-mse-weight <F>        dist-q-rank4 Expected-SARSA utility MSE weight (default: "
         "1.50)\n"
-        "  --no-q-boost              Disable Fan & Farina Q-boosting in Semi-MDP trace\n"
+        "  --use-q-boost / --no-q-boost Enable/disable Fan & Farina Q-boosting (default: on)\n"
         "  --dr-control-variate      Enable Frontier §4.2 exact zero-bias DR PG (g = c*sum "
         "d(pi)*A_q + s_A*(adv - c*A_q[A]))\n"
         "  --score-shaping <F>       Non-terminal score-shaping multiplier (default: 0.0, 0=pure)\n"
@@ -127,8 +127,13 @@ void print_ppo_v72_usage() {
         "  --tv-critic-cap <N>       G1-TV verified terminal ring capacity (default: 16384)\n"
         "  --tv-critic-passes <P>    G1-TV zero-bootstrap critic passes per gen (default: 1)\n"
         "  --tv-critic-weight <W>    G1-TV loss weight multiplier (default: 1.0)\n"
-        "  --tv-c-scale <F>          G1-TV training Bernoulli base rate (default: 0.0012)\n"
+        "  --tv-c-scale <F>          G1-TV train Bernoulli rate (alias: --tv-c-train; 0.0012)\n"
         "  --tv-p-calib <F>          G1-TV held-out (g&7)==0 constant rate (default: 0.0075)\n"
+        "  --tv-min-fill <N>         G1-TV min train fill to activate (0=auto min(2048,cap/4))\n"
+        "  --tv-batch-size <N>       G1-TV gather batch size (0=auto min(games,1024))\n"
+        "  --tv-every-mb / --no-tv-every-mb Run TV on every critic (ep,mb) (default: off)\n"
+        "  --tv-uniform-train / --no-tv-uniform-train Uniform p=tv-c-scale on train lanes\n"
+        "  --critic-rollout-weight <F> Rollout TD critic weight (0=pure terminal TV; default: 1)\n"
         "  --bc-transfer-to-ema      Transfer BC anchor KL weight to EMA when calibrated\n"
         "  --bc-transfer-max <F>     Max fraction of kl_bc released to kl_ema (default: 1.0)\n"
         "  --kl-bc-decay-gens <N>    Linear BC->EMA release gens (works in 1-GPU & DDP; 0=off)\n"
@@ -140,12 +145,13 @@ void print_ppo_v72_usage() {
         "  --league-ckpts <a,b,c>    Phase-4 heterogeneous per-seat league ckpts (CSV)\n"
         "  --league-balanced-tables  Balanced 4x-self / 3v1 / 2v2 / 1v3 table mix\n"
         "  --league-1v3-frac <F>     Fraction of 1v3 tables when balanced (default: 0.25)\n"
+        "  --league-self-frac <F>    Explicit 4x-self fraction (default: -1 = 1/3 split)\n"
         "  --privq-factorization-a   VR-1B: strip face-down ura_dora & unify live+dead wall U\n"
         "  --live-vpi                VR-1C: live stop-grad V^{pi_theta} baseline in All-Actions "
         "DR\n"
-        "  --unify-trunc-head        VR-1C: Q_scorer V_exp truncation bootstrap at t=T\n"
+        "  --[no-]unify-trunc-head   VR-1C: Q_scorer V_exp truncation bootstrap at t=T\n"
         "  --qboost-4seat            VR-1C: full 4-seat all-ply Q-Boosting (+[12,W] opp head)\n"
-        "  --adaptive-dr-cstar       VR-1D: lagged-EMA 4-category c*_kappa in Coupled-Clipping DR\n"
+        "  --[no-]adaptive-dr-cstar  VR-1D: lagged-EMA 4-category c*_kappa in Coupled-Clip DR\n"
         "  --kuba-baseline           VR-1D: Kuba et al. optimal discrete baseline in actor DR\n"
         "  --fix-qmse-jacobian       VR-1D: fix softmax Jacobian vanishing on q_mse/fork pairs\n"
         "  --bench-grad-snr <K>      VR-1E: frozen split-batch Gradient SNR bench for K waves\n"
@@ -158,6 +164,7 @@ void print_ppo_v72_usage() {
         "  --s3-equiv                Enable M1 Option S3-C 6x suit-symmetry projection\n"
         "  --cand-direct             Enable M4b FP32 [13,16] cand_feat direct skip residual\n"
         "  --cand-target-weight <F>  M4c candidate kyoku-outcome aux weight (default: 0.0)\n"
+        "  --cand-target-stop-grad / --no-cand-target-stop-grad Stop-grad before cand_target\n"
         "  --actor-rank4-weight <F>  Decoupled Actor ValueHead rank4 weight (>=0 enables VH)\n"
         "  --actor-hlgauss-weight <F> Decoupled Actor ValueHead HL-Gauss weight (>=0 enables VH)\n"
         "  --reading-target-weight <F> Actor ReadingTarget aux weight (default: 0.0)\n"
@@ -356,7 +363,7 @@ bool parse_ppo_core_opt(
         cfg.decay_clip = false;
     } else if (a == "--adv-fixed-scale") {
         cfg.adv_fixed_scale = std::stof(need());
-    } else if (a == "--kl-ema") {
+    } else if (a == "--kl-ema" || a == "--kl-ema-beta") {
         cfg.kl_ema_beta = std::stof(need());
     } else if (a == "--kl-ema-forward") {
         cfg.kl_ema_forward = true;
@@ -400,7 +407,7 @@ bool parse_ppo_frontier_opt(
         cfg.gamma = std::stof(need());
     } else if (a == "--gae-lambda") {
         cfg.gae_lambda = std::stof(need());
-    } else if (a == "--kl-old") {
+    } else if (a == "--kl-old" || a == "--kl-old-beta") {
         cfg.kl_old_beta = std::stof(need());
     } else if (a == "--kl-unif" || a == "--kl-unif-start") {
         cfg.kl_unif_beta = std::stof(need());
@@ -438,6 +445,8 @@ bool parse_ppo_frontier_opt(
         cfg.utility_mode = v72_utility_mode_from_name(need());
     } else if (a == "--dist-q-rank4") {
         cfg.dist_q_rank4 = true;
+    } else if (a == "--use-q-boost") {
+        cfg.use_q_boost = true;
     } else if (a == "--no-q-boost") {
         cfg.use_q_boost = false;
     } else if (a == "--dr-control-variate") {
@@ -482,7 +491,7 @@ bool parse_ppo_frontier_opt(
         cfg.tv_critic_passes = std::stoi(need());
     } else if (a == "--tv-critic-weight") {
         cfg.tv_critic_weight = std::stof(need());
-    } else if (a == "--tv-c-scale") {
+    } else if (a == "--tv-c-scale" || a == "--tv-c-train") {
         cfg.tv_c_scale = std::stof(need());
     } else if (a == "--tv-p-calib") {
         cfg.tv_p_calib = std::stof(need());
@@ -539,6 +548,8 @@ bool parse_ppo_vr_opt(
         cfg.league_balanced_tables = true;
     } else if (a == "--league-1v3-frac") {
         cfg.league_1v3_frac = std::stof(need());
+    } else if (a == "--league-self-frac") {
+        cfg.league_self_frac = std::stof(need());
     } else if (a == "--log-every") {
         cfg.log_every = std::stoi(need());
     } else if (a == "--save-every") {
@@ -555,11 +566,15 @@ bool parse_ppo_vr_opt(
         cfg.live_vpi = true;
     } else if (a == "--unify-trunc-head") {
         cfg.unify_trunc_head = true;
+    } else if (a == "--no-unify-trunc-head") {
+        cfg.unify_trunc_head = false;
     } else if (a == "--qboost-4seat") {
         cfg.qboost_4seat = true;
         cfg.dist_q_rank4 = true;
     } else if (a == "--adaptive-dr-cstar") {
         cfg.adaptive_dr_cstar = true;
+    } else if (a == "--no-adaptive-dr-cstar") {
+        cfg.adaptive_dr_cstar = false;
     } else if (a == "--kuba-baseline") {
         cfg.kuba_baseline = true;
     } else if (a == "--fix-qmse-jacobian") {
@@ -861,6 +876,34 @@ bool parse_ppo_wave4_opt(
         if (cfg.ema_beta_ramp_gens < 0) {
             throw std::invalid_argument("ppo-v72: --ema-beta-ramp-gens must be >= 0");
         }
+    } else if (a == "--critic-rollout-weight") {
+        const float w = std::stof(need());
+        if (!std::isfinite(w) || w < 0.0F) {
+            throw std::invalid_argument("ppo-v72: --critic-rollout-weight must be >= 0");
+        }
+        cfg.critic_rollout_weight = w;
+    } else if (a == "--tv-every-mb") {
+        cfg.tv_every_mb = true;
+    } else if (a == "--no-tv-every-mb") {
+        cfg.tv_every_mb = false;
+    } else if (a == "--tv-uniform-train") {
+        cfg.tv_uniform_train = true;
+    } else if (a == "--no-tv-uniform-train") {
+        cfg.tv_uniform_train = false;
+    } else if (a == "--tv-min-fill") {
+        cfg.tv_min_fill = std::stoi(need());
+        if (cfg.tv_min_fill < 0) {
+            throw std::invalid_argument("ppo-v72: --tv-min-fill must be >= 0");
+        }
+    } else if (a == "--tv-batch-size") {
+        cfg.tv_batch_size = std::stoi(need());
+        if (cfg.tv_batch_size < 0) {
+            throw std::invalid_argument("ppo-v72: --tv-batch-size must be >= 0");
+        }
+    } else if (a == "--cand-target-stop-grad") {
+        cfg.cand_target_stop_grad = true;
+    } else if (a == "--no-cand-target-stop-grad") {
+        cfg.cand_target_stop_grad = false;
     } else {
         return false;
     }

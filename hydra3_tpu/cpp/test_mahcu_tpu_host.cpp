@@ -3571,6 +3571,58 @@ int main(int argc, char** argv) try {
                 std::fprintf(stderr, "FAIL: TEST 23b South-4 wins_1st values mismatch!\n");
                 return 1;
             }
+
+            // 23b2. Tenhou (allow_double_ron=true) South-4 4th-place non-Riichi Ron must still
+            // set Match[38, 116] (still_4th_ends=1.0), while keeping Match[38, 115] (wins_1st=0.0)
+            // conservative on a 1st-place Ron.
+            State st_ron{};
+            reset_state(st_ron);
+            st_ron.current_player = 0;
+            st_ron.round.round = 7;
+            st_ron.round.round_limit = 7;
+            st_ron.round.dealer = 3;
+            st_ron.round.last_player = 1;
+            st_ron.round.target = 0;
+            st_ron.round.score[0] = 120;
+            st_ron.round.score[1] = 260;
+            st_ron.round.score[2] = 310;
+            st_ron.round.score[3] = 310;
+            st_ron.round.dora_indicators[0] = 27;
+            st_ron.round.next_deck_ix = kDeadWallTiles + 19;
+            st_ron.players.riichi[0] = false;
+            st_ron.players.fan[0][kWinCurrentTile] = 2;
+            st_ron.players.fu[0][kWinCurrentTile] = 30;
+            st_ron.legal_action_mask[kActionRon] = 1;
+            if (!encode_and_check_parity(st_ron, false, tok, "23b2-tenhou-ron-still4th")) {
+                return 1;
+            }
+            if (at128(tok, 38, 112) != 1.0F || at128(tok, 38, 113) != 0.0F ||
+                at128(tok, 38, 114) != 0.0F || at128(tok, 38, 115) != 0.0F ||
+                at128(tok, 38, 116) != 1.0F) {
+                std::fprintf(
+                    stderr,
+                    "FAIL: TEST 23b2 Tenhou South-4 4th-place Ron still_4th_ends mismatch!\n"
+                );
+                return 1;
+            }
+            st_ron.round.score[0] = 240;
+            st_ron.round.score[1] = 250;
+            st_ron.round.score[2] = 255;
+            st_ron.round.score[3] = 255;
+            st_ron.players.fan[0][kWinCurrentTile] = 4;
+            st_ron.players.fu[0][kWinCurrentTile] = 40;
+            if (!encode_and_check_parity(st_ron, false, tok, "23b2-tenhou-ron-wins1st")) {
+                return 1;
+            }
+            if (at128(tok, 38, 112) != 1.0F || at128(tok, 38, 113) != 1.0F ||
+                at128(tok, 38, 115) != 0.0F || at128(tok, 38, 116) != 0.0F) {
+                std::fprintf(
+                    stderr,
+                    "FAIL: TEST 23b2 Tenhou South-4 1st-place Ron wins_1st must stay "
+                    "conservative!\n"
+                );
+                return 1;
+            }
         }
 
         // 23c. Zero face-down ura-dora leakage on Riichi Ron when flipping ura_dora_indicators

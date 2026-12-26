@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "ext_epsilon_tpu.hpp"
@@ -28,7 +29,59 @@
 #include "mahcu/tables_io.hpp"
 #include "mahcu_tpu_pool.hpp"
 
+#ifndef HYDRA3_TPU_RIICHI_SNAP_SLOT_DEFINED
+#define HYDRA3_TPU_RIICHI_SNAP_SLOT_DEFINED
+
+namespace hydra3::tpu {
+
+struct RiichiSnapSlot {
+    mahcu::State state{};  // privacy-scrubbed pre-Riichi state at t_R
+    std::uint8_t valid = 0U;  // 1 = active frozen post-Riichi snapshot, 0 = empty/invalidated
+    std::uint8_t d_tile37 = 0U;  // exact red-aware discarded tile37 in [0, 36]
+    std::uint8_t is_tsumogiri = 0U;  // 1 iff declared via kActionRiichiTsumogiri (124)
+    std::uint8_t pad = 0U;
+};
+
+static_assert(
+    std::is_trivially_copyable_v<RiichiSnapSlot>,
+    "RiichiSnapSlot must be trivially copyable"
+);
+static_assert(
+    sizeof(RiichiSnapSlot) == sizeof(mahcu::State) + 4U,
+    "RiichiSnapSlot must be 4-byte-aligned with zero tail padding"
+);
+
+inline void scrub_riichi_snap_state(mahcu::State& dst, int actor, int d_t37, bool is_tg) noexcept {
+    std::memset(dst.players.hand, 0, sizeof(dst.players.hand));
+    std::memset(dst.players.hand_with_red, 0, sizeof(dst.players.hand_with_red));
+    for (int p = 0; p < mahcu::kPlayers; ++p) {
+        for (int i = 0; i < mahcu::kMaxHandTiles; ++i) {
+            dst.players.hand_ids[p][i] = static_cast<mahcu::i8>(-1);
+        }
+    }
+    std::memset(dst.players.can_win, 0, sizeof(dst.players.can_win));
+    std::memset(dst.players.has_yaku, 0, sizeof(dst.players.has_yaku));
+    std::memset(dst.players.fan, 0, sizeof(dst.players.fan));
+    std::memset(dst.players.fu, 0, sizeof(dst.players.fu));
+    std::memset(dst.players.furiten_by_discard, 0, sizeof(dst.players.furiten_by_discard));
+    std::memset(dst.players.furiten_by_pass, 0, sizeof(dst.players.furiten_by_pass));
+    std::memset(dst.players.legal_action_mask, 0, sizeof(dst.players.legal_action_mask));
+    std::memset(dst.legal_action_mask, 0, sizeof(dst.legal_action_mask));
+    std::memset(dst.round.deck, 0, sizeof(dst.round.deck));
+    for (int i = 0; i < mahcu::kMaxDoraIndicators; ++i) {
+        dst.round.ura_dora_indicators[i] = static_cast<mahcu::i8>(-1);
+    }
+    dst.round.last_draw = is_tg ? static_cast<mahcu::i8>(d_t37) : static_cast<mahcu::i8>(-1);
+    dst.current_player = static_cast<mahcu::i8>(actor & 3);
+}
+
+}  // namespace hydra3::tpu
+#endif
+
 namespace hydra3::tpu_ext {
+
+using hydra3::tpu::RiichiSnapSlot;
+using hydra3::tpu::scrub_riichi_snap_state;
 
 enum class ExtOppKind : std::uint8_t {
     kMortal = 0U,
@@ -1699,6 +1752,11 @@ struct ExtCohort {
     std::vector<std::uint16_t> lane_hanchan_flags;
     std::vector<mahcu::AivatLaneState> aivat_states;
 
+    // Cold post-Riichi SafeBayes pre-declaration snapshots (zero overhead when idle)
+    std::vector<std::array<RiichiSnapSlot, mahcu::kPlayers>> riichi_snaps;
+    std::vector<std::uint8_t> riichi_snap_mask;
+    std::vector<std::uint8_t> riichi_pending_mask;
+
     std::vector<int> lane_action;
     std::vector<std::uint8_t> lane_alive;
     std::vector<std::uint8_t> newly_done;
@@ -1828,6 +1886,10 @@ struct ExtCohort {
         latched_done.assign(bu, 1U);
         lane_hanchan_flags.assign(bu, 0U);
         aivat_states.resize(bu * 4U);
+        riichi_snaps.resize(bu);
+        riichi_snap_mask.assign(bu, 0U);
+        riichi_pending_mask.assign(bu, 0U);
+        clear_all_riichi_snaps();
 
         lane_action.assign(bu, -1);
         lane_alive.assign(bu, 0U);
@@ -1855,6 +1917,30 @@ struct ExtCohort {
         p1_pre_opp_lanes.reserve(bu);
 
         ensure_hero_cap(b);
+    }
+
+    void clear_riichi_snaps_lane(std::size_t gu) noexcept {
+        riichi_snap_mask[gu] = 0U;
+        riichi_pending_mask[gu] = 0U;
+        for (int p = 0; p < mahcu::kPlayers; ++p) {
+            RiichiSnapSlot& slot = riichi_snaps[gu][static_cast<std::size_t>(p)];
+            slot.valid = 0U;
+            slot.d_tile37 = 0U;
+            slot.is_tsumogiri = 0U;
+            slot.pad = 0U;
+        }
+    }
+
+    void clear_all_riichi_snaps() noexcept {
+        if (!riichi_snaps.empty()) {
+            std::memset(
+                static_cast<void*>(riichi_snaps.data()),
+                0,
+                riichi_snaps.size() * sizeof(riichi_snaps[0])
+            );
+        }
+        std::fill(riichi_snap_mask.begin(), riichi_snap_mask.end(), std::uint8_t{0U});
+        std::fill(riichi_pending_mask.begin(), riichi_pending_mask.end(), std::uint8_t{0U});
     }
 
     template <typename T>
@@ -2249,6 +2335,51 @@ public:
         return cohorts_[static_cast<std::size_t>(c)];
     }
 
+    [[nodiscard]] ExtCohort& cohort_mut(int c) {
+        check_cohort(c);
+        return cohorts_[static_cast<std::size_t>(c)];
+    }
+
+    void get_hero_riichi_snaps(
+        int cohort_idx,
+        const std::int32_t* hero_slots,
+        int n_hero,
+        std::uint8_t* out_snaps_bytes,
+        std::uint8_t* out_snap_mask
+    ) const {
+        check_cohort(cohort_idx);
+        if (n_hero < 0) {
+            throw std::invalid_argument("get_hero_riichi_snaps: n_hero must be >= 0");
+        }
+        if (n_hero == 0) {
+            return;
+        }
+        if (hero_slots == nullptr || out_snaps_bytes == nullptr || out_snap_mask == nullptr) {
+            throw std::invalid_argument("get_hero_riichi_snaps: null buffer pointer");
+        }
+        const ExtCohort& coh = cohorts_[static_cast<std::size_t>(cohort_idx)];
+        const int max_hero = static_cast<int>(coh.hero_nn_lanes.size());
+        constexpr std::size_t kLaneSnapBytes =
+            static_cast<std::size_t>(mahcu::kPlayers) * sizeof(RiichiSnapSlot);
+        for (int i = 0; i < n_hero; ++i) {
+            const int hs = hero_slots[i];
+            if (hs < 0 || hs >= max_hero) {
+                throw std::out_of_range("get_hero_riichi_snaps: hero_slot out of range");
+            }
+            const int lane = coh.hero_nn_lanes[static_cast<std::size_t>(hs)];
+            if (lane < 0 || lane >= coh.batch) {
+                throw std::out_of_range("get_hero_riichi_snaps: lane out of range");
+            }
+            const auto lu = static_cast<std::size_t>(lane);
+            std::memcpy(
+                out_snaps_bytes + static_cast<std::size_t>(i) * kLaneSnapBytes,
+                coh.riichi_snaps[lu].data(),
+                kLaneSnapBytes
+            );
+            out_snap_mask[i] = coh.riichi_snap_mask[lu];
+        }
+    }
+
     void reset_ext_eval(
         std::uint64_t seed,
         int total_games,
@@ -2352,6 +2483,7 @@ public:
             coh.mortal_p1_checked = false;
             coh.mortal_p1_split_active = false;
             coh.refill_lanes.clear();
+            coh.clear_all_riichi_snaps();
 
             for (int g = 0; g < batch_; ++g) {
                 const auto gu = static_cast<std::size_t>(g);
@@ -3430,12 +3562,88 @@ private:
         }
 
         const ext_pool_detail::PreStepCombatSnap pre = ext_pool_detail::capture_pre_step_combat(st);
+        const int actor = static_cast<int>(st.current_player) & 3;
+        const auto actor_u = static_cast<std::size_t>(actor);
+        const auto actor_bit = static_cast<std::uint8_t>(1U << static_cast<unsigned int>(actor));
+
+        // 1. Pre-step fused Riichi snapshot capture (plus legacy 2-step kActionRiichi fallback).
+        if (mahcu::is_fused_riichi_action(act) &&
+            st.legal_action_mask[mahcu::kActionRiichi] != 0U) {
+            const bool is_tg = (act == mahcu::kActionRiichiTsumogiri);
+            const int d_t37 = is_tg ? static_cast<int>(st.round.last_draw)
+                                    : (act - mahcu::kActionRiichiDiscardFirst);
+            if (d_t37 >= 0 && d_t37 < mahcu::kTileTypesWithRed) {
+                RiichiSnapSlot& slot = coh.riichi_snaps[gu][actor_u];
+                slot.state = st;
+                scrub_riichi_snap_state(slot.state, actor, d_t37, is_tg);
+                slot.valid = 1U;
+                slot.d_tile37 = static_cast<std::uint8_t>(d_t37);
+                slot.is_tsumogiri = is_tg ? 1U : 0U;
+                slot.pad = 0U;
+                coh.riichi_snap_mask[gu] =
+                    static_cast<std::uint8_t>(coh.riichi_snap_mask[gu] | actor_bit);
+                coh.riichi_pending_mask[gu] =
+                    static_cast<std::uint8_t>(coh.riichi_pending_mask[gu] & ~actor_bit);
+            }
+        } else if (
+            act == mahcu::kActionRiichi && st.legal_action_mask[mahcu::kActionRiichi] != 0U
+        ) {
+            RiichiSnapSlot& slot = coh.riichi_snaps[gu][actor_u];
+            slot.state = st;
+            scrub_riichi_snap_state(slot.state, actor, -1, false);
+            slot.valid = 0U;
+            slot.d_tile37 = 0U;
+            slot.is_tsumogiri = 0U;
+            slot.pad = 0U;
+            coh.riichi_pending_mask[gu] =
+                static_cast<std::uint8_t>(coh.riichi_pending_mask[gu] | actor_bit);
+        } else if ((coh.riichi_pending_mask[gu] & actor_bit) != 0U) {
+            coh.riichi_pending_mask[gu] =
+                static_cast<std::uint8_t>(coh.riichi_pending_mask[gu] & ~actor_bit);
+            const bool is_tg = (act == mahcu::kActionTsumogiri);
+            const int d_t37 = is_tg ? static_cast<int>(st.round.last_draw)
+                                    : (mahcu::is_discard_action(act) ? act : -1);
+            if (d_t37 >= 0 && d_t37 < mahcu::kTileTypesWithRed) {
+                RiichiSnapSlot& slot = coh.riichi_snaps[gu][actor_u];
+                slot.state.round.last_draw =
+                    is_tg ? static_cast<mahcu::i8>(d_t37) : static_cast<mahcu::i8>(-1);
+                slot.valid = 1U;
+                slot.d_tile37 = static_cast<std::uint8_t>(d_t37);
+                slot.is_tsumogiri = is_tg ? 1U : 0U;
+                slot.pad = 0U;
+                coh.riichi_snap_mask[gu] =
+                    static_cast<std::uint8_t>(coh.riichi_snap_mask[gu] | actor_bit);
+            }
+        }
+
+        // 2. Pre-step post-Riichi Ankan invalidation.
+        if ((coh.riichi_snap_mask[gu] & actor_bit) != 0U && mahcu::is_self_kan_action(act)) {
+            coh.riichi_snaps[gu][actor_u].valid = 0U;
+            coh.riichi_snap_mask[gu] =
+                static_cast<std::uint8_t>(coh.riichi_snap_mask[gu] & ~actor_bit);
+        }
+
         mahcu::AivatLaneState* av4 = coh.aivat_states.data() + gu * 4U;
         if (use_aivat_) {
             hydra3::tpu_host::vr2_detail::aivat_pre_action_ura_4p(st, coh.deals[gu], act, av4);
         }
 
         mahcu::step_with_seed(tables_, st, act, coh.seeds[gu], coh.deals[gu], ecfg_);
+
+        // 3. Post-step kyoku-boundary / termination invalidation (0 cost when no active snaps).
+        if (coh.riichi_snap_mask[gu] != 0U || coh.riichi_pending_mask[gu] != 0U) {
+            if (hydra3::tpu_host::vr2_detail::detect_kyoku_boundary(
+                    st.terminated,
+                    pre.round,
+                    pre.honba,
+                    pre.live_wall,
+                    static_cast<int>(st.round.round),
+                    static_cast<int>(st.round.honba),
+                    hydra3::tpu_host::vr2_detail::compute_live_wall(st)
+                )) {
+                coh.clear_riichi_snaps_lane(gu);
+            }
+        }
 
         const int d = coh.lane_dir[gu];
         const int hero_seat = coh.lane_seat[gu];
@@ -3517,6 +3725,7 @@ private:
                 int nd = 0;
                 int nq = 0;
                 int ns = 0;
+                coh.clear_riichi_snaps_lane(gu);
                 if (pull_next_assignment_locked(g, nd, nq, ns)) {
                     const bool nsw = (nd != 0);
                     coh.lane_dir[gu] = nd;
