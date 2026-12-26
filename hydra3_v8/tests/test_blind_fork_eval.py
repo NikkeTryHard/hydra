@@ -35,16 +35,25 @@ from hydra3_v8.blind_fork_eval import (  # noqa: E402
     STRATUM_OUTSIDE_CALM,
     STRATUM_OUTSIDE_THREAT,
     _apply_seb_shortlist_weights,
+    _compute_weighted_dealin_batch,
+    _condition_worlds_on_truth_mask,
     _ensure_tpu_vmem_96mib,
     _eval_config_on_bank,
     _load_config_override,
+    _make_grouped_kfold_indices,
+    _resolve_cv_group_ids,
+    _run_hreal_eval_pairs,
+    _validate_cfg_override_keys,
     build_arg_parser,
     compare_shortlist_danger_sources,
     compute_compare_stratum_splits,
     compute_ht_stratum_weights,
+    compute_stage0_settlement_and_reversal_metrics,
     decode_world_physics_masks,
+    evaluate_runtime_ess_tempered_oof,
     extract_bank_ht_weights,
     extract_world_summary_physics_4d,
+    fit_dep_phys_frozen_scale,
     fit_deployment_pool_residual,
     fit_infonce_safebayes_calibration,
     grade_paired_disagreements_symmetric,
@@ -53,8 +62,11 @@ from hydra3_v8.blind_fork_eval import (  # noqa: E402
     match_clustered_delta_stats,
     plan_stratified_reservoir_batch,
     proposal_coverage_metrics,
+    resolve_bank_root_ids,
     resolve_eval_rollout_portfolio,
+    run_calibrate_sb,
     run_compare,
+    run_diagnose_gap,
     shortlist_danger_calibration,
     shortlist_proposal_capacity_stages,
     soft_entropy_balance_weights_np,
@@ -1693,6 +1705,1610 @@ def test_wave22_fit_infonce_safebayes_drops_nonfinite_col0_rows() -> None:
     }
 
 
+def test_wave27a_fit_dep_phys_frozen_scale_recovery_ridge_and_guardrails() -> None:
+    """Verify frozen-scale 6D fitter recovers true bias sign, shrinks under ridge, freezes (a*, b*)."""
+    rng = np.random.default_rng(270127)
+    n_rows, k_tot = 400, 32
+    alpha_frozen, beta_frozen = 0.88, 0.61
+    gamma_true = np.array([-0.8, 0.7, 0.6, -0.5, 0.9, 0.4], dtype=np.float64)
+
+    s_raw = rng.normal(0.0, 0.8, size=(n_rows, k_tot))
+    l_raw = rng.normal(0.0, 0.8, size=(n_rows, k_tot))
+    phi_raw = rng.uniform(0.0, 1.0, size=(n_rows, k_tot, 6))
+    logits = (
+        alpha_frozen * s_raw + beta_frozen * l_raw + np.einsum("nkd,d->nk", phi_raw, gamma_true)
+    )
+    logits -= np.max(logits, axis=1, keepdims=True)
+    probs = np.exp(logits)
+    probs /= np.sum(probs, axis=1, keepdims=True)
+    pos = np.clip(np.sum(rng.random((n_rows, 1)) > np.cumsum(probs, axis=1), axis=1), 0, k_tot - 1)
+    rows = np.arange(n_rows)
+    s_in, l_in, phi_in = s_raw.copy(), l_raw.copy(), phi_raw.copy()
+    s_in[rows, 0], s_in[rows, pos] = s_raw[rows, pos], s_raw[rows, 0]
+    l_in[rows, 0], l_in[rows, pos] = l_raw[rows, pos], l_raw[rows, 0]
+    phi_in[rows, 0], phi_in[rows, pos] = phi_raw[rows, pos], phi_raw[rows, 0]
+    vp = np.ones((n_rows, k_tot - 1), dtype=np.uint8)
+
+    res = fit_dep_phys_frozen_scale(
+        s_in,
+        l_in,
+        phi_in,
+        vp,
+        alpha_star=alpha_frozen,
+        beta_star=beta_frozen,
+        k_folds=5,
+        lam_grid=(0.2, 0.5, 1.0, 2.0),
+    )
+    # Strictly preserves frozen (alpha*, beta*).
+    assert res["alpha_star"] == alpha_frozen and res["beta_star"] == beta_frozen
+    assert res["n_roots"] == n_rows and res["d_phi"] == 6
+    assert res["accepted"] is True and res["selected_lam"] in (0.2, 0.5, 1.0, 2.0)
+
+    # Exact sign recovery across all 6 features + OOF L_dep and NLL strictly improved.
+    g_fit = np.asarray(res["gamma"], dtype=np.float64)
+    assert np.all(np.sign(g_fit) == np.sign(gamma_true)), f"sign mismatch: {g_fit} vs {gamma_true}"
+    assert res["selected_oof"]["l_dep"] < res["base_cv"]["l_dep"] - 0.05
+    assert res["selected_oof"]["nll"] <= res["base_cv"]["nll"] + 0.01
+    assert res["selected_oof"]["ess"] >= 0.85 * res["base_cv"]["ess"] - 1.0e-12
+
+    # Strict L2 ridge norm shrinkage across lam_grid = (0.2, 0.5, 1.0, 2.0) and Newton convergence.
+    norms = [float(np.linalg.norm(res["grid"][str(lv)]["gamma"])) for lv in (0.2, 0.5, 1.0, 2.0)]
+    assert norms[0] > norms[1] > norms[2] > norms[3] > 0.0
+    for lv in (0.2, 0.5, 1.0, 2.0):
+        assert res["grid"][str(lv)]["grad_norm"] < 1.0e-8
+
+    # Overfit-only opposing folds (train signal opposes val on every fold) -> rejected to zero!
+    phi_flip = np.zeros((100, k_tot, 6), dtype=np.float64)
+    for i in range(100):
+        phi_flip[i, 0, :] = 1.0 if (i % 2) == 0 else 0.0
+        phi_flip[i, 1:, :] = 0.0 if (i % 2) == 0 else 1.0
+    s_n = np.zeros((100, k_tot), dtype=np.float64)
+    l_n = np.zeros((100, k_tot), dtype=np.float64)
+    res_flip = fit_dep_phys_frozen_scale(
+        s_n,
+        l_n,
+        phi_flip,
+        np.ones((100, k_tot - 1), dtype=np.uint8),
+        alpha_star=0.88,
+        beta_star=0.61,
+        k_folds=2,
+        lam_grid=(0.2, 0.5, 1.0, 2.0),
+    )
+    assert res_flip["accepted"] is False
+    assert res_flip["selected_lam"] is None
+    assert res_flip["gamma"] == [0.0] * 6
+    assert all(
+        res_flip["grid"][str(lv)]["oof"]["l_dep"] > res_flip["base_cv"]["l_dep"]
+        for lv in (0.2, 0.5, 1.0, 2.0)
+    )
+
+    # CRITICAL SAFEGUARD: wp == wt (col 1 identical to col 0) MUST NOT be masked out of pool C!
+    s_dup = np.full((30, 10), -10.0, dtype=np.float64)
+    s_dup[:, 0] = 3.0
+    s_dup[:, 1] = 3.0
+    l_dup = np.zeros((30, 10), dtype=np.float64)
+    phi_dup = np.zeros((30, 10, 6), dtype=np.float64)
+    phi_dup[:, 0, :] = 0.5
+    phi_dup[:, 1, :] = 0.5
+    res_dup = fit_dep_phys_frozen_scale(
+        s_dup,
+        l_dup,
+        phi_dup,
+        np.ones((30, 9), dtype=np.uint8),
+        alpha_star=1.0,
+        beta_star=0.0,
+        k_folds=5,
+        lam_grid=(0.2, 0.5, 1.0, 2.0),
+    )
+    assert math.isclose(res_dup["base_cv"]["mean_rank"], 1.5, abs_tol=1.0e-12)
+    assert res_dup["base_cv"]["l_dep"] >= -1.0e-6
+
+    # Tight ESS guardrail (min_ess_ratio=1.01) blocks acceptance even with strong signal.
+    res_blocked = fit_dep_phys_frozen_scale(
+        s_in,
+        l_in,
+        phi_in,
+        vp,
+        alpha_star=alpha_frozen,
+        beta_star=beta_frozen,
+        k_folds=5,
+        lam_grid=(0.2, 0.5, 1.0, 2.0),
+        min_ess_ratio=1.01,
+    )
+    assert res_blocked["accepted"] is False and res_blocked["gamma"] == [0.0] * 6
+
+
+def test_wave27a_condition_worlds_on_truth_mask_all_three_modes() -> None:
+    """Verify _condition_worlds_on_truth_mask across all 3 modes + support-hole w_true fallback."""
+    # G=3 roots, K=5 proposal worlds.
+    g_sz, k_sz = 3, 5
+    w_prop = np.zeros((g_sz, k_sz, 4, 37), dtype=np.uint8)
+    for g in range(g_sz):
+        for k in range(k_sz):
+            w_prop[g, k, 0, 0] = g * 10 + k + 1
+    w_true = np.full((g_sz, 4, 37), 99, dtype=np.uint8)
+    wv_prop = np.ones((g_sz, k_sz), dtype=np.uint8)
+    base_lw = np.array(
+        [
+            [0.1, 0.5, -0.2, 0.8, 0.3],
+            [0.4, 0.2, 0.9, -0.1, 0.0],
+            [0.2, 0.3, 0.4, 0.5, 0.6],
+        ],
+        dtype=np.float64,
+    )
+
+    # Shortlisted discard faces: root 0 -> {4, 32}, root 1 -> {10}, root 2 -> {5}.
+    cand_m = np.zeros((g_sz, 34), dtype=np.float32)
+    cand_m[0, 4] = 1.0
+    cand_m[0, 32] = 1.0
+    cand_m[1, 10] = 1.0
+    cand_m[2, 5] = 1.0
+
+    # True physics:
+    #   Root 0: opp0 Riichi (lr {32}, dora=4 Mangan+), opp1 non-Riichi tenpai (lr {4}, dora=1), opp2 noten.
+    #   Root 1: opp0 non-Riichi tenpai (lr {10}, dora=4 Mangan+), opp1 noten, opp2 noten.
+    #   Root 2: opp0 Riichi (lr {8}, NOT in shortlist {5}!), opp1 noten, opp2 noten.
+    pt = np.zeros((g_sz, 3, 4), dtype=np.uint32)
+    pt[0, 0] = _pack_phys_seat([32], [32], opp_riichi=True, dora_red=4)
+    pt[0, 1] = _pack_phys_seat([4], [4], opp_riichi=False, dora_red=1)
+    pt[1, 0] = _pack_phys_seat([10], [10], opp_riichi=False, dora_red=4)
+    pt[2, 0] = _pack_phys_seat([8], [8], opp_riichi=True, dora_red=2)
+
+    pp = np.zeros((g_sz, k_sz, 3, 4), dtype=np.uint32)
+    # Root 0 proposals:
+    #   k=0: matches tenpai_non_rii ONLY (opp1 tenpai, opp2 noten; opp0 lr wrong face 1)
+    pp[0, 0, 0] = _pack_phys_seat([1], [1], opp_riichi=True, dora_red=4)
+    pp[0, 0, 1] = _pack_phys_seat([9], [9], opp_riichi=False, dora_red=1)
+    #   k=1: matches tenpai_non_rii + lr_shortlist ONLY (opp0 lr {32} dora=0 cheap != Mangan+!)
+    pp[0, 1, 0] = _pack_phys_seat([32], [32], opp_riichi=True, dora_red=0)
+    pp[0, 1, 1] = _pack_phys_seat([4], [4], opp_riichi=False, dora_red=1)
+    #   k=2: matches ALL 3 modes (opp0 lr {32} dora=3 Mangan+, opp1 lr {4} dora=2 medium -> same tiers!)
+    pp[0, 2, 0] = _pack_phys_seat([32], [32], opp_riichi=True, dora_red=3)
+    pp[0, 2, 1] = _pack_phys_seat([4], [4], opp_riichi=False, dora_red=2)
+    #   k=3: fails tenpai_non_rii (opp2 is falsely tenpai!)
+    pp[0, 3, 0] = _pack_phys_seat([32], [32], opp_riichi=True, dora_red=4)
+    pp[0, 3, 1] = _pack_phys_seat([4], [4], opp_riichi=False, dora_red=1)
+    pp[0, 3, 2] = _pack_phys_seat([11], [11], opp_riichi=False, dora_red=1)
+    #   k=4: matches tenpai_non_rii (even though opp0 Riichi not tenpai — Riichi ignored in mode 1!)
+    pp[0, 4, 1] = _pack_phys_seat([20], [20], opp_riichi=False, dora_red=0)
+
+    # Root 1 proposals: k=0 matches tenpai_non_rii + lr_shortlist (dora=1 != 4), ZERO worlds match value!
+    pp[1, 0, 0] = _pack_phys_seat([10], [10], opp_riichi=False, dora_red=1)
+    # Root 2 proposals: safe on shortlist {5}; k=0,1 match all 3 modes (k=1 has lr on non-shortlist 9!).
+    pp[2, 0, 0] = _pack_phys_seat([8], [8], opp_riichi=True, dora_red=0)
+    pp[2, 1, 0] = _pack_phys_seat([9], [9], opp_riichi=True, dora_red=5)
+    pp[2, 2, 1] = _pack_phys_seat([5], [5], opp_riichi=False, dora_red=1)  # fails non-Riichi tenpai
+    pp[2, 3, 0] = _pack_phys_seat([5], [5], opp_riichi=True, dora_red=1)  # fails lr_shortlist!
+    pp[2, 4, 0] = _pack_phys_seat([5], [5], opp_riichi=True, dora_red=4)  # fails lr_shortlist!
+
+    # Mode 1: tenpai_non_rii
+    w1, wv1, lw1, st1 = _condition_worlds_on_truth_mask(
+        w_prop, wv_prop, pp, base_lw, w_true, pt, cand_m, "tenpai_non_rii"
+    )
+    assert wv1[0].tolist() == [1, 1, 1, 0, 1]
+    assert wv1[1].tolist() == [1, 0, 0, 0, 0]
+    assert wv1[2].tolist() == [1, 1, 0, 1, 1]
+    assert st1["matched_root_rate"] == 1.0 and st1["fallback_true_rate"] == 0.0
+    # Preserves exact base_lw on matched worlds and -inf on non-matched; zero w_true leakage!
+    np.testing.assert_array_equal(lw1[0, [0, 1, 2, 4]], base_lw[0, [0, 1, 2, 4]])
+    assert math.isinf(lw1[0, 3]) and lw1[0, 3] < 0.0
+    np.testing.assert_array_equal(w1, w_prop)
+
+    # Mode 2: lr_shortlist (strict subset of Mode 1)
+    w2, wv2, lw2, st2 = _condition_worlds_on_truth_mask(
+        w_prop, wv_prop, pp, base_lw, w_true, pt, cand_m, "lr_shortlist"
+    )
+    assert wv2[0].tolist() == [0, 1, 1, 0, 0]
+    assert wv2[1].tolist() == [1, 0, 0, 0, 0]
+    assert wv2[2].tolist() == [1, 1, 0, 0, 0]
+    assert bool(np.all(wv2 <= wv1))
+    assert st2["fallback_true_rate"] == 0.0
+    np.testing.assert_array_equal(lw2[0, [1, 2]], base_lw[0, [1, 2]])
+    np.testing.assert_array_equal(w2, w_prop)
+
+    # Mode 3: lr_shortlist_value (root 0 -> k=2 only; root 1 -> 0 match -> injects w_true at slot 0!;
+    #   root 2 -> safe shortlist, so k=0,1 remain identical to Mode 2!)
+    w3, wv3, lw3, st3 = _condition_worlds_on_truth_mask(
+        w_prop, wv_prop, pp, base_lw, w_true, pt, cand_m, "lr_shortlist_value"
+    )
+    assert wv3[0].tolist() == [0, 0, 1, 0, 0]
+    assert wv3[1].tolist() == [1, 0, 0, 0, 0]
+    np.testing.assert_array_equal(w3[1, 0], w_true[1])
+    assert lw3[1, 0] == 0.0 and bool(np.all(np.isneginf(lw3[1, 1:])))
+    assert wv3[2].tolist() == [1, 1, 0, 0, 0]
+    assert math.isclose(st3["fallback_true_rate"], 1.0 / 3.0, abs_tol=1.0e-12)
+    assert math.isclose(st3["matched_root_rate"], 2.0 / 3.0, abs_tol=1.0e-12)
+
+    with pytest.raises(ValueError, match="Unsupported semi-oracle mode"):
+        _condition_worlds_on_truth_mask(
+            w_prop, wv_prop, pp, base_lw, w_true, pt, cand_m, "bad_mode"
+        )
+
+
+def test_wave27a_stage0_settlement_decomposition_and_report2_reversal_counterexample() -> None:
+    """Verify Stage-0 MSE/bias decomposition, Report #2 §4 (4,000 vs 650 pts) 100% reversal, & CLI."""
+    # Synthetic Report #2 §4 counterexample:
+    # Threatened root with 2 live shortlisted discards:
+    #   Tile A (face 4): LOWER binary Ron prob (0.25 vs 0.325) but HUGE expected/true loss (4,000 pts, V_GRP loss 0.40)
+    #   Tile B (face 5): HIGHER binary Ron prob (0.325 vs 0.25) but TINY expected/true loss (650 pts, V_GRP loss 0.065)
+    g_cnt = 2
+    p_true = np.zeros((g_cnt, 34), dtype=np.float32)
+    s_pts_true = np.zeros((g_cnt, 34), dtype=np.float32)
+    du_true = np.zeros((g_cnt, 34), dtype=np.float32)
+    p_worlds = np.zeros((g_cnt, 34), dtype=np.float32)
+    s_pts_worlds = np.zeros((g_cnt, 34), dtype=np.float32)
+    du_worlds = np.zeros((g_cnt, 34), dtype=np.float32)
+    b2_d = np.zeros((g_cnt, 3, 34), dtype=np.float32)
+    desc = np.full((g_cnt, 32, 16), -1, dtype=np.int8)
+    cands: list[np.ndarray] = []
+
+    for g in range(g_cnt):
+        desc[g, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_DISCARD,
+            4,
+            0,
+        ]
+        desc[g, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_DISCARD,
+            5,
+            0,
+        ]
+        cands.append(np.array([0, 1], dtype=np.int32))
+        # Tile A (face 4): true deal-in = 4,000 pts (V_GRP -0.40), worlds p=0.25, E[S|Ron]=16,000 -> D=4,000
+        p_true[g, 4], s_pts_true[g, 4], du_true[g, 4] = 1.0, 4000.0, -0.40
+        p_worlds[g, 4], s_pts_worlds[g, 4], du_worlds[g, 4] = 0.25, 16000.0, -0.40
+        b2_d[g, 0, 4] = 0.25
+        # Tile B (face 5): true deal-in = 650 pts (V_GRP -0.065), worlds p=0.325, E[S|Ron]=2,000 -> D=650
+        p_true[g, 5], s_pts_true[g, 5], du_true[g, 5] = 1.0, 650.0, -0.065
+        p_worlds[g, 5], s_pts_worlds[g, 5], du_worlds[g, 5] = 0.325, 2000.0, -0.065
+        b2_d[g, 0, 5] = 0.325
+
+    res = compute_stage0_settlement_and_reversal_metrics(
+        p_true_34=p_true,
+        s_pts_true_34=s_pts_true,
+        du_true_34=du_true,
+        p_worlds_34=p_worlds,
+        s_pts_worlds_34=s_pts_worlds,
+        du_worlds_34=du_worlds,
+        desc_bk=desc,
+        cand_slots=cands,
+        is_threat=np.ones(g_cnt, dtype=bool),
+        b2_danger_probs=b2_d,
+    )
+    rv = res["reversals"]
+    assert rv["n_threat_roots_ge2"] == 2
+    # Binary p_worlds and b2_danger BOTH pick tile A (0.25 < 0.325) -> 100% reversal detected!
+    assert math.isclose(rv["true_vgrp_vs_p_worlds"]["reversal_rate"], 1.0, abs_tol=1.0e-12)
+    assert math.isclose(rv["true_vgrp_vs_b2_danger"]["reversal_rate"], 1.0, abs_tol=1.0e-12)
+    assert math.isclose(rv["true_pts_vs_p_worlds"]["reversal_rate"], 1.0, abs_tol=1.0e-12)
+    assert math.isclose(rv["worlds_pts_vs_p_worlds"]["reversal_rate"], 1.0, abs_tol=1.0e-12)
+    assert math.isclose(rv["worlds_vgrp_vs_p_worlds"]["reversal_rate"], 1.0, abs_tol=1.0e-12)
+    assert math.isclose(rv["true_pts_vs_p_worlds"]["mean_regret"], 3350.0, abs_tol=1.0e-6)
+    assert math.isclose(rv["true_vgrp_vs_p_worlds"]["mean_regret"], 0.335, abs_tol=1.0e-6)
+    # Settlement-weighted worlds_vgrp & worlds_pts pick tile B (650 < 4000) -> 0% reversal, 0 regret!
+    assert math.isclose(rv["true_vgrp_vs_worlds_vgrp"]["reversal_rate"], 0.0, abs_tol=1.0e-12)
+    assert math.isclose(rv["true_pts_vs_worlds_pts"]["reversal_rate"], 0.0, abs_tol=1.0e-12)
+    assert math.isclose(rv["true_pts_vs_worlds_pts"]["mean_regret"], 0.0, abs_tol=1.0e-12)
+
+    # Exact 3-way MSE decomposition and 2-way mean-bias identities on heterogeneous synthetic data.
+    rng = np.random.default_rng(2704)
+    n_g = 20
+    p_t2 = rng.binomial(1, 0.25, size=(n_g, 34)).astype(np.float64)
+    s_t2 = np.where(p_t2 > 0.5, rng.choice([1300.0, 3900.0, 8000.0, 12000.0], size=(n_g, 34)), 0.0)
+    du_t2 = -p_t2 * (s_t2 / 10000.0)
+    p_w2 = rng.uniform(0.0, 0.5, size=(n_g, 34))
+    s_w2 = rng.uniform(1500.0, 9000.0, size=(n_g, 34))
+    du_w2 = -p_w2 * (s_w2 / 10000.0)
+    desc2 = np.full((n_g, 32, 16), -1, dtype=np.int8)
+    desc2[:, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [KIND_DISCARD, 4, 1]
+    desc2[:, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+        KIND_DISCARD,
+        10,
+        0,
+    ]
+    cands2 = [np.array([0, 1], dtype=np.int32) for _ in range(n_g)]
+    du_t_r5 = np.full((n_g, 3), -0.5, dtype=np.float64) * p_t2[:, [4, 13, 22]]
+    du_w_r5 = np.full((n_g, 3), -0.4, dtype=np.float64) * p_w2[:, [4, 13, 22]]
+    res2 = compute_stage0_settlement_and_reversal_metrics(
+        p_true_34=p_t2,
+        s_pts_true_34=s_t2,
+        du_true_34=du_t2,
+        p_worlds_34=p_w2,
+        s_pts_worlds_34=s_w2,
+        du_worlds_34=du_w2,
+        desc_bk=desc2,
+        cand_slots=cands2,
+        is_threat=np.ones(n_g, dtype=bool),
+        du_true_red5_3=du_t_r5,
+        du_worlds_red5_3=du_w_r5,
+    )
+    for k_m in ("pts", "vgrp"):
+        m = res2[k_m]
+        assert math.isclose(
+            m["mse_binary_ron"] + m["mse_severity"] + m["mse_wait_value_cross"],
+            m["mse_total"],
+            rel_tol=1.0e-10,
+            abs_tol=1.0e-12,
+        )
+        assert math.isclose(
+            m["bias_from_ron_prob"] + m["bias_from_cond_sev"],
+            m["mean_true"] - m["mean_pred"],
+            rel_tol=1.0e-10,
+            abs_tol=1.0e-12,
+        )
+        assert math.isclose(
+            m["cond_sev_bias"],
+            m["cond_sev_true"] - m["cond_sev_worlds"],
+            rel_tol=1.0e-10,
+            abs_tol=1.0e-12,
+        )
+
+    # Verify diagnose-gap CLI argparse and forbidden seed guard (81000 / 91000).
+    ap = build_arg_parser()
+    a_gap = ap.parse_args(
+        [
+            "diagnose-gap",
+            "--bank",
+            "b.npz",
+            "--cand-ckpt",
+            "c.st",
+            "--config",
+            '{"k_worlds": 64, "dep_phys_gamma": [0.1, -0.1, 0.2, 0.0, 0.3, 0.1]}',
+            "--run-telescopic",
+        ]
+    )
+    assert a_gap.cmd == "diagnose-gap"
+    assert a_gap.run_telescopic is True
+    assert a_gap.seed == 95002
+    assert _load_config_override(a_gap.config)["k_worlds"] == 64
+    for bad_seed in (81000, 91000):
+        with pytest.raises(ValueError, match="forbidden"):
+            main(
+                [
+                    "diagnose-gap",
+                    "--bank",
+                    "b.npz",
+                    "--cand-ckpt",
+                    "c.st",
+                    "--seed",
+                    str(bad_seed),
+                ]
+            )
+
+
+def test_wave27a_diagnose_gap_stage0_and_telescopic_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """End-to-end mocked Stage-0 + Stage-1 telescopic smoke for run_diagnose_gap."""
+    import types
+
+    import hydra3_v8.blind_fork_eval as bfe
+
+    n_roots = 4
+    bank_p = tmp_path / "gap_bank.npz"
+    desc = np.full((n_roots, 32, 16), -1, dtype=np.int8)
+    desc[:, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [KIND_DISCARD, 4, 0]
+    desc[:, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [KIND_DISCARD, 5, 0]
+    pt = np.zeros((n_roots, 3, 4), dtype=np.uint32)
+    pt[:, 0] = _pack_phys_seat([4], [4], opp_riichi=False, dora_red=4)
+    w_true = np.full((n_roots, 4, 37), 7, dtype=np.uint8)
+    np.savez(
+        bank_p,
+        state_bytes=np.zeros((n_roots, 8), dtype=np.uint8),
+        tok_pub=np.zeros((n_roots, 39, 128), dtype=np.uint16),
+        events_u32=np.zeros((n_roots, 72), dtype=np.uint32),
+        event_lens=np.zeros((n_roots,), dtype=np.int32),
+        desc_bk=desc,
+        legal_counts=np.full((n_roots,), 2, dtype=np.int32),
+        cand_actions=np.tile(np.array([10, 20] + [0] * 30, dtype=np.int32), (n_roots, 1)),
+        w_true=w_true,
+        w_true_valid=np.ones((n_roots,), dtype=np.uint8),
+        phys_true=pt,
+        match_cluster_id=np.array([1, 1, 2, 2], dtype=np.int64),
+        margin=np.array([0.3, 0.4, 0.5, 0.6], dtype=np.float32),
+        is_threat=np.ones((n_roots,), dtype=np.uint8),
+        opp_riichi=np.zeros((n_roots, 3), dtype=np.uint8),
+        stratum_id=np.zeros((n_roots,), dtype=np.uint8),
+        stratum_seen_cnt=np.array([40, 10, 50], dtype=np.int64),
+        stratum_kept_cnt=np.array([4, 0, 0], dtype=np.int64),
+        meta_json=np.asarray('{"margin_thr": 2.0}'),
+    )
+    champ = str(tmp_path / "champ.st")
+
+    class _MockMext:
+        def extract_true_worlds_batch(self, sb_list: list[bytes]) -> dict[str, Any]:
+            g = len(sb_list)
+            return {
+                "worlds_4x37": np.full((g, 1, 4, 37), 7, dtype=np.uint8),
+                "world_valid": np.ones((g, 1), dtype=np.uint8),
+            }
+
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            w = np.zeros((g, K, 4, 37), dtype=np.uint8)
+            w[:, 0] = 7
+            return {
+                "worlds_4x37": w,
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+        def compute_world_physics_batch(
+            self, _sp: Any, sb_list: list[bytes], worlds: np.ndarray, *_a: Any
+        ) -> np.ndarray:
+            g, k = len(sb_list), int(worlds.shape[1])
+            out = np.zeros((g, k, 3, 4), dtype=np.uint32)
+            for r in range(g):
+                for j in range(k):
+                    if int(worlds[r, j, 0, 0]) == 7:
+                        out[r, j, 0] = _pack_phys_seat([4], [4], opp_riichi=False, dora_red=4)
+            return out
+
+        def inject_worlds_priv_extra_and_dealin_batch(
+            self,
+            _sp: Any,
+            sb_list: list[bytes],
+            worlds: np.ndarray,
+            *_a: Any,
+            compute_dealin: bool = True,
+            compute_ron_util: bool = True,
+            encode_priv_extra: bool = True,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            assert compute_dealin is True
+            assert compute_ron_util is True
+            assert encode_priv_extra is False
+            g = len(sb_list)
+            is_true_call = int(worlds.shape[1]) == 1
+            di = np.zeros((g, 34), dtype=np.float32)
+            pts = np.zeros((g, 34), dtype=np.float32)
+            du = np.zeros((g, 34), dtype=np.float32)
+            dur5 = np.zeros((g, 3), dtype=np.float32)
+            if is_true_call:
+                di[:, 4], pts[:, 4], du[:, 4] = 1.0, 4000.0, -0.40
+                di[:, 5], pts[:, 5], du[:, 5] = 1.0, 650.0, -0.065
+            else:
+                di[:, 4], pts[:, 4], du[:, 4] = 0.25, 16000.0, -0.40
+                di[:, 5], pts[:, 5], du[:, 5] = 0.325, 2000.0, -0.065
+            return {
+                "deal_in_prob": di,
+                "expected_ron_pts": pts,
+                "ron_util_delta": du,
+                "ron_util_delta_red5": dur5,
+            }
+
+    class _FakeMod:
+        def __init__(self) -> None:
+            self.portfolio_cfgs = ("c0",)
+            self.portfolio_infs = (None,)
+            self.jits_by_cfg: dict[str, dict[Any, Any]] = {"c0": {}}
+            self.pub_splits: dict[int, tuple[int, int]] = {}
+            self.rollout_buckets = (16,)
+            self.wave_cap = 16
+            self.sharding = None
+            self.infonce_jit = None
+            self.infonce_params = None
+            self.infonce_use_physics = False
+            self.is_cpu = True
+            self.hero_meta: dict[str, str] = {}
+            self.infonce_meta = None
+            self.hero_fwd_p: dict[str, Any] = {}
+            self.b2_is_nwm = False
+            self.root_jit = None
+            self.sb_actor_jit = None
+
+    class _FakeSP:
+        def load_vgrp(self, _p: str) -> None:
+            return None
+
+    class _FakeEng:
+        def __init__(self, cfg: Any, mext: Any) -> None:
+            self.cfg = cfg
+            self.mext = mext
+
+        def _sample_hard_worlds(
+            self, sb_c: list[bytes], *_a: Any, **_kw: Any
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            if self.cfg.oracle_belief:
+                tw = self.mext.extract_true_worlds_batch(sb_c)
+                w = np.broadcast_to(tw["worlds_4x37"], (len(sb_c), self.cfg.k_worlds, 4, 37)).copy()
+                wv = np.ones((len(sb_c), self.cfg.k_worlds), dtype=np.uint8)
+                return w, wv, wv.astype(np.float64)
+            sw = self.mext.sample_conserved_worlds_b1_b2_batch(None, sb_c, K=self.cfg.k_worlds)
+            wv = sw["world_valid"]
+            return sw["worlds_4x37"], wv, wv.astype(np.float64)
+
+        def _run_stage_rollouts(
+            self,
+            _sb: Any,
+            worlds_st: np.ndarray,
+            _wv: Any,
+            rcp: list[np.ndarray],
+            rca: list[np.ndarray],
+            ws: int,
+            we: int,
+            _seed: int,
+            q_acc: list[np.ndarray],
+        ) -> None:
+            for g, (cp, ca) in enumerate(zip(rcp, rca)):
+                for p_i, a_id in zip(cp.tolist(), ca.tolist()):
+                    # World value 7 punishes action 10 (-0.40) vs action 20 (-0.05); world 0 favors 10.
+                    is_w7 = worlds_st[g, :, 0, 0] == 7
+                    if int(a_id) == 10:
+                        q_acc[g][p_i, ws:we] = np.where(is_w7, -0.40, 0.20)
+                    else:
+                        q_acc[g][p_i, ws:we] = np.where(is_w7, -0.05, 0.00)
+
+        def close(self) -> None:
+            return None
+
+    fake_pkg = types.ModuleType("hydra3_tpu")
+    fake_cfg = types.ModuleType("hydra3_tpu.config")
+    fake_cfg.payoff_vector = lambda _m="arena": np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32)  # type: ignore[attr-defined]
+    fake_ext_pkg = types.ModuleType("hydra3_tpu.ext")
+    fake_ext_mod = types.ModuleType("hydra3_tpu.ext.eval_ext_tpu")
+    fake_ext_mod.atomic_write_json = lambda _p, _d: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hydra3_tpu", fake_pkg)
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.config", fake_cfg)
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.ext", fake_ext_pkg)
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.ext.eval_ext_tpu", fake_ext_mod)
+
+    mext_mock = _MockMext()
+    monkeypatch.setattr(bfe, "_tpu_ext", lambda: mext_mock)
+    monkeypatch.setattr(bfe.rt, "resolve_vgrp_ckpt_path", lambda _p: Path("vgrp.bin"))
+    monkeypatch.setattr(bfe.rt, "load_tpu_search_models", lambda **_kw: _FakeMod())
+    monkeypatch.setattr(bfe.rt, "create_belief_search_pool", lambda *_a, **_kw: _FakeSP())
+    monkeypatch.setattr(
+        bfe,
+        "_run_root_actor_batched",
+        lambda *_a, **_kw: {
+            "action_logits": np.tile(
+                np.array([0.6, 0.5] + [-9.0] * 30, dtype=np.float32), (n_roots, 1)
+            ),
+            "b1_probs": np.full((n_roots, 4, 37), 0.25, dtype=np.float32),
+            "b2_wait_probs": np.full((n_roots, 3, 34), 0.1, dtype=np.float32),
+            "b2_danger_probs": np.full((n_roots, 3, 34), 0.2, dtype=np.float32),
+        },
+    )
+    monkeypatch.setattr(bfe, "_make_engine", lambda cfg, mext, *_a, **_kw: _FakeEng(cfg, mext))
+
+    ap = build_arg_parser()
+    a_gap = ap.parse_args(
+        [
+            "diagnose-gap",
+            "--bank",
+            str(bank_p),
+            "--cand-ckpt",
+            champ,
+            "--config",
+            '{"k_worlds": 4}',
+            "--k-eval",
+            "2",
+            "--run-telescopic",
+        ]
+    )
+    out = run_diagnose_gap(a_gap)
+    assert out["stage0_all"]["reversals"]["true_vgrp_vs_p_worlds"]["reversal_rate"] == 1.0
+    s1 = out["stage1_telescopic"]
+    assert s1 is not None
+    assert set(s1["rungs"].keys()) == {
+        "M0_base",
+        "M1_tenpai_non_rii",
+        "M2_lr_shortlist",
+        "M3_lr_shortlist_value",
+        "M4_oracle",
+    }
+    # M0 picks action 10 (mostly world 0); M1 conditions on non-Riichi tenpai -> world 7 -> switches to 20 (+0.35 * 120 = +42.0)!
+    dc = s1["ladder"]["Delta_c_tenpai_non_rii"]["bank_mixture"]["all"]
+    dt = s1["ladder"]["Delta_total_base_to_oracle"]["bank_mixture"]["all"]
+    assert math.isclose(dc["paired_decision_utility_delta"], 42.0, abs_tol=1.0e-9)
+    assert math.isclose(dt["paired_decision_utility_delta"], 42.0, abs_tol=1.0e-9)
+    assert math.isclose(s1["telescopic_sum_bank_mixture_all"], 42.0, abs_tol=1.0e-9)
+    assert math.isclose(s1["telescopic_err_bank_mixture_all"], 0.0, abs_tol=1.0e-12)
+
+
+def test_wave30a_immutable_root_crn_telescoping() -> None:
+    """Wave-30A Fix 1: immutable `bank_root_id` copy_idx seeding & exact cross-battle telescoping."""
+    import types
+
+    from hydra3_v8.search_v8_tpu import V8SearchConfig
+
+    def _splitmix64(x: int) -> int:
+        z = ((x & 0xFFFFFFFFFFFFFFFF) + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+        z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+        return (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+    class _SeedRecordingSP:
+        """Fake `BeliefSearchPool` replicating exact C++ `copy_idx -> (wseed, cseed)` math."""
+
+        num_slots = 1
+
+        def __init__(self) -> None:
+            self.load_calls = 0
+            self.seen_seeds: dict[tuple[int, int], set[tuple[int, int, int]]] = {}
+            self._slot_views: dict[int, dict[str, np.ndarray]] = {}
+
+        def load_stage2_wave_ragged(
+            self,
+            slot: int,
+            state_bytes_list: list[bytes],
+            worlds: np.ndarray,
+            pair_root_idx: np.ndarray,
+            pair_cand_actions: np.ndarray,
+            *,
+            world_valid: np.ndarray | None = None,
+            pair_max_ply: np.ndarray | None = None,
+            src_kw: np.ndarray | None = None,
+            copy_idx: np.ndarray | None = None,
+            wave_seed: int = 1,
+            payoff: np.ndarray | None = None,
+            active_bucket: int = 0,
+            auto_step_forced: bool = False,
+        ) -> int:
+            del world_valid, pair_max_ply, payoff, active_bucket, auto_step_forced
+            self.load_calls += 1
+            g_w, k_w = int(worlds.shape[0]), int(worlds.shape[1])
+            n_pairs = len(pair_root_idx)
+            total = n_pairs * k_w
+            assert src_kw is not None and copy_idx is not None
+            assert src_kw.shape == (g_w, k_w) and copy_idx.shape == (g_w, k_w)
+            leaf_util = np.zeros((total,), dtype=np.float32)
+            for p_i in range(n_pairs):
+                g_loc = int(pair_root_idx[p_i])
+                assert 0 <= g_loc < g_w
+                row_tag = int.from_bytes(state_bytes_list[g_loc][:4], "little")
+                act_id = int(pair_cand_actions[p_i])
+                for k_loc in range(k_w):
+                    skw = int(src_kw[g_loc, k_loc])
+                    cix = int(copy_idx[g_loc, k_loc])
+                    salt = ((skw & 0xFFFFFFFF) << 16) ^ (cix & 0xFFFFFFFF)
+                    wseed = _splitmix64(wave_seed ^ _splitmix64(salt ^ 0x574F524C44))
+                    cseed = _splitmix64(wave_seed ^ _splitmix64(salt ^ 0xC0271E5EED))
+                    self.seen_seeds.setdefault((row_tag, skw), set()).add((cix, wseed, cseed))
+                    # Make payoff strictly depend on (cseed, wseed, action) so ANY seed drift breaks telescoping!
+                    h = _splitmix64(cseed ^ wseed ^ ((act_id + 1) * 0x9E3779B97F4A7C15))
+                    u_val = ((h & 0xFFFFFF) / float(1 << 24)) - 0.5
+                    leaf_util[p_i * k_w + k_loc] = np.float32(u_val)
+            self._slot_views[slot] = {
+                "latched": np.ones((total,), dtype=np.uint8),
+                "active": np.zeros((total,), dtype=np.uint8),
+                "leaf_util": leaf_util,
+            }
+            return 0
+
+        def get_slot_views(self, slot: int) -> dict[str, np.ndarray]:
+            return self._slot_views[slot]
+
+    n_roots, k_eval, eval_seed = 12, 8, 99123
+    sb_all = [r.to_bytes(4, "little") + b"\x00\x00\x00\x00" for r in range(n_roots)]
+    bank: dict[str, np.ndarray] = {
+        "state_bytes": np.frombuffer(b"".join(sb_all), dtype=np.uint8).reshape(n_roots, 8),
+        "w_true": np.zeros((n_roots, 4, 37), dtype=np.uint8),
+        "w_true_valid": np.array([1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1], dtype=np.uint8),
+    }
+    # 3 policies whose pairwise disagreement subsets differ substantially:
+    #   dis(A, B) = {0, 2, 4, 6, 8}
+    #   dis(B, C) = {1, 2, 5, 6, 9, 10}
+    #   dis(A, C) = {0, 1, 4, 5, 6, 8, 9, 10}  (root 2 agrees A==C; root 6 has 3 distinct actions!)
+    act_a = np.array([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120], dtype=np.int32)
+    act_b = np.array([11, 20, 31, 41, 51, 60, 71, 80, 91, 100, 110, 120], dtype=np.int32)
+    act_c = np.array([11, 22, 30, 42, 51, 62, 72, 80, 91, 102, 112, 120], dtype=np.int32)
+
+    mod_eval = types.SimpleNamespace(
+        portfolio_cfgs=("c0",),
+        portfolio_infs=(None,),
+        jits_by_cfg={"c0": {16: None, 32: None}},
+        pub_splits={16: (1, 2), 32: (1, 2)},
+        rollout_buckets=(16, 32),
+        wave_cap=32,
+        sharding=None,
+        infonce_jit=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        is_cpu=True,
+        hero_meta={},
+        infonce_meta=None,
+        root_jit=None,
+        sb_actor_jit=None,
+        b2_is_nwm=False,
+    )
+    base_cfg = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", k_worlds=k_eval)
+    u4 = np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32)
+
+    # 1) Uncached pairwise compares across 3 different disagreement subsets: exact telescoping + identical seeds!
+    sp_uncached = _SeedRecordingSP()
+    d_ab, _ = grade_paired_disagreements_symmetric(
+        act_a,
+        act_b,
+        bank["w_true_valid"],
+        lambda di, rca: _run_hreal_eval_pairs(
+            base_cfg, None, sp_uncached, mod_eval, u4, bank, sb_all, k_eval, eval_seed, di, rca
+        ),
+    )
+    d_bc, _ = grade_paired_disagreements_symmetric(
+        act_b,
+        act_c,
+        bank["w_true_valid"],
+        lambda di, rca: _run_hreal_eval_pairs(
+            base_cfg, None, sp_uncached, mod_eval, u4, bank, sb_all, k_eval, eval_seed, di, rca
+        ),
+    )
+    d_ac, _ = grade_paired_disagreements_symmetric(
+        act_a,
+        act_c,
+        bank["w_true_valid"],
+        lambda di, rca: _run_hreal_eval_pairs(
+            base_cfg, None, sp_uncached, mod_eval, u4, bank, sb_all, k_eval, eval_seed, di, rca
+        ),
+    )
+    np.testing.assert_allclose(d_ab + d_bc, d_ac, atol=1.0e-12)
+    assert abs((float(np.mean(d_ab)) + float(np.mean(d_bc))) - float(np.mean(d_ac))) < 1.0e-12
+    assert d_ab[3] == 0.0 and d_bc[3] == 0.0 and d_ac[3] == 0.0  # invalid w_true skipped
+    # Verify multi-wave packing occurred AND every (bank_row, k) received ONE unique immutable seed!
+    assert sp_uncached.load_calls >= 6
+    assert sp_uncached.seen_seeds
+    for (row_tag, _skw), seed_set in sp_uncached.seen_seeds.items():
+        assert len(seed_set) == 1, f"Seed drift detected for root {row_tag}: {seed_set}"
+        (cix, _, _) = next(iter(seed_set))
+        assert cix == row_tag
+
+    # 2) Cached pairwise compares: exact equality with uncached AND zero extra rollouts on (A vs C)!
+    sp_cached = _SeedRecordingSP()
+    ret_cache: dict[tuple[int, int], np.ndarray] = {}
+    dc_ab, _ = grade_paired_disagreements_symmetric(
+        act_a,
+        act_b,
+        bank["w_true_valid"],
+        lambda di, rca: _run_hreal_eval_pairs(
+            base_cfg,
+            None,
+            sp_cached,
+            mod_eval,
+            u4,
+            bank,
+            sb_all,
+            k_eval,
+            eval_seed,
+            di,
+            rca,
+            return_cache=ret_cache,
+        ),
+    )
+    dc_bc, _ = grade_paired_disagreements_symmetric(
+        act_b,
+        act_c,
+        bank["w_true_valid"],
+        lambda di, rca: _run_hreal_eval_pairs(
+            base_cfg,
+            None,
+            sp_cached,
+            mod_eval,
+            u4,
+            bank,
+            sb_all,
+            k_eval,
+            eval_seed,
+            di,
+            rca,
+            return_cache=ret_cache,
+        ),
+    )
+    calls_before_ac = sp_cached.load_calls
+    dc_ac, _ = grade_paired_disagreements_symmetric(
+        act_a,
+        act_c,
+        bank["w_true_valid"],
+        lambda di, rca: _run_hreal_eval_pairs(
+            base_cfg,
+            None,
+            sp_cached,
+            mod_eval,
+            u4,
+            bank,
+            sb_all,
+            k_eval,
+            eval_seed,
+            di,
+            rca,
+            return_cache=ret_cache,
+        ),
+    )
+    assert sp_cached.load_calls == calls_before_ac  # 100% cache hits on A vs C!
+    np.testing.assert_allclose(dc_ab, d_ab, atol=1.0e-12)
+    np.testing.assert_allclose(dc_bc, d_bc, atol=1.0e-12)
+    np.testing.assert_allclose(dc_ac, d_ac, atol=1.0e-12)
+    np.testing.assert_allclose(dc_ab + dc_bc, dc_ac, atol=1.0e-12)
+
+    # 3) Explicit non-contiguous `root_id` column is passed directly as `copy_idx` without OOB!
+    explicit_ids = np.array(
+        [1000, 1007, 2042, 3001, 4099, 5123, 6666, 7000, 8192, 9001, 10005, 12345],
+        dtype=np.int32,
+    )
+    bank_exp = {**bank, "root_id": explicit_ids}
+    sp_exp = _SeedRecordingSP()
+    de_ab, _ = grade_paired_disagreements_symmetric(
+        act_a,
+        act_b,
+        bank_exp["w_true_valid"],
+        lambda di, rca: _run_hreal_eval_pairs(
+            base_cfg, None, sp_exp, mod_eval, u4, bank_exp, sb_all, k_eval, eval_seed, di, rca
+        ),
+    )
+    de_bc, _ = grade_paired_disagreements_symmetric(
+        act_b,
+        act_c,
+        bank_exp["w_true_valid"],
+        lambda di, rca: _run_hreal_eval_pairs(
+            base_cfg, None, sp_exp, mod_eval, u4, bank_exp, sb_all, k_eval, eval_seed, di, rca
+        ),
+    )
+    de_ac, _ = grade_paired_disagreements_symmetric(
+        act_a,
+        act_c,
+        bank_exp["w_true_valid"],
+        lambda di, rca: _run_hreal_eval_pairs(
+            base_cfg, None, sp_exp, mod_eval, u4, bank_exp, sb_all, k_eval, eval_seed, di, rca
+        ),
+    )
+    np.testing.assert_allclose(de_ab + de_bc, de_ac, atol=1.0e-12)
+    for (row_tag, _skw), seed_set in sp_exp.seen_seeds.items():
+        assert len(seed_set) == 1
+        assert next(iter(seed_set))[0] == int(explicit_ids[row_tag])
+    # Verify 64-bit external root_id folds deterministically into int32.
+    big_ids = resolve_bank_root_ids(
+        {"w_true": bank["w_true"][:2], "root_id": np.array([1 << 40, (1 << 40) + 7], np.int64)}
+    )
+    assert big_ids.dtype == np.int32 and big_ids[0] != big_ids[1]
+
+
+def test_wave30a_grouped_kfold_zero_quad_leakage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Wave-30A Fix 2: zero `quad_id` train/val leakage + runtime ESS-tempered OOF in calibrate-sb."""
+    # 1) `_make_grouped_kfold_indices` with uneven quad sizes puts ZERO quad_id in both train & val.
+    quad_sizes = [12, 9, 8, 7, 6, 6, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1]
+    quad_ids = np.concatenate(
+        [np.full(sz, 1000 + q_i, dtype=np.int64) for q_i, sz in enumerate(quad_sizes)]
+    )
+    rng = np.random.default_rng(3002)
+    rng.shuffle(quad_ids)
+    n_rows = int(quad_ids.size)
+    splits = _make_grouped_kfold_indices(n_rows, n_folds=5, group_ids=quad_ids)
+    assert len(splits) == 5
+    seen_val: list[int] = []
+    val_sizes: list[int] = []
+    for tr, va in splits:
+        assert tr.size > 0 and va.size > 0
+        assert tr.size + va.size == n_rows
+        assert set(tr.tolist()).isdisjoint(set(va.tolist()))
+        assert set(quad_ids[tr].tolist()).isdisjoint(set(quad_ids[va].tolist()))
+        seen_val.extend(va.tolist())
+        val_sizes.append(int(va.size))
+    assert sorted(seen_val) == list(range(n_rows))
+    assert max(val_sizes) - min(val_sizes) <= max(quad_sizes)
+    # Deterministic across repeated invocations.
+    splits_2 = _make_grouped_kfold_indices(n_rows, n_folds=5, group_ids=quad_ids)
+    for (tr1, va1), (tr2, va2) in zip(splits, splits_2):
+        np.testing.assert_array_equal(tr1, tr2)
+        np.testing.assert_array_equal(va1, va2)
+    # Edge cases: fewer unique groups than n_folds, single group, and group_ids=None fallback.
+    few_g = np.array([10, 10, 20, 20, 20, 30], dtype=np.int64)
+    few_sp = _make_grouped_kfold_indices(6, n_folds=5, group_ids=few_g)
+    assert len(few_sp) == 3
+    for tr, va in few_sp:
+        assert set(few_g[tr].tolist()).isdisjoint(set(few_g[va].tolist()))
+    one_sp = _make_grouped_kfold_indices(4, n_folds=5, group_ids=np.zeros(4, dtype=np.int64))
+    assert len(one_sp) == 1 and one_sp[0][0].size == 4 and one_sp[0][1].size == 4
+    none_sp = _make_grouped_kfold_indices(10, n_folds=5, group_ids=None)
+    assert [va.tolist() for _, va in none_sp] == [[0, 5], [1, 6], [2, 7], [3, 8], [4, 9]]
+
+    # 2) `_resolve_cv_group_ids` fallback hierarchy (`quad_id` -> `match_id` -> `row_index`).
+    idx_all = np.arange(4, dtype=np.int64)
+    g_q, by_q = _resolve_cv_group_ids(
+        {"quad_id": np.array([7, 7, 8, 8]), "match_id": np.array([1, 2, 3, 4])}, idx_all
+    )
+    assert by_q == "quad_id" and g_q is not None and g_q.tolist() == [7, 7, 8, 8]
+    g_m, by_m = _resolve_cv_group_ids({"match_id": np.array([11, 11, 12, 12])}, idx_all)
+    assert by_m == "match_id" and g_m is not None and g_m.tolist() == [11, 11, 12, 12]
+    g_r, by_r = _resolve_cv_group_ids({"margin": np.zeros(4)}, idx_all)
+    assert by_r == "row_index" and g_r is None
+
+    # 3) All 3 fitters + `evaluate_runtime_ess_tempered_oof` run cleanly with `group_ids`.
+    k_tot = 65
+    s_raw = rng.normal(0.0, 1.0, size=(n_rows, k_tot))
+    l_raw = rng.normal(0.0, 1.8, size=(n_rows, k_tot))
+    phi6 = rng.uniform(0.0, 1.0, size=(n_rows, k_tot, 6))
+    z_true = 1.1 * s_raw + 0.7 * l_raw + 0.35 * phi6[:, :, 0] - 0.30 * phi6[:, :, 1]
+    z_true -= np.max(z_true, axis=1, keepdims=True)
+    probs = np.exp(z_true)
+    probs /= np.sum(probs, axis=1, keepdims=True)
+    pos = np.clip(np.sum(rng.random((n_rows, 1)) > np.cumsum(probs, axis=1), axis=1), 0, k_tot - 1)
+    r_idx = np.arange(n_rows)
+    s_in, l_in, phi_in = s_raw.copy(), l_raw.copy(), phi6.copy()
+    s_in[r_idx, 0], s_in[r_idx, pos] = s_raw[r_idx, pos], s_raw[r_idx, 0]
+    l_in[r_idx, 0], l_in[r_idx, pos] = l_raw[r_idx, pos], l_raw[r_idx, 0]
+    phi_in[r_idx, 0], phi_in[r_idx, pos] = phi6[r_idx, pos], phi6[r_idx, 0]
+    vp = np.ones((n_rows, k_tot - 1), dtype=np.uint8)
+
+    cal_g = fit_infonce_safebayes_calibration(s_in, l_in, group_ids=quad_ids)
+    assert cal_g["n_roots"] == n_rows
+    assert cal_g["oof_cv"]["grouped"] is True
+    assert cal_g["oof_cv"]["k_folds"] == 5
+    assert cal_g["oof_cv"]["n_groups"] == len(quad_sizes)
+    assert math.isfinite(cal_g["oof_cv"]["nll"])
+
+    dep_g = fit_deployment_pool_residual(
+        s_in, l_in, phi_in[:, :, :4], vp, k_folds=5, ridge_l2=0.1, group_ids=quad_ids
+    )
+    assert dep_g["grouped_cv"] is True and dep_g["n_groups"] == len(quad_sizes)
+    assert dep_g["k_folds"] == 5
+
+    dep6_g = fit_dep_phys_frozen_scale(
+        s_in,
+        l_in,
+        phi_in,
+        vp,
+        alpha_star=cal_g["alpha_star"],
+        beta_star=cal_g["beta_star"],
+        k_folds=5,
+        lam_grid=(0.2, 0.5, 1.0, 2.0),
+        group_ids=quad_ids,
+    )
+    assert dep6_g["grouped_cv"] is True and dep6_g["n_groups"] == len(quad_sizes)
+    assert dep6_g["k_folds"] == 5
+
+    # Runtime ESS-tempered OOF scoring at (ess_floor=0.05, target_k_worlds=64) vs untempered (ess_floor=0.0).
+    # Create sharp SafeBayes spikes on half the rows so ESS tempering actively reduces eta_eff!
+    l_sharp = l_in.copy()
+    l_sharp[: n_rows // 2, 1:] *= 4.0
+    l_sharp[: n_rows // 2, 0] *= 4.0
+    rt_oof = evaluate_runtime_ess_tempered_oof(
+        s_in,
+        l_sharp,
+        vp,
+        group_ids=quad_ids,
+        k_folds=5,
+        ess_floor=0.05,
+        target_k_worlds=64,
+    )
+    rt_untemp = evaluate_runtime_ess_tempered_oof(
+        s_in,
+        l_sharp,
+        vp,
+        group_ids=quad_ids,
+        k_folds=5,
+        ess_floor=0.0,
+        target_k_worlds=64,
+    )
+    for req_k in (
+        "oof_nll",
+        "oof_l_dep",
+        "top1",
+        "top5",
+        "top16",
+        "mean_rank",
+        "ess",
+        "mean_eta_eff",
+    ):
+        assert req_k in rt_oof and math.isfinite(rt_oof[req_k])
+    assert rt_oof["grouped_cv"] is True and rt_oof["k_folds"] == 5
+    assert rt_oof["ess_floor"] == 0.05 and rt_oof["target_k_worlds"] == 64
+    assert rt_oof["mean_eta_eff"] < rt_untemp["mean_eta_eff"]
+    assert rt_oof["ess"] > rt_untemp["ess"]
+    assert rt_oof["tempered_root_frac"] > 0.0
+
+    # 4) End-to-end mocked `run_calibrate_sb` emits `"cv_grouped_by": "quad_id"` & `"runtime_ess_tempered_oof"`.
+    import types
+
+    import hydra3_v8.blind_fork_eval as bfe
+
+    n_b, k_p = 20, 12
+    bank_p = tmp_path / "cal_bank.npz"
+    desc = np.full((n_b, 32, 16), -1, dtype=np.int8)
+    desc[:, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 4]
+    desc[:, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 5]
+    q_arr = np.repeat(np.arange(10, 15, dtype=np.int64), 4)
+    np.savez(
+        bank_p,
+        state_bytes=np.zeros((n_b, 8), dtype=np.uint8),
+        tok_pub=np.zeros((n_b, 39, 128), dtype=np.uint16),
+        events_u32=np.zeros((n_b, 72), dtype=np.uint32),
+        event_lens=np.zeros((n_b,), dtype=np.int32),
+        desc_bk=desc,
+        legal_counts=np.full((n_b,), 2, dtype=np.int32),
+        snaps_bytes=np.zeros((n_b, 3, 16), dtype=np.uint8),
+        snap_mask=np.ones((n_b,), dtype=np.uint8),
+        w_true=np.zeros((n_b, 4, 37), dtype=np.uint8),
+        w_true_valid=np.ones((n_b,), dtype=np.uint8),
+        quad_id=q_arr,
+    )
+
+    class _CalMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            w = np.ones((g, K, 4, 37), dtype=np.uint8)
+            return {
+                "worlds_4x37": w,
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+            }
+
+        def compute_world_physics_batch(
+            self, _sp: Any, sb_list: list[bytes], worlds: np.ndarray, *_a: Any
+        ) -> np.ndarray:
+            return np.zeros((len(sb_list), int(worlds.shape[1]), 3, 4), dtype=np.uint32)
+
+    fake_ext_pkg = types.ModuleType("hydra3_tpu.ext")
+    fake_ext_mod = types.ModuleType("hydra3_tpu.ext.eval_ext_tpu")
+    fake_ext_mod.atomic_write_json = lambda _p, _d: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hydra3_tpu", types.ModuleType("hydra3_tpu"))
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.ext", fake_ext_pkg)
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.ext.eval_ext_tpu", fake_ext_mod)
+    monkeypatch.setattr(bfe, "_tpu_ext", lambda: _CalMext())
+    mod_cal = types.SimpleNamespace(
+        hero_meta={},
+        infonce_meta={},
+        infonce_jit=object(),
+        infonce_params=object(),
+        infonce_use_physics=False,
+        sharding=None,
+        root_jit=None,
+        sb_actor_jit=None,
+        b2_is_nwm=False,
+    )
+    monkeypatch.setattr(bfe, "_load_models_and_pool", lambda *_a, **_kw: (mod_cal, object()))
+    monkeypatch.setattr(
+        bfe,
+        "_run_root_actor_batched",
+        lambda *_a, **_kw: {
+            "action_logits": np.tile(np.array([0.4, 0.2] + [-9.0] * 30, np.float32), (n_b, 1)),
+            "b1_probs": np.full((n_b, 4, 37), 0.25, dtype=np.float32),
+            "b2_wait_probs": np.full((n_b, 3, 34), 0.1, dtype=np.float32),
+            "encoded": np.zeros((n_b, 39, 8), dtype=np.float32),
+        },
+    )
+    monkeypatch.setattr(
+        bfe.rt,
+        "score_worlds_infonce_batched",
+        lambda *_a, **_kw: rng.normal(0.0, 1.0, size=(n_b, k_p)),
+    )
+    monkeypatch.setattr(
+        bfe.rt,
+        "score_safebayes_riichi_batched",
+        lambda **_kw: (
+            rng.normal(0.0, 1.0, size=(n_b, k_p)),
+            np.ones(n_b, dtype=np.uint8),
+            np.zeros((n_b, k_p), dtype=np.float32),
+            n_b,
+        ),
+    )
+    ap = build_arg_parser()
+    a_cal = ap.parse_args(
+        [
+            "calibrate-sb",
+            "--bank",
+            str(bank_p),
+            "--cand-ckpt",
+            "c.st",
+            "--infonce-ckpt",
+            "ic.st",
+            "--k-prop",
+            str(k_p),
+        ]
+    )
+    cal_out = run_calibrate_sb(a_cal)
+    assert cal_out["cv_grouped_by"] == "quad_id"
+    assert cal_out["oof_cv"]["grouped"] is True
+    assert cal_out["deployment_pool_cv"]["grouped_cv"] is True
+    assert cal_out["dep_phys_6d_frozen_scale"]["grouped_cv"] is True
+    rt_blk = cal_out["runtime_ess_tempered_oof"]
+    assert rt_blk["ess_floor"] == 0.05 and rt_blk["target_k_worlds"] == 64
+    for mk in ("oof_nll", "oof_l_dep", "top1", "top5", "top16", "mean_rank", "ess", "mean_eta_eff"):
+        assert mk in rt_blk and math.isfinite(rt_blk[mk])
+
+
+def test_wave30a_zero_ply_telemetry_integrity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Wave-30A Fix 3: genuine `k_worlds == 0` runs 0 worlds/hard-roots & tags compare JSON."""
+    import types
+
+    import hydra3_v8.blind_fork_eval as bfe
+    from hydra3_v8.search_v8_tpu import V8SearchConfig
+
+    n_roots = 4
+    desc = np.full((n_roots, 32, 16), -1, dtype=np.int8)
+    desc[:, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 4]
+    desc[:, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 5]
+    bank = {
+        "tok_pub": np.zeros((n_roots, 39, 128), dtype=np.uint16),
+        "desc_bk": desc,
+        "legal_counts": np.full((n_roots,), 2, dtype=np.int32),
+        "cand_actions": np.tile(np.array([10, 20] + [0] * 30, dtype=np.int32), (n_roots, 1)),
+        "phys_true": np.zeros((n_roots, 3, 4), dtype=np.uint32),
+        "opp_riichi": np.zeros((n_roots, 3), dtype=np.uint8),
+        "w_true": np.zeros((n_roots, 4, 37), dtype=np.uint8),
+        "w_true_valid": np.ones((n_roots,), dtype=np.uint8),
+        "state_bytes": np.zeros((n_roots, 8), dtype=np.uint8),
+        "match_cluster_id": np.array([1, 1, 2, 2], dtype=np.int64),
+        "margin": np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32),
+        "is_threat": np.zeros((n_roots,), dtype=np.uint8),
+    }
+    actor_out = {
+        "action_logits": np.array(
+            [
+                [0.9, 0.8] + [-9.0] * 30,
+                [0.3, 0.4] + [-9.0] * 30,
+                [1.1, 1.0] + [-9.0] * 30,
+                [0.2, 0.5] + [-9.0] * 30,
+            ],
+            dtype=np.float32,
+        )
+    }
+
+    class _ForbidTouch:
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(f"Zero-ply arm must NEVER touch search backend attribute {name!r}")
+
+    base_cfg = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", k_worlds=64, tau=0.025)
+    u4 = np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32)
+
+    def _forbid_shortlist(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Zero-ply arm must NEVER run hard-turn shortlist selection")
+
+    def _forbid_make_engine(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Zero-ply arm must NEVER construct V8SearchEngine")
+
+    with (
+        monkeypatch.context() as mp,
+    ):
+        mp.setattr(bfe.rt, "select_hard_turn_shortlists_np", _forbid_shortlist)
+        mp.setattr(bfe, "_make_engine", _forbid_make_engine)
+        acts_0, diag_0 = _eval_config_on_bank(
+            "zero_ply",
+            {"k_worlds": 0},
+            base_cfg,
+            bank,
+            [b"S0", b"S1", b"S2", b"S3"],
+            actor_out,
+            _ForbidTouch(),
+            _ForbidTouch(),
+            _ForbidTouch(),
+            u4,
+        )
+    assert acts_0.tolist() == [10, 20, 10, 20]
+    assert diag_0["is_zero_ply"] is True
+    assert diag_0["k_worlds"] == 0
+    assert diag_0["effective_k_worlds"] == 0
+    assert diag_0["effective_tau"] is None
+    assert diag_0["n_hard"] == 0
+    assert diag_0["hard_roots"] == 0
+    assert diag_0["coverage"] == {}
+    assert diag_0["danger"] == {}
+    assert diag_0["capacity_stages"] == {}
+
+    # End-to-end `run_compare` tags `effective_k_worlds`, `effective_tau`, `is_zero_ply` for A(0-ply) vs B(search).
+    bank_p = tmp_path / "zp_bank.npz"
+    np.savez(bank_p, **bank, meta_json=np.asarray('{"margin_thr": 2.0}'))
+    champ = str(tmp_path / "champ.st")
+
+    class _FakeMod:
+        def __init__(self) -> None:
+            self.portfolio_cfgs = ("c0",)
+            self.portfolio_infs = (None,)
+            self.jits_by_cfg: dict[str, dict[Any, Any]] = {"c0": {}}
+            self.pub_splits: dict[int, tuple[int, int]] = {}
+            self.rollout_buckets = (16,)
+            self.wave_cap = 16
+            self.sharding = None
+            self.infonce_jit = None
+            self.infonce_params = None
+            self.infonce_use_physics = False
+            self.is_cpu = True
+            self.hero_meta: dict[str, str] = {}
+            self.infonce_meta = None
+            self.hero_fwd_p: dict[str, Any] = {}
+            self.root_jit = None
+            self.sb_actor_jit = None
+            self.b2_is_nwm = False
+
+    class _FakeSP:
+        def load_vgrp(self, _p: str) -> None:
+            return None
+
+    class _FakeMext:
+        def compute_world_physics_batch(
+            self, _sp: Any, sb_list: list[bytes], worlds: np.ndarray, *_a: Any
+        ) -> np.ndarray:
+            return np.zeros((len(sb_list), int(worlds.shape[1]), 3, 4), dtype=np.uint32)
+
+    class _FakeEng:
+        def __init__(self, cfg: Any) -> None:
+            self.cfg = cfg
+
+        def _sample_hard_worlds(
+            self, sb_c: list[bytes], *_a: Any, **_kw: Any
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            g, k = len(sb_c), int(self.cfg.k_worlds)
+            return (
+                np.zeros((g, k, 4, 37), dtype=np.uint8),
+                np.ones((g, k), dtype=np.uint8),
+                np.ones((g, k), dtype=np.float64),
+            )
+
+        def _run_stage_rollouts(
+            self,
+            _sb: Any,
+            _w: Any,
+            _wv: Any,
+            rcp: list[np.ndarray],
+            rca: list[np.ndarray],
+            ws: int,
+            we: int,
+            _seed: int,
+            q_acc: list[np.ndarray],
+        ) -> None:
+            for g, (cp, ca) in enumerate(zip(rcp, rca)):
+                for p_i, a_id in zip(cp.tolist(), ca.tolist()):
+                    q_acc[g][p_i, ws:we] = 0.15 if int(a_id) == 20 else 0.0
+
+        def close(self) -> None:
+            return None
+
+    fake_pkg = types.ModuleType("hydra3_tpu")
+    fake_cfg = types.ModuleType("hydra3_tpu.config")
+    fake_cfg.payoff_vector = lambda _m="arena": u4  # type: ignore[attr-defined]
+    fake_ext_pkg = types.ModuleType("hydra3_tpu.ext")
+    fake_ext_mod = types.ModuleType("hydra3_tpu.ext.eval_ext_tpu")
+    fake_ext_mod.atomic_write_json = lambda _p, _d: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hydra3_tpu", fake_pkg)
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.config", fake_cfg)
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.ext", fake_ext_pkg)
+    monkeypatch.setitem(sys.modules, "hydra3_tpu.ext.eval_ext_tpu", fake_ext_mod)
+    monkeypatch.setattr(bfe, "_tpu_ext", lambda: _FakeMext())
+    monkeypatch.setattr(bfe.rt, "resolve_vgrp_ckpt_path", lambda _p: Path("vgrp.bin"))
+    monkeypatch.setattr(bfe.rt, "load_tpu_search_models", lambda **_kw: _FakeMod())
+    monkeypatch.setattr(bfe.rt, "create_belief_search_pool", lambda *_a, **_kw: _FakeSP())
+    monkeypatch.setattr(bfe, "_run_root_actor_batched", lambda *_a, **_kw: actor_out)
+    monkeypatch.setattr(bfe, "_make_engine", lambda cfg, *_a, **_kw: _FakeEng(cfg))
+
+    ap = build_arg_parser()
+    a_cmp = ap.parse_args(
+        [
+            "compare",
+            "--bank",
+            str(bank_p),
+            "--cand-ckpt",
+            champ,
+            "--config-a",
+            '{"k_worlds": 0}',
+            "--config-b",
+            '{"k_worlds": 4, "tau": 0.04}',
+            "--k-eval",
+            "2",
+        ]
+    )
+    summary = run_compare(a_cmp)
+    assert summary["effective_k_worlds"] == {"A": 0, "B": 4}
+    assert summary["effective_tau"] == {"A": None, "B": 0.04}
+    assert summary["is_zero_ply"] == {"A": True, "B": False}
+    assert summary["config_a"]["is_zero_ply"] is True
+    assert summary["config_a"]["hard_roots"] == 0
+    assert summary["config_a"]["effective_k_worlds"] == 0
+    assert summary["config_a"]["effective_tau"] is None
+    assert summary["config_a"]["coverage"] == {}
+    assert summary["config_a"]["danger"] == {}
+    assert summary["config_a"]["capacity_stages"] == {}
+    assert summary["config_b"]["is_zero_ply"] is False
+    assert summary["config_b"]["hard_roots"] == 4
+    assert summary["config_b"]["effective_k_worlds"] == 4
+    assert summary["config_b"]["effective_tau"] == 0.04
+
+
+def test_wave32b_cube_compress_and_oorasu_4th_kl_guard_blind_fork() -> None:
+    """Verify cube_compress & oorasu_4th_kl_guard wiring in blind_fork_eval."""
+    import types
+
+    from hydra3_v8._runtime import (
+        TOK_HERO_SEAT_ROW,
+        TOK_MATCH_COL_IS_OORASU,
+        TOK_MATCH_ROW,
+        TOK_OPP_SEAT_SLICE,
+        TOK_SEAT_COL_RANK_4TH,
+        TOK_SEAT_COL_RIICHI,
+    )
+    from hydra3_v8.search_v8_tpu import V8SearchConfig
+
+    # 1) _validate_cfg_override_keys accepts both cube_compress and oorasu_4th_kl_guard.
+    _validate_cfg_override_keys(
+        {
+            "cube_compress": True,
+            "oorasu_4th_kl_guard": True,
+            "k_worlds": 64,
+            "k_prop": 192,
+            "seq_halving": True,
+        }
+    )
+
+    # 2) shortlist_proposal_capacity_stages uses actual compressed weights & ignores zero-weight pad.
+    pt_cap = np.zeros((1, 3, 4), dtype=np.uint32)
+    pt_cap[0, 0] = _pack_phys_seat([4], [4], opp_riichi=True, dora_red=4)
+    pp_cap = np.zeros((1, 64, 3, 4), dtype=np.uint32)
+    # World 0 carries weight 0.40 and hits face 4; world 30 carries weight 0.00 (pad) and hits face 5!
+    pp_cap[0, 0, 0] = _pack_phys_seat([4], [4], dora_red=4)
+    pp_cap[0, 30, 0] = _pack_phys_seat([5], [5], dora_red=4)
+    w_cap = np.zeros((1, 64), dtype=np.float64)
+    w_cap[0, 0] = 0.40
+    w_cap[0, 1] = 0.10
+    w_cap[0, 32] = 0.50
+    desc_cap = np.full((1, 32, 16), -1, dtype=np.int8)
+    desc_cap[0, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 4]
+    desc_cap[0, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 5]
+    cap_res = shortlist_proposal_capacity_stages(
+        None,
+        pp_cap,
+        pt_cap,
+        desc_cap,
+        [np.array([0, 1], dtype=np.int32)],
+        weights_post=w_cap,
+        sh_prefixes=(32,),
+    )
+    # Face 5 hit ONLY on zero-weight pad slot 30 -> excluded from p_cov (1/2, NOT 2/2)!
+    # Post weighted p_sel = mean([0.40, 0.0]) = 0.20 (NOT uniform (1/64 + 1/64)/2)!
+    # Prefix_32 weighted p_sel = mean([0.40 / 0.50, 0.0]) = 0.40!
+    assert math.isclose(
+        cap_res["stages"]["post_resample"]["legal_ron"]["p_cov"], 0.5, abs_tol=1.0e-12
+    )
+    assert math.isclose(
+        cap_res["stages"]["post_resample"]["legal_ron"]["p_sel"], 0.20, abs_tol=1.0e-12
+    )
+    assert math.isclose(cap_res["stages"]["prefix_32"]["legal_ron"]["p_sel"], 0.40, abs_tol=1.0e-12)
+
+    # 3) _compute_weighted_dealin_batch uses exact compressed weights (no uniform 1/64 resampling!).
+    class _WeightedDealinMext:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def inject_worlds_priv_extra_and_dealin_batch(
+            self,
+            _sp: Any,
+            sb_list: list[bytes],
+            worlds: np.ndarray,
+            *_a: Any,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            self.calls += 1
+            n = len(sb_list)
+            assert int(worlds.shape[1]) == 1
+            di = np.zeros((n, 34), dtype=np.float32)
+            pts = np.zeros((n, 34), dtype=np.float32)
+            du = np.zeros((n, 34), dtype=np.float32)
+            dur5 = np.zeros((n, 3), dtype=np.float32)
+            for i in range(n):
+                tag = int(worlds[i, 0, 0, 0])
+                if tag == 1:
+                    di[i, 4], pts[i, 4], du[i, 4], dur5[i, 0] = 1.0, 8000.0, -0.80, -0.90
+                elif tag == 2:
+                    di[i, 4], pts[i, 4], du[i, 4], dur5[i, 0] = 1.0, 2000.0, -0.20, -0.30
+            return {
+                "deal_in_prob": di,
+                "expected_ron_pts": pts,
+                "ron_util_delta": du,
+                "ron_util_delta_red5": dur5,
+            }
+
+    w_wd = np.zeros((1, 4, 4, 37), dtype=np.uint8)
+    w_wd[0, 0, 0, 0] = 1  # 8000 pts, weight 0.60
+    w_wd[0, 1, 0, 0] = 2  # 2000 pts, weight 0.20
+    w_wd[0, 2, 0, 0] = 0  # safe, weight 0.20
+    w_wd[0, 3, 0, 0] = 1  # zero-weight pad (must be ignored!)
+    wv_wd = np.array([[1, 1, 1, 0]], dtype=np.uint8)
+    wt_wd = np.array([[0.60, 0.20, 0.20, 0.0]], dtype=np.float64)
+    u4 = np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32)
+    wd_mext = _WeightedDealinMext()
+    pw_r, spw_r, duw_r, dur5_r = _compute_weighted_dealin_batch(
+        wd_mext, None, [b"R0"], w_wd, wv_wd, wt_wd, 42, u4
+    )
+    assert wd_mext.calls == 1
+    assert math.isclose(float(pw_r[0, 4]), 0.80, abs_tol=1.0e-6)
+    # Conditional E[pts | Ron] = (0.60 * 8000 + 0.20 * 2000) / 0.80 = 6500.0!
+    assert math.isclose(float(spw_r[0, 4]), 6500.0, abs_tol=1.0e-3)
+    assert math.isclose(float(duw_r[0, 4]), 0.60 * (-0.80) + 0.20 * (-0.20), abs_tol=1.0e-6)
+    assert math.isclose(float(dur5_r[0, 0]), 0.60 * (-0.90) + 0.20 * (-0.30), abs_tol=1.0e-6)
+
+    # 4) End-to-end _eval_config_on_bank with BOTH cube_compress=True and oorasu_4th_kl_guard=True!
+    bf1 = np.uint16(0x3F80)
+    n_roots, k_prop, k_w = 2, 128, 64
+    tok2 = np.zeros((n_roots, 39, 128), dtype=np.uint16)
+    tok2[:, TOK_OPP_SEAT_SLICE.start + 0, TOK_SEAT_COL_RIICHI] = bf1
+    tok2[:, 27, 28] = bf1  # genbutsu face 27 vs opp 0
+    # Root 0: Oorasu 4th must-push; Root 1: E1-S3 4th.
+    tok2[0, TOK_MATCH_ROW, TOK_MATCH_COL_IS_OORASU] = bf1
+    tok2[0, TOK_HERO_SEAT_ROW, TOK_SEAT_COL_RANK_4TH] = bf1
+    tok2[1, TOK_HERO_SEAT_ROW, TOK_SEAT_COL_RANK_4TH] = bf1
+
+    desc2 = np.full((n_roots, 32, 16), -1, dtype=np.int8)
+    for r in range(n_roots):
+        desc2[r, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 4]
+        desc2[r, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 5]
+        desc2[r, 2, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 27]
+    lg2 = np.full((n_roots, 32), -30.0, dtype=np.float32)
+    lg2[:, 0] = 0.0
+    lg2[:, 1] = -0.5
+    lg2[:, 2] = -8.0  # injected genbutsu fold
+
+    rng = np.random.default_rng(32028)
+    worlds_128 = rng.integers(0, 4, size=(n_roots, k_prop, 4, 37), dtype=np.uint8)
+    wv_128 = np.ones((n_roots, k_prop), dtype=np.uint8)
+    ll_128 = rng.normal(0.0, 0.7, size=(n_roots, k_prop)).astype(np.float32)
+    phys_128 = np.zeros((n_roots, k_prop, 3, 4), dtype=np.uint32)
+    for r in range(n_roots):
+        for k in range(k_prop):
+            if k % 3 == 0:
+                phys_128[r, k, 0] = _pack_phys_seat([4], [4], opp_riichi=True, dora_red=4)
+            elif k % 5 == 0:
+                phys_128[r, k, 0] = _pack_phys_seat([5], [5], opp_riichi=True, dora_red=1)
+
+    bank2 = {
+        "tok_pub": tok2,
+        "desc_bk": desc2,
+        "legal_counts": np.full((n_roots,), 3, dtype=np.int32),
+        "cand_actions": np.tile(np.array([10, 20, 30] + [0] * 29, dtype=np.int32), (n_roots, 1)),
+        "phys_true": np.zeros((n_roots, 3, 4), dtype=np.uint32),
+        "opp_riichi": np.array([[1, 0, 0], [1, 0, 0]], dtype=np.uint8),
+        "w_true": np.zeros((n_roots, 4, 37), dtype=np.uint8),
+        "w_true_valid": np.ones((n_roots,), dtype=np.uint8),
+        "state_bytes": np.zeros((n_roots, 8), dtype=np.uint8),
+    }
+    actor_out2 = {
+        "action_logits": lg2,
+        "b1_probs": np.full((n_roots, 4, 37), 0.25, dtype=np.float32),
+        "b2_wait_probs": np.full((n_roots, 3, 34), 0.1, dtype=np.float32),
+        "b2_danger_probs": np.full((n_roots, 3, 34), 0.1, dtype=np.float32),
+    }
+
+    class _CubeBankMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            assert len(sb_list) == n_roots and int(K) == k_prop
+            return {
+                "worlds_4x37": worlds_128.copy(),
+                "world_valid": wv_128.copy(),
+                "log_lik_delta": ll_128.copy(),
+                "raw_riichi_invalid": 0,
+            }
+
+        def compute_world_physics_batch(
+            self, _sp: Any, sb_list: list[bytes], worlds: np.ndarray, *_a: Any
+        ) -> np.ndarray:
+            g, k = len(sb_list), int(worlds.shape[1])
+            if k == k_prop:
+                return phys_128.copy()
+            out = np.zeros((g, k, 3, 4), dtype=np.uint32)
+            for r in range(g):
+                matches = np.all(
+                    worlds[r][:, None, :, :] == worlds_128[r][None, :, :, :], axis=(2, 3)
+                )
+                idx = np.argmax(matches, axis=1)
+                out[r] = phys_128[r, idx]
+            return out
+
+    class _CubeBankSP:
+        num_slots = 2
+
+        def __init__(self) -> None:
+            self.slots: list[dict[str, Any]] = [{}, {}]
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            _sb_w: list[bytes],
+            w_arr: np.ndarray,
+            _pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **_kw: Any,
+        ) -> int:
+            k_st = int(w_arr.shape[1])
+            act_l = np.repeat(pair_cand_act_id, k_st)
+            # Fold action 30 gets +0.12 over push action 10 (0.0); action 20 gets -0.10.
+            lu = np.where(act_l == 30, 0.12, np.where(act_l == 20, -0.10, 0.0)).astype(np.float32)
+            self.slots[sid] = {
+                "active": np.zeros((act_l.size,), dtype=np.uint8),
+                "latched": np.ones((act_l.size,), dtype=np.uint8),
+                "leaf_util": lu,
+            }
+            return 0
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    mod2 = types.SimpleNamespace(
+        portfolio_cfgs=("c0",),
+        portfolio_infs=("p0",),
+        jits_by_cfg={"c0": {256: lambda *_a: np.zeros((256,), dtype=np.int32)}},
+        pub_splits={256: (256, 512)},
+        rollout_buckets=(256,),
+        wave_cap=256,
+        sharding=None,
+        infonce_jit=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        is_cpu=True,
+        hero_meta={},
+        infonce_meta=None,
+        hero_fwd_p={},
+        root_jit=None,
+        sb_actor_jit=None,
+        b2_is_nwm=False,
+    )
+    base_cfg = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", k_worlds=k_w, k_prop=k_prop)
+    common_ov: dict[str, Any] = {
+        "k_worlds": k_w,
+        "k_prop": k_prop,
+        "shortlist_m": 3,
+        "tau": 0.025,
+        "margin_thr": 2.0,
+        "inject_safe_shortlist": True,
+        "prior_kl_floor": -3.0,
+        "seq_halving": True,
+        "cube_compress": True,
+    }
+    import hydra3_v8.blind_fork_eval as bfe
+
+    seen_sl_faces: list[np.ndarray | None] = []
+    orig_shw = bfe.sv8.V8SearchEngine._sample_hard_worlds
+
+    def _spy_shw(self: Any, *args: Any, **kwargs: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        seen_sl_faces.append(kwargs.get("shortlist_tile_faces"))
+        return orig_shw(self, *args, **kwargs)
+
+    bfe.sv8.V8SearchEngine._sample_hard_worlds = _spy_shw  # type: ignore[method-assign]
+    try:
+        acts_no_guard, diag_ng = _eval_config_on_bank(
+            "cube_no_guard",
+            {**common_ov, "oorasu_4th_kl_guard": False},
+            base_cfg,
+            bank2,
+            [b"R0", b"R1"],
+            actor_out2,
+            mod2,
+            _CubeBankMext(),
+            _CubeBankSP(),
+            u4,
+        )
+        acts_guard, diag_g = _eval_config_on_bank(
+            "cube_guard",
+            {**common_ov, "oorasu_4th_kl_guard": True},
+            base_cfg,
+            bank2,
+            [b"R0", b"R1"],
+            actor_out2,
+            mod2,
+            _CubeBankMext(),
+            _CubeBankSP(),
+            u4,
+        )
+    finally:
+        bfe.sv8.V8SearchEngine._sample_hard_worlds = orig_shw  # type: ignore[method-assign]
+    assert len(seen_sl_faces) == 2
+    for sf in seen_sl_faces:
+        assert sf is not None and sf.tolist() == [[4, 5, 27], [4, 5, 27]]
+    # Without guard: both clamp fold barrier to -3.0 -> fold (action 30).
+    assert acts_no_guard.tolist() == [30, 30]
+    # With guard: Root 0 (Oorasu 4th must-push) keeps -8.0 -> pushes (action 10); Root 1 folds (30)!
+    assert acts_guard.tolist() == [10, 30]
+    assert diag_ng["n_hard"] == 2 and diag_g["n_hard"] == 2
+    assert diag_g["capacity_stages"]["n_pairs"] == 6
+    assert diag_g["danger"]["worlds_any"]["n_pairs"] == 6.0
+
+
 def _run_all_if_direct() -> int:
     tests: list[Any] = [
         test_match_clustered_delta_stats_exact,
@@ -1710,6 +3326,11 @@ def _run_all_if_direct() -> int:
         test_wave18_blind_fork_config_plumbing,
         test_wave20_blind_fork_validation_and_oracle_b2_danger_parity,
         test_wave22_fit_infonce_safebayes_drops_nonfinite_col0_rows,
+        test_wave27a_fit_dep_phys_frozen_scale_recovery_ridge_and_guardrails,
+        test_wave27a_condition_worlds_on_truth_mask_all_three_modes,
+        test_wave27a_stage0_settlement_decomposition_and_report2_reversal_counterexample,
+        test_wave30a_immutable_root_crn_telescoping,
+        test_wave32b_cube_compress_and_oorasu_4th_kl_guard_blind_fork,
     ]
     for fn in tests:
         fn()

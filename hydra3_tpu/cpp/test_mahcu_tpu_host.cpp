@@ -7547,6 +7547,176 @@ int main(int argc, char** argv) try {
         }
     }
 
+    // 33. ADR-V8-SEPARATE-PERF-KERNELS Phase-2A: encode_belief=false skips b1/b2 target scanning
+    // while keeping tok_pub, tok_ext, cand_feat, priv_extra, events, event_lens, cand_desc,
+    // legal_counts, rewards, dones, and AIVAT 0-byte bit-exact across wire_version 6 and 7.
+    {
+        constexpr int B33 = 64;
+        constexpr int kSteps33 = 40;
+        int total_mm33 = 0;
+        int total_b_nonzero33 = 0;
+        int total_a_b1_nonzero33 = 0;
+        const std::vector<u8> zero_b1_all(static_cast<std::size_t>(B33) * 4U * 37U, 0U);
+        const std::vector<u64> zero_b2_all(static_cast<std::size_t>(B33) * 3U, 0ULL);
+
+        for (const int wv : {kWireVersionV72, kWireVersionV73}) {
+            const u64 seed33 = 20261226ULL + static_cast<u64>(wv) * 97ULL;
+            const bool fact_a33 = (wv >= kWireVersionV73);
+            MahCuTpuPool pool_a(tables_dir, B33, 1, 4, seed33, 0, 16, fact_a33, 1, true, true, wv);
+            MahCuTpuPool pool_b(tables_dir, B33, 1, 4, seed33, 0, 16, fact_a33, 1, true, true, wv);
+            pool_a.reset_cohort(0, true, false, true);
+            pool_b.reset_cohort(0, true, false, false);
+            pool_b.init_raw_k_staging(4, 1);
+
+            std::mt19937_64 rng33(0xB1B20000ULL ^ static_cast<u64>(wv));
+            std::vector<i32> acts33(static_cast<std::size_t>(B33), 0);
+            const std::size_t bu33 = static_cast<std::size_t>(B33);
+            const std::size_t evu33 = static_cast<std::size_t>(pool_a.max_events());
+            const std::size_t aivat_bytes33 =
+                bu33 * 4U * static_cast<std::size_t>(kAivatChannels) * sizeof(float);
+
+            auto check_parity = [&](int stp) {
+                const auto& ba = pool_a.buffers(0);
+                const auto& bb = pool_b.buffers(0);
+                if (std::memcmp(
+                        ba.tok_pub.ptr,
+                        bb.tok_pub.ptr,
+                        bu33 * static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
+                    ) != 0) {
+                    ++total_mm33;
+                }
+                if (wv >= kWireVersionV73) {
+                    if (std::memcmp(
+                            ba.tok_ext.ptr,
+                            bb.tok_ext.ptr,
+                            bu33 * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                        ) != 0 ||
+                        std::memcmp(
+                            ba.cand_feat.ptr,
+                            bb.cand_feat.ptr,
+                            bu33 * static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                        ) != 0) {
+                        ++total_mm33;
+                    }
+                }
+                if (std::memcmp(
+                        ba.priv_extra.ptr,
+                        bb.priv_extra.ptr,
+                        bu33 * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) *
+                            sizeof(u16)
+                    ) != 0 ||
+                    std::memcmp(ba.events_u32.ptr, bb.events_u32.ptr, bu33 * evu33 * sizeof(u32)) !=
+                        0 ||
+                    std::memcmp(ba.event_lens.ptr, bb.event_lens.ptr, bu33 * sizeof(i32)) != 0 ||
+                    std::memcmp(ba.desc_bk.ptr, bb.desc_bk.ptr, bu33 * 32U * 16U) != 0 ||
+                    std::memcmp(
+                        ba.cand_action_id_bk.ptr,
+                        bb.cand_action_id_bk.ptr,
+                        bu33 * 32U * sizeof(i32)
+                    ) != 0 ||
+                    ba.actual_tc != bb.actual_tc ||
+                    (ba.actual_tc > 0 &&
+                     std::memcmp(
+                         ba.desc_compact.ptr,
+                         bb.desc_compact.ptr,
+                         static_cast<std::size_t>(ba.actual_tc) * 16U
+                     ) != 0) ||
+                    std::memcmp(ba.legal_counts.ptr, bb.legal_counts.ptr, bu33 * sizeof(i32)) !=
+                        0 ||
+                    std::memcmp(ba.rewards4.ptr, bb.rewards4.ptr, bu33 * 4U * sizeof(float)) != 0 ||
+                    std::memcmp(ba.ds4_pts.ptr, bb.ds4_pts.ptr, bu33 * 4U * sizeof(float)) != 0 ||
+                    std::memcmp(ba.scores4.ptr, bb.scores4.ptr, bu33 * 4U * sizeof(i32)) != 0 ||
+                    std::memcmp(ba.term_rank4.ptr, bb.term_rank4.ptr, bu33 * 4U * sizeof(i8)) !=
+                        0 ||
+                    std::memcmp(ba.term_done.ptr, bb.term_done.ptr, bu33) != 0 ||
+                    std::memcmp(ba.kyoku_done.ptr, bb.kyoku_done.ptr, bu33) != 0 ||
+                    std::memcmp(ba.is_terminated.ptr, bb.is_terminated.ptr, bu33) != 0 ||
+                    std::memcmp(ba.aivat_step_delta.ptr, bb.aivat_step_delta.ptr, aivat_bytes33) !=
+                        0 ||
+                    std::memcmp(ba.aivat_kyoku_ch20.ptr, bb.aivat_kyoku_ch20.ptr, aivat_bytes33) !=
+                        0) {
+                    ++total_mm33;
+                }
+                if (std::memcmp(bb.b1_cd1_u8.ptr, zero_b1_all.data(), bu33 * 4U * 37U) != 0 ||
+                    std::memcmp(bb.b2_wait_u64.ptr, zero_b2_all.data(), bu33 * 3U * sizeof(u64)) !=
+                        0 ||
+                    std::memcmp(
+                        bb.b2_danger_u64.ptr,
+                        zero_b2_all.data(),
+                        bu33 * 3U * sizeof(u64)
+                    ) != 0) {
+                    ++total_b_nonzero33;
+                }
+                if (std::memcmp(ba.b1_cd1_u8.ptr, zero_b1_all.data(), bu33 * 4U * 37U) != 0) {
+                    ++total_a_b1_nonzero33;
+                }
+                if (stp < 4) {
+                    pool_b.stage_raw_tick(0, 0, stp, 4);
+                }
+            };
+
+            check_parity(0);
+            for (int stp = 0; stp < kSteps33; ++stp) {
+                const auto& ba = pool_a.buffers(0);
+                for (int g = 0; g < B33; ++g) {
+                    const int lc = std::min(ba.legal_counts.ptr[g], 32);
+                    const int pick =
+                        (lc > 0) ? static_cast<int>(rng33() % static_cast<u64>(lc)) : 0;
+                    acts33[static_cast<std::size_t>(g)] =
+                        (lc > 0) ? ba.cand_action_id_bk.ptr[g * 32 + pick] : 0;
+                }
+                pool_a.step_and_encode(0, acts33.data(), true, true, false, false, true, true);
+                pool_b.step_and_encode(0, acts33.data(), true, true, false, false, true, false);
+                check_parity(stp + 1);
+            }
+
+            // Also verify encode_priv_only(..., encode_belief=false) matches priv_extra bit-exact
+            // while leaving b1/b2 untouched.
+            const std::size_t priv_bytes33 = bu33 *
+                static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) * sizeof(u16);
+            std::memset(pool_a.buffers(0).priv_extra.ptr, 0xFF, priv_bytes33);
+            std::memset(pool_b.buffers(0).priv_extra.ptr, 0xFF, priv_bytes33);
+            pool_a.encode_priv_only(0, true);
+            pool_b.encode_priv_only(0, false);
+            if (std::memcmp(
+                    pool_a.buffers(0).priv_extra.ptr,
+                    pool_b.buffers(0).priv_extra.ptr,
+                    priv_bytes33
+                ) != 0) {
+                ++total_mm33;
+            }
+            if (std::memcmp(pool_b.buffers(0).b1_cd1_u8.ptr, zero_b1_all.data(), bu33 * 4U * 37U) !=
+                    0 ||
+                std::memcmp(
+                    pool_b.buffers(0).b2_wait_u64.ptr,
+                    zero_b2_all.data(),
+                    bu33 * 3U * sizeof(u64)
+                ) != 0 ||
+                std::memcmp(
+                    pool_b.buffers(0).b2_danger_u64.ptr,
+                    zero_b2_all.data(),
+                    bu33 * 3U * sizeof(u64)
+                ) != 0) {
+                ++total_b_nonzero33;
+            }
+        }
+
+        std::printf(
+            "[TEST 33] encode_belief=false bit-exact parity (v6+v7, B=%d, %d steps): "
+            "mismatches=%d b_belief_nonzero=%d a_b1_nonzero_checks=%d\n",
+            B33,
+            kSteps33,
+            total_mm33,
+            total_b_nonzero33,
+            total_a_b1_nonzero33
+        );
+        if (total_mm33 != 0 || total_b_nonzero33 != 0 ||
+            total_a_b1_nonzero33 < 2 * (kSteps33 + 1)) {
+            std::fprintf(stderr, "FAIL: TEST 33 encode_belief=false parity check failed!\n");
+            return 1;
+        }
+    }
+
     std::printf("ALL MAHCU TPU HOST TESTS PASSED!\n");
     return 0;
 } catch (const std::exception& ex) {

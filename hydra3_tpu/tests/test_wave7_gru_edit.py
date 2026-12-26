@@ -27,10 +27,12 @@ from hydra3_tpu.kernels.edit_scorer_sc import (
 )
 from hydra3_tpu.kernels.event_gru_vmem import (
     _choose_bt,
+    _choose_fused_bt,
     event_gru_fused_vmem,
     make_event_gru_fused_vmem_op,
     make_event_gru_vmem_tb_op,
 )
+from hydra3_tpu.kernels.stem_pack_3g_vmem import stem_pack_3g_vmem
 from hydra3_tpu.model import (
     _bf16,
     _decode_edit_desc,
@@ -623,6 +625,156 @@ def test_event_gru_fused_vmem_bf16_b16_b256_and_mlir() -> None:
     )
 
 
+# Test 3B: event_gru_fused_vmem Small-Batch Tail Tiles (bt=32 / bt=64, retro, stem_pack_3g, MLIR)
+
+
+def test_event_gru_fused_vmem_small_bt_32_64() -> None:
+    # 1. Exact tile-size selection and b_pad idempotency across all search/train batch sizes
+    expected_tiles = (
+        (16, 384, False, (32, 32)),
+        (24, 384, False, (32, 32)),
+        (32, 384, False, (32, 32)),
+        (48, 384, False, (64, 64)),
+        (64, 384, False, (64, 64)),
+        (96, 384, False, (128, 128)),
+        (128, 384, False, (128, 128)),
+        (192, 384, False, (256, 256)),
+        (256, 384, False, (256, 256)),
+        (256, 512, False, (256, 256)),
+        (256, 640, False, (128, 256)),
+        (24, 384, True, (32, 32)),
+        (48, 384, True, (64, 64)),
+        (96, 384, True, (128, 128)),
+        (256, 384, True, (128, 256)),
+    )
+    for b_sz, w_dim, fp32_m, exp_bt_pad in expected_tiles:
+        got = _choose_fused_bt(b_sz, w_dim, fp32_matmul=fp32_m)
+        assert got == exp_bt_pad, f"B={b_sz} W={w_dim} fp32={fp32_m}: got {got} != {exp_bt_pad}"
+        assert _choose_fused_bt(got[1], w_dim, fp32_matmul=fp32_m) == got, (
+            f"_choose_fused_bt not idempotent on b_pad={got[1]}"
+        )
+
+    # 2. Fast CPU interpret=True Fwd+Bwd parity on B=24 (bt=32) & B=48 (bt=64), retro=False/True
+    eg_params = _make_eg_params(seed=37)
+    rng = np.random.default_rng(601)
+
+    for B, exp_bt in ((24, 32), (48, 64)):
+        ev = _make_rich_events(rng, B)
+        el_np = rng.integers(0, 9, size=(B,), dtype=np.int32)
+        el_np[0] = 0
+        el_np[1] = 8
+        el_np[2] = 12 if B == 24 else 8  # B=24 exercises 2 active chunks (t_base > 0 in Bwd)
+        el = jnp.asarray(el_np)
+        dy = jnp.asarray(rng.normal(0.0, 0.2, (B, 39, 384)).astype(np.float32), dtype=jnp.bfloat16)
+
+        y_fus_std = None
+        for retro in (False, True):
+
+            def _ref_loss(p, _ev=ev, _el=el, _dy=dy, _r=retro):
+                y = event_gru_forward(p, _ev, _el, gru_fp32_matmul=True, retro_event_pool=_r)
+                return jnp.mean(_f32(y) * _f32(_dy)), y
+
+            def _fus_loss(p, _ev=ev, _el=el, _dy=dy, _r=retro):
+                y = event_gru_fused_vmem(p, _ev, _el, interpret=True, retro_event_pool=_r)
+                return jnp.mean(_f32(y) * _f32(_dy)), y
+
+            (_, y_ref), gr = jax.jit(jax.value_and_grad(_ref_loss, has_aux=True))(eg_params)
+            (_, y_fus), gf = jax.jit(jax.value_and_grad(_fus_loss, has_aux=True))(eg_params)
+            if not retro:
+                y_fus_std = y_fus
+            f_abs = _max_abs(y_ref, y_fus)
+            f_rel = _rel(y_ref, y_fus)
+            assert f_abs < 1.5e-2 and f_rel < 5e-3, (
+                f"Small-bt B={B} bt={exp_bt} retro={retro} fwd: abs={f_abs}, rel={f_rel}"
+            )
+            assert float(jnp.max(jnp.abs(_f32(y_fus[0])))) == 0.0
+
+            worst_rel = max(
+                _rel(gr[k], gf[k]) for k in _EG_KEYS if float(jnp.linalg.norm(_f32(gr[k]))) > 1e-6
+            )
+            assert worst_rel < 1e-2, (
+                f"Small-bt B={B} bt={exp_bt} retro={retro} grad rel={worst_rel}"
+            )
+
+        # Verify return_padded_40=True shape (bt, 40, 384) and bit-exact match with [B, 39, 384]
+        y_p40 = jax.jit(
+            lambda p, _ev=ev, _el=el: event_gru_fused_vmem(
+                p, _ev, _el, interpret=True, return_padded_40=True, retro_event_pool=False
+            )
+        )(eg_params)
+        assert y_p40.shape == (exp_bt, 40, 384), f"Expected ({exp_bt}, 40, 384), got {y_p40.shape}"
+        assert y_fus_std is not None and _max_abs(y_p40[:B, :39, :], y_fus_std) == 0.0
+
+    # 3. Offline TPU Mosaic MLIR lowering across B in (24, 48, 64, 96) + stem_pack_3g handoff
+    cfg_14m = V72ModelConfig.from_preset("14m", is_priv_qcritic=False)
+    full_params = init_model_params(cfg_14m, seed=43)
+    p_specs = {k: jax.ShapeDtypeStruct(v.shape, v.dtype) for k, v in eg_params.items()}
+    stem_specs = {
+        k: jax.ShapeDtypeStruct(full_params[k].shape, full_params[k].dtype)
+        for k in ("stem.w", "stem.pos_emb", "stem.gamma")
+    }
+    full_specs = {**p_specs, **stem_specs}
+
+    for retro in (False, True):
+        op_tpu = make_event_gru_fused_vmem_op(interpret=False, retro_event_pool=retro)
+        for b_tpu in (24, 48):
+            ev_s = jax.ShapeDtypeStruct((b_tpu, 72), jnp.uint32)
+            el_s = jax.ShapeDtypeStruct((b_tpu,), jnp.int32)
+            dy_s = jax.ShapeDtypeStruct((b_tpu, 39, 384), jnp.bfloat16)
+            if not retro:
+                exp_i = export.export(
+                    jax.jit(
+                        lambda p, ev, el, _op=op_tpu: event_gru_fused_vmem(
+                            p, ev, el, op=_op, retro_event_pool=False
+                        )
+                    ),
+                    platforms=("tpu",),
+                )(p_specs, ev_s, el_s)
+                assert len(exp_i.mlir_module()) > 1000
+            exp_g = export.export(
+                jax.jit(
+                    lambda p, ev, el, dy, _op=op_tpu, _r=retro: jax.grad(
+                        lambda pp: jnp.sum(
+                            _f32(event_gru_fused_vmem(pp, ev, el, op=_op, retro_event_pool=_r))
+                            * _f32(dy)
+                        )
+                    )(p)
+                ),
+                platforms=("tpu",),
+            )(p_specs, ev_s, el_s, dy_s)
+            assert len(exp_g.mlir_module()) > 1000
+
+    # Verify padded_40 -> stem_pack_3g_vmem Fwd+Bwd MLIR at B=24 (bt=32), B=64 (bt=64), B=96 (bt=128)
+    op_p40 = make_event_gru_fused_vmem_op(interpret=False, return_padded_40=True)
+    for b_tpu in (24, 64, 96):
+        tok_s = jax.ShapeDtypeStruct((b_tpu, 39, 128), jnp.bfloat16)
+        ev_s = jax.ShapeDtypeStruct((b_tpu, 72), jnp.uint32)
+        el_s = jax.ShapeDtypeStruct((b_tpu,), jnp.int32)
+        exp_chain = export.export(
+            jax.jit(
+                lambda p, tok, ev, el: jax.grad(
+                    lambda pp: jnp.sum(
+                        _f32(
+                            stem_pack_3g_vmem(
+                                pp,
+                                cfg_14m,
+                                tok,
+                                event_gru_fused_vmem(pp, ev, el, op=op_p40, return_padded_40=True),
+                            )[0]
+                        )
+                    )
+                )(p)
+            ),
+            platforms=("tpu",),
+        )(full_specs, tok_s, ev_s, el_s)
+        assert len(exp_chain.mlir_module()) > 1000
+
+    print(
+        "[PASS] event_gru_fused_vmem small-batch bt=32/64 "
+        "(B=24/48 retro=F/T interpret parity + B=24/48/64/96 & stem_pack_3g TPU MLIR)"
+    )
+
+
 # Test 4: edit_scorer_compact (FP32 & BF16, Actor & PrivQ, Overflow Fallback)
 
 
@@ -910,6 +1062,7 @@ if __name__ == "__main__":
     test_k2_v3_recurrence_bt256_chunked_dwh_and_mlir()
     test_event_gru_fused_vmem_exact_fp32_all_grads()
     test_event_gru_fused_vmem_bf16_b16_b256_and_mlir()
+    test_event_gru_fused_vmem_small_bt_32_64()
     test_edit_scorer_compact_fp32_bf16_and_overflow()
     test_edit_scorer_chosen_and_sparsecore_mlir()
     print("ALL HYDRA3_TPU WAVE-7 EVENT-GRU & EDITSCORER TESTS PASSED!")

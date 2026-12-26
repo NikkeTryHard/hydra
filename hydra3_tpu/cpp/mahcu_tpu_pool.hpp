@@ -4131,7 +4131,12 @@ public:
         }
     }
 
-    void reset_cohort(int cohort, bool encode_priv = true, bool skip_compact = false) {
+    void reset_cohort(
+        int cohort,
+        bool encode_priv = true,
+        bool skip_compact = false,
+        bool encode_belief = true
+    ) {
         check_cohort(cohort);
         auto& st = states_[cohort];
         auto& sd = seeds_[cohort];
@@ -4139,6 +4144,17 @@ public:
         auto& gg = game_gen_[cohort];
         auto& bf = bufs_[cohort];
         std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+        if (encode_priv && !encode_belief) {
+            // Keep belief slabs deterministically zeroed on cohort reset if reused, while skipping
+            // all per-step belief target scanning and writes in step_and_encode.
+            std::memset(bf.b1_cd1_u8.ptr, 0, static_cast<std::size_t>(batch_) * 4U * 37U);
+            std::memset(bf.b2_wait_u64.ptr, 0, static_cast<std::size_t>(batch_) * 3U * sizeof(u64));
+            std::memset(
+                bf.b2_danger_u64.ptr,
+                0,
+                static_cast<std::size_t>(batch_) * 3U * sizeof(u64)
+            );
+        }
         std::atomic<int> total_tc{0};
 
         pool_.parallel_for_dynamic(batch_, 8, [&](int lo, int hi) {
@@ -4173,7 +4189,7 @@ public:
                 if (emit_draw_cv37_) {
                     zero_draw_cv37_lane(bf, g);
                 }
-                encode_game_into_scratch(cohort, g, encode_priv);
+                encode_game_into_scratch(cohort, g, encode_priv, nullptr, nullptr, encode_belief);
                 chunk_tc += bf.legal_counts.ptr[g];
             }
             total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
@@ -4362,7 +4378,8 @@ public:
         bool auto_reset = true,
         bool skip_compact = false,
         bool stop_at_kyoku = false,
-        bool compute_aivat = true
+        bool compute_aivat = true,
+        bool encode_belief = true
     ) {
         check_cohort(cohort);
         if (actions_ext == nullptr) {
@@ -4709,7 +4726,8 @@ public:
                         g,
                         encode_priv,
                         do_aivat ? &post_sh : nullptr,
-                        do_aivat28 ? post_genb : nullptr
+                        do_aivat28 ? post_genb : nullptr,
+                        encode_belief
                     );
                     chunk_tc += bf.legal_counts.ptr[g];
 
@@ -4862,7 +4880,14 @@ public:
                                     );
                                 }
                             }
-                            encode_game_into_scratch(cohort, g, encode_priv);
+                            encode_game_into_scratch(
+                                cohort,
+                                g,
+                                encode_priv,
+                                nullptr,
+                                nullptr,
+                                encode_belief
+                            );
                             chunk_tc += bf.legal_counts.ptr[g];
                         } else {
                             bf.is_terminated.ptr[g] = 1U;
@@ -4942,7 +4967,7 @@ public:
     // encode_priv=false on low-vCPU containers and filling priv/belief asynchronously later).
     // Pre-deal frozen kyoku-end lanes (fork_frozen[g] != 0, B-1b) are strictly zeroed so PrivQ
     // fork bootstrap cannot read any kyoku k+1 dealt private hand, wall, or dora state.
-    void encode_priv_only(int cohort) {
+    void encode_priv_only(int cohort, bool encode_belief = true) {
         check_cohort(cohort);
         const auto& st = states_[cohort];
         auto& bf = bufs_[cohort];
@@ -4975,9 +5000,12 @@ public:
                     bf.priv_extra.ptr +
                         static_cast<std::size_t>(g) *
                             static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72),
-                    bf.b1_cd1_u8.ptr + static_cast<std::size_t>(g) * 4U * 37U,
-                    bf.b2_wait_u64.ptr + static_cast<std::size_t>(g) * 3U,
-                    bf.b2_danger_u64.ptr + static_cast<std::size_t>(g) * 3U,
+                    encode_belief ? (bf.b1_cd1_u8.ptr + static_cast<std::size_t>(g) * 4U * 37U)
+                                  : nullptr,
+                    encode_belief ? (bf.b2_wait_u64.ptr + static_cast<std::size_t>(g) * 3U)
+                                  : nullptr,
+                    encode_belief ? (bf.b2_danger_u64.ptr + static_cast<std::size_t>(g) * 3U)
+                                  : nullptr,
                     &rules_,
                     meta_.privq_factorization_a
                 );
@@ -5226,7 +5254,8 @@ public:
         bool encode_priv = true,
         int src_pair_offset = 0,
         bool skip_compact = false,
-        int per_seat_draw_queues = -1
+        int per_seat_draw_queues = -1,
+        bool encode_belief = true
     ) {
         check_cohort(dst_cohort);
         if (src_pair_offset < 0 || num_pairs < 0 || num_pairs > batch_ / 2 ||
@@ -5244,6 +5273,15 @@ public:
         auto& bf = bufs_[dst_cohort];
         std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
         std::memset(bf.fork_frozen.ptr, 0, static_cast<std::size_t>(batch_));
+        if (encode_priv && !encode_belief) {
+            std::memset(bf.b1_cd1_u8.ptr, 0, static_cast<std::size_t>(batch_) * 4U * 37U);
+            std::memset(bf.b2_wait_u64.ptr, 0, static_cast<std::size_t>(batch_) * 3U * sizeof(u64));
+            std::memset(
+                bf.b2_danger_u64.ptr,
+                0,
+                static_cast<std::size_t>(batch_) * 3U * sizeof(u64)
+            );
+        }
         std::atomic<int> total_tc{0};
 
         pool_.parallel_for_dynamic(num_pairs, 4, [&](int lo, int hi) {
@@ -5286,8 +5324,15 @@ public:
                     zero_draw_cv37_lane(bf, d0);
                     zero_draw_cv37_lane(bf, d1);
                 }
-                encode_game_into_scratch(dst_cohort, d0, encode_priv);
-                copy_encoded_lane(bf, d0, d1, encode_priv);
+                encode_game_into_scratch(
+                    dst_cohort,
+                    d0,
+                    encode_priv,
+                    nullptr,
+                    nullptr,
+                    encode_belief
+                );
+                copy_encoded_lane(bf, d0, d1, encode_priv, encode_belief);
                 bf.quad_gen.ptr[d1] = static_cast<i32>(game_gen_[dst_cohort][d1] & 0x7FFFFFFFULL);
                 chunk_tc += bf.legal_counts.ptr[d0] + bf.legal_counts.ptr[d1];
             }
@@ -5357,7 +5402,8 @@ public:
         u64 pair_seed_base,
         bool encode_priv = true,
         bool skip_compact = false,
-        int per_seat_draw_queues = -1
+        int per_seat_draw_queues = -1,
+        bool encode_belief = true
     ) {
         check_cohort(dst_cohort);
         if (num_roots < 0 || k_branches < 1 ||
@@ -5389,6 +5435,15 @@ public:
         auto& bf = bufs_[dst_cohort];
         std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
         std::memset(bf.fork_frozen.ptr, 0, static_cast<std::size_t>(batch_));
+        if (encode_priv && !encode_belief) {
+            std::memset(bf.b1_cd1_u8.ptr, 0, static_cast<std::size_t>(batch_) * 4U * 37U);
+            std::memset(bf.b2_wait_u64.ptr, 0, static_cast<std::size_t>(batch_) * 3U * sizeof(u64));
+            std::memset(
+                bf.b2_danger_u64.ptr,
+                0,
+                static_cast<std::size_t>(batch_) * 3U * sizeof(u64)
+            );
+        }
         std::atomic<int> total_tc{0};
 
         pool_.parallel_for_dynamic(num_roots, 4, [&](int lo, int hi) {
@@ -5444,9 +5499,16 @@ public:
                         zero_draw_cv37_lane(bf, lane);
                     }
                     if (b == 0) {
-                        encode_game_into_scratch(dst_cohort, lane0, encode_priv);
+                        encode_game_into_scratch(
+                            dst_cohort,
+                            lane0,
+                            encode_priv,
+                            nullptr,
+                            nullptr,
+                            encode_belief
+                        );
                     } else {
-                        copy_encoded_lane(bf, lane0, lane, encode_priv);
+                        copy_encoded_lane(bf, lane0, lane, encode_priv, encode_belief);
                         bf.quad_gen.ptr[lane] =
                             static_cast<i32>(game_gen_[dst_cohort][lane] & 0x7FFFFFFFULL);
                     }
@@ -7191,7 +7253,8 @@ private:
         int g,
         bool encode_priv,
         ShantenOutV71* sh_out = nullptr,
-        u64* genbutsu_out3 = nullptr
+        u64* genbutsu_out3 = nullptr,
+        bool encode_belief = true
     ) noexcept {
         const State& s = states_[cohort][g];
         auto& bf = bufs_[cohort];
@@ -7256,9 +7319,10 @@ private:
                 bf.priv_extra.ptr +
                     static_cast<std::size_t>(g) *
                         static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72),
-                bf.b1_cd1_u8.ptr + static_cast<std::size_t>(g) * 4U * 37U,
-                bf.b2_wait_u64.ptr + static_cast<std::size_t>(g) * 3U,
-                bf.b2_danger_u64.ptr + static_cast<std::size_t>(g) * 3U,
+                encode_belief ? (bf.b1_cd1_u8.ptr + static_cast<std::size_t>(g) * 4U * 37U)
+                              : nullptr,
+                encode_belief ? (bf.b2_wait_u64.ptr + static_cast<std::size_t>(g) * 3U) : nullptr,
+                encode_belief ? (bf.b2_danger_u64.ptr + static_cast<std::size_t>(g) * 3U) : nullptr,
                 &rules_,
                 meta_.privq_factorization_a
             );
@@ -7414,7 +7478,8 @@ private:
         CohortBuffers& bf,
         int src_g,
         int dst_g,
-        bool encode_priv
+        bool encode_priv,
+        bool encode_belief = true
     ) noexcept {
         if (src_g == dst_g) {
             return;
@@ -7450,21 +7515,23 @@ private:
                     su * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72),
                 static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) * sizeof(u16)
             );
-            std::memcpy(
-                bf.b1_cd1_u8.ptr + du * 4U * 37U,
-                bf.b1_cd1_u8.ptr + su * 4U * 37U,
-                4U * 37U
-            );
-            std::memcpy(
-                bf.b2_wait_u64.ptr + du * 3U,
-                bf.b2_wait_u64.ptr + su * 3U,
-                3U * sizeof(u64)
-            );
-            std::memcpy(
-                bf.b2_danger_u64.ptr + du * 3U,
-                bf.b2_danger_u64.ptr + su * 3U,
-                3U * sizeof(u64)
-            );
+            if (encode_belief) {
+                std::memcpy(
+                    bf.b1_cd1_u8.ptr + du * 4U * 37U,
+                    bf.b1_cd1_u8.ptr + su * 4U * 37U,
+                    4U * 37U
+                );
+                std::memcpy(
+                    bf.b2_wait_u64.ptr + du * 3U,
+                    bf.b2_wait_u64.ptr + su * 3U,
+                    3U * sizeof(u64)
+                );
+                std::memcpy(
+                    bf.b2_danger_u64.ptr + du * 3U,
+                    bf.b2_danger_u64.ptr + su * 3U,
+                    3U * sizeof(u64)
+                );
+            }
         }
         if (bf.wire_version >= kWireVersionV73) {
             std::memcpy(

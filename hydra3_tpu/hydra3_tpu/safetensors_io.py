@@ -123,6 +123,9 @@ ACTOR_Q_PUB_RANK4_KEYS: tuple[str, ...] = (
 )
 _OPTIONAL_ACTOR_Q_PUB_RANK4_KEYS: frozenset[str] = frozenset(ACTOR_Q_PUB_RANK4_KEYS)
 
+BELIEF_B2_TIER_KEYS: tuple[str, ...] = ("belief.w_b2_tier", "belief.b_b2_tier")
+_OPTIONAL_BELIEF_B2_TIER_KEYS: frozenset[str] = frozenset(BELIEF_B2_TIER_KEYS)
+
 DRAW_CV37_DIM: int = 128
 DRAW_CV37_KEYS: tuple[str, ...] = (
     "draw_cv37.w_ctx",
@@ -910,6 +913,7 @@ def load_safetensors_params(
             missing = [k for k in missing if k not in _OPTIONAL_CAND_TARGET_KEYS]
         elif include_cand_target_head is False:
             extra = [k for k in extra if k not in _OPTIONAL_CAND_TARGET_KEYS]
+        extra = [k for k in extra if k not in _OPTIONAL_BELIEF_B2_TIER_KEYS]
     if cfg.wire_version >= WIRE_VERSION_V73:
         missing = [k for k in missing if k not in _OPTIONAL_V73_WIRE_KEYS]
     if strict and (missing or extra):

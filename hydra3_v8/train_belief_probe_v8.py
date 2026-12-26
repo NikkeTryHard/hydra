@@ -35,11 +35,15 @@ ParamsDict = dict[str, jax.Array]
 FORBIDDEN_EVAL_SEEDS: frozenset[int] = frozenset((81000, 91000))
 B1_KEYS = ("belief.w_b1_seat", "belief.w_b1_tile", "belief.w_b1_red5", "belief.b1_bias")
 B2_KEYS = ("belief.w_b2_wait", "belief.b_b2_wait", "belief.w_b2_danger", "belief.b_b2_danger")
+TIER_KEYS = ("belief.w_b2_tier", "belief.b_b2_tier")
 BELIEF_KEYS = B1_KEYS + B2_KEYS
 TENPAI_STRATA = ("all", "m=0", "m=1", "m=2", "m>=3", "riichi")
 _ARMS = ("arm1_control", "arm2_bce", "arm3_nwm")
+_TIER_ARM = "arm4_tier"
 _OOD_TYPES = ("", "mortal0308", "epsilon760", "hydra711", "v72")
 _BELIEF_RANK = 128
+TIER_INIT_BIAS = -5.5
+DEFAULT_TIER_MEAN_PTS = (0.0, 2000.0, 5200.0, 10000.0)
 
 
 def validate_probe_seeds(train_seed: int, val_seed: int, ood_seed: int | None = None) -> None:
@@ -167,6 +171,68 @@ def bce_tenpai_and_cond_from_logits(z: jax.Array, bias: float = 0.0) -> tuple[ja
     pf, pt = jax.nn.sigmoid(zc), -jnp.expm1(-jnp.sum(jax.nn.softplus(zc), axis=-1))
     ps = jnp.sum(pf, axis=-1, keepdims=True)
     return pt, jnp.where(ps > 1.0e-12, pf / jnp.maximum(ps, 1.0e-12), jnp.float32(1.0 / 34.0))
+
+
+def init_tier_head_params(width: int, *, init_bias: float = TIER_INIT_BIAS) -> ParamsDict:
+    """Initialize opt-in Arm-4 anchored 3x34x4 base-point tier head (`9*W + 9` params)."""
+    w_i = int(width)
+    return {
+        "belief.w_b2_tier": jnp.zeros((9, w_i), dtype=jnp.float32),
+        "belief.b_b2_tier": jnp.full((9,), float(init_bias), dtype=jnp.float32),
+    }
+
+
+def tier_head_forward(tp: ParamsDict, enc: jax.Array) -> jax.Array:
+    """Project frozen tile tokens `enc[:, 0:34, :]` to `[B, 3, 34, 3]` non-zero tier logits."""
+    tiles = enc[:, 0:34, :].astype(jnp.bfloat16)
+    w_tier = tp["belief.w_b2_tier"].astype(jnp.bfloat16)
+    t_out = lax.dot_general(
+        tiles, w_tier, (((2,), (1,)), ((), ())), preferred_element_type=jnp.float32
+    )
+    t_out = t_out + tp["belief.b_b2_tier"].astype(jnp.float32)[None, None, :]
+    return jnp.swapaxes(t_out.reshape(int(enc.shape[0]), 34, 3, 3), 1, 2)
+
+
+def tier_probs_from_logits(z_b334: jax.Array) -> jax.Array:
+    """Exact 4-class anchored softmax `[..., 4]` with tier-0 logit anchored at `z_0 = 0`."""
+    z = z_b334.astype(jnp.float32)
+    z0 = jnp.zeros((*z.shape[:-1], 1), dtype=jnp.float32)
+    return jax.nn.softmax(jnp.concatenate([z0, z], axis=-1), axis=-1)
+
+
+def tier_anchored_ce_loss(
+    z_b334: jax.Array, tgt_tier_b334: Any, mask: jax.Array | None = None
+) -> jax.Array:
+    """Exact 4-class anchored cross-entropy (`z_0 = 0`) for `z [B,3,34,3]` & `tgt in {0..3}`."""
+    z = z_b334.astype(jnp.float32)
+    tgt = jnp.clip(jnp.asarray(tgt_tier_b334, dtype=jnp.int32), 0, 3)
+    z0 = jnp.zeros((*z.shape[:-1], 1), dtype=jnp.float32)
+    log_p = jax.nn.log_softmax(jnp.concatenate([z0, z], axis=-1), axis=-1)
+    per_cell = -jnp.take_along_axis(log_p, tgt[..., None], axis=-1)[..., 0]
+    if mask is None:
+        return jnp.mean(per_cell)
+    w = jnp.maximum(mask.astype(jnp.float32), jnp.float32(0.0))
+    wt = jnp.sum(w)
+    scale = float(per_cell.shape[1] * per_cell.shape[2])
+    return jnp.sum(per_cell * w[:, None, None]) * jnp.where(
+        wt > 0.0, 1.0 / jnp.maximum(wt * scale, 1.0e-30), 0.0
+    )
+
+
+def expected_ron_pts_from_tier_probs(q_b3344: jax.Array, tier_mean_pts: Any) -> jax.Array:
+    """Compute `E[pts | I] = sum_{m=1}^3 q_m * tier_mean_pts[o, m]` -> `[B, 3, 34]`."""
+    q_nz = jnp.asarray(q_b3344, dtype=jnp.float32)[..., 1:4]
+    pts = jnp.asarray(tier_mean_pts, dtype=jnp.float32)
+    pts_nz = pts[..., 1:4] if pts.shape[-1] == 4 else pts
+    if pts_nz.ndim == 1:
+        pts_b = pts_nz[None, None, None, :]
+    elif pts_nz.ndim == 2:
+        pts_b = pts_nz[None, :, None, :]
+    elif pts_nz.ndim == 3:
+        pts_b = pts_nz[:, :, None, :]
+    else:
+        pts_b = pts_nz
+    return jnp.sum(q_nz * pts_b, axis=-1)
 
 
 def _belief_heads_fwd(
@@ -359,6 +425,149 @@ def compute_tenpai_wait_metrics(
     return {"tenpai": r["tenpai"], "wait_anchor": r["wait_anchor"]}
 
 
+class TierStatsAccum:
+    """Streaming training-split accumulator for empirical per-opponent tier & global Ron means."""
+
+    def __init__(self) -> None:
+        self.t_cnt = np.zeros((3, 4), dtype=np.int64)
+        self.t_sum = np.zeros((3, 4), dtype=np.float64)
+        self.pos_cnt = 0
+        self.pos_sum = 0.0
+
+    def update(self, ron_tier: Any, ron_pts: Any, mask: Any = None) -> None:
+        t = np.asarray(ron_tier, dtype=np.int32)
+        p = np.asarray(ron_pts, dtype=np.float64)
+        if mask is not None:
+            m = np.asarray(mask, dtype=np.bool_)
+            t, p = t[m], p[m]
+        if t.size == 0:
+            return
+        for o in range(3):
+            to, po = t[:, o, :], p[:, o, :]
+            for c in range(4):
+                mc = to == c
+                n = int(np.sum(mc))
+                if n > 0:
+                    self.t_cnt[o, c] += n
+                    self.t_sum[o, c] += float(np.sum(po[mc]))
+        pm = t > 0
+        np_pos = int(np.sum(pm))
+        if np_pos > 0:
+            self.pos_cnt += np_pos
+            self.pos_sum += float(np.sum(p[pm]))
+
+    def finalize(self) -> tuple[np.ndarray, float]:
+        means = np.tile(np.asarray(DEFAULT_TIER_MEAN_PTS, dtype=np.float64)[None, :], (3, 1))
+        means[:, 0] = 0.0
+        for c in (1, 2, 3):
+            tot_c = int(np.sum(self.t_cnt[:, c]))
+            g_c = (
+                float(np.sum(self.t_sum[:, c]) / tot_c)
+                if tot_c > 0
+                else float(DEFAULT_TIER_MEAN_PTS[c])
+            )
+            for o in range(3):
+                means[o, c] = (
+                    float(self.t_sum[o, c] / self.t_cnt[o, c]) if self.t_cnt[o, c] > 0 else g_c
+                )
+        g_pos = (
+            float(self.pos_sum / self.pos_cnt)
+            if self.pos_cnt > 0
+            else float(DEFAULT_TIER_MEAN_PTS[2])
+        )
+        return means.astype(np.float32), g_pos
+
+
+class TierHeadEvalAccum:
+    """Streaming evaluator for Arm-4 tier NLL/Brier & settlement MSE vs value-blind factored."""
+
+    def __init__(self, tier_mean_pts: Any, global_mean_pts: float) -> None:
+        arr = np.asarray(tier_mean_pts, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = np.tile(arr[None, :], (3, 1))
+        if arr.shape[-1] == 3:
+            arr = np.concatenate([np.zeros((arr.shape[0], 1), dtype=np.float64), arr], axis=-1)
+        self.tier_mean_pts = np.ascontiguousarray(arr, dtype=np.float64)
+        self.tier_mean_pts[:, 0] = 0.0
+        self.global_mean_pts = float(global_mean_pts)
+        self.n_cells = 0
+        self.n_pos = 0
+        self.tier_counts = np.zeros(4, dtype=np.int64)
+        self.nll_sum = 0.0
+        self.brier_sum = 0.0
+        self.tier_sq_err = 0.0
+        self.fact_sq_err = 0.0
+        self.tier_pos_sq_err = 0.0
+        self.fact_pos_sq_err = 0.0
+
+    def update(
+        self, q_tier: Any, p_danger: Any, ron_tier: Any, ron_pts: Any, mask: Any = None
+    ) -> None:
+        q = np.asarray(q_tier, dtype=np.float64)
+        pd = np.asarray(p_danger, dtype=np.float64)
+        t = np.clip(np.asarray(ron_tier, dtype=np.int32), 0, 3)
+        y_pts = np.asarray(ron_pts, dtype=np.float64)
+        if mask is not None:
+            m = np.asarray(mask, dtype=np.bool_)
+            q, pd, t, y_pts = q[m], pd[m], t[m], y_pts[m]
+        if t.size == 0:
+            return
+        qc = np.clip(q, 1.0e-12, 1.0)
+        p_true = np.take_along_axis(qc, t[..., None], axis=-1)[..., 0]
+        self.nll_sum += float(-np.sum(np.log(p_true)))
+        oh = np.eye(4, dtype=np.float64)[t]
+        self.brier_sum += float(np.sum((q - oh) ** 2))
+        pred_pts = np.sum(q[..., 1:4] * self.tier_mean_pts[None, :, None, 1:4], axis=-1)
+        fact_pts = pd * self.global_mean_pts
+        err_t = (pred_pts - y_pts) ** 2
+        err_f = (fact_pts - y_pts) ** 2
+        self.tier_sq_err += float(np.sum(err_t))
+        self.fact_sq_err += float(np.sum(err_f))
+        pos_m = t > 0
+        if np.any(pos_m):
+            self.n_pos += int(np.sum(pos_m))
+            self.tier_pos_sq_err += float(np.sum(err_t[pos_m]))
+            self.fact_pos_sq_err += float(np.sum(err_f[pos_m]))
+        self.n_cells += int(t.size)
+        self.tier_counts += np.bincount(t.ravel(), minlength=4)
+
+    def finalize(self) -> dict[str, Any]:
+        inv = 1.0 / self.n_cells if self.n_cells > 0 else 0.0
+        inv_p = 1.0 / self.n_pos if self.n_pos > 0 else 0.0
+        t_mse = float(self.tier_sq_err * inv)
+        f_mse = float(self.fact_sq_err * inv)
+        gain_pct = float(100.0 * (f_mse - t_mse) / f_mse) if f_mse > 1.0e-12 else 0.0
+        return {
+            "count": int(self.n_cells),
+            "pos_count": int(self.n_pos),
+            "tier_counts": [int(x) for x in self.tier_counts.tolist()],
+            "tier_nll": float(self.nll_sum * inv),
+            "tier_brier": float(self.brier_sum * inv),
+            "settlement_pts_mse": t_mse,
+            "factored_pts_mse": f_mse,
+            "settlement_pts_mse_gain_pct": gain_pct,
+            "settlement_pos_mse": float(self.tier_pos_sq_err * inv_p),
+            "factored_pos_mse": float(self.fact_pos_sq_err * inv_p),
+            "global_mean_pts": self.global_mean_pts,
+            "tier_mean_pts": self.tier_mean_pts.tolist(),
+        }
+
+
+def compute_tier_head_metrics(
+    q_tier: Any,
+    p_danger: Any,
+    ron_tier: Any,
+    ron_pts: Any,
+    tier_mean_pts: Any,
+    global_mean_pts: float,
+    mask: Any = None,
+) -> dict[str, Any]:
+    """Compute exact tier NLL, Brier, and settlement MSE vs value-blind factored baseline."""
+    acc = TierHeadEvalAccum(tier_mean_pts, global_mean_pts)
+    acc.update(q_tier, p_danger, ron_tier, ron_pts, mask)
+    return acc.finalize()
+
+
 def hash_non_belief_params(params: Mapping[str, Any]) -> str:
     """Deterministic SHA-256 over all sorted non-`belief.*` parameter arrays."""
     h = hashlib.sha256()
@@ -452,6 +661,43 @@ def probe_train_step_on_enc(
     return p2, o2, p3, o3, m
 
 
+def tier_train_step_on_enc(
+    tp: ParamsDict,
+    to: ProbeOptState,
+    enc: jax.Array,
+    tgt_tier: Any,
+    hm: jax.Array,
+    lr: jax.Array,
+    *,
+    wd: float = 1e-3,
+    grad_clip: float = 1.0,
+) -> tuple[ParamsDict, ProbeOptState, dict[str, jax.Array]]:
+    """Step opt-in Arm-4 anchored 3x34x4 tier head on frozen `enc` (zero trunk grad)."""
+    enc_sg = lax.stop_gradient(enc)
+
+    def _loss(p: ParamsDict) -> jax.Array:
+        return tier_anchored_ce_loss(tier_head_forward(p, enc_sg), tgt_tier, hm)
+
+    loss_val, g = jax.value_and_grad(_loss)(tp)
+    sn = to.step + jnp.int32(1)
+    sf = sn.astype(jnp.float32)
+    bc1, bc2 = 1.0 / (1.0 - jnp.power(0.9, sf)), 1.0 / (1.0 - jnp.power(0.999, sf))
+    sq = sum((jnp.sum(g[k].astype(jnp.float32) ** 2) for k in TIER_KEYS), jnp.float32(0.0))
+    gn = jnp.sqrt(sq + jnp.float32(1.0e-12))
+    sc = jnp.where(gn > grad_clip, grad_clip / gn, jnp.float32(1.0))
+    np_d, nm_d, nv_d = dict(tp), dict(to.m), dict(to.v)
+    for k in TIER_KEYS:
+        gk = g[k].astype(jnp.float32) * sc
+        mk, vk = 0.9 * to.m[k] + 0.1 * gk, 0.999 * to.v[k] + 0.001 * (gk * gk)
+        wk = tp[k].astype(jnp.float32)
+        leaf = k.rsplit(".", 1)[-1]
+        allow_wd = not leaf.startswith("b_")
+        wt = lr * jnp.float32(wd) * wk if (wd > 0.0 and allow_wd) else 0.0
+        upd = wk - lr * ((mk * bc1) / (jnp.sqrt(vk * bc2) + 1.0e-8)) - wt
+        np_d[k], nm_d[k], nv_d[k] = upd.astype(tp[k].dtype), mk, vk
+    return np_d, ProbeOptState(sn, nm_d, nv_d), {"arm4_tier_loss": loss_val, "arm4_gnorm": gn}
+
+
 def _write_safetensors_atomic(
     path: Path, tensors: Mapping[str, np.ndarray], meta: Mapping[str, str], cfg: Any
 ) -> None:
@@ -541,6 +787,41 @@ def save_probe_checkpoints(
         _write_safetensors_atomic(dst, merged, meta, cfg)
         res.append(dst)
     return res[0], res[1]
+
+
+def save_tier_probe_checkpoint(
+    actor_params: Mapping[str, Any],
+    cfg: Any,
+    base_meta: Mapping[str, str],
+    trunk_sha: str,
+    arm3_b: ParamsDict,
+    arm4_tier: ParamsDict,
+    out_dir: str | Path,
+) -> Path:
+    """Assert bit-exact frozen trunk SHA-256 and write `belief_nwm_tier.safetensors`."""
+    base_np = {
+        k: np.ascontiguousarray(jax.device_get(v) if isinstance(v, jax.Array) else v, np.float32)
+        for k, v in actor_params.items()
+        if not k.startswith("_")
+    }
+    arm3_np = {k: np.ascontiguousarray(jax.device_get(v), np.float32) for k, v in arm3_b.items()}
+    tier_np = {k: np.ascontiguousarray(jax.device_get(v), np.float32) for k, v in arm4_tier.items()}
+    merged = {**base_np, **arm3_np, **tier_np}
+    if (sha := hash_non_belief_params(merged)) != trunk_sha:
+        raise RuntimeError(f"Trunk mutated for belief_nwm_tier.safetensors: {trunk_sha} != {sha}")
+    meta = dict(base_meta)
+    meta.update(
+        b2_mode="norm_wait_mass",
+        b2_pos_weight="1.0",
+        b2_danger_pos_weight="1.0",
+        b2_tier_mode="anchored_3x34x4",
+        trunk_sha256=sha,
+    )
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    dst = out_p / "belief_nwm_tier.safetensors"
+    _write_safetensors_atomic(dst, merged, meta, cfg)
+    return dst
 
 
 def build_persistent_lane_policy_table(batch_size: int, num_opps: int) -> np.ndarray:
@@ -644,10 +925,22 @@ def format_calibration_summary(report: Mapping[str, Any]) -> str:
                     f"Brier={s['brier']:.4f} ECE={s['ece']:.4f} "
                     f"pred={s['mean_pred']:.3f} true={s['true_rate']:.3f}"
                 )
+        t_rep = sp.get(_TIER_ARM)
+        if isinstance(t_rep, Mapping):
+            lines.append(
+                f"    {_TIER_ARM:12s} | tier NLL={t_rep['tier_nll']:.4f} "
+                f"Brier={t_rep['tier_brier']:.4f} | "
+                f"pts_mse={t_rep['settlement_pts_mse']:.1f} vs "
+                f"factored={t_rep['factored_pts_mse']:.1f} "
+                f"(gain={t_rep['settlement_pts_mse_gain_pct']:+.2f}%) "
+                f"pos={t_rep['pos_count']}"
+            )
     return "\n".join(lines)
 
 
-def _stage(b: Mapping[str, np.ndarray], sh: Any, with_b2: bool = False) -> dict[str, jax.Array]:
+def _stage(
+    b: Mapping[str, np.ndarray], sh: Any, with_b2: bool = False, with_tier: bool = False
+) -> dict[str, jax.Array]:
     d: dict[str, Any] = {"tok": b["tok_pub"], "ev": b["events_u32"], "el": b["event_lens"]}
     d.update(b1=b["b1_cd1_u8"], hm=b["hero_mask"])
     if "tok_ext" in b:
@@ -655,11 +948,22 @@ def _stage(b: Mapping[str, np.ndarray], sh: Any, with_b2: bool = False) -> dict[
     if with_b2:
         d["b2w"] = u64_to_u32_pair_np(b["b2_wait_u64"])
         d["b2d"] = u64_to_u32_pair_np(b["b2_danger_u64"])
+    if with_tier and "ron_tier_u8" in b:
+        d["rtier"] = b["ron_tier_u8"]
+        d["rhm"] = np.asarray(b["hero_mask"], np.bool_) & (
+            np.asarray(b["ron_valid_u8"], np.uint8) > 0
+        )
     return jax.device_put(d, sh)
 
 
 def _eval_batch(
-    ejit: Any, hp: Any, arms: Any, b: Mapping[str, np.ndarray], acc: dict[str, Any], sh: Any
+    ejit: Any,
+    hp: Any,
+    arms: Any,
+    b: Mapping[str, np.ndarray],
+    acc: dict[str, Any],
+    sh: Any,
+    tier_acc: TierHeadEvalAccum | None = None,
 ) -> None:
     res = jax.device_get(ejit(hp, arms, _stage(b, sh)))
     for nm in _ARMS:
@@ -668,6 +972,13 @@ def _eval_batch(
             pt, qc, b["b2_wait_u64"], b["opp_meld_counts"], b["opp_riichi"], b["hero_mask"]
         )
         acc[nm].update_danger_b1(pd, b["b2_danger_u64"], float(b1k), b["hero_mask"])
+    if tier_acc is not None and _TIER_ARM in res and "ron_tier_u8" in b:
+        q_tier = res[_TIER_ARM]
+        pd_ref = res[_ARMS[2]][2]
+        r_mask = np.asarray(b["hero_mask"], np.bool_) & (
+            np.asarray(b["ron_valid_u8"], np.uint8) > 0
+        )
+        tier_acc.update(q_tier, pd_ref, b["ron_tier_u8"], b["ron_pts_f32"], r_mask)
 
 
 class _MultiPolicyStream:
@@ -682,6 +993,7 @@ class _MultiPolicyStream:
     ) -> None:
         bs, wv, sh = int(args.batch_size), int(args.wire_version), ctx["sh"]
         self.bc, self.wv, self.sh, self.temp = bs, wv, sh, float(temp)
+        self.mext, self.sp_tier = mext, ctx.get("sp_tier")
         self.infs, self.cfgs = ctx["p_infs"], ctx["p_cfgs"]
         self.lane_pol = build_persistent_lane_policy_table(bs, len(self.infs) - 1)
         self.buckets = tuple(sorted({b for b in (64, 128, 256, 384, bs) if b <= bs} | {bs}))
@@ -716,6 +1028,12 @@ class _MultiPolicyStream:
                 rec["event_lens"] = rec["event_lens"].astype(np.int32)
                 if v73:
                     rec["tok_ext"] = np.asarray(v["tok_ext_u16"])[hi].copy()
+                if self.sp_tier is not None:
+                    sbl = [self.pool.get_state_bytes(0, int(gi)) for gi in hi]
+                    ts = self.mext.compute_true_ron_settlement_batch(self.sp_tier, sbl, True)
+                    rec["ron_tier_u8"] = np.asarray(ts["ron_tier_u8"], np.uint8).copy()
+                    rec["ron_pts_f32"] = np.asarray(ts["ron_pts_f32"], np.float32).copy()
+                    rec["ron_valid_u8"] = np.asarray(ts["valid_u8"], np.uint8).copy()
                 self._buf.push(rec)
         aid_bk = np.asarray(v["cand_action_id_bk"], np.int32)
         ch = np.zeros(self.bc, np.int32)
@@ -779,11 +1097,16 @@ def _eval_ood_ext(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, An
     act_fn = _act_jit(ctx["cfg"], ctx["ops"], 0.0)
     rng0 = jax.device_put(jax.random.PRNGKey(0), ctx["sh"])
     acc = {k: BeliefProbeEvalAccum() for k in _ARMS}
+    t_acc = (
+        TierHeadEvalAccum(ctx["tier_mean_pts"], float(ctx["tier_global_mean_pts"]))
+        if ctx.get("train_tier_head", False)
+        else None
+    )
     buf, done_b, max_b = _BatchBuf(bs), [0], int(args.ood_max_batches)
 
     def _flush(pad: bool = False) -> None:
         while (max_b <= 0 or done_b[0] < max_b) and (b := buf.pop(pad)) is not None:
-            _eval_batch(ctx["eval_jit"], ctx["hp"], ctx["arms"], b, acc, ctx["sh"])
+            _eval_batch(ctx["eval_jit"], ctx["hp"], ctx["arms"], b, acc, ctx["sh"], t_acc)
             done_b[0] += 1
 
     def _sel(ci: int, prep: dict[str, Any]) -> np.ndarray:
@@ -831,6 +1154,11 @@ def _eval_ood_ext(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, An
                 rec["b2_wait_u64"], rec["b2_danger_u64"] = bw[ok].copy(), bd[ok].copy()
                 if "te" in inp:
                     rec["tok_ext"] = inp["te"][:nh][ok].copy()
+                if t_acc is not None:
+                    ts = ctx["mext"].compute_true_ron_settlement_batch(sp, sbl, True)
+                    rec["ron_tier_u8"] = np.asarray(ts["ron_tier_u8"], np.uint8)[ok].copy()
+                    rec["ron_pts_f32"] = np.asarray(ts["ron_pts_f32"], np.float32)[ok].copy()
+                    rec["ron_valid_u8"] = np.asarray(ts["valid_u8"], np.uint8)[ok].copy()
                 buf.push(rec)
                 _flush(False)
         return ch
@@ -844,7 +1172,10 @@ def _eval_ood_ext(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, An
         hero_action_selector=_sel,
     )
     _flush(True)
-    return {k: v.finalize() for k, v in acc.items()}
+    out_ood = {k: v.finalize() for k, v in acc.items()}
+    if t_acc is not None:
+        out_ood[_TIER_ARM] = t_acc.finalize()
+    return out_ood
 
 
 def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
@@ -890,6 +1221,9 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
     )
     a1_p = {k: actor_raw[k] for k in BELIEF_KEYS}
     a2_p, a3_p = ({k: jnp.array(actor_raw[k], copy=True) for k in BELIEF_KEYS} for _ in range(2))
+    train_tier = bool(getattr(args, "train_tier_head", False))
+    a4_p = jax.device_put(init_tier_head_params(int(actor_cfg.width)), sh) if train_tier else None
+    a4_o = init_probe_opt_state(a4_p) if a4_p is not None else None
     st: tuple[Any, ...] = (a2_p, init_probe_opt_state(a2_p), a3_p, init_probe_opt_state(a3_p))
     a1_wb = rt.resolve_b2_logit_bias(hero_meta=base_meta)
     a1_db = rt.resolve_b2_danger_logit_bias(hero_meta=base_meta)
@@ -909,13 +1243,33 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
         return lax.stop_gradient(rt.unpack_encoded_b39(raw_e, int(bd["tok"].shape[0])))
 
     @jax.jit
-    def _step(pf: Any, s4: tuple[Any, ...], bd: dict[str, jax.Array], lr: jax.Array):
-        return probe_train_step_on_enc(
-            *s4, _enc(pf, bd), bd["b1"], bd["b2w"], bd["b2d"], bd["hm"], lr, **tr_kw
+    def _step(
+        pf: Any,
+        s4: tuple[Any, ...],
+        a4_st: tuple[ParamsDict, ProbeOptState] | None,
+        bd: dict[str, jax.Array],
+        lr: jax.Array,
+    ):
+        enc = _enc(pf, bd)
+        p2, o2, p3, o3, m = probe_train_step_on_enc(
+            *s4, enc, bd["b1"], bd["b2w"], bd["b2d"], bd["hm"], lr, **tr_kw
         )
+        if a4_st is not None:
+            p4, o4, m4 = tier_train_step_on_enc(
+                a4_st[0],
+                a4_st[1],
+                enc,
+                bd["rtier"],
+                bd["rhm"],
+                lr,
+                wd=float(args.wd),
+                grad_clip=float(args.grad_clip),
+            )
+            return (p2, o2, p3, o3), (p4, o4), {**m, **m4}
+        return (p2, o2, p3, o3), None, m
 
     @jax.jit
-    def _eval(pf: Any, arms: tuple[ParamsDict, ParamsDict, ParamsDict], bd: dict[str, jax.Array]):
+    def _eval(pf: Any, arms: tuple[Any, ...], bd: dict[str, jax.Array]):
         enc, out = _enc(pf, bd), {}
         specs = (
             (_ARMS[0], arms[0], a1_nwm, a1_wb, a1_db),
@@ -931,34 +1285,79 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
             )
             pd = jax.nn.sigmoid(b2d_l.astype(jnp.float32) + jnp.float32(db))
             out[nm] = (pt, qc, pd, b1_kl_loss(b1_l, bd["b1"], bd["hm"]))
+        if len(arms) >= 4 and arms[3] is not None:
+            out[_TIER_ARM] = tier_probs_from_logits(tier_head_forward(arms[3], enc))
         return out
 
     burn_in = int(getattr(args, "burn_in_steps", 48))
-    s_ctx = {"sh": sh, "p_infs": p_infs, "p_cfgs": p_cfgs, "ops_d": ops_d}
+    sp_tier = (
+        rt.create_belief_search_pool(
+            mext,
+            args.tables_dir,
+            batch_size=int(args.batch_size),
+            num_threads=int(args.num_threads),
+            wire_version=wv,
+            num_slots=1,
+        )
+        if train_tier
+        else None
+    )
+    s_ctx = {"sh": sh, "p_infs": p_infs, "p_cfgs": p_cfgs, "ops_d": ops_d, "sp_tier": sp_tier}
     tr_s = _MultiPolicyStream(mext, args, args.train_seed, s_ctx, args.rollout_temp, burn_in)
+    tier_stats = TierStatsAccum() if train_tier else None
+    a4_st: tuple[ParamsDict, ProbeOptState] | None = (
+        (a4_p, a4_o) if (a4_p is not None and a4_o is not None) else None
+    )
     t0, last_m, n_steps = time.monotonic(), {}, int(args.train_steps)
     for i in range(1, n_steps + 1):
         lr_v = cosine_lr(
             i, n_steps, float(args.peak_lr), float(args.min_lr), int(args.warmup_steps)
         )
-        *st_l, md = _step(
-            hp, st, _stage(tr_s.next_batch(), sh, True), jax.device_put(jnp.float32(lr_v), sh)
+        b_tr = tr_s.next_batch()
+        if tier_stats is not None:
+            r_m = np.asarray(b_tr["hero_mask"], np.bool_) & (
+                np.asarray(b_tr["ron_valid_u8"], np.uint8) > 0
+            )
+            tier_stats.update(b_tr["ron_tier_u8"], b_tr["ron_pts_f32"], r_m)
+        st, a4_st, md = _step(
+            hp,
+            st,
+            a4_st,
+            _stage(b_tr, sh, True, with_tier=train_tier),
+            jax.device_put(jnp.float32(lr_v), sh),
         )
-        st = tuple(st_l)
         if i == 1 or i % max(1, int(args.log_every)) == 0 or i == n_steps:
             last_m = {k: float(v) for k, v in jax.device_get(md).items()}
+            t_msg = f" tier_ce={last_m['arm4_tier_loss']:.4f}" if "arm4_tier_loss" in last_m else ""
             print(
                 f"[belief-probe-v8] step={i}/{n_steps} lr={lr_v:.2e} "
-                f"bce_w={last_m['arm2_wait_loss']:.4f} nwm_w={last_m['arm3_nwm_loss']:.4f} "
-                f"t={time.monotonic() - t0:.1f}s",
+                f"bce_w={last_m['arm2_wait_loss']:.4f} nwm_w={last_m['arm3_nwm_loss']:.4f}"
+                f"{t_msg} t={time.monotonic() - t0:.1f}s",
                 flush=True,
             )
 
+    tier_mean_pts: np.ndarray | None = None
+    tier_global_mean_pts = float(DEFAULT_TIER_MEAN_PTS[2])
+    if tier_stats is not None:
+        tier_mean_pts, tier_global_mean_pts = tier_stats.finalize()
+
     va_s = _MultiPolicyStream(mext, args, args.val_seed, s_ctx, 0.0, burn_in)
-    va_acc, arms_t = {k: BeliefProbeEvalAccum() for k in _ARMS}, (a1_p, st[0], st[2])
+    va_acc = {k: BeliefProbeEvalAccum() for k in _ARMS}
+    va_t_acc = (
+        TierHeadEvalAccum(tier_mean_pts, tier_global_mean_pts)
+        if (train_tier and tier_mean_pts is not None)
+        else None
+    )
+    arms_t: tuple[Any, ...] = (
+        (a1_p, st[0], st[2], a4_st[0])
+        if (train_tier and a4_st is not None)
+        else (a1_p, st[0], st[2])
+    )
     for _ in range(int(args.val_batches)):
-        _eval_batch(_eval, hp, arms_t, va_s.next_batch(), va_acc, sh)
+        _eval_batch(_eval, hp, arms_t, va_s.next_batch(), va_acc, sh, va_t_acc)
     val_report = {k: v.finalize() for k, v in va_acc.items()}
+    if va_t_acc is not None:
+        val_report[_TIER_ARM] = va_t_acc.finalize()
     if int(args.val_batches) >= 8 and val_report["arm1_control"]["tenpai"]["riichi"]["count"] == 0:
         raise RuntimeError(
             "Validation produced 0 opponent-Riichi seats across "
@@ -974,6 +1373,11 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
         args.out_dir,
         bce_wait_pos_weight=float(args.bce_wait_pos_weight),
     )
+    tier_p: Path | None = None
+    if train_tier and a4_st is not None:
+        tier_p = save_tier_probe_checkpoint(
+            actor_raw, actor_cfg, base_meta, trunk_sha, st[2], a4_st[0], args.out_dir
+        )
     report: dict[str, Any] = {
         "actor_ckpt": str(args.actor_ckpt),
         "opp_ckpts": opp_paths,
@@ -983,14 +1387,26 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
         "batch_size": int(args.batch_size),
         "burn_in_steps": burn_in,
         "refresh_b1": bool(args.refresh_b1),
+        "train_tier_head": train_tier,
         "trunk_sha256": trunk_sha,
         "belief_bce_ckpt": str(bce_p),
         "belief_nwm_ckpt": str(nwm_p),
         "train_final": last_m,
         "val": val_report,
     }
+    if tier_p is not None:
+        report["belief_nwm_tier_ckpt"] = str(tier_p)
     if str(args.ood_opp_type).strip() and str(args.ood_opp_ckpt).strip():
-        ood_ctx = {"mext": mext, "cfg": actor_cfg, "actor_raw": actor_raw, "hp": hp, "arms": arms_t}
+        ood_ctx: dict[str, Any] = {
+            "mext": mext,
+            "cfg": actor_cfg,
+            "actor_raw": actor_raw,
+            "hp": hp,
+            "arms": arms_t,
+            "train_tier_head": train_tier,
+            "tier_mean_pts": tier_mean_pts,
+            "tier_global_mean_pts": tier_global_mean_pts,
+        }
         ood_ctx.update(eval_jit=_eval, ops=actor_ops, dev=dev, sh=sh, is_cpu=is_cpu)
         report["ood"] = _eval_ood_ext(args, ood_ctx)
     _atomic_write_json(Path(args.out_dir) / "calibration_report.json", report)
@@ -1021,6 +1437,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     for fl, df in (("--bce-wait-pos-weight", 4.0), ("--b1-weight", 1.0), ("--rollout-temp", 0.0)):
         ap.add_argument(fl, type=float, default=df)
     ap.add_argument("--refresh-b1", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--train-tier-head", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--ood-opp-type", default="", choices=_OOD_TYPES)
     ap.add_argument("--ood-opp-ckpt", default="")
     ap.add_argument("--ood-opp-fp32", action="store_true")

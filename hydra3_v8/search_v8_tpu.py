@@ -37,9 +37,11 @@ from hydra3_v8._runtime import (
     build_shortlist_np,
     build_v8_summary_dict,
     create_belief_search_pool,
+    detect_oorasu_4th_must_push_np,
     detect_pool_num_slots,
     detect_s4w_roots_np,
     ensure_tpu_import_path,
+    extract_shortlist_tile_faces_np,
     extract_top2_cand_tile_mask_np,
     extract_zero_risk_np,
     fetch_hero_riichi_snaps,
@@ -49,6 +51,7 @@ from hydra3_v8._runtime import (
     make_root_actor_wrapper,
     make_sb_actor_wrapper,
     paired_crn_se_vs_prior_np,
+    parse_dep_phys_gamma,
     pick_bucket,
     plan_adaptive_k_stages,
     plan_model_grouped_crn_waves,
@@ -67,6 +70,31 @@ from hydra3_v8._runtime import (
 _VALID_OPP_TYPES: tuple[str, ...] = ("mortal0308", "epsilon760", "hydra711", "v72")
 _XPROF_START_TICK: int = 25
 _XPROF_STOP_TICK: int = 45
+_MASK64: int = (1 << 64) - 1
+
+
+def _make_root_copy_id(cohort_idx: int, lane_id: int, seq_c: int) -> int:
+    """Deterministic collision-free 31-bit CRN `copy_idx` invariant to cohort merging."""
+    return ((int(cohort_idx) & 1) << 30) | ((int(lane_id) & 0xFFF) << 18) | (int(seq_c) & 0x3FFFF)
+
+
+def _concat_pad_hero_arrays(
+    arrays: Sequence[np.ndarray],
+    counts: Sequence[int],
+    b_pad: int,
+    pad_val: float = 0,
+) -> np.ndarray:
+    """Concatenate per-cohort `[n_c, ...]` hero slices along axis 0 and pad to `b_pad`."""
+    first = np.asarray(arrays[0])
+    out = np.empty((int(b_pad), *first.shape[1:]), dtype=first.dtype)
+    off = 0
+    for arr, n_c in zip(arrays, counts):
+        if n_c > 0:
+            out[off : off + n_c] = np.asarray(arr)[:n_c]
+            off += n_c
+    if off < int(b_pad):
+        out[off:] = pad_val
+    return out
 
 
 @dataclass(frozen=True)
@@ -93,11 +121,13 @@ class V8SearchConfig:
     stratify_defensive: bool = False
     collapse_red5_dominated: bool = False
     prior_kl_floor: float = 0.0
+    oorasu_4th_kl_guard: bool = False
     min_prior: float = 0.01
     max_rollout_ply: int = 256
     seq_halving: bool = False
     agari_certified: bool = True
     sqmc_stage0: bool = False
+    cube_compress: bool = False
     constructive_tenpai: bool = False
     adaptive_k: bool = False
     adaptive_alpha: float = 0.05
@@ -108,6 +138,7 @@ class V8SearchConfig:
     infonce_ckpt: str = ""
     k_prop: int = 192
     infonce_temp: float = 1.0
+    dep_phys_gamma: tuple[float, ...] = ()
     oracle_belief: bool = False
     num_threads: int = 18
     json_out: str = ""
@@ -118,6 +149,7 @@ class V8SearchConfig:
             g = int(self.games)
             eff = 1024 if g >= 2048 else min(1024, max(1, g // 2))
             object.__setattr__(self, "cohort_batch", eff)
+        object.__setattr__(self, "dep_phys_gamma", parse_dep_phys_gamma(self.dep_phys_gamma))
 
     def ext_opp_type(self) -> str:
         ot = str(self.opp_type).strip().lower()
@@ -352,7 +384,7 @@ class V8SearchEngine:
     hero_buckets: tuple[int, ...] = ()
     telemetry: V8SearchTelemetry = field(default_factory=V8SearchTelemetry)
     sb_actor_fn: Callable[..., dict[str, Any]] | None = None
-    _call_seq: int = 0
+    _cohort_call_seq: dict[int, int] = field(default_factory=dict)
     _bf16_dtype: np.dtype[Any] | None = None
     _h2d_exec: ThreadPoolExecutor | None = field(default=None, init=False)
     _phys_exec: ThreadPoolExecutor | None = field(default=None, init=False)
@@ -369,7 +401,10 @@ class V8SearchEngine:
         self._has_fused_step_pack = hasattr(self.sp, "step_wave_and_pack_pub")
         if (not self.is_cpu) and (self.sharding is not None):
             self._h2d_exec = ThreadPoolExecutor(max_workers=2, thread_name_prefix="v8-h2d")
-        if self.infonce_use_physics and float(self.cfg.safebayes_eta) > 0.0:
+        has_dep_g = bool(self.cfg.dep_phys_gamma) and any(x != 0.0 for x in self.cfg.dep_phys_gamma)
+        if (self.infonce_use_physics or has_dep_g or bool(self.cfg.cube_compress)) and float(
+            self.cfg.safebayes_eta
+        ) > 0.0:
             self._phys_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v8-phys")
 
     def close(self) -> None:
@@ -401,6 +436,7 @@ class V8SearchEngine:
         cand_tile_mask: np.ndarray | None = None,
         snaps_bytes: np.ndarray | None = None,
         snap_mask: np.ndarray | None = None,
+        shortlist_tile_faces: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return sample_hard_worlds(
             cfg=self.cfg,
@@ -425,6 +461,7 @@ class V8SearchEngine:
             hero_buckets=self.hero_buckets,
             sb_actor_fn=self.sb_actor_fn,
             phys_exec=self._phys_exec,
+            shortlist_tile_faces=shortlist_tile_faces,
         )
 
     def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
@@ -495,6 +532,7 @@ class V8SearchEngine:
         wave_seed: int,
         q_acc: list[np.ndarray],
         on_wave_done: Callable[[PlannedWave], Sequence[PlannedWave]] | None = None,
+        root_copy_ids: np.ndarray | None = None,
     ) -> None:
         if not initial_waves:
             return
@@ -535,7 +573,8 @@ class V8SearchEngine:
                 local_cols = w_cols - world_col_offset if world_col_offset != 0 else w_cols
                 g_w = int(w.root_ids.size)
                 src_kw = np.ascontiguousarray(np.broadcast_to(w_cols[None, :], (g_w, k_w)))
-                copy_i = np.ascontiguousarray(np.broadcast_to(w.root_ids[:, None], (g_w, k_w)))
+                c_ids = w.root_ids if root_copy_ids is None else root_copy_ids[w.root_ids]
+                copy_i = np.ascontiguousarray(np.broadcast_to(c_ids[:, None], (g_w, k_w)))
                 sb_w = [sb_list[int(r)] for r in w.root_ids.tolist()]
                 w_arr = np.ascontiguousarray(worlds_all[w.root_ids][:, local_cols], dtype=np.uint8)
                 wv_arr = np.ascontiguousarray(wv_all[w.root_ids][:, local_cols], dtype=np.uint8)
@@ -681,6 +720,7 @@ class V8SearchEngine:
         q_acc: list[np.ndarray],
         *,
         is_s4w_hard: np.ndarray | None = None,
+        root_copy_ids: np.ndarray | None = None,
     ) -> None:
         waves = plan_model_grouped_crn_waves(
             root_cpos,
@@ -692,45 +732,39 @@ class V8SearchEngine:
             self.rollout_buckets,
             is_s4w_hard=is_s4w_hard,
         )
-        self._run_wave_scheduler(sb_list, worlds_st, wv_st, w_s, waves, wave_seed, q_acc)
-
-    def select_cohort_actions(self, cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
-        """Select Hero actions for one `ExtEvalPool` cohort tick via God-Equation search."""
-        n_hero = int(prep.get("n_hero", 0))
-        if n_hero <= 0:
-            return np.zeros((0,), dtype=np.int32)
-        tok = np.asarray(prep["hero_tok_pad128_u16"])
-        lc_f = np.array(prep["hero_legal_counts"], dtype=np.int32, copy=True)
-        if n_hero < lc_f.shape[0]:
-            lc_f[n_hero:] = 1
-        t_ext = np.asarray(prep["hero_tok_ext_u16"]) if "hero_tok_ext_u16" in prep else None
-        c_feat = np.asarray(prep["hero_cand_feat_u16"]) if "hero_cand_feat_u16" in prep else None
-        fwd = self.root_actor_fn(
-            tok,
-            np.asarray(prep["hero_events_u32"]),
-            np.asarray(prep["hero_event_lens"], dtype=np.int32),
-            np.asarray(prep["hero_desc_bk"]),
-            lc_f,
-            t_ext,
-            c_feat,
+        self._run_wave_scheduler(
+            sb_list,
+            worlds_st,
+            wv_st,
+            w_s,
+            waves,
+            wave_seed,
+            q_acc,
+            root_copy_ids=root_copy_ids,
         )
-        fetch_keys = (
-            ("action_logits", "b1_probs", "b2_wait_probs", "b2_danger_probs")
-            if self.cfg.inject_safe_shortlist
-            else ("action_logits", "b1_probs", "b2_wait_probs")
-        )
-        fetch = {k: fwd[k] for k in fetch_keys if k in fwd}
-        if self.sharding is None:
-            host = fetch
-        else:
-            import jax
 
-            host = jax.device_get(fetch)
-        logits = np.asarray(host["action_logits"], dtype=np.float32)[:n_hero]
-        lc = lc_f[:n_hero]
-        desc_h = np.asarray(prep["hero_desc_bk"])[:n_hero]
-        tok_h = tok[:n_hero]
+    def _next_cohort_seed(self, cohort_idx: int) -> tuple[int, int]:
+        c_i = int(cohort_idx)
+        seq_c = self._cohort_call_seq.get(c_i, 0) + 1
+        self._cohort_call_seq[c_i] = seq_c
+        seed_c = (
+            int(self.cfg.seed) ^ ((c_i + 1) * 0xBF58476D1CE4E5B9) ^ (seq_c * 0x9E3779B97F4A7C15)
+        ) & _MASK64
+        return seq_c, seed_c
 
+    def _prepare_cohort_hard_roots(
+        self,
+        cohort_idx: int,
+        n_hero: int,
+        tok_h: np.ndarray,
+        desc_h: np.ndarray,
+        lc: np.ndarray,
+        logits: np.ndarray,
+        b1_all: np.ndarray | None,
+        b2_wait_all: np.ndarray | None,
+        b2_danger_all: np.ndarray | None,
+        enc_all: Any | None,
+    ) -> tuple[np.ndarray, dict[str, Any] | None]:
         eff_logits, chosen, has_ct, eff_cnt = apply_root_agari_and_twin_gate_np(
             logits,
             desc_h,
@@ -748,11 +782,6 @@ class V8SearchEngine:
             if (self.cfg.inject_safe_shortlist or self.cfg.stratify_defensive)
             else None
         )
-        b2_danger_h = (
-            np.asarray(host["b2_danger_probs"], dtype=np.float32)[:n_hero]
-            if "b2_danger_probs" in host
-            else None
-        )
         h_slots_l, h_cands, h_lps, n_inj = select_hard_turn_shortlists_np(
             eff_logits,
             desc_h,
@@ -767,51 +796,87 @@ class V8SearchEngine:
             inject_safe_shortlist=self.cfg.inject_safe_shortlist,
             stratify_defensive=self.cfg.stratify_defensive,
             zero_risk_3x34=zero_risk_h,
-            b2_danger_3x34=b2_danger_h,
+            b2_danger_3x34=b2_danger_all,
         )
         n_hard = len(h_slots_l)
         if n_hard == 0:
-            return chosen
+            return chosen, None
         self.telemetry.hard_turns += n_hard
         self.telemetry.safe_shortlist_injections += n_inj
-        if float(self.cfg.prior_kl_floor) < 0.0:
-            h_lps = [apply_prior_kl_floor_np(lp, self.cfg.prior_kl_floor) for lp in h_lps]
 
         h_slots = np.asarray(h_slots_l, dtype=np.int32)
+        if float(self.cfg.prior_kl_floor) < 0.0:
+            if self.cfg.oorasu_4th_kl_guard:
+                skip_floor_m = detect_oorasu_4th_must_push_np(tok_h[h_slots])
+                h_lps = [
+                    apply_prior_kl_floor_np(
+                        lp, self.cfg.prior_kl_floor, skip_floor=bool(skip_floor_m[g])
+                    )
+                    for g, lp in enumerate(h_lps)
+                ]
+            else:
+                h_lps = [apply_prior_kl_floor_np(lp, self.cfg.prior_kl_floor) for lp in h_lps]
+
         sb_raw, aids_32 = self.eval_pool.get_hero_state_bytes_and_actions(cohort_idx, h_slots)
         sb_list, aids = [bytes(b) for b in sb_raw], np.asarray(aids_32, dtype=np.int32)
-        b1_h = np.asarray(host["b1_probs"], np.float32)[h_slots] if "b1_probs" in host else None
-        b2_h = (
-            np.asarray(host["b2_wait_probs"], np.float32)[h_slots]
-            if "b2_wait_probs" in host
-            else None
-        )
-        enc_h = fwd["encoded"][h_slots] if "encoded" in fwd else None
+        b1_h = b1_all[h_slots] if b1_all is not None else None
+        b2_h = b2_wait_all[h_slots] if b2_wait_all is not None else None
+        enc_h = enc_all[h_slots] if enc_all is not None else None
 
-        self._call_seq += 1
-        seed = (int(self.cfg.seed) ^ (self._call_seq * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
+        seq_c, seed_c = self._next_cohort_seed(cohort_idx)
         cand_mask = extract_top2_cand_tile_mask_np(desc_h[h_slots], h_cands)
+        sl_faces = extract_shortlist_tile_faces_np(desc_h[h_slots], h_cands)
         snaps_bytes, snap_mask = fetch_hero_riichi_snaps(
             self.eval_pool, cohort_idx, h_slots, self.cfg
         )
         worlds, wv, weights = self._sample_hard_worlds(
             sb_list,
-            tok[h_slots],
+            tok_h[h_slots],
             b1_h,
             b2_h,
             enc_h,
-            seed,
+            seed_c,
             cand_tile_mask=cand_mask,
             snaps_bytes=snaps_bytes,
             snap_mask=snap_mask,
+            shortlist_tile_faces=sl_faces,
         )
+        copy_ids = np.asarray(
+            [_make_root_copy_id(cohort_idx, int(si), seq_c) for si in h_slots_l], dtype=np.int32
+        )
+        is_s4w_hard = detect_s4w_roots_np(tok_h[h_slots])
+        return chosen, {
+            "h_slots": h_slots,
+            "h_cands": h_cands,
+            "h_lps": h_lps,
+            "sb_list": sb_list,
+            "aids": aids,
+            "worlds": worlds,
+            "wv": wv,
+            "weights": weights,
+            "copy_ids": copy_ids,
+            "is_s4w_hard": is_s4w_hard,
+        }
 
+    def _run_hard_roots_rollouts_and_select(
+        self,
+        sb_list: list[bytes],
+        aids: np.ndarray,
+        h_cands: list[np.ndarray],
+        h_lps: list[np.ndarray],
+        worlds: np.ndarray,
+        wv: np.ndarray,
+        weights: np.ndarray,
+        is_s4w_hard: np.ndarray,
+        root_copy_ids: np.ndarray,
+    ) -> list[int | None]:
+        n_hard = len(h_cands)
         k_tot = int(self.cfg.k_worlds)
         surv = [np.arange(int(c.size), dtype=np.int32) for c in h_cands]
         eval_surv = [s.copy() for s in surv]
         k_used = [0] * n_hard
         q_acc = [np.full((int(c.size), k_tot), np.nan, dtype=np.float64) for c in h_cands]
-        w_seed = (seed ^ 0x517CC1B727220A95) & ((1 << 64) - 1)
+        w_seed = (int(self.cfg.seed) ^ 0x517CC1B727220A95) & _MASK64
         if self.cfg.adaptive_k:
             stages = plan_adaptive_k_stages(self.cfg.adaptive_k_min, k_tot)
         else:
@@ -820,7 +885,6 @@ class V8SearchEngine:
             stages = tuple((ws, we) for ws, we, _ in sh_st)
 
         empty_i32 = np.zeros((0,), dtype=np.int32)
-        is_s4w_hard = detect_s4w_roots_np(tok_h[h_slots])
         has_e1 = bool(np.any(~is_s4w_hard))
         has_s4w = bool(np.any(is_s4w_hard))
         has_custom_stage_runner = "_run_stage_rollouts" in self.__dict__
@@ -893,7 +957,15 @@ class V8SearchEngine:
 
             init_waves = _plan_group_stage(0, 0) + _plan_group_stage(1, 0)
             self._run_wave_scheduler(
-                sb_list, worlds, wv, 0, init_waves, w_seed, q_acc, on_wave_done=_on_wave_done
+                sb_list,
+                worlds,
+                wv,
+                0,
+                init_waves,
+                w_seed,
+                q_acc,
+                on_wave_done=_on_wave_done,
+                root_copy_ids=root_copy_ids,
             )
         else:
             stage_s4w = (
@@ -914,7 +986,19 @@ class V8SearchEngine:
                 for g in active_g:
                     eval_surv[g] = surv[g].copy()
                     k_used[g] = w_e
-                if stage_s4w is not None:
+                if has_custom_stage_runner:
+                    self._run_stage_rollouts(
+                        sb_list,
+                        worlds[:, w_s:w_e],
+                        wv[:, w_s:w_e],
+                        s_cpos,
+                        s_cact,
+                        w_s,
+                        w_e,
+                        w_seed,
+                        q_acc,
+                    )
+                elif stage_s4w is not None:
                     self._run_stage_rollouts(
                         sb_list,
                         worlds[:, w_s:w_e],
@@ -926,6 +1010,7 @@ class V8SearchEngine:
                         w_seed,
                         q_acc,
                         is_s4w_hard=stage_s4w,
+                        root_copy_ids=root_copy_ids,
                     )
                 else:
                     self._run_stage_rollouts(
@@ -938,6 +1023,7 @@ class V8SearchEngine:
                         w_e,
                         w_seed,
                         q_acc,
+                        root_copy_ids=root_copy_ids,
                     )
                 if w_e == k_tot:
                     break
@@ -975,8 +1061,9 @@ class V8SearchEngine:
                             np.int32
                         )
 
+        selected: list[int | None] = [None] * n_hard
         for g in range(n_hard):
-            si, ku = int(h_slots[g]), k_used[g]
+            ku = k_used[g]
             wg = weights[g, :ku]
             if ku <= 0 or float(np.sum(wg)) <= 0.0:
                 self.telemetry.world_fallback_roots += 1
@@ -984,15 +1071,256 @@ class V8SearchEngine:
             s_fin = eval_surv[g] if self.cfg.adaptive_k else surv[g]
             dec = select_v8_search_action(h_lps[g][s_fin], q_acc[g][s_fin, :ku], wg, self.cfg.tau)
             best_g = int(s_fin[dec.best_m])
-            best_slot = int(h_cands[g][best_g])
-            if best_slot != int(chosen[si]):
-                self.telemetry.search_overrides += 1
-            chosen[si] = best_slot
+            selected[g] = int(h_cands[g][best_g])
             self.telemetry.ess_ratio_sum += dec.ess_ratio
             self.telemetry.jensen_gap_sum += dec.jensen_gap
             self.telemetry.crn_se_sum += paired_crn_se_vs_prior_np(q_acc[g][:, :ku], best_g, wg)
             self.telemetry.adaptive_k_worlds_used_sum += ku
+        return selected
+
+    def select_cohort_actions(self, cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
+        """Select Hero actions for one `ExtEvalPool` cohort tick via God-Equation search."""
+        n_hero = int(prep.get("n_hero", 0))
+        if n_hero <= 0:
+            return np.zeros((0,), dtype=np.int32)
+        tok = np.asarray(prep["hero_tok_pad128_u16"])
+        lc_f = np.array(prep["hero_legal_counts"], dtype=np.int32, copy=True)
+        if n_hero < lc_f.shape[0]:
+            lc_f[n_hero:] = 1
+        t_ext = np.asarray(prep["hero_tok_ext_u16"]) if "hero_tok_ext_u16" in prep else None
+        c_feat = np.asarray(prep["hero_cand_feat_u16"]) if "hero_cand_feat_u16" in prep else None
+        fwd = self.root_actor_fn(
+            tok,
+            np.asarray(prep["hero_events_u32"]),
+            np.asarray(prep["hero_event_lens"], dtype=np.int32),
+            np.asarray(prep["hero_desc_bk"]),
+            lc_f,
+            t_ext,
+            c_feat,
+        )
+        fetch_keys = (
+            ("action_logits", "b1_probs", "b2_wait_probs", "b2_danger_probs")
+            if self.cfg.inject_safe_shortlist
+            else ("action_logits", "b1_probs", "b2_wait_probs")
+        )
+        fetch = {k: fwd[k] for k in fetch_keys if k in fwd}
+        if self.sharding is None:
+            host = fetch
+        else:
+            import jax
+
+            host = jax.device_get(fetch)
+        logits = np.asarray(host["action_logits"], dtype=np.float32)[:n_hero]
+        b1_all = (
+            np.asarray(host["b1_probs"], dtype=np.float32)[:n_hero] if "b1_probs" in host else None
+        )
+        b2_w_all = (
+            np.asarray(host["b2_wait_probs"], dtype=np.float32)[:n_hero]
+            if "b2_wait_probs" in host
+            else None
+        )
+        b2_d_all = (
+            np.asarray(host["b2_danger_probs"], dtype=np.float32)[:n_hero]
+            if "b2_danger_probs" in host
+            else None
+        )
+        enc_all = fwd["encoded"][:n_hero] if "encoded" in fwd else None
+
+        chosen, bundle = self._prepare_cohort_hard_roots(
+            cohort_idx,
+            n_hero,
+            tok[:n_hero],
+            np.asarray(prep["hero_desc_bk"])[:n_hero],
+            lc_f[:n_hero],
+            logits,
+            b1_all,
+            b2_w_all,
+            b2_d_all,
+            enc_all,
+        )
+        if bundle is None:
+            return chosen
+
+        selected = self._run_hard_roots_rollouts_and_select(
+            bundle["sb_list"],
+            bundle["aids"],
+            bundle["h_cands"],
+            bundle["h_lps"],
+            bundle["worlds"],
+            bundle["wv"],
+            bundle["weights"],
+            bundle["is_s4w_hard"],
+            bundle["copy_ids"],
+        )
+        h_slots = bundle["h_slots"]
+        for g, best_slot in enumerate(selected):
+            if best_slot is None:
+                continue
+            si = int(h_slots[g])
+            if best_slot != int(chosen[si]):
+                self.telemetry.search_overrides += 1
+            chosen[si] = best_slot
         return chosen
+
+    def select_merged_cohort_actions(
+        self, cohort_preps: Sequence[tuple[int, dict[str, Any]]]
+    ) -> list[np.ndarray]:
+        """Bit-exact merged dual-cohort God-Equation search sharing 1 root forward + 1 wave pass."""
+        n_entries = len(cohort_preps)
+        if n_entries == 0:
+            return []
+        active: list[tuple[int, int, dict[str, Any], int]] = [
+            (idx, int(c_idx), prep, int(prep.get("n_hero", 0)))
+            for idx, (c_idx, prep) in enumerate(cohort_preps)
+            if int(prep.get("n_hero", 0)) > 0
+        ]
+        results: list[np.ndarray] = [np.zeros((0,), dtype=np.int32) for _ in range(n_entries)]
+        if not active:
+            return results
+        if len(active) == 1:
+            idx0, c0, p0, _ = active[0]
+            results[idx0] = self.select_cohort_actions(c0, p0)
+            return results
+
+        n_h_tot = sum(n_h for _, _, _, n_h in active)
+        if self.hero_buckets and n_h_tot > int(self.hero_buckets[-1]):
+            for idx, c_idx, prep, _ in active:
+                results[idx] = self.select_cohort_actions(c_idx, prep)
+            return results
+
+        b_h = pick_bucket(n_h_tot, self.hero_buckets) if self.hero_buckets else n_h_tot
+        counts = [n_h for _, _, _, n_h in active]
+        tok_m = _concat_pad_hero_arrays(
+            [p["hero_tok_pad128_u16"] for _, _, p, _ in active], counts, b_h, 0
+        )
+        ev_m = _concat_pad_hero_arrays(
+            [p["hero_events_u32"] for _, _, p, _ in active], counts, b_h, 0
+        )
+        el_m = _concat_pad_hero_arrays(
+            [np.asarray(p["hero_event_lens"], dtype=np.int32) for _, _, p, _ in active],
+            counts,
+            b_h,
+            0,
+        )
+        db_m = _concat_pad_hero_arrays(
+            [p["hero_desc_bk"] for _, _, p, _ in active], counts, b_h, -1
+        )
+        lc_m = _concat_pad_hero_arrays(
+            [np.asarray(p["hero_legal_counts"], dtype=np.int32) for _, _, p, _ in active],
+            counts,
+            b_h,
+            1,
+        )
+        has_v73 = all(
+            ("hero_tok_ext_u16" in p) and ("hero_cand_feat_u16" in p) for _, _, p, _ in active
+        )
+        t_ext_m = (
+            _concat_pad_hero_arrays(
+                [p["hero_tok_ext_u16"] for _, _, p, _ in active], counts, b_h, 0
+            )
+            if has_v73
+            else None
+        )
+        c_feat_m = (
+            _concat_pad_hero_arrays(
+                [p["hero_cand_feat_u16"] for _, _, p, _ in active], counts, b_h, 0
+            )
+            if has_v73
+            else None
+        )
+
+        fwd = self.root_actor_fn(tok_m, ev_m, el_m, db_m, lc_m, t_ext_m, c_feat_m)
+        fetch_keys = (
+            ("action_logits", "b1_probs", "b2_wait_probs", "b2_danger_probs")
+            if self.cfg.inject_safe_shortlist
+            else ("action_logits", "b1_probs", "b2_wait_probs")
+        )
+        fetch = {k: fwd[k] for k in fetch_keys if k in fwd}
+        if self.sharding is None:
+            host = fetch
+        else:
+            import jax
+
+            host = jax.device_get(fetch)
+        logits_all = np.asarray(host["action_logits"], dtype=np.float32)[:n_h_tot]
+        b1_m = (
+            np.asarray(host["b1_probs"], dtype=np.float32)[:n_h_tot] if "b1_probs" in host else None
+        )
+        b2_w_m = (
+            np.asarray(host["b2_wait_probs"], dtype=np.float32)[:n_h_tot]
+            if "b2_wait_probs" in host
+            else None
+        )
+        b2_d_m = (
+            np.asarray(host["b2_danger_probs"], dtype=np.float32)[:n_h_tot]
+            if "b2_danger_probs" in host
+            else None
+        )
+        enc_m = fwd["encoded"][:n_h_tot] if "encoded" in fwd else None
+
+        sb_all: list[bytes] = []
+        h_cands_all: list[np.ndarray] = []
+        h_lps_all: list[np.ndarray] = []
+        aids_parts: list[np.ndarray] = []
+        worlds_parts: list[np.ndarray] = []
+        wv_parts: list[np.ndarray] = []
+        weights_parts: list[np.ndarray] = []
+        s4w_parts: list[np.ndarray] = []
+        copy_parts: list[np.ndarray] = []
+        scatter_map: list[tuple[int, int]] = []
+
+        off = 0
+        for out_idx, c_idx, _, n_h in active:
+            end = off + n_h
+            chosen_c, bundle = self._prepare_cohort_hard_roots(
+                c_idx,
+                n_h,
+                tok_m[off:end],
+                db_m[off:end],
+                lc_m[off:end],
+                logits_all[off:end],
+                b1_m[off:end] if b1_m is not None else None,
+                b2_w_m[off:end] if b2_w_m is not None else None,
+                b2_d_m[off:end] if b2_d_m is not None else None,
+                enc_m[off:end] if enc_m is not None else None,
+            )
+            results[out_idx] = chosen_c
+            if bundle is not None:
+                sb_all.extend(bundle["sb_list"])
+                h_cands_all.extend(bundle["h_cands"])
+                h_lps_all.extend(bundle["h_lps"])
+                aids_parts.append(bundle["aids"])
+                worlds_parts.append(bundle["worlds"])
+                wv_parts.append(bundle["wv"])
+                weights_parts.append(bundle["weights"])
+                s4w_parts.append(bundle["is_s4w_hard"])
+                copy_parts.append(bundle["copy_ids"])
+                for si in bundle["h_slots"].tolist():
+                    scatter_map.append((out_idx, int(si)))
+            off = end
+
+        if not sb_all:
+            return results
+
+        selected = self._run_hard_roots_rollouts_and_select(
+            sb_all,
+            np.concatenate(aids_parts, axis=0),
+            h_cands_all,
+            h_lps_all,
+            np.concatenate(worlds_parts, axis=0),
+            np.concatenate(wv_parts, axis=0),
+            np.concatenate(weights_parts, axis=0),
+            np.concatenate(s4w_parts, axis=0),
+            np.concatenate(copy_parts, axis=0),
+        )
+        for g, best_slot in enumerate(selected):
+            if best_slot is None:
+                continue
+            out_idx, si = scatter_map[g]
+            if best_slot != int(results[out_idx][si]):
+                self.telemetry.search_overrides += 1
+            results[out_idx][si] = best_slot
+        return results
 
 
 def evaluate_search_v8_tpu(
@@ -1050,10 +1378,12 @@ def evaluate_search_v8_tpu(
     print(
         f"[search-v8] V_GRP={vgrp_path} portfolio={len(portfolio_paths)} k={cfg.k_worlds} "
         f"M={cfg.shortlist_m} tau={cfg.tau} sh={cfg.seq_halving} ak={cfg.adaptive_k} "
-        f"cert={cfg.agari_certified} sqmc0={cfg.sqmc_stage0} ctenp={cfg.constructive_tenpai} "
+        f"cert={cfg.agari_certified} sqmc0={cfg.sqmc_stage0} cube={cfg.cube_compress} "
+        f"ctenp={cfg.constructive_tenpai} "
         f"sb_eta={cfg.safebayes_eta} t_thr={cfg.threat_margin_thr} "
         f"safe_sl={cfg.inject_safe_shortlist} strat_def={cfg.stratify_defensive} "
-        f"red5_dom={cfg.collapse_red5_dominated} kl_fl={cfg.prior_kl_floor} b2_bias={b2_bias:.4f}",
+        f"red5_dom={cfg.collapse_red5_dominated} kl_fl={cfg.prior_kl_floor} "
+        f"o4_klg={cfg.oorasu_4th_kl_guard} b2_bias={b2_bias:.4f}",
         flush=True,
     )
 
@@ -1089,21 +1419,39 @@ def evaluate_search_v8_tpu(
     xprof_dir = cfg.profile_xprof_dir.strip()
     state = {"tick": 0, "xprof": False, "t0": time.monotonic()}
 
-    def _hero_selector(cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
-        state["tick"] = int(state["tick"]) + 1
-        tick = int(state["tick"])
-        if xprof_dir and tick == _XPROF_START_TICK and not state["xprof"]:
-            Path(xprof_dir).mkdir(parents=True, exist_ok=True)
-            jax.profiler.start_trace(xprof_dir)
-            state["xprof"] = True
-        chosen = engine.select_cohort_actions(cohort_idx, prep)
-        if state["xprof"] and tick == _XPROF_STOP_TICK:
-            jax.profiler.stop_trace()
-            state["xprof"] = False
-        if tick == 1 or (tick % 50) == 0:
-            el = max(time.monotonic() - float(state["t0"]), 1.0e-3)
-            print_tick_progress(tick, el, engine.telemetry.to_dict())
-        return chosen
+    class _HeroSelectorAdapter:
+        def _begin_tick(self) -> int:
+            state["tick"] = int(state["tick"]) + 1
+            tick = int(state["tick"])
+            if xprof_dir and tick == _XPROF_START_TICK and not state["xprof"]:
+                Path(xprof_dir).mkdir(parents=True, exist_ok=True)
+                jax.profiler.start_trace(xprof_dir)
+                state["xprof"] = True
+            return tick
+
+        def _end_tick(self, tick: int) -> None:
+            if state["xprof"] and tick == _XPROF_STOP_TICK:
+                jax.profiler.stop_trace()
+                state["xprof"] = False
+            if tick == 1 or (tick % 50) == 0:
+                el = max(time.monotonic() - float(state["t0"]), 1.0e-3)
+                print_tick_progress(tick, el, engine.telemetry.to_dict())
+
+        def __call__(self, cohort_idx: int, prep: dict[str, Any]) -> np.ndarray:
+            tick = self._begin_tick()
+            chosen = engine.select_cohort_actions(cohort_idx, prep)
+            self._end_tick(tick)
+            return chosen
+
+        def select_merged_cohort_actions(
+            self, cohort_preps: Sequence[tuple[int, dict[str, Any]]]
+        ) -> list[np.ndarray]:
+            tick = self._begin_tick()
+            chosen_list = engine.select_merged_cohort_actions(cohort_preps)
+            self._end_tick(tick)
+            return chosen_list
+
+    _hero_selector = _HeroSelectorAdapter()
 
     try:
         raw_eval = evaluate_ext_tpu(
@@ -1161,11 +1509,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--collapse-red5-dominated", action=argparse.BooleanOptionalAction, default=False
     )
     ap.add_argument("--prior-kl-floor", type=float, default=0.0)
+    ap.add_argument("--oorasu-4th-kl-guard", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--min-prior", type=float, default=0.01)
     ap.add_argument("--max-rollout-ply", type=int, default=256)
     ap.add_argument("--seq-halving", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--agari-certified", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--sqmc-stage0", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--cube-compress", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--constructive-tenpai", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--adaptive-k", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--adaptive-alpha", type=float, default=0.05)
@@ -1176,6 +1526,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--infonce-ckpt", default="")
     ap.add_argument("--k-prop", type=int, default=192)
     ap.add_argument("--infonce-temp", type=float, default=1.0)
+    ap.add_argument("--dep-gamma", dest="dep_phys_gamma", default="")
     ap.add_argument("--oracle-belief", action="store_true")
     ap.add_argument("--num-threads", type=int, default=18)
     ap.add_argument("--json-out", default="")

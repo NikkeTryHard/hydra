@@ -241,7 +241,11 @@ def _unpack_world_physics_u32(
       - bit 2..3: `legal_ron_34[32..33]`
       - bit 4: `is_tenpai`, bit 5: `is_furiten`, bit 6: `has_ron_yaku`, bit 7: `is_riichi_opp`
       - bits 8..15: `shanten`, bits 16..23: `wait_live`, bits 24..31: `dora_plus_red`
-    - `word3`: reserved (0).
+    - `word3`: packed omote-only Ron base-point fields (0 if no legal Ron; intentionally unused
+      by this unpacker to preserve the existing InfoNCE checkpoint feature ABI):
+      - bits 0..1: `max_ron_tier`, bits 2..3: `mean_ron_tier`
+      - bits 4..13: `max_ron_bp_10`, bits 14..23: `mean_ron_bp_10`
+      - bits 24..27: `n_lr_waits`, bit 28: `has_yakuman`, bits 29..31: reserved (0).
 
     Returns `(can_win_34 [G, K, 3, 34], legal_ron_34 [G, K, 3, 34], phys_scalars [G, K, 3, 6])`.
     """

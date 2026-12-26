@@ -69,6 +69,7 @@ TOK_TILE_COL_IS_MIN_D_SH: int = 22
 TOK_HERO_SEAT_ROW: int = 34
 TOK_OPP_SEAT_SLICE: slice = slice(35, 38)
 TOK_SEAT_COL_IS_DEALER: int = 4
+TOK_SEAT_COL_RANK_4TH: int = 23
 TOK_SEAT_COL_RIICHI_V71: int = 26
 TOK_SEAT_COL_MELD_COUNT_V71: int = 32
 TOK_SEAT_COL_OPEN_MELD_COUNT: int = 33
@@ -501,6 +502,113 @@ def extract_top2_cand_tile_mask_np(
     return mask
 
 
+def extract_shortlist_tile_faces_np(
+    desc_bk_h: np.ndarray, h_cands: Sequence[np.ndarray], *, max_m: int = 4
+) -> np.ndarray:
+    """Build `[G, M]` int32 distinct shortlisted discard tile faces (`0..33`, `-1` for pad)."""
+    g_sz = len(h_cands)
+    m_cap = max(0, int(max_m))
+    if g_sz == 0 or m_cap == 0:
+        return np.full((g_sz, 0), -1, dtype=np.int32)
+    db = np.asarray(desc_bk_h, dtype=np.int32)
+    per_row: list[list[int]] = []
+    m_out = 0
+    for g, cs in enumerate(h_cands):
+        row_f: list[int] = []
+        seen_f: set[int] = set()
+        for slot in np.asarray(cs, dtype=np.int32).tolist():
+            kind = int(db[g, slot, DESC_COL_KIND])
+            face = int(db[g, slot, DESC_COL_PRIMARY_FACE])
+            if (
+                kind in (KIND_DISCARD, KIND_TSUMOGIRI, KIND_RIICHI_DISCARD)
+                and 0 <= face < 34
+                and face not in seen_f
+            ):
+                seen_f.add(face)
+                row_f.append(face)
+                if len(row_f) >= m_cap:
+                    break
+        per_row.append(row_f)
+        m_out = max(m_out, len(row_f))
+    faces = np.full((g_sz, m_out), -1, dtype=np.int32)
+    for g, row_f in enumerate(per_row):
+        if row_f:
+            faces[g, : len(row_f)] = row_f
+    return faces
+
+
+def _tile_mask_to_shortlist_faces_np(cand_tile_mask: np.ndarray, *, max_m: int = 4) -> np.ndarray:
+    """Convert `[G, 34]` candidate tile mask into `[G, M]` int32 tile faces (`-1` padded)."""
+    cm = np.asarray(cand_tile_mask)
+    g_sz = int(cm.shape[0])
+    m_cap = max(0, int(max_m))
+    if g_sz == 0 or m_cap == 0:
+        return np.full((g_sz, 0), -1, dtype=np.int32)
+    rows_faces = [np.flatnonzero(cm[g] > 0.5)[:m_cap] for g in range(g_sz)]
+    m_out = max((int(r.size) for r in rows_faces), default=0)
+    out = np.full((g_sz, m_out), -1, dtype=np.int32)
+    for g, r in enumerate(rows_faces):
+        if r.size > 0:
+            out[g, : int(r.size)] = r.astype(np.int32)
+    return out
+
+
+def cube_compress_two_stage_packed_np(
+    w_raw: np.ndarray,
+    wv_raw: np.ndarray,
+    lw_final: np.ndarray,
+    phys_u32: np.ndarray,
+    tok_h: np.ndarray,
+    k_w: int,
+    seed_u64: int,
+    *,
+    temp: float = 1.0,
+    shortlist_tile_faces: np.ndarray | None = None,
+    cand_tile_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Run two-stage `K_prop -> k0 + k1` moment-preserving compression and pack `[G, k_w]`."""
+    from hydra3_v8.balanced_compress import (
+        build_mahjong_compression_features_np,
+        compress_worlds_two_stage_np,
+    )
+
+    g_cnt = int(w_raw.shape[0])
+    k0 = int(k_w) // 2
+    k1 = int(k_w) - k0
+    if shortlist_tile_faces is not None:
+        sl_faces = shortlist_tile_faces
+    elif cand_tile_mask is not None:
+        sl_faces = _tile_mask_to_shortlist_faces_np(cand_tile_mask, max_m=4)
+    else:
+        sl_faces = np.full((g_cnt, 0), -1, dtype=np.int32)
+    phi = build_mahjong_compression_features_np(
+        w_raw,
+        phys_u32,
+        tok_h,
+        sl_faces,
+        max_features=min(31, max(0, min(k0, k1) - 1)),
+    )
+    res = compress_worlds_two_stage_np(
+        w_raw,
+        wv_raw,
+        lw_final,
+        phi,
+        k_stage0=k0,
+        k_stage1=k1,
+        seed=(int(seed_u64) ^ 0x43554245) & ((1 << 64) - 1),
+        temp=float(temp),
+    )
+    w_out = np.ascontiguousarray(
+        np.concatenate([res.worlds_stage0, res.worlds_stage1], axis=1), dtype=np.uint8
+    )
+    wt_out = np.ascontiguousarray(
+        np.concatenate([0.5 * res.w_stage0, 0.5 * res.w_stage1], axis=1), dtype=np.float64
+    )
+    wv_cat = np.concatenate([res.wv_stage0, res.wv_stage1], axis=1)
+    wv_out = np.ascontiguousarray((wv_cat > 0) & (wt_out > 0.0), dtype=np.uint8)
+    return w_out, wv_out, wt_out, res.ess_frac
+
+
 def compute_world_threat_keys_np(
     worlds_4x37: np.ndarray,
     tok_pub_128: np.ndarray,
@@ -575,6 +683,198 @@ def compute_world_threat_keys_np(
         phys_seat = phys_seat + c_hits * (np.float32(8.0) + np.float32(1.5) * dora_red)
     phys_threat = np.sum(phys_seat * seat_w[:, None, :], axis=-1, dtype=np.float32)
     return np.ascontiguousarray(phys_threat + np.float32(0.05) * base_threat, dtype=np.float32)
+
+
+def parse_dep_phys_gamma(raw: Any) -> tuple[float, ...]:
+    """Parse `--dep-gamma` CSV string or float sequence into `tuple[float, ...]`."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        toks = [t.strip() for t in raw.split(",") if t.strip()]
+        if not toks:
+            return ()
+        try:
+            return tuple(float(t) for t in toks)
+        except ValueError as exc:
+            raise ValueError(f"--dep-gamma contains non-numeric entry in {raw!r}") from exc
+    if isinstance(raw, (tuple, list, np.ndarray)):
+        return tuple(float(x) for x in raw)
+    raise ValueError(
+        f"--dep-gamma must be a CSV string or float sequence, got {type(raw).__name__}"
+    )
+
+
+def _kish_ess_ratio_1d(lw_v: np.ndarray) -> float:
+    z = lw_v - float(np.max(lw_v))
+    ex = np.exp(np.maximum(z, -700.0))
+    w = ex / max(float(np.sum(ex)), 1.0e-300)
+    return min(1.0, (1.0 / max(float(np.sum(w * w)), 1.0e-30)) / float(lw_v.size))
+
+
+def extract_dep_phys_6d_np(
+    phys_u32: np.ndarray,
+    tok_h: np.ndarray,
+    cand_tile_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Extract 6 bounded `[0, 1]` world physics residual features `[G, K, 6] float32`.
+
+    Features per `(g, k)` from `compute_world_physics_batch` (`[G, K, 3, 4]` uint32) and `tok_h`:
+      - `f0`: `mean_{tenpai seats}(1_{|W| == 1})` (0 if 0 tenpai)
+      - `f1`: `mean_{tenpai seats}(1_{|W| >= 3})` (0 if 0 tenpai)
+      - `f2`: `mean_{open-meld seats}(has_legal_ron)` (`max(col 32, 33, 93) > 0.125`)
+      - `f3`: `mean_{closed non-Riichi seats}(has_legal_ron)` (dama legal-Ron rate)
+      - `f4`: `mean_{all 3 seats}(has_legal_ron & (dora_plus_red >= 3))` (Mangan+ Ron rate)
+      - `f5`: `1_{any shortlisted top-2 tile in cand_tile_mask is legal_ron}` (`0` if None)
+    """
+    p_u = np.asarray(phys_u32, dtype=np.uint32)
+    if p_u.ndim != 4 or p_u.shape[2:] != (3, 4):
+        raise ValueError(f"phys_u32 must have shape (G, K, 3, 4), got {p_u.shape}")
+    g_sz, k_sz = int(p_u.shape[0]), int(p_u.shape[1])
+    out = np.zeros((g_sz, k_sz, 6), dtype=np.float32)
+    if g_sz == 0 or k_sz == 0:
+        return out
+
+    tok = np.asarray(tok_h)
+    if tok.ndim >= 1 and int(tok.shape[0]) != g_sz:
+        raise ValueError(f"tok_h leading dim {tok.shape[0]} != phys_u32 G={g_sz}")
+    w_tok = int(tok.shape[-1]) if (tok.ndim == 3 and int(tok.shape[1]) >= 38) else 0
+    if w_tok > TOK_SEAT_COL_MELD_COUNT:
+        opp_mc = np.maximum(
+            _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_MELD_COUNT]),
+            np.maximum(
+                _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_MELD_COUNT_V71]),
+                _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_OPEN_MELD_COUNT]),
+            ),
+        )
+    elif w_tok > TOK_SEAT_COL_OPEN_MELD_COUNT:
+        opp_mc = np.maximum(
+            _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_MELD_COUNT_V71]),
+            _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_OPEN_MELD_COUNT]),
+        )
+    elif w_tok > TOK_SEAT_COL_MELD_COUNT_V71:
+        opp_mc = _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_MELD_COUNT_V71])
+    else:
+        opp_mc = np.zeros((g_sz, 3), dtype=np.float32)
+    is_open = opp_mc > np.float32(0.125)
+
+    if w_tok > TOK_SEAT_COL_RIICHI:
+        tok_rii = (_bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_RIICHI]) > 0.5) | (
+            _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_RIICHI_V71]) > 0.5
+        )
+    elif w_tok > TOK_SEAT_COL_RIICHI_V71:
+        tok_rii = _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_RIICHI_V71]) > 0.5
+    else:
+        tok_rii = np.zeros((g_sz, 3), dtype=bool)
+
+    w0, w1, w2 = p_u[:, :, :, 0], p_u[:, :, :, 1], p_u[:, :, :, 2]
+    cw_hi = w2 & np.uint32(3)
+    lr_hi = (w2 >> np.uint32(2)) & np.uint32(3)
+    wait_cnt = _popcount_u32(w0).astype(np.int32) + _POP8[cw_hi].astype(np.int32)
+    is_tenpai = ((w2 >> np.uint32(4)) & np.uint32(1)) != 0
+    has_lr = (w1 != np.uint32(0)) | (lr_hi != np.uint32(0))
+    is_rii = (((w2 >> np.uint32(7)) & np.uint32(1)) != 0) | tok_rii[:, None, :]
+    dora_red = (w2 >> np.uint32(24)) & np.uint32(0xFF)
+
+    n_ten = np.sum(is_tenpai, axis=-1)
+    den_ten = np.maximum(n_ten, 1).astype(np.float32)
+    out[:, :, 0] = np.where(n_ten > 0, np.sum(is_tenpai & (wait_cnt == 1), axis=-1) / den_ten, 0.0)
+    out[:, :, 1] = np.where(n_ten > 0, np.sum(is_tenpai & (wait_cnt >= 3), axis=-1) / den_ten, 0.0)
+
+    open_3 = is_open[:, None, :]
+    n_open = np.sum(is_open, axis=-1)[:, None]
+    out[:, :, 2] = np.where(
+        n_open > 0,
+        np.sum(open_3 & has_lr, axis=-1) / np.maximum(n_open, 1).astype(np.float32),
+        0.0,
+    )
+
+    dama_3 = (~open_3) & (~is_rii)
+    n_dama = np.sum(dama_3, axis=-1)
+    out[:, :, 3] = np.where(
+        n_dama > 0,
+        np.sum(dama_3 & has_lr, axis=-1) / np.maximum(n_dama, 1).astype(np.float32),
+        0.0,
+    )
+
+    out[:, :, 4] = np.mean(has_lr & (dora_red >= np.uint32(3)), axis=-1, dtype=np.float32)
+
+    if cand_tile_mask is not None:
+        c_m = np.asarray(cand_tile_mask, dtype=np.float32)
+        if c_m.shape != (g_sz, 34):
+            raise ValueError(f"cand_tile_mask must have shape ({g_sz}, 34), got {c_m.shape}")
+        c_bin = (c_m > 0.5).astype(np.uint32)
+        bits32 = (np.uint32(1) << np.arange(32, dtype=np.uint32))[None, :]
+        bits2 = np.array([1, 2], dtype=np.uint32)[None, :]
+        c_lo = np.bitwise_or.reduce(c_bin[:, :32] * bits32, axis=-1)
+        c_hi = np.bitwise_or.reduce(c_bin[:, 32:34] * bits2, axis=-1)
+        any_lr_lo = w1[:, :, 0] | w1[:, :, 1] | w1[:, :, 2]
+        any_lr_hi = lr_hi[:, :, 0] | lr_hi[:, :, 1] | lr_hi[:, :, 2]
+        hit = ((any_lr_lo & c_lo[:, None]) != 0) | ((any_lr_hi & c_hi[:, None]) != 0)
+        out[:, :, 5] = hit.astype(np.float32)
+    return out
+
+
+def apply_dep_phys_residual_np(
+    base_lw: np.ndarray,
+    wv: np.ndarray,
+    phys_u32: np.ndarray | None,
+    tok_h: np.ndarray,
+    gamma_6: Sequence[float] | np.ndarray | None,
+    cand_tile_mask: np.ndarray | None = None,
+    eff_floor: float = 0.05,
+    clamp: float = 1.5,
+) -> np.ndarray:
+    """Apply clamped 6D `dep_phys` log-weight residual with per-root 10-step ESS bisection guard.
+
+    Returns `base_lw` unmodified (zero-copy no-op) whenever `gamma_6` is None, empty, or all-zero.
+    """
+    if gamma_6 is None:
+        return base_lw
+    g_arr = np.asarray(gamma_6, dtype=np.float64).reshape(-1)
+    if g_arr.size == 0 or not bool(np.any(g_arr != 0.0)):
+        return base_lw
+    if g_arr.size != 6 or not bool(np.all(np.isfinite(g_arr))):
+        raise ValueError(f"gamma_6 must have 6 finite floats, got shape={g_arr.shape}, {g_arr!r}")
+    if phys_u32 is None:
+        raise ValueError("phys_u32 is required when gamma_6 is non-zero")
+    cl_f, ef_f = float(clamp), float(eff_floor)
+    if (not math.isfinite(cl_f)) or cl_f < 0.0:
+        raise ValueError(f"clamp must be finite and >= 0, got {clamp!r}")
+    if (not math.isfinite(ef_f)) or not (0.0 <= ef_f <= 1.0):
+        raise ValueError(f"eff_floor must lie in [0, 1], got {eff_floor!r}")
+
+    base = np.asarray(base_lw, dtype=np.float64)
+    wv_arr = np.asarray(wv, dtype=np.uint8)
+    if base.ndim != 2 or wv_arr.shape != base.shape:
+        raise ValueError(f"Shape mismatch: base_lw={base.shape}, wv={wv_arr.shape}")
+    g_sz, k_sz = int(base.shape[0]), int(base.shape[1])
+    if g_sz == 0 or k_sz == 0:
+        return base.copy()
+
+    feats = extract_dep_phys_6d_np(phys_u32, tok_h, cand_tile_mask=cand_tile_mask)
+    delta = np.clip(feats.astype(np.float64) @ g_arr, -cl_f, cl_f)
+    out = base.copy()
+    for g in range(g_sz):
+        vi = np.flatnonzero((wv_arr[g] > 0) & np.isfinite(base[g]))
+        n_v = int(vi.size)
+        if n_v < 2:
+            continue
+        b_v, d_v = base[g, vi], delta[g, vi]
+        ess_0 = _kish_ess_ratio_1d(b_v)
+        floor_g = min(ess_0, max(2.0 / float(n_v), max(ef_f, 0.85 * ess_0)))
+        if _kish_ess_ratio_1d(b_v + d_v) >= floor_g:
+            c_star = 1.0
+        else:
+            lo, hi = 0.0, 1.0
+            for _ in range(10):
+                mid = 0.5 * (lo + hi)
+                if _kish_ess_ratio_1d(b_v + mid * d_v) >= floor_g:
+                    lo = mid
+                else:
+                    hi = mid
+            c_star = lo
+        out[g, vi] = b_v + c_star * d_v
+    return out
 
 
 def plan_adaptive_k_stages(k_min: int, k_max: int) -> tuple[tuple[int, int], ...]:
@@ -714,15 +1014,27 @@ def extract_zero_risk_np(tok_pub_u16: np.ndarray, genb_u8: np.ndarray | None = N
     return np.ascontiguousarray((genb > 0) | non_genb_0risk, dtype=np.uint8)
 
 
-def apply_prior_kl_floor_np(log_pi: np.ndarray, prior_kl_floor: float = 0.0) -> np.ndarray:
-    """Apply Ataraxos uniform-magnet KL floor relative to top-1 prior when `prior_kl_floor < 0`."""
+def apply_prior_kl_floor_np(
+    log_pi: np.ndarray,
+    prior_kl_floor: float = 0.0,
+    *,
+    skip_floor: bool = False,
+) -> np.ndarray:
+    """Apply Ataraxos uniform-magnet KL floor relative to top-1 prior when `prior_kl_floor < 0`.
+
+    When `skip_floor=True` (e.g. Oorasu 4th-place must-push guard), preserves exact raw
+    `log_pi - max(log_pi)` without clamping so strong anti-fold actor barriers remain intact.
+    """
     lp = np.asarray(log_pi, dtype=np.float64)
     fl = float(prior_kl_floor)
     if (not math.isfinite(fl)) or fl > 0.0:
         raise ValueError(f"prior_kl_floor must be finite and <= 0.0, got {prior_kl_floor!r}")
     if fl == 0.0 or lp.size == 0:
         return lp
-    return np.maximum(lp - float(np.max(lp)), fl)
+    rel = lp - float(np.max(lp))
+    if skip_floor:
+        return rel
+    return np.maximum(rel, fl)
 
 
 def build_shortlist_np(
@@ -792,6 +1104,24 @@ def detect_s4w_roots_np(tok_pub_128: np.ndarray) -> np.ndarray:
             )
         return np.asarray(is_s4w, dtype=bool)
     return np.zeros((b_sz,), dtype=bool)
+
+
+def detect_oorasu_4th_must_push_np(tok_u16: np.ndarray) -> np.ndarray:
+    """Detect Oorasu/West 4th-place non-sub30k must-push roots `[B]` bool."""
+    tok = np.asarray(tok_u16)
+    b_sz = int(tok.shape[0]) if tok.ndim >= 1 else 0
+    if b_sz == 0:
+        return np.zeros((0,), dtype=bool)
+    is_s4w = detect_s4w_roots_np(tok)
+    if (
+        tok.ndim != 3
+        or int(tok.shape[1]) <= TOK_MATCH_ROW
+        or int(tok.shape[-1]) <= TOK_MATCH_COL_OORASU_SUB30K
+    ):
+        return np.zeros((b_sz,), dtype=bool)
+    is_hero_4th = _bf16_u16_to_f32(tok[:, TOK_HERO_SEAT_ROW, TOK_SEAT_COL_RANK_4TH]) > 0.5
+    is_sub30k = _bf16_u16_to_f32(tok[:, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU_SUB30K]) > 0.5
+    return np.asarray(is_s4w & is_hero_4th & (~is_sub30k), dtype=bool)
 
 
 def detect_threat_turns_np(
@@ -1905,6 +2235,12 @@ def validate_v8_config(
     if int(cfg.adaptive_k_min) < 2:
         raise ValueError(f"--adaptive-k-min must be >= 2, got {cfg.adaptive_k_min}")
     if (
+        bool(getattr(cfg, "cube_compress", False))
+        and int(cfg.k_worlds) > 0
+        and (int(cfg.k_worlds) < 32 or (int(cfg.k_worlds) % 2) != 0)
+    ):
+        raise ValueError(f"--cube-compress requires even --k-worlds >= 32, got {cfg.k_worlds}")
+    if (
         int(cfg.k_worlds) > 0
         and (cfg.infonce_ckpt.strip() or cfg.sqmc_stage0)
         and (not cfg.oracle_belief)
@@ -1913,6 +2249,11 @@ def validate_v8_config(
         raise ValueError(
             f"--infonce-ckpt/--sqmc-stage0 requires --k-prop ({cfg.k_prop}) "
             f"> --k-worlds ({cfg.k_worlds})"
+        )
+    dep_g = parse_dep_phys_gamma(getattr(cfg, "dep_phys_gamma", ()))
+    if len(dep_g) not in (0, 6) or any(not math.isfinite(x) for x in dep_g):
+        raise ValueError(
+            f"--dep-gamma must have 0 or 6 finite floats, got len={len(dep_g)} ({dep_g!r})"
         )
     cfg.portfolio_paths()
 
@@ -2266,8 +2607,9 @@ def sample_hard_worlds(
     b2_is_nwm: bool | None = None,
     sb_actor_fn: Callable[..., dict[str, Any]] | None = None,
     phys_exec: ThreadPoolExecutor | None = None,
+    shortlist_tile_faces: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, SafeBayes, or InfoNCE."""
+    """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, Cube, SafeBayes, or InfoNCE."""
     g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
     if cfg.oracle_belief:
         tw = mext.extract_true_worlds_batch(sb_list)
@@ -2280,8 +2622,13 @@ def sample_hard_worlds(
         return w_o, wv_o, wv_o.astype(np.float64)
 
     use_ic = infonce_score_fn is not None and infonce_params is not None and enc_h is not None
+    use_cube = bool(getattr(cfg, "cube_compress", False))
     use_sqmc_s0 = (not use_ic) and bool(getattr(cfg, "sqmc_stage0", False))
-    k_sample = int(cfg.k_prop) if (use_ic or use_sqmc_s0) else k_w
+    k_sample = (
+        max(int(cfg.k_prop), k_w)
+        if use_cube
+        else (int(cfg.k_prop) if (use_ic or use_sqmc_s0) else k_w)
+    )
     b1_in = None if b1_h is None else np.ascontiguousarray(b1_h, dtype=np.float32)
     b2_in = None if b2_h is None else np.ascontiguousarray(b2_h, dtype=np.float32)
     eff_b2_is_nwm = (
@@ -2305,9 +2652,11 @@ def sample_hard_worlds(
     wv_raw = np.ascontiguousarray(sw["world_valid"], dtype=np.uint8)
 
     sb_eta = float(getattr(cfg, "safebayes_eta", 0.0))
+    dep_gamma = parse_dep_phys_gamma(getattr(cfg, "dep_phys_gamma", ()))
+    has_dep_gamma = len(dep_gamma) == 6 and any(x != 0.0 for x in dep_gamma)
     eff_sb_actor = root_actor_fn if sb_actor_fn is None else sb_actor_fn
     sb_res: tuple[np.ndarray, np.ndarray, np.ndarray, int] | None = None
-    want_overlap_phys = bool(use_ic and infonce_use_physics)
+    want_overlap_phys = bool((use_ic and infonce_use_physics) or has_dep_gamma or use_cube)
     phys_fut: Future[Any] | None = None
     local_phys_exec: ThreadPoolExecutor | None = None
 
@@ -2355,23 +2704,20 @@ def sample_hard_worlds(
             local_phys_exec.shutdown(wait=True)
 
     if use_ic:
-        if infonce_use_physics and phys is None:
+        if (infonce_use_physics or has_dep_gamma or use_cube) and phys is None:
             raw_p = mext.compute_world_physics_batch(sp, sb_list, w_raw, wv_raw, True)
             phys = np.ascontiguousarray(raw_p, dtype=np.uint32)
         assert infonce_score_fn is not None and infonce_params is not None
+        phys_ic = phys if infonce_use_physics else None
         sc_ic = score_worlds_infonce_batched(
             infonce_score_fn,
             infonce_params,
             enc_h,
             w_raw,
-            phys,
+            phys_ic,
             use_physics=infonce_use_physics,
             sharding=sharding,
         )
-        threat_keys = compute_world_threat_keys_np(
-            w_raw, tok_h, phys=phys, cand_tile_mask=cand_tile_mask
-        )
-        r_seed = seed_u64 ^ 0xA0761D6478BD642F
         if sb_res is not None and bool(np.any(sb_res[1])):
             log_l_sum, hrm, _, _ = sb_res
             base_lw = np.asarray(sc_ic, dtype=np.float64) / max(float(cfg.infonce_temp), 1.0e-6)
@@ -2388,16 +2734,54 @@ def sample_hard_worlds(
             telemetry.safebayes_riichi_roots += int(np.sum(hrm_b))
             telemetry.safebayes_ess_ratio_sum += float(np.sum(sb_ess[hrm_b]))
             telemetry.safebayes_eta_eff_sum += float(np.sum(sb_eta_eff[hrm_b]))
-            w_o, wv_o, ess = infonce_systematic_resample_np(
-                w_raw, wv_raw, log_w_out, k_w, 1.0, r_seed, sort_keys=threat_keys
+            if has_dep_gamma:
+                log_w_out = apply_dep_phys_residual_np(
+                    log_w_out, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
+                )
+            lw_final: np.ndarray = log_w_out
+            resamp_temp = 1.0
+        elif has_dep_gamma:
+            base_lw_ic = np.asarray(sc_ic, dtype=np.float64) / max(float(cfg.infonce_temp), 1.0e-6)
+            lw_final = apply_dep_phys_residual_np(
+                base_lw_ic, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
             )
+            resamp_temp = 1.0
         else:
-            w_o, wv_o, ess = infonce_systematic_resample_np(
-                w_raw, wv_raw, sc_ic, k_w, cfg.infonce_temp, r_seed, sort_keys=threat_keys
+            lw_final = sc_ic
+            resamp_temp = float(cfg.infonce_temp)
+
+        if use_cube:
+            assert phys is not None
+            w_o, wv_o, wt_o, ess = cube_compress_two_stage_packed_np(
+                w_raw,
+                wv_raw,
+                lw_final,
+                phys,
+                tok_h,
+                k_w,
+                seed_u64,
+                temp=resamp_temp,
+                shortlist_tile_faces=shortlist_tile_faces,
+                cand_tile_mask=cand_tile_mask,
             )
+            telemetry.infonce_ess_sum += float(np.sum(ess))
+            telemetry.infonce_roots += g_cnt
+            return w_o, wv_o, wt_o
+
+        threat_keys = compute_world_threat_keys_np(
+            w_raw, tok_h, phys=phys_ic, cand_tile_mask=cand_tile_mask
+        )
+        r_seed = seed_u64 ^ 0xA0761D6478BD642F
+        w_o, wv_o, ess = infonce_systematic_resample_np(
+            w_raw, wv_raw, lw_final, k_w, resamp_temp, r_seed, sort_keys=threat_keys
+        )
         telemetry.infonce_ess_sum += float(np.sum(ess))
         telemetry.infonce_roots += g_cnt
         return w_o, wv_o, wv_o.astype(np.float64)
+
+    if (has_dep_gamma or use_cube) and phys is None:
+        raw_p = mext.compute_world_physics_batch(sp, sb_list, w_raw, wv_raw, True)
+        phys = np.ascontiguousarray(raw_p, dtype=np.uint32)
 
     ll = np.clip(np.asarray(sw["log_lik_delta"], dtype=np.float64), -12.0, 12.0)
     scores_s0 = ll
@@ -2414,17 +2798,52 @@ def sample_hard_worlds(
             hrm,
             sb_eta,
             float(getattr(cfg, "safebayes_ess_floor", 0.25)),
-            target_k_worlds=k_w if use_sqmc_s0 else 0,
+            target_k_worlds=k_w if (use_sqmc_s0 or use_cube) else 0,
             pre_tR_pen=pre_tR_pen,
         )
         telemetry.safebayes_riichi_roots += int(np.sum(hrm_b))
         telemetry.safebayes_ess_ratio_sum += float(np.sum(sb_ess[hrm_b]))
         telemetry.safebayes_eta_eff_sum += float(np.sum(sb_eta_eff[hrm_b]))
-        if not use_sqmc_s0:
+        if (not use_sqmc_s0) and (not use_cube):
+            if has_dep_gamma:
+                log_w_out = apply_dep_phys_residual_np(
+                    log_w_out, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
+                )
+                vb = (wv_raw > 0) & np.isfinite(log_w_out)
+                mx = np.max(np.where(vb, log_w_out, -1.0e30), axis=-1, keepdims=True)
+                ex = np.where(vb, np.exp(np.maximum(log_w_out - mx, -700.0)), 0.0)
+                se = np.sum(ex, axis=-1, keepdims=True)
+                weights_out = np.where(se > 1.0e-300, ex / np.maximum(se, 1.0e-300), 0.0)
             return w_raw, wv_raw, weights_out
         scores_s0 = log_w_out
 
+    if use_cube:
+        assert phys is not None
+        if has_dep_gamma:
+            scores_s0 = apply_dep_phys_residual_np(
+                scores_s0, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
+            )
+        w_o, wv_o, wt_o, ess = cube_compress_two_stage_packed_np(
+            w_raw,
+            wv_raw,
+            scores_s0,
+            phys,
+            tok_h,
+            k_w,
+            seed_u64,
+            temp=1.0,
+            shortlist_tile_faces=shortlist_tile_faces,
+            cand_tile_mask=cand_tile_mask,
+        )
+        telemetry.infonce_ess_sum += float(np.sum(ess))
+        telemetry.infonce_roots += g_cnt
+        return w_o, wv_o, wt_o
+
     if use_sqmc_s0:
+        if has_dep_gamma:
+            scores_s0 = apply_dep_phys_residual_np(
+                scores_s0, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
+            )
         threat_keys = compute_world_threat_keys_np(
             w_raw, tok_h, phys=None, cand_tile_mask=cand_tile_mask
         )
@@ -2436,9 +2855,17 @@ def sample_hard_worlds(
         telemetry.infonce_roots += g_cnt
         return w_o, wv_o, wv_o.astype(np.float64)
 
+    if has_dep_gamma:
+        ll = apply_dep_phys_residual_np(
+            ll, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
+        )
     vb = wv_raw > 0
     mx = np.max(np.where(vb, ll, -1.0e30), axis=-1, keepdims=True)
-    return w_raw, wv_raw, np.where(vb, np.exp(np.maximum(ll - mx, -80.0)), 0.0)
+    return (
+        w_raw,
+        wv_raw,
+        np.where(vb, np.exp(np.clip(np.where(vb, ll - mx, -80.0), -80.0, 0.0)), 0.0),
+    )
 
 
 def build_v8_summary_dict(
@@ -2483,11 +2910,14 @@ def build_v8_summary_dict(
         **tel,
         **{f"search_{k}": getattr(cfg, k) for k in meta_k},
         "agari_certified": bool(getattr(cfg, "agari_certified", True)),
+        "search_cube_compress": bool(getattr(cfg, "cube_compress", False)),
+        "search_oorasu_4th_kl_guard": bool(getattr(cfg, "oorasu_4th_kl_guard", False)),
         "search_mode": "v8_god_eq",
         "search_vgrp_ckpt": str(vgrp_path),
         "search_rollout_portfolio": list(portfolio_paths),
         "search_infonce_use_physics": bool(infonce_use_physics),
         "search_b2_logit_bias": float(b2_bias),
+        "search_dep_phys_gamma": list(parse_dep_phys_gamma(getattr(cfg, "dep_phys_gamma", ()))),
         "search_telemetry": tel,
     }
 

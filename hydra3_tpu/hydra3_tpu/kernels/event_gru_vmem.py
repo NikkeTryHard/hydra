@@ -636,16 +636,25 @@ def make_event_gru_vmem_op(*, interpret: bool = False, lp_scheduler: bool | None
 
 
 def _choose_fused_bt(B: int, W: int, *, fp32_matmul: bool = False) -> tuple[int, int]:
-    """Choose 128-lane-aligned batch tile `bt in {128, 256}` fitting VMEM budget cleanly.
+    """Choose Mosaic-legal batch tile `bt in {32, 64, 128, 256}` fitting VMEM budget cleanly.
 
-    `bt` MUST be a multiple of 128 so `ev_tb = swapaxes(ev_bt, 0, 1)` of shape `(128, bt)`
-    is 100% native Mosaic TPU `(8, 128)` tile-aligned for EVERY `B >= 1`.
-    For `W <= 512`, `B > 128` (including rollout `B=192`, where `b_pad` is already `256`!) and
-    `not fp32_matmul`, uses `bt = 256` (100% 256-row MXU fill; `~33/61 MiB` at `W=384`,
-    `~38.12/66.28 MiB` at `W=512`, both cleanly inside `vmem_limit_mib=92`).
-    For `B <= 128`, `W > 512`, or pure-FP32 tests, uses `bt = 128`.
+    - `B <= 32` (`16`, `24`, `32` tail search waves): `bt = 32` (4x less work than `bt = 128`).
+    - `32 < B <= 64` (`48`, `64` tail search waves): `bt = 64` (2x less work than `bt = 128`).
+    - `64 < B <= 128` (`96`, `128`): `bt = 128` (1 tile; never 2x64 which doubles MXU launches).
+    - `B > 128`: `bt = 256` for `W <= 512 and not fp32_matmul` (100% 256-row MXU fill; `~33/61 MiB`
+      at `W=384`, `~38.12/66.28 MiB` at `W=512`, both cleanly inside `vmem_limit_mib=92`), else
+      `bt = 128`.
+    `ev_tb_buf` allocates `(128, max(bt, 128))` so every VMEM layout and XLU transpose stays 100%
+    native Mosaic `(8, 128)` lane-aligned for every `B >= 1`.
     """
-    bt = 256 if (B > 128 and W <= 512 and not fp32_matmul) else 128
+    if B <= 32:
+        bt = 32
+    elif B <= 64:
+        bt = 64
+    elif B <= 128 or W > 512 or fp32_matmul:
+        bt = 128
+    else:
+        bt = 256
     b_pad = ((B + bt - 1) // bt) * bt
     return bt, b_pad
 
@@ -747,12 +756,14 @@ def _unpack_oh128_chunk_into(
 
     Pre-cleans all 6 fields into 22 bits on 1-VREG `(8, 128)` tiles (`0` iff `kind == 0`),
     performs one XLU `(128, 128)` transpose per `(k, 128)` in registers (zero `pk_tr_buf` VMEM
-    roundtrip!), and evaluates `(((p >> oh_shift) & oh_mask) == oh_target)` on `(64, 128)`
-    slices (3 VALU ops vs 29, peak <= 27 VREGs, zero 1D/3D reshapes).
+    roundtrip!), and evaluates `(((p >> oh_shift) & oh_mask) == oh_target)` on
+    `(min(64, bt), 128)` slices (3 VALU ops vs 29, peak <= 27 VREGs, zero 1D/3D reshapes).
     """
     u32 = jnp.uint32
+    q_step = min(64, bt)
+    q_end = min(bt, 128)
 
-    for c0 in range(0, bt, 128):
+    for c0 in range(0, max(bt, 128), 128):
         pk_8 = ev_tb_buf[pl.ds(t_base, _T_CHUNK), c0 : c0 + 128]  # [8, 128] u32 = 1 VREG
         rel_seat = (pk_8 & u32(3)).astype(jnp.int32)
         raw_kind = ((pk_8 >> u32(2)) & u32(15)).astype(jnp.int32)
@@ -788,10 +799,10 @@ def _unpack_oh128_chunk_into(
         for k in range(_T_CHUNK):
             pk_tr = jnp.swapaxes(jnp.broadcast_to(packed6[k : k + 1, :], (128, 128)), 0, 1)
             row_k = dst_row_base + k * bt + c0
-            for q in (0, 64):
-                p = pk_tr[q : q + 64, :]
+            for q in range(0, q_end, q_step):
+                p = pk_tr[q : q + q_step, :]
                 oh = (((p >> oh_shift) & oh_mask) == oh_target).astype(mat_dtype)
-                oh128_dst[pl.ds(row_k + q, 64), :] = oh
+                oh128_dst[pl.ds(row_k + q, q_step), :] = oh
 
 
 def compute_next_info(events_u32: jax.Array, event_lens: jax.Array) -> jax.Array:
@@ -1229,6 +1240,7 @@ def _fused_event_gru_fwd_pallas(
     B_pad = ev_bt_128.shape[0]
     W = wout_m.shape[0]
     n_b = B_pad // bt
+    ev_tb_w = max(bt, 128)
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
         {"precision": lax.Precision.HIGHEST}
@@ -1310,9 +1322,16 @@ def _fused_event_gru_fwd_pallas(
         bi = pl.program_id(0)
         n_act_chunks = tile_n_act_ref[bi]
 
-        # Transpose events [bt, 128] -> [128, bt] once in VMEM (zero HBM transpose)
-        for c0 in range(0, bt, 128):
-            ev_tb_buf[:, c0 : c0 + 128] = jnp.swapaxes(ev_ref[c0 : c0 + 128, :], 0, 1)
+        # Transpose events [bt, 128] -> [128, ev_tb_w] once in VMEM (zero HBM transpose)
+        if bt < 128:
+            ev_pad = jnp.concatenate(
+                [ev_ref[0:bt, :], jnp.zeros((128 - bt, 128), dtype=jnp.uint32)],
+                axis=0,
+            )
+            ev_tb_buf[:, 0:128] = jnp.swapaxes(ev_pad, 0, 1)
+        else:
+            for c0 in range(0, bt, 128):
+                ev_tb_buf[:, c0 : c0 + 128] = jnp.swapaxes(ev_ref[c0 : c0 + 128, :], 0, 1)
 
         emb_128_v = emb_ref[...]
         w1 = [dw1w_ref[j, :, :][0:1, :] for j in range(5)]
@@ -1439,14 +1458,15 @@ def _fused_event_gru_fwd_pallas(
 
         # Zero inactive h_target tail [n_act_chunks * 8, t_total) so Phase-2 scatter and
         # emit_h_all=True HBM output are bit-exact and immune to uninitialized VMEM NaNs.
-        z64_m = jnp.zeros((64, 128), dtype=mat_dtype)
+        z_step = min(64, bt)
+        z_m = jnp.zeros((z_step, 128), dtype=mat_dtype)
 
         def _zero_h_chunk_body(ci, _):
             t_base = ci * _T_CHUNK
             for k in range(_T_CHUNK):
                 t_abs = t_base + k
-                for r0 in range(0, bt, 64):
-                    h_target[t_abs, r0 : r0 + 64, :] = z64_m
+                for r0 in range(0, bt, z_step):
+                    h_target[t_abs, r0 : r0 + z_step, :] = z_m
 
         lax.fori_loop(n_act_chunks, n_chunks, _zero_h_chunk_body, None)
 
@@ -1527,7 +1547,7 @@ def _fused_event_gru_fwd_pallas(
             eg24_buf[dst_tok + n_r : dst_tok + 2 * n_r, 0:128] = tb1[0:n_r, :]
             eg24_buf[dst_tok + n_r : dst_tok + 2 * n_r, 128:256] = tb1[128 : 128 + n_r, :]
 
-        n_24 = bt // 24  # 10 for bt=256, 5 for bt=128
+        n_24 = bt // 24  # 10 for bt=256, 5 for bt=128, 2 for bt=64, 1 for bt=32
 
         def _scatter_24_body(g24, _):
             b0 = g24 * 24
@@ -1553,7 +1573,7 @@ def _fused_event_gru_fwd_pallas(
 
         lax.fori_loop(0, n_24, _scatter_24_body, None)
 
-        # Aligned tail (16 games for bt=256, 8 games for bt=128)
+        # Aligned tail (16 games for bt=256/64, 8 games for bt=128/32)
         b_tail = n_24 * 24
         rem = bt - b_tail
         for c8 in range(rem // 8):
@@ -1663,7 +1683,7 @@ def _fused_event_gru_fwd_pallas(
             ).astype(mat_dtype)
             out_ref[b_tail:bt, :, :] = proj8.reshape(8, _SEQ_PAD, W)
         else:
-            raise ValueError(f"Unsupported Event-GRU bt={bt} (expected multiple of 128)")
+            raise ValueError(f"Unsupported Event-GRU bt={bt} (expected bt in {{32, 64, 128, 256}})")
 
     in_specs = [
         pl.BlockSpec((bt, 128), lambda bi: (bi, 0)),
@@ -1694,7 +1714,7 @@ def _fused_event_gru_fwd_pallas(
         out_specs = pl.BlockSpec((bt, _SEQ_PAD, W), lambda bi: (bi, 0, 0))
 
     scratch_list: list[Any] = [
-        pltpu.VMEM((128, bt), jnp.uint32),  # ev_tb_buf
+        pltpu.VMEM((128, ev_tb_w), jnp.uint32),  # ev_tb_buf
         pltpu.VMEM((_T_CHUNK * bt, 128), mat_dtype),  # oh128_chunk_buf
         pltpu.VMEM((_T_CHUNK * bt, 128), jnp.float32),  # x0_chunk_buf
         pltpu.VMEM((_T_CHUNK, 32, 128), jnp.float32),  # c1_stripe_buf (128 KiB)
@@ -1846,6 +1866,7 @@ def _fused_event_gru_bwd_pallas(
     B_pad = ev_bt_128.shape[0]
     W = wout_m.shape[0]
     n_b = B_pad // bt
+    ev_tb_w = max(bt, 128)
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     dot_kw: dict[str, Any] = (
         {"precision": lax.Precision.HIGHEST}
@@ -1942,8 +1963,15 @@ def _fused_event_gru_bwd_pallas(
             wh_t_buf[...] = jnp.swapaxes(wh_ref[...], 0, 1)
             wx_t_buf[...] = jnp.swapaxes(wx_ref[...], 0, 1)
 
-        for c0 in range(0, bt, 128):
-            ev_tb_buf[:, c0 : c0 + 128] = jnp.swapaxes(ev_ref[c0 : c0 + 128, :], 0, 1)
+        if bt < 128:
+            ev_pad = jnp.concatenate(
+                [ev_ref[0:bt, :], jnp.zeros((128 - bt, 128), dtype=jnp.uint32)],
+                axis=0,
+            )
+            ev_tb_buf[:, 0:128] = jnp.swapaxes(ev_pad, 0, 1)
+        else:
+            for c0 in range(0, bt, 128):
+                ev_tb_buf[:, c0 : c0 + 128] = jnp.swapaxes(ev_ref[c0 : c0 + 128, :], 0, 1)
 
         emb_128_v = emb_ref[...]
         w1 = [dw1w_ref[j, :, :][0:1, :] for j in range(5)]
@@ -2104,7 +2132,7 @@ def _fused_event_gru_bwd_pallas(
 
         lax.fori_loop(0, n_24, _scatter_bwd_24_body, None)
 
-        # Aligned tail (16 games for bt=256, 8 games for bt=128)
+        # Aligned tail (16 games for bt=256/64, 8 games for bt=128/32)
         b_tail = n_24 * 24
         rem = bt - b_tail
         deg24_buf[0 : rem * _SEQ_PAD, :] = lax.dot_general(
@@ -2251,7 +2279,7 @@ def _fused_event_gru_bwd_pallas(
             dh_stage[6, :, :] = dh0[0:t_eff, :]
             dh_stage[7, :, :] = dh0[t_eff : 2 * t_eff, :]
         else:
-            raise ValueError(f"Unsupported Event-GRU bt={bt} (expected multiple of 128)")
+            raise ValueError(f"Unsupported Event-GRU bt={bt} (expected bt in {{32, 64, 128, 256}})")
 
         for c8 in range(rem // 8):
             for t0, t1 in t_chunks:
@@ -2341,7 +2369,8 @@ def _fused_event_gru_bwd_pallas(
             _zero_2d_tiled(hist_b.at[j], bt, 128, jnp.float32)
         _zero_2d_tiled(dh_z_buf, bt, 128, jnp.float32)
         _zero_2d_tiled(dh_u_buf, bt, 128, jnp.float32)
-        z64_m = jnp.zeros((64, 128), dtype=mat_dtype)
+        z_step = min(64, bt)
+        z_m = jnp.zeros((z_step, 128), dtype=mat_dtype)
 
         def _chunk_bwd_body(rc, _):
             t_base = (n_act_chunks - 1 - rc) * _T_CHUNK
@@ -2350,15 +2379,15 @@ def _fused_event_gru_bwd_pallas(
             # Prepare contiguous single-cohort c2_buf & hprev_buf [8*bt, 128]
             for k in range(_T_CHUNK):
                 t_abs = t_base + k
-                for r0 in range(0, bt, 64):
-                    s = slice(r0, r0 + 64)
-                    dst = slice(k * bt + r0, k * bt + r0 + 64)
+                for r0 in range(0, bt, z_step):
+                    s = slice(r0, r0 + z_step)
+                    dst = slice(k * bt + r0, k * bt + r0 + z_step)
                     p2_s = p2_buf[t_abs, s, :].astype(jnp.float32)
                     c2_buf[dst, :] = jnp.where(
                         t_abs < lens_ref[s, :], jax.nn.silu(p2_s), 0.0
                     ).astype(mat_dtype)
                     if k == 0:
-                        hprev_buf[dst, :] = jnp.where(t_base > 0, h_all_ref[prev_idx, s, :], z64_m)
+                        hprev_buf[dst, :] = jnp.where(t_base > 0, h_all_ref[prev_idx, s, :], z_m)
                     else:
                         hprev_buf[dst, :] = h_all_ref[t_base + k - 1, s, :]
 
@@ -2584,7 +2613,7 @@ def _fused_event_gru_bwd_pallas(
         pltpu.VMEM((W, 256), jnp.float32),
         pltpu.VMEM((4, 8, 128), jnp.float32),  # db4_acc (16 KiB)
         # Per-tile VMEM working buffers
-        pltpu.VMEM((128, bt), jnp.uint32),  # ev_tb_buf
+        pltpu.VMEM((128, ev_tb_w), jnp.uint32),  # ev_tb_buf
         pltpu.VMEM((t_eff, bt, 128), mat_dtype),  # dh_buf
         pltpu.VMEM((t_eff, bt, 128), mat_dtype),  # p1_buf
         pltpu.VMEM((t_eff, bt, 128), mat_dtype),  # p2_buf

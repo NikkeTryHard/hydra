@@ -1495,7 +1495,31 @@ def test_rank1_physics_augmented_infonce_e2e_and_serve(
             phys_cpp[invalid_mask],
             np.zeros((int(np.sum(invalid_mask)), 3, 4), dtype=np.uint32),
         ), "Invalid worlds (world_valid == 0) must be exact zero"
-        assert bool(np.all(phys_cpp[..., 3] == 0)), "Reserved word3 must be zero"
+        w1_cpp = phys_cpp[..., 1]
+        w2_cpp = phys_cpp[..., 2]
+        w3_cpp = phys_cpp[..., 3]
+        has_legal_ron = (w1_cpp != 0) | ((w2_cpp & np.uint32(0xC)) != 0)
+        assert bool(np.all(w3_cpp[~has_legal_ron] == 0)), (
+            "word3 must be zero whenever legal_ron == 0"
+        )
+        assert bool(np.all((w3_cpp >> np.uint32(29)) == 0)), (
+            "Upper reserved bits 29..31 of word3 must be zero"
+        )
+        if bool(np.any(has_legal_ron)):
+            w3_lr = w3_cpp[has_legal_ron]
+            max_tier = w3_lr & np.uint32(0x3)
+            mean_tier = (w3_lr >> np.uint32(2)) & np.uint32(0x3)
+            max_bp10 = (w3_lr >> np.uint32(4)) & np.uint32(0x3FF)
+            mean_bp10 = (w3_lr >> np.uint32(14)) & np.uint32(0x3FF)
+            assert bool(np.all((max_tier >= 1) & (max_tier <= 3))), (
+                "word3 max_ron_tier must be in {1, 2, 3} when legal_ron != 0"
+            )
+            assert bool(np.all((mean_tier >= 1) & (mean_tier <= max_tier))), (
+                "word3 mean_ron_tier must satisfy 1 <= mean_tier <= max_tier"
+            )
+            assert bool(np.all(mean_bp10 <= max_bp10)), (
+                "word3 mean_ron_bp_10 must satisfy mean_bp10 <= max_bp10"
+            )
         assert bool(np.any(phys_cpp[world_valid == 1] != 0)), (
             "Expected non-zero physics on valid mid-kyoku worlds"
         )

@@ -82,6 +82,11 @@ target_include_directories(test_belief_search_host PRIVATE "${CMAKE_CURRENT_SOUR
 target_link_libraries(test_belief_search_host PRIVATE mahcu_rules pthread)
 target_compile_options(test_belief_search_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
 
+add_executable(test_unified_tenpai_dfa_host test_unified_tenpai_dfa_host.cpp)
+target_include_directories(test_unified_tenpai_dfa_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_unified_tenpai_dfa_host PRIVATE mahcu_rules pthread)
+target_compile_options(test_unified_tenpai_dfa_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
+
 set(HYDRA3_TPU_ENABLE_BC_RUST "AUTO" CACHE STRING
     "Link Rust BC streamer libhydra3_bc.a into _mahcu_tpu_ext (AUTO|ON|OFF)")
 set_property(CACHE HYDRA3_TPU_ENABLE_BC_RUST PROPERTY STRINGS AUTO ON OFF)

@@ -51,6 +51,7 @@ using hydra3::tpu_host::compute_flat_boot_layout;
 using hydra3::tpu_host::compute_flat_part4_layout;
 using hydra3::tpu_host::compute_flat_part_layout;
 using hydra3::tpu_host::compute_flat_raw_k_layout;
+using hydra3::tpu_host::compute_true_ron_settlement_batch;
 using hydra3::tpu_host::compute_world_physics_batch;
 using hydra3::tpu_host::encode_safebayes_riichi_batch;
 using hydra3::tpu_host::eval_live_wall_le3_batch;
@@ -86,6 +87,7 @@ using hydra3::tpu_host::SliceU32;
 using hydra3::tpu_host::Stage2WaveInput;
 using hydra3::tpu_host::Stage2WaveRaggedInput;
 using hydra3::tpu_host::StepAndPackResult;
+using hydra3::tpu_host::TrueRonSettlementBatchResult;
 using hydra3::tpu_host::WorldPhysicsBatchResult;
 using hydra3::tpu_host::WorldsPrivAndDealInResult;
 
@@ -1373,6 +1375,17 @@ inline nb::dict extract_true_worlds_batch_to_dict(const ExtractTrueWorldsBatchRe
     return d;
 }
 
+inline nb::dict true_ron_settlement_batch_to_dict(const TrueRonSettlementBatchResult& r) {
+    const auto gu = static_cast<std::size_t>(r.G);
+    nb::dict d;
+    d["ron_tier_u8"] = view_nd_or_empty(r.ron_tier_u8, {gu, 3U, 34U});
+    d["ron_pts_f32"] = view_nd_or_empty(r.ron_pts_f32, {gu, 3U, 34U});
+    d["opp_is_dealer_u8"] = view_nd_or_empty(r.opp_is_dealer_u8, {gu, 3U});
+    d["opp_is_riichi_u8"] = view_nd_or_empty(r.opp_is_riichi_u8, {gu, 3U});
+    d["valid_u8"] = view_nd_or_empty(r.valid_u8, {gu});
+    return d;
+}
+
 inline nb::dict safebayes_riichi_batch_to_dict(const SafeBayesRiichiBatchResult& r) {
     const auto nu = static_cast<std::size_t>(r.n_items);
     const auto gu = static_cast<std::size_t>(r.G);
@@ -1557,13 +1570,18 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "reset_cohort",
-            [](MahCuTpuPool& self, int cohort, bool encode_priv, bool skip_compact) {
+            [](MahCuTpuPool& self,
+               int cohort,
+               bool encode_priv,
+               bool skip_compact,
+               bool encode_belief) {
                 nb::gil_scoped_release release;
-                self.reset_cohort(cohort, encode_priv, skip_compact);
+                self.reset_cohort(cohort, encode_priv, skip_compact, encode_belief);
             },
             nb::arg("cohort"),
             nb::arg("encode_priv") = true,
-            nb::arg("skip_compact") = false
+            nb::arg("skip_compact") = false,
+            nb::arg("encode_belief") = true
         )
         .def(
             "reset_eval_quads",
@@ -1716,7 +1734,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                bool auto_reset,
                bool skip_compact,
                bool stop_at_kyoku,
-               bool compute_aivat) {
+               bool compute_aivat,
+               bool encode_belief) {
                 if (static_cast<int>(actions.shape(0)) != self.batch_per_cohort()) {
                     throw std::invalid_argument("actions length must equal batch_per_cohort");
                 }
@@ -1729,7 +1748,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     auto_reset,
                     skip_compact,
                     stop_at_kyoku,
-                    compute_aivat
+                    compute_aivat,
+                    encode_belief
                 );
             },
             nb::arg("cohort"),
@@ -1738,15 +1758,17 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("auto_reset") = true,
             nb::arg("skip_compact") = false,
             nb::arg("stop_at_kyoku") = false,
-            nb::arg("compute_aivat") = true
+            nb::arg("compute_aivat") = true,
+            nb::arg("encode_belief") = true
         )
         .def(
             "encode_priv_only",
-            [](MahCuTpuPool& self, int cohort) {
+            [](MahCuTpuPool& self, int cohort, bool encode_belief) {
                 nb::gil_scoped_release release;
-                self.encode_priv_only(cohort);
+                self.encode_priv_only(cohort, encode_belief);
             },
-            nb::arg("cohort")
+            nb::arg("cohort"),
+            nb::arg("encode_belief") = true
         )
         .def(
             "clone_crn_pairs",
@@ -1860,7 +1882,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                bool encode_priv,
                int src_pair_offset,
                bool skip_compact,
-               const nb::object& per_seat_draw_queues) {
+               const nb::object& per_seat_draw_queues,
+               bool encode_belief) {
                 const int ps_mode =
                     parse_optional_tri_bool(per_seat_draw_queues, "per_seat_draw_queues");
                 nb::gil_scoped_release release;
@@ -1871,7 +1894,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     encode_priv,
                     src_pair_offset,
                     skip_compact,
-                    ps_mode
+                    ps_mode,
+                    encode_belief
                 );
             },
             nb::arg("dst_cohort"),
@@ -1880,7 +1904,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("encode_priv") = true,
             nb::arg("src_pair_offset") = 0,
             nb::arg("skip_compact") = false,
-            nb::arg("per_seat_draw_queues") = nb::none()
+            nb::arg("per_seat_draw_queues") = nb::none(),
+            nb::arg("encode_belief") = true
         )
         .def(
             "materialize_crn_forks_indexed",
@@ -1892,7 +1917,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                std::uint64_t pair_seed_base,
                bool encode_priv,
                bool skip_compact,
-               const nb::object& per_seat_draw_queues) {
+               const nb::object& per_seat_draw_queues,
+               bool encode_belief) {
                 const int num_roots = static_cast<int>(snap_indices.shape(0));
                 const auto* ptr = snap_indices.data();
                 const int ps_mode =
@@ -1906,7 +1932,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     pair_seed_base,
                     encode_priv,
                     skip_compact,
-                    ps_mode
+                    ps_mode,
+                    encode_belief
                 );
             },
             nb::arg("dst_cohort"),
@@ -1915,7 +1942,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("pair_seed_base"),
             nb::arg("encode_priv") = true,
             nb::arg("skip_compact") = false,
-            nb::arg("per_seat_draw_queues") = nb::none()
+            nb::arg("per_seat_draw_queues") = nb::none(),
+            nb::arg("encode_belief") = true
         )
         .def(
             "materialize_imag_deals",
@@ -4101,7 +4129,31 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("world_valid") = nb::none(),
         nb::arg("use_red_fives") = true,
         "Compute zero-copy SWAR opponent physics [G, K, 3, 4] uint32 (can_win_34, legal_ron_34, "
-        "flags/shanten/wait_live/dora+red) across sampled or ground-truth worlds."
+        "flags/shanten/wait_live/dora+red, omote base-point tier/bp10) across sampled or "
+        "ground-truth worlds."
+    );
+
+    m.def(
+        "compute_true_ron_settlement_batch",
+        [](BeliefSearchPool& sp, const nb::object& state_bytes_list, bool use_red_fives) {
+            const std::vector<mahcu::State> roots =
+                parse_state_bytes_list(state_bytes_list, "compute_true_ron_settlement_batch");
+            const int G = static_cast<int>(roots.size());
+            mahcu::RuleConfig rules = sp.rules();
+            rules.use_red_fives = use_red_fives;
+            TrueRonSettlementBatchResult res;
+            {
+                nb::gil_scoped_release release;
+                res = compute_true_ron_settlement_batch(sp, roots.data(), G, rules);
+            }
+            return true_ron_settlement_batch_to_dict(res);
+        },
+        nb::arg("sp"),
+        nb::arg("state_bytes_list"),
+        nb::arg("use_red_fives") = true,
+        "Compute exact offline omote-only Ron settlement targets (ron_tier_u8 [G,3,34], "
+        "ron_pts_f32 [G,3,34], opp_is_dealer_u8 [G,3], opp_is_riichi_u8 [G,3], valid_u8 [G]) "
+        "from full ground-truth MahCu states. Offline supervision/diagnostics only."
     );
 
     m.def(

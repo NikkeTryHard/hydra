@@ -367,24 +367,26 @@ class ExtEvalConfig:
 
 
 def default_nn_buckets(cohort_batch: int, opp_type: str = "") -> tuple[int, ...]:
-    """Static `B_nn` buckets covering `[1, cohort_batch]` with tight 384/576/640 steps."""
+    """Static `B_nn` buckets covering `[1, cohort_batch]` with tight 32/64 and 384/576/640 steps."""
     b = max(1, int(cohort_batch))
     ot = str(opp_type).strip().lower()
     if b >= 1024:
         mid = 640 if ot == "mortal0308" else 576
-        base = [128, 256, 384, 512, mid, 1024]
+        base = [32, 64, 128, 256, 384, 512, mid, 1024]
         if b > 1024:
             base.append(b)
         return tuple(base)
     if b >= 512:
         if b == 512:
-            return (128, 256, 384, 512)
+            return (32, 64, 128, 256, 384, 512)
         mid = 640 if ot == "mortal0308" else 576
         if b > mid:
-            return (128, 256, 384, 512, mid, b)
-        return (128, 256, 384, 512, b)
+            return (32, 64, 128, 256, 384, 512, mid, b)
+        return (32, 64, 128, 256, 384, 512, b)
     if b >= 256:
-        return (64, 128, 256) if b == 256 else (128, 256, b)
+        return (32, 64, 128, 256) if b == 256 else (32, 64, 128, 256, b)
+    if b >= 128:
+        return (32, 64, 128) if b == 128 else (32, 64, 128, b)
     return (b,)
 
 
@@ -2176,6 +2178,209 @@ def _unpack_eps_flat(
     return out
 
 
+def _pick_bucket_ext(n_items: int, buckets: Sequence[int]) -> int:
+    """Return smallest ascending static bucket >= `n_items` (clamped to `buckets[-1]`)."""
+    n_i = int(n_items)
+    for b in buckets:
+        bi = int(b)
+        if n_i <= bi:
+            return bi
+    return int(buckets[-1])
+
+
+def _concat_pad_axis0(
+    a0: np.ndarray,
+    n0: int,
+    a1: np.ndarray,
+    n1: int,
+    b_pad: int,
+    pad_val: float = 0,
+) -> np.ndarray:
+    """Concatenate `a0[:n0]` and `a1[:n1]` along axis 0 and pad up to `b_pad`."""
+    arr0 = np.asarray(a0)
+    arr1 = np.asarray(a1)
+    out = np.empty((int(b_pad), *arr0.shape[1:]), dtype=arr0.dtype)
+    if n0 > 0:
+        out[:n0] = arr0[:n0]
+    if n1 > 0:
+        out[n0 : n0 + n1] = arr1[:n1]
+    if n0 + n1 < int(b_pad):
+        out[n0 + n1 :] = pad_val
+    return out
+
+
+def _can_merge_opp_preps(
+    prep0: dict[str, Any],
+    prep1: dict[str, Any],
+    opp_type: str,
+    max_bucket: int,
+) -> bool:
+    """Check whether two cohort preps expose compatible opponent arrays for tail merging."""
+    n0 = int(prep0.get("n_opp", 0))
+    n1 = int(prep1.get("n_opp", 0))
+    if n0 + n1 > int(max_bucket):
+        return False
+    for p, n in ((prep0, n0), (prep1, n1)):
+        if n <= 0:
+            continue
+        if opp_type == "mortal0308":
+            has_obs = ("opp_obs_bin" in p and "opp_obs_cont" in p) or ("opp_obs" in p)
+            if not (has_obs and "opp_mask46" in p):
+                return False
+        elif opp_type == "v71":
+            if not ("opp_tokens" in p and "opp_cands" in p and "opp_n_legal" in p):
+                return False
+        elif opp_type == "v72":
+            req = (
+                "opp_tok_pad128_u16",
+                "opp_events_u32",
+                "opp_event_lens",
+                "opp_desc_bk",
+                "opp_legal_counts",
+            )
+            if not all(k in p for k in req):
+                return False
+        else:
+            return False
+    return not (
+        opp_type == "mortal0308"
+        and n0 > 0
+        and n1 > 0
+        and ("opp_obs_bin" in prep0) != ("opp_obs_bin" in prep1)
+    )
+
+
+def _merge_opp_preps(
+    prep0: dict[str, Any],
+    prep1: dict[str, Any],
+    opp_type: str,
+    buckets: Sequence[int],
+) -> tuple[dict[str, Any] | None, int, int]:
+    """Merge opponent Pass-1 arrays from cohorts 0 and 1 into one bucket-padded prep dict."""
+    n0 = int(prep0.get("n_opp", 0))
+    n1 = int(prep1.get("n_opp", 0))
+    if n0 <= 0 and n1 <= 0:
+        return None, 0, 0
+    if n0 > 0 and n1 <= 0:
+        return prep0, n0, 0
+    if n0 <= 0 and n1 > 0:
+        return prep1, 0, n1
+
+    n_tot = n0 + n1
+    b_o = _pick_bucket_ext(n_tot, buckets)
+    if opp_type == "mortal0308":
+        if "opp_obs_bin" in prep0 and "opp_obs_bin" in prep1:
+            return (
+                {
+                    "n_opp": n_tot,
+                    "b_opp": b_o,
+                    "opp_obs_bin": _concat_pad_axis0(
+                        prep0["opp_obs_bin"], n0, prep1["opp_obs_bin"], n1, b_o, 0
+                    ),
+                    "opp_obs_cont": _concat_pad_axis0(
+                        prep0["opp_obs_cont"], n0, prep1["opp_obs_cont"], n1, b_o, 0.0
+                    ),
+                    "opp_mask46": _concat_pad_axis0(
+                        prep0["opp_mask46"], n0, prep1["opp_mask46"], n1, b_o, 1
+                    ),
+                },
+                n0,
+                n1,
+            )
+        return (
+            {
+                "n_opp": n_tot,
+                "b_opp": b_o,
+                "opp_obs": _concat_pad_axis0(prep0["opp_obs"], n0, prep1["opp_obs"], n1, b_o, 0.0),
+                "opp_mask46": _concat_pad_axis0(
+                    prep0["opp_mask46"], n0, prep1["opp_mask46"], n1, b_o, 1
+                ),
+            },
+            n0,
+            n1,
+        )
+
+    if opp_type == "v71":
+        merged_v71: dict[str, Any] = {
+            "n_opp": n_tot,
+            "b_opp": b_o,
+            "opp_tokens": _concat_pad_axis0(
+                prep0["opp_tokens"], n0, prep1["opp_tokens"], n1, b_o, 0
+            ),
+            "opp_cands": _concat_pad_axis0(prep0["opp_cands"], n0, prep1["opp_cands"], n1, b_o, -1),
+            "opp_n_legal": _concat_pad_axis0(
+                prep0["opp_n_legal"], n0, prep1["opp_n_legal"], n1, b_o, 1
+            ),
+        }
+        if "v71_cand_words_u32" in prep0 and "v71_cand_words_u32" in prep1:
+            cw0 = np.asarray(prep0["v71_cand_words_u32"])
+            cw1 = np.asarray(prep1["v71_cand_words_u32"])
+            cw_out = np.zeros((cw0.shape[0], b_o, cw0.shape[2]), dtype=cw0.dtype)
+            cw_out[:, :n0, :] = cw0[:, :n0, :]
+            cw_out[:, n0:n_tot, :] = cw1[:, :n1, :]
+            merged_v71["v71_cand_words_u32"] = cw_out
+        return merged_v71, n0, n1
+
+    merged_v72: dict[str, Any] = {
+        "n_opp": n_tot,
+        "b_opp": b_o,
+        "opp_tok_pad128_u16": _concat_pad_axis0(
+            prep0["opp_tok_pad128_u16"], n0, prep1["opp_tok_pad128_u16"], n1, b_o, 0
+        ),
+        "opp_events_u32": _concat_pad_axis0(
+            prep0["opp_events_u32"], n0, prep1["opp_events_u32"], n1, b_o, 0
+        ),
+        "opp_event_lens": _concat_pad_axis0(
+            prep0["opp_event_lens"], n0, prep1["opp_event_lens"], n1, b_o, 0
+        ),
+        "opp_desc_bk": _concat_pad_axis0(
+            prep0["opp_desc_bk"], n0, prep1["opp_desc_bk"], n1, b_o, -1
+        ),
+        "opp_legal_counts": _concat_pad_axis0(
+            prep0["opp_legal_counts"], n0, prep1["opp_legal_counts"], n1, b_o, 1
+        ),
+    }
+    if (
+        "opp_tok_ext_u16" in prep0
+        and "opp_tok_ext_u16" in prep1
+        and "opp_cand_feat_u16" in prep0
+        and "opp_cand_feat_u16" in prep1
+    ):
+        merged_v72["opp_tok_ext_u16"] = _concat_pad_axis0(
+            prep0["opp_tok_ext_u16"], n0, prep1["opp_tok_ext_u16"], n1, b_o, 0
+        )
+        merged_v72["opp_cand_feat_u16"] = _concat_pad_axis0(
+            prep0["opp_cand_feat_u16"], n0, prep1["opp_cand_feat_u16"], n1, b_o, 0
+        )
+    return merged_v72, n0, n1
+
+
+def _merge_mortal_p2_dicts(
+    p2_0: dict[str, Any],
+    p2_1: dict[str, Any],
+    p2_buckets: Sequence[int],
+) -> dict[str, Any]:
+    """Concatenate and pad two non-empty Mortal Pass-2 dicts into one `p2_buckets` launch."""
+    n0 = int(p2_0.get("n_pass2", 0))
+    n1 = int(p2_1.get("n_pass2", 0))
+    n_tot = n0 + n1
+    b_p2 = _pick_bucket_ext(n_tot, p2_buckets)
+    if "obs_bin" in p2_0 and "obs_bin" in p2_1:
+        return {
+            "n_pass2": n_tot,
+            "b_pass2": b_p2,
+            "obs_bin": _concat_pad_axis0(p2_0["obs_bin"], n0, p2_1["obs_bin"], n1, b_p2, 0),
+            "obs_cont": _concat_pad_axis0(p2_0["obs_cont"], n0, p2_1["obs_cont"], n1, b_p2, 0.0),
+            "mask46": _concat_pad_axis0(p2_0["mask46"], n0, p2_1["mask46"], n1, b_p2, 1),
+        }
+    return {
+        "n_pass2": n_tot,
+        "b_pass2": b_p2,
+        "obs": _concat_pad_axis0(p2_0["obs"], n0, p2_1["obs"], n1, b_p2, 0.0),
+        "mask46": _concat_pad_axis0(p2_0["mask46"], n0, p2_1["mask46"], n1, b_p2, 1),
+    }
+
+
 @dataclass(frozen=True)
 class _StagedCohort:
     """Device-resident inputs for one cohort, staged asynchronously off the main TPU thread."""
@@ -2187,6 +2392,8 @@ class _StagedCohort:
     hero_prep_raw: dict[str, Any] | None = None
     cohort_idx: int = 0
     replay_prep: dict[str, Any] | None = None
+    n_alive: int = 0
+    raw_prep: dict[str, Any] | None = None
 
 
 @dataclass
@@ -2202,6 +2409,8 @@ class _TwoStageHandle:
     opp_prep: dict[str, Any] | None = None
     opp_fut: Future[Any] | None = None
     step_fut: Future[None] | None = None
+    n_alive: int = 0
+    raw_prep: dict[str, Any] | None = None
 
 
 class _OpponentAdapter:
@@ -3347,7 +3556,7 @@ def evaluate_ext_tpu(
             prep: dict[str, Any], *, defer_opp_stage: bool = False, cohort_idx: int = 0
         ) -> _StagedCohort:
             if bool(prep.get("cohort_done", False)):
-                return _StagedCohort(cohort_done=True, cohort_idx=cohort_idx)
+                return _StagedCohort(cohort_done=True, cohort_idx=cohort_idx, n_alive=0)
 
             hero_args = None if hero_action_selector is not None else _stage_hero_only(prep)
             hero_prep_raw = (
@@ -3363,6 +3572,7 @@ def evaluate_ext_tpu(
                     opp_staged = opp_adapter.stage_to_device(prep, is_cpu)
                 else:
                     opp_raw_prep = prep
+            n_alive_v = int(prep.get("n_alive", cohort_b + 1))
             return _StagedCohort(
                 cohort_done=False,
                 hero_args=hero_args,
@@ -3371,6 +3581,8 @@ def evaluate_ext_tpu(
                 hero_prep_raw=hero_prep_raw,
                 cohort_idx=cohort_idx,
                 replay_prep=prep if pass_replay_logger is not None else None,
+                n_alive=n_alive_v,
+                raw_prep=prep,
             )
 
         def _launch_hero_staged_pass(staged: _StagedCohort) -> Any:
@@ -3582,11 +3794,82 @@ def evaluate_ext_tpu(
                     ThreadPoolExecutor(max_workers=1) as host_exec,
                     ThreadPoolExecutor(max_workers=1) as h2d_exec,
                 ):
+                    cohort_n_alive: list[int] = [
+                        0
+                        if cohort_done[ci]
+                        else (ready[ci].n_alive if ready[ci] is not None else cohort_b + 1)
+                        for ci in range(2)
+                    ]
+                    merge_alive_cap = min(256, int(cfg.cohort_batch), cohort_b)
+                    can_tail_merge = (opp_type in ("mortal0308", "v71", "v72")) and (
+                        replay_search_meta_fn is None
+                    )
+                    tail_merge_disabled = False
+                    merged_hero_selector = (
+                        getattr(hero_action_selector, "select_merged_cohort_actions", None)
+                        if hero_action_selector is not None
+                        else None
+                    )
+
+                    def _can_enter_tail_merge() -> bool:
+                        return (
+                            can_tail_merge
+                            and (not tail_merge_disabled)
+                            and (not cohort_done[0])
+                            and (not cohort_done[1])
+                            and (cohort_n_alive[0] + cohort_n_alive[1] <= merge_alive_cap)
+                        )
+
+                    def _stage_merged_hero_only(
+                        p0: dict[str, Any], p1: dict[str, Any], n0: int, n1: int
+                    ) -> tuple[jax.Array, ...]:
+                        b_h = _pick_bucket_ext(n0 + n1, buckets)
+                        hero_host: tuple[np.ndarray, ...] = (
+                            _concat_pad_axis0(
+                                p0["hero_tok_pad128_u16"], n0, p1["hero_tok_pad128_u16"], n1, b_h, 0
+                            ).reshape(-1),
+                            _concat_pad_axis0(
+                                p0["hero_events_u32"], n0, p1["hero_events_u32"], n1, b_h, 0
+                            ),
+                            _concat_pad_axis0(
+                                p0["hero_event_lens"], n0, p1["hero_event_lens"], n1, b_h, 0
+                            ),
+                            _concat_pad_axis0(
+                                p0["hero_desc_bk"], n0, p1["hero_desc_bk"], n1, b_h, -1
+                            ),
+                            _concat_pad_axis0(
+                                p0["hero_legal_counts"], n0, p1["hero_legal_counts"], n1, b_h, 1
+                            ),
+                        )
+                        if (
+                            hero_cfg.is_v73_wire
+                            and ("hero_tok_ext_u16" in p0)
+                            and ("hero_tok_ext_u16" in p1)
+                            and ("hero_cand_feat_u16" in p0)
+                            and ("hero_cand_feat_u16" in p1)
+                        ):
+                            hero_host = hero_host + (
+                                _concat_pad_axis0(
+                                    p0["hero_tok_ext_u16"], n0, p1["hero_tok_ext_u16"], n1, b_h, 0
+                                ).reshape(-1),
+                                _concat_pad_axis0(
+                                    p0["hero_cand_feat_u16"],
+                                    n0,
+                                    p1["hero_cand_feat_u16"],
+                                    n1,
+                                    b_h,
+                                    0,
+                                ).reshape(-1),
+                            )
+                        return jax.device_put(hero_host, sh)
 
                     def _publish_2stage(prep: dict[str, Any], handle: _TwoStageHandle) -> None:
                         if bool(prep.get("cohort_done", False)):
                             handle.cohort_done = True
+                            handle.n_alive = 0
                             return
+                        handle.n_alive = int(prep.get("n_alive", cohort_b + 1))
+                        handle.raw_prep = prep
                         handle.hero_args = _stage_hero_only(prep)
                         if int(prep.get("n_opp", 0)) > 0:
                             handle.opp_prep = prep
@@ -3653,7 +3936,11 @@ def evaluate_ext_tpu(
                                 _finish_mortal_p2_and_stage_pass, cohort, p1_fut, opp_p2
                             )
 
-                    if (not cohort_done[0]) and ready[0] is not None:
+                    if (
+                        (not _can_enter_tail_merge())
+                        and (not cohort_done[0])
+                        and ready[0] is not None
+                    ):
                         if hero_action_selector is not None:
                             staged0_init = ready[0]
                             ready[0] = None
@@ -3674,6 +3961,402 @@ def evaluate_ext_tpu(
                         or (staged_handle[0] is not None)
                         or (staged_handle[1] is not None)
                     ) and ticks < eff_max_ticks:
+                        if _can_enter_tail_merge():
+                            for c_i in (0, 1):
+                                h_dr = staged_handle[c_i]
+                                if h_dr is not None:
+                                    staged_handle[c_i] = None
+                                    h_dr.hero_ev.wait()
+                                    if h_dr.step_fut is not None:
+                                        h_dr.step_fut.result()
+                                    if h_dr.opp_fut is not None:
+                                        h_dr.opp_fut.result()
+                                    cohort_done[c_i] = h_dr.cohort_done
+                                    cohort_n_alive[c_i] = 0 if cohort_done[c_i] else h_dr.n_alive
+                                    ready[c_i] = (
+                                        None
+                                        if cohort_done[c_i]
+                                        else _StagedCohort(
+                                            cohort_done=False,
+                                            hero_args=h_dr.hero_args,
+                                            opp_raw_prep=h_dr.opp_prep,
+                                            cohort_idx=c_i,
+                                            n_alive=h_dr.n_alive,
+                                            raw_prep=h_dr.raw_prep,
+                                        )
+                                    )
+                                fut_dr = host_future[c_i]
+                                if fut_dr is not None:
+                                    res_dr = fut_dr.result()
+                                    host_future[c_i] = None
+                                    cohort_done[c_i] = res_dr.cohort_done
+                                    cohort_n_alive[c_i] = 0 if cohort_done[c_i] else res_dr.n_alive
+                                    ready[c_i] = None if cohort_done[c_i] else res_dr
+                                    if pass_replay_logger is not None:
+                                        pass_replay_logger.on_cohort_prepared(
+                                            c_i,
+                                            eval_pool,
+                                            None if cohort_done[c_i] else res_dr.replay_prep,
+                                        )
+
+                            for c_i in (0, 1):
+                                pend_dr = tpu_pending[c_i]
+                                if pend_dr is not None:
+                                    tpu_pending[c_i] = None
+                                    h_dr_np, o_dr_np, p2_dr_np = _d2h_and_resolve_p2_pass(
+                                        c_i, pend_dr
+                                    )
+                                    prep_dr = _submit_step(c_i, h_dr_np, o_dr_np, p2_dr_np)
+                                    done_dr = bool(prep_dr.get("cohort_done", False))
+                                    cohort_done[c_i] = done_dr
+                                    cohort_n_alive[c_i] = (
+                                        0 if done_dr else int(prep_dr.get("n_alive", cohort_b + 1))
+                                    )
+                                    ready[c_i] = (
+                                        None
+                                        if done_dr
+                                        else _StagedCohort(
+                                            cohort_done=False,
+                                            cohort_idx=c_i,
+                                            replay_prep=(
+                                                prep_dr if pass_replay_logger is not None else None
+                                            ),
+                                            n_alive=cohort_n_alive[c_i],
+                                            raw_prep=prep_dr,
+                                        )
+                                    )
+                                    if pass_replay_logger is not None:
+                                        pass_replay_logger.on_cohort_prepared(
+                                            c_i, eval_pool, None if done_dr else prep_dr
+                                        )
+
+                            can_lockstep = (
+                                (not cohort_done[0])
+                                and (not cohort_done[1])
+                                and ready[0] is not None
+                                and ready[1] is not None
+                                and ready[0].raw_prep is not None
+                                and ready[1].raw_prep is not None
+                                and (cohort_n_alive[0] + cohort_n_alive[1] <= merge_alive_cap)
+                                and _can_merge_opp_preps(
+                                    ready[0].raw_prep, ready[1].raw_prep, opp_type, buckets[-1]
+                                )
+                            )
+                            if can_lockstep:
+                                assert ready[0] is not None and ready[1] is not None
+                                assert (
+                                    ready[0].raw_prep is not None and ready[1].raw_prep is not None
+                                )
+                                prep0 = ready[0].raw_prep
+                                prep1 = ready[1].raw_prep
+                                ready[0] = None
+                                ready[1] = None
+                                while (
+                                    (not cohort_done[0])
+                                    and (not cohort_done[1])
+                                    and (cohort_n_alive[0] + cohort_n_alive[1] <= merge_alive_cap)
+                                    and ticks < eff_max_ticks
+                                    and _can_merge_opp_preps(prep0, prep1, opp_type, buckets[-1])
+                                ):
+                                    if xprof_dir and (not xprof_active) and ticks == xprof_start:
+                                        Path(xprof_dir).mkdir(parents=True, exist_ok=True)
+                                        jax.profiler.start_trace(xprof_dir)
+                                        xprof_active = True
+
+                                    merged_opp, n_o0, n_o1 = _merge_opp_preps(
+                                        prep0, prep1, opp_type, buckets
+                                    )
+                                    o_d_m: Any = None
+                                    if merged_opp is not None:
+                                        if hasattr(opp_adapter, "put_and_launch"):
+                                            o_d_m = opp_adapter.put_and_launch(merged_opp, is_cpu)
+                                        else:
+                                            o_d_m = opp_adapter.launch_staged(
+                                                opp_adapter.stage_to_device(merged_opp, is_cpu)
+                                            )
+
+                                    n_h0 = int(prep0.get("n_hero", 0))
+                                    n_h1 = int(prep1.get("n_hero", 0))
+                                    h_np_0: np.ndarray | None = None
+                                    h_np_1: np.ndarray | None = None
+                                    o_np_m: np.ndarray | None = None
+                                    if hero_action_selector is not None:
+                                        if n_h0 > 0 or n_h1 > 0:
+                                            if merged_hero_selector is not None:
+                                                res_h_m = merged_hero_selector(
+                                                    [(0, prep0), (1, prep1)]
+                                                )
+                                                h_np_0 = (
+                                                    np.ascontiguousarray(res_h_m[0], dtype=np.int32)
+                                                    if n_h0 > 0
+                                                    else None
+                                                )
+                                                h_np_1 = (
+                                                    np.ascontiguousarray(res_h_m[1], dtype=np.int32)
+                                                    if n_h1 > 0
+                                                    else None
+                                                )
+                                            else:
+                                                if n_h0 > 0:
+                                                    h_np_0 = np.ascontiguousarray(
+                                                        hero_action_selector(0, prep0),
+                                                        dtype=np.int32,
+                                                    )
+                                                if n_h1 > 0:
+                                                    h_np_1 = np.ascontiguousarray(
+                                                        hero_action_selector(1, prep1),
+                                                        dtype=np.int32,
+                                                    )
+                                        if pass_replay_logger is not None:
+                                            for c_i, p_c, h_c in (
+                                                (0, prep0, h_np_0),
+                                                (1, prep1, h_np_1),
+                                            ):
+                                                if h_c is not None:
+                                                    pass_replay_logger.on_hero_actions(
+                                                        c_i, p_c, h_c, search_meta=None
+                                                    )
+                                                else:
+                                                    pass_replay_logger.clear_pending_hero_slots(c_i)
+                                        if o_d_m is not None:
+                                            o_np_m = np.asarray(
+                                                jax.device_get(o_d_m), dtype=np.int32
+                                            )
+                                    else:
+                                        h_d_m: Any = None
+                                        if n_h0 > 0 and n_h1 > 0 and (n_h0 + n_h1 <= buckets[-1]):
+                                            h_args_m = _stage_merged_hero_only(
+                                                prep0, prep1, n_h0, n_h1
+                                            )
+                                            h_d_m = pass_hero_jit(pass_hero_inf, *h_args_m)
+                                        elif n_h0 > 0 and n_h1 == 0:
+                                            h_args_0 = _stage_hero_only(prep0)
+                                            assert h_args_0 is not None
+                                            h_d_m = pass_hero_jit(pass_hero_inf, *h_args_0)
+                                        elif n_h1 > 0 and n_h0 == 0:
+                                            h_args_1 = _stage_hero_only(prep1)
+                                            assert h_args_1 is not None
+                                            h_d_m = pass_hero_jit(pass_hero_inf, *h_args_1)
+                                        elif n_h0 > 0 and n_h1 > 0:
+                                            h_args_0 = _stage_hero_only(prep0)
+                                            h_args_1 = _stage_hero_only(prep1)
+                                            assert h_args_0 is not None and h_args_1 is not None
+                                            h_d_0 = pass_hero_jit(pass_hero_inf, *h_args_0)
+                                            h_d_1 = pass_hero_jit(pass_hero_inf, *h_args_1)
+                                            h_d_m = ("sep", h_d_0, h_d_1)
+
+                                        if (
+                                            isinstance(h_d_m, tuple)
+                                            and len(h_d_m) == 3
+                                            and h_d_m[0] == "sep"
+                                        ):
+                                            _, h_d_0, h_d_1 = h_d_m
+                                            if pass_replay_logger is not None:
+                                                active_replay_prep[0] = prep0
+                                                active_replay_prep[1] = prep1
+                                                h_np_0, _ = _d2h_with_replay_logits_pass(
+                                                    0, (h_d_0, None)
+                                                )
+                                                h_np_1, o_np_m = _d2h_with_replay_logits_pass(
+                                                    1, (h_d_1, o_d_m)
+                                                )
+                                            else:
+                                                h_np_0, _ = _d2h_pair((h_d_0, None))
+                                                h_np_1, o_np_m = _d2h_pair((h_d_1, o_d_m))
+                                        elif pass_replay_logger is not None:
+                                            if h_d_m is None:
+                                                pass_replay_logger.clear_pending_hero_slots(0)
+                                                pass_replay_logger.clear_pending_hero_slots(1)
+                                                if o_d_m is not None:
+                                                    o_np_m = np.asarray(
+                                                        jax.device_get(o_d_m), dtype=np.int32
+                                                    )
+                                            else:
+                                                best_d_m, lg_d_m = h_d_m
+                                                if o_d_m is not None:
+                                                    h_raw_m, lg_raw_m, o_raw_m = jax.device_get(
+                                                        (best_d_m, lg_d_m, o_d_m)
+                                                    )
+                                                    o_np_m = np.asarray(o_raw_m, dtype=np.int32)
+                                                else:
+                                                    h_raw_m, lg_raw_m = jax.device_get(
+                                                        (best_d_m, lg_d_m)
+                                                    )
+                                                h_all_m = np.asarray(h_raw_m, dtype=np.int32)
+                                                lg_all_m = np.asarray(lg_raw_m, dtype=np.float32)
+                                                if n_h0 > 0:
+                                                    h_np_0 = np.ascontiguousarray(
+                                                        h_all_m[:n_h0], dtype=np.int32
+                                                    )
+                                                    pass_replay_logger.on_hero_actions(
+                                                        0, prep0, h_np_0, logits_np=lg_all_m[:n_h0]
+                                                    )
+                                                else:
+                                                    pass_replay_logger.clear_pending_hero_slots(0)
+                                                if n_h1 > 0:
+                                                    h_np_1 = np.ascontiguousarray(
+                                                        h_all_m[n_h0 : n_h0 + n_h1], dtype=np.int32
+                                                    )
+                                                    pass_replay_logger.on_hero_actions(
+                                                        1,
+                                                        prep1,
+                                                        h_np_1,
+                                                        logits_np=lg_all_m[n_h0 : n_h0 + n_h1],
+                                                    )
+                                                else:
+                                                    pass_replay_logger.clear_pending_hero_slots(1)
+                                        else:
+                                            h_all_np, o_np_m = _d2h_pair((h_d_m, o_d_m))
+                                            if h_all_np is not None:
+                                                if n_h0 > 0:
+                                                    h_np_0 = np.ascontiguousarray(
+                                                        h_all_np[:n_h0], dtype=np.int32
+                                                    )
+                                                if n_h1 > 0:
+                                                    h_np_1 = np.ascontiguousarray(
+                                                        h_all_np[n_h0 : n_h0 + n_h1], dtype=np.int32
+                                                    )
+
+                                    o_np_0: np.ndarray | None = None
+                                    o_np_1: np.ndarray | None = None
+                                    if o_np_m is not None:
+                                        if n_o0 > 0:
+                                            o_np_0 = np.ascontiguousarray(
+                                                o_np_m[:n_o0], dtype=np.int32
+                                            )
+                                        if n_o1 > 0:
+                                            o_np_1 = np.ascontiguousarray(
+                                                o_np_m[n_o0 : n_o0 + n_o1], dtype=np.int32
+                                            )
+
+                                    p2_np_0: np.ndarray | None = None
+                                    p2_np_1: np.ndarray | None = None
+                                    if opp_type == "mortal0308":
+                                        p2_0 = (
+                                            eval_pool.check_mortal_pass2(0, o_np_0, p2_buckets)
+                                            if o_np_0 is not None
+                                            else {"n_pass2": 0}
+                                        )
+                                        p2_1 = (
+                                            eval_pool.check_mortal_pass2(1, o_np_1, p2_buckets)
+                                            if o_np_1 is not None
+                                            else {"n_pass2": 0}
+                                        )
+                                        n_p2_0 = int(p2_0.get("n_pass2", 0))
+                                        n_p2_1 = int(p2_1.get("n_pass2", 0))
+                                        n_p2_tot = n_p2_0 + n_p2_1
+                                        if n_p2_tot > 0:
+                                            if n_p2_0 > 0 and n_p2_1 == 0:
+                                                p2_np_0 = np.ascontiguousarray(
+                                                    opp_adapter.launch_mortal_p2(p2_0, is_cpu)[
+                                                        :n_p2_0
+                                                    ],
+                                                    dtype=np.int32,
+                                                )
+                                            elif n_p2_1 > 0 and n_p2_0 == 0:
+                                                p2_np_1 = np.ascontiguousarray(
+                                                    opp_adapter.launch_mortal_p2(p2_1, is_cpu)[
+                                                        :n_p2_1
+                                                    ],
+                                                    dtype=np.int32,
+                                                )
+                                            elif n_p2_tot <= p2_buckets[-1]:
+                                                merged_p2 = _merge_mortal_p2_dicts(
+                                                    p2_0, p2_1, p2_buckets
+                                                )
+                                                p2_all = opp_adapter.launch_mortal_p2(
+                                                    merged_p2, is_cpu
+                                                )
+                                                p2_np_0 = np.ascontiguousarray(
+                                                    p2_all[:n_p2_0], dtype=np.int32
+                                                )
+                                                p2_np_1 = np.ascontiguousarray(
+                                                    p2_all[n_p2_0:n_p2_tot], dtype=np.int32
+                                                )
+                                            else:
+                                                p2_np_0 = np.ascontiguousarray(
+                                                    opp_adapter.launch_mortal_p2(p2_0, is_cpu)[
+                                                        :n_p2_0
+                                                    ],
+                                                    dtype=np.int32,
+                                                )
+                                                p2_np_1 = np.ascontiguousarray(
+                                                    opp_adapter.launch_mortal_p2(p2_1, is_cpu)[
+                                                        :n_p2_1
+                                                    ],
+                                                    dtype=np.int32,
+                                                )
+
+                                    prep0 = _submit_step(0, h_np_0, o_np_0, p2_np_0)
+                                    cohort_done[0] = bool(prep0.get("cohort_done", False))
+                                    cohort_n_alive[0] = (
+                                        0
+                                        if cohort_done[0]
+                                        else int(prep0.get("n_alive", cohort_b + 1))
+                                    )
+                                    if pass_replay_logger is not None:
+                                        pass_replay_logger.on_cohort_prepared(
+                                            0, eval_pool, None if cohort_done[0] else prep0
+                                        )
+
+                                    prep1 = _submit_step(1, h_np_1, o_np_1, p2_np_1)
+                                    cohort_done[1] = bool(prep1.get("cohort_done", False))
+                                    cohort_n_alive[1] = (
+                                        0
+                                        if cohort_done[1]
+                                        else int(prep1.get("n_alive", cohort_b + 1))
+                                    )
+                                    if pass_replay_logger is not None:
+                                        pass_replay_logger.on_cohort_prepared(
+                                            1, eval_pool, None if cohort_done[1] else prep1
+                                        )
+
+                                    ticks += 1
+                                    if xprof_active and ticks >= xprof_end:
+                                        jax.profiler.stop_trace()
+                                        xprof_active = False
+
+                                if not cohort_done[0]:
+                                    ready[0] = _stage_prep_pass(
+                                        prep0, defer_opp_stage=defer_mortal_opp_h2d, cohort_idx=0
+                                    )
+                                if not cohort_done[1]:
+                                    ready[1] = _stage_prep_pass(
+                                        prep1, defer_opp_stage=defer_mortal_opp_h2d, cohort_idx=1
+                                    )
+                                if (not cohort_done[0]) and cohort_done[1]:
+                                    cur = 0
+                                elif (not cohort_done[1]) and cohort_done[0]:
+                                    cur = 1
+                                continue
+
+                            if (
+                                (not cohort_done[0])
+                                and (not cohort_done[1])
+                                and (cohort_n_alive[0] + cohort_n_alive[1] <= merge_alive_cap)
+                            ):
+                                tail_merge_disabled = True
+                            for c_i in (0, 1):
+                                rc = ready[c_i]
+                                if (
+                                    (not cohort_done[c_i])
+                                    and rc is not None
+                                    and rc.hero_args is None
+                                    and rc.hero_prep_raw is None
+                                    and rc.opp_staged is None
+                                    and rc.opp_raw_prep is None
+                                    and rc.raw_prep is not None
+                                ):
+                                    ready[c_i] = _stage_prep_pass(
+                                        rc.raw_prep,
+                                        defer_opp_stage=defer_mortal_opp_h2d,
+                                        cohort_idx=c_i,
+                                    )
+                            if (not cohort_done[0]) and cohort_done[1]:
+                                cur = 0
+                            elif (not cohort_done[1]) and cohort_done[0]:
+                                cur = 1
+
                         if xprof_dir and (not xprof_active) and ticks == xprof_start:
                             Path(xprof_dir).mkdir(parents=True, exist_ok=True)
                             jax.profiler.start_trace(xprof_dir)
@@ -3688,6 +4371,7 @@ def evaluate_ext_tpu(
                                 res_cur = fut_cur.result()
                                 host_future[cur] = None
                                 cohort_done[cur] = res_cur.cohort_done
+                                cohort_n_alive[cur] = 0 if cohort_done[cur] else res_cur.n_alive
                                 ready[cur] = None if cohort_done[cur] else res_cur
                                 if pass_replay_logger is not None:
                                     pass_replay_logger.on_cohort_prepared(
@@ -3782,12 +4466,14 @@ def evaluate_ext_tpu(
                                     assert cur_handle.step_fut is not None
                                     cur_handle.step_fut.result()
                                 cohort_done[cur] = cur_handle.cohort_done
+                                cohort_n_alive[cur] = 0 if cohort_done[cur] else cur_handle.n_alive
 
                             fut_cur = host_future[cur]
                             if fut_cur is not None:
                                 res_cur = fut_cur.result()
                                 host_future[cur] = None
                                 cohort_done[cur] = res_cur.cohort_done
+                                cohort_n_alive[cur] = 0 if cohort_done[cur] else res_cur.n_alive
                                 ready[cur] = None if cohort_done[cur] else res_cur
                                 if pass_replay_logger is not None:
                                     pass_replay_logger.on_cohort_prepared(
@@ -3886,12 +4572,14 @@ def evaluate_ext_tpu(
                                     assert cur_handle.step_fut is not None
                                     cur_handle.step_fut.result()
                                 cohort_done[cur] = cur_handle.cohort_done
+                                cohort_n_alive[cur] = 0 if cohort_done[cur] else cur_handle.n_alive
 
                             fut_cur = host_future[cur]
                             if fut_cur is not None:
                                 res_cur = fut_cur.result()
                                 host_future[cur] = None
                                 cohort_done[cur] = res_cur.cohort_done
+                                cohort_n_alive[cur] = 0 if cohort_done[cur] else res_cur.n_alive
                                 ready[cur] = None if cohort_done[cur] else res_cur
 
                             cur_h_d_e: Any = None
@@ -3940,6 +4628,7 @@ def evaluate_ext_tpu(
                                     assert cur_handle.step_fut is not None
                                     cur_handle.step_fut.result()
                                 cohort_done[cur] = cur_handle.cohort_done
+                                cohort_n_alive[cur] = 0 if cohort_done[cur] else cur_handle.n_alive
                                 if cohort_done[cur]:
                                     ready[cur] = None
                                 elif tpu_pending[cur] is None:
@@ -3977,6 +4666,9 @@ def evaluate_ext_tpu(
                                         cohort_done=False,
                                         hero_args=cur_handle.hero_args,
                                         opp_staged=cur_opp_staged,
+                                        cohort_idx=cur,
+                                        n_alive=cur_handle.n_alive,
+                                        raw_prep=cur_handle.raw_prep,
                                     )
 
                             fut_cur = host_future[cur]
@@ -3984,6 +4676,7 @@ def evaluate_ext_tpu(
                                 res_cur = fut_cur.result()
                                 host_future[cur] = None
                                 cohort_done[cur] = res_cur.cohort_done
+                                cohort_n_alive[cur] = 0 if cohort_done[cur] else res_cur.n_alive
                                 ready[cur] = None if cohort_done[cur] else res_cur
                                 if pass_replay_logger is not None:
                                     pass_replay_logger.on_cohort_prepared(

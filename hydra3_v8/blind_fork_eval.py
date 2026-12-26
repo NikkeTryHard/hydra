@@ -1,7 +1,8 @@
-"""Offline Blind-Fork Decision Evaluator and InfoNCE/SafeBayes Calibration Diagnostic.
+"""Offline Blind-Fork Decision Evaluator, Gap Attribution, and Belief Calibration.
 
-Pure-CPU statistical primitives, Soft Entropy Balancing, and TPU v6e-1 subcommands
-(`collect`, `compare`, `calibrate-sb`) requiring zero C++ edits.
+Pure-CPU statistical primitives, Soft Entropy Balancing, frozen-scale 6D `dep_phys`
+residual CV, Stage-0/Stage-1 `diagnose-gap` attribution, and TPU v6e-1 subcommands
+(`collect`, `compare`, `calibrate-sb`, `diagnose-gap`) requiring zero C++ edits.
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ from hydra3_v8 import search_v8_tpu as sv8
 FORBIDDEN_EVAL_SEEDS: frozenset[int] = frozenset({81000, 91000})
 _VALID_OPP_TYPES: tuple[str, ...] = ("mortal0308", "epsilon760", "hydra711", "v71", "v72")
 _DISC_KINDS: tuple[int, ...] = (rt.KIND_DISCARD, rt.KIND_TSUMOGIRI, rt.KIND_RIICHI_DISCARD)
+_RED5_FACE_TO_SUIT: dict[int, int] = {4: 0, 13: 1, 22: 2}
+_SEMI_ORACLE_MODES: tuple[str, ...] = ("tenpai_non_rii", "lr_shortlist", "lr_shortlist_value")
 _POP8: np.ndarray = np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
 _HERO_BUCKETS: tuple[int, ...] = (128, 256, 512)
 _SEARCH_CHUNK: int = 128
@@ -441,8 +444,138 @@ def compare_shortlist_danger_sources(
     return res
 
 
+def _fold_u64_to_i31(val: int) -> int:
+    """Fold an arbitrary integer deterministically via SplitMix64 into non-negative int32."""
+    z = ((int(val) & 0xFFFFFFFFFFFFFFFF) + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    z = z ^ (z >> 31)
+    return int(z & 0x7FFFFFFF)
+
+
+def resolve_bank_root_ids(bank: Mapping[str, np.ndarray]) -> np.ndarray:
+    """Resolve immutable int32 `bank_root_id` per bank row (`bank_root_id`/`root_id` or `0..N-1`)."""
+    n_rows = int(bank["w_true"].shape[0]) if "w_true" in bank else int(bank["state_bytes"].shape[0])
+    for key in ("bank_root_id", "root_id"):
+        if key in bank:
+            raw = np.asarray(bank[key]).reshape(-1)
+            if int(raw.shape[0]) != n_rows:
+                raise ValueError(f"{key} length {int(raw.shape[0])} != bank rows {n_rows}")
+            if raw.size == 0:
+                return np.zeros((0,), dtype=np.int32)
+            vals = [int(x) for x in raw.tolist()]
+            if min(vals) >= -(1 << 31) and max(vals) < (1 << 31):
+                return np.asarray(vals, dtype=np.int32)
+            return np.asarray([_fold_u64_to_i31(v) for v in vals], dtype=np.int32)
+    return np.arange(n_rows, dtype=np.int32)
+
+
+class _RootIdCopyIdxPoolProxy:
+    """Proxy over `BeliefSearchPool` remapping wave-local `copy_idx` to immutable `bank_root_id`.
+
+    In C++ `BeliefSearchPool::load_stage2_wave_ragged` (`mahcu_tpu_belief_search.hpp:4939-4945`),
+    `copy_idx_g_k[gk]` is strictly a seed salt (`salt = (u64(u32(skw)) << 16) ^ u64(u32(cix))`)
+    driving `wseed`/`cseed` and never indexes a buffer. Remapping wave-local indices `0..D-1` to
+    immutable `bank_root_id` guarantees identical future wall tapes across all disagreement subsets
+    and wave packings.
+    """
+
+    def __init__(self, sp: Any, local_to_bank_root_id: np.ndarray) -> None:
+        self._sp = sp
+        self._map = np.ascontiguousarray(local_to_bank_root_id, dtype=np.int32).reshape(-1)
+
+    def load_stage2_wave_ragged(self, *args: Any, **kwargs: Any) -> Any:
+        if "copy_idx" in kwargs and kwargs["copy_idx"] is not None:
+            ci = np.asarray(kwargs["copy_idx"], dtype=np.int32)
+            kwargs = dict(kwargs)
+            kwargs["copy_idx"] = np.ascontiguousarray(self._map[ci], dtype=np.int32)
+        elif len(args) > 8 and args[8] is not None:
+            ci = np.asarray(args[8], dtype=np.int32)
+            args = (*args[:8], np.ascontiguousarray(self._map[ci], dtype=np.int32), *args[9:])
+        return self._sp.load_stage2_wave_ragged(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sp, name)
+
+
+def _make_grouped_kfold_indices(
+    n_rows: int,
+    n_folds: int = 5,
+    group_ids: np.ndarray | None = None,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Build deterministic `(train_idx, val_idx)` splits with zero cross-fold group leakage.
+
+    When `group_ids` is provided, assigns each unique group ID to exactly one fold using
+    size-balanced longest-processing-time (LPT) greedy packing (clamping effective fold count to
+    `min(n_folds, n_unique_groups)`). When `group_ids is None`, falls back to `i % eff_folds`.
+    """
+    n_r, k_f = int(n_rows), int(n_folds)
+    if n_r < 0:
+        raise ValueError(f"n_rows must be >= 0, got {n_r}")
+    if k_f < 1:
+        raise ValueError(f"n_folds must be >= 1, got {k_f}")
+    if n_r == 0:
+        return []
+    if group_ids is None:
+        eff_folds = max(1, min(k_f, n_r))
+        if eff_folds == 1:
+            all_i = np.arange(n_r, dtype=np.int32)
+            return [(all_i, all_i)]
+        fold_ids = np.arange(n_r, dtype=np.int32) % eff_folds
+    else:
+        g_arr = np.asarray(group_ids).reshape(-1)
+        if int(g_arr.shape[0]) != n_r:
+            raise ValueError(f"group_ids length {int(g_arr.shape[0])} != n_rows {n_r}")
+        uniq_g, inv, counts = np.unique(g_arr, return_inverse=True, return_counts=True)
+        n_grp = int(uniq_g.size)
+        eff_folds = max(1, min(k_f, n_grp))
+        if eff_folds == 1:
+            all_i = np.arange(n_r, dtype=np.int32)
+            return [(all_i, all_i)]
+        order = sorted(range(n_grp), key=lambda u: (-int(counts[u]), u))
+        fold_loads = [0] * eff_folds
+        g_to_fold = np.empty(n_grp, dtype=np.int32)
+        for u in order:
+            f_best = min(range(eff_folds), key=lambda f: (fold_loads[f], f))
+            g_to_fold[u] = f_best
+            fold_loads[f_best] += int(counts[u])
+        fold_ids = g_to_fold[inv]
+    return [
+        (
+            np.flatnonzero(fold_ids != f).astype(np.int32),
+            np.flatnonzero(fold_ids == f).astype(np.int32),
+        )
+        for f in range(eff_folds)
+    ]
+
+
+def _resolve_cv_group_ids(
+    bank: Mapping[str, np.ndarray],
+    row_idx: np.ndarray,
+) -> tuple[np.ndarray | None, str]:
+    """Resolve CV deal-grouping IDs (`quad_id` -> `match_id` -> `row_index`) for bank rows."""
+    idx = np.asarray(row_idx, dtype=np.int64).reshape(-1)
+    if "quad_id" in bank:
+        qid = np.asarray(bank["quad_id"], dtype=np.int64).reshape(-1)[idx]
+        if "opp_id" in bank:
+            oid = np.asarray(bank["opp_id"], dtype=np.int64).reshape(-1)[idx]
+            if oid.size > 0 and int(np.unique(oid).size) > 1:
+                qid = (oid << np.int64(32)) | (qid & np.int64(0xFFFFFFFF))
+        return qid, "quad_id"
+    if "match_id" in bank:
+        return np.asarray(bank["match_id"], dtype=np.int64).reshape(-1)[idx], "match_id"
+    if "match_cluster_id" in bank:
+        return np.asarray(bank["match_cluster_id"], dtype=np.int64).reshape(-1)[idx], "match_id"
+    return None, "row_index"
+
+
 def fit_infonce_safebayes_calibration(
-    s_nce: np.ndarray, log_l_sb: np.ndarray, dup_mask: np.ndarray | None = None
+    s_nce: np.ndarray,
+    log_l_sb: np.ndarray,
+    dup_mask: np.ndarray | None = None,
+    group_ids: np.ndarray | None = None,
+    *,
+    k_folds: int = 5,
 ) -> dict[str, Any]:
     """Fit exact 2-param convex `(alpha, beta)` via damped Newton (20 iters, 2x2 Hessian)."""
     s, ll = np.asarray(s_nce, np.float64), np.asarray(log_l_sb, np.float64)
@@ -454,10 +587,17 @@ def fit_infonce_safebayes_calibration(
         dm = np.asarray(dup_mask, dtype=bool)
         if dm.shape != s.shape:
             raise ValueError(f"dup_mask shape {dm.shape} != {s.shape}")
+    g_ids: np.ndarray | None = None
+    if group_ids is not None:
+        g_ids = np.asarray(group_ids).reshape(-1)
+        if int(g_ids.shape[0]) != int(s.shape[0]):
+            raise ValueError(f"group_ids length {int(g_ids.shape[0])} != {int(s.shape[0])}")
     good_rows = np.isfinite(s[:, 0]) & np.isfinite(ll[:, 0])
     s, ll = s[good_rows], ll[good_rows]
     if dm is not None:
         dm = dm[good_rows]
+    if g_ids is not None:
+        g_ids = g_ids[good_rows]
     n_rows = int(s.shape[0])
     if n_rows == 0:
         return {"alpha_star": 0.0, "beta_star": 0.0, "grad_norm": 0.0, "n_roots": 0, "configs": {}}
@@ -467,62 +607,119 @@ def fit_infonce_safebayes_calibration(
     masked[:, 0] = False
     sc = np.where(masked, 0.0, np.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0))
     lc = np.where(masked, 0.0, np.nan_to_num(ll, nan=0.0, posinf=0.0, neginf=0.0))
-    neg_ok = ~masked[:, 1:]
-    n_val_r = np.maximum(np.sum(~masked, axis=1), 1).astype(np.float64)
     sk = ("alpha", "beta", "nll", "top1", "top5", "top16", "mean_rank", "ess", "ess_frac")
 
-    def _eval(a: float, b: float) -> tuple[float, np.ndarray, np.ndarray, dict[str, float]]:
-        z = np.where(masked, -1.0e30, a * sc + b * lc)
+    def _eval_subset(
+        sc_u: np.ndarray, lc_u: np.ndarray, mask_u: np.ndarray, a: float, b: float
+    ) -> tuple[float, np.ndarray, np.ndarray, dict[str, float]]:
+        z = np.where(mask_u, -1.0e30, a * sc_u + b * lc_u)
         mx = np.max(z, axis=1, keepdims=True)
-        ex = np.where(masked, 0.0, np.exp(np.maximum(z - mx, -700.0)))
+        ex = np.where(mask_u, 0.0, np.exp(np.maximum(z - mx, -700.0)))
         se = np.maximum(np.sum(ex, axis=1, keepdims=True), 1.0e-300)
         p = ex / se
         nll = float(np.mean(mx[:, 0] + np.log(se[:, 0]) - z[:, 0]))
-        ms, ml = np.sum(p * sc, axis=1), np.sum(p * lc, axis=1)
-        grad = np.array([float(np.mean(ms - sc[:, 0])), float(np.mean(ml - lc[:, 0]))])
-        ds, dl = sc - ms[:, None], lc - ml[:, None]
+        ms, ml = np.sum(p * sc_u, axis=1), np.sum(p * lc_u, axis=1)
+        grad = np.array([float(np.mean(ms - sc_u[:, 0])), float(np.mean(ml - lc_u[:, 0]))])
+        ds, dl = sc_u - ms[:, None], lc_u - ml[:, None]
         h00 = float(np.mean(np.sum(p * ds * ds, axis=1)))
         h01 = float(np.mean(np.sum(p * ds * dl, axis=1)))
         h11 = float(np.mean(np.sum(p * dl * dl, axis=1)))
         z0, zn = z[:, :1], z[:, 1:]
-        rk = 1.0 + np.sum(neg_ok & (zn > z0), 1) + 0.5 * np.sum(neg_ok & (zn == z0), 1)
+        neg_ok_u = ~mask_u[:, 1:]
+        n_val_u = np.maximum(np.sum(~mask_u, axis=1), 1).astype(np.float64)
+        rk = 1.0 + np.sum(neg_ok_u & (zn > z0), 1) + 0.5 * np.sum(neg_ok_u & (zn == z0), 1)
         ess_r = 1.0 / np.maximum(np.sum(p * p, axis=1), 1.0e-30)
         v1 = (float(a), float(b), nll, float(np.mean(rk <= 1.0)), float(np.mean(rk <= 5.0)))
         v2 = (float(np.mean(rk <= 16.0)), float(np.mean(rk)), float(np.mean(ess_r)))
-        st = dict(zip(sk, (*v1, *v2, float(np.mean(ess_r / n_val_r)))))
+        st = dict(zip(sk, (*v1, *v2, float(np.mean(ess_r / n_val_u)))))
         return nll, grad, np.array([[h00, h01], [h01, h11]], np.float64), st
 
-    theta, damp, eye2 = np.array([1.0, 0.0], np.float64), 1.0e-8, np.eye(2, dtype=np.float64)
-    cur_nll, grad, hess, opt_st = _eval(1.0, 0.0)
-    for _ in range(20):
-        if float(np.linalg.norm(grad)) < 1.0e-10:
-            break
-        try:
-            step = np.linalg.solve(hess + damp * eye2, grad)
-        except np.linalg.LinAlgError:
-            damp = min(1.0e4, damp * 10.0)
-            continue
-        slope, lr, ok = float(np.dot(grad, step)), 1.0, False
-        for _ in range(16):
-            cand = theta - lr * step
-            cn, cg, ch, cst = _eval(float(cand[0]), float(cand[1]))
-            if math.isfinite(cn) and cn <= cur_nll - 1.0e-4 * lr * max(slope, 0.0):
-                theta, cur_nll, grad, hess, opt_st = cand, cn, cg, ch, cst
-                damp, ok = max(1.0e-9, damp * 0.5), True
+    def _fit_newton(
+        sc_u: np.ndarray, lc_u: np.ndarray, mask_u: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, float]]:
+        theta, damp, eye2 = np.array([1.0, 0.0], np.float64), 1.0e-8, np.eye(2, dtype=np.float64)
+        cur_nll, grad, hess, opt_st = _eval_subset(sc_u, lc_u, mask_u, 1.0, 0.0)
+        for _ in range(20):
+            if float(np.linalg.norm(grad)) < 1.0e-10:
                 break
-            lr *= 0.5
-        if not ok:
-            damp = min(1.0e4, damp * 10.0)
+            try:
+                step = np.linalg.solve(hess + damp * eye2, grad)
+            except np.linalg.LinAlgError:
+                damp = min(1.0e4, damp * 10.0)
+                continue
+            slope, lr, ok = float(np.dot(grad, step)), 1.0, False
+            for _ in range(16):
+                cand = theta - lr * step
+                cn, cg, ch, cst = _eval_subset(sc_u, lc_u, mask_u, float(cand[0]), float(cand[1]))
+                if math.isfinite(cn) and cn <= cur_nll - 1.0e-4 * lr * max(slope, 0.0):
+                    theta, cur_nll, grad, hess, opt_st = cand, cn, cg, ch, cst
+                    damp, ok = max(1.0e-9, damp * 0.5), True
+                    break
+                lr *= 0.5
+            if not ok:
+                damp = min(1.0e4, damp * 10.0)
+        return theta, grad, opt_st
+
+    theta, grad, opt_st = _fit_newton(sc, lc, masked)
     cfgs = {
-        "infonce_only": _eval(1.0, 0.0)[3],
-        "safebayes_only": _eval(0.0, 0.35)[3],
-        "naive_sum": _eval(1.0, 0.35)[3],
+        "infonce_only": _eval_subset(sc, lc, masked, 1.0, 0.0)[3],
+        "safebayes_only": _eval_subset(sc, lc, masked, 0.0, 0.35)[3],
+        "naive_sum": _eval_subset(sc, lc, masked, 1.0, 0.35)[3],
         "optimal": opt_st,
     }
-    rk_k = ("alpha_star", "beta_star", "grad_norm", "n_roots", "k_total", "n_masked_neg", "configs")
-    gn = float(np.linalg.norm(grad))
-    rv = (float(theta[0]), float(theta[1]), gn, n_rows, k_tot, int(np.sum(masked[:, 1:])), cfgs)
-    return dict(zip(rk_k, rv))
+    res: dict[str, Any] = {
+        "alpha_star": float(theta[0]),
+        "beta_star": float(theta[1]),
+        "grad_norm": float(np.linalg.norm(grad)),
+        "n_roots": n_rows,
+        "k_total": k_tot,
+        "n_masked_neg": int(np.sum(masked[:, 1:])),
+        "configs": cfgs,
+    }
+    if int(k_folds) >= 2:
+        splits = _make_grouped_kfold_indices(n_rows, n_folds=k_folds, group_ids=g_ids)
+        oof_nll = np.zeros(n_rows, dtype=np.float64)
+        oof_rk = np.zeros(n_rows, dtype=np.float64)
+        oof_ess = np.zeros(n_rows, dtype=np.float64)
+        oof_ess_frac = np.zeros(n_rows, dtype=np.float64)
+        fold_recs: list[dict[str, float | int]] = []
+        for f_i, (tr, va) in enumerate(splits):
+            th_f, _, _ = _fit_newton(sc[tr], lc[tr], masked[tr])
+            a_f, b_f = float(th_f[0]), float(th_f[1])
+            fold_recs.append({"fold": f_i, "n_val": int(va.size), "alpha": a_f, "beta": b_f})
+            z_va = np.where(masked[va], -1.0e30, a_f * sc[va] + b_f * lc[va])
+            mx_va = np.max(z_va, axis=1, keepdims=True)
+            ex_va = np.where(masked[va], 0.0, np.exp(np.maximum(z_va - mx_va, -700.0)))
+            se_va = np.maximum(np.sum(ex_va, axis=1, keepdims=True), 1.0e-300)
+            p_va = ex_va / se_va
+            oof_nll[va] = mx_va[:, 0] + np.log(se_va[:, 0]) - z_va[:, 0]
+            neg_ok_va = ~masked[va, 1:]
+            z0_va, zn_va = z_va[:, :1], z_va[:, 1:]
+            oof_rk[va] = (
+                1.0
+                + np.sum(neg_ok_va & (zn_va > z0_va), axis=1)
+                + 0.5 * np.sum(neg_ok_va & (zn_va == z0_va), axis=1)
+            )
+            ess_va = 1.0 / np.maximum(np.sum(p_va * p_va, axis=1), 1.0e-30)
+            n_val_va = np.maximum(np.sum(~masked[va], axis=1), 1).astype(np.float64)
+            oof_ess[va] = ess_va
+            oof_ess_frac[va] = ess_va / n_val_va
+        res["oof_cv"] = {
+            "k_folds": len(splits),
+            "grouped": g_ids is not None,
+            "n_groups": int(np.unique(g_ids).size) if g_ids is not None else n_rows,
+            "alpha_mean": float(np.mean([r["alpha"] for r in fold_recs])),
+            "beta_mean": float(np.mean([r["beta"] for r in fold_recs])),
+            "nll": float(np.mean(oof_nll)),
+            "top1": float(np.mean(oof_rk <= 1.0)),
+            "top5": float(np.mean(oof_rk <= 5.0)),
+            "top16": float(np.mean(oof_rk <= 16.0)),
+            "mean_rank": float(np.mean(oof_rk)),
+            "ess": float(np.mean(oof_ess)),
+            "ess_frac": float(np.mean(oof_ess_frac)),
+            "folds": fold_recs,
+        }
+    return res
 
 
 def extract_world_summary_physics_4d(phys_u32: np.ndarray) -> np.ndarray:
@@ -617,13 +814,17 @@ def shortlist_proposal_capacity_stages(
         m_lr, m_hv = _any_masks(pu)
         if ww is None:
             pw = np.full((g_cnt, ks), 1.0 / max(ks, 1), dtype=np.float64)
+            pos_w: np.ndarray | None = None
         else:
             ws = np.sum(ww, axis=1, keepdims=True)
-            pw = np.where(ws > 0.0, ww / np.maximum(ws, 1.0e-30), 1.0 / max(ks, 1))
+            pw = np.where(ws > 0.0, ww / np.maximum(ws, 1.0e-30), 0.0)
+            pos_w = ww[g_idx] > 0.0
         pw_p = pw[g_idx]
         res_s: dict[str, Any] = {"k_stage": ks}
         for tag, mm, yy in (("legal_ron", m_lr, y_lr), ("high_value_ron", m_hv, y_hv)):
             hit_pk = (mm[g_idx] & bits[:, None]) != 0
+            if pos_w is not None:
+                hit_pk = hit_pk & pos_w
             cov = np.any(hit_pk, axis=1)
             p_event = float(np.mean(yy))
             p_cov = float(np.mean(cov))
@@ -660,6 +861,7 @@ def fit_deployment_pool_residual(
     *,
     alpha_nce: float = 1.0,
     beta_nce: float = 0.0,
+    group_ids: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """5-fold CV fit of deployment-pool objective `E[lse_{w in C} s(w) - s(w*)]` with full ridge.
 
@@ -675,6 +877,11 @@ def fit_deployment_pool_residual(
     if pf.ndim != 3 or pf.shape[:2] != s.shape:
         raise ValueError(f"phys_feats shape {pf.shape} incompatible with {s.shape}")
     n_in, k_tot, d_pf = int(s.shape[0]), int(s.shape[1]), int(pf.shape[2])
+    g_ids: np.ndarray | None = None
+    if group_ids is not None:
+        g_ids = np.asarray(group_ids).reshape(-1)
+        if int(g_ids.shape[0]) != n_in:
+            raise ValueError(f"group_ids length {int(g_ids.shape[0])} != {n_in}")
     vp_raw = np.asarray(valid_prop)
     if vp_raw.shape == (n_in, k_tot):
         vp_c = vp_raw[:, 1:] > 0
@@ -692,6 +899,8 @@ def fit_deployment_pool_residual(
     )
     row_ok = fin_0 & np.any(pool_ok_all, axis=1)
     s, ll, pf, pool_ok = s[row_ok], ll[row_ok], pf[row_ok], pool_ok_all[row_ok]
+    if g_ids is not None:
+        g_ids = g_ids[row_ok]
     n_rows = int(s.shape[0])
     if n_rows == 0:
         return {"n_roots": 0, "k_pool": k_tot - 1, "ridge_l2": lam, "cv_arms": {}, "full_fit": {}}
@@ -770,18 +979,18 @@ def fit_deployment_pool_residual(
 
     anc2 = np.array([a0, b0], dtype=np.float64)
     anc_p = np.concatenate([anc2, np.zeros(d_pf, dtype=np.float64)])
-    eff_folds = max(1, min(int(k_folds), n_rows))
-    fold_ids = np.arange(n_rows, dtype=np.int32) % eff_folds
+    splits = _make_grouped_kfold_indices(n_rows, n_folds=k_folds, group_ids=g_ids)
+    eff_folds = len(splits)
     arm_names = ("infonce_only", "infonce_plus_sb", "dep_2d", "dep_phys")
     oof: dict[str, dict[str, np.ndarray]] = {
         nm: {mk: np.zeros(n_rows, np.float64) for mk in ("l_dep", "nll", "rank", "ess", "ess_frac")}
         for nm in arm_names
     }
     inv_mask_all = np.concatenate([np.zeros((n_rows, 1), bool), ~pool_ok], axis=1)
-    for f_i in range(eff_folds):
-        va = (fold_ids == f_i) if eff_folds > 1 else np.ones(n_rows, dtype=bool)
-        tr = (~va) if eff_folds > 1 else va
-        cal_tr = fit_infonce_safebayes_calibration(s[tr], ll[tr], dup_mask=inv_mask_all[tr])
+    for tr, va in splits:
+        cal_tr = fit_infonce_safebayes_calibration(
+            s[tr], ll[tr], dup_mask=inv_mask_all[tr], k_folds=1
+        )
         th_map = {
             "infonce_only": np.array([1.0, 0.0], dtype=np.float64),
             "infonce_plus_sb": np.array([cal_tr["alpha_star"], cal_tr["beta_star"]], np.float64),
@@ -812,6 +1021,8 @@ def fit_deployment_pool_residual(
         "n_roots": n_rows,
         "k_pool": k_tot - 1,
         "k_folds": eff_folds,
+        "grouped_cv": g_ids is not None,
+        "n_groups": int(np.unique(g_ids).size) if g_ids is not None else n_rows,
         "ridge_l2": lam,
         "anchor": [a0, b0],
         "n_invalid_prop": int(np.sum(~pool_ok)),
@@ -824,6 +1035,828 @@ def fit_deployment_pool_residual(
                 "gamma": [float(v) for v in thp_full[2:].tolist()],
             },
         },
+    }
+
+
+def fit_dep_phys_frozen_scale(
+    scores_nce: np.ndarray,
+    log_l_sb: np.ndarray,
+    phi_6d: np.ndarray,
+    valid_prop: np.ndarray,
+    *,
+    alpha_star: float,
+    beta_star: float,
+    k_folds: int = 5,
+    lam_grid: Sequence[float] = (0.2, 0.5, 1.0, 2.0),
+    max_nll_worsen: float = 0.01,
+    min_ess_ratio: float = 0.85,
+    group_ids: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """5-fold CV fit of decoupled 6D `dep_phys` residual `gamma` under FROZEN `(alpha*, beta*)`.
+
+    Never modifies `(alpha_star, beta_star)`. Minimizes exact strictly convex negative-only pool
+    objective `mean_i [lse(base_lw[i, 1:] + phi[i, 1:] @ gamma) - (base_lw[i, 0] + phi[i, 0] @ gamma)]
+    + 0.5 * lam * ||gamma||^2` over `gamma` alone (col 0 = `w*`, cols `1:` = deployment pool `C`,
+    never masking `wp == wt`), selecting `best_lam` by lowest 5-fold OOF `L_dep` subject to
+    `oof_nll <= base_nll + max_nll_worsen` and `oof_ess >= min_ess_ratio * base_ess`.
+    """
+    s, ll = np.asarray(scores_nce, np.float64), np.asarray(log_l_sb, np.float64)
+    phi = np.asarray(phi_6d, np.float64)
+    if s.ndim != 2 or s.shape != ll.shape or s.shape[1] < 2:
+        raise ValueError(f"Expected matching [N, K>=2] scores/log_l, got {s.shape} vs {ll.shape}")
+    if phi.ndim != 3 or phi.shape[:2] != s.shape or phi.shape[2] < 1:
+        raise ValueError(f"phi_6d shape {phi.shape} incompatible with {s.shape}")
+    a_star, b_star = float(alpha_star), float(beta_star)
+    if (not math.isfinite(a_star)) or (not math.isfinite(b_star)):
+        raise ValueError(f"alpha_star ({a_star!r}) and beta_star ({b_star!r}) must be finite")
+    lams = tuple(float(x) for x in lam_grid)
+    if not lams or any((not math.isfinite(x)) or x <= 0.0 for x in lams):
+        raise ValueError(f"lam_grid must contain positive finite floats, got {lam_grid!r}")
+    n_in, k_tot, d_phi = int(s.shape[0]), int(s.shape[1]), int(phi.shape[2])
+    g_ids: np.ndarray | None = None
+    if group_ids is not None:
+        g_ids = np.asarray(group_ids).reshape(-1)
+        if int(g_ids.shape[0]) != n_in:
+            raise ValueError(f"group_ids length {int(g_ids.shape[0])} != {n_in}")
+    vp_raw = np.asarray(valid_prop)
+    if vp_raw.shape == (n_in, k_tot):
+        vp_c = vp_raw[:, 1:] > 0
+    elif vp_raw.shape == (n_in, k_tot - 1):
+        vp_c = vp_raw > 0
+    else:
+        raise ValueError(f"valid_prop shape {vp_raw.shape} incompatible with ({n_in}, {k_tot})")
+
+    fin_0 = np.isfinite(s[:, 0]) & np.isfinite(ll[:, 0]) & np.all(np.isfinite(phi[:, 0]), axis=1)
+    pool_ok_all = (
+        vp_c & np.isfinite(s[:, 1:]) & np.isfinite(ll[:, 1:]) & np.all(np.isfinite(phi[:, 1:]), 2)
+    )
+    row_ok = fin_0 & np.any(pool_ok_all, axis=1)
+    s, ll, phi, pool_ok = s[row_ok], ll[row_ok], phi[row_ok], pool_ok_all[row_ok]
+    if g_ids is not None:
+        g_ids = g_ids[row_ok]
+    n_rows = int(s.shape[0])
+    if n_rows == 0:
+        return {
+            "n_roots": 0,
+            "k_pool": k_tot - 1,
+            "k_folds": 0,
+            "d_phi": d_phi,
+            "alpha_star": a_star,
+            "beta_star": b_star,
+            "lam_grid": list(lams),
+            "max_nll_worsen": float(max_nll_worsen),
+            "min_ess_ratio": float(min_ess_ratio),
+            "n_invalid_prop": 0,
+            "base_cv": {},
+            "grid": {},
+            "selected_lam": None,
+            "accepted": False,
+            "gamma": [0.0] * d_phi,
+            "selected_oof": {},
+        }
+
+    base_lw = np.nan_to_num(a_star * s + b_star * ll, nan=0.0, posinf=0.0, neginf=0.0)
+    phi_c = np.nan_to_num(phi, nan=0.0, posinf=0.0, neginf=0.0)
+    eye_d = np.eye(d_phi, dtype=np.float64)
+
+    def _fit_gamma(
+        b_tr: np.ndarray, p_tr: np.ndarray, ok_tr: np.ndarray, lam_v: float
+    ) -> tuple[np.ndarray, float]:
+        b0, bc = b_tr[:, 0], b_tr[:, 1:]
+        p0, pc_f = p_tr[:, 0, :], p_tr[:, 1:, :]
+        gamma = np.zeros(d_phi, dtype=np.float64)
+
+        def _obj(gm: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+            z0 = b0 + p0 @ gm
+            zc = np.where(ok_tr, bc + np.einsum("nkd,d->nk", pc_f, gm), -1.0e30)
+            mx = np.max(zc, axis=1, keepdims=True)
+            ex = np.where(ok_tr, np.exp(np.maximum(zc - mx, -700.0)), 0.0)
+            se = np.maximum(np.sum(ex, axis=1, keepdims=True), 1.0e-300)
+            p_w = ex / se
+            val = float(np.mean(mx[:, 0] + np.log(se[:, 0]) - z0)) + 0.5 * lam_v * float(
+                np.dot(gm, gm)
+            )
+            mu_p = np.einsum("nk,nkd->nd", p_w, pc_f)
+            grad = np.mean(mu_p - p0, axis=0) + lam_v * gm
+            dp = pc_f - mu_p[:, None, :]
+            hess = np.einsum("nkd,nke->de", dp * p_w[:, :, None], dp) / float(b0.shape[0])
+            return val, grad, hess + lam_v * eye_d
+
+        cur, grad, hess = _obj(gamma)
+        damp = 1.0e-9
+        for _ in range(30):
+            if float(np.linalg.norm(grad)) < 1.0e-10:
+                break
+            try:
+                step = np.linalg.solve(hess + damp * eye_d, grad)
+            except np.linalg.LinAlgError:
+                damp = min(1.0e4, damp * 10.0)
+                continue
+            slope, lr, ok = float(np.dot(grad, step)), 1.0, False
+            for _ in range(20):
+                cand = gamma - lr * step
+                cv, cg, ch = _obj(cand)
+                if math.isfinite(cv) and cv <= cur - 1.0e-4 * lr * max(slope, 0.0):
+                    gamma, cur, grad, hess, damp, ok = (
+                        cand,
+                        cv,
+                        cg,
+                        ch,
+                        max(1.0e-10, damp * 0.5),
+                        True,
+                    )
+                    break
+                lr *= 0.5
+            if not ok:
+                damp = min(1.0e4, damp * 10.0)
+        return gamma, float(np.linalg.norm(grad))
+
+    def _eval_rows(
+        b_v: np.ndarray, p_v: np.ndarray, ok_v: np.ndarray, gm: np.ndarray
+    ) -> dict[str, np.ndarray]:
+        z0 = b_v[:, 0] + p_v[:, 0, :] @ gm
+        zc = np.where(ok_v, b_v[:, 1:] + np.einsum("nkd,d->nk", p_v[:, 1:, :], gm), -1.0e30)
+        mx = np.max(zc, axis=1, keepdims=True)
+        ex = np.where(ok_v, np.exp(np.maximum(zc - mx, -700.0)), 0.0)
+        se = np.maximum(np.sum(ex, axis=1, keepdims=True), 1.0e-300)
+        pc = ex / se
+        lse_c = mx[:, 0] + np.log(se[:, 0])
+        l_dep = lse_c - z0
+        nll = np.logaddexp(z0, lse_c) - z0
+        rk = (
+            1.0 + np.sum(ok_v & (zc > z0[:, None]), 1) + 0.5 * np.sum(ok_v & (zc == z0[:, None]), 1)
+        )
+        ess = 1.0 / np.maximum(np.sum(pc * pc, axis=1), 1.0e-30)
+        nv = np.maximum(np.sum(ok_v, axis=1), 1).astype(np.float64)
+        return {"l_dep": l_dep, "nll": nll, "rank": rk, "ess": ess, "ess_frac": ess / nv}
+
+    def _agg(d: Mapping[str, np.ndarray]) -> dict[str, float]:
+        rk = d["rank"]
+        return {
+            "l_dep": float(np.mean(d["l_dep"])),
+            "nll": float(np.mean(d["nll"])),
+            "top1": float(np.mean(rk <= 1.0)),
+            "top5": float(np.mean(rk <= 5.0)),
+            "top16": float(np.mean(rk <= 16.0)),
+            "mean_rank": float(np.mean(rk)),
+            "ess": float(np.mean(d["ess"])),
+            "ess_frac": float(np.mean(d["ess_frac"])),
+        }
+
+    base_cv = _agg(_eval_rows(base_lw, phi_c, pool_ok, np.zeros(d_phi, dtype=np.float64)))
+    base_nll, base_ess, base_ldep = base_cv["nll"], base_cv["ess"], base_cv["l_dep"]
+    splits = _make_grouped_kfold_indices(n_rows, n_folds=k_folds, group_ids=g_ids)
+    eff_folds = len(splits)
+
+    grid_out: dict[str, Any] = {}
+    best_lam: float | None = None
+    best_ldep = base_ldep
+    for lam_v in lams:
+        oof = {
+            mk: np.zeros(n_rows, np.float64) for mk in ("l_dep", "nll", "rank", "ess", "ess_frac")
+        }
+        for tr, va in splits:
+            gm_f, _ = _fit_gamma(base_lw[tr], phi_c[tr], pool_ok[tr], lam_v)
+            ev = _eval_rows(base_lw[va], phi_c[va], pool_ok[va], gm_f)
+            for mk, arr in ev.items():
+                oof[mk][va] = arr
+        oof_st = _agg(oof)
+        oof_st["delta_l_dep"] = oof_st["l_dep"] - base_ldep
+        oof_st["delta_nll"] = oof_st["nll"] - base_nll
+        oof_st["ess_ratio_vs_base"] = oof_st["ess"] / max(base_ess, 1.0e-12)
+        passes_guard = (oof_st["nll"] <= base_nll + float(max_nll_worsen) + 1.0e-12) and (
+            oof_st["ess"] >= float(min_ess_ratio) * base_ess - 1.0e-12
+        )
+        improves = oof_st["l_dep"] < base_ldep - 1.0e-12
+        gm_full, gn_full = _fit_gamma(base_lw, phi_c, pool_ok, lam_v)
+        grid_out[str(lam_v)] = {
+            "lam": lam_v,
+            "oof": oof_st,
+            "passes_guard": bool(passes_guard),
+            "improves_l_dep": bool(improves),
+            "gamma": [float(x) for x in gm_full.tolist()],
+            "grad_norm": gn_full,
+        }
+        if passes_guard and improves and oof_st["l_dep"] < best_ldep:
+            best_ldep = oof_st["l_dep"]
+            best_lam = lam_v
+
+    accepted = best_lam is not None
+    sel_gamma = grid_out[str(best_lam)]["gamma"] if accepted else [0.0] * d_phi
+    sel_oof = grid_out[str(best_lam)]["oof"] if accepted else base_cv
+    return {
+        "n_roots": n_rows,
+        "k_pool": k_tot - 1,
+        "k_folds": eff_folds,
+        "grouped_cv": g_ids is not None,
+        "n_groups": int(np.unique(g_ids).size) if g_ids is not None else n_rows,
+        "d_phi": d_phi,
+        "alpha_star": a_star,
+        "beta_star": b_star,
+        "lam_grid": list(lams),
+        "max_nll_worsen": float(max_nll_worsen),
+        "min_ess_ratio": float(min_ess_ratio),
+        "n_invalid_prop": int(np.sum(~pool_ok)),
+        "base_cv": base_cv,
+        "grid": grid_out,
+        "selected_lam": best_lam,
+        "accepted": accepted,
+        "gamma": sel_gamma,
+        "selected_oof": sel_oof,
+    }
+
+
+def evaluate_runtime_ess_tempered_oof(
+    scores_nce: np.ndarray,
+    log_l_sb: np.ndarray,
+    valid_prop: np.ndarray,
+    dup_mask: np.ndarray | None = None,
+    *,
+    group_ids: np.ndarray | None = None,
+    k_folds: int = 5,
+    ess_floor: float = 0.05,
+    target_k_worlds: int = 64,
+) -> dict[str, Any]:
+    """Score OOF `(alpha*, beta*)` under exact runtime `safebayes_temper_weights_np` ESS tempering.
+
+    On each grouped fold, fits `(alpha_fold, beta_fold)` on the training split and applies live S6
+    root-dependent ESS tempering (`rt.safebayes_temper_weights_np` over the deployment pool `C`
+    only, zero `w*` leakage into `eta_eff`) to evaluate aligned OOF `L_dep`, `NLL`, rank, `ESS`,
+    and `mean_eta_eff`.
+    """
+    s, ll = np.asarray(scores_nce, np.float64), np.asarray(log_l_sb, np.float64)
+    if s.ndim != 2 or s.shape != ll.shape or s.shape[1] < 2:
+        raise ValueError(f"Expected matching [N, K>=2] scores/log_l, got {s.shape} vs {ll.shape}")
+    n_in, k_tot = int(s.shape[0]), int(s.shape[1])
+    dm: np.ndarray | None = None
+    if dup_mask is not None:
+        dm = np.asarray(dup_mask, dtype=bool)
+        if dm.shape != s.shape:
+            raise ValueError(f"dup_mask shape {dm.shape} != {s.shape}")
+    g_ids: np.ndarray | None = None
+    if group_ids is not None:
+        g_ids = np.asarray(group_ids).reshape(-1)
+        if int(g_ids.shape[0]) != n_in:
+            raise ValueError(f"group_ids length {int(g_ids.shape[0])} != {n_in}")
+    vp_raw = np.asarray(valid_prop)
+    if vp_raw.shape == (n_in, k_tot):
+        vp_c = vp_raw[:, 1:] > 0
+    elif vp_raw.shape == (n_in, k_tot - 1):
+        vp_c = vp_raw > 0
+    else:
+        raise ValueError(f"valid_prop shape {vp_raw.shape} incompatible with ({n_in}, {k_tot})")
+
+    fin_0 = np.isfinite(s[:, 0]) & np.isfinite(ll[:, 0])
+    pool_ok_all = vp_c & np.isfinite(s[:, 1:]) & np.isfinite(ll[:, 1:])
+    row_ok = fin_0 & np.any(pool_ok_all, axis=1)
+    s, ll, pool_ok = s[row_ok], ll[row_ok], pool_ok_all[row_ok]
+    if dm is not None:
+        dm = dm[row_ok]
+    if g_ids is not None:
+        g_ids = g_ids[row_ok]
+    n_rows = int(s.shape[0])
+    if n_rows == 0:
+        return {
+            "n_roots": 0,
+            "k_pool": k_tot - 1,
+            "k_folds": 0,
+            "grouped_cv": g_ids is not None,
+            "n_groups": 0,
+            "ess_floor": float(ess_floor),
+            "target_k_worlds": int(target_k_worlds),
+            "oof_nll": 0.0,
+            "oof_l_dep": 0.0,
+            "top1": 0.0,
+            "top5": 0.0,
+            "top16": 0.0,
+            "mean_rank": 0.0,
+            "ess": 0.0,
+            "ess_frac": 0.0,
+            "mean_eta_eff": 0.0,
+            "mean_beta_requested": 0.0,
+            "tempered_root_frac": 0.0,
+        }
+
+    splits = _make_grouped_kfold_indices(n_rows, n_folds=k_folds, group_ids=g_ids)
+    oof_l_dep = np.zeros(n_rows, dtype=np.float64)
+    oof_nll = np.zeros(n_rows, dtype=np.float64)
+    oof_rk = np.zeros(n_rows, dtype=np.float64)
+    oof_ess = np.zeros(n_rows, dtype=np.float64)
+    oof_ess_frac = np.zeros(n_rows, dtype=np.float64)
+    oof_eta_eff = np.zeros(n_rows, dtype=np.float64)
+    oof_beta_req = np.zeros(n_rows, dtype=np.float64)
+    oof_tempered = np.zeros(n_rows, dtype=np.float64)
+    for tr, va in splits:
+        cal_tr = fit_infonce_safebayes_calibration(
+            s[tr], ll[tr], dup_mask=(None if dm is None else dm[tr]), k_folds=1
+        )
+        a_f = float(cal_tr["alpha_star"])
+        b_f = float(cal_tr["beta_star"])
+        eta_req = max(0.0, b_f)
+        s_va, l_va, ok_va = s[va], ll[va], pool_ok[va]
+        s_pool = np.where(ok_va, np.nan_to_num(s_va[:, 1:], nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+        l_pool = np.where(ok_va, np.nan_to_num(l_va[:, 1:], nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+        log_w_c, w_c, eta_eff_va, _ = rt.safebayes_temper_weights_np(
+            a_f * s_pool,
+            l_pool,
+            ok_va.astype(np.uint8),
+            np.ones(int(va.size), dtype=np.uint8),
+            eta_req,
+            float(ess_floor),
+            target_k_worlds=int(target_k_worlds),
+        )
+        z0 = a_f * s_va[:, 0] + eta_eff_va * l_va[:, 0]
+        zc = np.where(ok_va, log_w_c, -1.0e30)
+        mx = np.max(zc, axis=1, keepdims=True)
+        ex = np.where(ok_va, np.exp(np.maximum(zc - mx, -700.0)), 0.0)
+        se = np.maximum(np.sum(ex, axis=1, keepdims=True), 1.0e-300)
+        lse_c = mx[:, 0] + np.log(se[:, 0])
+        oof_l_dep[va] = lse_c - z0
+        oof_nll[va] = np.logaddexp(z0, lse_c) - z0
+        oof_rk[va] = (
+            1.0
+            + np.sum(ok_va & (zc > z0[:, None]), axis=1)
+            + 0.5 * np.sum(ok_va & (zc == z0[:, None]), axis=1)
+        )
+        ess_va = 1.0 / np.maximum(np.sum(w_c * w_c, axis=1), 1.0e-30)
+        nv_va = np.maximum(np.sum(ok_va, axis=1), 1).astype(np.float64)
+        oof_ess[va] = ess_va
+        oof_ess_frac[va] = ess_va / nv_va
+        oof_eta_eff[va] = eta_eff_va
+        oof_beta_req[va] = eta_req
+        oof_tempered[va] = (eta_eff_va < eta_req - 1.0e-6).astype(np.float64)
+
+    return {
+        "n_roots": n_rows,
+        "k_pool": k_tot - 1,
+        "k_folds": len(splits),
+        "grouped_cv": g_ids is not None,
+        "n_groups": int(np.unique(g_ids).size) if g_ids is not None else n_rows,
+        "ess_floor": float(ess_floor),
+        "target_k_worlds": int(target_k_worlds),
+        "oof_nll": float(np.mean(oof_nll)),
+        "oof_l_dep": float(np.mean(oof_l_dep)),
+        "top1": float(np.mean(oof_rk <= 1.0)),
+        "top5": float(np.mean(oof_rk <= 5.0)),
+        "top16": float(np.mean(oof_rk <= 16.0)),
+        "mean_rank": float(np.mean(oof_rk)),
+        "ess": float(np.mean(oof_ess)),
+        "ess_frac": float(np.mean(oof_ess_frac)),
+        "mean_eta_eff": float(np.mean(oof_eta_eff)),
+        "mean_beta_requested": float(np.mean(oof_beta_req)),
+        "tempered_root_frac": float(np.mean(oof_tempered)),
+    }
+
+
+def _extract_shortlist_tile_mask_np(
+    desc_bk_h: np.ndarray, h_cands: Sequence[np.ndarray]
+) -> np.ndarray:
+    """Build `[G, 34]` float32 mask of ALL shortlisted discard tile faces per root."""
+    g_sz = len(h_cands)
+    mask = np.zeros((g_sz, 34), dtype=np.float32)
+    if g_sz == 0:
+        return mask
+    db = np.asarray(desc_bk_h, dtype=np.int32)
+    for g, cs in enumerate(h_cands):
+        for slot in np.asarray(cs, dtype=np.int32).tolist():
+            kind = int(db[g, slot, rt.DESC_COL_KIND])
+            face = int(db[g, slot, rt.DESC_COL_PRIMARY_FACE])
+            if kind in _DISC_KINDS and 0 <= face < 34:
+                mask[g, face] = 1.0
+    return mask
+
+
+def _condition_worlds_on_truth_mask(
+    w_prop: np.ndarray,
+    wv_prop: np.ndarray,
+    phys_prop: np.ndarray,
+    base_lw: np.ndarray,
+    w_true: np.ndarray,
+    phys_true: np.ndarray,
+    cand_tile_mask: np.ndarray | None,
+    mode: str,
+    *,
+    w_true_valid: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
+    """Semi-oracle truth-mask conditioning for the 4-step telescopic gap attribution ladder.
+
+    Strictly nested modes:
+      - `"tenpai_non_rii"`: matches true tenpai status on all non-Riichi opponent seats.
+      - `"lr_shortlist"`: `tenpai_non_rii` + exact per-seat legal-Ron mask on `cand_tile_mask`.
+      - `"lr_shortlist_value"`: `lr_shortlist` + exact `(0 | 1..2 | >=3)` dora+red tier on seats
+        with active shortlist legal-Ron.
+
+    When >= 1 proposal world matches on root `g`, applies exact Bayes conditioning (preserving
+    `base_lw` on matching worlds, masking non-matching to `-inf`, zero `w_true` leakage). When
+    0 proposal worlds match (proposal support hole), injects `w_true[g]` at slot 0 and reports
+    `fallback_true_rate`.
+    """
+    if mode not in _SEMI_ORACLE_MODES:
+        raise ValueError(f"Unsupported semi-oracle mode={mode!r}; expected {_SEMI_ORACLE_MODES}")
+    wp = np.asarray(w_prop, dtype=np.uint8)
+    wvp = np.asarray(wv_prop, dtype=np.uint8)
+    pp = np.asarray(phys_prop, dtype=np.uint32)
+    blw = np.asarray(base_lw, dtype=np.float64)
+    wt = np.asarray(w_true, dtype=np.uint8)
+    pt = np.asarray(phys_true, dtype=np.uint32)
+    if wt.ndim == 4 and wt.shape[1] == 1:
+        wt = wt[:, 0]
+    if pt.ndim == 4 and pt.shape[1] == 1:
+        pt = pt[:, 0]
+    if wp.ndim != 4 or wp.shape[2:] != (4, 37):
+        raise ValueError(f"w_prop must have shape (G, K, 4, 37), got {wp.shape}")
+    g_sz, k_sz = int(wp.shape[0]), int(wp.shape[1])
+    if wvp.shape != (g_sz, k_sz) or blw.shape != (g_sz, k_sz) or pp.shape != (g_sz, k_sz, 3, 4):
+        raise ValueError(
+            f"Shape mismatch: w_prop={wp.shape}, wv={wvp.shape}, lw={blw.shape}, phys={pp.shape}"
+        )
+    if wt.shape != (g_sz, 4, 37) or pt.shape != (g_sz, 3, 4):
+        raise ValueError(f"True world/phys shape mismatch: w_true={wt.shape}, phys_true={pt.shape}")
+    if g_sz == 0 or k_sz == 0:
+        return (
+            wp.copy(),
+            wvp.copy(),
+            blw.copy(),
+            {
+                "n_roots": float(g_sz),
+                "mean_match_frac": 0.0,
+                "matched_root_rate": 0.0,
+                "fallback_true_rate": 0.0,
+                "mean_matched_worlds": 0.0,
+            },
+        )
+
+    wtv = (
+        np.ones(g_sz, dtype=bool)
+        if w_true_valid is None
+        else (np.asarray(w_true_valid).reshape(-1) > 0)
+    )
+    if int(wtv.size) != g_sz:
+        raise ValueError(f"w_true_valid length {int(wtv.size)} != G={g_sz}")
+
+    _, lr_p, ten_p, _ = decode_world_physics_masks(pp)
+    _, lr_t, ten_t, rii_t = decode_world_physics_masks(pt)
+    valid = (wvp > 0) & np.isfinite(blw)
+
+    non_rii = ~rii_t[:, None, :]
+    match = valid & np.all((~non_rii) | (ten_p == ten_t[:, None, :]), axis=-1)
+
+    if mode in ("lr_shortlist", "lr_shortlist_value"):
+        if cand_tile_mask is None:
+            cand_bits = np.full((g_sz,), (np.uint64(1) << np.uint64(34)) - np.uint64(1), np.uint64)
+        else:
+            cm = np.asarray(cand_tile_mask, dtype=np.float32)
+            if cm.shape != (g_sz, 34):
+                raise ValueError(f"cand_tile_mask shape {cm.shape} != ({g_sz}, 34)")
+            bits34 = (np.uint64(1) << np.arange(34, dtype=np.uint64))[None, :]
+            cand_bits = np.bitwise_or.reduce((cm > 0.5).astype(np.uint64) * bits34, axis=-1)
+        lr_p_c = lr_p & cand_bits[:, None, None]
+        lr_t_c = lr_t & cand_bits[:, None]
+        match = match & np.all(lr_p_c == lr_t_c[:, None, :], axis=-1)
+        if mode == "lr_shortlist_value":
+            dora_p = (pp[..., 2] >> np.uint32(24)) & np.uint32(0xFF)
+            dora_t = (pt[..., 2] >> np.uint32(24)) & np.uint32(0xFF)
+            tier_p = np.where(dora_p >= 3, 2, np.where(dora_p >= 1, 1, 0))
+            tier_t = np.where(dora_t >= 3, 2, np.where(dora_t >= 1, 1, 0))
+            has_sl_ron = lr_t_c[:, None, :] != np.uint64(0)
+            match = match & np.all((~has_sl_ron) | (tier_p == tier_t[:, None, :]), axis=-1)
+
+    w_out = wp.copy()
+    wv_out = wvp.copy()
+    lw_out = blw.copy()
+    n_valid_r = np.sum(valid, axis=-1)
+    n_match_r = np.sum(match, axis=-1)
+    n_matched_roots = 0
+    n_fallback_roots = 0
+    match_fracs: list[float] = []
+    matched_cnts: list[float] = []
+    n_eval_roots = 0
+
+    for g in range(g_sz):
+        if not bool(wtv[g]):
+            continue
+        n_eval_roots += 1
+        nm = int(n_match_r[g])
+        nv = int(n_valid_r[g])
+        match_fracs.append(float(nm) / float(max(nv, 1)))
+        matched_cnts.append(float(nm))
+        if nm >= 1:
+            n_matched_roots += 1
+            mg = match[g]
+            wv_out[g] = mg.astype(np.uint8)
+            lw_out[g] = np.where(mg, blw[g], -np.inf)
+        else:
+            n_fallback_roots += 1
+            w_out[g, 0] = wt[g]
+            wv_out[g] = 0
+            wv_out[g, 0] = 1
+            lw_out[g] = -np.inf
+            lw_out[g, 0] = 0.0
+
+    den = float(max(n_eval_roots, 1))
+    stats = {
+        "n_roots": float(n_eval_roots),
+        "mean_match_frac": float(np.mean(match_fracs)) if match_fracs else 0.0,
+        "matched_root_rate": float(n_matched_roots) / den if n_eval_roots else 0.0,
+        "fallback_true_rate": float(n_fallback_roots) / den if n_eval_roots else 0.0,
+        "mean_matched_worlds": float(np.mean(matched_cnts)) if matched_cnts else 0.0,
+    }
+    return w_out, wv_out, lw_out, stats
+
+
+def _decompose_settlement_metric(
+    y_ron: np.ndarray,
+    s_true: np.ndarray,
+    d_true: np.ndarray,
+    p_w: np.ndarray,
+    s_w: np.ndarray,
+    d_w: np.ndarray,
+) -> dict[str, float]:
+    """Exact settlement MSE & bias decomposition into Ron prob, cond severity, and wait-val cov."""
+    n = int(y_ron.size)
+    ks = (
+        "n_pairs",
+        "mse_total",
+        "rmse_total",
+        "mean_pred",
+        "mean_true",
+        "bias_total",
+        "binary_ron_brier",
+        "binary_ron_bias",
+        "mean_ron_pred",
+        "mean_ron_true",
+        "mse_binary_ron",
+        "mse_severity",
+        "mse_wait_value_cross",
+        "mse_const_sev",
+        "cond_sev_true",
+        "cond_sev_worlds",
+        "cond_sev_bias",
+        "cond_sev_bias_covered",
+        "bias_from_ron_prob",
+        "bias_from_cond_sev",
+        "wait_value_cov_gap",
+        "cov_p_s_worlds",
+        "n_true_rons",
+        "n_covered_true_rons",
+    )
+    if n == 0:
+        return dict.fromkeys(ks, 0.0)
+    sum_y = float(np.sum(y_ron))
+    sum_p = float(np.sum(p_w))
+    mu_s_true = float(np.sum(y_ron * s_true)) / sum_y if sum_y > 1.0e-12 else 0.0
+    mu_s_worlds = float(np.sum(p_w * s_w)) / sum_p if sum_p > 1.0e-12 else 0.0
+    cov_m = (y_ron > 0.5) & (p_w > 1.0e-12)
+    n_cov = int(np.sum(cov_m))
+    cond_sev_bias_cov = float(np.mean(s_true[cov_m] - s_w[cov_m])) if n_cov > 0 else 0.0
+
+    mse_total = float(np.mean((d_w - d_true) ** 2))
+    ron_brier = float(np.mean((p_w - y_ron) ** 2))
+    err_bin = mu_s_true * (p_w - y_ron)
+    err_sev = p_w * (s_w - mu_s_true) - y_ron * (s_true - mu_s_true)
+    mse_bin = float(np.mean(err_bin * err_bin))
+    mse_sev = float(np.mean(err_sev * err_sev))
+    mse_cross = float(2.0 * np.mean(err_bin * err_sev))
+    mse_const = float(np.mean((p_w * mu_s_true - d_true) ** 2))
+
+    mean_p, mean_y = float(np.mean(p_w)), float(np.mean(y_ron))
+    mean_pred, mean_true = float(np.mean(d_w)), float(np.mean(d_true))
+    bias_from_ron = (mean_y - mean_p) * mu_s_true
+    bias_from_sev = mean_p * (mu_s_true - mu_s_worlds)
+    wait_val_cov_gap = float(np.mean(y_ron * (1.0 - p_w) * (s_true - mu_s_true)))
+    act_w = p_w > 1.0e-12
+    cov_p_s_w = (
+        float(np.mean(p_w * s_w) - mean_p * float(np.mean(s_w[act_w])))
+        if bool(np.any(act_w))
+        else 0.0
+    )
+    vals = (
+        float(n),
+        mse_total,
+        math.sqrt(max(0.0, mse_total)),
+        mean_pred,
+        mean_true,
+        mean_pred - mean_true,
+        ron_brier,
+        mean_p - mean_y,
+        mean_p,
+        mean_y,
+        mse_bin,
+        mse_sev,
+        mse_cross,
+        mse_const,
+        mu_s_true,
+        mu_s_worlds,
+        mu_s_true - mu_s_worlds,
+        cond_sev_bias_cov,
+        bias_from_ron,
+        bias_from_sev,
+        wait_val_cov_gap,
+        cov_p_s_w,
+        sum_y,
+        float(n_cov),
+    )
+    return dict(zip(ks, vals))
+
+
+def _reversal_stats_for_roots(
+    ref_list: Sequence[np.ndarray], score_list: Sequence[np.ndarray], tol: float
+) -> dict[str, float]:
+    n_tot = len(ref_list)
+    ks = (
+        "n_roots",
+        "n_nontrivial",
+        "n_reversals",
+        "reversal_rate",
+        "reversal_rate_nontrivial",
+        "mean_regret",
+        "mean_regret_nontrivial",
+    )
+    if n_tot == 0:
+        return dict.fromkeys(ks, 0.0)
+    revs: list[float] = []
+    regs: list[float] = []
+    nt_revs: list[float] = []
+    nt_regs: list[float] = []
+    for l_ref, p_sc in zip(ref_list, score_list):
+        min_l = float(np.min(l_ref))
+        max_l = float(np.max(l_ref))
+        min_p = float(np.min(p_sc))
+        min_p_m = p_sc <= (min_p + 1.0e-12)
+        rev = float(np.mean(l_ref[min_p_m] > (min_l + tol)))
+        reg = float(np.mean(l_ref[min_p_m]) - min_l)
+        revs.append(rev)
+        regs.append(reg)
+        if (max_l - min_l) > tol:
+            nt_revs.append(rev)
+            nt_regs.append(reg)
+    n_nt = len(nt_revs)
+    return {
+        "n_roots": float(n_tot),
+        "n_nontrivial": float(n_nt),
+        "n_reversals": float(np.sum(revs)),
+        "reversal_rate": float(np.mean(revs)),
+        "reversal_rate_nontrivial": float(np.mean(nt_revs)) if n_nt else 0.0,
+        "mean_regret": float(np.mean(regs)),
+        "mean_regret_nontrivial": float(np.mean(nt_regs)) if n_nt else 0.0,
+    }
+
+
+def compute_stage0_settlement_and_reversal_metrics(
+    *,
+    p_true_34: np.ndarray,
+    s_pts_true_34: np.ndarray,
+    du_true_34: np.ndarray,
+    p_worlds_34: np.ndarray,
+    s_pts_worlds_34: np.ndarray,
+    du_worlds_34: np.ndarray,
+    desc_bk: np.ndarray,
+    cand_slots: Sequence[np.ndarray],
+    is_threat: np.ndarray,
+    du_true_red5_3: np.ndarray | None = None,
+    du_worlds_red5_3: np.ndarray | None = None,
+    b2_danger_probs: np.ndarray | None = None,
+    valid_true: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Zero-rollout Stage-0 settlement MSE decomposition (`pts` & `V_GRP`) + reversal rates.
+
+    Uses `inject_worlds_priv_extra_and_dealin_batch` outputs on `w_true[:, None]` vs worlds:
+    `expected_ron_pts` is conditional `E[S_pts | Ron]` (`D_f^{pts} = deal_in_prob * expected_ron_pts`),
+    while `ron_util_delta` (`<= 0` on deal-in) is unconditional (`D_f^{V_GRP} = -ron_util_delta`).
+    """
+    g_cnt = len(cand_slots)
+    pt = np.asarray(p_true_34, dtype=np.float64)
+    spt = np.asarray(s_pts_true_34, dtype=np.float64)
+    dut = np.asarray(du_true_34, dtype=np.float64)
+    pw = np.asarray(p_worlds_34, dtype=np.float64)
+    spw = np.asarray(s_pts_worlds_34, dtype=np.float64)
+    duw = np.asarray(du_worlds_34, dtype=np.float64)
+    db = np.asarray(desc_bk, dtype=np.int32)
+    thr = np.asarray(is_threat, dtype=bool).reshape(-1)
+    if thr.shape[0] != g_cnt:
+        raise ValueError(f"is_threat length {thr.shape[0]} != G={g_cnt}")
+    vt = (
+        np.ones(g_cnt, dtype=bool)
+        if valid_true is None
+        else (np.asarray(valid_true).reshape(-1) > 0)
+    )
+    if vt.shape[0] != g_cnt:
+        raise ValueError(f"valid_true length {vt.shape[0]} != G={g_cnt}")
+    dut_r5 = None if du_true_red5_3 is None else np.asarray(du_true_red5_3, dtype=np.float64)
+    duw_r5 = None if du_worlds_red5_3 is None else np.asarray(du_worlds_red5_3, dtype=np.float64)
+    b2d = None
+    if b2_danger_probs is not None:
+        b2_raw = np.clip(np.asarray(b2_danger_probs, dtype=np.float64), 0.0, 1.0)
+        b2d = (1.0 - np.prod(1.0 - b2_raw, axis=1)) if b2_raw.ndim == 3 else b2_raw
+
+    y_l, spt_l, dpt_l, svt_l, dvt_l = [], [], [], [], []
+    pw_l, spw_l, dpw_l, svw_l, dvw_l = [], [], [], [], []
+    r_dvt, r_dpt, r_pw, r_b2, r_dvw, r_dpw = [], [], [], [], [], []
+
+    for g, slots in enumerate(cand_slots):
+        if not bool(vt[g]):
+            continue
+        seen_fr: set[tuple[int, int]] = set()
+        g_dvt, g_dpt, g_pw, g_b2, g_dvw, g_dpw = [], [], [], [], [], []
+        for sl in np.asarray(slots, dtype=np.int32).tolist():
+            kind = int(db[g, sl, rt.DESC_COL_KIND])
+            face = int(db[g, sl, rt.DESC_COL_PRIMARY_FACE])
+            red = (
+                int(db[g, sl, rt.DESC_COL_PRIMARY_RED])
+                if db.shape[-1] > rt.DESC_COL_PRIMARY_RED
+                else 0
+            )
+            if kind not in _DISC_KINDS or not (0 <= face < 34):
+                continue
+            key_fr = (face, 1 if red == 1 else 0)
+            if key_fr in seen_fr:
+                continue
+            seen_fr.add(key_fr)
+            sr = _RED5_FACE_TO_SUIT.get(face, -1) if key_fr[1] == 1 else -1
+
+            p_t_i = float(pt[g, face])
+            s_pt_i = float(spt[g, face])
+            d_pt_i = p_t_i * s_pt_i
+            du_t_i = (
+                float(dut_r5[g, sr]) if (sr >= 0 and dut_r5 is not None) else float(dut[g, face])
+            )
+            d_vt_i = -du_t_i
+            s_vt_i = (d_vt_i / p_t_i) if p_t_i > 1.0e-12 else 0.0
+
+            p_w_i = float(pw[g, face])
+            s_pw_i = float(spw[g, face])
+            d_pw_i = p_w_i * s_pw_i
+            du_w_i = (
+                float(duw_r5[g, sr]) if (sr >= 0 and duw_r5 is not None) else float(duw[g, face])
+            )
+            d_vw_i = -du_w_i
+            s_vw_i = (d_vw_i / p_w_i) if p_w_i > 1.0e-12 else 0.0
+
+            y_l.append(p_t_i)
+            spt_l.append(s_pt_i)
+            dpt_l.append(d_pt_i)
+            svt_l.append(s_vt_i)
+            dvt_l.append(d_vt_i)
+            pw_l.append(p_w_i)
+            spw_l.append(s_pw_i)
+            dpw_l.append(d_pw_i)
+            svw_l.append(s_vw_i)
+            dvw_l.append(d_vw_i)
+
+            g_dvt.append(d_vt_i)
+            g_dpt.append(d_pt_i)
+            g_pw.append(p_w_i)
+            g_dvw.append(d_vw_i)
+            g_dpw.append(d_pw_i)
+            if b2d is not None:
+                g_b2.append(float(b2d[g, face]))
+
+        if bool(thr[g]) and len(g_dvt) >= 2:
+            r_dvt.append(np.asarray(g_dvt, dtype=np.float64))
+            r_dpt.append(np.asarray(g_dpt, dtype=np.float64))
+            r_pw.append(np.asarray(g_pw, dtype=np.float64))
+            r_dvw.append(np.asarray(g_dvw, dtype=np.float64))
+            r_dpw.append(np.asarray(g_dpw, dtype=np.float64))
+            if b2d is not None:
+                r_b2.append(np.asarray(g_b2, dtype=np.float64))
+
+    y_a = np.asarray(y_l, dtype=np.float64)
+    pw_a = np.asarray(pw_l, dtype=np.float64)
+    pts_dec = _decompose_settlement_metric(
+        y_a,
+        np.asarray(spt_l, dtype=np.float64),
+        np.asarray(dpt_l, dtype=np.float64),
+        pw_a,
+        np.asarray(spw_l, dtype=np.float64),
+        np.asarray(dpw_l, dtype=np.float64),
+    )
+    vgrp_dec = _decompose_settlement_metric(
+        y_a,
+        np.asarray(svt_l, dtype=np.float64),
+        np.asarray(dvt_l, dtype=np.float64),
+        pw_a,
+        np.asarray(svw_l, dtype=np.float64),
+        np.asarray(dvw_l, dtype=np.float64),
+    )
+    revs: dict[str, Any] = {
+        "n_threat_roots_ge2": len(r_dvt),
+        "true_vgrp_vs_p_worlds": _reversal_stats_for_roots(r_dvt, r_pw, 1.0e-9),
+        "true_vgrp_vs_worlds_vgrp": _reversal_stats_for_roots(r_dvt, r_dvw, 1.0e-9),
+        "true_pts_vs_p_worlds": _reversal_stats_for_roots(r_dpt, r_pw, 1.0e-6),
+        "true_pts_vs_worlds_pts": _reversal_stats_for_roots(r_dpt, r_dpw, 1.0e-6),
+        "worlds_vgrp_vs_p_worlds": _reversal_stats_for_roots(r_dvw, r_pw, 1.0e-9),
+        "worlds_pts_vs_p_worlds": _reversal_stats_for_roots(r_dpw, r_pw, 1.0e-6),
+    }
+    if b2d is not None:
+        revs["true_vgrp_vs_b2_danger"] = _reversal_stats_for_roots(r_dvt, r_b2, 1.0e-9)
+        revs["true_pts_vs_b2_danger"] = _reversal_stats_for_roots(r_dpt, r_b2, 1.0e-6)
+        revs["worlds_vgrp_vs_b2_danger"] = _reversal_stats_for_roots(r_dvw, r_b2, 1.0e-9)
+        revs["worlds_pts_vs_b2_danger"] = _reversal_stats_for_roots(r_dpw, r_b2, 1.0e-6)
+    return {
+        "n_valid_roots": int(np.sum(vt)),
+        "pts": pts_dec,
+        "vgrp": vgrp_dec,
+        "reversals": revs,
     }
 
 
@@ -1285,6 +2318,7 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
         "indep_dir_seeds": indep_dirs,
     }
     payload: dict[str, Any] = {k: np.asarray([r[k] for r in recs]) for k in recs[0] if k != "sb"}
+    payload["bank_root_id"] = np.arange(len(recs), dtype=np.int32)
     payload["state_bytes"] = np.frombuffer(b"".join(sb_list), np.uint8).reshape(len(recs), -1)
     payload["w_true"], payload["w_true_valid"], payload["phys_true"] = w_true, w_tv, phys_t
     payload["stratum_seen_cnt"] = np.asarray(seen_cnt, dtype=np.int64)
@@ -1304,6 +2338,165 @@ def _validate_cfg_override_keys(cfg_dict: Mapping[str, Any]) -> None:
         raise ValueError(f"Unknown Blind-Fork config key(s): {unknown}")
 
 
+def _sample_worlds_semi_oracle_chunk(
+    *,
+    cfg: sv8.V8SearchConfig,
+    mext: Any,
+    sp: Any,
+    mod: Any,
+    b2_bias: float,
+    sb_c: list[bytes],
+    tok_c: np.ndarray,
+    b1_c: np.ndarray | None,
+    b2_c: np.ndarray | None,
+    enc_c: Any | None,
+    seed_c: int,
+    ctm: np.ndarray,
+    sl_mask: np.ndarray,
+    sb_sn: np.ndarray | None,
+    sb_mk: np.ndarray | None,
+    w_true_c: np.ndarray,
+    phys_true_c: np.ndarray,
+    wtv_c: np.ndarray | None,
+    mode: str,
+    shortlist_tile_faces: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
+    """Sample proposal pool, score base log-weights, condition on truth mask, then resample."""
+    k_w = int(cfg.k_worlds)
+    use_ic = mod.infonce_jit is not None and mod.infonce_params is not None and enc_c is not None
+    use_cube = bool(cfg.cube_compress)
+    use_sqmc_s0 = (not use_ic) and bool(cfg.sqmc_stage0)
+    k_sample = (
+        max(int(cfg.k_prop), k_w)
+        if use_cube
+        else (int(cfg.k_prop) if (use_ic or use_sqmc_s0) else k_w)
+    )
+    eff_b2_nwm = rt.is_nwm_b2_meta(mod.hero_meta)
+    sw_kw: dict[str, Any] = {
+        "K": k_sample,
+        "seed": seed_c,
+        "defensive_temp": 1.35,
+        "defensive_count": 0,
+        "genbutsu_3x34": rt.extract_genbutsu_np(tok_c),
+        "b2_logit_bias": 0.0 if eff_b2_nwm else b2_bias,
+    }
+    if bool(cfg.constructive_tenpai):
+        sw_kw["constructive_tenpai"] = True
+    if eff_b2_nwm:
+        sw_kw["b2_is_nwm"] = True
+    sw = mext.sample_conserved_worlds_b1_b2_batch(
+        sp,
+        sb_c,
+        None if b1_c is None else np.ascontiguousarray(b1_c, dtype=np.float32),
+        None if b2_c is None else np.ascontiguousarray(b2_c, dtype=np.float32),
+        **sw_kw,
+    )
+    w_raw = np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8)
+    wv_raw = np.ascontiguousarray(sw["world_valid"], dtype=np.uint8)
+    phys_raw = np.ascontiguousarray(
+        mext.compute_world_physics_batch(sp, sb_c, w_raw, wv_raw, True), dtype=np.uint32
+    )
+    sb_eta = float(cfg.safebayes_eta)
+    sb_res: tuple[np.ndarray, np.ndarray, np.ndarray, int] | None = None
+    if sb_eta > 0.0 and sb_sn is not None and sb_mk is not None and bool(np.any(sb_mk)):
+        sb_res = rt.score_safebayes_riichi_batched(
+            mext=mext,
+            sp=sp,
+            sb_list=sb_c,
+            snaps_bytes=sb_sn,
+            worlds_4x37=w_raw,
+            world_valid=wv_raw,
+            seed=seed_c,
+            root_actor_fn=rt.make_sb_actor_wrapper(mod),
+            hero_buckets=_HERO_BUCKETS,
+            sharding=mod.sharding,
+            eps=float(cfg.safebayes_eps),
+        )
+    if use_ic:
+        phys_ic = phys_raw if mod.infonce_use_physics else None
+        sc_ic = rt.score_worlds_infonce_batched(
+            mod.infonce_jit,
+            mod.infonce_params,
+            enc_c,
+            w_raw,
+            phys_ic,
+            use_physics=mod.infonce_use_physics,
+            sharding=mod.sharding,
+        )
+        base_lw = np.asarray(sc_ic, dtype=np.float64) / max(float(cfg.infonce_temp), 1.0e-6)
+        if sb_res is not None and bool(np.any(sb_res[1])):
+            base_lw = rt.safebayes_temper_weights_np(
+                base_lw,
+                sb_res[0],
+                wv_raw,
+                sb_res[1],
+                sb_eta,
+                float(cfg.safebayes_ess_floor),
+                target_k_worlds=k_w,
+            )[0]
+    else:
+        ll = np.clip(np.asarray(sw["log_lik_delta"], dtype=np.float64), -12.0, 12.0)
+        base_lw = ll
+        if sb_res is not None and bool(np.any(sb_res[1])):
+            hrm = sb_res[1]
+            hrm_b = hrm > 0
+            post_f64 = np.asarray(sb_res[2], dtype=np.float64)
+            base_ll = np.where(hrm_b[:, None], post_f64, ll)
+            pre_tR_pen = np.minimum(0.0, np.where(hrm_b[:, None], ll - post_f64, 0.0))
+            base_lw = rt.safebayes_temper_weights_np(
+                base_ll,
+                sb_res[0],
+                wv_raw,
+                hrm,
+                sb_eta,
+                float(cfg.safebayes_ess_floor),
+                target_k_worlds=k_w if (use_sqmc_s0 or use_cube) else 0,
+                pre_tR_pen=pre_tR_pen,
+            )[0]
+    dep_g = rt.parse_dep_phys_gamma(cfg.dep_phys_gamma)
+    if len(dep_g) == 6 and any(x != 0.0 for x in dep_g):
+        base_lw = rt.apply_dep_phys_residual_np(
+            base_lw, wv_raw, phys_raw, tok_c, dep_g, cand_tile_mask=ctm
+        )
+
+    w_cond, wv_cond, lw_cond, c_stats = _condition_worlds_on_truth_mask(
+        w_raw,
+        wv_raw,
+        phys_raw,
+        base_lw,
+        w_true_c,
+        phys_true_c,
+        sl_mask,
+        mode,
+        w_true_valid=wtv_c,
+    )
+    if use_cube:
+        w_o, wv_o, wt_o, _ = rt.cube_compress_two_stage_packed_np(
+            w_cond,
+            wv_cond,
+            lw_cond,
+            phys_raw,
+            tok_c,
+            k_w,
+            seed_c,
+            temp=1.0,
+            shortlist_tile_faces=shortlist_tile_faces,
+            cand_tile_mask=ctm,
+        )
+        return w_o, wv_o, wt_o, c_stats
+    threat_keys = rt.compute_world_threat_keys_np(
+        w_cond,
+        tok_c,
+        phys=phys_raw if (use_ic and mod.infonce_use_physics) else None,
+        cand_tile_mask=ctm,
+    )
+    r_seed = seed_c ^ 0xA0761D6478BD642F
+    w_o, wv_o, _ = rt.infonce_systematic_resample_np(
+        w_cond, wv_cond, lw_cond, k_w, 1.0, r_seed, sort_keys=threat_keys
+    )
+    return w_o, wv_o, wv_o.astype(np.float64), c_stats
+
+
 def _eval_config_on_bank(
     label: str,
     cfg_dict: Mapping[str, Any],
@@ -1315,8 +2508,14 @@ def _eval_config_on_bank(
     mext: Any,
     sp: Any,
     u4: np.ndarray,
+    *,
+    semi_oracle_mode: str | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     _validate_cfg_override_keys(cfg_dict)
+    if semi_oracle_mode is not None and semi_oracle_mode not in _SEMI_ORACLE_MODES:
+        raise ValueError(
+            f"Unsupported semi_oracle_mode={semi_oracle_mode!r}; expected {_SEMI_ORACLE_MODES}"
+        )
     seb_lam, seb_ef = (
         float(cfg_dict.get("seb_lam", 0.0)),
         float(cfg_dict.get("seb_ess_floor", 0.25)),
@@ -1343,8 +2542,15 @@ def _eval_config_on_bank(
     if int(cfg.k_worlds) <= 0:
         return aids[np.arange(aids.shape[0]), chosen].astype(np.int32), {
             "label": label,
+            "is_zero_ply": True,
             "k_worlds": 0,
+            "effective_k_worlds": 0,
+            "effective_tau": None,
             "n_hard": 0,
+            "hard_roots": 0,
+            "coverage": {},
+            "danger": {},
+            "capacity_stages": {},
         }
     zr_all = (
         rt.extract_zero_risk_np(tok)
@@ -1373,10 +2579,18 @@ def _eval_config_on_bank(
         b2_danger_3x34=b2d_all,
     )
     if float(cfg.prior_kl_floor) < 0.0:
-        h_lps = [rt.apply_prior_kl_floor_np(lp, cfg.prior_kl_floor) for lp in h_lps]
+        if cfg.oorasu_4th_kl_guard and h_sl:
+            skip_floor_m = rt.detect_oorasu_4th_must_push_np(tok[np.asarray(h_sl, dtype=np.int32)])
+            h_lps = [
+                rt.apply_prior_kl_floor_np(lp, cfg.prior_kl_floor, skip_floor=bool(skip_floor_m[g]))
+                for g, lp in enumerate(h_lps)
+            ]
+        else:
+            h_lps = [rt.apply_prior_kl_floor_np(lp, cfg.prior_kl_floor) for lp in h_lps]
     b2_bias = rt.resolve_b2_logit_bias(hero_meta=mod.hero_meta, infonce_meta=mod.infonce_meta)
     engine = _make_engine(cfg, mext, sp, mod, u4, b2_bias)
     pp_l, pt_l, rii_l, wtv_l, w_l, db_l, b2d_l, cs_all = [], [], [], [], [], [], [], []
+    so_stats_l: list[dict[str, float]] = []
     k_tot, empty_i32 = int(cfg.k_worlds), np.zeros((0,), np.int32)
     try:
         for ch_i, off in enumerate(range(0, len(h_sl), _SEARCH_CHUNK)):
@@ -1399,9 +2613,45 @@ def _eval_config_on_bank(
             sb_sn = bank["snaps_bytes"][sl] if cfg.safebayes_eta > 0.0 else None
             sb_mk = bank["snap_mask"][sl] if cfg.safebayes_eta > 0.0 else None
             ctm = rt.extract_top2_cand_tile_mask_np(db[sl], cands_c)
-            worlds, wv, weights = engine._sample_hard_worlds(
-                sb_c, tok[sl], b1_c, b2_c, enc_c, seed_c, ctm, sb_sn, sb_mk
-            )
+            sl_faces = rt.extract_shortlist_tile_faces_np(db[sl], cands_c)
+            if semi_oracle_mode is not None and not cfg.oracle_belief:
+                sl_mask = _extract_shortlist_tile_mask_np(db[sl], cands_c)
+                worlds, wv, weights, c_st = _sample_worlds_semi_oracle_chunk(
+                    cfg=cfg,
+                    mext=mext,
+                    sp=sp,
+                    mod=mod,
+                    b2_bias=b2_bias,
+                    sb_c=sb_c,
+                    tok_c=tok[sl],
+                    b1_c=b1_c,
+                    b2_c=b2_c,
+                    enc_c=enc_c,
+                    seed_c=seed_c,
+                    ctm=ctm,
+                    sl_mask=sl_mask,
+                    sb_sn=sb_sn,
+                    sb_mk=sb_mk,
+                    w_true_c=bank["w_true"][sl],
+                    phys_true_c=bank["phys_true"][sl],
+                    wtv_c=bank["w_true_valid"][sl] if "w_true_valid" in bank else None,
+                    mode=semi_oracle_mode,
+                    shortlist_tile_faces=sl_faces,
+                )
+                so_stats_l.append(c_st)
+            else:
+                worlds, wv, weights = engine._sample_hard_worlds(
+                    sb_c,
+                    tok[sl],
+                    b1_c,
+                    b2_c,
+                    enc_c,
+                    seed_c,
+                    ctm,
+                    sb_sn,
+                    sb_mk,
+                    shortlist_tile_faces=sl_faces,
+                )
             phys_p = np.asarray(
                 mext.compute_world_physics_batch(sp, sb_c, worlds, wv, True), np.uint32
             )
@@ -1525,13 +2775,33 @@ def _eval_config_on_bank(
         else {}
     )
     act_ids = aids[np.arange(aids.shape[0]), chosen].astype(np.int32)
-    return act_ids, {
+    diag: dict[str, Any] = {
         "label": label,
+        "is_zero_ply": False,
+        "k_worlds": int(cfg.k_worlds),
+        "effective_k_worlds": int(cfg.k_worlds),
+        "effective_tau": float(cfg.tau),
         "n_hard": len(h_sl),
+        "hard_roots": len(h_sl),
         "coverage": cov,
         "danger": danger,
         "capacity_stages": cap_stages,
     }
+    if so_stats_l:
+        tot_r = sum(d["n_roots"] for d in so_stats_l)
+        den_r = max(tot_r, 1.0)
+        diag["semi_oracle_mode"] = semi_oracle_mode
+        diag["semi_oracle_stats"] = {
+            "n_roots": tot_r,
+            "mean_match_frac": sum(d["mean_match_frac"] * d["n_roots"] for d in so_stats_l) / den_r,
+            "matched_root_rate": sum(d["matched_root_rate"] * d["n_roots"] for d in so_stats_l)
+            / den_r,
+            "fallback_true_rate": sum(d["fallback_true_rate"] * d["n_roots"] for d in so_stats_l)
+            / den_r,
+            "mean_matched_worlds": sum(d["mean_matched_worlds"] * d["n_roots"] for d in so_stats_l)
+            / den_r,
+        }
+    return act_ids, diag
 
 
 def compute_compare_stratum_splits(
@@ -1598,6 +2868,101 @@ def extract_bank_ht_weights(
     return w_per_root, [float(x) for x in per_stratum]
 
 
+def _run_hreal_eval_pairs(
+    base_cfg: sv8.V8SearchConfig,
+    mext: Any,
+    sp: Any,
+    mod_eval: Any,
+    u4: np.ndarray,
+    bank: Mapping[str, np.ndarray],
+    sb_all: list[bytes],
+    k_eval: int,
+    eval_seed: int,
+    dis_idx: np.ndarray,
+    rca_canon: list[np.ndarray],
+    *,
+    return_cache: dict[tuple[int, int], np.ndarray] | None = None,
+) -> list[np.ndarray]:
+    """Run paired-CRN `H_real` rollouts on `w_true` with immutable `bank_root_id` tape seeding."""
+    dis_arr = np.asarray(dis_idx, dtype=np.int32).reshape(-1)
+    d_cnt = int(dis_arr.size)
+    if d_cnt == 0:
+        return []
+    all_root_ids = resolve_bank_root_ids(bank)
+    q_out = [np.full((int(rca.size), k_eval), np.nan, np.float64) for rca in rca_canon]
+
+    miss_rows: list[int] = []
+    miss_root_ids: list[int] = []
+    miss_rcp: list[np.ndarray] = []
+    miss_rca: list[np.ndarray] = []
+    miss_backmap: list[tuple[int, list[list[int]]]] = []
+    for j, gi in enumerate(dis_arr.tolist()):
+        rid = int(all_root_ids[gi])
+        act_to_pos: dict[int, list[int]] = {}
+        act_order: list[int] = []
+        for pos, a_val in enumerate(np.asarray(rca_canon[j], dtype=np.int32).tolist()):
+            key = (rid, int(a_val))
+            if return_cache is not None and key in return_cache:
+                q_out[j][pos, :] = return_cache[key]
+            else:
+                if int(a_val) not in act_to_pos:
+                    act_to_pos[int(a_val)] = []
+                    act_order.append(int(a_val))
+                act_to_pos[int(a_val)].append(pos)
+        if act_order:
+            miss_rows.append(gi)
+            miss_root_ids.append(rid)
+            miss_rcp.append(np.arange(len(act_order), dtype=np.int32))
+            miss_rca.append(np.asarray(act_order, dtype=np.int32))
+            miss_backmap.append((j, [act_to_pos[a] for a in act_order]))
+
+    if not miss_rows:
+        return q_out
+
+    miss_rows_arr = np.asarray(miss_rows, dtype=np.int32)
+    miss_rids_arr = np.asarray(miss_root_ids, dtype=np.int32)
+    m_cnt = len(miss_rows)
+    sp_eff = _RootIdCopyIdxPoolProxy(sp, miss_rids_arr) if sp is not None else None
+    eval_eng = _make_engine(
+        replace(base_cfg, k_worlds=k_eval, shortlist_m=2), mext, sp_eff, mod_eval, u4
+    )
+    try:
+        w_d = np.ascontiguousarray(
+            np.broadcast_to(bank["w_true"][miss_rows_arr, None], (m_cnt, k_eval, 4, 37)).copy()
+        )
+        wtv_src = (
+            bank["w_true_valid"]
+            if "w_true_valid" in bank
+            else np.ones(int(bank["w_true"].shape[0]), dtype=np.uint8)
+        )
+        wv_d = np.ascontiguousarray(
+            np.broadcast_to(wtv_src[miss_rows_arr, None], (m_cnt, k_eval)).copy()
+        )
+        q_miss = [np.full((int(ca.size), k_eval), np.nan, np.float64) for ca in miss_rca]
+        eval_eng._run_stage_rollouts(
+            [sb_all[gi] for gi in miss_rows],
+            w_d,
+            wv_d,
+            miss_rcp,
+            miss_rca,
+            0,
+            k_eval,
+            eval_seed,
+            q_miss,
+        )
+        for m_i, (j, pos_groups) in enumerate(miss_backmap):
+            rid = miss_root_ids[m_i]
+            for loc_p, orig_positions in enumerate(pos_groups):
+                vec = np.asarray(q_miss[m_i][loc_p], dtype=np.float64).copy()
+                for orig_p in orig_positions:
+                    q_out[j][orig_p, :] = vec
+                if return_cache is not None:
+                    return_cache[(rid, int(miss_rca[m_i][loc_p]))] = vec
+        return q_out
+    finally:
+        eval_eng.close()
+
+
 def run_compare(args: argparse.Namespace) -> dict[str, Any]:
     """Blind A/B comparison on a cached root bank with paired-CRN `H_real` rollouts."""
     eval_seed, k_eval = validate_blind_fork_seed(args.eval_seed), int(args.k_eval)
@@ -1629,6 +2994,8 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
         ck = str(cd.get("cand_ckpt", base_cfg.cand_ckpt))
         rp = str(cd.get("rollout_ckpts", base_cfg.rollout_ckpts))
         pf = tuple(x.strip() for x in rp.split(",") if x.strip()) or (ck,)
+        if int(cd.get("k_worlds", base_cfg.k_worlds)) <= 0:
+            return ck, pf, "", True
         return ck, pf, str(cd.get("infonce_ckpt", "")).strip(), bool(cd.get("oracle_belief", False))
 
     def _pf_norm(ck: str, pf: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
@@ -1703,38 +3070,26 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
     act_b, diag_b = _eval_config_on_bank(
         "B", cfg_b, base_cfg, bank, sb_all, out_b, mod_b, mext, sp, u4
     )
-
-    def _run_eval_pairs(dis_idx: np.ndarray, rca_canon: list[np.ndarray]) -> list[np.ndarray]:
-        eval_eng = _make_engine(
-            replace(base_cfg, k_worlds=k_eval, shortlist_m=2), mext, sp, mod_eval, u4
+    for dg, cd in ((diag_a, cfg_a), (diag_b, cfg_b)):
+        res_cfg = replace(
+            base_cfg,
+            **{k: cd[k] for k in sv8.V8SearchConfig.__dataclass_fields__ if k in cd},
         )
-        try:
-            d_cnt = int(dis_idx.size)
-            w_d = np.ascontiguousarray(
-                np.broadcast_to(bank["w_true"][dis_idx, None], (d_cnt, k_eval, 4, 37)).copy()
-            )
-            wv_d = np.ascontiguousarray(
-                np.broadcast_to(bank["w_true_valid"][dis_idx, None], (d_cnt, k_eval)).copy()
-            )
-            rcp = [np.array([0, 1], np.int32) for _ in range(d_cnt)]
-            q_d = [np.full((2, k_eval), np.nan, np.float64) for _ in range(d_cnt)]
-            eval_eng._run_stage_rollouts(
-                [sb_all[int(i)] for i in dis_idx.tolist()],
-                w_d,
-                wv_d,
-                rcp,
-                rca_canon,
-                0,
-                k_eval,
-                eval_seed,
-                q_d,
-            )
-            return q_d
-        finally:
-            eval_eng.close()
+        eff_k = max(0, int(res_cfg.k_worlds))
+        is_zp = eff_k <= 0
+        dg.setdefault("is_zero_ply", is_zp)
+        dg.setdefault("k_worlds", eff_k)
+        dg.setdefault("effective_k_worlds", eff_k)
+        dg.setdefault("effective_tau", None if is_zp else float(res_cfg.tau))
+        dg.setdefault("hard_roots", 0 if is_zp else int(dg.get("n_hard", 0)))
 
     deltas, dis_mask = grade_paired_disagreements_symmetric(
-        act_a, act_b, bank["w_true_valid"], _run_eval_pairs
+        act_a,
+        act_b,
+        bank["w_true_valid"],
+        lambda di, rca: _run_hreal_eval_pairs(
+            base_cfg, mext, sp, mod_eval, u4, bank, sb_all, k_eval, eval_seed, di, rca
+        ),
     )
 
     m_thr = float(meta.get("margin_thr", args.margin_thr))
@@ -1770,6 +3125,18 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
         "eval_rollout_portfolio": list(eval_pf),
         "k_eval": k_eval,
         "elapsed_s": time.monotonic() - t0,
+        "effective_k_worlds": {
+            "A": diag_a["effective_k_worlds"],
+            "B": diag_b["effective_k_worlds"],
+        },
+        "effective_tau": {
+            "A": diag_a["effective_tau"],
+            "B": diag_b["effective_tau"],
+        },
+        "is_zero_ply": {
+            "A": diag_a["is_zero_ply"],
+            "B": diag_b["is_zero_ply"],
+        },
         "splits": splits,
         "bank_mixture": splits,
         "ht_deployment": ht_splits,
@@ -1779,7 +3146,9 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
     }
     print(
         f"[compare] metric=paired_decision_utility_delta (120x single-step utility; != full-match "
-        f"PL120 per PDL) eval_portfolio={list(eval_pf)}",
+        f"PL120 per PDL) eval_portfolio={list(eval_pf)} "
+        f"A(k={diag_a['effective_k_worlds']},tau={diag_a['effective_tau']},zero_ply={diag_a['is_zero_ply']},hard={diag_a['hard_roots']}) vs "
+        f"B(k={diag_b['effective_k_worlds']},tau={diag_b['effective_tau']},zero_ply={diag_b['is_zero_ply']},hard={diag_b['hard_roots']})",
         flush=True,
     )
     for name, st in splits.items():
@@ -1862,8 +3231,9 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
         bank["w_true"][rii_idx],
         bank["tok_pub"][rii_idx],
     )
-    s_parts, l_parts, d_parts, pf_parts, vp_parts = [], [], [], [], []
+    s_parts, l_parts, d_parts, pf_parts, pf6_parts, vp_parts = [], [], [], [], [], []
     p_pre_parts, p_true_parts, db_parts, cs_parts, wv_parts, tk_parts = [], [], [], [], [], []
+    kept_bank_idx_parts: list[np.ndarray] = []
     eff_lg_r, _, _, _ = rt.apply_root_agari_and_twin_gate_np(
         act["action_logits"], bank["desc_bk"][rii_idx], bank["legal_counts"][rii_idx], tok_r
     )
@@ -1923,6 +3293,7 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
         )
         keep = hrm > 0
         if bool(np.any(keep)):
+            kept_bank_idx_parts.append(rii_idx[off:end][keep])
             s_parts.append(sc[keep])
             l_parts.append(ll_s[keep])
             d_parts.append(dup[keep])
@@ -1941,6 +3312,11 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
             ]
             cs_parts.extend(cs_ch)
             ctm_ch = rt.extract_top2_cand_tile_mask_np(db_ch, cs_ch)
+            pf6_parts.append(
+                rt.extract_dep_phys_6d_np(
+                    phys_all[keep], tok_r[off:end][keep], cand_tile_mask=ctm_ch
+                )
+            )
             tk_parts.append(
                 rt.compute_world_threat_keys_np(
                     wp[keep],
@@ -1952,9 +3328,38 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     if not s_parts:
         raise ValueError("No active opponent Riichi snapshots produced valid SafeBayes scores.")
     s_cat, l_cat, d_cat = np.concatenate(s_parts), np.concatenate(l_parts), np.concatenate(d_parts)
-    pf_cat, vp_cat = np.concatenate(pf_parts), np.concatenate(vp_parts)
-    cal = fit_infonce_safebayes_calibration(s_cat, l_cat, d_cat)
-    dep_cv = fit_deployment_pool_residual(s_cat, l_cat, pf_cat, vp_cat, k_folds=5, ridge_l2=0.1)
+    pf_cat, pf6_cat, vp_cat = (
+        np.concatenate(pf_parts),
+        np.concatenate(pf6_parts),
+        np.concatenate(vp_parts),
+    )
+    kept_bank_idx = np.concatenate(kept_bank_idx_parts)
+    cv_group_ids, cv_grouped_by = _resolve_cv_group_ids(bank, kept_bank_idx)
+    cal = fit_infonce_safebayes_calibration(s_cat, l_cat, d_cat, group_ids=cv_group_ids)
+    dep_cv = fit_deployment_pool_residual(
+        s_cat, l_cat, pf_cat, vp_cat, k_folds=5, ridge_l2=0.1, group_ids=cv_group_ids
+    )
+    dep_6d = fit_dep_phys_frozen_scale(
+        s_cat,
+        l_cat,
+        pf6_cat,
+        vp_cat,
+        alpha_star=cal["alpha_star"],
+        beta_star=cal["beta_star"],
+        k_folds=5,
+        lam_grid=(0.2, 0.5, 1.0, 2.0),
+        group_ids=cv_group_ids,
+    )
+    rt_ess_oof = evaluate_runtime_ess_tempered_oof(
+        s_cat,
+        l_cat,
+        vp_cat,
+        dup_mask=d_cat,
+        group_ids=cv_group_ids,
+        k_folds=5,
+        ess_floor=0.05,
+        target_k_worlds=64,
+    )
     p_pre_cat = np.concatenate(p_pre_parts)
     p_true_cat = np.concatenate(p_true_parts)
     db_cat = np.concatenate(db_parts)
@@ -1968,14 +3373,26 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     cap_st = shortlist_proposal_capacity_stages(
         p_pre_cat, p_post_cat, p_true_cat, db_cat, cs_parts, sh_prefixes=(32, 16)
     )
+    cal["cv_grouped_by"] = cv_grouped_by
+    cal["runtime_ess_tempered_oof"] = rt_ess_oof
     cal["deployment_pool_cv"] = dep_cv
+    cal["dep_phys_6d_frozen_scale"] = dep_6d
     cal["capacity_stages"] = cap_st
     cal["elapsed_s"], cal["constructive_tenpai"] = (
         time.monotonic() - t0,
         bool(args.constructive_tenpai),
     )
     print(
-        f"[calibrate-sb] N={cal['n_roots']} alpha*={cal['alpha_star']:.4f} beta*={cal['beta_star']:.4f} (t={cal['elapsed_s']:.1f}s)",
+        f"[calibrate-sb] N={cal['n_roots']} cv_grouped_by={cv_grouped_by} "
+        f"alpha*={cal['alpha_star']:.4f} beta*={cal['beta_star']:.4f} (t={cal['elapsed_s']:.1f}s)",
+        flush=True,
+    )
+    print(
+        f"  [runtime-ess-oof ef={rt_ess_oof['ess_floor']:.2f},K={rt_ess_oof['target_k_worlds']}] "
+        f"L_dep={rt_ess_oof['oof_l_dep']:.4f} NLL={rt_ess_oof['oof_nll']:.4f} "
+        f"top1={100 * rt_ess_oof['top1']:.1f}% top5={100 * rt_ess_oof['top5']:.1f}% "
+        f"top16={100 * rt_ess_oof['top16']:.1f}% rank={rt_ess_oof['mean_rank']:.2f} "
+        f"ess={rt_ess_oof['ess']:.1f} eta_eff={rt_ess_oof['mean_eta_eff']:.4f}",
         flush=True,
     )
     for k_name, st in cal["configs"].items():
@@ -1992,23 +3409,526 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
             f"top16={100 * ast['top16']:.1f}% rank={ast['mean_rank']:.2f} ess={ast['ess']:.1f}",
             flush=True,
         )
+    soof = dep_6d["selected_oof"]
+    print(
+        f"  [dep-6d frozen] accepted={dep_6d['accepted']} lam={dep_6d['selected_lam']} "
+        f"L_dep={soof.get('l_dep', 0.0):.4f} NLL={soof.get('nll', 0.0):.4f} "
+        f"ess={soof.get('ess', 0.0):.1f} gamma={[round(x, 4) for x in dep_6d['gamma']]}",
+        flush=True,
+    )
     if args.json_out:
         atomic_write_json(args.json_out, cal)
     return cal
 
 
+def _compute_weighted_dealin_batch(
+    mext: Any,
+    sp: Any,
+    sb_c: list[bytes],
+    worlds: np.ndarray,
+    wv: np.ndarray,
+    weights: np.ndarray,
+    seed_c: int,
+    u4: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate exact weighted deal-in stats without resampling away non-uniform world weights."""
+    g_cnt = len(sb_c)
+    w_arr = np.asarray(worlds, dtype=np.uint8)
+    wv_arr = np.asarray(wv, dtype=np.uint8)
+    wt_arr = np.asarray(weights, dtype=np.float64)
+    vb = (wv_arr > 0) & np.isfinite(wt_arr) & (wt_arr > 0.0)
+    any_v = np.any(vb, axis=-1, keepdims=True)
+    w_max = np.max(np.where(vb, wt_arr, -np.inf), axis=-1, keepdims=True)
+    w_min = np.min(np.where(vb, wt_arr, np.inf), axis=-1, keepdims=True)
+    has_nonunif = bool(np.any(any_v & ((w_max - w_min) > 1.0e-6 * np.maximum(np.abs(w_max), 1.0))))
+    if not has_nonunif:
+        inj = mext.inject_worlds_priv_extra_and_dealin_batch(
+            sp,
+            sb_c,
+            np.ascontiguousarray(w_arr, dtype=np.uint8),
+            np.ascontiguousarray(wv_arr, dtype=np.uint8),
+            seed=seed_c,
+            payoff=u4,
+            compute_dealin=True,
+            compute_ron_util=True,
+            encode_priv_extra=False,
+        )
+        return (
+            np.asarray(inj["deal_in_prob"], dtype=np.float32),
+            np.asarray(inj["expected_ron_pts"], dtype=np.float32),
+            np.asarray(inj["ron_util_delta"], dtype=np.float32),
+            np.asarray(inj["ron_util_delta_red5"], dtype=np.float32),
+        )
+
+    pw_out = np.zeros((g_cnt, 34), dtype=np.float64)
+    pts_num = np.zeros((g_cnt, 34), dtype=np.float64)
+    du_out = np.zeros((g_cnt, 34), dtype=np.float64)
+    dur5_out = np.zeros((g_cnt, 3), dtype=np.float64)
+    g_ids, k_ids = np.nonzero(vb)
+    if g_ids.size == 0:
+        return (
+            pw_out.astype(np.float32),
+            pts_num.astype(np.float32),
+            du_out.astype(np.float32),
+            dur5_out.astype(np.float32),
+        )
+    w_sums = np.sum(np.where(vb, wt_arr, 0.0), axis=1)
+    p_norm = wt_arr[g_ids, k_ids] / np.maximum(w_sums[g_ids], 1.0e-30)
+    sb_flat = [sb_c[int(g)] for g in g_ids.tolist()]
+    w_flat = np.ascontiguousarray(w_arr[g_ids, k_ids][:, None, :, :], dtype=np.uint8)
+    wv_flat = np.ones((int(g_ids.size), 1), dtype=np.uint8)
+    inj = mext.inject_worlds_priv_extra_and_dealin_batch(
+        sp,
+        sb_flat,
+        w_flat,
+        wv_flat,
+        seed=seed_c,
+        payoff=u4,
+        compute_dealin=True,
+        compute_ron_util=True,
+        encode_priv_extra=False,
+    )
+    di_f = np.asarray(inj["deal_in_prob"], dtype=np.float64)
+    pts_f = np.asarray(inj["expected_ron_pts"], dtype=np.float64)
+    du_f = np.asarray(inj["ron_util_delta"], dtype=np.float64)
+    dur5_f = np.asarray(inj["ron_util_delta_red5"], dtype=np.float64)
+    np.add.at(pw_out, g_ids, p_norm[:, None] * di_f)
+    np.add.at(pts_num, g_ids, p_norm[:, None] * di_f * pts_f)
+    np.add.at(du_out, g_ids, p_norm[:, None] * du_f)
+    np.add.at(dur5_out, g_ids, p_norm[:, None] * dur5_f)
+    spw_out = np.where(pw_out > 1.0e-12, pts_num / np.maximum(pw_out, 1.0e-12), 0.0)
+    return (
+        pw_out.astype(np.float32),
+        spw_out.astype(np.float32),
+        du_out.astype(np.float32),
+        dur5_out.astype(np.float32),
+    )
+
+
+def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
+    """Belief gap attribution: Stage-0 zero-rollout settlement/reversal + optional Stage-1 ladder."""
+    seed = validate_blind_fork_seed(args.seed)
+    k_eval = int(args.k_eval)
+    if k_eval < 1:
+        raise ValueError(f"--k-eval must be >= 1, got {k_eval}")
+    mext, t0, bank = _tpu_ext(), time.monotonic(), _load_bank(args.bank)
+    from hydra3_tpu.config import payoff_vector
+    from hydra3_tpu.ext.eval_ext_tpu import atomic_write_json
+
+    meta = json.loads(str(bank["meta_json"])) if "meta_json" in bank else {}
+    sb_all = [row.tobytes() for row in bank["state_bytes"]]
+    wv, vgrp_path = int(args.wire_version), rt.resolve_vgrp_ckpt_path(args.vgrp_ckpt)
+    cfg_over = _load_config_override(args.config)
+    _validate_cfg_override_keys(cfg_over)
+    base_cfg = sv8.V8SearchConfig(
+        args.cand_ckpt,
+        "__offline__",
+        args.tables_dir,
+        args.rollout_ckpts,
+        str(vgrp_path),
+        wire_version=wv,
+        seed=seed,
+        max_rollout_ply=int(args.max_rollout_ply),
+        num_threads=int(args.num_threads),
+    )
+    cfg = replace(
+        base_cfg,
+        **{k: cfg_over[k] for k in sv8.V8SearchConfig.__dataclass_fields__ if k in cfg_over},
+    )
+    rt.validate_v8_config(cfg, sv8._VALID_OPP_TYPES, allow_zero_k=False)
+    pf_base = cfg.portfolio_paths()
+    eval_pf = resolve_eval_rollout_portfolio(
+        args.cand_ckpt, getattr(args, "eval_rollout_ckpts", "")
+    )
+    k_max = max(int(cfg.k_worlds), k_eval, 16)
+    mod = rt.load_tpu_search_models(
+        mext=mext,
+        cand_ckpt=cfg.cand_ckpt,
+        portfolio_paths=pf_base,
+        wire_v=wv,
+        k_worlds=k_max,
+        shortlist_m=int(cfg.shortlist_m),
+        oracle_belief=False,
+        infonce_ckpt=cfg.infonce_ckpt,
+    )
+    run_tele = bool(args.run_telescopic)
+    mod_eval = mod
+    if run_tele:
+        eval_norm = (
+            str(Path(args.cand_ckpt).resolve()),
+            tuple(str(Path(p).resolve()) for p in eval_pf),
+        )
+        base_norm = (
+            str(Path(cfg.cand_ckpt).resolve()),
+            tuple(str(Path(p).resolve()) for p in pf_base),
+        )
+        if eval_norm != base_norm:
+            mod_eval = rt.load_tpu_search_models(
+                mext=mext,
+                cand_ckpt=str(args.cand_ckpt),
+                portfolio_paths=eval_pf,
+                wire_v=wv,
+                k_worlds=k_max,
+                shortlist_m=int(cfg.shortlist_m),
+                oracle_belief=True,
+                infonce_ckpt="",
+            )
+    sp = rt.create_belief_search_pool(
+        mext,
+        args.tables_dir,
+        batch_size=max(mod.wave_cap, mod_eval.wave_cap),
+        num_threads=int(args.num_threads),
+        wire_version=wv,
+        num_slots=4 if run_tele else 1,
+    )
+    sp.load_vgrp(str(vgrp_path))
+    u4 = np.asarray(payoff_vector("arena"), dtype=np.float32)
+
+    actor_out = _run_root_actor_batched(
+        mod, bank, None, want_encoded=(mod.infonce_jit is not None), want_b2_danger=True
+    )
+    tok, db, lc = bank["tok_pub"], bank["desc_bk"], bank["legal_counts"]
+    n_roots = int(tok.shape[0])
+    wtv_all = bank["w_true_valid"] if "w_true_valid" in bank else np.ones(n_roots, dtype=np.uint8)
+    is_thr_all = (
+        bank["is_threat"].astype(bool)
+        if "is_threat" in bank
+        else rt.detect_threat_turns_np(tok, db, lc)[0]
+    )
+    eff_lg, _, has_ct, eff_cnt = rt.apply_root_agari_and_twin_gate_np(
+        actor_out["action_logits"],
+        db,
+        lc,
+        tok,
+        agari_certified=cfg.agari_certified,
+        collapse_red5_dominated=cfg.collapse_red5_dominated,
+    )
+    zr_all = (
+        rt.extract_zero_risk_np(tok)
+        if (cfg.inject_safe_shortlist or cfg.stratify_defensive)
+        else None
+    )
+    b2d_all = actor_out.get("b2_danger_probs")
+    all_sl, all_cands, _, _ = rt.select_hard_turn_shortlists_np(
+        eff_lg,
+        db,
+        lc,
+        tok,
+        has_ct,
+        eff_cnt,
+        margin_thr=0.0,
+        shortlist_m=cfg.shortlist_m,
+        min_prior=cfg.min_prior,
+        threat_margin_thr=-1.0,
+        inject_safe_shortlist=cfg.inject_safe_shortlist,
+        stratify_defensive=cfg.stratify_defensive,
+        zero_risk_3x34=zr_all,
+        b2_danger_3x34=b2d_all if cfg.inject_safe_shortlist else None,
+    )
+    hard_sl_set = set(
+        rt.select_hard_turn_shortlists_np(
+            eff_lg,
+            db,
+            lc,
+            tok,
+            has_ct,
+            eff_cnt,
+            margin_thr=cfg.margin_thr,
+            shortlist_m=cfg.shortlist_m,
+            min_prior=cfg.min_prior,
+            threat_margin_thr=cfg.threat_margin_thr,
+            inject_safe_shortlist=cfg.inject_safe_shortlist,
+            stratify_defensive=cfg.stratify_defensive,
+            zero_risk_3x34=zr_all,
+            b2_danger_3x34=b2d_all if cfg.inject_safe_shortlist else None,
+        )[0]
+    )
+
+    b2_bias = rt.resolve_b2_logit_bias(hero_meta=mod.hero_meta, infonce_meta=mod.infonce_meta)
+    seb_lam = float(cfg_over.get("seb_lam", 0.0))
+    seb_ef = float(cfg_over.get("seb_ess_floor", 0.25))
+    engine = _make_engine(cfg, mext, sp, mod, u4, b2_bias)
+    pt_p, spt_p, dut_p, dut_r5_p = [], [], [], []
+    pw_p, spw_p, duw_p, duw_r5_p = [], [], [], []
+    try:
+        for ch_i, off in enumerate(range(0, len(all_sl), _SEARCH_CHUNK)):
+            sl = np.asarray(all_sl[off : off + _SEARCH_CHUNK], np.int32)
+            cands_c = all_cands[off : off + _SEARCH_CHUNK]
+            sb_c = [sb_all[int(i)] for i in sl.tolist()]
+            b1_c = actor_out["b1_probs"][sl] if "b1_probs" in actor_out else None
+            b2_c = actor_out["b2_wait_probs"][sl] if "b2_wait_probs" in actor_out else None
+            b2d_c = actor_out["b2_danger_probs"][sl] if "b2_danger_probs" in actor_out else None
+            enc_c = None
+            if mod.infonce_jit is not None and "encoded" in actor_out:
+                import jax
+
+                enc_c = jax.device_put(actor_out["encoded"][sl], mod.sharding)
+            seed_c = (int(cfg.seed) ^ ((ch_i + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
+            sb_sn = bank["snaps_bytes"][sl] if cfg.safebayes_eta > 0.0 else None
+            sb_mk = bank["snap_mask"][sl] if cfg.safebayes_eta > 0.0 else None
+            ctm = rt.extract_top2_cand_tile_mask_np(db[sl], cands_c)
+            sl_faces = rt.extract_shortlist_tile_faces_np(db[sl], cands_c)
+            worlds, wv, weights = engine._sample_hard_worlds(
+                sb_c,
+                tok[sl],
+                b1_c,
+                b2_c,
+                enc_c,
+                seed_c,
+                ctm,
+                sb_sn,
+                sb_mk,
+                shortlist_tile_faces=sl_faces,
+            )
+            if seb_lam > 0.0:
+                if b2d_c is None:
+                    raise ValueError(
+                        "SEB shortlist weighting (seb_lam > 0.0) requires calibrated "
+                        "b2_danger_probs."
+                    )
+                phys_c = np.asarray(
+                    mext.compute_world_physics_batch(sp, sb_c, worlds, wv, True), np.uint32
+                )
+                weights = _apply_seb_shortlist_weights(
+                    phys_c, weights, b2d_c, db[sl], cands_c, seb_lam, seb_ef
+                )
+            inj_t = mext.inject_worlds_priv_extra_and_dealin_batch(
+                sp,
+                sb_c,
+                np.ascontiguousarray(bank["w_true"][sl, None], dtype=np.uint8),
+                np.ascontiguousarray(wtv_all[sl, None], dtype=np.uint8),
+                seed=seed_c,
+                payoff=u4,
+                compute_dealin=True,
+                compute_ron_util=True,
+                encode_priv_extra=False,
+            )
+            pw_c, spw_c, duw_c, duw_r5_c = _compute_weighted_dealin_batch(
+                mext, sp, sb_c, worlds, wv, weights, seed_c, u4
+            )
+            pt_p.append(np.asarray(inj_t["deal_in_prob"], dtype=np.float32))
+            spt_p.append(np.asarray(inj_t["expected_ron_pts"], dtype=np.float32))
+            dut_p.append(np.asarray(inj_t["ron_util_delta"], dtype=np.float32))
+            dut_r5_p.append(np.asarray(inj_t["ron_util_delta_red5"], dtype=np.float32))
+            pw_p.append(pw_c)
+            spw_p.append(spw_c)
+            duw_p.append(duw_c)
+            duw_r5_p.append(duw_r5_c)
+    finally:
+        engine.close()
+
+    sl_idx = np.asarray(all_sl, dtype=np.int32)
+    stage0_all: dict[str, Any] = {}
+    stage0_hard: dict[str, Any] = {}
+    if sl_idx.size > 0:
+        pt_cat, spt_cat = np.concatenate(pt_p), np.concatenate(spt_p)
+        dut_cat, dut_r5_cat = np.concatenate(dut_p), np.concatenate(dut_r5_p)
+        pw_cat, spw_cat = np.concatenate(pw_p), np.concatenate(spw_p)
+        duw_cat, duw_r5_cat = np.concatenate(duw_p), np.concatenate(duw_r5_p)
+        b2d_sl = None if b2d_all is None else b2d_all[sl_idx]
+        stage0_all = compute_stage0_settlement_and_reversal_metrics(
+            p_true_34=pt_cat,
+            s_pts_true_34=spt_cat,
+            du_true_34=dut_cat,
+            p_worlds_34=pw_cat,
+            s_pts_worlds_34=spw_cat,
+            du_worlds_34=duw_cat,
+            desc_bk=db[sl_idx],
+            cand_slots=all_cands,
+            is_threat=is_thr_all[sl_idx],
+            du_true_red5_3=dut_r5_cat,
+            du_worlds_red5_3=duw_r5_cat,
+            b2_danger_probs=b2d_sl,
+            valid_true=wtv_all[sl_idx],
+        )
+        hard_loc = np.asarray([i for i, gi in enumerate(all_sl) if gi in hard_sl_set], np.int32)
+        if hard_loc.size > 0:
+            stage0_hard = compute_stage0_settlement_and_reversal_metrics(
+                p_true_34=pt_cat[hard_loc],
+                s_pts_true_34=spt_cat[hard_loc],
+                du_true_34=dut_cat[hard_loc],
+                p_worlds_34=pw_cat[hard_loc],
+                s_pts_worlds_34=spw_cat[hard_loc],
+                du_worlds_34=duw_cat[hard_loc],
+                desc_bk=db[sl_idx[hard_loc]],
+                cand_slots=[all_cands[int(i)] for i in hard_loc.tolist()],
+                is_threat=is_thr_all[sl_idx[hard_loc]],
+                du_true_red5_3=dut_r5_cat[hard_loc],
+                du_worlds_red5_3=duw_r5_cat[hard_loc],
+                b2_danger_probs=None if b2d_sl is None else b2d_sl[hard_loc],
+                valid_true=wtv_all[sl_idx[hard_loc]],
+            )
+
+    t_s0 = time.monotonic() - t0
+    if stage0_all:
+        p_st, v_st, rv = stage0_all["pts"], stage0_all["vgrp"], stage0_all["reversals"]
+        print(
+            f"[diagnose-gap Stage-0] n_pairs={int(p_st['n_pairs'])} t={t_s0:.1f}s "
+            f"pts_RMSE={p_st['rmse_total']:.1f} (ron_brier={p_st['binary_ron_brier']:.5f}, "
+            f"cond_sev_true={p_st['cond_sev_true']:.0f}, worlds={p_st['cond_sev_worlds']:.0f}, "
+            f"bias={p_st['cond_sev_bias']:+.0f}, cov_gap={p_st['wait_value_cov_gap']:+.1f}) "
+            f"vgrp_RMSE={v_st['rmse_total']:.4f} (cond_sev_bias={v_st['cond_sev_bias']:+.4f})",
+            flush=True,
+        )
+        r_pw = rv["true_vgrp_vs_p_worlds"]
+        r_b2 = rv.get("true_vgrp_vs_b2_danger", {})
+        r_wv = rv["worlds_vgrp_vs_p_worlds"]
+        print(
+            f"  [reversals threat>=2 n={rv['n_threat_roots_ge2']}] "
+            f"true_vgrp_vs_p_worlds={100 * r_pw['reversal_rate']:.2f}% "
+            f"(nontriv={100 * r_pw['reversal_rate_nontrivial']:.1f}%, n={int(r_pw['n_nontrivial'])}) "
+            f"vs_b2={100 * r_b2.get('reversal_rate', 0.0):.2f}% "
+            f"worlds_vgrp_vs_p_worlds={100 * r_wv['reversal_rate']:.2f}%",
+            flush=True,
+        )
+
+    stage1_out: dict[str, Any] | None = None
+    if run_tele:
+        rungs: dict[str, tuple[np.ndarray, dict[str, Any]]] = {}
+        rungs["M0_base"] = _eval_config_on_bank(
+            "M0_base", cfg_over, base_cfg, bank, sb_all, actor_out, mod, mext, sp, u4
+        )
+        for rk, mode_s in (
+            ("M1_tenpai_non_rii", "tenpai_non_rii"),
+            ("M2_lr_shortlist", "lr_shortlist"),
+            ("M3_lr_shortlist_value", "lr_shortlist_value"),
+        ):
+            rungs[rk] = _eval_config_on_bank(
+                rk,
+                cfg_over,
+                base_cfg,
+                bank,
+                sb_all,
+                actor_out,
+                mod,
+                mext,
+                sp,
+                u4,
+                semi_oracle_mode=mode_s,
+            )
+        oracle_over = {**cfg_over, "oracle_belief": True}
+        rungs["M4_oracle"] = _eval_config_on_bank(
+            "M4_oracle", oracle_over, base_cfg, bank, sb_all, actor_out, mod, mext, sp, u4
+        )
+
+        m_thr = float(meta.get("margin_thr", args.margin_thr))
+        cids, margins = bank["match_cluster_id"], bank["margin"]
+        opp_rii = (
+            bank["opp_riichi"].astype(bool)
+            if "opp_riichi" in bank
+            else decode_world_physics_masks(bank["phys_true"])[3]
+        )
+        ht_weights, ht_stratum_w = extract_bank_ht_weights(bank, meta, m_thr)
+        steps_spec = (
+            ("Delta_c_tenpai_non_rii", "M0_base", "M1_tenpai_non_rii"),
+            ("Delta_a_lr_shortlist", "M1_tenpai_non_rii", "M2_lr_shortlist"),
+            ("Delta_b_lr_shortlist_value", "M2_lr_shortlist", "M3_lr_shortlist_value"),
+            ("Delta_d_residual_oracle", "M3_lr_shortlist_value", "M4_oracle"),
+            ("Delta_total_base_to_oracle", "M0_base", "M4_oracle"),
+        )
+        ladder: dict[str, Any] = {}
+        hreal_return_cache: dict[tuple[int, int], np.ndarray] = {}
+        for step_nm, k_from, k_to in steps_spec:
+            d_step, dm_step = grade_paired_disagreements_symmetric(
+                rungs[k_from][0],
+                rungs[k_to][0],
+                wtv_all,
+                lambda di, rca: _run_hreal_eval_pairs(
+                    base_cfg,
+                    mext,
+                    sp,
+                    mod_eval,
+                    u4,
+                    bank,
+                    sb_all,
+                    k_eval,
+                    seed,
+                    di,
+                    rca,
+                    return_cache=hreal_return_cache,
+                ),
+            )
+            bm_sp = compute_compare_stratum_splits(
+                d_step, cids, margins, opp_rii, is_thr_all, wtv_all, dm_step, m_thr
+            )
+            ht_sp = (
+                compute_compare_stratum_splits(
+                    d_step,
+                    cids,
+                    margins,
+                    opp_rii,
+                    is_thr_all,
+                    wtv_all,
+                    dm_step,
+                    m_thr,
+                    weights=ht_weights,
+                )
+                if ht_weights is not None
+                else None
+            )
+            ladder[step_nm] = {
+                "from": k_from,
+                "to": k_to,
+                "bank_mixture": bm_sp,
+                "ht_deployment": ht_sp,
+            }
+            st_a = bm_sp["all"]
+            print(
+                f"[diagnose-gap Stage-1] {step_nm:26s} delta={st_a['paired_decision_utility_delta']:+.3f} "
+                f"+/- {st_a['paired_decision_utility_se']:.3f} (z={st_a['z_score']:+.2f}, "
+                f"dis={int(st_a['n_disagree'])}/{int(st_a['n_total'])})",
+                flush=True,
+            )
+        step_keys = (
+            "Delta_c_tenpai_non_rii",
+            "Delta_a_lr_shortlist",
+            "Delta_b_lr_shortlist_value",
+            "Delta_d_residual_oracle",
+        )
+        tele_sum_bm = sum(
+            ladder[sk]["bank_mixture"]["all"]["paired_decision_utility_delta"] for sk in step_keys
+        )
+        tele_tot_bm = ladder["Delta_total_base_to_oracle"]["bank_mixture"]["all"][
+            "paired_decision_utility_delta"
+        ]
+        stage1_out = {
+            "eval_rollout_portfolio": list(eval_pf),
+            "k_eval": k_eval,
+            "ht_stratum_weights": ht_stratum_w,
+            "telescopic_sum_bank_mixture_all": tele_sum_bm,
+            "telescopic_err_bank_mixture_all": abs(tele_sum_bm - tele_tot_bm),
+            "hreal_cache_size": len(hreal_return_cache),
+            "rungs": {k: v[1] for k, v in rungs.items()},
+            "ladder": ladder,
+        }
+
+    summary = {
+        "bank": str(args.bank),
+        "config": cfg_over,
+        "elapsed_s": time.monotonic() - t0,
+        "stage0_elapsed_s": t_s0,
+        "stage0_all": stage0_all,
+        "stage0_hard_gate": stage0_hard,
+        "stage1_telescopic": stage1_out,
+    }
+    if args.json_out:
+        atomic_write_json(args.json_out, summary)
+    return summary
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Build CLI parser for `collect`, `compare`, and `calibrate-sb` subcommands."""
+    """Build CLI parser for `collect`, `compare`, `calibrate-sb`, and `diagnose-gap`."""
     ap = argparse.ArgumentParser(
         description="Hydra3 v8 Offline Blind-Fork Evaluator & Calibration."
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p_col, p_cmp, p_cal = (
+    p_col, p_cmp, p_cal, p_gap = (
         sub.add_parser("collect"),
         sub.add_parser("compare"),
         sub.add_parser("calibrate-sb"),
+        sub.add_parser("diagnose-gap"),
     )
-    for p in (p_col, p_cmp, p_cal):
+    for p in (p_col, p_cmp, p_cal, p_gap):
         p.add_argument("--cand-ckpt", required=True)
         p.add_argument("--tables", dest="tables_dir", default="mahcu/assets")
         p.add_argument("--wire-version", type=int, default=6, choices=(6, 7))
@@ -2049,14 +3969,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--safebayes-eps", type=float, default=1.0e-4)
     p_cal.add_argument("--seed", type=int, default=95001)
     p_cal.add_argument("--json-out", default="")
+
+    p_gap.add_argument("--bank", required=True)
+    p_gap.add_argument("--config", default="{}")
+    p_gap.add_argument("--rollout-ckpts", default="")
+    p_gap.add_argument(
+        "--eval-rollout-ckpts",
+        default="",
+        help="Arm-independent rollout portfolio for Stage-1 H_real grading (defaults to --cand-ckpt).",
+    )
+    p_gap.add_argument("--vgrp-ckpt", default="")
+    p_gap.add_argument("--k-eval", type=int, default=16)
+    p_gap.add_argument("--seed", type=int, default=95002)
+    p_gap.add_argument("--margin-thr", type=float, default=2.0)
+    p_gap.add_argument("--max-rollout-ply", type=int, default=256)
+    p_gap.add_argument("--run-telescopic", action=argparse.BooleanOptionalAction, default=False)
+    p_gap.add_argument("--json-out", default="")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    {"collect": run_collect, "compare": run_compare, "calibrate-sb": run_calibrate_sb}[args.cmd](
-        args
-    )
+    {
+        "collect": run_collect,
+        "compare": run_compare,
+        "calibrate-sb": run_calibrate_sb,
+        "diagnose-gap": run_diagnose_gap,
+    }[args.cmd](args)
     return 0
 
 

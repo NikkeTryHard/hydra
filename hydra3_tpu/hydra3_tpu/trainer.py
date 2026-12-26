@@ -33,13 +33,15 @@ Architecture:
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import inspect
 import math
 import os
 import re
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from pathlib import Path
@@ -1121,6 +1123,77 @@ def _prefetch_d2h(arr: jax.Array) -> None:
         fn()
 
 
+@contextlib.contextmanager
+def _suspend_cyclic_gc() -> Iterator[None]:
+    """Disable Python cyclic GC during hot rollout loops and always restore original state."""
+    gc_was_enabled = gc.isenabled()
+    if gc_was_enabled:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+def _compute_ema_compact_groups(n_grp_total: int, eff_opp_frac: float) -> int:
+    """Compute static active-hero EMA compaction bucket count from league opponent fraction.
+
+    With effective opponent fraction `f`, active hero turns (`lc >= 2 & hero`) cover
+    `~(1 - f) * 0.955` of rollout rows. Scaling `(1 - f) * 0.995` provides ~4% headroom
+    above expected active density, rounded up to a multiple of 4 (for `n_grp_total >= 16`)
+    so Phase-2A (`f=0.1625`, `n=128`) selects `108/128` (0% overflow) while `f=0.25`
+    preserves exact 3/4 (`96/128`, `24/32`, `6/8`) and `f>=0.30` compacts further.
+    """
+    n_g = int(n_grp_total)
+    if n_g < 4:
+        return n_g
+    f = min(max(float(eff_opp_frac), 0.0), 0.75)
+    if f <= 0.0:
+        return max(1, (n_g * 15) // 16)
+    step = 4 if n_g >= 16 else 1
+    min_g = 16 if n_g >= 32 else 1
+    raw = math.ceil(float(n_g) * (1.0 - f) * 0.995 / float(step)) * step
+    return min(n_g, max(min_g, raw))
+
+
+def _make_lean_raw_k_slices(
+    slices: dict[str, Any], B_micro: int
+) -> tuple[bool, dict[str, Any], int]:
+    """Relocate `actor_seat` ahead of dead `b1/b2` slabs when belief losses are disabled.
+
+    Omits `49 * B_micro` uint32 words (`196 B/row`, `51.4 MB/gen` at `262k` rows) from both
+    host staging `np.copyto` and PCIe H2D DMA while preserving exact 128-word alignment.
+    """
+    orig_total = _flat_total_words(slices)
+    dbk_key = "desc_bk" if "desc_bk" in slices else "desc_bk_i8"
+    keep_keys = ("events_u32", "event_lens", dbk_key, "legal_counts")
+    if any(
+        k not in slices
+        for k in keep_keys + ("b1_cd1_u8", "b2_wait_u32", "b2_danger_u32", "actor_seat")
+    ):
+        return False, slices, orig_total
+    s_b1 = _flat_slice_start(slices, "b1_cd1_u8")
+    s_b2w = _flat_slice_start(slices, "b2_wait_u32")
+    s_b2d = _flat_slice_start(slices, "b2_danger_u32")
+    min_dead_start = min(s_b1, s_b2w, s_b2d)
+    keep_max_end = max(
+        _flat_slice_start(slices, k) + _flat_slice_span(slices, k) for k in keep_keys
+    )
+    seat_span = _flat_slice_span(slices, "actor_seat")
+    lean_seat_start = min_dead_start
+    lean_end = lean_seat_start + seat_span
+    if not (keep_max_end <= min_dead_start and seat_span >= int(B_micro) and lean_end < orig_total):
+        return False, slices, orig_total
+    lean = dict(slices)
+    lean["actor_seat"] = (lean_seat_start, lean_end)
+    lean["b1_cd1_u8"] = (lean_end, lean_end)
+    lean["b2_wait_u32"] = (lean_end, lean_end)
+    lean["b2_danger_u32"] = (lean_end, lean_end)
+    lean["total_words"] = lean_end
+    return True, lean, lean_end
+
+
 def _build_raw_k_slot_views(
     raw_u32: np.ndarray,
     slices: dict[str, Any],
@@ -1128,6 +1201,7 @@ def _build_raw_k_slot_views(
     Bc: int,
     *,
     wire_version: int = 6,
+    skip_belief_targets: bool = False,
 ) -> tuple[np.ndarray, ...]:
     """Pre-slice contiguous `(K, Bc, ...)` views into a C++ `raw_k` 1D uint32 slab (10 v6 / 12 v7)."""
     M = int(K) * int(Bc)
@@ -1139,10 +1213,18 @@ def _build_raw_k_slot_views(
     dbk_key = "desc_bk" if "desc_bk" in slices else "desc_bk_i8"
     s_dbk = _flat_slice_start(slices, dbk_key)
     s_lc = _flat_slice_start(slices, "legal_counts")
-    s_b1 = _flat_slice_start(slices, "b1_cd1_u8")
-    s_b2w = _flat_slice_start(slices, "b2_wait_u32")
-    s_b2d = _flat_slice_start(slices, "b2_danger_u32")
     s_seat = _flat_slice_start(slices, "actor_seat")
+    if skip_belief_targets:
+        b1_view = np.empty((0,), dtype=np.uint8)
+        b2w_view = np.empty((0,), dtype=np.uint32)
+        b2d_view = np.empty((0,), dtype=np.uint32)
+    else:
+        s_b1 = _flat_slice_start(slices, "b1_cd1_u8")
+        s_b2w = _flat_slice_start(slices, "b2_wait_u32")
+        s_b2d = _flat_slice_start(slices, "b2_danger_u32")
+        b1_view = raw_u32[s_b1 : s_b1 + M * 37].view(np.uint8).reshape(K, Bc, 4, 37)
+        b2w_view = raw_u32[s_b2w : s_b2w + M * 6].reshape(K, Bc, 6)
+        b2d_view = raw_u32[s_b2d : s_b2d + M * 6].reshape(K, Bc, 6)
     base = (
         raw_u32[s_tok : s_tok + (M * 39 * 128) // 2].view(np.uint16).reshape(K, Bc, 39, 128),
         raw_u32[s_priv : s_priv + (M * 39 * PRIV_EXTRA_COLS) // 2]
@@ -1152,9 +1234,9 @@ def _build_raw_k_slot_views(
         raw_u32[s_el : s_el + M].view(np.int32).reshape(K, Bc),
         raw_u32[s_dbk : s_dbk + (M * 32 * 16) // 4].view(np.int8).reshape(K, Bc, 32, 16),
         raw_u32[s_lc : s_lc + M].view(np.int32).reshape(K, Bc),
-        raw_u32[s_b1 : s_b1 + M * 37].view(np.uint8).reshape(K, Bc, 4, 37),
-        raw_u32[s_b2w : s_b2w + M * 6].reshape(K, Bc, 6),
-        raw_u32[s_b2d : s_b2d + M * 6].reshape(K, Bc, 6),
+        b1_view,
+        b2w_view,
+        b2d_view,
         raw_u32[s_seat : s_seat + M].view(np.int32).reshape(K, Bc),
     )
     has_v73, s_ext, n_ext_bf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(slices, M)
@@ -1261,6 +1343,7 @@ def _unpack_flat_raw_k_split_bf16(
     slices: dict[str, Any],
     *,
     wire_version: int = 6,
+    skip_belief_targets: bool = False,
 ) -> PackedRolloutGroup:
     """Zero-width-bitcast unpack of split 1D `bf16` token prefix + 1D `u32` metadata tail."""
     G = int(n_grp_total)
@@ -1331,16 +1414,21 @@ def _unpack_flat_raw_k_split_bf16(
     s_lc = _flat_slice_start(slices, "legal_counts") - s_tail
     legal_counts = lax.bitcast_convert_type(tail_all[:, s_lc : s_lc + M], jnp.int32)
 
-    s_b1 = _flat_slice_start(slices, "b1_cd1_u8") - s_tail
-    b1_cd1_u8 = lax.bitcast_convert_type(tail_all[:, s_b1 : s_b1 + M * 37], jnp.uint8).reshape(
-        G, M, 4, 37
-    )
+    if skip_belief_targets:
+        b1_cd1_u8 = jnp.zeros((G, 1, 1, 1), dtype=jnp.uint8)
+        b2_wait_u32 = jnp.zeros((G, 1, 1, 1), dtype=jnp.uint32)
+        b2_danger_u32 = jnp.zeros((G, 1, 1, 1), dtype=jnp.uint32)
+    else:
+        s_b1 = _flat_slice_start(slices, "b1_cd1_u8") - s_tail
+        b1_cd1_u8 = lax.bitcast_convert_type(tail_all[:, s_b1 : s_b1 + M * 37], jnp.uint8).reshape(
+            G, M, 4, 37
+        )
 
-    s_b2w = _flat_slice_start(slices, "b2_wait_u32") - s_tail
-    b2_wait_u32 = tail_all[:, s_b2w : s_b2w + M * 6].reshape(G, M, 3, 2)
+        s_b2w = _flat_slice_start(slices, "b2_wait_u32") - s_tail
+        b2_wait_u32 = tail_all[:, s_b2w : s_b2w + M * 6].reshape(G, M, 3, 2)
 
-    s_b2d = _flat_slice_start(slices, "b2_danger_u32") - s_tail
-    b2_danger_u32 = tail_all[:, s_b2d : s_b2d + M * 6].reshape(G, M, 3, 2)
+        s_b2d = _flat_slice_start(slices, "b2_danger_u32") - s_tail
+        b2_danger_u32 = tail_all[:, s_b2d : s_b2d + M * 6].reshape(G, M, 3, 2)
 
     s_seat = _flat_slice_start(slices, "actor_seat") - s_tail
     actor_seat = lax.bitcast_convert_type(tail_all[:, s_seat : s_seat + M], jnp.int32)
@@ -1358,6 +1446,187 @@ def _unpack_flat_raw_k_split_bf16(
         actor_seat=actor_seat,
         tok_ext_bf16=tok_ext_bf,
         cand_feat_bf16=cand_feat_bf,
+    )
+
+
+def _unpack_one_flat_raw_k_split_bf16(
+    bf16_g: jax.Array,  # [2 * s_tail] bf16
+    tail_g: jax.Array,  # [total_words - s_tail] u32
+    B_micro: int,
+    slices: dict[str, Any],
+    *,
+    wire_version: int = 6,
+    need_priv: bool = True,
+    need_actor: bool = True,
+) -> tuple[
+    jax.Array,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array,
+    jax.Array,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array | None,
+]:
+    """Single-group zero-bitcast unpack of `(bf16_g, tail_g)` for pipelined per-group sweeps."""
+    M = int(B_micro)
+    max_ev = _flat_slice_max_events(slices, wire_version)
+    _, s_tok, n_tok_bf, s_priv, n_priv_bf, s_tail = _flat_raw_k_split_bounds(slices, M)
+    has_v73, s_ext, n_ext_bf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(slices, M)
+    s_tok_bf = s_tok * 2
+    is_pad128 = n_tok_bf == (M * 39 * 128)
+    if is_pad128:
+        tok_bf = bf16_g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(M, 39, 128)[
+            :, :, :PUBLIC_WIRE_WIDTH
+        ]
+    else:
+        tok_bf = bf16_g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(M, 39, PUBLIC_WIRE_WIDTH)
+    priv_bf = (
+        bf16_g[s_priv * 2 : s_priv * 2 + n_priv_bf].reshape(M, 39, PRIV_EXTRA_COLS)
+        if need_priv
+        else None
+    )
+    tok_ext_bf = (
+        bf16_g[s_ext * 2 : s_ext * 2 + n_ext_bf].reshape(M, 39, TOK_EXT_COLS_V73)
+        if has_v73
+        else None
+    )
+    cand_feat_bf = (
+        bf16_g[s_cf * 2 : s_cf * 2 + n_cf_bf].reshape(M, 32, CAND_FEAT_COLS_V73)
+        if (has_v73 and need_actor)
+        else None
+    )
+    s_ev = _flat_slice_start(slices, "events_u32") - s_tail
+    events_u32 = tail_g[s_ev : s_ev + M * max_ev].reshape(M, max_ev)
+    s_el = _flat_slice_start(slices, "event_lens") - s_tail
+    event_lens = lax.bitcast_convert_type(tail_g[s_el : s_el + M], jnp.int32)
+    dbk_key = "desc_bk" if "desc_bk" in slices else "desc_bk_i8"
+    if need_actor:
+        s_dbk = _flat_slice_start(slices, dbk_key) - s_tail
+        desc_bk: jax.Array | None = lax.bitcast_convert_type(
+            tail_g[s_dbk : s_dbk + (M * 32 * 16) // 4], jnp.int8
+        ).reshape(M, 32, 16)
+        s_lc = _flat_slice_start(slices, "legal_counts") - s_tail
+        legal_counts: jax.Array | None = lax.bitcast_convert_type(
+            tail_g[s_lc : s_lc + M], jnp.int32
+        )
+    else:
+        desc_bk = None
+        legal_counts = None
+    if need_priv:
+        s_seat = _flat_slice_start(slices, "actor_seat") - s_tail
+        actor_seat: jax.Array | None = lax.bitcast_convert_type(
+            tail_g[s_seat : s_seat + M], jnp.int32
+        )
+    else:
+        actor_seat = None
+    return (
+        tok_bf,
+        priv_bf,
+        tok_ext_bf,
+        cand_feat_bf,
+        events_u32,
+        event_lens,
+        desc_bk,
+        legal_counts,
+        actor_seat,
+    )
+
+
+def _unpack_one_flat_raw_k_u32(
+    raw_g: jax.Array,  # [total_words] u32
+    B_micro: int,
+    slices: dict[str, Any],
+    *,
+    wire_version: int = 6,
+    need_priv: bool = True,
+    need_actor: bool = True,
+) -> tuple[
+    jax.Array,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array,
+    jax.Array,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array | None,
+]:
+    """Single-group unpack of a 1D uint32 `raw_k` slab for pipelined per-group sweeps."""
+    M = int(B_micro)
+    max_ev = _flat_slice_max_events(slices, wire_version)
+    tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in slices else "tok_pub_u16"
+    s_tok = _flat_slice_start(slices, tok_key)
+    v_tok = slices[tok_key]
+    tok_span = (
+        (int(v_tok[1]) - int(v_tok[0])) if isinstance(v_tok, (tuple, list)) else (M * 39 * 64)
+    )
+    n_tok_128 = (M * 39 * 128) // 2
+    n_tok_pub = (M * 39 * PUBLIC_WIRE_WIDTH) // 2
+    if tok_key == "tok_pub_pad128_u16" or tok_span >= n_tok_128:
+        tok_u16 = lax.bitcast_convert_type(raw_g[s_tok : s_tok + n_tok_128], jnp.uint16).reshape(
+            M, 39, 128
+        )
+        tok_bf = lax.bitcast_convert_type(tok_u16[:, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
+    else:
+        tok_bf = lax.bitcast_convert_type(raw_g[s_tok : s_tok + n_tok_pub], jnp.bfloat16).reshape(
+            M, 39, PUBLIC_WIRE_WIDTH
+        )
+    if need_priv:
+        s_priv = _flat_slice_start(slices, "priv_extra_u16")
+        priv_bf: jax.Array | None = lax.bitcast_convert_type(
+            raw_g[s_priv : s_priv + (M * 39 * PRIV_EXTRA_COLS) // 2], jnp.bfloat16
+        ).reshape(M, 39, PRIV_EXTRA_COLS)
+    else:
+        priv_bf = None
+    has_v73, s_ext, n_ext_bf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(slices, M)
+    tok_ext_bf = (
+        lax.bitcast_convert_type(raw_g[s_ext : s_ext + n_ext_bf // 2], jnp.bfloat16).reshape(
+            M, 39, TOK_EXT_COLS_V73
+        )
+        if has_v73
+        else None
+    )
+    cand_feat_bf = (
+        lax.bitcast_convert_type(raw_g[s_cf : s_cf + n_cf_bf // 2], jnp.bfloat16).reshape(
+            M, 32, CAND_FEAT_COLS_V73
+        )
+        if (has_v73 and need_actor)
+        else None
+    )
+    s_ev = _flat_slice_start(slices, "events_u32")
+    events_u32 = raw_g[s_ev : s_ev + M * max_ev].reshape(M, max_ev)
+    s_el = _flat_slice_start(slices, "event_lens")
+    event_lens = lax.bitcast_convert_type(raw_g[s_el : s_el + M], jnp.int32)
+    dbk_key = "desc_bk" if "desc_bk" in slices else "desc_bk_i8"
+    if need_actor:
+        s_dbk = _flat_slice_start(slices, dbk_key)
+        desc_bk: jax.Array | None = lax.bitcast_convert_type(
+            raw_g[s_dbk : s_dbk + (M * 32 * 16) // 4], jnp.int8
+        ).reshape(M, 32, 16)
+        s_lc = _flat_slice_start(slices, "legal_counts")
+        legal_counts: jax.Array | None = lax.bitcast_convert_type(raw_g[s_lc : s_lc + M], jnp.int32)
+    else:
+        desc_bk = None
+        legal_counts = None
+    if need_priv:
+        s_seat = _flat_slice_start(slices, "actor_seat")
+        actor_seat: jax.Array | None = lax.bitcast_convert_type(
+            raw_g[s_seat : s_seat + M], jnp.int32
+        )
+    else:
+        actor_seat = None
+    return (
+        tok_bf,
+        priv_bf,
+        tok_ext_bf,
+        cand_feat_bf,
+        events_u32,
+        event_lens,
+        desc_bk,
+        legal_counts,
+        actor_seat,
     )
 
 
@@ -1451,6 +1720,7 @@ def _unpack_flat_raw_k_batch(
     slices: dict[str, Any],
     *,
     wire_version: int = 6,
+    skip_belief_targets: bool = False,
 ) -> PackedRolloutGroup:
     """Zero-gather vectorized unpack of `[n_grp_total, total_words]` C++ raw-K flat uint32 slabs."""
     G = int(n_grp_total)
@@ -1506,16 +1776,21 @@ def _unpack_flat_raw_k_batch(
     s_lc = _flat_slice_start(slices, "legal_counts")
     legal_counts = lax.bitcast_convert_type(flat_all[:, s_lc : s_lc + M], jnp.int32)
 
-    s_b1 = _flat_slice_start(slices, "b1_cd1_u8")
-    b1_cd1_u8 = lax.bitcast_convert_type(flat_all[:, s_b1 : s_b1 + M * 37], jnp.uint8).reshape(
-        G, M, 4, 37
-    )
+    if skip_belief_targets:
+        b1_cd1_u8 = jnp.zeros((G, 1, 1, 1), dtype=jnp.uint8)
+        b2_wait_u32 = jnp.zeros((G, 1, 1, 1), dtype=jnp.uint32)
+        b2_danger_u32 = jnp.zeros((G, 1, 1, 1), dtype=jnp.uint32)
+    else:
+        s_b1 = _flat_slice_start(slices, "b1_cd1_u8")
+        b1_cd1_u8 = lax.bitcast_convert_type(flat_all[:, s_b1 : s_b1 + M * 37], jnp.uint8).reshape(
+            G, M, 4, 37
+        )
 
-    s_b2w = _flat_slice_start(slices, "b2_wait_u32")
-    b2_wait_u32 = flat_all[:, s_b2w : s_b2w + M * 6].reshape(G, M, 3, 2)
+        s_b2w = _flat_slice_start(slices, "b2_wait_u32")
+        b2_wait_u32 = flat_all[:, s_b2w : s_b2w + M * 6].reshape(G, M, 3, 2)
 
-    s_b2d = _flat_slice_start(slices, "b2_danger_u32")
-    b2_danger_u32 = flat_all[:, s_b2d : s_b2d + M * 6].reshape(G, M, 3, 2)
+        s_b2d = _flat_slice_start(slices, "b2_danger_u32")
+        b2_danger_u32 = flat_all[:, s_b2d : s_b2d + M * 6].reshape(G, M, 3, 2)
 
     s_seat = _flat_slice_start(slices, "actor_seat")
     actor_seat = lax.bitcast_convert_type(flat_all[:, s_seat : s_seat + M], jnp.int32)
@@ -2585,7 +2860,26 @@ def _put_packet(
     return CohortPacket(*_put_tuple(np_pkt, device))
 
 
-def _put_raw_step(v: dict[str, Any], device: jax.Device | jax.sharding.Sharding) -> RolloutRawStep:
+def _put_raw_step(
+    v: dict[str, Any],
+    device: jax.Device | jax.sharding.Sharding,
+    *,
+    dummy_belief_dev: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+) -> RolloutRawStep:
+    if dummy_belief_dev is not None:
+        raw_base: tuple[np.ndarray, ...] = (
+            _get_tok_pad128_u16(v),
+            v["priv_extra_u16"],
+            v["events_u32"],
+            np.asarray(v["event_lens"], dtype=np.int32),
+            _get_desc_bk_np(v),
+            np.asarray(v["legal_counts"], dtype=np.int32),
+            np.asarray(v["actor_seat"], dtype=np.int32),
+        )
+        if ("tok_ext_u16" in v) and ("cand_feat_u16" in v):
+            raw_base = raw_base + (v["tok_ext_u16"], v["cand_feat_u16"])
+        d_vals = _put_tuple(raw_base, device)
+        return RolloutRawStep(*d_vals[:6], *dummy_belief_dev, d_vals[6], *d_vals[7:])
     return RolloutRawStep(*_put_tuple(_views_to_raw_step_np(v), device))
 
 
@@ -2595,6 +2889,7 @@ def _put_part_league_step(
     device: jax.Device | jax.sharding.Sharding,
     *,
     unused_tail_dev: tuple[jax.Array, ...] | None = None,
+    dummy_belief_dev: tuple[jax.Array, jax.Array, jax.Array] | None = None,
 ) -> PartitionedLeagueStep:
     has_v73_part = (
         ("maj_tok_ext_u16" in part)
@@ -2630,6 +2925,32 @@ def _put_part_league_step(
             d_head = _put_tuple(raw_head, device)
             return PartitionedLeagueStep(*d_head[:12], *unused_tail_dev, *d_head[12:])
         return PartitionedLeagueStep(*_put_tuple(raw_head, device), *unused_tail_dev)
+    if dummy_belief_dev is not None:
+        raw_p: tuple[np.ndarray, ...] = (
+            part["maj_tok_pad128_u16"],
+            part["maj_events_u32"],
+            part["maj_event_lens"],
+            part["maj_desc_bk"],
+            part["maj_legal_counts"],
+            part["min_tok_pad128_u16"],
+            part["min_events_u32"],
+            part["min_event_lens"],
+            part["min_desc_bk"],
+            part["min_legal_counts"],
+            part["inv_slot"],
+            part["use_minor_u8"],
+            v["priv_extra_u16"],
+            np.asarray(v["actor_seat"], dtype=np.int32),
+        )
+        if has_v73_part:
+            raw_p = raw_p + (
+                part["maj_tok_ext_u16"],
+                part["maj_cand_feat_u16"],
+                part["min_tok_ext_u16"],
+                part["min_cand_feat_u16"],
+            )
+        d_p = _put_tuple(raw_p, device)
+        return PartitionedLeagueStep(*d_p[:13], *dummy_belief_dev, d_p[13], *d_p[14:])
     return PartitionedLeagueStep(*_put_tuple(_part_to_league_step_np(part, v), device))
 
 
@@ -2745,6 +3066,25 @@ def _supports_stop_at_kyoku(pool: Any) -> bool:
         else:
             try:
                 val = "stop_at_kyoku" in inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                val = False
+    _POOL_CAP_CACHE[key] = val
+    return val
+
+
+def _supports_encode_belief(pool: Any) -> bool:
+    key = (type(pool), "encode_belief")
+    cached = _POOL_CAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    fn = getattr(pool, "step_and_encode", None)
+    val = False
+    if fn is not None:
+        if "encode_belief" in (getattr(fn, "__doc__", "") or ""):
+            val = True
+        else:
+            try:
+                val = "encode_belief" in inspect.signature(fn).parameters
             except (TypeError, ValueError):
                 val = False
     _POOL_CAP_CACHE[key] = val
@@ -3314,18 +3654,36 @@ class Hydra3TpuTrainer:
             ]
             for sl in range(n_replay_slots)
         ]
-        self._can_compact_ema: bool = n_grp_total >= 4
-        self._ema_compact_groups: int = (
-            max(1, (n_grp_total * 3) // 4) if self._can_compact_ema else n_grp_total
+        self._league_probs4, self._league_eff_opp_frac = self._compute_league_table_mix()
+        self._ema_compact_groups: int = _compute_ema_compact_groups(
+            n_grp_total, self._league_eff_opp_frac
+        )
+        self._can_compact_ema: bool = (n_grp_total >= 4) and (
+            0 < self._ema_compact_groups < n_grp_total
         )
         self._ema_compact_cap: int = self._ema_compact_groups * B_micro_init
-        ema_sp_g = max(1, (n_grp_total * 15) // 16) if self._can_compact_ema else n_grp_total
+        ema_sp_g = max(1, (n_grp_total * 15) // 16) if n_grp_total >= 4 else n_grp_total
         self._ema_compact_groups_sp: int = (
-            ema_sp_g
-            if (self._can_compact_ema and self._ema_compact_groups < ema_sp_g < n_grp_total)
-            else 0
+            ema_sp_g if (n_grp_total >= 4 and 0 < ema_sp_g < n_grp_total) else 0
         )
         self._ema_compact_cap_sp: int = self._ema_compact_groups_sp * B_micro_init
+        self._skip_belief_targets: bool = (float(rl_cfg.b1_weight) <= 0.0) and (
+            float(rl_cfg.b2_weight) <= 0.0
+        )
+        self._dummy_belief_dev: tuple[jax.Array, jax.Array, jax.Array] = (
+            jax.device_put(np.zeros((1, 1, 1), dtype=np.uint8), self._sharding),
+            jax.device_put(np.zeros((1, 1, 1), dtype=np.uint32), self._sharding),
+            jax.device_put(np.zeros((1, 1, 1), dtype=np.uint32), self._sharding),
+        )
+        self._ones_bmicro_bool_d: jax.Array = jax.device_put(
+            np.ones((B_micro_init,), dtype=np.bool_), self._sharding
+        )
+        self._enable_pipelined_sweep: bool = True
+        self._pipe_sweep_jit_cache: dict[tuple[Any, ...], Any] = {}
+        self._sweep_pipe_post_cache: dict[tuple[bool, bool], Any] = {}
+        self._last_gen_used_pipelined_sweep: bool = False
+        self._last_gen_pipelined_groups: int = 0
+        self._last_gen_skipped_belief_targets: bool = False
         if rl_cfg.actor_accum_gens > 1 and (rl_cfg.ppo_epochs != 1 or rl_cfg.num_minibatches != 1):
             raise ValueError(
                 "actor_accum_gens > 1 requires ppo_epochs == 1 and num_minibatches == 1 (100% on-policy)"
@@ -3349,7 +3707,6 @@ class Hydra3TpuTrainer:
         )
         # Persistent per-hanchan [Bc, 4] heterogeneous league seat assignment (NEVER scrambled mid-hanchan!)
         # _seat_opp_slot[c] in {-1: hero, >=0: live league slot, <=-2: evicted straggler sentinel}
-        self._league_probs4, self._league_eff_opp_frac = self._compute_league_table_mix()
         self._seat_hero_mask: list[np.ndarray] | None = None
         self._seat_opp_slot: list[np.ndarray] | None = None
         self._cohort_palette: list[tuple[int, int, int]] = [
@@ -5268,16 +5625,26 @@ class Hydra3TpuTrainer:
         """Cached zero placeholders on device for the 5 unused training fields of PartitionedLeagueStep."""
         if self._part_unused_tail_dev is None:
             Bc = self.rl_cfg.batch_per_cohort
-            self._part_unused_tail_dev = jax.device_put(
-                (
-                    np.zeros((Bc, 39, PRIV_EXTRA_COLS), dtype=np.uint16),
-                    np.zeros((Bc, 4, 37), dtype=np.uint8),
-                    np.zeros((Bc, 3, 2), dtype=np.uint32),
-                    np.zeros((Bc, 3, 2), dtype=np.uint32),
-                    np.zeros((Bc,), dtype=np.int32),
-                ),
-                self._sharding,
-            )
+            if self._skip_belief_targets:
+                priv_d, seat_d = jax.device_put(
+                    (
+                        np.zeros((Bc, 39, PRIV_EXTRA_COLS), dtype=np.uint16),
+                        np.zeros((Bc,), dtype=np.int32),
+                    ),
+                    self._sharding,
+                )
+                self._part_unused_tail_dev = (priv_d, *self._dummy_belief_dev, seat_d)
+            else:
+                self._part_unused_tail_dev = jax.device_put(
+                    (
+                        np.zeros((Bc, 39, PRIV_EXTRA_COLS), dtype=np.uint16),
+                        np.zeros((Bc, 4, 37), dtype=np.uint8),
+                        np.zeros((Bc, 3, 2), dtype=np.uint32),
+                        np.zeros((Bc, 3, 2), dtype=np.uint32),
+                        np.zeros((Bc,), dtype=np.int32),
+                    ),
+                    self._sharding,
+                )
         return self._part_unused_tail_dev
 
     def _get_host_stage_bufs(self) -> list[list[tuple[np.ndarray, ...]]]:
@@ -5455,6 +5822,7 @@ class Hydra3TpuTrainer:
         self._tok_row4_fmt = tok_row4_fmt
         self._pack_out_s = pack_out_s
         crit_slab_out_s = crit_slab_out_shardings(self._sharding, has_v73_ext=is_v73)
+        skip_belief_targets = self._skip_belief_targets
 
         # Rollout Stack & Pack (pinned {3,2,1,0:T(8,128)(2,1)} token layout matching stem_pack_3g_vmem)
         @jax.jit(out_shardings=pack_out_s)
@@ -5480,6 +5848,21 @@ class Hydra3TpuTrainer:
                 if grp_ns.cand_feat_u16 is not None
                 else None
             )
+            b1_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint8)
+                if skip_belief_targets
+                else grp_ns.b1_cd1_u8
+            )
+            b2w_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint32)
+                if skip_belief_targets
+                else grp_ns.b2_wait_u32
+            )
+            b2d_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint32)
+                if skip_belief_targets
+                else grp_ns.b2_danger_u32
+            )
             pkts_all = PackedRolloutGroup(
                 tok_pub_bf16=tok_bf,
                 priv_extra_bf16=priv_bf,
@@ -5487,9 +5870,9 @@ class Hydra3TpuTrainer:
                 event_lens=grp_ns.event_lens,
                 desc_bk=grp_ns.desc_bk,
                 legal_counts=grp_ns.legal_counts,
-                b1_cd1_u8=grp_ns.b1_cd1_u8,
-                b2_wait_u32=grp_ns.b2_wait_u32,
-                b2_danger_u32=grp_ns.b2_danger_u32,
+                b1_cd1_u8=b1_out,
+                b2_wait_u32=b2w_out,
+                b2_danger_u32=b2d_out,
                 actor_seat=grp_ns.actor_seat,
                 tok_ext_bf16=tok_ext_bf,
                 cand_feat_bf16=cand_feat_bf,
@@ -5523,6 +5906,21 @@ class Hydra3TpuTrainer:
                 if grp_ns.cand_feat_u16 is not None
                 else None
             )
+            b1_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint8)
+                if skip_belief_targets
+                else grp_ns.b1_cd1_u8
+            )
+            b2w_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint32)
+                if skip_belief_targets
+                else grp_ns.b2_wait_u32
+            )
+            b2d_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint32)
+                if skip_belief_targets
+                else grp_ns.b2_danger_u32
+            )
             pkts_all = PackedRolloutGroup(
                 tok_pub_bf16=tok_bf,
                 priv_extra_bf16=priv_bf,
@@ -5530,9 +5928,9 @@ class Hydra3TpuTrainer:
                 event_lens=grp_ns.event_lens,
                 desc_bk=grp_ns.desc_bk,
                 legal_counts=grp_ns.legal_counts,
-                b1_cd1_u8=grp_ns.b1_cd1_u8,
-                b2_wait_u32=grp_ns.b2_wait_u32,
-                b2_danger_u32=grp_ns.b2_danger_u32,
+                b1_cd1_u8=b1_out,
+                b2_wait_u32=b2w_out,
+                b2_danger_u32=b2d_out,
                 actor_seat=grp_ns.actor_seat,
                 tok_ext_bf16=tok_ext_bf,
                 cand_feat_bf16=cand_feat_bf,
@@ -5570,6 +5968,21 @@ class Hydra3TpuTrainer:
                 if pkt_ns.cand_feat_u16 is not None
                 else None
             )
+            b1_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint8)
+                if skip_belief_targets
+                else pkt_ns.b1_cd1_u8.reshape(n_grp_total, B_micro, 4, 37)
+            )
+            b2w_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint32)
+                if skip_belief_targets
+                else pkt_ns.b2_wait_u32.reshape(n_grp_total, B_micro, 3, 2)
+            )
+            b2d_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint32)
+                if skip_belief_targets
+                else pkt_ns.b2_danger_u32.reshape(n_grp_total, B_micro, 3, 2)
+            )
             pkts_all = PackedRolloutGroup(
                 tok_pub_bf16=tok_bf.reshape(n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH),
                 priv_extra_bf16=priv_bf.reshape(n_grp_total, B_micro, 39, PRIV_EXTRA_COLS),
@@ -5577,9 +5990,9 @@ class Hydra3TpuTrainer:
                 event_lens=pkt_ns.event_lens.reshape(n_grp_total, B_micro),
                 desc_bk=pkt_ns.desc_bk.reshape(n_grp_total, B_micro, 32, 16),
                 legal_counts=pkt_ns.legal_counts.reshape(n_grp_total, B_micro),
-                b1_cd1_u8=pkt_ns.b1_cd1_u8.reshape(n_grp_total, B_micro, 4, 37),
-                b2_wait_u32=pkt_ns.b2_wait_u32.reshape(n_grp_total, B_micro, 3, 2),
-                b2_danger_u32=pkt_ns.b2_danger_u32.reshape(n_grp_total, B_micro, 3, 2),
+                b1_cd1_u8=b1_out,
+                b2_wait_u32=b2w_out,
+                b2_danger_u32=b2d_out,
                 actor_seat=pkt_ns.actor_seat.reshape(n_grp_total, B_micro),
                 tok_ext_bf16=tok_ext_bf,
                 cand_feat_bf16=cand_feat_bf,
@@ -5688,6 +6101,21 @@ class Hydra3TpuTrainer:
                 return base_u
 
             unp = jax.vmap(_unpart_one)(pkt_ns)
+            b1_part_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint8)
+                if skip_belief_targets
+                else unp[6].reshape(n_grp_total, B_micro, 4, 37)
+            )
+            b2w_part_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint32)
+                if skip_belief_targets
+                else unp[7].reshape(n_grp_total, B_micro, 3, 2)
+            )
+            b2d_part_out = (
+                jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint32)
+                if skip_belief_targets
+                else unp[8].reshape(n_grp_total, B_micro, 3, 2)
+            )
             pkts_all = PackedRolloutGroup(
                 tok_pub_bf16=unp[0].reshape(n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH),
                 priv_extra_bf16=unp[1].reshape(n_grp_total, B_micro, 39, PRIV_EXTRA_COLS),
@@ -5695,9 +6123,9 @@ class Hydra3TpuTrainer:
                 event_lens=unp[3].reshape(n_grp_total, B_micro),
                 desc_bk=unp[4].reshape(n_grp_total, B_micro, 32, 16),
                 legal_counts=unp[5].reshape(n_grp_total, B_micro),
-                b1_cd1_u8=unp[6].reshape(n_grp_total, B_micro, 4, 37),
-                b2_wait_u32=unp[7].reshape(n_grp_total, B_micro, 3, 2),
-                b2_danger_u32=unp[8].reshape(n_grp_total, B_micro, 3, 2),
+                b1_cd1_u8=b1_part_out,
+                b2_wait_u32=b2w_part_out,
+                b2_danger_u32=b2d_part_out,
                 actor_seat=unp[9].reshape(n_grp_total, B_micro),
                 tok_ext_bf16=(
                     unp[10].reshape(n_grp_total, B_micro, 39, TOK_EXT_COLS_V73)
@@ -5722,6 +6150,7 @@ class Hydra3TpuTrainer:
         skip_q_pub_kw: dict[str, Any] = (
             {"skip_q_pub_head": True} if _fn_accepts_kwarg(forward_model, "skip_q_pub_head") else {}
         )
+        self._skip_q_pub_kw = skip_q_pub_kw
 
         @jax.jit
         def rollout_step_w8_fn(
@@ -6056,6 +6485,7 @@ class Hydra3TpuTrainer:
             and (not self._has_opd)
             and (not (self._has_fork_feature and rl_cfg.fork_asi_ppi))
         )
+        self._pure_v_sweep: bool = pure_v_sweep
         sweep_out_s = tuple(sweep_out_list)
 
         def _make_sweep_and_gae_fn(
@@ -6063,6 +6493,7 @@ class Hydra3TpuTrainer:
             run_actor_ema: bool,
             ema_compact_groups: int = 0,
             skip_crit_slab: bool = False,
+            pipelined_inputs: bool = False,
         ):
             use_ema_bucket = run_actor_ema and (ema_compact_groups > 0)
             eff_sweep_out_s = (
@@ -7062,6 +7493,72 @@ class Hydra3TpuTrainer:
                     base_out = base_out + (draw_cv37_tb, draw_train_bundle)
                 return base_out
 
+            if pipelined_inputs:
+
+                @jax.jit(out_shardings=eff_sweep_out_s)
+                def _sweep_post_gae_pipelined_impl(
+                    privq_ema: ParamsDict,
+                    pkts_all: PackedRolloutGroup,  # [n_grp_total, B_micro, ...]
+                    ch_local_all: jax.Array,  # [n_grp_total, B_micro] i32
+                    hero_all: jax.Array,  # [n_grp_total, B_micro] bool
+                    outcomes_tb: StepOutcome,  # [n_steps, Bc, ...]
+                    boot_pkts: tuple[BootRawPacket, ...],
+                    pipe_v_state_groups: tuple[jax.Array, ...],  # n_grp_total * [B_micro] f32
+                    pipe_ema_groups: tuple[jax.Array, ...] | None = None,
+                    pipe_pv_rk4_groups: tuple[jax.Array, ...] | None = None,
+                    pipe_pv_hlg_groups: tuple[jax.Array, ...] | None = None,
+                ):
+                    v_state_g = jnp.stack(pipe_v_state_groups, axis=0)
+                    if run_actor_ema:
+                        assert pipe_ema_groups is not None
+                        ema_all = jnp.stack(pipe_ema_groups, axis=0)
+                    else:
+                        ema_all = jnp.zeros((n_grp_total, B_micro, 32), dtype=jnp.float32)
+                    priv_v_rk4_probs_g = (
+                        jnp.stack(pipe_pv_rk4_groups, axis=0)
+                        if (use_actor_vh_priv and pipe_pv_rk4_groups is not None)
+                        else None
+                    )
+                    priv_v_hlg_probs_g = (
+                        jnp.stack(pipe_pv_hlg_groups, axis=0)
+                        if (use_actor_vh_priv and pipe_pv_hlg_groups is not None)
+                        else None
+                    )
+                    cl_safe = jnp.clip(ch_local_all.astype(jnp.int32), 0, 31)
+                    chosen_desc_all = jnp.take_along_axis(
+                        pkts_all.desc_bk, cl_safe[:, :, None, None], axis=2
+                    )[:, :, 0, :]
+                    chosen_cf_all = (
+                        jnp.take_along_axis(
+                            pkts_all.cand_feat_bf16, cl_safe[:, :, None, None], axis=2
+                        )[:, :, 0, :]
+                        if pkts_all.cand_feat_bf16 is not None
+                        else None
+                    )
+                    q_all = jnp.zeros((n_grp_total, B_micro, 32), dtype=jnp.float32)
+                    v_exp_g = jnp.zeros((n_grp_total, B_micro), dtype=jnp.float32)
+                    q_ch_g = jnp.zeros((n_grp_total, B_micro), dtype=jnp.float32)
+                    return _sweep_post_gae(
+                        privq_ema,
+                        pkts_all,
+                        hero_all,
+                        outcomes_tb,
+                        boot_pkts,
+                        ema_all,
+                        q_all,
+                        v_exp_g,
+                        q_ch_g,
+                        chosen_desc_all,
+                        None,
+                        v_state_g,
+                        None,
+                        chosen_cf_all=chosen_cf_all,
+                        priv_v_rk4_probs_g=priv_v_rk4_probs_g,
+                        priv_v_hlg_probs_g=priv_v_hlg_probs_g,
+                    )
+
+                return _sweep_post_gae_pipelined_impl
+
             if use_ema_bucket:
                 n_tot_rows = n_grp_total * B_micro
                 k_cap_rows = ema_compact_groups * B_micro
@@ -7449,11 +7946,15 @@ class Hydra3TpuTrainer:
             else None
         )
         sweep_and_gae_ema_compact_sp_fn = (
-            _make_sweep_and_gae_fn(
-                run_actor_ema=True, ema_compact_groups=self._ema_compact_groups_sp
+            sweep_and_gae_ema_compact_fn
+            if (self._can_compact_ema and self._ema_compact_groups_sp == self._ema_compact_groups)
+            else (
+                _make_sweep_and_gae_fn(
+                    run_actor_ema=True, ema_compact_groups=self._ema_compact_groups_sp
+                )
+                if self._ema_compact_groups_sp > 0
+                else None
             )
-            if self._ema_compact_groups_sp > 0
-            else None
         )
 
         # 4. Actor Minibatch Step (Hoisted Backbone Stack/Unstack + desc_bk!)
@@ -9901,9 +10402,16 @@ class Hydra3TpuTrainer:
                 _make_ks_compact_fn(self._ema_compact_groups) if self._can_compact_ema else None
             )
             self._ks_teacher_compact_sp_fn = (
-                _make_ks_compact_fn(self._ema_compact_groups_sp)
-                if self._ema_compact_groups_sp > 0
-                else None
+                self._ks_teacher_compact_fn
+                if (
+                    self._can_compact_ema
+                    and self._ema_compact_groups_sp == self._ema_compact_groups
+                )
+                else (
+                    _make_ks_compact_fn(self._ema_compact_groups_sp)
+                    if self._ema_compact_groups_sp > 0
+                    else None
+                )
             )
         self._diag_weight_canaries = diag_weight_canaries_fn
         self._critic_mb_step = critic_mb_step_fn
@@ -10277,7 +10785,13 @@ class Hydra3TpuTrainer:
         n_steps = self.rl_cfg.num_cohorts * self.rl_cfg.horizon
         n_grp_total = n_steps // K
         wire_v = self._wire_version
-        key = ("raw1_selfplay", wire_v, _flat_slices_cache_key(raw1_slices))
+        skip_belief_targets = self._skip_belief_targets
+        key = (
+            "raw1_selfplay",
+            wire_v,
+            _flat_slices_cache_key(raw1_slices),
+            bool(skip_belief_targets),
+        )
         fn = self._flat_pack_jit_cache.get(key)
         if fn is not None:
             return fn
@@ -10297,9 +10811,17 @@ class Hydra3TpuTrainer:
         dbk_key = "desc_bk" if "desc_bk" in slices_frozen else "desc_bk_i8"
         s_dbk = _flat_slice_start(slices_frozen, dbk_key) - s_tail
         s_lc = _flat_slice_start(slices_frozen, "legal_counts") - s_tail
-        s_b1 = _flat_slice_start(slices_frozen, "b1_cd1_u8") - s_tail
-        s_b2w = _flat_slice_start(slices_frozen, "b2_wait_u32") - s_tail
-        s_b2d = _flat_slice_start(slices_frozen, "b2_danger_u32") - s_tail
+        s_b1 = (
+            0 if skip_belief_targets else (_flat_slice_start(slices_frozen, "b1_cd1_u8") - s_tail)
+        )
+        s_b2w = (
+            0 if skip_belief_targets else (_flat_slice_start(slices_frozen, "b2_wait_u32") - s_tail)
+        )
+        s_b2d = (
+            0
+            if skip_belief_targets
+            else (_flat_slice_start(slices_frozen, "b2_danger_u32") - s_tail)
+        )
         s_seat = _flat_slice_start(slices_frozen, "actor_seat") - s_tail
 
         @jax.jit(out_shardings=pack_out_s)
@@ -10365,11 +10887,20 @@ class Hydra3TpuTrainer:
             legal_counts = lax.bitcast_convert_type(
                 tail_all[:, s_lc : s_lc + Bc], jnp.int32
             ).reshape(n_grp_total, B_micro)
-            b1_cd1_u8 = lax.bitcast_convert_type(
-                tail_all[:, s_b1 : s_b1 + Bc * 37], jnp.uint8
-            ).reshape(n_grp_total, B_micro, 4, 37)
-            b2_wait_u32 = tail_all[:, s_b2w : s_b2w + Bc * 6].reshape(n_grp_total, B_micro, 3, 2)
-            b2_danger_u32 = tail_all[:, s_b2d : s_b2d + Bc * 6].reshape(n_grp_total, B_micro, 3, 2)
+            if skip_belief_targets:
+                b1_cd1_u8 = jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint8)
+                b2_wait_u32 = jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint32)
+                b2_danger_u32 = jnp.zeros((n_grp_total, 1, 1, 1), dtype=jnp.uint32)
+            else:
+                b1_cd1_u8 = lax.bitcast_convert_type(
+                    tail_all[:, s_b1 : s_b1 + Bc * 37], jnp.uint8
+                ).reshape(n_grp_total, B_micro, 4, 37)
+                b2_wait_u32 = tail_all[:, s_b2w : s_b2w + Bc * 6].reshape(
+                    n_grp_total, B_micro, 3, 2
+                )
+                b2_danger_u32 = tail_all[:, s_b2d : s_b2d + Bc * 6].reshape(
+                    n_grp_total, B_micro, 3, 2
+                )
             actor_seat = lax.bitcast_convert_type(
                 tail_all[:, s_seat : s_seat + Bc], jnp.int32
             ).reshape(n_grp_total, B_micro)
@@ -10697,6 +11228,7 @@ class Hydra3TpuTrainer:
         *,
         use_both_lp: bool = True,
         split_bf16: bool | None = None,
+        skip_belief_targets: bool | None = None,
     ) -> Any:
         """Zero-width-bitcast flat raw-K unpacker + optional partitioned behavior-logp unpartitioner."""
         Bc = self.rl_cfg.batch_per_cohort
@@ -10706,8 +11238,17 @@ class Hydra3TpuTrainer:
         n_grp_total = n_steps // K
         can_split = _flat_raw_k_split_bounds(raw_slices, B_micro)[0]
         use_split = can_split if split_bf16 is None else (bool(split_bf16) and can_split)
+        skip_bt = (
+            self._skip_belief_targets if skip_belief_targets is None else bool(skip_belief_targets)
+        )
         wire_v = self._wire_version
-        key = (wire_v, _flat_slices_cache_key(raw_slices), bool(use_both_lp), bool(use_split))
+        key = (
+            wire_v,
+            _flat_slices_cache_key(raw_slices),
+            bool(use_both_lp),
+            bool(use_split),
+            bool(skip_bt),
+        )
         fn = self._flat_pack_jit_cache.get(key)
         if fn is not None:
             return fn
@@ -10736,6 +11277,7 @@ class Hydra3TpuTrainer:
                         B_micro,
                         slices_frozen,
                         wire_version=wire_v,
+                        skip_belief_targets=skip_bt,
                     )
                     both_lp_all = jnp.stack(flat_both_lp, axis=0)
                     old_ns = jax.vmap(lambda lp, cs: lp[cs])(both_lp_all, comb_slot_all_d).reshape(
@@ -10761,6 +11303,7 @@ class Hydra3TpuTrainer:
                     B_micro,
                     slices_frozen,
                     wire_version=wire_v,
+                    skip_belief_targets=skip_bt,
                 )
                 ch_ns = (
                     jnp.stack(flat_ch_local, axis=0).reshape(n_grp_total, B_micro).astype(jnp.int32)
@@ -10784,7 +11327,12 @@ class Hydra3TpuTrainer:
             ) -> tuple[PackedRolloutGroup, jax.Array, jax.Array, jax.Array]:
                 flat_all = jnp.stack(flat_raw_groups, axis=0)
                 pkts_all = _unpack_flat_raw_k_batch(
-                    flat_all, n_grp_total, B_micro, slices_frozen, wire_version=wire_v
+                    flat_all,
+                    n_grp_total,
+                    B_micro,
+                    slices_frozen,
+                    wire_version=wire_v,
+                    skip_belief_targets=skip_bt,
                 )
                 both_lp_all = jnp.stack(flat_both_lp, axis=0)
                 old_ns = jax.vmap(lambda lp, cs: lp[cs])(both_lp_all, comb_slot_all_d).reshape(
@@ -10804,7 +11352,12 @@ class Hydra3TpuTrainer:
         ) -> tuple[PackedRolloutGroup, jax.Array, jax.Array, jax.Array]:
             flat_all = jnp.stack(flat_raw_groups, axis=0)
             pkts_all = _unpack_flat_raw_k_batch(
-                flat_all, n_grp_total, B_micro, slices_frozen, wire_version=wire_v
+                flat_all,
+                n_grp_total,
+                B_micro,
+                slices_frozen,
+                wire_version=wire_v,
+                skip_belief_targets=skip_bt,
             )
             ch_ns = jnp.stack(flat_ch_local, axis=0).reshape(n_grp_total, B_micro).astype(jnp.int32)
             old_ns = jnp.stack(flat_old, axis=0).reshape(n_grp_total, B_micro, 32)
@@ -10813,6 +11366,472 @@ class Hydra3TpuTrainer:
 
         self._flat_pack_jit_cache[key] = stack_and_pack_raw_groups_flat_std_u32_fn
         return stack_and_pack_raw_groups_flat_std_u32_fn
+
+    def _get_pipe_privq_group_fn(self, mode: str, slices: dict[str, Any] | None = None) -> Any:
+        """Single-group pure-V `privq_ema` forward JIT overlapped asynchronously behind rollout."""
+        wire_v = self._wire_version
+        s_key = (
+            "pipe_privq",
+            mode,
+            wire_v,
+            _flat_slices_cache_key(slices) if slices is not None else None,
+        )
+        fn = self._pipe_sweep_jit_cache.get(s_key)
+        if fn is not None:
+            return fn
+
+        privq_cfg = self.privq_cfg
+        rkops = self.rollout_kernel_ops
+        u4 = self.u4
+        use_mu = self._use_multi_utility
+        mu_u4_tbl = self._mu_u4_table_d
+        use_actor_vh_priv = self._use_actor_vh_priv
+        Bc = self.rl_cfg.batch_per_cohort
+        K = self.pack_steps
+        B_micro = K * Bc
+        slices_frozen = dict(slices) if slices is not None else {}
+
+        def _eval_privq_one(
+            privq_ema: ParamsDict,
+            tok_bf: jax.Array,
+            priv_bf: jax.Array,
+            tok_ext_bf: jax.Array | None,
+            events_u32: jax.Array,
+            event_lens: jax.Array,
+            actor_seat: jax.Array,
+            prof_seat_m: jax.Array | None,
+        ) -> Any:
+            u4_rel4_m: jax.Array = u4
+            if use_mu and (prof_seat_m is not None) and (mu_u4_tbl is not None):
+                u4_seat_m = mu_u4_tbl[prof_seat_m]
+                seat_m = actor_seat.astype(jnp.int32) & 3
+                b_ar_m = jnp.arange(B_micro, dtype=jnp.int32)
+                rel4_abs_m = (seat_m[:, None] + jnp.arange(4, dtype=jnp.int32)[None, :]) & 3
+                u4_rel4_m = u4_seat_m[b_ar_m[:, None], rel4_abs_m]
+            q_out = forward_model(
+                privq_ema,
+                privq_cfg,
+                tok_bf,
+                tokens_priv_extra_bf16=priv_bf,
+                tokens_ext_bf16=tok_ext_bf,
+                events_u32=events_u32,
+                event_lens=event_lens,
+                desc_bk=None,
+                cand_feat_bf16=None,
+                legal_counts=None,
+                return_dense_bk=False,
+                u4=None,
+                skip_value_head=False,
+                skip_belief_heads=True,
+                kernel_ops=rkops,
+            )
+            assert q_out.rank4_logits is not None
+            rk4_probs_m = jax.nn.softmax(q_out.rank4_logits.astype(jnp.float32), axis=-1)
+            v_state_m = _project_v4_constant_sum(
+                rk4_probs_m,
+                u4_rel4_m,
+                u4_rel4_m if u4_rel4_m.ndim >= 2 else None,
+            )[:, 0]
+            if use_actor_vh_priv:
+                assert q_out.hlgauss_logits is not None
+                pv_rk4 = rk4_probs_m.astype(jnp.bfloat16)
+                pv_hlg = jax.nn.softmax(q_out.hlgauss_logits.astype(jnp.float32), axis=-1).astype(
+                    jnp.bfloat16
+                )
+                return v_state_m, pv_rk4, pv_hlg
+            return v_state_m
+
+        if mode == "flat_split_bf16":
+
+            @jax.jit
+            def _pipe_privq_split_fn(
+                privq_ema: ParamsDict,
+                bf16_g: jax.Array,
+                tail_g: jax.Array,
+                prof_seat_m: jax.Array | None = None,
+            ) -> Any:
+                tok_bf, priv_bf, tok_ext_bf, _, ev, el, _, _, seat = (
+                    _unpack_one_flat_raw_k_split_bf16(
+                        bf16_g,
+                        tail_g,
+                        B_micro,
+                        slices_frozen,
+                        wire_version=wire_v,
+                        need_priv=True,
+                        need_actor=False,
+                    )
+                )
+                assert priv_bf is not None and seat is not None
+                return _eval_privq_one(
+                    privq_ema, tok_bf, priv_bf, tok_ext_bf, ev, el, seat, prof_seat_m
+                )
+
+            fn = _pipe_privq_split_fn
+        elif mode == "flat_u32":
+
+            @jax.jit
+            def _pipe_privq_u32_fn(
+                privq_ema: ParamsDict,
+                raw_g: jax.Array,
+                prof_seat_m: jax.Array | None = None,
+            ) -> Any:
+                tok_bf, priv_bf, tok_ext_bf, _, ev, el, _, _, seat = _unpack_one_flat_raw_k_u32(
+                    raw_g,
+                    B_micro,
+                    slices_frozen,
+                    wire_version=wire_v,
+                    need_priv=True,
+                    need_actor=False,
+                )
+                assert priv_bf is not None and seat is not None
+                return _eval_privq_one(
+                    privq_ema, tok_bf, priv_bf, tok_ext_bf, ev, el, seat, prof_seat_m
+                )
+
+            fn = _pipe_privq_u32_fn
+        elif mode == "raw_step_group":
+
+            @jax.jit
+            def _pipe_privq_grp_fn(
+                privq_ema: ParamsDict,
+                grp: RolloutRawStep,
+                prof_seat_m: jax.Array | None = None,
+            ) -> Any:
+                tok_bf = lax.bitcast_convert_type(
+                    grp.tok_pub_pad128_u16[:, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16
+                )
+                priv_bf = lax.bitcast_convert_type(grp.priv_extra_u16, jnp.bfloat16)
+                tok_ext_bf = (
+                    lax.bitcast_convert_type(grp.tok_ext_u16, jnp.bfloat16)
+                    if grp.tok_ext_u16 is not None
+                    else None
+                )
+                return _eval_privq_one(
+                    privq_ema,
+                    tok_bf,
+                    priv_bf,
+                    tok_ext_bf,
+                    grp.events_u32,
+                    grp.event_lens,
+                    grp.actor_seat,
+                    prof_seat_m,
+                )
+
+            fn = _pipe_privq_grp_fn
+        elif mode == "raw1_selfplay":
+            max_ev = _flat_slice_max_events(slices_frozen, wire_v)
+            _, s_tok, n_tok_bf, s_priv, n_priv_bf, s_tail = _flat_raw_k_split_bounds(
+                slices_frozen, Bc
+            )
+            has_v73, s_ext, n_ext_bf, _, _ = _flat_raw_k_v73_bf16_bounds(slices_frozen, Bc)
+            s_tok_bf = s_tok * 2
+            s_priv_bf = s_priv * 2
+            s_ext_bf = s_ext * 2
+            is_pad128 = n_tok_bf == (Bc * 39 * 128)
+            s_ev = _flat_slice_start(slices_frozen, "events_u32") - s_tail
+            s_el = _flat_slice_start(slices_frozen, "event_lens") - s_tail
+            s_seat = _flat_slice_start(slices_frozen, "actor_seat") - s_tail
+
+            @jax.jit
+            def _pipe_privq_raw1_fn(
+                privq_ema: ParamsDict,
+                bf16_k: tuple[jax.Array, ...],
+                tail_k: tuple[jax.Array, ...],
+                prof_seat_m: jax.Array | None = None,
+            ) -> Any:
+                if is_pad128:
+                    tok_bf = jnp.stack(
+                        [
+                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, 128)[
+                                :, :, :PUBLIC_WIRE_WIDTH
+                            ]
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
+                else:
+                    tok_bf = jnp.stack(
+                        [
+                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, PUBLIC_WIRE_WIDTH)
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
+                priv_bf = jnp.stack(
+                    [
+                        g[s_priv_bf : s_priv_bf + n_priv_bf].reshape(Bc, 39, PRIV_EXTRA_COLS)
+                        for g in bf16_k
+                    ],
+                    axis=0,
+                ).reshape(B_micro, 39, PRIV_EXTRA_COLS)
+                tok_ext_bf = (
+                    jnp.stack(
+                        [
+                            g[s_ext_bf : s_ext_bf + n_ext_bf].reshape(Bc, 39, TOK_EXT_COLS_V73)
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 39, TOK_EXT_COLS_V73)
+                    if has_v73
+                    else None
+                )
+                tail_stack = jnp.stack(tail_k, axis=0)
+                ev = tail_stack[:, s_ev : s_ev + Bc * max_ev].reshape(B_micro, max_ev)
+                el = lax.bitcast_convert_type(tail_stack[:, s_el : s_el + Bc], jnp.int32).reshape(
+                    B_micro
+                )
+                seat = lax.bitcast_convert_type(
+                    tail_stack[:, s_seat : s_seat + Bc], jnp.int32
+                ).reshape(B_micro)
+                return _eval_privq_one(
+                    privq_ema, tok_bf, priv_bf, tok_ext_bf, ev, el, seat, prof_seat_m
+                )
+
+            fn = _pipe_privq_raw1_fn
+        else:
+            raise ValueError(f"Unsupported pipelined privq sweep mode: {mode!r}")
+
+        self._pipe_sweep_jit_cache[s_key] = fn
+        return fn
+
+    def _get_pipe_actor_ema_group_fn(self, mode: str, slices: dict[str, Any] | None = None) -> Any:
+        """Single-group `actor_kl_ref` forward JIT overlapped asynchronously behind rollout."""
+        wire_v = self._wire_version
+        s_key = (
+            "pipe_actor_ema",
+            mode,
+            wire_v,
+            _flat_slices_cache_key(slices) if slices is not None else None,
+        )
+        fn = self._pipe_sweep_jit_cache.get(s_key)
+        if fn is not None:
+            return fn
+
+        actor_cfg = self.actor_cfg
+        rkops = self.rollout_kernel_ops
+        skip_q_pub_kw = self._skip_q_pub_kw
+        Bc = self.rl_cfg.batch_per_cohort
+        K = self.pack_steps
+        B_micro = K * Bc
+        slices_frozen = dict(slices) if slices is not None else {}
+
+        def _eval_actor_ema_one(
+            actor_ema: ParamsDict,
+            tok_bf: jax.Array,
+            tok_ext_bf: jax.Array | None,
+            cand_feat_bf: jax.Array | None,
+            events_u32: jax.Array,
+            event_lens: jax.Array,
+            desc_bk: jax.Array,
+            legal_counts: jax.Array,
+            hero_m: jax.Array,
+        ) -> jax.Array:
+            a_out = forward_model(
+                actor_ema,
+                actor_cfg,
+                tok_bf,
+                tokens_ext_bf16=tok_ext_bf,
+                events_u32=events_u32,
+                event_lens=event_lens,
+                desc_bk=desc_bk,
+                cand_feat_bf16=cand_feat_bf,
+                legal_counts=legal_counts,
+                return_dense_bk=True,
+                skip_value_head=True,
+                skip_belief_heads=True,
+                kernel_ops=rkops,
+                **skip_q_pub_kw,
+            )
+            assert a_out.action_logits is not None
+            slot_k = jnp.arange(32, dtype=jnp.int32)[None, :]
+            lc_i32 = legal_counts.astype(jnp.int32)
+            valid_bk = slot_k < lc_i32[:, None]
+            active_b = (lc_i32 >= 2) & hero_m.astype(jnp.bool_)
+            ema_masked = jnp.where(valid_bk, a_out.action_logits, -1.0e30)
+            lp = jnp.where(valid_bk, jax.nn.log_softmax(ema_masked, axis=-1), -1.0e30)
+            return jnp.where(active_b[:, None], lp, 0.0)
+
+        if mode == "flat_split_bf16":
+
+            @jax.jit
+            def _pipe_actor_split_fn(
+                actor_ema: ParamsDict,
+                bf16_g: jax.Array,
+                tail_g: jax.Array,
+                hero_m: jax.Array,
+            ) -> jax.Array:
+                tok_bf, _, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, _ = (
+                    _unpack_one_flat_raw_k_split_bf16(
+                        bf16_g,
+                        tail_g,
+                        B_micro,
+                        slices_frozen,
+                        wire_version=wire_v,
+                        need_priv=False,
+                        need_actor=True,
+                    )
+                )
+                assert desc_bk is not None and lc is not None
+                return _eval_actor_ema_one(
+                    actor_ema, tok_bf, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, hero_m
+                )
+
+            fn = _pipe_actor_split_fn
+        elif mode == "flat_u32":
+
+            @jax.jit
+            def _pipe_actor_u32_fn(
+                actor_ema: ParamsDict,
+                raw_g: jax.Array,
+                hero_m: jax.Array,
+            ) -> jax.Array:
+                tok_bf, _, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, _ = (
+                    _unpack_one_flat_raw_k_u32(
+                        raw_g,
+                        B_micro,
+                        slices_frozen,
+                        wire_version=wire_v,
+                        need_priv=False,
+                        need_actor=True,
+                    )
+                )
+                assert desc_bk is not None and lc is not None
+                return _eval_actor_ema_one(
+                    actor_ema, tok_bf, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, hero_m
+                )
+
+            fn = _pipe_actor_u32_fn
+        elif mode == "raw_step_group":
+
+            @jax.jit
+            def _pipe_actor_grp_fn(
+                actor_ema: ParamsDict,
+                grp: RolloutRawStep,
+                hero_m: jax.Array,
+            ) -> jax.Array:
+                tok_bf = lax.bitcast_convert_type(
+                    grp.tok_pub_pad128_u16[:, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16
+                )
+                tok_ext_bf = (
+                    lax.bitcast_convert_type(grp.tok_ext_u16, jnp.bfloat16)
+                    if grp.tok_ext_u16 is not None
+                    else None
+                )
+                cand_feat_bf = (
+                    lax.bitcast_convert_type(grp.cand_feat_u16, jnp.bfloat16)
+                    if grp.cand_feat_u16 is not None
+                    else None
+                )
+                return _eval_actor_ema_one(
+                    actor_ema,
+                    tok_bf,
+                    tok_ext_bf,
+                    cand_feat_bf,
+                    grp.events_u32,
+                    grp.event_lens,
+                    grp.desc_bk,
+                    grp.legal_counts,
+                    hero_m,
+                )
+
+            fn = _pipe_actor_grp_fn
+        elif mode == "raw1_selfplay":
+            max_ev = _flat_slice_max_events(slices_frozen, wire_v)
+            _, s_tok, n_tok_bf, _, _, s_tail = _flat_raw_k_split_bounds(slices_frozen, Bc)
+            has_v73, s_ext, n_ext_bf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(slices_frozen, Bc)
+            s_tok_bf = s_tok * 2
+            s_ext_bf = s_ext * 2
+            s_cf_bf = s_cf * 2
+            is_pad128 = n_tok_bf == (Bc * 39 * 128)
+            s_ev = _flat_slice_start(slices_frozen, "events_u32") - s_tail
+            s_el = _flat_slice_start(slices_frozen, "event_lens") - s_tail
+            dbk_key = "desc_bk" if "desc_bk" in slices_frozen else "desc_bk_i8"
+            s_dbk = _flat_slice_start(slices_frozen, dbk_key) - s_tail
+            s_lc = _flat_slice_start(slices_frozen, "legal_counts") - s_tail
+
+            @jax.jit
+            def _pipe_actor_raw1_fn(
+                actor_ema: ParamsDict,
+                bf16_k: tuple[jax.Array, ...],
+                tail_k: tuple[jax.Array, ...],
+                hero_m: jax.Array,
+            ) -> jax.Array:
+                if is_pad128:
+                    tok_bf = jnp.stack(
+                        [
+                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, 128)[
+                                :, :, :PUBLIC_WIRE_WIDTH
+                            ]
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
+                else:
+                    tok_bf = jnp.stack(
+                        [
+                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, PUBLIC_WIRE_WIDTH)
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
+                tok_ext_bf = (
+                    jnp.stack(
+                        [
+                            g[s_ext_bf : s_ext_bf + n_ext_bf].reshape(Bc, 39, TOK_EXT_COLS_V73)
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 39, TOK_EXT_COLS_V73)
+                    if has_v73
+                    else None
+                )
+                cand_feat_bf = (
+                    jnp.stack(
+                        [
+                            g[s_cf_bf : s_cf_bf + n_cf_bf].reshape(Bc, 32, CAND_FEAT_COLS_V73)
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 32, CAND_FEAT_COLS_V73)
+                    if has_v73
+                    else None
+                )
+                tail_stack = jnp.stack(tail_k, axis=0)
+                ev = tail_stack[:, s_ev : s_ev + Bc * max_ev].reshape(B_micro, max_ev)
+                el = lax.bitcast_convert_type(tail_stack[:, s_el : s_el + Bc], jnp.int32).reshape(
+                    B_micro
+                )
+                desc_bk = lax.bitcast_convert_type(
+                    tail_stack[:, s_dbk : s_dbk + (Bc * 32 * 16) // 4], jnp.int8
+                ).reshape(B_micro, 32, 16)
+                lc = lax.bitcast_convert_type(tail_stack[:, s_lc : s_lc + Bc], jnp.int32).reshape(
+                    B_micro
+                )
+                return _eval_actor_ema_one(
+                    actor_ema, tok_bf, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, hero_m
+                )
+
+            fn = _pipe_actor_raw1_fn
+        else:
+            raise ValueError(f"Unsupported pipelined actor_ema sweep mode: {mode!r}")
+
+        self._pipe_sweep_jit_cache[s_key] = fn
+        return fn
+
+    def _get_sweep_post_gae_pipelined_fn(
+        self, run_actor_ema: bool, skip_crit_slab: bool = False
+    ) -> Any:
+        key = (bool(run_actor_ema), bool(skip_crit_slab))
+        fn = self._sweep_pipe_post_cache.get(key)
+        if fn is None:
+            fn = self._make_sweep_and_gae_fn(
+                run_actor_ema=key[0],
+                ema_compact_groups=0,
+                skip_crit_slab=key[1],
+                pipelined_inputs=True,
+            )
+            self._sweep_pipe_post_cache[key] = fn
+        return fn
 
     def warmup_compile(
         self,
@@ -10828,6 +11847,7 @@ class Hydra3TpuTrainer:
         flat_part_slices_fn: Any = None,
         flat_part4_slices_fn: Any = None,
         flat_raw_k_slices_fn: Any = None,
+        has_raw_k_slot_views: bool = True,
         force_on_cpu: bool = False,
     ) -> dict[str, float]:
         """Serial `.lower(*ShapeDtypeStruct)` -> concurrent `ThreadPoolExecutor(max_workers=8)` `.compile()`.
@@ -10942,6 +11962,14 @@ class Hydra3TpuTrainer:
             )
         )
 
+        skip_bt_wu = self._skip_belief_targets
+        b1_step_sh = (1, 1, 1) if skip_bt_wu else (Bc, 4, 37)
+        b2_step_sh = (1, 1, 1) if skip_bt_wu else (Bc, 3, 2)
+        b1_grp_sh = (1, 1, 1) if skip_bt_wu else (B_micro, 4, 37)
+        b2_grp_sh = (1, 1, 1) if skip_bt_wu else (B_micro, 3, 2)
+        b1_all_sh = (n_grp_total, 1, 1, 1) if skip_bt_wu else (n_grp_total, B_micro, 4, 37)
+        b2_all_sh = (n_grp_total, 1, 1, 1) if skip_bt_wu else (n_grp_total, B_micro, 3, 2)
+
         part_pkt_sds = PartitionedLeagueStep(
             maj_tok_pad128_u16=_sds((self._b_hero, 39, 128), jnp.uint16),
             maj_events_u32=_sds((self._b_hero, max_ev), jnp.uint32),
@@ -10956,9 +11984,9 @@ class Hydra3TpuTrainer:
             inv_slot=_sds((Bc,), jnp.int32),
             use_minor_u8=_sds((Bc,), jnp.uint8),
             priv_extra_u16=_sds((Bc, 39, PRIV_EXTRA_COLS), jnp.uint16),
-            b1_cd1_u8=_sds((Bc, 4, 37), jnp.uint8),
-            b2_wait_u32=_sds((Bc, 3, 2), jnp.uint32),
-            b2_danger_u32=_sds((Bc, 3, 2), jnp.uint32),
+            b1_cd1_u8=_sds(b1_step_sh, jnp.uint8),
+            b2_wait_u32=_sds(b2_step_sh, jnp.uint32),
+            b2_danger_u32=_sds(b2_step_sh, jnp.uint32),
             actor_seat=_sds((Bc,), jnp.int32),
             maj_tok_ext_u16=_sds((self._b_hero, 39, TOK_EXT_COLS_V73), jnp.uint16)
             if is_v73
@@ -10980,9 +12008,9 @@ class Hydra3TpuTrainer:
             event_lens=_sds((Bc,), jnp.int32),
             desc_bk=_sds((Bc, 32, 16), jnp.int8),
             legal_counts=_sds((Bc,), jnp.int32),
-            b1_cd1_u8=_sds((Bc, 4, 37), jnp.uint8),
-            b2_wait_u32=_sds((Bc, 3, 2), jnp.uint32),
-            b2_danger_u32=_sds((Bc, 3, 2), jnp.uint32),
+            b1_cd1_u8=_sds(b1_step_sh, jnp.uint8),
+            b2_wait_u32=_sds(b2_step_sh, jnp.uint32),
+            b2_danger_u32=_sds(b2_step_sh, jnp.uint32),
             actor_seat=_sds((Bc,), jnp.int32),
             tok_ext_u16=_sds((Bc, 39, TOK_EXT_COLS_V73), jnp.uint16) if is_v73 else None,
             cand_feat_u16=_sds((Bc, 32, CAND_FEAT_COLS_V73), jnp.uint16) if is_v73 else None,
@@ -10998,9 +12026,9 @@ class Hydra3TpuTrainer:
             event_lens=_sds((n_grp_total, B_micro), jnp.int32),
             desc_bk=_sds((n_grp_total, B_micro, 32, 16), jnp.int8),
             legal_counts=_sds((n_grp_total, B_micro), jnp.int32),
-            b1_cd1_u8=_sds((n_grp_total, B_micro, 4, 37), jnp.uint8),
-            b2_wait_u32=_sds((n_grp_total, B_micro, 3, 2), jnp.uint32),
-            b2_danger_u32=_sds((n_grp_total, B_micro, 3, 2), jnp.uint32),
+            b1_cd1_u8=_sds(b1_all_sh, jnp.uint8),
+            b2_wait_u32=_sds(b2_all_sh, jnp.uint32),
+            b2_danger_u32=_sds(b2_all_sh, jnp.uint32),
             actor_seat=_sds((n_grp_total, B_micro), jnp.int32),
             tok_ext_bf16=(
                 _sds((n_grp_total, B_micro, 39, TOK_EXT_COLS_V73), jnp.bfloat16, fmt=tok_row4_fmt)
@@ -11130,9 +12158,9 @@ class Hydra3TpuTrainer:
             event_lens=_sds((B_micro,), jnp.int32),
             desc_bk=_sds((B_micro, 32, 16), jnp.int8),
             legal_counts=_sds((B_micro,), jnp.int32),
-            b1_cd1_u8=_sds((B_micro, 4, 37), jnp.uint8),
-            b2_wait_u32=_sds((B_micro, 3, 2), jnp.uint32),
-            b2_danger_u32=_sds((B_micro, 3, 2), jnp.uint32),
+            b1_cd1_u8=_sds(b1_grp_sh, jnp.uint8),
+            b2_wait_u32=_sds(b2_grp_sh, jnp.uint32),
+            b2_danger_u32=_sds(b2_grp_sh, jnp.uint32),
             actor_seat=_sds((B_micro,), jnp.int32),
             tok_ext_u16=_sds((B_micro, 39, TOK_EXT_COLS_V73), jnp.uint16) if is_v73 else None,
             cand_feat_u16=_sds((B_micro, 32, CAND_FEAT_COLS_V73), jnp.uint16) if is_v73 else None,
@@ -11292,19 +12320,35 @@ class Hydra3TpuTrainer:
                 )
             )
 
+        wu_pipe_mode = ""
+        wu_pipe_slices: dict[str, Any] | None = None
+        wu_pipe_in_sds: tuple[Any, ...] = ()
         if use_staged_groups:
             if flat_raw_k_on:
                 assert frk_fn is not None
                 raw_k_slices = _call_slices_fn(frk_fn, K, Bc, wire_version=wire_v)
+                if skip_bt_wu and has_raw_k_slot_views:
+                    _, eff_rk_slices, _ = _make_lean_raw_k_slices(raw_k_slices, B_micro)
+                else:
+                    eff_rk_slices = raw_k_slices
                 can_split_rk, _, _, _, _, s_tail_rk = _flat_raw_k_split_bounds(
-                    raw_k_slices, B_micro
+                    eff_rk_slices, B_micro
                 )
                 pack_flat_fn = self._get_stack_and_pack_raw_groups_flat_fn(
-                    raw_k_slices, use_both_lp=flat_rollout_on, split_bf16=can_split_rk
+                    eff_rk_slices,
+                    use_both_lp=flat_rollout_on,
+                    split_bf16=can_split_rk,
+                    skip_belief_targets=skip_bt_wu,
                 )
                 if can_split_rk:
                     n_bf16_rk = s_tail_rk * 2
-                    n_tail_rk = _flat_total_words(raw_k_slices) - s_tail_rk
+                    n_tail_rk = _flat_total_words(eff_rk_slices) - s_tail_rk
+                    wu_pipe_mode = "flat_split_bf16"
+                    wu_pipe_slices = eff_rk_slices
+                    wu_pipe_in_sds = (
+                        _sds((n_bf16_rk,), jnp.bfloat16),
+                        _sds((n_tail_rk,), jnp.uint32),
+                    )
                     flat_bf16_sds = tuple(
                         _sds((n_bf16_rk,), jnp.bfloat16) for _ in range(n_grp_total)
                     )
@@ -11339,9 +12383,12 @@ class Hydra3TpuTrainer:
                             )
                         )
                 else:
+                    n_raw_rk = _flat_total_words(eff_rk_slices)
+                    wu_pipe_mode = "flat_u32"
+                    wu_pipe_slices = eff_rk_slices
+                    wu_pipe_in_sds = (_sds((n_raw_rk,), jnp.uint32),)
                     flat_raw_grps_sds = tuple(
-                        _sds((_flat_total_words(raw_k_slices),), jnp.uint32)
-                        for _ in range(n_grp_total)
+                        _sds((n_raw_rk,), jnp.uint32) for _ in range(n_grp_total)
                     )
                     if flat_rollout_on:
                         lowered_jobs.append(
@@ -11366,6 +12413,8 @@ class Hydra3TpuTrainer:
                             )
                         )
             elif flat_rollout_on:
+                wu_pipe_mode = "raw_step_group"
+                wu_pipe_in_sds = (raw_grp_sds,)
                 lowered_jobs.append(
                     (
                         "stack_and_pack_raw_groups",
@@ -11379,6 +12428,8 @@ class Hydra3TpuTrainer:
                     )
                 )
             else:
+                wu_pipe_mode = "raw_step_group"
+                wu_pipe_in_sds = (raw_grp_sds,)
                 lowered_jobs.append(
                     (
                         "stack_and_pack_raw_groups",
@@ -11391,6 +12442,13 @@ class Hydra3TpuTrainer:
             assert raw1_slices_wu is not None
             n_bf16_r1_wu = s_tail_r1_wu * 2
             n_tail_r1_wu = _flat_total_words(raw1_slices_wu) - s_tail_r1_wu
+            if T % K == 0:
+                wu_pipe_mode = "raw1_selfplay"
+                wu_pipe_slices = raw1_slices_wu
+                wu_pipe_in_sds = (
+                    tuple(_sds((n_bf16_r1_wu,), jnp.bfloat16) for _ in range(K)),
+                    tuple(_sds((n_tail_r1_wu,), jnp.uint32) for _ in range(K)),
+                )
             pack_sp_r1_fn = self._get_stack_and_pack_raw1_selfplay_fn(raw1_slices_wu)
             lowered_jobs.append(
                 (
@@ -11503,6 +12561,79 @@ class Hydra3TpuTrainer:
                     ),
                 )
             )
+        if (
+            self._enable_pipelined_sweep
+            and self._pure_v_sweep
+            and (not self._use_q_beh)
+            and (T % K == 0)
+            and bool(wu_pipe_mode)
+        ):
+            pipe_prof_sds = _sds((B_micro, 4), jnp.int32) if self._use_multi_utility else None
+            pipe_hero_sds = _sds((B_micro,), jnp.bool_)
+            pipe_v_sds = tuple(_sds((B_micro,), jnp.float32) for _ in range(n_grp_total))
+            pipe_ema_sds = tuple(_sds((B_micro, 32), jnp.float32) for _ in range(n_grp_total))
+            pipe_pv_rk4_sds = (
+                tuple(_sds((B_micro, 4, 4), jnp.bfloat16) for _ in range(n_grp_total))
+                if self._use_actor_vh_priv
+                else None
+            )
+            pipe_pv_hlg_sds = (
+                tuple(_sds((B_micro, 21), jnp.bfloat16) for _ in range(n_grp_total))
+                if self._use_actor_vh_priv
+                else None
+            )
+            wu_pipe_q_fn = self._get_pipe_privq_group_fn(wu_pipe_mode, slices=wu_pipe_slices)
+            lowered_jobs.append(
+                (
+                    "pipe_privq_group",
+                    wu_pipe_q_fn.lower(q_ro_sds, *wu_pipe_in_sds, pipe_prof_sds),
+                )
+            )
+            if needs_ema_ever:
+                wu_pipe_a_fn = self._get_pipe_actor_ema_group_fn(
+                    wu_pipe_mode, slices=wu_pipe_slices
+                )
+                lowered_jobs.append(
+                    (
+                        "pipe_actor_ema_group",
+                        wu_pipe_a_fn.lower(a_ro_sds, *wu_pipe_in_sds, pipe_hero_sds),
+                    )
+                )
+                lowered_jobs.append(
+                    (
+                        "sweep_post_gae_pipe_ema",
+                        self._get_sweep_post_gae_pipelined_fn(True, False).lower(
+                            q_ro_sds,
+                            pkts_all_sds,
+                            ch_all_sds,
+                            hero_all_sds,
+                            outcomes_sds,
+                            boot_pkts_sds,
+                            pipe_v_sds,
+                            pipe_ema_sds,
+                            pipe_pv_rk4_sds,
+                            pipe_pv_hlg_sds,
+                        ),
+                    )
+                )
+            if (rl_cfg.critic_warmup_gens > 0) or (not needs_ema_ever):
+                lowered_jobs.append(
+                    (
+                        "sweep_post_gae_pipe_no_ema",
+                        self._get_sweep_post_gae_pipelined_fn(False, False).lower(
+                            q_ro_sds,
+                            pkts_all_sds,
+                            ch_all_sds,
+                            hero_all_sds,
+                            outcomes_sds,
+                            boot_pkts_sds,
+                            pipe_v_sds,
+                            None,
+                            pipe_pv_rk4_sds,
+                            pipe_pv_hlg_sds,
+                        ),
+                    )
+                )
         if rl_cfg.critic_replay_gens > 0:
             lowered_jobs.append(
                 (
@@ -15145,6 +16276,9 @@ class Hydra3TpuTrainer:
             and hasattr(pool, "stage_raw_tick")
             and hasattr(pool, "get_raw_k_flat_u32")
         )
+        has_init_raw_k = hasattr(pool, "init_raw_k_staging")
+        skip_belief_targets = self._skip_belief_targets
+        dummy_belief_dev = self._dummy_belief_dev if skip_belief_targets else None
         if self.auto_warmup_compile and (not self._warmed_up) and self.device.platform == "tpu":
             self.warmup_compile(
                 state,
@@ -15158,6 +16292,7 @@ class Hydra3TpuTrainer:
                 flat_part_slices_fn=fps_fn,
                 flat_part4_slices_fn=fp4_fn,
                 flat_raw_k_slices_fn=frk_fn,
+                has_raw_k_slot_views=has_init_raw_k,
             )
 
         raw_k_slices = (
@@ -15165,9 +16300,21 @@ class Hydra3TpuTrainer:
             if (use_flat_raw_k and frk_fn is not None)
             else None
         )
+        if raw_k_slices is not None and skip_belief_targets and has_init_raw_k:
+            can_lean_raw_k, eff_raw_k_slices, lean_end_raw_k = _make_lean_raw_k_slices(
+                raw_k_slices, B_micro
+            )
+        elif raw_k_slices is not None:
+            can_lean_raw_k = False
+            eff_raw_k_slices = raw_k_slices
+            lean_end_raw_k = _flat_total_words(raw_k_slices)
+        else:
+            can_lean_raw_k = False
+            eff_raw_k_slices = None
+            lean_end_raw_k = 0
         can_split_raw_k, _, _, _, _, s_tail_raw_k = (
-            _flat_raw_k_split_bounds(raw_k_slices, B_micro)
-            if raw_k_slices is not None
+            _flat_raw_k_split_bounds(eff_raw_k_slices, B_micro)
+            if eff_raw_k_slices is not None
             else (False, 0, 0, 0, 0, 0)
         )
         bf16_np_dtype = np.dtype(jnp.bfloat16)
@@ -15217,15 +16364,16 @@ class Hydra3TpuTrainer:
         )
         pack_flat_fn = (
             self._get_stack_and_pack_raw_groups_flat_fn(
-                raw_k_slices,
+                eff_raw_k_slices,
                 use_both_lp=use_flat_rollout_league,
                 split_bf16=can_split_raw_k,
+                skip_belief_targets=skip_belief_targets,
             )
-            if (use_flat_raw_k and raw_k_slices is not None)
+            if (use_flat_raw_k and eff_raw_k_slices is not None)
             else None
         )
         raw_k_slot_views: list[tuple[np.ndarray, tuple[np.ndarray, ...]]] | None = None
-        if use_flat_raw_k and raw_k_slices is not None and hasattr(pool, "init_raw_k_staging"):
+        if use_flat_raw_k and eff_raw_k_slices is not None and has_init_raw_k:
             pool.init_raw_k_staging(K, 2 * C)
             raw_k_slot_views = []
             for slot_i in range(2 * C):
@@ -15233,7 +16381,14 @@ class Hydra3TpuTrainer:
                 raw_k_slot_views.append(
                     (
                         rk_u32,
-                        _build_raw_k_slot_views(rk_u32, raw_k_slices, K, Bc, wire_version=wire_v),
+                        _build_raw_k_slot_views(
+                            rk_u32,
+                            eff_raw_k_slices,
+                            K,
+                            Bc,
+                            wire_version=wire_v,
+                            skip_belief_targets=skip_belief_targets,
+                        ),
                     )
                 )
         raw1_host_views_c: list[tuple[np.ndarray, np.ndarray]] | None = (
@@ -15272,6 +16427,11 @@ class Hydra3TpuTrainer:
             _supports_skip_compact_cached(pool)
             and ("cand_action_id_bk" in sample_v0)
             and ("desc_bk" in sample_v0)
+        )
+        step_belief_kw: dict[str, Any] = (
+            {"encode_belief": False}
+            if (skip_belief_targets and _supports_encode_belief(pool))
+            else {}
         )
         has_cpp_tv_select = hasattr(pool, "select_tv_capture")
 
@@ -15517,23 +16677,30 @@ class Hydra3TpuTrainer:
             np.copyto(dst[3][k_slot], np.asarray(v_c["event_lens"], dtype=np.int32))
             np.copyto(dst[4][k_slot], _get_desc_bk_np(v_c))
             np.copyto(dst[5][k_slot], np.asarray(v_c["legal_counts"], dtype=np.int32))
-            np.copyto(dst[6][k_slot], v_c["b1_cd1_u8"])
-            np.copyto(dst[7][k_slot], v_c["b2_wait_u64"].view(np.uint32).reshape(Bc, 6))
-            np.copyto(dst[8][k_slot], v_c["b2_danger_u64"].view(np.uint32).reshape(Bc, 6))
+            if not skip_belief_targets:
+                np.copyto(dst[6][k_slot], v_c["b1_cd1_u8"])
+                np.copyto(dst[7][k_slot], v_c["b2_wait_u64"].view(np.uint32).reshape(Bc, 6))
+                np.copyto(dst[8][k_slot], v_c["b2_danger_u64"].view(np.uint32).reshape(Bc, 6))
             np.copyto(dst[9][k_slot], np.asarray(v_c["actor_seat"], dtype=np.int32))
             if len(dst) >= 12 and ("tok_ext_u16" in v_c) and ("cand_feat_u16" in v_c):
                 np.copyto(dst[10][k_slot], v_c["tok_ext_u16"])
                 np.copyto(dst[11][k_slot], v_c["cand_feat_u16"])
             if k_slot == K - 1:
                 if can_split_raw_k:
+                    tail_slice = (
+                        raw_u32[s_tail_raw_k:lean_end_raw_k]
+                        if can_lean_raw_k
+                        else raw_u32[s_tail_raw_k:]
+                    )
                     bf16_d, tail_d = _put_tuple(
-                        (raw_u32[:s_tail_raw_k].view(bf16_np_dtype), raw_u32[s_tail_raw_k:]),
+                        (raw_u32[:s_tail_raw_k].view(bf16_np_dtype), tail_slice),
                         self._sharding,
                     )
                     raw_groups_bf16_c[cohort_idx].append(bf16_d)
                     raw_groups_tail_c[cohort_idx].append(tail_d)
                 else:
-                    raw_groups_flat_c[cohort_idx].append(_put_one(raw_u32, self._sharding))
+                    raw_slice = raw_u32[:lean_end_raw_k] if can_lean_raw_k else raw_u32
+                    raw_groups_flat_c[cohort_idx].append(_put_one(raw_slice, self._sharding))
 
         def _stage_h2d_flat_only(cohort_idx: int, raw_u32: np.ndarray) -> None:
             if can_split_raw_k:
@@ -15557,18 +16724,29 @@ class Hydra3TpuTrainer:
             buf[3][k_slot] = np.asarray(v_c["event_lens"], dtype=np.int32)
             np.copyto(buf[4][k_slot], _get_desc_bk_np(v_c))
             buf[5][k_slot] = np.asarray(v_c["legal_counts"], dtype=np.int32)
-            np.copyto(buf[6][k_slot], v_c["b1_cd1_u8"])
-            np.copyto(buf[7][k_slot], v_c["b2_wait_u64"].view(np.uint32).reshape(Bc, 3, 2))
-            np.copyto(buf[8][k_slot], v_c["b2_danger_u64"].view(np.uint32).reshape(Bc, 3, 2))
+            if not skip_belief_targets:
+                np.copyto(buf[6][k_slot], v_c["b1_cd1_u8"])
+                np.copyto(buf[7][k_slot], v_c["b2_wait_u64"].view(np.uint32).reshape(Bc, 3, 2))
+                np.copyto(buf[8][k_slot], v_c["b2_danger_u64"].view(np.uint32).reshape(Bc, 3, 2))
             buf[9][k_slot] = np.asarray(v_c["actor_seat"], dtype=np.int32)
             if len(buf) >= 12 and ("tok_ext_u16" in v_c) and ("cand_feat_u16" in v_c):
                 np.copyto(buf[10][k_slot], v_c["tok_ext_u16"])
                 np.copyto(buf[11][k_slot], v_c["cand_feat_u16"])
             if k_slot == K - 1:
-                grp_views = tuple(arr.reshape((B_micro,) + arr.shape[2:]) for arr in buf)
-                raw_groups_c[cohort_idx].append(
-                    RolloutRawStep(*_put_tuple(grp_views, self._sharding))
-                )
+                if dummy_belief_dev is not None:
+                    live_idx = (0, 1, 2, 3, 4, 5, 9) + tuple(range(10, len(buf)))
+                    grp_views = tuple(
+                        buf[idx_b].reshape((B_micro,) + buf[idx_b].shape[2:]) for idx_b in live_idx
+                    )
+                    d_live = _put_tuple(grp_views, self._sharding)
+                    raw_groups_c[cohort_idx].append(
+                        RolloutRawStep(*d_live[:6], *dummy_belief_dev, d_live[6], *d_live[7:])
+                    )
+                else:
+                    grp_views = tuple(arr.reshape((B_micro,) + arr.shape[2:]) for arr in buf)
+                    raw_groups_c[cohort_idx].append(
+                        RolloutRawStep(*_put_tuple(grp_views, self._sharding))
+                    )
 
         def _wait_stage_slot_ready(cohort_idx: int) -> None:
             """Guarantee prior kImmutableZeroCopy H2D from this double-buffer slot finished before overwrite."""
@@ -16236,7 +17414,7 @@ class Hydra3TpuTrainer:
             if mode_c == "full_league_ovf":
                 v_c_h, is_frz_h = host_payload
                 a_ro_c, opp_ro_c = extra_c
-                pkt_c = _put_raw_step(v_c_h, self._sharding)
+                pkt_c = _put_raw_step(v_c_h, self._sharding, dummy_belief_dev=dummy_belief_dev)
                 frz_d = _put_one(is_frz_h, self._sharding)
                 if save_pkt:
                     pkts_c[cohort_idx].append(pkt_c)
@@ -16255,7 +17433,7 @@ class Hydra3TpuTrainer:
             if mode_c == "multi_slot_ovf":
                 v_c_h, slot_masks_h = host_payload
                 a_ro_c = extra_c
-                pkt_c = _put_raw_step(v_c_h, self._sharding)
+                pkt_c = _put_raw_step(v_c_h, self._sharding, dummy_belief_dev=dummy_belief_dev)
                 if save_pkt:
                     pkts_c[cohort_idx].append(pkt_c)
                     pkt_kinds_c[cohort_idx].append(mode_c)
@@ -16283,7 +17461,7 @@ class Hydra3TpuTrainer:
             if mode_c == "multi_slot_league":
                 v_c_h, is_frz_h, slot_masks_h = host_payload
                 a_ro_c = extra_c
-                pkt_c = _put_raw_step(v_c_h, self._sharding)
+                pkt_c = _put_raw_step(v_c_h, self._sharding, dummy_belief_dev=dummy_belief_dev)
                 frz_all_d = _put_one(is_frz_h, self._sharding)
                 if save_pkt:
                     pkts_c[cohort_idx].append(pkt_c)
@@ -16312,7 +17490,11 @@ class Hydra3TpuTrainer:
                 part_h, v_c_h = host_payload
                 a_ro_c, opp_ro_c = extra_c
                 pkt_c = _put_part_league_step(
-                    part_h, v_c_h, self._sharding, unused_tail_dev=part_unused_tail
+                    part_h,
+                    v_c_h,
+                    self._sharding,
+                    unused_tail_dev=part_unused_tail,
+                    dummy_belief_dev=dummy_belief_dev,
                 )
                 if save_pkt:
                     pkts_c[cohort_idx].append(pkt_c)
@@ -16329,7 +17511,7 @@ class Hydra3TpuTrainer:
             if mode_c == "full_league":
                 v_c_h, is_frz_h = host_payload
                 a_ro_c, opp_ro_c = extra_c
-                pkt_c = _put_raw_step(v_c_h, self._sharding)
+                pkt_c = _put_raw_step(v_c_h, self._sharding, dummy_belief_dev=dummy_belief_dev)
                 frz_d = _put_tuple((is_frz_h,), self._sharding)[0]
                 if save_pkt:
                     pkts_c[cohort_idx].append(pkt_c)
@@ -16344,7 +17526,7 @@ class Hydra3TpuTrainer:
                 return ("legacy", ch_local_d, None)
 
             a_ro_c = extra_c
-            pkt_c = _put_raw_step(host_payload, self._sharding)
+            pkt_c = _put_raw_step(host_payload, self._sharding, dummy_belief_dev=dummy_belief_dev)
             if save_pkt:
                 pkts_c[cohort_idx].append(pkt_c)
                 pkt_kinds_c[cohort_idx].append(mode_c)
@@ -16367,6 +17549,104 @@ class Hydra3TpuTrainer:
                 pending_sync[cohort_idx] = _h2d_and_dispatch(cohort_idx, job)
             if use_host_staged_groups:
                 _stage_raw_tick(cohort_idx, v_c)
+
+        # Resolve frozen sweep parameters BEFORE rollout so per-group privq_ema + actor_kl_ref
+        # sweeps can overlap asynchronously with TPU rollout idle bubbles (0% math delta!).
+        need_actor_ema = (not sched["critic_only"]) and (
+            float(sched["kl_ema_beta"]) > 0.0
+            or float(rl_cfg.kl_ema_beta) > 0.0
+            or (
+                float(rl_cfg.kl_ema_end) > 0.0
+                and float(getattr(rl_cfg, "kl_ema_power", 0.0)) <= 0.0
+            )
+            or (self._has_opd and rl_cfg.opd_beta_eq > 0.0)
+        )
+        kl_ref_params = self._resolve_kl_ref_params(
+            state, critic_only=bool(sched["critic_only"]), gen=gen
+        )
+        actor_ema_ro = self._with_actor_ro(kl_ref_params, cache_kind="actor_ema")
+        privq_ema_ro = self._with_privq_ro(state.privq_ema)
+
+        pipe_mode = ""
+        pipe_slices: dict[str, Any] | None = None
+        if (
+            self._enable_pipelined_sweep
+            and self._pure_v_sweep
+            and (not self._use_q_beh)
+            and (T % K == 0)
+        ):
+            if use_host_staged_groups:
+                if use_flat_raw_k and eff_raw_k_slices is not None:
+                    pipe_mode = "flat_split_bf16" if can_split_raw_k else "flat_u32"
+                    pipe_slices = eff_raw_k_slices
+                else:
+                    pipe_mode = "raw_step_group"
+            elif use_flat_rollout_selfplay and raw1_slices is not None:
+                pipe_mode = "raw1_selfplay"
+                pipe_slices = raw1_slices
+        can_pipeline_sweeps = bool(pipe_mode)
+        pipe_privq_fn = (
+            self._get_pipe_privq_group_fn(pipe_mode, slices=pipe_slices)
+            if can_pipeline_sweeps
+            else None
+        )
+        pipe_actor_ema_fn = (
+            self._get_pipe_actor_ema_group_fn(pipe_mode, slices=pipe_slices)
+            if (can_pipeline_sweeps and need_actor_ema)
+            else None
+        )
+        n_grp_c = T // K if (T % K == 0) else 0
+        pipe_v_res_c: list[list[Any]] = (
+            [[None] * n_grp_c for _ in range(C)] if can_pipeline_sweeps else []
+        )
+        pipe_ema_res_c: list[list[Any]] = (
+            [[None] * n_grp_c for _ in range(C)] if (can_pipeline_sweeps and need_actor_ema) else []
+        )
+        pipe_all_futs: list[Any] = []
+        pipe_pending_q: deque[tuple[str, int, int, Any, np.ndarray | None]] = deque()
+        n_pipe_tasks_per_cycle = (2 if need_actor_ema else 1) * C
+        pipe_ct_stride = max(1, (K * C) // max(1, n_pipe_tasks_per_cycle))
+        pipe_pops_per_ct = max(1, (n_pipe_tasks_per_cycle + max(1, K * C) - 1) // max(1, K * C))
+        pipe_ct_since_pop = pipe_ct_stride
+
+        def _run_pipe_task(
+            kind: str,
+            c_idx: int,
+            g_idx: int,
+            payload: Any,
+            extra_np: np.ndarray | None,
+            privq_ro: ParamsDict = privq_ema_ro,
+            actor_ro_ref: ParamsDict = actor_ema_ro,
+        ) -> None:
+            if kind == "privq":
+                assert pipe_privq_fn is not None
+                prof_d = _put_one(extra_np, self._sharding) if extra_np is not None else None
+                if pipe_mode in ("flat_split_bf16", "raw1_selfplay"):
+                    pipe_v_res_c[c_idx][g_idx] = pipe_privq_fn(
+                        privq_ro, payload[0], payload[1], prof_d
+                    )
+                else:
+                    pipe_v_res_c[c_idx][g_idx] = pipe_privq_fn(privq_ro, payload, prof_d)
+                return
+            assert pipe_actor_ema_fn is not None
+            hero_d = (
+                _put_one(extra_np, self._sharding)
+                if extra_np is not None
+                else self._ones_bmicro_bool_d
+            )
+            if pipe_mode in ("flat_split_bf16", "raw1_selfplay"):
+                pipe_ema_res_c[c_idx][g_idx] = pipe_actor_ema_fn(
+                    actor_ro_ref, payload[0], payload[1], hero_d
+                )
+            else:
+                pipe_ema_res_c[c_idx][g_idx] = pipe_actor_ema_fn(actor_ro_ref, payload, hero_d)
+
+        def _submit_pipe_task(task: tuple[str, int, int, Any, np.ndarray | None]) -> None:
+            if use_async_h2d:
+                assert h2d_exec is not None
+                pipe_all_futs.append(h2d_exec.submit(_run_pipe_task, *task))
+            else:
+                _run_pipe_task(*task)
 
         t_roll0 = time.perf_counter()
 
@@ -16561,7 +17841,7 @@ class Hydra3TpuTrainer:
             if mode_b == "boot_multi_ovf":
                 v_c_h, slot_masks_h = payload_b
                 a_ro_c = extra_b
-                raw_pkt = _put_raw_step(v_c_h, self._sharding)
+                raw_pkt = _put_raw_step(v_c_h, self._sharding, dummy_belief_dev=dummy_belief_dev)
                 lp_acc: jax.Array | None = None
                 for idx_s, (opp_ro_k, mask_h) in enumerate(slot_masks_h):
                     m_k = _put_one(mask_h, self._sharding)
@@ -16586,7 +17866,11 @@ class Hydra3TpuTrainer:
                 part_h, v_c_h = payload_b
                 a_ro_c, opp_ro_c = extra_b
                 part_pkt = _put_part_league_step(
-                    part_h, v_c_h, self._sharding, unused_tail_dev=part_unused_tail
+                    part_h,
+                    v_c_h,
+                    self._sharding,
+                    unused_tail_dev=part_unused_tail,
+                    dummy_belief_dev=dummy_belief_dev,
                 )
                 rng_key, _, lp_d, _ = self._rollout_step_league_part_compact(
                     a_ro_c, opp_ro_c, part_pkt, rng_key
@@ -16595,14 +17879,14 @@ class Hydra3TpuTrainer:
             if mode_b == "boot_full_league":
                 v_c_h, is_frz_h = payload_b
                 a_ro_c, opp_ro_c = extra_b
-                raw_pkt = _put_raw_step(v_c_h, self._sharding)
+                raw_pkt = _put_raw_step(v_c_h, self._sharding, dummy_belief_dev=dummy_belief_dev)
                 frz_d = _put_one(is_frz_h, self._sharding)
                 rng_key, _, lp_d, _ = self._rollout_step_league_full_w8(
                     a_ro_c, opp_ro_c, raw_pkt, rng_key, frz_d
                 )
                 return lp_d
             a_ro_c = extra_b
-            raw_pkt = _put_raw_step(payload_b, self._sharding)
+            raw_pkt = _put_raw_step(payload_b, self._sharding, dummy_belief_dev=dummy_belief_dev)
             rng_key, _, lp_d, _ = self._rollout_step_w8(a_ro_c, raw_pkt, rng_key)
             return lp_d
 
@@ -16619,7 +17903,13 @@ class Hydra3TpuTrainer:
         def _capture_and_step(
             cohort_idx: int, ch_local_np: np.ndarray, tick_tc: tuple[int, int] | None
         ) -> None:
-            nonlocal cnt_call_opp, cnt_call_ch, cnt_riichi_opp, cnt_riichi_ch, s34_replayed_gen
+            nonlocal \
+                cnt_call_opp, \
+                cnt_call_ch, \
+                cnt_riichi_opp, \
+                cnt_riichi_ch, \
+                s34_replayed_gen, \
+                pipe_ct_since_pop
             nonlocal \
                 cnt_win_leg, \
                 cnt_win_ch, \
@@ -16870,6 +18160,52 @@ class Hydra3TpuTrainer:
             # has 100% finished reading `bufs_[cohort_idx]` BEFORE C++ overwrites it!
             _join_stage_cohort(cohort_idx)
 
+            # Overlap frozen per-group privq_ema + actor_kl_ref TPU sweeps behind host stepping!
+            if can_pipeline_sweeps:
+                if (t_loc % K) == (K - 1):
+                    g_done = t_loc // K
+                    if pipe_mode == "flat_split_bf16":
+                        grp_payload: Any = (
+                            raw_groups_bf16_c[cohort_idx][g_done],
+                            raw_groups_tail_c[cohort_idx][g_done],
+                        )
+                    elif pipe_mode == "flat_u32":
+                        grp_payload = raw_groups_flat_c[cohort_idx][g_done]
+                    elif pipe_mode == "raw_step_group":
+                        grp_payload = raw_groups_c[cohort_idx][g_done]
+                    else:
+                        g_lo = g_done * K
+                        grp_payload = (
+                            tuple(raw1_bf16_c[cohort_idx][g_lo : g_lo + K]),
+                            tuple(raw1_tail_c[cohort_idx][g_lo : g_lo + K]),
+                        )
+                    prof_grp_np = (
+                        prof_seat_all_host[cohort_idx, g_done * K : (g_done + 1) * K].reshape(
+                            B_micro, 4
+                        )
+                        if (self._use_multi_utility and prof_seat_all_host is not None)
+                        else None
+                    )
+                    pipe_pending_q.append(("privq", cohort_idx, g_done, grp_payload, prof_grp_np))
+                    if need_actor_ema:
+                        hero_grp_np = (
+                            hero_all_host[cohort_idx, g_done * K : (g_done + 1) * K].reshape(
+                                B_micro
+                            )
+                            if use_league
+                            else None
+                        )
+                        pipe_pending_q.append(
+                            ("actor_ema", cohort_idx, g_done, grp_payload, hero_grp_np)
+                        )
+                pipe_ct_since_pop += 1
+                if pipe_pending_q and (pipe_ct_since_pop >= pipe_ct_stride):
+                    for _ in range(pipe_pops_per_ct):
+                        if not pipe_pending_q:
+                            break
+                        _submit_pipe_task(pipe_pending_q.popleft())
+                    pipe_ct_since_pop = 0
+
             if do_opd_hybrid and (len(opd_captured_roots) < opd_cap_budget):
                 gt_cur = cohort_idx * T + t_loc
                 if (gt_cur % opd_wave_stride) == opd_wave_phase:
@@ -16933,9 +18269,11 @@ class Hydra3TpuTrainer:
                 pre_rii_act = None
 
             if use_skip_compact_rollout:
-                pool.step_and_encode(cohort_idx, act_arr, True, True, skip_compact=True)
+                pool.step_and_encode(
+                    cohort_idx, act_arr, True, True, skip_compact=True, **step_belief_kw
+                )
             else:
-                pool.step_and_encode(cohort_idx, act_arr, True, True)
+                pool.step_and_encode(cohort_idx, act_arr, True, True, **step_belief_kw)
             v_next = _get_views(cohort_idx)
 
             out_tick_c[cohort_idx] = t_loc + 1
@@ -17283,148 +18621,180 @@ class Hydra3TpuTrainer:
             else:
                 _submit_rollout_tick(cohort_idx, v_next)
 
-        try:
-            # Startup: enqueue tick 0 for all cohorts so cohort 0's H2D+TPU starts immediately
-            # and cohort 1's H2D+TPU overlaps with cohort 0's TPU + first CPU step!
-            for c_init in range(C):
-                _submit_rollout_tick(c_init)
-            for t_idx in range(T):
-                for c in range(C):
-                    # Capture rollout-wide fork snapshots BEFORE stepping cohort c at scheduled wave ticks!
-                    if do_forks and (t_idx, c) in fork_schedule:
-                        w_idx = fork_schedule[(t_idx, c)]
-                        v_c = _get_views(c)
-                        lcs_now = np.asarray(v_c["legal_counts"], dtype=np.int32)
-                        seat_now = np.asarray(v_c["actor_seat"], dtype=np.int32)
-                        # P0 FIX: NEVER snapshot frozen league opponent turns OR 1/8 held-out TV lanes!
-                        hero_now = (
-                            self._seat_hero_mask[c][bc_ar, seat_now]
-                            if (use_league and self._seat_hero_mask is not None)
-                            else np.ones((Bc,), dtype=np.bool_)
-                        )
-                        heldout_now = (
-                            self._tv_ring._heldout_mask_cohort(c)
-                            if self._tv_ring is not None
-                            else np.zeros((Bc,), dtype=np.bool_)
-                        )
-                        elig = np.flatnonzero((lcs_now >= 2) & hero_now & (~heldout_now))
-                        if use_asi_ppi:
-                            target_w = asi_wave_targets[w_idx]
-                            take_n = min(target_w, int(elig.size), self._asi_cand_cap - asi_count)
-                            if take_n > 0:
-                                sel = fork_rng.choice(elig, size=take_n, replace=False).astype(
-                                    np.int32
+        with _suspend_cyclic_gc():
+            try:
+                # Startup: enqueue tick 0 for all cohorts so cohort 0's H2D+TPU starts immediately
+                # and cohort 1's H2D+TPU overlaps with cohort 0's TPU + first CPU step!
+                for c_init in range(C):
+                    _submit_rollout_tick(c_init)
+                for t_idx in range(T):
+                    for c in range(C):
+                        # Capture rollout-wide fork snapshots BEFORE stepping cohort c at scheduled wave ticks!
+                        if do_forks and (t_idx, c) in fork_schedule:
+                            w_idx = fork_schedule[(t_idx, c)]
+                            v_c = _get_views(c)
+                            lcs_now = np.asarray(v_c["legal_counts"], dtype=np.int32)
+                            seat_now = np.asarray(v_c["actor_seat"], dtype=np.int32)
+                            # P0 FIX: NEVER snapshot frozen league opponent turns OR 1/8 held-out TV lanes!
+                            hero_now = (
+                                self._seat_hero_mask[c][bc_ar, seat_now]
+                                if (use_league and self._seat_hero_mask is not None)
+                                else np.ones((Bc,), dtype=np.bool_)
+                            )
+                            heldout_now = (
+                                self._tv_ring._heldout_mask_cohort(c)
+                                if self._tv_ring is not None
+                                else np.zeros((Bc,), dtype=np.bool_)
+                            )
+                            elig = np.flatnonzero((lcs_now >= 2) & hero_now & (~heldout_now))
+                            if use_asi_ppi:
+                                target_w = asi_wave_targets[w_idx]
+                                take_n = min(
+                                    target_w, int(elig.size), self._asi_cand_cap - asi_count
                                 )
-                                call_c, rii_c = _extract_call_riichi_opp(v_c, Bc)
-                                dst_off = asi_count
-                                asi_flat_idx[dst_off : dst_off + take_n] = (
-                                    c * T + t_idx
-                                ) * Bc + sel
-                                asi_lc[dst_off : dst_off + take_n] = lcs_now[sel]
-                                asi_riichi[dst_off : dst_off + take_n] = rii_c[sel]
-                                asi_call[dst_off : dst_off + take_n] = call_c[sel]
+                                if take_n > 0:
+                                    sel = fork_rng.choice(elig, size=take_n, replace=False).astype(
+                                        np.int32
+                                    )
+                                    call_c, rii_c = _extract_call_riichi_opp(v_c, Bc)
+                                    dst_off = asi_count
+                                    asi_flat_idx[dst_off : dst_off + take_n] = (
+                                        c * T + t_idx
+                                    ) * Bc + sel
+                                    asi_lc[dst_off : dst_off + take_n] = lcs_now[sel]
+                                    asi_riichi[dst_off : dst_off + take_n] = rii_c[sel]
+                                    asi_call[dst_off : dst_off + take_n] = call_c[sel]
+                                    if (
+                                        fork_prof_seat_np is not None
+                                        and self._u4_seat_prof_id is not None
+                                    ):
+                                        fork_prof_seat_np[dst_off : dst_off + take_n] = (
+                                            self._u4_seat_prof_id[c][sel]
+                                        )
+                                    fork_sel_map[(t_idx, c)] = (dst_off, sel)
+                                    if use_tick_meta:
+                                        pool.save_fork_snaps(c, sel, dst_off, c * T + t_idx)
+                                    else:
+                                        pool.save_fork_snaps(c, sel, dst_off)
+                                    asi_count += take_n
+                            elif elig.size >= fork_n_per_wave:
+                                n_unif = max(1, fork_n_per_wave // 4)
+                                n_strat = fork_n_per_wave - n_unif
+                                u_sel = fork_rng.choice(elig, size=n_unif, replace=False)
+                                rem_mask = np.ones((Bc,), dtype=np.bool_)
+                                rem_mask[u_sel] = False
+                                rem = elig[rem_mask[elig]]
+                                if rem.size >= n_strat > 0:
+                                    call_c, rii_c = _extract_call_riichi_opp(v_c, Bc)
+                                    w_p = (
+                                        1.0
+                                        + 3.0 * rii_c[rem].astype(np.float64)
+                                        + 2.0 * call_c[rem].astype(np.float64)
+                                    )
+                                    w_p = w_p / np.sum(w_p)
+                                    s_sel = fork_rng.choice(rem, size=n_strat, replace=False, p=w_p)
+                                    sel = np.concatenate([u_sel, s_sel]).astype(np.int32)
+                                else:
+                                    sel = fork_rng.choice(
+                                        elig, size=fork_n_per_wave, replace=False
+                                    ).astype(np.int32)
+                                dst_off = w_idx * fork_n_per_wave
+                                fork_unif_mask[dst_off : dst_off + n_unif] = True
                                 if (
                                     fork_prof_seat_np is not None
                                     and self._u4_seat_prof_id is not None
                                 ):
-                                    fork_prof_seat_np[dst_off : dst_off + take_n] = (
+                                    fork_prof_seat_np[dst_off : dst_off + sel.size] = (
                                         self._u4_seat_prof_id[c][sel]
                                     )
-                                fork_sel_map[(t_idx, c)] = (dst_off, sel)
-                                if use_tick_meta:
-                                    pool.save_fork_snaps(c, sel, dst_off, c * T + t_idx)
-                                else:
-                                    pool.save_fork_snaps(c, sel, dst_off)
-                                asi_count += take_n
-                        elif elig.size >= fork_n_per_wave:
-                            n_unif = max(1, fork_n_per_wave // 4)
-                            n_strat = fork_n_per_wave - n_unif
-                            u_sel = fork_rng.choice(elig, size=n_unif, replace=False)
-                            rem_mask = np.ones((Bc,), dtype=np.bool_)
-                            rem_mask[u_sel] = False
-                            rem = elig[rem_mask[elig]]
-                            if rem.size >= n_strat > 0:
-                                call_c, rii_c = _extract_call_riichi_opp(v_c, Bc)
-                                w_p = (
-                                    1.0
-                                    + 3.0 * rii_c[rem].astype(np.float64)
-                                    + 2.0 * call_c[rem].astype(np.float64)
-                                )
-                                w_p = w_p / np.sum(w_p)
-                                s_sel = fork_rng.choice(rem, size=n_strat, replace=False, p=w_p)
-                                sel = np.concatenate([u_sel, s_sel]).astype(np.int32)
+                                fork_sel_map[(t_idx, c)] = (w_idx, sel)
+                                pool.save_fork_snaps(c, sel, dst_off)
                             else:
+                                fb_pool = (
+                                    elig
+                                    if elig.size > 0
+                                    else np.flatnonzero(hero_now & (~heldout_now))
+                                )
+                                if fb_pool.size == 0:
+                                    fb_pool = np.flatnonzero(~heldout_now)
+                                if fb_pool.size == 0:
+                                    fb_pool = bc_ar
                                 sel = fork_rng.choice(
-                                    elig, size=fork_n_per_wave, replace=False
+                                    fb_pool, size=fork_n_per_wave, replace=True
                                 ).astype(np.int32)
-                            dst_off = w_idx * fork_n_per_wave
-                            fork_unif_mask[dst_off : dst_off + n_unif] = True
-                            if fork_prof_seat_np is not None and self._u4_seat_prof_id is not None:
-                                fork_prof_seat_np[dst_off : dst_off + sel.size] = (
-                                    self._u4_seat_prof_id[c][sel]
-                                )
-                            fork_sel_map[(t_idx, c)] = (w_idx, sel)
-                            pool.save_fork_snaps(c, sel, dst_off)
+                                dst_off_fb = w_idx * fork_n_per_wave
+                                if (
+                                    fork_prof_seat_np is not None
+                                    and self._u4_seat_prof_id is not None
+                                ):
+                                    fork_prof_seat_np[dst_off_fb : dst_off_fb + sel.size] = (
+                                        self._u4_seat_prof_id[c][sel]
+                                    )
+                                fork_sel_map[(t_idx, c)] = (w_idx, sel)
+                                pool.save_fork_snaps(c, sel, dst_off_fb)
+
+                        if use_async_h2d:
+                            fut_c = pending_fut[c]
+                            assert fut_c is not None
+                            pending_fut[c] = None
+                            cur_pend = fut_c.result()
                         else:
-                            fb_pool = (
-                                elig if elig.size > 0 else np.flatnonzero(hero_now & (~heldout_now))
-                            )
-                            if fb_pool.size == 0:
-                                fb_pool = np.flatnonzero(~heldout_now)
-                            if fb_pool.size == 0:
-                                fb_pool = bc_ar
-                            sel = fork_rng.choice(
-                                fb_pool, size=fork_n_per_wave, replace=True
-                            ).astype(np.int32)
-                            dst_off_fb = w_idx * fork_n_per_wave
-                            if fork_prof_seat_np is not None and self._u4_seat_prof_id is not None:
-                                fork_prof_seat_np[dst_off_fb : dst_off_fb + sel.size] = (
-                                    self._u4_seat_prof_id[c][sel]
-                                )
-                            fork_sel_map[(t_idx, c)] = (w_idx, sel)
-                            pool.save_fork_snaps(c, sel, dst_off_fb)
+                            cur_pend_opt = pending_sync[c]
+                            assert cur_pend_opt is not None
+                            pending_sync[c] = None
+                            cur_pend = cur_pend_opt
+                        p_mode, p_ch_d, p_comb = cur_pend
+                        raw_ch = np.asarray(p_ch_d, dtype=np.int32)
+                        cur_ch_local = (
+                            raw_ch[p_comb]
+                            if (p_mode == "flat_part" and p_comb is not None)
+                            else raw_ch
+                        )
+                        if ch_all_host is not None:
+                            ch_all_host[c, t_idx] = cur_ch_local
+                        _capture_and_step(c, cur_ch_local, (t_idx, c))
 
-                    if use_async_h2d:
-                        fut_c = pending_fut[c]
-                        assert fut_c is not None
-                        pending_fut[c] = None
-                        cur_pend = fut_c.result()
-                    else:
-                        cur_pend_opt = pending_sync[c]
-                        assert cur_pend_opt is not None
-                        pending_sync[c] = None
-                        cur_pend = cur_pend_opt
-                    p_mode, p_ch_d, p_comb = cur_pend
-                    raw_ch = np.asarray(p_ch_d, dtype=np.int32)
-                    cur_ch_local = (
-                        raw_ch[p_comb] if (p_mode == "flat_part" and p_comb is not None) else raw_ch
-                    )
-                    if ch_all_host is not None:
-                        ch_all_host[c, t_idx] = cur_ch_local
-                    _capture_and_step(c, cur_ch_local, (t_idx, c))
+                # Drain final staggered pipelined sweep tasks (overlap with post-horizon boot H2D!).
+                if can_pipeline_sweeps:
+                    while pipe_pending_q:
+                        _submit_pipe_task(pipe_pending_q.popleft())
 
-            # Join async post-horizon boot H2Ds (or evaluate VR-1C boot behavior log-probs after
-            # all rollout ticks have drained `_h2d_exec`, keeping `rng_key` 100% bit-exact).
-            for c_b in range(C):
-                if boot_futs[c_b] is not None:
-                    boot_pkts[c_b] = boot_futs[c_b].result()
-                    boot_futs[c_b] = None
-                elif boot_pkts[c_b] is None:
-                    v_boot = _get_views(c_b)
-                    boot_lp_d = _eval_boot_beh_lp(c_b, v_boot) if rl_cfg.unify_trunc_head else None
-                    boot_pkts[c_b] = _put_boot_packet(v_boot, self._sharding, boot_beh_lp=boot_lp_d)
-        finally:
-            # ZERO-RACE BARRIER: guarantee EVERY background rollout H2D/TPU, boot H2D, & raw-K
-            # staging future completes before stack_and_pack reads buffers or exiting on error!
-            drain_futs = [f for f in pending_fut if f is not None] + [
-                f for f in boot_futs if f is not None
-            ]
-            if drain_futs:
-                futures_wait(drain_futs)
-            for c_j in range(C):
-                pending_fut[c_j] = None
-                boot_futs[c_j] = None
-                _join_stage_cohort(c_j)
+                # Join async post-horizon boot H2Ds (or evaluate VR-1C boot behavior log-probs after
+                # all rollout ticks have drained `_h2d_exec`, keeping `rng_key` 100% bit-exact).
+                for c_b in range(C):
+                    if boot_futs[c_b] is not None:
+                        boot_pkts[c_b] = boot_futs[c_b].result()
+                        boot_futs[c_b] = None
+                    elif boot_pkts[c_b] is None:
+                        v_boot = _get_views(c_b)
+                        boot_lp_d = (
+                            _eval_boot_beh_lp(c_b, v_boot) if rl_cfg.unify_trunc_head else None
+                        )
+                        boot_pkts[c_b] = _put_boot_packet(
+                            v_boot, self._sharding, boot_beh_lp=boot_lp_d
+                        )
+
+                if pipe_all_futs:
+                    for p_fut in pipe_all_futs:
+                        p_fut.result()
+                    pipe_all_futs.clear()
+            finally:
+                # ZERO-RACE BARRIER: guarantee EVERY background rollout H2D/TPU, boot H2D, raw-K
+                # staging, & pipelined sweep future completes before stack_and_pack or error exit!
+                drain_futs = (
+                    [f for f in pending_fut if f is not None]
+                    + [f for f in boot_futs if f is not None]
+                    + [f for f in pipe_all_futs if not f.done()]
+                )
+                if drain_futs:
+                    futures_wait(drain_futs)
+                for c_j in range(C):
+                    pending_fut[c_j] = None
+                    boot_futs[c_j] = None
+                    _join_stage_cohort(c_j)
+                pipe_all_futs.clear()
+        if gc.isenabled():
+            gc.collect(0)
         pending_fut.clear()
         pending_sync.clear()
         boot_futs.clear()
@@ -17435,11 +18805,6 @@ class Hydra3TpuTrainer:
 
         # 1. Wave-8.5C Zero-Gather Pack + Static-EMA lax.scan Dual-EMA Sweep + Boot/GAE + Critic Slab
         t_sw0 = time.perf_counter()
-        kl_ref_params = self._resolve_kl_ref_params(
-            state, critic_only=bool(sched["critic_only"]), gen=gen
-        )
-        actor_ema_ro = self._with_actor_ro(kl_ref_params, cache_kind="actor_ema")
-        privq_ema_ro = self._with_privq_ro(state.privq_ema)
 
         if use_host_staged_groups and use_flat_rollout_league:
             assert ch_all_host is not None and comb_all_host is not None
@@ -17540,17 +18905,8 @@ class Hydra3TpuTrainer:
         for _lst in (pkts_c, pkt_kinds_c, ch_local_c, old_lp_c, hero_c):
             _lst.clear()
 
-        # Static-bucket active-hero actor_ema compaction (24 chunks league / 30 chunks self-play; safe 32-chunk fallback)
+        # Static-bucket active-hero actor_ema compaction (dynamically sized from league_eff_opp_frac)
         # Note: TV futures are NOT joined here — deferred until during 832 ms actor_mb_step so sweep starts with 0 gap!
-        need_actor_ema = (not sched["critic_only"]) and (
-            float(sched["kl_ema_beta"]) > 0.0
-            or float(rl_cfg.kl_ema_beta) > 0.0
-            or (
-                float(rl_cfg.kl_ema_end) > 0.0
-                and float(getattr(rl_cfg, "kl_ema_power", 0.0)) <= 0.0
-            )
-            or (self._has_opd and rl_cfg.opd_beta_eq > 0.0)
-        )
         do_kickstart = bool(
             self._has_kickstart
             and (not sched["critic_only"])
@@ -17558,7 +18914,9 @@ class Hydra3TpuTrainer:
         )
         use_sp_ema_bucket = (not use_league) or (self._league_eff_opp_frac < 0.15)
         ema_target_groups = (
-            self._ema_compact_groups_sp if use_sp_ema_bucket else self._ema_compact_groups
+            self._ema_compact_groups_sp
+            if use_sp_ema_bucket
+            else (self._ema_compact_groups if self._can_compact_ema else 0)
         )
         ema_target_fn = (
             self._sweep_and_gae_ema_compact_sp
@@ -17569,7 +18927,7 @@ class Hydra3TpuTrainer:
             self._ks_teacher_compact_sp_fn if use_sp_ema_bucket else self._ks_teacher_compact_fn
         )
         need_compact_idx = bool(
-            (need_actor_ema and (ema_target_fn is not None))
+            (need_actor_ema and (not can_pipeline_sweeps) and (ema_target_fn is not None))
             or (do_kickstart and (ks_target_fn is not None))
         )
         ema_compact_pair: tuple[np.ndarray, np.ndarray] | None = None
@@ -17699,7 +19057,49 @@ class Hydra3TpuTrainer:
             and (self._tv_ring is not None)
             and (self._tv_ring.v_fill >= self._tv_min_fill)
         )
-        if (
+        self._last_gen_used_pipelined_sweep = can_pipeline_sweeps
+        self._last_gen_pipelined_groups = n_grp_total if can_pipeline_sweeps else 0
+        self._last_gen_skipped_belief_targets = skip_belief_targets
+        if can_pipeline_sweeps:
+            flat_v_raw = tuple(pipe_v_res_c[c][g] for c in range(C) for g in range(n_grp_c))
+            if self._use_actor_vh_priv:
+                pipe_v_state_groups = tuple(x[0] for x in flat_v_raw)
+                pipe_pv_rk4_groups: tuple[jax.Array, ...] | None = tuple(x[1] for x in flat_v_raw)
+                pipe_pv_hlg_groups: tuple[jax.Array, ...] | None = tuple(x[2] for x in flat_v_raw)
+            else:
+                pipe_v_state_groups = flat_v_raw
+                pipe_pv_rk4_groups = None
+                pipe_pv_hlg_groups = None
+            pipe_ema_groups: tuple[jax.Array, ...] | None = (
+                tuple(pipe_ema_res_c[c][g] for c in range(C) for g in range(n_grp_c))
+                if need_actor_ema
+                else None
+            )
+            pipe_v_res_c.clear()
+            pipe_ema_res_c.clear()
+            sweep_post_pipe_fn = self._get_sweep_post_gae_pipelined_fn(
+                need_actor_ema, skip_crit_slab
+            )
+            sweep_out = sweep_post_pipe_fn(
+                privq_ema_ro,
+                pkts_all,
+                ch_local_all,
+                hero_all,
+                outcomes_tb,
+                boot_tuple,
+                pipe_v_state_groups,
+                pipe_ema_groups,
+                pipe_pv_rk4_groups,
+                pipe_pv_hlg_groups,
+            )
+            del (
+                flat_v_raw,
+                pipe_v_state_groups,
+                pipe_ema_groups,
+                pipe_pv_rk4_groups,
+                pipe_pv_hlg_groups,
+            )
+        elif (
             need_actor_ema
             and (compact_g_d is not None)
             and (compact_inv_d is not None)
