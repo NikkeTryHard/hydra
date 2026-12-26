@@ -7,18 +7,26 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "ext_eval_pool_tpu.hpp"
 #include "mahcu_tpu_belief_search.hpp"
 #include "mahcu_tpu_pool.hpp"
+#include "v8_joint_dfa_sampler.hpp"
 #ifdef HYDRA3_HAS_BC_RUST
 #include "mahcu_tpu_bc.hpp"
 #endif
@@ -1478,6 +1486,876 @@ inline nb::dict search_slot_views_to_dict(SearchSlotBank& bk) {
     d["n_active"] = nb::int_(bk.n_active);
     d["active_pub_bucket"] = nb::int_(bk.active_pub_bucket);
     return d;
+}
+
+inline constexpr std::uint64_t kJointDfaMask34 = (1ULL << 34U) - 1ULL;
+inline constexpr int kJointDfaFaces = hydra3::v8_joint_dfa::kTileFaces;
+inline constexpr int kJointDfaOpps = hydra3::v8_joint_dfa::kOpponents;
+
+template <typename T>
+void delete_owned_array_capsule(void* p) noexcept {
+    delete[] static_cast<T*>(p);
+}
+
+template <typename T, std::size_t N>
+nb::ndarray<nb::numpy, T> wrap_owned_nd(std::unique_ptr<T[]>& buf, const std::size_t (&shape)[N]) {
+    T* raw = buf.release();
+    nb::capsule owner(raw, &delete_owned_array_capsule<T>);
+    return nb::ndarray<nb::numpy, T>(raw, N, shape, std::move(owner));
+}
+
+struct ThreadLocalJointDfaState {
+    hydra3::v8_joint_dfa::JointDfaWorkspace ws{};
+    hydra3::v8_joint_dfa::ScarcityPlan plan{};
+};
+
+inline ThreadLocalJointDfaState& get_tls_joint_dfa_state() {
+    thread_local std::unique_ptr<ThreadLocalJointDfaState> state;
+    if (!state) {
+        state = std::make_unique<ThreadLocalJointDfaState>();
+    }
+    return *state;
+}
+
+class JointDfaWorkPoolCache {
+public:
+    static JointDfaWorkPoolCache& instance() {
+        static JointDfaWorkPoolCache cache;
+        return cache;
+    }
+
+    std::unique_ptr<hydra3::tpu_host::WorkPool> acquire(int n_threads) {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (std::size_t i = 0U; i < idle_pools_.size(); ++i) {
+            if (idle_pools_[i] && idle_pools_[i]->num_threads() == n_threads) {
+                auto p = std::move(idle_pools_[i]);
+                idle_pools_[i] = std::move(idle_pools_.back());
+                idle_pools_.pop_back();
+                return p;
+            }
+        }
+        return std::make_unique<hydra3::tpu_host::WorkPool>(n_threads);
+    }
+
+    void release(std::unique_ptr<hydra3::tpu_host::WorkPool> pool) noexcept {
+        if (!pool) {
+            return;
+        }
+        std::unique_ptr<hydra3::tpu_host::WorkPool> doomed;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (shutdown_ || idle_pools_.size() >= 4U) {
+                doomed = std::move(pool);
+            } else {
+                idle_pools_.push_back(std::move(pool));
+            }
+        }
+    }
+
+    void shutdown() noexcept {
+        std::vector<std::unique_ptr<hydra3::tpu_host::WorkPool>> doomed;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            shutdown_ = true;
+            doomed.swap(idle_pools_);
+        }
+    }
+
+private:
+    std::mutex mu_;
+    std::vector<std::unique_ptr<hydra3::tpu_host::WorkPool>> idle_pools_;
+    bool shutdown_ = false;
+};
+
+struct JointDfaPoolLease {
+    std::unique_ptr<hydra3::tpu_host::WorkPool> pool;
+
+    explicit JointDfaPoolLease(int n_threads)
+        : pool(JointDfaWorkPoolCache::instance().acquire(n_threads)) {}
+
+    ~JointDfaPoolLease() {
+        JointDfaWorkPoolCache::instance().release(std::move(pool));
+    }
+
+    JointDfaPoolLease(const JointDfaPoolLease&) = delete;
+    JointDfaPoolLease& operator=(const JointDfaPoolLease&) = delete;
+};
+
+void shutdown_joint_dfa_work_pools_atexit() {
+    JointDfaWorkPoolCache::instance().shutdown();
+}
+
+inline int resolve_joint_num_threads(int requested, int work_items, const char* fn_name) {
+    if (requested < 0) {
+        throw std::invalid_argument(std::string(fn_name) + ": num_threads must be >= 0");
+    }
+    int n = requested;
+    if (n == 0) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        n = (hw > 0U) ? static_cast<int>(hw) : 1;
+    }
+    if (work_items <= 1) {
+        return 1;
+    }
+    return std::min(n, work_items);
+}
+
+inline std::uint64_t derive_joint_root_seed(std::uint64_t base_seed, int root_g) noexcept {
+    std::uint64_t s = base_seed ^
+        (static_cast<std::uint64_t>(root_g) * 0x9E3779B97F4A7C15ULL + 0xBF58476D1CE4E5B9ULL);
+    return hydra3::v8_dfa::detail::splitmix64_next(s);
+}
+
+inline std::uint64_t derive_joint_chain_seed(std::uint64_t root_seed, int chain_idx) noexcept {
+    std::uint64_t s = root_seed ^
+        (static_cast<std::uint64_t>(chain_idx) * 0x94D049BB133111EBULL + 0x2545F4914F6CDD1DULL);
+    return hydra3::v8_dfa::detail::splitmix64_next(s);
+}
+
+inline int joint_seat_complexity_rank(const hydra3::v8_joint_dfa::SeatSpec& s) noexcept {
+    if (!s.tenpai_required) {
+        return 0;
+    }
+    const bool needs_marked = (s.genbutsu_mask != 0ULL) ||
+        (s.rc_o == hydra3::v8_joint_dfa::kMaxConcealed && (!s.allow_chiitoi || !s.allow_kokushi));
+    return needs_marked ? 2 : 1;
+}
+
+inline std::array<std::uint8_t, kJointDfaOpps> choose_scarcity_seat_order(
+    const hydra3::v8_joint_dfa::JointTableSpec& spec
+) noexcept {
+    std::array<std::uint8_t, kJointDfaOpps> ord = {0U, 1U, 2U};
+    for (int i = 0; i < kJointDfaOpps; ++i) {
+        for (int j = i + 1; j < kJointDfaOpps; ++j) {
+            const auto ui = static_cast<std::size_t>(ord[static_cast<std::size_t>(i)]);
+            const auto uj = static_cast<std::size_t>(ord[static_cast<std::size_t>(j)]);
+            const int ri = joint_seat_complexity_rank(spec.seats[ui]);
+            const int rj = joint_seat_complexity_rank(spec.seats[uj]);
+            const bool swap_ij = (rj > ri) ||
+                (rj == ri && spec.seats[uj].rc_o > spec.seats[ui].rc_o) ||
+                (rj == ri && spec.seats[uj].rc_o == spec.seats[ui].rc_o && uj < ui);
+            if (swap_ij) {
+                const std::uint8_t tmp = ord[static_cast<std::size_t>(i)];
+                ord[static_cast<std::size_t>(i)] = ord[static_cast<std::size_t>(j)];
+                ord[static_cast<std::size_t>(j)] = tmp;
+            }
+        }
+    }
+    return ord;
+}
+
+enum class ScarcitySampleMode {
+    kImh,
+    kRej,
+    kImhGibbs,
+    kSeq,
+};
+
+inline ScarcitySampleMode parse_scarcity_mode(const std::string& mode) {
+    if (mode == "scarcity_imh") {
+        return ScarcitySampleMode::kImh;
+    }
+    if (mode == "scarcity_rej") {
+        return ScarcitySampleMode::kRej;
+    }
+    if (mode == "scarcity_imh_gibbs") {
+        return ScarcitySampleMode::kImhGibbs;
+    }
+    if (mode == "scarcity_seq") {
+        return ScarcitySampleMode::kSeq;
+    }
+    throw std::invalid_argument(
+        "scarcity_sample_3seat_batch: unsupported mode '" + mode +
+        "' (expected one of: scarcity_imh, scarcity_rej, scarcity_imh_gibbs, scarcity_seq)"
+    );
+}
+
+inline void warm_scarcity_dfa_globals(
+    int g_count,
+    const std::int32_t* rc_o_ptr,
+    const std::uint8_t* tenpai_ptr,
+    const std::uint64_t* genbutsu_ptr,
+    bool allow_chiitoi,
+    bool allow_kokushi,
+    bool need_half_suit
+) {
+    bool need_base = false;
+    bool need_marked = false;
+    for (int g = 0; g < g_count; ++g) {
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const std::size_t gs =
+                static_cast<std::size_t>(g) * static_cast<std::size_t>(kJointDfaOpps) +
+                static_cast<std::size_t>(s);
+            if (tenpai_ptr[gs] == 0U) {
+                continue;
+            }
+            const std::uint64_t gm =
+                (genbutsu_ptr != nullptr) ? (genbutsu_ptr[gs] & kJointDfaMask34) : 0ULL;
+            const bool marked = (gm != 0ULL) ||
+                (rc_o_ptr[gs] == hydra3::v8_joint_dfa::kMaxConcealed &&
+                 (!allow_chiitoi || !allow_kokushi));
+            if (marked) {
+                need_marked = true;
+            } else {
+                need_base = true;
+            }
+        }
+    }
+    if (need_base || need_half_suit) {
+        (void)hydra3::v8_dfa::UnifiedTenpaiAutomaton::global();
+    }
+    if (need_marked) {
+        (void)hydra3::v8_joint_dfa::MarkedGenbutsuAutomaton::global();
+    }
+    if (need_half_suit) {
+        (void)hydra3::v8_joint_dfa::HalfSuitGenbutsuWitness::global();
+    }
+}
+
+inline void warm_pl_dfa_globals(
+    int g_count,
+    const std::uint8_t* tenpai_ptr,
+    const std::uint64_t* genbutsu_ptr,
+    bool allow_chiitoi,
+    bool allow_kokushi
+) {
+    bool need_base = false;
+    bool need_marked = false;
+    for (int g = 0; g < g_count; ++g) {
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const std::size_t gs =
+                static_cast<std::size_t>(g) * static_cast<std::size_t>(kJointDfaOpps) +
+                static_cast<std::size_t>(s);
+            if (tenpai_ptr[gs] == 0U) {
+                continue;
+            }
+            const std::uint64_t gm =
+                (genbutsu_ptr != nullptr) ? (genbutsu_ptr[gs] & kJointDfaMask34) : 0ULL;
+            if (gm != 0ULL || !allow_chiitoi || !allow_kokushi) {
+                need_marked = true;
+            } else {
+                need_base = true;
+            }
+        }
+    }
+    if (need_base) {
+        (void)hydra3::v8_dfa::UnifiedTenpaiAutomaton::global();
+    }
+    if (need_marked) {
+        (void)hydra3::v8_joint_dfa::MarkedGenbutsuAutomaton::global();
+    }
+}
+
+struct ScarcityBatchWorker {
+    const std::uint8_t* supply_ptr = nullptr;
+    const std::int32_t* rc_o_ptr = nullptr;
+    const double* theta_ptr = nullptr;
+    const std::uint8_t* tenpai_ptr = nullptr;
+    const std::uint64_t* genbutsu_ptr = nullptr;
+    std::uint8_t* out_hands = nullptr;
+    std::uint8_t* out_wall = nullptr;
+    double* out_log_weight = nullptr;
+    std::uint8_t* out_valid = nullptr;
+    double* out_accept_rate = nullptr;
+    int n_worlds = 0;
+    std::uint64_t seed = 0ULL;
+    ScarcitySampleMode mode = ScarcitySampleMode::kImh;
+    int burn_in = 8;
+    int n_chains = 16;
+    double delta = 0.05;
+    bool allow_chiitoi = true;
+    bool allow_kokushi = true;
+
+    void write_world(
+        int g,
+        int k,
+        const hydra3::v8_joint_dfa::JointWorldSample& sample,
+        double log_w
+    ) const noexcept {
+        const std::size_t gk = static_cast<std::size_t>(g) * static_cast<std::size_t>(n_worlds) +
+            static_cast<std::size_t>(k);
+        std::uint8_t* h_dst =
+            out_hands + gk * static_cast<std::size_t>(kJointDfaOpps * kJointDfaFaces);
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            std::memcpy(
+                h_dst + static_cast<std::size_t>(s * kJointDfaFaces),
+                sample.hands[static_cast<std::size_t>(s)].data(),
+                static_cast<std::size_t>(kJointDfaFaces)
+            );
+        }
+        std::memcpy(
+            out_wall + gk * static_cast<std::size_t>(kJointDfaFaces),
+            sample.wall.data(),
+            static_cast<std::size_t>(kJointDfaFaces)
+        );
+        out_log_weight[gk] = log_w;
+        out_valid[gk] = 1U;
+    }
+
+    void run_root(int g, ThreadLocalJointDfaState& tls) const {
+        using hydra3::v8_joint_dfa::JointTableSpec;
+        using hydra3::v8_joint_dfa::JointWorldSample;
+        using hydra3::v8_joint_dfa::RejectionSampleResult;
+        const std::size_t gu = static_cast<std::size_t>(g);
+        const std::size_t ku = static_cast<std::size_t>(n_worlds);
+        const std::size_t gk0 = gu * ku;
+
+        if (mode == ScarcitySampleMode::kSeq) {
+            for (int k = 0; k < n_worlds; ++k) {
+                out_log_weight[gk0 + static_cast<std::size_t>(k)] =
+                    -std::numeric_limits<double>::infinity();
+            }
+        }
+
+        JointTableSpec spec{};
+        std::memcpy(
+            spec.supply.data(),
+            supply_ptr + gu * static_cast<std::size_t>(kJointDfaFaces),
+            static_cast<std::size_t>(kJointDfaFaces)
+        );
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            const std::size_t gs = gu * static_cast<std::size_t>(kJointDfaOpps) + su;
+            spec.seats[su].rc_o = rc_o_ptr[gs];
+            std::memcpy(
+                spec.seats[su].theta.data(),
+                theta_ptr + gs * static_cast<std::size_t>(kJointDfaFaces),
+                static_cast<std::size_t>(kJointDfaFaces) * sizeof(double)
+            );
+            spec.seats[su].tenpai_required = (tenpai_ptr[gs] != 0U);
+            spec.seats[su].allow_chiitoi = allow_chiitoi;
+            spec.seats[su].allow_kokushi = allow_kokushi;
+            spec.seats[su].genbutsu_mask =
+                (genbutsu_ptr != nullptr) ? (genbutsu_ptr[gs] & kJointDfaMask34) : 0ULL;
+        }
+
+        const std::array<std::uint8_t, kJointDfaOpps> order = choose_scarcity_seat_order(spec);
+        const bool need_env = (mode == ScarcitySampleMode::kRej);
+        if (!hydra3::v8_joint_dfa::prepare_scarcity_plan(
+                spec,
+                tls.ws,
+                tls.plan,
+                order,
+                delta,
+                need_env
+            )) {
+            out_accept_rate[gu] = 0.0;
+            return;
+        }
+
+        const std::uint64_t root_seed = derive_joint_root_seed(seed, g);
+
+        if (mode == ScarcitySampleMode::kSeq) {
+            std::uint64_t rng = root_seed;
+            int n_ok = 0;
+            for (int k = 0; k < n_worlds; ++k) {
+                JointWorldSample sample{};
+                if (hydra3::v8_joint_dfa::sample_3seat_scarcity_tilted(
+                        spec,
+                        tls.plan,
+                        tls.ws,
+                        rng,
+                        sample
+                    ) &&
+                    sample.valid) {
+                    write_world(g, k, sample, sample.log_weight);
+                    ++n_ok;
+                }
+            }
+            out_accept_rate[gu] = static_cast<double>(n_ok) / static_cast<double>(n_worlds);
+            return;
+        }
+
+        if (mode == ScarcitySampleMode::kRej) {
+            std::uint64_t rng = root_seed;
+            std::uint64_t tot_att = 0ULL;
+            int n_acc = 0;
+            constexpr std::uint64_t kMaxRejAttempts = 100000ULL;
+            for (int k = 0; k < n_worlds; ++k) {
+                RejectionSampleResult rr{};
+                const bool ok = hydra3::v8_joint_dfa::sample_3seat_scarcity_exact_rejection(
+                    spec,
+                    tls.plan,
+                    tls.ws,
+                    rng,
+                    rr,
+                    kMaxRejAttempts
+                );
+                tot_att += rr.attempts;
+                if (ok && rr.accepted && rr.sample.valid) {
+                    write_world(g, k, rr.sample, 0.0);
+                    ++n_acc;
+                } else if (rr.attempts > 0ULL && rr.dead_ends == rr.attempts) {
+                    break;
+                }
+            }
+            out_accept_rate[gu] = (tot_att > 0ULL)
+                ? (static_cast<double>(n_acc) / static_cast<double>(tot_att))
+                : 0.0;
+            return;
+        }
+
+        const bool with_gibbs = (mode == ScarcitySampleMode::kImhGibbs);
+        const int eff_chains = std::min(n_chains, n_worlds);
+        const int base_per_chain = n_worlds / eff_chains;
+        const int extra = n_worlds % eff_chains;
+        constexpr int kMaxInitAttempts = 256;
+
+        std::uint64_t mh_steps = 0ULL;
+        std::uint64_t mh_accepted = 0ULL;
+        int slot_base = 0;
+        for (int c = 0; c < eff_chains; ++c) {
+            const int count_c = base_per_chain + ((c < extra) ? 1 : 0);
+            std::uint64_t rng = derive_joint_chain_seed(root_seed, c);
+
+            JointWorldSample cur{};
+            for (int att = 0; att < kMaxInitAttempts && !cur.valid; ++att) {
+                hydra3::v8_joint_dfa::sample_3seat_scarcity_tilted(
+                    spec,
+                    tls.plan,
+                    tls.ws,
+                    rng,
+                    cur
+                );
+            }
+            if (!cur.valid) {
+                slot_base += count_c;
+                continue;
+            }
+
+            for (int b = 0; b < burn_in; ++b) {
+                hydra3::v8_joint_dfa::indep_mh_3seat_scarcity_step(
+                    spec,
+                    tls.plan,
+                    tls.ws,
+                    rng,
+                    cur
+                );
+                if (with_gibbs) {
+                    hydra3::v8_joint_dfa::oneshot_filtered_gibbs_seat_step(
+                        spec,
+                        b % kJointDfaOpps,
+                        tls.ws,
+                        rng,
+                        cur,
+                        nullptr
+                    );
+                }
+            }
+
+            for (int j = 0; j < count_c; ++j) {
+                const bool acc = hydra3::v8_joint_dfa::indep_mh_3seat_scarcity_step(
+                    spec,
+                    tls.plan,
+                    tls.ws,
+                    rng,
+                    cur
+                );
+                ++mh_steps;
+                if (acc) {
+                    ++mh_accepted;
+                }
+                if (with_gibbs) {
+                    hydra3::v8_joint_dfa::oneshot_filtered_gibbs_seat_step(
+                        spec,
+                        (burn_in + j) % kJointDfaOpps,
+                        tls.ws,
+                        rng,
+                        cur,
+                        nullptr
+                    );
+                }
+                write_world(g, slot_base + j, cur, 0.0);
+            }
+            slot_base += count_c;
+        }
+        out_accept_rate[gu] = (mh_steps > 0ULL)
+            ? (static_cast<double>(mh_accepted) / static_cast<double>(mh_steps))
+            : 0.0;
+    }
+
+    void operator()(int lo, int hi) const {
+        ThreadLocalJointDfaState& tls = get_tls_joint_dfa_state();
+        for (int g = lo; g < hi; ++g) {
+            run_root(g, tls);
+        }
+    }
+};
+
+struct PseudolikelihoodBatchWorker {
+    const std::uint8_t* hands_ptr = nullptr;
+    const std::uint8_t* wall_ptr = nullptr;
+    const double* theta_ptr = nullptr;
+    const std::uint8_t* tenpai_ptr = nullptr;
+    const std::uint64_t* genbutsu_ptr = nullptr;
+    double* out_nll_pl = nullptr;
+    double* out_seat_nll = nullptr;
+    double* out_grad_theta = nullptr;
+    std::uint8_t* out_valid = nullptr;
+    bool allow_chiitoi = true;
+    bool allow_kokushi = true;
+
+    void run_table(int g, hydra3::v8_joint_dfa::JointDfaWorkspace& ws) const {
+        using hydra3::v8_joint_dfa::JointTableSpec;
+        using hydra3::v8_joint_dfa::PseudolikelihoodResult;
+        const std::size_t gu = static_cast<std::size_t>(g);
+        const double kInf = std::numeric_limits<double>::infinity();
+
+        out_nll_pl[gu] = kInf;
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const std::size_t idx =
+                gu * static_cast<std::size_t>(kJointDfaOpps) + static_cast<std::size_t>(s);
+            out_seat_nll[idx] = kInf;
+        }
+        out_valid[gu] = 0U;
+
+        std::array<std::array<std::uint8_t, kJointDfaFaces>, kJointDfaOpps> hands{};
+        JointTableSpec spec{};
+
+        const std::uint8_t* h_base =
+            hands_ptr + gu * static_cast<std::size_t>(kJointDfaOpps * kJointDfaFaces);
+        const std::uint8_t* w_base = wall_ptr + gu * static_cast<std::size_t>(kJointDfaFaces);
+
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            const std::size_t gs = gu * static_cast<std::size_t>(kJointDfaOpps) + su;
+            int rc_sum = 0;
+            for (int f = 0; f < kJointDfaFaces; ++f) {
+                const auto fu = static_cast<std::size_t>(f);
+                const std::uint8_t c = h_base[static_cast<std::size_t>(s * kJointDfaFaces + f)];
+                if (c > 4U) {
+                    return;
+                }
+                hands[su][fu] = c;
+                rc_sum += static_cast<int>(c);
+            }
+            spec.seats[su].rc_o = rc_sum;
+            std::memcpy(
+                spec.seats[su].theta.data(),
+                theta_ptr + gs * static_cast<std::size_t>(kJointDfaFaces),
+                static_cast<std::size_t>(kJointDfaFaces) * sizeof(double)
+            );
+            spec.seats[su].tenpai_required = (tenpai_ptr[gs] != 0U);
+            spec.seats[su].allow_chiitoi = allow_chiitoi;
+            spec.seats[su].allow_kokushi = allow_kokushi;
+            spec.seats[su].genbutsu_mask =
+                (genbutsu_ptr != nullptr) ? (genbutsu_ptr[gs] & kJointDfaMask34) : 0ULL;
+        }
+
+        for (int f = 0; f < kJointDfaFaces; ++f) {
+            const auto fu = static_cast<std::size_t>(f);
+            const int tot = static_cast<int>(hands[0][fu]) + static_cast<int>(hands[1][fu]) +
+                static_cast<int>(hands[2][fu]) + static_cast<int>(w_base[f]);
+            if (tot > 4) {
+                return;
+            }
+            spec.supply[fu] = static_cast<std::uint8_t>(tot);
+        }
+
+        PseudolikelihoodResult pl{};
+        if (!hydra3::v8_joint_dfa::eval_3seat_pseudolikelihood_grad(spec, hands, ws, pl) ||
+            !pl.valid) {
+            return;
+        }
+
+        out_nll_pl[gu] = pl.nll_pl;
+        double* grad_base =
+            out_grad_theta + gu * static_cast<std::size_t>(kJointDfaOpps * kJointDfaFaces);
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            out_seat_nll[gu * static_cast<std::size_t>(kJointDfaOpps) + su] = pl.seat_nll[su];
+            std::memcpy(
+                grad_base + static_cast<std::size_t>(s * kJointDfaFaces),
+                pl.grad_theta[su].data(),
+                static_cast<std::size_t>(kJointDfaFaces) * sizeof(double)
+            );
+        }
+        out_valid[gu] = 1U;
+    }
+
+    void operator()(int lo, int hi) const {
+        ThreadLocalJointDfaState& tls = get_tls_joint_dfa_state();
+        for (int g = lo; g < hi; ++g) {
+            run_table(g, tls.ws);
+        }
+    }
+};
+
+nb::dict scarcity_sample_3seat_batch_py(
+    nb::ndarray<const std::uint8_t, nb::shape<-1, 34>, nb::c_contig, nb::device::cpu> supply_u8,
+    nb::ndarray<const std::int32_t, nb::shape<-1, 3>, nb::c_contig, nb::device::cpu> rc_o_i32,
+    nb::ndarray<const double, nb::shape<-1, 3, 34>, nb::c_contig, nb::device::cpu> theta_f64,
+    nb::ndarray<const std::uint8_t, nb::shape<-1, 3>, nb::c_contig, nb::device::cpu> tenpai_req_u8,
+    const nb::object& genbutsu_u64,
+    int n_worlds,
+    std::uint64_t seed,
+    const std::string& mode,
+    int burn_in,
+    int n_chains,
+    int num_threads,
+    double delta,
+    bool allow_chiitoi,
+    bool allow_kokushi
+) {
+    const int G = static_cast<int>(supply_u8.shape(0));
+    if (static_cast<int>(rc_o_i32.shape(0)) != G) {
+        throw std::invalid_argument(
+            "scarcity_sample_3seat_batch: rc_o_i32 first dimension must equal G"
+        );
+    }
+    if (static_cast<int>(theta_f64.shape(0)) != G) {
+        throw std::invalid_argument(
+            "scarcity_sample_3seat_batch: theta_f64 first dimension must equal G"
+        );
+    }
+    if (static_cast<int>(tenpai_req_u8.shape(0)) != G) {
+        throw std::invalid_argument(
+            "scarcity_sample_3seat_batch: tenpai_req_u8 first dimension must equal G"
+        );
+    }
+
+    nb::ndarray<const std::uint64_t, nb::shape<-1, 3>, nb::c_contig, nb::device::cpu> gb_arr;
+    const std::uint64_t* gb_ptr = nullptr;
+    if (!genbutsu_u64.is_none()) {
+        gb_arr = nb::cast<
+            nb::ndarray<const std::uint64_t, nb::shape<-1, 3>, nb::c_contig, nb::device::cpu>>(
+            genbutsu_u64
+        );
+        if (static_cast<int>(gb_arr.shape(0)) != G) {
+            throw std::invalid_argument(
+                "scarcity_sample_3seat_batch: genbutsu_u64 first dimension must equal G"
+            );
+        }
+        gb_ptr = gb_arr.data();
+    }
+
+    if (n_worlds < 0) {
+        throw std::invalid_argument("scarcity_sample_3seat_batch: n_worlds must be >= 0");
+    }
+    if (burn_in < 0) {
+        throw std::invalid_argument("scarcity_sample_3seat_batch: burn_in must be >= 0");
+    }
+    if (n_chains <= 0) {
+        throw std::invalid_argument("scarcity_sample_3seat_batch: n_chains must be > 0");
+    }
+    if (!std::isfinite(delta) || delta <= 0.0 || delta > 1.0) {
+        throw std::invalid_argument("scarcity_sample_3seat_batch: delta must be in (0, 1]");
+    }
+
+    const ScarcitySampleMode sample_mode = parse_scarcity_mode(mode);
+    const int eff_threads =
+        resolve_joint_num_threads(num_threads, G, "scarcity_sample_3seat_batch");
+
+    const auto gu = static_cast<std::size_t>(G);
+    const auto ku = static_cast<std::size_t>(n_worlds);
+    const std::size_t gk = gu * ku;
+
+    auto hands_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gk * 3U * 34U));
+    auto wall_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gk * 34U));
+    auto log_w_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gk));
+    auto valid_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gk));
+    auto acc_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+
+    ScarcityBatchWorker worker{};
+    worker.supply_ptr = supply_u8.data();
+    worker.rc_o_ptr = rc_o_i32.data();
+    worker.theta_ptr = theta_f64.data();
+    worker.tenpai_ptr = tenpai_req_u8.data();
+    worker.genbutsu_ptr = gb_ptr;
+    worker.out_hands = hands_buf.get();
+    worker.out_wall = wall_buf.get();
+    worker.out_log_weight = log_w_buf.get();
+    worker.out_valid = valid_buf.get();
+    worker.out_accept_rate = acc_buf.get();
+    worker.n_worlds = n_worlds;
+    worker.seed = seed;
+    worker.mode = sample_mode;
+    worker.burn_in = burn_in;
+    worker.n_chains = n_chains;
+    worker.delta = delta;
+    worker.allow_chiitoi = allow_chiitoi;
+    worker.allow_kokushi = allow_kokushi;
+
+    double elapsed_ms = 0.0;
+    if (G > 0 && n_worlds > 0) {
+        nb::gil_scoped_release release;
+        warm_scarcity_dfa_globals(
+            G,
+            worker.rc_o_ptr,
+            worker.tenpai_ptr,
+            worker.genbutsu_ptr,
+            allow_chiitoi,
+            allow_kokushi,
+            sample_mode == ScarcitySampleMode::kImhGibbs
+        );
+        if (eff_threads <= 1) {
+            const auto t0 = std::chrono::steady_clock::now();
+            worker(0, G);
+            const auto t1 = std::chrono::steady_clock::now();
+            elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        } else {
+            JointDfaPoolLease lease(eff_threads);
+            const auto t0 = std::chrono::steady_clock::now();
+            lease.pool->parallel_for_dynamic(G, 1, worker);
+            const auto t1 = std::chrono::steady_clock::now();
+            elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+    }
+
+    nb::dict out;
+    out["hands_u8"] = wrap_owned_nd(hands_buf, {gu, ku, 3U, 34U});
+    out["wall_u8"] = wrap_owned_nd(wall_buf, {gu, ku, 34U});
+    out["log_weight_f64"] = wrap_owned_nd(log_w_buf, {gu, ku});
+    out["valid_u8"] = wrap_owned_nd(valid_buf, {gu, ku});
+    out["accept_rate_f64"] = wrap_owned_nd(acc_buf, {gu});
+    out["elapsed_ms"] = nb::float_(elapsed_ms);
+    return out;
+}
+
+nb::dict eval_3seat_pseudolikelihood_batch_py(
+    nb::ndarray<const std::uint8_t, nb::shape<-1, 3, 34>, nb::c_contig, nb::device::cpu> hands_u8,
+    nb::ndarray<const std::uint8_t, nb::shape<-1, 34>, nb::c_contig, nb::device::cpu> wall_u8,
+    nb::ndarray<const double, nb::shape<-1, 3, 34>, nb::c_contig, nb::device::cpu> theta_f64,
+    nb::ndarray<const std::uint8_t, nb::shape<-1, 3>, nb::c_contig, nb::device::cpu> tenpai_req_u8,
+    const nb::object& genbutsu_u64,
+    int num_threads,
+    bool allow_chiitoi,
+    bool allow_kokushi
+) {
+    const int G = static_cast<int>(hands_u8.shape(0));
+    if (static_cast<int>(wall_u8.shape(0)) != G) {
+        throw std::invalid_argument(
+            "eval_3seat_pseudolikelihood_batch: wall_u8 first dimension must equal G"
+        );
+    }
+    if (static_cast<int>(theta_f64.shape(0)) != G) {
+        throw std::invalid_argument(
+            "eval_3seat_pseudolikelihood_batch: theta_f64 first dimension must equal G"
+        );
+    }
+    if (static_cast<int>(tenpai_req_u8.shape(0)) != G) {
+        throw std::invalid_argument(
+            "eval_3seat_pseudolikelihood_batch: tenpai_req_u8 first dimension must equal G"
+        );
+    }
+
+    nb::ndarray<const std::uint64_t, nb::shape<-1, 3>, nb::c_contig, nb::device::cpu> gb_arr;
+    const std::uint64_t* gb_ptr = nullptr;
+    if (!genbutsu_u64.is_none()) {
+        gb_arr = nb::cast<
+            nb::ndarray<const std::uint64_t, nb::shape<-1, 3>, nb::c_contig, nb::device::cpu>>(
+            genbutsu_u64
+        );
+        if (static_cast<int>(gb_arr.shape(0)) != G) {
+            throw std::invalid_argument(
+                "eval_3seat_pseudolikelihood_batch: genbutsu_u64 first dimension must equal G"
+            );
+        }
+        gb_ptr = gb_arr.data();
+    }
+
+    const int eff_threads =
+        resolve_joint_num_threads(num_threads, G, "eval_3seat_pseudolikelihood_batch");
+
+    const auto gu = static_cast<std::size_t>(G);
+    auto nll_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto seat_nll_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu * 3U));
+    auto grad_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu * 3U * 34U));
+    auto valid_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu));
+
+    PseudolikelihoodBatchWorker worker{};
+    worker.hands_ptr = hands_u8.data();
+    worker.wall_ptr = wall_u8.data();
+    worker.theta_ptr = theta_f64.data();
+    worker.tenpai_ptr = tenpai_req_u8.data();
+    worker.genbutsu_ptr = gb_ptr;
+    worker.out_nll_pl = nll_buf.get();
+    worker.out_seat_nll = seat_nll_buf.get();
+    worker.out_grad_theta = grad_buf.get();
+    worker.out_valid = valid_buf.get();
+    worker.allow_chiitoi = allow_chiitoi;
+    worker.allow_kokushi = allow_kokushi;
+
+    if (G > 0) {
+        nb::gil_scoped_release release;
+        warm_pl_dfa_globals(
+            G,
+            worker.tenpai_ptr,
+            worker.genbutsu_ptr,
+            allow_chiitoi,
+            allow_kokushi
+        );
+        if (eff_threads <= 1) {
+            worker(0, G);
+        } else {
+            JointDfaPoolLease lease(eff_threads);
+            const int chunk = std::max(1, std::min(16, G / (eff_threads * 4)));
+            lease.pool->parallel_for_dynamic(G, chunk, worker);
+        }
+    }
+
+    nb::dict out;
+    out["nll_pl_f64"] = wrap_owned_nd(nll_buf, {gu});
+    out["seat_nll_f64"] = wrap_owned_nd(seat_nll_buf, {gu, 3U});
+    out["grad_theta_f64"] = wrap_owned_nd(grad_buf, {gu, 3U, 34U});
+    out["valid_u8"] = wrap_owned_nd(valid_buf, {gu});
+    return out;
+}
+
+nb::ndarray<nb::numpy, std::uint8_t> fast_exact_non_furiten_tenpai_batch_py(
+    nb::ndarray<const std::uint8_t, nb::shape<-1, 34>, nb::c_contig, nb::device::cpu> hands_u8,
+    nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> rc_o_i32,
+    const nb::object& genbutsu_u64,
+    bool allow_chiitoi,
+    bool allow_kokushi
+) {
+    const int N = static_cast<int>(hands_u8.shape(0));
+    if (static_cast<int>(rc_o_i32.shape(0)) != N) {
+        throw std::invalid_argument(
+            "fast_exact_non_furiten_tenpai_batch: rc_o_i32 length must equal N"
+        );
+    }
+
+    nb::ndarray<const std::uint64_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> gb_arr;
+    const std::uint64_t* gb_ptr = nullptr;
+    if (!genbutsu_u64.is_none()) {
+        gb_arr = nb::cast<
+            nb::ndarray<const std::uint64_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+            genbutsu_u64
+        );
+        if (static_cast<int>(gb_arr.shape(0)) != N) {
+            throw std::invalid_argument(
+                "fast_exact_non_furiten_tenpai_batch: genbutsu_u64 length must equal N"
+            );
+        }
+        gb_ptr = gb_arr.data();
+    }
+
+    const auto nu = static_cast<std::size_t>(N);
+    auto accept_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, nu));
+
+    const std::uint8_t* h_ptr = hands_u8.data();
+    const std::int32_t* r_ptr = rc_o_i32.data();
+    std::uint8_t* a_ptr = accept_buf.get();
+
+    if (N > 0) {
+        nb::gil_scoped_release release;
+        const auto& witness = hydra3::v8_joint_dfa::HalfSuitGenbutsuWitness::global();
+        for (int i = 0; i < N; ++i) {
+            const auto iu = static_cast<std::size_t>(i);
+            const std::uint64_t gm = (gb_ptr != nullptr) ? (gb_ptr[iu] & kJointDfaMask34) : 0ULL;
+            const bool ok = witness.accepts(
+                h_ptr + iu * static_cast<std::size_t>(kJointDfaFaces),
+                r_ptr[iu],
+                gm,
+                allow_chiitoi,
+                allow_kokushi
+            );
+            a_ptr[iu] = ok ? 1U : 0U;
+        }
+    }
+
+    return wrap_owned_nd(accept_buf, {nu});
 }
 
 }  // namespace
@@ -4397,4 +5275,55 @@ NB_MODULE(_mahcu_tpu_ext, m) {
 #else
     m.attr("HAS_BC_RUST") = nb::bool_(false);
 #endif
+
+    m.def(
+        "scarcity_sample_3seat_batch",
+        &scarcity_sample_3seat_batch_py,
+        nb::arg("supply_u8"),
+        nb::arg("rc_o_i32"),
+        nb::arg("theta_f64"),
+        nb::arg("tenpai_req_u8"),
+        nb::arg("genbutsu_u64") = nb::none(),
+        nb::arg("n_worlds") = 64,
+        nb::arg("seed") = 1ULL,
+        nb::arg("mode") = "scarcity_imh",
+        nb::arg("burn_in") = 8,
+        nb::arg("n_chains") = 16,
+        nb::arg("num_threads") = 1,
+        nb::arg("delta") = 0.05,
+        nb::arg("allow_chiitoi") = true,
+        nb::arg("allow_kokushi") = true,
+        "Sample exact conserved 3-seat opponent hands and residual wall using Report #5 "
+        "scarcity-tilted exact joint DFA proposals (modes: scarcity_imh, scarcity_rej, "
+        "scarcity_imh_gibbs, scarcity_seq)."
+    );
+
+    m.def(
+        "eval_3seat_pseudolikelihood_batch",
+        &eval_3seat_pseudolikelihood_batch_py,
+        nb::arg("hands_u8"),
+        nb::arg("wall_u8"),
+        nb::arg("theta_f64"),
+        nb::arg("tenpai_req_u8"),
+        nb::arg("genbutsu_u64") = nb::none(),
+        nb::arg("num_threads") = 1,
+        nb::arg("allow_chiitoi") = true,
+        nb::arg("allow_kokushi") = true,
+        "Evaluate exact 3-seat maximum pseudolikelihood NLL and analytical theta gradients "
+        "E[H_i | H_{-i}] - h_i across G conserved ground-truth tables."
+    );
+
+    m.def(
+        "fast_exact_non_furiten_tenpai_batch",
+        &fast_exact_non_furiten_tenpai_batch_py,
+        nb::arg("hands_u8"),
+        nb::arg("rc_o_i32"),
+        nb::arg("genbutsu_u64") = nb::none(),
+        nb::arg("allow_chiitoi") = true,
+        nb::arg("allow_kokushi") = true,
+        "Evaluate exact non-furiten tenpai membership across Standard U Chiitoitsu U Kokushi "
+        "using the 29.30 KiB 4+5 half-suit meet-in-the-middle witness."
+    );
+
+    Py_AtExit(&shutdown_joint_dfa_work_pools_atexit);
 }
